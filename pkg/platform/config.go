@@ -196,6 +196,17 @@ func (s SpotConfig) MaxRequeueCount() int32 {
 	return 2
 }
 
+// PodSecurityConfig controls Pod Security Admission labels applied to workspace namespaces.
+type PodSecurityConfig struct {
+	// Enforce sets pod-security.kubernetes.io/enforce (defaults to "privileged" so
+	// operator-managed DevBox OverlayFS pivot_root and RDMA hostNetwork pods run).
+	Enforce string `json:"enforce,omitempty"`
+	// Audit sets pod-security.kubernetes.io/audit (defaults to "baseline").
+	Audit string `json:"audit,omitempty"`
+	// Warn sets pod-security.kubernetes.io/warn (defaults to "baseline").
+	Warn string `json:"warn,omitempty"`
+}
+
 // Config is the platform config the operator reads.
 type Config struct {
 	// NamespacePrefix is optionally prepended to workspace names (empty for 1:1 naming).
@@ -204,11 +215,12 @@ type Config struct {
 	Ingress Ingress `json:"ingress"`
 	Gateway Gateway `json:"gateway,omitzero"`
 
-	InstanceTypes InstanceTypes `json:"instanceTypes"`
-	DefaultQuota  Quota         `json:"defaultQuota"`
-	Network       Network       `json:"network"`
-	Storage       Storage       `json:"storage"`
-	Spot          SpotConfig    `json:"spot"`
+	InstanceTypes InstanceTypes     `json:"instanceTypes"`
+	DefaultQuota  Quota             `json:"defaultQuota"`
+	Network       Network           `json:"network"`
+	Storage       Storage           `json:"storage"`
+	Spot          SpotConfig        `json:"spot"`
+	PodSecurity   PodSecurityConfig `json:"podSecurity"`
 }
 
 func defaultQuantity(q *resource.Quantity, v string) {
@@ -258,6 +270,15 @@ func Parse(data []byte) (*Config, error) {
 	}
 	if c.Spot.DefaultMaxQueueDuration == "" {
 		c.Spot.DefaultMaxQueueDuration = "4h"
+	}
+	if c.PodSecurity.Enforce == "" {
+		c.PodSecurity.Enforce = "privileged"
+	}
+	if c.PodSecurity.Audit == "" {
+		c.PodSecurity.Audit = "baseline"
+	}
+	if c.PodSecurity.Warn == "" {
+		c.PodSecurity.Warn = "baseline"
 	}
 	return c, nil
 }

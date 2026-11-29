@@ -318,9 +318,15 @@ func (r *WorkspaceReconciler) ensureNamespace(
 		return err
 	}
 	labels := workspaceLabels(ws)
-	// Baseline pod security enforced with restricted warning on tenant namespaces.
-	labels["pod-security.kubernetes.io/enforce"] = "baseline"
-	labels["pod-security.kubernetes.io/warn"] = "restricted"
+	if cfg.PodSecurity.Enforce != "" {
+		labels["pod-security.kubernetes.io/enforce"] = cfg.PodSecurity.Enforce
+	}
+	if cfg.PodSecurity.Audit != "" {
+		labels["pod-security.kubernetes.io/audit"] = cfg.PodSecurity.Audit
+	}
+	if cfg.PodSecurity.Warn != "" {
+		labels["pod-security.kubernetes.io/warn"] = cfg.PodSecurity.Warn
+	}
 	return apply(ctx, r.Client, &corev1.Namespace{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
 		ObjectMeta: metav1.ObjectMeta{
