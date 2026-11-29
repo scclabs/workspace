@@ -17,8 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/wutz/workspace/api/v1alpha1"
@@ -38,6 +41,25 @@ import (
 	"github.com/wutz/workspace/pkg/resourcepool"
 )
 
+const (
+	queueClassOnDemand     = "OnDemand"
+	queueClassSpot         = "Spot"
+	queueStateOpen         = "Open"
+	queueStateClosed       = "Closed"
+	queueStateSuspend      = "Suspended"
+	policyNever            = "Never"
+	policyLowerPrio        = "LowerPriority"
+	policyAny              = "Any"
+	keyStopPolicy          = "stopPolicy"
+	stopPolicyHold         = "Hold"
+	keyCohort              = "cohort"
+	keyNodeLabels          = "nodeLabels"
+	reasonPoolAccessDenied = "PoolAccessDenied"
+	keyPreemption          = "preemption"
+	keyReclaimWithinCohort = "reclaimWithinCohort"
+	keyWithinClusterQueue  = "withinClusterQueue"
+)
+
 type poolAccessError struct {
 	reason string
 	msg    string
@@ -45,18 +67,16 @@ type poolAccessError struct {
 
 func (e *poolAccessError) Error() string { return e.msg }
 
-// queueReconcileResult captures the provisioned queues and authorized pools
-// for RBAC, ResourceQuota and metrics reporting.
+// queueReconcileResult captures provisioned queues and GPU allocations.
 type queueReconcileResult struct {
 	defaultCQ       string
 	defaultLQ       string
-	clusterQueues   []string
 	queues          []v1.QueueStatus
-	authorizedPools []string
+	allocatedGPUs   map[string]int32
 	gpuQuotasByPool map[string]map[string]int64
 }
 
-func (r *ProjectReconciler) listPools(ctx context.Context) (map[string]*v1.ResourcePool, []string, error) {
+func (r *WorkspaceReconciler) listPools(ctx context.Context) (map[string]*v1.ResourcePool, []string, error) {
 	list := &v1.ResourcePoolList{}
 	if err := r.List(ctx, list); err != nil {
 		if meta.IsNoMatchError(err) {
@@ -75,23 +95,24 @@ func (r *ProjectReconciler) listPools(ctx context.Context) (map[string]*v1.Resou
 	return byName, names, nil
 }
 
-// resolveAuthorizedPools returns sorted ResourcePool names this project is
-// permitted to discover and bind to (all Public pools plus explicitly allowed
-// Restricted pools referenced in poolQuotas or allowing this project).
-func resolveAuthorizedPools(p *v1.Project, pools map[string]*v1.ResourcePool, poolNames []string) []string {
-	out := make([]string, 0, len(poolNames))
-	for _, name := range poolNames {
-		if resourcepool.ProjectAllowed(pools[name], p.Name) {
-			out = append(out, name)
+// validateWorkspacePools verifies allowed/requested pools exist and permit this Workspace.
+func validateWorkspacePools(ws *v1.Workspace, pools map[string]*v1.ResourcePool) error {
+	for _, poolName := range ws.Spec.ResourcePools {
+		rp, ok := pools[poolName]
+		if !ok {
+			return &poolAccessError{
+				reason: "PoolNotFound",
+				msg:    fmt.Sprintf("resource pool %s does not exist", poolName),
+			}
+		}
+		if !resourcepool.WorkspaceAllowed(rp, ws.Name) {
+			return &poolAccessError{
+				reason: reasonPoolAccessDenied,
+				msg:    fmt.Sprintf("workspace %s is not allowed to use restricted resource pool %s", ws.Name, poolName),
+			}
 		}
 	}
-	return out
-}
-
-// validatePoolQuotas verifies that every pool referenced in p.Spec.PoolQuotas
-// exists and allows this Project.
-func validatePoolQuotas(p *v1.Project, pools map[string]*v1.ResourcePool) error {
-	for _, pq := range p.Spec.PoolQuotas {
+	for _, pq := range ws.Spec.PoolQuotas {
 		rp, ok := pools[pq.Pool]
 		if !ok {
 			return &poolAccessError{
@@ -99,10 +120,16 @@ func validatePoolQuotas(p *v1.Project, pools map[string]*v1.ResourcePool) error 
 				msg:    fmt.Sprintf("resource pool %s does not exist", pq.Pool),
 			}
 		}
-		if !resourcepool.ProjectAllowed(rp, p.Name) {
+		if !resourcepool.WorkspaceAllowed(rp, ws.Name) {
 			return &poolAccessError{
-				reason: "PoolAccessDenied",
-				msg:    fmt.Sprintf("project %s is not allowed to use restricted resource pool %s", p.Name, pq.Pool),
+				reason: reasonPoolAccessDenied,
+				msg:    fmt.Sprintf("workspace %s is not allowed to use restricted resource pool %s", ws.Name, pq.Pool),
+			}
+		}
+		if len(ws.Spec.ResourcePools) > 0 && !slices.Contains(ws.Spec.ResourcePools, pq.Pool) {
+			return &poolAccessError{
+				reason: reasonPoolAccessDenied,
+				msg:    fmt.Sprintf("resource pool %s is not listed in spec.resourcePools", pq.Pool),
 			}
 		}
 	}
@@ -125,6 +152,17 @@ func workloadNames(ws []v1.WorkloadKind) string {
 	return strings.Join(parts, ",")
 }
 
+func setCohortField(spec map[string]any, gvk schema.GroupVersionKind, cohort string) {
+	if cohort == "" {
+		return
+	}
+	if gvk.Version == "v1beta1" {
+		spec[keyCohort] = cohort
+		return
+	}
+	spec[keyCohortName] = cohort
+}
+
 func poolFlavorEntry(name string, milliCPU, memory, gpus int64, borrow, lend *int32) map[string]any {
 	gpuRes := map[string]any{
 		naming.KeyName:  string(instancetype.ResourceGPU),
@@ -134,7 +172,7 @@ func poolFlavorEntry(name string, milliCPU, memory, gpus int64, borrow, lend *in
 		gpuRes[keyBorrowingLimit] = fmt.Sprint(*borrow)
 	}
 	if lend != nil {
-		gpuRes["lendingLimit"] = fmt.Sprint(*lend)
+		gpuRes[keyLendingLimit] = fmt.Sprint(*lend)
 	}
 	return map[string]any{
 		naming.KeyName: name,
@@ -170,9 +208,10 @@ func spotFlavorEntry(name string, milliCPU, memory, borrowGPUs int64) map[string
 }
 
 func buildLocalQueue(
-	p *v1.Project, ns, name, cqName, pool string, mode v1.ResourcePoolMode, annotations map[string]string,
+	gvk schema.GroupVersionKind, ws *v1.Workspace, ns, name, cqName, pool string,
+	mode v1.ResourcePoolMode, annotations map[string]string,
 ) *unstructured.Unstructured {
-	labels := toAny(projectLabels(p))
+	labels := toAny(workspaceLabels(ws))
 	if pool != "" {
 		labels[naming.LabelPool] = pool
 	}
@@ -191,20 +230,25 @@ func buildLocalQueue(
 		naming.KeyMetadata: metaObj,
 		naming.KeySpec:     map[string]any{"clusterQueue": cqName},
 	}}
-	u.SetGroupVersionKind(kf.LocalQueueGVK)
+	u.SetGroupVersionKind(gvk)
 	return u
 }
 
+func applyStopPolicy(spec map[string]any, suspend bool) {
+	if suspend {
+		spec[keyStopPolicy] = stopPolicyHold
+	}
+}
+
 func buildExclusivePoolClusterQueue(
-	p *v1.Project, cfg *platform.Config, ns string, pq v1.PoolQuota, rp *v1.ResourcePool,
-	classes []instancetype.Class, includeCPUHeadroom bool,
+	gvk schema.GroupVersionKind, ws *v1.Workspace, cfg *platform.Config, ns string,
+	pq v1.PoolQuota, rp *v1.ResourcePool, classes []instancetype.Class, includeCPUHeadroom bool,
 ) (*unstructured.Unstructured, map[string]int64) {
 	cqName := naming.PoolClusterQueue(ns, pq.Pool)
 	byClass := classMap(classes)
 	gpuCounts := map[string]int64{}
 	var flavors []any
 
-	// Use GPU classes explicitly declared in pq.GPUs; if empty, derive from pool status GPUs.
 	type entry struct {
 		class string
 		count int64
@@ -238,78 +282,88 @@ func buildExclusivePoolClusterQueue(
 		cohort = naming.SpotCohort
 	}
 
-	labels := toAny(projectLabels(p))
+	labels := toAny(workspaceLabels(ws))
 	labels[naming.LabelPool] = pq.Pool
-	labels[naming.LabelPoolMode] = "exclusive"
+	labels[naming.LabelPoolMode] = naming.PoolModeExclusive
+
+	spec := map[string]any{
+		keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
+		keyQueueingStrategy:  queueingBestEffort,
+		keyPreemption: map[string]any{
+			keyReclaimWithinCohort: policyAny,
+			keyWithinClusterQueue:  policyLowerPrio,
+		},
+		keyResourceGroups: []any{map[string]any{
+			keyCoveredResources: []any{keyCPU, keyMemory, string(instancetype.ResourceGPU)},
+			keyFlavors:          flavors,
+		}},
+	}
+	setCohortField(spec, gvk, cohort)
+	applyStopPolicy(spec, ws.Spec.Suspend)
 
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: map[string]any{
 			naming.KeyName:     cqName,
 			naming.KeyLabels:   labels,
-			keyOwnerReferences: []any{ownerRef(p)},
+			keyOwnerReferences: []any{ownerRef(ws)},
 		},
-		naming.KeySpec: map[string]any{
-			keyCohortName:        cohort,
-			keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
-			keyQueueingStrategy:  queueingBestEffort,
-			"preemption": map[string]any{
-				"reclaimWithinCohort": "Any",
-				"withinClusterQueue":  "LowerPriority",
-			},
-			keyResourceGroups: []any{map[string]any{
-				keyCoveredResources: []any{keyCPU, keyMemory, string(instancetype.ResourceGPU)},
-				keyFlavors:          flavors,
-			}},
-		},
+		naming.KeySpec: spec,
 	}}
-	u.SetGroupVersionKind(kf.ClusterQueueGVK)
+	u.SetGroupVersionKind(gvk)
 	return u, gpuCounts
 }
 
-func buildSharedPoolClusterQueue(p *v1.Project, ns string, pq v1.PoolQuota) *unstructured.Unstructured {
+func buildSharedPoolClusterQueue(
+	gvk schema.GroupVersionKind, ws *v1.Workspace, ns string, pq v1.PoolQuota,
+) *unstructured.Unstructured {
 	cqName := naming.PoolClusterQueue(ns, pq.Pool)
 	maxSandboxes := int32(4)
 	if pq.MaxSandboxes != nil {
 		maxSandboxes = *pq.MaxSandboxes
 	}
-	labels := toAny(projectLabels(p))
+	labels := toAny(workspaceLabels(ws))
 	labels[naming.LabelPool] = pq.Pool
 	labels[naming.LabelPoolMode] = naming.PoolModeShared
+
+	spec := map[string]any{
+		keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
+		keyQueueingStrategy:  queueingBestEffort,
+		keyResourceGroups: []any{map[string]any{
+			keyCoveredResources: []any{naming.ResourceSharedSlot},
+			keyFlavors: []any{map[string]any{
+				naming.KeyName: naming.PoolSharedFlavor(pq.Pool),
+				keyResources: []any{map[string]any{
+					naming.KeyName:  naming.ResourceSharedSlot,
+					keyNominalQuota: strconv.Itoa(int(maxSandboxes)),
+				}},
+			}},
+		}},
+	}
+	setCohortField(spec, gvk, naming.PoolCohort(pq.Pool))
+	applyStopPolicy(spec, ws.Spec.Suspend)
 
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: map[string]any{
 			naming.KeyName:     cqName,
 			naming.KeyLabels:   labels,
-			keyOwnerReferences: []any{ownerRef(p)},
+			keyOwnerReferences: []any{ownerRef(ws)},
 		},
-		naming.KeySpec: map[string]any{
-			keyCohortName:        naming.PoolCohort(pq.Pool),
-			keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
-			keyQueueingStrategy:  queueingBestEffort,
-			keyResourceGroups: []any{map[string]any{
-				keyCoveredResources: []any{naming.ResourceSharedSlot},
-				keyFlavors: []any{map[string]any{
-					naming.KeyName: naming.PoolSharedFlavor(pq.Pool),
-					keyResources: []any{map[string]any{
-						naming.KeyName:  naming.ResourceSharedSlot,
-						keyNominalQuota: strconv.Itoa(int(maxSandboxes)),
-					}},
-				}},
-			}},
-		},
+		naming.KeySpec: spec,
 	}}
-	u.SetGroupVersionKind(kf.ClusterQueueGVK)
+	u.SetGroupVersionKind(gvk)
 	return u
 }
 
 func buildSpotClusterQueue(
-	p *v1.Project, cfg *platform.Config, ns string,
+	gvk schema.GroupVersionKind, ws *v1.Workspace, cfg *platform.Config, ns string,
 	lendingPools []*v1.ResourcePool, classes []instancetype.Class,
 ) (*unstructured.Unstructured, map[string]int64) {
 	byClass := classMap(classes)
 	spotLimits := map[string]int64{}
-	for _, g := range p.Spec.Spot.GPUs {
-		spotLimits[g.Class] = int64(g.Count)
+	if ws.Spec.Spot != nil {
+		for _, g := range ws.Spec.Spot.GPUs {
+			spotLimits[g.Class] = int64(g.Count)
+		}
 	}
 
 	var flavors []any
@@ -345,7 +399,6 @@ func buildSpotClusterQueue(
 		}
 	}
 	if len(flavors) == 0 {
-		// Fall back to default GPU flavors with zero nominal quota so Spot queue remains valid.
 		for _, c := range classes {
 			limit := spotLimits[c.Name]
 			if limit <= 0 && len(spotLimits) == 0 {
@@ -368,30 +421,33 @@ func buildSpotClusterQueue(
 		))
 	}
 
-	labels := toAny(projectLabels(p))
+	labels := toAny(workspaceLabels(ws))
 	labels[naming.LabelPoolMode] = "spot"
+
+	spec := map[string]any{
+		keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
+		keyQueueingStrategy:  queueingBestEffort,
+		keyPreemption: map[string]any{
+			keyReclaimWithinCohort: policyNever,
+			keyWithinClusterQueue:  policyNever,
+		},
+		keyResourceGroups: []any{map[string]any{
+			keyCoveredResources: []any{keyCPU, keyMemory, string(instancetype.ResourceGPU)},
+			keyFlavors:          flavors,
+		}},
+	}
+	setCohortField(spec, gvk, naming.SpotCohort)
+	applyStopPolicy(spec, ws.Spec.Suspend)
 
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: map[string]any{
 			naming.KeyName:     naming.SpotClusterQueue(ns),
 			naming.KeyLabels:   labels,
-			keyOwnerReferences: []any{ownerRef(p)},
+			keyOwnerReferences: []any{ownerRef(ws)},
 		},
-		naming.KeySpec: map[string]any{
-			keyCohortName:        naming.SpotCohort,
-			keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
-			keyQueueingStrategy:  queueingBestEffort,
-			"preemption": map[string]any{
-				"reclaimWithinCohort": "Never",
-				"withinClusterQueue":  "Never",
-			},
-			keyResourceGroups: []any{map[string]any{
-				keyCoveredResources: []any{keyCPU, keyMemory, string(instancetype.ResourceGPU)},
-				keyFlavors:          flavors,
-			}},
-		},
+		naming.KeySpec: spec,
 	}}
-	u.SetGroupVersionKind(kf.ClusterQueueGVK)
+	u.SetGroupVersionKind(gvk)
 	return u, recorded
 }
 
@@ -405,14 +461,14 @@ func poolAnnotations(rp *v1.ResourcePool) map[string]string {
 	return ann
 }
 
-func spotQueueAnnotations(p *v1.Project, cfg *platform.Config) map[string]string {
+func spotQueueAnnotations(ws *v1.Workspace, cfg *platform.Config) map[string]string {
 	maxWait := cfg.Spot.DefaultMaxQueueDuration
-	if p.Spec.Spot != nil && p.Spec.Spot.MaxQueueDuration != nil {
-		maxWait = p.Spec.Spot.MaxQueueDuration.Duration.String()
+	if ws.Spec.Spot != nil && ws.Spec.Spot.MaxQueueDuration != nil {
+		maxWait = ws.Spec.Spot.MaxQueueDuration.Duration.String()
 	}
 	maxRequeue := cfg.Spot.MaxRequeueCount()
-	if p.Spec.Spot != nil && p.Spec.Spot.MaxRequeueCount != nil {
-		maxRequeue = *p.Spec.Spot.MaxRequeueCount
+	if ws.Spec.Spot != nil && ws.Spec.Spot.MaxRequeueCount != nil {
+		maxRequeue = *ws.Spec.Spot.MaxRequeueCount
 	}
 	return map[string]string{
 		naming.AnnotationSpotMaxQueueDuration: maxWait,
@@ -421,27 +477,105 @@ func spotQueueAnnotations(p *v1.Project, cfg *platform.Config) map[string]string
 	}
 }
 
-func (r *ProjectReconciler) reconcileQueues(
-	ctx context.Context, p *v1.Project, cfg *platform.Config, ns string,
+func (r *WorkspaceReconciler) readLiveQueueCounters(
+	ctx context.Context, cqGVK schema.GroupVersionKind, cqName string, suspend bool,
+) (state string, running, pending, admittedGPU int32, byFlavor map[string]int32) {
+	state = queueStateOpen
+	if suspend {
+		state = queueStateSuspend
+	}
+	var liveCQ unstructured.Unstructured
+	liveCQ.SetGroupVersionKind(cqGVK)
+	if err := r.Get(ctx, client.ObjectKey{Name: cqName}, &liveCQ); err != nil {
+		return state, 0, 0, 0, nil
+	}
+	if sp, ok, _ := unstructured.NestedString(liveCQ.Object, naming.KeySpec, keyStopPolicy); ok &&
+		(sp == stopPolicyHold || sp == "HoldAndDrain") {
+		state = queueStateSuspend
+	}
+	if v, ok, _ := unstructured.NestedInt64(liveCQ.Object, naming.KeyStatus, "admittedWorkloads"); ok && v > 0 {
+		running = int32(v)
+	}
+	if v, ok, _ := unstructured.NestedInt64(liveCQ.Object, naming.KeyStatus, "pendingWorkloads"); ok && v > 0 {
+		pending = int32(v)
+	}
+	if pending > 0 && state == queueStateOpen {
+		state = queueStateClosed
+	}
+	byFlavor = extractFlavorGPUUsage(&liveCQ)
+	for _, count := range byFlavor {
+		admittedGPU += count
+	}
+	return state, running, pending, admittedGPU, byFlavor
+}
+
+func extractFlavorGPUUsage(cq *unstructured.Unstructured) map[string]int32 {
+	for _, field := range []string{"flavorsUsage", "flavorsReservation"} {
+		flavors, found, _ := unstructured.NestedSlice(cq.Object, naming.KeyStatus, field)
+		if !found || len(flavors) == 0 {
+			continue
+		}
+		out := map[string]int32{}
+		for _, rawF := range flavors {
+			fm, ok := rawF.(map[string]any)
+			if !ok {
+				continue
+			}
+			fName, _ := fm[naming.KeyName].(string)
+			resList, _, _ := unstructured.NestedSlice(fm, keyResources)
+			var fSum int32
+			for _, rawR := range resList {
+				rm, ok := rawR.(map[string]any)
+				if !ok || rm[naming.KeyName] != string(instancetype.ResourceGPU) {
+					continue
+				}
+				q, err := resource.ParseQuantity(fmt.Sprint(rm["total"]))
+				if err == nil {
+					fSum += int32(q.Value())
+				}
+			}
+			if fSum > 0 && fName != "" {
+				out[fName] += fSum
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
+func useComputeQueues(ws *v1.Workspace) bool {
+	return len(ws.Spec.ComputeQuotas) > 0 || ws.Spec.SpotQuota != nil || len(ws.Spec.SubQueues) > 0
+}
+
+func (r *WorkspaceReconciler) reconcileQueues(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 	classes []instancetype.Class, pools map[string]*v1.ResourcePool, poolNames []string,
 ) (queueReconcileResult, error) {
 	res := queueReconcileResult{
-		authorizedPools: resolveAuthorizedPools(p, pools, poolNames),
 		gpuQuotasByPool: map[string]map[string]int64{},
+		allocatedGPUs:   map[string]int32{},
 	}
-	if err := validatePoolQuotas(p, pools); err != nil {
+	if err := validateWorkspacePools(ws, pools); err != nil {
 		return res, err
 	}
 
-	// Compute metric GPU map even when Kueue is disabled.
-	if len(p.Spec.PoolQuotas) == 0 {
+	if useComputeQueues(ws) {
+		byFam := map[string]int64{}
+		for _, cq := range ws.Spec.ComputeQuotas {
+			fam := naming.HardwareFamilyKey(cq.GPUModel, cq.RDMA)
+			byFam[fam] = int64(cq.GuaranteedGPUs)
+		}
+		res.gpuQuotasByPool[naming.OndemandQueueName] = byFam
+	} else if len(ws.Spec.PoolQuotas) == 0 {
 		byClass := map[string]int64{}
 		for _, c := range classes {
-			byClass[c.Name] = gpuQuota(p, cfg, c.Name)
+			byClass[c.Name] = gpuQuota(ws, cfg, c.Name)
 		}
 		res.gpuQuotasByPool[naming.DefaultPoolName] = byClass
 	} else {
-		for _, pq := range p.Spec.PoolQuotas {
+		for _, pq := range ws.Spec.PoolQuotas {
 			byClass := map[string]int64{}
 			for _, g := range pq.GPUs {
 				byClass[g.Class] = int64(g.Count)
@@ -450,129 +584,171 @@ func (r *ProjectReconciler) reconcileQueues(
 		}
 	}
 
-	if !r.Kueue {
+	kv, ok := r.resolveKueue()
+	if !ok {
 		return res, nil
 	}
-
-	if err := apply(ctx, r.Client, cpuResourceFlavor()); err != nil {
+	if err := apply(ctx, r.Client, cpuResourceFlavor(kv.ResourceFlavor)); err != nil {
 		return res, fmt.Errorf("apply CPU ResourceFlavor: %w", err)
 	}
 
 	wantLQs := map[string]bool{}
 	wantCQs := map[string]bool{}
 
-	if len(p.Spec.PoolQuotas) == 0 {
-		// Backward-compatible path: single default ClusterQueue and LocalQueue.
+	if useComputeQueues(ws) {
+		if err := r.applyComputeQueues(ctx, kv, ws, cfg, ns, pools, poolNames, &res, wantLQs, wantCQs); err != nil {
+			return res, err
+		}
+	} else {
+		if err := r.applyLegacyOrPoolQueues(ctx, kv, ws, cfg, ns, classes, pools, poolNames, &res, wantLQs, wantCQs); err != nil {
+			return res, err
+		}
+	}
+
+	if err := r.pruneStaleQueues(ctx, kv, ws, ns, wantLQs, wantCQs); err != nil {
+		return res, err
+	}
+	slices.SortFunc(res.queues, func(a, b v1.QueueStatus) int { return cmp.Compare(a.Name, b.Name) })
+	return res, nil
+}
+
+func (r *WorkspaceReconciler) applyLegacyOrPoolQueues(
+	ctx context.Context, kv kf.KueueVersions, ws *v1.Workspace, cfg *platform.Config, ns string,
+	classes []instancetype.Class, pools map[string]*v1.ResourcePool, poolNames []string,
+	res *queueReconcileResult, wantLQs, wantCQs map[string]bool,
+) error {
+	if len(ws.Spec.PoolQuotas) == 0 {
 		cqName := naming.ClusterQueue(ns)
 		defPool := pools[naming.DefaultPoolName]
-		if err := apply(ctx, r.Client, clusterQueue(p, cfg, ns, classes)); err != nil {
-			return res, fmt.Errorf("apply ClusterQueue: %w", err)
+		if err := apply(ctx, r.Client, clusterQueue(kv.ClusterQueue, ws, cfg, ns, classes)); err != nil {
+			return fmt.Errorf("apply ClusterQueue: %w", err)
 		}
-		lq := buildLocalQueue(p, ns, naming.LocalQueueName, cqName, naming.DefaultPoolName, v1.PoolModeExclusive, poolAnnotations(defPool))
+		lq := buildLocalQueue(
+			kv.LocalQueue, ws, ns, naming.LocalQueueName, cqName,
+			naming.DefaultPoolName, v1.PoolModeExclusive, poolAnnotations(defPool),
+		)
 		if err := apply(ctx, r.Client, lq); err != nil {
-			return res, fmt.Errorf("apply LocalQueue: %w", err)
+			return fmt.Errorf("apply LocalQueue: %w", err)
 		}
 		wantCQs[cqName] = true
 		wantLQs[naming.LocalQueueName] = true
 		res.defaultCQ = cqName
 		res.defaultLQ = naming.LocalQueueName
-		res.clusterQueues = append(res.clusterQueues, cqName)
+		state, running, pending, admittedGPU, byFlavor := r.readLiveQueueCounters(
+			ctx, kv.ClusterQueue, cqName, ws.Spec.Suspend,
+		)
+		recordAllocated(res.allocatedGPUs, byFlavor)
 		res.queues = append(res.queues, v1.QueueStatus{
 			Name:             naming.LocalQueueName,
 			Pool:             naming.DefaultPoolName,
 			Mode:             v1.PoolModeExclusive,
+			QueueClass:       queueClassOnDemand,
 			ClusterQueue:     cqName,
+			State:            state,
+			RunningJobs:      running,
+			PendingJobs:      pending,
+			AdmittedGPU:      admittedGPU,
 			AllowedWorkloads: resourcepool.EffectiveAllowedWorkloads(defPool),
 		})
-	} else if err := r.applyPoolQueues(ctx, p, cfg, ns, classes, pools, &res, wantLQs, wantCQs); err != nil {
-		return res, err
+	} else if err := r.applyPoolQueues(ctx, kv, ws, cfg, ns, classes, pools, res, wantLQs, wantCQs); err != nil {
+		return err
 	}
 
-	// Provision preemptible Spot queue when enabled.
-	if p.Spec.Spot != nil && p.Spec.Spot.Enabled {
+	if ws.Spec.Spot != nil && ws.Spec.Spot.Enabled {
 		var lending []*v1.ResourcePool
 		for _, name := range poolNames {
 			rp := pools[name]
 			if resourcepool.EffectiveMode(rp) == v1.PoolModeExclusive &&
 				rp.Spec.SpotPolicy != nil && rp.Spec.SpotPolicy.LendIdleToSpot &&
-				resourcepool.ProjectAllowed(rp, p.Name) {
+				resourcepool.WorkspaceAllowed(rp, ws.Name) {
 				lending = append(lending, rp)
 			}
 		}
-		spotCQ, spotCounts := buildSpotClusterQueue(p, cfg, ns, lending, classes)
+		spotCQ, spotCounts := buildSpotClusterQueue(kv.ClusterQueue, ws, cfg, ns, lending, classes)
 		spotCQName := naming.SpotClusterQueue(ns)
 		if err := apply(ctx, r.Client, spotCQ); err != nil {
-			return res, fmt.Errorf("apply spot ClusterQueue: %w", err)
+			return fmt.Errorf("apply spot ClusterQueue: %w", err)
 		}
-		spotLQ := buildLocalQueue(p, ns, naming.SpotQueueName, spotCQName, "", v1.PoolModeExclusive, spotQueueAnnotations(p, cfg))
+		spotLQ := buildLocalQueue(
+			kv.LocalQueue, ws, ns, naming.SpotQueueName, spotCQName,
+			"", v1.PoolModeExclusive, spotQueueAnnotations(ws, cfg),
+		)
 		if err := apply(ctx, r.Client, spotLQ); err != nil {
-			return res, fmt.Errorf("apply spot LocalQueue: %w", err)
+			return fmt.Errorf("apply spot LocalQueue: %w", err)
 		}
 		wantCQs[spotCQName] = true
 		wantLQs[naming.SpotQueueName] = true
-		res.clusterQueues = append(res.clusterQueues, spotCQName)
 		res.gpuQuotasByPool[naming.SpotQueueName] = spotCounts
+		state, running, pending, admittedGPU, _ := r.readLiveQueueCounters(
+			ctx, kv.ClusterQueue, spotCQName, ws.Spec.Suspend,
+		)
 		res.queues = append(res.queues, v1.QueueStatus{
 			Name:             naming.SpotQueueName,
+			QueueClass:       queueClassSpot,
 			ClusterQueue:     spotCQName,
+			State:            state,
+			RunningJobs:      running,
+			PendingJobs:      pending,
+			AdmittedGPU:      admittedGPU,
 			Spot:             true,
 			AllowedWorkloads: []v1.WorkloadKind{v1.WorkloadSandbox, v1.WorkloadTrainJob, v1.WorkloadInference},
 		})
 	}
-
-	if err := r.pruneStaleQueues(ctx, p, ns, wantLQs, wantCQs); err != nil {
-		return res, err
-	}
-	slices.Sort(res.clusterQueues)
-	return res, nil
+	return nil
 }
 
-// applyPoolQueues creates one ClusterQueue and LocalQueue per ResourcePool the
-// Project is bound to through spec.poolQuotas.
-func (r *ProjectReconciler) applyPoolQueues(
-	ctx context.Context, p *v1.Project, cfg *platform.Config, ns string,
+func (r *WorkspaceReconciler) applyPoolQueues(
+	ctx context.Context, kv kf.KueueVersions, ws *v1.Workspace, cfg *platform.Config, ns string,
 	classes []instancetype.Class, pools map[string]*v1.ResourcePool,
 	res *queueReconcileResult, wantLQs, wantCQs map[string]bool,
 ) error {
 	hasDefaultPool := false
-	for _, pq := range p.Spec.PoolQuotas {
+	for _, pq := range ws.Spec.PoolQuotas {
 		if pq.Pool == naming.DefaultPoolName {
 			hasDefaultPool = true
 			break
 		}
 	}
-	for i, pq := range p.Spec.PoolQuotas {
+	for i, pq := range ws.Spec.PoolQuotas {
 		rp := pools[pq.Pool]
 		mode := resourcepool.EffectiveMode(rp)
 		cqName := naming.PoolClusterQueue(ns, pq.Pool)
 		lqName := pq.Pool
 
 		if mode == v1.PoolModeShared {
-			cq := buildSharedPoolClusterQueue(p, ns, pq)
+			cq := buildSharedPoolClusterQueue(kv.ClusterQueue, ws, ns, pq)
 			if err := apply(ctx, r.Client, cq); err != nil {
 				return fmt.Errorf("apply shared ClusterQueue %s: %w", cqName, err)
 			}
 		} else {
 			includeCPU := pq.Pool == naming.DefaultPoolName || (!hasDefaultPool && i == 0)
-			cq, counts := buildExclusivePoolClusterQueue(p, cfg, ns, pq, rp, classes, includeCPU)
+			cq, counts := buildExclusivePoolClusterQueue(kv.ClusterQueue, ws, cfg, ns, pq, rp, classes, includeCPU)
 			if err := apply(ctx, r.Client, cq); err != nil {
 				return fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
 			}
 			res.gpuQuotasByPool[pq.Pool] = counts
 		}
 
-		lq := buildLocalQueue(p, ns, lqName, cqName, pq.Pool, mode, poolAnnotations(rp))
+		lq := buildLocalQueue(kv.LocalQueue, ws, ns, lqName, cqName, pq.Pool, mode, poolAnnotations(rp))
 		if err := apply(ctx, r.Client, lq); err != nil {
 			return fmt.Errorf("apply LocalQueue %s: %w", lqName, err)
 		}
 		wantCQs[cqName] = true
 		wantLQs[lqName] = true
-		res.clusterQueues = append(res.clusterQueues, cqName)
+		state, running, pending, admittedGPU, byFlavor := r.readLiveQueueCounters(
+			ctx, kv.ClusterQueue, cqName, ws.Spec.Suspend,
+		)
+		recordAllocated(res.allocatedGPUs, byFlavor)
 		res.queues = append(res.queues, v1.QueueStatus{
 			Name:             lqName,
 			Pool:             pq.Pool,
 			Mode:             mode,
+			QueueClass:       queueClassOnDemand,
 			ClusterQueue:     cqName,
+			State:            state,
+			RunningJobs:      running,
+			PendingJobs:      pending,
+			AdmittedGPU:      admittedGPU,
 			AllowedWorkloads: resourcepool.EffectiveAllowedWorkloads(rp),
 		})
 		if res.defaultCQ == "" || pq.Pool == naming.DefaultPoolName {
@@ -583,12 +759,286 @@ func (r *ProjectReconciler) applyPoolQueues(
 	return nil
 }
 
-func (r *ProjectReconciler) pruneStaleQueues(
-	ctx context.Context, p *v1.Project, ns string, wantLQs, wantCQs map[string]bool,
+type computeFamily struct {
+	slug     string
+	rdma     bool
+	odFlavor string
+}
+
+func collectComputeFamilies(ws *v1.Workspace, pools map[string]*v1.ResourcePool, poolNames []string) []computeFamily {
+	seen := map[string]computeFamily{}
+	add := func(model string, rdma bool) {
+		slug := naming.HardwareFamilyKey(model, false)
+		famKey := naming.HardwareFamilyKey(model, rdma)
+		seen[famKey] = computeFamily{
+			slug:     slug,
+			rdma:     rdma,
+			odFlavor: naming.FlavorName(model, rdma, naming.ProvisioningOnDemand),
+		}
+	}
+	for _, cq := range ws.Spec.ComputeQuotas {
+		add(cq.GPUModel, cq.RDMA)
+	}
+	for _, pName := range poolNames {
+		rp := pools[pName]
+		if rp != nil && rp.Spec.GPUModel != "" {
+			add(rp.Spec.GPUModel, rp.Spec.RDMAEnabled)
+		}
+	}
+	if len(seen) == 0 {
+		add("cpu", false)
+	}
+	out := make([]computeFamily, 0, len(seen))
+	for _, cf := range seen {
+		out = append(out, cf)
+	}
+	slices.SortFunc(out, func(a, b computeFamily) int { return cmp.Compare(a.odFlavor, b.odFlavor) })
+	return out
+}
+
+func computeFlavorObj(flavorName string, nominal int64, borrow, lend *int32, headroomCPU, headroomMem resource.Quantity) map[string]any {
+	gpuRes := map[string]any{
+		naming.KeyName:  string(instancetype.ResourceGPU),
+		keyNominalQuota: fmt.Sprint(nominal),
+	}
+	if borrow != nil {
+		gpuRes[keyBorrowingLimit] = fmt.Sprint(*borrow)
+	}
+	if lend != nil {
+		gpuRes[keyLendingLimit] = fmt.Sprint(*lend)
+	}
+	return map[string]any{
+		naming.KeyName: flavorName,
+		keyResources: []any{
+			gpuRes,
+			map[string]any{naming.KeyName: keyCPU, keyNominalQuota: headroomCPU.String()},
+			map[string]any{naming.KeyName: keyMemory, keyNominalQuota: headroomMem.String()},
+		},
+	}
+}
+
+func (r *WorkspaceReconciler) applyComputeQueues(
+	ctx context.Context, kv kf.KueueVersions, ws *v1.Workspace, cfg *platform.Config, ns string,
+	pools map[string]*v1.ResourcePool, poolNames []string,
+	res *queueReconcileResult, wantLQs, wantCQs map[string]bool,
 ) error {
-	sel := client.MatchingLabels{naming.LabelProject: p.Name}
+	fams := collectComputeFamilies(ws, pools, poolNames)
+	quotaByFlavor := map[string]v1.WorkspaceComputeQuota{}
+	for _, cq := range ws.Spec.ComputeQuotas {
+		fName := naming.FlavorName(cq.GPUModel, cq.RDMA, naming.ProvisioningOnDemand)
+		quotaByFlavor[fName] = cq
+	}
+	for _, fam := range fams {
+		if err := apply(ctx, r.Client, computeResourceFlavor(kv.ResourceFlavor, fam.odFlavor, fam.slug, fam.rdma, naming.ProvisioningOnDemand)); err != nil {
+			return fmt.Errorf("apply ResourceFlavor %s: %w", fam.odFlavor, err)
+		}
+	}
+	if kv.HasCohort {
+		cohortObj := buildComputeCohort(kv.Cohort, fams, cfg)
+		if err := apply(ctx, r.Client, cohortObj); err != nil {
+			return fmt.Errorf("apply Cohort %s: %w", naming.ComputeCohort, err)
+		}
+	}
+
+	// Build OnDemand queue.
+	odFlavors := make([]any, 0, len(fams))
+	for _, fam := range fams {
+		var nom int64
+		var borrow, lend *int32
+		if cq, ok := quotaByFlavor[fam.odFlavor]; ok {
+			nom = int64(cq.GuaranteedGPUs)
+			borrow = cq.BorrowLimitGPUs
+			lend = cq.LendingLimitGPUs
+		}
+		odFlavors = append(odFlavors, computeFlavorObj(fam.odFlavor, nom, borrow, lend, cfg.DefaultQuota.Headroom.CPU, cfg.DefaultQuota.Headroom.Memory))
+	}
+	if err := r.applyComputeQueuePair(
+		ctx, kv, ws, ns, naming.OndemandQueueName, queueClassOnDemand,
+		odFlavors, res, wantLQs, wantCQs, true, nil,
+	); err != nil {
+		return err
+	}
+
+	// Build Spot queue unless explicitly disabled.
+	spotEnabled := ws.Spec.SpotQuota == nil || ws.Spec.SpotQuota.Enabled == nil || *ws.Spec.SpotQuota.Enabled
+	if spotEnabled {
+		var borrowMap map[string]int32
+		if ws.Spec.SpotQuota != nil {
+			borrowMap = ws.Spec.SpotQuota.BorrowLimitByFlavor
+		}
+		spotFlavors := buildSpotComputeFlavors(fams, borrowMap, cfg)
+		if err := r.applyComputeQueuePair(
+			ctx, kv, ws, ns, naming.SpotQueueName, queueClassSpot,
+			spotFlavors, res, wantLQs, wantCQs, false, spotQueueAnnotations(ws, cfg),
+		); err != nil {
+			return err
+		}
+	}
+
+	for _, sq := range ws.Spec.SubQueues {
+		if sq.Name == "" || wantLQs[sq.Name] {
+			continue
+		}
+		qClass := sq.QueueClass
+		if qClass == "" {
+			qClass = queueClassOnDemand
+		}
+		var subFlavors []any
+		if strings.EqualFold(qClass, queueClassSpot) {
+			subFlavors = buildSpotComputeFlavors(fams, sq.BorrowLimitByFlavor, cfg)
+		} else {
+			subFlavors = buildSpotComputeFlavors(fams, sq.BorrowLimitByFlavor, cfg)
+		}
+		if err := r.applyComputeQueuePair(
+			ctx, kv, ws, ns, sq.Name, qClass, subFlavors, res, wantLQs, wantCQs, false, nil,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildSpotComputeFlavors(fams []computeFamily, borrowByFlavor map[string]int32, cfg *platform.Config) []any {
+	out := make([]any, 0, len(fams))
+	for _, fam := range fams {
+		var borrow *int32
+		famKey := naming.HardwareFamilyKey(fam.slug, fam.rdma)
+		if lim, ok := borrowByFlavor[famKey]; ok {
+			borrow = &lim
+		} else if lim, ok := borrowByFlavor[fam.slug]; ok {
+			borrow = &lim
+		}
+		out = append(out, computeFlavorObj(fam.odFlavor, 0, borrow, nil, cfg.DefaultQuota.Headroom.CPU, cfg.DefaultQuota.Headroom.Memory))
+	}
+	return out
+}
+
+func (r *WorkspaceReconciler) applyComputeQueuePair(
+	ctx context.Context, kv kf.KueueVersions, ws *v1.Workspace, ns, qName, qClass string,
+	flavors []any, res *queueReconcileResult, wantLQs, wantCQs map[string]bool,
+	isDefault bool, extraAnn map[string]string,
+) error {
+	cqName := naming.QueueClusterQueue(ns, qName)
+	within, reclaim := policyLowerPrio, policyAny
+	if strings.EqualFold(qClass, queueClassSpot) {
+		within, reclaim = policyNever, policyNever
+	}
+	labels := toAny(workspaceLabels(ws))
+	labels[naming.LabelQueueClass] = qClass
+	spec := map[string]any{
+		keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
+		keyQueueingStrategy:  queueingBestEffort,
+		keyPreemption: map[string]any{
+			keyReclaimWithinCohort: reclaim,
+			keyWithinClusterQueue:  within,
+		},
+		keyResourceGroups: []any{map[string]any{
+			keyCoveredResources: []any{string(instancetype.ResourceGPU), keyCPU, keyMemory},
+			keyFlavors:          flavors,
+		}},
+	}
+	setCohortField(spec, kv.ClusterQueue, naming.ComputeCohort)
+	applyStopPolicy(spec, ws.Spec.Suspend)
+
+	cq := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName:     cqName,
+			naming.KeyLabels:   labels,
+			keyOwnerReferences: []any{ownerRef(ws)},
+		},
+		naming.KeySpec: spec,
+	}}
+	cq.SetGroupVersionKind(kv.ClusterQueue)
+	if err := apply(ctx, r.Client, cq); err != nil {
+		return fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
+	}
+	lq := buildLocalQueue(kv.LocalQueue, ws, ns, qName, cqName, "", "", extraAnn)
+	if err := apply(ctx, r.Client, lq); err != nil {
+		return fmt.Errorf("apply LocalQueue %s: %w", qName, err)
+	}
+	wantCQs[cqName] = true
+	wantLQs[qName] = true
+	if isDefault {
+		res.defaultCQ = cqName
+		res.defaultLQ = qName
+	}
+	state, running, pending, admittedGPU, byFlavor := r.readLiveQueueCounters(
+		ctx, kv.ClusterQueue, cqName, ws.Spec.Suspend,
+	)
+	if !strings.EqualFold(qClass, queueClassSpot) {
+		recordAllocated(res.allocatedGPUs, byFlavor)
+	}
+	res.queues = append(res.queues, v1.QueueStatus{
+		Name:         qName,
+		QueueClass:   qClass,
+		ClusterQueue: cqName,
+		State:        state,
+		RunningJobs:  running,
+		PendingJobs:  pending,
+		AdmittedGPU:  admittedGPU,
+		Spot:         strings.EqualFold(qClass, queueClassSpot),
+	})
+	return nil
+}
+
+func recordAllocated(dst map[string]int32, byFlavor map[string]int32) {
+	if len(byFlavor) == 0 {
+		return
+	}
+	maps.Copy(dst, byFlavor)
+}
+
+func computeResourceFlavor(
+	gvk schema.GroupVersionKind, flavorName, gpuSlug string, rdma bool, prov string,
+) *unstructured.Unstructured {
+	rdmaVal := "false"
+	if rdma {
+		rdmaVal = valueTrue
+	}
+	u := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName:   flavorName,
+			naming.KeyLabels: map[string]any{naming.LabelManagedBy: naming.ManagedBy},
+		},
+		naming.KeySpec: map[string]any{
+			keyNodeLabels: map[string]any{
+				naming.LabelGPUModel:             gpuSlug,
+				naming.LabelNetworkRDMA:          rdmaVal,
+				naming.LabelCapacityProvisioning: prov,
+			},
+		},
+	}}
+	u.SetGroupVersionKind(gvk)
+	return u
+}
+
+func buildComputeCohort(gvk schema.GroupVersionKind, fams []computeFamily, cfg *platform.Config) *unstructured.Unstructured {
+	flavors := make([]any, 0, len(fams))
+	for _, fam := range fams {
+		flavors = append(flavors, computeFlavorObj(fam.odFlavor, 0, nil, nil, cfg.DefaultQuota.Headroom.CPU, cfg.DefaultQuota.Headroom.Memory))
+	}
+	u := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName:   naming.ComputeCohort,
+			naming.KeyLabels: map[string]any{naming.LabelManagedBy: naming.ManagedBy},
+		},
+		naming.KeySpec: map[string]any{
+			keyResourceGroups: []any{map[string]any{
+				keyCoveredResources: []any{string(instancetype.ResourceGPU), keyCPU, keyMemory},
+				keyFlavors:          flavors,
+			}},
+		},
+	}}
+	u.SetGroupVersionKind(gvk)
+	return u
+}
+
+func (r *WorkspaceReconciler) pruneStaleQueues(
+	ctx context.Context, kv kf.KueueVersions, ws *v1.Workspace, ns string, wantLQs, wantCQs map[string]bool,
+) error {
+	sel := client.MatchingLabels{naming.LabelWorkspace: ws.Name}
 	lqs := &unstructured.UnstructuredList{}
-	lqs.SetGroupVersionKind(kf.LocalQueueGVK.GroupVersion().WithKind(kf.LocalQueueGVK.Kind + "List"))
+	lqs.SetGroupVersionKind(kv.LocalQueue.GroupVersion().WithKind("LocalQueueList"))
 	if err := r.List(ctx, lqs, client.InNamespace(ns), sel); err != nil && !meta.IsNoMatchError(err) {
 		return err
 	}
@@ -601,7 +1051,7 @@ func (r *ProjectReconciler) pruneStaleQueues(
 	}
 
 	cqs := &unstructured.UnstructuredList{}
-	cqs.SetGroupVersionKind(kf.ClusterQueueGVK.GroupVersion().WithKind(kf.ClusterQueueGVK.Kind + "List"))
+	cqs.SetGroupVersionKind(kv.ClusterQueue.GroupVersion().WithKind("ClusterQueueList"))
 	if err := r.List(ctx, cqs, sel); err != nil && !meta.IsNoMatchError(err) {
 		return err
 	}
@@ -615,10 +1065,16 @@ func (r *ProjectReconciler) pruneStaleQueues(
 	return nil
 }
 
-func (r *ProjectReconciler) deleteAllProjectClusterQueues(ctx context.Context, p *v1.Project, ns string) error {
+func (r *WorkspaceReconciler) deleteAllWorkspaceClusterQueues(
+	ctx context.Context, ws *v1.Workspace, ns string,
+) error {
+	kv, ok := r.resolveKueue()
+	if !ok {
+		kv = kf.KueueVersions{ClusterQueue: kf.ClusterQueueGVK}
+	}
 	cqs := &unstructured.UnstructuredList{}
-	cqs.SetGroupVersionKind(kf.ClusterQueueGVK.GroupVersion().WithKind(kf.ClusterQueueGVK.Kind + "List"))
-	if err := r.List(ctx, cqs, client.MatchingLabels{naming.LabelProject: p.Name}); err != nil {
+	cqs.SetGroupVersionKind(kv.ClusterQueue.GroupVersion().WithKind("ClusterQueueList"))
+	if err := r.List(ctx, cqs, client.MatchingLabels{naming.LabelWorkspace: ws.Name}); err != nil {
 		if meta.IsNoMatchError(err) {
 			return nil
 		}
@@ -629,9 +1085,8 @@ func (r *ProjectReconciler) deleteAllProjectClusterQueues(ctx context.Context, p
 			return err
 		}
 	}
-	// Also delete the default ClusterQueue by name in case it was not yet indexed in cache.
 	cq := &unstructured.Unstructured{}
-	cq.SetGroupVersionKind(kf.ClusterQueueGVK)
+	cq.SetGroupVersionKind(kv.ClusterQueue)
 	cq.SetName(naming.ClusterQueue(ns))
 	if err := r.Delete(ctx, cq); err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
 		return err

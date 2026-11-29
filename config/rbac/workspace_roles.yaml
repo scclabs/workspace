@@ -70,11 +70,6 @@ rules:
 - apiGroups: [""]
   resources: [pods/exec]
   verbs: [create]
-- apiGroups: [""]
-  # Registry robot credentials only; isolates other project Secrets from edit members.
-  resources: [secrets]
-  resourceNames: [workspace-registry]
-  verbs: [get]
 - apiGroups: [events.k8s.io]
   resources: [events]
   verbs: [get, list, watch]

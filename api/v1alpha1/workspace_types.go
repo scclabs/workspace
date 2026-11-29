@@ -23,7 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// GPUQuota is the number of GPUs of one class a project may run at once.
+// GPUQuota is the number of GPUs of one class a Workspace may run at once.
 type GPUQuota struct {
 	// class is the InstanceType GPU class, e.g. rtx-5090.
 	// +required
@@ -49,28 +49,38 @@ type StorageClassQuota struct {
 	Volumes *int32 `json:"volumes,omitempty"`
 }
 
-// ProjectQuota limits what a project may run and store. Unset fields take the
-// platform defaults.
-type ProjectQuota struct {
+// WorkspaceQuota limits what a Workspace may run and store. Unset fields take
+// platform defaults where applicable.
+type WorkspaceQuota struct {
 	// gpus is the GPU quota per GPU class in the default ResourcePool when
-	// poolQuotas is unset. CPU and memory quotas follow from the per-GPU slice
-	// of each class. Jobs over quota wait in the queue.
+	// poolQuotas and computeQuotas are unset.
 	// +optional
 	// +listType=map
 	// +listMapKey=class
 	GPUs []GPUQuota `json:"gpus,omitempty"`
+	// cpu sets an explicit CPU request ceiling across the namespace.
+	// +optional
+	CPU *resource.Quantity `json:"cpu,omitempty"`
+	// memory sets an explicit memory request ceiling across the namespace.
+	// +optional
+	Memory *resource.Quantity `json:"memory,omitempty"`
 	// storage is the total requested size of all volumes.
 	// +optional
 	Storage *resource.Quantity `json:"storage,omitempty"`
+	// maxStorageGiB caps persistent and shared storage in GiB when storage is unset (0 means default/unlimited).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxStorageGiB int32 `json:"maxStorageGiB,omitempty"`
 	// volumes is the maximum number of volumes (PVCs).
 	// +optional
 	Volumes *int32 `json:"volumes,omitempty"`
 	// pods is the maximum number of pods.
 	// +optional
 	Pods *int32 `json:"pods,omitempty"`
-	// registryStorage is the Harbor project storage quota; unset uses platform default (unlimited if unset there).
+	// maxPods caps simultaneously running pods in the workspace namespace when pods is unset.
+	// +kubebuilder:validation:Minimum=0
 	// +optional
-	RegistryStorage *resource.Quantity `json:"registryStorage,omitempty"`
+	MaxPods int32 `json:"maxPods,omitempty"`
 	// storageClasses limits capacity and PVC count per StorageClass.
 	// +optional
 	// +listType=map
@@ -81,7 +91,7 @@ type ProjectQuota struct {
 	ExtendedResources corev1.ResourceList `json:"extendedResources,omitempty"`
 }
 
-// PoolQuota binds a Project to a specific ResourcePool with pool-scoped limits.
+// PoolQuota binds a Workspace to a specific ResourcePool with pool-scoped limits.
 type PoolQuota struct {
 	// pool is the ResourcePool name (e.g. default, llm-exclusive, dev-shared).
 	// +required
@@ -96,21 +106,79 @@ type PoolQuota struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	MaxSandboxes *int32 `json:"maxSandboxes,omitempty"`
-	// borrowingLimit limits how many extra GPUs this Project may borrow from the pool's Cohort.
+	// borrowingLimit limits how many extra GPUs this Workspace may borrow from the pool's Cohort.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	BorrowingLimit *int32 `json:"borrowingLimit,omitempty"`
-	// lendingLimit limits how many unused nominal GPUs this Project may lend within the pool's Cohort.
+	// lendingLimit limits how many unused nominal GPUs this Workspace may lend within the pool's Cohort.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	LendingLimit *int32 `json:"lendingLimit,omitempty"`
+}
+
+// WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
+// accelerator family inside the shared compute cohort.
+type WorkspaceComputeQuota struct {
+	// gpuModel is the normalized accelerator family slug (e.g. "h800", "rtx-5090", "cpu").
+	// +kubebuilder:validation:MinLength=1
+	GPUModel string `json:"gpuModel"`
+	// rdma distinguishes RDMA-capable fabric nodes from non-RDMA nodes.
+	// +optional
+	RDMA bool `json:"rdma,omitempty"`
+	// guaranteedGPUs is the logical nominalQuota protected from eviction (0 = pure elastic).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	GuaranteedGPUs int32 `json:"guaranteedGPUs,omitempty"`
+	// borrowLimitGPUs caps additional GPUs borrowed from the shared cohort (nil = unlimited, 0 = forbid borrowing).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	BorrowLimitGPUs *int32 `json:"borrowLimitGPUs,omitempty"`
+	// lendingLimitGPUs caps how many idle guaranteed GPUs may be lent out (nil = full lending, 0 = exclusive).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	LendingLimitGPUs *int32 `json:"lendingLimitGPUs,omitempty"`
+}
+
+// WorkspaceSpotQuota bounds opportunistic Spot queue consumption for one Workspace.
+type WorkspaceSpotQuota struct {
+	// enabled controls whether the workspace receives a managed "spot" queue (defaults to true).
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// allowTidal includes *-tidal ResourceFlavors in the Spot waterfall (defaults to true).
+	// +optional
+	AllowTidal *bool `json:"allowTidal,omitempty"`
+	// allowIaaSSpot includes *-iaas-spot cloud spot ResourceFlavors at the tail of the waterfall.
+	// +optional
+	AllowIaaSSpot *bool `json:"allowIaaSSpot,omitempty"`
+	// borrowLimitByFlavor caps simultaneous Spot GPUs per hardware family key (e.g. "h800-rdma": 32).
+	// +optional
+	BorrowLimitByFlavor map[string]int32 `json:"borrowLimitByFlavor,omitempty"`
+}
+
+// WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
+// inside a Workspace beyond the built-in queues.
+type WorkspaceSubQueue struct {
+	// name is the Kueue LocalQueue name inside the workspace namespace (must not be "ondemand" or "spot").
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// displayName is an optional human-readable label.
+	// +optional
+	DisplayName string `json:"displayName,omitempty"`
+	// queueClass selects "OnDemand" (default) or "Spot".
+	// +kubebuilder:validation:Enum=OnDemand;Spot
+	// +kubebuilder:default=OnDemand
+	// +optional
+	QueueClass string `json:"queueClass,omitempty"`
+	// borrowLimitByFlavor caps borrowed GPUs per hardware family key (e.g. "h800-rdma": 4).
+	// +optional
+	BorrowLimitByFlavor map[string]int32 `json:"borrowLimitByFlavor,omitempty"`
 }
 
 // SpotConfig enables preemptible Spot workloads that borrow idle capacity from
 // Exclusive ResourcePools with spotPolicy.lendIdleToSpot enabled.
 // +kubebuilder:validation:XValidation:rule="!has(self.maxQueueDuration) || (duration(self.maxQueueDuration) >= duration('1h') && duration(self.maxQueueDuration) <= duration('12h'))",message="spot.maxQueueDuration must be between 1h and 12h"
 type SpotConfig struct {
-	// enabled allows members to submit workloads to the project's spot LocalQueue.
+	// enabled allows workloads to submit to the workspace's spot LocalQueue.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 	// gpus sets the maximum concurrent Spot GPUs per GPU class.
@@ -128,7 +196,7 @@ type SpotConfig struct {
 	MaxRequeueCount *int32 `json:"maxRequeueCount,omitempty"`
 }
 
-// SharedVolumeSpec configures the project-scoped RWX shared PersistentVolumeClaim.
+// SharedVolumeSpec configures the workspace-scoped RWX shared PersistentVolumeClaim.
 type SharedVolumeSpec struct {
 	// enabled overrides the platform default for provisioning the workspace-shared PVC.
 	// +optional
@@ -142,7 +210,7 @@ type SharedVolumeSpec struct {
 }
 
 // PublicDatasetRef projects a platform-defined read-only dataset or base model
-// volume descriptor into the project namespace.
+// volume descriptor into the workspace namespace.
 type PublicDatasetRef struct {
 	// name is the platform dataset name defined in workspace-platform config.
 	// +required
@@ -153,115 +221,122 @@ type PublicDatasetRef struct {
 	MountPath string `json:"mountPath,omitempty"`
 }
 
-// NetworkIsolation selects the network policy of a project namespace.
+// NetworkIsolation selects the network policy of a workspace namespace.
 // +kubebuilder:validation:Enum=Isolated;None
 type NetworkIsolation string
 
 const (
-	// NetworkIsolated only admits traffic from the same project and platform namespaces.
+	// NetworkIsolated only admits traffic from the same workspace and platform namespaces.
 	NetworkIsolated NetworkIsolation = "Isolated"
 	// NetworkNone applies no policy.
 	NetworkNone NetworkIsolation = "None"
 )
 
-// ProjectNetwork configures network isolation.
-type ProjectNetwork struct {
+// EgressMode controls outbound traffic from workspace pods.
+// +kubebuilder:validation:Enum=AllowAll;Allowlist;Blocklist;DenyAll
+type EgressMode string
+
+const (
+	EgressModeAllowAll  EgressMode = "AllowAll"
+	EgressModeAllowlist EgressMode = "Allowlist"
+	EgressModeBlocklist EgressMode = "Blocklist"
+	EgressModeDenyAll   EgressMode = "DenyAll"
+)
+
+// WorkspaceNetworkSpec configures network isolation and egress rules.
+type WorkspaceNetworkSpec struct {
 	// isolation defaults to Isolated.
 	// +optional
 	// +kubebuilder:default=Isolated
 	Isolation NetworkIsolation `json:"isolation,omitempty"`
-	// denyInternet blocks egress outside the project (DNS and platform internal allowlists stay allowed).
+	// isolateCrossWorkspace blocks east-west traffic between distinct Workspaces (defaults to true when nil).
+	// +optional
+	IsolateCrossWorkspace *bool `json:"isolateCrossWorkspace,omitempty"`
+	// egressMode controls outbound traffic: AllowAll (default), Allowlist, Blocklist, or DenyAll.
+	// +kubebuilder:default=AllowAll
+	// +optional
+	EgressMode EgressMode `json:"egressMode,omitempty"`
+	// denyInternet blocks egress outside the workspace (DNS and platform internal allowlists stay allowed).
+	// Equivalent to EgressMode=DenyAll when egressMode is AllowAll/empty.
 	// +optional
 	DenyInternet bool `json:"denyInternet,omitempty"`
+	// egressAllowCIDRs lists outbound IP/CIDR allowlist entries (applied when egressMode is Allowlist).
+	// +optional
+	EgressAllowCIDRs []string `json:"egressAllowCIDRs,omitempty"`
+	// egressAllowDomains lists outbound DNS/wildcard patterns (enforced via CiliumNetworkPolicy toFQDNs).
+	// +optional
+	EgressAllowDomains []string `json:"egressAllowDomains,omitempty"`
+	// egressDenyCIDRs lists outbound IP/CIDR blocklist entries (deny always overrides allow).
+	// +optional
+	EgressDenyCIDRs []string `json:"egressDenyCIDRs,omitempty"`
 }
 
-// MemberRole is the access level of a project member.
-// +kubebuilder:validation:Enum=admin;edit;view
-type MemberRole string
-
-const (
-	// RoleAdmin manages workloads, shared configs and project membership metadata
-	// without modifying quotas or network isolation.
-	RoleAdmin MemberRole = "admin"
-	// RoleEdit manages jobs, templates, volumes, files and images.
-	RoleEdit MemberRole = "edit"
-	// RoleView is read-only and cannot read Secrets.
-	RoleView MemberRole = "view"
-)
-
-// MemberKind identifies the RBAC subject kind of a project member.
-// +kubebuilder:validation:Enum=ServiceAccount;User;Group
-type MemberKind string
-
-const (
-	// MemberServiceAccount creates a managed ServiceAccount and token Secret in the members namespace.
-	MemberServiceAccount MemberKind = "ServiceAccount"
-	// MemberUser binds an external OIDC/SSO user directly via RBAC without issuing a static SA token.
-	MemberUser MemberKind = "User"
-	// MemberGroup binds an external OIDC/SSO group directly via RBAC without issuing a static SA token.
-	MemberGroup MemberKind = "Group"
-)
-
-// Member is a user or group of the project. ServiceAccount members get a
-// ServiceAccount in the platform members namespace and a token that the admin
-// exports as a kubeconfig. User and Group members bind directly to OIDC subjects.
-// +kubebuilder:validation:XValidation:rule="!has(self.kind) || self.kind != 'ServiceAccount' || size(self.name) <= 40",message="ServiceAccount member name must be at most 40 characters"
-type Member struct {
-	// name identifies the member within the project (or the OIDC User/Group subject name).
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=128
-	Name string `json:"name"`
-	// kind selects ServiceAccount (default), User, or Group.
-	// +optional
-	// +kubebuilder:default=ServiceAccount
-	Kind MemberKind `json:"kind,omitempty"`
-	// +optional
-	// +kubebuilder:default=edit
-	Role MemberRole `json:"role,omitempty"`
-}
-
-// DeletionPolicy decides what happens to project data when the Project is deleted.
+// DeletionPolicy decides what happens to workspace data when the Workspace is deleted.
 // +kubebuilder:validation:Enum=Retain;Delete
 type DeletionPolicy string
 
 const (
-	// DeletionRetain revokes access but keeps the namespace and registry project.
+	// DeletionRetain revokes management finalizers but keeps the namespace.
 	DeletionRetain DeletionPolicy = "Retain"
-	// DeletionDelete removes the namespace (with all volumes) and registry project.
+	// DeletionDelete removes the namespace (with all volumes) upon deletion.
 	DeletionDelete DeletionPolicy = "Delete"
 )
 
-// ProjectSpec defines the desired state of Project.
-type ProjectSpec struct {
-	// displayName is shown in the GUI.
+// WorkspaceSpec defines the desired state of Workspace.
+type WorkspaceSpec struct {
+	// displayName is shown in the UI.
 	// +optional
 	DisplayName string `json:"displayName,omitempty"`
+	// namespace explicitly selects the target Kubernetes Namespace name.
+	// Empty defaults to platform namespacePrefix + workspace name (1:1 by default).
 	// +optional
-	Quota ProjectQuota `json:"quota,omitempty"`
-	// poolQuotas binds this project to one or more ResourcePools with pool-scoped quotas.
-	// When empty, quota.gpus applies to the built-in default pool for backward compatibility.
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace,omitempty"`
+	// suspend freezes workloads in the workspace (pods=0 in ResourceQuota and Hold
+	// stopPolicy on Kueue ClusterQueues) without deleting persistent storage.
+	// +optional
+	Suspend bool `json:"suspend,omitempty"`
+	// resourcePools lists physical ResourcePool names this workspace may target
+	// (empty allows all Public pools and explicitly allowed Restricted pools).
+	// +optional
+	ResourcePools []string `json:"resourcePools,omitempty"`
+	// storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
+	// (empty allows all StorageClasses).
+	// +optional
+	StoragePools []string `json:"storagePools,omitempty"`
+	// +optional
+	Quota WorkspaceQuota `json:"quota,omitempty"`
+	// poolQuotas binds this workspace to one or more ResourcePools with pool-scoped quotas.
 	// +optional
 	// +listType=map
 	// +listMapKey=pool
 	PoolQuotas []PoolQuota `json:"poolQuotas,omitempty"`
+	// computeQuotas declares per-accelerator logical guaranteed GPUs, borrowing limits,
+	// and lending limits in the shared compute cohort.
+	// +optional
+	ComputeQuotas []WorkspaceComputeQuota `json:"computeQuotas,omitempty"`
 	// spot enables preemptible Spot workloads borrowing idle capacity from lending Exclusive pools.
 	// +optional
 	Spot *SpotConfig `json:"spot,omitempty"`
-	// sharedVolume configures the default RWX shared PersistentVolumeClaim in the project namespace.
+	// spotQuota configures opportunistic Spot queue caps and overflow tiers (ondemand/tidal/iaas-spot).
+	// +optional
+	SpotQuota *WorkspaceSpotQuota `json:"spotQuota,omitempty"`
+	// subQueues declares optional extra LocalQueue/ClusterQueue lanes inside the workspace.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	SubQueues []WorkspaceSubQueue `json:"subQueues,omitempty"`
+	// sharedVolume configures the default RWX shared PersistentVolumeClaim in the workspace namespace.
 	// +optional
 	SharedVolume *SharedVolumeSpec `json:"sharedVolume,omitempty"`
-	// publicDatasets lists platform-defined read-only datasets projected into the project namespace.
+	// publicDatasets lists platform-defined read-only datasets projected into the workspace namespace.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
 	PublicDatasets []PublicDatasetRef `json:"publicDatasets,omitempty"`
 	// +optional
-	Network ProjectNetwork `json:"network,omitempty"`
-	// +optional
-	// +listType=map
-	// +listMapKey=name
-	Members []Member `json:"members,omitempty"`
+	Network WorkspaceNetworkSpec `json:"network,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
 	// purged, unless a volume sets its own expiry. Defaults to the platform setting.
 	// +optional
@@ -272,35 +347,33 @@ type ProjectSpec struct {
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
 }
 
-// MemberStatus reports the credentials or subject binding of a member.
-type MemberStatus struct {
-	Name string `json:"name"`
-	// kind is ServiceAccount, User or Group.
-	// +optional
-	Kind MemberKind `json:"kind,omitempty"`
-	// namespace of the ServiceAccount (the platform members namespace; empty for User/Group).
-	// +optional
-	Namespace string `json:"namespace,omitempty"`
-	// serviceAccount of the member (empty for User/Group).
-	// +optional
-	ServiceAccount string `json:"serviceAccount,omitempty"`
-	// tokenSecret holds the long-lived token (kubernetes.io/service-account-token; empty for User/Group).
-	// +optional
-	TokenSecret string `json:"tokenSecret,omitempty"`
-}
-
-// QueueStatus reports one Kueue LocalQueue available inside the project namespace.
+// QueueStatus reports one Kueue LocalQueue available inside the workspace namespace.
 type QueueStatus struct {
-	// name is the LocalQueue name inside the project namespace.
+	// name is the LocalQueue name inside the workspace namespace.
 	Name string `json:"name"`
-	// pool is the backing ResourcePool name (empty for cross-pool Spot queue).
+	// pool is the backing ResourcePool name (empty for cohort/spot queues).
 	// +optional
 	Pool string `json:"pool,omitempty"`
 	// mode is Exclusive or Shared.
 	// +optional
 	Mode ResourcePoolMode `json:"mode,omitempty"`
+	// queueClass distinguishes "OnDemand" from "Spot".
+	// +optional
+	QueueClass string `json:"queueClass,omitempty"`
 	// clusterQueue is the backing Kueue ClusterQueue name.
 	ClusterQueue string `json:"clusterQueue"`
+	// state is Open | Closed | Suspended as projected from Kueue.
+	// +optional
+	State string `json:"state,omitempty"`
+	// runningJobs counts currently admitted workloads on this queue.
+	// +optional
+	RunningJobs int32 `json:"runningJobs,omitempty"`
+	// pendingJobs counts waiting workloads on this queue.
+	// +optional
+	PendingJobs int32 `json:"pendingJobs,omitempty"`
+	// admittedGPU is the total GPU count reserved by admitted workloads.
+	// +optional
+	AdmittedGPU int32 `json:"admittedGPU,omitempty"`
 	// spot marks a preemptible Spot queue.
 	// +optional
 	Spot bool `json:"spot,omitempty"`
@@ -309,21 +382,14 @@ type QueueStatus struct {
 	AllowedWorkloads []WorkloadKind `json:"allowedWorkloads,omitempty"`
 }
 
-// RegistryStatus reports the Harbor project of a project.
-type RegistryStatus struct {
-	// project is the Harbor project name.
-	Project string `json:"project,omitempty"`
-	// url is the push prefix, e.g. cr.example.com:7443/project-foo.
-	URL string `json:"url,omitempty"`
-	// secret in the project namespace holds the robot account (dockerconfigjson).
-	Secret string `json:"secret,omitempty"`
-}
-
-// ProjectStatus defines the observed state of Project.
-type ProjectStatus struct {
+// WorkspaceStatus defines the observed state of Workspace.
+type WorkspaceStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-	// namespace backing the project.
+	// phase is Pending | Running | Suspended | Failed.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// namespace backing the workspace.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
 	// clusterQueue is the default Kueue ClusterQueue enforcing the GPU quota.
@@ -332,71 +398,72 @@ type ProjectStatus struct {
 	// localQueue is the default queue jobs in the namespace submit to.
 	// +optional
 	LocalQueue string `json:"localQueue,omitempty"`
-	// queues lists all Kueue LocalQueues provisioned for this project (per pool and spot).
+	// queues lists all Kueue LocalQueues provisioned for this workspace.
 	// +optional
 	Queues []QueueStatus `json:"queues,omitempty"`
+	// allocatedGPUs tracks active non-Spot GPU allocations per hardware family key.
+	// +optional
+	AllocatedGPUs map[string]int32 `json:"allocatedGPUs,omitempty"`
 	// sharedVolume is the name of the provisioned RWX shared PVC, if enabled.
 	// +optional
 	SharedVolume string `json:"sharedVolume,omitempty"`
-	// datasets lists the public dataset descriptors projected into this project.
+	// datasets lists the public dataset descriptors projected into this workspace.
 	// +optional
 	Datasets []string `json:"datasets,omitempty"`
-	// +optional
-	Registry RegistryStatus `json:"registry,omitzero"`
-	// +optional
-	Members []MemberStatus `json:"members,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// Condition types of a Project.
+// Condition types of a Workspace.
 const (
-	ConditionReady    = "Ready"
-	ConditionRegistry = "RegistryReady"
+	ConditionReady   = "Ready"
+	ConditionQuota   = "QuotaReady"
+	ConditionNetwork = "NetworkIsolationReady"
+	ConditionQueues  = "QueuesProjected"
 )
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Cluster,shortName=fws,categories=project
+// +kubebuilder:resource:scope=Cluster,shortName=ws,categories=workspace
 // +kubebuilder:printcolumn:name="Namespace",type=string,JSONPath=`.status.namespace`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Isolation",type=string,JSONPath=`.spec.network.isolation`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
-// +kubebuilder:printcolumn:name="Registry",type=string,JSONPath=`.status.conditions[?(@.type=="RegistryReady")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name) <= 40",message="project name must be a DNS label of at most 40 characters"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name) <= 40",message="workspace name must be a DNS label of at most 40 characters"
 
-// Project is a tenant: a labelled namespace with quota, network isolation,
-// a Kueue queue, a Harbor project and member credentials.
-type Project struct {
+// Workspace is a tenant boundary: a labelled namespace with ResourceQuota,
+// LimitRange, network isolation, Kueue queues, shared storage and datasets.
+type Workspace struct {
 	metav1.TypeMeta `json:",inline"`
 
 	// metadata is a standard object metadata
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
-	// spec defines the desired state of Project
+	// spec defines the desired state of Workspace
 	// +required
-	Spec ProjectSpec `json:"spec"`
+	Spec WorkspaceSpec `json:"spec"`
 
-	// status defines the observed state of Project
+	// status defines the observed state of Workspace
 	// +optional
-	Status ProjectStatus `json:"status,omitzero"`
+	Status WorkspaceStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true
 
-// ProjectList contains a list of Project
-type ProjectList struct {
+// WorkspaceList contains a list of Workspace.
+type WorkspaceList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`
-	Items           []Project `json:"items"`
+	Items           []Workspace `json:"items"`
 }
 
 func init() {
 	SchemeBuilder.Register(func(s *runtime.Scheme) error {
-		s.AddKnownTypes(SchemeGroupVersion, &Project{}, &ProjectList{})
+		s.AddKnownTypes(SchemeGroupVersion, &Workspace{}, &WorkspaceList{})
 		return nil
 	})
 }

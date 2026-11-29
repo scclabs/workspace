@@ -59,12 +59,12 @@ type InstanceTypeSpec struct {
 	// nodeSelector places workers on nodes matching this instance type.
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
-	// visibility controls which Projects may discover this instance type (Public or Restricted).
+	// visibility controls which Workspaces may discover this instance type (Public or Restricted).
 	// +optional
 	Visibility ResourcePoolVisibility `json:"visibility,omitempty"`
-	// allowedProjects lists Project names permitted when visibility is Restricted.
+	// allowedWorkspaces lists Workspace names permitted when visibility is Restricted.
 	// +optional
-	AllowedProjects []string `json:"allowedProjects,omitempty"`
+	AllowedWorkspaces []string `json:"allowedWorkspaces,omitempty"`
 }
 
 // NodeAvailability is the capacity of one node for an instance type.
@@ -88,7 +88,7 @@ type InstanceTypeStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Cluster,shortName=fit,categories=project
+// +kubebuilder:resource:scope=Cluster,shortName=it,categories=workspace
 // +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.spec.gpu.product`
 // +kubebuilder:printcolumn:name="GPUs",type=integer,JSONPath=`.spec.gpu.count`
 // +kubebuilder:printcolumn:name="CPU",type=string,JSONPath=`.spec.cpu`

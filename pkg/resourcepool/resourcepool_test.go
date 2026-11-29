@@ -208,14 +208,14 @@ func TestFragmentationAwareLaunchable(t *testing.T) {
 	}
 }
 
-func TestProjectAllowedAndEffectiveHelpers(t *testing.T) {
+func TestWorkspaceAllowedAndEffectiveHelpers(t *testing.T) {
 	pub := &v1.ResourcePool{Spec: v1.ResourcePoolSpec{AccessControl: v1.ResourcePoolAccessControl{Visibility: v1.VisibilityPublic}}}
 	res := &v1.ResourcePool{Spec: v1.ResourcePoolSpec{
 		Mode:          v1.PoolModeShared,
-		AccessControl: v1.ResourcePoolAccessControl{Visibility: v1.VisibilityRestricted, AllowedProjects: []string{"demo"}},
+		AccessControl: v1.ResourcePoolAccessControl{Visibility: v1.VisibilityRestricted, AllowedWorkspaces: []string{"demo"}},
 	}}
-	if !ProjectAllowed(pub, "anyone") || !ProjectAllowed(res, "demo") || ProjectAllowed(res, "other") {
-		t.Fatal("ProjectAllowed mismatch")
+	if !WorkspaceAllowed(pub, "anyone") || !WorkspaceAllowed(res, "demo") || WorkspaceAllowed(res, "other") {
+		t.Fatal("WorkspaceAllowed mismatch")
 	}
 	if !slices.Equal(EffectiveAllowedWorkloads(res), []v1.WorkloadKind{v1.WorkloadSandbox}) {
 		t.Fatalf("shared workloads = %+v", EffectiveAllowedWorkloads(res))

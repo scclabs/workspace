@@ -12,13 +12,19 @@ const (
 	LabelManagedBy = "app.kubernetes.io/managed-by"
 	// ManagedBy is the LabelManagedBy value of every object the operator creates.
 	ManagedBy = "workspace"
-	// LabelProject is set on project namespaces and every object the operator
-	// creates for a project (value = Project name).
-	LabelProject = "workspace.wutz.dev/project"
-	// LabelMember is set on member ServiceAccounts and token Secrets.
-	LabelMember = "workspace.wutz.dev/member"
+	// LabelWorkspace is set on workspace namespaces and every object the operator
+	// creates for a Workspace (value = Workspace name).
+	LabelWorkspace = "workspace.wutz.dev/name"
+	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
+	FinalizerWorkspace = "workspace.wutz.dev/workspace"
 	// LabelGPUClass is set on generated InstanceTypes and ResourceFlavors.
 	LabelGPUClass = "workspace.wutz.dev/gpu-class"
+	// LabelGPUModel is the canonical normalized GPU accelerator family (or "cpu").
+	LabelGPUModel = "workspace.wutz.dev/gpu-model"
+	// LabelNetworkRDMA records whether a pool or node has RDMA fabric ("true" | "false").
+	LabelNetworkRDMA = "workspace.wutz.dev/rdma"
+	// LabelCapacityProvisioning records the provisioning tier on ResourceFlavors.
+	LabelCapacityProvisioning = "workspace.wutz.dev/provisioning"
 	// LabelPool is set on Nodes, ResourceFlavors, LocalQueues and ClusterQueues
 	// to anchor physical compute pool membership.
 	LabelPool = "workspace.wutz.dev/pool"
@@ -27,11 +33,15 @@ const (
 	// PoolModeExclusive and PoolModeShared are the values of LabelPoolMode.
 	PoolModeExclusive = "exclusive"
 	PoolModeShared    = "shared"
+	// LabelQueueClass distinguishes logical workspace queues ("OnDemand" | "Spot").
+	LabelQueueClass = "workspace.wutz.dev/queue-class"
+	// LabelInstanceType selects or records an InstanceType on a Pod.
+	LabelInstanceType = "workspace.wutz.dev/instance-type"
 	// LabelDefaultPool marks the built-in default ResourcePool.
 	LabelDefaultPool = "workspace.wutz.dev/default-pool"
-	// LabelSharedVolume marks the auto-provisioned RWX shared PVC in a project namespace.
+	// LabelSharedVolume marks the auto-provisioned RWX shared PVC in a workspace namespace.
 	LabelSharedVolume = "workspace.wutz.dev/shared-volume"
-	// LabelPublicDataset marks projected public dataset descriptors in a project namespace.
+	// LabelPublicDataset marks projected public dataset descriptors in a workspace namespace.
 	LabelPublicDataset = "workspace.wutz.dev/public-dataset"
 	// LabelTopologyZone is the standard Kubernetes availability zone label.
 	LabelTopologyZone = "topology.kubernetes.io/zone"
@@ -40,14 +50,30 @@ const (
 	LabelGPUMemory  = "nvidia.com/gpu.memory"
 )
 
+// Provisioning tiers and Kueue cohort constants.
+const (
+	ProvisioningOnDemand     = "ondemand"
+	ProvisioningTidal        = "tidal"
+	ProvisioningIaaSSpot     = "iaas-spot"
+	ProvisioningSharedDevBox = "shared-devbox"
+
+	// DefaultBorrowMaxPriorityThreshold isolates full-price elastic workloads
+	// above -100 from cross-tenant borrowing preemption.
+	DefaultBorrowMaxPriorityThreshold int32 = -100
+)
+
 // Taints, extended resources and annotations managed by the operator.
 const (
 	// TaintSharedPool prevents Exclusive workloads from landing on Shared pool nodes.
 	TaintSharedPool = "workspace.wutz.dev/shared-pool"
+	// TaintTidalPool isolates tidal ResourcePool nodes.
+	TaintTidalPool = "workspace.wutz.dev/tidal"
+	// TaintIaaSSpotPool isolates cloud spot VM nodes.
+	TaintIaaSSpotPool = "workspace.wutz.dev/iaas-spot"
 	// ResourceSharedSlot is the logical slot resource used to limit shared sandboxes per node/queue.
 	ResourceSharedSlot = "workspace.wutz.dev/shared-slot"
 
-	// AnnotationTrashRetention propagates Project.Spec.TrashRetention to namespaces and PVCs.
+	// AnnotationTrashRetention propagates Workspace.Spec.TrashRetention to namespaces and PVCs.
 	AnnotationTrashRetention = "workspace.wutz.dev/trash-retention"
 	// AnnotationSpotMaxQueueDuration records Spot single-attempt queue timeout on the spot LocalQueue.
 	AnnotationSpotMaxQueueDuration = "workspace.wutz.dev/spot-max-queue-duration"
@@ -59,29 +85,31 @@ const (
 	AnnotationIdleShutdownEnabled = "workspace.wutz.dev/idle-shutdown-enabled"
 )
 
-// Fixed names inside a project namespace or cluster.
+// Fixed names inside a workspace namespace or cluster.
 const (
-	DefaultPoolName    = "default"
-	LocalQueueName     = "default"
-	SpotQueueName      = "spot"
-	RegistrySecretName = "workspace-registry"
-	NetworkPolicyName  = "workspace-isolation"
-	ResourceQuotaName  = "workspace-quota"
-	LimitRangeName     = "workspace-defaults"
-	SharedVolumeName   = "workspace-shared"
+	DefaultPoolName         = "default"
+	LocalQueueName          = "default"
+	OndemandQueueName       = "ondemand"
+	SpotQueueName           = "spot"
+	NetworkPolicyName       = "workspace-isolation"
+	CiliumNetworkPolicyName = "workspace-cilium-isolation"
+	ResourceQuotaName       = "workspace-quota"
+	LimitRangeName          = "workspace-defaults"
+	SharedVolumeName        = "workspace-shared"
 )
 
-// ClusterRolePrefix + role (admin, edit, view) is bound per member in the project
-// namespace (see config/rbac/workspace_roles.yaml).
-const ClusterRolePrefix = "workspace-"
+// Namespace is the target namespace of a Workspace.
+func Namespace(prefix, workspace string) string { return prefix + workspace }
 
-// Namespace is the namespace of a project.
-func Namespace(prefix, project string) string { return prefix + project }
-
-// ClusterQueue is the default Kueue ClusterQueue of a project.
+// ClusterQueue is the default Kueue ClusterQueue of a Workspace.
 func ClusterQueue(namespace string) string { return namespace }
 
-// PoolClusterQueue is the Kueue ClusterQueue of a project for one ResourcePool.
+// QueueClusterQueue is the ClusterQueue backing a named LocalQueue inside namespace.
+func QueueClusterQueue(namespace, queue string) string {
+	return namespace + "-" + queue
+}
+
+// PoolClusterQueue is the Kueue ClusterQueue of a Workspace for one ResourcePool.
 func PoolClusterQueue(namespace, pool string) string {
 	if pool == "" || pool == DefaultPoolName {
 		return namespace
@@ -89,38 +117,18 @@ func PoolClusterQueue(namespace, pool string) string {
 	return namespace + "-" + pool
 }
 
-// SpotClusterQueue is the preemptible Spot ClusterQueue of a project.
+// SpotClusterQueue is the preemptible Spot ClusterQueue of a Workspace.
 func SpotClusterQueue(namespace string) string { return namespace + "-" + SpotQueueName }
 
 // PoolCohort is the Kueue Cohort shared by ClusterQueues using one ResourcePool.
 func PoolCohort(pool string) string { return "cohort-pool-" + pool }
 
+// ComputeCohort is the cluster-wide shared compute cohort for guaranteed/elastic quotas.
+const ComputeCohort = "cohort-workspace-compute"
+
 // SpotCohort is the Kueue Cohort through which Spot queues borrow idle GPUs
 // from lending Exclusive ResourcePools.
 const SpotCohort = "cohort-workspace-spot"
-
-// ProjectClusterRole is the per-project ClusterRole (and binding) granting
-// members read access to the Project, its ClusterQueue, authorized ResourcePools
-// and cluster-wide catalogues.
-func ProjectClusterRole(project string) string { return "project:project:" + project }
-
-// MemberServiceAccount is the ServiceAccount of a member in the members
-// namespace. Project and member names are DNS labels, so the dot keeps
-// names unique.
-func MemberServiceAccount(project, member string) string { return project + "." + member }
-
-// MemberTokenSecret is the long-lived token Secret of a member.
-func MemberTokenSecret(project, member string) string { return project + "." + member + ".token" }
-
-// MemberRoleBinding binds a member to its role in the project namespace.
-// Non-alphanumeric characters (such as '@' in OIDC emails) are sanitized.
-func MemberRoleBinding(member string) string {
-	s := strings.Trim(nonAlnum.ReplaceAllString(strings.ToLower(member), "-"), "-")
-	if len(s) > 48 {
-		s = strings.TrimRight(s[:48], "-")
-	}
-	return "project-member-" + s
-}
 
 // PublicDatasetConfigMap is the ConfigMap name projecting a platform read-only dataset.
 func PublicDatasetConfigMap(dataset string) string { return "dataset-" + dataset }
@@ -140,6 +148,28 @@ func GPUClass(product string) string {
 	return s
 }
 
+// HardwareFamilyKey returns the normalized hardware family key, e.g. "h800-rdma", "rtx-5090", or "cpu".
+func HardwareFamilyKey(gpuSlug string, rdma bool) string {
+	slug := strings.Trim(nonAlnum.ReplaceAllString(strings.ToLower(gpuSlug), "-"), "-")
+	if slug == "" || slug == "cpu" {
+		return "cpu"
+	}
+	if rdma && !strings.HasSuffix(slug, "-rdma") {
+		return slug + "-rdma"
+	}
+	return slug
+}
+
+// FlavorName returns the canonical ResourceFlavor name for (gpuSlug, rdma, provisioning).
+func FlavorName(gpuSlug string, rdma bool, provisioning string) string {
+	fam := HardwareFamilyKey(gpuSlug, rdma)
+	prov := strings.Trim(nonAlnum.ReplaceAllString(strings.ToLower(provisioning), "-"), "-")
+	if prov == "" {
+		prov = ProvisioningOnDemand
+	}
+	return fam + "-" + prov
+}
+
 // InstanceTypeName is the InstanceType of count GPUs of a class, e.g. rtx-5090.x2.
 func InstanceTypeName(class string, count int32) string {
 	return class + ".x" + itoa(count)
@@ -156,7 +186,7 @@ func CPUInstanceTypeName(cores int32) string {
 }
 
 // ResourceFlavor is the legacy/default Kueue ResourceFlavor of a GPU class.
-func ResourceFlavor(class string) string { return "project-" + class }
+func ResourceFlavor(class string) string { return "workspace-" + class }
 
 // PoolResourceFlavor is the pool-scoped Kueue ResourceFlavor for a GPU class.
 func PoolResourceFlavor(pool, class string) string { return "pool-" + pool + "-" + class }

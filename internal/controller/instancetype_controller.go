@@ -171,7 +171,7 @@ func resourceFlavor(c instancetype.Class) *unstructured.Unstructured {
 			},
 		},
 		naming.KeySpec: map[string]any{
-			"nodeLabels": map[string]any{naming.LabelGPUProduct: c.Product},
+			keyNodeLabels: map[string]any{naming.LabelGPUProduct: c.Product},
 		},
 	}}
 	u.SetGroupVersionKind(kf.ResourceFlavorGVK)

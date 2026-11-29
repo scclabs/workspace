@@ -1,52 +1,37 @@
 apiVersion: workspace.wutz.dev/v1alpha1
-kind: Project
+kind: Workspace
 metadata:
   name: demo
 spec:
-  displayName: Demo project
-  poolQuotas:
-  - pool: llm-exclusive
-    gpus:
-    - class: h100-80gb
-      count: 16
-  - pool: dev-shared
-    maxSandboxes: 8
-  spot:
+  displayName: Demo workspace
+  resourcePools:
+  - default
+  storagePools:
+  - ceph-fs
+  computeQuotas:
+  - gpuModel: h100-80gb
+    guaranteedGPUs: 8
+    borrowLimitGPUs: 8
+  spotQuota:
     enabled: true
-    gpus:
-    - class: h100-80gb
-      count: 8
-    maxQueueDuration: 4h
-    maxRequeueCount: 2
+    allowTidal: true
+  subQueues:
+  - name: eval
+    displayName: Evaluation queue
+    queueClass: OnDemand
   quota:
-    storage: 2Ti
-    volumes: 20
-    registryStorage: 200Gi
+    maxPods: 64
+    maxStorageGiB: 2048
     storageClasses:
     - storageClassName: ceph-fs
       storage: 1Ti
       volumes: 5
-    extendedResources:
-      rdma/rdma_shared_device_a: "16"
   sharedVolume:
     enabled: true
     size: 500Gi
     storageClassName: ceph-fs
-  publicDatasets:
-  - name: imagenet-1k
   network:
     isolation: Isolated
-    denyInternet: true
-  members:
-  - name: alice
-    role: admin
-  - name: bob
-    role: edit
-  - kind: User
-    name: carol@example.com
-    role: view
-  - kind: Group
-    name: ml-researchers
-    role: edit
+    egressMode: AllowAll
   trashRetention: 168h
   deletionPolicy: Retain

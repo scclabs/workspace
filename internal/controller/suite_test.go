@@ -36,22 +36,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	projectv1alpha1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/harbor"
-	"github.com/wutz/workspace/pkg/harbor/harbortest"
+	workspacev1alpha1 "github.com/wutz/workspace/api/v1alpha1"
 	"github.com/wutz/workspace/pkg/platform"
 )
 
-// These tests use Ginkgo (BDD-style Go testing framework). Refer to
-// http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
-
-const configNamespace = "project-system"
+const configNamespace = "workspace-system"
 
 const testPlatformConfig = `
-namespacePrefix: project-
 ingress: {className: nginx, domain: example.com, port: 7443}
-gateway: {name: project-gateway, namespace: project-system, scheme: http, port: 8080}
-registry: {domain: cr.example.com:7443, adminSecret: harbor-admin}
+gateway: {name: workspace-gateway, namespace: workspace-system, scheme: http, port: 8080}
 instanceTypes:
   reserved: {cpu: "8", memory: 64Gi}
   sizes: [1, 2, 4, 8]
@@ -63,12 +56,11 @@ network:
 `
 
 var (
-	ctx        context.Context
-	cancel     context.CancelFunc
-	testEnv    *envtest.Environment
-	cfg        *rest.Config
-	k8sClient  client.Client
-	fakeHarbor *harbortest.Server
+	ctx       context.Context
+	cancel    context.CancelFunc
+	testEnv   *envtest.Environment
+	cfg       *rest.Config
+	k8sClient client.Client
 )
 
 func TestControllers(t *testing.T) {
@@ -83,14 +75,13 @@ var _ = BeforeSuite(func() {
 	ctx, cancel = context.WithCancel(context.TODO())
 
 	var err error
-	err = projectv1alpha1.AddToScheme(scheme.Scheme)
+	err = workspacev1alpha1.AddToScheme(scheme.Scheme)
 	Expect(err).NotTo(HaveOccurred())
 
 	By("bootstrapping test environment")
 	testEnv = &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
-			// Kueue CRDs, and the InstanceType CRD this operator owns, exported from the dev cluster.
 			filepath.Join("testdata", "crds"),
 		},
 		ErrorIfCRDPathMissing: true,
@@ -108,15 +99,10 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(k8sClient).NotTo(BeNil())
 
-	fakeHarbor = harbortest.New("admin", "harbor-pw")
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: configNamespace}})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: configNamespace},
 		Data:       map[string]string{platform.ConfigKey: testPlatformConfig},
-	})).To(Succeed())
-	Expect(k8sClient.Create(ctx, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "harbor-admin", Namespace: configNamespace},
-		StringData: map[string]string{"username": "admin", "password": "harbor-pw"},
 	})).To(Succeed())
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
@@ -129,10 +115,13 @@ var _ = BeforeSuite(func() {
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
 		&ResourcePoolReconciler{Client: mgr.GetClient(), Config: loader, Kueue: true, PriorityClasses: true},
 		&InstanceTypeReconciler{Client: mgr.GetClient(), Config: loader, Kueue: true},
-		&ProjectReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Config: loader, Kueue: true},
-		&RegistryReconciler{
-			Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Config: loader, ConfigNamespace: configNamespace,
-			NewHarbor: func(_ platform.Registry, u, p string) *harbor.Client { return harbor.New(fakeHarbor.URL, u, p, true) },
+		&WorkspaceReconciler{
+			Client:     mgr.GetClient(),
+			APIReader:  mgr.GetAPIReader(),
+			Scheme:     mgr.GetScheme(),
+			RESTMapper: mgr.GetRESTMapper(),
+			Config:     loader,
+			Kueue:      true,
 		},
 	} {
 		Expect(r.SetupWithManager(mgr)).To(Succeed())
@@ -147,15 +136,10 @@ var _ = BeforeSuite(func() {
 var _ = AfterSuite(func() {
 	By("tearing down the test environment")
 	cancel()
-	fakeHarbor.Close()
 	err := testEnv.Stop()
 	Expect(err).NotTo(HaveOccurred())
 })
 
-// getFirstFoundEnvTestBinaryDir locates the first binary in the specified path.
-// ENVTEST-based tests depend on specific binaries, usually located in paths set by
-// controller-runtime. When running tests directly (e.g., via an IDE) without using
-// Makefile targets, the 'BinaryAssetsDirectory' must be explicitly configured.
 func getFirstFoundEnvTestBinaryDir() string {
 	basePath := filepath.Join("..", "..", "bin", "k8s")
 	entries, err := os.ReadDir(basePath)

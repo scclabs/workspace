@@ -12,12 +12,12 @@ spec:
   group: workspace.wutz.dev
   names:
     categories:
-    - project
+    - workspace
     kind: ResourcePool
     listKind: ResourcePoolList
     plural: resourcepools
     shortNames:
-    - frp
+    - rp
     singular: resourcepool
   scope: Cluster
   versions:
@@ -66,12 +66,12 @@ spec:
             description: spec defines the desired state of ResourcePool
             properties:
               accessControl:
-                description: accessControl controls which Projects can discover and
-                  bind to this pool.
+                description: accessControl controls which Workspaces can discover
+                  and bind to this pool.
                 properties:
-                  allowedProjects:
-                    description: allowedProjects lists Project names allowed to use
-                      this pool when visibility is Restricted.
+                  allowedWorkspaces:
+                    description: allowedWorkspaces lists Workspace names allowed to
+                      use this pool when visibility is Restricted.
                     items:
                       type: string
                     type: array
@@ -83,6 +83,10 @@ spec:
                     - Restricted
                     type: string
                 type: object
+              admissionCheck:
+                description: admissionCheck names a Kueue AdmissionCheck attached
+                  to queues consuming this pool.
+                type: string
               allowedWorkloads:
                 description: |-
                   allowedWorkloads restricts which workload categories may run in this pool.
@@ -98,6 +102,10 @@ spec:
                 type: array
               displayName:
                 description: displayName is shown in the UI.
+                type: string
+              gpuModel:
+                description: gpuModel records the normalized accelerator family slug
+                  (e.g. "h800", "rtx-5090", "cpu").
                 type: string
               mode:
                 default: Exclusive
@@ -121,6 +129,18 @@ spec:
                 items:
                   type: string
                 type: array
+              provisioning:
+                description: provisioning declares the physical provisioning tier
+                  (ondemand, tidal, iaas-spot, shared-devbox).
+                enum:
+                - ondemand
+                - tidal
+                - iaas-spot
+                - shared-devbox
+                type: string
+              rdmaEnabled:
+                description: rdmaEnabled marks the pool as having RDMA fabric.
+                type: boolean
               rules:
                 description: rules configures pool-level operational policies such
                   as idle shutdown.
@@ -166,6 +186,28 @@ spec:
                       and reclaimed immediately when guaranteed workloads arrive.
                     type: boolean
                 type: object
+              taints:
+                description: taints declares taints enforced on member nodes and projected
+                  to Kueue flavors.
+                items:
+                  description: ResourcePoolTaint declares a node taint enforced on
+                    nodes in this ResourcePool.
+                  properties:
+                    effect:
+                      default: NoSchedule
+                      description: effect is NoSchedule, PreferNoSchedule or NoExecute.
+                      type: string
+                    key:
+                      description: key is the taint key.
+                      minLength: 1
+                      type: string
+                    value:
+                      description: value is the optional taint value.
+                      type: string
+                  required:
+                  - key
+                  type: object
+                type: array
               zone:
                 description: zone restricts membership to nodes in this availability
                   zone (topology.kubernetes.io/zone).

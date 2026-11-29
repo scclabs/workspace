@@ -16,7 +16,7 @@ rules:
 - apiGroups:
   - workspace.wutz.dev
   resources:
-  - projects
+  - workspaces
   verbs:
   - get
   - list
@@ -24,6 +24,6 @@ rules:
 - apiGroups:
   - workspace.wutz.dev
   resources:
-  - projects/status
+  - workspaces/status
   verbs:
   - get

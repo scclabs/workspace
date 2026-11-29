@@ -12,12 +12,12 @@ spec:
   group: workspace.wutz.dev
   names:
     categories:
-    - project
+    - workspace
     kind: InstanceType
     listKind: InstanceTypeList
     plural: instancetypes
     shortNames:
-    - fit
+    - it
     singular: instancetype
   scope: Cluster
   versions:
@@ -67,9 +67,9 @@ spec:
           spec:
             description: spec defines the desired state of InstanceType
             properties:
-              allowedProjects:
-                description: allowedProjects lists Project names permitted when visibility
-                  is Restricted.
+              allowedWorkspaces:
+                description: allowedWorkspaces lists Workspace names permitted when
+                  visibility is Restricted.
                 items:
                   type: string
                 type: array
@@ -143,7 +143,7 @@ spec:
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
               visibility:
-                description: visibility controls which Projects may discover this
+                description: visibility controls which Workspaces may discover this
                   instance type (Public or Restricted).
                 enum:
                 - Public

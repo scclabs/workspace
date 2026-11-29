@@ -39,33 +39,33 @@ type datasetAccessError struct {
 
 func (e *datasetAccessError) Error() string { return e.msg }
 
-func trashRetentionValue(p *v1.Project, cfg *platform.Config) string {
-	if p.Spec.TrashRetention != nil && p.Spec.TrashRetention.Duration > 0 {
-		return p.Spec.TrashRetention.Duration.String()
+func trashRetentionValue(ws *v1.Workspace, cfg *platform.Config) string {
+	if ws.Spec.TrashRetention != nil && ws.Spec.TrashRetention.Duration > 0 {
+		return ws.Spec.TrashRetention.Duration.String()
 	}
 	return cfg.Storage.DefaultTrashRetention
 }
 
-// reconcileSharedVolume creates the project's default RWX shared PVC when enabled
-// by either the Project spec or the platform default.
-func (r *ProjectReconciler) reconcileSharedVolume(
-	ctx context.Context, p *v1.Project, cfg *platform.Config, ns string,
+// reconcileSharedVolume creates the workspace's default RWX shared PVC when enabled
+// by either the Workspace spec or the platform default.
+func (r *WorkspaceReconciler) reconcileSharedVolume(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) (string, error) {
 	enabled := cfg.Storage.SharedVolume.Enabled
-	if p.Spec.SharedVolume != nil && p.Spec.SharedVolume.Enabled != nil {
-		enabled = *p.Spec.SharedVolume.Enabled
+	if ws.Spec.SharedVolume != nil && ws.Spec.SharedVolume.Enabled != nil {
+		enabled = *ws.Spec.SharedVolume.Enabled
 	}
 	if !enabled {
 		return "", nil
 	}
 
 	size := cfg.Storage.SharedVolume.DefaultSize
-	if p.Spec.SharedVolume != nil && p.Spec.SharedVolume.Size != nil {
-		size = *p.Spec.SharedVolume.Size
+	if ws.Spec.SharedVolume != nil && ws.Spec.SharedVolume.Size != nil {
+		size = *ws.Spec.SharedVolume.Size
 	}
 	sc := cfg.Storage.SharedVolume.StorageClassName
-	if p.Spec.SharedVolume != nil && p.Spec.SharedVolume.StorageClassName != "" {
-		sc = p.Spec.SharedVolume.StorageClassName
+	if ws.Spec.SharedVolume != nil && ws.Spec.SharedVolume.StorageClassName != "" {
+		sc = ws.Spec.SharedVolume.StorageClassName
 	}
 
 	cur := &corev1.PersistentVolumeClaim{}
@@ -86,7 +86,7 @@ func (r *ProjectReconciler) reconcileSharedVolume(
 		return "", err
 	}
 
-	labels := projectLabels(p)
+	labels := workspaceLabels(ws)
 	labels[naming.LabelSharedVolume] = valueTrue
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -94,7 +94,7 @@ func (r *ProjectReconciler) reconcileSharedVolume(
 			Namespace: ns,
 			Labels:    labels,
 			Annotations: map[string]string{
-				naming.AnnotationTrashRetention: trashRetentionValue(p, cfg),
+				naming.AnnotationTrashRetention: trashRetentionValue(ws, cfg),
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
@@ -114,9 +114,9 @@ func (r *ProjectReconciler) reconcileSharedVolume(
 }
 
 // reconcilePublicDatasets validates access and projects platform-level read-only
-// dataset/model descriptors as ConfigMaps in the project namespace.
-func (r *ProjectReconciler) reconcilePublicDatasets(
-	ctx context.Context, p *v1.Project, cfg *platform.Config, ns string,
+// dataset/model descriptors as ConfigMaps in the workspace namespace.
+func (r *WorkspaceReconciler) reconcilePublicDatasets(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) ([]string, error) {
 	catalog := make(map[string]platform.PublicDatasetConfig, len(cfg.Storage.PublicDatasets))
 	for _, ds := range cfg.Storage.PublicDatasets {
@@ -124,8 +124,8 @@ func (r *ProjectReconciler) reconcilePublicDatasets(
 	}
 
 	wantCMs := map[string]bool{}
-	projected := make([]string, 0, len(p.Spec.PublicDatasets))
-	for _, ref := range p.Spec.PublicDatasets {
+	projected := make([]string, 0, len(ws.Spec.PublicDatasets))
+	for _, ref := range ws.Spec.PublicDatasets {
 		ds, ok := catalog[ref.Name]
 		if !ok {
 			return nil, &datasetAccessError{
@@ -133,10 +133,10 @@ func (r *ProjectReconciler) reconcilePublicDatasets(
 				msg:    fmt.Sprintf("public dataset %s is not defined in platform config", ref.Name),
 			}
 		}
-		if len(ds.AllowedProjects) > 0 && !slices.Contains(ds.AllowedProjects, p.Name) {
+		if len(ds.AllowedWorkspaces) > 0 && !slices.Contains(ds.AllowedWorkspaces, ws.Name) {
 			return nil, &datasetAccessError{
 				reason: "DatasetAccessDenied",
-				msg:    fmt.Sprintf("project %s is not allowed to mount public dataset %s", p.Name, ref.Name),
+				msg:    fmt.Sprintf("workspace %s is not allowed to mount public dataset %s", ws.Name, ref.Name),
 			}
 		}
 		mountPath := ref.MountPath
@@ -145,7 +145,7 @@ func (r *ProjectReconciler) reconcilePublicDatasets(
 		}
 		cmName := naming.PublicDatasetConfigMap(ref.Name)
 		wantCMs[cmName] = true
-		labels := projectLabels(p)
+		labels := workspaceLabels(ws)
 		labels[naming.LabelPublicDataset] = ref.Name
 		cm := &corev1.ConfigMap{
 			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
@@ -173,7 +173,7 @@ func (r *ProjectReconciler) reconcilePublicDatasets(
 	// Prune previously projected datasets that are no longer requested.
 	existing := &corev1.ConfigMapList{}
 	if err := r.APIReader.List(ctx, existing, client.InNamespace(ns), client.MatchingLabels{
-		naming.LabelProject: p.Name,
+		naming.LabelWorkspace: ws.Name,
 	}); err != nil {
 		return nil, err
 	}

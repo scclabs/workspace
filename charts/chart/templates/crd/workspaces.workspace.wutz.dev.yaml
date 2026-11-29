@@ -1,35 +1,38 @@
----
+{{- if .Values.crd.enabled }}
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: projects.workspace.wutz.dev
+  name: workspaces.workspace.wutz.dev
 spec:
   group: workspace.wutz.dev
   names:
     categories:
-    - project
-    kind: Project
-    listKind: ProjectList
-    plural: projects
+    - workspace
+    kind: Workspace
+    listKind: WorkspaceList
+    plural: workspaces
     shortNames:
-    - fws
-    singular: project
+    - ws
+    singular: workspace
   scope: Cluster
   versions:
   - additionalPrinterColumns:
     - jsonPath: .status.namespace
       name: Namespace
       type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
     - jsonPath: .spec.network.isolation
       name: Isolation
       type: string
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
-      type: string
-    - jsonPath: .status.conditions[?(@.type=="RegistryReady")].status
-      name: Registry
       type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -38,8 +41,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          Project is a tenant: a labelled namespace with quota, network isolation,
-          a Kueue queue, a Harbor project and member credentials.
+          Workspace is a tenant boundary: a labelled namespace with ResourceQuota,
+          LimitRange, network isolation, Kueue queues, shared storage and datasets.
         properties:
           apiVersion:
             description: |-
@@ -59,8 +62,48 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the desired state of Project
+            description: spec defines the desired state of Workspace
             properties:
+              computeQuotas:
+                description: |-
+                  computeQuotas declares per-accelerator logical guaranteed GPUs, borrowing limits,
+                  and lending limits in the shared compute cohort.
+                items:
+                  description: |-
+                    WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
+                    accelerator family inside the shared compute cohort.
+                  properties:
+                    borrowLimitGPUs:
+                      description: borrowLimitGPUs caps additional GPUs borrowed from
+                        the shared cohort (nil = unlimited, 0 = forbid borrowing).
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    gpuModel:
+                      description: gpuModel is the normalized accelerator family slug
+                        (e.g. "h800", "rtx-5090", "cpu").
+                      minLength: 1
+                      type: string
+                    guaranteedGPUs:
+                      description: guaranteedGPUs is the logical nominalQuota protected
+                        from eviction (0 = pure elastic).
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    lendingLimitGPUs:
+                      description: lendingLimitGPUs caps how many idle guaranteed
+                        GPUs may be lent out (nil = full lending, 0 = exclusive).
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    rdma:
+                      description: rdma distinguishes RDMA-capable fabric nodes from
+                        non-RDMA nodes.
+                      type: boolean
+                  required:
+                  - gpuModel
+                  type: object
+                type: array
               deletionPolicy:
                 default: Retain
                 description: deletionPolicy defaults to Retain.
@@ -69,55 +112,55 @@ spec:
                 - Delete
                 type: string
               displayName:
-                description: displayName is shown in the GUI.
+                description: displayName is shown in the UI.
                 type: string
-              members:
-                items:
-                  description: |-
-                    Member is a user or group of the project. ServiceAccount members get a
-                    ServiceAccount in the platform members namespace and a token that the admin
-                    exports as a kubeconfig. User and Group members bind directly to OIDC subjects.
-                  properties:
-                    kind:
-                      default: ServiceAccount
-                      description: kind selects ServiceAccount (default), User, or
-                        Group.
-                      enum:
-                      - ServiceAccount
-                      - User
-                      - Group
-                      type: string
-                    name:
-                      description: name identifies the member within the project (or
-                        the OIDC User/Group subject name).
-                      maxLength: 128
-                      minLength: 1
-                      type: string
-                    role:
-                      default: edit
-                      description: MemberRole is the access level of a project member.
-                      enum:
-                      - admin
-                      - edit
-                      - view
-                      type: string
-                  required:
-                  - name
-                  type: object
-                  x-kubernetes-validations:
-                  - message: ServiceAccount member name must be at most 40 characters
-                    rule: '!has(self.kind) || self.kind != ''ServiceAccount'' || size(self.name)
-                      <= 40'
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
+              namespace:
+                description: |-
+                  namespace explicitly selects the target Kubernetes Namespace name.
+                  Empty defaults to platform namespacePrefix + workspace name (1:1 by default).
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
               network:
-                description: ProjectNetwork configures network isolation.
+                description: WorkspaceNetworkSpec configures network isolation and
+                  egress rules.
                 properties:
                   denyInternet:
-                    description: denyInternet blocks egress outside the project (DNS
-                      and platform internal allowlists stay allowed).
+                    description: |-
+                      denyInternet blocks egress outside the workspace (DNS and platform internal allowlists stay allowed).
+                      Equivalent to EgressMode=DenyAll when egressMode is AllowAll/empty.
+                    type: boolean
+                  egressAllowCIDRs:
+                    description: egressAllowCIDRs lists outbound IP/CIDR allowlist
+                      entries (applied when egressMode is Allowlist).
+                    items:
+                      type: string
+                    type: array
+                  egressAllowDomains:
+                    description: egressAllowDomains lists outbound DNS/wildcard patterns
+                      (enforced via CiliumNetworkPolicy toFQDNs).
+                    items:
+                      type: string
+                    type: array
+                  egressDenyCIDRs:
+                    description: egressDenyCIDRs lists outbound IP/CIDR blocklist
+                      entries (deny always overrides allow).
+                    items:
+                      type: string
+                    type: array
+                  egressMode:
+                    default: AllowAll
+                    description: 'egressMode controls outbound traffic: AllowAll (default),
+                      Allowlist, Blocklist, or DenyAll.'
+                    enum:
+                    - AllowAll
+                    - Allowlist
+                    - Blocklist
+                    - DenyAll
+                    type: string
+                  isolateCrossWorkspace:
+                    description: isolateCrossWorkspace blocks east-west traffic between
+                      distinct Workspaces (defaults to true when nil).
                     type: boolean
                   isolation:
                     default: Isolated
@@ -128,16 +171,15 @@ spec:
                     type: string
                 type: object
               poolQuotas:
-                description: |-
-                  poolQuotas binds this project to one or more ResourcePools with pool-scoped quotas.
-                  When empty, quota.gpus applies to the built-in default pool for backward compatibility.
+                description: poolQuotas binds this workspace to one or more ResourcePools
+                  with pool-scoped quotas.
                 items:
-                  description: PoolQuota binds a Project to a specific ResourcePool
+                  description: PoolQuota binds a Workspace to a specific ResourcePool
                     with pool-scoped limits.
                   properties:
                     borrowingLimit:
                       description: borrowingLimit limits how many extra GPUs this
-                        Project may borrow from the pool's Cohort.
+                        Workspace may borrow from the pool's Cohort.
                       format: int32
                       minimum: 0
                       type: integer
@@ -146,7 +188,7 @@ spec:
                         pool.
                       items:
                         description: GPUQuota is the number of GPUs of one class a
-                          project may run at once.
+                          Workspace may run at once.
                         properties:
                           class:
                             description: class is the InstanceType GPU class, e.g.
@@ -167,7 +209,7 @@ spec:
                       x-kubernetes-list-type: map
                     lendingLimit:
                       description: lendingLimit limits how many unused nominal GPUs
-                        this Project may lend within the pool's Cohort.
+                        this Workspace may lend within the pool's Cohort.
                       format: int32
                       minimum: 0
                       type: integer
@@ -191,11 +233,11 @@ spec:
                 x-kubernetes-list-type: map
               publicDatasets:
                 description: publicDatasets lists platform-defined read-only datasets
-                  projected into the project namespace.
+                  projected into the workspace namespace.
                 items:
                   description: |-
                     PublicDatasetRef projects a platform-defined read-only dataset or base model
-                    volume descriptor into the project namespace.
+                    volume descriptor into the workspace namespace.
                   properties:
                     mountPath:
                       description: mountPath is an optional preferred mount path hint
@@ -215,9 +257,17 @@ spec:
                 x-kubernetes-list-type: map
               quota:
                 description: |-
-                  ProjectQuota limits what a project may run and store. Unset fields take the
-                  platform defaults.
+                  WorkspaceQuota limits what a Workspace may run and store. Unset fields take
+                  platform defaults where applicable.
                 properties:
+                  cpu:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: cpu sets an explicit CPU request ceiling across the
+                      namespace.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   extendedResources:
                     additionalProperties:
                       anyOf:
@@ -231,10 +281,9 @@ spec:
                   gpus:
                     description: |-
                       gpus is the GPU quota per GPU class in the default ResourcePool when
-                      poolQuotas is unset. CPU and memory quotas follow from the per-GPU slice
-                      of each class. Jobs over quota wait in the queue.
+                      poolQuotas and computeQuotas are unset.
                     items:
-                      description: GPUQuota is the number of GPUs of one class a project
+                      description: GPUQuota is the number of GPUs of one class a Workspace
                         may run at once.
                       properties:
                         class:
@@ -253,18 +302,30 @@ spec:
                     x-kubernetes-list-map-keys:
                     - class
                     x-kubernetes-list-type: map
+                  maxPods:
+                    description: maxPods caps simultaneously running pods in the workspace
+                      namespace when pods is unset.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxStorageGiB:
+                    description: maxStorageGiB caps persistent and shared storage
+                      in GiB when storage is unset (0 means default/unlimited).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  memory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: memory sets an explicit memory request ceiling across
+                      the namespace.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   pods:
                     description: pods is the maximum number of pods.
                     format: int32
                     type: integer
-                  registryStorage:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: registryStorage is the Harbor project storage quota;
-                      unset uses platform default (unlimited if unset there).
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
                   storage:
                     anyOf:
                     - type: integer
@@ -310,9 +371,16 @@ spec:
                     format: int32
                     type: integer
                 type: object
+              resourcePools:
+                description: |-
+                  resourcePools lists physical ResourcePool names this workspace may target
+                  (empty allows all Public pools and explicitly allowed Restricted pools).
+                items:
+                  type: string
+                type: array
               sharedVolume:
                 description: sharedVolume configures the default RWX shared PersistentVolumeClaim
-                  in the project namespace.
+                  in the workspace namespace.
                 properties:
                   enabled:
                     description: enabled overrides the platform default for provisioning
@@ -336,14 +404,14 @@ spec:
                   capacity from lending Exclusive pools.
                 properties:
                   enabled:
-                    description: enabled allows members to submit workloads to the
-                      project's spot LocalQueue.
+                    description: enabled allows workloads to submit to the workspace's
+                      spot LocalQueue.
                     type: boolean
                   gpus:
                     description: gpus sets the maximum concurrent Spot GPUs per GPU
                       class.
                     items:
-                      description: GPUQuota is the number of GPUs of one class a project
+                      description: GPUQuota is the number of GPUs of one class a Workspace
                         may run at once.
                       properties:
                         class:
@@ -378,6 +446,79 @@ spec:
                 - message: spot.maxQueueDuration must be between 1h and 12h
                   rule: '!has(self.maxQueueDuration) || (duration(self.maxQueueDuration)
                     >= duration(''1h'') && duration(self.maxQueueDuration) <= duration(''12h''))'
+              spotQuota:
+                description: spotQuota configures opportunistic Spot queue caps and
+                  overflow tiers (ondemand/tidal/iaas-spot).
+                properties:
+                  allowIaaSSpot:
+                    description: allowIaaSSpot includes *-iaas-spot cloud spot ResourceFlavors
+                      at the tail of the waterfall.
+                    type: boolean
+                  allowTidal:
+                    description: allowTidal includes *-tidal ResourceFlavors in the
+                      Spot waterfall (defaults to true).
+                    type: boolean
+                  borrowLimitByFlavor:
+                    additionalProperties:
+                      format: int32
+                      type: integer
+                    description: 'borrowLimitByFlavor caps simultaneous Spot GPUs
+                      per hardware family key (e.g. "h800-rdma": 32).'
+                    type: object
+                  enabled:
+                    description: enabled controls whether the workspace receives a
+                      managed "spot" queue (defaults to true).
+                    type: boolean
+                type: object
+              storagePools:
+                description: |-
+                  storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
+                  (empty allows all StorageClasses).
+                items:
+                  type: string
+                type: array
+              subQueues:
+                description: subQueues declares optional extra LocalQueue/ClusterQueue
+                  lanes inside the workspace.
+                items:
+                  description: |-
+                    WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
+                    inside a Workspace beyond the built-in queues.
+                  properties:
+                    borrowLimitByFlavor:
+                      additionalProperties:
+                        format: int32
+                        type: integer
+                      description: 'borrowLimitByFlavor caps borrowed GPUs per hardware
+                        family key (e.g. "h800-rdma": 4).'
+                      type: object
+                    displayName:
+                      description: displayName is an optional human-readable label.
+                      type: string
+                    name:
+                      description: name is the Kueue LocalQueue name inside the workspace
+                        namespace (must not be "ondemand" or "spot").
+                      minLength: 1
+                      type: string
+                    queueClass:
+                      default: OnDemand
+                      description: queueClass selects "OnDemand" (default) or "Spot".
+                      enum:
+                      - OnDemand
+                      - Spot
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              suspend:
+                description: |-
+                  suspend freezes workloads in the workspace (pods=0 in ResourceQuota and Hold
+                  stopPolicy on Kueue ClusterQueues) without deleting persistent storage.
+                type: boolean
               trashRetention:
                 description: |-
                   trashRetention is how long deleted volumes are kept before they are
@@ -385,8 +526,15 @@ spec:
                 type: string
             type: object
           status:
-            description: status defines the observed state of Project
+            description: status defines the observed state of Workspace
             properties:
+              allocatedGPUs:
+                additionalProperties:
+                  format: int32
+                  type: integer
+                description: allocatedGPUs tracks active non-Spot GPU allocations
+                  per hardware family key.
+                type: object
               clusterQueue:
                 description: clusterQueue is the default Kueue ClusterQueue enforcing
                   the GPU quota.
@@ -452,7 +600,7 @@ spec:
                 x-kubernetes-list-type: map
               datasets:
                 description: datasets lists the public dataset descriptors projected
-                  into this project.
+                  into this workspace.
                 items:
                   type: string
                 type: array
@@ -460,48 +608,27 @@ spec:
                 description: localQueue is the default queue jobs in the namespace
                   submit to.
                 type: string
-              members:
-                items:
-                  description: MemberStatus reports the credentials or subject binding
-                    of a member.
-                  properties:
-                    kind:
-                      description: kind is ServiceAccount, User or Group.
-                      enum:
-                      - ServiceAccount
-                      - User
-                      - Group
-                      type: string
-                    name:
-                      type: string
-                    namespace:
-                      description: namespace of the ServiceAccount (the platform members
-                        namespace; empty for User/Group).
-                      type: string
-                    serviceAccount:
-                      description: serviceAccount of the member (empty for User/Group).
-                      type: string
-                    tokenSecret:
-                      description: tokenSecret holds the long-lived token (kubernetes.io/service-account-token;
-                        empty for User/Group).
-                      type: string
-                  required:
-                  - name
-                  type: object
-                type: array
               namespace:
-                description: namespace backing the project.
+                description: namespace backing the workspace.
                 type: string
               observedGeneration:
                 format: int64
                 type: integer
+              phase:
+                description: phase is Pending | Running | Suspended | Failed.
+                type: string
               queues:
                 description: queues lists all Kueue LocalQueues provisioned for this
-                  project (per pool and spot).
+                  workspace.
                 items:
                   description: QueueStatus reports one Kueue LocalQueue available
-                    inside the project namespace.
+                    inside the workspace namespace.
                   properties:
+                    admittedGPU:
+                      description: admittedGPU is the total GPU count reserved by
+                        admitted workloads.
+                      format: int32
+                      type: integer
                     allowedWorkloads:
                       description: allowedWorkloads lists permitted workload kinds
                         on this queue.
@@ -525,35 +652,37 @@ spec:
                       - Shared
                       type: string
                     name:
-                      description: name is the LocalQueue name inside the project
+                      description: name is the LocalQueue name inside the workspace
                         namespace.
                       type: string
+                    pendingJobs:
+                      description: pendingJobs counts waiting workloads on this queue.
+                      format: int32
+                      type: integer
                     pool:
                       description: pool is the backing ResourcePool name (empty for
-                        cross-pool Spot queue).
+                        cohort/spot queues).
                       type: string
+                    queueClass:
+                      description: queueClass distinguishes "OnDemand" from "Spot".
+                      type: string
+                    runningJobs:
+                      description: runningJobs counts currently admitted workloads
+                        on this queue.
+                      format: int32
+                      type: integer
                     spot:
                       description: spot marks a preemptible Spot queue.
                       type: boolean
+                    state:
+                      description: state is Open | Closed | Suspended as projected
+                        from Kueue.
+                      type: string
                   required:
                   - clusterQueue
                   - name
                   type: object
                 type: array
-              registry:
-                description: RegistryStatus reports the Harbor project of a project.
-                properties:
-                  project:
-                    description: project is the Harbor project name.
-                    type: string
-                  secret:
-                    description: secret in the project namespace holds the robot account
-                      (dockerconfigjson).
-                    type: string
-                  url:
-                    description: url is the push prefix, e.g. cr.example.com:7443/project-foo.
-                    type: string
-                type: object
               sharedVolume:
                 description: sharedVolume is the name of the provisioned RWX shared
                   PVC, if enabled.
@@ -563,10 +692,11 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: project name must be a DNS label of at most 40 characters
+        - message: workspace name must be a DNS label of at most 40 characters
           rule: self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name)
             <= 40
     served: true
     storage: true
     subresources:
       status: {}
+{{- end }}

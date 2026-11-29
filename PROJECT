@@ -26,7 +26,7 @@ resources:
   controller: true
   domain: wutz.dev
   group: workspace
-  kind: Project
+  kind: Workspace
   path: github.com/wutz/workspace/api/v1alpha1
   version: v1alpha1
 - api:

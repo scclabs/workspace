@@ -55,15 +55,15 @@ type Plan struct {
 	Pools map[string]PoolResult
 }
 
-// ProjectAllowed reports whether project may bind to and view pool.
-func ProjectAllowed(pool *v1.ResourcePool, project string) bool {
+// WorkspaceAllowed reports whether workspace may bind to and view pool.
+func WorkspaceAllowed(pool *v1.ResourcePool, workspace string) bool {
 	if pool == nil {
 		return false
 	}
 	if pool.Spec.AccessControl.Visibility != v1.VisibilityRestricted {
 		return true
 	}
-	return slices.Contains(pool.Spec.AccessControl.AllowedProjects, project)
+	return slices.Contains(pool.Spec.AccessControl.AllowedWorkspaces, workspace)
 }
 
 // EffectiveMode returns the pool's mode, defaulting to Exclusive.
@@ -172,7 +172,7 @@ func isBlockingWorkloadPod(
 	if gpus > 0 || isSharedSlotPod(p, req) {
 		return true
 	}
-	if p.Labels[naming.LabelProject] != "" || managedNamespaces[p.Namespace] {
+	if p.Labels[naming.LabelWorkspace] != "" || managedNamespaces[p.Namespace] {
 		return true
 	}
 	return false

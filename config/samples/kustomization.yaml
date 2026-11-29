@@ -1,5 +1,5 @@
 ## Append samples of your project ##
 resources:
-- project_v1alpha1_project.yaml
+- workspace_v1alpha1_workspace.yaml
 - workspace_v1alpha1_resourcepool.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

@@ -51,14 +51,6 @@ rules:
   verbs:
   - create
 - apiGroups:
-  - ""
-  resources:
-  - secrets
-  resourceNames:
-  - workspace-registry
-  verbs:
-  - get
-- apiGroups:
   - events.k8s.io
   resources:
   - events

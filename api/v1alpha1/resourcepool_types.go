@@ -42,14 +42,14 @@ const (
 	WorkloadInference WorkloadKind = "Inference"
 )
 
-// ResourcePoolVisibility controls which Projects may bind to a ResourcePool or InstanceType.
+// ResourcePoolVisibility controls which Workspaces may bind to a ResourcePool or InstanceType.
 // +kubebuilder:validation:Enum=Public;Restricted
 type ResourcePoolVisibility string
 
 const (
-	// VisibilityPublic allows any Project with quota to use the resource.
+	// VisibilityPublic allows any Workspace with quota to use the resource.
 	VisibilityPublic ResourcePoolVisibility = "Public"
-	// VisibilityRestricted limits usage to Projects listed in allowedProjects.
+	// VisibilityRestricted limits usage to Workspaces listed in allowedWorkspaces.
 	VisibilityRestricted ResourcePoolVisibility = "Restricted"
 )
 
@@ -72,15 +72,29 @@ type ResourcePoolSpotPolicy struct {
 	LendIdleToSpot bool `json:"lendIdleToSpot,omitempty"`
 }
 
-// ResourcePoolAccessControl limits which Projects can see and bind to a ResourcePool.
+// ResourcePoolAccessControl limits which Workspaces can see and bind to a ResourcePool.
 type ResourcePoolAccessControl struct {
 	// visibility defaults to Public.
 	// +optional
 	// +kubebuilder:default=Public
 	Visibility ResourcePoolVisibility `json:"visibility,omitempty"`
-	// allowedProjects lists Project names allowed to use this pool when visibility is Restricted.
+	// allowedWorkspaces lists Workspace names allowed to use this pool when visibility is Restricted.
 	// +optional
-	AllowedProjects []string `json:"allowedProjects,omitempty"`
+	AllowedWorkspaces []string `json:"allowedWorkspaces,omitempty"`
+}
+
+// ResourcePoolTaint declares a node taint enforced on nodes in this ResourcePool.
+type ResourcePoolTaint struct {
+	// key is the taint key.
+	// +kubebuilder:validation:MinLength=1
+	Key string `json:"key"`
+	// value is the optional taint value.
+	// +optional
+	Value string `json:"value,omitempty"`
+	// effect is NoSchedule, PreferNoSchedule or NoExecute.
+	// +kubebuilder:default=NoSchedule
+	// +optional
+	Effect string `json:"effect,omitempty"`
 }
 
 // IdleShutdownRule defines pool-level automatic shutdown policy for idle interactive sandboxes.
@@ -137,12 +151,28 @@ type ResourcePoolSpec struct {
 	// spotPolicy configures idle lending to Spot queues when mode is Exclusive.
 	// +optional
 	SpotPolicy *ResourcePoolSpotPolicy `json:"spotPolicy,omitempty"`
-	// accessControl controls which Projects can discover and bind to this pool.
+	// accessControl controls which Workspaces can discover and bind to this pool.
 	// +optional
 	AccessControl ResourcePoolAccessControl `json:"accessControl,omitempty"`
 	// rules configures pool-level operational policies such as idle shutdown.
 	// +optional
 	Rules *ResourcePoolRules `json:"rules,omitempty"`
+	// taints declares taints enforced on member nodes and projected to Kueue flavors.
+	// +optional
+	Taints []ResourcePoolTaint `json:"taints,omitempty"`
+	// rdmaEnabled marks the pool as having RDMA fabric.
+	// +optional
+	RDMAEnabled bool `json:"rdmaEnabled,omitempty"`
+	// gpuModel records the normalized accelerator family slug (e.g. "h800", "rtx-5090", "cpu").
+	// +optional
+	GPUModel string `json:"gpuModel,omitempty"`
+	// provisioning declares the physical provisioning tier (ondemand, tidal, iaas-spot, shared-devbox).
+	// +kubebuilder:validation:Enum=ondemand;tidal;iaas-spot;shared-devbox
+	// +optional
+	Provisioning string `json:"provisioning,omitempty"`
+	// admissionCheck names a Kueue AdmissionCheck attached to queues consuming this pool.
+	// +optional
+	AdmissionCheck string `json:"admissionCheck,omitempty"`
 }
 
 // ResourcePoolGPUStatus summarizes GPU capacity of one class in a ResourcePool.
@@ -227,7 +257,7 @@ type ResourcePoolStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Cluster,shortName=frp,categories=project
+// +kubebuilder:resource:scope=Cluster,shortName=rp,categories=workspace
 // +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
 // +kubebuilder:printcolumn:name="Nodes",type=integer,JSONPath=`.status.totalNodes`
 // +kubebuilder:printcolumn:name="ReadyNodes",type=integer,JSONPath=`.status.readyNodes`
