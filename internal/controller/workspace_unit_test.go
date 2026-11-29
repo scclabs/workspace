@@ -39,6 +39,15 @@ import (
 func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {
 	cfg := &platform.Config{}
 	cfg.Network.DNSNamespace = "kube-system"
+	cfg.Network.SandboxNamespace = "agent-sandbox-system"
+	cfg.Network.SystemNamespaces = []string{"ingress-nginx", "kubeport-system"}
+	cfg.Network.AllowedEgressNamespaces = []string{"harbor", "kubeport-system"}
+	cfg.Network.AllowedEgressCIDRs = []string{"172.23.0.1/32"}
+	cfg.Gateway.Name = "shared-gw"
+	cfg.Gateway.Namespace = "envoy-gateway-system"
+	cfg.Ingress.Domain = "dev1.example.com"
+	cfg.Ingress.Port = 7443
+
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "ai-team"},
 		Spec: v1.WorkspaceSpec{
@@ -58,12 +67,67 @@ func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {
 	}
 	egress, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egress")
 	s := fmt.Sprint(egress)
-	if !strings.Contains(s, "matchName:pypi.org") || !strings.Contains(s, "matchPattern:*.huggingface.co") || !strings.Contains(s, "10.10.0.0/16") {
-		t.Fatalf("unexpected Cilium egress rules: %s", s)
+	for _, want := range []string{
+		"toEntities:[host]",
+		"port:53",
+		"matchPattern:*",
+		"kube-system",
+		"agent-sandbox-system",
+		"harbor",
+		"envoy-gateway-system",
+		"172.23.0.1/32",
+		"toEntities:[host remote-node cluster]",
+		"port:7443",
+		"matchName:pypi.org",
+		"matchPattern:*.huggingface.co",
+		"10.10.0.0/16",
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q in Cilium egress rules: %s", want, s)
+		}
 	}
 	deny, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egressDeny")
 	if !strings.Contains(fmt.Sprint(deny), "169.254.169.254/32") {
 		t.Fatalf("missing Cilium egressDeny rule: %v", deny)
+	}
+}
+
+func TestCiliumNetworkPolicyModes(t *testing.T) {
+	cfg := &platform.Config{}
+	cfg.Network.DNSNamespace = "kube-system"
+	cfg.Ingress.Domain = "dev1.example.com"
+
+	for _, mode := range []v1.EgressMode{v1.EgressModeAllowAll, v1.EgressModeBlocklist} {
+		ws := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: "team-open"},
+			Spec:       v1.WorkspaceSpec{Network: v1.WorkspaceNetworkSpec{EgressMode: mode}},
+		}
+		cnp := ciliumNetworkPolicy(ws, cfg, "team-open")
+		egress, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egress")
+		s := fmt.Sprint(egress)
+		if !strings.Contains(s, "toEntities:[host]") || !strings.Contains(s, "port:53") {
+			t.Fatalf("%s missing host NodeLocalDNS rule: %s", mode, s)
+		}
+		if !strings.Contains(s, "toEntities:[all]") {
+			t.Fatalf("%s missing toEntities:[all]: %s", mode, s)
+		}
+		if strings.Contains(s, "matchPattern:*") {
+			t.Fatalf("%s should not install DNS L7 proxy interception: %s", mode, s)
+		}
+	}
+
+	wsDeny := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-deny"},
+		Spec:       v1.WorkspaceSpec{Network: v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll}},
+	}
+	cnpDeny := ciliumNetworkPolicy(wsDeny, cfg, "team-deny")
+	egressDeny, _, _ := unstructured.NestedSlice(cnpDeny.Object, "spec", "egress")
+	sDeny := fmt.Sprint(egressDeny)
+	if strings.Contains(sDeny, "toEntities:[all]") || strings.Contains(sDeny, "toEntities:[world]") {
+		t.Fatalf("DenyAll must not allow all/world egress: %s", sDeny)
+	}
+	if !strings.Contains(sDeny, "port:443") {
+		t.Fatalf("DenyAll with empty Ingress.Port should default internal ingress port to 443: %s", sDeny)
 	}
 }
 
