@@ -1,0 +1,15 @@
+{{- if .Values.platform.config }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workspace-platform
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  config.yaml: |
+{{- toYaml .Values.platform.config | nindent 4 }}
+{{- end }}

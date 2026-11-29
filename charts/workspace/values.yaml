@@ -200,3 +200,9 @@ prometheus:
 networkPolicy:
   enabled: false
 
+## Platform-wide configuration ConfigMap rendered optionally in the release namespace.
+##
+platform:
+  ## When non-empty, renders ConfigMap "workspace-platform" with data["config.yaml"].
+  config: {}
+
