@@ -1,13 +1,13 @@
 apiVersion: v2
 name: workspace
-description: Workspace namespaces with quota, network isolation, Kueue queues (optional), members and registries, and GPU InstanceTypes derived from GPU nodes
+description: 多租户 Workspace、算力池（ResourcePool）与 GPU 实例规格（InstanceType）Kubernetes 算子，提供命名空间配额、网络隔离、可选 Kueue 队列与共享存储编排
 home: https://github.com/scclabs/workspace
 sources:
   - https://github.com/scclabs/workspace
 type: application
 
-version: 0.5.2
-appVersion: "0.5.2"
+version: 0.6.0
+appVersion: "0.6.0"
 
 keywords:
   - kubernetes
@@ -15,3 +15,4 @@ keywords:
 
 annotations:
   kubebuilder.io/generated-by: kubebuilder
+  org.opencontainers.image.source: https://github.com/scclabs/workspace
