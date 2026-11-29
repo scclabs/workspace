@@ -31,9 +31,9 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/kf"
-	"github.com/wutz/workspace/pkg/platform"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {

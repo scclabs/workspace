@@ -79,7 +79,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - workspace.wutz.dev
+  - workspace.scclabs.dev
   resources:
   - instancetypes
   - resourcepools
@@ -93,7 +93,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - workspace.wutz.dev
+  - workspace.scclabs.dev
   resources:
   - instancetypes/status
   - resourcepools/status
@@ -103,7 +103,7 @@ rules:
   - patch
   - update
 - apiGroups:
-  - workspace.wutz.dev
+  - workspace.scclabs.dev
   resources:
   - resourcepools/finalizers
   - workspaces/finalizers

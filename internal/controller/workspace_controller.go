@@ -44,12 +44,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/instancetype"
-	"github.com/wutz/workspace/pkg/kf"
-	"github.com/wutz/workspace/pkg/metrics"
-	"github.com/wutz/workspace/pkg/naming"
-	"github.com/wutz/workspace/pkg/platform"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/instancetype"
+	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/metrics"
+	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const (
@@ -92,15 +92,15 @@ type WorkspaceReconciler struct {
 	Kueue bool
 }
 
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=workspaces/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=workspaces/finalizers,verbs=update
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;limitranges;persistentvolumeclaims;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods;nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues;resourceflavors;cohorts,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=instancetypes;resourcepools,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes;resourcepools,verbs=get;list;watch
 
 func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
 	if r.RESTMapper != nil {

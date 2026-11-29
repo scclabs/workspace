@@ -13,13 +13,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/naming"
-	"github.com/wutz/workspace/pkg/platform"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 // GVK of the InstanceType.
-var GVK = schema.GroupVersionKind{Group: "workspace.wutz.dev", Version: "v1alpha1", Kind: "InstanceType"}
+var GVK = schema.GroupVersionKind{Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "InstanceType"}
 
 // ResourceGPU is the NVIDIA device plugin resource.
 const ResourceGPU corev1.ResourceName = "nvidia.com/gpu"
@@ -76,7 +76,7 @@ func quantity(l corev1.ResourceList, name corev1.ResourceName) int64 {
 
 // NodeSchedulable reports whether a node can accept workloads. Unschedulable,
 // NotReady or hardware-fault-tainted nodes return false. When allowSharedPool
-// is true, the workspace.wutz.dev/shared-pool NoSchedule taint is tolerated.
+// is true, the workspace.scclabs.dev/shared-pool NoSchedule taint is tolerated.
 func NodeSchedulable(n *corev1.Node, allowSharedPool bool) bool {
 	if n.Spec.Unschedulable {
 		return false

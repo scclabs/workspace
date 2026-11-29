@@ -2,9 +2,9 @@
 # since it depends on service name and namespace that are out of this kustomize package.
 # It should be run by config/default
 resources:
-- bases/workspace.wutz.dev_instancetypes.yaml
-- bases/workspace.wutz.dev_workspaces.yaml
-- bases/workspace.wutz.dev_resourcepools.yaml
+- bases/workspace.scclabs.dev_instancetypes.yaml
+- bases/workspace.scclabs.dev_workspaces.yaml
+- bases/workspace.scclabs.dev_resourcepools.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

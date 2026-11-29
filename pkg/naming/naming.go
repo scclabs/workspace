@@ -14,35 +14,35 @@ const (
 	ManagedBy = "workspace"
 	// LabelWorkspace is set on workspace namespaces and every object the operator
 	// creates for a Workspace (value = Workspace name).
-	LabelWorkspace = "workspace.wutz.dev/name"
+	LabelWorkspace = "workspace.scclabs.dev/name"
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
-	FinalizerWorkspace = "workspace.wutz.dev/workspace"
+	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
 	// LabelGPUClass is set on generated InstanceTypes and ResourceFlavors.
-	LabelGPUClass = "workspace.wutz.dev/gpu-class"
+	LabelGPUClass = "workspace.scclabs.dev/gpu-class"
 	// LabelGPUModel is the canonical normalized GPU accelerator family (or "cpu").
-	LabelGPUModel = "workspace.wutz.dev/gpu-model"
+	LabelGPUModel = "workspace.scclabs.dev/gpu-model"
 	// LabelNetworkRDMA records whether a pool or node has RDMA fabric ("true" | "false").
-	LabelNetworkRDMA = "workspace.wutz.dev/rdma"
+	LabelNetworkRDMA = "workspace.scclabs.dev/rdma"
 	// LabelCapacityProvisioning records the provisioning tier on ResourceFlavors.
-	LabelCapacityProvisioning = "workspace.wutz.dev/provisioning"
+	LabelCapacityProvisioning = "workspace.scclabs.dev/provisioning"
 	// LabelPool is set on Nodes, ResourceFlavors, LocalQueues and ClusterQueues
 	// to anchor physical compute pool membership.
-	LabelPool = "workspace.wutz.dev/pool"
+	LabelPool = "workspace.scclabs.dev/pool"
 	// LabelPoolMode is set on Nodes and queues (exclusive or shared).
-	LabelPoolMode = "workspace.wutz.dev/pool-mode"
+	LabelPoolMode = "workspace.scclabs.dev/pool-mode"
 	// PoolModeExclusive and PoolModeShared are the values of LabelPoolMode.
 	PoolModeExclusive = "exclusive"
 	PoolModeShared    = "shared"
 	// LabelQueueClass distinguishes logical workspace queues ("OnDemand" | "Spot").
-	LabelQueueClass = "workspace.wutz.dev/queue-class"
+	LabelQueueClass = "workspace.scclabs.dev/queue-class"
 	// LabelInstanceType selects or records an InstanceType on a Pod.
-	LabelInstanceType = "workspace.wutz.dev/instance-type"
+	LabelInstanceType = "workspace.scclabs.dev/instance-type"
 	// LabelDefaultPool marks the built-in default ResourcePool.
-	LabelDefaultPool = "workspace.wutz.dev/default-pool"
+	LabelDefaultPool = "workspace.scclabs.dev/default-pool"
 	// LabelSharedVolume marks the auto-provisioned RWX shared PVC in a workspace namespace.
-	LabelSharedVolume = "workspace.wutz.dev/shared-volume"
+	LabelSharedVolume = "workspace.scclabs.dev/shared-volume"
 	// LabelPublicDataset marks projected public dataset descriptors in a workspace namespace.
-	LabelPublicDataset = "workspace.wutz.dev/public-dataset"
+	LabelPublicDataset = "workspace.scclabs.dev/public-dataset"
 	// LabelTopologyZone is the standard Kubernetes availability zone label.
 	LabelTopologyZone = "topology.kubernetes.io/zone"
 	// Node labels from NVIDIA GPU feature discovery.
@@ -65,24 +65,24 @@ const (
 // Taints, extended resources and annotations managed by the operator.
 const (
 	// TaintSharedPool prevents Exclusive workloads from landing on Shared pool nodes.
-	TaintSharedPool = "workspace.wutz.dev/shared-pool"
+	TaintSharedPool = "workspace.scclabs.dev/shared-pool"
 	// TaintTidalPool isolates tidal ResourcePool nodes.
-	TaintTidalPool = "workspace.wutz.dev/tidal"
+	TaintTidalPool = "workspace.scclabs.dev/tidal"
 	// TaintIaaSSpotPool isolates cloud spot VM nodes.
-	TaintIaaSSpotPool = "workspace.wutz.dev/iaas-spot"
+	TaintIaaSSpotPool = "workspace.scclabs.dev/iaas-spot"
 	// ResourceSharedSlot is the logical slot resource used to limit shared sandboxes per node/queue.
-	ResourceSharedSlot = "workspace.wutz.dev/shared-slot"
+	ResourceSharedSlot = "workspace.scclabs.dev/shared-slot"
 
 	// AnnotationTrashRetention propagates Workspace.Spec.TrashRetention to namespaces and PVCs.
-	AnnotationTrashRetention = "workspace.wutz.dev/trash-retention"
+	AnnotationTrashRetention = "workspace.scclabs.dev/trash-retention"
 	// AnnotationSpotMaxQueueDuration records Spot single-attempt queue timeout on the spot LocalQueue.
-	AnnotationSpotMaxQueueDuration = "workspace.wutz.dev/spot-max-queue-duration"
+	AnnotationSpotMaxQueueDuration = "workspace.scclabs.dev/spot-max-queue-duration"
 	// AnnotationSpotMaxRequeueCount records Spot max requeue attempts on the spot LocalQueue.
-	AnnotationSpotMaxRequeueCount = "workspace.wutz.dev/spot-max-requeue-count"
+	AnnotationSpotMaxRequeueCount = "workspace.scclabs.dev/spot-max-requeue-count"
 	// AnnotationAllowedWorkloads records comma-separated allowed workload kinds on a LocalQueue.
-	AnnotationAllowedWorkloads = "workspace.wutz.dev/allowed-workloads"
+	AnnotationAllowedWorkloads = "workspace.scclabs.dev/allowed-workloads"
 	// AnnotationIdleShutdownEnabled mirrors pool idle-shutdown policy to queues/namespaces.
-	AnnotationIdleShutdownEnabled = "workspace.wutz.dev/idle-shutdown-enabled"
+	AnnotationIdleShutdownEnabled = "workspace.scclabs.dev/idle-shutdown-enabled"
 )
 
 // Fixed names inside a workspace namespace or cluster.

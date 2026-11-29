@@ -7,8 +7,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/platform"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func gpuNode(name string, ready bool) corev1.Node {
@@ -123,9 +123,9 @@ instanceTypes:
 	faultNode.Spec.Taints = []corev1.Taint{{Key: "nvidia.com/gpu-fault", Value: "xid-79", Effect: corev1.TaintEffectNoSchedule}}
 
 	sharedNode := gpuNode("gn-shared", true)
-	sharedNode.Labels["workspace.wutz.dev/pool"] = "dev-shared"
-	sharedNode.Labels["workspace.wutz.dev/pool-mode"] = "shared"
-	sharedNode.Spec.Taints = []corev1.Taint{{Key: "workspace.wutz.dev/shared-pool", Value: "true", Effect: corev1.TaintEffectNoSchedule}}
+	sharedNode.Labels["workspace.scclabs.dev/pool"] = "dev-shared"
+	sharedNode.Labels["workspace.scclabs.dev/pool-mode"] = "shared"
+	sharedNode.Spec.Taints = []corev1.Taint{{Key: "workspace.scclabs.dev/shared-pool", Value: "true", Effect: corev1.TaintEffectNoSchedule}}
 
 	cpuNode := corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: "cpu-1"},

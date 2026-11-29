@@ -18,13 +18,13 @@ pkg/resourcepool/              Physical pool assignment, launchable counts & tra
 pkg/kf/, pkg/sandbox/          Kueue, Cilium, Kubeflow Trainer, agent-sandbox GVKs
 config/crd/bases/*             Generated CRDs (DO NOT EDIT)
 config/rbac/role.yaml          Generated RBAC (DO NOT EDIT)
-charts/chart/                  Helm chart
+charts/workspace/                  Helm chart
 ```
 
 ## Critical Rules
 
 - Never edit auto-generated files (`config/crd/bases/*.yaml`, `config/rbac/role.yaml`, `**/zz_generated.*.go`).
-- Run `make manifests generate` after editing `*_types.go` or RBAC markers, and sync wrapped CRDs/RBAC into `charts/chart/templates/`.
+- Run `make manifests generate` after editing `*_types.go` or RBAC markers, and sync wrapped CRDs/RBAC into `charts/workspace/templates/`.
 - Keep `logcheck` logging conventions: start with a capital letter, no trailing period, name the object type, balanced key-value pairs.
 - Use `slices` instead of `sort` (`depguard` forbids `sort`).
 

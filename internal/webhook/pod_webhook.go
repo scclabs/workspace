@@ -32,10 +32,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/instancetype"
-	"github.com/wutz/workspace/pkg/naming"
-	"github.com/wutz/workspace/pkg/resourcepool"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/instancetype"
+	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 const (

@@ -1,4 +1,4 @@
-module github.com/wutz/workspace
+module github.com/scclabs/workspace
 
 go 1.26.0
 

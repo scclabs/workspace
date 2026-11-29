@@ -6,7 +6,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
 )
 
 // Label names shared by the pool gauges.

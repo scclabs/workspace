@@ -6,7 +6,7 @@
 # ClusterTrainingRuntimes.
 #
 # workspace-admin, workspace-edit and workspace-view aggregate every ClusterRole
-# labelled workspace.wutz.dev/aggregate-to-member=<role>. The rules here cover
+# labelled workspace.scclabs.dev/aggregate-to-member=<role>. The rules here cover
 # the third-party APIs the platform workloads use; a platform adds the rules for
 # its own kinds with its own labelled ClusterRoles.
 #
@@ -18,16 +18,16 @@ metadata:
 aggregationRule:
   clusterRoleSelectors:
   - matchLabels:
-      workspace.wutz.dev/aggregate-to-member: admin
+      workspace.scclabs.dev/aggregate-to-member: admin
   - matchLabels:
-      workspace.wutz.dev/aggregate-to-member: edit
+      workspace.scclabs.dev/aggregate-to-member: edit
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: project-member-admin
   labels:
-    workspace.wutz.dev/aggregate-to-member: admin
+    workspace.scclabs.dev/aggregate-to-member: admin
 rules:
 # Project maintainers can manage project-scoped workloads, configs, and user secrets,
 # without mutating platform-enforced quotas, network policies, or RBAC bindings.
@@ -51,14 +51,14 @@ metadata:
 aggregationRule:
   clusterRoleSelectors:
   - matchLabels:
-      workspace.wutz.dev/aggregate-to-member: edit
+      workspace.scclabs.dev/aggregate-to-member: edit
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: project-member-edit
   labels:
-    workspace.wutz.dev/aggregate-to-member: edit
+    workspace.scclabs.dev/aggregate-to-member: edit
 rules:
 - apiGroups: [""]
   resources: [persistentvolumeclaims]
@@ -106,14 +106,14 @@ metadata:
 aggregationRule:
   clusterRoleSelectors:
   - matchLabels:
-      workspace.wutz.dev/aggregate-to-member: view
+      workspace.scclabs.dev/aggregate-to-member: view
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: project-member-view
   labels:
-    workspace.wutz.dev/aggregate-to-member: view
+    workspace.scclabs.dev/aggregate-to-member: view
 rules:
 - apiGroups: [""]
   resources: [persistentvolumeclaims, pods, pods/log, events, resourcequotas, limitranges]

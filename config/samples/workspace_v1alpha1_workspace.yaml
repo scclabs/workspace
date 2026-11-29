@@ -1,4 +1,4 @@
-apiVersion: workspace.wutz.dev/v1alpha1
+apiVersion: workspace.scclabs.dev/v1alpha1
 kind: Workspace
 metadata:
   name: demo

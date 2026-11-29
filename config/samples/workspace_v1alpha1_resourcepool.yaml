@@ -1,4 +1,4 @@
-apiVersion: workspace.wutz.dev/v1alpha1
+apiVersion: workspace.scclabs.dev/v1alpha1
 kind: ResourcePool
 metadata:
   name: llm-exclusive
@@ -27,7 +27,7 @@ spec:
       gpuUtilizationThreshold: 5
       cpuUtilizationThreshold: 5
 ---
-apiVersion: workspace.wutz.dev/v1alpha1
+apiVersion: workspace.scclabs.dev/v1alpha1
 kind: ResourcePool
 metadata:
   name: dev-shared
