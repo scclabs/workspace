@@ -71,6 +71,13 @@ const (
 	keyNamespaceSelector = "namespaceSelector"
 	keyQueueingStrategy  = "queueingStrategy"
 	keyUseValue          = "value"
+	keyToEndpoints       = "toEndpoints"
+	keyToEntities        = "toEntities"
+	keyToPorts           = "toPorts"
+	keyToCIDR            = "toCIDR"
+	keyPort              = "port"
+	keyProtocol          = "protocol"
+	entityCluster        = "cluster"
 	queueingBestEffort   = "BestEffortFIFO"
 	valueTrue            = "true"
 
@@ -677,61 +684,128 @@ func networkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *networkin
 	return np
 }
 
+func dnsToPorts(interceptDNS bool) []any {
+	entry := map[string]any{
+		"ports": []any{
+			map[string]any{keyPort: "53", keyProtocol: "UDP"},
+			map[string]any{keyPort: "53", keyProtocol: "TCP"},
+		},
+	}
+	if interceptDNS {
+		// Cilium DNS proxy interception is required so toFQDNs rules learn resolved IPs.
+		entry["rules"] = map[string]any{
+			"dns": []any{map[string]any{"matchPattern": "*"}},
+		}
+	}
+	return []any{entry}
+}
+
+func platformAllowedNamespaces(cfg *platform.Config) []string {
+	var out []string
+	add := func(ns string) {
+		if ns != "" && !slices.Contains(out, ns) {
+			out = append(out, ns)
+		}
+	}
+	add(cfg.Network.SandboxNamespace)
+	for _, n := range cfg.Network.SystemNamespaces {
+		add(n)
+	}
+	for _, n := range cfg.Network.AllowedEgressNamespaces {
+		add(n)
+	}
+	if cfg.Gateway.Enabled() {
+		add(cfg.Gateway.Namespace)
+	}
+	return out
+}
+
+func nonEmptyStrings(vals []string) []any {
+	var out []any
+	for _, v := range vals {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *unstructured.Unstructured {
 	mode := effectiveEgressMode(ws.Spec.Network)
+	allowFQDNs := nonEmptyStrings(ws.Spec.Network.EgressAllowDomains)
+	interceptDNS := mode == v1.EgressModeAllowlist && len(allowFQDNs) > 0
+
+	// Allow intra-workspace pods and both CoreDNS pod endpoints and host-network NodeLocalDNS.
 	egress := []any{
-		// Allow intra-workspace pods and CoreDNS queries (intercepted for toFQDNs when Allowlist is used).
-		map[string]any{"toEndpoints": []any{map[string]any{}}},
+		map[string]any{keyToEndpoints: []any{map[string]any{}}},
 		map[string]any{
-			"toEndpoints": []any{map[string]any{
+			keyToEntities: []any{"host"},
+			keyToPorts:    dnsToPorts(interceptDNS),
+		},
+	}
+	if cfg.Network.DNSNamespace != "" {
+		egress = append(egress, map[string]any{
+			keyToEndpoints: []any{map[string]any{
 				keyMatchLabels: map[string]any{"k8s:io.kubernetes.pod.namespace": cfg.Network.DNSNamespace},
 			}},
-			"toPorts": []any{map[string]any{
-				"ports": []any{
-					map[string]any{"port": "53", "protocol": "UDP"},
-					map[string]any{"port": "53", "protocol": "TCP"},
-				},
+			keyToPorts: dnsToPorts(interceptDNS),
+		})
+	}
+
+	if allowedNS := platformAllowedNamespaces(cfg); len(allowedNS) > 0 {
+		peers := make([]any, 0, len(allowedNS))
+		for _, n := range allowedNS {
+			peers = append(peers, map[string]any{
+				keyMatchLabels: map[string]any{"k8s:io.kubernetes.pod.namespace": n},
+			})
+		}
+		egress = append(egress, map[string]any{keyToEndpoints: peers})
+	}
+	if allowedCIDRs := nonEmptyStrings(cfg.Network.AllowedEgressCIDRs); len(allowedCIDRs) > 0 {
+		egress = append(egress, map[string]any{keyToCIDR: allowedCIDRs})
+	}
+	if cfg.Ingress.Domain != "" && (mode == v1.EgressModeAllowlist || mode == v1.EgressModeDenyAll) {
+		port := cfg.Ingress.Port
+		if port == 0 {
+			port = 443
+		}
+		// Under kube-proxy IPVS, Ingress/Harbor VIPs map to reserved:host/remote-node/cluster entities.
+		egress = append(egress, map[string]any{
+			keyToEntities: []any{"host", "remote-node", entityCluster},
+			keyToPorts: []any{map[string]any{
+				"ports": []any{map[string]any{keyPort: fmt.Sprintf("%d", port), keyProtocol: "TCP"}},
 			}},
-		},
+		})
 	}
 
 	var egressDeny []any
 	for _, cidr := range ws.Spec.Network.EgressDenyCIDRs {
 		if cidr != "" {
-			egressDeny = append(egressDeny, map[string]any{"toCIDR": []any{cidr}})
+			egressDeny = append(egressDeny, map[string]any{keyToCIDR: []any{cidr}})
 		}
 	}
 
 	switch mode {
 	case v1.EgressModeAllowlist:
-		if len(ws.Spec.Network.EgressAllowCIDRs) > 0 {
-			cidrs := make([]any, 0, len(ws.Spec.Network.EgressAllowCIDRs))
-			for _, c := range ws.Spec.Network.EgressAllowCIDRs {
-				if c != "" {
-					cidrs = append(cidrs, c)
-				}
-			}
-			if len(cidrs) > 0 {
-				egress = append(egress, map[string]any{"toCIDR": cidrs})
-			}
+		if cidrs := nonEmptyStrings(ws.Spec.Network.EgressAllowCIDRs); len(cidrs) > 0 {
+			egress = append(egress, map[string]any{keyToCIDR: cidrs})
 		}
-		if len(ws.Spec.Network.EgressAllowDomains) > 0 {
-			fqdns := make([]any, 0, len(ws.Spec.Network.EgressAllowDomains))
-			for _, dom := range ws.Spec.Network.EgressAllowDomains {
+		if len(allowFQDNs) > 0 {
+			fqdns := make([]any, 0, len(allowFQDNs))
+			for _, raw := range allowFQDNs {
+				dom := raw.(string)
 				if strings.Contains(dom, "*") {
 					fqdns = append(fqdns, map[string]any{"matchPattern": dom})
-				} else if dom != "" {
+				} else {
 					fqdns = append(fqdns, map[string]any{"matchName": dom})
 				}
 			}
-			if len(fqdns) > 0 {
-				egress = append(egress, map[string]any{"toFQDNs": fqdns})
-			}
+			egress = append(egress, map[string]any{"toFQDNs": fqdns})
 		}
 	case v1.EgressModeBlocklist, v1.EgressModeAllowAll:
-		if mode != v1.EgressModeDenyAll {
-			egress = append(egress, map[string]any{"toEntities": []any{"world"}})
-		}
+		// Cover ClusterIPs and LoadBalancer VIPs classified as host/remote-node alongside world;
+		// cross-workspace east-west isolation remains enforced by Ingress rules on each Workspace.
+		egress = append(egress, map[string]any{keyToEntities: []any{"all"}})
 	}
 
 	spec := map[string]any{
