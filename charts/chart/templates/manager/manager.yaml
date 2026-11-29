@@ -87,6 +87,9 @@ spec:
         - --metrics-bind-address=0
         {{- end }}
         - --health-probe-bind-address=:{{ .Values.manager.healthProbe.port }}
+        {{- if .Values.webhook.enabled }}
+        - --enable-webhook
+        {{- end }}
         {{- range .Values.manager.args }}
         - {{ tpl . $ }}
         {{- end }}
@@ -94,7 +97,7 @@ spec:
         # built by ko (/ko-app/cmd); the Dockerfile image uses /manager.
         env:
         # The namespace the operator and its platform ConfigMap live in.
-        - name: PROJECT_NAMESPACE
+        - name: WORKSPACE_NAMESPACE
           value: {{ .Release.Namespace }}
         image: "{{ .Values.manager.image.repository | default "controller" }}{{- if not (contains "@" (.Values.manager.image.repository | default "controller")) }}:{{ .Values.manager.image.tag | default .Chart.AppVersion }}{{- end }}"
         {{- with .Values.manager.image.pullPolicy }}

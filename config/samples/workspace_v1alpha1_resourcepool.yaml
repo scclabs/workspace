@@ -17,8 +17,8 @@ spec:
     lendIdle: true
     preemptible: true
   accessControl:
-    mode: Restricted
-    allowedProjects:
+    visibility: Restricted
+    allowedWorkspaces:
     - demo
   rules:
     idleShutdown:

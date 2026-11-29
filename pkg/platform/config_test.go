@@ -9,6 +9,9 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if c.NamespacePrefix != "" {
+		t.Errorf("default NamespacePrefix = %q, want empty 1:1 mapping", c.NamespacePrefix)
+	}
 	if c.Ingress.URL("x") != "https://x." {
 		t.Errorf("port 443 must be omitted: %s", c.Ingress.URL("x"))
 	}
@@ -18,7 +21,7 @@ func TestDefaults(t *testing.T) {
 	if c.InstanceTypes.Reserved.CPU.String() != "2" {
 		t.Errorf("defaults: %+v", c.InstanceTypes)
 	}
-	if c.Network.SandboxNamespace != "agent-sandbox-system" || c.Registry.AdminSecret != "project-registry-admin" {
+	if c.Network.SandboxNamespace != "agent-sandbox-system" {
 		t.Errorf("defaults: %+v", c.Network)
 	}
 }
@@ -43,11 +46,7 @@ func TestGatewayURL(t *testing.T) {
 
 func TestExtendedConfigParsing(t *testing.T) {
 	c, err := Parse([]byte(`
-registry:
-  domain: cr.example.com
-  publicProjects: [base-images, public-models]
-defaultQuota:
-  registryStorage: 100Gi
+namespacePrefix: ws-
 network:
   allowedEgressNamespaces: [harbor, minio]
   allowedEgressCIDRs: [10.20.0.0/16, 10.96.0.0/12]
@@ -60,7 +59,7 @@ storage:
     - name: imagenet
       storageClassName: nfs-ro
       defaultMountPath: /datasets/imagenet
-      allowedProjects: [demo]
+      allowedWorkspaces: [demo]
   defaultTrashRetention: 72h
 spot:
   defaultMaxQueueDuration: 6h
@@ -69,11 +68,8 @@ spot:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.Registry.PublicProjects) != 2 || c.Registry.PublicProjects[0] != "base-images" {
-		t.Errorf("publicProjects = %+v", c.Registry.PublicProjects)
-	}
-	if c.DefaultQuota.RegistryStorage == nil || c.DefaultQuota.RegistryStorage.String() != "100Gi" {
-		t.Errorf("default registryStorage = %v", c.DefaultQuota.RegistryStorage)
+	if c.NamespacePrefix != "ws-" {
+		t.Errorf("namespacePrefix = %q, want ws-", c.NamespacePrefix)
 	}
 	if len(c.Network.AllowedEgressNamespaces) != 2 || len(c.Network.AllowedEgressCIDRs) != 2 || c.Network.AllowedEgressCIDRs[0] != "10.20.0.0/16" {
 		t.Errorf("network = %+v", c.Network)
@@ -81,7 +77,8 @@ spot:
 	if !c.Storage.SharedVolume.Enabled || c.Storage.SharedVolume.DefaultSize.String() != "500Gi" {
 		t.Errorf("sharedVolume = %+v", c.Storage.SharedVolume)
 	}
-	if len(c.Storage.PublicDatasets) != 1 || c.Storage.PublicDatasets[0].DefaultMountPath != "/datasets/imagenet" {
+	if len(c.Storage.PublicDatasets) != 1 || c.Storage.PublicDatasets[0].DefaultMountPath != "/datasets/imagenet" ||
+		len(c.Storage.PublicDatasets[0].AllowedWorkspaces) != 1 || c.Storage.PublicDatasets[0].AllowedWorkspaces[0] != "demo" {
 		t.Errorf("publicDatasets = %+v", c.Storage.PublicDatasets)
 	}
 	if c.Spot.MaxRequeueCount() != 3 || c.Spot.DefaultMaxQueueDuration != "6h" {

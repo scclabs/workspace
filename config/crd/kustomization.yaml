@@ -3,7 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/workspace.wutz.dev_instancetypes.yaml
-- bases/workspace.wutz.dev_projects.yaml
+- bases/workspace.wutz.dev_workspaces.yaml
 - bases/workspace.wutz.dev_resourcepools.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 

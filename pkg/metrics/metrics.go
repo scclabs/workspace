@@ -1,5 +1,5 @@
 // Package metrics registers Prometheus gauges for ResourcePool capacity,
-// launchable availability and Project quotas.
+// launchable availability and Workspace quotas.
 package metrics
 
 import (
@@ -11,17 +11,17 @@ import (
 
 // Label names shared by the pool gauges.
 const (
-	labelPool     = "pool"
-	labelGPUClass = "gpu_class"
-	labelMode     = "mode"
-	labelProject  = "project"
+	labelPool      = "pool"
+	labelGPUClass  = "gpu_class"
+	labelMode      = "mode"
+	labelWorkspace = "workspace"
 )
 
 var (
 	poolLabels       = []string{labelPool, labelGPUClass, labelMode}
 	launchableLabels = []string{labelPool, "instance_type"}
-	quotaLabels      = []string{labelProject, labelPool, labelGPUClass}
-	projectLabels    = []string{labelProject}
+	quotaLabels      = []string{labelWorkspace, labelPool, labelGPUClass}
+	workspaceLabels  = []string{labelWorkspace}
 )
 
 var (
@@ -45,15 +45,15 @@ var (
 		Help: "Fragmentation-aware launchable instance count in a ResourcePool.",
 	}, launchableLabels)
 
-	projectGPUQuota = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "workspace_project_gpu_quota",
-		Help: "Configured GPU quota for a Project by ResourcePool and GPU class.",
+	workspaceGPUQuota = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "workspace_gpu_quota",
+		Help: "Configured GPU quota for a Workspace by ResourcePool and GPU class.",
 	}, quotaLabels)
 
-	projectReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "workspace_project_ready",
-		Help: "Whether a Project is Ready (1) or not (0).",
-	}, projectLabels)
+	workspaceReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "workspace_ready",
+		Help: "Whether a Workspace is Ready (1) or not (0).",
+	}, workspaceLabels)
 )
 
 func init() {
@@ -62,8 +62,8 @@ func init() {
 		poolGPUAllocated,
 		poolGPUFree,
 		poolLaunchable,
-		projectGPUQuota,
-		projectReady,
+		workspaceGPUQuota,
+		workspaceReady,
 	)
 }
 
@@ -86,23 +86,23 @@ func ObservePools(pools map[string]v1.ResourcePoolStatus, modes map[string]v1.Re
 	}
 }
 
-// ObserveProject records readiness and per-pool GPU quotas for one Project.
-func ObserveProject(project string, ready bool, quotas map[string]map[string]int64) {
+// ObserveWorkspace records readiness and per-pool GPU quotas for one Workspace.
+func ObserveWorkspace(workspace string, ready bool, quotas map[string]map[string]int64) {
 	v := 0.0
 	if ready {
 		v = 1.0
 	}
-	projectReady.WithLabelValues(project).Set(v)
-	projectGPUQuota.DeletePartialMatch(prometheus.Labels{labelProject: project})
+	workspaceReady.WithLabelValues(workspace).Set(v)
+	workspaceGPUQuota.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
 	for pool, byClass := range quotas {
 		for cls, count := range byClass {
-			projectGPUQuota.WithLabelValues(project, pool, cls).Set(float64(count))
+			workspaceGPUQuota.WithLabelValues(workspace, pool, cls).Set(float64(count))
 		}
 	}
 }
 
-// DeleteProject removes metrics for a deleted Project.
-func DeleteProject(project string) {
-	projectReady.DeleteLabelValues(project)
-	projectGPUQuota.DeletePartialMatch(prometheus.Labels{labelProject: project})
+// DeleteWorkspace removes metrics for a deleted Workspace.
+func DeleteWorkspace(workspace string) {
+	workspaceReady.DeleteLabelValues(workspace)
+	workspaceGPUQuota.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
 }

@@ -23,7 +23,7 @@ const (
 	ConfigMapName = "workspace-platform"
 	ConfigKey     = "config.yaml"
 	// DefaultNamespace is where the operator and its config live.
-	DefaultNamespace = "project-system"
+	DefaultNamespace = "workspace-system"
 )
 
 // Ingress is how user-facing services are exposed.
@@ -83,32 +83,6 @@ func defaultPort(scheme string) int {
 	return 443
 }
 
-// Registry is the Harbor instance holding project images.
-type Registry struct {
-	// Domain is host[:port] used for pushes and pulls.
-	Domain string `json:"domain,omitempty"`
-	// URL of the Harbor API; defaults to https://<domain>.
-	URL string `json:"url,omitempty"`
-	// Insecure skips TLS verification.
-	Insecure bool `json:"insecure,omitempty"`
-	// AdminSecret in the platform namespace holds username and password.
-	AdminSecret string `json:"adminSecret,omitempty"`
-	// PublicProjects lists shared base-image Harbor projects (e.g. base-images)
-	// that every project robot receives read-only pull access to.
-	PublicProjects []string `json:"publicProjects,omitempty"`
-}
-
-// Enabled reports whether a registry is configured.
-func (r Registry) Enabled() bool { return r.Domain != "" }
-
-// APIURL is the Harbor base URL.
-func (r Registry) APIURL() string {
-	if r.URL != "" {
-		return r.URL
-	}
-	return "https://" + r.Domain
-}
-
 // CPUSize defines one CPU-only InstanceType derived when CPU-only nodes exist
 // or configured explicitly.
 type CPUSize struct {
@@ -134,7 +108,7 @@ type InstanceTypes struct {
 	ExtendedResources corev1.ResourceList `json:"extendedResources,omitempty"`
 }
 
-// Quota is the default project quota.
+// Quota is the default workspace quota.
 type Quota struct {
 	// GPUs per GPU class; "*" applies to classes not listed.
 	GPUs map[string]int32 `json:"gpus,omitempty"`
@@ -142,9 +116,6 @@ type Quota struct {
 	Storage resource.Quantity `json:"storage"`
 	Volumes int32             `json:"volumes,omitempty"`
 	Pods    int32             `json:"pods,omitempty"`
-	// RegistryStorage is the default Harbor project storage quota when a Project
-	// leaves spec.quota.registryStorage unset; nil means unlimited (-1).
-	RegistryStorage *resource.Quantity `json:"registryStorage,omitempty"`
 	// Headroom is CPU and memory allowed outside GPU jobs (helper pods),
 	// on top of the GPU-derived quota.
 	Headroom struct {
@@ -161,45 +132,45 @@ func (q Quota) GPUCount(class string) int32 {
 	return q.GPUs["*"]
 }
 
-// Network configures project isolation.
+// Network configures workspace isolation.
 type Network struct {
-	// SystemNamespaces may always reach project pods (ingress controller,
+	// SystemNamespaces may always reach workspace pods (ingress controller,
 	// monitoring).
 	SystemNamespaces []string `json:"systemNamespaces,omitempty"`
 	// DNSNamespace runs the cluster DNS, allowed when denyInternet is set.
 	DNSNamespace string `json:"dnsNamespace,omitempty"`
 	// SandboxNamespace runs the agent-sandbox controller, which reaches the
-	// pods of a project and their sandboxes.
+	// pods of a workspace and their sandboxes.
 	SandboxNamespace string `json:"sandboxNamespace,omitempty"`
 	// AllowedEgressNamespaces lists internal platform namespaces (e.g. Harbor,
 	// MinIO/S3, internal PyPI/HF mirrors) that remain reachable even when
-	// Project.Spec.Network.DenyInternet is true.
+	// egress is restricted.
 	AllowedEgressNamespaces []string `json:"allowedEgressNamespaces,omitempty"`
 	// AllowedEgressCIDRs lists internal IP CIDR blocks (e.g. private registry,
-	// object storage, K8s API endpoints) allowed when denyInternet is true.
+	// object storage, K8s API endpoints) allowed when egress is restricted.
 	AllowedEgressCIDRs []string `json:"allowedEgressCIDRs,omitempty"`
 }
 
-// SharedVolumeConfig sets defaults for the per-project RWX shared volume.
+// SharedVolumeConfig sets defaults for the per-workspace RWX shared volume.
 type SharedVolumeConfig struct {
-	// Enabled provisions a default workspace-shared RWX PVC in every project unless overridden.
+	// Enabled provisions a default workspace-shared RWX PVC in every workspace unless overridden.
 	Enabled bool `json:"enabled,omitempty"`
 	// StorageClassName is the RWX StorageClass used for shared volumes.
 	StorageClassName string `json:"storageClassName,omitempty"`
-	// DefaultSize is the requested size of workspace-shared when not overridden on the Project.
+	// DefaultSize is the requested size of workspace-shared when not overridden on the Workspace.
 	DefaultSize resource.Quantity `json:"defaultSize"`
 }
 
 // PublicDatasetConfig describes a platform-level read-only dataset or base model
-// volume that can be projected into authorized project namespaces.
+// volume that can be projected into authorized workspace namespaces.
 type PublicDatasetConfig struct {
-	Name             string   `json:"name"`
-	Description      string   `json:"description,omitempty"`
-	StorageClassName string   `json:"storageClassName,omitempty"`
-	VolumeHandle     string   `json:"volumeHandle,omitempty"`
-	Path             string   `json:"path,omitempty"`
-	DefaultMountPath string   `json:"defaultMountPath,omitempty"`
-	AllowedProjects  []string `json:"allowedProjects,omitempty"`
+	Name              string   `json:"name"`
+	Description       string   `json:"description,omitempty"`
+	StorageClassName  string   `json:"storageClassName,omitempty"`
+	VolumeHandle      string   `json:"volumeHandle,omitempty"`
+	Path              string   `json:"path,omitempty"`
+	DefaultMountPath  string   `json:"defaultMountPath,omitempty"`
+	AllowedWorkspaces []string `json:"allowedWorkspaces,omitempty"`
 }
 
 // Storage configures project shared volumes, public datasets and trash retention.
@@ -227,15 +198,11 @@ func (s SpotConfig) MaxRequeueCount() int32 {
 
 // Config is the platform config the operator reads.
 type Config struct {
-	// NamespacePrefix is prepended to project names.
+	// NamespacePrefix is optionally prepended to workspace names (empty for 1:1 naming).
 	NamespacePrefix string `json:"namespacePrefix,omitempty"`
-	// MembersNamespace holds member ServiceAccounts and tokens, out of reach
-	// of project members.
-	MembersNamespace string `json:"membersNamespace,omitempty"`
 
-	Ingress  Ingress  `json:"ingress"`
-	Gateway  Gateway  `json:"gateway,omitzero"`
-	Registry Registry `json:"registry"`
+	Ingress Ingress `json:"ingress"`
+	Gateway Gateway `json:"gateway,omitzero"`
 
 	InstanceTypes InstanceTypes `json:"instanceTypes"`
 	DefaultQuota  Quota         `json:"defaultQuota"`
@@ -256,20 +223,11 @@ func Parse(data []byte) (*Config, error) {
 	if err := yaml.Unmarshal(data, c); err != nil {
 		return nil, fmt.Errorf("parse platform config: %w", err)
 	}
-	if c.NamespacePrefix == "" {
-		c.NamespacePrefix = "project-"
-	}
-	if c.MembersNamespace == "" {
-		c.MembersNamespace = "project-members"
-	}
 	if c.Ingress.Port == 0 {
 		c.Ingress.Port = 443
 	}
 	if c.Gateway.Scheme == "" {
 		c.Gateway.Scheme = "https"
-	}
-	if c.Registry.AdminSecret == "" {
-		c.Registry.AdminSecret = "project-registry-admin"
 	}
 	if len(c.InstanceTypes.Sizes) == 0 {
 		c.InstanceTypes.Sizes = []int32{1, 2, 4, 8}
@@ -304,8 +262,11 @@ func Parse(data []byte) (*Config, error) {
 	return c, nil
 }
 
-// Namespace returns the platform namespace from PROJECT_NAMESPACE or the default.
+// Namespace returns the platform namespace from WORKSPACE_NAMESPACE, PROJECT_NAMESPACE, or the default.
 func Namespace() string {
+	if ns := os.Getenv("WORKSPACE_NAMESPACE"); ns != "" {
+		return ns
+	}
 	if ns := os.Getenv("PROJECT_NAMESPACE"); ns != "" {
 		return ns
 	}

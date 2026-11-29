@@ -26,13 +26,13 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -50,17 +50,11 @@ import (
 	"github.com/wutz/workspace/pkg/metrics"
 	"github.com/wutz/workspace/pkg/naming"
 	"github.com/wutz/workspace/pkg/platform"
-	"github.com/wutz/workspace/pkg/sandbox"
 )
 
 const (
-	fieldOwner       = client.FieldOwner("project")
-	projectFinalizer = "workspace.wutz.dev/project"
-	kindClusterRole  = "ClusterRole"
-	keyNominalQuota  = "nominalQuota"
-	verbGet          = "get"
-	verbWatch        = "watch"
-	verbList         = "list"
+	fieldOwner      = client.FieldOwner("workspace")
+	keyNominalQuota = "nominalQuota"
 
 	// Kueue and unstructured field names shared by the queue builders.
 	keyResources         = "resources"
@@ -72,114 +66,163 @@ const (
 	keyOwnerReferences   = "ownerReferences"
 	keyMatchLabels       = "matchLabels"
 	keyBorrowingLimit    = "borrowingLimit"
+	keyLendingLimit      = "lendingLimit"
 	keyCohortName        = "cohortName"
 	keyNamespaceSelector = "namespaceSelector"
 	keyQueueingStrategy  = "queueingStrategy"
 	keyUseValue          = "value"
 	queueingBestEffort   = "BestEffortFIFO"
 	valueTrue            = "true"
+
+	phaseRunning   = "Running"
+	phaseSuspended = "Suspended"
 )
 
-// ProjectReconciler turns a Project into a labelled namespace with quota,
-// network isolation, pool-scoped Kueue queues, shared storage and member credentials.
-type ProjectReconciler struct {
+// WorkspaceReconciler turns a Workspace into a labelled namespace with quota,
+// network isolation, Kueue queues, shared storage and projected datasets.
+type WorkspaceReconciler struct {
 	client.Client
 	// APIReader reads objects outside the label-filtered cache.
-	APIReader client.Reader
-	Scheme    *runtime.Scheme
-	Config    *platform.Loader
+	APIReader  client.Reader
+	Scheme     *runtime.Scheme
+	RESTMapper meta.RESTMapper
+	Config     *platform.Loader
 	// Kueue is false when the cluster has no Kueue API: no queues are kept
-	// and the ResourceQuota alone limits the project.
+	// and the ResourceQuota alone limits the workspace.
 	Kueue bool
 }
 
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=projects,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=projects/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=projects/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=namespaces;serviceaccounts;secrets;resourcequotas;limitranges;persistentvolumeclaims;configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=workspaces/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=workspaces/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;limitranges;persistentvolumeclaims;configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=pods;nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings;clusterroles;clusterrolebindings,verbs=get;list;watch;create;update;patch;delete;bind;escalate
-// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues;resourceflavors;cohorts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.wutz.dev,resources=instancetypes;resourcepools,verbs=get;list;watch
-// The member roles bound by the operator (it may only grant what it holds):
-// +kubebuilder:rbac:groups=authorization.k8s.io,resources=selfsubjectaccessreviews;selfsubjectrulesreviews,verbs=create
 
-func (r *ProjectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
+	if r.RESTMapper != nil {
+		return r.RESTMapper
+	}
+	if r.Client != nil {
+		return r.Client.RESTMapper()
+	}
+	return nil
+}
+
+func (r *WorkspaceReconciler) resolveKueue() (kf.KueueVersions, bool) {
+	if !r.Kueue {
+		return kf.KueueVersions{}, false
+	}
+	if kv, ok := kf.ResolveKueueVersions(r.restMapper()); ok {
+		return kv, true
+	}
+	// Fallback for fake clients / envtest where RESTMapper already verified v1beta2 in setup.
+	return kf.KueueVersions{
+		Version:               kf.KueueVersionV1Beta2,
+		ResourceFlavor:        kf.ResourceFlavorGVK,
+		ClusterQueue:          kf.ClusterQueueGVK,
+		LocalQueue:            kf.LocalQueueGVK,
+		WorkloadPriorityClass: kf.WorkloadPriorityClassGVK,
+	}, true
+}
+
+func targetNamespace(ws *v1.Workspace, cfg *platform.Config) string {
+	if ws.Spec.Namespace != "" {
+		return ws.Spec.Namespace
+	}
+	return naming.Namespace(cfg.NamespacePrefix, ws.Name)
+}
+
+func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-	p := &v1.Project{}
-	if err := r.Get(ctx, req.NamespacedName, p); err != nil {
+	ws := &v1.Workspace{}
+	if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	cfg, err := r.Config.Get(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	ns := naming.Namespace(cfg.NamespacePrefix, p.Name)
+	ns := targetNamespace(ws, cfg)
 
-	if !p.DeletionTimestamp.IsZero() {
-		if !controllerutil.ContainsFinalizer(p, projectFinalizer) {
+	if !ws.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
 			return ctrl.Result{}, nil
 		}
-		done, err := r.finalize(ctx, p, cfg, ns)
+		done, err := r.finalize(ctx, ws, ns)
 		if err != nil || !done {
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
 		}
-		metrics.DeleteProject(p.Name)
-		controllerutil.RemoveFinalizer(p, projectFinalizer)
-		return ctrl.Result{}, r.Update(ctx, p)
+		metrics.DeleteWorkspace(ws.Name)
+		controllerutil.RemoveFinalizer(ws, naming.FinalizerWorkspace)
+		return ctrl.Result{}, r.Update(ctx, ws)
 	}
-	if controllerutil.AddFinalizer(p, projectFinalizer) {
-		if err := r.Update(ctx, p); err != nil {
+	if controllerutil.AddFinalizer(ws, naming.FinalizerWorkspace) {
+		if err := r.Update(ctx, ws); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
-	orig := p.DeepCopy()
-	p.Status.Namespace = ns
-	p.Status.ObservedGeneration = p.Generation
-	if err := r.reconcileProject(ctx, p, cfg, ns); err != nil {
-		metrics.ObserveProject(p.Name, false, nil)
-		if _, ok := errors.AsType[*namespaceConflictError](err); ok {
-			setCondition(p, metav1.ConditionFalse, "NamespaceConflict", err.Error())
-			return ctrl.Result{}, r.Status().Patch(ctx, p, statusPatch(orig))
-		}
-		if pae, ok := errors.AsType[*poolAccessError](err); ok {
-			setCondition(p, metav1.ConditionFalse, pae.reason, pae.Error())
-			return ctrl.Result{}, r.Status().Patch(ctx, p, statusPatch(orig))
-		}
-		if dae, ok := errors.AsType[*datasetAccessError](err); ok {
-			setCondition(p, metav1.ConditionFalse, dae.reason, dae.Error())
-			return ctrl.Result{}, r.Status().Patch(ctx, p, statusPatch(orig))
-		}
-		setCondition(p, metav1.ConditionFalse, "ReconcileError", err.Error())
-		_ = r.Status().Patch(ctx, p, statusPatch(orig))
-		return ctrl.Result{}, err
+	orig := ws.DeepCopy()
+	ws.Status.Namespace = ns
+	ws.Status.ObservedGeneration = ws.Generation
+	if err := r.reconcileWorkspace(ctx, ws, cfg, ns); err != nil {
+		metrics.ObserveWorkspace(ws.Name, false, nil)
+		return r.handleReconcileError(ctx, ws, orig, err)
 	}
-	setCondition(p, metav1.ConditionTrue, "Ready", "")
+	setCondition(ws, v1.ConditionReady, metav1.ConditionTrue, "Ready", "")
+	if ws.Spec.Suspend {
+		ws.Status.Phase = phaseSuspended
+	} else {
+		ws.Status.Phase = phaseRunning
+	}
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) {
-		log.Info("Project is ready", "namespace", ns)
+		log.Info("Reconciled Workspace", "namespace", ns)
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, p, statusPatch(orig))
+	return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
 }
 
-func setCondition(p *v1.Project, s metav1.ConditionStatus, reason, msg string) {
-	meta.SetStatusCondition(&p.Status.Conditions, metav1.Condition{
-		Type: v1.ConditionReady, Status: s, Reason: reason, Message: msg, ObservedGeneration: p.Generation,
+func (r *WorkspaceReconciler) handleReconcileError(
+	ctx context.Context, ws, orig *v1.Workspace, err error,
+) (ctrl.Result, error) {
+	ws.Status.Phase = "Failed"
+	if _, ok := errors.AsType[*namespaceConflictError](err); ok {
+		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "NamespaceConflict", err.Error())
+		return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
+	}
+	if pae, ok := errors.AsType[*poolAccessError](err); ok {
+		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, pae.reason, pae.Error())
+		return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
+	}
+	if dae, ok := errors.AsType[*datasetAccessError](err); ok {
+		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, dae.reason, dae.Error())
+		return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
+	}
+	setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "ReconcileError", err.Error())
+	_ = r.Status().Patch(ctx, ws, statusPatch(orig))
+	return ctrl.Result{}, err
+}
+
+func setCondition(ws *v1.Workspace, condType string, s metav1.ConditionStatus, reason, msg string) {
+	meta.SetStatusCondition(&ws.Status.Conditions, metav1.Condition{
+		Type: condType, Status: s, Reason: reason, Message: msg, ObservedGeneration: ws.Generation,
 	})
 }
 
 type namespaceConflictError struct{ ns string }
 
 func (e *namespaceConflictError) Error() string {
-	return fmt.Sprintf("namespace %s exists and does not belong to this project", e.ns)
+	return fmt.Sprintf("namespace %s exists and does not belong to this workspace", e.ns)
 }
 
-func projectLabels(p *v1.Project) map[string]string {
-	return map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelProject: p.Name}
+func workspaceLabels(ws *v1.Workspace) map[string]string {
+	return map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelWorkspace: ws.Name}
 }
 
-// apply server-side applies obj (typed or unstructured) as the project field owner.
+// apply server-side applies obj (typed or unstructured) as the workspace field owner.
 func apply(ctx context.Context, c client.Client, obj client.Object) error {
 	u := &unstructured.Unstructured{}
 	if uo, ok := obj.(*unstructured.Unstructured); ok {
@@ -201,26 +244,10 @@ func apply(ctx context.Context, c client.Client, obj client.Object) error {
 	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), fieldOwner, client.ForceOwnership)
 }
 
-// dropStaleRoleBinding deletes a member's RoleBinding when it names another
-// role. A RoleBinding's roleRef cannot be changed in place, so the binding is
-// applied again after the delete, with the role the member now has.
-func (r *ProjectReconciler) dropStaleRoleBinding(ctx context.Context, name, ns string, want rbacv1.RoleRef) error {
-	rb := &rbacv1.RoleBinding{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, rb)
-	if apierrors.IsNotFound(err) || (err == nil && rb.RoleRef == want) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
-}
-
-func (r *ProjectReconciler) reconcileProject(ctx context.Context, p *v1.Project, cfg *platform.Config, ns string) error {
-	if err := r.ensureNamespace(ctx, p, cfg, ns); err != nil {
+func (r *WorkspaceReconciler) reconcileWorkspace(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+) error {
+	if err := r.ensureNamespace(ctx, ws, cfg, ns); err != nil {
 		return err
 	}
 	classes, err := r.gpuClasses(ctx)
@@ -231,64 +258,67 @@ func (r *ProjectReconciler) reconcileProject(ctx context.Context, p *v1.Project,
 	if err != nil {
 		return err
 	}
-	qRes, err := r.reconcileQueues(ctx, p, cfg, ns, classes, pools, poolNames)
+	qRes, err := r.reconcileQueues(ctx, ws, cfg, ns, classes, pools, poolNames)
+	if err != nil {
+		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "QueueFailed", err.Error())
+		return err
+	}
+	setCondition(ws, v1.ConditionQueues, metav1.ConditionTrue, "Applied", fmt.Sprintf("projected %d queue(s)", len(qRes.queues)))
+
+	platformConfig, err := r.platformConfig(ctx, ws, ns)
 	if err != nil {
 		return err
 	}
-	platformConfig, err := r.platformConfig(ctx, p, ns)
-	if err != nil {
-		return err
-	}
-	objs := []client.Object{platformConfig, resourceQuota(p, cfg, ns, classes), limitRange(p, ns)}
-	if np := networkPolicy(p, cfg, ns); np != nil {
-		objs = append(objs, np)
-	}
-	for _, obj := range objs {
+	for _, obj := range []client.Object{platformConfig, resourceQuota(ws, cfg, ns, classes), limitRange(ws, ns)} {
 		if err := apply(ctx, r.Client, obj); err != nil {
+			setCondition(ws, v1.ConditionQuota, metav1.ConditionFalse, "ApplyFailed", err.Error())
 			return fmt.Errorf("apply %T: %w", obj, err)
 		}
 	}
-	if p.Spec.Network.Isolation == v1.NetworkNone {
-		if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns},
-		})); err != nil {
-			return err
-		}
+	setCondition(ws, v1.ConditionQuota, metav1.ConditionTrue, "Applied", "resource quota is current")
+
+	if err := r.reconcileNetwork(ctx, ws, cfg, ns); err != nil {
+		setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, "ApplyFailed", err.Error())
+		return err
 	}
 
-	sharedVol, err := r.reconcileSharedVolume(ctx, p, cfg, ns)
+	sharedVol, err := r.reconcileSharedVolume(ctx, ws, cfg, ns)
 	if err != nil {
 		return err
 	}
-	datasets, err := r.reconcilePublicDatasets(ctx, p, cfg, ns)
+	datasets, err := r.reconcilePublicDatasets(ctx, ws, cfg, ns)
 	if err != nil {
 		return err
 	}
 
-	p.Status.ClusterQueue = qRes.defaultCQ
-	p.Status.LocalQueue = qRes.defaultLQ
-	p.Status.Queues = qRes.queues
-	p.Status.SharedVolume = sharedVol
-	p.Status.Datasets = datasets
-
-	if err := r.reconcileMembers(ctx, p, cfg, ns, qRes.clusterQueues, qRes.authorizedPools); err != nil {
-		return err
+	ws.Status.ClusterQueue = qRes.defaultCQ
+	ws.Status.LocalQueue = qRes.defaultLQ
+	ws.Status.Queues = qRes.queues
+	ws.Status.SharedVolume = sharedVol
+	ws.Status.Datasets = datasets
+	if len(qRes.allocatedGPUs) > 0 {
+		ws.Status.AllocatedGPUs = qRes.allocatedGPUs
+	} else {
+		ws.Status.AllocatedGPUs = nil
 	}
-	metrics.ObserveProject(p.Name, true, qRes.gpuQuotasByPool)
+
+	metrics.ObserveWorkspace(ws.Name, true, qRes.gpuQuotasByPool)
 	return nil
 }
 
-func (r *ProjectReconciler) ensureNamespace(ctx context.Context, p *v1.Project, cfg *platform.Config, ns string) error {
+func (r *WorkspaceReconciler) ensureNamespace(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+) error {
 	cur := &corev1.Namespace{}
 	err := r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, cur)
-	if err == nil && cur.Labels[naming.LabelProject] != p.Name {
+	if err == nil && cur.Labels[naming.LabelWorkspace] != ws.Name {
 		return &namespaceConflictError{ns: ns}
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	labels := projectLabels(p)
-	// Restricted pod security: no privileged or host access for project pods.
+	labels := workspaceLabels(ws)
+	// Baseline pod security enforced with restricted warning on tenant namespaces.
 	labels["pod-security.kubernetes.io/enforce"] = "baseline"
 	labels["pod-security.kubernetes.io/warn"] = "restricted"
 	return apply(ctx, r.Client, &corev1.Namespace{
@@ -296,16 +326,14 @@ func (r *ProjectReconciler) ensureNamespace(ctx context.Context, p *v1.Project, 
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        ns,
 			Labels:      labels,
-			Annotations: map[string]string{naming.AnnotationTrashRetention: trashRetentionValue(p, cfg)},
+			Annotations: map[string]string{naming.AnnotationTrashRetention: trashRetentionValue(ws, cfg)},
 		},
 	})
 }
 
-// platformConfig mirrors the platform ConfigMap into the project namespace:
-// members read it there (ingress, registry, instance types) and have no
-// access to the platform namespace. It is read uncached so a change is copied
-// by the reconcile it triggers.
-func (r *ProjectReconciler) platformConfig(ctx context.Context, p *v1.Project, ns string) (*corev1.ConfigMap, error) {
+func (r *WorkspaceReconciler) platformConfig(
+	ctx context.Context, ws *v1.Workspace, ns string,
+) (*corev1.ConfigMap, error) {
 	src := &corev1.ConfigMap{}
 	key := types.NamespacedName{Namespace: r.Config.Namespace, Name: platform.ConfigMapName}
 	if err := r.APIReader.Get(ctx, key, src); err != nil {
@@ -313,13 +341,12 @@ func (r *ProjectReconciler) platformConfig(ctx context.Context, p *v1.Project, n
 	}
 	return &corev1.ConfigMap{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: ns, Labels: projectLabels(p)},
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: ns, Labels: workspaceLabels(ws)},
 		Data:       map[string]string{platform.ConfigKey: src.Data[platform.ConfigKey]},
 	}, nil
 }
 
-// gpuClasses returns the GPU classes and their per-GPU slice from the InstanceTypes.
-func (r *ProjectReconciler) gpuClasses(ctx context.Context) ([]instancetype.Class, error) {
+func (r *WorkspaceReconciler) gpuClasses(ctx context.Context) ([]instancetype.Class, error) {
 	list := &unstructured.UnstructuredList{}
 	list.SetGroupVersionKind(instancetype.GVK.GroupVersion().WithKind(instancetype.GVK.Kind + "List"))
 	if err := r.List(ctx, list); err != nil {
@@ -365,9 +392,8 @@ func (r *ProjectReconciler) gpuClasses(ctx context.Context) ([]instancetype.Clas
 	return out, nil
 }
 
-// gpuQuota is the GPU quota of a class: the Project's value or the default.
-func gpuQuota(p *v1.Project, cfg *platform.Config, class string) int64 {
-	for _, q := range p.Spec.Quota.GPUs {
+func gpuQuota(ws *v1.Workspace, cfg *platform.Config, class string) int64 {
+	for _, q := range ws.Spec.Quota.GPUs {
 		if q.Class == class {
 			return int64(q.Count)
 		}
@@ -375,17 +401,22 @@ func gpuQuota(p *v1.Project, cfg *platform.Config, class string) int64 {
 	return int64(cfg.DefaultQuota.GPUCount(class))
 }
 
-func totalProjectGPUs(p *v1.Project, cfg *platform.Config, classes []instancetype.Class) (gpus, milliCPU, mem int64) {
+func totalWorkspaceGPUs(ws *v1.Workspace, cfg *platform.Config, classes []instancetype.Class) (gpus, milliCPU, mem int64) {
 	byClass := classMap(classes)
-	if len(p.Spec.PoolQuotas) == 0 {
-		for _, c := range classes {
-			n := gpuQuota(p, cfg, c.Name)
+	switch {
+	case len(ws.Spec.ComputeQuotas) > 0:
+		for _, cq := range ws.Spec.ComputeQuotas {
+			n := int64(cq.GuaranteedGPUs)
+			if cq.BorrowLimitGPUs != nil {
+				n += int64(*cq.BorrowLimitGPUs)
+			}
+			c := byClass[naming.HardwareFamilyKey(cq.GPUModel, false)]
 			gpus += n
 			milliCPU += n * c.MilliCPU
 			mem += n * c.Memory
 		}
-	} else {
-		for _, pq := range p.Spec.PoolQuotas {
+	case len(ws.Spec.PoolQuotas) > 0:
+		for _, pq := range ws.Spec.PoolQuotas {
 			for _, g := range pq.GPUs {
 				n := int64(g.Count)
 				if pq.BorrowingLimit != nil {
@@ -397,9 +428,16 @@ func totalProjectGPUs(p *v1.Project, cfg *platform.Config, classes []instancetyp
 				mem += n * c.Memory
 			}
 		}
+	default:
+		for _, c := range classes {
+			n := gpuQuota(ws, cfg, c.Name)
+			gpus += n
+			milliCPU += n * c.MilliCPU
+			mem += n * c.Memory
+		}
 	}
-	if p.Spec.Spot != nil && p.Spec.Spot.Enabled {
-		for _, g := range p.Spec.Spot.GPUs {
+	if ws.Spec.Spot != nil && ws.Spec.Spot.Enabled {
+		for _, g := range ws.Spec.Spot.GPUs {
 			n := int64(g.Count)
 			c := byClass[g.Class]
 			gpus += n
@@ -410,31 +448,47 @@ func totalProjectGPUs(p *v1.Project, cfg *platform.Config, classes []instancetyp
 	return gpus, milliCPU, mem
 }
 
-func resourceQuota(p *v1.Project, cfg *platform.Config, ns string, classes []instancetype.Class) *corev1.ResourceQuota {
-	q := p.Spec.Quota
+func resourceQuota(
+	ws *v1.Workspace, cfg *platform.Config, ns string, classes []instancetype.Class,
+) *corev1.ResourceQuota {
+	q := ws.Spec.Quota
 	storage := cfg.DefaultQuota.Storage
 	if q.Storage != nil {
 		storage = *q.Storage
+	} else if q.MaxStorageGiB > 0 {
+		storage = *resource.NewQuantity(int64(q.MaxStorageGiB)<<30, resource.BinarySI)
 	}
 	volumes, pods := cfg.DefaultQuota.Volumes, cfg.DefaultQuota.Pods
 	if q.Volumes != nil {
 		volumes = *q.Volumes
 	}
-	if q.Pods != nil {
+	if ws.Spec.Suspend {
+		pods = 0
+	} else if q.Pods != nil {
 		pods = *q.Pods
+	} else if q.MaxPods > 0 {
+		pods = q.MaxPods
 	}
-	// GPU jobs are admitted by Kueue; the ResourceQuota is the backstop for
-	// workloads that bypass the queue, so it covers the same totals plus headroom.
-	gpus, milliCPU, mem := totalProjectGPUs(p, cfg, classes)
+
+	gpus, milliCPU, mem := totalWorkspaceGPUs(ws, cfg, classes)
 	milliCPU += cfg.DefaultQuota.Headroom.CPU.MilliValue()
 	mem += cfg.DefaultQuota.Headroom.Memory.Value()
+
+	cpuQty := *resource.NewMilliQuantity(milliCPU, resource.DecimalSI)
+	if q.CPU != nil {
+		cpuQty = q.CPU.DeepCopy()
+	}
+	memQty := *resource.NewQuantity(mem, resource.BinarySI)
+	if q.Memory != nil {
+		memQty = q.Memory.DeepCopy()
+	}
 
 	hard := corev1.ResourceList{
 		corev1.ResourceRequestsStorage:         storage,
 		corev1.ResourcePersistentVolumeClaims:  *resource.NewQuantity(int64(volumes), resource.DecimalSI),
 		corev1.ResourcePods:                    *resource.NewQuantity(int64(pods), resource.DecimalSI),
-		corev1.ResourceRequestsCPU:             *resource.NewMilliQuantity(milliCPU, resource.DecimalSI),
-		corev1.ResourceRequestsMemory:          *resource.NewQuantity(mem, resource.BinarySI),
+		corev1.ResourceRequestsCPU:             cpuQty,
+		corev1.ResourceRequestsMemory:          memQty,
 		"requests." + instancetype.ResourceGPU: *resource.NewQuantity(gpus, resource.DecimalSI),
 	}
 	for _, scq := range q.StorageClasses {
@@ -456,21 +510,15 @@ func resourceQuota(p *v1.Project, cfg *platform.Config, ns string, classes []ins
 
 	return &corev1.ResourceQuota{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ResourceQuota"},
-		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns, Labels: projectLabels(p)},
+		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns, Labels: workspaceLabels(ws)},
 		Spec:       corev1.ResourceQuotaSpec{Hard: hard},
 	}
 }
 
-// limitRange gives containers without requests a small default, which the
-// ResourceQuota requires. It sets no default limits: a default limit applies to
-// every container that declares none, so the 1 CPU default that used to be here
-// made the API server reject any container requesting more than 1 CPU or 1Gi
-// (a request above its own limit), such as a sidecar that asks for 4 CPU.
-// The quota counts requests only, so the limits bought nothing.
-func limitRange(p *v1.Project, ns string) *corev1.LimitRange {
+func limitRange(ws *v1.Workspace, ns string) *corev1.LimitRange {
 	return &corev1.LimitRange{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "LimitRange"},
-		ObjectMeta: metav1.ObjectMeta{Name: naming.LimitRangeName, Namespace: ns, Labels: projectLabels(p)},
+		ObjectMeta: metav1.ObjectMeta{Name: naming.LimitRangeName, Namespace: ns, Labels: workspaceLabels(ws)},
 		Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{{
 			Type: corev1.LimitTypeContainer,
 			DefaultRequest: corev1.ResourceList{
@@ -486,62 +534,218 @@ func nsPeer(name string) networkingv1.NetworkPolicyPeer {
 	}}
 }
 
-// networkPolicy admits traffic from the same namespace and the platform
-// namespaces only. With denyInternet, egress is limited to the namespace,
-// DNS and configured internal platform allowlists (namespaces and CIDRs).
-func networkPolicy(p *v1.Project, cfg *platform.Config, ns string) *networkingv1.NetworkPolicy {
-	if p.Spec.Network.Isolation == v1.NetworkNone {
+func effectiveEgressMode(net v1.WorkspaceNetworkSpec) v1.EgressMode {
+	if net.EgressMode != "" && net.EgressMode != v1.EgressModeAllowAll {
+		return net.EgressMode
+	}
+	if net.DenyInternet {
+		return v1.EgressModeDenyAll
+	}
+	return v1.EgressModeAllowAll
+}
+
+func (r *WorkspaceReconciler) reconcileNetwork(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+) error {
+	ciliumAvailable := kf.CiliumInstalled(r.restMapper())
+	if ws.Spec.Network.Isolation == v1.NetworkNone {
+		if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns},
+		})); err != nil {
+			return err
+		}
+		if ciliumAvailable {
+			if err := r.deleteCiliumPolicy(ctx, ns); err != nil {
+				return err
+			}
+		}
+		setCondition(ws, v1.ConditionNetwork, metav1.ConditionTrue, "Disabled", "network isolation disabled")
 		return nil
 	}
-	// The agent-sandbox controller runs outside the project and talks to the
-	// sandbox API server on the pod IP and to its port-forward (kubectl,
-	// port 80 of the pod IP) inside the sandbox.
+
+	np := networkPolicy(ws, cfg, ns)
+	if err := apply(ctx, r.Client, np); err != nil {
+		return fmt.Errorf("apply NetworkPolicy: %w", err)
+	}
+	if ciliumAvailable {
+		cnp := ciliumNetworkPolicy(ws, cfg, ns)
+		if err := apply(ctx, r.Client, cnp); err != nil {
+			return fmt.Errorf("apply CiliumNetworkPolicy: %w", err)
+		}
+		setCondition(ws, v1.ConditionNetwork, metav1.ConditionTrue, "CiliumEnforced", "network isolation enforced via CiliumNetworkPolicy")
+		return nil
+	}
+	if len(ws.Spec.Network.EgressAllowDomains) > 0 {
+		setCondition(ws, v1.ConditionNetwork, metav1.ConditionTrue, "DegradedNoCilium",
+			"egressAllowDomains requires CiliumNetworkPolicy; L3/L4 NetworkPolicy applied")
+		return nil
+	}
+	setCondition(ws, v1.ConditionNetwork, metav1.ConditionTrue, "Applied", "network isolation active")
+	return nil
+}
+
+func (r *WorkspaceReconciler) deleteCiliumPolicy(ctx context.Context, ns string) error {
+	cnp := &unstructured.Unstructured{}
+	cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
+	cnp.SetName(naming.CiliumNetworkPolicyName)
+	cnp.SetNamespace(ns)
+	err := r.Delete(ctx, cnp)
+	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil
+	}
+	return err
+}
+
+func networkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *networkingv1.NetworkPolicy {
 	agents := nsPeer(cfg.Network.SandboxNamespace)
 	same := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}}
-	from := []networkingv1.NetworkPolicyPeer{same}
-	for _, n := range cfg.Network.SystemNamespaces {
-		from = append(from, nsPeer(n))
+
+	var ingressRules []networkingv1.NetworkPolicyIngressRule
+	if ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace {
+		from := []networkingv1.NetworkPolicyPeer{same}
+		for _, n := range cfg.Network.SystemNamespaces {
+			from = append(from, nsPeer(n))
+		}
+		from = append(from, agents)
+		if cfg.Gateway.Enabled() {
+			from = append(from, nsPeer(cfg.Gateway.Namespace))
+		}
+		ingressRules = []networkingv1.NetworkPolicyIngressRule{{From: from}}
+	} else {
+		ingressRules = []networkingv1.NetworkPolicyIngressRule{{}}
 	}
-	from = append(from, agents)
-	// The gateway proxies the ports sandboxes publish, so its pods reach them.
-	if cfg.Gateway.Enabled() {
-		from = append(from, nsPeer(cfg.Gateway.Namespace))
-	}
+
 	np := &networkingv1.NetworkPolicy{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
-		ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns, Labels: projectLabels(p)},
+		ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns, Labels: workspaceLabels(ws)},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{},
-			Ingress:     []networkingv1.NetworkPolicyIngressRule{{From: from}},
+			Ingress:     ingressRules,
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 		},
 	}
-	if p.Spec.Network.DenyInternet {
-		udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
-		dns := intstr.FromInt32(53)
-		np.Spec.PolicyTypes = append(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
-		egressTo := []networkingv1.NetworkPolicyPeer{same, agents}
-		for _, allowedNS := range cfg.Network.AllowedEgressNamespaces {
-			if allowedNS != "" {
-				egressTo = append(egressTo, nsPeer(allowedNS))
-			}
-		}
-		for _, cidr := range cfg.Network.AllowedEgressCIDRs {
-			if cidr != "" {
-				egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
-					IPBlock: &networkingv1.IPBlock{CIDR: cidr},
-				})
-			}
-		}
-		np.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{
-			{To: egressTo},
-			{
-				To:    []networkingv1.NetworkPolicyPeer{nsPeer(cfg.Network.DNSNamespace)},
-				Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}},
-			},
+
+	mode := effectiveEgressMode(ws.Spec.Network)
+	if mode == v1.EgressModeAllowAll && len(ws.Spec.Network.EgressDenyCIDRs) == 0 {
+		return np
+	}
+
+	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
+	dns := intstr.FromInt32(53)
+	np.Spec.PolicyTypes = append(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
+
+	egressTo := []networkingv1.NetworkPolicyPeer{same, agents}
+	for _, allowedNS := range cfg.Network.AllowedEgressNamespaces {
+		if allowedNS != "" {
+			egressTo = append(egressTo, nsPeer(allowedNS))
 		}
 	}
+	for _, cidr := range cfg.Network.AllowedEgressCIDRs {
+		if cidr != "" {
+			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: cidr}})
+		}
+	}
+
+	switch mode {
+	case v1.EgressModeAllowlist:
+		for _, cidr := range ws.Spec.Network.EgressAllowCIDRs {
+			if cidr != "" {
+				egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: cidr}})
+			}
+		}
+	case v1.EgressModeBlocklist, v1.EgressModeAllowAll:
+		if len(ws.Spec.Network.EgressDenyCIDRs) > 0 {
+			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
+				IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: slices.Clone(ws.Spec.Network.EgressDenyCIDRs)},
+			})
+		}
+	}
+
+	np.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{
+		{To: egressTo},
+		{
+			To:    []networkingv1.NetworkPolicyPeer{nsPeer(cfg.Network.DNSNamespace)},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}},
+		},
+	}
 	return np
+}
+
+func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *unstructured.Unstructured {
+	mode := effectiveEgressMode(ws.Spec.Network)
+	egress := []any{
+		// Allow intra-workspace pods and CoreDNS queries (intercepted for toFQDNs when Allowlist is used).
+		map[string]any{"toEndpoints": []any{map[string]any{}}},
+		map[string]any{
+			"toEndpoints": []any{map[string]any{
+				keyMatchLabels: map[string]any{"k8s:io.kubernetes.pod.namespace": cfg.Network.DNSNamespace},
+			}},
+			"toPorts": []any{map[string]any{
+				"ports": []any{
+					map[string]any{"port": "53", "protocol": "UDP"},
+					map[string]any{"port": "53", "protocol": "TCP"},
+				},
+			}},
+		},
+	}
+
+	var egressDeny []any
+	for _, cidr := range ws.Spec.Network.EgressDenyCIDRs {
+		if cidr != "" {
+			egressDeny = append(egressDeny, map[string]any{"toCIDR": []any{cidr}})
+		}
+	}
+
+	switch mode {
+	case v1.EgressModeAllowlist:
+		if len(ws.Spec.Network.EgressAllowCIDRs) > 0 {
+			cidrs := make([]any, 0, len(ws.Spec.Network.EgressAllowCIDRs))
+			for _, c := range ws.Spec.Network.EgressAllowCIDRs {
+				if c != "" {
+					cidrs = append(cidrs, c)
+				}
+			}
+			if len(cidrs) > 0 {
+				egress = append(egress, map[string]any{"toCIDR": cidrs})
+			}
+		}
+		if len(ws.Spec.Network.EgressAllowDomains) > 0 {
+			fqdns := make([]any, 0, len(ws.Spec.Network.EgressAllowDomains))
+			for _, dom := range ws.Spec.Network.EgressAllowDomains {
+				if strings.Contains(dom, "*") {
+					fqdns = append(fqdns, map[string]any{"matchPattern": dom})
+				} else if dom != "" {
+					fqdns = append(fqdns, map[string]any{"matchName": dom})
+				}
+			}
+			if len(fqdns) > 0 {
+				egress = append(egress, map[string]any{"toFQDNs": fqdns})
+			}
+		}
+	case v1.EgressModeBlocklist, v1.EgressModeAllowAll:
+		if mode != v1.EgressModeDenyAll {
+			egress = append(egress, map[string]any{"toEntities": []any{"world"}})
+		}
+	}
+
+	spec := map[string]any{
+		"endpointSelector": map[string]any{},
+		"egress":           egress,
+	}
+	if len(egressDeny) > 0 {
+		spec["egressDeny"] = egressDeny
+	}
+
+	u := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName:      naming.CiliumNetworkPolicyName,
+			naming.KeyNamespace: ns,
+			naming.KeyLabels:    toAny(workspaceLabels(ws)),
+		},
+		naming.KeySpec: spec,
+	}}
+	u.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
+	return u
 }
 
 func toAny(m map[string]string) map[string]any {
@@ -552,22 +756,19 @@ func toAny(m map[string]string) map[string]any {
 	return out
 }
 
-// cpuFlavor is the ResourceFlavor of workloads that request no GPU. It has no
-// node labels, so those pods run on any node.
 const cpuFlavor = "cpu"
 
-func cpuResourceFlavor() *unstructured.Unstructured {
+func cpuResourceFlavor(gvk schema.GroupVersionKind) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: map[string]any{
 			naming.KeyName:   naming.ResourceFlavor(cpuFlavor),
 			naming.KeyLabels: map[string]any{naming.LabelManagedBy: naming.ManagedBy},
 		},
 	}}
-	u.SetGroupVersionKind(kf.ResourceFlavorGVK)
+	u.SetGroupVersionKind(gvk)
 	return u
 }
 
-// flavor is one ResourceFlavor entry of a ClusterQueue resource group.
 func flavor(name string, milliCPU, memory, gpus int64) map[string]any {
 	return map[string]any{
 		naming.KeyName: name,
@@ -579,15 +780,12 @@ func flavor(name string, milliCPU, memory, gpus int64) map[string]any {
 	}
 }
 
-// clusterQueue is the project's legacy/default Kueue ClusterQueue: one
-// ResourceFlavor per GPU class, with CPU and memory quota following the per-GPU
-// slice. The CPU flavor comes last and holds the headroom, so workloads without
-// a GPU are admitted even when the project has no GPU quota or the cluster has
-// no GPUs.
-func clusterQueue(p *v1.Project, cfg *platform.Config, ns string, classes []instancetype.Class) *unstructured.Unstructured {
+func clusterQueue(
+	gvk schema.GroupVersionKind, ws *v1.Workspace, cfg *platform.Config, ns string, classes []instancetype.Class,
+) *unstructured.Unstructured {
 	flavors := make([]any, 0, len(classes)+1)
 	for _, c := range classes {
-		n := gpuQuota(p, cfg, c.Name)
+		n := gpuQuota(ws, cfg, c.Name)
 		flavors = append(flavors, flavor(naming.ResourceFlavor(c.Name), n*c.MilliCPU, n*c.Memory, n))
 	}
 	headroom := cfg.DefaultQuota.Headroom
@@ -596,231 +794,36 @@ func clusterQueue(p *v1.Project, cfg *platform.Config, ns string, classes []inst
 		keyCoveredResources: []any{keyCPU, keyMemory, string(instancetype.ResourceGPU)},
 		keyFlavors:          flavors,
 	}}
+	spec := map[string]any{
+		keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
+		keyQueueingStrategy:  queueingBestEffort,
+		keyResourceGroups:    groups,
+	}
+	applyStopPolicy(spec, ws.Spec.Suspend)
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: map[string]any{
-			naming.KeyName: naming.ClusterQueue(ns), naming.KeyLabels: toAny(projectLabels(p)),
-			keyOwnerReferences: []any{ownerRef(p)},
+			naming.KeyName: naming.ClusterQueue(ns), naming.KeyLabels: toAny(workspaceLabels(ws)),
+			keyOwnerReferences: []any{ownerRef(ws)},
 		},
-		naming.KeySpec: map[string]any{
-			keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
-			keyQueueingStrategy:  queueingBestEffort,
-			keyResourceGroups:    groups,
-		},
+		naming.KeySpec: spec,
 	}}
-	u.SetGroupVersionKind(kf.ClusterQueueGVK)
+	u.SetGroupVersionKind(gvk)
 	return u
 }
 
-func ownerRef(p *v1.Project) map[string]any {
+func ownerRef(ws *v1.Workspace) map[string]any {
 	return map[string]any{
-		naming.KeyAPIVersion: v1.GroupVersion.String(), naming.KeyKind: "Project", naming.KeyName: p.Name, "uid": string(p.UID),
+		naming.KeyAPIVersion: v1.GroupVersion.String(), naming.KeyKind: "Workspace", naming.KeyName: ws.Name, "uid": string(ws.UID),
 		"controller": true, "blockOwnerDeletion": true,
 	}
 }
 
-func ownerRefs(p *v1.Project) []metav1.OwnerReference {
-	return []metav1.OwnerReference{{
-		APIVersion: v1.GroupVersion.String(), Kind: "Project", Name: p.Name, UID: p.UID,
-		Controller: new(true), BlockOwnerDeletion: new(true),
-	}}
-}
-
-// reconcileMembers creates ServiceAccounts/tokens (for ServiceAccount members),
-// binds RBAC roles (for ServiceAccount, OIDC User and Group members), scopes
-// ClusterRole read access to authorized ResourcePools and ClusterQueues, and
-// prunes removed members.
-func (r *ProjectReconciler) reconcileMembers(
-	ctx context.Context, p *v1.Project, cfg *platform.Config, ns string,
-	clusterQueues, authorizedPools []string,
-) error {
-	mns := cfg.MembersNamespace
-	if err := apply(ctx, r.Client, &corev1.Namespace{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
-		ObjectMeta: metav1.ObjectMeta{Name: mns, Labels: map[string]string{
-			naming.LabelManagedBy: naming.ManagedBy, "pod-security.kubernetes.io/enforce": "restricted",
-		}},
-	}); err != nil {
-		return err
-	}
-
-	labels := projectLabels(p)
-	wantSA := map[string]bool{}
-	wantRB := map[string]bool{}
-	subjects := []rbacv1.Subject{}
-	status := []v1.MemberStatus{}
-	for _, m := range p.Spec.Members {
-		role := m.Role
-		if role == "" {
-			role = v1.RoleEdit
-		}
-		kind := m.Kind
-		if kind == "" {
-			kind = v1.MemberServiceAccount
-		}
-		rbName := naming.MemberRoleBinding(m.Name)
-		wantRB[rbName] = true
-		ml := projectLabels(p)
-		if kind == v1.MemberServiceAccount {
-			ml[naming.LabelMember] = m.Name
-		}
-		roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: kindClusterRole, Name: naming.ClusterRolePrefix + string(role)}
-		if err := r.dropStaleRoleBinding(ctx, rbName, ns, roleRef); err != nil {
-			return fmt.Errorf("member %s: %w", m.Name, err)
-		}
-
-		var subject rbacv1.Subject
-		var objs []client.Object
-		ms := v1.MemberStatus{Name: m.Name, Kind: kind}
-
-		switch kind {
-		case v1.MemberUser:
-			subject = rbacv1.Subject{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: m.Name}
-		case v1.MemberGroup:
-			subject = rbacv1.Subject{APIGroup: rbacv1.GroupName, Kind: rbacv1.GroupKind, Name: m.Name}
-		default:
-			sa := naming.MemberServiceAccount(p.Name, m.Name)
-			wantSA[sa] = true
-			subject = rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: sa, Namespace: mns}
-			objs = append(objs,
-				&corev1.ServiceAccount{
-					TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
-					ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: mns, Labels: ml, OwnerReferences: ownerRefs(p)},
-					// Member tokens are only used from outside the cluster.
-					AutomountServiceAccountToken: new(false),
-				},
-				&corev1.Secret{
-					TypeMeta: metav1.TypeMeta{APIVersion: corev1.SchemeGroupVersion.String(), Kind: "Secret"},
-					ObjectMeta: metav1.ObjectMeta{
-						Name: naming.MemberTokenSecret(p.Name, m.Name), Namespace: mns, Labels: ml,
-						Annotations: map[string]string{corev1.ServiceAccountNameKey: sa},
-					},
-					Type: corev1.SecretTypeServiceAccountToken,
-				},
-			)
-			ms.Namespace = mns
-			ms.ServiceAccount = sa
-			ms.TokenSecret = naming.MemberTokenSecret(p.Name, m.Name)
-		}
-
-		objs = append(objs, &rbacv1.RoleBinding{
-			TypeMeta:   metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "RoleBinding"},
-			ObjectMeta: metav1.ObjectMeta{Name: rbName, Namespace: ns, Labels: ml, OwnerReferences: ownerRefs(p)},
-			RoleRef:    roleRef,
-			Subjects:   []rbacv1.Subject{subject},
-		})
-		for _, o := range objs {
-			if err := apply(ctx, r.Client, o); err != nil {
-				return fmt.Errorf("member %s: %w", m.Name, err)
-			}
-		}
-		subjects = append(subjects, subject)
-		status = append(status, ms)
-	}
-	p.Status.Members = status
-
-	cqNames := clusterQueues
-	if len(cqNames) == 0 {
-		cqNames = []string{naming.ClusterQueue(ns)}
-	}
-	rules := []rbacv1.PolicyRule{
-		{APIGroups: []string{v1.GroupVersion.Group}, Resources: []string{"projects"}, ResourceNames: []string{p.Name}, Verbs: []string{verbGet, verbWatch}},
-		{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{ns}, Verbs: []string{verbGet}},
-		{APIGroups: []string{"kueue.x-k8s.io"}, Resources: []string{"clusterqueues"}, ResourceNames: cqNames, Verbs: []string{verbGet, verbWatch}},
-		{APIGroups: []string{v1.GroupVersion.Group}, Resources: []string{"instancetypes"}, Verbs: []string{verbGet, verbList, verbWatch}},
-		{APIGroups: []string{kf.Group}, Resources: []string{"clustertrainingruntimes"}, Verbs: []string{verbGet, verbList, verbWatch}},
-		{APIGroups: []string{sandbox.Group}, Resources: []string{"sandboxes"}, Verbs: []string{verbGet, verbList, verbWatch}},
-		{APIGroups: []string{"authorization.k8s.io"}, Resources: []string{"selfsubjectaccessreviews", "selfsubjectrulesreviews"}, Verbs: []string{"create"}},
-	}
-	// Scope ResourcePool visibility strictly to pools this project is authorized to use.
-	if len(authorizedPools) > 0 {
-		rules = append(rules, rbacv1.PolicyRule{
-			APIGroups:     []string{v1.GroupVersion.Group},
-			Resources:     []string{"resourcepools"},
-			ResourceNames: authorizedPools,
-			Verbs:         []string{verbGet, verbWatch},
-		})
-	}
-
-	role := naming.ProjectClusterRole(p.Name)
-	if err := apply(ctx, r.Client, &rbacv1.ClusterRole{
-		TypeMeta:   metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRole"},
-		ObjectMeta: metav1.ObjectMeta{Name: role, Labels: labels, OwnerReferences: ownerRefs(p)},
-		Rules:      rules,
-	}); err != nil {
-		return err
-	}
-	if err := apply(ctx, r.Client, &rbacv1.ClusterRoleBinding{
-		TypeMeta:   metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRoleBinding"},
-		ObjectMeta: metav1.ObjectMeta{Name: role, Labels: labels, OwnerReferences: ownerRefs(p)},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: kindClusterRole, Name: role},
-		Subjects:   subjects,
-	}); err != nil {
-		return err
-	}
-	return r.pruneMembers(ctx, p, mns, ns, wantSA, wantRB)
-}
-
-func (r *ProjectReconciler) pruneMembers(
-	ctx context.Context, p *v1.Project, mns, ns string, wantSA, wantRB map[string]bool,
-) error {
-	sel := client.MatchingLabels{naming.LabelProject: p.Name}
-	sas := &corev1.ServiceAccountList{}
-	if err := r.List(ctx, sas, client.InNamespace(mns), sel); err != nil {
-		return err
-	}
-	for i := range sas.Items {
-		if !wantSA[sas.Items[i].Name] {
-			// Deleting the ServiceAccount invalidates its token Secret.
-			if err := client.IgnoreNotFound(r.Delete(ctx, &sas.Items[i])); err != nil {
-				return err
-			}
-		}
-	}
-	secrets := &corev1.SecretList{}
-	if err := r.List(ctx, secrets, client.InNamespace(mns), sel); err != nil {
-		return err
-	}
-	for i := range secrets.Items {
-		if !wantSA[secrets.Items[i].Annotations[corev1.ServiceAccountNameKey]] {
-			if err := client.IgnoreNotFound(r.Delete(ctx, &secrets.Items[i])); err != nil {
-				return err
-			}
-		}
-	}
-	rbs := &rbacv1.RoleBindingList{}
-	if err := r.List(ctx, rbs, client.InNamespace(ns), sel); err != nil {
-		return err
-	}
-	for i := range rbs.Items {
-		if !wantRB[rbs.Items[i].Name] {
-			if err := client.IgnoreNotFound(r.Delete(ctx, &rbs.Items[i])); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// finalize revokes member access and, with deletionPolicy Delete, removes
-// the namespace. It reports whether cleanup is complete.
-func (r *ProjectReconciler) finalize(ctx context.Context, p *v1.Project, cfg *platform.Config, ns string) (bool, error) {
+func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns string) (bool, error) {
 	log := logf.FromContext(ctx)
-	if err := r.pruneMembers(ctx, p, cfg.MembersNamespace, ns, map[string]bool{}, map[string]bool{}); err != nil {
+	if err := r.deleteAllWorkspaceClusterQueues(ctx, ws, ns); err != nil {
 		return false, err
 	}
-	role := naming.ProjectClusterRole(p.Name)
-	for _, o := range []client.Object{
-		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: role}},
-		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: role}},
-	} {
-		if err := r.Delete(ctx, o); err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-			return false, err
-		}
-	}
-	if err := r.deleteAllProjectClusterQueues(ctx, p, ns); err != nil {
-		return false, err
-	}
-	if p.Spec.DeletionPolicy != v1.DeletionDelete {
+	if ws.Spec.DeletionPolicy != v1.DeletionDelete {
 		return true, nil
 	}
 	cur := &corev1.Namespace{}
@@ -831,89 +834,83 @@ func (r *ProjectReconciler) finalize(ctx context.Context, p *v1.Project, cfg *pl
 	if err != nil {
 		return false, err
 	}
-	if cur.Labels[naming.LabelProject] != p.Name {
+	if cur.Labels[naming.LabelWorkspace] != ws.Name {
 		return true, nil
 	}
 	if cur.DeletionTimestamp.IsZero() {
-		log.Info("Deleting project Namespace", "namespace", ns)
+		log.Info("Deleting Workspace Namespace", "namespace", ns)
 		if err := r.Delete(ctx, cur); err != nil && !apierrors.IsNotFound(err) {
 			return false, err
 		}
 	}
-	// The registry finalizer may need the namespace's secrets gone first; we
-	// do not wait for the namespace to disappear.
 	return true, nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
-func (r *ProjectReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	lq := &unstructured.Unstructured{}
-	lq.SetGroupVersionKind(kf.LocalQueueGVK)
-	cq := &unstructured.Unstructured{}
-	cq.SetGroupVersionKind(kf.ClusterQueueGVK)
-	byProjectLabel := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-		if p := o.GetLabels()[naming.LabelProject]; p != "" {
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: p}}}
+func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.RESTMapper == nil {
+		r.RESTMapper = mgr.GetRESTMapper()
+	}
+	byWorkspaceLabel := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+		if w := o.GetLabels()[naming.LabelWorkspace]; w != "" {
+			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: w}}}
 		}
 		return nil
 	})
 	managed := builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return o.GetLabels()[naming.LabelProject] != ""
+		return o.GetLabels()[naming.LabelWorkspace] != ""
 	}))
-	projectRequests := func(ctx context.Context) []reconcile.Request {
-		list := &v1.ProjectList{}
+	workspaceRequests := func(ctx context.Context) []reconcile.Request {
+		list := &v1.WorkspaceList{}
 		if err := mgr.GetClient().List(ctx, list); err != nil {
 			return nil
 		}
 		out := make([]reconcile.Request, 0, len(list.Items))
-		for _, p := range list.Items {
-			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: p.Name}})
+		for _, ws := range list.Items {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: ws.Name}})
 		}
 		return out
 	}
-	allProjects := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-		return projectRequests(ctx)
+	allWorkspaces := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		return workspaceRequests(ctx)
 	})
-	// A changed platform config is read again before the projects reconcile,
-	// not after the loader's cache expires.
 	platformConfigChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		r.Config.Invalidate()
-		return projectRequests(ctx)
+		return workspaceRequests(ctx)
 	})
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.Project{}).
-		Watches(&corev1.Namespace{}, byProjectLabel, managed).
-		Watches(&corev1.ResourceQuota{}, byProjectLabel, managed).
-		Watches(&corev1.LimitRange{}, byProjectLabel, managed).
-		Watches(&networkingv1.NetworkPolicy{}, byProjectLabel, managed).
-		Watches(&rbacv1.RoleBinding{}, byProjectLabel, managed).
-		Watches(&corev1.ServiceAccount{}, byProjectLabel, managed)
-	if r.Kueue {
-		b = b.Watches(lq, byProjectLabel, managed).Watches(cq, byProjectLabel, managed)
+		For(&v1.Workspace{}).
+		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
+		Watches(&corev1.ResourceQuota{}, byWorkspaceLabel, managed).
+		Watches(&corev1.LimitRange{}, byWorkspaceLabel, managed).
+		Watches(&networkingv1.NetworkPolicy{}, byWorkspaceLabel, managed)
+	if kv, ok := r.resolveKueue(); ok {
+		lq := &unstructured.Unstructured{}
+		lq.SetGroupVersionKind(kv.LocalQueue)
+		cq := &unstructured.Unstructured{}
+		cq.SetGroupVersionKind(kv.ClusterQueue)
+		b = b.Watches(lq, byWorkspaceLabel, managed).Watches(cq, byWorkspaceLabel, managed)
+	}
+	if kf.CiliumInstalled(r.restMapper()) {
+		cnp := &unstructured.Unstructured{}
+		cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
+		b = b.Watches(cnp, byWorkspaceLabel, managed)
 	}
 	return b.
-		// Quotas follow the GPU classes and their slices.
-		Watches(instanceTypeObject(), allProjects, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		// Pool access control, mode, spot policy and rules affect project queues and RBAC.
-		Watches(&v1.ResourcePool{}, allProjects, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		// Project namespaces carry a copy of the platform config.
+		Watches(instanceTypeObject(), allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&v1.ResourcePool{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.Config.Namespace && o.GetName() == platform.ConfigMapName
 		}))).
-		Named("project").
+		Named("workspace").
 		Complete(r)
 }
 
-// instanceTypeObject is an empty InstanceType for the project controller's watch.
 func instanceTypeObject() *unstructured.Unstructured {
 	u := &unstructured.Unstructured{}
 	u.SetGroupVersionKind(instancetype.GVK)
 	return u
 }
 
-// statusPatch patches Project status with optimistic locking: the project
-// and registry controllers both write conditions, and a merge patch replaces
-// the whole list, so a stale writer must conflict and retry.
-func statusPatch(orig *v1.Project) client.Patch {
+func statusPatch(orig *v1.Workspace) client.Patch {
 	return client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})
 }

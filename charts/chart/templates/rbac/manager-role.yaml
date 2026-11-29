@@ -18,8 +18,6 @@ rules:
   - namespaces
   - persistentvolumeclaims
   - resourcequotas
-  - secrets
-  - serviceaccounts
   verbs:
   - create
   - delete
@@ -47,16 +45,22 @@ rules:
   - list
   - watch
 - apiGroups:
-  - authorization.k8s.io
+  - cilium.io
   resources:
-  - selfsubjectaccessreviews
-  - selfsubjectrulesreviews
+  - ciliumnetworkpolicies
   verbs:
   - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - kueue.x-k8s.io
   resources:
   - clusterqueues
+  - cohorts
   - localqueues
   - resourceflavors
   - workloadpriorityclasses
@@ -81,28 +85,11 @@ rules:
   - update
   - watch
 - apiGroups:
-  - rbac.authorization.k8s.io
-  resources:
-  - clusterrolebindings
-  - clusterroles
-  - rolebindings
-  - roles
-  verbs:
-  - bind
-  - create
-  - delete
-  - escalate
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - workspace.wutz.dev
   resources:
   - instancetypes
-  - projects
   - resourcepools
+  - workspaces
   verbs:
   - create
   - delete
@@ -115,8 +102,8 @@ rules:
   - workspace.wutz.dev
   resources:
   - instancetypes/status
-  - projects/status
   - resourcepools/status
+  - workspaces/status
   verbs:
   - get
   - patch
@@ -124,7 +111,7 @@ rules:
 - apiGroups:
   - workspace.wutz.dev
   resources:
-  - projects/finalizers
   - resourcepools/finalizers
+  - workspaces/finalizers
   verbs:
   - update

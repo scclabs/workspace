@@ -96,7 +96,7 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 	if err := r.List(ctx, its); err != nil {
 		return ctrl.Result{}, err
 	}
-	managedNS, err := r.managedProjectNamespaces(ctx)
+	managedNS, err := r.managedWorkspaceNamespaces(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -210,9 +210,9 @@ func (r *ResourcePoolReconciler) ensureDefaultPool(ctx context.Context) error {
 	return nil
 }
 
-func (r *ResourcePoolReconciler) managedProjectNamespaces(ctx context.Context) (map[string]bool, error) {
+func (r *ResourcePoolReconciler) managedWorkspaceNamespaces(ctx context.Context) (map[string]bool, error) {
 	list := &corev1.NamespaceList{}
-	if err := r.List(ctx, list, client.HasLabels{naming.LabelProject}); err != nil {
+	if err := r.List(ctx, list, client.HasLabels{naming.LabelWorkspace}); err != nil {
 		return nil, err
 	}
 	out := make(map[string]bool, len(list.Items))
@@ -287,7 +287,7 @@ func poolResourceFlavor(f resourcepool.PoolFlavor) *unstructured.Unstructured {
 		nodeLabels[naming.LabelGPUProduct] = f.GPUProduct
 	}
 	spec := map[string]any{
-		"nodeLabels": nodeLabels,
+		keyNodeLabels: nodeLabels,
 	}
 	if f.SharedTaint {
 		spec["nodeTaints"] = []any{
