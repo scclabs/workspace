@@ -37,11 +37,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/instancetype"
-	"github.com/wutz/workspace/pkg/kf"
-	"github.com/wutz/workspace/pkg/naming"
-	"github.com/wutz/workspace/pkg/platform"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/instancetype"
+	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 // instanceTypeKey is the single reconcile request of the InstanceType
@@ -60,9 +60,9 @@ type InstanceTypeReconciler struct {
 	Now func() time.Time
 }
 
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=instancetypes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=instancetypes/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=resourcepools,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes;pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors,verbs=get;list;watch;create;update;patch;delete

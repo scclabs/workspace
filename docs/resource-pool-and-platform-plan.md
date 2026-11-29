@@ -1,7 +1,7 @@
 # Workspace 基础支撑扩展与资源池（ResourcePool）架构设计规划
 
 > **状态**：待确认（Draft / Pending Review）
-> **API Group**：`workspace.wutz.dev/v1alpha1`
+> **API Group**：`workspace.scclabs.dev/v1alpha1`
 > **参考对标**：NeoGPU（算力牛）算力资源池体系（主）、火山引擎机器学习平台 veMLP（辅）
 
 本文档汇总了围绕 `workspace` 多租户与算力底座的架构讨论结论，涵盖**项目定位与命名决策、多项目与实例规格边界划分、参考 NeoGPU 的资源池（`ResourcePool`）核心设计、Node Label 与 Kueue 协同实现机制、周边底座扩展清单以及分阶段实施路线**，供确认后指导编码实现。
@@ -11,18 +11,18 @@
 ## 一、 架构关键决策汇总
 
 ### 1. 项目命名决策：保留 `workspace`（不重命名）
-* **结论**：保持现有仓库名 `workspace` 与 Kubernetes API Group `workspace.wutz.dev` 不变，不再进行项目级重命名。
+* **结论**：保持现有仓库名 `workspace` 与 Kubernetes API Group `workspace.scclabs.dev` 不变，不再进行项目级重命名。
 * **核心依据**：
-  1. **保护公共契约稳定**：项目近期（`v0.5.x`）刚完成从 `project` 到 `workspace` 的全链路迁移。再次变更 API Group、Finalizers（`workspace.wutz.dev/*`）、RBAC 聚合标签（`workspace.wutz.dev/aggregate-to-member`）、ConfigMap（`workspace-platform`）以及镜像/Chart 发布路径会产生高昂的破坏性迁移成本。
-  2. **领域语义高度契合**：行业主流 AI 平台（Databricks、Azure ML、Vertex AI、Kubeflow）均以 `Workspace` 定义“底层算力池绑定 + 多租户空间隔离 + 存储/镜像/网络边界 + 成员权限”基础层。在 `workspace.wutz.dev` 下承载 `ResourcePool`（算力供给）、`InstanceType`（规格目录）、`Project`（租户消费）三个核心 CRD 概念自洽。
-  3. **工程矩阵层次清晰**：与现有产品家族形成清晰分层——集群基础设施层（如 `k8sforge`）管节点与集群，`workspace` 管集群之上的算力池化与租户空间，上层应用平台（如 `forgeai`、`agent-sandbox`）管开发机、训练与推理业务。
+  1. **保护公共契约稳定**：项目近期（`v0.5.x`）刚完成从 `project` 到 `workspace` 的全链路迁移。再次变更 API Group、Finalizers（`workspace.scclabs.dev/*`）、RBAC 聚合标签（`workspace.scclabs.dev/aggregate-to-member`）、ConfigMap（`workspace-platform`）以及镜像/Chart 发布路径会产生高昂的破坏性迁移成本。
+  2. **领域语义高度契合**：行业主流 AI 平台（Databricks、Azure ML、Vertex AI、Kubeflow）均以 `Workspace` 定义“底层算力池绑定 + 多租户空间隔离 + 存储/镜像/网络边界 + 成员权限”基础层。在 `workspace.scclabs.dev` 下承载 `ResourcePool`（算力供给）、`InstanceType`（规格目录）、`Project`（租户消费）三个核心 CRD 概念自洽。
+  3. **工程矩阵层次清晰**：与现有产品家族形成清晰分层——集群基础设施层（如 `k8sforge`）管节点与集群，`workspace` 管集群之上的算力池化与租户空间，上层应用平台（如 `kubeport`、`agent-sandbox`）管开发机、训练与推理业务。
   4. **后续细节收敛**：仅需在迭代时顺手统一内部少量遗留命名文案（如文档标题或新增字段描述），不动公共 API 契约。
 
 ### 2. 实例规格（`InstanceType`）边界决策：不拆分独立项目
 * **结论**：`InstanceType` 继续保留在 `workspace` 仓库内维护，**不拆分为独立项目**。
 * **核心依据**：
   1. **配额与 Flavor 强耦合**：`ProjectReconciler` 依赖 `InstanceType` 计算出的单卡 CPU/Memory 切片推导 `ResourceQuota` 与 Kueue `ClusterQueue` 配额；两者共同维护并引用 Kueue `ResourceFlavor`。
-  2. **共享配置与 API Group**：与 `Project`、`ResourcePool` 同属 `workspace.wutz.dev/v1alpha1`，共用 `workspace-platform` ConfigMap，代码体量轻巧（不足 500 行），拆分会显著增加跨仓 CRD 同步与部署运维负担。
+  2. **共享配置与 API Group**：与 `Project`、`ResourcePool` 同属 `workspace.scclabs.dev/v1alpha1`，共用 `workspace-platform` ConfigMap，代码体量轻巧（不足 500 行），拆分会显著增加跨仓 CRD 同步与部署运维负担。
 * **仓内增强方向**：
   * 支持**「节点自动发现 + 静态声明/覆盖」双模式**（保留非 `managed-by=workspace` 的管理员自定义规格，支持纯 CPU 规格、缩容至 0 的弹性节点池规格及可见性控制）；
   * 在 `cmd/main.go` 提供控制器启停开关（如 `--enable-instancetype-controller`），保持 `api/v1alpha1` 轻量以便上层组件引用。
@@ -32,7 +32,7 @@
   1. **基础支撑底座（`workspace`，即本仓库）**：只管算力池（`ResourcePool`）、实例规格（`InstanceType`）、多租户空间（`Project`）、配额队列、网络策略、成员身份及项目级基础资源（Harbor / 共享存储）开通，不侵入具体训练/推理业务。
   2. **交互式开发环境（Sandbox / DevBox）**：围绕 `agents.x-k8s.io`（`agent-sandbox`）演进，负责交互式容器、WebIDE/SSH 接入、**闲时自动关机释放算力保盘（Scale-to-Zero）**、换规格开机与保存镜像。
   3. **训练与在线推理编排层（Workloads）**：训练侧直接复用开源 Kubeflow Trainer v2（`trainer.kubeflow.org`）、JobSet、KubeRay + Kueue，自研仅做轻量 Webhook/适配层（自动展开 `InstanceType` 资源/亲和性、自动挂载共享盘）；推理侧初期共仓，待深入大模型多机 PD 分离（LWS/KServe）与灰度扩缩容时再按需独立。
-  4. **上层平台控制面与资产中心（如 `forgeai`）**：负责控制台 UI、OpenAPI/CLI、镜像/数据集/模型仓库元数据、实验管理与监控计量大盘。
+  4. **上层平台控制面与资产中心（如 `kubeport`）**：负责控制台 UI、OpenAPI/CLI、镜像/数据集/模型仓库元数据、实验管理与监控计量大盘。
 * **集群租户运行层（`Project` CR 划分原则）**：
   * **不建议**将同一算法团队按“开发、训练、验证”拆成多个 `Project` CR（否则会导致 Namespace、PVC 存储盘、Harbor 私有镜像仓和网络策略被割裂，开发机代码与镜像难以直接用于训练）；
   * **建议**按「业务团队 / 研发课题」建立单一 `Project`，在项目内通过绑定不同 `ResourcePool` / `LocalQueue` 承载开发与训练；**唯一例外**是生产高可用在线推理（Prod）与算法实验探索（Research）因安全与 SLA 隔离要求不同，建议拆分为独立的 `*-research` 与 `*-prod` Project。
@@ -101,8 +101,8 @@ flowchart LR
    * **排队与成组调度（Gang Scheduling）**：池满时挂起排队，避免多机任务半数 Pod 占卡死锁。
    * **Spot 免划拨借用与抢占**：无需修改物理节点的池标签，直接通过 Kueue `Cohort` + `WorkloadPriorityClass` 借用独占池空闲节点，并在正主需要时自动抢占驱逐。
 3. **桥接方式（`ResourceFlavor` 升级）**：
-   * `ResourcePoolReconciler` 为池内节点打上 `workspace.wutz.dev/pool=<pool>` 与 `workspace.wutz.dev/pool-mode=exclusive|shared` 标签（`Shared` 池附加 `workspace.wutz.dev/shared-pool=true:NoSchedule` 污点）；
-   * 自动生成按池维度的 Kueue `ResourceFlavor`（命名如 `pool-<pool>-<gpu-class>`），其 `spec.nodeLabels` 同时匹配 `workspace.wutz.dev/pool` 与 `nvidia.com/gpu.product`（`Shared` 池 Flavor 附带对应 `nodeTaints` / `tolerations`）。
+   * `ResourcePoolReconciler` 为池内节点打上 `workspace.scclabs.dev/pool=<pool>` 与 `workspace.scclabs.dev/pool-mode=exclusive|shared` 标签（`Shared` 池附加 `workspace.scclabs.dev/shared-pool=true:NoSchedule` 污点）；
+   * 自动生成按池维度的 Kueue `ResourceFlavor`（命名如 `pool-<pool>-<gpu-class>`），其 `spec.nodeLabels` 同时匹配 `workspace.scclabs.dev/pool` 与 `nvidia.com/gpu.product`（`Shared` 池 Flavor 附带对应 `nodeTaints` / `tolerations`）。
 
 ---
 
@@ -111,7 +111,7 @@ flowchart LR
 ### 1. 新增 `ResourcePool` CRD（Cluster-scoped）
 
 ```yaml
-apiVersion: workspace.wutz.dev/v1alpha1
+apiVersion: workspace.scclabs.dev/v1alpha1
 kind: ResourcePool
 metadata:
   name: llm-exclusive
@@ -174,7 +174,7 @@ status:
 * **多池与 Spot 扩展草案**：
 
 ```yaml
-apiVersion: workspace.wutz.dev/v1alpha1
+apiVersion: workspace.scclabs.dev/v1alpha1
 kind: Project
 metadata:
   name: demo
@@ -258,5 +258,5 @@ spec:
 
 在正式开始 Phase 1 编码前，请确认以下细节是否符合预期：
 1. **默认池命名与兼容策略**：系统内置默认池命名为 `default`，当 `Project` 只写了旧版 `spec.quota.gpus` 时自动映射到 `default` 池，是否认可？
-2. **共享资源池（`Shared`）底层复用选型**：集群侧共享开发机节点计划采用 **NVIDIA GPU Plugin Time-Slicing**（每张卡暴露多份逻辑卡）、**HAMi（显存/算力软硬限额）**，还是像 NeoGPU 一样**挂载整机 8 卡设备但通过自定义扩展资源槽位（如 `workspace.wutz.dev/shared-slot: 16`）控制单机最多 16 台**？
+2. **共享资源池（`Shared`）底层复用选型**：集群侧共享开发机节点计划采用 **NVIDIA GPU Plugin Time-Slicing**（每张卡暴露多份逻辑卡）、**HAMi（显存/算力软硬限额）**，还是像 NeoGPU 一样**挂载整机 8 卡设备但通过自定义扩展资源槽位（如 `workspace.scclabs.dev/shared-slot: 16`）控制单机最多 16 台**？
 3. **节点移入/移出方式**：`ResourcePool` 通过显式节点名列表 `spec.nodes: [...]` 划拨机器（最贴合控制台勾选机器移入/移出的操作），是否需要同时支持自定义 `nodeSelector` 动态匹配？

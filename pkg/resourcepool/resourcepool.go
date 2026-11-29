@@ -12,10 +12,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/instancetype"
-	"github.com/wutz/workspace/pkg/naming"
-	"github.com/wutz/workspace/pkg/platform"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/instancetype"
+	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 // DefaultMaxSharedInstancesPerNode matches NeoGPU's 16 shared dev sandboxes per 8-GPU node.
@@ -93,7 +93,7 @@ func MaxSharedSlots(pool *v1.ResourcePool) int32 {
 	return DefaultMaxSharedInstancesPerNode
 }
 
-// ModeLabelValue returns the lowercase label value for workspace.wutz.dev/pool-mode.
+// ModeLabelValue returns the lowercase label value for workspace.scclabs.dev/pool-mode.
 func ModeLabelValue(mode v1.ResourcePoolMode) string {
 	if mode == v1.PoolModeShared {
 		return "shared"

@@ -43,12 +43,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	workspacev1alpha1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/internal/controller"
-	wswebhook "github.com/wutz/workspace/internal/webhook"
-	"github.com/wutz/workspace/pkg/kf"
-	"github.com/wutz/workspace/pkg/naming"
-	"github.com/wutz/workspace/pkg/platform"
+	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/controller"
+	wswebhook "github.com/scclabs/workspace/internal/webhook"
+	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -186,7 +186,7 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "workspace.wutz.dev",
+		LeaderElectionID:       "workspace.scclabs.dev",
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")

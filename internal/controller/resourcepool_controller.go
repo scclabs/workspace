@@ -38,12 +38,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/kf"
-	"github.com/wutz/workspace/pkg/metrics"
-	"github.com/wutz/workspace/pkg/naming"
-	"github.com/wutz/workspace/pkg/platform"
-	"github.com/wutz/workspace/pkg/resourcepool"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/metrics"
+	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
+	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 // resourcePoolKey collapses all cluster-wide node/pool/pod triggers into one
@@ -61,10 +61,10 @@ type ResourcePoolReconciler struct {
 	PriorityClasses bool
 }
 
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=resourcepools/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=resourcepools/finalizers,verbs=update
-// +kubebuilder:rbac:groups=workspace.wutz.dev,resources=instancetypes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools/finalizers,verbs=update
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=pods;namespaces;configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors;workloadpriorityclasses,verbs=get;list;watch;create;update;patch;delete

@@ -3,7 +3,7 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: wutz.dev
+domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
 plugins:
@@ -11,30 +11,30 @@ plugins:
     manifests: dist/install.yaml
     output: charts
 projectName: workspace
-repo: github.com/wutz/workspace
+repo: github.com/scclabs/workspace
 resources:
 - api:
     crdVersion: v1
   controller: true
-  domain: wutz.dev
+  domain: scclabs.dev
   group: workspace
   kind: InstanceType
-  path: github.com/wutz/workspace/api/v1alpha1
+  path: github.com/scclabs/workspace/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
   controller: true
-  domain: wutz.dev
+  domain: scclabs.dev
   group: workspace
   kind: Workspace
-  path: github.com/wutz/workspace/api/v1alpha1
+  path: github.com/scclabs/workspace/api/v1alpha1
   version: v1alpha1
 - api:
     crdVersion: v1
   controller: true
-  domain: wutz.dev
+  domain: scclabs.dev
   group: workspace
   kind: ResourcePool
-  path: github.com/wutz/workspace/api/v1alpha1
+  path: github.com/scclabs/workspace/api/v1alpha1
   version: v1alpha1
 version: "3"

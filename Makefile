@@ -1,5 +1,5 @@
 # Image URL to use all building/pushing image targets
-IMG ?= controller:latest
+IMG ?= ghcr.io/scclabs/workspace:latest
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -69,7 +69,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # - KUBECTL_KUBERC=true
 # CertManager is installed by default; skip with:
 # - CERT_MANAGER_INSTALL_SKIP=true
-KIND_CLUSTER ?= project-test-e2e
+KIND_CLUSTER ?= workspace-test-e2e
 
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
@@ -140,10 +140,10 @@ PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
 	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name project-builder
-	$(CONTAINER_TOOL) buildx use project-builder
+	- $(CONTAINER_TOOL) buildx create --name workspace-builder
+	$(CONTAINER_TOOL) buildx use workspace-builder
 	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm project-builder
+	- $(CONTAINER_TOOL) buildx rm workspace-builder
 	rm Dockerfile.cross
 
 .PHONY: build-installer
@@ -264,11 +264,11 @@ endef
 ## Helm binary to use for deploying the chart
 HELM ?= helm
 ## Namespace to deploy the Helm release
-HELM_NAMESPACE ?= project-system
+HELM_NAMESPACE ?= workspace-system
 ## Name of the Helm release
-HELM_RELEASE ?= project
+HELM_RELEASE ?= workspace
 ## Path to the Helm chart directory
-HELM_CHART_DIR ?= charts/chart
+HELM_CHART_DIR ?= charts/workspace
 ## Additional arguments to pass to helm commands
 HELM_EXTRA_ARGS ?=
 
@@ -307,7 +307,7 @@ helm-rollback: ## Rollback to previous Helm release.
 	$(HELM) rollback $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
 
 ## OCI registry the chart is published to; the chart lands at <HELM_OCI_REPO>/<chart name>.
-HELM_OCI_REPO ?= oci://ghcr.io/wutz/charts
+HELM_OCI_REPO ?= oci://ghcr.io/scclabs/charts
 ## Chart and app version of the package, set by the release workflow from the tag (e.g. 0.1.0).
 CHART_VERSION ?=
 

@@ -27,8 +27,8 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	workspacev1alpha1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/platform"
+	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 var _ = Describe("ResourcePool Controller", func() {

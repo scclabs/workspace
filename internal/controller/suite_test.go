@@ -36,8 +36,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	workspacev1alpha1 "github.com/wutz/workspace/api/v1alpha1"
-	"github.com/wutz/workspace/pkg/platform"
+	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const configNamespace = "workspace-system"

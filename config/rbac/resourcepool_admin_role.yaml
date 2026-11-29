@@ -1,7 +1,7 @@
 # This rule is not used by the project workspace itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants full permissions ('*') over workspace.wutz.dev.
+# Grants full permissions ('*') over workspace.scclabs.dev.
 # This role is intended for users authorized to modify roles and bindings within the cluster,
 # enabling them to delegate specific permissions to other users or groups as needed.
 
@@ -14,13 +14,13 @@ metadata:
   name: resourcepool-admin-role
 rules:
 - apiGroups:
-  - workspace.wutz.dev
+  - workspace.scclabs.dev
   resources:
   - resourcepools
   verbs:
   - '*'
 - apiGroups:
-  - workspace.wutz.dev
+  - workspace.scclabs.dev
   resources:
   - resourcepools/status
   verbs:
