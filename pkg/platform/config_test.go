@@ -24,6 +24,9 @@ func TestDefaults(t *testing.T) {
 	if c.Network.SandboxNamespace != "agent-sandbox-system" {
 		t.Errorf("defaults: %+v", c.Network)
 	}
+	if c.PodSecurity.Enforce != "privileged" || c.PodSecurity.Audit != "baseline" || c.PodSecurity.Warn != "baseline" {
+		t.Errorf("default podSecurity = %+v", c.PodSecurity)
+	}
 }
 
 func TestGatewayURL(t *testing.T) {
@@ -64,9 +67,16 @@ storage:
 spot:
   defaultMaxQueueDuration: 6h
   defaultMaxRequeueCount: 3
+podSecurity:
+  enforce: baseline
+  audit: restricted
+  warn: restricted
 `))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if c.PodSecurity.Enforce != "baseline" || c.PodSecurity.Audit != "restricted" || c.PodSecurity.Warn != "restricted" {
+		t.Errorf("podSecurity = %+v", c.PodSecurity)
 	}
 	if c.NamespacePrefix != "ws-" {
 		t.Errorf("namespacePrefix = %q, want ws-", c.NamespacePrefix)
