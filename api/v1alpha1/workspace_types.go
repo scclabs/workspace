@@ -117,19 +117,6 @@ type WorkspaceSubQueue struct {
 	BorrowLimitByFlavor map[string]int32 `json:"borrowLimitByFlavor,omitempty"`
 }
 
-// SharedVolumeSpec configures the workspace-scoped RWX shared PersistentVolumeClaim.
-type SharedVolumeSpec struct {
-	// enabled overrides the platform default for provisioning the workspace-shared PVC.
-	// +optional
-	Enabled *bool `json:"enabled,omitempty"`
-	// size overrides the platform default shared volume size.
-	// +optional
-	Size *resource.Quantity `json:"size,omitempty"`
-	// storageClassName overrides the platform default RWX StorageClass.
-	// +optional
-	StorageClassName string `json:"storageClassName,omitempty"`
-}
-
 // EgressMode controls outbound traffic from workspace pods.
 // +kubebuilder:validation:Enum=AllowAll;Allowlist;Blocklist;DenyAll
 type EgressMode string
@@ -220,9 +207,6 @@ type WorkspaceSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	SubQueues []WorkspaceSubQueue `json:"subQueues,omitempty"`
-	// sharedVolume configures the default RWX shared PersistentVolumeClaim in the workspace namespace.
-	// +optional
-	SharedVolume *SharedVolumeSpec `json:"sharedVolume,omitempty"`
 	// +optional
 	Network WorkspaceNetworkSpec `json:"network,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
@@ -283,9 +267,6 @@ type WorkspaceStatus struct {
 	// allocatedGPUs tracks active non-Spot GPU allocations per hardware family key.
 	// +optional
 	AllocatedGPUs map[string]int32 `json:"allocatedGPUs,omitempty"`
-	// sharedVolume is the name of the provisioned RWX shared PVC, if enabled.
-	// +optional
-	SharedVolume string `json:"sharedVolume,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -312,7 +293,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name) <= 40",message="workspace name must be a DNS label of at most 40 characters"
 
 // Workspace is a tenant boundary: a labelled namespace with on-demand storage/freeze ResourceQuota,
-// network isolation, Kueue queues, and optional shared storage.
+// network isolation, and Kueue queues.
 type Workspace struct {
 	metav1.TypeMeta `json:",inline"`
 

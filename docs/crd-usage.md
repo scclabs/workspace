@@ -13,7 +13,8 @@
 
 ### 自动生成与手动定制
 
-- `NodeHardwareProbeReconciler` 发现新计算节点后，会扣除系统预留（默认 `2C / 16Gi`）并按整机卡数自动创建初始 `InstanceType`（例如 `gpu-5090-rdma-1x/2x/4x/8x` 及 CPU 阶梯规格）。
+- `NodeHardwareProbeReconciler` 发现新计算节点后，会扣除系统预留（默认 `2C / 16Gi`）并按整机卡数自动创建初始 `InstanceType`（例如 `gpu-5090-rdma-1x/2x/4x/8x` 及 `cpu-8c32g` 等 CPU 阶梯规格）。
+- **多型号纯 CPU 集群开关**：在平台配置 `workspace-platform` 中设置 `instanceTypes.includeCPUModelInName: true` 时，若纯 CPU 节点带有 `workspace.scclabs.dev/cpu-model`、`node.kubernetes.io/cpu` 或 `scclabs.dev/cpu` 标签，自动生成的名称将包含归一化 CPU 型号（例如 `cpu-xeon-6530-8c32g`），并自动绑定对应 `spec.nodeSelector`。
 - **不覆盖原则**：控制器仅创建尚不存在的 `InstanceType`，管理员可以安全修改已生成的规格或创建自定义规格。
 
 ### 示例 YAML
@@ -151,7 +152,7 @@ kubectl get rp elastic-5090-rdma -o yaml
 
 ## 3. `Workspace`（简称 `ws`，集群级）
 
-`Workspace` 是平台唯一租户边界，控制器自动创建并维护对应 Namespace、网络隔离、按需非算力配额、共享存储卷与 Kueue 队列树。
+`Workspace` 是平台唯一租户边界，控制器自动创建并维护对应 Namespace、网络隔离、按需非算力配额与 Kueue 队列树（数据卷由独立存储接口管理）。
 
 ### 完整示例 YAML
 
@@ -204,13 +205,7 @@ spec:
         storage: 2Ti
         volumes: 10
 
-  # 5) 命名空间内自动创建的 RWX 共享盘（PVC 名固定为 workspace-shared）
-  sharedVolume:
-    enabled: true
-    size: 500Gi
-    storageClassName: shared-vast-cs
-
-  # 6) 网络隔离策略（集群有 Cilium 时优先渲染 CiliumNetworkPolicy，否则自动回退 NetworkPolicy）
+  # 5) 网络隔离策略（集群有 Cilium 时优先渲染 CiliumNetworkPolicy，否则自动回退 NetworkPolicy）
   network:
     isolateCrossWorkspace: true   # 默认 true，阻断跨 Workspace 东西向访问
     egressMode: Allowlist         # AllowAll (默认) | Allowlist | Blocklist | DenyAll
@@ -222,7 +217,7 @@ spec:
     egressDenyCIDRs: []
     gatewayAccessMode: Shared     # Shared (默认) | Dedicated
 
-  trashRetention: 168h            # 传播到 Namespace 与共享 PVC 的回收站保留期注解
+  trashRetention: 168h            # 传播到 Namespace 的回收站保留期注解
   deletionPolicy: Retain          # Retain（默认，删除 WS 时保留 Namespace）| Delete（连同 Namespace 销毁）
 ```
 
@@ -246,7 +241,6 @@ kubectl get ws team-llm -o jsonpath='{.status.queues}' | jq .
    - `PodMutator` 会自动补齐首容器缺失的 `requests`/`limits`（含 `nvidia.com/gpu` 与 `rdma/hca`）、`nodeSelector`、`tolerations` 以及基于内存的 `/dev/shm` 空目录挂载。
    - `QuotaGuardValidator` 会在准入阶段拦截 `suspend: true` 的 Workspace、未授权的 `resourcePools` 与未授权的 `storagePools`。
 3. **选择优先级**：按业务等级指定 `priorityClassName`（`kp-infer-high` / `kp-devbox` / `kp-train` / `kp-tidal-batch` / `kp-spot-opportunistic`）。
-4. **挂载团队共享盘**：若开启了 `sharedVolume`，直接挂载 PVC `workspace-shared`。
 
 ```yaml
 apiVersion: batch/v1
@@ -267,13 +261,6 @@ spec:
         - name: trainer
           image: nvcr.io/nvidia/pytorch:24.07-py3
           command: ["torchrun", "train.py"]
-          volumeMounts:
-            - name: shared
-              mountPath: /workspace/shared
-      volumes:
-        - name: shared
-          persistentVolumeClaim:
-            claimName: workspace-shared
 ```
 
 ---
@@ -299,12 +286,9 @@ data:
         cpu: "2"                      # 自动切片 InstanceType 时每节点预留系统 CPU
         memory: 16Gi                  # 自动切片 InstanceType 时每节点预留系统内存
       sharedMemoryPerGPU: 64Gi        # 每张 GPU 默认推荐的 /dev/shm 大小
+      includeCPUModelInName: false    # 纯 CPU 多型号集群设为 true，名称将包含 CPU 型号并绑定 nodeSelector
     storage:
       defaultTrashRetention: 168h
-      sharedVolume:
-        enabled: false
-        storageClassName: shared-vast-cs
-        defaultSize: 100Gi
     network:
       dnsNamespace: kube-system
       sandboxNamespace: agent-sandbox-system

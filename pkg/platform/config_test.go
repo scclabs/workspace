@@ -18,7 +18,8 @@ func TestDefaults(t *testing.T) {
 	if c.Ingress.URL("x") != "https://x." {
 		t.Errorf("port 443 must be omitted: %s", c.Ingress.URL("x"))
 	}
-	if c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" {
+	if c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
+		c.InstanceTypes.IncludeCPUModelInName {
 		t.Errorf("defaults: %+v", c.InstanceTypes)
 	}
 	if c.Network.SandboxNamespace != "agent-sandbox-system" {
@@ -51,14 +52,12 @@ func TestExtendedConfigParsing(t *testing.T) {
 	c, err := Parse([]byte(`
 namespacePrefix: ws-
 defaultHotSpareNodes: 1
+instanceTypes:
+  includeCPUModelInName: true
 network:
   allowedEgressNamespaces: [harbor, minio]
   allowedEgressCIDRs: [10.20.0.0/16, 10.96.0.0/12]
 storage:
-  sharedVolume:
-    enabled: true
-    defaultSize: 500Gi
-    storageClassName: ceph-fs
   defaultTrashRetention: 72h
 podSecurity:
   enforce: baseline
@@ -71,6 +70,9 @@ podSecurity:
 	if c.DefaultHotSpareNodes != 1 {
 		t.Errorf("defaultHotSpareNodes = %d, want 1", c.DefaultHotSpareNodes)
 	}
+	if !c.InstanceTypes.IncludeCPUModelInName {
+		t.Errorf("includeCPUModelInName = false, want true")
+	}
 	if c.PodSecurity.Enforce != "baseline" || c.PodSecurity.Audit != "restricted" || c.PodSecurity.Warn != "restricted" {
 		t.Errorf("podSecurity = %+v", c.PodSecurity)
 	}
@@ -79,9 +81,6 @@ podSecurity:
 	}
 	if len(c.Network.AllowedEgressNamespaces) != 2 || len(c.Network.AllowedEgressCIDRs) != 2 || c.Network.AllowedEgressCIDRs[0] != "10.20.0.0/16" {
 		t.Errorf("network = %+v", c.Network)
-	}
-	if !c.Storage.SharedVolume.Enabled || c.Storage.SharedVolume.DefaultSize.String() != "500Gi" {
-		t.Errorf("sharedVolume = %+v", c.Storage.SharedVolume)
 	}
 	if c.Storage.DefaultTrashRetention != "72h" {
 		t.Errorf("defaultTrashRetention = %q, want 72h", c.Storage.DefaultTrashRetention)

@@ -23,7 +23,6 @@ rules:
   - ""
   resources:
   - namespaces
-  - persistentvolumeclaims
   - resourcequotas
   verbs:
   - create

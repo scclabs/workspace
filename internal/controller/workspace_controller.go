@@ -68,7 +68,7 @@ const (
 )
 
 // WorkspaceReconciler turns a Workspace into an isolated Namespace with on-demand
-// storage/freeze ResourceQuota, network isolation, Kueue queues, and optional shared storage.
+// storage/freeze ResourceQuota, network isolation, and Kueue queues.
 type WorkspaceReconciler struct {
 	client.Client
 	// APIReader reads objects outside the label-filtered cache.
@@ -83,7 +83,7 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods;nodes;configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -251,15 +251,9 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "KueueNotInstalled", qRes.kueueMsg)
 	}
 
-	sharedVol, err := r.reconcileSharedVolume(ctx, ws, cfg, ns)
-	if err != nil {
-		return err
-	}
-
 	ws.Status.ClusterQueue = qRes.defaultCQ
 	ws.Status.LocalQueue = qRes.defaultLQ
 	ws.Status.Queues = qRes.queues
-	ws.Status.SharedVolume = sharedVol
 	if len(qRes.allocatedGPUs) > 0 {
 		ws.Status.AllocatedGPUs = qRes.allocatedGPUs
 	} else {
@@ -268,6 +262,13 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 
 	metrics.ObserveWorkspace(ws.Name, true, qRes.guaranteedByFamily)
 	return nil
+}
+
+func trashRetentionValue(ws *v1.Workspace, cfg *platform.Config) string {
+	if ws.Spec.TrashRetention != nil && ws.Spec.TrashRetention.Duration > 0 {
+		return ws.Spec.TrashRetention.Duration.String()
+	}
+	return cfg.Storage.DefaultTrashRetention
 }
 
 func (r *WorkspaceReconciler) ensureNamespace(

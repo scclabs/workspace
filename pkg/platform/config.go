@@ -85,7 +85,7 @@ func defaultPort(scheme string) int {
 	return 443
 }
 
-// InstanceTypes controls system resource reservation and shared memory defaults
+// InstanceTypes controls system resource reservation, naming style, and shared memory defaults
 // when deriving InstanceType flavors from compute nodes.
 type InstanceTypes struct {
 	// Reserved is kept back on every node for the system before slicing.
@@ -95,6 +95,10 @@ type InstanceTypes struct {
 	} `json:"reserved"`
 	// SharedMemoryPerGPU is the recommended /dev/shm slice per GPU.
 	SharedMemoryPerGPU *resource.Quantity `json:"sharedMemoryPerGPU,omitempty"`
+	// IncludeCPUModelInName includes the normalized CPU model slug in auto-generated
+	// CPU-only InstanceType names (e.g. "cpu-xeon-6530-8c32g") and binds their
+	// nodeSelector to that CPU label. Enable for heterogeneous CPU-only clusters.
+	IncludeCPUModelInName bool `json:"includeCPUModelInName,omitempty"`
 }
 
 // Network configures workspace isolation.
@@ -115,20 +119,9 @@ type Network struct {
 	AllowedEgressCIDRs []string `json:"allowedEgressCIDRs,omitempty"`
 }
 
-// SharedVolumeConfig sets defaults for the per-workspace RWX shared volume.
-type SharedVolumeConfig struct {
-	// Enabled provisions a default workspace-shared RWX PVC in every workspace unless overridden.
-	Enabled bool `json:"enabled,omitempty"`
-	// StorageClassName is the RWX StorageClass used for shared volumes.
-	StorageClassName string `json:"storageClassName,omitempty"`
-	// DefaultSize is the requested size of workspace-shared when not overridden on the Workspace.
-	DefaultSize resource.Quantity `json:"defaultSize"`
-}
-
-// Storage configures project shared volumes and trash retention.
+// Storage configures project trash retention defaults.
 type Storage struct {
-	SharedVolume          SharedVolumeConfig `json:"sharedVolume"`
-	DefaultTrashRetention string             `json:"defaultTrashRetention,omitempty"`
+	DefaultTrashRetention string `json:"defaultTrashRetention,omitempty"`
 }
 
 // PodSecurityConfig controls Pod Security Admission labels applied to workspace namespaces.
@@ -184,7 +177,6 @@ func Parse(data []byte) (*Config, error) {
 	if c.Network.SandboxNamespace == "" {
 		c.Network.SandboxNamespace = "agent-sandbox-system"
 	}
-	defaultQuantity(&c.Storage.SharedVolume.DefaultSize, "100Gi")
 	if c.Storage.DefaultTrashRetention == "" {
 		c.Storage.DefaultTrashRetention = "168h"
 	}

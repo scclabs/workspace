@@ -28,10 +28,6 @@ spec:
     - storageClassName: ceph-fs
       storage: 1Ti
       volumes: 5
-  sharedVolume:
-    enabled: true
-    size: 500Gi
-    storageClassName: ceph-fs
   network:
     egressMode: AllowAll
   trashRetention: 168h

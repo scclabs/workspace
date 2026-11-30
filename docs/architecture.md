@@ -13,7 +13,7 @@
 | **硬件规格目录** | `InstanceType`（`it`） | 定义可选算力切片（CPU、内存、GPU、显存、RDMA、`/dev/shm`、节点选择器与容忍度），仅负责规格合法性校验与 Pod 准入默认注入。 |
 | **纯物理供给** | `ResourcePool`（`rp`） | 管理物理节点归属、污点权属同步、昼夜潮汐（Tidal）排空状态机、N+1 热备预留与单节点离散槽位（`nodeSlots`），不耦合任何租户配额。 |
 | **全局算力调度与借用** | **Kueue**（`Cohort` / `ResourceFlavor` / `ClusterQueue`） | 唯一负责 CPU / 内存 / GPU 配额、保底（Nominal）、跨租户借用（Borrowing）、保底夺回（Reclaim）与 Spot 瀑布流回退。 |
-| **租户边界与环境** | `Workspace`（`ws`） | 维护租户 Namespace、PodSecurity、网络隔离（Cilium / 标准 NetworkPolicy）、可选 RWX 共享盘、**按需非算力 `ResourceQuota`**，并将租户算力意图投影为 Kueue 队列树。 |
+| **租户边界与环境** | `Workspace`（`ws`） | 维护租户 Namespace、PodSecurity、网络隔离（Cilium / 标准 NetworkPolicy）、**按需非算力 `ResourceQuota`**，并将租户算力意图投影为 Kueue 队列树（Volume 由独立存储接口管理）。 |
 
 ---
 
@@ -38,7 +38,6 @@ flowchart TD
     WSCtrl --> NS["Namespace (PodSecurity 标签)"]
     WSCtrl --> Net["CiliumNetworkPolicy / NetworkPolicy"]
     WSCtrl --> Quota["按需非算力 ResourceQuota (无 LimitRange)"]
-    WSCtrl --> PVC["可选 RWX 共享盘 (workspace-shared)"]
     WSCtrl --> Queues["Kueue LocalQueue & ClusterQueue (ondemand / spot / subQueues)"]
 ```
 
@@ -48,11 +47,11 @@ flowchart TD
   - 自动收敛 5 个平台 `PriorityClass`（仅创建不存在的，不覆盖管理员修改）；
   - 为非 Control-Plane 计算节点写入互斥的 Kueue Flavor 归一化标签（`workspace.scclabs.dev/gpu-model`、`rdma`、`provisioning`）；
   - 为未打显式池标签/污点的常规计算节点自动合成 `elastic-<family>` 按需物理池；
-  - 扣除节点系统预留（默认 `2C / 16Gi`）后，自动生成初始 `InstanceType` 切片（不覆盖管理员手工修改）。
+  - 扣除节点系统预留（默认 `2C / 16Gi`）后，自动生成初始 `InstanceType` 切片（不覆盖管理员手工修改）；纯 CPU 多型号集群可开启平台配置 `instanceTypes.includeCPUModelInName: true`，自动生成 `cpu-<cpuSlug>-<c>c<mem>g` 并绑定 `nodeSelector`。
 - **`InstanceTypeReconciler`**：校验 `InstanceType` 的 CPU、内存、GPU、显存、临时盘、`/dev/shm` 与容忍度配置，更新 `status.phase`（`Ready` / `Invalid`）与 `Valid` Condition。
 - **`ResourcePoolReconciler`**：基于 `nodeSelector` 匹配物理节点；通过节点注解 `workspace.scclabs.dev/managed-pool-taints` 与 Finalizer 实现安全污点权属管理；驱动昼夜潮汐状态机；计算每个 Ready 且未 Cordon 节点的离散剩余槽位（`status.nodeSlots`）及可抢占 Spot 卡数（`status.reclaimableSpotGPU`）。
 - **`CohortProjectionReconciler`**：聚合全集群节点、`ResourcePool` 与 `Workspace.spec.computeQuotas`，执行 N+1 热备容量核算，单点维护 Kueue `ResourceFlavor` 与唯一根 `Cohort`（`root-gpu-pool`），同时兼容 Kueue `v1beta2` 与 `v1beta1`。
-- **`WorkspaceReconciler`**：维护 1:1（或带 `namespacePrefix` 前缀）的租户命名空间、按需非算力 `ResourceQuota`、网络隔离策略、可选 `workspace-shared` RWX PVC，以及租户下的 Kueue `ClusterQueue` / `LocalQueue` 树。
+- **`WorkspaceReconciler`**：维护 1:1（或带 `namespacePrefix` 前缀）的租户命名空间、按需非算力 `ResourceQuota`、网络隔离策略，以及租户下的 Kueue `ClusterQueue` / `LocalQueue` 树。
 - **可选准入 Webhook（`--enable-webhook`）**：
   - `PodMutator`（`/mutate--v1-pod`）：自动补齐默认 `kueue.x-k8s.io/queue-name`（默认 `ondemand`），并根据 `workspace.scclabs.dev/instance-type` 注入容器资源请求/限制、`nodeSelector`、`tolerations` 与基于内存的 `/dev/shm` 空目录挂载；
   - `QuotaGuardValidator`（`/validate--v1-pod`、`/validate--v1-persistentvolumeclaim`）：拦截已挂起（`spec.suspend: true`）Workspace 的新 Pod，并校验 Pod 指定的物理池（`spec.resourcePools`）与 PVC 指定的存储类（`spec.storagePools`）。
@@ -145,6 +144,7 @@ Workspace 的 `spot` 队列按上述顺序编排 Flavor 瀑布流，并配置：
 | `workspace.scclabs.dev/name` | Workspace 名称（标注在 Namespace 及所有派生资源上） |
 | `workspace.scclabs.dev/instance-type` | Pod 上声明使用的 `InstanceType` 名称 |
 | `workspace.scclabs.dev/gpu-model` | 归一化加速卡型号（如 `h800`、`5090`、`a100`、`cpu`） |
+| `workspace.scclabs.dev/cpu-model` | 可选，多型号纯 CPU 集群上的节点 CPU 型号标签 |
 | `workspace.scclabs.dev/rdma` | 节点或 Flavor 是否具备 RDMA 网络（`"true"` / `"false"`） |
 | `workspace.scclabs.dev/provisioning` | 互斥物理供给层（`ondemand` / `tidal` / `iaas-spot` / `shared-devbox`） |
 | `workspace.scclabs.dev/pool` | 节点所属显式物理池名称 |
@@ -170,4 +170,3 @@ Workspace 的 `spot` 队列按上述顺序编排 Flavor 瀑布流，并配置：
 | `ondemand` / `spot` | 每个 Workspace Namespace 内的默认 Kueue `LocalQueue`（对应 `<ns>-ondemand` / `<ns>-spot` `ClusterQueue`） |
 | `workspace-quota` | 按需创建的非算力 `ResourceQuota` |
 | `workspace-isolation` / `workspace-cilium-isolation` | 租户网络隔离策略（优先 Cilium，无 Cilium CRD 时自动回退标准 `NetworkPolicy`） |
-| `workspace-shared` | 可选自动创建的租户级 RWX 共享 PVC |
