@@ -10,6 +10,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+func TestLoaderFallbackWhenMissing(t *testing.T) {
+	ctx := context.Background()
+	c := fake.NewClientBuilder().Build()
+	l := &Loader{Reader: c, Namespace: "workspace-system"}
+
+	cfg, err := l.Get(ctx)
+	if err != nil {
+		t.Fatalf("expected zero-config fallback without error, got %v", err)
+	}
+	if cfg.PodSecurity.Enforce != "privileged" || cfg.InstanceTypes.Reserved.CPU.String() != "2" {
+		t.Fatalf("unexpected fallback defaults: %+v", cfg)
+	}
+}
+
 func TestLoaderInvalidate(t *testing.T) {
 	ctx := context.Background()
 	cm := &corev1.ConfigMap{

@@ -20,6 +20,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -33,16 +35,30 @@ import (
 // createGPUNode adds a Ready node with eight GPUs of the same product.
 func createGPUNode(name string) {
 	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{
-		naming.LabelGPUProduct: gpuProduct, naming.LabelGPUMemory: "32607",
+		naming.LabelGPUProduct: gpuProduct,
+		naming.LabelGPUMemory:  "32768",
 	}}}
 	Expect(k8sClient.Create(ctx, n)).To(Succeed())
 	n.Status = corev1.NodeStatus{
-		Capacity: corev1.ResourceList{"cpu": resource.MustParse("128"), "memory": resource.MustParse("1Ti"),
-			"nvidia.com/gpu": resource.MustParse("8"), "pods": resource.MustParse("110")},
-		Allocatable: corev1.ResourceList{"cpu": resource.MustParse("128"), "memory": resource.MustParse("1Ti"),
-			"nvidia.com/gpu": resource.MustParse("8"), "pods": resource.MustParse("110")},
-		Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue,
-			LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now(), Reason: "KubeletReady"}},
+		Capacity: corev1.ResourceList{
+			"cpu":            resource.MustParse("128"),
+			"memory":         resource.MustParse("1Ti"),
+			"nvidia.com/gpu": resource.MustParse("8"),
+			"pods":           resource.MustParse("110"),
+		},
+		Allocatable: corev1.ResourceList{
+			"cpu":            resource.MustParse("128"),
+			"memory":         resource.MustParse("1Ti"),
+			"nvidia.com/gpu": resource.MustParse("8"),
+			"pods":           resource.MustParse("110"),
+		},
+		Conditions: []corev1.NodeCondition{{
+			Type:               corev1.NodeReady,
+			Status:             corev1.ConditionTrue,
+			LastHeartbeatTime:  metav1.Now(),
+			LastTransitionTime: metav1.Now(),
+			Reason:             "KubeletReady",
+		}},
 	}
 	Expect(k8sClient.Status().Update(ctx, n)).To(Succeed())
 	// The API server taints new nodes not-ready; without a node lifecycle
@@ -56,38 +72,83 @@ func createGPUNode(name string) {
 	}, timeout, interval).Should(Succeed())
 }
 
-var _ = Describe("InstanceType controller", Ordered, func() {
+var _ = Describe("Hardware Probe and InstanceType controllers", Ordered, func() {
 	BeforeAll(func() {
 		createGPUNode("gn-1")
 		createGPUNode("gn-2")
 	})
 
-	It("derives instance types and resource flavors from GPU nodes", func() {
+	It("stamps normalized node labels, PriorityClasses, InstanceTypes, and ResourceFlavors", func() {
+		for _, pcName := range []string{
+			naming.PriorityInferHigh,
+			naming.PriorityDevBox,
+			naming.PriorityTrain,
+			naming.PriorityTidalBatch,
+			naming.PrioritySpotOpportunistic,
+		} {
+			Eventually(get(&schedulingv1.PriorityClass{}, "", pcName), timeout, interval).Should(Succeed())
+		}
+
+		node := &corev1.Node{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "gn-1"}, node)).To(Succeed())
+			g.Expect(node.Labels).To(HaveKeyWithValue(naming.LabelGPUModel, "5090"))
+			g.Expect(node.Labels).To(HaveKeyWithValue(naming.LabelNetworkRDMA, "false"))
+			g.Expect(node.Labels).To(HaveKeyWithValue(naming.LabelCapacityProvisioning, naming.ProvisioningOnDemand))
+		}, timeout, interval).Should(Succeed())
+
 		it := &v1.InstanceType{}
-		Eventually(get(it, "", "rtx-5090.x4"), timeout, interval).Should(Succeed())
-		// (128 - 8) / 8 = 15 cores, (1024 - 64) / 8 = 120 GiB per GPU.
-		Expect(it.Spec.CPU.String()).To(Equal("60"))
-		Expect(it.Spec.Memory.String()).To(Equal("480Gi"))
-		Expect(it.Spec.NodeSelector).To(HaveKeyWithValue(naming.LabelGPUProduct, gpuProduct))
-		Eventually(func() int32 {
-			_ = k8sClient.Get(ctx, client.ObjectKeyFromObject(it), it)
-			return it.Status.Total
-		}, timeout, interval).Should(Equal(int32(4)))
-		Expect(it.Status.Free).To(Equal(int32(4)))
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "gpu-5090-4x"}, it)).To(Succeed())
+			g.Expect(it.Status.Phase).To(Equal(phaseReady))
+			g.Expect(meta.IsStatusConditionTrue(it.Status.Conditions, v1.ConditionValid)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+		// (128 - 8) / 8 * 4 = 60 cores, (1024 - 64) / 8 * 4 = 480Gi.
+		Expect(it.Spec.CPU).To(Equal(int32(60)))
+		Expect(it.Spec.Memory).To(Equal("480Gi"))
+		Expect(*it.Spec.GPU).To(Equal(int32(4)))
 
 		rf := &unstructured.Unstructured{}
 		rf.SetGroupVersionKind(kf.ResourceFlavorGVK)
-		Eventually(get(rf, "", naming.ResourceFlavor("rtx-5090")), timeout, interval).Should(Succeed())
+		Eventually(get(rf, "", naming.FlavorName("5090", false, naming.ProvisioningOnDemand)), timeout, interval).Should(Succeed())
 	})
 
-	It("recreates an instance type that was deleted by hand", func() {
+	It("preserves admin edits on InstanceType and flags invalid custom InstanceTypes", func() {
 		it := &v1.InstanceType{}
-		Eventually(get(it, "", "rtx-5090.x1"), timeout, interval).Should(Succeed())
-		uid := it.UID
-		Expect(k8sClient.Delete(ctx, it)).To(Succeed())
-		Eventually(func() bool {
+		Eventually(get(it, "", "gpu-5090-1x"), timeout, interval).Should(Succeed())
+		it.Spec.DisplayName = "Admin Custom Label"
+		Expect(k8sClient.Update(ctx, it)).To(Succeed())
+
+		// Trigger node re-probe by toggling a benign label.
+		node := &corev1.Node{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "gn-1"}, node)).To(Succeed())
+		node.Labels["probe-recheck"] = "1"
+		Expect(k8sClient.Update(ctx, node)).To(Succeed())
+
+		Consistently(func() string {
 			cur := &v1.InstanceType{}
-			return k8sClient.Get(ctx, client.ObjectKeyFromObject(it), cur) == nil && cur.UID != uid
-		}, timeout, interval).Should(BeTrue())
+			_ = k8sClient.Get(ctx, client.ObjectKey{Name: "gpu-5090-1x"}, cur)
+			return cur.Spec.DisplayName
+		}, "2s", interval).Should(Equal("Admin Custom Label"))
+
+		gpu2 := int32(2)
+		broken := &v1.InstanceType{
+			ObjectMeta: metav1.ObjectMeta{Name: "broken-custom"},
+			Spec: v1.InstanceTypeSpec{
+				CPU:    4,
+				Memory: "not-a-quantity",
+				GPU:    &gpu2,
+			},
+		}
+		Expect(k8sClient.Create(ctx, broken)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, broken)
+		})
+		Eventually(func(g Gomega) {
+			cur := &v1.InstanceType{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "broken-custom"}, cur)).To(Succeed())
+			g.Expect(cur.Status.Phase).To(Equal(phaseInvalid))
+			g.Expect(meta.IsStatusConditionFalse(cur.Status.Conditions, v1.ConditionValid)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
 	})
 })

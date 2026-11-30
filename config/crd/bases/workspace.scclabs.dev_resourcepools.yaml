@@ -19,18 +19,24 @@ spec:
   scope: Cluster
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.mode
-      name: Mode
+    - jsonPath: .spec.provisioning
+      name: Provisioning
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
       type: string
     - jsonPath: .status.totalNodes
       name: Nodes
       type: integer
-    - jsonPath: .status.readyNodes
-      name: ReadyNodes
+    - jsonPath: .status.healthyNodes
+      name: Healthy
       type: integer
-    - jsonPath: .status.conditions[?(@.type=="Ready")].status
-      name: Ready
-      type: string
+    - jsonPath: .status.totalGPU
+      name: GPU
+      type: integer
+    - jsonPath: .status.freeGPU
+      name: Free
+      type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -38,9 +44,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          ResourcePool partitions cluster compute nodes into isolated Exclusive or
-          Shared pools with Kueue ResourceFlavor integration, idle-node transfer guards,
-          and pool-level operational policies.
+          ResourcePool is a pure physical supply group of compute nodes with provisioning tier,
+          N+1 hot-spare accounting, per-node slot capacity, and optional Tidal availability windows.
         properties:
           apiVersion:
             description: |-
@@ -60,75 +65,104 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the desired state of ResourcePool
+            description: spec defines the desired state of ResourcePool.
             properties:
-              accessControl:
-                description: accessControl controls which Workspaces can discover
-                  and bind to this pool.
+              admissionCheck:
+                description: admissionCheck names a Kueue AdmissionCheck attached
+                  to queues consuming this pool's flavor.
+                type: string
+              availability:
+                description: availability declares node lifecycle and day-night tidal
+                  scheduling windows.
                 properties:
-                  allowedWorkspaces:
-                    description: allowedWorkspaces lists Workspace names allowed to
-                      use this pool when visibility is Restricted.
+                  allowedWorkloads:
+                    description: allowedWorkloads restricts workload kinds admitted
+                      on this pool.
                     items:
                       type: string
                     type: array
-                  visibility:
-                    default: Public
-                    description: visibility defaults to Public.
+                  desiredState:
+                    default: Auto
+                    description: desiredState selects Auto (cron-driven) or an explicit
+                      Online | Drain | Offline override.
                     enum:
-                    - Public
-                    - Restricted
+                    - Auto
+                    - Online
+                    - Drain
+                    - Offline
+                    type: string
+                  drainStartCron:
+                    description: drainStartCron starts the pre-drain / drain sequence
+                      (e.g. "30 7 * * *").
+                    type: string
+                  gracePeriodSeconds:
+                    description: gracePeriodSeconds sets the default SIGTERM checkpoint
+                      window injected into tidal workloads.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  kind:
+                    default: AlwaysOn
+                    description: kind selects AlwaysOn (default) or Tidal.
+                    enum:
+                    - AlwaysOn
+                    - Tidal
+                    type: string
+                  offlineCron:
+                    description: offlineCron marks the target node handoff deadline
+                      (e.g. "0 8 * * *").
+                    type: string
+                  onlineCron:
+                    description: onlineCron opens the tidal pool window (e.g. "0 21
+                      * * *").
+                    type: string
+                  preDrainSeconds:
+                    description: preDrainSeconds holds new workloads without evicting
+                      running ones after drainStartCron.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  timezone:
+                    default: Asia/Shanghai
+                    description: timezone is an IANA timezone name applied to Cron
+                      windows (defaults to Asia/Shanghai).
                     type: string
                 type: object
-              admissionCheck:
-                description: admissionCheck names a Kueue AdmissionCheck attached
-                  to queues consuming this pool.
-                type: string
-              allowedWorkloads:
-                description: |-
-                  allowedWorkloads restricts which workload categories may run in this pool.
-                  Defaults to all kinds for Exclusive pools and [Sandbox] for Shared pools.
-                items:
-                  description: WorkloadKind identifies a category of AI workload permitted
-                    on a ResourcePool.
-                  enum:
-                  - Sandbox
-                  - TrainJob
-                  - Inference
-                  type: string
-                type: array
               displayName:
                 description: displayName is shown in the UI.
                 type: string
               gpuModel:
                 description: gpuModel records the normalized accelerator family slug
-                  (e.g. "h800", "rtx-5090", "cpu").
+                  (e.g. "h800", "5090", "cpu").
                 type: string
-              mode:
-                default: Exclusive
-                description: mode selects Exclusive (whole GPU) or Shared (multiplexed
-                  dev sandboxes). Defaults to Exclusive.
-                enum:
-                - Exclusive
-                - Shared
-                type: string
-              nodeSelector:
-                additionalProperties:
-                  type: string
+              hotSpareNodes:
                 description: |-
-                  nodeSelector dynamically selects nodes matching these labels for this pool
-                  when not explicitly assigned to another pool.
-                type: object
-              nodes:
-                description: |-
-                  nodes explicitly assigns nodes to this pool. Nodes not assigned to any
-                  named pool belong to the built-in default pool.
+                  hotSpareNodes overrides the N+1 hot-spare node reserve deducted from sellable
+                  elastic capacity for this pool.
+                format: int32
+                minimum: 0
+                type: integer
+              iaasCapGPUs:
+                description: iaasCapGPUs caps cloud autoscaler spot capacity advertised
+                  when provisioning is "iaas-spot".
+                format: int32
+                minimum: 0
+                type: integer
+              instanceTypes:
+                description: instanceTypes lists the InstanceType names offered by
+                  this pool.
                 items:
                   type: string
                 type: array
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: nodeSelector selects the nodes belonging to this pool.
+                type: object
               provisioning:
-                description: provisioning declares the physical provisioning tier
-                  (ondemand, tidal, iaas-spot, shared-devbox).
+                description: |-
+                  provisioning declares the mutually exclusive physical provisioning tier
+                  ("ondemand" | "tidal" | "iaas-spot" | "shared-devbox").
                 enum:
                 - ondemand
                 - tidal
@@ -136,63 +170,23 @@ spec:
                 - shared-devbox
                 type: string
               rdmaEnabled:
-                description: rdmaEnabled marks the pool as having RDMA fabric.
+                description: rdmaEnabled marks the pool as having high-speed RDMA
+                  fabric.
                 type: boolean
-              rules:
-                description: rules configures pool-level operational policies such
-                  as idle shutdown.
-                properties:
-                  idleShutdown:
-                    description: idleShutdown configures automatic release of idle
-                      sandboxes in Exclusive pools.
-                    properties:
-                      countdownDuration:
-                        description: countdownDuration is the grace period before
-                          shutdown (0m, 15m, 30m, 45m or 60m).
-                        type: string
-                      enabled:
-                        description: enabled turns on idle shutdown for all sandboxes
-                          running in this pool.
-                        type: boolean
-                      idleDuration:
-                        description: idleDuration is how long a sandbox must remain
-                          idle before countdown begins.
-                        type: string
-                    type: object
-                type: object
-              sharing:
-                description: sharing configures GPU multiplexing limits when mode
-                  is Shared.
-                properties:
-                  maxInstancesPerNode:
-                    default: 16
-                    description: |-
-                      maxInstancesPerNode limits how many shared interactive sandboxes may run
-                      concurrently on a single node in this pool (e.g. 16 per 8-GPU node).
-                    format: int32
-                    minimum: 1
-                    type: integer
-                type: object
-              spotPolicy:
-                description: spotPolicy configures idle lending to Spot queues when
-                  mode is Exclusive.
-                properties:
-                  lendIdleToSpot:
-                    description: |-
-                      lendIdleToSpot allows idle GPUs in this pool to be borrowed by Spot queues
-                      and reclaimed immediately when guaranteed workloads arrive.
-                    type: boolean
-                type: object
               taints:
-                description: taints declares taints enforced on member nodes and projected
-                  to Kueue flavors.
+                description: taints are enforced on member nodes and projected to
+                  Kueue ResourceFlavors.
                 items:
                   description: ResourcePoolTaint declares a node taint enforced on
-                    nodes in this ResourcePool.
+                    nodes in a ResourcePool.
                   properties:
                     effect:
                       default: NoSchedule
                       description: effect is NoSchedule, PreferNoSchedule or NoExecute.
+                      enum:
+                      - NoSchedule
+                      - PreferNoSchedule
+                      - NoExecute
                       type: string
                     key:
                       description: key is the taint key.
@@ -205,23 +199,25 @@ spec:
                   - key
                   type: object
                 type: array
-              zone:
-                description: zone restricts membership to nodes in this availability
-                  zone (topology.kubernetes.io/zone).
-                type: string
             type: object
-            x-kubernetes-validations:
-            - message: Shared resource pools do not support idleShutdown rules
-              rule: self.mode != 'Shared' || !has(self.rules) || !has(self.rules.idleShutdown)
-                || !self.rules.idleShutdown.enabled
-            - message: Shared resource pools cannot lend capacity to Spot
-              rule: self.mode != 'Shared' || !has(self.spotPolicy) || !self.spotPolicy.lendIdleToSpot
-            - message: Shared resource pools only allow Sandbox workloads
-              rule: self.mode != 'Shared' || !has(self.allowedWorkloads) || self.allowedWorkloads.all(w,
-                w == 'Sandbox')
           status:
-            description: status defines the observed state of ResourcePool
+            description: status defines the observed state of ResourcePool.
             properties:
+              allocatedGPU:
+                description: allocatedGPU is the currently requested GPUs across matched
+                  nodes.
+                format: int32
+                type: integer
+              availabilityState:
+                description: availabilityState reports Online | PreDrain | Draining
+                  | Drained | Offline.
+                enum:
+                - Online
+                - PreDrain
+                - Draining
+                - Drained
+                - Offline
+                type: string
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -281,117 +277,114 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              gpus:
-                description: gpus summarizes capacity per GPU class in this pool.
-                items:
-                  description: ResourcePoolGPUStatus summarizes GPU capacity of one
-                    class in a ResourcePool.
-                  properties:
-                    allocated:
-                      description: allocated GPUs currently requested by running pods.
-                      format: int32
-                      type: integer
-                    class:
-                      description: class is the normalized GPU class, e.g. h100-80gb
-                        or rtx-5090.
-                      type: string
-                    free:
-                      description: free GPUs available on schedulable nodes.
-                      format: int32
-                      type: integer
-                    product:
-                      description: product is the nvidia.com/gpu.product label value.
-                      type: string
-                    total:
-                      description: total GPUs across schedulable nodes in the pool.
-                      format: int32
-                      type: integer
-                  required:
-                  - allocated
-                  - class
-                  - free
-                  - product
-                  - total
-                  type: object
-                type: array
-              launchable:
-                description: launchable reports fragmentation-aware launchable counts
-                  per InstanceType.
+              drainingWorkloads:
+                description: drainingWorkloads counts active workload pods or VolumeAttachments
+                  blocking handoff.
+                format: int32
+                type: integer
+              freeGPU:
+                description: freeGPU is the unrequested GPUs on schedulable nodes.
+                format: int32
+                type: integer
+              healthyNodes:
+                description: healthyNodes counts Ready matched nodes.
+                format: int32
+                type: integer
+              hotSpareGPU:
+                description: hotSpareGPU reports the N+1 hot-spare GPU reserve withheld
+                  for fault self-healing on this pool.
+                format: int32
+                type: integer
+              nextTransitionAt:
+                description: nextTransitionAt reports the next cron-scheduled availability
+                  transition timestamp.
+                format: date-time
+                type: string
+              nodeSlots:
+                description: nodeSlots records per-node remaining and reclaimable
+                  capacity for discrete startable slot calculation.
                 items:
                   description: |-
-                    LaunchableInstanceType reports how many instances of a given InstanceType can
-                    be scheduled immediately in this pool, accounting for per-node fragmentation.
+                    ResourcePoolNodeSlot summarizes remaining schedulable and reclaimable capacity
+                    on one Ready, uncordoned node so multi-GPU availability avoids fragmentation overcounts.
                   properties:
-                    count:
-                      description: count is the number of instances that fit right
-                        now.
+                    freeCPU:
+                      description: freeCPU is unrequested allocatable CPU cores on
+                        this node.
                       format: int32
                       type: integer
-                    instanceType:
-                      description: instanceType is the InstanceType name, e.g. rtx-5090.x8
-                        or rtx-5090.shared.
-                      type: string
-                  required:
-                  - count
-                  - instanceType
-                  type: object
-                type: array
-              nodes:
-                description: nodes reports node-level availability and transfer guard
-                  status.
-                items:
-                  description: ResourcePoolNodeStatus reports per-node capacity and
-                    transfer state.
-                  properties:
-                    allocatedGPUs:
+                    freeGPU:
+                      description: freeGPU is unrequested allocatable GPUs on this
+                        node.
                       format: int32
                       type: integer
-                    freeGPUs:
+                    freeMemoryGiB:
+                      description: freeMemoryGiB is unrequested allocatable memory
+                        in GiB on this node.
                       format: int32
                       type: integer
-                    maxSlots:
-                      format: int32
-                      type: integer
-                    message:
-                      type: string
                     node:
+                      description: node is the Kubernetes Node name.
                       type: string
-                    ready:
-                      type: boolean
-                    state:
-                      description: NodePoolState describes a node's membership state
-                        in a ResourcePool.
-                      enum:
-                      - Ready
-                      - TransferBlocked
-                      - ZoneMismatch
-                      - NotFound
-                      - Conflict
-                      type: string
-                    totalGPUs:
+                    reclaimableSpotCPU:
+                      description: reclaimableSpotCPU is CPU requested by reclaimable
+                        Spot/Tidal pods on this node.
                       format: int32
                       type: integer
-                    usedSlots:
+                    reclaimableSpotGPU:
+                      description: reclaimableSpotGPU is GPUs requested by reclaimable
+                        low-priority Spot/Tidal pods.
                       format: int32
                       type: integer
-                    zone:
-                      type: string
+                    reclaimableSpotMemoryGiB:
+                      description: reclaimableSpotMemoryGiB is memory requested by
+                        reclaimable Spot/Tidal pods in GiB.
+                      format: int32
+                      type: integer
+                    totalCPU:
+                      description: totalCPU is whole allocatable CPU cores reported
+                        for this node.
+                      format: int32
+                      type: integer
+                    totalMemoryGiB:
+                      description: totalMemoryGiB is allocatable memory in GiB on
+                        this node.
+                      format: int32
+                      type: integer
                   required:
                   - node
-                  - ready
-                  - state
                   type: object
                 type: array
               observedGeneration:
+                description: observedGeneration is the last reconciled generation.
                 format: int64
                 type: integer
-              readyNodes:
-                description: readyNodes is the number of schedulable, Ready nodes
-                  in this pool.
+              phase:
+                description: phase is Pending | Running | Degraded | Draining | Offline
+                  | Invalid.
+                type: string
+              reclaimableSpotGPU:
+                description: reclaimableSpotGPU counts GPUs held by reclaimable Spot/Tidal
+                  pods on this pool's nodes.
+                format: int32
+                type: integer
+              schedulableGPU:
+                description: schedulableGPU counts allocatable GPUs on currently schedulable
+                  nodes.
+                format: int32
+                type: integer
+              schedulableNodes:
+                description: schedulableNodes counts Ready, uncordoned nodes without
+                  warming or draining taints.
+                format: int32
+                type: integer
+              totalGPU:
+                description: totalGPU is the total allocatable GPUs across matched
+                  nodes.
                 format: int32
                 type: integer
               totalNodes:
-                description: totalNodes is the number of nodes assigned to this pool.
+                description: totalNodes counts all matched nodes.
                 format: int32
                 type: integer
             type: object

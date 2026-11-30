@@ -1,54 +1,34 @@
 apiVersion: workspace.scclabs.dev/v1alpha1
 kind: ResourcePool
 metadata:
-  name: llm-exclusive
+  name: h800-rdma-ondemand
 spec:
-  displayName: LLM Exclusive Training Pool
-  mode: Exclusive
-  zone: cn-hangzhou-a
-  nodes:
-  - gpu-h100-01
-  - gpu-h100-02
-  allowedWorkloads:
-  - Sandbox
-  - TrainJob
-  - Inference
-  spotPolicy:
-    lendIdle: true
-    preemptible: true
-  accessControl:
-    visibility: Restricted
-    allowedWorkspaces:
-    - demo
-  rules:
-    idleShutdown:
-      enabled: true
-      idleMinutes: 60
-      gpuUtilizationThreshold: 5
-      cpuUtilizationThreshold: 5
+  displayName: H800 RDMA On-Demand Pool
+  nodeSelector:
+    workspace.scclabs.dev/gpu-model: h800
+    workspace.scclabs.dev/rdma: "true"
+  gpuModel: h800
+  rdmaEnabled: true
+  provisioning: ondemand
+  hotSpareNodes: 1
 ---
 apiVersion: workspace.scclabs.dev/v1alpha1
 kind: ResourcePool
 metadata:
-  name: dev-shared
+  name: night-tidal-h800
 spec:
-  displayName: Shared Sandbox Dev Pool
-  mode: Shared
-  zone: cn-hangzhou-a
-  nodes:
-  - gpu-shared-01
-  allowedWorkloads:
-  - Sandbox
-  sharing:
-    maxSandboxesPerNode: 16
-    perSandboxCPU: "8"
-    perSandboxMemory: 32Gi
-    perSandboxStorage: 200Gi
-  accessControl:
-    mode: Public
-  rules:
-    idleShutdown:
-      enabled: true
-      idleMinutes: 30
-      gpuUtilizationThreshold: 5
-      cpuUtilizationThreshold: 5
+  displayName: Night Tidal H800 Pool
+  nodeSelector:
+    workload-tier: night-tidal
+  gpuModel: h800
+  rdmaEnabled: true
+  provisioning: tidal
+  availability:
+    kind: Tidal
+    desiredState: Auto
+    timezone: Asia/Shanghai
+    onlineCron: "0 21 * * *"
+    drainStartCron: "30 7 * * *"
+    offlineCron: "0 8 * * *"
+    preDrainSeconds: 900
+    gracePeriodSeconds: 900

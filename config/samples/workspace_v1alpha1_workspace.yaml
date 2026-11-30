@@ -4,17 +4,19 @@ metadata:
   name: demo
 spec:
   displayName: Demo workspace
-  resourcePools:
-  - default
   storagePools:
   - ceph-fs
   computeQuotas:
-  - gpuModel: h100-80gb
+  - gpuModel: h800
+    rdma: true
     guaranteedGPUs: 8
     borrowLimitGPUs: 8
   spotQuota:
     enabled: true
     allowTidal: true
+    allowIaaSSpot: false
+    borrowLimitByFlavor:
+      h800-rdma: 16
   subQueues:
   - name: eval
     displayName: Evaluation queue
@@ -31,7 +33,6 @@ spec:
     size: 500Gi
     storageClassName: ceph-fs
   network:
-    isolation: Isolated
     egressMode: AllowAll
   trashRetention: 168h
   deletionPolicy: Retain

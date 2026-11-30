@@ -17,22 +17,10 @@ limitations under the License.
 package v1alpha1
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
-
-// GPUQuota is the number of GPUs of one class a Workspace may run at once.
-type GPUQuota struct {
-	// class is the InstanceType GPU class, e.g. rtx-5090.
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	Class string `json:"class"`
-	// +required
-	// +kubebuilder:validation:Minimum=0
-	Count int32 `json:"count"`
-}
 
 // StorageClassQuota limits storage capacity and PVC count for one StorageClass.
 type StorageClassQuota struct {
@@ -49,77 +37,32 @@ type StorageClassQuota struct {
 	Volumes *int32 `json:"volumes,omitempty"`
 }
 
-// WorkspaceQuota limits what a Workspace may run and store. Unset fields take
-// platform defaults where applicable.
+// WorkspaceQuota caps non-Kueue namespace limits (storage, PVC count, pod count).
+// Compute resources (CPU, memory, GPU) are governed exclusively by Kueue ClusterQueues.
 type WorkspaceQuota struct {
-	// gpus is the GPU quota per GPU class in the default ResourcePool when
-	// poolQuotas and computeQuotas are unset.
-	// +optional
-	// +listType=map
-	// +listMapKey=class
-	GPUs []GPUQuota `json:"gpus,omitempty"`
-	// cpu sets an explicit CPU request ceiling across the namespace.
-	// +optional
-	CPU *resource.Quantity `json:"cpu,omitempty"`
-	// memory sets an explicit memory request ceiling across the namespace.
-	// +optional
-	Memory *resource.Quantity `json:"memory,omitempty"`
-	// storage is the total requested size of all volumes.
-	// +optional
-	Storage *resource.Quantity `json:"storage,omitempty"`
-	// maxStorageGiB caps persistent and shared storage in GiB when storage is unset (0 means default/unlimited).
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	MaxStorageGiB int32 `json:"maxStorageGiB,omitempty"`
-	// volumes is the maximum number of volumes (PVCs).
-	// +optional
-	Volumes *int32 `json:"volumes,omitempty"`
-	// pods is the maximum number of pods.
-	// +optional
-	Pods *int32 `json:"pods,omitempty"`
-	// maxPods caps simultaneously running pods in the workspace namespace when pods is unset.
+	// maxPods caps simultaneously running pods in the workspace namespace (0 means unlimited).
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxPods int32 `json:"maxPods,omitempty"`
+	// maxStorageGiB caps persistent and shared storage combined in GiB (0 means unlimited).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxStorageGiB int32 `json:"maxStorageGiB,omitempty"`
+	// maxDedicatedGateways caps dedicated HTTP and SSH gateways billed to this workspace (0 means unlimited, -1 disables).
+	// +kubebuilder:validation:Minimum=-1
+	// +optional
+	MaxDedicatedGateways int32 `json:"maxDedicatedGateways,omitempty"`
 	// storageClasses limits capacity and PVC count per StorageClass.
 	// +optional
 	// +listType=map
 	// +listMapKey=storageClassName
 	StorageClasses []StorageClassQuota `json:"storageClasses,omitempty"`
-	// extendedResources sets explicit quotas on extra hardware resources (e.g. rdma/roce_gids).
-	// +optional
-	ExtendedResources corev1.ResourceList `json:"extendedResources,omitempty"`
-}
-
-// PoolQuota binds a Workspace to a specific ResourcePool with pool-scoped limits.
-type PoolQuota struct {
-	// pool is the ResourcePool name (e.g. default, llm-exclusive, dev-shared).
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	Pool string `json:"pool"`
-	// gpus is the GPU quota per GPU class for an Exclusive pool.
-	// +optional
-	// +listType=map
-	// +listMapKey=class
-	GPUs []GPUQuota `json:"gpus,omitempty"`
-	// maxSandboxes is the maximum concurrent shared sandboxes in a Shared pool.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	MaxSandboxes *int32 `json:"maxSandboxes,omitempty"`
-	// borrowingLimit limits how many extra GPUs this Workspace may borrow from the pool's Cohort.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	BorrowingLimit *int32 `json:"borrowingLimit,omitempty"`
-	// lendingLimit limits how many unused nominal GPUs this Workspace may lend within the pool's Cohort.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	LendingLimit *int32 `json:"lendingLimit,omitempty"`
 }
 
 // WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
 // accelerator family inside the shared compute cohort.
 type WorkspaceComputeQuota struct {
-	// gpuModel is the normalized accelerator family slug (e.g. "h800", "rtx-5090", "cpu").
+	// gpuModel is the normalized accelerator family slug (e.g. "h800", "5090", "cpu").
 	// +kubebuilder:validation:MinLength=1
 	GPUModel string `json:"gpuModel"`
 	// rdma distinguishes RDMA-capable fabric nodes from non-RDMA nodes.
@@ -156,7 +99,7 @@ type WorkspaceSpotQuota struct {
 }
 
 // WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
-// inside a Workspace beyond the built-in queues.
+// inside a Workspace beyond the built-in "ondemand" and "spot" queues.
 type WorkspaceSubQueue struct {
 	// name is the Kueue LocalQueue name inside the workspace namespace (must not be "ondemand" or "spot").
 	// +kubebuilder:validation:MinLength=1
@@ -174,28 +117,6 @@ type WorkspaceSubQueue struct {
 	BorrowLimitByFlavor map[string]int32 `json:"borrowLimitByFlavor,omitempty"`
 }
 
-// SpotConfig enables preemptible Spot workloads that borrow idle capacity from
-// Exclusive ResourcePools with spotPolicy.lendIdleToSpot enabled.
-// +kubebuilder:validation:XValidation:rule="!has(self.maxQueueDuration) || (duration(self.maxQueueDuration) >= duration('1h') && duration(self.maxQueueDuration) <= duration('12h'))",message="spot.maxQueueDuration must be between 1h and 12h"
-type SpotConfig struct {
-	// enabled allows workloads to submit to the workspace's spot LocalQueue.
-	// +optional
-	Enabled bool `json:"enabled,omitempty"`
-	// gpus sets the maximum concurrent Spot GPUs per GPU class.
-	// +optional
-	// +listType=map
-	// +listMapKey=class
-	GPUs []GPUQuota `json:"gpus,omitempty"`
-	// maxQueueDuration is the maximum waiting duration for a single Spot queueing attempt (1h to 12h).
-	// +optional
-	MaxQueueDuration *metav1.Duration `json:"maxQueueDuration,omitempty"`
-	// maxRequeueCount limits how many times a preempted or starved Spot workload may re-enter the queue (0 to 3).
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=3
-	MaxRequeueCount *int32 `json:"maxRequeueCount,omitempty"`
-}
-
 // SharedVolumeSpec configures the workspace-scoped RWX shared PersistentVolumeClaim.
 type SharedVolumeSpec struct {
 	// enabled overrides the platform default for provisioning the workspace-shared PVC.
@@ -209,29 +130,6 @@ type SharedVolumeSpec struct {
 	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
-// PublicDatasetRef projects a platform-defined read-only dataset or base model
-// volume descriptor into the workspace namespace.
-type PublicDatasetRef struct {
-	// name is the platform dataset name defined in workspace-platform config.
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	Name string `json:"name"`
-	// mountPath is an optional preferred mount path hint for workloads.
-	// +optional
-	MountPath string `json:"mountPath,omitempty"`
-}
-
-// NetworkIsolation selects the network policy of a workspace namespace.
-// +kubebuilder:validation:Enum=Isolated;None
-type NetworkIsolation string
-
-const (
-	// NetworkIsolated only admits traffic from the same workspace and platform namespaces.
-	NetworkIsolated NetworkIsolation = "Isolated"
-	// NetworkNone applies no policy.
-	NetworkNone NetworkIsolation = "None"
-)
-
 // EgressMode controls outbound traffic from workspace pods.
 // +kubebuilder:validation:Enum=AllowAll;Allowlist;Blocklist;DenyAll
 type EgressMode string
@@ -243,12 +141,8 @@ const (
 	EgressModeDenyAll   EgressMode = "DenyAll"
 )
 
-// WorkspaceNetworkSpec configures network isolation and egress rules.
+// WorkspaceNetworkSpec configures network isolation, outbound egress, and gateway access mode.
 type WorkspaceNetworkSpec struct {
-	// isolation defaults to Isolated.
-	// +optional
-	// +kubebuilder:default=Isolated
-	Isolation NetworkIsolation `json:"isolation,omitempty"`
 	// isolateCrossWorkspace blocks east-west traffic between distinct Workspaces (defaults to true when nil).
 	// +optional
 	IsolateCrossWorkspace *bool `json:"isolateCrossWorkspace,omitempty"`
@@ -256,10 +150,6 @@ type WorkspaceNetworkSpec struct {
 	// +kubebuilder:default=AllowAll
 	// +optional
 	EgressMode EgressMode `json:"egressMode,omitempty"`
-	// denyInternet blocks egress outside the workspace (DNS and platform internal allowlists stay allowed).
-	// Equivalent to EgressMode=DenyAll when egressMode is AllowAll/empty.
-	// +optional
-	DenyInternet bool `json:"denyInternet,omitempty"`
 	// egressAllowCIDRs lists outbound IP/CIDR allowlist entries (applied when egressMode is Allowlist).
 	// +optional
 	EgressAllowCIDRs []string `json:"egressAllowCIDRs,omitempty"`
@@ -269,6 +159,17 @@ type WorkspaceNetworkSpec struct {
 	// egressDenyCIDRs lists outbound IP/CIDR blocklist entries (deny always overrides allow).
 	// +optional
 	EgressDenyCIDRs []string `json:"egressDenyCIDRs,omitempty"`
+	// ingressAllowCIDRs restricts external client source IPs reaching this workspace's gateways.
+	// +optional
+	IngressAllowCIDRs []string `json:"ingressAllowCIDRs,omitempty"`
+	// ingressDenyCIDRs blocks external client source IPs reaching this workspace's gateways.
+	// +optional
+	IngressDenyCIDRs []string `json:"ingressDenyCIDRs,omitempty"`
+	// gatewayAccessMode controls whether this workspace accepts Shared gateways (default) or Dedicated gateways.
+	// +kubebuilder:validation:Enum=Shared;Dedicated
+	// +kubebuilder:default=Shared
+	// +optional
+	GatewayAccessMode string `json:"gatewayAccessMode,omitempty"`
 }
 
 // DeletionPolicy decides what happens to workspace data when the Workspace is deleted.
@@ -297,8 +198,8 @@ type WorkspaceSpec struct {
 	// stopPolicy on Kueue ClusterQueues) without deleting persistent storage.
 	// +optional
 	Suspend bool `json:"suspend,omitempty"`
-	// resourcePools lists physical ResourcePool names this workspace may target
-	// (empty allows all Public pools and explicitly allowed Restricted pools).
+	// resourcePools lists physical ResourcePool names this workspace may explicitly target
+	// (empty allows all pools).
 	// +optional
 	ResourcePools []string `json:"resourcePools,omitempty"`
 	// storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
@@ -307,18 +208,10 @@ type WorkspaceSpec struct {
 	StoragePools []string `json:"storagePools,omitempty"`
 	// +optional
 	Quota WorkspaceQuota `json:"quota,omitempty"`
-	// poolQuotas binds this workspace to one or more ResourcePools with pool-scoped quotas.
-	// +optional
-	// +listType=map
-	// +listMapKey=pool
-	PoolQuotas []PoolQuota `json:"poolQuotas,omitempty"`
 	// computeQuotas declares per-accelerator logical guaranteed GPUs, borrowing limits,
 	// and lending limits in the shared compute cohort.
 	// +optional
 	ComputeQuotas []WorkspaceComputeQuota `json:"computeQuotas,omitempty"`
-	// spot enables preemptible Spot workloads borrowing idle capacity from lending Exclusive pools.
-	// +optional
-	Spot *SpotConfig `json:"spot,omitempty"`
 	// spotQuota configures opportunistic Spot queue caps and overflow tiers (ondemand/tidal/iaas-spot).
 	// +optional
 	SpotQuota *WorkspaceSpotQuota `json:"spotQuota,omitempty"`
@@ -330,11 +223,6 @@ type WorkspaceSpec struct {
 	// sharedVolume configures the default RWX shared PersistentVolumeClaim in the workspace namespace.
 	// +optional
 	SharedVolume *SharedVolumeSpec `json:"sharedVolume,omitempty"`
-	// publicDatasets lists platform-defined read-only datasets projected into the workspace namespace.
-	// +optional
-	// +listType=map
-	// +listMapKey=name
-	PublicDatasets []PublicDatasetRef `json:"publicDatasets,omitempty"`
 	// +optional
 	Network WorkspaceNetworkSpec `json:"network,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
@@ -351,12 +239,6 @@ type WorkspaceSpec struct {
 type QueueStatus struct {
 	// name is the LocalQueue name inside the workspace namespace.
 	Name string `json:"name"`
-	// pool is the backing ResourcePool name (empty for cohort/spot queues).
-	// +optional
-	Pool string `json:"pool,omitempty"`
-	// mode is Exclusive or Shared.
-	// +optional
-	Mode ResourcePoolMode `json:"mode,omitempty"`
 	// queueClass distinguishes "OnDemand" from "Spot".
 	// +optional
 	QueueClass string `json:"queueClass,omitempty"`
@@ -374,12 +256,9 @@ type QueueStatus struct {
 	// admittedGPU is the total GPU count reserved by admitted workloads.
 	// +optional
 	AdmittedGPU int32 `json:"admittedGPU,omitempty"`
-	// spot marks a preemptible Spot queue.
+	// admittedByFlavor reports active GPU reservations per Kueue ResourceFlavor name.
 	// +optional
-	Spot bool `json:"spot,omitempty"`
-	// allowedWorkloads lists permitted workload kinds on this queue.
-	// +optional
-	AllowedWorkloads []WorkloadKind `json:"allowedWorkloads,omitempty"`
+	AdmittedByFlavor map[string]int32 `json:"admittedByFlavor,omitempty"`
 }
 
 // WorkspaceStatus defines the observed state of Workspace.
@@ -392,10 +271,10 @@ type WorkspaceStatus struct {
 	// namespace backing the workspace.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
-	// clusterQueue is the default Kueue ClusterQueue enforcing the GPU quota.
+	// clusterQueue is the default Kueue ClusterQueue ("<ns>-ondemand").
 	// +optional
 	ClusterQueue string `json:"clusterQueue,omitempty"`
-	// localQueue is the default queue jobs in the namespace submit to.
+	// localQueue is the default queue ("ondemand") jobs in the namespace submit to.
 	// +optional
 	LocalQueue string `json:"localQueue,omitempty"`
 	// queues lists all Kueue LocalQueues provisioned for this workspace.
@@ -407,9 +286,6 @@ type WorkspaceStatus struct {
 	// sharedVolume is the name of the provisioned RWX shared PVC, if enabled.
 	// +optional
 	SharedVolume string `json:"sharedVolume,omitempty"`
-	// datasets lists the public dataset descriptors projected into this workspace.
-	// +optional
-	Datasets []string `json:"datasets,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -418,24 +294,25 @@ type WorkspaceStatus struct {
 
 // Condition types of a Workspace.
 const (
-	ConditionReady   = "Ready"
-	ConditionQuota   = "QuotaReady"
-	ConditionNetwork = "NetworkIsolationReady"
-	ConditionQueues  = "QueuesProjected"
+	ConditionReady     = "Ready"
+	ConditionNamespace = "NamespaceReady"
+	ConditionQuota     = "QuotaReady"
+	ConditionNetwork   = "NetworkIsolationReady"
+	ConditionQueues    = "QueuesProjected"
 )
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=ws,categories=workspace
+// +kubebuilder:printcolumn:name="Display",type=string,JSONPath=`.spec.displayName`
 // +kubebuilder:printcolumn:name="Namespace",type=string,JSONPath=`.status.namespace`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
-// +kubebuilder:printcolumn:name="Isolation",type=string,JSONPath=`.spec.network.isolation`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name) <= 40",message="workspace name must be a DNS label of at most 40 characters"
 
-// Workspace is a tenant boundary: a labelled namespace with ResourceQuota,
-// LimitRange, network isolation, Kueue queues, shared storage and datasets.
+// Workspace is a tenant boundary: a labelled namespace with on-demand storage/freeze ResourceQuota,
+// network isolation, Kueue queues, and optional shared storage.
 type Workspace struct {
 	metav1.TypeMeta `json:",inline"`
 

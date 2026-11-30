@@ -1,13 +1,10 @@
-// Package naming holds object names, label keys and annotations set by the
-// operator. Other platforms that read them import this package.
+// Package naming holds object names, label keys, taints, annotations, and
+// canonical naming helpers shared across the workspace operator and downstream platforms.
 package naming
 
-import (
-	"regexp"
-	"strings"
-)
+import "strings"
 
-// Labels set by the operator.
+// Labels set or read by the operator.
 const (
 	LabelManagedBy = "app.kubernetes.io/managed-by"
 	// ManagedBy is the LabelManagedBy value of every object the operator creates.
@@ -15,34 +12,28 @@ const (
 	// LabelWorkspace is set on workspace namespaces and every object the operator
 	// creates for a Workspace (value = Workspace name).
 	LabelWorkspace = "workspace.scclabs.dev/name"
-	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
-	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
-	// LabelGPUClass is set on generated InstanceTypes and ResourceFlavors.
-	LabelGPUClass = "workspace.scclabs.dev/gpu-class"
-	// LabelGPUModel is the canonical normalized GPU accelerator family (or "cpu").
-	LabelGPUModel = "workspace.scclabs.dev/gpu-model"
-	// LabelNetworkRDMA records whether a pool or node has RDMA fabric ("true" | "false").
-	LabelNetworkRDMA = "workspace.scclabs.dev/rdma"
-	// LabelCapacityProvisioning records the provisioning tier on ResourceFlavors.
-	LabelCapacityProvisioning = "workspace.scclabs.dev/provisioning"
-	// LabelPool is set on Nodes, ResourceFlavors, LocalQueues and ClusterQueues
-	// to anchor physical compute pool membership.
-	LabelPool = "workspace.scclabs.dev/pool"
-	// LabelPoolMode is set on Nodes and queues (exclusive or shared).
-	LabelPoolMode = "workspace.scclabs.dev/pool-mode"
-	// PoolModeExclusive and PoolModeShared are the values of LabelPoolMode.
-	PoolModeExclusive = "exclusive"
-	PoolModeShared    = "shared"
-	// LabelQueueClass distinguishes logical workspace queues ("OnDemand" | "Spot").
-	LabelQueueClass = "workspace.scclabs.dev/queue-class"
 	// LabelInstanceType selects or records an InstanceType on a Pod.
 	LabelInstanceType = "workspace.scclabs.dev/instance-type"
-	// LabelDefaultPool marks the built-in default ResourcePool.
-	LabelDefaultPool = "workspace.scclabs.dev/default-pool"
+	// LabelPool pins a physical Node or workload to a ResourcePool.
+	LabelPool = "workspace.scclabs.dev/pool"
+	// LabelAutoPool marks a physical Node grouped into an auto-managed homogeneous elastic ResourcePool.
+	LabelAutoPool = "workspace.scclabs.dev/auto-pool"
+	// LabelNodeLifecycle classifies physical node availability (e.g. "tidal").
+	LabelNodeLifecycle = "workspace.scclabs.dev/node-lifecycle"
+	// NodeLifecycleTidal marks nodes managed by a day-night tidal ResourcePool.
+	NodeLifecycleTidal = "tidal"
+	// LabelGPUModel is the canonical normalized GPU accelerator family on a Node or ResourceFlavor (or "cpu").
+	LabelGPUModel = "workspace.scclabs.dev/gpu-model"
+	// GPUModelCPU marks CPU-only nodes and flavors on LabelGPUModel.
+	GPUModelCPU = "cpu"
+	// LabelNetworkRDMA records whether a Node or ResourceFlavor has RDMA fabric ("true" | "false").
+	LabelNetworkRDMA = "workspace.scclabs.dev/rdma"
+	// LabelCapacityProvisioning records the mutually exclusive physical provisioning tier on Nodes and ResourceFlavors.
+	LabelCapacityProvisioning = "workspace.scclabs.dev/provisioning"
+	// LabelQueueClass distinguishes logical workspace queues ("OnDemand" | "Spot").
+	LabelQueueClass = "workspace.scclabs.dev/queue-class"
 	// LabelSharedVolume marks the auto-provisioned RWX shared PVC in a workspace namespace.
 	LabelSharedVolume = "workspace.scclabs.dev/shared-volume"
-	// LabelPublicDataset marks projected public dataset descriptors in a workspace namespace.
-	LabelPublicDataset = "workspace.scclabs.dev/public-dataset"
 	// LabelTopologyZone is the standard Kubernetes availability zone label.
 	LabelTopologyZone = "topology.kubernetes.io/zone"
 	// Node labels from NVIDIA GPU feature discovery.
@@ -62,97 +53,130 @@ const (
 	DefaultBorrowMaxPriorityThreshold int32 = -100
 )
 
-// Taints, extended resources and annotations managed by the operator.
+// Platform Kubernetes PriorityClass names managed by NodeHardwareProbeReconciler.
 const (
-	// TaintSharedPool prevents Exclusive workloads from landing on Shared pool nodes.
-	TaintSharedPool = "workspace.scclabs.dev/shared-pool"
-	// TaintTidalPool isolates tidal ResourcePool nodes.
-	TaintTidalPool = "workspace.scclabs.dev/tidal"
-	// TaintIaaSSpotPool isolates cloud spot VM nodes.
-	TaintIaaSSpotPool = "workspace.scclabs.dev/iaas-spot"
-	// ResourceSharedSlot is the logical slot resource used to limit shared sandboxes per node/queue.
-	ResourceSharedSlot = "workspace.scclabs.dev/shared-slot"
+	PriorityInferHigh         = "kp-infer-high"
+	PriorityDevBox            = "kp-devbox"
+	PriorityTrain             = "kp-train"
+	PriorityTidalBatch        = "kp-tidal-batch"
+	PrioritySpotOpportunistic = "kp-spot-opportunistic"
+)
 
+// Taints, annotations, and finalizers managed by the operator.
+const (
+	// TaintDedicatedPool isolates workspace-dedicated ResourcePool nodes.
+	TaintDedicatedPool = "workspace.scclabs.dev/dedicated"
+	// TaintTidalPool isolates tidal ResourcePool nodes from non-tidal workloads.
+	TaintTidalPool = "workspace.scclabs.dev/tidal"
+	// TaintTidalDraining marks tidal nodes entering PreDrain/Draining to block new scheduling.
+	TaintTidalDraining = "workspace.scclabs.dev/tidal-draining"
+	// TaintIaaSSpotPool isolates cloud provider spot VM nodes.
+	TaintIaaSSpotPool = "workspace.scclabs.dev/iaas-spot"
+	// TaintSharedDevBox isolates shared interactive sandbox nodes.
+	TaintSharedDevBox = "workspace.scclabs.dev/shared-devbox"
+	// TaintNodeWarming holds newly returned tidal nodes until readiness and hardware probes pass.
+	TaintNodeWarming = "workspace.scclabs.dev/node-warming"
+
+	// AnnotationAutoManaged marks auto-synthesized ResourcePools and InstanceTypes.
+	AnnotationAutoManaged = "workspace.scclabs.dev/auto-managed"
+	// AnnotationManagedPoolTaints tracks taints applied per ResourcePool on a Node.
+	AnnotationManagedPoolTaints = "workspace.scclabs.dev/managed-pool-taints"
+	// AnnotationTidalCordoned records which Tidal ResourcePool cordoned a Node.
+	AnnotationTidalCordoned = "workspace.scclabs.dev/tidal-cordoned"
 	// AnnotationTrashRetention propagates Workspace.Spec.TrashRetention to namespaces and PVCs.
 	AnnotationTrashRetention = "workspace.scclabs.dev/trash-retention"
-	// AnnotationSpotMaxQueueDuration records Spot single-attempt queue timeout on the spot LocalQueue.
-	AnnotationSpotMaxQueueDuration = "workspace.scclabs.dev/spot-max-queue-duration"
-	// AnnotationSpotMaxRequeueCount records Spot max requeue attempts on the spot LocalQueue.
-	AnnotationSpotMaxRequeueCount = "workspace.scclabs.dev/spot-max-requeue-count"
-	// AnnotationAllowedWorkloads records comma-separated allowed workload kinds on a LocalQueue.
-	AnnotationAllowedWorkloads = "workspace.scclabs.dev/allowed-workloads"
-	// AnnotationIdleShutdownEnabled mirrors pool idle-shutdown policy to queues/namespaces.
-	AnnotationIdleShutdownEnabled = "workspace.scclabs.dev/idle-shutdown-enabled"
+	// AnnotationQueue records the logical Workspace queue name on a ClusterQueue.
+	AnnotationQueue = "workspace.scclabs.dev/queue"
+
+	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
+	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
+	// FinalizerResourcePool protects ResourcePool teardown until managed node taints/cordons are cleaned up.
+	FinalizerResourcePool = "workspace.scclabs.dev/resourcepool"
 )
 
 // Fixed names inside a workspace namespace or cluster.
 const (
-	DefaultPoolName         = "default"
-	LocalQueueName          = "default"
+	RootCohort              = "root-gpu-pool"
 	OndemandQueueName       = "ondemand"
 	SpotQueueName           = "spot"
 	NetworkPolicyName       = "workspace-isolation"
 	CiliumNetworkPolicyName = "workspace-cilium-isolation"
 	ResourceQuotaName       = "workspace-quota"
-	LimitRangeName          = "workspace-defaults"
 	SharedVolumeName        = "workspace-shared"
 )
 
 // Namespace is the target namespace of a Workspace.
 func Namespace(prefix, workspace string) string { return prefix + workspace }
 
-// ClusterQueue is the default Kueue ClusterQueue of a Workspace.
-func ClusterQueue(namespace string) string { return namespace }
-
 // QueueClusterQueue is the ClusterQueue backing a named LocalQueue inside namespace.
 func QueueClusterQueue(namespace, queue string) string {
 	return namespace + "-" + queue
 }
 
-// PoolClusterQueue is the Kueue ClusterQueue of a Workspace for one ResourcePool.
-func PoolClusterQueue(namespace, pool string) string {
-	if pool == "" || pool == DefaultPoolName {
-		return namespace
+// SanitizeName lowercases s into a DNS-1123 label fragment, collapsing runs of
+// disallowed characters to a single dash.
+func SanitizeName(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastDash := false
+	for _, r := range strings.ToLower(s) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+			lastDash = false
+		default:
+			if !lastDash {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
 	}
-	return namespace + "-" + pool
+	return strings.Trim(b.String(), "-")
 }
 
-// SpotClusterQueue is the preemptible Spot ClusterQueue of a Workspace.
-func SpotClusterQueue(namespace string) string { return namespace + "-" + SpotQueueName }
-
-// PoolCohort is the Kueue Cohort shared by ClusterQueues using one ResourcePool.
-func PoolCohort(pool string) string { return "cohort-pool-" + pool }
-
-// ComputeCohort is the cluster-wide shared compute cohort for guaranteed/elastic quotas.
-const ComputeCohort = "cohort-workspace-compute"
-
-// SpotCohort is the Kueue Cohort through which Spot queues borrow idle GPUs
-// from lending Exclusive ResourcePools.
-const SpotCohort = "cohort-workspace-spot"
-
-// PublicDatasetConfigMap is the ConfigMap name projecting a platform read-only dataset.
-func PublicDatasetConfigMap(dataset string) string { return "dataset-" + dataset }
-
-var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
-
-// GPUClass normalises a nvidia.com/gpu.product value (NVIDIA-GeForce-RTX-5090)
-// to a short DNS label (rtx-5090).
-func GPUClass(product string) string {
-	s := strings.Trim(nonAlnum.ReplaceAllString(strings.ToLower(product), "-"), "-")
-	for _, p := range []string{"nvidia-", "geforce-", "tesla-"} {
-		s = strings.TrimPrefix(s, p)
+// GPUSlug normalizes a GPU model string into a canonical DNS-safe lowercase slug.
+func GPUSlug(raw string) string {
+	up := strings.ToUpper(strings.TrimSpace(raw))
+	slugs := []struct{ match, slug string }{
+		{"B300", "b300"},
+		{"B200", "b200"},
+		{"H200", "h200"},
+		{"H100", "h100"},
+		{"H800", "h800"},
+		{"H20", "h20"},
+		{"A100", "a100"},
+		{"A800", "a800"},
+		{"L40S", "l40s"},
+		{"L40", "l40"},
+		{"L20", "l20"},
+		{"L4", "l4"},
+		{"A40", "a40"},
+		{"V100", "v100"},
+		{"A10", "a10"},
+		{"T4", "t4"},
+		{"5090", "5090"},
+		{"5080", "5080"},
+		{"4090", "4090"},
+		{"3090", "3090"},
+		{"910B", "910b"},
+		{"MI300X", "mi300x"},
 	}
-	if len(s) > 40 {
-		s = strings.TrimRight(s[:40], "-")
+	for _, entry := range slugs {
+		if strings.Contains(up, entry.match) {
+			return entry.slug
+		}
 	}
-	return s
+	if s := SanitizeName(raw); s != "" {
+		return s
+	}
+	return "generic"
 }
 
 // HardwareFamilyKey returns the normalized hardware family key, e.g. "h800-rdma", "rtx-5090", or "cpu".
 func HardwareFamilyKey(gpuSlug string, rdma bool) string {
-	slug := strings.Trim(nonAlnum.ReplaceAllString(strings.ToLower(gpuSlug), "-"), "-")
-	if slug == "" || slug == "cpu" {
-		return "cpu"
+	slug := SanitizeName(gpuSlug)
+	if slug == "" || slug == GPUModelCPU {
+		return GPUModelCPU
 	}
 	if rdma && !strings.HasSuffix(slug, "-rdma") {
 		return slug + "-rdma"
@@ -163,49 +187,11 @@ func HardwareFamilyKey(gpuSlug string, rdma bool) string {
 // FlavorName returns the canonical ResourceFlavor name for (gpuSlug, rdma, provisioning).
 func FlavorName(gpuSlug string, rdma bool, provisioning string) string {
 	fam := HardwareFamilyKey(gpuSlug, rdma)
-	prov := strings.Trim(nonAlnum.ReplaceAllString(strings.ToLower(provisioning), "-"), "-")
+	prov := SanitizeName(provisioning)
 	if prov == "" {
 		prov = ProvisioningOnDemand
 	}
 	return fam + "-" + prov
-}
-
-// InstanceTypeName is the InstanceType of count GPUs of a class, e.g. rtx-5090.x2.
-func InstanceTypeName(class string, count int32) string {
-	return class + ".x" + itoa(count)
-}
-
-// SharedInstanceTypeName is the InstanceType derived for a GPU class in a Shared pool.
-func SharedInstanceTypeName(class string) string {
-	return class + ".shared"
-}
-
-// CPUInstanceTypeName is a CPU-only InstanceType name, e.g. cpu.x4.
-func CPUInstanceTypeName(cores int32) string {
-	return "cpu.x" + itoa(cores)
-}
-
-// ResourceFlavor is the legacy/default Kueue ResourceFlavor of a GPU class.
-func ResourceFlavor(class string) string { return "workspace-" + class }
-
-// PoolResourceFlavor is the pool-scoped Kueue ResourceFlavor for a GPU class.
-func PoolResourceFlavor(pool, class string) string { return "pool-" + pool + "-" + class }
-
-// PoolSharedFlavor is the Kueue ResourceFlavor for a Shared ResourcePool.
-func PoolSharedFlavor(pool string) string { return "pool-" + pool + "-shared" }
-
-func itoa(n int32) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [11]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
 }
 
 // Keys of unstructured object maps.

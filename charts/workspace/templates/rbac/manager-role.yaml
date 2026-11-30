@@ -14,7 +14,14 @@ rules:
   - ""
   resources:
   - configmaps
-  - limitranges
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
   - namespaces
   - persistentvolumeclaims
   - resourcequotas
@@ -37,14 +44,6 @@ rules:
   - update
   - watch
 - apiGroups:
-  - ""
-  resources:
-  - pods
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
   - cilium.io
   resources:
   - ciliumnetworkpolicies
@@ -63,7 +62,6 @@ rules:
   - cohorts
   - localqueues
   - resourceflavors
-  - workloadpriorityclasses
   verbs:
   - create
   - delete
@@ -85,14 +83,30 @@ rules:
   - update
   - watch
 - apiGroups:
+  - scheduling.k8s.io
+  resources:
+  - priorityclasses
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - volumeattachments
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - workspace.scclabs.dev
   resources:
   - instancetypes
-  - resourcepools
-  - workspaces
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
@@ -108,6 +122,19 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - resourcepools
+  - workspaces
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - workspace.scclabs.dev
   resources:

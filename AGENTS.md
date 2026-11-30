@@ -1,6 +1,6 @@
 # workspace — 开发与 Agent 指南
 
-本仓库基于 Kubebuilder 构建，包含三个核心控制器（`Workspace`、`ResourcePool`、`InstanceType`）以及可选的 Pod/PVC 准入 Webhook（`--enable-webhook`）。
+本仓库基于 Kubebuilder 构建，包含五个核心控制器（`Workspace`、`ResourcePool`、`CohortProjection`、`NodeHardwareProbe`、`InstanceType`）以及可选的 Pod/PVC 准入 Webhook（`--enable-webhook`）。
 
 ## 目录结构
 
@@ -8,14 +8,16 @@
 cmd/main.go                    Manager 入口（注册控制器与可选 Webhook）
 api/v1alpha1/*_types.go        Workspace、ResourcePool、InstanceType CRD Schema
 api/v1alpha1/zz_generated.*    自动生成文件（严禁手动编辑）
-internal/controller/*          Workspace、ResourcePool、InstanceType 调谐器
+internal/controller/*          Workspace、ResourcePool、CohortProjection、NodeHardwareProbe、InstanceType 调谐器
 internal/controller/testdata/  envtest 加载的依赖 CRD（如 Kueue）
 internal/webhook/*             可选 InstanceType PodMutator 与 QuotaGuardValidator
 pkg/platform/                  平台 ConfigMap（workspace-platform）加载器
-pkg/naming/                    Workspace、命名空间与队列命名规则
-pkg/instancetype/              InstanceType 容量与 Pod 资源请求辅助函数
-pkg/resourcepool/              物理资源池节点分配、可启动数量统计与节点迁移守卫
-pkg/kf/, pkg/sandbox/          Kueue、Cilium、Kubeflow Trainer、agent-sandbox GVK 定义
+pkg/naming/                    Workspace、命名空间、标签、污点与队列命名规则
+pkg/instancetype/              节点硬件识别、InstanceType 切片推导与规格校验
+pkg/resourcepool/              Cron 解析、Tidal 潮汐状态机、节点污点权属与槽位统计
+pkg/capacity/                  N+1 热备安全不变量、根 Cohort 投影与 Kueue 队列瀑布流推导
+pkg/kf/                        Kueue（v1beta2/v1beta1）与 Cilium unstructured 构造及探测
+pkg/metrics/                   Prometheus 指标注册与观测
 config/crd/bases/*             生成的 CRD 清单（严禁手动编辑）
 config/rbac/role.yaml          生成的 RBAC 清单（严禁手动编辑）
 charts/workspace/              Helm Chart

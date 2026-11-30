@@ -1,12 +1,13 @@
-// Package instancetype derives GPU, CPU-only and Shared instance types from
-// the cluster's nodes and computes how many of each fit now. It is a pure
-// function of nodes, pods, resource pools and the platform settings.
+// Package instancetype provides pure Node hardware inspection, InstanceType slicing,
+// specification validation, and Pod resource conversion helpers.
 package instancetype
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -18,92 +19,141 @@ import (
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
-// GVK of the InstanceType.
+// GVK of the InstanceType resource.
 var GVK = schema.GroupVersionKind{Group: "workspace.scclabs.dev", Version: "v1alpha1", Kind: "InstanceType"}
 
-// ResourceGPU is the NVIDIA device plugin resource.
-const ResourceGPU corev1.ResourceName = "nvidia.com/gpu"
-
 const (
-	milliCore = 1000
+	// ResourceGPU is the NVIDIA GPU device plugin resource name.
+	ResourceGPU corev1.ResourceName = "nvidia.com/gpu"
+	// ResourceRDMA is the RDMA device plugin resource name.
+	ResourceRDMA corev1.ResourceName = "rdma/hca"
+
+	valueTrue = "true"
+	milliCore = int64(1000)
 	gib       = int64(1) << 30
 )
 
-// Class is a group of nodes with the same GPU product.
-type Class struct {
-	Name    string
-	Product string
-	// MemoryMiB of one GPU.
-	MemoryMiB int64
-	// MaxGPUs is the largest GPU count of a node in the class.
-	MaxGPUs int32
-	// MilliCPU and Memory (bytes) per GPU: (allocatable - reserved) / GPUs,
-	// rounded down to whole cores and GiB, minimum over the nodes.
-	MilliCPU int64
-	Memory   int64
-	Nodes    []string
+// NodeReady reports whether node has Ready=True.
+func NodeReady(n *corev1.Node) bool {
+	if n == nil {
+		return false
+	}
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
-// CPUPerGPU returns the per-GPU CPU slice as a quantity.
-func (c Class) CPUPerGPU() resource.Quantity {
-	return *resource.NewMilliQuantity(c.MilliCPU, resource.DecimalSI)
+// NodeHasTaintKey reports whether node currently carries a taint with key.
+func NodeHasTaintKey(n *corev1.Node, key string) bool {
+	if n == nil || key == "" {
+		return false
+	}
+	for _, t := range n.Spec.Taints {
+		if t.Key == key {
+			return true
+		}
+	}
+	return false
 }
 
-// MemoryPerGPU returns the per-GPU memory slice as a quantity.
-func (c Class) MemoryPerGPU() resource.Quantity {
-	return *resource.NewQuantity(c.Memory, resource.BinarySI)
+// NodeGPUCount returns the allocatable NVIDIA GPU count (falling back to Capacity).
+func NodeGPUCount(n *corev1.Node) int32 {
+	if n == nil {
+		return 0
+	}
+	if q, ok := n.Status.Allocatable[ResourceGPU]; ok {
+		return int32(q.Value())
+	}
+	if q, ok := n.Status.Capacity[ResourceGPU]; ok {
+		return int32(q.Value())
+	}
+	return 0
 }
 
-// node is the scheduling view of a compute node.
-type node struct {
-	name                     string
-	class                    string
-	schedulable              bool
-	sharedSchedulable        bool
-	gpus, cpu, mem           int64 // allocatable
-	usedGPU                  int64
-	usedCPU, usedMem         int64 // by pods requesting GPUs
-	otherCPU, otherMem       int64 // by other pods (system daemons first use the reservation)
-	reservedCPU, reservedMem int64
+// FirstNodeLabel returns the first non-empty label value for candidate keys.
+func FirstNodeLabel(nodeLabels map[string]string, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(nodeLabels[k]); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
-func quantity(l corev1.ResourceList, name corev1.ResourceName) int64 {
-	if q, ok := l[name]; ok {
+// NodeGPUModel reads the canonical GPU product label from a Node.
+func NodeGPUModel(n *corev1.Node) string {
+	if n == nil {
+		return ""
+	}
+	return FirstNodeLabel(n.Labels,
+		naming.LabelGPUProduct,
+		"gpu.nvidia.com/model",
+		"accelerator",
+		"workspace.scclabs.dev/gpu-type",
+	)
+}
+
+// NodeGPUMemoryGiB parses nvidia.com/gpu.memory (MiB) into whole GiB when present.
+func NodeGPUMemoryGiB(n *corev1.Node) int32 {
+	if n == nil {
+		return 0
+	}
+	raw := strings.TrimSpace(n.Labels[naming.LabelGPUMemory])
+	if raw == "" {
+		return 0
+	}
+	mib, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || mib <= 0 {
+		return 0
+	}
+	return int32((mib + 1023) / 1024)
+}
+
+// NodeHasRDMA reports whether node advertises RDMA capability via labels or resources.
+func NodeHasRDMA(n *corev1.Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Labels[naming.LabelNetworkRDMA] == valueTrue ||
+		n.Labels["feature.node.kubernetes.io/network-rdma.available"] == valueTrue {
+		return true
+	}
+	if q, ok := n.Status.Allocatable[ResourceRDMA]; ok && q.Value() > 0 {
+		return true
+	}
+	if q, ok := n.Status.Capacity[ResourceRDMA]; ok && q.Value() > 0 {
+		return true
+	}
+	return false
+}
+
+// NodeResource returns the node's allocatable resource value, falling back to capacity.
+func NodeResource(n *corev1.Node, name corev1.ResourceName) int64 {
+	if n == nil {
+		return 0
+	}
+	if q, ok := n.Status.Allocatable[name]; ok && q.Value() > 0 {
+		return q.Value()
+	}
+	if q, ok := n.Status.Capacity[name]; ok && q.Value() > 0 {
 		return q.Value()
 	}
 	return 0
 }
 
-// NodeSchedulable reports whether a node can accept workloads. Unschedulable,
-// NotReady or hardware-fault-tainted nodes return false. When allowSharedPool
-// is true, the workspace.scclabs.dev/shared-pool NoSchedule taint is tolerated.
-func NodeSchedulable(n *corev1.Node, allowSharedPool bool) bool {
-	if n.Spec.Unschedulable {
+// NodeWarmingReady reports whether a newly joined node has passed readiness
+// and hardware capability checks (GPU device plugin & RDMA HCA when required).
+func NodeWarmingReady(n *corev1.Node, pool *v1.ResourcePool) bool {
+	if !NodeReady(n) || n.Spec.Unschedulable {
 		return false
 	}
-	ready := false
-	for _, c := range n.Status.Conditions {
-		if c.Type == corev1.NodeReady {
-			ready = c.Status == corev1.ConditionTrue
-		}
-	}
-	if !ready {
+	if pool != nil && pool.Spec.RDMAEnabled && !NodeHasRDMA(n) {
 		return false
 	}
-	for _, t := range n.Spec.Taints {
-		if t.Effect == corev1.TaintEffectPreferNoSchedule {
-			continue
-		}
-		if t.Key == string(ResourceGPU) && t.Effect == corev1.TaintEffectNoSchedule {
-			// Treat explicit unhealthy GPU taint values as unschedulable fault markers.
-			if t.Value == "unhealthy" || t.Value == "fault" {
-				return false
-			}
-			continue
-		}
-		if allowSharedPool && t.Key == naming.TaintSharedPool && t.Effect == corev1.TaintEffectNoSchedule {
-			continue
-		}
+	if (NodeGPUModel(n) != "" || n.Labels["gpu.nvidia.com/class"] != "") && NodeGPUCount(n) <= 0 {
 		return false
 	}
 	return true
@@ -113,6 +163,9 @@ func NodeSchedulable(n *corev1.Node, allowSharedPool bool) bool {
 // them: max(sum(containers)+sidecars, each init container) + overhead.
 func PodRequests(p *corev1.Pod) corev1.ResourceList {
 	reqs := corev1.ResourceList{}
+	if p == nil {
+		return reqs
+	}
 	add := func(dst, src corev1.ResourceList) {
 		for k, v := range src {
 			q := dst[k]
@@ -142,340 +195,254 @@ func PodRequests(p *corev1.Pod) corev1.ResourceList {
 	return reqs
 }
 
-// Compute returns the GPU classes and the exclusive GPU (and configured CPU-only)
-// instance types with availability.
-func Compute(
-	nodes []corev1.Node, pods []corev1.Pod, cfg platform.InstanceTypes, now metav1.Time,
-) ([]Class, []v1.InstanceType) {
-	return ComputeAll(nodes, pods, nil, cfg, now)
+// PodEffectiveRequests returns a pod's effective GPU, milliCPU, and memory byte requests.
+func PodEffectiveRequests(p *corev1.Pod) (gpu int32, milliCPU, memBytes int64) {
+	reqs := PodRequests(p)
+	if q, ok := reqs[ResourceGPU]; ok {
+		gpu = int32(q.Value())
+	}
+	if q, ok := reqs[corev1.ResourceCPU]; ok {
+		milliCPU = q.MilliValue()
+	}
+	if q, ok := reqs[corev1.ResourceMemory]; ok {
+		memBytes = q.Value()
+	}
+	return gpu, milliCPU, memBytes
 }
 
-// ComputeAll returns the GPU classes and all derived instance types:
-// exclusive GPU sizes, configured CPU-only sizes, and shared pool instance types.
-func ComputeAll(
-	nodes []corev1.Node, pods []corev1.Pod, pools []v1.ResourcePool, cfg platform.InstanceTypes, now metav1.Time,
-) ([]Class, []v1.InstanceType) {
-	resCPU := cfg.Reserved.CPU.MilliValue()
+// GPUSliceCounts returns power-of-two GPU slice sizes up to maxGPU.
+func GPUSliceCounts(maxGPU int32) []int32 {
+	out := make([]int32, 0, 4)
+	for n := int32(1); n < maxGPU; n *= 2 {
+		out = append(out, n)
+	}
+	out = append(out, maxGPU)
+	return out
+}
+
+// CPUSliceCounts returns standard CPU slice sizes up to maxCPU.
+func CPUSliceCounts(maxCPU int32) []int32 {
+	presets := []int32{2, 4, 8, 16, 32, 64}
+	out := make([]int32, 0, 4)
+	for _, c := range presets {
+		if c < maxCPU {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 || out[len(out)-1] != maxCPU {
+		out = append(out, maxCPU)
+	}
+	return out
+}
+
+func usableCPUAndMemoryGiB(n *corev1.Node, cfg platform.InstanceTypes) (cpuCores, memGiB int32) {
+	rawMilli := NodeResource(n, corev1.ResourceCPU) * milliCore
+	rawMem := NodeResource(n, corev1.ResourceMemory)
+	if q, ok := n.Status.Allocatable[corev1.ResourceCPU]; ok && q.MilliValue() > 0 {
+		rawMilli = q.MilliValue()
+	}
+	resMilli := cfg.Reserved.CPU.MilliValue()
 	resMem := cfg.Reserved.Memory.Value()
+	if rawMilli > resMilli {
+		rawMilli -= resMilli
+	}
+	if rawMem > resMem {
+		rawMem -= resMem
+	}
+	cpuCores = max(int32(rawMilli/milliCore), 1)
+	memGiB = max(int32(rawMem/gib), 1)
+	return cpuCores, memGiB
+}
 
-	byName := map[string]*node{}
-	allNodes := map[string]*node{}
-	classes := map[string]*Class{}
-	for i := range nodes {
-		n := &nodes[i]
-		cpu := n.Status.Allocatable.Cpu().MilliValue()
-		mem := n.Status.Allocatable.Memory().Value()
-		gpus := quantity(n.Status.Allocatable, ResourceGPU)
-		product := n.Labels[naming.LabelGPUProduct]
-		nd := &node{
-			name:              n.Name,
-			schedulable:       NodeSchedulable(n, false),
-			sharedSchedulable: NodeSchedulable(n, true),
-			gpus:              gpus,
-			cpu:               cpu,
-			mem:               mem,
-			reservedCPU:       resCPU,
-			reservedMem:       resMem,
+// InstanceTypesForNode derives standard sliced InstanceType specs for node,
+// deducting platform system reservations when node capacity exceeds them.
+func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
+	if n == nil {
+		return nil
+	}
+	cpuCores, memGiB := usableCPUAndMemoryGiB(n, cfg)
+	gpuCount := NodeGPUCount(n)
+
+	if gpuCount > 0 {
+		gpuModel := NodeGPUModel(n)
+		slug := naming.GPUSlug(gpuModel)
+		gpuMemGiB := NodeGPUMemoryGiB(n)
+		rdma := NodeHasRDMA(n)
+		gpuSlices := GPUSliceCounts(gpuCount)
+		out := make([]*v1.InstanceType, 0, len(gpuSlices))
+		for _, count := range gpuSlices {
+			g := count
+			sliceCPU := max(cpuCores*count/gpuCount, 1)
+			sliceMem := max(memGiB*count/gpuCount, 1)
+			displayModel := gpuModel
+			if displayModel == "" {
+				displayModel = strings.ToUpper(slug)
+			}
+			name := fmt.Sprintf("gpu-%s-%dx", slug, count)
+			display := fmt.Sprintf("%d×%s (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
+			if rdma {
+				name = fmt.Sprintf("gpu-%s-rdma-%dx", slug, count)
+				display = fmt.Sprintf("%d×%s RDMA (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
+			}
+			var shm string
+			if cfg.SharedMemoryPerGPU != nil && !cfg.SharedMemoryPerGPU.IsZero() {
+				shm = resource.NewQuantity(cfg.SharedMemoryPerGPU.Value()*int64(count), resource.BinarySI).String()
+			}
+			out = append(out, &v1.InstanceType{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: name,
+					Annotations: map[string]string{
+						naming.AnnotationAutoManaged: valueTrue,
+					},
+				},
+				Spec: v1.InstanceTypeSpec{
+					DisplayName:  display,
+					CPU:          sliceCPU,
+					Memory:       fmt.Sprintf("%dGi", sliceMem),
+					GPU:          &g,
+					GPUType:      gpuModel,
+					GPUMemoryGiB: gpuMemGiB,
+					SharedMemory: shm,
+					RDMA:         rdma,
+				},
+			})
 		}
-		allNodes[n.Name] = nd
-		if product == "" || gpus <= 0 {
-			continue
-		}
-		cls := naming.GPUClass(product)
-		nd.class = cls
-		byName[n.Name] = nd
-		sliceCPU := max(cpu-resCPU, 0) / gpus / milliCore * milliCore
-		sliceMem := max(mem-resMem, 0) / gpus / gib * gib
-		c := classes[cls]
-		if c == nil {
-			c = &Class{Name: cls, Product: product, MilliCPU: sliceCPU, Memory: sliceMem}
-			c.MemoryMiB, _ = strconv.ParseInt(n.Labels[naming.LabelGPUMemory], 10, 64)
-			classes[cls] = c
-		}
-		c.MilliCPU = min(c.MilliCPU, sliceCPU)
-		c.Memory = min(c.Memory, sliceMem)
-		c.MaxGPUs = max(c.MaxGPUs, int32(gpus))
-		c.Nodes = append(c.Nodes, n.Name)
+		return out
 	}
 
-	sharedUsedSlots := map[string]int32{}
-	for i := range pods {
-		p := &pods[i]
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
-			continue
+	cpuSlices := CPUSliceCounts(cpuCores)
+	out := make([]*v1.InstanceType, 0, len(cpuSlices))
+	for _, c := range cpuSlices {
+		sliceMem := max(memGiB*c/cpuCores, 1)
+		out = append(out, &v1.InstanceType{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("cpu-%dc%dg", c, sliceMem),
+				Annotations: map[string]string{
+					naming.AnnotationAutoManaged: valueTrue,
+				},
+			},
+			Spec: v1.InstanceTypeSpec{
+				DisplayName: fmt.Sprintf("CPU %dC / %dGi", c, sliceMem),
+				CPU:         c,
+				Memory:      fmt.Sprintf("%dGi", sliceMem),
+			},
+		})
+	}
+	return out
+}
+
+// SynthesizeInstanceTypesFromNodes deduplicates and sorts derived InstanceType specs across nodes.
+func SynthesizeInstanceTypesFromNodes(nodes []*corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
+	if len(nodes) == 0 {
+		return nil
+	}
+	byName := map[string]*v1.InstanceType{}
+	for _, n := range nodes {
+		for _, it := range InstanceTypesForNode(n, cfg) {
+			if _, exists := byName[it.Name]; !exists {
+				byName[it.Name] = it
+			}
 		}
-		nd := allNodes[p.Spec.NodeName]
-		if nd == nil {
-			continue
-		}
-		req := PodRequests(p)
-		if g := quantity(req, ResourceGPU); g > 0 {
-			nd.usedGPU += g
-			nd.usedCPU += req.Cpu().MilliValue()
-			nd.usedMem += req.Memory().Value()
+	}
+	out := make([]*v1.InstanceType, 0, len(byName))
+	for _, it := range byName {
+		out = append(out, it)
+	}
+	slices.SortFunc(out, func(a, b *v1.InstanceType) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+// Validate returns human-readable validation errors for an InstanceType specification.
+func Validate(it *v1.InstanceType) []string {
+	if it == nil {
+		return []string{"instanceType is nil"}
+	}
+	var out []string
+	if it.Spec.CPU <= 0 {
+		out = append(out, "spec.cpu must be at least 1")
+	}
+	if _, err := resource.ParseQuantity(it.Spec.Memory); err != nil || it.Spec.Memory == "" {
+		if it.Spec.Memory == "" {
+			out = append(out, "spec.memory is required")
 		} else {
-			nd.otherCPU += req.Cpu().MilliValue()
-			nd.otherMem += req.Memory().Value()
-		}
-		if isSharedWorkloadPod(p) {
-			sharedUsedSlots[p.Spec.NodeName]++
+			out = append(out, "spec.memory: "+err.Error())
 		}
 	}
-
-	out := make([]Class, 0, len(classes))
-	for _, c := range classes {
-		slices.Sort(c.Nodes)
-		out = append(out, *c)
-	}
-	slices.SortFunc(out, func(a, b Class) int { return cmp.Compare(a.Name, b.Name) })
-
-	var types []v1.InstanceType
-	for _, c := range out {
-		if c.MilliCPU == 0 || c.Memory == 0 {
-			continue
-		}
-		for _, size := range cfg.Sizes {
-			if size < 1 || size > c.MaxGPUs {
-				continue
-			}
-			types = append(types, instanceType(c, size, byName, cfg, now))
+	if it.Spec.EphemeralStorage != "" {
+		if _, err := resource.ParseQuantity(it.Spec.EphemeralStorage); err != nil {
+			out = append(out, "spec.ephemeralStorage: "+err.Error())
 		}
 	}
-
-	// Derive CPU-only instance types when configured.
-	if len(cfg.CPUSizes) > 0 {
-		types = append(types, cpuInstanceTypes(nodes, allNodes, cfg.CPUSizes, now)...)
+	if it.Spec.SharedMemory != "" {
+		if _, err := resource.ParseQuantity(it.Spec.SharedMemory); err != nil {
+			out = append(out, "spec.sharedMemory: "+err.Error())
+		}
 	}
-
-	// Derive Shared instance types for GPU classes present in Shared ResourcePools.
-	if len(pools) > 0 {
-		types = append(types, sharedInstanceTypes(nodes, pools, out, byName, sharedUsedSlots, cfg, now)...)
+	if it.Spec.GPU != nil && *it.Spec.GPU > 0 && strings.TrimSpace(it.Spec.GPUType) == "" {
+		out = append(out, "spec.gpuType is required when spec.gpu is set")
 	}
-
-	return out, types
-}
-
-func isSharedWorkloadPod(p *corev1.Pod) bool {
-	if p.Labels[naming.LabelPoolMode] == naming.PoolModeShared {
-		return true
-	}
-	req := PodRequests(p)
-	if q, ok := req[corev1.ResourceName(naming.ResourceSharedSlot)]; ok && q.Value() > 0 {
-		return true
-	}
-	return false
-}
-
-func floorDiv(a, b int64) int64 {
-	if b <= 0 || a <= 0 {
-		return 0
-	}
-	return a / b
-}
-
-func scaledExtendedResources(base corev1.ResourceList, factor int64) corev1.ResourceList {
-	if len(base) == 0 || factor <= 0 {
-		return nil
-	}
-	out := make(corev1.ResourceList, len(base))
-	for k, v := range base {
-		q := resource.NewQuantity(v.Value()*factor, v.Format)
-		out[k] = *q
+	if strings.TrimSpace(it.Spec.GPUType) != "" && (it.Spec.GPU == nil || *it.Spec.GPU == 0) {
+		out = append(out, "spec.gpu must be set when spec.gpuType is set")
 	}
 	return out
 }
 
-func instanceType(
-	c Class, size int32, nodes map[string]*node, cfg platform.InstanceTypes, now metav1.Time,
-) v1.InstanceType {
-	n64 := int64(size)
-	spec := v1.InstanceTypeSpec{
-		GPU:               v1.InstanceTypeGPU{Class: c.Name, Product: c.Product, Count: size, MemoryMiB: c.MemoryMiB},
-		CPU:               *resource.NewMilliQuantity(c.MilliCPU*n64, resource.DecimalSI),
-		Memory:            *resource.NewQuantity(c.Memory*n64, resource.BinarySI),
-		ExtendedResources: scaledExtendedResources(cfg.ExtendedResources, n64),
-		NodeSelector:      map[string]string{naming.LabelGPUProduct: c.Product},
+// GPUResourceName returns the extended resource key for a GPU type.
+// Vendor plugins containing a slash are used verbatim; others default to nvidia.com/gpu.
+func GPUResourceName(gpuType string) corev1.ResourceName {
+	if strings.Contains(gpuType, "/") {
+		return corev1.ResourceName(gpuType)
 	}
-	if cfg.SharedMemoryPerGPU != nil && !cfg.SharedMemoryPerGPU.IsZero() {
-		spec.SharedMemory = resource.NewQuantity(cfg.SharedMemoryPerGPU.Value()*n64, resource.BinarySI)
-	}
-	it := v1.InstanceType{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: naming.InstanceTypeName(c.Name, size),
-			Labels: map[string]string{
-				naming.LabelManagedBy: naming.ManagedBy,
-				naming.LabelGPUClass:  c.Name,
-			},
-		},
-		Spec:   spec,
-		Status: v1.InstanceTypeStatus{Nodes: []v1.NodeAvailability{}, UpdateTime: &now},
-	}
-	needCPU, needMem := c.MilliCPU*n64, c.Memory*n64
-	for _, name := range c.Nodes {
-		n := nodes[name]
-		a := v1.NodeAvailability{Node: name}
-		if n.schedulable {
-			a.Total = int32(floorDiv(n.gpus, n64))
-			freeCPU := n.cpu - n.reservedCPU - n.usedCPU - max(n.otherCPU-n.reservedCPU, 0)
-			freeMem := n.mem - n.reservedMem - n.usedMem - max(n.otherMem-n.reservedMem, 0)
-			free := min(floorDiv(n.gpus-n.usedGPU, n64), floorDiv(freeCPU, needCPU), floorDiv(freeMem, needMem))
-			a.Free = int32(min(max(free, 0), int64(a.Total)))
-		}
-		it.Status.Total += a.Total
-		it.Status.Free += a.Free
-		it.Status.Nodes = append(it.Status.Nodes, a)
-	}
-	return it
+	return ResourceGPU
 }
 
-func cpuInstanceTypes(
-	rawNodes []corev1.Node, allNodes map[string]*node, sizes []platform.CPUSize, now metav1.Time,
-) []v1.InstanceType {
-	// Prefer dedicated CPU-only nodes; fall back to all schedulable nodes if none exist.
-	var cpuNodes []string
-	var fallback []string
-	for i := range rawNodes {
-		name := rawNodes[i].Name
-		nd := allNodes[name]
-		if nd == nil {
-			continue
-		}
-		if nd.gpus == 0 {
-			cpuNodes = append(cpuNodes, name)
-		}
-		fallback = append(fallback, name)
+// ResourceList converts an InstanceTypeSpec into Kubernetes resource requests/limits.
+func ResourceList(spec *v1.InstanceTypeSpec) corev1.ResourceList {
+	out := corev1.ResourceList{}
+	if spec == nil {
+		return out
 	}
-	candidates := cpuNodes
-	if len(candidates) == 0 {
-		candidates = fallback
+	if spec.CPU > 0 {
+		out[corev1.ResourceCPU] = *resource.NewQuantity(int64(spec.CPU), resource.DecimalSI)
 	}
-	slices.Sort(candidates)
-	if len(candidates) == 0 {
-		return nil
+	if spec.Memory != "" {
+		if mem, err := resource.ParseQuantity(spec.Memory); err == nil {
+			out[corev1.ResourceMemory] = mem
+		}
 	}
-
-	out := make([]v1.InstanceType, 0, len(sizes))
-	for _, sz := range sizes {
-		if sz.Cores <= 0 || sz.Memory.IsZero() {
-			continue
+	if spec.EphemeralStorage != "" {
+		if disk, err := resource.ParseQuantity(spec.EphemeralStorage); err == nil {
+			out[corev1.ResourceEphemeralStorage] = disk
 		}
-		needCPU := int64(sz.Cores) * milliCore
-		needMem := sz.Memory.Value()
-		it := v1.InstanceType{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: naming.CPUInstanceTypeName(sz.Cores),
-				Labels: map[string]string{
-					naming.LabelManagedBy: naming.ManagedBy,
-					naming.LabelGPUClass:  "cpu",
-				},
-			},
-			Spec: v1.InstanceTypeSpec{
-				GPU:    v1.InstanceTypeGPU{Class: "cpu", Count: 0},
-				CPU:    *resource.NewMilliQuantity(needCPU, resource.DecimalSI),
-				Memory: sz.Memory.DeepCopy(),
-			},
-			Status: v1.InstanceTypeStatus{Nodes: []v1.NodeAvailability{}, UpdateTime: &now},
-		}
-		for _, name := range candidates {
-			nd := allNodes[name]
-			a := v1.NodeAvailability{Node: name}
-			if nd.schedulable {
-				usableCPU := max(nd.cpu-nd.reservedCPU, 0)
-				usableMem := max(nd.mem-nd.reservedMem, 0)
-				a.Total = int32(min(floorDiv(usableCPU, needCPU), floorDiv(usableMem, needMem)))
-				freeCPU := nd.cpu - nd.reservedCPU - nd.usedCPU - max(nd.otherCPU-nd.reservedCPU, 0)
-				freeMem := nd.mem - nd.reservedMem - nd.usedMem - max(nd.otherMem-nd.reservedMem, 0)
-				free := min(floorDiv(freeCPU, needCPU), floorDiv(freeMem, needMem))
-				a.Free = int32(min(max(free, 0), int64(a.Total)))
-			}
-			it.Status.Total += a.Total
-			it.Status.Free += a.Free
-			it.Status.Nodes = append(it.Status.Nodes, a)
-		}
-		out = append(out, it)
+	}
+	if spec.GPU != nil && *spec.GPU > 0 {
+		out[GPUResourceName(spec.GPUType)] = *resource.NewQuantity(int64(*spec.GPU), resource.DecimalSI)
+	}
+	if spec.RDMA {
+		out[ResourceRDMA] = *resource.NewQuantity(1, resource.DecimalSI)
 	}
 	return out
 }
 
-func sharedInstanceTypes(
-	rawNodes []corev1.Node, pools []v1.ResourcePool, classes []Class,
-	gpuNodes map[string]*node, usedSlots map[string]int32, cfg platform.InstanceTypes, now metav1.Time,
-) []v1.InstanceType {
-	// Map pool name -> max instances per node for Shared pools.
-	sharedPools := map[string]int32{}
-	for i := range pools {
-		if pools[i].Spec.Mode != v1.PoolModeShared {
-			continue
-		}
-		maxSlots := int32(16)
-		if pools[i].Spec.Sharing != nil && pools[i].Spec.Sharing.MaxInstancesPerNode > 0 {
-			maxSlots = pools[i].Spec.Sharing.MaxInstancesPerNode
-		}
-		sharedPools[pools[i].Name] = maxSlots
-	}
-	if len(sharedPools) == 0 {
+// Toleration converts an InstanceTypeToleration into a corev1.Toleration.
+func Toleration(t *v1.InstanceTypeToleration) *corev1.Toleration {
+	if t == nil {
 		return nil
 	}
-
-	nodePool := map[string]string{}
-	for i := range rawNodes {
-		if p := rawNodes[i].Labels[naming.LabelPool]; p != "" {
-			nodePool[rawNodes[i].Name] = p
-		}
+	out := &corev1.Toleration{
+		Key:      t.Key,
+		Operator: corev1.TolerationOperator(t.Operator),
+		Value:    t.Value,
+		Effect:   corev1.TaintEffect(t.Effect),
 	}
-
-	var out []v1.InstanceType
-	for _, c := range classes {
-		if c.MilliCPU == 0 || c.Memory == 0 {
-			continue
+	if out.Operator == "" {
+		if out.Value != "" {
+			out.Operator = corev1.TolerationOpEqual
+		} else {
+			out.Operator = corev1.TolerationOpExists
 		}
-		var matched []string
-		for _, nName := range c.Nodes {
-			if _, ok := sharedPools[nodePool[nName]]; ok {
-				matched = append(matched, nName)
-			}
-		}
-		if len(matched) == 0 {
-			continue
-		}
-		// NeoGPU shared dev machines see all node GPUs (e.g. 8) while sharing CPU/Mem slice per slot.
-		it := v1.InstanceType{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: naming.SharedInstanceTypeName(c.Name),
-				Labels: map[string]string{
-					naming.LabelManagedBy: naming.ManagedBy,
-					naming.LabelGPUClass:  c.Name,
-					naming.LabelPoolMode:  naming.PoolModeShared,
-				},
-			},
-			Spec: v1.InstanceTypeSpec{
-				GPU: v1.InstanceTypeGPU{
-					Class: c.Name, Product: c.Product, Count: c.MaxGPUs, MemoryMiB: c.MemoryMiB,
-				},
-				CPU:          *resource.NewMilliQuantity(c.MilliCPU, resource.DecimalSI),
-				Memory:       *resource.NewQuantity(c.Memory, resource.BinarySI),
-				Shared:       true,
-				NodeSelector: map[string]string{naming.LabelGPUProduct: c.Product, naming.LabelPoolMode: naming.PoolModeShared},
-			},
-			Status: v1.InstanceTypeStatus{Nodes: []v1.NodeAvailability{}, UpdateTime: &now},
-		}
-		if cfg.SharedMemoryPerGPU != nil && !cfg.SharedMemoryPerGPU.IsZero() {
-			q := cfg.SharedMemoryPerGPU.DeepCopy()
-			it.Spec.SharedMemory = &q
-		}
-		for _, nName := range matched {
-			nd := gpuNodes[nName]
-			maxSlots := sharedPools[nodePool[nName]]
-			a := v1.NodeAvailability{Node: nName}
-			if nd != nil && nd.sharedSchedulable {
-				a.Total = maxSlots
-				a.Free = max(maxSlots-usedSlots[nName], 0)
-			}
-			it.Status.Total += a.Total
-			it.Status.Free += a.Free
-			it.Status.Nodes = append(it.Status.Nodes, a)
-		}
-		out = append(out, it)
 	}
 	return out
 }

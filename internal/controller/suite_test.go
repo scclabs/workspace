@@ -47,10 +47,6 @@ ingress: {className: nginx, domain: example.com, port: 7443}
 gateway: {name: workspace-gateway, namespace: workspace-system, scheme: http, port: 8080}
 instanceTypes:
   reserved: {cpu: "8", memory: 64Gi}
-  sizes: [1, 2, 4, 8]
-defaultQuota:
-  gpus: {"*": 4}
-  storage: 1Ti
 network:
   systemNamespaces: [ingress-nginx]
 `
@@ -113,8 +109,15 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	loader := &platform.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
-		&ResourcePoolReconciler{Client: mgr.GetClient(), Config: loader, Kueue: true, PriorityClasses: true},
-		&InstanceTypeReconciler{Client: mgr.GetClient(), Config: loader, Kueue: true},
+		&NodeHardwareProbeReconciler{Client: mgr.GetClient(), Config: loader},
+		&InstanceTypeReconciler{Client: mgr.GetClient()},
+		&ResourcePoolReconciler{Client: mgr.GetClient(), Config: loader},
+		&CohortProjectionReconciler{
+			Client:     mgr.GetClient(),
+			RESTMapper: mgr.GetRESTMapper(),
+			Config:     loader,
+			Kueue:      true,
+		},
 		&WorkspaceReconciler{
 			Client:     mgr.GetClient(),
 			APIReader:  mgr.GetAPIReader(),

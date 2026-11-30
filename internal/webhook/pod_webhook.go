@@ -35,7 +35,6 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
-	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 const (
@@ -44,7 +43,7 @@ const (
 	dshmMountPath       = "/dev/shm"
 )
 
-// PodMutator defaults container resources, node selectors, shared-pool slots/tolerations,
+// PodMutator defaults container resources, node selectors, tolerations,
 // /dev/shm mounts, and Kueue queue labels from an InstanceType on managed Workspace Pods.
 type PodMutator struct {
 	Client  client.Reader
@@ -75,11 +74,15 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 
 	ws := &v1.Workspace{}
 	hasWS := m.Client.Get(ctx, types.NamespacedName{Name: wsName}, ws) == nil
-	if hasWS && ws.Status.LocalQueue != "" && mutated.Labels[labelKueueQueueName] == "" {
+	defaultQueue := naming.OndemandQueueName
+	if hasWS && ws.Status.LocalQueue != "" {
+		defaultQueue = ws.Status.LocalQueue
+	}
+	if hasWS && mutated.Labels[labelKueueQueueName] == "" {
 		if mutated.Labels == nil {
 			mutated.Labels = map[string]string{}
 		}
-		mutated.Labels[labelKueueQueueName] = ws.Status.LocalQueue
+		mutated.Labels[labelKueueQueueName] = defaultQueue
 		changed = true
 	}
 
@@ -87,9 +90,6 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		it := &v1.InstanceType{}
 		if err := m.Client.Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
 			return admission.Denied(fmt.Sprintf("instance type %q not found: %v", itName, err))
-		}
-		if it.Spec.Visibility == v1.VisibilityRestricted && !slices.Contains(it.Spec.AllowedWorkspaces, wsName) {
-			return admission.Denied(fmt.Sprintf("workspace %q is not allowed to use instance type %q", wsName, itName))
 		}
 		applyInstanceTypeToPod(mutated, it)
 		changed = true
@@ -114,24 +114,9 @@ func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
 		if c.Resources.Limits == nil {
 			c.Resources.Limits = corev1.ResourceList{}
 		}
-		setResourceIfMissing(c.Resources.Requests, corev1.ResourceCPU, it.Spec.CPU)
-		setResourceIfMissing(c.Resources.Limits, corev1.ResourceCPU, it.Spec.CPU)
-		setResourceIfMissing(c.Resources.Requests, corev1.ResourceMemory, it.Spec.Memory)
-		setResourceIfMissing(c.Resources.Limits, corev1.ResourceMemory, it.Spec.Memory)
-		if it.Spec.GPU.Count > 0 {
-			gpuQty := *resource.NewQuantity(int64(it.Spec.GPU.Count), resource.DecimalSI)
-			setResourceIfMissing(c.Resources.Requests, instancetype.ResourceGPU, gpuQty)
-			setResourceIfMissing(c.Resources.Limits, instancetype.ResourceGPU, gpuQty)
-		}
-		for k, v := range it.Spec.ExtendedResources {
-			setResourceIfMissing(c.Resources.Requests, k, v)
-			setResourceIfMissing(c.Resources.Limits, k, v)
-		}
-		if it.Spec.Shared {
-			slotQty := *resource.NewQuantity(1, resource.DecimalSI)
-			slotRes := corev1.ResourceName(naming.ResourceSharedSlot)
-			setResourceIfMissing(c.Resources.Requests, slotRes, slotQty)
-			setResourceIfMissing(c.Resources.Limits, slotRes, slotQty)
+		for resName, qty := range instancetype.ResourceList(&it.Spec) {
+			setResourceIfMissing(c.Resources.Requests, resName, qty)
+			setResourceIfMissing(c.Resources.Limits, resName, qty)
 		}
 	}
 
@@ -146,17 +131,14 @@ func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
 		}
 	}
 
-	if it.Spec.Shared && !hasToleration(pod.Spec.Tolerations, naming.TaintSharedPool) {
-		pod.Spec.Tolerations = append(pod.Spec.Tolerations, corev1.Toleration{
-			Key:      naming.TaintSharedPool,
-			Operator: corev1.TolerationOpEqual,
-			Value:    "true",
-			Effect:   corev1.TaintEffectNoSchedule,
-		})
+	if tol := instancetype.Toleration(it.Spec.Toleration); tol != nil && !hasToleration(pod.Spec.Tolerations, tol.Key) {
+		pod.Spec.Tolerations = append(pod.Spec.Tolerations, *tol)
 	}
 
-	if it.Spec.SharedMemory != nil && !it.Spec.SharedMemory.IsZero() && len(pod.Spec.Containers) > 0 {
-		ensureShmMount(pod, it.Spec.SharedMemory.DeepCopy())
+	if it.Spec.SharedMemory != "" && len(pod.Spec.Containers) > 0 {
+		if shm, err := resource.ParseQuantity(it.Spec.SharedMemory); err == nil && !shm.IsZero() {
+			ensureShmMount(pod, shm)
+		}
 	}
 }
 
@@ -243,9 +225,6 @@ func (v *QuotaGuardValidator) Handle(ctx context.Context, req admission.Request)
 			rp := &v1.ResourcePool{}
 			if err := v.Client.Get(ctx, types.NamespacedName{Name: pool}, rp); err != nil {
 				return admission.Denied(fmt.Sprintf("resource pool %q not found: %v", pool, err))
-			}
-			if !resourcepool.WorkspaceAllowed(rp, ws.Name) {
-				return admission.Denied(fmt.Sprintf("workspace %q is denied by restricted pool %q", ws.Name, pool))
 			}
 		}
 	case "PersistentVolumeClaim":
