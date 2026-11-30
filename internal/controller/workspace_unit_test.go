@@ -26,10 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/kf"
@@ -52,7 +49,6 @@ func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "ai-team"},
 		Spec: v1.WorkspaceSpec{
 			Network: v1.WorkspaceNetworkSpec{
-				Isolation:          v1.NetworkIsolated,
 				EgressMode:         v1.EgressModeAllowlist,
 				EgressAllowCIDRs:   []string{"10.10.0.0/16"},
 				EgressAllowDomains: []string{"pypi.org", "*.huggingface.co"},
@@ -133,36 +129,52 @@ func TestCiliumNetworkPolicyModes(t *testing.T) {
 
 func TestResolveKueueVersionsFallbackToV1Beta1(t *testing.T) {
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: kf.KueueGroup, Version: "v1beta1"}})
-	for _, kind := range []string{"ResourceFlavor", "ClusterQueue", "LocalQueue"} {
+	for _, kind := range []string{"ResourceFlavor", "ClusterQueue", "LocalQueue", "Cohort"} {
 		mapper.Add(schema.GroupVersionKind{Group: kf.KueueGroup, Version: "v1beta1", Kind: kind}, meta.RESTScopeRoot)
 	}
 	kv, ok := kf.ResolveKueueVersions(mapper)
-	if !ok || kv.Version != "v1beta1" {
-		t.Fatalf("ResolveKueueVersions() = (%+v, %v), want v1beta1", kv, ok)
+	if !ok || kv.Version != "v1beta1" || !kv.HasCohort {
+		t.Fatalf("ResolveKueueVersions() = (%+v, %v), want v1beta1 with cohort", kv, ok)
 	}
 
-	spec := map[string]any{}
-	setCohortField(spec, kv.ClusterQueue, "cohort-a")
-	if spec["cohort"] != "cohort-a" {
-		t.Fatalf("expected v1beta1 cohort field, got %+v", spec)
+	cqV1 := kf.ClusterQueue(kv.ClusterQueue, kf.ClusterQueueOptions{
+		Workspace: "team-a",
+		Namespace: "team-a",
+		QueueName: "ondemand",
+		Cohort:    "root-gpu-pool",
+		Flavors:   []kf.FlavorQuota{{Name: "h800-ondemand", NominalGPU: 4}},
+	})
+	if c, _, _ := unstructured.NestedString(cqV1.Object, "spec", "cohort"); c != "root-gpu-pool" {
+		t.Fatalf("expected v1beta1 spec.cohort=root-gpu-pool, got %q", c)
 	}
 
-	v2Spec := map[string]any{}
-	setCohortField(v2Spec, kf.ClusterQueueGVK, "cohort-a")
-	if v2Spec["cohortName"] != "cohort-a" {
-		t.Fatalf("expected v1beta2 cohortName field, got %+v", v2Spec)
+	cqV2 := kf.ClusterQueue(kf.ClusterQueueGVK, kf.ClusterQueueOptions{
+		Workspace: "team-a",
+		Namespace: "team-a",
+		QueueName: "spot",
+		Cohort:    "root-gpu-pool",
+		Flavors:   []kf.FlavorQuota{{Name: "h800-iaas-spot", NominalGPU: 0}},
+		AdmissionChecks: []kf.AdmissionCheckRule{{
+			Name:      "kueue-provisioning",
+			OnFlavors: []string{"h800-iaas-spot"},
+		}},
+	})
+	if c, _, _ := unstructured.NestedString(cqV2.Object, "spec", "cohortName"); c != "root-gpu-pool" {
+		t.Fatalf("expected v1beta2 spec.cohortName=root-gpu-pool, got %q", c)
+	}
+	acs, found, _ := unstructured.NestedSlice(cqV2.Object, "spec", "admissionChecksStrategy", "admissionChecks")
+	if !found || len(acs) != 1 {
+		t.Fatalf("expected admissionChecksStrategy.admissionChecks on v1beta2 ClusterQueue, got found=%v %v", found, acs)
 	}
 }
 
-func TestResourceQuotaOverridesAndSuspend(t *testing.T) {
-	s := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(s)
-	_ = v1.AddToScheme(s)
-	_ = fake.NewClientBuilder().WithScheme(s).Build()
+func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
+	emptyWS := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "empty"}}
+	if rq := resourceQuota(emptyWS, "empty"); rq != nil {
+		t.Fatalf("expected nil ResourceQuota when no caps or suspend configured, got %+v", rq)
+	}
 
-	cfg, _ := platform.Parse(nil)
-	cpuCap := resource.MustParse("32")
-	memCap := resource.MustParse("128Gi")
+	scSize := resource.MustParse("500Gi")
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-b"},
 		Spec: v1.WorkspaceSpec{
@@ -170,24 +182,35 @@ func TestResourceQuotaOverridesAndSuspend(t *testing.T) {
 			Quota: v1.WorkspaceQuota{
 				MaxPods:       25,
 				MaxStorageGiB: 200,
-				CPU:           &cpuCap,
-				Memory:        &memCap,
+				StorageClasses: []v1.StorageClassQuota{{
+					StorageClassName: "ceph-fs",
+					Storage:          &scSize,
+				}},
 			},
 		},
 	}
-	rq := resourceQuota(ws, cfg, "team-b", nil)
+	rq := resourceQuota(ws, "team-b")
+	if rq == nil {
+		t.Fatal("expected ResourceQuota when suspend and storage limits are set")
+	}
 	if pods := rq.Spec.Hard[corev1.ResourcePods]; pods.Value() != 0 {
 		t.Fatalf("suspended pods quota = %d, want 0", pods.Value())
 	}
 	if sto := rq.Spec.Hard[corev1.ResourceRequestsStorage]; sto.Cmp(resource.MustParse("200Gi")) != 0 {
 		t.Fatalf("storage quota = %s, want 200Gi", sto.String())
 	}
-	if cpu := rq.Spec.Hard[corev1.ResourceRequestsCPU]; cpu.String() != "32" {
-		t.Fatalf("cpu quota = %s, want 32", cpu.String())
+	for _, forbidden := range []corev1.ResourceName{
+		corev1.ResourceRequestsCPU,
+		corev1.ResourceRequestsMemory,
+		"requests.nvidia.com/gpu",
+	} {
+		if _, exists := rq.Spec.Hard[forbidden]; exists {
+			t.Fatalf("ResourceQuota must not set compute resource %q (managed by Kueue)", forbidden)
+		}
 	}
 
 	ws.Spec.Suspend = false
-	rqLive := resourceQuota(ws, cfg, "team-b", nil)
+	rqLive := resourceQuota(ws, "team-b")
 	if pods := rqLive.Spec.Hard[corev1.ResourcePods]; pods.Value() != 25 {
 		t.Fatalf("active pods quota = %d, want 25", pods.Value())
 	}

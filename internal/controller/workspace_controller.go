@@ -32,7 +32,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -53,24 +52,8 @@ import (
 )
 
 const (
-	fieldOwner      = client.FieldOwner("workspace")
-	keyNominalQuota = "nominalQuota"
-
-	// Kueue and unstructured field names shared by the queue builders.
-	keyResources         = "resources"
-	keyCPU               = "cpu"
-	keyMemory            = "memory"
-	keyCoveredResources  = "coveredResources"
-	keyFlavors           = "flavors"
-	keyResourceGroups    = "resourceGroups"
-	keyOwnerReferences   = "ownerReferences"
+	fieldOwner           = client.FieldOwner("workspace")
 	keyMatchLabels       = "matchLabels"
-	keyBorrowingLimit    = "borrowingLimit"
-	keyLendingLimit      = "lendingLimit"
-	keyCohortName        = "cohortName"
-	keyNamespaceSelector = "namespaceSelector"
-	keyQueueingStrategy  = "queueingStrategy"
-	keyUseValue          = "value"
 	keyToEndpoints       = "toEndpoints"
 	keyToEntities        = "toEntities"
 	keyToPorts           = "toPorts"
@@ -78,15 +61,14 @@ const (
 	keyPort              = "port"
 	keyProtocol          = "protocol"
 	entityCluster        = "cluster"
-	queueingBestEffort   = "BestEffortFIFO"
 	valueTrue            = "true"
-
-	phaseRunning   = "Running"
-	phaseSuspended = "Suspended"
+	phaseRunning         = "Running"
+	phaseSuspended       = "Suspended"
+	gatewayDedicatedMode = "Dedicated"
 )
 
-// WorkspaceReconciler turns a Workspace into a labelled namespace with quota,
-// network isolation, Kueue queues, shared storage and projected datasets.
+// WorkspaceReconciler turns a Workspace into an isolated Namespace with on-demand
+// storage/freeze ResourceQuota, network isolation, Kueue queues, and optional shared storage.
 type WorkspaceReconciler struct {
 	client.Client
 	// APIReader reads objects outside the label-filtered cache.
@@ -94,20 +76,19 @@ type WorkspaceReconciler struct {
 	Scheme     *runtime.Scheme
 	RESTMapper meta.RESTMapper
 	Config     *platform.Loader
-	// Kueue is false when the cluster has no Kueue API: no queues are kept
-	// and the ResourceQuota alone limits the workspace.
+	// Kueue is false when the cluster has no Kueue API or --enable-kueue=false.
 	Kueue bool
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;limitranges;persistentvolumeclaims;configmaps,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=pods;nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=pods;nodes;configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues;resourceflavors;cohorts,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes;resourcepools,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch
 
 func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
 	if r.RESTMapper != nil {
@@ -126,14 +107,7 @@ func (r *WorkspaceReconciler) resolveKueue() (kf.KueueVersions, bool) {
 	if kv, ok := kf.ResolveKueueVersions(r.restMapper()); ok {
 		return kv, true
 	}
-	// Fallback for fake clients / envtest where RESTMapper already verified v1beta2 in setup.
-	return kf.KueueVersions{
-		Version:               kf.KueueVersionV1Beta2,
-		ResourceFlavor:        kf.ResourceFlavorGVK,
-		ClusterQueue:          kf.ClusterQueueGVK,
-		LocalQueue:            kf.LocalQueueGVK,
-		WorkloadPriorityClass: kf.WorkloadPriorityClassGVK,
-	}, true
+	return kf.KueueVersions{}, false
 }
 
 func targetNamespace(ws *v1.Workspace, cfg *platform.Config) string {
@@ -180,7 +154,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		metrics.ObserveWorkspace(ws.Name, false, nil)
 		return r.handleReconcileError(ctx, ws, orig, err)
 	}
-	setCondition(ws, v1.ConditionReady, metav1.ConditionTrue, "Ready", "")
+	setCondition(ws, v1.ConditionReady, metav1.ConditionTrue, phaseReady, "")
 	if ws.Spec.Suspend {
 		ws.Status.Phase = phaseSuspended
 	} else {
@@ -202,10 +176,6 @@ func (r *WorkspaceReconciler) handleReconcileError(
 	}
 	if pae, ok := errors.AsType[*poolAccessError](err); ok {
 		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, pae.reason, pae.Error())
-		return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
-	}
-	if dae, ok := errors.AsType[*datasetAccessError](err); ok {
-		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, dae.reason, dae.Error())
 		return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
 	}
 	setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "ReconcileError", err.Error())
@@ -255,45 +225,33 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) error {
 	if err := r.ensureNamespace(ctx, ws, cfg, ns); err != nil {
+		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "CreateFailed", err.Error())
 		return err
 	}
-	classes, err := r.gpuClasses(ctx)
-	if err != nil {
-		return err
-	}
-	pools, poolNames, err := r.listPools(ctx)
-	if err != nil {
-		return err
-	}
-	qRes, err := r.reconcileQueues(ctx, ws, cfg, ns, classes, pools, poolNames)
-	if err != nil {
-		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "QueueFailed", err.Error())
-		return err
-	}
-	setCondition(ws, v1.ConditionQueues, metav1.ConditionTrue, "Applied", fmt.Sprintf("projected %d queue(s)", len(qRes.queues)))
+	setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, "Provisioned", "namespace "+ns+" is ready")
 
-	platformConfig, err := r.platformConfig(ctx, ws, ns)
-	if err != nil {
+	if err := r.reconcileQuota(ctx, ws, ns); err != nil {
+		setCondition(ws, v1.ConditionQuota, metav1.ConditionFalse, "ApplyFailed", err.Error())
 		return err
 	}
-	for _, obj := range []client.Object{platformConfig, resourceQuota(ws, cfg, ns, classes), limitRange(ws, ns)} {
-		if err := apply(ctx, r.Client, obj); err != nil {
-			setCondition(ws, v1.ConditionQuota, metav1.ConditionFalse, "ApplyFailed", err.Error())
-			return fmt.Errorf("apply %T: %w", obj, err)
-		}
-	}
-	setCondition(ws, v1.ConditionQuota, metav1.ConditionTrue, "Applied", "resource quota is current")
 
 	if err := r.reconcileNetwork(ctx, ws, cfg, ns); err != nil {
 		setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, "ApplyFailed", err.Error())
 		return err
 	}
 
-	sharedVol, err := r.reconcileSharedVolume(ctx, ws, cfg, ns)
+	qRes, err := r.reconcileQueues(ctx, ws, cfg, ns)
 	if err != nil {
+		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "QueueFailed", err.Error())
 		return err
 	}
-	datasets, err := r.reconcilePublicDatasets(ctx, ws, cfg, ns)
+	if qRes.kueueApplied {
+		setCondition(ws, v1.ConditionQueues, metav1.ConditionTrue, "Applied", qRes.kueueMsg)
+	} else {
+		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "KueueNotInstalled", qRes.kueueMsg)
+	}
+
+	sharedVol, err := r.reconcileSharedVolume(ctx, ws, cfg, ns)
 	if err != nil {
 		return err
 	}
@@ -302,14 +260,13 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	ws.Status.LocalQueue = qRes.defaultLQ
 	ws.Status.Queues = qRes.queues
 	ws.Status.SharedVolume = sharedVol
-	ws.Status.Datasets = datasets
 	if len(qRes.allocatedGPUs) > 0 {
 		ws.Status.AllocatedGPUs = qRes.allocatedGPUs
 	} else {
 		ws.Status.AllocatedGPUs = nil
 	}
 
-	metrics.ObserveWorkspace(ws.Name, true, qRes.gpuQuotasByPool)
+	metrics.ObserveWorkspace(ws.Name, true, qRes.guaranteedByFamily)
 	return nil
 }
 
@@ -344,167 +301,19 @@ func (r *WorkspaceReconciler) ensureNamespace(
 	})
 }
 
-func (r *WorkspaceReconciler) platformConfig(
-	ctx context.Context, ws *v1.Workspace, ns string,
-) (*corev1.ConfigMap, error) {
-	src := &corev1.ConfigMap{}
-	key := types.NamespacedName{Namespace: r.Config.Namespace, Name: platform.ConfigMapName}
-	if err := r.APIReader.Get(ctx, key, src); err != nil {
-		return nil, fmt.Errorf("get platform config: %w", err)
-	}
-	return &corev1.ConfigMap{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: ns, Labels: workspaceLabels(ws)},
-		Data:       map[string]string{platform.ConfigKey: src.Data[platform.ConfigKey]},
-	}, nil
-}
-
-func (r *WorkspaceReconciler) gpuClasses(ctx context.Context) ([]instancetype.Class, error) {
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(instancetype.GVK.GroupVersion().WithKind(instancetype.GVK.Kind + "List"))
-	if err := r.List(ctx, list); err != nil {
-		return nil, err
-	}
-	byName := map[string]*instancetype.Class{}
-	for _, it := range list.Items {
-		shared, _, _ := unstructured.NestedBool(it.Object, "spec", "shared")
-		if shared {
-			continue
-		}
-		class, _, _ := unstructured.NestedString(it.Object, "spec", "gpu", "class")
-		product, _, _ := unstructured.NestedString(it.Object, "spec", "gpu", "product")
-		count, _, _ := unstructured.NestedInt64(it.Object, "spec", "gpu", "count")
-		if count < 1 {
-			continue
-		}
-		cpuText, _, _ := unstructured.NestedString(it.Object, "spec", "cpu")
-		memText, _, _ := unstructured.NestedString(it.Object, "spec", "memory")
-		cpu, err := resource.ParseQuantity(cpuText)
-		if err != nil {
-			return nil, fmt.Errorf("InstanceType %s cpu: %w", it.GetName(), err)
-		}
-		mem, err := resource.ParseQuantity(memText)
-		if err != nil {
-			return nil, fmt.Errorf("InstanceType %s memory: %w", it.GetName(), err)
-		}
-		c := byName[class]
-		if c == nil {
-			c = &instancetype.Class{Name: class, Product: product}
-			byName[class] = c
-		}
-		if count == 1 || c.MilliCPU == 0 {
-			c.MilliCPU = cpu.MilliValue() / count
-			c.Memory = mem.Value() / count
-		}
-	}
-	out := make([]instancetype.Class, 0, len(byName))
-	for _, c := range byName {
-		out = append(out, *c)
-	}
-	slices.SortFunc(out, func(a, b instancetype.Class) int { return strings.Compare(a.Name, b.Name) })
-	return out, nil
-}
-
-func gpuQuota(ws *v1.Workspace, cfg *platform.Config, class string) int64 {
-	for _, q := range ws.Spec.Quota.GPUs {
-		if q.Class == class {
-			return int64(q.Count)
-		}
-	}
-	return int64(cfg.DefaultQuota.GPUCount(class))
-}
-
-func totalWorkspaceGPUs(ws *v1.Workspace, cfg *platform.Config, classes []instancetype.Class) (gpus, milliCPU, mem int64) {
-	byClass := classMap(classes)
-	switch {
-	case len(ws.Spec.ComputeQuotas) > 0:
-		for _, cq := range ws.Spec.ComputeQuotas {
-			n := int64(cq.GuaranteedGPUs)
-			if cq.BorrowLimitGPUs != nil {
-				n += int64(*cq.BorrowLimitGPUs)
-			}
-			c := byClass[naming.HardwareFamilyKey(cq.GPUModel, false)]
-			gpus += n
-			milliCPU += n * c.MilliCPU
-			mem += n * c.Memory
-		}
-	case len(ws.Spec.PoolQuotas) > 0:
-		for _, pq := range ws.Spec.PoolQuotas {
-			for _, g := range pq.GPUs {
-				n := int64(g.Count)
-				if pq.BorrowingLimit != nil {
-					n += int64(*pq.BorrowingLimit)
-				}
-				c := byClass[g.Class]
-				gpus += n
-				milliCPU += n * c.MilliCPU
-				mem += n * c.Memory
-			}
-		}
-	default:
-		for _, c := range classes {
-			n := gpuQuota(ws, cfg, c.Name)
-			gpus += n
-			milliCPU += n * c.MilliCPU
-			mem += n * c.Memory
-		}
-	}
-	if ws.Spec.Spot != nil && ws.Spec.Spot.Enabled {
-		for _, g := range ws.Spec.Spot.GPUs {
-			n := int64(g.Count)
-			c := byClass[g.Class]
-			gpus += n
-			milliCPU += n * c.MilliCPU
-			mem += n * c.Memory
-		}
-	}
-	return gpus, milliCPU, mem
-}
-
-func resourceQuota(
-	ws *v1.Workspace, cfg *platform.Config, ns string, classes []instancetype.Class,
-) *corev1.ResourceQuota {
-	q := ws.Spec.Quota
-	storage := cfg.DefaultQuota.Storage
-	if q.Storage != nil {
-		storage = *q.Storage
-	} else if q.MaxStorageGiB > 0 {
-		storage = *resource.NewQuantity(int64(q.MaxStorageGiB)<<30, resource.BinarySI)
-	}
-	volumes, pods := cfg.DefaultQuota.Volumes, cfg.DefaultQuota.Pods
-	if q.Volumes != nil {
-		volumes = *q.Volumes
-	}
+// resourceQuota builds the non-compute namespace ResourceQuota (pods freeze/cap + storage limits).
+// Returns nil when no limits are active so unconfigured workspaces need no ResourceQuota object.
+func resourceQuota(ws *v1.Workspace, ns string) *corev1.ResourceQuota {
+	hard := corev1.ResourceList{}
 	if ws.Spec.Suspend {
-		pods = 0
-	} else if q.Pods != nil {
-		pods = *q.Pods
-	} else if q.MaxPods > 0 {
-		pods = q.MaxPods
+		hard[corev1.ResourcePods] = *resource.NewQuantity(0, resource.DecimalSI)
+	} else if ws.Spec.Quota.MaxPods > 0 {
+		hard[corev1.ResourcePods] = *resource.NewQuantity(int64(ws.Spec.Quota.MaxPods), resource.DecimalSI)
 	}
-
-	gpus, milliCPU, mem := totalWorkspaceGPUs(ws, cfg, classes)
-	milliCPU += cfg.DefaultQuota.Headroom.CPU.MilliValue()
-	mem += cfg.DefaultQuota.Headroom.Memory.Value()
-
-	cpuQty := *resource.NewMilliQuantity(milliCPU, resource.DecimalSI)
-	if q.CPU != nil {
-		cpuQty = q.CPU.DeepCopy()
+	if ws.Spec.Quota.MaxStorageGiB > 0 {
+		hard[corev1.ResourceRequestsStorage] = *resource.NewQuantity(int64(ws.Spec.Quota.MaxStorageGiB)<<30, resource.BinarySI)
 	}
-	memQty := *resource.NewQuantity(mem, resource.BinarySI)
-	if q.Memory != nil {
-		memQty = q.Memory.DeepCopy()
-	}
-
-	hard := corev1.ResourceList{
-		corev1.ResourceRequestsStorage:         storage,
-		corev1.ResourcePersistentVolumeClaims:  *resource.NewQuantity(int64(volumes), resource.DecimalSI),
-		corev1.ResourcePods:                    *resource.NewQuantity(int64(pods), resource.DecimalSI),
-		corev1.ResourceRequestsCPU:             cpuQty,
-		corev1.ResourceRequestsMemory:          memQty,
-		"requests." + instancetype.ResourceGPU: *resource.NewQuantity(gpus, resource.DecimalSI),
-	}
-	for _, scq := range q.StorageClasses {
+	for _, scq := range ws.Spec.Quota.StorageClasses {
 		prefix := scq.StorageClassName + ".storageclass.storage.k8s.io/"
 		if scq.Storage != nil {
 			hard[corev1.ResourceName(prefix+"requests.storage")] = scq.Storage.DeepCopy()
@@ -513,14 +322,9 @@ func resourceQuota(
 			hard[corev1.ResourceName(prefix+"persistentvolumeclaims")] = *resource.NewQuantity(int64(*scq.Volumes), resource.DecimalSI)
 		}
 	}
-	for resName, qty := range q.ExtendedResources {
-		key := resName
-		if !strings.HasPrefix(string(resName), "requests.") {
-			key = "requests." + resName
-		}
-		hard[key] = qty.DeepCopy()
+	if len(hard) == 0 {
+		return nil
 	}
-
 	return &corev1.ResourceQuota{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ResourceQuota"},
 		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns, Labels: workspaceLabels(ws)},
@@ -528,17 +332,22 @@ func resourceQuota(
 	}
 }
 
-func limitRange(ws *v1.Workspace, ns string) *corev1.LimitRange {
-	return &corev1.LimitRange{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "LimitRange"},
-		ObjectMeta: metav1.ObjectMeta{Name: naming.LimitRangeName, Namespace: ns, Labels: workspaceLabels(ws)},
-		Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{{
-			Type: corev1.LimitTypeContainer,
-			DefaultRequest: corev1.ResourceList{
-				corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("256Mi"),
-			},
-		}}},
+func (r *WorkspaceReconciler) reconcileQuota(ctx context.Context, ws *v1.Workspace, ns string) error {
+	rq := resourceQuota(ws, ns)
+	if rq == nil {
+		if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns},
+		})); err != nil {
+			return fmt.Errorf("delete empty ResourceQuota: %w", err)
+		}
+		setCondition(ws, v1.ConditionQuota, metav1.ConditionTrue, "NoCapsConfigured", "no pod or storage caps configured")
+		return nil
 	}
+	if err := apply(ctx, r.Client, rq); err != nil {
+		return fmt.Errorf("apply ResourceQuota: %w", err)
+	}
+	setCondition(ws, v1.ConditionQuota, metav1.ConditionTrue, "Applied", "resource quota is current")
+	return nil
 }
 
 func nsPeer(name string) networkingv1.NetworkPolicyPeer {
@@ -548,11 +357,8 @@ func nsPeer(name string) networkingv1.NetworkPolicyPeer {
 }
 
 func effectiveEgressMode(net v1.WorkspaceNetworkSpec) v1.EgressMode {
-	if net.EgressMode != "" && net.EgressMode != v1.EgressModeAllowAll {
+	if net.EgressMode != "" {
 		return net.EgressMode
-	}
-	if net.DenyInternet {
-		return v1.EgressModeDenyAll
 	}
 	return v1.EgressModeAllowAll
 }
@@ -561,7 +367,9 @@ func (r *WorkspaceReconciler) reconcileNetwork(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) error {
 	ciliumAvailable := kf.CiliumInstalled(r.restMapper())
-	if ws.Spec.Network.Isolation == v1.NetworkNone {
+	isolateEastWest := ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace
+	mode := effectiveEgressMode(ws.Spec.Network)
+	if !isolateEastWest && mode == v1.EgressModeAllowAll && len(ws.Spec.Network.EgressDenyCIDRs) == 0 {
 		if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns},
 		})); err != nil {
@@ -620,7 +428,14 @@ func networkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *networkin
 			from = append(from, nsPeer(n))
 		}
 		from = append(from, agents)
-		if cfg.Gateway.Enabled() {
+		if ws.Spec.Network.GatewayAccessMode == gatewayDedicatedMode {
+			from = append(from, networkingv1.NetworkPolicyPeer{
+				NamespaceSelector: &metav1.LabelSelector{},
+				PodSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"gateway.scclabs.dev/workspace": ws.Name},
+				},
+			})
+		} else if cfg.Gateway.Enabled() {
 			from = append(from, nsPeer(cfg.Gateway.Namespace))
 		}
 		ingressRules = []networkingv1.NetworkPolicyIngressRule{{From: from}}
@@ -803,8 +618,6 @@ func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *uns
 			egress = append(egress, map[string]any{"toFQDNs": fqdns})
 		}
 	case v1.EgressModeBlocklist, v1.EgressModeAllowAll:
-		// Cover ClusterIPs and LoadBalancer VIPs classified as host/remote-node alongside world;
-		// cross-workspace east-west isolation remains enforced by Ingress rules on each Workspace.
 		egress = append(egress, map[string]any{keyToEntities: []any{"all"}})
 	}
 
@@ -828,79 +641,20 @@ func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *uns
 	return u
 }
 
-func toAny(m map[string]string) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-const cpuFlavor = "cpu"
-
-func cpuResourceFlavor(gvk schema.GroupVersionKind) *unstructured.Unstructured {
-	u := &unstructured.Unstructured{Object: map[string]any{
-		naming.KeyMetadata: map[string]any{
-			naming.KeyName:   naming.ResourceFlavor(cpuFlavor),
-			naming.KeyLabels: map[string]any{naming.LabelManagedBy: naming.ManagedBy},
-		},
-	}}
-	u.SetGroupVersionKind(gvk)
-	return u
-}
-
-func flavor(name string, milliCPU, memory, gpus int64) map[string]any {
-	return map[string]any{
-		naming.KeyName: name,
-		keyResources: []any{
-			map[string]any{naming.KeyName: keyCPU, keyNominalQuota: resource.NewMilliQuantity(milliCPU, resource.DecimalSI).String()},
-			map[string]any{naming.KeyName: keyMemory, keyNominalQuota: resource.NewQuantity(memory, resource.BinarySI).String()},
-			map[string]any{naming.KeyName: string(instancetype.ResourceGPU), keyNominalQuota: fmt.Sprint(gpus)},
-		},
-	}
-}
-
-func clusterQueue(
-	gvk schema.GroupVersionKind, ws *v1.Workspace, cfg *platform.Config, ns string, classes []instancetype.Class,
-) *unstructured.Unstructured {
-	flavors := make([]any, 0, len(classes)+1)
-	for _, c := range classes {
-		n := gpuQuota(ws, cfg, c.Name)
-		flavors = append(flavors, flavor(naming.ResourceFlavor(c.Name), n*c.MilliCPU, n*c.Memory, n))
-	}
-	headroom := cfg.DefaultQuota.Headroom
-	flavors = append(flavors, flavor(naming.ResourceFlavor(cpuFlavor), headroom.CPU.MilliValue(), headroom.Memory.Value(), 0))
-	groups := []any{map[string]any{
-		keyCoveredResources: []any{keyCPU, keyMemory, string(instancetype.ResourceGPU)},
-		keyFlavors:          flavors,
-	}}
-	spec := map[string]any{
-		keyNamespaceSelector: map[string]any{keyMatchLabels: map[string]any{corev1.LabelMetadataName: ns}},
-		keyQueueingStrategy:  queueingBestEffort,
-		keyResourceGroups:    groups,
-	}
-	applyStopPolicy(spec, ws.Spec.Suspend)
-	u := &unstructured.Unstructured{Object: map[string]any{
-		naming.KeyMetadata: map[string]any{
-			naming.KeyName: naming.ClusterQueue(ns), naming.KeyLabels: toAny(workspaceLabels(ws)),
-			keyOwnerReferences: []any{ownerRef(ws)},
-		},
-		naming.KeySpec: spec,
-	}}
-	u.SetGroupVersionKind(gvk)
-	return u
-}
-
 func ownerRef(ws *v1.Workspace) map[string]any {
 	return map[string]any{
-		naming.KeyAPIVersion: v1.GroupVersion.String(), naming.KeyKind: "Workspace", naming.KeyName: ws.Name, "uid": string(ws.UID),
-		"controller": true, "blockOwnerDeletion": true,
+		naming.KeyAPIVersion: v1.GroupVersion.String(),
+		naming.KeyKind:       "Workspace",
+		naming.KeyName:       ws.Name,
+		"uid":                string(ws.UID),
+		"controller":         true,
+		"blockOwnerDeletion": true,
 	}
 }
 
 func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns string) (bool, error) {
 	log := logf.FromContext(ctx)
-	if err := r.deleteAllWorkspaceClusterQueues(ctx, ws, ns); err != nil {
+	if err := r.deleteAllWorkspaceClusterQueues(ctx, ws); err != nil {
 		return false, err
 	}
 	if ws.Spec.DeletionPolicy != v1.DeletionDelete {
@@ -957,11 +711,33 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.Config.Invalidate()
 		return workspaceRequests(ctx)
 	})
+	gpuPodForWorkspace := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		pod, ok := o.(*corev1.Pod)
+		if !ok {
+			return nil
+		}
+		if gpu, _, _ := instancetype.PodEffectiveRequests(pod); gpu <= 0 {
+			return nil
+		}
+		if w := pod.Labels[naming.LabelWorkspace]; w != "" {
+			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: w}}}
+		}
+		if pod.Namespace == "" {
+			return nil
+		}
+		ns := &corev1.Namespace{}
+		if err := mgr.GetClient().Get(ctx, types.NamespacedName{Name: pod.Namespace}, ns); err == nil {
+			if w := ns.Labels[naming.LabelWorkspace]; w != "" {
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: w}}}
+			}
+		}
+		return nil
+	})
+
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.Workspace{}).
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
 		Watches(&corev1.ResourceQuota{}, byWorkspaceLabel, managed).
-		Watches(&corev1.LimitRange{}, byWorkspaceLabel, managed).
 		Watches(&networkingv1.NetworkPolicy{}, byWorkspaceLabel, managed)
 	if kv, ok := r.resolveKueue(); ok {
 		lq := &unstructured.Unstructured{}
@@ -976,19 +752,14 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		b = b.Watches(cnp, byWorkspaceLabel, managed)
 	}
 	return b.
-		Watches(instanceTypeObject(), allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&corev1.Pod{}, gpuPodForWorkspace).
 		Watches(&v1.ResourcePool{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&corev1.Node{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.Config.Namespace && o.GetName() == platform.ConfigMapName
 		}))).
 		Named("workspace").
 		Complete(r)
-}
-
-func instanceTypeObject() *unstructured.Unstructured {
-	u := &unstructured.Unstructured{}
-	u.SetGroupVersionKind(instancetype.GVK)
-	return u
 }
 
 func statusPatch(orig *v1.Workspace) client.Patch {

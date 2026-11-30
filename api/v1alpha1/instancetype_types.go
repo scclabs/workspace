@@ -17,106 +17,112 @@ limitations under the License.
 package v1alpha1
 
 import (
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// InstanceTypeGPU describes the GPUs of an instance type. For CPU-only
-// instance types, Count is 0 and Class is "cpu".
-type InstanceTypeGPU struct {
-	// class is the normalised GPU product, e.g. rtx-5090, or "cpu" for CPU-only types.
-	// It is also the Kueue ResourceFlavor suffix.
-	Class string `json:"class"`
-	// product is the nvidia.com/gpu.product node label value (empty for CPU-only).
+// InstanceTypeToleration mirrors a corev1.Toleration required by this flavor.
+type InstanceTypeToleration struct {
+	Key string `json:"key,omitempty"`
+	// +kubebuilder:validation:Enum=Equal;Exists
 	// +optional
-	Product string `json:"product,omitempty"`
-	// count is the number of GPUs per worker (0 for CPU-only).
-	Count int32 `json:"count"`
-	// memoryMiB is the memory of one GPU.
+	Operator string `json:"operator,omitempty"`
+	Value    string `json:"value,omitempty"`
+	// +kubebuilder:validation:Enum=NoSchedule;PreferNoSchedule;NoExecute
 	// +optional
-	MemoryMiB int64 `json:"memoryMiB,omitempty"`
+	Effect string `json:"effect,omitempty"`
 }
 
-// InstanceTypeSpec is computed by the operator from the cluster nodes for
-// managed InstanceTypes, or statically declared by admins for unmanaged ones.
+// InstanceTypeSpec defines the compute shape of one selectable hardware flavor.
 type InstanceTypeSpec struct {
-	GPU InstanceTypeGPU `json:"gpu"`
-	// cpu and memory per worker: the per-GPU slice of the smallest node in
-	// the class (allocatable minus the platform reservation) times gpu.count.
-	CPU    resource.Quantity `json:"cpu"`
-	Memory resource.Quantity `json:"memory"`
-	// shared marks an instance type derived for Shared ResourcePools (multiplexed dev sandboxes).
+	// displayName is the human-readable console label, e.g. "8×H800 (112C / 960Gi)".
 	// +optional
-	Shared bool `json:"shared,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+	// cpu is the requested CPU cores.
+	// +kubebuilder:validation:Minimum=1
+	CPU int32 `json:"cpu"`
+	// memory is the requested memory, either a plain byte count or a Kubernetes quantity such as "64Gi".
+	// +kubebuilder:validation:MinLength=1
+	Memory string `json:"memory"`
+	// gpu is the number of GPUs in this flavor.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	GPU *int32 `json:"gpu,omitempty"`
+	// gpuType is the accelerator model, e.g. H800 | A100 | RTX-5090.
+	// +optional
+	GPUType string `json:"gpuType,omitempty"`
+	// gpuMemoryGiB is the per-card memory in GiB.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	GPUMemoryGiB int32 `json:"gpuMemoryGiB,omitempty"`
+	// ephemeralStorage is the local scratch disk size, e.g. "2Ti".
+	// +optional
+	EphemeralStorage string `json:"ephemeralStorage,omitempty"`
+	// systemDiskGiB is the persistent system disk size for interactive sandboxes/devboxes.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	SystemDiskGiB int32 `json:"systemDiskGiB,omitempty"`
 	// sharedMemory is the recommended /dev/shm size for workloads using this instance type.
 	// +optional
-	SharedMemory *resource.Quantity `json:"sharedMemory,omitempty"`
-	// extendedResources lists extra hardware resources attached per worker (e.g. rdma/roce_gids).
+	SharedMemory string `json:"sharedMemory,omitempty"`
+	// rdma requests one RDMA device via the rdma/hca extended resource.
 	// +optional
-	ExtendedResources corev1.ResourceList `json:"extendedResources,omitempty"`
-	// nodeSelector places workers on nodes matching this instance type.
+	RDMA bool `json:"rdma,omitempty"`
+	// nodeSelector pins the flavor to matching nodes.
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
-	// visibility controls which Workspaces may discover this instance type (Public or Restricted).
+	// toleration carries the pool/bare-metal toleration this flavor requires.
 	// +optional
-	Visibility ResourcePoolVisibility `json:"visibility,omitempty"`
-	// allowedWorkspaces lists Workspace names permitted when visibility is Restricted.
-	// +optional
-	AllowedWorkspaces []string `json:"allowedWorkspaces,omitempty"`
+	Toleration *InstanceTypeToleration `json:"toleration,omitempty"`
 }
 
-// NodeAvailability is the capacity of one node for an instance type.
-type NodeAvailability struct {
-	Node  string `json:"node"`
-	Total int32  `json:"total"`
-	Free  int32  `json:"free"`
-}
-
-// InstanceTypeStatus reports how many instances fit on the cluster.
+// InstanceTypeStatus reports validation state for an InstanceType flavor.
 type InstanceTypeStatus struct {
-	// total is how many instances fit on schedulable nodes when empty.
-	Total int32 `json:"total"`
-	// free is how many instances fit right now.
-	Free int32 `json:"free"`
+	// phase is Ready | Invalid.
 	// +optional
-	Nodes []NodeAvailability `json:"nodes,omitempty"`
+	Phase string `json:"phase,omitempty"`
+	// +listType=map
+	// +listMapKey=type
 	// +optional
-	UpdateTime *metav1.Time `json:"updateTime,omitempty"`
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	// observedGeneration is the last validated generation.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
+
+// ConditionValid reports whether an InstanceType specification is valid.
+const ConditionValid = "Valid"
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=it,categories=workspace
-// +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.spec.gpu.product`
-// +kubebuilder:printcolumn:name="GPUs",type=integer,JSONPath=`.spec.gpu.count`
-// +kubebuilder:printcolumn:name="CPU",type=string,JSONPath=`.spec.cpu`
+// +kubebuilder:printcolumn:name="Display",type=string,JSONPath=`.spec.displayName`
+// +kubebuilder:printcolumn:name="CPU",type=integer,JSONPath=`.spec.cpu`
 // +kubebuilder:printcolumn:name="Memory",type=string,JSONPath=`.spec.memory`
-// +kubebuilder:printcolumn:name="Free",type=integer,JSONPath=`.status.free`
-// +kubebuilder:printcolumn:name="Total",type=integer,JSONPath=`.status.total`
+// +kubebuilder:printcolumn:name="GPU",type=integer,JSONPath=`.spec.gpu`
+// +kubebuilder:printcolumn:name="GPUType",type=string,JSONPath=`.spec.gpuType`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 
-// InstanceType is a GPU instance size, generated by the operator from the
-// GPU nodes of the cluster.
+// InstanceType is a compute flavor specification synthesized from cluster nodes or declared by admins.
 type InstanceType struct {
 	metav1.TypeMeta `json:",inline"`
 
-	// metadata is a standard object metadata
+	// metadata is standard object metadata.
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
-	// spec defines the desired state of InstanceType
+	// spec defines the desired state of InstanceType.
 	// +required
 	Spec InstanceTypeSpec `json:"spec"`
 
-	// status defines the observed state of InstanceType
+	// status defines the observed state of InstanceType.
 	// +optional
 	Status InstanceTypeStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true
 
-// InstanceTypeList contains a list of InstanceType
+// InstanceTypeList contains a list of InstanceType.
 type InstanceTypeList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`

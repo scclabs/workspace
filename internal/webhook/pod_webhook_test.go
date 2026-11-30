@@ -23,7 +23,6 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -49,43 +48,35 @@ func testScheme(t *testing.T) *runtime.Scheme {
 
 func TestPodMutator(t *testing.T) {
 	s := testScheme(t)
-	shm := resource.MustParse("16Gi")
+	gpu4 := int32(4)
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
 	}
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
-		Status:     v1.WorkspaceStatus{LocalQueue: "ondemand"},
+		Status:     v1.WorkspaceStatus{LocalQueue: naming.OndemandQueueName},
 	}
-	itShared := &v1.InstanceType{
-		ObjectMeta: metav1.ObjectMeta{Name: "rtx-5090.shared"},
+	it := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h800-rdma-4x"},
 		Spec: v1.InstanceTypeSpec{
-			GPU:          v1.InstanceTypeGPU{Class: "rtx-5090", Product: "NVIDIA-RTX-5090", Count: 8},
-			CPU:          resource.MustParse("8"),
-			Memory:       resource.MustParse("64Gi"),
-			Shared:       true,
-			SharedMemory: &shm,
-			NodeSelector: map[string]string{naming.LabelGPUProduct: "NVIDIA-RTX-5090"},
-		},
-	}
-	itRestricted := &v1.InstanceType{
-		ObjectMeta: metav1.ObjectMeta{Name: "h100.x8"},
-		Spec: v1.InstanceTypeSpec{
-			GPU:               v1.InstanceTypeGPU{Class: "h100", Count: 8},
-			CPU:               resource.MustParse("64"),
-			Memory:            resource.MustParse("512Gi"),
-			Visibility:        v1.VisibilityRestricted,
-			AllowedWorkspaces: []string{"other-ws"},
+			CPU:          32,
+			Memory:       "256Gi",
+			GPU:          &gpu4,
+			GPUType:      "NVIDIA-H800",
+			RDMA:         true,
+			SharedMemory: "32Gi",
+			NodeSelector: map[string]string{naming.LabelGPUModel: "h800"},
+			Toleration:   &v1.InstanceTypeToleration{Key: naming.TaintDedicatedPool, Value: "team-a", Effect: "NoSchedule"},
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itShared, itRestricted).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it).Build()
 	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "dev-0", Namespace: "team-a",
-			Labels: map[string]string{naming.LabelInstanceType: "rtx-5090.shared"},
+			Name: "train-0", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-h800-rdma-4x"},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
 	}
@@ -100,18 +91,18 @@ func TestPodMutator(t *testing.T) {
 		t.Fatalf("expected allowed + patches, got allowed=%v patches=%v result=%+v", resp.Allowed, resp.Patches, resp.Result)
 	}
 
-	// Restricted InstanceType denied for team-a.
-	podDenied := pod.DeepCopy()
-	podDenied.Labels[naming.LabelInstanceType] = "h100.x8"
-	rawDenied, _ := json.Marshal(podDenied)
-	respDenied := m.Handle(context.Background(), admission.Request{
+	// Unknown InstanceType is denied.
+	podMissing := pod.DeepCopy()
+	podMissing.Labels[naming.LabelInstanceType] = "missing-flavor"
+	rawMissing, _ := json.Marshal(podMissing)
+	respMissing := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "team-a",
-			Object:    runtime.RawExtension{Raw: rawDenied},
+			Object:    runtime.RawExtension{Raw: rawMissing},
 		},
 	})
-	if respDenied.Allowed {
-		t.Fatal("expected restricted instanceType to be denied")
+	if respMissing.Allowed {
+		t.Fatal("expected unknown instanceType to be denied")
 	}
 	_ = instancetype.ResourceGPU
 }
@@ -163,5 +154,22 @@ func TestQuotaGuardValidator(t *testing.T) {
 	})
 	if respPod.Allowed {
 		t.Fatal("expected disallowed ResourcePool to be rejected")
+	}
+
+	// Suspended Workspace rejects any Pod.
+	ws.Spec.Suspend = true
+	if err := c.Update(context.Background(), ws); err != nil {
+		t.Fatal(err)
+	}
+	okPodRaw, _ := json.Marshal(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p2", Namespace: "team-a"}})
+	respSusp := v.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Kind:      metav1.GroupVersionKind{Kind: "Pod"},
+			Object:    runtime.RawExtension{Raw: okPodRaw},
+		},
+	})
+	if respSusp.Allowed {
+		t.Fatal("expected suspended workspace to reject Pod")
 	}
 }

@@ -1,7 +1,8 @@
 // Package platform loads the platform config the operator reads: namespace
-// prefix, registry, instance type sizing, default quotas and network settings.
-// The config is a ConfigMap written by the platform that runs the operator;
-// keys the operator does not use are ignored.
+// prefix, ingress/gateway settings, instance type reservation, N+1 hot spares,
+// network settings, shared storage defaults, and pod security labels.
+// The config is an optional ConfigMap written by the platform; missing ConfigMap
+// falls back to Parse(nil) defaults.
 package platform
 
 import (
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -53,7 +55,7 @@ func (i Ingress) Host(sub string) string { return sub + "." + i.Domain }
 // Gateway publishes services through a Gateway API Gateway.
 type Gateway struct {
 	// Name and Namespace of the Gateway the routes attach to. Its listeners
-	// must admit routes from the project namespaces.
+	// must admit routes from the workspace namespaces.
 	Name      string `json:"name,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
 	// SectionName is the listener the routes attach to; empty means any.
@@ -83,53 +85,16 @@ func defaultPort(scheme string) int {
 	return 443
 }
 
-// CPUSize defines one CPU-only InstanceType derived when CPU-only nodes exist
-// or configured explicitly.
-type CPUSize struct {
-	Cores  int32             `json:"cores"`
-	Memory resource.Quantity `json:"memory"`
-}
-
-// InstanceTypes controls how compute nodes are sliced.
+// InstanceTypes controls system resource reservation and shared memory defaults
+// when deriving InstanceType flavors from compute nodes.
 type InstanceTypes struct {
 	// Reserved is kept back on every node for the system before slicing.
 	Reserved struct {
 		CPU    resource.Quantity `json:"cpu"`
 		Memory resource.Quantity `json:"memory"`
 	} `json:"reserved"`
-	// Sizes are the GPU counts offered (capped at the GPUs per node).
-	Sizes []int32 `json:"sizes,omitempty"`
-	// CPUSizes lists optional CPU-only instance sizes (cores + memory) derived
-	// from schedulable non-GPU nodes (or all nodes if none are CPU-only).
-	CPUSizes []CPUSize `json:"cpuSizes,omitempty"`
 	// SharedMemoryPerGPU is the recommended /dev/shm slice per GPU.
 	SharedMemoryPerGPU *resource.Quantity `json:"sharedMemoryPerGPU,omitempty"`
-	// ExtendedResources lists optional per-GPU extended hardware resources (e.g. rdma/roce_gids).
-	ExtendedResources corev1.ResourceList `json:"extendedResources,omitempty"`
-}
-
-// Quota is the default workspace quota.
-type Quota struct {
-	// GPUs per GPU class; "*" applies to classes not listed.
-	GPUs map[string]int32 `json:"gpus,omitempty"`
-	// Storage is the total size of all volumes.
-	Storage resource.Quantity `json:"storage"`
-	Volumes int32             `json:"volumes,omitempty"`
-	Pods    int32             `json:"pods,omitempty"`
-	// Headroom is CPU and memory allowed outside GPU jobs (helper pods),
-	// on top of the GPU-derived quota.
-	Headroom struct {
-		CPU    resource.Quantity `json:"cpu"`
-		Memory resource.Quantity `json:"memory"`
-	} `json:"headroom"`
-}
-
-// GPUCount returns the default GPU quota of a class.
-func (q Quota) GPUCount(class string) int32 {
-	if n, ok := q.GPUs[class]; ok {
-		return n
-	}
-	return q.GPUs["*"]
 }
 
 // Network configures workspace isolation.
@@ -137,10 +102,9 @@ type Network struct {
 	// SystemNamespaces may always reach workspace pods (ingress controller,
 	// monitoring).
 	SystemNamespaces []string `json:"systemNamespaces,omitempty"`
-	// DNSNamespace runs the cluster DNS, allowed when denyInternet is set.
+	// DNSNamespace runs the cluster DNS, allowed when egress is restricted.
 	DNSNamespace string `json:"dnsNamespace,omitempty"`
-	// SandboxNamespace runs the agent-sandbox controller, which reaches the
-	// pods of a workspace and their sandboxes.
+	// SandboxNamespace runs the sandbox controller, which reaches workspace pods.
 	SandboxNamespace string `json:"sandboxNamespace,omitempty"`
 	// AllowedEgressNamespaces lists internal platform namespaces (e.g. Harbor,
 	// MinIO/S3, internal PyPI/HF mirrors) that remain reachable even when
@@ -161,39 +125,10 @@ type SharedVolumeConfig struct {
 	DefaultSize resource.Quantity `json:"defaultSize"`
 }
 
-// PublicDatasetConfig describes a platform-level read-only dataset or base model
-// volume that can be projected into authorized workspace namespaces.
-type PublicDatasetConfig struct {
-	Name              string   `json:"name"`
-	Description       string   `json:"description,omitempty"`
-	StorageClassName  string   `json:"storageClassName,omitempty"`
-	VolumeHandle      string   `json:"volumeHandle,omitempty"`
-	Path              string   `json:"path,omitempty"`
-	DefaultMountPath  string   `json:"defaultMountPath,omitempty"`
-	AllowedWorkspaces []string `json:"allowedWorkspaces,omitempty"`
-}
-
-// Storage configures project shared volumes, public datasets and trash retention.
+// Storage configures project shared volumes and trash retention.
 type Storage struct {
-	SharedVolume          SharedVolumeConfig    `json:"sharedVolume"`
-	PublicDatasets        []PublicDatasetConfig `json:"publicDatasets,omitempty"`
-	DefaultTrashRetention string                `json:"defaultTrashRetention,omitempty"`
-}
-
-// SpotConfig configures platform defaults for preemptible Spot queues.
-type SpotConfig struct {
-	// DefaultMaxQueueDuration defaults to 4h (range 1h-12h).
-	DefaultMaxQueueDuration string `json:"defaultMaxQueueDuration,omitempty"`
-	// DefaultMaxRequeueCount defaults to 2 (range 0-3).
-	DefaultMaxRequeueCount *int32 `json:"defaultMaxRequeueCount,omitempty"`
-}
-
-// MaxRequeueCount returns the configured default or 2.
-func (s SpotConfig) MaxRequeueCount() int32 {
-	if s.DefaultMaxRequeueCount != nil {
-		return *s.DefaultMaxRequeueCount
-	}
-	return 2
+	SharedVolume          SharedVolumeConfig `json:"sharedVolume"`
+	DefaultTrashRetention string             `json:"defaultTrashRetention,omitempty"`
 }
 
 // PodSecurityConfig controls Pod Security Admission labels applied to workspace namespaces.
@@ -211,15 +146,15 @@ type PodSecurityConfig struct {
 type Config struct {
 	// NamespacePrefix is optionally prepended to workspace names (empty for 1:1 naming).
 	NamespacePrefix string `json:"namespacePrefix,omitempty"`
+	// DefaultHotSpareNodes configures the cluster default N+1 hot-spare reserve for on-demand pools.
+	DefaultHotSpareNodes int32 `json:"defaultHotSpareNodes,omitempty"`
 
 	Ingress Ingress `json:"ingress"`
 	Gateway Gateway `json:"gateway,omitzero"`
 
 	InstanceTypes InstanceTypes     `json:"instanceTypes"`
-	DefaultQuota  Quota             `json:"defaultQuota"`
 	Network       Network           `json:"network"`
 	Storage       Storage           `json:"storage"`
-	Spot          SpotConfig        `json:"spot"`
 	PodSecurity   PodSecurityConfig `json:"podSecurity"`
 }
 
@@ -241,23 +176,8 @@ func Parse(data []byte) (*Config, error) {
 	if c.Gateway.Scheme == "" {
 		c.Gateway.Scheme = "https"
 	}
-	if len(c.InstanceTypes.Sizes) == 0 {
-		c.InstanceTypes.Sizes = []int32{1, 2, 4, 8}
-	}
 	defaultQuantity(&c.InstanceTypes.Reserved.CPU, "2")
 	defaultQuantity(&c.InstanceTypes.Reserved.Memory, "16Gi")
-	if c.DefaultQuota.GPUs == nil {
-		c.DefaultQuota.GPUs = map[string]int32{"*": 8}
-	}
-	defaultQuantity(&c.DefaultQuota.Storage, "1Ti")
-	defaultQuantity(&c.DefaultQuota.Headroom.CPU, "4")
-	defaultQuantity(&c.DefaultQuota.Headroom.Memory, "8Gi")
-	if c.DefaultQuota.Volumes == 0 {
-		c.DefaultQuota.Volumes = 20
-	}
-	if c.DefaultQuota.Pods == 0 {
-		c.DefaultQuota.Pods = 100
-	}
 	if c.Network.DNSNamespace == "" {
 		c.Network.DNSNamespace = "kube-system"
 	}
@@ -267,9 +187,6 @@ func Parse(data []byte) (*Config, error) {
 	defaultQuantity(&c.Storage.SharedVolume.DefaultSize, "100Gi")
 	if c.Storage.DefaultTrashRetention == "" {
 		c.Storage.DefaultTrashRetention = "168h"
-	}
-	if c.Spot.DefaultMaxQueueDuration == "" {
-		c.Spot.DefaultMaxQueueDuration = "4h"
 	}
 	if c.PodSecurity.Enforce == "" {
 		c.PodSecurity.Enforce = "privileged"
@@ -294,10 +211,13 @@ func Namespace() string {
 	return DefaultNamespace
 }
 
-// Load reads the platform ConfigMap.
+// Load reads the platform ConfigMap, returning default Parse(nil) config if the ConfigMap is absent.
 func Load(ctx context.Context, c client.Reader, namespace string) (*Config, error) {
 	cm := &corev1.ConfigMap{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ConfigMapName}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return Parse(nil)
+		}
 		return nil, fmt.Errorf("get platform config %s/%s: %w", namespace, ConfigMapName, err)
 	}
 	return Parse([]byte(cm.Data[ConfigKey]))

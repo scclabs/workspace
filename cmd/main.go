@@ -27,10 +27,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -106,11 +104,11 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers.")
 	flag.BoolVar(&enableKueue, "enable-kueue", true,
-		"Maintain Kueue ClusterQueues, LocalQueues and ResourceFlavors when Kueue is installed.")
+		"Maintain Kueue ClusterQueues, LocalQueues, Cohorts and ResourceFlavors when Kueue is installed.")
 	flag.BoolVar(&enableInstanceTypeController, "enable-instancetype-controller", true,
-		"Run the InstanceType controller that derives InstanceTypes from nodes.")
+		"Run the InstanceType validation controller.")
 	flag.BoolVar(&enableResourcePoolController, "enable-resourcepool-controller", true,
-		"Run the ResourcePool controller that manages physical node pools and flavors.")
+		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -176,7 +174,6 @@ func main() {
 			DefaultTransform: cache.TransformStripManagedFields(),
 			ByObject: map[client.Object]cache.ByObject{
 				&corev1.ResourceQuota{}:       managed,
-				&corev1.LimitRange{}:          managed,
 				&corev1.ConfigMap{}:           platformNS,
 				&networkingv1.NetworkPolicy{}: managed,
 			},
@@ -194,13 +191,11 @@ func main() {
 	}
 
 	cfg := &platform.Loader{Reader: mgr.GetAPIReader(), Namespace: platform.Namespace()}
-	kueueKV, kueueOK := kf.ResolveKueueVersions(mgr.GetRESTMapper())
+	_, kueueOK := kf.ResolveKueueVersions(mgr.GetRESTMapper())
 	kueue := enableKueue && kueueOK
 	if !kueue {
-		setupLog.Info("Kueue API not in use; queues and flavors are skipped")
+		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
 	}
-	priorityClasses := kueue && kueueKV.HasPriorityClass &&
-		workloadPriorityClassInstalled(mgr.GetRESTMapper(), kueueKV.WorkloadPriorityClass)
 
 	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{
 		"workspace": &controller.WorkspaceReconciler{
@@ -214,17 +209,23 @@ func main() {
 	}
 	if enableResourcePoolController {
 		reconcilers["resourcepool"] = &controller.ResourcePoolReconciler{
-			Client:          mgr.GetClient(),
-			Config:          cfg,
-			Kueue:           kueue,
-			PriorityClasses: priorityClasses,
+			Client: mgr.GetClient(),
+			Config: cfg,
+		}
+		reconcilers["cohort"] = &controller.CohortProjectionReconciler{
+			Client:     mgr.GetClient(),
+			RESTMapper: mgr.GetRESTMapper(),
+			Config:     cfg,
+			Kueue:      kueue,
+		}
+		reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
+			Client: mgr.GetClient(),
+			Config: cfg,
 		}
 	}
 	if enableInstanceTypeController {
 		reconcilers["instancetype"] = &controller.InstanceTypeReconciler{
 			Client: mgr.GetClient(),
-			Config: cfg,
-			Kueue:  kueue,
 		}
 	}
 	for name, r := range reconcilers {
@@ -239,9 +240,11 @@ func main() {
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
 			Handler: &wswebhook.PodMutator{Client: mgr.GetAPIReader(), Decoder: decoder},
 		})
-		ws.Register("/validate--v1-pod", &admission.Webhook{
+		validator := &admission.Webhook{
 			Handler: &wswebhook.QuotaGuardValidator{Client: mgr.GetAPIReader(), Decoder: decoder},
-		})
+		}
+		ws.Register("/validate--v1-pod", validator)
+		ws.Register("/validate--v1-persistentvolumeclaim", validator)
 		setupLog.Info("Registered admission webhooks", "port", effectiveWebhookPort)
 	}
 	// +kubebuilder:scaffold:builder
@@ -260,12 +263,4 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
-}
-
-func workloadPriorityClassInstalled(m meta.RESTMapper, gvk schema.GroupVersionKind) bool {
-	_, err := m.RESTMapping(gvk.GroupKind(), gvk.Version)
-	if err != nil && !meta.IsNoMatchError(err) {
-		setupLog.Error(err, "Failed to look up Kueue WorkloadPriorityClass API")
-	}
-	return err == nil
 }

@@ -17,72 +17,202 @@ limitations under the License.
 package controller
 
 import (
-	"context"
-
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/platform"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/instancetype"
+	"github.com/scclabs/workspace/pkg/naming"
 )
 
-var _ = Describe("ResourcePool Controller", func() {
-	Context("When reconciling a resource", func() {
-		const (
-			resourceName      = "test-resource"
-			resourceNamespace = "default"
-		)
+var _ = Describe("ResourcePool Controller", Ordered, func() {
+	It("auto-synthesizes elastic ResourcePool and tracks nodeSlots + hotSpareGPU", func() {
+		rp := &v1.ResourcePool{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "elastic-5090"}, rp)).To(Succeed())
+			g.Expect(rp.Status.Phase).To(Equal(phaseRunning))
+			g.Expect(rp.Status.TotalNodes).To(Equal(int32(2)))
+			g.Expect(rp.Status.TotalGPU).To(Equal(int32(16)))
+			g.Expect(rp.Status.FreeGPU).To(Equal(int32(16)))
+			g.Expect(rp.Status.NodeSlots).To(HaveLen(2))
+		}, timeout, interval).Should(Succeed())
 
-		ctx := context.Background()
+		spare := int32(1)
+		rp.Spec.HotSpareNodes = &spare
+		Expect(k8sClient.Update(ctx, rp)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "elastic-5090"}, rp)).To(Succeed())
+			g.Expect(rp.Status.HotSpareGPU).To(Equal(int32(8)))
+		}, timeout, interval).Should(Succeed())
+	})
 
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: resourceNamespace,
+	It("syncs pool taints and cleans up only pool-owned taints on deletion", func() {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "dedicated-node-1",
+				Labels: map[string]string{
+					"dedicated-team":       "alpha",
+					naming.LabelGPUProduct: gpuProduct,
+				},
+			},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{Key: "admin-keep", Value: "yes", Effect: corev1.TaintEffectNoSchedule}},
+			},
 		}
-		resourcepool := &workspacev1alpha1.ResourcePool{}
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		node.Status = corev1.NodeStatus{
+			Capacity: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("64"),
+				corev1.ResourceMemory:    resource.MustParse("512Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+			},
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("64"),
+				corev1.ResourceMemory:    resource.MustParse("512Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+			},
+			Conditions: []corev1.NodeCondition{{
+				Type: corev1.NodeReady, Status: corev1.ConditionTrue,
+				LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now(),
+			}},
+		}
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, node)
+		})
 
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind ResourcePool")
-			err := k8sClient.Get(ctx, typeNamespacedName, resourcepool)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &workspacev1alpha1.ResourcePool{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: resourceNamespace,
-					},
-					// TODO(user): Specify other spec details if needed.
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
+		rp := &v1.ResourcePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "team-alpha-pool"},
+			Spec: v1.ResourcePoolSpec{
+				DisplayName:  "Alpha Exclusive Pool",
+				NodeSelector: map[string]string{"dedicated-team": "alpha"},
+				GPUModel:     "5090",
+				Provisioning: naming.ProvisioningOnDemand,
+				Taints: []v1.ResourcePoolTaint{{
+					Key:    naming.TaintDedicatedPool,
+					Value:  "alpha",
+					Effect: "NoSchedule",
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rp)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			curNode := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "dedicated-node-1"}, curNode)).To(Succeed())
+			g.Expect(curNode.Spec.Taints).To(ContainElement(corev1.Taint{
+				Key: naming.TaintDedicatedPool, Value: "alpha", Effect: corev1.TaintEffectNoSchedule,
+			}))
+			g.Expect(curNode.Spec.Taints).To(ContainElement(corev1.Taint{
+				Key: "admin-keep", Value: "yes", Effect: corev1.TaintEffectNoSchedule,
+			}))
+		}, timeout, interval).Should(Succeed())
+
+		Expect(k8sClient.Delete(ctx, rp)).To(Succeed())
+		Eventually(func(g Gomega) {
+			curNode := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "dedicated-node-1"}, curNode)).To(Succeed())
+			g.Expect(curNode.Spec.Taints).NotTo(ContainElement(corev1.Taint{
+				Key: naming.TaintDedicatedPool, Value: "alpha", Effect: corev1.TaintEffectNoSchedule,
+			}))
+			g.Expect(curNode.Spec.Taints).To(ContainElement(corev1.Taint{
+				Key: "admin-keep", Value: "yes", Effect: corev1.TaintEffectNoSchedule,
+			}))
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("drives Tidal drain and reopen transitions safely", func() {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "tidal-node-1",
+				Labels: map[string]string{
+					"tidal-pool":           "night-5090",
+					naming.LabelGPUProduct: gpuProduct,
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		node.Status = corev1.NodeStatus{
+			Capacity: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("64"),
+				corev1.ResourceMemory:    resource.MustParse("512Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+			},
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("64"),
+				corev1.ResourceMemory:    resource.MustParse("512Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+			},
+			Conditions: []corev1.NodeCondition{{
+				Type: corev1.NodeReady, Status: corev1.ConditionTrue,
+				LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now(),
+			}},
+		}
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+		Eventually(func() error {
+			cur := &corev1.Node{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Name: "tidal-node-1"}, cur); err != nil {
+				return err
 			}
+			cur.Spec.Taints = nil
+			return k8sClient.Update(ctx, cur)
+		}, timeout, interval).Should(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, node)
 		})
 
-		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &workspacev1alpha1.ResourcePool{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
-
-			By("Cleanup the specific resource instance ResourcePool")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
+		rp := &v1.ResourcePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "night-5090"},
+			Spec: v1.ResourcePoolSpec{
+				DisplayName:  "Night Tidal Pool",
+				NodeSelector: map[string]string{"tidal-pool": "night-5090"},
+				GPUModel:     "5090",
+				Provisioning: naming.ProvisioningTidal,
+				Availability: &v1.ResourcePoolAvailabilitySpec{
+					Kind:         v1.ResourcePoolAvailabilityTidal,
+					DesiredState: v1.ResourcePoolDesiredOnline,
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rp)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, rp)
 		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &ResourcePoolReconciler{
-				Client: k8sClient,
-				Config: &platform.Loader{Reader: k8sClient, Namespace: configNamespace},
-			}
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
-		})
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
+			g.Expect(rp.Status.AvailabilityState).To(Equal(v1.ResourcePoolAvailabilityStateOnline))
+			g.Expect(meta.IsStatusConditionTrue(rp.Status.Conditions, v1.ConditionTidalWindow)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
+		rp.Spec.Availability.DesiredState = v1.ResourcePoolDesiredDrain
+		Expect(k8sClient.Update(ctx, rp)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
+			g.Expect(rp.Status.AvailabilityState).To(Equal(v1.ResourcePoolAvailabilityStateDrained))
+			g.Expect(meta.IsStatusConditionTrue(rp.Status.Conditions, v1.ConditionPoolDrained)).To(BeTrue())
+			curNode := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "tidal-node-1"}, curNode)).To(Succeed())
+			g.Expect(curNode.Spec.Unschedulable).To(BeTrue())
+			g.Expect(curNode.Annotations).To(HaveKeyWithValue(naming.AnnotationTidalCordoned, "night-5090"))
+		}, timeout, interval).Should(Succeed())
+
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
+		rp.Spec.Availability.DesiredState = v1.ResourcePoolDesiredOnline
+		Expect(k8sClient.Update(ctx, rp)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			curNode := &corev1.Node{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "tidal-node-1"}, curNode)).To(Succeed())
+			g.Expect(curNode.Spec.Unschedulable).To(BeFalse())
+			g.Expect(curNode.Annotations).NotTo(HaveKey(naming.AnnotationTidalCordoned))
+		}, timeout, interval).Should(Succeed())
 	})
 })
