@@ -24,6 +24,8 @@ const (
 	NodeLifecycleTidal = "tidal"
 	// LabelGPUModel is the canonical normalized GPU accelerator family on a Node or ResourceFlavor (or "cpu").
 	LabelGPUModel = "workspace.scclabs.dev/gpu-model"
+	// LabelCPUModel optionally records the normalized CPU model on a Node for heterogeneous CPU clusters.
+	LabelCPUModel = "workspace.scclabs.dev/cpu-model"
 	// GPUModelCPU marks CPU-only nodes and flavors on LabelGPUModel.
 	GPUModelCPU = "cpu"
 	// LabelNetworkRDMA records whether a Node or ResourceFlavor has RDMA fabric ("true" | "false").
@@ -32,8 +34,6 @@ const (
 	LabelCapacityProvisioning = "workspace.scclabs.dev/provisioning"
 	// LabelQueueClass distinguishes logical workspace queues ("OnDemand" | "Spot").
 	LabelQueueClass = "workspace.scclabs.dev/queue-class"
-	// LabelSharedVolume marks the auto-provisioned RWX shared PVC in a workspace namespace.
-	LabelSharedVolume = "workspace.scclabs.dev/shared-volume"
 	// LabelTopologyZone is the standard Kubernetes availability zone label.
 	LabelTopologyZone = "topology.kubernetes.io/zone"
 	// Node labels from NVIDIA GPU feature discovery.
@@ -102,7 +102,6 @@ const (
 	NetworkPolicyName       = "workspace-isolation"
 	CiliumNetworkPolicyName = "workspace-cilium-isolation"
 	ResourceQuotaName       = "workspace-quota"
-	SharedVolumeName        = "workspace-shared"
 )
 
 // Namespace is the target namespace of a Workspace.

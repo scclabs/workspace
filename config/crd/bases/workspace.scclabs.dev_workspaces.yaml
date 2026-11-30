@@ -39,7 +39,7 @@ spec:
       openAPIV3Schema:
         description: |-
           Workspace is a tenant boundary: a labelled namespace with on-demand storage/freeze ResourceQuota,
-          network isolation, Kueue queues, and optional shared storage.
+          network isolation, and Kueue queues.
         properties:
           apiVersion:
             description: |-
@@ -239,27 +239,6 @@ spec:
                 items:
                   type: string
                 type: array
-              sharedVolume:
-                description: sharedVolume configures the default RWX shared PersistentVolumeClaim
-                  in the workspace namespace.
-                properties:
-                  enabled:
-                    description: enabled overrides the platform default for provisioning
-                      the workspace-shared PVC.
-                    type: boolean
-                  size:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: size overrides the platform default shared volume
-                      size.
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  storageClassName:
-                    description: storageClassName overrides the platform default RWX
-                      StorageClass.
-                    type: string
-                type: object
               spotQuota:
                 description: spotQuota configures opportunistic Spot queue caps and
                   overflow tiers (ondemand/tidal/iaas-spot).
@@ -472,10 +451,6 @@ spec:
                   - name
                   type: object
                 type: array
-              sharedVolume:
-                description: sharedVolume is the name of the provisioned RWX shared
-                  PVC, if enabled.
-                type: string
             type: object
         required:
         - spec

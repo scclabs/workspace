@@ -27,7 +27,6 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -112,11 +111,9 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(get(spotLQ, ns, naming.SpotQueueName)()).To(Succeed())
 	})
 
-	It("projects ComputeQuotas, SpotQuota waterfall, SubQueues, SharedVolume, and Suspend freeze", func() {
+	It("projects ComputeQuotas, SpotQuota waterfall, SubQueues, and Suspend freeze", func() {
 		borrow := int32(4)
 		allowTrue := true
-		volTrue := true
-		volSize := resource.MustParse("50Gi")
 		computeWS := &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: "compute-ws"},
 			Spec: v1.WorkspaceSpec{
@@ -135,8 +132,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 					Enabled:    &allowTrue,
 					AllowTidal: &allowTrue,
 				},
-				SubQueues:    []v1.WorkspaceSubQueue{{Name: "eval", QueueClass: "OnDemand"}},
-				SharedVolume: &v1.SharedVolumeSpec{Enabled: &volTrue, Size: &volSize},
+				SubQueues: []v1.WorkspaceSubQueue{{Name: "eval", QueueClass: "OnDemand"}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, computeWS)).To(Succeed())
@@ -154,7 +150,6 @@ var _ = Describe("workspace operator", Ordered, func() {
 			g.Expect(computeWS.Status.Namespace).To(Equal("custom-compute"))
 			g.Expect(computeWS.Status.Phase).To(Equal(phaseSuspended))
 			g.Expect(computeWS.Status.LocalQueue).To(Equal(naming.OndemandQueueName))
-			g.Expect(computeWS.Status.SharedVolume).To(Equal(naming.SharedVolumeName))
 			g.Expect(computeWS.Status.Queues).To(HaveLen(3))
 		}, timeout, interval).Should(Succeed())
 
@@ -166,9 +161,6 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(rq.Spec.Hard).NotTo(HaveKey(corev1.ResourceRequestsMemory))
 		podsQty := rq.Spec.Hard[corev1.ResourcePods]
 		Expect(podsQty.Value()).To(Equal(int64(0)))
-
-		pvc := &corev1.PersistentVolumeClaim{}
-		Expect(get(pvc, "custom-compute", naming.SharedVolumeName)()).To(Succeed())
 
 		odCQ := &unstructured.Unstructured{}
 		odCQ.SetGroupVersionKind(kf.ClusterQueueGVK)

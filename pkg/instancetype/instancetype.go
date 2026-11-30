@@ -96,6 +96,23 @@ func NodeGPUModel(n *corev1.Node) string {
 	)
 }
 
+// NodeCPUModel returns the first matching CPU model label key and raw value on n.
+func NodeCPUModel(n *corev1.Node) (labelKey, rawValue string) {
+	if n == nil {
+		return "", ""
+	}
+	for _, k := range []string{
+		naming.LabelCPUModel,
+		"node.kubernetes.io/cpu",
+		"scclabs.dev/cpu",
+	} {
+		if v := strings.TrimSpace(n.Labels[k]); v != "" {
+			return k, v
+		}
+	}
+	return "", ""
+}
+
 // NodeGPUMemoryGiB parses nvidia.com/gpu.memory (MiB) into whole GiB when present.
 func NodeGPUMemoryGiB(n *corev1.Node) int32 {
 	if n == nil {
@@ -311,20 +328,36 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 	}
 
 	cpuSlices := CPUSliceCounts(cpuCores)
+	var cpuLabelKey, cpuRawModel, cpuSlug string
+	if cfg.IncludeCPUModelInName {
+		cpuLabelKey, cpuRawModel = NodeCPUModel(n)
+		if cpuRawModel != "" {
+			cpuSlug = naming.SanitizeName(cpuRawModel)
+		}
+	}
 	out := make([]*v1.InstanceType, 0, len(cpuSlices))
 	for _, c := range cpuSlices {
 		sliceMem := max(memGiB*c/cpuCores, 1)
+		name := fmt.Sprintf("cpu-%dc%dg", c, sliceMem)
+		display := fmt.Sprintf("CPU %dC / %dGi", c, sliceMem)
+		var selector map[string]string
+		if cpuSlug != "" {
+			name = fmt.Sprintf("cpu-%s-%dc%dg", cpuSlug, c, sliceMem)
+			display = fmt.Sprintf("CPU %s %dC / %dGi", cpuRawModel, c, sliceMem)
+			selector = map[string]string{cpuLabelKey: cpuRawModel}
+		}
 		out = append(out, &v1.InstanceType{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: fmt.Sprintf("cpu-%dc%dg", c, sliceMem),
+				Name: name,
 				Annotations: map[string]string{
 					naming.AnnotationAutoManaged: valueTrue,
 				},
 			},
 			Spec: v1.InstanceTypeSpec{
-				DisplayName: fmt.Sprintf("CPU %dC / %dGi", c, sliceMem),
-				CPU:         c,
-				Memory:      fmt.Sprintf("%dGi", sliceMem),
+				DisplayName:  display,
+				CPU:          c,
+				Memory:       fmt.Sprintf("%dGi", sliceMem),
+				NodeSelector: selector,
 			},
 		})
 	}

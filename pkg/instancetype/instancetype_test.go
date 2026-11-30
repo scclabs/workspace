@@ -69,6 +69,71 @@ func TestSynthesizeInstanceTypesFromNodes(t *testing.T) {
 	}
 }
 
+func TestSynthesizeCPUInstanceTypesWithModelSwitch(t *testing.T) {
+	var cfg platform.InstanceTypes
+	cfg.Reserved.CPU = resource.MustParse("2")
+	cfg.Reserved.Memory = resource.MustParse("16Gi")
+	cfg.IncludeCPUModelInName = true
+
+	xeonNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cpu-xeon-01",
+			Labels: map[string]string{"node.kubernetes.io/cpu": "xeon-6530"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("18"),
+				corev1.ResourceMemory: resource.MustParse("80Gi"),
+			},
+		},
+	}
+	epycNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cpu-epyc-01",
+			Labels: map[string]string{naming.LabelCPUModel: "EPYC 9654"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("18"),
+				corev1.ResourceMemory: resource.MustParse("80Gi"),
+			},
+		},
+	}
+
+	got := SynthesizeInstanceTypesFromNodes([]*corev1.Node{xeonNode, epycNode}, cfg)
+	byName := map[string]*v1.InstanceType{}
+	for _, it := range got {
+		byName[it.Name] = it
+	}
+	xeon8, ok := byName["cpu-xeon-6530-8c32g"]
+	if !ok {
+		t.Fatalf("missing cpu-xeon-6530-8c32g; got %v", byName)
+	}
+	if xeon8.Spec.NodeSelector["node.kubernetes.io/cpu"] != "xeon-6530" {
+		t.Fatalf("unexpected xeon nodeSelector: %+v", xeon8.Spec.NodeSelector)
+	}
+	epyc8, ok := byName["cpu-epyc-9654-8c32g"]
+	if !ok {
+		t.Fatalf("missing cpu-epyc-9654-8c32g; got %v", byName)
+	}
+	if epyc8.Spec.NodeSelector[naming.LabelCPUModel] != "EPYC 9654" {
+		t.Fatalf("unexpected epyc nodeSelector: %+v", epyc8.Spec.NodeSelector)
+	}
+
+	// Switch off: falls back to generic cpu-<c>c<mem>g without CPU model nodeSelector.
+	cfg.IncludeCPUModelInName = false
+	generic := SynthesizeInstanceTypesFromNodes([]*corev1.Node{xeonNode}, cfg)
+	foundGeneric := false
+	for _, it := range generic {
+		if it.Name == "cpu-8c32g" && len(it.Spec.NodeSelector) == 0 {
+			foundGeneric = true
+		}
+	}
+	if !foundGeneric {
+		t.Fatalf("expected generic cpu-8c32g when IncludeCPUModelInName=false")
+	}
+}
+
 func TestValidateAndResourceList(t *testing.T) {
 	gpu4 := int32(4)
 	valid := &v1.InstanceType{
