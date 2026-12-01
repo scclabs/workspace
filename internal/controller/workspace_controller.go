@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/metrics"
@@ -80,12 +81,17 @@ type WorkspaceReconciler struct {
 	Config     *platform.Loader
 	// Kueue is false when the cluster serves no Kueue v1beta2 API or --enable-kueue=false.
 	Kueue bool
+	// Harbor optionally provisions workspace Harbor projects and dual-slot pull/push robot Secrets.
+	Harbor *harbor.Client
+	// Now overrides time.Now in tests.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;secrets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=pods;nodes;configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -143,7 +149,8 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	orig := ws.DeepCopy()
 	ws.Status.Namespace = ns
 	ws.Status.ObservedGeneration = ws.Generation
-	if err := r.reconcileWorkspace(ctx, ws, cfg, ns); err != nil {
+	requeueAfter, err := r.reconcileWorkspace(ctx, ws, cfg, ns)
+	if err != nil {
 		metrics.ObserveWorkspace(ws.Name, false, nil)
 		return r.handleReconcileError(ctx, ws, orig, err)
 	}
@@ -156,7 +163,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled Workspace", "namespace", ns)
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
+	return ctrl.Result{RequeueAfter: requeueAfter}, r.Status().Patch(ctx, ws, statusPatch(orig))
 }
 
 func (r *WorkspaceReconciler) handleReconcileError(
@@ -216,27 +223,32 @@ func apply(ctx context.Context, c client.Client, obj client.Object) error {
 
 func (r *WorkspaceReconciler) reconcileWorkspace(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
-) error {
+) (time.Duration, error) {
 	if err := r.ensureNamespace(ctx, ws, cfg, ns); err != nil {
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "CreateFailed", err.Error())
-		return err
+		return 0, err
 	}
 	setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, "Provisioned", "namespace "+ns+" is ready")
 
 	if err := r.reconcileQuota(ctx, ws, ns); err != nil {
 		setCondition(ws, v1.ConditionQuota, metav1.ConditionFalse, "ApplyFailed", err.Error())
-		return err
+		return 0, err
 	}
 
 	if err := r.reconcileNetwork(ctx, ws, cfg, ns); err != nil {
 		setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, "ApplyFailed", err.Error())
-		return err
+		return 0, err
+	}
+
+	requeueAfter, err := r.reconcileRegistry(ctx, ws, ns)
+	if err != nil {
+		return 0, err
 	}
 
 	qRes, err := r.reconcileQueues(ctx, ws, cfg, ns)
 	if err != nil {
 		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "QueueFailed", err.Error())
-		return err
+		return 0, err
 	}
 	if qRes.kueueApplied {
 		setCondition(ws, v1.ConditionQueues, metav1.ConditionTrue, "Applied", qRes.kueueMsg)
@@ -254,7 +266,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	}
 
 	metrics.ObserveWorkspace(ws.Name, true, qRes.guaranteedByFamily)
-	return nil
+	return requeueAfter, nil
 }
 
 func trashRetentionValue(ws *v1.Workspace, cfg *platform.Config) string {

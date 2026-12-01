@@ -206,3 +206,19 @@ platform:
   ## When non-empty, renders ConfigMap "workspace-platform" with data["config.yaml"].
   config: {}
 
+## Optional Harbor integration for workspace project and dual-slot robot credentials.
+##
+harbor:
+  ## Base URL of Harbor (empty disables Harbor integration).
+  url: ""
+  insecure: false
+  projectPrefix: "ws-"
+  publicProject: "public"
+  storageQuotaBytes: -1
+  robotTTL: "720h"
+  rotationGracePeriod: "10m"
+  ## Existing Secret containing Harbor admin or system robot credentials.
+  existingSecret: ""
+  usernameKey: "username"
+  passwordKey: "password"
+
