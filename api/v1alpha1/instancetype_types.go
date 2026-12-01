@@ -26,10 +26,10 @@ import (
 // InstanceTypeSpec defines the compute shape of one selectable hardware flavor.
 // It is a statically declared catalog entry: validation happens at admission
 // time through CEL, so no controller or status is required.
-// +kubebuilder:validation:XValidation:rule="quantity(self.cpu).isGreaterThan(quantity('0'))",message="spec.cpu must be greater than zero"
-// +kubebuilder:validation:XValidation:rule="quantity(self.memory).isGreaterThan(quantity('0'))",message="spec.memory must be greater than zero"
-// +kubebuilder:validation:XValidation:rule="self.gpu > 0 || size(self.gpuModel) == 0",message="spec.gpuModel requires spec.gpu to be greater than zero"
-// +kubebuilder:validation:XValidation:rule="self.gpu == 0 || size(self.gpuModel) != 0",message="spec.gpuModel is required when spec.gpu is greater than zero"
+// +kubebuilder:validation:XValidation:rule="quantity(string(self.cpu)).isGreaterThan(quantity('0'))",message="spec.cpu must be greater than zero"
+// +kubebuilder:validation:XValidation:rule="quantity(string(self.memory)).isGreaterThan(quantity('0'))",message="spec.memory must be greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.gpuModel) || size(self.gpuModel) == 0 || (has(self.gpu) && self.gpu > 0)",message="spec.gpuModel requires spec.gpu to be greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.gpu) || self.gpu == 0 || (has(self.gpuModel) && size(self.gpuModel) != 0)",message="spec.gpuModel is required when spec.gpu is greater than zero"
 type InstanceTypeSpec struct {
 	// displayName is the human-readable console label, e.g. "8×H800 (112C / 960Gi)".
 	// +optional

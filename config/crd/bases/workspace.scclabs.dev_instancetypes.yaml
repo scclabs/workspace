@@ -162,13 +162,15 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: spec.cpu must be greater than zero
-              rule: quantity(self.cpu).isGreaterThan(quantity('0'))
+              rule: quantity(string(self.cpu)).isGreaterThan(quantity('0'))
             - message: spec.memory must be greater than zero
-              rule: quantity(self.memory).isGreaterThan(quantity('0'))
+              rule: quantity(string(self.memory)).isGreaterThan(quantity('0'))
             - message: spec.gpuModel requires spec.gpu to be greater than zero
-              rule: self.gpu > 0 || size(self.gpuModel) == 0
+              rule: '!has(self.gpuModel) || size(self.gpuModel) == 0 || (has(self.gpu)
+                && self.gpu > 0)'
             - message: spec.gpuModel is required when spec.gpu is greater than zero
-              rule: self.gpu == 0 || size(self.gpuModel) != 0
+              rule: '!has(self.gpu) || self.gpu == 0 || (has(self.gpuModel) && size(self.gpuModel)
+                != 0)'
         required:
         - spec
         type: object
