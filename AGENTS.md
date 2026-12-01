@@ -1,6 +1,6 @@
 # workspace — 开发与 Agent 指南
 
-本仓库基于 Kubebuilder 构建，包含四个核心控制器（`Workspace`、`ResourcePool`、`CohortProjection`、`NodeHardwareProbe`；`InstanceType` 由 NodeHardwareProbe 按节点硬件自动生成，没有独立控制器）以及可选的 Pod/PVC 准入 Webhook（`--enable-webhook`）。
+本仓库基于 Kubebuilder 构建，包含四个核心控制器（`Workspace`、`ResourcePool`、`CohortProjection`、`NodeHardwareProbe`；`InstanceType` 由 NodeHardwareProbe 按节点硬件自动生成，没有独立控制器）以及可选的 Pod 准入 Webhook（`--enable-webhook`，仅做 InstanceType 默认注入）。
 
 ## 目录结构
 
@@ -10,13 +10,13 @@ api/v1alpha1/*_types.go        Workspace、ResourcePool、InstanceType CRD Schem
 api/v1alpha1/zz_generated.*    自动生成文件（严禁手动编辑）
 internal/controller/*          Workspace、ResourcePool、CohortProjection、NodeHardwareProbe 调谐器
 internal/controller/testdata/  envtest 加载的依赖 CRD（如 Kueue）
-internal/webhook/*             可选 InstanceType PodMutator 与 QuotaGuardValidator
+internal/webhook/*             可选 InstanceType PodMutator
 pkg/platform/                  平台 ConfigMap（workspace-platform）加载器
 pkg/naming/                    Workspace、命名空间、标签、污点与队列命名规则
 pkg/instancetype/              节点硬件识别、InstanceType 切片推导与规格校验
 pkg/resourcepool/              Cron 解析、Tidal 潮汐状态机、节点污点权属与槽位统计
 pkg/capacity/                  N+1 热备安全不变量、根 Cohort 投影与 Kueue 队列瀑布流推导
-pkg/kf/                        Kueue（v1beta2/v1beta1）与 Cilium unstructured 构造及探测
+pkg/kf/                        Kueue（仅 v1beta2）与 Cilium unstructured 构造及探测
 pkg/metrics/                   Prometheus 指标注册与观测
 config/crd/bases/*             生成的 CRD 清单（严禁手动编辑）
 config/rbac/role.yaml          生成的 RBAC 清单（严禁手动编辑）

@@ -26,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -38,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -76,7 +78,7 @@ type WorkspaceReconciler struct {
 	Scheme     *runtime.Scheme
 	RESTMapper meta.RESTMapper
 	Config     *platform.Loader
-	// Kueue is false when the cluster has no Kueue API or --enable-kueue=false.
+	// Kueue is false when the cluster serves no Kueue v1beta2 API or --enable-kueue=false.
 	Kueue bool
 }
 
@@ -89,6 +91,7 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch
+// +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 
 func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
 	if r.RESTMapper != nil {
@@ -98,16 +101,6 @@ func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
 		return r.Client.RESTMapper()
 	}
 	return nil
-}
-
-func (r *WorkspaceReconciler) resolveKueue() (kf.KueueVersions, bool) {
-	if !r.Kueue {
-		return kf.KueueVersions{}, false
-	}
-	if kv, ok := kf.ResolveKueueVersions(r.restMapper()); ok {
-		return kv, true
-	}
-	return kf.KueueVersions{}, false
 }
 
 func targetNamespace(ws *v1.Workspace, cfg *platform.Config) string {
@@ -302,9 +295,11 @@ func (r *WorkspaceReconciler) ensureNamespace(
 	})
 }
 
-// resourceQuota builds the non-compute namespace ResourceQuota (pods freeze/cap + storage limits).
-// Returns nil when no limits are active so unconfigured workspaces need no ResourceQuota object.
-func resourceQuota(ws *v1.Workspace, ns string) *corev1.ResourceQuota {
+// resourceQuota builds the non-compute namespace ResourceQuota (pods freeze/cap,
+// storage limits, and the spec.storagePools allowlist, which zeroes the PVC count
+// of every other StorageClass in storageClasses). Returns nil when no limits are
+// active so unconfigured workspaces need no ResourceQuota object.
+func resourceQuota(ws *v1.Workspace, ns string, storageClasses []string) *corev1.ResourceQuota {
 	hard := corev1.ResourceList{}
 	if ws.Spec.Suspend {
 		hard[corev1.ResourcePods] = *resource.NewQuantity(0, resource.DecimalSI)
@@ -323,6 +318,16 @@ func resourceQuota(ws *v1.Workspace, ns string) *corev1.ResourceQuota {
 			hard[corev1.ResourceName(prefix+"persistentvolumeclaims")] = *resource.NewQuantity(int64(*scq.Volumes), resource.DecimalSI)
 		}
 	}
+	if len(ws.Spec.StoragePools) > 0 {
+		for _, sc := range storageClasses {
+			if slices.Contains(ws.Spec.StoragePools, sc) {
+				continue
+			}
+			prefix := sc + ".storageclass.storage.k8s.io/"
+			delete(hard, corev1.ResourceName(prefix+"requests.storage"))
+			hard[corev1.ResourceName(prefix+"persistentvolumeclaims")] = *resource.NewQuantity(0, resource.DecimalSI)
+		}
+	}
 	if len(hard) == 0 {
 		return nil
 	}
@@ -334,7 +339,17 @@ func resourceQuota(ws *v1.Workspace, ns string) *corev1.ResourceQuota {
 }
 
 func (r *WorkspaceReconciler) reconcileQuota(ctx context.Context, ws *v1.Workspace, ns string) error {
-	rq := resourceQuota(ws, ns)
+	var storageClasses []string
+	if len(ws.Spec.StoragePools) > 0 {
+		var list storagev1.StorageClassList
+		if err := r.List(ctx, &list); err != nil {
+			return fmt.Errorf("list storageclasses: %w", err)
+		}
+		for i := range list.Items {
+			storageClasses = append(storageClasses, list.Items[i].Name)
+		}
+	}
+	rq := resourceQuota(ws, ns, storageClasses)
 	if rq == nil {
 		if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.ResourceQuota{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns},
@@ -740,11 +755,11 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
 		Watches(&corev1.ResourceQuota{}, byWorkspaceLabel, managed).
 		Watches(&networkingv1.NetworkPolicy{}, byWorkspaceLabel, managed)
-	if kv, ok := r.resolveKueue(); ok {
+	if r.Kueue {
 		lq := &unstructured.Unstructured{}
-		lq.SetGroupVersionKind(kv.LocalQueue)
+		lq.SetGroupVersionKind(kf.LocalQueueGVK)
 		cq := &unstructured.Unstructured{}
-		cq.SetGroupVersionKind(kv.ClusterQueue)
+		cq.SetGroupVersionKind(kf.ClusterQueueGVK)
 		b = b.Watches(lq, byWorkspaceLabel, managed).Watches(cq, byWorkspaceLabel, managed)
 	}
 	if kf.CiliumInstalled(r.restMapper()) {
@@ -755,12 +770,19 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return b.
 		Watches(&corev1.Pod{}, gpuPodForWorkspace).
 		Watches(&v1.ResourcePool{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&storagev1.StorageClass{}, allWorkspaces, builder.WithPredicates(storageClassAddedOrRemoved)).
 		Watches(&corev1.Node{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.Config.Namespace && o.GetName() == platform.ConfigMapName
 		}))).
 		Named("workspace").
 		Complete(r)
+}
+
+// storageClassAddedOrRemoved passes StorageClass create/delete events only; the
+// storagePools allowlist depends on which classes exist, not on their contents.
+var storageClassAddedOrRemoved = predicate.Funcs{
+	UpdateFunc: func(event.UpdateEvent) bool { return false },
 }
 
 func statusPatch(orig *v1.Workspace) client.Patch {

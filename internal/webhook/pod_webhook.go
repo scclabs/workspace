@@ -14,17 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package webhook provides optional admission webhooks for InstanceType defaulting
-// on Pods and Workspace suspension/pool/storage quota guards.
+// Package webhook provides the optional Pod admission webhook that applies
+// InstanceType defaults. Workspace policy (suspension, pool and StorageClass
+// allowlists) is enforced by ResourceQuota and Kueue, not by admission.
 package webhook
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/http"
-	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -189,63 +188,6 @@ func ensureShmMount(pod *corev1.Pod, size resource.Quantity) {
 	})
 }
 
-// QuotaGuardValidator enforces Workspace suspension, ResourcePool access, and StorageClass allowlists.
-type QuotaGuardValidator struct {
-	Client  client.Reader
-	Decoder admission.Decoder
-}
-
-// Handle validates Pod and PersistentVolumeClaim creation against Workspace constraints.
-func (v *QuotaGuardValidator) Handle(ctx context.Context, req admission.Request) admission.Response {
-	wsName, err := workspaceForNamespace(ctx, v.Client, req.Namespace)
-	if err != nil {
-		return admission.Errored(http.StatusInternalServerError, err)
-	}
-	if wsName == "" {
-		return admission.Allowed("namespace is not managed by a Workspace")
-	}
-
-	ws := &v1.Workspace{}
-	if err := v.Client.Get(ctx, types.NamespacedName{Name: wsName}, ws); err != nil {
-		return admission.Errored(http.StatusInternalServerError, err)
-	}
-
-	switch req.Kind.Kind {
-	case "Pod":
-		pod := &corev1.Pod{}
-		if err := v.Decoder.Decode(req, pod); err != nil {
-			return admission.Errored(http.StatusBadRequest, err)
-		}
-		if ws.Spec.Suspend {
-			return admission.Denied(fmt.Sprintf("workspace %q is suspended", ws.Name))
-		}
-		if pool := pod.Labels[naming.LabelPool]; pool != "" {
-			if len(ws.Spec.ResourcePools) > 0 && !slices.Contains(ws.Spec.ResourcePools, pool) {
-				return admission.Denied(fmt.Sprintf("workspace %q is not allowed to schedule on pool %q", ws.Name, pool))
-			}
-			rp := &v1.ResourcePool{}
-			if err := v.Client.Get(ctx, types.NamespacedName{Name: pool}, rp); err != nil {
-				return admission.Denied(fmt.Sprintf("resource pool %q not found: %v", pool, err))
-			}
-		}
-	case "PersistentVolumeClaim":
-		pvc := &corev1.PersistentVolumeClaim{}
-		if err := v.Decoder.Decode(req, pvc); err != nil {
-			return admission.Errored(http.StatusBadRequest, err)
-		}
-		if len(ws.Spec.StoragePools) > 0 {
-			sc := ""
-			if pvc.Spec.StorageClassName != nil {
-				sc = *pvc.Spec.StorageClassName
-			}
-			if sc == "" || !slices.Contains(ws.Spec.StoragePools, sc) {
-				return admission.Denied(fmt.Sprintf("storageClass %q is not allowed in workspace %q", sc, ws.Name))
-			}
-		}
-	}
-	return admission.Allowed("ok")
-}
-
 func workspaceForNamespace(ctx context.Context, c client.Reader, nsName string) (string, error) {
 	if nsName == "" {
 		return "", nil
@@ -254,8 +196,5 @@ func workspaceForNamespace(ctx context.Context, c client.Reader, nsName string) 
 	if err := c.Get(ctx, types.NamespacedName{Name: nsName}, ns); err != nil {
 		return "", client.IgnoreNotFound(err)
 	}
-	if len(ns.Labels) == 0 {
-		return "", nil
-	}
-	return maps.Clone(ns.Labels)[naming.LabelWorkspace], nil
+	return ns.Labels[naming.LabelWorkspace], nil
 }

@@ -127,28 +127,21 @@ func TestCiliumNetworkPolicyModes(t *testing.T) {
 	}
 }
 
-func TestResolveKueueVersionsFallbackToV1Beta1(t *testing.T) {
-	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: kf.KueueGroup, Version: "v1beta1"}})
+func TestKueueV1Beta2Only(t *testing.T) {
+	v1beta1 := meta.NewDefaultRESTMapper([]schema.GroupVersion{{Group: kf.KueueGroup, Version: "v1beta1"}})
+	v1beta2 := meta.NewDefaultRESTMapper([]schema.GroupVersion{kf.KueueGroupVersion})
 	for _, kind := range []string{"ResourceFlavor", "ClusterQueue", "LocalQueue", "Cohort"} {
-		mapper.Add(schema.GroupVersionKind{Group: kf.KueueGroup, Version: "v1beta1", Kind: kind}, meta.RESTScopeRoot)
+		v1beta1.Add(schema.GroupVersionKind{Group: kf.KueueGroup, Version: "v1beta1", Kind: kind}, meta.RESTScopeRoot)
+		v1beta2.Add(kf.KueueGroupVersion.WithKind(kind), meta.RESTScopeRoot)
 	}
-	kv, ok := kf.ResolveKueueVersions(mapper)
-	if !ok || kv.Version != "v1beta1" || !kv.HasCohort {
-		t.Fatalf("ResolveKueueVersions() = (%+v, %v), want v1beta1 with cohort", kv, ok)
+	if kf.KueueInstalled(v1beta1) {
+		t.Fatal("KueueInstalled() must be false when only v1beta1 is served")
 	}
-
-	cqV1 := kf.ClusterQueue(kv.ClusterQueue, kf.ClusterQueueOptions{
-		Workspace: "team-a",
-		Namespace: "team-a",
-		QueueName: "ondemand",
-		Cohort:    "root-gpu-pool",
-		Flavors:   []kf.FlavorQuota{{Name: "h800-ondemand", NominalGPU: 4}},
-	})
-	if c, _, _ := unstructured.NestedString(cqV1.Object, "spec", "cohort"); c != "root-gpu-pool" {
-		t.Fatalf("expected v1beta1 spec.cohort=root-gpu-pool, got %q", c)
+	if !kf.KueueInstalled(v1beta2) {
+		t.Fatal("KueueInstalled() must be true when v1beta2 is served")
 	}
 
-	cqV2 := kf.ClusterQueue(kf.ClusterQueueGVK, kf.ClusterQueueOptions{
+	cqV2 := kf.ClusterQueue(kf.ClusterQueueOptions{
 		Workspace: "team-a",
 		Namespace: "team-a",
 		QueueName: "spot",
@@ -170,7 +163,7 @@ func TestResolveKueueVersionsFallbackToV1Beta1(t *testing.T) {
 
 func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 	emptyWS := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "empty"}}
-	if rq := resourceQuota(emptyWS, "empty"); rq != nil {
+	if rq := resourceQuota(emptyWS, "empty", nil); rq != nil {
 		t.Fatalf("expected nil ResourceQuota when no caps or suspend configured, got %+v", rq)
 	}
 
@@ -190,7 +183,7 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 			},
 		},
 	}
-	rq := resourceQuota(ws, "team-b")
+	rq := resourceQuota(ws, "team-b", nil)
 	if rq == nil {
 		t.Fatal("expected ResourceQuota when suspend and storage limits are set")
 	}
@@ -211,8 +204,43 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 	}
 
 	ws.Spec.Suspend = false
-	rqLive := resourceQuota(ws, "team-b")
+	rqLive := resourceQuota(ws, "team-b", nil)
 	if pods := rqLive.Spec.Hard[corev1.ResourcePods]; pods.Value() != 25 {
 		t.Fatalf("active pods quota = %d, want 25", pods.Value())
+	}
+}
+
+func TestResourceQuotaStoragePoolsAllowlist(t *testing.T) {
+	size := resource.MustParse("100Gi")
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-c"},
+		Spec: v1.WorkspaceSpec{
+			StoragePools: []string{"shared-fs"},
+			Quota: v1.WorkspaceQuota{StorageClasses: []v1.StorageClassQuota{
+				{StorageClassName: "shared-fs", Storage: &size},
+				{StorageClassName: "local-nvme", Storage: &size},
+			}},
+		},
+	}
+	rq := resourceQuota(ws, "team-c", []string{"shared-fs", "local-nvme", "block-nvme"})
+	if rq == nil {
+		t.Fatal("expected ResourceQuota for storagePools allowlist")
+	}
+	pvcKey := func(sc string) corev1.ResourceName {
+		return corev1.ResourceName(sc + ".storageclass.storage.k8s.io/persistentvolumeclaims")
+	}
+	for _, denied := range []string{"local-nvme", "block-nvme"} {
+		if q, ok := rq.Spec.Hard[pvcKey(denied)]; !ok || q.Value() != 0 {
+			t.Fatalf("StorageClass %s must be capped at 0 PVCs, got %v (present=%v)", denied, q, ok)
+		}
+	}
+	if _, ok := rq.Spec.Hard["local-nvme.storageclass.storage.k8s.io/requests.storage"]; ok {
+		t.Fatal("a denied StorageClass must not keep its capacity cap")
+	}
+	if _, ok := rq.Spec.Hard[pvcKey("shared-fs")]; ok {
+		t.Fatal("allowed StorageClass must not be capped by the allowlist")
+	}
+	if q := rq.Spec.Hard["shared-fs.storageclass.storage.k8s.io/requests.storage"]; q.Cmp(size) != 0 {
+		t.Fatalf("allowed StorageClass capacity = %s, want 100Gi", q.String())
 	}
 }

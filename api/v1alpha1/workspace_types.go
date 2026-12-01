@@ -236,18 +236,6 @@ type QueueStatus struct {
 	// state is Open or Suspended as projected from Kueue stopPolicy.
 	// +optional
 	State string `json:"state,omitempty"`
-	// runningJobs counts currently admitted workloads on this queue.
-	// +optional
-	RunningJobs int32 `json:"runningJobs,omitempty"`
-	// pendingJobs counts waiting workloads on this queue.
-	// +optional
-	PendingJobs int32 `json:"pendingJobs,omitempty"`
-	// admittedGPU is the total GPU count reserved by admitted workloads.
-	// +optional
-	AdmittedGPU int32 `json:"admittedGPU,omitempty"`
-	// admittedByFlavor reports active GPU reservations per Kueue ResourceFlavor name.
-	// +optional
-	AdmittedByFlavor map[string]int32 `json:"admittedByFlavor,omitempty"`
 }
 
 // WorkspaceStatus defines the observed state of Workspace.

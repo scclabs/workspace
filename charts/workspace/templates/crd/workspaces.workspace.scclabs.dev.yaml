@@ -418,18 +418,6 @@ spec:
                   description: QueueStatus reports one Kueue LocalQueue available
                     inside the workspace namespace.
                   properties:
-                    admittedByFlavor:
-                      additionalProperties:
-                        format: int32
-                        type: integer
-                      description: admittedByFlavor reports active GPU reservations
-                        per Kueue ResourceFlavor name.
-                      type: object
-                    admittedGPU:
-                      description: admittedGPU is the total GPU count reserved by
-                        admitted workloads.
-                      format: int32
-                      type: integer
                     clusterQueue:
                       description: clusterQueue is the backing Kueue ClusterQueue
                         name.
@@ -438,18 +426,9 @@ spec:
                       description: name is the LocalQueue name inside the workspace
                         namespace.
                       type: string
-                    pendingJobs:
-                      description: pendingJobs counts waiting workloads on this queue.
-                      format: int32
-                      type: integer
                     queueClass:
                       description: queueClass distinguishes "OnDemand" from "Spot".
                       type: string
-                    runningJobs:
-                      description: runningJobs counts currently admitted workloads
-                        on this queue.
-                      format: int32
-                      type: integer
                     state:
                       description: state is Open or Suspended as projected from Kueue
                         stopPolicy.

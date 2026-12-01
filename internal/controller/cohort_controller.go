@@ -21,7 +21,6 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,9 +40,7 @@ import (
 // the single cluster root Cohort ("root-gpu-pool").
 type CohortProjectionReconciler struct {
 	client.Client
-	RESTMapper meta.RESTMapper
-	Config     *platform.Loader
-	Kueue      bool
+	Config *platform.Loader
 }
 
 // +kubebuilder:rbac:groups="",resources=nodes;configmaps,verbs=get;list;watch
@@ -52,9 +49,6 @@ type CohortProjectionReconciler struct {
 
 // SetupWithManager registers the cohort projection reconciler.
 func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.RESTMapper == nil {
-		r.RESTMapper = mgr.GetRESTMapper()
-	}
 	mapToRoot := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}}
 	})
@@ -77,19 +71,9 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // Reconcile recomputes cluster capacity and projects Kueue ResourceFlavors and
-// the root Cohort ("root-gpu-pool") when Kueue is installed and enabled.
+// the root Cohort ("root-gpu-pool"). It is only registered when Kueue v1beta2 is
+// installed and enabled.
 func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
-	if !r.Kueue {
-		return ctrl.Result{}, nil
-	}
-	mapper := r.RESTMapper
-	if mapper == nil && r.Client != nil {
-		mapper = r.Client.RESTMapper()
-	}
-	kv, ok := kf.ResolveKueueVersions(mapper)
-	if !ok {
-		return ctrl.Result{}, nil
-	}
 
 	var defaultHotSpare int32
 	if r.Config != nil {
@@ -124,7 +108,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		if proj.OwningPool != nil {
 			poolName = proj.OwningPool.Name
 		}
-		rf := kf.ResourceFlavorWithTaints(kv.ResourceFlavor, proj.Name, poolName, proj.NodeLabels, proj.Taints)
+		rf := kf.ResourceFlavorWithTaints(proj.Name, poolName, proj.NodeLabels, proj.Taints)
 		if err := apply(ctx, r.Client, rf); err != nil {
 			return ctrl.Result{}, fmt.Errorf("apply ResourceFlavor %s: %w", proj.Name, err)
 		}
@@ -134,11 +118,8 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		})
 	}
 
-	if kv.HasCohort {
-		cohortObj := kf.RootCohort(kv.Cohort, naming.RootCohort, cohortFlavors)
-		if err := apply(ctx, r.Client, cohortObj); err != nil {
-			return ctrl.Result{}, fmt.Errorf("apply Cohort %s: %w", naming.RootCohort, err)
-		}
+	if err := apply(ctx, r.Client, kf.RootCohort(naming.RootCohort, cohortFlavors)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("apply Cohort %s: %w", naming.RootCohort, err)
 	}
 	return ctrl.Result{}, nil
 }

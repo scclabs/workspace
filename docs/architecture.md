@@ -19,7 +19,7 @@
 
 ## 2. 控制器与数据流总览
 
-Manager（`cmd/main.go`）注册四个核心控制器与一组可选准入 Webhook（`--enable-webhook`）：
+Manager（`cmd/main.go`）注册四个核心控制器与一个可选 Pod 准入 Webhook（`--enable-webhook`）。CohortProjection 仅在集群提供 Kueue `v1beta2` 时注册：
 
 ```mermaid
 flowchart TD
@@ -49,11 +49,13 @@ flowchart TD
   - 扣除节点系统预留（默认 `2C / 16Gi`）后，自动生成初始 `InstanceType` 切片（不覆盖管理员手工修改）；纯 CPU 多型号集群可开启平台配置 `instanceTypes.includeCPUModelInName: true`，自动生成 `cpu-<cpuSlug>-<c>c<mem>g` 并绑定 `nodeSelector`。
 - **`InstanceType`**：纯静态目录，无控制器与 status；CPU/内存/GPU 等规格由 CRD 的 CEL 规则在准入时校验。
 - **`ResourcePoolReconciler`**：基于 `nodeSelector` 匹配物理节点；通过节点注解 `workspace.scclabs.dev/managed-pool-taints` 与 Finalizer 实现安全污点权属管理；驱动昼夜潮汐状态机；计算每个 Ready 且未 Cordon 节点的离散剩余槽位（`status.nodeSlots`）及可抢占 Spot 卡数（`status.reclaimableSpotGPU`）。
-- **`CohortProjectionReconciler`**：聚合全集群节点、`ResourcePool` 与 `Workspace.spec.compute.guarantees`，执行 N+1 热备容量核算，单点维护 Kueue `ResourceFlavor` 与唯一根 `Cohort`（`root-gpu-pool`），同时兼容 Kueue `v1beta2` 与 `v1beta1`。
-- **`WorkspaceReconciler`**：维护 1:1（或带 `namespacePrefix` 前缀）的租户命名空间、按需非算力 `ResourceQuota`、网络隔离策略，以及租户下的 Kueue `ClusterQueue` / `LocalQueue` 树。
+- **`CohortProjectionReconciler`**：聚合全集群节点、`ResourcePool` 与 `Workspace.spec.compute.guarantees`，执行 N+1 热备容量核算，单点维护 Kueue `ResourceFlavor` 与唯一根 `Cohort`（`root-gpu-pool`），仅支持 Kueue `v1beta2`。
+- **`WorkspaceReconciler`**：维护 1:1（或带 `namespacePrefix` 前缀）的租户命名空间、按需非算力 `ResourceQuota`、网络隔离策略，以及租户下的 Kueue `ClusterQueue` / `LocalQueue` 树。租户策略全部由控制面对象强制执行，不依赖 Webhook：
+  - `spec.suspend`：ResourceQuota `pods=0`，ClusterQueue `stopPolicy: Hold`；
+  - `spec.resourcePools`：ClusterQueue 只包含所列池提供的（硬件族, 供给方式）Flavor，Kueue 不会把负载放到其他池（保底所在的硬件族始终保留）；
+  - `spec.storagePools`：ResourceQuota 把集群中其他 StorageClass 的 `persistentvolumeclaims` 置 0。
 - **可选准入 Webhook（`--enable-webhook`）**：
-  - `PodMutator`（`/mutate--v1-pod`）：自动补齐默认 `kueue.x-k8s.io/queue-name`（默认 `ondemand`），并根据 `workspace.scclabs.dev/instance-type` 注入容器资源请求/限制、`nodeSelector`、`tolerations` 与基于内存的 `/dev/shm` 空目录挂载；
-  - `QuotaGuardValidator`（`/validate--v1-pod`、`/validate--v1-persistentvolumeclaim`）：拦截已挂起（`spec.suspend: true`）Workspace 的新 Pod，并校验 Pod 指定的物理池（`spec.resourcePools`）与 PVC 指定的存储类（`spec.storagePools`）。
+  - `PodMutator`（`/mutate--v1-pod`）：自动补齐默认 `kueue.x-k8s.io/queue-name`（默认 `ondemand`），并根据 `workspace.scclabs.dev/instance-type` 注入容器资源请求/限制、`nodeSelector`、`tolerations` 与基于内存的 `/dev/shm` 空目录挂载。
 
 ---
 

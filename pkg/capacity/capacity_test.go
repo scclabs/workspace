@@ -1,6 +1,7 @@
 package capacity
 
 import (
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -9,6 +10,7 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
+	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -172,5 +174,67 @@ func TestBuildWorkspaceQueuesWaterfallAndThreshold(t *testing.T) {
 	}
 	if len(sp.AdmissionChecks) != 1 || sp.AdmissionChecks[0].Name != "kueue-provisioning" {
 		t.Fatalf("expected admissionCheck on spot queue, got %+v", sp.AdmissionChecks)
+	}
+}
+
+func TestBuildWorkspaceQueuesRestrictedToResourcePools(t *testing.T) {
+	nodes := []corev1.Node{makeReadyH800Node("h800-01")}
+	pools := []v1.ResourcePool{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true, Provisioning: v1.ResourcePoolProvisioningOnDemand},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-a100"},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "a100", Provisioning: v1.ResourcePoolProvisioningOnDemand},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "tidal-h800"},
+			Spec: v1.ResourcePoolSpec{
+				GPUModel: "h800", RDMA: true,
+				Provisioning: v1.ResourcePoolProvisioningTidal, Tidal: &v1.ResourcePoolTidalSpec{},
+			},
+			Status: v1.ResourcePoolStatus{AvailabilityState: v1.ResourcePoolAvailabilityStateOnline, SchedulableGPU: 8},
+		},
+	}
+	capRes := ComputeClusterCapacity(ClusterCapacityOptions{}, nodes, pools, nil)
+	flavorNames := func(fs []kf.FlavorQuota) []string {
+		out := make([]string, 0, len(fs))
+		for _, f := range fs {
+			out = append(out, f.Name)
+		}
+		return out
+	}
+
+	open := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "open"}}
+	qs := BuildWorkspaceQueues(open, &capRes, pools)
+	if got := flavorNames(qs[0].Flavors); !slices.Equal(got, []string{"a100-ondemand", "h800-rdma-ondemand"}) {
+		t.Fatalf("unrestricted ondemand flavors = %v", got)
+	}
+
+	// Only the h800 on-demand pool: no a100, and no tidal even though spot allows it.
+	limited := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "limited"},
+		Spec:       v1.WorkspaceSpec{ResourcePools: []string{"elastic-h800-rdma"}},
+	}
+	qs = BuildWorkspaceQueues(limited, &capRes, pools)
+	if got := flavorNames(qs[0].Flavors); !slices.Equal(got, []string{"h800-rdma-ondemand"}) {
+		t.Fatalf("restricted ondemand flavors = %v", got)
+	}
+	if got := flavorNames(qs[1].Flavors); !slices.Equal(got, []string{"h800-rdma-ondemand"}) {
+		t.Fatalf("restricted spot flavors = %v", got)
+	}
+
+	// Only the tidal pool: spot gets tidal, on-demand falls back to the CPU flavor.
+	tidalOnly := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "tidal-only"},
+		Spec:       v1.WorkspaceSpec{ResourcePools: []string{"tidal-h800"}},
+	}
+	qs = BuildWorkspaceQueues(tidalOnly, &capRes, pools)
+	if got := flavorNames(qs[0].Flavors); !slices.Equal(got, []string{"cpu-ondemand"}) {
+		t.Fatalf("tidal-only ondemand flavors = %v", got)
+	}
+	if got := flavorNames(qs[1].Flavors); !slices.Equal(got, []string{"h800-rdma-tidal"}) {
+		t.Fatalf("tidal-only spot flavors = %v", got)
 	}
 }
