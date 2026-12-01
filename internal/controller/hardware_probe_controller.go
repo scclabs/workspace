@@ -356,6 +356,21 @@ func ensureAutoElasticPoolForNode(
 	if err != nil {
 		return fmt.Errorf("get auto resourcepool %s: %w", poolName, err)
 	}
+	// The operator owns auto-managed pools: keep their hardware identity in
+	// line with the nodes they select, since flavors and spec.resourcePools
+	// access are derived from it.
+	if existing.Annotations[naming.AnnotationAutoManaged] != valueTrue ||
+		(existing.Spec.GPUModel == gpuModel && existing.Spec.RDMA == rdma) {
+		return nil
+	}
+	orig := existing.DeepCopy()
+	existing.Spec.GPUModel = gpuModel
+	existing.Spec.RDMA = rdma
+	if err := c.Patch(ctx, &existing, client.MergeFrom(orig)); err != nil {
+		return fmt.Errorf("correct auto resourcepool %s hardware: %w", poolName, err)
+	}
+	logf.FromContext(ctx).Info("Corrected auto-managed ResourcePool hardware",
+		"resourcepool", poolName, "gpuModel", gpuModel, "rdma", rdma)
 	return nil
 }
 
