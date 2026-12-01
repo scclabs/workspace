@@ -20,6 +20,8 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -44,6 +46,7 @@ import (
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/controller"
 	wswebhook "github.com/scclabs/workspace/internal/webhook"
+	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -75,6 +78,11 @@ func main() {
 	var enableKueue bool
 	var enableWebhook bool
 	var enableResourcePoolController bool
+	var harborURL, harborUsername, harborPassword string
+	var harborInsecure bool
+	var harborProjectPrefix, harborPublicProject string
+	var harborStorageQuotaBytes int64
+	var harborRobotTTL, harborRotationGrace time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
@@ -106,6 +114,24 @@ func main() {
 		"Maintain Kueue ClusterQueues, LocalQueues, Cohorts and ResourceFlavors when Kueue is installed.")
 	flag.BoolVar(&enableResourcePoolController, "enable-resourcepool-controller", true,
 		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
+	flag.StringVar(&harborURL, "harbor-url", os.Getenv("HARBOR_URL"),
+		"Base URL of Harbor for workspace project and robot credential provisioning (empty disables Harbor integration).")
+	flag.StringVar(&harborUsername, "harbor-username", os.Getenv("HARBOR_USERNAME"),
+		"Harbor admin or system robot username.")
+	flag.StringVar(&harborPassword, "harbor-password", os.Getenv("HARBOR_PASSWORD"),
+		"Harbor admin or system robot password/secret.")
+	flag.BoolVar(&harborInsecure, "harbor-insecure", false,
+		"Skip TLS verification when connecting to Harbor.")
+	flag.StringVar(&harborProjectPrefix, "harbor-project-prefix", harbor.DefaultProjectPrefix,
+		"Prefix for Harbor projects provisioned per workspace.")
+	flag.StringVar(&harborPublicProject, "harbor-public-project", harbor.DefaultPublicProject,
+		"Public Harbor project included in workspace pull robot permissions.")
+	flag.Int64Var(&harborStorageQuotaBytes, "harbor-storage-quota-bytes", -1,
+		"Default Harbor project storage quota in bytes (-1 for unlimited).")
+	flag.DurationVar(&harborRobotTTL, "harbor-robot-ttl", harbor.DefaultRobotTTL,
+		"Lifetime of Harbor robot accounts provisioned for workspaces.")
+	flag.DurationVar(&harborRotationGrace, "harbor-rotation-grace-period", harbor.DefaultRotationGracePeriod,
+		"Grace period before retiring the previous robot slot after Secret update.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -193,6 +219,28 @@ func main() {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
 	}
 
+	var harborClient *harbor.Client
+	if strings.TrimSpace(harborURL) != "" {
+		var hErr error
+		harborClient, hErr = harbor.NewClient(harbor.Config{
+			URL:                 harborURL,
+			Username:            harborUsername,
+			Password:            harborPassword,
+			Insecure:            harborInsecure,
+			ProjectPrefix:       harborProjectPrefix,
+			PublicProject:       harborPublicProject,
+			StorageQuotaBytes:   harborStorageQuotaBytes,
+			RobotTTL:            harborRobotTTL,
+			RotationGracePeriod: harborRotationGrace,
+		})
+		if hErr != nil {
+			setupLog.Error(hErr, "Failed to initialize Harbor client")
+			os.Exit(1)
+		}
+		setupLog.Info("Harbor integration enabled",
+			"harborURL", harborURL, "projectPrefix", harborProjectPrefix, "publicProject", harborPublicProject)
+	}
+
 	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{
 		"workspace": &controller.WorkspaceReconciler{
 			Client:     mgr.GetClient(),
@@ -201,6 +249,7 @@ func main() {
 			RESTMapper: mgr.GetRESTMapper(),
 			Config:     cfg,
 			Kueue:      kueue,
+			Harbor:     harborClient,
 		},
 	}
 	if enableResourcePoolController {

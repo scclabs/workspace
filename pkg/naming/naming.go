@@ -87,6 +87,13 @@ const (
 	AnnotationTrashRetention = "workspace.scclabs.dev/trash-retention"
 	// AnnotationQueue records the logical Workspace queue name on a ClusterQueue.
 	AnnotationQueue = "workspace.scclabs.dev/queue"
+	// Harbor robot dual-slot rotation metadata annotations on managed registry Secrets.
+	AnnotationRobotSlot         = "workspace.scclabs.dev/robot-slot"
+	AnnotationRobotName         = "workspace.scclabs.dev/robot-name"
+	AnnotationRobotID           = "workspace.scclabs.dev/robot-id"
+	AnnotationRobotExpiresAt    = "workspace.scclabs.dev/robot-expires-at"
+	AnnotationRobotPrevID       = "workspace.scclabs.dev/robot-prev-id"
+	AnnotationRobotPrevRetireAt = "workspace.scclabs.dev/robot-prev-retire-at"
 
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
@@ -102,10 +109,16 @@ const (
 	NetworkPolicyName       = "workspace-isolation"
 	CiliumNetworkPolicyName = "workspace-cilium-isolation"
 	ResourceQuotaName       = "workspace-quota"
+	BuildNamespaceSuffix    = "-build"
+	RegistryPullSecretName  = "workspace-registry-pull"
+	RegistryPushSecretName  = "workspace-registry"
 )
 
 // Namespace is the target namespace of a Workspace.
 func Namespace(prefix, workspace string) string { return prefix + workspace }
+
+// BuildNamespace is the isolated build namespace paired with a workspace namespace.
+func BuildNamespace(namespace string) string { return namespace + BuildNamespaceSuffix }
 
 // QueueClusterQueue is the ClusterQueue backing a named LocalQueue inside namespace.
 func QueueClusterQueue(namespace, queue string) string {

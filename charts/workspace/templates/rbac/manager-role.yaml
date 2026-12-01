@@ -24,6 +24,7 @@ rules:
   resources:
   - namespaces
   - resourcequotas
+  - secrets
   verbs:
   - create
   - delete
@@ -36,6 +37,7 @@ rules:
   - ""
   resources:
   - nodes
+  - serviceaccounts
   verbs:
   - get
   - list

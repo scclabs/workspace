@@ -90,6 +90,27 @@ spec:
         {{- if .Values.webhook.enabled }}
         - --enable-webhook
         {{- end }}
+        {{- if and .Values.harbor .Values.harbor.url }}
+        - --harbor-url={{ .Values.harbor.url }}
+        {{- if .Values.harbor.insecure }}
+        - --harbor-insecure=true
+        {{- end }}
+        {{- with .Values.harbor.projectPrefix }}
+        - --harbor-project-prefix={{ . }}
+        {{- end }}
+        {{- with .Values.harbor.publicProject }}
+        - --harbor-public-project={{ . }}
+        {{- end }}
+        {{- if ne (.Values.harbor.storageQuotaBytes | int64) -1 }}
+        - --harbor-storage-quota-bytes={{ .Values.harbor.storageQuotaBytes }}
+        {{- end }}
+        {{- with .Values.harbor.robotTTL }}
+        - --harbor-robot-ttl={{ . }}
+        {{- end }}
+        {{- with .Values.harbor.rotationGracePeriod }}
+        - --harbor-rotation-grace-period={{ . }}
+        {{- end }}
+        {{- end }}
         {{- range .Values.manager.args }}
         - {{ tpl . $ }}
         {{- end }}
@@ -99,6 +120,18 @@ spec:
         # The namespace the operator and its platform ConfigMap live in.
         - name: WORKSPACE_NAMESPACE
           value: {{ .Release.Namespace }}
+        {{- if and .Values.harbor .Values.harbor.existingSecret }}
+        - name: HARBOR_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.harbor.existingSecret }}
+              key: {{ .Values.harbor.usernameKey | default "username" }}
+        - name: HARBOR_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.harbor.existingSecret }}
+              key: {{ .Values.harbor.passwordKey | default "password" }}
+        {{- end }}
         image: "{{ .Values.manager.image.repository | default "controller" }}{{- if not (contains "@" (.Values.manager.image.repository | default "controller")) }}:{{ .Values.manager.image.tag | default .Chart.AppVersion }}{{- end }}"
         {{- with .Values.manager.image.pullPolicy }}
         imagePullPolicy: {{ . }}
