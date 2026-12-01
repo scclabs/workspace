@@ -23,6 +23,7 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -48,7 +49,7 @@ func testScheme(t *testing.T) *runtime.Scheme {
 
 func TestPodMutator(t *testing.T) {
 	s := testScheme(t)
-	gpu4 := int32(4)
+	shm32 := resource.MustParse("32Gi")
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
 	}
@@ -59,14 +60,19 @@ func TestPodMutator(t *testing.T) {
 	it := &v1.InstanceType{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h800-rdma-4x"},
 		Spec: v1.InstanceTypeSpec{
-			CPU:          32,
-			Memory:       "256Gi",
-			GPU:          &gpu4,
-			GPUType:      "NVIDIA-H800",
+			CPU:          resource.MustParse("32"),
+			Memory:       resource.MustParse("256Gi"),
+			GPU:          4,
+			GPUModel:     "NVIDIA-H800",
 			RDMA:         true,
-			SharedMemory: "32Gi",
+			SharedMemory: &shm32,
 			NodeSelector: map[string]string{naming.LabelGPUModel: "h800"},
-			Toleration:   &v1.InstanceTypeToleration{Key: naming.TaintDedicatedPool, Value: "team-a", Effect: "NoSchedule"},
+			Tolerations: []corev1.Toleration{{
+				Key:      naming.TaintDedicatedPool,
+				Operator: corev1.TolerationOpEqual,
+				Value:    "team-a",
+				Effect:   corev1.TaintEffectNoSchedule,
+			}},
 		},
 	}
 

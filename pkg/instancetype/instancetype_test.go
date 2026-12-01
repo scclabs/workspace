@@ -61,8 +61,14 @@ func TestSynthesizeInstanceTypesFromNodes(t *testing.T) {
 		}
 	}
 	it4 := byName["gpu-h800-rdma-4x"]
-	if it4.Spec.CPU != 56 || it4.Spec.Memory != "512Gi" || !it4.Spec.RDMA || it4.Spec.SharedMemory != "64Gi" || it4.Spec.GPUMemoryGiB != 80 {
+	if it4.Spec.CPU.Cmp(resource.MustParse("56")) != 0 ||
+		it4.Spec.Memory.Cmp(resource.MustParse("512Gi")) != 0 ||
+		!it4.Spec.RDMA ||
+		it4.Spec.SharedMemory == nil || it4.Spec.SharedMemory.Cmp(resource.MustParse("64Gi")) != 0 {
 		t.Fatalf("unexpected gpu-h800-rdma-4x spec: %+v", it4.Spec)
+	}
+	if it4.Spec.GPU != 4 || it4.Spec.GPUModel != "NVIDIA-H800-80GB" {
+		t.Fatalf("unexpected gpu/gpuModel: %d/%q", it4.Spec.GPU, it4.Spec.GPUModel)
 	}
 	if it4.Annotations[naming.AnnotationAutoManaged] != "true" {
 		t.Fatalf("expected auto-managed annotation on synthesized flavor")
@@ -135,16 +141,20 @@ func TestSynthesizeCPUInstanceTypesWithModelSwitch(t *testing.T) {
 }
 
 func TestValidateAndResourceList(t *testing.T) {
-	gpu4 := int32(4)
 	valid := &v1.InstanceType{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h100-4x"},
 		Spec: v1.InstanceTypeSpec{
-			CPU:        32,
-			Memory:     "256Gi",
-			GPU:        &gpu4,
-			GPUType:    "NVIDIA-H100",
-			RDMA:       true,
-			Toleration: &v1.InstanceTypeToleration{Key: naming.TaintDedicatedPool, Value: "team-a", Effect: "NoSchedule"},
+			CPU:      resource.MustParse("32"),
+			Memory:   resource.MustParse("256Gi"),
+			GPU:      4,
+			GPUModel: "NVIDIA-H100",
+			RDMA:     true,
+			Tolerations: []corev1.Toleration{{
+				Key:      naming.TaintDedicatedPool,
+				Operator: corev1.TolerationOpEqual,
+				Value:    "team-a",
+				Effect:   corev1.TaintEffectNoSchedule,
+			}},
 		},
 	}
 	if probs := Validate(valid); len(probs) != 0 {
@@ -157,17 +167,16 @@ func TestValidateAndResourceList(t *testing.T) {
 	if q := res[ResourceRDMA]; q.Value() != 1 {
 		t.Fatalf("rdma resource = %d, want 1", q.Value())
 	}
-	tol := Toleration(valid.Spec.Toleration)
-	if tol == nil || tol.Operator != corev1.TolerationOpEqual || tol.Value != "team-a" {
-		t.Fatalf("unexpected toleration: %+v", tol)
+	if len(valid.Spec.Tolerations) != 1 || valid.Spec.Tolerations[0].Value != "team-a" {
+		t.Fatalf("unexpected tolerations: %+v", valid.Spec.Tolerations)
 	}
 
 	invalid := &v1.InstanceType{
 		ObjectMeta: metav1.ObjectMeta{Name: "broken"},
 		Spec: v1.InstanceTypeSpec{
-			CPU:    0,
-			Memory: "not-a-qty",
-			GPU:    &gpu4,
+			CPU:    resource.MustParse("0"),
+			Memory: resource.MustParse("0"),
+			GPU:    4,
 		},
 	}
 	if probs := Validate(invalid); len(probs) < 3 {

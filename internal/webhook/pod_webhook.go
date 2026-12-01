@@ -131,14 +131,15 @@ func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
 		}
 	}
 
-	if tol := instancetype.Toleration(it.Spec.Toleration); tol != nil && !hasToleration(pod.Spec.Tolerations, tol.Key) {
-		pod.Spec.Tolerations = append(pod.Spec.Tolerations, *tol)
-	}
-
-	if it.Spec.SharedMemory != "" && len(pod.Spec.Containers) > 0 {
-		if shm, err := resource.ParseQuantity(it.Spec.SharedMemory); err == nil && !shm.IsZero() {
-			ensureShmMount(pod, shm)
+	for i := range it.Spec.Tolerations {
+		tol := it.Spec.Tolerations[i]
+		if !hasToleration(pod.Spec.Tolerations, tol.Key) {
+			pod.Spec.Tolerations = append(pod.Spec.Tolerations, tol)
+			continue
 		}
+	}
+	if it.Spec.SharedMemory != nil && !it.Spec.SharedMemory.IsZero() && len(pod.Spec.Containers) > 0 {
+		ensureShmMount(pod, it.Spec.SharedMemory.DeepCopy())
 	}
 }
 

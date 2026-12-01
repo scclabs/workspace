@@ -8,7 +8,7 @@ spec:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
   gpuModel: h800
-  rdmaEnabled: true
+  rdma: true
   provisioning: ondemand
   hotSpareNodes: 1
 ---
@@ -21,14 +21,12 @@ spec:
   nodeSelector:
     workload-tier: night-tidal
   gpuModel: h800
-  rdmaEnabled: true
+  rdma: true
   provisioning: tidal
-  availability:
-    kind: Tidal
+  tidal:
     desiredState: Auto
     timezone: Asia/Shanghai
     onlineCron: "0 21 * * *"
     drainStartCron: "30 7 * * *"
     offlineCron: "0 8 * * *"
     preDrainSeconds: 900
-    gracePeriodSeconds: 900

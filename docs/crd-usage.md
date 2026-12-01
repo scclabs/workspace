@@ -9,7 +9,7 @@
 
 ## 1. `InstanceType`（简称 `it`，集群级）
 
-`InstanceType` 定义平台对外暴露的硬件规格目录（CPU、内存、GPU、RDMA、`/dev/shm`、节点选择器与容忍度）。
+`InstanceType` 定义平台对外暴露的硬件规格目录（CPU、内存、GPU、RDMA、`/dev/shm`、节点选择器与容忍度）。它是纯静态目录：没有控制器、没有 status，规格校验由 CRD 的 CEL 规则在准入时完成。
 
 ### 自动生成与手动定制
 
@@ -26,33 +26,31 @@ metadata:
   name: h800-rdma-4gpu
 spec:
   displayName: "4×H800 RDMA (56C / 480Gi)"
-  cpu: 56                         # 必填，整数核心数（>= 1）
-  memory: 480Gi                   # 必填，Kubernetes Quantity 或字节数
+  cpu: "56"                       # 必填，Kubernetes Quantity，必须大于 0
+  memory: 480Gi                   # 必填，Kubernetes Quantity，必须大于 0
   gpu: 4                          # 可选，GPU 卡数（0 或省略表示纯 CPU）
-  gpuType: H800                   # 可选，GPU 卡数 > 0 时指定卡型号
-  gpuMemoryGiB: 80                # 可选，单卡显存（GiB）
+  gpuModel: h800                  # 可选；gpu > 0 时必填，gpu == 0 时禁止填写
   ephemeralStorage: 1Ti           # 可选，本地临时盘上限
-  systemDiskGiB: 100              # 可选，交互式开发容器系统盘建议大小（GiB）
   sharedMemory: 256Gi             # 可选，Webhook 自动挂载的 /dev/shm 内存盘大小
   rdma: true                      # 可选，为 true 时请求 rdma/hca: 1
   nodeSelector:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
-  toleration:
-    key: nvidia.com/gpu
+  tolerations:
+  - key: nvidia.com/gpu
     operator: Exists              # Equal | Exists
     effect: NoSchedule            # NoSchedule | PreferNoSchedule | NoExecute
 ```
 
-### 状态查看
+### 查看目录
 
 ```bash
 kubectl get it
-# NAME               DISPLAY                                        CPU   MEMORY   GPU   GPUTYPE                   PHASE
-# gpu-5090-rdma-1x   1×NVIDIA-GeForce-RTX-5090 RDMA (15C / 123Gi)   15    123Gi    1     NVIDIA-GeForce-RTX-5090   Ready
+# NAME               DISPLAY                                        CPU   MEMORY   GPU   GPUMODEL
+# gpu-5090-rdma-1x   1×NVIDIA-GeForce-RTX-5090 RDMA (15C / 123Gi)   15    123Gi    1     NVIDIA-GeForce-RTX-5090
 ```
 
-`status.phase` 为 `Ready` 表示规格合法；若内存/临时盘/`sharedMemory` 格式非法，或 `gpu == 0` 却填写了 `gpuType`，状态会标记为 `Invalid` 并在 `Valid` Condition 中给出原因。
+`cpu`/`memory`/`ephemeralStorage`/`sharedMemory` 必须为大于 0 的 Quantity；`gpuModel` 与 `gpu` 必须成对出现。违反上述 CEL 规则的对象会在准入阶段被直接拒绝。
 
 ---
 
@@ -76,13 +74,9 @@ spec:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
   gpuModel: h800
-  rdmaEnabled: true
-  provisioning: ondemand          # ondemand | tidal | iaas-spot | shared-devbox
-  hotSpareNodes: 1                # 预留 1 台整机热备，从可售弹性余量中扣除
-  instanceTypes:
-    - h800-rdma-1gpu
-    - h800-rdma-4gpu
-    - h800-rdma-8gpu
+  rdma: true
+  provisioning: ondemand          # ondemand (默认) | tidal | iaas-spot
+  hotSpareNodes: 1                # 预留 1 台整机热备，从可售弹性余量中扣除（仅 ondemand 允许）
 ```
 
 ### 场景 B：昼夜潮汐池（Tidal）
@@ -97,21 +91,19 @@ spec:
   nodeSelector:
     workload-tier: night-tidal
   gpuModel: h800
-  rdmaEnabled: true
+  rdma: true
   provisioning: tidal
   taints:
     - key: workspace.scclabs.dev/tidal
       value: "true"
       effect: NoSchedule
-  availability:
-    kind: Tidal                   # AlwaysOn (默认) | Tidal
+  tidal:                          # provisioning=tidal 时必填；其他层级禁止填写
     desiredState: Auto            # Auto（Cron 驱动）| Online | Drain | Offline（外部强控覆盖）
     timezone: Asia/Shanghai
     onlineCron: "0 21 * * *"      # 每晚 21:00 上线
     drainStartCron: "30 7 * * *"  # 次日 07:30 进入排空
     offlineCron: "0 8 * * *"      # 次日 08:00 交还下线
     preDrainSeconds: 900          # 前 15 分钟仅停收新任务、不驱逐在跑任务
-    gracePeriodSeconds: 900
 ```
 
 ### 场景 C：云上 IaaS Spot 扩容池
@@ -124,10 +116,11 @@ metadata:
 spec:
   displayName: Cloud Spot H800 Pool
   gpuModel: h800
-  rdmaEnabled: true
+  rdma: true
   provisioning: iaas-spot
-  iaasCapGPUs: 64                 # 向 Kueue 声明的最大云上弹性 Spot 卡数上限
-  admissionCheck: kueue-provisioning
+  iaasSpot:                       # provisioning=iaas-spot 时必填；其他层级禁止填写
+    capGPUs: 64                   # 向 Kueue 声明的最大云上弹性 Spot 卡数上限
+    admissionCheck: kueue-provisioning
 ```
 
 ### 状态观测
@@ -171,50 +164,50 @@ spec:
   storagePools:
     - shared-vast-cs
 
-  # 1) 按需保底与弹性借用配额（投影为 Kueue ClusterQueue "<ns>-ondemand"）
-  computeQuotas:
-    - gpuModel: 5090
-      rdma: true
-      guaranteedGPUs: 8           # 保底卡数（NominalQuota），随时可夺回
-      borrowLimitGPUs: 8          # 额外借用上限；省略(nil)=不限，0=禁止借用
-      # lendingLimitGPUs: 0       # 可选；省略(nil)=空闲保底全额出借，0=独占绝不出借
+  # 1) Kueue 队列配置（可用 skip: compute: {} 全部省略）
+  compute:
+    # 1.1) 按需保底与弹性借用配额（投影为 Kueue ClusterQueue "<ns>-ondemand"）
+    guarantees:
+      - gpuModel: 5090
+        rdma: true
+        guaranteedGPUs: 8         # 保底卡数（NominalQuota），随时可夺回
+        borrowLimitGPUs: 8        # 额外借用上限；省略(nil)=不限，0=禁止借用
+        # lendingLimitGPUs: 0     # 可选；省略(nil)=空闲保底全额出借，0=独占绝不出借
 
-  # 2) Spot 三层瀑布流队列（投影为 "<ns>-spot"）
-  spotQuota:
-    enabled: true                 # 默认 true
-    allowTidal: true              # 默认 true，允许使用 *-tidal 潮汐池
-    allowIaaSSpot: false          # 默认 false，开启后允许溢出至 *-iaas-spot 云池
-    borrowLimitByFlavor:
-      5090-rdma: 16               # 限制 Spot 队列同时借用的最大卡数（按硬件族 key）
+    # 1.2) Spot 三层瀑布流队列（投影为 "<ns>-spot"）
+    spot:
+      enabled: true               # 默认 true
+      allowTidal: true            # 默认 true，允许使用 *-tidal 潮汐池
+      allowIaaSSpot: false        # 默认 false，开启后允许溢出至 *-iaas-spot 云池
+      borrowLimitByFamily:
+        5090-rdma: 16             # 限制 Spot 队列同时借用的最大卡数（按硬件族 key）
 
-  # 3) 可选自定义子队列（除 ondemand / spot 外的额外隔离通道）
-  subQueues:
-    - name: eval
-      displayName: "模型评测队列"
-      queueClass: OnDemand        # OnDemand | Spot
-      borrowLimitByFlavor:
-        5090-rdma: 4
+    # 1.3) 可选自定义子队列（除 ondemand / spot 外的额外隔离通道）
+    subQueues:
+      - name: eval                # 不能为 ondemand 或 spot
+        queueClass: OnDemand      # OnDemand | Spot
+        borrowLimitByFamily:
+          5090-rdma: 4
 
-  # 4) 非算力命名空间配额（仅设置任意一项或 suspend=true 时才会创建 ResourceQuota）
+  # 2) 非算力命名空间配额（仅设置任意一项或 suspend=true 时才会创建 ResourceQuota）
   quota:
     maxPods: 128
-    maxStorageGiB: 4096
-    maxDedicatedGateways: 2       # 0=不限，-1=禁止创建独立网关
+    maxStorage: 4Ti
     storageClasses:
       - storageClassName: shared-vast-cs
         storage: 2Ti
         volumes: 10
 
-  # 5) 网络隔离策略（集群有 Cilium 时优先渲染 CiliumNetworkPolicy，否则自动回退 NetworkPolicy）
+  # 3) 网络隔离策略（集群有 Cilium 时优先渲染 CiliumNetworkPolicy，否则自动回退 NetworkPolicy）
   network:
     isolateCrossWorkspace: true   # 默认 true，阻断跨 Workspace 东西向访问
-    egressMode: Allowlist         # AllowAll (默认) | Allowlist | Blocklist | DenyAll
+    egressMode: Allowlist         # AllowAll (默认) | Allowlist | DenyAll
     egressAllowDomains:
       - "*.huggingface.co"
       - "pypi.org"
     egressAllowCIDRs:
       - "10.20.0.0/16"
-    egressDenyCIDRs: []
+    egressDenyCIDRs: []           # 即使 AllowAll 也可配置阻断网段
     gatewayAccessMode: Shared     # Shared (默认) | Dedicated
 
   trashRetention: 168h            # 传播到 Namespace 的回收站保留期注解

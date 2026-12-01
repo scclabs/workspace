@@ -311,8 +311,8 @@ func resourceQuota(ws *v1.Workspace, ns string) *corev1.ResourceQuota {
 	} else if ws.Spec.Quota.MaxPods > 0 {
 		hard[corev1.ResourcePods] = *resource.NewQuantity(int64(ws.Spec.Quota.MaxPods), resource.DecimalSI)
 	}
-	if ws.Spec.Quota.MaxStorageGiB > 0 {
-		hard[corev1.ResourceRequestsStorage] = *resource.NewQuantity(int64(ws.Spec.Quota.MaxStorageGiB)<<30, resource.BinarySI)
+	if ws.Spec.Quota.MaxStorage != nil && ws.Spec.Quota.MaxStorage.Sign() > 0 {
+		hard[corev1.ResourceRequestsStorage] = ws.Spec.Quota.MaxStorage.DeepCopy()
 	}
 	for _, scq := range ws.Spec.Quota.StorageClasses {
 		prefix := scq.StorageClassName + ".storageclass.storage.k8s.io/"
@@ -482,7 +482,7 @@ func networkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *networkin
 				egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: cidr}})
 			}
 		}
-	case v1.EgressModeBlocklist, v1.EgressModeAllowAll:
+	case v1.EgressModeAllowAll:
 		if len(ws.Spec.Network.EgressDenyCIDRs) > 0 {
 			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
 				IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: slices.Clone(ws.Spec.Network.EgressDenyCIDRs)},
@@ -618,7 +618,7 @@ func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *uns
 			}
 			egress = append(egress, map[string]any{"toFQDNs": fqdns})
 		}
-	case v1.EgressModeBlocklist, v1.EgressModeAllowAll:
+	case v1.EgressModeAllowAll:
 		egress = append(egress, map[string]any{keyToEntities: []any{"all"}})
 	}
 

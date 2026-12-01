@@ -167,7 +167,7 @@ func NodeWarmingReady(n *corev1.Node, pool *v1.ResourcePool) bool {
 	if !NodeReady(n) || n.Spec.Unschedulable {
 		return false
 	}
-	if pool != nil && pool.Spec.RDMAEnabled && !NodeHasRDMA(n) {
+	if pool != nil && pool.Spec.RDMA && !NodeHasRDMA(n) {
 		return false
 	}
 	if (NodeGPUModel(n) != "" || n.Labels["gpu.nvidia.com/class"] != "") && NodeGPUCount(n) <= 0 {
@@ -283,7 +283,6 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 	if gpuCount > 0 {
 		gpuModel := NodeGPUModel(n)
 		slug := naming.GPUSlug(gpuModel)
-		gpuMemGiB := NodeGPUMemoryGiB(n)
 		rdma := NodeHasRDMA(n)
 		gpuSlices := GPUSliceCounts(gpuCount)
 		out := make([]*v1.InstanceType, 0, len(gpuSlices))
@@ -301,9 +300,10 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 				name = fmt.Sprintf("gpu-%s-rdma-%dx", slug, count)
 				display = fmt.Sprintf("%d×%s RDMA (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
 			}
-			var shm string
+			var shm *resource.Quantity
 			if cfg.SharedMemoryPerGPU != nil && !cfg.SharedMemoryPerGPU.IsZero() {
-				shm = resource.NewQuantity(cfg.SharedMemoryPerGPU.Value()*int64(count), resource.BinarySI).String()
+				q := resource.NewQuantity(cfg.SharedMemoryPerGPU.Value()*int64(count), resource.BinarySI)
+				shm = q
 			}
 			out = append(out, &v1.InstanceType{
 				ObjectMeta: metav1.ObjectMeta{
@@ -314,11 +314,10 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 				},
 				Spec: v1.InstanceTypeSpec{
 					DisplayName:  display,
-					CPU:          sliceCPU,
-					Memory:       fmt.Sprintf("%dGi", sliceMem),
-					GPU:          &g,
-					GPUType:      gpuModel,
-					GPUMemoryGiB: gpuMemGiB,
+					CPU:          *resource.NewQuantity(int64(sliceCPU), resource.DecimalSI),
+					Memory:       *resource.NewQuantity(int64(sliceMem)*gib, resource.BinarySI),
+					GPU:          g,
+					GPUModel:     gpuModel,
 					SharedMemory: shm,
 					RDMA:         rdma,
 				},
@@ -355,8 +354,8 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 			},
 			Spec: v1.InstanceTypeSpec{
 				DisplayName:  display,
-				CPU:          c,
-				Memory:       fmt.Sprintf("%dGi", sliceMem),
+				CPU:          *resource.NewQuantity(int64(c), resource.DecimalSI),
+				Memory:       *resource.NewQuantity(int64(sliceMem)*gib, resource.BinarySI),
 				NodeSelector: selector,
 			},
 		})
@@ -388,45 +387,39 @@ func SynthesizeInstanceTypesFromNodes(nodes []*corev1.Node, cfg platform.Instanc
 }
 
 // Validate returns human-readable validation errors for an InstanceType specification.
+// It mirrors the CEL admission rules so code paths that build flavors in memory
+// (harvest, tests) can check them before submitting.
 func Validate(it *v1.InstanceType) []string {
 	if it == nil {
 		return []string{"instanceType is nil"}
 	}
 	var out []string
-	if it.Spec.CPU <= 0 {
-		out = append(out, "spec.cpu must be at least 1")
+	if it.Spec.CPU.Sign() <= 0 {
+		out = append(out, "spec.cpu must be greater than zero")
 	}
-	if _, err := resource.ParseQuantity(it.Spec.Memory); err != nil || it.Spec.Memory == "" {
-		if it.Spec.Memory == "" {
-			out = append(out, "spec.memory is required")
-		} else {
-			out = append(out, "spec.memory: "+err.Error())
-		}
+	if it.Spec.Memory.Sign() <= 0 {
+		out = append(out, "spec.memory must be greater than zero")
 	}
-	if it.Spec.EphemeralStorage != "" {
-		if _, err := resource.ParseQuantity(it.Spec.EphemeralStorage); err != nil {
-			out = append(out, "spec.ephemeralStorage: "+err.Error())
-		}
+	if it.Spec.EphemeralStorage != nil && it.Spec.EphemeralStorage.Sign() <= 0 {
+		out = append(out, "spec.ephemeralStorage must be greater than zero")
 	}
-	if it.Spec.SharedMemory != "" {
-		if _, err := resource.ParseQuantity(it.Spec.SharedMemory); err != nil {
-			out = append(out, "spec.sharedMemory: "+err.Error())
-		}
+	if it.Spec.SharedMemory != nil && it.Spec.SharedMemory.Sign() <= 0 {
+		out = append(out, "spec.sharedMemory must be greater than zero")
 	}
-	if it.Spec.GPU != nil && *it.Spec.GPU > 0 && strings.TrimSpace(it.Spec.GPUType) == "" {
-		out = append(out, "spec.gpuType is required when spec.gpu is set")
+	if it.Spec.GPU > 0 && strings.TrimSpace(it.Spec.GPUModel) == "" {
+		out = append(out, "spec.gpuModel is required when spec.gpu is greater than zero")
 	}
-	if strings.TrimSpace(it.Spec.GPUType) != "" && (it.Spec.GPU == nil || *it.Spec.GPU == 0) {
-		out = append(out, "spec.gpu must be set when spec.gpuType is set")
+	if strings.TrimSpace(it.Spec.GPUModel) != "" && it.Spec.GPU == 0 {
+		out = append(out, "spec.gpuModel requires spec.gpu to be greater than zero")
 	}
 	return out
 }
 
-// GPUResourceName returns the extended resource key for a GPU type.
+// GPUResourceName returns the extended resource key for a GPU model.
 // Vendor plugins containing a slash are used verbatim; others default to nvidia.com/gpu.
-func GPUResourceName(gpuType string) corev1.ResourceName {
-	if strings.Contains(gpuType, "/") {
-		return corev1.ResourceName(gpuType)
+func GPUResourceName(gpuModel string) corev1.ResourceName {
+	if strings.Contains(gpuModel, "/") {
+		return corev1.ResourceName(gpuModel)
 	}
 	return ResourceGPU
 }
@@ -437,45 +430,20 @@ func ResourceList(spec *v1.InstanceTypeSpec) corev1.ResourceList {
 	if spec == nil {
 		return out
 	}
-	if spec.CPU > 0 {
-		out[corev1.ResourceCPU] = *resource.NewQuantity(int64(spec.CPU), resource.DecimalSI)
+	if spec.CPU.Sign() > 0 {
+		out[corev1.ResourceCPU] = spec.CPU.DeepCopy()
 	}
-	if spec.Memory != "" {
-		if mem, err := resource.ParseQuantity(spec.Memory); err == nil {
-			out[corev1.ResourceMemory] = mem
-		}
+	if spec.Memory.Sign() > 0 {
+		out[corev1.ResourceMemory] = spec.Memory.DeepCopy()
 	}
-	if spec.EphemeralStorage != "" {
-		if disk, err := resource.ParseQuantity(spec.EphemeralStorage); err == nil {
-			out[corev1.ResourceEphemeralStorage] = disk
-		}
+	if spec.EphemeralStorage != nil && spec.EphemeralStorage.Sign() > 0 {
+		out[corev1.ResourceEphemeralStorage] = spec.EphemeralStorage.DeepCopy()
 	}
-	if spec.GPU != nil && *spec.GPU > 0 {
-		out[GPUResourceName(spec.GPUType)] = *resource.NewQuantity(int64(*spec.GPU), resource.DecimalSI)
+	if spec.GPU > 0 {
+		out[GPUResourceName(spec.GPUModel)] = *resource.NewQuantity(int64(spec.GPU), resource.DecimalSI)
 	}
 	if spec.RDMA {
 		out[ResourceRDMA] = *resource.NewQuantity(1, resource.DecimalSI)
-	}
-	return out
-}
-
-// Toleration converts an InstanceTypeToleration into a corev1.Toleration.
-func Toleration(t *v1.InstanceTypeToleration) *corev1.Toleration {
-	if t == nil {
-		return nil
-	}
-	out := &corev1.Toleration{
-		Key:      t.Key,
-		Operator: corev1.TolerationOperator(t.Operator),
-		Value:    t.Value,
-		Effect:   corev1.TaintEffect(t.Effect),
-	}
-	if out.Operator == "" {
-		if out.Value != "" {
-			out.Operator = corev1.TolerationOpEqual
-		} else {
-			out.Operator = corev1.TolerationOpExists
-		}
 	}
 	return out
 }

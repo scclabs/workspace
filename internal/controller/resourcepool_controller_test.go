@@ -30,8 +30,7 @@ import (
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
-var _ = Describe("ResourcePool Controller", Ordered, func() {
-	// The auto-synthesized pool is derived from node hardware, so give this
+var _ = Describe("ResourcePool Controller", Ordered, func() { // The auto-synthesized pool is derived from node hardware, so give this
 	// container its own A100 nodes: products are unique to this container, which
 	// keeps the node and GPU counts stable whatever order the containers run in.
 	const (
@@ -209,9 +208,8 @@ var _ = Describe("ResourcePool Controller", Ordered, func() {
 				DisplayName:  "Night Tidal Pool",
 				NodeSelector: map[string]string{"tidal-pool": "night-5090"},
 				GPUModel:     "5090",
-				Provisioning: naming.ProvisioningTidal,
-				Availability: &v1.ResourcePoolAvailabilitySpec{
-					Kind:         v1.ResourcePoolAvailabilityTidal,
+				Provisioning: v1.ResourcePoolProvisioningTidal,
+				Tidal: &v1.ResourcePoolTidalSpec{
 					DesiredState: v1.ResourcePoolDesiredOnline,
 				},
 			},
@@ -228,7 +226,7 @@ var _ = Describe("ResourcePool Controller", Ordered, func() {
 		}, timeout, interval).Should(Succeed())
 
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
-		rp.Spec.Availability.DesiredState = v1.ResourcePoolDesiredDrain
+		rp.Spec.Tidal.DesiredState = v1.ResourcePoolDesiredDrain
 		Expect(k8sClient.Update(ctx, rp)).To(Succeed())
 
 		Eventually(func(g Gomega) {
@@ -242,7 +240,7 @@ var _ = Describe("ResourcePool Controller", Ordered, func() {
 		}, timeout, interval).Should(Succeed())
 
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
-		rp.Spec.Availability.DesiredState = v1.ResourcePoolDesiredOnline
+		rp.Spec.Tidal.DesiredState = v1.ResourcePoolDesiredOnline
 		Expect(k8sClient.Update(ctx, rp)).To(Succeed())
 
 		Eventually(func(g Gomega) {
@@ -253,3 +251,50 @@ var _ = Describe("ResourcePool Controller", Ordered, func() {
 		}, timeout, interval).Should(Succeed())
 	})
 })
+
+func createGPUNode(name, product string) {
+	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{
+		naming.LabelGPUProduct: product,
+		naming.LabelGPUMemory:  "32768",
+	}}}
+	Expect(k8sClient.Create(ctx, n)).To(Succeed())
+	// The hardware probe patches the node as soon as it appears, so write the
+	// status against a freshly read copy and retry on conflict.
+	Eventually(func() error {
+		cur := &corev1.Node{}
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(n), cur); err != nil {
+			return err
+		}
+		cur.Status = corev1.NodeStatus{
+			Capacity: corev1.ResourceList{
+				"cpu":                    resource.MustParse("128"),
+				"memory":                 resource.MustParse("1Ti"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+				"pods":                   resource.MustParse("110"),
+			},
+			Allocatable: corev1.ResourceList{
+				"cpu":                    resource.MustParse("128"),
+				"memory":                 resource.MustParse("1Ti"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+				"pods":                   resource.MustParse("110"),
+			},
+			Conditions: []corev1.NodeCondition{{
+				Type:               corev1.NodeReady,
+				Status:             corev1.ConditionTrue,
+				LastHeartbeatTime:  metav1.Now(),
+				LastTransitionTime: metav1.Now(),
+				Reason:             "KubeletReady",
+			}},
+		}
+		return k8sClient.Status().Update(ctx, cur)
+	}, timeout, interval).Should(Succeed())
+	// The API server taints new nodes not-ready; without a node lifecycle
+	// controller in envtest the taint stays, so drop it.
+	Eventually(func() error {
+		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(n), n); err != nil {
+			return err
+		}
+		n.Spec.Taints = nil
+		return k8sClient.Update(ctx, n)
+	}, timeout, interval).Should(Succeed())
+}

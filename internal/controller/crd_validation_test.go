@@ -1,0 +1,122 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+var instanceTypeGVK = schema.GroupVersionKind{
+	Group:   "workspace.scclabs.dev",
+	Version: "v1alpha1",
+	Kind:    "InstanceType",
+}
+
+func instanceTypeObject(name string, spec map[string]any) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "workspace.scclabs.dev/v1alpha1",
+		"kind":       "InstanceType",
+		"metadata":   map[string]any{"name": name},
+		"spec":       spec,
+	}}
+}
+
+var _ = Describe("InstanceType CRD validation", func() {
+	newName := func(name string) string { return "cel-" + name }
+
+	AfterEach(func() {
+		it := &unstructured.Unstructured{}
+		it.SetGroupVersionKind(instanceTypeGVK)
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: newName("integer-quantity")}, it)
+		if err == nil {
+			_ = k8sClient.Delete(ctx, it)
+		}
+	})
+
+	It("accepts integer-form cpu and memory quantities", func() {
+		it := instanceTypeObject(newName("integer-quantity"), map[string]any{
+			"cpu":    int64(15),
+			"memory": int64(123),
+		})
+		Expect(k8sClient.Create(ctx, it)).To(Succeed())
+	})
+
+	It("accepts string-form quantities larger than zero", func() {
+		it := instanceTypeObject(newName("string-quantity"), map[string]any{
+			"cpu":    "500m",
+			"memory": "1Gi",
+		})
+		Expect(k8sClient.Create(ctx, it)).To(Succeed())
+		DeferCleanup(func() {
+			_ = k8sClient.Delete(ctx, it)
+		})
+	})
+
+	It("rejects zero-valued cpu", func() {
+		it := instanceTypeObject(newName("zero-cpu"), map[string]any{
+			"cpu":    int64(0),
+			"memory": int64(123),
+		})
+		err := k8sClient.Create(ctx, it)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsInvalid(err)).To(BeTrue())
+	})
+
+	It("rejects gpu without gpuModel", func() {
+		it := instanceTypeObject(newName("gpu-no-model"), map[string]any{
+			"cpu":    int64(15),
+			"memory": int64(123),
+			"gpu":    int64(1),
+		})
+		err := k8sClient.Create(ctx, it)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("rejects gpuModel without gpu", func() {
+		it := instanceTypeObject(newName("model-no-gpu"), map[string]any{
+			"cpu":      int64(15),
+			"memory":   int64(123),
+			"gpuModel": "5090",
+		})
+		err := k8sClient.Create(ctx, it)
+		Expect(err).To(HaveOccurred())
+	})
+})
+
+var _ = Describe("ResourcePool CRD validation", func() {
+	It("rejects tidal block outside provisioning=tidal", func() {
+		rp := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "ResourcePool",
+			"metadata":   map[string]any{"name": "cel-union-mismatch"},
+			"spec": map[string]any{
+				"provisioning": "ondemand",
+				"tidal":        map[string]any{"onlineCron": "0 21 * * *"},
+			},
+		}}
+		err := k8sClient.Create(ctx, rp)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)).To(BeTrue())
+		_ = k8sClient.Delete(ctx, rp)
+	})
+})

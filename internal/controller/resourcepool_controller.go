@@ -50,6 +50,8 @@ import (
 )
 
 const (
+	phaseReady    = "Ready"
+	phaseInvalid  = "Invalid"
 	phasePending  = "Pending"
 	phaseDegraded = "Degraded"
 	phaseDraining = "Draining"
@@ -251,7 +253,11 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		activeDrainingCount = cnt
 	}
 
-	eval := resourcepool.EvaluateTidalAvailability(pool.Spec.Availability, r.now(), int32(len(matchedNodes)), activeDrainingCount)
+	var tidalSpec *v1.ResourcePoolTidalSpec
+	if isTidal {
+		tidalSpec = pool.Spec.Tidal
+	}
+	eval := resourcepool.EvaluateTidalAvailability(tidalSpec, r.now(), int32(len(matchedNodes)), activeDrainingCount)
 	if err := r.reconcileTidalNodeState(ctx, &pool, matchedNodes, isTidal, eval); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -289,10 +295,22 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.patchPoolStatus(ctx, &pool, base); err != nil {
 		return ctrl.Result{}, err
 	}
-	if !hasManagedTaints && controllerutil.ContainsFinalizer(&pool, naming.FinalizerResourcePool) {
+	return r.finishPoolReconcile(ctx, &pool, hasManagedTaints, isTidal, eval, hasWarmingNodes)
+}
+
+// finishPoolReconcile removes the resource-pool finalizer when the pool no longer
+// owns taints and schedules the next Tidal transition.
+func (r *ResourcePoolReconciler) finishPoolReconcile(
+	ctx context.Context,
+	pool *v1.ResourcePool,
+	hasManagedTaints, isTidal bool,
+	eval resourcepool.TidalEvaluation,
+	hasWarmingNodes bool,
+) (ctrl.Result, error) {
+	if !hasManagedTaints && controllerutil.ContainsFinalizer(pool, naming.FinalizerResourcePool) {
 		metaBase := pool.DeepCopy()
-		controllerutil.RemoveFinalizer(&pool, naming.FinalizerResourcePool)
-		if err := r.Patch(ctx, &pool, client.MergeFrom(metaBase)); err != nil {
+		controllerutil.RemoveFinalizer(pool, naming.FinalizerResourcePool)
+		if err := r.Patch(ctx, pool, client.MergeFrom(metaBase)); err != nil {
 			return ctrl.Result{}, fmt.Errorf("remove resourcepool finalizer: %w", err)
 		}
 	}
@@ -824,9 +842,9 @@ func clearInvalidPoolStatus(pool *v1.ResourcePool, reason, msg string) {
 	})
 }
 
-func setStatusCondition(conditions *[]metav1.Condition, cond metav1.Condition) bool {
+func setStatusCondition(conditions *[]metav1.Condition, cond metav1.Condition) {
 	if conditions == nil {
-		return false
+		return
 	}
-	return meta.SetStatusCondition(conditions, cond)
+	meta.SetStatusCondition(conditions, cond)
 }

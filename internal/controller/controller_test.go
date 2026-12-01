@@ -27,6 +27,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -57,10 +58,12 @@ var _ = Describe("workspace operator", Ordered, func() {
 			ObjectMeta: metav1.ObjectMeta{Name: workspaceName},
 			Spec: v1.WorkspaceSpec{
 				DisplayName: "Demo Workspace",
-				ComputeQuotas: []v1.WorkspaceComputeQuota{{
-					GPUModel:       "5090",
-					GuaranteedGPUs: 4,
-				}},
+				Compute: &v1.WorkspaceComputeSpec{
+					Guarantees: []v1.WorkspaceComputeQuota{{
+						GPUModel:       "5090",
+						GuaranteedGPUs: 4,
+					}},
+				},
 				Network: v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
 			},
 		}
@@ -114,25 +117,28 @@ var _ = Describe("workspace operator", Ordered, func() {
 	It("projects ComputeQuotas, SpotQuota waterfall, SubQueues, and Suspend freeze", func() {
 		borrow := int32(4)
 		allowTrue := true
+		maxStorage := resource.MustParse("500Gi")
 		computeWS := &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: "compute-ws"},
 			Spec: v1.WorkspaceSpec{
 				Namespace: "custom-compute",
 				Suspend:   true,
 				Quota: v1.WorkspaceQuota{
-					MaxPods:       12,
-					MaxStorageGiB: 500,
+					MaxPods:    12,
+					MaxStorage: &maxStorage,
 				},
-				ComputeQuotas: []v1.WorkspaceComputeQuota{{
-					GPUModel:        "5090",
-					GuaranteedGPUs:  2,
-					BorrowLimitGPUs: &borrow,
-				}},
-				SpotQuota: &v1.WorkspaceSpotQuota{
-					Enabled:    &allowTrue,
-					AllowTidal: &allowTrue,
+				Compute: &v1.WorkspaceComputeSpec{
+					Guarantees: []v1.WorkspaceComputeQuota{{
+						GPUModel:        "5090",
+						GuaranteedGPUs:  2,
+						BorrowLimitGPUs: &borrow,
+					}},
+					Spot: &v1.WorkspaceSpotQuota{
+						Enabled:    &allowTrue,
+						AllowTidal: &allowTrue,
+					},
+					SubQueues: []v1.WorkspaceSubQueue{{Name: "eval", QueueClass: "OnDemand"}},
 				},
-				SubQueues: []v1.WorkspaceSubQueue{{Name: "eval", QueueClass: "OnDemand"}},
 			},
 		}
 		Expect(k8sClient.Create(ctx, computeWS)).To(Succeed())

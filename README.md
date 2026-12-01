@@ -11,10 +11,10 @@
 ## 控制器与 Webhook
 
 - **WorkspaceReconciler**：调谐集群作用域的 `Workspace`（简称 `ws`），负责维护租户命名空间（含 `PodSecurity` 标签）、按需非算力 `ResourceQuota`（不限制 CPU/内存/GPU，不创建 `LimitRange`）、网络隔离（优先 `CiliumNetworkPolicy`，缺失时自动回退标准 `NetworkPolicy`）以及 Kueue 队列树（`ondemand`、`spot` 瀑布流与自定义 `subQueues`，兼容 `v1beta2` 与 `v1beta1`）。
-- **ResourcePoolReconciler**：将物理节点划分至不同供给层（`ondemand`、`tidal`、`iaas-spot`、`shared-devbox`，简称 `rp`），执行基于权属注解与 Finalizer 的安全污点同步、昼夜潮汐排空状态机（`Online -> PreDrain -> Draining -> Drained -> Offline`）、N+1 热备扣减（`status.hotSpareGPU`）、可抢占 Spot 卡数统计（`status.reclaimableSpotGPU`）与单节点离散槽位（`status.nodeSlots`）。
+- **ResourcePoolReconciler**：将物理节点划分至不同供给层（`ondemand`、`tidal`、`iaas-spot`，简称 `rp`），执行基于权属注解与 Finalizer 的安全污点同步、昼夜潮汐排空状态机（`Online -> PreDrain -> Draining -> Drained -> Offline`）、N+1 热备扣减（`status.hotSpareGPU`）、可抢占 Spot 卡数统计（`status.reclaimableSpotGPU`）与单节点离散槽位（`status.nodeSlots`）。
 - **CohortProjectionReconciler**：聚合全集群节点、`ResourcePool` 与 `Workspace` 保底配额，校验 N+1 热备安全不变量并单点投影 Kueue `ResourceFlavor` 与统一根 `Cohort`（`root-gpu-pool`）。
 - **NodeHardwareProbeReconciler**：探测工作节点硬件规格并打上标准化标签（`workspace.scclabs.dev/gpu-model`、`rdma`、`provisioning`），维护 5 级标准 `PriorityClass`（`kp-infer-high`、`kp-devbox`、`kp-train`、`kp-tidal-batch`、`kp-spot-opportunistic`），为未纳管节点合成 `elastic-*` 资源池，并按需创建初始切片 `InstanceType`（不覆盖管理员手工修改）。
-- **InstanceTypeReconciler**：校验 `InstanceType`（简称 `it`）规格合法性并发布 `Ready` / `Invalid` 状态。
+- **InstanceType**：`InstanceType`（简称 `it`）是纯静态目录，无控制器与 status，规格由 CRD 的 CEL 规则在准入时校验。
 - **可选准入 Webhook**（`--enable-webhook`）：依据 `workspace.scclabs.dev/instance-type` 自动填充 Pod 资源请求、节点选择器、容忍度、`/dev/shm` 与默认队列标签，并校验 `Workspace.spec.suspend`、`spec.resourcePools` 与 `spec.storagePools`。
 
 ## 开发与校验

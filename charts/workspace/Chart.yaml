@@ -6,8 +6,8 @@ sources:
   - https://github.com/scclabs/workspace
 type: application
 
-version: 0.7.0
-appVersion: "0.7.0"
+version: 0.8.1
+appVersion: "0.8.1"
 
 keywords:
   - kubernetes

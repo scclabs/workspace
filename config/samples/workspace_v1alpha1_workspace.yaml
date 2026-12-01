@@ -6,24 +6,24 @@ spec:
   displayName: Demo workspace
   storagePools:
   - ceph-fs
-  computeQuotas:
-  - gpuModel: h800
-    rdma: true
-    guaranteedGPUs: 8
-    borrowLimitGPUs: 8
-  spotQuota:
-    enabled: true
-    allowTidal: true
-    allowIaaSSpot: false
-    borrowLimitByFlavor:
-      h800-rdma: 16
-  subQueues:
-  - name: eval
-    displayName: Evaluation queue
-    queueClass: OnDemand
+  compute:
+    guarantees:
+    - gpuModel: h800
+      rdma: true
+      guaranteedGPUs: 8
+      borrowLimitGPUs: 8
+    spot:
+      enabled: true
+      allowTidal: true
+      allowIaaSSpot: false
+      borrowLimitByFamily:
+        h800-rdma: 16
+    subQueues:
+    - name: eval
+      queueClass: OnDemand
   quota:
     maxPods: 64
-    maxStorageGiB: 2048
+    maxStorage: 2Ti
     storageClasses:
     - storageClassName: ceph-fs
       storage: 1Ti

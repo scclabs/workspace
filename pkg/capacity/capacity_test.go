@@ -40,18 +40,20 @@ func TestComputeClusterCapacityHotSpareStates(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
 		Spec: v1.ResourcePoolSpec{
 			GPUModel:     "h800",
-			RDMAEnabled:  true,
-			Provisioning: naming.ProvisioningOnDemand,
+			RDMA:         true,
+			Provisioning: v1.ResourcePoolProvisioningOnDemand,
 		},
 	}}
 	ws := []v1.Workspace{{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
 		Spec: v1.WorkspaceSpec{
-			ComputeQuotas: []v1.WorkspaceComputeQuota{{
-				GPUModel:       "h800",
-				RDMA:           true,
-				GuaranteedGPUs: 12,
-			}},
+			Compute: &v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       "h800",
+					RDMA:           true,
+					GuaranteedGPUs: 12,
+				}},
+			},
 		},
 	}}
 
@@ -66,7 +68,7 @@ func TestComputeClusterCapacityHotSpareStates(t *testing.T) {
 	}
 
 	// Reserve 20 GPUs (> 16 usable, <= 24 schedulable) => Degraded, hot-spare consumed.
-	ws[0].Spec.ComputeQuotas[0].GuaranteedGPUs = 20
+	ws[0].Spec.Compute.Guarantees[0].GuaranteedGPUs = 20
 	resDeg := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, ws)
 	if !resDeg.InvariantHeld || resDeg.Phase != "Degraded" {
 		t.Fatalf("expected Degraded, got %+v", resDeg)
@@ -76,7 +78,7 @@ func TestComputeClusterCapacityHotSpareStates(t *testing.T) {
 	}
 
 	// Reserve 28 GPUs (> 24 schedulable) => Oversubscribed.
-	ws[0].Spec.ComputeQuotas[0].GuaranteedGPUs = 28
+	ws[0].Spec.Compute.Guarantees[0].GuaranteedGPUs = 28
 	resOver := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, ws)
 	if resOver.InvariantHeld || resOver.Phase != "Oversubscribed" {
 		t.Fatalf("expected Oversubscribed, got %+v", resOver)
@@ -88,15 +90,15 @@ func TestBuildWorkspaceQueuesWaterfallAndThreshold(t *testing.T) {
 	pools := []v1.ResourcePool{
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
-			Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMAEnabled: true, Provisioning: naming.ProvisioningOnDemand},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true, Provisioning: v1.ResourcePoolProvisioningOnDemand},
 		},
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "tidal-h800"},
 			Spec: v1.ResourcePoolSpec{
 				GPUModel:     "h800",
-				RDMAEnabled:  true,
-				Provisioning: naming.ProvisioningTidal,
-				Availability: &v1.ResourcePoolAvailabilitySpec{Kind: v1.ResourcePoolAvailabilityTidal},
+				RDMA:         true,
+				Provisioning: v1.ResourcePoolProvisioningTidal,
+				Tidal:        &v1.ResourcePoolTidalSpec{},
 			},
 			Status: v1.ResourcePoolStatus{
 				AvailabilityState: v1.ResourcePoolAvailabilityStateOnline,
@@ -107,11 +109,13 @@ func TestBuildWorkspaceQueuesWaterfallAndThreshold(t *testing.T) {
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "iaas-h800"},
 			Spec: v1.ResourcePoolSpec{
-				GPUModel:       "h800",
-				RDMAEnabled:    true,
-				Provisioning:   naming.ProvisioningIaaSSpot,
-				IaaSCapGPUs:    16,
-				AdmissionCheck: "kueue-provisioning",
+				GPUModel:     "h800",
+				RDMA:         true,
+				Provisioning: v1.ResourcePoolProvisioningIaaSSpot,
+				IaaSSpot: &v1.ResourcePoolIaaSSpotSpec{
+					CapGPUs:        16,
+					AdmissionCheck: "kueue-provisioning",
+				},
 			},
 		},
 	}
@@ -120,23 +124,25 @@ func TestBuildWorkspaceQueuesWaterfallAndThreshold(t *testing.T) {
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
 		Spec: v1.WorkspaceSpec{
-			ComputeQuotas: []v1.WorkspaceComputeQuota{{
-				GPUModel:        "h800",
-				RDMA:            true,
-				GuaranteedGPUs:  4,
-				BorrowLimitGPUs: &borrow,
-			}},
-			SpotQuota: &v1.WorkspaceSpotQuota{
-				Enabled:             &allowTrue,
-				AllowTidal:          &allowTrue,
-				AllowIaaSSpot:       &allowTrue,
-				BorrowLimitByFlavor: map[string]int32{"h800-rdma": 16},
+			Compute: &v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:        "h800",
+					RDMA:            true,
+					GuaranteedGPUs:  4,
+					BorrowLimitGPUs: &borrow,
+				}},
+				Spot: &v1.WorkspaceSpotQuota{
+					Enabled:             &allowTrue,
+					AllowTidal:          &allowTrue,
+					AllowIaaSSpot:       &allowTrue,
+					BorrowLimitByFamily: map[string]int32{"h800-rdma": 16},
+				},
+				SubQueues: []v1.WorkspaceSubQueue{{
+					Name:                "eval",
+					QueueClass:          "OnDemand",
+					BorrowLimitByFamily: map[string]int32{"h800-rdma": 2},
+				}},
 			},
-			SubQueues: []v1.WorkspaceSubQueue{{
-				Name:                "eval",
-				QueueClass:          "OnDemand",
-				BorrowLimitByFlavor: map[string]int32{"h800-rdma": 2},
-			}},
 		},
 	}
 

@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -113,7 +112,7 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		ensurePlatformPriorityClasses(ctx, r.Client),
 		ensureNormalizedNodeLabels(ctx, r.Client, &node),
 		ensureHardwareInstanceTypes(ctx, r.Client, []*corev1.Node{&node}, cfg.InstanceTypes),
-		ensureAutoElasticPoolForNode(ctx, r.Client, &node, cfg.InstanceTypes),
+		ensureAutoElasticPoolForNode(ctx, r.Client, &node),
 	)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -249,11 +248,6 @@ func resolveNodeProvisioning(node *corev1.Node, pools []v1.ResourcePool) string 
 			return rp != nil && resourcepool.EffectiveProvisioning(&rp.Spec) == naming.ProvisioningIaaSSpot
 		}):
 		return naming.ProvisioningIaaSSpot
-	case instancetype.NodeHasTaintKey(node, naming.TaintSharedDevBox) ||
-		nodeMatchesPoolKind(node, pools, func(rp *v1.ResourcePool) bool {
-			return rp != nil && resourcepool.EffectiveProvisioning(&rp.Spec) == naming.ProvisioningSharedDevBox
-		}):
-		return naming.ProvisioningSharedDevBox
 	case strings.TrimSpace(node.Labels[naming.LabelCapacityProvisioning]) != "":
 		return strings.TrimSpace(node.Labels[naming.LabelCapacityProvisioning])
 	case nodeMatchesPoolKind(node, pools, func(rp *v1.ResourcePool) bool {
@@ -289,7 +283,6 @@ func ensureAutoElasticPoolForNode(
 	ctx context.Context,
 	c client.Client,
 	node *corev1.Node,
-	cfg platform.InstanceTypes,
 ) error {
 	if node == nil {
 		return nil
@@ -321,12 +314,6 @@ func ensureAutoElasticPoolForNode(
 		}
 	}
 
-	sliceSpecs := instancetype.InstanceTypesForNode(node, cfg)
-	sliceNames := make([]string, 0, len(sliceSpecs))
-	for _, it := range sliceSpecs {
-		sliceNames = append(sliceNames, it.Name)
-	}
-
 	var existing v1.ResourcePool
 	err := c.Get(ctx, client.ObjectKey{Name: poolName}, &existing)
 	if apierrors.IsNotFound(err) {
@@ -338,12 +325,11 @@ func ensureAutoElasticPoolForNode(
 				},
 			},
 			Spec: v1.ResourcePoolSpec{
-				DisplayName:   displayName,
-				RDMAEnabled:   rdma,
-				GPUModel:      gpuModel,
-				Provisioning:  naming.ProvisioningOnDemand,
-				NodeSelector:  map[string]string{naming.LabelAutoPool: poolName},
-				InstanceTypes: sliceNames,
+				DisplayName:  displayName,
+				RDMA:         rdma,
+				GPUModel:     gpuModel,
+				Provisioning: v1.ResourcePoolProvisioningOnDemand,
+				NodeSelector: map[string]string{naming.LabelAutoPool: poolName},
 			},
 		}
 		if err := c.Create(ctx, rp); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -359,19 +345,6 @@ func ensureAutoElasticPoolForNode(
 		return nil
 	}
 
-	base := existing.DeepCopy()
-	changed := false
-	for _, name := range sliceNames {
-		if !slices.Contains(existing.Spec.InstanceTypes, name) {
-			existing.Spec.InstanceTypes = append(existing.Spec.InstanceTypes, name)
-			changed = true
-		}
-	}
-	if changed {
-		if err := c.Patch(ctx, &existing, client.MergeFrom(base)); err != nil {
-			return fmt.Errorf("patch auto resourcepool %s: %w", poolName, err)
-		}
-	}
 	return nil
 }
 

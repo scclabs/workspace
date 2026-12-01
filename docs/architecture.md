@@ -10,7 +10,7 @@
 
 | 层次 | 核心对象 | 职责边界 |
 | :--- | :--- | :--- |
-| **硬件规格目录** | `InstanceType`（`it`） | 定义可选算力切片（CPU、内存、GPU、显存、RDMA、`/dev/shm`、节点选择器与容忍度），仅负责规格合法性校验与 Pod 准入默认注入。 |
+| **硬件规格目录** | `InstanceType`（`it`） | 定义可选算力切片（CPU、内存、GPU、RDMA、`/dev/shm`、节点选择器与容忍度）；规格由 CEL 准入校验，并供 Webhook 做 Pod 默认注入。 |
 | **纯物理供给** | `ResourcePool`（`rp`） | 管理物理节点归属、污点权属同步、昼夜潮汐（Tidal）排空状态机、N+1 热备预留与单节点离散槽位（`nodeSlots`），不耦合任何租户配额。 |
 | **全局算力调度与借用** | **Kueue**（`Cohort` / `ResourceFlavor` / `ClusterQueue`） | 唯一负责 CPU / 内存 / GPU 配额、保底（Nominal）、跨租户借用（Borrowing）、保底夺回（Reclaim）与 Spot 瀑布流回退。 |
 | **租户边界与环境** | `Workspace`（`ws`） | 维护租户 Namespace、PodSecurity、网络隔离（Cilium / 标准 NetworkPolicy）、**按需非算力 `ResourceQuota`**，并将租户算力意图投影为 Kueue 队列树（Volume 由独立存储接口管理）。 |
@@ -19,7 +19,7 @@
 
 ## 2. 控制器与数据流总览
 
-Manager（`cmd/main.go`）注册五个核心控制器与一组可选准入 Webhook（`--enable-webhook`）：
+Manager（`cmd/main.go`）注册四个核心控制器与一组可选准入 Webhook（`--enable-webhook`）：
 
 ```mermaid
 flowchart TD
@@ -28,7 +28,6 @@ flowchart TD
     Probe -->|"未归属节点自动归组"| AutoRP["ResourcePool (elastic-*)"]
     Probe -->|"收敛 5 级优先级"| PC["PriorityClass (kp-*)"]
 
-    IT -->|"2. 规格合法性校验"| ITCtrl["InstanceTypeReconciler"]
     AutoRP & CustomRP["自定义 ResourcePool (ondemand / tidal / iaas-spot)"] -->|"3. 污点同步 / 潮汐排空 / 槽位统计"| RPCtrl["ResourcePoolReconciler"]
 
     RPCtrl & WS["Workspace (租户声明)"] -->|"4. N+1 热备扣除 & 全局容量汇总"| CohortCtrl["CohortProjectionReconciler"]
@@ -48,9 +47,9 @@ flowchart TD
   - 为非 Control-Plane 计算节点写入互斥的 Kueue Flavor 归一化标签（`workspace.scclabs.dev/gpu-model`、`rdma`、`provisioning`）；
   - 为未打显式池标签/污点的常规计算节点自动合成 `elastic-<family>` 按需物理池；
   - 扣除节点系统预留（默认 `2C / 16Gi`）后，自动生成初始 `InstanceType` 切片（不覆盖管理员手工修改）；纯 CPU 多型号集群可开启平台配置 `instanceTypes.includeCPUModelInName: true`，自动生成 `cpu-<cpuSlug>-<c>c<mem>g` 并绑定 `nodeSelector`。
-- **`InstanceTypeReconciler`**：校验 `InstanceType` 的 CPU、内存、GPU、显存、临时盘、`/dev/shm` 与容忍度配置，更新 `status.phase`（`Ready` / `Invalid`）与 `Valid` Condition。
+- **`InstanceType`**：纯静态目录，无控制器与 status；CPU/内存/GPU 等规格由 CRD 的 CEL 规则在准入时校验。
 - **`ResourcePoolReconciler`**：基于 `nodeSelector` 匹配物理节点；通过节点注解 `workspace.scclabs.dev/managed-pool-taints` 与 Finalizer 实现安全污点权属管理；驱动昼夜潮汐状态机；计算每个 Ready 且未 Cordon 节点的离散剩余槽位（`status.nodeSlots`）及可抢占 Spot 卡数（`status.reclaimableSpotGPU`）。
-- **`CohortProjectionReconciler`**：聚合全集群节点、`ResourcePool` 与 `Workspace.spec.computeQuotas`，执行 N+1 热备容量核算，单点维护 Kueue `ResourceFlavor` 与唯一根 `Cohort`（`root-gpu-pool`），同时兼容 Kueue `v1beta2` 与 `v1beta1`。
+- **`CohortProjectionReconciler`**：聚合全集群节点、`ResourcePool` 与 `Workspace.spec.compute.guarantees`，执行 N+1 热备容量核算，单点维护 Kueue `ResourceFlavor` 与唯一根 `Cohort`（`root-gpu-pool`），同时兼容 Kueue `v1beta2` 与 `v1beta1`。
 - **`WorkspaceReconciler`**：维护 1:1（或带 `namespacePrefix` 前缀）的租户命名空间、按需非算力 `ResourceQuota`、网络隔离策略，以及租户下的 Kueue `ClusterQueue` / `LocalQueue` 树。
 - **可选准入 Webhook（`--enable-webhook`）**：
   - `PodMutator`（`/mutate--v1-pod`）：自动补齐默认 `kueue.x-k8s.io/queue-name`（默认 `ondemand`），并根据 `workspace.scclabs.dev/instance-type` 注入容器资源请求/限制、`nodeSelector`、`tolerations` 与基于内存的 `/dev/shm` 空目录挂载；
@@ -67,7 +66,7 @@ flowchart TD
 - `workspace-quota` 仅在以下任一条件成立时按需创建（均不成立时自动清理）：
   1. `spec.suspend == true`：注入 `pods: "0"`，配合 Kueue ClusterQueue `stopPolicy: Hold` 冻结新负载而不销毁数据；
   2. `spec.quota.maxPods > 0`：注入 `pods` 上限；
-  3. `spec.quota.maxStorageGiB > 0`：注入 `requests.storage` 上限；
+  3. `spec.quota.maxStorage > 0`：注入 `requests.storage` 上限；
   4. `len(spec.quota.storageClasses) > 0`：按 StorageClass 注入 `<sc>.storageclass.storage.k8s.io/requests.storage` 与 `persistentvolumeclaims`。
 
 ### 3.2 N+1 热备安全不变量
