@@ -19,8 +19,7 @@ func TestCronAndTidalEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 	preDrain := int32(900)
-	spec := &v1.ResourcePoolAvailabilitySpec{
-		Kind:            v1.ResourcePoolAvailabilityTidal,
+	spec := &v1.ResourcePoolTidalSpec{
 		DesiredState:    v1.ResourcePoolDesiredAuto,
 		Timezone:        "Asia/Shanghai",
 		OnlineCron:      "0 21 * * *",
@@ -64,7 +63,8 @@ func TestEffectivePoolSpecAndReconcileNodeTaints(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "tidal-h800"},
 		Spec: v1.ResourcePoolSpec{
 			NodeSelector: map[string]string{"pool": "tidal-h800"},
-			Availability: &v1.ResourcePoolAvailabilitySpec{Kind: v1.ResourcePoolAvailabilityTidal},
+			Provisioning: v1.ResourcePoolProvisioningTidal,
+			Tidal:        &v1.ResourcePoolTidalSpec{},
 		},
 	}
 	eff := EffectivePoolSpec(rp)

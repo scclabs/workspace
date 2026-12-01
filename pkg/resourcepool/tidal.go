@@ -12,9 +12,9 @@ func IsTidalPool(pool *v1.ResourcePool) bool {
 	return pool != nil && IsTidalPoolSpec(&pool.Spec)
 }
 
-// IsTidalPoolSpec reports whether spec declares Tidal availability.
+// IsTidalPoolSpec reports whether spec is provisioned as a Tidal pool.
 func IsTidalPoolSpec(spec *v1.ResourcePoolSpec) bool {
-	return spec != nil && spec.Availability != nil && spec.Availability.Kind == v1.ResourcePoolAvailabilityTidal
+	return spec != nil && spec.Provisioning == v1.ResourcePoolProvisioningTidal
 }
 
 // PoolAvailabilityState returns the effective operational state of pool.
@@ -25,7 +25,11 @@ func PoolAvailabilityState(pool *v1.ResourcePool) v1.ResourcePoolAvailabilitySta
 	if pool.Status.AvailabilityState != "" {
 		return pool.Status.AvailabilityState
 	}
-	switch pool.Spec.Availability.DesiredState {
+	desired := v1.ResourcePoolDesiredAuto
+	if pool.Spec.Tidal != nil {
+		desired = pool.Spec.Tidal.DesiredState
+	}
+	switch desired {
 	case v1.ResourcePoolDesiredDrain:
 		return v1.ResourcePoolAvailabilityStateDraining
 	case v1.ResourcePoolDesiredOffline:
@@ -56,11 +60,11 @@ type TidalEvaluation struct {
 
 // EvaluateTidalAvailability computes the operational state of a Tidal pool at now.
 func EvaluateTidalAvailability(
-	spec *v1.ResourcePoolAvailabilitySpec,
+	spec *v1.ResourcePoolTidalSpec,
 	now time.Time,
 	totalNodes, activeWorkloads int32,
 ) TidalEvaluation {
-	if spec == nil || spec.Kind != v1.ResourcePoolAvailabilityTidal {
+	if spec == nil {
 		return TidalEvaluation{
 			State:      v1.ResourcePoolAvailabilityStateOnline,
 			WindowOpen: true,
@@ -82,7 +86,7 @@ func EvaluateTidalAvailability(
 }
 
 func resolveTidalDesiredState(
-	spec *v1.ResourcePoolAvailabilitySpec,
+	spec *v1.ResourcePoolTidalSpec,
 	nowLocal time.Time,
 ) (v1.ResourcePoolAvailabilityState, *time.Time) {
 	switch spec.DesiredState {

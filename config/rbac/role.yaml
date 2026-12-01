@@ -108,16 +108,6 @@ rules:
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - instancetypes/status
-  - resourcepools/status
-  - workspaces/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
   - resourcepools
   - workspaces
   verbs:
@@ -134,4 +124,13 @@ rules:
   - resourcepools/finalizers
   - workspaces/finalizers
   verbs:
+  - update
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - resourcepools/status
+  - workspaces/status
+  verbs:
+  - get
+  - patch
   - update

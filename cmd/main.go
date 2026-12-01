@@ -74,7 +74,6 @@ func main() {
 	var enableHTTP2 bool
 	var enableKueue bool
 	var enableWebhook bool
-	var enableInstanceTypeController bool
 	var enableResourcePoolController bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
@@ -105,8 +104,6 @@ func main() {
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers.")
 	flag.BoolVar(&enableKueue, "enable-kueue", true,
 		"Maintain Kueue ClusterQueues, LocalQueues, Cohorts and ResourceFlavors when Kueue is installed.")
-	flag.BoolVar(&enableInstanceTypeController, "enable-instancetype-controller", true,
-		"Run the InstanceType validation controller.")
 	flag.BoolVar(&enableResourcePoolController, "enable-resourcepool-controller", true,
 		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
 	opts := zap.Options{
@@ -221,11 +218,6 @@ func main() {
 		reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
 			Client: mgr.GetClient(),
 			Config: cfg,
-		}
-	}
-	if enableInstanceTypeController {
-		reconcilers["instancetype"] = &controller.InstanceTypeReconciler{
-			Client: mgr.GetClient(),
 		}
 	}
 	for name, r := range reconcilers {

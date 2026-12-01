@@ -93,9 +93,11 @@ func (r *WorkspaceReconciler) reconcileQueues(
 		defaultLQ:          naming.OndemandQueueName,
 		guaranteedByFamily: map[string]int32{},
 	}
-	for _, cq := range ws.Spec.ComputeQuotas {
-		fam := naming.HardwareFamilyKey(cq.GPUModel, cq.RDMA)
-		res.guaranteedByFamily[fam] += cq.GuaranteedGPUs
+	if ws.Spec.Compute != nil {
+		for _, cq := range ws.Spec.Compute.Guarantees {
+			fam := naming.HardwareFamilyKey(cq.GPUModel, cq.RDMA)
+			res.guaranteedByFamily[fam] += cq.GuaranteedGPUs
+		}
 	}
 
 	var (
@@ -289,12 +291,12 @@ func podHardwareFamily(ws *v1.Workspace, p *corev1.Pod, pools []v1.ResourcePool)
 	if poolName := strings.TrimSpace(p.Labels[naming.LabelPool]); poolName != "" {
 		for i := range pools {
 			if pools[i].Name == poolName && strings.TrimSpace(pools[i].Spec.GPUModel) != "" {
-				return naming.HardwareFamilyKey(pools[i].Spec.GPUModel, pools[i].Spec.RDMAEnabled)
+				return naming.HardwareFamilyKey(pools[i].Spec.GPUModel, pools[i].Spec.RDMA)
 			}
 		}
 	}
-	if ws != nil && len(ws.Spec.ComputeQuotas) == 1 {
-		q := ws.Spec.ComputeQuotas[0]
+	if ws != nil && ws.Spec.Compute != nil && len(ws.Spec.Compute.Guarantees) == 1 {
+		q := ws.Spec.Compute.Guarantees[0]
 		if !slices.Contains([]string{"", naming.GPUModelCPU}, strings.ToLower(strings.TrimSpace(q.GPUModel))) {
 			return naming.HardwareFamilyKey(q.GPUModel, q.RDMA)
 		}

@@ -36,15 +36,17 @@ type ResourcePoolTaint struct {
 	Effect string `json:"effect,omitempty"`
 }
 
-// ResourcePoolAvailabilityKind classifies the physical node lifecycle SLA of a ResourcePool.
-// +kubebuilder:validation:Enum=AlwaysOn;Tidal
-type ResourcePoolAvailabilityKind string
+// ResourcePoolProvisioning is the mutually exclusive physical provisioning tier of a pool.
+// +kubebuilder:validation:Enum=ondemand;tidal;iaas-spot
+type ResourcePoolProvisioning string
 
 const (
-	// ResourcePoolAvailabilityAlwaysOn marks a 24x7 resident physical pool.
-	ResourcePoolAvailabilityAlwaysOn ResourcePoolAvailabilityKind = "AlwaysOn"
-	// ResourcePoolAvailabilityTidal marks a pool whose nodes leave on a recurring schedule or external command.
-	ResourcePoolAvailabilityTidal ResourcePoolAvailabilityKind = "Tidal"
+	// ResourcePoolProvisioningOnDemand marks 24x7 resident physical capacity.
+	ResourcePoolProvisioningOnDemand ResourcePoolProvisioning = "ondemand"
+	// ResourcePoolProvisioningTidal marks capacity that follows a recurring online/drain window.
+	ResourcePoolProvisioningTidal ResourcePoolProvisioning = "tidal"
+	// ResourcePoolProvisioningIaaSSpot marks cloud provider spot capacity.
+	ResourcePoolProvisioningIaaSSpot ResourcePoolProvisioning = "iaas-spot"
 )
 
 // ResourcePoolDesiredState allows external cross-cluster orchestrators to override cron windows.
@@ -70,15 +72,9 @@ const (
 	ResourcePoolAvailabilityStateOffline  ResourcePoolAvailabilityState = "Offline"
 )
 
-// ResourcePoolAvailabilitySpec declares tidal schedules, pre-drain windows, and admission policy.
-type ResourcePoolAvailabilitySpec struct {
-	// kind selects AlwaysOn (default) or Tidal.
-	// +kubebuilder:validation:Enum=AlwaysOn;Tidal
-	// +kubebuilder:default=AlwaysOn
-	// +optional
-	Kind ResourcePoolAvailabilityKind `json:"kind,omitempty"`
+// ResourcePoolTidalSpec declares the day-night schedule of a Tidal pool.
+type ResourcePoolTidalSpec struct {
 	// desiredState selects Auto (cron-driven) or an explicit Online | Drain | Offline override.
-	// +kubebuilder:validation:Enum=Auto;Online;Drain;Offline
 	// +kubebuilder:default=Auto
 	// +optional
 	DesiredState ResourcePoolDesiredState `json:"desiredState,omitempty"`
@@ -99,55 +95,62 @@ type ResourcePoolAvailabilitySpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	PreDrainSeconds *int32 `json:"preDrainSeconds,omitempty"`
-	// gracePeriodSeconds sets the default SIGTERM checkpoint window injected into tidal workloads.
+}
+
+// ResourcePoolIaaSSpotSpec declares cloud spot capacity and its provisioning admission check.
+type ResourcePoolIaaSSpotSpec struct {
+	// capGPUs caps the cloud autoscaler spot GPU capacity advertised for this pool.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
-	GracePeriodSeconds *int32 `json:"gracePeriodSeconds,omitempty"`
-	// allowedWorkloads restricts workload kinds admitted on this pool.
+	CapGPUs int32 `json:"capGPUs,omitempty"`
+	// admissionCheck names a Kueue AdmissionCheck attached to queues consuming this pool's flavor.
 	// +optional
-	AllowedWorkloads []string `json:"allowedWorkloads,omitempty"`
+	AdmissionCheck string `json:"admissionCheck,omitempty"`
 }
 
 // ResourcePoolSpec declares physical node membership, provisioning tier, and hardware profile.
+// spec.provisioning is the single discriminated-union key: each provisioning tier owns its
+// dedicated sub-block and no other tier-specific field may be set.
+// +kubebuilder:validation:XValidation:rule="!has(self.hotSpareNodes) || self.provisioning == 'ondemand'",message="spec.hotSpareNodes is only allowed when provisioning is ondemand"
+// +kubebuilder:validation:XValidation:rule="!has(self.tidal) || self.provisioning == 'tidal'",message="spec.tidal is only allowed when provisioning is tidal"
+// +kubebuilder:validation:XValidation:rule="self.provisioning != 'tidal' || has(self.tidal)",message="spec.tidal is required when provisioning is tidal"
+// +kubebuilder:validation:XValidation:rule="self.provisioning != 'tidal' || size(self.nodeSelector) > 0",message="spec.nodeSelector is required when provisioning is tidal"
+// +kubebuilder:validation:XValidation:rule="!has(self.iaasSpot) || self.provisioning == 'iaas-spot'",message="spec.iaasSpot is only allowed when provisioning is iaas-spot"
+// +kubebuilder:validation:XValidation:rule="self.provisioning != 'iaas-spot' || has(self.iaasSpot)",message="spec.iaasSpot is required when provisioning is iaas-spot"
 type ResourcePoolSpec struct {
 	// displayName is shown in the UI.
 	// +optional
 	DisplayName string `json:"displayName,omitempty"`
+	// provisioning declares the physical provisioning tier of this pool.
+	// +kubebuilder:default=ondemand
+	// +optional
+	Provisioning ResourcePoolProvisioning `json:"provisioning,omitempty"`
+	// gpuModel records the normalized accelerator family slug (e.g. "h800", "5090", "cpu").
+	// +optional
+	GPUModel string `json:"gpuModel,omitempty"`
+	// rdma marks the pool as having high-speed RDMA fabric.
+	// +optional
+	RDMA bool `json:"rdma,omitempty"`
 	// nodeSelector selects the nodes belonging to this pool.
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 	// taints are enforced on member nodes and projected to Kueue ResourceFlavors.
 	// +optional
+	// +listType=map
+	// +listMapKey=key
+	// +listMapKey=effect
 	Taints []ResourcePoolTaint `json:"taints,omitempty"`
-	// instanceTypes lists the InstanceType names offered by this pool.
-	// +optional
-	InstanceTypes []string `json:"instanceTypes,omitempty"`
-	// rdmaEnabled marks the pool as having high-speed RDMA fabric.
-	// +optional
-	RDMAEnabled bool `json:"rdmaEnabled,omitempty"`
-	// availability declares node lifecycle and day-night tidal scheduling windows.
-	// +optional
-	Availability *ResourcePoolAvailabilitySpec `json:"availability,omitempty"`
-	// gpuModel records the normalized accelerator family slug (e.g. "h800", "5090", "cpu").
-	// +optional
-	GPUModel string `json:"gpuModel,omitempty"`
-	// provisioning declares the mutually exclusive physical provisioning tier
-	// ("ondemand" | "tidal" | "iaas-spot" | "shared-devbox").
-	// +kubebuilder:validation:Enum=ondemand;tidal;iaas-spot;shared-devbox
-	// +optional
-	Provisioning string `json:"provisioning,omitempty"`
 	// hotSpareNodes overrides the N+1 hot-spare node reserve deducted from sellable
-	// elastic capacity for this pool.
+	// elastic capacity for this ondemand pool.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	HotSpareNodes *int32 `json:"hotSpareNodes,omitempty"`
-	// admissionCheck names a Kueue AdmissionCheck attached to queues consuming this pool's flavor.
+	// tidal declares node lifecycle and day-night tidal scheduling windows.
 	// +optional
-	AdmissionCheck string `json:"admissionCheck,omitempty"`
-	// iaasCapGPUs caps cloud autoscaler spot capacity advertised when provisioning is "iaas-spot".
-	// +kubebuilder:validation:Minimum=0
+	Tidal *ResourcePoolTidalSpec `json:"tidal,omitempty"`
+	// iaasSpot declares cloud spot capacity and admission policy.
 	// +optional
-	IaaSCapGPUs int32 `json:"iaasCapGPUs,omitempty"`
+	IaaSSpot *ResourcePoolIaaSSpotSpec `json:"iaasSpot,omitempty"`
 }
 
 // ResourcePoolNodeSlot summarizes remaining schedulable and reclaimable capacity
@@ -216,6 +219,8 @@ type ResourcePoolStatus struct {
 	HotSpareGPU int32 `json:"hotSpareGPU,omitempty"`
 	// nodeSlots records per-node remaining and reclaimable capacity for discrete startable slot calculation.
 	// +optional
+	// +listType=map
+	// +listMapKey=node
 	NodeSlots []ResourcePoolNodeSlot `json:"nodeSlots,omitempty"`
 	// availabilityState reports Online | PreDrain | Draining | Drained | Offline.
 	// +optional

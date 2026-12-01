@@ -67,67 +67,6 @@ spec:
           spec:
             description: spec defines the desired state of ResourcePool.
             properties:
-              admissionCheck:
-                description: admissionCheck names a Kueue AdmissionCheck attached
-                  to queues consuming this pool's flavor.
-                type: string
-              availability:
-                description: availability declares node lifecycle and day-night tidal
-                  scheduling windows.
-                properties:
-                  allowedWorkloads:
-                    description: allowedWorkloads restricts workload kinds admitted
-                      on this pool.
-                    items:
-                      type: string
-                    type: array
-                  desiredState:
-                    default: Auto
-                    description: desiredState selects Auto (cron-driven) or an explicit
-                      Online | Drain | Offline override.
-                    enum:
-                    - Auto
-                    - Online
-                    - Drain
-                    - Offline
-                    type: string
-                  drainStartCron:
-                    description: drainStartCron starts the pre-drain / drain sequence
-                      (e.g. "30 7 * * *").
-                    type: string
-                  gracePeriodSeconds:
-                    description: gracePeriodSeconds sets the default SIGTERM checkpoint
-                      window injected into tidal workloads.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  kind:
-                    default: AlwaysOn
-                    description: kind selects AlwaysOn (default) or Tidal.
-                    enum:
-                    - AlwaysOn
-                    - Tidal
-                    type: string
-                  offlineCron:
-                    description: offlineCron marks the target node handoff deadline
-                      (e.g. "0 8 * * *").
-                    type: string
-                  onlineCron:
-                    description: onlineCron opens the tidal pool window (e.g. "0 21
-                      * * *").
-                    type: string
-                  preDrainSeconds:
-                    description: preDrainSeconds holds new workloads without evicting
-                      running ones after drainStartCron.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  timezone:
-                    default: Asia/Shanghai
-                    description: timezone is an IANA timezone name applied to Cron
-                      windows (defaults to Asia/Shanghai).
-                    type: string
-                type: object
               displayName:
                 description: displayName is shown in the UI.
                 type: string
@@ -138,40 +77,40 @@ spec:
               hotSpareNodes:
                 description: |-
                   hotSpareNodes overrides the N+1 hot-spare node reserve deducted from sellable
-                  elastic capacity for this pool.
+                  elastic capacity for this ondemand pool.
                 format: int32
                 minimum: 0
                 type: integer
-              iaasCapGPUs:
-                description: iaasCapGPUs caps cloud autoscaler spot capacity advertised
-                  when provisioning is "iaas-spot".
-                format: int32
-                minimum: 0
-                type: integer
-              instanceTypes:
-                description: instanceTypes lists the InstanceType names offered by
-                  this pool.
-                items:
-                  type: string
-                type: array
+              iaasSpot:
+                description: iaasSpot declares cloud spot capacity and admission policy.
+                properties:
+                  admissionCheck:
+                    description: admissionCheck names a Kueue AdmissionCheck attached
+                      to queues consuming this pool's flavor.
+                    type: string
+                  capGPUs:
+                    description: capGPUs caps the cloud autoscaler spot GPU capacity
+                      advertised for this pool.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
               nodeSelector:
                 additionalProperties:
                   type: string
                 description: nodeSelector selects the nodes belonging to this pool.
                 type: object
               provisioning:
-                description: |-
-                  provisioning declares the mutually exclusive physical provisioning tier
-                  ("ondemand" | "tidal" | "iaas-spot" | "shared-devbox").
+                default: ondemand
+                description: provisioning declares the physical provisioning tier
+                  of this pool.
                 enum:
                 - ondemand
                 - tidal
                 - iaas-spot
-                - shared-devbox
                 type: string
-              rdmaEnabled:
-                description: rdmaEnabled marks the pool as having high-speed RDMA
-                  fabric.
+              rdma:
+                description: rdma marks the pool as having high-speed RDMA fabric.
                 type: boolean
               taints:
                 description: taints are enforced on member nodes and projected to
@@ -199,7 +138,62 @@ spec:
                   - key
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - key
+                - effect
+                x-kubernetes-list-type: map
+              tidal:
+                description: tidal declares node lifecycle and day-night tidal scheduling
+                  windows.
+                properties:
+                  desiredState:
+                    default: Auto
+                    description: desiredState selects Auto (cron-driven) or an explicit
+                      Online | Drain | Offline override.
+                    enum:
+                    - Auto
+                    - Online
+                    - Drain
+                    - Offline
+                    type: string
+                  drainStartCron:
+                    description: drainStartCron starts the pre-drain / drain sequence
+                      (e.g. "30 7 * * *").
+                    type: string
+                  offlineCron:
+                    description: offlineCron marks the target node handoff deadline
+                      (e.g. "0 8 * * *").
+                    type: string
+                  onlineCron:
+                    description: onlineCron opens the tidal pool window (e.g. "0 21
+                      * * *").
+                    type: string
+                  preDrainSeconds:
+                    description: preDrainSeconds holds new workloads without evicting
+                      running ones after drainStartCron.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  timezone:
+                    default: Asia/Shanghai
+                    description: timezone is an IANA timezone name applied to Cron
+                      windows (defaults to Asia/Shanghai).
+                    type: string
+                type: object
             type: object
+            x-kubernetes-validations:
+            - message: spec.hotSpareNodes is only allowed when provisioning is ondemand
+              rule: '!has(self.hotSpareNodes) || self.provisioning == ''ondemand'''
+            - message: spec.tidal is only allowed when provisioning is tidal
+              rule: '!has(self.tidal) || self.provisioning == ''tidal'''
+            - message: spec.tidal is required when provisioning is tidal
+              rule: self.provisioning != 'tidal' || has(self.tidal)
+            - message: spec.nodeSelector is required when provisioning is tidal
+              rule: self.provisioning != 'tidal' || size(self.nodeSelector) > 0
+            - message: spec.iaasSpot is only allowed when provisioning is iaas-spot
+              rule: '!has(self.iaasSpot) || self.provisioning == ''iaas-spot'''
+            - message: spec.iaasSpot is required when provisioning is iaas-spot
+              rule: self.provisioning != 'iaas-spot' || has(self.iaasSpot)
           status:
             description: status defines the observed state of ResourcePool.
             properties:
@@ -355,6 +349,9 @@ spec:
                   - node
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - node
+                x-kubernetes-list-type: map
               observedGeneration:
                 description: observedGeneration is the last reconciled generation.
                 format: int64

@@ -17,7 +17,6 @@ const (
 	policyNever            = "Never"
 	policyLowerPriority    = "LowerPriority"
 	queueStateOpen         = "Open"
-	queueStateClosed       = "Closed"
 	queueStateSuspended    = "Suspended"
 	keyClusterQueue        = "clusterQueue"
 	keyCoveredResources    = "coveredResources"
@@ -346,9 +345,6 @@ func LocalQueue(
 func QueueStateWithStopPolicy(stopPolicy string, _, pending int32) string {
 	if stopPolicy == "Hold" || stopPolicy == "HoldAndDrain" {
 		return queueStateSuspended
-	}
-	if pending > 0 {
-		return queueStateClosed
 	}
 	return queueStateOpen
 }

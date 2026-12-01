@@ -21,12 +21,12 @@ const (
 )
 
 // EffectiveProvisioning resolves the canonical provisioning tier of spec
-// ("ondemand", "tidal", "iaas-spot", or "shared-devbox").
+// ("ondemand", "tidal", or "iaas-spot").
 func EffectiveProvisioning(spec *v1.ResourcePoolSpec) string {
 	if spec == nil {
 		return naming.ProvisioningOnDemand
 	}
-	if p := strings.TrimSpace(spec.Provisioning); p != "" {
+	if p := strings.TrimSpace(string(spec.Provisioning)); p != "" {
 		return p
 	}
 	if IsTidalPoolSpec(spec) {
@@ -50,8 +50,6 @@ func EffectivePoolSpec(pool *v1.ResourcePool) v1.ResourcePoolSpec {
 		out.Taints = appendPoolTaintIfMissing(out.Taints, naming.TaintTidalPool, pool.Name)
 	case naming.ProvisioningIaaSSpot:
 		out.Taints = appendPoolTaintIfMissing(out.Taints, naming.TaintIaaSSpotPool, valueTrue)
-	case naming.ProvisioningSharedDevBox:
-		out.Taints = appendPoolTaintIfMissing(out.Taints, naming.TaintSharedDevBox, valueTrue)
 	}
 	return out
 }

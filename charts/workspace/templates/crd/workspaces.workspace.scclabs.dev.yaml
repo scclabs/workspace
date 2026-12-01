@@ -64,46 +64,121 @@ spec:
           spec:
             description: spec defines the desired state of Workspace
             properties:
-              computeQuotas:
-                description: |-
-                  computeQuotas declares per-accelerator logical guaranteed GPUs, borrowing limits,
-                  and lending limits in the shared compute cohort.
-                items:
-                  description: |-
-                    WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
-                    accelerator family inside the shared compute cohort.
-                  properties:
-                    borrowLimitGPUs:
-                      description: borrowLimitGPUs caps additional GPUs borrowed from
-                        the shared cohort (nil = unlimited, 0 = forbid borrowing).
-                      format: int32
-                      minimum: 0
-                      type: integer
-                    gpuModel:
-                      description: gpuModel is the normalized accelerator family slug
-                        (e.g. "h800", "5090", "cpu").
-                      minLength: 1
-                      type: string
-                    guaranteedGPUs:
-                      description: guaranteedGPUs is the logical nominalQuota protected
-                        from eviction (0 = pure elastic).
-                      format: int32
-                      minimum: 0
-                      type: integer
-                    lendingLimitGPUs:
-                      description: lendingLimitGPUs caps how many idle guaranteed
-                        GPUs may be lent out (nil = full lending, 0 = exclusive).
-                      format: int32
-                      minimum: 0
-                      type: integer
-                    rdma:
-                      description: rdma distinguishes RDMA-capable fabric nodes from
-                        non-RDMA nodes.
-                      type: boolean
-                  required:
-                  - gpuModel
-                  type: object
-                type: array
+              compute:
+                description: 'compute groups Kueue queue configuration: guarantees,
+                  spot, and subQueues.'
+                properties:
+                  guarantees:
+                    description: |-
+                      guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
+                      and lending limits in the shared compute cohort. Entries are keyed by
+                      (gpuModel, rdma); keep them unique.
+                    items:
+                      description: |-
+                        WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
+                        accelerator family inside the shared compute cohort.
+                      properties:
+                        borrowLimitGPUs:
+                          description: borrowLimitGPUs caps additional GPUs borrowed
+                            from the shared cohort (nil = unlimited, 0 = forbid borrowing).
+                          format: int32
+                          minimum: 0
+                          type: integer
+                        gpuModel:
+                          description: gpuModel is the normalized accelerator family
+                            slug (e.g. "h800", "5090", "cpu").
+                          minLength: 1
+                          type: string
+                        guaranteedGPUs:
+                          description: guaranteedGPUs is the logical nominalQuota
+                            protected from eviction (0 = pure elastic).
+                          format: int32
+                          minimum: 0
+                          type: integer
+                        lendingLimitGPUs:
+                          description: lendingLimitGPUs caps how many idle guaranteed
+                            GPUs may be lent out (nil = full lending, 0 = exclusive).
+                          format: int32
+                          minimum: 0
+                          type: integer
+                        rdma:
+                          description: rdma distinguishes RDMA-capable fabric nodes
+                            from non-RDMA nodes.
+                          type: boolean
+                      required:
+                      - gpuModel
+                      type: object
+                    maxItems: 32
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  spot:
+                    description: spot configures opportunistic Spot queue caps and
+                      overflow tiers (ondemand/tidal/iaas-spot).
+                    properties:
+                      allowIaaSSpot:
+                        description: allowIaaSSpot includes *-iaas-spot cloud spot
+                          ResourceFlavors at the tail of the waterfall.
+                        type: boolean
+                      allowTidal:
+                        description: allowTidal includes *-tidal ResourceFlavors in
+                          the Spot waterfall (defaults to true).
+                        type: boolean
+                      borrowLimitByFamily:
+                        additionalProperties:
+                          format: int32
+                          type: integer
+                        description: 'borrowLimitByFamily caps simultaneous Spot GPUs
+                          per hardware family key (e.g. "h800-rdma": 32).'
+                        type: object
+                      enabled:
+                        description: enabled controls whether the workspace receives
+                          a managed "spot" queue (defaults to true).
+                        type: boolean
+                    type: object
+                  subQueues:
+                    description: subQueues declares optional extra LocalQueue/ClusterQueue
+                      lanes inside the workspace.
+                    items:
+                      description: |-
+                        WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
+                        inside a Workspace beyond the built-in "ondemand" and "spot" queues.
+                      properties:
+                        borrowLimitByFamily:
+                          additionalProperties:
+                            format: int32
+                            type: integer
+                          description: 'borrowLimitByFamily caps borrowed GPUs per
+                            hardware family key (e.g. "h800-rdma": 4).'
+                          type: object
+                        name:
+                          description: name is the Kueue LocalQueue name inside the
+                            workspace namespace (must not be "ondemand" or "spot").
+                          maxLength: 40
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        queueClass:
+                          default: OnDemand
+                          description: queueClass selects "OnDemand" (default) or
+                            "Spot".
+                          enum:
+                          - OnDemand
+                          - Spot
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    maxItems: 32
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
+                x-kubernetes-validations:
+                - message: spec.compute.subQueues must not use the reserved queue
+                    names ondemand or spot
+                  rule: '!has(self.subQueues) || self.subQueues.all(q, q.name != ''ondemand''
+                    && q.name != ''spot'')'
               deletionPolicy:
                 default: Retain
                 description: deletionPolicy defaults to Retain.
@@ -118,12 +193,15 @@ spec:
                 description: |-
                   namespace explicitly selects the target Kubernetes Namespace name.
                   Empty defaults to platform namespacePrefix + workspace name (1:1 by default).
+                  It is immutable: changing it would orphan the previous namespace and its resources.
                 maxLength: 63
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
+                x-kubernetes-validations:
+                - message: spec.namespace is immutable
+                  rule: self == oldSelf
               network:
-                description: WorkspaceNetworkSpec configures network isolation, outbound
-                  egress, and gateway access mode.
+                description: network configures isolation, egress, and gateway access.
                 properties:
                   egressAllowCIDRs:
                     description: egressAllowCIDRs lists outbound IP/CIDR allowlist
@@ -146,11 +224,10 @@ spec:
                   egressMode:
                     default: AllowAll
                     description: 'egressMode controls outbound traffic: AllowAll (default),
-                      Allowlist, Blocklist, or DenyAll.'
+                      Allowlist, or DenyAll.'
                     enum:
                     - AllowAll
                     - Allowlist
-                    - Blocklist
                     - DenyAll
                     type: string
                   gatewayAccessMode:
@@ -161,46 +238,35 @@ spec:
                     - Shared
                     - Dedicated
                     type: string
-                  ingressAllowCIDRs:
-                    description: ingressAllowCIDRs restricts external client source
-                      IPs reaching this workspace's gateways.
-                    items:
-                      type: string
-                    type: array
-                  ingressDenyCIDRs:
-                    description: ingressDenyCIDRs blocks external client source IPs
-                      reaching this workspace's gateways.
-                    items:
-                      type: string
-                    type: array
                   isolateCrossWorkspace:
                     description: isolateCrossWorkspace blocks east-west traffic between
                       distinct Workspaces (defaults to true when nil).
                     type: boolean
                 type: object
+                x-kubernetes-validations:
+                - message: egressAllowCIDRs and egressAllowDomains must be empty when
+                    egressMode is DenyAll
+                  rule: self.egressMode != 'DenyAll' || (!has(self.egressAllowCIDRs)
+                    || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains)
+                    || size(self.egressAllowDomains) == 0)
               quota:
-                description: |-
-                  WorkspaceQuota caps non-Kueue namespace limits (storage, PVC count, pod count).
-                  Compute resources (CPU, memory, GPU) are governed exclusively by Kueue ClusterQueues.
+                description: quota caps non-Kueue namespace resources (pods, storage,
+                  PVC count).
                 properties:
-                  maxDedicatedGateways:
-                    description: maxDedicatedGateways caps dedicated HTTP and SSH
-                      gateways billed to this workspace (0 means unlimited, -1 disables).
-                    format: int32
-                    minimum: -1
-                    type: integer
                   maxPods:
                     description: maxPods caps simultaneously running pods in the workspace
                       namespace (0 means unlimited).
                     format: int32
                     minimum: 0
                     type: integer
-                  maxStorageGiB:
-                    description: maxStorageGiB caps persistent and shared storage
-                      combined in GiB (0 means unlimited).
-                    format: int32
-                    minimum: 0
-                    type: integer
+                  maxStorage:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: maxStorage caps persistent and shared storage combined
+                      (nil means unlimited).
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   storageClasses:
                     description: storageClasses limits capacity and PVC count per
                       StorageClass.
@@ -242,30 +308,6 @@ spec:
                 items:
                   type: string
                 type: array
-              spotQuota:
-                description: spotQuota configures opportunistic Spot queue caps and
-                  overflow tiers (ondemand/tidal/iaas-spot).
-                properties:
-                  allowIaaSSpot:
-                    description: allowIaaSSpot includes *-iaas-spot cloud spot ResourceFlavors
-                      at the tail of the waterfall.
-                    type: boolean
-                  allowTidal:
-                    description: allowTidal includes *-tidal ResourceFlavors in the
-                      Spot waterfall (defaults to true).
-                    type: boolean
-                  borrowLimitByFlavor:
-                    additionalProperties:
-                      format: int32
-                      type: integer
-                    description: 'borrowLimitByFlavor caps simultaneous Spot GPUs
-                      per hardware family key (e.g. "h800-rdma": 32).'
-                    type: object
-                  enabled:
-                    description: enabled controls whether the workspace receives a
-                      managed "spot" queue (defaults to true).
-                    type: boolean
-                type: object
               storagePools:
                 description: |-
                   storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
@@ -273,43 +315,6 @@ spec:
                 items:
                   type: string
                 type: array
-              subQueues:
-                description: subQueues declares optional extra LocalQueue/ClusterQueue
-                  lanes inside the workspace.
-                items:
-                  description: |-
-                    WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
-                    inside a Workspace beyond the built-in "ondemand" and "spot" queues.
-                  properties:
-                    borrowLimitByFlavor:
-                      additionalProperties:
-                        format: int32
-                        type: integer
-                      description: 'borrowLimitByFlavor caps borrowed GPUs per hardware
-                        family key (e.g. "h800-rdma": 4).'
-                      type: object
-                    displayName:
-                      description: displayName is an optional human-readable label.
-                      type: string
-                    name:
-                      description: name is the Kueue LocalQueue name inside the workspace
-                        namespace (must not be "ondemand" or "spot").
-                      minLength: 1
-                      type: string
-                    queueClass:
-                      default: OnDemand
-                      description: queueClass selects "OnDemand" (default) or "Spot".
-                      enum:
-                      - OnDemand
-                      - Spot
-                      type: string
-                  required:
-                  - name
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
               suspend:
                 description: |-
                   suspend freezes workloads in the workspace (pods=0 in ResourceQuota and Hold
@@ -446,14 +451,17 @@ spec:
                       format: int32
                       type: integer
                     state:
-                      description: state is Open | Closed | Suspended as projected
-                        from Kueue.
+                      description: state is Open or Suspended as projected from Kueue
+                        stopPolicy.
                       type: string
                   required:
                   - clusterQueue
                   - name
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
             type: object
         required:
         - spec

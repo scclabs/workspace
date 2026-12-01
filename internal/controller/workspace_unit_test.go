@@ -93,7 +93,7 @@ func TestCiliumNetworkPolicyModes(t *testing.T) {
 	cfg.Network.DNSNamespace = "kube-system"
 	cfg.Ingress.Domain = "dev1.example.com"
 
-	for _, mode := range []v1.EgressMode{v1.EgressModeAllowAll, v1.EgressModeBlocklist} {
+	for _, mode := range []v1.EgressMode{v1.EgressModeAllowAll} {
 		ws := &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: "team-open"},
 			Spec:       v1.WorkspaceSpec{Network: v1.WorkspaceNetworkSpec{EgressMode: mode}},
@@ -175,13 +175,14 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 	}
 
 	scSize := resource.MustParse("500Gi")
+	maxStorage := resource.MustParse("200Gi")
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-b"},
 		Spec: v1.WorkspaceSpec{
 			Suspend: true,
 			Quota: v1.WorkspaceQuota{
-				MaxPods:       25,
-				MaxStorageGiB: 200,
+				MaxPods:    25,
+				MaxStorage: &maxStorage,
 				StorageClasses: []v1.StorageClassQuota{{
 					StorageClassName: "ceph-fs",
 					Storage:          &scSize,

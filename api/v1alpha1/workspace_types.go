@@ -44,14 +44,9 @@ type WorkspaceQuota struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxPods int32 `json:"maxPods,omitempty"`
-	// maxStorageGiB caps persistent and shared storage combined in GiB (0 means unlimited).
-	// +kubebuilder:validation:Minimum=0
+	// maxStorage caps persistent and shared storage combined (nil means unlimited).
 	// +optional
-	MaxStorageGiB int32 `json:"maxStorageGiB,omitempty"`
-	// maxDedicatedGateways caps dedicated HTTP and SSH gateways billed to this workspace (0 means unlimited, -1 disables).
-	// +kubebuilder:validation:Minimum=-1
-	// +optional
-	MaxDedicatedGateways int32 `json:"maxDedicatedGateways,omitempty"`
+	MaxStorage *resource.Quantity `json:"maxStorage,omitempty"`
 	// storageClasses limits capacity and PVC count per StorageClass.
 	// +optional
 	// +listType=map
@@ -93,9 +88,9 @@ type WorkspaceSpotQuota struct {
 	// allowIaaSSpot includes *-iaas-spot cloud spot ResourceFlavors at the tail of the waterfall.
 	// +optional
 	AllowIaaSSpot *bool `json:"allowIaaSSpot,omitempty"`
-	// borrowLimitByFlavor caps simultaneous Spot GPUs per hardware family key (e.g. "h800-rdma": 32).
+	// borrowLimitByFamily caps simultaneous Spot GPUs per hardware family key (e.g. "h800-rdma": 32).
 	// +optional
-	BorrowLimitByFlavor map[string]int32 `json:"borrowLimitByFlavor,omitempty"`
+	BorrowLimitByFamily map[string]int32 `json:"borrowLimitByFamily,omitempty"`
 }
 
 // WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
@@ -103,37 +98,58 @@ type WorkspaceSpotQuota struct {
 type WorkspaceSubQueue struct {
 	// name is the Kueue LocalQueue name inside the workspace namespace (must not be "ondemand" or "spot").
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	// +kubebuilder:validation:MaxLength=40
 	Name string `json:"name"`
-	// displayName is an optional human-readable label.
-	// +optional
-	DisplayName string `json:"displayName,omitempty"`
 	// queueClass selects "OnDemand" (default) or "Spot".
 	// +kubebuilder:validation:Enum=OnDemand;Spot
 	// +kubebuilder:default=OnDemand
 	// +optional
 	QueueClass string `json:"queueClass,omitempty"`
-	// borrowLimitByFlavor caps borrowed GPUs per hardware family key (e.g. "h800-rdma": 4).
+	// borrowLimitByFamily caps borrowed GPUs per hardware family key (e.g. "h800-rdma": 4).
 	// +optional
-	BorrowLimitByFlavor map[string]int32 `json:"borrowLimitByFlavor,omitempty"`
+	BorrowLimitByFamily map[string]int32 `json:"borrowLimitByFamily,omitempty"`
+}
+
+// WorkspaceComputeSpec groups all Kueue compute-queue configuration of a Workspace:
+// guaranteed per-family quotas, the opportunistic Spot tier, and custom sub-queues.
+// +kubebuilder:validation:XValidation:rule="!has(self.subQueues) || self.subQueues.all(q, q.name != 'ondemand' && q.name != 'spot')",message="spec.compute.subQueues must not use the reserved queue names ondemand or spot"
+type WorkspaceComputeSpec struct {
+	// guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
+	// and lending limits in the shared compute cohort. Entries are keyed by
+	// (gpuModel, rdma); keep them unique.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=32
+	Guarantees []WorkspaceComputeQuota `json:"guarantees,omitempty"`
+	// spot configures opportunistic Spot queue caps and overflow tiers (ondemand/tidal/iaas-spot).
+	// +optional
+	Spot *WorkspaceSpotQuota `json:"spot,omitempty"`
+	// subQueues declares optional extra LocalQueue/ClusterQueue lanes inside the workspace.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=32
+	SubQueues []WorkspaceSubQueue `json:"subQueues,omitempty"`
 }
 
 // EgressMode controls outbound traffic from workspace pods.
-// +kubebuilder:validation:Enum=AllowAll;Allowlist;Blocklist;DenyAll
+// +kubebuilder:validation:Enum=AllowAll;Allowlist;DenyAll
 type EgressMode string
 
 const (
 	EgressModeAllowAll  EgressMode = "AllowAll"
 	EgressModeAllowlist EgressMode = "Allowlist"
-	EgressModeBlocklist EgressMode = "Blocklist"
 	EgressModeDenyAll   EgressMode = "DenyAll"
 )
 
 // WorkspaceNetworkSpec configures network isolation, outbound egress, and gateway access mode.
+// +kubebuilder:validation:XValidation:rule="self.egressMode != 'DenyAll' || (!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0)",message="egressAllowCIDRs and egressAllowDomains must be empty when egressMode is DenyAll"
 type WorkspaceNetworkSpec struct {
 	// isolateCrossWorkspace blocks east-west traffic between distinct Workspaces (defaults to true when nil).
 	// +optional
 	IsolateCrossWorkspace *bool `json:"isolateCrossWorkspace,omitempty"`
-	// egressMode controls outbound traffic: AllowAll (default), Allowlist, Blocklist, or DenyAll.
+	// egressMode controls outbound traffic: AllowAll (default), Allowlist, or DenyAll.
 	// +kubebuilder:default=AllowAll
 	// +optional
 	EgressMode EgressMode `json:"egressMode,omitempty"`
@@ -146,12 +162,6 @@ type WorkspaceNetworkSpec struct {
 	// egressDenyCIDRs lists outbound IP/CIDR blocklist entries (deny always overrides allow).
 	// +optional
 	EgressDenyCIDRs []string `json:"egressDenyCIDRs,omitempty"`
-	// ingressAllowCIDRs restricts external client source IPs reaching this workspace's gateways.
-	// +optional
-	IngressAllowCIDRs []string `json:"ingressAllowCIDRs,omitempty"`
-	// ingressDenyCIDRs blocks external client source IPs reaching this workspace's gateways.
-	// +optional
-	IngressDenyCIDRs []string `json:"ingressDenyCIDRs,omitempty"`
 	// gatewayAccessMode controls whether this workspace accepts Shared gateways (default) or Dedicated gateways.
 	// +kubebuilder:validation:Enum=Shared;Dedicated
 	// +kubebuilder:default=Shared
@@ -177,9 +187,11 @@ type WorkspaceSpec struct {
 	DisplayName string `json:"displayName,omitempty"`
 	// namespace explicitly selects the target Kubernetes Namespace name.
 	// Empty defaults to platform namespacePrefix + workspace name (1:1 by default).
+	// It is immutable: changing it would orphan the previous namespace and its resources.
 	// +optional
 	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec.namespace is immutable"
 	Namespace string `json:"namespace,omitempty"`
 	// suspend freezes workloads in the workspace (pods=0 in ResourceQuota and Hold
 	// stopPolicy on Kueue ClusterQueues) without deleting persistent storage.
@@ -193,20 +205,13 @@ type WorkspaceSpec struct {
 	// (empty allows all StorageClasses).
 	// +optional
 	StoragePools []string `json:"storagePools,omitempty"`
+	// quota caps non-Kueue namespace resources (pods, storage, PVC count).
 	// +optional
 	Quota WorkspaceQuota `json:"quota,omitempty"`
-	// computeQuotas declares per-accelerator logical guaranteed GPUs, borrowing limits,
-	// and lending limits in the shared compute cohort.
+	// compute groups Kueue queue configuration: guarantees, spot, and subQueues.
 	// +optional
-	ComputeQuotas []WorkspaceComputeQuota `json:"computeQuotas,omitempty"`
-	// spotQuota configures opportunistic Spot queue caps and overflow tiers (ondemand/tidal/iaas-spot).
-	// +optional
-	SpotQuota *WorkspaceSpotQuota `json:"spotQuota,omitempty"`
-	// subQueues declares optional extra LocalQueue/ClusterQueue lanes inside the workspace.
-	// +optional
-	// +listType=map
-	// +listMapKey=name
-	SubQueues []WorkspaceSubQueue `json:"subQueues,omitempty"`
+	Compute *WorkspaceComputeSpec `json:"compute,omitempty"`
+	// network configures isolation, egress, and gateway access.
 	// +optional
 	Network WorkspaceNetworkSpec `json:"network,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
@@ -228,7 +233,7 @@ type QueueStatus struct {
 	QueueClass string `json:"queueClass,omitempty"`
 	// clusterQueue is the backing Kueue ClusterQueue name.
 	ClusterQueue string `json:"clusterQueue"`
-	// state is Open | Closed | Suspended as projected from Kueue.
+	// state is Open or Suspended as projected from Kueue stopPolicy.
 	// +optional
 	State string `json:"state,omitempty"`
 	// runningJobs counts currently admitted workloads on this queue.
@@ -263,6 +268,8 @@ type WorkspaceStatus struct {
 	LocalQueue string `json:"localQueue,omitempty"`
 	// queues lists all Kueue LocalQueues provisioned for this workspace.
 	// +optional
+	// +listType=map
+	// +listMapKey=name
 	Queues []QueueStatus `json:"queues,omitempty"`
 	// allocatedGPUs tracks active non-Spot GPU allocations per hardware family key.
 	// +optional
