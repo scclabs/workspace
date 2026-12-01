@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -111,22 +110,6 @@ func NodeCPUModel(n *corev1.Node) (labelKey, rawValue string) {
 		}
 	}
 	return "", ""
-}
-
-// NodeGPUMemoryGiB parses nvidia.com/gpu.memory (MiB) into whole GiB when present.
-func NodeGPUMemoryGiB(n *corev1.Node) int32 {
-	if n == nil {
-		return 0
-	}
-	raw := strings.TrimSpace(n.Labels[naming.LabelGPUMemory])
-	if raw == "" {
-		return 0
-	}
-	mib, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || mib <= 0 {
-		return 0
-	}
-	return int32((mib + 1023) / 1024)
 }
 
 // NodeHasRDMA reports whether node advertises RDMA capability via labels or resources.
@@ -383,35 +366,6 @@ func SynthesizeInstanceTypesFromNodes(nodes []*corev1.Node, cfg platform.Instanc
 	slices.SortFunc(out, func(a, b *v1.InstanceType) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
-	return out
-}
-
-// Validate returns human-readable validation errors for an InstanceType specification.
-// It mirrors the CEL admission rules so code paths that build flavors in memory
-// (harvest, tests) can check them before submitting.
-func Validate(it *v1.InstanceType) []string {
-	if it == nil {
-		return []string{"instanceType is nil"}
-	}
-	var out []string
-	if it.Spec.CPU.Sign() <= 0 {
-		out = append(out, "spec.cpu must be greater than zero")
-	}
-	if it.Spec.Memory.Sign() <= 0 {
-		out = append(out, "spec.memory must be greater than zero")
-	}
-	if it.Spec.EphemeralStorage != nil && it.Spec.EphemeralStorage.Sign() <= 0 {
-		out = append(out, "spec.ephemeralStorage must be greater than zero")
-	}
-	if it.Spec.SharedMemory != nil && it.Spec.SharedMemory.Sign() <= 0 {
-		out = append(out, "spec.sharedMemory must be greater than zero")
-	}
-	if it.Spec.GPU > 0 && strings.TrimSpace(it.Spec.GPUModel) == "" {
-		out = append(out, "spec.gpuModel is required when spec.gpu is greater than zero")
-	}
-	if strings.TrimSpace(it.Spec.GPUModel) != "" && it.Spec.GPU == 0 {
-		out = append(out, "spec.gpuModel requires spec.gpu to be greater than zero")
-	}
 	return out
 }
 

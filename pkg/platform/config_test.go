@@ -15,8 +15,8 @@ func TestDefaults(t *testing.T) {
 	if c.DefaultHotSpareNodes != 0 {
 		t.Errorf("default DefaultHotSpareNodes = %d, want 0", c.DefaultHotSpareNodes)
 	}
-	if c.Ingress.URL("x") != "https://x." {
-		t.Errorf("port 443 must be omitted: %s", c.Ingress.URL("x"))
+	if c.Ingress.Port != 443 {
+		t.Errorf("default ingress port = %d, want 443", c.Ingress.Port)
 	}
 	if c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
 		c.InstanceTypes.IncludeCPUModelInName {
@@ -27,24 +27,6 @@ func TestDefaults(t *testing.T) {
 	}
 	if c.PodSecurity.Enforce != "privileged" || c.PodSecurity.Audit != "baseline" || c.PodSecurity.Warn != "baseline" {
 		t.Errorf("default podSecurity = %+v", c.PodSecurity)
-	}
-}
-
-func TestGatewayURL(t *testing.T) {
-	for _, tc := range []struct {
-		scheme string
-		port   int
-		want   string
-	}{
-		{"http", 8080, "http://web.example.com:8080"},
-		{"http", 80, "http://web.example.com"},
-		{"https", 443, "https://web.example.com"},
-		{"https", 8443, "https://web.example.com:8443"},
-	} {
-		g := Gateway{Name: "gw", Scheme: tc.scheme, Port: tc.port}
-		if got := g.URL("web.example.com"); got != tc.want {
-			t.Errorf("URL(%s:%d) = %q, want %q", tc.scheme, tc.port, got, tc.want)
-		}
 	}
 }
 

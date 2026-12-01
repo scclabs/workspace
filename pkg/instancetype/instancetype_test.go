@@ -157,9 +157,6 @@ func TestValidateAndResourceList(t *testing.T) {
 			}},
 		},
 	}
-	if probs := Validate(valid); len(probs) != 0 {
-		t.Fatalf("unexpected validation problems: %v", probs)
-	}
 	res := ResourceList(&valid.Spec)
 	if q := res[ResourceGPU]; q.Value() != 4 {
 		t.Fatalf("gpu resource = %d, want 4", q.Value())
@@ -169,18 +166,6 @@ func TestValidateAndResourceList(t *testing.T) {
 	}
 	if len(valid.Spec.Tolerations) != 1 || valid.Spec.Tolerations[0].Value != "team-a" {
 		t.Fatalf("unexpected tolerations: %+v", valid.Spec.Tolerations)
-	}
-
-	invalid := &v1.InstanceType{
-		ObjectMeta: metav1.ObjectMeta{Name: "broken"},
-		Spec: v1.InstanceTypeSpec{
-			CPU:    resource.MustParse("0"),
-			Memory: resource.MustParse("0"),
-			GPU:    4,
-		},
-	}
-	if probs := Validate(invalid); len(probs) < 3 {
-		t.Fatalf("expected >= 3 validation errors, got %v", probs)
 	}
 }
 

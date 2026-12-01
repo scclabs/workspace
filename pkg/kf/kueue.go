@@ -6,7 +6,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
@@ -126,7 +125,6 @@ func buildFlavorObjects(flavors []FlavorQuota, includeLimits bool) []any {
 
 // ResourceFlavorWithTaints builds a Kueue ResourceFlavor with nodeLabels and matching nodeTaints/tolerations.
 func ResourceFlavorWithTaints(
-	gvk schema.GroupVersionKind,
 	flavorName, poolName string,
 	nodeLabels map[string]string,
 	taints []v1.ResourcePoolTaint,
@@ -181,12 +179,12 @@ func ResourceFlavorWithTaints(
 		},
 		naming.KeySpec: spec,
 	}}
-	u.SetGroupVersionKind(gvk)
+	u.SetGroupVersionKind(ResourceFlavorGVK)
 	return u
 }
 
 // RootCohort builds the cluster-wide Kueue Cohort carrying elastic and tidal capacity.
-func RootCohort(gvk schema.GroupVersionKind, name string, flavors []FlavorQuota) *unstructured.Unstructured {
+func RootCohort(name string, flavors []FlavorQuota) *unstructured.Unstructured {
 	spec := map[string]any{}
 	if len(flavors) > 0 {
 		spec[keyResourceGroups] = []any{map[string]any{
@@ -203,12 +201,12 @@ func RootCohort(gvk schema.GroupVersionKind, name string, flavors []FlavorQuota)
 		},
 		naming.KeySpec: spec,
 	}}
-	u.SetGroupVersionKind(gvk)
+	u.SetGroupVersionKind(CohortGVK)
 	return u
 }
 
-// ClusterQueue builds a Kueue ClusterQueue from ClusterQueueOptions (supporting v1beta2 and v1beta1).
-func ClusterQueue(gvk schema.GroupVersionKind, opts ClusterQueueOptions) *unstructured.Unstructured {
+// ClusterQueue builds a Kueue ClusterQueue from ClusterQueueOptions.
+func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 	withinCQ := opts.WithinClusterQueue
 	if withinCQ == "" {
 		withinCQ = policyLowerPriority
@@ -296,11 +294,7 @@ func ClusterQueue(gvk schema.GroupVersionKind, opts ClusterQueueOptions) *unstru
 		}
 	}
 	if opts.Cohort != "" {
-		if gvk.Version == KueueVersionV1Beta1 {
-			spec["cohort"] = opts.Cohort
-		} else {
-			spec["cohortName"] = opts.Cohort
-		}
+		spec["cohortName"] = opts.Cohort
 	}
 	if opts.Suspend {
 		spec["stopPolicy"] = "Hold"
@@ -310,13 +304,12 @@ func ClusterQueue(gvk schema.GroupVersionKind, opts ClusterQueueOptions) *unstru
 		naming.KeyMetadata: metaObj,
 		naming.KeySpec:     spec,
 	}}
-	u.SetGroupVersionKind(gvk)
+	u.SetGroupVersionKind(ClusterQueueGVK)
 	return u
 }
 
 // LocalQueue builds a namespace-scoped Kueue LocalQueue pointing at the queue's ClusterQueue.
 func LocalQueue(
-	gvk schema.GroupVersionKind,
 	workspace, namespace, name string,
 	ownerRefs []any,
 ) *unstructured.Unstructured {
@@ -337,12 +330,12 @@ func LocalQueue(
 			keyClusterQueue: naming.QueueClusterQueue(namespace, name),
 		},
 	}}
-	u.SetGroupVersionKind(gvk)
+	u.SetGroupVersionKind(LocalQueueGVK)
 	return u
 }
 
-// QueueStateWithStopPolicy projects ClusterQueue stopPolicy and pending count onto QueueStatus.State.
-func QueueStateWithStopPolicy(stopPolicy string, _, pending int32) string {
+// QueueState projects a ClusterQueue stopPolicy onto QueueStatus.State.
+func QueueState(stopPolicy string) string {
 	if stopPolicy == "Hold" || stopPolicy == "HoldAndDrain" {
 		return queueStateSuspended
 	}
@@ -410,22 +403,4 @@ func ExtractClusterQueueFlavorUsage(cq *unstructured.Unstructured) map[string]in
 		}
 	}
 	return nil
-}
-
-// ExtractClusterQueueStatus reads admitted/pending workloads and allocated GPUs
-// from a live Kueue ClusterQueue unstructured status map.
-func ExtractClusterQueueStatus(cq *unstructured.Unstructured) (runningJobs, pendingJobs, admittedGPU int32) {
-	if cq == nil {
-		return 0, 0, 0
-	}
-	if admitted, ok, _ := unstructured.NestedInt64(cq.Object, naming.KeyStatus, "admittedWorkloads"); ok && admitted > 0 {
-		runningJobs = int32(admitted)
-	}
-	if pending, ok, _ := unstructured.NestedInt64(cq.Object, naming.KeyStatus, "pendingWorkloads"); ok && pending > 0 {
-		pendingJobs = int32(pending)
-	}
-	for _, count := range ExtractClusterQueueFlavorUsage(cq) {
-		admittedGPU += count
-	}
-	return runningJobs, pendingJobs, admittedGPU
 }

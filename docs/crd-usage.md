@@ -160,6 +160,8 @@ spec:
   suspend: false                  # true 时：ResourceQuota 写 pods=0，Kueue ClusterQueue 设为 Hold
 
   # 允许使用的物理池与 StorageClass 白名单（留空表示不限制）
+  # resourcePools：ClusterQueue 只保留所列池提供的 Flavor（保底硬件族始终保留）
+  # storagePools：ResourceQuota 将其余 StorageClass 的 PVC 数置 0
   resourcePools: []
   storagePools:
     - shared-vast-cs
@@ -219,7 +221,8 @@ spec:
 ```bash
 kubectl get ws team-llm
 kubectl get ws team-llm -o jsonpath='{.status.queues}' | jq .
-# 输出每个队列（ondemand / spot / eval）的 state、runningJobs、pendingJobs、admittedGPU、admittedByFlavor
+# 输出每个队列（ondemand / spot / eval）的 name、queueClass、clusterQueue 与 state（Open / Suspended）
+# 运行中/排队的作业数请直接查看 Kueue：kubectl get clusterqueue <ns>-ondemand -o wide
 ```
 
 ---
@@ -232,7 +235,6 @@ kubectl get ws team-llm -o jsonpath='{.status.queues}' | jq .
    - 若部署启用了 `--enable-webhook`，未声明队列标签的 Pod 会自动注入该 Workspace 的默认队列（`ondemand`）。
 2. **指定硬件规格（可选，配合 `--enable-webhook`）**：添加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`。
    - `PodMutator` 会自动补齐首容器缺失的 `requests`/`limits`（含 `nvidia.com/gpu` 与 `rdma/hca`）、`nodeSelector`、`tolerations` 以及基于内存的 `/dev/shm` 空目录挂载。
-   - `QuotaGuardValidator` 会在准入阶段拦截 `suspend: true` 的 Workspace、未授权的 `resourcePools` 与未授权的 `storagePools`。
 3. **选择优先级**：按业务等级指定 `priorityClassName`（`kp-infer-high` / `kp-devbox` / `kp-train` / `kp-tidal-batch` / `kp-spot-opportunistic`）。
 
 ```yaml

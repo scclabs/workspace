@@ -10,16 +10,13 @@ import (
 const (
 	// KueueGroup is the Kueue API group.
 	KueueGroup = "kueue.x-k8s.io"
-	// KueueVersionV1Beta2 is the preferred Kueue API version.
-	KueueVersionV1Beta2 = "v1beta2"
-	// KueueVersionV1Beta1 is the legacy Kueue API version fallback.
-	KueueVersionV1Beta1 = "v1beta1"
 	// CiliumGroup is the Cilium CNI API group.
 	CiliumGroup = "cilium.io"
 )
 
+// The operator speaks Kueue v1beta2 only.
 var (
-	KueueGroupVersion      = schema.GroupVersion{Group: KueueGroup, Version: KueueVersionV1Beta2}
+	KueueGroupVersion      = schema.GroupVersion{Group: KueueGroup, Version: "v1beta2"}
 	LocalQueueGVK          = KueueGroupVersion.WithKind("LocalQueue")
 	ClusterQueueGVK        = KueueGroupVersion.WithKind("ClusterQueue")
 	ResourceFlavorGVK      = KueueGroupVersion.WithKind("ResourceFlavor")
@@ -27,44 +24,15 @@ var (
 	CiliumNetworkPolicyGVK = schema.GroupVersionKind{Group: CiliumGroup, Version: "v2", Kind: "CiliumNetworkPolicy"}
 )
 
-// KueueVersions holds the cluster-supported Kueue GVKs (v1beta2 preferred, v1beta1 fallback).
-type KueueVersions struct {
-	Version        string
-	ResourceFlavor schema.GroupVersionKind
-	ClusterQueue   schema.GroupVersionKind
-	LocalQueue     schema.GroupVersionKind
-	Cohort         schema.GroupVersionKind
-	HasCohort      bool
-}
-
-// ResolveKueueVersions selects the newest Kueue API version served by mapper.
-func ResolveKueueVersions(mapper meta.RESTMapper) (KueueVersions, bool) {
-	if mapper == nil {
-		return KueueVersions{}, false
-	}
-	for _, ver := range []string{KueueVersionV1Beta2, KueueVersionV1Beta1} {
-		gv := schema.GroupVersion{Group: KueueGroup, Version: ver}
-		kv := KueueVersions{
-			Version:        ver,
-			ResourceFlavor: gv.WithKind("ResourceFlavor"),
-			ClusterQueue:   gv.WithKind("ClusterQueue"),
-			LocalQueue:     gv.WithKind("LocalQueue"),
-			Cohort:         gv.WithKind("Cohort"),
-		}
-		if gvkServed(mapper, kv.ResourceFlavor) && gvkServed(mapper, kv.ClusterQueue) && gvkServed(mapper, kv.LocalQueue) {
-			if gvkServed(mapper, kv.Cohort) {
-				kv.HasCohort = true
-			} else if ver == KueueVersionV1Beta2 {
-				v1a1 := schema.GroupVersionKind{Group: KueueGroup, Version: "v1alpha1", Kind: "Cohort"}
-				if gvkServed(mapper, v1a1) {
-					kv.Cohort = v1a1
-					kv.HasCohort = true
-				}
-			}
-			return kv, true
+// KueueInstalled reports whether the Kueue v1beta2 ResourceFlavor, ClusterQueue,
+// LocalQueue and Cohort APIs are all served.
+func KueueInstalled(mapper meta.RESTMapper) bool {
+	for _, gvk := range []schema.GroupVersionKind{ResourceFlavorGVK, ClusterQueueGVK, LocalQueueGVK, CohortGVK} {
+		if !gvkServed(mapper, gvk) {
+			return false
 		}
 	}
-	return KueueVersions{}, false
+	return true
 }
 
 // CiliumInstalled reports whether cilium.io/v2 CiliumNetworkPolicy is served.

@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -28,7 +27,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -101,34 +99,29 @@ func (r *WorkspaceReconciler) reconcileQueues(
 	}
 
 	var (
-		nodes      corev1.NodeList
-		pools      v1.ResourcePoolList
-		workspaces v1.WorkspaceList
+		nodes corev1.NodeList
+		pools v1.ResourcePoolList
 	)
 	if err := r.List(ctx, &nodes); err != nil {
 		return res, fmt.Errorf("list nodes: %w", err)
 	}
-	if err := r.List(ctx, &pools); err != nil && !meta.IsNoMatchError(err) && !runtime.IsNotRegisteredError(err) {
+	if err := r.List(ctx, &pools); err != nil {
 		return res, fmt.Errorf("list resourcepools: %w", err)
-	}
-	if err := r.List(ctx, &workspaces); err != nil && !meta.IsNoMatchError(err) && !runtime.IsNotRegisteredError(err) {
-		return res, fmt.Errorf("list workspaces: %w", err)
 	}
 
 	if err := validateWorkspacePools(ws, pools.Items); err != nil {
 		return res, err
 	}
 
+	// Queue derivation only needs to know which flavors exist, which depends on
+	// nodes and pools. Other workspaces' guarantees only change cohort headroom,
+	// which CohortProjection owns, so they are not listed here.
 	capRes := capacity.ComputeClusterCapacity(
-		capacity.ClusterCapacityOptions{DefaultHotSpareNodes: cfg.DefaultHotSpareNodes},
-		nodes.Items,
-		pools.Items,
-		workspaces.Items,
+		capacity.ClusterCapacityOptions{DefaultHotSpareNodes: cfg.DefaultHotSpareNodes}, nodes.Items, pools.Items, nil,
 	)
 	desired := capacity.BuildWorkspaceQueues(ws, &capRes, pools.Items)
 
-	kv, ok := r.resolveKueue()
-	if !ok {
+	if !r.Kueue {
 		statuses := make([]v1.QueueStatus, 0, len(desired))
 		state := queueStateOpen
 		if ws.Spec.Suspend {
@@ -157,11 +150,12 @@ func (r *WorkspaceReconciler) reconcileQueues(
 	wantCQs := make(map[string]bool, len(desired))
 	wantLQs := make(map[string]bool, len(desired))
 	liveQueues := make([]v1.QueueStatus, 0, len(desired))
+	var onDemandUsage map[string]int32
 
 	for i := range desired {
 		dq := &desired[i]
 		cqName := naming.QueueClusterQueue(ns, dq.Name)
-		cq := kf.ClusterQueue(kv.ClusterQueue, kf.ClusterQueueOptions{
+		cq := kf.ClusterQueue(kf.ClusterQueueOptions{
 			Workspace:                  ws.Name,
 			Namespace:                  ns,
 			QueueName:                  dq.Name,
@@ -182,43 +176,38 @@ func (r *WorkspaceReconciler) reconcileQueues(
 		}
 		wantCQs[cqName] = true
 
-		lq := kf.LocalQueue(kv.LocalQueue, ws.Name, ns, dq.Name, ownerRefs)
+		lq := kf.LocalQueue(ws.Name, ns, dq.Name, ownerRefs)
 		if err := apply(ctx, r.Client, lq); err != nil {
 			return res, fmt.Errorf("apply LocalQueue %s/%s: %w", ns, dq.Name, err)
 		}
 		wantLQs[dq.Name] = true
 
 		var liveCQ unstructured.Unstructured
-		liveCQ.SetGroupVersionKind(kv.ClusterQueue)
-		var runningJobs, pendingJobs, admittedGPU int32
-		var byFlavor map[string]int32
+		liveCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
 		stopPolicy, _, _ := unstructured.NestedString(cq.Object, naming.KeySpec, keyStopPolicy)
 		if err := r.Get(ctx, client.ObjectKey{Name: cqName}, &liveCQ); err == nil {
-			runningJobs, pendingJobs, admittedGPU = kf.ExtractClusterQueueStatus(&liveCQ)
-			byFlavor = kf.ExtractClusterQueueFlavorUsage(&liveCQ)
 			if sp, found, _ := unstructured.NestedString(liveCQ.Object, naming.KeySpec, keyStopPolicy); found {
 				stopPolicy = sp
+			}
+			if dq.Name == naming.OndemandQueueName {
+				onDemandUsage = kf.ExtractClusterQueueFlavorUsage(&liveCQ)
 			}
 		}
 
 		liveQueues = append(liveQueues, v1.QueueStatus{
-			Name:             dq.Name,
-			QueueClass:       dq.QueueClass,
-			ClusterQueue:     cqName,
-			State:            kf.QueueStateWithStopPolicy(stopPolicy, admittedGPU, pendingJobs),
-			RunningJobs:      runningJobs,
-			PendingJobs:      pendingJobs,
-			AdmittedGPU:      admittedGPU,
-			AdmittedByFlavor: byFlavor,
+			Name:         dq.Name,
+			QueueClass:   dq.QueueClass,
+			ClusterQueue: cqName,
+			State:        kf.QueueState(stopPolicy),
 		})
 	}
 
-	if err := r.pruneStaleQueues(ctx, kv, ws, ns, wantLQs, wantCQs); err != nil {
+	if err := r.pruneStaleQueues(ctx, ws, ns, wantLQs, wantCQs); err != nil {
 		return res, err
 	}
 
 	slices.SortFunc(liveQueues, func(a, b v1.QueueStatus) int { return cmp.Compare(a.Name, b.Name) })
-	allocatedGPUs, err := r.computeWorkspaceAllocatedGPUs(ctx, ws, ns, liveQueues, pools.Items)
+	allocatedGPUs, err := r.computeWorkspaceAllocatedGPUs(ctx, ws, ns, onDemandUsage, pools.Items)
 	if err != nil {
 		return res, err
 	}
@@ -234,21 +223,16 @@ func (r *WorkspaceReconciler) computeWorkspaceAllocatedGPUs(
 	ctx context.Context,
 	ws *v1.Workspace,
 	ns string,
-	queues []v1.QueueStatus,
+	onDemandUsage map[string]int32,
 	pools []v1.ResourcePool,
 ) (map[string]int32, error) {
 	byFam := map[string]int32{}
-	for _, q := range queues {
-		if q.Name != naming.OndemandQueueName {
+	for flavorName, count := range onDemandUsage {
+		if count <= 0 {
 			continue
 		}
-		for flavorName, count := range q.AdmittedByFlavor {
-			if count <= 0 {
-				continue
-			}
-			if fam, ok := capacity.FlavorFamilyKey(flavorName); ok {
-				byFam[fam] += count
-			}
+		if fam, ok := capacity.FlavorFamilyKey(flavorName); ok {
+			byFam[fam] += count
 		}
 	}
 
@@ -306,14 +290,13 @@ func podHardwareFamily(ws *v1.Workspace, p *corev1.Pod, pools []v1.ResourcePool)
 
 func (r *WorkspaceReconciler) pruneStaleQueues(
 	ctx context.Context,
-	kv kf.KueueVersions,
 	ws *v1.Workspace,
 	ns string,
 	wantLQs, wantCQs map[string]bool,
 ) error {
 	sel := client.MatchingLabels{naming.LabelWorkspace: ws.Name}
 	lqs := &unstructured.UnstructuredList{}
-	lqs.SetGroupVersionKind(kv.LocalQueue.GroupVersion().WithKind("LocalQueueList"))
+	lqs.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("LocalQueueList"))
 	if err := r.List(ctx, lqs, client.InNamespace(ns), sel); err != nil && !meta.IsNoMatchError(err) {
 		return err
 	}
@@ -326,7 +309,7 @@ func (r *WorkspaceReconciler) pruneStaleQueues(
 	}
 
 	cqs := &unstructured.UnstructuredList{}
-	cqs.SetGroupVersionKind(kv.ClusterQueue.GroupVersion().WithKind("ClusterQueueList"))
+	cqs.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ClusterQueueList"))
 	if err := r.List(ctx, cqs, sel); err != nil && !meta.IsNoMatchError(err) {
 		return err
 	}
@@ -344,12 +327,8 @@ func (r *WorkspaceReconciler) deleteAllWorkspaceClusterQueues(
 	ctx context.Context,
 	ws *v1.Workspace,
 ) error {
-	kv, ok := r.resolveKueue()
-	if !ok {
-		kv = kf.KueueVersions{ClusterQueue: kf.ClusterQueueGVK}
-	}
 	cqs := &unstructured.UnstructuredList{}
-	cqs.SetGroupVersionKind(kv.ClusterQueue.GroupVersion().WithKind("ClusterQueueList"))
+	cqs.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ClusterQueueList"))
 	if err := r.List(ctx, cqs, client.MatchingLabels{naming.LabelWorkspace: ws.Name}); err != nil {
 		if meta.IsNoMatchError(err) {
 			return nil
@@ -362,16 +341,4 @@ func (r *WorkspaceReconciler) deleteAllWorkspaceClusterQueues(
 		}
 	}
 	return nil
-}
-
-func toAny(m map[string]string) map[string]any {
-	return maps.Clone(toAnyMap(m))
-}
-
-func toAnyMap(m map[string]string) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
 }

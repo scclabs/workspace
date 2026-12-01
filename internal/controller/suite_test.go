@@ -111,12 +111,7 @@ var _ = BeforeSuite(func() {
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
 		&NodeHardwareProbeReconciler{Client: mgr.GetClient(), Config: loader},
 		&ResourcePoolReconciler{Client: mgr.GetClient(), Config: loader},
-		&CohortProjectionReconciler{
-			Client:     mgr.GetClient(),
-			RESTMapper: mgr.GetRESTMapper(),
-			Config:     loader,
-			Kueue:      true,
-		},
+		&CohortProjectionReconciler{Client: mgr.GetClient(), Config: loader},
 		&WorkspaceReconciler{
 			Client:     mgr.GetClient(),
 			APIReader:  mgr.GetAPIReader(),

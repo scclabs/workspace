@@ -422,7 +422,7 @@ func BuildWorkspaceQueues(
 		buildOnDemandQueueSpec(
 			naming.OndemandQueueName,
 			"On-Demand (Guaranteed + Elastic)",
-			buildOnDemandFlavors(qctx.famKeys, qctx.wsQuotaByFam, nil),
+			buildOnDemandFlavors(qctx, qctx.wsQuotaByFam, nil),
 			thresh,
 		),
 	}
@@ -459,6 +459,44 @@ type queueFamilyContext struct {
 	iaasAvailable  map[familyKey]bool
 	iaasChecks     map[familyKey]string
 	wsQuotaByFam   map[familyKey]v1.WorkspaceComputeQuota
+	access         poolAccess
+}
+
+// onDemandAllowed reports whether the workspace may use the on-demand flavor
+// of fk: either it holds a guarantee there or one of its pools provides it.
+func (q *queueFamilyContext) onDemandAllowed(fk familyKey) bool {
+	_, guaranteed := q.wsQuotaByFam[fk]
+	return guaranteed || q.access.allows(fk, naming.ProvisioningOnDemand)
+}
+
+// poolAccess is the set of (family, provisioning) pairs a workspace may use,
+// derived from spec.resourcePools. A nil poolAccess allows every pool.
+type poolAccess map[familyKey]map[string]bool
+
+func (a poolAccess) allows(fk familyKey, prov string) bool {
+	return a == nil || a[fk][prov]
+}
+
+func workspacePoolAccess(ws *v1.Workspace, pools []v1.ResourcePool) poolAccess {
+	if len(ws.Spec.ResourcePools) == 0 {
+		return nil
+	}
+	access := poolAccess{}
+	for i := range pools {
+		p := &pools[i]
+		if !slices.Contains(ws.Spec.ResourcePools, p.Name) {
+			continue
+		}
+		fk, ok := poolFamilyKey(p, nil)
+		if !ok {
+			continue
+		}
+		if access[fk] == nil {
+			access[fk] = map[string]bool{}
+		}
+		access[fk][resourcepool.EffectiveProvisioning(&p.Spec)] = true
+	}
+	return access
 }
 
 func collectQueueFamilies(
@@ -495,6 +533,23 @@ func collectQueueFamilies(
 
 	mergePoolQueueFamilies(families, &qctx, pools, len(capRes.Flavors) > 0)
 	mergeWorkspaceQueueFamilies(families, &qctx, ws)
+
+	// spec.resourcePools narrows the flavors to the pools the workspace may use,
+	// so Kueue itself refuses to place its workloads anywhere else.
+	if qctx.access = workspacePoolAccess(ws, pools); qctx.access != nil {
+		for fk := range families {
+			_, guaranteed := qctx.wsQuotaByFam[fk]
+			if !guaranteed && qctx.access[fk] == nil {
+				delete(families, fk)
+			}
+		}
+		for fk := range qctx.tidalAvailable {
+			qctx.tidalAvailable[fk] = qctx.tidalAvailable[fk] && qctx.access.allows(fk, naming.ProvisioningTidal)
+		}
+		for fk := range qctx.iaasAvailable {
+			qctx.iaasAvailable[fk] = qctx.iaasAvailable[fk] && qctx.access.allows(fk, naming.ProvisioningIaaSSpot)
+		}
+	}
 	qctx.famKeys = sortedFamilyKeys(families)
 	return qctx
 }
@@ -603,7 +658,7 @@ func buildCustomSubQueues(
 			continue
 		}
 		out = append(out, buildOnDemandQueueSpec(
-			name, name, buildOnDemandFlavors(qctx.famKeys, nil, sq.BorrowLimitByFamily), thresh,
+			name, name, buildOnDemandFlavors(qctx, nil, sq.BorrowLimitByFamily), thresh,
 		))
 	}
 	return out
@@ -633,10 +688,7 @@ func buildSpotQueueSpec(
 	allowTidal, allowIaaS bool,
 	qctx queueFamilyContext,
 ) WorkspaceQueueSpec {
-	flavors, checks := buildSpotWaterfallFlavors(
-		qctx.famKeys, borrowByFlavor, allowTidal, allowIaaS,
-		qctx.tidalAvailable, qctx.iaasAvailable, qctx.iaasChecks,
-	)
+	flavors, checks := buildSpotWaterfallFlavors(qctx, borrowByFlavor, allowTidal, allowIaaS)
 	return WorkspaceQueueSpec{
 		Name:                     name,
 		DisplayName:              displayName,
@@ -655,12 +707,15 @@ func buildSpotQueueSpec(
 }
 
 func buildOnDemandFlavors(
-	famKeys []familyKey,
+	qctx queueFamilyContext,
 	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota,
 	borrowOverrides map[string]int32,
 ) []kf.FlavorQuota {
-	flavors := make([]kf.FlavorQuota, 0, len(famKeys))
-	for _, fk := range famKeys {
+	flavors := make([]kf.FlavorQuota, 0, len(qctx.famKeys))
+	for _, fk := range qctx.famKeys {
+		if !qctx.onDemandAllowed(fk) {
+			continue
+		}
 		entry := kf.FlavorQuota{
 			Name: naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningOnDemand),
 		}
@@ -683,36 +738,36 @@ func buildOnDemandFlavors(
 }
 
 func buildSpotWaterfallFlavors(
-	famKeys []familyKey,
+	qctx queueFamilyContext,
 	borrowByFlavor map[string]int32,
 	allowTidal, allowIaaS bool,
-	tidalAvailable, iaasAvailable map[familyKey]bool,
-	iaasChecks map[familyKey]string,
 ) ([]kf.FlavorQuota, []kf.AdmissionCheckRule) {
-	spotFlavors := make([]kf.FlavorQuota, 0, len(famKeys)*3)
+	spotFlavors := make([]kf.FlavorQuota, 0, len(qctx.famKeys)*3)
 	checksByName := map[string][]string{}
-	for _, fk := range famKeys {
+	for _, fk := range qctx.famKeys {
 		borrowLimit := lookupFamilyLimit(borrowByFlavor, fk)
-		spotFlavors = append(spotFlavors, kf.FlavorQuota{
-			Name:           naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningOnDemand),
-			NominalGPU:     0,
-			BorrowLimitPtr: borrowLimit,
-		})
-		if allowTidal && tidalAvailable[fk] {
+		if qctx.onDemandAllowed(fk) {
+			spotFlavors = append(spotFlavors, kf.FlavorQuota{
+				Name:           naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningOnDemand),
+				NominalGPU:     0,
+				BorrowLimitPtr: borrowLimit,
+			})
+		}
+		if allowTidal && qctx.tidalAvailable[fk] {
 			spotFlavors = append(spotFlavors, kf.FlavorQuota{
 				Name:           naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningTidal),
 				NominalGPU:     0,
 				BorrowLimitPtr: borrowLimit,
 			})
 		}
-		if allowIaaS && iaasAvailable[fk] {
+		if allowIaaS && qctx.iaasAvailable[fk] {
 			iaasFlavor := naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningIaaSSpot)
 			spotFlavors = append(spotFlavors, kf.FlavorQuota{
 				Name:           iaasFlavor,
 				NominalGPU:     0,
 				BorrowLimitPtr: borrowLimit,
 			})
-			if ac := iaasChecks[fk]; ac != "" {
+			if ac := qctx.iaasChecks[fk]; ac != "" {
 				checksByName[ac] = append(checksByName[ac], iaasFlavor)
 			}
 		}

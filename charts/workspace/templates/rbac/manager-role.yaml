@@ -87,14 +87,10 @@ rules:
   - priorityclasses
   verbs:
   - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - storage.k8s.io
   resources:
+  - storageclasses
   - volumeattachments
   verbs:
   - get
@@ -114,16 +110,6 @@ rules:
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - instancetypes/status
-  - resourcepools/status
-  - workspaces/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
   - resourcepools
   - workspaces
   verbs:
@@ -140,4 +126,13 @@ rules:
   - resourcepools/finalizers
   - workspaces/finalizers
   verbs:
+  - update
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - resourcepools/status
+  - workspaces/status
+  verbs:
+  - get
+  - patch
   - update

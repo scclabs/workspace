@@ -40,50 +40,16 @@ type Ingress struct {
 	TLSSecret string `json:"tlsSecret,omitempty"`
 }
 
-// URL returns the external URL of host <sub>.<domain>.
-func (i Ingress) URL(sub string) string {
-	u := "https://" + i.Host(sub)
-	if i.Port != 0 && i.Port != 443 {
-		u += fmt.Sprintf(":%d", i.Port)
-	}
-	return u
-}
-
-// Host returns <sub>.<domain>.
-func (i Ingress) Host(sub string) string { return sub + "." + i.Domain }
-
 // Gateway publishes services through a Gateway API Gateway.
 type Gateway struct {
 	// Name and Namespace of the Gateway the routes attach to. Its listeners
 	// must admit routes from the workspace namespaces.
 	Name      string `json:"name,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
-	// SectionName is the listener the routes attach to; empty means any.
-	SectionName string `json:"sectionName,omitempty"`
-	// Scheme and Port are the listener as seen from outside, for the URLs
-	// shown to users. Scheme defaults to https.
-	Scheme string `json:"scheme,omitempty"`
-	Port   int    `json:"port,omitempty"`
 }
 
 // Enabled reports whether a gateway is configured.
 func (g Gateway) Enabled() bool { return g.Name != "" }
-
-// URL returns the external URL of host, omitting the scheme's default port.
-func (g Gateway) URL(host string) string {
-	u := g.Scheme + "://" + host
-	if g.Port != 0 && g.Port != defaultPort(g.Scheme) {
-		u += fmt.Sprintf(":%d", g.Port)
-	}
-	return u
-}
-
-func defaultPort(scheme string) int {
-	if scheme == "http" {
-		return 80
-	}
-	return 443
-}
 
 // InstanceTypes controls system resource reservation, naming style, and shared memory defaults
 // when deriving InstanceType flavors from compute nodes.
@@ -166,9 +132,6 @@ func Parse(data []byte) (*Config, error) {
 	if c.Ingress.Port == 0 {
 		c.Ingress.Port = 443
 	}
-	if c.Gateway.Scheme == "" {
-		c.Gateway.Scheme = "https"
-	}
 	defaultQuantity(&c.InstanceTypes.Reserved.CPU, "2")
 	defaultQuantity(&c.InstanceTypes.Reserved.Memory, "16Gi")
 	if c.Network.DNSNamespace == "" {
@@ -192,12 +155,9 @@ func Parse(data []byte) (*Config, error) {
 	return c, nil
 }
 
-// Namespace returns the platform namespace from WORKSPACE_NAMESPACE, PROJECT_NAMESPACE, or the default.
+// Namespace returns the platform namespace from WORKSPACE_NAMESPACE or the default.
 func Namespace() string {
 	if ns := os.Getenv("WORKSPACE_NAMESPACE"); ns != "" {
-		return ns
-	}
-	if ns := os.Getenv("PROJECT_NAMESPACE"); ns != "" {
 		return ns
 	}
 	return DefaultNamespace

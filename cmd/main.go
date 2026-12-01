@@ -93,7 +93,7 @@ func main() {
 	flag.IntVar(&webhookPort, "webhook-port", 9443,
 		"Port the webhook server listens on when --enable-webhook is true.")
 	flag.BoolVar(&enableWebhook, "enable-webhook", false,
-		"Serve admission webhooks for InstanceType defaulting and Workspace quota guards.")
+		"Serve the Pod admission webhook that applies InstanceType defaults.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt",
@@ -188,8 +188,7 @@ func main() {
 	}
 
 	cfg := &platform.Loader{Reader: mgr.GetAPIReader(), Namespace: platform.Namespace()}
-	_, kueueOK := kf.ResolveKueueVersions(mgr.GetRESTMapper())
-	kueue := enableKueue && kueueOK
+	kueue := enableKueue && kf.KueueInstalled(mgr.GetRESTMapper())
 	if !kueue {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
 	}
@@ -209,15 +208,16 @@ func main() {
 			Client: mgr.GetClient(),
 			Config: cfg,
 		}
-		reconcilers["cohort"] = &controller.CohortProjectionReconciler{
-			Client:     mgr.GetClient(),
-			RESTMapper: mgr.GetRESTMapper(),
-			Config:     cfg,
-			Kueue:      kueue,
+		if kueue {
+			reconcilers["cohort"] = &controller.CohortProjectionReconciler{Client: mgr.GetClient(), Config: cfg}
 		}
 		reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
 			Client: mgr.GetClient(),
 			Config: cfg,
+		}
+		if err := mgr.Add(controller.PriorityClassInstaller{Client: mgr.GetClient()}); err != nil {
+			setupLog.Error(err, "Failed to add PriorityClass installer")
+			os.Exit(1)
 		}
 	}
 	for name, r := range reconcilers {
@@ -232,11 +232,6 @@ func main() {
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
 			Handler: &wswebhook.PodMutator{Client: mgr.GetAPIReader(), Decoder: decoder},
 		})
-		validator := &admission.Webhook{
-			Handler: &wswebhook.QuotaGuardValidator{Client: mgr.GetAPIReader(), Decoder: decoder},
-		}
-		ws.Register("/validate--v1-pod", validator)
-		ws.Register("/validate--v1-persistentvolumeclaim", validator)
 		setupLog.Info("Registered admission webhooks", "port", effectiveWebhookPort)
 	}
 	// +kubebuilder:scaffold:builder
