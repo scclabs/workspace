@@ -27,7 +27,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -100,29 +99,25 @@ func (r *WorkspaceReconciler) reconcileQueues(
 	}
 
 	var (
-		nodes      corev1.NodeList
-		pools      v1.ResourcePoolList
-		workspaces v1.WorkspaceList
+		nodes corev1.NodeList
+		pools v1.ResourcePoolList
 	)
 	if err := r.List(ctx, &nodes); err != nil {
 		return res, fmt.Errorf("list nodes: %w", err)
 	}
-	if err := r.List(ctx, &pools); err != nil && !meta.IsNoMatchError(err) && !runtime.IsNotRegisteredError(err) {
+	if err := r.List(ctx, &pools); err != nil {
 		return res, fmt.Errorf("list resourcepools: %w", err)
-	}
-	if err := r.List(ctx, &workspaces); err != nil && !meta.IsNoMatchError(err) && !runtime.IsNotRegisteredError(err) {
-		return res, fmt.Errorf("list workspaces: %w", err)
 	}
 
 	if err := validateWorkspacePools(ws, pools.Items); err != nil {
 		return res, err
 	}
 
+	// Queue derivation only needs to know which flavors exist, which depends on
+	// nodes and pools. Other workspaces' guarantees only change cohort headroom,
+	// which CohortProjection owns, so they are not listed here.
 	capRes := capacity.ComputeClusterCapacity(
-		capacity.ClusterCapacityOptions{DefaultHotSpareNodes: cfg.DefaultHotSpareNodes},
-		nodes.Items,
-		pools.Items,
-		workspaces.Items,
+		capacity.ClusterCapacityOptions{DefaultHotSpareNodes: cfg.DefaultHotSpareNodes}, nodes.Items, pools.Items, nil,
 	)
 	desired := capacity.BuildWorkspaceQueues(ws, &capRes, pools.Items)
 

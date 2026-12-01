@@ -768,7 +768,7 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		b = b.Watches(cnp, byWorkspaceLabel, managed)
 	}
 	return b.
-		Watches(&corev1.Pod{}, gpuPodForWorkspace).
+		Watches(&corev1.Pod{}, gpuPodForWorkspace, builder.WithPredicates(podPhaseChanged)).
 		Watches(&v1.ResourcePool{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&storagev1.StorageClass{}, allWorkspaces, builder.WithPredicates(storageClassAddedOrRemoved)).
 		Watches(&corev1.Node{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -777,6 +777,17 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}))).
 		Named("workspace").
 		Complete(r)
+}
+
+// podPhaseChanged passes Pod create/delete and phase transitions only.
+// status.allocatedGPUs counts non-terminal GPU pods, so other Pod updates
+// (conditions, container statuses) cannot change it.
+var podPhaseChanged = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		o, okOld := e.ObjectOld.(*corev1.Pod)
+		n, okNew := e.ObjectNew.(*corev1.Pod)
+		return okOld && okNew && o.Status.Phase != n.Status.Phase
+	},
 }
 
 // storageClassAddedOrRemoved passes StorageClass create/delete events only; the
