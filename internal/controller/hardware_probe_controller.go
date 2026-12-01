@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
@@ -30,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,7 +59,7 @@ type NodeHardwareProbeReconciler struct {
 
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
-// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=create
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes;resourcepools,verbs=get;list;watch;create;update;patch
 
 // SetupWithManager registers the node hardware probe controller.
@@ -109,7 +111,6 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		cfg, _ = platform.Parse(nil)
 	}
 	err := errors.Join(
-		ensurePlatformPriorityClasses(ctx, r.Client),
 		ensureNormalizedNodeLabels(ctx, r.Client, &node),
 		ensureHardwareInstanceTypes(ctx, r.Client, []*corev1.Node{&node}, cfg.InstanceTypes),
 		ensureAutoElasticPoolForNode(ctx, r.Client, &node),
@@ -120,10 +121,29 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return ctrl.Result{}, nil
 }
 
+// PriorityClassInstaller creates the platform PriorityClasses once the manager
+// starts, retrying until they exist. They are cluster-wide constants, so there
+// is no need to revisit them on every Node event.
+type PriorityClassInstaller struct {
+	Client client.Client
+}
+
+// NeedLeaderElection makes only the leader create the PriorityClasses.
+func (PriorityClassInstaller) NeedLeaderElection() bool { return true }
+
+// Start creates the PriorityClasses and returns once they exist or ctx ends.
+func (p PriorityClassInstaller) Start(ctx context.Context) error {
+	log := logf.FromContext(ctx).WithName("priorityclass-installer")
+	return wait.PollUntilContextCancel(ctx, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := ensurePlatformPriorityClasses(ctx, p.Client); err != nil {
+			log.Error(err, "Failed to ensure platform PriorityClasses, retrying")
+			return false, nil
+		}
+		return true, nil
+	})
+}
+
 func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
-	if c.Scheme() != nil && !c.Scheme().Recognizes(schedulingv1.SchemeGroupVersion.WithKind("PriorityClass")) {
-		return nil
-	}
 	never := corev1.PreemptNever
 	lower := corev1.PreemptLowerPriority
 	classes := []schedulingv1.PriorityClass{
@@ -161,16 +181,11 @@ func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 	var errs []error
 	log := logf.FromContext(ctx)
 	for i := range classes {
-		var existing schedulingv1.PriorityClass
-		err := c.Get(ctx, client.ObjectKey{Name: classes[i].Name}, &existing)
-		if err == nil {
+		err := c.Create(ctx, &classes[i])
+		if apierrors.IsAlreadyExists(err) {
 			continue
 		}
-		if !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("get priorityclass %s: %w", classes[i].Name, err))
-			continue
-		}
-		if err := c.Create(ctx, &classes[i]); err != nil && !apierrors.IsAlreadyExists(err) {
+		if err != nil {
 			errs = append(errs, fmt.Errorf("create priorityclass %s: %w", classes[i].Name, err))
 			continue
 		}
@@ -341,10 +356,6 @@ func ensureAutoElasticPoolForNode(
 	if err != nil {
 		return fmt.Errorf("get auto resourcepool %s: %w", poolName, err)
 	}
-	if existing.Annotations[naming.AnnotationAutoManaged] != valueTrue {
-		return nil
-	}
-
 	return nil
 }
 

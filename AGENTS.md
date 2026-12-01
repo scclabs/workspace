@@ -1,6 +1,6 @@
 # workspace — 开发与 Agent 指南
 
-本仓库基于 Kubebuilder 构建，包含五个核心控制器（`Workspace`、`ResourcePool`、`CohortProjection`、`NodeHardwareProbe`、`InstanceType`）以及可选的 Pod/PVC 准入 Webhook（`--enable-webhook`）。
+本仓库基于 Kubebuilder 构建，包含四个核心控制器（`Workspace`、`ResourcePool`、`CohortProjection`、`NodeHardwareProbe`；`InstanceType` 由 NodeHardwareProbe 按节点硬件自动生成，没有独立控制器）以及可选的 Pod/PVC 准入 Webhook（`--enable-webhook`）。
 
 ## 目录结构
 
@@ -8,7 +8,7 @@
 cmd/main.go                    Manager 入口（注册控制器与可选 Webhook）
 api/v1alpha1/*_types.go        Workspace、ResourcePool、InstanceType CRD Schema
 api/v1alpha1/zz_generated.*    自动生成文件（严禁手动编辑）
-internal/controller/*          Workspace、ResourcePool、CohortProjection、NodeHardwareProbe、InstanceType 调谐器
+internal/controller/*          Workspace、ResourcePool、CohortProjection、NodeHardwareProbe 调谐器
 internal/controller/testdata/  envtest 加载的依赖 CRD（如 Kueue）
 internal/webhook/*             可选 InstanceType PodMutator 与 QuotaGuardValidator
 pkg/platform/                  平台 ConfigMap（workspace-platform）加载器

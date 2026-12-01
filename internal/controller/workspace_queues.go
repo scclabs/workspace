@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -362,16 +361,4 @@ func (r *WorkspaceReconciler) deleteAllWorkspaceClusterQueues(
 		}
 	}
 	return nil
-}
-
-func toAny(m map[string]string) map[string]any {
-	return maps.Clone(toAnyMap(m))
-}
-
-func toAnyMap(m map[string]string) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
 }

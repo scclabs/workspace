@@ -219,6 +219,10 @@ func main() {
 			Client: mgr.GetClient(),
 			Config: cfg,
 		}
+		if err := mgr.Add(controller.PriorityClassInstaller{Client: mgr.GetClient()}); err != nil {
+			setupLog.Error(err, "Failed to add PriorityClass installer")
+			os.Exit(1)
+		}
 	}
 	for name, r := range reconcilers {
 		if err := r.SetupWithManager(mgr); err != nil {

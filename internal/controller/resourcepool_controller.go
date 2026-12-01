@@ -22,6 +22,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -190,19 +191,9 @@ func (r *ResourcePoolReconciler) poolsForNode(ctx context.Context, obj client.Ob
 		}
 	}
 	slices.SortFunc(out, func(a, b reconcile.Request) int {
-		return stringsCompare(a.Name, b.Name)
+		return strings.Compare(a.Name, b.Name)
 	})
 	return out
-}
-
-func stringsCompare(a, b string) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
 }
 
 // Reconcile enforces pool taints / Tidal availability windows and recomputes pool
@@ -279,10 +270,6 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if err := r.cleanupPoolTaints(ctx, pool.Name); err != nil {
 			return ctrl.Result{}, err
 		}
-	}
-
-	if err := ensureHardwareInstanceTypes(ctx, r.Client, matchedNodes, cfg.InstanceTypes); err != nil {
-		return ctrl.Result{}, err
 	}
 
 	prov := resourcepool.EffectiveProvisioning(&pool.Spec)
@@ -459,7 +446,7 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 		}
 	}
 	slices.SortFunc(nodeSlots, func(a, b v1.ResourcePoolNodeSlot) int {
-		return stringsCompare(a.Node, b.Node)
+		return strings.Compare(a.Node, b.Node)
 	})
 
 	var hotSpareGPUs int32

@@ -634,11 +634,11 @@ func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *uns
 		naming.KeyMetadata: map[string]any{
 			naming.KeyName:      naming.CiliumNetworkPolicyName,
 			naming.KeyNamespace: ns,
-			naming.KeyLabels:    toAny(workspaceLabels(ws)),
 		},
 		naming.KeySpec: spec,
 	}}
 	u.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
+	u.SetLabels(workspaceLabels(ws))
 	return u
 }
 

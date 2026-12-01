@@ -43,7 +43,7 @@ flowchart TD
 ### 各组件职责
 
 - **`NodeHardwareProbeReconciler`**：
-  - 自动收敛 5 个平台 `PriorityClass`（仅创建不存在的，不覆盖管理员修改）；
+  - Manager 启动时（Leader）一次性创建 5 个平台 `PriorityClass`（仅创建不存在的，不覆盖管理员修改）；
   - 为非 Control-Plane 计算节点写入互斥的 Kueue Flavor 归一化标签（`workspace.scclabs.dev/gpu-model`、`rdma`、`provisioning`）；
   - 为未打显式池标签/污点的常规计算节点自动合成 `elastic-<family>` 按需物理池；
   - 扣除节点系统预留（默认 `2C / 16Gi`）后，自动生成初始 `InstanceType` 切片（不覆盖管理员手工修改）；纯 CPU 多型号集群可开启平台配置 `instanceTypes.includeCPUModelInName: true`，自动生成 `cpu-<cpuSlug>-<c>c<mem>g` 并绑定 `nodeSelector`。
