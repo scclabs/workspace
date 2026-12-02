@@ -13,11 +13,9 @@ import (
 )
 
 func TestSynthesizeInstanceTypesFromNodes(t *testing.T) {
-	shmPerGPU := resource.MustParse("16Gi")
 	var cfg platform.InstanceTypes
 	cfg.Reserved.CPU = resource.MustParse("8")
 	cfg.Reserved.Memory = resource.MustParse("64Gi")
-	cfg.SharedMemoryPerGPU = &shmPerGPU
 
 	gpuNode := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
@@ -63,8 +61,7 @@ func TestSynthesizeInstanceTypesFromNodes(t *testing.T) {
 	it4 := byName["gpu-h800-rdma-4x"]
 	if it4.Spec.CPU.Cmp(resource.MustParse("56")) != 0 ||
 		it4.Spec.Memory.Cmp(resource.MustParse("512Gi")) != 0 ||
-		!it4.Spec.RDMA ||
-		it4.Spec.SharedMemory == nil || it4.Spec.SharedMemory.Cmp(resource.MustParse("64Gi")) != 0 {
+		!it4.Spec.RDMA {
 		t.Fatalf("unexpected gpu-h800-rdma-4x spec: %+v", it4.Spec)
 	}
 	if it4.Spec.GPU != 4 || it4.Spec.GPUModel != "NVIDIA-H800-80GB" {

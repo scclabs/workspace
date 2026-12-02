@@ -51,16 +51,14 @@ type Gateway struct {
 // Enabled reports whether a gateway is configured.
 func (g Gateway) Enabled() bool { return g.Name != "" }
 
-// InstanceTypes controls system resource reservation, naming style, and shared memory defaults
-// when deriving InstanceType flavors from compute nodes.
+// InstanceTypes controls system resource reservation and naming style when
+// deriving InstanceType flavors from compute nodes.
 type InstanceTypes struct {
 	// Reserved is kept back on every node for the system before slicing.
 	Reserved struct {
 		CPU    resource.Quantity `json:"cpu"`
 		Memory resource.Quantity `json:"memory"`
 	} `json:"reserved"`
-	// SharedMemoryPerGPU is the recommended /dev/shm slice per GPU.
-	SharedMemoryPerGPU *resource.Quantity `json:"sharedMemoryPerGPU,omitempty"`
 	// IncludeCPUModelInName includes the normalized CPU model slug in auto-generated
 	// CPU-only InstanceType names (e.g. "cpu-xeon-6530-8c32g") and binds their
 	// nodeSelector to that CPU label. Enable for heterogeneous CPU-only clusters.

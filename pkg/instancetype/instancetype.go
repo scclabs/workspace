@@ -283,11 +283,6 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 				name = fmt.Sprintf("gpu-%s-rdma-%dx", slug, count)
 				display = fmt.Sprintf("%d×%s RDMA (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
 			}
-			var shm *resource.Quantity
-			if cfg.SharedMemoryPerGPU != nil && !cfg.SharedMemoryPerGPU.IsZero() {
-				q := resource.NewQuantity(cfg.SharedMemoryPerGPU.Value()*int64(count), resource.BinarySI)
-				shm = q
-			}
 			out = append(out, &v1.InstanceType{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: name,
@@ -296,13 +291,12 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 					},
 				},
 				Spec: v1.InstanceTypeSpec{
-					DisplayName:  display,
-					CPU:          *resource.NewQuantity(int64(sliceCPU), resource.DecimalSI),
-					Memory:       *resource.NewQuantity(int64(sliceMem)*gib, resource.BinarySI),
-					GPU:          g,
-					GPUModel:     gpuModel,
-					SharedMemory: shm,
-					RDMA:         rdma,
+					DisplayName: display,
+					CPU:         *resource.NewQuantity(int64(sliceCPU), resource.DecimalSI),
+					Memory:      *resource.NewQuantity(int64(sliceMem)*gib, resource.BinarySI),
+					GPU:         g,
+					GPUModel:    gpuModel,
+					RDMA:        rdma,
 				},
 			})
 		}
