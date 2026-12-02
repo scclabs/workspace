@@ -31,6 +31,7 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func TestEnsureAutoElasticPoolCorrectsDriftedHardware(t *testing.T) {
@@ -77,5 +78,106 @@ func TestEnsureAutoElasticPoolCorrectsDriftedHardware(t *testing.T) {
 	}
 	if !got.Spec.RDMA || got.Spec.GPUModel != "5090" {
 		t.Fatalf("auto pool hardware = %q rdma=%v, want 5090 rdma=true", got.Spec.GPUModel, got.Spec.RDMA)
+	}
+}
+
+func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+
+	rdmaNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "h800-rdma-1",
+			Labels: map[string]string{
+				naming.LabelGPUProduct:  "NVIDIA-H800-80GB",
+				naming.LabelNetworkRDMA: valueTrue,
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("120"),
+				corev1.ResourceMemory:    resource.MustParse("1088Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+			},
+		},
+	}
+	nonRDMANode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "h800-plain-1",
+			Labels: map[string]string{naming.LabelGPUProduct: "NVIDIA-H800-80GB"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("120"),
+				corev1.ResourceMemory:    resource.MustParse("1088Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(rdmaNode, nonRDMANode).Build()
+
+	// Initial synthesis with default HostNetwork config.
+	var cfg platform.InstanceTypes
+	cfg.RDMA.Mode = string(v1.RDMAModeHostNetwork)
+	if err := ensureHardwareInstanceTypes(context.Background(), c, []*corev1.Node{rdmaNode}, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	var it8 v1.InstanceType
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
+		t.Fatal(err)
+	}
+	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeHostNetwork {
+		t.Fatalf("initial gpu-h800-8x rdma = %+v, want HostNetwork", it8.Spec.RDMA)
+	}
+
+	// ConfigMap switches to Multus: auto-managed full-node InstanceType must sync.
+	cfg.RDMA = platform.InstanceTypeRDMA{
+		Mode:        string(v1.RDMAModeMultus),
+		Resources:   corev1.ResourceList{"rdma/roce_gdr": resource.MustParse("8")},
+		Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
+	}
+	if err := ensureHardwareInstanceTypes(context.Background(), c, []*corev1.Node{rdmaNode}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
+		t.Fatal(err)
+	}
+	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeMultus ||
+		it8.Spec.RDMA.Annotations["k8s.v1.cni.cncf.io/networks"] != "kube-system/roce-net" {
+		t.Fatalf("synced gpu-h800-8x rdma = %+v, want Multus", it8.Spec.RDMA)
+	}
+
+	// Reconciling a non-RDMA node must not wipe Spec.RDMA on gpu-h800-8x.
+	if err := ensureHardwareInstanceTypes(context.Background(), c, []*corev1.Node{nonRDMANode}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
+		t.Fatal(err)
+	}
+	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeMultus {
+		t.Fatalf("non-RDMA node wiped gpu-h800-8x rdma: %+v", it8.Spec.RDMA)
+	}
+
+	// Removing auto-managed preserves manual admin customization.
+	delete(it8.Annotations, naming.AnnotationAutoManaged)
+	if err := c.Update(context.Background(), &it8); err != nil {
+		t.Fatal(err)
+	}
+	cfg.RDMA = platform.InstanceTypeRDMA{Mode: string(v1.RDMAModeIB)}
+	if err := ensureHardwareInstanceTypes(context.Background(), c, []*corev1.Node{rdmaNode}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
+		t.Fatal(err)
+	}
+	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeMultus {
+		t.Fatalf("manual InstanceType was overwritten: %+v", it8.Spec.RDMA)
 	}
 }

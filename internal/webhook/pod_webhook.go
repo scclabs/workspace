@@ -92,7 +92,17 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		if err := m.Client.Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
 			return admission.Denied(fmt.Sprintf("instance type %q not found: %v", itName, err))
 		}
-		applyInstanceTypeToPod(mutated, it)
+		rdmaRequested, err := parsePodRDMARequest(mutated)
+		if err != nil {
+			return admission.Denied(err.Error())
+		}
+		if rdmaRequested && it.Spec.RDMA == nil {
+			return admission.Denied(fmt.Sprintf(
+				"instance type %q does not support RDMA; only full-node RDMA instance types may set %s=true",
+				itName, naming.LabelNetworkRDMA,
+			))
+		}
+		applyInstanceTypeToPod(mutated, it, rdmaRequested)
 		changed = true
 	}
 
@@ -106,7 +116,22 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	return admission.PatchResponseFromRaw(req.Object.Raw, raw)
 }
 
-func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
+func parsePodRDMARequest(pod *corev1.Pod) (bool, error) {
+	raw := pod.Labels[naming.LabelNetworkRDMA]
+	if raw == "" {
+		raw = pod.Annotations[naming.LabelNetworkRDMA]
+	}
+	switch raw {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid %s value %q: must be \"true\" or \"false\"", naming.LabelNetworkRDMA, raw)
+	}
+}
+
+func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType, enableRDMA bool) {
 	flavor := instancetype.ResourceList(&it.Spec)
 	if len(pod.Spec.Containers) > 0 {
 		fillResources(&pod.Spec.Containers[0].Resources, flavor)
@@ -156,6 +181,47 @@ func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
 		instancetype.GPUResourceName(it.Spec.GPUModel) == instancetype.ResourceGPU {
 		rc := runtimeClassNVIDIA
 		pod.Spec.RuntimeClassName = &rc
+	}
+
+	if enableRDMA && it.Spec.RDMA != nil {
+		applyRDMAToPod(pod, it.Spec.RDMA)
+	}
+}
+
+func applyRDMAToPod(pod *corev1.Pod, rdma *v1.InstanceTypeRDMASpec) {
+	if len(pod.Spec.Containers) > 0 {
+		fillResources(&pod.Spec.Containers[0].Resources, rdma.Resources)
+	}
+	if pod.Spec.NodeSelector == nil {
+		pod.Spec.NodeSelector = map[string]string{}
+	}
+	if _, exists := pod.Spec.NodeSelector[naming.LabelNetworkRDMA]; !exists {
+		pod.Spec.NodeSelector[naming.LabelNetworkRDMA] = "true"
+	}
+
+	mode := rdma.Mode
+	if mode == "" {
+		mode = v1.RDMAModeHostNetwork
+	}
+	switch mode {
+	case v1.RDMAModeHostNetwork:
+		pod.Spec.HostNetwork = true
+		if pod.Spec.DNSPolicy == "" || pod.Spec.DNSPolicy == corev1.DNSClusterFirst {
+			pod.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
+		}
+	case v1.RDMAModeMultus:
+		if len(rdma.Annotations) > 0 {
+			if pod.Annotations == nil {
+				pod.Annotations = map[string]string{}
+			}
+			for k, v := range rdma.Annotations {
+				if _, exists := pod.Annotations[k]; !exists {
+					pod.Annotations[k] = v
+				}
+			}
+		}
+	case v1.RDMAModeIB:
+		// IB only needs RDMA extended resources and nodeSelector.
 	}
 }
 

@@ -76,7 +76,6 @@ var uncappedResources = []struct {
 	name  string
 	quota string
 }{
-	{string(instancetype.ResourceRDMA), "1000000"},
 	{"cpu", "1000000"},
 	{"memory", "1Ei"},
 	{"ephemeral-storage", "1Ei"},

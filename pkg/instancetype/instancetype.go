@@ -5,6 +5,7 @@ package instancetype
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -24,12 +25,13 @@ var GVK = schema.GroupVersionKind{Group: "workspace.scclabs.dev", Version: "v1al
 const (
 	// ResourceGPU is the NVIDIA GPU device plugin resource name.
 	ResourceGPU corev1.ResourceName = "nvidia.com/gpu"
-	// ResourceRDMA is the RDMA device plugin resource name.
+	// ResourceRDMA is the default RDMA device plugin resource name.
 	ResourceRDMA corev1.ResourceName = "rdma/hca"
 
-	valueTrue = "true"
-	milliCore = int64(1000)
-	gib       = int64(1) << 30
+	rdmaResourcePrefix = "rdma/"
+	valueTrue          = "true"
+	milliCore          = int64(1000)
+	gib                = int64(1) << 30
 )
 
 // NodeReady reports whether node has Ready=True.
@@ -112,7 +114,7 @@ func NodeCPUModel(n *corev1.Node) (labelKey, rawValue string) {
 	return "", ""
 }
 
-// NodeHasRDMA reports whether node advertises RDMA capability via labels or resources.
+// NodeHasRDMA reports whether node advertises RDMA capability via labels or rdma/* resources.
 func NodeHasRDMA(n *corev1.Node) bool {
 	if n == nil {
 		return false
@@ -121,13 +123,84 @@ func NodeHasRDMA(n *corev1.Node) bool {
 		n.Labels["feature.node.kubernetes.io/network-rdma.available"] == valueTrue {
 		return true
 	}
-	if q, ok := n.Status.Allocatable[ResourceRDMA]; ok && q.Value() > 0 {
-		return true
-	}
-	if q, ok := n.Status.Capacity[ResourceRDMA]; ok && q.Value() > 0 {
-		return true
+	return hasRDMAResource(n.Status.Allocatable) || hasRDMAResource(n.Status.Capacity)
+}
+
+func hasRDMAResource(list corev1.ResourceList) bool {
+	for name, q := range list {
+		if q.Value() > 0 && (name == ResourceRDMA || strings.HasPrefix(string(name), rdmaResourcePrefix)) {
+			return true
+		}
 	}
 	return false
+}
+
+func nodeHasAnyResource(n *corev1.Node, targets corev1.ResourceList) bool {
+	if n == nil || len(targets) == 0 {
+		return false
+	}
+	for name := range targets {
+		if q, ok := n.Status.Allocatable[name]; ok && q.Value() > 0 {
+			return true
+		}
+		if q, ok := n.Status.Capacity[name]; ok && q.Value() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func detectNodeRDMAResource(n *corev1.Node) corev1.ResourceName {
+	for _, list := range []corev1.ResourceList{n.Status.Allocatable, n.Status.Capacity} {
+		if q, ok := list[ResourceRDMA]; ok && q.Value() > 0 {
+			return ResourceRDMA
+		}
+		var names []string
+		for name, q := range list {
+			if q.Value() > 0 && strings.HasPrefix(string(name), rdmaResourcePrefix) {
+				names = append(names, string(name))
+			}
+		}
+		if len(names) > 0 {
+			slices.Sort(names)
+			return corev1.ResourceName(names[0])
+		}
+	}
+	return ResourceRDMA
+}
+
+func resolveRDMASpec(n *corev1.Node, cfg platform.InstanceTypeRDMA) *v1.InstanceTypeRDMASpec {
+	mode := v1.RDMAModeHostNetwork
+	switch v1.RDMAMode(cfg.Mode) {
+	case v1.RDMAModeHostNetwork, v1.RDMAModeMultus, v1.RDMAModeIB:
+		mode = v1.RDMAMode(cfg.Mode)
+	}
+	if override := v1.RDMAMode(strings.TrimSpace(n.Labels[naming.LabelRDMAMode])); override != "" {
+		switch override {
+		case v1.RDMAModeHostNetwork, v1.RDMAModeMultus, v1.RDMAModeIB:
+			mode = override
+		}
+	}
+
+	var resources corev1.ResourceList
+	if len(cfg.Resources) > 0 {
+		resources = cfg.Resources.DeepCopy()
+	} else {
+		resources = corev1.ResourceList{
+			detectNodeRDMAResource(n): *resource.NewQuantity(1, resource.DecimalSI),
+		}
+	}
+
+	var annotations map[string]string
+	if mode == v1.RDMAModeMultus && len(cfg.Annotations) > 0 {
+		annotations = maps.Clone(cfg.Annotations)
+	}
+
+	return &v1.InstanceTypeRDMASpec{
+		Mode:        mode,
+		Resources:   resources,
+		Annotations: annotations,
+	}
 }
 
 // NodeResource returns the node's allocatable resource value, falling back to capacity.
@@ -266,7 +339,7 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 	if gpuCount > 0 {
 		gpuModel := NodeGPUModel(n)
 		slug := naming.GPUSlug(gpuModel)
-		rdma := NodeHasRDMA(n)
+		hasRDMA := NodeHasRDMA(n) || nodeHasAnyResource(n, cfg.RDMA.Resources)
 		gpuSlices := GPUSliceCounts(gpuCount)
 		out := make([]*v1.InstanceType, 0, len(gpuSlices))
 		for _, count := range gpuSlices {
@@ -279,9 +352,9 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 			}
 			name := fmt.Sprintf("gpu-%s-%dx", slug, count)
 			display := fmt.Sprintf("%d×%s (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
-			if rdma {
-				name = fmt.Sprintf("gpu-%s-rdma-%dx", slug, count)
-				display = fmt.Sprintf("%d×%s RDMA (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
+			var rdmaSpec *v1.InstanceTypeRDMASpec
+			if hasRDMA && count == gpuCount {
+				rdmaSpec = resolveRDMASpec(n, cfg.RDMA)
 			}
 			out = append(out, &v1.InstanceType{
 				ObjectMeta: metav1.ObjectMeta{
@@ -296,7 +369,7 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 					Memory:      *resource.NewQuantity(int64(sliceMem)*gib, resource.BinarySI),
 					GPU:         g,
 					GPUModel:    gpuModel,
-					RDMA:        rdma,
+					RDMA:        rdmaSpec,
 				},
 			})
 		}
@@ -348,7 +421,7 @@ func SynthesizeInstanceTypesFromNodes(nodes []*corev1.Node, cfg platform.Instanc
 	byName := map[string]*v1.InstanceType{}
 	for _, n := range nodes {
 		for _, it := range InstanceTypesForNode(n, cfg) {
-			if _, exists := byName[it.Name]; !exists {
+			if cur, exists := byName[it.Name]; !exists || (cur.Spec.RDMA == nil && it.Spec.RDMA != nil) {
 				byName[it.Name] = it
 			}
 		}
@@ -372,7 +445,8 @@ func GPUResourceName(gpuModel string) corev1.ResourceName {
 	return ResourceGPU
 }
 
-// ResourceList converts an InstanceTypeSpec into Kubernetes resource requests/limits.
+// ResourceList converts an InstanceTypeSpec's base compute resources into Kubernetes requests/limits.
+// RDMA extended resources are only added when a Pod explicitly opts in via workspace.scclabs.dev/rdma=true.
 func ResourceList(spec *v1.InstanceTypeSpec) corev1.ResourceList {
 	out := corev1.ResourceList{}
 	if spec == nil {
@@ -390,8 +464,13 @@ func ResourceList(spec *v1.InstanceTypeSpec) corev1.ResourceList {
 	if spec.GPU > 0 {
 		out[GPUResourceName(spec.GPUModel)] = *resource.NewQuantity(int64(spec.GPU), resource.DecimalSI)
 	}
-	if spec.RDMA {
-		out[ResourceRDMA] = *resource.NewQuantity(1, resource.DecimalSI)
-	}
 	return out
+}
+
+// RDMAResourceList returns a copy of the RDMA extended resources declared by spec, if any.
+func RDMAResourceList(spec *v1.InstanceTypeSpec) corev1.ResourceList {
+	if spec == nil || spec.RDMA == nil || len(spec.RDMA.Resources) == 0 {
+		return corev1.ResourceList{}
+	}
+	return corev1.ResourceList(spec.RDMA.Resources).DeepCopy()
 }

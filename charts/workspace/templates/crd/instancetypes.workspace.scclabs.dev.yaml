@@ -37,6 +37,9 @@ spec:
     - jsonPath: .spec.gpuModel
       name: GPUModel
       type: string
+    - jsonPath: .spec.rdma.mode
+      name: RDMA
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -106,9 +109,54 @@ spec:
                 description: nodeSelector pins the flavor to matching nodes.
                 type: object
               rdma:
-                description: rdma requests one RDMA device via the rdma/hca extended
-                  resource.
-                type: boolean
+                description: |-
+                  rdma defines RDMA injection settings for full-node GPU flavors, activated
+                  when a Pod explicitly sets workspace.scclabs.dev/rdma=true.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      annotations declares Pod CNI annotations (e.g. k8s.v1.cni.cncf.io/networks)
+                      injected when mode is Multus.
+                    maxProperties: 32
+                    type: object
+                  mode:
+                    default: HostNetwork
+                    description: mode selects HostNetwork (default, RoCE), Multus
+                      (RoCE secondary CNI), or IB (resources only).
+                    enum:
+                    - HostNetwork
+                    - Multus
+                    - IB
+                    type: string
+                  resources:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      resources declares extended RDMA device resources (e.g. rdma/hca: 1) injected
+                      into the main container's requests and limits in all modes.
+                    maxProperties: 8
+                    minProperties: 1
+                    type: object
+                required:
+                - resources
+                type: object
+                x-kubernetes-validations:
+                - message: rdma.resources must declare at least one positive RDMA
+                    extended resource
+                  rule: size(self.resources) > 0 && self.resources.all(k, !(k in ['cpu',
+                    'memory', 'ephemeral-storage', 'nvidia.com/gpu']) && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))
+                - message: rdma.annotations is only allowed when mode is Multus
+                  rule: self.mode == 'Multus' || !has(self.annotations) || size(self.annotations)
+                    == 0
+                - message: rdma.annotations is required when mode is Multus
+                  rule: self.mode != 'Multus' || (has(self.annotations) && size(self.annotations)
+                    > 0)
               tolerations:
                 description: tolerations carry the pool/bare-metal tolerations this
                   flavor requires.

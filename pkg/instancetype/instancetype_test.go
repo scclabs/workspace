@@ -51,24 +51,107 @@ func TestSynthesizeInstanceTypesFromNodes(t *testing.T) {
 		byName[it.Name] = it
 	}
 	for _, want := range []string{
-		"gpu-h800-rdma-1x", "gpu-h800-rdma-2x", "gpu-h800-rdma-4x", "gpu-h800-rdma-8x",
+		"gpu-h800-1x", "gpu-h800-2x", "gpu-h800-4x", "gpu-h800-8x",
 		"cpu-2c8g", "cpu-4c16g", "cpu-8c32g", "cpu-16c64g", "cpu-32c128g",
 	} {
 		if _, ok := byName[want]; !ok {
 			t.Fatalf("missing synthesized InstanceType %q; got %v", want, byName)
 		}
 	}
-	it4 := byName["gpu-h800-rdma-4x"]
+	it4 := byName["gpu-h800-4x"]
 	if it4.Spec.CPU.Cmp(resource.MustParse("56")) != 0 ||
 		it4.Spec.Memory.Cmp(resource.MustParse("512Gi")) != 0 ||
-		!it4.Spec.RDMA {
-		t.Fatalf("unexpected gpu-h800-rdma-4x spec: %+v", it4.Spec)
+		it4.Spec.RDMA != nil {
+		t.Fatalf("unexpected gpu-h800-4x spec (sub-slice must not enable RDMA): %+v", it4.Spec)
 	}
 	if it4.Spec.GPU != 4 || it4.Spec.GPUModel != "NVIDIA-H800-80GB" {
 		t.Fatalf("unexpected gpu/gpuModel: %d/%q", it4.Spec.GPU, it4.Spec.GPUModel)
 	}
 	if it4.Annotations[naming.AnnotationAutoManaged] != "true" {
 		t.Fatalf("expected auto-managed annotation on synthesized flavor")
+	}
+
+	it8 := byName["gpu-h800-8x"]
+	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeHostNetwork {
+		t.Fatalf("expected full-node gpu-h800-8x to carry HostNetwork RDMA spec, got %+v", it8.Spec.RDMA)
+	}
+	if q := it8.Spec.RDMA.Resources[ResourceRDMA]; q.Value() != 1 {
+		t.Fatalf("gpu-h800-8x rdma resource = %v, want 1", q.String())
+	}
+}
+
+func TestSynthesizeRDMAModesAndNodeOverrides(t *testing.T) {
+	var cfg platform.InstanceTypes
+	cfg.RDMA = platform.InstanceTypeRDMA{
+		Mode:        string(v1.RDMAModeMultus),
+		Resources:   corev1.ResourceList{"rdma/rdma_shared_device_a": resource.MustParse("1")},
+		Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
+	}
+
+	nonRDMANode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "h800-non-rdma",
+			Labels: map[string]string{naming.LabelGPUProduct: "NVIDIA-H800-80GB"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("120"),
+				corev1.ResourceMemory: resource.MustParse("1088Gi"),
+				ResourceGPU:           resource.MustParse("8"),
+			},
+		},
+	}
+	roceNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "h800-roce",
+			Labels: map[string]string{naming.LabelGPUProduct: "NVIDIA-H800-80GB"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:          resource.MustParse("120"),
+				corev1.ResourceMemory:       resource.MustParse("1088Gi"),
+				ResourceGPU:                 resource.MustParse("8"),
+				"rdma/rdma_shared_device_a": resource.MustParse("100"),
+			},
+		},
+	}
+	ibNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "a100-ib",
+			Labels: map[string]string{
+				naming.LabelGPUProduct: "NVIDIA-A100-80GB",
+				naming.LabelRDMAMode:   string(v1.RDMAModeIB),
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("120"),
+				corev1.ResourceMemory: resource.MustParse("1088Gi"),
+				ResourceGPU:           resource.MustParse("8"),
+				"rdma/ib_hca":         resource.MustParse("8"),
+			},
+		},
+	}
+
+	// Non-RDMA node appears first; synthesis must still preserve RDMA spec from roceNode.
+	got := SynthesizeInstanceTypesFromNodes([]*corev1.Node{nonRDMANode, roceNode, ibNode}, cfg)
+	byName := map[string]*v1.InstanceType{}
+	for _, it := range got {
+		byName[it.Name] = it
+	}
+
+	h800 := byName["gpu-h800-8x"]
+	if h800 == nil || h800.Spec.RDMA == nil || h800.Spec.RDMA.Mode != v1.RDMAModeMultus ||
+		h800.Spec.RDMA.Annotations["k8s.v1.cni.cncf.io/networks"] != "kube-system/roce-net" {
+		t.Fatalf("unexpected gpu-h800-8x RDMA spec: %+v", h800)
+	}
+	if q := h800.Spec.RDMA.Resources["rdma/rdma_shared_device_a"]; q.Value() != 1 {
+		t.Fatalf("gpu-h800-8x rdma resource = %v, want 1", q.String())
+	}
+
+	a100 := byName["gpu-a100-8x"]
+	if a100 == nil || a100.Spec.RDMA == nil || a100.Spec.RDMA.Mode != v1.RDMAModeIB || len(a100.Spec.RDMA.Annotations) != 0 {
+		t.Fatalf("expected node label override to IB without annotations, got %+v", a100)
 	}
 }
 
@@ -139,13 +222,16 @@ func TestSynthesizeCPUInstanceTypesWithModelSwitch(t *testing.T) {
 
 func TestValidateAndResourceList(t *testing.T) {
 	valid := &v1.InstanceType{
-		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h100-4x"},
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h100-8x"},
 		Spec: v1.InstanceTypeSpec{
-			CPU:      resource.MustParse("32"),
-			Memory:   resource.MustParse("256Gi"),
-			GPU:      4,
+			CPU:      resource.MustParse("64"),
+			Memory:   resource.MustParse("512Gi"),
+			GPU:      8,
 			GPUModel: "NVIDIA-H100",
-			RDMA:     true,
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:      v1.RDMAModeHostNetwork,
+				Resources: corev1.ResourceList{ResourceRDMA: resource.MustParse("1")},
+			},
 			Tolerations: []corev1.Toleration{{
 				Key:      naming.TaintDedicatedPool,
 				Operator: corev1.TolerationOpEqual,
@@ -155,10 +241,14 @@ func TestValidateAndResourceList(t *testing.T) {
 		},
 	}
 	res := ResourceList(&valid.Spec)
-	if q := res[ResourceGPU]; q.Value() != 4 {
-		t.Fatalf("gpu resource = %d, want 4", q.Value())
+	if q := res[ResourceGPU]; q.Value() != 8 {
+		t.Fatalf("gpu resource = %d, want 8", q.Value())
 	}
-	if q := res[ResourceRDMA]; q.Value() != 1 {
+	if _, hasRDMA := res[ResourceRDMA]; hasRDMA {
+		t.Fatalf("base ResourceList must not include RDMA resource, got %+v", res)
+	}
+	rdmaRes := RDMAResourceList(&valid.Spec)
+	if q := rdmaRes[ResourceRDMA]; q.Value() != 1 {
 		t.Fatalf("rdma resource = %d, want 1", q.Value())
 	}
 	if len(valid.Spec.Tolerations) != 1 || valid.Spec.Tolerations[0].Value != "team-a" {

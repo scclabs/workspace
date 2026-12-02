@@ -57,13 +57,16 @@ func TestPodMutator(t *testing.T) {
 		Status:     v1.WorkspaceStatus{LocalQueue: naming.OndemandQueueName},
 	}
 	it := &v1.InstanceType{
-		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h800-rdma-4x"},
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h800-8x"},
 		Spec: v1.InstanceTypeSpec{
-			CPU:          resource.MustParse("32"),
-			Memory:       resource.MustParse("256Gi"),
-			GPU:          4,
-			GPUModel:     "NVIDIA-H800",
-			RDMA:         true,
+			CPU:      resource.MustParse("32"),
+			Memory:   resource.MustParse("256Gi"),
+			GPU:      8,
+			GPUModel: "NVIDIA-H800",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:      v1.RDMAModeHostNetwork,
+				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+			},
 			NodeSelector: map[string]string{naming.LabelGPUModel: "h800"},
 			Tolerations: []corev1.Toleration{{
 				Key:      naming.TaintDedicatedPool,
@@ -73,14 +76,23 @@ func TestPodMutator(t *testing.T) {
 			}},
 		},
 	}
+	itSub := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h800-4x"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("16"),
+			Memory:   resource.MustParse("128Gi"),
+			GPU:      4,
+			GPUModel: "NVIDIA-H800",
+		},
+	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it, itSub).Build()
 	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "train-0", Namespace: "team-a",
-			Labels: map[string]string{naming.LabelInstanceType: "gpu-h800-rdma-4x"},
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-h800-8x"},
 		},
 		Spec: corev1.PodSpec{
 			InitContainers: []corev1.Container{
@@ -104,11 +116,19 @@ func TestPodMutator(t *testing.T) {
 		t.Fatalf("expected allowed + patches, got allowed=%v patches=%v result=%+v", resp.Allowed, resp.Patches, resp.Result)
 	}
 
+	// Without explicit workspace.scclabs.dev/rdma=true, full-node flavor does not enable RDMA.
 	mutated := pod.DeepCopy()
-	applyInstanceTypeToPod(mutated, it)
+	applyInstanceTypeToPod(mutated, it, false)
 	main := mutated.Spec.Containers[0].Resources
-	if q := main.Limits[instancetype.ResourceGPU]; q.Value() != 4 {
-		t.Fatalf("main container GPU limit = %v, want 4", q.String())
+	if q := main.Limits[instancetype.ResourceGPU]; q.Value() != 8 {
+		t.Fatalf("main container GPU limit = %v, want 8", q.String())
+	}
+	if _, hasRDMA := main.Limits[instancetype.ResourceRDMA]; hasRDMA {
+		t.Fatalf("unexpected RDMA resource without explicit rdma=true label: %+v", main.Limits)
+	}
+	if mutated.Spec.HostNetwork || mutated.Spec.NodeSelector[naming.LabelNetworkRDMA] != "" {
+		t.Fatalf("unexpected hostNetwork or rdma nodeSelector without rdma=true: hostNet=%v ns=%+v",
+			mutated.Spec.HostNetwork, mutated.Spec.NodeSelector)
 	}
 	if q := main.Limits[corev1.ResourceMemory]; q.Cmp(resource.MustParse("256Gi")) != 0 {
 		t.Fatalf("main container memory limit = %v, want 256Gi", q.String())
@@ -137,7 +157,7 @@ func TestPodMutator(t *testing.T) {
 
 	explicit := pod.DeepCopy()
 	explicit.Spec.RuntimeClassName = new("custom")
-	applyInstanceTypeToPod(explicit, it)
+	applyInstanceTypeToPod(explicit, it, false)
 	if *explicit.Spec.RuntimeClassName != "custom" {
 		t.Fatalf("explicit runtimeClassName overwritten: %s", *explicit.Spec.RuntimeClassName)
 	}
@@ -145,7 +165,7 @@ func TestPodMutator(t *testing.T) {
 	cpuOnly := pod.DeepCopy()
 	applyInstanceTypeToPod(cpuOnly, &v1.InstanceType{Spec: v1.InstanceTypeSpec{
 		CPU: resource.MustParse("4"), Memory: resource.MustParse("16Gi"),
-	}})
+	}}, false)
 	if cpuOnly.Spec.RuntimeClassName != nil {
 		t.Fatalf("CPU flavor set runtimeClassName %q", *cpuOnly.Spec.RuntimeClassName)
 	}
@@ -163,5 +183,123 @@ func TestPodMutator(t *testing.T) {
 	if respMissing.Allowed {
 		t.Fatal("expected unknown instanceType to be denied")
 	}
-	_ = instancetype.ResourceGPU
+
+	// Explicit rdma=true on a sub-slice InstanceType (without spec.rdma) is denied.
+	podSubRDMA := pod.DeepCopy()
+	podSubRDMA.Labels[naming.LabelInstanceType] = "gpu-h800-4x"
+	podSubRDMA.Labels[naming.LabelNetworkRDMA] = "true"
+	rawSub, _ := json.Marshal(podSubRDMA)
+	respSub := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawSub},
+		},
+	})
+	if respSub.Allowed {
+		t.Fatal("expected rdma=true on non-RDMA sub-slice InstanceType to be denied")
+	}
+
+	// Invalid rdma label value is denied.
+	podBadRDMA := pod.DeepCopy()
+	podBadRDMA.Labels[naming.LabelNetworkRDMA] = "yes"
+	rawBad, _ := json.Marshal(podBadRDMA)
+	respBad := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawBad},
+		},
+	})
+	if respBad.Allowed {
+		t.Fatal("expected invalid rdma label value to be denied")
+	}
+}
+
+func TestPodMutatorRDMAModes(t *testing.T) {
+	basePod := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "dist-0",
+				Namespace: "team-a",
+				Labels: map[string]string{
+					naming.LabelInstanceType: "gpu-h800-8x",
+					naming.LabelNetworkRDMA:  "true",
+				},
+			},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
+				Containers:     []corev1.Container{{Name: "main", Image: "ubuntu"}},
+			},
+		}
+	}
+
+	// HostNetwork mode (default RoCE): resources + hostNetwork + ClusterFirstWithHostNet + nodeSelector.
+	hostIT := &v1.InstanceType{
+		Spec: v1.InstanceTypeSpec{
+			CPU: resource.MustParse("64"), Memory: resource.MustParse("512Gi"),
+			GPU: 8, GPUModel: "NVIDIA-H800",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Resources: corev1.ResourceList{"rdma/roce_hca": resource.MustParse("8")},
+			},
+		},
+	}
+	hostPod := basePod()
+	applyInstanceTypeToPod(hostPod, hostIT, true)
+	if !hostPod.Spec.HostNetwork || hostPod.Spec.DNSPolicy != corev1.DNSClusterFirstWithHostNet {
+		t.Fatalf("HostNetwork mode: hostNetwork=%v dnsPolicy=%q", hostPod.Spec.HostNetwork, hostPod.Spec.DNSPolicy)
+	}
+	if q := hostPod.Spec.Containers[0].Resources.Limits["rdma/roce_hca"]; q.Value() != 8 {
+		t.Fatalf("HostNetwork mode rdma resource = %v, want 8", q.String())
+	}
+	if _, leaked := hostPod.Spec.InitContainers[0].Resources.Limits["rdma/roce_hca"]; leaked {
+		t.Fatal("init container must not receive RDMA extended resources")
+	}
+	if hostPod.Spec.NodeSelector[naming.LabelNetworkRDMA] != "true" {
+		t.Fatalf("HostNetwork mode nodeSelector = %+v, want rdma=true", hostPod.Spec.NodeSelector)
+	}
+
+	// Multus mode (RoCE CNI): resources + annotations + nodeSelector, without hostNetwork.
+	multusIT := &v1.InstanceType{
+		Spec: v1.InstanceTypeSpec{
+			CPU: resource.MustParse("64"), Memory: resource.MustParse("512Gi"),
+			GPU: 8, GPUModel: "NVIDIA-H800",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:        v1.RDMAModeMultus,
+				Resources:   corev1.ResourceList{"rdma/rdma_shared_device_a": resource.MustParse("1")},
+				Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
+			},
+		},
+	}
+	multusPod := basePod()
+	multusPod.Annotations = map[string]string{"custom/keep": "1"}
+	applyInstanceTypeToPod(multusPod, multusIT, true)
+	if multusPod.Spec.HostNetwork {
+		t.Fatal("Multus mode must not enable hostNetwork")
+	}
+	if multusPod.Annotations["k8s.v1.cni.cncf.io/networks"] != "kube-system/roce-net" ||
+		multusPod.Annotations["custom/keep"] != "1" {
+		t.Fatalf("Multus mode annotations = %+v", multusPod.Annotations)
+	}
+	if q := multusPod.Spec.Containers[0].Resources.Requests["rdma/rdma_shared_device_a"]; q.Value() != 1 {
+		t.Fatalf("Multus mode rdma resource = %v, want 1", q.String())
+	}
+
+	// IB mode: resources + nodeSelector only (no hostNetwork, no annotations).
+	ibIT := &v1.InstanceType{
+		Spec: v1.InstanceTypeSpec{
+			CPU: resource.MustParse("64"), Memory: resource.MustParse("512Gi"),
+			GPU: 8, GPUModel: "NVIDIA-H800",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:      v1.RDMAModeIB,
+				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+			},
+		},
+	}
+	ibPod := basePod()
+	applyInstanceTypeToPod(ibPod, ibIT, true)
+	if ibPod.Spec.HostNetwork || len(ibPod.Annotations) != 0 {
+		t.Fatalf("IB mode must not set hostNetwork or annotations: hostNet=%v ann=%+v", ibPod.Spec.HostNetwork, ibPod.Annotations)
+	}
+	if q := ibPod.Spec.Containers[0].Resources.Limits[instancetype.ResourceRDMA]; q.Value() != 1 {
+		t.Fatalf("IB mode rdma resource = %v, want 1", q.String())
+	}
 }

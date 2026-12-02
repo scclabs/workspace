@@ -51,6 +51,19 @@ type Gateway struct {
 // Enabled reports whether a gateway is configured.
 func (g Gateway) Enabled() bool { return g.Name != "" }
 
+// InstanceTypeRDMA configures default RDMA injection settings for synthesized
+// full-node GPU InstanceTypes on RDMA-capable nodes.
+type InstanceTypeRDMA struct {
+	// Mode selects HostNetwork (default, RoCE), Multus (RoCE CNI annotations), or IB (resources only).
+	Mode string `json:"mode,omitempty"`
+	// Resources declares extended RDMA device resources (e.g. rdma/hca: 1).
+	// When empty, NodeHardwareProbe detects rdma/* resources from Node.Status.Allocatable
+	// and falls back to rdma/hca: 1.
+	Resources corev1.ResourceList `json:"resources,omitempty"`
+	// Annotations declares Pod CNI annotations (e.g. Multus networks) injected when Mode is Multus.
+	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
 // InstanceTypes controls system resource reservation and naming style when
 // deriving InstanceType flavors from compute nodes.
 type InstanceTypes struct {
@@ -63,6 +76,9 @@ type InstanceTypes struct {
 	// CPU-only InstanceType names (e.g. "cpu-xeon-6530-8c32g") and binds their
 	// nodeSelector to that CPU label. Enable for heterogeneous CPU-only clusters.
 	IncludeCPUModelInName bool `json:"includeCPUModelInName,omitempty"`
+	// RDMA defines cluster-wide default RDMA settings applied to auto-synthesized
+	// full-node GPU InstanceTypes on RDMA-capable nodes.
+	RDMA InstanceTypeRDMA `json:"rdma,omitempty"`
 }
 
 // Network configures workspace isolation.
@@ -132,6 +148,21 @@ func Parse(data []byte) (*Config, error) {
 	}
 	defaultQuantity(&c.InstanceTypes.Reserved.CPU, "2")
 	defaultQuantity(&c.InstanceTypes.Reserved.Memory, "16Gi")
+	if c.InstanceTypes.RDMA.Mode == "" {
+		c.InstanceTypes.RDMA.Mode = "HostNetwork"
+	}
+	switch c.InstanceTypes.RDMA.Mode {
+	case "HostNetwork", "IB":
+	case "Multus":
+		if len(c.InstanceTypes.RDMA.Annotations) == 0 {
+			return nil, fmt.Errorf("instanceTypes.rdma.annotations is required when mode is Multus")
+		}
+	default:
+		return nil, fmt.Errorf(
+			"invalid instanceTypes.rdma.mode %q: must be HostNetwork, Multus, or IB",
+			c.InstanceTypes.RDMA.Mode,
+		)
+	}
 	if c.Network.DNSNamespace == "" {
 		c.Network.DNSNamespace = "kube-system"
 	}
