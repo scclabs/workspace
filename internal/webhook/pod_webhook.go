@@ -116,7 +116,8 @@ func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
 	// the node's allocatable memory. Init containers only count towards the
 	// Pod's effective request as max(init, sum(app)), so mirroring the flavor's
 	// CPU and memory reserves nothing extra. Extended resources (GPU, RDMA) are
-	// left to the main container.
+	// left to the main container. Native sidecars (restartPolicy: Always) are
+	// skipped: they run alongside the app containers and add to their sum.
 	initShape := corev1.ResourceList{}
 	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
 		if q, ok := flavor[name]; ok {
@@ -125,6 +126,9 @@ func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
 	}
 	for i := range pod.Spec.InitContainers {
 		c := &pod.Spec.InitContainers[i]
+		if isSidecar(c) {
+			continue
+		}
 		if len(c.Resources.Requests) == 0 && len(c.Resources.Limits) == 0 {
 			fillResources(&c.Resources, initShape)
 		}
@@ -153,6 +157,11 @@ func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
 		rc := runtimeClassNVIDIA
 		pod.Spec.RuntimeClassName = &rc
 	}
+}
+
+// isSidecar reports whether an init container is a native sidecar.
+func isSidecar(c *corev1.Container) bool {
+	return c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
 }
 
 // fillResources sets every flavor resource missing from the container's

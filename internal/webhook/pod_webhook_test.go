@@ -88,6 +88,7 @@ func TestPodMutator(t *testing.T) {
 				{Name: "sized", Image: "busybox", Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
 				}},
+				{Name: "sidecar", Image: "busybox", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)},
 			},
 			Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}},
 		},
@@ -121,6 +122,9 @@ func TestPodMutator(t *testing.T) {
 	}
 	if sized := mutated.Spec.InitContainers[1].Resources; len(sized.Requests) != 0 || len(sized.Limits) != 1 {
 		t.Fatalf("init container with its own resources was changed: %+v", sized)
+	}
+	if sidecar := mutated.Spec.InitContainers[2].Resources; len(sidecar.Requests) != 0 || len(sidecar.Limits) != 0 {
+		t.Fatalf("native sidecar must not get the flavor shape: %+v", sidecar)
 	}
 	if rc := mutated.Spec.RuntimeClassName; rc == nil || *rc != runtimeClassNVIDIA {
 		t.Fatalf("runtimeClassName = %v, want %s", rc, runtimeClassNVIDIA)
