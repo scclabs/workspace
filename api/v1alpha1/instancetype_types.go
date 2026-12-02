@@ -23,6 +23,44 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
+// RDMAMode defines how RDMA devices and network namespaces are wired into a Pod.
+// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
+type RDMAMode string
+
+const (
+	// RDMAModeHostNetwork is the default RoCE mode: injects RDMA extended resources
+	// and enables hostNetwork (with ClusterFirstWithHostNet DNS).
+	RDMAModeHostNetwork RDMAMode = "HostNetwork"
+	// RDMAModeMultus is the RoCE secondary-CNI mode: injects RDMA extended resources
+	// and Pod CNI annotations (e.g. Multus networks).
+	RDMAModeMultus RDMAMode = "Multus"
+	// RDMAModeIB is the InfiniBand mode: injects RDMA extended resources only.
+	RDMAModeIB RDMAMode = "IB"
+)
+
+// InstanceTypeRDMASpec configures Pod-level RDMA injection for full-node GPU InstanceTypes
+// when a Pod explicitly opts in via workspace.scclabs.dev/rdma=true.
+// +kubebuilder:validation:XValidation:rule="size(self.resources) > 0 && self.resources.all(k, !(k in ['cpu', 'memory', 'ephemeral-storage', 'nvidia.com/gpu']) && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))",message="rdma.resources must declare at least one positive RDMA extended resource"
+// +kubebuilder:validation:XValidation:rule="self.mode == 'Multus' || !has(self.annotations) || size(self.annotations) == 0",message="rdma.annotations is only allowed when mode is Multus"
+// +kubebuilder:validation:XValidation:rule="self.mode != 'Multus' || (has(self.annotations) && size(self.annotations) > 0)",message="rdma.annotations is required when mode is Multus"
+type InstanceTypeRDMASpec struct {
+	// mode selects HostNetwork (default, RoCE), Multus (RoCE secondary CNI), or IB (resources only).
+	// +kubebuilder:default=HostNetwork
+	// +optional
+	Mode RDMAMode `json:"mode,omitempty"`
+	// resources declares extended RDMA device resources (e.g. rdma/hca: 1) injected
+	// into the main container's requests and limits in all modes.
+	// +required
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=8
+	Resources map[corev1.ResourceName]resource.Quantity `json:"resources"`
+	// annotations declares Pod CNI annotations (e.g. k8s.v1.cni.cncf.io/networks)
+	// injected when mode is Multus.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=32
+	Annotations map[string]string `json:"annotations,omitempty"`
+}
+
 // InstanceTypeSpec defines the compute shape of one selectable hardware flavor.
 // It is a statically declared catalog entry: validation happens at admission
 // time through CEL, so no controller or status is required.
@@ -48,9 +86,10 @@ type InstanceTypeSpec struct {
 	// ephemeralStorage is the local scratch disk size, e.g. "2Ti".
 	// +optional
 	EphemeralStorage *resource.Quantity `json:"ephemeralStorage,omitempty"`
-	// rdma requests one RDMA device via the rdma/hca extended resource.
+	// rdma defines RDMA injection settings for full-node GPU flavors, activated
+	// when a Pod explicitly sets workspace.scclabs.dev/rdma=true.
 	// +optional
-	RDMA bool `json:"rdma,omitempty"`
+	RDMA *InstanceTypeRDMASpec `json:"rdma,omitempty"`
 	// nodeSelector pins the flavor to matching nodes.
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
@@ -67,6 +106,7 @@ type InstanceTypeSpec struct {
 // +kubebuilder:printcolumn:name="Memory",type=string,JSONPath=`.spec.memory`
 // +kubebuilder:printcolumn:name="GPU",type=integer,JSONPath=`.spec.gpu`
 // +kubebuilder:printcolumn:name="GPUModel",type=string,JSONPath=`.spec.gpuModel`
+// +kubebuilder:printcolumn:name="RDMA",type=string,JSONPath=`.spec.rdma.mode`
 
 // InstanceType is a compute flavor specification synthesized from cluster nodes or declared by admins.
 type InstanceType struct {

@@ -146,7 +146,8 @@ Workspace 的 `spot` 队列按上述顺序编排 Flavor 瀑布流，并配置：
 | `workspace.scclabs.dev/instance-type` | Pod 上声明使用的 `InstanceType` 名称 |
 | `workspace.scclabs.dev/gpu-model` | 归一化加速卡型号（如 `h800`、`5090`、`a100`、`cpu`） |
 | `workspace.scclabs.dev/cpu-model` | 可选，多型号纯 CPU 集群上的节点 CPU 型号标签 |
-| `workspace.scclabs.dev/rdma` | 节点或 Flavor 是否具备 RDMA 网络（`"true"` / `"false"`） |
+| `workspace.scclabs.dev/rdma` | 节点或 Flavor 是否具备 RDMA 网络（`"true"` / `"false"`）；Pod 上设为 `"true"` 显式开启 RDMA 注入 |
+| `workspace.scclabs.dev/rdma-mode` | 可选，节点级覆盖自动合成 RDMA 规格的模式（`HostNetwork` / `Multus` / `IB`） |
 | `workspace.scclabs.dev/provisioning` | 互斥物理供给层（`ondemand` / `tidal` / `iaas-spot` / `shared-devbox`） |
 | `workspace.scclabs.dev/pool` | 节点所属显式物理池名称 |
 | `workspace.scclabs.dev/auto-pool` | 节点所属自动合成弹性池名称（如 `elastic-5090-rdma`） |

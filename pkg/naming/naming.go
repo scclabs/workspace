@@ -28,8 +28,11 @@ const (
 	LabelCPUModel = "workspace.scclabs.dev/cpu-model"
 	// GPUModelCPU marks CPU-only nodes and flavors on LabelGPUModel.
 	GPUModelCPU = "cpu"
-	// LabelNetworkRDMA records whether a Node or ResourceFlavor has RDMA fabric ("true" | "false").
+	// LabelNetworkRDMA marks RDMA fabric on Nodes/ResourceFlavors ("true" | "false")
+	// and explicitly enables RDMA injection on Pods ("true" | "false").
 	LabelNetworkRDMA = "workspace.scclabs.dev/rdma"
+	// LabelRDMAMode optionally overrides the synthesized RDMA mode ("HostNetwork" | "Multus" | "IB") per Node.
+	LabelRDMAMode = "workspace.scclabs.dev/rdma-mode"
 	// LabelCapacityProvisioning records the mutually exclusive physical provisioning tier on Nodes and ResourceFlavors.
 	LabelCapacityProvisioning = "workspace.scclabs.dev/provisioning"
 	// LabelQueueClass distinguishes logical workspace queues ("OnDemand" | "Spot").

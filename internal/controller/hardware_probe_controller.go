@@ -86,9 +86,33 @@ func (r *NodeHardwareProbeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return reqs
 	})
+	configChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		if r.Config != nil {
+			r.Config.Invalidate()
+		}
+		var list corev1.NodeList
+		if err := r.List(ctx, &list); err != nil {
+			return nil
+		}
+		reqs := make([]reconcile.Request, 0, len(list.Items))
+		for i := range list.Items {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: list.Items[i].Name}})
+		}
+		return reqs
+	})
+	isPlatformConfig := predicate.NewPredicateFuncs(func(o client.Object) bool {
+		if o.GetName() != platform.ConfigMapName {
+			return false
+		}
+		if r.Config != nil && r.Config.Namespace != "" {
+			return o.GetNamespace() == r.Config.Namespace
+		}
+		return true
+	})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Node{}, builder.WithPredicates(nodeChanged)).
 		Watches(&v1.ResourcePool{}, allNodes, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
 		Named("hardware-probe").
 		Complete(r)
 }
@@ -446,9 +470,9 @@ func autoElasticPoolIdentity(node *corev1.Node) (poolName, displayName, gpuSlug 
 	return "elastic-" + slug, fmt.Sprintf("Public Elastic Pool (%s)", displayModel), slug, false
 }
 
-// ensureHardwareInstanceTypes probes the given nodes' physical hardware and
-// creates missing sliced InstanceType CRDs. Existing InstanceTypes are never
-// overwritten so manual administrator adjustments are preserved.
+// ensureHardwareInstanceTypes probes the given nodes' physical hardware, creates
+// missing sliced InstanceType CRDs, and keeps RDMA settings in sync on existing
+// auto-managed full-node InstanceTypes without overwriting manual admin edits.
 func ensureHardwareInstanceTypes(
 	ctx context.Context,
 	c client.Client,
@@ -462,6 +486,18 @@ func ensureHardwareInstanceTypes(
 		var existing v1.InstanceType
 		err := c.Get(ctx, client.ObjectKey{Name: it.Name}, &existing)
 		if err == nil {
+			if existing.Annotations[naming.AnnotationAutoManaged] != valueTrue ||
+				it.Spec.RDMA == nil ||
+				equality.Semantic.DeepEqual(existing.Spec.RDMA, it.Spec.RDMA) {
+				continue
+			}
+			orig := existing.DeepCopy()
+			existing.Spec.RDMA = it.Spec.RDMA.DeepCopy()
+			if err := c.Patch(ctx, &existing, client.MergeFrom(orig)); err != nil {
+				errs = append(errs, fmt.Errorf("sync instancetype %s rdma: %w", it.Name, err))
+				continue
+			}
+			log.Info("Synced auto-managed InstanceType RDMA", "instancetype", it.Name, "mode", it.Spec.RDMA.Mode)
 			continue
 		}
 		if !apierrors.IsNotFound(err) {

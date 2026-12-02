@@ -13,9 +13,12 @@
 
 ### 自动生成与手动定制
 
-- `NodeHardwareProbeReconciler` 发现新计算节点后，会扣除系统预留（默认 `2C / 16Gi`）并按整机卡数自动创建初始 `InstanceType`（例如 `gpu-5090-rdma-1x/2x/4x/8x` 及 `cpu-8c32g` 等 CPU 阶梯规格）。
+- `NodeHardwareProbeReconciler` 发现新计算节点后，会扣除系统预留（默认 `2C / 16Gi`）并按整机卡数自动创建初始 `InstanceType`（例如 `gpu-5090-1x/2x/4x/8x` 及 `cpu-8c32g` 等 CPU 阶梯规格）。
+- **RDMA 只挂在满卡规格上**：只有整机满卡规格（如 `gpu-h800-8x`）会在 RDMA 节点上写入 `spec.rdma`，子切片规格（`1x/2x/4x`）不声明 RDMA，避免半卡负载占用整机 RDMA 设备。
 - **多型号纯 CPU 集群开关**：在平台配置 `workspace-platform` 中设置 `instanceTypes.includeCPUModelInName: true` 时，若纯 CPU 节点带有 `workspace.scclabs.dev/cpu-model`、`node.kubernetes.io/cpu` 或 `scclabs.dev/cpu` 标签，自动生成的名称将包含归一化 CPU 型号（例如 `cpu-xeon-6530-8c32g`），并自动绑定对应 `spec.nodeSelector`。
 - **不覆盖原则**：控制器仅创建尚不存在的 `InstanceType`，管理员可以安全修改已生成的规格或创建自定义规格。
+
+> **从 0.10.x 升级**：`spec.rdma` 已从 bool 变为对象，自动生成的名称也不再带 `-rdma` 后缀。升级前请删除带 `rdma: true` 的存量 `InstanceType`（尤其是 `workspace.scclabs.dev/auto-managed: "true"` 的 `gpu-<型号>-rdma-*`）。探测控制器不会在启动时全量重放节点，删除后需触发一次节点标签/可分配资源变更或 `ResourcePool` generation 变更，才会按新规则重建。
 
 ### 示例 YAML
 
@@ -31,7 +34,13 @@ spec:
   gpu: 4                          # 可选，GPU 卡数（0 或省略表示纯 CPU）
   gpuModel: h800                  # 可选；gpu > 0 时必填，gpu == 0 时禁止填写
   ephemeralStorage: 1Ti           # 可选，本地临时盘上限
-  rdma: true                      # 可选，为 true 时请求 rdma/hca: 1
+  rdma:                           # 可选，声明后 Pod 需显式设置 workspace.scclabs.dev/rdma=true 才注入
+    mode: HostNetwork             # HostNetwork（缺省，RoCE 主机网络）| Multus（RoCE 二级 CNI）| IB
+    resources:                    # 必填，至少一个正的扩展资源，禁止覆盖 cpu/memory/ephemeral-storage/nvidia.com/gpu
+      rdma/hca: "1"
+    # mode: Multus 时 annotations 必填；其他模式禁止填写
+    # annotations:
+    #   k8s.v1.cni.cncf.io/networks: kube-system/roce-net
   nodeSelector:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
@@ -45,11 +54,12 @@ spec:
 
 ```bash
 kubectl get it
-# NAME               DISPLAY                                        CPU   MEMORY   GPU   GPUMODEL
-# gpu-5090-rdma-1x   1×NVIDIA-GeForce-RTX-5090 RDMA (15C / 123Gi)   15    123Gi    1     NVIDIA-GeForce-RTX-5090
+# NAME           DISPLAY                                    CPU   MEMORY   GPU   GPUMODEL                 RDMA
+# gpu-5090-1x    1×NVIDIA-GeForce-RTX-5090 (15C / 123Gi)    15    123Gi    1     NVIDIA-GeForce-RTX-5090
+# gpu-h800-8x    8×NVIDIA-GeForce-RTX-5090 (125C / 990Gi)   125   990Gi    8     NVIDIA-GeForce-RTX-5090  HostNetwork
 ```
 
-`cpu`/`memory` 必须为大于 0 的 Quantity；`gpuModel` 与 `gpu` 必须成对出现。违反上述 CEL 规则的对象会在准入阶段被直接拒绝。
+`cpu`/`memory` 必须为大于 0 的 Quantity；`gpuModel` 与 `gpu` 必须成对出现；`rdma.resources` 必须至少包含一个正的扩展资源。违反上述 CEL 规则的对象会在准入阶段被直接拒绝。
 
 ---
 
@@ -233,8 +243,13 @@ kubectl get ws team-llm -o jsonpath='{.status.queues}' | jq .
 1. **指定队列**：添加标签 `kueue.x-k8s.io/queue-name: ondemand | spot | <subQueue>`。
    - 若部署启用了 `--enable-webhook`，未声明队列标签的 Pod 会自动注入该 Workspace 的默认队列（`ondemand`）。
 2. **指定硬件规格（可选，配合 `--enable-webhook`）**：添加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`。
-   - `PodMutator` 会自动补齐首容器缺失的 `requests`/`limits`（含 `nvidia.com/gpu` 与 `rdma/hca`）、未声明资源的 InitContainer 的 CPU/内存（保持 `Guaranteed` QoS，不增加有效请求）、`nodeSelector`、`tolerations`，以及 NVIDIA GPU 规格下缺省的 `runtimeClassName: nvidia`。规格读取顺序为 Pod 标签优先、注解兜底。
+   - `PodMutator` 会自动补齐首容器缺失的 `requests`/`limits`（含 `nvidia.com/gpu`）、未声明资源的 InitContainer 的 CPU/内存（保持 `Guaranteed` QoS，不增加有效请求）、`nodeSelector`、`tolerations`，以及 NVIDIA GPU 规格下缺省的 `runtimeClassName: nvidia`。规格读取顺序为 Pod 标签优先、注解兜底。
    - Webhook 不挂载 `/dev/shm`：共享内存是工作负载的运行时偏好（按内存上限比例设置，如 DevBox `spec.shmSizePercent`，默认 50%），不属于硬件规格。
+   - **RDMA 需要显式开启**：在满卡 RDMA 规格（`spec.rdma` 非空）上添加标签（或注解）`workspace.scclabs.dev/rdma: "true"`，Webhook 才会注入 `spec.rdma.resources`、`nodeSelector["workspace.scclabs.dev/rdma"]="true"`，并按模式追加网络设置：
+     - `HostNetwork`（缺省）：开启 `hostNetwork: true`，并在未显式设置时把 `dnsPolicy` 设为 `ClusterFirstWithHostNet`；
+     - `Multus`：合并 `spec.rdma.annotations`（如 `k8s.v1.cni.cncf.io/networks`），不开启 `hostNetwork`；
+     - `IB`：只注入扩展资源与 `nodeSelector`。
+   - 未设置或设为 `"false"` 时不注入任何 RDMA 配置；在无 `spec.rdma` 的子切片规格上设为 `"true"` 会被准入拒绝。
 3. **选择优先级**：按业务等级指定 `priorityClassName`（`kp-infer-high` / `kp-devbox` / `kp-train` / `kp-tidal-batch` / `kp-spot-opportunistic`）。
 
 ```yaml
@@ -248,7 +263,8 @@ spec:
     metadata:
       labels:
         kueue.x-k8s.io/queue-name: ondemand
-        workspace.scclabs.dev/instance-type: gpu-5090-rdma-4x
+        workspace.scclabs.dev/instance-type: gpu-h800-8x
+        workspace.scclabs.dev/rdma: "true"   # 可选，显式开启该规格的 RDMA 注入
     spec:
       priorityClassName: kp-train
       restartPolicy: Never
@@ -281,6 +297,11 @@ data:
         cpu: "2"                      # 自动切片 InstanceType 时每节点预留系统 CPU
         memory: 16Gi                  # 自动切片 InstanceType 时每节点预留系统内存
       includeCPUModelInName: false    # 纯 CPU 多型号集群设为 true，名称将包含 CPU 型号并绑定 nodeSelector
+      rdma:                           # 可选：自动合成满卡 RDMA 规格的默认设置
+        mode: HostNetwork             # HostNetwork（缺省，RoCE）| Multus（RoCE 二级 CNI，annotations 必填）| IB
+        resources: {}                 # 留空时从节点 Allocatable 自动探测 rdma/* 资源，兜底 rdma/hca: 1
+        # annotations:                # mode: Multus 时必填，例如
+        #   k8s.v1.cni.cncf.io/networks: kube-system/roce-net
     storage:
       defaultTrashRetention: 168h
     network:

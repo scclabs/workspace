@@ -19,7 +19,7 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("default ingress port = %d, want 443", c.Ingress.Port)
 	}
 	if c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
-		c.InstanceTypes.IncludeCPUModelInName {
+		c.InstanceTypes.IncludeCPUModelInName || c.InstanceTypes.RDMA.Mode != "HostNetwork" {
 		t.Errorf("defaults: %+v", c.InstanceTypes)
 	}
 	if c.Network.SandboxNamespace != "agent-sandbox-system" {
@@ -66,5 +66,42 @@ podSecurity:
 	}
 	if c.Storage.DefaultTrashRetention != "72h" {
 		t.Errorf("defaultTrashRetention = %q, want 72h", c.Storage.DefaultTrashRetention)
+	}
+}
+
+func TestInstanceTypesRDMAConfig(t *testing.T) {
+	c, err := Parse([]byte(`
+instanceTypes:
+  rdma:
+    mode: Multus
+    resources:
+      rdma/rdma_shared_device_a: "1"
+    annotations:
+      k8s.v1.cni.cncf.io/networks: kube-system/roce-net
+`))
+	if err != nil {
+		t.Fatalf("valid Multus config rejected: %v", err)
+	}
+	if c.InstanceTypes.RDMA.Mode != "Multus" ||
+		c.InstanceTypes.RDMA.Annotations["k8s.v1.cni.cncf.io/networks"] != "kube-system/roce-net" {
+		t.Fatalf("unexpected rdma config: %+v", c.InstanceTypes.RDMA)
+	}
+	if q := c.InstanceTypes.RDMA.Resources["rdma/rdma_shared_device_a"]; q.Value() != 1 {
+		t.Fatalf("unexpected rdma resource: %+v", c.InstanceTypes.RDMA.Resources)
+	}
+
+	if _, err := Parse([]byte(`
+instanceTypes:
+  rdma:
+    mode: Multus
+`)); err == nil {
+		t.Fatal("expected Multus without annotations to fail Parse")
+	}
+	if _, err := Parse([]byte(`
+instanceTypes:
+  rdma:
+    mode: InvalidMode
+`)); err == nil {
+		t.Fatal("expected invalid rdma mode to fail Parse")
 	}
 }
