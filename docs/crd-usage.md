@@ -18,6 +18,8 @@
 - **多型号纯 CPU 集群开关**：在平台配置 `workspace-platform` 中设置 `instanceTypes.includeCPUModelInName: true` 时，若纯 CPU 节点带有 `workspace.scclabs.dev/cpu-model`、`node.kubernetes.io/cpu` 或 `scclabs.dev/cpu` 标签，自动生成的名称将包含归一化 CPU 型号（例如 `cpu-xeon-6530-8c32g`），并自动绑定对应 `spec.nodeSelector`。
 - **不覆盖原则**：控制器仅创建尚不存在的 `InstanceType`，管理员可以安全修改已生成的规格或创建自定义规格。
 
+> **从 0.10.x 升级**：`spec.rdma` 已从 bool 变为对象，自动生成的名称也不再带 `-rdma` 后缀。升级前请删除带 `rdma: true` 的存量 `InstanceType`（尤其是 `workspace.scclabs.dev/auto-managed: "true"` 的 `gpu-<型号>-rdma-*`）。探测控制器不会在启动时全量重放节点，删除后需触发一次节点标签/可分配资源变更或 `ResourcePool` generation 变更，才会按新规则重建。
+
 ### 示例 YAML
 
 ```yaml
