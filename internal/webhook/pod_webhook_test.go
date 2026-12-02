@@ -49,7 +49,6 @@ func testScheme(t *testing.T) *runtime.Scheme {
 
 func TestPodMutator(t *testing.T) {
 	s := testScheme(t)
-	shm32 := resource.MustParse("32Gi")
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
 	}
@@ -65,7 +64,6 @@ func TestPodMutator(t *testing.T) {
 			GPU:          4,
 			GPUModel:     "NVIDIA-H800",
 			RDMA:         true,
-			SharedMemory: &shm32,
 			NodeSelector: map[string]string{naming.LabelGPUModel: "h800"},
 			Tolerations: []corev1.Toleration{{
 				Key:      naming.TaintDedicatedPool,
@@ -84,7 +82,16 @@ func TestPodMutator(t *testing.T) {
 			Name: "train-0", Namespace: "team-a",
 			Labels: map[string]string{naming.LabelInstanceType: "gpu-h800-rdma-4x"},
 		},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "install", Image: "busybox"},
+				{Name: "sized", Image: "busybox", Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+				}},
+				{Name: "sidecar", Image: "busybox", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)},
+			},
+			Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}},
+		},
 	}
 	raw, _ := json.Marshal(pod)
 	resp := m.Handle(context.Background(), admission.Request{
@@ -95,6 +102,52 @@ func TestPodMutator(t *testing.T) {
 	})
 	if !resp.Allowed || len(resp.Patches) == 0 {
 		t.Fatalf("expected allowed + patches, got allowed=%v patches=%v result=%+v", resp.Allowed, resp.Patches, resp.Result)
+	}
+
+	mutated := pod.DeepCopy()
+	applyInstanceTypeToPod(mutated, it)
+	main := mutated.Spec.Containers[0].Resources
+	if q := main.Limits[instancetype.ResourceGPU]; q.Value() != 4 {
+		t.Fatalf("main container GPU limit = %v, want 4", q.String())
+	}
+	if q := main.Limits[corev1.ResourceMemory]; q.Cmp(resource.MustParse("256Gi")) != 0 {
+		t.Fatalf("main container memory limit = %v, want 256Gi", q.String())
+	}
+	install := mutated.Spec.InitContainers[0].Resources
+	for _, list := range []corev1.ResourceList{install.Requests, install.Limits} {
+		if len(list) != 2 || list.Cpu().Cmp(resource.MustParse("32")) != 0 ||
+			list.Memory().Cmp(resource.MustParse("256Gi")) != 0 {
+			t.Fatalf("init container resources = %+v, want cpu=32 memory=256Gi only", install)
+		}
+	}
+	if sized := mutated.Spec.InitContainers[1].Resources; len(sized.Requests) != 0 || len(sized.Limits) != 1 {
+		t.Fatalf("init container with its own resources was changed: %+v", sized)
+	}
+	if sidecar := mutated.Spec.InitContainers[2].Resources; len(sidecar.Requests) != 0 || len(sidecar.Limits) != 0 {
+		t.Fatalf("native sidecar must not get the flavor shape: %+v", sidecar)
+	}
+	if rc := mutated.Spec.RuntimeClassName; rc == nil || *rc != runtimeClassNVIDIA {
+		t.Fatalf("runtimeClassName = %v, want %s", rc, runtimeClassNVIDIA)
+	}
+	for _, v := range mutated.Spec.Volumes {
+		if v.EmptyDir != nil && v.EmptyDir.Medium == corev1.StorageMediumMemory {
+			t.Fatalf("webhook must not add a /dev/shm volume, got %+v", v)
+		}
+	}
+
+	explicit := pod.DeepCopy()
+	explicit.Spec.RuntimeClassName = new("custom")
+	applyInstanceTypeToPod(explicit, it)
+	if *explicit.Spec.RuntimeClassName != "custom" {
+		t.Fatalf("explicit runtimeClassName overwritten: %s", *explicit.Spec.RuntimeClassName)
+	}
+
+	cpuOnly := pod.DeepCopy()
+	applyInstanceTypeToPod(cpuOnly, &v1.InstanceType{Spec: v1.InstanceTypeSpec{
+		CPU: resource.MustParse("4"), Memory: resource.MustParse("16Gi"),
+	}})
+	if cpuOnly.Spec.RuntimeClassName != nil {
+		t.Fatalf("CPU flavor set runtimeClassName %q", *cpuOnly.Spec.RuntimeClassName)
 	}
 
 	// Unknown InstanceType is denied.

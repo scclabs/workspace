@@ -109,14 +109,6 @@ spec:
                 description: rdma requests one RDMA device via the rdma/hca extended
                   resource.
                 type: boolean
-              sharedMemory:
-                anyOf:
-                - type: integer
-                - type: string
-                description: sharedMemory is the recommended /dev/shm size for workloads
-                  using this instance type.
-                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                x-kubernetes-int-or-string: true
               tolerations:
                 description: tolerations carry the pool/bare-metal tolerations this
                   flavor requires.

@@ -38,12 +38,14 @@ import (
 
 const (
 	labelKueueQueueName = "kueue.x-k8s.io/queue-name"
-	dshmVolumeName      = "dshm"
-	dshmMountPath       = "/dev/shm"
+	// runtimeClassNVIDIA is the RuntimeClass that exposes NVIDIA GPUs to a container.
+	runtimeClassNVIDIA = "nvidia"
 )
 
-// PodMutator defaults container resources, node selectors, tolerations,
-// /dev/shm mounts, and Kueue queue labels from an InstanceType on managed Workspace Pods.
+// PodMutator defaults container resources, node selectors, tolerations, the
+// GPU RuntimeClass, and Kueue queue labels from an InstanceType on managed
+// Workspace Pods. /dev/shm is the workload's own concern: an InstanceType
+// describes hardware, not how much of its memory a workload keeps in tmpfs.
 type PodMutator struct {
 	Client  client.Reader
 	Decoder admission.Decoder
@@ -105,17 +107,30 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 }
 
 func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
+	flavor := instancetype.ResourceList(&it.Spec)
 	if len(pod.Spec.Containers) > 0 {
-		c := &pod.Spec.Containers[0]
-		if c.Resources.Requests == nil {
-			c.Resources.Requests = corev1.ResourceList{}
+		fillResources(&pod.Spec.Containers[0].Resources, flavor)
+	}
+	// An init container without CPU/memory leaves the Pod Burstable, so kubelet
+	// no longer knows a Pod memory limit and sizes memory-backed emptyDirs to
+	// the node's allocatable memory. Init containers only count towards the
+	// Pod's effective request as max(init, sum(app)), so mirroring the flavor's
+	// CPU and memory reserves nothing extra. Extended resources (GPU, RDMA) are
+	// left to the main container. Native sidecars (restartPolicy: Always) are
+	// skipped: they run alongside the app containers and add to their sum.
+	initShape := corev1.ResourceList{}
+	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		if q, ok := flavor[name]; ok {
+			initShape[name] = q
 		}
-		if c.Resources.Limits == nil {
-			c.Resources.Limits = corev1.ResourceList{}
+	}
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		if isSidecar(c) {
+			continue
 		}
-		for resName, qty := range instancetype.ResourceList(&it.Spec) {
-			setResourceIfMissing(c.Resources.Requests, resName, qty)
-			setResourceIfMissing(c.Resources.Limits, resName, qty)
+		if len(c.Resources.Requests) == 0 && len(c.Resources.Limits) == 0 {
+			fillResources(&c.Resources, initShape)
 		}
 	}
 
@@ -134,11 +149,36 @@ func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType) {
 		tol := it.Spec.Tolerations[i]
 		if !hasToleration(pod.Spec.Tolerations, tol.Key) {
 			pod.Spec.Tolerations = append(pod.Spec.Tolerations, tol)
-			continue
 		}
 	}
-	if it.Spec.SharedMemory != nil && !it.Spec.SharedMemory.IsZero() && len(pod.Spec.Containers) > 0 {
-		ensureShmMount(pod, it.Spec.SharedMemory.DeepCopy())
+
+	if it.Spec.GPU > 0 && pod.Spec.RuntimeClassName == nil &&
+		instancetype.GPUResourceName(it.Spec.GPUModel) == instancetype.ResourceGPU {
+		rc := runtimeClassNVIDIA
+		pod.Spec.RuntimeClassName = &rc
+	}
+}
+
+// isSidecar reports whether an init container is a native sidecar.
+func isSidecar(c *corev1.Container) bool {
+	return c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
+}
+
+// fillResources sets every flavor resource missing from the container's
+// requests and limits.
+func fillResources(res *corev1.ResourceRequirements, flavor corev1.ResourceList) {
+	if len(flavor) == 0 {
+		return
+	}
+	if res.Requests == nil {
+		res.Requests = corev1.ResourceList{}
+	}
+	if res.Limits == nil {
+		res.Limits = corev1.ResourceList{}
+	}
+	for name, qty := range flavor {
+		setResourceIfMissing(res.Requests, name, qty)
+		setResourceIfMissing(res.Limits, name, qty)
 	}
 }
 
@@ -155,37 +195,6 @@ func hasToleration(tols []corev1.Toleration, key string) bool {
 		}
 	}
 	return false
-}
-
-func ensureShmMount(pod *corev1.Pod, size resource.Quantity) {
-	for _, vm := range pod.Spec.Containers[0].VolumeMounts {
-		if vm.MountPath == dshmMountPath {
-			return
-		}
-	}
-	hasVol := false
-	for _, v := range pod.Spec.Volumes {
-		if v.Name == dshmVolumeName {
-			hasVol = true
-			break
-		}
-	}
-	if !hasVol {
-		sz := size
-		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
-			Name: dshmVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{
-					Medium:    corev1.StorageMediumMemory,
-					SizeLimit: &sz,
-				},
-			},
-		})
-	}
-	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
-		Name:      dshmVolumeName,
-		MountPath: dshmMountPath,
-	})
 }
 
 func workspaceForNamespace(ctx context.Context, c client.Reader, nsName string) (string, error) {

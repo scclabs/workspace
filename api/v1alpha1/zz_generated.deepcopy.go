@@ -94,11 +94,6 @@ func (in *InstanceTypeSpec) DeepCopyInto(out *InstanceTypeSpec) {
 		x := (*in).DeepCopy()
 		*out = &x
 	}
-	if in.SharedMemory != nil {
-		in, out := &in.SharedMemory, &out.SharedMemory
-		x := (*in).DeepCopy()
-		*out = &x
-	}
 	if in.NodeSelector != nil {
 		in, out := &in.NodeSelector, &out.NodeSelector
 		*out = make(map[string]string, len(*in))

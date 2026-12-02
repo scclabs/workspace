@@ -9,7 +9,7 @@
 
 ## 1. `InstanceType`（简称 `it`，集群级）
 
-`InstanceType` 定义平台对外暴露的硬件规格目录（CPU、内存、GPU、RDMA、`/dev/shm`、节点选择器与容忍度）。它是纯静态目录：没有控制器、没有 status，规格校验由 CRD 的 CEL 规则在准入时完成。
+`InstanceType` 定义平台对外暴露的硬件规格目录（CPU、内存、GPU、RDMA、节点选择器与容忍度）。它是纯静态目录：没有控制器、没有 status，规格校验由 CRD 的 CEL 规则在准入时完成。
 
 ### 自动生成与手动定制
 
@@ -31,7 +31,6 @@ spec:
   gpu: 4                          # 可选，GPU 卡数（0 或省略表示纯 CPU）
   gpuModel: h800                  # 可选；gpu > 0 时必填，gpu == 0 时禁止填写
   ephemeralStorage: 1Ti           # 可选，本地临时盘上限
-  sharedMemory: 256Gi             # 可选，Webhook 自动挂载的 /dev/shm 内存盘大小
   rdma: true                      # 可选，为 true 时请求 rdma/hca: 1
   nodeSelector:
     workspace.scclabs.dev/gpu-model: h800
@@ -50,7 +49,7 @@ kubectl get it
 # gpu-5090-rdma-1x   1×NVIDIA-GeForce-RTX-5090 RDMA (15C / 123Gi)   15    123Gi    1     NVIDIA-GeForce-RTX-5090
 ```
 
-`cpu`/`memory`/`ephemeralStorage`/`sharedMemory` 必须为大于 0 的 Quantity；`gpuModel` 与 `gpu` 必须成对出现。违反上述 CEL 规则的对象会在准入阶段被直接拒绝。
+`cpu`/`memory` 必须为大于 0 的 Quantity；`gpuModel` 与 `gpu` 必须成对出现。违反上述 CEL 规则的对象会在准入阶段被直接拒绝。
 
 ---
 
@@ -234,7 +233,8 @@ kubectl get ws team-llm -o jsonpath='{.status.queues}' | jq .
 1. **指定队列**：添加标签 `kueue.x-k8s.io/queue-name: ondemand | spot | <subQueue>`。
    - 若部署启用了 `--enable-webhook`，未声明队列标签的 Pod 会自动注入该 Workspace 的默认队列（`ondemand`）。
 2. **指定硬件规格（可选，配合 `--enable-webhook`）**：添加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`。
-   - `PodMutator` 会自动补齐首容器缺失的 `requests`/`limits`（含 `nvidia.com/gpu` 与 `rdma/hca`）、`nodeSelector`、`tolerations` 以及基于内存的 `/dev/shm` 空目录挂载。
+   - `PodMutator` 会自动补齐首容器缺失的 `requests`/`limits`（含 `nvidia.com/gpu` 与 `rdma/hca`）、未声明资源的 InitContainer 的 CPU/内存（保持 `Guaranteed` QoS，不增加有效请求）、`nodeSelector`、`tolerations`，以及 NVIDIA GPU 规格下缺省的 `runtimeClassName: nvidia`。规格读取顺序为 Pod 标签优先、注解兜底。
+   - Webhook 不挂载 `/dev/shm`：共享内存是工作负载的运行时偏好（按内存上限比例设置，如 DevBox `spec.shmSizePercent`，默认 50%），不属于硬件规格。
 3. **选择优先级**：按业务等级指定 `priorityClassName`（`kp-infer-high` / `kp-devbox` / `kp-train` / `kp-tidal-batch` / `kp-spot-opportunistic`）。
 
 ```yaml
@@ -280,7 +280,6 @@ data:
       reserved:
         cpu: "2"                      # 自动切片 InstanceType 时每节点预留系统 CPU
         memory: 16Gi                  # 自动切片 InstanceType 时每节点预留系统内存
-      sharedMemoryPerGPU: 64Gi        # 每张 GPU 默认推荐的 /dev/shm 大小
       includeCPUModelInName: false    # 纯 CPU 多型号集群设为 true，名称将包含 CPU 型号并绑定 nodeSelector
     storage:
       defaultTrashRetention: 168h

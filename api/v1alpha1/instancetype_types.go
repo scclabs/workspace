@@ -48,9 +48,6 @@ type InstanceTypeSpec struct {
 	// ephemeralStorage is the local scratch disk size, e.g. "2Ti".
 	// +optional
 	EphemeralStorage *resource.Quantity `json:"ephemeralStorage,omitempty"`
-	// sharedMemory is the recommended /dev/shm size for workloads using this instance type.
-	// +optional
-	SharedMemory *resource.Quantity `json:"sharedMemory,omitempty"`
 	// rdma requests one RDMA device via the rdma/hca extended resource.
 	// +optional
 	RDMA bool `json:"rdma,omitempty"`

@@ -10,7 +10,7 @@
 
 | 层次 | 核心对象 | 职责边界 |
 | :--- | :--- | :--- |
-| **硬件规格目录** | `InstanceType`（`it`） | 定义可选算力切片（CPU、内存、GPU、RDMA、`/dev/shm`、节点选择器与容忍度）；规格由 CEL 准入校验，并供 Webhook 做 Pod 默认注入。 |
+| **硬件规格目录** | `InstanceType`（`it`） | 定义可选算力切片（CPU、内存、GPU、RDMA、节点选择器与容忍度）；规格由 CEL 准入校验，并供 Webhook 做 Pod 默认注入。 |
 | **纯物理供给** | `ResourcePool`（`rp`） | 管理物理节点归属、污点权属同步、昼夜潮汐（Tidal）排空状态机、N+1 热备预留与单节点离散槽位（`nodeSlots`），不耦合任何租户配额。 |
 | **全局算力调度与借用** | **Kueue**（`Cohort` / `ResourceFlavor` / `ClusterQueue`） | 唯一负责 CPU / 内存 / GPU 配额、保底（Nominal）、跨租户借用（Borrowing）、保底夺回（Reclaim）与 Spot 瀑布流回退。 |
 | **租户边界与环境** | `Workspace`（`ws`） | 维护租户 Namespace、PodSecurity、网络隔离（Cilium / 标准 NetworkPolicy）、**按需非算力 `ResourceQuota`**，并将租户算力意图投影为 Kueue 队列树（Volume 由独立存储接口管理）。 |
@@ -55,7 +55,7 @@ flowchart TD
   - `spec.resourcePools`：ClusterQueue 只包含所列池提供的（硬件族, 供给方式）Flavor，Kueue 不会把负载放到其他池（保底所在的硬件族始终保留）；
   - `spec.storagePools`：ResourceQuota 把集群中其他 StorageClass 的 `persistentvolumeclaims` 置 0。
 - **可选准入 Webhook（`--enable-webhook`）**：
-  - `PodMutator`（`/mutate--v1-pod`）：自动补齐默认 `kueue.x-k8s.io/queue-name`（默认 `ondemand`），并根据 `workspace.scclabs.dev/instance-type` 注入容器资源请求/限制、`nodeSelector`、`tolerations` 与基于内存的 `/dev/shm` 空目录挂载。
+  - `PodMutator`（`/mutate--v1-pod`）：自动补齐默认 `kueue.x-k8s.io/queue-name`（默认 `ondemand`），并根据 `workspace.scclabs.dev/instance-type` 注入容器资源请求/限制（含未声明资源的 InitContainer 的 CPU/内存）、`nodeSelector`、`tolerations` 与 NVIDIA GPU 的 `runtimeClassName`；`/dev/shm` 由工作负载自行声明。
 
 ---
 
