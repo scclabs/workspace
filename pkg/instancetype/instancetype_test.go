@@ -153,6 +153,22 @@ func TestSynthesizeRDMAModesAndNodeOverrides(t *testing.T) {
 	if a100 == nil || a100.Spec.RDMA == nil || a100.Spec.RDMA.Mode != v1.RDMAModeIB || len(a100.Spec.RDMA.Annotations) != 0 {
 		t.Fatalf("expected node label override to IB without annotations, got %+v", a100)
 	}
+
+	gotNames := ClusterRDMAResourceNames([]corev1.Node{*nonRDMANode, *roceNode, *ibNode}, platform.InstanceTypeRDMA{
+		Resources: corev1.ResourceList{
+			"nvidia.com/roce": resource.MustParse("1"),
+			"rdma/ib_hca":     resource.MustParse("1"),
+		},
+	})
+	wantNames := []string{"nvidia.com/roce", "rdma/ib_hca", "rdma/rdma_shared_device_a"}
+	if len(gotNames) != len(wantNames) {
+		t.Fatalf("ClusterRDMAResourceNames = %v, want %v", gotNames, wantNames)
+	}
+	for i := range wantNames {
+		if gotNames[i] != wantNames[i] {
+			t.Fatalf("ClusterRDMAResourceNames[%d] = %q, want %q", i, gotNames[i], wantNames[i])
+		}
+	}
 }
 
 func TestSynthesizeCPUInstanceTypesWithModelSwitch(t *testing.T) {

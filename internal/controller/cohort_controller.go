@@ -30,6 +30,7 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -75,13 +76,17 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // installed and enabled.
 func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 
-	var defaultHotSpare int32
+	var (
+		defaultHotSpare int32
+		rdmaCfg         platform.InstanceTypeRDMA
+	)
 	if r.Config != nil {
 		cfg, err := r.Config.Get(ctx)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		defaultHotSpare = cfg.DefaultHotSpareNodes
+		rdmaCfg = cfg.InstanceTypes.RDMA
 	}
 
 	var (
@@ -118,7 +123,8 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		})
 	}
 
-	if err := apply(ctx, r.Client, kf.RootCohort(naming.RootCohort, cohortFlavors)); err != nil {
+	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, rdmaCfg)
+	if err := apply(ctx, r.Client, kf.RootCohort(naming.RootCohort, cohortFlavors, extraResources...)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("apply Cohort %s: %w", naming.RootCohort, err)
 	}
 	return ctrl.Result{}, nil

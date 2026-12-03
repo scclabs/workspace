@@ -17,10 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -131,7 +133,6 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	} else {
 		cfg, _ = platform.Parse(nil)
 	}
-
 	var node corev1.Node
 	nodeErr := r.Get(ctx, req.NamespacedName, &node)
 	if nodeErr != nil && !apierrors.IsNotFound(nodeErr) {
@@ -500,6 +501,9 @@ func reconcileHardwareInstanceTypes(
 		nodes = append(nodes, n)
 	}
 
+	slices.SortFunc(nodes, func(a, b *corev1.Node) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 	candidates := instancetype.SynthesizeInstanceTypesFromNodes(nodes, cfg)
 	desired := make(map[string]bool, len(candidates))
 	var errs []error

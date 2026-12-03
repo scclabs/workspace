@@ -152,6 +152,8 @@ func (r *WorkspaceReconciler) reconcileQueues(
 	liveQueues := make([]v1.QueueStatus, 0, len(desired))
 	var onDemandUsage map[string]int32
 
+	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, cfg.InstanceTypes.RDMA)
+
 	for i := range desired {
 		dq := &desired[i]
 		cqName := naming.QueueClusterQueue(ns, dq.Name)
@@ -169,6 +171,7 @@ func (r *WorkspaceReconciler) reconcileQueues(
 			BorrowMaxPriorityThreshold: dq.BorrowMaxPriorityThreshold,
 			FlavorFungibility:          dq.FlavorFungibility,
 			AdmissionChecks:            dq.AdmissionChecks,
+			ExtraResources:             extraResources,
 			OwnerReferences:            ownerRefs,
 		})
 		if err := apply(ctx, r.Client, cq); err != nil {

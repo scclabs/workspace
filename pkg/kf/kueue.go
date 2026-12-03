@@ -2,6 +2,7 @@ package kf
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -69,28 +70,62 @@ type ClusterQueueOptions struct {
 	BorrowMaxPriorityThreshold *int32
 	FlavorFungibility          *FlavorFungibilitySpec
 	AdmissionChecks            []AdmissionCheckRule
+	ExtraResources             []string
 	OwnerReferences            []any
 }
 
-var uncappedResources = []struct {
+type uncappedResource struct {
 	name  string
 	quota string
-}{
+}
+
+var baseUncappedResources = []uncappedResource{
+	{string(instancetype.ResourceRDMA), "1000000"},
 	{"cpu", "1000000"},
 	{"memory", "1Ei"},
 	{"ephemeral-storage", "1Ei"},
 }
 
-func coveredResourcesList() []any {
-	covered := make([]any, 0, 1+len(uncappedResources))
+func mergedUncappedResources(extra []string) []uncappedResource {
+	if len(extra) == 0 {
+		return baseUncappedResources
+	}
+	seen := map[string]bool{
+		string(instancetype.ResourceGPU): true,
+	}
+	out := make([]uncappedResource, 0, len(baseUncappedResources)+len(extra))
+	for _, u := range baseUncappedResources {
+		seen[u.name] = true
+		out = append(out, u)
+	}
+	var added []string
+	for _, name := range extra {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		added = append(added, name)
+	}
+	slices.Sort(added)
+	for _, name := range added {
+		out = append(out, uncappedResource{name: name, quota: "1000000"})
+	}
+	return out
+}
+
+func coveredResourcesList(extra []string) []any {
+	uncapped := mergedUncappedResources(extra)
+	covered := make([]any, 0, 1+len(uncapped))
 	covered = append(covered, string(instancetype.ResourceGPU))
-	for _, u := range uncappedResources {
+	for _, u := range uncapped {
 		covered = append(covered, u.name)
 	}
 	return covered
 }
 
-func buildFlavorObjects(flavors []FlavorQuota, includeLimits bool) []any {
+func buildFlavorObjects(flavors []FlavorQuota, extra []string, includeLimits bool) []any {
+	uncapped := mergedUncappedResources(extra)
 	out := make([]any, 0, len(flavors))
 	for _, fq := range flavors {
 		nom := max(fq.NominalGPU, 0)
@@ -106,9 +141,9 @@ func buildFlavorObjects(flavors []FlavorQuota, includeLimits bool) []any {
 				gpuQuota[keyLendingLimit] = int64(*fq.LendingLimit)
 			}
 		}
-		resources := make([]any, 0, 1+len(uncappedResources))
+		resources := make([]any, 0, 1+len(uncapped))
 		resources = append(resources, gpuQuota)
-		for _, u := range uncappedResources {
+		for _, u := range uncapped {
 			resources = append(resources, map[string]any{
 				naming.KeyName:  u.name,
 				keyNominalQuota: u.quota,
@@ -183,12 +218,12 @@ func ResourceFlavorWithTaints(
 }
 
 // RootCohort builds the cluster-wide Kueue Cohort carrying elastic and tidal capacity.
-func RootCohort(name string, flavors []FlavorQuota) *unstructured.Unstructured {
+func RootCohort(name string, flavors []FlavorQuota, extraResources ...string) *unstructured.Unstructured {
 	spec := map[string]any{}
 	if len(flavors) > 0 {
 		spec[keyResourceGroups] = []any{map[string]any{
-			keyCoveredResources: coveredResourcesList(),
-			keyFlavors:          buildFlavorObjects(flavors, false),
+			keyCoveredResources: coveredResourcesList(extraResources),
+			keyFlavors:          buildFlavorObjects(flavors, extraResources, false),
 		}}
 	}
 	u := &unstructured.Unstructured{Object: map[string]any{
@@ -248,8 +283,8 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 			keyMatchLabels: map[string]any{naming.LabelWorkspace: opts.Workspace},
 		},
 		keyResourceGroups: []any{map[string]any{
-			keyCoveredResources: coveredResourcesList(),
-			keyFlavors:          buildFlavorObjects(opts.Flavors, true),
+			keyCoveredResources: coveredResourcesList(opts.ExtraResources),
+			keyFlavors:          buildFlavorObjects(opts.Flavors, opts.ExtraResources, true),
 		}},
 		keyQueueingStrategy: "BestEffortFIFO",
 		keyPreemption: map[string]any{
