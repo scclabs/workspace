@@ -137,6 +137,40 @@ func defaultQuantity(q *resource.Quantity, v string) {
 	}
 }
 
+func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
+	switch rdma.Mode {
+	case "HostNetwork", "IB":
+		if len(rdma.Annotations) > 0 {
+			return fmt.Errorf("instanceTypes.rdma.annotations is only allowed when mode is Multus")
+		}
+	case "Multus":
+		if len(rdma.Annotations) == 0 {
+			return fmt.Errorf("instanceTypes.rdma.annotations is required when mode is Multus")
+		}
+	default:
+		return fmt.Errorf(
+			"invalid instanceTypes.rdma.mode %q: must be HostNetwork, Multus, or IB",
+			rdma.Mode,
+		)
+	}
+	if len(rdma.Annotations) > 32 {
+		return fmt.Errorf("instanceTypes.rdma.annotations has %d entries; max is 32", len(rdma.Annotations))
+	}
+	if len(rdma.Resources) > 8 {
+		return fmt.Errorf("instanceTypes.rdma.resources has %d entries; max is 8", len(rdma.Resources))
+	}
+	for name, qty := range rdma.Resources {
+		switch name {
+		case corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage, "nvidia.com/gpu":
+			return fmt.Errorf("instanceTypes.rdma.resources must not declare base compute resource %q", name)
+		}
+		if qty.Sign() <= 0 {
+			return fmt.Errorf("instanceTypes.rdma.resources[%q] must be greater than zero", name)
+		}
+	}
+	return nil
+}
+
 // Parse parses YAML and applies defaults.
 func Parse(data []byte) (*Config, error) {
 	c := &Config{}
@@ -151,17 +185,8 @@ func Parse(data []byte) (*Config, error) {
 	if c.InstanceTypes.RDMA.Mode == "" {
 		c.InstanceTypes.RDMA.Mode = "HostNetwork"
 	}
-	switch c.InstanceTypes.RDMA.Mode {
-	case "HostNetwork", "IB":
-	case "Multus":
-		if len(c.InstanceTypes.RDMA.Annotations) == 0 {
-			return nil, fmt.Errorf("instanceTypes.rdma.annotations is required when mode is Multus")
-		}
-	default:
-		return nil, fmt.Errorf(
-			"invalid instanceTypes.rdma.mode %q: must be HostNetwork, Multus, or IB",
-			c.InstanceTypes.RDMA.Mode,
-		)
+	if err := validateInstanceTypeRDMA(c.InstanceTypes.RDMA); err != nil {
+		return nil, err
 	}
 	if c.Network.DNSNamespace == "" {
 		c.Network.DNSNamespace = "kube-system"
