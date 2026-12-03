@@ -128,6 +128,17 @@ rbac:
     ##
     enabled: false
 
+  ## Static ClusterRoles for external kubeconfig users (workspace-external-runner
+  ## without pods/exec and workspace-catalog-viewer for read-only public catalogs).
+  externalAccessRoles:
+    enabled: true
+
+  ## Optional internal platform client ServiceAccount and ClusterRoleBindings
+  ## for multi-namespace orchestration via Workspace CRs and TokenRequest.
+  platformClient:
+    enabled: false
+    name: workspace-platform-client
+
 ## ServiceAccount configuration
 ##
 serviceAccount:
@@ -202,6 +213,20 @@ admissionPolicy:
   # When true, also reject DevBox resources that explicitly set spec.resources
   # instead of relying on workspace.scclabs.dev/instance-type injection.
   forbidDevBoxExplicitResources: false
+  # Enforce multi-tenant Pod/Workload security (no privileged/hostPath/hostPID,
+  # mandatory queue-name and instance-type, and multi-node-only RDMA hostNetwork).
+  enforceTenantSecurityPolicy: true
+  # Validation actions for tenant-policy (use ["Warn", "Audit"] during rollout, ["Deny"] to enforce).
+  tenantPolicyActions:
+    - Deny
+  # ServiceAccount username prefixes exempted from tenant-policy (the release
+  # namespace prefix is always added automatically).
+  trustedServiceAccountPrefixes:
+    - "system:serviceaccount:workspace-system:"
+    - "system:serviceaccount:devbox-system:"
+    - "system:serviceaccount:kubeport-system:"
+    - "system:serviceaccount:kueue-system:"
+    - "system:serviceaccount:agent-sandbox-system:"
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
   failurePolicy: Fail
 

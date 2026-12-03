@@ -1,0 +1,145 @@
+{{- if .Values.admissionPolicy.enforceTenantSecurityPolicy }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "tenant-policy" "context" $) }}
+{{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace }}
+{{- $trustedPrefixes := concat (list $releasePrefix) (.Values.admissionPolicy.trustedServiceAccountPrefixes | default (list
+  "system:serviceaccount:workspace-system:"
+  "system:serviceaccount:devbox-system:"
+  "system:serviceaccount:kubeport-system:"
+  "system:serviceaccount:kueue-system:"
+  "system:serviceaccount:agent-sandbox-system:"
+)) | uniq }}
+{{- /*
+Enforces Pod-level multi-tenant safety, mandatory Kueue queue & InstanceType
+alignment, privilege restrictions, and RDMA hostNetwork gating on v1/Pod in
+Workspace-managed namespaces (namespaces carrying workspace.scclabs.dev/name).
+Top-level workload defaulting and multi-node RDMA replica checks are handled by
+00-mworkload.workspace.scclabs.dev.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: "!object.metadata.namespace.endsWith('-build')"
+  - name: not-helper-pod
+    expression: "!(has(object.metadata.labels) && object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')"
+  - name: not-kubelet
+    expression: "!request.userInfo.username.startsWith('system:node:')"
+  - name: not-trusted-controller
+    expression: >-
+      ![{{- range $i, $p := $trustedPrefixes }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: hasParentWorkloadOwner
+    expression: >-
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller &&
+        o.kind in ['Job', 'JobSet', 'TrainJob', 'MPIJob', 'PyTorchJob', 'TFJob', 'PaddleJob', 'XGBoostJob', 'JAXJob', 'ReplicaSet', 'StatefulSet', 'DaemonSet', 'LeaderWorkerSet'])
+  - name: isPlatformServingPod
+    expression: >-
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller &&
+        o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet', 'LeaderWorkerSet'])
+  - name: hasQueue
+    expression: "has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''"
+  - name: hadQueue
+    expression: "!variables.isCreate && has(oldObject.metadata.labels) && oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''"
+  - name: hasInstanceType
+    expression: >-
+      (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
+      (has(object.metadata.annotations) && object.metadata.annotations[?'workspace.scclabs.dev/instance-type'].orValue('') != '')
+  - name: hadInstanceType
+    expression: >-
+      !variables.isCreate && (
+      (has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
+      (has(oldObject.metadata.annotations) && oldObject.metadata.annotations[?'workspace.scclabs.dev/instance-type'].orValue('') != ''))
+  - name: rdmaRequested
+    expression: >-
+      (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/rdma'].orValue('') == 'true') ||
+      (has(object.metadata.annotations) && object.metadata.annotations[?'workspace.scclabs.dev/rdma'].orValue('') == 'true')
+  validations:
+  - expression: "variables.hasParentWorkloadOwner || variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
+    message: "Standalone Pod in a Workspace namespace must specify kueue.x-k8s.io/queue-name"
+    reason: Invalid
+  - expression: "variables.isPlatformServingPod || variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
+    message: "Pod in a Workspace namespace must specify workspace.scclabs.dev/instance-type"
+    reason: Invalid
+  - expression: >-
+      (!variables.isCreate || (
+        object.spec.containers.all(c,
+          !(has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged) &&
+          !(has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation) &&
+          !(has(c.securityContext) && has(c.securityContext.procMount) && c.securityContext.procMount == 'Unmasked') &&
+          !(has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.add) &&
+            !c.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK')) &&
+          !(has(c.ports) && c.ports.exists(p, has(p.hostPort) && p.hostPort != 0))) &&
+        (!has(object.spec.initContainers) ||
+          object.spec.initContainers.all(ic,
+            !(has(ic.securityContext) && has(ic.securityContext.privileged) && ic.securityContext.privileged) &&
+            !(has(ic.securityContext) && has(ic.securityContext.allowPrivilegeEscalation) && ic.securityContext.allowPrivilegeEscalation) &&
+            !(has(ic.securityContext) && has(ic.securityContext.procMount) && ic.securityContext.procMount == 'Unmasked') &&
+            !(has(ic.securityContext) && has(ic.securityContext.capabilities) && has(ic.securityContext.capabilities.add) &&
+              !ic.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK')) &&
+            !(has(ic.ports) && ic.ports.exists(p, has(p.hostPort) && p.hostPort != 0)))))) &&
+      (!has(object.spec.ephemeralContainers) ||
+        object.spec.ephemeralContainers.all(ec,
+          !(has(ec.securityContext) && has(ec.securityContext.privileged) && ec.securityContext.privileged) &&
+          !(has(ec.securityContext) && has(ec.securityContext.allowPrivilegeEscalation) && ec.securityContext.allowPrivilegeEscalation) &&
+          !(has(ec.securityContext) && has(ec.securityContext.procMount) && ec.securityContext.procMount == 'Unmasked') &&
+          !(has(ec.securityContext) && has(ec.securityContext.capabilities) && has(ec.securityContext.capabilities.add) &&
+            !ec.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK'))))
+    message: "Privileged containers, privilege escalation, unmasked procMount, hostPorts, and capabilities other than IPC_LOCK are forbidden in Workspace namespaces"
+    reason: Forbidden
+  - expression: >-
+      !variables.isCreate || (
+        !(has(object.spec.hostPID) && object.spec.hostPID) &&
+        !(has(object.spec.hostIPC) && object.spec.hostIPC) &&
+        !(has(object.spec.hostUsers) && !object.spec.hostUsers) &&
+        !(has(object.spec.volumes) && object.spec.volumes.exists(v, has(v.hostPath))))
+    message: "hostPID, hostIPC, hostUsers=false, and hostPath volumes are forbidden in Workspace namespaces"
+    reason: Forbidden
+  - expression: >-
+      !variables.isCreate || variables.rdmaRequested || !(has(object.spec.hostNetwork) && object.spec.hostNetwork)
+    message: "spec.hostNetwork cannot be set directly; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload with a full-node RDMA InstanceType"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "tenant-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+{{- end }}

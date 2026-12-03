@@ -29,7 +29,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
@@ -270,5 +272,30 @@ func TestObservabilityStatus(t *testing.T) {
 	got2 := observabilityStatus(cfg2, "team-a")
 	if got2 == nil || got2.MetricsURL != "" || got2.GrafanaURL == "" {
 		t.Fatalf("grafana-only status = %+v", got2)
+	}
+}
+
+func TestEffectiveDefaultQueue(t *testing.T) {
+	desired := []capacity.WorkspaceQueueSpec{
+		{Name: naming.OndemandQueueName},
+		{Name: naming.SpotQueueName},
+		{Name: "eval"},
+	}
+	cases := []struct {
+		name string
+		ws   *v1.Workspace
+		want string
+	}{
+		{name: "nil compute defaults to ondemand", ws: &v1.Workspace{}, want: naming.OndemandQueueName},
+		{name: "spot selected", ws: &v1.Workspace{Spec: v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{DefaultQueue: naming.SpotQueueName}}}, want: naming.SpotQueueName},
+		{name: "subQueue selected", ws: &v1.Workspace{Spec: v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{DefaultQueue: "eval"}}}, want: "eval"},
+		{name: "missing queue falls back to ondemand", ws: &v1.Workspace{Spec: v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{DefaultQueue: "unknown"}}}, want: naming.OndemandQueueName},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := effectiveDefaultQueue(tc.ws, desired); got != tc.want {
+				t.Fatalf("effectiveDefaultQueue() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

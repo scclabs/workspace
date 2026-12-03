@@ -1,11 +1,11 @@
 {{- if .Values.webhook.enabled }}
 {{- if not (or .Values.certManager.enabled .Values.webhook.caBundle) }}
-{{- fail "webhook.enabled requires certManager.enabled=true or webhook.caBundle; without a CA the API server cannot call the Pod webhook and every Pod in Workspace namespaces is rejected" }}
+{{- fail "webhook.enabled requires certManager.enabled=true or webhook.caBundle; without a CA the API server cannot call the admission webhooks and workloads in Workspace namespaces would be rejected" }}
 {{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "mutating-webhook-configuration" "context" $) }}
+  name: 00-{{ include "workspace.resourceName" (dict "suffix" "mutating-webhook-configuration" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -16,7 +16,85 @@ metadata:
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "workspace.resourceName" (dict "suffix" "serving-cert" "context" $) }}
   {{- end }}
 webhooks:
-- name: mpod.workspace.scclabs.dev
+- name: 00-mworkload.workspace.scclabs.dev
+  admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: {{ include "workspace.resourceName" (dict "suffix" "webhook-service" "context" $) }}
+      namespace: {{ .Release.Namespace }}
+      path: /mutate-workload
+      port: 443
+    {{- with .Values.webhook.caBundle }}
+    caBundle: {{ . }}
+    {{- end }}
+  failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+  matchPolicy: Equivalent
+  namespaceSelector:
+    matchExpressions:
+    - key: workspace.scclabs.dev/name
+      operator: Exists
+  objectSelector:
+    matchExpressions:
+    - key: devbox.scclabs.dev/workload-role
+      operator: NotIn
+      values:
+      - helper
+  reinvocationPolicy: IfNeeded
+  rules:
+  - apiGroups:
+    - batch
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - jobs
+    scope: Namespaced
+  - apiGroups:
+    - jobset.x-k8s.io
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - jobsets
+    scope: Namespaced
+  - apiGroups:
+    - kubeflow.org
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - mpijobs
+    - pytorchjobs
+    scope: Namespaced
+  - apiGroups:
+    - trainer.kubeflow.org
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - trainjobs
+    scope: Namespaced
+  - apiGroups:
+    - devbox.scclabs.dev
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    resources:
+    - devboxes
+    scope: Namespaced
+  sideEffects: None
+  timeoutSeconds: 10
+- name: 01-mpod.workspace.scclabs.dev
   admissionReviewVersions:
   - v1
   clientConfig:
@@ -40,7 +118,7 @@ webhooks:
       operator: NotIn
       values:
       - helper
-  reinvocationPolicy: Never
+  reinvocationPolicy: IfNeeded
   rules:
   - apiGroups:
     - ""

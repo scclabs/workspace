@@ -289,6 +289,9 @@ func main() {
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
 			Handler: &wswebhook.PodMutator{Client: mgr.GetAPIReader(), Decoder: decoder},
 		})
+		ws.Register("/mutate-workload", &admission.Webhook{
+			Handler: &wswebhook.WorkloadMutator{Client: mgr.GetAPIReader()},
+		})
 		setupLog.Info("Registered admission webhooks", "port", effectiveWebhookPort)
 	}
 	// +kubebuilder:scaffold:builder

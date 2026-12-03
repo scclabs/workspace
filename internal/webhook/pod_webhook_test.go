@@ -343,3 +343,163 @@ func TestPodMutatorSkipsCompanionBuildNamespace(t *testing.T) {
 		t.Fatalf("expected no patches for companion build namespace, got %+v", resp.Patches)
 	}
 }
+
+func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Status:     v1.WorkspaceStatus{Namespace: "team-a", LocalQueue: naming.SpotQueueName},
+	}
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c16g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("16Gi"),
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU).Build()
+	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+
+	// Missing instance-type without workspace defaultInstanceType is denied.
+	podNoIT := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "raw-0", Namespace: "team-a"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}
+	rawNoIT, _ := json.Marshal(podNoIT)
+	respNoIT := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawNoIT},
+		},
+	})
+	if respNoIT.Allowed {
+		t.Fatal("expected pod without instance-type to be denied")
+	}
+
+	// Helper pod is exempt from instance-type requirement.
+	podHelper := podNoIT.DeepCopy()
+	podHelper.Labels = map[string]string{labelWorkloadRole: workloadRoleHelper}
+	rawHelper, _ := json.Marshal(podHelper)
+	respHelper := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawHelper},
+		},
+	})
+	if !respHelper.Allowed || len(respHelper.Patches) != 0 {
+		t.Fatalf("expected helper pod allowed with no patches, got allowed=%v patches=%v", respHelper.Allowed, respHelper.Patches)
+	}
+
+	// Authoritative overwrite replaces misaligned CPU/Memory and strips stray GPU on CPU flavor.
+	misaligned := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "misaligned-0",
+			Namespace: "team-a",
+			Labels:    map[string]string{naming.LabelInstanceType: "cpu-4c16g"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "main",
+				Image: "ubuntu",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:       resource.MustParse("60"),
+						corev1.ResourceMemory:    resource.MustParse("400Gi"),
+						instancetype.ResourceGPU: resource.MustParse("2"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:       resource.MustParse("60"),
+						corev1.ResourceMemory:    resource.MustParse("400Gi"),
+						instancetype.ResourceGPU: resource.MustParse("2"),
+					},
+				},
+			}},
+		},
+	}
+	applyInstanceTypeToPod(misaligned, itCPU, false)
+	gotRes := misaligned.Spec.Containers[0].Resources
+	if gotRes.Requests.Cpu().Cmp(resource.MustParse("4")) != 0 ||
+		gotRes.Limits.Memory().Cmp(resource.MustParse("16Gi")) != 0 {
+		t.Fatalf("expected authoritative overwrite to 4C/16Gi, got %+v", gotRes)
+	}
+	if _, hasGPU := gotRes.Limits[instancetype.ResourceGPU]; hasGPU {
+		t.Fatalf("expected stray GPU limit stripped on CPU flavor, got %+v", gotRes.Limits)
+	}
+
+	// Workspace defaultInstanceType fallback allows pods without explicit instance-type label.
+	wsFallback := ws.DeepCopy()
+	wsFallback.Spec.Compute = &v1.WorkspaceComputeSpec{DefaultInstanceType: "cpu-4c16g"}
+	cFallback := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, wsFallback, itCPU).Build()
+	mFallback := &PodMutator{Client: cFallback, Decoder: admission.NewDecoder(s)}
+	respFallback := mFallback.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawNoIT},
+		},
+	})
+	if !respFallback.Allowed || len(respFallback.Patches) == 0 {
+		t.Fatalf("expected fallback defaultInstanceType to allow and patch, got allowed=%v patches=%v result=%+v",
+			respFallback.Allowed, respFallback.Patches, respFallback.Result)
+	}
+
+	// Job-owned Pod does not receive a conflicting Pod-level queue-name label.
+	isCtrl := true
+	jobPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "job-child-0",
+			Namespace: "team-a",
+			Labels:    map[string]string{naming.LabelInstanceType: "cpu-4c16g"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1",
+				Kind:       "Job",
+				Name:       "parent-job",
+				Controller: &isCtrl,
+			}},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}
+	rawJobPod, _ := json.Marshal(jobPod)
+	respJobPod := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawJobPod},
+		},
+	})
+	if !respJobPod.Allowed {
+		t.Fatalf("expected Job-owned pod allowed, got %+v", respJobPod.Result)
+	}
+	for _, p := range respJobPod.Patches {
+		if p.Path == "/metadata/labels/kueue.x-k8s.io~1queue-name" {
+			t.Fatalf("Job-owned pod must not be stamped with default queue label, got %+v", p)
+		}
+	}
+
+	// ReplicaSet-owned platform Pod without instance-type is allowed untouched.
+	rsPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "fileserver-abc",
+			Namespace: "team-a",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "fileserver-rs",
+				Controller: &isCtrl,
+			}},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "dufs", Image: "dufs:v0.46"}}},
+	}
+	rawRSPod, _ := json.Marshal(rsPod)
+	respRSPod := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawRSPod},
+		},
+	})
+	if !respRSPod.Allowed || len(respRSPod.Patches) != 0 {
+		t.Fatalf("expected ReplicaSet platform pod allowed with no patches, got allowed=%v patches=%+v",
+			respRSPod.Allowed, respRSPod.Patches)
+	}
+}

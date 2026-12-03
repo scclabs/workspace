@@ -80,6 +80,18 @@ func validateWorkspacePools(ws *v1.Workspace, pools []v1.ResourcePool) error {
 	return nil
 }
 
+func effectiveDefaultQueue(ws *v1.Workspace, desired []capacity.WorkspaceQueueSpec) string {
+	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.DefaultQueue != "" {
+		want := ws.Spec.Compute.DefaultQueue
+		for i := range desired {
+			if desired[i].Name == want {
+				return want
+			}
+		}
+	}
+	return naming.OndemandQueueName
+}
+
 func (r *WorkspaceReconciler) reconcileQueues(
 	ctx context.Context,
 	ws *v1.Workspace,
@@ -120,6 +132,8 @@ func (r *WorkspaceReconciler) reconcileQueues(
 		capacity.ClusterCapacityOptions{DefaultHotSpareNodes: cfg.DefaultHotSpareNodes}, nodes.Items, pools.Items, nil,
 	)
 	desired := capacity.BuildWorkspaceQueues(ws, &capRes, pools.Items)
+	res.defaultLQ = effectiveDefaultQueue(ws, desired)
+	res.defaultCQ = naming.QueueClusterQueue(ns, res.defaultLQ)
 
 	if !r.Kueue {
 		statuses := make([]v1.QueueStatus, 0, len(desired))
