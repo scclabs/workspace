@@ -220,6 +220,72 @@ func TestSynthesizeCPUInstanceTypesWithModelSwitch(t *testing.T) {
 	}
 }
 
+func TestSynthesizeSkipsControlPlaneAndUnreportedGPUNodes(t *testing.T) {
+	var cfg platform.InstanceTypes
+	cfg.Reserved.CPU = resource.MustParse("2")
+	cfg.Reserved.Memory = resource.MustParse("16Gi")
+
+	now := metav1.Now()
+	cpNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "mn-01",
+			Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+		},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("64"),
+			corev1.ResourceMemory: resource.MustParse("256Gi"),
+		}},
+	}
+	masterNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "master-01",
+			Labels: map[string]string{"node-role.kubernetes.io/master": ""},
+		},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("32"),
+			corev1.ResourceMemory: resource.MustParse("128Gi"),
+		}},
+	}
+	deletingNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "cpu-deleting",
+			DeletionTimestamp: &now,
+		},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("16"),
+			corev1.ResourceMemory: resource.MustParse("64Gi"),
+		}},
+	}
+	unreportedGPU := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gn-01",
+			Labels: map[string]string{naming.LabelGPUProduct: "NVIDIA-GeForce-RTX-5090"},
+		},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("128"),
+			corev1.ResourceMemory: resource.MustParse("1024Gi"),
+		}},
+	}
+	unreportedClassGPU := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gn-02",
+			Labels: map[string]string{"gpu.nvidia.com/class": "H800"},
+		},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("128"),
+			corev1.ResourceMemory: resource.MustParse("1024Gi"),
+		}},
+	}
+
+	got := SynthesizeInstanceTypesFromNodes(
+		[]*corev1.Node{cpNode, masterNode, deletingNode, unreportedGPU, unreportedClassGPU},
+		cfg,
+	)
+	if len(got) != 0 {
+		t.Fatalf("expected no synthesized InstanceTypes, got %d (%v)", len(got), got)
+	}
+}
+
 func TestValidateAndResourceList(t *testing.T) {
 	valid := &v1.InstanceType{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h100-8x"},

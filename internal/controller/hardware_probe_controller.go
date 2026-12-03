@@ -60,13 +60,14 @@ type NodeHardwareProbeReconciler struct {
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=create
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes;resourcepools,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch
 
 // SetupWithManager registers the node hardware probe controller.
 func (r *NodeHardwareProbeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	nodeChanged := predicate.Funcs{
 		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return false },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			o, n := e.ObjectOld.(*corev1.Node), e.ObjectNew.(*corev1.Node)
 			return !maps.Equal(o.Labels, n.Labels) || o.Spec.Unschedulable != n.Spec.Unschedulable ||
@@ -118,12 +119,8 @@ func (r *NodeHardwareProbeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // Reconcile probes one Node, updates normalized hardware labels, ensures platform
-// PriorityClasses, and synthesizes initial InstanceTypes and elastic ResourcePools.
+// PriorityClasses, and reconciles auto-managed InstanceTypes and elastic ResourcePools.
 func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	var node corev1.Node
-	if err := r.Get(ctx, req.NamespacedName, &node); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
-	}
 	var cfg *platform.Config
 	if r.Config != nil {
 		var err error
@@ -134,12 +131,22 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	} else {
 		cfg, _ = platform.Parse(nil)
 	}
-	err := errors.Join(
-		ensureNormalizedNodeLabels(ctx, r.Client, &node),
-		ensureHardwareInstanceTypes(ctx, r.Client, []*corev1.Node{&node}, cfg.InstanceTypes),
-		ensureAutoElasticPoolForNode(ctx, r.Client, &node),
-	)
-	if err != nil {
+
+	var node corev1.Node
+	nodeErr := r.Get(ctx, req.NamespacedName, &node)
+	if nodeErr != nil && !apierrors.IsNotFound(nodeErr) {
+		return ctrl.Result{}, nodeErr
+	}
+
+	var errs []error
+	if nodeErr == nil {
+		errs = append(errs,
+			ensureNormalizedNodeLabels(ctx, r.Client, &node),
+			ensureAutoElasticPoolForNode(ctx, r.Client, &node),
+		)
+	}
+	errs = append(errs, reconcileHardwareInstanceTypes(ctx, r.Client, cfg.InstanceTypes))
+	if err := errors.Join(errs...); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
@@ -218,23 +225,10 @@ func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 	return errors.Join(errs...)
 }
 
-func isControlPlaneNode(node *corev1.Node) bool {
-	if node == nil {
-		return true
-	}
-	if _, ok := node.Labels["node-role.kubernetes.io/control-plane"]; ok {
-		return true
-	}
-	if _, ok := node.Labels["node-role.kubernetes.io/master"]; ok {
-		return true
-	}
-	return false
-}
-
 // ensureNormalizedNodeLabels stamps the mutually exclusive Kueue ResourceFlavor
 // label keys (gpu-model, rdma, provisioning) onto eligible compute nodes.
 func ensureNormalizedNodeLabels(ctx context.Context, c client.Client, node *corev1.Node) error {
-	if node == nil || !node.DeletionTimestamp.IsZero() || isControlPlaneNode(node) {
+	if !instancetype.IsComputeNode(node) {
 		return nil
 	}
 
@@ -399,7 +393,7 @@ func ensureAutoElasticPoolForNode(
 }
 
 func isNodeEligibleForAutoPool(node *corev1.Node, pools []v1.ResourcePool) bool {
-	if node == nil || !node.DeletionTimestamp.IsZero() || isControlPlaneNode(node) {
+	if !instancetype.IsComputeNode(node) {
 		return false
 	}
 	if node.Labels[naming.LabelPool] != "" ||
@@ -470,19 +464,48 @@ func autoElasticPoolIdentity(node *corev1.Node) (poolName, displayName, gpuSlug 
 	return "elastic-" + slug, fmt.Sprintf("Public Elastic Pool (%s)", displayModel), slug, false
 }
 
-// ensureHardwareInstanceTypes probes the given nodes' physical hardware, creates
-// missing sliced InstanceType CRDs, and keeps RDMA settings in sync on existing
-// auto-managed full-node InstanceTypes without overwriting manual admin edits.
-func ensureHardwareInstanceTypes(
+// reconcileHardwareInstanceTypes probes all active compute nodes, creates
+// missing sliced InstanceType CRDs, keeps RDMA settings in sync on existing
+// auto-managed InstanceTypes without overwriting manual admin edits, and prunes
+// stale auto-managed InstanceTypes that no current node can produce. Auto-managed
+// GPU flavors whose node still carries GPU identity labels while its device
+// plugin reports 0 GPUs are preserved to avoid churn during plugin restarts.
+func reconcileHardwareInstanceTypes(
 	ctx context.Context,
 	c client.Client,
-	nodes []*corev1.Node,
 	cfg platform.InstanceTypes,
 ) error {
+	var nodeList corev1.NodeList
+	if err := c.List(ctx, &nodeList); err != nil {
+		return fmt.Errorf("list nodes for instancetype reconciliation: %w", err)
+	}
+	nodes := make([]*corev1.Node, 0, len(nodeList.Items))
+	preserveGPUSlugs := map[string]bool{}
+	preserveAllGPU := false
+	for i := range nodeList.Items {
+		n := &nodeList.Items[i]
+		if !instancetype.IsComputeNode(n) {
+			continue
+		}
+		if instancetype.NodeGPUCount(n) <= 0 && instancetype.NodeHasGPUIdentity(n) {
+			if model := instancetype.NodeGPUModel(n); model != "" {
+				preserveGPUSlugs[naming.GPUSlug(model)] = true
+			} else if cur := strings.TrimSpace(n.Labels[naming.LabelGPUModel]); cur != "" && !strings.EqualFold(cur, naming.GPUModelCPU) {
+				preserveGPUSlugs[naming.GPUSlug(cur)] = true
+			} else {
+				preserveAllGPU = true
+			}
+			continue
+		}
+		nodes = append(nodes, n)
+	}
+
 	candidates := instancetype.SynthesizeInstanceTypesFromNodes(nodes, cfg)
+	desired := make(map[string]bool, len(candidates))
 	var errs []error
 	log := logf.FromContext(ctx)
 	for _, it := range candidates {
+		desired[it.Name] = true
 		var existing v1.InstanceType
 		err := c.Get(ctx, client.ObjectKey{Name: it.Name}, &existing)
 		if err == nil {
@@ -509,6 +532,26 @@ func ensureHardwareInstanceTypes(
 			continue
 		}
 		log.Info("Created InstanceType", "instancetype", it.Name)
+	}
+
+	var existingList v1.InstanceTypeList
+	if err := c.List(ctx, &existingList); err != nil {
+		errs = append(errs, fmt.Errorf("list instancetypes for pruning: %w", err))
+		return errors.Join(errs...)
+	}
+	for i := range existingList.Items {
+		it := &existingList.Items[i]
+		if it.Annotations[naming.AnnotationAutoManaged] != valueTrue || desired[it.Name] {
+			continue
+		}
+		if it.Spec.GPU > 0 && (preserveAllGPU || preserveGPUSlugs[naming.GPUSlug(it.Spec.GPUModel)]) {
+			continue
+		}
+		if err := c.Delete(ctx, it); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("delete stale instancetype %s: %w", it.Name, err))
+			continue
+		}
+		log.Info("Deleted stale InstanceType", "instancetype", it.Name)
 	}
 	return errors.Join(errs...)
 }
