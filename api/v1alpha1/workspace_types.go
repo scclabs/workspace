@@ -114,7 +114,21 @@ type WorkspaceSubQueue struct {
 // WorkspaceComputeSpec groups all Kueue compute-queue configuration of a Workspace:
 // guaranteed per-family quotas, the opportunistic Spot tier, and custom sub-queues.
 // +kubebuilder:validation:XValidation:rule="!has(self.subQueues) || self.subQueues.all(q, q.name != 'ondemand' && q.name != 'spot')",message="spec.compute.subQueues must not use the reserved queue names ondemand or spot"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || self.defaultQueue == 'ondemand' || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled)) || (has(self.subQueues) && self.subQueues.exists(q, q.name == self.defaultQueue))",message="spec.compute.defaultQueue must be ondemand, an enabled spot queue, or one of spec.compute.subQueues"
 type WorkspaceComputeSpec struct {
+	// defaultQueue selects the LocalQueue automatically injected onto workloads
+	// that omit kueue.x-k8s.io/queue-name. Defaults to "ondemand".
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	// +kubebuilder:validation:MaxLength=40
+	// +optional
+	DefaultQueue string `json:"defaultQueue,omitempty"`
+	// defaultInstanceType optionally names a fallback InstanceType injected when a
+	// workload omits workspace.scclabs.dev/instance-type. Empty (default) requires
+	// every workload to declare an InstanceType explicitly.
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	DefaultInstanceType string `json:"defaultInstanceType,omitempty"`
 	// guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
 	// and lending limits in the shared compute cohort. Entries are keyed by
 	// (gpuModel, rdma); keep them unique.
@@ -272,7 +286,7 @@ type WorkspaceObservabilityStatus struct {
 }
 
 // WorkspaceSpec defines the desired state of Workspace.
-// +kubebuilder:validation:XValidation:rule="(has(oldSelf.registry) && has(oldSelf.registry.project) ? oldSelf.registry.project : ”) == (has(self.registry) && has(self.registry.project) ? self.registry.project : ”)",message="spec.registry.project is immutable"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !has(oldSelf.registry.project)) == (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project)",message="spec.registry.project is immutable"
 type WorkspaceSpec struct {
 	// displayName is shown in the UI.
 	// +optional

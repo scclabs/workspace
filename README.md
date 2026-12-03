@@ -139,6 +139,8 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | `manager.nodeSelector` / `tolerations` / `affinity` / `priorityClassName` / `topologySpreadConstraints` / `strategy` / `pod` / `labels` / `annotations` | 空 | 常规 Pod 调度字段 |
 | `rbac.namespaced` | `false` | `true` 时改为命名空间级 Role |
 | `rbac.helpers.enabled` | `false` | 额外安装 CRD 的 admin/editor/viewer 便捷角色 |
+| `rbac.externalAccessRoles.enabled` | `true` | 安装外部 kubeconfig 角色 `workspace-external-runner`（禁 exec/裸 Pod）与公共目录只读角色 `workspace-catalog-viewer` |
+| `rbac.platformClient.enabled` / `name` | `false` / `workspace-platform-client` | 为内部平台创建跨 NS 编排 ServiceAccount 与 ClusterRoleBinding |
 | `serviceAccount.enabled` / `name` | `true` / 生成名 | `enabled=false` 时必须给 `name` |
 | `crd.enabled` / `keep` | `true` / `true` | `keep` 卸载时保留 CRD |
 | `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | `secure=false` 走明文 HTTP |
@@ -146,6 +148,8 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | `webhook.enabled` / `port` / `secretName` / `caBundle` / `failurePolicy` | `false` / `9443` / 生成名 / 空 / `Fail` | `enabled=true` 时要求 cert-manager 或 `caBundle` |
 | `admissionPolicy.requireDevBoxInstanceTypeAndQueue` | `true` | 要求租户命名空间内的 DevBox 声明 InstanceType 与队列 |
 | `admissionPolicy.forbidDevBoxExplicitResources` | `false` | 同时拒绝手填 `spec.resources` |
+| `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户统一安全策略：强制 `queue-name`/`instance-type`、禁特权容器与 `hostPath`/`hostPID`、禁手写 `hostNetwork`、仅跨节点任务允许 `rdma=true` |
+| `admissionPolicy.tenantPolicyActions` | `[Deny]` | 灰度期可设为 `[Warn, Audit]` |
 | `admissionPolicy.failurePolicy` | `Fail` | |
 | `prometheus.enabled` | `false` | 渲染 ServiceMonitor（需 prometheus-operator） |
 | `networkPolicy.enabled` | `false` | 限制访问 manager 的入站流量 |
@@ -400,6 +404,8 @@ spec:
   storagePools: [shared-vast-cs]  # 空表示不限；非空时其他 StorageClass 的 PVC 数置 0
 
   compute:
+    defaultQueue: ondemand        # 默认注入队列：ondemand（默认）| spot | <subQueue>
+    # defaultInstanceType: ""     # 可选兜底规格；空表示必须显式指定 workspace.scclabs.dev/instance-type
     guarantees:
       - gpuModel: 5090
         rdma: true
@@ -546,14 +552,17 @@ Online ──drainStartCron──► PreDrain ──窗口结束──► Draini
 
 在租户 Namespace 内提交 Pod / Job / PyTorchJob / DevBox：
 
-1. **队列**：加标签 `kueue.x-k8s.io/queue-name: ondemand | spot | <subQueue>`。启用 Webhook 时，未声明队列的 Pod 自动注入 Workspace 的默认队列。
-2. **规格**：加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`（标签优先）。`PodMutator` 会自动：
-   - 补齐首个容器缺失的 `requests`/`limits`（含 `nvidia.com/gpu`）；
+1. **队列**：加标签 `kueue.x-k8s.io/queue-name: ondemand | spot | <subQueue>`。启用 Webhook 时，未声明队列的根工作负载（`Job`/`JobSet`/`MPIJob`/`PyTorchJob`/`TrainJob`/`DevBox`）与独立 `Pod` 会自动注入 `Workspace.spec.compute.defaultQueue`（默认 `ondemand`）。
+2. **规格**：加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`（标签优先；若 Workspace 配置了 `spec.compute.defaultInstanceType` 则可省略，否则必须显式指定）。Webhook（`/mutate-workload` 与 `/mutate--v1-pod`）会自动：
+   - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/`nvidia.com/gpu`/`ephemeral-storage`），第三方 CRD 无需手填 `resources`，也防止资源不对齐造成碎片；
    - 为未声明资源的非 sidecar InitContainer 补齐 CPU/内存，保持 `Guaranteed` QoS；
    - 合并 `nodeSelector` 与 `tolerations`（不覆盖已有值）；
    - NVIDIA 规格（`nvidia.com/gpu`）缺省时设置 `runtimeClassName: nvidia`。
-3. **RDMA**：在带 `spec.rdma` 的满卡规格上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才注入扩展资源、`nodeSelector` 与网络设置；在无 `spec.rdma` 的规格上声明为 `true` 会被拒绝。
+3. **RDMA**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才注入扩展资源、`nodeSelector` 与 `HostNetwork` 设置；禁止在工作负载模板直接手写 `hostNetwork: true`，单副本或非 RDMA 规格声明 `rdma=true` 会被拒绝。
 4. **优先级**：按业务等级选择 `kp-*` PriorityClass。
+5. **Kubeconfig 签发（`ServiceAccount + TokenRequest`）**：
+   - 外部租户：`hack/issue-kubeconfig.sh --workspace <ws> --duration 2160h -o <ws>.kubeconfig`（在 `workspace-accounts` 创建 SA，绑定单 NS `workspace-external-runner` 无 exec 角色与全局只读 `workspace-catalog-viewer`）；
+   - 内部平台：启用 `rbac.platformClient.enabled=true` 后执行 `hack/issue-kubeconfig.sh --platform -o platform.kubeconfig`。
 
 `/dev/shm` 不属于硬件规格，由工作负载自行声明（例如 DevBox 的 `spec.shmSizePercent`）。
 

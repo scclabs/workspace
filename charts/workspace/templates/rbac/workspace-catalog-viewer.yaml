@@ -1,0 +1,48 @@
+{{- if .Values.rbac.externalAccessRoles.enabled }}
+# Read-only ClusterRole for non-sensitive cluster-scoped catalogs that external
+# kubeconfig users need when submitting workloads (InstanceTypes, PriorityClasses,
+# StorageClasses, ClusterTrainingRuntimes). Does not expose Nodes, Namespaces,
+# Workspaces, ResourcePools, or other tenants' ClusterQueues.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-catalog-viewer
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - instancetypes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - scheduling.k8s.io
+  resources:
+  - priorityclasses
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - storageclasses
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - trainer.kubeflow.org
+  resources:
+  - clustertrainingruntimes
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
