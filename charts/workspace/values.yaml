@@ -16,7 +16,7 @@ manager:
   replicas: 1
 
   image:
-    # Published by .github/workflows/helm-release.yml for every release tag.
+    # Published by .github/workflows/release.yml for every release tag.
     repository: ghcr.io/scclabs/workspace
     ## Image tag (defaults to Chart.appVersion if not set)
     ##
@@ -248,7 +248,7 @@ harbor:
   robotTTL: "720h"
   rotationGracePeriod: "10m"
   ## Existing Secret (keys: username, password) with Harbor credentials. A system
-  ## robot is recommended over admin; see docs/crd-usage.md for the permissions.
+  ## robot is recommended over admin; see README.md for the permissions.
   existingSecret: ""
   usernameKey: "username"
   passwordKey: "password"
