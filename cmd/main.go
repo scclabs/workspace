@@ -80,7 +80,7 @@ func main() {
 	var enableResourcePoolController bool
 	var harborURL, harborUsername, harborPassword string
 	var harborInsecure bool
-	var harborProjectPrefix, harborPublicProject string
+	var harborClusterName, harborProjectPrefix, harborPublicProject string
 	var harborStorageQuotaBytes int64
 	var harborRobotTTL, harborRotationGrace time.Duration
 	var tlsOpts []func(*tls.Config)
@@ -122,8 +122,10 @@ func main() {
 		"Harbor admin or system robot password/secret.")
 	flag.BoolVar(&harborInsecure, "harbor-insecure", false,
 		"Skip TLS verification when connecting to Harbor.")
+	flag.StringVar(&harborClusterName, "harbor-cluster-name", os.Getenv("HARBOR_CLUSTER_NAME"),
+		"Cluster identifier recorded in Harbor project ownership labels and robot names.")
 	flag.StringVar(&harborProjectPrefix, "harbor-project-prefix", harbor.DefaultProjectPrefix,
-		"Prefix for Harbor projects provisioned per workspace.")
+		"Optional prefix for Harbor projects provisioned per workspace (empty uses 1:1 namespace name).")
 	flag.StringVar(&harborPublicProject, "harbor-public-project", harbor.DefaultPublicProject,
 		"Public Harbor project included in workspace pull robot permissions.")
 	flag.Int64Var(&harborStorageQuotaBytes, "harbor-storage-quota-bytes", -1,
@@ -227,6 +229,7 @@ func main() {
 			Username:            harborUsername,
 			Password:            harborPassword,
 			Insecure:            harborInsecure,
+			ClusterName:         harborClusterName,
 			ProjectPrefix:       harborProjectPrefix,
 			PublicProject:       harborPublicProject,
 			StorageQuotaBytes:   harborStorageQuotaBytes,
@@ -238,7 +241,12 @@ func main() {
 			os.Exit(1)
 		}
 		setupLog.Info("Harbor integration enabled",
-			"harborURL", harborURL, "projectPrefix", harborProjectPrefix, "publicProject", harborPublicProject)
+			"harborURL", harborURL, "clusterName", harborClusterName,
+			"projectPrefix", harborProjectPrefix, "publicProject", harborPublicProject)
+		if strings.TrimSpace(harborClusterName) == "" {
+			setupLog.Info("WARNING: --harbor-cluster-name is empty; robot names are not cluster-scoped, " +
+				"so clusters sharing this Harbor without distinct names will rotate each other's robots")
+		}
 	}
 
 	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{

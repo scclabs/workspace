@@ -237,7 +237,12 @@ harbor:
   ## Base URL of Harbor (empty disables Harbor integration).
   url: ""
   insecure: false
-  projectPrefix: "ws-"
+  ## Cluster identifier written into Harbor project owner labels and robot names.
+  ## Set a distinct value per cluster when several clusters share one Harbor.
+  clusterName: ""
+  ## Optional Harbor project prefix. Empty maps each workspace namespace 1:1 to a
+  ## project of the same name; set "ws-" to keep pre-0.14 project names.
+  projectPrefix: ""
   publicProject: "public"
   storageQuotaBytes: -1
   robotTTL: "720h"

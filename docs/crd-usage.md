@@ -234,6 +234,27 @@ kubectl get ws team-llm -o jsonpath='{.status.queues}' | jq .
 # 运行中/排队的作业数请直接查看 Kueue：kubectl get clusterqueue <ns>-ondemand -o wide
 ```
 
+### Harbor 镜像仓库（`spec.registry` / `status.registry`）
+
+控制器配置了 `--harbor-url`（Helm `harbor.url`）后，每个 Workspace 自动对应一个 Harbor 私有 Project：
+
+- **命名**：默认取 `status.namespace`（1:1，不加前缀）。`--harbor-project-prefix` 只用于兼容旧集群（例如 `ws-`）。`spec.registry.project` 可以在创建时显式指定，之后不可修改（包括从未设置改为设置、修改和删除）。`library`、`default`、`kube-*`、`kubeport-system` 以及平台公共项目（`--harbor-public-project`）为保留名，命中时进入 `Conflict`。
+- **所有权**：创建 Project 时写入项目级标签 `scclabs.dev/owner=<clusterName>/<workspaceUID>`（`--harbor-cluster-name`）。如果同名 Project 已存在且标签不属于本 Workspace，默认**拒绝接管**：`status.registry.phase=Conflict`，`RegistryReady=False (RegistryConflict)`，不同步配额也不签发凭据，每 5 分钟重试一次。只有两种情况会自动认领无标签的 Project：本 Workspace 已持有该 Project 的托管 robot（从旧版本升级），或 `status.registry.projectID` 与之匹配（标签丢失）。
+- **显式接管/共享**：`spec.registry.allowAdopt: true` 时，无标签的 Project 会被认领；属于其他 Workspace/集群的 Project 则只共享、不改标签，配额和删除仍由原所有者控制。
+- **集群内凭据**：控制器使用双槽位 robot（`<project>-<cluster>-{pull,push}-{a,b}`）自动轮换。拉取凭据写入 `<ns>/workspace-registry-pull` 并挂到 `default` ServiceAccount；推送凭据写入 `<ns>-build/workspace-registry`，供 ImageBuild 使用。`spec.registry.enabled: false` 会吊销 robot 并删除这两个 Secret。
+- **外部访问**：`status.registry` 只包含非敏感连接信息（`ociPrefix`、`consoleURL`、`apiURL`）。用户登录 Harbor 控制台后自行签发 Project robot，用于对接自有平台。
+- **删除**：`spec.registry.deletionPolicy: Delete` 只删除本 Workspace 拥有的**空** Project。非空或共享的 Project 一律保留，不会阻塞 Workspace 删除。
+
+```yaml
+spec:
+  registry:
+    storageQuota: 200Gi        # 同步为 Harbor Project 存储配额（仅所有者同步）
+    # project: legacy-team-llm # 可选：创建时指定，之后不可变
+    # allowAdopt: true         # 可选：显式接管/共享已存在的 Project
+```
+
+> **升级提示（0.14.0）**：Chart 默认 `harbor.projectPrefix` 从 `ws-` 改为空。已有集群如果要继续使用 `ws-<ns>` 项目，需要显式设置 `harbor.projectPrefix: ws-`，imgbuild 的 `config.registryProjectPrefix` 也要设成同样的值。已经持有托管 robot 的旧项目会被自动认领。如果改为 1:1 命名，会新建 `<ns>` 项目，旧 `ws-<ns>` 中的镜像需要自行迁移。
+
 ---
 
 ## 4. 在 Workspace 内提交工作负载

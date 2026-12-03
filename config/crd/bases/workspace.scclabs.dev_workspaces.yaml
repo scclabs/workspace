@@ -298,6 +298,61 @@ spec:
                     - storageClassName
                     x-kubernetes-list-type: map
                 type: object
+              registry:
+                description: registry configures Harbor project provisioning, storage
+                  quota, and ownership policy.
+                properties:
+                  allowAdopt:
+                    description: |-
+                      allowAdopt permits binding to an existing Harbor project that does not carry
+                      this workspace's ownership label. An unlabelled project is claimed; a project
+                      owned by another workspace/cluster is shared without relabelling (its owner
+                      keeps control of quota and deletion).
+                    type: boolean
+                  deletionPolicy:
+                    default: Retain
+                    description: |-
+                      deletionPolicy controls whether deleting the Workspace also deletes the
+                      Harbor project. Delete only removes an empty project owned by this
+                      workspace; a non-empty or shared project is always retained. Defaults to Retain.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                  enabled:
+                    description: |-
+                      enabled toggles Harbor project and credential provisioning for this workspace.
+                      Defaults to true when the operator is configured with --harbor-url.
+                    type: boolean
+                  oidcAdminGroup:
+                    description: |-
+                      oidcAdminGroup optionally names a Harbor OIDC user group to grant ProjectAdmin
+                      access on this workspace's Harbor project.
+                    maxLength: 255
+                    type: string
+                  project:
+                    description: |-
+                      project explicitly overrides the Harbor project name.
+                      Empty defaults to the operator projectPrefix + status.namespace (1:1 namespace name by default).
+                      Immutable once set or left empty.
+                    maxLength: 255
+                    minLength: 2
+                    pattern: ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: spec.registry.project must not use the reserved name
+                        library
+                      rule: self != 'library'
+                  storageQuota:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      storageQuota caps Harbor project storage usage (e.g. "200Gi").
+                      Empty uses the operator default (--harbor-storage-quota-bytes).
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
               resourcePools:
                 description: |-
                   resourcePools lists physical ResourcePool names this workspace may explicitly target
@@ -323,6 +378,11 @@ spec:
                   purged, unless a volume sets its own expiry. Defaults to the platform setting.
                 type: string
             type: object
+            x-kubernetes-validations:
+            - message: spec.registry.project is immutable
+              rule: '(has(oldSelf.registry) && has(oldSelf.registry.project) ? oldSelf.registry.project
+                : '''') == (has(self.registry) && has(self.registry.project) ? self.registry.project
+                : '''')'
           status:
             description: status defines the observed state of Workspace
             properties:
@@ -438,6 +498,53 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              registry:
+                description: registry reports non-sensitive Harbor project connection
+                  details and state.
+                properties:
+                  apiURL:
+                    description: apiURL is the Harbor v2 REST API base URL for this
+                      project.
+                    type: string
+                  consoleURL:
+                    description: consoleURL is the direct Harbor Web UI URL for this
+                      project.
+                    type: string
+                  message:
+                    description: message explains conflict or error states.
+                    type: string
+                  ociPrefix:
+                    description: ociPrefix is the full OCI image prefix for this workspace
+                      (e.g. "registry.example.com/team-a").
+                    type: string
+                  phase:
+                    description: phase is Ready | Conflict | Error | Disabled.
+                    type: string
+                  project:
+                    description: project is the Harbor project name backing this workspace.
+                    type: string
+                  projectID:
+                    description: projectID is Harbor's numeric project identifier.
+                    format: int64
+                    type: integer
+                  publicOciPrefix:
+                    description: publicOciPrefix is the OCI image prefix for shared
+                      platform public images (e.g. "registry.example.com/library").
+                    type: string
+                  pullSecret:
+                    description: pullSecret is the Secret name injected into the workspace
+                      namespace and default ServiceAccount.
+                    type: string
+                  pushSecret:
+                    description: pushSecret is the Secret name provisioned in the
+                      companion build namespace (<ns>-build).
+                    type: string
+                  storageQuotaBytes:
+                    description: storageQuotaBytes is the effective Harbor storage
+                      quota in bytes (-1 means unlimited).
+                    format: int64
+                    type: integer
+                type: object
             type: object
         required:
         - spec

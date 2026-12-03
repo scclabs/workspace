@@ -240,11 +240,6 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return 0, err
 	}
 
-	requeueAfter, err := r.reconcileRegistry(ctx, ws, ns)
-	if err != nil {
-		return 0, err
-	}
-
 	qRes, err := r.reconcileQueues(ctx, ws, cfg, ns)
 	if err != nil {
 		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "QueueFailed", err.Error())
@@ -263,6 +258,12 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		ws.Status.AllocatedGPUs = qRes.allocatedGPUs
 	} else {
 		ws.Status.AllocatedGPUs = nil
+	}
+
+	// Registry runs last so a Harbor outage never blocks queue projection.
+	requeueAfter, err := r.reconcileRegistry(ctx, ws, ns)
+	if err != nil {
+		return 0, err
 	}
 
 	metrics.ObserveWorkspace(ws.Name, true, qRes.guaranteedByFamily)
@@ -683,6 +684,9 @@ func ownerRef(ws *v1.Workspace) map[string]any {
 func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns string) (bool, error) {
 	log := logf.FromContext(ctx)
 	if err := r.deleteAllWorkspaceClusterQueues(ctx, ws); err != nil {
+		return false, err
+	}
+	if err := r.finalizeRegistry(ctx, ws, ns); err != nil {
 		return false, err
 	}
 	if ws.Spec.DeletionPolicy != v1.DeletionDelete {

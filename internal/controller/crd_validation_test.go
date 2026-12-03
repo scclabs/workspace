@@ -199,3 +199,50 @@ var _ = Describe("ResourcePool CRD validation", func() {
 		_ = k8sClient.Delete(ctx, rp)
 	})
 })
+
+var _ = Describe("Workspace registry CRD validation", func() {
+	workspaceObject := func(name string, registry map[string]any) *unstructured.Unstructured {
+		spec := map[string]any{}
+		if registry != nil {
+			spec["registry"] = registry
+		}
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "Workspace",
+			"metadata":   map[string]any{"name": name},
+			"spec":       spec,
+		}}
+	}
+
+	It("rejects the reserved project name library", func() {
+		err := k8sClient.Create(ctx, workspaceObject("cel-reg-library", map[string]any{"project": "library"}))
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "got %v", err)
+	})
+
+	It("keeps spec.registry.project immutable, including set-after-create and removal", func() {
+		ws := workspaceObject("cel-reg-immutable", nil)
+		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ws) })
+
+		Expect(unstructured.SetNestedField(ws.Object, "late-project", "spec", "registry", "project")).To(Succeed())
+		err := k8sClient.Update(ctx, ws)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "setting project after create: %v", err)
+
+		pinned := workspaceObject("cel-reg-pinned", map[string]any{"project": "pinned-project"})
+		Expect(k8sClient.Create(ctx, pinned)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pinned) })
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "cel-reg-pinned"}, pinned)).To(Succeed())
+
+		changed := pinned.DeepCopy()
+		Expect(unstructured.SetNestedField(changed.Object, "other-project", "spec", "registry", "project")).To(Succeed())
+		Expect(apierrors.IsInvalid(k8sClient.Update(ctx, changed))).To(BeTrue())
+
+		removed := pinned.DeepCopy()
+		unstructured.RemoveNestedField(removed.Object, "spec", "registry")
+		Expect(apierrors.IsInvalid(k8sClient.Update(ctx, removed))).To(BeTrue())
+
+		other := pinned.DeepCopy()
+		Expect(unstructured.SetNestedField(other.Object, true, "spec", "registry", "allowAdopt")).To(Succeed())
+		Expect(k8sClient.Update(ctx, other)).To(Succeed())
+	})
+})

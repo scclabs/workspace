@@ -180,7 +180,86 @@ const (
 	DeletionDelete DeletionPolicy = "Delete"
 )
 
+// WorkspaceRegistrySpec configures Harbor project provisioning for a Workspace.
+// Immutability of project is enforced on WorkspaceSpec so adding or removing
+// the whole registry block is covered too.
+type WorkspaceRegistrySpec struct {
+	// enabled toggles Harbor project and credential provisioning for this workspace.
+	// Defaults to true when the operator is configured with --harbor-url.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// project explicitly overrides the Harbor project name.
+	// Empty defaults to the operator projectPrefix + status.namespace (1:1 namespace name by default).
+	// Immutable once set or left empty.
+	// +optional
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$"
+	// +kubebuilder:validation:XValidation:rule="self != 'library'",message="spec.registry.project must not use the reserved name library"
+	Project string `json:"project,omitempty"`
+	// storageQuota caps Harbor project storage usage (e.g. "200Gi").
+	// Empty uses the operator default (--harbor-storage-quota-bytes).
+	// +optional
+	StorageQuota *resource.Quantity `json:"storageQuota,omitempty"`
+	// deletionPolicy controls whether deleting the Workspace also deletes the
+	// Harbor project. Delete only removes an empty project owned by this
+	// workspace; a non-empty or shared project is always retained. Defaults to Retain.
+	// +optional
+	// +kubebuilder:default=Retain
+	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
+	// allowAdopt permits binding to an existing Harbor project that does not carry
+	// this workspace's ownership label. An unlabelled project is claimed; a project
+	// owned by another workspace/cluster is shared without relabelling (its owner
+	// keeps control of quota and deletion).
+	// +optional
+	AllowAdopt bool `json:"allowAdopt,omitempty"`
+	// oidcAdminGroup optionally names a Harbor OIDC user group to grant ProjectAdmin
+	// access on this workspace's Harbor project.
+	// +optional
+	// +kubebuilder:validation:MaxLength=255
+	OIDCAdminGroup string `json:"oidcAdminGroup,omitempty"`
+}
+
+// WorkspaceRegistryStatus reports non-sensitive Harbor project connection details
+// and provisioning state for a Workspace. Credentials are never exposed here.
+type WorkspaceRegistryStatus struct {
+	// phase is Ready | Conflict | Error | Disabled.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// project is the Harbor project name backing this workspace.
+	// +optional
+	Project string `json:"project,omitempty"`
+	// projectID is Harbor's numeric project identifier.
+	// +optional
+	ProjectID int64 `json:"projectID,omitempty"`
+	// ociPrefix is the full OCI image prefix for this workspace (e.g. "registry.example.com/team-a").
+	// +optional
+	OCIPrefix string `json:"ociPrefix,omitempty"`
+	// publicOciPrefix is the OCI image prefix for shared platform public images (e.g. "registry.example.com/library").
+	// +optional
+	PublicOCIPrefix string `json:"publicOciPrefix,omitempty"`
+	// consoleURL is the direct Harbor Web UI URL for this project.
+	// +optional
+	ConsoleURL string `json:"consoleURL,omitempty"`
+	// apiURL is the Harbor v2 REST API base URL for this project.
+	// +optional
+	APIURL string `json:"apiURL,omitempty"`
+	// pullSecret is the Secret name injected into the workspace namespace and default ServiceAccount.
+	// +optional
+	PullSecret string `json:"pullSecret,omitempty"`
+	// pushSecret is the Secret name provisioned in the companion build namespace (<ns>-build).
+	// +optional
+	PushSecret string `json:"pushSecret,omitempty"`
+	// storageQuotaBytes is the effective Harbor storage quota in bytes (-1 means unlimited).
+	// +optional
+	StorageQuotaBytes *int64 `json:"storageQuotaBytes,omitempty"`
+	// message explains conflict or error states.
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
 // WorkspaceSpec defines the desired state of Workspace.
+// +kubebuilder:validation:XValidation:rule="(has(oldSelf.registry) && has(oldSelf.registry.project) ? oldSelf.registry.project : ”) == (has(self.registry) && has(self.registry.project) ? self.registry.project : ”)",message="spec.registry.project is immutable"
 type WorkspaceSpec struct {
 	// displayName is shown in the UI.
 	// +optional
@@ -214,6 +293,9 @@ type WorkspaceSpec struct {
 	// network configures isolation, egress, and gateway access.
 	// +optional
 	Network WorkspaceNetworkSpec `json:"network,omitempty"`
+	// registry configures Harbor project provisioning, storage quota, and ownership policy.
+	// +optional
+	Registry *WorkspaceRegistrySpec `json:"registry,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
 	// purged, unless a volume sets its own expiry. Defaults to the platform setting.
 	// +optional
@@ -262,6 +344,9 @@ type WorkspaceStatus struct {
 	// allocatedGPUs tracks active non-Spot GPU allocations per hardware family key.
 	// +optional
 	AllocatedGPUs map[string]int32 `json:"allocatedGPUs,omitempty"`
+	// registry reports non-sensitive Harbor project connection details and state.
+	// +optional
+	Registry *WorkspaceRegistryStatus `json:"registry,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -275,6 +360,7 @@ const (
 	ConditionQuota     = "QuotaReady"
 	ConditionNetwork   = "NetworkIsolationReady"
 	ConditionQueues    = "QueuesProjected"
+	ConditionRegistry  = "RegistryReady"
 )
 
 // +kubebuilder:object:root=true
