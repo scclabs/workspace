@@ -17,10 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -134,9 +136,24 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	} else {
 		cfg, _ = platform.Parse(nil)
 	}
+	var allNodes corev1.NodeList
+	if err := r.List(ctx, &allNodes); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list nodes for instancetype synthesis: %w", err)
+	}
+	nodePtrs := make([]*corev1.Node, 0, len(allNodes.Items))
+	for i := range allNodes.Items {
+		if !allNodes.Items[i].DeletionTimestamp.IsZero() {
+			continue
+		}
+		nodePtrs = append(nodePtrs, &allNodes.Items[i])
+	}
+	slices.SortFunc(nodePtrs, func(a, b *corev1.Node) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+
 	err := errors.Join(
 		ensureNormalizedNodeLabels(ctx, r.Client, &node),
-		ensureHardwareInstanceTypes(ctx, r.Client, []*corev1.Node{&node}, cfg.InstanceTypes),
+		ensureHardwareInstanceTypes(ctx, r.Client, nodePtrs, cfg.InstanceTypes),
 		ensureAutoElasticPoolForNode(ctx, r.Client, &node),
 	)
 	if err != nil {

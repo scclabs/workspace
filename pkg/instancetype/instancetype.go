@@ -128,11 +128,40 @@ func NodeHasRDMA(n *corev1.Node) bool {
 
 func hasRDMAResource(list corev1.ResourceList) bool {
 	for name, q := range list {
-		if q.Value() > 0 && (name == ResourceRDMA || strings.HasPrefix(string(name), rdmaResourcePrefix)) {
+		if q.Value() > 0 && strings.HasPrefix(string(name), rdmaResourcePrefix) {
 			return true
 		}
 	}
 	return false
+}
+
+// ClusterRDMAResourceNames collects distinct RDMA extended resource names from
+// cluster nodes (rdma/*) and platform config so Kueue queues can cover them.
+func ClusterRDMAResourceNames(nodes []corev1.Node, cfg platform.InstanceTypeRDMA) []string {
+	seen := map[string]bool{}
+	addList := func(list corev1.ResourceList, prefixOnly bool) {
+		for name, q := range list {
+			if q.Sign() <= 0 {
+				continue
+			}
+			key := string(name)
+			if prefixOnly && !strings.HasPrefix(key, rdmaResourcePrefix) {
+				continue
+			}
+			seen[key] = true
+		}
+	}
+	addList(cfg.Resources, false)
+	for i := range nodes {
+		addList(nodes[i].Status.Allocatable, true)
+		addList(nodes[i].Status.Capacity, true)
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func nodeHasAnyResource(n *corev1.Node, targets corev1.ResourceList) bool {

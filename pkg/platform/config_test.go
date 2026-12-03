@@ -104,4 +104,29 @@ instanceTypes:
 `)); err == nil {
 		t.Fatal("expected invalid rdma mode to fail Parse")
 	}
+	if _, err := Parse([]byte(`
+instanceTypes:
+  rdma:
+    mode: HostNetwork
+    annotations:
+      k8s.v1.cni.cncf.io/networks: kube-system/roce-net
+`)); err == nil {
+		t.Fatal("expected annotations in HostNetwork mode to fail Parse")
+	}
+	if _, err := Parse([]byte(`
+instanceTypes:
+  rdma:
+    resources:
+      nvidia.com/gpu: "1"
+`)); err == nil {
+		t.Fatal("expected base compute resource in rdma.resources to fail Parse")
+	}
+	if _, err := Parse([]byte(`
+instanceTypes:
+  rdma:
+    resources:
+      rdma/hca: "0"
+`)); err == nil {
+		t.Fatal("expected zero quantity in rdma.resources to fail Parse")
+	}
 }

@@ -24,7 +24,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -179,5 +181,77 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 	}
 	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeMultus {
 		t.Fatalf("manual InstanceType was overwritten: %+v", it8.Spec.RDMA)
+	}
+}
+
+func TestNodeHardwareProbeReconcileDeterministicAcrossSameModelNodes(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeA := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "h800-a",
+			Labels: map[string]string{
+				naming.LabelGPUProduct:  "NVIDIA-H800-80GB",
+				naming.LabelNetworkRDMA: valueTrue,
+				naming.LabelRDMAMode:    string(v1.RDMAModeIB),
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("120"),
+				corev1.ResourceMemory:    resource.MustParse("1088Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+				"rdma/ib_hca":            resource.MustParse("8"),
+			},
+		},
+	}
+	nodeB := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "h800-b",
+			Labels: map[string]string{
+				naming.LabelGPUProduct:  "NVIDIA-H800-80GB",
+				naming.LabelNetworkRDMA: valueTrue,
+				naming.LabelRDMAMode:    string(v1.RDMAModeHostNetwork),
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("120"),
+				corev1.ResourceMemory:    resource.MustParse("1088Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+				"rdma/roce_hca":          resource.MustParse("8"),
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nodeA, nodeB).Build()
+	r := &NodeHardwareProbeReconciler{Client: c}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "h800-a"}}); err != nil {
+		t.Fatal(err)
+	}
+	var afterA v1.InstanceType
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &afterA); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "h800-b"}}); err != nil {
+		t.Fatal(err)
+	}
+	var afterB v1.InstanceType
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &afterB); err != nil {
+		t.Fatal(err)
+	}
+
+	if afterA.Spec.RDMA == nil || afterB.Spec.RDMA == nil ||
+		afterA.Spec.RDMA.Mode != v1.RDMAModeIB || afterB.Spec.RDMA.Mode != v1.RDMAModeIB {
+		t.Fatalf("expected deterministic IB RDMA mode without oscillation: afterA=%+v afterB=%+v",
+			afterA.Spec.RDMA, afterB.Spec.RDMA)
 	}
 }
