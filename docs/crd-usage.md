@@ -250,6 +250,7 @@ kubectl get ws team-llm -o jsonpath='{.status.queues}' | jq .
      - `Multus`：合并 `spec.rdma.annotations`（如 `k8s.v1.cni.cncf.io/networks`），不开启 `hostNetwork`；
      - `IB`：只注入扩展资源与 `nodeSelector`。
    - 未设置或设为 `"false"` 时不注入任何 RDMA 配置；在无 `spec.rdma` 的子切片规格上设为 `"true"` 会被准入拒绝。
+   - **DevBox 必填**：Helm 默认开启的 `ValidatingAdmissionPolicy` 要求租户命名空间中的 `DevBox` 同时声明 `workspace.scclabs.dev/instance-type` 与 `kueue.x-k8s.io/queue-name` 标签，缺任一项会被拒绝（`admissionPolicy.requireDevBoxInstanceTypeAndQueue=false` 可关闭）。
 3. **选择优先级**：按业务等级指定 `priorityClassName`（`kp-infer-high` / `kp-devbox` / `kp-train` / `kp-tidal-batch` / `kp-spot-opportunistic`）。
 
 ```yaml

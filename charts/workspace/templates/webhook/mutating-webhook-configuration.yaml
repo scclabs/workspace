@@ -1,0 +1,56 @@
+{{- if .Values.webhook.enabled }}
+{{- if not (or .Values.certManager.enabled .Values.webhook.caBundle) }}
+{{- fail "webhook.enabled requires certManager.enabled=true or webhook.caBundle; without a CA the API server cannot call the Pod webhook and every Pod in Workspace namespaces is rejected" }}
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "mutating-webhook-configuration" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  {{- if .Values.certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "workspace.resourceName" (dict "suffix" "serving-cert" "context" $) }}
+  {{- end }}
+webhooks:
+- name: mpod.workspace.scclabs.dev
+  admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: {{ include "workspace.resourceName" (dict "suffix" "webhook-service" "context" $) }}
+      namespace: {{ .Release.Namespace }}
+      path: /mutate--v1-pod
+      port: 443
+    {{- with .Values.webhook.caBundle }}
+    caBundle: {{ . }}
+    {{- end }}
+  failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+  matchPolicy: Equivalent
+  namespaceSelector:
+    matchExpressions:
+    - key: workspace.scclabs.dev/name
+      operator: Exists
+  objectSelector:
+    matchExpressions:
+    - key: devbox.scclabs.dev/workload-role
+      operator: NotIn
+      values:
+      - helper
+  reinvocationPolicy: Never
+  rules:
+  - apiGroups:
+    - ""
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    resources:
+    - pods
+    scope: Namespaced
+  sideEffects: None
+  timeoutSeconds: 10
+{{- end }}
