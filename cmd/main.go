@@ -287,10 +287,10 @@ func main() {
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		ws := mgr.GetWebhookServer()
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
-			Handler: &wswebhook.PodMutator{Client: mgr.GetAPIReader(), Decoder: decoder},
+			Handler: &wswebhook.PodMutator{Client: mgr.GetAPIReader(), Decoder: decoder, Config: cfg},
 		})
 		ws.Register("/mutate-workload", &admission.Webhook{
-			Handler: &wswebhook.WorkloadMutator{Client: mgr.GetAPIReader()},
+			Handler: &wswebhook.WorkloadMutator{Client: mgr.GetAPIReader(), Config: cfg},
 		})
 		setupLog.Info("Registered admission webhooks", "port", effectiveWebhookPort)
 	}

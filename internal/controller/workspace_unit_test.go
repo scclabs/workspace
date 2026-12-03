@@ -210,6 +210,32 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 	if pods := rqLive.Spec.Hard[corev1.ResourcePods]; pods.Value() != 25 {
 		t.Fatalf("active pods quota = %d, want 25", pods.Value())
 	}
+
+	maxCPU := resource.MustParse("64")
+	maxMem := resource.MustParse("256Gi")
+	ws.Spec.Quota.MaxCPU = &maxCPU
+	ws.Spec.Quota.MaxMemory = &maxMem
+	rqCompute := resourceQuota(ws, "team-b", nil)
+	if cpu := rqCompute.Spec.Hard[corev1.ResourceRequestsCPU]; cpu.Cmp(maxCPU) != 0 {
+		t.Fatalf("cpu requests quota = %s, want 64", cpu.String())
+	}
+	if cpuLim := rqCompute.Spec.Hard[corev1.ResourceLimitsCPU]; cpuLim.Cmp(maxCPU) != 0 {
+		t.Fatalf("cpu limits quota = %s, want 64", cpuLim.String())
+	}
+	if mem := rqCompute.Spec.Hard[corev1.ResourceRequestsMemory]; mem.Cmp(maxMem) != 0 {
+		t.Fatalf("memory requests quota = %s, want 256Gi", mem.String())
+	}
+	if memLim := rqCompute.Spec.Hard[corev1.ResourceLimitsMemory]; memLim.Cmp(maxMem) != 0 {
+		t.Fatalf("memory limits quota = %s, want 256Gi", memLim.String())
+	}
+
+	if got := effectiveInstanceTypePolicy(ws); got != v1.InstanceTypePolicyStrict {
+		t.Fatalf("default instanceTypePolicy = %q, want Strict", got)
+	}
+	ws.Spec.Compute = &v1.WorkspaceComputeSpec{InstanceTypePolicy: v1.InstanceTypePolicyOptional}
+	if got := effectiveInstanceTypePolicy(ws); got != v1.InstanceTypePolicyOptional {
+		t.Fatalf("configured instanceTypePolicy = %q, want Optional", got)
+	}
 }
 
 func TestResourceQuotaStoragePoolsAllowlist(t *testing.T) {

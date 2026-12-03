@@ -365,3 +365,313 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkloadMutatorOptionalInstanceType(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ext-ai",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "ext-ai",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ext-ai"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyOptional,
+			},
+		},
+	}
+	itFullRDMA := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-5090-8x"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("125"),
+			Memory:   resource.MustParse("990Gi"),
+			GPU:      8,
+			GPUModel: "5090",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:      v1.RDMAModeHostNetwork,
+				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA).Build()
+	m := &WorkloadMutator{Client: c}
+
+	// Open-source PyTorchJob without queue-name or instance-type: allowed, gets default queue,
+	// default CPU/memory where omitted, nvidia runtimeClassName, and GPU toleration.
+	ptJob := map[string]any{
+		"apiVersion": "kubeflow.org/v1",
+		"kind":       "PyTorchJob",
+		"metadata": map[string]any{
+			"name":      "dist-train",
+			"namespace": "ext-ai",
+		},
+		"spec": map[string]any{
+			"pytorchReplicaSpecs": map[string]any{
+				"Master": map[string]any{
+					"replicas": 1,
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{map[string]any{
+								"name":  "pytorch",
+								"image": "pytorch:latest",
+								"resources": map[string]any{
+									"limits": map[string]any{"nvidia.com/gpu": "2"},
+								},
+							}},
+						},
+					},
+				},
+				"Worker": map[string]any{
+					"replicas": 1,
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{map[string]any{
+								"name":  "pytorch",
+								"image": "pytorch:latest",
+								"resources": map[string]any{
+									"limits": map[string]any{"nvidia.com/gpu": "2"},
+								},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawPT, _ := json.Marshal(ptJob)
+	respPT := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawPT},
+		},
+	})
+	if !respPT.Allowed || len(respPT.Patches) == 0 {
+		t.Fatalf("expected optional PyTorchJob allowed and patched, got allowed=%v patches=%+v result=%+v",
+			respPT.Allowed, respPT.Patches, respPT.Result)
+	}
+	var gotQueue, gotRC bool
+	for _, p := range respPT.Patches {
+		if p.Path == "/metadata/labels" {
+			gotQueue = true
+		}
+		if p.Path == "/spec/pytorchReplicaSpecs/Master/template/spec/runtimeClassName" && p.Value == runtimeClassNVIDIA {
+			gotRC = true
+		}
+	}
+	if !gotQueue || !gotRC {
+		t.Fatalf("expected default queue and nvidia runtimeClassName patches, got %+v", respPT.Patches)
+	}
+
+	// Open-source PyTorchJob in Optional mode requesting excessive CPU (1 GPU + 64C) is denied.
+	badPT := map[string]any{
+		"apiVersion": "kubeflow.org/v1",
+		"kind":       "PyTorchJob",
+		"metadata":   map[string]any{"name": "bad-ratio", "namespace": "ext-ai"},
+		"spec": map[string]any{
+			"pytorchReplicaSpecs": map[string]any{
+				"Worker": map[string]any{
+					"replicas": 1,
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{map[string]any{
+								"name":  "pytorch",
+								"image": "pytorch:latest",
+								"resources": map[string]any{
+									"requests": map[string]any{"cpu": "64", "memory": "64Gi", "nvidia.com/gpu": "1"},
+									"limits":   map[string]any{"cpu": "64", "memory": "64Gi", "nvidia.com/gpu": "1"},
+								},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawBadPT, _ := json.Marshal(badPT)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawBadPT},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected optional PyTorchJob with 1 GPU + 64C to be denied")
+	}
+
+	// Privileged container is still denied even in Optional mode.
+	privJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "priv", "namespace": "ext-ai"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{map[string]any{
+						"name":            "c",
+						"image":           "busybox",
+						"securityContext": map[string]any{"privileged": true},
+					}},
+				},
+			},
+		},
+	}
+	rawPriv, _ := json.Marshal(privJob)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawPriv},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected privileged container in Optional workspace to be denied")
+	}
+
+	// Untrusted workload spoofing workload-role=helper is denied.
+	spoofJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata": map[string]any{
+			"name":      "spoof",
+			"namespace": "ext-ai",
+			"labels":    map[string]any{labelWorkloadRole: workloadRoleHelper},
+		},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{map[string]any{"name": "c", "image": "busybox"}},
+				},
+			},
+		},
+	}
+	rawSpoof, _ := json.Marshal(spoofJob)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawSpoof},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected untrusted helper label spoof on Job to be denied")
+	}
+
+	// RayCluster with explicit worker replicas=0 and rdma=true (1 RDMA pod total) is denied.
+	rayZero := map[string]any{
+		"apiVersion": "ray.io/v1",
+		"kind":       "RayCluster",
+		"metadata": map[string]any{
+			"name":      "ray-single",
+			"namespace": "ext-ai",
+			"labels":    map[string]any{naming.LabelNetworkRDMA: "true"},
+		},
+		"spec": map[string]any{
+			"headGroupSpec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{
+						"containers": []any{map[string]any{
+							"name":  "head",
+							"image": "ray:latest",
+							"resources": map[string]any{
+								"limits": map[string]any{"cpu": "64", "memory": "512Gi", "nvidia.com/gpu": "8"},
+							},
+						}},
+					},
+				},
+			},
+			"workerGroupSpecs": []any{map[string]any{
+				"replicas": 0,
+				"template": map[string]any{
+					"spec": map[string]any{
+						"containers": []any{map[string]any{
+							"name":  "worker",
+							"image": "ray:latest",
+							"resources": map[string]any{
+								"limits": map[string]any{"cpu": "64", "memory": "512Gi", "nvidia.com/gpu": "8"},
+							},
+						}},
+					},
+				},
+			}},
+		},
+	}
+	rawRayZero, _ := json.Marshal(rayZero)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawRayZero},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected RayCluster with worker replicas=0 and rdma=true to be denied")
+	}
+
+	// Single-node TrainJob smuggling rdma=true via spec.podTemplateOverrides is denied.
+	smuggleTJ := map[string]any{
+		"apiVersion": "trainer.kubeflow.org/v1alpha1",
+		"kind":       "TrainJob",
+		"metadata":   map[string]any{"name": "smuggle-tj", "namespace": "ext-ai"},
+		"spec": map[string]any{
+			"trainer": map[string]any{"numNodes": 1},
+			"podTemplateOverrides": []any{map[string]any{
+				"metadata": map[string]any{"labels": map[string]any{naming.LabelNetworkRDMA: "true"}},
+			}},
+		},
+	}
+	rawSmuggleTJ, _ := json.Marshal(smuggleTJ)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawSmuggleTJ},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected TrainJob with rdma=true in podTemplateOverrides to be denied")
+	}
+
+	// Child 1-node JobSet owned by TrainJob smuggling rdma=true (e.g. via TrainingRuntime) is denied.
+	smuggleJS := map[string]any{
+		"apiVersion": "jobset.x-k8s.io/v1alpha2",
+		"kind":       "JobSet",
+		"metadata": map[string]any{
+			"name":      "smuggle-js",
+			"namespace": "ext-ai",
+			"ownerReferences": []any{map[string]any{
+				"apiVersion": "trainer.kubeflow.org/v1alpha1",
+				"kind":       "TrainJob",
+				"name":       "parent-tj",
+				"controller": true,
+			}},
+		},
+		"spec": map[string]any{
+			"replicatedJobs": []any{map[string]any{
+				"name":     "node",
+				"replicas": 1,
+				"template": map[string]any{
+					"spec": map[string]any{
+						"parallelism": 1,
+						"template": map[string]any{
+							"metadata": map[string]any{"labels": map[string]any{naming.LabelNetworkRDMA: "true"}},
+							"spec": map[string]any{
+								"containers": []any{map[string]any{
+									"name":  "trainer",
+									"image": "pytorch:latest",
+									"resources": map[string]any{
+										"limits": map[string]any{"cpu": "64", "memory": "512Gi", "nvidia.com/gpu": "8"},
+									},
+								}},
+							},
+						},
+					},
+				},
+			}},
+		},
+	}
+	rawSmuggleJS, _ := json.Marshal(smuggleJS)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawSmuggleJS},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected TrainJob-owned single-node JobSet with rdma=true to be denied")
+	}
+}

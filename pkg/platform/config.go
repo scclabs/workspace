@@ -66,6 +66,23 @@ type InstanceTypeRDMA struct {
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
+// OptionalInstanceTypeGuardrails bounds native container resource requests when a
+// Workspace uses instanceTypePolicy=Optional and a workload omits InstanceType.
+type OptionalInstanceTypeGuardrails struct {
+	// MaxCPUPerGPU caps total Pod CPU per requested GPU (default "24").
+	MaxCPUPerGPU resource.Quantity `json:"maxCPUPerGPU,omitempty"`
+	// MaxMemoryPerGPU caps total Pod memory per requested GPU (default "192Gi").
+	MaxMemoryPerGPU resource.Quantity `json:"maxMemoryPerGPU,omitempty"`
+	// MaxCPUOnlyPodCPU caps total Pod CPU when no GPU is requested (default "32").
+	MaxCPUOnlyPodCPU resource.Quantity `json:"maxCPUOnlyPodCPU,omitempty"`
+	// MaxCPUOnlyPodMemory caps total Pod memory when no GPU is requested (default "128Gi").
+	MaxCPUOnlyPodMemory resource.Quantity `json:"maxCPUOnlyPodMemory,omitempty"`
+	// DefaultCPU is injected into app containers that omit CPU requests/limits (default "500m").
+	DefaultCPU resource.Quantity `json:"defaultCPU,omitempty"`
+	// DefaultMemory is injected into app containers that omit memory requests/limits (default "1Gi").
+	DefaultMemory resource.Quantity `json:"defaultMemory,omitempty"`
+}
+
 // InstanceTypes controls system resource reservation and naming style when
 // deriving InstanceType flavors from compute nodes.
 type InstanceTypes struct {
@@ -81,6 +98,9 @@ type InstanceTypes struct {
 	// RDMA defines cluster-wide default RDMA settings applied to auto-synthesized
 	// full-node GPU InstanceTypes on RDMA-capable nodes.
 	RDMA InstanceTypeRDMA `json:"rdma,omitempty"`
+	// OptionalGuardrails configures per-Pod resource guardrails and defaults for
+	// Workspaces with spec.compute.instanceTypePolicy=Optional.
+	OptionalGuardrails OptionalInstanceTypeGuardrails `json:"optionalGuardrails,omitzero"`
 }
 
 // Network configures workspace isolation.
@@ -153,6 +173,25 @@ func defaultQuantity(q *resource.Quantity, v string) {
 	}
 }
 
+func validateOptionalGuardrails(g OptionalInstanceTypeGuardrails) error {
+	for _, f := range []struct {
+		name string
+		qty  resource.Quantity
+	}{
+		{"instanceTypes.optionalGuardrails.maxCPUPerGPU", g.MaxCPUPerGPU},
+		{"instanceTypes.optionalGuardrails.maxMemoryPerGPU", g.MaxMemoryPerGPU},
+		{"instanceTypes.optionalGuardrails.maxCPUOnlyPodCPU", g.MaxCPUOnlyPodCPU},
+		{"instanceTypes.optionalGuardrails.maxCPUOnlyPodMemory", g.MaxCPUOnlyPodMemory},
+		{"instanceTypes.optionalGuardrails.defaultCPU", g.DefaultCPU},
+		{"instanceTypes.optionalGuardrails.defaultMemory", g.DefaultMemory},
+	} {
+		if f.qty.Sign() <= 0 {
+			return fmt.Errorf("%s must be greater than zero", f.name)
+		}
+	}
+	return nil
+}
+
 func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
 	switch rdma.Mode {
 	case "HostNetwork", "IB":
@@ -198,6 +237,15 @@ func Parse(data []byte) (*Config, error) {
 	}
 	defaultQuantity(&c.InstanceTypes.Reserved.CPU, "2")
 	defaultQuantity(&c.InstanceTypes.Reserved.Memory, "16Gi")
+	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.MaxCPUPerGPU, "24")
+	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.MaxMemoryPerGPU, "192Gi")
+	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.MaxCPUOnlyPodCPU, "32")
+	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.MaxCPUOnlyPodMemory, "128Gi")
+	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.DefaultCPU, "500m")
+	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.DefaultMemory, "1Gi")
+	if err := validateOptionalGuardrails(c.InstanceTypes.OptionalGuardrails); err != nil {
+		return nil, err
+	}
 	if c.InstanceTypes.RDMA.Mode == "" {
 		c.InstanceTypes.RDMA.Mode = "HostNetwork"
 	}

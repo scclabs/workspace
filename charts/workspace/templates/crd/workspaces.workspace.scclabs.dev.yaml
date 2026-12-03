@@ -1,8 +1,11 @@
----
+{{- if .Values.crd.enabled }}
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
     controller-gen.kubebuilder.io/version: v0.22.0
   name: workspaces.workspace.scclabs.dev
 spec:
@@ -69,7 +72,7 @@ spec:
                     description: |-
                       defaultInstanceType optionally names a fallback InstanceType injected when a
                       workload omits workspace.scclabs.dev/instance-type. Empty (default) requires
-                      every workload to declare an InstanceType explicitly.
+                      every workload to declare an InstanceType explicitly when instanceTypePolicy is Strict.
                     maxLength: 63
                     pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                     type: string
@@ -123,6 +126,15 @@ spec:
                     maxItems: 32
                     type: array
                     x-kubernetes-list-type: atomic
+                  instanceTypePolicy:
+                    default: Strict
+                    description: |-
+                      instanceTypePolicy controls whether workloads in this workspace must resolve an
+                      InstanceType ("Strict", default) or may declare native Kubernetes resources ("Optional").
+                    enum:
+                    - Strict
+                    - Optional
+                    type: string
                   spot:
                     description: spot configures opportunistic Spot queue caps and
                       overflow tiers (ondemand/tidal/iaas-spot).
@@ -272,6 +284,24 @@ spec:
                 description: quota caps non-Kueue namespace resources (pods, storage,
                   PVC count).
                 properties:
+                  maxCPU:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      maxCPU optionally caps total CPU requests across the workspace namespace.
+                      Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  maxMemory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      maxMemory optionally caps total memory requests across the workspace namespace.
+                      Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   maxPods:
                     description: maxPods caps simultaneously running pods in the workspace
                       namespace (0 means unlimited).
@@ -320,6 +350,11 @@ spec:
                     - storageClassName
                     x-kubernetes-list-type: map
                 type: object
+                x-kubernetes-validations:
+                - message: quota.maxCPU must be greater than zero
+                  rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
+                - message: quota.maxMemory must be greater than zero
+                  rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
               registry:
                 description: registry configures Harbor project provisioning, storage
                   quota, and ownership policy.
@@ -593,3 +628,4 @@ spec:
     storage: true
     subresources:
       status: {}
+{{- end }}
