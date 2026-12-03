@@ -20,8 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,9 +42,29 @@ var defaultTrustedSAPrefixes = []string{
 	"system:serviceaccount:workspace-system:",
 	"system:serviceaccount:devbox-system:",
 	"system:serviceaccount:kubeport-system:",
-	"system:serviceaccount:kueue-system:",
-	"system:serviceaccount:agent-sandbox-system:",
 }
+
+var (
+	allowedRuntimeClasses = []string{
+		"",
+		runtimeClassNVIDIA,
+		"gvisor",
+		"kata",
+	}
+	allowedPriorityClasses = []string{
+		"",
+		naming.PriorityInferHigh,
+		naming.PriorityDevBox,
+		naming.PriorityTrain,
+		naming.PriorityTidalBatch,
+		naming.PrioritySpotOpportunistic,
+	}
+	forbiddenTolerationKeys = []string{
+		"node-role.kubernetes.io/control-plane",
+		"node-role.kubernetes.io/master",
+		"CriticalAddonsOnly",
+	}
+)
 
 // WorkloadMutator injects the Workspace default Kueue queue onto root workloads
 // (Job, JobSet, MPIJob, PyTorchJob, TrainJob, DevBox), pre-populates
@@ -74,11 +98,27 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		return admission.Allowed("namespace is not a managed workspace workload namespace")
 	}
 
+	trusted := m.isTrustedCaller(req.UserInfo.Username) ||
+		m.isVerifiedTrustedReplicaSet(ctx, req.Namespace, req.UserInfo.Username, obj)
+	if req.Operation == admissionv1.Create && !trusted {
+		if ref := controllerOwnerRef(obj.GetOwnerReferences()); ref != nil && !isSystemControllerCaller(req.UserInfo.Username, req.Namespace) {
+			return admission.Denied(fmt.Sprintf("controller ownerReference %s/%s cannot be set on workloads by tenant callers", ref.Kind, ref.Name))
+		}
+	}
+	if !trusted {
+		if kErr := rejectKueueManagedTamper(req, obj, req.UserInfo.Username); kErr != nil {
+			return admission.Denied(kErr.Error())
+		}
+	}
+
 	changed := false
 	hasParent := hasParentWorkloadOwner(obj.GetOwnerReferences())
-	// Only stamp kueue.x-k8s.io/queue-name on root workloads; child JobSets of
-	// TrainJobs and child Jobs of JobSets inherit admission from their parent.
-	if !hasParent {
+	isHelper := trusted && obj.GetLabels()[labelWorkloadRole] == workloadRoleHelper
+	isTrustedServing := trusted && isServingWorkloadKind(obj.GetKind())
+	// Only stamp kueue.x-k8s.io/queue-name on root batch/queued workloads; child
+	// JobSets of TrainJobs, child Jobs of JobSets, helper Jobs, template-only CRDs,
+	// and platform-owned serving controllers do not take a top-level queue label.
+	if !hasParent && !isTemplateOnlyKind(obj.GetKind()) && !isHelper && !isTrustedServing {
 		if ensureTopLevelQueueLabel(obj, workspaceDefaultQueue(ws)) {
 			changed = true
 		}
@@ -90,7 +130,7 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 	}
 	optionalIT := isOptionalInstanceType(ws)
 
-	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, obj, req.UserInfo.Username, defaultIT, optionalIT)
+	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, obj, trusted, defaultIT, optionalIT)
 	if err != nil {
 		return admission.Denied(err.Error())
 	}
@@ -98,7 +138,7 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		changed = true
 	}
 
-	if (!hasParent || obj.GetKind() == kindJobSet) && anyRDMA {
+	if (!hasParent || obj.GetKind() == kindJobSet) && anyRDMA && !isTemplateOnlyKind(obj.GetKind()) {
 		if err := validateMultinodeRDMAWorkload(obj); err != nil {
 			return admission.Denied(err.Error())
 		}
@@ -114,14 +154,128 @@ func (m *WorkloadMutator) isTrustedCaller(username string) bool {
 	return isTrustedCallerWithPrefixes(username, m.TrustedSAPrefixes)
 }
 
+func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
+	ctx context.Context,
+	namespace string,
+	username string,
+	obj *unstructured.Unstructured,
+) bool {
+	if username != saDeploymentController || obj.GetKind() != kindReplicaSet {
+		return false
+	}
+	ref := controllerOwnerRef(obj.GetOwnerReferences())
+	if ref == nil || ref.Kind != kindDeployment {
+		return false
+	}
+	dep, err := fetchOwnerObject(ctx, m.Client, namespace, ref)
+	if err != nil || (ref.UID != "" && dep.GetUID() != ref.UID) {
+		return false
+	}
+	anns := stringMapAt(dep.Object, "spec", "template", "metadata", "annotations")
+	return anns[naming.AnnotationTrustedWorkload] == valueTrue
+}
+
+func rejectKueueManagedTamper(req admission.Request, obj *unstructured.Unstructured, caller string) error {
+	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
+		return nil
+	}
+	newVals := collectKueueProtectedLabels(obj)
+	if len(newVals) == 0 {
+		return nil
+	}
+	if req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 {
+		for k := range newVals {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+	}
+	oldObj := &unstructured.Unstructured{}
+	if err := json.Unmarshal(req.OldObject.Raw, &oldObj.Object); err != nil {
+		return fmt.Errorf("decode oldObject: %w", err)
+	}
+	oldVals := collectKueueProtectedLabels(oldObj)
+	for k, v := range newVals {
+		if oldVals[k] != v {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+	}
+	return nil
+}
+
+func collectKueueProtectedLabels(obj *unstructured.Unstructured) map[string]string {
+	out := map[string]string{}
+	record := func(scope string, m map[string]string) {
+		for _, k := range []string{labelKueueManaged, labelKueueWorkload} {
+			if v, ok := m[k]; ok {
+				out[scope+":"+k] = v
+			}
+		}
+	}
+	record("top", obj.GetLabels())
+	for i, tmpl := range collectPodTemplates(obj.Object) {
+		record(fmt.Sprintf("tmpl[%d]", i), stringMapAt(tmpl, "metadata", "labels"))
+	}
+	if overrides, found, _ := unstructured.NestedSlice(obj.Object, "spec", "podTemplateOverrides"); found {
+		for i, item := range overrides {
+			if ov, ok := item.(map[string]any); ok {
+				record(fmt.Sprintf("override[%d]", i), stringMapAt(ov, "metadata", "labels"))
+			}
+		}
+	}
+	return out
+}
+
+func isTemplateOnlyKind(kind string) bool {
+	return kind == "TrainingRuntime" || kind == "SandboxTemplate"
+}
+
+func isServingWorkloadKind(kind string) bool {
+	switch kind {
+	case kindDeployment, kindReplicaSet, kindStatefulSet, kindDaemonSet:
+		return true
+	}
+	return false
+}
+
+func rejectProtectedMetadata(kind string, labels, annotations map[string]string) error {
+	for k := range labels {
+		if isProtectedKey(kind, k) {
+			return fmt.Errorf("label %q is reserved for platform controllers", k)
+		}
+	}
+	for k, v := range annotations {
+		if multusStatusAnnotations[k] {
+			continue
+		}
+		if isProtectedKey(kind, k) {
+			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
+		}
+		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
+			strings.EqualFold(strings.TrimSpace(v), "unconfined") {
+			return fmt.Errorf("annotation %q=unconfined is forbidden in Workspace namespaces", k)
+		}
+	}
+	return nil
+}
+
+func isProtectedKey(kind string, key string) bool {
+	for _, p := range protectedMetadataPrefixes {
+		if strings.HasPrefix(key, p) {
+			if p == "devbox.scclabs.dev/" && kind == "DevBox" && key != labelWorkloadRole {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func (m *WorkloadMutator) applyWorkloadInstanceType(
 	ctx context.Context,
 	obj *unstructured.Unstructured,
-	caller string,
+	trusted bool,
 	defaultIT string,
 	optionalIT bool,
 ) (bool, bool, error) {
-	trusted := m.isTrustedCaller(caller)
 	topLabels := obj.GetLabels()
 	topAnns := obj.GetAnnotations()
 	if topLabels[labelWorkloadRole] == workloadRoleHelper {
@@ -129,6 +283,11 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
 		return false, false, nil
+	}
+	if !trusted {
+		if err := rejectProtectedMetadata(obj.GetKind(), topLabels, topAnns); err != nil {
+			return false, false, err
+		}
 	}
 
 	topRDMA, err := parseRDMARequest(topLabels, topAnns)
@@ -217,6 +376,9 @@ func (m *WorkloadMutator) mutateTrainJob(
 	if topLabels[naming.LabelInstanceType] == "" {
 		topLabels[naming.LabelInstanceType] = itName
 	}
+	if rdmaRequested && topLabels[naming.LabelNetworkRDMA] == "" {
+		topLabels[naming.LabelNetworkRDMA] = valueTrue
+	}
 	obj.SetLabels(topLabels)
 
 	res, _, err := decodeTrainJobResourcesPerNode(obj.Object)
@@ -244,6 +406,34 @@ func (m *WorkloadMutator) mutateTrainJob(
 
 func ensureTopLevelQueueLabel(obj *unstructured.Unstructured, defaultQueue string) bool {
 	labels := obj.GetLabels()
+	if obj.GetKind() == kindCronJob {
+		jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
+		chosen := jobLabels[labelKueueQueueName]
+		if chosen == "" {
+			chosen = labels[labelKueueQueueName]
+		}
+		if chosen == "" {
+			chosen = defaultQueue
+		}
+		changed := false
+		if labels[labelKueueQueueName] != chosen {
+			if labels == nil {
+				labels = map[string]string{}
+			}
+			labels[labelKueueQueueName] = chosen
+			obj.SetLabels(labels)
+			changed = true
+		}
+		if jobLabels[labelKueueQueueName] != chosen {
+			if jobLabels == nil {
+				jobLabels = map[string]string{}
+			}
+			jobLabels[labelKueueQueueName] = chosen
+			setStringMapAt(obj.Object, jobLabels, "spec", "jobTemplate", "metadata", "labels")
+			changed = true
+		}
+		return changed
+	}
 	if labels[labelKueueQueueName] != "" {
 		return false
 	}
@@ -268,11 +458,19 @@ func (m *WorkloadMutator) resolveAndValidateInstanceType(
 	if err != nil {
 		return nil, false, err
 	}
-	if rdmaRequested && it.Spec.RDMA == nil {
-		return nil, false, fmt.Errorf(
-			"instance type %q does not support RDMA; only full-node RDMA instance types may set %s=true",
-			itName, naming.LabelNetworkRDMA,
-		)
+	if rdmaRequested {
+		if it.Spec.RDMA == nil {
+			return nil, false, fmt.Errorf(
+				"instance type %q does not support RDMA; only full-node RDMA instance types may set %s=true",
+				itName, naming.LabelNetworkRDMA,
+			)
+		}
+		if it.Spec.RDMA.Mode != "" && it.Spec.RDMA.Mode != v1.RDMAModeMultus && it.Spec.RDMA.Mode != v1.RDMAModeIB {
+			return nil, false, fmt.Errorf(
+				"instance type %q uses forbidden RDMA mode %q; only Multus (Spiderpool) or IB is allowed",
+				itName, it.Spec.RDMA.Mode,
+			)
+		}
 	}
 	return it, rdmaRequested, nil
 }
@@ -311,8 +509,8 @@ func validateTrainJobOverrides(root map[string]any) error {
 		}
 		ovLabels := stringMapAt(ov, "metadata", "labels")
 		ovAnns := stringMapAt(ov, "metadata", "annotations")
-		if ovLabels[labelWorkloadRole] == workloadRoleHelper {
-			return fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
+		if err := rejectProtectedMetadata("PodTemplateOverride", ovLabels, ovAnns); err != nil {
+			return err
 		}
 		if ovLabels[naming.LabelNetworkRDMA] != "" || ovAnns[naming.LabelNetworkRDMA] != "" {
 			return fmt.Errorf("%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelNetworkRDMA)
@@ -363,8 +561,20 @@ func (m *WorkloadMutator) validateOptionalTrainJob(
 	if err != nil {
 		return false, false, err
 	}
+	labelChanged := false
+	if rdmaRequested {
+		topLabels := obj.GetLabels()
+		if topLabels[naming.LabelNetworkRDMA] == "" {
+			if topLabels == nil {
+				topLabels = map[string]string{}
+			}
+			topLabels[naming.LabelNetworkRDMA] = valueTrue
+			obj.SetLabels(topLabels)
+			labelChanged = true
+		}
+	}
 	if !changed {
-		return false, rdmaRequested, nil
+		return labelChanged, rdmaRequested, nil
 	}
 	resBytes, err := json.Marshal(&ps.Containers[0].Resources)
 	if err != nil {
@@ -395,6 +605,11 @@ func (m *WorkloadMutator) mutatePodTemplate(
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
 		return false, false, nil
+	}
+	if !trustedCaller {
+		if err := rejectProtectedMetadata("PodTemplate", tmplLabels, tmplAnns); err != nil {
+			return false, false, err
+		}
 	}
 
 	rdmaRequested, err := resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns)
@@ -432,6 +647,11 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	if err != nil {
 		return false, false, err
 	}
+	if !trustedCaller {
+		if err := validateStrictSecondaryContainers(&podSpec, &it.Spec); err != nil {
+			return false, false, err
+		}
+	}
 
 	if tmplLabels == nil {
 		tmplLabels = map[string]string{}
@@ -443,9 +663,15 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		tmplLabels[naming.LabelNetworkRDMA] = valueTrue
 	}
 	setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
+	if trustedCaller {
+		if tmplAnns == nil {
+			tmplAnns = map[string]string{}
+		}
+		tmplAnns[naming.AnnotationTrustedWorkload] = valueTrue
+	}
 
-	// Defer hostNetwork injection to PodMutator so direct user-authored
-	// spec.hostNetwork=true on workload templates is always rejected.
+	// Defer CNI/Spiderpool injection to PodMutator so direct user-authored
+	// CNI annotations or spec.hostNetwork=true on workload templates is always rejected.
 	applyInstanceTypeToPodSpec(&podSpec, &tmplAnns, it, rdmaRequested, false)
 
 	if len(tmplAnns) > 0 {
@@ -472,11 +698,20 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	optionalIT bool,
 	trustedCaller bool,
 ) (bool, bool, error) {
+	annChanged := false
+	if trustedCaller && tmplAnns[naming.AnnotationTrustedWorkload] != valueTrue {
+		if tmplAnns == nil {
+			tmplAnns = map[string]string{}
+		}
+		tmplAnns[naming.AnnotationTrustedWorkload] = valueTrue
+		setStringMapAt(tmpl, tmplAnns, "metadata", "annotations")
+		annChanged = true
+	}
 	if !optionalIT {
 		if !trustedCaller {
 			return false, false, fmt.Errorf("workload must specify %s in labels or annotations", naming.LabelInstanceType)
 		}
-		return false, rdmaRequested, nil
+		return annChanged, rdmaRequested, nil
 	}
 	cfg, err := loadPlatformConfig(ctx, m.Config)
 	if err != nil {
@@ -495,7 +730,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 		setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
 		labelChanged = true
 	}
-	if !optChanged && !labelChanged {
+	if !optChanged && !labelChanged && !annChanged {
 		return false, rdmaRequested, nil
 	}
 	if len(tmplAnns) > 0 {
@@ -515,14 +750,35 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 
 func validateTenantPodTemplateSpec(ps *corev1.PodSpec) error {
 	if ps.HostNetwork {
-		return fmt.Errorf("spec.hostNetwork cannot be set directly on workloads; enable RDMA via %s=true on a multi-node workload", naming.LabelNetworkRDMA)
+		return fmt.Errorf("spec.hostNetwork is forbidden in Workspace namespaces; enable Multus/Spiderpool RDMA via %s=true on a multi-node workload", naming.LabelNetworkRDMA)
 	}
 	if ps.HostPID || ps.HostIPC || (ps.HostUsers != nil && !*ps.HostUsers) {
 		return fmt.Errorf("hostPID, hostIPC, and hostUsers=false are forbidden in Workspace namespaces")
 	}
+	if ps.NodeName != "" {
+		return fmt.Errorf("spec.nodeName cannot be set directly in Workspace namespaces")
+	}
+	if ps.RuntimeClassName != nil && !slices.Contains(allowedRuntimeClasses, *ps.RuntimeClassName) {
+		return fmt.Errorf("runtimeClassName %q is not allowed in Workspace namespaces", *ps.RuntimeClassName)
+	}
+	if !slices.Contains(allowedPriorityClasses, ps.PriorityClassName) {
+		return fmt.Errorf("priorityClassName %q is not allowed in Workspace namespaces", ps.PriorityClassName)
+	}
+	for i := range ps.Tolerations {
+		tol := &ps.Tolerations[i]
+		if tol.Key == "" && tol.Operator == corev1.TolerationOpExists {
+			return fmt.Errorf("wildcard Exists toleration is forbidden in Workspace namespaces")
+		}
+		if slices.Contains(forbiddenTolerationKeys, tol.Key) {
+			return fmt.Errorf("toleration for %q is forbidden in Workspace namespaces", tol.Key)
+		}
+	}
+	if err := validateTenantPodSecurityContext(ps.SecurityContext); err != nil {
+		return err
+	}
 	for i := range ps.Volumes {
-		if ps.Volumes[i].HostPath != nil {
-			return fmt.Errorf("hostPath volume %q is forbidden in Workspace namespaces", ps.Volumes[i].Name)
+		if !isAllowedVolume(&ps.Volumes[i]) {
+			return fmt.Errorf("volume %q uses a forbidden volume source in Workspace namespaces", ps.Volumes[i].Name)
 		}
 	}
 	for _, c := range append(ps.InitContainers, ps.Containers...) {
@@ -531,6 +787,35 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec) error {
 		}
 	}
 	return nil
+}
+
+func validateTenantPodSecurityContext(psc *corev1.PodSecurityContext) error {
+	if psc == nil {
+		return nil
+	}
+	if psc.SeccompProfile != nil && psc.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
+		return fmt.Errorf("pod seccompProfile.type=Unconfined is forbidden in Workspace namespaces")
+	}
+	if psc.AppArmorProfile != nil && psc.AppArmorProfile.Type == corev1.AppArmorProfileTypeUnconfined {
+		return fmt.Errorf("pod appArmorProfile.type=Unconfined is forbidden in Workspace namespaces")
+	}
+	if psc.SELinuxOptions != nil {
+		return fmt.Errorf("pod seLinuxOptions is forbidden in Workspace namespaces")
+	}
+	if len(psc.Sysctls) > 0 {
+		return fmt.Errorf("pod sysctls are forbidden in Workspace namespaces")
+	}
+	return nil
+}
+
+func isAllowedVolume(v *corev1.Volume) bool {
+	return v.EmptyDir != nil ||
+		v.PersistentVolumeClaim != nil ||
+		v.ConfigMap != nil ||
+		v.Secret != nil ||
+		v.DownwardAPI != nil ||
+		v.Projected != nil ||
+		v.Ephemeral != nil
 }
 
 func validateTenantContainer(c *corev1.Container) error {
@@ -551,6 +836,15 @@ func validateTenantContainer(c *corev1.Container) error {
 	}
 	if sc.ProcMount != nil && *sc.ProcMount == corev1.UnmaskedProcMount {
 		return fmt.Errorf("container %q: procMount=Unmasked is forbidden in Workspace namespaces", c.Name)
+	}
+	if sc.SeccompProfile != nil && sc.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
+		return fmt.Errorf("container %q: seccompProfile.type=Unconfined is forbidden in Workspace namespaces", c.Name)
+	}
+	if sc.AppArmorProfile != nil && sc.AppArmorProfile.Type == corev1.AppArmorProfileTypeUnconfined {
+		return fmt.Errorf("container %q: appArmorProfile.type=Unconfined is forbidden in Workspace namespaces", c.Name)
+	}
+	if sc.SELinuxOptions != nil {
+		return fmt.Errorf("container %q: seLinuxOptions is forbidden in Workspace namespaces", c.Name)
 	}
 	if sc.Capabilities != nil {
 		for _, capName := range sc.Capabilities.Add {
@@ -617,6 +911,8 @@ func countWorkloadRDMAPods(obj *unstructured.Unstructured, topLabels, topAnns ma
 			effComp = max(comp, 0)
 		}
 		return min(effPar, effComp)
+	case kindCronJob:
+		return cronJobRDMAPods(obj.Object, topLabels, topAnns)
 	case kindTrainJob:
 		if !templateHasRDMA(nil, topLabels, topAnns) {
 			return 0
@@ -625,26 +921,62 @@ func countWorkloadRDMAPods(obj *unstructured.Unstructured, topLabels, topAnns ma
 		return defaultOneIfOmitted(numNodes, hasNodes)
 	case kindJobSet:
 		return jobSetRDMAPods(obj.Object, topLabels, topAnns)
-	case "MPIJob":
+	case kindMPIJob:
 		return mpiJobRDMAPods(obj.Object, topLabels, topAnns)
-	case "PyTorchJob":
+	case kindPyTorchJob:
 		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "pytorchReplicaSpecs")
-	case "TFJob":
+	case kindTFJob:
 		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "tfReplicaSpecs")
-	case "PaddleJob":
+	case kindPaddleJob:
 		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "paddleReplicaSpecs")
-	case "XGBoostJob":
+	case kindXGBoostJob:
 		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "xgboostReplicaSpecs")
-	case "JAXJob":
+	case kindJAXJob:
 		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "jaxReplicaSpecs")
+	case kindDeployment, kindReplicaSet, kindStatefulSet:
+		tmpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "template")
+		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
+			return 0
+		}
+		rep, hasRep := nestedInt64(obj.Object, "spec", "replicas")
+		return defaultOneIfOmitted(rep, hasRep)
 	case kindLeaderWorkerSet:
 		return lwsRDMAPodsPerGroup(obj.Object, topLabels, topAnns)
-	case "RayCluster":
+	case kindRayCluster:
 		return rayClusterRDMAPods(obj.Object, topLabels, topAnns, "spec")
-	case "RayJob":
+	case kindRayJob:
 		return rayClusterRDMAPods(obj.Object, topLabels, topAnns, "spec", "rayClusterSpec")
 	}
 	return 0
+}
+
+func cronJobRDMAPods(root map[string]any, topLabels, topAnns map[string]string) int64 {
+	effLabels := maps.Clone(topLabels)
+	if jl := stringMapAt(root, "spec", "jobTemplate", "metadata", "labels"); len(jl) > 0 {
+		if effLabels == nil {
+			effLabels = map[string]string{}
+		}
+		maps.Copy(effLabels, jl)
+	}
+	effAnns := maps.Clone(topAnns)
+	if ja := stringMapAt(root, "spec", "jobTemplate", "metadata", "annotations"); len(ja) > 0 {
+		if effAnns == nil {
+			effAnns = map[string]string{}
+		}
+		maps.Copy(effAnns, ja)
+	}
+	tmpl, _, _ := unstructured.NestedMap(root, "spec", "jobTemplate", "spec", "template")
+	if !mapTemplateHasRDMA(tmpl, effLabels, effAnns) {
+		return 0
+	}
+	par, hasPar := nestedInt64(root, "spec", "jobTemplate", "spec", "parallelism")
+	comp, hasComp := nestedInt64(root, "spec", "jobTemplate", "spec", "completions")
+	effPar := defaultOneIfOmitted(par, hasPar)
+	effComp := effPar
+	if hasComp {
+		effComp = max(comp, 0)
+	}
+	return min(effPar, effComp)
 }
 
 func mpiJobRDMAPods(root map[string]any, topLabels, topAnns map[string]string) int64 {

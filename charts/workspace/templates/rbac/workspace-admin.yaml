@@ -40,9 +40,24 @@ rules:
   verbs:
   - delete
 - apiGroups:
+  - apps
+  resources:
+  - deployments
+  - statefulsets
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
   - batch
   resources:
   - jobs
+  - cronjobs
   verbs:
   - create
   - update
@@ -53,6 +68,48 @@ rules:
   resources:
   - jobsets
   verbs:
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - leaderworkerset.x-k8s.io
+  resources:
+  - leaderworkersets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - kubeflow.org
+  resources:
+  - mpijobs
+  - pytorchjobs
+  - tfjobs
+  - paddlejobs
+  - xgboostjobs
+  - jaxjobs
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ray.io
+  resources:
+  - rayjobs
+  - rayclusters
+  verbs:
+  - get
+  - list
+  - watch
   - create
   - update
   - patch

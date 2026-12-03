@@ -139,7 +139,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | `manager.nodeSelector` / `tolerations` / `affinity` / `priorityClassName` / `topologySpreadConstraints` / `strategy` / `pod` / `labels` / `annotations` | 空 | 常规 Pod 调度字段 |
 | `rbac.namespaced` | `false` | `true` 时改为命名空间级 Role |
 | `rbac.helpers.enabled` | `false` | 额外安装 CRD 的 admin/editor/viewer 便捷角色 |
-| `rbac.externalAccessRoles.enabled` | `true` | 安装外部 kubeconfig 角色 `workspace-external-runner`（禁 exec/裸 Pod）与公共目录只读角色 `workspace-catalog-viewer` |
+| `rbac.externalAccessRoles.enabled` | `true` | 安装外部 kubeconfig 角色 `workspace-external-runner`（支持裸 Pod、`exec`/`portforward` 与全系训练/服务负载，禁 DaemonSet/NAD/Spiderpool/配额写权限）与公共目录只读角色 `workspace-catalog-viewer` |
 | `rbac.platformClient.enabled` / `name` | `false` / `workspace-platform-client` | 为内部平台创建跨 NS 编排 ServiceAccount 与 ClusterRoleBinding |
 | `serviceAccount.enabled` / `name` | `true` / 生成名 | `enabled=false` 时必须给 `name` |
 | `crd.enabled` / `keep` | `true` / `true` | `keep` 卸载时保留 CRD |
@@ -148,7 +148,9 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | `webhook.enabled` / `port` / `secretName` / `caBundle` / `failurePolicy` | `false` / `9443` / 生成名 / 空 / `Fail` | `enabled=true` 时要求 cert-manager 或 `caBundle` |
 | `admissionPolicy.requireDevBoxInstanceTypeAndQueue` | `true` | 要求租户命名空间内的 DevBox 声明 InstanceType 与队列 |
 | `admissionPolicy.forbidDevBoxExplicitResources` | `false` | 同时拒绝手填 `spec.resources` |
-| `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户统一安全策略：强制 `queue-name`/`instance-type`、禁特权容器与 `hostPath`/`hostPID`、禁手写 `hostNetwork`、仅跨节点任务允许 `rdma=true` |
+| `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户零信任安全策略：强制 Kueue 队列与 `instance-type`、全面禁止 `hostNetwork`/特权容器/`hostPath`/`hostPID`/`spec.nodeName`/Service `externalIPs`、仅跨节点满卡任务允许 Multus/Spiderpool 或 IB `rdma=true` |
+| `admissionPolicy.requireKueueOnStandalonePods` | `true` | 要求非父级挂起型 Pod 创建时携带 Kueue `managed` 与 `schedulingGates`，防止绕过配额 |
+| `admissionPolicy.trustedServiceAccountPrefixes` | `[workspace-system, devbox-system, kubeport-system]` | 豁免租户策略的受信任平台控制器 ServiceAccount 前缀（自动追加 release 命名空间） |
 | `admissionPolicy.tenantPolicyActions` | `[Deny]` | 灰度期可设为 `[Warn, Audit]` |
 | `admissionPolicy.failurePolicy` | `Fail` | |
 | `prometheus.enabled` | `false` | 渲染 ServiceMonitor（需 prometheus-operator） |
@@ -221,10 +223,10 @@ instanceTypes:
     memory: 16Gi
   includeCPUModelInName: false    # 多型号纯 CPU 集群设为 true
   rdma:
-    mode: HostNetwork             # HostNetwork | Multus | IB
+    mode: Multus                  # Multus（RoCE + Spiderpool）| IB（全面禁用 HostNetwork）
     resources: {}                 # 空时从节点 Allocatable 探测 rdma/*，兜底 rdma/hca: 1
-    # annotations:                # mode 为 Multus 时必填
-    #   k8s.v1.cni.cncf.io/networks: kube-system/roce-net
+    annotations:                  # mode 为 Multus 时必填
+      k8s.v1.cni.cncf.io/networks: spiderpool/hca
   optionalGuardrails:             # instanceTypePolicy=Optional 且未指定 InstanceType 时的护栏
     maxCPUPerGPU: "24"
     maxMemoryPerGPU: 192Gi
@@ -241,7 +243,7 @@ network:
 storage:
   defaultTrashRetention: 168h
 podSecurity:
-  enforce: privileged             # DevBox OverlayFS 与 RDMA hostNetwork 需要
+  enforce: privileged             # DevBox OverlayFS 与 RDMA IPC_LOCK 需要；业务特权与 hostNetwork 由 tenant-policy 严格封禁
   audit: baseline
   warn: baseline
 observability:
@@ -257,7 +259,7 @@ observability:
 | `gateway.name` / `namespace` | 空 | 非空时视为启用 Gateway API，把网关命名空间加入入站/出站白名单 |
 | `instanceTypes.reserved` | `2C` / `16Gi` | 自动切片前扣除的系统预留 |
 | `instanceTypes.includeCPUModelInName` | `false` | CPU 规格名包含型号并绑定 `nodeSelector` |
-| `instanceTypes.rdma` | `HostNetwork` / 自动探测 | 自动生成满卡 RDMA 规格时的默认设置 |
+| `instanceTypes.rdma` | `IB`（配 `annotations` 时为 `Multus`） | 自动生成满卡 RDMA 规格时的默认设置 |
 | `network.*` | 见上 | 隔离策略的系统命名空间、DNS 与固定出口白名单 |
 | `storage.defaultTrashRetention` | `168h` | 写入 Namespace 注解 `workspace.scclabs.dev/trash-retention` 的默认值 |
 | `podSecurity.*` | `privileged` / `baseline` / `baseline` | 写入租户 Namespace 的 PSA 标签 |
@@ -282,9 +284,11 @@ spec:
   gpuModel: h800
   ephemeralStorage: 1Ti
   rdma:
-    mode: HostNetwork            # HostNetwork（默认，RoCE）| Multus | IB
+    mode: Multus                 # Multus（默认，RoCE + Spiderpool）| IB
     resources:
       rdma/hca: "1"
+    annotations:
+      k8s.v1.cni.cncf.io/networks: spiderpool/hca
   nodeSelector:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
@@ -300,7 +304,7 @@ spec:
 | `gpu` | 否 | 卡数；`0` 或省略表示纯 CPU |
 | `gpuModel` | 与 `gpu` 成对 | 加速卡型号 slug（`h800`、`5090`、`a100`…）；含 `/` 时直接作为扩展资源名 |
 | `ephemeralStorage` | 否 | 本地临时盘上限 |
-| `rdma.mode` | 否 | `HostNetwork`（默认，开启 `hostNetwork` 与 `ClusterFirstWithHostNet`）、`Multus`（合并 CNI 注解）、`IB`（只注入资源） |
+| `rdma.mode` | 否 | `Multus`（默认，权威覆写 Multus/Spiderpool CNI 注解并签发防伪门票）、`IB`（只注入资源）；禁止 `HostNetwork` |
 | `rdma.resources` | `rdma` 存在时必填 | 至少一个正的扩展资源，最多 8 个 |
 | `rdma.annotations` | `mode: Multus` 时必填 | 最多 32 个，其他模式禁止 |
 | `nodeSelector` / `tolerations` | 否 | 由 Webhook 合并到 Pod（不覆盖 Pod 已有值） |
@@ -568,10 +572,10 @@ Online ──drainStartCron──► PreDrain ──窗口结束──► Draini
    - 为未声明资源的非 sidecar InitContainer 补齐 CPU/内存，保持 `Guaranteed` QoS；
    - 合并 `nodeSelector` 与 `tolerations`（不覆盖已有值）；
    - NVIDIA 规格（`nvidia.com/gpu`）缺省时设置 `runtimeClassName: nvidia`。
-3. **RDMA**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才注入扩展资源、`nodeSelector` 与 `HostNetwork` 设置；禁止在工作负载模板直接手写 `hostNetwork: true`，单副本或非 RDMA 规格声明 `rdma=true` 会被拒绝。
+3. **RDMA**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与 Multus/Spiderpool CNI 注解；全面禁止 `spec.hostNetwork: true` 与手写 CNI/Spiderpool 注解，单副本或非 RDMA 规格声明 `rdma=true` 会被拒绝。
 4. **优先级**：按业务等级选择 `kp-*` PriorityClass。
 5. **Kubeconfig 签发（`ServiceAccount + TokenRequest`）**：
-   - 外部租户：`hack/issue-kubeconfig.sh --workspace <ws> --duration 2160h -o <ws>.kubeconfig`（在 `workspace-accounts` 创建 SA，绑定单 NS `workspace-external-runner` 无 exec 角色与全局只读 `workspace-catalog-viewer`）；
+   - 外部租户：`hack/issue-kubeconfig.sh --workspace <ws> --duration 2160h -o <ws>.kubeconfig`（在 `workspace-accounts` 创建 SA，绑定单 NS `workspace-external-runner` 角色与全局只读 `workspace-catalog-viewer`）；
    - 内部平台：启用 `rbac.platformClient.enabled=true` 后执行 `hack/issue-kubeconfig.sh --platform -o platform.kubeconfig`。
 
 `/dev/shm` 不属于硬件规格，由工作负载自行声明（例如 DevBox 的 `spec.shmSizePercent`）。

@@ -27,6 +27,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -84,6 +85,10 @@ type WorkspaceReconciler struct {
 	Kueue bool
 	// Harbor optionally provisions workspace Harbor projects and dual-slot pull/push robot Secrets.
 	Harbor *harbor.Client
+	// PlatformClientSA optionally names the platform ServiceAccount bound to
+	// ClusterRole/workspace-admin inside each managed Workspace namespace.
+	PlatformClientSA        string
+	PlatformClientNamespace string
 	// Now overrides time.Now in tests.
 	Now func() time.Time
 }
@@ -92,8 +97,17 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces;resourcequotas;secrets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=workspace-admin,verbs=bind
 // +kubebuilder:rbac:groups="",resources=pods;nodes;configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=deployments;replicasets;statefulsets,verbs=get
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get
+// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get
+// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get
+// +kubebuilder:rbac:groups=kubeflow.org,resources=mpijobs;pytorchjobs;tfjobs;paddlejobs;xgboostjobs;jaxjobs,verbs=get
+// +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get
+// +kubebuilder:rbac:groups=ray.io,resources=rayclusters;rayjobs,verbs=get
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues,verbs=get;list;watch;create;update;patch;delete
@@ -229,6 +243,14 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "CreateFailed", err.Error())
 		return 0, err
 	}
+	if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
+		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "ServiceAccountFailed", err.Error())
+		return 0, err
+	}
+	if err := r.ensurePlatformClientRoleBinding(ctx, ws, ns); err != nil {
+		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "RoleBindingFailed", err.Error())
+		return 0, err
+	}
 	setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, "Provisioned", "namespace "+ns+" is ready")
 
 	if err := r.reconcileQuota(ctx, ws, ns); err != nil {
@@ -330,6 +352,47 @@ func (r *WorkspaceReconciler) ensureNamespace(
 			Labels:      labels,
 			Annotations: map[string]string{naming.AnnotationTrashRetention: trashRetentionValue(ws, cfg)},
 		},
+	})
+}
+
+// ensureDefaultServiceAccount disables automountServiceAccountToken on the
+// workspace namespace's default ServiceAccount so tenant workloads do not
+// receive an unnecessary Kubernetes API token by default.
+func (r *WorkspaceReconciler) ensureDefaultServiceAccount(ctx context.Context, ns string) error {
+	automount := false
+	return apply(ctx, r.Client, &corev1.ServiceAccount{
+		TypeMeta:                     metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
+		ObjectMeta:                   metav1.ObjectMeta{Name: "default", Namespace: ns},
+		AutomountServiceAccountToken: &automount,
+	})
+}
+
+func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Context, ws *v1.Workspace, ns string) error {
+	saName := strings.TrimSpace(r.PlatformClientSA)
+	if saName == "" {
+		return nil
+	}
+	saNS := strings.TrimSpace(r.PlatformClientNamespace)
+	if saNS == "" {
+		saNS = platform.Namespace()
+	}
+	return apply(ctx, r.Client, &rbacv1.RoleBinding{
+		TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "RoleBinding"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      saName + "-admin",
+			Namespace: ns,
+			Labels:    workspaceLabels(ws),
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     "workspace-admin",
+		},
+		Subjects: []rbacv1.Subject{{
+			Kind:      "ServiceAccount",
+			Name:      saName,
+			Namespace: saNS,
+		}},
 	})
 }
 

@@ -327,6 +327,7 @@ type WorkspaceSpec struct {
 	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec.namespace is immutable"
+	// +kubebuilder:validation:XValidation:rule="!self.endsWith('-build')",message="spec.namespace must not end with reserved '-build' suffix"
 	Namespace string `json:"namespace,omitempty"`
 	// suspend freezes workloads in the workspace (pods=0 in ResourceQuota and Hold
 	// stopPolicy on Kueue ClusterQueues) without deleting persistent storage.
@@ -431,7 +432,7 @@ const (
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name) <= 40",message="workspace name must be a DNS label of at most 40 characters"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name) <= 40 && !self.metadata.name.endsWith('-build')",message="workspace name must be a DNS label of at most 40 characters and must not end with '-build'"
 
 // Workspace is a tenant boundary: a labelled namespace with on-demand storage/freeze ResourceQuota,
 // network isolation, and Kueue queues.

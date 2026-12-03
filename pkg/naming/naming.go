@@ -34,7 +34,7 @@ const (
 	// LabelNetworkRDMA marks RDMA fabric on Nodes/ResourceFlavors ("true" | "false")
 	// and explicitly enables RDMA injection on Pods ("true" | "false").
 	LabelNetworkRDMA = "workspace.scclabs.dev/rdma"
-	// LabelRDMAMode optionally overrides the synthesized RDMA mode ("HostNetwork" | "Multus" | "IB") per Node.
+	// LabelRDMAMode optionally overrides the synthesized RDMA mode ("Multus" | "IB") per Node.
 	LabelRDMAMode = "workspace.scclabs.dev/rdma-mode"
 	// LabelCapacityProvisioning records the mutually exclusive physical provisioning tier on Nodes and ResourceFlavors.
 	LabelCapacityProvisioning = "workspace.scclabs.dev/provisioning"
@@ -93,6 +93,13 @@ const (
 	AnnotationTrashRetention = "workspace.scclabs.dev/trash-retention"
 	// AnnotationQueue records the logical Workspace queue name on a ClusterQueue.
 	AnnotationQueue = "workspace.scclabs.dev/queue"
+	// AnnotationCNIGranted is stamped by PodMutator on verified multi-node RDMA Pods
+	// after authoritatively injecting Multus/Spiderpool annotations, and checked by tenant-policy.
+	AnnotationCNIGranted = "security.workspace.scclabs.dev/cni-granted"
+	// AnnotationTrustedWorkload is stamped by WorkloadMutator onto PodTemplates submitted
+	// by trusted platform controllers so kube-system ReplicaSet/StatefulSet/DaemonSet
+	// controllers can instantiate them without tenant InstanceType/Kueue gating.
+	AnnotationTrustedWorkload = "security.workspace.scclabs.dev/trusted-workload"
 	// Harbor robot dual-slot rotation metadata annotations on managed registry Secrets.
 	AnnotationRobotSlot         = "workspace.scclabs.dev/robot-slot"
 	AnnotationRobotName         = "workspace.scclabs.dev/robot-name"
@@ -118,6 +125,7 @@ const (
 	BuildNamespaceSuffix    = "-build"
 	RegistryPullSecretName  = "workspace-registry-pull"
 	RegistryPushSecretName  = "workspace-registry"
+	AccountsNamespace       = "workspace-accounts"
 )
 
 // Namespace is the target namespace of a Workspace.

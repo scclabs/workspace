@@ -24,28 +24,26 @@ import (
 )
 
 // RDMAMode defines how RDMA devices and network namespaces are wired into a Pod.
-// +kubebuilder:validation:Enum=HostNetwork;Multus;IB
+// HostNetwork is intentionally excluded so tenant Pods never share the host network namespace.
+// +kubebuilder:validation:Enum=Multus;IB
 type RDMAMode string
 
 const (
-	// RDMAModeHostNetwork is the default RoCE mode: injects RDMA extended resources
-	// and enables hostNetwork (with ClusterFirstWithHostNet DNS).
-	RDMAModeHostNetwork RDMAMode = "HostNetwork"
-	// RDMAModeMultus is the RoCE secondary-CNI mode: injects RDMA extended resources
-	// and Pod CNI annotations (e.g. Multus networks).
+	// RDMAModeMultus is the default RoCE secondary-CNI mode (e.g. Multus + Spiderpool):
+	// injects RDMA extended resources and Pod CNI/IPAM annotations.
 	RDMAModeMultus RDMAMode = "Multus"
 	// RDMAModeIB is the InfiniBand mode: injects RDMA extended resources only.
 	RDMAModeIB RDMAMode = "IB"
 )
 
 // InstanceTypeRDMASpec configures Pod-level RDMA injection for full-node GPU InstanceTypes
-// when a Pod explicitly opts in via workspace.scclabs.dev/rdma=true.
+// when a multi-node workload explicitly opts in via workspace.scclabs.dev/rdma=true.
 // +kubebuilder:validation:XValidation:rule="size(self.resources) > 0 && self.resources.all(k, !(k in ['cpu', 'memory', 'ephemeral-storage', 'nvidia.com/gpu']) && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))",message="rdma.resources must declare at least one positive RDMA extended resource"
 // +kubebuilder:validation:XValidation:rule="self.mode == 'Multus' || !has(self.annotations) || size(self.annotations) == 0",message="rdma.annotations is only allowed when mode is Multus"
 // +kubebuilder:validation:XValidation:rule="self.mode != 'Multus' || (has(self.annotations) && size(self.annotations) > 0)",message="rdma.annotations is required when mode is Multus"
 type InstanceTypeRDMASpec struct {
-	// mode selects HostNetwork (default, RoCE), Multus (RoCE secondary CNI), or IB (resources only).
-	// +kubebuilder:default=HostNetwork
+	// mode selects Multus (default, RoCE secondary CNI + Spiderpool) or IB (resources only).
+	// +kubebuilder:default=Multus
 	// +optional
 	Mode RDMAMode `json:"mode,omitempty"`
 	// resources declares extended RDMA device resources (e.g. rdma/hca: 1) injected

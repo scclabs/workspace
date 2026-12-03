@@ -72,8 +72,8 @@ func TestSynthesizeInstanceTypesFromNodes(t *testing.T) {
 	}
 
 	it8 := byName["gpu-h800-8x"]
-	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeHostNetwork {
-		t.Fatalf("expected full-node gpu-h800-8x to carry HostNetwork RDMA spec, got %+v", it8.Spec.RDMA)
+	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeIB {
+		t.Fatalf("expected full-node gpu-h800-8x to carry IB RDMA spec when no Multus annotations configured, got %+v", it8.Spec.RDMA)
 	}
 	if q := it8.Spec.RDMA.Resources[ResourceRDMA]; q.Value() != 1 {
 		t.Fatalf("gpu-h800-8x rdma resource = %v, want 1", q.String())
@@ -311,7 +311,7 @@ func TestValidateAndResourceList(t *testing.T) {
 			GPU:      8,
 			GPUModel: "NVIDIA-H100",
 			RDMA: &v1.InstanceTypeRDMASpec{
-				Mode:      v1.RDMAModeHostNetwork,
+				Mode:      v1.RDMAModeIB,
 				Resources: corev1.ResourceList{ResourceRDMA: resource.MustParse("1")},
 			},
 			Tolerations: []corev1.Toleration{{

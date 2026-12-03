@@ -22,6 +22,8 @@ import (
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -51,8 +53,11 @@ func TestWorkloadMutatorJobAndRDMA(t *testing.T) {
 			GPU:      8,
 			GPUModel: "NVIDIA-H800",
 			RDMA: &v1.InstanceTypeRDMASpec{
-				Mode:      v1.RDMAModeHostNetwork,
+				Mode:      v1.RDMAModeMultus,
 				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+				Annotations: map[string]string{
+					"k8s.v1.cni.cncf.io/networks": "spiderpool/hca",
+				},
 			},
 		},
 	}
@@ -242,7 +247,9 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 	rawChild, _ := json.Marshal(childJob)
 	respChild := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
 			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:kubeflow-system:jobset-controller-manager"},
 			Object:    runtime.RawExtension{Raw: rawChild},
 		},
 	})
@@ -255,6 +262,18 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 		}
 	}
 
+	// Tenant forging JobSet controller ownerReference on Job CREATE is denied.
+	if respForged := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			Object:    runtime.RawExtension{Raw: rawChild},
+		},
+	}); respForged.Allowed {
+		t.Fatal("expected tenant forging JobSet ownerReference on Job CREATE to be denied")
+	}
+
 	// TrainJob populates spec.trainer.resourcesPerNode from InstanceType.
 	itGPU := &v1.InstanceType{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-5090-8x"},
@@ -264,8 +283,11 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 			GPU:      8,
 			GPUModel: "NVIDIA-GeForce-RTX-5090",
 			RDMA: &v1.InstanceTypeRDMASpec{
-				Mode:      v1.RDMAModeHostNetwork,
+				Mode:      v1.RDMAModeMultus,
 				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+				Annotations: map[string]string{
+					"k8s.v1.cni.cncf.io/networks": "spiderpool/hca",
+				},
 			},
 		},
 	}
@@ -393,8 +415,11 @@ func TestWorkloadMutatorOptionalInstanceType(t *testing.T) {
 			GPU:      8,
 			GPUModel: "5090",
 			RDMA: &v1.InstanceTypeRDMASpec{
-				Mode:      v1.RDMAModeHostNetwork,
+				Mode:      v1.RDMAModeMultus,
 				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+				Annotations: map[string]string{
+					"k8s.v1.cni.cncf.io/networks": "spiderpool/hca",
+				},
 			},
 		},
 	}
@@ -673,5 +698,284 @@ func TestWorkloadMutatorOptionalInstanceType(t *testing.T) {
 		},
 	}); resp.Allowed {
 		t.Fatal("expected TrainJob-owned single-node JobSet with rdma=true to be denied")
+	}
+}
+
+func TestWorkloadMutatorSecurityHardening(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Status:     v1.WorkspaceStatus{Namespace: "team-a", LocalQueue: naming.OndemandQueueName},
+	}
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c16g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("16Gi"),
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU).Build()
+	m := &WorkloadMutator{Client: c}
+
+	submitJob := func(metaLabels, tmplLabels, tmplAnns map[string]any, podSpec map[string]any) admission.Response {
+		job := map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "Job",
+			"metadata": map[string]any{
+				"name":      "sec-test",
+				"namespace": "team-a",
+				"labels":    metaLabels,
+			},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"labels":      tmplLabels,
+						"annotations": tmplAnns,
+					},
+					"spec": podSpec,
+				},
+			},
+		}
+		raw, _ := json.Marshal(job)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Namespace: "team-a",
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	baseSpec := map[string]any{"containers": []any{map[string]any{"name": "app", "image": "ubuntu"}}}
+	baseLabels := map[string]any{naming.LabelInstanceType: "cpu-4c16g"}
+
+	for _, tc := range []struct {
+		name       string
+		metaLabels map[string]any
+		tmplLabels map[string]any
+		tmplAnns   map[string]any
+		podSpec    map[string]any
+	}{
+		{
+			name:       "forged top-level helper label",
+			metaLabels: map[string]any{labelWorkloadRole: workloadRoleHelper},
+			tmplLabels: baseLabels,
+			podSpec:    baseSpec,
+		},
+		{
+			name:       "forged template helper label",
+			metaLabels: baseLabels,
+			tmplLabels: map[string]any{labelWorkloadRole: workloadRoleHelper},
+			podSpec:    baseSpec,
+		},
+		{
+			name:       "user-supplied Multus annotation",
+			metaLabels: baseLabels,
+			tmplAnns:   map[string]any{"k8s.v1.cni.cncf.io/networks": "spiderpool/hca"},
+			podSpec:    baseSpec,
+		},
+		{
+			name:       "user-supplied Spiderpool static IP annotation",
+			metaLabels: baseLabels,
+			tmplAnns:   map[string]any{"ipam.spidernet.io/ip": "10.243.144.2"},
+			podSpec:    baseSpec,
+		},
+		{
+			name:       "user-supplied cni-granted annotation",
+			metaLabels: baseLabels,
+			tmplAnns:   map[string]any{naming.AnnotationCNIGranted: "true"},
+			podSpec:    baseSpec,
+		},
+		{
+			name:       "direct spec.nodeName",
+			metaLabels: baseLabels,
+			podSpec: map[string]any{
+				"nodeName":   "mn-10-243-144-51",
+				"containers": []any{map[string]any{"name": "app", "image": "ubuntu"}},
+			},
+		},
+		{
+			name:       "Unconfined seccompProfile",
+			metaLabels: baseLabels,
+			podSpec: map[string]any{
+				"securityContext": map[string]any{"seccompProfile": map[string]any{"type": "Unconfined"}},
+				"containers":      []any{map[string]any{"name": "app", "image": "ubuntu"}},
+			},
+		},
+		{
+			name:       "inline NFS volume",
+			metaLabels: baseLabels,
+			podSpec: map[string]any{
+				"volumes":    []any{map[string]any{"name": "v", "nfs": map[string]any{"server": "10.0.0.1", "path": "/"}}},
+				"containers": []any{map[string]any{"name": "app", "image": "ubuntu"}},
+			},
+		},
+		{
+			name:       "system-node-critical priorityClassName",
+			metaLabels: baseLabels,
+			podSpec: map[string]any{
+				"priorityClassName": "system-node-critical",
+				"containers":        []any{map[string]any{"name": "app", "image": "ubuntu"}},
+			},
+		},
+		{
+			name:       "wildcard Exists toleration",
+			metaLabels: baseLabels,
+			podSpec: map[string]any{
+				"tolerations": []any{map[string]any{"operator": "Exists"}},
+				"containers":  []any{map[string]any{"name": "app", "image": "ubuntu"}},
+			},
+		},
+		{
+			name:       "forged kueue.x-k8s.io/managed on template",
+			metaLabels: baseLabels,
+			tmplLabels: map[string]any{labelKueueManaged: "true"},
+			podSpec:    baseSpec,
+		},
+		{
+			name:       "forged kueue.x-k8s.io/workload on top-level metadata",
+			metaLabels: map[string]any{naming.LabelInstanceType: "cpu-4c16g", labelKueueWorkload: "fake-wl"},
+			podSpec:    baseSpec,
+		},
+	} {
+		if resp := submitJob(tc.metaLabels, tc.tmplLabels, tc.tmplAnns, tc.podSpec); resp.Allowed {
+			t.Errorf("case %q: expected denied, got allowed", tc.name)
+		}
+	}
+
+	// Trusted platform Deployment stamps security.workspace.scclabs.dev/trusted-workload=true
+	// without queueing, and deployment-controller creating its child ReplicaSet is allowed.
+	platformDep := &appsv1.Deployment{
+		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "platform-gateway", Namespace: "team-a", UID: "dep-uid-1",
+		},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "gw", Image: "envoy:v1.31"}}},
+			},
+		},
+	}
+	rawPlatformDep, _ := json.Marshal(platformDep)
+	respDep := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:kubeport-system:controller"},
+			Object:    runtime.RawExtension{Raw: rawPlatformDep},
+		},
+	})
+	if !respDep.Allowed {
+		t.Fatalf("expected trusted platform Deployment allowed, got %+v", respDep.Result)
+	}
+	var sawTrustedAnn, sawDepQueue bool
+	for _, p := range respDep.Patches {
+		if p.Path == "/spec/template/metadata" || p.Path == "/spec/template/metadata/annotations" ||
+			p.Path == "/spec/template/metadata/annotations/security.workspace.scclabs.dev~1trusted-workload" {
+			sawTrustedAnn = true
+		}
+		if p.Path == "/metadata/labels/kueue.x-k8s.io~1queue-name" || p.Path == "/metadata/labels" {
+			sawDepQueue = true
+		}
+	}
+	if !sawTrustedAnn || sawDepQueue {
+		t.Fatalf("expected trusted-workload annotation without queue patch, sawTrustedAnn=%v sawDepQueue=%v patches=%+v",
+			sawTrustedAnn, sawDepQueue, respDep.Patches)
+	}
+
+	platformDep.Spec.Template.Annotations = map[string]string{naming.AnnotationTrustedWorkload: "true"}
+	cWithDep := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU, platformDep).Build()
+	mWithDep := &WorkloadMutator{Client: cWithDep}
+	isCtrl := true
+	childRS := &appsv1.ReplicaSet{
+		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSet"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "platform-gateway-abc", Namespace: "team-a",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "Deployment", Name: "platform-gateway", UID: "dep-uid-1", Controller: &isCtrl,
+			}},
+		},
+		Spec: appsv1.ReplicaSetSpec{
+			Template: platformDep.Spec.Template,
+		},
+	}
+	rawChildRS, _ := json.Marshal(childRS)
+	if respRS := mWithDep.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: saDeploymentController},
+			Object:    runtime.RawExtension{Raw: rawChildRS},
+		},
+	}); !respRS.Allowed {
+		t.Fatalf("expected deployment-controller child ReplicaSet of trusted Deployment allowed, got %+v", respRS.Result)
+	}
+
+	// CronJob propagates top-level kueue.x-k8s.io/queue-name into spec.jobTemplate.metadata.labels
+	// and supports multi-node RDMA when parallelism >= 2.
+	itRDMA := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-5090-8x"},
+		Spec: v1.InstanceTypeSpec{
+			CPU: resource.MustParse("125"), Memory: resource.MustParse("990Gi"), GPU: 8, GPUModel: "5090",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:        v1.RDMAModeMultus,
+				Resources:   corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+				Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "spiderpool/hca"},
+			},
+		},
+	}
+	cCron := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itRDMA).Build()
+	mCron := &WorkloadMutator{Client: cCron}
+	cronJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "CronJob",
+		"metadata": map[string]any{
+			"name":      "nightly-ddp",
+			"namespace": "team-a",
+			"labels": map[string]any{
+				labelKueueQueueName:      naming.SpotQueueName,
+				naming.LabelInstanceType: "gpu-5090-8x",
+				naming.LabelNetworkRDMA:  "true",
+			},
+		},
+		"spec": map[string]any{
+			"schedule": "0 2 * * *",
+			"jobTemplate": map[string]any{
+				"spec": map[string]any{
+					"parallelism": 2,
+					"completions": 2,
+					"template": map[string]any{
+						"spec": map[string]any{
+							"restartPolicy": "OnFailure",
+							"containers":    []any{map[string]any{"name": "train", "image": "pytorch:latest"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawCron, _ := json.Marshal(cronJob)
+	respCron := mCron.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			Object:    runtime.RawExtension{Raw: rawCron},
+		},
+	})
+	if !respCron.Allowed {
+		t.Fatalf("expected multi-node RDMA CronJob allowed, got %+v", respCron.Result)
+	}
+	var sawJobTmplQueue bool
+	for _, p := range respCron.Patches {
+		if p.Path == "/spec/jobTemplate/metadata" || p.Path == "/spec/jobTemplate/metadata/labels" ||
+			p.Path == "/spec/jobTemplate/metadata/labels/kueue.x-k8s.io~1queue-name" {
+			sawJobTmplQueue = true
+		}
+	}
+	if !sawJobTmplQueue {
+		t.Fatalf("expected CronJob queue propagated to spec.jobTemplate.metadata.labels, got patches=%+v", respCron.Patches)
 	}
 }

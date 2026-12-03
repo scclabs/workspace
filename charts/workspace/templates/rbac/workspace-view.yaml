@@ -49,6 +49,15 @@ rules:
   - batch
   resources:
   - jobs
+  - cronjobs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxes
   verbs:
   - get
   - list

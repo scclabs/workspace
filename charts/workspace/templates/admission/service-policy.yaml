@@ -1,0 +1,69 @@
+{{- if .Values.admissionPolicy.enforceTenantSecurityPolicy }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "service-policy" "context" $) }}
+{{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace }}
+{{- $trustedPrefixes := concat (list $releasePrefix) (.Values.admissionPolicy.trustedServiceAccountPrefixes | default (list
+  "system:serviceaccount:workspace-system:"
+  "system:serviceaccount:devbox-system:"
+  "system:serviceaccount:kubeport-system:"
+)) | uniq }}
+{{- /*
+Prevents tenant-created Services in Workspace namespaces from hijacking cluster
+traffic via spec.externalIPs or exposing unmoderated NodePort/LoadBalancer
+endpoints outside platform Ingress/Gateway controllers.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["services"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  - name: not-trusted-controller
+    expression: >-
+      ![{{- range $i, $p := $trustedPrefixes }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end }}].exists(p, request.userInfo.username.startsWith(p))
+  validations:
+  - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+    message: "Service spec.externalIPs is forbidden in Workspace namespaces"
+    reason: Forbidden
+  - expression: "!has(object.spec.type) || object.spec.type == '' || object.spec.type == 'ClusterIP'"
+    message: "Only ClusterIP Services are allowed in Workspace namespaces; expose services via platform Ingress or Gateway"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "service-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+{{- end }}

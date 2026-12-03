@@ -1,19 +1,19 @@
 {{- if .Values.admissionPolicy.enforceTenantSecurityPolicy }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "tenant-policy" "context" $) }}
+{{- $helperPolicyName := include "workspace.resourceName" (dict "suffix" "job-helper-policy" "context" $) }}
 {{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace }}
 {{- $trustedPrefixes := concat (list $releasePrefix) (.Values.admissionPolicy.trustedServiceAccountPrefixes | default (list
   "system:serviceaccount:workspace-system:"
   "system:serviceaccount:devbox-system:"
   "system:serviceaccount:kubeport-system:"
-  "system:serviceaccount:kueue-system:"
-  "system:serviceaccount:agent-sandbox-system:"
 )) | uniq }}
 {{- /*
-Enforces Pod-level multi-tenant safety, mandatory Kueue queue & InstanceType
-alignment, privilege restrictions, and RDMA hostNetwork gating on v1/Pod in
-Workspace-managed namespaces (namespaces carrying workspace.scclabs.dev/name).
-Top-level workload defaulting and multi-node RDMA replica checks are handled by
-00-mworkload.workspace.scclabs.dev.
+Zero-trust Pod-level multi-tenant security policy on v1/Pod (including
+pods/ephemeralcontainers and pods/resize) in Workspace-managed namespaces.
+Enforces mandatory Kueue queueing + schedulingGates integrity, InstanceType
+alignment (unless Optional), complete PSS Baseline hardening + volume/runtime/
+priority/toleration allowlists, unconditional hostNetwork prohibition, and
+Webhook-verified Multus/Spiderpool RDMA gating.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -31,12 +31,14 @@ spec:
     - apiGroups: [""]
       apiVersions: ["v1"]
       operations: ["CREATE", "UPDATE"]
-      resources: ["pods"]
+      resources: ["pods", "pods/ephemeralcontainers", "pods/resize"]
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
   - name: not-build-namespace
-    expression: "!object.metadata.namespace.endsWith('-build')"
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
   - name: not-helper-pod
     expression: >-
       !(request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
@@ -52,18 +54,45 @@ spec:
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
+  - name: isKueueController
+    expression: "request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
+  - name: isSystemController
+    expression: >-
+      request.userInfo.username.startsWith('system:serviceaccount:') &&
+      !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
+      !request.userInfo.username.startsWith('system:serviceaccount:workspace-accounts:')
+  - name: isVerifiedPlatformPod
+    expression: >-
+      request.userInfo.username in [
+        'system:serviceaccount:kube-system:replicaset-controller',
+        'system:serviceaccount:kube-system:statefulset-controller',
+        'system:serviceaccount:kube-system:daemonset-controller'
+      ] &&
+      has(object.metadata.annotations) &&
+      object.metadata.annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true' &&
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller &&
+        o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet'])
   - name: hasParentWorkloadOwner
     expression: >-
+      (variables.isCreate ? variables.isSystemController : has(oldObject.metadata.ownerReferences)) &&
       has(object.metadata.ownerReferences) &&
       object.metadata.ownerReferences.exists(o,
         has(o.controller) && o.controller &&
         o.kind in ['Job', 'JobSet', 'TrainJob', 'MPIJob', 'PyTorchJob', 'TFJob', 'PaddleJob', 'XGBoostJob', 'JAXJob', 'RayJob', 'RayCluster', 'ReplicaSet', 'StatefulSet', 'DaemonSet', 'LeaderWorkerSet'])
-  - name: isPlatformServingPod
+  - name: hasKueueSuspendedParent
     expression: >-
       has(object.metadata.ownerReferences) &&
-      object.metadata.ownerReferences.exists(o,
-        has(o.controller) && o.controller &&
-        o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet', 'LeaderWorkerSet'])
+      (variables.isCreate
+        ? ((request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
+            object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job')) ||
+           (variables.isSystemController &&
+            object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller &&
+              o.kind in ['MPIJob', 'PyTorchJob', 'TFJob', 'PaddleJob', 'XGBoostJob', 'JAXJob', 'RayJob', 'RayCluster'])))
+        : (has(oldObject.metadata.ownerReferences) &&
+           oldObject.metadata.ownerReferences.exists(o, has(o.controller) && o.controller &&
+             o.kind in ['Job', 'JobSet', 'TrainJob', 'MPIJob', 'PyTorchJob', 'TFJob', 'PaddleJob', 'XGBoostJob', 'JAXJob', 'RayJob', 'RayCluster'])))
   - name: instanceTypeOptional
     expression: >-
       has(namespaceObject.metadata.labels) &&
@@ -72,6 +101,12 @@ spec:
     expression: "has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''"
   - name: hadQueue
     expression: "!variables.isCreate && has(oldObject.metadata.labels) && oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''"
+  - name: hasKueueManaged
+    expression: >-
+      has(object.metadata.labels) &&
+      object.metadata.labels[?'kueue.x-k8s.io/managed'].orValue('') == 'true' &&
+      has(object.spec.schedulingGates) &&
+      object.spec.schedulingGates.exists(g, g.name.startsWith('kueue.x-k8s.io/'))
   - name: hasInstanceType
     expression: >-
       (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
@@ -85,11 +120,76 @@ spec:
     expression: >-
       (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/rdma'].orValue('') == 'true') ||
       (has(object.metadata.annotations) && object.metadata.annotations[?'workspace.scclabs.dev/rdma'].orValue('') == 'true')
+  - name: hasCNIAnnotation
+    expression: >-
+      has(object.metadata.annotations) &&
+      object.metadata.annotations.exists(k,
+        !(k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) &&
+        (k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/')))
+  - name: hasCNIGranted
+    expression: >-
+      has(object.metadata.annotations) &&
+      object.metadata.annotations[?'security.workspace.scclabs.dev/cni-granted'].orValue('') == 'true'
+  - name: hasForbiddenMIGResource
+    expression: >-
+      object.spec.containers.exists(c,
+        has(c.resources) && (
+          (has(c.resources.requests) && c.resources.requests.exists(r, r.startsWith('nvidia.com/mig-'))) ||
+          (has(c.resources.limits) && c.resources.limits.exists(r, r.startsWith('nvidia.com/mig-')))
+        )) ||
+      (has(object.spec.initContainers) && object.spec.initContainers.exists(ic,
+        has(ic.resources) && (
+          (has(ic.resources.requests) && ic.resources.requests.exists(r, r.startsWith('nvidia.com/mig-'))) ||
+          (has(ic.resources.limits) && ic.resources.limits.exists(r, r.startsWith('nvidia.com/mig-')))
+        ))) ||
+      (has(object.spec.resources) && (
+        (has(object.spec.resources.requests) && object.spec.resources.requests.exists(r, r.startsWith('nvidia.com/mig-'))) ||
+        (has(object.spec.resources.limits) && object.spec.resources.limits.exists(r, r.startsWith('nvidia.com/mig-')))
+      ))
+  - name: hasRDMADeviceResource
+    expression: >-
+      object.spec.containers.exists(c,
+        has(c.resources) && (
+          (has(c.resources.requests) && c.resources.requests.exists(r, r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce')) ||
+          (has(c.resources.limits) && c.resources.limits.exists(r, r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce'))
+        )) ||
+      (has(object.spec.initContainers) && object.spec.initContainers.exists(ic,
+        has(ic.resources) && (
+          (has(ic.resources.requests) && ic.resources.requests.exists(r, r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce')) ||
+          (has(ic.resources.limits) && ic.resources.limits.exists(r, r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce'))
+        ))) ||
+      (has(object.spec.resources) && (
+        (has(object.spec.resources.requests) && object.spec.resources.requests.exists(r, r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce')) ||
+        (has(object.spec.resources.limits) && object.spec.resources.limits.exists(r, r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce'))
+      ))
   validations:
-  - expression: "variables.hasParentWorkloadOwner || variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
-    message: "Standalone Pod in a Workspace namespace must specify kueue.x-k8s.io/queue-name"
+  - expression: "request.subresource != 'resize'"
+    message: "In-place Pod vertical resize (pods/resize) is forbidden in Workspace namespaces; recreate the workload with the desired InstanceType or resource requests"
+    reason: Forbidden
+  - expression: "!variables.isCreate || variables.instanceTypeOptional || !has(object.spec.resources)"
+    message: "Pod-level spec.resources is forbidden in Strict InstanceType Workspaces; resources are managed via workspace.scclabs.dev/instance-type"
+    reason: Forbidden
+  - expression: >-
+      variables.isVerifiedPlatformPod ||
+      variables.hasKueueSuspendedParent ||
+      (variables.hasQueue {{- if ne .Values.admissionPolicy.requireKueueOnStandalonePods false }} && (!variables.isCreate || variables.hasKueueManaged){{- end }}) ||
+      !(variables.isCreate || variables.hadQueue)
+    message: "Pod in a Workspace namespace without a Kueue-suspended parent must specify kueue.x-k8s.io/queue-name and be gated by Kueue"
     reason: Invalid
-  - expression: "variables.isPlatformServingPod || variables.instanceTypeOptional || variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
+  - expression: >-
+      variables.isCreate || variables.isKueueController || (
+        object.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') &&
+        (!has(oldObject.spec.schedulingGates) ||
+          oldObject.spec.schedulingGates.all(og,
+            !og.name.startsWith('kueue.x-k8s.io/') ||
+            (has(object.spec.schedulingGates) && object.spec.schedulingGates.exists(ng, ng.name == og.name)))))
+    message: "Kueue schedulingGates and kueue.x-k8s.io/managed label may only be modified or cleared by kueue-system controllers"
+    reason: Forbidden
+  - expression: >-
+      variables.isVerifiedPlatformPod ||
+      variables.instanceTypeOptional ||
+      variables.hasInstanceType ||
+      !(variables.isCreate || variables.hadInstanceType)
     message: "Pod in a Workspace namespace must specify workspace.scclabs.dev/instance-type"
     reason: Invalid
   - expression: >-
@@ -98,6 +198,9 @@ spec:
           !(has(c.securityContext) && has(c.securityContext.privileged) && c.securityContext.privileged) &&
           !(has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation) &&
           !(has(c.securityContext) && has(c.securityContext.procMount) && c.securityContext.procMount == 'Unmasked') &&
+          !(has(c.securityContext) && has(c.securityContext.seccompProfile) && has(c.securityContext.seccompProfile.type) && c.securityContext.seccompProfile.type == 'Unconfined') &&
+          !(has(c.securityContext) && has(c.securityContext.appArmorProfile) && has(c.securityContext.appArmorProfile.type) && c.securityContext.appArmorProfile.type == 'Unconfined') &&
+          !(has(c.securityContext) && has(c.securityContext.seLinuxOptions)) &&
           !(has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.add) &&
             !c.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK')) &&
           !(has(c.ports) && c.ports.exists(p, has(p.hostPort) && p.hostPort != 0))) &&
@@ -106,6 +209,9 @@ spec:
             !(has(ic.securityContext) && has(ic.securityContext.privileged) && ic.securityContext.privileged) &&
             !(has(ic.securityContext) && has(ic.securityContext.allowPrivilegeEscalation) && ic.securityContext.allowPrivilegeEscalation) &&
             !(has(ic.securityContext) && has(ic.securityContext.procMount) && ic.securityContext.procMount == 'Unmasked') &&
+            !(has(ic.securityContext) && has(ic.securityContext.seccompProfile) && has(ic.securityContext.seccompProfile.type) && ic.securityContext.seccompProfile.type == 'Unconfined') &&
+            !(has(ic.securityContext) && has(ic.securityContext.appArmorProfile) && has(ic.securityContext.appArmorProfile.type) && ic.securityContext.appArmorProfile.type == 'Unconfined') &&
+            !(has(ic.securityContext) && has(ic.securityContext.seLinuxOptions)) &&
             !(has(ic.securityContext) && has(ic.securityContext.capabilities) && has(ic.securityContext.capabilities.add) &&
               !ic.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK')) &&
             !(has(ic.ports) && ic.ports.exists(p, has(p.hostPort) && p.hostPort != 0)))))) &&
@@ -114,21 +220,60 @@ spec:
           !(has(ec.securityContext) && has(ec.securityContext.privileged) && ec.securityContext.privileged) &&
           !(has(ec.securityContext) && has(ec.securityContext.allowPrivilegeEscalation) && ec.securityContext.allowPrivilegeEscalation) &&
           !(has(ec.securityContext) && has(ec.securityContext.procMount) && ec.securityContext.procMount == 'Unmasked') &&
+          !(has(ec.securityContext) && has(ec.securityContext.seccompProfile) && has(ec.securityContext.seccompProfile.type) && ec.securityContext.seccompProfile.type == 'Unconfined') &&
+          !(has(ec.securityContext) && has(ec.securityContext.appArmorProfile) && has(ec.securityContext.appArmorProfile.type) && ec.securityContext.appArmorProfile.type == 'Unconfined') &&
+          !(has(ec.securityContext) && has(ec.securityContext.seLinuxOptions)) &&
           !(has(ec.securityContext) && has(ec.securityContext.capabilities) && has(ec.securityContext.capabilities.add) &&
             !ec.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK'))))
-    message: "Privileged containers, privilege escalation, unmasked procMount, hostPorts, and capabilities other than IPC_LOCK are forbidden in Workspace namespaces"
+    message: "Privileged containers, privilege escalation, unmasked procMount, Unconfined seccomp/AppArmor, custom SELinux, hostPorts, and capabilities other than IPC_LOCK are forbidden in Workspace namespaces"
     reason: Forbidden
   - expression: >-
-      !variables.isCreate || (
+      !(has(object.metadata.annotations) &&
+        object.metadata.annotations.exists(k,
+          k.startsWith('container.apparmor.security.beta.kubernetes.io/') &&
+          object.metadata.annotations[k].lowerAscii().trim() == 'unconfined')) &&
+      (!variables.isCreate || (
+        !(has(object.spec.hostNetwork) && object.spec.hostNetwork) &&
         !(has(object.spec.hostPID) && object.spec.hostPID) &&
         !(has(object.spec.hostIPC) && object.spec.hostIPC) &&
         !(has(object.spec.hostUsers) && !object.spec.hostUsers) &&
-        !(has(object.spec.volumes) && object.spec.volumes.exists(v, has(v.hostPath))))
-    message: "hostPID, hostIPC, hostUsers=false, and hostPath volumes are forbidden in Workspace namespaces"
+        !(has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) && has(object.spec.securityContext.seccompProfile.type) && object.spec.securityContext.seccompProfile.type == 'Unconfined') &&
+        !(has(object.spec.securityContext) && has(object.spec.securityContext.appArmorProfile) && has(object.spec.securityContext.appArmorProfile.type) && object.spec.securityContext.appArmorProfile.type == 'Unconfined') &&
+        !(has(object.spec.securityContext) && has(object.spec.securityContext.seLinuxOptions)) &&
+        !(has(object.spec.securityContext) && has(object.spec.securityContext.sysctls) && size(object.spec.securityContext.sysctls) > 0) &&
+        (!has(object.spec.volumes) || object.spec.volumes.all(v,
+          has(v.emptyDir) || has(v.persistentVolumeClaim) || has(v.configMap) ||
+          has(v.secret) || has(v.downwardAPI) || has(v.projected) || has(v.ephemeral)))))
+    message: "hostNetwork, hostPID, hostIPC, hostUsers=false, Unconfined seccomp/AppArmor, SELinux, sysctls, and non-allowlisted volume types are forbidden in Workspace namespaces"
     reason: Forbidden
   - expression: >-
-      !variables.isCreate || variables.rdmaRequested || !(has(object.spec.hostNetwork) && object.spec.hostNetwork)
-    message: "spec.hostNetwork cannot be set directly; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload with a full-node RDMA InstanceType"
+      (!has(object.spec.tolerations) || object.spec.tolerations.all(t,
+        !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') &&
+        !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly']))) &&
+      (!variables.isCreate || (
+        (!has(object.spec.nodeName) || object.spec.nodeName == '') &&
+        (!has(object.spec.runtimeClassName) || object.spec.runtimeClassName in ['', 'nvidia', 'gvisor', 'kata']) &&
+        (!has(object.spec.priorityClassName) || object.spec.priorityClassName in ['', 'kp-infer-high', 'kp-devbox', 'kp-train', 'kp-tidal-batch', 'kp-spot-opportunistic'])))
+    message: "Direct spec.nodeName, disallowed runtimeClassName/priorityClassName, wildcard Exists toleration, and control-plane tolerations are forbidden in Workspace namespaces"
+    reason: Forbidden
+  - expression: >-
+      (variables.isCreate
+        ? (!variables.hasForbiddenMIGResource &&
+           !(has(object.metadata.annotations) && (('ipam.spidernet.io/ip' in object.metadata.annotations) || ('ipam.spidernet.io/ips' in object.metadata.annotations))) &&
+           (!(variables.hasCNIAnnotation || variables.hasRDMADeviceResource)
+             {{- if .Values.webhook.enabled }}
+             || (variables.rdmaRequested && variables.hasParentWorkloadOwner && variables.hasCNIGranted)
+             {{- end }}
+           ))
+        : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+             k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status'] ||
+             !(k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/')) ||
+             (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+           (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+             k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status'] ||
+             !(k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/')) ||
+             (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))))
+    message: "Multus/Spiderpool CNI/IPAM annotations, security.workspace.scclabs.dev/* annotations, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload"
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -142,6 +287,78 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   policyName: {{ $policyName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+---
+{{- /*
+Prevents non-trusted callers from creating or updating Jobs or apps/v1 controllers
+carrying devbox.scclabs.dev/workload-role=helper or security.workspace.scclabs.dev/*
+platform annotations, even when webhooks are disabled.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $helperPolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["batch"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobs"]
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  - name: not-deployment-controller-replicaset
+    expression: >-
+      !(request.userInfo.username == 'system:serviceaccount:kube-system:deployment-controller' &&
+        object.kind == 'ReplicaSet' &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Deployment'))
+  - name: not-trusted-controller
+    expression: >-
+      ![{{- range $i, $p := $trustedPrefixes }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end }}].exists(p, request.userInfo.username.startsWith(p))
+  validations:
+  - expression: >-
+      !(has(object.metadata.labels) && object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') &&
+      !(has(object.spec.template.metadata) && has(object.spec.template.metadata.labels) && object.spec.template.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') &&
+      !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('security.workspace.scclabs.dev/'))) &&
+      !(has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) && object.spec.template.metadata.annotations.exists(k, k.startsWith('security.workspace.scclabs.dev/')))
+    message: "devbox.scclabs.dev/workload-role=helper and security.workspace.scclabs.dev/* metadata are reserved for platform controllers"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "job-helper-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $helperPolicyName }}
   validationActions:
   {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
   - {{ . }}

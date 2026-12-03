@@ -124,9 +124,9 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(rdmaNode, nonRDMANode).Build()
 
-	// Initial synthesis with default HostNetwork config.
+	// Initial synthesis with default IB config.
 	var cfg platform.InstanceTypes
-	cfg.RDMA.Mode = string(v1.RDMAModeHostNetwork)
+	cfg.RDMA.Mode = string(v1.RDMAModeIB)
 	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -135,8 +135,8 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
 		t.Fatal(err)
 	}
-	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeHostNetwork {
-		t.Fatalf("initial gpu-h800-8x rdma = %+v, want HostNetwork", it8.Spec.RDMA)
+	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeIB {
+		t.Fatalf("initial gpu-h800-8x rdma = %+v, want IB", it8.Spec.RDMA)
 	}
 
 	// ConfigMap switches to Multus: auto-managed full-node InstanceType must sync.
@@ -393,7 +393,7 @@ func TestNodeHardwareProbeReconcileDeterministicAcrossSameModelNodes(t *testing.
 			Labels: map[string]string{
 				naming.LabelGPUProduct:  "NVIDIA-H800-80GB",
 				naming.LabelNetworkRDMA: valueTrue,
-				naming.LabelRDMAMode:    string(v1.RDMAModeHostNetwork),
+				naming.LabelRDMAMode:    string(v1.RDMAModeMultus),
 			},
 		},
 		Status: corev1.NodeStatus{

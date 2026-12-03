@@ -56,7 +56,8 @@ func (g Gateway) Enabled() bool { return g.Name != "" }
 // InstanceTypeRDMA configures default RDMA injection settings for synthesized
 // full-node GPU InstanceTypes on RDMA-capable nodes.
 type InstanceTypeRDMA struct {
-	// Mode selects HostNetwork (default, RoCE), Multus (RoCE CNI annotations), or IB (resources only).
+	// Mode selects Multus (default for RoCE via Multus + Spiderpool CNI annotations)
+	// or IB (InfiniBand extended resources only).
 	Mode string `json:"mode,omitempty"`
 	// Resources declares extended RDMA device resources (e.g. rdma/hca: 1).
 	// When empty, NodeHardwareProbe detects rdma/* resources from Node.Status.Allocatable
@@ -129,7 +130,8 @@ type Storage struct {
 // PodSecurityConfig controls Pod Security Admission labels applied to workspace namespaces.
 type PodSecurityConfig struct {
 	// Enforce sets pod-security.kubernetes.io/enforce (defaults to "privileged" so
-	// operator-managed DevBox OverlayFS pivot_root and RDMA hostNetwork pods run).
+	// trusted platform controllers such as DevBox OverlayFS pivot_root can run while
+	// tenant workloads are restricted by ValidatingAdmissionPolicy and webhooks).
 	Enforce string `json:"enforce,omitempty"`
 	// Audit sets pod-security.kubernetes.io/audit (defaults to "baseline").
 	Audit string `json:"audit,omitempty"`
@@ -194,7 +196,7 @@ func validateOptionalGuardrails(g OptionalInstanceTypeGuardrails) error {
 
 func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
 	switch rdma.Mode {
-	case "HostNetwork", "IB":
+	case "IB":
 		if len(rdma.Annotations) > 0 {
 			return fmt.Errorf("instanceTypes.rdma.annotations is only allowed when mode is Multus")
 		}
@@ -204,7 +206,7 @@ func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
 		}
 	default:
 		return fmt.Errorf(
-			"invalid instanceTypes.rdma.mode %q: must be HostNetwork, Multus, or IB",
+			"invalid instanceTypes.rdma.mode %q: must be Multus or IB (HostNetwork is forbidden)",
 			rdma.Mode,
 		)
 	}
@@ -247,7 +249,11 @@ func Parse(data []byte) (*Config, error) {
 		return nil, err
 	}
 	if c.InstanceTypes.RDMA.Mode == "" {
-		c.InstanceTypes.RDMA.Mode = "HostNetwork"
+		if len(c.InstanceTypes.RDMA.Annotations) > 0 {
+			c.InstanceTypes.RDMA.Mode = "Multus"
+		} else {
+			c.InstanceTypes.RDMA.Mode = "IB"
+		}
 	}
 	if err := validateInstanceTypeRDMA(c.InstanceTypes.RDMA); err != nil {
 		return nil, err

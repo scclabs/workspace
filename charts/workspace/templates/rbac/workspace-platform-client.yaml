@@ -1,8 +1,11 @@
 {{- if .Values.rbac.platformClient.enabled }}
 {{- $saName := .Values.rbac.platformClient.name | default "workspace-platform-client" }}
-# Internal platform client ServiceAccount and ClusterRoleBinding for multi-NS
+{{- $accountsNS := .Values.rbac.platformClient.accountsNamespace | default "workspace-accounts" }}
+# Internal platform client ServiceAccount and RBAC bindings for multi-NS
 # orchestration (managing Workspace/ResourcePool/InstanceType CRs, cross-NS
 # workloads, and issuing external tenant ServiceAccount tokens/RoleBindings).
+# ServiceAccount + TokenRequest creation is strictly scoped to {{ $accountsNS }}
+# so platformClient cannot mint tokens for kube-system or privileged controllers.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -13,6 +16,63 @@ metadata:
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $accountsNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-accounts-issuer
+  namespace: {{ $accountsNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts/token
+  verbs:
+  - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $saName }}-accounts-issuer
+  namespace: {{ $accountsNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workspace-accounts-issuer
+subjects:
+- kind: ServiceAccount
+  name: {{ $saName }}
+  namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -55,24 +115,6 @@ rules:
   - list
   - watch
 - apiGroups:
-  - ""
-  resources:
-  - serviceaccounts
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - ""
-  resources:
-  - serviceaccounts/token
-  verbs:
-  - create
-- apiGroups:
   - rbac.authorization.k8s.io
   resources:
   - rolebindings
@@ -84,6 +126,17 @@ rules:
   - update
   - patch
   - delete
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - clusterroles
+  resourceNames:
+  - workspace-external-runner
+  - workspace-admin
+  - workspace-edit
+  - workspace-view
+  verbs:
+  - bind
 - apiGroups:
   - kueue.x-k8s.io
   resources:
@@ -115,21 +168,51 @@ subjects:
   name: {{ $saName }}
   namespace: {{ .Release.Namespace }}
 ---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+{{- $rbScopePolicy := printf "%s-rb-scope-policy" $saName }}
+# Prevents {{ $saName }} from creating, updating, or deleting RoleBindings in
+# non-Workspace namespaces (e.g. kube-system, workspace-system, kueue-system).
+# Per-Workspace admin access is provisioned via namespace-scoped RoleBindings by
+# WorkspaceReconciler (--platform-client-sa={{ $saName }}).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
 metadata:
-  name: {{ $saName }}-admin
+  name: {{ $rbScopePolicy }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: workspace-admin
-subjects:
-- kind: ServiceAccount
-  name: {{ $saName }}
-  namespace: {{ .Release.Namespace }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["rbac.authorization.k8s.io"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["rolebindings"]
+  matchConditions:
+  - name: is-platform-client
+    expression: "request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $saName }}'"
+  validations:
+  - expression: "has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/name' in namespaceObject.metadata.labels)"
+    message: "workspace-platform-client may only manage RoleBindings inside Workspace-managed namespaces"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $rbScopePolicy }}-binding
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $rbScopePolicy }}
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: DoesNotExist
 {{- end }}
