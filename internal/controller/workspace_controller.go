@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -260,6 +261,8 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		ws.Status.AllocatedGPUs = nil
 	}
 
+	ws.Status.Observability = observabilityStatus(cfg, ns)
+
 	// Registry runs last so a Harbor outage never blocks queue projection.
 	requeueAfter, err := r.reconcileRegistry(ctx, ws, ns)
 	if err != nil {
@@ -268,6 +271,20 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 
 	metrics.ObserveWorkspace(ws.Name, true, qRes.guaranteedByFamily)
 	return requeueAfter, nil
+}
+
+// observabilityStatus derives the workspace monitoring endpoints from the
+// platform config; nil when the platform publishes none.
+func observabilityStatus(cfg *platform.Config, ns string) *v1.WorkspaceObservabilityStatus {
+	o := cfg.Observability
+	if o.MetricsGatewayURL == "" && o.GrafanaURL == "" {
+		return nil
+	}
+	st := &v1.WorkspaceObservabilityStatus{GrafanaURL: o.GrafanaURL}
+	if o.MetricsGatewayURL != "" {
+		st.MetricsURL = o.MetricsGatewayURL + "/ns/" + url.PathEscape(ns) + "/prometheus"
+	}
+	return st
 }
 
 func trashRetentionValue(ws *v1.Workspace, cfg *platform.Config) string {

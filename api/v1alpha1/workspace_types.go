@@ -258,6 +258,19 @@ type WorkspaceRegistryStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
+// WorkspaceObservabilityStatus reports where a workspace reads its monitoring
+// data. It carries URLs only; users authenticate with a metrics:read scoped
+// API key or a kubeport STS token (audience "metrics").
+type WorkspaceObservabilityStatus struct {
+	// metricsURL is the Prometheus-compatible query endpoint scoped to this
+	// workspace namespace; add it to Grafana as a Prometheus data source.
+	// +optional
+	MetricsURL string `json:"metricsURL,omitempty"`
+	// grafanaURL is the shared Grafana console.
+	// +optional
+	GrafanaURL string `json:"grafanaURL,omitempty"`
+}
+
 // WorkspaceSpec defines the desired state of Workspace.
 // +kubebuilder:validation:XValidation:rule="(has(oldSelf.registry) && has(oldSelf.registry.project) ? oldSelf.registry.project : ”) == (has(self.registry) && has(self.registry.project) ? self.registry.project : ”)",message="spec.registry.project is immutable"
 type WorkspaceSpec struct {
@@ -347,6 +360,10 @@ type WorkspaceStatus struct {
 	// registry reports non-sensitive Harbor project connection details and state.
 	// +optional
 	Registry *WorkspaceRegistryStatus `json:"registry,omitempty"`
+	// observability reports the workspace's monitoring endpoints when the
+	// platform config publishes them.
+	// +optional
+	Observability *WorkspaceObservabilityStatus `json:"observability,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional

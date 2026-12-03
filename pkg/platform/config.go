@@ -8,7 +8,9 @@ package platform
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -115,6 +117,19 @@ type PodSecurityConfig struct {
 	Warn string `json:"warn,omitempty"`
 }
 
+// Observability publishes where a workspace reads its monitoring data. The
+// operator only reports URLs; credentials are issued separately so the status
+// never carries a secret.
+type Observability struct {
+	// MetricsGatewayURL is the base URL of the namespace-scoped VictoriaMetrics
+	// gateway (e.g. https://metrics.example.com). Each workspace reads
+	// "<metricsGatewayURL>/ns/<namespace>/prometheus" with a scoped API key or
+	// an STS token. Empty disables the status block.
+	MetricsGatewayURL string `json:"metricsGatewayURL,omitempty"`
+	// GrafanaURL is the shared Grafana console users sign in to. Empty leaves it out.
+	GrafanaURL string `json:"grafanaURL,omitempty"`
+}
+
 // Config is the platform config the operator reads.
 type Config struct {
 	// NamespacePrefix is optionally prepended to workspace names (empty for 1:1 naming).
@@ -129,6 +144,7 @@ type Config struct {
 	Network       Network           `json:"network"`
 	Storage       Storage           `json:"storage"`
 	PodSecurity   PodSecurityConfig `json:"podSecurity"`
+	Observability Observability     `json:"observability,omitzero"`
 }
 
 func defaultQuantity(q *resource.Quantity, v string) {
@@ -206,7 +222,35 @@ func Parse(data []byte) (*Config, error) {
 	if c.PodSecurity.Warn == "" {
 		c.PodSecurity.Warn = "baseline"
 	}
+	if err := c.Observability.normalize(); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// normalize trims trailing slashes and rejects anything but absolute http(s) URLs,
+// so a typo never lands in every workspace status.
+func (o *Observability) normalize() error {
+	for _, f := range []struct {
+		name string
+		val  *string
+	}{
+		{"observability.metricsGatewayURL", &o.MetricsGatewayURL},
+		{"observability.grafanaURL", &o.GrafanaURL},
+	} {
+		v := strings.TrimRight(strings.TrimSpace(*f.val), "/")
+		if v == "" {
+			*f.val = ""
+			continue
+		}
+		u, err := url.Parse(v)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return fmt.Errorf("%s must be an absolute http(s) URL without query, fragment or userinfo, got %q", f.name, *f.val)
+		}
+		*f.val = v
+	}
+	return nil
 }
 
 // Namespace returns the platform namespace from WORKSPACE_NAMESPACE or the default.
