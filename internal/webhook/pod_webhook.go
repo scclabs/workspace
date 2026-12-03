@@ -75,6 +75,10 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 
 	ws := &v1.Workspace{}
 	hasWS := m.Client.Get(ctx, types.NamespacedName{Name: wsName}, ws) == nil
+	if hasWS && ((ws.Status.Namespace != "" && req.Namespace != ws.Status.Namespace) ||
+		(ws.Status.Namespace == "" && req.Namespace == naming.BuildNamespace(ws.Name))) {
+		return admission.Allowed("companion namespace is not the workspace workload namespace")
+	}
 	defaultQueue := naming.OndemandQueueName
 	if hasWS && ws.Status.LocalQueue != "" {
 		defaultQueue = ws.Status.LocalQueue

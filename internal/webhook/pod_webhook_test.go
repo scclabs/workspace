@@ -303,3 +303,43 @@ func TestPodMutatorRDMAModes(t *testing.T) {
 		t.Fatalf("IB mode rdma resource = %v, want 1", q.String())
 	}
 }
+
+func TestPodMutatorSkipsCompanionBuildNamespace(t *testing.T) {
+	sch := runtime.NewScheme()
+	_ = corev1.AddToScheme(sch)
+	_ = v1.AddToScheme(sch)
+
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Status: v1.WorkspaceStatus{
+			Namespace:  "team-a",
+			LocalQueue: "ondemand",
+		},
+	}
+	buildNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "team-a-build",
+			Labels: map[string]string{naming.LabelWorkspace: "team-a"},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(ws, buildNS).Build()
+	m := &PodMutator{Client: fc, Decoder: admission.NewDecoder(sch)}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "buildkit-job", Namespace: "team-a-build"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "buildkit", Image: "buildkit:v0.34"}}},
+	}
+	raw, _ := json.Marshal(pod)
+	resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a-build",
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if !resp.Allowed {
+		t.Fatalf("expected build pod to be allowed, got %+v", resp)
+	}
+	if len(resp.Patches) != 0 {
+		t.Fatalf("expected no patches for companion build namespace, got %+v", resp.Patches)
+	}
+}
