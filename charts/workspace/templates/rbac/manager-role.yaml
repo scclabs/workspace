@@ -102,16 +102,6 @@ rules:
   - workspace.scclabs.dev
   resources:
   - instancetypes
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
   - resourcepools
   - workspaces
   verbs:

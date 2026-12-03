@@ -24,7 +24,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -125,7 +127,7 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 	// Initial synthesis with default HostNetwork config.
 	var cfg platform.InstanceTypes
 	cfg.RDMA.Mode = string(v1.RDMAModeHostNetwork)
-	if err := ensureHardwareInstanceTypes(context.Background(), c, []*corev1.Node{rdmaNode}, cfg); err != nil {
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
 		t.Fatal(err)
 	}
 
@@ -143,7 +145,7 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 		Resources:   corev1.ResourceList{"rdma/roce_gdr": resource.MustParse("8")},
 		Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
 	}
-	if err := ensureHardwareInstanceTypes(context.Background(), c, []*corev1.Node{rdmaNode}, cfg); err != nil {
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
@@ -154,8 +156,11 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 		t.Fatalf("synced gpu-h800-8x rdma = %+v, want Multus", it8.Spec.RDMA)
 	}
 
-	// Reconciling a non-RDMA node must not wipe Spec.RDMA on gpu-h800-8x.
-	if err := ensureHardwareInstanceTypes(context.Background(), c, []*corev1.Node{nonRDMANode}, cfg); err != nil {
+	// Once only a non-RDMA node remains, Spec.RDMA on gpu-h800-8x must not be wiped.
+	if err := c.Delete(context.Background(), rdmaNode); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
@@ -171,7 +176,7 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.RDMA = platform.InstanceTypeRDMA{Mode: string(v1.RDMAModeIB)}
-	if err := ensureHardwareInstanceTypes(context.Background(), c, []*corev1.Node{rdmaNode}, cfg); err != nil {
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
@@ -179,5 +184,178 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 	}
 	if it8.Spec.RDMA == nil || it8.Spec.RDMA.Mode != v1.RDMAModeMultus {
 		t.Fatalf("manual InstanceType was overwritten: %+v", it8.Spec.RDMA)
+	}
+}
+
+func TestReconcileHardwareInstanceTypesPrunesStaleAndProtectsAdmin(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+
+	cpNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "mn-1",
+			Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+		},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("64"),
+			corev1.ResourceMemory: resource.MustParse("256Gi"),
+		}},
+	}
+	gpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gn-1",
+			Labels: map[string]string{naming.LabelGPUProduct: "NVIDIA-GeForce-RTX-5090"},
+		},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU:       resource.MustParse("128"),
+			corev1.ResourceMemory:    resource.MustParse("1024Gi"),
+			instancetype.ResourceGPU: resource.MustParse("8"),
+		}},
+	}
+	staleCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "cpu-61c234g",
+			Annotations: map[string]string{naming.AnnotationAutoManaged: valueTrue},
+		},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("61"),
+			Memory: resource.MustParse("234Gi"),
+		},
+	}
+	adminCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c8g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("8Gi"),
+		},
+	}
+	customizedGPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "gpu-5090-4x",
+			Annotations: map[string]string{naming.AnnotationAutoManaged: valueTrue},
+		},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("48"),
+			Memory:   resource.MustParse("400Gi"),
+			GPU:      4,
+			GPUModel: "NVIDIA-GeForce-RTX-5090",
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(cpNode, gpuNode, staleCPU, adminCPU, customizedGPU).
+		Build()
+	cfg, _ := platform.Parse(nil)
+
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg.InstanceTypes); err != nil {
+		t.Fatal(err)
+	}
+
+	var list v1.InstanceTypeList
+	if err := c.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]v1.InstanceType{}
+	for _, it := range list.Items {
+		got[it.Name] = it
+	}
+	if _, exists := got["cpu-61c234g"]; exists {
+		t.Fatalf("expected stale auto-managed cpu-61c234g to be pruned")
+	}
+	if _, exists := got["cpu-4c8g"]; !exists {
+		t.Fatalf("expected admin-managed cpu-4c8g to be preserved")
+	}
+	for _, want := range []string{"gpu-5090-1x", "gpu-5090-2x", "gpu-5090-4x", "gpu-5090-8x"} {
+		if _, exists := got[want]; !exists {
+			t.Fatalf("missing expected InstanceType %q; got %v", want, got)
+		}
+	}
+	gpu4 := got["gpu-5090-4x"]
+	if gpu4.Spec.CPU.Cmp(resource.MustParse("48")) != 0 {
+		t.Fatalf("expected customized gpu-5090-4x CPU=48 to be preserved, got %s", gpu4.Spec.CPU.String())
+	}
+}
+
+func TestReconcileHardwareInstanceTypesPreservesGPUDuringPluginFlapAndPrunesOnNodeDelete(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+
+	flappingGPU := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gn-1",
+			Labels: map[string]string{naming.LabelGPUProduct: "NVIDIA-GeForce-RTX-5090"},
+		},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("128"),
+			corev1.ResourceMemory: resource.MustParse("1024Gi"),
+		}},
+	}
+	existingGPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "gpu-5090-8x",
+			Annotations: map[string]string{naming.AnnotationAutoManaged: valueTrue},
+		},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("125"),
+			Memory:   resource.MustParse("990Gi"),
+			GPU:      8,
+			GPUModel: "NVIDIA-GeForce-RTX-5090",
+		},
+	}
+	staleCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "cpu-125c990g",
+			Annotations: map[string]string{naming.AnnotationAutoManaged: valueTrue},
+		},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("125"),
+			Memory: resource.MustParse("990Gi"),
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(flappingGPU, existingGPU, staleCPU).
+		Build()
+	r := &NodeHardwareProbeReconciler{Client: c}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: "gn-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var list v1.InstanceTypeList
+	if err := c.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 1 || list.Items[0].Name != "gpu-5090-8x" {
+		t.Fatalf("during device plugin flap, expected only gpu-5090-8x to remain, got %v", list.Items)
+	}
+
+	// Once the GPU node is actually removed, reconciling the deleted node prunes gpu-5090-8x.
+	if err := c.Delete(context.Background(), flappingGPU); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: "gn-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list = v1.InstanceTypeList{}
+	if err := c.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("after GPU node deletion, expected all auto-managed InstanceTypes to be pruned, got %v", list.Items)
 	}
 }

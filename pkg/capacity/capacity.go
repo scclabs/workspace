@@ -826,13 +826,7 @@ func resolveHotSpareNodes(opts ClusterCapacityOptions, acc *onDemandAcc, k famil
 }
 
 func isHealthySchedulableNode(n *corev1.Node) bool {
-	if n == nil || !n.DeletionTimestamp.IsZero() {
-		return false
-	}
-	if _, ok := n.Labels["node-role.kubernetes.io/control-plane"]; ok {
-		return false
-	}
-	if _, ok := n.Labels["node-role.kubernetes.io/master"]; ok {
+	if !instancetype.IsComputeNode(n) {
 		return false
 	}
 	if !instancetype.NodeReady(n) || n.Spec.Unschedulable {

@@ -34,6 +34,20 @@ const (
 	gib                = int64(1) << 30
 )
 
+// IsComputeNode reports whether node is an active non-control-plane compute node.
+func IsComputeNode(n *corev1.Node) bool {
+	if n == nil || !n.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if _, ok := n.Labels["node-role.kubernetes.io/control-plane"]; ok {
+		return false
+	}
+	if _, ok := n.Labels["node-role.kubernetes.io/master"]; ok {
+		return false
+	}
+	return true
+}
+
 // NodeReady reports whether node has Ready=True.
 func NodeReady(n *corev1.Node) bool {
 	if n == nil {
@@ -95,6 +109,21 @@ func NodeGPUModel(n *corev1.Node) string {
 		"accelerator",
 		"workspace.scclabs.dev/gpu-type",
 	)
+}
+
+// NodeHasGPUIdentity reports whether node carries GPU hardware labels even when
+// its GPU device plugin has not reported allocatable GPUs yet.
+func NodeHasGPUIdentity(n *corev1.Node) bool {
+	if n == nil {
+		return false
+	}
+	if NodeGPUModel(n) != "" || strings.TrimSpace(n.Labels["gpu.nvidia.com/class"]) != "" {
+		return true
+	}
+	if cur := strings.TrimSpace(n.Labels[naming.LabelGPUModel]); cur != "" && !strings.EqualFold(cur, naming.GPUModelCPU) {
+		return true
+	}
+	return false
 }
 
 // NodeCPUModel returns the first matching CPU model label key and raw value on n.
@@ -330,7 +359,7 @@ func usableCPUAndMemoryGiB(n *corev1.Node, cfg platform.InstanceTypes) (cpuCores
 // InstanceTypesForNode derives standard sliced InstanceType specs for node,
 // deducting platform system reservations when node capacity exceeds them.
 func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
-	if n == nil {
+	if !IsComputeNode(n) {
 		return nil
 	}
 	cpuCores, memGiB := usableCPUAndMemoryGiB(n, cfg)
@@ -374,6 +403,10 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 			})
 		}
 		return out
+	}
+
+	if NodeHasGPUIdentity(n) {
+		return nil
 	}
 
 	cpuSlices := CPUSliceCounts(cpuCores)
