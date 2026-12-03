@@ -1,0 +1,86 @@
+{{- if .Values.admissionPolicy.requireDevBoxInstanceTypeAndQueue }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "devbox-policy" "context" $) }}
+{{- /*
+Requires every DevBox in a Workspace namespace to carry an InstanceType and a
+Kueue queue. On UPDATE a rule only fires when the change would break it: an
+object that already violated the rule before this policy existed stays
+editable (finalizers, heartbeat annotations, deletion), but a compliant object
+can no longer drop its instance-type or queue.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["devbox.scclabs.dev"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["devboxes"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: hasInstanceType
+    expression: >-
+      (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
+      (has(object.metadata.annotations) && object.metadata.annotations[?'workspace.scclabs.dev/instance-type'].orValue('') != '')
+  - name: hadInstanceType
+    expression: >-
+      !variables.isCreate && (
+      (has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
+      (has(oldObject.metadata.annotations) && oldObject.metadata.annotations[?'workspace.scclabs.dev/instance-type'].orValue('') != ''))
+  - name: hasQueue
+    expression: >-
+      has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''
+  - name: hadQueue
+    expression: >-
+      !variables.isCreate && has(oldObject.metadata.labels) && oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''
+  {{- if .Values.admissionPolicy.forbidDevBoxExplicitResources }}
+  - name: hasResources
+    expression: >-
+      has(object.spec.resources) && (has(object.spec.resources.limits) || has(object.spec.resources.requests))
+  - name: hadResources
+    expression: >-
+      !variables.isCreate && has(oldObject.spec.resources) && (has(oldObject.spec.resources.limits) || has(oldObject.spec.resources.requests))
+  {{- end }}
+  validations:
+  - expression: "variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
+    message: "DevBox must specify workspace.scclabs.dev/instance-type in metadata.labels or metadata.annotations"
+    reason: Invalid
+  - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
+    message: "DevBox must specify kueue.x-k8s.io/queue-name in metadata.labels"
+    reason: Invalid
+  {{- if .Values.admissionPolicy.forbidDevBoxExplicitResources }}
+  - expression: "!variables.hasResources || (!variables.isCreate && variables.hadResources)"
+    message: "DevBox spec.resources must be omitted; resources come from workspace.scclabs.dev/instance-type"
+    reason: Invalid
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+{{- end }}

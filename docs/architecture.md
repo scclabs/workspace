@@ -56,6 +56,8 @@ flowchart TD
   - `spec.storagePools`：ResourceQuota 把集群中其他 StorageClass 的 `persistentvolumeclaims` 置 0。
 - **可选准入 Webhook（`--enable-webhook`）**：
   - `PodMutator`（`/mutate--v1-pod`）：自动补齐默认 `kueue.x-k8s.io/queue-name`（默认 `ondemand`），并根据 `workspace.scclabs.dev/instance-type` 注入容器资源请求/限制（含未声明资源的 InitContainer 的 CPU/内存）、`nodeSelector`、`tolerations` 与 NVIDIA GPU 的 `runtimeClassName`；`/dev/shm` 由工作负载自行声明。
+  - Helm Chart 设 `webhook.enabled=true` 时渲染 Service 与 `MutatingWebhookConfiguration`（豁免 `devbox.scclabs.dev/workload-role=helper` 的辅助 Pod）；证书由 cert-manager 签发（`certManager.enabled=true`），或通过 `webhook.caBundle` 自备，两者都没有时 Chart 渲染失败。
+- **DevBox 准入策略（Helm `admissionPolicy.requireDevBoxInstanceTypeAndQueue`，默认开启）**：`ValidatingAdmissionPolicy` 要求租户命名空间中的 `DevBox` 声明 `workspace.scclabs.dev/instance-type`（标签或注解）与 `kueue.x-k8s.io/queue-name`（标签）；`forbidDevBoxExplicitResources=true` 时还拒绝手填 `spec.resources`。UPDATE 只拦截“删掉已有声明”，策略上线前的存量对象仍可修改与删除。需要 Kubernetes 1.30+。
 
 ---
 

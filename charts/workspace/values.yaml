@@ -172,6 +172,11 @@ metrics:
 ##
 certManager:
   enabled: false
+  issuerRef:
+    # Leave name empty to create a chart-local self-signed Issuer;
+    # set kind/name (e.g., ClusterIssuer / selfsigned-cluster-issuer) to reuse an existing issuer.
+    kind: Issuer
+    name: ""
 
 ## Webhook server configuration
 ##
@@ -179,6 +184,26 @@ webhook:
   enabled: false
   # Webhook server port
   port: 9443
+  # Optional Secret name for webhook TLS certs (defaults to <fullname>-webhook-server-cert).
+  secretName: ""
+  # Base64 PEM CA that signed the webhook serving cert. Required when
+  # certManager.enabled=false (cert-manager injects it otherwise).
+  caBundle: ""
+  # Failure policy for the Pod mutating webhook (Fail or Ignore).
+  failurePolicy: Fail
+
+## ValidatingAdmissionPolicy rules enforced on Workspace-managed namespaces
+## (namespaces carrying workspace.scclabs.dev/name). Requires Kubernetes 1.30+.
+##
+admissionPolicy:
+  # Require DevBox resources in Workspace namespaces to specify both
+  # workspace.scclabs.dev/instance-type and kueue.x-k8s.io/queue-name.
+  requireDevBoxInstanceTypeAndQueue: true
+  # When true, also reject DevBox resources that explicitly set spec.resources
+  # instead of relying on workspace.scclabs.dev/instance-type injection.
+  forbidDevBoxExplicitResources: false
+  # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
+  failurePolicy: Fail
 
 ## Prometheus ServiceMonitor for metrics scraping.
 ## Requires prometheus-operator to be installed in the cluster.

@@ -16,6 +16,7 @@
 - **NodeHardwareProbeReconciler**：探测工作节点硬件规格并打上标准化标签（`workspace.scclabs.dev/gpu-model`、`rdma`、`provisioning`），在 Manager 启动时创建 5 级标准 `PriorityClass`（`kp-infer-high`、`kp-devbox`、`kp-train`、`kp-tidal-batch`、`kp-spot-opportunistic`），为未纳管节点合成 `elastic-*` 资源池，并按需创建初始切片 `InstanceType`（不覆盖管理员手工修改）。
 - **InstanceType**：`InstanceType`（简称 `it`）是纯静态目录，无控制器与 status，规格由 CRD 的 CEL 规则在准入时校验。
 - **可选准入 Webhook**（`--enable-webhook`）：依据 `workspace.scclabs.dev/instance-type` 自动填充 Pod 资源请求、节点选择器、容忍度、GPU `runtimeClassName` 与默认队列标签。`/dev/shm` 由工作负载自行声明（如 DevBox `spec.shmSizePercent`），不属于规格。Workspace 策略不依赖准入校验。
+- **DevBox 准入策略**（Helm，默认开启）：`ValidatingAdmissionPolicy` 要求租户命名空间中的 `DevBox` 声明 InstanceType 与 Kueue 队列。
 
 ## 开发与校验
 

@@ -1,0 +1,24 @@
+{{- if and .Values.networkPolicy.enabled .Values.webhook.enabled }}
+# The metrics NetworkPolicy isolates the manager Pod for ingress; let the API
+# server reach the Pod admission webhook. API server source IPs are not
+# selectable portably, so only the port is restricted.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+  name: {{ include "workspace.resourceName" (dict "suffix" "allow-webhook-traffic" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      control-plane: controller-manager
+      app.kubernetes.io/name: {{ include "workspace.name" . }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: {{ .Values.webhook.port | default 9443 }}
+          protocol: TCP
+{{- end }}
