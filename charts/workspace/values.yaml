@@ -247,7 +247,8 @@ harbor:
   storageQuotaBytes: -1
   robotTTL: "720h"
   rotationGracePeriod: "10m"
-  ## Existing Secret containing Harbor admin or system robot credentials.
+  ## Existing Secret (keys: username, password) with Harbor credentials. A system
+  ## robot is recommended over admin; see docs/crd-usage.md for the permissions.
   existingSecret: ""
   usernameKey: "username"
   passwordKey: "password"

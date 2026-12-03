@@ -255,6 +255,15 @@ spec:
 
 > **升级提示（0.14.0）**：Chart 默认 `harbor.projectPrefix` 从 `ws-` 改为空。已有集群如果要继续使用 `ws-<ns>` 项目，需要显式设置 `harbor.projectPrefix: ws-`，imgbuild 的 `config.registryProjectPrefix` 也要设成同样的值。已经持有托管 robot 的旧项目会被自动认领。如果改为 1:1 命名，会新建 `<ns>` 项目，旧 `ws-<ns>` 中的镜像需要自行迁移。
 
+**控制器凭据（推荐使用 system robot，而不是 Harbor admin）**：`harbor.existingSecret` 中的 `username`/`password` 可以是一个 system 级 robot（`robot$<name>`）。Harbor 要求父 robot 自身持有它签发出去的全部权限，因此至少需要：
+
+| 范围 | 权限 |
+| --- | --- |
+| system（`namespace: /`） | `project:create,list`；`robot:create,delete,list,read`；`quota:read,update,list`；`label:create,read` |
+| 全部 project（`namespace: *`） | `project:read,update,delete`；`label:create,list,read`；`robot:create,delete,list,read`；`repository:pull,push,list,read`；`member:create`（仅 OIDC 组绑定需要）；`quota:read` |
+
+Harbor 对 robot 读取不存在的 Project 返回 `403` 而不是 `404`，控制器会用 `HEAD /projects?project_name=` 区分两种情况（0.14.1 起）。robot 过期后控制器会失去 Harbor 访问权限，请为它设置较长有效期或定期轮换。
+
 ---
 
 ## 4. 在 Workspace 内提交工作负载

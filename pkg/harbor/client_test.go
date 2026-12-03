@@ -215,3 +215,54 @@ func TestHarborClientEnsureProjectOwnershipAndRobots(t *testing.T) {
 		t.Fatalf("unexpected auth %q", parsed.Auths["cr.example.com:7443"]["auth"])
 	}
 }
+
+// Harbor answers 403 (not 404) when a system robot reads a missing project;
+// the client must still create the project instead of failing.
+func TestEnsureProjectTreatsRobotForbiddenAsMissing(t *testing.T) {
+	var mu sync.Mutex
+	projects := map[string]int64{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/api/v2.0/projects":
+			if _, ok := projects[r.URL.Query().Get("project_name")]; ok {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v2.0/projects/"):
+			name := strings.TrimPrefix(r.URL.Path, "/api/v2.0/projects/")
+			id, ok := projects[name]
+			if !ok {
+				http.Error(w, `{"errors":[{"code":"FORBIDDEN"}]}`, http.StatusForbidden)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(harborProject{ProjectID: id, Name: name})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/projects":
+			var req createProjectRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			projects[req.ProjectName] = 7
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2.0/labels":
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/labels":
+			w.WriteHeader(http.StatusCreated)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{URL: srv.URL, Username: "robot$ws", Password: "pw", ClusterName: "c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := c.EnsureProject(context.Background(), EnsureProjectRequest{Name: "team-a", Owner: "c1/uid"})
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	if !p.Created || p.ProjectID != 7 {
+		t.Fatalf("project not created: %+v", p)
+	}
+}

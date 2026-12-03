@@ -458,6 +458,15 @@ func (c *Client) getProject(ctx context.Context, name string) (*harborProject, b
 	if status == http.StatusNotFound {
 		return nil, false, nil
 	}
+	if status == http.StatusForbidden {
+		// Harbor answers 403 instead of 404 to non-admin principals (system
+		// robots) reading a missing project. HEAD /projects?project_name= tells
+		// the two apart without project-scoped permissions.
+		exists, headErr := c.projectExists(ctx, name)
+		if headErr == nil && !exists {
+			return nil, false, nil
+		}
+	}
 	if status != http.StatusOK {
 		return nil, false, fmt.Errorf("get harbor project %q: status %d: %s", name, status, strings.TrimSpace(string(body)))
 	}
@@ -466,6 +475,22 @@ func (c *Client) getProject(ctx context.Context, name string) (*harborProject, b
 		return nil, false, fmt.Errorf("decode harbor project %q: %w", name, err)
 	}
 	return &p, true, nil
+}
+
+// projectExists checks a project name via HEAD /projects?project_name=, which
+// returns 200 or 404 for any authenticated principal.
+func (c *Client) projectExists(ctx context.Context, name string) (bool, error) {
+	status, body, err := c.doJSON(ctx, http.MethodHead, "/api/v2.0/projects?project_name="+url.QueryEscape(name), nil)
+	if err != nil {
+		return false, err
+	}
+	switch status {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound:
+		return false, nil
+	}
+	return false, fmt.Errorf("check harbor project %q: status %d: %s", name, status, strings.TrimSpace(string(body)))
 }
 
 type rawRobot struct {
