@@ -1,28 +1,699 @@
 # workspace
 
-`workspace` 是面向多租户 GPU/AI 集群的 Kubernetes Operator（`workspace.scclabs.dev/v1alpha1`），遵循“物理供给（`ResourcePool`）与逻辑配额（Kueue `ClusterQueue` / `Cohort`）彻底解耦”的第一性原理设计：以 `Workspace` 为唯一租户隔离边界，自动维护 1:1（或带前缀的）命名空间、按需非计算型 `ResourceQuota`（仅管理存储配额与 `suspend` 冻结，不创建 `LimitRange`）、`CiliumNetworkPolicy` / `NetworkPolicy` 网络隔离与 Kueue 队列瀑布流。
+`workspace` 是面向多租户 GPU/AI 集群的 Kubernetes Operator（API 组 `workspace.scclabs.dev/v1alpha1`）。它遵循“物理供给与逻辑配额分离”的设计：`ResourcePool` 管理物理节点，`Workspace` 是唯一租户边界，Kueue 负责所有 CPU / 内存 / GPU 配额与借用，`InstanceType` 是静态硬件规格目录。
 
-## 文档导航
+本文件是唯一的文档来源：安装、配置、CRD 字段、调度机制、运维与开发流程都在这里。
 
-- [架构与核心设计](docs/architecture.md)：正交分层模型、4 个控制器协作数据流、N+1 热备不变量、5 级 `PriorityClass` 与 `-100` 防踩踏红线、昼夜潮汐状态机、Spot 三层瀑布流与标签/污点规范。
-- [CRD 与工作负载使用指南](docs/crd-usage.md)：`InstanceType`（`it`）、`ResourcePool`（`rp`）、`Workspace`（`ws`）完整示例、Pod/Job 接入方式、可选全局平台配置 `workspace-platform` 及运维检查命令。
-- 示例清单：[config/samples/](config/samples/) | Helm Chart：[charts/workspace/](charts/workspace/)
+## 目录
 
-## 控制器与 Webhook
+- [1. 概览](#1-概览)
+- [2. 架构](#2-架构)
+  - [2.1 四层职责](#21-四层职责)
+  - [2.2 控制器与数据流](#22-控制器与数据流)
+  - [2.3 组件职责](#23-组件职责)
+- [3. 安装与升级](#3-安装与升级)
+  - [3.1 前置条件](#31-前置条件)
+  - [3.2 Helm 安装](#32-helm-安装)
+  - [3.3 Chart 参数](#33-chart-参数)
+  - [3.4 本地开发部署](#34-本地开发部署)
+- [4. 平台配置](#4-平台配置)
+- [5. CRD 参考](#5-crd-参考)
+  - [5.1 InstanceType](#51-instancetype)
+  - [5.2 ResourcePool](#52-resourcepool)
+  - [5.3 Workspace](#53-workspace)
+- [6. 调度机制](#6-调度机制)
+  - [6.1 PriorityClass](#61-priorityclass)
+  - [6.2 Kueue 队列投影](#62-kueue-队列投影)
+  - [6.3 N+1 热备](#63-n1-热备)
+  - [6.4 潮汐池状态机](#64-潮汐池状态机)
+  - [6.5 Spot 瀑布流](#65-spot-瀑布流)
+- [7. 工作负载接入](#7-工作负载接入)
+- [8. Harbor 集成](#8-harbor-集成)
+- [9. 观测与运维](#9-观测与运维)
+- [10. 开发](#10-开发)
 
-- **WorkspaceReconciler**：调谐集群作用域的 `Workspace`（简称 `ws`），负责维护租户命名空间（含 `PodSecurity` 标签）、按需非算力 `ResourceQuota`（不限制 CPU/内存/GPU，不创建 `LimitRange`）、网络隔离（优先 `CiliumNetworkPolicy`，缺失时自动回退标准 `NetworkPolicy`）以及 Kueue 队列树（`ondemand`、`spot` 瀑布流与自定义 `subQueues`，仅支持 Kueue `v1beta2`）。`spec.resourcePools` 通过收窄 ClusterQueue 的 Flavor 生效，`spec.storagePools` 通过 ResourceQuota 把其他 StorageClass 的 PVC 数置 0 生效，均不依赖 Webhook。
-- **ResourcePoolReconciler**：将物理节点划分至不同供给层（`ondemand`、`tidal`、`iaas-spot`，简称 `rp`），执行基于权属注解与 Finalizer 的安全污点同步、昼夜潮汐排空状态机（`Online -> PreDrain -> Draining -> Drained -> Offline`）、N+1 热备扣减（`status.hotSpareGPU`）、可抢占 Spot 卡数统计（`status.reclaimableSpotGPU`）与单节点离散槽位（`status.nodeSlots`）。
-- **CohortProjectionReconciler**：聚合全集群节点、`ResourcePool` 与 `Workspace` 保底配额，校验 N+1 热备安全不变量并单点投影 Kueue `ResourceFlavor` 与统一根 `Cohort`（`root-gpu-pool`）。
-- **NodeHardwareProbeReconciler**：探测工作节点硬件规格并打上标准化标签（`workspace.scclabs.dev/gpu-model`、`rdma`、`provisioning`），在 Manager 启动时创建 5 级标准 `PriorityClass`（`kp-infer-high`、`kp-devbox`、`kp-train`、`kp-tidal-batch`、`kp-spot-opportunistic`），为未纳管节点合成 `elastic-*` 资源池，并按需创建初始切片 `InstanceType`（不覆盖管理员手工修改）。
-- **InstanceType**：`InstanceType`（简称 `it`）是纯静态目录，无控制器与 status，规格由 CRD 的 CEL 规则在准入时校验。
-- **可选准入 Webhook**（`--enable-webhook`）：依据 `workspace.scclabs.dev/instance-type` 自动填充 Pod 资源请求、节点选择器、容忍度、GPU `runtimeClassName` 与默认队列标签。`/dev/shm` 由工作负载自行声明（如 DevBox `spec.shmSizePercent`），不属于规格。Workspace 策略不依赖准入校验。
-- **DevBox 准入策略**（Helm，默认开启）：`ValidatingAdmissionPolicy` 要求租户命名空间中的 `DevBox` 声明 InstanceType 与 Kueue 队列。
+---
 
-## 开发与校验
+## 1. 概览
+
+| CRD | 简称 | 作用域 | 是否有控制器 | 说明 |
+| --- | --- | --- | --- | --- |
+| `InstanceType` | `it` | Cluster | 无（静态目录，CEL 准入校验） | 可选算力切片：CPU、内存、GPU、RDMA、nodeSelector、容忍度 |
+| `ResourcePool` | `rp` | Cluster | 有 | 物理节点归组、污点权属、潮汐窗口、N+1 热备与槽位统计 |
+| `Workspace` | `ws` | Cluster | 有 | 租户边界：Namespace、非算力配额、网络隔离、Kueue 队列、Harbor 项目 |
+
+设计原则：
+
+- **计算配额只由 Kueue 管**。Operator 不创建 `LimitRange`，`ResourceQuota` 中不出现 `cpu` / `memory` / `nvidia.com/gpu`。
+- **租户策略不依赖 Webhook**。`suspend`、`resourcePools`、`storagePools` 全部由 ResourceQuota 与 Kueue 对象强制执行；Webhook 只做 InstanceType 默认注入。
+- **仅支持 Kueue `v1beta2`**。集群没有该 API 时，队列、Cohort 与 ResourceFlavor 相关逻辑自动跳过。
+- **Cilium 可选**。网络隔离始终渲染标准 `NetworkPolicy`；集群存在 `CiliumNetworkPolicy` CRD 时额外渲染 Cilium 策略以获得 FQDN 级别的出口控制。
+
+## 2. 架构
+
+### 2.1 四层职责
+
+| 层 | 对象 | 职责 |
+| --- | --- | --- |
+| 硬件规格 | `InstanceType` | 定义可选切片（CPU、内存、GPU、RDMA、节点选择器、容忍度），供 Webhook 注入与前端展示 |
+| 物理供给 | `ResourcePool` | 节点归属、污点同步、潮汐排空、N+1 热备、槽位统计；不涉及任何租户配额 |
+| 逻辑调度 | Kueue（`ResourceFlavor` / `Cohort` / `ClusterQueue`） | CPU / 内存 / GPU 配额、保底、跨租户借用与夺回、Spot 回退 |
+| 租户边界 | `Workspace` | Namespace、PodSecurity 标签、按需非算力配额、网络隔离、队列树 |
+
+### 2.2 控制器与数据流
+
+```text
+Node ──► NodeHardwareProbeReconciler ──► 节点标签 / elastic-* ResourcePool / InstanceType / PriorityClass
+                                              │
+ResourcePool (ondemand|tidal|iaas-spot) ──► ResourcePoolReconciler ──► 污点、潮汐状态、status 容量
+                                              │
+Workspace ──► CohortProjectionReconciler ──► Kueue ResourceFlavor + 根 Cohort (root-gpu-pool)
+     │
+     └──────► WorkspaceReconciler ──► Namespace / ResourceQuota / NetworkPolicy(+Cilium) / LocalQueue+ClusterQueue / Harbor Project
+```
+
+`CohortProjectionReconciler` 仅在同时启用 `--enable-resourcepool-controller` 且集群提供 Kueue `v1beta2` 时注册。
+
+### 2.3 组件职责
+
+| 组件 | 行为 |
+| --- | --- |
+| `NodeHardwareProbeReconciler` | 为计算节点写入归一化标签（`gpu-model`、`rdma`、`provisioning`）；为未显式归池的节点合成 `elastic-<family>` 按需池；扣除系统预留后自动生成切片 `InstanceType`；Leader 启动时创建 5 个平台 `PriorityClass`（只创建不存在的） |
+| `ResourcePoolReconciler` | 按 `spec.nodeSelector` 匹配节点；通过节点注解 `workspace.scclabs.dev/managed-pool-taints` 与 Finalizer 管理污点权属；驱动潮汐状态机；统计 `nodeSlots`、`hotSpareGPU`、`reclaimableSpotGPU` |
+| `CohortProjectionReconciler` | 聚合节点、池与租户保底，校验 N+1 不变量，投影 `ResourceFlavor` 与唯一根 Cohort `root-gpu-pool` |
+| `WorkspaceReconciler` | 维护 Namespace、按需 `ResourceQuota`、网络策略、Kueue 队列树、Harbor 项目与凭据，最后写 `status` |
+| `PodMutator`（可选） | `--enable-webhook` 时注册 `/mutate--v1-pod`：按 InstanceType 补齐资源、nodeSelector、容忍度、`runtimeClassName`、默认队列与 RDMA 设置 |
+
+## 3. 安装与升级
+
+### 3.1 前置条件
+
+| 依赖 | 要求 | 缺失时 |
+| --- | --- | --- |
+| Kubernetes | 1.30+（`ValidatingAdmissionPolicy` 用于 DevBox 策略） | DevBox 策略无法渲染 |
+| Kueue | `v1beta2` API | 跳过队列/Flavor/Cohort，`QueuesProjected=False (KueueNotInstalled)` |
+| Cilium | 可选，安装 `CiliumNetworkPolicy` CRD | 只渲染 L3/L4 `NetworkPolicy`；`egressAllowDomains` 不生效，条件降级为 `DegradedNoCilium` |
+| cert-manager | 可选，`webhook.enabled=true` 时需要（或自备 `webhook.caBundle`） | Chart 渲染失败并给出提示 |
+| Harbor | 可选，`harbor.url` 非空时启用 | 不做镜像仓库项目编排 |
+
+### 3.2 Helm 安装
+
+Chart 位于 `charts/workspace`，发布到 `oci://ghcr.io/scclabs/charts`：
 
 ```bash
-make manifests generate fmt vet
+helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
+  --namespace workspace-system --create-namespace \
+  --set harbor.url=https://harbor.example.com \
+  --set harbor.clusterName=bz1-dev1 \
+  --set harbor.existingSecret=workspace-harbor \
+  --set webhook.enabled=true --set certManager.enabled=true
+```
+
+默认安装内容：CRD（`crd.enabled=true`，卸载保留）、Deployment（1 副本，`--leader-elect`）、ServiceAccount、ClusterRole/ClusterRoleBinding、metrics Service（`:8443`，TLS + 鉴权）、DevBox `ValidatingAdmissionPolicy`。
+
+验证：
+
+```bash
+kubectl -n workspace-system get deploy,pod
+kubectl get crd | grep workspace.scclabs.dev
+kubectl get priorityclass | grep kp-
+kubectl get it,rp,ws
+```
+
+**必须是 linux/amd64 镜像**；Apple Silicon 上 `docker build` 默认产出 arm64，Pod 会以 `exec format error` 崩溃：
+
+```bash
+docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 --push .
+```
+
+### 3.3 Chart 参数
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `manager.enabled` | `true` | 为 `false` 时只装 CRD 与 RBAC |
+| `manager.replicas` | `1` | 多副本需保持 `--leader-elect` |
+| `manager.image.repository` / `tag` | `ghcr.io/scclabs/workspace` / Chart `appVersion` | |
+| `manager.args` | `[--leader-elect]` | 追加的 manager 参数，见下表 |
+| `manager.healthProbe.port` | `8081` | `/healthz` 与 `/readyz` |
+| `manager.resources` | 10m/64Mi 请求，500m/128Mi 限制 | |
+| `manager.nodeSelector` / `tolerations` / `affinity` / `priorityClassName` / `topologySpreadConstraints` / `strategy` / `pod` / `labels` / `annotations` | 空 | 常规 Pod 调度字段 |
+| `rbac.namespaced` | `false` | `true` 时改为命名空间级 Role |
+| `rbac.helpers.enabled` | `false` | 额外安装 CRD 的 admin/editor/viewer 便捷角色 |
+| `serviceAccount.enabled` / `name` | `true` / 生成名 | `enabled=false` 时必须给 `name` |
+| `crd.enabled` / `keep` | `true` / `true` | `keep` 卸载时保留 CRD |
+| `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | `secure=false` 走明文 HTTP |
+| `certManager.enabled` / `issuerRef` | `false` / Issuer/空 | 空名称时生成 chart 内自签 Issuer |
+| `webhook.enabled` / `port` / `secretName` / `caBundle` / `failurePolicy` | `false` / `9443` / 生成名 / 空 / `Fail` | `enabled=true` 时要求 cert-manager 或 `caBundle` |
+| `admissionPolicy.requireDevBoxInstanceTypeAndQueue` | `true` | 要求租户命名空间内的 DevBox 声明 InstanceType 与队列 |
+| `admissionPolicy.forbidDevBoxExplicitResources` | `false` | 同时拒绝手填 `spec.resources` |
+| `admissionPolicy.failurePolicy` | `Fail` | |
+| `prometheus.enabled` | `false` | 渲染 ServiceMonitor（需 prometheus-operator） |
+| `networkPolicy.enabled` | `false` | 限制访问 manager 的入站流量 |
+| `platform.config` | `{}` | 非空时渲染 `workspace-platform` ConfigMap |
+| `harbor.url` | `""` | 空表示关闭 Harbor 集成 |
+| `harbor.insecure` | `false` | 跳过 TLS 校验 |
+| `harbor.clusterName` | `""` | 写入项目归属标签与 robot 名；多集群共用 Harbor 时必须唯一 |
+| `harbor.projectPrefix` | `""` | 空表示项目名与 Namespace 1:1 |
+| `harbor.publicProject` | `public` | 拉取凭据额外覆盖的公共项目 |
+| `harbor.storageQuotaBytes` | `-1` | 项目存储配额，`-1` 不限 |
+| `harbor.robotTTL` / `harbor.rotationGracePeriod` | `720h` / `10m` | robot 有效期与旧槽位退役宽限期 |
+| `harbor.existingSecret` | `""` | 含 `username` / `password` 的 Secret；推荐 system robot |
+| `harbor.usernameKey` / `passwordKey` | `username` / `password` | Secret 键名 |
+
+Manager 参数（`manager.args` 可覆盖；Helm 已按 values 生成部分参数）：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--metrics-bind-address` | `0` | `:8443` HTTPS 或 `0` 关闭 |
+| `--health-probe-bind-address` | `:8081` | |
+| `--leader-elect` | `false` | 生产建议开启 |
+| `--metrics-secure` | `true` | |
+| `--enable-http2` | `false` | |
+| `--enable-kueue` | `true` | 关闭后不维护任何 Kueue 对象 |
+| `--enable-resourcepool-controller` | `true` | 同时控制 ResourcePool / CohortProjection / NodeHardwareProbe |
+| `--enable-webhook` / `--webhook-port` | `false` / `9443` | Pod 准入 |
+| `--webhook-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
+| `--metrics-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
+| `--harbor-url` / `--harbor-username` / `--harbor-password` / `--harbor-cluster-name` | 环境变量 `HARBOR_URL` / `HARBOR_USERNAME` / `HARBOR_PASSWORD` / `HARBOR_CLUSTER_NAME` | |
+| `--harbor-insecure` | `false` | |
+| `--harbor-project-prefix` | `""` | |
+| `--harbor-public-project` | `public` | |
+| `--harbor-storage-quota-bytes` | `-1` | |
+| `--harbor-robot-ttl` | `720h` | |
+| `--harbor-rotation-grace-period` | `10m` | |
+
+环境变量 `WORKSPACE_NAMESPACE` 指定平台 ConfigMap 与 Operator 所在命名空间，默认 `workspace-system`；Chart 自动设为 release 命名空间。
+
+### 3.4 本地开发部署
+
+```bash
+make install          # 安装 CRD
+make run              # 本机运行 manager（读 ~/.kube/config）
+make deploy IMG=...   # kustomize 部署到集群
+make helm-deploy IMG=ghcr.io/scclabs/workspace:dev
+make undeploy && make uninstall
+```
+
+`make helm-deploy` 会执行 `helm upgrade --install workspace charts/workspace -n workspace-system --create-namespace` 并传入镜像；需要额外参数时用 `HELM_EXTRA_ARGS`。
+
+## 4. 平台配置
+
+平台配置是可选 ConfigMap `workspace-platform`（命名空间由 `WORKSPACE_NAMESPACE` 决定），数据键为 `config.yaml`。ConfigMap 不存在时使用内置默认值；Helm 通过 `platform.config` 渲染。修改后控制器在 15 秒内（或 ConfigMap 事件触发时立即）重新加载。
+
+```yaml
+namespacePrefix: ""               # Workspace 与 Namespace 名前缀，空表示 1:1
+defaultHotSpareNodes: 1           # 按需池默认 N+1 热备节点数
+ingress:
+  className: nginx
+  domain: dev1.example.com        # 出口受限时放行 Ingress 的 443
+  port: 443
+  tlsSecret: ""                   # 空表示使用 Ingress 控制器默认证书
+gateway:
+  name: ""                        # 空表示未使用 Gateway API
+  namespace: ""
+instanceTypes:
+  reserved:
+    cpu: "2"                      # 自动切片时每节点预留
+    memory: 16Gi
+  includeCPUModelInName: false    # 多型号纯 CPU 集群设为 true
+  rdma:
+    mode: HostNetwork             # HostNetwork | Multus | IB
+    resources: {}                 # 空时从节点 Allocatable 探测 rdma/*，兜底 rdma/hca: 1
+    # annotations:                # mode 为 Multus 时必填
+    #   k8s.v1.cni.cncf.io/networks: kube-system/roce-net
+network:
+  dnsNamespace: kube-system
+  sandboxNamespace: agent-sandbox-system
+  systemNamespaces: [ingress-nginx, kubeport-system]
+  allowedEgressNamespaces: [harbor, kubeport-system]
+  allowedEgressCIDRs: ["10.96.0.0/12"]
+storage:
+  defaultTrashRetention: 168h
+podSecurity:
+  enforce: privileged             # DevBox OverlayFS 与 RDMA hostNetwork 需要
+  audit: baseline
+  warn: baseline
+observability:
+  metricsGatewayURL: ""           # 非空时写入 status.observability.metricsURL
+  grafanaURL: ""
+```
+
+| 字段 | 默认 | 作用 |
+| --- | --- | --- |
+| `namespacePrefix` | `""` | `Workspace.spec.namespace` 为空时的 Namespace 名前缀 |
+| `defaultHotSpareNodes` | 未设置（按 0 处理） | 未声明 `spec.hotSpareNodes` 的按需池的 N+1 热备 |
+| `ingress.domain` / `port` | 空 / `443` | 出口为 `Allowlist`/`DenyAll` 时放行 Ingress 端口到 host/remote-node/cluster 实体 |
+| `gateway.name` / `namespace` | 空 | 非空时视为启用 Gateway API，把网关命名空间加入入站/出站白名单 |
+| `instanceTypes.reserved` | `2C` / `16Gi` | 自动切片前扣除的系统预留 |
+| `instanceTypes.includeCPUModelInName` | `false` | CPU 规格名包含型号并绑定 `nodeSelector` |
+| `instanceTypes.rdma` | `HostNetwork` / 自动探测 | 自动生成满卡 RDMA 规格时的默认设置 |
+| `network.*` | 见上 | 隔离策略的系统命名空间、DNS 与固定出口白名单 |
+| `storage.defaultTrashRetention` | `168h` | 写入 Namespace 注解 `workspace.scclabs.dev/trash-retention` 的默认值 |
+| `podSecurity.*` | `privileged` / `baseline` / `baseline` | 写入租户 Namespace 的 PSA 标签 |
+| `observability.metricsGatewayURL` / `grafanaURL` | 空 | 写入 `Workspace.status.observability`；URL 必须是绝对 http(s)，不带 query/fragment/userinfo |
+
+## 5. CRD 参考
+
+### 5.1 InstanceType
+
+集群级静态目录对象，无控制器、无 `status`。规格由 CEL 规则在准入时校验：`cpu`/`memory` 必须大于 0，`gpuModel` 与 `gpu` 必须成对出现，`rdma.resources` 必须至少包含一个正的扩展资源且不能覆盖 `cpu`/`memory`/`ephemeral-storage`/`nvidia.com/gpu`。
+
+```yaml
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: InstanceType
+metadata:
+  name: h800-rdma-4gpu
+spec:
+  displayName: "4×H800 RDMA (56C / 480Gi)"
+  cpu: "56"
+  memory: 480Gi
+  gpu: 4
+  gpuModel: h800
+  ephemeralStorage: 1Ti
+  rdma:
+    mode: HostNetwork            # HostNetwork（默认，RoCE）| Multus | IB
+    resources:
+      rdma/hca: "1"
+  nodeSelector:
+    workspace.scclabs.dev/gpu-model: h800
+    workspace.scclabs.dev/rdma: "true"
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `cpu` / `memory` | 是 | Kubernetes Quantity，必须大于 0 |
+| `gpu` | 否 | 卡数；`0` 或省略表示纯 CPU |
+| `gpuModel` | 与 `gpu` 成对 | 加速卡型号 slug（`h800`、`5090`、`a100`…）；含 `/` 时直接作为扩展资源名 |
+| `ephemeralStorage` | 否 | 本地临时盘上限 |
+| `rdma.mode` | 否 | `HostNetwork`（默认，开启 `hostNetwork` 与 `ClusterFirstWithHostNet`）、`Multus`（合并 CNI 注解）、`IB`（只注入资源） |
+| `rdma.resources` | `rdma` 存在时必填 | 至少一个正的扩展资源，最多 8 个 |
+| `rdma.annotations` | `mode: Multus` 时必填 | 最多 32 个，其他模式禁止 |
+| `nodeSelector` / `tolerations` | 否 | 由 Webhook 合并到 Pod（不覆盖 Pod 已有值） |
+
+**自动生成**：`NodeHardwareProbeReconciler` 发现计算节点后按 `cpu`/`memory` 扣除 `instanceTypes.reserved` 切片：
+
+- GPU 节点：`gpu-<slug>-<n>x`，`n` 取 1、2、4…直到整机卡数；`gpuModel` 记录节点原始型号标签。
+- **RDMA 只挂在满卡规格上**：只有 `n == 整机卡数` 的规格写入 `spec.rdma`，半卡规格不声明 RDMA，避免子切片独占整机 RDMA 设备。
+- 纯 CPU 节点：`cpu-<c>c<mem>g`，CPU 取 2/4/8/16/32/64 与整机可用值；`includeCPUModelInName=true` 且节点带 CPU 型号标签时生成 `cpu-<model>-<c>c<mem>g` 并绑定 `nodeSelector`。
+- 自动生成的规格带注解 `workspace.scclabs.dev/auto-managed: "true"`；已存在的规格不会被覆盖（仅当自动生成的满卡规格 RDMA 配置变化时同步 `spec.rdma`）。管理员可安全修改或新建规格。
+
+查看目录：
+
+```bash
+kubectl get it
+kubectl get it -o custom-columns=NAME:.metadata.name,CPU:.spec.cpu,MEM:.spec.memory,GPU:.spec.gpu,RDMA:.spec.rdma.mode
+```
+
+### 5.2 ResourcePool
+
+集群级对象，表示一组物理节点的供给层。`spec.provisioning` 是唯一判别键，每个层级拥有独占子块，CEL 会拒绝跨层级的字段。
+
+```yaml
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: ResourcePool
+metadata:
+  name: h800-rdma-ondemand
+spec:
+  displayName: H800 RDMA On-Demand Pool
+  provisioning: ondemand          # ondemand（默认）| tidal | iaas-spot
+  gpuModel: h800
+  rdma: true
+  nodeSelector:
+    workspace.scclabs.dev/gpu-model: h800
+    workspace.scclabs.dev/rdma: "true"
+  hotSpareNodes: 1                # 仅 ondemand
+```
+
+潮汐池：
+
+```yaml
+spec:
+  provisioning: tidal
+  gpuModel: h800
+  nodeSelector:
+    workload-tier: night-tidal    # tidal 必填且不能为空
+  tidal:                          # tidal 时必填
+    desiredState: Auto            # Auto | Online | Drain | Offline
+    timezone: Asia/Shanghai       # 默认 Asia/Shanghai
+    onlineCron: "0 21 * * *"
+    drainStartCron: "30 7 * * *"
+    offlineCron: "0 8 * * *"
+    preDrainSeconds: 900
+```
+
+云上 Spot 池：
+
+```yaml
+spec:
+  provisioning: iaas-spot
+  gpuModel: h800
+  rdma: true
+  iaasSpot:                       # iaas-spot 时必填
+    capGPUs: 64
+    admissionCheck: kueue-provisioning
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `provisioning` | `ondemand`（默认）/ `tidal` / `iaas-spot` |
+| `gpuModel` / `rdma` | 硬件族标识，决定 Flavor 名（如 `h800-rdma-ondemand`） |
+| `nodeSelector` | 节点归属；tidal 池必填 |
+| `taints` | 同步到成员节点并投影到 `ResourceFlavor` 的容忍度；`effect` 默认 `NoSchedule` |
+| `hotSpareNodes` | 仅 `ondemand`；未设置时继承 `defaultHotSpareNodes` |
+| `tidal` | 仅 `tidal`；Cron 驱动或 `desiredState` 强控 |
+| `iaasSpot` | 仅 `iaas-spot`；`capGPUs` 上限，`admissionCheck` 挂到消费该 Flavor 的队列 |
+
+控制器会在配置了 `nodeSelector` 的池上补隐式污点：潮汐池 `workspace.scclabs.dev/tidal=<pool name>`，云上 Spot 池 `workspace.scclabs.dev/iaas-spot=true`。污点权属记录在节点注解 `workspace.scclabs.dev/managed-pool-taints`，由 Finalizer `workspace.scclabs.dev/resourcepool` 负责清理。
+
+状态字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `status.phase` | `Pending` / `Running` / `Degraded` / `Draining` / `Offline` / `Invalid` |
+| `status.totalGPU` / `allocatedGPU` / `freeGPU` | 池内总卡、已分配卡、未请求卡 |
+| `status.healthyNodes` / `totalNodes` | Ready 节点数与匹配节点数 |
+| `status.schedulableNodes` / `schedulableGPU` | 排除 Cordon、潮汐排空与预热污点后的容量 |
+| `status.hotSpareGPU` | 预留的 N+1 热备卡数 |
+| `status.reclaimableSpotGPU` | 被低优 Spot/潮汐 Pod 占用、可回收的卡数 |
+| `status.nodeSlots[]` | 逐节点的 `freeCPU` / `freeMemoryGiB` / `freeGPU` 与可回收资源 |
+| `status.availabilityState` / `drainingWorkloads` / `nextTransitionAt` | 潮汐窗口状态、阻塞交还的 Pod 与 VolumeAttachment 数、下次切换时间 |
+
+### 5.3 Workspace
+
+集群级租户边界。控制器维护对应 Namespace、按需 `ResourceQuota`、网络策略、Kueue 队列与 Harbor 项目。名称必须是 DNS label 且不超过 40 字符。
+
+```yaml
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: Workspace
+metadata:
+  name: team-llm
+spec:
+  displayName: "LLM 研发团队"
+  # namespace: custom-ns          # 不可变；默认 <namespacePrefix><name>
+  suspend: false                  # true：ResourceQuota pods=0 + ClusterQueue Hold
+
+  resourcePools: []               # 空表示不限；非空时队列只包含这些池提供的 Flavor
+  storagePools: [shared-vast-cs]  # 空表示不限；非空时其他 StorageClass 的 PVC 数置 0
+
+  compute:
+    guarantees:
+      - gpuModel: 5090
+        rdma: true
+        guaranteedGPUs: 8         # NominalQuota，随时可夺回
+        borrowLimitGPUs: 8        # 省略=不限，0=禁止借用
+        # lendingLimitGPUs: 0     # 省略=全额出借，0=独占
+    spot:
+      enabled: true               # 默认 true
+      allowTidal: true            # 默认 true
+      allowIaaSSpot: false        # 默认 false
+      borrowLimitByFamily:
+        5090-rdma: 16
+    subQueues:
+      - name: eval                # 不能为 ondemand / spot
+        queueClass: OnDemand      # OnDemand（默认）| Spot
+        borrowLimitByFamily:
+          5090-rdma: 4
+
+  quota:                          # 任一项或 suspend=true 时才创建 ResourceQuota
+    maxPods: 128
+    maxStorage: 4Ti
+    storageClasses:
+      - storageClassName: shared-vast-cs
+        storage: 2Ti
+        volumes: 10
+
+  network:
+    isolateCrossWorkspace: true   # 默认 true
+    egressMode: Allowlist         # AllowAll（默认）| Allowlist | DenyAll
+    egressAllowDomains: ["*.huggingface.co", "pypi.org"]
+    egressAllowCIDRs: ["10.20.0.0/16"]
+    egressDenyCIDRs: []
+    gatewayAccessMode: Shared     # Shared（默认）| Dedicated
+
+  registry:
+    storageQuota: 200Gi
+  trashRetention: 168h
+  deletionPolicy: Retain          # Retain（默认）| Delete
+```
+
+字段说明：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `namespace` | `<namespacePrefix><name>` | 不可变；目标 Namespace 已存在且 `workspace.scclabs.dev/name` 标签不匹配时进入 `NamespaceConflict` |
+| `suspend` | `false` | `ResourceQuota` 写 `pods: "0"`，所有 `ClusterQueue` 设 `stopPolicy: Hold`，不删除存储 |
+| `resourcePools` | 空 | 非空时校验池存在（否则 `Ready=False`），并把 `ClusterQueue` 收窄到这些池的 Flavor |
+| `storagePools` | 空 | 非空时通过 `ResourceQuota` 把其他 StorageClass 的 PVC 数置 0 |
+| `quota.maxPods` | `0` | `0` 表示不限 |
+| `quota.maxStorage` | 空 | 写入 `requests.storage` |
+| `quota.storageClasses[]` | 空 | 按 StorageClass 限制 `requests.storage` 与 `persistentvolumeclaims` |
+| `compute.guarantees[]` | 空 | 按 (`gpuModel`,`rdma`) 声明保底、借用上限、出借上限 |
+| `compute.spot` | 默认启用 | 潮汐/云上 Spot 溢出与按族借用上限 |
+| `compute.subQueues[]` | 空 | 额外的 LocalQueue/ClusterQueue 通道 |
+| `network.isolateCrossWorkspace` | `true` | 阻断跨 Workspace 东西向流量 |
+| `network.egressMode` | `AllowAll` | `DenyAll` 时 `egressAllowCIDRs`/`egressAllowDomains` 必须为空 |
+| `network.egressAllowDomains` | 空 | 仅 Cilium 环境生效（FQDN 策略） |
+| `network.egressDenyCIDRs` | 空 | 优先级高于放行 |
+| `network.gatewayAccessMode` | `Shared` | `Dedicated` 时只接受带 `gateway.scclabs.dev/workspace=<name>` 的网关 Pod |
+| `registry.*` | 见第 8 节 | Harbor 项目、配额、所有权与 OIDC 管理组 |
+| `trashRetention` | 平台配置 | 写入 Namespace 注解，供存储接口读取 |
+| `deletionPolicy` | `Retain` | `Delete` 时连同 Namespace 销毁 |
+
+`status` 字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `phase` | `Running` / `Suspended` / `Failed` |
+| `namespace` / `clusterQueue` / `localQueue` | 实际 Namespace 与默认队列（`<ns>-ondemand` / `ondemand`） |
+| `queues[]` | 每个 LocalQueue 的 `name`、`queueClass`、`clusterQueue`、`state`（`Open` / `Suspended`） |
+| `allocatedGPUs` | 运行中非 Spot 负载按硬件族的卡数 |
+| `registry` | 非敏感连接信息（`phase`、`project`、`ociPrefix`、`consoleURL`、`apiURL`、`pullSecret`、`pushSecret`…） |
+| `observability` | `metricsURL`（`<gateway>/ns/<ns>/prometheus`）与 `grafanaURL` |
+| `conditions` | `Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady` |
+
+## 6. 调度机制
+
+### 6.1 PriorityClass
+
+Manager 启动时创建（只创建不存在的，不覆盖管理员修改）：
+
+| PriorityClass | 值 | 抢占策略 | 用途 |
+| --- | ---: | --- | --- |
+| `kp-infer-high` | `10000` | `PreemptLowerPriority` | 在线推理 |
+| `kp-devbox` | `5000` | `PreemptLowerPriority` | 交互式开发环境 |
+| `kp-train` | `1000` | `PreemptLowerPriority` | 保底训练与批处理 |
+| `kp-tidal-batch` | `-500` | `PreemptLowerPriority` | 夜间潮汐批处理 |
+| `kp-spot-opportunistic` | `-1000` | `Never` | 机会主义 Spot |
+
+按需类 `ClusterQueue` 统一配置 `withinClusterQueue: LowerPriority`、`reclaimWithinCohort: Any`、`borrowWithinCohort.policy: LowerPriority` 且 `maxPriorityThreshold: -100`：借用方之间不会互相踩踏，原租户保底始终可夺回，高优借用任务仍可抢占 `-500` / `-1000` 的低优负载。
+
+### 6.2 Kueue 队列投影
+
+每个 Workspace 生成：
+
+| 队列 | 名称 | 说明 |
+| --- | --- | --- |
+| 默认 LocalQueue | `ondemand` | 指向 `<ns>-ondemand` ClusterQueue |
+| Spot LocalQueue | `spot` | 指向 `<ns>-spot`，`spec.compute.spot.enabled=false` 时移除 |
+| 子队列 | `<subQueue.name>` | 指向 `<ns>-<name>` |
+
+Flavor 命名为 `<family>-<provisioning>`：`<family>` 是 `HardwareFamilyKey(gpuModel, rdma)`（如 `h800-rdma`，纯 CPU 为 `cpu`），`<provisioning>` 为 `ondemand` / `tidal` / `iaas-spot`。
+
+`spec.suspend=true` 时所有 `ClusterQueue` 的 `stopPolicy` 设为 `Hold`，`status.queues[].state` 显示 `Suspended`。被移除的队列（例如删掉 `subQueues` 条目）会被清理。
+
+### 6.3 N+1 热备
+
+每个硬件族的按需容量按节点级预留 N+1 热备（池级 `spec.hotSpareNodes` 优先，否则继承 `defaultHotSpareNodes`）：
+
+- 可用容量 = 可调度 GPU − 热备 GPU；
+- 弹性 Cohort 余量 = 可用容量 − 所有租户 `guaranteedGPUs`；
+- 三种状态：`Ready`（余量 ≥ 0）、`Degraded`（可调度 GPU 低于保底需求 + 热备，保底不受影响，仅收窄借用额度）、`Oversubscribed`（可调度 GPU < 租户保底总和，触发不变量告警）。
+
+结果写入 `CohortProjectionReconciler` 维护的 `ResourceFlavor` 与根 Cohort `root-gpu-pool`。
+
+### 6.4 潮汐池状态机
+
+```text
+Online ──drainStartCron──► PreDrain ──窗口结束──► Draining ──负载归零──► Drained ──offlineCron──► Offline
+   ▲                                                                                               │
+   └──────────────────────────── onlineCron / desiredState=Online ───────────────────────────────────┘
+```
+
+| 状态 | 行为 |
+| --- | --- |
+| `Online` | 正常可调度 |
+| `PreDrain` | 加 `workspace.scclabs.dev/tidal-draining:NoSchedule` 污点，停止接收新任务但不驱逐 |
+| `Draining` | Cordon 节点并写 `workspace.scclabs.dev/tidal-cordoned` 注解，`status.drainingWorkloads` 统计未结束 Pod 与 VolumeAttachment |
+| `Drained` | 负载与卷挂载均已清空，可安全交还 |
+| `Offline` | 池下线，`schedulableNodes=0` |
+
+`tidal.desiredState` 非 `Auto` 时手动强控，覆盖 Cron；`status.nextTransitionAt` 给出下一次切换时间。节点归队后若仍带 `workspace.scclabs.dev/node-warming` 污点，在预热完成前不计入可调度容量。
+
+### 6.5 Spot 瀑布流
+
+`spot` 队列按硬件族依次排列 `ondemand → tidal → iaas-spot` 三个 Flavor：
+
+- `flavorFungibility.whenCanBorrow: MayStopSearch`，`whenCanPreempt: TryNextFlavor`；
+- 队列自身不发起抢占（`withinClusterQueue` / `reclaimWithinCohort` / `borrowWithinCohort` 均为 `Never`）；
+- `spec.compute.spot.borrowLimitByFamily` 限制每个族同时借用的卡数；
+- `allowIaaSSpot=true` 且云池声明了 `admissionCheck` 时，自动挂载 `admissionChecksStrategy` 触发云上节点弹出。
+
+## 7. 工作负载接入
+
+在租户 Namespace 内提交 Pod / Job / PyTorchJob / DevBox：
+
+1. **队列**：加标签 `kueue.x-k8s.io/queue-name: ondemand | spot | <subQueue>`。启用 Webhook 时，未声明队列的 Pod 自动注入 Workspace 的默认队列。
+2. **规格**：加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`（标签优先）。`PodMutator` 会自动：
+   - 补齐首个容器缺失的 `requests`/`limits`（含 `nvidia.com/gpu`）；
+   - 为未声明资源的非 sidecar InitContainer 补齐 CPU/内存，保持 `Guaranteed` QoS；
+   - 合并 `nodeSelector` 与 `tolerations`（不覆盖已有值）；
+   - NVIDIA 规格（`nvidia.com/gpu`）缺省时设置 `runtimeClassName: nvidia`。
+3. **RDMA**：在带 `spec.rdma` 的满卡规格上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才注入扩展资源、`nodeSelector` 与网络设置；在无 `spec.rdma` 的规格上声明为 `true` 会被拒绝。
+4. **优先级**：按业务等级选择 `kp-*` PriorityClass。
+
+`/dev/shm` 不属于硬件规格，由工作负载自行声明（例如 DevBox 的 `spec.shmSizePercent`）。
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: train-demo
+  namespace: team-llm
+spec:
+  template:
+    metadata:
+      labels:
+        kueue.x-k8s.io/queue-name: ondemand
+        workspace.scclabs.dev/instance-type: gpu-h800-8x
+        workspace.scclabs.dev/rdma: "true"
+    spec:
+      priorityClassName: kp-train
+      restartPolicy: Never
+      containers:
+        - name: trainer
+          image: nvcr.io/nvidia/pytorch:24.07-py3
+          command: ["torchrun", "train.py"]
+```
+
+**DevBox 准入策略**（Helm 默认开启）：租户命名空间中的 `DevBox` 必须声明 `workspace.scclabs.dev/instance-type`（标签或注解）与 `kueue.x-k8s.io/queue-name`（标签）。UPDATE 只有在会破坏既有声明时才拒绝，策略上线前的存量对象仍可修改与删除。`forbidDevBoxExplicitResources=true` 时还会拒绝手填 `spec.resources`。
+
+**Webhook 豁免**：`devbox.scclabs.dev/workload-role=helper` 的辅助 Pod、以及 Workspace 的伴生构建命名空间 `<ns>-build` 不在注入范围内。
+
+## 8. Harbor 集成
+
+配置 `harbor.url`（或 `--harbor-url`）后，每个 Workspace 对应一个 Harbor 私有项目。
+
+| 行为 | 说明 |
+| --- | --- |
+| 项目命名 | 默认取 `status.namespace`；`harbor.projectPrefix` 仅用于兼容旧集群（如 `ws-`） |
+| 项目覆盖 | `spec.registry.project` 创建时可指定，之后不可变；`library`、`default`、`kube-*`、`kubeport-system` 与公共项目名为保留名，命中进入 `Conflict` |
+| 所有权 | 项目标签 `scclabs.dev/owner=<clusterName>/<workspaceUID>`；同名项目标签不符时拒绝接管（`RegistryConflict`，每 5 分钟重试） |
+| 接管 | `spec.registry.allowAdopt: true` 时认领无标签项目；属于其他 Workspace/集群的项目只共享不重新打标签 |
+| 凭据 | 双槽位 robot `<project>-<cluster>-{pull,push}-{a,b}` 自动轮换；拉取凭据写入 `<ns>/workspace-registry-pull` 并挂到 `default` ServiceAccount，推送凭据写入 `<ns>-build/workspace-registry` |
+| 关闭 | `spec.registry.enabled: false` 吊销 robot 并删除上述 Secret |
+| 配额 | `spec.registry.storageQuota` 由项目所有者同步；`harbor.storageQuotaBytes` 为默认值 |
+| 删除 | `spec.registry.deletionPolicy: Delete` 只删除本 Workspace 拥有的空项目，非空或共享项目一律保留 |
+
+`status.registry` 只暴露非敏感信息（`ociPrefix`、`publicOciPrefix`、`consoleURL`、`apiURL`、`pullSecret`、`pushSecret`、`phase`、`message`）。
+
+**控制器凭据**：`harbor.existingSecret` 中的用户名/密码建议使用 system 级 robot（`robot$<name>`），而非 Harbor admin。Harbor 要求父 robot 自身持有其签发出去的全部权限，至少需要：
+
+| 范围 | 权限 |
+| --- | --- |
+| system（`namespace: /`） | `project:create,list`；`robot:create,delete,list,read`；`quota:read,update,list`；`label:create,read` |
+| 全部 project（`namespace: *`） | `project:read,update,delete`；`label:create,list,read`；`robot:create,delete,list,read`；`repository:pull,push,list,read`；`member:create`（仅 OIDC 组绑定需要）；`quota:read` |
+
+Robot 过期后控制器将失去 Harbor 访问权限，请设置较长有效期或定期轮换。多集群共用一个 Harbor 时，`harbor.clusterName` 必须唯一，否则各集群会互相轮换对方的 robot。
+
+## 9. 观测与运维
+
+### 9.1 指标
+
+metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`）。暴露的指标：
+
+| 指标 | 说明 |
+| --- | --- |
+| `workspace_resourcepool_gpu_total` / `_allocated` / `_free` | 池容量 |
+| `workspace_resourcepool_gpu_reclaimable_spot` | 可回收 Spot 卡数 |
+| `workspace_resourcepool_gpu_hot_spare` | N+1 热备卡数 |
+| `workspace_compute_guaranteed_gpus` | 租户保底卡数 |
+| `workspace_ready` | Workspace 就绪状态 |
+
+### 9.2 常用检查
+
+```bash
+kubectl get it,rp,ws
+kubectl get priorityclass | grep kp-
+kubectl get resourceflavors.kueue.x-k8s.io,cohorts.kueue.x-k8s.io
+kubectl get clusterqueue,localqueue -A
+kubectl get ws team-llm -o jsonpath='{.status}' | jq .
+kubectl get rp elastic-5090-rdma -o yaml
+kubectl get nodes -o custom-columns=\
+NAME:.metadata.name,\
+GPU:.metadata.labels.workspace\\.scclabs\\.dev/gpu-model,\
+RDMA:.metadata.labels.workspace\\.scclabs\\.dev/rdma,\
+PROV:.metadata.labels.workspace\\.scclabs\\.dev/provisioning,\
+AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
+```
+
+### 9.3 排查
+
+| 现象 | 检查 |
+| --- | --- |
+| `Ready=False (NamespaceConflict)` | 目标 Namespace 已存在且 `workspace.scclabs.dev/name` 不是该 Workspace |
+| `Ready=False` 且提示 `resource pool ... does not exist` | `spec.resourcePools` 引用了不存在的池 |
+| `QueuesProjected=False (KueueNotInstalled)` | 集群缺少 Kueue `v1beta2`，或 `--enable-kueue=false` |
+| `NetworkIsolationReady` 为 `DegradedNoCilium` | 配置了 `egressAllowDomains` 但没有 Cilium |
+| Pod 被 Webhook 拒绝 | InstanceType 不存在，或在非 RDMA 规格上声明 `rdma=true` |
+| DevBox 创建被拒 | 缺少 instance-type 或 queue 标签（见第 7 节） |
+| `RegistryConflict` | Harbor 同名项目归属其他 Workspace/集群；按第 8 节接管或改名 |
+| Pod 因 `exec format error` 崩溃 | 镜像架构不对，需 linux/amd64 |
+| 潮汐池不交还 | `status.drainingWorkloads > 0`，检查残留 Pod 与 VolumeAttachment |
+
+## 10. 开发
+
+### 10.1 目录结构
+
+```text
+cmd/main.go                    Manager 入口：flag、缓存、控制器与可选 Webhook 注册
+api/v1alpha1/*_types.go        CRD Schema（Workspace、ResourcePool、InstanceType）
+internal/controller/           四个控制器与 envtest 测试
+internal/webhook/              可选 InstanceType PodMutator
+pkg/platform/                  平台 ConfigMap 解析与缓存
+pkg/naming/                    Workspace、队列、标签、污点与 Flavor 命名
+pkg/instancetype/              节点硬件识别、切片推导与规格校验
+pkg/resourcepool/              Cron 解析与潮汐状态机
+pkg/capacity/                  N+1 不变量、根 Cohort 与队列瀑布流推导
+pkg/kf/                        Kueue（v1beta2）与 Cilium unstructured 构造
+pkg/harbor/                    Harbor v2 API 客户端
+pkg/metrics/                   Prometheus 指标
+config/                        kustomize 清单（CRD、RBAC、manager）
+charts/workspace/              Helm Chart（CRD 为生成物副本）
+```
+
+### 10.2 规则
+
+- 禁止手工编辑生成物：`config/crd/bases/*.yaml`、`config/rbac/role.yaml`、`**/zz_generated.*.go`。
+- 修改 `*_types.go` 或 RBAC 标记后执行 `make manifests generate`，并把 `config/crd/bases/` 同步到 `charts/workspace/templates/crd/`。
+- 日志遵循 `logcheck`：首字母大写、结尾无句号、指明对象类型、键值对成对。
+- `depguard` 禁止导入 `sort`，用标准库 `slices`。
+
+### 10.3 校验
+
+```bash
+make manifests generate
+make fmt vet
 make lint
-make test
+make test          # envtest；离线时设置 KUBEBUILDER_ASSETS 或直接 go test ./...
 make helm-lint
 ```
+
+`make test` 需要 `setup-envtest` 下载与 `k8s.io/api` 版本匹配的二进制；无法联网时用 `go test ./...` 跳过 envtest 套件。
+
+### 10.4 发布
+
+推送 `v*` tag 触发 `.github/workflows/release.yml`：用 ko 构建 linux/amd64/arm64 镜像并发布 Chart 到 `oci://ghcr.io/scclabs/charts`。Chart 版本与应用版本保持一致，升级时更新 `charts/workspace/Chart.yaml`。
