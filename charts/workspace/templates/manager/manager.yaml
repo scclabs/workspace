@@ -97,6 +97,9 @@ spec:
         {{- if .Values.harbor.insecure }}
         - --harbor-insecure=true
         {{- end }}
+        {{- with .Values.harbor.clusterName }}
+        - --harbor-cluster-name={{ . }}
+        {{- end }}
         {{- with .Values.harbor.projectPrefix }}
         - --harbor-project-prefix={{ . }}
         {{- end }}

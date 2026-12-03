@@ -4,17 +4,21 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-func TestHarborClientEnsureProjectAndRobots(t *testing.T) {
+func TestHarborClientEnsureProjectOwnershipAndRobots(t *testing.T) {
 	var mu sync.Mutex
 	projects := map[string]int64{}
+	labels := map[int64][]harborLabel{}
+	quotas := map[int64]int64{}
 	robots := map[int64]rawRobot{}
 	nextProjID := int64(10)
 	nextRobotID := int64(100)
@@ -47,7 +51,50 @@ func TestHarborClientEnsureProjectAndRobots(t *testing.T) {
 			}
 			nextProjID++
 			projects[req.ProjectName] = nextProjID
+			if req.StorageLimit != nil {
+				quotas[nextProjID] = *req.StorageLimit
+			}
 			w.WriteHeader(http.StatusCreated)
+
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v2.0/projects/"):
+			name := strings.TrimPrefix(r.URL.Path, "/api/v2.0/projects/")
+			delete(projects, name)
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2.0/labels":
+			pid, _ := strconv.ParseInt(r.URL.Query().Get("project_id"), 10, 64)
+			name := r.URL.Query().Get("name")
+			var out []harborLabel
+			for _, l := range labels[pid] {
+				if name == "" || l.Name == name {
+					out = append(out, l)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(out)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/labels":
+			var l harborLabel
+			_ = json.NewDecoder(r.Body).Decode(&l)
+			labels[l.ProjectID] = append(labels[l.ProjectID], l)
+			w.WriteHeader(http.StatusCreated)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2.0/quotas":
+			pid, _ := strconv.ParseInt(r.URL.Query().Get("reference_id"), 10, 64)
+			q, ok := quotas[pid]
+			if !ok {
+				_ = json.NewEncoder(w).Encode([]harborQuota{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]harborQuota{{ID: pid, Hard: map[string]int64{"storage": q}}})
+
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v2.0/quotas/"):
+			qid, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/v2.0/quotas/"), 10, 64)
+			var body struct {
+				Hard map[string]int64 `json:"hard"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			quotas[qid] = body.Hard["storage"]
+			w.WriteHeader(http.StatusOK)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/robots":
 			var req CreateRobotRequest
@@ -78,25 +125,7 @@ func TestHarborClientEnsureProjectAndRobots(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(list)
 
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v2.0/robots/"):
-			var id int64
-			for k := range robots {
-				if strings.HasSuffix(r.URL.Path, "/"+strings.TrimPrefix(r.URL.Path, "/api/v2.0/robots/")) {
-					id = k
-				}
-			}
-			// Parse exact ID from URL path.
-			idStr := strings.TrimPrefix(r.URL.Path, "/api/v2.0/robots/")
-			for k := range robots {
-				if idStr == json.Number(string(rune(0))).String() {
-					_ = k
-				}
-			}
-			for k := range robots {
-				if strings.HasSuffix(r.URL.Path, "/"+itoa(k)) {
-					id = k
-					break
-				}
-			}
+			id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/v2.0/robots/"), 10, 64)
 			delete(robots, id)
 			w.WriteHeader(http.StatusOK)
 
@@ -107,30 +136,66 @@ func TestHarborClientEnsureProjectAndRobots(t *testing.T) {
 	defer srv.Close()
 
 	c, err := NewClient(Config{
-		URL:      srv.URL,
-		Username: "admin",
-		Password: "secret",
+		URL:           srv.URL,
+		Username:      "admin",
+		Password:      "secret",
+		PublicProject: "library",
 	})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
+	if got := c.ProjectName("team-a"); got != "team-a" {
+		t.Fatalf("ProjectName default = %q, want team-a", got)
+	}
 
 	ctx := context.Background()
-	id1, err := c.EnsureProject(ctx, "ws-team-a", 1024)
-	if err != nil || id1 <= 0 {
-		t.Fatalf("EnsureProject create: id=%d err=%v", id1, err)
-	}
-	id2, err := c.EnsureProject(ctx, "ws-team-a", 1024)
-	if err != nil || id2 != id1 {
-		t.Fatalf("EnsureProject idempotent: got %d want %d err=%v", id2, id1, err)
+	p1, err := c.EnsureProject(ctx, EnsureProjectRequest{
+		Name:              "team-a",
+		StorageQuotaBytes: 1024,
+		Owner:             "bz1-dev1/uid-1",
+	})
+	if err != nil || p1.ProjectID <= 0 || !p1.Created {
+		t.Fatalf("EnsureProject create: p=%+v err=%v", p1, err)
 	}
 
-	rb1, err := c.CreateRobot(ctx, CreateRobotRequest{Name: "ws-team-a-pull-a"})
+	// Idempotent reconcile with same owner and updated quota.
+	p2, err := c.EnsureProject(ctx, EnsureProjectRequest{
+		Name:              "team-a",
+		StorageQuotaBytes: 2048,
+		Owner:             "bz1-dev1/uid-1",
+	})
+	if err != nil || p2.ProjectID != p1.ProjectID || p2.Created {
+		t.Fatalf("EnsureProject idempotent: p=%+v err=%v", p2, err)
+	}
+	mu.Lock()
+	gotQuota := quotas[p1.ProjectID]
+	mu.Unlock()
+	if gotQuota != 2048 {
+		t.Fatalf("quota not synced: got %d want 2048", gotQuota)
+	}
+
+	// Different cluster/workspace owner without AllowAdopt must conflict.
+	if _, err := c.EnsureProject(ctx, EnsureProjectRequest{
+		Name:  "team-a",
+		Owner: "other-cluster/uid-2",
+	}); !errors.Is(err, ErrProjectConflict) {
+		t.Fatalf("expected ErrProjectConflict, got %v", err)
+	}
+
+	// Explicit AllowAdopt permits binding without overwriting original owner label.
+	if _, err := c.EnsureProject(ctx, EnsureProjectRequest{
+		Name:       "team-a",
+		Owner:      "other-cluster/uid-2",
+		AllowAdopt: true,
+	}); err != nil {
+		t.Fatalf("AllowAdopt should succeed, got %v", err)
+	}
+
+	rb1, err := c.CreateRobot(ctx, CreateRobotRequest{Name: "team-a-pull-a"})
 	if err != nil || rb1.Secret == "" {
 		t.Fatalf("CreateRobot: rb=%+v err=%v", rb1, err)
 	}
-	// Recreating same short name should resolve 409 by deleting and recreating.
-	rb2, err := c.CreateRobot(ctx, CreateRobotRequest{Name: "ws-team-a-pull-a"})
+	rb2, err := c.CreateRobot(ctx, CreateRobotRequest{Name: "team-a-pull-a"})
 	if err != nil || rb2.ID == rb1.ID {
 		t.Fatalf("CreateRobot conflict recreate: rb1=%+v rb2=%+v err=%v", rb1, rb2, err)
 	}
@@ -149,9 +214,4 @@ func TestHarborClientEnsureProjectAndRobots(t *testing.T) {
 	if parsed.Auths["cr.example.com:7443"]["auth"] != wantAuth {
 		t.Fatalf("unexpected auth %q", parsed.Auths["cr.example.com:7443"]["auth"])
 	}
-}
-
-func itoa(n int64) string {
-	b, _ := json.Marshal(n)
-	return string(b)
 }

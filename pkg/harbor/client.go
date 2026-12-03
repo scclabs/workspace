@@ -19,7 +19,8 @@ import (
 
 const (
 	// DefaultProjectPrefix prefixes Harbor projects created for workspaces.
-	DefaultProjectPrefix = "ws-"
+	// Empty means 1:1 with the workspace's Kubernetes namespace name.
+	DefaultProjectPrefix = ""
 	// DefaultPublicProject is the Harbor project holding platform public images.
 	DefaultPublicProject = "public"
 	// DefaultRobotTTL is the default lifetime of provisioned robot accounts (30d).
@@ -28,7 +29,17 @@ const (
 	DefaultRotationGracePeriod = 10 * time.Minute
 	// DefaultRotationThreshold triggers rotation when remaining TTL falls below 20%.
 	DefaultRotationThreshold = 0.2
+	// OwnerLabelName is the Harbor project-scoped label recording workspace ownership.
+	OwnerLabelName = "scclabs.dev/owner"
 )
+
+// ErrProjectConflict is returned when an existing Harbor project is not owned
+// by the requesting workspace and adoption is not explicitly allowed.
+var ErrProjectConflict = errors.New("harbor project ownership conflict")
+
+// ErrProjectNotEmpty is returned when Harbor refuses to delete a project that
+// still holds repositories or Helm charts.
+var ErrProjectNotEmpty = errors.New("harbor project is not empty")
 
 // Config configures Harbor project and robot orchestration.
 type Config struct {
@@ -36,6 +47,7 @@ type Config struct {
 	Username            string
 	Password            string
 	Insecure            bool
+	ClusterName         string
 	ProjectPrefix       string
 	PublicProject       string
 	StorageQuotaBytes   int64
@@ -88,9 +100,6 @@ func NewClient(cfg Config) (*Client, error) {
 	if base == "" {
 		return nil, errors.New("harbor URL is required")
 	}
-	if cfg.ProjectPrefix == "" {
-		cfg.ProjectPrefix = DefaultProjectPrefix
-	}
 	if cfg.PublicProject == "" {
 		cfg.PublicProject = DefaultPublicProject
 	}
@@ -118,6 +127,9 @@ func NewClient(cfg Config) (*Client, error) {
 // Config returns the normalized Harbor configuration.
 func (c *Client) Config() Config { return c.cfg }
 
+// BaseURL returns the normalized Harbor base URL without a trailing slash.
+func (c *Client) BaseURL() string { return c.baseURL }
+
 // RegistryHost returns the registry host[:port] used as the auth key in dockerconfigjson.
 func (c *Client) RegistryHost() string {
 	u, err := url.Parse(c.baseURL)
@@ -128,9 +140,35 @@ func (c *Client) RegistryHost() string {
 	return strings.TrimRight(s, "/")
 }
 
-// ProjectName returns the Harbor project name for a workspace.
-func (c *Client) ProjectName(workspace string) string {
-	return strings.ToLower(c.cfg.ProjectPrefix + workspace)
+// ProjectName returns the Harbor project name for a workspace namespace.
+func (c *Client) ProjectName(namespace string) string {
+	return strings.ToLower(c.cfg.ProjectPrefix + namespace)
+}
+
+// OCIPrefix returns the OCI image prefix for a project (host/project).
+func (c *Client) OCIPrefix(project string) string {
+	return c.RegistryHost() + "/" + project
+}
+
+// PublicOCIPrefix returns the OCI image prefix for the configured public project.
+func (c *Client) PublicOCIPrefix() string {
+	if c.cfg.PublicProject == "" {
+		return ""
+	}
+	return c.RegistryHost() + "/" + c.cfg.PublicProject
+}
+
+// ConsoleURL returns the Harbor Web UI URL for a numeric project ID.
+func (c *Client) ConsoleURL(projectID int64) string {
+	if projectID <= 0 {
+		return c.baseURL + "/harbor/projects"
+	}
+	return fmt.Sprintf("%s/harbor/projects/%d/repositories", c.baseURL, projectID)
+}
+
+// ProjectAPIURL returns the Harbor v2 REST API URL for a project.
+func (c *Client) ProjectAPIURL(project string) string {
+	return c.baseURL + "/api/v2.0/projects/" + url.PathEscape(project)
 }
 
 type harborProject struct {
@@ -144,37 +182,272 @@ type createProjectRequest struct {
 	StorageLimit *int64 `json:"storage_limit,omitempty"`
 }
 
-// EnsureProject creates a private Harbor project if it does not already exist
-// and returns its numeric project ID.
-func (c *Client) EnsureProject(ctx context.Context, name string, storageQuotaBytes int64) (int64, error) {
-	if p, found, err := c.getProject(ctx, name); err != nil {
-		return 0, err
-	} else if found {
-		return p.ProjectID, nil
+type harborLabel struct {
+	ID          int64  `json:"id,omitempty"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Scope       string `json:"scope"`
+	ProjectID   int64  `json:"project_id"`
+}
+
+type harborQuota struct {
+	ID   int64            `json:"id"`
+	Hard map[string]int64 `json:"hard"`
+}
+
+// EnsureProjectRequest configures Harbor project creation, ownership checks, and quota sync.
+type EnsureProjectRequest struct {
+	Name              string
+	StorageQuotaBytes int64
+	// Owner is the ownership marker stamped on projects this caller creates.
+	Owner string
+	// AllowAdopt binds to an existing project regardless of its owner marker.
+	AllowAdopt bool
+	// KnownProjectID is the project ID this caller previously reconciled. An
+	// unlabelled project with this ID is re-labelled instead of reported as a
+	// conflict (the label was lost or never written after creation).
+	KnownProjectID int64
+	// ClaimUnlabeled lets the caller claim an unlabelled project it already
+	// provably uses (e.g. robots provisioned by an earlier operator release).
+	ClaimUnlabeled bool
+}
+
+// ProjectInfo describes a reconciled Harbor project.
+type ProjectInfo struct {
+	ProjectID int64
+	Name      string
+	Owner     string
+	Created   bool
+}
+
+// EnsureProject creates a private Harbor project if it does not already exist,
+// enforces ownership via Harbor project-scoped labels, and syncs storage quota.
+func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*ProjectInfo, error) {
+	p, found, err := c.getProject(ctx, req.Name)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		created, err := c.createProject(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if created {
+			p, found, err = c.getProject(ctx, req.Name)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				return nil, fmt.Errorf("harbor project %q not found after creation", req.Name)
+			}
+			if req.Owner != "" {
+				if err := c.setProjectOwnerLabel(ctx, p.ProjectID, req.Owner); err != nil {
+					return nil, err
+				}
+			}
+			return &ProjectInfo{ProjectID: p.ProjectID, Name: p.Name, Owner: req.Owner, Created: true}, nil
+		}
+		// Someone else created it between our lookup and POST: fall through to
+		// the ownership check instead of stamping our label on their project.
+		p, found, err = c.getProject(ctx, req.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("harbor project %q reported as existing but not found", req.Name)
+		}
 	}
 
-	reqBody := createProjectRequest{
-		ProjectName: name,
-		Public:      false,
+	owner, err := c.getProjectOwnerLabel(ctx, p.ProjectID)
+	if err != nil {
+		return nil, err
 	}
-	if storageQuotaBytes != 0 {
-		reqBody.StorageLimit = &storageQuotaBytes
+	if req.Owner != "" && owner != req.Owner {
+		claim := owner == "" && (req.ClaimUnlabeled || (req.KnownProjectID > 0 && req.KnownProjectID == p.ProjectID))
+		switch {
+		case claim || (owner == "" && req.AllowAdopt):
+			if err := c.setProjectOwnerLabel(ctx, p.ProjectID, req.Owner); err != nil {
+				return nil, err
+			}
+			owner = req.Owner
+		case req.AllowAdopt:
+			// Explicitly shared with another owner: bind without relabelling.
+		default:
+			holder := owner
+			if holder == "" {
+				holder = "unmanaged"
+			}
+			return nil, fmt.Errorf(
+				"%w: harbor project %q is owned by %s (expected %s)",
+				ErrProjectConflict, req.Name, holder, req.Owner,
+			)
+		}
+	}
+	if req.StorageQuotaBytes != 0 && (req.Owner == "" || owner == req.Owner) {
+		// Only the owner sets the quota so sharing clusters do not fight over it.
+		if err := c.syncProjectQuota(ctx, p.ProjectID, req.StorageQuotaBytes); err != nil {
+			return nil, err
+		}
+	}
+	return &ProjectInfo{ProjectID: p.ProjectID, Name: p.Name, Owner: owner}, nil
+}
+
+// createProject POSTs a private project; it reports false when the project
+// already exists (409).
+func (c *Client) createProject(ctx context.Context, req EnsureProjectRequest) (bool, error) {
+	reqBody := createProjectRequest{ProjectName: req.Name, Public: false}
+	if req.StorageQuotaBytes != 0 {
+		reqBody.StorageLimit = &req.StorageQuotaBytes
 	}
 	status, body, err := c.doJSON(ctx, http.MethodPost, "/api/v2.0/projects", reqBody)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
-	if status != http.StatusCreated && status != http.StatusConflict {
-		return 0, fmt.Errorf("create harbor project %q: status %d: %s", name, status, strings.TrimSpace(string(body)))
+	switch status {
+	case http.StatusCreated:
+		return true, nil
+	case http.StatusConflict:
+		return false, nil
+	default:
+		return false, fmt.Errorf("create harbor project %q: status %d: %s", req.Name, status, strings.TrimSpace(string(body)))
 	}
+}
+
+// ProjectOwner returns the ownership marker of an existing project ("" when
+// unlabelled) and whether the project exists.
+func (c *Client) ProjectOwner(ctx context.Context, name string) (string, bool, error) {
 	p, found, err := c.getProject(ctx, name)
+	if err != nil || !found {
+		return "", found, err
+	}
+	owner, err := c.getProjectOwnerLabel(ctx, p.ProjectID)
+	return owner, true, err
+}
+
+func (c *Client) getProjectOwnerLabel(ctx context.Context, projectID int64) (string, error) {
+	path := fmt.Sprintf("/api/v2.0/labels?scope=p&project_id=%d&name=%s", projectID, url.QueryEscape(OwnerLabelName))
+	status, body, err := c.doJSON(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
-	if !found {
-		return 0, fmt.Errorf("harbor project %q not found after creation", name)
+	if status == http.StatusNotFound {
+		return "", nil
 	}
-	return p.ProjectID, nil
+	if status != http.StatusOK {
+		return "", fmt.Errorf(
+			"list harbor project %d labels: status %d: %s",
+			projectID, status, strings.TrimSpace(string(body)),
+		)
+	}
+	var labels []harborLabel
+	if err := json.Unmarshal(body, &labels); err != nil {
+		return "", fmt.Errorf("decode harbor project %d labels: %w", projectID, err)
+	}
+	for _, l := range labels {
+		if l.Name == OwnerLabelName {
+			return strings.TrimSpace(l.Description), nil
+		}
+	}
+	return "", nil
+}
+
+func (c *Client) setProjectOwnerLabel(ctx context.Context, projectID int64, owner string) error {
+	payload := harborLabel{
+		Name:        OwnerLabelName,
+		Description: owner,
+		Scope:       "p",
+		ProjectID:   projectID,
+	}
+	status, body, err := c.doJSON(ctx, http.MethodPost, "/api/v2.0/labels", payload)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusCreated || status == http.StatusOK || status == http.StatusConflict {
+		return nil
+	}
+	return fmt.Errorf(
+		"create harbor owner label on project %d: status %d: %s",
+		projectID, status, strings.TrimSpace(string(body)),
+	)
+}
+
+func (c *Client) syncProjectQuota(ctx context.Context, projectID, storageBytes int64) error {
+	path := fmt.Sprintf("/api/v2.0/quotas?reference=project&reference_id=%d", projectID)
+	status, body, err := c.doJSON(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound {
+		return nil
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("list harbor project %d quotas: status %d: %s", projectID, status, strings.TrimSpace(string(body)))
+	}
+	var quotas []harborQuota
+	if err := json.Unmarshal(body, &quotas); err != nil {
+		return fmt.Errorf("decode harbor project %d quotas: %w", projectID, err)
+	}
+	if len(quotas) == 0 {
+		return nil
+	}
+	q := quotas[0]
+	if cur, ok := q.Hard["storage"]; ok && cur == storageBytes {
+		return nil
+	}
+	update := map[string]any{"hard": map[string]int64{"storage": storageBytes}}
+	uStatus, uBody, err := c.doJSON(ctx, http.MethodPut, fmt.Sprintf("/api/v2.0/quotas/%d", q.ID), update)
+	if err != nil {
+		return err
+	}
+	if uStatus != http.StatusOK && uStatus != http.StatusNoContent {
+		return fmt.Errorf("update harbor quota %d: status %d: %s", q.ID, uStatus, strings.TrimSpace(string(uBody)))
+	}
+	return nil
+}
+
+// EnsureOIDCGroupMember binds an OIDC user group as ProjectAdmin (role_id=1) on a project.
+func (c *Client) EnsureOIDCGroupMember(ctx context.Context, projectName, groupName string) error {
+	groupName = strings.TrimSpace(groupName)
+	if groupName == "" {
+		return nil
+	}
+	payload := map[string]any{
+		"role_id": 1,
+		"member_group": map[string]any{
+			"group_name": groupName,
+			"group_type": 3, // OIDC group in Harbor v2
+		},
+	}
+	membersPath := "/api/v2.0/projects/" + url.PathEscape(projectName) + "/members"
+	status, body, err := c.doJSON(ctx, http.MethodPost, membersPath, payload)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusCreated || status == http.StatusOK || status == http.StatusConflict {
+		return nil
+	}
+	return fmt.Errorf(
+		"bind harbor oidc group %q on project %q: status %d: %s",
+		groupName, projectName, status, strings.TrimSpace(string(body)),
+	)
+}
+
+// DeleteProject deletes an empty Harbor project by name. Missing projects (404) are ignored.
+func (c *Client) DeleteProject(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	status, body, err := c.doJSON(ctx, http.MethodDelete, "/api/v2.0/projects/"+url.PathEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	switch status {
+	case http.StatusOK, http.StatusNoContent, http.StatusNotFound:
+		return nil
+	case http.StatusPreconditionFailed:
+		return fmt.Errorf("%w: %q: %s", ErrProjectNotEmpty, name, strings.TrimSpace(string(body)))
+	}
+	return fmt.Errorf("delete harbor project %q: status %d: %s", name, status, strings.TrimSpace(string(body)))
 }
 
 func (c *Client) getProject(ctx context.Context, name string) (*harborProject, bool, error) {

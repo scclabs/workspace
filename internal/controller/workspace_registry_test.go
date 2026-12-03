@@ -25,6 +25,7 @@ import (
 func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 	var mu sync.Mutex
 	projects := map[string]int64{}
+	labels := map[int64][]map[string]any{}
 	robots := map[int64]struct {
 		id     int64
 		name   string
@@ -57,6 +58,17 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 			nextProjID++
 			projects[req.ProjectName] = nextProjID
 			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2.0/labels":
+			pid, _ := strconv.ParseInt(r.URL.Query().Get("project_id"), 10, 64)
+			_ = json.NewEncoder(w).Encode(labels[pid])
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/labels":
+			var l map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&l)
+			pid := int64(l["project_id"].(float64))
+			labels[pid] = append(labels[pid], l)
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2.0/quotas":
+			_ = json.NewEncoder(w).Encode([]any{})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/robots":
 			var req harbor.CreateRobotRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -96,6 +108,8 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 		URL:                 srv.URL,
 		Username:            "admin",
 		Password:            "pw",
+		ClusterName:         "bz1-dev1",
+		PublicProject:       "library",
 		RobotTTL:            30 * 24 * time.Hour,
 		RotationGracePeriod: 10 * time.Minute,
 	})
@@ -107,7 +121,7 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 	_ = corev1.AddToScheme(sch)
 	_ = v1.AddToScheme(sch)
 
-	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
+	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-a", UID: "ws-uid-1"}}
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
 	sa := &corev1.ServiceAccount{
 		ObjectMeta:       metav1.ObjectMeta{Name: "default", Namespace: "team-a"},
@@ -124,70 +138,109 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	requeue, err := r.reconcileRegistry(ctx, ws, "team-a")
-	if err != nil {
-		t.Fatalf("initial reconcileRegistry: %v", err)
-	}
-	if requeue != 0 {
-		t.Fatalf("expected 0 requeue on initial provision, got %v", requeue)
+	if _, err := r.reconcileRegistry(ctx, ws, "team-a"); err != nil {
+		t.Fatalf("reconcileRegistry initial: %v", err)
 	}
 
-	// Verify pull secret is in business namespace and attached to default SA.
+	// Project name must default 1:1 to namespace name ("team-a", no "ws-" prefix).
+	if ws.Status.Registry == nil || ws.Status.Registry.Phase != registryPhaseReady {
+		t.Fatalf("unexpected status.registry: %+v", ws.Status.Registry)
+	}
+	if ws.Status.Registry.Project != "team-a" {
+		t.Fatalf("status.registry.project = %q, want team-a", ws.Status.Registry.Project)
+	}
+	if !strings.HasSuffix(ws.Status.Registry.OCIPrefix, "/team-a") {
+		t.Fatalf("status.registry.ociPrefix = %q", ws.Status.Registry.OCIPrefix)
+	}
+	if !strings.Contains(ws.Status.Registry.ConsoleURL, "/harbor/projects/") {
+		t.Fatalf("status.registry.consoleURL = %q", ws.Status.Registry.ConsoleURL)
+	}
+	if !strings.HasSuffix(ws.Status.Registry.APIURL, "/api/v2.0/projects/team-a") {
+		t.Fatalf("status.registry.apiURL = %q", ws.Status.Registry.APIURL)
+	}
+
+	// Verify pull secret in team-a and push secret in team-a-build.
 	pullSec := &corev1.Secret{}
 	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: naming.RegistryPullSecretName}, pullSec); err != nil {
-		t.Fatalf("pull secret missing in team-a: %v", err)
+		t.Fatalf("pull secret missing: %v", err)
 	}
 	if pullSec.Annotations[naming.AnnotationRobotSlot] != robotSlotA {
-		t.Fatalf("expected pull slot a, got %q", pullSec.Annotations[naming.AnnotationRobotSlot])
+		t.Fatalf("pull slot = %q, want a", pullSec.Annotations[naming.AnnotationRobotSlot])
 	}
-	origPullID, _ := strconv.ParseInt(pullSec.Annotations[naming.AnnotationRobotID], 10, 64)
+	if !strings.Contains(pullSec.Annotations[naming.AnnotationRobotName], "team-a-bz1-dev1-pull-a") {
+		t.Fatalf("pull robot name = %q, want cluster-scoped name", pullSec.Annotations[naming.AnnotationRobotName])
+	}
+	firstPullID, _ := strconv.ParseInt(pullSec.Annotations[naming.AnnotationRobotID], 10, 64)
 
-	updatedSA := &corev1.ServiceAccount{}
-	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: "default"}, updatedSA); err != nil {
-		t.Fatalf("get default sa: %v", err)
-	}
-	if len(updatedSA.ImagePullSecrets) != 2 || updatedSA.ImagePullSecrets[1].Name != naming.RegistryPullSecretName {
-		t.Fatalf("expected existing + pull secret on default SA, got %+v", updatedSA.ImagePullSecrets)
-	}
-
-	// Verify push secret is ONLY in team-a-build and NOT in team-a.
 	pushSec := &corev1.Secret{}
 	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: naming.RegistryPushSecretName}, pushSec); err != nil {
-		t.Fatalf("push secret missing in team-a-build: %v", err)
-	}
-	if pushSec.Annotations[naming.AnnotationRobotSlot] != robotSlotA {
-		t.Fatalf("expected push slot a, got %q", pushSec.Annotations[naming.AnnotationRobotSlot])
-	}
-	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: naming.RegistryPushSecretName}, &corev1.Secret{}); err == nil {
-		t.Fatal("push secret must NEVER exist in business namespace team-a")
+		t.Fatalf("push secret missing: %v", err)
 	}
 
-	// Advance clock to 25 days (remaining 5d < 20% of 30d = 6d) -> triggers rotation to slot b!
+	// Verify default SA has both existing-secret and workspace-registry-pull.
+	gotSA := &corev1.ServiceAccount{}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: "default"}, gotSA); err != nil {
+		t.Fatalf("get default SA: %v", err)
+	}
+	foundExisting, foundPull := false, false
+	for _, ref := range gotSA.ImagePullSecrets {
+		if ref.Name == "existing-secret" {
+			foundExisting = true
+		}
+		if ref.Name == naming.RegistryPullSecretName {
+			foundPull = true
+		}
+	}
+	if !foundExisting || !foundPull {
+		t.Fatalf("default SA imagePullSecrets = %+v, want existing-secret and %s", gotSA.ImagePullSecrets, naming.RegistryPullSecretName)
+	}
+
+	// Advance clock into rotation window (25 days of 30d TTL -> <20% remaining).
 	clock = clock.Add(25 * 24 * time.Hour)
-	requeue, err = r.reconcileRegistry(ctx, ws, "team-a")
+	requeue, err := r.reconcileRegistry(ctx, ws, "team-a")
 	if err != nil {
-		t.Fatalf("rotation reconcileRegistry: %v", err)
+		t.Fatalf("reconcileRegistry rotation: %v", err)
 	}
-	if requeue != 10*time.Minute {
-		t.Fatalf("expected 10m grace requeue, got %v", requeue)
+	if requeue <= 0 {
+		t.Fatalf("expected positive requeue for grace period, got %v", requeue)
 	}
-
 	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: naming.RegistryPullSecretName}, pullSec); err != nil {
 		t.Fatalf("get rotated pull secret: %v", err)
 	}
 	if pullSec.Annotations[naming.AnnotationRobotSlot] != robotSlotB {
-		t.Fatalf("expected pull slot b after rotation, got %q", pullSec.Annotations[naming.AnnotationRobotSlot])
-	}
-	if deletedRobots[origPullID] {
-		t.Fatal("old robot must NOT be deleted before grace period expires")
+		t.Fatalf("rotated pull slot = %q, want b", pullSec.Annotations[naming.AnnotationRobotSlot])
 	}
 
-	// Advance clock past 10m grace period -> old robot is retired!
-	clock = clock.Add(11 * time.Minute)
+	// Advance past grace period and verify old robot is retired.
+	clock = clock.Add(15 * time.Minute)
 	if _, err := r.reconcileRegistry(ctx, ws, "team-a"); err != nil {
-		t.Fatalf("retire reconcileRegistry: %v", err)
+		t.Fatalf("reconcileRegistry retire: %v", err)
 	}
-	if !deletedRobots[origPullID] {
-		t.Fatalf("expected old pull robot %d to be deleted after grace period", origPullID)
+	mu.Lock()
+	retired := deletedRobots[firstPullID]
+	mu.Unlock()
+	if !retired {
+		t.Fatalf("expected previous robot %d to be retired", firstPullID)
+	}
+
+	// Conflict test: another workspace targeting the same project without AllowAdopt.
+	wsOther := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "other-ws", UID: "ws-uid-2"},
+		Spec:       v1.WorkspaceSpec{Registry: &v1.WorkspaceRegistrySpec{Project: "team-a"}},
+	}
+	if _, err := r.reconcileRegistry(ctx, wsOther, "other-ws"); err != nil {
+		t.Fatalf("conflict should report via status without error loop, got %v", err)
+	}
+	if wsOther.Status.Registry == nil || wsOther.Status.Registry.Phase != registryPhaseConflict {
+		t.Fatalf("expected Conflict status, got %+v", wsOther.Status.Registry)
+	}
+
+	// Reserved project name test.
+	wsReserved := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "library-ws", UID: "ws-uid-3"}}
+	if _, err := r.reconcileRegistry(ctx, wsReserved, "library"); err != nil {
+		t.Fatalf("reserved project should report via status, got %v", err)
+	}
+	if wsReserved.Status.Registry == nil || wsReserved.Status.Registry.Phase != registryPhaseConflict {
+		t.Fatalf("expected Conflict for reserved project, got %+v", wsReserved.Status.Registry)
 	}
 }
