@@ -244,3 +244,31 @@ func TestResourceQuotaStoragePoolsAllowlist(t *testing.T) {
 		t.Fatalf("allowed StorageClass capacity = %s, want 100Gi", q.String())
 	}
 }
+
+func TestObservabilityStatus(t *testing.T) {
+	if got := observabilityStatus(&platform.Config{}, "team-a"); got != nil {
+		t.Fatalf("unconfigured observability = %+v, want nil", got)
+	}
+
+	cfg := &platform.Config{}
+	cfg.Observability.MetricsGatewayURL = "https://metrics.example.com"
+	cfg.Observability.GrafanaURL = "https://grafana.example.com"
+	got := observabilityStatus(cfg, "team-a")
+	if got == nil {
+		t.Fatal("observability status is nil")
+	}
+	if want := "https://metrics.example.com/ns/team-a/prometheus"; got.MetricsURL != want {
+		t.Fatalf("metricsURL = %q, want %q", got.MetricsURL, want)
+	}
+	if got.GrafanaURL != "https://grafana.example.com" {
+		t.Fatalf("grafanaURL = %q", got.GrafanaURL)
+	}
+
+	// Grafana alone still publishes a status block.
+	cfg2 := &platform.Config{}
+	cfg2.Observability.GrafanaURL = "https://grafana.example.com"
+	got2 := observabilityStatus(cfg2, "team-a")
+	if got2 == nil || got2.MetricsURL != "" || got2.GrafanaURL == "" {
+		t.Fatalf("grafana-only status = %+v", got2)
+	}
+}

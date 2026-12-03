@@ -462,6 +462,20 @@ spec:
               namespace:
                 description: namespace backing the workspace.
                 type: string
+              observability:
+                description: |-
+                  observability reports the workspace's monitoring endpoints when the
+                  platform config publishes them.
+                properties:
+                  grafanaURL:
+                    description: grafanaURL is the shared Grafana console.
+                    type: string
+                  metricsURL:
+                    description: |-
+                      metricsURL is the Prometheus-compatible query endpoint scoped to this
+                      workspace namespace; add it to Grafana as a Prometheus data source.
+                    type: string
+                type: object
               observedGeneration:
                 format: int64
                 type: integer

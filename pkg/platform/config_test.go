@@ -130,3 +130,40 @@ instanceTypes:
 		t.Fatal("expected zero quantity in rdma.resources to fail Parse")
 	}
 }
+
+func TestObservabilityParsing(t *testing.T) {
+	cfg, err := Parse([]byte(`
+observability:
+  metricsGatewayURL: "https://metrics.example.com/"
+  grafanaURL: https://grafana.example.com
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Observability.MetricsGatewayURL != "https://metrics.example.com" {
+		t.Fatalf("metricsGatewayURL = %q, want trailing slash trimmed", cfg.Observability.MetricsGatewayURL)
+	}
+	if cfg.Observability.GrafanaURL != "https://grafana.example.com" {
+		t.Fatalf("grafanaURL = %q", cfg.Observability.GrafanaURL)
+	}
+
+	cfg, err = Parse(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Observability != (Observability{}) {
+		t.Fatalf("default observability = %+v, want empty", cfg.Observability)
+	}
+
+	for _, bad := range []string{
+		"metrics.example.com",
+		"ftp://metrics.example.com",
+		"https://metrics.example.com?ns=a",
+		"https://user:pw@metrics.example.com",
+		"https:///no-host",
+	} {
+		if _, err := Parse([]byte("observability:\n  metricsGatewayURL: \"" + bad + "\"\n")); err == nil {
+			t.Fatalf("metricsGatewayURL %q must be rejected", bad)
+		}
+	}
+}
