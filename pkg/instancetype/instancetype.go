@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -322,16 +323,37 @@ func PodRequests(p *corev1.Pod) corev1.ResourceList {
 			}
 		}
 	}
+	if p.Spec.Resources != nil {
+		for k, v := range p.Spec.Resources.Requests {
+			if cur, ok := reqs[k]; !ok || v.Cmp(cur) > 0 {
+				reqs[k] = v.DeepCopy()
+			}
+		}
+	}
 	add(reqs, p.Spec.Overhead)
 	return reqs
+}
+
+// IsGPUResourceName reports whether name is a GPU extended resource (e.g. nvidia.com/gpu, amd.com/gpu).
+func IsGPUResourceName(name corev1.ResourceName) bool {
+	return name == ResourceGPU || strings.HasSuffix(string(name), "/gpu")
 }
 
 // PodEffectiveRequests returns a pod's effective GPU, milliCPU, and memory byte requests.
 func PodEffectiveRequests(p *corev1.Pod) (gpu int32, milliCPU, memBytes int64) {
 	reqs := PodRequests(p)
-	if q, ok := reqs[ResourceGPU]; ok {
-		gpu = int32(q.Value())
+	var gpuSum int64
+	for k, q := range reqs {
+		if IsGPUResourceName(k) && q.Sign() > 0 {
+			val := q.Value()
+			if val > math.MaxInt32-gpuSum {
+				gpuSum = math.MaxInt32
+			} else {
+				gpuSum += val
+			}
+		}
 	}
+	gpu = int32(gpuSum)
 	if q, ok := reqs[corev1.ResourceCPU]; ok {
 		milliCPU = q.MilliValue()
 	}

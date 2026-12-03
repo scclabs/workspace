@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -32,6 +31,7 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 var defaultTrustedSAPrefixes = []string{
@@ -49,6 +49,8 @@ var defaultTrustedSAPrefixes = []string{
 // safety constraints on tenant-submitted workloads.
 type WorkloadMutator struct {
 	Client client.Reader
+	// Config optionally provides platform-wide Optional-mode resource guardrails.
+	Config *platform.Loader
 	// TrustedSAPrefixes optionally overrides the controller ServiceAccount
 	// prefixes exempted from tenant PodSpec privilege checks.
 	TrustedSAPrefixes []string
@@ -86,8 +88,9 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 	if ws != nil && ws.Spec.Compute != nil {
 		defaultIT = ws.Spec.Compute.DefaultInstanceType
 	}
+	optionalIT := isOptionalInstanceType(ws)
 
-	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, obj, req.UserInfo.Username, defaultIT)
+	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, obj, req.UserInfo.Username, defaultIT, optionalIT)
 	if err != nil {
 		return admission.Denied(err.Error())
 	}
@@ -95,7 +98,7 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		changed = true
 	}
 
-	if !hasParent && anyRDMA {
+	if (!hasParent || obj.GetKind() == kindJobSet) && anyRDMA {
 		if err := validateMultinodeRDMAWorkload(obj); err != nil {
 			return admission.Denied(err.Error())
 		}
@@ -108,19 +111,7 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 }
 
 func (m *WorkloadMutator) isTrustedCaller(username string) bool {
-	if strings.HasPrefix(username, "system:node:") {
-		return true
-	}
-	prefixes := m.TrustedSAPrefixes
-	if len(prefixes) == 0 {
-		prefixes = defaultTrustedSAPrefixes
-	}
-	for _, p := range prefixes {
-		if strings.HasPrefix(username, p) {
-			return true
-		}
-	}
-	return false
+	return isTrustedCallerWithPrefixes(username, m.TrustedSAPrefixes)
 }
 
 func (m *WorkloadMutator) applyWorkloadInstanceType(
@@ -128,16 +119,30 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	obj *unstructured.Unstructured,
 	caller string,
 	defaultIT string,
+	optionalIT bool,
 ) (bool, bool, error) {
+	trusted := m.isTrustedCaller(caller)
 	topLabels := obj.GetLabels()
 	topAnns := obj.GetAnnotations()
+	if topLabels[labelWorkloadRole] == workloadRoleHelper {
+		if !trusted {
+			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
+		}
+		return false, false, nil
+	}
+
 	topRDMA, err := parseRDMARequest(topLabels, topAnns)
 	if err != nil {
 		return false, false, err
 	}
 
 	if obj.GetKind() == kindTrainJob {
-		mutated, rdma, tErr := m.mutateTrainJob(ctx, obj, topLabels, topAnns, defaultIT)
+		if !trusted {
+			if oErr := validateTrainJobOverrides(obj.Object); oErr != nil {
+				return false, false, oErr
+			}
+		}
+		mutated, rdma, tErr := m.mutateTrainJob(ctx, obj, topLabels, topAnns, defaultIT, optionalIT, trusted)
 		return mutated, rdma || topRDMA, tErr
 	}
 
@@ -154,11 +159,10 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 		return false, topRDMA, nil
 	}
 
-	trusted := m.isTrustedCaller(caller)
 	changed := false
 	anyRDMA := topRDMA
 	for _, tmpl := range templates {
-		mutated, tmplRDMA, mErr := m.mutatePodTemplate(ctx, tmpl, topLabels, topAnns, defaultIT, trusted)
+		mutated, tmplRDMA, mErr := m.mutatePodTemplate(ctx, tmpl, topLabels, topAnns, defaultIT, optionalIT, trusted)
 		if mErr != nil {
 			return false, false, mErr
 		}
@@ -181,6 +185,8 @@ func (m *WorkloadMutator) mutateTrainJob(
 	obj *unstructured.Unstructured,
 	topLabels, topAnns map[string]string,
 	defaultIT string,
+	optionalIT bool,
+	trustedCaller bool,
 ) (bool, bool, error) {
 	rdmaRequested, err := parseRDMARequest(topLabels, topAnns)
 	if err != nil {
@@ -191,7 +197,13 @@ func (m *WorkloadMutator) mutateTrainJob(
 		itName = defaultIT
 	}
 	if itName == "" {
-		return false, rdmaRequested, nil
+		if !optionalIT {
+			if !trustedCaller {
+				return false, false, fmt.Errorf("TrainJob must specify %s in labels or annotations", naming.LabelInstanceType)
+			}
+			return false, rdmaRequested, nil
+		}
+		return m.validateOptionalTrainJob(ctx, obj, rdmaRequested)
 	}
 
 	it, rdmaRequested, err := m.resolveAndValidateInstanceType(ctx, itName, topLabels, topAnns, topLabels, topAnns)
@@ -207,11 +219,9 @@ func (m *WorkloadMutator) mutateTrainJob(
 	}
 	obj.SetLabels(topLabels)
 
-	var res corev1.ResourceRequirements
-	if rawRes, found, _ := unstructured.NestedMap(obj.Object, "spec", "trainer", "resourcesPerNode"); found {
-		if b, mErr := json.Marshal(rawRes); mErr == nil {
-			_ = json.Unmarshal(b, &res)
-		}
+	res, _, err := decodeTrainJobResourcesPerNode(obj.Object)
+	if err != nil {
+		return false, false, err
 	}
 	overwriteFlavorResources(&res, instancetype.ResourceList(&it.Spec), it.Spec.GPU > 0)
 	if rdmaRequested && it.Spec.RDMA != nil {
@@ -267,16 +277,123 @@ func (m *WorkloadMutator) resolveAndValidateInstanceType(
 	return it, rdmaRequested, nil
 }
 
+func decodeTrainJobResourcesPerNode(root map[string]any) (corev1.ResourceRequirements, bool, error) {
+	var res corev1.ResourceRequirements
+	rawRes, found, err := unstructured.NestedMap(root, "spec", "trainer", "resourcesPerNode")
+	if err != nil {
+		return res, false, fmt.Errorf("read spec.trainer.resourcesPerNode: %w", err)
+	}
+	if !found || len(rawRes) == 0 {
+		return res, false, nil
+	}
+	b, err := json.Marshal(rawRes)
+	if err != nil {
+		return res, false, fmt.Errorf("marshal spec.trainer.resourcesPerNode: %w", err)
+	}
+	if err := json.Unmarshal(b, &res); err != nil {
+		return res, false, fmt.Errorf("invalid spec.trainer.resourcesPerNode: %w", err)
+	}
+	return res, true, nil
+}
+
+func validateTrainJobOverrides(root map[string]any) error {
+	overrides, found, err := unstructured.NestedSlice(root, "spec", "podTemplateOverrides")
+	if err != nil {
+		return fmt.Errorf("read spec.podTemplateOverrides: %w", err)
+	}
+	if !found {
+		return nil
+	}
+	for _, item := range overrides {
+		ov, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		ovLabels := stringMapAt(ov, "metadata", "labels")
+		ovAnns := stringMapAt(ov, "metadata", "annotations")
+		if ovLabels[labelWorkloadRole] == workloadRoleHelper {
+			return fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
+		}
+		if ovLabels[naming.LabelNetworkRDMA] != "" || ovAnns[naming.LabelNetworkRDMA] != "" {
+			return fmt.Errorf("%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelNetworkRDMA)
+		}
+		rawSpec, hasSpec := ov["spec"]
+		if !hasSpec || rawSpec == nil {
+			continue
+		}
+		b, err := json.Marshal(rawSpec)
+		if err != nil {
+			return fmt.Errorf("marshal podTemplateOverrides spec: %w", err)
+		}
+		var ps corev1.PodSpec
+		if err := json.Unmarshal(b, &ps); err != nil {
+			return fmt.Errorf("unmarshal podTemplateOverrides spec: %w", err)
+		}
+		if err := validateTenantPodTemplateSpec(&ps); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *WorkloadMutator) validateOptionalTrainJob(
+	ctx context.Context,
+	obj *unstructured.Unstructured,
+	rdmaRequested bool,
+) (bool, bool, error) {
+	res, found, err := decodeTrainJobResourcesPerNode(obj.Object)
+	if err != nil {
+		return false, false, err
+	}
+	if !found {
+		if rdmaRequested {
+			return false, false, fmt.Errorf(
+				"%s=true on Optional TrainJob without InstanceType requires explicit spec.trainer.resourcesPerNode",
+				naming.LabelNetworkRDMA,
+			)
+		}
+		return false, false, nil
+	}
+	cfg, err := loadPlatformConfig(ctx, m.Config)
+	if err != nil {
+		return false, false, err
+	}
+	ps := &corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Resources: res}}}
+	changed, err := applyOptionalNativePodSpec(ctx, m.Client, ps, nil, rdmaRequested, false, cfg)
+	if err != nil {
+		return false, false, err
+	}
+	if !changed {
+		return false, rdmaRequested, nil
+	}
+	resBytes, err := json.Marshal(&ps.Containers[0].Resources)
+	if err != nil {
+		return false, false, fmt.Errorf("marshal trainer resourcesPerNode: %w", err)
+	}
+	var resMap map[string]any
+	if err := json.Unmarshal(resBytes, &resMap); err != nil {
+		return false, false, fmt.Errorf("decode trainer resourcesPerNode: %w", err)
+	}
+	if err := unstructured.SetNestedMap(obj.Object, resMap, "spec", "trainer", "resourcesPerNode"); err != nil {
+		return false, false, fmt.Errorf("set trainer resourcesPerNode: %w", err)
+	}
+	return true, rdmaRequested, nil
+}
+
 func (m *WorkloadMutator) mutatePodTemplate(
 	ctx context.Context,
 	tmpl map[string]any,
 	topLabels, topAnns map[string]string,
 	defaultIT string,
+	optionalIT bool,
 	trustedCaller bool,
 ) (bool, bool, error) {
 	tmplLabels := stringMapAt(tmpl, "metadata", "labels")
 	tmplAnns := stringMapAt(tmpl, "metadata", "annotations")
 	if tmplLabels[labelWorkloadRole] == workloadRoleHelper {
+		if !trustedCaller {
+			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
+		}
 		return false, false, nil
 	}
 
@@ -308,7 +425,7 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		itName = defaultIT
 	}
 	if itName == "" {
-		return false, rdmaRequested, nil
+		return m.mutatePodTemplateWithoutInstanceType(ctx, tmpl, &podSpec, tmplLabels, tmplAnns, rdmaRequested, optionalIT, trustedCaller)
 	}
 
 	it, rdmaRequested, err := m.resolveAndValidateInstanceType(ctx, itName, tmplLabels, tmplAnns, topLabels, topAnns)
@@ -335,6 +452,56 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		setStringMapAt(tmpl, tmplAnns, "metadata", "annotations")
 	}
 	mutatedSpecBytes, err := json.Marshal(&podSpec)
+	if err != nil {
+		return false, false, fmt.Errorf("marshal mutated pod template spec: %w", err)
+	}
+	var mutatedSpec map[string]any
+	if err := json.Unmarshal(mutatedSpecBytes, &mutatedSpec); err != nil {
+		return false, false, fmt.Errorf("decode mutated pod template spec: %w", err)
+	}
+	tmpl["spec"] = mutatedSpec
+	return true, rdmaRequested, nil
+}
+
+func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
+	ctx context.Context,
+	tmpl map[string]any,
+	podSpec *corev1.PodSpec,
+	tmplLabels, tmplAnns map[string]string,
+	rdmaRequested bool,
+	optionalIT bool,
+	trustedCaller bool,
+) (bool, bool, error) {
+	if !optionalIT {
+		if !trustedCaller {
+			return false, false, fmt.Errorf("workload must specify %s in labels or annotations", naming.LabelInstanceType)
+		}
+		return false, rdmaRequested, nil
+	}
+	cfg, err := loadPlatformConfig(ctx, m.Config)
+	if err != nil {
+		return false, false, err
+	}
+	optChanged, err := applyOptionalNativePodSpec(ctx, m.Client, podSpec, &tmplAnns, rdmaRequested, false, cfg)
+	if err != nil {
+		return false, false, err
+	}
+	labelChanged := false
+	if rdmaRequested && tmplLabels[naming.LabelNetworkRDMA] == "" {
+		if tmplLabels == nil {
+			tmplLabels = map[string]string{}
+		}
+		tmplLabels[naming.LabelNetworkRDMA] = valueTrue
+		setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
+		labelChanged = true
+	}
+	if !optChanged && !labelChanged {
+		return false, rdmaRequested, nil
+	}
+	if len(tmplAnns) > 0 {
+		setStringMapAt(tmpl, tmplAnns, "metadata", "annotations")
+	}
+	mutatedSpecBytes, err := json.Marshal(podSpec)
 	if err != nil {
 		return false, false, fmt.Errorf("marshal mutated pod template spec: %w", err)
 	}
@@ -396,65 +563,183 @@ func validateTenantContainer(c *corev1.Container) error {
 }
 
 func validateMultinodeRDMAWorkload(obj *unstructured.Unstructured) error {
-	switch obj.GetKind() {
-	case "Job":
-		parallelism, _ := nestedInt64(obj.Object, "spec", "parallelism")
-		completions, _ := nestedInt64(obj.Object, "spec", "completions")
-		if parallelism >= 2 && completions >= 2 {
-			return nil
-		}
-	case kindTrainJob:
-		numNodes, _ := nestedInt64(obj.Object, "spec", "trainer", "numNodes")
-		if numNodes >= 2 {
-			return nil
-		}
-	case "JobSet":
-		if jobSetTotalPods(obj.Object) >= 2 {
-			return nil
-		}
-	case "MPIJob":
-		workers, _ := nestedInt64(obj.Object, "spec", "mpiReplicaSpecs", "Worker", "replicas")
-		if workers >= 2 {
-			return nil
-		}
-	case "PyTorchJob":
-		if replicaSpecTotalPods(obj.Object, "spec", "pytorchReplicaSpecs") >= 2 {
-			return nil
-		}
+	topLabels := obj.GetLabels()
+	topAnns := obj.GetAnnotations()
+	if countWorkloadRDMAPods(obj, topLabels, topAnns) >= 2 {
+		return nil
 	}
 	return fmt.Errorf(
-		"%s=true is only permitted on multi-node distributed workloads with at least 2 replicas (got kind %s)",
+		"%s=true is only permitted on multi-node distributed workloads with at least 2 RDMA-enabled replicas (got kind %s)",
 		naming.LabelNetworkRDMA, obj.GetKind(),
 	)
 }
 
-func jobSetTotalPods(root map[string]any) int64 {
+func templateHasRDMA(tmpl, topLabels, topAnns map[string]string) bool {
+	on, err := resolveTemplateRDMA(tmpl, nil, topLabels, topAnns)
+	return err == nil && on
+}
+
+func mapTemplateHasRDMA(tmpl map[string]any, topLabels, topAnns map[string]string) bool {
+	if tmpl == nil {
+		on, err := parseRDMARequest(topLabels, topAnns)
+		return err == nil && on
+	}
+	on, err := resolveTemplateRDMA(
+		stringMapAt(tmpl, "metadata", "labels"),
+		stringMapAt(tmpl, "metadata", "annotations"),
+		topLabels, topAnns,
+	)
+	return err == nil && on
+}
+
+func defaultOneIfOmitted(val int64, present bool) int64 {
+	if !present {
+		return 1
+	}
+	if val <= 0 {
+		return 0
+	}
+	return val
+}
+
+func countWorkloadRDMAPods(obj *unstructured.Unstructured, topLabels, topAnns map[string]string) int64 {
+	switch obj.GetKind() {
+	case kindJob:
+		tmpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "template")
+		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
+			return 0
+		}
+		par, hasPar := nestedInt64(obj.Object, "spec", "parallelism")
+		comp, hasComp := nestedInt64(obj.Object, "spec", "completions")
+		effPar := defaultOneIfOmitted(par, hasPar)
+		effComp := effPar
+		if hasComp {
+			effComp = max(comp, 0)
+		}
+		return min(effPar, effComp)
+	case kindTrainJob:
+		if !templateHasRDMA(nil, topLabels, topAnns) {
+			return 0
+		}
+		numNodes, hasNodes := nestedInt64(obj.Object, "spec", "trainer", "numNodes")
+		return defaultOneIfOmitted(numNodes, hasNodes)
+	case kindJobSet:
+		return jobSetRDMAPods(obj.Object, topLabels, topAnns)
+	case "MPIJob":
+		return mpiJobRDMAPods(obj.Object, topLabels, topAnns)
+	case "PyTorchJob":
+		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "pytorchReplicaSpecs")
+	case "TFJob":
+		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "tfReplicaSpecs")
+	case "PaddleJob":
+		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "paddleReplicaSpecs")
+	case "XGBoostJob":
+		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "xgboostReplicaSpecs")
+	case "JAXJob":
+		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "jaxReplicaSpecs")
+	case kindLeaderWorkerSet:
+		return lwsRDMAPodsPerGroup(obj.Object, topLabels, topAnns)
+	case "RayCluster":
+		return rayClusterRDMAPods(obj.Object, topLabels, topAnns, "spec")
+	case "RayJob":
+		return rayClusterRDMAPods(obj.Object, topLabels, topAnns, "spec", "rayClusterSpec")
+	}
+	return 0
+}
+
+func mpiJobRDMAPods(root map[string]any, topLabels, topAnns map[string]string) int64 {
+	workerTmpl, _, _ := unstructured.NestedMap(root, "spec", "mpiReplicaSpecs", "Worker", "template")
+	if !mapTemplateHasRDMA(workerTmpl, topLabels, topAnns) {
+		return 0
+	}
+	workers, hasW := nestedInt64(root, "spec", "mpiReplicaSpecs", "Worker", "replicas")
+	if !hasW || workers < 2 {
+		return 0
+	}
+	return workers
+}
+
+func lwsRDMAPodsPerGroup(root map[string]any, topLabels, topAnns map[string]string) int64 {
+	rep, hasRep := nestedInt64(root, "spec", "replicas")
+	if defaultOneIfOmitted(rep, hasRep) <= 0 {
+		return 0
+	}
+	size, hasSize := nestedInt64(root, "spec", "leaderWorkerTemplate", "size")
+	effSize := defaultOneIfOmitted(size, hasSize)
+	if effSize < 2 {
+		return 0
+	}
+	workerTmpl, _, _ := unstructured.NestedMap(root, "spec", "leaderWorkerTemplate", "workerTemplate")
+	workerRDMA := mapTemplateHasRDMA(workerTmpl, topLabels, topAnns)
+	leaderTmpl, hasLeader, _ := unstructured.NestedMap(root, "spec", "leaderWorkerTemplate", "leaderTemplate")
+	if !hasLeader || len(leaderTmpl) == 0 {
+		if workerRDMA {
+			return effSize
+		}
+		return 0
+	}
+	var count int64
+	if mapTemplateHasRDMA(leaderTmpl, topLabels, topAnns) {
+		count++
+	}
+	if workerRDMA {
+		count += effSize - 1
+	}
+	return count
+}
+
+func rayClusterRDMAPods(root map[string]any, topLabels, topAnns map[string]string, prefix ...string) int64 {
+	spec, found, _ := unstructured.NestedMap(root, prefix...)
+	if !found {
+		return 0
+	}
+	var total int64
+	headTmpl, hasHead, _ := unstructured.NestedMap(spec, "headGroupSpec", "template")
+	if hasHead && mapTemplateHasRDMA(headTmpl, topLabels, topAnns) {
+		total++
+	}
+	workers, found, _ := unstructured.NestedSlice(spec, "workerGroupSpecs")
+	if !found {
+		return total
+	}
+	for _, item := range workers {
+		wg, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		tmpl, _, _ := unstructured.NestedMap(wg, "template")
+		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
+			continue
+		}
+		rep, hasRep := nestedInt64(wg, "replicas")
+		total += defaultOneIfOmitted(rep, hasRep)
+	}
+	return total
+}
+
+func jobSetRDMAPods(root map[string]any, topLabels, topAnns map[string]string) int64 {
 	rjs, found, _ := unstructured.NestedSlice(root, "spec", "replicatedJobs")
 	if !found {
 		return 0
 	}
-	var maxGroup int64
+	var total int64
 	for _, item := range rjs {
 		rj, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
+		tmpl, _, _ := unstructured.NestedMap(rj, "template", "spec", "template")
+		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
+			continue
+		}
 		replicas, hasRep := nestedInt64(rj, "replicas")
-		if !hasRep || replicas <= 0 {
-			replicas = 1
-		}
 		par, hasPar := nestedInt64(rj, "template", "spec", "parallelism")
-		if !hasPar || par <= 0 {
-			par = 1
-		}
-		if replicas*par > maxGroup {
-			maxGroup = replicas * par
-		}
+		total += defaultOneIfOmitted(replicas, hasRep) * defaultOneIfOmitted(par, hasPar)
 	}
-	return maxGroup
+	return total
 }
 
-func replicaSpecTotalPods(root map[string]any, path ...string) int64 {
+func replicaSpecRDMAPods(root map[string]any, topLabels, topAnns map[string]string, path ...string) int64 {
 	specs, found, _ := unstructured.NestedMap(root, path...)
 	if !found {
 		return 0
@@ -465,11 +750,12 @@ func replicaSpecTotalPods(root map[string]any, path ...string) int64 {
 		if !ok {
 			continue
 		}
-		rep, hasRep := nestedInt64(rs, "replicas")
-		if !hasRep || rep <= 0 {
-			rep = 1
+		tmpl, _, _ := unstructured.NestedMap(rs, "template")
+		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
+			continue
 		}
-		total += rep
+		rep, hasRep := nestedInt64(rs, "replicas")
+		total += defaultOneIfOmitted(rep, hasRep)
 	}
 	return total
 }

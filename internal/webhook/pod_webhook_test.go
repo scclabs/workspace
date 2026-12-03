@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -184,8 +185,28 @@ func TestPodMutator(t *testing.T) {
 		t.Fatal("expected unknown instanceType to be denied")
 	}
 
-	// Explicit rdma=true on a sub-slice InstanceType (without spec.rdma) is denied.
+	// Explicit rdma=true on a standalone Pod (no parent distributed workload owner) is denied.
+	standaloneRDMA := pod.DeepCopy()
+	standaloneRDMA.Labels[naming.LabelNetworkRDMA] = "true"
+	rawStandaloneRDMA, _ := json.Marshal(standaloneRDMA)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawStandaloneRDMA},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected standalone Pod with rdma=true to be denied")
+	}
+
+	// Explicit rdma=true on a sub-slice InstanceType (without spec.rdma) is denied even when owned by Job.
+	isJobCtrl := true
 	podSubRDMA := pod.DeepCopy()
+	podSubRDMA.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "batch/v1",
+		Kind:       "Job",
+		Name:       "dist-job",
+		Controller: &isJobCtrl,
+	}}
 	podSubRDMA.Labels[naming.LabelInstanceType] = "gpu-h800-4x"
 	podSubRDMA.Labels[naming.LabelNetworkRDMA] = "true"
 	rawSub, _ := json.Marshal(podSubRDMA)
@@ -379,18 +400,59 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 		t.Fatal("expected pod without instance-type to be denied")
 	}
 
-	// Helper pod is exempt from instance-type requirement.
+	// Helper pod from trusted devbox controller is exempt from instance-type requirement,
+	// whereas an untrusted tenant spoofing workload-role=helper on a standalone pod is denied.
 	podHelper := podNoIT.DeepCopy()
 	podHelper.Labels = map[string]string{labelWorkloadRole: workloadRoleHelper}
 	rawHelper, _ := json.Marshal(podHelper)
+	if respSpoof := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:workspace-accounts:tenant-a"},
+			Object:    runtime.RawExtension{Raw: rawHelper},
+		},
+	}); respSpoof.Allowed {
+		t.Fatal("expected untrusted standalone helper spoof to be denied")
+	}
+	// Untrusted tenant attaching fake Job ownerReference + helper label is also denied.
+	isJobCtrl := true
+	podFakeOwnerHelper := podHelper.DeepCopy()
+	podFakeOwnerHelper.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "batch/v1",
+		Kind:       "Job",
+		Name:       "fake-job",
+		Controller: &isJobCtrl,
+	}}
+	rawFakeOwnerHelper, _ := json.Marshal(podFakeOwnerHelper)
+	if respFake := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:workspace-accounts:tenant-a"},
+			Object:    runtime.RawExtension{Raw: rawFakeOwnerHelper},
+		},
+	}); respFake.Allowed {
+		t.Fatal("expected untrusted fake-Job-owned helper spoof to be denied")
+	}
+	// Genuine kube-system:job-controller creating a Job-owned helper pod is allowed.
+	if respJobHelper := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: saJobController},
+			Object:    runtime.RawExtension{Raw: rawFakeOwnerHelper},
+		},
+	}); !respJobHelper.Allowed || len(respJobHelper.Patches) != 0 {
+		t.Fatalf("expected job-controller helper pod allowed with no patches, got allowed=%v patches=%v",
+			respJobHelper.Allowed, respJobHelper.Patches)
+	}
 	respHelper := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:devbox-system:controller"},
 			Object:    runtime.RawExtension{Raw: rawHelper},
 		},
 	})
 	if !respHelper.Allowed || len(respHelper.Patches) != 0 {
-		t.Fatalf("expected helper pod allowed with no patches, got allowed=%v patches=%v", respHelper.Allowed, respHelper.Patches)
+		t.Fatalf("expected trusted helper pod allowed with no patches, got allowed=%v patches=%v", respHelper.Allowed, respHelper.Patches)
 	}
 
 	// Authoritative overwrite replaces misaligned CPU/Memory and strips stray GPU on CPU flavor.
@@ -501,5 +563,219 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 	if !respRSPod.Allowed || len(respRSPod.Patches) != 0 {
 		t.Fatalf("expected ReplicaSet platform pod allowed with no patches, got allowed=%v patches=%+v",
 			respRSPod.Allowed, respRSPod.Patches)
+	}
+}
+
+func TestPodMutatorOptionalInstanceType(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ext-ai",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "ext-ai",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ext-ai"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyOptional,
+			},
+		},
+	}
+	itFullRDMA := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-5090-8x"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("125"),
+			Memory:   resource.MustParse("990Gi"),
+			GPU:      8,
+			GPUModel: "5090",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:      v1.RDMAModeHostNetwork,
+				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA).Build()
+	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+
+	// Native GPU pod without instance-type: allowed, gets runtimeClassName=nvidia, GPU toleration, default queue.
+	gpuPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "train-0", Namespace: "ext-ai"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "trainer",
+				Image: "pytorch:latest",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:       resource.MustParse("16"),
+						corev1.ResourceMemory:    resource.MustParse("120Gi"),
+						instancetype.ResourceGPU: resource.MustParse("2"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:       resource.MustParse("16"),
+						corev1.ResourceMemory:    resource.MustParse("120Gi"),
+						instancetype.ResourceGPU: resource.MustParse("2"),
+					},
+				},
+			}},
+		},
+	}
+	rawGPU, _ := json.Marshal(gpuPod)
+	respGPU := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawGPU},
+		},
+	})
+	if !respGPU.Allowed || len(respGPU.Patches) == 0 {
+		t.Fatalf("expected optional GPU pod allowed and patched, got allowed=%v patches=%+v result=%+v",
+			respGPU.Allowed, respGPU.Patches, respGPU.Result)
+	}
+	var gotRC, gotTol, gotQueue bool
+	for _, p := range respGPU.Patches {
+		switch p.Path {
+		case "/spec/runtimeClassName":
+			if p.Value == runtimeClassNVIDIA {
+				gotRC = true
+			}
+		case "/spec/tolerations":
+			gotTol = true
+		case "/metadata/labels":
+			gotQueue = true
+		}
+	}
+	if !gotRC || !gotTol || !gotQueue {
+		t.Fatalf("expected runtimeClassName, GPU toleration, and queue patches, got %+v", respGPU.Patches)
+	}
+
+	// GPU pod exceeding maxCPUPerGPU (1 GPU + 64C > 24C) is denied.
+	excessGPU := gpuPod.DeepCopy()
+	excessGPU.Spec.Containers[0].Resources.Requests[instancetype.ResourceGPU] = resource.MustParse("1")
+	excessGPU.Spec.Containers[0].Resources.Limits[instancetype.ResourceGPU] = resource.MustParse("1")
+	excessGPU.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("64")
+	excessGPU.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("64")
+	rawExcessGPU, _ := json.Marshal(excessGPU)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawExcessGPU},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected 1 GPU + 64C pod to be denied by optional-mode CPU-per-GPU guardrail")
+	}
+
+	// CPU-only pod exceeding maxCPUOnlyPodCPU (64C > 32C) is denied.
+	excessCPU := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "big-cpu", Namespace: "ext-ai"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "worker",
+				Image: "python:3.12",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("64"),
+						corev1.ResourceMemory: resource.MustParse("32Gi"),
+					},
+				},
+			}},
+		},
+	}
+	rawExcessCPU, _ := json.Marshal(excessCPU)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawExcessCPU},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected 64C CPU-only pod to be denied by optional-mode guardrail")
+	}
+
+	// Burstable limits > requests (requests=1C, limits=64C on 1 GPU) is denied by upper-bound check.
+	burstableGPU := gpuPod.DeepCopy()
+	burstableGPU.Spec.Containers[0].Resources.Requests[instancetype.ResourceGPU] = resource.MustParse("1")
+	burstableGPU.Spec.Containers[0].Resources.Limits[instancetype.ResourceGPU] = resource.MustParse("1")
+	burstableGPU.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("1")
+	burstableGPU.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("64")
+	rawBurstable, _ := json.Marshal(burstableGPU)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawBurstable},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected burstable limits=64C with requests=1C on 1 GPU to be denied")
+	}
+
+	// Sub-node GPU pod (2 GPUs) owned by Job with rdma=true without instance-type is denied.
+	isCtrl := true
+	subRDMA := gpuPod.DeepCopy()
+	subRDMA.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "batch/v1",
+		Kind:       "Job",
+		Name:       "dist-job",
+		Controller: &isCtrl,
+	}}
+	subRDMA.Labels = map[string]string{naming.LabelNetworkRDMA: "true"}
+	rawSubRDMA, _ := json.Marshal(subRDMA)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawSubRDMA},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected 2-GPU pod with rdma=true to be denied (not full-node)")
+	}
+
+	// Standalone 8-GPU pod with rdma=true (no parent owner) is denied.
+	standaloneFullRDMA := gpuPod.DeepCopy()
+	standaloneFullRDMA.Labels = map[string]string{naming.LabelNetworkRDMA: "true"}
+	standaloneFullRDMA.Spec.Containers[0].Resources.Requests[instancetype.ResourceGPU] = resource.MustParse("8")
+	standaloneFullRDMA.Spec.Containers[0].Resources.Limits[instancetype.ResourceGPU] = resource.MustParse("8")
+	rawStandaloneFullRDMA, _ := json.Marshal(standaloneFullRDMA)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawStandaloneFullRDMA},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected standalone 8-GPU pod with rdma=true to be denied")
+	}
+
+	// Job-owned full-node GPU pod (8 GPUs) with rdma=true without instance-type is allowed and gets hostNetwork + rdma/hca.
+	fullRDMA := standaloneFullRDMA.DeepCopy()
+	fullRDMA.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "batch/v1",
+		Kind:       "Job",
+		Name:       "dist-job",
+		Controller: &isCtrl,
+	}}
+	fullRDMA.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("120")
+	fullRDMA.Spec.Containers[0].Resources.Limits[corev1.ResourceCPU] = resource.MustParse("120")
+	fullRDMA.Spec.Containers[0].Resources.Requests[corev1.ResourceMemory] = resource.MustParse("900Gi")
+	fullRDMA.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("900Gi")
+	rawFullRDMA, _ := json.Marshal(fullRDMA)
+	respFullRDMA := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawFullRDMA},
+		},
+	})
+	if !respFullRDMA.Allowed {
+		t.Fatalf("expected full-node 8-GPU pod with rdma=true allowed, got %+v", respFullRDMA.Result)
+	}
+	var gotHostNet, gotRDMARes bool
+	for _, p := range respFullRDMA.Patches {
+		if p.Path == "/spec/hostNetwork" && p.Value == true {
+			gotHostNet = true
+		}
+		if p.Path == "/spec/containers/0/resources/limits/rdma~1hca" {
+			gotRDMARes = true
+		}
+	}
+	if !gotHostNet || !gotRDMARes {
+		t.Fatalf("expected hostNetwork and rdma/hca patches, got %+v", respFullRDMA.Patches)
 	}
 }

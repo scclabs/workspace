@@ -34,12 +34,6 @@ webhooks:
     matchExpressions:
     - key: workspace.scclabs.dev/name
       operator: Exists
-  objectSelector:
-    matchExpressions:
-    - key: devbox.scclabs.dev/workload-role
-      operator: NotIn
-      values:
-      - helper
   reinvocationPolicy: IfNeeded
   rules:
   - apiGroups:
@@ -72,6 +66,31 @@ webhooks:
     resources:
     - mpijobs
     - pytorchjobs
+    - tfjobs
+    - paddlejobs
+    - xgboostjobs
+    - jaxjobs
+    scope: Namespaced
+  - apiGroups:
+    - ray.io
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - rayjobs
+    - rayclusters
+    scope: Namespaced
+  - apiGroups:
+    - leaderworkerset.x-k8s.io
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - leaderworkersets
     scope: Namespaced
   - apiGroups:
     - trainer.kubeflow.org
@@ -112,12 +131,6 @@ webhooks:
     matchExpressions:
     - key: workspace.scclabs.dev/name
       operator: Exists
-  objectSelector:
-    matchExpressions:
-    - key: devbox.scclabs.dev/workload-role
-      operator: NotIn
-      values:
-      - helper
   reinvocationPolicy: IfNeeded
   rules:
   - apiGroups:

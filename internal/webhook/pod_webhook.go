@@ -35,13 +35,18 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const (
 	labelKueueQueueName = "kueue.x-k8s.io/queue-name"
 	labelWorkloadRole   = "devbox.scclabs.dev/workload-role"
 	workloadRoleHelper  = "helper"
+	kindJob             = "Job"
+	kindJobSet          = "JobSet"
 	kindTrainJob        = "TrainJob"
+	kindLeaderWorkerSet = "LeaderWorkerSet"
+	saJobController     = "system:serviceaccount:kube-system:job-controller"
 	valueTrue           = "true"
 	// runtimeClassNVIDIA is the RuntimeClass that exposes NVIDIA GPUs to a container.
 	runtimeClassNVIDIA = "nvidia"
@@ -55,6 +60,11 @@ const (
 type PodMutator struct {
 	Client  client.Reader
 	Decoder admission.Decoder
+	// Config optionally provides platform-wide Optional-mode resource guardrails.
+	Config *platform.Loader
+	// TrustedSAPrefixes optionally overrides controller ServiceAccount prefixes
+	// permitted to submit standalone helper pods directly.
+	TrustedSAPrefixes []string
 }
 
 // Handle processes Pod admission mutation requests.
@@ -63,7 +73,15 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	if err := m.Decoder.Decode(req, pod); err != nil {
 		return admission.Errored(http.StatusBadRequest, err)
 	}
+	hasParent := hasParentWorkloadOwner(pod.OwnerReferences)
 	if pod.Labels[labelWorkloadRole] == workloadRoleHelper {
+		if !isJobOwnedHelperPod(pod.OwnerReferences, req.UserInfo.Username) &&
+			!isTrustedCallerWithPrefixes(req.UserInfo.Username, m.TrustedSAPrefixes) {
+			return admission.Denied(fmt.Sprintf(
+				"label %s=%s is reserved for platform controllers",
+				labelWorkloadRole, workloadRoleHelper,
+			))
+		}
 		return admission.Allowed("helper pod is exempt from workspace mutation")
 	}
 
@@ -82,12 +100,23 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	// workload controller (Job, MPIJob, ReplicaSet, etc.). Parent workloads are
 	// queued at the root workload object so non-default queues (e.g. spot) are
 	// preserved and platform Deployments are not forced into Kueue pod-integration.
-	if !hasParentWorkloadOwner(mutated.OwnerReferences) && mutated.Labels[labelKueueQueueName] == "" {
+	if !hasParent && mutated.Labels[labelKueueQueueName] == "" {
 		if mutated.Labels == nil {
 			mutated.Labels = map[string]string{}
 		}
 		mutated.Labels[labelKueueQueueName] = workspaceDefaultQueue(ws)
 		changed = true
+	}
+
+	rdmaRequested, err := parseRDMARequest(mutated.Labels, mutated.Annotations)
+	if err != nil {
+		return admission.Denied(err.Error())
+	}
+	if rdmaRequested && !hasParent {
+		return admission.Denied(fmt.Sprintf(
+			"%s=true is only permitted on multi-node distributed workloads, not standalone Pods",
+			naming.LabelNetworkRDMA,
+		))
 	}
 
 	itName := instanceTypeFromMeta(mutated.Labels, mutated.Annotations)
@@ -101,25 +130,12 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		changed = true
 	}
 	if itName == "" {
-		if isPlatformServingControllerPod(mutated.OwnerReferences) {
-			if !changed {
-				return admission.Allowed("platform controller pod requires no instanceType mutation")
-			}
-			return marshalPatch(req, mutated)
-		}
-		return admission.Denied(fmt.Sprintf(
-			"pod must specify %s in labels or annotations",
-			naming.LabelInstanceType,
-		))
+		return m.handlePodWithoutInstanceType(ctx, req, ws, mutated, rdmaRequested, changed)
 	}
 
 	it := &v1.InstanceType{}
 	if err := m.Client.Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
 		return admission.Denied(fmt.Sprintf("instance type %q not found: %v", itName, err))
-	}
-	rdmaRequested, err := parseRDMARequest(mutated.Labels, mutated.Annotations)
-	if err != nil {
-		return admission.Denied(err.Error())
 	}
 	if rdmaRequested && it.Spec.RDMA == nil {
 		return admission.Denied(fmt.Sprintf(
@@ -132,12 +148,68 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	return marshalPatch(req, mutated)
 }
 
+func (m *PodMutator) handlePodWithoutInstanceType(
+	ctx context.Context,
+	req admission.Request,
+	ws *v1.Workspace,
+	mutated *corev1.Pod,
+	rdmaRequested bool,
+	changed bool,
+) admission.Response {
+	if isPlatformServingControllerPod(mutated.OwnerReferences) && !rdmaRequested {
+		if ws != nil && (ws.Spec.Quota.MaxCPU != nil || ws.Spec.Quota.MaxMemory != nil) {
+			cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
+			if cfgErr != nil {
+				return admission.Errored(http.StatusInternalServerError, cfgErr)
+			}
+			if defaultOptionalContainerResources(&mutated.Spec, cfg.InstanceTypes.OptionalGuardrails) {
+				changed = true
+			}
+		}
+		if !changed {
+			return admission.Allowed("platform controller pod requires no instanceType mutation")
+		}
+		return marshalPatch(req, mutated)
+	}
+	if !isOptionalInstanceType(ws) {
+		return admission.Denied(fmt.Sprintf(
+			"pod must specify %s in labels or annotations",
+			naming.LabelInstanceType,
+		))
+	}
+	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
+	if cfgErr != nil {
+		return admission.Errored(http.StatusInternalServerError, cfgErr)
+	}
+	optChanged, optErr := applyOptionalNativePodSpec(ctx, m.Client, &mutated.Spec, &mutated.Annotations, rdmaRequested, true, cfg)
+	if optErr != nil {
+		return admission.Denied(optErr.Error())
+	}
+	if !changed && !optChanged {
+		return admission.Allowed("optional instanceType pod requires no mutation")
+	}
+	return marshalPatch(req, mutated)
+}
+
 func marshalPatch(req admission.Request, obj any) admission.Response {
 	raw, err := json.Marshal(obj)
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
 	return admission.PatchResponseFromRaw(req.Object.Raw, raw)
+}
+
+func isJobOwnedHelperPod(refs []metav1.OwnerReference, username string) bool {
+	if username != saJobController {
+		return false
+	}
+	for i := range refs {
+		ref := &refs[i]
+		if ref.Controller != nil && *ref.Controller && ref.Kind == kindJob {
+			return true
+		}
+	}
+	return false
 }
 
 // hasParentWorkloadOwner reports whether ownerRefs includes a controller that
@@ -149,9 +221,9 @@ func hasParentWorkloadOwner(refs []metav1.OwnerReference) bool {
 			continue
 		}
 		switch ref.Kind {
-		case "Job", "JobSet", kindTrainJob, "MPIJob", "PyTorchJob", "TFJob",
-			"PaddleJob", "XGBoostJob", "JAXJob", "ReplicaSet", "StatefulSet",
-			"DaemonSet", "LeaderWorkerSet":
+		case kindJob, kindJobSet, kindTrainJob, "MPIJob", "PyTorchJob", "TFJob",
+			"PaddleJob", "XGBoostJob", "JAXJob", "RayJob", "RayCluster",
+			"ReplicaSet", "StatefulSet", "DaemonSet", kindLeaderWorkerSet:
 			return true
 		}
 	}
@@ -168,7 +240,7 @@ func isPlatformServingControllerPod(refs []metav1.OwnerReference) bool {
 			continue
 		}
 		switch ref.Kind {
-		case "ReplicaSet", "StatefulSet", "DaemonSet", "LeaderWorkerSet":
+		case "ReplicaSet", "StatefulSet", "DaemonSet", kindLeaderWorkerSet:
 			return true
 		}
 	}
@@ -274,15 +346,26 @@ func applyRDMAToPodSpec(
 	annotations *map[string]string,
 	rdma *v1.InstanceTypeRDMASpec,
 	applyHostNetwork bool,
-) {
-	if len(spec.Containers) > 0 {
-		overwriteResources(&spec.Containers[0].Resources, rdma.Resources)
+) bool {
+	changed := false
+	if len(spec.Containers) > 0 && len(rdma.Resources) > 0 {
+		res := &spec.Containers[0].Resources
+		for name, qty := range rdma.Resources {
+			if cur, ok := res.Requests[name]; !ok || cur.Cmp(qty) != 0 {
+				changed = true
+			}
+			if cur, ok := res.Limits[name]; !ok || cur.Cmp(qty) != 0 {
+				changed = true
+			}
+		}
+		overwriteResources(res, rdma.Resources)
 	}
 	if spec.NodeSelector == nil {
 		spec.NodeSelector = map[string]string{}
 	}
-	if _, exists := spec.NodeSelector[naming.LabelNetworkRDMA]; !exists {
+	if spec.NodeSelector[naming.LabelNetworkRDMA] != valueTrue {
 		spec.NodeSelector[naming.LabelNetworkRDMA] = valueTrue
+		changed = true
 	}
 
 	mode := rdma.Mode
@@ -292,9 +375,13 @@ func applyRDMAToPodSpec(
 	switch mode {
 	case v1.RDMAModeHostNetwork:
 		if applyHostNetwork {
-			spec.HostNetwork = true
+			if !spec.HostNetwork {
+				spec.HostNetwork = true
+				changed = true
+			}
 			if spec.DNSPolicy == "" || spec.DNSPolicy == corev1.DNSClusterFirst {
 				spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
+				changed = true
 			}
 		}
 	case v1.RDMAModeMultus:
@@ -305,12 +392,14 @@ func applyRDMAToPodSpec(
 			for k, v := range rdma.Annotations {
 				if _, exists := (*annotations)[k]; !exists {
 					(*annotations)[k] = v
+					changed = true
 				}
 			}
 		}
 	case v1.RDMAModeIB:
 		// IB only needs RDMA extended resources and nodeSelector.
 	}
+	return changed
 }
 
 // isSidecar reports whether an init container is a native sidecar.

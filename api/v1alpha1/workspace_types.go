@@ -37,13 +37,23 @@ type StorageClassQuota struct {
 	Volumes *int32 `json:"volumes,omitempty"`
 }
 
-// WorkspaceQuota caps non-Kueue namespace limits (storage, PVC count, pod count).
-// Compute resources (CPU, memory, GPU) are governed exclusively by Kueue ClusterQueues.
+// WorkspaceQuota caps namespace ResourceQuota limits (pods, storage, PVC count,
+// and optional native CPU/memory caps for Optional-InstanceType or non-Kueue tenants).
+// +kubebuilder:validation:XValidation:rule="!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity('0'))",message="quota.maxCPU must be greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity('0'))",message="quota.maxMemory must be greater than zero"
 type WorkspaceQuota struct {
 	// maxPods caps simultaneously running pods in the workspace namespace (0 means unlimited).
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxPods int32 `json:"maxPods,omitempty"`
+	// maxCPU optionally caps total CPU requests across the workspace namespace.
+	// Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
+	// +optional
+	MaxCPU *resource.Quantity `json:"maxCPU,omitempty"`
+	// maxMemory optionally caps total memory requests across the workspace namespace.
+	// Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
+	// +optional
+	MaxMemory *resource.Quantity `json:"maxMemory,omitempty"`
 	// maxStorage caps persistent and shared storage combined (nil means unlimited).
 	// +optional
 	MaxStorage *resource.Quantity `json:"maxStorage,omitempty"`
@@ -53,6 +63,20 @@ type WorkspaceQuota struct {
 	// +listMapKey=storageClassName
 	StorageClasses []StorageClassQuota `json:"storageClasses,omitempty"`
 }
+
+// InstanceTypePolicy controls whether workloads in a Workspace namespace must
+// resolve a catalog InstanceType or may declare native Kubernetes container resources.
+// +kubebuilder:validation:Enum=Strict;Optional
+type InstanceTypePolicy string
+
+const (
+	// InstanceTypePolicyStrict requires every workload Pod to specify an InstanceType
+	// (explicitly or via defaultInstanceType) and overwrites container compute resources.
+	InstanceTypePolicyStrict InstanceTypePolicy = "Strict"
+	// InstanceTypePolicyOptional allows native container resources when no InstanceType
+	// is specified, while enforcing per-Pod resource guardrails and GPU runtime defaults.
+	InstanceTypePolicyOptional InstanceTypePolicy = "Optional"
+)
 
 // WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
 // accelerator family inside the shared compute cohort.
@@ -124,11 +148,16 @@ type WorkspaceComputeSpec struct {
 	DefaultQueue string `json:"defaultQueue,omitempty"`
 	// defaultInstanceType optionally names a fallback InstanceType injected when a
 	// workload omits workspace.scclabs.dev/instance-type. Empty (default) requires
-	// every workload to declare an InstanceType explicitly.
+	// every workload to declare an InstanceType explicitly when instanceTypePolicy is Strict.
 	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	DefaultInstanceType string `json:"defaultInstanceType,omitempty"`
+	// instanceTypePolicy controls whether workloads in this workspace must resolve an
+	// InstanceType ("Strict", default) or may declare native Kubernetes resources ("Optional").
+	// +kubebuilder:default=Strict
+	// +optional
+	InstanceTypePolicy InstanceTypePolicy `json:"instanceTypePolicy,omitempty"`
 	// guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
 	// and lending limits in the shared compute cohort. Entries are keyed by
 	// (gpuModel, rdma); keep them unique.

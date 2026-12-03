@@ -225,6 +225,13 @@ instanceTypes:
     resources: {}                 # 空时从节点 Allocatable 探测 rdma/*，兜底 rdma/hca: 1
     # annotations:                # mode 为 Multus 时必填
     #   k8s.v1.cni.cncf.io/networks: kube-system/roce-net
+  optionalGuardrails:             # instanceTypePolicy=Optional 且未指定 InstanceType 时的护栏
+    maxCPUPerGPU: "24"
+    maxMemoryPerGPU: 192Gi
+    maxCPUOnlyPodCPU: "32"
+    maxCPUOnlyPodMemory: 128Gi
+    defaultCPU: 500m
+    defaultMemory: 1Gi
 network:
   dnsNamespace: kube-system
   sandboxNamespace: agent-sandbox-system
@@ -405,7 +412,8 @@ spec:
 
   compute:
     defaultQueue: ondemand        # 默认注入队列：ondemand（默认）| spot | <subQueue>
-    # defaultInstanceType: ""     # 可选兜底规格；空表示必须显式指定 workspace.scclabs.dev/instance-type
+    # defaultInstanceType: ""     # 可选兜底规格；Strict 模式下为空表示必须显式指定 workspace.scclabs.dev/instance-type
+    instanceTypePolicy: Strict    # Strict（默认，内部平台强制规格）| Optional（外部客户原生 resources + 护栏）
     guarantees:
       - gpuModel: 5090
         rdma: true
@@ -426,6 +434,8 @@ spec:
 
   quota:                          # 任一项或 suspend=true 时才创建 ResourceQuota
     maxPods: 128
+    # maxCPU: "64"                # 可选，Optional 模式下建议设置，限制 Namespace 总 CPU requests
+    # maxMemory: 512Gi            # 可选，Optional 模式下建议设置，限制 Namespace 总内存 requests
     maxStorage: 4Ti
     storageClasses:
       - storageClassName: shared-vast-cs

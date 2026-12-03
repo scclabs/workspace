@@ -38,7 +38,12 @@ spec:
   - name: not-build-namespace
     expression: "!object.metadata.namespace.endsWith('-build')"
   - name: not-helper-pod
-    expression: "!(has(object.metadata.labels) && object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')"
+    expression: >-
+      !(request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
+        has(object.metadata.labels) &&
+        object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper' &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job'))
   - name: not-kubelet
     expression: "!request.userInfo.username.startsWith('system:node:')"
   - name: not-trusted-controller
@@ -52,13 +57,17 @@ spec:
       has(object.metadata.ownerReferences) &&
       object.metadata.ownerReferences.exists(o,
         has(o.controller) && o.controller &&
-        o.kind in ['Job', 'JobSet', 'TrainJob', 'MPIJob', 'PyTorchJob', 'TFJob', 'PaddleJob', 'XGBoostJob', 'JAXJob', 'ReplicaSet', 'StatefulSet', 'DaemonSet', 'LeaderWorkerSet'])
+        o.kind in ['Job', 'JobSet', 'TrainJob', 'MPIJob', 'PyTorchJob', 'TFJob', 'PaddleJob', 'XGBoostJob', 'JAXJob', 'RayJob', 'RayCluster', 'ReplicaSet', 'StatefulSet', 'DaemonSet', 'LeaderWorkerSet'])
   - name: isPlatformServingPod
     expression: >-
       has(object.metadata.ownerReferences) &&
       object.metadata.ownerReferences.exists(o,
         has(o.controller) && o.controller &&
         o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet', 'LeaderWorkerSet'])
+  - name: instanceTypeOptional
+    expression: >-
+      has(namespaceObject.metadata.labels) &&
+      namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Strict') == 'Optional'
   - name: hasQueue
     expression: "has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''"
   - name: hadQueue
@@ -80,7 +89,7 @@ spec:
   - expression: "variables.hasParentWorkloadOwner || variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
     message: "Standalone Pod in a Workspace namespace must specify kueue.x-k8s.io/queue-name"
     reason: Invalid
-  - expression: "variables.isPlatformServingPod || variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
+  - expression: "variables.isPlatformServingPod || variables.instanceTypeOptional || variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
     message: "Pod in a Workspace namespace must specify workspace.scclabs.dev/instance-type"
     reason: Invalid
   - expression: >-

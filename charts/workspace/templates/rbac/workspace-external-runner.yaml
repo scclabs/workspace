@@ -85,6 +85,35 @@ rules:
   resources:
   - mpijobs
   - pytorchjobs
+  - tfjobs
+  - paddlejobs
+  - xgboostjobs
+  - jaxjobs
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ray.io
+  resources:
+  - rayjobs
+  - rayclusters
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - leaderworkerset.x-k8s.io
+  resources:
+  - leaderworkersets
   verbs:
   - get
   - list

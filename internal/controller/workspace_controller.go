@@ -294,6 +294,13 @@ func trashRetentionValue(ws *v1.Workspace, cfg *platform.Config) string {
 	return cfg.Storage.DefaultTrashRetention
 }
 
+func effectiveInstanceTypePolicy(ws *v1.Workspace) v1.InstanceTypePolicy {
+	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.InstanceTypePolicy == v1.InstanceTypePolicyOptional {
+		return v1.InstanceTypePolicyOptional
+	}
+	return v1.InstanceTypePolicyStrict
+}
+
 func (r *WorkspaceReconciler) ensureNamespace(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) error {
@@ -306,6 +313,7 @@ func (r *WorkspaceReconciler) ensureNamespace(
 		return err
 	}
 	labels := workspaceLabels(ws)
+	labels[naming.LabelInstanceTypePolicy] = string(effectiveInstanceTypePolicy(ws))
 	if cfg.PodSecurity.Enforce != "" {
 		labels["pod-security.kubernetes.io/enforce"] = cfg.PodSecurity.Enforce
 	}
@@ -335,6 +343,14 @@ func resourceQuota(ws *v1.Workspace, ns string, storageClasses []string) *corev1
 		hard[corev1.ResourcePods] = *resource.NewQuantity(0, resource.DecimalSI)
 	} else if ws.Spec.Quota.MaxPods > 0 {
 		hard[corev1.ResourcePods] = *resource.NewQuantity(int64(ws.Spec.Quota.MaxPods), resource.DecimalSI)
+	}
+	if ws.Spec.Quota.MaxCPU != nil && ws.Spec.Quota.MaxCPU.Sign() > 0 {
+		hard[corev1.ResourceRequestsCPU] = ws.Spec.Quota.MaxCPU.DeepCopy()
+		hard[corev1.ResourceLimitsCPU] = ws.Spec.Quota.MaxCPU.DeepCopy()
+	}
+	if ws.Spec.Quota.MaxMemory != nil && ws.Spec.Quota.MaxMemory.Sign() > 0 {
+		hard[corev1.ResourceRequestsMemory] = ws.Spec.Quota.MaxMemory.DeepCopy()
+		hard[corev1.ResourceLimitsMemory] = ws.Spec.Quota.MaxMemory.DeepCopy()
 	}
 	if ws.Spec.Quota.MaxStorage != nil && ws.Spec.Quota.MaxStorage.Sign() > 0 {
 		hard[corev1.ResourceRequestsStorage] = ws.Spec.Quota.MaxStorage.DeepCopy()

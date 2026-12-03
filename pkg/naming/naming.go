@@ -14,6 +14,9 @@ const (
 	LabelWorkspace = "workspace.scclabs.dev/name"
 	// LabelInstanceType selects or records an InstanceType on a Pod.
 	LabelInstanceType = "workspace.scclabs.dev/instance-type"
+	// LabelInstanceTypePolicy records the Workspace's instanceTypePolicy ("Strict" | "Optional")
+	// on its managed Namespace so admission policies can enforce it without extra lookups.
+	LabelInstanceTypePolicy = "workspace.scclabs.dev/instance-type-policy"
 	// LabelPool pins a physical Node or workload to a ResourcePool.
 	LabelPool = "workspace.scclabs.dev/pool"
 	// LabelAutoPool marks a physical Node grouped into an auto-managed homogeneous elastic ResourcePool.
