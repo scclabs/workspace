@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -26,7 +28,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/capacity"
@@ -229,12 +235,35 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 		t.Fatalf("memory limits quota = %s, want 256Gi", memLim.String())
 	}
 
-	if got := effectiveInstanceTypePolicy(ws); got != v1.InstanceTypePolicyStrict {
+	if got := effectiveInstanceTypePolicy(ws, nil); got != v1.InstanceTypePolicyStrict {
 		t.Fatalf("default instanceTypePolicy = %q, want Strict", got)
 	}
+	optCfg := &platform.Config{}
+	optCfg.InstanceTypes.DefaultPolicy = "Optional"
+	if got := effectiveInstanceTypePolicy(ws, optCfg); got != v1.InstanceTypePolicyOptional {
+		t.Fatalf("platform-defaulted instanceTypePolicy = %q, want Optional", got)
+	}
+	ws.Spec.Compute = &v1.WorkspaceComputeSpec{InstanceTypePolicy: v1.InstanceTypePolicyStrict}
+	if got := effectiveInstanceTypePolicy(ws, optCfg); got != v1.InstanceTypePolicyStrict {
+		t.Fatalf("explicit Strict must override platform Optional, got %q", got)
+	}
 	ws.Spec.Compute = &v1.WorkspaceComputeSpec{InstanceTypePolicy: v1.InstanceTypePolicyOptional}
-	if got := effectiveInstanceTypePolicy(ws); got != v1.InstanceTypePolicyOptional {
+	if got := effectiveInstanceTypePolicy(ws, nil); got != v1.InstanceTypePolicyOptional {
 		t.Fatalf("configured instanceTypePolicy = %q, want Optional", got)
+	}
+
+	// Native maxGPUs quota: 0 forbids GPU, positive caps requests.nvidia.com/gpu.
+	zeroGPU := int32(0)
+	ws.Spec.Quota.MaxGPUs = &zeroGPU
+	rqZeroGPU := resourceQuota(ws, "team-b", nil)
+	if q, ok := rqZeroGPU.Spec.Hard["requests.nvidia.com/gpu"]; !ok || q.Value() != 0 {
+		t.Fatalf("maxGPUs=0 quota = %v (present=%v), want 0", q, ok)
+	}
+	eightGPU := int32(8)
+	ws.Spec.Quota.MaxGPUs = &eightGPU
+	rqEightGPU := resourceQuota(ws, "team-b", nil)
+	if q, ok := rqEightGPU.Spec.Hard["requests.nvidia.com/gpu"]; !ok || q.Value() != 8 {
+		t.Fatalf("maxGPUs=8 quota = %v (present=%v), want 8", q, ok)
 	}
 }
 
@@ -323,5 +352,114 @@ func TestEffectiveDefaultQueue(t *testing.T) {
 				t.Fatalf("effectiveDefaultQueue() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDefaultEgressDenyCIDRsAndEmptySandboxNamespace(t *testing.T) {
+	cfg, err := platform.Parse([]byte(`
+network:
+  sandboxNamespace: ""
+`))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "oss-team"},
+		Spec: v1.WorkspaceSpec{
+			Network: v1.WorkspaceNetworkSpec{
+				EgressMode: v1.EgressModeAllowAll,
+			},
+		},
+	}
+
+	np := networkPolicy(ws, cfg, "oss-team")
+	if strings.Contains(fmt.Sprint(np.Spec.Ingress), "agent-sandbox-system") {
+		t.Fatalf("empty sandboxNamespace must not appear in Ingress rules: %+v", np.Spec.Ingress)
+	}
+	if !strings.Contains(fmt.Sprint(np.Spec.Egress), "169.254.169.254/32") {
+		t.Fatalf("expected default IMDS deny CIDR 169.254.169.254/32 in AllowAll NetworkPolicy egress: %+v", np.Spec.Egress)
+	}
+	if !strings.Contains(fmt.Sprint(np.Spec.Egress), "DoesNotExist") {
+		t.Fatalf("expected non-workspace NamespaceSelector in AllowAll isolated NetworkPolicy egress: %+v", np.Spec.Egress)
+	}
+
+	cnp := ciliumNetworkPolicy(ws, cfg, "oss-team")
+	deny, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egressDeny")
+	if !strings.Contains(fmt.Sprint(deny), "169.254.169.254/32") {
+		t.Fatalf("expected default IMDS deny CIDR in CiliumNetworkPolicy egressDeny: %v", deny)
+	}
+
+	// Allowlist mode subtracts denied CIDRs from matching supernets and drops exact denied CIDRs.
+	wsAllowlist := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "oss-allow"},
+		Spec: v1.WorkspaceSpec{
+			Network: v1.WorkspaceNetworkSpec{
+				EgressMode:       v1.EgressModeAllowlist,
+				EgressAllowCIDRs: []string{"169.254.169.254/32", "169.254.0.0/16", "10.20.0.0/16"},
+			},
+		},
+	}
+	npAllow := networkPolicy(wsAllowlist, cfg, "oss-allow")
+	var foundAllow10, foundSupernetWithExcept bool
+	for _, peer := range npAllow.Spec.Egress[0].To {
+		if peer.IPBlock == nil {
+			continue
+		}
+		if peer.IPBlock.CIDR == "169.254.169.254/32" {
+			t.Fatalf("denied CIDR 169.254.169.254/32 must be dropped from Allowlist: %+v", peer.IPBlock)
+		}
+		if peer.IPBlock.CIDR == "10.20.0.0/16" {
+			foundAllow10 = true
+		}
+		if peer.IPBlock.CIDR == "169.254.0.0/16" && len(peer.IPBlock.Except) == 1 && peer.IPBlock.Except[0] == "169.254.169.254/32" {
+			foundSupernetWithExcept = true
+		}
+	}
+	if !foundAllow10 {
+		t.Fatalf("expected 10.20.0.0/16 allowed: %+v", npAllow.Spec.Egress)
+	}
+	if !foundSupernetWithExcept {
+		t.Fatalf("expected 169.254.0.0/16 with Except [169.254.169.254/32]: %+v", npAllow.Spec.Egress)
+	}
+}
+
+func TestBasicProfileReconcileQueuesSkipsNodeAndPoolList(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	c := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			switch list.(type) {
+			case *corev1.NodeList, *v1.ResourcePoolList:
+				return errors.New("Node/ResourcePool List must not be called when Kueue and ResourcePool are disabled")
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+
+	r := &WorkspaceReconciler{
+		Client:              c,
+		APIReader:           c,
+		Kueue:               false,
+		ResourcePoolEnabled: false,
+	}
+	cfg, _ := platform.Parse(nil)
+	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "basic-ws"}}
+	res, err := r.reconcileQueues(context.Background(), ws, cfg, "basic-ws")
+	if err != nil {
+		t.Fatalf("reconcileQueues in basic mode failed: %v", err)
+	}
+	if res.kueueApplied || res.kueueReason != "Disabled" || res.defaultLQ != "" || res.defaultCQ != "" {
+		t.Fatalf("unexpected basic queue result: %+v", res)
+	}
+
+	// Setting spec.resourcePools when ResourcePool controller is disabled returns poolAccessError.
+	wsWithPool := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "basic-ws-pool"},
+		Spec:       v1.WorkspaceSpec{ResourcePools: []string{"h800-ondemand"}},
+	}
+	if _, err := r.reconcileQueues(context.Background(), wsWithPool, cfg, "basic-ws-pool"); err == nil {
+		t.Fatal("expected error when spec.resourcePools is set while ResourcePoolEnabled=false")
 	}
 }

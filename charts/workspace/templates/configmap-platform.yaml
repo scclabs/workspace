@@ -1,4 +1,13 @@
-{{- if .Values.platform.config }}
+{{- $isBasic := eq (include "workspace.isBasicProfile" .) "true" }}
+{{- $userCfg := .Values.platform.config | default dict }}
+{{- $effectiveCfg := dict }}
+{{- if $isBasic }}
+{{-   $defaults := dict "instanceTypes" (dict "defaultPolicy" "Optional") "network" (dict "sandboxNamespace" "") }}
+{{-   $effectiveCfg = mergeOverwrite (deepCopy $defaults) (deepCopy $userCfg) }}
+{{- else if $userCfg }}
+{{-   $effectiveCfg = deepCopy $userCfg }}
+{{- end }}
+{{- if $effectiveCfg }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,5 +20,5 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 data:
   config.yaml: |
-{{- toYaml .Values.platform.config | nindent 4 }}
+{{- toYaml $effectiveCfg | nindent 4 }}
 {{- end }}

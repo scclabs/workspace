@@ -24,7 +24,9 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -38,8 +40,114 @@ const (
 	maxSafeQuantityBytes = int64(1) << 50 // 1 PiB
 )
 
-func isOptionalInstanceType(ws *v1.Workspace) bool {
-	return ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.InstanceTypePolicy == v1.InstanceTypePolicyOptional
+func isOptionalInstanceType(ws *v1.Workspace, ns *corev1.Namespace, cfg *platform.Config) bool {
+	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.InstanceTypePolicy != "" {
+		return ws.Spec.Compute.InstanceTypePolicy == v1.InstanceTypePolicyOptional
+	}
+	if ns != nil && ns.Labels[naming.LabelInstanceTypePolicy] != "" {
+		return ns.Labels[naming.LabelInstanceTypePolicy] == string(v1.InstanceTypePolicyOptional)
+	}
+	return cfg != nil && cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyOptional)
+}
+
+func isForbiddenNVIDIAEnvName(name string) bool {
+	return name == "NVIDIA_VISIBLE_DEVICES" || name == "NVIDIA_MOUNT_DEVICES"
+}
+
+func isForbiddenNVIDIAEnvPrefix(prefix string) bool {
+	return strings.HasPrefix(prefix, "NVIDIA_VISIBLE_DEVICES") ||
+		strings.HasPrefix(prefix, "NVIDIA_MOUNT_DEVICES")
+}
+
+// validateFinalRuntimeClass ensures runtimeClassName=nvidia is only used on Pods
+// requesting a positive nvidia.com/gpu quantity, blocking 0-GPU runtime smuggling.
+func validateFinalRuntimeClass(ps *corev1.PodSpec) error {
+	if ps == nil || ps.RuntimeClassName == nil || *ps.RuntimeClassName != runtimeClassNVIDIA {
+		return nil
+	}
+	_, nvidiaGPU, _, _, err := podUpperBoundResources(ps)
+	if err != nil {
+		return err
+	}
+	if nvidiaGPU <= 0 {
+		return fmt.Errorf(
+			"runtimeClassName %q requires a positive %s resource request in Workspace namespaces",
+			runtimeClassNVIDIA, instancetype.ResourceGPU,
+		)
+	}
+	return nil
+}
+
+// validateForbiddenEnvFrom inspects referenced ConfigMaps and Secrets in envFrom
+// (when readable in the workspace namespace) to reject NVIDIA_VISIBLE_DEVICES and
+// NVIDIA_MOUNT_DEVICES overrides injected indirectly via envFrom.
+func validateForbiddenEnvFrom(ctx context.Context, c client.Reader, namespace string, ps *corev1.PodSpec) error {
+	if c == nil || namespace == "" || ps == nil {
+		return nil
+	}
+	checkSources := func(scope string, sources []corev1.EnvFromSource) error {
+		for i := range sources {
+			src := &sources[i]
+			if isForbiddenNVIDIAEnvPrefix(src.Prefix) {
+				return fmt.Errorf("%s: envFrom prefix %q is forbidden in Workspace namespaces", scope, src.Prefix)
+			}
+			if src.ConfigMapRef != nil && src.ConfigMapRef.Name != "" {
+				cm := &corev1.ConfigMap{}
+				if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: src.ConfigMapRef.Name}, cm); err != nil {
+					if apierrors.IsNotFound(err) {
+						continue
+					}
+					return fmt.Errorf("%s: read envFrom ConfigMap %q: %w", scope, src.ConfigMapRef.Name, err)
+				}
+				for k := range cm.Data {
+					if isForbiddenNVIDIAEnvName(src.Prefix + k) {
+						return fmt.Errorf("%s: envFrom ConfigMap %q defines forbidden env %q", scope, src.ConfigMapRef.Name, src.Prefix+k)
+					}
+				}
+				for k := range cm.BinaryData {
+					if isForbiddenNVIDIAEnvName(src.Prefix + k) {
+						return fmt.Errorf("%s: envFrom ConfigMap %q defines forbidden env %q", scope, src.ConfigMapRef.Name, src.Prefix+k)
+					}
+				}
+			}
+			if src.SecretRef != nil && src.SecretRef.Name != "" {
+				sec := &corev1.Secret{}
+				if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: src.SecretRef.Name}, sec); err != nil {
+					if apierrors.IsNotFound(err) {
+						continue
+					}
+					return fmt.Errorf("%s: read envFrom Secret %q: %w", scope, src.SecretRef.Name, err)
+				}
+				for k := range sec.Data {
+					if isForbiddenNVIDIAEnvName(src.Prefix + k) {
+						return fmt.Errorf("%s: envFrom Secret %q defines forbidden env %q", scope, src.SecretRef.Name, src.Prefix+k)
+					}
+				}
+				for k := range sec.StringData {
+					if isForbiddenNVIDIAEnvName(src.Prefix + k) {
+						return fmt.Errorf("%s: envFrom Secret %q defines forbidden env %q", scope, src.SecretRef.Name, src.Prefix+k)
+					}
+				}
+			}
+		}
+		return nil
+	}
+	for i := range ps.Containers {
+		if err := checkSources(fmt.Sprintf("container %q", ps.Containers[i].Name), ps.Containers[i].EnvFrom); err != nil {
+			return err
+		}
+	}
+	for i := range ps.InitContainers {
+		if err := checkSources(fmt.Sprintf("initContainer %q", ps.InitContainers[i].Name), ps.InitContainers[i].EnvFrom); err != nil {
+			return err
+		}
+	}
+	for i := range ps.EphemeralContainers {
+		if err := checkSources(fmt.Sprintf("ephemeralContainer %q", ps.EphemeralContainers[i].Name), ps.EphemeralContainers[i].EnvFrom); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func loadPlatformConfig(ctx context.Context, loader *platform.Loader) (*platform.Config, error) {
@@ -51,7 +159,9 @@ func loadPlatformConfig(ctx context.Context, loader *platform.Loader) (*platform
 
 // BuildTrustedSAPrefixes constructs the deduplicated list of trusted controller
 // ServiceAccount prefixes from the operator's own namespace and optional CSV flags.
-func BuildTrustedSAPrefixes(operatorNamespace, csv string) []string {
+// When explicit is true and csv is empty, only operatorNamespace is included and
+// platform defaults (devbox-system, kubeport-system) are not appended.
+func BuildTrustedSAPrefixes(operatorNamespace, csv string, explicit bool) []string {
 	var out []string
 	add := func(p string) {
 		p = strings.TrimSpace(p)
@@ -62,7 +172,7 @@ func BuildTrustedSAPrefixes(operatorNamespace, csv string) []string {
 	if ns := strings.TrimSpace(operatorNamespace); ns != "" {
 		add("system:serviceaccount:" + ns + ":")
 	}
-	if strings.TrimSpace(csv) != "" {
+	if explicit || strings.TrimSpace(csv) != "" {
 		for p := range strings.SplitSeq(csv, ",") {
 			add(p)
 		}

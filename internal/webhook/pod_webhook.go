@@ -115,6 +115,9 @@ type PodMutator struct {
 	Decoder admission.Decoder
 	// Config optionally provides platform-wide Optional-mode resource guardrails.
 	Config *platform.Loader
+	// KueueEnabled controls whether default kueue.x-k8s.io/queue-name labels are
+	// injected onto Pods without Kueue-suspended parents.
+	KueueEnabled bool
 	// TrustedSAPrefixes optionally overrides controller ServiceAccount prefixes
 	// permitted to submit standalone helper pods or platform serving pods directly.
 	TrustedSAPrefixes []string
@@ -130,7 +133,7 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 
-	ws, skip, err := lookupWorkspaceForAdmission(ctx, m.Client, req.Namespace)
+	ws, nsObj, skip, err := lookupWorkspaceForAdmission(ctx, m.Client, req.Namespace)
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
@@ -150,10 +153,13 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		return admission.Allowed("helper pod is exempt from workspace mutation")
 	}
 
-	if denyMsg := validateIncomingPod(pod, req.UserInfo.Username, trusted); denyMsg != "" {
+	if denyMsg := validateIncomingPod(pod, req.UserInfo.Username, trusted, m.KueueEnabled); denyMsg != "" {
 		return admission.Denied(denyMsg)
 	}
 	if !trusted {
+		if err := validateForbiddenEnvFrom(ctx, m.Client, req.Namespace, &pod.Spec); err != nil {
+			return admission.Denied(err.Error())
+		}
 		if err := m.verifyPodControllerOwner(ctx, req.Namespace, req.UserInfo.Username, pod.OwnerReferences); err != nil {
 			return admission.Denied(err.Error())
 		}
@@ -162,7 +168,7 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	mutated := pod.DeepCopy()
 	changed := applyTenantPodBaseline(mutated, trusted)
 
-	if !hasKueueSuspendedParent(mutated.OwnerReferences) && !trusted && mutated.Labels[labelKueueQueueName] == "" {
+	if m.KueueEnabled && !hasKueueSuspendedParent(mutated.OwnerReferences) && !trusted && mutated.Labels[labelKueueQueueName] == "" {
 		if mutated.Labels == nil {
 			mutated.Labels = map[string]string{}
 		}
@@ -182,7 +188,7 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 
 	itName := resolvePodInstanceTypeName(mutated, ws, trusted, &changed)
 	if itName == "" {
-		return m.handlePodWithoutInstanceType(ctx, req, ws, mutated, rdmaRequested, trusted, changed)
+		return m.handlePodWithoutInstanceType(ctx, req, ws, nsObj, mutated, rdmaRequested, trusted, changed)
 	}
 
 	it, denyMsg := m.fetchAndCheckInstanceType(ctx, itName, rdmaRequested)
@@ -197,6 +203,11 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	}
 
 	applyInstanceTypeToPod(mutated, it, rdmaRequested)
+	if !trusted {
+		if err := validateFinalRuntimeClass(&mutated.Spec); err != nil {
+			return admission.Denied(err.Error())
+		}
+	}
 	return marshalPatch(req, mutated)
 }
 
@@ -210,11 +221,12 @@ func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
 	}
 }
 
-func validateIncomingPod(pod *corev1.Pod, username string, trusted bool) string {
+func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEnabled bool) string {
 	if trusted {
 		return ""
 	}
-	if !strings.HasPrefix(username, "system:serviceaccount:kueue-system:") &&
+	isKueue := strings.HasPrefix(username, "system:serviceaccount:kueue-system:")
+	if !isKueue &&
 		pod.Labels[labelKueueManaged] != "" &&
 		!hasKueueSchedulingGate(pod.Spec.SchedulingGates) {
 		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged)
@@ -225,7 +237,11 @@ func validateIncomingPod(pod *corev1.Pod, username string, trusted bool) string 
 			return fmt.Sprintf("annotation %q=unconfined is forbidden in Workspace namespaces", k)
 		}
 	}
-	if err := validateTenantPodTemplateSpec(&pod.Spec); err != nil {
+	opts := tenantPodValidateOpts{
+		kueueEnabled:         kueueEnabled,
+		allowPoolTolerations: kueueEnabled && (isKueue || hasKueueSuspendedParent(pod.OwnerReferences)),
+	}
+	if err := validateTenantPodTemplateSpec(&pod.Spec, opts); err != nil {
 		return err.Error()
 	}
 	return ""
@@ -294,6 +310,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	ctx context.Context,
 	req admission.Request,
 	ws *v1.Workspace,
+	nsObj *corev1.Namespace,
 	mutated *corev1.Pod,
 	rdmaRequested bool,
 	trusted bool,
@@ -314,19 +331,24 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 		}
 		return marshalPatch(req, mutated)
 	}
-	if !isOptionalInstanceType(ws) {
+	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
+	if cfgErr != nil {
+		return admission.Errored(http.StatusInternalServerError, cfgErr)
+	}
+	if !isOptionalInstanceType(ws, nsObj, cfg) {
 		return admission.Denied(fmt.Sprintf(
 			"pod must specify %s in labels or annotations",
 			naming.LabelInstanceType,
 		))
 	}
-	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
-	if cfgErr != nil {
-		return admission.Errored(http.StatusInternalServerError, cfgErr)
-	}
 	optChanged, optErr := applyOptionalNativePodSpec(ctx, m.Client, &mutated.Spec, &mutated.Annotations, rdmaRequested, true, cfg)
 	if optErr != nil {
 		return admission.Denied(optErr.Error())
+	}
+	if !trusted {
+		if err := validateFinalRuntimeClass(&mutated.Spec); err != nil {
+			return admission.Denied(err.Error())
+		}
 	}
 	if !changed && !optChanged {
 		return admission.Allowed("optional instanceType pod requires no mutation")
@@ -915,25 +937,25 @@ func hasToleration(tols []corev1.Toleration, key string) bool {
 	return false
 }
 
-// lookupWorkspaceForAdmission returns the Workspace owning nsName, or skip=true
-// when the namespace is unmanaged or is a companion build namespace (<ns>-build).
-func lookupWorkspaceForAdmission(ctx context.Context, c client.Reader, nsName string) (*v1.Workspace, bool, error) {
-	wsName, err := workspaceForNamespace(ctx, c, nsName)
+// lookupWorkspaceForAdmission returns the Workspace and Namespace owning nsName,
+// or skip=true when the namespace is unmanaged or is a companion build namespace (<ns>-build).
+func lookupWorkspaceForAdmission(ctx context.Context, c client.Reader, nsName string) (*v1.Workspace, *corev1.Namespace, bool, error) {
+	nsObj, wsName, err := workspaceForNamespace(ctx, c, nsName)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if wsName == "" {
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
 	ws := &v1.Workspace{}
 	if err := c.Get(ctx, types.NamespacedName{Name: wsName}, ws); err != nil {
-		return nil, false, client.IgnoreNotFound(err)
+		return nil, nsObj, false, client.IgnoreNotFound(err)
 	}
 	if (ws.Status.Namespace != "" && nsName != ws.Status.Namespace) ||
 		(ws.Status.Namespace == "" && nsName == naming.BuildNamespace(ws.Name)) {
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
-	return ws, false, nil
+	return ws, nsObj, false, nil
 }
 
 func workspaceDefaultQueue(ws *v1.Workspace) string {
@@ -948,13 +970,13 @@ func workspaceDefaultQueue(ws *v1.Workspace) string {
 	return naming.OndemandQueueName
 }
 
-func workspaceForNamespace(ctx context.Context, c client.Reader, nsName string) (string, error) {
+func workspaceForNamespace(ctx context.Context, c client.Reader, nsName string) (*corev1.Namespace, string, error) {
 	if nsName == "" {
-		return "", nil
+		return nil, "", nil
 	}
 	ns := &corev1.Namespace{}
 	if err := c.Get(ctx, types.NamespacedName{Name: nsName}, ns); err != nil {
-		return "", client.IgnoreNotFound(err)
+		return nil, "", client.IgnoreNotFound(err)
 	}
-	return ns.Labels[naming.LabelWorkspace], nil
+	return ns, ns.Labels[naming.LabelWorkspace], nil
 }

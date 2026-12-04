@@ -54,6 +54,12 @@ type WorkspaceQuota struct {
 	// Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
 	// +optional
 	MaxMemory *resource.Quantity `json:"maxMemory,omitempty"`
+	// maxGPUs optionally caps total GPU requests (requests.nvidia.com/gpu) across
+	// the workspace namespace via native ResourceQuota. Leave nil when Kueue manages
+	// GPU quotas; set 0 to forbid GPU requests or a positive integer to cap them.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxGPUs *int32 `json:"maxGPUs,omitempty"`
 	// maxStorage caps persistent and shared storage combined (nil means unlimited).
 	// +optional
 	MaxStorage *resource.Quantity `json:"maxStorage,omitempty"`
@@ -154,8 +160,8 @@ type WorkspaceComputeSpec struct {
 	// +optional
 	DefaultInstanceType string `json:"defaultInstanceType,omitempty"`
 	// instanceTypePolicy controls whether workloads in this workspace must resolve an
-	// InstanceType ("Strict", default) or may declare native Kubernetes resources ("Optional").
-	// +kubebuilder:default=Strict
+	// InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
+	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
 	// +optional
 	InstanceTypePolicy InstanceTypePolicy `json:"instanceTypePolicy,omitempty"`
 	// guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,

@@ -316,9 +316,10 @@ HELM_OCI_REPO ?= oci://ghcr.io/scclabs/charts
 CHART_VERSION ?=
 
 .PHONY: helm-lint
-helm-lint: install-helm ## Lint the Helm chart and render it with the default values.
+helm-lint: install-helm ## Lint the Helm chart and render it with both ai and basic profiles.
 	$(HELM) lint $(HELM_CHART_DIR)
 	$(HELM) template $(HELM_RELEASE) $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) >/dev/null
+	$(HELM) template $(HELM_RELEASE) $(HELM_CHART_DIR) --namespace $(HELM_NAMESPACE) --set profile=basic >/dev/null
 
 .PHONY: helm-package
 helm-package: install-helm ## Package the Helm chart into dist/. CHART_VERSION sets the chart and app version.

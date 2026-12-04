@@ -117,6 +117,7 @@ webhooks:
     - trainjobs
     - trainingruntimes
     scope: Namespaced
+  {{- if eq (include "workspace.isBasicProfile" .) "false" }}
   - apiGroups:
     - agents.x-k8s.io
     apiVersions:
@@ -147,6 +148,7 @@ webhooks:
     resources:
     - devboxes
     scope: Namespaced
+  {{- end }}
   sideEffects: None
   timeoutSeconds: 10
 - name: 01-mpod.workspace.scclabs.dev

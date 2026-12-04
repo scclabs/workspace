@@ -113,12 +113,13 @@ var _ = BeforeSuite(func() {
 		&ResourcePoolReconciler{Client: mgr.GetClient(), Config: loader},
 		&CohortProjectionReconciler{Client: mgr.GetClient(), Config: loader},
 		&WorkspaceReconciler{
-			Client:     mgr.GetClient(),
-			APIReader:  mgr.GetAPIReader(),
-			Scheme:     mgr.GetScheme(),
-			RESTMapper: mgr.GetRESTMapper(),
-			Config:     loader,
-			Kueue:      true,
+			Client:              mgr.GetClient(),
+			APIReader:           mgr.GetAPIReader(),
+			Scheme:              mgr.GetScheme(),
+			RESTMapper:          mgr.GetRESTMapper(),
+			Config:              loader,
+			Kueue:               true,
+			ResourcePoolEnabled: true,
 		},
 	} {
 		Expect(r.SetupWithManager(mgr)).To(Succeed())

@@ -54,6 +54,7 @@ rules:
   - get
   - list
   - watch
+{{- if eq (include "workspace.isBasicProfile" .) "false" }}
 - apiGroups:
   - devbox.scclabs.dev
   resources:
@@ -62,6 +63,7 @@ rules:
   - get
   - list
   - watch
+{{- end }}
 - apiGroups:
   - trainer.kubeflow.org
   resources:
@@ -71,6 +73,7 @@ rules:
   - get
   - list
   - watch
+{{- if eq (include "workspace.kueueEnabled" .) "true" }}
 - apiGroups:
   - kueue.x-k8s.io
   resources:
@@ -80,6 +83,8 @@ rules:
   - get
   - list
   - watch
+{{- end }}
+{{- if eq (include "workspace.isBasicProfile" .) "false" }}
 - apiGroups:
   - agents.x-k8s.io
   resources:
@@ -98,3 +103,4 @@ rules:
   - get
   - list
   - watch
+{{- end }}

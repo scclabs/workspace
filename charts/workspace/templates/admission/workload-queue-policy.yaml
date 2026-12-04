@@ -1,0 +1,113 @@
+{{- if and .Values.admissionPolicy.enforceTenantSecurityPolicy (eq (include "workspace.kueueEnabled" .) "true") }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "workload-queue-policy" "context" $) }}
+{{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- /*
+Enforces kueue.x-k8s.io/queue-name on root batch and open-source AI training/inference
+workloads in Workspace namespaces when Kueue is enabled, preventing tenants from
+bypassing Kueue quotas via operator-owned child Pods even when webhooks are disabled.
+Note: validates the root workload object only; sub-templates inside JobSet/LeaderWorkerSet
+are governed by the root workload's Kueue admission.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["batch"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobs", "cronjobs"]
+    - apiGroups: ["jobset.x-k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobsets"]
+    - apiGroups: ["kubeflow.org"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["mpijobs", "pytorchjobs", "tfjobs", "paddlejobs", "xgboostjobs", "jaxjobs"]
+    - apiGroups: ["trainer.kubeflow.org"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["trainjobs"]
+    - apiGroups: ["ray.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["rayjobs", "rayclusters"]
+    - apiGroups: ["leaderworkerset.x-k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["leaderworkersets"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  - name: not-kueue-controller
+    expression: "!request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
+  - name: not-system-owned-child
+    expression: >-
+      !(request.userInfo.username.startsWith('system:serviceaccount:') &&
+        !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
+        !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.accountsNamespace" . }}:') &&
+        !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.managersNamespace" . }}:') &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o,
+          has(o.controller) && o.controller &&
+          o.kind in ['JobSet', 'TrainJob', 'MPIJob', 'PyTorchJob', 'TFJob', 'PaddleJob', 'XGBoostJob', 'JAXJob', 'RayJob', 'RayCluster']))
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: isCronJob
+    expression: "object.kind == 'CronJob'"
+  - name: hasQueue
+    expression: >-
+      variables.isCronJob
+        ? (has(object.spec.jobTemplate.metadata) && has(object.spec.jobTemplate.metadata.labels) &&
+           object.spec.jobTemplate.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != '')
+        : (has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != '')
+  - name: hadQueue
+    expression: >-
+      !variables.isCreate && (
+        variables.isCronJob
+          ? (has(oldObject.spec.jobTemplate.metadata) && has(oldObject.spec.jobTemplate.metadata.labels) &&
+             oldObject.spec.jobTemplate.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != '')
+          : (has(oldObject.metadata.labels) && oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''))
+  validations:
+  - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
+    message: "Root workload in a Workspace namespace must specify kueue.x-k8s.io/queue-name label (on spec.jobTemplate.metadata.labels for CronJob)"
+    reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "workload-queue-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+{{- end }}

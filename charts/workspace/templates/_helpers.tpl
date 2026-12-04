@@ -108,3 +108,77 @@ Validate identity namespaces: distinct, valid DNS-1123 labels, and not reserved 
 {{- include "workspace.validateIdentityNamespaces" . -}}
 {{- include "workspace.rawManagersNamespace" . -}}
 {{- end }}
+
+{{/*
+Validated deployment profile: "ai" (default) or "basic".
+*/}}
+{{- define "workspace.profile" -}}
+{{- $p := default "ai" .Values.profile -}}
+{{- if not (or (eq $p "ai") (eq $p "basic")) -}}
+{{- fail (printf "invalid profile %q: must be \"ai\" or \"basic\"" $p) -}}
+{{- end -}}
+{{- $p -}}
+{{- end }}
+
+{{- define "workspace.isBasicProfile" -}}
+{{- if eq (include "workspace.profile" .) "basic" }}true{{ else }}false{{ end -}}
+{{- end }}
+
+{{- define "workspace.kueueEnabled" -}}
+{{- if and .Values.kueue (not (kindIs "invalid" .Values.kueue.enabled)) -}}
+{{- printf "%t" .Values.kueue.enabled -}}
+{{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
+false
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.resourcePoolEnabled" -}}
+{{- if and .Values.resourcePool (not (kindIs "invalid" .Values.resourcePool.enabled)) -}}
+{{- printf "%t" .Values.resourcePool.enabled -}}
+{{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
+false
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.requireDevBoxPolicy" -}}
+{{- if and .Values.admissionPolicy (not (kindIs "invalid" .Values.admissionPolicy.requireDevBoxInstanceTypeAndQueue)) -}}
+{{- printf "%t" .Values.admissionPolicy.requireDevBoxInstanceTypeAndQueue -}}
+{{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
+false
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.requireKueueOnStandalonePods" -}}
+{{- if and .Values.admissionPolicy (not (kindIs "invalid" .Values.admissionPolicy.requireKueueOnStandalonePods)) -}}
+{{- printf "%t" .Values.admissionPolicy.requireKueueOnStandalonePods -}}
+{{- else -}}
+{{- include "workspace.kueueEnabled" . -}}
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.trustedSAPrefixesCSV" -}}
+{{- if and .Values.admissionPolicy (not (kindIs "invalid" .Values.admissionPolicy.trustedServiceAccountPrefixes)) -}}
+{{- join "," .Values.admissionPolicy.trustedServiceAccountPrefixes -}}
+{{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
+{{- "" -}}
+{{- else -}}
+system:serviceaccount:workspace-system:,system:serviceaccount:devbox-system:,system:serviceaccount:kubeport-system:
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.trustedSAPrefixesCEL" -}}
+{{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace -}}
+{{- $csv := include "workspace.trustedSAPrefixesCSV" . -}}
+{{- $extra := list -}}
+{{- if ne $csv "" -}}
+{{-   $extra = splitList "," $csv -}}
+{{- end -}}
+{{- $all := concat (list $releasePrefix) $extra | uniq -}}
+{{- range $i, $p := $all }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end -}}
+{{- end }}

@@ -1,3 +1,18 @@
+## Deployment profile:
+## - "ai" (default): Full multi-tenant GPU/AI operator (ResourcePool, Kueue, DevBox/platform suite).
+## - "basic": Generic Kubernetes + open-source AI training/inference (PyTorchJob, Ray, JobSet, LWS, vLLM).
+##   Disables ResourcePool/Kueue controllers and DevBox/kubeport coupling, defaults instanceTypePolicy to Optional.
+profile: ai
+
+## Kueue queue/cohort/flavor projection (null inherits profile: true for ai, false for basic).
+kueue:
+  enabled: null
+
+## Physical ResourcePool, NodeHardwareProbe, CohortProjection, and PriorityClass controllers
+## (null inherits profile: true for ai, false for basic).
+resourcePool:
+  enabled: null
+
 ## String to partially override chart.fullname template (will maintain the release name)
 ##
 # nameOverride: ""
@@ -225,26 +240,28 @@ webhook:
 admissionPolicy:
   # Require DevBox resources in Workspace namespaces to specify both
   # workspace.scclabs.dev/instance-type and kueue.x-k8s.io/queue-name.
-  requireDevBoxInstanceTypeAndQueue: true
+  # Defaults to true for profile=ai and false for profile=basic when null.
+  requireDevBoxInstanceTypeAndQueue: null
   # When true, also reject DevBox resources that explicitly set spec.resources
   # instead of relying on workspace.scclabs.dev/instance-type injection.
   forbidDevBoxExplicitResources: false
   # Enforce multi-tenant Pod/Service security (no hostNetwork/privileged/hostPath/hostPID,
-  # mandatory queue-name and instance-type, PSS Baseline + volume/priority/nodeName guards,
-  # and Webhook-verified multi-node Multus/Spiderpool RDMA).
+  # PSS Baseline + volume/runtime/priority/toleration guards, 0-GPU nvidia RuntimeClass and
+  # NVIDIA_VISIBLE_DEVICES blocking, and Webhook-verified multi-node Multus/Spiderpool RDMA).
   enforceTenantSecurityPolicy: true
   # Require standalone Pods to be admitted by Kueue (kueue.x-k8s.io/managed=true or schedulingGates)
   # so bare Pod creation cannot bypass ClusterQueue quotas if Kueue pod integration is disabled.
-  requireKueueOnStandalonePods: true
-  # Validation actions for tenant-policy and service-policy (use ["Warn", "Audit"] during rollout, ["Deny"] to enforce).
+  # Defaults to kueue.enabled (true for profile=ai, false for profile=basic) when null.
+  requireKueueOnStandalonePods: null
+  # Validation actions for tenant-policy, workload-queue-policy, and service-policy
+  # (use ["Warn", "Audit"] during rollout, ["Deny"] to enforce).
   tenantPolicyActions:
     - Deny
   # ServiceAccount username prefixes exempted from tenant-policy (the release
-  # namespace prefix is always added automatically).
-  trustedServiceAccountPrefixes:
-    - "system:serviceaccount:workspace-system:"
-    - "system:serviceaccount:devbox-system:"
-    - "system:serviceaccount:kubeport-system:"
+  # namespace prefix is always added automatically). When null, defaults to
+  # [workspace-system, devbox-system, kubeport-system] for profile=ai and [] for profile=basic.
+  # Set [] explicitly to strip all extra trusted prefixes.
+  trustedServiceAccountPrefixes: null
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
   failurePolicy: Fail
 

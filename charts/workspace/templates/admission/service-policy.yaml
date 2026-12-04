@@ -1,11 +1,6 @@
 {{- if .Values.admissionPolicy.enforceTenantSecurityPolicy }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "service-policy" "context" $) }}
-{{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace }}
-{{- $trustedPrefixes := concat (list $releasePrefix) (.Values.admissionPolicy.trustedServiceAccountPrefixes | default (list
-  "system:serviceaccount:workspace-system:"
-  "system:serviceaccount:devbox-system:"
-  "system:serviceaccount:kubeport-system:"
-)) | uniq }}
+{{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- /*
 Prevents tenant-created Services in Workspace namespaces from hijacking cluster
 traffic via spec.externalIPs or exposing unmoderated NodePort/LoadBalancer
@@ -37,7 +32,7 @@ spec:
       (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
   - name: not-trusted-controller
     expression: >-
-      ![{{- range $i, $p := $trustedPrefixes }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
   validations:
   - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
     message: "Service spec.externalIPs is forbidden in Workspace namespaces"
