@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -85,6 +86,7 @@ func main() {
 	var harborRobotTTL, harborRotationGrace time.Duration
 	var trustedSAPrefixesCSV string
 	var platformClientSA string
+	var accountsNamespace, managersNamespace string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
@@ -140,6 +142,10 @@ func main() {
 		"Comma-separated ServiceAccount username prefixes exempted from tenant admission restrictions.")
 	flag.StringVar(&platformClientSA, "platform-client-sa", "",
 		"Optional platform client ServiceAccount name bound to workspace-admin inside each Workspace namespace.")
+	flag.StringVar(&accountsNamespace, "accounts-namespace", naming.AccountsNamespace,
+		"Namespace holding Tier 2 per-Workspace tenant ServiceAccounts.")
+	flag.StringVar(&managersNamespace, "managers-namespace", naming.ManagersNamespace,
+		"Namespace holding Tier 1 global platform and workspace manager ServiceAccounts.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -199,6 +205,12 @@ func main() {
 	platformNS := cache.ByObject{
 		Namespaces: map[string]cache.Config{platform.Namespace(): {}},
 	}
+	// Only platform-manager ServiceAccounts are watched (workspace-managers); all other
+	// ServiceAccount reads go through the uncached APIReader, so a cluster-wide cache
+	// would be a needless memory/etcd-watch cost on large clusters.
+	identitySA := cache.ByObject{
+		Namespaces: map[string]cache.Config{managersNamespace: {}},
+	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
 		Cache: cache.Options{
@@ -207,6 +219,8 @@ func main() {
 				&corev1.ResourceQuota{}:       managed,
 				&corev1.ConfigMap{}:           platformNS,
 				&networkingv1.NetworkPolicy{}: managed,
+				&rbacv1.RoleBinding{}:         managed,
+				&corev1.ServiceAccount{}:      identitySA,
 			},
 		},
 		Client:                 client.Options{Cache: &client.CacheOptions{Unstructured: true}},
@@ -266,6 +280,8 @@ func main() {
 			Harbor:                  harborClient,
 			PlatformClientSA:        platformClientSA,
 			PlatformClientNamespace: platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
 		},
 	}
 	if enableResourcePoolController {
@@ -293,21 +309,24 @@ func main() {
 	}
 	if enableWebhook {
 		trustedPrefixes := wswebhook.BuildTrustedSAPrefixes(platform.Namespace(), trustedSAPrefixesCSV)
+		identityNamespaces := []string{accountsNamespace, managersNamespace}
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		ws := mgr.GetWebhookServer()
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
 			Handler: &wswebhook.PodMutator{
-				Client:            mgr.GetAPIReader(),
-				Decoder:           decoder,
-				Config:            cfg,
-				TrustedSAPrefixes: trustedPrefixes,
+				Client:             mgr.GetAPIReader(),
+				Decoder:            decoder,
+				Config:             cfg,
+				TrustedSAPrefixes:  trustedPrefixes,
+				IdentityNamespaces: identityNamespaces,
 			},
 		})
 		ws.Register("/mutate-workload", &admission.Webhook{
 			Handler: &wswebhook.WorkloadMutator{
-				Client:            mgr.GetAPIReader(),
-				Config:            cfg,
-				TrustedSAPrefixes: trustedPrefixes,
+				Client:             mgr.GetAPIReader(),
+				Config:             cfg,
+				TrustedSAPrefixes:  trustedPrefixes,
+				IdentityNamespaces: identityNamespaces,
 			},
 		})
 		setupLog.Info("Registered admission webhooks", "port", effectiveWebhookPort)

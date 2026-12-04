@@ -138,7 +138,22 @@ rbac:
   platformClient:
     enabled: false
     name: workspace-platform-client
-    accountsNamespace: workspace-accounts
+    # Deprecated: use identity.accountsNamespace instead.
+    accountsNamespace: ""
+
+## Scoped identity namespaces, static platform roles, and RoleBinding scope VAP
+## used by kubectl-ws for Tier 1 (platform/global managers) and Tier 2 (tenant users).
+identity:
+  # Install identity namespaces, workspace-platform-client/workspace-accounts-issuer roles,
+  # and the workspace-platform-rb-scope-policy ValidatingAdmissionPolicy.
+  enabled: true
+  # Whether the chart creates the identity namespaces (set false when pre-provisioned).
+  createNamespaces: true
+  # Tenant accounts namespace (defaults to "workspace-accounts"; overrides deprecated
+  # rbac.platformClient.accountsNamespace).
+  accountsNamespace: ""
+  # Global platform/workspace manager namespace (defaults to "workspace-managers").
+  managersNamespace: workspace-managers
 
 ## ServiceAccount configuration
 ##

@@ -78,6 +78,9 @@ type WorkloadMutator struct {
 	// TrustedSAPrefixes optionally overrides the controller ServiceAccount
 	// prefixes exempted from tenant PodSpec privilege checks.
 	TrustedSAPrefixes []string
+	// IdentityNamespaces lists dedicated identity namespaces (e.g. workspace-accounts,
+	// workspace-managers) whose ServiceAccounts must never be treated as system controllers.
+	IdentityNamespaces []string
 }
 
 // Handle processes top-level workload CREATE and UPDATE admission requests.
@@ -101,7 +104,8 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 	trusted := m.isTrustedCaller(req.UserInfo.Username) ||
 		m.isVerifiedTrustedReplicaSet(ctx, req.Namespace, req.UserInfo.Username, obj)
 	if req.Operation == admissionv1.Create && !trusted {
-		if ref := controllerOwnerRef(obj.GetOwnerReferences()); ref != nil && !isSystemControllerCaller(req.UserInfo.Username, req.Namespace) {
+		if ref := controllerOwnerRef(obj.GetOwnerReferences()); ref != nil &&
+			!isSystemControllerCaller(req.UserInfo.Username, req.Namespace, m.IdentityNamespaces) {
 			return admission.Denied(fmt.Sprintf("controller ownerReference %s/%s cannot be set on workloads by tenant callers", ref.Kind, ref.Name))
 		}
 	}

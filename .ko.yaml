@@ -7,3 +7,8 @@ builds:
   main: ./cmd
   ldflags:
   - -s -w
+- id: kubectl-ws
+  dir: .
+  main: ./cmd/kubectl-ws
+  ldflags:
+  - -s -w

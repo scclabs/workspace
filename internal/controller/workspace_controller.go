@@ -85,10 +85,14 @@ type WorkspaceReconciler struct {
 	Kueue bool
 	// Harbor optionally provisions workspace Harbor projects and dual-slot pull/push robot Secrets.
 	Harbor *harbor.Client
-	// PlatformClientSA optionally names the platform ServiceAccount bound to
-	// ClusterRole/workspace-admin inside each managed Workspace namespace.
+	// PlatformClientSA optionally names the legacy static platform ServiceAccount
+	// merged into workspace-platform-managers inside each managed Workspace namespace.
 	PlatformClientSA        string
 	PlatformClientNamespace string
+	// AccountsNamespace holds Tier 2 per-Workspace tenant ServiceAccounts.
+	AccountsNamespace string
+	// ManagersNamespace holds Tier 1 global platform/workspace manager ServiceAccounts.
+	ManagersNamespace string
 	// Now overrides time.Now in tests.
 	Now func() time.Time
 }
@@ -122,6 +126,34 @@ func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
 		return r.Client.RESTMapper()
 	}
 	return nil
+}
+
+func (r *WorkspaceReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *WorkspaceReconciler) accountsNamespace() string {
+	if ns := strings.TrimSpace(r.AccountsNamespace); ns != "" {
+		return ns
+	}
+	return naming.AccountsNamespace
+}
+
+func (r *WorkspaceReconciler) managersNamespace() string {
+	if ns := strings.TrimSpace(r.ManagersNamespace); ns != "" {
+		return ns
+	}
+	return naming.ManagersNamespace
+}
+
+func (r *WorkspaceReconciler) platformNamespace() string {
+	if r.Config != nil && strings.TrimSpace(r.Config.Namespace) != "" {
+		return strings.TrimSpace(r.Config.Namespace)
+	}
+	return platform.Namespace()
 }
 
 func targetNamespace(ws *v1.Workspace, cfg *platform.Config) string {
@@ -326,8 +358,11 @@ func effectiveInstanceTypePolicy(ws *v1.Workspace) v1.InstanceTypePolicy {
 func (r *WorkspaceReconciler) ensureNamespace(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) error {
+	if naming.IsReservedNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace()) {
+		return &namespaceConflictError{ns: ns}
+	}
 	cur := &corev1.Namespace{}
-	err := r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, cur)
+	err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, cur)
 	if err == nil && cur.Labels[naming.LabelWorkspace] != ws.Name {
 		return &namespaceConflictError{ns: ns}
 	}
@@ -368,32 +403,98 @@ func (r *WorkspaceReconciler) ensureDefaultServiceAccount(ctx context.Context, n
 }
 
 func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Context, ws *v1.Workspace, ns string) error {
-	saName := strings.TrimSpace(r.PlatformClientSA)
-	if saName == "" {
-		return nil
+	// Pre-0.18 releases bound the static platform client via "<sa>-admin"; that
+	// binding is now merged into workspace-platform-managers, so drop the legacy
+	// copy on upgrade or it would keep granting workspace-admin after suspend.
+	if legacy := strings.TrimSpace(r.PlatformClientSA); legacy != "" {
+		legacyRB := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: legacy + "-admin", Namespace: ns}}
+		if err := r.Delete(ctx, legacyRB); client.IgnoreNotFound(err) != nil {
+			return err
+		}
 	}
-	saNS := strings.TrimSpace(r.PlatformClientNamespace)
-	if saNS == "" {
-		saNS = platform.Namespace()
+	subjects, err := r.activePlatformSubjects(ctx)
+	if err != nil {
+		return err
+	}
+	if len(subjects) == 0 {
+		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+			Name:      naming.PlatformManagersRoleBindingName,
+			Namespace: ns,
+		}}
+		return client.IgnoreNotFound(r.Delete(ctx, rb))
 	}
 	return apply(ctx, r.Client, &rbacv1.RoleBinding{
 		TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "RoleBinding"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      saName + "-admin",
+			Name:      naming.PlatformManagersRoleBindingName,
 			Namespace: ns,
 			Labels:    workspaceLabels(ws),
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
 			Kind:     "ClusterRole",
-			Name:     "workspace-admin",
+			Name:     naming.ClusterRoleWorkspaceAdmin,
 		},
-		Subjects: []rbacv1.Subject{{
-			Kind:      "ServiceAccount",
-			Name:      saName,
-			Namespace: saNS,
-		}},
+		Subjects: subjects,
 	})
+}
+
+func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rbacv1.Subject, error) {
+	reader := r.apiReader()
+	managersNS := r.managersNamespace()
+	saList := &corev1.ServiceAccountList{}
+	if err := reader.List(ctx, saList,
+		client.InNamespace(managersNS),
+		client.MatchingLabels{
+			naming.LabelManagedBy:    naming.ManagedBy,
+			naming.LabelIdentityTier: naming.IdentityTierPlatform,
+		},
+	); err != nil && !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+
+	subjects := make([]rbacv1.Subject, 0, len(saList.Items)+1)
+	for i := range saList.Items {
+		sa := &saList.Items[i]
+		if !sa.DeletionTimestamp.IsZero() || sa.Annotations[naming.AnnotationSuspended] == valueTrue {
+			continue
+		}
+		subjects = append(subjects, rbacv1.Subject{
+			Kind:      rbacv1.ServiceAccountKind,
+			Name:      sa.Name,
+			Namespace: managersNS,
+		})
+	}
+
+	if legacyName := strings.TrimSpace(r.PlatformClientSA); legacyName != "" {
+		legacyNS := strings.TrimSpace(r.PlatformClientNamespace)
+		if legacyNS == "" {
+			legacyNS = r.platformNamespace()
+		}
+		legacySA := &corev1.ServiceAccount{}
+		err := reader.Get(ctx, types.NamespacedName{Namespace: legacyNS, Name: legacyName}, legacySA)
+		if err == nil && legacySA.DeletionTimestamp.IsZero() &&
+			legacySA.Annotations[naming.AnnotationSuspended] != valueTrue {
+			subjects = append(subjects, rbacv1.Subject{
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      legacyName,
+				Namespace: legacyNS,
+			})
+		} else if err != nil && !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+	}
+
+	slices.SortFunc(subjects, func(a, b rbacv1.Subject) int {
+		if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	subjects = slices.CompactFunc(subjects, func(a, b rbacv1.Subject) bool {
+		return a.Kind == b.Kind && a.Namespace == b.Namespace && a.Name == b.Name
+	})
+	return subjects, nil
 }
 
 // resourceQuota builds the non-compute namespace ResourceQuota (pods freeze/cap,
@@ -785,11 +886,14 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns
 	if err := r.finalizeRegistry(ctx, ws, ns); err != nil {
 		return false, err
 	}
+	if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
+		return false, err
+	}
 	if ws.Spec.DeletionPolicy != v1.DeletionDelete {
 		return true, nil
 	}
 	cur := &corev1.Namespace{}
-	err := r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, cur)
+	err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, cur)
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
@@ -806,6 +910,98 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns
 		}
 	}
 	return true, nil
+}
+
+// finalizeIdentity deletes all tenant ServiceAccounts scoped to ws in accountsNamespace
+// and removes Workspace-owned RoleBindings from ns (when ns is genuinely owned by ws)
+// so both Delete and Retain deletion policies immediately revoke external access.
+func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Workspace, ns string) error {
+	reader := r.apiReader()
+	accountsNS := r.accountsNamespace()
+
+	saList := &corev1.ServiceAccountList{}
+	if err := reader.List(ctx, saList,
+		client.InNamespace(accountsNS),
+		client.MatchingLabels{naming.LabelWorkspace: ws.Name},
+	); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	// The accounts-cleaner Role ships only with the Helm chart; when it is absent the
+	// RoleBinding cleanup below still cuts access, so a Forbidden SA delete must
+	// not wedge Workspace deletion behind the finalizer.
+	deleteSA := func(sa *corev1.ServiceAccount) error {
+		err := r.Delete(ctx, sa)
+		switch {
+		case err == nil, apierrors.IsNotFound(err):
+			return nil
+		case apierrors.IsForbidden(err):
+			logf.FromContext(ctx).Info("Skipping tenant ServiceAccount cleanup without delete permission",
+				"serviceAccount", client.ObjectKeyFromObject(sa).String(), "workspace", ws.Name)
+			return nil
+		default:
+			return err
+		}
+	}
+	for i := range saList.Items {
+		if err := deleteSA(&saList.Items[i]); err != nil {
+			return err
+		}
+	}
+	// Clean up legacy unlabelled tenant-<ws> ServiceAccount if it belongs to this workspace.
+	legacySAName := naming.LegacyTenantServiceAccountName(ws.Name)
+	legacySA := &corev1.ServiceAccount{}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: legacySAName}, legacySA); err == nil {
+		if owner := legacySA.Labels[naming.LabelWorkspace]; owner == "" || owner == ws.Name {
+			if delErr := deleteSA(legacySA); delErr != nil {
+				return delErr
+			}
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	// Never touch RoleBindings inside reserved namespaces or namespaces not owned by ws.
+	if naming.IsReservedNamespace(ns, r.platformNamespace(), accountsNS, r.managersNamespace()) {
+		return nil
+	}
+	curNS := &corev1.Namespace{}
+	if err := reader.Get(ctx, types.NamespacedName{Name: ns}, curNS); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if curNS.Labels[naming.LabelWorkspace] != ws.Name {
+		return nil
+	}
+
+	knownRBs := []string{
+		naming.PlatformManagersRoleBindingName,
+		naming.LegacyTenantRoleBindingName(ws.Name),
+	}
+	if legacySA := strings.TrimSpace(r.PlatformClientSA); legacySA != "" {
+		knownRBs = append(knownRBs, legacySA+"-admin")
+	}
+	for _, rbName := range knownRBs {
+		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: rbName, Namespace: ns}}
+		if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+
+	rbList := &rbacv1.RoleBindingList{}
+	if err := reader.List(ctx, rbList,
+		client.InNamespace(ns),
+		client.MatchingLabels{naming.LabelWorkspace: ws.Name},
+	); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	for i := range rbList.Items {
+		if err := r.Delete(ctx, &rbList.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -881,6 +1077,7 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return b.
 		Watches(&corev1.Pod{}, gpuPodForWorkspace, builder.WithPredicates(podPhaseChanged)).
+		Watches(&corev1.ServiceAccount{}, allWorkspaces, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
 		Watches(&v1.ResourcePool{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&storagev1.StorageClass{}, allWorkspaces, builder.WithPredicates(storageClassAddedOrRemoved)).
 		Watches(&corev1.Node{}, allWorkspaces, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -889,6 +1086,42 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}))).
 		Named("workspace").
 		Complete(r)
+}
+
+func isPlatformManagerSA(obj client.Object, managersNS string) bool {
+	if obj == nil || obj.GetNamespace() != managersNS {
+		return false
+	}
+	lbls := obj.GetLabels()
+	return lbls[naming.LabelManagedBy] == naming.ManagedBy &&
+		lbls[naming.LabelIdentityTier] == naming.IdentityTierPlatform
+}
+
+func platformSAPredicate(managersNS string) predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return isPlatformManagerSA(e.Object, managersNS)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return isPlatformManagerSA(e.Object, managersNS)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldMatch := isPlatformManagerSA(e.ObjectOld, managersNS)
+			newMatch := isPlatformManagerSA(e.ObjectNew, managersNS)
+			if !oldMatch && !newMatch {
+				return false
+			}
+			if oldMatch != newMatch {
+				return true
+			}
+			oldSuspended := e.ObjectOld.GetAnnotations()[naming.AnnotationSuspended] == valueTrue
+			newSuspended := e.ObjectNew.GetAnnotations()[naming.AnnotationSuspended] == valueTrue
+			oldDeleting := !e.ObjectOld.GetDeletionTimestamp().IsZero()
+			newDeleting := !e.ObjectNew.GetDeletionTimestamp().IsZero()
+			return oldSuspended != newSuspended || oldDeleting != newDeleting
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
 
 // podPhaseChanged passes Pod create/delete and phase transitions only.

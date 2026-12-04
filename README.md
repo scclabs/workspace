@@ -140,7 +140,9 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | `rbac.namespaced` | `false` | `true` 时改为命名空间级 Role |
 | `rbac.helpers.enabled` | `false` | 额外安装 CRD 的 admin/editor/viewer 便捷角色 |
 | `rbac.externalAccessRoles.enabled` | `true` | 安装外部 kubeconfig 角色 `workspace-external-runner`（支持裸 Pod、`exec`/`portforward` 与全系训练/服务负载，禁 DaemonSet/NAD/Spiderpool/配额写权限）与公共目录只读角色 `workspace-catalog-viewer` |
-| `rbac.platformClient.enabled` / `name` | `false` / `workspace-platform-client` | 为内部平台创建跨 NS 编排 ServiceAccount 与 ClusterRoleBinding |
+| `rbac.platformClient.enabled` / `name` | `false` / `workspace-platform-client` | 为内部平台预创建静态 ServiceAccount 与 ClusterRoleBinding（旧 `accountsNamespace` 已弃用，请改用 `identity.accountsNamespace`） |
+| `identity.enabled` / `createNamespaces` | `true` / `true` | 安装分层身份基础设施（`workspace-accounts` / `workspace-managers` 命名空间与 Deny-All NetworkPolicy、静态平台角色与 `workspace-platform-rb-scope-policy` VAP）；若需预置命名空间并在卸载时保留，设 `createNamespaces=false` |
+| `identity.accountsNamespace` / `managersNamespace` | `workspace-accounts` / `workspace-managers` | 租户与平台管理 ServiceAccount 所在命名空间；两者必须互异且不得为保留/release 命名空间 |
 | `serviceAccount.enabled` / `name` | `true` / 生成名 | `enabled=false` 时必须给 `name` |
 | `crd.enabled` / `keep` | `true` / `true` | `keep` 卸载时保留 CRD |
 | `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | `secure=false` 走明文 HTTP |
@@ -187,6 +189,7 @@ Manager 参数（`manager.args` 可覆盖；Helm 已按 values 生成部分参�
 | `--harbor-storage-quota-bytes` | `-1` | |
 | `--harbor-robot-ttl` | `720h` | |
 | `--harbor-rotation-grace-period` | `10m` | |
+| `--accounts-namespace` / `--managers-namespace` | `workspace-accounts` / `workspace-managers` | 身份命名空间；同时用于准入 `isSystemController` 排除与 Workspace 清理/聚合绑定 |
 
 环境变量 `WORKSPACE_NAMESPACE` 指定平台 ConfigMap 与 Operator 所在命名空间，默认 `workspace-system`；Chart 自动设为 release 命名空间。
 
@@ -574,9 +577,38 @@ Online ──drainStartCron──► PreDrain ──窗口结束──► Draini
    - NVIDIA 规格（`nvidia.com/gpu`）缺省时设置 `runtimeClassName: nvidia`。
 3. **RDMA**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与 Multus/Spiderpool CNI 注解；全面禁止 `spec.hostNetwork: true` 与手写 CNI/Spiderpool 注解，单副本或非 RDMA 规格声明 `rdma=true` 会被拒绝。
 4. **优先级**：按业务等级选择 `kp-*` PriorityClass。
-5. **Kubeconfig 签发（`ServiceAccount + TokenRequest`）**：
-   - 外部租户：`hack/issue-kubeconfig.sh --workspace <ws> --duration 2160h -o <ws>.kubeconfig`（在 `workspace-accounts` 创建 SA，绑定单 NS `workspace-external-runner` 角色与全局只读 `workspace-catalog-viewer`）；
-   - 内部平台：启用 `rbac.platformClient.enabled=true` 后执行 `hack/issue-kubeconfig.sh --platform -o platform.kubeconfig`。
+5. **分级 Kubeconfig 签发与吊销（`kubectl-ws`，基于 `ServiceAccount + TokenRequest`）**：
+   编译 CLI：`make build-cli` 生成 `bin/kubectl-ws`（放入 `$PATH` 后作为 `kubectl ws` 插件调用；安装前可用 `kubectl plugin list` 检查是否与社区同名插件冲突）：
+   - **全局平台 / 所有 Workspace 管理员（Tier 1，仅集群管理员执行）**：
+     ```bash
+     # 创建平台管理员 SA（位于 workspace-managers）并签发 kubeconfig（默认 24h）
+     kubectl ws platform create kubeport --issue --duration 720h -o platform.kubeconfig
+     kubectl ws platform list
+     kubectl ws platform revoke kubeport    # 删除重建 SA 换 UID，旧 Token 秒级 401 失效
+     kubectl ws platform suspend kubeport   # 仅移除 RBAC 绑定（不使 JWT 失效，泄漏请用 revoke）
+     kubectl ws platform resume kubeport
+     kubectl ws platform delete kubeport
+     ```
+   - **单 Workspace 使用者（Tier 2，集群管理员或 Tier 1 平台管理员均可执行）**：
+     ```bash
+     # 角色可选 runner（默认，workspace-external-runner）| admin（workspace-admin）| view（workspace-view）
+     kubectl ws access create alice -w team-llm --role runner --issue --duration 720h -o alice.kubeconfig
+     kubectl ws access list -w team-llm
+     kubectl ws access set-role alice -w team-llm --role view
+     kubectl ws access exec alice -w team-llm -- kubectl get pods   # 15m 短期免落盘会话
+     kubectl ws access revoke alice -w team-llm                     # 换 UID 秒级吊销
+     kubectl ws access suspend alice -w team-llm                    # 移除 RoleBinding（冻结 ≠ 吊销）
+     kubectl ws access resume alice -w team-llm
+     kubectl ws access delete alice -w team-llm
+     kubectl ws access adopt-legacy --dry-run                       # 纳管存量 tenant-<ws> 账号
+     ```
+   - **安全注意**：
+     - `runner` 与 `admin` 在所属 Workspace 命名空间内均拥有 `Secret` 读写权限（包含 Harbor 拉取凭据）；只读排障人员请分配 `view` 角色。
+     - `suspend` 仅移除 RBAC 绑定（立即可返回 `403 Forbidden`），不吊销已签发 JWT；凭据疑似泄漏时必须执行 `revoke` 轮换 SA UID（受 `kube-apiserver` 内置约 10s JWT 认证缓存影响，已用过的旧 Token 最多 ~10s 后彻底返回 `401 Unauthorized`；如需立即断权再吊销，可先 `suspend` 或直接 `delete`）。
+     - CLI 创建的所有租户 `RoleBinding` 均携带 `app.kubernetes.io/managed-by=workspace` 与 `workspace.scclabs.dev/name=<ws>` 标签，以配合控制器缓存过滤与删除 `Workspace` 时的级联清理（包括 `deletionPolicy: Retain` 模式）。
+     - 当 `identity.enabled`、`rbac.externalAccessRoles.enabled`、`rbac.platformClient.enabled` 全部关闭，或 `helm uninstall` 时，Helm 托管的身份命名空间及其中的全部 SA 会被删除（等价于吊销所有外部凭据）；如需跨卸载保留，请预建命名空间并设置 `identity.createNamespaces=false`。
+     - 升级前由旧脚本创建的 `tenant-<ws>` SA 可原样纳管：`kubectl ws access adopt-legacy`（不轮换 UID，零中断）。
+     - 旧脚本 `hack/issue-kubeconfig.sh` 已改为兼容转发至 `kubectl-ws`。
 
 `/dev/shm` 不属于硬件规格，由工作负载自行声明（例如 DevBox 的 `spec.shmSizePercent`）。
 

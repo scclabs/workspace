@@ -62,5 +62,5 @@ roleRef:
 subjects:
 - apiGroup: rbac.authorization.k8s.io
   kind: Group
-  name: system:serviceaccounts:{{ .Values.rbac.platformClient.accountsNamespace | default "workspace-accounts" }}
+  name: system:serviceaccounts:{{ include "workspace.accountsNamespace" . }}
 {{- end }}

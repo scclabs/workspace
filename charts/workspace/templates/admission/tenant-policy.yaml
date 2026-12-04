@@ -60,7 +60,8 @@ spec:
     expression: >-
       request.userInfo.username.startsWith('system:serviceaccount:') &&
       !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
-      !request.userInfo.username.startsWith('system:serviceaccount:workspace-accounts:')
+      !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.accountsNamespace" . }}:') &&
+      !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.managersNamespace" . }}:')
   - name: isVerifiedPlatformPod
     expression: >-
       request.userInfo.username in [
@@ -163,7 +164,7 @@ spec:
         (has(object.spec.resources.limits) && object.spec.resources.limits.exists(r, r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce'))
       ))
   validations:
-  - expression: "request.subresource != 'resize'"
+  - expression: "request.subResource != 'resize'"
     message: "In-place Pod vertical resize (pods/resize) is forbidden in Workspace namespaces; recreate the workload with the desired InstanceType or resource requests"
     reason: Forbidden
   - expression: "!variables.isCreate || variables.instanceTypeOptional || !has(object.spec.resources)"

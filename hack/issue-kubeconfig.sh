@@ -1,31 +1,33 @@
 #!/usr/bin/env bash
-# Issues a scoped kubeconfig via ServiceAccount + TokenRequest:
-#   - External tenant mode (--workspace <ws>): creates SA in workspace-accounts,
-#     binds workspace-external-runner in the Workspace namespace and
-#     workspace-catalog-viewer cluster-wide, and outputs a kubeconfig locked to
-#     that namespace.
-#   - Internal platform mode (--platform): issues a token for the platform
-#     client ServiceAccount in workspace-system.
+# Compatibility wrapper delegating to kubectl-ws (cmd/kubectl-ws):
+#   - External tenant mode (--workspace <ws>): creates/reuses a Tier 2 tenant
+#     account in workspace-accounts and issues a scoped kubeconfig.
+#   - Global platform mode (--platform): creates/reuses a Tier 1 platform
+#     manager account in workspace-managers and issues a kubeconfig.
 set -euo pipefail
 
-ACCOUNTS_NS="${ACCOUNTS_NS:-workspace-accounts}"
-SYSTEM_NS="${SYSTEM_NS:-workspace-system}"
-PLATFORM_SA="${PLATFORM_SA:-workspace-platform-client}"
-DURATION="${DURATION:-2160h}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+DURATION="${DURATION:-24h}"
 MODE=""
 WORKSPACE=""
+SUBJECT=""
+ROLE="runner"
+PLATFORM_NAME="${PLATFORM_SA:-workspace-platform-client}"
 OUTPUT=""
+KUBE_CONTEXT=""
 
 usage() {
   cat <<'EOF'
-Usage:
-  hack/issue-kubeconfig.sh --workspace <workspace-name> [--duration 2160h] [--output <file>]
-  hack/issue-kubeconfig.sh --platform [--duration 2160h] [--output <file>]
+Usage (deprecated wrapper; prefer `kubectl ws` / `bin/kubectl-ws` directly):
+  hack/issue-kubeconfig.sh --workspace <workspace-name> [--subject <user>] [--role runner|admin|view] [--duration 24h] [--context <ctx>] [--output <file>]
+  hack/issue-kubeconfig.sh --platform [--name <platform-name>] [--duration 24h] [--context <ctx>] [--output <file>]
 
 Environment overrides:
-  ACCOUNTS_NS  Namespace holding external tenant ServiceAccounts (default: workspace-accounts)
-  SYSTEM_NS    Namespace holding platform client ServiceAccount (default: workspace-system)
-  PLATFORM_SA  Platform client ServiceAccount name (default: workspace-platform-client)
+  WORKSPACE_ACCOUNTS_NAMESPACE  Tenant accounts namespace (default: workspace-accounts; legacy alias: ACCOUNTS_NS)
+  WORKSPACE_MANAGERS_NAMESPACE  Platform managers namespace (default: workspace-managers)
+  WORKSPACE_NAMESPACE           Operator release namespace (default: workspace-system; legacy alias: SYSTEM_NS)
 EOF
 }
 
@@ -36,12 +38,28 @@ while [[ $# -gt 0 ]]; do
       WORKSPACE="${2:-}"
       shift 2
       ;;
+    --subject)
+      SUBJECT="${2:-}"
+      shift 2
+      ;;
+    --role)
+      ROLE="${2:-}"
+      shift 2
+      ;;
     --platform)
       MODE="platform"
       shift
       ;;
+    --name)
+      PLATFORM_NAME="${2:-}"
+      shift 2
+      ;;
     --duration)
       DURATION="${2:-}"
+      shift 2
+      ;;
+    --context)
+      KUBE_CONTEXT="${2:-}"
       shift 2
       ;;
     --output|-o)
@@ -65,19 +83,33 @@ if [[ -z "$MODE" ]]; then
   exit 1
 fi
 
-CLUSTER_NAME="$(kubectl config view --minify -o jsonpath='{.clusters[0].name}')"
-CLUSTER_SERVER="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
-CLUSTER_CA="$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')"
-if [[ -z "$CLUSTER_CA" ]]; then
-  CA_FILE="$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority}')"
-  if [[ -n "$CA_FILE" && -f "$CA_FILE" ]]; then
-    CLUSTER_CA="$(base64 < "$CA_FILE" | tr -d '\n')"
-  fi
+if [[ -n "${ACCOUNTS_NS:-}" && -z "${WORKSPACE_ACCOUNTS_NAMESPACE:-}" ]]; then
+  export WORKSPACE_ACCOUNTS_NAMESPACE="$ACCOUNTS_NS"
+fi
+if [[ -n "${SYSTEM_NS:-}" && -z "${WORKSPACE_NAMESPACE:-}" ]]; then
+  export WORKSPACE_NAMESPACE="$SYSTEM_NS"
 fi
 
-if [[ -z "$CLUSTER_SERVER" ]]; then
-  echo "Failed to read cluster server from current kubectl context" >&2
-  exit 1
+run_cli() {
+  if [[ -x "${REPO_ROOT}/bin/kubectl-ws" ]]; then
+    exec "${REPO_ROOT}/bin/kubectl-ws" "$@"
+  elif command -v kubectl-ws >/dev/null 2>&1; then
+    exec kubectl-ws "$@"
+  else
+    exec go -C "${REPO_ROOT}" run ./cmd/kubectl-ws "$@"
+  fi
+}
+
+COMMON_ARGS=()
+if [[ -n "$KUBE_CONTEXT" ]]; then
+  COMMON_ARGS+=(--context "$KUBE_CONTEXT")
+fi
+
+OUT_ARGS=()
+if [[ -n "$OUTPUT" ]]; then
+  OUT_ARGS+=(-o "$OUTPUT")
+else
+  OUT_ARGS+=(--stdout)
 fi
 
 if [[ "$MODE" == "external" ]]; then
@@ -85,67 +117,18 @@ if [[ "$MODE" == "external" ]]; then
     echo "--workspace requires a Workspace name" >&2
     exit 1
   fi
-  TARGET_NS="$(kubectl get workspaces.workspace.scclabs.dev "$WORKSPACE" -o jsonpath='{.status.namespace}')"
-  if [[ -z "$TARGET_NS" ]]; then
-    echo "Workspace $WORKSPACE has no status.namespace yet" >&2
-    exit 1
+  if [[ -z "$SUBJECT" ]]; then
+    SUBJECT="default"
   fi
-
-  SA_NAME="tenant-${WORKSPACE}"
-  SA_NS="$ACCOUNTS_NS"
-  CONTEXT_NS="$TARGET_NS"
-  USER_NAME="${SA_NAME}@${CLUSTER_NAME}"
-
-  kubectl create namespace "$ACCOUNTS_NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-  kubectl -n "$ACCOUNTS_NS" create serviceaccount "$SA_NAME" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-  kubectl -n "$TARGET_NS" create rolebinding "${SA_NAME}-runner" \
-    --clusterrole=workspace-external-runner \
-    --serviceaccount="${ACCOUNTS_NS}:${SA_NAME}" \
-    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-  kubectl create clusterrolebinding workspace-external-catalog \
-    --clusterrole=workspace-catalog-viewer \
-    --group="system:serviceaccounts:${ACCOUNTS_NS}" \
-    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  run_cli "${COMMON_ARGS[@]}" access create "$SUBJECT" \
+    --workspace "$WORKSPACE" \
+    --role "$ROLE" \
+    --issue \
+    --duration "$DURATION" \
+    "${OUT_ARGS[@]}"
 else
-  if ! kubectl -n "$SYSTEM_NS" get serviceaccount "$PLATFORM_SA" >/dev/null 2>&1 &&
-     kubectl -n kubeport-system get serviceaccount "$PLATFORM_SA" >/dev/null 2>&1; then
-    SYSTEM_NS="kubeport-system"
-  fi
-  SA_NAME="$PLATFORM_SA"
-  SA_NS="$SYSTEM_NS"
-  CONTEXT_NS="$SYSTEM_NS"
-  USER_NAME="${SA_NAME}@${CLUSTER_NAME}"
-fi
-
-TOKEN="$(kubectl -n "$SA_NS" create token "$SA_NAME" --duration="$DURATION")"
-
-render_kubeconfig() {
-  cat <<EOF
-apiVersion: v1
-kind: Config
-clusters:
-- name: ${CLUSTER_NAME}
-  cluster:
-    server: ${CLUSTER_SERVER}
-    certificate-authority-data: ${CLUSTER_CA}
-contexts:
-- name: ${USER_NAME}
-  context:
-    cluster: ${CLUSTER_NAME}
-    namespace: ${CONTEXT_NS}
-    user: ${USER_NAME}
-current-context: ${USER_NAME}
-users:
-- name: ${USER_NAME}
-  user:
-    token: ${TOKEN}
-EOF
-}
-
-if [[ -n "$OUTPUT" ]]; then
-  umask 077
-  render_kubeconfig > "$OUTPUT"
-  echo "Wrote kubeconfig for ${SA_NS}/${SA_NAME} (namespace=${CONTEXT_NS}, duration=${DURATION}) to ${OUTPUT}" >&2
-else
-  render_kubeconfig
+  run_cli "${COMMON_ARGS[@]}" platform create "$PLATFORM_NAME" \
+    --issue \
+    --duration "$DURATION" \
+    "${OUT_ARGS[@]}"
 fi
