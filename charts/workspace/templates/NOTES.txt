@@ -13,3 +13,16 @@ To learn more about the release, try:
 
   $ helm status {{ .Release.Name }} -n {{ .Release.Namespace }}
   $ helm get all {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+{{- if and .Values.identity.createNamespaces (or .Values.identity.enabled .Values.rbac.externalAccessRoles.enabled .Values.rbac.platformClient.enabled) }}
+
+Identity namespaces managed by this release:
+  - Tenant accounts: {{ include "workspace.accountsNamespace" . }}
+  - Platform managers: {{ include "workspace.managersNamespace" . }}
+
+WARNING: Uninstalling this release, or disabling identity.enabled together with
+rbac.externalAccessRoles.enabled and rbac.platformClient.enabled, deletes the
+Helm-managed identity namespaces and every ServiceAccount inside them (revoking
+all issued kubeconfig tokens). To retain pre-existing identity namespaces across
+uninstalls, pre-create them and set identity.createNamespaces=false.
+{{- end }}

@@ -61,3 +61,50 @@ When disabled, serviceAccount.name must be set; use "default" to pick the namesp
 {{- required "serviceAccount.name is required when serviceAccount.enabled=false (set name: default explicitly to use the namespace default ServiceAccount)" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Raw identity namespace resolution (without recursion) with deprecated fallback.
+*/}}
+{{- define "workspace.rawAccountsNamespace" -}}
+{{- $id := .Values.identity | default dict -}}
+{{- $pc := (.Values.rbac | default dict).platformClient | default dict -}}
+{{- default (default "workspace-accounts" $pc.accountsNamespace) $id.accountsNamespace -}}
+{{- end }}
+
+{{- define "workspace.rawManagersNamespace" -}}
+{{- $id := .Values.identity | default dict -}}
+{{- default "workspace-managers" $id.managersNamespace -}}
+{{- end }}
+
+{{/*
+Validate identity namespaces: distinct, valid DNS-1123 labels, and not reserved or equal to release namespace.
+*/}}
+{{- define "workspace.validateIdentityNamespaces" -}}
+{{- $acc := include "workspace.rawAccountsNamespace" . -}}
+{{- $mgr := include "workspace.rawManagersNamespace" . -}}
+{{- $dnsRe := "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" -}}
+{{- range $entry := list (dict "key" "identity.accountsNamespace" "val" $acc) (dict "key" "identity.managersNamespace" "val" $mgr) -}}
+{{- if or (gt (len $entry.val) 63) (not (regexMatch $dnsRe $entry.val)) -}}
+{{- fail (printf "%s (%q) must be a valid DNS-1123 label of at most 63 characters" $entry.key $entry.val) -}}
+{{- end -}}
+{{- if eq $entry.val $.Release.Namespace -}}
+{{- fail (printf "%s (%q) must not equal the release namespace (%q)" $entry.key $entry.val $.Release.Namespace) -}}
+{{- end -}}
+{{- if or (eq $entry.val "default") (hasPrefix "kube-" $entry.val) -}}
+{{- fail (printf "%s (%q) must not use a reserved Kubernetes namespace" $entry.key $entry.val) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $acc $mgr -}}
+{{- fail (printf "identity.accountsNamespace and identity.managersNamespace must be distinct (both are %q)" $acc) -}}
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.accountsNamespace" -}}
+{{- include "workspace.validateIdentityNamespaces" . -}}
+{{- include "workspace.rawAccountsNamespace" . -}}
+{{- end }}
+
+{{- define "workspace.managersNamespace" -}}
+{{- include "workspace.validateIdentityNamespaces" . -}}
+{{- include "workspace.rawManagersNamespace" . -}}
+{{- end }}

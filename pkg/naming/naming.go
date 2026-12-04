@@ -2,7 +2,11 @@
 // canonical naming helpers shared across the workspace operator and downstream platforms.
 package naming
 
-import "strings"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+)
 
 // Labels set or read by the operator.
 const (
@@ -42,9 +46,29 @@ const (
 	LabelQueueClass = "workspace.scclabs.dev/queue-class"
 	// LabelTopologyZone is the standard Kubernetes availability zone label.
 	LabelTopologyZone = "topology.kubernetes.io/zone"
-	// Node labels from NVIDIA GPU feature discovery.
+	// LabelGPUProduct and LabelGPUMemory come from NVIDIA GPU feature discovery.
 	LabelGPUProduct = "nvidia.com/gpu.product"
 	LabelGPUMemory  = "nvidia.com/gpu.memory"
+	// LabelIdentity marks dedicated identity namespaces ("accounts" | "managers").
+	LabelIdentity = "workspace.scclabs.dev/identity"
+	// IdentityAccounts is the LabelIdentity value on the tenant accounts namespace.
+	IdentityAccounts = "accounts"
+	// IdentityManagers is the LabelIdentity value on the platform managers namespace.
+	IdentityManagers = "managers"
+	// LabelIdentityTier classifies managed ServiceAccounts ("platform" | "tenant").
+	LabelIdentityTier = "workspace.scclabs.dev/identity-tier"
+	// IdentityTierPlatform marks Tier 1 global platform/workspace manager ServiceAccounts.
+	IdentityTierPlatform = "platform"
+	// IdentityTierTenant marks Tier 2 per-Workspace tenant ServiceAccounts.
+	IdentityTierTenant = "tenant"
+	// LabelAccessRole records the logical tenant access role ("runner" | "admin" | "view").
+	LabelAccessRole = "workspace.scclabs.dev/access-role"
+	// AccessRoleRunner maps to ClusterRole/workspace-external-runner.
+	AccessRoleRunner = "runner"
+	// AccessRoleAdmin maps to ClusterRole/workspace-admin.
+	AccessRoleAdmin = "admin"
+	// AccessRoleView maps to ClusterRole/workspace-view.
+	AccessRoleView = "view"
 )
 
 // Provisioning tiers and Kueue cohort constants.
@@ -107,6 +131,14 @@ const (
 	AnnotationRobotExpiresAt    = "workspace.scclabs.dev/robot-expires-at"
 	AnnotationRobotPrevID       = "workspace.scclabs.dev/robot-prev-id"
 	AnnotationRobotPrevRetireAt = "workspace.scclabs.dev/robot-prev-retire-at"
+	// Identity lifecycle and audit metadata annotations on managed ServiceAccounts.
+	AnnotationSubject              = "workspace.scclabs.dev/subject"
+	AnnotationDescription          = "workspace.scclabs.dev/description"
+	AnnotationSuspended            = "workspace.scclabs.dev/suspended"
+	AnnotationRevocationGeneration = "workspace.scclabs.dev/revocation-generation"
+	AnnotationLastIssuedAt         = "workspace.scclabs.dev/last-issued-at"
+	AnnotationLastIssuedBy         = "workspace.scclabs.dev/last-issued-by"
+	AnnotationLastExpiresAt        = "workspace.scclabs.dev/last-expires-at"
 
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
@@ -116,16 +148,25 @@ const (
 
 // Fixed names inside a workspace namespace or cluster.
 const (
-	RootCohort              = "root-gpu-pool"
-	OndemandQueueName       = "ondemand"
-	SpotQueueName           = "spot"
-	NetworkPolicyName       = "workspace-isolation"
-	CiliumNetworkPolicyName = "workspace-cilium-isolation"
-	ResourceQuotaName       = "workspace-quota"
-	BuildNamespaceSuffix    = "-build"
-	RegistryPullSecretName  = "workspace-registry-pull"
-	RegistryPushSecretName  = "workspace-registry"
-	AccountsNamespace       = "workspace-accounts"
+	RootCohort                      = "root-gpu-pool"
+	OndemandQueueName               = "ondemand"
+	SpotQueueName                   = "spot"
+	NetworkPolicyName               = "workspace-isolation"
+	CiliumNetworkPolicyName         = "workspace-cilium-isolation"
+	ResourceQuotaName               = "workspace-quota"
+	BuildNamespaceSuffix            = "-build"
+	RegistryPullSecretName          = "workspace-registry-pull"
+	RegistryPushSecretName          = "workspace-registry"
+	AccountsNamespace               = "workspace-accounts"
+	ManagersNamespace               = "workspace-managers"
+	PlatformManagersRoleBindingName = "workspace-platform-managers"
+	ClusterRoleExternalRunner       = "workspace-external-runner"
+	ClusterRoleWorkspaceAdmin       = "workspace-admin"
+	ClusterRoleWorkspaceEdit        = "workspace-edit"
+	ClusterRoleWorkspaceView        = "workspace-view"
+	ClusterRolePlatformClient       = "workspace-platform-client"
+	ClusterRoleCatalogViewer        = "workspace-catalog-viewer"
+	RoleAccountsIssuer              = "workspace-accounts-issuer"
 )
 
 // Namespace is the target namespace of a Workspace.
@@ -218,6 +259,95 @@ func FlavorName(gpuSlug string, rdma bool, provisioning string) string {
 		prov = ProvisioningOnDemand
 	}
 	return fam + "-" + prov
+}
+
+const maxDNSLabelLen = 63
+
+// BoundedName ensures raw fits within maxDNSLabelLen (63 chars) while preserving
+// determinism via an 8-hex-char SHA-256 suffix when truncated.
+func BoundedName(raw string) string {
+	if len(raw) <= maxDNSLabelLen {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	suffix := hex.EncodeToString(sum[:4])
+	prefix := strings.TrimRight(raw[:maxDNSLabelLen-1-len(suffix)], "-")
+	return prefix + "-" + suffix
+}
+
+// PlatformServiceAccountName returns the canonical Tier 1 ServiceAccount name for subject.
+func PlatformServiceAccountName(subject string) string {
+	s := SanitizeName(subject)
+	if s == "" {
+		return ""
+	}
+	return BoundedName("wsm-" + s)
+}
+
+// TenantServiceAccountName returns the canonical Tier 2 ServiceAccount name for (workspace, subject).
+func TenantServiceAccountName(workspace, subject string) string {
+	w := SanitizeName(workspace)
+	s := SanitizeName(subject)
+	if w == "" || s == "" {
+		return ""
+	}
+	return BoundedName("wsa-" + w + "-" + s)
+}
+
+// PlatformClusterRoleBindingName returns the ClusterRoleBinding name for a Tier 1 SA.
+func PlatformClusterRoleBindingName(saName string) string {
+	return BoundedName(saName + "-platform")
+}
+
+// PlatformIssuerRoleBindingName returns the RoleBinding name in accountsNamespace for a Tier 1 SA.
+func PlatformIssuerRoleBindingName(saName string) string {
+	return BoundedName(saName + "-issuer")
+}
+
+// TenantRoleBindingName returns the RoleBinding name in a Workspace namespace for a Tier 2 SA.
+func TenantRoleBindingName(saName string) string {
+	return BoundedName(saName + "-binding")
+}
+
+// LegacyTenantServiceAccountName returns the legacy hack/issue-kubeconfig.sh SA name.
+func LegacyTenantServiceAccountName(workspace string) string {
+	return BoundedName("tenant-" + SanitizeName(workspace))
+}
+
+// LegacyTenantRoleBindingName returns the legacy hack/issue-kubeconfig.sh RoleBinding name.
+func LegacyTenantRoleBindingName(workspace string) string {
+	return BoundedName("tenant-" + SanitizeName(workspace) + "-runner")
+}
+
+// AccessRoleClusterRole maps a logical tenant access role to its fixed ClusterRole name.
+func AccessRoleClusterRole(role string) (string, bool) {
+	switch role {
+	case AccessRoleRunner:
+		return ClusterRoleExternalRunner, true
+	case AccessRoleAdmin:
+		return ClusterRoleWorkspaceAdmin, true
+	case AccessRoleView:
+		return ClusterRoleWorkspaceView, true
+	default:
+		return "", false
+	}
+}
+
+// IsReservedNamespace reports whether ns is a system, platform, or identity namespace
+// that a Workspace must never claim or label.
+func IsReservedNamespace(ns, platformNS, accountsNS, managersNS string) bool {
+	if ns == "" {
+		return true
+	}
+	if ns == "default" || strings.HasPrefix(ns, "kube-") {
+		return true
+	}
+	for _, reserved := range []string{platformNS, accountsNS, managersNS, AccountsNamespace, ManagersNamespace} {
+		if reserved != "" && ns == reserved {
+			return true
+		}
+	}
+	return false
 }
 
 // Keys of unstructured object maps.

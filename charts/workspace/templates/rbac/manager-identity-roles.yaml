@@ -1,0 +1,45 @@
+{{- if and (or (not (hasKey .Values.manager "enabled")) .Values.manager.enabled) (or .Values.identity.enabled .Values.rbac.externalAccessRoles.enabled .Values.rbac.platformClient.enabled) }}
+{{- $accountsNS := include "workspace.accountsNamespace" . }}
+# Scoped Role in {{ $accountsNS }} allowing the controller-manager to delete
+# per-Workspace tenant ServiceAccounts during Workspace finalization without
+# granting cluster-wide ServiceAccount delete permission.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "accounts-cleaner" "context" $) }}
+  namespace: {{ $accountsNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - get
+  - list
+  - watch
+  - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "accounts-cleaner" "context" $) }}
+  namespace: {{ $accountsNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "workspace.resourceName" (dict "suffix" "accounts-cleaner" "context" $) }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "workspace.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}

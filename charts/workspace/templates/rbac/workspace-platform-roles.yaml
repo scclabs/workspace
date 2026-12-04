@@ -1,0 +1,178 @@
+{{- if or .Values.identity.enabled .Values.rbac.platformClient.enabled }}
+{{- $accountsNS := include "workspace.accountsNamespace" . }}
+{{- $managersNS := include "workspace.managersNamespace" . }}
+{{- $legacySA := .Values.rbac.platformClient.name | default "workspace-platform-client" }}
+# Static RBAC roles and RoleBinding scope ValidatingAdmissionPolicy for Tier 1
+# global platform / workspace manager ServiceAccounts (created in {{ $managersNS }}
+# via kubectl-ws or statically via rbac.platformClient.enabled=true).
+# ServiceAccount + TokenRequest creation is strictly scoped to {{ $accountsNS }}
+# so Tier 1 callers cannot mint tokens for kube-system, {{ $managersNS }}, or
+# privileged controllers.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-accounts-issuer
+  namespace: {{ $accountsNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts/token
+  verbs:
+  - create
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-platform-client
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - workspaces
+  - resourcepools
+  - instancetypes
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - workspaces/status
+  - resourcepools/status
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  - nodes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - clusterroles
+  resourceNames:
+  - workspace-external-runner
+  - workspace-admin
+  - workspace-edit
+  - workspace-view
+  verbs:
+  - bind
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - clusterqueues
+  - localqueues
+  - resourceflavors
+  - cohorts
+  - workloads
+  verbs:
+  - get
+  - list
+  - watch
+---
+# Restricts Tier 1 platform/manager ServiceAccounts so RoleBinding mutations are
+# allowed only inside Workspace-managed namespaces, only for identity-namespace
+# ServiceAccount subjects, and only referencing allowlisted tenant ClusterRoles.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-platform-rb-scope-policy
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["rbac.authorization.k8s.io"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["rolebindings"]
+  matchConditions:
+  - name: is-platform-manager
+    expression: >-
+      request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
+      {{- if .Values.rbac.platformClient.enabled }} ||
+      request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
+      {{- end }}
+  validations:
+  - expression: >-
+      has(namespaceObject.metadata.labels) &&
+      ('workspace.scclabs.dev/name' in namespaceObject.metadata.labels) &&
+      namespaceObject.metadata.labels['workspace.scclabs.dev/name'] != ''
+    message: "platform managers may only manage RoleBindings inside Workspace-managed namespaces"
+    reason: Forbidden
+  - expression: >-
+      request.operation == 'DELETE' ||
+      (has(object.subjects) && size(object.subjects) > 0 && object.subjects.all(s,
+        s.kind == 'ServiceAccount' &&
+        has(s.namespace) &&
+        (s.namespace == '{{ $accountsNS }}' || s.namespace == '{{ $managersNS }}')))
+    message: "platform managers may only bind ServiceAccounts in the configured identity namespaces"
+    reason: Forbidden
+  - expression: >-
+      request.operation == 'DELETE' ||
+      (object.roleRef.kind == 'ClusterRole' &&
+       object.roleRef.name in ['workspace-admin', 'workspace-edit', 'workspace-view', 'workspace-external-runner'])
+    message: "platform managers may only bind allowlisted workspace ClusterRoles"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-platform-rb-scope-policy-binding
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: workspace-platform-rb-scope-policy
+  validationActions: ["Deny"]
+{{- end }}

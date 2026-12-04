@@ -1,0 +1,70 @@
+{{- if and .Values.identity.createNamespaces (or .Values.identity.enabled .Values.rbac.externalAccessRoles.enabled .Values.rbac.platformClient.enabled) }}
+{{- $accountsNS := include "workspace.accountsNamespace" . }}
+{{- $managersNS := include "workspace.managersNamespace" . }}
+# Dedicated identity namespaces hosting ServiceAccounts only (no workloads).
+# Neither namespace may carry workspace.scclabs.dev/name so platform RBAC
+# scope policies never treat them as tenant Workspace namespaces.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $accountsNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    app.kubernetes.io/part-of: workspace
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    workspace.scclabs.dev/identity: accounts
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspace-identity-deny-all
+  namespace: {{ $accountsNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    app.kubernetes.io/part-of: workspace
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $managersNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    app.kubernetes.io/part-of: workspace
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    workspace.scclabs.dev/identity: managers
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspace-identity-deny-all
+  namespace: {{ $managersNS }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    app.kubernetes.io/part-of: workspace
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+{{- end }}

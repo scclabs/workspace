@@ -118,6 +118,9 @@ type PodMutator struct {
 	// TrustedSAPrefixes optionally overrides controller ServiceAccount prefixes
 	// permitted to submit standalone helper pods or platform serving pods directly.
 	TrustedSAPrefixes []string
+	// IdentityNamespaces lists dedicated identity namespaces (e.g. workspace-accounts,
+	// workspace-managers) whose ServiceAccounts must never be treated as system controllers.
+	IdentityNamespaces []string
 }
 
 // Handle processes Pod admission mutation requests.
@@ -481,10 +484,24 @@ func isMultiNodeCapableKind(kind string) bool {
 	}, kind)
 }
 
-func isSystemControllerCaller(username, workloadNamespace string) bool {
-	return strings.HasPrefix(username, "system:serviceaccount:") &&
-		!strings.HasPrefix(username, "system:serviceaccount:"+workloadNamespace+":") &&
-		!strings.HasPrefix(username, "system:serviceaccount:"+naming.AccountsNamespace+":")
+func effectiveIdentityNamespaces(configured []string) []string {
+	if len(configured) > 0 {
+		return configured
+	}
+	return []string{naming.AccountsNamespace, naming.ManagersNamespace}
+}
+
+func isSystemControllerCaller(username, workloadNamespace string, identityNamespaces []string) bool {
+	if !strings.HasPrefix(username, "system:serviceaccount:") ||
+		strings.HasPrefix(username, "system:serviceaccount:"+workloadNamespace+":") {
+		return false
+	}
+	for _, ns := range effectiveIdentityNamespaces(identityNamespaces) {
+		if ns != "" && strings.HasPrefix(username, "system:serviceaccount:"+ns+":") {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *PodMutator) verifyPodControllerOwner(
@@ -497,7 +514,7 @@ func (m *PodMutator) verifyPodControllerOwner(
 	if ref == nil {
 		return nil
 	}
-	if !isSystemControllerCaller(username, namespace) {
+	if !isSystemControllerCaller(username, namespace, m.IdentityNamespaces) {
 		return fmt.Errorf("controller ownerReference %s/%s cannot be set on Pods by tenant callers", ref.Kind, ref.Name)
 	}
 	if ref.Kind == kindJob && username != saJobController {
