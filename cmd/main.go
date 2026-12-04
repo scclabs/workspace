@@ -83,6 +83,8 @@ func main() {
 	var harborClusterName, harborProjectPrefix, harborPublicProject string
 	var harborStorageQuotaBytes int64
 	var harborRobotTTL, harborRotationGrace time.Duration
+	var trustedSAPrefixesCSV string
+	var platformClientSA string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
@@ -134,6 +136,10 @@ func main() {
 		"Lifetime of Harbor robot accounts provisioned for workspaces.")
 	flag.DurationVar(&harborRotationGrace, "harbor-rotation-grace-period", harbor.DefaultRotationGracePeriod,
 		"Grace period before retiring the previous robot slot after Secret update.")
+	flag.StringVar(&trustedSAPrefixesCSV, "trusted-sa-prefixes", "",
+		"Comma-separated ServiceAccount username prefixes exempted from tenant admission restrictions.")
+	flag.StringVar(&platformClientSA, "platform-client-sa", "",
+		"Optional platform client ServiceAccount name bound to workspace-admin inside each Workspace namespace.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -251,13 +257,15 @@ func main() {
 
 	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{
 		"workspace": &controller.WorkspaceReconciler{
-			Client:     mgr.GetClient(),
-			APIReader:  mgr.GetAPIReader(),
-			Scheme:     mgr.GetScheme(),
-			RESTMapper: mgr.GetRESTMapper(),
-			Config:     cfg,
-			Kueue:      kueue,
-			Harbor:     harborClient,
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Scheme:                  mgr.GetScheme(),
+			RESTMapper:              mgr.GetRESTMapper(),
+			Config:                  cfg,
+			Kueue:                   kueue,
+			Harbor:                  harborClient,
+			PlatformClientSA:        platformClientSA,
+			PlatformClientNamespace: platform.Namespace(),
 		},
 	}
 	if enableResourcePoolController {
@@ -284,13 +292,23 @@ func main() {
 		}
 	}
 	if enableWebhook {
+		trustedPrefixes := wswebhook.BuildTrustedSAPrefixes(platform.Namespace(), trustedSAPrefixesCSV)
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		ws := mgr.GetWebhookServer()
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
-			Handler: &wswebhook.PodMutator{Client: mgr.GetAPIReader(), Decoder: decoder, Config: cfg},
+			Handler: &wswebhook.PodMutator{
+				Client:            mgr.GetAPIReader(),
+				Decoder:           decoder,
+				Config:            cfg,
+				TrustedSAPrefixes: trustedPrefixes,
+			},
 		})
 		ws.Register("/mutate-workload", &admission.Webhook{
-			Handler: &wswebhook.WorkloadMutator{Client: mgr.GetAPIReader(), Config: cfg},
+			Handler: &wswebhook.WorkloadMutator{
+				Client:            mgr.GetAPIReader(),
+				Config:            cfg,
+				TrustedSAPrefixes: trustedPrefixes,
+			},
 		})
 		setupLog.Info("Registered admission webhooks", "port", effectiveWebhookPort)
 	}

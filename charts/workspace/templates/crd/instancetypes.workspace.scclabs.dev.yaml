@@ -122,11 +122,10 @@ spec:
                     maxProperties: 32
                     type: object
                   mode:
-                    default: HostNetwork
-                    description: mode selects HostNetwork (default, RoCE), Multus
-                      (RoCE secondary CNI), or IB (resources only).
+                    default: Multus
+                    description: mode selects Multus (default, RoCE secondary CNI
+                      + Spiderpool) or IB (resources only).
                     enum:
-                    - HostNetwork
                     - Multus
                     - IB
                     type: string

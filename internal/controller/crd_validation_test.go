@@ -102,19 +102,7 @@ var _ = Describe("InstanceType CRD validation", func() {
 		Expect(err).To(HaveOccurred())
 	})
 
-	It("accepts RDMA HostNetwork, Multus, and IB specs", func() {
-		host := instanceTypeObject(newName("rdma-host"), map[string]any{
-			"cpu":      int64(64),
-			"memory":   "512Gi",
-			"gpu":      int64(8),
-			"gpuModel": "h800",
-			"rdma": map[string]any{
-				"resources": map[string]any{"rdma/hca": "1"},
-			},
-		})
-		Expect(k8sClient.Create(ctx, host)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, host) })
-
+	It("accepts RDMA Multus and IB specs", func() {
 		multus := instanceTypeObject(newName("rdma-multus"), map[string]any{
 			"cpu":      int64(64),
 			"memory":   "512Gi",
@@ -123,7 +111,7 @@ var _ = Describe("InstanceType CRD validation", func() {
 			"rdma": map[string]any{
 				"mode":        "Multus",
 				"resources":   map[string]any{"rdma/rdma_shared_device_a": "1"},
-				"annotations": map[string]any{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
+				"annotations": map[string]any{"k8s.v1.cni.cncf.io/networks": "spiderpool/hca"},
 			},
 		})
 		Expect(k8sClient.Create(ctx, multus)).To(Succeed())
@@ -156,18 +144,30 @@ var _ = Describe("InstanceType CRD validation", func() {
 		})
 		Expect(k8sClient.Create(ctx, multusNoAnn)).To(HaveOccurred())
 
-		hostWithAnn := instanceTypeObject(newName("rdma-host-with-ann"), map[string]any{
+		hostForbidden := instanceTypeObject(newName("rdma-host-forbidden"), map[string]any{
 			"cpu":      int64(64),
 			"memory":   "512Gi",
 			"gpu":      int64(8),
 			"gpuModel": "h800",
 			"rdma": map[string]any{
-				"mode":        "HostNetwork",
-				"resources":   map[string]any{"rdma/hca": "1"},
-				"annotations": map[string]any{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
+				"mode":      "HostNetwork",
+				"resources": map[string]any{"rdma/hca": "1"},
 			},
 		})
-		Expect(k8sClient.Create(ctx, hostWithAnn)).To(HaveOccurred())
+		Expect(k8sClient.Create(ctx, hostForbidden)).To(HaveOccurred())
+
+		ibWithAnn := instanceTypeObject(newName("rdma-ib-with-ann"), map[string]any{
+			"cpu":      int64(64),
+			"memory":   "512Gi",
+			"gpu":      int64(8),
+			"gpuModel": "h800",
+			"rdma": map[string]any{
+				"mode":        "IB",
+				"resources":   map[string]any{"rdma/hca": "1"},
+				"annotations": map[string]any{"k8s.v1.cni.cncf.io/networks": "spiderpool/hca"},
+			},
+		})
+		Expect(k8sClient.Create(ctx, ibWithAnn)).To(HaveOccurred())
 
 		baseRes := instanceTypeObject(newName("rdma-base-res"), map[string]any{
 			"cpu":      int64(64),

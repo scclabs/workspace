@@ -1,8 +1,10 @@
 {{- if .Values.rbac.externalAccessRoles.enabled }}
-# Restricted workload runner role bound via RoleBinding inside a single
-# Workspace namespace for external kubeconfig users. Intentionally omits
-# pods/exec, pods/attach, pods/portforward, pods/ephemeralcontainers, proxy
-# subresources, bare Pod creation, and non-Kueue serving controllers.
+# Scoped workload runner role bound via RoleBinding inside a single Workspace
+# namespace for external kubeconfig users. Permits arbitrary tenant workloads
+# (including standalone Pods and interactive pods/exec, pods/attach,
+# pods/portforward) while strictly omitting DaemonSets, pods/binding,
+# pods/ephemeralcontainers, Namespace/Quota/NetworkPolicy/Kueue writes, and
+# Multus/Spiderpool CNI/IPAM CRDs.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -20,6 +22,7 @@ rules:
   - configmaps
   - secrets
   - services
+  - pods
   verbs:
   - get
   - list
@@ -31,12 +34,12 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods
+  - pods/exec
+  - pods/attach
+  - pods/portforward
   verbs:
   - get
-  - list
-  - watch
-  - delete
+  - create
 - apiGroups:
   - ""
   resources:
@@ -57,9 +60,24 @@ rules:
   - list
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - deployments
+  - statefulsets
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
   - batch
   resources:
   - jobs
+  - cronjobs
   verbs:
   - get
   - list
@@ -72,6 +90,18 @@ rules:
   - jobset.x-k8s.io
   resources:
   - jobsets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - leaderworkerset.x-k8s.io
+  resources:
+  - leaderworkersets
   verbs:
   - get
   - list
@@ -98,6 +128,19 @@ rules:
   - patch
   - delete
 - apiGroups:
+  - trainer.kubeflow.org
+  resources:
+  - trainjobs
+  - trainingruntimes
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
   - ray.io
   resources:
   - rayjobs
@@ -111,9 +154,9 @@ rules:
   - patch
   - delete
 - apiGroups:
-  - leaderworkerset.x-k8s.io
+  - agents.x-k8s.io
   resources:
-  - leaderworkersets
+  - sandboxes
   verbs:
   - get
   - list
@@ -123,10 +166,23 @@ rules:
   - patch
   - delete
 - apiGroups:
-  - trainer.kubeflow.org
+  - extensions.agents.x-k8s.io
   resources:
-  - trainjobs
-  - trainingruntimes
+  - sandboxtemplates
+  - sandboxclaims
+  - sandboxwarmpools
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxes
   verbs:
   - get
   - list

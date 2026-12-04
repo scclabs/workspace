@@ -19,7 +19,7 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("default ingress port = %d, want 443", c.Ingress.Port)
 	}
 	if c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
-		c.InstanceTypes.IncludeCPUModelInName || c.InstanceTypes.RDMA.Mode != "HostNetwork" {
+		c.InstanceTypes.IncludeCPUModelInName || c.InstanceTypes.RDMA.Mode != "IB" {
 		t.Errorf("defaults: %+v", c.InstanceTypes)
 	}
 	if c.Network.SandboxNamespace != "agent-sandbox-system" {
@@ -108,10 +108,17 @@ instanceTypes:
 instanceTypes:
   rdma:
     mode: HostNetwork
+`)); err == nil {
+		t.Fatal("expected HostNetwork mode to fail Parse")
+	}
+	if _, err := Parse([]byte(`
+instanceTypes:
+  rdma:
+    mode: IB
     annotations:
       k8s.v1.cni.cncf.io/networks: kube-system/roce-net
 `)); err == nil {
-		t.Fatal("expected annotations in HostNetwork mode to fail Parse")
+		t.Fatal("expected annotations in IB mode to fail Parse")
 	}
 	if _, err := Parse([]byte(`
 instanceTypes:

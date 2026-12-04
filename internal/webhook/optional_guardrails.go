@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -46,6 +47,31 @@ func loadPlatformConfig(ctx context.Context, loader *platform.Loader) (*platform
 		return platform.Parse(nil)
 	}
 	return loader.Get(ctx)
+}
+
+// BuildTrustedSAPrefixes constructs the deduplicated list of trusted controller
+// ServiceAccount prefixes from the operator's own namespace and optional CSV flags.
+func BuildTrustedSAPrefixes(operatorNamespace, csv string) []string {
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if ns := strings.TrimSpace(operatorNamespace); ns != "" {
+		add("system:serviceaccount:" + ns + ":")
+	}
+	if strings.TrimSpace(csv) != "" {
+		for p := range strings.SplitSeq(csv, ",") {
+			add(p)
+		}
+		return out
+	}
+	for _, p := range defaultTrustedSAPrefixes {
+		add(p)
+	}
+	return out
 }
 
 func isTrustedCallerWithPrefixes(username string, customPrefixes []string) bool {
@@ -76,9 +102,12 @@ func applyOptionalNativePodSpec(
 	spec *corev1.PodSpec,
 	annotations *map[string]string,
 	rdmaRequested bool,
-	applyHostNetwork bool,
+	stampCNIGranted bool,
 	cfg *platform.Config,
 ) (bool, error) {
+	if err := rejectOptionalUnauthorizedDevices(spec, cfg.InstanceTypes.RDMA.Resources); err != nil {
+		return false, err
+	}
 	changed := defaultOptionalContainerResources(spec, cfg.InstanceTypes.OptionalGuardrails)
 
 	gpu, nvidiaGPU, milliCPU, memBytes, err := podUpperBoundResources(spec)
@@ -121,12 +150,64 @@ func applyOptionalNativePodSpec(
 				}
 			}
 		}
-		if applyRDMAToPodSpec(spec, annotations, matchedIT.Spec.RDMA, applyHostNetwork) {
+		if applyRDMAToPodSpec(spec, annotations, matchedIT.Spec.RDMA, stampCNIGranted) {
 			changed = true
 		}
 	}
 
 	return changed, nil
+}
+
+func rejectOptionalUnauthorizedDevices(spec *corev1.PodSpec, configuredRDMA corev1.ResourceList) error {
+	isForbiddenDevice := func(name corev1.ResourceName) bool {
+		s := string(name)
+		if strings.HasPrefix(s, "rdma/") ||
+			strings.HasPrefix(s, "mellanox.com/") ||
+			s == "nvidia.com/roce" ||
+			strings.HasPrefix(s, "nvidia.com/mig-") {
+			return true
+		}
+		_, inCfg := configuredRDMA[name]
+		return inCfg
+	}
+	checkList := func(scope string, list corev1.ResourceList) error {
+		for name, qty := range list {
+			if qty.Sign() > 0 && isForbiddenDevice(name) {
+				return fmt.Errorf(
+					"%s cannot request device resource %q directly; RDMA and MIG resources are injected by the platform",
+					scope, name,
+				)
+			}
+		}
+		return nil
+	}
+	for i := range spec.Containers {
+		c := &spec.Containers[i]
+		if err := checkList(fmt.Sprintf("container %q", c.Name), c.Resources.Requests); err != nil {
+			return err
+		}
+		if err := checkList(fmt.Sprintf("container %q", c.Name), c.Resources.Limits); err != nil {
+			return err
+		}
+	}
+	for i := range spec.InitContainers {
+		c := &spec.InitContainers[i]
+		if err := checkList(fmt.Sprintf("initContainer %q", c.Name), c.Resources.Requests); err != nil {
+			return err
+		}
+		if err := checkList(fmt.Sprintf("initContainer %q", c.Name), c.Resources.Limits); err != nil {
+			return err
+		}
+	}
+	if spec.Resources != nil {
+		if err := checkList("pod spec.resources", spec.Resources.Requests); err != nil {
+			return err
+		}
+		if err := checkList("pod spec.resources", spec.Resources.Limits); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func defaultOptionalContainerResources(spec *corev1.PodSpec, g platform.OptionalInstanceTypeGuardrails) bool {

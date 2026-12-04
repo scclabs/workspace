@@ -228,6 +228,8 @@ spec:
                 x-kubernetes-validations:
                 - message: spec.namespace is immutable
                   rule: self == oldSelf
+                - message: spec.namespace must not end with reserved '-build' suffix
+                  rule: '!self.endsWith(''-build'')'
               network:
                 description: network configures isolation, egress, and gateway access.
                 properties:
@@ -618,9 +620,10 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: workspace name must be a DNS label of at most 40 characters
+        - message: workspace name must be a DNS label of at most 40 characters and
+            must not end with '-build'
           rule: self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name)
-            <= 40
+            <= 40 && !self.metadata.name.endsWith('-build')
     served: true
     storage: true
     subresources:

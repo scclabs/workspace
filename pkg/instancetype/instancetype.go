@@ -229,15 +229,26 @@ func detectNodeRDMAResource(n *corev1.Node) corev1.ResourceName {
 }
 
 func resolveRDMASpec(n *corev1.Node, cfg platform.InstanceTypeRDMA) *v1.InstanceTypeRDMASpec {
-	mode := v1.RDMAModeHostNetwork
+	mode := v1.RDMAModeIB
+	if len(cfg.Annotations) > 0 {
+		mode = v1.RDMAModeMultus
+	}
 	switch v1.RDMAMode(cfg.Mode) {
-	case v1.RDMAModeHostNetwork, v1.RDMAModeMultus, v1.RDMAModeIB:
-		mode = v1.RDMAMode(cfg.Mode)
+	case v1.RDMAModeMultus:
+		if len(cfg.Annotations) > 0 {
+			mode = v1.RDMAModeMultus
+		}
+	case v1.RDMAModeIB:
+		mode = v1.RDMAModeIB
 	}
 	if override := v1.RDMAMode(strings.TrimSpace(n.Labels[naming.LabelRDMAMode])); override != "" {
 		switch override {
-		case v1.RDMAModeHostNetwork, v1.RDMAModeMultus, v1.RDMAModeIB:
-			mode = override
+		case v1.RDMAModeMultus:
+			if len(cfg.Annotations) > 0 {
+				mode = v1.RDMAModeMultus
+			}
+		case v1.RDMAModeIB:
+			mode = v1.RDMAModeIB
 		}
 	}
 

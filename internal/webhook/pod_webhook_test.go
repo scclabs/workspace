@@ -23,6 +23,7 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	authnv1 "k8s.io/api/authentication/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -65,8 +66,11 @@ func TestPodMutator(t *testing.T) {
 			GPU:      8,
 			GPUModel: "NVIDIA-H800",
 			RDMA: &v1.InstanceTypeRDMASpec{
-				Mode:      v1.RDMAModeHostNetwork,
+				Mode:      v1.RDMAModeMultus,
 				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+				Annotations: map[string]string{
+					"k8s.v1.cni.cncf.io/networks": "spiderpool/hca",
+				},
 			},
 			NodeSelector: map[string]string{naming.LabelGPUModel: "h800"},
 			Tolerations: []corev1.Toleration{{
@@ -213,6 +217,7 @@ func TestPodMutator(t *testing.T) {
 	respSub := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: saJobController},
 			Object:    runtime.RawExtension{Raw: rawSub},
 		},
 	})
@@ -253,32 +258,7 @@ func TestPodMutatorRDMAModes(t *testing.T) {
 		}
 	}
 
-	// HostNetwork mode (default RoCE): resources + hostNetwork + ClusterFirstWithHostNet + nodeSelector.
-	hostIT := &v1.InstanceType{
-		Spec: v1.InstanceTypeSpec{
-			CPU: resource.MustParse("64"), Memory: resource.MustParse("512Gi"),
-			GPU: 8, GPUModel: "NVIDIA-H800",
-			RDMA: &v1.InstanceTypeRDMASpec{
-				Resources: corev1.ResourceList{"rdma/roce_hca": resource.MustParse("8")},
-			},
-		},
-	}
-	hostPod := basePod()
-	applyInstanceTypeToPod(hostPod, hostIT, true)
-	if !hostPod.Spec.HostNetwork || hostPod.Spec.DNSPolicy != corev1.DNSClusterFirstWithHostNet {
-		t.Fatalf("HostNetwork mode: hostNetwork=%v dnsPolicy=%q", hostPod.Spec.HostNetwork, hostPod.Spec.DNSPolicy)
-	}
-	if q := hostPod.Spec.Containers[0].Resources.Limits["rdma/roce_hca"]; q.Value() != 8 {
-		t.Fatalf("HostNetwork mode rdma resource = %v, want 8", q.String())
-	}
-	if _, leaked := hostPod.Spec.InitContainers[0].Resources.Limits["rdma/roce_hca"]; leaked {
-		t.Fatal("init container must not receive RDMA extended resources")
-	}
-	if hostPod.Spec.NodeSelector[naming.LabelNetworkRDMA] != "true" {
-		t.Fatalf("HostNetwork mode nodeSelector = %+v, want rdma=true", hostPod.Spec.NodeSelector)
-	}
-
-	// Multus mode (RoCE CNI): resources + annotations + nodeSelector, without hostNetwork.
+	// Multus mode (RoCE Spiderpool CNI): resources + authoritative annotations + cni-granted, without hostNetwork.
 	multusIT := &v1.InstanceType{
 		Spec: v1.InstanceTypeSpec{
 			CPU: resource.MustParse("64"), Memory: resource.MustParse("512Gi"),
@@ -286,25 +266,35 @@ func TestPodMutatorRDMAModes(t *testing.T) {
 			RDMA: &v1.InstanceTypeRDMASpec{
 				Mode:        v1.RDMAModeMultus,
 				Resources:   corev1.ResourceList{"rdma/rdma_shared_device_a": resource.MustParse("1")},
-				Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
+				Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "spiderpool/hca"},
 			},
 		},
 	}
 	multusPod := basePod()
-	multusPod.Annotations = map[string]string{"custom/keep": "1"}
+	multusPod.Annotations = map[string]string{
+		"custom/keep":                 "1",
+		"k8s.v1.cni.cncf.io/networks": "evil/other-net",
+	}
 	applyInstanceTypeToPod(multusPod, multusIT, true)
 	if multusPod.Spec.HostNetwork {
 		t.Fatal("Multus mode must not enable hostNetwork")
 	}
-	if multusPod.Annotations["k8s.v1.cni.cncf.io/networks"] != "kube-system/roce-net" ||
+	if multusPod.Annotations["k8s.v1.cni.cncf.io/networks"] != "spiderpool/hca" ||
+		multusPod.Annotations[naming.AnnotationCNIGranted] != "true" ||
 		multusPod.Annotations["custom/keep"] != "1" {
 		t.Fatalf("Multus mode annotations = %+v", multusPod.Annotations)
 	}
 	if q := multusPod.Spec.Containers[0].Resources.Requests["rdma/rdma_shared_device_a"]; q.Value() != 1 {
 		t.Fatalf("Multus mode rdma resource = %v, want 1", q.String())
 	}
+	if _, leaked := multusPod.Spec.InitContainers[0].Resources.Limits["rdma/rdma_shared_device_a"]; leaked {
+		t.Fatal("init container must not receive RDMA extended resources")
+	}
+	if multusPod.Spec.NodeSelector[naming.LabelNetworkRDMA] != "true" {
+		t.Fatalf("Multus mode nodeSelector = %+v, want rdma=true", multusPod.Spec.NodeSelector)
+	}
 
-	// IB mode: resources + nodeSelector only (no hostNetwork, no annotations).
+	// IB mode: resources + nodeSelector + cni-granted marker only (no hostNetwork, no Multus CNI annotations).
 	ibIT := &v1.InstanceType{
 		Spec: v1.InstanceTypeSpec{
 			CPU: resource.MustParse("64"), Memory: resource.MustParse("512Gi"),
@@ -317,8 +307,8 @@ func TestPodMutatorRDMAModes(t *testing.T) {
 	}
 	ibPod := basePod()
 	applyInstanceTypeToPod(ibPod, ibIT, true)
-	if ibPod.Spec.HostNetwork || len(ibPod.Annotations) != 0 {
-		t.Fatalf("IB mode must not set hostNetwork or annotations: hostNet=%v ann=%+v", ibPod.Spec.HostNetwork, ibPod.Annotations)
+	if ibPod.Spec.HostNetwork || len(ibPod.Annotations) != 1 || ibPod.Annotations[naming.AnnotationCNIGranted] != "true" {
+		t.Fatalf("IB mode expected no hostNetwork and only cni-granted=true: hostNet=%v ann=%+v", ibPod.Spec.HostNetwork, ibPod.Annotations)
 	}
 	if q := ibPod.Spec.Containers[0].Resources.Limits[instancetype.ResourceRDMA]; q.Value() != 1 {
 		t.Fatalf("IB mode rdma resource = %v, want 1", q.String())
@@ -527,6 +517,7 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 	respJobPod := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: saJobController},
 			Object:    runtime.RawExtension{Raw: rawJobPod},
 		},
 	})
@@ -539,25 +530,51 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 		}
 	}
 
-	// ReplicaSet-owned platform Pod without instance-type is allowed untouched.
+	// Tenant forging Job ownerReference on a standalone Pod is denied.
+	if respForgedJob := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			Object:    runtime.RawExtension{Raw: rawJobPod},
+		},
+	}); respForgedJob.Allowed {
+		t.Fatal("expected tenant forging Job ownerReference on Pod to be denied")
+	}
+
+	// Tenant ReplicaSet-owned Pod without instance-type is denied in Strict mode.
 	rsPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "fileserver-abc",
+			Name:      "tenant-web-abc",
 			Namespace: "team-a",
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: "apps/v1",
 				Kind:       "ReplicaSet",
-				Name:       "fileserver-rs",
+				Name:       "tenant-web-rs",
 				Controller: &isCtrl,
 			}},
 		},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "dufs", Image: "dufs:v0.46"}}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx:1.27"}}},
 	}
 	rawRSPod, _ := json.Marshal(rsPod)
+	if respTenantRS := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: saRSController},
+			Object:    runtime.RawExtension{Raw: rawRSPod},
+		},
+	}); respTenantRS.Allowed {
+		t.Fatal("expected tenant ReplicaSet pod without instance-type to be denied in Strict mode")
+	}
+
+	// Verified platform ReplicaSet-owned Pod carrying trusted-workload=true is allowed untouched.
+	platformRSPod := rsPod.DeepCopy()
+	platformRSPod.Annotations = map[string]string{naming.AnnotationTrustedWorkload: "true"}
+	rawPlatformRSPod, _ := json.Marshal(platformRSPod)
 	respRSPod := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "team-a",
-			Object:    runtime.RawExtension{Raw: rawRSPod},
+			UserInfo:  authnv1.UserInfo{Username: saRSController},
+			Object:    runtime.RawExtension{Raw: rawPlatformRSPod},
 		},
 	})
 	if !respRSPod.Allowed || len(respRSPod.Patches) != 0 {
@@ -593,12 +610,24 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 			GPU:      8,
 			GPUModel: "5090",
 			RDMA: &v1.InstanceTypeRDMASpec{
-				Mode:      v1.RDMAModeHostNetwork,
+				Mode:      v1.RDMAModeMultus,
 				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+				Annotations: map[string]string{
+					"k8s.v1.cni.cncf.io/networks": "spiderpool/hca",
+				},
 			},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA).Build()
+	par2 := int32(2)
+	comp2 := int32(2)
+	distJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "dist-job", Namespace: "ext-ai",
+			Labels: map[string]string{naming.LabelNetworkRDMA: "true"},
+		},
+		Spec: batchv1.JobSpec{Parallelism: &par2, Completions: &comp2},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA, distJob).Build()
 	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
 
 	// Native GPU pod without instance-type: allowed, gets runtimeClassName=nvidia, GPU toleration, default queue.
@@ -723,10 +752,24 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 	if resp := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "ext-ai",
+			UserInfo:  authnv1.UserInfo{Username: saJobController},
 			Object:    runtime.RawExtension{Raw: rawSubRDMA},
 		},
 	}); resp.Allowed {
 		t.Fatal("expected 2-GPU pod with rdma=true to be denied (not full-node)")
+	}
+
+	// Direct rdma/hca or nvidia.com/mig-* device request in Optional mode without rdma=true is denied.
+	smuggleDevice := gpuPod.DeepCopy()
+	smuggleDevice.Spec.Containers[0].Resources.Limits[instancetype.ResourceRDMA] = resource.MustParse("1")
+	rawSmuggleDevice, _ := json.Marshal(smuggleDevice)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawSmuggleDevice},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected direct rdma/hca request in Optional mode to be denied")
 	}
 
 	// Standalone 8-GPU pod with rdma=true (no parent owner) is denied.
@@ -744,7 +787,8 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 		t.Fatal("expected standalone 8-GPU pod with rdma=true to be denied")
 	}
 
-	// Job-owned full-node GPU pod (8 GPUs) with rdma=true without instance-type is allowed and gets hostNetwork + rdma/hca.
+	// Job-owned full-node GPU pod (8 GPUs) with rdma=true without instance-type is allowed
+	// and gets Spiderpool Multus annotations + cni-granted + rdma/hca without hostNetwork.
 	fullRDMA := standaloneFullRDMA.DeepCopy()
 	fullRDMA.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: "batch/v1",
@@ -760,13 +804,14 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 	respFullRDMA := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "ext-ai",
+			UserInfo:  authnv1.UserInfo{Username: saJobController},
 			Object:    runtime.RawExtension{Raw: rawFullRDMA},
 		},
 	})
 	if !respFullRDMA.Allowed {
 		t.Fatalf("expected full-node 8-GPU pod with rdma=true allowed, got %+v", respFullRDMA.Result)
 	}
-	var gotHostNet, gotRDMARes bool
+	var gotHostNet, gotRDMARes, gotAnnotations bool
 	for _, p := range respFullRDMA.Patches {
 		if p.Path == "/spec/hostNetwork" && p.Value == true {
 			gotHostNet = true
@@ -774,8 +819,320 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 		if p.Path == "/spec/containers/0/resources/limits/rdma~1hca" {
 			gotRDMARes = true
 		}
+		if p.Path == "/metadata/annotations" {
+			gotAnnotations = true
+		}
 	}
-	if !gotHostNet || !gotRDMARes {
-		t.Fatalf("expected hostNetwork and rdma/hca patches, got %+v", respFullRDMA.Patches)
+	if gotHostNet || !gotRDMARes || !gotAnnotations {
+		t.Fatalf("expected Multus annotations + rdma/hca without hostNetwork, got hostNet=%v rdma=%v ann=%v patches=%+v",
+			gotHostNet, gotRDMARes, gotAnnotations, respFullRDMA.Patches)
+	}
+
+	// Optional-mode pod smuggling rdma/hca without rdma=true is denied.
+	smuggledOpt := gpuPod.DeepCopy()
+	smuggledOpt.Spec.Containers[0].Resources.Requests[instancetype.ResourceRDMA] = resource.MustParse("1")
+	smuggledOpt.Spec.Containers[0].Resources.Limits[instancetype.ResourceRDMA] = resource.MustParse("1")
+	rawSmuggledOpt, _ := json.Marshal(smuggledOpt)
+	if resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "ext-ai",
+			Object:    runtime.RawExtension{Raw: rawSmuggledOpt},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected Optional-mode pod smuggling rdma/hca without rdma=true to be denied")
+	}
+}
+
+func TestPodMutatorSecurityHardening(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Status:     v1.WorkspaceStatus{Namespace: "team-a", LocalQueue: naming.OndemandQueueName},
+	}
+	itRDMA := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-5090-8x"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("125"),
+			Memory:   resource.MustParse("990Gi"),
+			GPU:      8,
+			GPUModel: "NVIDIA-GeForce-RTX-5090",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:      v1.RDMAModeMultus,
+				Resources: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+				Annotations: map[string]string{
+					"k8s.v1.cni.cncf.io/networks": "spiderpool/hca",
+				},
+			},
+		},
+	}
+	par2, comp2 := int32(2), int32(2)
+	multiJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "dist-job", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelNetworkRDMA: "true"},
+		},
+		Spec: batchv1.JobSpec{Parallelism: &par2, Completions: &comp2},
+	}
+	par1, comp1 := int32(1), int32(1)
+	singleJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "single-job", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelNetworkRDMA: "true"},
+		},
+		Spec: batchv1.JobSpec{Parallelism: &par1, Completions: &comp1},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itRDMA, multiJob, singleJob).Build()
+	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+
+	admitAs := func(user string, p *corev1.Pod) admission.Response {
+		raw, _ := json.Marshal(p)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Namespace: "team-a",
+				UserInfo:  authnv1.UserInfo{Username: user},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+	admit := func(p *corev1.Pod) admission.Response {
+		return admitAs("alice@example.com", p)
+	}
+
+	// Forging kueue.x-k8s.io/managed=true without schedulingGates is denied.
+	if resp := admit(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "forged-kueue", Namespace: "team-a",
+			Labels: map[string]string{
+				naming.LabelInstanceType: "gpu-5090-8x",
+				labelKueueManaged:        "true",
+			},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}); resp.Allowed {
+		t.Fatal("expected forged kueue.x-k8s.io/managed without schedulingGates to be denied")
+	}
+
+	// Direct hostNetwork and nodeName are denied.
+	if resp := admit(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "hostnet-0", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x", naming.LabelNetworkRDMA: "true"},
+		},
+		Spec: corev1.PodSpec{HostNetwork: true, Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}); resp.Allowed {
+		t.Fatal("expected spec.hostNetwork=true to be denied")
+	}
+	if resp := admit(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pinned-0", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x"},
+		},
+		Spec: corev1.PodSpec{NodeName: "mn-10-243-144-51", Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}); resp.Allowed {
+		t.Fatal("expected spec.nodeName to be denied")
+	}
+
+	// Bare Pod and single-replica Job Pod with rdma=true are denied.
+	bareRDMA := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "bare-rdma", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x", naming.LabelNetworkRDMA: "true"},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}
+	if resp := admit(bareRDMA); resp.Allowed {
+		t.Fatal("expected standalone bare Pod with rdma=true to be denied")
+	}
+	isCtrl := true
+	singleJobPod := bareRDMA.DeepCopy()
+	singleJobPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "batch/v1", Kind: "Job", Name: "single-job", Controller: &isCtrl,
+	}}
+	if resp := admitAs(saJobController, singleJobPod); resp.Allowed {
+		t.Fatal("expected single-replica Job Pod with rdma=true to be denied")
+	}
+
+	// Multi-node Job Pod strips forged static IP, overwrites Spiderpool NAD, stamps cni-granted, seccomp, drop NET_RAW.
+	multiJobPod := bareRDMA.DeepCopy()
+	multiJobPod.Annotations = map[string]string{
+		"ipam.spidernet.io/ip":        "10.243.144.1",
+		"k8s.v1.cni.cncf.io/networks": "evil/net",
+	}
+	multiJobPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "batch/v1", Kind: "Job", Name: "dist-job", Controller: &isCtrl,
+	}}
+	resp := admitAs(saJobController, multiJobPod)
+	if !resp.Allowed || len(resp.Patches) == 0 {
+		t.Fatalf("expected multi-node RDMA Job Pod allowed with patches, got allowed=%v result=%+v", resp.Allowed, resp.Result)
+	}
+	var sawNAD, sawGranted, sawRemoveStaticIP, sawSeccomp, sawDropNetRaw bool
+	for _, p := range resp.Patches {
+		if p.Path == "/metadata/annotations/k8s.v1.cni.cncf.io~1networks" && p.Value == "spiderpool/hca" {
+			sawNAD = true
+		}
+		if p.Path == "/metadata/annotations/security.workspace.scclabs.dev~1cni-granted" && p.Value == "true" {
+			sawGranted = true
+		}
+		if p.Operation == "remove" && p.Path == "/metadata/annotations/ipam.spidernet.io~1ip" {
+			sawRemoveStaticIP = true
+		}
+		if p.Path == "/spec/securityContext" {
+			sawSeccomp = true
+		}
+		if p.Path == "/spec/containers/0/securityContext" {
+			sawDropNetRaw = true
+		}
+	}
+	if !sawNAD || !sawGranted || !sawRemoveStaticIP || !sawSeccomp || !sawDropNetRaw {
+		t.Fatalf("missing security patches: nad=%v granted=%v removeStaticIP=%v seccomp=%v dropNetRaw=%v patches=%+v",
+			sawNAD, sawGranted, sawRemoveStaticIP, sawSeccomp, sawDropNetRaw, resp.Patches)
+	}
+
+	// Secondary container or sidecar initContainer stealing GPU/RDMA is denied.
+	always := corev1.ContainerRestartPolicyAlways
+	if resp := admit(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "steal-c2", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main", Image: "ubuntu"},
+				{
+					Name: "steal", Image: "ubuntu",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{instancetype.ResourceGPU: resource.MustParse("1")},
+					},
+				},
+			},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected secondary container requesting nvidia.com/gpu to be denied")
+	}
+	if resp := admit(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "steal-sidecar", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x"},
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{
+				Name: "sidecar", Image: "ubuntu", RestartPolicy: &always,
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{instancetype.ResourceRDMA: resource.MustParse("1")},
+				},
+			}},
+			Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected sidecar initContainer requesting rdma/hca to be denied")
+	}
+
+	// Secondary container exceeding InstanceType CPU is denied; valid sidecar CPU/Mem is deducted from containers[0].
+	if resp := admit(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "overflow-c2", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main", Image: "ubuntu"},
+				{
+					Name: "heavy-sidecar", Image: "ubuntu",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("125")},
+					},
+				},
+			},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected secondary container consuming >= 100% of InstanceType CPU to be denied")
+	}
+
+	sidecarPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "valid-sidecar", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x"},
+		},
+		Spec: corev1.PodSpec{
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("999")},
+			},
+			InitContainers: []corev1.Container{
+				{Name: "prep", Image: "busybox"},
+			},
+			Containers: []corev1.Container{
+				{Name: "main", Image: "ubuntu"},
+				{
+					Name: "logger", Image: "ubuntu",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")},
+						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5")},
+					},
+				},
+			},
+		},
+	}
+	applyInstanceTypeToPod(sidecarPod, itRDMA, false)
+	if sidecarPod.Spec.Resources != nil {
+		t.Fatalf("expected Pod-level spec.resources cleared in Strict mode, got %+v", sidecarPod.Spec.Resources)
+	}
+	if got := sidecarPod.Spec.Containers[0].Resources.Requests.Cpu().MilliValue(); got != 120000 {
+		t.Fatalf("expected primary container CPU deducted to 120000m (125C - 5C), got %dm", got)
+	}
+	if gotInit := sidecarPod.Spec.InitContainers[0].Resources.Requests.Cpu().MilliValue(); gotInit != 120000 {
+		t.Fatalf("expected un-sized initContainer CPU deducted to 120000m, got %dm", gotInit)
+	}
+
+	// Native sidecar initContainer (120C) + regular initContainer (10C) > 125C slice is denied.
+	if resp := admit(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sidecar-init-2x", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x"},
+		},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{
+					Name: "mesh", Image: "envoy", RestartPolicy: &always,
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("120")},
+					},
+				},
+				{
+					Name: "heavy-init", Image: "ubuntu",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10")},
+					},
+				},
+			},
+			Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected sidecar (120C) + regular initContainer (10C) > 125C slice to be denied")
+	}
+
+	// Forging kueue.x-k8s.io/managed=true with non-Kueue schedulingGates is denied.
+	if resp := admit(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fake-gate", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-5090-8x", labelKueueManaged: "true"},
+		},
+		Spec: corev1.PodSpec{
+			SchedulingGates: []corev1.PodSchedulingGate{{Name: "user.io/gate"}},
+			Containers:      []corev1.Container{{Name: "main", Image: "ubuntu"}},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected forged kueue.x-k8s.io/managed with non-Kueue schedulingGate to be denied")
+	}
+
+	// Single-Pod DevBox with rdma=true is denied even when created by trusted devbox-system SA.
+	devboxPod := bareRDMA.DeepCopy()
+	devboxPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "devbox.scclabs.dev/v1alpha1", Kind: "DevBox", Name: "my-devbox", Controller: &isCtrl,
+	}}
+	if resp := admitAs("system:serviceaccount:devbox-system:controller", devboxPod); resp.Allowed {
+		t.Fatal("expected single-Pod DevBox with rdma=true to be denied even for trusted devbox-system SA")
 	}
 }

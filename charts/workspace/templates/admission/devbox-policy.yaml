@@ -1,11 +1,15 @@
 {{- if .Values.admissionPolicy.requireDevBoxInstanceTypeAndQueue }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "devbox-policy" "context" $) }}
+{{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace }}
+{{- $trustedPrefixes := concat (list $releasePrefix) (.Values.admissionPolicy.trustedServiceAccountPrefixes | default (list
+  "system:serviceaccount:workspace-system:"
+  "system:serviceaccount:devbox-system:"
+  "system:serviceaccount:kubeport-system:"
+)) | uniq }}
 {{- /*
-Requires every DevBox in a Workspace namespace to carry an InstanceType and a
-Kueue queue. On UPDATE a rule only fires when the change would break it: an
-object that already violated the rule before this policy existed stays
-editable (finalizers, heartbeat annotations, deletion), but a compliant object
-can no longer drop its instance-type or queue.
+Requires every DevBox in a Strict Workspace namespace to carry an InstanceType
+and a Kueue queue, while forbidding single-Pod DevBoxes from requesting RDMA or
+forging protected CNI/Spiderpool/helper/platform metadata on CREATE or UPDATE.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -30,6 +34,13 @@ spec:
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
+  - name: isTrustedController
+    expression: >-
+      [{{- range $i, $p := $trustedPrefixes }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end }}].exists(p, request.userInfo.username.startsWith(p))
+  - name: instanceTypeOptional
+    expression: >-
+      has(namespaceObject.metadata.labels) &&
+      namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Strict') == 'Optional'
   - name: hasInstanceType
     expression: >-
       (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
@@ -54,14 +65,27 @@ spec:
       !variables.isCreate && has(oldObject.spec.resources) && (has(oldObject.spec.resources.limits) || has(oldObject.spec.resources.requests))
   {{- end }}
   validations:
-  - expression: "variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
+  - expression: "variables.instanceTypeOptional || variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
     message: "DevBox must specify workspace.scclabs.dev/instance-type in metadata.labels or metadata.annotations"
     reason: Invalid
   - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
     message: "DevBox must specify kueue.x-k8s.io/queue-name in metadata.labels"
     reason: Invalid
+  - expression: >-
+      !(has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/rdma'].orValue('') == 'true') &&
+      !(has(object.metadata.annotations) && object.metadata.annotations[?'workspace.scclabs.dev/rdma'].orValue('') == 'true')
+    message: "workspace.scclabs.dev/rdma=true is only permitted on multi-node distributed workloads, not single-Pod DevBoxes"
+    reason: Forbidden
+  - expression: >-
+      variables.isTrustedController || (
+        !(has(object.metadata.labels) && object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') &&
+        !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
+          k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') ||
+          k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/'))))
+    message: "devbox.scclabs.dev/workload-role=helper and CNI/Spiderpool/security.workspace.scclabs.dev/* metadata cannot be set on DevBoxes by tenant callers"
+    reason: Forbidden
   {{- if .Values.admissionPolicy.forbidDevBoxExplicitResources }}
-  - expression: "!variables.hasResources || (!variables.isCreate && variables.hadResources)"
+  - expression: "variables.instanceTypeOptional || !variables.hasResources || (!variables.isCreate && variables.hadResources)"
     message: "DevBox spec.resources must be omitted; resources come from workspace.scclabs.dev/instance-type"
     reason: Invalid
   {{- end }}

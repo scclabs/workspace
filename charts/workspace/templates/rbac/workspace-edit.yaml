@@ -34,6 +34,17 @@ rules:
   - ""
   resources:
   - pods
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
   - pods/log
   - events
   - resourcequotas
@@ -48,7 +59,10 @@ rules:
   - ""
   resources:
   - pods/exec
+  - pods/attach
+  - pods/portforward
   verbs:
+  - get
   - create
 - apiGroups:
   - events.k8s.io
@@ -62,10 +76,23 @@ rules:
   - batch
   resources:
   - jobs
+  - cronjobs
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxes
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
 - apiGroups:
   - trainer.kubeflow.org
   resources:

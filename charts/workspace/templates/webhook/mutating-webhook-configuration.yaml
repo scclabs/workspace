@@ -37,6 +37,19 @@ webhooks:
   reinvocationPolicy: IfNeeded
   rules:
   - apiGroups:
+    - apps
+    apiVersions:
+    - v1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - deployments
+    - replicasets
+    - statefulsets
+    - daemonsets
+    scope: Namespaced
+  - apiGroups:
     - batch
     apiVersions:
     - v1
@@ -45,6 +58,7 @@ webhooks:
     - UPDATE
     resources:
     - jobs
+    - cronjobs
     scope: Namespaced
   - apiGroups:
     - jobset.x-k8s.io
@@ -101,6 +115,27 @@ webhooks:
     - UPDATE
     resources:
     - trainjobs
+    - trainingruntimes
+    scope: Namespaced
+  - apiGroups:
+    - agents.x-k8s.io
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - sandboxes
+    scope: Namespaced
+  - apiGroups:
+    - extensions.agents.x-k8s.io
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - sandboxtemplates
     scope: Namespaced
   - apiGroups:
     - devbox.scclabs.dev
@@ -108,6 +143,7 @@ webhooks:
     - "*"
     operations:
     - CREATE
+    - UPDATE
     resources:
     - devboxes
     scope: Namespaced
