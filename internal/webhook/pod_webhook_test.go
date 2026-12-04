@@ -19,6 +19,8 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -92,7 +94,7 @@ func TestPodMutator(t *testing.T) {
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it, itSub).Build()
-	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -628,7 +630,7 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 		Spec: batchv1.JobSpec{Parallelism: &par2, Completions: &comp2},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA, distJob).Build()
-	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true}
 
 	// Native GPU pod without instance-type: allowed, gets runtimeClassName=nvidia, GPU toleration, default queue.
 	gpuPod := &corev1.Pod{
@@ -1134,5 +1136,135 @@ func TestPodMutatorSecurityHardening(t *testing.T) {
 	}}
 	if resp := admitAs("system:serviceaccount:devbox-system:controller", devboxPod); resp.Allowed {
 		t.Fatal("expected single-Pod DevBox with rdma=true to be denied even for trusted devbox-system SA")
+	}
+}
+
+func TestPodMutatorBasicProfileAndSecurityHardening(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	// Namespace carries workspace.scclabs.dev/instance-type-policy=Optional while Workspace omits spec.compute.
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "oss-ns",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "oss-ns",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "oss-ns"},
+		Status:     v1.WorkspaceStatus{Namespace: "oss-ns"},
+	}
+	badCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-env-cm", Namespace: "oss-ns"},
+		Data:       map[string]string{"NVIDIA_VISIBLE_DEVICES": "all"},
+	}
+	badSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-env-sec", Namespace: "oss-ns"},
+		Data:       map[string][]byte{"VISIBLE_DEVICES": []byte("all")},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, badCM, badSecret).Build()
+	m := &PodMutator{
+		Client:            c,
+		Decoder:           admission.NewDecoder(s),
+		KueueEnabled:      false,
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", true),
+	}
+
+	// Verify explicit empty trusted SA prefixes excludes devbox-system and kubeport-system.
+	if len(m.TrustedSAPrefixes) != 1 || m.TrustedSAPrefixes[0] != "system:serviceaccount:workspace-system:" {
+		t.Fatalf("unexpected explicit empty trusted prefixes: %v", m.TrustedSAPrefixes)
+	}
+
+	admit := func(pod *corev1.Pod) admission.Response {
+		raw, _ := json.Marshal(pod)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Namespace: "oss-ns",
+				UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	// Basic profile (KueueEnabled=false + Namespace Optional label): native Pod allowed without queue-name patch.
+	nativePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "vllm-cpu", Namespace: "oss-ns"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "vllm:latest"}},
+		},
+	}
+	resp := admit(nativePod)
+	if !resp.Allowed {
+		t.Fatalf("expected native Pod allowed via Namespace Optional label, got %+v", resp.Result)
+	}
+	for _, p := range resp.Patches {
+		if strings.Contains(p.Path, "queue-name") || strings.Contains(fmt.Sprint(p.Value), labelKueueQueueName) {
+			t.Fatalf("KueueEnabled=false must not inject queue-name patch: %+v", p)
+		}
+	}
+
+	// 0-GPU Pod requesting runtimeClassName=nvidia is denied.
+	nvidiaRC := runtimeClassNVIDIA
+	zeroGPUNvidia := nativePod.DeepCopy()
+	zeroGPUNvidia.Spec.RuntimeClassName = &nvidiaRC
+	if r := admit(zeroGPUNvidia); r.Allowed {
+		t.Fatal("expected 0-GPU Pod with runtimeClassName=nvidia to be denied")
+	}
+
+	// Pod with explicit NVIDIA_VISIBLE_DEVICES env is denied.
+	envPod := nativePod.DeepCopy()
+	envPod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NVIDIA_VISIBLE_DEVICES", Value: "all"}}
+	if r := admit(envPod); r.Allowed {
+		t.Fatal("expected Pod with NVIDIA_VISIBLE_DEVICES env to be denied")
+	}
+
+	// Pod referencing ConfigMap containing NVIDIA_VISIBLE_DEVICES via envFrom is denied.
+	envFromCM := nativePod.DeepCopy()
+	envFromCM.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{
+		ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-env-cm"}},
+	}}
+	if r := admit(envFromCM); r.Allowed {
+		t.Fatal("expected Pod with envFrom ConfigMap defining NVIDIA_VISIBLE_DEVICES to be denied")
+	}
+
+	// Pod referencing Secret via envFrom prefix forming NVIDIA_VISIBLE_DEVICES is denied.
+	envFromSec := nativePod.DeepCopy()
+	envFromSec.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{
+		Prefix:    "NVIDIA_",
+		SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "gpu-env-sec"}},
+	}}
+	if r := admit(envFromSec); r.Allowed {
+		t.Fatal("expected Pod with envFrom Secret prefix NVIDIA_ + VISIBLE_DEVICES to be denied")
+	}
+
+	// emptyDir with medium=Memory without sizeLimit is denied; with positive sizeLimit is allowed.
+	memVolNoLimit := nativePod.DeepCopy()
+	memVolNoLimit.Spec.Volumes = []corev1.Volume{{
+		Name:         "shm",
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}},
+	}}
+	if r := admit(memVolNoLimit); r.Allowed {
+		t.Fatal("expected emptyDir medium=Memory without sizeLimit to be denied")
+	}
+	shmLimit := resource.MustParse("1Gi")
+	memVolWithLimit := memVolNoLimit.DeepCopy()
+	memVolWithLimit.Spec.Volumes[0].EmptyDir.SizeLimit = &shmLimit
+	if r := admit(memVolWithLimit); !r.Allowed {
+		t.Fatalf("expected emptyDir medium=Memory with sizeLimit allowed, got %+v", r.Result)
+	}
+
+	// Forged workspace.scclabs.dev/* pool toleration is denied.
+	poolTolPod := nativePod.DeepCopy()
+	poolTolPod.Spec.Tolerations = []corev1.Toleration{{
+		Key:      naming.TaintTidalPool,
+		Operator: corev1.TolerationOpExists,
+		Effect:   corev1.TaintEffectNoSchedule,
+	}}
+	if r := admit(poolTolPod); r.Allowed {
+		t.Fatal("expected forged workspace.scclabs.dev/tidal toleration to be denied")
 	}
 }

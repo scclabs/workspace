@@ -101,6 +101,7 @@ rules:
   - workspace-view
   verbs:
   - bind
+{{- if eq (include "workspace.kueueEnabled" .) "true" }}
 - apiGroups:
   - kueue.x-k8s.io
   resources:
@@ -113,6 +114,7 @@ rules:
   - get
   - list
   - watch
+{{- end }}
 ---
 # Restricts Tier 1 platform/manager ServiceAccounts so RoleBinding mutations are
 # allowed only inside Workspace-managed namespaces, only for identity-namespace

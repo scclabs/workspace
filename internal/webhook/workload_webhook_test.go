@@ -19,6 +19,8 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -72,7 +74,7 @@ func TestWorkloadMutatorJobAndRDMA(t *testing.T) {
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itRDMA, itSub).Build()
-	m := &WorkloadMutator{Client: c}
+	m := &WorkloadMutator{Client: c, KueueEnabled: true}
 
 	// Job with top-level instance-type & rdma=true, empty resources, and no queue-name.
 	jobObj := map[string]any{
@@ -424,7 +426,7 @@ func TestWorkloadMutatorOptionalInstanceType(t *testing.T) {
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA).Build()
-	m := &WorkloadMutator{Client: c}
+	m := &WorkloadMutator{Client: c, KueueEnabled: true}
 
 	// Open-source PyTorchJob without queue-name or instance-type: allowed, gets default queue,
 	// default CPU/memory where omitted, nvidia runtimeClassName, and GPU toleration.
@@ -927,7 +929,7 @@ func TestWorkloadMutatorSecurityHardening(t *testing.T) {
 		},
 	}
 	cCron := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itRDMA).Build()
-	mCron := &WorkloadMutator{Client: cCron}
+	mCron := &WorkloadMutator{Client: cCron, KueueEnabled: true}
 	cronJob := map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "CronJob",
@@ -977,5 +979,264 @@ func TestWorkloadMutatorSecurityHardening(t *testing.T) {
 	}
 	if !sawJobTmplQueue {
 		t.Fatalf("expected CronJob queue propagated to spec.jobTemplate.metadata.labels, got patches=%+v", respCron.Patches)
+	}
+}
+
+func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "oss-ai",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "oss-ai",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "oss-ai"},
+		Status:     v1.WorkspaceStatus{Namespace: "oss-ai"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws).Build()
+	m := &WorkloadMutator{
+		Client:            c,
+		KueueEnabled:      false,
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", true),
+	}
+
+	admitAs := func(user string, obj map[string]any) admission.Response {
+		raw, _ := json.Marshal(obj)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: "oss-ai",
+				UserInfo:  authnv1.UserInfo{Username: user},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	// Open-source PyTorchJob in basic profile (KueueEnabled=false, Optional via Namespace label):
+	// allowed, gets nvidia RuntimeClass, NO kueue.x-k8s.io/queue-name injected.
+	ptJob := map[string]any{
+		"apiVersion": "kubeflow.org/v1",
+		"kind":       "PyTorchJob",
+		"metadata":   map[string]any{"name": "ddp-oss", "namespace": "oss-ai"},
+		"spec": map[string]any{
+			"pytorchReplicaSpecs": map[string]any{
+				"Master": map[string]any{
+					"replicas": 1,
+					"template": map[string]any{
+						"spec": map[string]any{
+							"containers": []any{map[string]any{
+								"name":  "pytorch",
+								"image": "nvcr.io/nvidia/pytorch:24.07-py3",
+								"resources": map[string]any{
+									"limits": map[string]any{"nvidia.com/gpu": "1"},
+								},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	resp := admitAs("alice@example.com", ptJob)
+	if !resp.Allowed {
+		t.Fatalf("expected open-source PyTorchJob allowed in basic mode, got %+v", resp.Result)
+	}
+	for _, p := range resp.Patches {
+		if strings.Contains(p.Path, "queue-name") || strings.Contains(fmt.Sprint(p.Value), labelKueueQueueName) {
+			t.Fatalf("basic mode (KueueEnabled=false) must not inject queue-name: %+v", p)
+		}
+	}
+
+	// 0-GPU Deployment specifying runtimeClassName=nvidia is denied.
+	badDeploy := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "cpu-sneak", "namespace": "oss-ai"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"runtimeClassName": runtimeClassNVIDIA,
+					"containers":       []any{map[string]any{"name": "app", "image": "ubuntu"}},
+				},
+			},
+		},
+	}
+	if r := admitAs("alice@example.com", badDeploy); r.Allowed {
+		t.Fatal("expected 0-GPU Deployment with runtimeClassName=nvidia to be denied")
+	}
+
+	// Deployment with NVIDIA_VISIBLE_DEVICES env is denied.
+	badEnvDeploy := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "env-sneak", "namespace": "oss-ai"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{map[string]any{
+						"name":  "app",
+						"image": "ubuntu",
+						"env":   []any{map[string]any{"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}},
+					}},
+				},
+			},
+		},
+	}
+	if r := admitAs("alice@example.com", badEnvDeploy); r.Allowed {
+		t.Fatal("expected Deployment with NVIDIA_VISIBLE_DEVICES env to be denied")
+	}
+
+	// Tenant Job with forged workspace.scclabs.dev/tidal toleration is denied;
+	// Kueue controller patching it when KueueEnabled=true is allowed.
+	tidalJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "tidal-sneak", "namespace": "oss-ai"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"restartPolicy": "Never",
+					"tolerations": []any{map[string]any{
+						"key":      naming.TaintTidalPool,
+						"operator": "Exists",
+						"effect":   "NoSchedule",
+					}},
+					"containers": []any{map[string]any{"name": "app", "image": "ubuntu"}},
+				},
+			},
+		},
+	}
+	if r := admitAs("alice@example.com", tidalJob); r.Allowed {
+		t.Fatal("expected tenant Job with workspace.scclabs.dev/tidal toleration to be denied")
+	}
+	m.KueueEnabled = true
+	if r := admitAs("system:serviceaccount:kueue-system:kueue-controller-manager", tidalJob); !r.Allowed {
+		t.Fatalf("expected kueue-system controller to be allowed to patch tidal toleration, got %+v", r.Result)
+	}
+
+	// Subsequent UPDATE by tenant or job-controller keeping existing Kueue-injected tidal toleration is allowed,
+	// while adding a new pool toleration on UPDATE is denied.
+	rawOld, _ := json.Marshal(tidalJob)
+	updatedJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata": map[string]any{
+			"name":      "tidal-sneak",
+			"namespace": "oss-ai",
+			"labels":    map[string]any{"user-tag": "v1"},
+		},
+		"spec": tidalJob["spec"],
+	}
+	rawUpdated, _ := json.Marshal(updatedJob)
+	if r := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Namespace: "oss-ai",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			OldObject: runtime.RawExtension{Raw: rawOld},
+			Object:    runtime.RawExtension{Raw: rawUpdated},
+		},
+	}); !r.Allowed {
+		t.Fatalf("expected UPDATE keeping existing Kueue tidal toleration to be allowed, got %+v", r.Result)
+	}
+
+	addedTolJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "tidal-sneak", "namespace": "oss-ai"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"restartPolicy": "Never",
+					"tolerations": []any{
+						map[string]any{"key": naming.TaintTidalPool, "operator": "Exists", "effect": "NoSchedule"},
+						map[string]any{"key": naming.TaintIaaSSpotPool, "operator": "Exists", "effect": "NoSchedule"},
+					},
+					"containers": []any{map[string]any{"name": "app", "image": "ubuntu"}},
+				},
+			},
+		},
+	}
+	rawAddedTol, _ := json.Marshal(addedTolJob)
+	if r := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Namespace: "oss-ai",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			OldObject: runtime.RawExtension{Raw: rawOld},
+			Object:    runtime.RawExtension{Raw: rawAddedTol},
+		},
+	}); r.Allowed {
+		t.Fatal("expected UPDATE adding new workspace.scclabs.dev/iaas-spot toleration as tenant to be denied")
+	}
+
+	// tidal-draining is unconditionally forbidden even for kueue-system.
+	drainingJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "drain-sneak", "namespace": "oss-ai"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"restartPolicy": "Never",
+					"tolerations": []any{map[string]any{
+						"key":      naming.TaintTidalDraining,
+						"operator": "Exists",
+						"effect":   "NoSchedule",
+					}},
+					"containers": []any{map[string]any{"name": "app", "image": "ubuntu"}},
+				},
+			},
+		},
+	}
+	if r := admitAs("system:serviceaccount:kueue-system:kueue-controller-manager", drainingJob); r.Allowed {
+		t.Fatal("expected workspace.scclabs.dev/tidal-draining toleration to be unconditionally forbidden")
+	}
+
+	// PriorityClass: basic (KueueEnabled=false) allows non-system custom classes; ai (KueueEnabled=true) requires kp-*.
+	customPrioJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "custom-prio", "namespace": "oss-ai"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"restartPolicy":     "Never",
+					"priorityClassName": "user-batch-standard",
+					"containers":        []any{map[string]any{"name": "app", "image": "ubuntu"}},
+				},
+			},
+		},
+	}
+	if r := admitAs("alice@example.com", customPrioJob); r.Allowed {
+		t.Fatal("expected non-kp PriorityClass to be denied when KueueEnabled=true")
+	}
+	m.KueueEnabled = false
+	if r := admitAs("alice@example.com", customPrioJob); !r.Allowed {
+		t.Fatalf("expected non-system PriorityClass to be allowed when KueueEnabled=false, got %+v", r.Result)
+	}
+	sysPrioJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "sys-prio", "namespace": "oss-ai"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"restartPolicy":     "Never",
+					"priorityClassName": "system-cluster-critical",
+					"containers":        []any{map[string]any{"name": "app", "image": "ubuntu"}},
+				},
+			},
+		},
+	}
+	if r := admitAs("alice@example.com", sysPrioJob); r.Allowed {
+		t.Fatal("expected system-* PriorityClass to be denied even when KueueEnabled=false")
 	}
 }

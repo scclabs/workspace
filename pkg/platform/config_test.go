@@ -18,11 +18,13 @@ func TestDefaults(t *testing.T) {
 	if c.Ingress.Port != 443 {
 		t.Errorf("default ingress port = %d, want 443", c.Ingress.Port)
 	}
-	if c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
+	if c.InstanceTypes.DefaultPolicy != "Strict" ||
+		c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
 		c.InstanceTypes.IncludeCPUModelInName || c.InstanceTypes.RDMA.Mode != "IB" {
 		t.Errorf("defaults: %+v", c.InstanceTypes)
 	}
-	if c.Network.SandboxNamespace != "agent-sandbox-system" {
+	if c.Network.SandboxNamespace != "agent-sandbox-system" ||
+		len(c.Network.DefaultEgressDenyCIDRs) != 1 || c.Network.DefaultEgressDenyCIDRs[0] != "169.254.169.254/32" {
 		t.Errorf("defaults: %+v", c.Network)
 	}
 	if c.PodSecurity.Enforce != "privileged" || c.PodSecurity.Audit != "baseline" || c.PodSecurity.Warn != "baseline" {
@@ -172,5 +174,31 @@ observability:
 		if _, err := Parse([]byte("observability:\n  metricsGatewayURL: \"" + bad + "\"\n")); err == nil {
 			t.Fatalf("metricsGatewayURL %q must be rejected", bad)
 		}
+	}
+}
+
+func TestBasicProfileConfigOptions(t *testing.T) {
+	cfg, err := Parse([]byte(`
+instanceTypes:
+  defaultPolicy: Optional
+network:
+  sandboxNamespace: ""
+  defaultEgressDenyCIDRs: []
+`))
+	if err != nil {
+		t.Fatalf("Parse basic profile config failed: %v", err)
+	}
+	if cfg.InstanceTypes.DefaultPolicy != "Optional" {
+		t.Fatalf("defaultPolicy = %q, want Optional", cfg.InstanceTypes.DefaultPolicy)
+	}
+	if cfg.Network.SandboxNamespace != "" {
+		t.Fatalf("explicit empty sandboxNamespace = %q, want empty", cfg.Network.SandboxNamespace)
+	}
+	if len(cfg.Network.DefaultEgressDenyCIDRs) != 0 {
+		t.Fatalf("explicit empty defaultEgressDenyCIDRs = %v, want empty", cfg.Network.DefaultEgressDenyCIDRs)
+	}
+
+	if _, err := Parse([]byte("instanceTypes:\n  defaultPolicy: Invalid\n")); err == nil {
+		t.Fatal("expected invalid defaultPolicy to fail Parse")
 	}
 }

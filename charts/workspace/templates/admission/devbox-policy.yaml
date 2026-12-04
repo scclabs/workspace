@@ -1,11 +1,6 @@
-{{- if .Values.admissionPolicy.requireDevBoxInstanceTypeAndQueue }}
+{{- if eq (include "workspace.requireDevBoxPolicy" .) "true" }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "devbox-policy" "context" $) }}
-{{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace }}
-{{- $trustedPrefixes := concat (list $releasePrefix) (.Values.admissionPolicy.trustedServiceAccountPrefixes | default (list
-  "system:serviceaccount:workspace-system:"
-  "system:serviceaccount:devbox-system:"
-  "system:serviceaccount:kubeport-system:"
-)) | uniq }}
+{{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- /*
 Requires every DevBox in a Strict Workspace namespace to carry an InstanceType
 and a Kueue queue, while forbidding single-Pod DevBoxes from requesting RDMA or
@@ -36,7 +31,7 @@ spec:
     expression: "request.operation == 'CREATE'"
   - name: isTrustedController
     expression: >-
-      [{{- range $i, $p := $trustedPrefixes }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end }}].exists(p, request.userInfo.username.startsWith(p))
+      [{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
   - name: instanceTypeOptional
     expression: >-
       has(namespaceObject.metadata.labels) &&

@@ -58,6 +58,7 @@ type queueReconcileResult struct {
 	allocatedGPUs      map[string]int32
 	guaranteedByFamily map[string]int32
 	kueueApplied       bool
+	kueueReason        string
 	kueueMsg           string
 }
 
@@ -110,6 +111,21 @@ func (r *WorkspaceReconciler) reconcileQueues(
 		}
 	}
 
+	if !r.Kueue && !r.ResourcePoolEnabled {
+		if len(ws.Spec.ResourcePools) > 0 {
+			return res, &poolAccessError{
+				reason: "ResourcePoolDisabled",
+				msg:    "spec.resourcePools requires the resource pool controller to be enabled",
+			}
+		}
+		res.defaultCQ = ""
+		res.defaultLQ = ""
+		res.kueueApplied = false
+		res.kueueReason = "Disabled"
+		res.kueueMsg = "kueue and resource pool controllers are disabled"
+		return res, nil
+	}
+
 	var (
 		nodes corev1.NodeList
 		pools v1.ResourcePoolList
@@ -117,7 +133,7 @@ func (r *WorkspaceReconciler) reconcileQueues(
 	if err := r.List(ctx, &nodes); err != nil {
 		return res, fmt.Errorf("list nodes: %w", err)
 	}
-	if err := r.List(ctx, &pools); err != nil {
+	if err := r.List(ctx, &pools); err != nil && (r.ResourcePoolEnabled || !meta.IsNoMatchError(err)) {
 		return res, fmt.Errorf("list resourcepools: %w", err)
 	}
 
@@ -153,6 +169,7 @@ func (r *WorkspaceReconciler) reconcileQueues(
 		slices.SortFunc(statuses, func(a, b v1.QueueStatus) int { return cmp.Compare(a.Name, b.Name) })
 		res.queues = statuses
 		res.kueueApplied = false
+		res.kueueReason = "KueueNotInstalled"
 		res.kueueMsg = "kueue API not installed; logical queues recorded in status only"
 		return res, nil
 	}
@@ -344,6 +361,9 @@ func (r *WorkspaceReconciler) deleteAllWorkspaceClusterQueues(
 	ctx context.Context,
 	ws *v1.Workspace,
 ) error {
+	if !r.Kueue {
+		return nil
+	}
 	cqs := &unstructured.UnstructuredList{}
 	cqs.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ClusterQueueList"))
 	if err := r.List(ctx, cqs, client.MatchingLabels{naming.LabelWorkspace: ws.Name}); err != nil {

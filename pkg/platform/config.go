@@ -87,6 +87,9 @@ type OptionalInstanceTypeGuardrails struct {
 // InstanceTypes controls system resource reservation and naming style when
 // deriving InstanceType flavors from compute nodes.
 type InstanceTypes struct {
+	// DefaultPolicy sets the cluster-wide fallback InstanceTypePolicy ("Strict" or "Optional")
+	// when a Workspace omits spec.compute.instanceTypePolicy. Defaults to "Strict".
+	DefaultPolicy string `json:"defaultPolicy,omitempty"`
 	// Reserved is kept back on every node for the system before slicing.
 	Reserved struct {
 		CPU    resource.Quantity `json:"cpu"`
@@ -120,6 +123,10 @@ type Network struct {
 	// AllowedEgressCIDRs lists internal IP CIDR blocks (e.g. private registry,
 	// object storage, K8s API endpoints) allowed when egress is restricted.
 	AllowedEgressCIDRs []string `json:"allowedEgressCIDRs,omitempty"`
+	// DefaultEgressDenyCIDRs lists IPv4 CIDRs denied by default on every workspace's
+	// outbound traffic when omitted in config (defaults to ["169.254.169.254/32"] to
+	// block cloud instance metadata services). Set to [] explicitly to disable defaults.
+	DefaultEgressDenyCIDRs []string `json:"defaultEgressDenyCIDRs,omitempty"`
 }
 
 // Storage configures project trash retention defaults.
@@ -234,8 +241,26 @@ func Parse(data []byte) (*Config, error) {
 	if err := yaml.Unmarshal(data, c); err != nil {
 		return nil, fmt.Errorf("parse platform config: %w", err)
 	}
+	var rawPresence struct {
+		Network *struct {
+			SandboxNamespace *string `json:"sandboxNamespace"`
+		} `json:"network"`
+	}
+	if len(data) > 0 {
+		_ = yaml.Unmarshal(data, &rawPresence)
+	}
 	if c.Ingress.Port == 0 {
 		c.Ingress.Port = 443
+	}
+	c.InstanceTypes.DefaultPolicy = strings.TrimSpace(c.InstanceTypes.DefaultPolicy)
+	if c.InstanceTypes.DefaultPolicy == "" {
+		c.InstanceTypes.DefaultPolicy = "Strict"
+	}
+	if c.InstanceTypes.DefaultPolicy != "Strict" && c.InstanceTypes.DefaultPolicy != "Optional" {
+		return nil, fmt.Errorf(
+			"invalid instanceTypes.defaultPolicy %q: must be Strict or Optional",
+			c.InstanceTypes.DefaultPolicy,
+		)
 	}
 	defaultQuantity(&c.InstanceTypes.Reserved.CPU, "2")
 	defaultQuantity(&c.InstanceTypes.Reserved.Memory, "16Gi")
@@ -261,8 +286,12 @@ func Parse(data []byte) (*Config, error) {
 	if c.Network.DNSNamespace == "" {
 		c.Network.DNSNamespace = "kube-system"
 	}
-	if c.Network.SandboxNamespace == "" {
+	sandboxExplicit := rawPresence.Network != nil && rawPresence.Network.SandboxNamespace != nil
+	if c.Network.SandboxNamespace == "" && !sandboxExplicit {
 		c.Network.SandboxNamespace = "agent-sandbox-system"
+	}
+	if c.Network.DefaultEgressDenyCIDRs == nil {
+		c.Network.DefaultEgressDenyCIDRs = []string{"169.254.169.254/32"}
 	}
 	if c.Storage.DefaultTrashRetention == "" {
 		c.Storage.DefaultTrashRetention = "168h"

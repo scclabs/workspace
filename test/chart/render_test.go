@@ -22,6 +22,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -260,4 +261,180 @@ func TestChartRejectsInvalidIdentityNamespaces(t *testing.T) {
 			}
 		})
 	}
+}
+
+func managerContainerArgs(t *testing.T, objs []*unstructured.Unstructured) []string {
+	t.Helper()
+	for _, u := range objs {
+		if u.GetKind() != "Deployment" {
+			continue
+		}
+		containers, found, err := unstructured.NestedSlice(u.Object, "spec", "template", "spec", "containers")
+		if err != nil || !found || len(containers) == 0 {
+			t.Fatalf("manager Deployment missing containers: found=%v err=%v", found, err)
+		}
+		c0, ok := containers[0].(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected container type %T", containers[0])
+		}
+		rawArgs, _, _ := unstructured.NestedStringSlice(c0, "args")
+		return rawArgs
+	}
+	t.Fatal("manager Deployment not found in rendered manifests")
+	return nil
+}
+
+func containsArg(args []string, want string) bool {
+	return slices.Contains(args, want)
+}
+
+func TestChartDualProfileRendering(t *testing.T) {
+	t.Run("basic-profile-defaults", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system", "--set", "profile=basic")
+		assertUniqueResources(t, objs)
+
+		args := managerContainerArgs(t, objs)
+		for _, want := range []string{
+			"--enable-kueue=false",
+			"--enable-resourcepool-controller=false",
+			"--accounts-namespace=workspace-accounts",
+			"--managers-namespace=workspace-managers",
+		} {
+			if !containsArg(args, want) {
+				t.Errorf("basic profile missing manager arg %q; got %v", want, args)
+			}
+		}
+
+		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-policy") != nil {
+			t.Error("basic profile must not render devbox-policy")
+		}
+		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy") != nil {
+			t.Error("basic profile must not render workload-queue-policy when kueue is disabled")
+		}
+
+		cm := findObject(objs, "ConfigMap", "workspace-system", "workspace-platform")
+		if cm == nil {
+			t.Fatal("basic profile must render ConfigMap/workspace-platform")
+		}
+		cfgYAML, _, _ := unstructured.NestedString(cm.Object, "data", "config.yaml")
+		if !strings.Contains(cfgYAML, "defaultPolicy: Optional") {
+			t.Errorf("basic profile platform ConfigMap missing defaultPolicy: Optional:\n%s", cfgYAML)
+		}
+		if !strings.Contains(cfgYAML, `sandboxNamespace: ""`) {
+			t.Errorf("basic profile platform ConfigMap missing empty sandboxNamespace:\n%s", cfgYAML)
+		}
+
+		tenantVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")
+		if tenantVAP == nil {
+			t.Fatal("basic profile must still render tenant-policy")
+		}
+		tenantRaw, _ := tenantVAP.MarshalJSON()
+		tenantStr := string(tenantRaw)
+		for _, forbidden := range []string{"kueue.x-k8s.io/queue-name", "devbox-system", "kubeport-system", "not-helper-pod"} {
+			if strings.Contains(tenantStr, forbidden) {
+				t.Errorf("basic profile tenant-policy must not contain %q", forbidden)
+			}
+		}
+		for _, required := range []string{
+			"system:serviceaccount:workspace-accounts:",
+			"system:serviceaccount:workspace-managers:",
+			"!has(request.subResource) || request.subResource != 'resize'",
+		} {
+			if !strings.Contains(tenantStr, required) {
+				t.Errorf("basic profile tenant-policy missing %q", required)
+			}
+		}
+
+		for _, roleName := range []string{
+			"workspace-external-runner",
+			"project-member-edit",
+			"project-member-view",
+			"workspace-platform-client",
+		} {
+			cr := findObject(objs, "ClusterRole", "", roleName)
+			if cr == nil {
+				t.Fatalf("expected ClusterRole/%s in basic profile", roleName)
+			}
+			crRaw, _ := cr.MarshalJSON()
+			for _, forbidden := range []string{"devbox.scclabs.dev", "agents.x-k8s.io", "kueue.x-k8s.io"} {
+				if strings.Contains(string(crRaw), forbidden) {
+					t.Errorf("basic profile ClusterRole/%s must not include %q", roleName, forbidden)
+				}
+			}
+		}
+	})
+
+	t.Run("basic-profile-with-webhook-explicit-empty-trusted-prefixes", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "profile=basic",
+			"--set", "webhook.enabled=true",
+			"--set", "webhook.caBundle=dGVzdA==",
+		)
+		assertUniqueResources(t, objs)
+		args := managerContainerArgs(t, objs)
+		if !containsArg(args, "--trusted-sa-prefixes=") {
+			t.Errorf("basic profile with webhook must pass explicit empty --trusted-sa-prefixes=; got %v", args)
+		}
+	})
+
+	t.Run("basic-profile-kueue-enabled-custom-identity-namespaces", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "profile=basic",
+			"--set", "kueue.enabled=true",
+			"--set", "identity.accountsNamespace=tenant-ids",
+			"--set", "identity.managersNamespace=platform-ids",
+		)
+		assertUniqueResources(t, objs)
+		qVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy")
+		if qVAP == nil {
+			t.Fatal("expected workload-queue-policy when kueue.enabled=true")
+		}
+		qRaw, _ := qVAP.MarshalJSON()
+		for _, want := range []string{
+			"system:serviceaccount:tenant-ids:",
+			"system:serviceaccount:platform-ids:",
+		} {
+			if !strings.Contains(string(qRaw), want) {
+				t.Errorf("workload-queue-policy missing identity namespace exclusion %q", want)
+			}
+		}
+	})
+
+	t.Run("ai-profile-defaults", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
+		assertUniqueResources(t, objs)
+		args := managerContainerArgs(t, objs)
+		if containsArg(args, "--enable-kueue=false") || containsArg(args, "--enable-resourcepool-controller=false") {
+			t.Errorf("ai profile must keep kueue and resourcePool enabled; got %v", args)
+		}
+		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-policy") == nil {
+			t.Error("ai profile must render devbox-policy")
+		}
+		qVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy")
+		if qVAP == nil {
+			t.Fatal("ai profile must render workload-queue-policy")
+		}
+		qRaw, _ := qVAP.MarshalJSON()
+		for _, want := range []string{
+			"system:serviceaccount:workspace-accounts:",
+			"system:serviceaccount:workspace-managers:",
+			"cronjobs",
+			"o.kind in ['JobSet', 'TrainJob'",
+		} {
+			if !strings.Contains(string(qRaw), want) {
+				t.Errorf("ai profile workload-queue-policy missing %q", want)
+			}
+		}
+	})
+
+	t.Run("invalid-profile-rejected", func(t *testing.T) {
+		if _, err := exec.LookPath("helm"); err != nil {
+			t.Skip("helm binary not found in PATH")
+		}
+		chartDir := filepath.Join("..", "..", "charts", "workspace")
+		cmd := exec.Command("helm", "template", "testrel", chartDir, "--namespace", "workspace-system", "--set", "profile=invalid")
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected invalid profile to fail helm template, got success:\n%s", string(out))
+		}
+	})
 }

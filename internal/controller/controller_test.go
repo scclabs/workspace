@@ -212,6 +212,28 @@ var _ = Describe("workspace operator", Ordered, func() {
 		ws.Spec.Network.EgressMode = v1.EgressModeAllowAll
 		ws.Spec.Network.EgressAllowCIDRs = nil
 		Expect(k8sClient.Update(ctx, ws)).To(Succeed())
+		// Default platform IMDS egress deny keeps the NetworkPolicy active even when unrestricted.
+		Eventually(func() string {
+			np := &networkingv1.NetworkPolicy{}
+			if get(np, ns, naming.NetworkPolicyName)() != nil {
+				return ""
+			}
+			return fmt.Sprint(np.Spec.Egress)
+		}, timeout, interval).Should(ContainSubstring("169.254.169.254/32"))
+
+		// Clearing platform defaultEgressDenyCIDRs removes the NetworkPolicy when fully unrestricted.
+		cm := &corev1.ConfigMap{}
+		Expect(get(cm, configNamespace, platform.ConfigMapName)()).To(Succeed())
+		origConfig := cm.Data[platform.ConfigKey]
+		cm.Data[platform.ConfigKey] = origConfig + "  defaultEgressDenyCIDRs: []\n"
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		DeferCleanup(func() {
+			curCM := &corev1.ConfigMap{}
+			if get(curCM, configNamespace, platform.ConfigMapName)() == nil {
+				curCM.Data[platform.ConfigKey] = origConfig
+				_ = k8sClient.Update(ctx, curCM)
+			}
+		})
 		Eventually(func() bool {
 			return apierrors.IsNotFound(get(&networkingv1.NetworkPolicy{}, ns, naming.NetworkPolicyName)())
 		}, timeout, interval).Should(BeTrue())

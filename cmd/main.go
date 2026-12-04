@@ -152,6 +152,13 @@ func main() {
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
+	trustedSAPrefixesSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "trusted-sa-prefixes" {
+			trustedSAPrefixesSet = true
+		}
+	})
+
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
 	disableHTTP2 := func(c *tls.Config) {
@@ -277,6 +284,7 @@ func main() {
 			RESTMapper:              mgr.GetRESTMapper(),
 			Config:                  cfg,
 			Kueue:                   kueue,
+			ResourcePoolEnabled:     enableResourcePoolController,
 			Harbor:                  harborClient,
 			PlatformClientSA:        platformClientSA,
 			PlatformClientNamespace: platform.Namespace(),
@@ -308,7 +316,7 @@ func main() {
 		}
 	}
 	if enableWebhook {
-		trustedPrefixes := wswebhook.BuildTrustedSAPrefixes(platform.Namespace(), trustedSAPrefixesCSV)
+		trustedPrefixes := wswebhook.BuildTrustedSAPrefixes(platform.Namespace(), trustedSAPrefixesCSV, trustedSAPrefixesSet)
 		identityNamespaces := []string{accountsNamespace, managersNamespace}
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		ws := mgr.GetWebhookServer()
@@ -317,6 +325,7 @@ func main() {
 				Client:             mgr.GetAPIReader(),
 				Decoder:            decoder,
 				Config:             cfg,
+				KueueEnabled:       kueue,
 				TrustedSAPrefixes:  trustedPrefixes,
 				IdentityNamespaces: identityNamespaces,
 			},
@@ -325,6 +334,7 @@ func main() {
 			Handler: &wswebhook.WorkloadMutator{
 				Client:             mgr.GetAPIReader(),
 				Config:             cfg,
+				KueueEnabled:       kueue,
 				TrustedSAPrefixes:  trustedPrefixes,
 				IdentityNamespaces: identityNamespaces,
 			},

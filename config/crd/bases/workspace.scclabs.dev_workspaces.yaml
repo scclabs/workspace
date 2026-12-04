@@ -124,10 +124,10 @@ spec:
                     type: array
                     x-kubernetes-list-type: atomic
                   instanceTypePolicy:
-                    default: Strict
                     description: |-
                       instanceTypePolicy controls whether workloads in this workspace must resolve an
-                      InstanceType ("Strict", default) or may declare native Kubernetes resources ("Optional").
+                      InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
+                      Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
                     enum:
                     - Strict
                     - Optional
@@ -292,6 +292,14 @@ spec:
                       Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
+                  maxGPUs:
+                    description: |-
+                      maxGPUs optionally caps total GPU requests (requests.nvidia.com/gpu) across
+                      the workspace namespace via native ResourceQuota. Leave nil when Kueue manages
+                      GPU quotas; set 0 to forbid GPU requests or a positive integer to cap them.
+                    format: int32
+                    minimum: 0
+                    type: integer
                   maxMemory:
                     anyOf:
                     - type: integer

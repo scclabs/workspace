@@ -63,8 +63,16 @@ var (
 		"node-role.kubernetes.io/control-plane",
 		"node-role.kubernetes.io/master",
 		"CriticalAddonsOnly",
+		naming.TaintTidalDraining,
+		naming.TaintNodeWarming,
 	}
 )
+
+type tenantPodValidateOpts struct {
+	kueueEnabled         bool
+	allowPoolTolerations bool
+	existingPoolTols     []corev1.Toleration
+}
 
 // WorkloadMutator injects the Workspace default Kueue queue onto root workloads
 // (Job, JobSet, MPIJob, PyTorchJob, TrainJob, DevBox), pre-populates
@@ -75,6 +83,9 @@ type WorkloadMutator struct {
 	Client client.Reader
 	// Config optionally provides platform-wide Optional-mode resource guardrails.
 	Config *platform.Loader
+	// KueueEnabled controls whether default kueue.x-k8s.io/queue-name labels are
+	// injected onto root workloads.
+	KueueEnabled bool
 	// TrustedSAPrefixes optionally overrides the controller ServiceAccount
 	// prefixes exempted from tenant PodSpec privilege checks.
 	TrustedSAPrefixes []string
@@ -93,7 +104,7 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		return admission.Allowed("deleting workload is exempt")
 	}
 
-	ws, skip, err := lookupWorkspaceForAdmission(ctx, m.Client, req.Namespace)
+	ws, nsObj, skip, err := lookupWorkspaceForAdmission(ctx, m.Client, req.Namespace)
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
@@ -115,26 +126,27 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		}
 	}
 
-	changed := false
 	hasParent := hasParentWorkloadOwner(obj.GetOwnerReferences())
-	isHelper := trusted && obj.GetLabels()[labelWorkloadRole] == workloadRoleHelper
-	isTrustedServing := trusted && isServingWorkloadKind(obj.GetKind())
-	// Only stamp kueue.x-k8s.io/queue-name on root batch/queued workloads; child
-	// JobSets of TrainJobs, child Jobs of JobSets, helper Jobs, template-only CRDs,
-	// and platform-owned serving controllers do not take a top-level queue label.
-	if !hasParent && !isTemplateOnlyKind(obj.GetKind()) && !isHelper && !isTrustedServing {
-		if ensureTopLevelQueueLabel(obj, workspaceDefaultQueue(ws)) {
-			changed = true
-		}
-	}
+	changed := m.maybeInjectTopLevelQueue(obj, ws, hasParent, trusted)
 
 	defaultIT := ""
 	if ws != nil && ws.Spec.Compute != nil {
 		defaultIT = ws.Spec.Compute.DefaultInstanceType
 	}
-	optionalIT := isOptionalInstanceType(ws)
+	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
+	if cfgErr != nil {
+		return admission.Errored(http.StatusInternalServerError, cfgErr)
+	}
+	optionalIT := isOptionalInstanceType(ws, nsObj, cfg)
+	valOpts := tenantPodValidateOpts{
+		kueueEnabled:         m.KueueEnabled,
+		allowPoolTolerations: m.KueueEnabled && strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:"),
+	}
+	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
+		valOpts.existingPoolTols = collectExistingPoolTolerations(req.OldObject.Raw)
+	}
 
-	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, obj, trusted, defaultIT, optionalIT)
+	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, req.Namespace, obj, trusted, defaultIT, optionalIT, valOpts)
 	if err != nil {
 		return admission.Denied(err.Error())
 	}
@@ -156,6 +168,21 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 
 func (m *WorkloadMutator) isTrustedCaller(username string) bool {
 	return isTrustedCallerWithPrefixes(username, m.TrustedSAPrefixes)
+}
+
+func (m *WorkloadMutator) maybeInjectTopLevelQueue(
+	obj *unstructured.Unstructured,
+	ws *v1.Workspace,
+	hasParent bool,
+	trusted bool,
+) bool {
+	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(obj.GetKind()) {
+		return false
+	}
+	if trusted && (obj.GetLabels()[labelWorkloadRole] == workloadRoleHelper || isServingWorkloadKind(obj.GetKind())) {
+		return false
+	}
+	return ensureTopLevelQueueLabel(obj, workspaceDefaultQueue(ws))
 }
 
 func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
@@ -275,10 +302,12 @@ func isProtectedKey(kind string, key string) bool {
 
 func (m *WorkloadMutator) applyWorkloadInstanceType(
 	ctx context.Context,
+	namespace string,
 	obj *unstructured.Unstructured,
 	trusted bool,
 	defaultIT string,
 	optionalIT bool,
+	valOpts tenantPodValidateOpts,
 ) (bool, bool, error) {
 	topLabels := obj.GetLabels()
 	topAnns := obj.GetAnnotations()
@@ -301,7 +330,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 
 	if obj.GetKind() == kindTrainJob {
 		if !trusted {
-			if oErr := validateTrainJobOverrides(obj.Object); oErr != nil {
+			if oErr := validateTrainJobOverrides(ctx, m.Client, namespace, obj.Object, valOpts); oErr != nil {
 				return false, false, oErr
 			}
 		}
@@ -325,7 +354,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	changed := false
 	anyRDMA := topRDMA
 	for _, tmpl := range templates {
-		mutated, tmplRDMA, mErr := m.mutatePodTemplate(ctx, tmpl, topLabels, topAnns, defaultIT, optionalIT, trusted)
+		mutated, tmplRDMA, mErr := m.mutatePodTemplate(ctx, namespace, tmpl, topLabels, topAnns, defaultIT, optionalIT, trusted, valOpts)
 		if mErr != nil {
 			return false, false, mErr
 		}
@@ -498,7 +527,7 @@ func decodeTrainJobResourcesPerNode(root map[string]any) (corev1.ResourceRequire
 	return res, true, nil
 }
 
-func validateTrainJobOverrides(root map[string]any) error {
+func validateTrainJobOverrides(ctx context.Context, c client.Reader, namespace string, root map[string]any, valOpts tenantPodValidateOpts) error {
 	overrides, found, err := unstructured.NestedSlice(root, "spec", "podTemplateOverrides")
 	if err != nil {
 		return fmt.Errorf("read spec.podTemplateOverrides: %w", err)
@@ -531,7 +560,10 @@ func validateTrainJobOverrides(root map[string]any) error {
 		if err := json.Unmarshal(b, &ps); err != nil {
 			return fmt.Errorf("unmarshal podTemplateOverrides spec: %w", err)
 		}
-		if err := validateTenantPodTemplateSpec(&ps); err != nil {
+		if err := validateTenantPodTemplateSpec(&ps, valOpts); err != nil {
+			return err
+		}
+		if err := validateForbiddenEnvFrom(ctx, c, namespace, &ps); err != nil {
 			return err
 		}
 	}
@@ -596,11 +628,13 @@ func (m *WorkloadMutator) validateOptionalTrainJob(
 
 func (m *WorkloadMutator) mutatePodTemplate(
 	ctx context.Context,
+	namespace string,
 	tmpl map[string]any,
 	topLabels, topAnns map[string]string,
 	defaultIT string,
 	optionalIT bool,
 	trustedCaller bool,
+	valOpts tenantPodValidateOpts,
 ) (bool, bool, error) {
 	tmplLabels := stringMapAt(tmpl, "metadata", "labels")
 	tmplAnns := stringMapAt(tmpl, "metadata", "annotations")
@@ -631,7 +665,10 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	}
 
 	if !trustedCaller {
-		if err := validateTenantPodTemplateSpec(&podSpec); err != nil {
+		if err := validateTenantPodTemplateSpec(&podSpec, valOpts); err != nil {
+			return false, false, err
+		}
+		if err := validateForbiddenEnvFrom(ctx, m.Client, namespace, &podSpec); err != nil {
 			return false, false, err
 		}
 	}
@@ -677,6 +714,11 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	// Defer CNI/Spiderpool injection to PodMutator so direct user-authored
 	// CNI annotations or spec.hostNetwork=true on workload templates is always rejected.
 	applyInstanceTypeToPodSpec(&podSpec, &tmplAnns, it, rdmaRequested, false)
+	if !trustedCaller {
+		if err := validateFinalRuntimeClass(&podSpec); err != nil {
+			return false, false, err
+		}
+	}
 
 	if len(tmplAnns) > 0 {
 		setStringMapAt(tmpl, tmplAnns, "metadata", "annotations")
@@ -725,6 +767,11 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	if err != nil {
 		return false, false, err
 	}
+	if !trustedCaller {
+		if err := validateFinalRuntimeClass(podSpec); err != nil {
+			return false, false, err
+		}
+	}
 	labelChanged := false
 	if rdmaRequested && tmplLabels[naming.LabelNetworkRDMA] == "" {
 		if tmplLabels == nil {
@@ -752,7 +799,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	return true, rdmaRequested, nil
 }
 
-func validateTenantPodTemplateSpec(ps *corev1.PodSpec) error {
+func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpts) error {
 	if ps.HostNetwork {
 		return fmt.Errorf("spec.hostNetwork is forbidden in Workspace namespaces; enable Multus/Spiderpool RDMA via %s=true on a multi-node workload", naming.LabelNetworkRDMA)
 	}
@@ -765,28 +812,122 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec) error {
 	if ps.RuntimeClassName != nil && !slices.Contains(allowedRuntimeClasses, *ps.RuntimeClassName) {
 		return fmt.Errorf("runtimeClassName %q is not allowed in Workspace namespaces", *ps.RuntimeClassName)
 	}
-	if !slices.Contains(allowedPriorityClasses, ps.PriorityClassName) {
-		return fmt.Errorf("priorityClassName %q is not allowed in Workspace namespaces", ps.PriorityClassName)
+	if err := validateTenantPriorityClass(ps.PriorityClassName, opts.kueueEnabled); err != nil {
+		return err
 	}
-	for i := range ps.Tolerations {
-		tol := &ps.Tolerations[i]
+	if err := validateTenantTolerations(ps.Tolerations, opts); err != nil {
+		return err
+	}
+	if err := validateTenantPodSecurityContext(ps.SecurityContext); err != nil {
+		return err
+	}
+	if err := validateTenantVolumes(ps.Volumes); err != nil {
+		return err
+	}
+	for i := range ps.InitContainers {
+		if err := validateTenantContainer(&ps.InitContainers[i]); err != nil {
+			return err
+		}
+	}
+	for i := range ps.Containers {
+		if err := validateTenantContainer(&ps.Containers[i]); err != nil {
+			return err
+		}
+	}
+	return validateTenantEphemeralContainers(ps.EphemeralContainers)
+}
+
+func validateTenantPriorityClass(name string, kueueEnabled bool) error {
+	if kueueEnabled {
+		if !slices.Contains(allowedPriorityClasses, name) {
+			return fmt.Errorf("priorityClassName %q is not allowed in Workspace namespaces", name)
+		}
+		return nil
+	}
+	if strings.HasPrefix(name, "system-") {
+		return fmt.Errorf("priorityClassName %q is reserved for Kubernetes system components", name)
+	}
+	return nil
+}
+
+func validateTenantTolerations(tolerations []corev1.Toleration, opts tenantPodValidateOpts) error {
+	for i := range tolerations {
+		tol := &tolerations[i]
 		if tol.Key == "" && tol.Operator == corev1.TolerationOpExists {
 			return fmt.Errorf("wildcard Exists toleration is forbidden in Workspace namespaces")
 		}
 		if slices.Contains(forbiddenTolerationKeys, tol.Key) {
 			return fmt.Errorf("toleration for %q is forbidden in Workspace namespaces", tol.Key)
 		}
-	}
-	if err := validateTenantPodSecurityContext(ps.SecurityContext); err != nil {
-		return err
-	}
-	for i := range ps.Volumes {
-		if !isAllowedVolume(&ps.Volumes[i]) {
-			return fmt.Errorf("volume %q uses a forbidden volume source in Workspace namespaces", ps.Volumes[i].Name)
+		if strings.HasPrefix(tol.Key, "workspace.scclabs.dev/") &&
+			!opts.allowPoolTolerations && !slices.Contains(opts.existingPoolTols, *tol) {
+			return fmt.Errorf("toleration for %q is platform-managed and forbidden in Workspace namespaces", tol.Key)
 		}
 	}
-	for _, c := range append(ps.InitContainers, ps.Containers...) {
-		if err := validateTenantContainer(&c); err != nil {
+	return nil
+}
+
+func collectExistingPoolTolerations(oldRaw []byte) []corev1.Toleration {
+	oldObj := &unstructured.Unstructured{}
+	if err := json.Unmarshal(oldRaw, &oldObj.Object); err != nil {
+		return nil
+	}
+	var out []corev1.Toleration
+	appendFromSpec := func(rawSpec any) {
+		if rawSpec == nil {
+			return
+		}
+		b, err := json.Marshal(rawSpec)
+		if err != nil {
+			return
+		}
+		var ps corev1.PodSpec
+		if err := json.Unmarshal(b, &ps); err != nil {
+			return
+		}
+		for _, t := range ps.Tolerations {
+			if strings.HasPrefix(t.Key, "workspace.scclabs.dev/") && !slices.Contains(out, t) {
+				out = append(out, t)
+			}
+		}
+	}
+	for _, tmpl := range collectPodTemplates(oldObj.Object) {
+		appendFromSpec(tmpl["spec"])
+	}
+	if overrides, found, _ := unstructured.NestedSlice(oldObj.Object, "spec", "podTemplateOverrides"); found {
+		for _, item := range overrides {
+			if ov, ok := item.(map[string]any); ok {
+				appendFromSpec(ov["spec"])
+			}
+		}
+	}
+	return out
+}
+
+func validateTenantVolumes(volumes []corev1.Volume) error {
+	for i := range volumes {
+		v := &volumes[i]
+		if !isAllowedVolume(v) {
+			return fmt.Errorf("volume %q uses a forbidden volume source in Workspace namespaces", v.Name)
+		}
+		if v.EmptyDir != nil && v.EmptyDir.Medium == corev1.StorageMediumMemory {
+			if v.EmptyDir.SizeLimit == nil || v.EmptyDir.SizeLimit.Sign() <= 0 {
+				return fmt.Errorf("volume %q: emptyDir with medium=Memory must specify a positive sizeLimit", v.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func validateTenantEphemeralContainers(containers []corev1.EphemeralContainer) error {
+	for i := range containers {
+		ec := &containers[i]
+		if err := validateTenantContainer(&corev1.Container{
+			Name:            ec.Name,
+			Env:             ec.Env,
+			EnvFrom:         ec.EnvFrom,
+			SecurityContext: ec.SecurityContext,
+		}); err != nil {
 			return err
 		}
 	}
@@ -826,6 +967,16 @@ func validateTenantContainer(c *corev1.Container) error {
 	for i := range c.Ports {
 		if c.Ports[i].HostPort != 0 {
 			return fmt.Errorf("container %q: hostPort is forbidden in Workspace namespaces", c.Name)
+		}
+	}
+	for i := range c.Env {
+		if isForbiddenNVIDIAEnvName(c.Env[i].Name) {
+			return fmt.Errorf("container %q: env %q is forbidden in Workspace namespaces", c.Name, c.Env[i].Name)
+		}
+	}
+	for i := range c.EnvFrom {
+		if isForbiddenNVIDIAEnvPrefix(c.EnvFrom[i].Prefix) {
+			return fmt.Errorf("container %q: envFrom prefix %q is forbidden in Workspace namespaces", c.Name, c.EnvFrom[i].Prefix)
 		}
 	}
 	sc := c.SecurityContext

@@ -89,6 +89,12 @@ spec:
         - --health-probe-bind-address=:{{ .Values.manager.healthProbe.port }}
         - --accounts-namespace={{ include "workspace.accountsNamespace" . }}
         - --managers-namespace={{ include "workspace.managersNamespace" . }}
+        {{- if eq (include "workspace.kueueEnabled" .) "false" }}
+        - --enable-kueue=false
+        {{- end }}
+        {{- if eq (include "workspace.resourcePoolEnabled" .) "false" }}
+        - --enable-resourcepool-controller=false
+        {{- end }}
         {{- if .Values.rbac.platformClient.enabled }}
         - --platform-client-sa={{ .Values.rbac.platformClient.name | default "workspace-platform-client" }}
         {{- end }}
@@ -96,9 +102,7 @@ spec:
         - --enable-webhook
         - --webhook-port={{ .Values.webhook.port | default 9443 }}
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
-        {{- with .Values.admissionPolicy.trustedServiceAccountPrefixes }}
-        - {{ printf "--trusted-sa-prefixes=%s" (join "," .) | quote }}
-        {{- end }}
+        - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
         {{- end }}
         {{- if and .Values.harbor .Values.harbor.url }}
         - --harbor-url={{ .Values.harbor.url }}

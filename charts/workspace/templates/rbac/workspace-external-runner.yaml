@@ -153,6 +153,7 @@ rules:
   - update
   - patch
   - delete
+{{- if eq (include "workspace.isBasicProfile" .) "false" }}
 - apiGroups:
   - agents.x-k8s.io
   resources:
@@ -191,6 +192,8 @@ rules:
   - update
   - patch
   - delete
+{{- end }}
+{{- if eq (include "workspace.kueueEnabled" .) "true" }}
 - apiGroups:
   - kueue.x-k8s.io
   resources:
@@ -200,4 +203,5 @@ rules:
   - get
   - list
   - watch
+{{- end }}
 {{- end }}

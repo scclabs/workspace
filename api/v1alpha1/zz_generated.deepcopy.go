@@ -573,6 +573,11 @@ func (in *WorkspaceQuota) DeepCopyInto(out *WorkspaceQuota) {
 		x := (*in).DeepCopy()
 		*out = &x
 	}
+	if in.MaxGPUs != nil {
+		in, out := &in.MaxGPUs, &out.MaxGPUs
+		*out = new(int32)
+		**out = **in
+	}
 	if in.MaxStorage != nil {
 		in, out := &in.MaxStorage, &out.MaxStorage
 		x := (*in).DeepCopy()

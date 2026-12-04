@@ -101,12 +101,18 @@ Workspace ──► CohortProjectionReconciler ──► Kueue ResourceFlavor + 
 Chart 位于 `charts/workspace`，发布到 `oci://ghcr.io/scclabs/charts`：
 
 ```bash
+# 自研 AI 平台增强模式（默认 profile=ai）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --namespace workspace-system --create-namespace \
   --set harbor.url=https://harbor.example.com \
   --set harbor.clusterName=bz1-dev1 \
   --set harbor.existingSecret=workspace-harbor \
   --set webhook.enabled=true --set certManager.enabled=true
+
+# 通用 K8s + 开源训练/推理模式（profile=basic：无 Kueue/ResourcePool/DevBox 依赖，原生 ResourceQuota + Optional 规格）
+helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
+  --namespace workspace-system --create-namespace \
+  --set profile=basic --set webhook.enabled=true --set certManager.enabled=true
 ```
 
 默认安装内容：CRD（`crd.enabled=true`，卸载保留）、Deployment（1 副本，`--leader-elect`）、ServiceAccount、ClusterRole/ClusterRoleBinding、metrics Service（`:8443`，TLS + 鉴权）、DevBox `ValidatingAdmissionPolicy`。
@@ -130,6 +136,9 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
+| `profile` | `ai` | 部署模式：`ai`（全栈自研 AI 平台增强）或 `basic`（通用 K8s + 开源训练/推理：关闭 Kueue 与 ResourcePool 控制器、移除 `DevBox`/`kubeport` 特权耦合、默认 `instanceTypes.defaultPolicy: Optional`） |
+| `kueue.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；同时联动 `tenant-policy` 队列门控与 `workload-queue-policy` |
+| `resourcePool.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；关闭后不运行节点池/硬件探测/Cohort 控制器 |
 | `manager.enabled` | `true` | 为 `false` 时只装 CRD 与 RBAC |
 | `manager.replicas` | `1` | 多副本需保持 `--leader-elect` |
 | `manager.image.repository` / `tag` | `ghcr.io/scclabs/workspace` / Chart `appVersion` | |
@@ -148,11 +157,11 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | `secure=false` 走明文 HTTP |
 | `certManager.enabled` / `issuerRef` | `false` / Issuer/空 | 空名称时生成 chart 内自签 Issuer |
 | `webhook.enabled` / `port` / `secretName` / `caBundle` / `failurePolicy` | `false` / `9443` / 生成名 / 空 / `Fail` | `enabled=true` 时要求 cert-manager 或 `caBundle` |
-| `admissionPolicy.requireDevBoxInstanceTypeAndQueue` | `true` | 要求租户命名空间内的 DevBox 声明 InstanceType 与队列 |
+| `admissionPolicy.requireDevBoxInstanceTypeAndQueue` | `null`（`ai: true`，`basic: false`） | 要求租户命名空间内的 DevBox 声明 InstanceType 与队列 |
 | `admissionPolicy.forbidDevBoxExplicitResources` | `false` | 同时拒绝手填 `spec.resources` |
-| `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户零信任安全策略：强制 Kueue 队列与 `instance-type`、全面禁止 `hostNetwork`/特权容器/`hostPath`/`hostPID`/`spec.nodeName`/Service `externalIPs`、仅跨节点满卡任务允许 Multus/Spiderpool 或 IB `rdma=true` |
-| `admissionPolicy.requireKueueOnStandalonePods` | `true` | 要求非父级挂起型 Pod 创建时携带 Kueue `managed` 与 `schedulingGates`，防止绕过配额 |
-| `admissionPolicy.trustedServiceAccountPrefixes` | `[workspace-system, devbox-system, kubeport-system]` | 豁免租户策略的受信任平台控制器 ServiceAccount 前缀（自动追加 release 命名空间） |
+| `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户零信任安全策略：全面禁止 `hostNetwork`/特权容器/`hostPath`/`hostPID`/`spec.nodeName`/0 卡 `nvidia` RuntimeClass/`NVIDIA_VISIBLE_DEVICES`/`emptyDir: Memory` 无 `sizeLimit`/`workspace.scclabs.dev/*` 污点容忍/Service `externalIPs`；`kueue.enabled=true` 时同步启用根工作负载 `workload-queue-policy` |
+| `admissionPolicy.requireKueueOnStandalonePods` | `null`（跟随 `kueue.enabled`） | 要求非父级挂起型 Pod 创建时携带 Kueue `managed` 与 `schedulingGates`，防止绕过配额 |
+| `admissionPolicy.trustedServiceAccountPrefixes` | `null`（`ai`: `[workspace-system, devbox-system, kubeport-system]`，`basic`: `[]`） | 豁免租户策略的受信任平台控制器 ServiceAccount 前缀（自动追加 release 命名空间；显式设为 `[]` 可清空额外前缀） |
 | `admissionPolicy.tenantPolicyActions` | `[Deny]` | 灰度期可设为 `[Warn, Audit]` |
 | `admissionPolicy.failurePolicy` | `Fail` | |
 | `prometheus.enabled` | `false` | 渲染 ServiceMonitor（需 prometheus-operator） |
@@ -221,6 +230,7 @@ gateway:
   name: ""                        # 空表示未使用 Gateway API
   namespace: ""
 instanceTypes:
+  defaultPolicy: Strict           # Strict（默认）| Optional（profile=basic 时自动默认为 Optional）
   reserved:
     cpu: "2"                      # 自动切片时每节点预留
     memory: 16Gi
@@ -239,10 +249,11 @@ instanceTypes:
     defaultMemory: 1Gi
 network:
   dnsNamespace: kube-system
-  sandboxNamespace: agent-sandbox-system
+  sandboxNamespace: agent-sandbox-system   # 显式设 "" 可关闭（profile=basic 默认关闭）
   systemNamespaces: [ingress-nginx, kubeport-system]
   allowedEgressNamespaces: [harbor, kubeport-system]
   allowedEgressCIDRs: ["10.96.0.0/12"]
+  defaultEgressDenyCIDRs: ["169.254.169.254/32"]   # 默认封禁云主机 IMDS；显式设 [] 关闭
 storage:
   defaultTrashRetention: 168h
 podSecurity:
@@ -260,6 +271,7 @@ observability:
 | `defaultHotSpareNodes` | 未设置（按 0 处理） | 未声明 `spec.hotSpareNodes` 的按需池的 N+1 热备 |
 | `ingress.domain` / `port` | 空 / `443` | 出口为 `Allowlist`/`DenyAll` 时放行 Ingress 端口到 host/remote-node/cluster 实体 |
 | `gateway.name` / `namespace` | 空 | 非空时视为启用 Gateway API，把网关命名空间加入入站/出站白名单 |
+| `instanceTypes.defaultPolicy` | `Strict` | `Workspace` 未显式设置 `spec.compute.instanceTypePolicy` 时的集群级兜底策略（`Strict` / `Optional`）；已有 CR 内已落库的 `Strict` 需显式改为 `Optional` |
 | `instanceTypes.reserved` | `2C` / `16Gi` | 自动切片前扣除的系统预留 |
 | `instanceTypes.includeCPUModelInName` | `false` | CPU 规格名包含型号并绑定 `nodeSelector` |
 | `instanceTypes.rdma` | `IB`（配 `annotations` 时为 `Multus`） | 自动生成满卡 RDMA 规格时的默认设置 |
@@ -443,6 +455,7 @@ spec:
     maxPods: 128
     # maxCPU: "64"                # 可选，Optional 模式下建议设置，限制 Namespace 总 CPU requests
     # maxMemory: 512Gi            # 可选，Optional 模式下建议设置，限制 Namespace 总内存 requests
+    # maxGPUs: 8                  # 可选，无 Kueue 时用原生 ResourceQuota 限制 requests.nvidia.com/gpu（0 表示禁卡）
     maxStorage: 4Ti
     storageClasses:
       - storageClassName: shared-vast-cs
@@ -472,6 +485,7 @@ spec:
 | `resourcePools` | 空 | 非空时校验池存在（否则 `Ready=False`），并把 `ClusterQueue` 收窄到这些池的 Flavor |
 | `storagePools` | 空 | 非空时通过 `ResourceQuota` 把其他 StorageClass 的 PVC 数置 0 |
 | `quota.maxPods` | `0` | `0` 表示不限 |
+| `quota.maxGPUs` | 空 | 可选，非空时写入原生 `ResourceQuota` 的 `requests.nvidia.com/gpu`（`0` 禁卡；Kueue 模式下保持留空） |
 | `quota.maxStorage` | 空 | 写入 `requests.storage` |
 | `quota.storageClasses[]` | 空 | 按 StorageClass 限制 `requests.storage` 与 `persistentvolumeclaims` |
 | `compute.guarantees[]` | 空 | 按 (`gpuModel`,`rdma`) 声明保底、借用上限、出借上限 |
@@ -576,7 +590,8 @@ Online ──drainStartCron──► PreDrain ──窗口结束──► Draini
    - 合并 `nodeSelector` 与 `tolerations`（不覆盖已有值）；
    - NVIDIA 规格（`nvidia.com/gpu`）缺省时设置 `runtimeClassName: nvidia`。
 3. **RDMA**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与 Multus/Spiderpool CNI 注解；全面禁止 `spec.hostNetwork: true` 与手写 CNI/Spiderpool 注解，单副本或非 RDMA 规格声明 `rdma=true` 会被拒绝。
-4. **优先级**：按业务等级选择 `kp-*` PriorityClass。
+4. **优先级**：`profile=ai`（开启 Kueue）下按业务等级选择 `kp-*` PriorityClass；`profile=basic`（关闭 Kueue）允许使用集群自定义 PriorityClass（禁止 `system-*`）。
+   - **开源原生接入（`profile=basic` 或单 Workspace 设 `instanceTypePolicy: Optional`）**：租户可直接提交原生 `Deployment`/`Job` 与开源 `PyTorchJob`/`MPIJob`/`RayJob`/`JobSet`/`LeaderWorkerSet`/vLLM 并手写 `resources`（建议在 `Workspace.spec.quota` 中配置 `maxCPU`/`maxMemory`/`maxGPUs`）；若存量 `Workspace` 已落库 `instanceTypePolicy: Strict`，切换时需在 CR 上显式改为 `Optional`。`kueue.enabled=true` 时，`workload-queue-policy` 会在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate`）的 `kueue.x-k8s.io/queue-name` 标签。
 5. **分级 Kubeconfig 签发与吊销（`kubectl-ws`，基于 `ServiceAccount + TokenRequest`）**：
    编译 CLI：`make build-cli` 生成 `bin/kubectl-ws`（放入 `$PATH` 后作为 `kubectl ws` 插件调用；安装前可用 `kubectl plugin list` 检查是否与社区同名插件冲突）：
    - **全局平台 / 所有 Workspace 管理员（Tier 1，仅集群管理员执行）**：
@@ -701,7 +716,7 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 | --- | --- |
 | `Ready=False (NamespaceConflict)` | 目标 Namespace 已存在且 `workspace.scclabs.dev/name` 不是该 Workspace |
 | `Ready=False` 且提示 `resource pool ... does not exist` | `spec.resourcePools` 引用了不存在的池 |
-| `QueuesProjected=False (KueueNotInstalled)` | 集群缺少 Kueue `v1beta2`，或 `--enable-kueue=false` |
+| `QueuesProjected=False (KueueNotInstalled` / `Disabled)` | 集群缺少 Kueue `v1beta2`，或关闭了 Kueue / ResourcePool（如 `profile=basic` 或 `--enable-kueue=false`） |
 | `NetworkIsolationReady` 为 `DegradedNoCilium` | 配置了 `egressAllowDomains` 但没有 Cilium |
 | Pod 被 Webhook 拒绝 | InstanceType 不存在，或在非 RDMA 规格上声明 `rdma=true` |
 | DevBox 创建被拒 | 缺少 instance-type 或 queue 标签（见第 7 节） |
