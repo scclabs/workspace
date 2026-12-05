@@ -173,42 +173,20 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 		return 0, fmt.Errorf("ensure build namespace %s: %w", bns, err)
 	}
 
-	pullPerms := []harbor.Permission{
-		{
-			Kind:      harborKindProj,
-			Namespace: proj.Name,
-			Access:    []harbor.Access{{Resource: harborResRepo, Action: harborActionPull}},
-		},
-	}
-	if cfg.PublicProject != "" && cfg.PublicProject != proj.Name {
-		pullPerms = append(pullPerms, harbor.Permission{
-			Kind:      harborKindProj,
-			Namespace: cfg.PublicProject,
-			Access:    []harbor.Access{{Resource: harborResRepo, Action: harborActionPull}},
-		})
-	}
+	pullPerms := harborPullPermissions(proj.Name, cfg.PublicProject)
 	pullRequeue, err := r.reconcileRobotSecret(ctx, ws, ns, naming.RegistryPullSecretName, robotBase+"-pull", pullPerms)
 	if err != nil {
 		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "PullSecretFailed", err.Error())
 		return 0, fmt.Errorf("reconcile pull robot secret: %w", err)
 	}
 
-	saRequeue, err := r.ensureDefaultSAPullSecret(ctx, ns, naming.RegistryPullSecretName)
+	saRequeue, err := ensureDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, naming.RegistryPullSecretName)
 	if err != nil {
 		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "ServiceAccountPatchFailed", err.Error())
 		return 0, fmt.Errorf("patch default serviceaccount imagePullSecrets: %w", err)
 	}
 
-	pushPerms := []harbor.Permission{
-		{
-			Kind:      harborKindProj,
-			Namespace: proj.Name,
-			Access: []harbor.Access{
-				{Resource: harborResRepo, Action: harborActionPull},
-				{Resource: harborResRepo, Action: harborActionPush},
-			},
-		},
-	}
+	pushPerms := harborPushPermissions(proj.Name)
 	pushRequeue, err := r.reconcileRobotSecret(ctx, ws, bns, naming.RegistryPushSecretName, robotBase+"-push", pushPerms)
 	if err != nil {
 		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "PushSecretFailed", err.Error())
@@ -239,11 +217,15 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 // this workspace owns it and it is empty. A non-empty project is retained so
 // workspace deletion never blocks on (or silently destroys) stored images.
 func (r *WorkspaceReconciler) finalizeRegistry(ctx context.Context, ws *v1.Workspace, ns string) error {
+	return r.finalizeRegistryWithOptions(ctx, ws, ns, false)
+}
+
+func (r *WorkspaceReconciler) finalizeRegistryWithOptions(ctx context.Context, ws *v1.Workspace, ns string, deleteSecrets bool) error {
 	if r.Harbor == nil {
 		return nil
 	}
 	log := logf.FromContext(ctx)
-	if err := r.revokeRegistryCredentials(ctx, ws, ns, false); err != nil {
+	if err := r.revokeRegistryCredentials(ctx, ws, ns, deleteSecrets); err != nil {
 		return err
 	}
 	if ws.Spec.Registry == nil || ws.Spec.Registry.DeletionPolicy != v1.DeletionDelete ||
@@ -281,37 +263,17 @@ func (r *WorkspaceReconciler) finalizeRegistry(ctx context.Context, ws *v1.Works
 func (r *WorkspaceReconciler) revokeRegistryCredentials(
 	ctx context.Context, ws *v1.Workspace, ns string, deleteSecrets bool,
 ) error {
-	log := logf.FromContext(ctx)
 	bns := naming.BuildNamespace(ns)
 	for _, target := range []types.NamespacedName{
 		{Namespace: ns, Name: naming.RegistryPullSecretName},
 		{Namespace: bns, Name: naming.RegistryPushSecretName},
 	} {
-		sec := &corev1.Secret{}
-		err := r.APIReader.Get(ctx, target, sec)
-		if apierrors.IsNotFound(err) {
-			continue
-		}
-		if err != nil {
+		if err := revokeHarborRobotSecret(ctx, r.Client, r.apiReader(), r.Harbor, ws.Name, target, deleteSecrets); err != nil {
 			return err
-		}
-		for _, key := range []string{naming.AnnotationRobotID, naming.AnnotationRobotPrevID} {
-			id, _ := strconv.ParseInt(sec.Annotations[key], 10, 64)
-			if id > 0 {
-				if err := r.Harbor.DeleteRobot(ctx, id); err != nil {
-					return fmt.Errorf("revoke harbor robot %d for %s: %w", id, target, err)
-				}
-				log.Info("Revoked Harbor robot", "workspace", ws.Name, "robotID", id)
-			}
-		}
-		if deleteSecrets {
-			if err := r.Delete(ctx, sec); client.IgnoreNotFound(err) != nil {
-				return err
-			}
 		}
 	}
 	if deleteSecrets {
-		return r.removeDefaultSAPullSecret(ctx, ns, naming.RegistryPullSecretName)
+		return removeDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, naming.RegistryPullSecretName)
 	}
 	return nil
 }
@@ -366,11 +328,7 @@ func workspaceRegistryOwner(clusterName string, ws *v1.Workspace) string {
 	if id == "" {
 		id = ws.Name
 	}
-	cluster := strings.TrimSpace(clusterName)
-	if cluster == "" {
-		return id
-	}
-	return cluster + "/" + id
+	return formatRegistryOwner(clusterName, id)
 }
 
 func harborRobotBaseName(projectName, clusterName string) string {
@@ -416,120 +374,9 @@ func (r *WorkspaceReconciler) reconcileRobotSecret(
 	ns, secretName, robotPrefix string,
 	perms []harbor.Permission,
 ) (time.Duration, error) {
-	log := logf.FromContext(ctx)
-	cfg := r.Harbor.Config()
-	now := r.now()
-
-	cur := &corev1.Secret{}
-	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: secretName}, cur)
-	exists := true
-	if apierrors.IsNotFound(err) {
-		exists = false
-		cur = nil
-	} else if err != nil {
-		return 0, err
-	}
-
-	var requeue time.Duration
-	if exists {
-		prevID, retireAt := parsePendingRetirement(cur.Annotations)
-		if prevID > 0 {
-			if !now.Before(retireAt) {
-				if err := r.Harbor.DeleteRobot(ctx, prevID); err != nil {
-					return 0, fmt.Errorf("retire previous harbor robot %d: %w", prevID, err)
-				}
-				log.Info("Retired previous Harbor robot slot", "workspace", ws.Name, "secret", secretName, "robotID", prevID)
-				if err := r.clearRetirementAnnotations(ctx, cur); err != nil {
-					return 0, err
-				}
-			} else {
-				requeue = retireAt.Sub(now)
-			}
-		}
-	}
-
-	needsProvision := !exists || len(cur.Data[corev1.DockerConfigJsonKey]) == 0
-	var curSlot string
-	var curID int64
-	if !needsProvision {
-		curSlot = cur.Annotations[naming.AnnotationRobotSlot]
-		curID, _ = strconv.ParseInt(cur.Annotations[naming.AnnotationRobotID], 10, 64)
-		curRobotName := cur.Annotations[naming.AnnotationRobotName]
-		exp, parseErr := time.Parse(time.RFC3339, cur.Annotations[naming.AnnotationRobotExpiresAt])
-		if parseErr != nil {
-			needsProvision = true
-		} else if !strings.HasSuffix(curRobotName, "$"+robotPrefix+"-"+curSlot) &&
-			!strings.HasSuffix(curRobotName, "+"+robotPrefix+"-"+curSlot) &&
-			curRobotName != robotPrefix+"-"+curSlot {
-			// Project name or cluster robot prefix changed; rotate immediately.
-			needsProvision = true
-		} else {
-			rotateWindow := time.Duration(float64(cfg.RobotTTL) * cfg.RotationThreshold)
-			if exp.Sub(now) <= rotateWindow {
-				needsProvision = true
-			}
-		}
-	}
-	if !needsProvision {
-		return requeue, nil
-	}
-
-	nextSlot := robotSlotA
-	if curSlot == robotSlotA {
-		nextSlot = robotSlotB
-	}
-	shortName := robotPrefix + "-" + nextSlot
-	robot, err := r.Harbor.CreateRobot(ctx, harbor.CreateRobotRequest{
-		Name:        shortName,
-		Description: fmt.Sprintf("Managed by workspace operator for %s (slot %s)", ws.Name, nextSlot),
-		Level:       "system",
-		Permissions: perms,
-	})
-	if err != nil {
-		return 0, err
-	}
-
-	dockerCfg, err := harbor.DockerConfigJSON(r.Harbor.RegistryHost(), robot.Name, robot.Secret)
-	if err != nil {
-		return 0, err
-	}
-
-	annotations := map[string]string{
-		naming.AnnotationRobotSlot:      nextSlot,
-		naming.AnnotationRobotName:      robot.Name,
-		naming.AnnotationRobotID:        strconv.FormatInt(robot.ID, 10),
-		naming.AnnotationRobotExpiresAt: robot.ExpiresAt.UTC().Format(time.RFC3339),
-	}
-	if curID > 0 && curID != robot.ID {
-		retireAt := now.Add(cfg.RotationGracePeriod)
-		annotations[naming.AnnotationRobotPrevID] = strconv.FormatInt(curID, 10)
-		annotations[naming.AnnotationRobotPrevRetireAt] = retireAt.UTC().Format(time.RFC3339)
-		requeue = minPositiveDuration(requeue, cfg.RotationGracePeriod)
-	}
-
-	if err := apply(ctx, r.Client, &corev1.Secret{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        secretName,
-			Namespace:   ns,
-			Labels:      workspaceLabels(ws),
-			Annotations: annotations,
-		},
-		Type: corev1.SecretTypeDockerConfigJson,
-		Data: map[string][]byte{corev1.DockerConfigJsonKey: dockerCfg},
-	}); err != nil {
-		return 0, err
-	}
-	log.Info("Provisioned Harbor robot Secret",
-		"workspace", ws.Name, "namespace", ns, "secret", secretName, "slot", nextSlot, "robot", robot.Name)
-	return requeue, nil
-}
-
-func (r *WorkspaceReconciler) clearRetirementAnnotations(ctx context.Context, cur *corev1.Secret) error {
-	orig := cur.DeepCopy()
-	delete(cur.Annotations, naming.AnnotationRobotPrevID)
-	delete(cur.Annotations, naming.AnnotationRobotPrevRetireAt)
-	return r.Patch(ctx, cur, client.MergeFrom(orig))
+	return reconcileHarborRobotSecret(
+		ctx, r.Client, r.apiReader(), r.Harbor, r.now(), ws.Name, ns, secretName, robotPrefix, workspaceLabels(ws), perms,
+	)
 }
 
 func parsePendingRetirement(ann map[string]string) (int64, time.Time) {
@@ -545,45 +392,6 @@ func parsePendingRetirement(ann map[string]string) (int64, time.Time) {
 		return id, time.Time{}
 	}
 	return id, t
-}
-
-func (r *WorkspaceReconciler) ensureDefaultSAPullSecret(ctx context.Context, ns, secretName string) (time.Duration, error) {
-	sa := &corev1.ServiceAccount{}
-	if err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: defaultServiceAccount}, sa); err != nil {
-		if apierrors.IsNotFound(err) {
-			return 2 * time.Second, nil
-		}
-		return 0, err
-	}
-	for _, ref := range sa.ImagePullSecrets {
-		if ref.Name == secretName {
-			return 0, nil
-		}
-	}
-	orig := sa.DeepCopy()
-	sa.ImagePullSecrets = append(sa.ImagePullSecrets, corev1.LocalObjectReference{Name: secretName})
-	// ServiceAccount.imagePullSecrets has no merge key, so any patch replaces
-	// the whole list; the optimistic lock keeps concurrent writers' entries.
-	return 0, r.Patch(ctx, sa, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}), registrySAFieldOwner)
-}
-
-func (r *WorkspaceReconciler) removeDefaultSAPullSecret(ctx context.Context, ns, secretName string) error {
-	sa := &corev1.ServiceAccount{}
-	if err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: defaultServiceAccount}, sa); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	orig := sa.DeepCopy()
-	kept := sa.ImagePullSecrets[:0]
-	for _, ref := range sa.ImagePullSecrets {
-		if ref.Name != secretName {
-			kept = append(kept, ref)
-		}
-	}
-	if len(kept) == len(orig.ImagePullSecrets) {
-		return nil
-	}
-	sa.ImagePullSecrets = kept
-	return r.Patch(ctx, sa, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}), registrySAFieldOwner)
 }
 
 func minPositiveDuration(ds ...time.Duration) time.Duration {

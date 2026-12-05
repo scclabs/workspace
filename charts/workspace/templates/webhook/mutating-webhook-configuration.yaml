@@ -1,6 +1,11 @@
-{{- if .Values.webhook.enabled }}
+{{- if eq (include "workspace.webhookEnabled" .) "true" }}
 {{- if not (or .Values.certManager.enabled .Values.webhook.caBundle) }}
 {{- fail "webhook.enabled requires certManager.enabled=true or webhook.caBundle; without a CA the API server cannot call the admission webhooks and workloads in Workspace namespaces would be rejected" }}
+{{- end }}
+{{- $legacy := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
+{{- $variants := list (dict "suffix" "" "wlPrefix" "00" "podPrefix" "01" "legacy" false) }}
+{{- if $legacy }}
+{{- $variants = append $variants (dict "suffix" "-legacy" "wlPrefix" "02" "podPrefix" "03" "legacy" true) }}
 {{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
@@ -16,24 +21,34 @@ metadata:
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "workspace.resourceName" (dict "suffix" "serving-cert" "context" $) }}
   {{- end }}
 webhooks:
-- name: 00-mworkload.workspace.scclabs.dev
+{{- range $v := $variants }}
+- name: {{ $v.wlPrefix }}-mworkload{{ $v.suffix }}.workspace.scclabs.dev
   admissionReviewVersions:
   - v1
   clientConfig:
     service:
       name: {{ include "workspace.resourceName" (dict "suffix" "webhook-service" "context" $) }}
-      namespace: {{ .Release.Namespace }}
+      namespace: {{ $.Release.Namespace }}
       path: /mutate-workload
       port: 443
-    {{- with .Values.webhook.caBundle }}
+    {{- with $.Values.webhook.caBundle }}
     caBundle: {{ . }}
     {{- end }}
-  failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $.Values.webhook.failurePolicy | default "Fail" }}
   matchPolicy: Equivalent
   namespaceSelector:
     matchExpressions:
+    {{- if $v.legacy }}
     - key: workspace.scclabs.dev/name
       operator: Exists
+    - key: workspace.scclabs.dev/webhook-mutate
+      operator: DoesNotExist
+    {{- else }}
+    - key: workspace.scclabs.dev/webhook-mutate
+      operator: In
+      values:
+      - "true"
+    {{- end }}
   reinvocationPolicy: IfNeeded
   rules:
   - apiGroups:
@@ -117,7 +132,7 @@ webhooks:
     - trainjobs
     - trainingruntimes
     scope: Namespaced
-  {{- if eq (include "workspace.isBasicProfile" .) "false" }}
+  {{- if eq (include "workspace.isBasicProfile" $) "false" }}
   - apiGroups:
     - agents.x-k8s.io
     apiVersions:
@@ -151,24 +166,33 @@ webhooks:
   {{- end }}
   sideEffects: None
   timeoutSeconds: 10
-- name: 01-mpod.workspace.scclabs.dev
+- name: {{ $v.podPrefix }}-mpod{{ $v.suffix }}.workspace.scclabs.dev
   admissionReviewVersions:
   - v1
   clientConfig:
     service:
       name: {{ include "workspace.resourceName" (dict "suffix" "webhook-service" "context" $) }}
-      namespace: {{ .Release.Namespace }}
+      namespace: {{ $.Release.Namespace }}
       path: /mutate--v1-pod
       port: 443
-    {{- with .Values.webhook.caBundle }}
+    {{- with $.Values.webhook.caBundle }}
     caBundle: {{ . }}
     {{- end }}
-  failurePolicy: {{ .Values.webhook.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $.Values.webhook.failurePolicy | default "Fail" }}
   matchPolicy: Equivalent
   namespaceSelector:
     matchExpressions:
+    {{- if $v.legacy }}
     - key: workspace.scclabs.dev/name
       operator: Exists
+    - key: workspace.scclabs.dev/webhook-mutate
+      operator: DoesNotExist
+    {{- else }}
+    - key: workspace.scclabs.dev/webhook-mutate
+      operator: In
+      values:
+      - "true"
+    {{- end }}
   reinvocationPolicy: IfNeeded
   rules:
   - apiGroups:
@@ -182,4 +206,5 @@ webhooks:
     scope: Namespaced
   sideEffects: None
   timeoutSeconds: 10
+{{- end }}
 {{- end }}

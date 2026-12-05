@@ -142,6 +142,16 @@ rules:
   - bind
 - apiGroups:
   - rbac.authorization.k8s.io
+  resourceNames:
+  - workspace-admin
+  - workspace-external-runner
+  - workspace-view
+  resources:
+  - clusterroles
+  verbs:
+  - bind
+- apiGroups:
+  - rbac.authorization.k8s.io
   resources:
   - rolebindings
   verbs:
@@ -177,6 +187,11 @@ rules:
   - workspace.scclabs.dev
   resources:
   - instancetypes
+  - namespaceaccesses
+  - namespacenetworks
+  - namespaceobservabilities
+  - namespacequotas
+  - namespaceregistries
   - resourcepools
   - workspaces
   verbs:
@@ -190,6 +205,10 @@ rules:
 - apiGroups:
   - workspace.scclabs.dev
   resources:
+  - namespaceaccesses/finalizers
+  - namespacenetworks/finalizers
+  - namespacequotas/finalizers
+  - namespaceregistries/finalizers
   - resourcepools/finalizers
   - workspaces/finalizers
   verbs:
@@ -197,6 +216,11 @@ rules:
 - apiGroups:
   - workspace.scclabs.dev
   resources:
+  - namespaceaccesses/status
+  - namespacenetworks/status
+  - namespaceobservabilities/status
+  - namespacequotas/status
+  - namespaceregistries/status
   - resourcepools/status
   - workspaces/status
   verbs:

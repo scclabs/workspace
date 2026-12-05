@@ -246,3 +246,86 @@ var _ = Describe("Workspace registry CRD validation", func() {
 		Expect(k8sClient.Update(ctx, other)).To(Succeed())
 	})
 })
+
+var _ = Describe("Modular Namespace CRD CEL validation", func() {
+	It("validates NamespaceNetwork gatewayAccessMode and DenyAll rules", func() {
+		ded := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "NamespaceNetwork",
+			"metadata":   map[string]any{"name": "cel-net-ded"},
+			"spec":       map[string]any{"gatewayAccessMode": "Dedicated"},
+		}}
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, ded))).To(BeTrue())
+
+		denyWithAllow := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "NamespaceNetwork",
+			"metadata":   map[string]any{"name": "cel-net-deny"},
+			"spec": map[string]any{
+				"egressMode":       "DenyAll",
+				"egressAllowCIDRs": []any{"10.0.0.0/8"},
+			},
+		}}
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, denyWithAllow))).To(BeTrue())
+	})
+
+	It("enforces monotonic revokeNonce on NamespaceAccess", func() {
+		na := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "NamespaceAccess",
+			"metadata":   map[string]any{"name": "cel-acc-mono"},
+			"spec": map[string]any{
+				"subjects": []any{map[string]any{"name": "alice", "role": "runner", "revokeNonce": int64(2)}},
+			},
+		}}
+		Expect(k8sClient.Create(ctx, na)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, na) })
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "cel-acc-mono"}, na)).To(Succeed())
+			down := na.DeepCopy()
+			g.Expect(unstructured.SetNestedSlice(down.Object, []any{
+				map[string]any{"name": "alice", "role": "runner", "revokeNonce": int64(1)},
+			}, "spec", "subjects")).To(Succeed())
+			err := k8sClient.Update(ctx, down)
+			g.Expect(apierrors.IsConflict(err)).To(BeFalse())
+			g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected CEL Invalid error, got %v", err)
+		}).Should(Succeed())
+	})
+
+	It("enforces singleton name 'default' on NamespaceRegistry and NamespaceObservability", func() {
+		badReg := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "NamespaceRegistry",
+			"metadata":   map[string]any{"name": "not-default", "namespace": configNamespace},
+		}}
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badReg))).To(BeTrue())
+
+		badObs := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "NamespaceObservability",
+			"metadata":   map[string]any{"name": "not-default", "namespace": configNamespace},
+		}}
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badObs))).To(BeTrue())
+	})
+
+	It("keeps Workspace spec.adoptExistingNamespace immutable", func() {
+		ws := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "Workspace",
+			"metadata":   map[string]any{"name": "cel-adopt-imm"},
+			"spec":       map[string]any{},
+		}}
+		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ws) })
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "cel-adopt-imm"}, ws)).To(Succeed())
+			changed := ws.DeepCopy()
+			g.Expect(unstructured.SetNestedField(changed.Object, true, "spec", "adoptExistingNamespace")).To(Succeed())
+			err := k8sClient.Update(ctx, changed)
+			g.Expect(apierrors.IsConflict(err)).To(BeFalse())
+			g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected CEL Invalid error, got %v", err)
+		}).Should(Succeed())
+	})
+})

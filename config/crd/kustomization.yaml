@@ -5,6 +5,11 @@ resources:
 - bases/workspace.scclabs.dev_instancetypes.yaml
 - bases/workspace.scclabs.dev_workspaces.yaml
 - bases/workspace.scclabs.dev_resourcepools.yaml
+- bases/workspace.scclabs.dev_namespacenetworks.yaml
+- bases/workspace.scclabs.dev_namespacequotas.yaml
+- bases/workspace.scclabs.dev_namespaceaccesses.yaml
+- bases/workspace.scclabs.dev_namespaceregistries.yaml
+- bases/workspace.scclabs.dev_namespaceobservabilities.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

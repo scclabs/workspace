@@ -1,0 +1,238 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/harbor"
+	"github.com/scclabs/workspace/pkg/naming"
+)
+
+func TestNamespaceRegistryProvisionConflictAndDelete(t *testing.T) {
+	var mu sync.Mutex
+	projects := map[string]int64{}
+	labels := map[int64][]map[string]any{}
+	repoCounts := map[string]int64{}
+	deletedRobots := map[int64]bool{}
+	nextProjID := int64(10)
+	nextRobotID := int64(100)
+	clock := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v2.0/projects/"):
+			name := strings.TrimPrefix(r.URL.Path, "/api/v2.0/projects/")
+			id, ok := projects[name]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"project_id": id, "name": name, "repo_count": repoCounts[name]})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/projects":
+			var req struct {
+				ProjectName string `json:"project_name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			nextProjID++
+			projects[req.ProjectName] = nextProjID
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v2.0/projects/"):
+			name := strings.TrimPrefix(r.URL.Path, "/api/v2.0/projects/")
+			if repoCounts[name] > 0 {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			delete(projects, name)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2.0/labels":
+			pid, _ := strconv.ParseInt(r.URL.Query().Get("project_id"), 10, 64)
+			_ = json.NewEncoder(w).Encode(labels[pid])
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/labels":
+			var l map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&l)
+			pid := int64(l["project_id"].(float64))
+			labels[pid] = append(labels[pid], l)
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2.0/quotas":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/robots":
+			var req harbor.CreateRobotRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			nextRobotID++
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         nextRobotID,
+				"name":       "robot$" + req.Name,
+				"secret":     "sec-" + strconv.FormatInt(nextRobotID, 10),
+				"expires_at": clock.Add(30 * 24 * time.Hour).Unix(),
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v2.0/robots/"):
+			id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/v2.0/robots/"), 10, 64)
+			deletedRobots[id] = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected Harbor request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hc, err := harbor.NewClient(harbor.Config{
+		URL:               srv.URL,
+		Username:          "admin",
+		Password:          "pass",
+		ClusterName:       "bz1-dev1",
+		PublicProject:     "library",
+		StorageQuotaBytes: 100 << 30,
+	})
+	if err != nil {
+		t.Fatalf("harbor.NewClient: %v", err)
+	}
+
+	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	const nsName = "team-alpha"
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName, UID: types.UID("ns-uid-1")}}
+	defaultSA := &corev1.ServiceAccount{
+		ObjectMeta:       metav1.ObjectMeta{Name: "default", Namespace: nsName},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "existing-custom-pull"}},
+	}
+	nr := &v1.NamespaceRegistry{
+		ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: nsName},
+		Spec: v1.NamespaceRegistrySpec{
+			PushSecret:     v1.PushSecretNone,
+			DeletionPolicy: v1.DeletionDelete,
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(nr).WithObjects(ns, defaultSA, nr).Build()
+	rec := &NamespaceRegistryReconciler{
+		Client:    c,
+		APIReader: c,
+		Harbor:    hc,
+		Now:       func() time.Time { return clock },
+	}
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: nsName, Name: singletonCRName}}
+
+	// Reconcile provisions Harbor project, pull Secret, preserves existing SA imagePullSecrets,
+	// and never creates <ns>-build.
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	gotNR := &v1.NamespaceRegistry{}
+	if err := c.Get(ctx, req.NamespacedName, gotNR); err != nil {
+		t.Fatalf("get NamespaceRegistry: %v", err)
+	}
+	if gotNR.Status.Phase != registryPhaseReady || gotNR.Status.Project != nsName {
+		t.Fatalf("expected Ready project %s, got %+v", nsName, gotNR.Status)
+	}
+	if gotNR.Status.PullSecret != naming.NamespaceRegistryPullSecretName || gotNR.Status.PushSecret != "" {
+		t.Fatalf("unexpected secret status: pull=%q push=%q", gotNR.Status.PullSecret, gotNR.Status.PushSecret)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: naming.BuildNamespace(nsName)}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("NamespaceRegistry must never create companion build namespace, got err=%v", err)
+	}
+
+	gotSA := &corev1.ServiceAccount{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: nsName, Name: "default"}, gotSA); err != nil {
+		t.Fatalf("get default SA: %v", err)
+	}
+	if len(gotSA.ImagePullSecrets) != 2 || gotSA.ImagePullSecrets[0].Name != "existing-custom-pull" || gotSA.ImagePullSecrets[1].Name != naming.NamespaceRegistryPullSecretName {
+		t.Fatalf("expected existing pull secret preserved alongside managed pull secret: %+v", gotSA.ImagePullSecrets)
+	}
+
+	// Enabling pushSecret=SameNamespace writes push Secret inside the same Namespace.
+	gotNR.Spec.PushSecret = v1.PushSecretSameNamespace
+	if err := c.Update(ctx, gotNR); err != nil {
+		t.Fatalf("enable SameNamespace push: %v", err)
+	}
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile push: %v", err)
+	}
+	pushSec := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: nsName, Name: naming.NamespaceRegistryPushSecretName}, pushSec); err != nil {
+		t.Fatalf("expected push secret in same namespace: %v", err)
+	}
+
+	// Conflicting project owned by another namespace/UID reports Conflict without touching Secrets.
+	conflictNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "other-ns", UID: types.UID("uid-other")}}
+	conflictNR := &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "other-ns"}}
+	mu.Lock()
+	projects["other-ns"] = 999
+	labels[999] = []map[string]any{{"name": "scclabs.dev/owner=bz1-dev1/foreign-uid"}}
+	mu.Unlock()
+	c2 := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(conflictNR).WithObjects(conflictNS, conflictNR).Build()
+	rec2 := &NamespaceRegistryReconciler{Client: c2, APIReader: c2, Harbor: hc, Now: func() time.Time { return clock }}
+	if _, err := rec2.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "other-ns", Name: singletonCRName}}); err != nil {
+		t.Fatalf("Reconcile conflict: %v", err)
+	}
+	gotConflict := &v1.NamespaceRegistry{}
+	_ = c2.Get(ctx, types.NamespacedName{Namespace: "other-ns", Name: singletonCRName}, gotConflict)
+	if gotConflict.Status.Phase != registryPhaseConflict || meta.IsStatusConditionTrue(gotConflict.Status.Conditions, v1.ConditionReady) {
+		t.Fatalf("expected Conflict status, got %+v", gotConflict.Status)
+	}
+
+	// Deleting NamespaceRegistry revokes robots, cleans Secrets, removes default SA entry, and deletes empty project.
+	if err := c.Delete(ctx, gotNR); err != nil {
+		t.Fatalf("delete NamespaceRegistry: %v", err)
+	}
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatalf("finalize Reconcile: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: nsName, Name: naming.NamespaceRegistryPullSecretName}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected pull secret deleted, got %v", err)
+	}
+	_ = c.Get(ctx, types.NamespacedName{Namespace: nsName, Name: "default"}, gotSA)
+	if len(gotSA.ImagePullSecrets) != 1 || gotSA.ImagePullSecrets[0].Name != "existing-custom-pull" {
+		t.Fatalf("expected only pre-existing pull secret to remain on default SA: %+v", gotSA.ImagePullSecrets)
+	}
+	mu.Lock()
+	_, projectStillExists := projects[nsName]
+	revokedCount := len(deletedRobots)
+	mu.Unlock()
+	if projectStillExists {
+		t.Fatalf("expected empty owned Harbor project %s to be deleted", nsName)
+	}
+	if revokedCount < 2 {
+		t.Fatalf("expected both pull and push robots revoked, got %d", revokedCount)
+	}
+}

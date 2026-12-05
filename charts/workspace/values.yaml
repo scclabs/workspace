@@ -13,6 +13,18 @@ kueue:
 resourcePool:
   enabled: null
 
+## Modular controller switches (single source of truth for manager --controllers
+## and minimal RBAC rules in manager-role). Disable unused modules for minimal deployments.
+controllers:
+  workspace: true
+  # null inherits resourcePool.enabled / profile.
+  resourcePool: null
+  network: true
+  quota: true
+  access: true
+  registry: true
+  observability: true
+
 ## String to partially override chart.fullname template (will maintain the release name)
 ##
 # nameOverride: ""
@@ -276,6 +288,22 @@ admissionPolicy:
   # [workspace-system, devbox-system, kubeport-system] for profile=ai and [] for profile=basic.
   # Set [] explicitly to strip all extra trusted prefixes.
   trustedServiceAccountPrefixes: null
+  # Also render transition VAP Bindings and MutatingWebhook entries matching the
+  # legacy workspace.scclabs.dev/name label (when the new split label is absent)
+  # for zero-downtime 0.20.x -> 0.21.0 upgrades.
+  legacyWorkspaceLabelBinding: true
+  # Enforce namespace-label-guard VAP restricting workspace.scclabs.dev/* label
+  # mutations on Namespaces to the controller-manager SA and clusterAdminGroups.
+  enforceNamespaceLabelGuard: true
+  # Cluster administrator groups permitted to mutate workspace.scclabs.dev/* labels on Namespaces.
+  clusterAdminGroups:
+    - system:masters
+    - kubeadm:cluster-admins
+  # Additional usernames (including ServiceAccounts, e.g.
+  # system:serviceaccount:argocd:argocd-application-controller) permitted to
+  # mutate workspace.scclabs.dev/* labels on Namespaces. Add GitOps controllers
+  # and OIDC administrators bound to cluster-admin outside clusterAdminGroups.
+  clusterAdminUsers: []
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
   failurePolicy: Fail
 

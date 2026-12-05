@@ -216,4 +216,15 @@ rules:
   - list
   - watch
 {{- end }}
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - namespaceregistries
+  - namespaceregistries/status
+  - namespaceobservabilities
+  - namespaceobservabilities/status
+  verbs:
+  - get
+  - list
+  - watch
 {{- end }}

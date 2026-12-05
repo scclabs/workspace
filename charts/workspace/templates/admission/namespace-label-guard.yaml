@@ -1,0 +1,69 @@
+{{- if ne .Values.admissionPolicy.enforceNamespaceLabelGuard false }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "namespace-label-guard" "context" $) }}
+{{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
+{{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
+{{- /*
+Prevents non-cluster-admin callers (other than the workspace controller-manager
+ServiceAccount) from adding, modifying, or removing workspace.scclabs.dev/*
+governance labels on Kubernetes Namespaces (such as security-policy,
+webhook-mutate, kueue-managed, network-isolated, access-enabled, or name).
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["namespaces"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-manager-sa
+    expression: "request.userInfo.username != '{{ $managerSA }}'"
+  - name: not-cluster-admin-group
+    expression: "!(has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in [{{ $adminGroupsCEL }}]))"
+  {{- with .Values.admissionPolicy.clusterAdminUsers }}
+  - name: not-cluster-admin-user
+    expression: "!(request.userInfo.username in [{{ range $i, $u := . }}{{ if $i }}, {{ end }}'{{ $u }}'{{ end }}])"
+  {{- end }}
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  validations:
+  # workspace.scclabs.dev/identity is informational (set by this chart on the
+  # identity namespaces) and never used as a selector, so it is not guarded.
+  - expression: >-
+      variables.isCreate
+        ? !(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('workspace.scclabs.dev/') && k != 'workspace.scclabs.dev/identity'))
+        : ((!has(object.metadata.labels) || object.metadata.labels.all(k,
+             !k.startsWith('workspace.scclabs.dev/') || k == 'workspace.scclabs.dev/identity' ||
+             (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
+           (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
+             !k.startsWith('workspace.scclabs.dev/') || k == 'workspace.scclabs.dev/identity' ||
+             (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))))
+    message: "workspace.scclabs.dev/* labels on Namespaces may only be modified by the workspace controller-manager or cluster administrators"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "namespace-label-guard-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions: ["Deny"]
+{{- end }}

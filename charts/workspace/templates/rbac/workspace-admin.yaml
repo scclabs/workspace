@@ -114,3 +114,23 @@ rules:
   - update
   - patch
   - delete
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - namespaceregistries
+  - namespaceobservabilities
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - namespaceregistries/status
+  - namespaceobservabilities/status
+  verbs:
+  - get

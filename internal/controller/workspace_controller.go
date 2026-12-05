@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -32,12 +31,10 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -281,13 +278,16 @@ func apply(ctx context.Context, c client.Client, obj client.Object) error {
 func (r *WorkspaceReconciler) reconcileWorkspace(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) (time.Duration, error) {
-	if err := r.ensureNamespace(ctx, ws, cfg, ns); err != nil {
+	adopted, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, ns)
+	if err != nil {
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "CreateFailed", err.Error())
 		return 0, err
 	}
-	if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
-		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "ServiceAccountFailed", err.Error())
-		return 0, err
+	if !adopted {
+		if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
+			setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "ServiceAccountFailed", err.Error())
+			return 0, err
+		}
 	}
 	if err := r.ensureJuiceFSMaskConfigMap(ctx, ws, ns); err != nil {
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "MaskConfigMapFailed", err.Error())
@@ -379,34 +379,71 @@ func effectiveInstanceTypePolicy(ws *v1.Workspace, cfg *platform.Config) v1.Inst
 func (r *WorkspaceReconciler) ensureNamespace(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) error {
+	_, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, ns)
+	return err
+}
+
+func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+) (bool, error) {
 	if naming.IsReservedNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace()) {
-		return &namespaceConflictError{ns: ns}
+		return false, &namespaceConflictError{ns: ns}
 	}
 	cur := &corev1.Namespace{}
 	err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, cur)
-	if err == nil && cur.Labels[naming.LabelWorkspace] != ws.Name {
-		return &namespaceConflictError{ns: ns}
+	var adopted bool
+	switch {
+	case err == nil:
+		owner := cur.Labels[naming.LabelWorkspace]
+		switch {
+		case owner == ws.Name:
+			adopted = cur.Annotations[naming.AnnotationAdopted] == valueTrue
+		case owner == "" && ws.Spec.AdoptExistingNamespace:
+			adopted = true
+		default:
+			return false, &namespaceConflictError{ns: ns}
+		}
+	case apierrors.IsNotFound(err):
+		adopted = false
+	default:
+		return false, err
 	}
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
+
 	labels := workspaceLabels(ws)
-	labels[naming.LabelInstanceTypePolicy] = string(effectiveInstanceTypePolicy(ws, cfg))
-	if cfg.PodSecurity.Enforce != "" {
-		labels["pod-security.kubernetes.io/enforce"] = cfg.PodSecurity.Enforce
+	instanceTypePolicy := effectiveInstanceTypePolicy(ws, cfg)
+	if adopted && (ws.Spec.Compute == nil || ws.Spec.Compute.InstanceTypePolicy == "") {
+		// An adopted Namespace already runs third-party workloads. security-policy=enforce
+		// treats a missing instance-type-policy as Strict, which would reject every Pod that
+		// does not declare an InstanceType, so adoption defaults to Optional unless the
+		// Workspace explicitly asks for Strict.
+		instanceTypePolicy = v1.InstanceTypePolicyOptional
 	}
-	if cfg.PodSecurity.Audit != "" {
-		labels["pod-security.kubernetes.io/audit"] = cfg.PodSecurity.Audit
+	labels[naming.LabelInstanceTypePolicy] = string(instanceTypePolicy)
+	labels[naming.LabelNetworkIsolated] = valueTrue
+	labels[naming.LabelWebhookMutate] = valueTrue
+	labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
+	labels[naming.LabelKueueManaged] = valueTrue
+	if !adopted {
+		if cfg.PodSecurity.Enforce != "" {
+			labels["pod-security.kubernetes.io/enforce"] = cfg.PodSecurity.Enforce
+		}
+		if cfg.PodSecurity.Audit != "" {
+			labels["pod-security.kubernetes.io/audit"] = cfg.PodSecurity.Audit
+		}
+		if cfg.PodSecurity.Warn != "" {
+			labels["pod-security.kubernetes.io/warn"] = cfg.PodSecurity.Warn
+		}
 	}
-	if cfg.PodSecurity.Warn != "" {
-		labels["pod-security.kubernetes.io/warn"] = cfg.PodSecurity.Warn
+	annotations := map[string]string{naming.AnnotationTrashRetention: trashRetentionValue(ws, cfg)}
+	if adopted {
+		annotations[naming.AnnotationAdopted] = valueTrue
 	}
-	return apply(ctx, r.Client, &corev1.Namespace{
+	return adopted, apply(ctx, r.Client, &corev1.Namespace{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        ns,
 			Labels:      labels,
-			Annotations: map[string]string{naming.AnnotationTrashRetention: trashRetentionValue(ws, cfg)},
+			Annotations: annotations,
 		},
 	})
 }
@@ -461,7 +498,7 @@ func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Contex
 		return client.IgnoreNotFound(r.Delete(ctx, rb))
 	}
 	return apply(ctx, r.Client, &rbacv1.RoleBinding{
-		TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "RoleBinding"},
+		TypeMeta: metav1.TypeMeta{APIVersion: rbacAPIVersion, Kind: "RoleBinding"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      naming.PlatformManagersRoleBindingName,
 			Namespace: ns,
@@ -534,84 +571,13 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 	return subjects, nil
 }
 
-// resourceQuota builds the non-compute namespace ResourceQuota (pods freeze/cap,
-// storage limits, platform default object counts, and the spec.storagePools
-// allowlist, which zeroes the PVC count of every other StorageClass in
-// storageClasses). Returns nil when no limits are active so unconfigured
-// workspaces need no ResourceQuota object.
-func resourceQuota(ws *v1.Workspace, cfg *platform.Config, ns string, storageClasses []string) *corev1.ResourceQuota {
-	hard := corev1.ResourceList{}
-	if cfg != nil {
-		dq := cfg.DefaultQuota
-		setInt := func(name corev1.ResourceName, v *int32) {
-			if v != nil && *v >= 0 {
-				hard[name] = *resource.NewQuantity(int64(*v), resource.DecimalSI)
-			}
-		}
-		setInt(corev1.ResourceName("count/persistentvolumeclaims"), dq.PersistentVolumeClaims)
-		setInt(corev1.ResourceName("count/services"), dq.Services)
-		setInt(corev1.ResourceName("count/secrets"), dq.Secrets)
-		setInt(corev1.ResourceName("count/configmaps"), dq.ConfigMaps)
-		setInt(corev1.ResourceServicesNodePorts, dq.NodePorts)
-		setInt(corev1.ResourceServicesLoadBalancers, dq.LoadBalancers)
-	}
-	if ws.Spec.Suspend {
-		hard[corev1.ResourcePods] = *resource.NewQuantity(0, resource.DecimalSI)
-	} else if ws.Spec.Quota.MaxPods > 0 {
-		hard[corev1.ResourcePods] = *resource.NewQuantity(int64(ws.Spec.Quota.MaxPods), resource.DecimalSI)
-	}
-	if ws.Spec.Quota.MaxCPU != nil && ws.Spec.Quota.MaxCPU.Sign() > 0 {
-		hard[corev1.ResourceRequestsCPU] = ws.Spec.Quota.MaxCPU.DeepCopy()
-		hard[corev1.ResourceLimitsCPU] = ws.Spec.Quota.MaxCPU.DeepCopy()
-	}
-	if ws.Spec.Quota.MaxMemory != nil && ws.Spec.Quota.MaxMemory.Sign() > 0 {
-		hard[corev1.ResourceRequestsMemory] = ws.Spec.Quota.MaxMemory.DeepCopy()
-		hard[corev1.ResourceLimitsMemory] = ws.Spec.Quota.MaxMemory.DeepCopy()
-	}
-	if ws.Spec.Quota.MaxGPUs != nil && *ws.Spec.Quota.MaxGPUs >= 0 {
-		hard[corev1.ResourceName("requests."+string(instancetype.ResourceGPU))] = *resource.NewQuantity(int64(*ws.Spec.Quota.MaxGPUs), resource.DecimalSI)
-	}
-	if ws.Spec.Quota.MaxStorage != nil && ws.Spec.Quota.MaxStorage.Sign() > 0 {
-		hard[corev1.ResourceRequestsStorage] = ws.Spec.Quota.MaxStorage.DeepCopy()
-	}
-	for _, scq := range ws.Spec.Quota.StorageClasses {
-		prefix := scq.StorageClassName + ".storageclass.storage.k8s.io/"
-		if scq.Storage != nil {
-			hard[corev1.ResourceName(prefix+"requests.storage")] = scq.Storage.DeepCopy()
-		}
-		if scq.Volumes != nil {
-			hard[corev1.ResourceName(prefix+"persistentvolumeclaims")] = *resource.NewQuantity(int64(*scq.Volumes), resource.DecimalSI)
-		}
-	}
-	if len(ws.Spec.StoragePools) > 0 {
-		for _, sc := range storageClasses {
-			if slices.Contains(ws.Spec.StoragePools, sc) {
-				continue
-			}
-			prefix := sc + ".storageclass.storage.k8s.io/"
-			delete(hard, corev1.ResourceName(prefix+"requests.storage"))
-			hard[corev1.ResourceName(prefix+"persistentvolumeclaims")] = *resource.NewQuantity(0, resource.DecimalSI)
-		}
-	}
-	if len(hard) == 0 {
-		return nil
-	}
-	return &corev1.ResourceQuota{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ResourceQuota"},
-		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns, Labels: workspaceLabels(ws)},
-		Spec:       corev1.ResourceQuotaSpec{Hard: hard},
-	}
-}
-
 func (r *WorkspaceReconciler) reconcileQuota(ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string) error {
 	var storageClasses []string
 	if len(ws.Spec.StoragePools) > 0 {
-		var list storagev1.StorageClassList
-		if err := r.List(ctx, &list); err != nil {
-			return fmt.Errorf("list storageclasses: %w", err)
-		}
-		for i := range list.Items {
-			storageClasses = append(storageClasses, list.Items[i].Name)
+		var err error
+		storageClasses, err = listStorageClassNames(ctx, r.Client)
+		if err != nil {
+			return err
 		}
 	}
 	rq := resourceQuota(ws, cfg, ns, storageClasses)
@@ -631,98 +597,20 @@ func (r *WorkspaceReconciler) reconcileQuota(ctx context.Context, ws *v1.Workspa
 	return nil
 }
 
-func nsPeer(name string) networkingv1.NetworkPolicyPeer {
-	return networkingv1.NetworkPolicyPeer{NamespaceSelector: &metav1.LabelSelector{
-		MatchLabels: map[string]string{corev1.LabelMetadataName: name},
-	}}
-}
-
-func effectiveEgressMode(net v1.WorkspaceNetworkSpec) v1.EgressMode {
-	if net.EgressMode != "" {
-		return net.EgressMode
-	}
-	return v1.EgressModeAllowAll
-}
-
-func effectiveEgressDenyCIDRs(ws *v1.Workspace, cfg *platform.Config) []string {
-	var out []string
-	add := func(cidrs []string) {
-		for _, raw := range cidrs {
-			c := strings.TrimSpace(raw)
-			if c != "" && !slices.Contains(out, c) {
-				out = append(out, c)
-			}
-		}
-	}
-	if cfg != nil {
-		add(cfg.Network.DefaultEgressDenyCIDRs)
-	}
-	if ws != nil {
-		add(ws.Spec.Network.EgressDenyCIDRs)
-	}
-	return out
-}
-
-func ipv4CIDRs(cidrs []string) []string {
-	var out []string
-	for _, c := range cidrs {
-		p, err := netip.ParsePrefix(c)
-		if err != nil || p.Addr().Is4() {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
-func allowIPBlockWithDenies(allowCIDR string, denyCIDRs []string) (networkingv1.IPBlock, bool) {
-	allowPrefix, err := netip.ParsePrefix(allowCIDR)
-	if err != nil {
-		return networkingv1.IPBlock{CIDR: allowCIDR}, true
-	}
-	var except []string
-	for _, dc := range denyCIDRs {
-		denyPrefix, dErr := netip.ParsePrefix(dc)
-		if dErr != nil || allowPrefix.Addr().Is4() != denyPrefix.Addr().Is4() {
-			continue
-		}
-		if denyPrefix.Contains(allowPrefix.Addr()) && denyPrefix.Bits() <= allowPrefix.Bits() {
-			return networkingv1.IPBlock{}, false
-		}
-		if allowPrefix.Contains(denyPrefix.Addr()) && allowPrefix.Bits() < denyPrefix.Bits() {
-			except = append(except, denyPrefix.Masked().String())
-		}
-	}
-	return networkingv1.IPBlock{CIDR: allowPrefix.Masked().String(), Except: except}, true
-}
-
-func hasPlatformEgressRestrictions(ws *v1.Workspace, cfg *platform.Config) bool {
-	if len(effectiveEgressDenyCIDRs(ws, cfg)) > 0 {
-		return true
-	}
-	if cfg == nil {
-		return false
-	}
-	return len(cfg.Network.IntranetCIDRs) > 0 ||
-		len(cfg.Network.NodeCIDRs) > 0 ||
-		len(cfg.Network.DeniedNodePorts) > 0 ||
-		len(cfg.Network.PodCIDRs) > 0 ||
-		len(cfg.Network.ServiceCIDRs) > 0
-}
-
 func (r *WorkspaceReconciler) reconcileNetwork(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) error {
 	ciliumAvailable := kf.CiliumInstalled(r.restMapper())
 	isolateEastWest := ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace
 	mode := effectiveEgressMode(ws.Spec.Network)
-	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(ws, cfg) {
+	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(ws.Spec.Network, cfg) {
 		if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns},
 		})); err != nil {
 			return err
 		}
 		if ciliumAvailable {
-			if err := r.deleteCiliumPolicy(ctx, ns); err != nil {
+			if err := deleteCiliumPolicyNamed(ctx, r.Client, ns, naming.CiliumNetworkPolicyName); err != nil {
 				return err
 			}
 		}
@@ -751,425 +639,6 @@ func (r *WorkspaceReconciler) reconcileNetwork(
 	return nil
 }
 
-func (r *WorkspaceReconciler) deleteCiliumPolicy(ctx context.Context, ns string) error {
-	cnp := &unstructured.Unstructured{}
-	cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
-	cnp.SetName(naming.CiliumNetworkPolicyName)
-	cnp.SetNamespace(ns)
-	err := r.Delete(ctx, cnp)
-	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-		return nil
-	}
-	return err
-}
-
-func networkPolicyAllowAllExcept(denyCIDRs []string, cfg *platform.Config) []string {
-	except := ipv4CIDRs(denyCIDRs)
-	addExcept := func(cidrs []string) {
-		for _, c := range ipv4CIDRs(cidrs) {
-			if c != "" && !slices.Contains(except, c) {
-				except = append(except, c)
-			}
-		}
-	}
-	for _, r := range cfg.Network.IntranetCIDRs {
-		addExcept([]string{r.CIDR})
-	}
-	addExcept(cfg.Network.PodCIDRs)
-	addExcept(cfg.Network.ServiceCIDRs)
-	return except
-}
-
-func networkPolicyNodeAccessRule(cfg *platform.Config) *networkingv1.NetworkPolicyEgressRule {
-	if len(cfg.Network.NodeIPs) == 0 {
-		return nil
-	}
-	nodePeers := make([]networkingv1.NetworkPolicyPeer, 0, len(cfg.Network.NodeIPs))
-	for _, rawIP := range cfg.Network.NodeIPs {
-		ip := strings.TrimSpace(rawIP)
-		if ip == "" {
-			continue
-		}
-		cidr := ip + "/32"
-		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() {
-			cidr = ip + "/128"
-		}
-		nodePeers = append(nodePeers, networkingv1.NetworkPolicyPeer{
-			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
-		})
-	}
-	if len(nodePeers) == 0 {
-		return nil
-	}
-	tcp := corev1.ProtocolTCP
-	apiPort := intstr.FromInt32(6443)
-	httpsPort := intstr.FromInt32(443)
-	nodePorts := []networkingv1.NetworkPolicyPort{
-		{Protocol: &tcp, Port: &apiPort},
-		{Protocol: &tcp, Port: &httpsPort},
-	}
-	if cfg.Ingress.Port > 0 && cfg.Ingress.Port != 443 && cfg.Ingress.Port != 6443 {
-		ingPort := intstr.FromInt32(int32(cfg.Ingress.Port))
-		nodePorts = append(nodePorts, networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &ingPort})
-	}
-	return &networkingv1.NetworkPolicyEgressRule{To: nodePeers, Ports: nodePorts}
-}
-
-func networkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *networkingv1.NetworkPolicy {
-	same := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}}
-
-	var ingressRules []networkingv1.NetworkPolicyIngressRule
-	if ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace {
-		from := []networkingv1.NetworkPolicyPeer{same}
-		for _, n := range cfg.Network.SystemNamespaces {
-			if n != "" {
-				from = append(from, nsPeer(n))
-			}
-		}
-		if cfg.Network.SandboxNamespace != "" {
-			from = append(from, nsPeer(cfg.Network.SandboxNamespace))
-		}
-		if ws.Spec.Network.GatewayAccessMode == gatewayDedicatedMode {
-			from = append(from, networkingv1.NetworkPolicyPeer{
-				NamespaceSelector: &metav1.LabelSelector{},
-				PodSelector: &metav1.LabelSelector{
-					MatchLabels: map[string]string{"gateway.scclabs.dev/workspace": ws.Name},
-				},
-			})
-		} else if cfg.Gateway.Enabled() {
-			from = append(from, nsPeer(cfg.Gateway.Namespace))
-		}
-		ingressRules = []networkingv1.NetworkPolicyIngressRule{{From: from}}
-	} else {
-		ingressRules = []networkingv1.NetworkPolicyIngressRule{{}}
-	}
-
-	np := &networkingv1.NetworkPolicy{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
-		ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns, Labels: workspaceLabels(ws)},
-		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{},
-			Ingress:     ingressRules,
-			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
-		},
-	}
-
-	mode := effectiveEgressMode(ws.Spec.Network)
-	denyCIDRs := effectiveEgressDenyCIDRs(ws, cfg)
-	if mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(ws, cfg) {
-		return np
-	}
-
-	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
-	dns := intstr.FromInt32(53)
-	np.Spec.PolicyTypes = append(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
-
-	egressTo := []networkingv1.NetworkPolicyPeer{same}
-	for _, allowedNS := range platformAllowedNamespaces(cfg) {
-		egressTo = append(egressTo, nsPeer(allowedNS))
-	}
-	for _, cidr := range cfg.Network.AllowedEgressCIDRs {
-		if cidr != "" {
-			if blk, ok := allowIPBlockWithDenies(cidr, denyCIDRs); ok {
-				egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
-			}
-		}
-	}
-
-	isolateEastWest := ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace
-	switch mode {
-	case v1.EgressModeAllowlist:
-		for _, cidr := range ws.Spec.Network.EgressAllowCIDRs {
-			if cidr != "" {
-				if blk, ok := allowIPBlockWithDenies(cidr, denyCIDRs); ok {
-					egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
-				}
-			}
-		}
-	case v1.EgressModeAllowAll:
-		if !isolateEastWest {
-			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
-				NamespaceSelector: &metav1.LabelSelector{},
-			})
-		}
-		egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
-			IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: networkPolicyAllowAllExcept(denyCIDRs, cfg)},
-		})
-	}
-
-	egressRules := []networkingv1.NetworkPolicyEgressRule{
-		{To: egressTo},
-		// Ports-only DNS rule keeps host-network NodeLocalDNS (169.254.25.10) reachable.
-		{
-			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}},
-		},
-	}
-	if cfg.Network.DNSNamespace != "" {
-		egressRules = append(egressRules, networkingv1.NetworkPolicyEgressRule{
-			To:    []networkingv1.NetworkPolicyPeer{nsPeer(cfg.Network.DNSNamespace)},
-			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}},
-		})
-	}
-	if mode == v1.EgressModeAllowAll {
-		if nodeRule := networkPolicyNodeAccessRule(cfg); nodeRule != nil {
-			egressRules = append(egressRules, *nodeRule)
-		}
-	}
-
-	np.Spec.Egress = egressRules
-	return np
-}
-
-func dnsToPorts(interceptDNS bool) []any {
-	entry := map[string]any{
-		keyPorts: []any{
-			map[string]any{keyPort: "53", keyProtocol: "UDP"},
-			map[string]any{keyPort: "53", keyProtocol: protoTCP},
-		},
-	}
-	if interceptDNS {
-		// Cilium DNS proxy interception is required so toFQDNs rules learn resolved IPs.
-		entry["rules"] = map[string]any{
-			"dns": []any{map[string]any{"matchPattern": "*"}},
-		}
-	}
-	return []any{entry}
-}
-
-func toCIDRRule(cidr string, except []string) map[string]any {
-	r := map[string]any{"cidr": cidr}
-	if len(except) > 0 {
-		ex := make([]any, 0, len(except))
-		for _, x := range except {
-			if trimmed := strings.TrimSpace(x); trimmed != "" {
-				ex = append(ex, trimmed)
-			}
-		}
-		if len(ex) > 0 {
-			r["except"] = ex
-		}
-	}
-	return r
-}
-
-func effectiveDeniedNodePorts(cfg *platform.Config) []string {
-	if cfg == nil {
-		return nil
-	}
-	if len(cfg.Network.DeniedNodePorts) > 0 {
-		return cfg.Network.DeniedNodePorts
-	}
-	if len(cfg.Network.NodeCIDRs) > 0 {
-		return platform.DefaultDeniedNodePorts()
-	}
-	return nil
-}
-
-func ciliumTCPPorts(specs []string) []any {
-	out := make([]any, 0, len(specs))
-	for _, raw := range specs {
-		start, end, err := platform.ParsePortRange(raw)
-		if err != nil {
-			continue
-		}
-		p := map[string]any{
-			keyPort:     fmt.Sprintf("%d", start),
-			keyProtocol: protoTCP,
-		}
-		if end > start {
-			p[keyEndPort] = int64(end)
-		}
-		out = append(out, p)
-	}
-	return out
-}
-
-func buildCiliumEgressDeny(ws *v1.Workspace, cfg *platform.Config) []any {
-	var out []any
-	coveredWithoutExcept := map[string]bool{}
-	if cfg != nil {
-		for _, r := range cfg.Network.IntranetCIDRs {
-			cidr := strings.TrimSpace(r.CIDR)
-			if cidr == "" {
-				continue
-			}
-			out = append(out, map[string]any{
-				keyToCIDRSet: []any{toCIDRRule(cidr, r.Except)},
-			})
-			if len(r.Except) == 0 {
-				coveredWithoutExcept[cidr] = true
-			}
-		}
-	}
-	for _, cidr := range effectiveEgressDenyCIDRs(ws, cfg) {
-		if coveredWithoutExcept[cidr] {
-			continue
-		}
-		out = append(out, map[string]any{keyToCIDR: []any{cidr}})
-	}
-	if denyPorts := ciliumTCPPorts(effectiveDeniedNodePorts(cfg)); len(denyPorts) > 0 {
-		// Cilium matches local/remote cluster nodes by reserved entity identity
-		// rather than CIDR, so deny node management ports by entity as well as CIDR.
-		out = append(out, map[string]any{
-			keyToEntities: []any{entityHost, "remote-node", entityKubeAPIServer},
-			keyToPorts:    []any{map[string]any{keyPorts: denyPorts}},
-		})
-		for _, rawCIDR := range cfg.Network.NodeCIDRs {
-			cidr := strings.TrimSpace(rawCIDR)
-			if cidr == "" {
-				continue
-			}
-			out = append(out, map[string]any{
-				keyToCIDRSet: []any{toCIDRRule(cidr, nil)},
-				keyToPorts:   []any{map[string]any{keyPorts: denyPorts}},
-			})
-		}
-	}
-	return out
-}
-
-func platformAllowedNamespaces(cfg *platform.Config) []string {
-	var out []string
-	add := func(ns string) {
-		if ns != "" && !slices.Contains(out, ns) {
-			out = append(out, ns)
-		}
-	}
-	add(cfg.Network.SandboxNamespace)
-	for _, n := range cfg.Network.SystemNamespaces {
-		add(n)
-	}
-	for _, n := range cfg.Network.AllowedEgressNamespaces {
-		add(n)
-	}
-	if cfg.Gateway.Enabled() {
-		add(cfg.Gateway.Namespace)
-	}
-	return out
-}
-
-func nonEmptyStrings(vals []string) []any {
-	var out []any
-	for _, v := range vals {
-		if v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
-func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *unstructured.Unstructured {
-	mode := effectiveEgressMode(ws.Spec.Network)
-	allowFQDNs := nonEmptyStrings(ws.Spec.Network.EgressAllowDomains)
-	interceptDNS := mode == v1.EgressModeAllowlist && len(allowFQDNs) > 0
-	isolateEastWest := ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace
-
-	// Allow intra-workspace pods, ports-only DNS (for NodeLocalDNS 169.254.25.10),
-	// host DNS, and CoreDNS pod endpoints.
-	egress := []any{
-		map[string]any{keyToEndpoints: []any{map[string]any{}}},
-		map[string]any{keyToPorts: dnsToPorts(interceptDNS)},
-		map[string]any{
-			keyToEntities: []any{entityHost},
-			keyToPorts:    dnsToPorts(interceptDNS),
-		},
-	}
-	if cfg.Network.DNSNamespace != "" {
-		egress = append(egress, map[string]any{
-			keyToEndpoints: []any{map[string]any{
-				keyMatchLabels: map[string]any{"k8s:io.kubernetes.pod.namespace": cfg.Network.DNSNamespace},
-			}},
-			keyToPorts: dnsToPorts(interceptDNS),
-		})
-	}
-
-	if allowedNS := platformAllowedNamespaces(cfg); len(allowedNS) > 0 {
-		peers := make([]any, 0, len(allowedNS))
-		for _, n := range allowedNS {
-			peers = append(peers, map[string]any{
-				keyMatchLabels: map[string]any{"k8s:io.kubernetes.pod.namespace": n},
-			})
-		}
-		egress = append(egress, map[string]any{keyToEndpoints: peers})
-	}
-	if allowedCIDRs := nonEmptyStrings(cfg.Network.AllowedEgressCIDRs); len(allowedCIDRs) > 0 {
-		egress = append(egress, map[string]any{keyToCIDR: allowedCIDRs})
-	}
-	if cfg.Ingress.Domain != "" {
-		port := cfg.Ingress.Port
-		if port == 0 {
-			port = 443
-		}
-		// Under kube-proxy IPVS, Ingress/Harbor VIPs map to reserved:host/remote-node/cluster entities.
-		egress = append(egress, map[string]any{
-			keyToEntities: []any{entityHost, "remote-node", entityCluster},
-			keyToPorts: []any{map[string]any{
-				keyPorts: []any{map[string]any{keyPort: fmt.Sprintf("%d", port), keyProtocol: protoTCP}},
-			}},
-		})
-	}
-
-	egressDeny := buildCiliumEgressDeny(ws, cfg)
-
-	switch mode {
-	case v1.EgressModeAllowlist:
-		if cidrs := nonEmptyStrings(ws.Spec.Network.EgressAllowCIDRs); len(cidrs) > 0 {
-			egress = append(egress, map[string]any{keyToCIDR: cidrs})
-		}
-		if len(allowFQDNs) > 0 {
-			fqdns := make([]any, 0, len(allowFQDNs))
-			for _, raw := range allowFQDNs {
-				dom := raw.(string)
-				if strings.Contains(dom, "*") {
-					fqdns = append(fqdns, map[string]any{"matchPattern": dom})
-				} else {
-					fqdns = append(fqdns, map[string]any{"matchName": dom})
-				}
-			}
-			egress = append(egress, map[string]any{"toFQDNs": fqdns})
-		}
-	case v1.EgressModeAllowAll:
-		// Allow public egress (internal CIDRs are denied via egressDeny) and
-		// port-scoped Kubernetes API access, without opening arbitrary host/node
-		// ports or unauthorized cluster namespaces.
-		entities := []any{"world"}
-		if !isolateEastWest {
-			entities = append(entities, entityCluster)
-		}
-		egress = append(egress,
-			map[string]any{keyToEntities: entities},
-			map[string]any{
-				keyToEntities: []any{entityKubeAPIServer},
-				keyToPorts: []any{map[string]any{
-					keyPorts: []any{
-						map[string]any{keyPort: "6443", keyProtocol: protoTCP},
-						map[string]any{keyPort: "443", keyProtocol: protoTCP},
-					},
-				}},
-			},
-		)
-	}
-
-	spec := map[string]any{
-		"endpointSelector": map[string]any{},
-		"egress":           egress,
-	}
-	if len(egressDeny) > 0 {
-		spec["egressDeny"] = egressDeny
-	}
-
-	u := &unstructured.Unstructured{Object: map[string]any{
-		naming.KeyMetadata: map[string]any{
-			naming.KeyName:      naming.CiliumNetworkPolicyName,
-			naming.KeyNamespace: ns,
-		},
-		naming.KeySpec: spec,
-	}}
-	u.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
-	u.SetLabels(workspaceLabels(ws))
-	return u
-}
-
 func ownerRef(ws *v1.Workspace) map[string]any {
 	return map[string]any{
 		naming.KeyAPIVersion: v1.GroupVersion.String(),
@@ -1186,24 +655,31 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns
 	if err := r.deleteAllWorkspaceClusterQueues(ctx, ws); err != nil {
 		return false, err
 	}
-	if err := r.finalizeRegistry(ctx, ws, ns); err != nil {
+	cur := &corev1.Namespace{}
+	nsErr := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, cur)
+	if nsErr != nil && !apierrors.IsNotFound(nsErr) {
+		return false, nsErr
+	}
+	nsOwned := nsErr == nil && cur.Labels[naming.LabelWorkspace] == ws.Name
+	adopted := nsOwned && cur.Annotations[naming.AnnotationAdopted] == valueTrue
+
+	if err := r.finalizeRegistryWithOptions(ctx, ws, ns, adopted); err != nil {
 		return false, err
 	}
 	if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
 		return false, err
 	}
+	if adopted {
+		if err := r.cleanupAdoptedNamespace(ctx, cur); err != nil {
+			return false, err
+		}
+		log.Info("Cleaned up adopted Workspace Namespace without deleting it", "namespace", ns)
+		return true, nil
+	}
 	if ws.Spec.DeletionPolicy != v1.DeletionDelete {
 		return true, nil
 	}
-	cur := &corev1.Namespace{}
-	err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, cur)
-	if apierrors.IsNotFound(err) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if cur.Labels[naming.LabelWorkspace] != ws.Name {
+	if apierrors.IsNotFound(nsErr) || !nsOwned {
 		return true, nil
 	}
 	if cur.DeletionTimestamp.IsZero() {
@@ -1213,6 +689,62 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns
 		}
 	}
 	return true, nil
+}
+
+func (r *WorkspaceReconciler) cleanupAdoptedNamespace(ctx context.Context, cur *corev1.Namespace) error {
+	ns := cur.Name
+	wsName := cur.Labels[naming.LabelWorkspace]
+	if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns},
+	})); err != nil {
+		return err
+	}
+	if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns},
+	})); err != nil {
+		return err
+	}
+	if kf.CiliumInstalled(r.restMapper()) {
+		if err := deleteCiliumPolicyNamed(ctx, r.Client, ns, naming.CiliumNetworkPolicyName); err != nil {
+			return err
+		}
+	}
+	// The Namespace survives an adopted Workspace, so Kueue LocalQueues written into it
+	// are not garbage-collected with the Namespace and must be removed here.
+	if r.Kueue && wsName != "" {
+		lqs := &unstructured.UnstructuredList{}
+		lqs.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("LocalQueueList"))
+		if err := r.List(ctx, lqs, client.InNamespace(ns), client.MatchingLabels{naming.LabelWorkspace: wsName}); err != nil {
+			if !meta.IsNoMatchError(err) {
+				return err
+			}
+		}
+		for i := range lqs.Items {
+			if err := r.Delete(ctx, &lqs.Items[i]); err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+				return err
+			}
+		}
+	}
+	// Strip only Workspace-managed labels and annotations while preserving the Namespace itself.
+	orig := cur.DeepCopy()
+	for _, k := range []string{
+		naming.LabelManagedBy,
+		naming.LabelWorkspace,
+		naming.LabelInstanceTypePolicy,
+		naming.LabelNetworkIsolated,
+		naming.LabelWebhookMutate,
+		naming.LabelSecurityPolicy,
+		naming.LabelKueueManaged,
+	} {
+		delete(cur.Labels, k)
+	}
+	for _, k := range []string{
+		naming.AnnotationTrashRetention,
+		naming.AnnotationAdopted,
+	} {
+		delete(cur.Annotations, k)
+	}
+	return client.IgnoreNotFound(r.Patch(ctx, cur, client.MergeFrom(orig)))
 }
 
 // finalizeIdentity deletes all tenant ServiceAccounts scoped to ws in accountsNamespace
@@ -1449,6 +981,6 @@ var storageClassAddedOrRemoved = predicate.Funcs{
 	UpdateFunc: func(event.UpdateEvent) bool { return false },
 }
 
-func statusPatch(orig *v1.Workspace) client.Patch {
+func statusPatch(orig client.Object) client.Patch {
 	return client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})
 }

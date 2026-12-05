@@ -40,7 +40,12 @@
 | --- | --- | --- | --- | --- |
 | `InstanceType` | `it` | Cluster | 无（静态目录，CEL 准入校验） | 可选算力切片：CPU、内存、GPU、RDMA、nodeSelector、容忍度 |
 | `ResourcePool` | `rp` | Cluster | 有 | 物理节点归组、污点权属、潮汐窗口、N+1 热备与槽位统计 |
-| `Workspace` | `ws` | Cluster | 有 | 租户边界：Namespace、非算力配额、网络隔离、Kueue 队列、Harbor 项目 |
+| `Workspace` | `ws` | Cluster | 有 | 全家桶租户边界：Namespace（支持 `adoptExistingNamespace`）、配额、网络隔离、Kueue 队列、Harbor 项目 |
+| `NamespaceNetwork` | `nsnet` | Cluster | 有 | 面向存量 Namespace（同名 1:1）的独立网络隔离与出口控制 |
+| `NamespaceQuota` | `nsquota` | Cluster | 有 | 面向存量 Namespace（同名 1:1）的独立 ResourceQuota 与存储池白名单 |
+| `NamespaceAccess` | `nsacc` | Cluster | 有 | 面向已开放 Namespace（`access-enabled=true` 或 Workspace NS）的声明式 Tier 2 账号与吊销 |
+| `NamespaceRegistry` | `nsreg` | Namespaced | 有 | 每 Namespace 单例（`name: default`），租户自助开通同名 Harbor 项目与拉取凭据 |
+| `NamespaceObservability` | `nsobs` | Namespaced | 有 | 每 Namespace 单例（`name: default`），向租户暴露本 Namespace 专属 Prometheus/Grafana 连接地址 |
 
 设计原则：
 
@@ -137,6 +142,10 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `profile` | `ai` | 部署模式：`ai`（全栈自研 AI 平台增强）或 `basic`（通用 K8s + 开源训练/推理：关闭 Kueue 与 ResourcePool 控制器、移除 `DevBox`/`kubeport` 特权耦合、默认 `instanceTypes.defaultPolicy: Optional`） |
+| `controllers.*` | 全 `true`（`resourcePool: null`） | 模块化控制器与最小 RBAC 开关（`workspace`/`resourcePool`/`network`/`quota`/`access`/`registry`/`observability`）；例如仅启用 `controllers.network=true` 时 Manager 只申请网络权限且不渲染 Webhook |
+| `admissionPolicy.legacyWorkspaceLabelBinding` | `true` | 0.20.x → 0.21.0 升级过渡期同时渲染匹配旧 `workspace.scclabs.dev/name` 标签的 VAP/Webhook 副本 |
+| `admissionPolicy.enforceNamespaceLabelGuard` / `clusterAdminGroups` | `true` / `[system:masters, kubeadm:cluster-admins]` | 启用 `namespace-label-guard` VAP，防止非 Manager SA / 非集群管理员篡改 Namespace 上的 `workspace.scclabs.dev/*` 标签 |
+| `admissionPolicy.clusterAdminUsers` | `[]` | 额外豁免 `namespace-label-guard` 的用户名（含 SA，如 ArgoCD `system:serviceaccount:argocd:argocd-application-controller`、经 OIDC 组绑定 `cluster-admin` 的管理员）；信息性标签 `workspace.scclabs.dev/identity` 不受保护 |
 | `kueue.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；同时联动 `tenant-policy` 队列门控与 `workload-queue-policy` |
 | `resourcePool.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；关闭后不运行节点池/硬件探测/Cohort 控制器 |
 | `manager.enabled` | `true` | 为 `false` 时只装 CRD 与 RBAC |
@@ -190,6 +199,7 @@ Manager 参数（`manager.args` 可覆盖；Helm 已按 values 生成部分参�
 | `--enable-http2` | `false` | |
 | `--enable-kueue` | `true` | 关闭后不维护任何 Kueue 对象 |
 | `--enable-resourcepool-controller` | `true` | 同时控制 ResourcePool / CohortProjection / NodeHardwareProbe |
+| `--controllers` | 全部 7 个模块 | 逗号分隔启用的控制器列表：`workspace,resourcepool,network,quota,access,registry,observability` |
 | `--enable-webhook` / `--webhook-port` | `false` / `9443` | Pod 准入 |
 | `--webhook-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
 | `--metrics-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
@@ -482,7 +492,7 @@ spec:
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `namespace` | `<namespacePrefix><name>` | 不可变；目标 Namespace 已存在且 `workspace.scclabs.dev/name` 标签不匹配时进入 `NamespaceConflict` |
+| `namespace` | `<namespacePrefix><name>` | 不可变；目标 Namespace 已存在且 `workspace.scclabs.dev/name` 标签不匹配时默认进入 `NamespaceConflict`；显式设置不可变字段 `adoptExistingNamespace: true` 可无损纳管已有非保留 Namespace（保留原 `default` SA 与 PSA；未显式指定 `compute.instanceTypePolicy` 时写 `Optional` 以免拦截存量负载；删除 `Workspace` 时无论 `deletionPolicy` 均保留该 Namespace）。该字段仅集群管理员可设置，Tier 1 平台管理员会被 `workspace-adopt-scope-policy` 拒绝 |
 | `suspend` | `false` | `ResourceQuota` 写 `pods: "0"`，所有 `ClusterQueue` 设 `stopPolicy: Hold`，不删除存储 |
 | `resourcePools` | 空 | 非空时校验池存在（否则 `Ready=False`），并把 `ClusterQueue` 收窄到这些池的 Flavor |
 | `storagePools` | 空 | 非空时通过 `ResourceQuota` 把其他 StorageClass 的 PVC 数置 0 |
@@ -513,6 +523,66 @@ spec:
 | `registry` | 非敏感连接信息（`phase`、`project`、`ociPrefix`、`consoleURL`、`apiURL`、`pullSecret`、`pushSecret`…） |
 | `observability` | `metricsURL`（`<gateway>/ns/<ns>/prometheus`）与 `grafanaURL` |
 | `conditions` | `Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady` |
+
+### 5.4 存量 Namespace 模块化能力（`Namespace*` CRD 与独立标签）
+
+对于已有业务 Namespace（运行 Ray / Kubeflow / Argo / vLLM / 自定义 CRD），无需创建 `Workspace` 即可按需独立挂载以下能力（完整架构见 [docs/design/namespace-modular-plan.md](./docs/design/namespace-modular-plan.md)）：
+
+1. **仅部署网络隔离最小裁剪示例**：
+   ```bash
+   helm upgrade --install workspace charts/workspace -n workspace-system --create-namespace \
+     --set profile=basic --set controllers.workspace=false --set controllers.resourcePool=false \
+     --set controllers.quota=false --set controllers.access=false \
+     --set controllers.registry=false --set controllers.observability=false \
+     --set controllers.network=true
+   ```
+2. **存量 Namespace 渐进开启网络隔离（`NamespaceNetwork`，简称 `nsnet`）**：
+   - 推荐灰度顺序：先 `isolateCrossWorkspace: false` 只收紧出口（`NamespaceNetwork` 只收紧不放宽，不会生成允许所有入口的策略）→ 梳理入口依赖写入 `ingressAllowNamespaces` → 再将 `isolateCrossWorkspace` 改为 `true`。
+   ```yaml
+   apiVersion: workspace.scclabs.dev/v1alpha1
+   kind: NamespaceNetwork
+   metadata:
+     name: team-alpha
+   spec:
+     isolateCrossWorkspace: true
+     egressMode: Allowlist
+     egressAllowDomains: ["*.huggingface.co", "pypi.org"]
+     ingressAllowNamespaces: [monitoring, ingress-nginx]
+   ```
+3. **存量 Namespace 独立配额（`NamespaceQuota`，简称 `nsquota`）**：
+   ```yaml
+   apiVersion: workspace.scclabs.dev/v1alpha1
+   kind: NamespaceQuota
+   metadata:
+     name: team-alpha
+   spec:
+     suspend: false
+     storagePools: [shared-vast-cs]
+     quota:
+       maxPods: 128
+       maxCPU: "64"
+       maxMemory: 512Gi
+       maxGPUs: 8
+   ```
+4. **声明式 Tier 2 账号与原生 Token 签发（`NamespaceAccess`，简称 `nsacc`）**：
+   - 集群管理员先对存量 Namespace 显式打标开放授权：`kubectl label ns team-alpha workspace.scclabs.dev/access-enabled=true`。
+   - 创建 `NamespaceAccess/team-alpha`（`subjects[].revokeNonce` 单调递增触发 SA UID 轮换吊销，可选 `delegateIssuance: true` 允许本 NS `admin` 给本 NS 成员签发 Token）：
+   ```bash
+   SA=$(kubectl get nsacc team-alpha -o jsonpath='{.status.accounts[?(@.name=="alice")].serviceAccount}')
+   kubectl -n workspace-accounts create token "$SA" --duration=24h
+   # 也可配合 kubectl-ws 直接生成 kubeconfig：
+   kubectl ws access kubeconfig alice -n team-alpha --duration 24h -o alice.kubeconfig
+   ```
+   - Tier 1 平台管理员保持原生声明式管理（无需 CRD）：在 `workspace-managers` 下声明带 `workspace.scclabs.dev/identity-tier: platform` 的 `ServiceAccount`，并分别绑定 `ClusterRole/workspace-platform-client` 与 `workspace-accounts` 中的 `Role/workspace-accounts-issuer`。
+5. **租户自助 Harbor 与监控端点（Namespaced 单例 `name: default`）**：
+   - Chart 已提供聚合至 K8s 内置 `admin`/`edit`/`view` 的 ClusterRole，已有 Namespace 的管理员可直接创建 `NamespaceRegistry/default`（`nsreg`）与 `NamespaceObservability/default`（`nsobs`），并在本 Namespace 内直接查看 `status.ociPrefix`、`status.consoleURL`、`status.metricsURL`、`status.grafanaURL`。
+6. **存量 Namespace 按需开启安全护栏（成对打标）**：
+   ```bash
+   kubectl label ns team-alpha \
+     workspace.scclabs.dev/security-policy=enforce \
+     workspace.scclabs.dev/instance-type-policy=Optional
+   ```
+   > 必须同时设置 `instance-type-policy=Optional`，否则 `tenant-policy` 会按 `Strict` 要求所有 Pod 声明 InstanceType。需要 Webhook 注入或 Kueue 队列校验时，分别追加 `workspace.scclabs.dev/webhook-mutate=true` 或 `workspace.scclabs.dev/kueue-managed=true`。
 
 ## 6. 调度机制
 

@@ -322,6 +322,7 @@ type WorkspaceObservabilityStatus struct {
 
 // WorkspaceSpec defines the desired state of Workspace.
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !has(oldSelf.registry.project)) == (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project)",message="spec.registry.project is immutable"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace) == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)",message="spec.adoptExistingNamespace is immutable"
 type WorkspaceSpec struct {
 	// displayName is shown in the UI.
 	// +optional
@@ -335,6 +336,13 @@ type WorkspaceSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec.namespace is immutable"
 	// +kubebuilder:validation:XValidation:rule="!self.endsWith('-build')",message="spec.namespace must not end with reserved '-build' suffix"
 	Namespace string `json:"namespace,omitempty"`
+	// adoptExistingNamespace explicitly permits adopting a pre-existing Namespace
+	// that does not carry workspace.scclabs.dev/name. Adopted namespaces preserve
+	// their existing default ServiceAccount and PodSecurity labels, and are always
+	// retained when the Workspace is deleted (regardless of deletionPolicy).
+	// Immutable once set.
+	// +optional
+	AdoptExistingNamespace bool `json:"adoptExistingNamespace,omitempty"`
 	// suspend freezes workloads in the workspace (pods=0 in ResourceQuota and Hold
 	// stopPolicy on Kueue ClusterQueues) without deleting persistent storage.
 	// +optional

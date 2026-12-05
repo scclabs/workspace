@@ -64,6 +64,14 @@ spec:
           spec:
             description: spec defines the desired state of Workspace
             properties:
+              adoptExistingNamespace:
+                description: |-
+                  adoptExistingNamespace explicitly permits adopting a pre-existing Namespace
+                  that does not carry workspace.scclabs.dev/name. Adopted namespaces preserve
+                  their existing default ServiceAccount and PodSecurity labels, and are always
+                  retained when the Workspace is deleted (regardless of deletionPolicy).
+                  Immutable once set.
+                type: boolean
               compute:
                 description: 'compute groups Kueue queue configuration: guarantees,
                   spot, and subQueues.'
@@ -450,6 +458,9 @@ spec:
               rule: (!has(oldSelf.registry) || !has(oldSelf.registry.project)) ==
                 (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry)
                 || !has(self.registry.project) || oldSelf.registry.project == self.registry.project)
+            - message: spec.adoptExistingNamespace is immutable
+              rule: '(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace)
+                == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)'
           status:
             description: status defines the observed state of Workspace
             properties:

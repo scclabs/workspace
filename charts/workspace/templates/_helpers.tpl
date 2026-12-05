@@ -182,3 +182,58 @@ system:serviceaccount:workspace-system:,system:serviceaccount:devbox-system:,sys
 {{- $all := concat (list $releasePrefix) $extra | uniq -}}
 {{- range $i, $p := $all }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end -}}
 {{- end }}
+
+{{- define "workspace.controllerEnabled" -}}
+{{- $name := .name -}}
+{{- $ctx := .context -}}
+{{- $c := $ctx.Values.controllers | default dict -}}
+{{- if eq $name "resourcepool" -}}
+{{-   if and (hasKey $c "resourcePool") (not (kindIs "invalid" $c.resourcePool)) -}}
+{{-     printf "%t" $c.resourcePool -}}
+{{-   else -}}
+{{-     include "workspace.resourcePoolEnabled" $ctx -}}
+{{-   end -}}
+{{- else if hasKey $c $name -}}
+{{-   if kindIs "invalid" (index $c $name) -}}
+true
+{{-   else -}}
+{{-     printf "%t" (index $c $name) -}}
+{{-   end -}}
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.controllersCSV" -}}
+{{- $enabled := list -}}
+{{- range $name := list "workspace" "resourcepool" "network" "quota" "access" "registry" "observability" -}}
+{{-   if eq (include "workspace.controllerEnabled" (dict "name" $name "context" $)) "true" -}}
+{{-     $enabled = append $enabled $name -}}
+{{-   end -}}
+{{- end -}}
+{{- join "," $enabled -}}
+{{- end }}
+
+{{- define "workspace.webhookEnabled" -}}
+{{- if and .Values.webhook.enabled (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.legacyWorkspaceLabelBinding" -}}
+{{- if and .Values.admissionPolicy (hasKey .Values.admissionPolicy "legacyWorkspaceLabelBinding") (not (kindIs "invalid" .Values.admissionPolicy.legacyWorkspaceLabelBinding)) -}}
+{{-   printf "%t" .Values.admissionPolicy.legacyWorkspaceLabelBinding -}}
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.clusterAdminGroupsCEL" -}}
+{{- $groups := list "system:masters" "kubeadm:cluster-admins" -}}
+{{- if and .Values.admissionPolicy (hasKey .Values.admissionPolicy "clusterAdminGroups") (not (kindIs "invalid" .Values.admissionPolicy.clusterAdminGroups)) -}}
+{{-   $groups = .Values.admissionPolicy.clusterAdminGroups -}}
+{{- end -}}
+{{- range $i, $g := $groups }}{{ if $i }}, {{ end }}'{{ $g }}'{{- end -}}
+{{- end }}

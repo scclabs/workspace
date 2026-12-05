@@ -446,4 +446,53 @@ func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
 	if _, _, err := svc.ResolveWorkspaceNamespace(ctx, "evil"); err == nil {
 		t.Fatal("expected NamespaceConflict Workspace to be rejected")
 	}
+
+	// NamespaceAccess wsn-* account discovery and kubeconfig issuance via --namespace.
+	_, err = kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "standalone-team"},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create standalone namespace: %v", err)
+	}
+	wsnName := naming.NamespaceAccountName("standalone-team", "alice")
+	_, err = kube.CoreV1().ServiceAccounts("workspace-accounts").Create(ctx, &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      wsnName,
+			Namespace: "workspace-accounts",
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelIdentityTier:    naming.IdentityTierTenant,
+				naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
+				naming.LabelAccessNamespace: "standalone-team",
+				naming.LabelAccessRole:      naming.AccessRoleRunner,
+			},
+			Annotations: map[string]string{
+				naming.AnnotationSubject: "alice",
+			},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create wsn SA: %v", err)
+	}
+
+	outBuf.Reset()
+	if err := svc.ListAccessFiltered(ctx, "", "standalone-team"); err != nil {
+		t.Fatalf("ListAccessFiltered: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), wsnName) || !strings.Contains(outBuf.String(), "ns:standalone-team") {
+		t.Fatalf("expected wsn SA in filtered list output, got:\n%s", outBuf.String())
+	}
+
+	outBuf.Reset()
+	if err := svc.IssueAccessKubeconfig(ctx, KubeconfigOptions{
+		SubjectOrName: "alice",
+		Namespace:     "standalone-team",
+		Duration:      30 * time.Minute,
+		Stdout:        true,
+	}); err != nil {
+		t.Fatalf("IssueAccessKubeconfig with --namespace: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "namespace: standalone-team") {
+		t.Fatalf("expected standalone-team namespace in issued kubeconfig:\n%s", outBuf.String())
+	}
 }

@@ -613,6 +613,172 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 	})
 
+	t.Run("modular-network-only-minimal-rbac", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.resourcePool=false",
+			"--set", "controllers.quota=false",
+			"--set", "controllers.access=false",
+			"--set", "controllers.registry=false",
+			"--set", "controllers.observability=false",
+			"--set", "controllers.network=true",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+
+		// No MutatingWebhookConfiguration or accounts-cleaner Role when workspace/access disabled.
+		for _, u := range objs {
+			if u.GetKind() == "MutatingWebhookConfiguration" {
+				t.Fatalf("unexpected MutatingWebhookConfiguration rendered when controllers.workspace=false: %s", u.GetName())
+			}
+			if u.GetKind() == "Role" && strings.Contains(u.GetName(), "accounts-cleaner") {
+				t.Fatalf("unexpected accounts-cleaner Role rendered when workspace and access controllers are disabled: %s", u.GetName())
+			}
+		}
+
+		// Manager args carry --controllers=network.
+		dep := findObject(objs, "Deployment", "workspace-system", "testrel-workspace-controller-manager")
+		if dep == nil {
+			t.Fatal("expected controller-manager Deployment")
+		}
+		depRaw, _ := dep.MarshalJSON()
+		if !strings.Contains(string(depRaw), `"--controllers=network"`) {
+			t.Errorf("expected --controllers=network in Deployment args: %s", string(depRaw))
+		}
+
+		// Manager ClusterRole has network rules only and omits secrets, nodes, kueue, resourcequotas, serviceaccounts/token.
+		cr := findObject(objs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if cr == nil {
+			t.Fatal("expected manager-role ClusterRole")
+		}
+		crRaw, _ := cr.MarshalJSON()
+		crStr := string(crRaw)
+		for _, want := range []string{`"namespacenetworks"`, `"networkpolicies"`, `"ciliumnetworkpolicies"`} {
+			if !strings.Contains(crStr, want) {
+				t.Errorf("expected %s in minimal network manager-role", want)
+			}
+		}
+		for _, forbid := range []string{`"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"workspaces"`} {
+			if strings.Contains(crStr, forbid) {
+				t.Errorf("minimal network manager-role must not contain %s: %s", forbid, crStr)
+			}
+		}
+	})
+
+	t.Run("modular-resourcepool-kueue-reads-workspaces", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.resourcePool=true",
+			"--set", "kueue.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+		cr := findObject(objs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if cr == nil {
+			t.Fatal("expected manager-role ClusterRole")
+		}
+		crRaw, _ := cr.MarshalJSON()
+		// Cohort projection watches Workspaces; without read access the cache never syncs.
+		if !strings.Contains(string(crRaw), `"workspaces"`) {
+			t.Errorf("resourcepool+kueue without workspace controller must keep workspaces read access: %s", string(crRaw))
+		}
+	})
+
+	t.Run("modular-access-only-without-identity", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.access=true",
+			"--set", "identity.enabled=false",
+			"--set", "rbac.externalAccessRoles.enabled=false",
+			"--set", "rbac.platformClient.enabled=false",
+		)
+		assertUniqueResources(t, objs)
+		role := findObject(objs, "Role", "workspace-accounts", "testrel-workspace-accounts-cleaner")
+		if role == nil {
+			t.Fatal("expected accounts-cleaner Role in workspace-accounts when controllers.access=true")
+		}
+		roleRaw, _ := role.MarshalJSON()
+		if !strings.Contains(string(roleRaw), `"serviceaccounts/token"`) {
+			t.Errorf("accounts Role must grant serviceaccounts/token for NamespaceAccess: %s", string(roleRaw))
+		}
+		if findObject(objs, "Namespace", "", "workspace-accounts") == nil {
+			t.Error("expected workspace-accounts Namespace when controllers.access=true")
+		}
+	})
+
+	t.Run("webhook-traffic-policy-follows-workspace-controller", func(t *testing.T) {
+		objs, raw := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "networkPolicy.enabled=true",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+		for _, u := range objs {
+			if u.GetKind() == "NetworkPolicy" && strings.Contains(u.GetName(), "webhook") {
+				t.Errorf("unexpected webhook NetworkPolicy when the workspace controller is disabled: %s", u.GetName())
+			}
+		}
+		if strings.Contains(raw, "variables.hasCNIGranted") {
+			t.Error("tenant policy must not assume webhook CNI grants when the workspace controller is disabled")
+		}
+	})
+
+	t.Run("label-guard-admin-users-and-identity-label", func(t *testing.T) {
+		_, raw := renderChart(t, "workspace-system",
+			"--set", "admissionPolicy.clusterAdminUsers={system:serviceaccount:argocd:argocd-application-controller}",
+		)
+		if !strings.Contains(raw, "'system:serviceaccount:argocd:argocd-application-controller'") {
+			t.Error("expected clusterAdminUsers to be exempted by namespace-label-guard")
+		}
+		if !strings.Contains(raw, "k != 'workspace.scclabs.dev/identity'") {
+			t.Error("expected namespace-label-guard to exempt the informational identity label")
+		}
+	})
+
+	t.Run("selfservice-aggregated-roles-and-legacy-binding-toggle", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=false",
+		)
+		assertUniqueResources(t, objs)
+
+		// Aggregated admin/view ClusterRoles exist for pre-existing namespaces.
+		if findObject(objs, "ClusterRole", "", "workspace-namespace-selfservice-admin") == nil {
+			t.Error("expected workspace-namespace-selfservice-admin ClusterRole")
+		}
+		if findObject(objs, "ClusterRole", "", "workspace-namespace-selfservice-view") == nil {
+			t.Error("expected workspace-namespace-selfservice-view ClusterRole")
+		}
+		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-namespace-label-guard") == nil {
+			t.Error("expected namespace-label-guard ValidatingAdmissionPolicy")
+		}
+
+		// Platform client includes platform-constraint CRDs and omits tenant self-service CRDs.
+		pc := findObject(objs, "ClusterRole", "", "workspace-platform-client")
+		if pc == nil {
+			t.Fatal("expected workspace-platform-client ClusterRole")
+		}
+		pcRaw, _ := pc.MarshalJSON()
+		pcStr := string(pcRaw)
+		for _, want := range []string{`"namespacenetworks"`, `"namespacequotas"`, `"namespaceaccesses"`} {
+			if !strings.Contains(pcStr, want) {
+				t.Errorf("expected %s in workspace-platform-client", want)
+			}
+		}
+		for _, forbid := range []string{`"namespaceregistries"`, `"namespaceobservabilities"`} {
+			if strings.Contains(pcStr, forbid) {
+				t.Errorf("workspace-platform-client must not grant tenant self-service CRD %s", forbid)
+			}
+		}
+
+		// legacyWorkspaceLabelBinding=false omits all -legacy-binding objects.
+		for _, u := range objs {
+			if u.GetKind() == "ValidatingAdmissionPolicyBinding" && strings.Contains(u.GetName(), "legacy") {
+				t.Errorf("unexpected legacy VAP binding when legacyWorkspaceLabelBinding=false: %s", u.GetName())
+			}
+		}
+	})
+
 	t.Run("invalid-profile-rejected", func(t *testing.T) {
 		if _, err := exec.LookPath("helm"); err != nil {
 			t.Skip("helm binary not found in PATH")
