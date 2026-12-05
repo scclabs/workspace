@@ -1,6 +1,7 @@
 {{- if .Values.admissionPolicy.enforceTenantSecurityPolicy }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "service-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
 {{- /*
 Prevents tenant-created Services in Workspace namespaces from hijacking cluster
 traffic via spec.externalIPs or exposing unmoderated NodePort/LoadBalancer
@@ -61,6 +62,32 @@ spec:
   matchResources:
     namespaceSelector:
       matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "service-policy-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
       - key: workspace.scclabs.dev/name
         operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
 {{- end }}

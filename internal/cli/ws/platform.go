@@ -50,6 +50,7 @@ type KubeconfigOptions struct {
 	SubjectOrName string
 	Name          string
 	Workspace     string
+	Namespace     string
 	Duration      time.Duration
 	Output        string
 	Stdout        bool

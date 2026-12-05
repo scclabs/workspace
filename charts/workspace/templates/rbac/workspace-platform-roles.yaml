@@ -54,6 +54,9 @@ rules:
   - workspaces
   - resourcepools
   - instancetypes
+  - namespacenetworks
+  - namespacequotas
+  - namespaceaccesses
   verbs:
   - get
   - list
@@ -67,6 +70,9 @@ rules:
   resources:
   - workspaces/status
   - resourcepools/status
+  - namespacenetworks/status
+  - namespacequotas/status
+  - namespaceaccesses/status
   verbs:
   - get
 - apiGroups:
@@ -176,5 +182,52 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   policyName: workspace-platform-rb-scope-policy
+  validationActions: ["Deny"]
+---
+# Tier 1 platform managers may create Workspaces, but adopting a pre-existing Namespace
+# is a cluster-administrator decision: adoption hands the platform-manager identity a
+# workspace-admin RoleBinding inside that Namespace, which would otherwise bypass the
+# workspace.scclabs.dev/access-enabled gate enforced for NamespaceAccess.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-adopt-scope-policy
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["workspace.scclabs.dev"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["workspaces"]
+  matchConditions:
+  - name: is-platform-manager
+    expression: >-
+      request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
+      {{- if .Values.rbac.platformClient.enabled }} ||
+      request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
+      {{- end }}
+  validations:
+  - expression: >-
+      !(has(object.spec.adoptExistingNamespace) && object.spec.adoptExistingNamespace == true)
+    message: "spec.adoptExistingNamespace may only be set by a cluster administrator"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-adopt-scope-policy-binding
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: workspace-adopt-scope-policy
   validationActions: ["Deny"]
 {{- end }}

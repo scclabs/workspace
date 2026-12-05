@@ -31,6 +31,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -48,10 +49,14 @@ import (
 )
 
 func clientAsUser(username string) client.Client {
+	return clientAsUserWithGroups(username, []string{"system:masters"})
+}
+
+func clientAsUserWithGroups(username string, groups []string) client.Client {
 	impersonatedCfg := rest.CopyConfig(cfg)
 	impersonatedCfg.Impersonate = rest.ImpersonationConfig{
 		UserName: username,
-		Groups:   []string{"system:masters"},
+		Groups:   groups,
 	}
 	c, err := client.New(impersonatedCfg, client.Options{Scheme: scheme.Scheme})
 	Expect(err).NotTo(HaveOccurred())
@@ -544,5 +549,153 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		Expect(tenantCli.Update(ctx, relabel)).To(Satisfy(apierrors.IsForbidden))
 
 		Expect(tenantCli.Delete(ctx, userSec)).To(Succeed())
+	})
+
+	It("enforces security guardrails on standalone Optional NS, legacy WS NS, and protects workspace.scclabs.dev/* labels (AC-7/8/9)", func() {
+		// AC-9: Standalone Namespace with security-policy=enforce + instance-type-policy=Optional
+		// (without workspace.scclabs.dev/name or kueue-managed) allows ordinary Pods without
+		// InstanceType or Kueue queue, while rejecting privileged / IPC_LOCK / overlay.nri Pods.
+		const standaloneNS = "vap-standalone-opt"
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: standaloneNS,
+				Labels: map[string]string{
+					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
+					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+				},
+			},
+		})).To(Succeed())
+
+		plainPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "plain-ok", Namespace: standaloneNS},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu"}}},
+		}
+		Expect(tenantCli.Create(ctx, plainPod)).To(Succeed())
+
+		badPrivPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-priv", Namespace: standaloneNS},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:            "app",
+					Image:           "ubuntu",
+					SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+				}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, badPrivPod)).To(Satisfy(apierrors.IsForbidden))
+
+		// AC-7: Legacy Namespace carrying ONLY workspace.scclabs.dev/name (no security-policy label)
+		// is still enforced by the legacy transition VAP bindings.
+		const legacyNS = "vap-legacy-only"
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   legacyNS,
+				Labels: map[string]string{naming.LabelWorkspace: "legacy-ws"},
+			},
+		})).To(Succeed())
+		legacyPrivPod := badPrivPod.DeepCopy()
+		legacyPrivPod.Namespace = legacyNS
+		legacyErr := tenantCli.Create(ctx, legacyPrivPod)
+		Expect(legacyErr).To(HaveOccurred())
+		Expect(legacyErr.Error()).To(ContainSubstring("tenant-policy-legacy-binding"))
+
+		// AC-8: namespace-label-guard rejects non-admin / non-manager mutations of workspace.scclabs.dev/* labels
+		// on Namespaces even when the caller holds RBAC to update Namespaces, allows non-governance labels,
+		// and allows controller-manager SA & kubeadm:cluster-admins.
+		nsEditorRole := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-test-ns-editor"},
+			Rules: []rbacv1.PolicyRule{{
+				APIGroups: []string{""},
+				Resources: []string{"namespaces"},
+				Verbs:     []string{"get", "list", "update", "patch"},
+			}},
+		}
+		nsEditorBinding := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-test-ns-editor"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: nsEditorRole.Name},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "vap-test-ns-editors"}},
+		}
+		Expect(k8sClient.Create(ctx, nsEditorRole)).To(Succeed())
+		Expect(k8sClient.Create(ctx, nsEditorBinding)).To(Succeed())
+		DeferCleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, nsEditorBinding))
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, nsEditorRole))
+		})
+
+		nonAdminCli := clientAsUserWithGroups("system:serviceaccount:workspace-managers:wsm-platform", []string{"vap-test-ns-editors", "system:authenticated"})
+		managerSACli := clientAsUserWithGroups("system:serviceaccount:workspace-system:vaptest-workspace-controller-manager", []string{"vap-test-ns-editors", "system:authenticated"})
+		kubeadmAdminCli := clientAsUserWithGroups("kubernetes-admin", []string{"kubeadm:cluster-admins", "vap-test-ns-editors", "system:authenticated"})
+
+		ns := &corev1.Namespace{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: standaloneNS}, ns)).To(Succeed())
+
+		// Non-admin with namespace-update RBAC cannot strip security-policy or add access-enabled (blocked by VAP).
+		stripSec := ns.DeepCopy()
+		delete(stripSec.Labels, naming.LabelSecurityPolicy)
+		stripErr := nonAdminCli.Update(ctx, stripSec)
+		Expect(stripErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(stripErr.Error()).To(ContainSubstring("namespace-label-guard"))
+
+		addAccess := ns.DeepCopy()
+		addAccess.Labels[naming.LabelAccessEnabled] = valueTrue
+		addErr := nonAdminCli.Update(ctx, addAccess)
+		Expect(addErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(addErr.Error()).To(ContainSubstring("namespace-label-guard"))
+
+		// Non-admin CAN update unrelated labels on the Namespace.
+		otherLabel := ns.DeepCopy()
+		otherLabel.Labels["team"] = "ml"
+		Expect(nonAdminCli.Update(ctx, otherLabel)).To(Succeed())
+
+		// kubeadm:cluster-admins CAN set access-enabled=true.
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: standaloneNS}, ns)).To(Succeed())
+		ns.Labels[naming.LabelAccessEnabled] = valueTrue
+		Expect(kubeadmAdminCli.Update(ctx, ns)).To(Succeed())
+
+		// Manager SA CAN set network-isolated=true.
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: standaloneNS}, ns)).To(Succeed())
+		ns.Labels[naming.LabelNetworkIsolated] = valueTrue
+		Expect(managerSACli.Update(ctx, ns)).To(Succeed())
+	})
+
+	It("forbids Tier 1 platform managers from adopting existing Namespaces via Workspace", func() {
+		wsWriterRole := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-test-ws-writer"},
+			Rules: []rbacv1.PolicyRule{{
+				APIGroups: []string{v1.GroupVersion.Group},
+				Resources: []string{"workspaces"},
+				Verbs:     []string{"get", "create", "delete"},
+			}},
+		}
+		wsWriterBinding := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-test-ws-writer"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: wsWriterRole.Name},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "vap-test-ws-writers"}},
+		}
+		Expect(k8sClient.Create(ctx, wsWriterRole)).To(Succeed())
+		Expect(k8sClient.Create(ctx, wsWriterBinding)).To(Succeed())
+		DeferCleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, wsWriterBinding))
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, wsWriterRole))
+		})
+
+		tier1Cli := clientAsUserWithGroups("system:serviceaccount:workspace-managers:wsm-platform",
+			[]string{"vap-test-ws-writers", "system:authenticated"})
+
+		adopt := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-tier1-adopt"},
+			Spec:       v1.WorkspaceSpec{Namespace: "vap-tier1-adopt-target", AdoptExistingNamespace: true},
+		}
+		adoptErr := tier1Cli.Create(ctx, adopt)
+		Expect(adoptErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(adoptErr.Error()).To(ContainSubstring("workspace-adopt-scope-policy"))
+
+		// Tier 1 may still create ordinary Workspaces.
+		plain := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-tier1-plain"},
+			Spec:       v1.WorkspaceSpec{Namespace: "vap-tier1-plain-target"},
+		}
+		Expect(tier1Cli.Create(ctx, plain)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, plain)) })
 	})
 })

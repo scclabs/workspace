@@ -5,6 +5,7 @@
 {{- $isBasic := eq (include "workspace.isBasicProfile" .) "true" }}
 {{- $kueueEnabled := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $requireKueueStandalone := eq (include "workspace.requireKueueOnStandalonePods" .) "true" }}
+{{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
 {{- /*
 Zero-trust Pod-level multi-tenant security policy on v1/Pod (including
 pods/ephemeralcontainers and pods/resize) in Workspace-managed namespaces.
@@ -107,6 +108,11 @@ spec:
       has(namespaceObject.metadata.labels) &&
       namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Strict') == 'Optional'
   {{- if $kueueEnabled }}
+  - name: nsKueueManaged
+    expression: >-
+      has(namespaceObject.metadata.labels) && (
+        namespaceObject.metadata.labels[?'workspace.scclabs.dev/kueue-managed'].orValue('') == 'true' ||
+        ('workspace.scclabs.dev/name' in namespaceObject.metadata.labels))
   - name: hasQueue
     expression: "has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''"
   - name: hadQueue
@@ -209,6 +215,7 @@ spec:
     reason: Forbidden
   {{- if $kueueEnabled }}
   - expression: >-
+      !variables.nsKueueManaged ||
       variables.isVerifiedPlatformPod ||
       variables.hasKueueSuspendedParent ||
       (variables.hasQueue {{- if $requireKueueStandalone }} && (!variables.isCreate || variables.hasKueueManaged){{- end }}) ||
@@ -216,6 +223,7 @@ spec:
     message: "Pod in a Workspace namespace without a Kueue-suspended parent must specify kueue.x-k8s.io/queue-name and be gated by Kueue"
     reason: Invalid
   - expression: >-
+      !variables.nsKueueManaged ||
       variables.isCreate || variables.isKueueController || (
         object.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') &&
         (!has(oldObject.spec.schedulingGates) ||
@@ -303,7 +311,10 @@ spec:
         (!has(object.spec.runtimeClassName) || object.spec.runtimeClassName in ['', 'nvidia', 'gvisor', 'kata']) &&
         (!has(object.spec.runtimeClassName) || object.spec.runtimeClassName != 'nvidia' || variables.hasGPURequest) &&
         {{- if $kueueEnabled }}
-        (!has(object.spec.priorityClassName) || object.spec.priorityClassName in ['', 'kp-infer-high', 'kp-devbox', 'kp-train', 'kp-tidal-batch', 'kp-spot-opportunistic'])
+        (!has(object.spec.priorityClassName) ||
+          (variables.nsKueueManaged
+            ? (object.spec.priorityClassName in ['', 'kp-infer-high', 'kp-devbox', 'kp-train', 'kp-tidal-batch', 'kp-spot-opportunistic'])
+            : !object.spec.priorityClassName.startsWith('system-')))
         {{- else }}
         (!has(object.spec.priorityClassName) || !object.spec.priorityClassName.startsWith('system-'))
         {{- end }}))
@@ -350,8 +361,34 @@ spec:
   matchResources:
     namespaceSelector:
       matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "tenant-policy-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
       - key: workspace.scclabs.dev/name
         operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
 ---
 {{- /*
 Prevents non-trusted callers from creating or updating Jobs or apps/v1 controllers
@@ -451,8 +488,34 @@ spec:
   matchResources:
     namespaceSelector:
       matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "job-helper-policy-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $helperPolicyName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
       - key: workspace.scclabs.dev/name
         operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
 ---
 {{- $podHardeningName := include "workspace.resourceName" (dict "suffix" "pod-hardening-policy" "context" $) }}
 {{- /*
@@ -543,8 +606,34 @@ spec:
   matchResources:
     namespaceSelector:
       matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "pod-hardening-policy-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $podHardeningName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.devboxHardeningActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
       - key: workspace.scclabs.dev/name
         operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
 ---
 {{- $workloadHardeningName := include "workspace.resourceName" (dict "suffix" "workload-hardening-policy" "context" $) }}
 {{- /*
@@ -626,6 +715,32 @@ spec:
   matchResources:
     namespaceSelector:
       matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "workload-hardening-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $workloadHardeningName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.devboxHardeningActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
       - key: workspace.scclabs.dev/name
         operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
 {{- end }}

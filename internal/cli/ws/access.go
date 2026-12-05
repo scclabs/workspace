@@ -57,6 +57,7 @@ type AccessExecOptions struct {
 	SubjectOrName string
 	Name          string
 	Workspace     string
+	Namespace     string
 	Duration      time.Duration
 	Command       []string
 }
@@ -115,6 +116,99 @@ func verifyTenantSAWorkspace(sa *corev1.ServiceAccount, workspace string) error 
 			sa.Namespace, sa.Name, sa.Labels[naming.LabelWorkspace], workspace)
 	}
 	return nil
+}
+
+func (s *Service) resolveNamespaceAccessTarget(ctx context.Context, ns string) (string, error) {
+	ns = strings.TrimSpace(ns)
+	if ns == "" {
+		return "", errors.New("namespace is required")
+	}
+	if naming.IsReservedNamespace(ns, s.PlatformNS, s.AccountsNS, s.ManagersNS) {
+		return "", fmt.Errorf("namespace %q is reserved by the platform", ns)
+	}
+	nsObj, err := s.Clients.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("verify namespace %q: %w", ns, err)
+	}
+	if !nsObj.DeletionTimestamp.IsZero() {
+		return "", fmt.Errorf("namespace %q is terminating", ns)
+	}
+	return ns, nil
+}
+
+func (s *Service) resolveNamespaceAccessSA(ctx context.Context, ns, subjectOrName, explicitName string) (*corev1.ServiceAccount, error) {
+	saClient := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS)
+	checkOwner := func(sa *corev1.ServiceAccount) error {
+		if sa.Labels[naming.LabelOwnerKind] != naming.OwnerKindNamespaceAccess ||
+			sa.Labels[naming.LabelAccessNamespace] != ns {
+			return fmt.Errorf("ServiceAccount %s/%s does not belong to NamespaceAccess %q", sa.Namespace, sa.Name, ns)
+		}
+		return nil
+	}
+	if explicitName != "" {
+		if err := validateDNSLabel(explicitName); err != nil {
+			return nil, err
+		}
+		sa, err := saClient.Get(ctx, explicitName, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		if err := checkOwner(sa); err != nil {
+			return nil, err
+		}
+		return sa, nil
+	}
+	canonical := naming.NamespaceAccountName(ns, subjectOrName)
+	if canonical != "" {
+		if sa, err := saClient.Get(ctx, canonical, metav1.GetOptions{}); err == nil {
+			if err := checkOwner(sa); err != nil {
+				return nil, err
+			}
+			return sa, nil
+		}
+	}
+	if dnsLabelRe.MatchString(subjectOrName) && len(subjectOrName) <= 63 {
+		if sa, err := saClient.Get(ctx, subjectOrName, metav1.GetOptions{}); err == nil {
+			if err := checkOwner(sa); err != nil {
+				return nil, err
+			}
+			return sa, nil
+		}
+	}
+	return nil, fmt.Errorf("NamespaceAccess ServiceAccount %s/%s (or %q) not found for namespace %q", s.AccountsNS, canonical, subjectOrName, ns)
+}
+
+func (s *Service) resolveAccessTargetAndSA(
+	ctx context.Context, workspace, namespace, subjectOrName, explicitName string,
+) (string, bool, *corev1.ServiceAccount, error) {
+	ws := strings.TrimSpace(workspace)
+	ns := strings.TrimSpace(namespace)
+	if ws != "" && ns != "" {
+		return "", false, nil, errors.New("specify either --workspace or --namespace, not both")
+	}
+	if ws == "" && ns == "" {
+		return "", false, nil, errors.New("either --workspace or --namespace is required")
+	}
+	if ns != "" {
+		targetNS, err := s.resolveNamespaceAccessTarget(ctx, ns)
+		if err != nil {
+			return "", false, nil, err
+		}
+		sa, err := s.resolveNamespaceAccessSA(ctx, targetNS, subjectOrName, explicitName)
+		if err != nil {
+			return "", false, nil, err
+		}
+		return targetNS, false, sa, nil
+	}
+	targetNS, wsSuspended, err := s.ResolveWorkspaceNamespace(ctx, ws)
+	if err != nil {
+		return "", false, nil, err
+	}
+	sa, err := s.resolveTenantSA(ctx, ws, subjectOrName, explicitName)
+	if err != nil {
+		return "", false, nil, err
+	}
+	return targetNS, wsSuspended, sa, nil
 }
 
 func tenantRoleBindingNameForSA(sa *corev1.ServiceAccount, workspace string) string {
@@ -258,16 +352,29 @@ func (s *Service) ensureTenantRoleBinding(
 	return nil
 }
 
-// ListAccess prints all managed Tier 2 tenant accounts (optionally filtered to one Workspace).
+// ListAccess prints all managed Tier 2 tenant accounts (optionally filtered by Workspace).
 func (s *Service) ListAccess(ctx context.Context, workspace string) error {
+	return s.ListAccessFiltered(ctx, workspace, "")
+}
+
+// ListAccessFiltered prints managed Tier 2 tenant accounts filtered by Workspace or NamespaceAccess namespace.
+func (s *Service) ListAccessFiltered(ctx context.Context, workspace, namespace string) error {
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
+	}
+	ws := strings.TrimSpace(workspace)
+	ns := strings.TrimSpace(namespace)
+	if ws != "" && ns != "" {
+		return errors.New("specify either --workspace or --namespace, not both")
 	}
 	sel := fmt.Sprintf("%s=%s,%s=%s",
 		naming.LabelManagedBy, naming.ManagedBy,
 		naming.LabelIdentityTier, naming.IdentityTierTenant)
-	if strings.TrimSpace(workspace) != "" {
-		sel += fmt.Sprintf(",%s=%s", naming.LabelWorkspace, strings.TrimSpace(workspace))
+	if ws != "" {
+		sel += fmt.Sprintf(",%s=%s", naming.LabelWorkspace, ws)
+	}
+	if ns != "" {
+		sel += fmt.Sprintf(",%s=%s", naming.LabelAccessNamespace, ns)
 	}
 	list, err := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).List(ctx, metav1.ListOptions{
 		LabelSelector: sel,
@@ -275,8 +382,17 @@ func (s *Service) ListAccess(ctx context.Context, workspace string) error {
 	if err != nil {
 		return err
 	}
+	scopeOf := func(sa *corev1.ServiceAccount) string {
+		if w := sa.Labels[naming.LabelWorkspace]; w != "" {
+			return w
+		}
+		if n := sa.Labels[naming.LabelAccessNamespace]; n != "" {
+			return "ns:" + n
+		}
+		return ""
+	}
 	slices.SortFunc(list.Items, func(a, b corev1.ServiceAccount) int {
-		if c := strings.Compare(a.Labels[naming.LabelWorkspace], b.Labels[naming.LabelWorkspace]); c != 0 {
+		if c := strings.Compare(scopeOf(&a), scopeOf(&b)); c != 0 {
 			return c
 		}
 		return strings.Compare(a.Name, b.Name)
@@ -288,7 +404,7 @@ func (s *Service) ListAccess(ctx context.Context, workspace string) error {
 		sa := &list.Items[i]
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
 			sa.Name,
-			valueOrDash(sa.Labels[naming.LabelWorkspace]),
+			valueOrDash(scopeOf(sa)),
 			valueOrDash(sa.Annotations[naming.AnnotationSubject]),
 			valueOrDash(sa.Labels[naming.LabelAccessRole]),
 			accountStatus(sa),
@@ -301,21 +417,17 @@ func (s *Service) ListAccess(ctx context.Context, workspace string) error {
 	return tw.Flush()
 }
 
-// IssueAccessKubeconfig mints a scoped kubeconfig locked to the Workspace's Namespace.
+// IssueAccessKubeconfig mints a scoped kubeconfig locked to the Workspace or NamespaceAccess target Namespace.
 func (s *Service) IssueAccessKubeconfig(ctx context.Context, opts KubeconfigOptions) error {
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
 	}
-	targetNS, wsSuspended, err := s.ResolveWorkspaceNamespace(ctx, opts.Workspace)
+	targetNS, wsSuspended, sa, err := s.resolveAccessTargetAndSA(ctx, opts.Workspace, opts.Namespace, opts.SubjectOrName, opts.Name)
 	if err != nil {
 		return err
 	}
 	if wsSuspended {
 		_, _ = fmt.Fprintf(s.errOut(), "Warning: Workspace %q is currently suspended; workloads are held by ResourceQuota/Kueue\n", opts.Workspace)
-	}
-	sa, err := s.resolveTenantSA(ctx, opts.Workspace, opts.SubjectOrName, opts.Name)
-	if err != nil {
-		return err
 	}
 	duration := opts.Duration
 	if duration == 0 {
@@ -377,11 +489,7 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return 1, err
 	}
-	targetNS, _, err := s.ResolveWorkspaceNamespace(ctx, opts.Workspace)
-	if err != nil {
-		return 1, err
-	}
-	sa, err := s.resolveTenantSA(ctx, opts.Workspace, opts.SubjectOrName, opts.Name)
+	targetNS, _, sa, err := s.resolveAccessTargetAndSA(ctx, opts.Workspace, opts.Namespace, opts.SubjectOrName, opts.Name)
 	if err != nil {
 		return 1, err
 	}

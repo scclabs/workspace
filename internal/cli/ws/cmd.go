@@ -288,23 +288,28 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	createCmd.Flags().StringVarP(&createOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions)")
 	createCmd.Flags().BoolVar(&createStdout, "stdout", false, "Write kubeconfig to stdout")
 
-	var listWS string
+	var (
+		listWS string
+		listNS string
+	)
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List per-Workspace tenant accounts",
+		Short: "List Tier 2 tenant accounts (Workspace or NamespaceAccess)",
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			svc, err := newSvc()
 			if err != nil {
 				return err
 			}
-			return svc.ListAccess(c.Context(), listWS)
+			return svc.ListAccessFiltered(c.Context(), listWS, listNS)
 		},
 	}
 	listCmd.Flags().StringVarP(&listWS, "workspace", "w", "", "Filter by Workspace name")
+	listCmd.Flags().StringVarP(&listNS, "namespace", "n", "", "Filter by NamespaceAccess target Namespace")
 
 	var (
 		kcWS       string
+		kcNS       string
 		kcName     string
 		kcDuration time.Duration
 		kcOutput   string
@@ -312,7 +317,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	)
 	kubeconfigCmd := &cobra.Command{
 		Use:   "kubeconfig <subject>",
-		Short: "Issue a fresh scoped kubeconfig for a per-Workspace tenant account",
+		Short: "Issue a fresh scoped kubeconfig for a Tier 2 tenant account (-w <ws> or -n <ns>)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -323,14 +328,15 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 				SubjectOrName: args[0],
 				Name:          kcName,
 				Workspace:     kcWS,
+				Namespace:     kcNS,
 				Duration:      kcDuration,
 				Output:        kcOutput,
 				Stdout:        kcStdout,
 			})
 		},
 	}
-	kubeconfigCmd.Flags().StringVarP(&kcWS, "workspace", "w", "", "Target Workspace name (required)")
-	_ = kubeconfigCmd.MarkFlagRequired("workspace")
+	kubeconfigCmd.Flags().StringVarP(&kcWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
+	kubeconfigCmd.Flags().StringVarP(&kcNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
 	kubeconfigCmd.Flags().StringVar(&kcName, "name", "", "Explicit ServiceAccount name override")
 	kubeconfigCmd.Flags().DurationVar(&kcDuration, "duration", DefaultTokenDuration, "Requested token lifetime (>= 10m; server cap still applies)")
 	kubeconfigCmd.Flags().StringVarP(&kcOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions)")
@@ -361,6 +367,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 
 	var (
 		execWS       string
+		execNS       string
 		execName     string
 		execDuration time.Duration
 	)
@@ -371,7 +378,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		RunE: func(c *cobra.Command, args []string) error {
 			dashIdx := c.ArgsLenAtDash()
 			if dashIdx < 1 || dashIdx >= len(args) {
-				return errors.New("usage: kubectl ws access exec <subject> -w <ws> -- <command...>")
+				return errors.New("usage: kubectl ws access exec <subject> (-w <ws> | -n <ns>) -- <command...>")
 			}
 			svc, err := newSvc()
 			if err != nil {
@@ -381,6 +388,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 				SubjectOrName: args[0],
 				Name:          execName,
 				Workspace:     execWS,
+				Namespace:     execNS,
 				Duration:      execDuration,
 				Command:       args[dashIdx:],
 			})
@@ -393,8 +401,8 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 			return nil
 		},
 	}
-	execCmd.Flags().StringVarP(&execWS, "workspace", "w", "", "Target Workspace name (required)")
-	_ = execCmd.MarkFlagRequired("workspace")
+	execCmd.Flags().StringVarP(&execWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
+	execCmd.Flags().StringVarP(&execNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
 	execCmd.Flags().StringVar(&execName, "name", "", "Explicit ServiceAccount name override")
 	execCmd.Flags().DurationVar(&execDuration, "duration", DefaultExecDuration, "Requested ephemeral token lifetime (>= 10m)")
 

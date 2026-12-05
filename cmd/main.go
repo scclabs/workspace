@@ -79,6 +79,7 @@ func main() {
 	var enableKueue bool
 	var enableWebhook bool
 	var enableResourcePoolController bool
+	var controllersCSV string
 	var harborURL, harborUsername, harborPassword string
 	var harborInsecure bool
 	var harborClusterName, harborProjectPrefix, harborPublicProject string
@@ -118,6 +119,8 @@ func main() {
 		"Maintain Kueue ClusterQueues, LocalQueues, Cohorts and ResourceFlavors when Kueue is installed.")
 	flag.BoolVar(&enableResourcePoolController, "enable-resourcepool-controller", true,
 		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
+	flag.StringVar(&controllersCSV, "controllers", controller.DefaultControllersCSV(),
+		"Comma-separated list of controllers to enable ("+controller.DefaultControllersCSV()+").")
 	flag.StringVar(&harborURL, "harbor-url", os.Getenv("HARBOR_URL"),
 		"Base URL of Harbor for workspace project and robot credential provisioning (empty disables Harbor integration).")
 	flag.StringVar(&harborUsername, "harbor-username", os.Getenv("HARBOR_USERNAME"),
@@ -153,13 +156,27 @@ func main() {
 	flag.Parse()
 
 	trustedSAPrefixesSet := false
+	controllersSet := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "trusted-sa-prefixes" {
+		switch f.Name {
+		case "trusted-sa-prefixes":
 			trustedSAPrefixesSet = true
+		case "controllers":
+			controllersSet = true
 		}
 	})
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	enabledControllers, err := controller.ParseControllers(controllersCSV, controllersSet, enableResourcePoolController)
+	if err != nil {
+		setupLog.Error(err, "Invalid --controllers flag")
+		os.Exit(1)
+	}
+	if enableWebhook && !enabledControllers[controller.NameWorkspace] {
+		setupLog.Info("Disabling admission webhooks because workspace controller is not enabled")
+		enableWebhook = false
+	}
 
 	disableHTTP2 := func(c *tls.Config) {
 		setupLog.Info("Disabling HTTP/2")
@@ -212,23 +229,39 @@ func main() {
 	platformNS := cache.ByObject{
 		Namespaces: map[string]cache.Config{platform.Namespace(): {}},
 	}
-	// Only platform-manager ServiceAccounts are watched (workspace-managers); all other
-	// ServiceAccount reads go through the uncached APIReader, so a cluster-wide cache
-	// would be a needless memory/etcd-watch cost on large clusters.
-	identitySA := cache.ByObject{
-		Namespaces: map[string]cache.Config{managersNamespace: {}},
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.ConfigMap{}: platformNS,
+	}
+	if enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota] {
+		byObject[&corev1.ResourceQuota{}] = managed
+	}
+	if enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameNetwork] {
+		byObject[&networkingv1.NetworkPolicy{}] = managed
+	}
+	if enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameAccess] {
+		byObject[&rbacv1.RoleBinding{}] = managed
+	}
+	if enabledControllers[controller.NameRegistry] {
+		byObject[&corev1.Secret{}] = managed
+	}
+	// Only identity ServiceAccounts are watched: platform-manager accounts (workspace-managers)
+	// and NamespaceAccess-managed tenant accounts (workspace-accounts). Every other ServiceAccount
+	// read goes through the uncached APIReader, so a cluster-wide cache stays unnecessary.
+	saNamespaces := map[string]cache.Config{}
+	if enabledControllers[controller.NameWorkspace] {
+		saNamespaces[managersNamespace] = cache.Config{}
+	}
+	if enabledControllers[controller.NameAccess] {
+		saNamespaces[accountsNamespace] = cache.Config{}
+	}
+	if len(saNamespaces) > 0 {
+		byObject[&corev1.ServiceAccount{}] = cache.ByObject{Namespaces: saNamespaces}
 	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
 		Cache: cache.Options{
 			DefaultTransform: cache.TransformStripManagedFields(),
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.ResourceQuota{}:       managed,
-				&corev1.ConfigMap{}:           platformNS,
-				&networkingv1.NetworkPolicy{}: managed,
-				&rbacv1.RoleBinding{}:         managed,
-				&corev1.ServiceAccount{}:      identitySA,
-			},
+			ByObject:         byObject,
 		},
 		Client:                 client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 		Metrics:                metricsServerOptions,
@@ -248,8 +281,9 @@ func main() {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
 	}
 
+	needHarbor := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameRegistry]
 	var harborClient *harbor.Client
-	if strings.TrimSpace(harborURL) != "" {
+	if strings.TrimSpace(harborURL) != "" && needHarbor {
 		var hErr error
 		harborClient, hErr = harbor.NewClient(harbor.Config{
 			URL:                 harborURL,
@@ -276,24 +310,25 @@ func main() {
 		}
 	}
 
-	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{
-		"workspace": &controller.WorkspaceReconciler{
+	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
+	if enabledControllers[controller.NameWorkspace] {
+		reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
 			Scheme:                  mgr.GetScheme(),
 			RESTMapper:              mgr.GetRESTMapper(),
 			Config:                  cfg,
 			Kueue:                   kueue,
-			ResourcePoolEnabled:     enableResourcePoolController,
+			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
 			Harbor:                  harborClient,
 			PlatformClientSA:        platformClientSA,
 			PlatformClientNamespace: platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,
 			ManagersNamespace:       managersNamespace,
-		},
+		}
 	}
-	if enableResourcePoolController {
-		reconcilers["resourcepool"] = &controller.ResourcePoolReconciler{
+	if enabledControllers[controller.NameResourcePool] {
+		reconcilers[controller.NameResourcePool] = &controller.ResourcePoolReconciler{
 			Client: mgr.GetClient(),
 			Config: cfg,
 		}
@@ -307,6 +342,51 @@ func main() {
 		if err := mgr.Add(controller.PriorityClassInstaller{Client: mgr.GetClient()}); err != nil {
 			setupLog.Error(err, "Failed to add PriorityClass installer")
 			os.Exit(1)
+		}
+	}
+	if enabledControllers[controller.NameNetwork] {
+		reconcilers[controller.NameNetwork] = &controller.NamespaceNetworkReconciler{
+			Client:            mgr.GetClient(),
+			APIReader:         mgr.GetAPIReader(),
+			RESTMapper:        mgr.GetRESTMapper(),
+			Config:            cfg,
+			AccountsNamespace: accountsNamespace,
+			ManagersNamespace: managersNamespace,
+		}
+	}
+	if enabledControllers[controller.NameQuota] {
+		reconcilers[controller.NameQuota] = &controller.NamespaceQuotaReconciler{
+			Client:            mgr.GetClient(),
+			APIReader:         mgr.GetAPIReader(),
+			PlatformNamespace: platform.Namespace(),
+			AccountsNamespace: accountsNamespace,
+			ManagersNamespace: managersNamespace,
+		}
+	}
+	if enabledControllers[controller.NameAccess] {
+		reconcilers[controller.NameAccess] = &controller.NamespaceAccessReconciler{
+			Client:            mgr.GetClient(),
+			APIReader:         mgr.GetAPIReader(),
+			PlatformNamespace: platform.Namespace(),
+			AccountsNamespace: accountsNamespace,
+			ManagersNamespace: managersNamespace,
+		}
+	}
+	if enabledControllers[controller.NameRegistry] {
+		reconcilers[controller.NameRegistry] = &controller.NamespaceRegistryReconciler{
+			Client:            mgr.GetClient(),
+			APIReader:         mgr.GetAPIReader(),
+			Harbor:            harborClient,
+			WorkspaceEnabled:  enabledControllers[controller.NameWorkspace],
+			PlatformNamespace: platform.Namespace(),
+			AccountsNamespace: accountsNamespace,
+			ManagersNamespace: managersNamespace,
+		}
+	}
+	if enabledControllers[controller.NameObservability] {
+		reconcilers[controller.NameObservability] = &controller.NamespaceObservabilityReconciler{
+			Client: mgr.GetClient(),
+			Config: cfg,
 		}
 	}
 	for name, r := range reconcilers {

@@ -37,6 +37,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
@@ -96,6 +97,12 @@ var _ = BeforeSuite(func() {
 	Expect(k8sClient).NotTo(BeNil())
 
 	Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: configNamespace}})).To(Succeed())
+	Expect(k8sClient.Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   naming.AccountsNamespace,
+			Labels: map[string]string{naming.LabelIdentity: naming.IdentityAccounts},
+		},
+	})).To(Succeed())
 	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: configNamespace},
 		Data:       map[string]string{platform.ConfigKey: testPlatformConfig},
@@ -120,6 +127,32 @@ var _ = BeforeSuite(func() {
 			Config:              loader,
 			Kueue:               true,
 			ResourcePoolEnabled: true,
+		},
+		&NamespaceNetworkReconciler{
+			Client:     mgr.GetClient(),
+			APIReader:  mgr.GetAPIReader(),
+			RESTMapper: mgr.GetRESTMapper(),
+			Config:     loader,
+		},
+		&NamespaceQuotaReconciler{
+			Client:            mgr.GetClient(),
+			APIReader:         mgr.GetAPIReader(),
+			PlatformNamespace: configNamespace,
+		},
+		&NamespaceAccessReconciler{
+			Client:            mgr.GetClient(),
+			APIReader:         mgr.GetAPIReader(),
+			PlatformNamespace: configNamespace,
+		},
+		&NamespaceRegistryReconciler{
+			Client:            mgr.GetClient(),
+			APIReader:         mgr.GetAPIReader(),
+			WorkspaceEnabled:  true,
+			PlatformNamespace: configNamespace,
+		},
+		&NamespaceObservabilityReconciler{
+			Client: mgr.GetClient(),
+			Config: loader,
 		},
 	} {
 		Expect(r.SetupWithManager(mgr)).To(Succeed())

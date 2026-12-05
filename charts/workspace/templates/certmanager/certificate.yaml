@@ -1,4 +1,4 @@
-{{- if and .Values.webhook.enabled .Values.certManager.enabled }}
+{{- if and (eq (include "workspace.webhookEnabled" .) "true") .Values.certManager.enabled }}
 {{- $issuerName := "" }}
 {{- $issuerKind := "Issuer" }}
 {{- if and .Values.certManager.issuerRef .Values.certManager.issuerRef.name }}

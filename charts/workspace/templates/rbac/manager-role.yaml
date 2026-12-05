@@ -1,3 +1,11 @@
+{{- $ws := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
+{{- $rp := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
+{{- $net := eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true" }}
+{{- $quota := eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true" }}
+{{- $acc := eq (include "workspace.controllerEnabled" (dict "name" "access" "context" .)) "true" }}
+{{- $reg := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
+{{- $obs := eq (include "workspace.controllerEnabled" (dict "name" "observability" "context" .)) "true" }}
+{{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 apiVersion: rbac.authorization.k8s.io/v1
 {{- if .Values.rbac.namespaced }}
 kind: Role
@@ -10,21 +18,76 @@ metadata:
 {{- end }}
   name: {{ include "workspace.resourceName" (dict "suffix" "manager-role" "context" $) }}
 rules:
+# Common permissions required across enabled controllers.
 - apiGroups:
   - ""
   resources:
-  - persistentvolumeclaims
-  - pods
+  - namespaces
   verbs:
   - get
   - list
   - watch
+  {{- if or $ws $net }}
+  - patch
+  {{- end }}
+  {{- if $ws }}
+  - create
+  - update
+  - delete
+  {{- end }}
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+{{- if or $ws $rp $net $obs }}
 - apiGroups:
   - ""
   resources:
   - configmaps
-  - namespaces
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if or $ws $rp }}
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  {{- if $ws }}
+  # Pod/workload webhooks resolve PVC-backed volumes for platform secret guards.
+  - persistentvolumeclaims
+  {{- end }}
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if or $ws $quota }}
+- apiGroups:
+  - ""
+  resources:
+  {{- if $ws }}
+  # Workspace reconciler manages the JuiceFS mask ConfigMap.
+  - configmaps
+  {{- end }}
   - resourcequotas
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+{{- end }}
+{{- if or $ws $reg }}
+- apiGroups:
+  - ""
+  resources:
   - secrets
   verbs:
   - create
@@ -34,6 +97,8 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
+{{- if or $rp (and $ws $kueue) }}
 - apiGroups:
   - ""
   resources:
@@ -41,20 +106,28 @@ rules:
   verbs:
   - get
   - list
+  - watch
+  {{- if $rp }}
   - patch
   - update
-  - watch
+  {{- end }}
+{{- end }}
+{{- if or $ws $reg }}
 - apiGroups:
   - ""
   resources:
   - serviceaccounts
   verbs:
-  - create
   - get
   - list
-  - patch
-  - update
   - watch
+  - patch
+  {{- if $ws }}
+  - create
+  - update
+  {{- end }}
+{{- end }}
+{{- if $ws }}
 - apiGroups:
   - apps
   resources:
@@ -105,25 +178,12 @@ rules:
   - trainjobs
   verbs:
   - get
+{{- end }}
+{{- if or $ws $net }}
 - apiGroups:
   - cilium.io
   resources:
   - ciliumnetworkpolicies
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - kueue.x-k8s.io
-  resources:
-  - clusterqueues
-  - cohorts
-  - localqueues
-  - resourceflavors
   verbs:
   - create
   - delete
@@ -144,10 +204,37 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
+{{- if and $kueue (or $ws $rp) }}
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  {{- if $ws }}
+  - clusterqueues
+  - localqueues
+  {{- end }}
+  {{- if $rp }}
+  - cohorts
+  - resourceflavors
+  {{- end }}
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+{{- end }}
+{{- if or $ws $acc }}
 - apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:
   - workspace-admin
+  {{- if $acc }}
+  - workspace-view
+  - workspace-external-runner
+  {{- end }}
   resources:
   - clusterroles
   verbs:
@@ -164,27 +251,88 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
+{{- if $rp }}
 - apiGroups:
   - scheduling.k8s.io
   resources:
   - priorityclasses
   verbs:
   - create
+{{- end }}
+{{- if or $ws $quota $rp }}
 - apiGroups:
   - storage.k8s.io
   resources:
+  {{- if or $ws $quota }}
   - storageclasses
+  {{- end }}
+  {{- if $rp }}
   - volumeattachments
+  {{- end }}
   verbs:
   - get
   - list
   - watch
+{{- end }}
+{{- $crdRW := list }}
+{{- $crdFin := list }}
+{{- $crdStatus := list }}
+{{- if $ws }}
+{{- $crdRW = append $crdRW "workspaces" }}
+{{- $crdFin = append $crdFin "workspaces/finalizers" }}
+{{- $crdStatus = append $crdStatus "workspaces/status" }}
+{{- end }}
+{{- if $rp }}
+{{- $crdRW = concat $crdRW (list "instancetypes" "resourcepools") }}
+{{- $crdFin = append $crdFin "resourcepools/finalizers" }}
+{{- $crdStatus = append $crdStatus "resourcepools/status" }}
+{{- end }}
+{{- if $net }}
+{{- $crdRW = append $crdRW "namespacenetworks" }}
+{{- $crdFin = append $crdFin "namespacenetworks/finalizers" }}
+{{- $crdStatus = append $crdStatus "namespacenetworks/status" }}
+{{- end }}
+{{- if $quota }}
+{{- $crdRW = append $crdRW "namespacequotas" }}
+{{- $crdFin = append $crdFin "namespacequotas/finalizers" }}
+{{- $crdStatus = append $crdStatus "namespacequotas/status" }}
+{{- end }}
+{{- if $acc }}
+{{- $crdRW = append $crdRW "namespaceaccesses" }}
+{{- $crdFin = append $crdFin "namespaceaccesses/finalizers" }}
+{{- $crdStatus = append $crdStatus "namespaceaccesses/status" }}
+{{- end }}
+{{- if $reg }}
+{{- $crdRW = append $crdRW "namespaceregistries" }}
+{{- $crdFin = append $crdFin "namespaceregistries/finalizers" }}
+{{- $crdStatus = append $crdStatus "namespaceregistries/status" }}
+{{- end }}
+{{- if $obs }}
+{{- $crdRW = append $crdRW "namespaceobservabilities" }}
+{{- $crdStatus = append $crdStatus "namespaceobservabilities/status" }}
+{{- end }}
+{{- if $ws }}
+# Workspace reconciler reads InstanceTypes (webhook) and ResourcePools (pool validation).
+{{- if not $rp }}
 - apiGroups:
   - workspace.scclabs.dev
   resources:
   - instancetypes
   - resourcepools
-  - workspaces
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- end }}
+{{- if $crdRW }}
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  {{- range $crdRW }}
+  - {{ . }}
+  {{- end }}
   verbs:
   - create
   - delete
@@ -193,19 +341,26 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
+{{- if $crdFin }}
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - resourcepools/finalizers
-  - workspaces/finalizers
+  {{- range $crdFin }}
+  - {{ . }}
+  {{- end }}
   verbs:
   - update
+{{- end }}
+{{- if $crdStatus }}
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - resourcepools/status
-  - workspaces/status
+  {{- range $crdStatus }}
+  - {{ . }}
+  {{- end }}
   verbs:
   - get
   - patch
   - update
+{{- end }}

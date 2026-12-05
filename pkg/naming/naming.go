@@ -72,6 +72,28 @@ const (
 	// LabelPlatformSecret marks a Secret as platform-owned ("true") so admission
 	// webhooks forbid tenant Pods from mounting or reading it directly.
 	LabelPlatformSecret = "workspace.scclabs.dev/platform-secret"
+	// LabelNetworkIsolated marks a Namespace participating in east-west network isolation ("true").
+	LabelNetworkIsolated = "workspace.scclabs.dev/network-isolated"
+	// LabelWebhookMutate enables admission MutatingWebhooks on a Namespace ("true").
+	LabelWebhookMutate = "workspace.scclabs.dev/webhook-mutate"
+	// LabelSecurityPolicy enables tenant security ValidatingAdmissionPolicies on a Namespace ("enforce").
+	LabelSecurityPolicy = "workspace.scclabs.dev/security-policy"
+	// SecurityPolicyEnforce is the LabelSecurityPolicy value enabling security VAPs.
+	SecurityPolicyEnforce = "enforce"
+	// LabelKueueManaged enables Kueue queue enforcement on a Namespace ("true").
+	LabelKueueManaged = "workspace.scclabs.dev/kueue-managed"
+	// LabelAccessEnabled marks a standalone Namespace opted in for NamespaceAccess management ("true").
+	LabelAccessEnabled = "workspace.scclabs.dev/access-enabled"
+	// LabelOwnerKind identifies the atomic Namespace* CRD kind owning a child resource.
+	LabelOwnerKind = "workspace.scclabs.dev/owner-kind"
+	// LabelAccessNamespace records the target Namespace of a NamespaceAccess-managed SA/RoleBinding.
+	LabelAccessNamespace = "workspace.scclabs.dev/access-namespace"
+
+	OwnerKindNamespaceNetwork       = "NamespaceNetwork"
+	OwnerKindNamespaceQuota         = "NamespaceQuota"
+	OwnerKindNamespaceAccess        = "NamespaceAccess"
+	OwnerKindNamespaceRegistry      = "NamespaceRegistry"
+	OwnerKindNamespaceObservability = "NamespaceObservability"
 )
 
 // Provisioning tiers and Kueue cohort constants.
@@ -142,35 +164,50 @@ const (
 	AnnotationLastIssuedAt         = "workspace.scclabs.dev/last-issued-at"
 	AnnotationLastIssuedBy         = "workspace.scclabs.dev/last-issued-by"
 	AnnotationLastExpiresAt        = "workspace.scclabs.dev/last-expires-at"
+	// AnnotationAdopted marks an existing Namespace explicitly adopted by a Workspace.
+	AnnotationAdopted = "workspace.scclabs.dev/adopted"
 
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
 	// FinalizerResourcePool protects ResourcePool teardown until managed node taints/cordons are cleaned up.
 	FinalizerResourcePool = "workspace.scclabs.dev/resourcepool"
+	// FinalizerNamespaceNetwork protects NamespaceNetwork teardown until network policies and label are cleaned up.
+	FinalizerNamespaceNetwork = "workspace.scclabs.dev/namespacenetwork"
+	// FinalizerNamespaceQuota protects NamespaceQuota teardown until the managed ResourceQuota is deleted.
+	FinalizerNamespaceQuota = "workspace.scclabs.dev/namespacequota"
+	// FinalizerNamespaceAccess protects NamespaceAccess teardown until managed accounts and bindings are deleted.
+	FinalizerNamespaceAccess = "workspace.scclabs.dev/namespaceaccess"
+	// FinalizerNamespaceRegistry protects NamespaceRegistry teardown until robots and Secrets are cleaned up.
+	FinalizerNamespaceRegistry = "workspace.scclabs.dev/namespaceregistry"
 )
 
 // Fixed names inside a workspace namespace or cluster.
 const (
-	RootCohort                      = "root-gpu-pool"
-	OndemandQueueName               = "ondemand"
-	SpotQueueName                   = "spot"
-	NetworkPolicyName               = "workspace-isolation"
-	CiliumNetworkPolicyName         = "workspace-cilium-isolation"
-	ResourceQuotaName               = "workspace-quota"
-	JuiceFSMaskConfigMapName        = "workspace-jfs-mask"
-	BuildNamespaceSuffix            = "-build"
-	RegistryPullSecretName          = "workspace-registry-pull"
-	RegistryPushSecretName          = "workspace-registry"
-	AccountsNamespace               = "workspace-accounts"
-	ManagersNamespace               = "workspace-managers"
-	PlatformManagersRoleBindingName = "workspace-platform-managers"
-	ClusterRoleExternalRunner       = "workspace-external-runner"
-	ClusterRoleWorkspaceAdmin       = "workspace-admin"
-	ClusterRoleWorkspaceEdit        = "workspace-edit"
-	ClusterRoleWorkspaceView        = "workspace-view"
-	ClusterRolePlatformClient       = "workspace-platform-client"
-	ClusterRoleCatalogViewer        = "workspace-catalog-viewer"
-	RoleAccountsIssuer              = "workspace-accounts-issuer"
+	RootCohort                       = "root-gpu-pool"
+	OndemandQueueName                = "ondemand"
+	SpotQueueName                    = "spot"
+	NetworkPolicyName                = "workspace-isolation"
+	CiliumNetworkPolicyName          = "workspace-cilium-isolation"
+	ResourceQuotaName                = "workspace-quota"
+	NamespaceNetworkPolicyName       = "namespace-network"
+	NamespaceCiliumNetworkPolicyName = "namespace-network-egress"
+	NamespaceResourceQuotaName       = "namespace-quota"
+	JuiceFSMaskConfigMapName         = "workspace-jfs-mask"
+	NamespaceRegistryPullSecretName  = "namespace-registry-pull"
+	NamespaceRegistryPushSecretName  = "namespace-registry-push"
+	BuildNamespaceSuffix             = "-build"
+	RegistryPullSecretName           = "workspace-registry-pull"
+	RegistryPushSecretName           = "workspace-registry"
+	AccountsNamespace                = "workspace-accounts"
+	ManagersNamespace                = "workspace-managers"
+	PlatformManagersRoleBindingName  = "workspace-platform-managers"
+	ClusterRoleExternalRunner        = "workspace-external-runner"
+	ClusterRoleWorkspaceAdmin        = "workspace-admin"
+	ClusterRoleWorkspaceEdit         = "workspace-edit"
+	ClusterRoleWorkspaceView         = "workspace-view"
+	ClusterRolePlatformClient        = "workspace-platform-client"
+	ClusterRoleCatalogViewer         = "workspace-catalog-viewer"
+	RoleAccountsIssuer               = "workspace-accounts-issuer"
 )
 
 // Namespace is the target namespace of a Workspace.
@@ -296,6 +333,25 @@ func TenantServiceAccountName(workspace, subject string) string {
 		return ""
 	}
 	return BoundedName("wsa-" + w + "-" + s)
+}
+
+// NamespaceAccountName returns the canonical Tier 2 ServiceAccount name for NamespaceAccess (wsn-<ns>-<subject>).
+func NamespaceAccountName(namespace, subject string) string {
+	n := SanitizeName(namespace)
+	s := SanitizeName(subject)
+	if n == "" || s == "" {
+		return ""
+	}
+	return BoundedName("wsn-" + n + "-" + s)
+}
+
+// NamespaceIssuerRoleName returns the Role/RoleBinding name in accountsNamespace for delegateIssuance.
+func NamespaceIssuerRoleName(namespace string) string {
+	n := SanitizeName(namespace)
+	if n == "" {
+		return ""
+	}
+	return BoundedName("wsn-" + n + "-issuer")
 }
 
 // PlatformClusterRoleBindingName returns the ClusterRoleBinding name for a Tier 1 SA.

@@ -1,4 +1,9 @@
 {{- if or (not (hasKey .Values.manager "enabled")) (.Values.manager.enabled) }}
+{{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $wsEnabled := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
+{{- $rpEnabled := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
+{{- $regEnabled := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
+{{- $harborActive := and .Values.harbor .Values.harbor.url (or $wsEnabled $regEnabled) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -89,22 +94,23 @@ spec:
         - --health-probe-bind-address=:{{ .Values.manager.healthProbe.port }}
         - --accounts-namespace={{ include "workspace.accountsNamespace" . }}
         - --managers-namespace={{ include "workspace.managersNamespace" . }}
+        - --controllers={{ include "workspace.controllersCSV" . }}
         {{- if eq (include "workspace.kueueEnabled" .) "false" }}
         - --enable-kueue=false
         {{- end }}
-        {{- if eq (include "workspace.resourcePoolEnabled" .) "false" }}
+        {{- if not $rpEnabled }}
         - --enable-resourcepool-controller=false
         {{- end }}
-        {{- if .Values.rbac.platformClient.enabled }}
+        {{- if and $wsEnabled .Values.rbac.platformClient.enabled }}
         - --platform-client-sa={{ .Values.rbac.platformClient.name | default "workspace-platform-client" }}
         {{- end }}
-        {{- if .Values.webhook.enabled }}
+        {{- if $webhookEnabled }}
         - --enable-webhook
         - --webhook-port={{ .Values.webhook.port | default 9443 }}
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
         {{- end }}
-        {{- if and .Values.harbor .Values.harbor.url }}
+        {{- if $harborActive }}
         - --harbor-url={{ .Values.harbor.url }}
         {{- if .Values.harbor.insecure }}
         - --harbor-insecure=true
@@ -137,7 +143,7 @@ spec:
         # The namespace the operator and its platform ConfigMap live in.
         - name: WORKSPACE_NAMESPACE
           value: {{ .Release.Namespace }}
-        {{- if and .Values.harbor .Values.harbor.existingSecret }}
+        {{- if and $harborActive .Values.harbor.existingSecret }}
         - name: HARBOR_USERNAME
           valueFrom:
             secretKeyRef:
@@ -164,7 +170,7 @@ spec:
         - containerPort: {{ .Values.manager.healthProbe.port }}
           name: health
           protocol: TCP
-        {{- if .Values.webhook.enabled }}
+        {{- if $webhookEnabled }}
         - containerPort: {{ .Values.webhook.port | default 9443 }}
           name: webhook-server
           protocol: TCP
@@ -188,14 +194,14 @@ spec:
           {}
           {{- end }}
         volumeMounts:
-          {{- if .Values.webhook.enabled }}
+          {{- if $webhookEnabled }}
           - mountPath: /tmp/k8s-webhook-server/serving-certs
             name: cert
             readOnly: true
           {{- end }}
           {{- if .Values.manager.extraVolumeMounts }}
           {{- toYaml .Values.manager.extraVolumeMounts | nindent 10 }}
-          {{- else if not .Values.webhook.enabled }}
+          {{- else if not $webhookEnabled }}
           []
           {{- end }}
       securityContext:
@@ -209,7 +215,7 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.manager.terminationGracePeriodSeconds }}
       {{- end }}
       volumes:
-        {{- if .Values.webhook.enabled }}
+        {{- if $webhookEnabled }}
         - name: cert
           secret:
             defaultMode: 420
@@ -217,7 +223,7 @@ spec:
         {{- end }}
         {{- if .Values.manager.extraVolumes }}
         {{- toYaml .Values.manager.extraVolumes | nindent 8 }}
-        {{- else if not .Values.webhook.enabled }}
+        {{- else if not $webhookEnabled }}
         []
         {{- end }}
 {{- end }}

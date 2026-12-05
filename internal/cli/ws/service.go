@@ -21,10 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -37,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/identity"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -201,98 +200,11 @@ func (s *Service) setSuspendedAnnotation(ctx context.Context, ns, saName string,
 // rotateServiceAccountUID deletes and recreates a ServiceAccount so Kubernetes assigns
 // a brand-new UID, immediately invalidating every JWT previously minted for the old UID.
 func (s *Service) rotateServiceAccountUID(ctx context.Context, ns, saName string) (*corev1.ServiceAccount, types.UID, error) {
-	saClient := s.Clients.Kube.CoreV1().ServiceAccounts(ns)
-	var lastErr error
-	for attempt := range revokeMaxRetries {
-		orig, err := saClient.Get(ctx, saName, metav1.GetOptions{})
-		if err != nil {
-			return nil, "", fmt.Errorf("get ServiceAccount %s/%s: %w", ns, saName, err)
-		}
-		origUID := orig.UID
-
-		gen := parseGeneration(orig.Annotations[naming.AnnotationRevocationGeneration]) + 1
-		newLabels := maps.Clone(orig.Labels)
-		newAnns := map[string]string{}
-		for _, k := range []string{
-			naming.AnnotationSubject,
-			naming.AnnotationDescription,
-			naming.AnnotationSuspended,
-		} {
-			if v, ok := orig.Annotations[k]; ok {
-				newAnns[k] = v
-			}
-		}
-		newAnns[naming.AnnotationRevocationGeneration] = strconv.FormatInt(gen, 10)
-
-		delOpts := metav1.DeleteOptions{}
-		if origUID != "" {
-			delOpts.Preconditions = &metav1.Preconditions{UID: &origUID}
-		}
-		if err := saClient.Delete(ctx, saName, delOpts); err != nil {
-			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
-				lastErr = err
-				if attempt < revokeMaxRetries-1 {
-					continue
-				}
-			}
-			return nil, origUID, fmt.Errorf("delete ServiceAccount %s/%s: %w", ns, saName, err)
-		}
-
-		if err := s.waitServiceAccountGone(ctx, ns, saName, origUID); err != nil {
-			return nil, origUID, err
-		}
-
-		automount := false
-		desired := &corev1.ServiceAccount{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        saName,
-				Namespace:   ns,
-				Labels:      newLabels,
-				Annotations: newAnns,
-			},
-			AutomountServiceAccountToken: &automount,
-		}
-		created, err := saClient.Create(ctx, desired, metav1.CreateOptions{})
-		if err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				lastErr = err
-				if attempt < revokeMaxRetries-1 {
-					continue
-				}
-			}
-			return nil, origUID, fmt.Errorf("recreate ServiceAccount %s/%s: %w", ns, saName, err)
-		}
-		if origUID != "" && created.UID == origUID {
-			return nil, origUID, fmt.Errorf("recreated ServiceAccount %s/%s retained old UID %s; old tokens may still be valid", ns, saName, origUID)
-		}
-		return created, origUID, nil
-	}
-	return nil, "", fmt.Errorf("rotate ServiceAccount %s/%s failed after %d attempts: %w", ns, saName, revokeMaxRetries, lastErr)
-}
-
-func (s *Service) waitServiceAccountGone(ctx context.Context, ns, saName string, origUID types.UID) error {
-	deadline := time.Now().Add(s.convergeTimeout())
-	for {
-		cur, err := s.Clients.Kube.CoreV1().ServiceAccounts(ns).Get(ctx, saName, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("poll deleted ServiceAccount %s/%s: %w", ns, saName, err)
-		}
-		if origUID != "" && cur.UID != origUID {
-			// Recreated concurrently with a new UID.
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("timed out waiting for ServiceAccount %s/%s deletion", ns, saName)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(s.pollInterval()):
-		}
-	}
+	return identity.RotateServiceAccountUID(ctx, identity.NewKubeSAStore(s.Clients.Kube), ns, saName, identity.RotateOptions{
+		MaxRetries:   revokeMaxRetries,
+		PollInterval: s.pollInterval(),
+		Timeout:      s.convergeTimeout(),
+	})
 }
 
 func (s *Service) mintTokenAndRender(
@@ -430,13 +342,7 @@ func (s *Service) ensureClusterRoleBinding(ctx context.Context, crb *rbacv1.Clus
 	return err
 }
 
-func parseGeneration(raw string) int64 {
-	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || n < 0 {
-		return 0
-	}
-	return n
-}
+var parseGeneration = identity.ParseGeneration
 
 func accountStatus(sa *corev1.ServiceAccount) string {
 	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
