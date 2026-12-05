@@ -1,6 +1,6 @@
 # AGENTS.md — workspace 开发红线
 
-完整架构、CRD 字段、部署与开发指南见 [README.md](./README.md)。
+完整架构、CRD 字段、部署与开发指南见 [README.md](./README.md) 与 [docs/](./docs/)。
 
 ## 硬性规则
 
