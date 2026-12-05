@@ -34,10 +34,12 @@ spec:
     expression: >-
       ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
   validations:
-  - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+  # dyn() keeps the type checker from rejecting these fields for other
+  # resources named "services" (e.g. serving.knative.dev) that share the plural.
+  - expression: "!has(dyn(object.spec).externalIPs) || size(dyn(object.spec).externalIPs) == 0"
     message: "Service spec.externalIPs is forbidden in Workspace namespaces"
     reason: Forbidden
-  - expression: "!has(object.spec.type) || object.spec.type == '' || object.spec.type == 'ClusterIP'"
+  - expression: "!has(dyn(object.spec).type) || dyn(object.spec).type == '' || dyn(object.spec).type == 'ClusterIP'"
     message: "Only ClusterIP Services are allowed in Workspace namespaces; expose services via platform Ingress or Gateway"
     reason: Forbidden
 ---
