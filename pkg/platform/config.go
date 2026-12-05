@@ -8,8 +8,10 @@ package platform
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +111,53 @@ type InstanceTypes struct {
 	OptionalGuardrails OptionalInstanceTypeGuardrails `json:"optionalGuardrails,omitzero"`
 }
 
+// CIDRRange represents an IP CIDR block with optional excluded sub-CIDRs.
+type CIDRRange struct {
+	CIDR   string   `json:"cidr"`
+	Except []string `json:"except,omitempty"`
+}
+
+// DefaultDeniedNodePorts returns the default TCP management ports blocked toward
+// cluster nodes when network.nodeCIDRs is configured without explicit deniedNodePorts.
+func DefaultDeniedNodePorts() []string {
+	return []string{
+		"22",
+		"8080",
+		"2379",
+		"2380",
+		"9100",
+		"10250",
+		"10255",
+		"10257",
+		"10259",
+		"30000-32767",
+	}
+}
+
+// ParsePortRange parses a single TCP port ("9100") or inclusive range ("30000-32767").
+func ParsePortRange(raw string) (start, end int, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, 0, fmt.Errorf("empty port specification")
+	}
+	if before, after, ok := strings.Cut(s, "-"); ok {
+		start, err = strconv.Atoi(strings.TrimSpace(before))
+		if err != nil || start < 1 || start > 65535 {
+			return 0, 0, fmt.Errorf("invalid port range start in %q", raw)
+		}
+		end, err = strconv.Atoi(strings.TrimSpace(after))
+		if err != nil || end < 1 || end > 65535 || end < start {
+			return 0, 0, fmt.Errorf("invalid port range end in %q", raw)
+		}
+		return start, end, nil
+	}
+	start, err = strconv.Atoi(s)
+	if err != nil || start < 1 || start > 65535 {
+		return 0, 0, fmt.Errorf("invalid port %q", raw)
+	}
+	return start, start, nil
+}
+
 // Network configures workspace isolation.
 type Network struct {
 	// SystemNamespaces may always reach workspace pods (ingress controller,
@@ -129,6 +178,33 @@ type Network struct {
 	// outbound traffic when omitted in config (defaults to ["169.254.169.254/32"] to
 	// block cloud instance metadata services). Set to [] explicitly to disable defaults.
 	DefaultEgressDenyCIDRs []string `json:"defaultEgressDenyCIDRs,omitempty"`
+	// IntranetCIDRs lists internal/private CIDR ranges denied on outbound workspace
+	// traffic (via Cilium toCIDRSet with optional except, and native NetworkPolicy IPBlock.Except).
+	IntranetCIDRs []CIDRRange `json:"intranetCIDRs,omitempty"`
+	// NodeCIDRs lists cluster node network CIDRs whose management ports
+	// (DeniedNodePorts) are blocked on outbound workspace traffic.
+	NodeCIDRs []string `json:"nodeCIDRs,omitempty"`
+	// NodeIPs lists cluster node IP addresses explicitly permitted on API and
+	// Ingress ports under native NetworkPolicy fallback.
+	NodeIPs []string `json:"nodeIPs,omitempty"`
+	// DeniedNodePorts lists TCP ports or inclusive ranges (e.g. "9100", "30000-32767")
+	// denied toward cluster nodes. Defaults to DefaultDeniedNodePorts() when NodeCIDRs is set.
+	DeniedNodePorts []string `json:"deniedNodePorts,omitempty"`
+	// PodCIDRs lists cluster Pod CIDRs excluded from native NetworkPolicy 0.0.0.0/0 allow.
+	PodCIDRs []string `json:"podCIDRs,omitempty"`
+	// ServiceCIDRs lists cluster Service CIDRs excluded from native NetworkPolicy 0.0.0.0/0 allow.
+	ServiceCIDRs []string `json:"serviceCIDRs,omitempty"`
+}
+
+// DefaultQuota configures platform-wide default namespace ResourceQuota object
+// limits merged into every Workspace ResourceQuota. Nil fields are left unset.
+type DefaultQuota struct {
+	PersistentVolumeClaims *int32 `json:"persistentVolumeClaims,omitempty"`
+	Services               *int32 `json:"services,omitempty"`
+	Secrets                *int32 `json:"secrets,omitempty"`
+	ConfigMaps             *int32 `json:"configMaps,omitempty"`
+	NodePorts              *int32 `json:"nodePorts,omitempty"`
+	LoadBalancers          *int32 `json:"loadBalancers,omitempty"`
 }
 
 // Storage configures project trash retention defaults.
@@ -172,6 +248,7 @@ type Config struct {
 	InstanceTypes InstanceTypes     `json:"instanceTypes"`
 	Network       Network           `json:"network"`
 	Storage       Storage           `json:"storage"`
+	DefaultQuota  DefaultQuota      `json:"defaultQuota,omitzero"`
 	PodSecurity   PodSecurityConfig `json:"podSecurity"`
 	Observability Observability     `json:"observability,omitzero"`
 }
@@ -308,7 +385,79 @@ func Parse(data []byte) (*Config, error) {
 	if err := c.Observability.normalize(); err != nil {
 		return nil, err
 	}
+	if err := validateNetworkConfig(&c.Network); err != nil {
+		return nil, err
+	}
+	if err := validateDefaultQuota(c.DefaultQuota); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+func validateNetworkConfig(n *Network) error {
+	for i := range n.IntranetCIDRs {
+		r := &n.IntranetCIDRs[i]
+		r.CIDR = strings.TrimSpace(r.CIDR)
+		if _, err := netip.ParsePrefix(r.CIDR); err != nil {
+			return fmt.Errorf("network.intranetCIDRs[%d].cidr %q: %w", i, r.CIDR, err)
+		}
+		for j := range r.Except {
+			r.Except[j] = strings.TrimSpace(r.Except[j])
+			if _, err := netip.ParsePrefix(r.Except[j]); err != nil {
+				return fmt.Errorf("network.intranetCIDRs[%d].except[%d] %q: %w", i, j, r.Except[j], err)
+			}
+		}
+	}
+	for _, list := range []struct {
+		name string
+		vals []string
+	}{
+		{"network.nodeCIDRs", n.NodeCIDRs},
+		{"network.podCIDRs", n.PodCIDRs},
+		{"network.serviceCIDRs", n.ServiceCIDRs},
+	} {
+		for i, raw := range list.vals {
+			v := strings.TrimSpace(raw)
+			if _, err := netip.ParsePrefix(v); err != nil {
+				return fmt.Errorf("%s[%d] %q: %w", list.name, i, raw, err)
+			}
+			list.vals[i] = v
+		}
+	}
+	for i, raw := range n.NodeIPs {
+		v := strings.TrimSpace(raw)
+		if _, err := netip.ParseAddr(v); err != nil {
+			return fmt.Errorf("network.nodeIPs[%d] %q: %w", i, raw, err)
+		}
+		n.NodeIPs[i] = v
+	}
+	for i, raw := range n.DeniedNodePorts {
+		v := strings.TrimSpace(raw)
+		if _, _, err := ParsePortRange(v); err != nil {
+			return fmt.Errorf("network.deniedNodePorts[%d]: %w", i, err)
+		}
+		n.DeniedNodePorts[i] = v
+	}
+	return nil
+}
+
+func validateDefaultQuota(q DefaultQuota) error {
+	for _, f := range []struct {
+		name string
+		val  *int32
+	}{
+		{"defaultQuota.persistentVolumeClaims", q.PersistentVolumeClaims},
+		{"defaultQuota.services", q.Services},
+		{"defaultQuota.secrets", q.Secrets},
+		{"defaultQuota.configMaps", q.ConfigMaps},
+		{"defaultQuota.nodePorts", q.NodePorts},
+		{"defaultQuota.loadBalancers", q.LoadBalancers},
+	} {
+		if f.val != nil && *f.val < 0 {
+			return fmt.Errorf("%s must be >= 0, got %d", f.name, *f.val)
+		}
+	}
+	return nil
 }
 
 // normalize trims trailing slashes and rejects anything but absolute http(s) URLs,

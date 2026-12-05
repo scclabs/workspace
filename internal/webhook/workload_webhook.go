@@ -793,6 +793,9 @@ func validateTrainJobOverrides(ctx context.Context, c client.Reader, namespace s
 		if err := validateForbiddenEnvFrom(ctx, c, namespace, &ps); err != nil {
 			return err
 		}
+		if err := validateForbiddenPlatformSecrets(ctx, c, namespace, &ps); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -896,6 +899,9 @@ func (m *WorkloadMutator) mutatePodTemplate(
 			return false, false, err
 		}
 		if err := validateForbiddenEnvFrom(ctx, m.Client, namespace, &podSpec); err != nil {
+			return false, false, err
+		}
+		if err := validateForbiddenPlatformSecrets(ctx, m.Client, namespace, &podSpec); err != nil {
 			return false, false, err
 		}
 	}

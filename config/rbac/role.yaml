@@ -8,14 +8,6 @@ rules:
   - ""
   resources:
   - configmaps
-  - pods
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - namespaces
   - resourcequotas
   - secrets
@@ -36,6 +28,15 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumeclaims
+  - pods
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - ""
