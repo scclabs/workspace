@@ -1,32 +1,27 @@
 apiVersion: workspace.scclabs.dev/v1alpha1
 kind: ResourcePool
 metadata:
-  name: h800-rdma-ondemand
+  name: h800-rdma
 spec:
-  displayName: H800 RDMA On-Demand Pool
+  displayName: H800 RDMA Pool
   nodeSelector:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
   gpuModel: h800
   rdma: true
-  provisioning: ondemand
   hotSpareNodes: 1
 ---
 apiVersion: workspace.scclabs.dev/v1alpha1
 kind: ResourcePool
 metadata:
-  name: night-tidal-h800
+  name: team-alpha-h800
 spec:
-  displayName: Night Tidal H800 Pool
+  displayName: Team Alpha Dedicated H800 Pool
   nodeSelector:
-    workload-tier: night-tidal
+    dedicated-team: alpha
   gpuModel: h800
   rdma: true
-  provisioning: tidal
-  tidal:
-    desiredState: Auto
-    timezone: Asia/Shanghai
-    onlineCron: "0 21 * * *"
-    drainStartCron: "30 7 * * *"
-    offlineCron: "0 8 * * *"
-    preDrainSeconds: 900
+  taints:
+  - key: workspace.scclabs.dev/dedicated
+    value: alpha
+    effect: NoSchedule

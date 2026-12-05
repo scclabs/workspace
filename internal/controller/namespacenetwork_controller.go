@@ -107,7 +107,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if !controllerutil.ContainsFinalizer(nn, naming.FinalizerNamespaceNetwork) {
 			return ctrl.Result{}, nil
 		}
-		if err := r.cleanup(ctx, ns, true); err != nil {
+		if err := r.cleanup(ctx, nn, ns, true); err != nil {
 			return ctrl.Result{}, err
 		}
 		controllerutil.RemoveFinalizer(nn, naming.FinalizerNamespaceNetwork)
@@ -122,7 +122,18 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	orig := nn.DeepCopy()
 	nn.Status.ObservedGeneration = nn.Generation
 
-	if naming.IsReservedNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace()) {
+	var cfg *platform.Config
+	if r.Config != nil {
+		var cfgErr error
+		cfg, cfgErr = r.Config.Get(ctx)
+		if cfgErr != nil {
+			return ctrl.Result{}, cfgErr
+		}
+	} else {
+		cfg, _ = platform.Parse(nil)
+	}
+
+	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
 		return ctrl.Result{}, r.Status().Patch(ctx, nn, statusPatch(orig))
@@ -138,8 +149,9 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, r.Status().Patch(ctx, nn, statusPatch(orig))
 	}
 
-	if wsName := curNS.Labels[naming.LabelWorkspace]; wsName != "" {
-		if err := r.cleanup(ctx, ns, false); err != nil {
+	wsName := curNS.Labels[naming.LabelWorkspace]
+	if wsName != "" && !ownedByWorkspace(nn, wsName) {
+		if err := r.cleanup(ctx, nn, ns, false); err != nil {
 			return ctrl.Result{}, err
 		}
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
@@ -147,12 +159,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, r.Status().Patch(ctx, nn, statusPatch(orig))
 	}
 
-	cfg, err := r.Config.Get(ctx)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	if err := r.reconcilePolicies(ctx, nn, curNS, cfg); err != nil {
+	if err := r.reconcilePolicies(ctx, nn, curNS, cfg, wsName); err != nil {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			"ApplyFailed", err.Error())
 		_ = r.Status().Patch(ctx, nn, statusPatch(orig))
@@ -165,7 +172,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 func (r *NamespaceNetworkReconciler) reconcilePolicies(
-	ctx context.Context, nn *v1.NamespaceNetwork, curNS *corev1.Namespace, cfg *platform.Config,
+	ctx context.Context, nn *v1.NamespaceNetwork, curNS *corev1.Namespace, cfg *platform.Config, wsName string,
 ) error {
 	ns := curNS.Name
 	ciliumAvailable := kf.CiliumInstalled(r.restMapper())
@@ -190,9 +197,10 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 	}
 
 	labels := ownerLabels(naming.OwnerKindNamespaceNetwork)
+	tightenOnly := wsName == ""
 	np := buildNetworkPolicy(
-		nn.Spec.WorkspaceNetworkSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, "",
-		nn.Spec.IngressAllowNamespaces, true,
+		nn.Spec.WorkspaceNetworkSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, wsName,
+		nn.Spec.IngressAllowNamespaces, tightenOnly,
 	)
 	if np == nil {
 		if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
@@ -237,7 +245,7 @@ func (r *NamespaceNetworkReconciler) deletePolicies(ctx context.Context, ns stri
 	return nil
 }
 
-func (r *NamespaceNetworkReconciler) cleanup(ctx context.Context, ns string, stripLabel bool) error {
+func (r *NamespaceNetworkReconciler) cleanup(ctx context.Context, nn *v1.NamespaceNetwork, ns string, stripLabel bool) error {
 	if err := r.deletePolicies(ctx, ns, kf.CiliumInstalled(r.restMapper())); err != nil {
 		return err
 	}
@@ -248,7 +256,7 @@ func (r *NamespaceNetworkReconciler) cleanup(ctx context.Context, ns string, str
 	if err != nil || !active {
 		return err
 	}
-	if curNS.Labels[naming.LabelWorkspace] != "" {
+	if wsName := curNS.Labels[naming.LabelWorkspace]; wsName != "" && !ownedByWorkspace(nn, wsName) {
 		return nil
 	}
 	return patchNamespaceLabel(ctx, r.Client, curNS, naming.LabelNetworkIsolated, "")

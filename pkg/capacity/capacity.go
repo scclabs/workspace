@@ -1,21 +1,24 @@
 // Package capacity implements pure, cluster-free N+1 hot-spare accounting,
 // capacity safety invariant evaluation, and Kueue ClusterQueue/LocalQueue
-// derivation for Workspace computeQuotas, spotQuota, and subQueues.
+// derivation for NamespaceQueue configurations.
 package capacity
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
-	"github.com/scclabs/workspace/pkg/resourcepool"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const (
@@ -28,6 +31,9 @@ const (
 	policyAny       = "Any"
 )
 
+// ErrNoQueuesEnabled is returned when both ondemand and spot queues are disabled.
+var ErrNoQueuesEnabled = errors.New("at least one of ondemand or spot queue must be enabled")
+
 // ClusterCapacityOptions configures N+1 hot-spare defaults for cluster-level
 // capacity projection onto the internal root Kueue Cohort (root-gpu-pool).
 type ClusterCapacityOptions struct {
@@ -35,12 +41,11 @@ type ClusterCapacityOptions struct {
 }
 
 // FlavorStatus summarizes the observed physical capacity, hot-spare buffer,
-// workspace reservations, and shared cohort headroom of one Kueue ResourceFlavor.
+// namespace reservations, and shared cohort headroom of one Kueue ResourceFlavor.
 type FlavorStatus struct {
 	Flavor                string
 	GPUModel              string
 	RDMA                  bool
-	Provisioning          string
 	HealthyNodes          int32
 	SchedulableGPUs       int32
 	HotSpareGPUs          int32
@@ -51,16 +56,14 @@ type FlavorStatus struct {
 }
 
 // FlavorProjection holds the Kueue ResourceFlavor metadata and Cohort quota derived
-// for one (gpuModel, rdma, provisioning) tuple.
+// for one (gpuModel, rdma) hardware family.
 type FlavorProjection struct {
 	Name                string
 	GPUModel            string
 	RDMA                bool
-	Provisioning        string
 	NodeLabels          map[string]string
 	Taints              []v1.ResourcePoolTaint
 	EffectiveCohortGPUs int32
-	AdmissionCheck      string
 	OwningPool          *v1.ResourcePool
 }
 
@@ -75,8 +78,8 @@ type ClusterCapacityResult struct {
 	Projections   []FlavorProjection
 }
 
-// WorkspaceQueueSpec describes one Kueue ClusterQueue + LocalQueue pair projected for a Workspace.
-type WorkspaceQueueSpec struct {
+// NamespaceQueueLane describes one Kueue ClusterQueue + LocalQueue pair projected for a NamespaceQueue.
+type NamespaceQueueLane struct {
 	Name                       string
 	DisplayName                string
 	QueueClass                 string // "OnDemand" | "Spot"
@@ -85,9 +88,7 @@ type WorkspaceQueueSpec struct {
 	ReclaimWithinCohort        string
 	BorrowWithinCohortPolicy   string
 	BorrowMaxPriorityThreshold *int32
-	FlavorFungibility          *kf.FlavorFungibilitySpec
 	Flavors                    []kf.FlavorQuota
-	AdmissionChecks            []kf.AdmissionCheckRule
 }
 
 type familyKey struct {
@@ -95,140 +96,83 @@ type familyKey struct {
 	rdma     bool
 }
 
-type onDemandAcc struct {
+type familyAcc struct {
 	healthyNodes  int32
 	schedGPUs     int32
 	maxGPUPerNode int32
 	reservedGPUs  int32
 	hotSpareNodes int32
 	hasHotSpare   bool
+	taints        []v1.ResourcePoolTaint
 	owningPool    *v1.ResourcePool
 }
 
-type tidalAcc struct {
-	schedNodes int32
-	schedGPUs  int32
-	taints     []v1.ResourcePoolTaint
-	nodeLabels map[string]string
-	owningPool *v1.ResourcePool
-}
-
-type iaasSpotAcc struct {
-	capGPUs        int32
-	admissionCheck string
-	taints         []v1.ResourcePoolTaint
-	nodeLabels     map[string]string
-	owningPool     *v1.ResourcePool
-}
-
 // ComputeClusterCapacity evaluates N+1 hot spares, the capacity safety invariant,
-// shared elastic headroom, and live tidal/IaaS spot capacities across the cluster.
+// and shared elastic headroom across all compute Nodes, ResourcePools, and NamespaceQueues.
 func ComputeClusterCapacity(
 	opts ClusterCapacityOptions,
 	nodes []corev1.Node,
 	pools []v1.ResourcePool,
-	workspaces []v1.Workspace,
+	queues []v1.NamespaceQueue,
 ) ClusterCapacityResult {
-	onDemandByFam := map[familyKey]*onDemandAcc{}
-	getOD := func(k familyKey) *onDemandAcc {
-		if acc, ok := onDemandByFam[k]; ok {
+	byFam := map[familyKey]*familyAcc{}
+	getFam := func(k familyKey) *familyAcc {
+		if acc, ok := byFam[k]; ok {
 			return acc
 		}
-		acc := &onDemandAcc{}
-		onDemandByFam[k] = acc
+		acc := &familyAcc{}
+		byFam[k] = acc
 		return acc
 	}
-	tidalByFam := map[familyKey]*tidalAcc{}
-	iaasByFam := map[familyKey]*iaasSpotAcc{}
 
-	indexPools(pools, nodes, getOD, tidalByFam, iaasByFam)
-	scanHealthyOnDemandNodes(nodes, pools, getOD)
-	aggregateWorkspaceReservations(workspaces, getOD)
+	indexPools(pools, nodes, getFam)
+	scanHealthyNodes(nodes, pools, getFam)
+	aggregateQueueReservations(queues, getFam)
 
-	return buildClusterCapacityResult(opts, onDemandByFam, tidalByFam, iaasByFam)
+	return buildClusterCapacityResult(opts, byFam)
 }
 
 func indexPools(
 	pools []v1.ResourcePool,
 	nodes []corev1.Node,
-	getOD func(familyKey) *onDemandAcc,
-	tidalByFam map[familyKey]*tidalAcc,
-	iaasByFam map[familyKey]*iaasSpotAcc,
+	getFam func(familyKey) *familyAcc,
 ) {
 	for i := range pools {
 		p := &pools[i]
-		prov := resourcepool.EffectiveProvisioning(&p.Spec)
 		k, ok := poolFamilyKey(p, nodes)
 		if !ok {
 			continue
 		}
-		switch prov {
-		case naming.ProvisioningOnDemand:
-			acc := getOD(k)
-			if acc.owningPool == nil {
-				acc.owningPool = p
+		acc := getFam(k)
+		if acc.owningPool == nil {
+			acc.owningPool = p
+		}
+		if p.Spec.HotSpareNodes != nil {
+			if !acc.hasHotSpare || *p.Spec.HotSpareNodes > acc.hotSpareNodes {
+				acc.hotSpareNodes = *p.Spec.HotSpareNodes
+				acc.hasHotSpare = true
 			}
-			if p.Spec.HotSpareNodes != nil {
-				if !acc.hasHotSpare || *p.Spec.HotSpareNodes > acc.hotSpareNodes {
-					acc.hotSpareNodes = *p.Spec.HotSpareNodes
-					acc.hasHotSpare = true
-				}
-			}
-		case naming.ProvisioningTidal:
-			acc, exists := tidalByFam[k]
-			if !exists {
-				acc = &tidalAcc{
-					nodeLabels: normalizedLabels(k.gpuModel, k.rdma, naming.ProvisioningTidal),
-					owningPool: p,
-				}
-				tidalByFam[k] = acc
-			}
-			eff := resourcepool.EffectivePoolSpec(p)
-			acc.taints = mergePoolTaints(acc.taints, ensureTidalTaints(eff.Taints))
-			if resourcepool.IsPoolAcceptingNewWorkloads(p) {
-				acc.schedNodes += p.Status.SchedulableNodes
-				acc.schedGPUs += p.Status.SchedulableGPU
-			}
-		case naming.ProvisioningIaaSSpot:
-			acc, exists := iaasByFam[k]
-			if !exists {
-				acc = &iaasSpotAcc{
-					nodeLabels: normalizedLabels(k.gpuModel, k.rdma, naming.ProvisioningIaaSSpot),
-					owningPool: p,
-				}
-				iaasByFam[k] = acc
-			}
-			eff := resourcepool.EffectivePoolSpec(p)
-			acc.taints = mergePoolTaints(acc.taints, ensureIaaSSpotTaints(eff.Taints))
-			if ac := iaasAdmissionCheck(p); acc.admissionCheck == "" && ac != "" {
-				acc.admissionCheck = ac
-			}
-			if p.Spec.IaaSSpot != nil && p.Spec.IaaSSpot.CapGPUs > 0 {
-				acc.capGPUs += p.Spec.IaaSSpot.CapGPUs
-			} else {
-				acc.capGPUs += p.Status.SchedulableGPU
-			}
+		}
+		if len(p.Spec.Taints) > 0 {
+			acc.taints = mergePoolTaints(acc.taints, p.Spec.Taints)
 		}
 	}
 }
 
-func scanHealthyOnDemandNodes(nodes []corev1.Node, pools []v1.ResourcePool, getOD func(familyKey) *onDemandAcc) {
+func scanHealthyNodes(nodes []corev1.Node, pools []v1.ResourcePool, getFam func(familyKey) *familyAcc) {
 	for i := range nodes {
 		n := &nodes[i]
 		if !isHealthySchedulableNode(n) {
 			continue
 		}
 		matchedPool := matchingPoolForNode(n, pools)
-		gpuModel, rdma, prov := nodeIdentity(n, matchedPool)
-		if prov != naming.ProvisioningOnDemand {
-			continue
-		}
 		if matchedPool == nil &&
 			(n.Labels[naming.LabelPool] != "" || instancetype.NodeHasTaintKey(n, naming.TaintDedicatedPool)) {
 			continue
 		}
+		gpuModel, rdma := nodeIdentity(n)
 		k := familyKey{gpuModel: gpuModel, rdma: rdma}
-		acc := getOD(k)
+		acc := getFam(k)
 		acc.healthyNodes++
 		gpus := instancetype.NodeGPUCount(n)
 		acc.schedGPUs += gpus
@@ -238,19 +182,30 @@ func scanHealthyOnDemandNodes(nodes []corev1.Node, pools []v1.ResourcePool, getO
 	}
 }
 
-func aggregateWorkspaceReservations(workspaces []v1.Workspace, getOD func(familyKey) *onDemandAcc) {
-	for i := range workspaces {
-		ws := &workspaces[i]
-		if !ws.DeletionTimestamp.IsZero() {
+func isInactiveQueueForReservations(nq *v1.NamespaceQueue) bool {
+	if nq == nil || !nq.DeletionTimestamp.IsZero() {
+		return true
+	}
+	cond := meta.FindStatusCondition(nq.Status.Conditions, v1.ConditionReady)
+	if cond != nil && cond.Status == metav1.ConditionFalse {
+		switch cond.Reason {
+		case "ReservedNamespace", "NamespaceNotFound", "ManagedByWorkspace":
+			return true
+		}
+	}
+	return false
+}
+
+func aggregateQueueReservations(queues []v1.NamespaceQueue, getFam func(familyKey) *familyAcc) {
+	for i := range queues {
+		nq := &queues[i]
+		if isInactiveQueueForReservations(nq) {
 			continue
 		}
-		if ws.Spec.Compute == nil {
-			continue
-		}
-		for _, cq := range ws.Spec.Compute.Guarantees {
+		for _, cq := range nq.Spec.Guarantees {
 			gpuModel := normalizeGPUModel(cq.GPUModel)
 			k := familyKey{gpuModel: gpuModel, rdma: cq.RDMA}
-			acc := getOD(k)
+			acc := getFam(k)
 			acc.reservedGPUs += cq.GuaranteedGPUs
 		}
 	}
@@ -258,23 +213,20 @@ func aggregateWorkspaceReservations(workspaces []v1.Workspace, getOD func(family
 
 func buildClusterCapacityResult(
 	opts ClusterCapacityOptions,
-	onDemandByFam map[familyKey]*onDemandAcc,
-	tidalByFam map[familyKey]*tidalAcc,
-	iaasByFam map[familyKey]*iaasSpotAcc,
+	byFam map[familyKey]*familyAcc,
 ) ClusterCapacityResult {
-	totalFlavors := len(onDemandByFam) + len(tidalByFam) + len(iaasByFam)
 	var (
-		statuses      = make([]FlavorStatus, 0, totalFlavors)
-		projections   = make([]FlavorProjection, 0, totalFlavors)
+		statuses      = make([]FlavorStatus, 0, len(byFam))
+		projections   = make([]FlavorProjection, 0, len(byFam))
 		invariantOK   = true
 		anyDegraded   = false
 		oversubNames  []string
 		degradedNames []string
 	)
 
-	for _, k := range sortedFamilyKeys(onDemandByFam) {
-		acc := onDemandByFam[k]
-		flavorName := naming.FlavorName(k.gpuModel, k.rdma, naming.ProvisioningOnDemand)
+	for _, k := range sortedFamilyKeys(byFam) {
+		acc := byFam[k]
+		flavorName := naming.FlavorName(k.gpuModel, k.rdma)
 
 		hotSpareNodes := resolveHotSpareNodes(opts, acc, k)
 		hotSpareGPUs := hotSpareNodes * acc.maxGPUPerNode
@@ -307,7 +259,6 @@ func buildClusterCapacityResult(
 			Flavor:                flavorName,
 			GPUModel:              k.gpuModel,
 			RDMA:                  k.rdma,
-			Provisioning:          naming.ProvisioningOnDemand,
 			HealthyNodes:          acc.healthyNodes,
 			SchedulableGPUs:       acc.schedGPUs,
 			HotSpareGPUs:          hotSpareGPUs,
@@ -320,57 +271,9 @@ func buildClusterCapacityResult(
 			Name:                flavorName,
 			GPUModel:            k.gpuModel,
 			RDMA:                k.rdma,
-			Provisioning:        naming.ProvisioningOnDemand,
-			NodeLabels:          normalizedLabels(k.gpuModel, k.rdma, naming.ProvisioningOnDemand),
+			NodeLabels:          normalizedLabels(k.gpuModel, k.rdma),
+			Taints:              acc.taints,
 			EffectiveCohortGPUs: effectiveCohort,
-			OwningPool:          acc.owningPool,
-		})
-	}
-
-	for _, k := range sortedFamilyKeys(tidalByFam) {
-		acc := tidalByFam[k]
-		flavorName := naming.FlavorName(k.gpuModel, k.rdma, naming.ProvisioningTidal)
-		statuses = append(statuses, FlavorStatus{
-			Flavor:              flavorName,
-			GPUModel:            k.gpuModel,
-			RDMA:                k.rdma,
-			Provisioning:        naming.ProvisioningTidal,
-			HealthyNodes:        acc.schedNodes,
-			SchedulableGPUs:     acc.schedGPUs,
-			EffectiveCohortGPUs: acc.schedGPUs,
-		})
-		projections = append(projections, FlavorProjection{
-			Name:                flavorName,
-			GPUModel:            k.gpuModel,
-			RDMA:                k.rdma,
-			Provisioning:        naming.ProvisioningTidal,
-			NodeLabels:          acc.nodeLabels,
-			Taints:              acc.taints,
-			EffectiveCohortGPUs: acc.schedGPUs,
-			OwningPool:          acc.owningPool,
-		})
-	}
-
-	for _, k := range sortedFamilyKeys(iaasByFam) {
-		acc := iaasByFam[k]
-		flavorName := naming.FlavorName(k.gpuModel, k.rdma, naming.ProvisioningIaaSSpot)
-		statuses = append(statuses, FlavorStatus{
-			Flavor:              flavorName,
-			GPUModel:            k.gpuModel,
-			RDMA:                k.rdma,
-			Provisioning:        naming.ProvisioningIaaSSpot,
-			SchedulableGPUs:     acc.capGPUs,
-			EffectiveCohortGPUs: acc.capGPUs,
-		})
-		projections = append(projections, FlavorProjection{
-			Name:                flavorName,
-			GPUModel:            k.gpuModel,
-			RDMA:                k.rdma,
-			Provisioning:        naming.ProvisioningIaaSSpot,
-			NodeLabels:          acc.nodeLabels,
-			Taints:              acc.taints,
-			EffectiveCohortGPUs: acc.capGPUs,
-			AdmissionCheck:      acc.admissionCheck,
 			OwningPool:          acc.owningPool,
 		})
 	}
@@ -401,100 +304,115 @@ func buildClusterCapacityResult(
 	}
 }
 
-// BuildWorkspaceQueues constructs the desired Kueue queue specifications
-// (ondemand, optional spot waterfall, and any custom subQueues) for ws.
-func BuildWorkspaceQueues(
-	ws *v1.Workspace,
+// BuildNamespaceQueues constructs the desired Kueue queue lanes (ondemand and/or spot)
+// for a NamespaceQueue using platform compute defaults.
+func BuildNamespaceQueues(
+	nq *v1.NamespaceQueue,
 	capRes *ClusterCapacityResult,
 	pools []v1.ResourcePool,
-) []WorkspaceQueueSpec {
-	if ws == nil || ws.Name == "" {
-		return nil
+	computeCfg platform.ComputeConfig,
+) ([]NamespaceQueueLane, error) {
+	if nq == nil || nq.Name == "" {
+		return nil, nil
 	}
 	if capRes == nil {
 		capRes = &ClusterCapacityResult{}
 	}
 
-	qctx := collectQueueFamilies(capRes, pools, ws)
+	onDemandEnabled := computeCfg.EffectiveOnDemandEnabled()
+	if nq.Spec.OnDemandEnabled != nil {
+		onDemandEnabled = *nq.Spec.OnDemandEnabled
+	}
+	spotEnabled := nq.Spec.Spot == nil || nq.Spec.Spot.Enabled == nil || *nq.Spec.Spot.Enabled
+	if !onDemandEnabled && !spotEnabled {
+		return nil, ErrNoQueuesEnabled
+	}
+
+	qctx := collectQueueFamilies(capRes, pools, nq)
 	thresh := naming.DefaultBorrowMaxPriorityThreshold
 
-	out := []WorkspaceQueueSpec{
-		buildOnDemandQueueSpec(
+	out := make([]NamespaceQueueLane, 0, 2)
+	if onDemandEnabled {
+		out = append(out, buildOnDemandQueueLane(
 			naming.OndemandQueueName,
 			"On-Demand (Guaranteed + Elastic)",
-			buildOnDemandFlavors(qctx, qctx.wsQuotaByFam, nil),
+			buildOnDemandFlavors(qctx),
 			thresh,
-		),
+		))
 	}
-
-	spot := (*v1.WorkspaceSpotQuota)(nil)
-	if ws.Spec.Compute != nil {
-		spot = ws.Spec.Compute.Spot
-	}
-	allowTidal := spot == nil || spot.AllowTidal == nil || *spot.AllowTidal
-	allowIaaS := spot != nil && spot.AllowIaaSSpot != nil && *spot.AllowIaaSSpot
-	spotEnabled := spot == nil || spot.Enabled == nil || *spot.Enabled
-
 	if spotEnabled {
 		var borrowByFamily map[string]int32
-		if spot != nil {
-			borrowByFamily = spot.BorrowLimitByFamily
+		if nq.Spec.Spot != nil {
+			borrowByFamily = nq.Spec.Spot.BorrowLimitByFamily
 		}
-		out = append(out, buildSpotQueueSpec(
+		out = append(out, buildSpotQueueLane(
 			naming.SpotQueueName,
-			"Spot & Tidal (Preemptible Waterfall)",
+			"Spot (Preemptible Opportunistic)",
 			borrowByFamily,
-			allowTidal,
-			allowIaaS,
 			qctx,
 		))
 	}
+	return out, nil
+}
 
-	return append(out, buildCustomSubQueues(ws, qctx, allowTidal, allowIaaS, thresh)...)
+// EffectiveDefaultQueue resolves the effective default LocalQueue name for nq.
+func EffectiveDefaultQueue(
+	nq *v1.NamespaceQueue,
+	desired []NamespaceQueueLane,
+	computeCfg platform.ComputeConfig,
+) string {
+	hasQueue := func(name string) bool {
+		for i := range desired {
+			if desired[i].Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	if nq != nil && nq.Spec.DefaultQueue != "" && hasQueue(nq.Spec.DefaultQueue) {
+		return nq.Spec.DefaultQueue
+	}
+	if def := computeCfg.EffectiveDefaultQueue(); def != "" && hasQueue(def) {
+		return def
+	}
+	if hasQueue(naming.OndemandQueueName) {
+		return naming.OndemandQueueName
+	}
+	if len(desired) > 0 {
+		return desired[0].Name
+	}
+	return naming.OndemandQueueName
 }
 
 type queueFamilyContext struct {
-	famKeys        []familyKey
-	tidalAvailable map[familyKey]bool
-	iaasAvailable  map[familyKey]bool
-	iaasChecks     map[familyKey]string
-	wsQuotaByFam   map[familyKey]v1.WorkspaceComputeQuota
-	access         poolAccess
+	famKeys      []familyKey
+	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota
+	access       poolAccess
 }
 
-// onDemandAllowed reports whether the workspace may use the on-demand flavor
-// of fk: either it holds a guarantee there or one of its pools provides it.
-func (q *queueFamilyContext) onDemandAllowed(fk familyKey) bool {
-	_, guaranteed := q.wsQuotaByFam[fk]
-	return guaranteed || q.access.allows(fk, naming.ProvisioningOnDemand)
+// poolAccess is the set of hardware families a namespace may use, derived from
+// spec.resourcePools. A nil poolAccess allows every pool.
+type poolAccess map[familyKey]bool
+
+func (a poolAccess) allows(fk familyKey) bool {
+	return a == nil || a[fk]
 }
 
-// poolAccess is the set of (family, provisioning) pairs a workspace may use,
-// derived from spec.resourcePools. A nil poolAccess allows every pool.
-type poolAccess map[familyKey]map[string]bool
-
-func (a poolAccess) allows(fk familyKey, prov string) bool {
-	return a == nil || a[fk][prov]
-}
-
-func workspacePoolAccess(ws *v1.Workspace, pools []v1.ResourcePool) poolAccess {
-	if len(ws.Spec.ResourcePools) == 0 {
+func namespacePoolAccess(resourcePools []string, pools []v1.ResourcePool) poolAccess {
+	if len(resourcePools) == 0 {
 		return nil
 	}
 	access := poolAccess{}
 	for i := range pools {
 		p := &pools[i]
-		if !slices.Contains(ws.Spec.ResourcePools, p.Name) {
+		if !slices.Contains(resourcePools, p.Name) {
 			continue
 		}
 		fk, ok := poolFamilyKey(p, nil)
 		if !ok {
 			continue
 		}
-		if access[fk] == nil {
-			access[fk] = map[string]bool{}
-		}
-		access[fk][resourcepool.EffectiveProvisioning(&p.Spec)] = true
+		access[fk] = true
 	}
 	return access
 }
@@ -502,174 +420,58 @@ func workspacePoolAccess(ws *v1.Workspace, pools []v1.ResourcePool) poolAccess {
 func collectQueueFamilies(
 	capRes *ClusterCapacityResult,
 	pools []v1.ResourcePool,
-	ws *v1.Workspace,
+	nq *v1.NamespaceQueue,
 ) queueFamilyContext {
 	qctx := queueFamilyContext{
-		tidalAvailable: map[familyKey]bool{},
-		iaasAvailable:  map[familyKey]bool{},
-		iaasChecks:     map[familyKey]string{},
-		wsQuotaByFam:   map[familyKey]v1.WorkspaceComputeQuota{},
+		wsQuotaByFam: map[familyKey]v1.WorkspaceComputeQuota{},
 	}
 	families := map[familyKey]bool{}
 
 	for _, fl := range capRes.Flavors {
 		fk := familyKey{gpuModel: normalizeGPUModel(fl.GPUModel), rdma: fl.RDMA}
 		families[fk] = true
-		switch fl.Provisioning {
-		case naming.ProvisioningTidal:
-			qctx.tidalAvailable[fk] = true
-		case naming.ProvisioningIaaSSpot:
-			qctx.iaasAvailable[fk] = true
-		}
 	}
-	for _, proj := range capRes.Projections {
-		if proj.Provisioning == naming.ProvisioningIaaSSpot && proj.AdmissionCheck != "" {
-			fk := familyKey{gpuModel: normalizeGPUModel(proj.GPUModel), rdma: proj.RDMA}
-			if qctx.iaasChecks[fk] == "" {
-				qctx.iaasChecks[fk] = proj.AdmissionCheck
+	if len(capRes.Flavors) == 0 {
+		for i := range pools {
+			if fk, ok := poolFamilyKey(&pools[i], nil); ok {
+				families[fk] = true
 			}
 		}
 	}
 
-	mergePoolQueueFamilies(families, &qctx, pools, len(capRes.Flavors) > 0)
-	mergeWorkspaceQueueFamilies(families, &qctx, ws)
+	for _, cq := range nq.Spec.Guarantees {
+		fk := familyKey{gpuModel: normalizeGPUModel(cq.GPUModel), rdma: cq.RDMA}
+		families[fk] = true
+		qctx.wsQuotaByFam[fk] = cq
+	}
+	if nq.Spec.Spot != nil {
+		for famStr := range nq.Spec.Spot.BorrowLimitByFamily {
+			if fk, ok := parseFamilyKey(famStr); ok {
+				families[fk] = true
+			}
+		}
+	}
 
-	// spec.resourcePools narrows the flavors to the pools the workspace may use,
+	// spec.resourcePools narrows the flavors to the pools the namespace may use,
 	// so Kueue itself refuses to place its workloads anywhere else.
-	if qctx.access = workspacePoolAccess(ws, pools); qctx.access != nil {
+	if qctx.access = namespacePoolAccess(nq.Spec.ResourcePools, pools); qctx.access != nil {
 		for fk := range families {
 			_, guaranteed := qctx.wsQuotaByFam[fk]
-			if !guaranteed && qctx.access[fk] == nil {
+			if !guaranteed && !qctx.access.allows(fk) {
 				delete(families, fk)
 			}
-		}
-		for fk := range qctx.tidalAvailable {
-			qctx.tidalAvailable[fk] = qctx.tidalAvailable[fk] && qctx.access.allows(fk, naming.ProvisioningTidal)
-		}
-		for fk := range qctx.iaasAvailable {
-			qctx.iaasAvailable[fk] = qctx.iaasAvailable[fk] && qctx.access.allows(fk, naming.ProvisioningIaaSSpot)
 		}
 	}
 	qctx.famKeys = sortedFamilyKeys(families)
 	return qctx
 }
 
-func mergePoolQueueFamilies(
-	families map[familyKey]bool,
-	qctx *queueFamilyContext,
-	pools []v1.ResourcePool,
-	hasClusterFlavors bool,
-) {
-	for i := range pools {
-		p := &pools[i]
-		prov := resourcepool.EffectiveProvisioning(&p.Spec)
-		fk, ok := poolFamilyKey(p, nil)
-		if !ok {
-			continue
-		}
-		if prov == naming.ProvisioningIaaSSpot && iaasAdmissionCheck(p) != "" {
-			recordPoolAdmissionCheck(families, qctx.iaasChecks, fk, iaasAdmissionCheck(p), hasClusterFlavors)
-		}
-		if hasClusterFlavors && (prov == naming.ProvisioningOnDemand || p.Spec.GPUModel == "") {
-			continue
-		}
-		families[fk] = true
-		switch prov {
-		case naming.ProvisioningTidal:
-			qctx.tidalAvailable[fk] = true
-		case naming.ProvisioningIaaSSpot:
-			qctx.iaasAvailable[fk] = true
-		}
-	}
-}
-
-func recordPoolAdmissionCheck(
-	families map[familyKey]bool,
-	iaasChecks map[familyKey]string,
-	fk familyKey,
-	checkName string,
-	hasClusterFlavors bool,
-) {
-	if families[fk] || !hasClusterFlavors {
-		if iaasChecks[fk] == "" {
-			iaasChecks[fk] = checkName
-		}
-		return
-	}
-	for existingFK := range families {
-		if existingFK.gpuModel == fk.gpuModel && iaasChecks[existingFK] == "" {
-			iaasChecks[existingFK] = checkName
-		}
-	}
-}
-
-func mergeWorkspaceQueueFamilies(
-	families map[familyKey]bool,
-	qctx *queueFamilyContext,
-	ws *v1.Workspace,
-) {
-	if ws.Spec.Compute != nil {
-		for _, cq := range ws.Spec.Compute.Guarantees {
-			fk := familyKey{gpuModel: normalizeGPUModel(cq.GPUModel), rdma: cq.RDMA}
-			families[fk] = true
-			qctx.wsQuotaByFam[fk] = cq
-		}
-		if ws.Spec.Compute.Spot != nil {
-			for famStr := range ws.Spec.Compute.Spot.BorrowLimitByFamily {
-				if fk, ok := parseFamilyKey(famStr); ok {
-					families[fk] = true
-				}
-			}
-		}
-		for _, sq := range ws.Spec.Compute.SubQueues {
-			for famStr := range sq.BorrowLimitByFamily {
-				if fk, ok := parseFamilyKey(famStr); ok {
-					families[fk] = true
-				}
-			}
-		}
-	}
-}
-
-func buildCustomSubQueues(
-	ws *v1.Workspace,
-	qctx queueFamilyContext,
-	allowTidal, allowIaaS bool,
-	thresh int32,
-) []WorkspaceQueueSpec {
-	seenSub := map[string]bool{
-		naming.OndemandQueueName: true,
-		naming.SpotQueueName:     true,
-	}
-	var out []WorkspaceQueueSpec
-	if ws.Spec.Compute == nil {
-		return nil
-	}
-	for _, sq := range ws.Spec.Compute.SubQueues {
-		name := strings.TrimSpace(sq.Name)
-		if name == "" || seenSub[name] {
-			continue
-		}
-		seenSub[name] = true
-		if strings.EqualFold(strings.TrimSpace(sq.QueueClass), queueClassSpot) {
-			out = append(out, buildSpotQueueSpec(
-				name, name, sq.BorrowLimitByFamily, allowTidal, allowIaaS, qctx,
-			))
-			continue
-		}
-		out = append(out, buildOnDemandQueueSpec(
-			name, name, buildOnDemandFlavors(qctx, nil, sq.BorrowLimitByFamily), thresh,
-		))
-	}
-	return out
-}
-
-func buildOnDemandQueueSpec(
+func buildOnDemandQueueLane(
 	name, displayName string,
 	flavors []kf.FlavorQuota,
 	thresh int32,
-) WorkspaceQueueSpec {
-	return WorkspaceQueueSpec{
+) NamespaceQueueLane {
+	return NamespaceQueueLane{
 		Name:                       name,
 		DisplayName:                displayName,
 		QueueClass:                 queueClassOD,
@@ -682,14 +484,12 @@ func buildOnDemandQueueSpec(
 	}
 }
 
-func buildSpotQueueSpec(
+func buildSpotQueueLane(
 	name, displayName string,
 	borrowByFlavor map[string]int32,
-	allowTidal, allowIaaS bool,
 	qctx queueFamilyContext,
-) WorkspaceQueueSpec {
-	flavors, checks := buildSpotWaterfallFlavors(qctx, borrowByFlavor, allowTidal, allowIaaS)
-	return WorkspaceQueueSpec{
+) NamespaceQueueLane {
+	return NamespaceQueueLane{
 		Name:                     name,
 		DisplayName:              displayName,
 		QueueClass:               queueClassSpot,
@@ -697,99 +497,56 @@ func buildSpotQueueSpec(
 		WithinClusterQueue:       policyNever,
 		ReclaimWithinCohort:      policyNever,
 		BorrowWithinCohortPolicy: policyNever,
-		FlavorFungibility: &kf.FlavorFungibilitySpec{
-			WhenCanBorrow:  "MayStopSearch",
-			WhenCanPreempt: "TryNextFlavor",
-		},
-		Flavors:         flavors,
-		AdmissionChecks: checks,
+		Flavors:                  buildSpotFlavors(qctx, borrowByFlavor),
 	}
 }
 
-func buildOnDemandFlavors(
-	qctx queueFamilyContext,
-	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota,
-	borrowOverrides map[string]int32,
-) []kf.FlavorQuota {
+func buildOnDemandFlavors(qctx queueFamilyContext) []kf.FlavorQuota {
 	flavors := make([]kf.FlavorQuota, 0, len(qctx.famKeys))
 	for _, fk := range qctx.famKeys {
-		if !qctx.onDemandAllowed(fk) {
-			continue
-		}
 		entry := kf.FlavorQuota{
-			Name: naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningOnDemand),
+			Name: naming.FlavorName(fk.gpuModel, fk.rdma),
 		}
-		if cq, ok := wsQuotaByFam[fk]; ok {
+		if cq, ok := qctx.wsQuotaByFam[fk]; ok {
 			entry.NominalGPU = cq.GuaranteedGPUs
 			entry.BorrowLimitPtr = cq.BorrowLimitGPUs
 			entry.LendingLimit = cq.LendingLimitGPUs
-		} else if borrowOverrides != nil {
-			entry.BorrowLimitPtr = lookupFamilyLimit(borrowOverrides, fk)
+		} else if fk.gpuModel != naming.GPUModelCPU {
+			// GPU families omitted from guarantees default to borrowingLimit=0 on the
+			// ondemand queue so opportunistic GPU usage must go through the spot queue.
+			zero := int32(0)
+			entry.BorrowLimitPtr = &zero
 		}
 		flavors = append(flavors, entry)
 	}
 	if len(flavors) == 0 {
 		flavors = append(flavors, kf.FlavorQuota{
-			Name:       naming.FlavorName(naming.GPUModelCPU, false, naming.ProvisioningOnDemand),
+			Name:       naming.FlavorName(naming.GPUModelCPU, false),
 			NominalGPU: 0,
 		})
 	}
 	return flavors
 }
 
-func buildSpotWaterfallFlavors(
+func buildSpotFlavors(
 	qctx queueFamilyContext,
 	borrowByFlavor map[string]int32,
-	allowTidal, allowIaaS bool,
-) ([]kf.FlavorQuota, []kf.AdmissionCheckRule) {
-	spotFlavors := make([]kf.FlavorQuota, 0, len(qctx.famKeys)*3)
-	checksByName := map[string][]string{}
+) []kf.FlavorQuota {
+	spotFlavors := make([]kf.FlavorQuota, 0, len(qctx.famKeys))
 	for _, fk := range qctx.famKeys {
-		borrowLimit := lookupFamilyLimit(borrowByFlavor, fk)
-		if qctx.onDemandAllowed(fk) {
-			spotFlavors = append(spotFlavors, kf.FlavorQuota{
-				Name:           naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningOnDemand),
-				NominalGPU:     0,
-				BorrowLimitPtr: borrowLimit,
-			})
-		}
-		if allowTidal && qctx.tidalAvailable[fk] {
-			spotFlavors = append(spotFlavors, kf.FlavorQuota{
-				Name:           naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningTidal),
-				NominalGPU:     0,
-				BorrowLimitPtr: borrowLimit,
-			})
-		}
-		if allowIaaS && qctx.iaasAvailable[fk] {
-			iaasFlavor := naming.FlavorName(fk.gpuModel, fk.rdma, naming.ProvisioningIaaSSpot)
-			spotFlavors = append(spotFlavors, kf.FlavorQuota{
-				Name:           iaasFlavor,
-				NominalGPU:     0,
-				BorrowLimitPtr: borrowLimit,
-			})
-			if ac := qctx.iaasChecks[fk]; ac != "" {
-				checksByName[ac] = append(checksByName[ac], iaasFlavor)
-			}
-		}
+		spotFlavors = append(spotFlavors, kf.FlavorQuota{
+			Name:           naming.FlavorName(fk.gpuModel, fk.rdma),
+			NominalGPU:     0,
+			BorrowLimitPtr: lookupFamilyLimit(borrowByFlavor, fk),
+		})
 	}
 	if len(spotFlavors) == 0 {
 		spotFlavors = append(spotFlavors, kf.FlavorQuota{
-			Name:       naming.FlavorName(naming.GPUModelCPU, false, naming.ProvisioningOnDemand),
+			Name:       naming.FlavorName(naming.GPUModelCPU, false),
 			NominalGPU: 0,
 		})
 	}
-	checkNames := make([]string, 0, len(checksByName))
-	for name := range checksByName {
-		checkNames = append(checkNames, name)
-	}
-	slices.Sort(checkNames)
-	rules := make([]kf.AdmissionCheckRule, 0, len(checkNames))
-	for _, name := range checkNames {
-		fls := checksByName[name]
-		slices.Sort(fls)
-		rules = append(rules, kf.AdmissionCheckRule{Name: name, OnFlavors: fls})
-	}
-	return spotFlavors, rules
+	return spotFlavors
 }
 
 func lookupFamilyLimit(byFlavor map[string]int32, fk familyKey) *int32 {
@@ -808,19 +565,15 @@ func lookupFamilyLimit(byFlavor map[string]int32, fk familyKey) *int32 {
 	return nil
 }
 
-func iaasAdmissionCheck(p *v1.ResourcePool) string {
-	if p == nil || p.Spec.IaaSSpot == nil {
-		return ""
-	}
-	return p.Spec.IaaSSpot.AdmissionCheck
-}
-
-func resolveHotSpareNodes(opts ClusterCapacityOptions, acc *onDemandAcc, k familyKey) int32 {
+func resolveHotSpareNodes(opts ClusterCapacityOptions, acc *familyAcc, k familyKey) int32 {
 	if k.gpuModel == naming.GPUModelCPU {
 		return 0
 	}
 	if acc.hasHotSpare {
 		return acc.hotSpareNodes
+	}
+	if acc.reservedGPUs == 0 {
+		return 0
 	}
 	return opts.DefaultHotSpareNodes
 }
@@ -832,15 +585,13 @@ func isHealthySchedulableNode(n *corev1.Node) bool {
 	if !instancetype.NodeReady(n) || n.Spec.Unschedulable {
 		return false
 	}
-	if instancetype.NodeHasTaintKey(n, naming.TaintNodeWarming) ||
-		instancetype.NodeHasTaintKey(n, naming.TaintTidalDraining) {
+	if instancetype.NodeHasTaintKey(n, naming.TaintNodeWarming) {
 		return false
 	}
 	return true
 }
 
 func matchingPoolForNode(n *corev1.Node, pools []v1.ResourcePool) *v1.ResourcePool {
-	var fallback *v1.ResourcePool
 	for i := range pools {
 		p := &pools[i]
 		selectorMatches := len(p.Spec.NodeSelector) > 0 &&
@@ -848,20 +599,18 @@ func matchingPoolForNode(n *corev1.Node, pools []v1.ResourcePool) *v1.ResourcePo
 		matched := selectorMatches ||
 			n.Labels[naming.LabelPool] == p.Name ||
 			n.Labels[naming.LabelAutoPool] == p.Name
-		if !matched {
-			continue
+		if matched {
+			return p
 		}
-		return p
 	}
-	return fallback
+	return nil
 }
 
-func nodeIdentity(n *corev1.Node, pool *v1.ResourcePool) (gpuModel string, rdma bool, prov string) {
+func nodeIdentity(n *corev1.Node) (gpuModel string, rdma bool) {
 	gpuModel = strings.TrimSpace(n.Labels[naming.LabelGPUModel])
 	if gpuModel == "" {
 		if instancetype.NodeGPUCount(n) > 0 || instancetype.NodeGPUModel(n) != "" {
-			gpuModel = instancetype.NodeGPUModel(n)
-			gpuModel = naming.GPUSlug(gpuModel)
+			gpuModel = naming.GPUSlug(instancetype.NodeGPUModel(n))
 		} else {
 			gpuModel = naming.GPUModelCPU
 		}
@@ -876,21 +625,7 @@ func nodeIdentity(n *corev1.Node, pool *v1.ResourcePool) (gpuModel string, rdma 
 	default:
 		rdma = instancetype.NodeHasRDMA(n)
 	}
-	prov = strings.TrimSpace(n.Labels[naming.LabelCapacityProvisioning])
-	if prov == "" {
-		switch {
-		case pool != nil:
-			prov = resourcepool.EffectiveProvisioning(&pool.Spec)
-		case n.Labels[naming.LabelNodeLifecycle] == naming.NodeLifecycleTidal ||
-			instancetype.NodeHasTaintKey(n, naming.TaintTidalPool):
-			prov = naming.ProvisioningTidal
-		case instancetype.NodeHasTaintKey(n, naming.TaintIaaSSpotPool):
-			prov = naming.ProvisioningIaaSSpot
-		default:
-			prov = naming.ProvisioningOnDemand
-		}
-	}
-	return gpuModel, rdma, prov
+	return gpuModel, rdma
 }
 
 func poolFamilyKey(p *v1.ResourcePool, nodes []corev1.Node) (familyKey, bool) {
@@ -908,7 +643,7 @@ func poolFamilyKey(p *v1.ResourcePool, nodes []corev1.Node) (familyKey, bool) {
 		sel := labels.SelectorFromSet(p.Spec.NodeSelector)
 		for i := range nodes {
 			if sel.Matches(labels.Set(nodes[i].Labels)) {
-				m, r, _ := nodeIdentity(&nodes[i], p)
+				m, r := nodeIdentity(&nodes[i])
 				return familyKey{gpuModel: m, rdma: r}, true
 			}
 		}
@@ -923,13 +658,10 @@ func poolFamilyKey(p *v1.ResourcePool, nodes []corev1.Node) (familyKey, bool) {
 		rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
 		return familyKey{gpuModel: normalizeGPUModel(m), rdma: rdma}, true
 	}
-	if fk, ok := parseFlavorKey(p.Name); ok {
-		if p.Spec.RDMA {
-			fk.rdma = true
-		}
-		return fk, true
+	trimmed := strings.TrimPrefix(p.Name, "elastic-")
+	for _, suf := range naming.LegacyFlavorSuffixes {
+		trimmed = strings.TrimSuffix(trimmed, suf)
 	}
-	trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(p.Name, "elastic-"), "tidal-"), "spot-")
 	if fk, ok := parseFamilyKey(trimmed); ok {
 		if p.Spec.RDMA {
 			fk.rdma = true
@@ -961,65 +693,31 @@ func parseFamilyKey(s string) (familyKey, bool) {
 	return familyKey{gpuModel: normalizeGPUModel(s), rdma: false}, true
 }
 
-// FlavorFamilyKey converts a Kueue ResourceFlavor name (e.g. "h800-rdma-ondemand")
-// into its normalized hardware family key (e.g. "h800-rdma").
+// FlavorFamilyKey converts a Kueue ResourceFlavor name (e.g. "h800-rdma", or legacy
+// "h800-rdma-ondemand") into its normalized hardware family key (e.g. "h800-rdma").
 func FlavorFamilyKey(flavorName string) (string, bool) {
-	if fk, ok := parseFlavorKey(flavorName); ok {
+	trimmed := strings.TrimSpace(flavorName)
+	for _, suf := range naming.LegacyFlavorSuffixes {
+		if base, ok := strings.CutSuffix(trimmed, suf); ok {
+			trimmed = base
+			break
+		}
+	}
+	if fk, ok := parseFamilyKey(trimmed); ok {
 		return naming.HardwareFamilyKey(fk.gpuModel, fk.rdma), true
 	}
 	return "", false
 }
 
-func parseFlavorKey(flavorName string) (familyKey, bool) {
-	for _, prov := range []string{
-		naming.ProvisioningOnDemand,
-		naming.ProvisioningTidal,
-		naming.ProvisioningIaaSSpot,
-	} {
-		if famPart, ok := strings.CutSuffix(flavorName, "-"+prov); ok {
-			if fk, ok := parseFamilyKey(famPart); ok {
-				return fk, true
-			}
-		}
-	}
-	return familyKey{}, false
-}
-
-func normalizedLabels(gpuModel string, rdma bool, prov string) map[string]string {
+func normalizedLabels(gpuModel string, rdma bool) map[string]string {
 	rdmaStr := valueFalse
 	if rdma {
 		rdmaStr = valueTrue
 	}
 	return map[string]string{
-		naming.LabelGPUModel:             gpuModel,
-		naming.LabelNetworkRDMA:          rdmaStr,
-		naming.LabelCapacityProvisioning: prov,
+		naming.LabelGPUModel:    gpuModel,
+		naming.LabelNetworkRDMA: rdmaStr,
 	}
-}
-
-func ensureTidalTaints(existing []v1.ResourcePoolTaint) []v1.ResourcePoolTaint {
-	for _, t := range existing {
-		if t.Key == naming.TaintTidalPool {
-			return existing
-		}
-	}
-	return append(append([]v1.ResourcePoolTaint(nil), existing...), v1.ResourcePoolTaint{
-		Key:    naming.TaintTidalPool,
-		Effect: string(corev1.TaintEffectNoSchedule),
-	})
-}
-
-func ensureIaaSSpotTaints(existing []v1.ResourcePoolTaint) []v1.ResourcePoolTaint {
-	for _, t := range existing {
-		if t.Key == naming.TaintIaaSSpotPool {
-			return existing
-		}
-	}
-	return append(append([]v1.ResourcePoolTaint(nil), existing...), v1.ResourcePoolTaint{
-		Key:    naming.TaintIaaSSpotPool,
-		Value:  valueTrue,
-		Effect: string(corev1.TaintEffectNoSchedule),
-	})
 }
 
 func mergePoolTaints(dst, src []v1.ResourcePoolTaint) []v1.ResourcePoolTaint {

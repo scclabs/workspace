@@ -32,6 +32,11 @@ type NamespaceQuotaSpec struct {
 	// Empty allows all StorageClasses; non-empty zeroes PVC quota for all other StorageClasses.
 	// +optional
 	StoragePools []string `json:"storagePools,omitempty"`
+	// applyPlatformDefaults merges platform defaultQuota object counts (e.g. count/secrets,
+	// count/services, NodePorts, LoadBalancers) into the managed ResourceQuota.
+	// Set automatically for non-adopted Workspaces; defaults to false for standalone namespaces.
+	// +optional
+	ApplyPlatformDefaults bool `json:"applyPlatformDefaults,omitempty"`
 	// quota caps namespace resources (pods, CPU, memory, GPUs, storage, per-StorageClass limits).
 	// +optional
 	Quota WorkspaceQuota `json:"quota,omitempty"`

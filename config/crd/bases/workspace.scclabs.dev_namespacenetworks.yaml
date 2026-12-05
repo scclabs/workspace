@@ -57,8 +57,8 @@ spec:
             type: object
           spec:
             description: |-
-              NamespaceNetworkSpec configures standalone network isolation and egress policy
-              for an existing Kubernetes Namespace (1:1 mapped by metadata.name).
+              NamespaceNetworkSpec configures standalone or Workspace-owned network isolation
+              and egress policy for a Kubernetes Namespace (1:1 mapped by metadata.name).
             properties:
               egressAllowCIDRs:
                 description: egressAllowCIDRs lists outbound IP/CIDR allowlist entries
@@ -109,9 +109,6 @@ spec:
                 type: boolean
             type: object
             x-kubernetes-validations:
-            - message: NamespaceNetwork only supports gatewayAccessMode Shared
-              rule: '!has(self.gatewayAccessMode) || size(self.gatewayAccessMode)
-                == 0 || self.gatewayAccessMode == ''Shared'''
             - message: egressAllowCIDRs and egressAllowDomains must be empty when
                 egressMode is DenyAll
               rule: (!has(self.egressMode) || self.egressMode != 'DenyAll') || ((!has(self.egressAllowCIDRs)

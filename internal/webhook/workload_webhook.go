@@ -117,7 +117,11 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		return admission.Allowed("deleting workload is exempt")
 	}
 
-	ws, nsObj, skip, err := lookupWorkspaceForAdmission(ctx, m.Client, req.Namespace)
+	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
+	if cfgErr != nil {
+		return admission.Errored(http.StatusInternalServerError, cfgErr)
+	}
+	nsInfo, skip, err := lookupNamespaceAdmission(ctx, m.Client, req.Namespace, cfg)
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
@@ -145,20 +149,14 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 	}
 
 	hasParent := hasParentWorkloadOwner(obj.GetOwnerReferences())
-	changed := m.maybeInjectTopLevelQueue(obj, ws, hasParent, trusted)
+	effectiveQueue, injectQueueDefaults, changed := m.prepareTopLevelQueue(req, obj, nsInfo.defaultQueue, hasParent, trusted)
 
-	defaultIT := ""
-	if ws != nil && ws.Spec.Compute != nil {
-		defaultIT = ws.Spec.Compute.DefaultInstanceType
-	}
-	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
-	if cfgErr != nil {
-		return admission.Errored(http.StatusInternalServerError, cfgErr)
-	}
-	optionalIT := isOptionalInstanceType(ws, nsObj, cfg)
+	defaultIT := nsInfo.defaultInstanceType
+	optionalIT := isOptionalInstanceType(nsInfo.ns, cfg)
+	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
 	valOpts := tenantPodValidateOpts{
 		kueueEnabled:         m.KueueEnabled,
-		allowPoolTolerations: m.KueueEnabled && strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:"),
+		allowPoolTolerations: m.KueueEnabled && isKueueCaller,
 	}
 	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
 		valOpts.existingPoolTols = collectExistingPoolTolerations(req.OldObject.Raw)
@@ -168,7 +166,10 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		}
 	}
 
-	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, req.Namespace, obj, trusted, defaultIT, optionalIT, valOpts, cfg)
+	mutated, anyRDMA, err := m.applyWorkloadInstanceType(
+		ctx, req.Namespace, obj, trusted, isKueueCaller, defaultIT, optionalIT,
+		effectiveQueue, injectQueueDefaults, valOpts, cfg,
+	)
 	if err != nil {
 		return admission.Denied(err.Error())
 	}
@@ -192,9 +193,36 @@ func (m *WorkloadMutator) isTrustedCaller(username string) bool {
 	return isTrustedCallerWithPrefixes(username, m.TrustedSAPrefixes)
 }
 
+func (m *WorkloadMutator) prepareTopLevelQueue(
+	req admission.Request,
+	obj *unstructured.Unstructured,
+	defaultQueue string,
+	hasParent bool,
+	trusted bool,
+) (string, bool, bool) {
+	changed := m.maybeInjectTopLevelQueue(obj, defaultQueue, hasParent, trusted)
+	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(obj.GetKind()) {
+		return "", false, changed
+	}
+	effectiveQueue := workloadEffectiveQueue(obj)
+	injectQueueDefaults := effectiveQueue != "" && req.Operation != admissionv1.Update
+	if injectQueueDefaults && effectiveQueue == naming.SpotQueueName {
+		topLabels := obj.GetLabels()
+		if topLabels[naming.LabelQueueClass] != queueClassSpot {
+			if topLabels == nil {
+				topLabels = map[string]string{}
+			}
+			topLabels[naming.LabelQueueClass] = queueClassSpot
+			obj.SetLabels(topLabels)
+			changed = true
+		}
+	}
+	return effectiveQueue, injectQueueDefaults, changed
+}
+
 func (m *WorkloadMutator) maybeInjectTopLevelQueue(
 	obj *unstructured.Unstructured,
-	ws *v1.Workspace,
+	defaultQueue string,
 	hasParent bool,
 	trusted bool,
 ) bool {
@@ -204,7 +232,20 @@ func (m *WorkloadMutator) maybeInjectTopLevelQueue(
 	if trusted && (obj.GetLabels()[labelWorkloadRole] == workloadRoleHelper || isServingWorkloadKind(obj.GetKind())) {
 		return false
 	}
-	return ensureTopLevelQueueLabel(obj, workspaceDefaultQueue(ws))
+	return ensureTopLevelQueueLabel(obj, defaultQueue)
+}
+
+func workloadEffectiveQueue(obj *unstructured.Unstructured) string {
+	if obj == nil {
+		return ""
+	}
+	if obj.GetKind() == kindCronJob {
+		jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
+		if q := jobLabels[labelKueueQueueName]; q != "" {
+			return q
+		}
+	}
+	return obj.GetLabels()[labelKueueQueueName]
 }
 
 func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
@@ -446,8 +487,11 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	namespace string,
 	obj *unstructured.Unstructured,
 	trusted bool,
+	isKueueCaller bool,
 	defaultIT string,
 	optionalIT bool,
+	effectiveQueue string,
+	injectQueueDefaults bool,
 	valOpts tenantPodValidateOpts,
 	cfg *platform.Config,
 ) (bool, bool, error) {
@@ -472,7 +516,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 
 	if obj.GetKind() == kindTrainJob {
 		if !trusted {
-			if oErr := validateTrainJobOverrides(ctx, m.Client, namespace, obj.Object, valOpts); oErr != nil {
+			if oErr := validateTrainJobOverrides(ctx, m.Client, namespace, obj.Object, effectiveQueue, valOpts); oErr != nil {
 				return false, false, oErr
 			}
 		}
@@ -513,7 +557,10 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	changed := false
 	anyRDMA := topRDMA
 	for _, tmpl := range templates {
-		mutated, tmplRDMA, mErr := m.mutatePodTemplate(ctx, namespace, tmpl, topLabels, topAnns, defaultIT, optionalIT, trusted, valOpts)
+		mutated, tmplRDMA, mErr := m.mutatePodTemplate(
+			ctx, namespace, tmpl, topLabels, topAnns, defaultIT, optionalIT,
+			trusted, isKueueCaller, effectiveQueue, injectQueueDefaults, valOpts,
+		)
 		if mErr != nil {
 			return false, false, mErr
 		}
@@ -754,7 +801,17 @@ func decodeTrainJobResourcesPerNode(root map[string]any) (corev1.ResourceRequire
 	return res, true, nil
 }
 
-func validateTrainJobOverrides(ctx context.Context, c client.Reader, namespace string, root map[string]any, valOpts tenantPodValidateOpts) error {
+func validateTrainJobOverrides(
+	ctx context.Context,
+	c client.Reader,
+	namespace string,
+	root map[string]any,
+	effectiveQueue string,
+	valOpts tenantPodValidateOpts,
+) error {
+	if err := validateTrainJobRuntimePatches(root, effectiveQueue, valOpts.kueueEnabled); err != nil {
+		return err
+	}
 	overrides, found, err := unstructured.NestedSlice(root, "spec", "podTemplateOverrides")
 	if err != nil {
 		return fmt.Errorf("read spec.podTemplateOverrides: %w", err)
@@ -790,6 +847,9 @@ func validateTrainJobOverrides(ctx context.Context, c client.Reader, namespace s
 		if err := validateTenantPodTemplateSpec(&ps, valOpts); err != nil {
 			return err
 		}
+		if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &ps, false, false); err != nil {
+			return err
+		}
 		if err := validateForbiddenEnvFrom(ctx, c, namespace, &ps); err != nil {
 			return err
 		}
@@ -798,6 +858,43 @@ func validateTrainJobOverrides(ctx context.Context, c client.Reader, namespace s
 		}
 	}
 	return nil
+}
+
+func validateTrainJobRuntimePatches(root map[string]any, effectiveQueue string, kueueEnabled bool) error {
+	patches, found, err := unstructured.NestedSlice(root, "spec", "runtimePatches")
+	if err != nil || !found {
+		return err
+	}
+	var walk func(v any) error
+	walk = func(v any) error {
+		switch t := v.(type) {
+		case map[string]any:
+			if rawPrio, ok := t["priorityClassName"]; ok {
+				if prio, isStr := rawPrio.(string); isStr && prio != "" {
+					if err := validateTenantPriorityClass(prio, kueueEnabled); err != nil {
+						return err
+					}
+					ps := corev1.PodSpec{PriorityClassName: prio}
+					if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &ps, false, false); err != nil {
+						return err
+					}
+				}
+			}
+			for _, child := range t {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for _, child := range t {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(patches)
 }
 
 func (m *WorkloadMutator) validateOptionalTrainJob(
@@ -856,6 +953,31 @@ func (m *WorkloadMutator) validateOptionalTrainJob(
 	return true, rdmaRequested, nil
 }
 
+func (m *WorkloadMutator) validateTenantTemplate(
+	ctx context.Context,
+	namespace string,
+	podSpec *corev1.PodSpec,
+	valOpts tenantPodValidateOpts,
+) error {
+	if err := validateTenantPodTemplateSpec(podSpec, valOpts); err != nil {
+		return err
+	}
+	if err := validateForbiddenEnvFrom(ctx, m.Client, namespace, podSpec); err != nil {
+		return err
+	}
+	return validateForbiddenPlatformSecrets(ctx, m.Client, namespace, podSpec)
+}
+
+func resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns map[string]string, defaultIT string) string {
+	if itName := instanceTypeFromMeta(tmplLabels, tmplAnns); itName != "" {
+		return itName
+	}
+	if itName := instanceTypeFromMeta(topLabels, topAnns); itName != "" {
+		return itName
+	}
+	return defaultIT
+}
+
 func (m *WorkloadMutator) mutatePodTemplate(
 	ctx context.Context,
 	namespace string,
@@ -864,6 +986,9 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	defaultIT string,
 	optionalIT bool,
 	trustedCaller bool,
+	isKueueCaller bool,
+	effectiveQueue string,
+	injectQueueDefaults bool,
 	valOpts tenantPodValidateOpts,
 ) (bool, bool, error) {
 	tmplLabels := stringMapAt(tmpl, "metadata", "labels")
@@ -895,26 +1020,23 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	}
 
 	if !trustedCaller {
-		if err := validateTenantPodTemplateSpec(&podSpec, valOpts); err != nil {
-			return false, false, err
-		}
-		if err := validateForbiddenEnvFrom(ctx, m.Client, namespace, &podSpec); err != nil {
-			return false, false, err
-		}
-		if err := validateForbiddenPlatformSecrets(ctx, m.Client, namespace, &podSpec); err != nil {
+		if err := m.validateTenantTemplate(ctx, namespace, &podSpec, valOpts); err != nil {
 			return false, false, err
 		}
 	}
 
-	itName := instanceTypeFromMeta(tmplLabels, tmplAnns)
-	if itName == "" {
-		itName = instanceTypeFromMeta(topLabels, topAnns)
+	queueAligned, qErr := alignQueuePriorityAndLabels(
+		effectiveQueue, &tmplLabels, &podSpec, injectQueueDefaults, trustedCaller || isKueueCaller,
+	)
+	if qErr != nil {
+		return false, false, qErr
 	}
+
+	itName := resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns, defaultIT)
 	if itName == "" {
-		itName = defaultIT
-	}
-	if itName == "" {
-		return m.mutatePodTemplateWithoutInstanceType(ctx, tmpl, &podSpec, tmplLabels, tmplAnns, rdmaRequested, optionalIT, trustedCaller)
+		return m.mutatePodTemplateWithoutInstanceType(
+			ctx, tmpl, &podSpec, tmplLabels, tmplAnns, rdmaRequested, optionalIT, trustedCaller, queueAligned,
+		)
 	}
 
 	it, rdmaRequested, err := m.resolveAndValidateInstanceType(ctx, itName, tmplLabels, tmplAnns, topLabels, topAnns)
@@ -976,6 +1098,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	rdmaRequested bool,
 	optionalIT bool,
 	trustedCaller bool,
+	queueAligned bool,
 ) (bool, bool, error) {
 	annChanged := false
 	if trustedCaller && tmplAnns[naming.AnnotationTrustedWorkload] != valueTrue {
@@ -990,7 +1113,22 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 		if !trustedCaller {
 			return false, false, fmt.Errorf("workload must specify %s in labels or annotations", naming.LabelInstanceType)
 		}
-		return annChanged, rdmaRequested, nil
+		if !queueAligned {
+			return annChanged, rdmaRequested, nil
+		}
+		if len(tmplLabels) > 0 {
+			setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
+		}
+		mutatedSpecBytes, err := json.Marshal(podSpec)
+		if err != nil {
+			return false, false, fmt.Errorf("marshal mutated pod template spec: %w", err)
+		}
+		var mutatedSpec map[string]any
+		if err := json.Unmarshal(mutatedSpecBytes, &mutatedSpec); err != nil {
+			return false, false, fmt.Errorf("decode mutated pod template spec: %w", err)
+		}
+		tmpl["spec"] = mutatedSpec
+		return true, rdmaRequested, nil
 	}
 	cfg, err := loadPlatformConfig(ctx, m.Config)
 	if err != nil {
@@ -1011,11 +1149,13 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 			tmplLabels = map[string]string{}
 		}
 		tmplLabels[naming.LabelNetworkRDMA] = valueTrue
-		setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
 		labelChanged = true
 	}
-	if !optChanged && !labelChanged && !annChanged {
+	if !optChanged && !labelChanged && !annChanged && !queueAligned {
 		return false, rdmaRequested, nil
+	}
+	if len(tmplLabels) > 0 && (labelChanged || queueAligned) {
+		setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
 	}
 	if len(tmplAnns) > 0 {
 		setStringMapAt(tmpl, tmplAnns, "metadata", "annotations")

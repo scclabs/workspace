@@ -20,13 +20,16 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
+	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -59,6 +62,7 @@ var _ = Describe("ResourcePool Controller", Ordered, func() { // The auto-synthe
 			g.Expect(rp.Status.TotalNodes).To(Equal(int32(2)))
 			g.Expect(rp.Status.TotalGPU).To(Equal(int32(16)))
 			g.Expect(rp.Status.FreeGPU).To(Equal(int32(16)))
+			g.Expect(rp.Status.HotSpareGPU).To(Equal(int32(0)))
 			g.Expect(rp.Status.NodeSlots).To(HaveLen(2))
 		}, timeout, interval).Should(Succeed())
 
@@ -120,7 +124,6 @@ var _ = Describe("ResourcePool Controller", Ordered, func() { // The auto-synthe
 				DisplayName:  "Alpha Exclusive Pool",
 				NodeSelector: map[string]string{"dedicated-team": "alpha"},
 				GPUModel:     "5090",
-				Provisioning: naming.ProvisioningOnDemand,
 				Taints: []v1.ResourcePoolTaint{{
 					Key:    naming.TaintDedicatedPool,
 					Value:  "alpha",
@@ -154,100 +157,56 @@ var _ = Describe("ResourcePool Controller", Ordered, func() { // The auto-synthe
 		}, timeout, interval).Should(Succeed())
 	})
 
-	It("drives Tidal drain and reopen transitions safely", func() {
-		node := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "tidal-node-1",
-				Labels: map[string]string{
-					"tidal-pool":           "night-5090",
-					naming.LabelGPUProduct: l40sProduct,
-				},
+	It("projects single-tier flavor, prunes legacy flavors, and respects external cordon", func() {
+		// Seed a legacy managed flavor to verify CohortProjectionReconciler prunes it.
+		legacyFlavor := &unstructured.Unstructured{Object: map[string]any{
+			"metadata": map[string]any{
+				"name":   "a100-ondemand",
+				"labels": map[string]any{naming.LabelManagedBy: naming.ManagedBy},
 			},
-		}
-		Expect(k8sClient.Create(ctx, node)).To(Succeed())
-		// The hardware probe patches the node as soon as it appears, so write the
-		// status against a freshly read copy and retry on conflict.
-		Eventually(func() error {
-			cur := &corev1.Node{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Name: "tidal-node-1"}, cur); err != nil {
-				return err
-			}
-			cur.Status = corev1.NodeStatus{
-				Capacity: corev1.ResourceList{
-					corev1.ResourceCPU:       resource.MustParse("64"),
-					corev1.ResourceMemory:    resource.MustParse("512Gi"),
-					instancetype.ResourceGPU: resource.MustParse("8"),
-				},
-				Allocatable: corev1.ResourceList{
-					corev1.ResourceCPU:       resource.MustParse("64"),
-					corev1.ResourceMemory:    resource.MustParse("512Gi"),
-					instancetype.ResourceGPU: resource.MustParse("8"),
-				},
-				Conditions: []corev1.NodeCondition{{
-					Type: corev1.NodeReady, Status: corev1.ConditionTrue,
-					LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now(),
-				}},
-			}
-			return k8sClient.Status().Update(ctx, cur)
+			"spec": map[string]any{},
+		}}
+		legacyFlavor.SetGroupVersionKind(kf.ResourceFlavorGVK)
+		Expect(k8sClient.Create(ctx, legacyFlavor)).To(Succeed())
+
+		// Single-tier "a100" flavor is projected and legacy "a100-ondemand" is pruned.
+		Eventually(func(g Gomega) {
+			rf := &unstructured.Unstructured{}
+			rf.SetGroupVersionKind(kf.ResourceFlavorGVK)
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "a100"}, rf)).To(Succeed())
+			leg := &unstructured.Unstructured{}
+			leg.SetGroupVersionKind(kf.ResourceFlavorGVK)
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: "a100-ondemand"}, leg))).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
+
+		// External system cordons rp-a100-1: controller drops capacity by 8 GPUs without overwriting Unschedulable.
 		Eventually(func() error {
 			cur := &corev1.Node{}
-			if err := k8sClient.Get(ctx, client.ObjectKey{Name: "tidal-node-1"}, cur); err != nil {
+			if err := k8sClient.Get(ctx, client.ObjectKey{Name: "rp-a100-1"}, cur); err != nil {
 				return err
 			}
-			cur.Spec.Taints = nil
+			cur.Spec.Unschedulable = true
 			return k8sClient.Update(ctx, cur)
 		}, timeout, interval).Should(Succeed())
 		DeferCleanup(func() {
-			_ = k8sClient.Delete(ctx, node)
-		})
-
-		rp := &v1.ResourcePool{
-			ObjectMeta: metav1.ObjectMeta{Name: "night-5090"},
-			Spec: v1.ResourcePoolSpec{
-				DisplayName:  "Night Tidal Pool",
-				NodeSelector: map[string]string{"tidal-pool": "night-5090"},
-				GPUModel:     "5090",
-				Provisioning: v1.ResourcePoolProvisioningTidal,
-				Tidal: &v1.ResourcePoolTidalSpec{
-					DesiredState: v1.ResourcePoolDesiredOnline,
-				},
-			},
-		}
-		Expect(k8sClient.Create(ctx, rp)).To(Succeed())
-		DeferCleanup(func() {
-			_ = k8sClient.Delete(ctx, rp)
+			cur := &corev1.Node{}
+			if err := k8sClient.Get(ctx, client.ObjectKey{Name: "rp-a100-1"}, cur); err == nil {
+				cur.Spec.Unschedulable = false
+				_ = k8sClient.Update(ctx, cur)
+			}
 		})
 
 		Eventually(func(g Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
-			g.Expect(rp.Status.AvailabilityState).To(Equal(v1.ResourcePoolAvailabilityStateOnline))
-			g.Expect(meta.IsStatusConditionTrue(rp.Status.Conditions, v1.ConditionTidalWindow)).To(BeTrue())
-		}, timeout, interval).Should(Succeed())
-
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
-		rp.Spec.Tidal.DesiredState = v1.ResourcePoolDesiredDrain
-		Expect(k8sClient.Update(ctx, rp)).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
-			g.Expect(rp.Status.AvailabilityState).To(Equal(v1.ResourcePoolAvailabilityStateDrained))
-			g.Expect(meta.IsStatusConditionTrue(rp.Status.Conditions, v1.ConditionPoolDrained)).To(BeTrue())
+			rp := &v1.ResourcePool{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "elastic-a100"}, rp)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(rp.Status.Conditions, v1.ConditionPoolCapacity)).To(BeTrue())
+			g.Expect(rp.Status.TotalGPU).To(Equal(int32(16)))
+			g.Expect(rp.Status.SchedulableNodes).To(Equal(int32(1)))
+			g.Expect(rp.Status.SchedulableGPU).To(Equal(int32(8)))
+			g.Expect(rp.Status.FreeGPU).To(Equal(int32(8)))
 			curNode := &corev1.Node{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "tidal-node-1"}, curNode)).To(Succeed())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "rp-a100-1"}, curNode)).To(Succeed())
 			g.Expect(curNode.Spec.Unschedulable).To(BeTrue())
-			g.Expect(curNode.Annotations).To(HaveKeyWithValue(naming.AnnotationTidalCordoned, "night-5090"))
-		}, timeout, interval).Should(Succeed())
-
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "night-5090"}, rp)).To(Succeed())
-		rp.Spec.Tidal.DesiredState = v1.ResourcePoolDesiredOnline
-		Expect(k8sClient.Update(ctx, rp)).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			curNode := &corev1.Node{}
-			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "tidal-node-1"}, curNode)).To(Succeed())
-			g.Expect(curNode.Spec.Unschedulable).To(BeFalse())
-			g.Expect(curNode.Annotations).NotTo(HaveKey(naming.AnnotationTidalCordoned))
 		}, timeout, interval).Should(Succeed())
 	})
 })

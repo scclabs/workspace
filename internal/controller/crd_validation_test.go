@@ -183,20 +183,36 @@ var _ = Describe("InstanceType CRD validation", func() {
 })
 
 var _ = Describe("ResourcePool CRD validation", func() {
-	It("rejects tidal block outside provisioning=tidal", func() {
-		rp := &unstructured.Unstructured{Object: map[string]any{
+	It("rejects invalid hotSpareNodes and taint effects", func() {
+		negSpare := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
 			"kind":       "ResourcePool",
-			"metadata":   map[string]any{"name": "cel-union-mismatch"},
+			"metadata":   map[string]any{"name": "cel-rp-neg-spare"},
 			"spec": map[string]any{
-				"provisioning": "ondemand",
-				"tidal":        map[string]any{"onlineCron": "0 21 * * *"},
+				"gpuModel":      "h800",
+				"hotSpareNodes": int64(-1),
 			},
 		}}
-		err := k8sClient.Create(ctx, rp)
+		err := k8sClient.Create(ctx, negSpare)
 		Expect(err).To(HaveOccurred())
-		Expect(apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)).To(BeTrue())
-		_ = k8sClient.Delete(ctx, rp)
+		Expect(apierrors.IsInvalid(err)).To(BeTrue())
+
+		badEffect := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "ResourcePool",
+			"metadata":   map[string]any{"name": "cel-rp-bad-taint"},
+			"spec": map[string]any{
+				"gpuModel": "h800",
+				"taints": []any{map[string]any{
+					"key":    "workspace.scclabs.dev/dedicated",
+					"value":  "alpha",
+					"effect": "InvalidEffect",
+				}},
+			},
+		}}
+		err = k8sClient.Create(ctx, badEffect)
+		Expect(err).To(HaveOccurred())
+		Expect(apierrors.IsInvalid(err)).To(BeTrue())
 	})
 })
 
@@ -255,7 +271,8 @@ var _ = Describe("Modular Namespace CRD CEL validation", func() {
 			"metadata":   map[string]any{"name": "cel-net-ded"},
 			"spec":       map[string]any{"gatewayAccessMode": "Dedicated"},
 		}}
-		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, ded))).To(BeTrue())
+		Expect(k8sClient.Create(ctx, ded)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ded) })
 
 		denyWithAllow := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
@@ -267,6 +284,40 @@ var _ = Describe("Modular Namespace CRD CEL validation", func() {
 			},
 		}}
 		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, denyWithAllow))).To(BeTrue())
+	})
+
+	It("validates NamespaceQueue defaultQueue and dual-queue enable rules", func() {
+		badDefault := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "NamespaceQueue",
+			"metadata":   map[string]any{"name": "cel-nq-bad-default"},
+			"spec": map[string]any{
+				"ondemandEnabled": false,
+				"defaultQueue":    "ondemand",
+			},
+		}}
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badDefault))).To(BeTrue())
+
+		bothOff := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "NamespaceQueue",
+			"metadata":   map[string]any{"name": "cel-nq-both-off"},
+			"spec": map[string]any{
+				"ondemandEnabled": false,
+				"spot":            map[string]any{"enabled": false},
+			},
+		}}
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, bothOff))).To(BeTrue())
+
+		badEnum := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "NamespaceQueue",
+			"metadata":   map[string]any{"name": "cel-nq-bad-enum"},
+			"spec": map[string]any{
+				"defaultQueue": "custom",
+			},
+		}}
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badEnum))).To(BeTrue())
 	})
 
 	It("enforces monotonic revokeNonce on NamespaceAccess", func() {

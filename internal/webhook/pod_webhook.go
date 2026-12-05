@@ -47,36 +47,38 @@ import (
 )
 
 const (
-	labelKueueQueueName    = "kueue.x-k8s.io/queue-name"
-	labelWorkloadRole      = "devbox.scclabs.dev/workload-role"
-	workloadRoleHelper     = "helper"
-	kindJob                = "Job"
-	kindCronJob            = "CronJob"
-	kindJobSet             = "JobSet"
-	kindTrainJob           = "TrainJob"
-	kindMPIJob             = "MPIJob"
-	kindPyTorchJob         = "PyTorchJob"
-	kindTFJob              = "TFJob"
-	kindPaddleJob          = "PaddleJob"
-	kindXGBoostJob         = "XGBoostJob"
-	kindJAXJob             = "JAXJob"
-	kindDeployment         = "Deployment"
-	kindReplicaSet         = "ReplicaSet"
-	kindStatefulSet        = "StatefulSet"
-	kindDaemonSet          = "DaemonSet"
-	kindLeaderWorkerSet    = "LeaderWorkerSet"
-	kindRayCluster         = "RayCluster"
-	kindRayJob             = "RayJob"
-	kindDevBox             = "DevBox"
-	kindPod                = "Pod"
-	saJobController        = "system:serviceaccount:kube-system:job-controller"
-	saDeploymentController = "system:serviceaccount:kube-system:deployment-controller"
-	saRSController         = "system:serviceaccount:kube-system:replicaset-controller"
-	saSSController         = "system:serviceaccount:kube-system:statefulset-controller"
-	saDSController         = "system:serviceaccount:kube-system:daemonset-controller"
-	labelKueueManaged      = "kueue.x-k8s.io/managed"
-	labelKueueWorkload     = "kueue.x-k8s.io/workload"
-	valueTrue              = "true"
+	labelKueueQueueName      = "kueue.x-k8s.io/queue-name"
+	labelWorkloadRole        = "devbox.scclabs.dev/workload-role"
+	workloadRoleHelper       = "helper"
+	kindJob                  = "Job"
+	kindCronJob              = "CronJob"
+	kindJobSet               = "JobSet"
+	kindTrainJob             = "TrainJob"
+	kindMPIJob               = "MPIJob"
+	kindPyTorchJob           = "PyTorchJob"
+	kindTFJob                = "TFJob"
+	kindPaddleJob            = "PaddleJob"
+	kindXGBoostJob           = "XGBoostJob"
+	kindJAXJob               = "JAXJob"
+	kindDeployment           = "Deployment"
+	kindReplicaSet           = "ReplicaSet"
+	kindStatefulSet          = "StatefulSet"
+	kindDaemonSet            = "DaemonSet"
+	kindLeaderWorkerSet      = "LeaderWorkerSet"
+	kindRayCluster           = "RayCluster"
+	kindRayJob               = "RayJob"
+	kindDevBox               = "DevBox"
+	kindPod                  = "Pod"
+	saJobController          = "system:serviceaccount:kube-system:job-controller"
+	saDeploymentController   = "system:serviceaccount:kube-system:deployment-controller"
+	saRSController           = "system:serviceaccount:kube-system:replicaset-controller"
+	saSSController           = "system:serviceaccount:kube-system:statefulset-controller"
+	saDSController           = "system:serviceaccount:kube-system:daemonset-controller"
+	labelKueueManaged        = "kueue.x-k8s.io/managed"
+	labelKueueWorkload       = "kueue.x-k8s.io/workload"
+	labelKueueLocalQueueName = "kueue.x-k8s.io/local-queue-name"
+	valueTrue                = "true"
+	queueClassSpot           = "Spot"
 	// runtimeClassNVIDIA is the RuntimeClass that exposes NVIDIA GPUs to a container.
 	runtimeClassNVIDIA = "nvidia"
 	// overlayNRIAnnotationPrefix namespaces Pod annotations consumed by the host overlay-nri plugin.
@@ -147,7 +149,11 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 
-	ws, nsObj, skip, err := lookupWorkspaceForAdmission(ctx, m.Client, req.Namespace)
+	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
+	if cfgErr != nil {
+		return admission.Errored(http.StatusInternalServerError, cfgErr)
+	}
+	nsInfo, skip, err := lookupNamespaceAdmission(ctx, m.Client, req.Namespace, cfg)
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
@@ -192,11 +198,11 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		changed = true
 	}
 
-	if m.KueueEnabled && !hasKueueSuspendedParent(mutated.OwnerReferences) && !trusted && mutated.Labels[labelKueueQueueName] == "" {
-		if mutated.Labels == nil {
-			mutated.Labels = map[string]string{}
-		}
-		mutated.Labels[labelKueueQueueName] = workspaceDefaultQueue(ws)
+	qChanged, qErr := m.applyPodQueueAlignment(mutated, nsInfo.defaultQueue, trusted)
+	if qErr != nil {
+		return admission.Denied(qErr.Error())
+	}
+	if qChanged {
 		changed = true
 	}
 
@@ -210,9 +216,9 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		}
 	}
 
-	itName := resolvePodInstanceTypeName(mutated, ws, trusted, &changed)
+	itName := resolvePodInstanceTypeName(mutated, nsInfo.defaultInstanceType, trusted, &changed)
 	if itName == "" {
-		return m.handlePodWithoutInstanceType(ctx, req, ws, nsObj, mutated, rdmaRequested, trusted, changed)
+		return m.handlePodWithoutInstanceType(ctx, req, nsInfo.ns, cfg, mutated, rdmaRequested, trusted, changed)
 	}
 
 	it, denyMsg := m.fetchAndCheckInstanceType(ctx, itName, rdmaRequested)
@@ -290,11 +296,11 @@ func applyTenantPodBaseline(pod *corev1.Pod, trusted bool) bool {
 	return cniChanged || platformChanged || secChanged
 }
 
-func resolvePodInstanceTypeName(pod *corev1.Pod, ws *v1.Workspace, trusted bool, changed *bool) string {
+func resolvePodInstanceTypeName(pod *corev1.Pod, defaultIT string, trusted bool, changed *bool) string {
 	itName := instanceTypeFromMeta(pod.Labels, pod.Annotations)
-	if itName == "" && ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.DefaultInstanceType != "" &&
+	if itName == "" && defaultIT != "" &&
 		(!trusted || !isPlatformServingControllerPod(pod.OwnerReferences)) {
-		itName = ws.Spec.Compute.DefaultInstanceType
+		itName = defaultIT
 		if pod.Labels == nil {
 			pod.Labels = map[string]string{}
 		}
@@ -334,19 +340,15 @@ func (m *PodMutator) fetchAndCheckInstanceType(
 func (m *PodMutator) handlePodWithoutInstanceType(
 	ctx context.Context,
 	req admission.Request,
-	ws *v1.Workspace,
 	nsObj *corev1.Namespace,
+	cfg *platform.Config,
 	mutated *corev1.Pod,
 	rdmaRequested bool,
 	trusted bool,
 	changed bool,
 ) admission.Response {
 	if trusted && isPlatformServingControllerPod(mutated.OwnerReferences) && !rdmaRequested {
-		if ws != nil && (ws.Spec.Quota.MaxCPU != nil || ws.Spec.Quota.MaxMemory != nil) {
-			cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
-			if cfgErr != nil {
-				return admission.Errored(http.StatusInternalServerError, cfgErr)
-			}
+		if namespaceHasComputeResourceQuota(ctx, m.Client, req.Namespace) && cfg != nil {
 			if defaultOptionalContainerResources(&mutated.Spec, cfg.InstanceTypes.OptionalGuardrails) {
 				changed = true
 			}
@@ -356,11 +358,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 		}
 		return marshalPatch(req, mutated)
 	}
-	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
-	if cfgErr != nil {
-		return admission.Errored(http.StatusInternalServerError, cfgErr)
-	}
-	if !isOptionalInstanceType(ws, nsObj, cfg) {
+	if !isOptionalInstanceType(nsObj, cfg) {
 		return admission.Denied(fmt.Sprintf(
 			"pod must specify %s in labels or annotations",
 			naming.LabelInstanceType,
@@ -379,6 +377,25 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 		return admission.Allowed("optional instanceType pod requires no mutation")
 	}
 	return marshalPatch(req, mutated)
+}
+
+func namespaceHasComputeResourceQuota(ctx context.Context, c client.Reader, ns string) bool {
+	if c == nil || ns == "" {
+		return false
+	}
+	for _, rqName := range []string{naming.NamespaceResourceQuotaName, naming.ResourceQuotaName} {
+		rq := &corev1.ResourceQuota{}
+		if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: rqName}, rq); err != nil {
+			continue
+		}
+		if _, hasCPU := rq.Spec.Hard[corev1.ResourceRequestsCPU]; hasCPU {
+			return true
+		}
+		if _, hasMem := rq.Spec.Hard[corev1.ResourceRequestsMemory]; hasMem {
+			return true
+		}
+	}
+	return false
 }
 
 func marshalPatch(req admission.Request, obj any) admission.Response {
@@ -1053,46 +1070,126 @@ func hasToleration(tols []corev1.Toleration, key string) bool {
 	return false
 }
 
-// lookupWorkspaceForAdmission returns the Workspace and Namespace owning nsName,
-// or skip=true when the namespace is unmanaged or is a companion build namespace (<ns>-build).
-func lookupWorkspaceForAdmission(ctx context.Context, c client.Reader, nsName string) (*v1.Workspace, *corev1.Namespace, bool, error) {
-	nsObj, wsName, err := workspaceForNamespace(ctx, c, nsName)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if wsName == "" {
-		return nil, nil, true, nil
-	}
-	ws := &v1.Workspace{}
-	if err := c.Get(ctx, types.NamespacedName{Name: wsName}, ws); err != nil {
-		return nil, nsObj, false, client.IgnoreNotFound(err)
-	}
-	if (ws.Status.Namespace != "" && nsName != ws.Status.Namespace) ||
-		(ws.Status.Namespace == "" && nsName == naming.BuildNamespace(ws.Name)) {
-		return nil, nil, true, nil
-	}
-	return ws, nsObj, false, nil
+type admissionNamespaceInfo struct {
+	ns                  *corev1.Namespace
+	defaultQueue        string
+	defaultInstanceType string
 }
 
-func workspaceDefaultQueue(ws *v1.Workspace) string {
-	if ws != nil {
-		if ws.Status.LocalQueue != "" {
-			return ws.Status.LocalQueue
-		}
-		if ws.Spec.Compute != nil && ws.Spec.Compute.DefaultQueue != "" {
-			return ws.Spec.Compute.DefaultQueue
-		}
-	}
-	return naming.OndemandQueueName
-}
-
-func workspaceForNamespace(ctx context.Context, c client.Reader, nsName string) (*corev1.Namespace, string, error) {
+// lookupNamespaceAdmission resolves admission defaults purely from the target
+// Namespace labels (projected by Workspace and NamespaceQueue controllers and
+// protected by namespace-label-guard) plus platform defaults, without querying
+// Workspace or NamespaceQueue CRDs.
+func lookupNamespaceAdmission(
+	ctx context.Context,
+	c client.Reader,
+	nsName string,
+	cfg *platform.Config,
+) (*admissionNamespaceInfo, bool, error) {
 	if nsName == "" {
-		return nil, "", nil
+		return nil, true, nil
 	}
 	ns := &corev1.Namespace{}
 	if err := c.Get(ctx, types.NamespacedName{Name: nsName}, ns); err != nil {
-		return nil, "", client.IgnoreNotFound(err)
+		if client.IgnoreNotFound(err) == nil {
+			return nil, true, nil
+		}
+		return nil, false, err
 	}
-	return ns, ns.Labels[naming.LabelWorkspace], nil
+	if ns.Labels[naming.LabelWebhookMutate] != valueTrue && ns.Labels[naming.LabelWorkspace] == "" {
+		return nil, true, nil
+	}
+	if strings.HasSuffix(nsName, naming.BuildNamespaceSuffix) && ns.Labels[naming.LabelInstanceTypePolicy] == "" {
+		return nil, true, nil
+	}
+	defQueue := strings.TrimSpace(ns.Labels[naming.LabelDefaultQueue])
+	if defQueue == "" {
+		if cfg != nil {
+			defQueue = cfg.Compute.EffectiveDefaultQueue()
+		} else {
+			defQueue = naming.OndemandQueueName
+		}
+	}
+	return &admissionNamespaceInfo{
+		ns:                  ns,
+		defaultQueue:        defQueue,
+		defaultInstanceType: strings.TrimSpace(ns.Labels[naming.LabelDefaultInstanceType]),
+	}, false, nil
+}
+
+// alignQueuePriorityAndLabels ensures workloads routed to the spot queue carry
+// workspace.scclabs.dev/queue-class=Spot and a low-priority PriorityClassName
+// (defaulting to kp-spot-opportunistic, rejecting high-priority classes), and
+// defaults empty priorityClassName on tenant ondemand workloads to kp-train.
+func (m *PodMutator) applyPodQueueAlignment(mutated *corev1.Pod, defaultQueue string, trusted bool) (bool, error) {
+	if !m.KueueEnabled {
+		return false, nil
+	}
+	changed := false
+	hasSuspendedParent := hasKueueSuspendedParent(mutated.OwnerReferences)
+	if !hasSuspendedParent && !trusted && mutated.Labels[labelKueueQueueName] == "" {
+		if mutated.Labels == nil {
+			mutated.Labels = map[string]string{}
+		}
+		mutated.Labels[labelKueueQueueName] = defaultQueue
+		changed = true
+	}
+	effectiveQueue := mutated.Labels[labelKueueQueueName]
+	if effectiveQueue == "" {
+		effectiveQueue = mutated.Labels[labelKueueLocalQueueName]
+	}
+	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
+		effectiveQueue = naming.SpotQueueName
+	}
+	qChanged, err := alignQueuePriorityAndLabels(
+		effectiveQueue,
+		&mutated.Labels,
+		&mutated.Spec,
+		true,
+		trusted,
+	)
+	return changed || qChanged, err
+}
+
+func alignQueuePriorityAndLabels(
+	queueName string,
+	lbls *map[string]string,
+	podSpec *corev1.PodSpec,
+	injectDefaults bool,
+	trusted bool,
+) (bool, error) {
+	changed := false
+	switch queueName {
+	case naming.SpotQueueName:
+		if injectDefaults && lbls != nil {
+			if (*lbls)[naming.LabelQueueClass] != queueClassSpot {
+				if *lbls == nil {
+					*lbls = map[string]string{}
+				}
+				(*lbls)[naming.LabelQueueClass] = queueClassSpot
+				changed = true
+			}
+		}
+		if podSpec != nil {
+			if podSpec.PriorityClassName == "" {
+				if injectDefaults {
+					podSpec.PriorityClassName = naming.PrioritySpotOpportunistic
+					changed = true
+				}
+			} else if !trusted &&
+				podSpec.PriorityClassName != naming.PrioritySpotOpportunistic &&
+				podSpec.PriorityClassName != naming.PriorityTidalBatch {
+				return false, fmt.Errorf(
+					"workloads in the %s queue must use %s priorityClassName (got %q)",
+					naming.SpotQueueName, naming.PrioritySpotOpportunistic, podSpec.PriorityClassName,
+				)
+			}
+		}
+	case naming.OndemandQueueName:
+		if injectDefaults && !trusted && podSpec != nil && podSpec.PriorityClassName == "" {
+			podSpec.PriorityClassName = naming.PriorityTrain
+			changed = true
+		}
+	}
+	return changed, nil
 }

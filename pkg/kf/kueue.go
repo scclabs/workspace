@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -43,21 +44,8 @@ type FlavorQuota struct {
 	LendingLimit   *int32
 }
 
-// FlavorFungibilitySpec mirrors Kueue ClusterQueue.spec.flavorFungibility.
-type FlavorFungibilitySpec struct {
-	WhenCanBorrow  string
-	WhenCanPreempt string
-}
-
-// AdmissionCheckRule configures one AdmissionCheck entry in admissionChecksStrategy.
-type AdmissionCheckRule struct {
-	Name      string
-	OnFlavors []string
-}
-
-// ClusterQueueOptions configures Kueue ClusterQueue projection for one Workspace queue.
+// ClusterQueueOptions configures Kueue ClusterQueue projection for one NamespaceQueue lane.
 type ClusterQueueOptions struct {
-	Workspace                  string
 	Namespace                  string
 	QueueName                  string
 	Cohort                     string
@@ -68,8 +56,6 @@ type ClusterQueueOptions struct {
 	ReclaimWithinCohort        string
 	BorrowWithinCohortPolicy   string
 	BorrowMaxPriorityThreshold *int32
-	FlavorFungibility          *FlavorFungibilitySpec
-	AdmissionChecks            []AdmissionCheckRule
 	ExtraResources             []string
 	OwnerReferences            []any
 }
@@ -217,9 +203,11 @@ func ResourceFlavorWithTaints(
 	return u
 }
 
-// RootCohort builds the cluster-wide Kueue Cohort carrying elastic and tidal capacity.
+// RootCohort builds the cluster-wide Kueue Cohort carrying elastic capacity.
 func RootCohort(name string, flavors []FlavorQuota, extraResources ...string) *unstructured.Unstructured {
-	spec := map[string]any{}
+	spec := map[string]any{
+		keyResourceGroups: []any{},
+	}
 	if len(flavors) > 0 {
 		spec[keyResourceGroups] = []any{map[string]any{
 			keyCoveredResources: coveredResourcesList(extraResources),
@@ -239,7 +227,7 @@ func RootCohort(name string, flavors []FlavorQuota, extraResources ...string) *u
 	return u
 }
 
-// ClusterQueue builds a Kueue ClusterQueue from ClusterQueueOptions.
+// ClusterQueue builds a Kueue ClusterQueue targeting Namespace via kubernetes.io/metadata.name.
 func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 	withinCQ := opts.WithinClusterQueue
 	if withinCQ == "" {
@@ -261,8 +249,9 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 	}
 
 	labels := map[string]any{
-		naming.LabelManagedBy: naming.ManagedBy,
-		naming.LabelWorkspace: opts.Workspace,
+		naming.LabelManagedBy:      naming.ManagedBy,
+		naming.LabelOwnerKind:      naming.OwnerKindNamespaceQueue,
+		naming.LabelQueueNamespace: opts.Namespace,
 	}
 	if opts.QueueClass != "" {
 		labels[naming.LabelQueueClass] = opts.QueueClass
@@ -280,7 +269,7 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 
 	spec := map[string]any{
 		keyNamespaceSelector: map[string]any{
-			keyMatchLabels: map[string]any{naming.LabelWorkspace: opts.Workspace},
+			keyMatchLabels: map[string]any{corev1.LabelMetadataName: opts.Namespace},
 		},
 		keyResourceGroups: []any{map[string]any{
 			keyCoveredResources: coveredResourcesList(opts.ExtraResources),
@@ -292,40 +281,6 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 			keyReclaimWithinCohort: reclaim,
 			keyBorrowWithinCohort:  borrowObj,
 		},
-	}
-	if opts.FlavorFungibility != nil {
-		ff := map[string]any{}
-		if opts.FlavorFungibility.WhenCanBorrow != "" {
-			ff["whenCanBorrow"] = opts.FlavorFungibility.WhenCanBorrow
-		}
-		if opts.FlavorFungibility.WhenCanPreempt != "" {
-			ff["whenCanPreempt"] = opts.FlavorFungibility.WhenCanPreempt
-		}
-		if len(ff) > 0 {
-			spec["flavorFungibility"] = ff
-		}
-	}
-	if len(opts.AdmissionChecks) > 0 {
-		rules := make([]any, 0, len(opts.AdmissionChecks))
-		for _, ac := range opts.AdmissionChecks {
-			if ac.Name == "" {
-				continue
-			}
-			rule := map[string]any{naming.KeyName: ac.Name}
-			if len(ac.OnFlavors) > 0 {
-				onFlavors := make([]any, 0, len(ac.OnFlavors))
-				for _, fn := range ac.OnFlavors {
-					onFlavors = append(onFlavors, fn)
-				}
-				rule["onFlavors"] = onFlavors
-			}
-			rules = append(rules, rule)
-		}
-		if len(rules) > 0 {
-			spec["admissionChecksStrategy"] = map[string]any{
-				"admissionChecks": rules,
-			}
-		}
 	}
 	if opts.Cohort != "" {
 		spec["cohortName"] = opts.Cohort
@@ -344,15 +299,16 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 
 // LocalQueue builds a namespace-scoped Kueue LocalQueue pointing at the queue's ClusterQueue.
 func LocalQueue(
-	workspace, namespace, name string,
+	namespace, name string,
 	ownerRefs []any,
 ) *unstructured.Unstructured {
 	metaObj := map[string]any{
 		naming.KeyName:      name,
 		naming.KeyNamespace: namespace,
 		naming.KeyLabels: map[string]any{
-			naming.LabelManagedBy: naming.ManagedBy,
-			naming.LabelWorkspace: workspace,
+			naming.LabelManagedBy:      naming.ManagedBy,
+			naming.LabelOwnerKind:      naming.OwnerKindNamespaceQueue,
+			naming.LabelQueueNamespace: namespace,
 		},
 	}
 	if len(ownerRefs) > 0 {

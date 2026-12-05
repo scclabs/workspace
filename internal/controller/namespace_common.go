@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,6 +33,7 @@ import (
 
 	"github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const (
@@ -38,6 +41,7 @@ const (
 	reasonReservedNamespace  = "ReservedNamespace"
 	reasonNamespaceNotFound  = "NamespaceNotFound"
 	reasonManagedByWorkspace = "ManagedByWorkspace"
+	reasonChildConflict      = "ChildConflict"
 	reasonAccessNotEnabled   = "AccessNotEnabled"
 	reasonApplied            = "Applied"
 	reasonDisabled           = "Disabled"
@@ -69,23 +73,87 @@ func getActiveNamespace(ctx context.Context, r client.Reader, name string) (*cor
 }
 
 func patchNamespaceLabel(ctx context.Context, c client.Client, cur *corev1.Namespace, key, val string) error {
-	if val == "" {
-		if _, exists := cur.Labels[key]; !exists {
-			return nil
-		}
-		orig := cur.DeepCopy()
-		delete(cur.Labels, key)
-		return client.IgnoreNotFound(c.Patch(ctx, cur, client.MergeFrom(orig)))
-	}
-	if cur.Labels[key] == val {
+	return patchNamespaceLabels(ctx, c, cur, map[string]string{key: val})
+}
+
+func patchNamespaceLabels(ctx context.Context, c client.Client, cur *corev1.Namespace, updates map[string]string) error {
+	return patchNamespaceLabelsAndAnnotations(ctx, c, cur, updates, nil)
+}
+
+func patchNamespaceLabelsAndAnnotations(
+	ctx context.Context,
+	c client.Client,
+	cur *corev1.Namespace,
+	labelUpdates map[string]string,
+	annUpdates map[string]string,
+) error {
+	if cur == nil || (len(labelUpdates) == 0 && len(annUpdates) == 0) {
 		return nil
 	}
+	changed := false
 	orig := cur.DeepCopy()
-	if cur.Labels == nil {
-		cur.Labels = map[string]string{}
+	applyMap := func(dst *map[string]string, updates map[string]string) {
+		for key, val := range updates {
+			if val == "" {
+				if *dst != nil {
+					if _, exists := (*dst)[key]; exists {
+						delete(*dst, key)
+						changed = true
+					}
+				}
+				continue
+			}
+			if (*dst)[key] != val {
+				if *dst == nil {
+					*dst = map[string]string{}
+				}
+				(*dst)[key] = val
+				changed = true
+			}
+		}
 	}
-	cur.Labels[key] = val
-	return c.Patch(ctx, cur, client.MergeFrom(orig))
+	applyMap(&cur.Labels, labelUpdates)
+	applyMap(&cur.Annotations, annUpdates)
+	if !changed {
+		return nil
+	}
+	return client.IgnoreNotFound(c.Patch(ctx, cur, client.MergeFrom(orig)))
+}
+
+// isReservedOrSystemNamespace rejects static reserved namespaces as well as any
+// platform infrastructure namespaces configured in cfg (DNS, gateway, sandbox,
+// systemNamespaces, and allowedEgressNamespaces such as ingress-nginx or harbor).
+func isReservedOrSystemNamespace(ns, platformNS, accountsNS, managersNS string, cfg *platform.Config) bool {
+	if naming.IsReservedNamespace(ns, platformNS, accountsNS, managersNS) {
+		return true
+	}
+	if cfg == nil {
+		return false
+	}
+	for _, sysNS := range []string{
+		strings.TrimSpace(cfg.Network.DNSNamespace),
+		strings.TrimSpace(cfg.Network.SandboxNamespace),
+		strings.TrimSpace(cfg.Gateway.Namespace),
+	} {
+		if sysNS != "" && ns == sysNS {
+			return true
+		}
+	}
+	if slices.Contains(cfg.Network.SystemNamespaces, ns) || slices.Contains(cfg.Network.AllowedEgressNamespaces, ns) {
+		return true
+	}
+	return false
+}
+
+// ownedByWorkspace reports whether obj has a controller OwnerReference pointing
+// to the Workspace named wsName, allowing composite Workspace delegation while
+// rejecting unrelated standalone CRs on Workspace-managed namespaces.
+func ownedByWorkspace(obj client.Object, wsName string) bool {
+	if obj == nil || wsName == "" {
+		return false
+	}
+	ref := metav1.GetControllerOf(obj)
+	return ref != nil && ref.Kind == naming.OwnerKindWorkspace && ref.Name == wsName
 }
 
 func byNamespaceName() handler.EventHandler {

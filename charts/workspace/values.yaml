@@ -21,6 +21,7 @@ controllers:
   resourcePool: null
   network: true
   quota: true
+  queue: true
   access: true
   registry: true
   observability: true

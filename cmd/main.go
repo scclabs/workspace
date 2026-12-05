@@ -173,8 +173,8 @@ func main() {
 		setupLog.Error(err, "Invalid --controllers flag")
 		os.Exit(1)
 	}
-	if enableWebhook && !enabledControllers[controller.NameWorkspace] {
-		setupLog.Info("Disabling admission webhooks because workspace controller is not enabled")
+	if enableWebhook && !enabledControllers[controller.NameWorkspace] && !enabledControllers[controller.NameQueue] {
+		setupLog.Info("Disabling admission webhooks because neither workspace nor queue controller is enabled")
 		enableWebhook = false
 	}
 
@@ -358,9 +358,22 @@ func main() {
 		reconcilers[controller.NameQuota] = &controller.NamespaceQuotaReconciler{
 			Client:            mgr.GetClient(),
 			APIReader:         mgr.GetAPIReader(),
+			Config:            cfg,
 			PlatformNamespace: platform.Namespace(),
 			AccountsNamespace: accountsNamespace,
 			ManagersNamespace: managersNamespace,
+		}
+	}
+	if enabledControllers[controller.NameQueue] {
+		reconcilers[controller.NameQueue] = &controller.NamespaceQueueReconciler{
+			Client:              mgr.GetClient(),
+			APIReader:           mgr.GetAPIReader(),
+			Config:              cfg,
+			Kueue:               kueue,
+			ResourcePoolEnabled: enabledControllers[controller.NameResourcePool],
+			PlatformNamespace:   platform.Namespace(),
+			AccountsNamespace:   accountsNamespace,
+			ManagersNamespace:   managersNamespace,
 		}
 	}
 	if enabledControllers[controller.NameAccess] {

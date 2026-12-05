@@ -73,12 +73,15 @@ spec:
     expression: "request.operation == 'CREATE'"
   - name: isCronJob
     expression: "object.kind == 'CronJob'"
-  - name: hasQueue
+  - name: queueName
     expression: >-
       variables.isCronJob
-        ? (has(object.spec.jobTemplate.metadata) && has(object.spec.jobTemplate.metadata.labels) &&
-           object.spec.jobTemplate.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != '')
-        : (has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != '')
+        ? ((has(object.spec.jobTemplate.metadata) && has(object.spec.jobTemplate.metadata.labels))
+           ? object.spec.jobTemplate.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('')
+           : '')
+        : (has(object.metadata.labels) ? object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') : '')
+  - name: hasQueue
+    expression: "variables.queueName != ''"
   - name: hadQueue
     expression: >-
       !variables.isCreate && (
@@ -89,6 +92,17 @@ spec:
   validations:
   - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
     message: "Root workload in a Workspace namespace must specify kueue.x-k8s.io/queue-name label (on spec.jobTemplate.metadata.labels for CronJob)"
+    reason: Invalid
+  - expression: >-
+      variables.queueName != 'spot' ||
+      (object.kind == 'Job'
+        ? (!has(dyn(object).spec.template.spec.priorityClassName) ||
+           dyn(object).spec.template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch'])
+        : (object.kind == 'CronJob'
+           ? (!has(dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName) ||
+              dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch'])
+           : true))
+    message: "Workloads in the spot queue must use kp-spot-opportunistic priorityClassName"
     reason: Invalid
 ---
 apiVersion: admissionregistration.k8s.io/v1

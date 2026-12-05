@@ -5,15 +5,15 @@
 ```text
 cmd/main.go                    Manager 入口：flag、缓存、模块化控制器与可选 Webhook 注册
 cmd/kubectl-ws/                分级 Kubeconfig 管理 CLI（kubectl ws 插件）
-api/v1alpha1/*_types.go        CRD Schema（Workspace、ResourcePool、InstanceType、5 个 Namespace*）
-internal/controller/           控制器实现与 envtest 集成测试
+api/v1alpha1/*_types.go        CRD Schema（Workspace、ResourcePool、InstanceType、6 个 Namespace*）
+internal/controller/           控制器实现（含 Composite Workspace 与 NamespaceQueue）及 envtest 集成测试
 internal/identity/             Tier 1/2 ServiceAccount、RoleBinding 与 UID 轮换吊销逻辑
-internal/webhook/              可选 PodMutator 与 WorkloadMutator
+internal/webhook/              可选 PodMutator 与 WorkloadMutator（基于 Namespace 标签零 CRD 查询）
 pkg/platform/                  平台 ConfigMap 解析与缓存
 pkg/naming/                    Workspace、队列、标签、污点与 Flavor 命名
 pkg/instancetype/              节点硬件识别、切片推导与规格校验
-pkg/resourcepool/              Cron 解析与潮汐状态机
-pkg/capacity/                  N+1 不变量、根 Cohort 与队列瀑布流推导
+pkg/resourcepool/              节点归池选择与污点集合计算
+pkg/capacity/                  N+1 不变量、根 Cohort 与队列配额推导
 pkg/kf/                        Kueue（v1beta2）与 Cilium unstructured 构造
 pkg/harbor/                    Harbor v2 API 客户端
 pkg/metrics/                   Prometheus 指标

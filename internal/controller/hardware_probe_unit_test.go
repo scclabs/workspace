@@ -65,7 +65,6 @@ func TestEnsureAutoElasticPoolCorrectsDriftedHardware(t *testing.T) {
 		},
 		Spec: v1.ResourcePoolSpec{
 			GPUModel:     "5090",
-			Provisioning: v1.ResourcePoolProvisioningOnDemand,
 			NodeSelector: map[string]string{naming.LabelAutoPool: poolName},
 		},
 	}

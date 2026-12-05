@@ -313,7 +313,11 @@ spec:
         {{- if $kueueEnabled }}
         (!has(object.spec.priorityClassName) ||
           (variables.nsKueueManaged
-            ? (object.spec.priorityClassName in ['', 'kp-infer-high', 'kp-devbox', 'kp-train', 'kp-tidal-batch', 'kp-spot-opportunistic'])
+            ? (object.spec.priorityClassName in ['', 'kp-infer-high', 'kp-devbox', 'kp-train', 'kp-tidal-batch', 'kp-spot-opportunistic'] &&
+               (!(has(object.metadata.labels) &&
+                  (object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') == 'spot' ||
+                   object.metadata.labels[?'kueue.x-k8s.io/local-queue-name'].orValue('') == 'spot')) ||
+                object.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']))
             : !object.spec.priorityClassName.startsWith('system-')))
         {{- else }}
         (!has(object.spec.priorityClassName) || !object.spec.priorityClassName.startsWith('system-'))

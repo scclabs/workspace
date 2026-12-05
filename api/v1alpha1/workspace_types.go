@@ -107,49 +107,25 @@ type WorkspaceComputeQuota struct {
 	LendingLimitGPUs *int32 `json:"lendingLimitGPUs,omitempty"`
 }
 
-// WorkspaceSpotQuota bounds opportunistic Spot queue consumption for one Workspace.
+// WorkspaceSpotQuota bounds opportunistic Spot queue consumption for one namespace.
 type WorkspaceSpotQuota struct {
-	// enabled controls whether the workspace receives a managed "spot" queue (defaults to true).
+	// enabled controls whether the namespace receives a managed "spot" queue (defaults to true).
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
-	// allowTidal includes *-tidal ResourceFlavors in the Spot waterfall (defaults to true).
-	// +optional
-	AllowTidal *bool `json:"allowTidal,omitempty"`
-	// allowIaaSSpot includes *-iaas-spot cloud spot ResourceFlavors at the tail of the waterfall.
-	// +optional
-	AllowIaaSSpot *bool `json:"allowIaaSSpot,omitempty"`
 	// borrowLimitByFamily caps simultaneous Spot GPUs per hardware family key (e.g. "h800-rdma": 32).
 	// +optional
 	BorrowLimitByFamily map[string]int32 `json:"borrowLimitByFamily,omitempty"`
 }
 
-// WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
-// inside a Workspace beyond the built-in "ondemand" and "spot" queues.
-type WorkspaceSubQueue struct {
-	// name is the Kueue LocalQueue name inside the workspace namespace (must not be "ondemand" or "spot").
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-	// +kubebuilder:validation:MaxLength=40
-	Name string `json:"name"`
-	// queueClass selects "OnDemand" (default) or "Spot".
-	// +kubebuilder:validation:Enum=OnDemand;Spot
-	// +kubebuilder:default=OnDemand
-	// +optional
-	QueueClass string `json:"queueClass,omitempty"`
-	// borrowLimitByFamily caps borrowed GPUs per hardware family key (e.g. "h800-rdma": 4).
-	// +optional
-	BorrowLimitByFamily map[string]int32 `json:"borrowLimitByFamily,omitempty"`
-}
-
 // WorkspaceComputeSpec groups all Kueue compute-queue configuration of a Workspace:
-// guaranteed per-family quotas, the opportunistic Spot tier, and custom sub-queues.
-// +kubebuilder:validation:XValidation:rule="!has(self.subQueues) || self.subQueues.all(q, q.name != 'ondemand' && q.name != 'spot')",message="spec.compute.subQueues must not use the reserved queue names ondemand or spot"
-// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || self.defaultQueue == 'ondemand' || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled)) || (has(self.subQueues) && self.subQueues.exists(q, q.name == self.defaultQueue))",message="spec.compute.defaultQueue must be ondemand, an enabled spot queue, or one of spec.compute.subQueues"
+// ondemand enablement, guaranteed per-family quotas, and the opportunistic Spot tier.
+// +kubebuilder:validation:XValidation:rule="!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)",message="at least one of ondemand or spot queue must be enabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'ondemand' && (!has(self.ondemandEnabled) || self.ondemandEnabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="spec.compute.defaultQueue must select an enabled ondemand or spot queue"
 type WorkspaceComputeSpec struct {
 	// defaultQueue selects the LocalQueue automatically injected onto workloads
-	// that omit kueue.x-k8s.io/queue-name. Defaults to "ondemand".
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-	// +kubebuilder:validation:MaxLength=40
+	// that omit kueue.x-k8s.io/queue-name ("ondemand" or "spot").
+	// Empty inherits platform compute.defaultQueue (or falls back to the enabled queue).
+	// +kubebuilder:validation:Enum=ondemand;spot
 	// +optional
 	DefaultQueue string `json:"defaultQueue,omitempty"`
 	// defaultInstanceType optionally names a fallback InstanceType injected when a
@@ -164,22 +140,21 @@ type WorkspaceComputeSpec struct {
 	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
 	// +optional
 	InstanceTypePolicy InstanceTypePolicy `json:"instanceTypePolicy,omitempty"`
+	// ondemandEnabled controls whether this workspace receives a managed "ondemand" queue.
+	// When nil, inherits platform compute.ondemandEnabled (defaults to true; false on tidal/spot-only clusters).
+	// +optional
+	OnDemandEnabled *bool `json:"ondemandEnabled,omitempty"`
 	// guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
 	// and lending limits in the shared compute cohort. Entries are keyed by
-	// (gpuModel, rdma); keep them unique.
+	// (gpuModel, rdma); keep them unique. GPU families omitted here default to
+	// borrowingLimit=0 on the ondemand queue (opportunistic usage must use spot).
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=32
 	Guarantees []WorkspaceComputeQuota `json:"guarantees,omitempty"`
-	// spot configures opportunistic Spot queue caps and overflow tiers (ondemand/tidal/iaas-spot).
+	// spot configures opportunistic Spot queue caps per hardware family.
 	// +optional
 	Spot *WorkspaceSpotQuota `json:"spot,omitempty"`
-	// subQueues declares optional extra LocalQueue/ClusterQueue lanes inside the workspace.
-	// +optional
-	// +listType=map
-	// +listMapKey=name
-	// +kubebuilder:validation:MaxItems=32
-	SubQueues []WorkspaceSubQueue `json:"subQueues,omitempty"`
 }
 
 // EgressMode controls outbound traffic from workspace pods.

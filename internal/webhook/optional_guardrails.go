@@ -40,10 +40,7 @@ const (
 	maxSafeQuantityBytes = int64(1) << 50 // 1 PiB
 )
 
-func isOptionalInstanceType(ws *v1.Workspace, ns *corev1.Namespace, cfg *platform.Config) bool {
-	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.InstanceTypePolicy != "" {
-		return ws.Spec.Compute.InstanceTypePolicy == v1.InstanceTypePolicyOptional
-	}
+func isOptionalInstanceType(ns *corev1.Namespace, cfg *platform.Config) bool {
 	if ns != nil && ns.Labels[naming.LabelInstanceTypePolicy] != "" {
 		return ns.Labels[naming.LabelInstanceTypePolicy] == string(v1.InstanceTypePolicyOptional)
 	}

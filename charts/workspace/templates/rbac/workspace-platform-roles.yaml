@@ -57,6 +57,7 @@ rules:
   - instancetypes
   - namespacenetworks
   - namespacequotas
+  - namespacequeues
   - namespaceaccesses
   verbs:
   - get
@@ -73,6 +74,7 @@ rules:
   - resourcepools/status
   - namespacenetworks/status
   - namespacequotas/status
+  - namespacequeues/status
   - namespaceaccesses/status
   verbs:
   - get
@@ -232,5 +234,63 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   policyName: workspace-adopt-scope-policy
+  validationActions: ["Deny"]
+---
+# Restricts Tier 1 platform managers on cluster-scoped Namespace* CRs so they cannot
+# target reserved/build namespaces or directly mutate/delete Workspace-owned composite child CRs.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: workspace-modular-scope-policy
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["workspace.scclabs.dev"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["namespacenetworks", "namespacequotas", "namespacequeues", "namespaceaccesses"]
+  matchConditions:
+  - name: is-platform-manager
+    expression: >-
+      request.userInfo.username != '{{ $managerSA }}' &&
+      (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
+      {{- if .Values.rbac.platformClient.enabled }} ||
+      request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
+      {{- end }})
+  variables:
+  - name: targetNS
+    expression: "request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name"
+  validations:
+  - expression: >-
+      request.operation == 'DELETE' ||
+      !(variables.targetNS == 'default' ||
+        variables.targetNS.startsWith('kube-') ||
+        variables.targetNS.endsWith('-build') ||
+        variables.targetNS in ['{{ .Release.Namespace }}', '{{ $accountsNS }}', '{{ $managersNS }}', 'kueue-system', 'devbox-system', 'cert-manager', 'cilium-secrets'])
+    message: "platform managers may not attach Namespace* resources to reserved or companion build namespaces"
+    reason: Forbidden
+  - expression: >-
+      (request.operation == 'CREATE' || !(has(oldObject.metadata.ownerReferences) && oldObject.metadata.ownerReferences.exists(o, o.kind == 'Workspace'))) &&
+      (request.operation == 'DELETE' || !(has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o, o.kind == 'Workspace')))
+    message: "Workspace-owned Namespace* child resources are managed through their parent Workspace CR"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: workspace-modular-scope-policy-binding
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: workspace-modular-scope-policy
   validationActions: ["Deny"]
 {{- end }}

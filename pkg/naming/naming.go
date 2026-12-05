@@ -25,10 +25,6 @@ const (
 	LabelPool = "workspace.scclabs.dev/pool"
 	// LabelAutoPool marks a physical Node grouped into an auto-managed homogeneous elastic ResourcePool.
 	LabelAutoPool = "workspace.scclabs.dev/auto-pool"
-	// LabelNodeLifecycle classifies physical node availability (e.g. "tidal").
-	LabelNodeLifecycle = "workspace.scclabs.dev/node-lifecycle"
-	// NodeLifecycleTidal marks nodes managed by a day-night tidal ResourcePool.
-	NodeLifecycleTidal = "tidal"
 	// LabelGPUModel is the canonical normalized GPU accelerator family on a Node or ResourceFlavor (or "cpu").
 	LabelGPUModel = "workspace.scclabs.dev/gpu-model"
 	// LabelCPUModel optionally records the normalized CPU model on a Node for heterogeneous CPU clusters.
@@ -40,10 +36,16 @@ const (
 	LabelNetworkRDMA = "workspace.scclabs.dev/rdma"
 	// LabelRDMAMode optionally overrides the synthesized RDMA mode ("Multus" | "IB") per Node.
 	LabelRDMAMode = "workspace.scclabs.dev/rdma-mode"
-	// LabelCapacityProvisioning records the mutually exclusive physical provisioning tier on Nodes and ResourceFlavors.
-	LabelCapacityProvisioning = "workspace.scclabs.dev/provisioning"
 	// LabelQueueClass distinguishes logical workspace queues ("OnDemand" | "Spot").
 	LabelQueueClass = "workspace.scclabs.dev/queue-class"
+	// LabelDefaultQueue records the effective default LocalQueue ("ondemand" | "spot")
+	// on a managed Namespace so admission webhooks can read it without CRD lookups.
+	LabelDefaultQueue = "workspace.scclabs.dev/default-queue"
+	// LabelDefaultInstanceType optionally records the effective fallback InstanceType
+	// on a managed Namespace so admission webhooks can read it without CRD lookups.
+	LabelDefaultInstanceType = "workspace.scclabs.dev/default-instance-type"
+	// LabelQueueNamespace records the target Namespace of a NamespaceQueue-managed ClusterQueue/LocalQueue.
+	LabelQueueNamespace = "workspace.scclabs.dev/queue-namespace"
 	// LabelTopologyZone is the standard Kubernetes availability zone label.
 	LabelTopologyZone = "topology.kubernetes.io/zone"
 	// LabelGPUProduct and LabelGPUMemory come from NVIDIA GPU feature discovery.
@@ -91,23 +93,23 @@ const (
 	// LabelAccessNamespace records the target Namespace of a NamespaceAccess-managed SA/RoleBinding.
 	LabelAccessNamespace = "workspace.scclabs.dev/access-namespace"
 
+	OwnerKindWorkspace              = "Workspace"
 	OwnerKindNamespaceNetwork       = "NamespaceNetwork"
 	OwnerKindNamespaceQuota         = "NamespaceQuota"
+	OwnerKindNamespaceQueue         = "NamespaceQueue"
 	OwnerKindNamespaceAccess        = "NamespaceAccess"
 	OwnerKindNamespaceRegistry      = "NamespaceRegistry"
 	OwnerKindNamespaceObservability = "NamespaceObservability"
 )
 
-// Provisioning tiers and Kueue cohort constants.
+// Kueue cohort and priority threshold constants.
 const (
-	ProvisioningOnDemand     = "ondemand"
-	ProvisioningTidal        = "tidal"
-	ProvisioningIaaSSpot     = "iaas-spot"
-	ProvisioningSharedDevBox = "shared-devbox"
-
 	// DefaultBorrowMaxPriorityThreshold isolates full-price elastic workloads
 	// above -100 from cross-tenant borrowing preemption.
 	DefaultBorrowMaxPriorityThreshold int32 = -100
+
+	// LegacyLabelProvisioning is the deprecated node label removed in v0.22.0.
+	LegacyLabelProvisioning = "workspace.scclabs.dev/provisioning"
 )
 
 // Platform Kubernetes PriorityClass names managed by NodeHardwareProbeReconciler.
@@ -123,23 +125,15 @@ const (
 const (
 	// TaintDedicatedPool isolates workspace-dedicated ResourcePool nodes.
 	TaintDedicatedPool = "workspace.scclabs.dev/dedicated"
-	// TaintTidalPool isolates tidal ResourcePool nodes from non-tidal workloads.
-	TaintTidalPool = "workspace.scclabs.dev/tidal"
-	// TaintTidalDraining marks tidal nodes entering PreDrain/Draining to block new scheduling.
-	TaintTidalDraining = "workspace.scclabs.dev/tidal-draining"
-	// TaintIaaSSpotPool isolates cloud provider spot VM nodes.
-	TaintIaaSSpotPool = "workspace.scclabs.dev/iaas-spot"
-	// TaintSharedDevBox isolates shared interactive sandbox nodes.
-	TaintSharedDevBox = "workspace.scclabs.dev/shared-devbox"
-	// TaintNodeWarming holds newly returned tidal nodes until readiness and hardware probes pass.
+	// TaintNodeWarming holds newly joined/returned nodes until readiness and hardware probes pass.
 	TaintNodeWarming = "workspace.scclabs.dev/node-warming"
+	// TaintTidalDraining is kept in tenant admission deny-lists for backward compatibility.
+	TaintTidalDraining = "workspace.scclabs.dev/tidal-draining"
 
 	// AnnotationAutoManaged marks auto-synthesized ResourcePools and InstanceTypes.
 	AnnotationAutoManaged = "workspace.scclabs.dev/auto-managed"
 	// AnnotationManagedPoolTaints tracks taints applied per ResourcePool on a Node.
 	AnnotationManagedPoolTaints = "workspace.scclabs.dev/managed-pool-taints"
-	// AnnotationTidalCordoned records which Tidal ResourcePool cordoned a Node.
-	AnnotationTidalCordoned = "workspace.scclabs.dev/tidal-cordoned"
 	// AnnotationTrashRetention propagates Workspace.Spec.TrashRetention to namespaces and PVCs.
 	AnnotationTrashRetention = "workspace.scclabs.dev/trash-retention"
 	// AnnotationQueue records the logical Workspace queue name on a ClusterQueue.
@@ -168,6 +162,12 @@ const (
 	AnnotationLastExpiresAt        = "workspace.scclabs.dev/last-expires-at"
 	// AnnotationAdopted marks an existing Namespace explicitly adopted by a Workspace.
 	AnnotationAdopted = "workspace.scclabs.dev/adopted"
+	// AnnotationPreExistingChild marks a standalone Namespace* CR that existed prior to Workspace adoption
+	// so Workspace teardown detaches ownership instead of deleting the user's pre-existing CR.
+	AnnotationPreExistingChild = "workspace.scclabs.dev/pre-existing"
+	// AnnotationQueueManagedITPolicy marks a Namespace whose instance-type-policy label
+	// was defaulted by standalone NamespaceQueue.
+	AnnotationQueueManagedITPolicy = "workspace.scclabs.dev/queue-managed-it-policy"
 
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
@@ -177,6 +177,8 @@ const (
 	FinalizerNamespaceNetwork = "workspace.scclabs.dev/namespacenetwork"
 	// FinalizerNamespaceQuota protects NamespaceQuota teardown until the managed ResourceQuota is deleted.
 	FinalizerNamespaceQuota = "workspace.scclabs.dev/namespacequota"
+	// FinalizerNamespaceQueue protects NamespaceQueue teardown until managed queues and labels are deleted.
+	FinalizerNamespaceQueue = "workspace.scclabs.dev/namespacequeue"
 	// FinalizerNamespaceAccess protects NamespaceAccess teardown until managed accounts and bindings are deleted.
 	FinalizerNamespaceAccess = "workspace.scclabs.dev/namespaceaccess"
 	// FinalizerNamespaceRegistry protects NamespaceRegistry teardown until robots and Secrets are cleaned up.
@@ -294,15 +296,14 @@ func HardwareFamilyKey(gpuSlug string, rdma bool) string {
 	return slug
 }
 
-// FlavorName returns the canonical ResourceFlavor name for (gpuSlug, rdma, provisioning).
-func FlavorName(gpuSlug string, rdma bool, provisioning string) string {
-	fam := HardwareFamilyKey(gpuSlug, rdma)
-	prov := SanitizeName(provisioning)
-	if prov == "" {
-		prov = ProvisioningOnDemand
-	}
-	return fam + "-" + prov
+// FlavorName returns the canonical ResourceFlavor name for (gpuSlug, rdma),
+// matching HardwareFamilyKey 1:1 (e.g. "h800-rdma", "5090", "cpu").
+func FlavorName(gpuSlug string, rdma bool) string {
+	return HardwareFamilyKey(gpuSlug, rdma)
 }
+
+// LegacyFlavorSuffixes lists the pre-0.22.0 provisioning suffixes pruned during upgrade.
+var LegacyFlavorSuffixes = []string{"-ondemand", "-tidal", "-iaas-spot"}
 
 const maxDNSLabelLen = 63
 
@@ -395,16 +396,26 @@ func AccessRoleClusterRole(role string) (string, bool) {
 	}
 }
 
-// IsReservedNamespace reports whether ns is a system, platform, or identity namespace
-// that a Workspace must never claim or label.
+// IsReservedNamespace reports whether ns is a system, platform, companion-build,
+// or identity namespace that a Workspace or Namespace* CR must never claim or label.
 func IsReservedNamespace(ns, platformNS, accountsNS, managersNS string) bool {
 	if ns == "" {
 		return true
 	}
-	if ns == "default" || strings.HasPrefix(ns, "kube-") {
+	if ns == "default" || strings.HasPrefix(ns, "kube-") || strings.HasSuffix(ns, BuildNamespaceSuffix) {
 		return true
 	}
-	for _, reserved := range []string{platformNS, accountsNS, managersNS, AccountsNamespace, ManagersNamespace} {
+	for _, reserved := range []string{
+		platformNS,
+		accountsNS,
+		managersNS,
+		AccountsNamespace,
+		ManagersNamespace,
+		"kueue-system",
+		"devbox-system",
+		"cert-manager",
+		"cilium-secrets",
+	} {
 		if reserved != "" && ns == reserved {
 			return true
 		}

@@ -64,18 +64,6 @@ rules:
   verbs:
   - get
 - apiGroups:
-  - cilium.io
-  resources:
-  - ciliumnetworkpolicies
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - jobset.x-k8s.io
   resources:
   - jobsets
@@ -113,18 +101,6 @@ rules:
   - leaderworkersets
   verbs:
   - get
-- apiGroups:
-  - networking.k8s.io
-  resources:
-  - networkpolicies
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - obs.scclabs.dev
   resources:
@@ -183,7 +159,6 @@ rules:
   - storage.k8s.io
   resources:
   - storageclasses
-  - volumeattachments
   verbs:
   - get
   - list
@@ -201,6 +176,7 @@ rules:
   - namespaceaccesses
   - namespacenetworks
   - namespaceobservabilities
+  - namespacequeues
   - namespacequotas
   - namespaceregistries
   - resourcepools
@@ -218,6 +194,7 @@ rules:
   resources:
   - namespaceaccesses/finalizers
   - namespacenetworks/finalizers
+  - namespacequeues/finalizers
   - namespacequotas/finalizers
   - namespaceregistries/finalizers
   - resourcepools/finalizers
@@ -230,6 +207,7 @@ rules:
   - namespaceaccesses/status
   - namespacenetworks/status
   - namespaceobservabilities/status
+  - namespacequeues/status
   - namespacequotas/status
   - namespaceregistries/status
   - resourcepools/status

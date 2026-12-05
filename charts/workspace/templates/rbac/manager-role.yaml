@@ -2,6 +2,7 @@
 {{- $rp := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
 {{- $net := eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true" }}
 {{- $quota := eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true" }}
+{{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" }}
 {{- $acc := eq (include "workspace.controllerEnabled" (dict "name" "access" "context" .)) "true" }}
 {{- $reg := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
 {{- $obs := eq (include "workspace.controllerEnabled" (dict "name" "observability" "context" .)) "true" }}
@@ -27,7 +28,7 @@ rules:
   - get
   - list
   - watch
-  {{- if or $ws $net }}
+  {{- if or $ws $net $queue }}
   - patch
   {{- end }}
   {{- if $ws }}
@@ -42,7 +43,7 @@ rules:
   verbs:
   - create
   - patch
-{{- if or $ws $rp $net $obs }}
+{{- if or $ws $rp $net $quota $queue $obs }}
 - apiGroups:
   - ""
   resources:
@@ -52,12 +53,12 @@ rules:
   - list
   - watch
 {{- end }}
-{{- if or $ws $rp }}
+{{- if or $ws $rp $queue }}
 - apiGroups:
   - ""
   resources:
   - pods
-  {{- if $ws }}
+  {{- if or $ws $queue }}
   # Pod/workload webhooks resolve PVC-backed volumes for platform secret guards.
   - persistentvolumeclaims
   {{- end }}
@@ -98,7 +99,7 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if or $rp (and $ws $kueue) }}
+{{- if or $rp (and $queue $kueue) }}
 - apiGroups:
   - ""
   resources:
@@ -127,7 +128,7 @@ rules:
   - update
   {{- end }}
 {{- end }}
-{{- if $ws }}
+{{- if or $ws $queue }}
 - apiGroups:
   - apps
   resources:
@@ -205,11 +206,11 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if and $kueue (or $ws $rp) }}
+{{- if and $kueue (or $queue $rp) }}
 - apiGroups:
   - kueue.x-k8s.io
   resources:
-  {{- if $ws }}
+  {{- if $queue }}
   - clusterqueues
   - localqueues
   {{- end }}
@@ -260,16 +261,11 @@ rules:
   verbs:
   - create
 {{- end }}
-{{- if or $ws $quota $rp }}
+{{- if or $ws $quota }}
 - apiGroups:
   - storage.k8s.io
   resources:
-  {{- if or $ws $quota }}
   - storageclasses
-  {{- end }}
-  {{- if $rp }}
-  - volumeattachments
-  {{- end }}
   verbs:
   - get
   - list
@@ -298,6 +294,11 @@ rules:
 {{- $crdFin = append $crdFin "namespacequotas/finalizers" }}
 {{- $crdStatus = append $crdStatus "namespacequotas/status" }}
 {{- end }}
+{{- if $queue }}
+{{- $crdRW = append $crdRW "namespacequeues" }}
+{{- $crdFin = append $crdFin "namespacequeues/finalizers" }}
+{{- $crdStatus = append $crdStatus "namespacequeues/status" }}
+{{- end }}
 {{- if $acc }}
 {{- $crdRW = append $crdRW "namespaceaccesses" }}
 {{- $crdFin = append $crdFin "namespaceaccesses/finalizers" }}
@@ -312,20 +313,19 @@ rules:
 {{- $crdRW = append $crdRW "namespaceobservabilities" }}
 {{- $crdStatus = append $crdStatus "namespaceobservabilities/status" }}
 {{- end }}
-{{- if and $rp $kueue (not $ws) }}
-# Cohort projection (resourcepool + Kueue) watches Workspaces read-only.
+{{- if and $rp (not $queue) }}
+# ResourcePool / Cohort projection watches NamespaceQueues read-only.
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - workspaces
+  - namespacequeues
   verbs:
   - get
   - list
   - watch
 {{- end }}
-{{- if $ws }}
-# Workspace reconciler reads InstanceTypes (webhook) and ResourcePools (pool validation).
-{{- if not $rp }}
+{{- if and (or $ws $queue) (not $rp) }}
+# Webhook / queue reconciler reads InstanceTypes and ResourcePools.
 - apiGroups:
   - workspace.scclabs.dev
   resources:
@@ -335,7 +335,6 @@ rules:
   - get
   - list
   - watch
-{{- end }}
 {{- end }}
 {{- if $crdRW }}
 - apiGroups:
