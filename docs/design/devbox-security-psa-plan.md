@@ -1,6 +1,6 @@
 # 最新 DevBox 架构下 Workspace 安全权限与 PSA 落地方案
 
-> **状态**：本仓已实施（M1–M4 已完成并通过单测、Chart 渲染、Lint 与 envtest 实测；跨仓 `scclabs/devbox` 两项待协同）
+> **状态**：本仓已实施（M1–M4 已完成并通过单测、Chart 渲染、Lint 与 envtest 实测；跨仓 `scclabs/devbox` 两项待协同）。bz1-dev1（2026-12-05）验证：AC-2～AC-6 通过；AC-1 中 DevBox 启动与 `/dev/shm` 回填在 baseline 下通过，**DevBoxCommit 因 devbox 仍添加 `DAC_READ_SEARCH` 被 baseline 拒绝**，devbox 修复前集群通过 `platform.config.podSecurity.enforce: privileged` 暂缓切换。
 > **背景**：`scclabs/devbox` #82 将持久化根盘 OverlayFS 组装下沉到宿主机 `scclabs/overlay-nri`，DevBox 主容器不再需要 `CAP_SYS_ADMIN`/`CAP_MKNOD`/`Unconfined` Seccomp，全部运行于 `RuntimeDefault`。
 > **前提**：租户命名空间 PSA **统一以 `baseline` 为基线**（`enforce/audit/warn` 均为 `baseline`），不再保留 `privileged` 回退路径。
 > **目标**：在 baseline 前提下，封堵 `overlay.nri.scclabs.dev/*` 宿主机钩子注解与 `devbox-system` 授信豁免带来的越权路径，并收敛租户 RBAC 与平台凭据暴露面。
