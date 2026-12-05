@@ -13,7 +13,7 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - configmaps
+  - persistentvolumeclaims
   - pods
   verbs:
   - get
@@ -22,6 +22,7 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - configmaps
   - namespaces
   - resourcequotas
   - secrets

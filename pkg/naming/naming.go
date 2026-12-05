@@ -69,6 +69,9 @@ const (
 	AccessRoleAdmin = "admin"
 	// AccessRoleView maps to ClusterRole/workspace-view.
 	AccessRoleView = "view"
+	// LabelPlatformSecret marks a Secret as platform-owned ("true") so admission
+	// webhooks forbid tenant Pods from mounting or reading it directly.
+	LabelPlatformSecret = "workspace.scclabs.dev/platform-secret"
 )
 
 // Provisioning tiers and Kueue cohort constants.
@@ -154,6 +157,7 @@ const (
 	NetworkPolicyName               = "workspace-isolation"
 	CiliumNetworkPolicyName         = "workspace-cilium-isolation"
 	ResourceQuotaName               = "workspace-quota"
+	JuiceFSMaskConfigMapName        = "workspace-jfs-mask"
 	BuildNamespaceSuffix            = "-build"
 	RegistryPullSecretName          = "workspace-registry-pull"
 	RegistryPushSecretName          = "workspace-registry"

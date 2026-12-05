@@ -112,8 +112,17 @@ func TestCiliumNetworkPolicyModes(t *testing.T) {
 		if !strings.Contains(s, "toEntities:[host]") || !strings.Contains(s, "port:53") {
 			t.Fatalf("%s missing host NodeLocalDNS rule: %s", mode, s)
 		}
-		if !strings.Contains(s, "toEntities:[all]") {
-			t.Fatalf("%s missing toEntities:[all]: %s", mode, s)
+		if strings.Contains(s, "toEntities:[all]") {
+			t.Fatalf("%s must not allow toEntities:[all]: %s", mode, s)
+		}
+		if !strings.Contains(s, "toEntities:[world]") {
+			t.Fatalf("%s missing toEntities:[world]: %s", mode, s)
+		}
+		if !strings.Contains(s, "toEntities:[kube-apiserver]") || !strings.Contains(s, "port:6443") {
+			t.Fatalf("%s missing port-scoped kube-apiserver egress rule: %s", mode, s)
+		}
+		if !strings.Contains(s, "toEntities:[host remote-node cluster]") || !strings.Contains(s, "port:443") {
+			t.Fatalf("%s missing ingress VIP port rule: %s", mode, s)
 		}
 		if strings.Contains(s, "matchPattern:*") {
 			t.Fatalf("%s should not install DNS L7 proxy interception: %s", mode, s)
@@ -171,7 +180,7 @@ func TestKueueV1Beta2Only(t *testing.T) {
 
 func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 	emptyWS := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "empty"}}
-	if rq := resourceQuota(emptyWS, "empty", nil); rq != nil {
+	if rq := resourceQuota(emptyWS, nil, "empty", nil); rq != nil {
 		t.Fatalf("expected nil ResourceQuota when no caps or suspend configured, got %+v", rq)
 	}
 
@@ -191,7 +200,7 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 			},
 		},
 	}
-	rq := resourceQuota(ws, "team-b", nil)
+	rq := resourceQuota(ws, nil, "team-b", nil)
 	if rq == nil {
 		t.Fatal("expected ResourceQuota when suspend and storage limits are set")
 	}
@@ -212,7 +221,7 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 	}
 
 	ws.Spec.Suspend = false
-	rqLive := resourceQuota(ws, "team-b", nil)
+	rqLive := resourceQuota(ws, nil, "team-b", nil)
 	if pods := rqLive.Spec.Hard[corev1.ResourcePods]; pods.Value() != 25 {
 		t.Fatalf("active pods quota = %d, want 25", pods.Value())
 	}
@@ -221,7 +230,7 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 	maxMem := resource.MustParse("256Gi")
 	ws.Spec.Quota.MaxCPU = &maxCPU
 	ws.Spec.Quota.MaxMemory = &maxMem
-	rqCompute := resourceQuota(ws, "team-b", nil)
+	rqCompute := resourceQuota(ws, nil, "team-b", nil)
 	if cpu := rqCompute.Spec.Hard[corev1.ResourceRequestsCPU]; cpu.Cmp(maxCPU) != 0 {
 		t.Fatalf("cpu requests quota = %s, want 64", cpu.String())
 	}
@@ -255,13 +264,13 @@ func TestResourceQuotaNonComputeOnlyAndOnDemand(t *testing.T) {
 	// Native maxGPUs quota: 0 forbids GPU, positive caps requests.nvidia.com/gpu.
 	zeroGPU := int32(0)
 	ws.Spec.Quota.MaxGPUs = &zeroGPU
-	rqZeroGPU := resourceQuota(ws, "team-b", nil)
+	rqZeroGPU := resourceQuota(ws, nil, "team-b", nil)
 	if q, ok := rqZeroGPU.Spec.Hard["requests.nvidia.com/gpu"]; !ok || q.Value() != 0 {
 		t.Fatalf("maxGPUs=0 quota = %v (present=%v), want 0", q, ok)
 	}
 	eightGPU := int32(8)
 	ws.Spec.Quota.MaxGPUs = &eightGPU
-	rqEightGPU := resourceQuota(ws, "team-b", nil)
+	rqEightGPU := resourceQuota(ws, nil, "team-b", nil)
 	if q, ok := rqEightGPU.Spec.Hard["requests.nvidia.com/gpu"]; !ok || q.Value() != 8 {
 		t.Fatalf("maxGPUs=8 quota = %v (present=%v), want 8", q, ok)
 	}
@@ -279,7 +288,7 @@ func TestResourceQuotaStoragePoolsAllowlist(t *testing.T) {
 			}},
 		},
 	}
-	rq := resourceQuota(ws, "team-c", []string{"shared-fs", "local-nvme", "block-nvme"})
+	rq := resourceQuota(ws, nil, "team-c", []string{"shared-fs", "local-nvme", "block-nvme"})
 	if rq == nil {
 		t.Fatal("expected ResourceQuota for storagePools allowlist")
 	}
@@ -379,8 +388,8 @@ network:
 	if !strings.Contains(fmt.Sprint(np.Spec.Egress), "169.254.169.254/32") {
 		t.Fatalf("expected default IMDS deny CIDR 169.254.169.254/32 in AllowAll NetworkPolicy egress: %+v", np.Spec.Egress)
 	}
-	if !strings.Contains(fmt.Sprint(np.Spec.Egress), "DoesNotExist") {
-		t.Fatalf("expected non-workspace NamespaceSelector in AllowAll isolated NetworkPolicy egress: %+v", np.Spec.Egress)
+	if strings.Contains(fmt.Sprint(np.Spec.Egress), "DoesNotExist") {
+		t.Fatalf("isolated AllowAll NetworkPolicy must not open all non-workspace namespaces (e.g. kube-system): %+v", np.Spec.Egress)
 	}
 
 	cnp := ciliumNetworkPolicy(ws, cfg, "oss-team")
@@ -461,5 +470,160 @@ func TestBasicProfileReconcileQueuesSkipsNodeAndPoolList(t *testing.T) {
 	}
 	if _, err := r.reconcileQueues(context.Background(), wsWithPool, cfg, "basic-ws-pool"); err == nil {
 		t.Fatal("expected error when spec.resourcePools is set while ResourcePoolEnabled=false")
+	}
+}
+
+func TestCiliumAndNetworkPolicyIntranetAndNodePortHardening(t *testing.T) {
+	cfg, err := platform.Parse([]byte(`
+ingress:
+  domain: dev1.bz1.paratera.com
+  port: 7443
+network:
+  dnsNamespace: kube-system
+  systemNamespaces: [ingress-nginx, kubeport-system]
+  allowedEgressNamespaces: [harbor, kubeport-system]
+  intranetCIDRs:
+    - cidr: 10.243.144.0/22
+      except:
+        - 10.243.144.51/32
+        - 10.243.145.105/32
+    - cidr: 10.0.0.0/8
+      except: [10.243.144.0/22]
+    - cidr: 172.16.0.0/12
+      except: [172.24.0.0/13, 172.23.0.0/16]
+    - cidr: 192.168.0.0/16
+    - cidr: 100.64.0.0/10
+    - cidr: 169.254.169.254/32
+  nodeCIDRs: [10.243.144.0/22]
+  nodeIPs: [10.243.144.51, 10.243.145.105]
+  deniedNodePorts: ["22", "8080", "2379", "9100", "10250", "30000-32767"]
+  podCIDRs: [172.24.0.0/13]
+  serviceCIDRs: [172.23.0.0/16]
+defaultQuota:
+  persistentVolumeClaims: 50
+  services: 30
+  secrets: 100
+  configMaps: 100
+  nodePorts: 0
+  loadBalancers: 0
+`))
+	if err != nil {
+		t.Fatalf("Parse config failed: %v", err)
+	}
+
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "modelbest"},
+		Spec: v1.WorkspaceSpec{
+			Network: v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeAllowAll},
+		},
+	}
+
+	cnp := ciliumNetworkPolicy(ws, cfg, "modelbest")
+	egress, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egress")
+	egressStr := fmt.Sprint(egress)
+	if strings.Contains(egressStr, "toEntities:[all]") {
+		t.Fatalf("AllowAll CNP must not contain toEntities:[all]: %s", egressStr)
+	}
+	if !strings.Contains(egressStr, "toEntities:[world]") {
+		t.Fatalf("AllowAll CNP missing toEntities:[world]: %s", egressStr)
+	}
+	if !strings.Contains(egressStr, "toEntities:[kube-apiserver]") || !strings.Contains(egressStr, "port:6443") {
+		t.Fatalf("AllowAll CNP missing port-scoped kube-apiserver egress: %s", egressStr)
+	}
+	if !strings.Contains(egressStr, "port:7443") {
+		t.Fatalf("AllowAll CNP missing ingress port 7443 allow rule: %s", egressStr)
+	}
+
+	// Verify there is a ports-only DNS rule (port 53 with NO to* selectors).
+	foundPortsOnlyDNS := false
+	for _, raw := range egress {
+		rule, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		hasToSelector := false
+		for k := range rule {
+			if strings.HasPrefix(k, "to") && k != keyToPorts {
+				hasToSelector = true
+				break
+			}
+		}
+		if !hasToSelector && strings.Contains(fmt.Sprint(rule[keyToPorts]), "port:53") {
+			foundPortsOnlyDNS = true
+			break
+		}
+	}
+	if !foundPortsOnlyDNS {
+		t.Fatalf("AllowAll CNP must contain a ports-only DNS (53) rule without to* selectors: %v", egress)
+	}
+
+	// Verify egressDeny contains toCIDRSet with except, entity-level node port deny,
+	// numeric endPort for ranges, and NEVER denies port 6443.
+	deny, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egressDeny")
+	denyStr := fmt.Sprint(deny)
+	if !strings.Contains(denyStr, "toCIDRSet") || !strings.Contains(denyStr, "except:[10.243.144.51/32 10.243.145.105/32]") {
+		t.Fatalf("CNP egressDeny missing toCIDRSet with node IP exceptions: %s", denyStr)
+	}
+	if !strings.Contains(denyStr, "toEntities:[host remote-node kube-apiserver]") {
+		t.Fatalf("CNP egressDeny missing entity-scoped node management port deny: %s", denyStr)
+	}
+	if !strings.Contains(denyStr, "port:9100") || !strings.Contains(denyStr, "port:30000") || !strings.Contains(denyStr, "endPort:32767") {
+		t.Fatalf("CNP egressDeny missing expected node ports / endPort range: %s", denyStr)
+	}
+	if strings.Contains(denyStr, "port:6443") {
+		t.Fatalf("CNP egressDeny must never deny API port 6443: %s", denyStr)
+	}
+
+	// Verify native NetworkPolicy Except includes all intranetCIDRs + pod/service CIDRs,
+	// has a ports-only DNS rule, and has a dedicated port-scoped NodeIPs allow rule.
+	np := networkPolicy(ws, cfg, "modelbest")
+	var foundWorldBlock, foundNodePeer, foundNPPortsOnlyDNS bool
+	for _, rule := range np.Spec.Egress {
+		if len(rule.To) == 0 && len(rule.Ports) == 2 && rule.Ports[0].Port.IntVal == 53 {
+			foundNPPortsOnlyDNS = true
+		}
+		for _, peer := range rule.To {
+			if peer.IPBlock == nil {
+				continue
+			}
+			if peer.IPBlock.CIDR == "0.0.0.0/0" {
+				foundWorldBlock = true
+				for _, want := range []string{
+					"10.243.144.0/22", "10.0.0.0/8", "172.16.0.0/12",
+					"192.168.0.0/16", "100.64.0.0/10", "169.254.169.254/32",
+					"172.24.0.0/13", "172.23.0.0/16",
+				} {
+					if !strings.Contains(fmt.Sprint(peer.IPBlock.Except), want) {
+						t.Fatalf("native NetworkPolicy 0.0.0.0/0 Except missing %s: %v", want, peer.IPBlock.Except)
+					}
+				}
+			}
+			if peer.IPBlock.CIDR == "10.243.144.51/32" && len(rule.Ports) > 0 {
+				foundNodePeer = true
+			}
+		}
+	}
+	if !foundWorldBlock || !foundNodePeer || !foundNPPortsOnlyDNS {
+		t.Fatalf("native NetworkPolicy missing expected rules: world=%v nodePeer=%v portsOnlyDNS=%v egress=%+v",
+			foundWorldBlock, foundNodePeer, foundNPPortsOnlyDNS, np.Spec.Egress)
+	}
+
+	// Verify DefaultQuota is merged into Workspace ResourceQuota.
+	rq := resourceQuota(ws, cfg, "modelbest", nil)
+	if rq == nil {
+		t.Fatal("expected ResourceQuota when platform DefaultQuota is configured")
+	}
+	for k, want := range map[corev1.ResourceName]int64{
+		corev1.ResourceName("count/persistentvolumeclaims"): 50,
+		corev1.ResourceName("count/services"):               30,
+		corev1.ResourceName("count/secrets"):                100,
+		corev1.ResourceName("count/configmaps"):             100,
+		corev1.ResourceServicesNodePorts:                    0,
+		corev1.ResourceServicesLoadBalancers:                0,
+	} {
+		q, ok := rq.Spec.Hard[k]
+		if !ok || q.Value() != want {
+			t.Fatalf("default quota %s = %v (present=%v), want %d", k, q, ok, want)
+		}
 	}
 }

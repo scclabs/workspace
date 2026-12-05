@@ -202,3 +202,60 @@ network:
 		t.Fatal("expected invalid defaultPolicy to fail Parse")
 	}
 }
+
+func TestNetworkHardeningAndDefaultQuotaParsing(t *testing.T) {
+	cfg, err := Parse([]byte(`
+network:
+  intranetCIDRs:
+    - cidr: 10.243.144.0/22
+      except:
+        - 10.243.144.51/32
+    - cidr: 100.64.0.0/10
+  nodeCIDRs:
+    - 10.243.144.0/22
+  nodeIPs:
+    - 10.243.144.51
+  deniedNodePorts:
+    - "22"
+    - "9100"
+    - "30000-32767"
+  podCIDRs:
+    - 172.24.0.0/13
+  serviceCIDRs:
+    - 172.23.0.0/16
+defaultQuota:
+  persistentVolumeClaims: 50
+  services: 30
+  secrets: 100
+  configMaps: 100
+  nodePorts: 0
+  loadBalancers: 0
+`))
+	if err != nil {
+		t.Fatalf("Parse valid network hardening & defaultQuota failed: %v", err)
+	}
+	if len(cfg.Network.IntranetCIDRs) != 2 || len(cfg.Network.IntranetCIDRs[0].Except) != 1 {
+		t.Fatalf("unexpected intranetCIDRs: %+v", cfg.Network.IntranetCIDRs)
+	}
+	if len(cfg.Network.NodeCIDRs) != 1 || len(cfg.Network.NodeIPs) != 1 || len(cfg.Network.DeniedNodePorts) != 3 {
+		t.Fatalf("unexpected node network config: %+v", cfg.Network)
+	}
+	if cfg.DefaultQuota.PersistentVolumeClaims == nil || *cfg.DefaultQuota.PersistentVolumeClaims != 50 ||
+		cfg.DefaultQuota.NodePorts == nil || *cfg.DefaultQuota.NodePorts != 0 {
+		t.Fatalf("unexpected defaultQuota: %+v", cfg.DefaultQuota)
+	}
+
+	for _, bad := range []string{
+		"network:\n  intranetCIDRs:\n    - cidr: not-a-cidr\n",
+		"network:\n  intranetCIDRs:\n    - cidr: 10.0.0.0/8\n      except: [bad]\n",
+		"network:\n  nodeCIDRs: [not-a-cidr]\n",
+		"network:\n  nodeIPs: [10.0.0.1/32]\n",
+		"network:\n  deniedNodePorts: [\"32767-30000\"]\n",
+		"network:\n  deniedNodePorts: [\"0\"]\n",
+		"defaultQuota:\n  secrets: -1\n",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Fatalf("expected invalid config to fail Parse:\n%s", bad)
+		}
+	}
+}

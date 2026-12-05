@@ -174,6 +174,9 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		if err := validateForbiddenEnvFrom(ctx, m.Client, req.Namespace, &pod.Spec); err != nil {
 			return admission.Denied(err.Error())
 		}
+		if err := validateForbiddenPlatformSecrets(ctx, m.Client, req.Namespace, &pod.Spec); err != nil {
+			return admission.Denied(err.Error())
+		}
 		if err := m.verifyPodControllerOwner(ctx, req.Namespace, req.UserInfo.Username, pod.OwnerReferences); err != nil {
 			return admission.Denied(err.Error())
 		}
@@ -181,6 +184,13 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 
 	mutated := pod.DeepCopy()
 	changed := applyTenantPodBaseline(mutated, trusted)
+	jfsChanged, err := maskJuiceFSConfigMounts(ctx, m.Client, req.Namespace, mutated)
+	if err != nil {
+		return admission.Denied(err.Error())
+	}
+	if jfsChanged {
+		changed = true
+	}
 
 	if m.KueueEnabled && !hasKueueSuspendedParent(mutated.OwnerReferences) && !trusted && mutated.Labels[labelKueueQueueName] == "" {
 		if mutated.Labels == nil {
