@@ -47,7 +47,6 @@ import (
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 // NodeHardwareProbeReconciler watches cluster Nodes to stamp normalized hardware
@@ -198,12 +197,6 @@ func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 			Description:      "Standard priority for guaranteed training and batch jobs.",
 		},
 		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityTidalBatch},
-			Value:            -500,
-			PreemptionPolicy: &lower,
-			Description:      "Nighttime tidal batch priority; preempts opportunistic Spot (-1000) while yielding to on-demand workloads.",
-		},
-		{
 			ObjectMeta:       metav1.ObjectMeta{Name: naming.PrioritySpotOpportunistic},
 			Value:            -1000,
 			PreemptionPolicy: &never,
@@ -226,8 +219,9 @@ func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 	return errors.Join(errs...)
 }
 
-// ensureNormalizedNodeLabels stamps the mutually exclusive Kueue ResourceFlavor
-// label keys (gpu-model, rdma, provisioning) onto eligible compute nodes.
+// ensureNormalizedNodeLabels stamps the canonical Kueue ResourceFlavor hardware
+// label keys (gpu-model, rdma) onto eligible compute nodes and removes the
+// legacy provisioning label if still present.
 func ensureNormalizedNodeLabels(ctx context.Context, c client.Client, node *corev1.Node) error {
 	if !instancetype.IsComputeNode(node) {
 		return nil
@@ -238,12 +232,6 @@ func ensureNormalizedNodeLabels(ctx context.Context, c client.Client, node *core
 	if rdma {
 		rdmaVal = valueTrue
 	}
-
-	var pools v1.ResourcePoolList
-	if err := c.List(ctx, &pools); err != nil {
-		return fmt.Errorf("list resourcepools for node labeling: %w", err)
-	}
-	prov := resolveNodeProvisioning(node, pools.Items)
 
 	orig := node.DeepCopy()
 	if node.Labels == nil {
@@ -258,8 +246,8 @@ func ensureNormalizedNodeLabels(ctx context.Context, c client.Client, node *core
 		node.Labels[naming.LabelNetworkRDMA] = rdmaVal
 		changed = true
 	}
-	if prov != "" && node.Labels[naming.LabelCapacityProvisioning] != prov {
-		node.Labels[naming.LabelCapacityProvisioning] = prov
+	if _, hasLegacy := node.Labels[naming.LegacyLabelProvisioning]; hasLegacy {
+		delete(node.Labels, naming.LegacyLabelProvisioning)
 		changed = true
 	}
 	if !changed {
@@ -269,48 +257,6 @@ func ensureNormalizedNodeLabels(ctx context.Context, c client.Client, node *core
 		return fmt.Errorf("normalize flavor labels on node %s: %w", node.Name, err)
 	}
 	return nil
-}
-
-func resolveNodeProvisioning(node *corev1.Node, pools []v1.ResourcePool) string {
-	switch {
-	case node.Labels[naming.LabelNodeLifecycle] == naming.NodeLifecycleTidal ||
-		instancetype.NodeHasTaintKey(node, naming.TaintTidalPool) ||
-		nodeMatchesPoolKind(node, pools, resourcepool.IsTidalPool):
-		return naming.ProvisioningTidal
-	case instancetype.NodeHasTaintKey(node, naming.TaintIaaSSpotPool) ||
-		nodeMatchesPoolKind(node, pools, func(rp *v1.ResourcePool) bool {
-			return rp != nil && resourcepool.EffectiveProvisioning(&rp.Spec) == naming.ProvisioningIaaSSpot
-		}):
-		return naming.ProvisioningIaaSSpot
-	case strings.TrimSpace(node.Labels[naming.LabelCapacityProvisioning]) != "":
-		return strings.TrimSpace(node.Labels[naming.LabelCapacityProvisioning])
-	case nodeMatchesPoolKind(node, pools, func(rp *v1.ResourcePool) bool {
-		return rp != nil && !resourcepool.IsTidalPool(rp) &&
-			resourcepool.EffectiveProvisioning(&rp.Spec) == naming.ProvisioningOnDemand
-	}) || isNodeEligibleForAutoPool(node, pools):
-		return naming.ProvisioningOnDemand
-	default:
-		return ""
-	}
-}
-
-func nodeMatchesPoolKind(node *corev1.Node, pools []v1.ResourcePool, pred func(*v1.ResourcePool) bool) bool {
-	if node == nil {
-		return false
-	}
-	for i := range pools {
-		rp := &pools[i]
-		if !pred(rp) {
-			continue
-		}
-		if len(rp.Spec.NodeSelector) > 0 && labels.SelectorFromSet(rp.Spec.NodeSelector).Matches(labels.Set(node.Labels)) {
-			return true
-		}
-		if node.Labels[naming.LabelPool] == rp.Name {
-			return true
-		}
-	}
-	return false
 }
 
 func ensureAutoElasticPoolForNode(
@@ -362,7 +308,6 @@ func ensureAutoElasticPoolForNode(
 				DisplayName:  displayName,
 				RDMA:         rdma,
 				GPUModel:     gpuModel,
-				Provisioning: v1.ResourcePoolProvisioningOnDemand,
 				NodeSelector: map[string]string{naming.LabelAutoPool: poolName},
 			},
 		}
@@ -397,8 +342,7 @@ func isNodeEligibleForAutoPool(node *corev1.Node, pools []v1.ResourcePool) bool 
 	if !instancetype.IsComputeNode(node) {
 		return false
 	}
-	if node.Labels[naming.LabelPool] != "" ||
-		node.Labels[naming.LabelNodeLifecycle] == naming.NodeLifecycleTidal {
+	if node.Labels[naming.LabelPool] != "" {
 		return false
 	}
 	for _, t := range node.Spec.Taints {

@@ -618,6 +618,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "controllers.workspace=false",
 			"--set", "controllers.resourcePool=false",
 			"--set", "controllers.quota=false",
+			"--set", "controllers.queue=false",
 			"--set", "controllers.access=false",
 			"--set", "controllers.registry=false",
 			"--set", "controllers.observability=false",
@@ -627,10 +628,10 @@ func TestChartDualProfileRendering(t *testing.T) {
 		)
 		assertUniqueResources(t, objs)
 
-		// No MutatingWebhookConfiguration or accounts-cleaner Role when workspace/access disabled.
+		// No MutatingWebhookConfiguration or accounts-cleaner Role when workspace/queue/access disabled.
 		for _, u := range objs {
 			if u.GetKind() == "MutatingWebhookConfiguration" {
-				t.Fatalf("unexpected MutatingWebhookConfiguration rendered when controllers.workspace=false: %s", u.GetName())
+				t.Fatalf("unexpected MutatingWebhookConfiguration rendered when controllers.workspace=false and controllers.queue=false: %s", u.GetName())
 			}
 			if u.GetKind() == "Role" && strings.Contains(u.GetName(), "accounts-cleaner") {
 				t.Fatalf("unexpected accounts-cleaner Role rendered when workspace and access controllers are disabled: %s", u.GetName())
@@ -647,7 +648,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 			t.Errorf("expected --controllers=network in Deployment args: %s", string(depRaw))
 		}
 
-		// Manager ClusterRole has network rules only and omits secrets, nodes, kueue, resourcequotas, serviceaccounts/token.
+		// Manager ClusterRole has network rules only and omits secrets, nodes, kueue, resourcequotas, namespacequeues, serviceaccounts/token.
 		cr := findObject(objs, "ClusterRole", "", "testrel-workspace-manager-role")
 		if cr == nil {
 			t.Fatal("expected manager-role ClusterRole")
@@ -659,16 +660,17 @@ func TestChartDualProfileRendering(t *testing.T) {
 				t.Errorf("expected %s in minimal network manager-role", want)
 			}
 		}
-		for _, forbid := range []string{`"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"workspaces"`} {
+		for _, forbid := range []string{`"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"workspaces"`, `"namespacequeues"`, `"volumeattachments"`} {
 			if strings.Contains(crStr, forbid) {
 				t.Errorf("minimal network manager-role must not contain %s: %s", forbid, crStr)
 			}
 		}
 	})
 
-	t.Run("modular-resourcepool-kueue-reads-workspaces", func(t *testing.T) {
+	t.Run("modular-resourcepool-kueue-reads-namespacequeues", func(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system",
 			"--set", "controllers.workspace=false",
+			"--set", "controllers.queue=false",
 			"--set", "controllers.resourcePool=true",
 			"--set", "kueue.enabled=true",
 		)
@@ -678,9 +680,73 @@ func TestChartDualProfileRendering(t *testing.T) {
 			t.Fatal("expected manager-role ClusterRole")
 		}
 		crRaw, _ := cr.MarshalJSON()
-		// Cohort projection watches Workspaces; without read access the cache never syncs.
-		if !strings.Contains(string(crRaw), `"workspaces"`) {
-			t.Errorf("resourcepool+kueue without workspace controller must keep workspaces read access: %s", string(crRaw))
+		crStr := string(crRaw)
+		// Cohort projection watches NamespaceQueues (single source of truth), not Workspaces, and never needs volumeattachments.
+		if !strings.Contains(crStr, `"namespacequeues"`) {
+			t.Errorf("resourcepool+kueue without workspace controller must keep namespacequeues read access: %s", crStr)
+		}
+		if strings.Contains(crStr, `"workspaces"`) {
+			t.Errorf("resourcepool+kueue without workspace controller must not require workspaces access: %s", crStr)
+		}
+		if strings.Contains(crStr, `"volumeattachments"`) {
+			t.Errorf("resourcepool manager-role must not request volumeattachments after tidal removal: %s", crStr)
+		}
+	})
+
+	t.Run("modular-resourcepool-and-queue-without-workspace-enables-webhook", func(t *testing.T) {
+		objs, raw := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.resourcePool=true",
+			"--set", "controllers.queue=true",
+			"--set", "controllers.network=false",
+			"--set", "controllers.quota=false",
+			"--set", "controllers.access=false",
+			"--set", "controllers.registry=false",
+			"--set", "controllers.observability=false",
+			"--set", "kueue.enabled=true",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+			"--set", "networkPolicy.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+
+		var hasWebhookCfg, hasWebhookNP bool
+		for _, u := range objs {
+			if u.GetKind() == "MutatingWebhookConfiguration" {
+				hasWebhookCfg = true
+			}
+			if u.GetKind() == "NetworkPolicy" && strings.Contains(u.GetName(), "webhook") {
+				hasWebhookNP = true
+			}
+		}
+		if !hasWebhookCfg {
+			t.Error("expected MutatingWebhookConfiguration when controllers.queue=true and controllers.workspace=false")
+		}
+		if !hasWebhookNP {
+			t.Error("expected webhook NetworkPolicy when controllers.queue=true and controllers.workspace=false")
+		}
+		if !strings.Contains(raw, "variables.hasCNIGranted") {
+			t.Error("tenant policy must expect webhook CNI grants when controllers.queue=true")
+		}
+		dep := findObject(objs, "Deployment", "workspace-system", "testrel-workspace-controller-manager")
+		if dep == nil {
+			t.Fatal("expected controller-manager Deployment")
+		}
+		depRaw, _ := dep.MarshalJSON()
+		if !strings.Contains(string(depRaw), `"--controllers=resourcepool,queue"`) {
+			t.Errorf("expected --controllers=resourcepool,queue in Deployment args: %s", string(depRaw))
+		}
+		cr := findObject(objs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if cr == nil {
+			t.Fatal("expected manager-role ClusterRole")
+		}
+		crRaw, _ := cr.MarshalJSON()
+		crStr := string(crRaw)
+		if !strings.Contains(crStr, `"namespacequeues"`) || !strings.Contains(crStr, `"clusterqueues"`) {
+			t.Errorf("expected namespacequeues and clusterqueues in queue+resourcepool manager-role: %s", crStr)
+		}
+		if strings.Contains(crStr, `"workspaces"`) {
+			t.Errorf("queue+resourcepool without workspace controller must not require workspaces RBAC: %s", crStr)
 		}
 	})
 
@@ -706,9 +772,10 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 	})
 
-	t.Run("webhook-traffic-policy-follows-workspace-controller", func(t *testing.T) {
+	t.Run("webhook-traffic-policy-follows-workspace-and-queue-controllers", func(t *testing.T) {
 		objs, raw := renderChart(t, "workspace-system",
 			"--set", "controllers.workspace=false",
+			"--set", "controllers.queue=false",
 			"--set", "networkPolicy.enabled=true",
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
@@ -716,11 +783,11 @@ func TestChartDualProfileRendering(t *testing.T) {
 		assertUniqueResources(t, objs)
 		for _, u := range objs {
 			if u.GetKind() == "NetworkPolicy" && strings.Contains(u.GetName(), "webhook") {
-				t.Errorf("unexpected webhook NetworkPolicy when the workspace controller is disabled: %s", u.GetName())
+				t.Errorf("unexpected webhook NetworkPolicy when workspace and queue controllers are disabled: %s", u.GetName())
 			}
 		}
 		if strings.Contains(raw, "variables.hasCNIGranted") {
-			t.Error("tenant policy must not assume webhook CNI grants when the workspace controller is disabled")
+			t.Error("tenant policy must not assume webhook CNI grants when workspace and queue controllers are disabled")
 		}
 	})
 

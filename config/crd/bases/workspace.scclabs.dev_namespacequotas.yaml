@@ -60,6 +60,12 @@ spec:
               NamespaceQuotaSpec configures a standalone ResourceQuota and StorageClass
               allowlist for an existing Kubernetes Namespace (1:1 mapped by metadata.name).
             properties:
+              applyPlatformDefaults:
+                description: |-
+                  applyPlatformDefaults merges platform defaultQuota object counts (e.g. count/secrets,
+                  count/services, NodePorts, LoadBalancers) into the managed ResourceQuota.
+                  Set automatically for non-adopted Workspaces; defaults to false for standalone namespaces.
+                type: boolean
               quota:
                 description: quota caps namespace resources (pods, CPU, memory, GPUs,
                   storage, per-StorageClass limits).

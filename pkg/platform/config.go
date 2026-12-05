@@ -32,6 +32,8 @@ const (
 	DefaultNamespace = "workspace-system"
 	// PodSecurityBaseline is the default Pod Security Admission level enforced on workspace namespaces.
 	PodSecurityBaseline = "baseline"
+	queueNameOnDemand   = "ondemand"
+	queueNameSpot       = "spot"
 )
 
 // Ingress is how user-facing services are exposed.
@@ -235,16 +237,44 @@ type Observability struct {
 	GrafanaURL string `json:"grafanaURL,omitempty"`
 }
 
+// ComputeConfig configures cluster-wide Kueue queue defaults (e.g. spot-only tidal clusters).
+type ComputeConfig struct {
+	// OnDemandEnabled controls whether namespaces get an "ondemand" queue by default.
+	// Nil defaults to true; set false on pure tidal/spot-only clusters.
+	OnDemandEnabled *bool `json:"ondemandEnabled,omitempty"`
+	// DefaultQueue selects the cluster-wide default LocalQueue ("ondemand" or "spot").
+	// Empty defaults to "ondemand" when OnDemandEnabled is true, or "spot" when false.
+	DefaultQueue string `json:"defaultQueue,omitempty"`
+}
+
+// EffectiveOnDemandEnabled reports whether namespaces receive an "ondemand" queue by default.
+func (c ComputeConfig) EffectiveOnDemandEnabled() bool {
+	return c.OnDemandEnabled == nil || *c.OnDemandEnabled
+}
+
+// EffectiveDefaultQueue returns the cluster-wide default LocalQueue ("ondemand" or "spot").
+func (c ComputeConfig) EffectiveDefaultQueue() string {
+	if q := strings.TrimSpace(c.DefaultQueue); q != "" {
+		return q
+	}
+	if !c.EffectiveOnDemandEnabled() {
+		return queueNameSpot
+	}
+	return queueNameOnDemand
+}
+
 // Config is the platform config the operator reads.
 type Config struct {
 	// NamespacePrefix is optionally prepended to workspace names (empty for 1:1 naming).
 	NamespacePrefix string `json:"namespacePrefix,omitempty"`
-	// DefaultHotSpareNodes configures the cluster default N+1 hot-spare reserve for on-demand pools.
+	// DefaultHotSpareNodes configures the cluster default N+1 hot-spare reserve for pools
+	// in hardware families with guaranteed tenant quotas.
 	DefaultHotSpareNodes int32 `json:"defaultHotSpareNodes,omitempty"`
 
 	Ingress Ingress `json:"ingress"`
 	Gateway Gateway `json:"gateway,omitzero"`
 
+	Compute       ComputeConfig     `json:"compute,omitzero"`
 	InstanceTypes InstanceTypes     `json:"instanceTypes"`
 	Network       Network           `json:"network"`
 	Storage       Storage           `json:"storage"`
@@ -391,7 +421,23 @@ func Parse(data []byte) (*Config, error) {
 	if err := validateDefaultQuota(c.DefaultQuota); err != nil {
 		return nil, err
 	}
+	if err := validateComputeConfig(&c.Compute); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+func validateComputeConfig(c *ComputeConfig) error {
+	c.DefaultQueue = strings.TrimSpace(c.DefaultQueue)
+	switch c.DefaultQueue {
+	case "", queueNameOnDemand, queueNameSpot:
+	default:
+		return fmt.Errorf("invalid compute.defaultQueue %q: must be ondemand or spot", c.DefaultQueue)
+	}
+	if c.DefaultQueue == queueNameOnDemand && !c.EffectiveOnDemandEnabled() {
+		return fmt.Errorf("compute.defaultQueue cannot be ondemand when compute.ondemandEnabled is false")
+	}
+	return nil
 }
 
 func validateNetworkConfig(n *Network) error {

@@ -22,9 +22,6 @@ spec:
   scope: Cluster
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.provisioning
-      name: Provisioning
-      type: string
     - jsonPath: .status.phase
       name: Phase
       type: string
@@ -47,8 +44,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          ResourcePool is a pure physical supply group of compute nodes with provisioning tier,
-          N+1 hot-spare accounting, per-node slot capacity, and optional Tidal availability windows.
+          ResourcePool is a pure physical supply group of compute nodes with optional
+          taint enforcement, N+1 hot-spare accounting, and per-node slot capacity.
         properties:
           apiVersion:
             description: |-
@@ -80,38 +77,16 @@ spec:
               hotSpareNodes:
                 description: |-
                   hotSpareNodes overrides the N+1 hot-spare node reserve deducted from sellable
-                  elastic capacity for this ondemand pool.
+                  elastic capacity for this pool. When omitted, cluster defaultHotSpareNodes applies
+                  only if at least one tenant holds guaranteed GPUs in this hardware family.
                 format: int32
                 minimum: 0
                 type: integer
-              iaasSpot:
-                description: iaasSpot declares cloud spot capacity and admission policy.
-                properties:
-                  admissionCheck:
-                    description: admissionCheck names a Kueue AdmissionCheck attached
-                      to queues consuming this pool's flavor.
-                    type: string
-                  capGPUs:
-                    description: capGPUs caps the cloud autoscaler spot GPU capacity
-                      advertised for this pool.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                type: object
               nodeSelector:
                 additionalProperties:
                   type: string
                 description: nodeSelector selects the nodes belonging to this pool.
                 type: object
-              provisioning:
-                default: ondemand
-                description: provisioning declares the physical provisioning tier
-                  of this pool.
-                enum:
-                - ondemand
-                - tidal
-                - iaas-spot
-                type: string
               rdma:
                 description: rdma marks the pool as having high-speed RDMA fabric.
                 type: boolean
@@ -145,58 +120,7 @@ spec:
                 - key
                 - effect
                 x-kubernetes-list-type: map
-              tidal:
-                description: tidal declares node lifecycle and day-night tidal scheduling
-                  windows.
-                properties:
-                  desiredState:
-                    default: Auto
-                    description: desiredState selects Auto (cron-driven) or an explicit
-                      Online | Drain | Offline override.
-                    enum:
-                    - Auto
-                    - Online
-                    - Drain
-                    - Offline
-                    type: string
-                  drainStartCron:
-                    description: drainStartCron starts the pre-drain / drain sequence
-                      (e.g. "30 7 * * *").
-                    type: string
-                  offlineCron:
-                    description: offlineCron marks the target node handoff deadline
-                      (e.g. "0 8 * * *").
-                    type: string
-                  onlineCron:
-                    description: onlineCron opens the tidal pool window (e.g. "0 21
-                      * * *").
-                    type: string
-                  preDrainSeconds:
-                    description: preDrainSeconds holds new workloads without evicting
-                      running ones after drainStartCron.
-                    format: int32
-                    minimum: 0
-                    type: integer
-                  timezone:
-                    default: Asia/Shanghai
-                    description: timezone is an IANA timezone name applied to Cron
-                      windows (defaults to Asia/Shanghai).
-                    type: string
-                type: object
             type: object
-            x-kubernetes-validations:
-            - message: spec.hotSpareNodes is only allowed when provisioning is ondemand
-              rule: '!has(self.hotSpareNodes) || self.provisioning == ''ondemand'''
-            - message: spec.tidal is only allowed when provisioning is tidal
-              rule: '!has(self.tidal) || self.provisioning == ''tidal'''
-            - message: spec.tidal is required when provisioning is tidal
-              rule: self.provisioning != 'tidal' || has(self.tidal)
-            - message: spec.nodeSelector is required when provisioning is tidal
-              rule: self.provisioning != 'tidal' || size(self.nodeSelector) > 0
-            - message: spec.iaasSpot is only allowed when provisioning is iaas-spot
-              rule: '!has(self.iaasSpot) || self.provisioning == ''iaas-spot'''
-            - message: spec.iaasSpot is required when provisioning is iaas-spot
-              rule: self.provisioning != 'iaas-spot' || has(self.iaasSpot)
           status:
             description: status defines the observed state of ResourcePool.
             properties:
@@ -205,16 +129,6 @@ spec:
                   nodes.
                 format: int32
                 type: integer
-              availabilityState:
-                description: availabilityState reports Online | PreDrain | Draining
-                  | Drained | Offline.
-                enum:
-                - Online
-                - PreDrain
-                - Draining
-                - Drained
-                - Offline
-                type: string
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -274,11 +188,6 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              drainingWorkloads:
-                description: drainingWorkloads counts active workload pods or VolumeAttachments
-                  blocking handoff.
-                format: int32
-                type: integer
               freeGPU:
                 description: freeGPU is the unrequested GPUs on schedulable nodes.
                 format: int32
@@ -292,11 +201,6 @@ spec:
                   for fault self-healing on this pool.
                 format: int32
                 type: integer
-              nextTransitionAt:
-                description: nextTransitionAt reports the next cron-scheduled availability
-                  transition timestamp.
-                format: date-time
-                type: string
               nodeSlots:
                 description: nodeSlots records per-node remaining and reclaimable
                   capacity for discrete startable slot calculation.
@@ -325,17 +229,17 @@ spec:
                       type: string
                     reclaimableSpotCPU:
                       description: reclaimableSpotCPU is CPU requested by reclaimable
-                        Spot/Tidal pods on this node.
+                        Spot pods on this node.
                       format: int32
                       type: integer
                     reclaimableSpotGPU:
                       description: reclaimableSpotGPU is GPUs requested by reclaimable
-                        low-priority Spot/Tidal pods.
+                        low-priority Spot pods.
                       format: int32
                       type: integer
                     reclaimableSpotMemoryGiB:
                       description: reclaimableSpotMemoryGiB is memory requested by
-                        reclaimable Spot/Tidal pods in GiB.
+                        reclaimable Spot pods in GiB.
                       format: int32
                       type: integer
                     totalCPU:
@@ -360,11 +264,10 @@ spec:
                 format: int64
                 type: integer
               phase:
-                description: phase is Pending | Running | Degraded | Draining | Offline
-                  | Invalid.
+                description: phase is Pending | Running | Degraded.
                 type: string
               reclaimableSpotGPU:
-                description: reclaimableSpotGPU counts GPUs held by reclaimable Spot/Tidal
+                description: reclaimableSpotGPU counts GPUs held by reclaimable Spot
                   pods on this pool's nodes.
                 format: int32
                 type: integer
@@ -375,7 +278,7 @@ spec:
                 type: integer
               schedulableNodes:
                 description: schedulableNodes counts Ready, uncordoned nodes without
-                  warming or draining taints.
+                  warming taints.
                 format: int32
                 type: integer
               totalGPU:

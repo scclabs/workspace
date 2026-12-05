@@ -159,22 +159,17 @@ func TestKueueV1Beta2Only(t *testing.T) {
 	}
 
 	cqV2 := kf.ClusterQueue(kf.ClusterQueueOptions{
-		Workspace: "team-a",
 		Namespace: "team-a",
 		QueueName: "spot",
 		Cohort:    "root-gpu-pool",
-		Flavors:   []kf.FlavorQuota{{Name: "h800-iaas-spot", NominalGPU: 0}},
-		AdmissionChecks: []kf.AdmissionCheckRule{{
-			Name:      "kueue-provisioning",
-			OnFlavors: []string{"h800-iaas-spot"},
-		}},
+		Flavors:   []kf.FlavorQuota{{Name: "h800-rdma", NominalGPU: 0}},
 	})
 	if c, _, _ := unstructured.NestedString(cqV2.Object, "spec", "cohortName"); c != "root-gpu-pool" {
 		t.Fatalf("expected v1beta2 spec.cohortName=root-gpu-pool, got %q", c)
 	}
-	acs, found, _ := unstructured.NestedSlice(cqV2.Object, "spec", "admissionChecksStrategy", "admissionChecks")
-	if !found || len(acs) != 1 {
-		t.Fatalf("expected admissionChecksStrategy.admissionChecks on v1beta2 ClusterQueue, got found=%v %v", found, acs)
+	nsMatch, _, _ := unstructured.NestedString(cqV2.Object, "spec", "namespaceSelector", "matchLabels", "kubernetes.io/metadata.name")
+	if nsMatch != "team-a" {
+		t.Fatalf("expected v1beta2 namespaceSelector matchLabels kubernetes.io/metadata.name=team-a, got %q", nsMatch)
 	}
 }
 
@@ -376,25 +371,33 @@ func TestObservabilityStatus(t *testing.T) {
 }
 
 func TestEffectiveDefaultQueue(t *testing.T) {
-	desired := []capacity.WorkspaceQueueSpec{
+	desiredBoth := []capacity.NamespaceQueueLane{
 		{Name: naming.OndemandQueueName},
 		{Name: naming.SpotQueueName},
-		{Name: "eval"},
 	}
+	desiredSpotOnly := []capacity.NamespaceQueueLane{
+		{Name: naming.SpotQueueName},
+	}
+	cfgDefault, _ := platform.Parse(nil)
+	cfgSpotDefault, _ := platform.Parse([]byte("compute:\n  ondemandEnabled: false\n  defaultQueue: spot\n"))
+
 	cases := []struct {
-		name string
-		ws   *v1.Workspace
-		want string
+		name    string
+		nq      *v1.NamespaceQueue
+		desired []capacity.NamespaceQueueLane
+		cfg     *platform.Config
+		want    string
 	}{
-		{name: "nil compute defaults to ondemand", ws: &v1.Workspace{}, want: naming.OndemandQueueName},
-		{name: "spot selected", ws: &v1.Workspace{Spec: v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{DefaultQueue: naming.SpotQueueName}}}, want: naming.SpotQueueName},
-		{name: "subQueue selected", ws: &v1.Workspace{Spec: v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{DefaultQueue: "eval"}}}, want: "eval"},
-		{name: "missing queue falls back to ondemand", ws: &v1.Workspace{Spec: v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{DefaultQueue: "unknown"}}}, want: naming.OndemandQueueName},
+		{name: "empty defaults to ondemand", nq: &v1.NamespaceQueue{}, desired: desiredBoth, cfg: cfgDefault, want: naming.OndemandQueueName},
+		{name: "spot selected", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{DefaultQueue: naming.SpotQueueName}}, desired: desiredBoth, cfg: cfgDefault, want: naming.SpotQueueName},
+		{name: "platform defaultQueue=spot", nq: &v1.NamespaceQueue{}, desired: desiredBoth, cfg: cfgSpotDefault, want: naming.SpotQueueName},
+		{name: "spot-only queue falls back to spot", nq: &v1.NamespaceQueue{}, desired: desiredSpotOnly, cfg: cfgDefault, want: naming.SpotQueueName},
+		{name: "missing queue falls back to first available", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{DefaultQueue: "unknown"}}, desired: desiredBoth, cfg: cfgDefault, want: naming.OndemandQueueName},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := effectiveDefaultQueue(tc.ws, desired); got != tc.want {
-				t.Fatalf("effectiveDefaultQueue() = %q, want %q", got, tc.want)
+			if got := capacity.EffectiveDefaultQueue(tc.nq, tc.desired, tc.cfg.Compute); got != tc.want {
+				t.Fatalf("EffectiveDefaultQueue() = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -473,7 +476,9 @@ func TestBasicProfileReconcileQueuesSkipsNodeAndPoolList(t *testing.T) {
 	_ = corev1.AddToScheme(s)
 	_ = v1.AddToScheme(s)
 
-	c := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+	basicNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "basic-ws"}}
+	poolNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "basic-ws-pool"}}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(basicNS, poolNS).WithInterceptorFuncs(interceptor.Funcs{
 		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			switch list.(type) {
 			case *corev1.NodeList, *v1.ResourcePoolList:
@@ -483,29 +488,34 @@ func TestBasicProfileReconcileQueuesSkipsNodeAndPoolList(t *testing.T) {
 		},
 	}).Build()
 
-	r := &WorkspaceReconciler{
+	r := &NamespaceQueueReconciler{
 		Client:              c,
 		APIReader:           c,
 		Kueue:               false,
 		ResourcePoolEnabled: false,
 	}
 	cfg, _ := platform.Parse(nil)
-	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "basic-ws"}}
-	res, err := r.reconcileQueues(context.Background(), ws, cfg, "basic-ws")
-	if err != nil {
+	nq := &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: "basic-ws"}}
+	if err := r.reconcileQueues(context.Background(), nq, basicNS, cfg, ""); err != nil {
 		t.Fatalf("reconcileQueues in basic mode failed: %v", err)
 	}
-	if res.kueueApplied || res.kueueReason != "Disabled" || res.defaultLQ != "" || res.defaultCQ != "" {
-		t.Fatalf("unexpected basic queue result: %+v", res)
+	qCond := meta.FindStatusCondition(nq.Status.Conditions, v1.ConditionQueues)
+	if qCond == nil || qCond.Status != metav1.ConditionFalse || qCond.Reason != reasonDisabled ||
+		nq.Status.LocalQueue != "" || nq.Status.ClusterQueue != "" {
+		t.Fatalf("unexpected basic queue status: %+v", nq.Status)
 	}
 
-	// Setting spec.resourcePools when ResourcePool controller is disabled returns poolAccessError.
-	wsWithPool := &v1.Workspace{
+	// Setting spec.resourcePools when ResourcePool controller is disabled reports ResourcePoolDisabled.
+	nqWithPool := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "basic-ws-pool"},
-		Spec:       v1.WorkspaceSpec{ResourcePools: []string{"h800-ondemand"}},
+		Spec:       v1.NamespaceQueueSpec{ResourcePools: []string{"h800-rdma"}},
 	}
-	if _, err := r.reconcileQueues(context.Background(), wsWithPool, cfg, "basic-ws-pool"); err == nil {
-		t.Fatal("expected error when spec.resourcePools is set while ResourcePoolEnabled=false")
+	if err := r.reconcileQueues(context.Background(), nqWithPool, poolNS, cfg, ""); err != nil {
+		t.Fatalf("reconcileQueues returned unexpected error: %v", err)
+	}
+	readyCond := meta.FindStatusCondition(nqWithPool.Status.Conditions, v1.ConditionReady)
+	if readyCond == nil || readyCond.Status != metav1.ConditionFalse || readyCond.Reason != reasonResourcePoolOff {
+		t.Fatalf("expected Ready=False Reason=ResourcePoolDisabled when spec.resourcePools is set while disabled, got %+v", readyCond)
 	}
 }
 

@@ -9,6 +9,7 @@ for pair in \
   "workspace.scclabs.dev_workspaces.yaml:workspaces.workspace.scclabs.dev.yaml" \
   "workspace.scclabs.dev_namespacenetworks.yaml:namespacenetworks.workspace.scclabs.dev.yaml" \
   "workspace.scclabs.dev_namespacequotas.yaml:namespacequotas.workspace.scclabs.dev.yaml" \
+  "workspace.scclabs.dev_namespacequeues.yaml:namespacequeues.workspace.scclabs.dev.yaml" \
   "workspace.scclabs.dev_namespaceaccesses.yaml:namespaceaccesses.workspace.scclabs.dev.yaml" \
   "workspace.scclabs.dev_namespaceregistries.yaml:namespaceregistries.workspace.scclabs.dev.yaml" \
   "workspace.scclabs.dev_namespaceobservabilities.yaml:namespaceobservabilities.workspace.scclabs.dev.yaml"; do

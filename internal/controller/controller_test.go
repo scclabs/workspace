@@ -82,14 +82,25 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(nsObj.Labels).To(HaveKeyWithValue(naming.LabelWorkspace, workspaceName))
 
 		// No ResourceQuota or LimitRange or copied platform ConfigMap when no caps configured.
-		Expect(apierrors.IsNotFound(get(&corev1.ResourceQuota{}, ns, naming.ResourceQuotaName)())).To(BeTrue())
+		Expect(apierrors.IsNotFound(get(&corev1.ResourceQuota{}, ns, naming.NamespaceResourceQuotaName)())).To(BeTrue())
 		Expect(apierrors.IsNotFound(get(&corev1.ConfigMap{}, ns, platform.ConfigMapName)())).To(BeTrue())
 		lrList := &corev1.LimitRangeList{}
 		Expect(k8sClient.List(ctx, lrList, client.InNamespace(ns))).To(Succeed())
 		Expect(lrList.Items).To(BeEmpty())
 
+		// Composite Workspace delegates to owned NamespaceNetwork, NamespaceQuota, and NamespaceQueue.
+		nsNet := &v1.NamespaceNetwork{}
+		Expect(get(nsNet, "", ns)()).To(Succeed())
+		Expect(nsNet.OwnerReferences).NotTo(BeEmpty())
+		nsQuota := &v1.NamespaceQuota{}
+		Expect(get(nsQuota, "", ns)()).To(Succeed())
+		Expect(nsQuota.OwnerReferences).NotTo(BeEmpty())
+		nsQueue := &v1.NamespaceQueue{}
+		Expect(get(nsQueue, "", ns)()).To(Succeed())
+		Expect(nsQueue.OwnerReferences).NotTo(BeEmpty())
+
 		np := &networkingv1.NetworkPolicy{}
-		Expect(get(np, ns, naming.NetworkPolicyName)()).To(Succeed())
+		Expect(get(np, ns, naming.NamespaceNetworkPolicyName)()).To(Succeed())
 		Expect(np.Spec.PolicyTypes).To(ConsistOf(networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress))
 
 		// Root Cohort ("root-gpu-pool") projected by CohortProjectionReconciler.
@@ -114,7 +125,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(get(spotLQ, ns, naming.SpotQueueName)()).To(Succeed())
 	})
 
-	It("projects ComputeQuotas, SpotQuota waterfall, SubQueues, and Suspend freeze", func() {
+	It("projects ComputeQuotas, dual ondemand/spot queues, and Suspend freeze", func() {
 		borrow := int32(4)
 		allowTrue := true
 		maxStorage := resource.MustParse("500Gi")
@@ -134,10 +145,8 @@ var _ = Describe("workspace operator", Ordered, func() {
 						BorrowLimitGPUs: &borrow,
 					}},
 					Spot: &v1.WorkspaceSpotQuota{
-						Enabled:    &allowTrue,
-						AllowTidal: &allowTrue,
+						Enabled: &allowTrue,
 					},
-					SubQueues: []v1.WorkspaceSubQueue{{Name: "eval", QueueClass: "OnDemand"}},
 				},
 			},
 		}
@@ -156,11 +165,11 @@ var _ = Describe("workspace operator", Ordered, func() {
 			g.Expect(computeWS.Status.Namespace).To(Equal("custom-compute"))
 			g.Expect(computeWS.Status.Phase).To(Equal(phaseSuspended))
 			g.Expect(computeWS.Status.LocalQueue).To(Equal(naming.OndemandQueueName))
-			g.Expect(computeWS.Status.Queues).To(HaveLen(3))
+			g.Expect(computeWS.Status.Queues).To(HaveLen(2))
 		}, timeout, interval).Should(Succeed())
 
 		rq := &corev1.ResourceQuota{}
-		Expect(get(rq, "custom-compute", naming.ResourceQuotaName)()).To(Succeed())
+		Expect(get(rq, "custom-compute", naming.NamespaceResourceQuotaName)()).To(Succeed())
 		Expect(rq.Spec.Hard).To(HaveKey(corev1.ResourcePods))
 		Expect(rq.Spec.Hard).To(HaveKey(corev1.ResourceRequestsStorage))
 		Expect(rq.Spec.Hard).NotTo(HaveKey(corev1.ResourceRequestsCPU))
@@ -174,9 +183,9 @@ var _ = Describe("workspace operator", Ordered, func() {
 		sp, _, _ := unstructured.NestedString(odCQ.Object, "spec", "stopPolicy")
 		Expect(sp).To(Equal("Hold"))
 
-		evalLQ := &unstructured.Unstructured{}
-		evalLQ.SetGroupVersionKind(kf.LocalQueueGVK)
-		Expect(get(evalLQ, "custom-compute", "eval")()).To(Succeed())
+		spotLQ := &unstructured.Unstructured{}
+		spotLQ.SetGroupVersionKind(kf.LocalQueueGVK)
+		Expect(get(spotLQ, "custom-compute", naming.SpotQueueName)()).To(Succeed())
 
 		Expect(get(computeWS, "", "compute-ws")()).To(Succeed())
 		computeWS.Spec.Suspend = false
@@ -185,7 +194,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 			g.Expect(get(computeWS, "", "compute-ws")()).To(Succeed())
 			g.Expect(computeWS.Status.Phase).To(Equal(phaseRunning))
 			curRQ := &corev1.ResourceQuota{}
-			g.Expect(get(curRQ, "custom-compute", naming.ResourceQuotaName)()).To(Succeed())
+			g.Expect(get(curRQ, "custom-compute", naming.NamespaceResourceQuotaName)()).To(Succeed())
 			qty := curRQ.Spec.Hard[corev1.ResourcePods]
 			g.Expect(qty.Value()).To(Equal(int64(12)))
 		}, timeout, interval).Should(Succeed())
@@ -200,7 +209,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 
 		Eventually(func() string {
 			np := &networkingv1.NetworkPolicy{}
-			if get(np, ns, naming.NetworkPolicyName)() != nil {
+			if get(np, ns, naming.NamespaceNetworkPolicyName)() != nil {
 				return ""
 			}
 			return fmt.Sprint(np.Spec.Egress)
@@ -215,7 +224,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 		// Default platform IMDS egress deny keeps the NetworkPolicy active even when unrestricted.
 		Eventually(func() string {
 			np := &networkingv1.NetworkPolicy{}
-			if get(np, ns, naming.NetworkPolicyName)() != nil {
+			if get(np, ns, naming.NamespaceNetworkPolicyName)() != nil {
 				return ""
 			}
 			return fmt.Sprint(np.Spec.Egress)
@@ -235,7 +244,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 			}
 		})
 		Eventually(func() bool {
-			return apierrors.IsNotFound(get(&networkingv1.NetworkPolicy{}, ns, naming.NetworkPolicyName)())
+			return apierrors.IsNotFound(get(&networkingv1.NetworkPolicy{}, ns, naming.NamespaceNetworkPolicyName)())
 		}, timeout, interval).Should(BeTrue())
 	})
 

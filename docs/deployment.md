@@ -17,7 +17,7 @@ Chart 位于 `charts/workspace`，发布到 `oci://ghcr.io/scclabs/charts`：
 ```bash
 # 自研 AI 平台增强模式（默认 profile=ai）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.22.0 \
+  --version 0.23.0 \
   --namespace workspace-system --create-namespace \
   --set harbor.url=https://harbor.example.com \
   --set harbor.clusterName=bz1-dev1 \
@@ -26,16 +26,16 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 通用 K8s + 开源训练/推理模式（profile=basic：无 Kueue/ResourcePool/DevBox 依赖）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.22.0 \
+  --version 0.23.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set webhook.enabled=true --set certManager.enabled=true
 
 # 最小裁剪示例：仅部署存量 Namespace 网络隔离控制器（自动裁剪为最小 RBAC 且不渲染 Webhook）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.22.0 \
+  --version 0.23.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set controllers.workspace=false --set controllers.resourcePool=false \
-  --set controllers.quota=false --set controllers.access=false \
+  --set controllers.quota=false --set controllers.queue=false --set controllers.access=false \
   --set controllers.registry=false --set controllers.observability=false \
   --set controllers.network=true
 ```
@@ -45,7 +45,7 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 **必须是 linux/amd64 镜像**（或与节点一致的多架构镜像）；Apple Silicon 上 `docker build` 默认产出 arm64，Pod 会以 `exec format error` 崩溃：
 
 ```bash
-docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.22.0 --push .
+docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.23.0 --push .
 ```
 
 ## Chart 参数
@@ -53,7 +53,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.22.0 -
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `profile` | `ai` | 部署模式：`ai`（全栈自研 AI 平台增强）或 `basic`（通用 K8s + 开源训练/推理：关闭 Kueue 与 ResourcePool 控制器、移除 `DevBox`/`kubeport` 特权耦合、默认 `instanceTypes.defaultPolicy: Optional`） |
-| `controllers.*` | 全 `true`（`resourcePool: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`access`、`registry`、`observability`）；关闭 `workspace` 时不渲染 `MutatingWebhookConfiguration` |
+| `controllers.*` | 全 `true`（`resourcePool: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`access`、`registry`、`observability`）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration` |
 | `kueue.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；同时联动 `tenant-policy` 队列门控与 `workload-queue-policy` |
 | `resourcePool.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；关闭后不运行节点池/硬件探测/Cohort 控制器 |
 | `manager.enabled` | `true` | 为 `false` 时只装 CRD 与 RBAC |
@@ -105,7 +105,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.22.0 -
 | `--enable-http2` | `false` | |
 | `--enable-kueue` | `true` | 关闭后不维护任何 Kueue 对象 |
 | `--enable-resourcepool-controller` | `true` | 同时控制 `ResourcePool` / `CohortProjection` / `NodeHardwareProbe` |
-| `--controllers` | 全部 7 个模块 | 逗号分隔启用的控制器列表：`workspace,resourcepool,network,quota,access,registry,observability` |
+| `--controllers` | 全部 8 个模块 | 逗号分隔启用的控制器列表：`workspace,resourcepool,network,quota,queue,access,registry,observability` |
 | `--enable-webhook` / `--webhook-port` | `false` / `9443` | Pod 与 Workload 准入突变 |
 | `--webhook-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
 | `--metrics-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
@@ -124,7 +124,10 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.22.0 -
 
 ```yaml
 namespacePrefix: ""               # Workspace 与 Namespace 名前缀，空表示 1:1
-defaultHotSpareNodes: 1           # 按需池默认 N+1 热备节点数
+defaultHotSpareNodes: 1           # 有保底承诺时默认预留的 N+1 热备节点数（纯 spot 无保底时自动为 0）
+compute:
+  defaultOndemandEnabled: true    # 潮汐 GPU 集群可全局设为 false（仅开放 spot 队列）
+  defaultQueue: ondemand          # 潮汐 GPU 集群可全局设为 spot（用户缺省提交落入 spot）
 ingress:
   className: nginx
   domain: dev1.example.com        # 出口受限时放行 Ingress 的 443

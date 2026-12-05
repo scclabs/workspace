@@ -137,7 +137,15 @@ var _ = BeforeSuite(func() {
 		&NamespaceQuotaReconciler{
 			Client:            mgr.GetClient(),
 			APIReader:         mgr.GetAPIReader(),
+			Config:            loader,
 			PlatformNamespace: configNamespace,
+		},
+		&NamespaceQueueReconciler{
+			Client:              mgr.GetClient(),
+			APIReader:           mgr.GetAPIReader(),
+			Config:              loader,
+			Kueue:               true,
+			ResourcePoolEnabled: true,
 		},
 		&NamespaceAccessReconciler{
 			Client:            mgr.GetClient(),

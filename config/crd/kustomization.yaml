@@ -7,6 +7,7 @@ resources:
 - bases/workspace.scclabs.dev_resourcepools.yaml
 - bases/workspace.scclabs.dev_namespacenetworks.yaml
 - bases/workspace.scclabs.dev_namespacequotas.yaml
+- bases/workspace.scclabs.dev_namespacequeues.yaml
 - bases/workspace.scclabs.dev_namespaceaccesses.yaml
 - bases/workspace.scclabs.dev_namespaceregistries.yaml
 - bases/workspace.scclabs.dev_namespaceobservabilities.yaml

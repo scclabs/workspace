@@ -87,15 +87,18 @@ spec:
                   defaultQueue:
                     description: |-
                       defaultQueue selects the LocalQueue automatically injected onto workloads
-                      that omit kueue.x-k8s.io/queue-name. Defaults to "ondemand".
-                    maxLength: 40
-                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      that omit kueue.x-k8s.io/queue-name ("ondemand" or "spot").
+                      Empty inherits platform compute.defaultQueue (or falls back to the enabled queue).
+                    enum:
+                    - ondemand
+                    - spot
                     type: string
                   guarantees:
                     description: |-
                       guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
                       and lending limits in the shared compute cohort. Entries are keyed by
-                      (gpuModel, rdma); keep them unique.
+                      (gpuModel, rdma); keep them unique. GPU families omitted here default to
+                      borrowingLimit=0 on the ondemand queue (opportunistic usage must use spot).
                     items:
                       description: |-
                         WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
@@ -143,18 +146,15 @@ spec:
                     - Strict
                     - Optional
                     type: string
+                  ondemandEnabled:
+                    description: |-
+                      ondemandEnabled controls whether this workspace receives a managed "ondemand" queue.
+                      When nil, inherits platform compute.ondemandEnabled (defaults to true; false on tidal/spot-only clusters).
+                    type: boolean
                   spot:
-                    description: spot configures opportunistic Spot queue caps and
-                      overflow tiers (ondemand/tidal/iaas-spot).
+                    description: spot configures opportunistic Spot queue caps per
+                      hardware family.
                     properties:
-                      allowIaaSSpot:
-                        description: allowIaaSSpot includes *-iaas-spot cloud spot
-                          ResourceFlavors at the tail of the waterfall.
-                        type: boolean
-                      allowTidal:
-                        description: allowTidal includes *-tidal ResourceFlavors in
-                          the Spot waterfall (defaults to true).
-                        type: boolean
                       borrowLimitByFamily:
                         additionalProperties:
                           format: int32
@@ -163,61 +163,21 @@ spec:
                           per hardware family key (e.g. "h800-rdma": 32).'
                         type: object
                       enabled:
-                        description: enabled controls whether the workspace receives
+                        description: enabled controls whether the namespace receives
                           a managed "spot" queue (defaults to true).
                         type: boolean
                     type: object
-                  subQueues:
-                    description: subQueues declares optional extra LocalQueue/ClusterQueue
-                      lanes inside the workspace.
-                    items:
-                      description: |-
-                        WorkspaceSubQueue declares an optional extra LocalQueue/ClusterQueue lane
-                        inside a Workspace beyond the built-in "ondemand" and "spot" queues.
-                      properties:
-                        borrowLimitByFamily:
-                          additionalProperties:
-                            format: int32
-                            type: integer
-                          description: 'borrowLimitByFamily caps borrowed GPUs per
-                            hardware family key (e.g. "h800-rdma": 4).'
-                          type: object
-                        name:
-                          description: name is the Kueue LocalQueue name inside the
-                            workspace namespace (must not be "ondemand" or "spot").
-                          maxLength: 40
-                          minLength: 1
-                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                          type: string
-                        queueClass:
-                          default: OnDemand
-                          description: queueClass selects "OnDemand" (default) or
-                            "Spot".
-                          enum:
-                          - OnDemand
-                          - Spot
-                          type: string
-                      required:
-                      - name
-                      type: object
-                    maxItems: 32
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - name
-                    x-kubernetes-list-type: map
                 type: object
                 x-kubernetes-validations:
-                - message: spec.compute.subQueues must not use the reserved queue
-                    names ondemand or spot
-                  rule: '!has(self.subQueues) || self.subQueues.all(q, q.name != ''ondemand''
-                    && q.name != ''spot'')'
-                - message: spec.compute.defaultQueue must be ondemand, an enabled
-                    spot queue, or one of spec.compute.subQueues
+                - message: at least one of ondemand or spot queue must be enabled
+                  rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot)
+                    && has(self.spot.enabled) && !self.spot.enabled)'
+                - message: spec.compute.defaultQueue must select an enabled ondemand
+                    or spot queue
                   rule: '!has(self.defaultQueue) || size(self.defaultQueue) == 0 ||
-                    self.defaultQueue == ''ondemand'' || (self.defaultQueue == ''spot''
-                    && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))
-                    || (has(self.subQueues) && self.subQueues.exists(q, q.name ==
-                    self.defaultQueue))'
+                    (self.defaultQueue == ''ondemand'' && (!has(self.ondemandEnabled)
+                    || self.ondemandEnabled)) || (self.defaultQueue == ''spot'' &&
+                    (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))'
               deletionPolicy:
                 default: Retain
                 description: deletionPolicy defaults to Retain.

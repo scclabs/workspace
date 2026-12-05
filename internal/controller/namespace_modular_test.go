@@ -404,8 +404,28 @@ var _ = Describe("Modular Namespace Controllers", func() {
 		}, timeout, interval).Should(Succeed())
 		Expect(k8sClient.Delete(ctx, wsNoAdopt)).To(Succeed())
 
+		// Standalone NamespaceNetwork on a Workspace-labeled Namespace (without controller OwnerReference)
+		// reports ManagedByWorkspace mutual exclusion.
+		const foreignWSNS = "mod-ws-mutex-ns"
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   foreignWSNS,
+				Labels: map[string]string{naming.LabelWorkspace: "external-ws"},
+			},
+		})).To(Succeed())
+		mutexNN := &v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: foreignWSNS}}
+		Expect(k8sClient.Create(ctx, mutexNN)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, mutexNN)) })
+		Eventually(func(g Gomega) {
+			cur := &v1.NamespaceNetwork{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: foreignWSNS}, cur)).To(Succeed())
+			cond := meta.FindStatusCondition(cur.Status.Conditions, v1.ConditionReady)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Reason).To(Equal(reasonManagedByWorkspace))
+		}, timeout, interval).Should(Succeed())
+
 		// Workspace WITH adoptExistingNamespace=true adopts cleanly, preserves PSA & default SA,
-		// writes all 4 governance labels, and supersedes standalone NamespaceNetwork.
+		// writes all 4 governance labels, and takes controller ownership of NamespaceNetwork/NamespaceQuota/NamespaceQueue.
 		wsAdopt := &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: "ws-adopt"},
 			Spec: v1.WorkspaceSpec{
@@ -438,12 +458,13 @@ var _ = Describe("Modular Namespace Controllers", func() {
 
 			curNN := &v1.NamespaceNetwork{}
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, curNN)).To(Succeed())
+			g.Expect(ownedByWorkspace(curNN, wsAdopt.Name)).To(BeTrue())
 			cond := meta.FindStatusCondition(curNN.Status.Conditions, v1.ConditionReady)
 			g.Expect(cond).NotTo(BeNil())
-			g.Expect(cond.Reason).To(Equal(reasonManagedByWorkspace))
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{
 				Namespace: nsName, Name: naming.NamespaceNetworkPolicyName,
-			}, &networkingv1.NetworkPolicy{}))).To(BeTrue())
+			}, &networkingv1.NetworkPolicy{})).To(Succeed())
 		}, timeout, interval).Should(Succeed())
 
 		// Deleting adopted Workspace (even with deletionPolicy=Delete) retains the Namespace
@@ -459,8 +480,15 @@ var _ = Describe("Modular Namespace Controllers", func() {
 			g.Expect(ns.Labels).NotTo(HaveKey(naming.LabelSecurityPolicy))
 			g.Expect(ns.Annotations).NotTo(HaveKey(naming.AnnotationAdopted))
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
-				Namespace: nsName, Name: naming.ResourceQuotaName,
+				Namespace: nsName, Name: naming.NamespaceResourceQuotaName,
 			}, &corev1.ResourceQuota{}))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+				Name: nsName,
+			}, &v1.NamespaceQueue{}))).To(BeTrue())
+			// Pre-existing standalone NamespaceNetwork was detached (not deleted) on un-adoption.
+			detachedNN := &v1.NamespaceNetwork{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, detachedNN)).To(Succeed())
+			g.Expect(detachedNN.OwnerReferences).To(BeEmpty())
 		}, timeout, interval).Should(Succeed())
 	})
 

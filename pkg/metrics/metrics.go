@@ -10,14 +10,13 @@ import (
 )
 
 const (
-	labelPool         = "pool"
-	labelProvisioning = "provisioning"
-	labelWorkspace    = "workspace"
-	labelFamily       = "family"
+	labelPool      = "pool"
+	labelWorkspace = "workspace"
+	labelFamily    = "family"
 )
 
 var (
-	poolLabels      = []string{labelPool, labelProvisioning}
+	poolLabels      = []string{labelPool}
 	quotaLabels     = []string{labelWorkspace, labelFamily}
 	workspaceLabels = []string{labelWorkspace}
 )
@@ -72,12 +71,12 @@ func init() {
 }
 
 // ObservePool refreshes Prometheus gauges for one ResourcePool.
-func ObservePool(name, provisioning string, st v1.ResourcePoolStatus) {
-	poolGPUTotal.WithLabelValues(name, provisioning).Set(float64(st.TotalGPU))
-	poolGPUAllocated.WithLabelValues(name, provisioning).Set(float64(st.AllocatedGPU))
-	poolGPUFree.WithLabelValues(name, provisioning).Set(float64(st.FreeGPU))
-	poolGPUReclaimable.WithLabelValues(name, provisioning).Set(float64(st.ReclaimableSpotGPU))
-	poolGPUHotSpare.WithLabelValues(name, provisioning).Set(float64(st.HotSpareGPU))
+func ObservePool(name string, st v1.ResourcePoolStatus) {
+	poolGPUTotal.WithLabelValues(name).Set(float64(st.TotalGPU))
+	poolGPUAllocated.WithLabelValues(name).Set(float64(st.AllocatedGPU))
+	poolGPUFree.WithLabelValues(name).Set(float64(st.FreeGPU))
+	poolGPUReclaimable.WithLabelValues(name).Set(float64(st.ReclaimableSpotGPU))
+	poolGPUHotSpare.WithLabelValues(name).Set(float64(st.HotSpareGPU))
 }
 
 // DeletePool removes metrics for a deleted ResourcePool.

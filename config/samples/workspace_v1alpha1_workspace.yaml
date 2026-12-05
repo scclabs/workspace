@@ -7,6 +7,8 @@ spec:
   storagePools:
   - ceph-fs
   compute:
+    ondemandEnabled: true
+    defaultQueue: ondemand
     guarantees:
     - gpuModel: h800
       rdma: true
@@ -14,13 +16,8 @@ spec:
       borrowLimitGPUs: 8
     spot:
       enabled: true
-      allowTidal: true
-      allowIaaSSpot: false
       borrowLimitByFamily:
         h800-rdma: 16
-    subQueues:
-    - name: eval
-      queueClass: OnDemand
   quota:
     maxPods: 64
     maxStorage: 2Ti

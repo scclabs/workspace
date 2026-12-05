@@ -35,10 +35,13 @@ func TestNames(t *testing.T) {
 	if got := HardwareFamilyKey("cpu", true); got != "cpu" {
 		t.Errorf("HardwareFamilyKey(cpu) = %q", got)
 	}
-	if got := FlavorName("H800", true, ProvisioningTidal); got != "h800-rdma-tidal" {
+	if got := FlavorName("H800", true); got != "h800-rdma" {
 		t.Errorf("FlavorName = %q", got)
 	}
-	if got := FlavorName("rtx-5090", false, ""); got != "rtx-5090-ondemand" {
+	if got := FlavorName("rtx-5090", false); got != "rtx-5090" {
 		t.Errorf("FlavorName default = %q", got)
+	}
+	if got := FlavorName("cpu", false); got != "cpu" {
+		t.Errorf("FlavorName cpu = %q", got)
 	}
 }

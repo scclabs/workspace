@@ -2,4 +2,5 @@
 resources:
 - workspace_v1alpha1_workspace.yaml
 - workspace_v1alpha1_resourcepool.yaml
+- workspace_v1alpha1_namespacequeue.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

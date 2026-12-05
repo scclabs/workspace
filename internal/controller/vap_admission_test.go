@@ -663,8 +663,8 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			ObjectMeta: metav1.ObjectMeta{Name: "vap-test-ws-writer"},
 			Rules: []rbacv1.PolicyRule{{
 				APIGroups: []string{v1.GroupVersion.Group},
-				Resources: []string{"workspaces"},
-				Verbs:     []string{"get", "create", "delete"},
+				Resources: []string{"workspaces", "namespacenetworks", "namespacequotas", "namespacequeues"},
+				Verbs:     []string{"get", "create", "update", "patch", "delete"},
 			}},
 		}
 		wsWriterBinding := &rbacv1.ClusterRoleBinding{
@@ -697,5 +697,72 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(tier1Cli.Create(ctx, plain)).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, plain)) })
+
+		// Tier 1 cannot attach NamespaceQueue to reserved or companion build namespaces.
+		for _, badNS := range []string{"kueue-system", "vap-tier1-plain-target-build"} {
+			err := tier1Cli.Create(ctx, &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: badNS}})
+			Expect(err).To(Satisfy(apierrors.IsForbidden))
+			Expect(err.Error()).To(ContainSubstring("workspace-modular-scope-policy"))
+		}
+
+		// Tier 1 cannot directly create, update, or delete Workspace-owned composite child CRs.
+		ownedNQ := &v1.NamespaceQueue{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "vap-tier1-plain-target",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: v1.GroupVersion.String(),
+					Kind:       naming.OwnerKindWorkspace,
+					Name:       plain.Name,
+					UID:        plain.UID,
+					Controller: new(true),
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, ownedNQ)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ownedNQ)) })
+
+		delErr := tier1Cli.Delete(ctx, ownedNQ)
+		Expect(delErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(delErr.Error()).To(ContainSubstring("workspace-modular-scope-policy"))
+
+		// Without webhook, tenant-policy and workload-queue-policy still block high-priority classes in spot queue.
+		badSpotPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-spot-high-pod",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name": "spot",
+					"kueue.x-k8s.io/managed":    "true",
+					naming.LabelInstanceType:    "cpu-4c16g",
+				},
+			},
+			Spec: corev1.PodSpec{
+				PriorityClassName: naming.PriorityInferHigh,
+				SchedulingGates:   []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:        []corev1.Container{{Name: "app", Image: "ubuntu"}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, badSpotPod)).To(Satisfy(apierrors.IsForbidden))
+
+		badSpotJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-spot-high-job",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name": "spot",
+					naming.LabelInstanceType:    "cpu-4c16g",
+				},
+			},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						RestartPolicy:     corev1.RestartPolicyNever,
+						PriorityClassName: naming.PriorityTrain,
+						Containers:        []corev1.Container{{Name: "app", Image: "ubuntu"}},
+					},
+				},
+			},
+		}
+		Expect(tenantCli.Create(ctx, badSpotJob)).To(Satisfy(apierrors.IsInvalid))
 	})
 })

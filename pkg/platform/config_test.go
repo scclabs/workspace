@@ -259,3 +259,38 @@ defaultQuota:
 		}
 	}
 }
+
+func TestComputeConfigParsing(t *testing.T) {
+	def, err := Parse(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !def.Compute.EffectiveOnDemandEnabled() || def.Compute.EffectiveDefaultQueue() != "ondemand" {
+		t.Fatalf("unexpected default compute config: %+v", def.Compute)
+	}
+
+	tidal, err := Parse([]byte("compute:\n  ondemandEnabled: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tidal.Compute.EffectiveOnDemandEnabled() || tidal.Compute.EffectiveDefaultQueue() != "spot" {
+		t.Fatalf("expected spot-only tidal compute defaults, got %+v", tidal.Compute)
+	}
+
+	spotDef, err := Parse([]byte("compute:\n  defaultQueue: spot\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !spotDef.Compute.EffectiveOnDemandEnabled() || spotDef.Compute.EffectiveDefaultQueue() != "spot" {
+		t.Fatalf("unexpected spot defaultQueue config: %+v", spotDef.Compute)
+	}
+
+	for _, bad := range []string{
+		"compute:\n  defaultQueue: custom\n",
+		"compute:\n  ondemandEnabled: false\n  defaultQueue: ondemand\n",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Fatalf("expected invalid compute config to fail Parse:\n%s", bad)
+		}
+	}
+}

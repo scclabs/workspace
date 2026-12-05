@@ -37,6 +37,7 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -483,10 +484,10 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 		t.Fatalf("expected stray GPU limit stripped on CPU flavor, got %+v", gotRes.Limits)
 	}
 
-	// Workspace defaultInstanceType fallback allows pods without explicit instance-type label.
-	wsFallback := ws.DeepCopy()
-	wsFallback.Spec.Compute = &v1.WorkspaceComputeSpec{DefaultInstanceType: "cpu-4c16g"}
-	cFallback := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, wsFallback, itCPU).Build()
+	// Namespace default-instance-type label fallback allows pods without explicit instance-type label (zero CRD lookup).
+	nsFallback := ns.DeepCopy()
+	nsFallback.Labels[naming.LabelDefaultInstanceType] = "cpu-4c16g"
+	cFallback := fake.NewClientBuilder().WithScheme(s).WithObjects(nsFallback, itCPU).Build()
 	mFallback := &PodMutator{Client: cFallback, Decoder: admission.NewDecoder(s)}
 	respFallback := mFallback.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -1260,12 +1261,12 @@ func TestPodMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 	// Forged workspace.scclabs.dev/* pool toleration is denied.
 	poolTolPod := nativePod.DeepCopy()
 	poolTolPod.Spec.Tolerations = []corev1.Toleration{{
-		Key:      naming.TaintTidalPool,
+		Key:      naming.TaintDedicatedPool,
 		Operator: corev1.TolerationOpExists,
 		Effect:   corev1.TaintEffectNoSchedule,
 	}}
 	if r := admit(poolTolPod); r.Allowed {
-		t.Fatal("expected forged workspace.scclabs.dev/tidal toleration to be denied")
+		t.Fatal("expected forged workspace.scclabs.dev/dedicated toleration to be denied")
 	}
 }
 
@@ -1492,5 +1493,215 @@ func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
 	applyInstanceTypeToPod(presetShmPod, itGPU, false)
 	if got := presetShmPod.Spec.Volumes[0].EmptyDir.SizeLimit; got == nil || got.Value() != existingLimit.Value() {
 		t.Fatalf("existing /dev/shm sizeLimit was overwritten: got %v, want %s", got, existingLimit.String())
+	}
+}
+
+func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
+	s := testScheme(t)
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c16g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("16Gi"),
+		},
+	}
+	// Standalone namespace managed by NamespaceQueue (NO Workspace CR exists at all).
+	nsSpot := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "tidal-ns",
+			Labels: map[string]string{
+				naming.LabelWebhookMutate:       "true",
+				naming.LabelKueueManaged:        "true",
+				naming.LabelDefaultQueue:        naming.SpotQueueName,
+				naming.LabelDefaultInstanceType: "cpu-4c16g",
+			},
+		},
+	}
+	nsOnDemand := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "prod-ns",
+			Labels: map[string]string{
+				naming.LabelWorkspace:           "prod-ns",
+				naming.LabelDefaultQueue:        naming.OndemandQueueName,
+				naming.LabelDefaultInstanceType: "cpu-4c16g",
+			},
+		},
+	}
+	// Namespace without default-queue label falls back to platform compute.defaultQueue=spot.
+	nsPlatformDefault := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fallback-ns",
+			Labels: map[string]string{
+				naming.LabelWebhookMutate:       "true",
+				naming.LabelDefaultInstanceType: "cpu-4c16g",
+			},
+		},
+	}
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data: map[string]string{
+			"config.yaml": "compute:\n  ondemandEnabled: false\n  defaultQueue: spot\n",
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, nsOnDemand, nsPlatformDefault, itCPU, cfgCM).Build()
+	m := &PodMutator{
+		Client:       c,
+		Decoder:      admission.NewDecoder(s),
+		KueueEnabled: true,
+		Config:       &platform.Loader{Reader: c, Namespace: "workspace-system"},
+	}
+
+	admit := func(nsName string, pod *corev1.Pod) admission.Response {
+		raw, err := json.Marshal(pod)
+		if err != nil {
+			t.Fatalf("marshal pod: %v", err)
+		}
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: nsName,
+				UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	// 1. Standalone spot namespace: injects queue-name=spot, queue-class=Spot, priorityClassName=kp-spot-opportunistic.
+	spotPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-spot", Namespace: "tidal-ns"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}
+	resp := admit("tidal-ns", spotPod)
+	if !resp.Allowed {
+		t.Fatalf("expected standalone spot pod allowed, got %+v", resp.Result)
+	}
+	var sawQueueSpot, sawQueueClassSpot, sawSpotPrio bool
+	for _, p := range resp.Patches {
+		if (p.Path == "/metadata/labels/kueue.x-k8s.io~1queue-name" && p.Value == naming.SpotQueueName) ||
+			(p.Path == "/metadata/labels" && fmt.Sprint(p.Value) != "" && strings.Contains(fmt.Sprint(p.Value), "kueue.x-k8s.io/queue-name:spot")) {
+			sawQueueSpot = true
+		}
+		if (p.Path == "/metadata/labels/workspace.scclabs.dev~1queue-class" && p.Value == "Spot") ||
+			(p.Path == "/metadata/labels" && strings.Contains(fmt.Sprint(p.Value), "workspace.scclabs.dev/queue-class:Spot")) {
+			sawQueueClassSpot = true
+		}
+		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
+			sawSpotPrio = true
+		}
+	}
+	if !sawQueueSpot || !sawQueueClassSpot || !sawSpotPrio {
+		t.Fatalf("expected spot queue/class/priority patches, got %+v", resp.Patches)
+	}
+
+	// 2. Submitting high-priority class to spot queue is denied.
+	highPrioSpotPod := spotPod.DeepCopy()
+	highPrioSpotPod.Spec.PriorityClassName = naming.PriorityTrain
+	if r := admit("tidal-ns", highPrioSpotPod); r.Allowed {
+		t.Fatal("expected kp-train in spot queue to be denied")
+	}
+
+	// 3. OnDemand namespace defaults empty priorityClassName to kp-train.
+	odPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-od", Namespace: "prod-ns"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}
+	respOD := admit("prod-ns", odPod)
+	if !respOD.Allowed {
+		t.Fatalf("expected ondemand pod allowed, got %+v", respOD.Result)
+	}
+	var sawTrainPrio bool
+	for _, p := range respOD.Patches {
+		if p.Path == "/spec/priorityClassName" && p.Value == naming.PriorityTrain {
+			sawTrainPrio = true
+		}
+	}
+	if !sawTrainPrio {
+		t.Fatalf("expected ondemand pod default priorityClassName=kp-train, got %+v", respOD.Patches)
+	}
+
+	// 4. Platform compute.defaultQueue=spot fallback when namespace lacks default-queue label.
+	fbPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-fb", Namespace: "fallback-ns"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}
+	respFB := admit("fallback-ns", fbPod)
+	if !respFB.Allowed {
+		t.Fatalf("expected platform-default spot pod allowed, got %+v", respFB.Result)
+	}
+	var sawFBSpotPrio bool
+	for _, p := range respFB.Patches {
+		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
+			sawFBSpotPrio = true
+		}
+	}
+	if !sawFBSpotPrio {
+		t.Fatalf("expected platform defaultQueue=spot to inject kp-spot-opportunistic, got %+v", respFB.Patches)
+	}
+
+	// 5. Child Pod (owned by Job, e.g. from TrainJob) carrying kueue.x-k8s.io/local-queue-name=spot
+	//    gets queue-class=Spot and kp-spot-opportunistic WITHOUT injecting kueue.x-k8s.io/queue-name,
+	//    and rejects high-priority classes smuggled via parent runtime templates.
+	isCtrl := true
+	parentJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "train-node-0", Namespace: "tidal-ns"}}
+	cWithJob := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, itCPU, cfgCM, parentJob).Build()
+	mWithJob := &PodMutator{
+		Client:       cWithJob,
+		Decoder:      admission.NewDecoder(s),
+		KueueEnabled: true,
+		Config:       &platform.Loader{Reader: cWithJob, Namespace: "workspace-system"},
+	}
+	childSpotPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "train-node-0-0",
+			Namespace: "tidal-ns",
+			Labels:    map[string]string{labelKueueLocalQueueName: naming.SpotQueueName},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1", Kind: "Job", Name: "train-node-0", Controller: &isCtrl,
+			}},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}
+	rawChild, _ := json.Marshal(childSpotPod)
+	respChild := mWithJob.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "tidal-ns",
+			UserInfo:  authnv1.UserInfo{Username: saJobController},
+			Object:    runtime.RawExtension{Raw: rawChild},
+		},
+	})
+	if !respChild.Allowed {
+		t.Fatalf("expected child spot pod allowed, got %+v", respChild.Result)
+	}
+	var childClassSpot, childSpotPrio, childInjectedQueueName bool
+	for _, p := range respChild.Patches {
+		if strings.Contains(p.Path, "queue-name") && !strings.Contains(p.Path, "local-queue-name") {
+			childInjectedQueueName = true
+		}
+		if strings.Contains(p.Path, "queue-class") && p.Value == "Spot" {
+			childClassSpot = true
+		}
+		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
+			childSpotPrio = true
+		}
+	}
+	if childInjectedQueueName || !childClassSpot || !childSpotPrio {
+		t.Fatalf("unexpected child spot pod patches (injectedQueue=%v class=%v prio=%v): %+v",
+			childInjectedQueueName, childClassSpot, childSpotPrio, respChild.Patches)
+	}
+
+	childHighPrio := childSpotPod.DeepCopy()
+	childHighPrio.Spec.PriorityClassName = naming.PriorityInferHigh
+	rawChildHigh, _ := json.Marshal(childHighPrio)
+	if r := mWithJob.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "tidal-ns",
+			UserInfo:  authnv1.UserInfo{Username: saJobController},
+			Object:    runtime.RawExtension{Raw: rawChildHigh},
+		},
+	}); r.Allowed {
+		t.Fatal("expected child spot pod with kp-infer-high to be denied")
 	}
 }

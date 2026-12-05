@@ -1,6 +1,7 @@
 package capacity
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func makeReadyH800Node(name string) corev1.Node {
@@ -41,26 +43,33 @@ func TestComputeClusterCapacityHotSpareStates(t *testing.T) {
 	pools := []v1.ResourcePool{{
 		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
 		Spec: v1.ResourcePoolSpec{
-			GPUModel:     "h800",
-			RDMA:         true,
-			Provisioning: v1.ResourcePoolProvisioningOnDemand,
+			GPUModel: "h800",
+			RDMA:     true,
 		},
 	}}
-	ws := []v1.Workspace{{
+
+	// When no tenant holds guaranteed GPUs (pure tidal/spot cluster), defaultHotSpareNodes is not deducted.
+	resNoGuar := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, nil)
+	if len(resNoGuar.Flavors) != 1 || resNoGuar.Flavors[0].Flavor != "h800-rdma" {
+		t.Fatalf("expected single h800-rdma flavor, got %+v", resNoGuar.Flavors)
+	}
+	if resNoGuar.Flavors[0].HotSpareGPUs != 0 || resNoGuar.Flavors[0].EffectiveCohortGPUs != 24 {
+		t.Fatalf("expected 0 hot-spare and 24 cohort GPUs when reservedGPUs==0, got %+v", resNoGuar.Flavors[0])
+	}
+
+	queues := []v1.NamespaceQueue{{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
-		Spec: v1.WorkspaceSpec{
-			Compute: &v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{
-					GPUModel:       "h800",
-					RDMA:           true,
-					GuaranteedGPUs: 12,
-				}},
-			},
+		Spec: v1.NamespaceQueueSpec{
+			Guarantees: []v1.WorkspaceComputeQuota{{
+				GPUModel:       "h800",
+				RDMA:           true,
+				GuaranteedGPUs: 12,
+			}},
 		},
 	}}
 
 	// 24 GPUs - 1 hot-spare node (8 GPUs) = 16 usable; 12 reserved => 4 elastic cohort headroom.
-	res := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, ws)
+	res := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, queues)
 	if !res.InvariantHeld || res.Phase != "Ready" || len(res.Flavors) != 1 {
 		t.Fatalf("unexpected normal capacity result: %+v", res)
 	}
@@ -70,8 +79,8 @@ func TestComputeClusterCapacityHotSpareStates(t *testing.T) {
 	}
 
 	// Reserve 20 GPUs (> 16 usable, <= 24 schedulable) => Degraded, hot-spare consumed.
-	ws[0].Spec.Compute.Guarantees[0].GuaranteedGPUs = 20
-	resDeg := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, ws)
+	queues[0].Spec.Guarantees[0].GuaranteedGPUs = 20
+	resDeg := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, queues)
 	if !resDeg.InvariantHeld || resDeg.Phase != "Degraded" {
 		t.Fatalf("expected Degraded, got %+v", resDeg)
 	}
@@ -80,78 +89,60 @@ func TestComputeClusterCapacityHotSpareStates(t *testing.T) {
 	}
 
 	// Reserve 28 GPUs (> 24 schedulable) => Oversubscribed.
-	ws[0].Spec.Compute.Guarantees[0].GuaranteedGPUs = 28
-	resOver := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, ws)
+	queues[0].Spec.Guarantees[0].GuaranteedGPUs = 28
+	resOver := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, queues)
 	if resOver.InvariantHeld || resOver.Phase != "Oversubscribed" {
 		t.Fatalf("expected Oversubscribed, got %+v", resOver)
 	}
+
+	// External cordon drops node from schedulable cohort capacity.
+	nodes[0].Spec.Unschedulable = true
+	resCordon := ComputeClusterCapacity(ClusterCapacityOptions{}, nodes, pools, nil)
+	if resCordon.Flavors[0].SchedulableGPUs != 16 || resCordon.Flavors[0].EffectiveCohortGPUs != 16 {
+		t.Fatalf("expected cordoned node excluded (16 GPUs), got %+v", resCordon.Flavors[0])
+	}
 }
 
-func TestBuildWorkspaceQueuesWaterfallAndThreshold(t *testing.T) {
+func TestBuildNamespaceQueuesAntiBypassAndSpotOnly(t *testing.T) {
 	nodes := []corev1.Node{makeReadyH800Node("h800-01")}
 	pools := []v1.ResourcePool{
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
-			Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true, Provisioning: v1.ResourcePoolProvisioningOnDemand},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "tidal-h800"},
-			Spec: v1.ResourcePoolSpec{
-				GPUModel:     "h800",
-				RDMA:         true,
-				Provisioning: v1.ResourcePoolProvisioningTidal,
-				Tidal:        &v1.ResourcePoolTidalSpec{},
-			},
-			Status: v1.ResourcePoolStatus{
-				AvailabilityState: v1.ResourcePoolAvailabilityStateOnline,
-				SchedulableNodes:  1,
-				SchedulableGPU:    8,
-			},
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-a100"},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "a100"},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "iaas-h800"},
-			Spec: v1.ResourcePoolSpec{
-				GPUModel:     "h800",
-				RDMA:         true,
-				Provisioning: v1.ResourcePoolProvisioningIaaSSpot,
-				IaaSSpot: &v1.ResourcePoolIaaSSpotSpec{
-					CapGPUs:        16,
-					AdmissionCheck: "kueue-provisioning",
-				},
-			},
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-cpu"},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "cpu"},
 		},
 	}
-	allowTrue := true
+
 	borrow := int32(4)
-	ws := &v1.Workspace{
+	nq := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
-		Spec: v1.WorkspaceSpec{
-			Compute: &v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{
-					GPUModel:        "h800",
-					RDMA:            true,
-					GuaranteedGPUs:  4,
-					BorrowLimitGPUs: &borrow,
-				}},
-				Spot: &v1.WorkspaceSpotQuota{
-					Enabled:             &allowTrue,
-					AllowTidal:          &allowTrue,
-					AllowIaaSSpot:       &allowTrue,
-					BorrowLimitByFamily: map[string]int32{"h800-rdma": 16},
-				},
-				SubQueues: []v1.WorkspaceSubQueue{{
-					Name:                "eval",
-					QueueClass:          "OnDemand",
-					BorrowLimitByFamily: map[string]int32{"h800-rdma": 2},
-				}},
+		Spec: v1.NamespaceQueueSpec{
+			Guarantees: []v1.WorkspaceComputeQuota{{
+				GPUModel:        "h800",
+				RDMA:            true,
+				GuaranteedGPUs:  4,
+				BorrowLimitGPUs: &borrow,
+			}},
+			Spot: &v1.WorkspaceSpotQuota{
+				BorrowLimitByFamily: map[string]int32{"h800-rdma": 16},
 			},
 		},
 	}
 
-	capRes := ComputeClusterCapacity(ClusterCapacityOptions{}, nodes, pools, []v1.Workspace{*ws})
-	qs := BuildWorkspaceQueues(ws, &capRes, pools)
-	if len(qs) != 3 {
-		t.Fatalf("expected 3 queues (ondemand, spot, eval), got %d", len(qs))
+	capRes := ComputeClusterCapacity(ClusterCapacityOptions{}, nodes, pools, []v1.NamespaceQueue{*nq})
+	qs, err := BuildNamespaceQueues(nq, &capRes, pools, platform.ComputeConfig{})
+	if err != nil {
+		t.Fatalf("BuildNamespaceQueues failed: %v", err)
+	}
+	if len(qs) != 2 {
+		t.Fatalf("expected 2 queues (ondemand, spot), got %d", len(qs))
 	}
 
 	od := qs[0]
@@ -161,40 +152,75 @@ func TestBuildWorkspaceQueuesWaterfallAndThreshold(t *testing.T) {
 	if od.BorrowMaxPriorityThreshold == nil || *od.BorrowMaxPriorityThreshold != -100 {
 		t.Fatalf("expected -100 borrow threshold, got %+v", od.BorrowMaxPriorityThreshold)
 	}
-	if len(od.Flavors) != 1 || od.Flavors[0].Name != "h800-rdma-ondemand" || od.Flavors[0].NominalGPU != 4 {
-		t.Fatalf("unexpected ondemand flavors: %+v", od.Flavors)
+	byName := map[string]kf.FlavorQuota{}
+	for _, f := range od.Flavors {
+		byName[f.Name] = f
+	}
+	// h800-rdma is guaranteed with borrowLimit=4.
+	if f := byName["h800-rdma"]; f.NominalGPU != 4 || f.BorrowLimitPtr == nil || *f.BorrowLimitPtr != 4 {
+		t.Fatalf("unexpected h800-rdma ondemand flavor: %+v", f)
+	}
+	// a100 is NOT in guarantees => borrowingLimit MUST be 0 (preventing unlimited borrow bypass!).
+	if f := byName["a100"]; f.NominalGPU != 0 || f.BorrowLimitPtr == nil || *f.BorrowLimitPtr != 0 {
+		t.Fatalf("expected a100 unconfigured GPU flavor to have borrowingLimit=0, got %+v", f)
+	}
+	// cpu is uncapped (BorrowLimitPtr == nil).
+	if f := byName["cpu"]; f.BorrowLimitPtr != nil {
+		t.Fatalf("expected cpu flavor uncapped, got %+v", f)
 	}
 
+	// Spot queue uses the same single hardware family flavor names with Never preemption.
 	sp := qs[1]
-	if sp.Name != naming.SpotQueueName || len(sp.Flavors) != 3 {
-		t.Fatalf("expected 3 waterfall spot flavors, got %+v", sp)
+	if sp.Name != naming.SpotQueueName || sp.WithinClusterQueue != policyNever || sp.BorrowWithinCohortPolicy != policyNever {
+		t.Fatalf("unexpected spot queue: %+v", sp)
 	}
-	if sp.Flavors[0].Name != "h800-rdma-ondemand" || sp.Flavors[1].Name != "h800-rdma-tidal" || sp.Flavors[2].Name != "h800-rdma-iaas-spot" {
-		t.Fatalf("unexpected spot waterfall order: %+v", sp.Flavors)
+	spotByName := map[string]kf.FlavorQuota{}
+	for _, f := range sp.Flavors {
+		spotByName[f.Name] = f
 	}
-	if len(sp.AdmissionChecks) != 1 || sp.AdmissionChecks[0].Name != "kueue-provisioning" {
-		t.Fatalf("expected admissionCheck on spot queue, got %+v", sp.AdmissionChecks)
+	if f := spotByName["h800-rdma"]; f.NominalGPU != 0 || f.BorrowLimitPtr == nil || *f.BorrowLimitPtr != 16 {
+		t.Fatalf("unexpected spot h800-rdma flavor: %+v", f)
+	}
+
+	// Pure tidal/spot-only cluster via platform ComputeConfig{OnDemandEnabled: false}.
+	odDisabled := false
+	tidalCfg := platform.ComputeConfig{OnDemandEnabled: &odDisabled}
+	emptyNQ := &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: "tidal-team"}}
+	spotOnly, err := BuildNamespaceQueues(emptyNQ, &capRes, pools, tidalCfg)
+	if err != nil {
+		t.Fatalf("spot-only BuildNamespaceQueues failed: %v", err)
+	}
+	if len(spotOnly) != 1 || spotOnly[0].Name != naming.SpotQueueName {
+		t.Fatalf("expected only spot queue on tidal cluster, got %+v", spotOnly)
+	}
+	if def := EffectiveDefaultQueue(emptyNQ, spotOnly, tidalCfg); def != naming.SpotQueueName {
+		t.Fatalf("EffectiveDefaultQueue = %q, want spot", def)
+	}
+
+	// Both ondemand and spot disabled => ErrNoQueuesEnabled.
+	spotFalse := false
+	noneNQ := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "none"},
+		Spec: v1.NamespaceQueueSpec{
+			OnDemandEnabled: &odDisabled,
+			Spot:            &v1.WorkspaceSpotQuota{Enabled: &spotFalse},
+		},
+	}
+	if _, err := BuildNamespaceQueues(noneNQ, &capRes, pools, platform.ComputeConfig{}); !errors.Is(err, ErrNoQueuesEnabled) {
+		t.Fatalf("expected ErrNoQueuesEnabled, got %v", err)
 	}
 }
 
-func TestBuildWorkspaceQueuesRestrictedToResourcePools(t *testing.T) {
+func TestBuildNamespaceQueuesRestrictedToResourcePools(t *testing.T) {
 	nodes := []corev1.Node{makeReadyH800Node("h800-01")}
 	pools := []v1.ResourcePool{
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
-			Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true, Provisioning: v1.ResourcePoolProvisioningOnDemand},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
 		},
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "elastic-a100"},
-			Spec:       v1.ResourcePoolSpec{GPUModel: "a100", Provisioning: v1.ResourcePoolProvisioningOnDemand},
-		},
-		{
-			ObjectMeta: metav1.ObjectMeta{Name: "tidal-h800"},
-			Spec: v1.ResourcePoolSpec{
-				GPUModel: "h800", RDMA: true,
-				Provisioning: v1.ResourcePoolProvisioningTidal, Tidal: &v1.ResourcePoolTidalSpec{},
-			},
-			Status: v1.ResourcePoolStatus{AvailabilityState: v1.ResourcePoolAvailabilityStateOnline, SchedulableGPU: 8},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "a100"},
 		},
 	}
 	capRes := ComputeClusterCapacity(ClusterCapacityOptions{}, nodes, pools, nil)
@@ -206,35 +232,27 @@ func TestBuildWorkspaceQueuesRestrictedToResourcePools(t *testing.T) {
 		return out
 	}
 
-	open := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "open"}}
-	qs := BuildWorkspaceQueues(open, &capRes, pools)
-	if got := flavorNames(qs[0].Flavors); !slices.Equal(got, []string{"a100-ondemand", "h800-rdma-ondemand"}) {
+	open := &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: "open"}}
+	qs, err := BuildNamespaceQueues(open, &capRes, pools, platform.ComputeConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := flavorNames(qs[0].Flavors); !slices.Equal(got, []string{"a100", "h800-rdma"}) {
 		t.Fatalf("unrestricted ondemand flavors = %v", got)
 	}
 
-	// Only the h800 on-demand pool: no a100, and no tidal even though spot allows it.
-	limited := &v1.Workspace{
+	limited := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "limited"},
-		Spec:       v1.WorkspaceSpec{ResourcePools: []string{"elastic-h800-rdma"}},
+		Spec:       v1.NamespaceQueueSpec{ResourcePools: []string{"elastic-h800-rdma"}},
 	}
-	qs = BuildWorkspaceQueues(limited, &capRes, pools)
-	if got := flavorNames(qs[0].Flavors); !slices.Equal(got, []string{"h800-rdma-ondemand"}) {
+	qs, err = BuildNamespaceQueues(limited, &capRes, pools, platform.ComputeConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := flavorNames(qs[0].Flavors); !slices.Equal(got, []string{"h800-rdma"}) {
 		t.Fatalf("restricted ondemand flavors = %v", got)
 	}
-	if got := flavorNames(qs[1].Flavors); !slices.Equal(got, []string{"h800-rdma-ondemand"}) {
+	if got := flavorNames(qs[1].Flavors); !slices.Equal(got, []string{"h800-rdma"}) {
 		t.Fatalf("restricted spot flavors = %v", got)
-	}
-
-	// Only the tidal pool: spot gets tidal, on-demand falls back to the CPU flavor.
-	tidalOnly := &v1.Workspace{
-		ObjectMeta: metav1.ObjectMeta{Name: "tidal-only"},
-		Spec:       v1.WorkspaceSpec{ResourcePools: []string{"tidal-h800"}},
-	}
-	qs = BuildWorkspaceQueues(tidalOnly, &capRes, pools)
-	if got := flavorNames(qs[0].Flavors); !slices.Equal(got, []string{"cpu-ondemand"}) {
-		t.Fatalf("tidal-only ondemand flavors = %v", got)
-	}
-	if got := flavorNames(qs[1].Flavors); !slices.Equal(got, []string{"h800-rdma-tidal"}) {
-		t.Fatalf("tidal-only spot flavors = %v", got)
 	}
 }

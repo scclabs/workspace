@@ -152,11 +152,15 @@ func buildNetworkPolicy(
 		for _, n := range extraIngressNS {
 			addNS(n)
 		}
-		if wsName != "" && net.GatewayAccessMode == gatewayDedicatedMode {
+		if net.GatewayAccessMode == gatewayDedicatedMode {
+			labelKey, labelVal := "gateway.scclabs.dev/namespace", ns
+			if wsName != "" {
+				labelKey, labelVal = "gateway.scclabs.dev/workspace", wsName
+			}
 			from = append(from, networkingv1.NetworkPolicyPeer{
 				NamespaceSelector: &metav1.LabelSelector{},
 				PodSelector: &metav1.LabelSelector{
-					MatchLabels: map[string]string{"gateway.scclabs.dev/workspace": wsName},
+					MatchLabels: map[string]string{labelKey: labelVal},
 				},
 			})
 		} else if cfg.Gateway.Enabled() {

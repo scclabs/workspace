@@ -27,6 +27,7 @@ const (
 	NameResourcePool  = "resourcepool"
 	NameNetwork       = "network"
 	NameQuota         = "quota"
+	NameQueue         = "queue"
 	NameAccess        = "access"
 	NameRegistry      = "registry"
 	NameObservability = "observability"
@@ -37,6 +38,7 @@ var allControllerNames = []string{
 	NameResourcePool,
 	NameNetwork,
 	NameQuota,
+	NameQueue,
 	NameAccess,
 	NameRegistry,
 	NameObservability,
@@ -74,6 +76,13 @@ func ParseControllers(raw string, flagSet, enableResourcePool bool) (map[string]
 			return nil, fmt.Errorf("unknown controller %q (valid: %s)", name, DefaultControllersCSV())
 		}
 		enabled[name] = true
+	}
+	if enabled[NameWorkspace] {
+		// Workspace is a composite controller delegating network, quota, and queue
+		// reconciliation to the corresponding atomic Namespace* controllers.
+		enabled[NameNetwork] = true
+		enabled[NameQuota] = true
+		enabled[NameQueue] = true
 	}
 	if !enableResourcePool {
 		enabled[NameResourcePool] = false

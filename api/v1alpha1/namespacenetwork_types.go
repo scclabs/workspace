@@ -21,9 +21,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// NamespaceNetworkSpec configures standalone network isolation and egress policy
-// for an existing Kubernetes Namespace (1:1 mapped by metadata.name).
-// +kubebuilder:validation:XValidation:rule="!has(self.gatewayAccessMode) || size(self.gatewayAccessMode) == 0 || self.gatewayAccessMode == 'Shared'",message="NamespaceNetwork only supports gatewayAccessMode Shared"
+// NamespaceNetworkSpec configures standalone or Workspace-owned network isolation
+// and egress policy for a Kubernetes Namespace (1:1 mapped by metadata.name).
 // +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0))",message="egressAllowCIDRs and egressAllowDomains must be empty when egressMode is DenyAll"
 type NamespaceNetworkSpec struct {
 	WorkspaceNetworkSpec `json:",inline"`

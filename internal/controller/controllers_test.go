@@ -44,8 +44,16 @@ func TestParseControllers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !netOnly[NameNetwork] || !netOnly[NameQuota] || netOnly[NameWorkspace] || netOnly[NameAccess] {
+	if !netOnly[NameNetwork] || !netOnly[NameQuota] || netOnly[NameWorkspace] || netOnly[NameQueue] || netOnly[NameAccess] {
 		t.Errorf("unexpected controller map: %+v", netOnly)
+	}
+
+	wsComp, err := ParseControllers("workspace", true, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !wsComp[NameWorkspace] || !wsComp[NameNetwork] || !wsComp[NameQuota] || !wsComp[NameQueue] || wsComp[NameResourcePool] {
+		t.Errorf("workspace composite auto-enables network/quota/queue: %+v", wsComp)
 	}
 
 	if _, err := ParseControllers("network,bogus", true, true); err == nil {

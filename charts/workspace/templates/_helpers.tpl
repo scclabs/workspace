@@ -187,12 +187,18 @@ system:serviceaccount:workspace-system:,system:serviceaccount:devbox-system:,sys
 {{- $name := .name -}}
 {{- $ctx := .context -}}
 {{- $c := $ctx.Values.controllers | default dict -}}
+{{- $wsEnabled := true -}}
+{{- if and (hasKey $c "workspace") (not (kindIs "invalid" $c.workspace)) -}}
+{{-   $wsEnabled = $c.workspace -}}
+{{- end -}}
 {{- if eq $name "resourcepool" -}}
 {{-   if and (hasKey $c "resourcePool") (not (kindIs "invalid" $c.resourcePool)) -}}
 {{-     printf "%t" $c.resourcePool -}}
 {{-   else -}}
 {{-     include "workspace.resourcePoolEnabled" $ctx -}}
 {{-   end -}}
+{{- else if and $wsEnabled (or (eq $name "network") (eq $name "quota") (eq $name "queue")) -}}
+true
 {{- else if hasKey $c $name -}}
 {{-   if kindIs "invalid" (index $c $name) -}}
 true
@@ -206,7 +212,7 @@ true
 
 {{- define "workspace.controllersCSV" -}}
 {{- $enabled := list -}}
-{{- range $name := list "workspace" "resourcepool" "network" "quota" "access" "registry" "observability" -}}
+{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "access" "registry" "observability" -}}
 {{-   if eq (include "workspace.controllerEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}
@@ -215,7 +221,9 @@ true
 {{- end }}
 
 {{- define "workspace.webhookEnabled" -}}
-{{- if and .Values.webhook.enabled (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") -}}
+{{- $ws := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" -}}
+{{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" -}}
+{{- if and .Values.webhook.enabled (or $ws $queue) -}}
 true
 {{- else -}}
 false

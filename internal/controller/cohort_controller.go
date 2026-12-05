@@ -19,8 +19,12 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,15 +41,16 @@ import (
 )
 
 // CohortProjectionReconciler computes cluster-wide N+1 hot-spare capacity across
-// Nodes, ResourcePools, and Workspaces, and projects Kueue ResourceFlavors plus
-// the single cluster root Cohort ("root-gpu-pool").
+// Nodes, ResourcePools, and NamespaceQueues (the single source of truth for
+// guaranteed quotas), and projects single-tier hardware-family Kueue ResourceFlavors
+// plus the single cluster root Cohort ("root-gpu-pool").
 type CohortProjectionReconciler struct {
 	client.Client
 	Config *platform.Loader
 }
 
 // +kubebuilder:rbac:groups="",resources=nodes;configmaps,verbs=get;list;watch
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools;workspaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools;namespacequeues,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors;cohorts,verbs=get;list;watch;create;update;patch;delete
 
 // SetupWithManager registers the cohort projection reconciler.
@@ -65,7 +70,7 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Watches(&corev1.Node{}, mapToRoot).
 		Watches(&v1.ResourcePool{}, mapToRoot).
-		Watches(&v1.Workspace{}, mapToRoot).
+		Watches(&v1.NamespaceQueue{}, mapToRoot).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
 		Named("cohort-projection").
 		Complete(r)
@@ -75,7 +80,6 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // the root Cohort ("root-gpu-pool"). It is only registered when Kueue v1beta2 is
 // installed and enabled.
 func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
-
 	var (
 		defaultHotSpare int32
 		rdmaCfg         platform.InstanceTypeRDMA
@@ -90,9 +94,9 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	}
 
 	var (
-		nodes      corev1.NodeList
-		pools      v1.ResourcePoolList
-		workspaces v1.WorkspaceList
+		nodes  corev1.NodeList
+		pools  v1.ResourcePoolList
+		queues v1.NamespaceQueueList
 	)
 	if err := r.List(ctx, &nodes); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
@@ -100,14 +104,15 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	if err := r.List(ctx, &pools); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list resourcepools: %w", err)
 	}
-	if err := r.List(ctx, &workspaces); err != nil {
-		return ctrl.Result{}, fmt.Errorf("list workspaces: %w", err)
+	if err := r.List(ctx, &queues); err != nil && !meta.IsNoMatchError(err) {
+		return ctrl.Result{}, fmt.Errorf("list namespacequeues: %w", err)
 	}
 
 	opts := capacity.ClusterCapacityOptions{DefaultHotSpareNodes: defaultHotSpare}
-	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, workspaces.Items)
+	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, queues.Items)
 
 	cohortFlavors := make([]kf.FlavorQuota, 0, len(res.Projections))
+	desiredFlavors := make(map[string]bool, len(res.Projections))
 	for _, proj := range res.Projections {
 		poolName := ""
 		if proj.OwningPool != nil {
@@ -117,6 +122,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		if err := apply(ctx, r.Client, rf); err != nil {
 			return ctrl.Result{}, fmt.Errorf("apply ResourceFlavor %s: %w", proj.Name, err)
 		}
+		desiredFlavors[proj.Name] = true
 		cohortFlavors = append(cohortFlavors, kf.FlavorQuota{
 			Name:       proj.Name,
 			NominalGPU: proj.EffectiveCohortGPUs,
@@ -127,5 +133,47 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	if err := apply(ctx, r.Client, kf.RootCohort(naming.RootCohort, cohortFlavors, extraResources...)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("apply Cohort %s: %w", naming.RootCohort, err)
 	}
+
+	if err := r.pruneLegacyFlavors(ctx, desiredFlavors); err != nil {
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{}, nil
+}
+
+// pruneLegacyFlavors removes pre-0.22.0 operator-managed ResourceFlavors suffixed
+// with -ondemand, -tidal, or -iaas-spot once superseded by single-tier hardware
+// family flavors. If Kueue holds a resource-in-use finalizer while old workloads
+// drain, Delete marks the flavor Terminating without interrupting running Pods.
+func (r *CohortProjectionReconciler) pruneLegacyFlavors(ctx context.Context, desired map[string]bool) error {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ResourceFlavorList"))
+	if err := r.List(ctx, list, client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy}); err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("list managed ResourceFlavors: %w", err)
+	}
+	for i := range list.Items {
+		rf := &list.Items[i]
+		name := rf.GetName()
+		if desired[name] || !rf.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		if !hasLegacyFlavorSuffix(name) {
+			continue
+		}
+		if err := r.Delete(ctx, rf); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete legacy ResourceFlavor %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func hasLegacyFlavorSuffix(name string) bool {
+	for _, suf := range naming.LegacyFlavorSuffixes {
+		if strings.HasSuffix(name, suf) {
+			return true
+		}
+	}
+	return false
 }

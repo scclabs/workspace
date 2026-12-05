@@ -49,10 +49,13 @@ spec:
 | 标签 | 值 | 控制对象 | 写入方 |
 | --- | --- | --- | --- |
 | `workspace.scclabs.dev/name` | `<ws>` | 表示该 NS 由 `Workspace` 全量托管，用于归属与互斥 | `Workspace` 控制器 |
-| `workspace.scclabs.dev/network-isolated` | `"true"` | 参与东西向隔离判定 | `Workspace` / `NamespaceNetwork` 控制器 |
-| `workspace.scclabs.dev/webhook-mutate` | `"true"` | 启用 2 个 Mutating Webhook（规格与默认队列注入） | `Workspace` 控制器 / 管理员 |
+| `workspace.scclabs.dev/network-isolated` | `"true"` | 参与东西向隔离判定 | `NamespaceNetwork` 控制器 |
+| `workspace.scclabs.dev/webhook-mutate` | `"true"` | 启用 2 个 Mutating Webhook（规格与默认队列注入） | `Workspace` / `NamespaceQueue` 控制器 / 管理员 |
 | `workspace.scclabs.dev/security-policy` | `"enforce"` | 启用租户零信任 VAP（除 `workload-queue` 外的全部策略） | `Workspace` 控制器 / 管理员 |
-| `workspace.scclabs.dev/kueue-managed` | `"true"` | 启用 `workload-queue-policy` VAP | `Workspace` 控制器 / 管理员 |
+| `workspace.scclabs.dev/kueue-managed` | `"true"` | 启用 `workload-queue-policy` VAP | `Workspace` / `NamespaceQueue` 控制器 / 管理员 |
+| `workspace.scclabs.dev/default-queue` | `<queue>` | Webhook 零 CRD 查询读取的默认队列（如 `ondemand` / `spot`） | `Workspace` / `NamespaceQueue` 控制器 |
+| `workspace.scclabs.dev/default-instance-type` | `<it>` | Webhook 零 CRD 查询读取的兜底规格（配置非空时写入） | `Workspace` / `NamespaceQueue` 控制器 |
+| `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（独立 `NamespaceQueue` 缺省补 `Optional`） | `Workspace` / `NamespaceQueue` 控制器 / 管理员 |
 | `workspace.scclabs.dev/access-enabled` | `"true"` | 允许 `NamespaceAccess` 对该存量 NS 生效 | 集群管理员 |
 
 为存量 Namespace 按需开启安全护栏时，**必须成对打标**（否则缺失 `instance-type-policy` 将按 `Strict` 要求所有 Pod 声明 `InstanceType`）：
@@ -76,7 +79,9 @@ kubectl label ns team-alpha \
   - `secret-policy`：防止非授信主体创建、篡改或删除带 `app.kubernetes.io/managed-by in ['workspace','devbox']` 标签的平台托管 Secret。
   - `namespace-label-guard`：限制仅 Manager SA、`clusterAdminGroups` 与 `clusterAdminUsers` 可变更 Namespace 上的 `workspace.scclabs.dev/*` 标签（信息性标签 `workspace.scclabs.dev/identity` 除外）。
   - `workspace-adopt-scope-policy`：仅集群管理员可设置 `Workspace.spec.adoptExistingNamespace=true`，阻止 Tier 1 平台管理员借此纳管非授权 Namespace。
+  - `workspace-modular-scope-policy`：阻止 Tier 1 平台管理员将 `NamespaceNetwork`/`NamespaceQuota`/`NamespaceQueue`/`NamespaceAccess` 挂载到系统/保留/`*-build` 命名空间，或直接篡改/删除 `Workspace` Composite 托管的子 CR。
   - `workspace-platform-rb-scope-policy`：限制 Tier 1 平台管理员仅能在 `Workspace` 托管的 Namespace 内绑定身份命名空间的 SA。
+  - `spot` 队列优先级双保险：`PodMutator`/`WorkloadMutator` 与 `tenant-policy`/`workload-queue-policy` VAP 均禁止在 `spot` 队列声明高优先级（`kp-infer-high`/`kp-devbox`/`kp-train`），缺省自动对齐 `kp-spot-opportunistic`。
 
 ---
 

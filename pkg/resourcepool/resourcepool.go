@@ -1,6 +1,5 @@
 // Package resourcepool provides pure physical ResourcePool helpers:
-// provisioning classification, ownership-tracked node taint reconciliation,
-// Tidal availability evaluation, and per-node capacity/slot accounting.
+// ownership-tracked node taint reconciliation and per-node capacity/slot accounting.
 package resourcepool
 
 import (
@@ -15,57 +14,9 @@ import (
 )
 
 const (
-	valueTrue = "true"
 	gib       = int64(1) << 30
 	milliCore = int64(1000)
 )
-
-// EffectiveProvisioning resolves the canonical provisioning tier of spec
-// ("ondemand", "tidal", or "iaas-spot").
-func EffectiveProvisioning(spec *v1.ResourcePoolSpec) string {
-	if spec == nil {
-		return naming.ProvisioningOnDemand
-	}
-	if p := strings.TrimSpace(string(spec.Provisioning)); p != "" {
-		return p
-	}
-	if IsTidalPoolSpec(spec) {
-		return naming.ProvisioningTidal
-	}
-	return naming.ProvisioningOnDemand
-}
-
-// EffectivePoolSpec returns a copy of pool.Spec with implicit provisioning taints
-// materialized when nodeSelector is configured.
-func EffectivePoolSpec(pool *v1.ResourcePool) v1.ResourcePoolSpec {
-	if pool == nil {
-		return v1.ResourcePoolSpec{}
-	}
-	out := *pool.Spec.DeepCopy()
-	if len(out.NodeSelector) == 0 {
-		return out
-	}
-	switch EffectiveProvisioning(&out) {
-	case naming.ProvisioningTidal:
-		out.Taints = appendPoolTaintIfMissing(out.Taints, naming.TaintTidalPool, pool.Name)
-	case naming.ProvisioningIaaSSpot:
-		out.Taints = appendPoolTaintIfMissing(out.Taints, naming.TaintIaaSSpotPool, valueTrue)
-	}
-	return out
-}
-
-func appendPoolTaintIfMissing(taints []v1.ResourcePoolTaint, key, value string) []v1.ResourcePoolTaint {
-	for _, t := range taints {
-		if t.Key == key && t.Value == value {
-			return taints
-		}
-	}
-	return append(taints, v1.ResourcePoolTaint{
-		Key:    key,
-		Value:  value,
-		Effect: string(corev1.TaintEffectNoSchedule),
-	})
-}
 
 // ParseManagedPoolTaints decodes the per-pool taint ownership JSON annotation on a Node.
 func ParseManagedPoolTaints(raw string) map[string][]v1.ResourcePoolTaint {
@@ -171,7 +122,7 @@ func SameTaint(a corev1.Taint, b v1.ResourcePoolTaint) bool {
 	return a.Key == b.Key && a.Value == b.Value && string(a.Effect) == eff
 }
 
-// IsReclaimableSpotPod reports whether a pod is low-priority Spot/Tidal capacity
+// IsReclaimableSpotPod reports whether a pod is low-priority Spot capacity
 // that OnDemand workloads may preempt and reclaim.
 func IsReclaimableSpotPod(p *corev1.Pod) bool {
 	if p == nil {
@@ -202,7 +153,7 @@ type NodeAllocationStats struct {
 
 // SummarizeNodeAllocation computes allocated and reclaimable resources on node across pods.
 func SummarizeNodeAllocation(
-	node *corev1.Node, pods []corev1.Pod, isOnDemandPool bool,
+	node *corev1.Node, pods []corev1.Pod,
 ) (NodeAllocationStats, v1.ResourcePoolNodeSlot) {
 	var (
 		stats           NodeAllocationStats
@@ -223,7 +174,7 @@ func SummarizeNodeAllocation(
 		stats.AllocGPU += gpuReq
 		usedMilliCPU += milliCPU
 		usedMemBytes += memBytes
-		if isOnDemandPool && IsReclaimableSpotPod(p) {
+		if IsReclaimableSpotPod(p) {
 			stats.ReclaimGPU += gpuReq
 			reclaimMilliCPU += milliCPU
 			reclaimMemBytes += memBytes

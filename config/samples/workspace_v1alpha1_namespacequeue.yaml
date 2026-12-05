@@ -1,0 +1,11 @@
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: NamespaceQueue
+metadata:
+  name: tidal-team
+spec:
+  ondemandEnabled: false
+  defaultQueue: spot
+  spot:
+    enabled: true
+    borrowLimitByFamily:
+      5090-rdma: 16

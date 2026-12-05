@@ -42,11 +42,13 @@ import (
 func TestWorkloadMutatorJobAndRDMA(t *testing.T) {
 	s := testScheme(t)
 	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
-	}
-	ws := &v1.Workspace{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
-		Status:     v1.WorkspaceStatus{Namespace: "team-a", LocalQueue: naming.SpotQueueName},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-a",
+			Labels: map[string]string{
+				naming.LabelWorkspace:    "team-a",
+				naming.LabelDefaultQueue: naming.SpotQueueName,
+			},
+		},
 	}
 	itRDMA := &v1.InstanceType{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpu-h800-8x"},
@@ -74,7 +76,7 @@ func TestWorkloadMutatorJobAndRDMA(t *testing.T) {
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itRDMA, itSub).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itRDMA, itSub).Build()
 	m := &WorkloadMutator{Client: c, KueueEnabled: true}
 
 	// Job with top-level instance-type & rdma=true, empty resources, and no queue-name.
@@ -160,17 +162,14 @@ func TestWorkloadMutatorJobAndRDMA(t *testing.T) {
 func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 	s := testScheme(t)
 	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
-	}
-	ws := &v1.Workspace{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
-		Spec: v1.WorkspaceSpec{
-			Compute: &v1.WorkspaceComputeSpec{
-				DefaultQueue:        "eval",
-				DefaultInstanceType: "cpu-4c16g",
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-a",
+			Labels: map[string]string{
+				naming.LabelWorkspace:           "team-a",
+				naming.LabelDefaultQueue:        naming.SpotQueueName,
+				naming.LabelDefaultInstanceType: "cpu-4c16g",
 			},
 		},
-		Status: v1.WorkspaceStatus{Namespace: "team-a", LocalQueue: "eval"},
 	}
 	itCPU := &v1.InstanceType{
 		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c16g"},
@@ -180,7 +179,7 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU).Build()
 	m := &WorkloadMutator{Client: c}
 
 	jobSet := map[string]any{
@@ -294,7 +293,7 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 			},
 		},
 	}
-	cTrain := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU, itGPU).Build()
+	cTrain := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU, itGPU).Build()
 	mTrain := &WorkloadMutator{Client: cTrain}
 	trainJob := map[string]any{
 		"apiVersion": "trainer.kubeflow.org/v1alpha1",
@@ -1094,18 +1093,18 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 		t.Fatal("expected Deployment with NVIDIA_VISIBLE_DEVICES env to be denied")
 	}
 
-	// Tenant Job with forged workspace.scclabs.dev/tidal toleration is denied;
+	// Tenant Job with forged workspace.scclabs.dev/dedicated toleration is denied;
 	// Kueue controller patching it when KueueEnabled=true is allowed.
-	tidalJob := map[string]any{
+	poolJob := map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
-		"metadata":   map[string]any{"name": "tidal-sneak", "namespace": "oss-ai"},
+		"metadata":   map[string]any{"name": "pool-sneak", "namespace": "oss-ai"},
 		"spec": map[string]any{
 			"template": map[string]any{
 				"spec": map[string]any{
 					"restartPolicy": "Never",
 					"tolerations": []any{map[string]any{
-						"key":      naming.TaintTidalPool,
+						"key":      naming.TaintDedicatedPool,
 						"operator": "Exists",
 						"effect":   "NoSchedule",
 					}},
@@ -1114,26 +1113,26 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 			},
 		},
 	}
-	if r := admitAs("alice@example.com", tidalJob); r.Allowed {
-		t.Fatal("expected tenant Job with workspace.scclabs.dev/tidal toleration to be denied")
+	if r := admitAs("alice@example.com", poolJob); r.Allowed {
+		t.Fatal("expected tenant Job with workspace.scclabs.dev/dedicated toleration to be denied")
 	}
 	m.KueueEnabled = true
-	if r := admitAs("system:serviceaccount:kueue-system:kueue-controller-manager", tidalJob); !r.Allowed {
-		t.Fatalf("expected kueue-system controller to be allowed to patch tidal toleration, got %+v", r.Result)
+	if r := admitAs("system:serviceaccount:kueue-system:kueue-controller-manager", poolJob); !r.Allowed {
+		t.Fatalf("expected kueue-system controller to be allowed to patch dedicated pool toleration, got %+v", r.Result)
 	}
 
-	// Subsequent UPDATE by tenant or job-controller keeping existing Kueue-injected tidal toleration is allowed,
+	// Subsequent UPDATE by tenant or job-controller keeping existing Kueue-injected toleration is allowed,
 	// while adding a new pool toleration on UPDATE is denied.
-	rawOld, _ := json.Marshal(tidalJob)
+	rawOld, _ := json.Marshal(poolJob)
 	updatedJob := map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
 		"metadata": map[string]any{
-			"name":      "tidal-sneak",
+			"name":      "pool-sneak",
 			"namespace": "oss-ai",
 			"labels":    map[string]any{"user-tag": "v1"},
 		},
-		"spec": tidalJob["spec"],
+		"spec": poolJob["spec"],
 	}
 	rawUpdated, _ := json.Marshal(updatedJob)
 	if r := m.Handle(context.Background(), admission.Request{
@@ -1145,20 +1144,20 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 			Object:    runtime.RawExtension{Raw: rawUpdated},
 		},
 	}); !r.Allowed {
-		t.Fatalf("expected UPDATE keeping existing Kueue tidal toleration to be allowed, got %+v", r.Result)
+		t.Fatalf("expected UPDATE keeping existing Kueue dedicated toleration to be allowed, got %+v", r.Result)
 	}
 
 	addedTolJob := map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
-		"metadata":   map[string]any{"name": "tidal-sneak", "namespace": "oss-ai"},
+		"metadata":   map[string]any{"name": "pool-sneak", "namespace": "oss-ai"},
 		"spec": map[string]any{
 			"template": map[string]any{
 				"spec": map[string]any{
 					"restartPolicy": "Never",
 					"tolerations": []any{
-						map[string]any{"key": naming.TaintTidalPool, "operator": "Exists", "effect": "NoSchedule"},
-						map[string]any{"key": naming.TaintIaaSSpotPool, "operator": "Exists", "effect": "NoSchedule"},
+						map[string]any{"key": naming.TaintDedicatedPool, "operator": "Exists", "effect": "NoSchedule"},
+						map[string]any{"key": "workspace.scclabs.dev/custom-pool", "operator": "Exists", "effect": "NoSchedule"},
 					},
 					"containers": []any{map[string]any{"name": "app", "image": "ubuntu"}},
 				},
@@ -1175,7 +1174,7 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 			Object:    runtime.RawExtension{Raw: rawAddedTol},
 		},
 	}); r.Allowed {
-		t.Fatal("expected UPDATE adding new workspace.scclabs.dev/iaas-spot toleration as tenant to be denied")
+		t.Fatal("expected UPDATE adding new workspace.scclabs.dev/custom-pool toleration as tenant to be denied")
 	}
 
 	// tidal-draining is unconditionally forbidden even for kueue-system.
@@ -1572,5 +1571,216 @@ func TestWorkloadMutatorKueueUpdatePreservesPlatformMetadata(t *testing.T) {
 	}
 	if r := admit(newJob(false, map[string]any{"devbox.scclabs.dev/extra": "x"}), newJob(true, nil)); r.Allowed {
 		t.Fatal("expected UPDATE adding a new devbox.scclabs.dev/* label to be denied")
+	}
+}
+
+func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
+	s := testScheme(t)
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c16g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("16Gi"),
+		},
+	}
+	nsSpot := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "tidal-team",
+			Labels: map[string]string{
+				naming.LabelWebhookMutate:       "true",
+				naming.LabelKueueManaged:        "true",
+				naming.LabelDefaultQueue:        naming.SpotQueueName,
+				naming.LabelDefaultInstanceType: "cpu-4c16g",
+			},
+		},
+	}
+	nsOD := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "prod-team",
+			Labels: map[string]string{
+				naming.LabelWorkspace:           "prod-team",
+				naming.LabelDefaultQueue:        naming.OndemandQueueName,
+				naming.LabelDefaultInstanceType: "cpu-4c16g",
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, nsOD, itCPU).Build()
+	m := &WorkloadMutator{Client: c, KueueEnabled: true}
+
+	admitCreate := func(nsName string, obj map[string]any) admission.Response {
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatalf("marshal obj: %v", err)
+		}
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: nsName,
+				UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	makeJob := func(nsName, prio string) map[string]any {
+		podSpec := map[string]any{
+			"restartPolicy": "Never",
+			"containers":    []any{map[string]any{"name": "app", "image": "ubuntu"}},
+		}
+		if prio != "" {
+			podSpec["priorityClassName"] = prio
+		}
+		return map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "Job",
+			"metadata":   map[string]any{"name": "train-1", "namespace": nsName},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": map[string]any{},
+					"spec":     podSpec,
+				},
+			},
+		}
+	}
+
+	// 1. Spot Job gets queue-name=spot, top-level + template queue-class=Spot, and priorityClassName=kp-spot-opportunistic.
+	respSpot := admitCreate("tidal-team", makeJob("tidal-team", ""))
+	if !respSpot.Allowed {
+		t.Fatalf("expected spot job allowed, got %+v", respSpot.Result)
+	}
+	var sawSpotQueue, sawTopClass, sawTmplClass, sawSpotPrio bool
+	for _, p := range respSpot.Patches {
+		v := fmt.Sprint(p.Value)
+		if p.Path == "/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/queue-name:spot") {
+			sawSpotQueue = true
+		}
+		if p.Path == "/metadata/labels" && strings.Contains(v, "workspace.scclabs.dev/queue-class:Spot") {
+			sawTopClass = true
+		}
+		if p.Path == "/spec/template/metadata/labels" && strings.Contains(v, "workspace.scclabs.dev/queue-class:Spot") {
+			sawTmplClass = true
+		}
+		if p.Path == "/spec/template/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
+			sawSpotPrio = true
+		}
+	}
+	if !sawSpotQueue || !sawTopClass || !sawTmplClass || !sawSpotPrio {
+		t.Fatalf("expected spot queue/class/priority patches, got %+v", respSpot.Patches)
+	}
+
+	// 2. Spot Job with explicit kp-train is denied.
+	if r := admitCreate("tidal-team", makeJob("tidal-team", naming.PriorityTrain)); r.Allowed {
+		t.Fatal("expected spot Job with kp-train priorityClassName to be denied")
+	}
+
+	// 3. Spot DevBox gets queue-name=spot and workspace.scclabs.dev/queue-class=Spot.
+	devbox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata":   map[string]any{"name": "db-spot", "namespace": "tidal-team"},
+		"spec":       map[string]any{"image": "ubuntu"},
+	}
+	respDB := admitCreate("tidal-team", devbox)
+	if !respDB.Allowed {
+		t.Fatalf("expected spot DevBox allowed, got %+v", respDB.Result)
+	}
+	var sawDBQueue, sawDBClass bool
+	for _, p := range respDB.Patches {
+		v := fmt.Sprint(p.Value)
+		if p.Path == "/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/queue-name:spot") {
+			sawDBQueue = true
+		}
+		if p.Path == "/metadata/labels" && strings.Contains(v, "workspace.scclabs.dev/queue-class:Spot") {
+			sawDBClass = true
+		}
+	}
+	if !sawDBQueue || !sawDBClass {
+		t.Fatalf("expected DevBox spot queue + queue-class patches, got %+v", respDB.Patches)
+	}
+
+	// 4. OnDemand Job gets default priorityClassName=kp-train on CREATE, keeps kp-infer-high if set,
+	//    and does NOT mutate immutable template priorityClassName on UPDATE.
+	respOD := admitCreate("prod-team", makeJob("prod-team", ""))
+	if !respOD.Allowed {
+		t.Fatalf("expected ondemand Job allowed, got %+v", respOD.Result)
+	}
+	var sawTrainPrio bool
+	for _, p := range respOD.Patches {
+		if p.Path == "/spec/template/spec/priorityClassName" && p.Value == naming.PriorityTrain {
+			sawTrainPrio = true
+		}
+	}
+	if !sawTrainPrio {
+		t.Fatalf("expected ondemand Job default kp-train, got %+v", respOD.Patches)
+	}
+
+	respInfer := admitCreate("prod-team", makeJob("prod-team", naming.PriorityInferHigh))
+	if !respInfer.Allowed {
+		t.Fatalf("expected ondemand Job with kp-infer-high allowed, got %+v", respInfer.Result)
+	}
+	for _, p := range respInfer.Patches {
+		if p.Path == "/spec/template/spec/priorityClassName" {
+			t.Fatalf("expected explicit kp-infer-high not overwritten, got patch %+v", p)
+		}
+	}
+
+	existingJob := makeJob("prod-team", "")
+	existingJob["metadata"].(map[string]any)["labels"] = map[string]any{
+		labelKueueQueueName:      naming.OndemandQueueName,
+		naming.LabelInstanceType: "cpu-4c16g",
+	}
+	rawExisting, _ := json.Marshal(existingJob)
+	respUpd := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Namespace: "prod-team",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			Object:    runtime.RawExtension{Raw: rawExisting},
+			OldObject: runtime.RawExtension{Raw: rawExisting},
+		},
+	})
+	if !respUpd.Allowed {
+		t.Fatalf("expected UPDATE of legacy Job without priorityClassName allowed, got %+v", respUpd.Result)
+	}
+	for _, p := range respUpd.Patches {
+		if p.Path == "/spec/template/spec/priorityClassName" {
+			t.Fatalf("UPDATE must not mutate immutable Job template priorityClassName, got patch %+v", p)
+		}
+	}
+
+	// 5. TrainJob in spot queue rejects high-priority priorityClassName in both podTemplateOverrides and runtimePatches.
+	spotTrainOverride := map[string]any{
+		"apiVersion": "trainer.kubeflow.org/v1alpha1",
+		"kind":       "TrainJob",
+		"metadata":   map[string]any{"name": "tj-bad-ov", "namespace": "tidal-team"},
+		"spec": map[string]any{
+			"runtimeRef": map[string]any{"name": "torch-distributed"},
+			"podTemplateOverrides": []any{map[string]any{
+				"spec": map[string]any{"priorityClassName": naming.PriorityInferHigh},
+			}},
+		},
+	}
+	if r := admitCreate("tidal-team", spotTrainOverride); r.Allowed {
+		t.Fatal("expected spot TrainJob with kp-infer-high in podTemplateOverrides to be denied")
+	}
+
+	spotTrainPatch := map[string]any{
+		"apiVersion": "trainer.kubeflow.org/v1alpha1",
+		"kind":       "TrainJob",
+		"metadata":   map[string]any{"name": "tj-bad-patch", "namespace": "tidal-team"},
+		"spec": map[string]any{
+			"runtimeRef": map[string]any{"name": "torch-distributed"},
+			"runtimePatches": []any{map[string]any{
+				"manager": "user",
+				"trainingRuntimeSpec": map[string]any{
+					"template": map[string]any{
+						"spec": map[string]any{"priorityClassName": naming.PriorityTrain},
+					},
+				},
+			}},
+		},
+	}
+	if r := admitCreate("tidal-team", spotTrainPatch); r.Allowed {
+		t.Fatal("expected spot TrainJob with kp-train in runtimePatches to be denied")
 	}
 }
