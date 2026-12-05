@@ -29,6 +29,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -320,6 +322,46 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			},
 		}
 		Expect(tenantCli.Create(ctx, nriDeploy)).To(Satisfy(apierrors.IsForbidden))
+
+		// A platform-created Deployment carrying overlay.nri.scclabs.dev/* stays updatable by
+		// non-trusted controllers as long as the keys are unchanged; changing them is rejected.
+		Expect(devboxCli.Create(ctx, nriDeploy)).To(Succeed())
+		scaled := &appsv1.Deployment{}
+		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(nriDeploy), scaled)).To(Succeed())
+		scaled.Spec.Replicas = ptr.To[int32](0)
+		Expect(kueueCli.Update(ctx, scaled)).To(Succeed())
+		tampered := &appsv1.Deployment{}
+		Expect(tenantCli.Get(ctx, client.ObjectKeyFromObject(nriDeploy), tampered)).To(Succeed())
+		tampered.Spec.Template.Annotations["overlay.nri.scclabs.dev/mount.app"] = "/etc"
+		Expect(tenantCli.Update(ctx, tampered)).To(Satisfy(apierrors.IsForbidden))
+
+		// Platform-created helper Job (e.g. DevBoxCommit build) can be unsuspended by Kueue,
+		// while tenants still cannot create helper-labelled Jobs.
+		helperJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "commit-build", Namespace: testWS,
+				Labels: map[string]string{
+					"devbox.scclabs.dev/workload-role": "helper",
+					"kueue.x-k8s.io/queue-name":        "ondemand",
+				},
+			},
+			Spec: batchv1.JobSpec{
+				Suspend: new(true),
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"devbox.scclabs.dev/workload-role": "helper"}},
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers:    []corev1.Container{{Name: "build", Image: "ubuntu"}},
+					},
+				},
+			},
+		}
+		Expect(tenantCli.Create(ctx, helperJob.DeepCopy())).To(Satisfy(apierrors.IsForbidden))
+		Expect(devboxCli.Create(ctx, helperJob)).To(Succeed())
+		unsuspend := &batchv1.Job{}
+		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperJob), unsuspend)).To(Succeed())
+		unsuspend.Spec.Suspend = new(false)
+		Expect(kueueCli.Update(ctx, unsuspend)).To(Succeed())
 	})
 
 	It("hardens DevBox CR admission via devbox-hardening-policy", func() {

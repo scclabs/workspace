@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -1496,5 +1497,80 @@ func TestWorkloadMutatorDevBoxHardeningOverlayNRIAndCapabilities(t *testing.T) {
 	}
 	if r := admit(admissionv1.Create, "team-opt", "alice@example.com", validOptDevBox, nil); !r.Allowed {
 		t.Fatalf("expected Optional DevBox within guardrails allowed, got %+v", r.Result)
+	}
+}
+
+func TestWorkloadMutatorKueueUpdatePreservesPlatformMetadata(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-opt",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-opt",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-opt"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{InstanceTypePolicy: v1.InstanceTypePolicyOptional},
+		},
+		Status: v1.WorkspaceStatus{Namespace: "team-opt", LocalQueue: "ondemand"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws).Build()
+	m := &WorkloadMutator{Client: c, KueueEnabled: true}
+
+	newJob := func(suspend bool, extra map[string]any) map[string]any {
+		labels := map[string]any{
+			"kueue.x-k8s.io/queue-name": "ondemand",
+			"devbox.scclabs.dev/commit": "c1",
+			"devbox.scclabs.dev/devbox": "box",
+		}
+		maps.Copy(labels, extra)
+		return map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "Job",
+			"metadata":   map[string]any{"name": "c1-build", "namespace": "team-opt", "labels": labels},
+			"spec": map[string]any{
+				"suspend": suspend,
+				"template": map[string]any{
+					"metadata": map[string]any{"labels": map[string]any{
+						"devbox.scclabs.dev/commit":        "c1",
+						"devbox.scclabs.dev/workload-role": "helper",
+					}},
+					"spec": map[string]any{
+						"restartPolicy": "Never",
+						"containers": []any{map[string]any{
+							"name": "build", "image": "busybox",
+							"resources": map[string]any{"limits": map[string]any{"cpu": "1", "memory": "1Gi"}},
+						}},
+					},
+				},
+			},
+		}
+	}
+	admit := func(obj, oldObj map[string]any) admission.Response {
+		raw, _ := json.Marshal(obj)
+		rawOld, _ := json.Marshal(oldObj)
+		return m.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Namespace: "team-opt",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:kueue-system:kueue-controller-manager"},
+			Object:    runtime.RawExtension{Raw: raw},
+			OldObject: runtime.RawExtension{Raw: rawOld},
+		}})
+	}
+
+	// Kueue unsuspending a devbox-system Job keeps devbox.scclabs.dev/* metadata: allowed.
+	if r := admit(newJob(false, nil), newJob(true, nil)); !r.Allowed {
+		t.Fatalf("expected Kueue unsuspend of platform-created Job allowed, got %+v", r.Result)
+	}
+	// Changing a protected value or adding a new protected key on UPDATE: denied.
+	if r := admit(newJob(false, map[string]any{"devbox.scclabs.dev/devbox": "other"}), newJob(true, nil)); r.Allowed {
+		t.Fatal("expected UPDATE changing devbox.scclabs.dev/devbox to be denied")
+	}
+	if r := admit(newJob(false, map[string]any{"devbox.scclabs.dev/extra": "x"}), newJob(true, nil)); r.Allowed {
+		t.Fatal("expected UPDATE adding a new devbox.scclabs.dev/* label to be denied")
 	}
 }

@@ -81,6 +81,10 @@ type tenantPodValidateOpts struct {
 	// devBoxResourcesUnchanged is true on DevBox UPDATE when spec.resources is
 	// identical to oldObject so pre-existing objects remain editable.
 	devBoxResourcesUnchanged bool
+	// preservedProtected holds protected metadata key/value pairs already present
+	// anywhere in oldObject on UPDATE, so non-trusted controllers such as Kueue can
+	// update workloads created by platform controllers without re-adding them.
+	preservedProtected map[string]string
 }
 
 // WorkloadMutator injects the Workspace default Kueue queue onto root workloads
@@ -158,6 +162,7 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 	}
 	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
 		valOpts.existingPoolTols = collectExistingPoolTolerations(req.OldObject.Raw)
+		valOpts.preservedProtected = collectPreservedProtectedMetadata(req.OldObject.Raw)
 		if obj.GetKind() == kindDevBox {
 			valOpts.devBoxResourcesUnchanged = devBoxResourcesUnchanged(req.OldObject.Raw, obj)
 		}
@@ -356,9 +361,9 @@ func isServingWorkloadKind(kind string) bool {
 	return false
 }
 
-func rejectProtectedMetadata(kind string, labels, annotations map[string]string) error {
-	for k := range labels {
-		if isProtectedKey(kind, k) {
+func rejectProtectedMetadata(kind string, labels, annotations, preserved map[string]string) error {
+	for k, v := range labels {
+		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, k, v) {
 			return fmt.Errorf("label %q is reserved for platform controllers", k)
 		}
 	}
@@ -366,7 +371,7 @@ func rejectProtectedMetadata(kind string, labels, annotations map[string]string)
 		if multusStatusAnnotations[k] {
 			continue
 		}
-		if isProtectedKey(kind, k) {
+		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, k, v) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
 		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
@@ -375,6 +380,53 @@ func rejectProtectedMetadata(kind string, labels, annotations map[string]string)
 		}
 	}
 	return nil
+}
+
+func isPreservedProtected(preserved map[string]string, key, value string) bool {
+	old, ok := preserved[key]
+	return ok && old == value
+}
+
+// collectPreservedProtectedMetadata walks every labels/annotations map in the
+// UPDATE oldObject and records protected keys with their existing values.
+func collectPreservedProtectedMetadata(oldRaw []byte) map[string]string {
+	var root map[string]any
+	if err := json.Unmarshal(oldRaw, &root); err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, child := range t {
+				if k == "labels" || k == "annotations" {
+					if m, ok := child.(map[string]any); ok {
+						for mk, mv := range m {
+							sv, isStr := mv.(string)
+							if !isStr {
+								continue
+							}
+							for _, p := range protectedMetadataPrefixes {
+								if strings.HasPrefix(mk, p) {
+									out[mk] = sv
+									break
+								}
+							}
+						}
+						continue
+					}
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range t {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return out
 }
 
 func isProtectedKey(kind string, key string) bool {
@@ -402,13 +454,13 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	topLabels := obj.GetLabels()
 	topAnns := obj.GetAnnotations()
 	if topLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !trusted {
+		if !trusted && !isPreservedProtected(valOpts.preservedProtected, labelWorkloadRole, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
 		return false, false, nil
 	}
 	if !trusted {
-		if err := rejectProtectedMetadata(obj.GetKind(), topLabels, topAnns); err != nil {
+		if err := rejectProtectedMetadata(obj.GetKind(), topLabels, topAnns, valOpts.preservedProtected); err != nil {
 			return false, false, err
 		}
 	}
@@ -717,7 +769,7 @@ func validateTrainJobOverrides(ctx context.Context, c client.Reader, namespace s
 		}
 		ovLabels := stringMapAt(ov, "metadata", "labels")
 		ovAnns := stringMapAt(ov, "metadata", "annotations")
-		if err := rejectProtectedMetadata("PodTemplateOverride", ovLabels, ovAnns); err != nil {
+		if err := rejectProtectedMetadata("PodTemplateOverride", ovLabels, ovAnns, valOpts.preservedProtected); err != nil {
 			return err
 		}
 		if ovLabels[naming.LabelNetworkRDMA] != "" || ovAnns[naming.LabelNetworkRDMA] != "" {
@@ -814,13 +866,13 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	tmplLabels := stringMapAt(tmpl, "metadata", "labels")
 	tmplAnns := stringMapAt(tmpl, "metadata", "annotations")
 	if tmplLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !trustedCaller {
+		if !trustedCaller && !isPreservedProtected(valOpts.preservedProtected, labelWorkloadRole, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
 		return false, false, nil
 	}
 	if !trustedCaller {
-		if err := rejectProtectedMetadata("PodTemplate", tmplLabels, tmplAnns); err != nil {
+		if err := rejectProtectedMetadata("PodTemplate", tmplLabels, tmplAnns, valOpts.preservedProtected); err != nil {
 			return false, false, err
 		}
 	}

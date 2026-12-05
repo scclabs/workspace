@@ -395,15 +395,27 @@ spec:
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isUpdate
+    expression: "request.operation == 'UPDATE'"
   validations:
+  # On UPDATE, metadata already present on oldObject (e.g. platform-created
+  # helper Jobs being unsuspended by Kueue) is allowed as long as it is unchanged.
   - expression: >-
       {{- if not $isBasic }}
-      !(has(object.metadata.labels) && object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') &&
-      !(has(object.spec.template.metadata) && has(object.spec.template.metadata.labels) && object.spec.template.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') &&
+      (object.metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') != 'helper' ||
+        (variables.isUpdate && oldObject.metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')) &&
+      (object.spec.?template.?metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') != 'helper' ||
+        (variables.isUpdate && oldObject.spec.?template.?metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')) &&
       {{- end }}
-      !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('security.workspace.scclabs.dev/'))) &&
-      !(has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) && object.spec.template.metadata.annotations.exists(k, k.startsWith('security.workspace.scclabs.dev/')))
-    message: "{{- if not $isBasic }}devbox.scclabs.dev/workload-role=helper and {{- end }}security.workspace.scclabs.dev/* metadata are reserved for platform controllers"
+      (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        !k.startsWith('security.workspace.scclabs.dev/') ||
+        (variables.isUpdate && oldObject.metadata.?annotations[?k].orValue('\x00') == object.metadata.annotations[k]))) &&
+      (!(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations)) ||
+        object.spec.template.metadata.annotations.all(k,
+          !k.startsWith('security.workspace.scclabs.dev/') ||
+          (variables.isUpdate && oldObject.spec.?template.?metadata.?annotations[?k].orValue('\x00') == object.spec.template.metadata.annotations[k])))
+    message: "{{- if not $isBasic }}devbox.scclabs.dev/workload-role=helper and {{ end }}security.workspace.scclabs.dev/* metadata are reserved for platform controllers"
     reason: Forbidden
   - expression: >-
       !has(object.spec.template) || !has(object.spec.template.spec) ||
@@ -576,11 +588,23 @@ spec:
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isUpdate
+    expression: "request.operation == 'UPDATE'"
   validations:
+  # On UPDATE only new or changed keys are rejected so non-trusted controllers
+  # (e.g. Kueue unsuspending) can update objects created by platform controllers.
   - expression: >-
-      !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/'))) &&
-      !(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) &&
-        object.spec.template.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/')))
+      (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        !k.startsWith('overlay.nri.scclabs.dev/') ||
+        (variables.isUpdate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
+         oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+      (!(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations)) ||
+        object.spec.template.metadata.annotations.all(k,
+          !k.startsWith('overlay.nri.scclabs.dev/') ||
+          (variables.isUpdate && has(oldObject.spec.template) && has(oldObject.spec.template.metadata) &&
+           has(oldObject.spec.template.metadata.annotations) && (k in oldObject.spec.template.metadata.annotations) &&
+           oldObject.spec.template.metadata.annotations[k] == object.spec.template.metadata.annotations[k])))
     message: "overlay.nri.scclabs.dev/* annotations are reserved for platform controllers"
     reason: Forbidden
 ---
