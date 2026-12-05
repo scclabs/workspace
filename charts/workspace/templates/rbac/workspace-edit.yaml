@@ -55,11 +55,19 @@ rules:
   - get
   - list
   - watch
+{{- if ne .Values.rbac.allowMemberPodExec false }}
 - apiGroups:
   - ""
   resources:
   - pods/exec
   - pods/attach
+  verbs:
+  - get
+  - create
+{{- end }}
+- apiGroups:
+  - ""
+  resources:
   - pods/portforward
   verbs:
   - get

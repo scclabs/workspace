@@ -20,7 +20,9 @@ rules:
   resources:
   - persistentvolumeclaims
   - configmaps
+  {{- if .Values.rbac.externalAccessRoles.allowSecrets }}
   - secrets
+  {{- end }}
   - services
   - pods
   verbs:
@@ -184,6 +186,8 @@ rules:
   - devbox.scclabs.dev
   resources:
   - devboxes
+  - devboxcommits
+  - devboxoperations
   verbs:
   - get
   - list
@@ -192,6 +196,14 @@ rules:
   - update
   - patch
   - delete
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxes/status
+  - devboxcommits/status
+  - devboxoperations/status
+  verbs:
+  - get
 {{- end }}
 {{- if eq (include "workspace.kueueEnabled" .) "true" }}
 - apiGroups:

@@ -27,6 +27,7 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -66,12 +67,24 @@ var (
 		naming.TaintTidalDraining,
 		naming.TaintNodeWarming,
 	}
+	labelKueuePrefix       = "kueue.x-k8s.io/"
+	allowedDevBoxKueueKeys = []string{
+		labelKueueQueueName,
+		"kueue.x-k8s.io/priority-class",
+	}
 )
 
 type tenantPodValidateOpts struct {
 	kueueEnabled         bool
 	allowPoolTolerations bool
 	existingPoolTols     []corev1.Toleration
+	// devBoxResourcesUnchanged is true on DevBox UPDATE when spec.resources is
+	// identical to oldObject so pre-existing objects remain editable.
+	devBoxResourcesUnchanged bool
+	// preservedProtected holds protected metadata key/value pairs already present
+	// anywhere in oldObject on UPDATE, so non-trusted controllers such as Kueue can
+	// update workloads created by platform controllers without re-adding them.
+	preservedProtected map[string]string
 }
 
 // WorkloadMutator injects the Workspace default Kueue queue onto root workloads
@@ -124,6 +137,11 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		if kErr := rejectKueueManagedTamper(req, obj, req.UserInfo.Username); kErr != nil {
 			return admission.Denied(kErr.Error())
 		}
+		if obj.GetKind() == kindDevBox {
+			if dErr := rejectDevBoxDisallowedKueueMetadata(req, obj, req.UserInfo.Username); dErr != nil {
+				return admission.Denied(dErr.Error())
+			}
+		}
 	}
 
 	hasParent := hasParentWorkloadOwner(obj.GetOwnerReferences())
@@ -144,9 +162,13 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 	}
 	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
 		valOpts.existingPoolTols = collectExistingPoolTolerations(req.OldObject.Raw)
+		valOpts.preservedProtected = collectPreservedProtectedMetadata(req.OldObject.Raw)
+		if obj.GetKind() == kindDevBox {
+			valOpts.devBoxResourcesUnchanged = devBoxResourcesUnchanged(req.OldObject.Raw, obj)
+		}
 	}
 
-	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, req.Namespace, obj, trusted, defaultIT, optionalIT, valOpts)
+	mutated, anyRDMA, err := m.applyWorkloadInstanceType(ctx, req.Namespace, obj, trusted, defaultIT, optionalIT, valOpts, cfg)
 	if err != nil {
 		return admission.Denied(err.Error())
 	}
@@ -204,6 +226,78 @@ func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
 	}
 	anns := stringMapAt(dep.Object, "spec", "template", "metadata", "annotations")
 	return anns[naming.AnnotationTrustedWorkload] == valueTrue
+}
+
+func rejectDevBoxDisallowedKueueMetadata(req admission.Request, obj *unstructured.Unstructured, caller string) error {
+	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
+		return nil
+	}
+	newVals := collectDevBoxDisallowedKueueMeta(obj)
+	if req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 {
+		if len(newVals) == 0 {
+			return nil
+		}
+		keys := make([]string, 0, len(newVals))
+		for k := range newVals {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		return fmt.Errorf("DevBox %s is reserved for Kueue controllers; only %s are permitted",
+			describeScopedKey(keys[0]), strings.Join(allowedDevBoxKueueKeys, ", "))
+	}
+	oldObj := &unstructured.Unstructured{}
+	if err := json.Unmarshal(req.OldObject.Raw, &oldObj.Object); err != nil {
+		return fmt.Errorf("decode oldObject: %w", err)
+	}
+	oldVals := collectDevBoxDisallowedKueueMeta(oldObj)
+	if maps.Equal(oldVals, newVals) {
+		return nil
+	}
+	var changed []string
+	for k, v := range newVals {
+		if ov, ok := oldVals[k]; !ok || ov != v {
+			changed = append(changed, k)
+		}
+	}
+	for k := range oldVals {
+		if _, ok := newVals[k]; !ok {
+			changed = append(changed, k)
+		}
+	}
+	slices.Sort(changed)
+	return fmt.Errorf("DevBox %s may only be modified by Kueue controllers", describeScopedKey(changed[0]))
+}
+
+// describeScopedKey renders a "label:key" / "annotation:key" entry as `label "key"`.
+func describeScopedKey(scoped string) string {
+	scope, key, _ := strings.Cut(scoped, ":")
+	return fmt.Sprintf("%s %q", scope, key)
+}
+
+// devBoxResourcesUnchanged reports whether DevBox spec.resources is identical
+// between oldObject and the incoming object.
+func devBoxResourcesUnchanged(oldRaw []byte, obj *unstructured.Unstructured) bool {
+	oldObj := &unstructured.Unstructured{}
+	if err := json.Unmarshal(oldRaw, &oldObj.Object); err != nil {
+		return false
+	}
+	oldRes, _, _ := unstructured.NestedFieldNoCopy(oldObj.Object, "spec", "resources")
+	newRes, _, _ := unstructured.NestedFieldNoCopy(obj.Object, "spec", "resources")
+	return equality.Semantic.DeepEqual(oldRes, newRes)
+}
+
+func collectDevBoxDisallowedKueueMeta(obj *unstructured.Unstructured) map[string]string {
+	out := map[string]string{}
+	record := func(scope string, m map[string]string) {
+		for k, v := range m {
+			if strings.HasPrefix(k, labelKueuePrefix) && !slices.Contains(allowedDevBoxKueueKeys, k) {
+				out[scope+":"+k] = v
+			}
+		}
+	}
+	record("label", obj.GetLabels())
+	record("annotation", obj.GetAnnotations())
+	return out
 }
 
 func rejectKueueManagedTamper(req admission.Request, obj *unstructured.Unstructured, caller string) error {
@@ -267,9 +361,9 @@ func isServingWorkloadKind(kind string) bool {
 	return false
 }
 
-func rejectProtectedMetadata(kind string, labels, annotations map[string]string) error {
-	for k := range labels {
-		if isProtectedKey(kind, k) {
+func rejectProtectedMetadata(kind string, labels, annotations, preserved map[string]string) error {
+	for k, v := range labels {
+		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, k, v) {
 			return fmt.Errorf("label %q is reserved for platform controllers", k)
 		}
 	}
@@ -277,7 +371,7 @@ func rejectProtectedMetadata(kind string, labels, annotations map[string]string)
 		if multusStatusAnnotations[k] {
 			continue
 		}
-		if isProtectedKey(kind, k) {
+		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, k, v) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
 		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
@@ -286,6 +380,53 @@ func rejectProtectedMetadata(kind string, labels, annotations map[string]string)
 		}
 	}
 	return nil
+}
+
+func isPreservedProtected(preserved map[string]string, key, value string) bool {
+	old, ok := preserved[key]
+	return ok && old == value
+}
+
+// collectPreservedProtectedMetadata walks every labels/annotations map in the
+// UPDATE oldObject and records protected keys with their existing values.
+func collectPreservedProtectedMetadata(oldRaw []byte) map[string]string {
+	var root map[string]any
+	if err := json.Unmarshal(oldRaw, &root); err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, child := range t {
+				if k == "labels" || k == "annotations" {
+					if m, ok := child.(map[string]any); ok {
+						for mk, mv := range m {
+							sv, isStr := mv.(string)
+							if !isStr {
+								continue
+							}
+							for _, p := range protectedMetadataPrefixes {
+								if strings.HasPrefix(mk, p) {
+									out[mk] = sv
+									break
+								}
+							}
+						}
+						continue
+					}
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range t {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return out
 }
 
 func isProtectedKey(kind string, key string) bool {
@@ -308,17 +449,18 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	defaultIT string,
 	optionalIT bool,
 	valOpts tenantPodValidateOpts,
+	cfg *platform.Config,
 ) (bool, bool, error) {
 	topLabels := obj.GetLabels()
 	topAnns := obj.GetAnnotations()
 	if topLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !trusted {
+		if !trusted && !isPreservedProtected(valOpts.preservedProtected, labelWorkloadRole, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
 		return false, false, nil
 	}
 	if !trusted {
-		if err := rejectProtectedMetadata(obj.GetKind(), topLabels, topAnns); err != nil {
+		if err := rejectProtectedMetadata(obj.GetKind(), topLabels, topAnns, valOpts.preservedProtected); err != nil {
 			return false, false, err
 		}
 	}
@@ -336,6 +478,23 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 		}
 		mutated, rdma, tErr := m.mutateTrainJob(ctx, obj, topLabels, topAnns, defaultIT, optionalIT, trusted)
 		return mutated, rdma || topRDMA, tErr
+	}
+
+	if obj.GetKind() == kindDevBox {
+		if !trusted {
+			if dErr := validateDevBoxWorkload(obj, topLabels, topAnns, defaultIT, optionalIT, valOpts, cfg); dErr != nil {
+				return false, false, dErr
+			}
+		}
+		if defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
+			if topLabels == nil {
+				topLabels = map[string]string{}
+			}
+			topLabels[naming.LabelInstanceType] = defaultIT
+			obj.SetLabels(topLabels)
+			return true, topRDMA, nil
+		}
+		return false, topRDMA, nil
 	}
 
 	templates := collectPodTemplates(obj.Object)
@@ -366,6 +525,74 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 		}
 	}
 	return changed, anyRDMA, nil
+}
+
+// validateDevBoxWorkload enforces tenant toleration and resource guardrails at
+// the DevBox CR boundary so the trusted devbox-system controller cannot be used
+// as a confused deputy to bypass Pod-level security checks.
+func validateDevBoxWorkload(
+	obj *unstructured.Unstructured,
+	topLabels, topAnns map[string]string,
+	defaultIT string,
+	optionalIT bool,
+	valOpts tenantPodValidateOpts,
+	cfg *platform.Config,
+) error {
+	if rawTols, found, err := unstructured.NestedSlice(obj.Object, "spec", "tolerations"); err != nil {
+		return fmt.Errorf("read DevBox spec.tolerations: %w", err)
+	} else if found && len(rawTols) > 0 {
+		b, err := json.Marshal(rawTols)
+		if err != nil {
+			return fmt.Errorf("marshal DevBox spec.tolerations: %w", err)
+		}
+		var tols []corev1.Toleration
+		if err := json.Unmarshal(b, &tols); err != nil {
+			return fmt.Errorf("invalid DevBox spec.tolerations: %w", err)
+		}
+		if err := validateTenantTolerations(tols, valOpts); err != nil {
+			return err
+		}
+	}
+
+	rawRes, foundRes, err := unstructured.NestedMap(obj.Object, "spec", "resources")
+	if err != nil {
+		return fmt.Errorf("read DevBox spec.resources: %w", err)
+	}
+	if !foundRes || len(rawRes) == 0 || valOpts.devBoxResourcesUnchanged {
+		return nil
+	}
+	b, err := json.Marshal(rawRes)
+	if err != nil {
+		return fmt.Errorf("marshal DevBox spec.resources: %w", err)
+	}
+	var res corev1.ResourceRequirements
+	if err := json.Unmarshal(b, &res); err != nil {
+		return fmt.Errorf("invalid DevBox spec.resources: %w", err)
+	}
+	ps := &corev1.PodSpec{Containers: []corev1.Container{{Name: "devbox", Resources: res}}}
+	var configuredRDMA corev1.ResourceList
+	if cfg != nil {
+		configuredRDMA = cfg.InstanceTypes.RDMA.Resources
+	}
+	if err := rejectOptionalUnauthorizedDevices(ps, configuredRDMA); err != nil {
+		return err
+	}
+	itName := instanceTypeFromMeta(topLabels, topAnns)
+	if itName == "" {
+		itName = defaultIT
+	}
+	if optionalIT && itName == "" {
+		gpu, _, milliCPU, memBytes, err := podUpperBoundResources(ps)
+		if err != nil {
+			return err
+		}
+		if cfg != nil {
+			if err := validateOptionalResourceGuardrails(gpu, milliCPU, memBytes, cfg.InstanceTypes.OptionalGuardrails); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // mutateTrainJob populates spec.trainer.resourcesPerNode on Kubeflow TrainJob
@@ -542,7 +769,7 @@ func validateTrainJobOverrides(ctx context.Context, c client.Reader, namespace s
 		}
 		ovLabels := stringMapAt(ov, "metadata", "labels")
 		ovAnns := stringMapAt(ov, "metadata", "annotations")
-		if err := rejectProtectedMetadata("PodTemplateOverride", ovLabels, ovAnns); err != nil {
+		if err := rejectProtectedMetadata("PodTemplateOverride", ovLabels, ovAnns, valOpts.preservedProtected); err != nil {
 			return err
 		}
 		if ovLabels[naming.LabelNetworkRDMA] != "" || ovAnns[naming.LabelNetworkRDMA] != "" {
@@ -639,13 +866,13 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	tmplLabels := stringMapAt(tmpl, "metadata", "labels")
 	tmplAnns := stringMapAt(tmpl, "metadata", "annotations")
 	if tmplLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !trustedCaller {
+		if !trustedCaller && !isPreservedProtected(valOpts.preservedProtected, labelWorkloadRole, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
 		return false, false, nil
 	}
 	if !trustedCaller {
-		if err := rejectProtectedMetadata("PodTemplate", tmplLabels, tmplAnns); err != nil {
+		if err := rejectProtectedMetadata("PodTemplate", tmplLabels, tmplAnns, valOpts.preservedProtected); err != nil {
 			return false, false, err
 		}
 	}
@@ -901,6 +1128,18 @@ func collectExistingPoolTolerations(oldRaw []byte) []corev1.Toleration {
 			}
 		}
 	}
+	if rawTols, found, _ := unstructured.NestedSlice(oldObj.Object, "spec", "tolerations"); found && len(rawTols) > 0 {
+		if b, err := json.Marshal(rawTols); err == nil {
+			var tols []corev1.Toleration
+			if err := json.Unmarshal(b, &tols); err == nil {
+				for _, t := range tols {
+					if strings.HasPrefix(t.Key, "workspace.scclabs.dev/") && !slices.Contains(out, t) {
+						out = append(out, t)
+					}
+				}
+			}
+		}
+	}
 	return out
 }
 
@@ -1001,12 +1240,11 @@ func validateTenantContainer(c *corev1.Container) error {
 	if sc.SELinuxOptions != nil {
 		return fmt.Errorf("container %q: seLinuxOptions is forbidden in Workspace namespaces", c.Name)
 	}
-	if sc.Capabilities != nil {
-		for _, capName := range sc.Capabilities.Add {
-			if capName != "IPC_LOCK" {
-				return fmt.Errorf("container %q: capability %q is forbidden; only IPC_LOCK is allowed", c.Name, capName)
-			}
-		}
+	if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
+		return fmt.Errorf(
+			"container %q: adding capability %q is forbidden under PSA baseline; RDMA memlock is provided via node RLIMIT_MEMLOCK",
+			c.Name, sc.Capabilities.Add[0],
+		)
 	}
 	return nil
 }

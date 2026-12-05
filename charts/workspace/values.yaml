@@ -143,10 +143,19 @@ rbac:
     ##
     enabled: false
 
+  ## Allow project-member-edit (workspace-edit) to open interactive pods/exec and
+  ## pods/attach sessions (pods/portforward stays allowed). Set false in shared
+  ## multi-user namespaces where DevBox access should go exclusively through SSH.
+  allowMemberPodExec: true
+
   ## Static ClusterRoles for external kubeconfig users (workspace-external-runner
   ## for scoped tenant workloads + pods/exec, and workspace-catalog-viewer for read-only public catalogs).
   externalAccessRoles:
     enabled: true
+    # Grant secrets CRUD to workspace-external-runner. Defaults to false so Tier 2
+    # runner kubeconfigs cannot read platform/DevBox Secrets (<devbox>-hostkey,
+    # temporary <commit>-registry); use `--role admin` for Secret management.
+    allowSecrets: false
 
   ## Optional internal platform client ServiceAccount and RBAC bindings
   ## for multi-namespace orchestration via Workspace CRs and TokenRequest.
@@ -244,7 +253,7 @@ admissionPolicy:
   requireDevBoxInstanceTypeAndQueue: null
   # When true, also reject DevBox resources that explicitly set spec.resources
   # instead of relying on workspace.scclabs.dev/instance-type injection.
-  forbidDevBoxExplicitResources: false
+  forbidDevBoxExplicitResources: true
   # Enforce multi-tenant Pod/Service security (no hostNetwork/privileged/hostPath/hostPID,
   # PSS Baseline + volume/runtime/priority/toleration guards, 0-GPU nvidia RuntimeClass and
   # NVIDIA_VISIBLE_DEVICES blocking, and Webhook-verified multi-node Multus/Spiderpool RDMA).
@@ -256,6 +265,11 @@ admissionPolicy:
   # Validation actions for tenant-policy, workload-queue-policy, and service-policy
   # (use ["Warn", "Audit"] during rollout, ["Deny"] to enforce).
   tenantPolicyActions:
+    - Deny
+  # Validation actions for newly added hardening policies (pod-hardening-policy,
+  # workload-hardening-policy, devbox-hardening-policy, secret-policy).
+  # Use ["Warn", "Audit"] during canary rollout without weakening tenantPolicyActions.
+  devboxHardeningActions:
     - Deny
   # ServiceAccount username prefixes exempted from tenant-policy (the release
   # namespace prefix is always added automatically). When null, defaults to

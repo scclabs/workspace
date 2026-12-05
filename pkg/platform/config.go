@@ -28,6 +28,8 @@ const (
 	ConfigKey     = "config.yaml"
 	// DefaultNamespace is where the operator and its config live.
 	DefaultNamespace = "workspace-system"
+	// PodSecurityBaseline is the default Pod Security Admission level enforced on workspace namespaces.
+	PodSecurityBaseline = "baseline"
 )
 
 // Ingress is how user-facing services are exposed.
@@ -136,9 +138,7 @@ type Storage struct {
 
 // PodSecurityConfig controls Pod Security Admission labels applied to workspace namespaces.
 type PodSecurityConfig struct {
-	// Enforce sets pod-security.kubernetes.io/enforce (defaults to "privileged" so
-	// trusted platform controllers such as DevBox OverlayFS pivot_root can run while
-	// tenant workloads are restricted by ValidatingAdmissionPolicy and webhooks).
+	// Enforce sets pod-security.kubernetes.io/enforce (defaults to "baseline").
 	Enforce string `json:"enforce,omitempty"`
 	// Audit sets pod-security.kubernetes.io/audit (defaults to "baseline").
 	Audit string `json:"audit,omitempty"`
@@ -297,13 +297,13 @@ func Parse(data []byte) (*Config, error) {
 		c.Storage.DefaultTrashRetention = "168h"
 	}
 	if c.PodSecurity.Enforce == "" {
-		c.PodSecurity.Enforce = "privileged"
+		c.PodSecurity.Enforce = PodSecurityBaseline
 	}
 	if c.PodSecurity.Audit == "" {
-		c.PodSecurity.Audit = "baseline"
+		c.PodSecurity.Audit = PodSecurityBaseline
 	}
 	if c.PodSecurity.Warn == "" {
-		c.PodSecurity.Warn = "baseline"
+		c.PodSecurity.Warn = PodSecurityBaseline
 	}
 	if err := c.Observability.normalize(); err != nil {
 		return nil, err

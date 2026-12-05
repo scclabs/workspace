@@ -26,7 +26,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -65,6 +67,7 @@ const (
 	kindLeaderWorkerSet    = "LeaderWorkerSet"
 	kindRayCluster         = "RayCluster"
 	kindRayJob             = "RayJob"
+	kindDevBox             = "DevBox"
 	kindPod                = "Pod"
 	saJobController        = "system:serviceaccount:kube-system:job-controller"
 	saDeploymentController = "system:serviceaccount:kube-system:deployment-controller"
@@ -76,6 +79,10 @@ const (
 	valueTrue              = "true"
 	// runtimeClassNVIDIA is the RuntimeClass that exposes NVIDIA GPUs to a container.
 	runtimeClassNVIDIA = "nvidia"
+	// overlayNRIAnnotationPrefix namespaces Pod annotations consumed by the host overlay-nri plugin.
+	overlayNRIAnnotationPrefix       = "overlay.nri.scclabs.dev/"
+	overlayShmSizePercentAnnotPrefix = overlayNRIAnnotationPrefix + "shm-size-percent."
+	shmMountPath                     = "/dev/shm"
 )
 
 var (
@@ -87,6 +94,7 @@ var (
 		"k8s.v1.cni.cncf.io/",
 		"v1.multus-cni.io/",
 		"ipam.spidernet.io/",
+		overlayNRIAnnotationPrefix,
 	}
 
 	// cniAnnotationPrefixes are stripped on non-trusted Pod CREATE before
@@ -96,6 +104,12 @@ var (
 		"v1.multus-cni.io/",
 		"ipam.spidernet.io/",
 		"security.workspace.scclabs.dev/",
+	}
+
+	// platformStripPrefixes are non-CNI platform hook annotation prefixes stripped
+	// on non-trusted Pod CREATE so tenants cannot trigger privileged node NRI hooks.
+	platformStripPrefixes = []string{
+		overlayNRIAnnotationPrefix,
 	}
 
 	// multusStatusAnnotations are written by Multus after Pod scheduling and
@@ -261,8 +275,9 @@ func applyTenantPodBaseline(pod *corev1.Pod, trusted bool) bool {
 		return false
 	}
 	cniChanged := stripProtectedCNIAnnotations(pod.Annotations)
+	platformChanged := stripProtectedPlatformAnnotations(pod.Annotations)
 	secChanged := ensurePodSecurityDefaults(pod)
-	return cniChanged || secChanged
+	return cniChanged || platformChanged || secChanged
 }
 
 func resolvePodInstanceTypeName(pod *corev1.Pod, ws *v1.Workspace, trusted bool, changed *bool) string {
@@ -374,6 +389,23 @@ func stripProtectedCNIAnnotations(annotations map[string]string) bool {
 			continue
 		}
 		for _, p := range cniAnnotationPrefixes {
+			if strings.HasPrefix(k, p) {
+				delete(annotations, k)
+				changed = true
+				break
+			}
+		}
+	}
+	return changed
+}
+
+func stripProtectedPlatformAnnotations(annotations map[string]string) bool {
+	if len(annotations) == 0 {
+		return false
+	}
+	changed := false
+	for k := range annotations {
+		for _, p := range platformStripPrefixes {
 			if strings.HasPrefix(k, p) {
 				delete(annotations, k)
 				changed = true
@@ -638,6 +670,80 @@ func parseRDMARequest(labels, annotations map[string]string) (bool, error) {
 
 func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType, enableRDMA bool) {
 	applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, enableRDMA, true)
+	backfillOverlayShmSizeLimits(pod)
+}
+
+// backfillOverlayShmSizeLimits sizes memory-backed /dev/shm emptyDir volumes
+// for containers carrying overlay.nri.scclabs.dev/shm-size-percent.<container>
+// once InstanceType memory limits have been injected onto the Pod. Existing
+// sizeLimits are preserved so explicit sizing is never overwritten.
+func backfillOverlayShmSizeLimits(pod *corev1.Pod) {
+	if pod == nil || len(pod.Annotations) == 0 || len(pod.Spec.Volumes) == 0 {
+		return
+	}
+	var keys []string
+	for k := range pod.Annotations {
+		if strings.HasPrefix(k, overlayShmSizePercentAnnotPrefix) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		ctrName := strings.TrimPrefix(k, overlayShmSizePercentAnnotPrefix)
+		if ctrName == "" {
+			continue
+		}
+		pct, err := strconv.Atoi(strings.TrimSpace(pod.Annotations[k]))
+		if err != nil || pct < 1 || pct > 100 {
+			continue
+		}
+		ctr := findContainerByName(pod.Spec.Containers, ctrName)
+		if ctr == nil {
+			continue
+		}
+		memLimit, ok := ctr.Resources.Limits[corev1.ResourceMemory]
+		if !ok || memLimit.Sign() <= 0 {
+			continue
+		}
+		vol := findShmMemoryVolumeForContainer(ctr, pod.Spec.Volumes)
+		if vol == nil || vol.EmptyDir.SizeLimit != nil {
+			continue
+		}
+		bytes := memLimit.Value() * int64(pct) / 100
+		if bytes <= 0 {
+			continue
+		}
+		vol.EmptyDir.SizeLimit = resource.NewQuantity(bytes, resource.BinarySI)
+	}
+}
+
+func findContainerByName(containers []corev1.Container, name string) *corev1.Container {
+	for i := range containers {
+		if containers[i].Name == name {
+			return &containers[i]
+		}
+	}
+	return nil
+}
+
+func findShmMemoryVolumeForContainer(c *corev1.Container, volumes []corev1.Volume) *corev1.Volume {
+	for i := range c.VolumeMounts {
+		if path.Clean(c.VolumeMounts[i].MountPath) != shmMountPath {
+			continue
+		}
+		volName := c.VolumeMounts[i].Name
+		for j := range volumes {
+			if volumes[j].Name == volName &&
+				volumes[j].EmptyDir != nil &&
+				volumes[j].EmptyDir.Medium == corev1.StorageMediumMemory {
+				return &volumes[j]
+			}
+		}
+	}
+	return nil
 }
 
 // applyInstanceTypeToPodSpec authoritatively applies an InstanceType to a PodSpec.
