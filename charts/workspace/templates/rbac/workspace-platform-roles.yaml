@@ -2,6 +2,7 @@
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
 {{- $managersNS := include "workspace.managersNamespace" . }}
 {{- $legacySA := .Values.rbac.platformClient.name | default "workspace-platform-client" }}
+{{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
 # Static RBAC roles and RoleBinding scope ValidatingAdmissionPolicy for Tier 1
 # global platform / workspace manager ServiceAccounts (created in {{ $managersNS }}
 # via kubectl-ws or statically via rbac.platformClient.enabled=true).
@@ -145,10 +146,11 @@ spec:
   matchConditions:
   - name: is-platform-manager
     expression: >-
-      request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
+      request.userInfo.username != '{{ $managerSA }}' &&
+      (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
       {{- if .Values.rbac.platformClient.enabled }} ||
       request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
-      {{- end }}
+      {{- end }})
   validations:
   - expression: >-
       has(namespaceObject.metadata.labels) &&
@@ -208,10 +210,11 @@ spec:
   matchConditions:
   - name: is-platform-manager
     expression: >-
-      request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
+      request.userInfo.username != '{{ $managerSA }}' &&
+      (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
       {{- if .Values.rbac.platformClient.enabled }} ||
       request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
-      {{- end }}
+      {{- end }})
   validations:
   - expression: >-
       !(has(object.spec.adoptExistingNamespace) && object.spec.adoptExistingNamespace == true)

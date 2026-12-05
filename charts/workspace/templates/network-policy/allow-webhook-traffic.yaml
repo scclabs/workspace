@@ -1,4 +1,4 @@
-{{- if and .Values.networkPolicy.enabled .Values.webhook.enabled }}
+{{- if and .Values.networkPolicy.enabled (eq (include "workspace.webhookEnabled" .) "true") }}
 # The metrics NetworkPolicy isolates the manager Pod for ingress; let the API
 # server reach the Pod admission webhook. API server source IPs are not
 # selectable portably, so only the port is restricted.

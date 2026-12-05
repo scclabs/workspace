@@ -328,7 +328,7 @@ spec:
         ? (!variables.hasForbiddenMIGResource &&
            !(has(object.metadata.annotations) && (('ipam.spidernet.io/ip' in object.metadata.annotations) || ('ipam.spidernet.io/ips' in object.metadata.annotations))) &&
            (!(variables.hasCNIAnnotation || variables.hasRDMADeviceResource)
-             {{- if .Values.webhook.enabled }}
+             {{- if eq (include "workspace.webhookEnabled" .) "true" }}
              || (variables.rdmaRequested && variables.hasParentWorkloadOwner && variables.hasCNIGranted)
              {{- end }}
            ))

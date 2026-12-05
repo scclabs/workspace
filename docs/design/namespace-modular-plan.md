@@ -343,7 +343,7 @@ status:                             # 复用 WorkspaceObservabilityStatus + phas
 
 | 场景 | 处理 |
 | --- | --- |
-| 准入 selector 从旧标签切到新标签 | VAP Binding 与 webhook 的 `namespaceSelector` 不支持 OR，过渡期为每个 Binding / webhook **额外渲染一份匹配 `workspace.scclabs.dev/name` 的副本**（`admission.legacyWorkspaceLabelBinding`，默认 `true`）。控制器补齐新标签后新旧副本同时命中、结果一致（Mutating webhook 幂等）。下一个 minor 版本删除旧副本 |
+| 准入 selector 从旧标签切到新标签 | VAP Binding 与 webhook 的 `namespaceSelector` 不支持 OR，过渡期为每个 Binding / webhook **额外渲染一份匹配 `workspace.scclabs.dev/name` 的副本**（`admissionPolicy.legacyWorkspaceLabelBinding`，默认 `true`）。控制器补齐新标签后新旧副本同时命中、结果一致（Mutating webhook 幂等）。下一个 minor 版本删除旧副本 |
 | NetworkPolicy 出口判定 | `Workspace` 控制器先给所有托管 NS 写 `network-isolated`，再把出口规则改为 `network-isolated DoesNotExist`；同一次 Reconcile 内完成 |
 | 存量 `Workspace` 对象 | API 只新增可选字段，无需迁移；行为不变 |
 | `kubectl-ws` 账号 | `wsa-*` 账号继续由 CLI 管理，与 `wsn-*` 共存 |
@@ -422,3 +422,8 @@ status:                             # 复用 WorkspaceObservabilityStatus + phas
 | 17 | 纳管（adopted）NS 未覆盖 `instance-type-policy`，在 `security-policy=enforce` 下按 `Strict` 拦截存量第三方负载 | 纳管且未显式指定 `compute.instanceTypePolicy` 时默认写 `Optional`；显式 `Strict` 仍可覆盖 |
 | 18 | `NamespaceAccess` 撤销 `access-enabled` 标签后仅停止收敛，已发放的 SA / RoleBinding 继续有效；SA 被手工删除后无 Watch 自愈 | 失去资格时主动吊销全部账号；新增 `ServiceAccount` Watch（仅缓存 `workspace-accounts`），并校验 RoleBinding 归属后再改写/删除 |
 | 19 | 纳管 NS 在删除 `Workspace` 时残留 Kueue `LocalQueue`（NS 保留，无法随 NS 级联删除） | `cleanupAdoptedNamespace` 按 `workspace.scclabs.dev/name` 标签清理 `LocalQueue` |
+| 20 | 关闭 workspace、开启 resourcepool+Kueue 时 manager-role 缺 `workspaces` 读权限，Cohort 投影控制器缓存无法同步导致 CrashLoop | `$rp && $kueue && !$ws` 时渲染 `workspaces` get/list/watch |
+| 21 | `namespace-label-guard` 仅能按组豁免：GitOps SA / OIDC 管理员无法创建 Chart 自带的身份 NS | 新增 `admissionPolicy.clusterAdminUsers`；信息性 `workspace.scclabs.dev/identity` 标签不受保护 |
+| 22 | 仅启用 access（关闭 identity 等开关）时不渲染 accounts NS 的 Role/Namespace，NamespaceAccess 无法签发 SA | `$acc` 独立触发 `accounts-cleaner` Role 与身份 NS 渲染 |
+| 23 | `allow-webhook-traffic` NetworkPolicy 与 tenant-policy RDMA 分支仍按 `webhook.enabled` 判断 | 统一改用 `workspace.webhookEnabled`（需 workspace 控制器开启） |
+| 24 | `managersNamespace` 与 release NS 相同时 Manager SA 会命中 Tier 1 RB/adopt 作用域策略 | `is-platform-manager` 显式排除 Manager SA；移除未文档化的 `admission.*` 别名 |

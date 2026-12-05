@@ -666,6 +666,76 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 	})
 
+	t.Run("modular-resourcepool-kueue-reads-workspaces", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.resourcePool=true",
+			"--set", "kueue.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+		cr := findObject(objs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if cr == nil {
+			t.Fatal("expected manager-role ClusterRole")
+		}
+		crRaw, _ := cr.MarshalJSON()
+		// Cohort projection watches Workspaces; without read access the cache never syncs.
+		if !strings.Contains(string(crRaw), `"workspaces"`) {
+			t.Errorf("resourcepool+kueue without workspace controller must keep workspaces read access: %s", string(crRaw))
+		}
+	})
+
+	t.Run("modular-access-only-without-identity", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.access=true",
+			"--set", "identity.enabled=false",
+			"--set", "rbac.externalAccessRoles.enabled=false",
+			"--set", "rbac.platformClient.enabled=false",
+		)
+		assertUniqueResources(t, objs)
+		role := findObject(objs, "Role", "workspace-accounts", "testrel-workspace-accounts-cleaner")
+		if role == nil {
+			t.Fatal("expected accounts-cleaner Role in workspace-accounts when controllers.access=true")
+		}
+		roleRaw, _ := role.MarshalJSON()
+		if !strings.Contains(string(roleRaw), `"serviceaccounts/token"`) {
+			t.Errorf("accounts Role must grant serviceaccounts/token for NamespaceAccess: %s", string(roleRaw))
+		}
+		if findObject(objs, "Namespace", "", "workspace-accounts") == nil {
+			t.Error("expected workspace-accounts Namespace when controllers.access=true")
+		}
+	})
+
+	t.Run("webhook-traffic-policy-follows-workspace-controller", func(t *testing.T) {
+		objs, raw := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "networkPolicy.enabled=true",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+		for _, u := range objs {
+			if u.GetKind() == "NetworkPolicy" && strings.Contains(u.GetName(), "webhook") {
+				t.Errorf("unexpected webhook NetworkPolicy when the workspace controller is disabled: %s", u.GetName())
+			}
+		}
+		if strings.Contains(raw, "variables.hasCNIGranted") {
+			t.Error("tenant policy must not assume webhook CNI grants when the workspace controller is disabled")
+		}
+	})
+
+	t.Run("label-guard-admin-users-and-identity-label", func(t *testing.T) {
+		_, raw := renderChart(t, "workspace-system",
+			"--set", "admissionPolicy.clusterAdminUsers={system:serviceaccount:argocd:argocd-application-controller}",
+		)
+		if !strings.Contains(raw, "'system:serviceaccount:argocd:argocd-application-controller'") {
+			t.Error("expected clusterAdminUsers to be exempted by namespace-label-guard")
+		}
+		if !strings.Contains(raw, "k != 'workspace.scclabs.dev/identity'") {
+			t.Error("expected namespace-label-guard to exempt the informational identity label")
+		}
+	})
+
 	t.Run("selfservice-aggregated-roles-and-legacy-binding-toggle", func(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system",
 			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=false",

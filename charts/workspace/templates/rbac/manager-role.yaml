@@ -312,6 +312,17 @@ rules:
 {{- $crdRW = append $crdRW "namespaceobservabilities" }}
 {{- $crdStatus = append $crdStatus "namespaceobservabilities/status" }}
 {{- end }}
+{{- if and $rp $kueue (not $ws) }}
+# Cohort projection (resourcepool + Kueue) watches Workspaces read-only.
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - workspaces
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
 {{- if $ws }}
 # Workspace reconciler reads InstanceTypes (webhook) and ResourcePools (pool validation).
 {{- if not $rp }}

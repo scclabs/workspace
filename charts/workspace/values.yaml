@@ -299,6 +299,11 @@ admissionPolicy:
   clusterAdminGroups:
     - system:masters
     - kubeadm:cluster-admins
+  # Additional usernames (including ServiceAccounts, e.g.
+  # system:serviceaccount:argocd:argocd-application-controller) permitted to
+  # mutate workspace.scclabs.dev/* labels on Namespaces. Add GitOps controllers
+  # and OIDC administrators bound to cluster-admin outside clusterAdminGroups.
+  clusterAdminUsers: []
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
   failurePolicy: Fail
 

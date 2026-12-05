@@ -223,9 +223,7 @@ false
 {{- end }}
 
 {{- define "workspace.legacyWorkspaceLabelBinding" -}}
-{{- if and .Values.admission (hasKey .Values.admission "legacyWorkspaceLabelBinding") (not (kindIs "invalid" .Values.admission.legacyWorkspaceLabelBinding)) -}}
-{{-   printf "%t" .Values.admission.legacyWorkspaceLabelBinding -}}
-{{- else if and .Values.admissionPolicy (hasKey .Values.admissionPolicy "legacyWorkspaceLabelBinding") (not (kindIs "invalid" .Values.admissionPolicy.legacyWorkspaceLabelBinding)) -}}
+{{- if and .Values.admissionPolicy (hasKey .Values.admissionPolicy "legacyWorkspaceLabelBinding") (not (kindIs "invalid" .Values.admissionPolicy.legacyWorkspaceLabelBinding)) -}}
 {{-   printf "%t" .Values.admissionPolicy.legacyWorkspaceLabelBinding -}}
 {{- else -}}
 true
