@@ -60,8 +60,22 @@ spec:
             type: object
           spec:
             description: |-
-              NamespaceObservabilitySpec configures monitoring endpoint discovery for the
-              Namespace containing this singleton resource (metadata.name == "default").
+              NamespaceObservabilitySpec configures monitoring endpoint discovery and optional
+              MetricsTenant provisioning for the Namespace containing this singleton resource (metadata.name == "default").
+            properties:
+              grafanaRole:
+                description: |-
+                  grafanaRole sets the default Managed Grafana Organization role ("Viewer" or "Editor")
+                  forwarded to MetricsTenant when the observability operator is installed.
+                enum:
+                - Viewer
+                - Editor
+                type: string
+              rotateID:
+                description: rotateID triggers a credential rotation on the underlying
+                  MetricsTenant when changed.
+                maxLength: 128
+                type: string
             type: object
           status:
             description: NamespaceObservabilityStatus defines the observed state of
@@ -126,8 +140,24 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              credentialsSecret:
+                description: |-
+                  credentialsSecret is the Secret name in the workspace namespace holding
+                  Basic Auth and Bearer credentials issued by the observability operator.
+                type: string
+              grafanaLoginSecret:
+                description: |-
+                  grafanaLoginSecret is the Secret name holding local Grafana login credentials
+                  when local-user provisioning is enabled on the observability operator.
+                type: string
+              grafanaOrgID:
+                description: grafanaOrgID is the dedicated Grafana Organization ID
+                  for this namespace.
+                format: int64
+                type: integer
               grafanaURL:
-                description: grafanaURL is the shared Grafana console.
+                description: grafanaURL is the shared Grafana console (with ?orgId=
+                  when provisioned).
                 type: string
               metricsURL:
                 description: |-

@@ -308,16 +308,26 @@ type WorkspaceRegistryStatus struct {
 }
 
 // WorkspaceObservabilityStatus reports where a workspace reads its monitoring
-// data. It carries URLs only; users authenticate with a metrics:read scoped
-// API key or a kubeport STS token (audience "metrics").
+// data and the non-sensitive Secret names issued by the observability operator.
 type WorkspaceObservabilityStatus struct {
 	// metricsURL is the Prometheus-compatible query endpoint scoped to this
 	// workspace namespace; add it to Grafana as a Prometheus data source.
 	// +optional
 	MetricsURL string `json:"metricsURL,omitempty"`
-	// grafanaURL is the shared Grafana console.
+	// credentialsSecret is the Secret name in the workspace namespace holding
+	// Basic Auth and Bearer credentials issued by the observability operator.
+	// +optional
+	CredentialsSecret string `json:"credentialsSecret,omitempty"`
+	// grafanaURL is the shared Grafana console (with ?orgId= when provisioned).
 	// +optional
 	GrafanaURL string `json:"grafanaURL,omitempty"`
+	// grafanaOrgID is the dedicated Grafana Organization ID for this namespace.
+	// +optional
+	GrafanaOrgID int64 `json:"grafanaOrgID,omitempty"`
+	// grafanaLoginSecret is the Secret name holding local Grafana login credentials
+	// when local-user provisioning is enabled on the observability operator.
+	// +optional
+	GrafanaLoginSecret string `json:"grafanaLoginSecret,omitempty"`
 }
 
 // WorkspaceSpec defines the desired state of Workspace.

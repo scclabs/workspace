@@ -337,6 +337,42 @@ func TestObservabilityStatus(t *testing.T) {
 	if got2 == nil || got2.MetricsURL != "" || got2.GrafanaURL == "" {
 		t.Fatalf("grafana-only status = %+v", got2)
 	}
+
+	// Dynamic MetricsTenant projection populates Secrets and Grafana Org ID/URL.
+	sch := runtime.NewScheme()
+	mtObj := &unstructured.Unstructured{}
+	mtObj.SetGroupVersionKind(metricsTenantGVK)
+	mtObj.SetNamespace("team-a")
+	mtObj.SetName(singletonCRName)
+	mtObj.Object["status"] = map[string]any{
+		"phase":             "Ready",
+		"metricsURL":        "https://metrics.example.com/ns/team-a/prometheus",
+		"credentialsSecret": "observability-credentials",
+		"grafana": map[string]any{
+			"phase":       "Ready",
+			"url":         "https://grafana.example.com/?orgId=7",
+			"orgID":       int64(7),
+			"loginSecret": "observability-grafana-login",
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(mtObj).Build()
+	proj, pending, err := projectObservabilityStatus(t.Context(), fc, cfg, "team-a")
+	if err != nil || pending || proj == nil {
+		t.Fatalf("projectObservabilityStatus = %+v pending=%v err=%v", proj, pending, err)
+	}
+	if proj.CredentialsSecret != "observability-credentials" ||
+		proj.GrafanaOrgID != 7 ||
+		proj.GrafanaURL != "https://grafana.example.com/?orgId=7" ||
+		proj.GrafanaLoginSecret != "observability-grafana-login" {
+		t.Fatalf("unexpected projected status: %+v", proj)
+	}
+
+	// Missing MetricsTenant falls back cleanly to static platform URLs.
+	emptyFC := fake.NewClientBuilder().WithScheme(sch).Build()
+	fb, fbPending, fbErr := projectObservabilityStatus(t.Context(), emptyFC, cfg, "team-a")
+	if fbErr != nil || fbPending || fb == nil || fb.MetricsURL != "https://metrics.example.com/ns/team-a/prometheus" {
+		t.Fatalf("fallback status = %+v pending=%v err=%v", fb, fbPending, fbErr)
+	}
 }
 
 func TestEffectiveDefaultQueue(t *testing.T) {

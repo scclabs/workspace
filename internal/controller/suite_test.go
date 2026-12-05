@@ -151,8 +151,9 @@ var _ = BeforeSuite(func() {
 			PlatformNamespace: configNamespace,
 		},
 		&NamespaceObservabilityReconciler{
-			Client: mgr.GetClient(),
-			Config: loader,
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+			Config:    loader,
 		},
 	} {
 		Expect(r.SetupWithManager(mgr)).To(Succeed())

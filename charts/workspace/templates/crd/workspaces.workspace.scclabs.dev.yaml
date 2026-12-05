@@ -545,8 +545,24 @@ spec:
                   observability reports the workspace's monitoring endpoints when the
                   platform config publishes them.
                 properties:
+                  credentialsSecret:
+                    description: |-
+                      credentialsSecret is the Secret name in the workspace namespace holding
+                      Basic Auth and Bearer credentials issued by the observability operator.
+                    type: string
+                  grafanaLoginSecret:
+                    description: |-
+                      grafanaLoginSecret is the Secret name holding local Grafana login credentials
+                      when local-user provisioning is enabled on the observability operator.
+                    type: string
+                  grafanaOrgID:
+                    description: grafanaOrgID is the dedicated Grafana Organization
+                      ID for this namespace.
+                    format: int64
+                    type: integer
                   grafanaURL:
-                    description: grafanaURL is the shared Grafana console.
+                    description: grafanaURL is the shared Grafana console (with ?orgId=
+                      when provisioned).
                     type: string
                   metricsURL:
                     description: |-

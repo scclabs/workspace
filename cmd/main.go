@@ -385,8 +385,9 @@ func main() {
 	}
 	if enabledControllers[controller.NameObservability] {
 		reconcilers[controller.NameObservability] = &controller.NamespaceObservabilityReconciler{
-			Client: mgr.GetClient(),
-			Config: cfg,
+			Client:    mgr.GetClient(),
+			APIReader: mgr.GetAPIReader(),
+			Config:    cfg,
 		}
 	}
 	for name, r := range reconcilers {

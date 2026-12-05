@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,14 +36,24 @@ import (
 )
 
 // NamespaceObservabilityReconciler projects namespace-scoped Prometheus and
-// Grafana URLs from the platform ConfigMap into NamespaceObservability status.
+// Grafana URLs from the platform ConfigMap and optional MetricsTenant status
+// into NamespaceObservability status.
 type NamespaceObservabilityReconciler struct {
 	client.Client
-	Config *platform.Loader
+	APIReader client.Reader
+	Config    *platform.Loader
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceobservabilities,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceobservabilities/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=obs.scclabs.dev,resources=metricstenants,verbs=get;list;watch;create;update;patch
+
+func (r *NamespaceObservabilityReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
 
 func (r *NamespaceObservabilityReconciler) platformNamespace() string {
 	if r.Config != nil && strings.TrimSpace(r.Config.Namespace) != "" {
@@ -62,10 +73,17 @@ func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ct
 		return ctrl.Result{}, err
 	}
 
+	if err := ensureMetricsTenantForObservability(ctx, r.Client, no); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	orig := no.DeepCopy()
 	no.Status.ObservedGeneration = no.Generation
 
-	obs := observabilityStatus(cfg, no.Namespace)
+	obs, pending, err := projectObservabilityStatus(ctx, r.reader(), cfg, no.Namespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if obs == nil {
 		no.Status.Phase = registryPhaseDisabled
 		no.Status.WorkspaceObservabilityStatus = v1.WorkspaceObservabilityStatus{}
@@ -77,7 +95,13 @@ func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ct
 		setReadyCondition(&no.Status.Conditions, no.Generation, metav1.ConditionTrue,
 			registryPhaseReady, "observability endpoints published")
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, no, statusPatch(orig))
+	if err := r.Status().Patch(ctx, no, statusPatch(orig)); err != nil {
+		return ctrl.Result{}, err
+	}
+	if pending {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 func (r *NamespaceObservabilityReconciler) SetupWithManager(mgr ctrl.Manager) error {

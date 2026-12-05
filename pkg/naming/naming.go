@@ -82,6 +82,8 @@ const (
 	SecurityPolicyEnforce = "enforce"
 	// LabelKueueManaged enables Kueue queue enforcement on a Namespace ("true").
 	LabelKueueManaged = "workspace.scclabs.dev/kueue-managed"
+	// LabelObservabilityEnabled opts a Namespace into scclabs/observability MetricsTenant provisioning ("true").
+	LabelObservabilityEnabled = "obs.scclabs.dev/enabled"
 	// LabelAccessEnabled marks a standalone Namespace opted in for NamespaceAccess management ("true").
 	LabelAccessEnabled = "workspace.scclabs.dev/access-enabled"
 	// LabelOwnerKind identifies the atomic Namespace* CRD kind owning a child resource.

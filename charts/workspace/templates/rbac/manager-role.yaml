@@ -375,3 +375,16 @@ rules:
   - patch
   - update
 {{- end }}
+{{- if or $ws $obs }}
+- apiGroups:
+  - obs.scclabs.dev
+  resources:
+  - metricstenants
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+{{- end }}

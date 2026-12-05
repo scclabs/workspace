@@ -17,7 +17,7 @@ Chart 位于 `charts/workspace`，发布到 `oci://ghcr.io/scclabs/charts`：
 ```bash
 # 自研 AI 平台增强模式（默认 profile=ai）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.21.0 \
+  --version 0.22.0 \
   --namespace workspace-system --create-namespace \
   --set harbor.url=https://harbor.example.com \
   --set harbor.clusterName=bz1-dev1 \
@@ -26,13 +26,13 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 通用 K8s + 开源训练/推理模式（profile=basic：无 Kueue/ResourcePool/DevBox 依赖）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.21.0 \
+  --version 0.22.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set webhook.enabled=true --set certManager.enabled=true
 
 # 最小裁剪示例：仅部署存量 Namespace 网络隔离控制器（自动裁剪为最小 RBAC 且不渲染 Webhook）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.21.0 \
+  --version 0.22.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set controllers.workspace=false --set controllers.resourcePool=false \
   --set controllers.quota=false --set controllers.access=false \
@@ -45,7 +45,7 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 **必须是 linux/amd64 镜像**（或与节点一致的多架构镜像）；Apple Silicon 上 `docker build` 默认产出 arm64，Pod 会以 `exec format error` 崩溃：
 
 ```bash
-docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.21.0 --push .
+docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.22.0 --push .
 ```
 
 ## Chart 参数

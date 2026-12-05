@@ -333,12 +333,19 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		ws.Status.AllocatedGPUs = nil
 	}
 
-	ws.Status.Observability = observabilityStatus(cfg, ns)
+	obsSt, obsPending, err := projectObservabilityStatus(ctx, r.apiReader(), cfg, ns)
+	if err != nil {
+		return 0, err
+	}
+	ws.Status.Observability = obsSt
 
 	// Registry runs last so a Harbor outage never blocks queue projection.
 	requeueAfter, err := r.reconcileRegistry(ctx, ws, ns)
 	if err != nil {
 		return 0, err
+	}
+	if obsPending && (requeueAfter == 0 || requeueAfter > 2*time.Second) {
+		requeueAfter = 2 * time.Second
 	}
 
 	metrics.ObserveWorkspace(ws.Name, true, qRes.guaranteedByFamily)
@@ -423,6 +430,9 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 	labels[naming.LabelWebhookMutate] = valueTrue
 	labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
 	labels[naming.LabelKueueManaged] = valueTrue
+	if (cfg.Observability.MetricsGatewayURL != "" || cfg.Observability.GrafanaURL != "") && !ws.Spec.Suspend {
+		labels[naming.LabelObservabilityEnabled] = valueTrue
+	}
 	if !adopted {
 		if cfg.PodSecurity.Enforce != "" {
 			labels["pod-security.kubernetes.io/enforce"] = cfg.PodSecurity.Enforce

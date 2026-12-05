@@ -21,9 +21,19 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// NamespaceObservabilitySpec configures monitoring endpoint discovery for the
-// Namespace containing this singleton resource (metadata.name == "default").
-type NamespaceObservabilitySpec struct{}
+// NamespaceObservabilitySpec configures monitoring endpoint discovery and optional
+// MetricsTenant provisioning for the Namespace containing this singleton resource (metadata.name == "default").
+type NamespaceObservabilitySpec struct {
+	// grafanaRole sets the default Managed Grafana Organization role ("Viewer" or "Editor")
+	// forwarded to MetricsTenant when the observability operator is installed.
+	// +kubebuilder:validation:Enum=Viewer;Editor
+	// +optional
+	GrafanaRole string `json:"grafanaRole,omitempty"`
+	// rotateID triggers a credential rotation on the underlying MetricsTenant when changed.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	RotateID string `json:"rotateID,omitempty"`
+}
 
 // NamespaceObservabilityStatus defines the observed state of NamespaceObservability.
 type NamespaceObservabilityStatus struct {

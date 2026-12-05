@@ -28,7 +28,7 @@
 ```bash
 # AI 平台全功能模式（默认 profile=ai）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.21.0 \
+  --version 0.22.0 \
   --namespace workspace-system --create-namespace \
   --set harbor.url=https://harbor.example.com \
   --set harbor.clusterName=bz1-dev1 \
@@ -37,7 +37,7 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 通用 K8s + 开源训练/推理模式（profile=basic：无 Kueue/ResourcePool/DevBox 依赖）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.21.0 \
+  --version 0.22.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set webhook.enabled=true --set certManager.enabled=true
 ```
