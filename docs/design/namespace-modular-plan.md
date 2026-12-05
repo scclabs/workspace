@@ -427,3 +427,4 @@ status:                             # 复用 WorkspaceObservabilityStatus + phas
 | 22 | 仅启用 access（关闭 identity 等开关）时不渲染 accounts NS 的 Role/Namespace，NamespaceAccess 无法签发 SA | `$acc` 独立触发 `accounts-cleaner` Role 与身份 NS 渲染 |
 | 23 | `allow-webhook-traffic` NetworkPolicy 与 tenant-policy RDMA 分支仍按 `webhook.enabled` 判断 | 统一改用 `workspace.webhookEnabled`（需 workspace 控制器开启） |
 | 24 | `managersNamespace` 与 release NS 相同时 Manager SA 会命中 Tier 1 RB/adopt 作用域策略 | `is-platform-manager` 显式排除 Manager SA；移除未文档化的 `admission.*` 别名 |
+| 25 | 与 #46 安全整改合并：网络/配额构建逻辑已下沉到 `network_shared.go` / `quota_shared.go` | 共享构建器同步 #46 语义：`hasPlatformEgressRestrictions`（intranetCIDRs / nodeCIDRs / deniedNodePorts / pod/service CIDR）、CNP `egressDeny` 的 `toCIDRSet` 与节点端口拒绝、AllowAll 改为 `world`(+`cluster`) 与端口受限的 `kube-apiserver`、NP 仅放行平台命名空间并补充节点访问规则；NamespaceNetwork 同样受平台内网限制。平台 `defaultQuota` 对象计数仅应用于 Workspace，独立 NamespaceQuota 不注入，避免给已有 NS 意外加限 |
