@@ -34,6 +34,7 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const (
@@ -400,7 +401,9 @@ func sanitizeRobotSlug(s string) string {
 
 func (r *WorkspaceReconciler) ensureBuildNamespace(ctx context.Context, ws *v1.Workspace, bns string) error {
 	labels := workspaceLabels(ws)
-	labels["pod-security.kubernetes.io/enforce"] = "baseline"
+	labels["pod-security.kubernetes.io/enforce"] = platform.PodSecurityBaseline
+	labels["pod-security.kubernetes.io/audit"] = platform.PodSecurityBaseline
+	labels["pod-security.kubernetes.io/warn"] = platform.PodSecurityBaseline
 	return apply(ctx, r.Client, &corev1.Namespace{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
 		ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: labels},

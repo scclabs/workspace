@@ -308,8 +308,32 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-policy") != nil {
 			t.Error("basic profile must not render devbox-policy")
 		}
+		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy") != nil {
+			t.Error("basic profile must not render devbox-hardening-policy")
+		}
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy") != nil {
 			t.Error("basic profile must not render workload-queue-policy when kueue is disabled")
+		}
+		if podHardening := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-pod-hardening-policy"); podHardening == nil {
+			t.Error("basic profile must render pod-hardening-policy")
+		} else {
+			raw, _ := podHardening.MarshalJSON()
+			s := string(raw)
+			if !strings.Contains(s, "overlay.nri.scclabs.dev/") {
+				t.Error("basic profile pod-hardening-policy missing overlay.nri.scclabs.dev/ guard")
+			}
+			if strings.Contains(s, "devbox.scclabs.dev") {
+				t.Error("basic profile pod-hardening-policy must not reference devbox.scclabs.dev")
+			}
+		}
+		if secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy"); secVAP == nil {
+			t.Error("basic profile must render secret-policy")
+		} else {
+			raw, _ := secVAP.MarshalJSON()
+			s := string(raw)
+			if !strings.Contains(s, "'workspace'") || strings.Contains(s, "'devbox'") {
+				t.Errorf("basic profile secret-policy should guard only 'workspace' managed-by, got %s", s)
+			}
 		}
 
 		cm := findObject(objs, "ConfigMap", "workspace-system", "workspace-platform")
@@ -410,6 +434,104 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-policy") == nil {
 			t.Error("ai profile must render devbox-policy")
 		}
+		if devboxVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-policy"); devboxVAP != nil {
+			raw, _ := devboxVAP.MarshalJSON()
+			if !strings.Contains(string(raw), "spec.resources") {
+				t.Error("ai profile devbox-policy must default forbidDevBoxExplicitResources=true")
+			}
+		}
+		if devboxHardening := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy"); devboxHardening == nil {
+			t.Error("ai profile must render devbox-hardening-policy")
+		} else {
+			raw, _ := devboxHardening.MarshalJSON()
+			s := string(raw)
+			for _, want := range []string{
+				"kueue.x-k8s.io/priority-class",
+				"workspace.scclabs.dev/",
+				"nvidia.com/mig-",
+				"overlay.nri.scclabs.dev/",
+			} {
+				if !strings.Contains(s, want) {
+					t.Errorf("ai profile devbox-hardening-policy missing %q", want)
+				}
+			}
+		}
+		if tenantVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy"); tenantVAP != nil {
+			raw, _ := tenantVAP.MarshalJSON()
+			s := string(raw)
+			if strings.Contains(s, "cap == 'IPC_LOCK'") {
+				t.Error("tenant-policy must not exempt IPC_LOCK under PSA baseline")
+			}
+			for _, want := range []string{
+				"size(c.securityContext.capabilities.add)",
+				"size(ic.securityContext.capabilities.add)",
+				"size(ec.securityContext.capabilities.add)",
+			} {
+				if !strings.Contains(s, want) {
+					t.Errorf("tenant-policy must forbid all capabilities.add (missing %q)", want)
+				}
+			}
+		}
+		if podHardening := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-pod-hardening-policy"); podHardening == nil {
+			t.Error("ai profile must render pod-hardening-policy")
+		} else {
+			raw, _ := podHardening.MarshalJSON()
+			s := string(raw)
+			for _, want := range []string{"overlay.nri.scclabs.dev/", "devbox.scclabs.dev/"} {
+				if !strings.Contains(s, want) {
+					t.Errorf("ai profile pod-hardening-policy missing %q", want)
+				}
+			}
+		}
+		if wlHardening := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-hardening-policy"); wlHardening == nil {
+			t.Error("ai profile must render workload-hardening-policy")
+		} else {
+			raw, _ := wlHardening.MarshalJSON()
+			if !strings.Contains(string(raw), "overlay.nri.scclabs.dev/") {
+				t.Error("ai profile workload-hardening-policy missing overlay.nri.scclabs.dev/")
+			}
+		}
+		if secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy"); secVAP == nil {
+			t.Error("ai profile must render secret-policy")
+		} else {
+			raw, _ := secVAP.MarshalJSON()
+			s := string(raw)
+			for _, want := range []string{
+				"'workspace', 'devbox'",
+				"oldObject.metadata.labels",
+				"generic-garbage-collector",
+				"namespace-controller",
+			} {
+				if !strings.Contains(s, want) {
+					t.Errorf("ai profile secret-policy missing %q", want)
+				}
+			}
+		}
+		if runnerCR := findObject(objs, "ClusterRole", "", "workspace-external-runner"); runnerCR == nil {
+			t.Fatal("expected ClusterRole/workspace-external-runner")
+		} else {
+			raw, _ := runnerCR.MarshalJSON()
+			s := string(raw)
+			for _, want := range []string{"devboxcommits", "devboxoperations", "devboxes/status", "devboxcommits/status", "devboxoperations/status"} {
+				if !strings.Contains(s, want) {
+					t.Errorf("ai profile workspace-external-runner missing %q", want)
+				}
+			}
+			if strings.Contains(s, `"secrets"`) {
+				t.Error("workspace-external-runner must omit secrets by default (allowSecrets=false)")
+			}
+		}
+		if editCR := findObject(objs, "ClusterRole", "", "project-member-edit"); editCR == nil {
+			t.Fatal("expected ClusterRole/project-member-edit")
+		} else {
+			raw, _ := editCR.MarshalJSON()
+			s := string(raw)
+			for _, want := range []string{"pods/exec", "pods/attach", "pods/portforward"} {
+				if !strings.Contains(s, want) {
+					t.Errorf("default project-member-edit missing %q", want)
+				}
+			}
+		}
 		qVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy")
 		if qVAP == nil {
 			t.Fatal("ai profile must render workload-queue-policy")
@@ -424,6 +546,70 @@ func TestChartDualProfileRendering(t *testing.T) {
 			if !strings.Contains(string(qRaw), want) {
 				t.Errorf("ai profile workload-queue-policy missing %q", want)
 			}
+		}
+	})
+
+	t.Run("hardening-canary-actions-and-rbac-toggles", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "admissionPolicy.devboxHardeningActions={Warn,Audit}",
+			"--set", "rbac.externalAccessRoles.allowSecrets=true",
+			"--set", "rbac.allowMemberPodExec=false",
+		)
+		assertUniqueResources(t, objs)
+
+		// Hardening bindings switch to [Warn, Audit] while existing bindings stay [Deny].
+		for _, bindingName := range []string{
+			"testrel-workspace-pod-hardening-policy-binding",
+			"testrel-workspace-workload-hardening-policy-binding",
+			"testrel-workspace-devbox-hardening-policy-binding",
+			"testrel-workspace-secret-policy-binding",
+		} {
+			b := findObject(objs, "ValidatingAdmissionPolicyBinding", "", bindingName)
+			if b == nil {
+				t.Fatalf("expected binding %s", bindingName)
+			}
+			actions, _, _ := unstructured.NestedStringSlice(b.Object, "spec", "validationActions")
+			if !slices.Equal(actions, []string{"Warn", "Audit"}) {
+				t.Errorf("binding %s validationActions = %v, want [Warn Audit]", bindingName, actions)
+			}
+		}
+		for _, existingBinding := range []string{
+			"testrel-workspace-tenant-policy-binding",
+			"testrel-workspace-job-helper-policy-binding",
+			"testrel-workspace-devbox-policy-binding",
+			"testrel-workspace-service-policy-binding",
+		} {
+			b := findObject(objs, "ValidatingAdmissionPolicyBinding", "", existingBinding)
+			if b == nil {
+				t.Fatalf("expected existing binding %s", existingBinding)
+			}
+			actions, _, _ := unstructured.NestedStringSlice(b.Object, "spec", "validationActions")
+			if !slices.Equal(actions, []string{"Deny"}) {
+				t.Errorf("existing binding %s validationActions = %v, want [Deny] unaffected by devboxHardeningActions", existingBinding, actions)
+			}
+		}
+
+		// allowSecrets=true adds secrets back to workspace-external-runner.
+		runnerCR := findObject(objs, "ClusterRole", "", "workspace-external-runner")
+		if runnerCR == nil {
+			t.Fatal("expected workspace-external-runner")
+		}
+		if raw, _ := runnerCR.MarshalJSON(); !strings.Contains(string(raw), `"secrets"`) {
+			t.Error("allowSecrets=true must include secrets in workspace-external-runner")
+		}
+
+		// allowMemberPodExec=false drops pods/exec and pods/attach while keeping pods/portforward.
+		editCR := findObject(objs, "ClusterRole", "", "project-member-edit")
+		if editCR == nil {
+			t.Fatal("expected project-member-edit")
+		}
+		editRaw, _ := editCR.MarshalJSON()
+		editStr := string(editRaw)
+		if strings.Contains(editStr, "pods/exec") || strings.Contains(editStr, "pods/attach") {
+			t.Error("allowMemberPodExec=false must omit pods/exec and pods/attach from project-member-edit")
+		}
+		if !strings.Contains(editStr, "pods/portforward") {
+			t.Error("allowMemberPodExec=false must keep pods/portforward in project-member-edit")
 		}
 	})
 

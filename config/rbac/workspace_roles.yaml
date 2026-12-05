@@ -169,7 +169,7 @@ metadata:
   name: workspace-external-runner
 rules:
 - apiGroups: [""]
-  resources: [persistentvolumeclaims, configmaps, secrets, services, pods]
+  resources: [persistentvolumeclaims, configmaps, services, pods]
   verbs: [get, list, watch, create, update, patch, delete]
 - apiGroups: [""]
   resources: [pods/exec, pods/attach, pods/portforward]
@@ -208,8 +208,11 @@ rules:
   resources: [sandboxtemplates, sandboxclaims, sandboxwarmpools]
   verbs: [get, list, watch, create, update, patch, delete]
 - apiGroups: [devbox.scclabs.dev]
-  resources: [devboxes]
+  resources: [devboxes, devboxcommits, devboxoperations]
   verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [devbox.scclabs.dev]
+  resources: [devboxes/status, devboxcommits/status, devboxoperations/status]
+  verbs: [get]
 - apiGroups: [kueue.x-k8s.io]
   resources: [localqueues, workloads]
   verbs: [get, list, watch]

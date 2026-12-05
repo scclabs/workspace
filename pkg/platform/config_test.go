@@ -27,7 +27,7 @@ func TestDefaults(t *testing.T) {
 		len(c.Network.DefaultEgressDenyCIDRs) != 1 || c.Network.DefaultEgressDenyCIDRs[0] != "169.254.169.254/32" {
 		t.Errorf("defaults: %+v", c.Network)
 	}
-	if c.PodSecurity.Enforce != "privileged" || c.PodSecurity.Audit != "baseline" || c.PodSecurity.Warn != "baseline" {
+	if c.PodSecurity.Enforce != "baseline" || c.PodSecurity.Audit != "baseline" || c.PodSecurity.Warn != "baseline" {
 		t.Errorf("default podSecurity = %+v", c.PodSecurity)
 	}
 }
@@ -44,7 +44,7 @@ network:
 storage:
   defaultTrashRetention: 72h
 podSecurity:
-  enforce: baseline
+  enforce: restricted
   audit: restricted
   warn: restricted
 `))
@@ -57,7 +57,7 @@ podSecurity:
 	if !c.InstanceTypes.IncludeCPUModelInName {
 		t.Errorf("includeCPUModelInName = false, want true")
 	}
-	if c.PodSecurity.Enforce != "baseline" || c.PodSecurity.Audit != "restricted" || c.PodSecurity.Warn != "restricted" {
+	if c.PodSecurity.Enforce != "restricted" || c.PodSecurity.Audit != "restricted" || c.PodSecurity.Warn != "restricted" {
 		t.Errorf("podSecurity = %+v", c.PodSecurity)
 	}
 	if c.NamespacePrefix != "ws-" {

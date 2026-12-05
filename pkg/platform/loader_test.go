@@ -19,7 +19,7 @@ func TestLoaderFallbackWhenMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected zero-config fallback without error, got %v", err)
 	}
-	if cfg.PodSecurity.Enforce != "privileged" || cfg.InstanceTypes.Reserved.CPU.String() != "2" {
+	if cfg.PodSecurity.Enforce != "baseline" || cfg.InstanceTypes.Reserved.CPU.String() != "2" {
 		t.Fatalf("unexpected fallback defaults: %+v", cfg)
 	}
 }

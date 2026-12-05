@@ -1240,3 +1240,261 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 		t.Fatal("expected system-* PriorityClass to be denied even when KueueEnabled=false")
 	}
 }
+
+func TestWorkloadMutatorDevBoxHardeningOverlayNRIAndCapabilities(t *testing.T) {
+	s := testScheme(t)
+	nsStrict := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "team-a",
+			Labels: map[string]string{naming.LabelWorkspace: "team-a"},
+		},
+	}
+	wsStrict := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{DefaultInstanceType: "cpu-4c16g"},
+		},
+		Status: v1.WorkspaceStatus{Namespace: "team-a", LocalQueue: "ondemand"},
+	}
+	nsOpt := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-opt",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-opt",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	wsOpt := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-opt"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{InstanceTypePolicy: v1.InstanceTypePolicyOptional},
+		},
+		Status: v1.WorkspaceStatus{Namespace: "team-opt", LocalQueue: "ondemand"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, wsStrict, nsOpt, wsOpt).Build()
+	m := &WorkloadMutator{Client: c, KueueEnabled: true}
+
+	admit := func(op admissionv1.Operation, ns, user string, obj, oldObj map[string]any) admission.Response {
+		raw, _ := json.Marshal(obj)
+		req := admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: op,
+				Namespace: ns,
+				UserInfo:  authnv1.UserInfo{Username: user},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		}
+		if oldObj != nil {
+			rawOld, _ := json.Marshal(oldObj)
+			req.OldObject = runtime.RawExtension{Raw: rawOld}
+		}
+		return m.Handle(context.Background(), req)
+	}
+
+	// Tenant Job/Deployment carrying overlay.nri.scclabs.dev/* annotation is denied.
+	nriJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata": map[string]any{
+			"name":        "nri-job",
+			"namespace":   "team-a",
+			"annotations": map[string]any{"overlay.nri.scclabs.dev/mount.app": "/mnt/pvc"},
+		},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"restartPolicy": "Never",
+					"containers":    []any{map[string]any{"name": "app", "image": "ubuntu"}},
+				},
+			},
+		},
+	}
+	if r := admit(admissionv1.Create, "team-a", "alice@example.com", nriJob, nil); r.Allowed {
+		t.Fatal("expected Job with overlay.nri.scclabs.dev/* annotation to be denied")
+	}
+
+	// Tenant Job requesting capabilities.add: [IPC_LOCK] is denied under PSA baseline.
+	ipcLockJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "ipc-job", "namespace": "team-opt"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"restartPolicy": "Never",
+					"containers": []any{map[string]any{
+						"name":  "app",
+						"image": "ubuntu",
+						"securityContext": map[string]any{
+							"capabilities": map[string]any{"add": []any{"IPC_LOCK"}},
+						},
+					}},
+				},
+			},
+		},
+	}
+	if r := admit(admissionv1.Create, "team-opt", "alice@example.com", ipcLockJob, nil); r.Allowed {
+		t.Fatal("expected Job with capabilities.add=[IPC_LOCK] to be denied under PSA baseline")
+	} else if !strings.Contains(r.Result.Message, "RLIMIT_MEMLOCK") {
+		t.Fatalf("expected IPC_LOCK denial message to mention RLIMIT_MEMLOCK, got %q", r.Result.Message)
+	}
+
+	// Valid DevBox with queue-name, priority-class, and devbox.scclabs.dev/last-active is allowed.
+	validDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata": map[string]any{
+			"name":      "my-box",
+			"namespace": "team-a",
+			"labels": map[string]any{
+				"kueue.x-k8s.io/queue-name":     "ondemand",
+				"kueue.x-k8s.io/priority-class": "kp-devbox",
+			},
+			"annotations": map[string]any{
+				"devbox.scclabs.dev/last-active": "2026-12-05T00:00:00Z",
+			},
+		},
+		"spec": map[string]any{"image": "ubuntu:24.04"},
+	}
+	if r := admit(admissionv1.Create, "team-a", "alice@example.com", validDevBox, nil); !r.Allowed {
+		t.Fatalf("expected valid DevBox allowed, got %+v", r.Result)
+	}
+
+	// DevBox with non-allowlisted kueue.x-k8s.io/* label or annotation is denied for tenant, allowed for kueue-system.
+	kueueSpoofDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata": map[string]any{
+			"name":      "kueue-spoof",
+			"namespace": "team-a",
+			"labels": map[string]any{
+				"kueue.x-k8s.io/queue-name":             "ondemand",
+				"kueue.x-k8s.io/prebuilt-workload-name": "bypass",
+			},
+		},
+		"spec": map[string]any{"image": "ubuntu:24.04"},
+	}
+	if r := admit(admissionv1.Create, "team-a", "alice@example.com", kueueSpoofDevBox, nil); r.Allowed {
+		t.Fatal("expected DevBox with non-allowlisted kueue.x-k8s.io/* label to be denied")
+	}
+	if r := admit(admissionv1.Create, "team-a", "system:serviceaccount:kueue-system:controller", kueueSpoofDevBox, nil); !r.Allowed {
+		t.Fatalf("expected kueue-system to set kueue.x-k8s.io/* on DevBox, got %+v", r.Result)
+	}
+	// Tenant UPDATE keeping existing Kueue-managed label is allowed; deleting or mutating it is denied.
+	if r := admit(admissionv1.Update, "team-a", "alice@example.com", kueueSpoofDevBox, kueueSpoofDevBox); !r.Allowed {
+		t.Fatalf("expected tenant UPDATE preserving Kueue label allowed, got %+v", r.Result)
+	}
+	strippedKueueDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata": map[string]any{
+			"name":      "kueue-spoof",
+			"namespace": "team-a",
+			"labels":    map[string]any{"kueue.x-k8s.io/queue-name": "ondemand"},
+		},
+		"spec": map[string]any{"image": "ubuntu:24.04"},
+	}
+	if r := admit(admissionv1.Update, "team-a", "alice@example.com", strippedKueueDevBox, kueueSpoofDevBox); r.Allowed {
+		t.Fatal("expected tenant UPDATE deleting Kueue-managed label on DevBox to be denied")
+	}
+
+	// DevBox with overlay.nri.scclabs.dev/* annotation is denied.
+	nriDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata": map[string]any{
+			"name":        "nri-box",
+			"namespace":   "team-a",
+			"annotations": map[string]any{"overlay.nri.scclabs.dev/reset.devbox": "true"},
+		},
+		"spec": map[string]any{"image": "ubuntu:24.04"},
+	}
+	if r := admit(admissionv1.Create, "team-a", "alice@example.com", nriDevBox, nil); r.Allowed {
+		t.Fatal("expected DevBox with overlay.nri.scclabs.dev/* annotation to be denied")
+	}
+
+	// DevBox with forbidden pool/system tolerations is denied for tenant, allowed on preserved UPDATE.
+	poolTolDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata":   map[string]any{"name": "tol-box", "namespace": "team-a"},
+		"spec": map[string]any{
+			"image": "ubuntu:24.04",
+			"tolerations": []any{map[string]any{
+				"key":      naming.TaintDedicatedPool,
+				"operator": "Exists",
+				"effect":   "NoSchedule",
+			}},
+		},
+	}
+	if r := admit(admissionv1.Create, "team-a", "alice@example.com", poolTolDevBox, nil); r.Allowed {
+		t.Fatal("expected DevBox with workspace.scclabs.dev/dedicated toleration to be denied")
+	}
+	if r := admit(admissionv1.Update, "team-a", "alice@example.com", poolTolDevBox, poolTolDevBox); !r.Allowed {
+		t.Fatalf("expected tenant UPDATE preserving existing pool toleration on DevBox allowed, got %+v", r.Result)
+	}
+
+	// DevBox with unauthorized RDMA or MIG device resources is denied.
+	rdmaDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata":   map[string]any{"name": "rdma-box", "namespace": "team-opt"},
+		"spec": map[string]any{
+			"image": "ubuntu:24.04",
+			"resources": map[string]any{
+				"limits": map[string]any{"rdma/hca": "1", "cpu": "4", "memory": "16Gi"},
+			},
+		},
+	}
+	if r := admit(admissionv1.Create, "team-opt", "alice@example.com", rdmaDevBox, nil); r.Allowed {
+		t.Fatal("expected DevBox requesting rdma/hca in spec.resources to be denied")
+	}
+	// Pre-existing DevBox keeps spec.resources unchanged on tenant UPDATE: allowed.
+	if r := admit(admissionv1.Update, "team-opt", "alice@example.com", rdmaDevBox, rdmaDevBox); !r.Allowed {
+		t.Fatalf("expected tenant UPDATE with unchanged DevBox spec.resources allowed, got %+v", r.Result)
+	}
+	// Tenant UPDATE introducing rdma/hca into existing DevBox resources: denied.
+	cpuOnlyDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata":   map[string]any{"name": "rdma-box", "namespace": "team-opt"},
+		"spec": map[string]any{
+			"image":     "ubuntu:24.04",
+			"resources": map[string]any{"limits": map[string]any{"cpu": "4", "memory": "16Gi"}},
+		},
+	}
+	if r := admit(admissionv1.Update, "team-opt", "alice@example.com", rdmaDevBox, cpuOnlyDevBox); r.Allowed {
+		t.Fatal("expected tenant UPDATE adding rdma/hca to DevBox spec.resources to be denied")
+	}
+
+	// DevBox in Optional workspace exceeding CPU guardrail without InstanceType is denied; within guardrail is allowed.
+	oversizedDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata":   map[string]any{"name": "big-cpu-box", "namespace": "team-opt"},
+		"spec": map[string]any{
+			"image": "ubuntu:24.04",
+			"resources": map[string]any{
+				"limits": map[string]any{"cpu": "64", "memory": "64Gi"},
+			},
+		},
+	}
+	if r := admit(admissionv1.Create, "team-opt", "alice@example.com", oversizedDevBox, nil); r.Allowed {
+		t.Fatal("expected Optional DevBox exceeding CPU-only guardrail (64C > 32C) to be denied")
+	}
+	validOptDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata":   map[string]any{"name": "ok-cpu-box", "namespace": "team-opt"},
+		"spec": map[string]any{
+			"image": "ubuntu:24.04",
+			"resources": map[string]any{
+				"limits": map[string]any{"cpu": "8", "memory": "32Gi"},
+			},
+		},
+	}
+	if r := admit(admissionv1.Create, "team-opt", "alice@example.com", validOptDevBox, nil); !r.Allowed {
+		t.Fatalf("expected Optional DevBox within guardrails allowed, got %+v", r.Result)
+	}
+}

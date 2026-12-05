@@ -1268,3 +1268,229 @@ func TestPodMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 		t.Fatal("expected forged workspace.scclabs.dev/tidal toleration to be denied")
 	}
 }
+
+func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "team-a",
+			Labels: map[string]string{naming.LabelWorkspace: "team-a"},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Status:     v1.WorkspaceStatus{Namespace: "team-a", LocalQueue: "ondemand"},
+	}
+	itGPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-4x"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("56"),
+			Memory:   resource.MustParse("480Gi"),
+			GPU:      4,
+			GPUModel: "h800",
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itGPU).Build()
+	m := &PodMutator{
+		Client:       c,
+		Decoder:      admission.NewDecoder(s),
+		KueueEnabled: true,
+	}
+
+	admitAs := func(user string, pod *corev1.Pod) admission.Response {
+		raw, _ := json.Marshal(pod)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: "team-a",
+				UserInfo:  authnv1.UserInfo{Username: user},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	// Non-trusted Pod carrying overlay.nri.scclabs.dev/* annotations has them stripped on CREATE.
+	nriSpoof := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "nri-spoof", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-4x"},
+			Annotations: map[string]string{
+				"overlay.nri.scclabs.dev/mount.app":            "/mnt/pvc",
+				"overlay.nri.scclabs.dev/reset.app":            "true",
+				"overlay.nri.scclabs.dev/shm-size-percent.app": "100",
+				"user.example.com/keep":                        "yes",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "ubuntu"}},
+		},
+	}
+	resp := admitAs("alice@example.com", nriSpoof)
+	if !resp.Allowed {
+		t.Fatalf("expected non-trusted Pod with stripped overlay.nri annotations allowed, got %+v", resp.Result)
+	}
+	removed := map[string]bool{}
+	for _, p := range resp.Patches {
+		if p.Operation == "remove" && strings.HasPrefix(p.Path, "/metadata/annotations/") {
+			removed[p.Path] = true
+		}
+	}
+	for _, want := range []string{
+		"/metadata/annotations/overlay.nri.scclabs.dev~1mount.app",
+		"/metadata/annotations/overlay.nri.scclabs.dev~1reset.app",
+		"/metadata/annotations/overlay.nri.scclabs.dev~1shm-size-percent.app",
+	} {
+		if !removed[want] {
+			t.Errorf("expected patch removing %s, got patches=%+v", want, resp.Patches)
+		}
+	}
+
+	// Non-trusted Pod requesting capabilities.add: [IPC_LOCK] is denied under PSA baseline.
+	ipcLockPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ipc-lock-pod", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-4x"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "app",
+				Image: "ubuntu",
+				SecurityContext: &corev1.SecurityContext{
+					Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"IPC_LOCK"}},
+				},
+			}},
+		},
+	}
+	if r := admitAs("alice@example.com", ipcLockPod); r.Allowed {
+		t.Fatal("expected Pod with capabilities.add=[IPC_LOCK] to be denied under PSA baseline")
+	}
+
+	// Trusted devbox-system Pod with InstanceType + overlay.nri.scclabs.dev/shm-size-percent.devbox=50:
+	// annotations preserved and /dev/shm emptyDir.sizeLimit backfilled to 50% of container memory limit.
+	devboxPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "my-devbox", Namespace: "team-a",
+			Labels: map[string]string{naming.LabelInstanceType: "gpu-4x"},
+			Annotations: map[string]string{
+				"overlay.nri.scclabs.dev/mount.devbox":            "/mnt/.devbox-rootdisk",
+				"overlay.nri.scclabs.dev/shm-size-percent.devbox": "50",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "devbox",
+				Image: "ubuntu",
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: "shm", MountPath: "/dev/shm"},
+				},
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "shm",
+				VolumeSource: corev1.VolumeSource{
+					EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+				},
+			}},
+		},
+	}
+	applyInstanceTypeToPod(devboxPod, itGPU, false)
+	if devboxPod.Spec.Volumes[0].EmptyDir.SizeLimit == nil {
+		t.Fatal("expected /dev/shm emptyDir.sizeLimit to be backfilled")
+	}
+	wantShm := resource.MustParse("240Gi")
+	if devboxPod.Spec.Volumes[0].EmptyDir.SizeLimit.Value() != wantShm.Value() {
+		t.Fatalf("backfilled /dev/shm sizeLimit = %s, want %s",
+			devboxPod.Spec.Volumes[0].EmptyDir.SizeLimit.String(), wantShm.String())
+	}
+	if devboxPod.Annotations["overlay.nri.scclabs.dev/mount.devbox"] != "/mnt/.devbox-rootdisk" {
+		t.Fatal("expected trusted devbox-system overlay.nri annotations to be preserved")
+	}
+
+	// Sidecar memory deduction is accounted for, and container is matched by name (not hardcoded index 0).
+	sidecarDevbox := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "my-devbox-sidecar", Namespace: "team-a",
+			Annotations: map[string]string{
+				"overlay.nri.scclabs.dev/shm-size-percent.devbox": "50",
+				"overlay.nri.scclabs.dev/shm-size-percent.helper": "25",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "devbox",
+					Image: "ubuntu",
+					VolumeMounts: []corev1.VolumeMount{
+						{Name: "devbox-shm", MountPath: "/dev/shm"},
+					},
+				},
+				{
+					Name:  "helper",
+					Image: "ubuntu",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("80Gi")},
+						Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("80Gi")},
+					},
+					VolumeMounts: []corev1.VolumeMount{
+						{Name: "helper-shm", MountPath: "/dev/shm"},
+					},
+				},
+			},
+			Volumes: []corev1.Volume{
+				{
+					Name: "devbox-shm",
+					VolumeSource: corev1.VolumeSource{
+						EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+					},
+				},
+				{
+					Name: "helper-shm",
+					VolumeSource: corev1.VolumeSource{
+						EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+					},
+				},
+			},
+		},
+	}
+	applyInstanceTypeToPod(sidecarDevbox, itGPU, false)
+	// devbox gets 480Gi - 80Gi = 400Gi -> 50% = 200Gi; helper has 80Gi -> 25% = 20Gi.
+	wantDevboxShm := resource.MustParse("200Gi")
+	wantHelperShm := resource.MustParse("20Gi")
+	if got := sidecarDevbox.Spec.Volumes[0].EmptyDir.SizeLimit; got == nil || got.Value() != wantDevboxShm.Value() {
+		t.Fatalf("devbox-shm sizeLimit = %v, want %s", got, wantDevboxShm.String())
+	}
+	if got := sidecarDevbox.Spec.Volumes[1].EmptyDir.SizeLimit; got == nil || got.Value() != wantHelperShm.Value() {
+		t.Fatalf("helper-shm sizeLimit = %v, want %s", got, wantHelperShm.String())
+	}
+
+	// Existing explicit /dev/shm sizeLimit must never be overwritten.
+	existingLimit := resource.MustParse("64Gi")
+	presetShmPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "preset-shm", Namespace: "team-a",
+			Annotations: map[string]string{"overlay.nri.scclabs.dev/shm-size-percent.devbox": "50"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:         "devbox",
+				Image:        "ubuntu",
+				VolumeMounts: []corev1.VolumeMount{{Name: "shm", MountPath: "/dev/shm"}},
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "shm",
+				VolumeSource: corev1.VolumeSource{
+					EmptyDir: &corev1.EmptyDirVolumeSource{
+						Medium:    corev1.StorageMediumMemory,
+						SizeLimit: &existingLimit,
+					},
+				},
+			}},
+		},
+	}
+	applyInstanceTypeToPod(presetShmPod, itGPU, false)
+	if got := presetShmPod.Spec.Volumes[0].EmptyDir.SizeLimit; got == nil || got.Value() != existingLimit.Value() {
+		t.Fatalf("existing /dev/shm sizeLimit was overwritten: got %v, want %s", got, existingLimit.String())
+	}
+}

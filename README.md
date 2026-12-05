@@ -148,7 +148,8 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | `manager.nodeSelector` / `tolerations` / `affinity` / `priorityClassName` / `topologySpreadConstraints` / `strategy` / `pod` / `labels` / `annotations` | 空 | 常规 Pod 调度字段 |
 | `rbac.namespaced` | `false` | `true` 时改为命名空间级 Role |
 | `rbac.helpers.enabled` | `false` | 额外安装 CRD 的 admin/editor/viewer 便捷角色 |
-| `rbac.externalAccessRoles.enabled` | `true` | 安装外部 kubeconfig 角色 `workspace-external-runner`（支持裸 Pod、`exec`/`portforward` 与全系训练/服务负载，禁 DaemonSet/NAD/Spiderpool/配额写权限）与公共目录只读角色 `workspace-catalog-viewer` |
+| `rbac.allowMemberPodExec` | `true` | 控制 `project-member-edit` 是否授予 `pods/exec` 与 `pods/attach`（`pods/portforward` 始终保留）；多成员共享命名空间若需统一走 DevBox SSH 可设为 `false` |
+| `rbac.externalAccessRoles.enabled` / `allowSecrets` | `true` / `false` | 安装外部 kubeconfig 角色 `workspace-external-runner`（支持裸 Pod、`exec`/`portforward`、DevBox/Commit/Operation 与全系训练/服务负载；默认不含 `secrets` 读写以隔离 `<devbox>-hostkey` 与临时 `<commit>-registry`）与公共目录只读角色 `workspace-catalog-viewer` |
 | `rbac.platformClient.enabled` / `name` | `false` / `workspace-platform-client` | 为内部平台预创建静态 ServiceAccount 与 ClusterRoleBinding（旧 `accountsNamespace` 已弃用，请改用 `identity.accountsNamespace`） |
 | `identity.enabled` / `createNamespaces` | `true` / `true` | 安装分层身份基础设施（`workspace-accounts` / `workspace-managers` 命名空间与 Deny-All NetworkPolicy、静态平台角色与 `workspace-platform-rb-scope-policy` VAP）；若需预置命名空间并在卸载时保留，设 `createNamespaces=false` |
 | `identity.accountsNamespace` / `managersNamespace` | `workspace-accounts` / `workspace-managers` | 租户与平台管理 ServiceAccount 所在命名空间；两者必须互异且不得为保留/release 命名空间 |
@@ -158,11 +159,12 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:v0.14.2 
 | `certManager.enabled` / `issuerRef` | `false` / Issuer/空 | 空名称时生成 chart 内自签 Issuer |
 | `webhook.enabled` / `port` / `secretName` / `caBundle` / `failurePolicy` | `false` / `9443` / 生成名 / 空 / `Fail` | `enabled=true` 时要求 cert-manager 或 `caBundle` |
 | `admissionPolicy.requireDevBoxInstanceTypeAndQueue` | `null`（`ai: true`，`basic: false`） | 要求租户命名空间内的 DevBox 声明 InstanceType 与队列 |
-| `admissionPolicy.forbidDevBoxExplicitResources` | `false` | 同时拒绝手填 `spec.resources` |
-| `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户零信任安全策略：全面禁止 `hostNetwork`/特权容器/`hostPath`/`hostPID`/`spec.nodeName`/0 卡 `nvidia` RuntimeClass/`NVIDIA_VISIBLE_DEVICES`/`emptyDir: Memory` 无 `sizeLimit`/`workspace.scclabs.dev/*` 污点容忍/Service `externalIPs`；`kueue.enabled=true` 时同步启用根工作负载 `workload-queue-policy` |
+| `admissionPolicy.forbidDevBoxExplicitResources` | `true` | 在 `Strict` 模式下拒绝新建 DevBox 手填 `spec.resources` |
+| `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户零信任安全策略：全面禁止 `hostNetwork`/特权容器/任意 `capabilities.add`（含 `IPC_LOCK`，RDMA 锁页内存由节点 `RLIMIT_MEMLOCK=-1` 提供）/`hostPath`/`hostPID`/`spec.nodeName`/0 卡 `nvidia` RuntimeClass/`NVIDIA_VISIBLE_DEVICES`/`emptyDir: Memory` 无 `sizeLimit`/`workspace.scclabs.dev/*` 污点容忍/Service `externalIPs`；同步启用 `overlay.nri.scclabs.dev/*` 与平台 Secret 保护；`kueue.enabled=true` 时同步启用根工作负载 `workload-queue-policy` |
 | `admissionPolicy.requireKueueOnStandalonePods` | `null`（跟随 `kueue.enabled`） | 要求非父级挂起型 Pod 创建时携带 Kueue `managed` 与 `schedulingGates`，防止绕过配额 |
 | `admissionPolicy.trustedServiceAccountPrefixes` | `null`（`ai`: `[workspace-system, devbox-system, kubeport-system]`，`basic`: `[]`） | 豁免租户策略的受信任平台控制器 ServiceAccount 前缀（自动追加 release 命名空间；显式设为 `[]` 可清空额外前缀） |
-| `admissionPolicy.tenantPolicyActions` | `[Deny]` | 灰度期可设为 `[Warn, Audit]` |
+| `admissionPolicy.tenantPolicyActions` | `[Deny]` | 既有租户策略动作（`tenant-policy`、`job-helper-policy`、`workload-queue-policy`、`service-policy`）；请勿为新规则灰度将其调低 |
+| `admissionPolicy.devboxHardeningActions` | `[Deny]` | 新增加固策略动作（`pod-hardening-policy`、`workload-hardening-policy`、`devbox-hardening-policy`、`secret-policy`）；灰度期可设为 `[Warn, Audit]` |
 | `admissionPolicy.failurePolicy` | `Fail` | |
 | `prometheus.enabled` | `false` | 渲染 ServiceMonitor（需 prometheus-operator） |
 | `networkPolicy.enabled` | `false` | 限制访问 manager 的入站流量 |
@@ -257,7 +259,7 @@ network:
 storage:
   defaultTrashRetention: 168h
 podSecurity:
-  enforce: privileged             # DevBox OverlayFS 与 RDMA IPC_LOCK 需要；业务特权与 hostNetwork 由 tenant-policy 严格封禁
+  enforce: baseline               # 默认 baseline；DevBox 由宿主机 overlay-nri 组装根盘，RDMA 节点需在 containerd base_runtime_spec 配置 RLIMIT_MEMLOCK=-1
   audit: baseline
   warn: baseline
 observability:
@@ -277,7 +279,7 @@ observability:
 | `instanceTypes.rdma` | `IB`（配 `annotations` 时为 `Multus`） | 自动生成满卡 RDMA 规格时的默认设置 |
 | `network.*` | 见上 | 隔离策略的系统命名空间、DNS 与固定出口白名单 |
 | `storage.defaultTrashRetention` | `168h` | 写入 Namespace 注解 `workspace.scclabs.dev/trash-retention` 的默认值 |
-| `podSecurity.*` | `privileged` / `baseline` / `baseline` | 写入租户 Namespace 的 PSA 标签 |
+| `podSecurity.*` | `baseline` / `baseline` / `baseline` | 写入租户 Namespace 的 PSA 标签（RDMA 节点需配置 containerd `RLIMIT_MEMLOCK=-1` 取代 `CAP_IPC_LOCK`） |
 | `observability.metricsGatewayURL` / `grafanaURL` | 空 | 写入 `Workspace.status.observability`；URL 必须是绝对 http(s)，不带 query/fragment/userinfo |
 
 ## 5. CRD 参考
@@ -649,7 +651,7 @@ spec:
           command: ["torchrun", "train.py"]
 ```
 
-**DevBox 准入策略**（Helm 默认开启）：租户命名空间中的 `DevBox` 必须声明 `workspace.scclabs.dev/instance-type`（标签或注解）与 `kueue.x-k8s.io/queue-name`（标签）。UPDATE 只有在会破坏既有声明时才拒绝，策略上线前的存量对象仍可修改与删除。`forbidDevBoxExplicitResources=true` 时还会拒绝手填 `spec.resources`。
+**DevBox 准入策略**（Helm 默认开启）：租户命名空间中的 `DevBox` 必须声明 `workspace.scclabs.dev/instance-type`（标签或注解）与 `kueue.x-k8s.io/queue-name`（标签），且 `forbidDevBoxExplicitResources` 默认为 `true`（`Strict` 模式下拒绝新建 `DevBox` 手填 `spec.resources`；存量已有资源的对象仍可修改与删除）。同时通过独立绑定的 `devbox-hardening-policy`（及 `WorkloadMutator`）限制 `kueue.x-k8s.io/*` 仅放行 `queue-name`/`priority-class`、拦截池/系统污点容忍、拒绝 MIG/RDMA 设备资源与 `overlay.nri.scclabs.dev/*` 注解。
 
 **Webhook 豁免**：`devbox.scclabs.dev/workload-role=helper` 的辅助 Pod、以及 Workspace 的伴生构建命名空间 `<ns>-build` 不在注入范围内。
 

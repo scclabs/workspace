@@ -176,6 +176,19 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: naming.RegistryPushSecretName}, pushSec); err != nil {
 		t.Fatalf("push secret missing: %v", err)
 	}
+	buildNS := &corev1.Namespace{}
+	if err := fc.Get(ctx, types.NamespacedName{Name: "team-a-build"}, buildNS); err != nil {
+		t.Fatalf("build namespace missing: %v", err)
+	}
+	for _, k := range []string{
+		"pod-security.kubernetes.io/enforce",
+		"pod-security.kubernetes.io/audit",
+		"pod-security.kubernetes.io/warn",
+	} {
+		if got := buildNS.Labels[k]; got != "baseline" {
+			t.Fatalf("build namespace label %s = %q, want baseline", k, got)
+		}
+	}
 
 	// Verify default SA has both existing-secret and workspace-registry-pull.
 	gotSA := &corev1.ServiceAccount{}

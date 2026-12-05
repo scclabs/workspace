@@ -242,7 +242,7 @@ spec:
           !(has(c.securityContext) && has(c.securityContext.appArmorProfile) && has(c.securityContext.appArmorProfile.type) && c.securityContext.appArmorProfile.type == 'Unconfined') &&
           !(has(c.securityContext) && has(c.securityContext.seLinuxOptions)) &&
           !(has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.add) &&
-            !c.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK')) &&
+            size(c.securityContext.capabilities.add) > 0) &&
           !(has(c.ports) && c.ports.exists(p, has(p.hostPort) && p.hostPort != 0))) &&
         (!has(object.spec.initContainers) ||
           object.spec.initContainers.all(ic,
@@ -253,7 +253,7 @@ spec:
             !(has(ic.securityContext) && has(ic.securityContext.appArmorProfile) && has(ic.securityContext.appArmorProfile.type) && ic.securityContext.appArmorProfile.type == 'Unconfined') &&
             !(has(ic.securityContext) && has(ic.securityContext.seLinuxOptions)) &&
             !(has(ic.securityContext) && has(ic.securityContext.capabilities) && has(ic.securityContext.capabilities.add) &&
-              !ic.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK')) &&
+              size(ic.securityContext.capabilities.add) > 0) &&
             !(has(ic.ports) && ic.ports.exists(p, has(p.hostPort) && p.hostPort != 0)))))) &&
       (!has(object.spec.ephemeralContainers) ||
         object.spec.ephemeralContainers.all(ec,
@@ -264,8 +264,8 @@ spec:
           !(has(ec.securityContext) && has(ec.securityContext.appArmorProfile) && has(ec.securityContext.appArmorProfile.type) && ec.securityContext.appArmorProfile.type == 'Unconfined') &&
           !(has(ec.securityContext) && has(ec.securityContext.seLinuxOptions)) &&
           !(has(ec.securityContext) && has(ec.securityContext.capabilities) && has(ec.securityContext.capabilities.add) &&
-            !ec.securityContext.capabilities.add.all(cap, cap == 'IPC_LOCK'))))
-    message: "Privileged containers, privilege escalation, unmasked procMount, Unconfined seccomp/AppArmor, custom SELinux, hostPorts, and capabilities other than IPC_LOCK are forbidden in Workspace namespaces"
+            size(ec.securityContext.capabilities.add) > 0)))
+    message: "Privileged containers, privilege escalation, unmasked procMount, Unconfined seccomp/AppArmor, custom SELinux, hostPorts, and adding Linux capabilities (including IPC_LOCK; RDMA memlock is provided via node RLIMIT_MEMLOCK) are forbidden in Workspace namespaces"
     reason: Forbidden
   - expression: >-
       !(has(object.metadata.annotations) &&
@@ -434,6 +434,169 @@ spec:
   policyName: {{ $helperPolicyName }}
   validationActions:
   {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+---
+{{- $podHardeningName := include "workspace.resourceName" (dict "suffix" "pod-hardening-policy" "context" $) }}
+{{- /*
+Prevents non-trusted callers from forging overlay.nri.scclabs.dev/* node NRI hook
+annotations on Pod CREATE or tampering with overlay.nri.scclabs.dev/* (and, in
+profile=ai, devbox.scclabs.dev/*) metadata on Pod UPDATE. Uses an independent
+binding (admissionPolicy.devboxHardeningActions) so canary rollout never weakens
+tenantPolicyActions.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $podHardeningName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  - name: not-kubelet
+    expression: "!request.userInfo.username.startsWith('system:node:')"
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  validations:
+  - expression: >-
+      variables.isCreate
+        ? !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/')))
+        : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+             !k.startsWith('overlay.nri.scclabs.dev/') ||
+             (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+           (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+             !k.startsWith('overlay.nri.scclabs.dev/') ||
+             (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
+    message: "overlay.nri.scclabs.dev/* annotations are platform-managed and immutable for tenant callers"
+    reason: Forbidden
+  {{- if not $isBasic }}
+  - expression: >-
+      variables.isCreate || (
+        (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+          !k.startsWith('devbox.scclabs.dev/') ||
+          (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+        (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+          !k.startsWith('devbox.scclabs.dev/') ||
+          (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
+        (!has(object.metadata.labels) || object.metadata.labels.all(k,
+          !k.startsWith('devbox.scclabs.dev/') ||
+          (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
+        (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
+          !k.startsWith('devbox.scclabs.dev/') ||
+          (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))))
+    message: "devbox.scclabs.dev/* Pod labels and annotations are platform-managed and immutable on UPDATE"
+    reason: Forbidden
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "pod-hardening-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $podHardeningName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.devboxHardeningActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+---
+{{- $workloadHardeningName := include "workspace.resourceName" (dict "suffix" "workload-hardening-policy" "context" $) }}
+{{- /*
+Prevents non-trusted callers from creating or updating Jobs or apps/v1 controllers
+carrying overlay.nri.scclabs.dev/* annotations on the object or PodTemplate.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $workloadHardeningName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["batch"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobs"]
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  - name: not-deployment-controller-replicaset
+    expression: >-
+      !(request.userInfo.username == 'system:serviceaccount:kube-system:deployment-controller' &&
+        object.kind == 'ReplicaSet' &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Deployment'))
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  validations:
+  - expression: >-
+      !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/'))) &&
+      !(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations) &&
+        object.spec.template.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/')))
+    message: "overlay.nri.scclabs.dev/* annotations are reserved for platform controllers"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "workload-hardening-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $workloadHardeningName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.devboxHardeningActions | default (list "Deny")) }}
   - {{ . }}
   {{- end }}
   matchResources:

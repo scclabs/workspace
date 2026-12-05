@@ -102,4 +102,104 @@ spec:
       matchExpressions:
       - key: workspace.scclabs.dev/name
         operator: Exists
+---
+{{- $hardeningPolicyName := include "workspace.resourceName" (dict "suffix" "devbox-hardening-policy" "context" $) }}
+{{- /*
+Hardens DevBox CR admission against confused-deputy bypass through the trusted
+devbox-system controller: enforces kueue.x-k8s.io/* allowlist, blocks pool and
+system tolerations, rejects unauthorized RDMA/MIG device resources, and blocks
+overlay.nri.scclabs.dev/* annotations as defense in depth. Bound separately with
+admissionPolicy.devboxHardeningActions for canary rollout.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $hardeningPolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["devbox.scclabs.dev"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["devboxes"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: isKueueController
+    expression: "request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
+  validations:
+  - expression: >-
+      variables.isKueueController || (
+        variables.isCreate
+          ? (!(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('kueue.x-k8s.io/') && !(k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']))) &&
+             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('kueue.x-k8s.io/') && !(k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']))))
+          : ((!has(object.metadata.labels) || object.metadata.labels.all(k,
+               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']) ||
+               (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
+             (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
+               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']) ||
+               (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))) &&
+             (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']) ||
+               (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+             (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']) ||
+               (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))))
+    message: "Only kueue.x-k8s.io/queue-name and kueue.x-k8s.io/priority-class may be set by tenant callers on DevBox; other kueue.x-k8s.io/* metadata is reserved for Kueue controllers"
+    reason: Forbidden
+  - expression: >-
+      !has(object.spec.tolerations) || object.spec.tolerations.all(t,
+        !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') &&
+        !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/tidal-draining', 'workspace.scclabs.dev/node-warming']) &&
+        (!(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')) ||
+         variables.isKueueController ||
+         (!variables.isCreate && has(oldObject.spec.tolerations) && oldObject.spec.tolerations.exists(ot, ot == t))))
+    message: "Wildcard Exists, control-plane/CriticalAddonsOnly, and workspace.scclabs.dev/* pool tolerations are forbidden on DevBox"
+    reason: Forbidden
+  - expression: >-
+      !has(object.spec.resources) ||
+      (!variables.isCreate && has(oldObject.spec.resources) && oldObject.spec.resources == object.spec.resources) || (
+        (!has(object.spec.resources.requests) || !object.spec.resources.requests.exists(r,
+          r.startsWith('nvidia.com/mig-') || r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce')) &&
+        (!has(object.spec.resources.limits) || !object.spec.resources.limits.exists(r,
+          r.startsWith('nvidia.com/mig-') || r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce')))
+    message: "DevBox spec.resources cannot request MIG or RDMA extended device resources"
+    reason: Forbidden
+  - expression: >-
+      !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/')))
+    message: "overlay.nri.scclabs.dev/* annotations cannot be set on DevBoxes by tenant callers"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-hardening-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $hardeningPolicyName }}
+  validationActions:
+  {{- range (.Values.admissionPolicy.devboxHardeningActions | default (list "Deny")) }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
 {{- end }}
