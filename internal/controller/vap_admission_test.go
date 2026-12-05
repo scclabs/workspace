@@ -206,6 +206,21 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			}
 			return apierrors.IsForbidden(err)
 		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
+
+		// CEL type checking must not warn: a field the checker cannot resolve
+		// means the rule may not evaluate the way it reads.
+		Eventually(func(g Gomega) {
+			for _, obj := range createdObjs {
+				if obj.GetKind() != "ValidatingAdmissionPolicy" {
+					continue
+				}
+				policy := &unstructured.Unstructured{}
+				policy.SetGroupVersionKind(obj.GroupVersionKind())
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), policy)).To(Succeed())
+				warns, _, _ := unstructured.NestedSlice(policy.Object, "status", "typeChecking", "expressionWarnings")
+				g.Expect(warns).To(BeEmpty(), "policy %s has CEL type warnings", obj.GetName())
+			}
+		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
 	})
 
 	It("enforces PSA baseline and rejects IPC_LOCK while allowing latest unprivileged DevBox Pods", func() {

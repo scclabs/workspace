@@ -285,7 +285,7 @@ spec:
           (has(v.emptyDir) || has(v.persistentVolumeClaim) || has(v.configMap) ||
            has(v.secret) || has(v.downwardAPI) || has(v.projected) || has(v.ephemeral)) &&
           (!has(v.emptyDir) || !has(v.emptyDir.medium) || v.emptyDir.medium != 'Memory' ||
-           (has(v.emptyDir.sizeLimit) && quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('0'))))))))
+           (has(dyn(v.emptyDir).sizeLimit) && quantity(string(dyn(v.emptyDir).sizeLimit)).isGreaterThan(quantity('0'))))))))
     message: "hostNetwork, hostPID, hostIPC, hostUsers=false, Unconfined seccomp/AppArmor, SELinux, sysctls, non-allowlisted volume types, and emptyDir medium=Memory without a positive sizeLimit are forbidden in Workspace namespaces"
     reason: Forbidden
   - expression: >-
