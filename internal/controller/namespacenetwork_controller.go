@@ -310,7 +310,7 @@ func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return out
 	})
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceNetwork{}, builder.WithPredicates(specOrDeletionPredicate)).
+		For(&v1.NamespaceNetwork{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
 		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&networkingv1.NetworkPolicy{},
 			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),

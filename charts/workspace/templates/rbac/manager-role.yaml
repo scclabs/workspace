@@ -274,7 +274,7 @@ rules:
   verbs:
   - create
 {{- end }}
-{{- if or $ws $quota }}
+{{- if or $ws $quota $webhook }}
 - apiGroups:
   - storage.k8s.io
   resources:

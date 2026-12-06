@@ -913,5 +913,44 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if !strings.Contains(raw, "workspace.scclabs.dev/platform-secret") {
 			t.Error("expected secret-policy VAP to protect workspace.scclabs.dev/platform-secret label")
 		}
+
+		// Standalone queue + webhook=true must include storageclasses get/list/watch for CatalogReader;
+		// disabling webhook alongside workspace=false and quota=false must omit storageclasses.
+		qWHObjs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.quota=false",
+			"--set", "controllers.queue=true",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+		)
+		qWHRole := findObject(qWHObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if qWHRole == nil {
+			t.Fatal("expected manager ClusterRole for queue+webhook")
+		}
+		qWHRaw, _ := qWHRole.MarshalJSON()
+		if !strings.Contains(string(qWHRaw), `"storageclasses"`) {
+			t.Errorf("expected storageclasses RBAC when webhook.enabled=true: %s", string(qWHRaw))
+		}
+
+		qNoWHObjs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.quota=false",
+			"--set", "controllers.queue=true",
+			"--set", "webhook.enabled=false",
+		)
+		qNoWHRole := findObject(qNoWHObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if qNoWHRole == nil {
+			t.Fatal("expected manager ClusterRole for queue without webhook")
+		}
+		qNoWHRaw, _ := qNoWHRole.MarshalJSON()
+		if strings.Contains(string(qNoWHRaw), `"storageclasses"`) {
+			t.Errorf("expected storageclasses RBAC omitted when workspace=false, quota=false, and webhook.enabled=false: %s", string(qNoWHRaw))
+		}
+
+		// Legacy --reuse-values safety: webhook=null must still render cleanly.
+		legacyObjs, _ := renderChart(t, "workspace-system", "--set", "webhook=null")
+		if findObject(legacyObjs, "ClusterRole", "", "testrel-workspace-manager-role") == nil {
+			t.Fatal("expected manager ClusterRole to render cleanly when webhook map is null (--reuse-values safety)")
+		}
 	})
 }

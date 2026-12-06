@@ -52,9 +52,27 @@ const (
 	annotationLastAppliedConfig = "kubectl.kubernetes.io/last-applied-configuration"
 )
 
-// RegisterFieldIndexes installs field indexes used across Workspace controllers to replace
-// full-list label scans with O(1) indexed cache queries at large cluster scale.
-func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer, kueue bool) error {
+// RegisterFieldIndexes installs field indexes used across enabled Workspace controllers to
+// replace full-list label scans with O(1) indexed cache queries without starting informers
+// for object kinds whose RBAC is cropped out by --controllers. When enabledControllers is nil,
+// all controller indexes are registered.
+func RegisterFieldIndexes(
+	ctx context.Context,
+	indexer client.FieldIndexer,
+	enabledControllers map[string]bool,
+	kueue bool,
+) error {
+	allow := func(names ...string) bool {
+		if enabledControllers == nil {
+			return true
+		}
+		for _, n := range names {
+			if enabledControllers[n] {
+				return true
+			}
+		}
+		return false
+	}
 	labelExtractor := func(key string) client.IndexerFunc {
 		return func(obj client.Object) []string {
 			if val := obj.GetLabels()[key]; val != "" {
@@ -64,26 +82,30 @@ func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer, kueu
 		}
 	}
 
-	if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexAccessNamespace, labelExtractor(naming.LabelAccessNamespace)); err != nil {
-		return fmt.Errorf("index ServiceAccount %s: %w", IndexAccessNamespace, err)
+	if allow(NameWorkspace, NameAccess) {
+		if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexAccessNamespace, labelExtractor(naming.LabelAccessNamespace)); err != nil {
+			return fmt.Errorf("index ServiceAccount %s: %w", IndexAccessNamespace, err)
+		}
+		if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexWorkspaceName, labelExtractor(naming.LabelWorkspace)); err != nil {
+			return fmt.Errorf("index ServiceAccount %s: %w", IndexWorkspaceName, err)
+		}
+		if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexIdentityTier, labelExtractor(naming.LabelIdentityTier)); err != nil {
+			return fmt.Errorf("index ServiceAccount %s: %w", IndexIdentityTier, err)
+		}
+		if err := indexer.IndexField(ctx, &rbacv1.RoleBinding{}, IndexAccessNamespace, labelExtractor(naming.LabelAccessNamespace)); err != nil {
+			return fmt.Errorf("index RoleBinding %s: %w", IndexAccessNamespace, err)
+		}
+		if err := indexer.IndexField(ctx, &rbacv1.RoleBinding{}, IndexWorkspaceName, labelExtractor(naming.LabelWorkspace)); err != nil {
+			return fmt.Errorf("index RoleBinding %s: %w", IndexWorkspaceName, err)
+		}
 	}
-	if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexWorkspaceName, labelExtractor(naming.LabelWorkspace)); err != nil {
-		return fmt.Errorf("index ServiceAccount %s: %w", IndexWorkspaceName, err)
-	}
-	if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexIdentityTier, labelExtractor(naming.LabelIdentityTier)); err != nil {
-		return fmt.Errorf("index ServiceAccount %s: %w", IndexIdentityTier, err)
-	}
-	if err := indexer.IndexField(ctx, &rbacv1.RoleBinding{}, IndexAccessNamespace, labelExtractor(naming.LabelAccessNamespace)); err != nil {
-		return fmt.Errorf("index RoleBinding %s: %w", IndexAccessNamespace, err)
-	}
-	if err := indexer.IndexField(ctx, &rbacv1.RoleBinding{}, IndexWorkspaceName, labelExtractor(naming.LabelWorkspace)); err != nil {
-		return fmt.Errorf("index RoleBinding %s: %w", IndexWorkspaceName, err)
-	}
-	if err := indexer.IndexField(ctx, &v1.NamespaceQueue{}, IndexQueueGuaranteeFamily, ExtractQueueGuaranteeFamilies); err != nil {
-		return fmt.Errorf("index NamespaceQueue %s: %w", IndexQueueGuaranteeFamily, err)
+	if allow(NameResourcePool, NameQueue) {
+		if err := indexer.IndexField(ctx, &v1.NamespaceQueue{}, IndexQueueGuaranteeFamily, ExtractQueueGuaranteeFamilies); err != nil {
+			return fmt.Errorf("index NamespaceQueue %s: %w", IndexQueueGuaranteeFamily, err)
+		}
 	}
 
-	if kueue {
+	if kueue && allow(NameQueue) {
 		for _, gvk := range []struct {
 			kind string
 			u    *unstructured.Unstructured
@@ -262,9 +284,27 @@ func deletionTransitionPredicate() predicate.Predicate {
 	}
 }
 
+func ownerRefsChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld != nil && e.ObjectNew != nil &&
+				!equality.Semantic.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences())
+		},
+	}
+}
+
 var specOrDeletionPredicate = predicate.Or(
 	predicate.GenerationChangedPredicate{},
 	deletionTransitionPredicate(),
+)
+
+var childSpecOrOwnershipPredicate = predicate.Or(
+	predicate.GenerationChangedPredicate{},
+	deletionTransitionPredicate(),
+	ownerRefsChangedPredicate(),
 )
 
 var namespaceRelevantPredicate = predicate.Funcs{
@@ -305,8 +345,8 @@ func isMissingIndexError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "no index")
 }
 
-// SetupManagerFieldIndexes is a test/entrypoint helper to register all controller field
+// SetupManagerFieldIndexes is a test/entrypoint helper to register controller field
 // indexes on mgr using context.Background().
-func SetupManagerFieldIndexes(mgr ctrl.Manager, kueue bool) error {
-	return RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer(), kueue)
+func SetupManagerFieldIndexes(mgr ctrl.Manager, enabledControllers map[string]bool, kueue bool) error {
+	return RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer(), enabledControllers, kueue)
 }

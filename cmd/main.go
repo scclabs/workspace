@@ -302,7 +302,7 @@ func main() {
 	if !kueue {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
 	}
-	if err := controller.SetupManagerFieldIndexes(mgr, kueue); err != nil {
+	if err := controller.SetupManagerFieldIndexes(mgr, enabledControllers, kueue); err != nil {
 		setupLog.Error(err, "Failed to register cache field indexes")
 		os.Exit(1)
 	}

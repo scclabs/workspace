@@ -225,7 +225,7 @@ func (r *NamespaceQuotaReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return out
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceQuota{}, builder.WithPredicates(specOrDeletionPredicate)).
+		For(&v1.NamespaceQuota{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
 		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&corev1.ResourceQuota{},
 			byOwnerKindNamespace(naming.OwnerKindNamespaceQuota),

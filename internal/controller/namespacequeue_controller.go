@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -614,7 +615,7 @@ func (r *NamespaceQueueReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ownedByQueue := builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceQueue))
 
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceQueue{}, builder.WithPredicates(specOrDeletionPredicate)).
+		For(&v1.NamespaceQueue{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
 		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
@@ -638,12 +639,33 @@ func (r *NamespaceQueueReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func nodeHardwareChangedPredicate() predicate.Predicate {
+	nodeRDMAResourceSetEqual := func(a, b *corev1.Node) bool {
+		collect := func(n *corev1.Node) map[corev1.ResourceName]bool {
+			var out map[corev1.ResourceName]bool
+			add := func(list corev1.ResourceList) {
+				for k, q := range list {
+					if q.Sign() > 0 && strings.HasPrefix(string(k), "rdma/") {
+						if out == nil {
+							out = map[corev1.ResourceName]bool{}
+						}
+						out[k] = true
+					}
+				}
+			}
+			add(n.Status.Allocatable)
+			add(n.Status.Capacity)
+			return out
+		}
+		return maps.Equal(collect(a), collect(b))
+	}
 	relevantChanged := func(oldNode, newNode *corev1.Node) bool {
 		if instancetype.IsComputeNode(oldNode) != instancetype.IsComputeNode(newNode) ||
 			instancetype.NodeReady(oldNode) != instancetype.NodeReady(newNode) ||
 			oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
 			instancetype.NodeHasTaintKey(oldNode, naming.TaintNodeWarming) != instancetype.NodeHasTaintKey(newNode, naming.TaintNodeWarming) ||
-			instancetype.NodeGPUCount(oldNode) != instancetype.NodeGPUCount(newNode) {
+			instancetype.NodeHasTaintKey(oldNode, naming.TaintDedicatedPool) != instancetype.NodeHasTaintKey(newNode, naming.TaintDedicatedPool) ||
+			instancetype.NodeGPUCount(oldNode) != instancetype.NodeGPUCount(newNode) ||
+			!nodeRDMAResourceSetEqual(oldNode, newNode) {
 			return true
 		}
 		for _, k := range []string{

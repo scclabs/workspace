@@ -302,7 +302,38 @@ var _ = Describe("Modular Namespace Controllers", func() {
 			g.Expect(issuerRole.Rules[0].ResourceNames).To(ConsistOf(aliceSAName, bobSAName))
 		}, timeout, interval).Should(Succeed())
 
-		// Suspend alice, change bob role to view (removing delegated admin issuer), and rotate alice UID.
+		// Suspend alice while bob remains an active admin -> delegated issuer Role persists with alice excluded.
+		Eventually(func(g Gomega) {
+			cur := &v1.NamespaceAccess{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, cur)).To(Succeed())
+			cur.Spec.Subjects = []v1.NamespaceAccessSubject{
+				{Name: "alice", Role: naming.AccessRoleRunner, Suspended: true, RevokeNonce: 1},
+				{Name: "bob", Role: naming.AccessRoleAdmin},
+			}
+			g.Expect(k8sClient.Update(ctx, cur)).To(Succeed())
+		}, timeout, interval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			cur := &v1.NamespaceAccess{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, cur)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(cur.Status.Conditions, v1.ConditionReady)).To(BeTrue())
+
+			aliceSA := &corev1.ServiceAccount{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: aliceSAName}, aliceSA)).To(Succeed())
+			g.Expect(aliceSA.UID).NotTo(Equal(initialAliceUID))
+			g.Expect(aliceSA.Annotations[naming.AnnotationRevocationGeneration]).To(Equal("1"))
+
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+				Namespace: nsName, Name: naming.TenantRoleBindingName(aliceSAName),
+			}, &rbacv1.RoleBinding{}))).To(BeTrue())
+
+			issuerRole := &rbacv1.Role{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: naming.NamespaceIssuerRoleName(nsName)}, issuerRole)).To(Succeed())
+			g.Expect(issuerRole.Rules).To(HaveLen(1))
+			g.Expect(issuerRole.Rules[0].ResourceNames).To(ConsistOf(bobSAName))
+		}, timeout, interval).Should(Succeed())
+
+		// Change bob role to view (removing last delegated admin issuer) and keep alice suspended.
 		Eventually(func(g Gomega) {
 			cur := &v1.NamespaceAccess{}
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, cur)).To(Succeed())
