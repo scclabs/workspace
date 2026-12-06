@@ -53,6 +53,13 @@ type CohortProjectionReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools;namespacequeues,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors;cohorts,verbs=get;list;watch;create;update;patch;delete
 
+func (r *CohortProjectionReconciler) platformNamespace() string {
+	if r.Config != nil && r.Config.Namespace != "" {
+		return r.Config.Namespace
+	}
+	return platform.DefaultNamespace
+}
+
 // SetupWithManager registers the cohort projection reconciler.
 func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mapToRoot := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
@@ -65,7 +72,7 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}}
 	})
 	isPlatformConfig := predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return o.GetName() == platform.ConfigMapName
+		return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
 	})
 	return ctrl.NewControllerManagedBy(mgr).
 		Watches(&corev1.Node{}, mapToRoot, builder.WithPredicates(nodeHardwareChangedPredicate())).

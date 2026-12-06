@@ -359,7 +359,11 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	changed bool,
 ) admission.Response {
 	if trusted && isPlatformServingControllerPod(mutated.OwnerReferences) && !rdmaRequested {
-		if namespaceHasComputeResourceQuota(ctx, m.Client, req.Namespace) && cfg != nil {
+		nsName := req.Namespace
+		if nsObj != nil && nsObj.Name != "" {
+			nsName = nsObj.Name
+		}
+		if namespaceHasComputeResourceQuota(ctx, m.Client, nsName) && cfg != nil {
 			if defaultOptionalContainerResources(&mutated.Spec, cfg.InstanceTypes.OptionalGuardrails) {
 				changed = true
 			}
