@@ -149,22 +149,8 @@ func validateForbiddenPlatformSecrets(ctx context.Context, c client.Reader, name
 	return nil
 }
 
-func isJuiceFSPVC(ctx context.Context, c client.Reader, namespace, claimName string, scCache map[string]bool) (bool, error) {
-	pvc := &corev1.PersistentVolumeClaim{}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: claimName}, pvc); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read PVC %q: %w", claimName, err)
-	}
-	if pvc.Annotations[annBetaStorageProv] == juiceFSProvisioner ||
-		pvc.Annotations[annStorageProvisioner] == juiceFSProvisioner {
-		return true, nil
-	}
-	scName := ""
-	if pvc.Spec.StorageClassName != nil {
-		scName = strings.TrimSpace(*pvc.Spec.StorageClassName)
-	}
+func isJuiceFSStorageClass(ctx context.Context, c client.Reader, scName string, scCache map[string]bool) (bool, error) {
+	scName = strings.TrimSpace(scName)
 	if scName == "" {
 		return false, nil
 	}
@@ -187,6 +173,41 @@ func isJuiceFSPVC(ctx context.Context, c client.Reader, namespace, claimName str
 	return isJFS, nil
 }
 
+func isJuiceFSPVC(ctx context.Context, pvcReader, scReader client.Reader, namespace, claimName string, scCache map[string]bool) (bool, error) {
+	pvc := &corev1.PersistentVolumeClaim{}
+	if err := pvcReader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: claimName}, pvc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read PVC %q: %w", claimName, err)
+	}
+	if pvc.Annotations[annBetaStorageProv] == juiceFSProvisioner ||
+		pvc.Annotations[annStorageProvisioner] == juiceFSProvisioner {
+		return true, nil
+	}
+	if pvc.Spec.StorageClassName == nil {
+		return false, nil
+	}
+	return isJuiceFSStorageClass(ctx, scReader, *pvc.Spec.StorageClassName, scCache)
+}
+
+func isJuiceFSVolumeSource(ctx context.Context, pvcReader, scReader client.Reader, namespace string, v *corev1.Volume, scCache map[string]bool) (bool, error) {
+	if v.PersistentVolumeClaim != nil && strings.TrimSpace(v.PersistentVolumeClaim.ClaimName) != "" {
+		return isJuiceFSPVC(ctx, pvcReader, scReader, namespace, v.PersistentVolumeClaim.ClaimName, scCache)
+	}
+	if v.Ephemeral != nil && v.Ephemeral.VolumeClaimTemplate != nil {
+		tmpl := v.Ephemeral.VolumeClaimTemplate
+		if tmpl.Annotations[annBetaStorageProv] == juiceFSProvisioner ||
+			tmpl.Annotations[annStorageProvisioner] == juiceFSProvisioner {
+			return true, nil
+		}
+		if tmpl.Spec.StorageClassName != nil {
+			return isJuiceFSStorageClass(ctx, scReader, *tmpl.Spec.StorageClassName, scCache)
+		}
+	}
+	return false, nil
+}
+
 func isValidJuiceFSMaskVolume(v *corev1.Volume) bool {
 	if v.Projected == nil || len(v.Projected.Sources) != 1 {
 		return false
@@ -198,15 +219,12 @@ func isValidJuiceFSMaskVolume(v *corev1.Volume) bool {
 	return cm.Items[0].Key == juiceFSMaskKey && cm.Items[0].Path == juiceFSMaskKey
 }
 
-func findJuiceFSVolumes(ctx context.Context, c client.Reader, namespace string, volumes []corev1.Volume) (map[string]bool, error) {
+func findJuiceFSVolumes(ctx context.Context, pvcReader, scReader client.Reader, namespace string, volumes []corev1.Volume) (map[string]bool, error) {
 	scCache := map[string]bool{}
 	juiceVols := map[string]bool{}
 	for i := range volumes {
 		v := &volumes[i]
-		if v.PersistentVolumeClaim == nil || strings.TrimSpace(v.PersistentVolumeClaim.ClaimName) == "" {
-			continue
-		}
-		isJFS, err := isJuiceFSPVC(ctx, c, namespace, v.PersistentVolumeClaim.ClaimName, scCache)
+		isJFS, err := isJuiceFSVolumeSource(ctx, pvcReader, scReader, namespace, v, scCache)
 		if err != nil {
 			return nil, err
 		}
@@ -295,11 +313,14 @@ func ensureJuiceFSMaskVolume(pod *corev1.Pod) error {
 // container, initContainer, and ephemeralContainer that mounts a JuiceFS PVC
 // root by injecting a read-only projected empty-file volumeMount at
 // <mountPath>/.config. Direct subPath mounts targeting .config are rejected.
-func maskJuiceFSConfigMounts(ctx context.Context, c client.Reader, namespace string, pod *corev1.Pod) (bool, error) {
-	if c == nil || namespace == "" || pod == nil || len(pod.Spec.Volumes) == 0 {
+func maskJuiceFSConfigMountsWithCatalog(ctx context.Context, pvcReader, scReader client.Reader, namespace string, pod *corev1.Pod) (bool, error) {
+	if pvcReader == nil || namespace == "" || pod == nil || len(pod.Spec.Volumes) == 0 {
 		return false, nil
 	}
-	juiceVols, err := findJuiceFSVolumes(ctx, c, namespace, pod.Spec.Volumes)
+	if scReader == nil {
+		scReader = pvcReader
+	}
+	juiceVols, err := findJuiceFSVolumes(ctx, pvcReader, scReader, namespace, pod.Spec.Volumes)
 	if err != nil || len(juiceVols) == 0 {
 		return false, err
 	}

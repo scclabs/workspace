@@ -245,7 +245,7 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 		},
 	}
 
-	changed, err := maskJuiceFSConfigMounts(context.Background(), c, "modelbest", pod)
+	changed, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", pod)
 	if err != nil {
 		t.Fatalf("maskJuiceFSConfigMounts returned unexpected error: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 	assertHasMask("ephemeralContainer debug", pod.Spec.EphemeralContainers[0].VolumeMounts, "/dbg/.config")
 
 	// Idempotent on second call.
-	changedAgain, err := maskJuiceFSConfigMounts(context.Background(), c, "modelbest", pod)
+	changedAgain, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", pod)
 	if err != nil || changedAgain {
 		t.Fatalf("second maskJuiceFSConfigMounts call = (%v, %v), want (false, nil)", changedAgain, err)
 	}
@@ -311,7 +311,7 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 			}},
 		},
 	}
-	if _, err := maskJuiceFSConfigMounts(context.Background(), c, "modelbest", bypassPod); err == nil {
+	if _, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", bypassPod); err == nil {
 		t.Fatal("expected subPath=.config bypass attempt to be denied")
 	}
 
@@ -328,7 +328,78 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 			ReadOnly:    true,
 		}},
 	}}
-	if _, err := maskJuiceFSConfigMounts(context.Background(), c, "modelbest", exprPod); err == nil {
+	if _, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", exprPod); err == nil {
 		t.Fatal("expected subPathExpr on a JuiceFS volume to be denied")
+	}
+}
+
+func TestIsTrustedCallerWithPrefixes_EmptySliceFailsClosed(t *testing.T) {
+	// nil falls back to platform defaults; explicit empty []string{} must fail closed.
+	if !isTrustedCallerWithPrefixes("system:serviceaccount:workspace-system:controller", nil) {
+		t.Fatal("expected nil prefixes to use defaultTrustedSAPrefixes")
+	}
+	if isTrustedCallerWithPrefixes("system:serviceaccount:workspace-system:controller", []string{}) {
+		t.Fatal("expected explicit empty customPrefixes []string{} to fail closed")
+	}
+	if isTrustedCallerWithPrefixes("system:serviceaccount:devbox-system:controller", []string{}) {
+		t.Fatal("expected devbox-system to fail closed when customPrefixes is []string{}")
+	}
+	if !isTrustedCallerWithPrefixes("system:node:worker-1", []string{}) {
+		t.Fatal("expected kubelet node identity to remain trusted")
+	}
+}
+
+func TestMaskJuiceFSConfigMounts_EphemeralVolumeProtected(t *testing.T) {
+	s := testScheme(t)
+	jfsClass := &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: "fast-jfs"},
+		Provisioner: juiceFSProvisioner,
+	}
+	scName := "fast-jfs"
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(jfsClass).Build()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "eph-jfs", Namespace: "modelbest"},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "jfs-eph",
+				VolumeSource: corev1.VolumeSource{
+					Ephemeral: &corev1.EphemeralVolumeSource{
+						VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
+							Spec: corev1.PersistentVolumeClaimSpec{
+								StorageClassName: &scName,
+							},
+						},
+					},
+				},
+			}},
+			Containers: []corev1.Container{{
+				Name:         "main",
+				VolumeMounts: []corev1.VolumeMount{{Name: "jfs-eph", MountPath: "/data"}},
+			}},
+		},
+	}
+	changed, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", pod)
+	if err != nil || !changed {
+		t.Fatalf("expected JuiceFS generic ephemeral volume to be masked, got changed=%v err=%v", changed, err)
+	}
+	var masked bool
+	for _, vm := range pod.Spec.Containers[0].VolumeMounts {
+		if vm.Name == naming.JuiceFSMaskConfigMapName && vm.MountPath == "/data/.config" && vm.ReadOnly {
+			masked = true
+		}
+	}
+	if !masked {
+		t.Fatalf("expected /data/.config mask mount on ephemeral JuiceFS volume, got %+v", pod.Spec.Containers[0].VolumeMounts)
+	}
+
+	bypass := pod.DeepCopy()
+	bypass.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{
+		Name:      "jfs-eph",
+		MountPath: "/tmp/leaked",
+		SubPath:   ".config",
+	}}
+	if _, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", bypass); err == nil {
+		t.Fatal("expected subPath=.config on ephemeral JuiceFS volume to be denied")
 	}
 }

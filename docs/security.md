@@ -4,7 +4,7 @@
 
 在租户 Namespace 内提交 `Pod` / `Job` / `PyTorchJob` / `DevBox`：
 
-1. **队列**：加标签 `kueue.x-k8s.io/queue-name: ondemand | spot | <subQueue>`。启用 Webhook 时，未声明队列的根工作负载（`Job`/`JobSet`/`MPIJob`/`PyTorchJob`/`TrainJob`/`DevBox`）与独立 `Pod` 会自动注入 `Workspace.spec.compute.defaultQueue`（默认 `ondemand`）。`kueue.enabled=true` 时，`workload-queue-policy` 会在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate`）。
+1. **队列**：加标签 `kueue.x-k8s.io/queue-name: ondemand | spot`。启用 Webhook 时，未声明队列的根工作负载（`Job`/`JobSet`/`MPIJob`/`PyTorchJob`/`TrainJob`/`DevBox`）与独立 `Pod` 会自动注入 `Workspace.spec.compute.defaultQueue`（默认 `ondemand`）。`kueue.enabled=true` 时，`workload-queue-policy` 会在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate`）。
 2. **规格**：加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`（标签优先；若 `Workspace` 配置了 `spec.compute.defaultInstanceType` 则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workload` 与 `/mutate--v1-pod`）会自动：
    - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/`nvidia.com/gpu`/`ephemeral-storage`），第三方 CRD 无需手填 `resources`，防止资源碎片；
    - 为未声明资源的非 sidecar InitContainer 补齐 CPU/内存，保持 `Guaranteed` QoS；

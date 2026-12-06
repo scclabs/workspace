@@ -290,7 +290,7 @@ func TestFinalizeRegistryOnlyDeletesOwnedEmptyProject(t *testing.T) {
 			Spec:       v1.WorkspaceSpec{Registry: &v1.WorkspaceRegistrySpec{DeletionPolicy: v1.DeletionDelete}},
 			Status:     v1.WorkspaceStatus{Registry: &v1.WorkspaceRegistryStatus{Phase: registryPhaseReady, Project: project}},
 		}
-		if err := r.finalizeRegistry(ctx, ws, project); err != nil {
+		if err := r.finalizeRegistryWithOptions(ctx, ws, project, false); err != nil {
 			t.Fatalf("finalize %s must not block deletion: %v", project, err)
 		}
 	}

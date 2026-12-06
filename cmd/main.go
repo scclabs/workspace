@@ -88,6 +88,8 @@ func main() {
 	var trustedSAPrefixesCSV string
 	var platformClientSA string
 	var accountsNamespace, managersNamespace string
+	var kubeAPIQPS float64
+	var kubeAPIBurst, maxConcurrentReconciles int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
@@ -149,6 +151,12 @@ func main() {
 		"Namespace holding Tier 2 per-Workspace tenant ServiceAccounts.")
 	flag.StringVar(&managersNamespace, "managers-namespace", naming.ManagersNamespace,
 		"Namespace holding Tier 1 global platform and workspace manager ServiceAccounts.")
+	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50,
+		"Maximum queries per second to the Kubernetes API server from controller clients.")
+	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100,
+		"Maximum burst queries to the Kubernetes API server from controller clients.")
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 4,
+		"Maximum concurrent reconciles for per-namespace controllers.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -257,10 +265,24 @@ func main() {
 	if len(saNamespaces) > 0 {
 		byObject[&corev1.ServiceAccount{}] = cache.ByObject{Namespaces: saNamespaces}
 	}
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	if enabledControllers[controller.NameResourcePool] {
+		byObject[&corev1.Pod{}] = cache.ByObject{Transform: controller.StripPodCacheTransform()}
+		byObject[&corev1.Node{}] = cache.ByObject{Transform: controller.StripNodeCacheTransform()}
+	} else if enabledControllers[controller.NameQueue] {
+		byObject[&corev1.Node{}] = cache.ByObject{Transform: controller.StripNodeCacheTransform()}
+	}
+
+	restCfg := ctrl.GetConfigOrDie()
+	if kubeAPIQPS > 0 {
+		restCfg.QPS = float32(kubeAPIQPS)
+	}
+	if kubeAPIBurst > 0 {
+		restCfg.Burst = kubeAPIBurst
+	}
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme: scheme,
 		Cache: cache.Options{
-			DefaultTransform: cache.TransformStripManagedFields(),
+			DefaultTransform: controller.StripManagerObjectTransform(),
 			ByObject:         byObject,
 		},
 		Client:                 client.Options{Cache: &client.CacheOptions{Unstructured: true}},
@@ -279,6 +301,10 @@ func main() {
 	kueue := enableKueue && kf.KueueInstalled(mgr.GetRESTMapper())
 	if !kueue {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
+	}
+	if err := controller.SetupManagerFieldIndexes(mgr, kueue); err != nil {
+		setupLog.Error(err, "Failed to register cache field indexes")
+		os.Exit(1)
 	}
 
 	needHarbor := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameRegistry]
@@ -325,6 +351,7 @@ func main() {
 			PlatformClientNamespace: platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,
 			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
 	if enabledControllers[controller.NameResourcePool] {
@@ -346,61 +373,67 @@ func main() {
 	}
 	if enabledControllers[controller.NameNetwork] {
 		reconcilers[controller.NameNetwork] = &controller.NamespaceNetworkReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			RESTMapper:        mgr.GetRESTMapper(),
-			Config:            cfg,
-			AccountsNamespace: accountsNamespace,
-			ManagersNamespace: managersNamespace,
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			RESTMapper:              mgr.GetRESTMapper(),
+			Config:                  cfg,
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
 	if enabledControllers[controller.NameQuota] {
 		reconcilers[controller.NameQuota] = &controller.NamespaceQuotaReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			Config:            cfg,
-			PlatformNamespace: platform.Namespace(),
-			AccountsNamespace: accountsNamespace,
-			ManagersNamespace: managersNamespace,
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
+			PlatformNamespace:       platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
 	if enabledControllers[controller.NameQueue] {
 		reconcilers[controller.NameQueue] = &controller.NamespaceQueueReconciler{
-			Client:              mgr.GetClient(),
-			APIReader:           mgr.GetAPIReader(),
-			Config:              cfg,
-			Kueue:               kueue,
-			ResourcePoolEnabled: enabledControllers[controller.NameResourcePool],
-			PlatformNamespace:   platform.Namespace(),
-			AccountsNamespace:   accountsNamespace,
-			ManagersNamespace:   managersNamespace,
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
+			Kueue:                   kueue,
+			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
+			PlatformNamespace:       platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
 	if enabledControllers[controller.NameAccess] {
 		reconcilers[controller.NameAccess] = &controller.NamespaceAccessReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			PlatformNamespace: platform.Namespace(),
-			AccountsNamespace: accountsNamespace,
-			ManagersNamespace: managersNamespace,
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			PlatformNamespace:       platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
 	if enabledControllers[controller.NameRegistry] {
 		reconcilers[controller.NameRegistry] = &controller.NamespaceRegistryReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			Harbor:            harborClient,
-			WorkspaceEnabled:  enabledControllers[controller.NameWorkspace],
-			PlatformNamespace: platform.Namespace(),
-			AccountsNamespace: accountsNamespace,
-			ManagersNamespace: managersNamespace,
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Harbor:                  harborClient,
+			WorkspaceEnabled:        enabledControllers[controller.NameWorkspace],
+			PlatformNamespace:       platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
 	if enabledControllers[controller.NameObservability] {
 		reconcilers[controller.NameObservability] = &controller.NamespaceObservabilityReconciler{
-			Client:    mgr.GetClient(),
-			APIReader: mgr.GetAPIReader(),
-			Config:    cfg,
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
 	for name, r := range reconcilers {
@@ -417,6 +450,7 @@ func main() {
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
 			Handler: &wswebhook.PodMutator{
 				Client:             mgr.GetAPIReader(),
+				CatalogReader:      mgr.GetClient(),
 				Decoder:            decoder,
 				Config:             cfg,
 				KueueEnabled:       kueue,
@@ -427,6 +461,7 @@ func main() {
 		ws.Register("/mutate-workload", &admission.Webhook{
 			Handler: &wswebhook.WorkloadMutator{
 				Client:             mgr.GetAPIReader(),
+				CatalogReader:      mgr.GetClient(),
 				Config:             cfg,
 				KueueEnabled:       kueue,
 				TrustedSAPrefixes:  trustedPrefixes,

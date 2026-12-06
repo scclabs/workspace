@@ -889,4 +889,29 @@ func TestChartDualProfileRendering(t *testing.T) {
 			t.Errorf("multi-networkpolicies RBAC should be omitted when workspace and network controllers are disabled: %s", string(noNetRaw))
 		}
 	})
+
+	t.Run("webhook-rbac-and-platform-secret-vap", func(t *testing.T) {
+		noWHObjs, _ := renderChart(t, "workspace-system", "--set", "webhook.enabled=false")
+		noWHRole := findObject(noWHObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if noWHRole == nil {
+			t.Fatal("expected manager ClusterRole")
+		}
+		noWHRaw, _ := noWHRole.MarshalJSON()
+		if strings.Contains(string(noWHRaw), `"pytorchjobs"`) || strings.Contains(string(noWHRaw), `"trainjobs"`) {
+			t.Errorf("workload CRD get permissions must not be granted when webhook.enabled=false: %s", string(noWHRaw))
+		}
+
+		whObjs, raw := renderChart(t, "workspace-system", "--set", "webhook.enabled=true", "--set", "certManager.enabled=true")
+		whRole := findObject(whObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if whRole == nil {
+			t.Fatal("expected manager ClusterRole with webhook enabled")
+		}
+		whRaw, _ := whRole.MarshalJSON()
+		if !strings.Contains(string(whRaw), `"pytorchjobs"`) || !strings.Contains(string(whRaw), `"trainjobs"`) {
+			t.Errorf("expected workload CRD get permissions when webhook.enabled=true: %s", string(whRaw))
+		}
+		if !strings.Contains(raw, "workspace.scclabs.dev/platform-secret") {
+			t.Error("expected secret-policy VAP to protect workspace.scclabs.dev/platform-secret label")
+		}
+	})
 }

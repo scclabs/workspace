@@ -46,13 +46,14 @@ import (
 // and pull/push robot Secret rotation inside a tenant Namespace.
 type NamespaceRegistryReconciler struct {
 	client.Client
-	APIReader         client.Reader
-	Harbor            *harbor.Client
-	WorkspaceEnabled  bool
-	PlatformNamespace string
-	AccountsNamespace string
-	ManagersNamespace string
-	Now               func() time.Time
+	APIReader               client.Reader
+	Harbor                  *harbor.Client
+	WorkspaceEnabled        bool
+	PlatformNamespace       string
+	AccountsNamespace       string
+	ManagersNamespace       string
+	MaxConcurrentReconciles int
+	Now                     func() time.Time
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceregistries,verbs=get;list;watch;create;update;patch;delete
@@ -128,7 +129,7 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionTrue,
 			reasonDisabled, nr.Status.Message)
-		return ctrl.Result{}, r.Status().Patch(ctx, nr, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
 	if naming.IsReservedNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace()) {
@@ -138,7 +139,7 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, nr.Status.Message)
-		return ctrl.Result{}, r.Status().Patch(ctx, nr, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
 	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
@@ -162,19 +163,19 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
 			reasonManagedByWorkspace, nr.Status.Message)
-		return ctrl.Result{}, r.Status().Patch(ctx, nr, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
 	requeueAfter, err := r.reconcileHarbor(ctx, nr, curNS)
 	if err != nil {
-		_ = r.Status().Patch(ctx, nr, statusPatch(orig))
+		_ = patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 		return ctrl.Result{}, err
 	}
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) &&
 		meta.IsStatusConditionTrue(nr.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceRegistry", "namespace", ns, "project", nr.Status.Project)
 	}
-	return ctrl.Result{RequeueAfter: requeueAfter}, r.Status().Patch(ctx, nr, statusPatch(orig))
+	return ctrl.Result{RequeueAfter: requeueAfter}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 }
 
 func (r *NamespaceRegistryReconciler) isWorkspaceManagingRegistry(ctx context.Context, curNS *corev1.Namespace) (bool, string, error) {
@@ -386,9 +387,10 @@ func (r *NamespaceRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return nil
 	})
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceRegistry{}).
-		Watches(&corev1.Namespace{}, byNamespace).
-		Watches(&corev1.Secret{}, bySecret, builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceRegistry)))
+		For(&v1.NamespaceRegistry{}, builder.WithPredicates(specOrDeletionPredicate)).
+		Watches(&corev1.Namespace{}, byNamespace, builder.WithPredicates(namespaceRelevantPredicate)).
+		Watches(&corev1.Secret{}, bySecret, builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceRegistry))).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles))
 	if r.WorkspaceEnabled {
 		byWorkspace := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 			ws, ok := o.(*v1.Workspace)

@@ -68,9 +68,9 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return o.GetName() == platform.ConfigMapName
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		Watches(&corev1.Node{}, mapToRoot).
-		Watches(&v1.ResourcePool{}, mapToRoot).
-		Watches(&v1.NamespaceQueue{}, mapToRoot).
+		Watches(&corev1.Node{}, mapToRoot, builder.WithPredicates(nodeHardwareChangedPredicate())).
+		Watches(&v1.ResourcePool{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
+		Watches(&v1.NamespaceQueue{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
 		Named("cohort-projection").
 		Complete(r)

@@ -70,8 +70,8 @@ spec:
                   Immutable once set.
                 type: boolean
               compute:
-                description: 'compute groups Kueue queue configuration: guarantees,
-                  spot, and subQueues.'
+                description: 'compute groups Kueue queue configuration: guarantees
+                  and spot.'
                 properties:
                   defaultInstanceType:
                     description: |-

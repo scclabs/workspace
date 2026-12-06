@@ -44,11 +44,12 @@ import (
 // to a Kubernetes Namespace matching metadata.name (both standalone and Workspace-owned).
 type NamespaceQuotaReconciler struct {
 	client.Client
-	APIReader         client.Reader
-	Config            *platform.Loader
-	PlatformNamespace string
-	AccountsNamespace string
-	ManagersNamespace string
+	APIReader               client.Reader
+	Config                  *platform.Loader
+	PlatformNamespace       string
+	AccountsNamespace       string
+	ManagersNamespace       string
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacequotas,verbs=get;list;watch;create;update;patch;delete
@@ -125,7 +126,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
-		return ctrl.Result{}, r.Status().Patch(ctx, nq, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
 	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
@@ -135,7 +136,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if !active {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
-		return ctrl.Result{}, r.Status().Patch(ctx, nq, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
 	wsName := curNS.Labels[naming.LabelWorkspace]
@@ -145,7 +146,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonManagedByWorkspace, fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
-		return ctrl.Result{}, r.Status().Patch(ctx, nq, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
 	var defaults *platform.DefaultQuota
@@ -159,7 +160,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if err != nil {
 			setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 				"ApplyFailed", err.Error())
-			_ = r.Status().Patch(ctx, nq, statusPatch(orig))
+			_ = patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 			return ctrl.Result{}, err
 		}
 	}
@@ -178,7 +179,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if err := apply(ctx, r.Client, rq); err != nil {
 			setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 				"ApplyFailed", err.Error())
-			_ = r.Status().Patch(ctx, nq, statusPatch(orig))
+			_ = patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 			return ctrl.Result{}, fmt.Errorf("apply ResourceQuota: %w", err)
 		}
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue,
@@ -188,7 +189,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceQuota", "namespace", ns)
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, nq, statusPatch(orig))
+	return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 }
 
 func (r *NamespaceQuotaReconciler) deleteQuota(ctx context.Context, ns string) error {
@@ -224,8 +225,8 @@ func (r *NamespaceQuotaReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return out
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceQuota{}).
-		Watches(&corev1.Namespace{}, byNamespaceName()).
+		For(&v1.NamespaceQuota{}, builder.WithPredicates(specOrDeletionPredicate)).
+		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&corev1.ResourceQuota{},
 			byOwnerKindNamespace(naming.OwnerKindNamespaceQuota),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceQuota))).
@@ -233,6 +234,7 @@ func (r *NamespaceQuotaReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
 		}))).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("namespacequota").
 		Complete(r)
 }

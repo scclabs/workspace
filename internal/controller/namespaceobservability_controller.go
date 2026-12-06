@@ -40,8 +40,9 @@ import (
 // into NamespaceObservability status.
 type NamespaceObservabilityReconciler struct {
 	client.Client
-	APIReader client.Reader
-	Config    *platform.Loader
+	APIReader               client.Reader
+	Config                  *platform.Loader
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceobservabilities,verbs=get;list;watch;create;update;patch;delete
@@ -95,7 +96,7 @@ func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ct
 		setReadyCondition(&no.Status.Conditions, no.Generation, metav1.ConditionTrue,
 			registryPhaseReady, "observability endpoints published")
 	}
-	if err := r.Status().Patch(ctx, no, statusPatch(orig)); err != nil {
+	if err := patchStatusIfChanged(ctx, r, no, orig, &no.Status, &orig.Status); err != nil {
 		return ctrl.Result{}, err
 	}
 	if pending {
@@ -121,10 +122,11 @@ func (r *NamespaceObservabilityReconciler) SetupWithManager(mgr ctrl.Manager) er
 		return out
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceObservability{}).
+		For(&v1.NamespaceObservability{}, builder.WithPredicates(specOrDeletionPredicate)).
 		Watches(&corev1.ConfigMap{}, allObs, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
 		}))).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("namespaceobservability").
 		Complete(r)
 }

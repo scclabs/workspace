@@ -7,6 +7,7 @@
 {{- $reg := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
 {{- $obs := eq (include "workspace.controllerEnabled" (dict "name" "observability" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
+{{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
 apiVersion: rbac.authorization.k8s.io/v1
 {{- if .Values.rbac.namespaced }}
 kind: Role
@@ -128,7 +129,7 @@ rules:
   - update
   {{- end }}
 {{- end }}
-{{- if or $ws $queue }}
+{{- if $webhook }}
 - apiGroups:
   - apps
   resources:

@@ -212,14 +212,10 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 	return minPositiveDuration(pullRequeue, saRequeue, pushRequeue), nil
 }
 
-// finalizeRegistry revokes Harbor robot accounts created for this workspace and,
+// finalizeRegistryWithOptions revokes Harbor robot accounts created for this workspace and,
 // when spec.registry.deletionPolicy is Delete, removes the Harbor project if
 // this workspace owns it and it is empty. A non-empty project is retained so
 // workspace deletion never blocks on (or silently destroys) stored images.
-func (r *WorkspaceReconciler) finalizeRegistry(ctx context.Context, ws *v1.Workspace, ns string) error {
-	return r.finalizeRegistryWithOptions(ctx, ws, ns, false)
-}
-
 func (r *WorkspaceReconciler) finalizeRegistryWithOptions(ctx context.Context, ws *v1.Workspace, ns string, deleteSecrets bool) error {
 	if r.Harbor == nil {
 		return nil
@@ -283,7 +279,7 @@ func (r *WorkspaceReconciler) revokeRegistryCredentials(
 // proves an earlier reconcile provisioned that project for this workspace.
 func (r *WorkspaceReconciler) holdsRobotFor(ctx context.Context, ns, project, robotBase string) (bool, error) {
 	sec := &corev1.Secret{}
-	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RegistryPullSecretName}, sec)
+	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RegistryPullSecretName}, sec)
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}

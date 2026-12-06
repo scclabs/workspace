@@ -1807,3 +1807,122 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 		t.Fatal("expected Job with spoofed k8s.v1.cni.cncf.io/network-status annotation to be denied")
 	}
 }
+
+func TestWorkloadMutator_SecurityRegressions(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-sec",
+			Labels: map[string]string{
+				naming.LabelWorkspace:           "team-sec",
+				naming.LabelWebhookMutate:       "true",
+				naming.LabelDefaultQueue:        "ondemand",
+				naming.LabelDefaultInstanceType: "cpu-4c",
+			},
+		},
+	}
+	it := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("8Gi"),
+		},
+	}
+	m := &WorkloadMutator{
+		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build(),
+		KueueEnabled: true,
+	}
+
+	admitUpdate := func(oldObj, newObj map[string]any, rawOld []byte) admission.Response {
+		if rawOld == nil && oldObj != nil {
+			rawOld, _ = json.Marshal(oldObj)
+		}
+		rawNew, _ := json.Marshal(newObj)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Update,
+				Namespace: "team-sec",
+				UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+				OldObject: runtime.RawExtension{Raw: rawOld},
+				Object:    runtime.RawExtension{Raw: rawNew},
+			},
+		})
+	}
+
+	baseJob := func(topAnns, tmplAnns map[string]any) map[string]any {
+		meta := map[string]any{"name": "sec-job", "namespace": "team-sec"}
+		if topAnns != nil {
+			meta["annotations"] = topAnns
+		}
+		tmplMeta := map[string]any{}
+		if tmplAnns != nil {
+			tmplMeta["annotations"] = tmplAnns
+		}
+		return map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "Job",
+			"metadata":   meta,
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": tmplMeta,
+					"spec": map[string]any{
+						"restartPolicy": "Never",
+						"containers":    []any{map[string]any{"name": "main", "image": "ubuntu"}},
+					},
+				},
+			},
+		}
+	}
+
+	// 1. Cross-scope protected metadata smuggling on UPDATE: existing annotation in
+	// spec.template cannot be copied/moved to top-level metadata by tenant caller.
+	oldJob := baseJob(nil, map[string]any{naming.AnnotationTrustedWorkload: "true"})
+	smuggledJob := baseJob(
+		map[string]any{naming.AnnotationTrustedWorkload: "true"},
+		map[string]any{naming.AnnotationTrustedWorkload: "true"},
+	)
+	if r := admitUpdate(oldJob, smuggledJob, nil); r.Allowed {
+		t.Fatal("expected cross-scope protected annotation smuggling on UPDATE to be denied")
+	}
+
+	// 2. Malformed oldObject on UPDATE must error (fail closed).
+	if r := admitUpdate(nil, baseJob(nil, nil), []byte("{invalid-json")); r.Allowed || r.Result == nil || r.Result.Code != 400 {
+		t.Fatalf("expected 400 error on malformed oldObject, got allowed=%v result=%+v", r.Allowed, r.Result)
+	}
+
+	// 3. CronJob smuggling protected metadata in spec.jobTemplate.metadata is denied.
+	cronRaw, _ := json.Marshal(map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "CronJob",
+		"metadata":   map[string]any{"name": "sec-cron", "namespace": "team-sec"},
+		"spec": map[string]any{
+			"schedule": "*/5 * * * *",
+			"jobTemplate": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{
+						"k8s.v1.cni.cncf.io/networks": "default/bad",
+					},
+				},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"spec": map[string]any{
+							"restartPolicy": "Never",
+							"containers":    []any{map[string]any{"name": "main", "image": "ubuntu"}},
+						},
+					},
+				},
+			},
+		},
+	})
+	resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-sec",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			Object:    runtime.RawExtension{Raw: cronRaw},
+		},
+	})
+	if resp.Allowed {
+		t.Fatal("expected CronJob with protected annotation in spec.jobTemplate.metadata to be denied")
+	}
+}

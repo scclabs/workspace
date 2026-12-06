@@ -95,7 +95,7 @@ spec:
 
 | 字段 | 含义 |
 | --- | --- |
-| `status.phase` | `Pending` / `Running` / `Degraded` / `Invalid` |
+| `status.phase` | `Pending` / `Running` / `Degraded` |
 | `status.totalGPU` / `allocatedGPU` / `freeGPU` | 池内总卡、已分配卡、未请求卡 |
 | `status.healthyNodes` / `totalNodes` | Ready 节点数与匹配节点数 |
 | `status.schedulableNodes` / `schedulableGPU` | 排除 Cordon 与 `workspace.scclabs.dev/node-warming` 预热污点后的动态可用容量 |
@@ -124,9 +124,9 @@ spec:
   storagePools: [shared-vast-cs]  # 空表示不限；非空时其他 StorageClass 的 PVC 数置 0
 
   compute:
-    ondemandEnabled: true         # 潮汐集群可设 false（仅开放 spot 队列；空指针时跟随平台 defaultOndemandEnabled）
-    defaultQueue: ondemand        # 默认注入队列：ondemand | spot | <subQueue>（空时跟随平台 defaultQueue）
-    # defaultInstanceType: ""     # 可选兜底规格；同步到 Namespace 标签供 Webhook 零 CRD 查询读取
+    ondemandEnabled: true         # 潮汐集群可设 false（仅开放 spot 队列；空指针时跟随平台 compute.ondemandEnabled）
+    defaultQueue: ondemand        # 默认注入队列：ondemand | spot（空时跟随平台 compute.defaultQueue）
+    # defaultInstanceType: ""     # 可选兜底规格；同步到 Namespace 标签供 Webhook 读取
     instanceTypePolicy: Strict    # Strict（默认）| Optional（外部原生 resources + 护栏）
     guarantees:                   # CEL 约束：ondemandEnabled=false 时禁止配置 guarantees
       - gpuModel: 5090
@@ -138,11 +138,6 @@ spec:
       enabled: true               # 默认 true
       borrowLimitByFamily:
         5090-rdma: 16
-    subQueues:
-      - name: eval                # 不能为 ondemand / spot
-        queueClass: OnDemand      # OnDemand（默认）| Spot
-        borrowLimitByFamily:
-          5090-rdma: 4
 
   quota:                          # 任一项、storagePools 非空、defaultQuota 非零或 suspend=true 时下发 NamespaceQuota
     maxPods: 128
@@ -183,7 +178,7 @@ kind: NamespaceQueue
 metadata:
   name: team-tidal
 spec:
-  ondemandEnabled: false            # 不创建 ondemand 队列（CEL 禁止同时声明 guarantees 或 OnDemand subQueues）
+  ondemandEnabled: false            # 不创建 ondemand 队列（CEL 禁止同时声明 guarantees）
   defaultQueue: spot                # 用户不填 queue-name 时自动路由至 spot 并注入 kp-spot-opportunistic
   # instanceTypePolicy: Optional    # 独立使用时未配置默认补 Optional；也可显式设为 Strict
   # defaultInstanceType: gpu-5090-1x
@@ -193,7 +188,7 @@ spec:
       5090-rdma: 16
 ```
 
-`status` 字段包含 `phase`（`Ready` / `Suspended` / `Invalid` / `Disabled`）、`clusterQueue`、`localQueue`、`queues[]`、`allocatedGPUs`、`observedGeneration` 与 `conditions`（`Ready`、`QueuesProjected`）。
+`status` 字段包含 `observedGeneration`、`clusterQueue`、`localQueue`、`queues[]`、`allocatedGPUs` 与 `conditions`（`Ready`、`QueuesProjected`）。
 
 ### NamespaceNetwork（`nsnet`，Cluster）
 

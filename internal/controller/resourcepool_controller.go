@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -102,12 +101,15 @@ func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				instancetype.NodeReady(o) != instancetype.NodeReady(n)
 		},
 	}
+	podTerminal := func(p *corev1.Pod) bool {
+		return p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+	}
 	podChanged := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool { return scheduledPod(e.Object) },
 		DeleteFunc: func(e event.DeleteEvent) bool { return scheduledPod(e.Object) },
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			o, n := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
-			return o.Spec.NodeName != n.Spec.NodeName || o.Status.Phase != n.Status.Phase
+			return o.Spec.NodeName != n.Spec.NodeName || podTerminal(o) != podTerminal(n)
 		},
 	}
 	configChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
@@ -163,10 +165,14 @@ func (r *ResourcePoolReconciler) poolsForPod(ctx context.Context, obj client.Obj
 	if err := r.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, &node); err != nil {
 		return nil
 	}
-	return r.poolsForNode(ctx, &node)
+	return r.poolsForNodeOrPod(ctx, &node, false)
 }
 
 func (r *ResourcePoolReconciler) poolsForNode(ctx context.Context, obj client.Object) []reconcile.Request {
+	return r.poolsForNodeOrPod(ctx, obj, true)
+}
+
+func (r *ResourcePoolReconciler) poolsForNodeOrPod(ctx context.Context, obj client.Object, includeAutoShrink bool) []reconcile.Request {
 	node, ok := obj.(*corev1.Node)
 	if !ok {
 		return nil
@@ -177,13 +183,14 @@ func (r *ResourcePoolReconciler) poolsForNode(ctx context.Context, obj client.Ob
 	}
 	managed := resourcepool.ParseManagedPoolTaints(node.Annotations[naming.AnnotationManagedPoolTaints])
 	out := make([]reconcile.Request, 0, len(pools.Items))
+	nodeLabels := labels.Set(node.Labels)
 	for i := range pools.Items {
 		p := &pools.Items[i]
 		sel := labels.SelectorFromSet(p.Spec.NodeSelector)
 		_, ownsTaint := managed[p.Name]
 		ownsLabel := node.Labels[naming.LabelPool] == p.Name
-		autoShrink := p.Annotations[naming.AnnotationAutoManaged] == valueTrue && p.Status.TotalNodes > 0
-		if sel.Matches(labels.Set(node.Labels)) || ownsTaint || ownsLabel || autoShrink {
+		autoShrink := includeAutoShrink && p.Annotations[naming.AnnotationAutoManaged] == valueTrue && p.Status.TotalNodes > 0
+		if sel.Matches(nodeLabels) || ownsTaint || ownsLabel || autoShrink {
 			out = append(out, reconcile.Request{NamespacedName: client.ObjectKey{Name: p.Name}})
 		}
 	}
@@ -408,6 +415,21 @@ func (r *ResourcePoolReconciler) familyHasGuaranteedGPUs(
 	}
 	poolFam := naming.HardwareFamilyKey(gpuModel, pool.Spec.RDMA)
 	var queues v1.NamespaceQueueList
+	err := r.List(ctx, &queues, client.MatchingFields{IndexQueueGuaranteeFamily: poolFam}, client.Limit(1))
+	if err == nil {
+		for i := range queues.Items {
+			if queues.Items[i].DeletionTimestamp.IsZero() {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	if !isMissingIndexError(err) {
+		if meta.IsNoMatchError(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("list namespacequeues: %w", err)
+	}
 	if err := r.List(ctx, &queues); err != nil {
 		if meta.IsNoMatchError(err) {
 			return false, nil
@@ -439,7 +461,7 @@ func (r *ResourcePoolReconciler) podsOnNode(ctx context.Context, nodeName string
 }
 
 func (r *ResourcePoolReconciler) patchPoolStatus(ctx context.Context, pool, base *v1.ResourcePool) error {
-	if reflect.DeepEqual(pool.Status, base.Status) {
+	if equality.Semantic.DeepEqual(&pool.Status, &base.Status) {
 		return nil
 	}
 	if err := r.Status().Patch(ctx, pool, client.MergeFrom(base)); err != nil {

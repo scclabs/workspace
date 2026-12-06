@@ -100,6 +100,8 @@ type WorkspaceReconciler struct {
 	AccountsNamespace string
 	// ManagersNamespace holds Tier 1 global platform/workspace manager ServiceAccounts.
 	ManagersNamespace string
+	// MaxConcurrentReconciles optionally overrides worker concurrency.
+	MaxConcurrentReconciles int
 	// Now overrides time.Now in tests.
 	Now func() time.Time
 }
@@ -226,7 +228,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			"waiting for owned NamespaceNetwork, NamespaceQuota, and NamespaceQueue controllers")
 		ws.Status.Phase = phasePending
 	}
-	return ctrl.Result{RequeueAfter: requeueAfter}, r.Status().Patch(ctx, ws, statusPatch(orig))
+	return ctrl.Result{RequeueAfter: requeueAfter}, patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
 }
 
 func (r *WorkspaceReconciler) handleReconcileError(
@@ -235,18 +237,18 @@ func (r *WorkspaceReconciler) handleReconcileError(
 	ws.Status.Phase = "Failed"
 	if _, ok := errors.AsType[*namespaceConflictError](err); ok {
 		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "NamespaceConflict", err.Error())
-		return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
 	}
 	if pae, ok := errors.AsType[*poolAccessError](err); ok {
 		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, pae.reason, pae.Error())
-		return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
 	}
 	if cce, ok := errors.AsType[*childConflictError](err); ok {
 		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, reasonChildConflict, cce.Error())
-		return ctrl.Result{}, r.Status().Patch(ctx, ws, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
 	}
 	setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "ReconcileError", err.Error())
-	_ = r.Status().Patch(ctx, ws, statusPatch(orig))
+	_ = patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
 	return ctrl.Result{}, err
 }
 
@@ -759,23 +761,34 @@ func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Contex
 }
 
 func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rbacv1.Subject, error) {
-	reader := r.apiReader()
 	managersNS := r.managersNamespace()
 	saList := &corev1.ServiceAccountList{}
-	if err := reader.List(ctx, saList,
+	if err := r.List(ctx, saList,
 		client.InNamespace(managersNS),
-		client.MatchingLabels{
-			naming.LabelManagedBy:    naming.ManagedBy,
-			naming.LabelIdentityTier: naming.IdentityTierPlatform,
-		},
-	); err != nil && !apierrors.IsNotFound(err) {
-		return nil, err
+		client.MatchingFields{IndexIdentityTier: naming.IdentityTierPlatform},
+	); err != nil {
+		if !isMissingIndexError(err) {
+			if !apierrors.IsNotFound(err) {
+				return nil, err
+			}
+		} else if lErr := r.apiReader().List(ctx, saList,
+			client.InNamespace(managersNS),
+			client.MatchingLabels{
+				naming.LabelManagedBy:    naming.ManagedBy,
+				naming.LabelIdentityTier: naming.IdentityTierPlatform,
+			},
+		); lErr != nil && !apierrors.IsNotFound(lErr) {
+			return nil, lErr
+		}
 	}
 
 	subjects := make([]rbacv1.Subject, 0, len(saList.Items)+1)
 	for i := range saList.Items {
 		sa := &saList.Items[i]
-		if !sa.DeletionTimestamp.IsZero() || sa.Annotations[naming.AnnotationSuspended] == valueTrue {
+		if sa.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
+			sa.Labels[naming.LabelIdentityTier] != naming.IdentityTierPlatform ||
+			!sa.DeletionTimestamp.IsZero() ||
+			sa.Annotations[naming.AnnotationSuspended] == valueTrue {
 			continue
 		}
 		subjects = append(subjects, rbacv1.Subject{
@@ -791,7 +804,7 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 			legacyNS = r.platformNamespace()
 		}
 		legacySA := &corev1.ServiceAccount{}
-		err := reader.Get(ctx, types.NamespacedName{Namespace: legacyNS, Name: legacyName}, legacySA)
+		err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: legacyNS, Name: legacyName}, legacySA)
 		if err == nil && legacySA.DeletionTimestamp.IsZero() &&
 			legacySA.Annotations[naming.AnnotationSuspended] != valueTrue {
 			subjects = append(subjects, rbacv1.Subject{
@@ -1071,7 +1084,7 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return nil
 	})
-	managed := builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
+	managed := builder.WithPredicates(namespaceRelevantPredicate, predicate.NewPredicateFuncs(func(o client.Object) bool {
 		return o.GetLabels()[naming.LabelWorkspace] != ""
 	}))
 	workspaceRequests := func(ctx context.Context) []reconcile.Request {
@@ -1094,7 +1107,7 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	})
 
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.Workspace{}).
+		For(&v1.Workspace{}, builder.WithPredicates(specOrDeletionPredicate)).
 		Owns(&v1.NamespaceNetwork{}).
 		Owns(&v1.NamespaceQuota{}).
 		Owns(&v1.NamespaceQueue{}).
@@ -1103,6 +1116,7 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.Config.Namespace && o.GetName() == platform.ConfigMapName
 		}))).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("workspace").
 		Complete(r)
 }

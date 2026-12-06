@@ -1,0 +1,362 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	toolscache "k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/naming"
+)
+
+func benchControllerScheme(b *testing.B) *runtime.Scheme {
+	b.Helper()
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		b.Fatal(err)
+	}
+	if err := v1.AddToScheme(s); err != nil {
+		b.Fatal(err)
+	}
+	return s
+}
+
+// indexedBenchClient models controller-runtime's SharedIndexInformer O(1) FieldIndexer
+// lookups on top of client-go/tools/cache.Indexer while delegating unindexed calls.
+type indexedBenchClient struct {
+	client.Client
+	indexers map[schema.GroupVersionKind]toolscache.Indexer
+}
+
+func (c *indexedBenchClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	var lo client.ListOptions
+	lo.ApplyOptions(opts)
+	if lo.FieldSelector != nil {
+		reqs := lo.FieldSelector.Requirements()
+		if len(reqs) == 1 {
+			var gvk schema.GroupVersionKind
+			switch typedList := list.(type) {
+			case *v1.NamespaceQueueList:
+				gvk = v1.GroupVersion.WithKind("NamespaceQueue")
+			case *corev1.ServiceAccountList:
+				gvk = corev1.SchemeGroupVersion.WithKind("ServiceAccount")
+			case *rbacv1.RoleBindingList:
+				gvk = rbacv1.SchemeGroupVersion.WithKind("RoleBinding")
+			case *unstructured.UnstructuredList:
+				gvk = typedList.GroupVersionKind()
+				gvk.Kind = strings.TrimSuffix(gvk.Kind, "List")
+			}
+			if idx, ok := c.indexers[gvk]; ok {
+				items, err := idx.ByIndex(reqs[0].Field, reqs[0].Value)
+				if err != nil {
+					return err
+				}
+				switch typed := list.(type) {
+				case *v1.NamespaceQueueList:
+					typed.Items = typed.Items[:0]
+					for _, raw := range items {
+						typed.Items = append(typed.Items, *raw.(*v1.NamespaceQueue))
+					}
+				case *corev1.ServiceAccountList:
+					typed.Items = typed.Items[:0]
+					for _, raw := range items {
+						typed.Items = append(typed.Items, *raw.(*corev1.ServiceAccount))
+					}
+				case *rbacv1.RoleBindingList:
+					typed.Items = typed.Items[:0]
+					for _, raw := range items {
+						typed.Items = append(typed.Items, *raw.(*rbacv1.RoleBinding))
+					}
+				case *unstructured.UnstructuredList:
+					typed.Items = typed.Items[:0]
+					for _, raw := range items {
+						typed.Items = append(typed.Items, *raw.(*unstructured.Unstructured))
+					}
+				}
+				return nil
+			}
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func benchmarkFamilyHasGuaranteedGPUs(b *testing.B, n int) {
+	s := benchControllerScheme(b)
+	idx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
+		IndexQueueGuaranteeFamily: func(obj any) ([]string, error) {
+			return ExtractQueueGuaranteeFamilies(obj.(client.Object)), nil
+		},
+	})
+	models := []string{"a100", "l40s", "h100", "h800"}
+	for i := range n {
+		nq := &v1.NamespaceQueue{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ns-%05d", i)},
+			Spec: v1.NamespaceQueueSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       models[i%len(models)],
+					RDMA:           true,
+					GuaranteedGPUs: 8,
+				}},
+			},
+		}
+		if err := idx.Add(nq); err != nil {
+			b.Fatal(err)
+		}
+	}
+	base := fake.NewClientBuilder().WithScheme(s).Build()
+	cl := &indexedBenchClient{
+		Client: base,
+		indexers: map[schema.GroupVersionKind]toolscache.Indexer{
+			v1.GroupVersion.WithKind("NamespaceQueue"): idx,
+		},
+	}
+	r := &ResourcePoolReconciler{Client: cl}
+	pool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-b200-rdma"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: "b200", RDMA: true},
+	}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		has, err := r.familyHasGuaranteedGPUs(ctx, pool, nil)
+		if err != nil || has {
+			b.Fatalf("unexpected has=%v err=%v", has, err)
+		}
+	}
+}
+
+func BenchmarkFamilyHasGuaranteedGPUs_100(b *testing.B) {
+	benchmarkFamilyHasGuaranteedGPUs(b, 100)
+}
+
+func BenchmarkFamilyHasGuaranteedGPUs_10000(b *testing.B) {
+	benchmarkFamilyHasGuaranteedGPUs(b, 10000)
+}
+
+func benchmarkPruneRemovedAccounts(b *testing.B, n int) {
+	s := benchControllerScheme(b)
+	byAccessNS := func(obj any) ([]string, error) {
+		if v := obj.(client.Object).GetLabels()[naming.LabelAccessNamespace]; v != "" {
+			return []string{v}, nil
+		}
+		return nil, nil
+	}
+	saIdx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{IndexAccessNamespace: byAccessNS})
+	rbIdx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{IndexAccessNamespace: byAccessNS})
+	for i := range n {
+		ns := fmt.Sprintf("ns-%05d", i)
+		saName := fmt.Sprintf("sa-%05d", i)
+		sa := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      saName,
+				Namespace: "workspace-accounts",
+				Labels: map[string]string{
+					naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
+					naming.LabelAccessNamespace: ns,
+				},
+			},
+		}
+		rb := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "rb-" + saName,
+				Namespace: ns,
+				Labels: map[string]string{
+					naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
+					naming.LabelAccessNamespace: ns,
+				},
+			},
+		}
+		if err := saIdx.Add(sa); err != nil {
+			b.Fatal(err)
+		}
+		if err := rbIdx.Add(rb); err != nil {
+			b.Fatal(err)
+		}
+	}
+	cl := &indexedBenchClient{
+		Client: fake.NewClientBuilder().WithScheme(s).Build(),
+		indexers: map[schema.GroupVersionKind]toolscache.Indexer{
+			corev1.SchemeGroupVersion.WithKind("ServiceAccount"): saIdx,
+			rbacv1.SchemeGroupVersion.WithKind("RoleBinding"):    rbIdx,
+		},
+	}
+	r := &NamespaceAccessReconciler{Client: cl}
+	targetNS := "ns-00000"
+	desiredSAs := map[string]struct{}{"sa-00000": {}}
+	desiredRBs := map[string]struct{}{"rb-sa-00000": {}}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := r.pruneRemovedAccounts(ctx, cl, "workspace-accounts", targetNS, desiredSAs, desiredRBs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPruneRemovedAccounts_100(b *testing.B) {
+	benchmarkPruneRemovedAccounts(b, 100)
+}
+
+func BenchmarkPruneRemovedAccounts_10000(b *testing.B) {
+	benchmarkPruneRemovedAccounts(b, 10000)
+}
+
+func benchmarkPruneStaleQueues(b *testing.B, n int) {
+	s := benchControllerScheme(b)
+	byLabel := func(key string) toolscache.IndexFunc {
+		return func(obj any) ([]string, error) {
+			if v := obj.(client.Object).GetLabels()[key]; v != "" {
+				return []string{v}, nil
+			}
+			return nil, nil
+		}
+	}
+	lqIdx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
+		IndexQueueNamespace: byLabel(naming.LabelQueueNamespace),
+		IndexWorkspaceName:  byLabel(naming.LabelWorkspace),
+	})
+	cqIdx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
+		IndexQueueNamespace: byLabel(naming.LabelQueueNamespace),
+		IndexWorkspaceName:  byLabel(naming.LabelWorkspace),
+	})
+	for i := range n {
+		ns := fmt.Sprintf("ns-%05d", i)
+		lq := &unstructured.Unstructured{}
+		lq.SetGroupVersionKind(kf.LocalQueueGVK)
+		lq.SetNamespace(ns)
+		lq.SetName("ondemand")
+		lq.SetLabels(map[string]string{
+			naming.LabelQueueNamespace: ns,
+			naming.LabelWorkspace:      ns,
+		})
+		cq := &unstructured.Unstructured{}
+		cq.SetGroupVersionKind(kf.ClusterQueueGVK)
+		cq.SetName(naming.QueueClusterQueue(ns, "ondemand"))
+		cq.SetLabels(map[string]string{
+			naming.LabelQueueNamespace: ns,
+			naming.LabelWorkspace:      ns,
+		})
+		if err := lqIdx.Add(lq); err != nil {
+			b.Fatal(err)
+		}
+		if err := cqIdx.Add(cq); err != nil {
+			b.Fatal(err)
+		}
+	}
+	cl := &indexedBenchClient{
+		Client: fake.NewClientBuilder().WithScheme(s).Build(),
+		indexers: map[schema.GroupVersionKind]toolscache.Indexer{
+			kf.LocalQueueGVK:   lqIdx,
+			kf.ClusterQueueGVK: cqIdx,
+		},
+	}
+	r := &NamespaceQueueReconciler{Client: cl, Kueue: true}
+	targetNS := "ns-00000"
+	wantLQs := map[string]bool{"ondemand": true}
+	wantCQs := map[string]bool{naming.QueueClusterQueue(targetNS, "ondemand"): true}
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := r.pruneStaleQueues(ctx, targetNS, targetNS, wantLQs, wantCQs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPruneStaleQueues_100(b *testing.B) {
+	benchmarkPruneStaleQueues(b, 100)
+}
+
+func BenchmarkPruneStaleQueues_10000(b *testing.B) {
+	benchmarkPruneStaleQueues(b, 10000)
+}
+
+func BenchmarkCacheTransform_Pod100(b *testing.B) {
+	envs := make([]corev1.EnvVar, 0, 32)
+	for range 32 {
+		envs = append(envs, corev1.EnvVar{Name: "LARGE_VAR", Value: strings.Repeat("x", 256)})
+	}
+	template := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-0",
+			Namespace: "team-a",
+			Labels:    map[string]string{naming.LabelQueueClass: "Spot", "app": "train"},
+			Annotations: map[string]string{
+				annotationLastAppliedConfig: strings.Repeat("a", 2048),
+			},
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kube-scheduler"}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "node-0",
+			Containers: []corev1.Container{{
+				Name:    "main",
+				Command: []string{"python", "-c", strings.Repeat("y", 512)},
+				Env:     envs,
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("8"),
+						corev1.ResourceMemory: resource.MustParse("64Gi"),
+					},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Message: strings.Repeat("c", 256)}},
+		},
+	}
+	rawBefore, _ := json.Marshal(&template)
+	strippedAny, _ := StripPodCacheTransform()(template.DeepCopy())
+	rawAfter, _ := json.Marshal(strippedAny)
+
+	transform := StripPodCacheTransform()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		for range 100 {
+			p := template.DeepCopy()
+			if _, err := transform(p); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.ReportMetric(float64(len(rawBefore)), "rawBytesBefore")
+	b.ReportMetric(float64(len(rawAfter)), "rawBytesAfter")
+}

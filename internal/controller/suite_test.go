@@ -114,6 +114,7 @@ var _ = BeforeSuite(func() {
 		Client:  client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 	})
 	Expect(err).NotTo(HaveOccurred())
+	Expect(SetupManagerFieldIndexes(mgr, true)).To(Succeed())
 	loader := &platform.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
 		&NodeHardwareProbeReconciler{Client: mgr.GetClient(), Config: loader},

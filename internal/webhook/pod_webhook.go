@@ -120,8 +120,11 @@ var (
 // Multus/Spiderpool RDMA networking on verified multi-node workloads, and applies
 // baseline security defaults (RuntimeDefault seccomp, drop NET_RAW).
 type PodMutator struct {
-	Client  client.Reader
-	Decoder admission.Decoder
+	Client client.Reader
+	// CatalogReader optionally provides a cached client.Reader for low-cardinality
+	// catalog lookups (Namespace, InstanceType, StorageClass). Falls back to Client.
+	CatalogReader client.Reader
+	Decoder       admission.Decoder
 	// Config optionally provides platform-wide Optional-mode resource guardrails.
 	Config *platform.Loader
 	// KueueEnabled controls whether default kueue.x-k8s.io/queue-name labels are
@@ -135,6 +138,13 @@ type PodMutator struct {
 	IdentityNamespaces []string
 }
 
+func (m *PodMutator) catalogReader() client.Reader {
+	if m.CatalogReader != nil {
+		return m.CatalogReader
+	}
+	return m.Client
+}
+
 // Handle processes Pod admission mutation requests.
 func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admission.Response {
 	pod := &corev1.Pod{}
@@ -142,11 +152,19 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 
+	nsName := req.Namespace
+	if nsName == "" {
+		nsName = pod.Namespace
+	}
+	if nsName == "" {
+		return admission.Denied("pod namespace is required")
+	}
 	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
 	if cfgErr != nil {
 		return admission.Errored(http.StatusInternalServerError, cfgErr)
 	}
-	nsInfo, skip, err := lookupNamespaceAdmission(ctx, m.Client, req.Namespace, cfg)
+	catReader := m.catalogReader()
+	nsInfo, skip, err := lookupNamespaceAdmission(ctx, catReader, nsName, cfg)
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
@@ -170,20 +188,20 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		return admission.Denied(denyMsg)
 	}
 	if !trusted {
-		if err := validateForbiddenEnvFrom(ctx, m.Client, req.Namespace, &pod.Spec); err != nil {
+		if err := validateForbiddenEnvFrom(ctx, m.Client, nsName, &pod.Spec); err != nil {
 			return admission.Denied(err.Error())
 		}
-		if err := validateForbiddenPlatformSecrets(ctx, m.Client, req.Namespace, &pod.Spec); err != nil {
+		if err := validateForbiddenPlatformSecrets(ctx, m.Client, nsName, &pod.Spec); err != nil {
 			return admission.Denied(err.Error())
 		}
-		if err := m.verifyPodControllerOwner(ctx, req.Namespace, req.UserInfo.Username, pod.OwnerReferences); err != nil {
+		if err := m.verifyPodControllerOwner(ctx, nsName, req.UserInfo.Username, pod.OwnerReferences); err != nil {
 			return admission.Denied(err.Error())
 		}
 	}
 
 	mutated := pod.DeepCopy()
 	changed := applyTenantPodBaseline(mutated, trusted)
-	jfsChanged, err := maskJuiceFSConfigMounts(ctx, m.Client, req.Namespace, mutated)
+	jfsChanged, err := maskJuiceFSConfigMountsWithCatalog(ctx, m.Client, catReader, nsName, mutated)
 	if err != nil {
 		return admission.Denied(err.Error())
 	}
@@ -204,7 +222,7 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		return admission.Denied(err.Error())
 	}
 	if rdmaRequested {
-		if err := verifyPodMultiNodeOwner(ctx, m.Client, req.Namespace, mutated.OwnerReferences); err != nil {
+		if err := verifyPodMultiNodeOwner(ctx, m.Client, nsName, mutated.OwnerReferences); err != nil {
 			return admission.Denied(err.Error())
 		}
 	}
@@ -309,7 +327,7 @@ func (m *PodMutator) fetchAndCheckInstanceType(
 	rdmaRequested bool,
 ) (*v1.InstanceType, string) {
 	it := &v1.InstanceType{}
-	if err := m.Client.Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
+	if err := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
 		return nil, fmt.Sprintf("instance type %q not found: %v", itName, err)
 	}
 	if !rdmaRequested {
@@ -357,7 +375,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 			naming.LabelInstanceType,
 		))
 	}
-	optChanged, optErr := applyOptionalNativePodSpec(ctx, m.Client, &mutated.Spec, &mutated.Annotations, rdmaRequested, true, cfg)
+	optChanged, optErr := applyOptionalNativePodSpec(ctx, m.catalogReader(), &mutated.Spec, &mutated.Annotations, rdmaRequested, true, cfg)
 	if optErr != nil {
 		return admission.Denied(optErr.Error())
 	}
@@ -671,9 +689,14 @@ func instanceTypeFromMeta(labels, annotations map[string]string) string {
 }
 
 func parseRDMARequest(labels, annotations map[string]string) (bool, error) {
-	raw := labels[naming.LabelNetworkRDMA]
+	lblVal := labels[naming.LabelNetworkRDMA]
+	annVal := annotations[naming.LabelNetworkRDMA]
+	if lblVal != "" && annVal != "" && lblVal != annVal {
+		return false, fmt.Errorf("conflicting %s label (%q) and annotation (%q)", naming.LabelNetworkRDMA, lblVal, annVal)
+	}
+	raw := lblVal
 	if raw == "" {
-		raw = annotations[naming.LabelNetworkRDMA]
+		raw = annVal
 	}
 	switch raw {
 	case "", "false":
@@ -983,11 +1006,25 @@ func validateStrictSecondaryContainers(ps *corev1.PodSpec, itSpec *v1.InstanceTy
 	}
 	if itSpec != nil {
 		secCPU, secMem := secondaryAndSidecarRequests(ps)
-		if secCPU > 0 && secCPU >= itSpec.CPU.MilliValue() {
-			return fmt.Errorf("secondary/sidecar containers CPU (%dm) must be strictly less than InstanceType CPU (%s)", secCPU, itSpec.CPU.String())
+		// Reserve the primary container's 100m CPU / 64Mi memory floor applied by
+		// applyInstanceTypeToPodSpec so secondary/sidecar totals cannot push the Pod above InstanceType.
+		const primaryMinCPU = int64(100)
+		const primaryMinMem = int64(64 << 20)
+		maxSecCPU := itSpec.CPU.MilliValue() - primaryMinCPU
+		if maxSecCPU <= 0 {
+			maxSecCPU = max(itSpec.CPU.MilliValue()-1, 0)
 		}
-		if secMem > 0 && secMem >= itSpec.Memory.Value() {
-			return fmt.Errorf("secondary/sidecar containers memory (%d) must be strictly less than InstanceType memory (%s)", secMem, itSpec.Memory.String())
+		if secCPU > 0 && secCPU > maxSecCPU {
+			return fmt.Errorf("secondary/sidecar containers CPU (%dm) exceeds maximum headroom (%dm) of InstanceType CPU (%s)",
+				secCPU, maxSecCPU, itSpec.CPU.String())
+		}
+		maxSecMem := itSpec.Memory.Value() - primaryMinMem
+		if maxSecMem <= 0 {
+			maxSecMem = max(itSpec.Memory.Value()-1, 0)
+		}
+		if secMem > 0 && secMem > maxSecMem {
+			return fmt.Errorf("secondary/sidecar containers memory (%d) exceeds maximum headroom (%d) of InstanceType memory (%s)",
+				secMem, maxSecMem, itSpec.Memory.String())
 		}
 	}
 	return nil
@@ -1003,7 +1040,7 @@ func checkNoExtendedResources(c *corev1.Container) error {
 
 func checkNoExtendedResourceList(scope string, list corev1.ResourceList) error {
 	for name, qty := range list {
-		if qty.Sign() > 0 && strings.Contains(string(name), "/") {
+		if qty.Sign() > 0 && (strings.Contains(string(name), "/") || strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix)) {
 			return fmt.Errorf("%s: extended resource %q is only managed on the primary container via InstanceType", scope, name)
 		}
 	}
