@@ -409,9 +409,6 @@ func rejectProtectedMetadata(kind string, labels, annotations, preserved map[str
 		}
 	}
 	for k, v := range annotations {
-		if multusStatusAnnotations[k] {
-			continue
-		}
 		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, k, v) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
 		}

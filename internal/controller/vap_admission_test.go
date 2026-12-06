@@ -765,4 +765,62 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(tenantCli.Create(ctx, badSpotJob)).To(Satisfy(apierrors.IsInvalid))
 	})
+
+	It("restricts k8s.v1.cni.cncf.io/network-status mutations strictly to allowlisted Multus SAs", func() {
+		multusCli := clientAsUser("system:serviceaccount:spiderpool:spiderpool-agent")
+		otherSysCli := clientAsUser("system:serviceaccount:other-system:rogue")
+
+		// 1. Non-trusted tenant CREATE with pre-populated network-status is denied.
+		spoofCreatePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-spoof-netstatus-create",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name": "ondemand",
+					"kueue.x-k8s.io/managed":    "true",
+					naming.LabelInstanceType:    "cpu-4c16g",
+				},
+				Annotations: map[string]string{
+					"k8s.v1.cni.cncf.io/network-status": `[{"name":"spiderpool/hca","ips":["10.243.144.99"]}]`,
+				},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu"}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, spoofCreatePod)).To(Satisfy(apierrors.IsForbidden))
+
+		// 2. Clean Pod created normally, then Multus SA writes network-status on UPDATE.
+		cleanPod := spoofCreatePod.DeepCopy()
+		cleanPod.Name = "vap-netstatus-update"
+		cleanPod.Annotations = nil
+		Expect(tenantCli.Create(ctx, cleanPod)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, cleanPod)) })
+
+		// Tenant cannot inject network-status via UPDATE.
+		cur := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: testWS, Name: cleanPod.Name}, cur)).To(Succeed())
+		cur.Annotations = map[string]string{"k8s.v1.cni.cncf.io/network-status": `[{"name":"spiderpool/hca","ips":["10.243.144.99"]}]`}
+		Expect(tenantCli.Update(ctx, cur)).To(Satisfy(apierrors.IsForbidden))
+
+		// Non-Multus system SA outside allowlist cannot inject network-status via UPDATE.
+		Expect(otherSysCli.Update(ctx, cur)).To(Satisfy(apierrors.IsForbidden))
+
+		// Allowlisted Multus SA (spiderpool-agent) CAN write network-status via UPDATE.
+		Expect(multusCli.Update(ctx, cur)).To(Succeed())
+
+		// Tenant UPDATE touching unrelated annotation while preserving network-status succeeds.
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: testWS, Name: cleanPod.Name}, cur)).To(Succeed())
+		cur.Annotations["user.example.com/note"] = "ok"
+		Expect(tenantCli.Update(ctx, cur)).To(Succeed())
+
+		// Tenant UPDATE tampering with or deleting existing network-status is denied.
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: testWS, Name: cleanPod.Name}, cur)).To(Succeed())
+		cur.Annotations["k8s.v1.cni.cncf.io/network-status"] = `[{"name":"spiderpool/hca","ips":["10.243.144.88"]}]`
+		Expect(tenantCli.Update(ctx, cur)).To(Satisfy(apierrors.IsForbidden))
+
+		delete(cur.Annotations, "k8s.v1.cni.cncf.io/network-status")
+		Expect(tenantCli.Update(ctx, cur)).To(Satisfy(apierrors.IsForbidden))
+	})
 })

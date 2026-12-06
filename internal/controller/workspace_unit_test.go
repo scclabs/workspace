@@ -673,3 +673,51 @@ defaultQuota:
 		}
 	}
 }
+
+func TestBuildMultiNetworkPolicy(t *testing.T) {
+	mnp := buildMultiNetworkPolicy(
+		"team-alpha",
+		naming.NamespaceRoCENetworkPolicyName,
+		"spiderpool/hca-0,spiderpool/hca-1",
+		ownerLabels(naming.OwnerKindNamespaceNetwork),
+		[]string{"team-beta", "team-alpha", "team-beta", " "},
+	)
+	if mnp.GroupVersionKind() != kf.MultiNetworkPolicyGVK {
+		t.Fatalf("GVK = %v, want %v", mnp.GroupVersionKind(), kf.MultiNetworkPolicyGVK)
+	}
+	if got := mnp.GetAnnotations()[annotationMultiNetworkPolicyFor]; got != "spiderpool/hca-0,spiderpool/hca-1" {
+		t.Fatalf("policy-for annotation = %q, want spiderpool/hca-0,spiderpool/hca-1", got)
+	}
+	policyTypes, _, _ := unstructured.NestedSlice(mnp.Object, "spec", "policyTypes")
+	if len(policyTypes) != 2 || policyTypes[0] != "Ingress" || policyTypes[1] != "Egress" {
+		t.Fatalf("policyTypes = %v, want [Ingress Egress]", policyTypes)
+	}
+	ingress, _, _ := unstructured.NestedSlice(mnp.Object, "spec", "ingress")
+	egress, _, _ := unstructured.NestedSlice(mnp.Object, "spec", "egress")
+	if len(ingress) != 1 || len(egress) != 1 {
+		t.Fatalf("expected 1 ingress and 1 egress rule, got ingress=%v egress=%v", ingress, egress)
+	}
+	from, _, _ := unstructured.NestedSlice(ingress[0].(map[string]any), "from")
+	to, _, _ := unstructured.NestedSlice(egress[0].(map[string]any), "to")
+	// Single namespaceSelector peer with matchExpressions In: [team-alpha, team-beta].
+	if len(from) != 1 || len(to) != 1 {
+		t.Fatalf("expected 1 collapsed namespaceSelector peer per direction, got from=%v to=%v", from, to)
+	}
+	for _, dir := range []struct {
+		name  string
+		peers []any
+	}{{"ingress", from}, {"egress", to}} {
+		peer := dir.peers[0].(map[string]any)
+		if _, hasPodSel := peer["podSelector"]; hasPodSel {
+			t.Fatalf("%s peer must use explicit namespaceSelector (not bare podSelector): %v", dir.name, peer)
+		}
+		exprs, _, _ := unstructured.NestedSlice(peer, "namespaceSelector", "matchExpressions")
+		if len(exprs) != 1 {
+			t.Fatalf("%s matchExpressions = %v, want 1", dir.name, exprs)
+		}
+		vals, _, _ := unstructured.NestedSlice(exprs[0].(map[string]any), "values")
+		if len(vals) != 2 || vals[0] != "team-alpha" || vals[1] != "team-beta" {
+			t.Fatalf("%s allowed namespaces = %v, want [team-alpha team-beta]", dir.name, vals)
+		}
+	}
+}

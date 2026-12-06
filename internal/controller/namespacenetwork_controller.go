@@ -56,6 +56,7 @@ type NamespaceNetworkReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks/finalizers,verbs=update
+// +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=multi-networkpolicies,verbs=get;list;watch;create;update;patch;delete
 
 func (r *NamespaceNetworkReconciler) apiReader() client.Reader {
 	if r.APIReader != nil {
@@ -176,8 +177,10 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 ) error {
 	ns := curNS.Name
 	ciliumAvailable := kf.CiliumInstalled(r.restMapper())
+	mnpAvailable := kf.MultiNetworkPolicyInstalled(r.restMapper())
 	isolateEastWest := nn.Spec.IsolateCrossWorkspace == nil || *nn.Spec.IsolateCrossWorkspace
 	mode := effectiveEgressMode(nn.Spec.WorkspaceNetworkSpec)
+	rocePolicyFor := cfg.EffectiveRoCEPolicyFor()
 
 	labelVal := ""
 	if isolateEastWest {
@@ -188,7 +191,7 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 	}
 
 	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(nn.Spec.WorkspaceNetworkSpec, cfg) {
-		if err := r.deletePolicies(ctx, ns, ciliumAvailable); err != nil {
+		if err := r.deletePolicies(ctx, ns, ciliumAvailable, mnpAvailable); err != nil {
 			return err
 		}
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionTrue,
@@ -217,6 +220,28 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 		if err := apply(ctx, r.Client, cnp); err != nil {
 			return fmt.Errorf("apply CiliumNetworkPolicy: %w", err)
 		}
+	}
+
+	roceApplied := false
+	if mnpAvailable {
+		if isolateEastWest && rocePolicyFor != "" {
+			mnp := buildMultiNetworkPolicy(ns, naming.NamespaceRoCENetworkPolicyName, rocePolicyFor, labels, nn.Spec.IngressAllowNamespaces)
+			if err := apply(ctx, r.Client, mnp); err != nil {
+				return fmt.Errorf("apply MultiNetworkPolicy: %w", err)
+			}
+			roceApplied = true
+		} else if err := deleteMultiNetworkPolicyNamed(ctx, r.Client, ns, naming.NamespaceRoCENetworkPolicyName); err != nil {
+			return fmt.Errorf("delete MultiNetworkPolicy: %w", err)
+		}
+	}
+
+	if roceApplied && curNS.Labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
+		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionTrue,
+			reasonDegradedUnprotectedPodNetns,
+			"RoCE MultiNetworkPolicy applied, but namespace lacks workspace.scclabs.dev/security-policy=enforce; add security-policy=enforce and PSA baseline to prevent CAP_NET_ADMIN bypass")
+		return nil
+	}
+	if ciliumAvailable {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionTrue,
 			"CiliumEnforced", "network isolation enforced via CiliumNetworkPolicy")
 		return nil
@@ -231,7 +256,7 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 	return nil
 }
 
-func (r *NamespaceNetworkReconciler) deletePolicies(ctx context.Context, ns string, ciliumAvailable bool) error {
+func (r *NamespaceNetworkReconciler) deletePolicies(ctx context.Context, ns string, ciliumAvailable, mnpAvailable bool) error {
 	if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceNetworkPolicyName, Namespace: ns},
 	})); err != nil {
@@ -242,11 +267,16 @@ func (r *NamespaceNetworkReconciler) deletePolicies(ctx context.Context, ns stri
 			return err
 		}
 	}
+	if mnpAvailable {
+		if err := deleteMultiNetworkPolicyNamed(ctx, r.Client, ns, naming.NamespaceRoCENetworkPolicyName); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 func (r *NamespaceNetworkReconciler) cleanup(ctx context.Context, nn *v1.NamespaceNetwork, ns string, stripLabel bool) error {
-	if err := r.deletePolicies(ctx, ns, kf.CiliumInstalled(r.restMapper())); err != nil {
+	if err := r.deletePolicies(ctx, ns, kf.CiliumInstalled(r.restMapper()), kf.MultiNetworkPolicyInstalled(r.restMapper())); err != nil {
 		return err
 	}
 	if !stripLabel {
@@ -291,6 +321,13 @@ func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		cnp := &unstructured.Unstructured{}
 		cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
 		b = b.Watches(cnp,
+			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
+			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork)))
+	}
+	if kf.MultiNetworkPolicyInstalled(r.restMapper()) {
+		mnp := &unstructured.Unstructured{}
+		mnp.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
+		b = b.Watches(mnp,
 			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork)))
 	}

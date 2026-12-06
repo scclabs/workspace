@@ -32,10 +32,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -539,5 +541,123 @@ var _ = Describe("Modular Namespace Controllers", func() {
 		}, timeout, interval).Should(Succeed())
 
 		_ = slices.Contains([]string{nsName}, nsName)
+	})
+
+	It("projects and cleans up RoCE MultiNetworkPolicy with security-policy guard warning", func() {
+		const nsName = "mod-roce-ns"
+
+		// Install minimal k8s.cni.cncf.io/v1beta1 MultiNetworkPolicy CRD dynamically.
+		mnpCRD := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "apiextensions.k8s.io/v1",
+				"kind":       "CustomResourceDefinition",
+				"metadata":   map[string]any{"name": "multi-networkpolicies.k8s.cni.cncf.io"},
+				"spec": map[string]any{
+					"group": kf.MultiNetworkPolicyGroup,
+					"names": map[string]any{
+						"kind":     "MultiNetworkPolicy",
+						"listKind": "MultiNetworkPolicyList",
+						"plural":   "multi-networkpolicies",
+						"singular": "multi-networkpolicy",
+					},
+					"scope": "Namespaced",
+					"versions": []any{map[string]any{
+						"name":    "v1beta1",
+						"served":  true,
+						"storage": true,
+						"schema": map[string]any{
+							"openAPIV3Schema": map[string]any{
+								"type":                                 "object",
+								"x-kubernetes-preserve-unknown-fields": true,
+							},
+						},
+					}},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, mnpCRD)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, mnpCRD)) })
+
+		// Wait until API server serves MultiNetworkPolicy.
+		Eventually(func() error {
+			list := &unstructured.UnstructuredList{}
+			list.SetGroupVersionKind(kf.MultiNetworkPolicyGVK.GroupVersion().WithKind("MultiNetworkPolicyList"))
+			return k8sClient.List(ctx, list)
+		}, timeout, interval).Should(Succeed())
+
+		// Configure platform RDMA Multus annotation so EffectiveRoCEPolicyFor derives "spiderpool/hca".
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: configNamespace, Name: platform.ConfigMapName}, cm)).To(Succeed())
+		origData := cm.Data[platform.ConfigKey]
+		DeferCleanup(func() {
+			cur := &corev1.ConfigMap{}
+			if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: configNamespace, Name: platform.ConfigMapName}, cur); err == nil {
+				cur.Data[platform.ConfigKey] = origData
+				_ = k8sClient.Update(ctx, cur)
+			}
+		})
+		cm.Data[platform.ConfigKey] = origData + "\nnetwork:\n  rocePolicyFor: [spiderpool/hca]\n"
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+
+		// Create an existing Namespace WITHOUT workspace.scclabs.dev/security-policy=enforce.
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}})).To(Succeed())
+		nn := &v1.NamespaceNetwork{
+			ObjectMeta: metav1.ObjectMeta{Name: nsName},
+			Spec: v1.NamespaceNetworkSpec{
+				IngressAllowNamespaces: []string{"partner-ns"},
+			},
+		}
+		Expect(k8sClient.Create(ctx, nn)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, nn)) })
+
+		// MultiNetworkPolicy is created, and Condition warns DegradedUnprotectedPodNetns.
+		Eventually(func(g Gomega) {
+			cur := &v1.NamespaceNetwork{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, cur)).To(Succeed())
+			cond := meta.FindStatusCondition(cur.Status.Conditions, v1.ConditionReady)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(cond.Reason).To(Equal(reasonDegradedUnprotectedPodNetns))
+
+			mnp := &unstructured.Unstructured{}
+			mnp.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: naming.NamespaceRoCENetworkPolicyName}, mnp)).To(Succeed())
+			g.Expect(mnp.GetAnnotations()[annotationMultiNetworkPolicyFor]).To(Equal("spiderpool/hca"))
+			g.Expect(fmt.Sprint(mnp.Object["spec"])).To(ContainSubstring("partner-ns"))
+		}, timeout, interval).Should(Succeed())
+
+		// Adding workspace.scclabs.dev/security-policy=enforce clears the degraded warning.
+		Eventually(func(g Gomega) {
+			ns := &corev1.Namespace{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, ns)).To(Succeed())
+			if ns.Labels == nil {
+				ns.Labels = map[string]string{}
+			}
+			ns.Labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
+			g.Expect(k8sClient.Update(ctx, ns)).To(Succeed())
+		}, timeout, interval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			cur := &v1.NamespaceNetwork{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, cur)).To(Succeed())
+			cond := meta.FindStatusCondition(cur.Status.Conditions, v1.ConditionReady)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Reason).To(Equal(reasonApplied))
+		}, timeout, interval).Should(Succeed())
+
+		// Disabling isolateCrossWorkspace deletes MultiNetworkPolicy.
+		Eventually(func(g Gomega) {
+			cur := &v1.NamespaceNetwork{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, cur)).To(Succeed())
+			cur.Spec.IsolateCrossWorkspace = new(false)
+			g.Expect(k8sClient.Update(ctx, cur)).To(Succeed())
+		}, timeout, interval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			mnp := &unstructured.Unstructured{}
+			mnp.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: naming.NamespaceRoCENetworkPolicyName}, mnp)
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
 	})
 })

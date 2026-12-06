@@ -1705,3 +1705,62 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 		t.Fatal("expected child spot pod with kp-infer-high to be denied")
 	}
 }
+
+func TestPodMutatorStripsSpoofedNetworkStatusOnCreate(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-roce",
+			Labels: map[string]string{
+				naming.LabelWebhookMutate:      "true",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	m := &PodMutator{
+		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build(),
+		Decoder:      admission.NewDecoder(s),
+		KueueEnabled: false,
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "spoof-status",
+			Namespace: "team-roce",
+			Annotations: map[string]string{
+				"k8s.v1.cni.cncf.io/network-status":  `[{"name":"spiderpool/hca","ips":["10.243.144.99"]}]`,
+				"k8s.v1.cni.cncf.io/networks-status": `[{"name":"spiderpool/hca","ips":["10.243.144.99"]}]`,
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}},
+		},
+	}
+	raw, _ := json.Marshal(pod)
+	resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-roce",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if !resp.Allowed {
+		t.Fatalf("expected pod allowed after stripping network-status, got %+v", resp.Result)
+	}
+	var removedStatus, removedStatuses bool
+	for _, p := range resp.Patches {
+		if p.Operation == "remove" && p.Path == "/metadata/annotations" {
+			removedStatus = true
+			removedStatuses = true
+		}
+		if p.Operation == "remove" && strings.Contains(p.Path, "network-status") {
+			removedStatus = true
+		}
+		if p.Operation == "remove" && strings.Contains(p.Path, "networks-status") {
+			removedStatuses = true
+		}
+	}
+	if !removedStatus || !removedStatuses {
+		t.Fatalf("expected spoofed network-status and networks-status annotations stripped, got patches: %+v", resp.Patches)
+	}
+}

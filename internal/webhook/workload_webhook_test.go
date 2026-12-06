@@ -1783,4 +1783,27 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 	if r := admitCreate("tidal-team", spotTrainPatch); r.Allowed {
 		t.Fatal("expected spot TrainJob with kp-train in runtimePatches to be denied")
 	}
+
+	// 6. Spoofed Multus network-status annotation on Workload PodTemplate is denied.
+	spoofJob := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": "spoof-net-status", "namespace": "tidal-team"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{
+						"k8s.v1.cni.cncf.io/network-status": `[{"name":"spiderpool/hca","ips":["10.243.144.99"]}]`,
+					},
+				},
+				"spec": map[string]any{
+					"restartPolicy": "Never",
+					"containers":    []any{map[string]any{"name": "main", "image": "ubuntu"}},
+				},
+			},
+		},
+	}
+	if r := admitCreate("tidal-team", spoofJob); r.Allowed {
+		t.Fatal("expected Job with spoofed k8s.v1.cni.cncf.io/network-status annotation to be denied")
+	}
 }
