@@ -94,6 +94,9 @@ type tenantPodValidateOpts struct {
 // safety constraints on tenant-submitted workloads.
 type WorkloadMutator struct {
 	Client client.Reader
+	// CatalogReader optionally provides a cached client.Reader for low-cardinality
+	// catalog lookups (Namespace, InstanceType). Falls back to Client.
+	CatalogReader client.Reader
 	// Config optionally provides platform-wide Optional-mode resource guardrails.
 	Config *platform.Loader
 	// KueueEnabled controls whether default kueue.x-k8s.io/queue-name labels are
@@ -107,6 +110,13 @@ type WorkloadMutator struct {
 	IdentityNamespaces []string
 }
 
+func (m *WorkloadMutator) catalogReader() client.Reader {
+	if m.CatalogReader != nil {
+		return m.CatalogReader
+	}
+	return m.Client
+}
+
 // Handle processes top-level workload CREATE and UPDATE admission requests.
 func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) admission.Response {
 	obj := &unstructured.Unstructured{}
@@ -117,11 +127,15 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		return admission.Allowed("deleting workload is exempt")
 	}
 
+	nsName := req.Namespace
+	if nsName == "" {
+		nsName = obj.GetNamespace()
+	}
 	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
 	if cfgErr != nil {
 		return admission.Errored(http.StatusInternalServerError, cfgErr)
 	}
-	nsInfo, skip, err := lookupNamespaceAdmission(ctx, m.Client, req.Namespace, cfg)
+	nsInfo, skip, err := lookupNamespaceAdmission(ctx, m.catalogReader(), nsName, cfg)
 	if err != nil {
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
@@ -129,20 +143,28 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		return admission.Allowed("namespace is not a managed workspace workload namespace")
 	}
 
+	var oldObj *unstructured.Unstructured
+	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
+		oldObj = &unstructured.Unstructured{}
+		if err := json.Unmarshal(req.OldObject.Raw, &oldObj.Object); err != nil {
+			return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode oldObject: %w", err))
+		}
+	}
+
 	trusted := m.isTrustedCaller(req.UserInfo.Username) ||
-		m.isVerifiedTrustedReplicaSet(ctx, req.Namespace, req.UserInfo.Username, obj)
+		m.isVerifiedTrustedReplicaSet(ctx, nsName, req.UserInfo.Username, obj)
 	if req.Operation == admissionv1.Create && !trusted {
 		if ref := controllerOwnerRef(obj.GetOwnerReferences()); ref != nil &&
-			!isSystemControllerCaller(req.UserInfo.Username, req.Namespace, m.IdentityNamespaces) {
+			!isSystemControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces) {
 			return admission.Denied(fmt.Sprintf("controller ownerReference %s/%s cannot be set on workloads by tenant callers", ref.Kind, ref.Name))
 		}
 	}
 	if !trusted {
-		if kErr := rejectKueueManagedTamper(req, obj, req.UserInfo.Username); kErr != nil {
+		if kErr := rejectKueueManagedTamper(req, obj, oldObj, req.UserInfo.Username); kErr != nil {
 			return admission.Denied(kErr.Error())
 		}
 		if obj.GetKind() == kindDevBox {
-			if dErr := rejectDevBoxDisallowedKueueMetadata(req, obj, req.UserInfo.Username); dErr != nil {
+			if dErr := rejectDevBoxDisallowedKueueMetadata(req, obj, oldObj, req.UserInfo.Username); dErr != nil {
 				return admission.Denied(dErr.Error())
 			}
 		}
@@ -158,16 +180,16 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 		kueueEnabled:         m.KueueEnabled,
 		allowPoolTolerations: m.KueueEnabled && isKueueCaller,
 	}
-	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
-		valOpts.existingPoolTols = collectExistingPoolTolerations(req.OldObject.Raw)
-		valOpts.preservedProtected = collectPreservedProtectedMetadata(req.OldObject.Raw)
+	if oldObj != nil {
+		valOpts.existingPoolTols = collectExistingPoolTolerations(oldObj)
+		valOpts.preservedProtected = collectPreservedProtectedMetadata(oldObj)
 		if obj.GetKind() == kindDevBox {
-			valOpts.devBoxResourcesUnchanged = devBoxResourcesUnchanged(req.OldObject.Raw, obj)
+			valOpts.devBoxResourcesUnchanged = devBoxResourcesUnchanged(oldObj, obj)
 		}
 	}
 
 	mutated, anyRDMA, err := m.applyWorkloadInstanceType(
-		ctx, req.Namespace, obj, trusted, isKueueCaller, defaultIT, optionalIT,
+		ctx, nsName, obj, trusted, isKueueCaller, defaultIT, optionalIT,
 		effectiveQueue, injectQueueDefaults, valOpts, cfg,
 	)
 	if err != nil {
@@ -269,12 +291,12 @@ func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
 	return anns[naming.AnnotationTrustedWorkload] == valueTrue
 }
 
-func rejectDevBoxDisallowedKueueMetadata(req admission.Request, obj *unstructured.Unstructured, caller string) error {
+func rejectDevBoxDisallowedKueueMetadata(req admission.Request, obj, oldObj *unstructured.Unstructured, caller string) error {
 	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
 		return nil
 	}
 	newVals := collectDevBoxDisallowedKueueMeta(obj)
-	if req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 {
+	if req.Operation != admissionv1.Update || oldObj == nil {
 		if len(newVals) == 0 {
 			return nil
 		}
@@ -285,10 +307,6 @@ func rejectDevBoxDisallowedKueueMetadata(req admission.Request, obj *unstructure
 		slices.Sort(keys)
 		return fmt.Errorf("DevBox %s is reserved for Kueue controllers; only %s are permitted",
 			describeScopedKey(keys[0]), strings.Join(allowedDevBoxKueueKeys, ", "))
-	}
-	oldObj := &unstructured.Unstructured{}
-	if err := json.Unmarshal(req.OldObject.Raw, &oldObj.Object); err != nil {
-		return fmt.Errorf("decode oldObject: %w", err)
 	}
 	oldVals := collectDevBoxDisallowedKueueMeta(oldObj)
 	if maps.Equal(oldVals, newVals) {
@@ -316,10 +334,9 @@ func describeScopedKey(scoped string) string {
 }
 
 // devBoxResourcesUnchanged reports whether DevBox spec.resources is identical
-// between oldObject and the incoming object.
-func devBoxResourcesUnchanged(oldRaw []byte, obj *unstructured.Unstructured) bool {
-	oldObj := &unstructured.Unstructured{}
-	if err := json.Unmarshal(oldRaw, &oldObj.Object); err != nil {
+// between oldObj and the incoming object.
+func devBoxResourcesUnchanged(oldObj, obj *unstructured.Unstructured) bool {
+	if oldObj == nil {
 		return false
 	}
 	oldRes, _, _ := unstructured.NestedFieldNoCopy(oldObj.Object, "spec", "resources")
@@ -341,7 +358,7 @@ func collectDevBoxDisallowedKueueMeta(obj *unstructured.Unstructured) map[string
 	return out
 }
 
-func rejectKueueManagedTamper(req admission.Request, obj *unstructured.Unstructured, caller string) error {
+func rejectKueueManagedTamper(req admission.Request, obj, oldObj *unstructured.Unstructured, caller string) error {
 	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
 		return nil
 	}
@@ -349,14 +366,10 @@ func rejectKueueManagedTamper(req admission.Request, obj *unstructured.Unstructu
 	if len(newVals) == 0 {
 		return nil
 	}
-	if req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 {
+	if req.Operation != admissionv1.Update || oldObj == nil {
 		for k := range newVals {
 			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
 		}
-	}
-	oldObj := &unstructured.Unstructured{}
-	if err := json.Unmarshal(req.OldObject.Raw, &oldObj.Object); err != nil {
-		return fmt.Errorf("decode oldObject: %w", err)
 	}
 	oldVals := collectKueueProtectedLabels(oldObj)
 	for k, v := range newVals {
@@ -377,6 +390,9 @@ func collectKueueProtectedLabels(obj *unstructured.Unstructured) map[string]stri
 		}
 	}
 	record("top", obj.GetLabels())
+	if obj.GetKind() == kindCronJob {
+		record("spec.jobTemplate", stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels"))
+	}
 	for i, tmpl := range collectPodTemplates(obj.Object) {
 		record(fmt.Sprintf("tmpl[%d]", i), stringMapAt(tmpl, "metadata", "labels"))
 	}
@@ -402,14 +418,18 @@ func isServingWorkloadKind(kind string) bool {
 	return false
 }
 
-func rejectProtectedMetadata(kind string, labels, annotations, preserved map[string]string) error {
+func scopedProtectedKey(scope, metaKind, key string) string {
+	return scope + "|" + metaKind + "|" + key
+}
+
+func rejectProtectedMetadata(kind, scope string, labels, annotations, preserved map[string]string) error {
 	for k, v := range labels {
-		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, k, v) {
+		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, scope, "labels", k, v) {
 			return fmt.Errorf("label %q is reserved for platform controllers", k)
 		}
 	}
 	for k, v := range annotations {
-		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, k, v) {
+		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, scope, "annotations", k, v) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
 		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
@@ -420,26 +440,30 @@ func rejectProtectedMetadata(kind string, labels, annotations, preserved map[str
 	return nil
 }
 
-func isPreservedProtected(preserved map[string]string, key, value string) bool {
-	old, ok := preserved[key]
+func isPreservedProtected(preserved map[string]string, scope, metaKind, key, value string) bool {
+	if len(preserved) == 0 {
+		return false
+	}
+	old, ok := preserved[scopedProtectedKey(scope, metaKind, key)]
 	return ok && old == value
 }
 
 // collectPreservedProtectedMetadata walks every labels/annotations map in the
-// UPDATE oldObject and records protected keys with their existing values.
-func collectPreservedProtectedMetadata(oldRaw []byte) map[string]string {
-	var root map[string]any
-	if err := json.Unmarshal(oldRaw, &root); err != nil {
+// UPDATE oldObj and records protected keys scoped by their metadata path.
+func collectPreservedProtectedMetadata(oldObj *unstructured.Unstructured) map[string]string {
+	if oldObj == nil || len(oldObj.Object) == 0 {
 		return nil
 	}
 	out := map[string]string{}
-	var walk func(v any)
-	walk = func(v any) {
+	var walk func(v any, curPath string)
+	walk = func(v any, curPath string) {
 		switch t := v.(type) {
 		case map[string]any:
 			for k, child := range t {
 				if k == "labels" || k == "annotations" {
 					if m, ok := child.(map[string]any); ok {
+						scope := strings.TrimSuffix(curPath, "metadata")
+						scope = strings.TrimSuffix(scope, ".")
 						for mk, mv := range m {
 							sv, isStr := mv.(string)
 							if !isStr {
@@ -447,7 +471,7 @@ func collectPreservedProtectedMetadata(oldRaw []byte) map[string]string {
 							}
 							for _, p := range protectedMetadataPrefixes {
 								if strings.HasPrefix(mk, p) {
-									out[mk] = sv
+									out[scopedProtectedKey(scope, k, mk)] = sv
 									break
 								}
 							}
@@ -455,15 +479,19 @@ func collectPreservedProtectedMetadata(oldRaw []byte) map[string]string {
 						continue
 					}
 				}
-				walk(child)
+				nextPath := k
+				if curPath != "" {
+					nextPath = curPath + "." + k
+				}
+				walk(child, nextPath)
 			}
 		case []any:
-			for _, child := range t {
-				walk(child)
+			for i, child := range t {
+				walk(child, fmt.Sprintf("%s[%d]", curPath, i))
 			}
 		}
 	}
-	walk(root)
+	walk(oldObj.Object, "")
 	return out
 }
 
@@ -495,14 +523,21 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	topLabels := obj.GetLabels()
 	topAnns := obj.GetAnnotations()
 	if topLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !trusted && !isPreservedProtected(valOpts.preservedProtected, labelWorkloadRole, workloadRoleHelper) {
+		if !trusted && !isPreservedProtected(valOpts.preservedProtected, "", "labels", labelWorkloadRole, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
 		return false, false, nil
 	}
 	if !trusted {
-		if err := rejectProtectedMetadata(obj.GetKind(), topLabels, topAnns, valOpts.preservedProtected); err != nil {
+		if err := rejectProtectedMetadata(obj.GetKind(), "", topLabels, topAnns, valOpts.preservedProtected); err != nil {
 			return false, false, err
+		}
+		if obj.GetKind() == kindCronJob {
+			jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
+			jobAnns := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "annotations")
+			if err := rejectProtectedMetadata(kindCronJob, "spec.jobTemplate", jobLabels, jobAnns, valOpts.preservedProtected); err != nil {
+				return false, false, err
+			}
 		}
 	}
 
@@ -538,7 +573,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 		return false, topRDMA, nil
 	}
 
-	templates := collectPodTemplates(obj.Object)
+	templates := collectPodTemplatesWithPaths(obj.Object)
 	if len(templates) == 0 {
 		if defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
 			if topLabels == nil {
@@ -553,9 +588,9 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 
 	changed := false
 	anyRDMA := topRDMA
-	for _, tmpl := range templates {
+	for _, entry := range templates {
 		mutated, tmplRDMA, mErr := m.mutatePodTemplate(
-			ctx, namespace, tmpl, topLabels, topAnns, defaultIT, optionalIT,
+			ctx, namespace, entry.path, entry.tmpl, topLabels, topAnns, defaultIT, optionalIT,
 			trusted, isKueueCaller, effectiveQueue, injectQueueDefaults, valOpts,
 		)
 		if mErr != nil {
@@ -755,7 +790,7 @@ func (m *WorkloadMutator) resolveAndValidateInstanceType(
 	tmplLabels, tmplAnns, topLabels, topAnns map[string]string,
 ) (*v1.InstanceType, bool, error) {
 	it := &v1.InstanceType{}
-	if err := m.Client.Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
+	if err := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
 		return nil, false, fmt.Errorf("instance type %q not found: %w", itName, err)
 	}
 	rdmaRequested, err := resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns)
@@ -816,14 +851,15 @@ func validateTrainJobOverrides(
 	if !found {
 		return nil
 	}
-	for _, item := range overrides {
+	for idx, item := range overrides {
 		ov, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
 		ovLabels := stringMapAt(ov, "metadata", "labels")
 		ovAnns := stringMapAt(ov, "metadata", "annotations")
-		if err := rejectProtectedMetadata("PodTemplateOverride", ovLabels, ovAnns, valOpts.preservedProtected); err != nil {
+		ovScope := fmt.Sprintf("spec.podTemplateOverrides[%d]", idx)
+		if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, ovLabels, ovAnns, valOpts.preservedProtected); err != nil {
 			return err
 		}
 		if ovLabels[naming.LabelNetworkRDMA] != "" || ovAnns[naming.LabelNetworkRDMA] != "" {
@@ -917,7 +953,7 @@ func (m *WorkloadMutator) validateOptionalTrainJob(
 		return false, false, err
 	}
 	ps := &corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Resources: res}}}
-	changed, err := applyOptionalNativePodSpec(ctx, m.Client, ps, nil, rdmaRequested, false, cfg)
+	changed, err := applyOptionalNativePodSpec(ctx, m.catalogReader(), ps, nil, rdmaRequested, false, cfg)
 	if err != nil {
 		return false, false, err
 	}
@@ -978,6 +1014,7 @@ func resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns map[st
 func (m *WorkloadMutator) mutatePodTemplate(
 	ctx context.Context,
 	namespace string,
+	tmplScope string,
 	tmpl map[string]any,
 	topLabels, topAnns map[string]string,
 	defaultIT string,
@@ -991,13 +1028,13 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	tmplLabels := stringMapAt(tmpl, "metadata", "labels")
 	tmplAnns := stringMapAt(tmpl, "metadata", "annotations")
 	if tmplLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !trustedCaller && !isPreservedProtected(valOpts.preservedProtected, labelWorkloadRole, workloadRoleHelper) {
+		if !trustedCaller && !isPreservedProtected(valOpts.preservedProtected, tmplScope, "labels", labelWorkloadRole, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
 		return false, false, nil
 	}
 	if !trustedCaller {
-		if err := rejectProtectedMetadata("PodTemplate", tmplLabels, tmplAnns, valOpts.preservedProtected); err != nil {
+		if err := rejectProtectedMetadata("PodTemplate", tmplScope, tmplLabels, tmplAnns, valOpts.preservedProtected); err != nil {
 			return false, false, err
 		}
 	}
@@ -1131,7 +1168,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	if err != nil {
 		return false, false, err
 	}
-	optChanged, err := applyOptionalNativePodSpec(ctx, m.Client, podSpec, &tmplAnns, rdmaRequested, false, cfg)
+	optChanged, err := applyOptionalNativePodSpec(ctx, m.catalogReader(), podSpec, &tmplAnns, rdmaRequested, false, cfg)
 	if err != nil {
 		return false, false, err
 	}
@@ -1237,9 +1274,8 @@ func validateTenantTolerations(tolerations []corev1.Toleration, opts tenantPodVa
 	return nil
 }
 
-func collectExistingPoolTolerations(oldRaw []byte) []corev1.Toleration {
-	oldObj := &unstructured.Unstructured{}
-	if err := json.Unmarshal(oldRaw, &oldObj.Object); err != nil {
+func collectExistingPoolTolerations(oldObj *unstructured.Unstructured) []corev1.Toleration {
+	if oldObj == nil || len(oldObj.Object) == 0 {
 		return nil
 	}
 	var out []corev1.Toleration
@@ -1654,32 +1690,46 @@ func resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns map[string]str
 	return parseRDMARequest(topLabels, topAnns)
 }
 
+type podTemplateEntry struct {
+	path string
+	tmpl map[string]any
+}
+
 // collectPodTemplates finds embedded PodTemplateSpec maps across standard and
 // third-party workload specs (Job spec.template, JobSet
 // replicatedJobs[*].template.spec.template, MPIJob/PyTorchJob replicaSpecs).
 func collectPodTemplates(root map[string]any) []map[string]any {
+	entries := collectPodTemplatesWithPaths(root)
+	out := make([]map[string]any, len(entries))
+	for i, e := range entries {
+		out[i] = e.tmpl
+	}
+	return out
+}
+
+func collectPodTemplatesWithPaths(root map[string]any) []podTemplateEntry {
 	spec, ok := root["spec"].(map[string]any)
 	if !ok {
 		return nil
 	}
-	var out []map[string]any
-	walkForPodTemplates(spec, &out)
+	var out []podTemplateEntry
+	walkForPodTemplates(spec, "spec", &out)
 	return out
 }
 
-func walkForPodTemplates(node any, out *[]map[string]any) {
+func walkForPodTemplates(node any, curPath string, out *[]podTemplateEntry) {
 	switch cur := node.(type) {
 	case map[string]any:
 		if isPodTemplate(cur) {
-			*out = append(*out, cur)
+			*out = append(*out, podTemplateEntry{path: curPath, tmpl: cur})
 			return
 		}
-		for _, v := range cur {
-			walkForPodTemplates(v, out)
+		for k, v := range cur {
+			walkForPodTemplates(v, curPath+"."+k, out)
 		}
 	case []any:
-		for _, item := range cur {
-			walkForPodTemplates(item, out)
+		for i, item := range cur {
+			walkForPodTemplates(item, fmt.Sprintf("%s[%d]", curPath, i), out)
 		}
 	}
 }

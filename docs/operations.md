@@ -29,7 +29,6 @@ kubectl get nodes -o custom-columns=\
 NAME:.metadata.name,\
 GPU:.metadata.labels.workspace\\.scclabs\\.dev/gpu-model,\
 RDMA:.metadata.labels.workspace\\.scclabs\\.dev/rdma,\
-PROV:.metadata.labels.workspace\\.scclabs\\.dev/provisioning,\
 AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 ```
 
@@ -37,7 +36,7 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 
 - **移除内置潮汐状态机与 `iaas-spot` 池分层**：`ResourcePool` 移除 `provisioning`、`tidal`、`iaasSpot` 字段，节点上下线/排空交由外部潮汐系统控制；Kueue `ResourceFlavor` 统一收敛为单层 `<family>`（如 `5090-rdma`、`cpu`）。升级前若存在旧 `tidal`/`iaas-spot` `ResourcePool`，请先迁移为标准硬件池。
 - **独立 `NamespaceQueue` 与 Composite `Workspace`**：`Workspace` 自动以 `OwnerReference` 下发同名 `NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue` 子 CR，并将现有 `<ns>-ondemand`/`<ns>-spot` `ClusterQueue` 平滑移交 `NamespaceQueue` 管理，运行中负载与 `LocalQueue` 零中断。
-- **潮汐集群纯 `spot` 默认队列**：在 `workspace-platform` 设置 `compute.defaultOndemandEnabled: false` 与 `compute.defaultQueue: spot`（或在单租户 CR 设置 `ondemandEnabled: false, defaultQueue: spot`），即可关闭按需队列并让用户缺省提交自动落入 `spot`。
+- **潮汐集群纯 `spot` 默认队列**：在 `workspace-platform` 设置 `compute.ondemandEnabled: false` 与 `compute.defaultQueue: spot`（或在单租户 CR 设置 `ondemandEnabled: false, defaultQueue: spot`），即可关闭按需队列并让用户缺省提交自动落入 `spot`。
 
 ## 常见问题排查
 

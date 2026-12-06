@@ -186,7 +186,7 @@ func isTrustedCallerWithPrefixes(username string, customPrefixes []string) bool 
 		return true
 	}
 	prefixes := customPrefixes
-	if len(prefixes) == 0 {
+	if prefixes == nil {
 		prefixes = defaultTrustedSAPrefixes
 	}
 	for _, p := range prefixes {
@@ -411,58 +411,158 @@ func validateQuantityBounds(scope string, name corev1.ResourceName, q resource.Q
 	return nil
 }
 
+func extractResourceBounds(scope string, reqs, lims corev1.ResourceList) (
+	nv, cpuMilli, mem int64, customGPUs map[corev1.ResourceName]int64, err error,
+) {
+	addKey := func(name corev1.ResourceName, q resource.Quantity) {
+		switch {
+		case name == corev1.ResourceCPU:
+			cpuMilli = max(cpuMilli, q.MilliValue())
+		case name == corev1.ResourceMemory:
+			mem = max(mem, q.Value())
+		case name == instancetype.ResourceGPU:
+			nv = max(nv, q.Value())
+		case instancetype.IsGPUResourceName(name):
+			if customGPUs == nil {
+				customGPUs = make(map[corev1.ResourceName]int64, 1)
+			}
+			customGPUs[name] = max(customGPUs[name], q.Value())
+		}
+	}
+	for name, q := range reqs {
+		if bErr := validateQuantityBounds(scope, name, q); bErr != nil {
+			return 0, 0, 0, nil, bErr
+		}
+		addKey(name, q)
+	}
+	for name, q := range lims {
+		if bErr := validateQuantityBounds(scope, name, q); bErr != nil {
+			return 0, 0, 0, nil, bErr
+		}
+		addKey(name, q)
+	}
+	return nv, cpuMilli, mem, customGPUs, nil
+}
+
+func addGPUMap(dst *map[corev1.ResourceName]int64, src map[corev1.ResourceName]int64) {
+	if len(src) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = make(map[corev1.ResourceName]int64, len(src))
+	}
+	for k, v := range src {
+		(*dst)[k] += v
+	}
+}
+
+func maxGPUMap(dst *map[corev1.ResourceName]int64, src map[corev1.ResourceName]int64) {
+	if len(src) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = make(map[corev1.ResourceName]int64, len(src))
+	}
+	for k, v := range src {
+		(*dst)[k] = max((*dst)[k], v)
+	}
+}
+
 // podUpperBoundResources computes the effective Pod total GPU, NVIDIA GPU,
 // milliCPU, and memory upper bounds across both requests and limits (including
 // initContainers, native sidecars, and Pod-level spec.resources), rejecting
-// negative or out-of-range quantities.
+// negative or out-of-range quantities without allocating DeepCopy snapshots.
 func podUpperBoundResources(spec *corev1.PodSpec) (gpu, nvidiaGPU int32, milliCPU, memBytes int64, err error) {
-	upperPod := &corev1.Pod{Spec: *spec.DeepCopy()}
-	mergeReqLim := func(scope string, reqs, lims corev1.ResourceList) (corev1.ResourceList, error) {
-		out := corev1.ResourceList{}
-		for name, q := range reqs {
-			if bErr := validateQuantityBounds(scope, name, q); bErr != nil {
-				return nil, bErr
+	var (
+		sumNV, sumOtherGPU, sumCPU, sumMem    int64
+		sidecarNV, sidecarCPU, sidecarMem     int64
+		maxInitNV, maxInitCPU, maxInitMem     int64
+		extraGPUSums, sidecarExtra, initExtra map[corev1.ResourceName]int64
+	)
+
+	for i := range spec.Containers {
+		c := &spec.Containers[i]
+		nv, cpu, mem, customGPUs, bErr := extractResourceBounds(fmt.Sprintf("container %q", c.Name), c.Resources.Requests, c.Resources.Limits)
+		if bErr != nil {
+			return 0, 0, 0, 0, bErr
+		}
+		sumNV += nv
+		sumCPU += cpu
+		sumMem += mem
+		addGPUMap(&extraGPUSums, customGPUs)
+	}
+
+	for i := range spec.InitContainers {
+		c := &spec.InitContainers[i]
+		nv, cpu, mem, customGPUs, bErr := extractResourceBounds(fmt.Sprintf("initContainer %q", c.Name), c.Resources.Requests, c.Resources.Limits)
+		if bErr != nil {
+			return 0, 0, 0, 0, bErr
+		}
+		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			sumNV += nv
+			sumCPU += cpu
+			sumMem += mem
+			sidecarNV += nv
+			sidecarCPU += cpu
+			sidecarMem += mem
+			addGPUMap(&extraGPUSums, customGPUs)
+			addGPUMap(&sidecarExtra, customGPUs)
+			continue
+		}
+		maxInitNV = max(maxInitNV, nv+sidecarNV)
+		maxInitCPU = max(maxInitCPU, cpu+sidecarCPU)
+		maxInitMem = max(maxInitMem, mem+sidecarMem)
+		for k, v := range sidecarExtra {
+			maxGPUMap(&initExtra, map[corev1.ResourceName]int64{k: v + customGPUs[k]})
+		}
+		for k, v := range customGPUs {
+			if _, seen := sidecarExtra[k]; !seen {
+				maxGPUMap(&initExtra, map[corev1.ResourceName]int64{k: v})
 			}
-			out[name] = q.DeepCopy()
 		}
-		for name, q := range lims {
-			if bErr := validateQuantityBounds(scope, name, q); bErr != nil {
-				return nil, bErr
-			}
-			if cur, ok := out[name]; !ok || q.Cmp(cur) > 0 {
-				out[name] = q.DeepCopy()
-			}
+	}
+
+	nvTotal := max(sumNV, maxInitNV)
+	milliCPU = max(sumCPU, maxInitCPU)
+	memBytes = max(sumMem, maxInitMem)
+	maxGPUMap(&extraGPUSums, initExtra)
+
+	if spec.Resources != nil {
+		nv, cpu, mem, customGPUs, bErr := extractResourceBounds("pod spec.resources", spec.Resources.Requests, spec.Resources.Limits)
+		if bErr != nil {
+			return 0, 0, 0, 0, bErr
 		}
-		return out, nil
+		nvTotal = max(nvTotal, nv)
+		milliCPU = max(milliCPU, cpu)
+		memBytes = max(memBytes, mem)
+		maxGPUMap(&extraGPUSums, customGPUs)
 	}
-	for i := range upperPod.Spec.Containers {
-		c := &upperPod.Spec.Containers[i]
-		merged, mErr := mergeReqLim(fmt.Sprintf("container %q", c.Name), c.Resources.Requests, c.Resources.Limits)
-		if mErr != nil {
-			return 0, 0, 0, 0, mErr
+
+	for name, q := range spec.Overhead {
+		switch {
+		case name == corev1.ResourceCPU:
+			milliCPU += q.MilliValue()
+		case name == corev1.ResourceMemory:
+			memBytes += q.Value()
+		case name == instancetype.ResourceGPU:
+			nvTotal += q.Value()
+		case instancetype.IsGPUResourceName(name):
+			addGPUMap(&extraGPUSums, map[corev1.ResourceName]int64{name: q.Value()})
 		}
-		c.Resources.Requests = merged
 	}
-	for i := range upperPod.Spec.InitContainers {
-		c := &upperPod.Spec.InitContainers[i]
-		merged, mErr := mergeReqLim(fmt.Sprintf("initContainer %q", c.Name), c.Resources.Requests, c.Resources.Limits)
-		if mErr != nil {
-			return 0, 0, 0, 0, mErr
+
+	for _, v := range extraGPUSums {
+		if v > 0 {
+			sumOtherGPU = min(sumOtherGPU+v, math.MaxInt32)
 		}
-		c.Resources.Requests = merged
 	}
-	if upperPod.Spec.Resources != nil {
-		merged, mErr := mergeReqLim("pod spec.resources", upperPod.Spec.Resources.Requests, upperPod.Spec.Resources.Limits)
-		if mErr != nil {
-			return 0, 0, 0, 0, mErr
-		}
-		upperPod.Spec.Resources.Requests = merged
+
+	if nvTotal > 0 {
+		nvidiaGPU = int32(min(nvTotal, maxSafeGPUCount))
 	}
-	effReqs := instancetype.PodRequests(upperPod)
-	if q, ok := effReqs[instancetype.ResourceGPU]; ok && q.Sign() > 0 {
-		nvidiaGPU = int32(min(q.Value(), maxSafeGPUCount))
+	if totalGPU := min(nvTotal+sumOtherGPU, math.MaxInt32); totalGPU > 0 {
+		gpu = int32(totalGPU)
 	}
-	gpu, milliCPU, memBytes = instancetype.PodEffectiveRequests(upperPod)
 	return gpu, nvidiaGPU, milliCPU, memBytes, nil
 }
 

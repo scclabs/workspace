@@ -343,7 +343,7 @@ type WorkspaceSpec struct {
 	// quota caps non-Kueue namespace resources (pods, storage, PVC count).
 	// +optional
 	Quota WorkspaceQuota `json:"quota,omitempty"`
-	// compute groups Kueue queue configuration: guarantees, spot, and subQueues.
+	// compute groups Kueue queue configuration: guarantees and spot.
 	// +optional
 	Compute *WorkspaceComputeSpec `json:"compute,omitempty"`
 	// network configures isolation, egress, and gateway access.

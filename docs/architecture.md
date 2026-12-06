@@ -49,7 +49,7 @@ Workspace (Composite) ──► WorkspaceReconciler
 
 | 组件 | 行为 |
 | --- | --- |
-| `NodeHardwareProbeReconciler` | 为计算节点写入归一化标签（`gpu-model`、`rdma`）；为未显式归池的节点合成 `elastic-<family>` 池；扣除系统预留后自动生成切片 `InstanceType`；Leader 启动时创建 5 个平台 `PriorityClass` |
+| `NodeHardwareProbeReconciler` | 为计算节点写入归一化标签（`gpu-model`、`rdma`）；为未显式归池的节点合成 `elastic-<family>` 池；扣除系统预留后自动生成切片 `InstanceType`；Leader 启动时创建 4 个平台 `PriorityClass` |
 | `ResourcePoolReconciler` | 按 `spec.nodeSelector` 匹配节点；通过节点注解 `workspace.scclabs.dev/managed-pool-taints` 与 Finalizer 管理污点权属；统计 `nodeSlots`、`hotSpareGPU`、`reclaimableSpotGPU` |
 | `CohortProjectionReconciler` | 聚合节点、池与所有 `NamespaceQueue` 的保底，校验 N+1 不变量，投影单层 `ResourceFlavor`（`<family>`）与唯一根 Cohort `root-gpu-pool` |
 | `WorkspaceReconciler` | Composite 全家桶控制器：维护 Namespace（支持 `adoptExistingNamespace` 无损纳管）、下发并聚合 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue` 子 CR（`OwnerReference`）、编排 Harbor 项目与凭据 |
@@ -84,10 +84,9 @@ Manager 在启用 `resourcepool` 控制器时于启动阶段创建（只创建�
 | `kp-infer-high` | `10000` | `PreemptLowerPriority` | 在线推理 |
 | `kp-devbox` | `5000` | `PreemptLowerPriority` | 交互式开发环境 |
 | `kp-train` | `1000` | `PreemptLowerPriority` | 保底训练与批处理 |
-| `kp-tidal-batch` | `-500` | `PreemptLowerPriority` | 潮汐批处理（允许在 `spot` 队列使用） |
-| `kp-spot-opportunistic` | `-1000` | `Never` | 机会主义 Spot（`spot` 队列缺省注入） |
+| `kp-spot-opportunistic` | `-1000` | `Never` | 机会主义 Spot（`spot` 队列缺省注入；`kp-tidal-batch` 为仅在队列准入白名单中保留的兼容旧名称） |
 
-按需类 `ClusterQueue` 统一配置 `withinClusterQueue: LowerPriority`、`reclaimWithinCohort: Any`、`borrowWithinCohort.policy: LowerPriority` 且 `maxPriorityThreshold: -100`：借用方之间不会互相踩踏，原租户保底始终可夺回，高优借用任务仍可抢占 `-500` / `-1000` 的低优负载。
+按需类 `ClusterQueue` 统一配置 `withinClusterQueue: LowerPriority`、`reclaimWithinCohort: Any`、`borrowWithinCohort.policy: LowerPriority` 且 `maxPriorityThreshold: -100`：借用方之间不会互相踩踏，原租户保底始终可夺回，高优借用任务仍可抢占低优 Spot 负载。
 
 ### Kueue 队列投影与潮汐纯 Spot 模式
 
@@ -97,12 +96,11 @@ Manager 在启用 `resourcepool` 控制器时于启动阶段创建（只创建�
 | --- | --- | --- |
 | 按需 LocalQueue | `ondemand` | 指向 `<ns>-ondemand` ClusterQueue；`ondemandEnabled=false` 时不创建（若已存在则自动清理） |
 | Spot LocalQueue | `spot` | 指向 `<ns>-spot` ClusterQueue；`spot.enabled=false` 时移除 |
-| 子队列 | `<subQueue.name>` | 指向 `<ns>-<name>` |
 
 Flavor 统一按硬件族命名为 `<family>`（`HardwareFamilyKey(gpuModel, rdma)`，如 `h800-rdma`、`5090-rdma`，纯 CPU 为 `cpu`）。
 
 - **常规混合集群**：默认同时开启 `ondemand` 与 `spot` 队列，`defaultQueue=ondemand`。
-- **潮汐 GPU 集群（全集群计算节点随外部潮汐上下线）**：只需在 `workspace-platform` 设置 `compute.defaultOndemandEnabled: false` 与 `compute.defaultQueue: spot`（或在单个 `Workspace` / `NamespaceQueue` 设置 `ondemandEnabled: false, defaultQueue: spot`），即不给租户开 `ondemand` 配额、仅开放 `spot` 队列且用户缺省提交自动落入 `spot`（自动对齐 `kp-spot-opportunistic`，准入层同时拦截高优先级 `PriorityClass` 混入 `spot`）。
+- **潮汐 GPU 集群（全集群计算节点随外部潮汐上下线）**：只需在 `workspace-platform` 设置 `compute.ondemandEnabled: false` 与 `compute.defaultQueue: spot`（或在单个 `Workspace` / `NamespaceQueue` 设置 `ondemandEnabled: false, defaultQueue: spot`），即不给租户开 `ondemand` 配额、仅开放 `spot` 队列且用户缺省提交自动落入 `spot`（自动对齐 `kp-spot-opportunistic`，准入层同时拦截高优先级 `PriorityClass` 混入 `spot`）。
 - **暂停（`suspend=true`）**：所有 `ClusterQueue` 的 `stopPolicy` 设为 `Hold`，`status.queues[].state` 显示 `Suspended`。
 
 ### N+1 热备

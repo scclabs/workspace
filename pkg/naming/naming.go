@@ -227,8 +227,56 @@ func QueueClusterQueue(namespace, queue string) string {
 }
 
 // SanitizeName lowercases s into a DNS-1123 label fragment, collapsing runs of
+var gpuSlugTable = []struct{ match, slug string }{
+	{"B300", "b300"},
+	{"B200", "b200"},
+	{"H200", "h200"},
+	{"H100", "h100"},
+	{"H800", "h800"},
+	{"H20", "h20"},
+	{"A100", "a100"},
+	{"A800", "a800"},
+	{"L40S", "l40s"},
+	{"L40", "l40"},
+	{"L20", "l20"},
+	{"L4", "l4"},
+	{"A40", "a40"},
+	{"V100", "v100"},
+	{"A10", "a10"},
+	{"T4", "t4"},
+	{"5090", "5090"},
+	{"5080", "5080"},
+	{"4090", "4090"},
+	{"3090", "3090"},
+	{"910B", "910b"},
+	{"MI300X", "mi300x"},
+}
+
+func isCanonicalSanitized(s string) bool {
+	if s == "" || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	prevDash := false
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			prevDash = false
+			continue
+		}
+		if c == '-' && !prevDash {
+			prevDash = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // disallowed characters to a single dash.
 func SanitizeName(s string) string {
+	if isCanonicalSanitized(s) {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	lastDash := false
@@ -249,32 +297,14 @@ func SanitizeName(s string) string {
 
 // GPUSlug normalizes a GPU model string into a canonical DNS-safe lowercase slug.
 func GPUSlug(raw string) string {
-	up := strings.ToUpper(strings.TrimSpace(raw))
-	slugs := []struct{ match, slug string }{
-		{"B300", "b300"},
-		{"B200", "b200"},
-		{"H200", "h200"},
-		{"H100", "h100"},
-		{"H800", "h800"},
-		{"H20", "h20"},
-		{"A100", "a100"},
-		{"A800", "a800"},
-		{"L40S", "l40s"},
-		{"L40", "l40"},
-		{"L20", "l20"},
-		{"L4", "l4"},
-		{"A40", "a40"},
-		{"V100", "v100"},
-		{"A10", "a10"},
-		{"T4", "t4"},
-		{"5090", "5090"},
-		{"5080", "5080"},
-		{"4090", "4090"},
-		{"3090", "3090"},
-		{"910B", "910b"},
-		{"MI300X", "mi300x"},
+	trimmed := strings.TrimSpace(raw)
+	for _, entry := range gpuSlugTable {
+		if trimmed == entry.slug {
+			return entry.slug
+		}
 	}
-	for _, entry := range slugs {
+	up := strings.ToUpper(trimmed)
+	for _, entry := range gpuSlugTable {
 		if strings.Contains(up, entry.match) {
 			return entry.slug
 		}

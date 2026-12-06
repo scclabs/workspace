@@ -107,16 +107,6 @@ func allowIPBlockWithDenies(allowCIDR string, denyCIDRs []string) (networkingv1.
 	return networkingv1.IPBlock{CIDR: allowPrefix.Masked().String(), Except: except}, true
 }
 
-func networkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *networkingv1.NetworkPolicy {
-	return buildNetworkPolicy(
-		ws.Spec.Network, cfg, ns, naming.NetworkPolicyName, workspaceLabels(ws), ws.Name, nil, false,
-	)
-}
-
-func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *unstructured.Unstructured {
-	return buildCiliumNetworkPolicy(ws.Spec.Network, cfg, ns, naming.CiliumNetworkPolicyName, workspaceLabels(ws))
-}
-
 func buildNetworkPolicy(
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,

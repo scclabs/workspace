@@ -107,6 +107,33 @@ type familyAcc struct {
 	owningPool    *v1.ResourcePool
 }
 
+type poolIndex struct {
+	byName   map[string]*v1.ResourcePool
+	matchers []poolMatcher
+}
+
+type poolMatcher struct {
+	pool *v1.ResourcePool
+	sel  labels.Selector
+}
+
+func compilePoolIndex(pools []v1.ResourcePool) poolIndex {
+	idx := poolIndex{
+		byName:   make(map[string]*v1.ResourcePool, len(pools)),
+		matchers: make([]poolMatcher, len(pools)),
+	}
+	for i := range pools {
+		p := &pools[i]
+		idx.byName[p.Name] = p
+		var sel labels.Selector
+		if len(p.Spec.NodeSelector) > 0 {
+			sel = labels.SelectorFromSet(p.Spec.NodeSelector)
+		}
+		idx.matchers[i] = poolMatcher{pool: p, sel: sel}
+	}
+	return idx
+}
+
 // ComputeClusterCapacity evaluates N+1 hot spares, the capacity safety invariant,
 // and shared elastic headroom across all compute Nodes, ResourcePools, and NamespaceQueues.
 func ComputeClusterCapacity(
@@ -125,21 +152,22 @@ func ComputeClusterCapacity(
 		return acc
 	}
 
-	indexPools(pools, nodes, getFam)
-	scanHealthyNodes(nodes, pools, getFam)
+	pIdx := compilePoolIndex(pools)
+	indexPools(pIdx, nodes, getFam)
+	scanHealthyNodes(nodes, pIdx, getFam)
 	aggregateQueueReservations(queues, getFam)
 
 	return buildClusterCapacityResult(opts, byFam)
 }
 
 func indexPools(
-	pools []v1.ResourcePool,
+	pIdx poolIndex,
 	nodes []corev1.Node,
 	getFam func(familyKey) *familyAcc,
 ) {
-	for i := range pools {
-		p := &pools[i]
-		k, ok := poolFamilyKey(p, nodes)
+	for _, m := range pIdx.matchers {
+		p := m.pool
+		k, ok := poolFamilyKeyWithSelector(p, m.sel, nodes)
 		if !ok {
 			continue
 		}
@@ -159,13 +187,13 @@ func indexPools(
 	}
 }
 
-func scanHealthyNodes(nodes []corev1.Node, pools []v1.ResourcePool, getFam func(familyKey) *familyAcc) {
+func scanHealthyNodes(nodes []corev1.Node, pIdx poolIndex, getFam func(familyKey) *familyAcc) {
 	for i := range nodes {
 		n := &nodes[i]
 		if !isHealthySchedulableNode(n) {
 			continue
 		}
-		matchedPool := matchingPoolForNode(n, pools)
+		matchedPool := matchingPoolForNode(n, pIdx)
 		if matchedPool == nil &&
 			(n.Labels[naming.LabelPool] != "" || instancetype.NodeHasTaintKey(n, naming.TaintDedicatedPool)) {
 			continue
@@ -384,8 +412,13 @@ func EffectiveDefaultQueue(
 	return naming.OndemandQueueName
 }
 
+type resolvedFamily struct {
+	key        familyKey
+	flavorName string
+}
+
 type queueFamilyContext struct {
-	famKeys      []familyKey
+	families     []resolvedFamily
 	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota
 	access       poolAccess
 }
@@ -402,17 +435,23 @@ func namespacePoolAccess(resourcePools []string, pools []v1.ResourcePool) poolAc
 	if len(resourcePools) == 0 {
 		return nil
 	}
-	access := poolAccess{}
+	access := make(poolAccess, len(resourcePools))
+	want := make(map[string]struct{}, len(resourcePools))
+	for _, rp := range resourcePools {
+		want[rp] = struct{}{}
+	}
 	for i := range pools {
 		p := &pools[i]
-		if !slices.Contains(resourcePools, p.Name) {
+		if _, ok := want[p.Name]; !ok {
 			continue
 		}
-		fk, ok := poolFamilyKey(p, nil)
-		if !ok {
-			continue
+		if fk, ok := poolFamilyKey(p, nil); ok {
+			access[fk] = true
 		}
-		access[fk] = true
+		delete(want, p.Name)
+		if len(want) == 0 {
+			break
+		}
 	}
 	return access
 }
@@ -422,32 +461,46 @@ func collectQueueFamilies(
 	pools []v1.ResourcePool,
 	nq *v1.NamespaceQueue,
 ) queueFamilyContext {
-	qctx := queueFamilyContext{
-		wsQuotaByFam: map[familyKey]v1.WorkspaceComputeQuota{},
+	qctx := queueFamilyContext{}
+	if len(nq.Spec.Guarantees) > 0 {
+		qctx.wsQuotaByFam = make(map[familyKey]v1.WorkspaceComputeQuota, len(nq.Spec.Guarantees))
 	}
-	families := map[familyKey]bool{}
+	capHint := max(len(capRes.Flavors)+len(nq.Spec.Guarantees), 4)
+	resolved := make([]resolvedFamily, 0, capHint)
+	addFamily := func(fk familyKey, flavor string) {
+		for i := range resolved {
+			if resolved[i].key == fk {
+				return
+			}
+		}
+		if flavor == "" {
+			flavor = naming.FlavorName(fk.gpuModel, fk.rdma)
+		}
+		resolved = append(resolved, resolvedFamily{key: fk, flavorName: flavor})
+	}
 
-	for _, fl := range capRes.Flavors {
+	for i := range capRes.Flavors {
+		fl := &capRes.Flavors[i]
 		fk := familyKey{gpuModel: normalizeGPUModel(fl.GPUModel), rdma: fl.RDMA}
-		families[fk] = true
+		addFamily(fk, fl.Flavor)
 	}
 	if len(capRes.Flavors) == 0 {
 		for i := range pools {
 			if fk, ok := poolFamilyKey(&pools[i], nil); ok {
-				families[fk] = true
+				addFamily(fk, "")
 			}
 		}
 	}
 
 	for _, cq := range nq.Spec.Guarantees {
 		fk := familyKey{gpuModel: normalizeGPUModel(cq.GPUModel), rdma: cq.RDMA}
-		families[fk] = true
+		addFamily(fk, "")
 		qctx.wsQuotaByFam[fk] = cq
 	}
 	if nq.Spec.Spot != nil {
 		for famStr := range nq.Spec.Spot.BorrowLimitByFamily {
 			if fk, ok := parseFamilyKey(famStr); ok {
-				families[fk] = true
+				addFamily(fk, "")
 			}
 		}
 	}
@@ -455,14 +508,28 @@ func collectQueueFamilies(
 	// spec.resourcePools narrows the flavors to the pools the namespace may use,
 	// so Kueue itself refuses to place its workloads anywhere else.
 	if qctx.access = namespacePoolAccess(nq.Spec.ResourcePools, pools); qctx.access != nil {
-		for fk := range families {
-			_, guaranteed := qctx.wsQuotaByFam[fk]
-			if !guaranteed && !qctx.access.allows(fk) {
-				delete(families, fk)
+		kept := resolved[:0]
+		for _, rf := range resolved {
+			if _, guaranteed := qctx.wsQuotaByFam[rf.key]; guaranteed || qctx.access.allows(rf.key) {
+				kept = append(kept, rf)
 			}
 		}
+		resolved = kept
 	}
-	qctx.famKeys = sortedFamilyKeys(families)
+	slices.SortFunc(resolved, func(a, b resolvedFamily) int {
+		if a.key.gpuModel != b.key.gpuModel {
+			return strings.Compare(a.key.gpuModel, b.key.gpuModel)
+		}
+		switch {
+		case !a.key.rdma && b.key.rdma:
+			return -1
+		case a.key.rdma && !b.key.rdma:
+			return 1
+		default:
+			return 0
+		}
+	})
+	qctx.families = resolved
 	return qctx
 }
 
@@ -502,16 +569,16 @@ func buildSpotQueueLane(
 }
 
 func buildOnDemandFlavors(qctx queueFamilyContext) []kf.FlavorQuota {
-	flavors := make([]kf.FlavorQuota, 0, len(qctx.famKeys))
-	for _, fk := range qctx.famKeys {
+	flavors := make([]kf.FlavorQuota, 0, max(len(qctx.families), 1))
+	for _, rf := range qctx.families {
 		entry := kf.FlavorQuota{
-			Name: naming.FlavorName(fk.gpuModel, fk.rdma),
+			Name: rf.flavorName,
 		}
-		if cq, ok := qctx.wsQuotaByFam[fk]; ok {
+		if cq, ok := qctx.wsQuotaByFam[rf.key]; ok {
 			entry.NominalGPU = cq.GuaranteedGPUs
 			entry.BorrowLimitPtr = cq.BorrowLimitGPUs
 			entry.LendingLimit = cq.LendingLimitGPUs
-		} else if fk.gpuModel != naming.GPUModelCPU {
+		} else if rf.key.gpuModel != naming.GPUModelCPU {
 			// GPU families omitted from guarantees default to borrowingLimit=0 on the
 			// ondemand queue so opportunistic GPU usage must go through the spot queue.
 			zero := int32(0)
@@ -521,7 +588,7 @@ func buildOnDemandFlavors(qctx queueFamilyContext) []kf.FlavorQuota {
 	}
 	if len(flavors) == 0 {
 		flavors = append(flavors, kf.FlavorQuota{
-			Name:       naming.FlavorName(naming.GPUModelCPU, false),
+			Name:       naming.GPUModelCPU,
 			NominalGPU: 0,
 		})
 	}
@@ -532,33 +599,32 @@ func buildSpotFlavors(
 	qctx queueFamilyContext,
 	borrowByFlavor map[string]int32,
 ) []kf.FlavorQuota {
-	spotFlavors := make([]kf.FlavorQuota, 0, len(qctx.famKeys))
-	for _, fk := range qctx.famKeys {
+	spotFlavors := make([]kf.FlavorQuota, 0, max(len(qctx.families), 1))
+	for _, rf := range qctx.families {
 		spotFlavors = append(spotFlavors, kf.FlavorQuota{
-			Name:           naming.FlavorName(fk.gpuModel, fk.rdma),
+			Name:           rf.flavorName,
 			NominalGPU:     0,
-			BorrowLimitPtr: lookupFamilyLimit(borrowByFlavor, fk),
+			BorrowLimitPtr: lookupFamilyLimit(borrowByFlavor, rf),
 		})
 	}
 	if len(spotFlavors) == 0 {
 		spotFlavors = append(spotFlavors, kf.FlavorQuota{
-			Name:       naming.FlavorName(naming.GPUModelCPU, false),
+			Name:       naming.GPUModelCPU,
 			NominalGPU: 0,
 		})
 	}
 	return spotFlavors
 }
 
-func lookupFamilyLimit(byFlavor map[string]int32, fk familyKey) *int32 {
+func lookupFamilyLimit(byFlavor map[string]int32, rf resolvedFamily) *int32 {
 	if len(byFlavor) == 0 {
 		return nil
 	}
-	famStr := naming.HardwareFamilyKey(fk.gpuModel, fk.rdma)
-	if lim, ok := byFlavor[famStr]; ok {
+	if lim, ok := byFlavor[rf.flavorName]; ok {
 		v := lim
 		return &v
 	}
-	if lim, ok := byFlavor[fk.gpuModel]; ok {
+	if lim, ok := byFlavor[rf.key.gpuModel]; ok {
 		v := lim
 		return &v
 	}
@@ -591,16 +657,21 @@ func isHealthySchedulableNode(n *corev1.Node) bool {
 	return true
 }
 
-func matchingPoolForNode(n *corev1.Node, pools []v1.ResourcePool) *v1.ResourcePool {
-	for i := range pools {
-		p := &pools[i]
-		selectorMatches := len(p.Spec.NodeSelector) > 0 &&
-			labels.SelectorFromSet(p.Spec.NodeSelector).Matches(labels.Set(n.Labels))
-		matched := selectorMatches ||
-			n.Labels[naming.LabelPool] == p.Name ||
-			n.Labels[naming.LabelAutoPool] == p.Name
-		if matched {
+func matchingPoolForNode(n *corev1.Node, pIdx poolIndex) *v1.ResourcePool {
+	if pName := n.Labels[naming.LabelPool]; pName != "" {
+		if p, ok := pIdx.byName[pName]; ok {
 			return p
+		}
+	}
+	if apName := n.Labels[naming.LabelAutoPool]; apName != "" {
+		if p, ok := pIdx.byName[apName]; ok {
+			return p
+		}
+	}
+	nodeLabels := labels.Set(n.Labels)
+	for _, m := range pIdx.matchers {
+		if m.sel != nil && m.sel.Matches(nodeLabels) {
+			return m.pool
 		}
 	}
 	return nil
@@ -629,6 +700,14 @@ func nodeIdentity(n *corev1.Node) (gpuModel string, rdma bool) {
 }
 
 func poolFamilyKey(p *v1.ResourcePool, nodes []corev1.Node) (familyKey, bool) {
+	var sel labels.Selector
+	if p != nil && len(p.Spec.NodeSelector) > 0 {
+		sel = labels.SelectorFromSet(p.Spec.NodeSelector)
+	}
+	return poolFamilyKeyWithSelector(p, sel, nodes)
+}
+
+func poolFamilyKeyWithSelector(p *v1.ResourcePool, sel labels.Selector, nodes []corev1.Node) (familyKey, bool) {
 	if p == nil {
 		return familyKey{}, false
 	}
@@ -639,8 +718,7 @@ func poolFamilyKey(p *v1.ResourcePool, nodes []corev1.Node) (familyKey, bool) {
 		rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
 		return familyKey{gpuModel: normalizeGPUModel(m), rdma: rdma}, true
 	}
-	if len(p.Spec.NodeSelector) > 0 && len(nodes) > 0 {
-		sel := labels.SelectorFromSet(p.Spec.NodeSelector)
+	if sel != nil && len(nodes) > 0 {
 		for i := range nodes {
 			if sel.Matches(labels.Set(nodes[i].Labels)) {
 				m, r := nodeIdentity(&nodes[i])

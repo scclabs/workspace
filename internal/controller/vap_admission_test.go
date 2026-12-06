@@ -549,6 +549,27 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		Expect(tenantCli.Update(ctx, relabel)).To(Satisfy(apierrors.IsForbidden))
 
 		Expect(tenantCli.Delete(ctx, userSec)).To(Succeed())
+
+		// Tenant cannot spoof workspace.scclabs.dev/platform-secret=true on CREATE,
+		// mutate/strip it on UPDATE, or DELETE a Secret protected by that label.
+		spoofPlatformSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "spoof-platform-secret", Namespace: testWS,
+				Labels: map[string]string{naming.LabelPlatformSecret: "true"},
+			},
+		}
+		Expect(tenantCli.Create(ctx, spoofPlatformSec)).To(Satisfy(apierrors.IsForbidden))
+
+		realPlatformSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "platform-creds", Namespace: testWS,
+				Labels: map[string]string{naming.LabelPlatformSecret: "true"},
+			},
+			Data: map[string][]byte{"key": []byte("secret-v1")},
+		}
+		Expect(devboxCli.Create(ctx, realPlatformSec)).To(Succeed())
+		Expect(tenantCli.Delete(ctx, realPlatformSec)).To(Satisfy(apierrors.IsForbidden))
+		Expect(gcCli.Delete(ctx, realPlatformSec)).To(Succeed())
 	})
 
 	It("enforces security guardrails on standalone Optional NS, legacy WS NS, and protects workspace.scclabs.dev/* labels (AC-7/8/9)", func() {

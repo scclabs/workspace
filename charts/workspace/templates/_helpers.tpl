@@ -223,7 +223,8 @@ true
 {{- define "workspace.webhookEnabled" -}}
 {{- $ws := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" -}}
 {{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" -}}
-{{- if and .Values.webhook.enabled (or $ws $queue) -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- if and $wh.enabled (or $ws $queue) -}}
 true
 {{- else -}}
 false

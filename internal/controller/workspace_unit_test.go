@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -720,4 +721,24 @@ func TestBuildMultiNetworkPolicy(t *testing.T) {
 			t.Fatalf("%s allowed namespaces = %v, want [team-alpha team-beta]", dir.name, vals)
 		}
 	}
+}
+
+func networkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *networkingv1.NetworkPolicy {
+	return buildNetworkPolicy(
+		ws.Spec.Network, cfg, ns, naming.NetworkPolicyName, workspaceLabels(ws), ws.Name, nil, false,
+	)
+}
+
+func ciliumNetworkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *unstructured.Unstructured {
+	return buildCiliumNetworkPolicy(ws.Spec.Network, cfg, ns, naming.CiliumNetworkPolicyName, workspaceLabels(ws))
+}
+
+func resourceQuota(ws *v1.Workspace, cfg *platform.Config, ns string, storageClasses []string) *corev1.ResourceQuota {
+	var defaults *platform.DefaultQuota
+	if cfg != nil {
+		defaults = &cfg.DefaultQuota
+	}
+	return buildResourceQuota(
+		ws.Spec.Quota, ws.Spec.Suspend, ws.Spec.StoragePools, ns, naming.ResourceQuotaName, workspaceLabels(ws), storageClasses, defaults,
+	)
 }

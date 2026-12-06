@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -64,13 +65,14 @@ const (
 // labels for both standalone Namespaces and Workspace-owned NamespaceQueues.
 type NamespaceQueueReconciler struct {
 	client.Client
-	APIReader           client.Reader
-	Config              *platform.Loader
-	Kueue               bool
-	ResourcePoolEnabled bool
-	PlatformNamespace   string
-	AccountsNamespace   string
-	ManagersNamespace   string
+	APIReader               client.Reader
+	Config                  *platform.Loader
+	Kueue                   bool
+	ResourcePoolEnabled     bool
+	PlatformNamespace       string
+	AccountsNamespace       string
+	ManagersNamespace       string
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacequeues,verbs=get;list;watch;create;update;patch;delete
@@ -154,7 +156,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
-		return ctrl.Result{}, r.Status().Patch(ctx, nq, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
 	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
@@ -164,7 +166,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if !active {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
-		return ctrl.Result{}, r.Status().Patch(ctx, nq, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
 	wsName := curNS.Labels[naming.LabelWorkspace]
@@ -174,7 +176,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonManagedByWorkspace, fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
-		return ctrl.Result{}, r.Status().Patch(ctx, nq, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
 	if err := r.reconcileQueues(ctx, nq, curNS, cfg, wsName); err != nil {
@@ -182,7 +184,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			reasonQueuesApplyFailed, err.Error())
 		setQueueCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonQueuesApplyFailed, err.Error())
-		_ = r.Status().Patch(ctx, nq, statusPatch(orig))
+		_ = patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 		return ctrl.Result{}, err
 	}
 
@@ -190,7 +192,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		meta.IsStatusConditionTrue(nq.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceQueue", "namespace", ns, "defaultQueue", nq.Status.LocalQueue)
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, nq, statusPatch(orig))
+	return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 }
 
 func (r *NamespaceQueueReconciler) reconcileQueues(
@@ -426,36 +428,60 @@ func (r *NamespaceQueueReconciler) pruneStaleQueues(
 	ns, wsName string,
 	wantLQs, wantCQs map[string]bool,
 ) error {
-	selectors := []client.MatchingLabels{
-		{naming.LabelQueueNamespace: ns},
+	queries := []struct {
+		indexKey   string
+		labelKey   string
+		labelValue string
+	}{
+		{indexKey: IndexQueueNamespace, labelKey: naming.LabelQueueNamespace, labelValue: ns},
 	}
 	if wsName != "" {
-		selectors = append(selectors, client.MatchingLabels{naming.LabelWorkspace: wsName})
+		queries = append(queries, struct {
+			indexKey   string
+			labelKey   string
+			labelValue string
+		}{indexKey: IndexWorkspaceName, labelKey: naming.LabelWorkspace, labelValue: wsName})
 	}
-	for _, sel := range selectors {
+	deletedLQs := map[string]bool{}
+	deletedCQs := map[string]bool{}
+	for _, q := range queries {
 		lqs := &unstructured.UnstructuredList{}
 		lqs.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("LocalQueueList"))
-		if err := r.List(ctx, lqs, client.InNamespace(ns), sel); err != nil && !meta.IsNoMatchError(err) {
-			return err
+		lqErr := r.List(ctx, lqs, client.InNamespace(ns), client.MatchingFields{q.indexKey: q.labelValue})
+		if isMissingIndexError(lqErr) {
+			lqErr = r.List(ctx, lqs, client.InNamespace(ns), client.MatchingLabels{q.labelKey: q.labelValue})
+		}
+		if lqErr != nil && !meta.IsNoMatchError(lqErr) {
+			return lqErr
 		}
 		for i := range lqs.Items {
-			if !wantLQs[lqs.Items[i].GetName()] {
-				if err := r.Delete(ctx, &lqs.Items[i]); err != nil && !apierrors.IsNotFound(err) {
-					return err
-				}
+			name := lqs.Items[i].GetName()
+			if deletedLQs[name] || wantLQs[name] || lqs.Items[i].GetLabels()[q.labelKey] != q.labelValue {
+				continue
+			}
+			deletedLQs[name] = true
+			if err := r.Delete(ctx, &lqs.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+				return err
 			}
 		}
 
 		cqs := &unstructured.UnstructuredList{}
 		cqs.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ClusterQueueList"))
-		if err := r.List(ctx, cqs, sel); err != nil && !meta.IsNoMatchError(err) {
-			return err
+		cqErr := r.List(ctx, cqs, client.MatchingFields{q.indexKey: q.labelValue})
+		if isMissingIndexError(cqErr) {
+			cqErr = r.List(ctx, cqs, client.MatchingLabels{q.labelKey: q.labelValue})
+		}
+		if cqErr != nil && !meta.IsNoMatchError(cqErr) {
+			return cqErr
 		}
 		for i := range cqs.Items {
-			if !wantCQs[cqs.Items[i].GetName()] {
-				if err := r.Delete(ctx, &cqs.Items[i]); err != nil && !apierrors.IsNotFound(err) {
-					return err
-				}
+			name := cqs.Items[i].GetName()
+			if deletedCQs[name] || wantCQs[name] || cqs.Items[i].GetLabels()[q.labelKey] != q.labelValue {
+				continue
+			}
+			deletedCQs[name] = true
+			if err := r.Delete(ctx, &cqs.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+				return err
 			}
 		}
 	}
@@ -589,11 +615,12 @@ func (r *NamespaceQueueReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ownedByQueue := builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceQueue))
 
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceQueue{}).
-		Watches(&corev1.Namespace{}, byNamespaceName()).
+		For(&v1.NamespaceQueue{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
+		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
-		})))
+		}))).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles))
 	if r.Kueue {
 		lq := &unstructured.Unstructured{}
 		lq.SetGroupVersionKind(kf.LocalQueueGVK)
@@ -612,12 +639,33 @@ func (r *NamespaceQueueReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func nodeHardwareChangedPredicate() predicate.Predicate {
+	nodeRDMAResourceSetEqual := func(a, b *corev1.Node) bool {
+		collect := func(n *corev1.Node) map[corev1.ResourceName]bool {
+			var out map[corev1.ResourceName]bool
+			add := func(list corev1.ResourceList) {
+				for k, q := range list {
+					if q.Sign() > 0 && strings.HasPrefix(string(k), "rdma/") {
+						if out == nil {
+							out = map[corev1.ResourceName]bool{}
+						}
+						out[k] = true
+					}
+				}
+			}
+			add(n.Status.Allocatable)
+			add(n.Status.Capacity)
+			return out
+		}
+		return maps.Equal(collect(a), collect(b))
+	}
 	relevantChanged := func(oldNode, newNode *corev1.Node) bool {
 		if instancetype.IsComputeNode(oldNode) != instancetype.IsComputeNode(newNode) ||
 			instancetype.NodeReady(oldNode) != instancetype.NodeReady(newNode) ||
 			oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
 			instancetype.NodeHasTaintKey(oldNode, naming.TaintNodeWarming) != instancetype.NodeHasTaintKey(newNode, naming.TaintNodeWarming) ||
-			instancetype.NodeGPUCount(oldNode) != instancetype.NodeGPUCount(newNode) {
+			instancetype.NodeHasTaintKey(oldNode, naming.TaintDedicatedPool) != instancetype.NodeHasTaintKey(newNode, naming.TaintDedicatedPool) ||
+			instancetype.NodeGPUCount(oldNode) != instancetype.NodeGPUCount(newNode) ||
+			!nodeRDMAResourceSetEqual(oldNode, newNode) {
 			return true
 		}
 		for _, k := range []string{

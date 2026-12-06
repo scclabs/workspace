@@ -53,10 +53,11 @@ const (
 // in accountsNamespace and scoped RoleBindings inside an opted-in Namespace.
 type NamespaceAccessReconciler struct {
 	client.Client
-	APIReader         client.Reader
-	PlatformNamespace string
-	AccountsNamespace string
-	ManagersNamespace string
+	APIReader               client.Reader
+	PlatformNamespace       string
+	AccountsNamespace       string
+	ManagersNamespace       string
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceaccesses,verbs=get;list;watch;create;update;patch;delete
@@ -122,7 +123,7 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if naming.IsReservedNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace()) {
 		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
-		return ctrl.Result{}, r.Status().Patch(ctx, na, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 	}
 
 	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
@@ -138,7 +139,7 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		na.Status.Accounts = nil
 		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
 			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
-		return ctrl.Result{}, r.Status().Patch(ctx, na, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 	}
 
 	// Security boundary (§4.3.2): only Workspace-managed namespaces or standalone namespaces
@@ -152,7 +153,7 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
 			reasonAccessNotEnabled,
 			fmt.Sprintf("namespace %s requires label %s=true or Workspace management", ns, naming.LabelAccessEnabled))
-		return ctrl.Result{}, r.Status().Patch(ctx, na, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 	}
 
 	accounts, err := r.reconcileSubjects(ctx, na, ns)
@@ -163,7 +164,7 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
 			reason, err.Error())
-		_ = r.Status().Patch(ctx, na, statusPatch(orig))
+		_ = patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 		return ctrl.Result{}, err
 	}
 
@@ -173,14 +174,13 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceAccess", "namespace", ns, "accounts", len(accounts))
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, na, statusPatch(orig))
+	return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 }
 
 func (r *NamespaceAccessReconciler) reconcileSubjects(
 	ctx context.Context, na *v1.NamespaceAccess, ns string,
 ) ([]v1.NamespaceAccessAccountStatus, error) {
 	accountsNS := r.accountsNamespace()
-	reader := r.apiReader()
 
 	prevObserved := make(map[string]int64, len(na.Status.Accounts))
 	for _, acc := range na.Status.Accounts {
@@ -218,7 +218,6 @@ func (r *NamespaceAccessReconciler) reconcileSubjects(
 		saName := naming.NamespaceAccountName(ns, sub.Name)
 		rbName := naming.TenantRoleBindingName(saName)
 		desiredSAs[saName] = struct{}{}
-		managedSANames = append(managedSANames, saName)
 
 		labels := namespaceAccessLabels(ns, role)
 		obsNonce, err := r.ensureSubjectSA(ctx, accountsNS, ns, saName, sub, labels, prevObserved[sub.Name])
@@ -234,6 +233,7 @@ func (r *NamespaceAccessReconciler) reconcileSubjects(
 			}
 		} else {
 			desiredRBs[rbName] = struct{}{}
+			managedSANames = append(managedSANames, saName)
 			if err := r.ensureSubjectRoleBinding(ctx, ns, rbName, accountsNS, saName, clusterRole, labels); err != nil {
 				return nil, err
 			}
@@ -251,7 +251,7 @@ func (r *NamespaceAccessReconciler) reconcileSubjects(
 		})
 	}
 
-	if err := r.pruneRemovedAccounts(ctx, reader, accountsNS, ns, desiredSAs, desiredRBs); err != nil {
+	if err := r.pruneRemovedAccounts(ctx, r.Client, accountsNS, ns, desiredSAs, desiredRBs); err != nil {
 		return nil, err
 	}
 	if err := r.reconcileDelegateIssuance(ctx, na.Spec.DelegateIssuance, accountsNS, ns, managedSANames, adminSANames); err != nil {
@@ -419,12 +419,23 @@ func (r *NamespaceAccessReconciler) pruneRemovedAccounts(
 		naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
 		naming.LabelAccessNamespace: ns,
 	}
+	useIndex := reader == r.Client
 	saList := &corev1.ServiceAccountList{}
-	if err := reader.List(ctx, saList, client.InNamespace(accountsNS), match); err != nil && !apierrors.IsNotFound(err) {
-		return err
+	var saErr error
+	if useIndex {
+		saErr = reader.List(ctx, saList, client.InNamespace(accountsNS), client.MatchingFields{IndexAccessNamespace: ns})
+	}
+	if !useIndex || isMissingIndexError(saErr) {
+		saErr = reader.List(ctx, saList, client.InNamespace(accountsNS), match)
+	}
+	if saErr != nil && !apierrors.IsNotFound(saErr) {
+		return saErr
 	}
 	for i := range saList.Items {
 		sa := &saList.Items[i]
+		if !namespaceAccessOwned(sa.Labels, ns) {
+			continue
+		}
 		if _, keep := desiredSAs[sa.Name]; keep {
 			continue
 		}
@@ -434,11 +445,21 @@ func (r *NamespaceAccessReconciler) pruneRemovedAccounts(
 	}
 
 	rbList := &rbacv1.RoleBindingList{}
-	if err := reader.List(ctx, rbList, client.InNamespace(ns), match); err != nil && !apierrors.IsNotFound(err) {
-		return err
+	var rbErr error
+	if useIndex {
+		rbErr = reader.List(ctx, rbList, client.InNamespace(ns), client.MatchingFields{IndexAccessNamespace: ns})
+	}
+	if !useIndex || isMissingIndexError(rbErr) {
+		rbErr = reader.List(ctx, rbList, client.InNamespace(ns), match)
+	}
+	if rbErr != nil && !apierrors.IsNotFound(rbErr) {
+		return rbErr
 	}
 	for i := range rbList.Items {
 		rb := &rbList.Items[i]
+		if !namespaceAccessOwned(rb.Labels, ns) {
+			continue
+		}
 		if _, keep := desiredRBs[rb.Name]; keep {
 			continue
 		}
@@ -555,14 +576,15 @@ func (r *NamespaceAccessReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return nil
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceAccess{}).
-		Watches(&corev1.Namespace{}, byNamespaceName()).
+		For(&v1.NamespaceAccess{}, builder.WithPredicates(specOrDeletionPredicate)).
+		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&corev1.ServiceAccount{},
 			byAccessNamespace,
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceAccess))).
 		Watches(&rbacv1.RoleBinding{},
 			byOwnerKindNamespace(naming.OwnerKindNamespaceAccess),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceAccess))).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("namespaceaccess").
 		Complete(r)
 }

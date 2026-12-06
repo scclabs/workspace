@@ -79,7 +79,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.23.0 -
 | `admissionPolicy.legacyWorkspaceLabelBinding` | `true` | 0.20.x → 0.21.0 升级过渡期同时渲染匹配旧 `workspace.scclabs.dev/name` 标签的 VAP/Webhook 副本 |
 | `admissionPolicy.enforceNamespaceLabelGuard` / `clusterAdminGroups` | `true` / `[system:masters, kubeadm:cluster-admins]` | 启用 `namespace-label-guard` VAP，防止非 Manager SA / 非集群管理员篡改 Namespace 上的 `workspace.scclabs.dev/*` 标签 |
 | `admissionPolicy.clusterAdminUsers` | `[]` | 额外豁免 `namespace-label-guard` 的用户名（如 GitOps Controller SA 或 OIDC 绑定 `cluster-admin` 管理员）；信息性标签 `workspace.scclabs.dev/identity` 不受保护 |
-| `admissionPolicy.cniStatusServiceAccounts` | `[spiderpool-agent, multus, kube-multus-ds]` | 允许在 Pod `UPDATE` 阶段写入 `k8s.v1.cni.cncf.io/network-status` 的 Multus ServiceAccount 精确白名单，防止租户伪造 RoCE IP 欺骗 `MultiNetworkPolicy` |
+| `admissionPolicy.cniStatusServiceAccounts` | `[system:serviceaccount:spiderpool:spiderpool-agent, system:serviceaccount:kube-system:spiderpool-agent, system:serviceaccount:kube-system:multus, system:serviceaccount:kube-system:kube-multus-ds, system:serviceaccount:spiderpool:multus]` | 允许在 Pod `UPDATE` 阶段写入 `k8s.v1.cni.cncf.io/network-status` 的 Multus ServiceAccount 精确白名单，防止租户伪造 RoCE IP 欺骗 `MultiNetworkPolicy` |
 | `admissionPolicy.requireDevBoxInstanceTypeAndQueue` | `null`（`ai: true`，`basic: false`） | 要求租户命名空间内的 DevBox 声明 InstanceType 与队列 |
 | `admissionPolicy.forbidDevBoxExplicitResources` | `true` | 在 `Strict` 模式下拒绝新建 DevBox 手填 `spec.resources` |
 | `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户零信任安全策略与 `overlay.nri.scclabs.dev/*`、平台 Secret 保护；`kueue.enabled=true` 时同步启用 `workload-queue-policy` |
@@ -128,7 +128,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.23.0 -
 namespacePrefix: ""               # Workspace 与 Namespace 名前缀，空表示 1:1
 defaultHotSpareNodes: 1           # 有保底承诺时默认预留的 N+1 热备节点数（纯 spot 无保底时自动为 0）
 compute:
-  defaultOndemandEnabled: true    # 潮汐 GPU 集群可全局设为 false（仅开放 spot 队列）
+  ondemandEnabled: true           # 潮汐 GPU 集群可全局设为 false（仅开放 spot 队列）
   defaultQueue: ondemand          # 潮汐 GPU 集群可全局设为 spot（用户缺省提交落入 spot）
 ingress:
   className: nginx

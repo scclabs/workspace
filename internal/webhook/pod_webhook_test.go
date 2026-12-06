@@ -1764,3 +1764,107 @@ func TestPodMutatorStripsSpoofedNetworkStatusOnCreate(t *testing.T) {
 		t.Fatalf("expected spoofed network-status and networks-status annotations stripped, got patches: %+v", resp.Patches)
 	}
 }
+
+func TestPodMutator_SecurityRegressions(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-sec",
+			Labels: map[string]string{
+				naming.LabelWorkspace:           "team-sec",
+				naming.LabelWebhookMutate:       "true",
+				naming.LabelDefaultQueue:        "ondemand",
+				naming.LabelDefaultInstanceType: "cpu-4c",
+			},
+		},
+	}
+	it := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("8Gi"),
+		},
+	}
+	m := &PodMutator{
+		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build(),
+		Decoder:      admission.NewDecoder(s),
+		KueueEnabled: true,
+	}
+
+	admitPod := func(reqNS string, pod *corev1.Pod) admission.Response {
+		raw, _ := json.Marshal(pod)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: reqNS,
+				UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	// 1. Missing namespace must fail closed instead of silently skipping checks.
+	if resp := admitPod("", &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "no-ns"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}); resp.Allowed {
+		t.Fatal("expected Pod with empty namespace to be denied")
+	}
+
+	// 2. Conflicting rdma label=false vs annotation=true must be denied.
+	if resp := admitPod("team-sec", &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "rdma-conflict",
+			Namespace:   "team-sec",
+			Labels:      map[string]string{naming.LabelNetworkRDMA: "false"},
+			Annotations: map[string]string{naming.LabelNetworkRDMA: "true"},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
+	}); resp.Allowed {
+		t.Fatal("expected Pod with conflicting rdma label and annotation to be denied")
+	}
+
+	// 3. Secondary container consuming > (InstanceType.CPU - 100m floor) must be denied so
+	// total Pod requests cannot overflow the InstanceType slice.
+	if resp := admitPod("team-sec", &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "sec-overflow", Namespace: "team-sec"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main", Image: "ubuntu"},
+				{
+					Name:  "sidecar",
+					Image: "ubuntu",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("3950m"),
+							corev1.ResourceMemory: resource.MustParse("1Gi"),
+						},
+					},
+				},
+			},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected secondary container exceeding InstanceType minus primary floor to be denied")
+	}
+
+	// 4. Hugepages smuggling on secondary container / pod.spec.resources must be denied.
+	if resp := admitPod("team-sec", &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "sec-hugepages", Namespace: "team-sec"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main", Image: "ubuntu"},
+				{
+					Name:  "sidecar",
+					Image: "ubuntu",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceName("hugepages-2Mi"): resource.MustParse("1Gi"),
+						},
+					},
+				},
+			},
+		},
+	}); resp.Allowed {
+		t.Fatal("expected secondary container hugepages-* request in Strict mode to be denied")
+	}
+}

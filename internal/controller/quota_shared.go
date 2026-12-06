@@ -29,19 +29,8 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
-
-func resourceQuota(ws *v1.Workspace, cfg *platform.Config, ns string, storageClasses []string) *corev1.ResourceQuota {
-	var defaults *platform.DefaultQuota
-	if cfg != nil {
-		defaults = &cfg.DefaultQuota
-	}
-	return buildResourceQuota(
-		ws.Spec.Quota, ws.Spec.Suspend, ws.Spec.StoragePools, ns, naming.ResourceQuotaName, workspaceLabels(ws), storageClasses, defaults,
-	)
-}
 
 // buildResourceQuota constructs a namespace ResourceQuota covering platform
 // default object counts (defaults, nil for standalone NamespaceQuota), pods/freeze,

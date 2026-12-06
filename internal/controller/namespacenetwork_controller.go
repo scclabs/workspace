@@ -46,11 +46,12 @@ import (
 // policies to an existing Kubernetes Namespace matching metadata.name.
 type NamespaceNetworkReconciler struct {
 	client.Client
-	APIReader         client.Reader
-	RESTMapper        meta.RESTMapper
-	Config            *platform.Loader
-	AccountsNamespace string
-	ManagersNamespace string
+	APIReader               client.Reader
+	RESTMapper              meta.RESTMapper
+	Config                  *platform.Loader
+	AccountsNamespace       string
+	ManagersNamespace       string
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks,verbs=get;list;watch;create;update;patch;delete
@@ -137,7 +138,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
-		return ctrl.Result{}, r.Status().Patch(ctx, nn, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 	}
 
 	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
@@ -147,7 +148,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if !active {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
-		return ctrl.Result{}, r.Status().Patch(ctx, nn, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 	}
 
 	wsName := curNS.Labels[naming.LabelWorkspace]
@@ -157,19 +158,19 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			reasonManagedByWorkspace, fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
-		return ctrl.Result{}, r.Status().Patch(ctx, nn, statusPatch(orig))
+		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 	}
 
 	if err := r.reconcilePolicies(ctx, nn, curNS, cfg, wsName); err != nil {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			"ApplyFailed", err.Error())
-		_ = r.Status().Patch(ctx, nn, statusPatch(orig))
+		_ = patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 		return ctrl.Result{}, err
 	}
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceNetwork", "namespace", ns)
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, nn, statusPatch(orig))
+	return ctrl.Result{}, patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 }
 
 func (r *NamespaceNetworkReconciler) reconcilePolicies(
@@ -309,14 +310,15 @@ func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return out
 	})
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceNetwork{}).
-		Watches(&corev1.Namespace{}, byNamespaceName()).
+		For(&v1.NamespaceNetwork{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
+		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&networkingv1.NetworkPolicy{},
 			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork))).
 		Watches(&corev1.ConfigMap{}, allNetworks, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
-		})))
+		}))).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles))
 	if kf.CiliumInstalled(r.restMapper()) {
 		cnp := &unstructured.Unstructured{}
 		cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)

@@ -448,15 +448,24 @@ func reconcileHardwareInstanceTypes(
 	slices.SortFunc(nodes, func(a, b *corev1.Node) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
+	var existingList v1.InstanceTypeList
+	if err := c.List(ctx, &existingList); err != nil {
+		return fmt.Errorf("list instancetypes: %w", err)
+	}
+	existingByName := make(map[string]*v1.InstanceType, len(existingList.Items))
+	for i := range existingList.Items {
+		it := &existingList.Items[i]
+		existingByName[it.Name] = it
+	}
+
 	candidates := instancetype.SynthesizeInstanceTypesFromNodes(nodes, cfg)
 	desired := make(map[string]bool, len(candidates))
 	var errs []error
 	log := logf.FromContext(ctx)
 	for _, it := range candidates {
 		desired[it.Name] = true
-		var existing v1.InstanceType
-		err := c.Get(ctx, client.ObjectKey{Name: it.Name}, &existing)
-		if err == nil {
+		existing, found := existingByName[it.Name]
+		if found {
 			if existing.Annotations[naming.AnnotationAutoManaged] != valueTrue ||
 				it.Spec.RDMA == nil ||
 				equality.Semantic.DeepEqual(existing.Spec.RDMA, it.Spec.RDMA) {
@@ -464,15 +473,11 @@ func reconcileHardwareInstanceTypes(
 			}
 			orig := existing.DeepCopy()
 			existing.Spec.RDMA = it.Spec.RDMA.DeepCopy()
-			if err := c.Patch(ctx, &existing, client.MergeFrom(orig)); err != nil {
+			if err := c.Patch(ctx, existing, client.MergeFrom(orig)); err != nil {
 				errs = append(errs, fmt.Errorf("sync instancetype %s rdma: %w", it.Name, err))
 				continue
 			}
 			log.Info("Synced auto-managed InstanceType RDMA", "instancetype", it.Name, "mode", it.Spec.RDMA.Mode)
-			continue
-		}
-		if !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("get instancetype %s: %w", it.Name, err))
 			continue
 		}
 		if err := c.Create(ctx, it); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -482,11 +487,6 @@ func reconcileHardwareInstanceTypes(
 		log.Info("Created InstanceType", "instancetype", it.Name)
 	}
 
-	var existingList v1.InstanceTypeList
-	if err := c.List(ctx, &existingList); err != nil {
-		errs = append(errs, fmt.Errorf("list instancetypes for pruning: %w", err))
-		return errors.Join(errs...)
-	}
 	for i := range existingList.Items {
 		it := &existingList.Items[i]
 		if it.Annotations[naming.AnnotationAutoManaged] != valueTrue || desired[it.Name] {

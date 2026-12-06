@@ -11,7 +11,7 @@
 | `Workspace` | `ws` | Cluster | 全家桶租户边界（Composite）：Namespace（支持 `adoptExistingNamespace`）+ 自动下发 `NamespaceNetwork`/`NamespaceQuota`/`NamespaceQueue` + Harbor 项目 |
 | `NamespaceNetwork` | `nsnet` | Cluster | 面向 Namespace（1:1 同名）的独立网络隔离与出口白名单 |
 | `NamespaceQuota` | `nsquota` | Cluster | 面向 Namespace（1:1 同名）的独立 `ResourceQuota` 与存储池白名单 |
-| `NamespaceQueue` | `nsqueue` | Cluster | 面向 Namespace（1:1 同名）的独立 Kueue 队列树（`ondemand`/`spot`/`subQueues`，支持潮汐集群纯 `spot` 默认队列） |
+| `NamespaceQueue` | `nsqueue` | Cluster | 面向 Namespace（1:1 同名）的独立 Kueue 队列树（`ondemand`/`spot`，支持潮汐集群纯 `spot` 默认队列） |
 | `NamespaceAccess` | `nsacc` | Cluster | 面向已开放 Namespace 的声明式 Tier 2 账号授权、冻结与 `revokeNonce` 吊销 |
 | `NamespaceRegistry` | `nsreg` | Namespaced | 每 Namespace 单例（`name: default`），租户自助开通同名 Harbor 项目与拉取凭据 |
 | `NamespaceObservability` | `nsobs` | Namespaced | 每 Namespace 单例（`name: default`），暴露本 Namespace 专属 Prometheus / Grafana 查询地址 |
@@ -19,7 +19,7 @@
 设计原则：
 
 - **计算配额由 Kueue 托管**（`profile=ai`）；`profile=basic` 支持无 Kueue / 无 `ResourcePool` 的通用 Kubernetes 与开源 AI 训练/推理场景。
-- **潮汐集群零感知分层**：不区分 `tidal` / `iaas-spot` 池类型；通过 `NamespaceQueue`（或平台全局 `compute.defaultOndemandEnabled=false`、`defaultQueue=spot`）实现“零保底、仅开 `spot` 队列、用户缺省提交落入 `spot`”，节点上下线由外部潮汐系统控制，Cohort 容量按 Ready 且未 Cordon 节点自动收敛。
+- **潮汐集群零感知分层**：不区分 `tidal` / `iaas-spot` 池类型；通过 `NamespaceQueue`（或平台全局 `compute.ondemandEnabled=false`、`defaultQueue=spot`）实现“零保底、仅开 `spot` 队列、用户缺省提交落入 `spot`”，节点上下线由外部潮汐系统控制，Cohort 容量按 Ready 且未 Cordon 节点自动收敛。
 - **租户强约束不依赖 Webhook，且 Webhook 零 CRD 查询**：`suspend`、存储池白名单、队列与零信任安全基线由 `ResourceQuota`、Kueue 与 `ValidatingAdmissionPolicy` 强制执行；Webhook 仅读取目标 Namespace 标签（`default-queue` / `default-instance-type` / `instance-type-policy`）完成注入，同时兼容 `Workspace` 与独立 `NamespaceQueue`。
 - **模块化可裁剪**：支持通过 `--controllers` / `controllers.*` 仅启用所需控制器（共 8 个模块）并自动裁剪为最小 RBAC。
 
@@ -63,4 +63,3 @@ kubectl get nsnet,nsquota,nsqueue,nsacc
 | [工作负载接入与安全](./docs/security.md) | 规格/队列/RDMA 接入、Namespace 标签模型、零信任 VAP、`kubectl-ws` 与 Tier 1/2 身份管理 |
 | [观测、运维与排查](./docs/operations.md) | Prometheus 指标、常用巡检命令、0.21.0 → 0.23.0 升级说明与常见故障排查 |
 | [开发、校验与发布](./docs/development.md) | 仓库目录结构、开发红线、本地单测/Lint/Helm 校验与 CI 发布流程 |
-| [0.23.0 简化与模块化设计方案](./docs/design/resourcepool-queue-simplification-plan.md) | `ResourcePool` 极简收敛、`NamespaceQueue` 拆分与 `Workspace` Composite 重构设计记录 |
