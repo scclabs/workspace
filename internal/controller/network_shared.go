@@ -583,3 +583,81 @@ func deleteCiliumPolicyNamed(ctx context.Context, c client.Client, ns, name stri
 	}
 	return err
 }
+
+const annotationMultiNetworkPolicyFor = "k8s.v1.cni.cncf.io/policy-for"
+
+func buildMultiNetworkPolicy(
+	ns, name, policyFor string,
+	labels map[string]string,
+	extraAllowNS []string,
+) *unstructured.Unstructured {
+	// Use a single namespaceSelector with matchExpressions (In) covering both
+	// the local namespace and any explicitly peered namespaces:
+	//   1. Avoids bare podSelector:{} without namespaceSelector, which upstream
+	//      telekom/multi-networkpolicy-nftables v0.4.1 evaluates across all namespaces.
+	//   2. Collapses multiple peered namespaces into one peer/nft set, avoiding
+	//      duplicate "<all>" rule comment collisions across multiple namespaceSelector peers.
+	allowedNS := []any{ns}
+	seenNS := map[string]struct{}{ns: {}}
+	for _, raw := range extraAllowNS {
+		allowed := strings.TrimSpace(raw)
+		if allowed == "" {
+			continue
+		}
+		if _, ok := seenNS[allowed]; ok {
+			continue
+		}
+		seenNS[allowed] = struct{}{}
+		allowedNS = append(allowedNS, allowed)
+	}
+	makePeer := func() map[string]any {
+		vals := make([]any, len(allowedNS))
+		copy(vals, allowedNS)
+		return map[string]any{
+			"namespaceSelector": map[string]any{
+				"matchExpressions": []any{
+					map[string]any{
+						"key":      corev1.LabelMetadataName,
+						"operator": string(metav1.LabelSelectorOpIn),
+						"values":   vals,
+					},
+				},
+			},
+		}
+	}
+
+	u := &unstructured.Unstructured{
+		Object: map[string]any{
+			"spec": map[string]any{
+				"podSelector": map[string]any{},
+				"policyTypes": []any{"Ingress", "Egress"},
+				"ingress": []any{
+					map[string]any{"from": []any{makePeer()}},
+				},
+				"egress": []any{
+					map[string]any{"to": []any{makePeer()}},
+				},
+			},
+		},
+	}
+	u.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
+	u.SetName(name)
+	u.SetNamespace(ns)
+	u.SetLabels(labels)
+	u.SetAnnotations(map[string]string{
+		annotationMultiNetworkPolicyFor: policyFor,
+	})
+	return u
+}
+
+func deleteMultiNetworkPolicyNamed(ctx context.Context, c client.Client, ns, name string) error {
+	mnp := &unstructured.Unstructured{}
+	mnp.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
+	mnp.SetName(name)
+	mnp.SetNamespace(ns)
+	err := c.Delete(ctx, mnp)
+	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil
+	}
+	return err
+}

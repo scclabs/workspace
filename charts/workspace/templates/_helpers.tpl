@@ -245,3 +245,11 @@ true
 {{- end -}}
 {{- range $i, $g := $groups }}{{ if $i }}, {{ end }}'{{ $g }}'{{- end -}}
 {{- end }}
+
+{{- define "workspace.cniStatusSAsCEL" -}}
+{{- $sas := list "system:serviceaccount:spiderpool:spiderpool-agent" "system:serviceaccount:kube-system:spiderpool-agent" "system:serviceaccount:kube-system:multus" "system:serviceaccount:kube-system:kube-multus-ds" "system:serviceaccount:spiderpool:multus" -}}
+{{- if and .Values.admissionPolicy (hasKey .Values.admissionPolicy "cniStatusServiceAccounts") (not (kindIs "invalid" .Values.admissionPolicy.cniStatusServiceAccounts)) -}}
+{{-   $sas = .Values.admissionPolicy.cniStatusServiceAccounts -}}
+{{- end -}}
+{{- range $i, $s := $sas }}{{ if $i }}, {{ end }}'{{ $s }}'{{- end -}}
+{{- end }}

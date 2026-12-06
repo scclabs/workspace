@@ -195,6 +195,7 @@ const (
 	ResourceQuotaName                = "workspace-quota"
 	NamespaceNetworkPolicyName       = "namespace-network"
 	NamespaceCiliumNetworkPolicyName = "namespace-network-egress"
+	NamespaceRoCENetworkPolicyName   = "namespace-roce-isolation"
 	NamespaceResourceQuotaName       = "namespace-quota"
 	JuiceFSMaskConfigMapName         = "workspace-jfs-mask"
 	NamespaceRegistryPullSecretName  = "namespace-registry-pull"

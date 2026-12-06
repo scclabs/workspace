@@ -305,6 +305,16 @@ admissionPolicy:
   # mutate workspace.scclabs.dev/* labels on Namespaces. Add GitOps controllers
   # and OIDC administrators bound to cluster-admin outside clusterAdminGroups.
   clusterAdminUsers: []
+  # ServiceAccount usernames permitted to write Multus CNI status annotations
+  # (k8s.v1.cni.cncf.io/network-status, networks-status) on Pod UPDATE.
+  # Restricting this prevents tenants with Pod patch RBAC from spoofing RoCE IPs
+  # consumed by MultiNetworkPolicy controllers.
+  cniStatusServiceAccounts:
+    - system:serviceaccount:spiderpool:spiderpool-agent
+    - system:serviceaccount:kube-system:spiderpool-agent
+    - system:serviceaccount:kube-system:multus
+    - system:serviceaccount:kube-system:kube-multus-ds
+    - system:serviceaccount:spiderpool:multus
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
   failurePolicy: Fail
 

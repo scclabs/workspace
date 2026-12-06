@@ -294,3 +294,94 @@ func TestComputeConfigParsing(t *testing.T) {
 		}
 	}
 }
+
+func TestEffectiveRoCEPolicyFor(t *testing.T) {
+	var nilCfg *Config
+	if got := nilCfg.EffectiveRoCEPolicyFor(); got != "" {
+		t.Fatalf("nil config EffectiveRoCEPolicyFor() = %q, want empty", got)
+	}
+
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "empty defaults",
+			yaml: "",
+			want: "",
+		},
+		{
+			name: "derived from single multus annotation",
+			yaml: `
+instanceTypes:
+  rdma:
+    mode: Multus
+    annotations:
+      k8s.v1.cni.cncf.io/networks: spiderpool/hca
+`,
+			want: "spiderpool/hca",
+		},
+		{
+			name: "derived from multi-rail csv with interface suffix and dedup",
+			yaml: `
+instanceTypes:
+  rdma:
+    mode: Multus
+    annotations:
+      k8s.v1.cni.cncf.io/networks: "spiderpool/hca-0@net1, spiderpool/hca-1@net2, spiderpool/hca-0, unqualified-nad"
+`,
+			want: "spiderpool/hca-0,spiderpool/hca-1",
+		},
+		{
+			name: "derived from json array multus annotation",
+			yaml: `
+instanceTypes:
+  rdma:
+    mode: Multus
+    annotations:
+      k8s.v1.cni.cncf.io/networks: '[{"name":"hca-0","namespace":"spiderpool","interface":"net1"},{"name":"hca-1","namespace":"kube-system"},{"name":"local-only"}]'
+`,
+			want: "spiderpool/hca-0,kube-system/hca-1",
+		},
+		{
+			name: "explicit network.rocePolicyFor overrides rdma annotation",
+			yaml: `
+instanceTypes:
+  rdma:
+    mode: Multus
+    annotations:
+      k8s.v1.cni.cncf.io/networks: spiderpool/hca
+network:
+  rocePolicyFor:
+    - kube-system/roce-0@net1
+    - kube-system/roce-1
+    - kube-system/roce-0
+`,
+			want: "kube-system/roce-0,kube-system/roce-1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			if got := cfg.EffectiveRoCEPolicyFor(); got != tc.want {
+				t.Fatalf("EffectiveRoCEPolicyFor() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	for _, bad := range []string{
+		"network:\n  rocePolicyFor: [hca]\n",
+		"network:\n  rocePolicyFor: [\"/hca\"]\n",
+		"network:\n  rocePolicyFor: [\"spiderpool/\"]\n",
+		"network:\n  rocePolicyFor: [\"a/b/c\"]\n",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Fatalf("expected invalid rocePolicyFor config to fail Parse:\n%s", bad)
+		}
+	}
+}

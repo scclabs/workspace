@@ -856,4 +856,37 @@ func TestChartDualProfileRendering(t *testing.T) {
 			t.Fatalf("expected invalid profile to fail helm template, got success:\n%s", string(out))
 		}
 	})
+
+	t.Run("roce-multinetworkpolicy-rbac-and-cni-status-sa-allowlist", func(t *testing.T) {
+		objs, raw := renderChart(t, "workspace-system",
+			"--set", "admissionPolicy.cniStatusServiceAccounts={system:serviceaccount:spiderpool:custom-multus}",
+		)
+		assertUniqueResources(t, objs)
+
+		mgrRole := findObject(objs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if mgrRole == nil {
+			t.Fatal("expected manager ClusterRole")
+		}
+		mgrRaw, _ := mgrRole.MarshalJSON()
+		if !strings.Contains(string(mgrRaw), `"multi-networkpolicies"`) {
+			t.Errorf("expected multi-networkpolicies RBAC when network/workspace controller is enabled: %s", string(mgrRaw))
+		}
+		if !strings.Contains(raw, "isMultusController") || !strings.Contains(raw, "'system:serviceaccount:spiderpool:custom-multus'") {
+			t.Error("expected custom cniStatusServiceAccounts rendered in tenant-policy isMultusController")
+		}
+
+		// Disabling both workspace and network controllers trims multi-networkpolicies RBAC.
+		noNetObjs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.network=false",
+		)
+		noNetRole := findObject(noNetObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if noNetRole == nil {
+			t.Fatal("expected manager ClusterRole when network disabled")
+		}
+		noNetRaw, _ := noNetRole.MarshalJSON()
+		if strings.Contains(string(noNetRaw), `"multi-networkpolicies"`) {
+			t.Errorf("multi-networkpolicies RBAC should be omitted when workspace and network controllers are disabled: %s", string(noNetRaw))
+		}
+	})
 }

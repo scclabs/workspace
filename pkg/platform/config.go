@@ -7,10 +7,12 @@ package platform
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -196,6 +198,12 @@ type Network struct {
 	PodCIDRs []string `json:"podCIDRs,omitempty"`
 	// ServiceCIDRs lists cluster Service CIDRs excluded from native NetworkPolicy 0.0.0.0/0 allow.
 	ServiceCIDRs []string `json:"serviceCIDRs,omitempty"`
+	// RoCEPolicyFor optionally lists namespace-qualified NetworkAttachmentDefinition
+	// names (e.g. ["spiderpool/hca"] or ["kube-system/roce-0", "kube-system/roce-1"])
+	// targeted by MultiNetworkPolicy for east-west RoCE IP isolation.
+	// When empty, it is automatically derived from
+	// instanceTypes.rdma.annotations["k8s.v1.cni.cncf.io/networks"].
+	RoCEPolicyFor []string `json:"rocePolicyFor,omitempty"`
 }
 
 // DefaultQuota configures platform-wide default namespace ResourceQuota object
@@ -484,7 +492,83 @@ func validateNetworkConfig(n *Network) error {
 		}
 		n.DeniedNodePorts[i] = v
 	}
+	for i, raw := range n.RoCEPolicyFor {
+		ref, ok := normalizeNamespacedNADRef(raw)
+		if !ok {
+			return fmt.Errorf("network.rocePolicyFor[%d] %q: must be namespace-qualified <namespace>/<name>", i, raw)
+		}
+		n.RoCEPolicyFor[i] = ref
+	}
 	return nil
+}
+
+const multusNetworksAnnotation = "k8s.v1.cni.cncf.io/networks"
+
+// normalizeNamespacedNADRef trims whitespace, strips an optional @ifname suffix,
+// and verifies the remaining string is a namespace-qualified "<namespace>/<name>".
+func normalizeNamespacedNADRef(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if before, _, ok := strings.Cut(s, "@"); ok {
+		s = strings.TrimSpace(before)
+	}
+	ns, name, ok := strings.Cut(s, "/")
+	if !ok {
+		return "", false
+	}
+	ns, name = strings.TrimSpace(ns), strings.TrimSpace(name)
+	if ns == "" || name == "" || strings.Contains(name, "/") ||
+		strings.ContainsAny(ns, " \t\r\n,") || strings.ContainsAny(name, " \t\r\n,") {
+		return "", false
+	}
+	return ns + "/" + name, true
+}
+
+// EffectiveRoCEPolicyFor returns the comma-separated namespace-qualified Multus
+// NetworkAttachmentDefinition list for MultiNetworkPolicy k8s.v1.cni.cncf.io/policy-for.
+// Explicit network.rocePolicyFor takes precedence; otherwise namespace-qualified entries
+// are derived from instanceTypes.rdma.annotations["k8s.v1.cni.cncf.io/networks"].
+func (c *Config) EffectiveRoCEPolicyFor() string {
+	if c == nil {
+		return ""
+	}
+	var out []string
+	add := func(ref string) {
+		if ref != "" && !slices.Contains(out, ref) {
+			out = append(out, ref)
+		}
+	}
+	if len(c.Network.RoCEPolicyFor) > 0 {
+		for _, raw := range c.Network.RoCEPolicyFor {
+			if ref, ok := normalizeNamespacedNADRef(raw); ok {
+				add(ref)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	raw := strings.TrimSpace(c.InstanceTypes.RDMA.Annotations[multusNetworksAnnotation])
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "[") {
+		var specs []struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		}
+		if err := json.Unmarshal([]byte(raw), &specs); err == nil {
+			for _, item := range specs {
+				if ref, ok := normalizeNamespacedNADRef(item.Namespace + "/" + item.Name); ok {
+					add(ref)
+				}
+			}
+			return strings.Join(out, ",")
+		}
+	}
+	for entry := range strings.SplitSeq(raw, ",") {
+		if ref, ok := normalizeNamespacedNADRef(entry); ok {
+			add(ref)
+		}
+	}
+	return strings.Join(out, ",")
 }
 
 func validateDefaultQuota(q DefaultQuota) error {

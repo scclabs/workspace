@@ -197,7 +197,7 @@ spec:
 
 ### NamespaceNetwork（`nsnet`，Cluster）
 
-与目标 Namespace 同名（1:1）。复用 `WorkspaceNetworkSpec`（独立创建时 `gatewayAccessMode` 设为 `Shared`；由 `Workspace` Composite 下发时支持 `Dedicated`），并支持 `ingressAllowNamespaces`（最多 64 项）放行指定业务 Namespace 主动入站访问。
+与目标 Namespace 同名（1:1）。复用 `WorkspaceNetworkSpec`（独立创建时 `gatewayAccessMode` 设为 `Shared`；由 `Workspace` Composite 下发时支持 `Dedicated`），并支持 `ingressAllowNamespaces`（最多 64 项）放行指定业务 Namespace 主动入站访问。当集群安装 `k8s.cni.cncf.io/v1beta1` `MultiNetworkPolicy` 且解析出 RoCE NAD（`network.rocePolicyFor` 或 `instanceTypes.rdma.annotations`）时，在 `isolateCrossWorkspace: true` 下同步投影 `MultiNetworkPolicy/namespace-roce-isolation` 隔离辅网卡 RoCE IP；若独立存量 Namespace 缺失 `workspace.scclabs.dev/security-policy=enforce`，状态条件会上报 `DegradedUnprotectedPodNetns` 提醒补齐安全护栏。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1

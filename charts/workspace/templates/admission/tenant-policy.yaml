@@ -2,6 +2,7 @@
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "tenant-policy" "context" $) }}
 {{- $helperPolicyName := include "workspace.resourceName" (dict "suffix" "job-helper-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $cniStatusCEL := include "workspace.cniStatusSAsCEL" . }}
 {{- $isBasic := eq (include "workspace.isBasicProfile" .) "true" }}
 {{- $kueueEnabled := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $requireKueueStandalone := eq (include "workspace.requireKueueOnStandalonePods" .) "true" }}
@@ -65,6 +66,8 @@ spec:
       !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
       !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.accountsNamespace" . }}:') &&
       !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.managersNamespace" . }}:')
+  - name: isMultusController
+    expression: "request.userInfo.username in [{{ $cniStatusCEL }}]"
   - name: isVerifiedPlatformPod
     {{- if $isBasic }}
     expression: "false"
@@ -141,8 +144,7 @@ spec:
     expression: >-
       has(object.metadata.annotations) &&
       object.metadata.annotations.exists(k,
-        !(k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) &&
-        (k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/')))
+        k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/'))
   - name: hasCNIGranted
     expression: >-
       has(object.metadata.annotations) &&
@@ -337,11 +339,11 @@ spec:
              {{- end }}
            ))
         : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-             k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status'] ||
+             (variables.isMultusController && k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) ||
              !(k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/')) ||
              (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
            (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
-             k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status'] ||
+             (variables.isMultusController && k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) ||
              !(k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/')) ||
              (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))))
     message: "Multus/Spiderpool CNI/IPAM annotations, security.workspace.scclabs.dev/* annotations, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload"

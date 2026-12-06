@@ -37,15 +37,16 @@ import (
 )
 
 const (
-	rbacAPIVersion           = "rbac.authorization.k8s.io/v1"
-	reasonReservedNamespace  = "ReservedNamespace"
-	reasonNamespaceNotFound  = "NamespaceNotFound"
-	reasonManagedByWorkspace = "ManagedByWorkspace"
-	reasonChildConflict      = "ChildConflict"
-	reasonAccessNotEnabled   = "AccessNotEnabled"
-	reasonApplied            = "Applied"
-	reasonDisabled           = "Disabled"
-	singletonCRName          = "default"
+	rbacAPIVersion                    = "rbac.authorization.k8s.io/v1"
+	reasonReservedNamespace           = "ReservedNamespace"
+	reasonNamespaceNotFound           = "NamespaceNotFound"
+	reasonManagedByWorkspace          = "ManagedByWorkspace"
+	reasonChildConflict               = "ChildConflict"
+	reasonAccessNotEnabled            = "AccessNotEnabled"
+	reasonApplied                     = "Applied"
+	reasonDisabled                    = "Disabled"
+	reasonDegradedUnprotectedPodNetns = "DegradedUnprotectedPodNetns"
+	singletonCRName                   = "default"
 )
 
 func setReadyCondition(conds *[]metav1.Condition, gen int64, status metav1.ConditionStatus, reason, msg string) {

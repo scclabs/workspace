@@ -113,13 +113,6 @@ var (
 	platformStripPrefixes = []string{
 		overlayNRIAnnotationPrefix,
 	}
-
-	// multusStatusAnnotations are written by Multus after Pod scheduling and
-	// must not be treated as user-supplied network attachment requests.
-	multusStatusAnnotations = map[string]bool{
-		"k8s.v1.cni.cncf.io/network-status":  true,
-		"k8s.v1.cni.cncf.io/networks-status": true,
-	}
 )
 
 // PodMutator enforces InstanceType resource alignment, defaults the Kueue queue
@@ -412,9 +405,6 @@ func stripProtectedCNIAnnotations(annotations map[string]string) bool {
 	}
 	changed := false
 	for k := range annotations {
-		if multusStatusAnnotations[k] {
-			continue
-		}
 		for _, p := range cniAnnotationPrefixes {
 			if strings.HasPrefix(k, p) {
 				delete(annotations, k)

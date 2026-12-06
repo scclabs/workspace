@@ -7,6 +7,7 @@
 | Kubernetes | 1.30+（`ValidatingAdmissionPolicy` 用于租户/DevBox/标签保护策略） | VAP 无法渲染 |
 | Kueue | `v1beta2` API | 跳过队列/Flavor/Cohort，`QueuesProjected=False (KueueNotInstalled)` |
 | Cilium | 可选，安装 `CiliumNetworkPolicy` CRD | 只渲染 L3/L4 `NetworkPolicy`；`egressAllowDomains` 不生效，条件降级为 `DegradedNoCilium` |
+| MultiNetworkPolicy | 可选，安装 `k8s.cni.cncf.io/v1beta1` `MultiNetworkPolicy` CRD 与 `multi-networkpolicy-nftables` | 跳过 RoCE 辅网卡软隔离投影，仅生效主网卡隔离 |
 | cert-manager | 可选，`webhook.enabled=true` 时需要（或自备 `webhook.caBundle`） | Chart 渲染失败并给出提示 |
 | Harbor | 可选，`harbor.url` 非空时启用 | 不做镜像仓库项目编排 |
 
@@ -78,6 +79,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.23.0 -
 | `admissionPolicy.legacyWorkspaceLabelBinding` | `true` | 0.20.x → 0.21.0 升级过渡期同时渲染匹配旧 `workspace.scclabs.dev/name` 标签的 VAP/Webhook 副本 |
 | `admissionPolicy.enforceNamespaceLabelGuard` / `clusterAdminGroups` | `true` / `[system:masters, kubeadm:cluster-admins]` | 启用 `namespace-label-guard` VAP，防止非 Manager SA / 非集群管理员篡改 Namespace 上的 `workspace.scclabs.dev/*` 标签 |
 | `admissionPolicy.clusterAdminUsers` | `[]` | 额外豁免 `namespace-label-guard` 的用户名（如 GitOps Controller SA 或 OIDC 绑定 `cluster-admin` 管理员）；信息性标签 `workspace.scclabs.dev/identity` 不受保护 |
+| `admissionPolicy.cniStatusServiceAccounts` | `[spiderpool-agent, multus, kube-multus-ds]` | 允许在 Pod `UPDATE` 阶段写入 `k8s.v1.cni.cncf.io/network-status` 的 Multus ServiceAccount 精确白名单，防止租户伪造 RoCE IP 欺骗 `MultiNetworkPolicy` |
 | `admissionPolicy.requireDevBoxInstanceTypeAndQueue` | `null`（`ai: true`，`basic: false`） | 要求租户命名空间内的 DevBox 声明 InstanceType 与队列 |
 | `admissionPolicy.forbidDevBoxExplicitResources` | `true` | 在 `Strict` 模式下拒绝新建 DevBox 手填 `spec.resources` |
 | `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户零信任安全策略与 `overlay.nri.scclabs.dev/*`、平台 Secret 保护；`kueue.enabled=true` 时同步启用 `workload-queue-policy` |
@@ -167,6 +169,7 @@ network:
   deniedNodePorts: []             # 空且配置 nodeCIDRs 时默认封禁 22,8080,2379,2380,9100,10250,10255,10257,10259,30000-32767
   podCIDRs: []                    # 可选：从原生 NetworkPolicy 0.0.0.0/0 放行中排除的 Pod CIDR
   serviceCIDRs: []                # 可选：从原生 NetworkPolicy 0.0.0.0/0 放行中排除的 Service CIDR
+  rocePolicyFor: []               # 可选：MultiNetworkPolicy 绑定的跨 NS 限定 NAD 列表（如 [spiderpool/hca]）；空时自动从 instanceTypes.rdma.annotations 推导
 defaultQuota:                     # 可选：仅合并到 Workspace ResourceQuota 的全局默认对象计数（不应用于独立 NamespaceQuota）
   persistentVolumeClaims: 0
   services: 0
