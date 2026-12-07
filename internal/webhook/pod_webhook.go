@@ -32,6 +32,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -215,7 +216,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		changed = true
 	}
 
-	qChanged, qErr := m.applyPodQueueAlignment(mutated, nsInfo, trusted)
+	qChanged, qErr := m.applyPodQueueAlignment(ctx, mutated, nsInfo, trusted)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonQueuePolicy)
 	}
@@ -1200,7 +1201,7 @@ func lookupNamespaceAdmission(
 
 // applyPodQueueAlignment defaults the Kueue queue and max execution time on
 // standalone/leaf-queued Pods and aligns queue-class and priorityClassName.
-func (m *PodMutator) applyPodQueueAlignment(mutated *corev1.Pod, nsInfo *admissionNamespaceInfo, trusted bool) (bool, error) {
+func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1.Pod, nsInfo *admissionNamespaceInfo, trusted bool) (bool, error) {
 	if !m.KueueEnabled {
 		return false, nil
 	}
@@ -1220,6 +1221,7 @@ func (m *PodMutator) applyPodQueueAlignment(mutated *corev1.Pod, nsInfo *admissi
 	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
 		effectiveQueue = naming.SpotQueueName
 	}
+	origPriorityClass := mutated.Spec.PriorityClassName
 	qChanged, err := alignQueuePriorityAndLabels(
 		effectiveQueue,
 		&mutated.Labels,
@@ -1232,6 +1234,23 @@ func (m *PodMutator) applyPodQueueAlignment(mutated *corev1.Pod, nsInfo *admissi
 	}
 	if qChanged {
 		changed = true
+	}
+	// Built-in Kubernetes Priority admission mutates Pod.Spec.Priority to 0 before
+	// MutatingAdmissionWebhooks run when priorityClassName is omitted. Sync Spec.Priority
+	// with the injected PriorityClass value (or clear it if lookup is unavailable) so
+	// Priority validation accepts the mutated Pod with the real integer priority.
+	if origPriorityClass == "" && mutated.Spec.PriorityClassName != "" {
+		pc := &schedulingv1.PriorityClass{}
+		if m.catalogReader() != nil && m.catalogReader().Get(ctx, types.NamespacedName{Name: mutated.Spec.PriorityClassName}, pc) == nil {
+			val := pc.Value
+			if mutated.Spec.Priority == nil || *mutated.Spec.Priority != val {
+				mutated.Spec.Priority = &val
+				changed = true
+			}
+		} else if mutated.Spec.Priority != nil {
+			mutated.Spec.Priority = nil
+			changed = true
+		}
 	}
 	if !hasSuspendedParent && effectiveQueue != "" {
 		tChanged, tErr := applyPodMaxExecTime(mutated, nsInfo, effectiveQueue, trusted)

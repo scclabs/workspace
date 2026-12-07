@@ -291,13 +291,20 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if $rp }}
+{{- if or $rp $webhook }}
 - apiGroups:
   - scheduling.k8s.io
   resources:
   - priorityclasses
   verbs:
+  {{- if $rp }}
   - create
+  {{- end }}
+  {{- if $webhook }}
+  - get
+  - list
+  - watch
+  {{- end }}
 {{- end }}
 {{- if or $ws $quota $webhook }}
 - apiGroups:

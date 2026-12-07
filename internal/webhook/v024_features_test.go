@@ -26,6 +26,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1643,5 +1644,98 @@ gpu:
 	okDevBox["spec"].(map[string]any)["resources"].(map[string]any)["limits"].(map[string]any)["cpu"] = "64"
 	if r := admitWorkload("team-vendor-opt", okDevBox); r.Allowed {
 		t.Fatal("expected Optional DevBox with 2x cambricon.com/mlu and 64C (> 48C) to be denied")
+	}
+}
+
+func TestPodMutatorSyncsIntegerPriorityOnDefaultPriorityClass(t *testing.T) {
+	s := testScheme(t)
+	_ = schedulingv1.AddToScheme(s)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-prio",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-prio",
+				naming.LabelDefaultQueue:       naming.OndemandQueueName,
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
+	}
+	it := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-2c4g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("2"),
+			Memory: resource.MustParse("4Gi"),
+		},
+	}
+	pcTrain := &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.PriorityTrain},
+		Value:      1000,
+	}
+
+	// Case 1: PriorityClass exists -> pre-filled priority=0 from built-in Priority mutator is updated to 1000.
+	cWithPC := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it, pcTrain).Build()
+	pmWithPC := &PodMutator{Client: cWithPC, CatalogReader: cWithPC, Decoder: admission.NewDecoder(s), KueueEnabled: true}
+	zero := int32(0)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "standalone-default-prio",
+			Namespace: "team-prio",
+			Labels:    map[string]string{naming.LabelInstanceType: "cpu-2c4g"},
+		},
+		Spec: corev1.PodSpec{
+			Priority:   &zero,
+			Containers: []corev1.Container{{Name: "app", Image: "busybox:1.36"}},
+		},
+	}
+	raw, err := json.Marshal(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := pmWithPC.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-prio",
+			Operation: admissionv1.Create,
+			Object:    runtime.RawExtension{Raw: raw},
+			UserInfo:  authnv1.UserInfo{Username: "alice"},
+		},
+	})
+	if !resp.Allowed {
+		t.Fatalf("expected allowed, got %+v", resp.Result)
+	}
+	var gotPriority *int32
+	for _, p := range resp.Patches {
+		if p.Path == "/spec/priority" {
+			if f, ok := p.Value.(float64); ok {
+				v := int32(f)
+				gotPriority = &v
+			}
+		}
+	}
+	if gotPriority == nil || *gotPriority != 1000 {
+		t.Fatalf("expected /spec/priority synced to 1000, patches=%+v", resp.Patches)
+	}
+
+	// Case 2: PriorityClass absent -> stale priority=0 is removed (nil) rather than left mismatched.
+	cNoPC := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build()
+	pmNoPC := &PodMutator{Client: cNoPC, CatalogReader: cNoPC, Decoder: admission.NewDecoder(s), KueueEnabled: true}
+	respNoPC := pmNoPC.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-prio",
+			Operation: admissionv1.Create,
+			Object:    runtime.RawExtension{Raw: raw},
+			UserInfo:  authnv1.UserInfo{Username: "alice"},
+		},
+	})
+	if !respNoPC.Allowed {
+		t.Fatalf("expected allowed without PriorityClass, got %+v", respNoPC.Result)
+	}
+	removed := false
+	for _, p := range respNoPC.Patches {
+		if p.Path == "/spec/priority" && p.Operation == "remove" {
+			removed = true
+		}
+	}
+	if !removed {
+		t.Fatalf("expected /spec/priority removed when PriorityClass unavailable, patches=%+v", respNoPC.Patches)
 	}
 }
