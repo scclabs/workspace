@@ -150,7 +150,7 @@ func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1.ResourcePool{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, deletionTransition))).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.poolsForNode), builder.WithPredicates(nodeChanged)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.poolsForPod), builder.WithPredicates(podChanged)).
-		Watches(&v1.NamespaceQueue{}, allPools, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&v1.NamespaceQueue{}, allPools, builder.WithPredicates(namespaceQueueReservationPredicate())).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
 		Named("resourcepool").
 		Complete(r)

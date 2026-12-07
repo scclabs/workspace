@@ -396,8 +396,8 @@ type WorkspaceObservabilityStatus struct {
 
 // NamespaceMetadataSpec declares custom labels and annotations propagated to the
 // Workspace's managed Kubernetes Namespace.
-// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/'))",message="namespaceMetadata.labels must not use reserved workspace, pod-security, kubernetes.io, k8s.io, or kueue.x-k8s.io keys"
-// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/'))",message="namespaceMetadata.annotations must not use reserved workspace, pod-security, kubernetes.io, k8s.io, or kueue.x-k8s.io keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/'))",message="namespaceMetadata.labels must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, or obs.scclabs.dev keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/'))",message="namespaceMetadata.annotations must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, or obs.scclabs.dev keys"
 type NamespaceMetadataSpec struct {
 	// labels are custom labels merged onto the Workspace's managed Namespace.
 	// +optional

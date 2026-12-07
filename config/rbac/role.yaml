@@ -73,6 +73,18 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - cilium.io
+  resources:
+  - ciliumnetworkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - jobset.x-k8s.io
   resources:
   - jobsets
@@ -124,6 +136,18 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - obs.scclabs.dev
   resources:
   - metricstenants
@@ -141,14 +165,6 @@ rules:
   - rayjobs
   verbs:
   - get
-- apiGroups:
-  - rbac.authorization.k8s.io
-  resourceNames:
-  - workspace-admin
-  resources:
-  - clusterroles
-  verbs:
-  - bind
 - apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:

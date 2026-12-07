@@ -2,6 +2,11 @@ package platform
 
 import (
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/scclabs/workspace/pkg/naming"
 )
 
 func TestDefaults(t *testing.T) {
@@ -476,6 +481,123 @@ gpu:
 	} {
 		if _, err := Parse([]byte(bad)); err == nil {
 			t.Fatalf("expected invalid v0.24 config to fail Parse:\n%s", bad)
+		}
+	}
+}
+
+func TestValidateSharedSecretSource(t *testing.T) {
+	const platformNS = "workspace-system"
+
+	blocked := []struct {
+		name string
+		sec  *corev1.Secret
+	}{
+		{
+			name: "service-account-token",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "sa-tok", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeServiceAccountToken,
+			},
+		},
+		{
+			name: "bootstrap-token",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "boot-tok", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeBootstrapToken,
+			},
+		},
+		{
+			name: "helm-release",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "sh.helm.release.v1.ws.v1", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
+				Type:       corev1.SecretType("helm.sh/release.v1"),
+			},
+		},
+		{
+			name: "platform-secret-label",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "internal", Namespace: platformNS, Labels: map[string]string{naming.LabelPlatformSecret: "true", naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeOpaque,
+			},
+		},
+		{
+			name: "managed-by-workspace",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "mirrored", Namespace: platformNS, Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeOpaque,
+			},
+		},
+		{
+			name: "webhook-cert",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "workspace-webhook-server-cert", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeTLS,
+			},
+		},
+		{
+			name: "metrics-cert",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "workspace-metrics-server-cert", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeTLS,
+			},
+		},
+		{
+			name: "workspace-harbor",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "workspace-harbor", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeOpaque,
+			},
+		},
+		{
+			name: "tls-without-opt-in",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "corp-tls", Namespace: platformNS},
+				Type:       corev1.SecretTypeTLS,
+			},
+		},
+		{
+			name: "cross-ns-without-opt-in",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "other-secret", Namespace: "other-ns"},
+				Type:       corev1.SecretTypeOpaque,
+			},
+		},
+	}
+	for _, tc := range blocked {
+		if err := ValidateSharedSecretSource(tc.sec, platformNS); err == nil {
+			t.Fatalf("expected %s to be blocked, got nil", tc.name)
+		}
+	}
+
+	allowed := []struct {
+		name string
+		sec  *corev1.Secret
+	}{
+		{
+			name: "platform-ns-opaque",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "corp-pip", Namespace: platformNS},
+				Type:       corev1.SecretTypeOpaque,
+			},
+		},
+		{
+			name: "platform-ns-tls-with-opt-in",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "corp-tls", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeTLS,
+			},
+		},
+		{
+			name: "cross-ns-with-opt-in",
+			sec: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "global-regcred", Namespace: "shared-creds", Labels: map[string]string{naming.LabelShareable: "true"}},
+				Type:       corev1.SecretTypeDockerConfigJson,
+			},
+		},
+	}
+	for _, tc := range allowed {
+		if err := ValidateSharedSecretSource(tc.sec, platformNS); err != nil {
+			t.Fatalf("expected %s to be allowed, got %v", tc.name, err)
 		}
 	}
 }

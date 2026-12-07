@@ -17,6 +17,7 @@ limitations under the License.
 package ws
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -397,6 +398,49 @@ func validateAccessTargetFlags(ws, ns, explicitName string) (string, string, err
 	return ws, ns, nil
 }
 
+func validateAccessKindFlag(kind, ns string) error {
+	if strings.TrimSpace(kind) != "" && ns == "" {
+		return errors.New("--kind is only supported with --namespace (NamespaceAccess)")
+	}
+	return nil
+}
+
+func newAccessSubjectActionCmd(
+	newSvc func() (*Service, error),
+	use, short string,
+	nsFn func(svc *Service, ctx context.Context, ns, kind, subject string) error,
+	wsFn func(svc *Service, ctx context.Context, ws, subject, saName string) error,
+) *cobra.Command {
+	var wsName, nsName, kind, saName string
+	cmd := &cobra.Command{
+		Use:   use,
+		Short: short,
+		Args:  cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			ws, ns, err := validateAccessTargetFlags(wsName, nsName, saName)
+			if err != nil {
+				return err
+			}
+			if err := validateAccessKindFlag(kind, ns); err != nil {
+				return err
+			}
+			svc, err := newSvc()
+			if err != nil {
+				return err
+			}
+			if ns != "" {
+				return nsFn(svc, c.Context(), ns, kind, args[0])
+			}
+			return wsFn(svc, c.Context(), ws, args[0], saName)
+		},
+	}
+	cmd.Flags().StringVarP(&wsName, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
+	cmd.Flags().StringVarP(&nsName, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
+	cmd.Flags().StringVar(&kind, "kind", "", "Optional subject kind filter for --namespace: ServiceAccount | User | Group")
+	cmd.Flags().StringVar(&saName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
+	return cmd
+}
+
 func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "access",
@@ -516,6 +560,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	var (
 		setRoleWS   string
 		setRoleNS   string
+		setRoleKind string
 		setRoleName string
 		setRoleVal  string
 	)
@@ -528,18 +573,22 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := validateAccessKindFlag(setRoleKind, ns); err != nil {
+				return err
+			}
 			svc, err := newSvc()
 			if err != nil {
 				return err
 			}
 			if ns != "" {
-				return svc.SetNamespaceAccessRole(c.Context(), ns, args[0], setRoleVal)
+				return svc.SetNamespaceAccessRole(c.Context(), ns, setRoleKind, args[0], setRoleVal)
 			}
 			return svc.SetAccessRole(c.Context(), ws, args[0], setRoleName, setRoleVal)
 		},
 	}
 	setRoleCmd.Flags().StringVarP(&setRoleWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
 	setRoleCmd.Flags().StringVarP(&setRoleNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
+	setRoleCmd.Flags().StringVar(&setRoleKind, "kind", "", "Optional subject kind filter for --namespace: ServiceAccount | User | Group")
 	setRoleCmd.Flags().StringVar(&setRoleName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
 	setRoleCmd.Flags().StringVar(&setRoleVal, "role", "", "New tenant access role: runner | admin | view (required)")
 	_ = setRoleCmd.MarkFlagRequired("role")
@@ -613,89 +662,39 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	revokeCmd.Flags().StringVarP(&revokeNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
 	revokeCmd.Flags().StringVar(&revokeName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
 
-	var (
-		suspendWS   string
-		suspendNS   string
-		suspendName string
-	)
-	suspendCmd := &cobra.Command{
-		Use:   "suspend <subject>",
-		Short: "Suspend a tenant account (-w <ws> removes RoleBinding; -n <ns> sets suspended=true)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(c *cobra.Command, args []string) error {
-			ws, ns, err := validateAccessTargetFlags(suspendWS, suspendNS, suspendName)
-			if err != nil {
-				return err
-			}
-			svc, err := newSvc()
-			if err != nil {
-				return err
-			}
-			if ns != "" {
-				return svc.SuspendNamespaceAccess(c.Context(), ns, args[0])
-			}
-			return svc.SuspendAccess(c.Context(), ws, args[0], suspendName)
+	suspendCmd := newAccessSubjectActionCmd(
+		newSvc,
+		"suspend <subject>",
+		"Suspend a tenant account (-w <ws> removes RoleBinding; -n <ns> sets suspended=true)",
+		func(svc *Service, ctx context.Context, ns, kind, subject string) error {
+			return svc.SuspendNamespaceAccess(ctx, ns, kind, subject)
 		},
-	}
-	suspendCmd.Flags().StringVarP(&suspendWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	suspendCmd.Flags().StringVarP(&suspendNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
-	suspendCmd.Flags().StringVar(&suspendName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
-
-	var (
-		resumeWS   string
-		resumeNS   string
-		resumeName string
-	)
-	resumeCmd := &cobra.Command{
-		Use:   "resume <subject>",
-		Short: "Resume a suspended tenant account (-w <ws> restores RoleBinding; -n <ns> sets suspended=false)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(c *cobra.Command, args []string) error {
-			ws, ns, err := validateAccessTargetFlags(resumeWS, resumeNS, resumeName)
-			if err != nil {
-				return err
-			}
-			svc, err := newSvc()
-			if err != nil {
-				return err
-			}
-			if ns != "" {
-				return svc.ResumeNamespaceAccess(c.Context(), ns, args[0])
-			}
-			return svc.ResumeAccess(c.Context(), ws, args[0], resumeName)
+		func(svc *Service, ctx context.Context, ws, subject, saName string) error {
+			return svc.SuspendAccess(ctx, ws, subject, saName)
 		},
-	}
-	resumeCmd.Flags().StringVarP(&resumeWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	resumeCmd.Flags().StringVarP(&resumeNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
-	resumeCmd.Flags().StringVar(&resumeName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
-
-	var (
-		deleteWS   string
-		deleteNS   string
-		deleteName string
 	)
-	deleteCmd := &cobra.Command{
-		Use:   "delete <subject>",
-		Short: "Delete a tenant account (-w <ws> deletes SA+RoleBinding; -n <ns> removes subject from NamespaceAccess)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(c *cobra.Command, args []string) error {
-			ws, ns, err := validateAccessTargetFlags(deleteWS, deleteNS, deleteName)
-			if err != nil {
-				return err
-			}
-			svc, err := newSvc()
-			if err != nil {
-				return err
-			}
-			if ns != "" {
-				return svc.DeleteNamespaceAccess(c.Context(), ns, args[0])
-			}
-			return svc.DeleteAccess(c.Context(), ws, args[0], deleteName)
+	resumeCmd := newAccessSubjectActionCmd(
+		newSvc,
+		"resume <subject>",
+		"Resume a suspended tenant account (-w <ws> restores RoleBinding; -n <ns> sets suspended=false)",
+		func(svc *Service, ctx context.Context, ns, kind, subject string) error {
+			return svc.ResumeNamespaceAccess(ctx, ns, kind, subject)
 		},
-	}
-	deleteCmd.Flags().StringVarP(&deleteWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	deleteCmd.Flags().StringVarP(&deleteNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
-	deleteCmd.Flags().StringVar(&deleteName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
+		func(svc *Service, ctx context.Context, ws, subject, saName string) error {
+			return svc.ResumeAccess(ctx, ws, subject, saName)
+		},
+	)
+	deleteCmd := newAccessSubjectActionCmd(
+		newSvc,
+		"delete <subject>",
+		"Delete a tenant account (-w <ws> deletes SA+RoleBinding; -n <ns> removes subject from NamespaceAccess)",
+		func(svc *Service, ctx context.Context, ns, kind, subject string) error {
+			return svc.DeleteNamespaceAccess(ctx, ns, kind, subject)
+		},
+		func(svc *Service, ctx context.Context, ws, subject, saName string) error {
+			return svc.DeleteAccess(ctx, ws, subject, saName)
+		},
+	)
 
 	var (
 		adoptWS     string

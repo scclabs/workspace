@@ -681,7 +681,7 @@ func deleteCiliumPolicyNamed(ctx context.Context, c client.Client, ns, name stri
 const annotationMultiNetworkPolicyFor = "k8s.v1.cni.cncf.io/policy-for"
 
 func buildMultiNetworkPolicy(
-	ns, name, policyFor string,
+	ns, policyFor string,
 	labels map[string]string,
 	extraIngressNS []string,
 	extraEgressNS ...string,
@@ -727,7 +727,7 @@ func buildMultiNetworkPolicy(
 	}
 
 	ingressNS := collectNS(extraIngressNS)
-	egressNS := collectNS(extraIngressNS, extraEgressNS)
+	egressNS := collectNS(extraEgressNS)
 	u := &unstructured.Unstructured{
 		Object: map[string]any{
 			"spec": map[string]any{
@@ -743,7 +743,7 @@ func buildMultiNetworkPolicy(
 		},
 	}
 	u.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
-	u.SetName(name)
+	u.SetName(naming.NamespaceRoCENetworkPolicyName)
 	u.SetNamespace(ns)
 	u.SetLabels(labels)
 	u.SetAnnotations(map[string]string{

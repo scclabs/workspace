@@ -64,6 +64,9 @@ func validateNamespaceAccessSubject(kind, name string) error {
 	if len(name) > 253 {
 		return fmt.Errorf("invalid %s subject %q: must be at most 253 characters", kind, name)
 	}
+	if strings.HasPrefix(name, "system:") {
+		return fmt.Errorf("invalid %s subject %q: names starting with reserved 'system:' prefix are forbidden", kind, name)
+	}
 	for _, r := range name {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return fmt.Errorf("invalid %s subject %q: must not contain whitespace or control characters", kind, name)
@@ -102,22 +105,52 @@ func effectiveSubjectKind(kind string) string {
 	return kind
 }
 
-func findSubjectIndex(subjects []v1.NamespaceAccessSubject, name string) int {
-	for i := range subjects {
-		if subjects[i].Name == name {
-			return i
+func findSubjectIndex(subjects []v1.NamespaceAccessSubject, kind, name string) (int, error) {
+	wantKind := strings.TrimSpace(kind)
+	if wantKind != "" {
+		normKind, err := normalizeSubjectKind(wantKind)
+		if err != nil {
+			return -1, err
 		}
+		for i := range subjects {
+			if effectiveSubjectKind(subjects[i].Kind) == normKind && subjects[i].Name == name {
+				return i, nil
+			}
+		}
+		return -1, nil
 	}
-	return -1
+	match := -1
+	for i := range subjects {
+		if subjects[i].Name != name {
+			continue
+		}
+		if match >= 0 {
+			return -1, fmt.Errorf("subject %q matches multiple kinds; specify --kind (%s, %s, or %s)",
+				name, v1.AccessSubjectKindServiceAccount, v1.AccessSubjectKindUser, v1.AccessSubjectKindGroup)
+		}
+		match = i
+	}
+	return match, nil
 }
 
-func observedRevokeNonce(na *v1.NamespaceAccess, subject string) int64 {
+func observedRevokeNonce(na *v1.NamespaceAccess, kind, subject string) int64 {
+	wantKind := effectiveSubjectKind(kind)
 	for i := range na.Status.Accounts {
-		if na.Status.Accounts[i].Name == subject {
+		if effectiveSubjectKind(na.Status.Accounts[i].Kind) == wantKind && na.Status.Accounts[i].Name == subject {
 			return na.Status.Accounts[i].ObservedRevokeNonce
 		}
 	}
 	return 0
+}
+
+func effectiveSubjectState(sub v1.NamespaceAccessSubject, now time.Time) string {
+	if sub.ExpiresAt != nil && !sub.ExpiresAt.IsZero() && !now.Before(sub.ExpiresAt.Time) {
+		return statusExpired
+	}
+	if sub.Suspended {
+		return statusSuspended
+	}
+	return statusActive
 }
 
 func (s *Service) warnIfAccessNotOptedIn(ctx context.Context, ns string) {
@@ -253,7 +286,19 @@ func upsertNamespaceAccessSubject(
 	targetNS, kind, subject, role string,
 	expiresAt *metav1.Time,
 ) error {
-	idx := findSubjectIndex(na.Spec.Subjects, subject)
+	idx, err := findSubjectIndex(na.Spec.Subjects, kind, subject)
+	if err != nil {
+		return err
+	}
+	if idx < 0 {
+		// Spec.Subjects is keyed by name (listMapKey=name); update an existing
+		// same-name entry in place if its kind is changing.
+		sameIdx, sameErr := findSubjectIndex(na.Spec.Subjects, "", subject)
+		if sameErr != nil {
+			return sameErr
+		}
+		idx = sameIdx
+	}
 	if idx >= 0 {
 		cur := &na.Spec.Subjects[idx]
 		if kind != v1.AccessSubjectKindServiceAccount && cur.RevokeNonce > 0 {
@@ -312,7 +357,7 @@ func (s *Service) waitNamespaceAccessSA(ctx context.Context, targetNS, subject s
 }
 
 // SetNamespaceAccessRole updates a subject's role declaratively in NamespaceAccess/<namespace>.
-func (s *Service) SetNamespaceAccessRole(ctx context.Context, namespace, subject, role string) error {
+func (s *Service) SetNamespaceAccessRole(ctx context.Context, namespace, kind, subject, role string) error {
 	role = strings.TrimSpace(role)
 	if _, ok := naming.AccessRoleClusterRole(role); !ok {
 		return fmt.Errorf("invalid role %q: must be one of runner, admin, view", role)
@@ -321,7 +366,10 @@ func (s *Service) SetNamespaceAccessRole(ctx context.Context, namespace, subject
 	if err != nil {
 		return err
 	}
-	idx := findSubjectIndex(na.Spec.Subjects, subject)
+	idx, err := findSubjectIndex(na.Spec.Subjects, kind, subject)
+	if err != nil {
+		return err
+	}
 	if idx < 0 {
 		return fmt.Errorf("subject %q not found in NamespaceAccess %q", subject, na.Name)
 	}
@@ -344,18 +392,25 @@ func (s *Service) RevokeNamespaceAccess(ctx context.Context, namespace, subject 
 	if err != nil {
 		return err
 	}
-	idx := findSubjectIndex(na.Spec.Subjects, subject)
+	idx, err := findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, subject)
+	if err != nil {
+		return err
+	}
 	if idx < 0 {
+		otherIdx, otherErr := findSubjectIndex(na.Spec.Subjects, "", subject)
+		if otherErr != nil {
+			return otherErr
+		}
+		if otherIdx >= 0 {
+			otherKind := effectiveSubjectKind(na.Spec.Subjects[otherIdx].Kind)
+			return fmt.Errorf("revoke is only supported for %s subjects (subject %q has kind %s)",
+				v1.AccessSubjectKindServiceAccount, subject, otherKind)
+		}
 		return fmt.Errorf("subject %q not found in NamespaceAccess %q", subject, na.Name)
 	}
 	sub := &na.Spec.Subjects[idx]
-	kind := effectiveSubjectKind(sub.Kind)
-	if kind != v1.AccessSubjectKindServiceAccount {
-		return fmt.Errorf("revoke is only supported for %s subjects (subject %q has kind %s)",
-			v1.AccessSubjectKindServiceAccount, subject, kind)
-	}
 	oldNonce := sub.RevokeNonce
-	nextNonce := max(oldNonce, observedRevokeNonce(na, subject)) + 1
+	nextNonce := max(oldNonce, observedRevokeNonce(na, v1.AccessSubjectKindServiceAccount, subject)) + 1
 	sub.RevokeNonce = nextNonce
 	ctrlClient, err := s.requireCtrlClient()
 	if err != nil {
@@ -370,12 +425,15 @@ func (s *Service) RevokeNamespaceAccess(ctx context.Context, namespace, subject 
 }
 
 // SuspendNamespaceAccess sets suspended=true on a subject in NamespaceAccess/<namespace>.
-func (s *Service) SuspendNamespaceAccess(ctx context.Context, namespace, subject string) error {
+func (s *Service) SuspendNamespaceAccess(ctx context.Context, namespace, kind, subject string) error {
 	na, err := s.loadEditableNamespaceAccess(ctx, namespace)
 	if err != nil {
 		return err
 	}
-	idx := findSubjectIndex(na.Spec.Subjects, subject)
+	idx, err := findSubjectIndex(na.Spec.Subjects, kind, subject)
+	if err != nil {
+		return err
+	}
 	if idx < 0 {
 		return fmt.Errorf("subject %q not found in NamespaceAccess %q", subject, na.Name)
 	}
@@ -392,12 +450,15 @@ func (s *Service) SuspendNamespaceAccess(ctx context.Context, namespace, subject
 }
 
 // ResumeNamespaceAccess sets suspended=false on a subject in NamespaceAccess/<namespace>.
-func (s *Service) ResumeNamespaceAccess(ctx context.Context, namespace, subject string) error {
+func (s *Service) ResumeNamespaceAccess(ctx context.Context, namespace, kind, subject string) error {
 	na, err := s.loadEditableNamespaceAccess(ctx, namespace)
 	if err != nil {
 		return err
 	}
-	idx := findSubjectIndex(na.Spec.Subjects, subject)
+	idx, err := findSubjectIndex(na.Spec.Subjects, kind, subject)
+	if err != nil {
+		return err
+	}
 	if idx < 0 {
 		return fmt.Errorf("subject %q not found in NamespaceAccess %q", subject, na.Name)
 	}
@@ -414,12 +475,15 @@ func (s *Service) ResumeNamespaceAccess(ctx context.Context, namespace, subject 
 }
 
 // DeleteNamespaceAccess removes a subject from NamespaceAccess/<namespace>.
-func (s *Service) DeleteNamespaceAccess(ctx context.Context, namespace, subject string) error {
+func (s *Service) DeleteNamespaceAccess(ctx context.Context, namespace, kind, subject string) error {
 	na, err := s.loadEditableNamespaceAccess(ctx, namespace)
 	if err != nil {
 		return err
 	}
-	idx := findSubjectIndex(na.Spec.Subjects, subject)
+	idx, err := findSubjectIndex(na.Spec.Subjects, kind, subject)
+	if err != nil {
+		return err
+	}
 	if idx < 0 {
 		return fmt.Errorf("subject %q not found in NamespaceAccess %q", subject, na.Name)
 	}
@@ -445,7 +509,10 @@ func (s *Service) appendNamespaceAccessExternalSubjects(ctx context.Context, w i
 	}
 	subjects := slices.Clone(na.Spec.Subjects)
 	slices.SortFunc(subjects, func(a, b v1.NamespaceAccessSubject) int {
-		return strings.Compare(a.Name, b.Name)
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(effectiveSubjectKind(a.Kind), effectiveSubjectKind(b.Kind))
 	})
 	for _, sub := range subjects {
 		kind := effectiveSubjectKind(sub.Kind)
@@ -456,13 +523,7 @@ func (s *Service) appendNamespaceAccessExternalSubjects(ctx context.Context, w i
 		if role == "" {
 			role = naming.AccessRoleRunner
 		}
-		state := statusActive
-		switch {
-		case sub.Suspended:
-			state = statusSuspended
-		case sub.ExpiresAt != nil && !sub.ExpiresAt.IsZero() && !sub.ExpiresAt.After(now):
-			state = statusExpired
-		}
+		state := effectiveSubjectState(sub, now)
 		expStr := "-"
 		if sub.ExpiresAt != nil && !sub.ExpiresAt.IsZero() {
 			expStr = sub.ExpiresAt.UTC().Format(time.RFC3339)

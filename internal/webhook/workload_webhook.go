@@ -28,6 +28,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -304,7 +305,7 @@ func (m *WorkloadMutator) applyWorkloadMaxExecTime(
 		if !enforceTenant {
 			return false, nil
 		}
-		return false, validateUpdatedWorkloadMaxExecTime(obj, oldObj, effectiveQueue, ceilingSecs)
+		return applyUpdateWorkloadMaxExecTime(obj, oldObj, effectiveQueue, ceilingSecs, ceilingStr)
 	}
 	return applyCreateWorkloadMaxExecTime(obj, ceilingSecs, ceilingStr, enforceTenant)
 }
@@ -394,52 +395,120 @@ func applyCreateCronJobMaxExecTime(
 	return changed, nil
 }
 
-func validateUpdatedWorkloadMaxExecTime(
+func applyUpdateWorkloadMaxExecTime(
 	obj, oldObj *unstructured.Unstructured,
 	effectiveQueue string,
 	ceilingSecs int64,
-) error {
+	ceilingStr string,
+) (bool, error) {
 	queueChanged := oldObj == nil || workloadEffectiveQueue(oldObj) != effectiveQueue
-	checkLabels := func(newLabels, oldLabels map[string]string) error {
-		newVal, hasNew := newLabels[naming.LabelKueueMaxExecTimeSeconds]
-		var oldVal string
-		var hasOld bool
-		if oldLabels != nil {
-			oldVal, hasOld = oldLabels[naming.LabelKueueMaxExecTimeSeconds]
-		}
-		if hasNew {
-			if queueChanged || !hasOld || newVal != oldVal {
-				return validateMaxExecTimeValue(newVal, ceilingSecs)
-			}
-			return nil
-		}
-		if hasOld && ceilingSecs > 0 {
-			return denyErr(
-				reasonMaxExecTime,
-				"%s cannot be removed when namespace queue limit (%ds) is configured",
-				naming.LabelKueueMaxExecTimeSeconds, ceilingSecs,
-			)
-		}
-		return nil
-	}
 	var oldTopLabels map[string]string
 	if oldObj != nil {
 		oldTopLabels = oldObj.GetLabels()
 	}
-	if err := checkLabels(obj.GetLabels(), oldTopLabels); err != nil {
-		return err
-	}
+	topLabels := obj.GetLabels()
+	topVal, hasTop := topLabels[naming.LabelKueueMaxExecTimeSeconds]
+	oldTopVal, hasOldTop := oldTopLabels[naming.LabelKueueMaxExecTimeSeconds]
+
 	if obj.GetKind() == kindCronJob {
-		newJobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
-		var oldJobLabels map[string]string
-		if oldObj != nil {
-			oldJobLabels = stringMapAt(oldObj.Object, "spec", "jobTemplate", "metadata", "labels")
+		return applyUpdateCronJobMaxExecTime(
+			obj, oldObj, topLabels, topVal, hasTop, oldTopVal, hasOldTop,
+			queueChanged, ceilingSecs, ceilingStr,
+		)
+	}
+	if hasTop {
+		if queueChanged || !hasOldTop || topVal != oldTopVal {
+			if err := validateMaxExecTimeValue(topVal, ceilingSecs); err != nil {
+				return false, err
+			}
 		}
-		if err := checkLabels(newJobLabels, oldJobLabels); err != nil {
-			return err
+		return false, nil
+	}
+	if hasOldTop && ceilingSecs > 0 {
+		return false, denyErr(
+			reasonMaxExecTime,
+			"%s cannot be removed when namespace queue limit (%ds) is configured",
+			naming.LabelKueueMaxExecTimeSeconds, ceilingSecs,
+		)
+	}
+	if queueChanged && ceilingSecs > 0 && ceilingStr != "" {
+		if topLabels == nil {
+			topLabels = map[string]string{}
+		}
+		topLabels[naming.LabelKueueMaxExecTimeSeconds] = ceilingStr
+		obj.SetLabels(topLabels)
+		return true, nil
+	}
+	return false, nil
+}
+
+func applyUpdateCronJobMaxExecTime(
+	obj, oldObj *unstructured.Unstructured,
+	topLabels map[string]string,
+	topVal string, hasTop bool,
+	oldTopVal string, hasOldTop bool,
+	queueChanged bool,
+	ceilingSecs int64,
+	ceilingStr string,
+) (bool, error) {
+	jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
+	jobVal, hasJob := jobLabels[naming.LabelKueueMaxExecTimeSeconds]
+	var oldJobLabels map[string]string
+	if oldObj != nil {
+		oldJobLabels = stringMapAt(oldObj.Object, "spec", "jobTemplate", "metadata", "labels")
+	}
+	oldJobVal, hasOldJob := oldJobLabels[naming.LabelKueueMaxExecTimeSeconds]
+
+	if hasTop && (queueChanged || !hasOldTop || topVal != oldTopVal) {
+		if err := validateMaxExecTimeValue(topVal, ceilingSecs); err != nil {
+			return false, err
 		}
 	}
-	return nil
+	if hasJob && (queueChanged || !hasOldJob || jobVal != oldJobVal) {
+		if err := validateMaxExecTimeValue(jobVal, ceilingSecs); err != nil {
+			return false, err
+		}
+	}
+	if (!hasTop && hasOldTop && ceilingSecs > 0) || (!hasJob && hasOldJob && ceilingSecs > 0) {
+		return false, denyErr(
+			reasonMaxExecTime,
+			"%s cannot be removed when namespace queue limit (%ds) is configured",
+			naming.LabelKueueMaxExecTimeSeconds, ceilingSecs,
+		)
+	}
+	if hasTop && hasJob {
+		return false, nil
+	}
+	if !queueChanged && !hasTop && !hasJob {
+		return false, nil
+	}
+	chosen := ceilingStr
+	if hasJob {
+		chosen = jobVal
+	} else if hasTop {
+		chosen = topVal
+	}
+	if chosen == "" {
+		return false, nil
+	}
+	changed := false
+	if !hasTop {
+		if topLabels == nil {
+			topLabels = map[string]string{}
+		}
+		topLabels[naming.LabelKueueMaxExecTimeSeconds] = chosen
+		obj.SetLabels(topLabels)
+		changed = true
+	}
+	if !hasJob {
+		if jobLabels == nil {
+			jobLabels = map[string]string{}
+		}
+		jobLabels[naming.LabelKueueMaxExecTimeSeconds] = chosen
+		setStringMapAt(obj.Object, jobLabels, "spec", "jobTemplate", "metadata", "labels")
+		changed = true
+	}
+	return changed, nil
 }
 
 func (m *WorkloadMutator) maybeInjectTopLevelQueue(
@@ -752,7 +821,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 
 	if obj.GetKind() == kindTrainJob {
 		if !trusted {
-			if oErr := validateTrainJobOverrides(ctx, m.Client, namespace, obj.Object, effectiveQueue, valOpts); oErr != nil {
+			if oErr := validateTrainJobOverrides(ctx, m.Client, namespace, obj.Object, nsInfo, effectiveQueue, isKueueCaller, valOpts); oErr != nil {
 				return false, false, oErr
 			}
 		}
@@ -761,20 +830,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	}
 
 	if obj.GetKind() == kindDevBox {
-		if !trusted {
-			if dErr := validateDevBoxWorkload(obj, topLabels, topAnns, defaultIT, optionalIT, valOpts, cfg); dErr != nil {
-				return false, false, dErr
-			}
-		}
-		if defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
-			if topLabels == nil {
-				topLabels = map[string]string{}
-			}
-			topLabels[naming.LabelInstanceType] = defaultIT
-			obj.SetLabels(topLabels)
-			return true, topRDMA, nil
-		}
-		return false, topRDMA, nil
+		return m.applyDevBoxInstanceType(ctx, obj, topLabels, topAnns, defaultIT, optionalIT, trusted, topRDMA, valOpts, cfg)
 	}
 
 	templates := collectPodTemplatesWithPaths(obj.Object)
@@ -808,6 +864,45 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 		}
 	}
 	return changed, anyRDMA, nil
+}
+
+func (m *WorkloadMutator) applyDevBoxInstanceType(
+	ctx context.Context,
+	obj *unstructured.Unstructured,
+	topLabels, topAnns map[string]string,
+	defaultIT string,
+	optionalIT, trusted, topRDMA bool,
+	valOpts tenantPodValidateOpts,
+	cfg *platform.Config,
+) (bool, bool, error) {
+	itName := instanceTypeFromMeta(topLabels, topAnns)
+	if itName == "" {
+		itName = defaultIT
+	}
+	if itName != "" {
+		it := &v1.InstanceType{}
+		if getErr := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); getErr == nil {
+			if migErr := validateInstanceTypeMIGPolicy(it, cfg); migErr != nil {
+				return false, false, migErr
+			}
+		} else if !apierrors.IsNotFound(getErr) {
+			return false, false, fmt.Errorf("read instance type %q: %w", itName, getErr)
+		}
+	}
+	if !trusted {
+		if dErr := validateDevBoxWorkload(obj, topLabels, topAnns, defaultIT, optionalIT, valOpts, cfg); dErr != nil {
+			return false, false, dErr
+		}
+	}
+	if defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
+		if topLabels == nil {
+			topLabels = map[string]string{}
+		}
+		topLabels[naming.LabelInstanceType] = defaultIT
+		obj.SetLabels(topLabels)
+		return true, topRDMA, nil
+	}
+	return false, topRDMA, nil
 }
 
 // validateDevBoxWorkload enforces tenant toleration and resource guardrails at
@@ -1049,7 +1144,9 @@ func validateTrainJobOverrides(
 	c client.Reader,
 	namespace string,
 	root map[string]any,
+	nsInfo *admissionNamespaceInfo,
 	effectiveQueue string,
+	isKueueCaller bool,
 	valOpts tenantPodValidateOpts,
 ) error {
 	if err := validateTrainJobRuntimePatches(root, effectiveQueue, valOpts.kueueEnabled); err != nil {
@@ -1072,6 +1169,21 @@ func validateTrainJobOverrides(
 		ovScope := fmt.Sprintf("spec.podTemplateOverrides[%d]", idx)
 		if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, ovLabels, ovAnns, valOpts.preservedProtected); err != nil {
 			return err
+		}
+		if valOpts.kueueEnabled && !isKueueCaller {
+			if raw, exists := ovLabels[naming.LabelKueueMaxExecTimeSeconds]; exists {
+				queue := effectiveQueue
+				if q := ovLabels[labelKueueQueueName]; q != "" {
+					queue = q
+				}
+				if queue == "" && nsInfo != nil {
+					queue = nsInfo.defaultQueue
+				}
+				ceilingSecs, _ := nsInfo.maxExecTimeForQueue(queue)
+				if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
+					return err
+				}
+			}
 		}
 		if ovLabels[naming.LabelNetworkRDMA] != "" || ovAnns[naming.LabelNetworkRDMA] != "" {
 			return denyErr(reasonRDMAPolicy, "%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelNetworkRDMA)
@@ -1226,7 +1338,6 @@ func (m *WorkloadMutator) validatePodTemplateMetadata(
 	nsInfo *admissionNamespaceInfo,
 	trustedCaller, isKueueCaller bool,
 	effectiveQueue string,
-	injectQueueDefaults bool,
 	valOpts tenantPodValidateOpts,
 ) (exempt bool, err error) {
 	if tmplLabels[labelWorkloadRole] == workloadRoleHelper {
@@ -1241,9 +1352,16 @@ func (m *WorkloadMutator) validatePodTemplateMetadata(
 	if err := rejectProtectedMetadata("PodTemplate", tmplScope, tmplLabels, tmplAnns, valOpts.preservedProtected); err != nil {
 		return false, err
 	}
-	if m.KueueEnabled && injectQueueDefaults && !isKueueCaller {
+	if m.KueueEnabled && !isKueueCaller {
 		if raw, exists := tmplLabels[naming.LabelKueueMaxExecTimeSeconds]; exists {
-			ceilingSecs, _ := nsInfo.maxExecTimeForQueue(effectiveQueue)
+			queue := effectiveQueue
+			if q := tmplLabels[labelKueueQueueName]; q != "" {
+				queue = q
+			}
+			if queue == "" && nsInfo != nil {
+				queue = nsInfo.defaultQueue
+			}
+			ceilingSecs, _ := nsInfo.maxExecTimeForQueue(queue)
 			if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
 				return false, err
 			}
@@ -1285,7 +1403,7 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	tmplAnns := stringMapAt(tmpl, "metadata", "annotations")
 	exempt, err := m.validatePodTemplateMetadata(
 		tmplScope, tmplLabels, tmplAnns, nsInfo, trustedCaller, isKueueCaller,
-		effectiveQueue, injectQueueDefaults, valOpts,
+		effectiveQueue, valOpts,
 	)
 	if err != nil || exempt {
 		return false, false, err

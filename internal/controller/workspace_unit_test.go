@@ -686,7 +686,6 @@ defaultQuota:
 func TestBuildMultiNetworkPolicy(t *testing.T) {
 	mnp := buildMultiNetworkPolicy(
 		"team-alpha",
-		naming.NamespaceRoCENetworkPolicyName,
 		"spiderpool/hca-0,spiderpool/hca-1",
 		ownerLabels(naming.OwnerKindNamespaceNetwork),
 		[]string{"team-beta", "team-alpha", "team-beta", " "},
@@ -708,14 +707,19 @@ func TestBuildMultiNetworkPolicy(t *testing.T) {
 	}
 	from, _, _ := unstructured.NestedSlice(ingress[0].(map[string]any), "from")
 	to, _, _ := unstructured.NestedSlice(egress[0].(map[string]any), "to")
-	// Single namespaceSelector peer with matchExpressions In: [team-alpha, team-beta].
+	// Ingress peer collapses [team-alpha, team-beta]; egress peer stays intra-namespace only [team-alpha]
+	// because no extraEgressNS were provided (ingress peers must never leak into RoCE egress).
 	if len(from) != 1 || len(to) != 1 {
 		t.Fatalf("expected 1 collapsed namespaceSelector peer per direction, got from=%v to=%v", from, to)
 	}
 	for _, dir := range []struct {
 		name  string
 		peers []any
-	}{{"ingress", from}, {"egress", to}} {
+		want  []string
+	}{
+		{"ingress", from, []string{"team-alpha", "team-beta"}},
+		{"egress", to, []string{"team-alpha"}},
+	} {
 		peer := dir.peers[0].(map[string]any)
 		if _, hasPodSel := peer["podSelector"]; hasPodSel {
 			t.Fatalf("%s peer must use explicit namespaceSelector (not bare podSelector): %v", dir.name, peer)
@@ -725,8 +729,13 @@ func TestBuildMultiNetworkPolicy(t *testing.T) {
 			t.Fatalf("%s matchExpressions = %v, want 1", dir.name, exprs)
 		}
 		vals, _, _ := unstructured.NestedSlice(exprs[0].(map[string]any), "values")
-		if len(vals) != 2 || vals[0] != "team-alpha" || vals[1] != "team-beta" {
-			t.Fatalf("%s allowed namespaces = %v, want [team-alpha team-beta]", dir.name, vals)
+		if len(vals) != len(dir.want) {
+			t.Fatalf("%s allowed namespaces = %v, want %v", dir.name, vals, dir.want)
+		}
+		for i, w := range dir.want {
+			if vals[i] != w {
+				t.Fatalf("%s allowed namespaces[%d] = %v, want %q (full=%v)", dir.name, i, vals[i], w, vals)
+			}
 		}
 	}
 }
@@ -1024,10 +1033,9 @@ network:
 		t.Fatalf("DenyAll CiliumNetworkPolicy must not include EgressAllowNamespaces: %v", egressDeny)
 	}
 
-	// 5. MultiNetworkPolicy distinguishes ingress and extra egress namespaces.
+	// 5. MultiNetworkPolicy keeps ingress and egress peer lists strictly separated (no ingress->egress leak).
 	mnp := buildMultiNetworkPolicy(
 		"team-alpha",
-		naming.NamespaceRoCENetworkPolicyName,
 		"spiderpool/hca",
 		ownerLabels(naming.OwnerKindNamespaceNetwork),
 		[]string{"peer-in"},
@@ -1035,11 +1043,27 @@ network:
 	)
 	mnpIngress, _, _ := unstructured.NestedSlice(mnp.Object, "spec", "ingress")
 	mnpEgress, _, _ := unstructured.NestedSlice(mnp.Object, "spec", "egress")
-	if strings.Contains(fmt.Sprint(mnpIngress), "peer-out") {
-		t.Fatalf("RoCE ingress must not include egress-only peer: %v", mnpIngress)
+	if !strings.Contains(fmt.Sprint(mnpIngress), "peer-in") || strings.Contains(fmt.Sprint(mnpIngress), "peer-out") {
+		t.Fatalf("RoCE ingress must allow peer-in only (not peer-out): %v", mnpIngress)
 	}
-	if !strings.Contains(fmt.Sprint(mnpEgress), "peer-out") || !strings.Contains(fmt.Sprint(mnpEgress), "peer-in") {
-		t.Fatalf("RoCE egress should include both ingress and egress peers: %v", mnpEgress)
+	if !strings.Contains(fmt.Sprint(mnpEgress), "peer-out") || strings.Contains(fmt.Sprint(mnpEgress), "peer-in") {
+		t.Fatalf("RoCE egress must allow peer-out only (not peer-in): %v", mnpEgress)
+	}
+
+	// 6. DenyAll + ingressAllowNamespaces=[monitoring] allows RoCE ingress from monitoring ONLY and blocks RoCE egress to monitoring.
+	mnpDeny := buildMultiNetworkPolicy(
+		"team-alpha",
+		"spiderpool/hca",
+		ownerLabels(naming.OwnerKindNamespaceNetwork),
+		[]string{"monitoring"},
+	)
+	mnpDenyIn, _, _ := unstructured.NestedSlice(mnpDeny.Object, "spec", "ingress")
+	mnpDenyOut, _, _ := unstructured.NestedSlice(mnpDeny.Object, "spec", "egress")
+	if !strings.Contains(fmt.Sprint(mnpDenyIn), "monitoring") {
+		t.Fatalf("DenyAll RoCE ingress should include monitoring: %v", mnpDenyIn)
+	}
+	if strings.Contains(fmt.Sprint(mnpDenyOut), "monitoring") {
+		t.Fatalf("DenyAll RoCE egress must block monitoring (intra-namespace only): %v", mnpDenyOut)
 	}
 }
 
@@ -1666,9 +1690,13 @@ sharedResources:
 		Data:       map[string]string{"k": "tenant-owned"},
 	}
 	srcSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "global-regcred", Namespace: "shared-creds"},
-		Type:       corev1.SecretTypeDockerConfigJson,
-		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "global-regcred",
+			Namespace: "shared-creds",
+			Labels:    map[string]string{naming.LabelShareable: valueTrue},
+		},
+		Type: corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
 	}
 	existingSA := &corev1.ServiceAccount{
 		ObjectMeta:       metav1.ObjectMeta{Name: "default", Namespace: "shared-ws"},
@@ -1772,5 +1800,391 @@ sharedResources:
 	_ = c.Get(t.Context(), types.NamespacedName{Namespace: "shared-ws", Name: "default"}, gotSA)
 	if len(gotSA.ImagePullSecrets) != 2 || gotSA.ImagePullSecrets[0].Name != "tenant-pull" || gotSA.ImagePullSecrets[1].Name != naming.RegistryPullSecretName {
 		t.Fatalf("expected pruned shared pull secret detached while preserving tenant/Harbor entries, got %+v", gotSA.ImagePullSecrets)
+	}
+	gotNS := &corev1.Namespace{}
+	_ = c.Get(t.Context(), types.NamespacedName{Name: "shared-ws"}, gotNS)
+	if gotNS.Annotations[naming.AnnotationHasSharedResources] != "" {
+		t.Fatalf("expected %s annotation cleared after pruning, got %+v", naming.AnnotationHasSharedResources, gotNS.Annotations)
+	}
+}
+
+func TestWorkspaceSharedSecretSafetyValidation(t *testing.T) {
+	s := controllerUnitScheme(t)
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data: map[string]string{
+			platform.ConfigKey: `
+sharedResources:
+  secrets:
+    - name: sa-token-secret
+    - name: helm-rel-secret
+    - name: platform-locked-secret
+    - name: ws-managed-secret
+    - name: workspace-webhook-server-cert
+    - name: workspace-metrics-server-cert
+    - name: workspace-harbor
+    - name: unlabelled-tls
+    - name: cross-ns-unlabelled
+      namespace: external-ns
+    - name: cross-ns-shareable
+      namespace: external-ns
+    - name: platform-ns-opaque
+    - name: shareable-tls
+`,
+		},
+	}
+	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "safe-ws", UID: "uid-safe", Generation: 1}}
+	objs := []client.Object{
+		cfgCM,
+		ws,
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "sa-token-secret", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
+			Type:       corev1.SecretTypeServiceAccountToken,
+			Data:       map[string][]byte{"token": []byte("secret")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "helm-rel-secret", Namespace: "workspace-system"},
+			Type:       corev1.SecretType("helm.sh/release.v1"),
+			Data:       map[string][]byte{"release": []byte("data")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-locked-secret", Namespace: "workspace-system", Labels: map[string]string{naming.LabelPlatformSecret: valueTrue}},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"k": []byte("v")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "ws-managed-secret", Namespace: "workspace-system", Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy}},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"k": []byte("v")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "workspace-webhook-server-cert", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
+			Type:       corev1.SecretTypeTLS,
+			Data:       map[string][]byte{"tls.key": []byte("key")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "workspace-metrics-server-cert", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
+			Type:       corev1.SecretTypeTLS,
+			Data:       map[string][]byte{"tls.key": []byte("key")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "workspace-harbor", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"password": []byte("admin")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "unlabelled-tls", Namespace: "workspace-system"},
+			Type:       corev1.SecretTypeTLS,
+			Data:       map[string][]byte{"tls.crt": []byte("crt")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "cross-ns-unlabelled", Namespace: "external-ns"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"k": []byte("v")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "cross-ns-shareable", Namespace: "external-ns", Labels: map[string]string{naming.LabelShareable: valueTrue}},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"k": []byte("shared-ok")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-ns-opaque", Namespace: "workspace-system"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"k": []byte("plat-ok")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "shareable-tls", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
+			Type:       corev1.SecretTypeTLS,
+			Data:       map[string][]byte{"tls.crt": []byte("ok-crt")},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(
+		ws, &v1.NamespaceQuota{}, &v1.NamespaceNetwork{}, &v1.NamespaceQueue{},
+	).WithObjects(objs...).Build()
+	rec := events.NewFakeRecorder(32)
+	r := &WorkspaceReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    s,
+		Config:    &platform.Loader{Reader: c, Namespace: "workspace-system"},
+		Recorder:  rec,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "safe-ws"}}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	for _, blockedName := range []string{
+		"sa-token-secret", "helm-rel-secret", "platform-locked-secret", "ws-managed-secret",
+		"workspace-webhook-server-cert", "workspace-metrics-server-cert", "workspace-harbor",
+		"unlabelled-tls", "cross-ns-unlabelled",
+	} {
+		if err := c.Get(t.Context(), types.NamespacedName{Namespace: "safe-ws", Name: blockedName}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected blocked secret %q NOT to be mirrored, got err=%v", blockedName, err)
+		}
+	}
+	for _, allowedName := range []string{"cross-ns-shareable", "platform-ns-opaque", "shareable-tls"} {
+		if err := c.Get(t.Context(), types.NamespacedName{Namespace: "safe-ws", Name: allowedName}, &corev1.Secret{}); err != nil {
+			t.Fatalf("expected safe secret %q to be mirrored, got err=%v", allowedName, err)
+		}
+	}
+	evs := strings.Join(drainEvents(rec), "\n")
+	if count := strings.Count(evs, reasonSharedResourceBlocked); count != 9 {
+		t.Fatalf("expected 9 SharedResourceBlocked events, got %d:\n%s", count, evs)
+	}
+
+	// Removing shareable=true from cross-ns-shareable immediately prunes the previously mirrored copy.
+	srcCross := &corev1.Secret{}
+	if err := c.Get(t.Context(), types.NamespacedName{Namespace: "external-ns", Name: "cross-ns-shareable"}, srcCross); err != nil {
+		t.Fatal(err)
+	}
+	delete(srcCross.Labels, naming.LabelShareable)
+	if err := c.Update(t.Context(), srcCross); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile after revoking shareable: %v", err)
+	}
+	if err := c.Get(t.Context(), types.NamespacedName{Namespace: "safe-ws", Name: "cross-ns-shareable"}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected previously mirrored secret pruned after shareable label removed, got err=%v", err)
+	}
+}
+
+func TestWorkspaceSharedResourcesSkipsUncachedListWhenEmpty(t *testing.T) {
+	s := controllerUnitScheme(t)
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data:       map[string]string{platform.ConfigKey: "sharedResources: {}\n"},
+	}
+	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "fast-ws", UID: "uid-fast", Generation: 1}}
+
+	var cmLists, secLists int
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(
+		ws, &v1.NamespaceQuota{}, &v1.NamespaceNetwork{}, &v1.NamespaceQueue{},
+	).WithObjects(cfgCM, ws).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			switch list.(type) {
+			case *corev1.ConfigMapList:
+				cmLists++
+			case *corev1.SecretList:
+				secLists++
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+
+	r := &WorkspaceReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    s,
+		Config:    &platform.Loader{Reader: c, Namespace: "workspace-system"},
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "fast-ws"}}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if cmLists != 0 || secLists != 0 {
+		t.Fatalf("expected 0 uncached ConfigMap/Secret List calls when SharedResources is empty, got cmLists=%d secLists=%d", cmLists, secLists)
+	}
+}
+
+func TestCleanupAdoptedNamespaceStripsAllManagedLabels(t *testing.T) {
+	s := controllerUnitScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "adopted-clean",
+			Labels: map[string]string{
+				naming.LabelManagedBy:                  naming.ManagedBy,
+				naming.LabelWorkspace:                  "adopted-clean",
+				naming.LabelInstanceTypePolicy:         string(v1.InstanceTypePolicyOptional),
+				naming.LabelNetworkIsolated:            valueTrue,
+				naming.LabelWebhookMutate:              valueTrue,
+				naming.LabelSecurityPolicy:             naming.SecurityPolicyEnforce,
+				naming.LabelKueueManaged:               valueTrue,
+				naming.LabelDefaultQueue:               naming.OndemandQueueName,
+				naming.LabelDefaultInstanceType:        "cpu-4c8g",
+				naming.LabelDefaultMaxExecTimeOnDemand: "86400",
+				naming.LabelDefaultMaxExecTimeSpot:     "14400",
+				naming.LabelObservabilityEnabled:       valueTrue,
+				"user.example.com/keep":                "yes",
+			},
+			Annotations: map[string]string{
+				naming.AnnotationTrashRetention:     "168h",
+				naming.AnnotationAdopted:            valueTrue,
+				naming.AnnotationHasSharedResources: valueTrue,
+				"user.example.com/note":             "preserve",
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
+	r := &WorkspaceReconciler{Client: c, APIReader: c, Scheme: s}
+
+	if err := r.cleanupAdoptedNamespace(t.Context(), ns.DeepCopy()); err != nil {
+		t.Fatalf("cleanupAdoptedNamespace: %v", err)
+	}
+	got := &corev1.Namespace{}
+	if err := c.Get(t.Context(), types.NamespacedName{Name: "adopted-clean"}, got); err != nil {
+		t.Fatal(err)
+	}
+	for _, stripped := range []string{
+		naming.LabelManagedBy,
+		naming.LabelWorkspace,
+		naming.LabelInstanceTypePolicy,
+		naming.LabelNetworkIsolated,
+		naming.LabelWebhookMutate,
+		naming.LabelSecurityPolicy,
+		naming.LabelKueueManaged,
+		naming.LabelDefaultQueue,
+		naming.LabelDefaultInstanceType,
+		naming.LabelDefaultMaxExecTimeOnDemand,
+		naming.LabelDefaultMaxExecTimeSpot,
+		naming.LabelObservabilityEnabled,
+	} {
+		if _, exists := got.Labels[stripped]; exists {
+			t.Fatalf("expected managed label %q stripped from adopted namespace, got labels=%v", stripped, got.Labels)
+		}
+	}
+	if got.Labels["user.example.com/keep"] != "yes" {
+		t.Fatalf("expected user label preserved, got labels=%v", got.Labels)
+	}
+	for _, strippedAnn := range []string{
+		naming.AnnotationTrashRetention,
+		naming.AnnotationAdopted,
+		naming.AnnotationHasSharedResources,
+	} {
+		if _, exists := got.Annotations[strippedAnn]; exists {
+			t.Fatalf("expected managed annotation %q stripped from adopted namespace, got annotations=%v", strippedAnn, got.Annotations)
+		}
+	}
+	if got.Annotations["user.example.com/note"] != "preserve" {
+		t.Fatalf("expected user annotation preserved, got annotations=%v", got.Annotations)
+	}
+}
+
+func TestNamespaceAccessBlocksSystemPrincipalsAndKeysByKindAndName(t *testing.T) {
+	// 1. Defensive controller check blocks system:* User and Group principals.
+	for _, sub := range []v1.NamespaceAccessSubject{
+		{Kind: v1.AccessSubjectKindUser, Name: "system:admin", Role: naming.AccessRoleAdmin},
+		{Kind: v1.AccessSubjectKindGroup, Name: "system:masters", Role: naming.AccessRoleAdmin},
+		{Kind: v1.AccessSubjectKindGroup, Name: "system:authenticated", Role: naming.AccessRoleView},
+	} {
+		if _, err := resolveAccessSubjects("team-a", naming.AccountsNamespace, []v1.NamespaceAccessSubject{sub}); err == nil {
+			t.Fatalf("expected system:* subject %+v to be rejected", sub)
+		}
+	}
+
+	// 2. prevObserved & prevState are keyed by (Kind, Name), so changing kind in place does NOT leak prior state.
+	s := controllerUnitScheme(t)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	past := metav1.NewTime(now.Add(-time.Hour))
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "team-kind-key",
+			Labels: map[string]string{naming.LabelAccessEnabled: valueTrue},
+		},
+	}
+	na := &v1.NamespaceAccess{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-kind-key", Generation: 2},
+		Spec: v1.NamespaceAccessSpec{
+			Subjects: []v1.NamespaceAccessSubject{{
+				Kind:      v1.AccessSubjectKindUser,
+				Name:      "alice",
+				Role:      naming.AccessRoleRunner,
+				ExpiresAt: &past,
+			}},
+		},
+		// Status had ServiceAccount/alice already Expired (empty Kind normalizes to ServiceAccount).
+		Status: v1.NamespaceAccessStatus{
+			Accounts: []v1.NamespaceAccessAccountStatus{{
+				Name:                "alice",
+				Kind:                "",
+				State:               accessStateExpired,
+				ObservedRevokeNonce: 5,
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(na).WithObjects(ns, na).Build()
+	rec := events.NewFakeRecorder(8)
+	r := &NamespaceAccessReconciler{
+		Client:    c,
+		APIReader: c,
+		Recorder:  rec,
+		Now:       func() time.Time { return now },
+	}
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-kind-key"}}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	// Because prevState was for (ServiceAccount, alice) and the new subject is (User, alice),
+	// SubjectExpired event MUST still fire for User/alice!
+	evs := strings.Join(drainEvents(rec), "\n")
+	if !strings.Contains(evs, reasonSubjectExpired) || !strings.Contains(evs, `User "alice"`) {
+		t.Fatalf("expected SubjectExpired event for User/alice (not suppressed by ServiceAccount/alice prevState), got:\n%s", evs)
+	}
+}
+
+func TestNamespaceNetworkDenyAllRoCEIngressDoesNotLeakToEgress(t *testing.T) {
+	s := controllerUnitScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "roce-deny-ns",
+			Labels: map[string]string{naming.LabelSecurityPolicy: naming.SecurityPolicyEnforce},
+		},
+	}
+	nn := &v1.NamespaceNetwork{
+		ObjectMeta: metav1.ObjectMeta{Name: "roce-deny-ns", Generation: 1},
+		Spec: v1.NamespaceNetworkSpec{
+			WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
+				EgressMode:             v1.EgressModeDenyAll,
+				IngressAllowNamespaces: []string{"monitoring"},
+				EgressAllowNamespaces:  []string{"blocked-egress"},
+			},
+		},
+	}
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data:       map[string]string{platform.ConfigKey: "network:\n  rocePolicyFor: [spiderpool/hca]\n"},
+	}
+	rm := meta.NewDefaultRESTMapper([]schema.GroupVersion{kf.MultiNetworkPolicyGVK.GroupVersion()})
+	rm.Add(kf.MultiNetworkPolicyGVK, meta.RESTScopeNamespace)
+
+	var appliedMNP *unstructured.Unstructured
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(nn).WithObjects(ns, nn, cfgCM).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Apply: func(ctx context.Context, cl client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+				raw, err := json.Marshal(obj)
+				if err != nil {
+					return err
+				}
+				u := &unstructured.Unstructured{}
+				if err := json.Unmarshal(raw, &u.Object); err == nil && u.GetKind() == "MultiNetworkPolicy" {
+					appliedMNP = u
+				}
+				return nil
+			},
+		}).Build()
+
+	r := &NamespaceNetworkReconciler{
+		Client:     c,
+		APIReader:  c,
+		RESTMapper: rm,
+		Config:     &platform.Loader{Reader: c, Namespace: "workspace-system"},
+	}
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "roce-deny-ns"}}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if appliedMNP == nil {
+		t.Fatal("expected MultiNetworkPolicy to be applied")
+	}
+	inRules, _, _ := unstructured.NestedSlice(appliedMNP.Object, "spec", "ingress")
+	outRules, _, _ := unstructured.NestedSlice(appliedMNP.Object, "spec", "egress")
+	if !strings.Contains(fmt.Sprint(inRules), "monitoring") || strings.Contains(fmt.Sprint(inRules), "blocked-egress") {
+		t.Fatalf("RoCE ingress should include monitoring only (plus self), got %v", inRules)
+	}
+	if strings.Contains(fmt.Sprint(outRules), "monitoring") || strings.Contains(fmt.Sprint(outRules), "blocked-egress") {
+		t.Fatalf("DenyAll RoCE egress must be strictly intra-namespace only, got %v", outRules)
+	}
+	if !strings.Contains(fmt.Sprint(outRules), "roce-deny-ns") {
+		t.Fatalf("DenyAll RoCE egress must still allow intra-namespace traffic, got %v", outRules)
 	}
 }

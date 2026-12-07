@@ -121,7 +121,6 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=workspace-admin,verbs=bind
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods;persistentvolumeclaims,verbs=get;list;watch
@@ -405,7 +404,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	expired, ttlRequeue := r.evaluateWorkspaceTTL(ws, orig)
 	effectiveSuspend := ws.Spec.Suspend || expired
 
-	adopted, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, ns)
+	adopted, hadShared, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, ns)
 	if err != nil {
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "CreateFailed", err.Error())
 		return false, effectiveSuspend, 0, err
@@ -424,7 +423,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "RoleBindingFailed", err.Error())
 		return false, effectiveSuspend, 0, err
 	}
-	sharedRequeue, err := r.reconcileSharedResources(ctx, ws, cfg, ns)
+	sharedRequeue, err := r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared)
 	if err != nil {
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "SharedResourcesFailed", err.Error())
 		return false, effectiveSuspend, 0, err
@@ -776,15 +775,16 @@ func effectiveInstanceTypePolicy(ws *v1.Workspace, cfg *platform.Config) v1.Inst
 
 func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
-) (bool, error) {
+) (bool, bool, error) {
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
-		return false, &namespaceConflictError{ns: ns}
+		return false, false, &namespaceConflictError{ns: ns}
 	}
 	cur := &corev1.Namespace{}
 	err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, cur)
-	var adopted bool
+	var adopted, hadShared bool
 	switch {
 	case err == nil:
+		hadShared = cur.Annotations[naming.AnnotationHasSharedResources] == valueTrue
 		owner := cur.Labels[naming.LabelWorkspace]
 		switch {
 		case owner == ws.Name:
@@ -792,14 +792,28 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 		case owner == "" && ws.Spec.AdoptExistingNamespace:
 			adopted = true
 		default:
-			return false, &namespaceConflictError{ns: ns}
+			return false, false, &namespaceConflictError{ns: ns}
 		}
 	case apierrors.IsNotFound(err):
 		adopted = false
 	default:
-		return false, err
+		return false, false, err
 	}
 
+	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared)
+	return adopted, hadShared, apply(ctx, r.Client, &corev1.Namespace{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        ns,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+	})
+}
+
+func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
+	ws *v1.Workspace, cfg *platform.Config, adopted, hadShared bool,
+) (map[string]string, map[string]string) {
 	labels := map[string]string{}
 	annotations := map[string]string{}
 	if ws.Spec.NamespaceMetadata != nil {
@@ -852,14 +866,11 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 	if adopted {
 		annotations[naming.AnnotationAdopted] = valueTrue
 	}
-	return adopted, apply(ctx, r.Client, &corev1.Namespace{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        ns,
-			Labels:      labels,
-			Annotations: annotations,
-		},
-	})
+	hasSharedConfigured := len(cfg.SharedResources.ConfigMaps) > 0 || len(cfg.SharedResources.Secrets) > 0
+	if hasSharedConfigured || hadShared {
+		annotations[naming.AnnotationHasSharedResources] = valueTrue
+	}
+	return labels, annotations
 }
 
 func sharedResourceLabels(ws *v1.Workspace) map[string]string {
@@ -922,21 +933,45 @@ func effectiveSecretType(t corev1.SecretType) corev1.SecretType {
 }
 
 func (r *WorkspaceReconciler) reconcileSharedResources(
-	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string, hadShared bool,
 ) (time.Duration, error) {
-	desiredCMs, err := r.syncSharedConfigMaps(ctx, ws, cfg.SharedResources.ConfigMaps, ns)
-	if err != nil {
-		return 0, err
+	hasConfiguredCM := len(cfg.SharedResources.ConfigMaps) > 0
+	hasConfiguredSec := len(cfg.SharedResources.Secrets) > 0
+	if !hasConfiguredCM && !hasConfiguredSec && !hadShared {
+		return 0, nil
 	}
-	if err := r.pruneSharedConfigMaps(ctx, ws.Name, ns, desiredCMs); err != nil {
-		return 0, err
+	if hasConfiguredCM || hadShared {
+		desiredCMs, err := r.syncSharedConfigMaps(ctx, ws, cfg.SharedResources.ConfigMaps, ns)
+		if err != nil {
+			return 0, err
+		}
+		if err := r.pruneSharedConfigMaps(ctx, ws.Name, ns, desiredCMs); err != nil {
+			return 0, err
+		}
 	}
-	desiredSecrets, requeue, err := r.syncSharedSecrets(ctx, ws, cfg.SharedResources.Secrets, ns)
-	if err != nil {
-		return 0, err
+	var requeue time.Duration
+	if hasConfiguredSec || hadShared {
+		var desiredSecrets map[string]struct{}
+		var err error
+		desiredSecrets, requeue, err = r.syncSharedSecrets(ctx, ws, cfg.SharedResources.Secrets, ns)
+		if err != nil {
+			return 0, err
+		}
+		if err := r.pruneSharedSecrets(ctx, ws.Name, ns, desiredSecrets); err != nil {
+			return 0, err
+		}
 	}
-	if err := r.pruneSharedSecrets(ctx, ws.Name, ns, desiredSecrets); err != nil {
-		return 0, err
+	if !hasConfiguredCM && !hasConfiguredSec && hadShared {
+		curNS := &corev1.Namespace{}
+		if err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, curNS); err == nil {
+			if patchErr := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, nil, map[string]string{
+				naming.AnnotationHasSharedResources: "",
+			}); patchErr != nil {
+				return requeue, fmt.Errorf("clear shared resources annotation on Namespace %s: %w", ns, patchErr)
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return requeue, err
+		}
 	}
 	return requeue, nil
 }
@@ -1030,6 +1065,14 @@ func (r *WorkspaceReconciler) syncSharedSecrets(
 				continue
 			}
 			return desired, requeue, fmt.Errorf("get shared Secret %s/%s: %w", srcNS, ref.Name, err)
+		}
+		if blockErr := platform.ValidateSharedSecretSource(src, platformNS); blockErr != nil {
+			delete(desired, targetName)
+			log.Info("Blocked unsafe shared Secret",
+				"workspace", ws.Name, "source", srcNS+"/"+ref.Name, "reason", blockErr.Error())
+			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonSharedResourceBlocked, "SyncSharedResource",
+				"Blocked mirroring Secret %s/%s: %s", srcNS, ref.Name, blockErr.Error())
+			continue
 		}
 
 		labels := sharedResourceLabels(ws)
@@ -1451,12 +1494,16 @@ func (r *WorkspaceReconciler) cleanupAdoptedNamespace(ctx context.Context, cur *
 		naming.LabelKueueManaged,
 		naming.LabelDefaultQueue,
 		naming.LabelDefaultInstanceType,
+		naming.LabelDefaultMaxExecTimeOnDemand,
+		naming.LabelDefaultMaxExecTimeSpot,
+		naming.LabelObservabilityEnabled,
 	} {
 		delete(cur.Labels, k)
 	}
 	for _, k := range []string{
 		naming.AnnotationTrashRetention,
 		naming.AnnotationAdopted,
+		naming.AnnotationHasSharedResources,
 	} {
 		delete(cur.Annotations, k)
 	}

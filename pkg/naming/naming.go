@@ -55,6 +55,8 @@ const (
 	// LabelSharedResource marks a ConfigMap or Secret mirrored into Workspace namespaces
 	// from platform sharedResources.
 	LabelSharedResource = "workspace.scclabs.dev/shared-resource"
+	// LabelShareable opts a source TLS or cross-namespace Secret into platform sharedResources mirroring ("true").
+	LabelShareable = "workspace.scclabs.dev/shareable"
 	// LabelCohortManaged marks intermediate department Kueue Cohorts managed by the operator.
 	LabelCohortManaged = "workspace.scclabs.dev/cohort-managed"
 	// LabelQueueNamespace records the target Namespace of a NamespaceQueue-managed ClusterQueue/LocalQueue.
@@ -184,6 +186,9 @@ const (
 	// AnnotationQueueManagedITPolicy marks a Namespace whose instance-type-policy label
 	// was defaulted by standalone NamespaceQueue.
 	AnnotationQueueManagedITPolicy = "workspace.scclabs.dev/queue-managed-it-policy"
+	// AnnotationHasSharedResources records on a Workspace Namespace that shared platform
+	// ConfigMaps or Secrets have been synced so stale copies are pruned when removed.
+	AnnotationHasSharedResources = "workspace.scclabs.dev/has-shared-resources"
 
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"

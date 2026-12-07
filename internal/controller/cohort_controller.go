@@ -54,9 +54,11 @@ type CohortProjectionReconciler struct {
 	Config   *platform.Loader
 	Recorder events.EventRecorder
 
-	stateMu     sync.Mutex
-	lastPhase   string
-	lastMessage string
+	stateMu           sync.Mutex
+	lastPhase         string
+	lastMessage       string
+	cohortConflicts   map[string]bool
+	topologyConflicts map[string]bool
 }
 
 // +kubebuilder:rbac:groups="",resources=nodes;configmaps,verbs=get;list;watch
@@ -90,7 +92,7 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Watches(&corev1.Node{}, mapToRoot, builder.WithPredicates(nodeHardwareChangedPredicate())).
 		Watches(&v1.ResourcePool{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
-		Watches(&v1.NamespaceQueue{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
+		Watches(&v1.NamespaceQueue{}, mapToRoot, builder.WithPredicates(namespaceQueueReservationPredicate())).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
 		Named("cohort-projection").
 		Complete(r)
@@ -143,6 +145,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	topologySupported := kf.TopologyInstalled(r.RESTMapper())
 	desiredTopologies := map[string]bool{}
 	appliedTopologies := map[string]bool{}
+	activeTopoConflicts := map[string]bool{}
 	cohortFlavors := make([]kf.FlavorQuota, 0, len(res.Projections))
 	desiredFlavors := make(map[string]bool, len(res.Projections))
 	for _, proj := range res.Projections {
@@ -154,14 +157,13 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		if len(proj.TopologyLevels) > 0 {
 			if topologySupported && topologyName != "" {
 				if !appliedTopologies[topologyName] {
-					topo := kf.Topology(topologyName, proj.TopologyLevels)
-					if err := apply(ctx, r.Client, topo); err != nil {
-						if meta.IsNoMatchError(err) {
-							topologySupported = false
-							topologyName = ""
-						} else {
-							return ctrl.Result{}, fmt.Errorf("apply Topology %s: %w", topologyName, err)
-						}
+					supported, err := r.ensureManagedTopology(ctx, topologyName, proj.TopologyLevels, activeTopoConflicts)
+					if err != nil {
+						return ctrl.Result{}, err
+					}
+					if !supported {
+						topologySupported = false
+						topologyName = ""
 					} else {
 						appliedTopologies[topologyName] = true
 						desiredTopologies[topologyName] = true
@@ -185,6 +187,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 			NominalGPU:  proj.EffectiveCohortGPUs,
 		})
 	}
+	r.setActiveConflicts(&r.topologyConflicts, activeTopoConflicts)
 
 	gpuResources := instancetype.ClusterGPUResourceNames(nodes.Items, gpuCfg.ResourceNames)
 	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, rdmaCfg)
@@ -286,6 +289,71 @@ func (r *CohortProjectionReconciler) recordCohortEvent(
 	r.Recorder.Eventf(target, nil, eventType, reason, action, note, args...)
 }
 
+func isManagedDepartmentCohort(cohort *unstructured.Unstructured) bool {
+	if cohort == nil || cohort.GetName() == naming.RootCohort {
+		return false
+	}
+	lbls := cohort.GetLabels()
+	return lbls[naming.LabelManagedBy] == naming.ManagedBy &&
+		lbls[naming.LabelCohortManaged] == valueTrue
+}
+
+func isManagedTopology(topo *unstructured.Unstructured) bool {
+	return topo != nil && topo.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+}
+
+func (r *CohortProjectionReconciler) markConflictOnce(conflicts *map[string]bool, active map[string]bool, name string) bool {
+	if active[name] {
+		return false
+	}
+	active[name] = true
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	return *conflicts == nil || !(*conflicts)[name]
+}
+
+func (r *CohortProjectionReconciler) setActiveConflicts(dst *map[string]bool, active map[string]bool) {
+	r.stateMu.Lock()
+	*dst = active
+	r.stateMu.Unlock()
+}
+
+func (r *CohortProjectionReconciler) ensureManagedTopology(
+	ctx context.Context,
+	topologyName string,
+	levels []string,
+	activeConflicts map[string]bool,
+) (bool, error) {
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(kf.TopologyGVK)
+	err := r.Get(ctx, client.ObjectKey{Name: topologyName}, existing)
+	switch {
+	case meta.IsNoMatchError(err):
+		return false, nil
+	case err == nil:
+		if !isManagedTopology(existing) {
+			if r.markConflictOnce(&r.topologyConflicts, activeConflicts, topologyName) {
+				logf.FromContext(ctx).Info("Skipping unmanaged Topology conflict", "topology", topologyName)
+				recordEventf(r.Recorder, existing, corev1.EventTypeWarning, reasonTopologyConflict, "Reconcile",
+					"Topology %s already exists without %s=%s; skipping overwrite",
+					topologyName, naming.LabelManagedBy, naming.ManagedBy)
+			}
+			return true, nil
+		}
+	case !apierrors.IsNotFound(err):
+		return true, fmt.Errorf("get Topology %s: %w", topologyName, err)
+	}
+
+	topo := kf.Topology(topologyName, levels)
+	if err := apply(ctx, r.Client, topo); err != nil {
+		if meta.IsNoMatchError(err) {
+			return false, nil
+		}
+		return true, fmt.Errorf("apply Topology %s: %w", topologyName, err)
+	}
+	return true, nil
+}
+
 func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 	ctx context.Context,
 	queues []v1.NamespaceQueue,
@@ -312,12 +380,37 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 		w := int32(1)
 		deptWeight = &w
 	}
+	activeConflicts := map[string]bool{}
 	for _, dept := range deptNames {
+		if dept == naming.RootCohort {
+			continue
+		}
+		existing := &unstructured.Unstructured{}
+		existing.SetGroupVersionKind(kf.CohortGVK)
+		err := r.Get(ctx, client.ObjectKey{Name: dept}, existing)
+		switch {
+		case meta.IsNoMatchError(err):
+			return nil
+		case err == nil:
+			if !isManagedDepartmentCohort(existing) {
+				if r.markConflictOnce(&r.cohortConflicts, activeConflicts, dept) {
+					logf.FromContext(ctx).Info("Skipping unmanaged department Cohort conflict", "cohort", dept)
+					recordEventf(r.Recorder, existing, corev1.EventTypeWarning, reasonCohortConflict, "Reconcile",
+						"Cohort %s already exists without %s=%s and %s=%s; skipping overwrite",
+						dept, naming.LabelManagedBy, naming.ManagedBy, naming.LabelCohortManaged, valueTrue)
+				}
+				continue
+			}
+		case !apierrors.IsNotFound(err):
+			return fmt.Errorf("get department Cohort %s: %w", dept, err)
+		}
+
 		obj := kf.DepartmentCohort(dept, naming.RootCohort, deptWeight)
 		if err := apply(ctx, r.Client, obj); err != nil {
 			return fmt.Errorf("apply department Cohort %s: %w", dept, err)
 		}
 	}
+	r.setActiveConflicts(&r.cohortConflicts, activeConflicts)
 	return r.pruneStaleDepartmentCohorts(ctx, desired)
 }
 
@@ -336,7 +429,7 @@ func (r *CohortProjectionReconciler) pruneStaleDepartmentCohorts(ctx context.Con
 	for i := range list.Items {
 		cohort := &list.Items[i]
 		name := cohort.GetName()
-		if name == naming.RootCohort || desired[name] || !cohort.GetDeletionTimestamp().IsZero() {
+		if !isManagedDepartmentCohort(cohort) || desired[name] || !cohort.GetDeletionTimestamp().IsZero() {
 			continue
 		}
 		if err := r.Delete(ctx, cohort); err != nil && !apierrors.IsNotFound(err) {
@@ -358,7 +451,7 @@ func (r *CohortProjectionReconciler) pruneStaleTopologies(ctx context.Context, d
 	for i := range list.Items {
 		topo := &list.Items[i]
 		name := topo.GetName()
-		if desired[name] || !topo.GetDeletionTimestamp().IsZero() {
+		if !isManagedTopology(topo) || desired[name] || !topo.GetDeletionTimestamp().IsZero() {
 			continue
 		}
 		if err := r.Delete(ctx, topo); err != nil && !apierrors.IsNotFound(err) {

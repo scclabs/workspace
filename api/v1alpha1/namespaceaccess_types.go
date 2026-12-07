@@ -36,6 +36,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="(!has(self.revokeNonce) ? 0 : self.revokeNonce) >= (!has(oldSelf.revokeNonce) ? 0 : oldSelf.revokeNonce)",message="revokeNonce must be monotonically non-decreasing"
 // +kubebuilder:validation:XValidation:rule="(!has(self.kind) || size(self.kind) == 0 || self.kind == 'ServiceAccount') ? (size(self.name) <= 63 && self.name.matches('^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$')) : (size(self.name) > 0 && !self.name.contains(' '))",message="ServiceAccount subject name must be <= 63 chars matching ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$; User/Group name must be non-empty without whitespace"
 // +kubebuilder:validation:XValidation:rule="(!has(self.kind) || size(self.kind) == 0 || self.kind == 'ServiceAccount') || (!has(self.revokeNonce) || self.revokeNonce == 0)",message="revokeNonce is only supported for ServiceAccount subjects"
+// +kubebuilder:validation:XValidation:rule="(!has(self.kind) || size(self.kind) == 0 || self.kind == 'ServiceAccount') || !self.name.startsWith('system:')",message="User and Group subject names must not start with reserved 'system:' prefix"
 type NamespaceAccessSubject struct {
 	// kind selects the RBAC subject kind: ServiceAccount (default), User, or Group.
 	// +kubebuilder:validation:Enum=ServiceAccount;User;Group

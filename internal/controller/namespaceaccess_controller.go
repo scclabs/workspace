@@ -286,6 +286,9 @@ func resolveAccessSubjects(ns, accountsNS string, subjects []v1.NamespaceAccessS
 		if strings.TrimSpace(sub.Name) == "" {
 			return nil, fmt.Errorf("invalid subject name %q", sub.Name)
 		}
+		if kind != v1.AccessSubjectKindServiceAccount && strings.HasPrefix(sub.Name, "system:") {
+			return nil, fmt.Errorf("reserved %s subject %q starting with %q is forbidden", kind, sub.Name, "system:")
+		}
 
 		item := resolvedAccessSubject{
 			sub:         sub,
@@ -334,17 +337,31 @@ func resolveAccessSubjects(ns, accountsNS string, subjects []v1.NamespaceAccessS
 	return resolved, nil
 }
 
+type accessSubjectKey struct {
+	kind string
+	name string
+}
+
+func makeAccessSubjectKey(kind, name string) accessSubjectKey {
+	effKind, ok := effectiveAccessSubjectKind(kind)
+	if !ok {
+		effKind = kind
+	}
+	return accessSubjectKey{kind: effKind, name: name}
+}
+
 func (r *NamespaceAccessReconciler) reconcileSubjects(
 	ctx context.Context, na, orig *v1.NamespaceAccess, ns string,
 ) ([]v1.NamespaceAccessAccountStatus, time.Duration, error) {
 	accountsNS := r.accountsNamespace()
 	now := r.now()
 
-	prevObserved := make(map[string]int64, len(orig.Status.Accounts))
-	prevState := make(map[string]string, len(orig.Status.Accounts))
+	prevObserved := make(map[accessSubjectKey]int64, len(orig.Status.Accounts))
+	prevState := make(map[accessSubjectKey]string, len(orig.Status.Accounts))
 	for _, acc := range orig.Status.Accounts {
-		prevObserved[acc.Name] = acc.ObservedRevokeNonce
-		prevState[acc.Name] = acc.State
+		key := makeAccessSubjectKey(acc.Kind, acc.Name)
+		prevObserved[key] = acc.ObservedRevokeNonce
+		prevState[key] = acc.State
 	}
 
 	resolved, err := resolveAccessSubjects(ns, accountsNS, na.Spec.Subjects)
@@ -361,6 +378,7 @@ func (r *NamespaceAccessReconciler) reconcileSubjects(
 
 	for _, item := range resolved {
 		sub := item.sub
+		key := makeAccessSubjectKey(item.kind, sub.Name)
 		labels := namespaceAccessLabels(ns, item.role)
 
 		expired := sub.ExpiresAt != nil && !now.Before(sub.ExpiresAt.Time)
@@ -379,9 +397,9 @@ func (r *NamespaceAccessReconciler) reconcileSubjects(
 				if err := r.deleteOwnedServiceAccount(ctx, accountsNS, ns, item.saName); err != nil {
 					return nil, 0, fmt.Errorf("delete expired ServiceAccount %s/%s: %w", accountsNS, item.saName, err)
 				}
-				obsNonce = max(prevObserved[sub.Name], sub.RevokeNonce)
+				obsNonce = max(prevObserved[key], sub.RevokeNonce)
 			}
-			if prevState[sub.Name] != accessStateExpired {
+			if prevState[key] != accessStateExpired {
 				recordEventf(r.Recorder, na, corev1.EventTypeWarning, reasonSubjectExpired, "Expire",
 					"Access for %s %q expired at %s", item.kind, sub.Name, sub.ExpiresAt.UTC().Format(time.RFC3339))
 			}
@@ -389,7 +407,7 @@ func (r *NamespaceAccessReconciler) reconcileSubjects(
 			if item.kind == v1.AccessSubjectKindServiceAccount {
 				desiredSAs[item.saName] = struct{}{}
 				var rotated bool
-				obsNonce, rotated, err = r.ensureSubjectSA(ctx, accountsNS, ns, item.saName, sub, labels, prevObserved[sub.Name])
+				obsNonce, rotated, err = r.ensureSubjectSA(ctx, accountsNS, ns, item.saName, sub, labels, prevObserved[key])
 				if err != nil {
 					return nil, 0, err
 				}

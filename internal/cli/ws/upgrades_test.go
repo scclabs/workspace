@@ -484,7 +484,23 @@ func TestStatusSummaryAndDetail(t *testing.T) {
 		},
 	}
 
-	svc, _, _, outBuf, _ := newFullTestService(t, nil, []ctrlclient.Object{wsA, wsB})
+	wsC := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-ttl-only"},
+		Spec: v1.WorkspaceSpec{
+			Suspend:   false,
+			ExpiresAt: &pastExp,
+		},
+		Status: v1.WorkspaceStatus{
+			Phase:     statusSuspended,
+			Namespace: "team-ttl-only",
+			Conditions: []metav1.Condition{
+				{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: phaseReady},
+				{Type: v1.ConditionExpired, Status: metav1.ConditionTrue, Reason: "WorkspaceExpired", Message: "workspace expired"},
+			},
+		},
+	}
+
+	svc, _, _, outBuf, _ := newFullTestService(t, nil, []ctrlclient.Object{wsA, wsB, wsC})
 
 	// Summary table (omitted workspace)
 	if err := svc.Status(ctx, StatusOptions{}); err != nil {
@@ -495,10 +511,25 @@ func TestStatusSummaryAndDetail(t *testing.T) {
 		"NAME", "NAMESPACE", "PHASE", "READY", "SUSPENDED", "QUEUES", "ALLOC_GPU", "REGISTRY", "EXPIRES",
 		"team-llm", "Running", "ondemand(Open),spot(Open)", "h800-rdma=8", "Ready",
 		"team-exp", "Suspended", "true (HoldAndDrain)", "(expired)",
+		"team-ttl-only",
 	} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("status summary missing %q:\n%s", want, summary)
 		}
+	}
+	for line := range strings.SplitSeq(summary, "\n") {
+		if strings.HasPrefix(line, "team-ttl-only") && !strings.Contains(line, "true") {
+			t.Fatalf("expected expired-only workspace summary row to report SUSPENDED=true, got: %q", line)
+		}
+	}
+
+	// Single workspace detailed view for expired-only workspace reports Suspended: true
+	outBuf.Reset()
+	if err := svc.Status(ctx, StatusOptions{Workspace: "team-ttl-only"}); err != nil {
+		t.Fatalf("Status detail expired-only: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "Suspended:      true (policy=Hold)") {
+		t.Fatalf("expected expired-only workspace detail to report Suspended: true, got:\n%s", outBuf.String())
 	}
 
 	// Single workspace detailed view
@@ -1068,29 +1099,38 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 		t.Fatalf("CLI upsert alice: %v", err)
 	}
 	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	idx := findSubjectIndex(na.Spec.Subjects, "alice")
-	if idx < 0 || na.Spec.Subjects[idx].Role != "admin" || na.Spec.Subjects[idx].ExpiresAt == nil {
-		t.Fatalf("expected role updated to admin and expiresAt preserved, got %+v", na.Spec.Subjects)
+	idx, err := findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
+	if err != nil || idx < 0 || na.Spec.Subjects[idx].Role != "admin" || na.Spec.Subjects[idx].ExpiresAt == nil {
+		t.Fatalf("expected role updated to admin and expiresAt preserved, got err=%v subjects=%+v", err, na.Spec.Subjects)
 	}
 
-	// 5. set-role via CLI
-	if _, err := runCLI("access", "set-role", "alice", "-n", "standalone-team", "--role", "view"); err != nil {
+	// 5. set-role via CLI (including --kind filtering)
+	if _, err := runCLI("access", "set-role", "alice", "-n", "standalone-team", "--kind", "ServiceAccount", "--role", "view"); err != nil {
 		t.Fatalf("CLI set-role -n: %v", err)
 	}
 	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	if na.Spec.Subjects[findSubjectIndex(na.Spec.Subjects, "alice")].Role != "view" {
+	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
+	if na.Spec.Subjects[idx].Role != "view" {
 		t.Fatalf("expected role=view after set-role, got %+v", na.Spec.Subjects)
 	}
+	// Wrong --kind must not match alice
+	if _, err := runCLI("access", "set-role", "alice", "-n", "standalone-team", "--kind", "User", "--role", "admin"); err == nil {
+		t.Fatal("expected set-role with mismatched --kind User for ServiceAccount alice to fail")
+	}
 
-	// 6. revoke increments revokeNonce (accounting for status.observedRevokeNonce too)
-	na.Status.Accounts = []v1.NamespaceAccessAccountStatus{{Name: "alice", ObservedRevokeNonce: 2}}
+	// 6. revoke increments revokeNonce (accounting for status.observedRevokeNonce keyed by (Kind, Name))
+	na.Status.Accounts = []v1.NamespaceAccessAccountStatus{
+		{Name: "alice", Kind: v1.AccessSubjectKindUser, ObservedRevokeNonce: 99},
+		{Name: "alice", Kind: v1.AccessSubjectKindServiceAccount, ObservedRevokeNonce: 2},
+	}
 	_ = ctrlCl.Update(ctx, na)
 	if _, err := runCLI("access", "revoke", "alice", "-n", "standalone-team"); err != nil {
 		t.Fatalf("CLI revoke -n: %v", err)
 	}
 	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	if gotNonce := na.Spec.Subjects[findSubjectIndex(na.Spec.Subjects, "alice")].RevokeNonce; gotNonce != 3 {
-		t.Fatalf("expected revokeNonce=3, got %d", gotNonce)
+	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
+	if gotNonce := na.Spec.Subjects[idx].RevokeNonce; gotNonce != 3 {
+		t.Fatalf("expected revokeNonce=3 (ignoring User entry nonce=99), got %d", gotNonce)
 	}
 	// Revoking OIDC User is rejected
 	if _, err := runCLI("access", "revoke", "alice@example.com", "-n", "standalone-team"); err == nil {
@@ -1098,31 +1138,74 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 	}
 
 	// 7. suspend & resume via CLI
-	if _, err := runCLI("access", "suspend", "alice", "-n", "standalone-team"); err != nil {
+	if _, err := runCLI("access", "suspend", "alice", "-n", "standalone-team", "--kind", "ServiceAccount"); err != nil {
 		t.Fatalf("CLI suspend -n: %v", err)
 	}
 	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	if !na.Spec.Subjects[findSubjectIndex(na.Spec.Subjects, "alice")].Suspended {
+	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
+	if !na.Spec.Subjects[idx].Suspended {
 		t.Fatal("expected alice suspended=true")
 	}
-	if _, err := runCLI("access", "resume", "alice", "-n", "standalone-team"); err != nil {
+	if _, err := runCLI("access", "resume", "alice", "-n", "standalone-team", "--kind", "ServiceAccount"); err != nil {
 		t.Fatalf("CLI resume -n: %v", err)
 	}
 	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	if na.Spec.Subjects[findSubjectIndex(na.Spec.Subjects, "alice")].Suspended {
+	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
+	if na.Spec.Subjects[idx].Suspended {
 		t.Fatal("expected alice suspended=false")
 	}
 
+	// 7b. Subject that is BOTH suspended=true AND expired MUST display Expired (matching controller precedence).
+	pastExp := metav1.NewTime(fixedNow.Add(-time.Minute))
+	eqExp := metav1.NewTime(fixedNow)
+	if got := effectiveSubjectState(v1.NamespaceAccessSubject{Suspended: true, ExpiresAt: &pastExp}, fixedNow); got != statusExpired {
+		t.Fatalf("effectiveSubjectState(suspended+past) = %q, want %q", got, statusExpired)
+	}
+	if got := effectiveSubjectState(v1.NamespaceAccessSubject{Suspended: true, ExpiresAt: &eqExp}, fixedNow); got != statusExpired {
+		t.Fatalf("effectiveSubjectState(suspended+now) = %q, want %q", got, statusExpired)
+	}
+	na.Spec.Subjects = append(na.Spec.Subjects, v1.NamespaceAccessSubject{
+		Kind:      v1.AccessSubjectKindUser,
+		Name:      "expired-and-suspended@example.com",
+		Role:      naming.AccessRoleView,
+		Suspended: true,
+		ExpiresAt: &pastExp,
+	})
+	if err := ctrlCl.Update(ctx, na); err != nil {
+		t.Fatal(err)
+	}
+	outBuf.Reset()
+	if err := svc.ListAccessFiltered(ctx, "", "standalone-team"); err != nil {
+		t.Fatalf("ListAccessFiltered: %v", err)
+	}
+	var foundExpRow bool
+	for line := range strings.SplitSeq(outBuf.String(), "\n") {
+		if strings.Contains(line, "user:expired-and-suspended@example.com") {
+			foundExpRow = true
+			if !strings.Contains(line, statusExpired) || strings.Contains(line, statusSuspended) {
+				t.Fatalf("expected expired+suspended external subject row to report Expired, got: %q", line)
+			}
+		}
+	}
+	if !foundExpRow {
+		t.Fatalf("expected user:expired-and-suspended@example.com in list output:\n%s", outBuf.String())
+	}
+	// Clean up extra test subject via --kind User
+	if _, err := runCLI("access", "delete", "expired-and-suspended@example.com", "-n", "standalone-team", "--kind", "User"); err != nil {
+		t.Fatalf("CLI delete expired-and-suspended: %v", err)
+	}
+
 	// 8. delete removes alice while keeping OIDC User & Group
-	if _, err := runCLI("access", "delete", "alice", "-n", "standalone-team"); err != nil {
+	if _, err := runCLI("access", "delete", "alice", "-n", "standalone-team", "--kind", "ServiceAccount"); err != nil {
 		t.Fatalf("CLI delete -n: %v", err)
 	}
 	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	if findSubjectIndex(na.Spec.Subjects, "alice") >= 0 || len(na.Spec.Subjects) != 2 {
+	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
+	if idx >= 0 || len(na.Spec.Subjects) != 2 {
 		t.Fatalf("expected alice removed and 2 subjects remaining, got %+v", na.Spec.Subjects)
 	}
 
-	// 9. Guardrails & validation errors
+	// 9. Guardrails & validation errors (including system:* rejection and --kind with -w)
 	guardCases := [][]string{
 		{"access", "create", "bob", "-w", "ws", "-n", "standalone-team"},
 		{"access", "create", "bob"},
@@ -1131,12 +1214,18 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 		{"access", "create", "bob", "-n", "standalone-team", "--name", "custom-sa"},
 		{"access", "create", "bob", "-n", "standalone-team", "--ttl", "1h", "--expires-at", "2027-01-01T00:00:00Z"},
 		{"access", "create", "bob", "-n", "standalone-team", "--kind", "User", "--issue"},
+		{"access", "create", "system:admin", "-n", "standalone-team", "--kind", "User"},
+		{"access", "create", "system:masters", "-n", "standalone-team", "--kind", "Group"},
 		{"access", "create", "bob", "-n", "ws-managed"},
 		{"access", "set-role", "bob", "-w", "ws", "-n", "standalone-team", "--role", "view"},
+		{"access", "set-role", "bob", "-w", "ws", "--kind", "User", "--role", "view"},
 		{"access", "revoke", "bob", "-w", "ws", "-n", "standalone-team"},
 		{"access", "suspend", "bob", "-w", "ws", "-n", "standalone-team"},
+		{"access", "suspend", "bob", "-w", "ws", "--kind", "User"},
 		{"access", "resume", "bob", "-w", "ws", "-n", "standalone-team"},
+		{"access", "resume", "bob", "-w", "ws", "--kind", "User"},
 		{"access", "delete", "bob", "-w", "ws", "-n", "standalone-team"},
+		{"access", "delete", "bob", "-w", "ws", "--kind", "User"},
 	}
 	for _, tc := range guardCases {
 		if _, err := runCLI(tc...); err == nil {

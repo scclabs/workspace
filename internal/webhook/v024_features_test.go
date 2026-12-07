@@ -926,6 +926,138 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 	if _, injected := patchValueByPath(respNoKueue, "/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds"); injected {
 		t.Fatalf("KueueEnabled=false must not inject max-exec-time-seconds: %+v", respNoKueue.Patches)
 	}
+
+	// 10. Regression (Critical #5a): switching a suspended workload on UPDATE from ondemand (NO limit)
+	//     to spot (14400s limit) MUST inject max-exec-time-seconds=14400 on Job AND CronJob!
+	nsSpotOnlyCeiling := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-spot-ceiling",
+			Labels: map[string]string{
+				naming.LabelWorkspace:              "team-spot-ceiling",
+				naming.LabelInstanceTypePolicy:     string(v1.InstanceTypePolicyStrict),
+				naming.LabelDefaultQueue:           naming.OndemandQueueName,
+				naming.LabelDefaultMaxExecTimeSpot: "14400",
+			},
+		},
+	}
+	cSpot := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpotOnlyCeiling, itCPU).Build()
+	wmSpot := &WorkloadMutator{Client: cSpot, KueueEnabled: true}
+	admitSpotUpdate := func(obj, oldObj map[string]any) admission.Response {
+		raw, _ := json.Marshal(obj)
+		rawOld, _ := json.Marshal(oldObj)
+		return wmSpot.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Update,
+				Namespace: "team-spot-ceiling",
+				UserInfo:  authnv1.UserInfo{Username: "alice"},
+				Object:    runtime.RawExtension{Raw: raw},
+				OldObject: runtime.RawExtension{Raw: rawOld},
+			},
+		})
+	}
+	oldODJob := makeJob(map[string]string{
+		naming.LabelInstanceType: "cpu-4c8g",
+		labelKueueQueueName:      naming.OndemandQueueName,
+	})
+	oldODJob["metadata"].(map[string]any)["namespace"] = "team-spot-ceiling"
+	newSpotJob := makeJob(map[string]string{
+		naming.LabelInstanceType: "cpu-4c8g",
+		labelKueueQueueName:      naming.SpotQueueName,
+	})
+	newSpotJob["metadata"].(map[string]any)["namespace"] = "team-spot-ceiling"
+	resp = admitSpotUpdate(newSpotJob, oldODJob)
+	if !resp.Allowed {
+		t.Fatalf("expected ondemand->spot UPDATE allowed with injected ceiling, got %+v", resp.Result)
+	}
+	if v, ok := patchValueByPath(resp, "/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds"); !ok || v != "14400" {
+		t.Fatalf("expected ondemand->spot UPDATE to inject max-exec-time-seconds=14400, got patches=%+v", resp.Patches)
+	}
+
+	makeSpotCron := func(queue string) map[string]any {
+		return map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "CronJob",
+			"metadata": map[string]any{
+				"name":      "nightly-switch",
+				"namespace": "team-spot-ceiling",
+				"labels": map[string]string{
+					naming.LabelInstanceType: "cpu-4c8g",
+					labelKueueQueueName:      queue,
+				},
+			},
+			"spec": map[string]any{
+				"schedule": "0 * * * *",
+				"jobTemplate": map[string]any{
+					"metadata": map[string]any{"labels": map[string]string{labelKueueQueueName: queue}},
+					"spec": map[string]any{
+						"template": map[string]any{
+							"metadata": map[string]any{},
+							"spec": map[string]any{
+								"containers": []any{map[string]any{"name": "c", "image": "busybox"}},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+	resp = admitSpotUpdate(makeSpotCron(naming.SpotQueueName), makeSpotCron(naming.OndemandQueueName))
+	if !resp.Allowed {
+		t.Fatalf("expected CronJob ondemand->spot UPDATE allowed with injected ceiling, got %+v", resp.Result)
+	}
+	if v, ok := patchValueByPath(resp, "/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds"); !ok || v != "14400" {
+		t.Fatalf("expected CronJob top-level max-exec-time-seconds=14400 on UPDATE, got patches=%+v", resp.Patches)
+	}
+	if v, ok := patchValueByPath(resp, "/spec/jobTemplate/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds"); !ok || v != "14400" {
+		t.Fatalf("expected CronJob jobTemplate max-exec-time-seconds=14400 on UPDATE, got patches=%+v", resp.Patches)
+	}
+
+	// 11. Regression (Critical #5b): PodTemplate max-exec-time-seconds MUST be validated on Workload UPDATE too!
+	makeDeploy := func(tmplLabels map[string]string) map[string]any {
+		return map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      "web",
+				"namespace": "team-timeout",
+				"labels": map[string]string{
+					naming.LabelInstanceType:            "cpu-4c8g",
+					labelKueueQueueName:                 naming.SpotQueueName,
+					naming.LabelKueueMaxExecTimeSeconds: "14400",
+				},
+			},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": map[string]any{"labels": tmplLabels},
+					"spec": map[string]any{
+						"containers": []any{map[string]any{"name": "c", "image": "busybox"}},
+					},
+				},
+			},
+		}
+	}
+	oldDeploy := makeDeploy(map[string]string{naming.LabelInstanceType: "cpu-4c8g"})
+	overCeilingDeploy := makeDeploy(map[string]string{
+		naming.LabelInstanceType:            "cpu-4c8g",
+		naming.LabelKueueMaxExecTimeSeconds: "99999",
+	})
+	if r := admitWorkload(admissionv1.Update, "alice", overCeilingDeploy, oldDeploy); r.Allowed {
+		t.Fatal("expected Deployment UPDATE with PodTemplate max-exec-time-seconds > spot ceiling (99999 > 14400) to be denied")
+	}
+	invalidTmplDeploy := makeDeploy(map[string]string{
+		naming.LabelInstanceType:            "cpu-4c8g",
+		naming.LabelKueueMaxExecTimeSeconds: "not-a-number",
+	})
+	if r := admitWorkload(admissionv1.Update, "alice", invalidTmplDeploy, oldDeploy); r.Allowed {
+		t.Fatal("expected Deployment UPDATE with invalid PodTemplate max-exec-time-seconds to be denied")
+	}
+	validTmplDeploy := makeDeploy(map[string]string{
+		naming.LabelInstanceType:            "cpu-4c8g",
+		naming.LabelKueueMaxExecTimeSeconds: "3600",
+	})
+	if r := admitWorkload(admissionv1.Update, "alice", validTmplDeploy, oldDeploy); !r.Allowed {
+		t.Fatalf("expected Deployment UPDATE with PodTemplate max-exec-time-seconds <= spot ceiling allowed, got %+v", r.Result)
+	}
 }
 
 func TestControlledMIGInstanceTypeSupport(t *testing.T) {
@@ -1175,6 +1307,49 @@ func TestControlledMIGInstanceTypeSupport(t *testing.T) {
 	}
 	if r := admitWorkload(wmEnabled, "team-mig", admissionv1.Create, "alice", migTrainJob, nil); !r.Allowed {
 		t.Fatalf("expected MIG TrainJob allowed when allowMIGInstanceTypes=true, got %+v", r.Result)
+	}
+
+	// DevBox referencing a MIG InstanceType must enforce gpu.allowMIGInstanceTypes at CR admission.
+	migDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata": map[string]any{
+			"name":      "mig-devbox",
+			"namespace": "team-mig",
+			"labels":    map[string]string{naming.LabelInstanceType: "gpu-mig-1g"},
+		},
+		"spec": map[string]any{"image": "nvidia/cuda:12.4"},
+	}
+	beforeMIGDeny := webhookMetricCount(t, webhookNameWorkload, metricResultDenied, reasonMIGForbidden)
+	if r := admitWorkload(wmDisabled, "team-mig", admissionv1.Create, "alice", migDevBox, nil); r.Allowed {
+		t.Fatal("expected MIG DevBox denied when allowMIGInstanceTypes=false")
+	}
+	assertWebhookMetricInc(t, webhookNameWorkload, metricResultDenied, reasonMIGForbidden, beforeMIGDeny)
+	if r := admitWorkload(wmEnabled, "team-mig", admissionv1.Create, "alice", migDevBox, nil); !r.Allowed {
+		t.Fatalf("expected MIG DevBox allowed when allowMIGInstanceTypes=true, got %+v", r.Result)
+	}
+
+	// DevBox inheriting a MIG defaultInstanceType from the Namespace is also denied when disabled.
+	nsDefaultMIG := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-mig-default",
+			Labels: map[string]string{
+				naming.LabelWorkspace:           "team-mig-default",
+				naming.LabelInstanceTypePolicy:  string(v1.InstanceTypePolicyStrict),
+				naming.LabelDefaultInstanceType: "gpu-mig-1g",
+			},
+		},
+	}
+	cDefMIG := fake.NewClientBuilder().WithScheme(s).WithObjects(nsDefaultMIG, itMIG).Build()
+	wmDefDisabled := &WorkloadMutator{Client: cDefMIG, Config: cfgDisabled}
+	defaultMIGDevBox := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata":   map[string]any{"name": "default-mig-box", "namespace": "team-mig-default"},
+		"spec":       map[string]any{"image": "nvidia/cuda:12.4"},
+	}
+	if r := admitWorkload(wmDefDisabled, "team-mig-default", admissionv1.Create, "alice", defaultMIGDevBox, nil); r.Allowed {
+		t.Fatal("expected DevBox inheriting MIG defaultInstanceType to be denied when allowMIGInstanceTypes=false")
 	}
 }
 

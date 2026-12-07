@@ -60,6 +60,8 @@ type NamespaceNetworkReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks/finalizers,verbs=update
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=multi-networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -247,7 +249,7 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 				mnpEgressNS = nn.Spec.EgressAllowNamespaces
 			}
 			mnp := buildMultiNetworkPolicy(
-				ns, naming.NamespaceRoCENetworkPolicyName, rocePolicyFor, labels,
+				ns, rocePolicyFor, labels,
 				nn.Spec.IngressAllowNamespaces, mnpEgressNS...,
 			)
 			if err := apply(ctx, r.Client, mnp); err != nil {

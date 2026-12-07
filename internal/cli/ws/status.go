@@ -105,7 +105,7 @@ func (s *Service) statusOne(ctx context.Context, name, format string) error {
 	_, _ = fmt.Fprintf(out, "Namespace:      %s\n", valueOrDash(ws.Status.Namespace))
 	_, _ = fmt.Fprintf(out, "Phase:          %s\n", valueOrDash(ws.Status.Phase))
 	_, _ = fmt.Fprintf(out, "Ready:          %s\n", workspaceReadyDetail(ws))
-	_, _ = fmt.Fprintf(out, "Suspended:      %t (policy=%s)\n", ws.Spec.Suspend, effectiveSuspendPolicy(ws.Spec.SuspendPolicy))
+	_, _ = fmt.Fprintf(out, "Suspended:      %t (policy=%s)\n", isWorkspaceEffectivelySuspended(ws), effectiveSuspendPolicy(ws.Spec.SuspendPolicy))
 	_, _ = fmt.Fprintf(out, "ExpiresAt:      %s\n", formatExpiresAt(ws.Spec.ExpiresAt, ws.Status.Conditions, now))
 	cohort := naming.RootCohort
 	if ws.Spec.Compute != nil && strings.TrimSpace(ws.Spec.Compute.Cohort) != "" {
@@ -252,8 +252,12 @@ func effectiveSuspendPolicy(policy v1.SuspendPolicy) v1.SuspendPolicy {
 	return v1.SuspendPolicyHold
 }
 
+func isWorkspaceEffectivelySuspended(ws *v1.Workspace) bool {
+	return ws.Spec.Suspend || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionExpired)
+}
+
 func workspaceSuspendedSummary(ws *v1.Workspace) string {
-	if !ws.Spec.Suspend {
+	if !isWorkspaceEffectivelySuspended(ws) {
 		return "false"
 	}
 	if ws.Spec.SuspendPolicy == v1.SuspendPolicyHoldAndDrain {
@@ -313,7 +317,7 @@ func formatExpiresAt(exp *metav1.Time, conditions []metav1.Condition, now time.T
 		return "-"
 	}
 	ts := exp.UTC().Format(time.RFC3339)
-	if meta.IsStatusConditionTrue(conditions, v1.ConditionExpired) || now.After(exp.Time) {
+	if meta.IsStatusConditionTrue(conditions, v1.ConditionExpired) || !now.Before(exp.Time) {
 		return ts + " (expired)"
 	}
 	return ts

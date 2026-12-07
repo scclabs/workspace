@@ -288,6 +288,10 @@ func (c ComputeConfig) EffectiveDefaultQueue() string {
 }
 
 // SharedObjectRef identifies a platform ConfigMap or Secret mirrored into Workspace namespaces.
+// Source Secrets from outside the operator platform namespace or of type kubernetes.io/tls
+// must explicitly carry label workspace.scclabs.dev/shareable="true". Sensitive system Secrets
+// (ServiceAccount tokens, bootstrap tokens, Helm releases, platform-managed Secrets, and webhook/metrics
+// certificates) are always refused.
 type SharedObjectRef struct {
 	// Name is the source object name (required, DNS-1123 subdomain).
 	Name string `json:"name"`
@@ -537,6 +541,8 @@ func validateComputeConfig(c *ComputeConfig) error {
 	return nil
 }
 
+const secretTypeHelmReleaseV1 corev1.SecretType = "helm.sh/release.v1"
+
 func isReservedSharedSecretName(name string) bool {
 	switch name {
 	case naming.RegistryPullSecretName,
@@ -547,6 +553,51 @@ func isReservedSharedSecretName(name string) bool {
 		return true
 	}
 	return strings.HasPrefix(name, "default-token-")
+}
+
+func isBlockedSharedSourceSecretName(name string) bool {
+	if name == "workspace-harbor" || isReservedSharedSecretName(name) {
+		return true
+	}
+	return strings.HasSuffix(name, "-webhook-server-cert") ||
+		strings.HasSuffix(name, "-metrics-server-cert")
+}
+
+// ValidateSharedSecretSource rejects sensitive, internal, or unapproved source
+// Secrets before the Workspace controller mirrors them into tenant namespaces.
+func ValidateSharedSecretSource(src *corev1.Secret, platformNS string) error {
+	if src == nil {
+		return fmt.Errorf("source Secret is nil")
+	}
+	switch src.Type {
+	case corev1.SecretTypeServiceAccountToken,
+		corev1.SecretTypeBootstrapToken,
+		secretTypeHelmReleaseV1:
+		return fmt.Errorf("secret type %q cannot be mirrored as a shared resource", src.Type)
+	}
+	if strings.HasPrefix(string(src.Type), "helm.sh/release.") {
+		return fmt.Errorf("secret type %q cannot be mirrored as a shared resource", src.Type)
+	}
+	if src.Labels[naming.LabelPlatformSecret] == "true" {
+		return fmt.Errorf("secret carries %s=true and cannot be mirrored", naming.LabelPlatformSecret)
+	}
+	if src.Labels[naming.LabelManagedBy] == naming.ManagedBy {
+		return fmt.Errorf("secret is managed by %s and cannot be re-mirrored", naming.ManagedBy)
+	}
+	if isBlockedSharedSourceSecretName(src.Name) {
+		return fmt.Errorf("secret name %q is reserved and cannot be mirrored", src.Name)
+	}
+	shareable := src.Labels[naming.LabelShareable] == "true"
+	if src.Type == corev1.SecretTypeTLS && !shareable {
+		return fmt.Errorf("TLS secret requires opt-in label %s=true to be mirrored", naming.LabelShareable)
+	}
+	if src.Namespace != platformNS && !shareable {
+		return fmt.Errorf(
+			"cross-namespace secret in %q requires opt-in label %s=true to be mirrored",
+			src.Namespace, naming.LabelShareable,
+		)
+	}
+	return nil
 }
 
 func isReservedSharedConfigMapName(name string) bool {

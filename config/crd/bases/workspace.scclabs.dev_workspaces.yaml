@@ -140,6 +140,10 @@ spec:
                         rule: (!has(self.kind) || size(self.kind) == 0 || self.kind
                           == 'ServiceAccount') || (!has(self.revokeNonce) || self.revokeNonce
                           == 0)
+                      - message: User and Group subject names must not start with
+                          reserved 'system:' prefix
+                        rule: (!has(self.kind) || size(self.kind) == 0 || self.kind
+                          == 'ServiceAccount') || !self.name.startsWith('system:')
                     maxItems: 128
                     type: array
                     x-kubernetes-list-map-keys:
@@ -352,15 +356,17 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: namespaceMetadata.labels must not use reserved workspace,
-                    pod-security, kubernetes.io, k8s.io, or kueue.x-k8s.io keys
+                    pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, or obs.scclabs.dev
+                    keys
                   rule: '!has(self.labels) || self.labels.all(k, !k.startsWith(''workspace.scclabs.dev/'')
                     && !k.contains(''.workspace.scclabs.dev/'') && !k.contains(''kubernetes.io/'')
-                    && !k.contains(''k8s.io/''))'
+                    && !k.contains(''k8s.io/'') && !k.startsWith(''obs.scclabs.dev/''))'
                 - message: namespaceMetadata.annotations must not use reserved workspace,
-                    pod-security, kubernetes.io, k8s.io, or kueue.x-k8s.io keys
+                    pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, or obs.scclabs.dev
+                    keys
                   rule: '!has(self.annotations) || self.annotations.all(k, !k.startsWith(''workspace.scclabs.dev/'')
                     && !k.contains(''.workspace.scclabs.dev/'') && !k.contains(''kubernetes.io/'')
-                    && !k.contains(''k8s.io/''))'
+                    && !k.contains(''k8s.io/'') && !k.startsWith(''obs.scclabs.dev/''))'
               network:
                 description: network configures isolation, egress, and gateway access.
                 properties:

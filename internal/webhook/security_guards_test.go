@@ -79,8 +79,43 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 			Namespace: "modelbest",
 		},
 	}
+	sharedSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "shared-corp-ca",
+			Namespace: "modelbest",
+			Labels: map[string]string{
+				naming.LabelManagedBy:      naming.ManagedBy,
+				naming.LabelWorkspace:      "modelbest",
+				naming.LabelSharedResource: valueTrue,
+			},
+		},
+	}
+	sharedPlatformSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "shared-platform-locked",
+			Namespace: "modelbest",
+			Labels: map[string]string{
+				naming.LabelManagedBy:      naming.ManagedBy,
+				naming.LabelSharedResource: valueTrue,
+				naming.LabelPlatformSecret: valueTrue,
+			},
+		},
+	}
+	devboxLabeledSharedSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "devbox-fake-shared",
+			Namespace: "modelbest",
+			Labels: map[string]string{
+				naming.LabelManagedBy:      managedByDevBox,
+				naming.LabelSharedResource: valueTrue,
+			},
+		},
+	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, hostkeySec, registrySec, platformFlagSec, tenantSec).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		ns, ws, hostkeySec, registrySec, platformFlagSec, tenantSec,
+		sharedSec, sharedPlatformSec, devboxLabeledSharedSec,
+	).Build()
 	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
 
 	runPod := func(pod *corev1.Pod, user string) admission.Response {
@@ -178,6 +213,45 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 	}}
 	if resp := runPod(pTenant, "alice@example.com"); !resp.Allowed {
 		t.Fatalf("expected tenant mounting own secret + imagePullSecrets to be allowed, got: %+v", resp.Result)
+	}
+
+	// 7. Mirrored SharedResources Secret (managed-by=workspace + shared-resource=true) -> ALLOWED via volume & env.
+	pShared := basePod()
+	pShared.Spec.Volumes = []corev1.Volume{{
+		Name:         "shared",
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "shared-corp-ca"}},
+	}}
+	pShared.Spec.Containers[0].Env = []corev1.EnvVar{{
+		Name: "CA_TOKEN",
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "shared-corp-ca"},
+				Key:                  "ca.crt",
+			},
+		},
+	}}
+	if resp := runPod(pShared, "alice@example.com"); !resp.Allowed {
+		t.Fatalf("expected tenant mounting mirrored shared Secret to be allowed, got: %+v", resp.Result)
+	}
+
+	// 8. Secret carrying BOTH shared-resource=true AND platform-secret=true -> STILL DENIED.
+	pSharedPlatform := basePod()
+	pSharedPlatform.Spec.Volumes = []corev1.Volume{{
+		Name:         "locked",
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "shared-platform-locked"}},
+	}}
+	if resp := runPod(pSharedPlatform, "alice@example.com"); resp.Allowed {
+		t.Fatal("expected platform-secret=true Secret to remain denied even with shared-resource=true")
+	}
+
+	// 9. DevBox-managed Secret carrying shared-resource=true -> STILL DENIED.
+	pDevBoxFakeShared := basePod()
+	pDevBoxFakeShared.Spec.Volumes = []corev1.Volume{{
+		Name:         "devbox",
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "devbox-fake-shared"}},
+	}}
+	if resp := runPod(pDevBoxFakeShared, "alice@example.com"); resp.Allowed {
+		t.Fatal("expected managed-by=devbox Secret to remain denied even with shared-resource=true")
 	}
 }
 

@@ -82,7 +82,7 @@ func TestEnsureNamespaceRejectsReservedNamespaces(t *testing.T) {
 				ManagersNamespace: "custom-managers",
 			}
 			ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "evil"}, Spec: v1.WorkspaceSpec{Namespace: nsName}}
-			_, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, nsName)
+			_, _, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, nsName)
 			if err == nil {
 				t.Fatalf("expected reserved namespace %q to be rejected", nsName)
 			}

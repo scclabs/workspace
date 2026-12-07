@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,6 +36,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
@@ -528,5 +530,182 @@ gpu:
 	}
 	if got, found, _ := unstructured.NestedString(rfNoTopo.Object, "spec", "topologyName"); found && got != "" {
 		t.Fatalf("expected ResourceFlavor topologyName omitted when Topology CRD is absent, got %q", got)
+	}
+}
+
+func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
+	s := newControllerTestScheme(t)
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data:       map[string]string{platform.ConfigKey: "compute:\n  enableFairSharing: true\n"},
+	}
+	userCohort := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{
+			"name":   "dept-user",
+			"labels": map[string]any{"owner": "platform-team"},
+		},
+		"spec": map[string]any{
+			"parentName":  "custom-parent",
+			"fairSharing": map[string]any{"weight": "99"},
+		},
+	}}
+	userCohort.SetGroupVersionKind(kf.CohortGVK)
+
+	topoName := naming.PoolTopologyName("elastic-h800-rdma")
+	userTopo := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{
+			"name":   topoName,
+			"labels": map[string]any{"owner": "net-ops"},
+		},
+		"spec": map[string]any{
+			"levels": []any{map[string]any{"nodeLabel": "custom.io/rack"}},
+		},
+	}}
+	userTopo.SetGroupVersionKind(kf.TopologyGVK)
+
+	nq := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-user"},
+		Spec:       v1.NamespaceQueueSpec{Cohort: "dept-user"},
+	}
+	pool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
+		Spec: v1.ResourcePoolSpec{
+			GPUModel:       "h800",
+			RDMA:           true,
+			TopologyLevels: []string{"nvidia.com/superpod-su", "kubernetes.io/hostname"},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithRESTMapper(newKueueTestRESTMapper(true)).
+		WithObjects(cfgCM, userCohort, userTopo, nq, pool, readyTestH800Node("h800-1")).
+		Build()
+	rec := events.NewFakeRecorder(16)
+	r := &CohortProjectionReconciler{
+		Client:   c,
+		Config:   &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Recorder: rec,
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}
+
+	// 1. First reconcile detects both conflicts, skips overwriting, and emits Warning events once.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	gotCohort := &unstructured.Unstructured{}
+	gotCohort.SetGroupVersionKind(kf.CohortGVK)
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "dept-user"}, gotCohort); err != nil {
+		t.Fatalf("get user Cohort: %v", err)
+	}
+	if parent, _, _ := unstructured.NestedString(gotCohort.Object, "spec", "parentName"); parent != "custom-parent" {
+		t.Fatalf("user-managed Cohort was overwritten: parentName=%q", parent)
+	}
+	if w, _, _ := unstructured.NestedString(gotCohort.Object, "spec", "fairSharing", "weight"); w != "99" {
+		t.Fatalf("user-managed Cohort weight was overwritten: weight=%q", w)
+	}
+	if gotCohort.GetLabels()[naming.LabelCohortManaged] != "" {
+		t.Fatalf("user-managed Cohort must not gain cohort-managed label: %v", gotCohort.GetLabels())
+	}
+
+	gotTopo := &unstructured.Unstructured{}
+	gotTopo.SetGroupVersionKind(kf.TopologyGVK)
+	if err := c.Get(context.Background(), client.ObjectKey{Name: topoName}, gotTopo); err != nil {
+		t.Fatalf("get user Topology: %v", err)
+	}
+	levels, _, _ := unstructured.NestedSlice(gotTopo.Object, "spec", "levels")
+	if len(levels) != 1 || levels[0].(map[string]any)["nodeLabel"] != "custom.io/rack" {
+		t.Fatalf("user-managed Topology was overwritten: levels=%v", levels)
+	}
+	if gotTopo.GetLabels()[naming.LabelManagedBy] != "" {
+		t.Fatalf("user-managed Topology must not gain managed-by label: %v", gotTopo.GetLabels())
+	}
+
+	evs := strings.Join(drainRecorderEvents(rec), "\n")
+	if !strings.Contains(evs, reasonCohortConflict) || !strings.Contains(evs, reasonTopologyConflict) {
+		t.Fatalf("expected CohortConflict and TopologyConflict Warning events, got:\n%s", evs)
+	}
+
+	// 2. Second reconcile in steady conflict state emits NO duplicate events.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if dup := drainRecorderEvents(rec); len(dup) != 0 {
+		t.Fatalf("expected no duplicate conflict events on steady reconcile, got %v", dup)
+	}
+
+	// 3. Clearing references must NOT delete either user-managed Cohort or user-managed Topology!
+	nq.Spec.Cohort = ""
+	if err := c.Update(context.Background(), nq); err != nil {
+		t.Fatal(err)
+	}
+	pool.Spec.TopologyLevels = nil
+	if err := c.Update(context.Background(), pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile after removing references: %v", err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "dept-user"}, gotCohort); err != nil {
+		t.Fatalf("user-managed Cohort must never be pruned: %v", err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: topoName}, gotTopo); err != nil {
+		t.Fatalf("user-managed Topology must never be pruned: %v", err)
+	}
+}
+
+func TestNamespaceQueueReservationPredicate(t *testing.T) {
+	pred := namespaceQueueReservationPredicate()
+	base := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Generation: 1},
+		Status: v1.NamespaceQueueStatus{
+			Conditions: []metav1.Condition{{
+				Type:   v1.ConditionReady,
+				Status: metav1.ConditionTrue,
+				Reason: reasonApplied,
+			}},
+		},
+	}
+
+	// Unrelated status change (same active state & same generation) -> false.
+	sameActive := base.DeepCopy()
+	sameActive.Status.AllocatedGPUs = map[string]int32{"h800-rdma": 8}
+	if pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: sameActive}) {
+		t.Fatal("expected unrelated status update to be ignored")
+	}
+
+	// Transition into each inactive reason (NamespaceNotFound / ReservedNamespace / ManagedByWorkspace) -> true,
+	// and recovery back to active -> true.
+	for _, reason := range []string{reasonNamespaceNotFound, reasonReservedNamespace, reasonManagedByWorkspace} {
+		inactive := base.DeepCopy()
+		inactive.Status.Conditions = []metav1.Condition{{
+			Type:   v1.ConditionReady,
+			Status: metav1.ConditionFalse,
+			Reason: reason,
+		}}
+		if !pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: inactive}) {
+			t.Fatalf("expected active -> %s status transition to trigger reconcile", reason)
+		}
+		if !pred.Update(event.UpdateEvent{ObjectOld: inactive, ObjectNew: base}) {
+			t.Fatalf("expected %s -> active status transition to trigger reconcile", reason)
+		}
+		if pred.Update(event.UpdateEvent{ObjectOld: inactive, ObjectNew: inactive.DeepCopy()}) {
+			t.Fatalf("expected steady %s status update to be ignored", reason)
+		}
+	}
+
+	// Generation change -> true.
+	genChanged := base.DeepCopy()
+	genChanged.Generation = 2
+	if !pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: genChanged}) {
+		t.Fatal("expected generation change to trigger reconcile")
+	}
+
+	// Deletion timestamp transition -> true.
+	deleting := base.DeepCopy()
+	now := metav1.NewTime(time.Now())
+	deleting.DeletionTimestamp = &now
+	if !pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: deleting}) {
+		t.Fatal("expected deletion transition to trigger reconcile")
 	}
 }

@@ -568,6 +568,9 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 			"cel-acc-sa-email":     {"name": "alice@example.com", "role": "runner"},
 			"cel-acc-sa-upper":     {"kind": "ServiceAccount", "name": "Alice", "role": "runner"},
 			"cel-acc-user-space":   {"kind": "User", "name": "alice smith", "role": "runner"},
+			"cel-acc-user-system":  {"kind": "User", "name": "system:admin", "role": "admin"},
+			"cel-acc-group-system": {"kind": "Group", "name": "system:masters", "role": "admin"},
+			"cel-acc-group-auth":   {"kind": "Group", "name": "system:authenticated", "role": "view"},
 			"cel-acc-user-nonce":   {"kind": "User", "name": "alice@example.com", "revokeNonce": int64(1)},
 			"cel-acc-group-nonce":  {"kind": "Group", "name": "oidc:ml-team", "revokeNonce": int64(2)},
 			"cel-acc-invalid-kind": {"kind": "Bot", "name": "bot-1"},
@@ -659,10 +662,12 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 			"cel-meta-k8s-lbl":    {"labels": map[string]any{"kubernetes.io/metadata.name": "other"}},
 			"cel-meta-k8sio-lbl":  {"labels": map[string]any{"k8s.io/custom": "x"}},
 			"cel-meta-kueue-lbl":  {"labels": map[string]any{"kueue.x-k8s.io/queue-name": "spot"}},
+			"cel-meta-obs-lbl":    {"labels": map[string]any{"obs.scclabs.dev/enabled": "true"}},
 			"cel-meta-ws-ann":     {"annotations": map[string]any{"workspace.scclabs.dev/adopted": "true"}},
 			"cel-meta-psa-ann":    {"annotations": map[string]any{"pod-security.kubernetes.io/audit": "privileged"}},
 			"cel-meta-kueue-ann":  {"annotations": map[string]any{"kueue.x-k8s.io/max-exec-time-seconds": "999999"}},
 			"cel-meta-appk8s-ann": {"annotations": map[string]any{"app.kubernetes.io/managed-by": "other"}},
+			"cel-meta-obs-ann":    {"annotations": map[string]any{"obs.scclabs.dev/tenant": "spoof"}},
 		} {
 			u := &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "workspace.scclabs.dev/v1alpha1",
