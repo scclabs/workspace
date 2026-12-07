@@ -62,6 +62,7 @@ const (
 type NamespaceAccessReconciler struct {
 	client.Client
 	APIReader               client.Reader
+	Config                  *platform.Loader
 	Recorder                events.EventRecorder
 	PlatformNamespace       string
 	AccountsNamespace       string

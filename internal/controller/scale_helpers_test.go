@@ -19,21 +19,32 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
@@ -346,5 +357,618 @@ func TestNodeHardwareChangedPredicate(t *testing.T) {
 	rdmaAdded.Status.Allocatable[corev1.ResourceName("rdma/roce_hca")] = resource.MustParse("1")
 	if !pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: rdmaAdded}) {
 		t.Fatal("expected rdma/* extended resource addition to pass nodeHardwareChangedPredicate")
+	}
+
+	// #9 C-10: all instancetype.NodeGPUModel / NodeHasRDMA label keys MUST pass predicate.
+	for _, kv := range [][2]string{
+		{"gpu.nvidia.com/model", "H200"},
+		{"accelerator", "nvidia-h200"},
+		{"workspace.scclabs.dev/gpu-type", "h200"},
+		{"gpu.nvidia.com/class", "hopper"},
+		{"feature.node.kubernetes.io/network-rdma.available", "true"},
+	} {
+		changed := base.DeepCopy()
+		delete(changed.Labels, naming.LabelGPUProduct)
+		before := changed.DeepCopy()
+		changed.Labels[kv[0]] = kv[1]
+		if !pred.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: changed}) {
+			t.Fatalf("expected label %s=%s change to pass nodeHardwareChangedPredicate", kv[0], kv[1])
+		}
+	}
+}
+
+type countingClient struct {
+	client.Client
+	applies     atomic.Int64
+	patches     atomic.Int64
+	nodePatches atomic.Int64
+	deletes     atomic.Int64
+	nodeLists   atomic.Int64
+	poolLists   atomic.Int64
+	lqLists     atomic.Int64
+}
+
+func (c *countingClient) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+	c.applies.Add(1)
+	return c.Client.Apply(ctx, obj, opts...)
+}
+
+func (c *countingClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	c.patches.Add(1)
+	if _, ok := obj.(*corev1.Node); ok {
+		c.nodePatches.Add(1)
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func (c *countingClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	c.deletes.Add(1)
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func (c *countingClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	switch l := list.(type) {
+	case *corev1.NodeList:
+		c.nodeLists.Add(1)
+	case *v1.ResourcePoolList:
+		c.poolLists.Add(1)
+	case *unstructured.UnstructuredList:
+		if l.GetKind() == "LocalQueueList" {
+			c.lqLists.Add(1)
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func (c *countingClient) resetCounts() {
+	c.applies.Store(0)
+	c.patches.Store(0)
+	c.nodePatches.Store(0)
+	c.deletes.Store(0)
+	c.nodeLists.Store(0)
+	c.poolLists.Store(0)
+	c.lqLists.Store(0)
+}
+
+func TestTightenedCacheTransforms(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "job-0",
+			Namespace:       "team-a",
+			UID:             "pod-uid-1",
+			ResourceVersion: "42",
+			Labels:          map[string]string{naming.LabelQueueClass: "Spot", "app": "train"},
+			Annotations:     map[string]string{"heavy": strings.Repeat("x", 1024)},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:          "node-1",
+			PriorityClassName: naming.PrioritySpotOpportunistic,
+			Overhead:          corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+			},
+			InitContainers: []corev1.Container{
+				{
+					Name:          "sidecar",
+					RestartPolicy: &always,
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+						Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+					},
+				},
+				{Name: "empty-init"},
+			},
+			Containers: []corev1.Container{
+				{
+					Name: "main",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:                    resource.MustParse("4"),
+							corev1.ResourceMemory:                 resource.MustParse("16Gi"),
+							corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("2"),
+						},
+						Limits: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("16"),
+							corev1.ResourceMemory: resource.MustParse("64Gi"),
+						},
+					},
+				},
+				{Name: "empty-helper"},
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	gotPodAny, err := StripPodCacheTransform()(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPod := gotPodAny.(*corev1.Pod)
+	if len(gotPod.Spec.Containers) != 1 || len(gotPod.Spec.Containers[0].Resources.Limits) != 0 {
+		t.Fatalf("expected Limits stripped and empty container dropped: %+v", gotPod.Spec.Containers)
+	}
+	if len(gotPod.Spec.InitContainers) != 1 || gotPod.Spec.InitContainers[0].RestartPolicy == nil ||
+		len(gotPod.Spec.InitContainers[0].Resources.Limits) != 0 {
+		t.Fatalf("expected sidecar initContainer Requests+RestartPolicy preserved and Limits stripped: %+v", gotPod.Spec.InitContainers)
+	}
+	if gotPod.Spec.Resources == nil || len(gotPod.Spec.Resources.Limits) != 0 {
+		t.Fatalf("expected Pod-level Resources.Limits stripped: %+v", gotPod.Spec.Resources)
+	}
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "node-1",
+			UID:             "node-uid-1",
+			ResourceVersion: "99",
+			Labels:          map[string]string{naming.LabelGPUProduct: "NVIDIA-H800"},
+			Annotations: map[string]string{
+				naming.AnnotationManagedPoolTaints: `{"pool-a":[]}`,
+				"csi.volume.kubernetes.io/nodeid":  `{"driver":"abc"}`,
+				annotationLastAppliedConfig:        strings.Repeat("a", 1024),
+			},
+		},
+		Spec: corev1.NodeSpec{
+			PodCIDR:       "10.244.1.0/24",
+			Unschedulable: true,
+			Taints:        []corev1.Taint{{Key: "k", Effect: corev1.TaintEffectNoSchedule}},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("64")},
+			Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("64")},
+			NodeInfo:    corev1.NodeSystemInfo{OSImage: "Ubuntu 24.04", KubeletVersion: "v1.33.0"},
+			DaemonEndpoints: corev1.NodeDaemonEndpoints{
+				KubeletEndpoint: corev1.DaemonEndpoint{Port: 10250},
+			},
+			Images: []corev1.ContainerImage{{Names: []string{"huge:latest"}, SizeBytes: 12345}},
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse, Message: "ok"},
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Message: "kubelet is posting ready status", Reason: "KubeletReady"},
+			},
+		},
+	}
+	gotNodeAny, err := StripNodeCacheTransform()(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotNode := gotNodeAny.(*corev1.Node)
+	if len(gotNode.Annotations) != 1 || gotNode.Annotations[naming.AnnotationManagedPoolTaints] == "" {
+		t.Fatalf("expected only AnnotationManagedPoolTaints kept, got %v", gotNode.Annotations)
+	}
+	if len(gotNode.Status.Conditions) != 1 || gotNode.Status.Conditions[0].Type != corev1.NodeReady ||
+		gotNode.Status.Conditions[0].Status != corev1.ConditionTrue ||
+		gotNode.Status.Conditions[0].Message != "" || gotNode.Status.Conditions[0].Reason != "" {
+		t.Fatalf("expected only compact NodeReady condition, got %+v", gotNode.Status.Conditions)
+	}
+	if gotNode.Status.NodeInfo.OSImage != "" || gotNode.Spec.PodCIDR != "" || len(gotNode.Status.Images) != 0 {
+		t.Fatalf("expected NodeInfo, PodCIDR, Images stripped: %+v", gotNode)
+	}
+
+	// Unstructured status-stripping transform.
+	cnp := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{"name": "p1", "annotations": map[string]any{annotationLastAppliedConfig: "big"}},
+		"spec":     map[string]any{"endpointSelector": map[string]any{}},
+		"status":   map[string]any{"nodes": map[string]any{"node-1": "enforced"}},
+	}}
+	gotCNPAny, err := StripUnstructuredStatusTransform()(cnp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCNP := gotCNPAny.(*unstructured.Unstructured)
+	if _, hasStatus := gotCNP.Object["status"]; hasStatus {
+		t.Fatalf("expected status stripped from unstructured object, got %v", gotCNP.Object)
+	}
+
+	// ClusterQueue status transform preserves flavorsUsage & flavorsReservation only.
+	cq := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{"name": "team-a-ondemand"},
+		"spec":     map[string]any{"cohortName": naming.RootCohort},
+		"status": map[string]any{
+			"flavorsUsage":       []any{map[string]any{"name": "h800"}},
+			"flavorsReservation": []any{map[string]any{"name": "h800"}},
+			"conditions":         []any{map[string]any{"type": "Active"}},
+			"admittedWorkloads":  int64(42),
+		},
+	}}
+	gotCQAny, err := StripClusterQueueCacheTransform()(cq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCQ := gotCQAny.(*unstructured.Unstructured)
+	st := gotCQ.Object["status"].(map[string]any)
+	if len(st) != 2 || st["flavorsUsage"] == nil || st["flavorsReservation"] == nil {
+		t.Fatalf("expected only flavorsUsage and flavorsReservation in ClusterQueue status, got %v", st)
+	}
+}
+
+func TestOwnerKindAndClusterQueueUsagePredicates(t *testing.T) {
+	quotaPred := ownerKindPredicate(naming.OwnerKindNamespaceQuota)
+	rqOld := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "namespace-quota",
+			Namespace: "team-a",
+			Labels:    map[string]string{naming.LabelOwnerKind: naming.OwnerKindNamespaceQuota},
+		},
+		Spec: corev1.ResourceQuotaSpec{
+			Hard: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("50")},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Used: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("1")},
+		},
+	}
+	rqStatusChurn := rqOld.DeepCopy()
+	rqStatusChurn.Status.Used[corev1.ResourcePods] = resource.MustParse("20")
+	if quotaPred.Update(event.UpdateEvent{ObjectOld: rqOld, ObjectNew: rqStatusChurn}) {
+		t.Fatal("expected ResourceQuota status-only update to be filtered by ownerKindPredicate")
+	}
+	rqSpecDrift := rqOld.DeepCopy()
+	rqSpecDrift.Spec.Hard[corev1.ResourcePods] = resource.MustParse("999")
+	if !quotaPred.Update(event.UpdateEvent{ObjectOld: rqOld, ObjectNew: rqSpecDrift}) {
+		t.Fatal("expected ResourceQuota spec drift to pass ownerKindPredicate")
+	}
+
+	// CRD object with Generation > 0: status-only update filtered, generation bump passes.
+	qPred := ownerKindPredicate(naming.OwnerKindNamespaceQueue)
+	cqOld := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{
+			"name":       "team-a-ondemand",
+			"generation": int64(3),
+			"labels":     map[string]any{naming.LabelOwnerKind: naming.OwnerKindNamespaceQueue},
+		},
+		"spec": map[string]any{"cohortName": naming.RootCohort},
+		"status": map[string]any{
+			"admittedWorkloads": int64(1),
+			"flavorsUsage":      []any{map[string]any{"name": "h800", "resources": []any{map[string]any{"name": "nvidia.com/gpu", "total": "4"}}}},
+		},
+	}}
+	cqStatusOnly := cqOld.DeepCopy()
+	_ = unstructured.SetNestedField(cqStatusOnly.Object, int64(2), "status", "admittedWorkloads")
+	if qPred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqStatusOnly}) {
+		t.Fatal("expected ClusterQueue status-only update to be filtered by ownerKindPredicate")
+	}
+
+	// clusterQueueUsagePredicate filters admittedWorkloads-only churn, passes flavorsUsage delta.
+	usagePred := clusterQueueUsagePredicate()
+	if usagePred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqStatusOnly}) {
+		t.Fatal("expected admittedWorkloads-only update to be filtered by clusterQueueUsagePredicate")
+	}
+	cqUsageChanged := cqOld.DeepCopy()
+	_ = unstructured.SetNestedSlice(cqUsageChanged.Object, []any{
+		map[string]any{"name": "h800", "resources": []any{map[string]any{"name": "nvidia.com/gpu", "total": "8"}}},
+	}, "status", "flavorsUsage")
+	if !usagePred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqUsageChanged}) {
+		t.Fatal("expected flavorsUsage delta to pass clusterQueueUsagePredicate")
+	}
+}
+
+func TestApplyIfChangedAndDeleteIfPresentInCache(t *testing.T) {
+	s := newControllerTestScheme(t)
+	fc := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(newKueueTestRESTMapper(true)).Build()
+	cc := &countingClient{Client: fc}
+	ctx := context.Background()
+
+	borrowZero := int32(0)
+	cq := kf.ClusterQueue(kf.ClusterQueueOptions{
+		Namespace:  "team-a",
+		QueueName:  naming.OndemandQueueName,
+		Cohort:     naming.RootCohort,
+		QueueClass: "OnDemand",
+		Flavors: []kf.FlavorQuota{{
+			Name:           "h800-rdma",
+			NominalGPU:     4,
+			BorrowLimitPtr: &borrowZero,
+		}},
+	})
+
+	// 1. First applyIfChanged creates the ClusterQueue.
+	applied, err := applyIfChanged(ctx, cc, cq.DeepCopy())
+	if err != nil || !applied || cc.applies.Load() != 1 {
+		t.Fatalf("first applyIfChanged: applied=%v count=%d err=%v", applied, cc.applies.Load(), err)
+	}
+
+	// Simulate Kueue CRD defaults & stringified quantities + foreign label on the cached object.
+	liveCQ := &unstructured.Unstructured{}
+	liveCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
+	if err := fc.Get(ctx, client.ObjectKey{Name: cq.GetName()}, liveCQ); err != nil {
+		t.Fatal(err)
+	}
+	lbls := liveCQ.GetLabels()
+	lbls["argocd.argoproj.io/instance"] = "prod"
+	liveCQ.SetLabels(lbls)
+	_ = unstructured.SetNestedField(liveCQ.Object, "None", "spec", "stopPolicy")
+	_ = unstructured.SetNestedMap(liveCQ.Object, map[string]any{"whenCanBorrow": "Borrow"}, "spec", "flavorFungibility")
+	rgs, _, _ := unstructured.NestedSlice(liveCQ.Object, "spec", "resourceGroups")
+	rg0 := rgs[0].(map[string]any)
+	fl0 := rg0["flavors"].([]any)[0].(map[string]any)
+	res0 := fl0["resources"].([]any)[0].(map[string]any)
+	res0["nominalQuota"] = "4"
+	res0["borrowingLimit"] = "0"
+	if err := fc.Update(ctx, liveCQ); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Steady-state applyIfChanged performs ZERO API writes!
+	cc.resetCounts()
+	applied, err = applyIfChanged(ctx, cc, cq.DeepCopy())
+	if err != nil || applied || cc.applies.Load() != 0 {
+		t.Fatalf("steady-state applyIfChanged should skip: applied=%v count=%d err=%v", applied, cc.applies.Load(), err)
+	}
+
+	// 3. Suspending (stopPolicy=Hold) triggers apply, then resuming (omitted vs live Hold) triggers apply!
+	suspendedCQ := kf.ClusterQueue(kf.ClusterQueueOptions{
+		Namespace:  "team-a",
+		QueueName:  naming.OndemandQueueName,
+		Cohort:     naming.RootCohort,
+		QueueClass: "OnDemand",
+		Suspend:    true,
+		StopPolicy: string(v1.SuspendPolicyHold),
+		Flavors: []kf.FlavorQuota{{
+			Name:           "h800-rdma",
+			NominalGPU:     4,
+			BorrowLimitPtr: &borrowZero,
+		}},
+	})
+	applied, err = applyIfChanged(ctx, cc, suspendedCQ)
+	if err != nil || !applied || cc.applies.Load() != 1 {
+		t.Fatalf("suspend applyIfChanged: applied=%v count=%d err=%v", applied, cc.applies.Load(), err)
+	}
+	cc.resetCounts()
+	applied, err = applyIfChanged(ctx, cc, cq.DeepCopy())
+	if err != nil || !applied || cc.applies.Load() != 1 {
+		t.Fatalf("resume applyIfChanged must detect Hold -> omitted: applied=%v count=%d err=%v", applied, cc.applies.Load(), err)
+	}
+
+	// 4. Typed ResourceQuota & NetworkPolicy: 2nd applyIfChanged skips writes.
+	rq := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "namespace-quota",
+			Namespace: "team-a",
+			Labels:    map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+		},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("32")}},
+	}
+	if applied, err := applyIfChanged(ctx, cc, rq.DeepCopy()); err != nil || !applied {
+		t.Fatalf("first typed RQ apply: applied=%v err=%v", applied, err)
+	}
+	cc.resetCounts()
+	if applied, err := applyIfChanged(ctx, cc, rq.DeepCopy()); err != nil || applied || cc.applies.Load() != 0 {
+		t.Fatalf("steady typed RQ apply should skip: applied=%v count=%d err=%v", applied, cc.applies.Load(), err)
+	}
+
+	// 5. deleteIfPresentInCache skips missing objects (0 deletes) and deletes existing objects once.
+	cc.resetCounts()
+	absent := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "team-a"}}
+	if deleted, err := deleteIfPresentInCache(ctx, cc, absent); err != nil || deleted || cc.deletes.Load() != 0 {
+		t.Fatalf("absent deleteIfPresentInCache: deleted=%v count=%d err=%v", deleted, cc.deletes.Load(), err)
+	}
+	if deleted, err := deleteIfPresentInCache(ctx, cc, rq); err != nil || !deleted || cc.deletes.Load() != 1 {
+		t.Fatalf("present deleteIfPresentInCache: deleted=%v count=%d err=%v", deleted, cc.deletes.Load(), err)
+	}
+	cc.resetCounts()
+	if deleted, err := deleteIfPresentInCache(ctx, cc, rq); err != nil || deleted || cc.deletes.Load() != 0 {
+		t.Fatalf("second deleteIfPresentInCache should skip: deleted=%v count=%d err=%v", deleted, cc.deletes.Load(), err)
+	}
+}
+
+func TestIsReservedOrSystemNamespaceIncludesConfiguredReserved(t *testing.T) {
+	cfg, err := platform.Parse([]byte(`
+gateway:
+  namespace: envoy-gateway-system
+network:
+  dnsNamespace: coredns-system
+  sandboxNamespace: sandbox-ctrl
+  reservedNamespaces: [billing-internal, sec-ops]
+  systemNamespaces: [monitoring]
+  allowedEgressNamespaces: [harbor]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := namespaceReconcilerBase{
+		PlatformNamespace: "workspace-system",
+		AccountsNamespace: "workspace-accounts",
+		ManagersNamespace: "workspace-managers",
+	}
+	for _, reserved := range []string{
+		"kube-system", "workspace-system", "workspace-accounts", "workspace-managers",
+		"billing-internal", "sec-ops", "coredns-system", "sandbox-ctrl",
+		"envoy-gateway-system", "monitoring", "harbor", "team-a-build",
+	} {
+		if !base.isReservedOrSystemNamespace(reserved, cfg) {
+			t.Errorf("expected %q to be treated as reserved/system namespace", reserved)
+		}
+	}
+	if base.isReservedOrSystemNamespace("team-alpha", cfg) {
+		t.Error("expected normal tenant namespace team-alpha to be allowed")
+	}
+
+	// Verify apiReader() and now() helpers on namespaceReconcilerBase.
+	fixed := time.Date(2026, 5, 1, 12, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+	s := newControllerTestScheme(t)
+	fc := fake.NewClientBuilder().WithScheme(s).Build()
+	base.Client = fc
+	base.Now = func() time.Time { return fixed }
+	if base.apiReader() != fc {
+		t.Fatal("expected apiReader() to fall back to Client when APIReader is nil")
+	}
+	if !base.now().Equal(fixed.UTC()) || base.now().Location() != time.UTC {
+		t.Fatalf("expected now() in UTC matching fixed time, got %v", base.now())
+	}
+}
+
+func TestNodeAccountingStoreLifecycleAndConcurrency(t *testing.T) {
+	store := NewNodeAccountingStore("enflame.com/gcu")
+	always := corev1.ContainerRestartPolicyAlways
+
+	podOD := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "od-1", Namespace: "team-a", UID: "uid-od"},
+		Spec: corev1.PodSpec{
+			NodeName: "node-1",
+			Overhead: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+			InitContainers: []corev1.Container{{
+				Name:          "sidecar",
+				RestartPolicy: &always,
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+				},
+			}},
+			Containers: []corev1.Container{{
+				Name: "trainer",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("4"),
+						corev1.ResourceMemory: resource.MustParse("16Gi"),
+						"enflame.com/gcu":     resource.MustParse("2"),
+					},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	podSpot := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "spot-1",
+			Namespace: "team-b",
+			UID:       "uid-spot",
+			Labels:    map[string]string{naming.LabelQueueClass: "Spot"},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:          "node-1",
+			PriorityClassName: naming.PrioritySpotOpportunistic,
+			Containers: []corev1.Container{{
+				Name: "batch",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("2"),
+						corev1.ResourceMemory: resource.MustParse("8Gi"),
+						"enflame.com/gcu":     resource.MustParse("3"),
+					},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	store.OnAdd(podOD, false)
+	store.OnAdd(podSpot, false)
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"enflame.com/gcu":     resource.MustParse("8"),
+			},
+		},
+	}
+	gotStats, gotSlot := store.SummarizeNode(node, "enflame.com/gcu")
+	wantStats, wantSlot := resourcepool.SummarizeNodeAllocationWithGPU(node, []corev1.Pod{*podOD, *podSpot}, "enflame.com/gcu")
+	if gotStats != wantStats || gotSlot != wantSlot {
+		t.Fatalf("NodeAccountingStore mismatch: got=(%+v, %+v) want=(%+v, %+v)", gotStats, gotSlot, wantStats, wantSlot)
+	}
+
+	// Transition spot pod to PodSucceeded -> reclaimed from store immediately.
+	doneSpot := podSpot.DeepCopy()
+	doneSpot.Status.Phase = corev1.PodSucceeded
+	store.OnUpdate(podSpot, doneSpot)
+	_, _, usedGPUs, reclaimGPUs, podCount := store.NodeTotals("node-1")
+	if usedGPUs != 2 || reclaimGPUs != 0 || podCount != 1 {
+		t.Fatalf("after PodSucceeded: usedGPUs=%d reclaimGPUs=%d podCount=%d", usedGPUs, reclaimGPUs, podCount)
+	}
+
+	// Delete via DeletedFinalStateUnknown tombstone -> node removed cleanly.
+	store.OnDelete(toolscache.DeletedFinalStateUnknown{Key: "team-a/od-1", Obj: podOD})
+	if store.PodCount() != 0 {
+		t.Fatalf("expected 0 tracked pods after tombstone delete, got %d", store.PodCount())
+	}
+
+	// Concurrent reads and writes under -race.
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 200 {
+				p := podOD.DeepCopy()
+				p.UID = types.UID(fmt.Sprintf("w%d-p%d", worker, i%20))
+				p.Spec.NodeName = fmt.Sprintf("node-%d", i%5)
+				store.OnAdd(p, false)
+				_, _, _, _, _ = store.NodeTotals(p.Spec.NodeName)
+				_ = store.SnapshotNode(p.Spec.NodeName)
+				if i%3 == 0 {
+					store.OnDelete(p)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestClusterHardwareCatalogHashAndNotifications(t *testing.T) {
+	cat := NewClusterHardwareCatalog()
+	ch := cat.Subscribe()
+
+	pools := []v1.ResourcePool{{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
+	}}
+	res1 := capacity.ClusterCapacityResult{
+		Phase:         phaseReady,
+		InvariantHeld: true,
+		Flavors: []capacity.FlavorStatus{{
+			Flavor:          "h800-rdma",
+			GPUModel:        "h800",
+			GPUResource:     "nvidia.com/gpu",
+			RDMA:            true,
+			HealthyNodes:    10,
+			SchedulableGPUs: 80,
+		}},
+	}
+	if !cat.Update(res1, pools, []string{"nvidia.com/gpu"}, []string{"rdma/hca"}) {
+		t.Fatal("expected initial Catalog.Update to report changed=true")
+	}
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("expected initial Catalog subscriber notification")
+	}
+
+	// Node cordon / Ready flap changes counts & phase ONLY -> CatalogHash unchanged, 0 notifications!
+	res2 := res1
+	res2.Phase = phaseDegraded
+	res2.Flavors = []capacity.FlavorStatus{{
+		Flavor:          "h800-rdma",
+		GPUModel:        "h800",
+		GPUResource:     "nvidia.com/gpu",
+		RDMA:            true,
+		HealthyNodes:    9,
+		SchedulableGPUs: 72,
+	}}
+	if cat.Update(res2, pools, []string{"nvidia.com/gpu"}, []string{"rdma/hca"}) {
+		t.Fatal("expected node count/cordon change NOT to alter CatalogHash")
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("expected no subscriber notification on node count change, got %v", ev)
+	default:
+	}
+
+	// New hardware family or pool changes CatalogHash and notifies subscribers!
+	res3 := res2
+	res3.Flavors = append(res3.Flavors, capacity.FlavorStatus{
+		Flavor:      "b200-rdma",
+		GPUModel:    "b200",
+		GPUResource: "nvidia.com/gpu",
+		RDMA:        true,
+	})
+	if !cat.Update(res3, pools, []string{"nvidia.com/gpu"}, []string{"rdma/hca"}) {
+		t.Fatal("expected new flavor to change CatalogHash")
+	}
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("expected subscriber notification when new flavor added")
 	}
 }

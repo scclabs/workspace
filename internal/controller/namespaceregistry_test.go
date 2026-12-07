@@ -114,14 +114,14 @@ func TestNamespaceRegistryProvisionConflictAndDelete(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	hc, err := harbor.NewClient(harbor.Config{
+	hc, err := harbor.NewClientWithOptions(harbor.Config{
 		URL:               srv.URL,
 		Username:          "admin",
 		Password:          "pass",
 		ClusterName:       "bz1-dev1",
 		PublicProject:     "library",
 		StorageQuotaBytes: 100 << 30,
-	})
+	}, harbor.Options{AllowInsecureHTTP: true})
 	if err != nil {
 		t.Fatalf("harbor.NewClient: %v", err)
 	}

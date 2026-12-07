@@ -140,10 +140,10 @@ func (f *fakeHarbor) serve(w http.ResponseWriter, r *http.Request) {
 
 func newRegistryTestReconciler(t *testing.T, srvURL, prefix string, objs ...client.Object) (*WorkspaceReconciler, client.Client) {
 	t.Helper()
-	hc, err := harbor.NewClient(harbor.Config{
+	hc, err := harbor.NewClientWithOptions(harbor.Config{
 		URL: srvURL, Username: "admin", Password: "pw",
 		ClusterName: "c1", ProjectPrefix: prefix, PublicProject: "public",
-	})
+	}, harbor.Options{AllowInsecureHTTP: true})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
