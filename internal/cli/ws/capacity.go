@@ -128,7 +128,11 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 	}
 
 	capRes := capacity.ComputeClusterCapacity(
-		capacity.ClusterCapacityOptions{DefaultHotSpareNodes: cfg.DefaultHotSpareNodes},
+		capacity.ClusterCapacityOptions{
+			DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
+			ComputeConfig:        cfg.Compute,
+			GPUResources:         cfg.GPU.ResourceNames,
+		},
 		nodeList.Items,
 		poolList.Items,
 		queueList.Items,

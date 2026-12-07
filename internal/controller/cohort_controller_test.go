@@ -35,7 +35,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
@@ -75,38 +74,6 @@ func newControllerTestScheme(t *testing.T) *runtime.Scheme {
 		t.Fatal(err)
 	}
 	return s
-}
-
-func gatherControllerMetric(t *testing.T, name string, wantLabels map[string]string) (float64, bool) {
-	t.Helper()
-	families, err := ctrlmetrics.Registry.Gather()
-	if err != nil {
-		t.Fatalf("Gather metrics: %v", err)
-	}
-	for _, mf := range families {
-		if mf.GetName() != name {
-			continue
-		}
-		for _, m := range mf.GetMetric() {
-			if len(m.GetLabel()) != len(wantLabels) {
-				continue
-			}
-			matched := true
-			for _, lp := range m.GetLabel() {
-				if wantLabels[lp.GetName()] != lp.GetValue() {
-					matched = false
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-			if g := m.GetGauge(); g != nil {
-				return g.GetValue(), true
-			}
-		}
-	}
-	return 0, false
 }
 
 func drainRecorderEvents(rec *events.FakeRecorder) []string {

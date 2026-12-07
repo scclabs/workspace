@@ -385,12 +385,14 @@ func (s *Service) checkClusterCapacity(ctx context.Context, cfg *platform.Config
 		return
 	}
 
-	hotSpare := int32(0)
+	capOpts := capacity.ClusterCapacityOptions{}
 	if cfg != nil {
-		hotSpare = cfg.DefaultHotSpareNodes
+		capOpts.DefaultHotSpareNodes = cfg.DefaultHotSpareNodes
+		capOpts.ComputeConfig = cfg.Compute
+		capOpts.GPUResources = cfg.GPU.ResourceNames
 	}
 	capRes := capacity.ComputeClusterCapacity(
-		capacity.ClusterCapacityOptions{DefaultHotSpareNodes: hotSpare},
+		capOpts,
 		nodeList.Items,
 		poolList.Items,
 		queueList.Items,

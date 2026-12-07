@@ -8,6 +8,7 @@ rules:
   - ""
   resources:
   - configmaps
+  - limitranges
   - namespaces
   - resourcequotas
   - secrets
@@ -49,6 +50,14 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
 - apiGroups:
   - apps
   resources:
@@ -99,6 +108,7 @@ rules:
   - cohorts
   - localqueues
   - resourceflavors
+  - topologies
   verbs:
   - create
   - delete

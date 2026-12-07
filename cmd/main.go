@@ -365,15 +365,21 @@ func main() {
 	}
 	if enabledControllers[controller.NameResourcePool] {
 		reconcilers[controller.NameResourcePool] = &controller.ResourcePoolReconciler{
-			Client: mgr.GetClient(),
-			Config: cfg,
+			Client:   mgr.GetClient(),
+			Config:   cfg,
+			Recorder: mgr.GetEventRecorder("workspace-resourcepool"),
 		}
 		if kueue {
-			reconcilers["cohort"] = &controller.CohortProjectionReconciler{Client: mgr.GetClient(), Config: cfg}
+			reconcilers["cohort"] = &controller.CohortProjectionReconciler{
+				Client:   mgr.GetClient(),
+				Config:   cfg,
+				Recorder: mgr.GetEventRecorder("workspace-cohort"),
+			}
 		}
 		reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
-			Client: mgr.GetClient(),
-			Config: cfg,
+			Client:   mgr.GetClient(),
+			Config:   cfg,
+			Recorder: mgr.GetEventRecorder("workspace-hardware-probe"),
 		}
 		if err := mgr.Add(controller.PriorityClassInstaller{Client: mgr.GetClient()}); err != nil {
 			setupLog.Error(err, "Failed to add PriorityClass installer")
@@ -409,6 +415,7 @@ func main() {
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
 			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-queue"),
 			Kueue:                   kueue,
 			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
 			PlatformNamespace:       platform.Namespace(),
