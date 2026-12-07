@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -66,36 +65,20 @@ type NamespaceQuotaReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-func (r *NamespaceQuotaReconciler) apiReader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
+func (r *NamespaceQuotaReconciler) base() namespaceReconcilerBase {
+	return namespaceReconcilerBase{
+		Client:            r.Client,
+		APIReader:         r.APIReader,
+		Config:            r.Config,
+		PlatformNamespace: r.PlatformNamespace,
+		AccountsNamespace: r.AccountsNamespace,
+		ManagersNamespace: r.ManagersNamespace,
 	}
-	return r.Client
-}
-
-func (r *NamespaceQuotaReconciler) platformNamespace() string {
-	if ns := strings.TrimSpace(r.PlatformNamespace); ns != "" {
-		return ns
-	}
-	return platform.Namespace()
-}
-
-func (r *NamespaceQuotaReconciler) accountsNamespace() string {
-	if ns := strings.TrimSpace(r.AccountsNamespace); ns != "" {
-		return ns
-	}
-	return naming.AccountsNamespace
-}
-
-func (r *NamespaceQuotaReconciler) managersNamespace() string {
-	if ns := strings.TrimSpace(r.ManagersNamespace); ns != "" {
-		return ns
-	}
-	return naming.ManagersNamespace
 }
 
 func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
+	b := r.base()
 	nq := &v1.NamespaceQuota{}
 	if err := r.Get(ctx, req.NamespacedName, nq); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -123,16 +106,12 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	orig := nq.DeepCopy()
 	nq.Status.ObservedGeneration = nq.Generation
 
-	var cfg *platform.Config
-	if r.Config != nil {
-		var cfgErr error
-		cfg, cfgErr = r.Config.Get(ctx)
-		if cfgErr != nil {
-			return ctrl.Result{}, cfgErr
-		}
+	cfg, err := b.platformConfig(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
+	if b.isReservedOrSystemNamespace(ns, cfg) {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
 		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
@@ -143,7 +122,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
-	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
+	curNS, active, err := b.getActiveNamespace(ctx, ns)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -217,7 +196,7 @@ func (r *NamespaceQuotaReconciler) reconcileQuotaAndLimits(
 		if err := r.deleteQuota(ctx, ns); err != nil {
 			return err
 		}
-	} else if err := apply(ctx, r.Client, rq); err != nil {
+	} else if _, err := applyIfChanged(ctx, r.Client, rq); err != nil {
 		return fmt.Errorf("apply ResourceQuota: %w", err)
 	}
 
@@ -226,7 +205,7 @@ func (r *NamespaceQuotaReconciler) reconcileQuotaAndLimits(
 		if err := r.deleteLimitRange(ctx, ns); err != nil {
 			return err
 		}
-	} else if err := apply(ctx, r.Client, lr); err != nil {
+	} else if _, err := applyIfChanged(ctx, r.Client, lr); err != nil {
 		return fmt.Errorf("apply LimitRange: %w", err)
 	}
 
@@ -248,14 +227,15 @@ func (r *NamespaceQuotaReconciler) cleanup(ctx context.Context, ns string) error
 }
 
 func (r *NamespaceQuotaReconciler) deleteQuota(ctx context.Context, ns string) error {
-	return client.IgnoreNotFound(r.Delete(ctx, &corev1.ResourceQuota{
+	_, err := deleteIfPresentInCache(ctx, r.Client, &corev1.ResourceQuota{
 		ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceResourceQuotaName, Namespace: ns},
-	}))
+	})
+	return err
 }
 
 func (r *NamespaceQuotaReconciler) deleteLimitRange(ctx context.Context, ns string) error {
 	cur := &corev1.LimitRange{}
-	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.LimitRangeName}, cur)
+	err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.LimitRangeName}, cur)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -268,17 +248,26 @@ func (r *NamespaceQuotaReconciler) deleteLimitRange(ctx context.Context, ns stri
 	return client.IgnoreNotFound(r.Delete(ctx, cur))
 }
 
+func namespaceQuotaStoragePoolRequests(ctx context.Context, reader client.Reader) []reconcile.Request {
+	list := &v1.NamespaceQuotaList{}
+	if err := reader.List(ctx, list); err != nil {
+		return nil
+	}
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		if len(list.Items[i].Spec.StoragePools) == 0 {
+			continue
+		}
+		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: list.Items[i].Name}})
+	}
+	return out
+}
+
 func (r *NamespaceQuotaReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	allQuotas := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-		list := &v1.NamespaceQuotaList{}
-		if err := mgr.GetClient().List(ctx, list); err != nil {
-			return nil
-		}
-		out := make([]reconcile.Request, 0, len(list.Items))
-		for i := range list.Items {
-			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: list.Items[i].Name}})
-		}
-		return out
+	b := r.base()
+	platformNS := b.platformNamespace()
+	storagePoolQuotas := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		return namespaceQuotaStoragePoolRequests(ctx, mgr.GetClient())
 	})
 	configChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		if r.Config != nil {
@@ -303,9 +292,9 @@ func (r *NamespaceQuotaReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.LimitRange{},
 			byOwnerKindNamespace(naming.OwnerKindNamespaceQuota),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceQuota))).
-		Watches(&storagev1.StorageClass{}, allQuotas, builder.WithPredicates(storageClassAddedOrRemoved)).
+		Watches(&storagev1.StorageClass{}, storagePoolQuotas, builder.WithPredicates(storageClassAddedOrRemoved)).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
-			return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
+			return o.GetNamespace() == platformNS && o.GetName() == platform.ConfigMapName
 		}))).
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("namespacequota").

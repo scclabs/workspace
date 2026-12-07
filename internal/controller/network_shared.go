@@ -18,15 +18,13 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -36,6 +34,13 @@ import (
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
+)
+
+const (
+	nodeLocalDNSCIDR                = "169.254.25.10/32"
+	buildNetworkPolicyName          = "workspace-build-isolation"
+	annotationMultiNetworkPolicyFor = "k8s.v1.cni.cncf.io/policy-for"
+	ciliumPodNamespaceKey           = "k8s:io.kubernetes.pod.namespace"
 )
 
 func ownerLabels(kind string) map[string]string {
@@ -58,91 +63,95 @@ func effectiveEgressMode(net v1.WorkspaceNetworkSpec) v1.EgressMode {
 	return v1.EgressModeAllowAll
 }
 
-func effectiveEgressDenyCIDRs(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []string {
-	var out []string
-	add := func(cidrs []string) {
-		for _, raw := range cidrs {
-			c := strings.TrimSpace(raw)
-			if c != "" && !slices.Contains(out, c) {
-				out = append(out, c)
+func effectiveDenyPrefixes(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []netip.Prefix {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
+	base := cfg.DefaultEgressDenyPrefixes()
+	if len(net.EgressDenyCIDRs) == 0 {
+		return base
+	}
+	out := make([]netip.Prefix, len(base), len(base)+len(net.EgressDenyCIDRs))
+	copy(out, base)
+	for _, raw := range net.EgressDenyCIDRs {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func hasIPv6CIDRs(net v1.WorkspaceNetworkSpec, cfg *platform.Config) bool {
+	if cfg != nil && cfg.HasIPv6CIDRs() {
+		return true
+	}
+	for _, list := range [][]string{net.EgressDenyCIDRs, net.EgressAllowCIDRs} {
+		for _, raw := range list {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Is6() {
+				return true
 			}
 		}
 	}
-	if cfg != nil {
-		add(cfg.Network.DefaultEgressDenyCIDRs)
-	}
-	add(net.EgressDenyCIDRs)
-	return out
+	return false
 }
 
-func ipv4CIDRs(cidrs []string) []string {
-	var out []string
-	for _, c := range cidrs {
-		p, err := netip.ParsePrefix(c)
-		if err != nil || p.Addr().Is4() {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
-func ipv6CIDRs(cidrs []string) []string {
-	var out []string
-	for _, c := range cidrs {
-		p, err := netip.ParsePrefix(c)
-		if err == nil && p.Addr().Is6() {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
-func hasIPv6CIDRs(net v1.WorkspaceNetworkSpec, denyCIDRs []string, cfg *platform.Config) bool {
-	if len(ipv6CIDRs(denyCIDRs)) > 0 || len(ipv6CIDRs(net.EgressAllowCIDRs)) > 0 {
-		return true
-	}
-	if cfg == nil {
-		return false
-	}
-	for _, r := range cfg.Network.IntranetCIDRs {
-		if len(ipv6CIDRs([]string{r.CIDR})) > 0 || len(ipv6CIDRs(r.Except)) > 0 {
-			return true
-		}
-	}
-	return len(ipv6CIDRs(cfg.Network.PodCIDRs)) > 0 ||
-		len(ipv6CIDRs(cfg.Network.ServiceCIDRs)) > 0 ||
-		len(ipv6CIDRs(cfg.Network.AllowedEgressCIDRs)) > 0 ||
-		len(ipv6CIDRs(cfg.Network.NodeCIDRs)) > 0
-}
-
-func allowIPBlockWithDenies(allowCIDR string, denyCIDRs []string) (networkingv1.IPBlock, bool) {
-	allowPrefix, err := netip.ParsePrefix(allowCIDR)
-	if err != nil {
-		return networkingv1.IPBlock{CIDR: allowCIDR}, true
-	}
+func allowPrefixWithDenies(allowPrefix netip.Prefix, denyPrefixes []netip.Prefix) (networkingv1.IPBlock, bool) {
 	var except []string
-	for _, dc := range denyCIDRs {
-		denyPrefix, dErr := netip.ParsePrefix(dc)
-		if dErr != nil || allowPrefix.Addr().Is4() != denyPrefix.Addr().Is4() {
+	for _, denyPrefix := range denyPrefixes {
+		if allowPrefix.Addr().Is4() != denyPrefix.Addr().Is4() {
 			continue
 		}
 		if denyPrefix.Contains(allowPrefix.Addr()) && denyPrefix.Bits() <= allowPrefix.Bits() {
 			return networkingv1.IPBlock{}, false
 		}
 		if allowPrefix.Contains(denyPrefix.Addr()) && allowPrefix.Bits() < denyPrefix.Bits() {
-			except = append(except, denyPrefix.Masked().String())
+			masked := denyPrefix.Masked().String()
+			if !slices.Contains(except, masked) {
+				except = append(except, masked)
+			}
 		}
 	}
 	return networkingv1.IPBlock{CIDR: allowPrefix.Masked().String(), Except: except}, true
+}
+
+func allowCIDRWithDenies(allowCIDR string, denyPrefixes []netip.Prefix) (networkingv1.IPBlock, bool) {
+	trimmed := strings.TrimSpace(allowCIDR)
+	allowPrefix, err := netip.ParsePrefix(trimmed)
+	if err != nil {
+		return networkingv1.IPBlock{CIDR: trimmed}, true
+	}
+	return allowPrefixWithDenies(allowPrefix, denyPrefixes)
+}
+
+func buildNetworkPolicyDNSRule(cfg *platform.Config) networkingv1.NetworkPolicyEgressRule {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
+	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
+	dns := intstr.FromInt32(53)
+	// Scope DNS egress strictly to NodeLocalDNS (169.254.25.10/32) and the configured DNS namespace;
+	// never emit a destination-less port 53 rule that permits arbitrary UDP/TCP tunneling.
+	peers := []networkingv1.NetworkPolicyPeer{
+		{IPBlock: &networkingv1.IPBlock{CIDR: nodeLocalDNSCIDR}},
+	}
+	if dnsNS := strings.TrimSpace(cfg.Network.DNSNamespace); dnsNS != "" {
+		peers = append(peers, nsPeer(dnsNS))
+	}
+	return networkingv1.NetworkPolicyEgressRule{
+		To:    peers,
+		Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}},
+	}
 }
 
 func buildNetworkPolicyIngress(
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,
 	ns, wsName string,
-	extraIngressNS []string,
 	isolateEastWest, tightenOnly bool,
 ) ([]networkingv1.PolicyType, []networkingv1.NetworkPolicyIngressRule) {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
 	if !isolateEastWest {
 		if tightenOnly {
 			return nil, nil
@@ -170,20 +179,23 @@ func buildNetworkPolicyIngress(
 	for _, n := range net.IngressAllowNamespaces {
 		addNS(n)
 	}
-	for _, n := range extraIngressNS {
-		addNS(n)
-	}
 	if net.GatewayAccessMode == gatewayDedicatedMode {
-		labelKey, labelVal := "gateway.scclabs.dev/namespace", ns
-		if wsName != "" {
-			labelKey, labelVal = "gateway.scclabs.dev/workspace", wsName
+		// Always scope dedicated gateway ingress to the configured gateway namespace
+		// so tenants in other namespaces cannot bypass east-west isolation with forged Pod labels.
+		if gwNS := strings.TrimSpace(cfg.Gateway.Namespace); gwNS != "" {
+			labelKey, labelVal := cfg.Gateway.EffectiveDedicatedNamespaceLabel(), ns
+			if wsName != "" {
+				labelKey, labelVal = cfg.Gateway.EffectiveDedicatedWorkspaceLabel(), wsName
+			}
+			from = append(from, networkingv1.NetworkPolicyPeer{
+				NamespaceSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{corev1.LabelMetadataName: gwNS},
+				},
+				PodSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{labelKey: labelVal},
+				},
+			})
 		}
-		from = append(from, networkingv1.NetworkPolicyPeer{
-			NamespaceSelector: &metav1.LabelSelector{},
-			PodSelector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{labelKey: labelVal},
-			},
-		})
 	} else if cfg.Gateway.Enabled() {
 		addNS(cfg.Gateway.Namespace)
 	}
@@ -195,13 +207,13 @@ func buildNetworkPolicyEgress(
 	cfg *platform.Config,
 	ns string,
 	mode v1.EgressMode,
-	denyCIDRs []string,
+	denyPrefixes []netip.Prefix,
 	isolateEastWest bool,
 ) []networkingv1.NetworkPolicyEgressRule {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
 	same := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}}
-	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
-	dns := intstr.FromInt32(53)
-
 	egressTo := []networkingv1.NetworkPolicyPeer{same}
 	seenNS := map[string]struct{}{ns: {}}
 	addEgressNS := func(raw string) {
@@ -218,11 +230,9 @@ func buildNetworkPolicyEgress(
 	for _, allowedNS := range platformAllowedNamespaces(cfg) {
 		addEgressNS(allowedNS)
 	}
-	for _, cidr := range cfg.Network.AllowedEgressCIDRs {
-		if cidr != "" {
-			if blk, ok := allowIPBlockWithDenies(cidr, denyCIDRs); ok {
-				egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
-			}
+	for _, prefix := range cfg.AllowedEgressPrefixes() {
+		if blk, ok := allowPrefixWithDenies(prefix, denyPrefixes); ok {
+			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
 		}
 	}
 
@@ -232,8 +242,8 @@ func buildNetworkPolicyEgress(
 			addEgressNS(n)
 		}
 		for _, cidr := range net.EgressAllowCIDRs {
-			if cidr != "" {
-				if blk, ok := allowIPBlockWithDenies(cidr, denyCIDRs); ok {
+			if strings.TrimSpace(cidr) != "" {
+				if blk, ok := allowCIDRWithDenies(cidr, denyPrefixes); ok {
 					egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
 				}
 			}
@@ -249,27 +259,18 @@ func buildNetworkPolicyEgress(
 			}
 		}
 		egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
-			IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: networkPolicyAllowAllExcept(denyCIDRs, cfg)},
+			IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: networkPolicyAllowAllExcept(false, net, cfg)},
 		})
-		if hasIPv6CIDRs(net, denyCIDRs, cfg) {
+		if hasIPv6CIDRs(net, cfg) {
 			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
-				IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: networkPolicyAllowAllExceptV6(denyCIDRs, cfg)},
+				IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: networkPolicyAllowAllExcept(true, net, cfg)},
 			})
 		}
 	}
 
 	egressRules := []networkingv1.NetworkPolicyEgressRule{
 		{To: egressTo},
-		// Ports-only DNS rule keeps host-network NodeLocalDNS (169.254.25.10) reachable.
-		{
-			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}},
-		},
-	}
-	if cfg.Network.DNSNamespace != "" {
-		egressRules = append(egressRules, networkingv1.NetworkPolicyEgressRule{
-			To:    []networkingv1.NetworkPolicyPeer{nsPeer(cfg.Network.DNSNamespace)},
-			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}},
-		})
+		buildNetworkPolicyDNSRule(cfg),
 	}
 	if mode == v1.EgressModeAllowAll {
 		if nodeRule := networkPolicyNodeAccessRule(cfg); nodeRule != nil {
@@ -285,12 +286,14 @@ func buildNetworkPolicy(
 	ns, name string,
 	labels map[string]string,
 	wsName string,
-	extraIngressNS []string,
 	tightenOnly bool,
 ) *networkingv1.NetworkPolicy {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
 	isolateEastWest := net.IsolateCrossWorkspace == nil || *net.IsolateCrossWorkspace
 	policyTypes, ingressRules := buildNetworkPolicyIngress(
-		net, cfg, ns, wsName, extraIngressNS, isolateEastWest, tightenOnly,
+		net, cfg, ns, wsName, isolateEastWest, tightenOnly,
 	)
 
 	np := &networkingv1.NetworkPolicy{
@@ -304,17 +307,81 @@ func buildNetworkPolicy(
 	}
 
 	mode := effectiveEgressMode(net)
-	denyCIDRs := effectiveEgressDenyCIDRs(net, cfg)
-	if mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(net, cfg) {
+	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(net, cfg) {
 		if len(np.Spec.PolicyTypes) == 0 {
 			return nil
 		}
 		return np
 	}
 
+	denyPrefixes := effectiveDenyPrefixes(net, cfg)
 	np.Spec.PolicyTypes = append(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
-	np.Spec.Egress = buildNetworkPolicyEgress(net, cfg, ns, mode, denyCIDRs, isolateEastWest)
+	np.Spec.Egress = buildNetworkPolicyEgress(net, cfg, ns, mode, denyPrefixes, isolateEastWest)
 	return np
+}
+
+// buildBuildNamespaceNetworkPolicy constructs a strict default-deny NetworkPolicy
+// for a companion <ns>-build namespace: all ingress is denied, cross-tenant east-west
+// egress is denied, and outbound traffic is limited to scoped DNS, platform-allowed
+// registry/system targets, and external registries (excluding intranet/cluster/node/IMDS CIDRs).
+func buildBuildNamespaceNetworkPolicy(cfg *platform.Config, bns, wsName string) *networkingv1.NetworkPolicy {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
+	denyPrefixes := cfg.DefaultEgressDenyPrefixes()
+	var egressTo []networkingv1.NetworkPolicyPeer
+	seenNS := map[string]struct{}{}
+	for _, raw := range platformAllowedNamespaces(cfg) {
+		n := strings.TrimSpace(raw)
+		if n == "" {
+			continue
+		}
+		if _, dup := seenNS[n]; dup {
+			continue
+		}
+		seenNS[n] = struct{}{}
+		egressTo = append(egressTo, nsPeer(n))
+	}
+	for _, prefix := range cfg.AllowedEgressPrefixes() {
+		if blk, ok := allowPrefixWithDenies(prefix, denyPrefixes); ok {
+			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
+		}
+	}
+	emptyNet := v1.WorkspaceNetworkSpec{}
+	egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
+		IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: networkPolicyAllowAllExcept(false, emptyNet, cfg)},
+	})
+	if cfg.HasIPv6CIDRs() {
+		egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: networkPolicyAllowAllExcept(true, emptyNet, cfg)},
+		})
+	}
+	egressRules := []networkingv1.NetworkPolicyEgressRule{
+		{To: egressTo},
+		buildNetworkPolicyDNSRule(cfg),
+	}
+	if nodeRule := networkPolicyNodeAccessRule(cfg); nodeRule != nil {
+		egressRules = append(egressRules, *nodeRule)
+	}
+	return &networkingv1.NetworkPolicy{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      buildNetworkPolicyName,
+			Namespace: bns,
+			Labels: map[string]string{
+				naming.LabelManagedBy: naming.ManagedBy,
+				naming.LabelBuildFor:  wsName,
+			},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{},
+			PolicyTypes: []networkingv1.PolicyType{
+				networkingv1.PolicyTypeIngress,
+				networkingv1.PolicyTypeEgress,
+			},
+			Egress: egressRules,
+		},
+	}
 }
 
 func dnsToPorts(interceptDNS bool) []any {
@@ -334,8 +401,12 @@ func dnsToPorts(interceptDNS bool) []any {
 }
 
 func platformAllowedNamespaces(cfg *platform.Config) []string {
+	if cfg == nil {
+		return nil
+	}
 	var out []string
 	add := func(ns string) {
+		ns = strings.TrimSpace(ns)
 		if ns != "" && !slices.Contains(out, ns) {
 			out = append(out, ns)
 		}
@@ -356,11 +427,48 @@ func platformAllowedNamespaces(cfg *platform.Config) []string {
 func nonEmptyStrings(vals []string) []any {
 	var out []any
 	for _, v := range vals {
-		if v != "" {
-			out = append(out, v)
+		if s := strings.TrimSpace(v); s != "" {
+			out = append(out, s)
 		}
 	}
 	return out
+}
+
+func buildCiliumIngressEgressRules(cfg *platform.Config) []any {
+	if cfg == nil || cfg.Ingress.Domain == "" {
+		return nil
+	}
+	port := cfg.Ingress.Port
+	if port == 0 {
+		port = 443
+	}
+	ingressPorts := []any{map[string]any{
+		keyPorts: []any{map[string]any{keyPort: strconv.Itoa(port), keyProtocol: protoTCP}},
+	}}
+	var rules []any
+	if ingNS := strings.TrimSpace(cfg.Ingress.Namespace); ingNS != "" {
+		rules = append(rules, map[string]any{
+			keyToEndpoints: []any{map[string]any{
+				keyMatchLabels: map[string]any{ciliumPodNamespaceKey: ingNS},
+			}},
+			keyToPorts: ingressPorts,
+		})
+	}
+	v4, v6 := cfg.IngressCIDRsV4(), cfg.IngressCIDRsV6()
+	if len(v4)+len(v6) > 0 {
+		cidrs := make([]any, 0, len(v4)+len(v6))
+		for _, c := range v4 {
+			cidrs = append(cidrs, c)
+		}
+		for _, c := range v6 {
+			cidrs = append(cidrs, c)
+		}
+		rules = append(rules, map[string]any{
+			keyToCIDR:  cidrs,
+			keyToPorts: ingressPorts,
+		})
+	}
+	return rules
 }
 
 func buildCiliumNetworkPolicy(
@@ -369,25 +477,31 @@ func buildCiliumNetworkPolicy(
 	ns, name string,
 	labels map[string]string,
 ) *unstructured.Unstructured {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
 	mode := effectiveEgressMode(net)
 	allowFQDNs := nonEmptyStrings(net.EgressAllowDomains)
 	interceptDNS := mode == v1.EgressModeAllowlist && len(allowFQDNs) > 0
 	isolateEastWest := net.IsolateCrossWorkspace == nil || *net.IsolateCrossWorkspace
 
-	// Allow intra-namespace pods, ports-only DNS (for NodeLocalDNS 169.254.25.10),
-	// host DNS, and CoreDNS pod endpoints.
+	// Allow intra-namespace pods and strictly scoped DNS (NodeLocalDNS 169.254.25.10/32,
+	// host entity DNS, and CoreDNS pod endpoints in DNSNamespace).
 	egress := []any{
 		map[string]any{keyToEndpoints: []any{map[string]any{}}},
-		map[string]any{keyToPorts: dnsToPorts(interceptDNS)},
+		map[string]any{
+			keyToCIDR:  []any{nodeLocalDNSCIDR},
+			keyToPorts: dnsToPorts(interceptDNS),
+		},
 		map[string]any{
 			keyToEntities: []any{entityHost},
 			keyToPorts:    dnsToPorts(interceptDNS),
 		},
 	}
-	if cfg.Network.DNSNamespace != "" {
+	if dnsNS := strings.TrimSpace(cfg.Network.DNSNamespace); dnsNS != "" {
 		egress = append(egress, map[string]any{
 			keyToEndpoints: []any{map[string]any{
-				keyMatchLabels: map[string]any{"k8s:io.kubernetes.pod.namespace": cfg.Network.DNSNamespace},
+				keyMatchLabels: map[string]any{ciliumPodNamespaceKey: dnsNS},
 			}},
 			keyToPorts: dnsToPorts(interceptDNS),
 		})
@@ -406,27 +520,23 @@ func buildCiliumNetworkPolicy(
 		peers := make([]any, 0, len(allowedNS))
 		for _, n := range allowedNS {
 			peers = append(peers, map[string]any{
-				keyMatchLabels: map[string]any{"k8s:io.kubernetes.pod.namespace": n},
+				keyMatchLabels: map[string]any{ciliumPodNamespaceKey: n},
 			})
 		}
 		egress = append(egress, map[string]any{keyToEndpoints: peers})
 	}
-	if allowedCIDRs := nonEmptyStrings(cfg.Network.AllowedEgressCIDRs); len(allowedCIDRs) > 0 {
+	allowedV4, allowedV6 := cfg.AllowedEgressCIDRsV4(), cfg.AllowedEgressCIDRsV6()
+	if len(allowedV4)+len(allowedV6) > 0 {
+		allowedCIDRs := make([]any, 0, len(allowedV4)+len(allowedV6))
+		for _, c := range allowedV4 {
+			allowedCIDRs = append(allowedCIDRs, c)
+		}
+		for _, c := range allowedV6 {
+			allowedCIDRs = append(allowedCIDRs, c)
+		}
 		egress = append(egress, map[string]any{keyToCIDR: allowedCIDRs})
 	}
-	if cfg.Ingress.Domain != "" {
-		port := cfg.Ingress.Port
-		if port == 0 {
-			port = 443
-		}
-		// Under kube-proxy IPVS, Ingress/Harbor VIPs map to reserved:host/remote-node/cluster entities.
-		egress = append(egress, map[string]any{
-			keyToEntities: []any{entityHost, "remote-node", entityCluster},
-			keyToPorts: []any{map[string]any{
-				keyPorts: []any{map[string]any{keyPort: fmt.Sprintf("%d", port), keyProtocol: protoTCP}},
-			}},
-		})
-	}
+	egress = append(egress, buildCiliumIngressEgressRules(cfg)...)
 
 	egressDeny := buildCiliumEgressDeny(net, cfg)
 
@@ -490,75 +600,75 @@ func buildCiliumNetworkPolicy(
 }
 
 func hasPlatformEgressRestrictions(net v1.WorkspaceNetworkSpec, cfg *platform.Config) bool {
-	if len(effectiveEgressDenyCIDRs(net, cfg)) > 0 {
+	if len(net.EgressDenyCIDRs) > 0 {
 		return true
 	}
 	if cfg == nil {
 		return false
 	}
-	return len(cfg.Network.IntranetCIDRs) > 0 ||
-		len(cfg.Network.NodeCIDRs) > 0 ||
-		len(cfg.Network.DeniedNodePorts) > 0 ||
-		len(cfg.Network.PodCIDRs) > 0 ||
-		len(cfg.Network.ServiceCIDRs) > 0
+	return len(cfg.AllowAllExceptCIDRsV4()) > 0 ||
+		len(cfg.AllowAllExceptCIDRsV6()) > 0 ||
+		len(cfg.NodeCIDRsV4()) > 0 ||
+		len(cfg.NodeCIDRsV6()) > 0 ||
+		len(cfg.ParsedDeniedNodePorts()) > 0
 }
 
-func networkPolicyAllowAllExcept(denyCIDRs []string, cfg *platform.Config) []string {
-	except := ipv4CIDRs(denyCIDRs)
-	addExcept := func(cidrs []string) {
-		for _, c := range ipv4CIDRs(cidrs) {
-			if c != "" && !slices.Contains(except, c) {
-				except = append(except, c)
+func networkPolicyAllowAllExcept(ipv6 bool, net v1.WorkspaceNetworkSpec, cfg *platform.Config) []string {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
+	var base, nodeCIDRs []string
+	if ipv6 {
+		base = cfg.AllowAllExceptCIDRsV6()
+		nodeCIDRs = cfg.NodeCIDRsV6()
+	} else {
+		base = cfg.AllowAllExceptCIDRsV4()
+		nodeCIDRs = cfg.NodeCIDRsV4()
+	}
+	except := make([]string, 0, len(base)+len(nodeCIDRs)+len(net.EgressDenyCIDRs))
+	add := func(c string) {
+		if c != "" && !slices.Contains(except, c) {
+			except = append(except, c)
+		}
+	}
+	for _, c := range base {
+		add(c)
+	}
+	for _, c := range nodeCIDRs {
+		add(c)
+	}
+	for _, raw := range net.EgressDenyCIDRs {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			if !ipv6 {
+				add(c)
 			}
+			continue
 		}
-	}
-	for _, r := range cfg.Network.IntranetCIDRs {
-		addExcept([]string{r.CIDR})
-	}
-	addExcept(cfg.Network.PodCIDRs)
-	addExcept(cfg.Network.ServiceCIDRs)
-	return except
-}
-
-func networkPolicyAllowAllExceptV6(denyCIDRs []string, cfg *platform.Config) []string {
-	except := ipv6CIDRs(denyCIDRs)
-	addExcept := func(cidrs []string) {
-		for _, c := range ipv6CIDRs(cidrs) {
-			if c != "" && !slices.Contains(except, c) {
-				except = append(except, c)
-			}
+		if p.Addr().Is6() == ipv6 {
+			add(c)
 		}
-	}
-	if cfg != nil {
-		for _, r := range cfg.Network.IntranetCIDRs {
-			addExcept([]string{r.CIDR})
-		}
-		addExcept(cfg.Network.PodCIDRs)
-		addExcept(cfg.Network.ServiceCIDRs)
 	}
 	return except
 }
 
 func networkPolicyNodeAccessRule(cfg *platform.Config) *networkingv1.NetworkPolicyEgressRule {
-	if len(cfg.Network.NodeIPs) == 0 {
+	if cfg == nil {
 		return nil
 	}
-	nodePeers := make([]networkingv1.NetworkPolicyPeer, 0, len(cfg.Network.NodeIPs))
-	for _, rawIP := range cfg.Network.NodeIPs {
-		ip := strings.TrimSpace(rawIP)
-		if ip == "" {
-			continue
-		}
-		cidr := ip + "/32"
-		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() {
-			cidr = ip + "/128"
-		}
+	cidrs := cfg.NodeIPCIDRs()
+	if len(cidrs) == 0 {
+		return nil
+	}
+	nodePeers := make([]networkingv1.NetworkPolicyPeer, 0, len(cidrs))
+	for _, cidr := range cidrs {
 		nodePeers = append(nodePeers, networkingv1.NetworkPolicyPeer{
 			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
 		})
-	}
-	if len(nodePeers) == 0 {
-		return nil
 	}
 	tcp := corev1.ProtocolTCP
 	apiPort := intstr.FromInt32(6443)
@@ -590,32 +700,15 @@ func toCIDRRule(cidr string, except []string) map[string]any {
 	return r
 }
 
-func effectiveDeniedNodePorts(cfg *platform.Config) []string {
-	if cfg == nil {
-		return nil
-	}
-	if len(cfg.Network.DeniedNodePorts) > 0 {
-		return cfg.Network.DeniedNodePorts
-	}
-	if len(cfg.Network.NodeCIDRs) > 0 {
-		return platform.DefaultDeniedNodePorts()
-	}
-	return nil
-}
-
-func ciliumTCPPorts(specs []string) []any {
-	out := make([]any, 0, len(specs))
-	for _, raw := range specs {
-		start, end, err := platform.ParsePortRange(raw)
-		if err != nil {
-			continue
-		}
+func ciliumTCPPorts(ranges []platform.PortRange) []any {
+	out := make([]any, 0, len(ranges))
+	for _, pr := range ranges {
 		p := map[string]any{
-			keyPort:     fmt.Sprintf("%d", start),
+			keyPort:     strconv.Itoa(pr.Start),
 			keyProtocol: protoTCP,
 		}
-		if end > start {
-			p[keyEndPort] = int64(end)
+		if pr.End > pr.Start {
+			p[keyEndPort] = int64(pr.End)
 		}
 		out = append(out, p)
 	}
@@ -623,44 +716,58 @@ func ciliumTCPPorts(specs []string) []any {
 }
 
 func buildCiliumEgressDeny(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []any {
+	if cfg == nil {
+		cfg = &platform.Config{}
+	}
 	var out []any
 	coveredWithoutExcept := map[string]bool{}
-	if cfg != nil {
-		for _, r := range cfg.Network.IntranetCIDRs {
-			cidr := strings.TrimSpace(r.CIDR)
-			if cidr == "" {
-				continue
-			}
-			out = append(out, map[string]any{
-				keyToCIDRSet: []any{toCIDRRule(cidr, r.Except)},
-			})
-			if len(r.Except) == 0 {
-				coveredWithoutExcept[cidr] = true
-			}
-		}
-	}
-	for _, cidr := range effectiveEgressDenyCIDRs(net, cfg) {
-		if coveredWithoutExcept[cidr] {
+	for _, r := range cfg.Network.IntranetCIDRs {
+		cidr := strings.TrimSpace(r.CIDR)
+		if cidr == "" {
 			continue
 		}
-		out = append(out, map[string]any{keyToCIDR: []any{cidr}})
+		out = append(out, map[string]any{
+			keyToCIDRSet: []any{toCIDRRule(cidr, r.Except)},
+		})
+		if len(r.Except) == 0 {
+			coveredWithoutExcept[cidr] = true
+		}
 	}
-	if denyPorts := ciliumTCPPorts(effectiveDeniedNodePorts(cfg)); len(denyPorts) > 0 {
+	seenDeny := map[string]struct{}{}
+	addDenyCIDR := func(raw string) {
+		c := strings.TrimSpace(raw)
+		if c == "" || coveredWithoutExcept[c] {
+			return
+		}
+		if _, dup := seenDeny[c]; dup {
+			return
+		}
+		seenDeny[c] = struct{}{}
+		out = append(out, map[string]any{keyToCIDR: []any{c}})
+	}
+	for _, c := range cfg.DefaultEgressDenyCIDRsV4() {
+		addDenyCIDR(c)
+	}
+	for _, c := range cfg.DefaultEgressDenyCIDRsV6() {
+		addDenyCIDR(c)
+	}
+	for _, c := range net.EgressDenyCIDRs {
+		addDenyCIDR(c)
+	}
+	if denyPorts := ciliumTCPPorts(cfg.ParsedDeniedNodePorts()); len(denyPorts) > 0 {
 		// Cilium matches local/remote cluster nodes by reserved entity identity
 		// rather than CIDR, so deny node management ports by entity as well as CIDR.
 		out = append(out, map[string]any{
 			keyToEntities: []any{entityHost, "remote-node", entityKubeAPIServer},
 			keyToPorts:    []any{map[string]any{keyPorts: denyPorts}},
 		})
-		for _, rawCIDR := range cfg.Network.NodeCIDRs {
-			cidr := strings.TrimSpace(rawCIDR)
-			if cidr == "" {
-				continue
+		for _, list := range [][]string{cfg.NodeCIDRsV4(), cfg.NodeCIDRsV6()} {
+			for _, cidr := range list {
+				out = append(out, map[string]any{
+					keyToCIDRSet: []any{toCIDRRule(cidr, nil)},
+					keyToPorts:   []any{map[string]any{keyPorts: denyPorts}},
+				})
 			}
-			out = append(out, map[string]any{
-				keyToCIDRSet: []any{toCIDRRule(cidr, nil)},
-				keyToPorts:   []any{map[string]any{keyPorts: denyPorts}},
-			})
 		}
 	}
 	return out
@@ -671,14 +778,9 @@ func deleteCiliumPolicyNamed(ctx context.Context, c client.Client, ns, name stri
 	cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
 	cnp.SetName(name)
 	cnp.SetNamespace(ns)
-	err := c.Delete(ctx, cnp)
-	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-		return nil
-	}
+	_, err := deleteIfPresentInCache(ctx, c, cnp)
 	return err
 }
-
-const annotationMultiNetworkPolicyFor = "k8s.v1.cni.cncf.io/policy-for"
 
 func buildMultiNetworkPolicy(
 	ns, policyFor string,
@@ -757,9 +859,6 @@ func deleteMultiNetworkPolicyNamed(ctx context.Context, c client.Client, ns, nam
 	mnp.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
 	mnp.SetName(name)
 	mnp.SetNamespace(ns)
-	err := c.Delete(ctx, mnp)
-	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-		return nil
-	}
+	_, err := deleteIfPresentInCache(ctx, c, mnp)
 	return err
 }

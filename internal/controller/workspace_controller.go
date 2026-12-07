@@ -25,11 +25,14 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -76,7 +80,17 @@ const (
 	phaseRunning                     = "Running"
 	phaseSuspended                   = "Suspended"
 	gatewayDedicatedMode             = "Dedicated"
+	kindRoleBinding                  = "RoleBinding"
 )
+
+type workspaceSyncState struct {
+	synced     bool
+	needsFull  bool
+	statusOnly bool
+	configGen  uint64
+	suspended  bool
+	generation int64
+}
 
 // WorkspaceReconciler is a composite controller: it manages the Workspace
 // Namespace lifecycle, security baseline, platform manager RoleBinding,
@@ -112,6 +126,14 @@ type WorkspaceReconciler struct {
 	MaxConcurrentReconciles int
 	// Now overrides time.Now in tests.
 	Now func() time.Time
+
+	configGen            atomic.Uint64
+	stateMu              sync.Mutex
+	syncState            map[string]workspaceSyncState
+	registryOIDCGroup    map[string]string
+	sharedCMKeys         map[types.NamespacedName]struct{}
+	sharedSecretKeys     map[types.NamespacedName]struct{}
+	metricsTenantWatched bool
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
@@ -123,14 +145,6 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups="",resources=pods;persistentvolumeclaims,verbs=get;list;watch
-// +kubebuilder:rbac:groups=apps,resources=deployments;replicasets;statefulsets,verbs=get
-// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get
-// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get
-// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get
-// +kubebuilder:rbac:groups=kubeflow.org,resources=mpijobs;pytorchjobs;tfjobs;paddlejobs;xgboostjobs;jaxjobs,verbs=get
-// +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get
-// +kubebuilder:rbac:groups=ray.io,resources=rayclusters;rayjobs,verbs=get
 
 type poolAccessError struct {
 	reason string
@@ -177,6 +191,149 @@ func (r *WorkspaceReconciler) platformNamespace() string {
 	return platform.Namespace()
 }
 
+func (r *WorkspaceReconciler) platformConfig(ctx context.Context) (*platform.Config, error) {
+	var cfg *platform.Config
+	var err error
+	if r.Config != nil {
+		cfg, err = r.Config.Get(ctx)
+	} else {
+		cfg, err = platform.Parse(nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.updateSharedSourceWatchSets(cfg)
+	return cfg, nil
+}
+
+func (r *WorkspaceReconciler) updateSharedSourceWatchSets(cfg *platform.Config) {
+	if cfg == nil {
+		return
+	}
+	platformNS := r.platformNamespace()
+	cmKeys := make(map[types.NamespacedName]struct{}, len(cfg.SharedResources.ConfigMaps))
+	for _, ref := range cfg.SharedResources.ConfigMaps {
+		if ref.Name != "" {
+			cmKeys[types.NamespacedName{Namespace: ref.EffectiveNamespace(platformNS), Name: ref.Name}] = struct{}{}
+		}
+	}
+	secKeys := make(map[types.NamespacedName]struct{}, len(cfg.SharedResources.Secrets))
+	for _, ref := range cfg.SharedResources.Secrets {
+		if ref.Name != "" {
+			secKeys[types.NamespacedName{Namespace: ref.EffectiveNamespace(platformNS), Name: ref.Name}] = struct{}{}
+		}
+	}
+	r.stateMu.Lock()
+	r.sharedCMKeys = cmKeys
+	r.sharedSecretKeys = secKeys
+	r.stateMu.Unlock()
+}
+
+func (r *WorkspaceReconciler) isSharedSourceConfigMap(ns, name string) bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	_, ok := r.sharedCMKeys[types.NamespacedName{Namespace: ns, Name: name}]
+	return ok
+}
+
+func (r *WorkspaceReconciler) isSharedSourceSecret(ns, name string) bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	_, ok := r.sharedSecretKeys[types.NamespacedName{Namespace: ns, Name: name}]
+	return ok
+}
+
+func (r *WorkspaceReconciler) markNeedsFull(wsName string) {
+	if wsName == "" {
+		return
+	}
+	r.stateMu.Lock()
+	if r.syncState == nil {
+		r.syncState = map[string]workspaceSyncState{}
+	}
+	st := r.syncState[wsName]
+	st.needsFull = true
+	st.statusOnly = false
+	r.syncState[wsName] = st
+	r.stateMu.Unlock()
+}
+
+func (r *WorkspaceReconciler) markAllNeedsFull() {
+	r.stateMu.Lock()
+	for name, st := range r.syncState {
+		st.needsFull = true
+		st.statusOnly = false
+		r.syncState[name] = st
+	}
+	r.stateMu.Unlock()
+}
+
+func (r *WorkspaceReconciler) markStatusOnly(wsName string) {
+	if wsName == "" {
+		return
+	}
+	r.stateMu.Lock()
+	if st, ok := r.syncState[wsName]; ok && st.synced && !st.needsFull {
+		st.statusOnly = true
+		r.syncState[wsName] = st
+	}
+	r.stateMu.Unlock()
+}
+
+func (r *WorkspaceReconciler) clearWorkspaceState(wsName string) {
+	r.stateMu.Lock()
+	delete(r.syncState, wsName)
+	delete(r.registryOIDCGroup, wsName)
+	r.stateMu.Unlock()
+}
+
+func (r *WorkspaceReconciler) recordFullSync(ws *v1.Workspace, cfgGen uint64, suspended bool) {
+	if ws == nil {
+		return
+	}
+	r.stateMu.Lock()
+	if r.syncState == nil {
+		r.syncState = map[string]workspaceSyncState{}
+	}
+	r.syncState[ws.Name] = workspaceSyncState{
+		synced:     true,
+		needsFull:  false,
+		statusOnly: false,
+		configGen:  cfgGen,
+		suspended:  suspended,
+		generation: ws.Generation,
+	}
+	r.stateMu.Unlock()
+}
+
+func (r *WorkspaceReconciler) consumeStatusOnly(ws *v1.Workspace, effectiveSuspend bool) bool {
+	if ws == nil || !ws.DeletionTimestamp.IsZero() ||
+		ws.Status.ObservedGeneration != ws.Generation ||
+		ws.Status.Namespace == "" ||
+		!meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNamespace) {
+		return false
+	}
+	if !isNilRegistryProvider(r.Harbor) {
+		if ws.Status.Registry == nil ||
+			(ws.Status.Registry.Phase != registryPhaseReady && ws.Status.Registry.Phase != registryPhaseDisabled) {
+			return false
+		}
+	}
+	curCfgGen := r.configGen.Load()
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	st, ok := r.syncState[ws.Name]
+	if !ok || !st.synced || !st.statusOnly || st.needsFull {
+		return false
+	}
+	if st.configGen != curCfgGen || st.generation != ws.Generation || st.suspended != effectiveSuspend {
+		return false
+	}
+	st.statusOnly = false
+	r.syncState[ws.Name] = st
+	return true
+}
+
 func targetNamespace(ws *v1.Workspace, cfg *platform.Config) string {
 	if ws.Spec.Namespace != "" {
 		return ws.Spec.Namespace
@@ -188,9 +345,14 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	log := logf.FromContext(ctx)
 	ws := &v1.Workspace{}
 	if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			r.clearWorkspaceState(req.Name)
+			metrics.DeleteWorkspace(req.Name)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
 	}
-	cfg, err := r.Config.Get(ctx)
+	cfg, err := r.platformConfig(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -198,12 +360,15 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if !ws.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
+			r.clearWorkspaceState(ws.Name)
+			metrics.DeleteWorkspace(ws.Name)
 			return ctrl.Result{}, nil
 		}
-		done, err := r.finalize(ctx, ws, ns)
+		done, err := r.finalize(ctx, ws, cfg, ns)
 		if err != nil || !done {
 			return ctrl.Result{RequeueAfter: time.Second}, err
 		}
+		r.clearWorkspaceState(ws.Name)
 		metrics.DeleteWorkspace(ws.Name)
 		controllerutil.RemoveFinalizer(ws, naming.FinalizerWorkspace)
 		return ctrl.Result{}, r.Update(ctx, ws)
@@ -217,11 +382,41 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	orig := ws.DeepCopy()
 	ws.Status.Namespace = ns
 	ws.Status.ObservedGeneration = ws.Generation
-	allChildrenReady, effectiveSuspend, requeueAfter, err := r.reconcileWorkspace(ctx, ws, orig, cfg, ns)
-	if err != nil {
-		metrics.ObserveWorkspace(ws.Name, false, nil)
-		return r.handleReconcileError(ctx, ws, orig, err)
+	cfgGen := r.configGen.Load()
+
+	expired, ttlRequeue := r.evaluateWorkspaceTTL(ws, orig)
+	effectiveSuspend := ws.Spec.Suspend || expired
+
+	var allChildrenReady bool
+	var requeueAfter time.Duration
+	if r.consumeStatusOnly(orig, effectiveSuspend) {
+		var ok bool
+		allChildrenReady, ok, err = r.reconcileChildStatusOnly(ctx, ws, cfg, ns)
+		if err != nil {
+			metrics.ObserveWorkspace(ws.Name, false, nil)
+			return r.handleReconcileError(ctx, ws, orig, err)
+		}
+		if ok {
+			requeueAfter = ttlRequeue
+		} else {
+			// A child CR disappeared; fall back to full reconcile to recreate it.
+			r.markNeedsFull(ws.Name)
+			allChildrenReady, effectiveSuspend, requeueAfter, err = r.reconcileWorkspace(ctx, ws, orig, cfg, ns, effectiveSuspend, ttlRequeue)
+			if err != nil {
+				metrics.ObserveWorkspace(ws.Name, false, nil)
+				return r.handleReconcileError(ctx, ws, orig, err)
+			}
+			r.recordFullSync(ws, cfgGen, effectiveSuspend)
+		}
+	} else {
+		allChildrenReady, effectiveSuspend, requeueAfter, err = r.reconcileWorkspace(ctx, ws, orig, cfg, ns, effectiveSuspend, ttlRequeue)
+		if err != nil {
+			metrics.ObserveWorkspace(ws.Name, false, nil)
+			return r.handleReconcileError(ctx, ws, orig, err)
+		}
+		r.recordFullSync(ws, cfgGen, effectiveSuspend)
 	}
+
 	if allChildrenReady {
 		setCondition(ws, v1.ConditionReady, metav1.ConditionTrue, phaseReady, "")
 		if effectiveSuspend {
@@ -398,13 +593,167 @@ func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool
 	return false, ws.Spec.ExpiresAt.Sub(now)
 }
 
-func (r *WorkspaceReconciler) reconcileWorkspace(
-	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string,
-) (bool, bool, time.Duration, error) {
-	expired, ttlRequeue := r.evaluateWorkspaceTTL(ws, orig)
-	effectiveSuspend := ws.Spec.Suspend || expired
+// applyIfChangedWithReader compares desired obj against the object read via reader
+// before issuing a server-side Apply. Use this for objects outside the manager's
+// filtered cache (e.g. tenant default ServiceAccounts, CSI mask ConfigMaps, or
+// namespace-scoped Roles in accountsNamespace).
+func applyIfChangedWithReader(ctx context.Context, c client.Client, reader client.Reader, obj client.Object) error {
+	if obj == nil {
+		return nil
+	}
+	if reader == nil {
+		reader = c
+	}
+	existing := newEmptyObjectLike(obj)
+	if existing == nil {
+		return apply(ctx, c, obj)
+	}
+	err := reader.Get(ctx, client.ObjectKeyFromObject(obj), existing)
+	if apierrors.IsNotFound(err) {
+		return apply(ctx, c, obj)
+	}
+	if err != nil {
+		return err
+	}
+	if managedObjectMatches(obj, existing) {
+		return nil
+	}
+	return apply(ctx, c, obj)
+}
 
-	adopted, hadShared, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, ns)
+// deleteIfPresentWithReader reads via reader before issuing Delete, avoiding
+// unnecessary 404 Delete calls for objects outside the manager's filtered cache.
+func deleteIfPresentWithReader(ctx context.Context, c client.Client, reader client.Reader, obj client.Object) error {
+	if obj == nil {
+		return nil
+	}
+	if reader == nil {
+		reader = c
+	}
+	existing := newEmptyObjectLike(obj)
+	if existing == nil {
+		if err := c.Delete(ctx, obj); err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+	err := reader.Get(ctx, client.ObjectKeyFromObject(obj), existing)
+	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !existing.GetDeletionTimestamp().IsZero() {
+		return nil
+	}
+	if err := c.Delete(ctx, existing); err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func workspaceGuaranteedByFamily(ws *v1.Workspace) map[string]int32 {
+	guaranteedByFamily := map[string]int32{}
+	if ws != nil && ws.Spec.Compute != nil {
+		for _, cq := range ws.Spec.Compute.Guarantees {
+			fam := naming.HardwareFamilyKey(cq.GPUModel, cq.RDMA)
+			guaranteedByFamily[fam] += cq.GuaranteedGPUs
+		}
+	}
+	return guaranteedByFamily
+}
+
+func (r *WorkspaceReconciler) metricsTenantReader() client.Reader {
+	if r.metricsTenantWatched {
+		return r.Client
+	}
+	return r.apiReader()
+}
+
+// reconcileChildStatusOnly aggregates child CR conditions, queue status, and
+// observability projection directly from the local cache without re-applying
+// Namespace/SA/ConfigMap/RB/child CRs or making Harbor HTTP calls.
+// Returns (allReady, handled, err); handled==false requests a fallback to full reconcile.
+func (r *WorkspaceReconciler) reconcileChildStatusOnly(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+) (bool, bool, error) {
+	liveQuota := &v1.NamespaceQuota{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, liveQuota); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, false, nil
+		}
+		return false, true, err
+	}
+	quotaReady, err := r.aggregateQuotaStatus(ctx, ws, ns, liveQuota)
+	if err != nil {
+		return false, true, err
+	}
+
+	liveNet := &v1.NamespaceNetwork{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, liveNet); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, false, nil
+		}
+		return false, true, err
+	}
+	netReady, err := r.aggregateNetworkStatus(ctx, ws, ns, liveNet)
+	if err != nil {
+		return false, true, err
+	}
+
+	liveQueue := &v1.NamespaceQueue{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, liveQueue); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, false, nil
+		}
+		return false, true, err
+	}
+	guaranteedByFamily := workspaceGuaranteedByFamily(ws)
+	queueReady, err := r.aggregateQueueStatus(ws, liveQueue)
+	if err != nil {
+		return false, true, err
+	}
+
+	accessReady := true
+	if ws.Spec.Access == nil {
+		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionAccess)
+	} else if r.AccessDisabled {
+		setCondition(ws, v1.ConditionAccess, metav1.ConditionFalse, reasonAccessControllerDisabled,
+			"NamespaceAccess controller is disabled on this operator")
+		accessReady = false
+	} else {
+		liveAccess := &v1.NamespaceAccess{}
+		if err := r.Get(ctx, types.NamespacedName{Name: ns}, liveAccess); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, false, nil
+			}
+			return false, true, err
+		}
+		accessReady = r.aggregateAccessStatus(ws, liveAccess)
+	}
+
+	obsSt, _, err := projectObservabilityStatus(ctx, r.metricsTenantReader(), r.restMapper(), cfg, ns)
+	if err != nil {
+		return false, true, err
+	}
+	ws.Status.Observability = obsSt
+
+	allReady := quotaReady && netReady && queueReady && accessReady
+	metrics.ObserveWorkspace(ws.Name, allReady, guaranteedByFamily)
+	return allReady, true, nil
+}
+
+func (r *WorkspaceReconciler) reconcileWorkspace(
+	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string, effectiveSuspend bool, ttlRequeue time.Duration,
+) (bool, bool, time.Duration, error) {
+	adopted, hadShared, err := r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
 	if err != nil {
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "CreateFailed", err.Error())
 		return false, effectiveSuspend, 0, err
@@ -415,7 +764,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 			return false, effectiveSuspend, 0, err
 		}
 	}
-	if err := r.ensureJuiceFSMaskConfigMap(ctx, ws, ns); err != nil {
+	if err := r.ensureCSIMaskConfigMaps(ctx, ws, cfg, ns); err != nil {
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "MaskConfigMapFailed", err.Error())
 		return false, effectiveSuspend, 0, err
 	}
@@ -470,26 +819,43 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, 0, err
 	}
 
-	obsSt, obsPending, err := projectObservabilityStatus(ctx, r.apiReader(), cfg, ns)
+	obsSt, _, err := projectObservabilityStatus(ctx, r.metricsTenantReader(), r.restMapper(), cfg, ns)
 	if err != nil {
 		return false, effectiveSuspend, 0, err
 	}
 	ws.Status.Observability = obsSt
 
 	// Registry runs last so a Harbor outage never blocks queue projection.
-	regRequeue, err := r.reconcileRegistry(ctx, ws, ns)
+	regRequeue, err := r.reconcileRegistryWithConfig(ctx, ws, orig, cfg, ns)
 	if err != nil {
 		return false, effectiveSuspend, 0, err
 	}
-	var obsRequeue time.Duration
-	if obsPending {
-		obsRequeue = 2 * time.Second
-	}
-	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, regRequeue, obsRequeue)
+	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, regRequeue)
 
 	allReady := quotaReady && netReady && queueReady && accessReady
 	metrics.ObserveWorkspace(ws.Name, allReady, guaranteedByFamily)
 	return allReady, effectiveSuspend, requeueAfter, nil
+}
+
+func (r *WorkspaceReconciler) aggregateQuotaStatus(
+	ctx context.Context, ws *v1.Workspace, ns string, live *v1.NamespaceQuota,
+) (bool, error) {
+	cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
+	if live.Status.ObservedGeneration != live.Generation || cond == nil {
+		setCondition(ws, v1.ConditionQuota, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceQuota to reconcile")
+		return false, nil
+	}
+	setCondition(ws, v1.ConditionQuota, cond.Status, cond.Reason, cond.Message)
+	if cond.Status != metav1.ConditionTrue {
+		return false, nil
+	}
+	// Zero-window cutover from pre-0.22.0 Workspace-owned ResourceQuota.
+	if _, err := deleteIfPresentInCache(ctx, r.Client, &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns},
+	}); err != nil {
+		return false, fmt.Errorf("delete legacy ResourceQuota %s/%s: %w", ns, naming.ResourceQuotaName, err)
+	}
+	return true, nil
 }
 
 func (r *WorkspaceReconciler) reconcileChildQuota(
@@ -514,28 +880,36 @@ func (r *WorkspaceReconciler) reconcileChildQuota(
 			Quota:                 ws.Spec.Quota,
 		},
 	}
-	if err := apply(ctx, r.Client, desired); err != nil {
+	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
 		return false, fmt.Errorf("apply NamespaceQuota %s: %w", ns, err)
 	}
 
 	live := &v1.NamespaceQuota{}
 	if err := r.Get(ctx, types.NamespacedName{Name: ns}, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			setCondition(ws, v1.ConditionQuota, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceQuota to reconcile")
+			return false, nil
+		}
 		return false, err
 	}
+	return r.aggregateQuotaStatus(ctx, ws, ns, live)
+}
+
+func (r *WorkspaceReconciler) aggregateNetworkStatus(
+	ctx context.Context, ws *v1.Workspace, ns string, live *v1.NamespaceNetwork,
+) (bool, error) {
 	cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
 	if live.Status.ObservedGeneration != live.Generation || cond == nil {
-		setCondition(ws, v1.ConditionQuota, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceQuota to reconcile")
+		setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceNetwork to reconcile")
 		return false, nil
 	}
-	setCondition(ws, v1.ConditionQuota, cond.Status, cond.Reason, cond.Message)
+	setCondition(ws, v1.ConditionNetwork, cond.Status, cond.Reason, cond.Message)
 	if cond.Status != metav1.ConditionTrue {
 		return false, nil
 	}
-	// Zero-window cutover from pre-0.22.0 Workspace-owned ResourceQuota.
-	if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.ResourceQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns},
-	})); err != nil {
-		return false, fmt.Errorf("delete legacy ResourceQuota %s/%s: %w", ns, naming.ResourceQuotaName, err)
+	// Zero-window cutover from pre-0.22.0 Workspace-owned NetworkPolicy / CiliumNetworkPolicy.
+	if err := r.deleteLegacyNetworkPolicies(ctx, ns); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -559,26 +933,48 @@ func (r *WorkspaceReconciler) reconcileChildNetwork(
 			WorkspaceNetworkSpec: ws.Spec.Network,
 		},
 	}
-	if err := apply(ctx, r.Client, desired); err != nil {
+	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
 		return false, fmt.Errorf("apply NamespaceNetwork %s: %w", ns, err)
 	}
 
 	live := &v1.NamespaceNetwork{}
 	if err := r.Get(ctx, types.NamespacedName{Name: ns}, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceNetwork to reconcile")
+			return false, nil
+		}
 		return false, err
 	}
-	cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
-	if live.Status.ObservedGeneration != live.Generation || cond == nil {
-		setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceNetwork to reconcile")
+	return r.aggregateNetworkStatus(ctx, ws, ns, live)
+}
+
+func (r *WorkspaceReconciler) aggregateQueueStatus(ws *v1.Workspace, live *v1.NamespaceQueue) (bool, error) {
+	ws.Status.ClusterQueue = live.Status.ClusterQueue
+	ws.Status.LocalQueue = live.Status.LocalQueue
+	ws.Status.Queues = live.Status.Queues
+	if len(live.Status.AllocatedGPUs) > 0 {
+		ws.Status.AllocatedGPUs = live.Status.AllocatedGPUs
+	} else {
+		ws.Status.AllocatedGPUs = nil
+	}
+
+	readyCond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
+	queueCond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionQueues)
+	if live.Status.ObservedGeneration != live.Generation || readyCond == nil {
+		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceQueue to reconcile")
 		return false, nil
 	}
-	setCondition(ws, v1.ConditionNetwork, cond.Status, cond.Reason, cond.Message)
-	if cond.Status != metav1.ConditionTrue {
-		return false, nil
+	if queueCond != nil {
+		setCondition(ws, v1.ConditionQueues, queueCond.Status, queueCond.Reason, queueCond.Message)
+	} else {
+		setCondition(ws, v1.ConditionQueues, readyCond.Status, readyCond.Reason, readyCond.Message)
 	}
-	// Zero-window cutover from pre-0.22.0 Workspace-owned NetworkPolicy / CiliumNetworkPolicy.
-	if err := r.deleteLegacyNetworkPolicies(ctx, ns); err != nil {
-		return false, err
+	if readyCond.Status != metav1.ConditionTrue {
+		switch readyCond.Reason {
+		case reasonPoolNotFound, reasonResourcePoolOff, reasonNoQueuesEnabled:
+			return false, &poolAccessError{reason: readyCond.Reason, msg: readyCond.Message}
+		}
+		return false, nil
 	}
 	return true, nil
 }
@@ -591,20 +987,17 @@ func (r *WorkspaceReconciler) reconcileChildQueue(
 		SuspendPolicy: ws.Spec.SuspendPolicy,
 		ResourcePools: ws.Spec.ResourcePools,
 	}
-	guaranteedByFamily := map[string]int32{}
+	guaranteedByFamily := workspaceGuaranteedByFamily(ws)
 	if ws.Spec.Compute != nil {
 		spec.DefaultQueue = ws.Spec.Compute.DefaultQueue
 		spec.DefaultInstanceType = ws.Spec.Compute.DefaultInstanceType
+		spec.InstanceTypePolicy = ws.Spec.Compute.InstanceTypePolicy
 		spec.OnDemandEnabled = ws.Spec.Compute.OnDemandEnabled
 		spec.FairSharingWeight = ws.Spec.Compute.FairSharingWeight
 		spec.Cohort = ws.Spec.Compute.Cohort
 		spec.MaxExecutionTime = ws.Spec.Compute.MaxExecutionTime
 		spec.Guarantees = ws.Spec.Compute.Guarantees
 		spec.Spot = ws.Spec.Compute.Spot
-		for _, cq := range ws.Spec.Compute.Guarantees {
-			fam := naming.HardwareFamilyKey(cq.GPUModel, cq.RDMA)
-			guaranteedByFamily[fam] += cq.GuaranteedGPUs
-		}
 	}
 	anns, err := r.prepareChildAnnotations(ctx, ws, ns, adopted, naming.OwnerKindNamespaceQueue, &v1.NamespaceQueue{})
 	if err != nil {
@@ -620,43 +1013,30 @@ func (r *WorkspaceReconciler) reconcileChildQueue(
 		},
 		Spec: spec,
 	}
-	if err := apply(ctx, r.Client, desired); err != nil {
+	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
 		return false, guaranteedByFamily, fmt.Errorf("apply NamespaceQueue %s: %w", ns, err)
 	}
 
 	live := &v1.NamespaceQueue{}
 	if err := r.Get(ctx, types.NamespacedName{Name: ns}, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceQueue to reconcile")
+			return false, guaranteedByFamily, nil
+		}
 		return false, guaranteedByFamily, err
 	}
+	ready, err := r.aggregateQueueStatus(ws, live)
+	return ready, guaranteedByFamily, err
+}
 
-	ws.Status.ClusterQueue = live.Status.ClusterQueue
-	ws.Status.LocalQueue = live.Status.LocalQueue
-	ws.Status.Queues = live.Status.Queues
-	if len(live.Status.AllocatedGPUs) > 0 {
-		ws.Status.AllocatedGPUs = live.Status.AllocatedGPUs
-	} else {
-		ws.Status.AllocatedGPUs = nil
+func (r *WorkspaceReconciler) aggregateAccessStatus(ws *v1.Workspace, live *v1.NamespaceAccess) bool {
+	cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
+	if live.Status.ObservedGeneration != live.Generation || cond == nil {
+		setCondition(ws, v1.ConditionAccess, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceAccess to reconcile")
+		return false
 	}
-
-	readyCond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
-	queueCond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionQueues)
-	if live.Status.ObservedGeneration != live.Generation || readyCond == nil {
-		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceQueue to reconcile")
-		return false, guaranteedByFamily, nil
-	}
-	if queueCond != nil {
-		setCondition(ws, v1.ConditionQueues, queueCond.Status, queueCond.Reason, queueCond.Message)
-	} else {
-		setCondition(ws, v1.ConditionQueues, readyCond.Status, readyCond.Reason, readyCond.Message)
-	}
-	if readyCond.Status != metav1.ConditionTrue {
-		switch readyCond.Reason {
-		case reasonPoolNotFound, reasonResourcePoolOff, reasonNoQueuesEnabled:
-			return false, guaranteedByFamily, &poolAccessError{reason: readyCond.Reason, msg: readyCond.Message}
-		}
-		return false, guaranteedByFamily, nil
-	}
-	return true, guaranteedByFamily, nil
+	setCondition(ws, v1.ConditionAccess, cond.Status, cond.Reason, cond.Message)
+	return cond.Status == metav1.ConditionTrue
 }
 
 func (r *WorkspaceReconciler) reconcileChildAccess(
@@ -692,27 +1072,25 @@ func (r *WorkspaceReconciler) reconcileChildAccess(
 		},
 		Spec: *ws.Spec.Access.DeepCopy(),
 	}
-	if err := apply(ctx, r.Client, desired); err != nil {
+	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
 		return false, fmt.Errorf("apply NamespaceAccess %s: %w", ns, err)
 	}
 
 	live := &v1.NamespaceAccess{}
 	if err := r.Get(ctx, types.NamespacedName{Name: ns}, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			setCondition(ws, v1.ConditionAccess, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceAccess to reconcile")
+			return false, nil
+		}
 		return false, err
 	}
-	cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
-	if live.Status.ObservedGeneration != live.Generation || cond == nil {
-		setCondition(ws, v1.ConditionAccess, metav1.ConditionFalse, "Reconciling", "waiting for NamespaceAccess to reconcile")
-		return false, nil
-	}
-	setCondition(ws, v1.ConditionAccess, cond.Status, cond.Reason, cond.Message)
-	return cond.Status == metav1.ConditionTrue, nil
+	return r.aggregateAccessStatus(ws, live), nil
 }
 
 func (r *WorkspaceReconciler) deleteLegacyNetworkPolicies(ctx context.Context, ns string) error {
-	if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
+	if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: naming.NetworkPolicyName, Namespace: ns},
-	})); err != nil {
+	}); err != nil {
 		return fmt.Errorf("delete legacy NetworkPolicy %s/%s: %w", ns, naming.NetworkPolicyName, err)
 	}
 	if kf.CiliumInstalled(r.restMapper()) {
@@ -726,6 +1104,9 @@ func (r *WorkspaceReconciler) deleteLegacyNetworkPolicies(ctx context.Context, n
 // observabilityStatus derives the workspace monitoring endpoints from the
 // platform config; nil when the platform publishes none.
 func observabilityStatus(cfg *platform.Config, ns string) *v1.WorkspaceObservabilityStatus {
+	if cfg == nil {
+		return nil
+	}
 	o := cfg.Observability
 	if o.MetricsGatewayURL == "" && o.LogsGatewayURL == "" && o.GrafanaURL == "" {
 		return nil
@@ -753,7 +1134,8 @@ func isForbiddenNamespaceMetadataKey(key string) bool {
 		strings.HasPrefix(k, "k8s.io/") ||
 		strings.Contains(k, ".k8s.io/") ||
 		strings.HasPrefix(k, "kueue.x-k8s.io/") ||
-		strings.HasPrefix(k, "obs.scclabs.dev/")
+		strings.HasPrefix(k, "obs.scclabs.dev/") ||
+		strings.HasPrefix(k, naming.PrefixGateway)
 }
 
 func trashRetentionValue(ws *v1.Workspace, cfg *platform.Config) string {
@@ -773,17 +1155,51 @@ func effectiveInstanceTypePolicy(ws *v1.Workspace, cfg *platform.Config) v1.Inst
 	return v1.InstanceTypePolicyStrict
 }
 
+var workspaceConditionalNamespaceLabels = []string{
+	naming.LabelNetworkIsolated,
+	naming.LabelKueueManaged,
+	naming.LabelObservabilityEnabled,
+}
+
+func workspaceNamespaceNeedsApply(desired, cur *corev1.Namespace, ws, orig *v1.Workspace) bool {
+	if cur == nil {
+		return true
+	}
+	if orig == nil || orig.Status.ObservedGeneration != ws.Generation {
+		// Spec changed (e.g. removed custom namespaceMetadata key); run SSA so removed keys clear.
+		return true
+	}
+	if !managedObjectMatches(desired, cur) {
+		return true
+	}
+	for _, k := range workspaceConditionalNamespaceLabels {
+		if _, want := desired.Labels[k]; !want {
+			if _, have := cur.Labels[k]; have {
+				return true
+			}
+		}
+	}
+	if _, want := desired.Annotations[naming.AnnotationHasSharedResources]; !want {
+		if _, have := cur.Annotations[naming.AnnotationHasSharedResources]; have {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
-	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string,
 ) (bool, bool, error) {
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
 		return false, false, &namespaceConflictError{ns: ns}
 	}
 	cur := &corev1.Namespace{}
-	err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, cur)
+	err := r.Get(ctx, types.NamespacedName{Name: ns}, cur)
 	var adopted, hadShared bool
+	var existing *corev1.Namespace
 	switch {
 	case err == nil:
+		existing = cur
 		hadShared = cur.Annotations[naming.AnnotationHasSharedResources] == valueTrue
 		owner := cur.Labels[naming.LabelWorkspace]
 		switch {
@@ -801,14 +1217,18 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 	}
 
 	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared)
-	return adopted, hadShared, apply(ctx, r.Client, &corev1.Namespace{
+	desired := &corev1.Namespace{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        ns,
 			Labels:      labels,
 			Annotations: annotations,
 		},
-	})
+	}
+	if !workspaceNamespaceNeedsApply(desired, existing, ws, orig) {
+		return adopted, hadShared, nil
+	}
+	return adopted, hadShared, apply(ctx, r.Client, desired)
 }
 
 func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
@@ -848,7 +1268,7 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 		labels[naming.LabelKueueManaged] = valueTrue
 	}
 	effectiveSuspend := ws.Spec.Suspend || r.isWorkspaceExpired(ws)
-	if (cfg.Observability.MetricsGatewayURL != "" || cfg.Observability.LogsGatewayURL != "" || cfg.Observability.GrafanaURL != "") && !effectiveSuspend {
+	if cfg != nil && cfg.Integrations.MetricsTenant && !effectiveSuspend {
 		labels[naming.LabelObservabilityEnabled] = valueTrue
 	}
 	if !adopted {
@@ -953,7 +1373,7 @@ func (r *WorkspaceReconciler) reconcileSharedResources(
 	if hasConfiguredSec || hadShared {
 		var desiredSecrets map[string]struct{}
 		var err error
-		desiredSecrets, requeue, err = r.syncSharedSecrets(ctx, ws, cfg.SharedResources.Secrets, ns)
+		desiredSecrets, requeue, err = r.syncSharedSecrets(ctx, ws, cfg, cfg.SharedResources.Secrets, ns)
 		if err != nil {
 			return 0, err
 		}
@@ -963,7 +1383,7 @@ func (r *WorkspaceReconciler) reconcileSharedResources(
 	}
 	if !hasConfiguredCM && !hasConfiguredSec && hadShared {
 		curNS := &corev1.Namespace{}
-		if err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, curNS); err == nil {
+		if err := r.Get(ctx, types.NamespacedName{Name: ns}, curNS); err == nil {
 			if patchErr := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, nil, map[string]string{
 				naming.AnnotationHasSharedResources: "",
 			}); patchErr != nil {
@@ -1041,12 +1461,16 @@ func (r *WorkspaceReconciler) syncSharedConfigMaps(
 }
 
 func (r *WorkspaceReconciler) syncSharedSecrets(
-	ctx context.Context, ws *v1.Workspace, refs []platform.SharedObjectRef, ns string,
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, refs []platform.SharedObjectRef, ns string,
 ) (map[string]struct{}, time.Duration, error) {
 	log := logf.FromContext(ctx)
 	reader := r.apiReader()
 	platformNS := r.platformNamespace()
 	desired := make(map[string]struct{}, len(refs))
+	var blockedNames []string
+	if cfg != nil {
+		blockedNames = cfg.Security.BlockedSharedSecretNames
+	}
 	var requeue time.Duration
 
 	for _, ref := range refs {
@@ -1066,7 +1490,7 @@ func (r *WorkspaceReconciler) syncSharedSecrets(
 			}
 			return desired, requeue, fmt.Errorf("get shared Secret %s/%s: %w", srcNS, ref.Name, err)
 		}
-		if blockErr := platform.ValidateSharedSecretSource(src, platformNS); blockErr != nil {
+		if blockErr := platform.ValidateSharedSecretSource(src, platformNS, blockedNames...); blockErr != nil {
 			delete(desired, targetName)
 			log.Info("Blocked unsafe shared Secret",
 				"workspace", ws.Name, "source", srcNS+"/"+ref.Name, "reason", blockErr.Error())
@@ -1217,27 +1641,56 @@ func (r *WorkspaceReconciler) cleanupSharedResources(ctx context.Context, wsName
 // receive an unnecessary Kubernetes API token by default.
 func (r *WorkspaceReconciler) ensureDefaultServiceAccount(ctx context.Context, ns string) error {
 	automount := false
-	return apply(ctx, r.Client, &corev1.ServiceAccount{
+	return applyIfChangedWithReader(ctx, r.Client, r.apiReader(), &corev1.ServiceAccount{
 		TypeMeta:                     metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
-		ObjectMeta:                   metav1.ObjectMeta{Name: "default", Namespace: ns},
+		ObjectMeta:                   metav1.ObjectMeta{Name: defaultServiceAccount, Namespace: ns},
 		AutomountServiceAccountToken: &automount,
 	})
 }
 
-// ensureJuiceFSMaskConfigMap provisions an immutable empty-file ConfigMap used
-// by PodMutator to mask JuiceFS virtual .config files inside tenant containers.
-func (r *WorkspaceReconciler) ensureJuiceFSMaskConfigMap(ctx context.Context, ws *v1.Workspace, ns string) error {
+// ensureCSIMaskConfigMaps provisions immutable empty-file ConfigMaps declared in
+// cfg.Storage.CSIConfigMasks (used by PodMutator to mask sensitive CSI driver
+// config files inside tenant containers). Creates nothing when unconfigured.
+func (r *WorkspaceReconciler) ensureCSIMaskConfigMaps(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+) error {
+	if cfg == nil || len(cfg.Storage.CSIConfigMasks) == 0 {
+		return nil
+	}
+	byName := make(map[string]map[string]string, len(cfg.Storage.CSIConfigMasks))
+	order := make([]string, 0, len(cfg.Storage.CSIConfigMasks))
+	for _, rule := range cfg.Storage.CSIConfigMasks {
+		cmName := strings.TrimSpace(rule.ConfigMapName)
+		if cmName == "" {
+			continue
+		}
+		maskFile := strings.TrimSpace(rule.MaskFileName)
+		if maskFile == "" {
+			maskFile = "empty"
+		}
+		if _, ok := byName[cmName]; !ok {
+			byName[cmName] = map[string]string{}
+			order = append(order, cmName)
+		}
+		byName[cmName][maskFile] = ""
+	}
 	immutable := true
-	return apply(ctx, r.Client, &corev1.ConfigMap{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.JuiceFSMaskConfigMapName,
-			Namespace: ns,
-			Labels:    workspaceLabels(ws),
-		},
-		Immutable: &immutable,
-		Data:      map[string]string{"empty": ""},
-	})
+	labels := workspaceLabels(ws)
+	for _, cmName := range order {
+		if err := applyIfChangedWithReader(ctx, r.Client, r.apiReader(), &corev1.ConfigMap{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cmName,
+				Namespace: ns,
+				Labels:    labels,
+			},
+			Immutable: &immutable,
+			Data:      byName[cmName],
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Context, ws *v1.Workspace, ns string) error {
@@ -1246,7 +1699,7 @@ func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Contex
 	// copy on upgrade or it would keep granting workspace-admin after suspend.
 	if legacy := strings.TrimSpace(r.PlatformClientSA); legacy != "" {
 		legacyRB := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: legacy + "-admin", Namespace: ns}}
-		if err := r.Delete(ctx, legacyRB); client.IgnoreNotFound(err) != nil {
+		if _, err := deleteIfPresentInCache(ctx, r.Client, legacyRB); err != nil {
 			return err
 		}
 	}
@@ -1259,10 +1712,11 @@ func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Contex
 			Name:      naming.PlatformManagersRoleBindingName,
 			Namespace: ns,
 		}}
-		return client.IgnoreNotFound(r.Delete(ctx, rb))
+		_, err := deleteIfPresentInCache(ctx, r.Client, rb)
+		return err
 	}
-	return apply(ctx, r.Client, &rbacv1.RoleBinding{
-		TypeMeta: metav1.TypeMeta{APIVersion: rbacAPIVersion, Kind: "RoleBinding"},
+	_, err = applyIfChanged(ctx, r.Client, &rbacv1.RoleBinding{
+		TypeMeta: metav1.TypeMeta{APIVersion: rbacAPIVersion, Kind: kindRoleBinding},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      naming.PlatformManagersRoleBindingName,
 			Namespace: ns,
@@ -1275,6 +1729,7 @@ func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Contex
 		},
 		Subjects: subjects,
 	})
+	return err
 }
 
 func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rbacv1.Subject, error) {
@@ -1346,6 +1801,48 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 	return subjects, nil
 }
 
+func (r *WorkspaceReconciler) detachOwnedChild(ctx context.Context, wsName string, obj client.Object) error {
+	err := r.Get(ctx, types.NamespacedName{Name: obj.GetName()}, obj)
+	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !ownedByWorkspace(obj, wsName) {
+		return nil
+	}
+	return r.patchDetachChild(ctx, wsName, obj)
+}
+
+func (r *WorkspaceReconciler) patchDetachChild(ctx context.Context, wsName string, obj client.Object) error {
+	orig := obj.DeepCopyObject().(client.Object)
+	var kept []metav1.OwnerReference
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.Kind == naming.OwnerKindWorkspace && ref.Name == wsName {
+			continue
+		}
+		kept = append(kept, ref)
+	}
+	obj.SetOwnerReferences(kept)
+	if lbls := obj.GetLabels(); lbls != nil {
+		delete(lbls, naming.LabelWorkspace)
+		obj.SetLabels(lbls)
+	}
+	if anns := obj.GetAnnotations(); anns != nil {
+		delete(anns, naming.AnnotationPreExistingChild)
+		obj.SetAnnotations(anns)
+	}
+	return client.IgnoreNotFound(r.Patch(ctx, obj, client.MergeFrom(orig)))
+}
+
+func (r *WorkspaceReconciler) ownedChildExists(ctx context.Context, wsName string, obj client.Object) bool {
+	if err := r.Get(ctx, types.NamespacedName{Name: obj.GetName()}, obj); err != nil {
+		return false
+	}
+	return ownedByWorkspace(obj, wsName)
+}
+
 func (r *WorkspaceReconciler) deleteOwnedChild(ctx context.Context, wsName string, obj client.Object, detachPreExisting bool) (bool, error) {
 	err := r.Get(ctx, types.NamespacedName{Name: obj.GetName()}, obj)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
@@ -1361,24 +1858,7 @@ func (r *WorkspaceReconciler) deleteOwnedChild(ctx context.Context, wsName strin
 		if !detachPreExisting {
 			return true, nil
 		}
-		orig := obj.DeepCopyObject().(client.Object)
-		var kept []metav1.OwnerReference
-		for _, ref := range obj.GetOwnerReferences() {
-			if ref.Kind == naming.OwnerKindWorkspace && ref.Name == wsName {
-				continue
-			}
-			kept = append(kept, ref)
-		}
-		obj.SetOwnerReferences(kept)
-		if lbls := obj.GetLabels(); lbls != nil {
-			delete(lbls, naming.LabelWorkspace)
-			obj.SetLabels(lbls)
-		}
-		if anns := obj.GetAnnotations(); anns != nil {
-			delete(anns, naming.AnnotationPreExistingChild)
-			obj.SetAnnotations(anns)
-		}
-		if err := client.IgnoreNotFound(r.Patch(ctx, obj, client.MergeFrom(orig))); err != nil {
+		if err := r.patchDetachChild(ctx, wsName, obj); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -1391,48 +1871,31 @@ func (r *WorkspaceReconciler) deleteOwnedChild(ctx context.Context, wsName strin
 	return false, nil
 }
 
-func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns string) (bool, error) {
+func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string) (bool, error) {
 	log := logf.FromContext(ctx)
 
-	newChildren := func() []client.Object {
-		children := []client.Object{
-			&v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-			&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-			&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		}
-		if !r.AccessDisabled {
-			children = append(children, &v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}})
-		}
-		return children
-	}
-	// First delete Workspace-created child CRs and wait for their finalizers, keeping
-	// any pre-existing adopted child CRs owned until LabelWorkspace is cleared below.
-	allGone := true
-	for _, child := range newChildren() {
-		gone, err := r.deleteOwnedChild(ctx, ws.Name, child, false)
-		if err != nil {
-			return false, err
-		}
-		if !gone {
-			allGone = false
-		}
-	}
-	if !allGone {
-		return false, nil
-	}
-
 	cur := &corev1.Namespace{}
-	nsErr := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, cur)
+	nsErr := r.Get(ctx, types.NamespacedName{Name: ns}, cur)
 	if nsErr != nil && !apierrors.IsNotFound(nsErr) {
 		return false, nsErr
 	}
 	nsOwned := nsErr == nil && cur.Labels[naming.LabelWorkspace] == ws.Name
 	adopted := nsOwned && cur.Annotations[naming.AnnotationAdopted] == valueTrue
+	retainPolicy := !adopted && ws.Spec.DeletionPolicy != v1.DeletionDelete
+
+	// Delete Workspace-created child CRs and wait for their finalizers, keeping
+	// pre-existing adopted CRs owned until LabelWorkspace is cleared below.
+	// On DeletionRetain, NamespaceNetwork and NamespaceQuota are preserved and
+	// detached into standalone CRs after stripping Workspace governance labels.
+	allGone, err := r.deleteFinalizeChildren(ctx, ws.Name, ns, retainPolicy)
+	if err != nil || !allGone {
+		return false, err
+	}
 
 	if nsOwned {
-		if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.ResourceQuota{
+		if _, err := deleteIfPresentInCache(ctx, r.Client, &corev1.ResourceQuota{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns},
-		})); err != nil {
+		}); err != nil {
 			return false, err
 		}
 		if err := r.deleteLegacyNetworkPolicies(ctx, ns); err != nil {
@@ -1440,55 +1903,287 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, ns
 		}
 	}
 
-	if err := r.finalizeRegistryWithOptions(ctx, ws, ns, adopted); err != nil {
+	if err := r.finalizeRegistryWithOptions(ctx, ws, ns, adopted || retainPolicy); err != nil {
 		return false, err
 	}
 	if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
 		return false, err
 	}
+	if r.AccessDisabled {
+		if err := r.finalizeAccessWhenDisabled(ctx, ws, cfg, ns, nsOwned); err != nil {
+			return false, err
+		}
+	}
+
 	if adopted {
-		if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
+		if err := r.finalizeAdoptedWorkspace(ctx, ws, ns, cur); err != nil {
 			return false, err
-		}
-		if err := r.cleanupAdoptedNamespace(ctx, cur); err != nil {
-			return false, err
-		}
-		for _, child := range newChildren() {
-			if _, err := r.deleteOwnedChild(ctx, ws.Name, child, true); err != nil {
-				return false, err
-			}
 		}
 		log.Info("Cleaned up adopted Workspace Namespace without deleting it", "namespace", ns)
 		return true, nil
 	}
-	for _, child := range newChildren() {
-		if _, err := r.deleteOwnedChild(ctx, ws.Name, child, true); err != nil {
+	if retainPolicy {
+		if err := r.finalizeRetainedWorkspace(ctx, ws, ns, cur, nsOwned); err != nil {
 			return false, err
 		}
-	}
-	if ws.Spec.DeletionPolicy != v1.DeletionDelete {
+		log.Info("Retained Workspace Namespace with detached standalone network and quota policies", "namespace", ns)
 		return true, nil
 	}
-	if apierrors.IsNotFound(nsErr) || !nsOwned {
-		return true, nil
-	}
-	if cur.DeletionTimestamp.IsZero() {
-		log.Info("Deleting Workspace Namespace", "namespace", ns)
-		if err := r.Delete(ctx, cur); err != nil && !apierrors.IsNotFound(err) {
-			return false, err
-		}
+	if err := r.finalizeDeletedWorkspace(ctx, ws, ns, cur, nsOwned); err != nil {
+		return false, err
 	}
 	return true, nil
 }
 
+func workspaceChildObjects(ns string) []client.Object {
+	return []client.Object{
+		&v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+	}
+}
+
+func (r *WorkspaceReconciler) deleteFinalizeChildren(
+	ctx context.Context, wsName, ns string, retainPolicy bool,
+) (bool, error) {
+	children := []client.Object{
+		&v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+	}
+	if !retainPolicy {
+		children = append(children,
+			&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+			&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		)
+	}
+	if !r.AccessDisabled {
+		children = append(children, &v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	}
+	allGone := true
+	for _, child := range children {
+		gone, err := r.deleteOwnedChild(ctx, wsName, child, false)
+		if err != nil {
+			return false, err
+		}
+		if !gone {
+			allGone = false
+		}
+	}
+	return allGone, nil
+}
+
+func (r *WorkspaceReconciler) finalizeDeletedWorkspace(
+	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool,
+) error {
+	for _, child := range workspaceChildObjects(ns) {
+		if _, err := r.deleteOwnedChild(ctx, ws.Name, child, true); err != nil {
+			return err
+		}
+	}
+	if nsOwned && cur.DeletionTimestamp.IsZero() {
+		logf.FromContext(ctx).Info("Deleting Workspace Namespace", "namespace", ns)
+		if err := r.Delete(ctx, cur); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return r.deleteOwnedBuildNamespace(ctx, ws, ns)
+}
+
+func (r *WorkspaceReconciler) finalizeAdoptedWorkspace(
+	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace,
+) error {
+	if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
+		return err
+	}
+	if err := r.cleanupAdoptedNamespace(ctx, cur); err != nil {
+		return err
+	}
+	for _, child := range workspaceChildObjects(ns) {
+		if _, err := r.deleteOwnedChild(ctx, ws.Name, child, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
+	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool,
+) error {
+	hasRetainedNetwork := r.ownedChildExists(ctx, ws.Name, &v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	if nsOwned {
+		if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
+			return err
+		}
+		// Strip Workspace governance labels (including kueue-managed, webhook-mutate,
+		// instance-type-policy, and workspace.scclabs.dev/name) before detaching
+		// NamespaceNetwork and NamespaceQuota so the retained Namespace stays
+		// cleanly isolated and quota-bound without broken Workspace/Kueue state.
+		if err := r.cleanupRetainedNamespace(ctx, cur, hasRetainedNetwork); err != nil {
+			return err
+		}
+	}
+	for _, child := range []client.Object{
+		&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+	} {
+		if err := r.detachOwnedChild(ctx, ws.Name, child); err != nil {
+			return err
+		}
+	}
+	for _, child := range []client.Object{
+		&v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+	} {
+		if _, err := r.deleteOwnedChild(ctx, ws.Name, child, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *WorkspaceReconciler) deleteOwnedBuildNamespace(ctx context.Context, ws *v1.Workspace, ns string) error {
+	bns := naming.BuildNamespace(ns)
+	buildNS := &corev1.Namespace{}
+	if err := r.Get(ctx, types.NamespacedName{Name: bns}, buildNS); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if buildNS.Labels[naming.LabelBuildFor] != ws.Name && buildNS.Labels[naming.LabelWorkspace] != ws.Name {
+		return nil
+	}
+	if buildNS.DeletionTimestamp.IsZero() {
+		logf.FromContext(ctx).Info("Deleting Workspace build Namespace", "workspace", ws.Name, "namespace", bns)
+		if err := r.Delete(ctx, buildNS); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// finalizeAccessWhenDisabled cleans up Workspace-owned NamespaceAccess CRs and
+// LabelAccessNamespace identities when the NamespaceAccess controller is disabled
+// so Workspace deletion neither deadlocks on NamespaceAccess finalizers nor leaks
+// active tenant ServiceAccounts/RoleBindings.
+func (r *WorkspaceReconciler) finalizeAccessWhenDisabled(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string, nsOwned bool,
+) error {
+	na := &v1.NamespaceAccess{}
+	naErr := r.Get(ctx, types.NamespacedName{Name: ns}, na)
+	if naErr != nil && !apierrors.IsNotFound(naErr) && !meta.IsNoMatchError(naErr) {
+		return naErr
+	}
+	naOwned := naErr == nil && ownedByWorkspace(na, ws.Name)
+	if naOwned && na.Annotations[naming.AnnotationPreExistingChild] == valueTrue {
+		// Pre-existing standalone NamespaceAccess will be detached without revoking its accounts.
+		return nil
+	}
+
+	accountsNS := r.accountsNamespace()
+	if !isReservedOrSystemNamespace(ns, r.platformNamespace(), accountsNS, r.managersNamespace(), cfg) && (nsOwned || naOwned) {
+		if err := r.cleanupNamespaceAccessIdentities(ctx, ws.Name, accountsNS, ns, nsOwned); err != nil {
+			return err
+		}
+	}
+	if !naOwned {
+		return nil
+	}
+	if controllerutil.ContainsFinalizer(na, naming.FinalizerNamespaceAccess) {
+		controllerutil.RemoveFinalizer(na, naming.FinalizerNamespaceAccess)
+		if err := client.IgnoreNotFound(r.Update(ctx, na)); err != nil {
+			return err
+		}
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, na))
+}
+
+func (r *WorkspaceReconciler) cleanupNamespaceAccessIdentities(
+	ctx context.Context, wsName, accountsNS, ns string, nsOwned bool,
+) error {
+	reader := r.apiReader()
+	match := client.MatchingLabels{
+		naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
+		naming.LabelAccessNamespace: ns,
+	}
+	saList := &corev1.ServiceAccountList{}
+	if err := reader.List(ctx, saList, client.InNamespace(accountsNS), match); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+		return err
+	}
+	for i := range saList.Items {
+		sa := &saList.Items[i]
+		if !namespaceAccessOwned(sa.Labels, ns) {
+			continue
+		}
+		if err := r.Delete(ctx, sa); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+			return err
+		}
+	}
+	if err := r.cleanupNamespaceAccessIssuerRBAC(ctx, reader, accountsNS, ns); err != nil {
+		return err
+	}
+	if !nsOwned {
+		return nil
+	}
+	return r.cleanupNamespaceAccessRoleBindings(ctx, reader, wsName, ns, match)
+}
+
+func (r *WorkspaceReconciler) cleanupNamespaceAccessIssuerRBAC(
+	ctx context.Context, reader client.Reader, accountsNS, ns string,
+) error {
+	issuerName := naming.NamespaceIssuerRoleName(ns)
+	if issuerName == "" {
+		return nil
+	}
+	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}} {
+		err := reader.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: issuerName}, obj)
+		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !namespaceAccessOwned(obj.GetLabels(), ns) {
+			continue
+		}
+		if delErr := r.Delete(ctx, obj); delErr != nil && !apierrors.IsNotFound(delErr) && !apierrors.IsForbidden(delErr) {
+			return delErr
+		}
+	}
+	return nil
+}
+
+func (r *WorkspaceReconciler) cleanupNamespaceAccessRoleBindings(
+	ctx context.Context, reader client.Reader, wsName, ns string, match client.MatchingLabels,
+) error {
+	rbList := &rbacv1.RoleBindingList{}
+	if err := reader.List(ctx, rbList, client.InNamespace(ns), match); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	for i := range rbList.Items {
+		rb := &rbList.Items[i]
+		if !namespaceAccessOwned(rb.Labels, ns) {
+			continue
+		}
+		if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+			logf.FromContext(ctx).Error(err, "Failed to delete NamespaceAccess RoleBinding during Workspace finalize",
+				"workspace", wsName, "namespace", ns, "roleBinding", rb.Name)
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *WorkspaceReconciler) cleanupAdoptedNamespace(ctx context.Context, cur *corev1.Namespace) error {
-	// Strip only Workspace-managed labels and annotations while preserving the Namespace itself.
+	return r.cleanupRetainedNamespace(ctx, cur, false)
+}
+
+func (r *WorkspaceReconciler) cleanupRetainedNamespace(
+	ctx context.Context, cur *corev1.Namespace, keepNetworkIsolated bool,
+) error {
+	// Strip Workspace-managed labels and annotations while preserving user labels and the Namespace itself.
 	orig := cur.DeepCopy()
 	for _, k := range []string{
 		naming.LabelManagedBy,
 		naming.LabelWorkspace,
 		naming.LabelInstanceTypePolicy,
-		naming.LabelNetworkIsolated,
 		naming.LabelWebhookMutate,
 		naming.LabelSecurityPolicy,
 		naming.LabelKueueManaged,
@@ -1500,12 +2195,18 @@ func (r *WorkspaceReconciler) cleanupAdoptedNamespace(ctx context.Context, cur *
 	} {
 		delete(cur.Labels, k)
 	}
+	if !keepNetworkIsolated {
+		delete(cur.Labels, naming.LabelNetworkIsolated)
+	}
 	for _, k := range []string{
 		naming.AnnotationTrashRetention,
 		naming.AnnotationAdopted,
 		naming.AnnotationHasSharedResources,
 	} {
 		delete(cur.Annotations, k)
+	}
+	if maps.Equal(orig.Labels, cur.Labels) && maps.Equal(orig.Annotations, cur.Annotations) {
+		return nil
 	}
 	return client.IgnoreNotFound(r.Patch(ctx, cur, client.MergeFrom(orig)))
 }
@@ -1602,12 +2303,183 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 	return nil
 }
 
+type conditionTuple struct {
+	present bool
+	status  metav1.ConditionStatus
+	reason  string
+	message string
+	gen     int64
+}
+
+func findConditionTuple(conds []metav1.Condition, condType string) conditionTuple {
+	c := meta.FindStatusCondition(conds, condType)
+	if c == nil {
+		return conditionTuple{}
+	}
+	return conditionTuple{
+		present: true,
+		status:  c.Status,
+		reason:  c.Reason,
+		message: c.Message,
+		gen:     c.ObservedGeneration,
+	}
+}
+
+func ownedByAnyWorkspace(obj client.Object) bool {
+	if obj == nil {
+		return false
+	}
+	ref := metav1.GetControllerOf(obj)
+	return ref != nil && ref.Kind == naming.OwnerKindWorkspace && ref.Name != ""
+}
+
+func childDriftChanged(oldObj, newObj client.Object) bool {
+	if oldObj == nil || newObj == nil {
+		return true
+	}
+	return oldObj.GetGeneration() != newObj.GetGeneration() ||
+		oldObj.GetDeletionTimestamp().IsZero() != newObj.GetDeletionTimestamp().IsZero() ||
+		!maps.Equal(oldObj.GetLabels(), newObj.GetLabels()) ||
+		!maps.Equal(oldObj.GetAnnotations(), newObj.GetAnnotations()) ||
+		!equality.Semantic.DeepEqual(oldObj.GetOwnerReferences(), newObj.GetOwnerReferences())
+}
+
+func childStatusChanged(oldObj, newObj client.Object) bool {
+	switch o := oldObj.(type) {
+	case *v1.NamespaceNetwork:
+		n, ok := newObj.(*v1.NamespaceNetwork)
+		return !ok || o.Status.ObservedGeneration != n.Status.ObservedGeneration ||
+			findConditionTuple(o.Status.Conditions, v1.ConditionReady) != findConditionTuple(n.Status.Conditions, v1.ConditionReady)
+	case *v1.NamespaceQuota:
+		n, ok := newObj.(*v1.NamespaceQuota)
+		return !ok || o.Status.ObservedGeneration != n.Status.ObservedGeneration ||
+			findConditionTuple(o.Status.Conditions, v1.ConditionReady) != findConditionTuple(n.Status.Conditions, v1.ConditionReady)
+	case *v1.NamespaceAccess:
+		n, ok := newObj.(*v1.NamespaceAccess)
+		return !ok || o.Status.ObservedGeneration != n.Status.ObservedGeneration ||
+			findConditionTuple(o.Status.Conditions, v1.ConditionReady) != findConditionTuple(n.Status.Conditions, v1.ConditionReady)
+	case *v1.NamespaceQueue:
+		n, ok := newObj.(*v1.NamespaceQueue)
+		return !ok || o.Status.ObservedGeneration != n.Status.ObservedGeneration ||
+			o.Status.ClusterQueue != n.Status.ClusterQueue ||
+			o.Status.LocalQueue != n.Status.LocalQueue ||
+			findConditionTuple(o.Status.Conditions, v1.ConditionReady) != findConditionTuple(n.Status.Conditions, v1.ConditionReady) ||
+			findConditionTuple(o.Status.Conditions, v1.ConditionQueues) != findConditionTuple(n.Status.Conditions, v1.ConditionQueues) ||
+			!equality.Semantic.DeepEqual(o.Status.Queues, n.Status.Queues) ||
+			!equality.Semantic.DeepEqual(o.Status.AllocatedGPUs, n.Status.AllocatedGPUs)
+	default:
+		return true
+	}
+}
+
+func workspaceChildWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return ownedByAnyWorkspace(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return ownedByAnyWorkspace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !ownedByAnyWorkspace(e.ObjectOld) && !ownedByAnyWorkspace(e.ObjectNew) {
+				return false
+			}
+			return childDriftChanged(e.ObjectOld, e.ObjectNew) || childStatusChanged(e.ObjectOld, e.ObjectNew)
+		},
+	}
+}
+
+func (r *WorkspaceReconciler) childWatchHandler() handler.EventHandler {
+	return handler.Funcs{
+		CreateFunc: func(_ context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if ref := metav1.GetControllerOf(e.Object); ref != nil && ref.Kind == naming.OwnerKindWorkspace {
+				r.markStatusOnly(ref.Name)
+				q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: ref.Name}})
+			}
+		},
+		UpdateFunc: func(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			ref := metav1.GetControllerOf(e.ObjectNew)
+			if ref == nil || ref.Kind != naming.OwnerKindWorkspace {
+				ref = metav1.GetControllerOf(e.ObjectOld)
+			}
+			if ref == nil || ref.Kind != naming.OwnerKindWorkspace {
+				return
+			}
+			if childDriftChanged(e.ObjectOld, e.ObjectNew) {
+				r.markNeedsFull(ref.Name)
+			} else {
+				r.markStatusOnly(ref.Name)
+			}
+			q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: ref.Name}})
+		},
+		DeleteFunc: func(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if ref := metav1.GetControllerOf(e.Object); ref != nil && ref.Kind == naming.OwnerKindWorkspace {
+				r.markNeedsFull(ref.Name)
+				q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: ref.Name}})
+			}
+		},
+	}
+}
+
+func (r *WorkspaceReconciler) platformOrSharedConfigMapPredicate(platformNS string) predicate.Predicate {
+	matches := func(o client.Object) bool {
+		if o == nil || o.GetNamespace() != platformNS {
+			return false
+		}
+		return o.GetName() == platform.ConfigMapName || r.isSharedSourceConfigMap(o.GetNamespace(), o.GetName())
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return matches(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !matches(e.ObjectNew) && !matches(e.ObjectOld) {
+				return false
+			}
+			oldCM, okOld := e.ObjectOld.(*corev1.ConfigMap)
+			newCM, okNew := e.ObjectNew.(*corev1.ConfigMap)
+			if !okOld || !okNew {
+				return true
+			}
+			return !maps.Equal(oldCM.Data, newCM.Data) || !byteMapsEqual(oldCM.BinaryData, newCM.BinaryData)
+		},
+	}
+}
+
+func (r *WorkspaceReconciler) sharedSourceSecretPredicate(platformNS string) predicate.Predicate {
+	matches := func(o client.Object) bool {
+		return o != nil && o.GetNamespace() == platformNS && r.isSharedSourceSecret(o.GetNamespace(), o.GetName())
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return matches(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !matches(e.ObjectNew) && !matches(e.ObjectOld) {
+				return false
+			}
+			oldSec, okOld := e.ObjectOld.(*corev1.Secret)
+			newSec, okNew := e.ObjectNew.(*corev1.Secret)
+			if !okOld || !okNew {
+				return true
+			}
+			return oldSec.Type != newSec.Type ||
+				oldSec.Labels[naming.LabelShareable] != newSec.Labels[naming.LabelShareable] ||
+				!byteMapsEqual(oldSec.Data, newSec.Data)
+		},
+	}
+}
+
 func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.RESTMapper == nil {
 		r.RESTMapper = mgr.GetRESTMapper()
 	}
+	platformNS := r.platformNamespace()
+	initCfg, _ := platform.Load(context.Background(), mgr.GetAPIReader(), platformNS)
+	if initCfg != nil {
+		r.updateSharedSourceWatchSets(initCfg)
+	}
+
 	byWorkspaceLabel := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		if w := o.GetLabels()[naming.LabelWorkspace]; w != "" {
+			r.markNeedsFull(w)
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: w}}}
 		}
 		return nil
@@ -1621,33 +2493,66 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return nil
 		}
 		out := make([]reconcile.Request, 0, len(list.Items))
-		for _, ws := range list.Items {
-			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: ws.Name}})
+		for i := range list.Items {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: list.Items[i].Name}})
 		}
 		return out
 	}
-	allWorkspaces := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+	allWorkspacesFull := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		r.markAllNeedsFull()
 		return workspaceRequests(ctx)
 	})
-	platformConfigChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-		r.Config.Invalidate()
+	platformOrSharedCMChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		if o != nil && o.GetNamespace() == platformNS && o.GetName() == platform.ConfigMapName {
+			if r.Config != nil {
+				r.Config.Invalidate()
+				if updatedCfg, err := r.Config.Get(ctx); err == nil {
+					r.updateSharedSourceWatchSets(updatedCfg)
+				}
+			}
+			r.configGen.Add(1)
+		}
+		r.markAllNeedsFull()
 		return workspaceRequests(ctx)
 	})
 
+	childHandler := r.childWatchHandler()
+	childPred := builder.WithPredicates(workspaceChildWatchPredicate())
+
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.Workspace{}, builder.WithPredicates(specOrDeletionPredicate)).
-		Owns(&v1.NamespaceNetwork{}).
-		Owns(&v1.NamespaceQuota{}).
-		Owns(&v1.NamespaceQueue{})
+		Watches(&v1.NamespaceNetwork{}, childHandler, childPred).
+		Watches(&v1.NamespaceQuota{}, childHandler, childPred).
+		Watches(&v1.NamespaceQueue{}, childHandler, childPred)
 	if !r.AccessDisabled {
-		b = b.Owns(&v1.NamespaceAccess{})
+		b = b.Watches(&v1.NamespaceAccess{}, childHandler, childPred)
 	}
-	return b.
+	b = b.
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
-		Watches(&corev1.ServiceAccount{}, allWorkspaces, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
-		Watches(&corev1.ConfigMap{}, platformConfigChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
-			return o.GetNamespace() == r.Config.Namespace && o.GetName() == platform.ConfigMapName
-		}))).
+		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
+		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS))).
+		Watches(&corev1.Secret{}, allWorkspacesFull, builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
+
+	if initCfg != nil && initCfg.Integrations.MetricsTenant && metricsTenantInstalled(r.restMapper()) {
+		byMetricsTenant := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+			if o.GetNamespace() == "" {
+				return nil
+			}
+			nsObj := &corev1.Namespace{}
+			if err := mgr.GetClient().Get(ctx, types.NamespacedName{Name: o.GetNamespace()}, nsObj); err != nil {
+				return nil
+			}
+			if wsName := nsObj.Labels[naming.LabelWorkspace]; wsName != "" {
+				r.markStatusOnly(wsName)
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: wsName}}}
+			}
+			return nil
+		})
+		b = b.Watches(metricsTenantObject(), byMetricsTenant, builder.WithPredicates(metricsTenantPredicate(false)))
+		r.metricsTenantWatched = true
+	}
+
+	return b.
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("workspace").
 		Complete(r)
