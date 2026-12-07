@@ -1,5 +1,6 @@
 # Member role bound in the project namespace (read only). It aggregates every
-# ClusterRole labelled workspace.scclabs.dev/aggregate-to-member=view.
+# ClusterRole labelled workspace.scclabs.dev/aggregate-to-view=true (or legacy
+# workspace.scclabs.dev/aggregate-to-member=view).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -8,6 +9,8 @@ aggregationRule:
   clusterRoleSelectors:
   - matchLabels:
       workspace.scclabs.dev/aggregate-to-member: view
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-view: "true"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -15,6 +18,7 @@ metadata:
   name: project-member-view
   labels:
     workspace.scclabs.dev/aggregate-to-member: view
+    workspace.scclabs.dev/aggregate-to-view: "true"
 rules:
 - apiGroups:
   - ""
@@ -25,18 +29,12 @@ rules:
   - events
   - resourcequotas
   - limitranges
+  - services
+  - configmaps
   verbs:
   - get
   - list
   - watch
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  resourceNames:
-  - workspace-platform
-  verbs:
-  - get
 - apiGroups:
   - events.k8s.io
   resources:
@@ -46,29 +44,20 @@ rules:
   - list
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - deployments
+  - statefulsets
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - batch
   resources:
   - jobs
   - cronjobs
-  verbs:
-  - get
-  - list
-  - watch
-{{- if eq (include "workspace.isBasicProfile" .) "false" }}
-- apiGroups:
-  - devbox.scclabs.dev
-  resources:
-  - devboxes
-  verbs:
-  - get
-  - list
-  - watch
-{{- end }}
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainjobs
-  - trainingruntimes
   verbs:
   - get
   - list
@@ -90,26 +79,6 @@ rules:
   resources:
   - localqueues
   - workloads
-  verbs:
-  - get
-  - list
-  - watch
-{{- end }}
-{{- if eq (include "workspace.isBasicProfile" .) "false" }}
-- apiGroups:
-  - agents.x-k8s.io
-  resources:
-  - sandboxes
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - extensions.agents.x-k8s.io
-  resources:
-  - sandboxtemplates
-  - sandboxclaims
-  - sandboxwarmpools
   verbs:
   - get
   - list

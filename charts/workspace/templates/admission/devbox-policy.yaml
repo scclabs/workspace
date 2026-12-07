@@ -1,11 +1,14 @@
 {{- if eq (include "workspace.requireDevBoxPolicy" .) "true" }}
+{{- $adm := .Values.admissionPolicy | default dict }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "devbox-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
-{{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
+{{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
+{{- $hardeningActions := (include "workspace.hardeningPolicyActionsData" . | fromJson).items }}
 {{- /*
 Requires every DevBox in a Strict Workspace namespace to carry an InstanceType
 and a Kueue queue, while forbidding single-Pod DevBoxes from requesting RDMA or
-forging protected CNI/Spiderpool/helper/platform metadata on CREATE or UPDATE.
+forging protected CNI/Spiderpool/helper/gateway/platform metadata on CREATE or UPDATE.
+Only rendered when integrations.devbox.enabled=true.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -17,7 +20,7 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
   matchConstraints:
     resourceRules:
     - apiGroups: ["devbox.scclabs.dev"]
@@ -52,7 +55,7 @@ spec:
   - name: hadQueue
     expression: >-
       !variables.isCreate && has(oldObject.metadata.labels) && oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''
-  {{- if .Values.admissionPolicy.forbidDevBoxExplicitResources }}
+  {{- if ne $adm.forbidDevBoxExplicitResources false }}
   - name: hasResources
     expression: >-
       has(object.spec.resources) && (has(object.spec.resources.limits) || has(object.spec.resources.requests))
@@ -74,66 +77,30 @@ spec:
     reason: Forbidden
   - expression: >-
       variables.isTrustedController || (
-        !(has(object.metadata.labels) && object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') &&
+        !(has(object.metadata.labels) && (
+          object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper' ||
+          object.metadata.labels.exists(k, k.startsWith('gateway.scclabs.dev/')))) &&
         !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
           k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') ||
-          k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/'))))
-    message: "devbox.scclabs.dev/workload-role=helper and CNI/Spiderpool/security.workspace.scclabs.dev/* metadata cannot be set on DevBoxes by tenant callers"
+          k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/') ||
+          k.startsWith('gateway.scclabs.dev/'))))
+    message: "devbox.scclabs.dev/workload-role=helper and CNI/Spiderpool/security.workspace.scclabs.dev/*/gateway.scclabs.dev/* metadata cannot be set on DevBoxes by tenant callers"
     reason: Forbidden
-  {{- if .Values.admissionPolicy.forbidDevBoxExplicitResources }}
+  {{- if ne $adm.forbidDevBoxExplicitResources false }}
   - expression: "variables.instanceTypeOptional || !variables.hasResources || (!variables.isCreate && variables.hadResources)"
     message: "DevBox spec.resources must be omitted; resources come from workspace.scclabs.dev/instance-type"
     reason: Invalid
   {{- end }}
 ---
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-policy-binding" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-spec:
-  policyName: {{ $policyName }}
-  validationActions: ["Deny"]
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - key: workspace.scclabs.dev/security-policy
-        operator: In
-        values: ["enforce"]
-{{- if $legacyBinding }}
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-policy-legacy-binding" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-spec:
-  policyName: {{ $policyName }}
-  validationActions: ["Deny"]
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - key: workspace.scclabs.dev/name
-        operator: Exists
-      - key: workspace.scclabs.dev/security-policy
-        operator: DoesNotExist
-{{- end }}
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "devbox-policy-binding" "legacySuffix" "devbox-policy-legacy-binding" "actions" (list "Deny")) }}
 ---
 {{- $hardeningPolicyName := include "workspace.resourceName" (dict "suffix" "devbox-hardening-policy" "context" $) }}
 {{- /*
 Hardens DevBox CR admission against confused-deputy bypass through the trusted
 devbox-system controller: enforces kueue.x-k8s.io/* allowlist, blocks pool and
-system tolerations, rejects unauthorized RDMA/MIG device resources, and blocks
-overlay.nri.scclabs.dev/* annotations as defense in depth. Bound separately with
-admissionPolicy.devboxHardeningActions for canary rollout.
+system tolerations, rejects unauthorized RDMA/MIG device resources, and (when
+integrations.overlayNRI.enabled=true) blocks overlay.nri.scclabs.dev/* annotations.
+Bound separately with admissionPolicy.hardeningPolicyActions for canary rollout.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -145,7 +112,7 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
   matchConstraints:
     resourceRules:
     - apiGroups: ["devbox.scclabs.dev"]
@@ -201,55 +168,12 @@ spec:
           r.startsWith('nvidia.com/mig-') || r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce')))
     message: "DevBox spec.resources cannot request MIG or RDMA extended device resources"
     reason: Forbidden
+  {{- if $overlayNRI }}
   - expression: >-
       !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/')))
     message: "overlay.nri.scclabs.dev/* annotations cannot be set on DevBoxes by tenant callers"
     reason: Forbidden
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-hardening-policy-binding" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-spec:
-  policyName: {{ $hardeningPolicyName }}
-  validationActions:
-  {{- range (.Values.admissionPolicy.devboxHardeningActions | default (list "Deny")) }}
-  - {{ . }}
   {{- end }}
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - key: workspace.scclabs.dev/security-policy
-        operator: In
-        values: ["enforce"]
-{{- if $legacyBinding }}
 ---
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-hardening-legacy-binding" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-spec:
-  policyName: {{ $hardeningPolicyName }}
-  validationActions:
-  {{- range (.Values.admissionPolicy.devboxHardeningActions | default (list "Deny")) }}
-  - {{ . }}
-  {{- end }}
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - key: workspace.scclabs.dev/name
-        operator: Exists
-      - key: workspace.scclabs.dev/security-policy
-        operator: DoesNotExist
-{{- end }}
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $hardeningPolicyName "bindingSuffix" "devbox-hardening-policy-binding" "legacySuffix" "devbox-hardening-legacy-binding" "actions" $hardeningActions) }}
 {{- end }}

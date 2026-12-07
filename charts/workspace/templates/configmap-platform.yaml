@@ -1,13 +1,45 @@
 {{- $isBasic := eq (include "workspace.isBasicProfile" .) "true" }}
-{{- $userCfg := .Values.platform.config | default dict }}
-{{- $effectiveCfg := dict }}
+{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
+{{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
+{{- $juicefsMask := eq (include "workspace.integrationEnabled" (dict "name" "juicefsMask" "context" .)) "true" }}
+{{- $metricsTenant := eq (include "workspace.integrationEnabled" (dict "name" "metricsTenant" "context" .)) "true" }}
+{{- $platform := .Values.platform | default dict }}
+{{- $userCfg := $platform.config | default dict }}
+{{- $harbor := .Values.harbor | default dict }}
+{{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $trustedCtrlNS := (include "workspace.trustedControllerNamespacesData" . | fromJson).items }}
+{{- $defaults := dict
+      "integrations" (dict
+        "devbox" $devbox
+        "overlayNRI" $overlayNRI
+        "metricsTenant" $metricsTenant
+      )
+      "security" (dict
+        "trustedControllerNamespaces" $trustedCtrlNS
+      )
+}}
 {{- if $isBasic }}
-{{-   $defaults := dict "instanceTypes" (dict "defaultPolicy" "Optional") "network" (dict "sandboxNamespace" "") }}
-{{-   $effectiveCfg = mergeOverwrite (deepCopy $defaults) (deepCopy $userCfg) }}
-{{- else if $userCfg }}
-{{-   $effectiveCfg = deepCopy $userCfg }}
+{{-   $_ := set $defaults "instanceTypes" (dict "defaultPolicy" "Optional") }}
+{{-   $_ := set $defaults "network" (dict "sandboxNamespace" "") }}
 {{- end }}
-{{- if $effectiveCfg }}
+{{- if $juicefsMask }}
+{{-   $_ := set $defaults "storage" (dict "csiConfigMasks" (list (dict "provisioner" "csi.juicefs.com" "filename" ".config" "configMapName" "workspace-jfs-mask"))) }}
+{{- end }}
+{{- $effectiveCfg := mergeOverwrite (deepCopy $defaults) (deepCopy $userCfg) }}
+{{- $autoBlocked := list }}
+{{- if $harbor.existingSecret }}
+{{-   $autoBlocked = append $autoBlocked $harbor.existingSecret }}
+{{- end }}
+{{- if $webhookEnabled }}
+{{-   $autoBlocked = append $autoBlocked (include "workspace.webhookCertSecretName" .) }}
+{{- end }}
+{{- $sec := $effectiveCfg.security | default dict }}
+{{- $userBlocked := $sec.blockedSharedSecretNames | default list }}
+{{- $mergedBlocked := concat $autoBlocked $userBlocked | uniq }}
+{{- if gt (len $mergedBlocked) 0 }}
+{{-   $_ := set $sec "blockedSharedSecretNames" $mergedBlocked }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -21,4 +53,3 @@ metadata:
 data:
   config.yaml: |
 {{- toYaml $effectiveCfg | nindent 4 }}
-{{- end }}

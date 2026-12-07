@@ -1,9 +1,10 @@
-{{- if and (eq (include "workspace.webhookEnabled" .) "true") .Values.certManager.enabled }}
+{{- $cm := .Values.certManager | default dict }}
+{{- if and (eq (include "workspace.webhookEnabled" .) "true") $cm.enabled }}
 {{- $issuerName := "" }}
 {{- $issuerKind := "Issuer" }}
-{{- if and .Values.certManager.issuerRef .Values.certManager.issuerRef.name }}
-{{- $issuerName = .Values.certManager.issuerRef.name }}
-{{- $issuerKind = .Values.certManager.issuerRef.kind | default "Issuer" }}
+{{- if and $cm.issuerRef $cm.issuerRef.name }}
+{{- $issuerName = $cm.issuerRef.name }}
+{{- $issuerKind = $cm.issuerRef.kind | default "Issuer" }}
 {{- else }}
 {{- $issuerName = include "workspace.resourceName" (dict "suffix" "selfsigned-issuer" "context" $) }}
 apiVersion: cert-manager.io/v1
@@ -38,5 +39,5 @@ spec:
   issuerRef:
     kind: {{ $issuerKind }}
     name: {{ $issuerName }}
-  secretName: {{ .Values.webhook.secretName | default (include "workspace.resourceName" (dict "suffix" "webhook-server-cert" "context" $)) }}
+  secretName: {{ include "workspace.webhookCertSecretName" . }}
 {{- end }}

@@ -1,12 +1,14 @@
-{{- if ne .Values.admissionPolicy.enforceNamespaceLabelGuard false }}
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- if ne $adm.enforceNamespaceLabelGuard false }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "namespace-label-guard" "context" $) }}
 {{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
 {{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
+{{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
 {{- /*
 Prevents non-cluster-admin callers (other than the workspace controller-manager
 ServiceAccount) from adding, modifying, or removing workspace.scclabs.dev/*
 governance labels on Kubernetes Namespaces (such as security-policy,
-webhook-mutate, kueue-managed, network-isolated, access-enabled, or name).
+webhook-mutate, kueue-managed, network-isolated, access-enabled, build-for, or name).
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -18,7 +20,7 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
   matchConstraints:
     resourceRules:
     - apiGroups: [""]
@@ -32,9 +34,9 @@ spec:
     expression: "request.userInfo.username != '{{ $managerSA }}'"
   - name: not-cluster-admin-group
     expression: "!(has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in [{{ $adminGroupsCEL }}]))"
-  {{- with .Values.admissionPolicy.clusterAdminUsers }}
+  {{- if $adminUsersCEL }}
   - name: not-cluster-admin-user
-    expression: "!(request.userInfo.username in [{{ range $i, $u := . }}{{ if $i }}, {{ end }}'{{ $u }}'{{ end }}])"
+    expression: "!(request.userInfo.username in [{{ $adminUsersCEL }}])"
   {{- end }}
   variables:
   - name: isCreate

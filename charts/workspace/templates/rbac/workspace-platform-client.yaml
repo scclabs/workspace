@@ -1,5 +1,6 @@
-{{- if .Values.rbac.platformClient.enabled }}
-{{- $saName := .Values.rbac.platformClient.name | default "workspace-platform-client" }}
+{{- $pc := (.Values.rbac | default dict).platformClient | default dict }}
+{{- if $pc.enabled }}
+{{- $saName := $pc.name | default "workspace-platform-client" }}
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
 # Optional legacy static platform client ServiceAccount and bindings in the
 # release namespace. Static roles (workspace-platform-client,
