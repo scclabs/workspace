@@ -26,7 +26,24 @@ import (
 	"github.com/scclabs/workspace/internal/cli/ws"
 )
 
+// Optional build metadata injected via -ldflags "-X main.Version=... -X main.GitCommit=... -X main.BuildDate=...".
+var (
+	Version   string
+	GitCommit string
+	BuildDate string
+)
+
 func main() {
+	if Version != "" {
+		ws.Version = Version
+	}
+	if GitCommit != "" {
+		ws.GitCommit = GitCommit
+	}
+	if BuildDate != "" {
+		ws.BuildDate = BuildDate
+	}
+
 	cmd := ws.NewRootCmd(os.Stdout, os.Stderr, nil)
 	if err := cmd.Execute(); err != nil {
 		if exitErr, ok := errors.AsType[*ws.ExitCodeError](err); ok {

@@ -33,10 +33,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/identity"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const (
@@ -50,6 +52,13 @@ const (
 	valueTrue        = "true"
 	statusActive     = "Active"
 	statusSuspended  = "Suspended"
+	statusExpired    = "Expired"
+	statusDisabled   = "Disabled"
+	phaseReady       = "Ready"
+	phaseRunning     = "Running"
+	phaseDegraded    = "Degraded"
+	phasePending     = "Pending"
+	phaseOversub     = "Oversubscribed"
 	revokeMaxRetries = 3
 )
 
@@ -140,12 +149,78 @@ func (s *Service) validateIdentityNamespace(ctx context.Context, ns, expectedIde
 	return nil
 }
 
+func (s *Service) platformNS() string {
+	if ns := strings.TrimSpace(s.PlatformNS); ns != "" {
+		return ns
+	}
+	return platform.DefaultNamespace
+}
+
+func (s *Service) requireCtrlClient() (ctrlclient.Client, error) {
+	if s.Clients == nil || s.Clients.Ctrl == nil {
+		return nil, errors.New("workspace CRD client is not configured")
+	}
+	return s.Clients.Ctrl, nil
+}
+
+func (s *Service) getWorkspace(ctx context.Context, name string) (*v1.Workspace, error) {
+	if s.Clients == nil {
+		return nil, errors.New("kubernetes clients are not configured")
+	}
+	if s.Clients.WS != nil {
+		return s.Clients.WS.GetWorkspace(ctx, name)
+	}
+	if s.Clients.Ctrl != nil {
+		ws := &v1.Workspace{}
+		if err := s.Clients.Ctrl.Get(ctx, types.NamespacedName{Name: name}, ws); err != nil {
+			return nil, err
+		}
+		return ws, nil
+	}
+	return nil, errors.New("workspace client is not configured")
+}
+
+func (s *Service) listWorkspaces(ctx context.Context) (*v1.WorkspaceList, error) {
+	if s.Clients == nil {
+		return nil, errors.New("kubernetes clients are not configured")
+	}
+	if s.Clients.WS != nil {
+		return s.Clients.WS.ListWorkspaces(ctx)
+	}
+	if s.Clients.Ctrl != nil {
+		list := &v1.WorkspaceList{}
+		if err := s.Clients.Ctrl.List(ctx, list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+	return nil, errors.New("workspace client is not configured")
+}
+
+func (s *Service) configMapReader() ctrlclient.Reader {
+	if s.Clients != nil && s.Clients.Kube != nil {
+		return kubeConfigMapReader{kube: s.Clients.Kube}
+	}
+	if s.Clients != nil && s.Clients.Ctrl != nil {
+		return s.Clients.Ctrl
+	}
+	return nil
+}
+
+func (s *Service) loadPlatformConfig(ctx context.Context) (*platform.Config, error) {
+	reader := s.configMapReader()
+	if reader == nil {
+		return platform.Parse(nil)
+	}
+	return platform.Load(ctx, reader, s.platformNS())
+}
+
 // ResolveWorkspaceNamespace enforces the strict Workspace -> Namespace resolution invariant.
 func (s *Service) ResolveWorkspaceNamespace(ctx context.Context, wsName string) (string, bool, error) {
 	if strings.TrimSpace(wsName) == "" {
 		return "", false, errors.New("workspace name is required")
 	}
-	ws, err := s.Clients.WS.GetWorkspace(ctx, wsName)
+	ws, err := s.getWorkspace(ctx, wsName)
 	if err != nil {
 		return "", false, fmt.Errorf("get Workspace %q: %w", wsName, err)
 	}

@@ -36,16 +36,21 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
-// AccessCreateOptions configures creation of a Tier 2 per-Workspace tenant account.
+// AccessCreateOptions configures creation of a Tier 2 per-Workspace or NamespaceAccess tenant account.
 type AccessCreateOptions struct {
 	Subject     string
 	Name        string
 	Workspace   string
+	Namespace   string
+	Kind        string
 	Role        string
 	Description string
+	ExpiresAt   string
+	TTL         time.Duration
 	Issue       bool
 	Duration    time.Duration
 	Output      string
@@ -219,8 +224,32 @@ func tenantRoleBindingNameForSA(sa *corev1.ServiceAccount, workspace string) str
 }
 
 // CreateAccess creates or reconciles a Tier 2 ServiceAccount in AccountsNS and its
-// scoped RoleBinding inside the Workspace's managed Namespace.
+// scoped RoleBinding inside the Workspace's managed Namespace, or upserts a declarative
+// subject into NamespaceAccess/<namespace> when opts.Namespace is set.
 func (s *Service) CreateAccess(ctx context.Context, opts AccessCreateOptions) error {
+	ws := strings.TrimSpace(opts.Workspace)
+	ns := strings.TrimSpace(opts.Namespace)
+	if ws != "" && ns != "" {
+		return errors.New("specify either --workspace or --namespace, not both")
+	}
+	if ws == "" && ns == "" {
+		return errors.New("either --workspace or --namespace is required")
+	}
+	if ns != "" {
+		opts.Namespace = ns
+		return s.createNamespaceAccess(ctx, opts)
+	}
+	opts.Workspace = ws
+	if k := strings.TrimSpace(opts.Kind); k != "" && k != v1.AccessSubjectKindServiceAccount {
+		return fmt.Errorf("--kind %q is only supported with --namespace (declarative NamespaceAccess)", k)
+	}
+	if strings.TrimSpace(opts.ExpiresAt) != "" || opts.TTL != 0 {
+		return errors.New("--expires-at and --ttl are only supported with --namespace (declarative NamespaceAccess)")
+	}
+	return s.createWorkspaceAccess(ctx, opts)
+}
+
+func (s *Service) createWorkspaceAccess(ctx context.Context, opts AccessCreateOptions) error {
 	if strings.TrimSpace(opts.Subject) == "" {
 		return errors.New("tenant account subject is required")
 	}
@@ -413,6 +442,9 @@ func (s *Service) ListAccessFiltered(ctx context.Context, workspace, namespace s
 			valueOrDash(sa.Annotations[naming.AnnotationLastExpiresAt]),
 			formatAge(sa.CreationTimestamp.Time, now),
 		)
+	}
+	if ns != "" {
+		s.appendNamespaceAccessExternalSubjects(ctx, tw, ns, now)
 	}
 	return tw.Flush()
 }

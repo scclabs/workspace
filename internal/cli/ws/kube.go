@@ -25,12 +25,16 @@ import (
 	"path/filepath"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
@@ -48,6 +52,7 @@ type KubeFlags struct {
 	Context           string
 	AccountsNamespace string
 	ManagersNamespace string
+	PlatformNamespace string
 }
 
 // EffectiveAccountsNamespace resolves the Tier 2 accounts namespace from flag -> env -> default.
@@ -72,8 +77,11 @@ func (f *KubeFlags) EffectiveManagersNamespace() string {
 	return naming.ManagersNamespace
 }
 
-// EffectivePlatformNamespace resolves the operator release namespace from WORKSPACE_NAMESPACE or default.
+// EffectivePlatformNamespace resolves the operator release namespace from flag -> WORKSPACE_NAMESPACE -> default.
 func (f *KubeFlags) EffectivePlatformNamespace() string {
+	if s := strings.TrimSpace(f.PlatformNamespace); s != "" {
+		return s
+	}
 	return platform.Namespace()
 }
 
@@ -95,7 +103,72 @@ type WorkspaceReader interface {
 type Clients struct {
 	Kube     kubernetes.Interface
 	WS       WorkspaceReader
+	Ctrl     ctrlclient.Client
 	Endpoint ClusterEndpoint
+}
+
+// NewClientScheme returns a runtime.Scheme with corev1 and workspace.scclabs.dev/v1alpha1 registered.
+func NewClientScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	if err := v1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	return scheme, nil
+}
+
+type ctrlWorkspaceReader struct {
+	client ctrlclient.Client
+}
+
+// NewCtrlWorkspaceReader adapts a controller-runtime client to WorkspaceReader.
+func NewCtrlWorkspaceReader(c ctrlclient.Client) WorkspaceReader {
+	return ctrlWorkspaceReader{client: c}
+}
+
+func (r ctrlWorkspaceReader) GetWorkspace(ctx context.Context, name string) (*v1.Workspace, error) {
+	ws := &v1.Workspace{}
+	if err := r.client.Get(ctx, types.NamespacedName{Name: name}, ws); err != nil {
+		return nil, err
+	}
+	return ws, nil
+}
+
+func (r ctrlWorkspaceReader) ListWorkspaces(ctx context.Context) (*v1.WorkspaceList, error) {
+	list := &v1.WorkspaceList{}
+	if err := r.client.List(ctx, list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// kubeConfigMapReader adapts kubernetes.Interface to ctrlclient.Reader for platform.Load.
+type kubeConfigMapReader struct {
+	kube kubernetes.Interface
+}
+
+func (r kubeConfigMapReader) Get(
+	ctx context.Context,
+	key ctrlclient.ObjectKey,
+	obj ctrlclient.Object,
+	_ ...ctrlclient.GetOption,
+) error {
+	cm, ok := obj.(*corev1.ConfigMap)
+	if !ok {
+		return fmt.Errorf("kubeConfigMapReader only supports ConfigMap, got %T", obj)
+	}
+	got, err := r.kube.CoreV1().ConfigMaps(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	got.DeepCopyInto(cm)
+	return nil
+}
+
+func (r kubeConfigMapReader) List(_ context.Context, _ ctrlclient.ObjectList, _ ...ctrlclient.ListOption) error {
+	return errors.New("kubeConfigMapReader does not support List")
 }
 
 // restWorkspaceReader queries workspace.scclabs.dev/v1alpha1 via a standard RESTClient.
@@ -180,9 +253,18 @@ func LoadClients(flags *KubeFlags) (*Clients, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build workspace client: %w", err)
 	}
+	scheme, err := NewClientScheme()
+	if err != nil {
+		return nil, fmt.Errorf("build client scheme: %w", err)
+	}
+	ctrlClient, err := ctrlclient.New(restCfg, ctrlclient.Options{Scheme: scheme})
+	if err != nil {
+		return nil, fmt.Errorf("build controller-runtime client: %w", err)
+	}
 	return &Clients{
 		Kube:     kubeClient,
 		WS:       wsReader,
+		Ctrl:     ctrlClient,
 		Endpoint: endpoint,
 	}, nil
 }
