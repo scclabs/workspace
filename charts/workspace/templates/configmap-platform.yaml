@@ -23,7 +23,7 @@
 {{-   $_ := set $defaults "network" (dict "sandboxNamespace" "") }}
 {{- end }}
 {{- if $juicefsMask }}
-{{-   $_ := set $defaults "storage" (dict "csiConfigMasks" (list (dict "provisioner" "csi.juicefs.com" "filename" ".config" "configMapName" "workspace-jfs-mask"))) }}
+{{-   $_ := set $defaults "storage" (dict "csiConfigMasks" (list (dict "provisioner" "csi.juicefs.com" "storageClassPrefix" "shared-juice" "configMapName" "workspace-jfs-mask" "mountSubPath" ".config" "maskFileName" "empty"))) }}
 {{- end }}
 {{- $effectiveCfg := mergeOverwrite (deepCopy $defaults) (deepCopy $userCfg) }}
 {{- $autoBlocked := list }}

@@ -8,7 +8,7 @@
 2. **规格、多厂商 GPU 与受控 MIG**：加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`（标签优先；若 `Workspace` 配置了 `spec.compute.defaultInstanceType` 则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workload` 与 `/mutate--v1-pod`，前者自带 `not-deleting` 与 `skip-noop-update` CEL `matchConditions`，后者同时覆盖 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`）会自动：
    - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/GPU 扩展资源/`ephemeral-storage`），第三方 CRD 无需手填 `resources`，防止资源碎片；
    - 为未声明资源的非 sidecar InitContainer 补齐 CPU/内存，保持 `Guaranteed` QoS；
-   - 合并 `nodeSelector` 与 `tolerations`（不覆盖已有值）；
+   - 权威覆写 `nodeSelector` 冲突键（防止租户绕过规格硬件/资源池选型）并去重合并 `tolerations`；
    - **NVIDIA 与多厂商 RuntimeClass 区分**：仅当规格使用 `nvidia.com/gpu` 或受控 `nvidia.com/mig-*` 时在缺省时设置 `runtimeClassName: nvidia`；非 NVIDIA GPU（`amd.com/gpu`、`huawei.com/Ascend*` 等）使用默认空 `runtimeClassName`，且 `tenant-policy` 严格禁止非 NVIDIA 负载申请 `runtimeClassName: nvidia`；
    - **受控 MIG 流程**：仅当平台配置 `gpu.allowMIGInstanceTypes: true` 且 `webhook.enabled=true` 时，管理员预置的 MIG `InstanceType`（如 `spec.gpuModel: nvidia.com/mig-1g.5gb`）才会由 `PodMutator` 剥离用户伪造的 `security.workspace.scclabs.dev/*` 注解后权威注入 `nvidia.com/mig-*` 并签发 `security.workspace.scclabs.dev/mig-granted: "true"` 印章，`tenant-policy` 仅放行带该印章的 MIG Pod 使用 MIG 资源与 `runtimeClassName: nvidia`；Webhook 未开启时 `nvidia.com/mig-*` 一律无条件拒绝；
    - **可选 `overlay-nri` `/dev/shm` 回填**：当开启 `integrations.overlayNRI.enabled=true` 时，Pod 路径按容器名读取 `overlay.nri.scclabs.dev/shm-size-percent.<container>`，在 `/dev/shm` `emptyDir{medium: Memory}` 的 `sizeLimit` 为空时按注入后的 memory limit 百分比自动回填；

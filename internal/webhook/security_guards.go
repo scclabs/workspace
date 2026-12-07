@@ -205,9 +205,6 @@ type secretEnvValidator struct {
 }
 
 func newSecretEnvValidator(catReader, apiReader client.Reader, namespace string) *secretEnvValidator {
-	if catReader == nil {
-		catReader = apiReader
-	}
 	return &secretEnvValidator{
 		catReader: catReader,
 		apiReader: apiReader,
@@ -329,24 +326,18 @@ func fetchConfigMapCachedThenAPI(
 	catReader, apiReader client.Reader,
 	namespace, name string,
 ) (*corev1.ConfigMap, bool, error) {
-	key := types.NamespacedName{Namespace: namespace, Name: name}
-	cm := &corev1.ConfigMap{}
-	if catReader != nil {
-		err := catReader.Get(ctx, key, cm)
-		if err == nil {
-			return cm, true, nil
-		}
-		if !apierrors.IsNotFound(err) {
-			return nil, false, err
-		}
-		if apiReader == nil || apiReader == catReader {
-			return nil, false, nil
-		}
+	// The manager's ConfigMap cache is scoped exclusively to platformNamespace, so
+	// tenant ConfigMaps must be fetched via apiReader to avoid multi-namespace cache errors.
+	reader := apiReader
+	if reader == nil {
+		reader = catReader
 	}
-	if apiReader == nil {
+	if reader == nil {
 		return nil, false, nil
 	}
-	if err := apiReader.Get(ctx, key, cm); err != nil {
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	cm := &corev1.ConfigMap{}
+	if err := reader.Get(ctx, key, cm); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, false, nil
 		}

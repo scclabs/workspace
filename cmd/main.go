@@ -27,10 +27,13 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -321,9 +324,31 @@ func main() {
 
 	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
 	if enabledControllers[controller.NameWorkspace] {
+		sharedSecretCache, cacheErr := cache.New(mgr.GetConfig(), cache.Options{
+			Scheme: mgr.GetScheme(),
+			Mapper: mgr.GetRESTMapper(),
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Secret{}: {
+					Namespaces: map[string]cache.Config{
+						platform.Namespace(): {
+							LabelSelector: labels.SelectorFromSet(labels.Set{naming.LabelShareable: "true"}),
+						},
+					},
+				},
+			},
+		})
+		if cacheErr != nil {
+			setupLog.Error(cacheErr, "Failed to create shared Secret watch cache")
+			os.Exit(1)
+		}
+		if addErr := mgr.Add(sharedSecretCache); addErr != nil {
+			setupLog.Error(addErr, "Failed to register shared Secret watch cache")
+			os.Exit(1)
+		}
 		reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
+			SharedSecretCache:       sharedSecretCache,
 			Scheme:                  mgr.GetScheme(),
 			RESTMapper:              mgr.GetRESTMapper(),
 			Config:                  cfg,
@@ -438,7 +463,12 @@ func main() {
 		reconcilers[controller.NameObservability] = &controller.NamespaceObservabilityReconciler{
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
+			RESTMapper:              mgr.GetRESTMapper(),
 			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-observability"),
+			PlatformNamespace:       platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
@@ -451,6 +481,8 @@ func main() {
 	if enableWebhook {
 		trustedPrefixes := wswebhook.BuildTrustedSAPrefixes(platform.Namespace(), trustedSAPrefixesCSV, trustedSAPrefixesSet)
 		identityNamespaces := []string{accountsNamespace, managersNamespace}
+		quotaCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota]
+		secretCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameRegistry]
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		ws := mgr.GetWebhookServer()
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
@@ -462,6 +494,8 @@ func main() {
 				KueueEnabled:       kueue,
 				TrustedSAPrefixes:  trustedPrefixes,
 				IdentityNamespaces: identityNamespaces,
+				QuotaCacheEnabled:  quotaCacheEnabled,
+				SecretCacheEnabled: secretCacheEnabled,
 			},
 		})
 		ws.Register("/mutate-workload", &admission.Webhook{
@@ -472,6 +506,7 @@ func main() {
 				KueueEnabled:       kueue,
 				TrustedSAPrefixes:  trustedPrefixes,
 				IdentityNamespaces: identityNamespaces,
+				SecretCacheEnabled: secretCacheEnabled,
 			},
 		})
 		setupLog.Info("Registered admission webhooks", "port", effectiveWebhookPort)

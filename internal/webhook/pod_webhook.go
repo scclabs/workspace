@@ -156,6 +156,10 @@ type PodMutator struct {
 	// IdentityNamespaces lists dedicated identity namespaces (e.g. workspace-accounts,
 	// workspace-managers) whose ServiceAccounts must never be treated as system controllers.
 	IdentityNamespaces []string
+	// QuotaCacheEnabled indicates CatalogReader has RBAC and informer caching for ResourceQuotas.
+	QuotaCacheEnabled bool
+	// SecretCacheEnabled indicates CatalogReader has RBAC and informer caching for managed Secrets.
+	SecretCacheEnabled bool
 
 	pvcCache  pvcMaskCache
 	rdmaCache rdmaOwnerCache
@@ -166,6 +170,26 @@ func (m *PodMutator) catalogReader() client.Reader {
 		return m.CatalogReader
 	}
 	return m.Client
+}
+
+func (m *PodMutator) quotaReader() client.Reader {
+	if m.QuotaCacheEnabled && m.CatalogReader != nil {
+		return m.CatalogReader
+	}
+	if m.Client != nil {
+		return m.Client
+	}
+	return m.CatalogReader
+}
+
+func (m *PodMutator) secretReader() client.Reader {
+	if m.SecretCacheEnabled && m.CatalogReader != nil {
+		return m.CatalogReader
+	}
+	if m.Client == nil {
+		return m.CatalogReader
+	}
+	return nil
 }
 
 // Handle processes Pod admission mutation requests (CREATE and pods/ephemeralcontainers UPDATE).
@@ -222,7 +246,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Denied(denyMsg), reason
 	}
 	if !trusted {
-		if err := validatePodSecretAndEnvRefs(ctx, catReader, m.Client, nsName, &pod.Spec); err != nil {
+		if err := validatePodSecretAndEnvRefs(ctx, m.secretReader(), m.Client, nsName, &pod.Spec); err != nil {
 			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 		if err := m.verifyPodControllerOwner(ctx, nsName, req.UserInfo.Username, pod.OwnerReferences, cfg); err != nil {
@@ -360,7 +384,7 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 	catReader := m.catalogReader()
-	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, catReader, m.Client, nsName, newECs); err != nil {
+	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, m.secretReader(), m.Client, nsName, newECs); err != nil {
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 	if len(cfg.Storage.CSIConfigMasks) == 0 {
@@ -518,7 +542,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 		if nsObj != nil && nsObj.Name != "" {
 			nsName = nsObj.Name
 		}
-		if namespaceHasComputeResourceQuota(ctx, m.catalogReader(), nsName) && cfg != nil {
+		if namespaceHasComputeResourceQuota(ctx, m.quotaReader(), nsName) && cfg != nil {
 			if defaultOptionalContainerResources(&pod.Spec, cfg.InstanceTypes.OptionalGuardrails, extraGPUs...) {
 				changed = true
 			}

@@ -324,7 +324,7 @@ type RegistryConfig struct {
 // IntegrationsConfig toggles optional ecosystem integrations managed by the operator.
 type IntegrationsConfig struct {
 	// DevBox enables DevBox workload integration.
-	DevBox bool `json:"devBox,omitempty"`
+	DevBox bool `json:"devbox,omitempty"`
 	// OverlayNRI enables overlay-NRI runtime integration.
 	OverlayNRI bool `json:"overlayNRI,omitempty"`
 	// MetricsTenant enables scclabs/observability MetricsTenant CR projection.

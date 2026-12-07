@@ -21,7 +21,7 @@
 - `cpu`/`memory` 必须大于 0；
 - `gpuModel` 与 `gpu` 必须成对出现；
 - **多厂商 GPU 防护**：`gpuModel` 含 `/` 时作为多厂商扩展资源名（如 `amd.com/gpu`、`huawei.com/Ascend910`、`nvidia.com/mig-1g.5gb`），禁止与基础计算资源或保留前缀冲突；`rdma.resources` 必须至少包含一个正的扩展资源，且不能覆盖 `cpu`/`memory`/`ephemeral-storage`/`nvidia.com/gpu` 或多厂商 GPU 扩展资源；
-- **RDMA 注解白名单**：`rdma.annotations` 仅在 `mode: Multus` 时允许且必填，且仅放行受控 CNI/IPAM 注解前缀（如 `k8s.v1.cni.cncf.io/`、`v1.multus-cni.io/`、`ipam.spidernet.io/`），防止通过规格目录向租户 Pod 注入非 CNI 平台注解。
+- **RDMA 注解白名单**：`rdma.annotations` 仅在 `mode: Multus` 时允许且必填，且仅放行精确键 `k8s.v1.cni.cncf.io/networks` 及非静态 IP 的 `ipam.spidernet.io/*`（禁止 `ipam.spidernet.io/ip` 与 `ipam.spidernet.io/ips`），防止通过规格目录向租户 Pod 注入非 CNI 平台注解或伪造静态 IP。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -59,7 +59,7 @@ spec:
 | `rdma.mode` | 否 | `Multus`（权威覆写白名单内 Multus/Spiderpool CNI 注解并签发防伪门票）、`IB`（只注入资源）；禁止 `HostNetwork` |
 | `rdma.resources` | `rdma` 存在时必填 | 至少一个正的扩展资源，最多 8 个；禁止覆盖基础计算与 GPU 扩展资源 |
 | `rdma.annotations` | `mode: Multus` 时必填 | 最多 32 个，仅允许白名单 CNI/IPAM 注解前缀；`mode: IB` 时禁止填写 |
-| `nodeSelector` / `tolerations` | 否 | 由 Webhook 合并到 Pod（不覆盖 Pod 已有值） |
+| `nodeSelector` / `tolerations` | 否 | 由 Webhook 注入到 Pod（`nodeSelector` 权威覆写冲突键，防止租户伪造 GPU/池选型；`tolerations` 去重合并） |
 
 **自动生成规则**：`NodeHardwareProbeReconciler` 发现计算节点后按 `cpu`/`memory` 扣除 `instanceTypes.reserved` 切片：
 

@@ -99,7 +99,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | `manager.image.repository` / `tag` | `ghcr.io/scclabs/workspace` / Chart `appVersion` | |
 | `manager.kubeAPIQPS` / `kubeAPIBurst` | `100` / `200` | 控制客户端访问 API Server 的 QPS 与 Burst（100x 规模默认调优） |
 | `manager.maxConcurrentReconciles` | `8` | 按 Namespace 维度控制器的最大并发协调 worker 数 |
-| `manager.metricsCardinality` | `full` | Prometheus 指标基数模式（`full` 或 `low`；超大集群建议 `low` 以降低时序基数） |
+| `manager.metricsCardinality` | `full` | Prometheus 指标基数模式（`full` 或 `compact`；超大集群建议 `compact` 以降低时序基数） |
 | `manager.enableHTTP2` | `true` | Webhook 与 Metrics 服务端启用 HTTP/2 多路复用 |
 | `manager.zapDevelopment` | `false` | 生产默认 `false`（结构化 JSON 日志）；排障时可设为 `true` |
 | `manager.gomemlimit` | `"440MiB"` | 注入 `GOMEMLIMIT` 环境变量（匹配 `512Mi` 内存上限防 OOMKill；设 `""` 可省略） |
@@ -184,7 +184,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | `--kube-api-qps` | `100` | 控制器客户端访问 Kubernetes API Server 的最大 QPS |
 | `--kube-api-burst` | `200` | 控制器客户端访问 Kubernetes API Server 的突发请求上限 |
 | `--max-concurrent-reconciles` | `8` | 按 Namespace 维度控制器的最大并发协调数 |
-| `--metrics-cardinality` | `full` | Prometheus 指标基数模式（`full` / `low`） |
+| `--metrics-cardinality` | `full` | Prometheus 指标基数模式（`full` / `compact`） |
 
 环境变量 `WORKSPACE_NAMESPACE` 指定平台 ConfigMap 与 Operator 所在命名空间，默认 `workspace-system`（Chart 自动设为 release 命名空间）；`GOMEMLIMIT` 默认由 Chart 设为 `440MiB`。
 

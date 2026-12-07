@@ -628,7 +628,7 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 		}
 	}
 	if !wctx.trusted {
-		if dErr := validateDevBoxWorkload(ctx, m.catalogReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, topAnns, wctx.defaultIT, wctx.optionalIT, wctx.valOpts, wctx.cfg); dErr != nil {
+		if dErr := validateDevBoxWorkload(ctx, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, topAnns, wctx.defaultIT, wctx.optionalIT, wctx.valOpts, wctx.cfg); dErr != nil {
 			return false, false, dErr
 		}
 	}
@@ -821,7 +821,7 @@ func applyTrainJobAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloa
 	}
 	if !wctx.trusted {
 		if err := validateTrainJobOverridesAndPatches(
-			ctx, m.catalogReader(), m.Client, wctx.namespace, wctx.env.Spec,
+			ctx, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec,
 			wctx.nsInfo, wctx.effectiveQueue, wctx.isKueueCaller, wctx.valOpts, wctx.cfg,
 		); err != nil {
 			return false, false, err

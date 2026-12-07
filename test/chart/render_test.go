@@ -28,6 +28,8 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
+
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func renderChart(t *testing.T, releaseNS string, extraArgs ...string) ([]*unstructured.Unstructured, string) {
@@ -695,11 +697,24 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			t.Fatal("expected workspace-platform ConfigMap")
 		}
 		cfgYAML, _, _ := unstructured.NestedString(cm.Object, "data", "config.yaml")
+		parsedCfg, parseErr := platform.Parse([]byte(cfgYAML))
+		if parseErr != nil {
+			t.Fatalf("rendered workspace-platform ConfigMap failed platform.Parse: %v\n%s", parseErr, cfgYAML)
+		}
+		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.OverlayNRI || !parsedCfg.Integrations.MetricsTenant {
+			t.Errorf("expected all 3 platform integrations true, got %+v", parsedCfg.Integrations)
+		}
+		if len(parsedCfg.Storage.CSIConfigMasks) != 1 || parsedCfg.Storage.CSIConfigMasks[0].MountSubPath != ".config" || parsedCfg.Storage.CSIConfigMasks[0].MaskFileName != "empty" {
+			t.Errorf("unexpected juicefsMask CSIConfigMasks: %+v", parsedCfg.Storage.CSIConfigMasks)
+		}
 		for _, want := range []string{
 			"devbox: true",
 			"overlayNRI: true",
 			"metricsTenant: true",
 			"provisioner: csi.juicefs.com",
+			"storageClassPrefix: shared-juice",
+			"mountSubPath: .config",
+			"maskFileName: empty",
 			"configMapName: workspace-jfs-mask",
 			"- my-harbor-secret",
 			"- testrel-workspace-webhook-server-cert",
@@ -716,26 +731,41 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		}
 	})
 
-	t.Run("metricsTenant-requires-both-integration-and-observability-controller", func(t *testing.T) {
-		noObsObjs, _ := renderChart(t, "workspace-system",
+	t.Run("metricsTenant-rbac-scoped-to-workspace-read-and-observability-write", func(t *testing.T) {
+		// Neither workspace nor observability controller -> no metricstenants RBAC.
+		noneObjs, _ := renderChart(t, "workspace-system",
 			"--set", "integrations.metricsTenant.enabled=true",
+			"--set", "controllers.workspace=false",
 			"--set", "controllers.observability=false",
+			"--set", "controllers.network=true",
 		)
-		cr := findObject(noObsObjs, "ClusterRole", "", "testrel-workspace-manager-role")
-		if cr == nil {
+		crNone := findObject(noneObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if crNone == nil {
 			t.Fatal("expected manager-role")
 		}
-		if got := roleVerbsForResource(t, cr, "obs.scclabs.dev", "metricstenants"); len(got) != 0 {
-			t.Errorf("metricstenants RBAC must be omitted when controllers.observability=false, got %v", got)
+		if got := roleVerbsForResource(t, crNone, "obs.scclabs.dev", "metricstenants"); len(got) != 0 {
+			t.Errorf("metricstenants RBAC must be omitted when both workspace and observability are disabled, got %v", got)
 		}
 
+		// Workspace enabled, observability disabled -> read-only get/list/watch for WorkspaceReconciler watch.
+		wsOnlyObjs, _ := renderChart(t, "workspace-system",
+			"--set", "integrations.metricsTenant.enabled=true",
+			"--set", "controllers.workspace=true",
+			"--set", "controllers.observability=false",
+		)
+		crWS := findObject(wsOnlyObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if got := roleVerbsForResource(t, crWS, "obs.scclabs.dev", "metricstenants"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("expected read-only metricstenants verbs for workspace=true,observability=false, got %v", got)
+		}
+
+		// Observability enabled -> full read + write verbs.
 		withObsObjs, _ := renderChart(t, "workspace-system",
 			"--set", "integrations.metricsTenant.enabled=true",
 			"--set", "controllers.observability=true",
 		)
 		cr2 := findObject(withObsObjs, "ClusterRole", "", "testrel-workspace-manager-role")
-		if got := roleVerbsForResource(t, cr2, "obs.scclabs.dev", "metricstenants"); len(got) == 0 {
-			t.Error("expected metricstenants RBAC when integrations.metricsTenant.enabled=true and controllers.observability=true")
+		if got := roleVerbsForResource(t, cr2, "obs.scclabs.dev", "metricstenants"); !slices.Equal(got, []string{"create", "get", "list", "patch", "update", "watch"}) {
+			t.Errorf("expected full metricstenants verbs when observability=true, got %v", got)
 		}
 	})
 
@@ -748,12 +778,23 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"--set", "certManager.enabled=true",
 			"--set", "platform.config.storage.csiConfigMasks[0].provisioner=csi.custom.io",
 			"--set", "platform.config.storage.csiConfigMasks[0].configMapName=custom-csi-mask",
+			"--set", "platform.config.storage.csiConfigMasks[0].mountSubPath=.config",
+			"--set", "platform.config.storage.csiConfigMasks[0].maskFileName=empty",
 		)
 		assertUniqueResources(t, objs)
+		if cm := findObject(objs, "ConfigMap", "workspace-system", "workspace-platform"); cm != nil {
+			cfgYAML, _, _ := unstructured.NestedString(cm.Object, "data", "config.yaml")
+			if _, err := platform.Parse([]byte(cfgYAML)); err != nil {
+				t.Fatalf("custom csiConfigMasks workspace-platform ConfigMap failed platform.Parse: %v\n%s", err, cfgYAML)
+			}
+		}
 
 		cr := findObject(objs, "ClusterRole", "", "testrel-workspace-manager-role")
 		if cr == nil {
 			t.Fatal("expected manager-role")
+		}
+		if got := roleVerbsForResource(t, cr, "apps", "daemonsets"); !slices.Equal(got, []string{"get"}) {
+			t.Errorf("expected webhook apps/daemonsets get verb, got %v", got)
 		}
 		if got := roleVerbsForResource(t, cr, "", "persistentvolumeclaims"); !slices.Equal(got, []string{"get", "list", "watch"}) {
 			t.Errorf("expected persistentvolumeclaims read RBAC for custom csiConfigMasks, got %v", got)
@@ -1046,7 +1087,7 @@ func TestChartManagerRuntimeTuningAndReuseValuesNullSafety(t *testing.T) {
 			"--set", "manager.kubeAPIQPS=250",
 			"--set", "manager.kubeAPIBurst=500",
 			"--set", "manager.maxConcurrentReconciles=16",
-			"--set", "manager.metricsCardinality=low",
+			"--set", "manager.metricsCardinality=compact",
 			"--set", "manager.enableHTTP2=false",
 			"--set", "manager.zapDevelopment=true",
 			"--set", "manager.gomemlimit=",
@@ -1056,7 +1097,7 @@ func TestChartManagerRuntimeTuningAndReuseValuesNullSafety(t *testing.T) {
 			"--kube-api-qps=250",
 			"--kube-api-burst=500",
 			"--max-concurrent-reconciles=16",
-			"--metrics-cardinality=low",
+			"--metrics-cardinality=compact",
 			"--enable-http2=false",
 			"--zap-devel=true",
 		} {

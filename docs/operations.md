@@ -2,7 +2,7 @@
 
 ## Prometheus 指标
 
-metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启用 `prometheus.enabled=true` 自动创建 `ServiceMonitor`；超大集群可通过 `manager.metricsCardinality=low`（`--metrics-cardinality=low`）裁剪高基数按对象维度标签以控制 Prometheus 内存占用：
+metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启用 `prometheus.enabled=true` 自动创建 `ServiceMonitor`；超大集群可通过 `manager.metricsCardinality=compact`（`--metrics-cardinality=compact`）裁剪高基数按对象维度标签以控制 Prometheus 内存占用：
 
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
@@ -53,7 +53,7 @@ Chart 默认配置已面向千节点 / 数百租户规模完成调优：
 | `manager.enableHTTP2` | `true` | Webhook 与 Metrics 端点启用 HTTP/2 多路复用，降低高并发准入延迟 |
 | `manager.zapDevelopment` | `false` | 生产环境使用低开销结构化 JSON 日志 |
 | `manager.gomemlimit` / `resources` | `"440MiB"` / `100m..1000m`, `128Mi..512Mi` | 配合 `512Mi` 内存上限配置 Go 软内存上限，避免高峰期 OOMKill |
-| `manager.metricsCardinality` | `full`（超大集群可设 `low`） | 按需降低 Prometheus 高基数标签开销 |
+| `manager.metricsCardinality` | `full`（超大集群可设 `compact`） | 按需降低 Prometheus 高基数标签开销 |
 | Webhook CEL `matchConditions` | `not-deleting` + `skip-noop-update` | 在 API Server 侧直接跳过删除中对象与 `spec`/`labels`/`annotations` 未变更的 UPDATE，显著降低 Webhook 流量 |
 | `ResourcePool.status.freeGPUBuckets` / `nodeSlotsTruncated` | 自动启用 | 超大节点池自动截断逐节点 `nodeSlots` 防 etcd 膨胀，同时保留精确的空闲卡数分桶统计 |
 

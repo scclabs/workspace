@@ -19,6 +19,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -1389,9 +1390,17 @@ storage:
       mountSubPath: .csi.json
       maskFileName: .csi.json
 `)
-	pm := &PodMutator{Client: apiCounter, CatalogReader: catCounter, Decoder: admission.NewDecoder(s), Config: cfg}
+	pm := &PodMutator{
+		Client:             apiCounter,
+		CatalogReader:      catCounter,
+		Decoder:            admission.NewDecoder(s),
+		Config:             cfg,
+		QuotaCacheEnabled:  true,
+		SecretCacheEnabled: true,
+	}
 
-	// 1. Secret & ConfigMap deduplication across 3 containers + volumes, hitting CatalogReader first (0 apiCounter GETs).
+	// 1. Secret & ConfigMap deduplication across 3 containers + volumes:
+	// managed Secret hits CatalogReader first (0 apiCounter GETs); tenant ConfigMap reads deduplicated once via apiReader (0 catCounter GETs).
 	podDup := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "dup-refs", Namespace: "team-perf", Labels: map[string]string{naming.LabelInstanceType: "cpu-4c8g"}},
 		Spec: corev1.PodSpec{
@@ -1435,11 +1444,11 @@ storage:
 	if resp := pm.Handle(context.Background(), reqDup); !resp.Allowed {
 		t.Fatalf("expected pod allowed, got %+v", resp.Result)
 	}
-	if catCounter.secGets.Load() != 1 || catCounter.cmGets.Load() != 1 {
-		t.Fatalf("expected deduplicated 1 Secret GET + 1 ConfigMap GET on CatalogReader, got sec=%d cm=%d", catCounter.secGets.Load(), catCounter.cmGets.Load())
+	if catCounter.secGets.Load() != 1 || catCounter.cmGets.Load() != 0 {
+		t.Fatalf("expected deduplicated 1 Secret GET + 0 tenant ConfigMap GET on CatalogReader, got sec=%d cm=%d", catCounter.secGets.Load(), catCounter.cmGets.Load())
 	}
-	if apiCounter.secGets.Load() != 0 || apiCounter.cmGets.Load() != 0 {
-		t.Fatalf("expected 0 uncached Secret/CM GETs when present in CatalogReader, got sec=%d cm=%d", apiCounter.secGets.Load(), apiCounter.cmGets.Load())
+	if apiCounter.secGets.Load() != 0 || apiCounter.cmGets.Load() != 1 {
+		t.Fatalf("expected 0 uncached Secret GETs + deduplicated 1 tenant ConfigMap GET on APIReader, got sec=%d cm=%d", apiCounter.secGets.Load(), apiCounter.cmGets.Load())
 	}
 	if apiCounter.pvcGets.Load() != 1 || catCounter.scGets.Load() != 1 {
 		t.Fatalf("expected 1 PVC GET + 1 SC GET on cold cache, got pvc=%d sc=%d", apiCounter.pvcGets.Load(), catCounter.scGets.Load())
@@ -1678,5 +1687,76 @@ func TestWorkloadAdapterPatchEquivalence(t *testing.T) {
 			}
 			tc.checkPath(t, patched)
 		})
+	}
+}
+
+type failingTenantCMAndSecretCatalogReader struct {
+	client.Reader
+}
+
+func (r failingTenantCMAndSecretCatalogReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch obj.(type) {
+	case *corev1.ConfigMap:
+		if key.Namespace != "workspace-system" {
+			return errors.New("unknown namespace for the cache")
+		}
+	case *corev1.Secret, *corev1.ResourceQuota:
+		return errors.New("forbidden: cannot list/watch in standalone webhook mode")
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestPodMutator_EnvFromConfigMapAndStandaloneSecretQuotaReaderBypass(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-cm",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-cm",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-env", Namespace: "team-cm"},
+		Data:       map[string]string{"FOO": "bar"},
+	}
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-sec", Namespace: "team-cm"},
+		Data:       map[string][]byte{"TOKEN": []byte("ok")},
+	}
+	baseCli := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, cm, sec).Build()
+	pm := &PodMutator{
+		Client:             baseCli,
+		CatalogReader:      failingTenantCMAndSecretCatalogReader{Reader: baseCli},
+		Decoder:            admission.NewDecoder(s),
+		QuotaCacheEnabled:  false,
+		SecretCacheEnabled: false,
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "team-cm"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "app",
+				Image: "busybox",
+				EnvFrom: []corev1.EnvFromSource{
+					{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-env"}}},
+					{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "app-sec"}}},
+				},
+			}},
+		},
+	}
+	raw, _ := json.Marshal(pod)
+	resp := pm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-cm",
+			UserInfo:  authnv1.UserInfo{Username: "alice"},
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if !resp.Allowed {
+		t.Fatalf("expected Pod with tenant ConfigMap/Secret envFrom allowed via APIReader, got %+v", resp.Result)
 	}
 }

@@ -73,7 +73,7 @@ func ParseMetricsCardinality(raw string) (compact bool, err error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", MetricsCardinalityFull:
 		return false, nil
-	case MetricsCardinalityCompact:
+	case MetricsCardinalityCompact, "low":
 		return true, nil
 	default:
 		return false, fmt.Errorf(

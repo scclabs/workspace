@@ -43,6 +43,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -50,6 +51,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/kf"
@@ -124,6 +126,9 @@ type WorkspaceReconciler struct {
 	ManagersNamespace string
 	// MaxConcurrentReconciles optionally overrides worker concurrency.
 	MaxConcurrentReconciles int
+	// SharedSecretCache optionally supplies a namespace+shareable-label-scoped cache
+	// for watching platform sharedResources source Secrets without widening the main Secret cache.
+	SharedSecretCache cache.Cache
 	// Now overrides time.Now in tests.
 	Now func() time.Time
 
@@ -2003,7 +2008,7 @@ func (r *WorkspaceReconciler) finalizeAdoptedWorkspace(
 			return err
 		}
 	}
-	return nil
+	return r.deleteOwnedBuildNamespace(ctx, ws, ns)
 }
 
 func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
@@ -2038,7 +2043,7 @@ func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
 			return err
 		}
 	}
-	return nil
+	return r.deleteOwnedBuildNamespace(ctx, ws, ns)
 }
 
 func (r *WorkspaceReconciler) deleteOwnedBuildNamespace(ctx context.Context, ws *v1.Workspace, ns string) error {
@@ -2467,6 +2472,28 @@ func (r *WorkspaceReconciler) sharedSourceSecretPredicate(platformNS string) pre
 	}
 }
 
+func (r *WorkspaceReconciler) sharedSourceSecretTypedPredicate(platformNS string) predicate.TypedPredicate[*corev1.Secret] {
+	matches := func(s *corev1.Secret) bool {
+		return s != nil && s.Namespace == platformNS && r.isSharedSourceSecret(s.Namespace, s.Name)
+	}
+	return predicate.TypedFuncs[*corev1.Secret]{
+		CreateFunc:  func(e event.TypedCreateEvent[*corev1.Secret]) bool { return matches(e.Object) },
+		DeleteFunc:  func(e event.TypedDeleteEvent[*corev1.Secret]) bool { return matches(e.Object) },
+		GenericFunc: func(event.TypedGenericEvent[*corev1.Secret]) bool { return false },
+		UpdateFunc: func(e event.TypedUpdateEvent[*corev1.Secret]) bool {
+			if !matches(e.ObjectNew) && !matches(e.ObjectOld) {
+				return false
+			}
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			return e.ObjectOld.Type != e.ObjectNew.Type ||
+				e.ObjectOld.Labels[naming.LabelShareable] != e.ObjectNew.Labels[naming.LabelShareable] ||
+				!byteMapsEqual(e.ObjectOld.Data, e.ObjectNew.Data)
+		},
+	}
+}
+
 func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.RESTMapper == nil {
 		r.RESTMapper = mgr.GetRESTMapper()
@@ -2530,8 +2557,21 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b = b.
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
 		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
-		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS))).
-		Watches(&corev1.Secret{}, allWorkspacesFull, builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
+		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS)))
+	if r.SharedSecretCache != nil {
+		allWorkspacesForSecret := handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, _ *corev1.Secret) []reconcile.Request {
+			r.markAllNeedsFull()
+			return workspaceRequests(ctx)
+		})
+		b = b.WatchesRawSource(source.Kind(
+			r.SharedSecretCache,
+			&corev1.Secret{},
+			allWorkspacesForSecret,
+			r.sharedSourceSecretTypedPredicate(platformNS),
+		))
+	} else {
+		b = b.Watches(&corev1.Secret{}, allWorkspacesFull, builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
+	}
 
 	if initCfg != nil && initCfg.Integrations.MetricsTenant && metricsTenantInstalled(r.restMapper()) {
 		byMetricsTenant := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {

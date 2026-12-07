@@ -158,6 +158,8 @@ type WorkloadMutator struct {
 	// IdentityNamespaces lists dedicated identity namespaces (e.g. workspace-accounts,
 	// workspace-managers) whose ServiceAccounts must never be treated as system controllers.
 	IdentityNamespaces []string
+	// SecretCacheEnabled indicates CatalogReader has RBAC and informer caching for managed Secrets.
+	SecretCacheEnabled bool
 }
 
 func (m *WorkloadMutator) catalogReader() client.Reader {
@@ -165,6 +167,16 @@ func (m *WorkloadMutator) catalogReader() client.Reader {
 		return m.CatalogReader
 	}
 	return m.Client
+}
+
+func (m *WorkloadMutator) secretReader() client.Reader {
+	if m.SecretCacheEnabled && m.CatalogReader != nil {
+		return m.CatalogReader
+	}
+	if m.Client == nil {
+		return m.CatalogReader
+	}
+	return nil
 }
 
 // Handle processes top-level workload CREATE and UPDATE admission requests.
@@ -1161,7 +1173,7 @@ func (m *WorkloadMutator) validateTenantTemplate(
 	if err := validateTenantPodTemplateSpec(podSpec, valOpts); err != nil {
 		return err
 	}
-	return validatePodSecretAndEnvRefs(ctx, m.catalogReader(), m.Client, namespace, podSpec)
+	return validatePodSecretAndEnvRefs(ctx, m.secretReader(), m.Client, namespace, podSpec)
 }
 
 func resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns map[string]string, defaultIT string) string {

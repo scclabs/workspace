@@ -92,7 +92,7 @@ manager:
   kubeAPIQPS: 100
   kubeAPIBurst: 200
   maxConcurrentReconciles: 8
-  ## Prometheus metrics cardinality mode ("full" or "low").
+  ## Prometheus metrics cardinality mode ("full" or "compact").
   metricsCardinality: full
   ## Enable HTTP/2 for webhook and metrics servers.
   enableHTTP2: true
