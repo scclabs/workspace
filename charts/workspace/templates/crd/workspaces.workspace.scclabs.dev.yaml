@@ -693,8 +693,8 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: spec.namespace is immutable
-              rule: '(!has(oldSelf.namespace) ? ” : oldSelf.namespace) == (!has(self.namespace)
-                ? ” : self.namespace)'
+              rule: '(!has(oldSelf.namespace) ? '''' : oldSelf.namespace) == (!has(self.namespace)
+                ? '''' : self.namespace)'
             - message: spec.registry.project is immutable
               rule: (!has(oldSelf.registry) || !has(oldSelf.registry.project)) ==
                 (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry)
