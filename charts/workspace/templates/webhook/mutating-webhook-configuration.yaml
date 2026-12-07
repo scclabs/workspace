@@ -1,8 +1,16 @@
 {{- if eq (include "workspace.webhookEnabled" .) "true" }}
-{{- if not (or .Values.certManager.enabled .Values.webhook.caBundle) }}
+{{- $cm := .Values.certManager | default dict }}
+{{- $wh := .Values.webhook | default dict }}
+{{- if not (or $cm.enabled $wh.caBundle) }}
 {{- fail "webhook.enabled requires certManager.enabled=true or webhook.caBundle; without a CA the API server cannot call the admission webhooks and workloads in Workspace namespaces would be rejected" }}
 {{- end }}
 {{- $legacy := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
+{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
+{{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
+{{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
+{{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
+{{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
+{{- $agents := eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" }}
 {{- $variants := list (dict "suffix" "" "wlPrefix" "00" "podPrefix" "01" "legacy" false) }}
 {{- if $legacy }}
 {{- $variants = append $variants (dict "suffix" "-legacy" "wlPrefix" "02" "podPrefix" "03" "legacy" true) }}
@@ -16,7 +24,7 @@ metadata:
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-  {{- if .Values.certManager.enabled }}
+  {{- if $cm.enabled }}
   annotations:
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "workspace.resourceName" (dict "suffix" "serving-cert" "context" $) }}
   {{- end }}
@@ -31,10 +39,20 @@ webhooks:
       namespace: {{ $.Release.Namespace }}
       path: /mutate-workload
       port: 443
-    {{- with $.Values.webhook.caBundle }}
+    {{- with $wh.caBundle }}
     caBundle: {{ . }}
     {{- end }}
-  failurePolicy: {{ $.Values.webhook.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $wh.failurePolicy | default "Fail" }}
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: skip-noop-update
+    expression: >-
+      request.operation != 'UPDATE' ||
+      (!has(object.spec) != !has(oldObject.spec)) ||
+      (has(object.spec) && object.spec != oldObject.spec) ||
+      object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({}) ||
+      object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({})
   matchPolicy: Equivalent
   namespaceSelector:
     matchExpressions:
@@ -43,11 +61,15 @@ webhooks:
       operator: Exists
     - key: workspace.scclabs.dev/webhook-mutate
       operator: DoesNotExist
+    - key: workspace.scclabs.dev/build-for
+      operator: DoesNotExist
     {{- else }}
     - key: workspace.scclabs.dev/webhook-mutate
       operator: In
       values:
       - "true"
+    - key: workspace.scclabs.dev/build-for
+      operator: DoesNotExist
     {{- end }}
   reinvocationPolicy: IfNeeded
   rules:
@@ -75,6 +97,7 @@ webhooks:
     - jobs
     - cronjobs
     scope: Namespaced
+  {{- if $jobset }}
   - apiGroups:
     - jobset.x-k8s.io
     apiVersions:
@@ -85,6 +108,8 @@ webhooks:
     resources:
     - jobsets
     scope: Namespaced
+  {{- end }}
+  {{- if $kubeflow }}
   - apiGroups:
     - kubeflow.org
     apiVersions:
@@ -101,27 +126,6 @@ webhooks:
     - jaxjobs
     scope: Namespaced
   - apiGroups:
-    - ray.io
-    apiVersions:
-    - "*"
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - rayjobs
-    - rayclusters
-    scope: Namespaced
-  - apiGroups:
-    - leaderworkerset.x-k8s.io
-    apiVersions:
-    - "*"
-    operations:
-    - CREATE
-    - UPDATE
-    resources:
-    - leaderworkersets
-    scope: Namespaced
-  - apiGroups:
     - trainer.kubeflow.org
     apiVersions:
     - "*"
@@ -132,7 +136,33 @@ webhooks:
     - trainjobs
     - trainingruntimes
     scope: Namespaced
-  {{- if eq (include "workspace.isBasicProfile" $) "false" }}
+  {{- end }}
+  {{- if $ray }}
+  - apiGroups:
+    - ray.io
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - rayjobs
+    - rayclusters
+    scope: Namespaced
+  {{- end }}
+  {{- if $lws }}
+  - apiGroups:
+    - leaderworkerset.x-k8s.io
+    apiVersions:
+    - "*"
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - leaderworkersets
+    scope: Namespaced
+  {{- end }}
+  {{- if $agents }}
   - apiGroups:
     - agents.x-k8s.io
     apiVersions:
@@ -153,6 +183,8 @@ webhooks:
     resources:
     - sandboxtemplates
     scope: Namespaced
+  {{- end }}
+  {{- if $devbox }}
   - apiGroups:
     - devbox.scclabs.dev
     apiVersions:
@@ -175,10 +207,20 @@ webhooks:
       namespace: {{ $.Release.Namespace }}
       path: /mutate--v1-pod
       port: 443
-    {{- with $.Values.webhook.caBundle }}
+    {{- with $wh.caBundle }}
     caBundle: {{ . }}
     {{- end }}
-  failurePolicy: {{ $.Values.webhook.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $wh.failurePolicy | default "Fail" }}
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: skip-noop-update
+    expression: >-
+      request.operation != 'UPDATE' ||
+      (!has(object.spec) != !has(oldObject.spec)) ||
+      (has(object.spec) && object.spec != oldObject.spec) ||
+      object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({}) ||
+      object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({})
   matchPolicy: Equivalent
   namespaceSelector:
     matchExpressions:
@@ -187,11 +229,15 @@ webhooks:
       operator: Exists
     - key: workspace.scclabs.dev/webhook-mutate
       operator: DoesNotExist
+    - key: workspace.scclabs.dev/build-for
+      operator: DoesNotExist
     {{- else }}
     - key: workspace.scclabs.dev/webhook-mutate
       operator: In
       values:
       - "true"
+    - key: workspace.scclabs.dev/build-for
+      operator: DoesNotExist
     {{- end }}
   reinvocationPolicy: IfNeeded
   rules:
@@ -203,6 +249,15 @@ webhooks:
     - CREATE
     resources:
     - pods
+    scope: Namespaced
+  - apiGroups:
+    - ""
+    apiVersions:
+    - v1
+    operations:
+    - UPDATE
+    resources:
+    - pods/ephemeralcontainers
     scope: Namespaced
   sideEffects: None
   timeoutSeconds: 10

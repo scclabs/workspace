@@ -1,7 +1,9 @@
+{{- $rbac := .Values.rbac | default dict }}
 # Member role bound in the project namespace. The operator binds it by name, so
 # it is not prefixed with the release name. It aggregates every ClusterRole
-# labelled workspace.scclabs.dev/aggregate-to-member=edit; a platform adds rules for
-# its own kinds with a labelled ClusterRole of its own.
+# labelled workspace.scclabs.dev/aggregate-to-edit=true (or legacy
+# workspace.scclabs.dev/aggregate-to-member=edit); external platforms and
+# integrations add rules for their own kinds with a labelled ClusterRole.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -10,6 +12,8 @@ aggregationRule:
   clusterRoleSelectors:
   - matchLabels:
       workspace.scclabs.dev/aggregate-to-member: edit
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-edit: "true"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -17,6 +21,7 @@ metadata:
   name: project-member-edit
   labels:
     workspace.scclabs.dev/aggregate-to-member: edit
+    workspace.scclabs.dev/aggregate-to-edit: "true"
 rules:
 - apiGroups:
   - ""
@@ -55,7 +60,7 @@ rules:
   - get
   - list
   - watch
-{{- if ne .Values.rbac.allowMemberPodExec false }}
+{{- if ne $rbac.allowMemberPodExec false }}
 - apiGroups:
   - ""
   resources:
@@ -89,41 +94,6 @@ rules:
   - get
   - list
   - watch
-{{- if eq (include "workspace.isBasicProfile" .) "false" }}
-- apiGroups:
-  - devbox.scclabs.dev
-  resources:
-  - devboxes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-{{- end }}
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainjobs
-  - trainingruntimes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - jobset.x-k8s.io
-  resources:
-  - jobsets
-  verbs:
-  - get
-  - list
-  - watch
 - apiGroups:
   - workspace.scclabs.dev
   resources:
@@ -145,49 +115,4 @@ rules:
   - get
   - list
   - watch
-{{- end }}
-{{- if eq (include "workspace.isBasicProfile" .) "false" }}
-- apiGroups:
-  - agents.x-k8s.io
-  resources:
-  - sandboxes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - agents.x-k8s.io
-  resources:
-  - sandboxes/status
-  verbs:
-  - get
-- apiGroups:
-  - extensions.agents.x-k8s.io
-  resources:
-  - sandboxtemplates
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - extensions.agents.x-k8s.io
-  resources:
-  - sandboxclaims
-  - sandboxwarmpools
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
 {{- end }}

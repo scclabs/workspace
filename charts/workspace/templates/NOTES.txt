@@ -14,7 +14,11 @@ To learn more about the release, try:
   $ helm status {{ .Release.Name }} -n {{ .Release.Namespace }}
   $ helm get all {{ .Release.Name }} -n {{ .Release.Namespace }}
 
-{{- if and .Values.identity.createNamespaces (or .Values.identity.enabled .Values.rbac.externalAccessRoles.enabled .Values.rbac.platformClient.enabled) }}
+{{- $id := .Values.identity | default dict }}
+{{- $rbac := .Values.rbac | default dict }}
+{{- $ext := $rbac.externalAccessRoles | default dict }}
+{{- $pc := $rbac.platformClient | default dict }}
+{{- if and $id.createNamespaces (or $id.enabled $ext.enabled $pc.enabled) }}
 
 Identity namespaces managed by this release:
   - Tenant accounts: {{ include "workspace.accountsNamespace" . }}

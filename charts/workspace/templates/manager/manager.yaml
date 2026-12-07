@@ -1,9 +1,54 @@
-{{- if or (not (hasKey .Values.manager "enabled")) (.Values.manager.enabled) }}
+{{- $mgr := .Values.manager | default dict }}
+{{- if or (not (hasKey $mgr "enabled")) $mgr.enabled }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $wsEnabled := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
 {{- $rpEnabled := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
 {{- $regEnabled := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
-{{- $harborActive := and .Values.harbor .Values.harbor.url (or $wsEnabled $regEnabled) }}
+{{- $harbor := .Values.harbor | default dict }}
+{{- $harborActive := and $harbor.url (or $wsEnabled $regEnabled) }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $metricsEnabled := true }}
+{{- if and (hasKey $metrics "enabled") (not (kindIs "invalid" $metrics.enabled)) }}
+{{-   $metricsEnabled = $metrics.enabled }}
+{{- end }}
+{{- $metricsSecure := true }}
+{{- if and (hasKey $metrics "secure") (not (kindIs "invalid" $metrics.secure)) }}
+{{-   $metricsSecure = $metrics.secure }}
+{{- end }}
+{{- $healthProbe := $mgr.healthProbe | default dict }}
+{{- $healthPort := $healthProbe.port | default 8081 }}
+{{- $wh := .Values.webhook | default dict }}
+{{- $rbac := .Values.rbac | default dict }}
+{{- $pc := $rbac.platformClient | default dict }}
+{{- $img := $mgr.image | default dict }}
+{{- $kubeAPIQPS := 100 }}
+{{- if and (hasKey $mgr "kubeAPIQPS") (not (kindIs "invalid" $mgr.kubeAPIQPS)) }}
+{{-   $kubeAPIQPS = $mgr.kubeAPIQPS }}
+{{- end }}
+{{- $kubeAPIBurst := 200 }}
+{{- if and (hasKey $mgr "kubeAPIBurst") (not (kindIs "invalid" $mgr.kubeAPIBurst)) }}
+{{-   $kubeAPIBurst = $mgr.kubeAPIBurst }}
+{{- end }}
+{{- $maxConcurrentReconciles := 8 }}
+{{- if and (hasKey $mgr "maxConcurrentReconciles") (not (kindIs "invalid" $mgr.maxConcurrentReconciles)) }}
+{{-   $maxConcurrentReconciles = $mgr.maxConcurrentReconciles }}
+{{- end }}
+{{- $metricsCardinality := "full" }}
+{{- if and (hasKey $mgr "metricsCardinality") (not (kindIs "invalid" $mgr.metricsCardinality)) (ne (toString $mgr.metricsCardinality) "") }}
+{{-   $metricsCardinality = $mgr.metricsCardinality }}
+{{- end }}
+{{- $enableHTTP2 := true }}
+{{- if and (hasKey $mgr "enableHTTP2") (not (kindIs "invalid" $mgr.enableHTTP2)) }}
+{{-   $enableHTTP2 = $mgr.enableHTTP2 }}
+{{- end }}
+{{- $zapDevelopment := false }}
+{{- if and (hasKey $mgr "zapDevelopment") (not (kindIs "invalid" $mgr.zapDevelopment)) }}
+{{-   $zapDevelopment = $mgr.zapDevelopment }}
+{{- end }}
+{{- $gomemlimit := "440MiB" }}
+{{- if and (hasKey $mgr "gomemlimit") (not (kindIs "invalid" $mgr.gomemlimit)) }}
+{{-   $gomemlimit = toString $mgr.gomemlimit }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,22 +61,22 @@ metadata:
     # Dependency labels let a platform find this install and the version it runs.
     workspace.scclabs.dev/dependency: workspace
     workspace.scclabs.dev/dependency-version: {{ .Chart.AppVersion | quote }}
-    {{- with .Values.manager.labels }}
+    {{- with $mgr.labels }}
     {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "control-plane" }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
     {{- end }}
   name: {{ include "workspace.resourceName" (dict "suffix" "controller-manager" "context" $) }}
   namespace: {{ .Release.Namespace }}
-  {{- if .Values.manager.annotations }}
+  {{- if $mgr.annotations }}
   annotations:
-    {{- toYaml .Values.manager.annotations | nindent 4 }}
+    {{- toYaml $mgr.annotations | nindent 4 }}
   {{- end }}
 spec:
-  {{- with .Values.manager.strategy }}
+  {{- with $mgr.strategy }}
   strategy: {{ toYaml . | nindent 6 }}
   {{- end }}
-  replicas: {{ .Values.manager.replicas }}
+  replicas: {{ $mgr.replicas | default 1 }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -40,7 +85,7 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
-        {{- with .Values.manager.pod }}
+        {{- with $mgr.pod }}
         {{- with .annotations }}
         {{- with omit . "kubectl.kubernetes.io/default-container" }}
         {{- toYaml . | nindent 8 }}
@@ -53,7 +98,7 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/managed-by: {{ .Release.Service }}
         control-plane: controller-manager
-        {{- with .Values.manager.pod }}
+        {{- with $mgr.pod }}
         {{- with .labels }}
         {{- with omit . "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "app.kubernetes.io/managed-by" "control-plane" }}
         {{- toYaml . | nindent 8 }}
@@ -61,80 +106,90 @@ spec:
         {{- end }}
         {{- end }}
     spec:
-      {{- with .Values.manager.topologySpreadConstraints }}
+      {{- with $mgr.topologySpreadConstraints }}
       topologySpreadConstraints: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.priorityClassName }}
+      {{- with $mgr.priorityClassName }}
       priorityClassName: {{ . | quote }}
       {{- end }}
-      {{- with .Values.manager.tolerations }}
+      {{- with $mgr.tolerations }}
       tolerations: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.affinity }}
+      {{- with $mgr.affinity }}
       affinity: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.nodeSelector }}
+      {{- with $mgr.nodeSelector }}
       nodeSelector: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.imagePullSecrets }}
+      {{- with $mgr.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
       - args:
-        {{- if .Values.metrics.enabled }}
-        - --metrics-bind-address=:{{ .Values.metrics.port }}
-        {{- if not .Values.metrics.secure }}
+        {{- if $metricsEnabled }}
+        - --metrics-bind-address=:{{ $metrics.port | default 8443 }}
+        {{- if not $metricsSecure }}
         - --metrics-secure=false
         {{- end }}
         {{- else }}
         # Bind to :0 to disable the controller-runtime managed metrics server
         - --metrics-bind-address=0
         {{- end }}
-        - --health-probe-bind-address=:{{ .Values.manager.healthProbe.port }}
+        - --health-probe-bind-address=:{{ $healthPort }}
         - --accounts-namespace={{ include "workspace.accountsNamespace" . }}
         - --managers-namespace={{ include "workspace.managersNamespace" . }}
         - --controllers={{ include "workspace.controllersCSV" . }}
+        - --kube-api-qps={{ $kubeAPIQPS }}
+        - --kube-api-burst={{ $kubeAPIBurst }}
+        - --max-concurrent-reconciles={{ $maxConcurrentReconciles }}
+        - --metrics-cardinality={{ $metricsCardinality }}
+        - --enable-http2={{ $enableHTTP2 }}
+        - --zap-devel={{ $zapDevelopment }}
         {{- if eq (include "workspace.kueueEnabled" .) "false" }}
         - --enable-kueue=false
         {{- end }}
         {{- if not $rpEnabled }}
         - --enable-resourcepool-controller=false
         {{- end }}
-        {{- if and $wsEnabled .Values.rbac.platformClient.enabled }}
-        - --platform-client-sa={{ .Values.rbac.platformClient.name | default "workspace-platform-client" }}
+        {{- if and $wsEnabled $pc.enabled }}
+        - --platform-client-sa={{ $pc.name | default "workspace-platform-client" }}
         {{- end }}
         {{- if $webhookEnabled }}
         - --enable-webhook
-        - --webhook-port={{ .Values.webhook.port | default 9443 }}
+        - --webhook-port={{ $wh.port | default 9443 }}
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
         {{- end }}
         {{- if $harborActive }}
-        - --harbor-url={{ .Values.harbor.url }}
-        {{- if .Values.harbor.insecure }}
-        - --harbor-insecure=true
+        - --harbor-url={{ $harbor.url }}
+        {{- if or $harbor.allowInsecureHTTP $harbor.insecure }}
+        - --harbor-insecure
         {{- end }}
-        {{- with .Values.harbor.clusterName }}
+        {{- with $harbor.clusterName }}
         - --harbor-cluster-name={{ . }}
         {{- end }}
-        {{- with .Values.harbor.projectPrefix }}
+        {{- with $harbor.projectPrefix }}
         - --harbor-project-prefix={{ . }}
         {{- end }}
-        {{- with .Values.harbor.publicProject }}
+        {{- with $harbor.publicProject }}
         - --harbor-public-project={{ . }}
         {{- end }}
-        {{- if ne (.Values.harbor.storageQuotaBytes | int64) -1 }}
-        - --harbor-storage-quota-bytes={{ .Values.harbor.storageQuotaBytes }}
+        {{- $quotaBytes := -1 }}
+        {{- if and (hasKey $harbor "storageQuotaBytes") (not (kindIs "invalid" $harbor.storageQuotaBytes)) }}
+        {{-   $quotaBytes = $harbor.storageQuotaBytes | int64 }}
         {{- end }}
-        {{- with .Values.harbor.robotTTL }}
+        {{- if ne $quotaBytes -1 }}
+        - --harbor-storage-quota-bytes={{ $quotaBytes }}
+        {{- end }}
+        {{- with $harbor.robotTTL }}
         - --harbor-robot-ttl={{ . }}
         {{- end }}
-        {{- with .Values.harbor.rotationGracePeriod }}
+        {{- with $harbor.rotationGracePeriod }}
         - --harbor-rotation-grace-period={{ . }}
         {{- end }}
         {{- end }}
-        {{- range .Values.manager.args }}
+        {{- range ($mgr.args | default list) }}
         - {{ tpl . $ }}
         {{- end }}
         # No command: the image's ENTRYPOINT runs the operator. Release images are
@@ -143,53 +198,57 @@ spec:
         # The namespace the operator and its platform ConfigMap live in.
         - name: WORKSPACE_NAMESPACE
           value: {{ .Release.Namespace }}
-        {{- if and $harborActive .Values.harbor.existingSecret }}
+        {{- if ne $gomemlimit "" }}
+        - name: GOMEMLIMIT
+          value: {{ $gomemlimit | quote }}
+        {{- end }}
+        {{- if and $harborActive $harbor.existingSecret }}
         - name: HARBOR_USERNAME
           valueFrom:
             secretKeyRef:
-              name: {{ .Values.harbor.existingSecret }}
-              key: {{ .Values.harbor.usernameKey | default "username" }}
+              name: {{ $harbor.existingSecret }}
+              key: {{ $harbor.usernameKey | default "username" }}
         - name: HARBOR_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: {{ .Values.harbor.existingSecret }}
-              key: {{ .Values.harbor.passwordKey | default "password" }}
+              name: {{ $harbor.existingSecret }}
+              key: {{ $harbor.passwordKey | default "password" }}
         {{- end }}
-        image: "{{ .Values.manager.image.repository | default "controller" }}{{- if not (contains "@" (.Values.manager.image.repository | default "controller")) }}:{{ .Values.manager.image.tag | default .Chart.AppVersion }}{{- end }}"
-        {{- with .Values.manager.image.pullPolicy }}
+        image: "{{ $img.repository | default "controller" }}{{- if not (contains "@" ($img.repository | default "controller")) }}:{{ $img.tag | default .Chart.AppVersion }}{{- end }}"
+        {{- with $img.pullPolicy }}
         imagePullPolicy: {{ . }}
         {{- end }}
         livenessProbe:
           httpGet:
             path: /healthz
-            port: {{ .Values.manager.healthProbe.port }}
+            port: {{ $healthPort }}
           initialDelaySeconds: 15
           periodSeconds: 20
         name: manager
         ports:
-        - containerPort: {{ .Values.manager.healthProbe.port }}
+        - containerPort: {{ $healthPort }}
           name: health
           protocol: TCP
         {{- if $webhookEnabled }}
-        - containerPort: {{ .Values.webhook.port | default 9443 }}
+        - containerPort: {{ $wh.port | default 9443 }}
           name: webhook-server
           protocol: TCP
         {{- end }}
         readinessProbe:
           httpGet:
             path: /readyz
-            port: {{ .Values.manager.healthProbe.port }}
+            port: {{ $healthPort }}
           initialDelaySeconds: 5
           periodSeconds: 10
         resources:
-          {{- if .Values.manager.resources }}
-          {{- toYaml .Values.manager.resources | nindent 10 }}
+          {{- if $mgr.resources }}
+          {{- toYaml $mgr.resources | nindent 10 }}
           {{- else }}
           {}
           {{- end }}
         securityContext:
-          {{- if .Values.manager.securityContext }}
-          {{- toYaml .Values.manager.securityContext | nindent 10 }}
+          {{- if $mgr.securityContext }}
+          {{- toYaml $mgr.securityContext | nindent 10 }}
           {{- else }}
           {}
           {{- end }}
@@ -199,30 +258,30 @@ spec:
             name: cert
             readOnly: true
           {{- end }}
-          {{- if .Values.manager.extraVolumeMounts }}
-          {{- toYaml .Values.manager.extraVolumeMounts | nindent 10 }}
+          {{- if $mgr.extraVolumeMounts }}
+          {{- toYaml $mgr.extraVolumeMounts | nindent 10 }}
           {{- else if not $webhookEnabled }}
           []
           {{- end }}
       securityContext:
-        {{- if .Values.manager.podSecurityContext }}
-        {{- toYaml .Values.manager.podSecurityContext | nindent 8 }}
+        {{- if $mgr.podSecurityContext }}
+        {{- toYaml $mgr.podSecurityContext | nindent 8 }}
         {{- else }}
         {}
         {{- end }}
       serviceAccountName: {{ include "workspace.serviceAccountName" . }}
-      {{- if and (hasKey .Values.manager "terminationGracePeriodSeconds") (ne .Values.manager.terminationGracePeriodSeconds nil) }}
-      terminationGracePeriodSeconds: {{ .Values.manager.terminationGracePeriodSeconds }}
+      {{- if and (hasKey $mgr "terminationGracePeriodSeconds") (not (kindIs "invalid" $mgr.terminationGracePeriodSeconds)) }}
+      terminationGracePeriodSeconds: {{ $mgr.terminationGracePeriodSeconds }}
       {{- end }}
       volumes:
         {{- if $webhookEnabled }}
         - name: cert
           secret:
             defaultMode: 420
-            secretName: {{ .Values.webhook.secretName | default (include "workspace.resourceName" (dict "suffix" "webhook-server-cert" "context" $)) }}
+            secretName: {{ include "workspace.webhookCertSecretName" . }}
         {{- end }}
-        {{- if .Values.manager.extraVolumes }}
-        {{- toYaml .Values.manager.extraVolumes | nindent 8 }}
+        {{- if $mgr.extraVolumes }}
+        {{- toYaml $mgr.extraVolumes | nindent 8 }}
         {{- else if not $webhookEnabled }}
         []
         {{- end }}

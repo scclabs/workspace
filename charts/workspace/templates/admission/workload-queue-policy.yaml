@@ -1,12 +1,28 @@
-{{- if and .Values.admissionPolicy.enforceTenantSecurityPolicy (eq (include "workspace.kueueEnabled" .) "true") }}
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- if and $adm.enforceTenantSecurityPolicy (eq (include "workspace.kueueEnabled" .) "true") }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "workload-queue-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
-{{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
+{{- $trustedCtrlNSCEL := include "workspace.trustedControllerNamespacesCEL" . }}
+{{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
+{{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
+{{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
+{{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
+{{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
+{{- $childOwnerKinds := list }}
+{{- if $jobset }}
+{{-   $childOwnerKinds = append $childOwnerKinds "'JobSet'" }}
+{{- end }}
+{{- if $kubeflow }}
+{{-   $childOwnerKinds = concat $childOwnerKinds (list "'TrainJob'" "'MPIJob'" "'PyTorchJob'" "'TFJob'" "'PaddleJob'" "'XGBoostJob'" "'JAXJob'") }}
+{{- end }}
+{{- if $ray }}
+{{-   $childOwnerKinds = concat $childOwnerKinds (list "'RayJob'" "'RayCluster'") }}
+{{- end }}
 {{- /*
-Enforces kueue.x-k8s.io/queue-name on root batch and open-source AI training/inference
+Enforces kueue.x-k8s.io/queue-name on root batch (and enabled third-party AI)
 workloads in Workspace namespaces when Kueue is enabled, preventing tenants from
 bypassing Kueue quotas via operator-owned child Pods even when webhooks are disabled.
-Note: validates the root workload object only; sub-templates inside JobSet/LeaderWorkerSet
+Note: validates the root workload object only; sub-templates inside enabled CRDs
 are governed by the root workload's Kueue admission.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
@@ -19,17 +35,20 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  failurePolicy: {{ .Values.admissionPolicy.failurePolicy | default "Fail" }}
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
   matchConstraints:
     resourceRules:
     - apiGroups: ["batch"]
       apiVersions: ["v1"]
       operations: ["CREATE", "UPDATE"]
       resources: ["jobs", "cronjobs"]
+    {{- if $jobset }}
     - apiGroups: ["jobset.x-k8s.io"]
       apiVersions: ["*"]
       operations: ["CREATE", "UPDATE"]
       resources: ["jobsets"]
+    {{- end }}
+    {{- if $kubeflow }}
     - apiGroups: ["kubeflow.org"]
       apiVersions: ["*"]
       operations: ["CREATE", "UPDATE"]
@@ -38,36 +57,41 @@ spec:
       apiVersions: ["*"]
       operations: ["CREATE", "UPDATE"]
       resources: ["trainjobs"]
+    {{- end }}
+    {{- if $ray }}
     - apiGroups: ["ray.io"]
       apiVersions: ["*"]
       operations: ["CREATE", "UPDATE"]
       resources: ["rayjobs", "rayclusters"]
+    {{- end }}
+    {{- if $lws }}
     - apiGroups: ["leaderworkerset.x-k8s.io"]
       apiVersions: ["*"]
       operations: ["CREATE", "UPDATE"]
       resources: ["leaderworkersets"]
+    {{- end }}
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
   - name: not-build-namespace
-    expression: >-
-      !object.metadata.namespace.endsWith('-build') ||
-      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
   - name: not-kueue-controller
     expression: "!request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
+  {{- if gt (len $childOwnerKinds) 0 }}
   - name: not-system-owned-child
     expression: >-
-      !(request.userInfo.username.startsWith('system:serviceaccount:') &&
+      !([{{ $trustedCtrlNSCEL }}].exists(ns, request.userInfo.username.startsWith('system:serviceaccount:' + ns + ':')) &&
         !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
         !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.accountsNamespace" . }}:') &&
         !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.managersNamespace" . }}:') &&
         has(object.metadata.ownerReferences) &&
         object.metadata.ownerReferences.exists(o,
           has(o.controller) && o.controller &&
-          o.kind in ['JobSet', 'TrainJob', 'MPIJob', 'PyTorchJob', 'TFJob', 'PaddleJob', 'XGBoostJob', 'JAXJob', 'RayJob', 'RayCluster']))
+          o.kind in [{{ join ", " $childOwnerKinds }}]))
+  {{- end }}
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
@@ -105,50 +129,5 @@ spec:
     message: "Workloads in the spot queue must use kp-spot-opportunistic priorityClassName"
     reason: Invalid
 ---
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "workload-queue-policy-binding" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-spec:
-  policyName: {{ $policyName }}
-  validationActions:
-  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
-  - {{ . }}
-  {{- end }}
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - key: workspace.scclabs.dev/kueue-managed
-        operator: In
-        values: ["true"]
-{{- if $legacyBinding }}
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "workload-queue-legacy-binding" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-spec:
-  policyName: {{ $policyName }}
-  validationActions:
-  {{- range (.Values.admissionPolicy.tenantPolicyActions | default (list "Deny")) }}
-  - {{ . }}
-  {{- end }}
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - key: workspace.scclabs.dev/name
-        operator: Exists
-      - key: workspace.scclabs.dev/kueue-managed
-        operator: DoesNotExist
-{{- end }}
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "workload-queue-policy-binding" "legacySuffix" "workload-queue-legacy-binding" "actions" $tenantActions "labelKey" "workspace.scclabs.dev/kueue-managed" "labelValue" "true") }}
 {{- end }}

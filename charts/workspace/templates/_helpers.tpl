@@ -55,11 +55,20 @@ When enabled, use the chart's ServiceAccount name.
 When disabled, serviceAccount.name must be set; use "default" to pick the namespace default ServiceAccount.
 */}}
 {{- define "workspace.serviceAccountName" -}}
-{{- if .Values.serviceAccount.enabled }}
+{{- $sa := .Values.serviceAccount | default dict -}}
+{{- if or (not (hasKey $sa "enabled")) $sa.enabled }}
 {{- include "workspace.resourceName" (dict "suffix" "controller-manager" "context" .) }}
 {{- else }}
-{{- required "serviceAccount.name is required when serviceAccount.enabled=false (set name: default explicitly to use the namespace default ServiceAccount)" .Values.serviceAccount.name }}
+{{- required "serviceAccount.name is required when serviceAccount.enabled=false (set name: default explicitly to use the namespace default ServiceAccount)" $sa.name }}
 {{- end }}
+{{- end }}
+
+{{/*
+Effective webhook TLS certificate Secret name.
+*/}}
+{{- define "workspace.webhookCertSecretName" -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $wh.secretName | default (include "workspace.resourceName" (dict "suffix" "webhook-server-cert" "context" .)) -}}
 {{- end }}
 
 {{/*
@@ -124,9 +133,38 @@ Validated deployment profile: "ai" (default) or "basic".
 {{- if eq (include "workspace.profile" .) "basic" }}true{{ else }}false{{ end -}}
 {{- end }}
 
+{{/*
+Opt-in integration toggle helper (null-safe under --reuse-values).
+profile=basic forces all optional/AI integrations off cleanly.
+Input dict:
+  - name: integration key under .Values.integrations (e.g. "devbox", "overlayNRI", "juicefsMask",
+          "metricsTenant", "kubeflow", "ray", "jobset", "lws", "agents")
+  - context: root template context
+*/}}
+{{- define "workspace.integrationEnabled" -}}
+{{- $ctx := .context -}}
+{{- $name := .name -}}
+{{- if eq (include "workspace.isBasicProfile" $ctx) "true" -}}
+false
+{{- else -}}
+{{-   $integrations := $ctx.Values.integrations | default dict -}}
+{{-   if and (kindIs "map" $integrations) (hasKey $integrations $name) -}}
+{{-     $entry := index $integrations $name -}}
+{{-     if and (kindIs "map" $entry) (hasKey $entry "enabled") (not (kindIs "invalid" $entry.enabled)) $entry.enabled -}}
+true
+{{-     else -}}
+false
+{{-     end -}}
+{{-   else -}}
+false
+{{-   end -}}
+{{- end -}}
+{{- end }}
+
 {{- define "workspace.kueueEnabled" -}}
-{{- if and .Values.kueue (not (kindIs "invalid" .Values.kueue.enabled)) -}}
-{{- printf "%t" .Values.kueue.enabled -}}
+{{- $kueue := .Values.kueue | default dict -}}
+{{- if and (hasKey $kueue "enabled") (not (kindIs "invalid" $kueue.enabled)) -}}
+{{- printf "%t" $kueue.enabled -}}
 {{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
 false
 {{- else -}}
@@ -135,8 +173,9 @@ true
 {{- end }}
 
 {{- define "workspace.resourcePoolEnabled" -}}
-{{- if and .Values.resourcePool (not (kindIs "invalid" .Values.resourcePool.enabled)) -}}
-{{- printf "%t" .Values.resourcePool.enabled -}}
+{{- $rp := .Values.resourcePool | default dict -}}
+{{- if and (hasKey $rp "enabled") (not (kindIs "invalid" $rp.enabled)) -}}
+{{- printf "%t" $rp.enabled -}}
 {{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
 false
 {{- else -}}
@@ -145,42 +184,177 @@ true
 {{- end }}
 
 {{- define "workspace.requireDevBoxPolicy" -}}
-{{- if and .Values.admissionPolicy (not (kindIs "invalid" .Values.admissionPolicy.requireDevBoxInstanceTypeAndQueue)) -}}
-{{- printf "%t" .Values.admissionPolicy.requireDevBoxInstanceTypeAndQueue -}}
-{{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
+{{- if ne (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
 false
 {{- else -}}
+{{-   $adm := .Values.admissionPolicy | default dict -}}
+{{-   if and (hasKey $adm "requireDevBoxInstanceTypeAndQueue") (not (kindIs "invalid" $adm.requireDevBoxInstanceTypeAndQueue)) -}}
+{{-     printf "%t" $adm.requireDevBoxInstanceTypeAndQueue -}}
+{{-   else -}}
 true
+{{-   end -}}
 {{- end -}}
 {{- end }}
 
 {{- define "workspace.requireKueueOnStandalonePods" -}}
-{{- if and .Values.admissionPolicy (not (kindIs "invalid" .Values.admissionPolicy.requireKueueOnStandalonePods)) -}}
-{{- printf "%t" .Values.admissionPolicy.requireKueueOnStandalonePods -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- if and (hasKey $adm "requireKueueOnStandalonePods") (not (kindIs "invalid" $adm.requireKueueOnStandalonePods)) -}}
+{{- printf "%t" $adm.requireKueueOnStandalonePods -}}
 {{- else -}}
 {{- include "workspace.kueueEnabled" . -}}
 {{- end -}}
 {{- end }}
 
-{{- define "workspace.trustedSAPrefixesCSV" -}}
-{{- if and .Values.admissionPolicy (not (kindIs "invalid" .Values.admissionPolicy.trustedServiceAccountPrefixes)) -}}
-{{- join "," .Values.admissionPolicy.trustedServiceAccountPrefixes -}}
-{{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
-{{- "" -}}
-{{- else -}}
-system:serviceaccount:workspace-system:,system:serviceaccount:devbox-system:,system:serviceaccount:kubeport-system:
+{{/*
+Hardening policy actions with backward-compatible fallback from deprecated
+admissionPolicy.devboxHardeningActions to admissionPolicy.hardeningPolicyActions.
+Returns JSON {"items": [...]}.
+*/}}
+{{- define "workspace.hardeningPolicyActionsData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $actions := coalesce $adm.hardeningPolicyActions $adm.devboxHardeningActions (list "Deny") -}}
+{{- dict "items" $actions | toJson -}}
+{{- end }}
+
+{{/*
+Strict shared CEL string-list sanitizer.
+Fails rendering on non-string, empty string "", single quote ', backslash \, or whitespace entries.
+When requireSAPrefix=true, also validates every entry uses "system:serviceaccount:<namespace>:" format.
+Input dict:
+  - items: list of strings
+  - field: values path for error messages
+  - requireSAPrefix: optional bool
+*/}}
+{{- define "workspace.celStringList" -}}
+{{- $items := .items | default list -}}
+{{- $field := .field -}}
+{{- $requireSAPrefix := .requireSAPrefix | default false -}}
+{{- if not (kindIs "slice" $items) -}}
+{{-   fail (printf "%s must be a list of strings" $field) -}}
 {{- end -}}
+{{- range $i, $v := $items -}}
+{{-   if or (not (kindIs "string" $v)) (eq $v "") (contains "'" $v) (contains "\\" $v) (regexMatch "[[:space:]]" $v) -}}
+{{-     fail (printf "%s[%d] (%v) must be a non-empty string without single quotes, backslashes, or whitespace" $field $i $v) -}}
+{{-   end -}}
+{{-   if $requireSAPrefix -}}
+{{-     if not (and (hasPrefix "system:serviceaccount:" $v) (hasSuffix ":" $v)) -}}
+{{-       fail (printf "%s[%d] (%q) must start with \"system:serviceaccount:\" and end with \":\" (e.g. \"system:serviceaccount:my-ns:\")" $field $i $v) -}}
+{{-     end -}}
+{{-     $nsPart := trimPrefix "system:serviceaccount:" $v | trimSuffix ":" -}}
+{{-     if or (eq $nsPart "") (contains ":" $nsPart) -}}
+{{-       fail (printf "%s[%d] (%q) must specify a single namespace in \"system:serviceaccount:<namespace>:\" format" $field $i $v) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if $i }}, {{ end }}'{{ $v }}'
+{{- end -}}
+{{- end }}
+
+{{/*
+Extra trusted ServiceAccount prefixes beyond the release namespace.
+Defaults to empty (release namespace only), adding devbox-system only when
+integrations.devbox.enabled=true. Returns JSON {"items": [...]}.
+*/}}
+{{- define "workspace.trustedSAPrefixesExtraData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $extra := list -}}
+{{- if and (hasKey $adm "trustedServiceAccountPrefixes") (not (kindIs "invalid" $adm.trustedServiceAccountPrefixes)) -}}
+{{-   $extra = $adm.trustedServiceAccountPrefixes -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $extra "field" "admissionPolicy.trustedServiceAccountPrefixes" "requireSAPrefix" true) -}}
+{{- else if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
+{{-   $extra = list "system:serviceaccount:devbox-system:" -}}
+{{- end -}}
+{{- dict "items" ($extra | uniq) | toJson -}}
+{{- end }}
+
+{{- define "workspace.trustedSAPrefixesCSV" -}}
+{{- $extra := (include "workspace.trustedSAPrefixesExtraData" . | fromJson).items -}}
+{{- join "," $extra -}}
 {{- end }}
 
 {{- define "workspace.trustedSAPrefixesCEL" -}}
 {{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace -}}
-{{- $csv := include "workspace.trustedSAPrefixesCSV" . -}}
-{{- $extra := list -}}
-{{- if ne $csv "" -}}
-{{-   $extra = splitList "," $csv -}}
-{{- end -}}
+{{- $extra := (include "workspace.trustedSAPrefixesExtraData" . | fromJson).items -}}
 {{- $all := concat (list $releasePrefix) $extra | uniq -}}
-{{- range $i, $p := $all }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end -}}
+{{- include "workspace.celStringList" (dict "items" $all "field" "admissionPolicy.trustedServiceAccountPrefixes" "requireSAPrefix" true) -}}
+{{- end }}
+
+{{/*
+Explicit allowlist of trusted system controller namespaces for VAPs and
+platform.config.security.trustedControllerNamespaces.
+Defaults to ["kube-system", "kueue-system"] plus enabled integration controller namespaces.
+Returns JSON {"items": [...]}.
+*/}}
+{{- define "workspace.trustedControllerNamespacesData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $list := list -}}
+{{- if and (hasKey $adm "trustedControllerNamespaces") (not (kindIs "invalid" $adm.trustedControllerNamespaces)) -}}
+{{-   $list = $adm.trustedControllerNamespaces -}}
+{{- else -}}
+{{-   $list = list "kube-system" "kueue-system" -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
+{{-     $list = append $list "devbox-system" -}}
+{{-   end -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" -}}
+{{-     $list = concat $list (list "kubeflow" "kubeflow-system") -}}
+{{-   end -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" -}}
+{{-     $list = concat $list (list "ray-system" "kuberay-system") -}}
+{{-   end -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" -}}
+{{-     $list = append $list "jobset-system" -}}
+{{-   end -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" -}}
+{{-     $list = append $list "lws-system" -}}
+{{-   end -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" -}}
+{{-     $list = append $list "agent-sandbox-system" -}}
+{{-   end -}}
+{{- end -}}
+{{- $_ := include "workspace.celStringList" (dict "items" $list "field" "admissionPolicy.trustedControllerNamespaces") -}}
+{{- dict "items" ($list | uniq) | toJson -}}
+{{- end }}
+
+{{- define "workspace.trustedControllerNamespacesCEL" -}}
+{{- $items := (include "workspace.trustedControllerNamespacesData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.trustedControllerNamespaces") -}}
+{{- end }}
+
+{{/*
+CSI mask ConfigMap names protected by secret-policy and driving PVC/StorageClass
+webhook RBAC in manager-role. Returns JSON {"items": [...]}.
+*/}}
+{{- define "workspace.csiMaskConfigMapsData" -}}
+{{- $names := list -}}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "juicefsMask" "context" .)) "true" -}}
+{{-   $names = append $names "workspace-jfs-mask" -}}
+{{- end -}}
+{{- $platform := .Values.platform | default dict -}}
+{{- $cfg := $platform.config | default dict -}}
+{{- $storage := $cfg.storage | default dict -}}
+{{- $masks := $storage.csiConfigMasks | default list -}}
+{{- if kindIs "slice" $masks -}}
+{{-   range $m := $masks -}}
+{{-     if kindIs "map" $m -}}
+{{-       $cmName := default "workspace-jfs-mask" $m.configMapName -}}
+{{-       $names = append $names $cmName -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- $names = $names | uniq -}}
+{{- if gt (len $names) 0 -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $names "field" "platform.config.storage.csiConfigMasks[].configMapName") -}}
+{{- end -}}
+{{- dict "items" $names | toJson -}}
+{{- end }}
+
+{{- define "workspace.hasCSIConfigMasks" -}}
+{{- $items := (include "workspace.csiMaskConfigMapsData" . | fromJson).items -}}
+{{- if gt (len $items) 0 }}true{{ else }}false{{ end -}}
+{{- end }}
+
+{{- define "workspace.csiMaskConfigMapsCEL" -}}
+{{- $items := (include "workspace.csiMaskConfigMapsData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "platform.config.storage.csiConfigMasks[].configMapName") -}}
 {{- end }}
 
 {{- define "workspace.controllerEnabled" -}}
@@ -232,36 +406,127 @@ false
 {{- end }}
 
 {{- define "workspace.legacyWorkspaceLabelBinding" -}}
-{{- if and .Values.admissionPolicy (hasKey .Values.admissionPolicy "legacyWorkspaceLabelBinding") (not (kindIs "invalid" .Values.admissionPolicy.legacyWorkspaceLabelBinding)) -}}
-{{-   printf "%t" .Values.admissionPolicy.legacyWorkspaceLabelBinding -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- if and (hasKey $adm "legacyWorkspaceLabelBinding") (not (kindIs "invalid" $adm.legacyWorkspaceLabelBinding)) -}}
+{{-   printf "%t" $adm.legacyWorkspaceLabelBinding -}}
 {{- else -}}
 true
 {{- end -}}
 {{- end }}
 
 {{- define "workspace.clusterAdminGroupsCEL" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
 {{- $groups := list "system:masters" "kubeadm:cluster-admins" -}}
-{{- if and .Values.admissionPolicy (hasKey .Values.admissionPolicy "clusterAdminGroups") (not (kindIs "invalid" .Values.admissionPolicy.clusterAdminGroups)) -}}
-{{-   $groups = .Values.admissionPolicy.clusterAdminGroups -}}
+{{- if and (hasKey $adm "clusterAdminGroups") (not (kindIs "invalid" $adm.clusterAdminGroups)) -}}
+{{-   $groups = $adm.clusterAdminGroups -}}
 {{- end -}}
-{{- range $i, $g := $groups }}{{ if $i }}, {{ end }}'{{ $g }}'{{- end -}}
+{{- include "workspace.celStringList" (dict "items" $groups "field" "admissionPolicy.clusterAdminGroups") -}}
+{{- end }}
+
+{{- define "workspace.clusterAdminUsersCEL" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $users := list -}}
+{{- if and (hasKey $adm "clusterAdminUsers") (not (kindIs "invalid" $adm.clusterAdminUsers)) -}}
+{{-   $users = $adm.clusterAdminUsers -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" $users "field" "admissionPolicy.clusterAdminUsers") -}}
 {{- end }}
 
 {{- define "workspace.cniStatusSAsCEL" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
 {{- $sas := list "system:serviceaccount:spiderpool:spiderpool-agent" "system:serviceaccount:kube-system:spiderpool-agent" "system:serviceaccount:kube-system:multus" "system:serviceaccount:kube-system:kube-multus-ds" "system:serviceaccount:spiderpool:multus" -}}
-{{- if and .Values.admissionPolicy (hasKey .Values.admissionPolicy "cniStatusServiceAccounts") (not (kindIs "invalid" .Values.admissionPolicy.cniStatusServiceAccounts)) -}}
-{{-   $sas = .Values.admissionPolicy.cniStatusServiceAccounts -}}
+{{- if and (hasKey $adm "cniStatusServiceAccounts") (not (kindIs "invalid" $adm.cniStatusServiceAccounts)) -}}
+{{-   $sas = $adm.cniStatusServiceAccounts -}}
 {{- end -}}
-{{- range $i, $s := $sas }}{{ if $i }}, {{ end }}'{{ $s }}'{{- end -}}
+{{- include "workspace.celStringList" (dict "items" $sas "field" "admissionPolicy.cniStatusServiceAccounts") -}}
 {{- end }}
 
 {{- define "workspace.imagePolicyRegistriesCEL" -}}
 {{- $imgPol := (.Values.admissionPolicy | default dict).imagePolicy | default dict -}}
 {{- $regs := $imgPol.allowedRegistries | default list -}}
-{{- range $i, $r := $regs -}}
-{{-   if or (not (kindIs "string" $r)) (eq $r "") (contains "'" $r) (contains "\\" $r) (regexMatch "[[:space:]]" $r) -}}
-{{-     fail (printf "admissionPolicy.imagePolicy.allowedRegistries entry %q must be a non-empty string without single quotes, backslashes, or whitespace" $r) -}}
-{{-   end -}}
-{{-   if $i }}, {{ end }}'{{ $r }}'
-{{- end -}}
+{{- include "workspace.celStringList" (dict "items" $regs "field" "admissionPolicy.imagePolicy.allowedRegistries") -}}
+{{- end }}
+
+{{/*
+Shared CEL matchCondition expression skipping legacy *-build companion namespaces
+(namespaces carrying workspace.scclabs.dev/build-for are also excluded natively by
+ValidatingAdmissionPolicyBinding matchResources.namespaceSelector).
+Note: Kubernetes ValidatingAdmissionPolicy matchConditions do not populate
+namespaceObject, so matchConditions must only inspect request/object/oldObject.
+*/}}
+{{- define "workspace.notBuildNamespaceCEL" -}}
+!request.namespace.endsWith('-build')
+{{- end }}
+
+{{/*
+DRY helper rendering primary + optional legacy ValidatingAdmissionPolicyBinding
+documents for tenant-scoped ValidatingAdmissionPolicies.
+Input dict:
+  - context: root template context ($)
+  - policyName: rendered ValidatingAdmissionPolicy metadata.name
+  - bindingSuffix: resourceName suffix for primary binding
+  - legacySuffix: resourceName suffix for legacy transition binding
+  - actions: list of validationActions (defaults to ["Deny"])
+  - labelKey: primary namespace selector label key (defaults to "workspace.scclabs.dev/security-policy")
+  - labelValue: primary namespace selector label value (defaults to "enforce")
+*/}}
+{{- define "workspace.vapBindings" -}}
+{{- $ctx := .context -}}
+{{- $policyName := .policyName -}}
+{{- $bindingSuffix := .bindingSuffix -}}
+{{- $legacySuffix := .legacySuffix -}}
+{{- $actions := .actions | default (list "Deny") -}}
+{{- $labelKey := .labelKey | default "workspace.scclabs.dev/security-policy" -}}
+{{- $labelValue := .labelValue | default "enforce" -}}
+{{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" $ctx) "true" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" $bindingSuffix "context" $ctx) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" $ctx }}
+    helm.sh/chart: {{ $ctx.Chart.Name }}-{{ $ctx.Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ $ctx.Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: {{ $labelKey }}
+        operator: In
+        values: [{{ $labelValue | quote }}]
+      - key: workspace.scclabs.dev/build-for
+        operator: DoesNotExist
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" $legacySuffix "context" $ctx) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" $ctx }}
+    helm.sh/chart: {{ $ctx.Chart.Name }}-{{ $ctx.Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ $ctx.Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+      - key: {{ $labelKey }}
+        operator: DoesNotExist
+      - key: workspace.scclabs.dev/build-for
+        operator: DoesNotExist
+{{- end }}
 {{- end }}
