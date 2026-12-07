@@ -103,6 +103,9 @@ func projectObservabilityStatus(
 	if mURL, ok, _ := unstructured.NestedString(u.Object, "status", "metricsURL"); ok && mURL != "" {
 		st.MetricsURL = mURL
 	}
+	if lURL, ok, _ := unstructured.NestedString(u.Object, "status", "logsURL"); ok && lURL != "" {
+		st.LogsURL = lURL
+	}
 	if credSec, ok, _ := unstructured.NestedString(u.Object, "status", "credentialsSecret"); ok && credSec != "" {
 		st.CredentialsSecret = credSec
 	}
@@ -117,7 +120,7 @@ func projectObservabilityStatus(
 	}
 
 	pending := phase == "" || phase == "Provisioning"
-	if st.MetricsURL == "" && st.CredentialsSecret == "" && st.GrafanaURL == "" && st.GrafanaOrgID == 0 {
+	if st.MetricsURL == "" && st.LogsURL == "" && st.CredentialsSecret == "" && st.GrafanaURL == "" && st.GrafanaOrgID == 0 {
 		return nil, pending, nil
 	}
 	return st, pending, nil

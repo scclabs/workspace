@@ -277,6 +277,9 @@ func TestChildSpecOrOwnershipPredicate(t *testing.T) {
 		{name: "NamespaceQueue", mk: func() client.Object {
 			return &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Generation: 1, ResourceVersion: "10"}}
 		}},
+		{name: "NamespaceAccess", mk: func() client.Object {
+			return &v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Generation: 1, ResourceVersion: "10"}}
+		}},
 	}
 
 	for _, tc := range objects {

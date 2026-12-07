@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -15,11 +16,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/registry"
 )
 
 func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
@@ -255,5 +258,155 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 	}
 	if wsReserved.Status.Registry == nil || wsReserved.Status.Registry.Phase != registryPhaseConflict {
 		t.Fatalf("expected Conflict for reserved project, got %+v", wsReserved.Status.Registry)
+	}
+}
+
+type stubRegistryProvider struct {
+	cfg            registry.Config
+	clock          func() time.Time
+	createRobotErr error
+	ensureProjErr  error
+	nextRobotID    int64
+	deletedRobots  []int64
+}
+
+func (s *stubRegistryProvider) Config() registry.Config      { return s.cfg }
+func (s *stubRegistryProvider) RegistryHost() string         { return "reg.example.com" }
+func (s *stubRegistryProvider) ProjectName(ns string) string { return s.cfg.ProjectPrefix + ns }
+func (s *stubRegistryProvider) OCIPrefix(p string) string    { return "reg.example.com/" + p }
+func (s *stubRegistryProvider) PublicOCIPrefix() string {
+	return "reg.example.com/" + s.cfg.PublicProject
+}
+func (s *stubRegistryProvider) ConsoleURL(id int64) string {
+	return "https://reg.example.com/projects/" + strconv.FormatInt(id, 10)
+}
+func (s *stubRegistryProvider) ProjectAPIURL(p string) string {
+	return "https://reg.example.com/api/" + p
+}
+func (s *stubRegistryProvider) EnsureProject(_ context.Context, req registry.EnsureProjectRequest) (*registry.ProjectInfo, error) {
+	if s.ensureProjErr != nil {
+		return nil, s.ensureProjErr
+	}
+	return &registry.ProjectInfo{ProjectID: 42, Name: req.Name}, nil
+}
+func (s *stubRegistryProvider) ProjectOwner(_ context.Context, _ string) (string, bool, error) {
+	return "", false, nil
+}
+func (s *stubRegistryProvider) EnsureOIDCGroupMember(_ context.Context, _, _ string) error {
+	return nil
+}
+func (s *stubRegistryProvider) DeleteProject(_ context.Context, _ string) error { return nil }
+func (s *stubRegistryProvider) CreateRobot(_ context.Context, req registry.CreateRobotRequest) (*registry.Robot, error) {
+	if s.createRobotErr != nil {
+		return nil, s.createRobotErr
+	}
+	s.nextRobotID++
+	return &registry.Robot{
+		ID:        s.nextRobotID,
+		Name:      "robot$" + req.Name,
+		Secret:    "tok-" + strconv.FormatInt(s.nextRobotID, 10),
+		ExpiresAt: s.clock().Add(s.cfg.RobotTTL),
+	}, nil
+}
+func (s *stubRegistryProvider) DeleteRobot(_ context.Context, id int64) error {
+	s.deletedRobots = append(s.deletedRobots, id)
+	return nil
+}
+
+func TestRegistryProviderInterfaceMetricsAndConflictEvents(t *testing.T) {
+	clock := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	stub := &stubRegistryProvider{
+		cfg: registry.Config{
+			ClusterName:         "c1",
+			PublicProject:       "library",
+			RobotTTL:            24 * time.Hour,
+			RotationThreshold:   0.2,
+			RotationGracePeriod: 5 * time.Minute,
+			StorageQuotaBytes:   -1,
+		},
+		clock: func() time.Time { return clock },
+	}
+
+	sch := runtime.NewScheme()
+	_ = corev1.AddToScheme(sch)
+	_ = v1.AddToScheme(sch)
+
+	const nsName = "reg-metric-ns"
+	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: nsName, UID: "uid-reg-m"}}
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: nsName}}
+	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(ws, sa).Build()
+	rec := events.NewFakeRecorder(16)
+	r := &WorkspaceReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Scheme:    sch,
+		Harbor:    stub,
+		Recorder:  rec,
+		Now:       func() time.Time { return clock },
+	}
+
+	ctx := context.Background()
+	// 1. Typed-nil *harbor.Client is treated as disabled safely.
+	var typedNil *harbor.Client
+	rNil := &WorkspaceReconciler{Client: fc, Harbor: typedNil}
+	if _, err := rNil.reconcileRegistry(ctx, ws, nsName); err != nil {
+		t.Fatalf("typed-nil Harbor provider should be ignored safely, got %v", err)
+	}
+
+	// 2. Provision via custom registry.Provider records robot expiry metric.
+	if _, err := r.reconcileRegistry(ctx, ws, nsName); err != nil {
+		t.Fatalf("reconcileRegistry via custom Provider: %v", err)
+	}
+	if val, ok := gatherControllerMetric(t, "workspace_registry_robot_expiry_seconds", map[string]string{
+		"namespace": nsName, "secret": naming.RegistryPullSecretName,
+	}); !ok || val != float64((24*time.Hour).Seconds()) {
+		t.Fatalf("expected robot expiry metric = 86400, got val=%v ok=%v", val, ok)
+	}
+
+	// 3. Advance clock 21h into rotation window and inject CreateRobot error -> failure counter increments!
+	clock = clock.Add(21 * time.Hour)
+	stub.createRobotErr = errors.New("harbor unavailable")
+	if _, err := r.reconcileRegistry(ctx, ws, nsName); err == nil {
+		t.Fatal("expected error when CreateRobot fails during rotation")
+	}
+	if val, ok := gatherControllerMetric(t, "workspace_registry_rotation_failures_total", map[string]string{
+		"namespace": nsName, "secret": naming.RegistryPullSecretName,
+	}); !ok || val < 1 {
+		t.Fatalf("expected rotation failure counter >= 1, got val=%v ok=%v", val, ok)
+	}
+
+	// 4. Revoking credentials cleans up both expiry and failure metrics.
+	stub.createRobotErr = nil
+	ws.Spec.Registry = &v1.WorkspaceRegistrySpec{Enabled: new(false)}
+	if _, err := r.reconcileRegistry(ctx, ws, nsName); err != nil {
+		t.Fatalf("disable registry: %v", err)
+	}
+	if _, ok := gatherControllerMetric(t, "workspace_registry_robot_expiry_seconds", map[string]string{
+		"namespace": nsName, "secret": naming.RegistryPullSecretName,
+	}); ok {
+		t.Fatalf("expected robot expiry metric deleted after revocation")
+	}
+	if _, ok := gatherControllerMetric(t, "workspace_registry_rotation_failures_total", map[string]string{
+		"namespace": nsName, "secret": naming.RegistryPullSecretName,
+	}); ok {
+		t.Fatalf("expected rotation failure metric deleted after revocation")
+	}
+
+	// 5. Project conflict emits RegistryConflict Warning Event once on transition.
+	ws.Spec.Registry = nil
+	ws.Status.Registry = nil
+	stub.ensureProjErr = registry.ErrProjectConflict
+	if _, err := r.reconcileRegistry(ctx, ws, nsName); err != nil {
+		t.Fatalf("conflict reconcile: %v", err)
+	}
+	evs := drainEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], reasonRegistryConflict) {
+		t.Fatalf("expected 1 RegistryConflict Warning event, got %v", evs)
+	}
+	if _, err := r.reconcileRegistry(ctx, ws, nsName); err != nil {
+		t.Fatalf("conflict reconcile 2nd: %v", err)
+	}
+	if dup := drainEvents(rec); len(dup) != 0 {
+		t.Fatalf("expected no duplicate RegistryConflict event, got %v", dup)
 	}
 }

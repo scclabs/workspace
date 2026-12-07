@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,6 +39,7 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -49,6 +51,7 @@ type NamespaceNetworkReconciler struct {
 	APIReader               client.Reader
 	RESTMapper              meta.RESTMapper
 	Config                  *platform.Loader
+	Recorder                events.EventRecorder
 	AccountsNamespace       string
 	ManagersNamespace       string
 	MaxConcurrentReconciles int
@@ -58,6 +61,8 @@ type NamespaceNetworkReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks/finalizers,verbs=update
 // +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=multi-networkpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 func (r *NamespaceNetworkReconciler) apiReader() client.Reader {
 	if r.APIReader != nil {
@@ -107,11 +112,13 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	if !nn.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(nn, naming.FinalizerNamespaceNetwork) {
+			metrics.DeleteModularReady(naming.OwnerKindNamespaceNetwork, ns)
 			return ctrl.Result{}, nil
 		}
 		if err := r.cleanup(ctx, nn, ns, true); err != nil {
 			return ctrl.Result{}, err
 		}
+		metrics.DeleteModularReady(naming.OwnerKindNamespaceNetwork, ns)
 		controllerutil.RemoveFinalizer(nn, naming.FinalizerNamespaceNetwork)
 		return ctrl.Result{}, r.Update(ctx, nn)
 	}
@@ -138,6 +145,11 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
+		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
+			recordEventf(r.Recorder, nn, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
+				"Namespace %s is reserved by the platform", ns)
+		}
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceNetwork, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 	}
 
@@ -148,6 +160,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if !active {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceNetwork, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 	}
 
@@ -158,15 +171,18 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			reasonManagedByWorkspace, fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceNetwork, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 	}
 
-	if err := r.reconcilePolicies(ctx, nn, curNS, cfg, wsName); err != nil {
+	if err := r.reconcilePolicies(ctx, nn, orig, curNS, cfg, wsName); err != nil {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			"ApplyFailed", err.Error())
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceNetwork, ns, false)
 		_ = patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 		return ctrl.Result{}, err
 	}
+	metrics.ObserveModularReady(naming.OwnerKindNamespaceNetwork, ns, meta.IsStatusConditionTrue(nn.Status.Conditions, v1.ConditionReady))
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceNetwork", "namespace", ns)
 	}
@@ -174,7 +190,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 func (r *NamespaceNetworkReconciler) reconcilePolicies(
-	ctx context.Context, nn *v1.NamespaceNetwork, curNS *corev1.Namespace, cfg *platform.Config, wsName string,
+	ctx context.Context, nn, orig *v1.NamespaceNetwork, curNS *corev1.Namespace, cfg *platform.Config, wsName string,
 ) error {
 	ns := curNS.Name
 	ciliumAvailable := kf.CiliumInstalled(r.restMapper())
@@ -226,7 +242,14 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 	roceApplied := false
 	if mnpAvailable {
 		if isolateEastWest && rocePolicyFor != "" {
-			mnp := buildMultiNetworkPolicy(ns, naming.NamespaceRoCENetworkPolicyName, rocePolicyFor, labels, nn.Spec.IngressAllowNamespaces)
+			var mnpEgressNS []string
+			if mode != v1.EgressModeDenyAll {
+				mnpEgressNS = nn.Spec.EgressAllowNamespaces
+			}
+			mnp := buildMultiNetworkPolicy(
+				ns, naming.NamespaceRoCENetworkPolicyName, rocePolicyFor, labels,
+				nn.Spec.IngressAllowNamespaces, mnpEgressNS...,
+			)
 			if err := apply(ctx, r.Client, mnp); err != nil {
 				return fmt.Errorf("apply MultiNetworkPolicy: %w", err)
 			}
@@ -236,10 +259,16 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 		}
 	}
 
+	prevReason := conditionReason(orig.Status.Conditions, v1.ConditionReady)
 	if roceApplied && curNS.Labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionTrue,
 			reasonDegradedUnprotectedPodNetns,
 			"RoCE MultiNetworkPolicy applied, but namespace lacks workspace.scclabs.dev/security-policy=enforce; add security-policy=enforce and PSA baseline to prevent CAP_NET_ADMIN bypass")
+		if prevReason != reasonDegradedUnprotectedPodNetns {
+			recordEventf(r.Recorder, nn, corev1.EventTypeWarning, reasonDegradedUnprotectedPodNetns, "Reconcile",
+				"RoCE MultiNetworkPolicy applied without %s=%s on namespace %s",
+				naming.LabelSecurityPolicy, naming.SecurityPolicyEnforce, ns)
+		}
 		return nil
 	}
 	if ciliumAvailable {
@@ -249,7 +278,11 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 	}
 	if len(nn.Spec.EgressAllowDomains) > 0 {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionTrue,
-			"DegradedNoCilium", "egressAllowDomains requires CiliumNetworkPolicy; L3/L4 NetworkPolicy applied")
+			reasonDegradedNoCilium, "egressAllowDomains requires CiliumNetworkPolicy; L3/L4 NetworkPolicy applied")
+		if prevReason != reasonDegradedNoCilium {
+			recordEventf(r.Recorder, nn, corev1.EventTypeWarning, reasonDegradedNoCilium, "Reconcile",
+				"EgressAllowDomains requires CiliumNetworkPolicy; only L3/L4 NetworkPolicy applied")
+		}
 		return nil
 	}
 	setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionTrue,

@@ -51,6 +51,7 @@ import (
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
+	"github.com/scclabs/workspace/pkg/registry"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -242,6 +243,7 @@ func main() {
 	}
 	if enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota] {
 		byObject[&corev1.ResourceQuota{}] = managed
+		byObject[&corev1.LimitRange{}] = managed
 	}
 	if enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameNetwork] {
 		byObject[&networkingv1.NetworkPolicy{}] = managed
@@ -336,6 +338,11 @@ func main() {
 		}
 	}
 
+	var regProvider registry.Provider
+	if harborClient != nil {
+		regProvider = harborClient
+	}
+
 	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
 	if enabledControllers[controller.NameWorkspace] {
 		reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
@@ -344,9 +351,11 @@ func main() {
 			Scheme:                  mgr.GetScheme(),
 			RESTMapper:              mgr.GetRESTMapper(),
 			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-controller"),
 			Kueue:                   kueue,
 			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
-			Harbor:                  harborClient,
+			AccessDisabled:          !enabledControllers[controller.NameAccess],
+			Harbor:                  regProvider,
 			PlatformClientSA:        platformClientSA,
 			PlatformClientNamespace: platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,
@@ -377,6 +386,7 @@ func main() {
 			APIReader:               mgr.GetAPIReader(),
 			RESTMapper:              mgr.GetRESTMapper(),
 			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-network"),
 			AccountsNamespace:       accountsNamespace,
 			ManagersNamespace:       managersNamespace,
 			MaxConcurrentReconciles: maxConcurrentReconciles,
@@ -387,6 +397,7 @@ func main() {
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
 			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-quota"),
 			PlatformNamespace:       platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,
 			ManagersNamespace:       managersNamespace,
@@ -410,6 +421,7 @@ func main() {
 		reconcilers[controller.NameAccess] = &controller.NamespaceAccessReconciler{
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
+			Recorder:                mgr.GetEventRecorder("workspace-access"),
 			PlatformNamespace:       platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,
 			ManagersNamespace:       managersNamespace,
@@ -420,7 +432,8 @@ func main() {
 		reconcilers[controller.NameRegistry] = &controller.NamespaceRegistryReconciler{
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
-			Harbor:                  harborClient,
+			Harbor:                  regProvider,
+			Recorder:                mgr.GetEventRecorder("workspace-registry"),
 			WorkspaceEnabled:        enabledControllers[controller.NameWorkspace],
 			PlatformNamespace:       platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,

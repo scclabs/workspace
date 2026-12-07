@@ -26,28 +26,66 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
+	"github.com/scclabs/workspace/pkg/registry"
 )
 
 const (
 	rbacAPIVersion                    = "rbac.authorization.k8s.io/v1"
 	reasonReservedNamespace           = "ReservedNamespace"
 	reasonNamespaceNotFound           = "NamespaceNotFound"
+	reasonNamespaceConflict           = "NamespaceConflict"
 	reasonManagedByWorkspace          = "ManagedByWorkspace"
 	reasonChildConflict               = "ChildConflict"
 	reasonAccessNotEnabled            = "AccessNotEnabled"
+	reasonAccessControllerDisabled    = "AccessControllerDisabled"
+	reasonAccountConflict             = "AccountConflict"
+	reasonSubjectExpired              = "SubjectExpired"
+	reasonTokenRevoked                = "TokenRevoked"
+	reasonWorkspaceExpired            = "WorkspaceExpired"
+	reasonResumed                     = "Resumed"
+	reasonRegistryConflict            = "RegistryConflict"
+	reasonSharedResourceMissing       = "SharedResourceMissing"
+	reasonSharedResourceConflict      = "SharedResourceConflict"
 	reasonApplied                     = "Applied"
 	reasonDisabled                    = "Disabled"
+	reasonDegradedNoCilium            = "DegradedNoCilium"
 	reasonDegradedUnprotectedPodNetns = "DegradedUnprotectedPodNetns"
 	singletonCRName                   = "default"
 )
+
+func recordEventf(rec events.EventRecorder, obj client.Object, eventType, reason, action, note string, args ...any) {
+	if rec == nil || obj == nil {
+		return
+	}
+	rec.Eventf(obj, nil, eventType, reason, action, note, args...)
+}
+
+func conditionReason(conds []metav1.Condition, condType string) string {
+	if c := meta.FindStatusCondition(conds, condType); c != nil {
+		return c.Reason
+	}
+	return ""
+}
+
+func isNilRegistryProvider(p registry.Provider) bool {
+	if p == nil {
+		return true
+	}
+	if hc, ok := p.(*harbor.Client); ok {
+		return hc == nil
+	}
+	return false
+}
 
 func setReadyCondition(conds *[]metav1.Condition, gen int64, status metav1.ConditionStatus, reason, msg string) {
 	meta.SetStatusCondition(conds, metav1.Condition{

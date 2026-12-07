@@ -33,12 +33,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/registry"
 )
 
 func TestNamespaceRegistryProvisionConflictAndDelete(t *testing.T) {
@@ -234,5 +236,78 @@ func TestNamespaceRegistryProvisionConflictAndDelete(t *testing.T) {
 	}
 	if revokedCount < 2 {
 		t.Fatalf("expected both pull and push robots revoked, got %d", revokedCount)
+	}
+}
+
+func TestNamespaceRegistryEventsAndModularMetrics(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	clock := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	stub := &stubRegistryProvider{
+		cfg: registry.Config{
+			ClusterName:         "c1",
+			PublicProject:       "library",
+			RobotTTL:            48 * time.Hour,
+			RotationThreshold:   0.2,
+			RotationGracePeriod: 5 * time.Minute,
+			StorageQuotaBytes:   -1,
+		},
+		clock:         func() time.Time { return clock },
+		ensureProjErr: registry.ErrProjectConflict,
+	}
+
+	const nsName = "nsreg-ev-ns"
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName, UID: "uid-nsreg-ev"}}
+	nr := &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: nsName, Generation: 1}}
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(nr).WithObjects(ns, nr).Build()
+	rec := events.NewFakeRecorder(16)
+	r := &NamespaceRegistryReconciler{
+		Client:    c,
+		APIReader: c,
+		Harbor:    stub,
+		Recorder:  rec,
+		Now:       func() time.Time { return clock },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: nsName, Name: singletonCRName}}
+
+	// Conflict emits Warning event and sets workspace_modular_ready=0.
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile conflict: %v", err)
+	}
+	if evs := drainEvents(rec); len(evs) != 1 || !strings.Contains(evs[0], reasonRegistryConflict) {
+		t.Fatalf("expected 1 RegistryConflict event, got %v", evs)
+	}
+	if val, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{
+		"kind": naming.OwnerKindNamespaceRegistry, "name": nsName,
+	}); !ok || val != 0 {
+		t.Fatalf("expected workspace_modular_ready=0 on conflict, got val=%v ok=%v", val, ok)
+	}
+
+	// Clearing conflict transitions to Ready=True -> workspace_modular_ready=1 and robot expiry observed.
+	stub.ensureProjErr = nil
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("Reconcile ready: %v", err)
+	}
+	if val, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{
+		"kind": naming.OwnerKindNamespaceRegistry, "name": nsName,
+	}); !ok || val != 1 {
+		t.Fatalf("expected workspace_modular_ready=1, got val=%v ok=%v", val, ok)
+	}
+
+	// Deleting NamespaceRegistry cleans up modular ready and robot metrics.
+	cur := &v1.NamespaceRegistry{}
+	_ = c.Get(t.Context(), req.NamespacedName, cur)
+	if err := c.Delete(t.Context(), cur); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("finalize NamespaceRegistry: %v", err)
+	}
+	if _, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{
+		"kind": naming.OwnerKindNamespaceRegistry, "name": nsName,
+	}); ok {
+		t.Fatalf("expected workspace_modular_ready deleted after NamespaceRegistry finalize")
 	}
 }

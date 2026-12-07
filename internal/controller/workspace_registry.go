@@ -32,9 +32,9 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
+	"github.com/scclabs/workspace/pkg/registry"
 )
 
 const (
@@ -83,9 +83,10 @@ func (r *WorkspaceReconciler) now() time.Time {
 func (r *WorkspaceReconciler) reconcileRegistry(
 	ctx context.Context, ws *v1.Workspace, ns string,
 ) (time.Duration, error) {
-	if r.Harbor == nil {
+	if isNilRegistryProvider(r.Harbor) {
 		return 0, nil
 	}
+	prevConflict := ws.Status.Registry != nil && ws.Status.Registry.Phase == registryPhaseConflict
 	if ws.Spec.Registry != nil && ws.Spec.Registry.Enabled != nil && !*ws.Spec.Registry.Enabled {
 		if err := r.revokeRegistryCredentials(ctx, ws, ns, true); err != nil {
 			setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "RevokeFailed", err.Error())
@@ -108,6 +109,10 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 			Message: msg,
 		}
 		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, reason, msg)
+		if !prevConflict {
+			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonRegistryConflict, "ProvisionRegistry",
+				"Registry project %q rejected: %s", projectName, msg)
+		}
 		return registryConflictRetry, nil
 	}
 
@@ -127,7 +132,7 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 		return 0, err
 	}
 
-	proj, err := r.Harbor.EnsureProject(ctx, harbor.EnsureProjectRequest{
+	proj, err := r.Harbor.EnsureProject(ctx, registry.EnsureProjectRequest{
 		Name:              projectName,
 		StorageQuotaBytes: quotaBytes,
 		Owner:             owner,
@@ -136,13 +141,17 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 		ClaimUnlabeled:    claim,
 	})
 	if err != nil {
-		if errors.Is(err, harbor.ErrProjectConflict) {
+		if errors.Is(err, registry.ErrProjectConflict) {
 			ws.Status.Registry = &v1.WorkspaceRegistryStatus{
 				Phase:   registryPhaseConflict,
 				Project: projectName,
 				Message: err.Error(),
 			}
-			setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "RegistryConflict", err.Error())
+			setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, reasonRegistryConflict, err.Error())
+			if !prevConflict {
+				recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonRegistryConflict, "ProvisionRegistry",
+					"Registry project %q conflict: %s", projectName, err.Error())
+			}
 			return registryConflictRetry, nil
 		}
 		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
@@ -217,7 +226,7 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 // this workspace owns it and it is empty. A non-empty project is retained so
 // workspace deletion never blocks on (or silently destroys) stored images.
 func (r *WorkspaceReconciler) finalizeRegistryWithOptions(ctx context.Context, ws *v1.Workspace, ns string, deleteSecrets bool) error {
-	if r.Harbor == nil {
+	if isNilRegistryProvider(r.Harbor) {
 		return nil
 	}
 	log := logf.FromContext(ctx)
@@ -242,7 +251,7 @@ func (r *WorkspaceReconciler) finalizeRegistryWithOptions(ctx context.Context, w
 		return nil
 	}
 	if err := r.Harbor.DeleteProject(ctx, project); err != nil {
-		if errors.Is(err, harbor.ErrProjectNotEmpty) {
+		if errors.Is(err, registry.ErrProjectNotEmpty) {
 			log.Info("Retaining non-empty Harbor project", "workspace", ws.Name, "project", project)
 			return nil
 		}
@@ -299,7 +308,7 @@ func (r *WorkspaceReconciler) holdsRobotFor(ctx context.Context, ns, project, ro
 	return false, nil
 }
 
-func resolveHarborProjectName(hc *harbor.Client, ws *v1.Workspace, ns string) string {
+func resolveHarborProjectName(hc registry.Provider, ws *v1.Workspace, ns string) string {
 	if ws.Spec.Registry != nil && strings.TrimSpace(ws.Spec.Registry.Project) != "" {
 		return strings.ToLower(strings.TrimSpace(ws.Spec.Registry.Project))
 	}
@@ -368,7 +377,7 @@ func (r *WorkspaceReconciler) reconcileRobotSecret(
 	ctx context.Context,
 	ws *v1.Workspace,
 	ns, secretName, robotPrefix string,
-	perms []harbor.Permission,
+	perms []registry.Permission,
 ) (time.Duration, error) {
 	return reconcileHarborRobotSecret(
 		ctx, r.Client, r.apiReader(), r.Harbor, r.now(), ws.Name, ns, secretName, robotPrefix, workspaceLabels(ws), perms,

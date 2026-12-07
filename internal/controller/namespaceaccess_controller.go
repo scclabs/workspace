@@ -18,11 +18,15 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -30,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +45,7 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/identity"
+	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -47,23 +53,37 @@ import (
 const (
 	accessStateActive    = "Active"
 	accessStateSuspended = "Suspended"
+	accessStateExpired   = "Expired"
 )
 
 // NamespaceAccessReconciler declaratively manages Tier 2 tenant ServiceAccounts
-// in accountsNamespace and scoped RoleBindings inside an opted-in Namespace.
+// in accountsNamespace and scoped RoleBindings (ServiceAccount, OIDC User, and
+// Group) inside an opted-in Namespace.
 type NamespaceAccessReconciler struct {
 	client.Client
 	APIReader               client.Reader
+	Recorder                events.EventRecorder
 	PlatformNamespace       string
 	AccountsNamespace       string
 	ManagersNamespace       string
 	MaxConcurrentReconciles int
+	// Now overrides time.Now in tests.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceaccesses,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceaccesses/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceaccesses/finalizers,verbs=update
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=workspace-admin;workspace-view;workspace-external-runner,verbs=bind
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+
+func (r *NamespaceAccessReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now().UTC()
+	}
+	return time.Now().UTC()
+}
 
 func (r *NamespaceAccessReconciler) apiReader() client.Reader {
 	if r.APIReader != nil {
@@ -103,11 +123,13 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if !na.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(na, naming.FinalizerNamespaceAccess) {
+			metrics.DeleteModularReady(naming.OwnerKindNamespaceAccess, ns)
 			return ctrl.Result{}, nil
 		}
 		if err := r.finalize(ctx, ns); err != nil {
 			return ctrl.Result{}, err
 		}
+		metrics.DeleteModularReady(naming.OwnerKindNamespaceAccess, ns)
 		controllerutil.RemoveFinalizer(na, naming.FinalizerNamespaceAccess)
 		return ctrl.Result{}, r.Update(ctx, na)
 	}
@@ -123,6 +145,11 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if naming.IsReservedNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace()) {
 		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
+		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
+			recordEventf(r.Recorder, na, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
+				"Namespace %s is reserved by the platform", ns)
+		}
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceAccess, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 	}
 
@@ -139,6 +166,7 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		na.Status.Accounts = nil
 		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
 			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceAccess, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 	}
 
@@ -153,17 +181,26 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
 			reasonAccessNotEnabled,
 			fmt.Sprintf("namespace %s requires label %s=true or Workspace management", ns, naming.LabelAccessEnabled))
+		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonAccessNotEnabled {
+			recordEventf(r.Recorder, na, corev1.EventTypeWarning, reasonAccessNotEnabled, "Validate",
+				"Namespace %s requires label %s=true or Workspace management", ns, naming.LabelAccessEnabled)
+		}
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceAccess, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 	}
 
-	accounts, err := r.reconcileSubjects(ctx, na, ns)
+	accounts, requeueAfter, err := r.reconcileSubjects(ctx, na, orig, ns)
 	if err != nil {
 		reason := "ReconcileFailed"
 		if strings.Contains(err.Error(), "collision") || strings.Contains(err.Error(), "not owned") {
-			reason = "AccountConflict"
+			reason = reasonAccountConflict
 		}
 		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
 			reason, err.Error())
+		if reason == reasonAccountConflict && conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonAccountConflict {
+			recordEventf(r.Recorder, na, corev1.EventTypeWarning, reasonAccountConflict, "Reconcile", "%s", err.Error())
+		}
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceAccess, ns, false)
 		_ = patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 		return ctrl.Result{}, err
 	}
@@ -171,42 +208,73 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	na.Status.Accounts = accounts
 	setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionTrue,
 		reasonApplied, fmt.Sprintf("reconciled %d namespace access accounts", len(accounts)))
+	metrics.ObserveModularReady(naming.OwnerKindNamespaceAccess, ns, true)
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceAccess", "namespace", ns, "accounts", len(accounts))
 	}
-	return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
+	return ctrl.Result{RequeueAfter: requeueAfter}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 }
 
-func (r *NamespaceAccessReconciler) reconcileSubjects(
-	ctx context.Context, na *v1.NamespaceAccess, ns string,
-) ([]v1.NamespaceAccessAccountStatus, error) {
-	accountsNS := r.accountsNamespace()
-
-	prevObserved := make(map[string]int64, len(na.Status.Accounts))
-	for _, acc := range na.Status.Accounts {
-		prevObserved[acc.Name] = acc.ObservedRevokeNonce
+func effectiveAccessSubjectKind(raw string) (string, bool) {
+	switch raw {
+	case "", v1.AccessSubjectKindServiceAccount:
+		return v1.AccessSubjectKindServiceAccount, true
+	case v1.AccessSubjectKindUser:
+		return v1.AccessSubjectKindUser, true
+	case v1.AccessSubjectKindGroup:
+		return v1.AccessSubjectKindGroup, true
+	default:
+		return "", false
 	}
+}
 
-	// Pre-validate for sanitized ServiceAccount name collisions before making mutations.
-	seenSA := make(map[string]string, len(na.Spec.Subjects))
-	for _, sub := range na.Spec.Subjects {
-		saName := naming.NamespaceAccountName(ns, sub.Name)
-		if saName == "" {
-			return nil, fmt.Errorf("invalid subject name %q", sub.Name)
-		}
-		if prev, dup := seenSA[saName]; dup {
-			return nil, fmt.Errorf("subject name collision: %q and %q map to ServiceAccount %s", prev, sub.Name, saName)
-		}
-		seenSA[saName] = sub.Name
+func externalSubjectRoleBindingName(ns, kind, name string) string {
+	var prefix string
+	switch kind {
+	case v1.AccessSubjectKindUser:
+		prefix = "wsu-"
+	case v1.AccessSubjectKindGroup:
+		prefix = "wsg-"
+	default:
+		prefix = "wsx-"
 	}
+	sum := sha256.Sum256([]byte(kind + "\x00" + ns + "\x00" + name))
+	hashSuffix := hex.EncodeToString(sum[:4])
+	n := naming.SanitizeName(ns)
+	s := naming.SanitizeName(name)
+	base := prefix + n
+	if s != "" {
+		base += "-" + s
+	}
+	const maxLen = 63
+	tail := "-" + hashSuffix + "-binding"
+	maxPrefix := maxLen - len(tail)
+	if len(base) > maxPrefix {
+		base = strings.TrimRight(base[:maxPrefix], "-")
+	}
+	return base + tail
+}
 
-	desiredSAs := make(map[string]struct{}, len(na.Spec.Subjects))
-	desiredRBs := make(map[string]struct{}, len(na.Spec.Subjects))
-	managedSANames := make([]string, 0, len(na.Spec.Subjects))
-	adminSANames := make([]string, 0)
-	statuses := make([]v1.NamespaceAccessAccountStatus, 0, len(na.Spec.Subjects))
+type resolvedAccessSubject struct {
+	sub         v1.NamespaceAccessSubject
+	kind        string
+	role        string
+	clusterRole string
+	saName      string
+	rbName      string
+	rbacSubject rbacv1.Subject
+}
 
-	for _, sub := range na.Spec.Subjects {
+func resolveAccessSubjects(ns, accountsNS string, subjects []v1.NamespaceAccessSubject) ([]resolvedAccessSubject, error) {
+	seenSA := make(map[string]string, len(subjects))
+	seenRB := make(map[string]string, len(subjects))
+	resolved := make([]resolvedAccessSubject, 0, len(subjects))
+
+	for _, sub := range subjects {
+		kind, ok := effectiveAccessSubjectKind(sub.Kind)
+		if !ok {
+			return nil, fmt.Errorf("unsupported subject kind %q for subject %q", sub.Kind, sub.Name)
+		}
 		role := sub.Role
 		if role == "" {
 			role = naming.AccessRoleRunner
@@ -215,49 +283,159 @@ func (r *NamespaceAccessReconciler) reconcileSubjects(
 		if !ok {
 			return nil, fmt.Errorf("unsupported access role %q for subject %q", role, sub.Name)
 		}
-		saName := naming.NamespaceAccountName(ns, sub.Name)
-		rbName := naming.TenantRoleBindingName(saName)
-		desiredSAs[saName] = struct{}{}
-
-		labels := namespaceAccessLabels(ns, role)
-		obsNonce, err := r.ensureSubjectSA(ctx, accountsNS, ns, saName, sub, labels, prevObserved[sub.Name])
-		if err != nil {
-			return nil, err
+		if strings.TrimSpace(sub.Name) == "" {
+			return nil, fmt.Errorf("invalid subject name %q", sub.Name)
 		}
 
-		state := accessStateActive
-		if sub.Suspended {
-			state = accessStateSuspended
-			if err := r.deleteOwnedRoleBinding(ctx, ns, rbName); err != nil {
-				return nil, fmt.Errorf("delete suspended RoleBinding %s/%s: %w", ns, rbName, err)
+		item := resolvedAccessSubject{
+			sub:         sub,
+			kind:        kind,
+			role:        role,
+			clusterRole: clusterRole,
+		}
+		switch kind {
+		case v1.AccessSubjectKindServiceAccount:
+			saName := naming.NamespaceAccountName(ns, sub.Name)
+			if saName == "" {
+				return nil, fmt.Errorf("invalid subject name %q", sub.Name)
+			}
+			if prev, dup := seenSA[saName]; dup {
+				return nil, fmt.Errorf("subject name collision: %q and %q map to ServiceAccount %s", prev, sub.Name, saName)
+			}
+			seenSA[saName] = sub.Name
+			item.saName = saName
+			item.rbName = naming.TenantRoleBindingName(saName)
+			item.rbacSubject = rbacv1.Subject{
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      saName,
+				Namespace: accountsNS,
+			}
+		case v1.AccessSubjectKindUser:
+			item.rbName = externalSubjectRoleBindingName(ns, kind, sub.Name)
+			item.rbacSubject = rbacv1.Subject{
+				Kind:     rbacv1.UserKind,
+				APIGroup: rbacv1.GroupName,
+				Name:     sub.Name,
+			}
+		case v1.AccessSubjectKindGroup:
+			item.rbName = externalSubjectRoleBindingName(ns, kind, sub.Name)
+			item.rbacSubject = rbacv1.Subject{
+				Kind:     rbacv1.GroupKind,
+				APIGroup: rbacv1.GroupName,
+				Name:     sub.Name,
+			}
+		}
+		if prev, dup := seenRB[item.rbName]; dup {
+			return nil, fmt.Errorf("subject name collision: %q and %q map to RoleBinding %s", prev, sub.Name, item.rbName)
+		}
+		seenRB[item.rbName] = sub.Name
+		resolved = append(resolved, item)
+	}
+	return resolved, nil
+}
+
+func (r *NamespaceAccessReconciler) reconcileSubjects(
+	ctx context.Context, na, orig *v1.NamespaceAccess, ns string,
+) ([]v1.NamespaceAccessAccountStatus, time.Duration, error) {
+	accountsNS := r.accountsNamespace()
+	now := r.now()
+
+	prevObserved := make(map[string]int64, len(orig.Status.Accounts))
+	prevState := make(map[string]string, len(orig.Status.Accounts))
+	for _, acc := range orig.Status.Accounts {
+		prevObserved[acc.Name] = acc.ObservedRevokeNonce
+		prevState[acc.Name] = acc.State
+	}
+
+	resolved, err := resolveAccessSubjects(ns, accountsNS, na.Spec.Subjects)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	desiredSAs := make(map[string]struct{}, len(resolved))
+	desiredRBs := make(map[string]struct{}, len(resolved))
+	managedSANames := make([]string, 0, len(resolved))
+	adminSubjects := make([]rbacv1.Subject, 0)
+	statuses := make([]v1.NamespaceAccessAccountStatus, 0, len(resolved))
+	var requeueAfter time.Duration
+
+	for _, item := range resolved {
+		sub := item.sub
+		labels := namespaceAccessLabels(ns, item.role)
+
+		expired := sub.ExpiresAt != nil && !now.Before(sub.ExpiresAt.Time)
+		if sub.ExpiresAt != nil && now.Before(sub.ExpiresAt.Time) {
+			requeueAfter = minPositiveDuration(requeueAfter, sub.ExpiresAt.Sub(now))
+		}
+
+		var obsNonce int64
+		var state string
+		if expired {
+			state = accessStateExpired
+			if err := r.deleteOwnedRoleBinding(ctx, ns, item.rbName); err != nil {
+				return nil, 0, fmt.Errorf("delete expired RoleBinding %s/%s: %w", ns, item.rbName, err)
+			}
+			if item.kind == v1.AccessSubjectKindServiceAccount {
+				if err := r.deleteOwnedServiceAccount(ctx, accountsNS, ns, item.saName); err != nil {
+					return nil, 0, fmt.Errorf("delete expired ServiceAccount %s/%s: %w", accountsNS, item.saName, err)
+				}
+				obsNonce = max(prevObserved[sub.Name], sub.RevokeNonce)
+			}
+			if prevState[sub.Name] != accessStateExpired {
+				recordEventf(r.Recorder, na, corev1.EventTypeWarning, reasonSubjectExpired, "Expire",
+					"Access for %s %q expired at %s", item.kind, sub.Name, sub.ExpiresAt.UTC().Format(time.RFC3339))
 			}
 		} else {
-			desiredRBs[rbName] = struct{}{}
-			managedSANames = append(managedSANames, saName)
-			if err := r.ensureSubjectRoleBinding(ctx, ns, rbName, accountsNS, saName, clusterRole, labels); err != nil {
-				return nil, err
+			if item.kind == v1.AccessSubjectKindServiceAccount {
+				desiredSAs[item.saName] = struct{}{}
+				var rotated bool
+				obsNonce, rotated, err = r.ensureSubjectSA(ctx, accountsNS, ns, item.saName, sub, labels, prevObserved[sub.Name])
+				if err != nil {
+					return nil, 0, err
+				}
+				if rotated {
+					recordEventf(r.Recorder, na, corev1.EventTypeNormal, reasonTokenRevoked, "RotateUID",
+						"Rotated ServiceAccount %s/%s UID for subject %q (revokeNonce=%d)", accountsNS, item.saName, sub.Name, obsNonce)
+				}
 			}
-			if role == naming.AccessRoleAdmin {
-				adminSANames = append(adminSANames, saName)
+			if sub.Suspended {
+				state = accessStateSuspended
+				if err := r.deleteOwnedRoleBinding(ctx, ns, item.rbName); err != nil {
+					return nil, 0, fmt.Errorf("delete suspended RoleBinding %s/%s: %w", ns, item.rbName, err)
+				}
+			} else {
+				state = accessStateActive
+				desiredRBs[item.rbName] = struct{}{}
+				if err := r.ensureSubjectRoleBinding(ctx, ns, item.rbName, item.rbacSubject, item.clusterRole, labels); err != nil {
+					return nil, 0, err
+				}
+				if item.kind == v1.AccessSubjectKindServiceAccount {
+					managedSANames = append(managedSANames, item.saName)
+				}
+				if item.role == naming.AccessRoleAdmin {
+					adminSubjects = append(adminSubjects, item.rbacSubject)
+				}
 			}
 		}
 
 		statuses = append(statuses, v1.NamespaceAccessAccountStatus{
 			Name:                sub.Name,
-			ServiceAccount:      saName,
-			Role:                role,
+			Kind:                item.kind,
+			ServiceAccount:      item.saName,
+			Role:                item.role,
 			State:               state,
 			ObservedRevokeNonce: obsNonce,
+			ExpiresAt:           sub.ExpiresAt.DeepCopy(),
 		})
 	}
 
-	if err := r.pruneRemovedAccounts(ctx, r.Client, accountsNS, ns, desiredSAs, desiredRBs); err != nil {
-		return nil, err
+	if err := r.pruneRemovedAccountsWithIndex(ctx, r.Client, true, accountsNS, ns, desiredSAs, desiredRBs); err != nil {
+		return nil, 0, err
 	}
-	if err := r.reconcileDelegateIssuance(ctx, na.Spec.DelegateIssuance, accountsNS, ns, managedSANames, adminSANames); err != nil {
-		return nil, err
+	if err := r.reconcileDelegateIssuance(ctx, na.Spec.DelegateIssuance, accountsNS, ns, managedSANames, adminSubjects); err != nil {
+		return nil, 0, err
 	}
-	return statuses, nil
+	return statuses, requeueAfter, nil
 }
 
 func (r *NamespaceAccessReconciler) ensureSubjectSA(
@@ -266,7 +444,7 @@ func (r *NamespaceAccessReconciler) ensureSubjectSA(
 	sub v1.NamespaceAccessSubject,
 	labels map[string]string,
 	prevObserved int64,
-) (int64, error) {
+) (int64, bool, error) {
 	reader := r.apiReader()
 	cur := &corev1.ServiceAccount{}
 	err := reader.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: saName}, cur)
@@ -289,29 +467,31 @@ func (r *NamespaceAccessReconciler) ensureSubjectSA(
 			AutomountServiceAccountToken: &automount,
 		}
 		if err := r.Create(ctx, desired); err != nil {
-			return 0, fmt.Errorf("create ServiceAccount %s/%s: %w", accountsNS, saName, err)
+			return 0, false, fmt.Errorf("create ServiceAccount %s/%s: %w", accountsNS, saName, err)
 		}
-		return sub.RevokeNonce, nil
+		return sub.RevokeNonce, false, nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	if cur.Labels[naming.LabelOwnerKind] != naming.OwnerKindNamespaceAccess ||
 		cur.Labels[naming.LabelAccessNamespace] != ns {
-		return 0, fmt.Errorf("ServiceAccount %s/%s is not owned by NamespaceAccess %s", accountsNS, saName, ns)
+		return 0, false, fmt.Errorf("ServiceAccount %s/%s is not owned by NamespaceAccess %s", accountsNS, saName, ns)
 	}
 
 	obs := max(prevObserved, identity.ParseGeneration(cur.Annotations[naming.AnnotationRevocationGeneration]))
+	rotated := false
 	if sub.RevokeNonce > obs {
-		rotated, _, rotErr := identity.RotateServiceAccountUID(
+		rotSA, _, rotErr := identity.RotateServiceAccountUID(
 			ctx, identity.NewClientSAStore(r.Client, reader), accountsNS, saName, identity.RotateOptions{},
 		)
 		if rotErr != nil {
-			return obs, rotErr
+			return obs, false, rotErr
 		}
-		cur = rotated
+		cur = rotSA
 		obs = sub.RevokeNonce
+		rotated = true
 	}
 
 	// Sync metadata (role label, suspended annotation, revocation generation) without replacing UID.
@@ -332,15 +512,32 @@ func (r *NamespaceAccessReconciler) ensureSubjectSA(
 	}
 	if !maps.Equal(cur.Labels, updated.Labels) || !maps.Equal(cur.Annotations, updated.Annotations) {
 		if err := r.Patch(ctx, updated, client.MergeFrom(cur)); err != nil {
-			return obs, fmt.Errorf("update ServiceAccount %s/%s metadata: %w", accountsNS, saName, err)
+			return obs, rotated, fmt.Errorf("update ServiceAccount %s/%s metadata: %w", accountsNS, saName, err)
 		}
 	}
-	return obs, nil
+	return obs, rotated, nil
+}
+
+func (r *NamespaceAccessReconciler) deleteOwnedServiceAccount(ctx context.Context, accountsNS, ns, saName string) error {
+	cur := &corev1.ServiceAccount{}
+	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: saName}, cur)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !namespaceAccessOwned(cur.Labels, ns) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, cur))
 }
 
 func (r *NamespaceAccessReconciler) ensureSubjectRoleBinding(
 	ctx context.Context,
-	ns, rbName, accountsNS, saName, clusterRole string,
+	ns, rbName string,
+	subject rbacv1.Subject,
+	clusterRole string,
 	labels map[string]string,
 ) error {
 	desired := &rbacv1.RoleBinding{
@@ -354,11 +551,7 @@ func (r *NamespaceAccessReconciler) ensureSubjectRoleBinding(
 			Kind:     "ClusterRole",
 			Name:     clusterRole,
 		},
-		Subjects: []rbacv1.Subject{{
-			Kind:      rbacv1.ServiceAccountKind,
-			Name:      saName,
-			Namespace: accountsNS,
-		}},
+		Subjects: []rbacv1.Subject{subject},
 	}
 	cur := &rbacv1.RoleBinding{}
 	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: ns, Name: rbName}, cur)
@@ -415,11 +608,27 @@ func (r *NamespaceAccessReconciler) pruneRemovedAccounts(
 	accountsNS, ns string,
 	desiredSAs, desiredRBs map[string]struct{},
 ) error {
+	useIndex := false
+	if reader != nil && r.Client != nil {
+		rt, ct := reflect.TypeOf(reader), reflect.TypeOf(r.Client)
+		if rt.Comparable() && ct.Comparable() {
+			useIndex = reader == r.Client
+		}
+	}
+	return r.pruneRemovedAccountsWithIndex(ctx, reader, useIndex, accountsNS, ns, desiredSAs, desiredRBs)
+}
+
+func (r *NamespaceAccessReconciler) pruneRemovedAccountsWithIndex(
+	ctx context.Context,
+	reader client.Reader,
+	useIndex bool,
+	accountsNS, ns string,
+	desiredSAs, desiredRBs map[string]struct{},
+) error {
 	match := client.MatchingLabels{
 		naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
 		naming.LabelAccessNamespace: ns,
 	}
-	useIndex := reader == r.Client
 	saList := &corev1.ServiceAccountList{}
 	var saErr error
 	if useIndex {
@@ -474,10 +683,11 @@ func (r *NamespaceAccessReconciler) reconcileDelegateIssuance(
 	ctx context.Context,
 	enabled bool,
 	accountsNS, ns string,
-	managedSAs, adminSAs []string,
+	managedSAs []string,
+	adminSubjects []rbacv1.Subject,
 ) error {
 	issuerName := naming.NamespaceIssuerRoleName(ns)
-	if !enabled || len(managedSAs) == 0 || len(adminSAs) == 0 {
+	if !enabled || len(managedSAs) == 0 || len(adminSubjects) == 0 {
 		if err := client.IgnoreNotFound(r.Delete(ctx, &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: issuerName, Namespace: accountsNS},
 		})); err != nil {
@@ -490,8 +700,17 @@ func (r *NamespaceAccessReconciler) reconcileDelegateIssuance(
 
 	sortedSAs := slices.Clone(managedSAs)
 	slices.Sort(sortedSAs)
-	sortedAdmins := slices.Clone(adminSAs)
-	slices.Sort(sortedAdmins)
+	subjects := slices.Clone(adminSubjects)
+	slices.SortFunc(subjects, func(a, b rbacv1.Subject) int {
+		if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	subjects = slices.Compact(subjects)
 
 	labels := map[string]string{
 		naming.LabelManagedBy:       naming.ManagedBy,
@@ -516,14 +735,6 @@ func (r *NamespaceAccessReconciler) reconcileDelegateIssuance(
 		return fmt.Errorf("apply delegated issuer Role %s/%s: %w", accountsNS, issuerName, err)
 	}
 
-	subjects := make([]rbacv1.Subject, 0, len(sortedAdmins))
-	for _, sa := range sortedAdmins {
-		subjects = append(subjects, rbacv1.Subject{
-			Kind:      rbacv1.ServiceAccountKind,
-			Name:      sa,
-			Namespace: accountsNS,
-		})
-	}
 	rb := &rbacv1.RoleBinding{
 		TypeMeta: metav1.TypeMeta{APIVersion: rbacAPIVersion, Kind: "RoleBinding"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -555,7 +766,7 @@ func (r *NamespaceAccessReconciler) revokeAll(ctx context.Context, ns string) er
 	if err := r.reconcileDelegateIssuance(ctx, false, r.accountsNamespace(), ns, nil, nil); err != nil {
 		return err
 	}
-	return r.pruneRemovedAccounts(ctx, r.apiReader(), r.accountsNamespace(), ns, nil, nil)
+	return r.pruneRemovedAccountsWithIndex(ctx, r.apiReader(), false, r.accountsNamespace(), ns, nil, nil)
 }
 
 func namespaceAccessLabels(ns, role string) map[string]string {
@@ -576,7 +787,7 @@ func (r *NamespaceAccessReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return nil
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.NamespaceAccess{}, builder.WithPredicates(specOrDeletionPredicate)).
+		For(&v1.NamespaceAccess{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
 		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&corev1.ServiceAccount{},
 			byAccessNamespace,

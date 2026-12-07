@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,9 +38,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/harbor"
+	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
+	"github.com/scclabs/workspace/pkg/registry"
 )
 
 // NamespaceRegistryReconciler enables self-service Harbor project provisioning
@@ -47,7 +49,8 @@ import (
 type NamespaceRegistryReconciler struct {
 	client.Client
 	APIReader               client.Reader
-	Harbor                  *harbor.Client
+	Harbor                  registry.Provider
+	Recorder                events.EventRecorder
 	WorkspaceEnabled        bool
 	PlatformNamespace       string
 	AccountsNamespace       string
@@ -59,6 +62,8 @@ type NamespaceRegistryReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceregistries,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceregistries/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespaceregistries/finalizers,verbs=update
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 func (r *NamespaceRegistryReconciler) apiReader() client.Reader {
 	if r.APIReader != nil {
@@ -105,11 +110,13 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	if !nr.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(nr, naming.FinalizerNamespaceRegistry) {
+			metrics.DeleteModularReady(naming.OwnerKindNamespaceRegistry, ns)
 			return ctrl.Result{}, nil
 		}
 		if err := r.finalize(ctx, nr, ns); err != nil {
 			return ctrl.Result{}, err
 		}
+		metrics.DeleteModularReady(naming.OwnerKindNamespaceRegistry, ns)
 		controllerutil.RemoveFinalizer(nr, naming.FinalizerNamespaceRegistry)
 		return ctrl.Result{}, r.Update(ctx, nr)
 	}
@@ -122,13 +129,14 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	orig := nr.DeepCopy()
 	nr.Status.ObservedGeneration = nr.Generation
 
-	if r.Harbor == nil {
+	if isNilRegistryProvider(r.Harbor) {
 		nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
 			Phase:   registryPhaseDisabled,
 			Message: "harbor integration is not enabled on this operator",
 		}
 		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionTrue,
 			reasonDisabled, nr.Status.Message)
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceRegistry, ns, true)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
@@ -139,6 +147,11 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, nr.Status.Message)
+		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
+			recordEventf(r.Recorder, nr, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
+				"Namespace %s is reserved by the platform", ns)
+		}
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceRegistry, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
@@ -147,6 +160,7 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, err
 	}
 	if !active {
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceRegistry, ns, false)
 		return ctrl.Result{}, nil
 	}
 
@@ -163,16 +177,18 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
 			reasonManagedByWorkspace, nr.Status.Message)
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceRegistry, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
 	requeueAfter, err := r.reconcileHarbor(ctx, nr, curNS)
+	ready := meta.IsStatusConditionTrue(nr.Status.Conditions, v1.ConditionReady)
+	metrics.ObserveModularReady(naming.OwnerKindNamespaceRegistry, ns, ready)
 	if err != nil {
 		_ = patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 		return ctrl.Result{}, err
 	}
-	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) &&
-		meta.IsStatusConditionTrue(nr.Status.Conditions, v1.ConditionReady) {
+	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) && ready {
 		log.Info("Reconciled NamespaceRegistry", "namespace", ns, "project", nr.Status.Project)
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
@@ -206,6 +222,7 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 	ctx context.Context, nr *v1.NamespaceRegistry, curNS *corev1.Namespace,
 ) (time.Duration, error) {
 	ns := curNS.Name
+	prevConflict := nr.Status.Phase == registryPhaseConflict
 	cfg := r.Harbor.Config()
 	projectName := r.Harbor.ProjectName(ns)
 	if reason, msg := validateHarborProjectName(projectName, cfg.PublicProject); reason != "" {
@@ -215,6 +232,10 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 			Message: msg,
 		}
 		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse, reason, msg)
+		if !prevConflict {
+			recordEventf(r.Recorder, nr, corev1.EventTypeWarning, reasonRegistryConflict, "ProvisionRegistry",
+				"Registry project %q rejected: %s", projectName, msg)
+		}
 		return registryConflictRetry, nil
 	}
 
@@ -223,7 +244,7 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 	if nr.Status.Project == projectName {
 		knownID = nr.Status.ProjectID
 	}
-	proj, err := r.Harbor.EnsureProject(ctx, harbor.EnsureProjectRequest{
+	proj, err := r.Harbor.EnsureProject(ctx, registry.EnsureProjectRequest{
 		Name:              projectName,
 		StorageQuotaBytes: cfg.StorageQuotaBytes,
 		Owner:             owner,
@@ -232,14 +253,18 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 		ClaimUnlabeled:    false,
 	})
 	if err != nil {
-		if errors.Is(err, harbor.ErrProjectConflict) {
+		if errors.Is(err, registry.ErrProjectConflict) {
 			nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
 				Phase:   registryPhaseConflict,
 				Project: projectName,
 				Message: err.Error(),
 			}
 			setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
-				"RegistryConflict", err.Error())
+				reasonRegistryConflict, err.Error())
+			if !prevConflict {
+				recordEventf(r.Recorder, nr, corev1.EventTypeWarning, reasonRegistryConflict, "ProvisionRegistry",
+					"Registry project %q conflict: %s", projectName, err.Error())
+			}
 			return registryConflictRetry, nil
 		}
 		nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
@@ -342,7 +367,7 @@ func (r *NamespaceRegistryReconciler) finalize(ctx context.Context, nr *v1.Names
 	if err := r.cleanupSecrets(ctx, ns, true); err != nil {
 		return err
 	}
-	if r.Harbor == nil || nr.Spec.DeletionPolicy != v1.DeletionDelete || nr.Status.Project == "" {
+	if isNilRegistryProvider(r.Harbor) || nr.Spec.DeletionPolicy != v1.DeletionDelete || nr.Status.Project == "" {
 		return nil
 	}
 	curNS := &corev1.Namespace{}
@@ -366,7 +391,7 @@ func (r *NamespaceRegistryReconciler) finalize(ctx context.Context, nr *v1.Names
 		return nil
 	}
 	if err := r.Harbor.DeleteProject(ctx, project); err != nil {
-		if errors.Is(err, harbor.ErrProjectNotEmpty) {
+		if errors.Is(err, registry.ErrProjectNotEmpty) {
 			log.Info("Retaining non-empty Harbor project for NamespaceRegistry", "namespace", ns, "project", project)
 			return nil
 		}
