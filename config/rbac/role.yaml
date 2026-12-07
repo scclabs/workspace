@@ -8,6 +8,7 @@ rules:
   - ""
   resources:
   - configmaps
+  - limitranges
   - namespaces
   - resourcequotas
   - secrets
@@ -50,6 +51,14 @@ rules:
   - update
   - watch
 - apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - apps
   resources:
   - deployments
@@ -63,6 +72,18 @@ rules:
   - jobs
   verbs:
   - get
+- apiGroups:
+  - cilium.io
+  resources:
+  - ciliumnetworkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - jobset.x-k8s.io
   resources:
@@ -99,6 +120,7 @@ rules:
   - cohorts
   - localqueues
   - resourceflavors
+  - topologies
   verbs:
   - create
   - delete
@@ -113,6 +135,18 @@ rules:
   - leaderworkersets
   verbs:
   - get
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - obs.scclabs.dev
   resources:
@@ -131,14 +165,6 @@ rules:
   - rayjobs
   verbs:
   - get
-- apiGroups:
-  - rbac.authorization.k8s.io
-  resourceNames:
-  - workspace-admin
-  resources:
-  - clusterroles
-  verbs:
-  - bind
 - apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:
@@ -167,6 +193,9 @@ rules:
   - priorityclasses
   verbs:
   - create
+  - get
+  - list
+  - watch
 - apiGroups:
   - storage.k8s.io
   resources:

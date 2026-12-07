@@ -63,6 +63,16 @@ spec:
               NamespaceQueueSpec configures Kueue queues, hardware pool access, and default
               admission queue/instance-type metadata for a Kubernetes Namespace (1:1 mapped by metadata.name).
             properties:
+              cohort:
+                description: |-
+                  cohort optionally assigns this namespace's ClusterQueues to an intermediate department
+                  Kueue Cohort (parented under root-gpu-pool) instead of directly under root-gpu-pool.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+                x-kubernetes-validations:
+                - message: cohort must not be the reserved root cohort 'root-gpu-pool'
+                  rule: self != 'root-gpu-pool'
               defaultInstanceType:
                 description: |-
                   defaultInstanceType optionally names a fallback InstanceType projected onto the
@@ -79,6 +89,14 @@ spec:
                 - ondemand
                 - spot
                 type: string
+              fairSharingWeight:
+                description: |-
+                  fairSharingWeight optionally sets the Kueue FairSharing weight for this namespace's
+                  ClusterQueues within its cohort (higher weight receives proportionally more borrowed quota).
+                format: int32
+                maximum: 10000
+                minimum: 1
+                type: integer
               guarantees:
                 description: |-
                   guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
@@ -132,6 +150,11 @@ spec:
                 - Strict
                 - Optional
                 type: string
+              maxExecutionTime:
+                description: |-
+                  maxExecutionTime optionally sets the default maximum workload execution time for the
+                  ondemand queue (and fallback for spot when spot.maxExecutionTime is unset).
+                type: string
               ondemandEnabled:
                 description: |-
                   ondemandEnabled controls whether this namespace receives a managed "ondemand" queue.
@@ -159,11 +182,30 @@ spec:
                     description: enabled controls whether the namespace receives a
                       managed "spot" queue (defaults to true).
                     type: boolean
+                  maxExecutionTime:
+                    description: |-
+                      maxExecutionTime optionally sets the default maximum workload execution time for the spot queue
+                      (projected to workloads via kueue.x-k8s.io/max-exec-time-seconds when omitted).
+                    type: string
                 type: object
+                x-kubernetes-validations:
+                - message: spot.maxExecutionTime must be a positive duration of at
+                    least 1s
+                  rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                    >= duration(''1s'')'
               suspend:
-                description: 'suspend freezes compute queues by setting stopPolicy:
-                  Hold on every managed ClusterQueue.'
+                description: suspend freezes compute queues by setting stopPolicy
+                  on every managed ClusterQueue.
                 type: boolean
+              suspendPolicy:
+                default: Hold
+                description: |-
+                  suspendPolicy selects the Kueue ClusterQueue stopPolicy when suspend is true:
+                  Hold (default, blocks new admissions) or HoldAndDrain (also evicts running workloads).
+                enum:
+                - Hold
+                - HoldAndDrain
+                type: string
             type: object
             x-kubernetes-validations:
             - message: at least one of ondemand or spot queue must be enabled
@@ -174,6 +216,12 @@ spec:
                 == ''ondemand'' && (!has(self.ondemandEnabled) || self.ondemandEnabled))
                 || (self.defaultQueue == ''spot'' && (!has(self.spot) || !has(self.spot.enabled)
                 || self.spot.enabled))'
+            - message: guarantees cannot be configured when ondemandEnabled is false
+              rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.guarantees)
+                && size(self.guarantees) > 0)'
+            - message: maxExecutionTime must be a positive duration of at least 1s
+              rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                >= duration(''1s'')'
           status:
             description: NamespaceQueueStatus defines the observed Kueue queue state
               of a NamespaceQueue.

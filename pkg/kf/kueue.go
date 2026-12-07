@@ -2,7 +2,9 @@ package kf
 
 import (
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -19,6 +21,7 @@ const (
 	policyLowerPriority    = "LowerPriority"
 	queueStateOpen         = "Open"
 	queueStateSuspended    = "Suspended"
+	valueTrue              = "true"
 	keyClusterQueue        = "clusterQueue"
 	keyCoveredResources    = "coveredResources"
 	keyFlavors             = "flavors"
@@ -34,14 +37,30 @@ const (
 	keyReclaimWithinCohort = "reclaimWithinCohort"
 	keyBorrowWithinCohort  = "borrowWithinCohort"
 	keyResourceGroups      = "resourceGroups"
+	keyFairSharing         = "fairSharing"
+	keyWeight              = "weight"
+	keyParentName          = "parentName"
+	keyTopologyName        = "topologyName"
+	keyLevels              = "levels"
+	keyNodeLabel           = "nodeLabel"
+	keyStopPolicy          = "stopPolicy"
+	keyCohortName          = "cohortName"
 )
 
 // FlavorQuota declares one ordered ResourceFlavor quota entry inside a projected ClusterQueue or Cohort.
 type FlavorQuota struct {
 	Name           string
+	GPUResource    string
 	NominalGPU     int32
 	BorrowLimitPtr *int32
 	LendingLimit   *int32
+}
+
+func (fq FlavorQuota) effectiveGPUResource() string {
+	if r := strings.TrimSpace(fq.GPUResource); r != "" {
+		return r
+	}
+	return string(instancetype.ResourceGPU)
 }
 
 // ClusterQueueOptions configures Kueue ClusterQueue projection for one NamespaceQueue lane.
@@ -52,11 +71,14 @@ type ClusterQueueOptions struct {
 	QueueClass                 string
 	Flavors                    []FlavorQuota
 	Suspend                    bool
+	StopPolicy                 string
+	FairSharingWeight          *int32
 	WithinClusterQueue         string
 	ReclaimWithinCohort        string
 	BorrowWithinCohortPolicy   string
 	BorrowMaxPriorityThreshold *int32
 	ExtraResources             []string
+	GPUResources               []string
 	OwnerReferences            []any
 }
 
@@ -72,64 +94,129 @@ var baseUncappedResources = []uncappedResource{
 	{"ephemeral-storage", "1Ei"},
 }
 
-func mergedUncappedResources(extra []string) []uncappedResource {
-	if len(extra) == 0 {
-		return baseUncappedResources
+type resourceLayout struct {
+	managedGPUs []string
+	uncapped    []uncappedResource
+}
+
+func resolveResourceLayout(flavors []FlavorQuota, gpuResources, extra []string) resourceLayout {
+	defaultGPU := string(instancetype.ResourceGPU)
+	managedSet := map[string]bool{defaultGPU: true}
+	var otherGPUs []string
+	addManagedGPU := func(raw string) {
+		res := strings.TrimSpace(raw)
+		if res == "" || managedSet[res] {
+			return
+		}
+		managedSet[res] = true
+		otherGPUs = append(otherGPUs, res)
 	}
-	seen := map[string]bool{
-		string(instancetype.ResourceGPU): true,
+	for _, fq := range flavors {
+		if r := strings.TrimSpace(fq.GPUResource); r != "" {
+			addManagedGPU(r)
+		}
 	}
-	out := make([]uncappedResource, 0, len(baseUncappedResources)+len(extra))
+	for _, raw := range gpuResources {
+		res := strings.TrimSpace(raw)
+		if res == "" || managedSet[res] || instancetype.IsMIGResourceName(corev1.ResourceName(res)) {
+			continue
+		}
+		addManagedGPU(res)
+	}
+	for _, raw := range extra {
+		res := strings.TrimSpace(raw)
+		if res == "" || managedSet[res] {
+			continue
+		}
+		rn := corev1.ResourceName(res)
+		if instancetype.IsGPUResourceName(rn) && !instancetype.IsMIGResourceName(rn) {
+			addManagedGPU(res)
+		}
+	}
+	slices.Sort(otherGPUs)
+	managedGPUs := make([]string, 0, 1+len(otherGPUs))
+	managedGPUs = append(managedGPUs, defaultGPU)
+	managedGPUs = append(managedGPUs, otherGPUs...)
+
+	seen := maps.Clone(managedSet)
+	uncapped := make([]uncappedResource, 0, len(baseUncappedResources)+len(gpuResources)+len(extra))
 	for _, u := range baseUncappedResources {
+		if seen[u.name] {
+			continue
+		}
 		seen[u.name] = true
-		out = append(out, u)
+		uncapped = append(uncapped, u)
 	}
 	var added []string
-	for _, name := range extra {
-		name = strings.TrimSpace(name)
+	addExtra := func(raw string) {
+		name := strings.TrimSpace(raw)
 		if name == "" || seen[name] {
-			continue
+			return
 		}
 		seen[name] = true
 		added = append(added, name)
 	}
+	for _, raw := range gpuResources {
+		addExtra(raw)
+	}
+	for _, raw := range extra {
+		addExtra(raw)
+	}
 	slices.Sort(added)
 	for _, name := range added {
-		out = append(out, uncappedResource{name: name, quota: "1000000"})
+		uncapped = append(uncapped, uncappedResource{name: name, quota: "1000000"})
 	}
-	return out
+
+	return resourceLayout{
+		managedGPUs: managedGPUs,
+		uncapped:    uncapped,
+	}
 }
 
-func coveredResourcesList(extra []string) []any {
-	uncapped := mergedUncappedResources(extra)
-	covered := make([]any, 0, 1+len(uncapped))
-	covered = append(covered, string(instancetype.ResourceGPU))
-	for _, u := range uncapped {
+func coveredResourcesList(layout resourceLayout) []any {
+	covered := make([]any, 0, len(layout.managedGPUs)+len(layout.uncapped))
+	for _, g := range layout.managedGPUs {
+		covered = append(covered, g)
+	}
+	for _, u := range layout.uncapped {
 		covered = append(covered, u.name)
 	}
 	return covered
 }
 
-func buildFlavorObjects(flavors []FlavorQuota, extra []string, includeLimits bool) []any {
-	uncapped := mergedUncappedResources(extra)
+func buildFlavorObjects(flavors []FlavorQuota, layout resourceLayout, includeLimits bool) []any {
 	out := make([]any, 0, len(flavors))
 	for _, fq := range flavors {
+		primaryGPU := fq.effectiveGPUResource()
 		nom := max(fq.NominalGPU, 0)
-		gpuQuota := map[string]any{
-			naming.KeyName:  string(instancetype.ResourceGPU),
-			keyNominalQuota: int64(nom),
-		}
-		if includeLimits {
-			if fq.BorrowLimitPtr != nil && *fq.BorrowLimitPtr >= 0 {
-				gpuQuota[keyBorrowingLimit] = int64(*fq.BorrowLimitPtr)
+		resources := make([]any, 0, len(layout.managedGPUs)+len(layout.uncapped))
+		for _, gpuRes := range layout.managedGPUs {
+			if gpuRes == primaryGPU {
+				gpuQuota := map[string]any{
+					naming.KeyName:  gpuRes,
+					keyNominalQuota: int64(nom),
+				}
+				if includeLimits {
+					if fq.BorrowLimitPtr != nil && *fq.BorrowLimitPtr >= 0 {
+						gpuQuota[keyBorrowingLimit] = int64(*fq.BorrowLimitPtr)
+					}
+					if fq.LendingLimit != nil && *fq.LendingLimit >= 0 {
+						gpuQuota[keyLendingLimit] = int64(*fq.LendingLimit)
+					}
+				}
+				resources = append(resources, gpuQuota)
+				continue
 			}
-			if fq.LendingLimit != nil && *fq.LendingLimit >= 0 {
-				gpuQuota[keyLendingLimit] = int64(*fq.LendingLimit)
+			otherQuota := map[string]any{
+				naming.KeyName:  gpuRes,
+				keyNominalQuota: int64(0),
 			}
+			if includeLimits {
+				otherQuota[keyBorrowingLimit] = int64(0)
+			}
+			resources = append(resources, otherQuota)
 		}
-		resources := make([]any, 0, 1+len(uncapped))
-		resources = append(resources, gpuQuota)
-		for _, u := range uncapped {
+		for _, u := range layout.uncapped {
 			resources = append(resources, map[string]any{
 				naming.KeyName:  u.name,
 				keyNominalQuota: u.quota,
@@ -148,6 +235,17 @@ func ResourceFlavorWithTaints(
 	flavorName, poolName string,
 	nodeLabels map[string]string,
 	taints []v1.ResourcePoolTaint,
+) *unstructured.Unstructured {
+	return ResourceFlavorWithTopology(flavorName, poolName, nodeLabels, taints, "")
+}
+
+// ResourceFlavorWithTopology builds a Kueue ResourceFlavor with nodeLabels, matching
+// nodeTaints/tolerations, and an optional Topology-Aware Scheduling topologyName.
+func ResourceFlavorWithTopology(
+	flavorName, poolName string,
+	nodeLabels map[string]string,
+	taints []v1.ResourcePoolTaint,
+	topologyName string,
 ) *unstructured.Unstructured {
 	labels := map[string]any{
 		naming.LabelManagedBy: naming.ManagedBy,
@@ -192,6 +290,9 @@ func ResourceFlavorWithTaints(
 		spec["nodeTaints"] = nt
 		spec["tolerations"] = tols
 	}
+	if topo := strings.TrimSpace(topologyName); topo != "" {
+		spec[keyTopologyName] = topo
+	}
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: map[string]any{
 			naming.KeyName:   flavorName,
@@ -203,15 +304,54 @@ func ResourceFlavorWithTaints(
 	return u
 }
 
+// Topology builds a Kueue v1beta2 Topology CR for Topology-Aware Scheduling.
+func Topology(name string, levels []string) *unstructured.Unstructured {
+	levelObjs := make([]any, 0, len(levels))
+	for _, lvl := range levels {
+		lvl = strings.TrimSpace(lvl)
+		if lvl == "" {
+			continue
+		}
+		levelObjs = append(levelObjs, map[string]any{
+			keyNodeLabel: lvl,
+		})
+	}
+	u := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName: name,
+			naming.KeyLabels: map[string]any{
+				naming.LabelManagedBy: naming.ManagedBy,
+			},
+		},
+		naming.KeySpec: map[string]any{
+			keyLevels: levelObjs,
+		},
+	}}
+	u.SetGroupVersionKind(TopologyGVK)
+	return u
+}
+
 // RootCohort builds the cluster-wide Kueue Cohort carrying elastic capacity.
 func RootCohort(name string, flavors []FlavorQuota, extraResources ...string) *unstructured.Unstructured {
+	return RootCohortWithResources(name, flavors, nil, extraResources)
+}
+
+// RootCohortWithResources builds the cluster-wide Kueue Cohort carrying elastic capacity
+// with explicit multi-vendor GPU and extra (RDMA/MIG) resource coverage.
+func RootCohortWithResources(
+	name string,
+	flavors []FlavorQuota,
+	gpuResources []string,
+	extraResources []string,
+) *unstructured.Unstructured {
 	spec := map[string]any{
 		keyResourceGroups: []any{},
 	}
 	if len(flavors) > 0 {
+		layout := resolveResourceLayout(flavors, gpuResources, extraResources)
 		spec[keyResourceGroups] = []any{map[string]any{
-			keyCoveredResources: coveredResourcesList(extraResources),
-			keyFlavors:          buildFlavorObjects(flavors, extraResources, false),
+			keyCoveredResources: coveredResourcesList(layout),
+			keyFlavors:          buildFlavorObjects(flavors, layout, false),
 		}}
 	}
 	u := &unstructured.Unstructured{Object: map[string]any{
@@ -219,6 +359,31 @@ func RootCohort(name string, flavors []FlavorQuota, extraResources ...string) *u
 			naming.KeyName: name,
 			naming.KeyLabels: map[string]any{
 				naming.LabelManagedBy: naming.ManagedBy,
+			},
+		},
+		naming.KeySpec: spec,
+	}}
+	u.SetGroupVersionKind(CohortGVK)
+	return u
+}
+
+// DepartmentCohort builds an intermediate department Kueue Cohort parented under parentName.
+func DepartmentCohort(name, parentName string, fairSharingWeight *int32) *unstructured.Unstructured {
+	spec := map[string]any{}
+	if parentName != "" {
+		spec[keyParentName] = parentName
+	}
+	if fairSharingWeight != nil && *fairSharingWeight > 0 {
+		spec[keyFairSharing] = map[string]any{
+			keyWeight: strconv.Itoa(int(*fairSharingWeight)),
+		}
+	}
+	u := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName: name,
+			naming.KeyLabels: map[string]any{
+				naming.LabelManagedBy:     naming.ManagedBy,
+				naming.LabelCohortManaged: valueTrue,
 			},
 		},
 		naming.KeySpec: spec,
@@ -267,13 +432,14 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 		metaObj["ownerReferences"] = opts.OwnerReferences
 	}
 
+	layout := resolveResourceLayout(opts.Flavors, opts.GPUResources, opts.ExtraResources)
 	spec := map[string]any{
 		keyNamespaceSelector: map[string]any{
 			keyMatchLabels: map[string]any{corev1.LabelMetadataName: opts.Namespace},
 		},
 		keyResourceGroups: []any{map[string]any{
-			keyCoveredResources: coveredResourcesList(opts.ExtraResources),
-			keyFlavors:          buildFlavorObjects(opts.Flavors, opts.ExtraResources, true),
+			keyCoveredResources: coveredResourcesList(layout),
+			keyFlavors:          buildFlavorObjects(opts.Flavors, layout, true),
 		}},
 		keyQueueingStrategy: "BestEffortFIFO",
 		keyPreemption: map[string]any{
@@ -283,10 +449,19 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 		},
 	}
 	if opts.Cohort != "" {
-		spec["cohortName"] = opts.Cohort
+		spec[keyCohortName] = opts.Cohort
+	}
+	if opts.FairSharingWeight != nil && *opts.FairSharingWeight > 0 {
+		spec[keyFairSharing] = map[string]any{
+			keyWeight: strconv.Itoa(int(*opts.FairSharingWeight)),
+		}
 	}
 	if opts.Suspend {
-		spec["stopPolicy"] = "Hold"
+		stopPolicy := string(v1.SuspendPolicyHold)
+		if opts.StopPolicy == string(v1.SuspendPolicyHoldAndDrain) {
+			stopPolicy = string(v1.SuspendPolicyHoldAndDrain)
+		}
+		spec[keyStopPolicy] = stopPolicy
 	}
 
 	u := &unstructured.Unstructured{Object: map[string]any{
@@ -326,7 +501,7 @@ func LocalQueue(
 
 // QueueState projects a ClusterQueue stopPolicy onto QueueStatus.State.
 func QueueState(stopPolicy string) string {
-	if stopPolicy == "Hold" || stopPolicy == "HoldAndDrain" {
+	if stopPolicy == string(v1.SuspendPolicyHold) || stopPolicy == string(v1.SuspendPolicyHoldAndDrain) {
 		return queueStateSuspended
 	}
 	return queueStateOpen
@@ -353,6 +528,12 @@ func parseUnstructuredGPUQty(raw any) int32 {
 // ExtractClusterQueueFlavorUsage returns active GPU allocations or reservations keyed
 // by Kueue ResourceFlavor name from a live ClusterQueue unstructured status map.
 func ExtractClusterQueueFlavorUsage(cq *unstructured.Unstructured) map[string]int32 {
+	return ExtractClusterQueueFlavorUsageWithGPU(cq)
+}
+
+// ExtractClusterQueueFlavorUsageWithGPU returns active GPU allocations or reservations keyed
+// by Kueue ResourceFlavor name, recognizing NVIDIA, generic multi-vendor, MIG, and extra GPU resources.
+func ExtractClusterQueueFlavorUsageWithGPU(cq *unstructured.Unstructured, extraGPUs ...string) map[string]int32 {
 	if cq == nil {
 		return nil
 	}
@@ -376,7 +557,12 @@ func ExtractClusterQueueFlavorUsage(cq *unstructured.Unstructured) map[string]in
 			var fSum int32
 			for _, r := range resList {
 				rm, ok := r.(map[string]any)
-				if !ok || rm[naming.KeyName] != string(instancetype.ResourceGPU) {
+				if !ok || rm[naming.KeyName] == nil {
+					continue
+				}
+				resName := corev1.ResourceName(strings.TrimSpace(fmt.Sprint(rm[naming.KeyName])))
+				if !instancetype.IsGPUResourceNameWithExtra(resName, extraGPUs) &&
+					!instancetype.IsMIGResourceName(resName) {
 					continue
 				}
 				fSum += parseUnstructuredGPUQty(rm["total"])

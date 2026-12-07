@@ -1,0 +1,392 @@
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- $imgPol := $adm.imagePolicy | default dict }}
+{{- if $imgPol.enabled }}
+{{- $registries := $imgPol.allowedRegistries | default list }}
+{{- $forbidLatest := $imgPol.forbidLatestTag | default false }}
+{{- if and (eq (len $registries) 0) (not $forbidLatest) }}
+{{- fail "admissionPolicy.imagePolicy.enabled=true requires non-empty admissionPolicy.imagePolicy.allowedRegistries or admissionPolicy.imagePolicy.forbidLatestTag=true" }}
+{{- end }}
+{{- $registriesCEL := include "workspace.imagePolicyRegistriesCEL" . }}
+{{- $actions := $imgPol.actions | default (list "Deny") }}
+{{- $failurePolicy := $adm.failurePolicy | default "Fail" }}
+{{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $isBasic := eq (include "workspace.isBasicProfile" .) "true" }}
+{{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "image-policy" "context" $) }}
+{{- $workloadPolicyName := include "workspace.resourceName" (dict "suffix" "workload-image-policy" "context" $) }}
+{{- /*
+Optional tenant container image allowlist and tag hygiene policy for Pods
+(including pods/ephemeralcontainers), top-level workload controllers, and (in
+profile=ai) DevBox CRs in Workspace-managed namespaces. Opt-in via
+admissionPolicy.imagePolicy.enabled.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $failurePolicy }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods", "pods/ephemeralcontainers"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  {{- if not $isBasic }}
+  - name: not-helper-pod
+    expression: >-
+      !(request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
+        has(object.metadata.labels) &&
+        object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper' &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job'))
+  {{- end }}
+  - name: not-kubelet
+    expression: "!request.userInfo.username.startsWith('system:node:')"
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: isVerifiedPlatformPod
+    {{- if $isBasic }}
+    expression: "false"
+    {{- else }}
+    expression: >-
+      request.userInfo.username in [
+        'system:serviceaccount:kube-system:replicaset-controller',
+        'system:serviceaccount:kube-system:statefulset-controller',
+        'system:serviceaccount:kube-system:daemonset-controller'
+      ] &&
+      has(object.metadata.annotations) &&
+      object.metadata.annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true' &&
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller &&
+        o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet'])
+    {{- end }}
+  - name: images
+    expression: >-
+      object.spec.containers.map(c, has(c.image) ? c.image : '') +
+      (has(object.spec.initContainers) ? object.spec.initContainers.map(c, has(c.image) ? c.image : '') : []) +
+      (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, has(c.image) ? c.image : '') : [])
+  - name: oldImages
+    expression: >-
+      variables.isCreate ? [] : (
+        oldObject.spec.containers.map(c, has(c.image) ? c.image : '') +
+        (has(oldObject.spec.initContainers) ? oldObject.spec.initContainers.map(c, has(c.image) ? c.image : '') : []) +
+        (has(oldObject.spec.ephemeralContainers) ? oldObject.spec.ephemeralContainers.map(c, has(c.image) ? c.image : '') : [])
+      )
+  validations:
+  {{- if gt (len $registries) 0 }}
+  - expression: >-
+      variables.isVerifiedPlatformPod ||
+      variables.images.all(img,
+        (!variables.isCreate && img in variables.oldImages) ||
+        [{{ $registriesCEL }}].exists(p,
+          p.endsWith('/') ? img.startsWith(p) : (img == p || img.startsWith(p + '/') || img.startsWith(p + ':') || img.startsWith(p + '@'))))
+    message: "Container image must come from an allowed registry prefix ({{ join ", " $registries }})"
+    reason: Forbidden
+  {{- end }}
+  {{- if $forbidLatest }}
+  - expression: >-
+      variables.isVerifiedPlatformPod ||
+      variables.images.all(img,
+        (!variables.isCreate && img in variables.oldImages) ||
+        (img.contains('@sha256:') && !img.endsWith('@sha256:')) ||
+        (!img.endsWith(':latest') && !img.endsWith(':') && img.lastIndexOf(':') > img.lastIndexOf('/')))
+    message: "Container image must specify an immutable digest (@sha256:...) or an explicit non-latest tag"
+    reason: Forbidden
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "image-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "image-policy-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $workloadPolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $failurePolicy }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["batch"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobs", "cronjobs"]
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  - name: not-deployment-controller-replicaset
+    expression: >-
+      !(request.userInfo.username == 'system:serviceaccount:kube-system:deployment-controller' &&
+        object.kind == 'ReplicaSet' &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Deployment'))
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: podSpec
+    expression: "object.kind == 'CronJob' ? dyn(object).spec.jobTemplate.spec.template.spec : dyn(object).spec.template.spec"
+  - name: oldPodSpec
+    expression: "variables.isCreate ? dyn({}) : (oldObject.kind == 'CronJob' ? dyn(oldObject).spec.jobTemplate.spec.template.spec : dyn(oldObject).spec.template.spec)"
+  - name: images
+    expression: >-
+      (has(variables.podSpec.containers) ? variables.podSpec.containers.map(c, has(c.image) ? string(c.image) : '') : []) +
+      (has(variables.podSpec.initContainers) ? variables.podSpec.initContainers.map(c, has(c.image) ? string(c.image) : '') : []) +
+      (has(variables.podSpec.ephemeralContainers) ? variables.podSpec.ephemeralContainers.map(c, has(c.image) ? string(c.image) : '') : [])
+  - name: oldImages
+    expression: >-
+      variables.isCreate ? [] : (
+        (has(variables.oldPodSpec.containers) ? variables.oldPodSpec.containers.map(c, has(c.image) ? string(c.image) : '') : []) +
+        (has(variables.oldPodSpec.initContainers) ? variables.oldPodSpec.initContainers.map(c, has(c.image) ? string(c.image) : '') : []) +
+        (has(variables.oldPodSpec.ephemeralContainers) ? variables.oldPodSpec.ephemeralContainers.map(c, has(c.image) ? string(c.image) : '') : [])
+      )
+  validations:
+  {{- if gt (len $registries) 0 }}
+  - expression: >-
+      variables.images.all(img,
+        (!variables.isCreate && img in variables.oldImages) ||
+        [{{ $registriesCEL }}].exists(p,
+          p.endsWith('/') ? img.startsWith(p) : (img == p || img.startsWith(p + '/') || img.startsWith(p + ':') || img.startsWith(p + '@'))))
+    message: "Container image must come from an allowed registry prefix ({{ join ", " $registries }})"
+    reason: Forbidden
+  {{- end }}
+  {{- if $forbidLatest }}
+  - expression: >-
+      variables.images.all(img,
+        (!variables.isCreate && img in variables.oldImages) ||
+        (img.contains('@sha256:') && !img.endsWith('@sha256:')) ||
+        (!img.endsWith(':latest') && !img.endsWith(':') && img.lastIndexOf(':') > img.lastIndexOf('/')))
+    message: "Container image must specify an immutable digest (@sha256:...) or an explicit non-latest tag"
+    reason: Forbidden
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "workload-image-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $workloadPolicyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "workload-image-policy-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $workloadPolicyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
+{{- if not $isBasic }}
+{{- $devboxPolicyName := include "workspace.resourceName" (dict "suffix" "devbox-image-policy" "context" $) }}
+---
+{{- /*
+Prevents confused-deputy bypass of image-policy via DevBox CRs whose Pods are
+reconciled by the trusted devbox-system controller in profile=ai.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $devboxPolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $failurePolicy }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["devbox.scclabs.dev"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["devboxes"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: image
+    expression: "(has(object.spec) && has(object.spec.image) && type(object.spec.image) == string) ? string(object.spec.image) : ''"
+  - name: oldImage
+    expression: "(!variables.isCreate && has(oldObject.spec) && has(oldObject.spec.image) && type(oldObject.spec.image) == string) ? string(oldObject.spec.image) : ''"
+  validations:
+  {{- if gt (len $registries) 0 }}
+  - expression: >-
+      variables.image == '' ||
+      (!variables.isCreate && variables.image == variables.oldImage) ||
+      [{{ $registriesCEL }}].exists(p,
+        p.endsWith('/') ? variables.image.startsWith(p) : (variables.image == p || variables.image.startsWith(p + '/') || variables.image.startsWith(p + ':') || variables.image.startsWith(p + '@')))
+    message: "DevBox image must come from an allowed registry prefix ({{ join ", " $registries }})"
+    reason: Forbidden
+  {{- end }}
+  {{- if $forbidLatest }}
+  - expression: >-
+      variables.image == '' ||
+      (!variables.isCreate && variables.image == variables.oldImage) ||
+      (variables.image.contains('@sha256:') && !variables.image.endsWith('@sha256:')) ||
+      (!variables.image.endsWith(':latest') && !variables.image.endsWith(':') && variables.image.lastIndexOf(':') > variables.image.lastIndexOf('/'))
+    message: "DevBox image must specify an immutable digest (@sha256:...) or an explicit non-latest tag"
+    reason: Forbidden
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-image-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $devboxPolicyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-image-policy-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $devboxPolicyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
+{{- end }}
+{{- end }}

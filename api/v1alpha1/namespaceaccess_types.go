@@ -21,14 +21,33 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// NamespaceAccessSubject declares one Tier 2 tenant account scoped to a Namespace.
+// Supported RBAC subject kinds for NamespaceAccessSubject.Kind.
+const (
+	// AccessSubjectKindServiceAccount provisions a managed Tier 2 ServiceAccount in accountsNamespace.
+	AccessSubjectKindServiceAccount = "ServiceAccount"
+	// AccessSubjectKindUser binds an external/OIDC Kubernetes User directly via RoleBinding.
+	AccessSubjectKindUser = "User"
+	// AccessSubjectKindGroup binds an external/OIDC Kubernetes Group directly via RoleBinding.
+	AccessSubjectKindGroup = "Group"
+)
+
+// NamespaceAccessSubject declares one Tier 2 tenant subject (ServiceAccount, User, or Group)
+// scoped to a Namespace.
 // +kubebuilder:validation:XValidation:rule="(!has(self.revokeNonce) ? 0 : self.revokeNonce) >= (!has(oldSelf.revokeNonce) ? 0 : oldSelf.revokeNonce)",message="revokeNonce must be monotonically non-decreasing"
+// +kubebuilder:validation:XValidation:rule="(!has(self.kind) || size(self.kind) == 0 || self.kind == 'ServiceAccount') ? (size(self.name) <= 63 && self.name.matches('^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$')) : (size(self.name) > 0 && !self.name.contains(' '))",message="ServiceAccount subject name must be <= 63 chars matching ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$; User/Group name must be non-empty without whitespace"
+// +kubebuilder:validation:XValidation:rule="(!has(self.kind) || size(self.kind) == 0 || self.kind == 'ServiceAccount') || (!has(self.revokeNonce) || self.revokeNonce == 0)",message="revokeNonce is only supported for ServiceAccount subjects"
+// +kubebuilder:validation:XValidation:rule="(!has(self.kind) || size(self.kind) == 0 || self.kind == 'ServiceAccount') || !self.name.startsWith('system:')",message="User and Group subject names must not start with reserved 'system:' prefix"
 type NamespaceAccessSubject struct {
-	// name is the logical subject identifier (e.g. "alice" or "ci-bot").
+	// kind selects the RBAC subject kind: ServiceAccount (default), User, or Group.
+	// +kubebuilder:validation:Enum=ServiceAccount;User;Group
+	// +kubebuilder:default=ServiceAccount
+	// +optional
+	Kind string `json:"kind,omitempty"`
+	// name is the logical subject identifier (e.g. "alice", "ci-bot", "alice@example.com", or "oidc:ml-team").
 	// +required
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$"
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^[^[:space:][:cntrl:]]+$"
 	Name string `json:"name"`
 	// role selects the tenant ClusterRole bound in the target Namespace: runner (default), admin, or view.
 	// +kubebuilder:validation:Enum=runner;admin;view
@@ -39,16 +58,21 @@ type NamespaceAccessSubject struct {
 	// +optional
 	Suspended bool `json:"suspended,omitempty"`
 	// revokeNonce triggers ServiceAccount UID rotation (invalidating all previously issued JWTs)
-	// whenever incremented above status.accounts[].observedRevokeNonce.
+	// whenever incremented above status.accounts[].observedRevokeNonce. Only valid when kind is ServiceAccount.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	RevokeNonce int64 `json:"revokeNonce,omitempty"`
+	// expiresAt optionally sets an expiration timestamp after which this subject's RoleBinding
+	// is revoked and its status state becomes Expired.
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
 // NamespaceAccessSpec declares Tier 2 tenant accounts and optional delegated token issuance
 // for a single Kubernetes Namespace (1:1 mapped by metadata.name).
 type NamespaceAccessSpec struct {
-	// subjects declares the Tier 2 tenant ServiceAccounts and RoleBindings managed for this Namespace.
+	// subjects declares the Tier 2 tenant ServiceAccounts, OIDC Users, and Groups bound for this Namespace.
+	// Entries are keyed by name for Server-Side Apply compatibility.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
@@ -64,15 +88,23 @@ type NamespaceAccessSpec struct {
 type NamespaceAccessAccountStatus struct {
 	// name is the logical subject name from spec.subjects.
 	Name string `json:"name"`
-	// serviceAccount is the managed ServiceAccount name in the accounts namespace (wsn-<ns>-<subject>).
-	ServiceAccount string `json:"serviceAccount"`
+	// kind is the RBAC subject kind (ServiceAccount | User | Group).
+	// +optional
+	Kind string `json:"kind,omitempty"`
+	// serviceAccount is the managed ServiceAccount name in the accounts namespace (wsn-<ns>-<subject>),
+	// populated only when kind is ServiceAccount.
+	// +optional
+	ServiceAccount string `json:"serviceAccount,omitempty"`
 	// role is the active bound tenant role (runner | admin | view).
 	Role string `json:"role"`
-	// state is Active or Suspended.
+	// state is Active, Suspended, or Expired.
 	State string `json:"state"`
 	// observedRevokeNonce records the highest revokeNonce applied via UID rotation.
 	// +optional
 	ObservedRevokeNonce int64 `json:"observedRevokeNonce,omitempty"`
+	// expiresAt mirrors the configured expiration timestamp, if any.
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
 // NamespaceAccessStatus defines the observed state of NamespaceAccess.

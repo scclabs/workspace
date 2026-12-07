@@ -317,6 +317,20 @@ admissionPolicy:
     - system:serviceaccount:spiderpool:multus
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
   failurePolicy: Fail
+  # Optional tenant container image allowlist and tag hygiene policy (opt-in so
+  # existing clusters are not unexpectedly blocked on upgrade).
+  imagePolicy:
+    # Set true with non-empty allowedRegistries and/or forbidLatestTag=true.
+    enabled: false
+    # Allowed registry or repository prefixes (e.g. ["harbor.example.com/", "nvcr.io/"]).
+    # When non-empty, every container, initContainer, and ephemeralContainer image must match.
+    allowedRegistries: []
+    # Reject images ending in :latest or carrying neither an explicit tag nor a @sha256: digest.
+    forbidLatestTag: false
+    # Validation actions for image-policy and workload-image-policy
+    # (use ["Warn", "Audit"] during canary rollout, ["Deny"] to enforce).
+    actions:
+      - Deny
 
 ## Prometheus ServiceMonitor for metrics scraping.
 ## Requires prometheus-operator to be installed in the cluster.
@@ -331,6 +345,15 @@ prometheus:
   ## Custom ServiceMonitor annotations
   ##
   # annotations: {}
+
+  ## Optional PrometheusRule alerting rules (monitoring.coreos.com/v1).
+  ## Requires prometheus-operator CRDs in the cluster.
+  rules:
+    enabled: false
+    labels: {}
+    annotations: {}
+    # Warn when a Harbor robot credential has fewer than this many seconds remaining (default 48h).
+    robotExpiryWarningSeconds: 172800
 
 ## Network policies for controlling traffic flow.
 ## Enable to restrict ingress to the controller manager.

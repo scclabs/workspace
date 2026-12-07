@@ -50,7 +50,12 @@ func isPlatformManagedSecret(sec *corev1.Secret) bool {
 		return true
 	}
 	switch sec.Labels[naming.LabelManagedBy] {
-	case naming.ManagedBy, managedByDevBox:
+	case naming.ManagedBy:
+		if sec.Labels[naming.LabelSharedResource] == valueTrue {
+			return false
+		}
+		return true
+	case managedByDevBox:
 		return true
 	}
 	return false

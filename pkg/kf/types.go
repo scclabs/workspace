@@ -24,6 +24,7 @@ var (
 	ClusterQueueGVK        = KueueGroupVersion.WithKind("ClusterQueue")
 	ResourceFlavorGVK      = KueueGroupVersion.WithKind("ResourceFlavor")
 	CohortGVK              = KueueGroupVersion.WithKind("Cohort")
+	TopologyGVK            = KueueGroupVersion.WithKind("Topology")
 	CiliumNetworkPolicyGVK = schema.GroupVersionKind{Group: CiliumGroup, Version: "v2", Kind: "CiliumNetworkPolicy"}
 	MultiNetworkPolicyGVK  = schema.GroupVersionKind{
 		Group: MultiNetworkPolicyGroup, Version: "v1beta1", Kind: "MultiNetworkPolicy",
@@ -39,6 +40,11 @@ func KueueInstalled(mapper meta.RESTMapper) bool {
 		}
 	}
 	return true
+}
+
+// TopologyInstalled reports whether the Kueue v1beta2 Topology API is served.
+func TopologyInstalled(mapper meta.RESTMapper) bool {
+	return gvkServed(mapper, TopologyGVK)
 }
 
 // CiliumInstalled reports whether cilium.io/v2 CiliumNetworkPolicy is served.

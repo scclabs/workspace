@@ -44,6 +44,13 @@ rules:
   verbs:
   - create
   - patch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
 {{- if or $ws $rp $net $quota $queue $obs }}
 - apiGroups:
   - ""
@@ -76,6 +83,7 @@ rules:
   # Workspace reconciler manages the JuiceFS mask ConfigMap.
   - configmaps
   {{- end }}
+  - limitranges
   - resourcequotas
   verbs:
   - create
@@ -85,6 +93,14 @@ rules:
   - patch
   - update
   - watch
+{{- else if $webhook }}
+# Admission webhooks inspect namespace compute ResourceQuotas for Optional guardrails.
+- apiGroups:
+  - ""
+  resources:
+  - resourcequotas
+  verbs:
+  - get
 {{- end }}
 {{- if or $ws $reg }}
 - apiGroups:
@@ -99,6 +115,14 @@ rules:
   - patch
   - update
   - watch
+{{- else if $webhook }}
+# Admission webhooks inspect referenced Secrets for platform-secret and envFrom guards.
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
 {{- end }}
 {{- if or $rp (and $queue $kueue) }}
 - apiGroups:
@@ -230,6 +254,7 @@ rules:
   {{- if $rp }}
   - cohorts
   - resourceflavors
+  - topologies
   {{- end }}
   verbs:
   - create
@@ -266,13 +291,20 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if $rp }}
+{{- if or $rp $webhook }}
 - apiGroups:
   - scheduling.k8s.io
   resources:
   - priorityclasses
   verbs:
+  {{- if $rp }}
   - create
+  {{- end }}
+  {{- if $webhook }}
+  - get
+  - list
+  - watch
+  {{- end }}
 {{- end }}
 {{- if or $ws $quota $webhook }}
 - apiGroups:
@@ -312,8 +344,10 @@ rules:
 {{- $crdFin = append $crdFin "namespacequeues/finalizers" }}
 {{- $crdStatus = append $crdStatus "namespacequeues/status" }}
 {{- end }}
-{{- if $acc }}
+{{- if or $ws $acc }}
 {{- $crdRW = append $crdRW "namespaceaccesses" }}
+{{- end }}
+{{- if $acc }}
 {{- $crdFin = append $crdFin "namespaceaccesses/finalizers" }}
 {{- $crdStatus = append $crdStatus "namespaceaccesses/status" }}
 {{- end }}

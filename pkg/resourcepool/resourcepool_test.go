@@ -80,3 +80,54 @@ func TestSummarizeNodeAllocationAndReclaimable(t *testing.T) {
 		t.Fatalf("unexpected CPU/Mem slot accounting: %+v", slot)
 	}
 }
+
+func TestSummarizeNodeAllocationWithExtraGPUResources(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "gcu-01"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"enflame.com/gcu":     resource.MustParse("8"),
+			},
+		},
+	}
+	pods := []corev1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "od-gcu"},
+			Spec: corev1.PodSpec{
+				NodeName: "gcu-01",
+				Containers: []corev1.Container{{
+					Name: "c",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							"enflame.com/gcu": resource.MustParse("3"),
+						},
+					},
+				}},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "spot-gcu",
+				Labels: map[string]string{naming.LabelQueueClass: "Spot"},
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "gcu-01",
+				Containers: []corev1.Container{{
+					Name: "c",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							"enflame.com/gcu": resource.MustParse("2"),
+						},
+					},
+				}},
+			},
+		},
+	}
+
+	stats, slot := SummarizeNodeAllocationWithGPU(node, pods, "enflame.com/gcu")
+	if stats.AllocGPU != 5 || stats.ReclaimGPU != 2 || slot.FreeGPU != 3 || slot.ReclaimableSpotGPU != 2 {
+		t.Fatalf("unexpected custom GPU stats=%+v slot=%+v", stats, slot)
+	}
+}

@@ -23,9 +23,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,16 +38,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
-// NamespaceQuotaReconciler attaches a ResourceQuota and StorageClass allowlist
-// to a Kubernetes Namespace matching metadata.name (both standalone and Workspace-owned).
+// NamespaceQuotaReconciler attaches a ResourceQuota, optional container LimitRange,
+// and StorageClass allowlist to a Kubernetes Namespace matching metadata.name
+// (both standalone and Workspace-owned).
 type NamespaceQuotaReconciler struct {
 	client.Client
 	APIReader               client.Reader
 	Config                  *platform.Loader
+	Recorder                events.EventRecorder
 	PlatformNamespace       string
 	AccountsNamespace       string
 	ManagersNamespace       string
@@ -55,9 +60,11 @@ type NamespaceQuotaReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacequotas,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacequotas/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacequotas/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=resourcequotas,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=resourcequotas;limitranges,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 func (r *NamespaceQuotaReconciler) apiReader() client.Reader {
 	if r.APIReader != nil {
@@ -97,11 +104,13 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	if !nq.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(nq, naming.FinalizerNamespaceQuota) {
+			metrics.DeleteModularReady(naming.OwnerKindNamespaceQuota, ns)
 			return ctrl.Result{}, nil
 		}
-		if err := r.deleteQuota(ctx, ns); err != nil {
+		if err := r.cleanup(ctx, ns); err != nil {
 			return ctrl.Result{}, err
 		}
+		metrics.DeleteModularReady(naming.OwnerKindNamespaceQuota, ns)
 		controllerutil.RemoveFinalizer(nq, naming.FinalizerNamespaceQuota)
 		return ctrl.Result{}, r.Update(ctx, nq)
 	}
@@ -126,6 +135,11 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
+		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
+			recordEventf(r.Recorder, nq, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
+				"Namespace %s is reserved by the platform", ns)
+		}
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceQuota, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
@@ -136,66 +150,122 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if !active {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceQuota, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
 	wsName := curNS.Labels[naming.LabelWorkspace]
 	if wsName != "" && !ownedByWorkspace(nq, wsName) {
-		if err := r.deleteQuota(ctx, ns); err != nil {
+		if err := r.cleanup(ctx, ns); err != nil {
 			return ctrl.Result{}, err
 		}
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonManagedByWorkspace, fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceQuota, ns, false)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
-	var defaults *platform.DefaultQuota
-	if nq.Spec.ApplyPlatformDefaults && cfg != nil {
-		defaults = &cfg.DefaultQuota
+	if err := r.reconcileQuotaAndLimits(ctx, nq, cfg, ns, wsName); err != nil {
+		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
+			reasonQueuesApplyFailed, err.Error())
+		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonQueuesApplyFailed {
+			recordEventf(r.Recorder, nq, corev1.EventTypeWarning, reasonQueuesApplyFailed, "Reconcile", "%s", err.Error())
+		}
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceQuota, ns, false)
+		_ = patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
+		return ctrl.Result{}, err
 	}
 
-	var storageClasses []string
-	if len(nq.Spec.StoragePools) > 0 {
-		storageClasses, err = listStorageClassNames(ctx, r.Client)
-		if err != nil {
-			setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
-				"ApplyFailed", err.Error())
-			_ = patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
-			return ctrl.Result{}, err
-		}
-	}
-
-	rq := buildResourceQuota(
-		nq.Spec.Quota, nq.Spec.Suspend, nq.Spec.StoragePools, ns,
-		naming.NamespaceResourceQuotaName, ownerLabels(naming.OwnerKindNamespaceQuota), storageClasses, defaults,
-	)
-	if rq == nil {
-		if err := r.deleteQuota(ctx, ns); err != nil {
-			return ctrl.Result{}, err
-		}
-		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue,
-			"NoCapsConfigured", "no pod or storage caps configured")
-	} else {
-		if err := apply(ctx, r.Client, rq); err != nil {
-			setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
-				"ApplyFailed", err.Error())
-			_ = patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
-			return ctrl.Result{}, fmt.Errorf("apply ResourceQuota: %w", err)
-		}
-		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue,
-			reasonApplied, "resource quota is current")
-	}
-
+	metrics.ObserveModularReady(naming.OwnerKindNamespaceQuota, ns, meta.IsStatusConditionTrue(nq.Status.Conditions, v1.ConditionReady))
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceQuota", "namespace", ns)
 	}
 	return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 }
 
+func (r *NamespaceQuotaReconciler) reconcileQuotaAndLimits(
+	ctx context.Context, nq *v1.NamespaceQuota, cfg *platform.Config, ns, wsName string,
+) error {
+	var defaults *platform.DefaultQuota
+	var gpuResources []string
+	if cfg != nil {
+		if nq.Spec.ApplyPlatformDefaults {
+			defaults = &cfg.DefaultQuota
+		}
+		gpuResources = cfg.GPU.ResourceNames
+	}
+
+	var storageClasses []string
+	if len(nq.Spec.StoragePools) > 0 {
+		var err error
+		storageClasses, err = listStorageClassNames(ctx, r.Client)
+		if err != nil {
+			return err
+		}
+	}
+
+	labels := ownerLabels(naming.OwnerKindNamespaceQuota)
+	if wsName != "" && ownedByWorkspace(nq, wsName) {
+		labels[naming.LabelWorkspace] = wsName
+	}
+
+	rq := buildResourceQuota(
+		nq.Spec.Quota, nq.Spec.Suspend, nq.Spec.StoragePools, ns,
+		naming.NamespaceResourceQuotaName, labels, storageClasses, defaults, gpuResources...,
+	)
+	if rq == nil {
+		if err := r.deleteQuota(ctx, ns); err != nil {
+			return err
+		}
+	} else if err := apply(ctx, r.Client, rq); err != nil {
+		return fmt.Errorf("apply ResourceQuota: %w", err)
+	}
+
+	lr := buildLimitRange(nq.Spec.Quota.LimitRange, ns, naming.LimitRangeName, labels)
+	if lr == nil {
+		if err := r.deleteLimitRange(ctx, ns); err != nil {
+			return err
+		}
+	} else if err := apply(ctx, r.Client, lr); err != nil {
+		return fmt.Errorf("apply LimitRange: %w", err)
+	}
+
+	if rq == nil && lr == nil {
+		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue,
+			"NoCapsConfigured", "no pod or storage caps configured")
+	} else {
+		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue,
+			reasonApplied, "resource quota is current")
+	}
+	return nil
+}
+
+func (r *NamespaceQuotaReconciler) cleanup(ctx context.Context, ns string) error {
+	if err := r.deleteQuota(ctx, ns); err != nil {
+		return err
+	}
+	return r.deleteLimitRange(ctx, ns)
+}
+
 func (r *NamespaceQuotaReconciler) deleteQuota(ctx context.Context, ns string) error {
 	return client.IgnoreNotFound(r.Delete(ctx, &corev1.ResourceQuota{
 		ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceResourceQuotaName, Namespace: ns},
 	}))
+}
+
+func (r *NamespaceQuotaReconciler) deleteLimitRange(ctx context.Context, ns string) error {
+	cur := &corev1.LimitRange{}
+	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.LimitRangeName}, cur)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if cur.Labels[naming.LabelOwnerKind] != naming.OwnerKindNamespaceQuota {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, cur))
 }
 
 func (r *NamespaceQuotaReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -228,6 +298,9 @@ func (r *NamespaceQuotaReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1.NamespaceQuota{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
 		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&corev1.ResourceQuota{},
+			byOwnerKindNamespace(naming.OwnerKindNamespaceQuota),
+			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceQuota))).
+		Watches(&corev1.LimitRange{},
 			byOwnerKindNamespace(naming.OwnerKindNamespaceQuota),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceQuota))).
 		Watches(&storagev1.StorageClass{}, allQuotas, builder.WithPredicates(storageClassAddedOrRemoved)).

@@ -17,6 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"strings"
+	"testing"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -25,12 +29,16 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 var _ = Describe("ResourcePool Controller", Ordered, func() { // The auto-synthesized pool is derived from node hardware, so give this
@@ -256,4 +264,194 @@ func createGPUNode(name, product string) {
 		n.Spec.Taints = nil
 		return k8sClient.Update(ctx, n)
 	}, timeout, interval).Should(Succeed())
+}
+
+func TestResourcePoolBugB1MultiVendorGPUWarmingAndEvents(t *testing.T) {
+	s := newControllerTestScheme(t)
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data: map[string]string{
+			platform.ConfigKey: `defaultHotSpareNodes: 1
+compute:
+  ondemandEnabled: false
+gpu:
+  resourceNames:
+    - enflame.com/gcu
+`,
+		},
+	}
+
+	gcuNode1 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gcu-node-1",
+			Labels: map[string]string{
+				"pool-group":            "gcu",
+				naming.LabelGPUProduct:  "Enflame-GCU",
+				naming.LabelGPUModel:    "gcu",
+				naming.LabelNetworkRDMA: valueFalse,
+			},
+		},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{Key: naming.TaintNodeWarming, Effect: corev1.TaintEffectNoSchedule}},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"enflame.com/gcu":     resource.MustParse("8"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	gcuNode2 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gcu-node-2",
+			Labels: map[string]string{
+				"pool-group":            "gcu",
+				naming.LabelGPUProduct:  "Enflame-GCU",
+				naming.LabelGPUModel:    "gcu",
+				naming.LabelNetworkRDMA: valueFalse,
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"enflame.com/gcu":     resource.MustParse("8"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "gcu-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			NodeName: "gcu-node-2",
+			Containers: []corev1.Container{{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{"enflame.com/gcu": resource.MustParse("3")},
+				},
+			}},
+		},
+	}
+	pool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-gcu"},
+		Spec: v1.ResourcePoolSpec{
+			GPUModel:     "gcu",
+			NodeSelector: map[string]string{"pool-group": "gcu"},
+		},
+	}
+	odFalse := false
+	nqDisabled := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "aaa-disabled"},
+		Spec: v1.NamespaceQueueSpec{
+			OnDemandEnabled: &odFalse,
+			Guarantees:      []v1.WorkspaceComputeQuota{{GPUModel: "gcu", GuaranteedGPUs: 4}},
+		},
+	}
+	nqInheritedOff := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "bbb-inherited-off"},
+		Spec: v1.NamespaceQueueSpec{
+			Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "gcu", GuaranteedGPUs: 4}},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.ResourcePool{}).
+		WithIndex(&v1.NamespaceQueue{}, IndexQueueGuaranteeFamily, ExtractQueueGuaranteeFamilies).
+		WithObjects(cfgCM, gcuNode1, gcuNode2, pod, pool, nqDisabled, nqInheritedOff).
+		Build()
+
+	rec := events.NewFakeRecorder(16)
+	r := &ResourcePoolReconciler{
+		Client:   c,
+		Config:   &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Recorder: rec,
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: "pool-gcu"}}
+
+	// 1. Reconcile clears node-warming on custom-GPU node, counts custom GPUs, skips disabled ondemand queues for hot-spare.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile 1: %v", err)
+	}
+	gotNode := &corev1.Node{}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gcu-node-1"}, gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if instancetype.NodeHasTaintKey(gotNode, naming.TaintNodeWarming) {
+		t.Fatalf("expected node-warming taint cleared for ready custom-GPU node")
+	}
+	gotPool := &v1.ResourcePool{}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "pool-gcu"}, gotPool); err != nil {
+		t.Fatal(err)
+	}
+	if gotPool.Status.TotalGPU != 16 || gotPool.Status.AllocatedGPU != 3 || gotPool.Status.FreeGPU != 13 {
+		t.Fatalf("unexpected custom GPU counts: %+v", gotPool.Status)
+	}
+	if gotPool.Status.HotSpareGPU != 0 {
+		t.Fatalf("expected HotSpareGPU=0 when all guaranteed queues have ondemandEnabled=false, got %d", gotPool.Status.HotSpareGPU)
+	}
+	evs := drainRecorderEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], "NodeWarmingCleared") {
+		t.Fatalf("expected NodeWarmingCleared event, got %v", evs)
+	}
+
+	// 2. Adding an explicitly enabled ondemand queue alongside disabled queues (indexed!) MUST trigger hot-spare deduction.
+	odTrue := true
+	nqActive := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "zzz-active"},
+		Spec: v1.NamespaceQueueSpec{
+			OnDemandEnabled: &odTrue,
+			Guarantees:      []v1.WorkspaceComputeQuota{{GPUModel: "gcu", GuaranteedGPUs: 4}},
+		},
+	}
+	if err := c.Create(context.Background(), nqActive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "pool-gcu"}, gotPool); err != nil {
+		t.Fatal(err)
+	}
+	if gotPool.Status.HotSpareGPU != 8 {
+		t.Fatalf("expected HotSpareGPU=8 when active ondemand queue exists, got %d", gotPool.Status.HotSpareGPU)
+	}
+
+	// 3. Node goes NotReady -> PoolDegraded Warning event (once), then recovers -> PoolRecovered Normal event (once).
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gcu-node-2"}, gotNode); err != nil {
+		t.Fatal(err)
+	}
+	gotNode.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	if err := c.Status().Update(context.Background(), gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	evs = drainRecorderEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], corev1.EventTypeWarning) || !strings.Contains(evs[0], "PoolDegraded") {
+		t.Fatalf("expected Warning PoolDegraded event, got %v", evs)
+	}
+	// Repeat reconcile while still Degraded -> no duplicate event.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if evs := drainRecorderEvents(rec); len(evs) != 0 {
+		t.Fatalf("expected no duplicate PoolDegraded event, got %v", evs)
+	}
+
+	// Recover node to Ready -> Normal PoolRecovered event.
+	gotNode.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+	if err := c.Status().Update(context.Background(), gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	evs = drainRecorderEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], corev1.EventTypeNormal) || !strings.Contains(evs[0], "PoolRecovered") {
+		t.Fatalf("expected Normal PoolRecovered event, got %v", evs)
+	}
 }

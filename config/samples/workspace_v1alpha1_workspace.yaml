@@ -4,11 +4,20 @@ metadata:
   name: demo
 spec:
   displayName: Demo workspace
+  suspend: false
+  suspendPolicy: Hold # Hold | HoldAndDrain
+  # expiresAt: "2027-01-01T00:00:00Z"
+  namespaceMetadata:
+    labels:
+      cost-center: ml-research
   storagePools:
   - ceph-fs
   compute:
     ondemandEnabled: true
     defaultQueue: ondemand
+    cohort: dept-llm
+    fairSharingWeight: 2
+    maxExecutionTime: 72h
     guarantees:
     - gpuModel: h800
       rdma: true
@@ -16,6 +25,7 @@ spec:
       borrowLimitGPUs: 8
     spot:
       enabled: true
+      maxExecutionTime: 12h
       borrowLimitByFamily:
         h800-rdma: 16
   quota:
@@ -25,7 +35,31 @@ spec:
     - storageClassName: ceph-fs
       storage: 1Ti
       volumes: 5
+    limitRange:
+      defaultRequestCPU: 500m
+      defaultRequestMemory: 1Gi
+      defaultCPU: "4"
+      defaultMemory: 16Gi
+      maxCPU: "64"
+      maxMemory: 512Gi
   network:
     egressMode: AllowAll
+    ingressAllowNamespaces:
+    - monitoring
+    egressAllowNamespaces:
+    - shared-datasets
+  access:
+    delegateIssuance: false
+    subjects:
+    - kind: ServiceAccount
+      name: ci-bot
+      role: runner
+    - kind: User
+      name: alice@example.com
+      role: admin
+    - kind: Group
+      name: oidc:ml-research
+      role: view
+      # expiresAt: "2027-01-01T00:00:00Z"
   trashRetention: 168h
   deletionPolicy: Retain

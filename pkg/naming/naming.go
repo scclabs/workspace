@@ -44,6 +44,21 @@ const (
 	// LabelDefaultInstanceType optionally records the effective fallback InstanceType
 	// on a managed Namespace so admission webhooks can read it without CRD lookups.
 	LabelDefaultInstanceType = "workspace.scclabs.dev/default-instance-type"
+	// LabelDefaultMaxExecTimeOnDemand records the default max execution time in whole seconds
+	// for ondemand workloads on a managed Namespace for zero-CRD webhook injection.
+	LabelDefaultMaxExecTimeOnDemand = "workspace.scclabs.dev/max-exec-time-ondemand"
+	// LabelDefaultMaxExecTimeSpot records the default max execution time in whole seconds
+	// for spot workloads on a managed Namespace for zero-CRD webhook injection.
+	LabelDefaultMaxExecTimeSpot = "workspace.scclabs.dev/max-exec-time-spot"
+	// LabelKueueMaxExecTimeSeconds is Kueue's workload label setting spec.maximumExecutionTimeSeconds.
+	LabelKueueMaxExecTimeSeconds = "kueue.x-k8s.io/max-exec-time-seconds"
+	// LabelSharedResource marks a ConfigMap or Secret mirrored into Workspace namespaces
+	// from platform sharedResources.
+	LabelSharedResource = "workspace.scclabs.dev/shared-resource"
+	// LabelShareable opts a source TLS or cross-namespace Secret into platform sharedResources mirroring ("true").
+	LabelShareable = "workspace.scclabs.dev/shareable"
+	// LabelCohortManaged marks intermediate department Kueue Cohorts managed by the operator.
+	LabelCohortManaged = "workspace.scclabs.dev/cohort-managed"
 	// LabelQueueNamespace records the target Namespace of a NamespaceQueue-managed ClusterQueue/LocalQueue.
 	LabelQueueNamespace = "workspace.scclabs.dev/queue-namespace"
 	// LabelTopologyZone is the standard Kubernetes availability zone label.
@@ -141,6 +156,9 @@ const (
 	// AnnotationCNIGranted is stamped by PodMutator on verified multi-node RDMA Pods
 	// after authoritatively injecting Multus/Spiderpool annotations, and checked by tenant-policy.
 	AnnotationCNIGranted = "security.workspace.scclabs.dev/cni-granted"
+	// AnnotationMIGGranted is stamped by PodMutator on Pods whose nvidia.com/mig-* resource
+	// was authoritatively injected from an admin-curated MIG InstanceType.
+	AnnotationMIGGranted = "security.workspace.scclabs.dev/mig-granted"
 	// AnnotationTrustedWorkload is stamped by WorkloadMutator onto PodTemplates submitted
 	// by trusted platform controllers so kube-system ReplicaSet/StatefulSet/DaemonSet
 	// controllers can instantiate them without tenant InstanceType/Kueue gating.
@@ -168,6 +186,9 @@ const (
 	// AnnotationQueueManagedITPolicy marks a Namespace whose instance-type-policy label
 	// was defaulted by standalone NamespaceQueue.
 	AnnotationQueueManagedITPolicy = "workspace.scclabs.dev/queue-managed-it-policy"
+	// AnnotationHasSharedResources records on a Workspace Namespace that shared platform
+	// ConfigMaps or Secrets have been synced so stale copies are pruned when removed.
+	AnnotationHasSharedResources = "workspace.scclabs.dev/has-shared-resources"
 
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
@@ -188,11 +209,13 @@ const (
 // Fixed names inside a workspace namespace or cluster.
 const (
 	RootCohort                       = "root-gpu-pool"
+	DefaultClusterTopologyName       = "ws-topo-default"
 	OndemandQueueName                = "ondemand"
 	SpotQueueName                    = "spot"
 	NetworkPolicyName                = "workspace-isolation"
 	CiliumNetworkPolicyName          = "workspace-cilium-isolation"
 	ResourceQuotaName                = "workspace-quota"
+	LimitRangeName                   = "namespace-limits"
 	NamespaceNetworkPolicyName       = "namespace-network"
 	NamespaceCiliumNetworkPolicyName = "namespace-network-egress"
 	NamespaceRoCENetworkPolicyName   = "namespace-roce-isolation"
@@ -331,6 +354,25 @@ func HardwareFamilyKey(gpuSlug string, rdma bool) string {
 // matching HardwareFamilyKey 1:1 (e.g. "h800-rdma", "5090", "cpu").
 func FlavorName(gpuSlug string, rdma bool) string {
 	return HardwareFamilyKey(gpuSlug, rdma)
+}
+
+// PoolTopologyName returns the canonical Kueue Topology name projected for a ResourcePool.
+func PoolTopologyName(poolName string) string {
+	p := SanitizeName(poolName)
+	if p == "" {
+		return DefaultClusterTopologyName
+	}
+	return BoundedName("ws-topo-" + p)
+}
+
+// DepartmentCohortName returns the sanitized, DNS-1123-bounded intermediate Kueue Cohort name.
+// Returns empty when name is blank or matches RootCohort so callers fall back to RootCohort.
+func DepartmentCohortName(name string) string {
+	s := SanitizeName(name)
+	if s == "" || s == RootCohort {
+		return ""
+	}
+	return BoundedName(s)
 }
 
 // LegacyFlavorSuffixes lists the pre-0.22.0 provisioning suffixes pruned during upgrade.

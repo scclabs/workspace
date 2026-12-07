@@ -64,6 +64,95 @@ spec:
           spec:
             description: spec defines the desired state of Workspace
             properties:
+              access:
+                description: |-
+                  access optionally declares Tier 2 tenant subjects (ServiceAccounts, OIDC Users,
+                  and Groups) and delegated token issuance projected to a Workspace-owned NamespaceAccess.
+                properties:
+                  delegateIssuance:
+                    description: |-
+                      delegateIssuance, when true, grants active role=admin accounts in this Namespace permission
+                      to create TokenRequests in accountsNamespace strictly for this Namespace's wsn-* ServiceAccounts.
+                    type: boolean
+                  subjects:
+                    description: |-
+                      subjects declares the Tier 2 tenant ServiceAccounts, OIDC Users, and Groups bound for this Namespace.
+                      Entries are keyed by name for Server-Side Apply compatibility.
+                    items:
+                      description: |-
+                        NamespaceAccessSubject declares one Tier 2 tenant subject (ServiceAccount, User, or Group)
+                        scoped to a Namespace.
+                      properties:
+                        expiresAt:
+                          description: |-
+                            expiresAt optionally sets an expiration timestamp after which this subject's RoleBinding
+                            is revoked and its status state becomes Expired.
+                          format: date-time
+                          type: string
+                        kind:
+                          default: ServiceAccount
+                          description: 'kind selects the RBAC subject kind: ServiceAccount
+                            (default), User, or Group.'
+                          enum:
+                          - ServiceAccount
+                          - User
+                          - Group
+                          type: string
+                        name:
+                          description: name is the logical subject identifier (e.g.
+                            "alice", "ci-bot", "alice@example.com", or "oidc:ml-team").
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[^[:space:][:cntrl:]]+$
+                          type: string
+                        revokeNonce:
+                          description: |-
+                            revokeNonce triggers ServiceAccount UID rotation (invalidating all previously issued JWTs)
+                            whenever incremented above status.accounts[].observedRevokeNonce. Only valid when kind is ServiceAccount.
+                          format: int64
+                          minimum: 0
+                          type: integer
+                        role:
+                          default: runner
+                          description: 'role selects the tenant ClusterRole bound
+                            in the target Namespace: runner (default), admin, or view.'
+                          enum:
+                          - runner
+                          - admin
+                          - view
+                          type: string
+                        suspended:
+                          description: suspended removes the target Namespace RoleBinding
+                            (immediate 403) without deleting the ServiceAccount.
+                          type: boolean
+                      required:
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: revokeNonce must be monotonically non-decreasing
+                        rule: '(!has(self.revokeNonce) ? 0 : self.revokeNonce) >=
+                          (!has(oldSelf.revokeNonce) ? 0 : oldSelf.revokeNonce)'
+                      - message: ServiceAccount subject name must be <= 63 chars matching
+                          ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$; User/Group name must
+                          be non-empty without whitespace
+                        rule: '(!has(self.kind) || size(self.kind) == 0 || self.kind
+                          == ''ServiceAccount'') ? (size(self.name) <= 63 && self.name.matches(''^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$''))
+                          : (size(self.name) > 0 && !self.name.contains('' ''))'
+                      - message: revokeNonce is only supported for ServiceAccount
+                          subjects
+                        rule: (!has(self.kind) || size(self.kind) == 0 || self.kind
+                          == 'ServiceAccount') || (!has(self.revokeNonce) || self.revokeNonce
+                          == 0)
+                      - message: User and Group subject names must not start with
+                          reserved 'system:' prefix
+                        rule: (!has(self.kind) || size(self.kind) == 0 || self.kind
+                          == 'ServiceAccount') || !self.name.startsWith('system:')
+                    maxItems: 128
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
               adoptExistingNamespace:
                 description: |-
                   adoptExistingNamespace explicitly permits adopting a pre-existing Namespace
@@ -76,6 +165,16 @@ spec:
                 description: 'compute groups Kueue queue configuration: guarantees
                   and spot.'
                 properties:
+                  cohort:
+                    description: |-
+                      cohort optionally assigns this workspace's ClusterQueues to an intermediate department
+                      Kueue Cohort (parented under root-gpu-pool) instead of directly under root-gpu-pool.
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: cohort must not be the reserved root cohort 'root-gpu-pool'
+                      rule: self != 'root-gpu-pool'
                   defaultInstanceType:
                     description: |-
                       defaultInstanceType optionally names a fallback InstanceType injected when a
@@ -93,6 +192,14 @@ spec:
                     - ondemand
                     - spot
                     type: string
+                  fairSharingWeight:
+                    description: |-
+                      fairSharingWeight optionally sets the Kueue FairSharing weight for this workspace's
+                      ClusterQueues within its cohort (higher weight receives proportionally more borrowed quota).
+                    format: int32
+                    maximum: 10000
+                    minimum: 1
+                    type: integer
                   guarantees:
                     description: |-
                       guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
@@ -146,6 +253,11 @@ spec:
                     - Strict
                     - Optional
                     type: string
+                  maxExecutionTime:
+                    description: |-
+                      maxExecutionTime optionally sets the default maximum workload execution time for the
+                      ondemand queue (and fallback for spot when spot.maxExecutionTime is unset).
+                    type: string
                   ondemandEnabled:
                     description: |-
                       ondemandEnabled controls whether this workspace receives a managed "ondemand" queue.
@@ -166,7 +278,17 @@ spec:
                         description: enabled controls whether the namespace receives
                           a managed "spot" queue (defaults to true).
                         type: boolean
+                      maxExecutionTime:
+                        description: |-
+                          maxExecutionTime optionally sets the default maximum workload execution time for the spot queue
+                          (projected to workloads via kueue.x-k8s.io/max-exec-time-seconds when omitted).
+                        type: string
                     type: object
+                    x-kubernetes-validations:
+                    - message: spot.maxExecutionTime must be a positive duration of
+                        at least 1s
+                      rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                        >= duration(''1s'')'
                 type: object
                 x-kubernetes-validations:
                 - message: at least one of ondemand or spot queue must be enabled
@@ -178,6 +300,14 @@ spec:
                     (self.defaultQueue == ''ondemand'' && (!has(self.ondemandEnabled)
                     || self.ondemandEnabled)) || (self.defaultQueue == ''spot'' &&
                     (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))'
+                - message: guarantees cannot be configured when ondemandEnabled is
+                    false
+                  rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.guarantees)
+                    && size(self.guarantees) > 0)'
+                - message: maxExecutionTime must be a positive duration of at least
+                    1s
+                  rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                    >= duration(''1s'')'
               deletionPolicy:
                 default: Retain
                 description: deletionPolicy defaults to Retain.
@@ -187,6 +317,12 @@ spec:
                 type: string
               displayName:
                 description: displayName is shown in the UI.
+                type: string
+              expiresAt:
+                description: |-
+                  expiresAt optionally sets an expiration timestamp after which the Workspace
+                  is automatically suspended and reports ConditionExpired=True.
+                format: date-time
                 type: string
               namespace:
                 description: |-
@@ -201,6 +337,39 @@ spec:
                   rule: self == oldSelf
                 - message: spec.namespace must not end with reserved '-build' suffix
                   rule: '!self.endsWith(''-build'')'
+              namespaceMetadata:
+                description: |-
+                  namespaceMetadata optionally propagates custom labels and annotations to the
+                  Workspace's managed Kubernetes Namespace.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: annotations are custom annotations merged onto the
+                      Workspace's managed Namespace.
+                    maxProperties: 32
+                    type: object
+                  labels:
+                    additionalProperties:
+                      type: string
+                    description: labels are custom labels merged onto the Workspace's
+                      managed Namespace.
+                    maxProperties: 32
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: namespaceMetadata.labels must not use reserved workspace,
+                    pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, or obs.scclabs.dev
+                    keys
+                  rule: '!has(self.labels) || self.labels.all(k, !k.startsWith(''workspace.scclabs.dev/'')
+                    && !k.contains(''.workspace.scclabs.dev/'') && !k.contains(''kubernetes.io/'')
+                    && !k.contains(''k8s.io/'') && !k.startsWith(''obs.scclabs.dev/''))'
+                - message: namespaceMetadata.annotations must not use reserved workspace,
+                    pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, or obs.scclabs.dev
+                    keys
+                  rule: '!has(self.annotations) || self.annotations.all(k, !k.startsWith(''workspace.scclabs.dev/'')
+                    && !k.contains(''.workspace.scclabs.dev/'') && !k.contains(''kubernetes.io/'')
+                    && !k.contains(''k8s.io/'') && !k.startsWith(''obs.scclabs.dev/''))'
               network:
                 description: network configures isolation, egress, and gateway access.
                 properties:
@@ -215,6 +384,14 @@ spec:
                       (enforced via CiliumNetworkPolicy toFQDNs).
                     items:
                       type: string
+                    type: array
+                  egressAllowNamespaces:
+                    description: |-
+                      egressAllowNamespaces lists additional Kubernetes Namespace names this namespace
+                      may initiate egress connections to.
+                    items:
+                      type: string
+                    maxItems: 64
                     type: array
                   egressDenyCIDRs:
                     description: egressDenyCIDRs lists outbound IP/CIDR blocklist
@@ -239,6 +416,14 @@ spec:
                     - Shared
                     - Dedicated
                     type: string
+                  ingressAllowNamespaces:
+                    description: |-
+                      ingressAllowNamespaces lists additional Kubernetes Namespace names allowed to
+                      initiate ingress connections into this namespace when isolateCrossWorkspace is true.
+                    items:
+                      type: string
+                    maxItems: 64
+                    type: array
                   isolateCrossWorkspace:
                     description: isolateCrossWorkspace blocks east-west traffic between
                       distinct Workspaces (defaults to true when nil).
@@ -254,6 +439,90 @@ spec:
                 description: quota caps non-Kueue namespace resources (pods, storage,
                   PVC count).
                 properties:
+                  limitRange:
+                    description: |-
+                      limitRange optionally projects a Kubernetes LimitRange with per-container
+                      CPU/memory defaults and upper bounds into the namespace.
+                    properties:
+                      defaultCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultCPU sets the default container CPU limit
+                          (LimitRange default.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultMemory sets the default container memory
+                          limit (LimitRange default.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultRequestCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultRequestCPU sets the default container
+                          CPU request (LimitRange defaultRequest.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultRequestMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultRequestMemory sets the default container
+                          memory request (LimitRange defaultRequest.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      maxCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: maxCPU caps per-container CPU requests and limits
+                          (LimitRange max.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      maxMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: maxMemory caps per-container memory requests
+                          and limits (LimitRange max.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                    x-kubernetes-validations:
+                    - message: limitRange.defaultCPU must be greater than zero
+                      rule: '!has(self.defaultCPU) || quantity(string(self.defaultCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultMemory must be greater than zero
+                      rule: '!has(self.defaultMemory) || quantity(string(self.defaultMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestCPU must be greater than zero
+                      rule: '!has(self.defaultRequestCPU) || quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestMemory must be greater than
+                        zero
+                      rule: '!has(self.defaultRequestMemory) || quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.maxCPU must be greater than zero
+                      rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.maxMemory must be greater than zero
+                      rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestCPU must not exceed limitRange.defaultCPU
+                      rule: '!has(self.defaultRequestCPU) || !has(self.defaultCPU)
+                        || !quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(string(self.defaultCPU)))'
+                    - message: limitRange.defaultRequestMemory must not exceed limitRange.defaultMemory
+                      rule: '!has(self.defaultRequestMemory) || !has(self.defaultMemory)
+                        || !quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(string(self.defaultMemory)))'
+                    - message: limitRange.defaultCPU must not exceed limitRange.maxCPU
+                      rule: '!has(self.defaultCPU) || !has(self.maxCPU) || !quantity(string(self.defaultCPU)).isGreaterThan(quantity(string(self.maxCPU)))'
+                    - message: limitRange.defaultMemory must not exceed limitRange.maxMemory
+                      rule: '!has(self.defaultMemory) || !has(self.maxMemory) || !quantity(string(self.defaultMemory)).isGreaterThan(quantity(string(self.maxMemory)))'
+                    - message: limitRange.defaultRequestCPU must not exceed limitRange.maxCPU
+                      rule: '!has(self.defaultRequestCPU) || !has(self.maxCPU) ||
+                        !quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(string(self.maxCPU)))'
+                    - message: limitRange.defaultRequestMemory must not exceed limitRange.maxMemory
+                      rule: '!has(self.defaultRequestMemory) || !has(self.maxMemory)
+                        || !quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(string(self.maxMemory)))'
                   maxCPU:
                     anyOf:
                     - type: integer
@@ -404,9 +673,18 @@ spec:
                 type: array
               suspend:
                 description: |-
-                  suspend freezes workloads in the workspace (pods=0 in ResourceQuota and Hold
-                  stopPolicy on Kueue ClusterQueues) without deleting persistent storage.
+                  suspend freezes workloads in the workspace (pods=0 in ResourceQuota and stopPolicy
+                  on Kueue ClusterQueues) without deleting persistent storage.
                 type: boolean
+              suspendPolicy:
+                default: Hold
+                description: |-
+                  suspendPolicy selects the Kueue ClusterQueue stopPolicy when suspend is true:
+                  Hold (default, blocks new admissions) or HoldAndDrain (also evicts running workloads).
+                enum:
+                - Hold
+                - HoldAndDrain
+                type: string
               trashRetention:
                 description: |-
                   trashRetention is how long deleted volumes are kept before they are
@@ -523,6 +801,11 @@ spec:
                   grafanaURL:
                     description: grafanaURL is the shared Grafana console (with ?orgId=
                       when provisioned).
+                    type: string
+                  logsURL:
+                    description: |-
+                      logsURL is the namespace-scoped log query endpoint published when
+                      platform observability.logsGatewayURL is configured.
                     type: string
                   metricsURL:
                     description: |-

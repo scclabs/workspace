@@ -256,3 +256,203 @@ func TestBuildNamespaceQueuesRestrictedToResourcePools(t *testing.T) {
 		t.Fatalf("restricted spot flavors = %v", got)
 	}
 }
+
+func TestBugB1DisabledOnDemandQueuesNeverReserveCapacityOrHotSpare(t *testing.T) {
+	nodes := []corev1.Node{
+		makeReadyH800Node("h800-01"),
+		makeReadyH800Node("h800-02"),
+	}
+	pools := []v1.ResourcePool{{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
+	}}
+
+	odFalse := false
+	odTrue := true
+
+	// 1. Explicit spec.ondemandEnabled=false with stale guarantees must NOT reserve GPUs or deduct hot spares.
+	queues := []v1.NamespaceQueue{{
+		ObjectMeta: metav1.ObjectMeta{Name: "spot-only-team"},
+		Spec: v1.NamespaceQueueSpec{
+			OnDemandEnabled: &odFalse,
+			Guarantees: []v1.WorkspaceComputeQuota{{
+				GPUModel:       "h800",
+				RDMA:           true,
+				GuaranteedGPUs: 12,
+			}},
+		},
+	}}
+	res := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, queues)
+	if !res.InvariantHeld || res.Phase != "Ready" {
+		t.Fatalf("expected Ready, got %+v", res)
+	}
+	fl := res.Flavors[0]
+	if fl.ReservedWorkspaceGPUs != 0 || fl.HotSpareGPUs != 0 || fl.EffectiveCohortGPUs != 16 {
+		t.Fatalf("explicit ondemandEnabled=false reserved capacity: %+v", fl)
+	}
+
+	// 2. Nil spec.ondemandEnabled while platform compute.ondemandEnabled=false must NOT reserve GPUs or deduct hot spares.
+	queues[0].Spec.OnDemandEnabled = nil
+	resPlatformOff := ComputeClusterCapacity(ClusterCapacityOptions{
+		DefaultHotSpareNodes: 1,
+		ComputeConfig:        platform.ComputeConfig{OnDemandEnabled: &odFalse},
+	}, nodes, pools, queues)
+	fl = resPlatformOff.Flavors[0]
+	if fl.ReservedWorkspaceGPUs != 0 || fl.HotSpareGPUs != 0 || fl.EffectiveCohortGPUs != 16 {
+		t.Fatalf("inherited ondemandEnabled=false reserved capacity: %+v", fl)
+	}
+
+	// 3. Explicit spec.ondemandEnabled=true overrides platform false and DOES reserve GPUs & trigger hot spare.
+	queues[0].Spec.OnDemandEnabled = &odTrue
+	queues[0].Spec.Guarantees[0].GuaranteedGPUs = 8
+	resOverride := ComputeClusterCapacity(ClusterCapacityOptions{
+		DefaultHotSpareNodes: 1,
+		ComputeConfig:        platform.ComputeConfig{OnDemandEnabled: &odFalse},
+	}, nodes, pools, queues)
+	fl = resOverride.Flavors[0]
+	if fl.ReservedWorkspaceGPUs != 8 || fl.HotSpareGPUs != 8 || fl.EffectiveCohortGPUs != 0 {
+		t.Fatalf("explicit ondemandEnabled=true override failed: %+v", fl)
+	}
+}
+
+func TestComputeClusterCapacityTopologyAndMultiVendorGPU(t *testing.T) {
+	amdNode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "amd-01",
+			Labels: map[string]string{"amd.com/gpu.product-name": "AMD-Instinct-MI300X"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("512Gi"),
+				"amd.com/gpu":         resource.MustParse("8"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	gcuNode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "gcu-01"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"enflame.com/gcu":     resource.MustParse("4"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	cpuNode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-01"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("32"),
+				corev1.ResourceMemory: resource.MustParse("128Gi"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+
+	nodes := []corev1.Node{makeReadyH800Node("h800-01"), amdNode, gcuNode, cpuNode}
+	pools := []v1.ResourcePool{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
+			Spec: v1.ResourcePoolSpec{
+				GPUModel:       "h800",
+				RDMA:           true,
+				TopologyLevels: []string{"nvidia.com/superpod-su", "kubernetes.io/hostname"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-mi300x"},
+			Spec: v1.ResourcePoolSpec{
+				GPUModel:     "mi300x",
+				TopologyName: "external-amd-topo",
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-gcu"},
+			Spec: v1.ResourcePoolSpec{
+				GPUModel: "gcu",
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-cpu"},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "cpu"},
+		},
+	}
+
+	opts := ClusterCapacityOptions{
+		ComputeConfig: platform.ComputeConfig{
+			DefaultTopologyLevels: []string{"topology.kubernetes.io/zone", "kubernetes.io/hostname"},
+		},
+		GPUResources: []string{"enflame.com/gcu"},
+	}
+	res := ComputeClusterCapacity(opts, nodes, pools, nil)
+
+	projByName := map[string]FlavorProjection{}
+	for _, p := range res.Projections {
+		projByName[p.Name] = p
+	}
+	if p := projByName["h800-rdma"]; p.TopologyName != naming.PoolTopologyName("elastic-h800-rdma") ||
+		!slices.Equal(p.TopologyLevels, []string{"nvidia.com/superpod-su", "kubernetes.io/hostname"}) ||
+		p.GPUResource != "nvidia.com/gpu" {
+		t.Fatalf("unexpected h800-rdma projection: %+v", p)
+	}
+	if p := projByName["mi300x"]; p.TopologyName != "external-amd-topo" || len(p.TopologyLevels) != 0 ||
+		p.GPUResource != "amd.com/gpu" || p.EffectiveCohortGPUs != 8 {
+		t.Fatalf("unexpected mi300x projection: %+v", p)
+	}
+	if p := projByName["gcu"]; p.TopologyName != naming.DefaultClusterTopologyName ||
+		!slices.Equal(p.TopologyLevels, []string{"topology.kubernetes.io/zone", "kubernetes.io/hostname"}) ||
+		p.GPUResource != "enflame.com/gcu" || p.EffectiveCohortGPUs != 4 {
+		t.Fatalf("unexpected gcu projection: %+v", p)
+	}
+	if p := projByName["cpu"]; p.TopologyName != "" || len(p.TopologyLevels) != 0 {
+		t.Fatalf("expected cpu flavor to skip defaultTopologyLevels, got %+v", p)
+	}
+
+	// BuildNamespaceQueues carries GPUResource, DepartmentCohort, FairSharingWeight, and StopPolicy.
+	fsOn := true
+	nq := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-ai"},
+		Spec: v1.NamespaceQueueSpec{
+			Cohort:        "dept-ai",
+			Suspend:       true,
+			SuspendPolicy: v1.SuspendPolicyHoldAndDrain,
+		},
+	}
+	lanes, err := BuildNamespaceQueues(nq, &res, pools, platform.ComputeConfig{EnableFairSharing: &fsOn})
+	if err != nil {
+		t.Fatalf("BuildNamespaceQueues: %v", err)
+	}
+	for _, lane := range lanes {
+		if lane.Cohort != "dept-ai" || lane.DepartmentCohort != "dept-ai" {
+			t.Fatalf("lane %s cohort=%q dept=%q, want dept-ai", lane.Name, lane.Cohort, lane.DepartmentCohort)
+		}
+		if lane.FairSharingWeight == nil || *lane.FairSharingWeight != 1 {
+			t.Fatalf("lane %s FairSharingWeight = %v, want 1", lane.Name, lane.FairSharingWeight)
+		}
+		if lane.StopPolicy != string(v1.SuspendPolicyHoldAndDrain) {
+			t.Fatalf("lane %s StopPolicy = %q, want HoldAndDrain", lane.Name, lane.StopPolicy)
+		}
+		byFlavor := map[string]kf.FlavorQuota{}
+		for _, f := range lane.Flavors {
+			byFlavor[f.Name] = f
+		}
+		if byFlavor["mi300x"].GPUResource != "amd.com/gpu" || byFlavor["gcu"].GPUResource != "enflame.com/gcu" {
+			t.Fatalf("lane %s multi-vendor GPUResource missing: %+v", lane.Name, byFlavor)
+		}
+	}
+
+	// Explicit FairSharingWeight overrides default even when platform EnableFairSharing is false.
+	w := int32(7)
+	nq.Spec.FairSharingWeight = &w
+	nq.Spec.SuspendPolicy = ""
+	lanes2, err := BuildNamespaceQueues(nq, &res, pools, platform.ComputeConfig{})
+	if err != nil {
+		t.Fatalf("BuildNamespaceQueues explicit weight: %v", err)
+	}
+	if lanes2[0].FairSharingWeight == nil || *lanes2[0].FairSharingWeight != 7 || lanes2[0].StopPolicy != "Hold" {
+		t.Fatalf("unexpected explicit weight / default stopPolicy: %+v", lanes2[0])
+	}
+}

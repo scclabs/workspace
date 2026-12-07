@@ -30,8 +30,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/scclabs/workspace/pkg/harbor"
+	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/registry"
 )
 
 func formatRegistryOwner(clusterName, id string) string {
@@ -42,30 +43,30 @@ func formatRegistryOwner(clusterName, id string) string {
 	return cluster + "/" + id
 }
 
-func harborPullPermissions(projectName, publicProject string) []harbor.Permission {
-	perms := []harbor.Permission{
+func harborPullPermissions(projectName, publicProject string) []registry.Permission {
+	perms := []registry.Permission{
 		{
 			Kind:      harborKindProj,
 			Namespace: projectName,
-			Access:    []harbor.Access{{Resource: harborResRepo, Action: harborActionPull}},
+			Access:    []registry.Access{{Resource: harborResRepo, Action: harborActionPull}},
 		},
 	}
 	if publicProject != "" && publicProject != projectName {
-		perms = append(perms, harbor.Permission{
+		perms = append(perms, registry.Permission{
 			Kind:      harborKindProj,
 			Namespace: publicProject,
-			Access:    []harbor.Access{{Resource: harborResRepo, Action: harborActionPull}},
+			Access:    []registry.Access{{Resource: harborResRepo, Action: harborActionPull}},
 		})
 	}
 	return perms
 }
 
-func harborPushPermissions(projectName string) []harbor.Permission {
-	return []harbor.Permission{
+func harborPushPermissions(projectName string) []registry.Permission {
+	return []registry.Permission{
 		{
 			Kind:      harborKindProj,
 			Namespace: projectName,
-			Access: []harbor.Access{
+			Access: []registry.Access{
 				{Resource: harborResRepo, Action: harborActionPull},
 				{Resource: harborResRepo, Action: harborActionPush},
 			},
@@ -77,12 +78,12 @@ func reconcileHarborRobotSecret(
 	ctx context.Context,
 	c client.Client,
 	reader client.Reader,
-	hc *harbor.Client,
+	hc registry.Provider,
 	now time.Time,
 	ownerDesc string,
 	ns, secretName, robotPrefix string,
 	labels map[string]string,
-	perms []harbor.Permission,
+	perms []registry.Permission,
 ) (time.Duration, error) {
 	log := logf.FromContext(ctx)
 	cfg := hc.Config()
@@ -106,10 +107,12 @@ func reconcileHarborRobotSecret(
 		if prevID > 0 {
 			if !now.Before(retireAt) {
 				if err := hc.DeleteRobot(ctx, prevID); err != nil {
+					metrics.IncRegistryRotationFailure(ns, secretName)
 					return 0, fmt.Errorf("retire previous harbor robot %d: %w", prevID, err)
 				}
 				log.Info("Retired previous Harbor robot slot", "owner", ownerDesc, "secret", secretName, "robotID", prevID)
 				if err := clearSecretRetirementAnnotations(ctx, c, cur); err != nil {
+					metrics.IncRegistryRotationFailure(ns, secretName)
 					return 0, err
 				}
 			} else {
@@ -121,6 +124,7 @@ func reconcileHarborRobotSecret(
 	needsProvision := !exists || len(cur.Data[corev1.DockerConfigJsonKey]) == 0
 	var curSlot string
 	var curID int64
+	var curExp time.Time
 	if !needsProvision {
 		curSlot = cur.Annotations[naming.AnnotationRobotSlot]
 		curID, _ = strconv.ParseInt(cur.Annotations[naming.AnnotationRobotID], 10, 64)
@@ -134,6 +138,7 @@ func reconcileHarborRobotSecret(
 			// Project name or cluster robot prefix changed; rotate immediately.
 			needsProvision = true
 		} else {
+			curExp = exp
 			rotateWindow := time.Duration(float64(cfg.RobotTTL) * cfg.RotationThreshold)
 			if exp.Sub(now) <= rotateWindow {
 				needsProvision = true
@@ -141,6 +146,7 @@ func reconcileHarborRobotSecret(
 		}
 	}
 	if !needsProvision {
+		metrics.ObserveRegistryRobotExpiry(ns, secretName, curExp.Sub(now).Seconds())
 		return requeue, nil
 	}
 
@@ -149,18 +155,20 @@ func reconcileHarborRobotSecret(
 		nextSlot = robotSlotB
 	}
 	shortName := robotPrefix + "-" + nextSlot
-	robot, err := hc.CreateRobot(ctx, harbor.CreateRobotRequest{
+	robot, err := hc.CreateRobot(ctx, registry.CreateRobotRequest{
 		Name:        shortName,
 		Description: fmt.Sprintf("Managed by workspace operator for %s (slot %s)", ownerDesc, nextSlot),
 		Level:       "system",
 		Permissions: perms,
 	})
 	if err != nil {
+		metrics.IncRegistryRotationFailure(ns, secretName)
 		return 0, err
 	}
 
-	dockerCfg, err := harbor.DockerConfigJSON(hc.RegistryHost(), robot.Name, robot.Secret)
+	dockerCfg, err := registry.DockerConfigJSON(hc.RegistryHost(), robot.Name, robot.Secret)
 	if err != nil {
+		metrics.IncRegistryRotationFailure(ns, secretName)
 		return 0, err
 	}
 
@@ -188,8 +196,10 @@ func reconcileHarborRobotSecret(
 		Type: corev1.SecretTypeDockerConfigJson,
 		Data: map[string][]byte{corev1.DockerConfigJsonKey: dockerCfg},
 	}); err != nil {
+		metrics.IncRegistryRotationFailure(ns, secretName)
 		return 0, err
 	}
+	metrics.ObserveRegistryRobotExpiry(ns, secretName, robot.ExpiresAt.Sub(now).Seconds())
 	log.Info("Provisioned Harbor robot Secret",
 		"owner", ownerDesc, "namespace", ns, "secret", secretName, "slot", nextSlot, "robot", robot.Name)
 	return requeue, nil
@@ -206,7 +216,7 @@ func revokeHarborRobotSecret(
 	ctx context.Context,
 	c client.Client,
 	reader client.Reader,
-	hc *harbor.Client,
+	hc registry.Provider,
 	ownerDesc string,
 	target types.NamespacedName,
 	deleteSecret bool,
@@ -218,12 +228,13 @@ func revokeHarborRobotSecret(
 	sec := &corev1.Secret{}
 	err := reader.Get(ctx, target, sec)
 	if apierrors.IsNotFound(err) {
+		metrics.DeleteRegistryRobotMetrics(target.Namespace, target.Name)
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if hc != nil {
+	if !isNilRegistryProvider(hc) {
 		for _, key := range []string{naming.AnnotationRobotID, naming.AnnotationRobotPrevID} {
 			id, _ := strconv.ParseInt(sec.Annotations[key], 10, 64)
 			if id > 0 {
@@ -239,6 +250,7 @@ func revokeHarborRobotSecret(
 			return err
 		}
 	}
+	metrics.DeleteRegistryRobotMetrics(target.Namespace, target.Name)
 	return nil
 }
 

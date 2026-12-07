@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -55,12 +56,15 @@ import (
 // auto-managed elastic ResourcePools for unclaimed nodes.
 type NodeHardwareProbeReconciler struct {
 	client.Client
-	Config *platform.Loader
+	Config   *platform.Loader
+	Recorder events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
-// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=create
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch
 
@@ -141,11 +145,11 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	var errs []error
 	if nodeErr == nil {
 		errs = append(errs,
-			ensureNormalizedNodeLabels(ctx, r.Client, &node),
-			ensureAutoElasticPoolForNode(ctx, r.Client, &node),
+			ensureNormalizedNodeLabels(ctx, r.Client, &node, cfg.GPU.ResourceNames),
+			ensureAutoElasticPoolForNode(ctx, r.Client, &node, cfg.GPU.ResourceNames, r.Recorder),
 		)
 	}
-	errs = append(errs, reconcileHardwareInstanceTypes(ctx, r.Client, cfg.InstanceTypes))
+	errs = append(errs, reconcileHardwareInstanceTypes(ctx, r.Client, cfg.InstanceTypes, cfg.GPU))
 	if err := errors.Join(errs...); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -222,12 +226,17 @@ func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 // ensureNormalizedNodeLabels stamps the canonical Kueue ResourceFlavor hardware
 // label keys (gpu-model, rdma) onto eligible compute nodes and removes the
 // legacy provisioning label if still present.
-func ensureNormalizedNodeLabels(ctx context.Context, c client.Client, node *corev1.Node) error {
+func ensureNormalizedNodeLabels(
+	ctx context.Context,
+	c client.Client,
+	node *corev1.Node,
+	extraGPUs []string,
+) error {
 	if !instancetype.IsComputeNode(node) {
 		return nil
 	}
 
-	gpuModel, _, rdma := resolvedNodeHardware(node)
+	gpuModel, _, rdma := resolvedNodeHardware(node, extraGPUs)
 	rdmaVal := valueFalse
 	if rdma {
 		rdmaVal = valueTrue
@@ -263,6 +272,8 @@ func ensureAutoElasticPoolForNode(
 	ctx context.Context,
 	c client.Client,
 	node *corev1.Node,
+	extraGPUs []string,
+	recorder events.EventRecorder,
 ) error {
 	if node == nil {
 		return nil
@@ -271,7 +282,7 @@ func ensureAutoElasticPoolForNode(
 	if err := c.List(ctx, &pools); err != nil {
 		return fmt.Errorf("list resourcepools: %w", err)
 	}
-	if !isNodeEligibleForAutoPool(node, pools.Items) {
+	if !isNodeEligibleForAutoPool(node, pools.Items, extraGPUs) {
 		if node.Labels[naming.LabelAutoPool] != "" {
 			orig := node.DeepCopy()
 			delete(node.Labels, naming.LabelAutoPool)
@@ -282,7 +293,7 @@ func ensureAutoElasticPoolForNode(
 		return nil
 	}
 
-	poolName, displayName, gpuModel, rdma := autoElasticPoolIdentity(node)
+	poolName, displayName, gpuModel, rdma := autoElasticPoolIdentity(node, extraGPUs)
 	if node.Labels[naming.LabelAutoPool] != poolName {
 		orig := node.DeepCopy()
 		if node.Labels == nil {
@@ -311,10 +322,18 @@ func ensureAutoElasticPoolForNode(
 				NodeSelector: map[string]string{naming.LabelAutoPool: poolName},
 			},
 		}
-		if err := c.Create(ctx, rp); err != nil && !apierrors.IsAlreadyExists(err) {
+		if err := c.Create(ctx, rp); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				return nil
+			}
 			return fmt.Errorf("create auto resourcepool %s: %w", poolName, err)
 		}
 		logf.FromContext(ctx).Info("Created auto-managed ResourcePool", "resourcepool", poolName)
+		if recorder != nil {
+			recorder.Eventf(rp, node, corev1.EventTypeNormal, "AutoPoolCreated", "Create",
+				"Created auto-managed ResourcePool %s for node %s (gpuModel=%s, rdma=%t)",
+				poolName, node.Name, gpuModel, rdma)
+		}
 		return nil
 	}
 	if err != nil {
@@ -338,7 +357,7 @@ func ensureAutoElasticPoolForNode(
 	return nil
 }
 
-func isNodeEligibleForAutoPool(node *corev1.Node, pools []v1.ResourcePool) bool {
+func isNodeEligibleForAutoPool(node *corev1.Node, pools []v1.ResourcePool, extraGPUs []string) bool {
 	if !instancetype.IsComputeNode(node) {
 		return false
 	}
@@ -349,7 +368,8 @@ func isNodeEligibleForAutoPool(node *corev1.Node, pools []v1.ResourcePool) bool 
 		if t.Effect != corev1.TaintEffectNoSchedule && t.Effect != corev1.TaintEffectNoExecute {
 			continue
 		}
-		if t.Key == string(instancetype.ResourceGPU) || strings.HasPrefix(t.Key, "node.kubernetes.io/") {
+		if instancetype.IsGPUResourceNameWithExtra(corev1.ResourceName(t.Key), extraGPUs) ||
+			strings.HasPrefix(t.Key, "node.kubernetes.io/") {
 			continue
 		}
 		return false
@@ -366,13 +386,27 @@ func isNodeEligibleForAutoPool(node *corev1.Node, pools []v1.ResourcePool) bool 
 	return true
 }
 
-func resolvedNodeHardware(node *corev1.Node) (gpuSlug, displayModel string, rdma bool) {
+func gpuSlugFromResourceName(res corev1.ResourceName) string {
+	vendor, device, ok := strings.Cut(string(res), "/")
+	if !ok {
+		return naming.GPUSlug(string(res))
+	}
+	if device != "" && !strings.EqualFold(device, "gpu") {
+		return naming.GPUSlug(device)
+	}
+	if prefix, _, hasDot := strings.Cut(vendor, "."); hasDot && prefix != "" {
+		return naming.SanitizeName(prefix)
+	}
+	return naming.GPUSlug(vendor)
+}
+
+func resolvedNodeHardware(node *corev1.Node, extraGPUs []string) (gpuSlug, displayModel string, rdma bool) {
 	rdma = instancetype.NodeHasRDMA(node)
 	if node == nil {
 		return naming.GPUModelCPU, "", rdma
 	}
 	rawModel := instancetype.NodeGPUModel(node)
-	gpuCount := instancetype.NodeGPUCount(node)
+	gpuRes, gpuCount := instancetype.NodeGPUInfo(node, extraGPUs...)
 	switch {
 	case rawModel != "":
 		return naming.GPUSlug(rawModel), rawModel, rdma
@@ -380,6 +414,10 @@ func resolvedNodeHardware(node *corev1.Node) (gpuSlug, displayModel string, rdma
 		if cur := strings.TrimSpace(node.Labels[naming.LabelGPUModel]); cur != "" && !strings.EqualFold(cur, naming.GPUModelCPU) {
 			slug := naming.GPUSlug(cur)
 			return slug, strings.ToUpper(slug), rdma
+		}
+		if gpuRes != "" && gpuRes != instancetype.ResourceGPU {
+			slug := gpuSlugFromResourceName(gpuRes)
+			return slug, string(gpuRes), rdma
 		}
 		slug := naming.GPUSlug("")
 		return slug, strings.ToUpper(slug), rdma
@@ -395,9 +433,9 @@ func resolvedNodeHardware(node *corev1.Node) (gpuSlug, displayModel string, rdma
 	}
 }
 
-func autoElasticPoolIdentity(node *corev1.Node) (poolName, displayName, gpuSlug string, rdma bool) {
-	slug, displayModel, rdma := resolvedNodeHardware(node)
-	if instancetype.NodeGPUCount(node) <= 0 && slug == naming.GPUModelCPU {
+func autoElasticPoolIdentity(node *corev1.Node, extraGPUs []string) (poolName, displayName, gpuSlug string, rdma bool) {
+	slug, displayModel, rdma := resolvedNodeHardware(node, extraGPUs)
+	if instancetype.NodeGPUCountWithExtra(node, extraGPUs...) <= 0 && slug == naming.GPUModelCPU {
 		return "elastic-cpu", "Public Elastic Pool (CPU)", naming.GPUModelCPU, false
 	}
 	if displayModel == "" {
@@ -407,6 +445,18 @@ func autoElasticPoolIdentity(node *corev1.Node) (poolName, displayName, gpuSlug 
 		return "elastic-" + slug + "-rdma", fmt.Sprintf("Public Elastic Pool (%s RDMA)", displayModel), slug, true
 	}
 	return "elastic-" + slug, fmt.Sprintf("Public Elastic Pool (%s)", displayModel), slug, false
+}
+
+func instanceTypeNameGPUSlug(name string) string {
+	trimmed, ok := strings.CutPrefix(name, "gpu-")
+	if !ok {
+		return ""
+	}
+	idx := strings.LastIndex(trimmed, "-")
+	if idx <= 0 {
+		return ""
+	}
+	return trimmed[:idx]
 }
 
 // reconcileHardwareInstanceTypes probes all active compute nodes, creates
@@ -419,6 +469,7 @@ func reconcileHardwareInstanceTypes(
 	ctx context.Context,
 	c client.Client,
 	cfg platform.InstanceTypes,
+	gpuCfg platform.GPUConfig,
 ) error {
 	var nodeList corev1.NodeList
 	if err := c.List(ctx, &nodeList); err != nil {
@@ -432,7 +483,7 @@ func reconcileHardwareInstanceTypes(
 		if !instancetype.IsComputeNode(n) {
 			continue
 		}
-		if instancetype.NodeGPUCount(n) <= 0 && instancetype.NodeHasGPUIdentity(n) {
+		if instancetype.NodeGPUCountWithExtra(n, gpuCfg.ResourceNames...) <= 0 && instancetype.NodeHasGPUIdentity(n) {
 			if model := instancetype.NodeGPUModel(n); model != "" {
 				preserveGPUSlugs[naming.GPUSlug(model)] = true
 			} else if cur := strings.TrimSpace(n.Labels[naming.LabelGPUModel]); cur != "" && !strings.EqualFold(cur, naming.GPUModelCPU) {
@@ -458,7 +509,7 @@ func reconcileHardwareInstanceTypes(
 		existingByName[it.Name] = it
 	}
 
-	candidates := instancetype.SynthesizeInstanceTypesFromNodes(nodes, cfg)
+	candidates := instancetype.SynthesizeInstanceTypesFromNodesWithGPU(nodes, cfg, gpuCfg)
 	desired := make(map[string]bool, len(candidates))
 	var errs []error
 	log := logf.FromContext(ctx)
@@ -492,7 +543,9 @@ func reconcileHardwareInstanceTypes(
 		if it.Annotations[naming.AnnotationAutoManaged] != valueTrue || desired[it.Name] {
 			continue
 		}
-		if it.Spec.GPU > 0 && (preserveAllGPU || preserveGPUSlugs[naming.GPUSlug(it.Spec.GPUModel)]) {
+		if it.Spec.GPU > 0 && (preserveAllGPU ||
+			preserveGPUSlugs[naming.GPUSlug(it.Spec.GPUModel)] ||
+			preserveGPUSlugs[instanceTypeNameGPUSlug(it.Name)]) {
 			continue
 		}
 		if err := c.Delete(ctx, it); err != nil && !apierrors.IsNotFound(err) {

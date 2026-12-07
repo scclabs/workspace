@@ -63,6 +63,25 @@ type ResourcePoolSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	HotSpareNodes *int32 `json:"hotSpareNodes,omitempty"`
+	// topologyName optionally references an existing Kueue Topology, or overrides the
+	// name of the Kueue Topology projected from topologyLevels. When topologyLevels is
+	// set and topologyName is empty, the controller projects a Topology named
+	// naming.PoolTopologyName(pool.Name). When only topologyName is set, the projected
+	// ResourceFlavor references that existing external Kueue Topology.
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	TopologyName string `json:"topologyName,omitempty"`
+	// topologyLevels optionally lists node label keys ordered from broadest to narrowest
+	// (e.g. ["nvidia.com/superpod-su", "kubernetes.io/hostname"]) from which
+	// CohortProjectionReconciler projects a Kueue Topology for Topology-Aware Scheduling.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=317
+	// +kubebuilder:validation:XValidation:rule="self.all(l, !l.contains(' ')) && self.all(l, self.filter(x, x == l).size() == 1)",message="topologyLevels entries must be unique non-whitespace node label keys"
+	TopologyLevels []string `json:"topologyLevels,omitempty"`
 }
 
 // ResourcePoolNodeSlot summarizes remaining schedulable and reclaimable capacity

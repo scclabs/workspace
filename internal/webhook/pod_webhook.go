@@ -32,6 +32,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -147,9 +148,15 @@ func (m *PodMutator) catalogReader() client.Reader {
 
 // Handle processes Pod admission mutation requests.
 func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admission.Response {
+	resp, reason := m.handle(ctx, req)
+	observeAdmission(webhookNamePod, resp, reason)
+	return resp
+}
+
+func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admission.Response, string) {
 	pod := &corev1.Pod{}
 	if err := m.Decoder.Decode(req, pod); err != nil {
-		return admission.Errored(http.StatusBadRequest, err)
+		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
 	}
 
 	nsName := req.Namespace
@@ -157,19 +164,19 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		nsName = pod.Namespace
 	}
 	if nsName == "" {
-		return admission.Denied("pod namespace is required")
+		return admission.Denied("pod namespace is required"), reasonInvalidRequest
 	}
 	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
 	if cfgErr != nil {
-		return admission.Errored(http.StatusInternalServerError, cfgErr)
+		return admission.Errored(http.StatusInternalServerError, cfgErr), reasonInternalError
 	}
 	catReader := m.catalogReader()
 	nsInfo, skip, err := lookupNamespaceAdmission(ctx, catReader, nsName, cfg)
 	if err != nil {
-		return admission.Errored(http.StatusInternalServerError, err)
+		return admission.Errored(http.StatusInternalServerError, err), reasonInternalError
 	}
 	if skip {
-		return admission.Allowed("namespace is not a managed workspace workload namespace")
+		return admission.Allowed("namespace is not a managed workspace workload namespace"), reasonNotManaged
 	}
 
 	trusted := isTrustedCallerWithPrefixes(req.UserInfo.Username, m.TrustedSAPrefixes) ||
@@ -179,23 +186,23 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 			return admission.Denied(fmt.Sprintf(
 				"label %s=%s is reserved for platform controllers",
 				labelWorkloadRole, workloadRoleHelper,
-			))
+			)), reasonSecurityGuard
 		}
-		return admission.Allowed("helper pod is exempt from workspace mutation")
+		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
 	}
 
-	if denyMsg := validateIncomingPod(pod, req.UserInfo.Username, trusted, m.KueueEnabled); denyMsg != "" {
-		return admission.Denied(denyMsg)
+	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, trusted, m.KueueEnabled); denyMsg != "" {
+		return admission.Denied(denyMsg), reason
 	}
 	if !trusted {
 		if err := validateForbiddenEnvFrom(ctx, m.Client, nsName, &pod.Spec); err != nil {
-			return admission.Denied(err.Error())
+			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 		if err := validateForbiddenPlatformSecrets(ctx, m.Client, nsName, &pod.Spec); err != nil {
-			return admission.Denied(err.Error())
+			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 		if err := m.verifyPodControllerOwner(ctx, nsName, req.UserInfo.Username, pod.OwnerReferences); err != nil {
-			return admission.Denied(err.Error())
+			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 	}
 
@@ -203,15 +210,15 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	changed := applyTenantPodBaseline(mutated, trusted)
 	jfsChanged, err := maskJuiceFSConfigMountsWithCatalog(ctx, m.Client, catReader, nsName, mutated)
 	if err != nil {
-		return admission.Denied(err.Error())
+		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 	if jfsChanged {
 		changed = true
 	}
 
-	qChanged, qErr := m.applyPodQueueAlignment(mutated, nsInfo.defaultQueue, trusted)
+	qChanged, qErr := m.applyPodQueueAlignment(ctx, mutated, nsInfo, trusted)
 	if qErr != nil {
-		return admission.Denied(qErr.Error())
+		return admission.Denied(qErr.Error()), denyReason(qErr, reasonQueuePolicy)
 	}
 	if qChanged {
 		changed = true
@@ -219,11 +226,11 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 
 	rdmaRequested, err := parseRDMARequest(mutated.Labels, mutated.Annotations)
 	if err != nil {
-		return admission.Denied(err.Error())
+		return admission.Denied(err.Error()), reasonRDMAPolicy
 	}
 	if rdmaRequested {
 		if err := verifyPodMultiNodeOwner(ctx, m.Client, nsName, mutated.OwnerReferences); err != nil {
-			return admission.Denied(err.Error())
+			return admission.Denied(err.Error()), reasonRDMAPolicy
 		}
 	}
 
@@ -232,24 +239,26 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 		return m.handlePodWithoutInstanceType(ctx, req, nsInfo.ns, cfg, mutated, rdmaRequested, trusted, changed)
 	}
 
-	it, denyMsg := m.fetchAndCheckInstanceType(ctx, itName, rdmaRequested)
-	if denyMsg != "" {
-		return admission.Denied(denyMsg)
+	it, itErr := m.fetchAndCheckInstanceType(ctx, itName, rdmaRequested, cfg)
+	if itErr != nil {
+		return admission.Denied(itErr.Error()), denyReason(itErr, reasonInstanceTypeNotFound)
 	}
 
 	if !trusted {
 		if err := validateStrictSecondaryContainers(&pod.Spec, &it.Spec); err != nil {
-			return admission.Denied(err.Error())
+			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 	}
 
-	applyInstanceTypeToPod(mutated, it, rdmaRequested)
+	extraGPUs := gpuExtraResources(cfg)
+	applyInstanceTypeToPod(mutated, it, rdmaRequested, extraGPUs...)
 	if !trusted {
-		if err := validateFinalRuntimeClass(&mutated.Spec); err != nil {
-			return admission.Denied(err.Error())
+		allowMIG := mutated.Annotations[naming.AnnotationMIGGranted] == valueTrue
+		if err := validateFinalRuntimeClass(&mutated.Spec, allowMIG, extraGPUs...); err != nil {
+			return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
 		}
 	}
-	return marshalPatch(req, mutated)
+	return marshalPatch(req, mutated), reasonOK
 }
 
 func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
@@ -262,20 +271,20 @@ func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
 	}
 }
 
-func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEnabled bool) string {
+func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEnabled bool) (string, string) {
 	if trusted {
-		return ""
+		return "", ""
 	}
 	isKueue := strings.HasPrefix(username, "system:serviceaccount:kueue-system:")
 	if !isKueue &&
 		pod.Labels[labelKueueManaged] != "" &&
 		!hasKueueSchedulingGate(pod.Spec.SchedulingGates) {
-		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged)
+		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
 	}
 	for k, v := range pod.Annotations {
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
 			strings.EqualFold(strings.TrimSpace(v), "unconfined") {
-			return fmt.Sprintf("annotation %q=unconfined is forbidden in Workspace namespaces", k)
+			return fmt.Sprintf("annotation %q=unconfined is forbidden in Workspace namespaces", k), reasonSecurityGuard
 		}
 	}
 	opts := tenantPodValidateOpts{
@@ -283,9 +292,9 @@ func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEn
 		allowPoolTolerations: kueueEnabled && (isKueue || hasKueueSuspendedParent(pod.OwnerReferences)),
 	}
 	if err := validateTenantPodTemplateSpec(&pod.Spec, opts); err != nil {
-		return err.Error()
+		return err.Error(), reasonSecurityGuard
 	}
-	return ""
+	return "", ""
 }
 
 func hasKueueSchedulingGate(gates []corev1.PodSchedulingGate) bool {
@@ -325,27 +334,33 @@ func (m *PodMutator) fetchAndCheckInstanceType(
 	ctx context.Context,
 	itName string,
 	rdmaRequested bool,
-) (*v1.InstanceType, string) {
+	cfg *platform.Config,
+) (*v1.InstanceType, error) {
 	it := &v1.InstanceType{}
 	if err := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
-		return nil, fmt.Sprintf("instance type %q not found: %v", itName, err)
+		return nil, denyErr(reasonInstanceTypeNotFound, "instance type %q not found: %v", itName, err)
+	}
+	if err := validateInstanceTypeMIGPolicy(it, cfg); err != nil {
+		return nil, err
 	}
 	if !rdmaRequested {
-		return it, ""
+		return it, nil
 	}
 	if it.Spec.RDMA == nil {
-		return nil, fmt.Sprintf(
+		return nil, denyErr(
+			reasonRDMAPolicy,
 			"instance type %q does not support RDMA; only full-node RDMA instance types may set %s=true",
 			itName, naming.LabelNetworkRDMA,
 		)
 	}
 	if it.Spec.RDMA.Mode != "" && it.Spec.RDMA.Mode != v1.RDMAModeMultus && it.Spec.RDMA.Mode != v1.RDMAModeIB {
-		return nil, fmt.Sprintf(
+		return nil, denyErr(
+			reasonRDMAPolicy,
 			"instance type %q uses forbidden RDMA mode %q; only Multus (Spiderpool) or IB is allowed",
 			itName, it.Spec.RDMA.Mode,
 		)
 	}
-	return it, ""
+	return it, nil
 }
 
 func (m *PodMutator) handlePodWithoutInstanceType(
@@ -357,41 +372,42 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	rdmaRequested bool,
 	trusted bool,
 	changed bool,
-) admission.Response {
+) (admission.Response, string) {
+	extraGPUs := gpuExtraResources(cfg)
 	if trusted && isPlatformServingControllerPod(mutated.OwnerReferences) && !rdmaRequested {
 		nsName := req.Namespace
 		if nsObj != nil && nsObj.Name != "" {
 			nsName = nsObj.Name
 		}
 		if namespaceHasComputeResourceQuota(ctx, m.Client, nsName) && cfg != nil {
-			if defaultOptionalContainerResources(&mutated.Spec, cfg.InstanceTypes.OptionalGuardrails) {
+			if defaultOptionalContainerResources(&mutated.Spec, cfg.InstanceTypes.OptionalGuardrails, extraGPUs...) {
 				changed = true
 			}
 		}
 		if !changed {
-			return admission.Allowed("platform controller pod requires no instanceType mutation")
+			return admission.Allowed("platform controller pod requires no instanceType mutation"), reasonExempt
 		}
-		return marshalPatch(req, mutated)
+		return marshalPatch(req, mutated), reasonOK
 	}
 	if !isOptionalInstanceType(nsObj, cfg) {
 		return admission.Denied(fmt.Sprintf(
 			"pod must specify %s in labels or annotations",
 			naming.LabelInstanceType,
-		))
+		)), reasonInstanceTypeMissing
 	}
 	optChanged, optErr := applyOptionalNativePodSpec(ctx, m.catalogReader(), &mutated.Spec, &mutated.Annotations, rdmaRequested, true, cfg)
 	if optErr != nil {
-		return admission.Denied(optErr.Error())
+		return admission.Denied(optErr.Error()), denyReason(optErr, reasonOptionalGuardrail)
 	}
 	if !trusted {
-		if err := validateFinalRuntimeClass(&mutated.Spec); err != nil {
-			return admission.Denied(err.Error())
+		if err := validateFinalRuntimeClass(&mutated.Spec, false, extraGPUs...); err != nil {
+			return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
 		}
 	}
 	if !changed && !optChanged {
-		return admission.Allowed("optional instanceType pod requires no mutation")
+		return admission.Allowed("optional instanceType pod requires no mutation"), reasonOK
 	}
-	return marshalPatch(req, mutated)
+	return marshalPatch(req, mutated), reasonOK
 }
 
 func namespaceHasComputeResourceQuota(ctx context.Context, c client.Reader, ns string) bool {
@@ -696,7 +712,7 @@ func parseRDMARequest(labels, annotations map[string]string) (bool, error) {
 	lblVal := labels[naming.LabelNetworkRDMA]
 	annVal := annotations[naming.LabelNetworkRDMA]
 	if lblVal != "" && annVal != "" && lblVal != annVal {
-		return false, fmt.Errorf("conflicting %s label (%q) and annotation (%q)", naming.LabelNetworkRDMA, lblVal, annVal)
+		return false, denyErr(reasonRDMAPolicy, "conflicting %s label (%q) and annotation (%q)", naming.LabelNetworkRDMA, lblVal, annVal)
 	}
 	raw := lblVal
 	if raw == "" {
@@ -708,12 +724,12 @@ func parseRDMARequest(labels, annotations map[string]string) (bool, error) {
 	case valueTrue:
 		return true, nil
 	default:
-		return false, fmt.Errorf("invalid %s value %q: must be \"true\" or \"false\"", naming.LabelNetworkRDMA, raw)
+		return false, denyErr(reasonRDMAPolicy, "invalid %s value %q: must be \"true\" or \"false\"", naming.LabelNetworkRDMA, raw)
 	}
 }
 
-func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType, enableRDMA bool) {
-	applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, enableRDMA, true)
+func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType, enableRDMA bool, extraGPUs ...string) {
+	applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, enableRDMA, true, extraGPUs...)
 	backfillOverlayShmSizeLimits(pod)
 }
 
@@ -791,15 +807,16 @@ func findShmMemoryVolumeForContainer(c *corev1.Container, volumes []corev1.Volum
 }
 
 // applyInstanceTypeToPodSpec authoritatively applies an InstanceType to a PodSpec.
-// When stampCNIGranted is false (used at top-level workload admission), CNI/Spiderpool
-// annotations are deferred to PodMutator while resources and selectors are populated
-// so Kueue computes exact quota.
+// When stampTrustGrants is false (used at top-level workload admission), CNI/Spiderpool
+// annotations and security.workspace.scclabs.dev/* grant annotations are deferred to
+// PodMutator while resources and selectors are populated so Kueue computes exact quota.
 func applyInstanceTypeToPodSpec(
 	spec *corev1.PodSpec,
 	annotations *map[string]string,
 	it *v1.InstanceType,
 	enableRDMA bool,
-	stampCNIGranted bool,
+	stampTrustGrants bool,
+	extraGPUs ...string,
 ) {
 	// Clear Pod-level spec.resources so KEP-2837 Pod-level resources cannot
 	// bypass Strict InstanceType slice alignment or smuggle extended devices.
@@ -817,7 +834,7 @@ func applyInstanceTypeToPodSpec(
 		primaryFlavor[corev1.ResourceMemory] = *resource.NewQuantity(remMem, resource.BinarySI)
 	}
 	if len(spec.Containers) > 0 {
-		overwriteFlavorResources(&spec.Containers[0].Resources, primaryFlavor, it.Spec.GPU > 0)
+		overwriteFlavorResources(&spec.Containers[0].Resources, primaryFlavor, it.Spec.GPU > 0, extraGPUs...)
 	}
 	initShape := corev1.ResourceList{}
 	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
@@ -853,14 +870,22 @@ func applyInstanceTypeToPodSpec(
 		}
 	}
 
-	if it.Spec.GPU > 0 && spec.RuntimeClassName == nil &&
-		instancetype.GPUResourceName(it.Spec.GPUModel) == instancetype.ResourceGPU {
-		rc := runtimeClassNVIDIA
-		spec.RuntimeClassName = &rc
+	gpuResName := instancetype.GPUResourceName(it.Spec.GPUModel)
+	if it.Spec.GPU > 0 {
+		if spec.RuntimeClassName == nil && instancetype.IsNVIDIAGPUResource(gpuResName) {
+			rc := runtimeClassNVIDIA
+			spec.RuntimeClassName = &rc
+		}
+		if len(spec.Containers) > 0 && stampTrustGrants && annotations != nil && instancetype.IsMIGResourceName(gpuResName) {
+			if *annotations == nil {
+				*annotations = map[string]string{}
+			}
+			(*annotations)[naming.AnnotationMIGGranted] = valueTrue
+		}
 	}
 
 	if enableRDMA && it.Spec.RDMA != nil {
-		applyRDMAToPodSpec(spec, annotations, it.Spec.RDMA, stampCNIGranted)
+		applyRDMAToPodSpec(spec, annotations, it.Spec.RDMA, stampTrustGrants)
 	}
 }
 
@@ -926,17 +951,32 @@ func isSidecar(c *corev1.Container) bool {
 	return c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
 }
 
+func clearGPUResources(list corev1.ResourceList, extraGPUs []string) {
+	for name := range list {
+		if instancetype.IsGPUResourceNameWithExtra(name, extraGPUs) || instancetype.IsMIGResourceName(name) {
+			delete(list, name)
+		}
+	}
+}
+
 // overwriteFlavorResources authoritatively replaces every resource on both
 // requests and limits with the InstanceType flavor, stripping any user-supplied
-// extended resources (e.g. smuggled rdma/*, nvidia.com/vgpu, or stray GPUs)
-// so slice alignment and RDMA gating cannot be bypassed.
-func overwriteFlavorResources(res *corev1.ResourceRequirements, flavor corev1.ResourceList, hasGPU bool) {
+// extended resources (e.g. smuggled rdma/*, nvidia.com/vgpu, or conflicting GPU/MIG
+// types) so slice alignment and RDMA/MIG gating cannot be bypassed.
+func overwriteFlavorResources(
+	res *corev1.ResourceRequirements,
+	flavor corev1.ResourceList,
+	hasGPU bool,
+	extraGPUs ...string,
+) {
+	clearGPUResources(res.Requests, extraGPUs)
+	clearGPUResources(res.Limits, extraGPUs)
 	res.Requests = corev1.ResourceList{}
 	res.Limits = corev1.ResourceList{}
 	overwriteResources(res, flavor)
 	if !hasGPU {
-		delete(res.Requests, instancetype.ResourceGPU)
-		delete(res.Limits, instancetype.ResourceGPU)
+		clearGPUResources(res.Requests, extraGPUs)
+		clearGPUResources(res.Limits, extraGPUs)
 	}
 }
 
@@ -1105,6 +1145,8 @@ type admissionNamespaceInfo struct {
 	ns                  *corev1.Namespace
 	defaultQueue        string
 	defaultInstanceType string
+	maxExecTimeOnDemand string
+	maxExecTimeSpot     string
 }
 
 // lookupNamespaceAdmission resolves admission defaults purely from the target
@@ -1141,18 +1183,25 @@ func lookupNamespaceAdmission(
 			defQueue = naming.OndemandQueueName
 		}
 	}
+	var maxExecOnDemand, maxExecSpot string
+	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeOnDemand])); ok {
+		maxExecOnDemand = strconv.FormatInt(secs, 10)
+	}
+	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeSpot])); ok {
+		maxExecSpot = strconv.FormatInt(secs, 10)
+	}
 	return &admissionNamespaceInfo{
 		ns:                  ns,
 		defaultQueue:        defQueue,
 		defaultInstanceType: strings.TrimSpace(ns.Labels[naming.LabelDefaultInstanceType]),
+		maxExecTimeOnDemand: maxExecOnDemand,
+		maxExecTimeSpot:     maxExecSpot,
 	}, false, nil
 }
 
-// alignQueuePriorityAndLabels ensures workloads routed to the spot queue carry
-// workspace.scclabs.dev/queue-class=Spot and a low-priority PriorityClassName
-// (defaulting to kp-spot-opportunistic, rejecting high-priority classes), and
-// defaults empty priorityClassName on tenant ondemand workloads to kp-train.
-func (m *PodMutator) applyPodQueueAlignment(mutated *corev1.Pod, defaultQueue string, trusted bool) (bool, error) {
+// applyPodQueueAlignment defaults the Kueue queue and max execution time on
+// standalone/leaf-queued Pods and aligns queue-class and priorityClassName.
+func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1.Pod, nsInfo *admissionNamespaceInfo, trusted bool) (bool, error) {
 	if !m.KueueEnabled {
 		return false, nil
 	}
@@ -1162,7 +1211,7 @@ func (m *PodMutator) applyPodQueueAlignment(mutated *corev1.Pod, defaultQueue st
 		if mutated.Labels == nil {
 			mutated.Labels = map[string]string{}
 		}
-		mutated.Labels[labelKueueQueueName] = defaultQueue
+		mutated.Labels[labelKueueQueueName] = nsInfo.defaultQueue
 		changed = true
 	}
 	effectiveQueue := mutated.Labels[labelKueueQueueName]
@@ -1172,6 +1221,7 @@ func (m *PodMutator) applyPodQueueAlignment(mutated *corev1.Pod, defaultQueue st
 	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
 		effectiveQueue = naming.SpotQueueName
 	}
+	origPriorityClass := mutated.Spec.PriorityClassName
 	qChanged, err := alignQueuePriorityAndLabels(
 		effectiveQueue,
 		&mutated.Labels,
@@ -1179,9 +1229,70 @@ func (m *PodMutator) applyPodQueueAlignment(mutated *corev1.Pod, defaultQueue st
 		true,
 		trusted,
 	)
-	return changed || qChanged, err
+	if err != nil {
+		return false, err
+	}
+	if qChanged {
+		changed = true
+	}
+	// Built-in Kubernetes Priority admission mutates Pod.Spec.Priority to 0 before
+	// MutatingAdmissionWebhooks run when priorityClassName is omitted. Sync Spec.Priority
+	// with the injected PriorityClass value (or clear it if lookup is unavailable) so
+	// Priority validation accepts the mutated Pod with the real integer priority.
+	if origPriorityClass == "" && mutated.Spec.PriorityClassName != "" {
+		pc := &schedulingv1.PriorityClass{}
+		if m.catalogReader() != nil && m.catalogReader().Get(ctx, types.NamespacedName{Name: mutated.Spec.PriorityClassName}, pc) == nil {
+			val := pc.Value
+			if mutated.Spec.Priority == nil || *mutated.Spec.Priority != val {
+				mutated.Spec.Priority = &val
+				changed = true
+			}
+		} else if mutated.Spec.Priority != nil {
+			mutated.Spec.Priority = nil
+			changed = true
+		}
+	}
+	if !hasSuspendedParent && effectiveQueue != "" {
+		tChanged, tErr := applyPodMaxExecTime(mutated, nsInfo, effectiveQueue, trusted)
+		if tErr != nil {
+			return false, tErr
+		}
+		if tChanged {
+			changed = true
+		}
+	}
+	return changed, nil
 }
 
+func applyPodMaxExecTime(
+	mutated *corev1.Pod,
+	nsInfo *admissionNamespaceInfo,
+	effectiveQueue string,
+	trusted bool,
+) (bool, error) {
+	ceilingSecs, ceilingStr := nsInfo.maxExecTimeForQueue(effectiveQueue)
+	if raw, exists := mutated.Labels[naming.LabelKueueMaxExecTimeSeconds]; exists {
+		if !trusted {
+			if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	}
+	if trusted || ceilingStr == "" {
+		return false, nil
+	}
+	if mutated.Labels == nil {
+		mutated.Labels = map[string]string{}
+	}
+	mutated.Labels[naming.LabelKueueMaxExecTimeSeconds] = ceilingStr
+	return true, nil
+}
+
+// alignQueuePriorityAndLabels ensures workloads routed to the spot queue carry
+// workspace.scclabs.dev/queue-class=Spot and a low-priority PriorityClassName
+// (defaulting to kp-spot-opportunistic, rejecting high-priority classes), and
+// defaults empty priorityClassName on tenant ondemand workloads to kp-train.
 func alignQueuePriorityAndLabels(
 	queueName string,
 	lbls *map[string]string,
@@ -1210,7 +1321,8 @@ func alignQueuePriorityAndLabels(
 			} else if !trusted &&
 				podSpec.PriorityClassName != naming.PrioritySpotOpportunistic &&
 				podSpec.PriorityClassName != naming.PriorityTidalBatch {
-				return false, fmt.Errorf(
+				return false, denyErr(
+					reasonQueuePolicy,
 					"workloads in the %s queue must use %s priorityClassName (got %q)",
 					naming.SpotQueueName, naming.PrioritySpotOpportunistic, podSpec.PriorityClassName,
 				)

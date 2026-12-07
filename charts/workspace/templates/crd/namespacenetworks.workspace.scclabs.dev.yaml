@@ -75,6 +75,14 @@ spec:
                 items:
                   type: string
                 type: array
+              egressAllowNamespaces:
+                description: |-
+                  egressAllowNamespaces lists additional Kubernetes Namespace names this namespace
+                  may initiate egress connections to.
+                items:
+                  type: string
+                maxItems: 64
+                type: array
               egressDenyCIDRs:
                 description: egressDenyCIDRs lists outbound IP/CIDR blocklist entries
                   (deny always overrides allow).

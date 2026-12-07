@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -53,7 +55,7 @@ func TestEnsureAutoElasticPoolCorrectsDriftedHardware(t *testing.T) {
 			instancetype.ResourceGPU: *resource.NewQuantity(8, resource.DecimalSI),
 		}},
 	}
-	poolName, _, _, rdma := autoElasticPoolIdentity(node)
+	poolName, _, _, rdma := autoElasticPoolIdentity(node, nil)
 	if poolName != "elastic-5090-rdma" || !rdma {
 		t.Fatalf("auto pool identity = %s rdma=%v, want elastic-5090-rdma rdma=true", poolName, rdma)
 	}
@@ -70,7 +72,7 @@ func TestEnsureAutoElasticPoolCorrectsDriftedHardware(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(node, drifted).Build()
 
-	if err := ensureAutoElasticPoolForNode(context.Background(), c, node); err != nil {
+	if err := ensureAutoElasticPoolForNode(context.Background(), c, node, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var got v1.ResourcePool
@@ -126,7 +128,7 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 	// Initial synthesis with default IB config.
 	var cfg platform.InstanceTypes
 	cfg.RDMA.Mode = string(v1.RDMAModeIB)
-	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg, platform.GPUConfig{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -144,7 +146,7 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 		Resources:   corev1.ResourceList{"rdma/roce_gdr": resource.MustParse("8")},
 		Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
 	}
-	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg, platform.GPUConfig{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
@@ -159,7 +161,7 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 	if err := c.Delete(context.Background(), rdmaNode); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg, platform.GPUConfig{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
@@ -175,7 +177,7 @@ func TestEnsureHardwareInstanceTypesSyncsAutoManagedRDMA(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.RDMA = platform.InstanceTypeRDMA{Mode: string(v1.RDMAModeIB)}
-	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg); err != nil {
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg, platform.GPUConfig{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-h800-8x"}, &it8); err != nil {
@@ -251,7 +253,7 @@ func TestReconcileHardwareInstanceTypesPrunesStaleAndProtectsAdmin(t *testing.T)
 		Build()
 	cfg, _ := platform.Parse(nil)
 
-	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg.InstanceTypes); err != nil {
+	if err := reconcileHardwareInstanceTypes(context.Background(), c, cfg.InstanceTypes, cfg.GPU); err != nil {
 		t.Fatal(err)
 	}
 
@@ -428,5 +430,118 @@ func TestNodeHardwareProbeReconcileDeterministicAcrossSameModelNodes(t *testing.
 		afterA.Spec.RDMA.Mode != v1.RDMAModeIB || afterB.Spec.RDMA.Mode != v1.RDMAModeIB {
 		t.Fatalf("expected deterministic IB RDMA mode without oscillation: afterA=%+v afterB=%+v",
 			afterA.Spec.RDMA, afterB.Spec.RDMA)
+	}
+}
+
+func TestNodeHardwareProbeMultiVendorGPUAndAutoPoolEvent(t *testing.T) {
+	s := newControllerTestScheme(t)
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data: map[string]string{
+			platform.ConfigKey: "gpu:\n  resourceNames:\n    - enflame.com/gcu\n",
+		},
+	}
+	amdNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "amd-node-1",
+			Labels: map[string]string{"amd.com/gpu.product-name": "AMD-Instinct-MI300X"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("128"),
+				corev1.ResourceMemory: resource.MustParse("1024Gi"),
+				"amd.com/gpu":         resource.MustParse("8"),
+			},
+		},
+	}
+	gcuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gcu-node-1",
+		},
+		Spec: corev1.NodeSpec{
+			Taints: []corev1.Taint{{Key: "enflame.com/gcu", Effect: corev1.TaintEffectNoSchedule}},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"enflame.com/gcu":     resource.MustParse("4"),
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(cfgCM, amdNode, gcuNode).Build()
+	rec := events.NewFakeRecorder(16)
+	r := &NodeHardwareProbeReconciler{
+		Client:   c,
+		Config:   &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Recorder: rec,
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "amd-node-1"}}); err != nil {
+		t.Fatalf("Reconcile amd-node-1: %v", err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "gcu-node-1"}}); err != nil {
+		t.Fatalf("Reconcile gcu-node-1: %v", err)
+	}
+
+	// Verify auto-managed ResourcePools and Events.
+	for _, wantPool := range []struct {
+		name  string
+		model string
+	}{
+		{"elastic-mi300x", "mi300x"},
+		{"elastic-gcu", "gcu"},
+	} {
+		var rp v1.ResourcePool
+		if err := c.Get(context.Background(), client.ObjectKey{Name: wantPool.name}, &rp); err != nil {
+			t.Fatalf("expected auto pool %s: %v", wantPool.name, err)
+		}
+		if rp.Spec.GPUModel != wantPool.model {
+			t.Fatalf("pool %s GPUModel = %q, want %q", wantPool.name, rp.Spec.GPUModel, wantPool.model)
+		}
+	}
+	evs := drainRecorderEvents(rec)
+	if len(evs) != 2 || !strings.Contains(evs[0], "AutoPoolCreated") || !strings.Contains(evs[1], "AutoPoolCreated") {
+		t.Fatalf("expected 2 AutoPoolCreated events, got %v", evs)
+	}
+
+	// Re-reconcile same nodes => no duplicate AutoPoolCreated event.
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "amd-node-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if evs := drainRecorderEvents(rec); len(evs) != 0 {
+		t.Fatalf("expected no duplicate AutoPoolCreated event, got %v", evs)
+	}
+
+	// Verify synthesized multi-vendor InstanceTypes carry exact vendor resource in spec.gpuModel.
+	var itAMD, itGCU v1.InstanceType
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-mi300x-8x"}, &itAMD); err != nil {
+		t.Fatalf("expected gpu-mi300x-8x: %v", err)
+	}
+	if itAMD.Spec.GPUModel != "amd.com/gpu" {
+		t.Fatalf("gpu-mi300x-8x GPUModel = %q, want amd.com/gpu", itAMD.Spec.GPUModel)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-gcu-4x"}, &itGCU); err != nil {
+		t.Fatalf("expected gpu-gcu-4x: %v", err)
+	}
+	if itGCU.Spec.GPUModel != "enflame.com/gcu" {
+		t.Fatalf("gpu-gcu-4x GPUModel = %q, want enflame.com/gcu", itGCU.Spec.GPUModel)
+	}
+
+	// Device-plugin flap on AMD node preserves gpu-mi300x-8x.
+	var curAMD corev1.Node
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "amd-node-1"}, &curAMD); err != nil {
+		t.Fatal(err)
+	}
+	delete(curAMD.Status.Allocatable, "amd.com/gpu")
+	if err := c.Status().Update(context.Background(), &curAMD); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "amd-node-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-mi300x-8x"}, &itAMD); err != nil {
+		t.Fatalf("expected gpu-mi300x-8x preserved during AMD plugin flap: %v", err)
 	}
 }

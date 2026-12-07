@@ -22,8 +22,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
+
+	"github.com/scclabs/workspace/pkg/naming"
 )
 
 const (
@@ -241,6 +244,9 @@ type Observability struct {
 	// "<metricsGatewayURL>/ns/<namespace>/prometheus" with a scoped API key or
 	// an STS token. Empty disables the status block.
 	MetricsGatewayURL string `json:"metricsGatewayURL,omitempty"`
+	// LogsGatewayURL is the base URL of the namespace-scoped log query gateway
+	// (e.g. https://logs.example.com). Empty leaves logsURL out of status.
+	LogsGatewayURL string `json:"logsGatewayURL,omitempty"`
 	// GrafanaURL is the shared Grafana console users sign in to. Empty leaves it out.
 	GrafanaURL string `json:"grafanaURL,omitempty"`
 }
@@ -253,11 +259,21 @@ type ComputeConfig struct {
 	// DefaultQueue selects the cluster-wide default LocalQueue ("ondemand" or "spot").
 	// Empty defaults to "ondemand" when OnDemandEnabled is true, or "spot" when false.
 	DefaultQueue string `json:"defaultQueue,omitempty"`
+	// DefaultTopologyLevels optionally sets cluster-wide default Kueue Topology node label
+	// keys (broadest to narrowest) applied to GPU ResourceFlavors without pool-level override.
+	DefaultTopologyLevels []string `json:"defaultTopologyLevels,omitempty"`
+	// EnableFairSharing optionally enables cluster-wide default Cohort FairSharing weights.
+	EnableFairSharing *bool `json:"enableFairSharing,omitempty"`
 }
 
 // EffectiveOnDemandEnabled reports whether namespaces receive an "ondemand" queue by default.
 func (c ComputeConfig) EffectiveOnDemandEnabled() bool {
 	return c.OnDemandEnabled == nil || *c.OnDemandEnabled
+}
+
+// EffectiveFairSharingEnabled reports whether default Cohort FairSharing is enabled cluster-wide.
+func (c ComputeConfig) EffectiveFairSharingEnabled() bool {
+	return c.EnableFairSharing != nil && *c.EnableFairSharing
 }
 
 // EffectiveDefaultQueue returns the cluster-wide default LocalQueue ("ondemand" or "spot").
@@ -271,6 +287,55 @@ func (c ComputeConfig) EffectiveDefaultQueue() string {
 	return queueNameOnDemand
 }
 
+// SharedObjectRef identifies a platform ConfigMap or Secret mirrored into Workspace namespaces.
+// Source Secrets from outside the operator platform namespace or of type kubernetes.io/tls
+// must explicitly carry label workspace.scclabs.dev/shareable="true". Sensitive system Secrets
+// (ServiceAccount tokens, bootstrap tokens, Helm releases, platform-managed Secrets, and webhook/metrics
+// certificates) are always refused.
+type SharedObjectRef struct {
+	// Name is the source object name (required, DNS-1123 subdomain).
+	Name string `json:"name"`
+	// Namespace is the source namespace (defaults to the operator platform namespace when empty).
+	Namespace string `json:"namespace,omitempty"`
+	// TargetName overrides the object name in each Workspace namespace (defaults to Name).
+	TargetName string `json:"targetName,omitempty"`
+	// AttachImagePullSecret, for Secrets only, appends TargetName to each Workspace's
+	// default ServiceAccount imagePullSecrets.
+	AttachImagePullSecret bool `json:"attachImagePullSecret,omitempty"`
+}
+
+// EffectiveTargetName returns the destination object name inside a Workspace namespace.
+func (r SharedObjectRef) EffectiveTargetName() string {
+	if t := strings.TrimSpace(r.TargetName); t != "" {
+		return t
+	}
+	return strings.TrimSpace(r.Name)
+}
+
+// EffectiveNamespace returns the source namespace, defaulting to platformNS when omitted.
+func (r SharedObjectRef) EffectiveNamespace(platformNS string) string {
+	if ns := strings.TrimSpace(r.Namespace); ns != "" {
+		return ns
+	}
+	return platformNS
+}
+
+// SharedResourcesConfig lists platform ConfigMaps and Secrets synced into Workspace namespaces.
+type SharedResourcesConfig struct {
+	ConfigMaps []SharedObjectRef `json:"configMaps,omitempty"`
+	Secrets    []SharedObjectRef `json:"secrets,omitempty"`
+}
+
+// GPUConfig configures multi-vendor GPU extended resources and controlled MIG support.
+type GPUConfig struct {
+	// ResourceNames lists additional extended GPU resource names recognized across nodes,
+	// Kueue ClusterQueues, and InstanceTypes (e.g. "amd.com/gpu", "huawei.com/Ascend910").
+	ResourceNames []string `json:"resourceNames,omitempty"`
+	// AllowMIGInstanceTypes enables controlled nvidia.com/mig-* InstanceType injection
+	// via the admission webhook.
+	AllowMIGInstanceTypes bool `json:"allowMIGInstanceTypes,omitempty"`
+}
+
 // Config is the platform config the operator reads.
 type Config struct {
 	// NamespacePrefix is optionally prepended to workspace names (empty for 1:1 naming).
@@ -282,13 +347,15 @@ type Config struct {
 	Ingress Ingress `json:"ingress"`
 	Gateway Gateway `json:"gateway,omitzero"`
 
-	Compute       ComputeConfig     `json:"compute,omitzero"`
-	InstanceTypes InstanceTypes     `json:"instanceTypes"`
-	Network       Network           `json:"network"`
-	Storage       Storage           `json:"storage"`
-	DefaultQuota  DefaultQuota      `json:"defaultQuota,omitzero"`
-	PodSecurity   PodSecurityConfig `json:"podSecurity"`
-	Observability Observability     `json:"observability,omitzero"`
+	Compute         ComputeConfig         `json:"compute,omitzero"`
+	InstanceTypes   InstanceTypes         `json:"instanceTypes"`
+	Network         Network               `json:"network"`
+	Storage         Storage               `json:"storage"`
+	DefaultQuota    DefaultQuota          `json:"defaultQuota,omitzero"`
+	PodSecurity     PodSecurityConfig     `json:"podSecurity"`
+	Observability   Observability         `json:"observability,omitzero"`
+	SharedResources SharedResourcesConfig `json:"sharedResources,omitzero"`
+	GPU             GPUConfig             `json:"gpu,omitzero"`
 }
 
 func defaultQuantity(q *resource.Quantity, v string) {
@@ -432,8 +499,16 @@ func Parse(data []byte) (*Config, error) {
 	if err := validateComputeConfig(&c.Compute); err != nil {
 		return nil, err
 	}
+	if err := validateSharedResources(&c.SharedResources); err != nil {
+		return nil, err
+	}
+	if err := validateGPUConfig(&c.GPU); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
+
+const maxTopologyLevels = 8
 
 func validateComputeConfig(c *ComputeConfig) error {
 	c.DefaultQueue = strings.TrimSpace(c.DefaultQueue)
@@ -444,6 +519,164 @@ func validateComputeConfig(c *ComputeConfig) error {
 	}
 	if c.DefaultQueue == queueNameOnDemand && !c.EffectiveOnDemandEnabled() {
 		return fmt.Errorf("compute.defaultQueue cannot be ondemand when compute.ondemandEnabled is false")
+	}
+	if len(c.DefaultTopologyLevels) > maxTopologyLevels {
+		return fmt.Errorf(
+			"compute.defaultTopologyLevels has %d entries; max is %d",
+			len(c.DefaultTopologyLevels), maxTopologyLevels,
+		)
+	}
+	seenLevels := make(map[string]struct{}, len(c.DefaultTopologyLevels))
+	for i, raw := range c.DefaultTopologyLevels {
+		v := strings.TrimSpace(raw)
+		if v == "" || strings.ContainsAny(v, " \t\r\n") || len(validation.IsQualifiedName(v)) > 0 {
+			return fmt.Errorf("compute.defaultTopologyLevels[%d] %q: must be a valid Kubernetes label key", i, raw)
+		}
+		if _, dup := seenLevels[v]; dup {
+			return fmt.Errorf("compute.defaultTopologyLevels[%d] %q: duplicate topology level", i, v)
+		}
+		seenLevels[v] = struct{}{}
+		c.DefaultTopologyLevels[i] = v
+	}
+	return nil
+}
+
+const secretTypeHelmReleaseV1 corev1.SecretType = "helm.sh/release.v1"
+
+func isReservedSharedSecretName(name string) bool {
+	switch name {
+	case naming.RegistryPullSecretName,
+		naming.RegistryPushSecretName,
+		naming.NamespaceRegistryPullSecretName,
+		naming.NamespaceRegistryPushSecretName,
+		ConfigMapName:
+		return true
+	}
+	return strings.HasPrefix(name, "default-token-")
+}
+
+func isBlockedSharedSourceSecretName(name string) bool {
+	if name == "workspace-harbor" || isReservedSharedSecretName(name) {
+		return true
+	}
+	return strings.HasSuffix(name, "-webhook-server-cert") ||
+		strings.HasSuffix(name, "-metrics-server-cert")
+}
+
+// ValidateSharedSecretSource rejects sensitive, internal, or unapproved source
+// Secrets before the Workspace controller mirrors them into tenant namespaces.
+func ValidateSharedSecretSource(src *corev1.Secret, platformNS string) error {
+	if src == nil {
+		return fmt.Errorf("source Secret is nil")
+	}
+	switch src.Type {
+	case corev1.SecretTypeServiceAccountToken,
+		corev1.SecretTypeBootstrapToken,
+		secretTypeHelmReleaseV1:
+		return fmt.Errorf("secret type %q cannot be mirrored as a shared resource", src.Type)
+	}
+	if strings.HasPrefix(string(src.Type), "helm.sh/release.") {
+		return fmt.Errorf("secret type %q cannot be mirrored as a shared resource", src.Type)
+	}
+	if src.Labels[naming.LabelPlatformSecret] == "true" {
+		return fmt.Errorf("secret carries %s=true and cannot be mirrored", naming.LabelPlatformSecret)
+	}
+	if src.Labels[naming.LabelManagedBy] == naming.ManagedBy {
+		return fmt.Errorf("secret is managed by %s and cannot be re-mirrored", naming.ManagedBy)
+	}
+	if isBlockedSharedSourceSecretName(src.Name) {
+		return fmt.Errorf("secret name %q is reserved and cannot be mirrored", src.Name)
+	}
+	shareable := src.Labels[naming.LabelShareable] == "true"
+	if src.Type == corev1.SecretTypeTLS && !shareable {
+		return fmt.Errorf("TLS secret requires opt-in label %s=true to be mirrored", naming.LabelShareable)
+	}
+	if src.Namespace != platformNS && !shareable {
+		return fmt.Errorf(
+			"cross-namespace secret in %q requires opt-in label %s=true to be mirrored",
+			src.Namespace, naming.LabelShareable,
+		)
+	}
+	return nil
+}
+
+func isReservedSharedConfigMapName(name string) bool {
+	return name == naming.JuiceFSMaskConfigMapName || name == "kube-root-ca.crt" || name == ConfigMapName
+}
+
+func validateSharedObjectRefs(kind string, refs []SharedObjectRef, isSecret bool) error {
+	seenTargets := make(map[string]struct{}, len(refs))
+	for i := range refs {
+		ref := &refs[i]
+		ref.Name = strings.TrimSpace(ref.Name)
+		ref.Namespace = strings.TrimSpace(ref.Namespace)
+		ref.TargetName = strings.TrimSpace(ref.TargetName)
+		if ref.Name == "" {
+			return fmt.Errorf("sharedResources.%s[%d].name is required", kind, i)
+		}
+		if errs := validation.IsDNS1123Subdomain(ref.Name); len(errs) > 0 {
+			return fmt.Errorf("sharedResources.%s[%d].name %q: %s", kind, i, ref.Name, errs[0])
+		}
+		if ref.Namespace != "" {
+			if errs := validation.IsDNS1123Label(ref.Namespace); len(errs) > 0 {
+				return fmt.Errorf("sharedResources.%s[%d].namespace %q: %s", kind, i, ref.Namespace, errs[0])
+			}
+		}
+		if ref.TargetName != "" {
+			if errs := validation.IsDNS1123Subdomain(ref.TargetName); len(errs) > 0 {
+				return fmt.Errorf("sharedResources.%s[%d].targetName %q: %s", kind, i, ref.TargetName, errs[0])
+			}
+		}
+		target := ref.EffectiveTargetName()
+		if _, dup := seenTargets[target]; dup {
+			return fmt.Errorf("sharedResources.%s[%d]: duplicate targetName %q", kind, i, target)
+		}
+		seenTargets[target] = struct{}{}
+		if isSecret {
+			if isReservedSharedSecretName(target) {
+				return fmt.Errorf("sharedResources.%s[%d]: targetName %q is reserved by the platform", kind, i, target)
+			}
+		} else {
+			if ref.AttachImagePullSecret {
+				return fmt.Errorf("sharedResources.%s[%d]: attachImagePullSecret is only valid for secrets", kind, i)
+			}
+			if isReservedSharedConfigMapName(target) {
+				return fmt.Errorf("sharedResources.%s[%d]: targetName %q is reserved by the platform", kind, i, target)
+			}
+		}
+	}
+	return nil
+}
+
+func validateSharedResources(sr *SharedResourcesConfig) error {
+	if err := validateSharedObjectRefs("configMaps", sr.ConfigMaps, false); err != nil {
+		return err
+	}
+	return validateSharedObjectRefs("secrets", sr.Secrets, true)
+}
+
+func validateGPUConfig(g *GPUConfig) error {
+	seen := make(map[string]struct{}, len(g.ResourceNames))
+	for i, raw := range g.ResourceNames {
+		v := strings.TrimSpace(raw)
+		switch v {
+		case "", string(corev1.ResourceCPU), string(corev1.ResourceMemory), string(corev1.ResourceEphemeralStorage):
+			return fmt.Errorf("gpu.resourceNames[%d] %q: must be a vendor extended resource containing '/'", i, raw)
+		}
+		if !strings.Contains(v, "/") || len(validation.IsQualifiedName(v)) > 0 {
+			return fmt.Errorf(
+				"gpu.resourceNames[%d] %q: must be a valid extended resource name containing '/'",
+				i, raw,
+			)
+		}
+		if strings.HasPrefix(v, "rdma/") || strings.HasPrefix(v, "kubernetes.io/") {
+			return fmt.Errorf("gpu.resourceNames[%d] %q: must not use reserved prefix", i, raw)
+		}
+		if _, dup := seen[v]; dup {
+			return fmt.Errorf("gpu.resourceNames[%d] %q: duplicate resource name", i, v)
+		}
+		seen[v] = struct{}{}
+		g.ResourceNames[i] = v
 	}
 	return nil
 }
@@ -598,6 +831,7 @@ func (o *Observability) normalize() error {
 		val  *string
 	}{
 		{"observability.metricsGatewayURL", &o.MetricsGatewayURL},
+		{"observability.logsGatewayURL", &o.LogsGatewayURL},
 		{"observability.grafanaURL", &o.GrafanaURL},
 	} {
 		v := strings.TrimRight(strings.TrimSpace(*f.val), "/")

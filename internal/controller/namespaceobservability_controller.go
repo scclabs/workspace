@@ -22,6 +22,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -32,6 +34,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/metrics"
+	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
@@ -66,7 +70,11 @@ func (r *NamespaceObservabilityReconciler) platformNamespace() string {
 func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	no := &v1.NamespaceObservability{}
 	if err := r.Get(ctx, req.NamespacedName, no); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			metrics.DeleteModularReady(naming.OwnerKindNamespaceObservability, req.Namespace)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
 	}
 
 	var cfg *platform.Config
@@ -74,6 +82,7 @@ func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ct
 		var err error
 		cfg, err = r.Config.Get(ctx)
 		if err != nil {
+			metrics.ObserveModularReady(naming.OwnerKindNamespaceObservability, no.Namespace, false)
 			return ctrl.Result{}, err
 		}
 	} else {
@@ -81,6 +90,7 @@ func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ct
 	}
 
 	if err := ensureMetricsTenantForObservability(ctx, r.Client, no); err != nil {
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceObservability, no.Namespace, false)
 		return ctrl.Result{}, err
 	}
 
@@ -89,6 +99,7 @@ func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ct
 
 	obs, pending, err := projectObservabilityStatus(ctx, r.reader(), cfg, no.Namespace)
 	if err != nil {
+		metrics.ObserveModularReady(naming.OwnerKindNamespaceObservability, no.Namespace, false)
 		return ctrl.Result{}, err
 	}
 	if obs == nil {
@@ -102,6 +113,11 @@ func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ct
 		setReadyCondition(&no.Status.Conditions, no.Generation, metav1.ConditionTrue,
 			registryPhaseReady, "observability endpoints published")
 	}
+	metrics.ObserveModularReady(
+		naming.OwnerKindNamespaceObservability,
+		no.Namespace,
+		meta.IsStatusConditionTrue(no.Status.Conditions, v1.ConditionReady),
+	)
 	if err := patchStatusIfChanged(ctx, r, no, orig, &no.Status, &orig.Status); err != nil {
 		return ctrl.Result{}, err
 	}

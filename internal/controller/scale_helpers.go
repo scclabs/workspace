@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 )
@@ -301,6 +302,23 @@ var specOrDeletionPredicate = predicate.Or(
 	deletionTransitionPredicate(),
 )
 
+func namespaceQueueReservationPredicate() predicate.Predicate {
+	inactiveChanged := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNQ, okOld := e.ObjectOld.(*v1.NamespaceQueue)
+			newNQ, okNew := e.ObjectNew.(*v1.NamespaceQueue)
+			if !okOld || !okNew {
+				return true
+			}
+			return capacity.IsInactiveQueueForReservations(oldNQ) != capacity.IsInactiveQueueForReservations(newNQ)
+		},
+	}
+	return predicate.Or(specOrDeletionPredicate, inactiveChanged)
+}
+
 var childSpecOrOwnershipPredicate = predicate.Or(
 	predicate.GenerationChangedPredicate{},
 	deletionTransitionPredicate(),
@@ -327,11 +345,17 @@ var namespaceRelevantPredicate = predicate.Funcs{
 
 func workspaceAnnotationsChanged(oldAnns, newAnns map[string]string) bool {
 	for k, v := range oldAnns {
+		if k == naming.AnnotationHasSharedResources {
+			continue
+		}
 		if strings.HasPrefix(k, "workspace.scclabs.dev/") && newAnns[k] != v {
 			return true
 		}
 	}
 	for k, v := range newAnns {
+		if k == naming.AnnotationHasSharedResources {
+			continue
+		}
 		if strings.HasPrefix(k, "workspace.scclabs.dev/") && oldAnns[k] != v {
 			return true
 		}

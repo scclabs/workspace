@@ -56,10 +56,10 @@ var _ = Describe("Modular Namespace Controllers", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: nsName},
 			Spec: v1.NamespaceNetworkSpec{
 				WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
-					EgressMode:       v1.EgressModeAllowlist,
-					EgressAllowCIDRs: []string{"10.20.0.0/16"},
+					EgressMode:             v1.EgressModeAllowlist,
+					EgressAllowCIDRs:       []string{"10.20.0.0/16"},
+					IngressAllowNamespaces: []string{"monitoring"},
 				},
-				IngressAllowNamespaces: []string{"monitoring"},
 			},
 		}
 		Expect(k8sClient.Create(ctx, nn)).To(Succeed())
@@ -635,7 +635,9 @@ var _ = Describe("Modular Namespace Controllers", func() {
 		nn := &v1.NamespaceNetwork{
 			ObjectMeta: metav1.ObjectMeta{Name: nsName},
 			Spec: v1.NamespaceNetworkSpec{
-				IngressAllowNamespaces: []string{"partner-ns"},
+				WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
+					IngressAllowNamespaces: []string{"partner-ns"},
+				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, nn)).To(Succeed())
@@ -689,6 +691,99 @@ var _ = Describe("Modular Namespace Controllers", func() {
 			mnp.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
 			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: naming.NamespaceRoCENetworkPolicyName}, mnp)
 			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("orchestrates Workspace v0.24 composite features end-to-end (LimitRange, NamespaceMetadata, Access, EgressAllowNamespaces, TTL)", func() {
+		const wsName = "mod-v24-e2e"
+		expiredTime := metav1.NewTime(time.Now().Add(-time.Minute))
+		ws := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: wsName},
+			Spec: v1.WorkspaceSpec{
+				DeletionPolicy: v1.DeletionDelete,
+				ExpiresAt:      &expiredTime,
+				NamespaceMetadata: &v1.NamespaceMetadataSpec{
+					Labels:      map[string]string{"org.example.com/team": "ml"},
+					Annotations: map[string]string{"org.example.com/owner": "alice"},
+				},
+				Quota: v1.WorkspaceQuota{
+					MaxPods: 20,
+					LimitRange: &v1.ContainerLimitRange{
+						DefaultCPU:           new(resource.MustParse("2")),
+						DefaultMemory:        new(resource.MustParse("4Gi")),
+						DefaultRequestCPU:    new(resource.MustParse("500m")),
+						DefaultRequestMemory: new(resource.MustParse("1Gi")),
+						MaxCPU:               new(resource.MustParse("8")),
+						MaxMemory:            new(resource.MustParse("16Gi")),
+					},
+				},
+				Network: v1.WorkspaceNetworkSpec{
+					EgressMode:            v1.EgressModeAllowlist,
+					EgressAllowNamespaces: []string{"partner-egress"},
+				},
+				Access: &v1.NamespaceAccessSpec{
+					Subjects: []v1.NamespaceAccessSubject{
+						{Name: "bot", Role: naming.AccessRoleRunner},
+						{Kind: v1.AccessSubjectKindUser, Name: "alice@example.com", Role: naming.AccessRoleAdmin},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ws)) })
+
+		Eventually(func(g Gomega) {
+			cur := &v1.Workspace{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: wsName}, cur)).To(Succeed())
+			g.Expect(meta.IsStatusConditionTrue(cur.Status.Conditions, v1.ConditionReady)).To(BeTrue())
+			g.Expect(meta.IsStatusConditionTrue(cur.Status.Conditions, v1.ConditionAccess)).To(BeTrue())
+			g.Expect(meta.IsStatusConditionTrue(cur.Status.Conditions, v1.ConditionExpired)).To(BeTrue())
+			g.Expect(cur.Status.Phase).To(Equal(phaseSuspended))
+
+			ns := &corev1.Namespace{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: wsName}, ns)).To(Succeed())
+			g.Expect(ns.Labels["org.example.com/team"]).To(Equal("ml"))
+			g.Expect(ns.Annotations["org.example.com/owner"]).To(Equal("alice"))
+
+			rq := &corev1.ResourceQuota{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: wsName, Name: naming.NamespaceResourceQuotaName}, rq)).To(Succeed())
+			podsQty := rq.Spec.Hard[corev1.ResourcePods]
+			g.Expect(podsQty.Value()).To(Equal(int64(0)))
+
+			lr := &corev1.LimitRange{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: wsName, Name: naming.LimitRangeName}, lr)).To(Succeed())
+			g.Expect(lr.Spec.Limits).To(HaveLen(1))
+			g.Expect(lr.Spec.Limits[0].Max[corev1.ResourceCPU]).To(Equal(resource.MustParse("8")))
+
+			np := &networkingv1.NetworkPolicy{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: wsName, Name: naming.NamespaceNetworkPolicyName}, np)).To(Succeed())
+			g.Expect(fmt.Sprint(np.Spec.Egress)).To(ContainSubstring("partner-egress"))
+
+			na := &v1.NamespaceAccess{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: wsName}, na)).To(Succeed())
+			g.Expect(ownedByWorkspace(na, wsName)).To(BeTrue())
+			g.Expect(na.Status.Accounts).To(HaveLen(2))
+
+			botSA := &corev1.ServiceAccount{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: naming.NamespaceAccountName(wsName, "bot")}, botSA)).To(Succeed())
+			userRB := &rbacv1.RoleBinding{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Namespace: wsName,
+				Name:      externalSubjectRoleBindingName(wsName, v1.AccessSubjectKindUser, "alice@example.com"),
+			}, userRB)).To(Succeed())
+			g.Expect(userRB.Subjects).To(HaveLen(1))
+			g.Expect(userRB.Subjects[0].Kind).To(Equal(rbacv1.UserKind))
+			g.Expect(userRB.Subjects[0].Name).To(Equal("alice@example.com"))
+		}, timeout, interval).Should(Succeed())
+
+		// Deleting Workspace cleans up owned NamespaceAccess (and its SA in workspace-accounts).
+		Expect(k8sClient.Delete(ctx, ws)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: wsName}, &v1.Workspace{}))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: wsName}, &v1.NamespaceAccess{}))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{
+				Namespace: naming.AccountsNamespace, Name: naming.NamespaceAccountName(wsName, "bot"),
+			}, &corev1.ServiceAccount{}))).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
 	})
 })

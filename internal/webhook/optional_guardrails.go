@@ -57,17 +57,19 @@ func isForbiddenNVIDIAEnvPrefix(prefix string) bool {
 }
 
 // validateFinalRuntimeClass ensures runtimeClassName=nvidia is only used on Pods
-// requesting a positive nvidia.com/gpu quantity, blocking 0-GPU runtime smuggling.
-func validateFinalRuntimeClass(ps *corev1.PodSpec) error {
+// requesting a positive nvidia.com/gpu quantity (or a webhook-granted nvidia.com/mig-*
+// resource when allowMIG is true), blocking 0-GPU and non-NVIDIA runtime smuggling.
+func validateFinalRuntimeClass(ps *corev1.PodSpec, allowMIG bool, extraGPUs ...string) error {
 	if ps == nil || ps.RuntimeClassName == nil || *ps.RuntimeClassName != runtimeClassNVIDIA {
 		return nil
 	}
-	_, nvidiaGPU, _, _, err := podUpperBoundResources(ps)
+	bounds, err := podUpperBoundResourcesWithExtra(ps, extraGPUs)
 	if err != nil {
 		return err
 	}
-	if nvidiaGPU <= 0 {
-		return fmt.Errorf(
+	if bounds.nvidiaGPU <= 0 && (!allowMIG || bounds.migGPU <= 0) {
+		return denyErr(
+			reasonSecurityGuard,
 			"runtimeClassName %q requires a positive %s resource request in Workspace namespaces",
 			runtimeClassNVIDIA, instancetype.ResourceGPU,
 		)
@@ -212,20 +214,27 @@ func applyOptionalNativePodSpec(
 	stampCNIGranted bool,
 	cfg *platform.Config,
 ) (bool, error) {
+	if cfg == nil {
+		var err error
+		if cfg, err = platform.Parse(nil); err != nil {
+			return false, err
+		}
+	}
 	if err := rejectOptionalUnauthorizedDevices(spec, cfg.InstanceTypes.RDMA.Resources); err != nil {
 		return false, err
 	}
-	changed := defaultOptionalContainerResources(spec, cfg.InstanceTypes.OptionalGuardrails)
+	extraGPUs := gpuExtraResources(cfg)
+	changed := defaultOptionalContainerResources(spec, cfg.InstanceTypes.OptionalGuardrails, extraGPUs...)
 
-	gpu, nvidiaGPU, milliCPU, memBytes, err := podUpperBoundResources(spec)
+	bounds, err := podUpperBoundResourcesWithExtra(spec, extraGPUs)
 	if err != nil {
 		return false, err
 	}
-	if err := validateOptionalResourceGuardrails(gpu, milliCPU, memBytes, cfg.InstanceTypes.OptionalGuardrails); err != nil {
+	if err := validateOptionalResourceGuardrails(bounds.gpu, bounds.milliCPU, bounds.memBytes, cfg.InstanceTypes.OptionalGuardrails); err != nil {
 		return false, err
 	}
 
-	if nvidiaGPU > 0 {
+	if bounds.nvidiaGPU > 0 {
 		if spec.RuntimeClassName == nil {
 			rc := runtimeClassNVIDIA
 			spec.RuntimeClassName = &rc
@@ -242,7 +251,7 @@ func applyOptionalNativePodSpec(
 	}
 
 	if rdmaRequested {
-		matchedIT, err := resolveOptionalRDMAInstanceType(ctx, c, gpu, spec.NodeSelector)
+		matchedIT, err := resolveOptionalRDMAInstanceType(ctx, c, bounds.gpu, spec.NodeSelector)
 		if err != nil {
 			return false, err
 		}
@@ -271,7 +280,7 @@ func rejectOptionalUnauthorizedDevices(spec *corev1.PodSpec, configuredRDMA core
 		if strings.HasPrefix(s, "rdma/") ||
 			strings.HasPrefix(s, "mellanox.com/") ||
 			s == "nvidia.com/roce" ||
-			strings.HasPrefix(s, "nvidia.com/mig-") {
+			instancetype.IsMIGResourceName(name) {
 			return true
 		}
 		_, inCfg := configuredRDMA[name]
@@ -280,7 +289,12 @@ func rejectOptionalUnauthorizedDevices(spec *corev1.PodSpec, configuredRDMA core
 	checkList := func(scope string, list corev1.ResourceList) error {
 		for name, qty := range list {
 			if qty.Sign() > 0 && isForbiddenDevice(name) {
-				return fmt.Errorf(
+				reason := reasonRDMAPolicy
+				if instancetype.IsMIGResourceName(name) {
+					reason = reasonMIGForbidden
+				}
+				return denyErr(
+					reason,
 					"%s cannot request device resource %q directly; RDMA and MIG resources are injected by the platform",
 					scope, name,
 				)
@@ -317,7 +331,7 @@ func rejectOptionalUnauthorizedDevices(spec *corev1.PodSpec, configuredRDMA core
 	return nil
 }
 
-func defaultOptionalContainerResources(spec *corev1.PodSpec, g platform.OptionalInstanceTypeGuardrails) bool {
+func defaultOptionalContainerResources(spec *corev1.PodSpec, g platform.OptionalInstanceTypeGuardrails, extraGPUs ...string) bool {
 	changed := false
 	normalizeList := func(containers []corev1.Container) {
 		for i := range containers {
@@ -328,7 +342,7 @@ func defaultOptionalContainerResources(spec *corev1.PodSpec, g platform.Optional
 			if normalizeContainerResource(res, corev1.ResourceMemory, g.DefaultMemory) {
 				changed = true
 			}
-			for _, gpuKey := range collectContainerGPUKeys(res) {
+			for _, gpuKey := range collectContainerGPUKeys(res, extraGPUs) {
 				if normalizeContainerResource(res, gpuKey, resource.Quantity{}) {
 					changed = true
 				}
@@ -348,17 +362,17 @@ func defaultOptionalContainerResources(spec *corev1.PodSpec, g platform.Optional
 	return changed
 }
 
-func collectContainerGPUKeys(res *corev1.ResourceRequirements) []corev1.ResourceName {
+func collectContainerGPUKeys(res *corev1.ResourceRequirements, extraGPUs []string) []corev1.ResourceName {
 	seen := map[corev1.ResourceName]bool{}
 	var out []corev1.ResourceName
 	for k := range res.Requests {
-		if instancetype.IsGPUResourceName(k) && !seen[k] {
+		if instancetype.IsGPUResourceNameWithExtra(k, extraGPUs) && !seen[k] {
 			seen[k] = true
 			out = append(out, k)
 		}
 	}
 	for k := range res.Limits {
-		if instancetype.IsGPUResourceName(k) && !seen[k] {
+		if instancetype.IsGPUResourceNameWithExtra(k, extraGPUs) && !seen[k] {
 			seen[k] = true
 			out = append(out, k)
 		}
@@ -395,24 +409,32 @@ func normalizeContainerResource(res *corev1.ResourceRequirements, name corev1.Re
 	return changed
 }
 
-func validateQuantityBounds(scope string, name corev1.ResourceName, q resource.Quantity) error {
+func validateQuantityBounds(scope string, name corev1.ResourceName, q resource.Quantity, extraGPUs []string) error {
 	if q.Sign() < 0 {
-		return fmt.Errorf("%s has negative %s quantity (%s)", scope, name, q.String())
+		return denyErr(reasonOptionalGuardrail, "%s has negative %s quantity (%s)", scope, name, q.String())
 	}
-	if instancetype.IsGPUResourceName(name) {
+	if instancetype.IsGPUResourceNameWithExtra(name, extraGPUs) || instancetype.IsMIGResourceName(name) {
 		if q.Value() > maxSafeGPUCount {
-			return fmt.Errorf("%s %s quantity (%s) exceeds maximum supported bound (%d)", scope, name, q.String(), maxSafeGPUCount)
+			return denyErr(
+				reasonOptionalGuardrail,
+				"%s %s quantity (%s) exceeds maximum supported bound (%d)",
+				scope, name, q.String(), maxSafeGPUCount,
+			)
 		}
 		return nil
 	}
 	if q.Value() > maxSafeQuantityBytes {
-		return fmt.Errorf("%s %s quantity (%s) exceeds maximum supported bound", scope, name, q.String())
+		return denyErr(
+			reasonOptionalGuardrail,
+			"%s %s quantity (%s) exceeds maximum supported bound",
+			scope, name, q.String(),
+		)
 	}
 	return nil
 }
 
-func extractResourceBounds(scope string, reqs, lims corev1.ResourceList) (
-	nv, cpuMilli, mem int64, customGPUs map[corev1.ResourceName]int64, err error,
+func extractResourceBounds(scope string, reqs, lims corev1.ResourceList, extraGPUs []string) (
+	nv, mig, cpuMilli, mem int64, customGPUs map[corev1.ResourceName]int64, err error,
 ) {
 	addKey := func(name corev1.ResourceName, q resource.Quantity) {
 		switch {
@@ -422,7 +444,9 @@ func extractResourceBounds(scope string, reqs, lims corev1.ResourceList) (
 			mem = max(mem, q.Value())
 		case name == instancetype.ResourceGPU:
 			nv = max(nv, q.Value())
-		case instancetype.IsGPUResourceName(name):
+		case instancetype.IsMIGResourceName(name):
+			mig = max(mig, q.Value())
+		case instancetype.IsGPUResourceNameWithExtra(name, extraGPUs):
 			if customGPUs == nil {
 				customGPUs = make(map[corev1.ResourceName]int64, 1)
 			}
@@ -430,18 +454,18 @@ func extractResourceBounds(scope string, reqs, lims corev1.ResourceList) (
 		}
 	}
 	for name, q := range reqs {
-		if bErr := validateQuantityBounds(scope, name, q); bErr != nil {
-			return 0, 0, 0, nil, bErr
+		if bErr := validateQuantityBounds(scope, name, q, extraGPUs); bErr != nil {
+			return 0, 0, 0, 0, nil, bErr
 		}
 		addKey(name, q)
 	}
 	for name, q := range lims {
-		if bErr := validateQuantityBounds(scope, name, q); bErr != nil {
-			return 0, 0, 0, nil, bErr
+		if bErr := validateQuantityBounds(scope, name, q, extraGPUs); bErr != nil {
+			return 0, 0, 0, 0, nil, bErr
 		}
 		addKey(name, q)
 	}
-	return nv, cpuMilli, mem, customGPUs, nil
+	return nv, mig, cpuMilli, mem, customGPUs, nil
 }
 
 func addGPUMap(dst *map[corev1.ResourceName]int64, src map[corev1.ResourceName]int64) {
@@ -468,25 +492,47 @@ func maxGPUMap(dst *map[corev1.ResourceName]int64, src map[corev1.ResourceName]i
 	}
 }
 
+type podResourceUpperBounds struct {
+	gpu       int32
+	nvidiaGPU int32
+	migGPU    int32
+	milliCPU  int64
+	memBytes  int64
+}
+
 // podUpperBoundResources computes the effective Pod total GPU, NVIDIA GPU,
-// milliCPU, and memory upper bounds across both requests and limits (including
-// initContainers, native sidecars, and Pod-level spec.resources), rejecting
-// negative or out-of-range quantities without allocating DeepCopy snapshots.
+// milliCPU, and memory upper bounds across both requests and limits.
 func podUpperBoundResources(spec *corev1.PodSpec) (gpu, nvidiaGPU int32, milliCPU, memBytes int64, err error) {
+	bounds, err := podUpperBoundResourcesWithExtra(spec, nil)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return bounds.gpu, bounds.nvidiaGPU, bounds.milliCPU, bounds.memBytes, nil
+}
+
+// podUpperBoundResourcesWithExtra computes the effective Pod total GPU, full
+// NVIDIA GPU, NVIDIA MIG, milliCPU, and memory upper bounds across both requests
+// and limits (including initContainers, native sidecars, Pod-level spec.resources,
+// and spec.overhead), recognizing configured multi-vendor GPU extended resources
+// without allocating DeepCopy snapshots.
+func podUpperBoundResourcesWithExtra(spec *corev1.PodSpec, extraGPUs []string) (podResourceUpperBounds, error) {
 	var (
-		sumNV, sumOtherGPU, sumCPU, sumMem    int64
-		sidecarNV, sidecarCPU, sidecarMem     int64
-		maxInitNV, maxInitCPU, maxInitMem     int64
-		extraGPUSums, sidecarExtra, initExtra map[corev1.ResourceName]int64
+		sumNV, sumMIG, sumOtherGPU, sumCPU, sumMem    int64
+		sidecarNV, sidecarMIG, sidecarCPU, sidecarMem int64
+		maxInitNV, maxInitMIG, maxInitCPU, maxInitMem int64
+		extraGPUSums, sidecarExtra, initExtra         map[corev1.ResourceName]int64
 	)
 
 	for i := range spec.Containers {
 		c := &spec.Containers[i]
-		nv, cpu, mem, customGPUs, bErr := extractResourceBounds(fmt.Sprintf("container %q", c.Name), c.Resources.Requests, c.Resources.Limits)
+		nv, mig, cpu, mem, customGPUs, bErr := extractResourceBounds(
+			fmt.Sprintf("container %q", c.Name), c.Resources.Requests, c.Resources.Limits, extraGPUs,
+		)
 		if bErr != nil {
-			return 0, 0, 0, 0, bErr
+			return podResourceUpperBounds{}, bErr
 		}
 		sumNV += nv
+		sumMIG += mig
 		sumCPU += cpu
 		sumMem += mem
 		addGPUMap(&extraGPUSums, customGPUs)
@@ -494,15 +540,19 @@ func podUpperBoundResources(spec *corev1.PodSpec) (gpu, nvidiaGPU int32, milliCP
 
 	for i := range spec.InitContainers {
 		c := &spec.InitContainers[i]
-		nv, cpu, mem, customGPUs, bErr := extractResourceBounds(fmt.Sprintf("initContainer %q", c.Name), c.Resources.Requests, c.Resources.Limits)
+		nv, mig, cpu, mem, customGPUs, bErr := extractResourceBounds(
+			fmt.Sprintf("initContainer %q", c.Name), c.Resources.Requests, c.Resources.Limits, extraGPUs,
+		)
 		if bErr != nil {
-			return 0, 0, 0, 0, bErr
+			return podResourceUpperBounds{}, bErr
 		}
 		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
 			sumNV += nv
+			sumMIG += mig
 			sumCPU += cpu
 			sumMem += mem
 			sidecarNV += nv
+			sidecarMIG += mig
 			sidecarCPU += cpu
 			sidecarMem += mem
 			addGPUMap(&extraGPUSums, customGPUs)
@@ -510,6 +560,7 @@ func podUpperBoundResources(spec *corev1.PodSpec) (gpu, nvidiaGPU int32, milliCP
 			continue
 		}
 		maxInitNV = max(maxInitNV, nv+sidecarNV)
+		maxInitMIG = max(maxInitMIG, mig+sidecarMIG)
 		maxInitCPU = max(maxInitCPU, cpu+sidecarCPU)
 		maxInitMem = max(maxInitMem, mem+sidecarMem)
 		for k, v := range sidecarExtra {
@@ -523,16 +574,20 @@ func podUpperBoundResources(spec *corev1.PodSpec) (gpu, nvidiaGPU int32, milliCP
 	}
 
 	nvTotal := max(sumNV, maxInitNV)
-	milliCPU = max(sumCPU, maxInitCPU)
-	memBytes = max(sumMem, maxInitMem)
+	migTotal := max(sumMIG, maxInitMIG)
+	milliCPU := max(sumCPU, maxInitCPU)
+	memBytes := max(sumMem, maxInitMem)
 	maxGPUMap(&extraGPUSums, initExtra)
 
 	if spec.Resources != nil {
-		nv, cpu, mem, customGPUs, bErr := extractResourceBounds("pod spec.resources", spec.Resources.Requests, spec.Resources.Limits)
+		nv, mig, cpu, mem, customGPUs, bErr := extractResourceBounds(
+			"pod spec.resources", spec.Resources.Requests, spec.Resources.Limits, extraGPUs,
+		)
 		if bErr != nil {
-			return 0, 0, 0, 0, bErr
+			return podResourceUpperBounds{}, bErr
 		}
 		nvTotal = max(nvTotal, nv)
+		migTotal = max(migTotal, mig)
 		milliCPU = max(milliCPU, cpu)
 		memBytes = max(memBytes, mem)
 		maxGPUMap(&extraGPUSums, customGPUs)
@@ -546,7 +601,9 @@ func podUpperBoundResources(spec *corev1.PodSpec) (gpu, nvidiaGPU int32, milliCP
 			memBytes += q.Value()
 		case name == instancetype.ResourceGPU:
 			nvTotal += q.Value()
-		case instancetype.IsGPUResourceName(name):
+		case instancetype.IsMIGResourceName(name):
+			migTotal += q.Value()
+		case instancetype.IsGPUResourceNameWithExtra(name, extraGPUs):
 			addGPUMap(&extraGPUSums, map[corev1.ResourceName]int64{name: q.Value()})
 		}
 	}
@@ -557,13 +614,20 @@ func podUpperBoundResources(spec *corev1.PodSpec) (gpu, nvidiaGPU int32, milliCP
 		}
 	}
 
+	out := podResourceUpperBounds{
+		milliCPU: milliCPU,
+		memBytes: memBytes,
+	}
 	if nvTotal > 0 {
-		nvidiaGPU = int32(min(nvTotal, maxSafeGPUCount))
+		out.nvidiaGPU = int32(min(nvTotal, maxSafeGPUCount))
 	}
-	if totalGPU := min(nvTotal+sumOtherGPU, math.MaxInt32); totalGPU > 0 {
-		gpu = int32(totalGPU)
+	if migTotal > 0 {
+		out.migGPU = int32(min(migTotal, maxSafeGPUCount))
 	}
-	return gpu, nvidiaGPU, milliCPU, memBytes, nil
+	if totalGPU := min(nvTotal+migTotal+sumOtherGPU, math.MaxInt32); totalGPU > 0 {
+		out.gpu = int32(totalGPU)
+	}
+	return out, nil
 }
 
 func safeMul(count int32, perUnit int64) int64 {
@@ -584,7 +648,8 @@ func validateOptionalResourceGuardrails(
 	if gpu > 0 {
 		maxCPU := safeMul(gpu, g.MaxCPUPerGPU.MilliValue())
 		if maxCPU > 0 && milliCPU > maxCPU {
-			return fmt.Errorf(
+			return denyErr(
+				reasonOptionalGuardrail,
 				"pod CPU (%s) exceeds optional-mode guardrail (%s for %d GPU(s)); reduce CPU or specify %s",
 				resource.NewMilliQuantity(milliCPU, resource.DecimalSI).String(),
 				resource.NewMilliQuantity(maxCPU, resource.DecimalSI).String(),
@@ -593,7 +658,8 @@ func validateOptionalResourceGuardrails(
 		}
 		maxMem := safeMul(gpu, g.MaxMemoryPerGPU.Value())
 		if maxMem > 0 && memBytes > maxMem {
-			return fmt.Errorf(
+			return denyErr(
+				reasonOptionalGuardrail,
 				"pod memory (%s) exceeds optional-mode guardrail (%s for %d GPU(s)); reduce memory or specify %s",
 				resource.NewQuantity(memBytes, resource.BinarySI).String(),
 				resource.NewQuantity(maxMem, resource.BinarySI).String(),
@@ -605,7 +671,8 @@ func validateOptionalResourceGuardrails(
 
 	maxCPU := g.MaxCPUOnlyPodCPU.MilliValue()
 	if maxCPU > 0 && milliCPU > maxCPU {
-		return fmt.Errorf(
+		return denyErr(
+			reasonOptionalGuardrail,
 			"CPU-only pod CPU (%s) exceeds optional-mode guardrail (%s); reduce CPU or specify %s",
 			resource.NewMilliQuantity(milliCPU, resource.DecimalSI).String(),
 			g.MaxCPUOnlyPodCPU.String(),
@@ -614,7 +681,8 @@ func validateOptionalResourceGuardrails(
 	}
 	maxMem := g.MaxCPUOnlyPodMemory.Value()
 	if maxMem > 0 && memBytes > maxMem {
-		return fmt.Errorf(
+		return denyErr(
+			reasonOptionalGuardrail,
 			"CPU-only pod memory (%s) exceeds optional-mode guardrail (%s); reduce memory or specify %s",
 			resource.NewQuantity(memBytes, resource.BinarySI).String(),
 			g.MaxCPUOnlyPodMemory.String(),
@@ -634,7 +702,8 @@ func resolveOptionalRDMAInstanceType(
 	nodeSelector map[string]string,
 ) (*v1.InstanceType, error) {
 	if gpu <= 0 {
-		return nil, fmt.Errorf(
+		return nil, denyErr(
+			reasonRDMAPolicy,
 			"%s=true without an InstanceType requires a full-node GPU request (got 0 GPUs)",
 			naming.LabelNetworkRDMA,
 		)
@@ -652,7 +721,7 @@ func resolveOptionalRDMAInstanceType(
 	var maxRequiredGPU int32
 	for i := range list.Items {
 		it := &list.Items[i]
-		if it.Spec.RDMA == nil || it.Spec.GPU <= 0 {
+		if it.Spec.RDMA == nil || it.Spec.GPU <= 0 || isMIGInstanceType(it) {
 			continue
 		}
 		if pinnedSlug != "" && naming.GPUSlug(it.Spec.GPUModel) != pinnedSlug {
@@ -666,7 +735,8 @@ func resolveOptionalRDMAInstanceType(
 		}
 	}
 	if best == nil || gpu < maxRequiredGPU {
-		return nil, fmt.Errorf(
+		return nil, denyErr(
+			reasonRDMAPolicy,
 			"%s=true without an InstanceType requires a full-node GPU request matching an RDMA-capable InstanceType (requested %d GPU(s))",
 			naming.LabelNetworkRDMA, gpu,
 		)

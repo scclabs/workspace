@@ -63,23 +63,40 @@ spec:
                   to create TokenRequests in accountsNamespace strictly for this Namespace's wsn-* ServiceAccounts.
                 type: boolean
               subjects:
-                description: subjects declares the Tier 2 tenant ServiceAccounts and
-                  RoleBindings managed for this Namespace.
+                description: |-
+                  subjects declares the Tier 2 tenant ServiceAccounts, OIDC Users, and Groups bound for this Namespace.
+                  Entries are keyed by name for Server-Side Apply compatibility.
                 items:
-                  description: NamespaceAccessSubject declares one Tier 2 tenant account
+                  description: |-
+                    NamespaceAccessSubject declares one Tier 2 tenant subject (ServiceAccount, User, or Group)
                     scoped to a Namespace.
                   properties:
+                    expiresAt:
+                      description: |-
+                        expiresAt optionally sets an expiration timestamp after which this subject's RoleBinding
+                        is revoked and its status state becomes Expired.
+                      format: date-time
+                      type: string
+                    kind:
+                      default: ServiceAccount
+                      description: 'kind selects the RBAC subject kind: ServiceAccount
+                        (default), User, or Group.'
+                      enum:
+                      - ServiceAccount
+                      - User
+                      - Group
+                      type: string
                     name:
-                      description: name is the logical subject identifier (e.g. "alice"
-                        or "ci-bot").
-                      maxLength: 63
+                      description: name is the logical subject identifier (e.g. "alice",
+                        "ci-bot", "alice@example.com", or "oidc:ml-team").
+                      maxLength: 253
                       minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$
+                      pattern: ^[^[:space:][:cntrl:]]+$
                       type: string
                     revokeNonce:
                       description: |-
                         revokeNonce triggers ServiceAccount UID rotation (invalidating all previously issued JWTs)
-                        whenever incremented above status.accounts[].observedRevokeNonce.
+                        whenever incremented above status.accounts[].observedRevokeNonce. Only valid when kind is ServiceAccount.
                       format: int64
                       minimum: 0
                       type: integer
@@ -103,6 +120,20 @@ spec:
                   - message: revokeNonce must be monotonically non-decreasing
                     rule: '(!has(self.revokeNonce) ? 0 : self.revokeNonce) >= (!has(oldSelf.revokeNonce)
                       ? 0 : oldSelf.revokeNonce)'
+                  - message: ServiceAccount subject name must be <= 63 chars matching
+                      ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$; User/Group name must be non-empty
+                      without whitespace
+                    rule: '(!has(self.kind) || size(self.kind) == 0 || self.kind ==
+                      ''ServiceAccount'') ? (size(self.name) <= 63 && self.name.matches(''^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$''))
+                      : (size(self.name) > 0 && !self.name.contains('' ''))'
+                  - message: revokeNonce is only supported for ServiceAccount subjects
+                    rule: (!has(self.kind) || size(self.kind) == 0 || self.kind ==
+                      'ServiceAccount') || (!has(self.revokeNonce) || self.revokeNonce
+                      == 0)
+                  - message: User and Group subject names must not start with reserved
+                      'system:' prefix
+                    rule: (!has(self.kind) || size(self.kind) == 0 || self.kind ==
+                      'ServiceAccount') || !self.name.startsWith('system:')
                 maxItems: 128
                 type: array
                 x-kubernetes-list-map-keys:
@@ -119,6 +150,15 @@ spec:
                   description: NamespaceAccessAccountStatus reports the reconciled
                     identity state of one subject.
                   properties:
+                    expiresAt:
+                      description: expiresAt mirrors the configured expiration timestamp,
+                        if any.
+                      format: date-time
+                      type: string
+                    kind:
+                      description: kind is the RBAC subject kind (ServiceAccount |
+                        User | Group).
+                      type: string
                     name:
                       description: name is the logical subject name from spec.subjects.
                       type: string
@@ -132,16 +172,16 @@ spec:
                         admin | view).
                       type: string
                     serviceAccount:
-                      description: serviceAccount is the managed ServiceAccount name
-                        in the accounts namespace (wsn-<ns>-<subject>).
+                      description: |-
+                        serviceAccount is the managed ServiceAccount name in the accounts namespace (wsn-<ns>-<subject>),
+                        populated only when kind is ServiceAccount.
                       type: string
                     state:
-                      description: state is Active or Suspended.
+                      description: state is Active, Suspended, or Expired.
                       type: string
                   required:
                   - name
                   - role
-                  - serviceAccount
                   - state
                   type: object
                 type: array

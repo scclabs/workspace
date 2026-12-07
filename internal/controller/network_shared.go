@@ -86,6 +86,35 @@ func ipv4CIDRs(cidrs []string) []string {
 	return out
 }
 
+func ipv6CIDRs(cidrs []string) []string {
+	var out []string
+	for _, c := range cidrs {
+		p, err := netip.ParsePrefix(c)
+		if err == nil && p.Addr().Is6() {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func hasIPv6CIDRs(net v1.WorkspaceNetworkSpec, denyCIDRs []string, cfg *platform.Config) bool {
+	if len(ipv6CIDRs(denyCIDRs)) > 0 || len(ipv6CIDRs(net.EgressAllowCIDRs)) > 0 {
+		return true
+	}
+	if cfg == nil {
+		return false
+	}
+	for _, r := range cfg.Network.IntranetCIDRs {
+		if len(ipv6CIDRs([]string{r.CIDR})) > 0 || len(ipv6CIDRs(r.Except)) > 0 {
+			return true
+		}
+	}
+	return len(ipv6CIDRs(cfg.Network.PodCIDRs)) > 0 ||
+		len(ipv6CIDRs(cfg.Network.ServiceCIDRs)) > 0 ||
+		len(ipv6CIDRs(cfg.Network.AllowedEgressCIDRs)) > 0 ||
+		len(ipv6CIDRs(cfg.Network.NodeCIDRs)) > 0
+}
+
 func allowIPBlockWithDenies(allowCIDR string, denyCIDRs []string) (networkingv1.IPBlock, bool) {
 	allowPrefix, err := netip.ParsePrefix(allowCIDR)
 	if err != nil {
@@ -107,88 +136,87 @@ func allowIPBlockWithDenies(allowCIDR string, denyCIDRs []string) (networkingv1.
 	return networkingv1.IPBlock{CIDR: allowPrefix.Masked().String(), Except: except}, true
 }
 
-func buildNetworkPolicy(
+func buildNetworkPolicyIngress(
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,
-	ns, name string,
-	labels map[string]string,
-	wsName string,
+	ns, wsName string,
 	extraIngressNS []string,
-	tightenOnly bool,
-) *networkingv1.NetworkPolicy {
+	isolateEastWest, tightenOnly bool,
+) ([]networkingv1.PolicyType, []networkingv1.NetworkPolicyIngressRule) {
+	if !isolateEastWest {
+		if tightenOnly {
+			return nil, nil
+		}
+		return []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, []networkingv1.NetworkPolicyIngressRule{{}}
+	}
 	same := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}}
-	isolateEastWest := net.IsolateCrossWorkspace == nil || *net.IsolateCrossWorkspace
-
-	var policyTypes []networkingv1.PolicyType
-	var ingressRules []networkingv1.NetworkPolicyIngressRule
-	if isolateEastWest {
-		from := []networkingv1.NetworkPolicyPeer{same}
-		seenNS := map[string]struct{}{ns: {}}
-		addNS := func(n string) {
-			n = strings.TrimSpace(n)
-			if n == "" {
-				return
-			}
-			if _, ok := seenNS[n]; ok {
-				return
-			}
-			seenNS[n] = struct{}{}
-			from = append(from, nsPeer(n))
+	from := []networkingv1.NetworkPolicyPeer{same}
+	seenNS := map[string]struct{}{ns: {}}
+	addNS := func(n string) {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			return
 		}
-		for _, n := range cfg.Network.SystemNamespaces {
-			addNS(n)
+		if _, ok := seenNS[n]; ok {
+			return
 		}
-		addNS(cfg.Network.SandboxNamespace)
-		for _, n := range extraIngressNS {
-			addNS(n)
-		}
-		if net.GatewayAccessMode == gatewayDedicatedMode {
-			labelKey, labelVal := "gateway.scclabs.dev/namespace", ns
-			if wsName != "" {
-				labelKey, labelVal = "gateway.scclabs.dev/workspace", wsName
-			}
-			from = append(from, networkingv1.NetworkPolicyPeer{
-				NamespaceSelector: &metav1.LabelSelector{},
-				PodSelector: &metav1.LabelSelector{
-					MatchLabels: map[string]string{labelKey: labelVal},
-				},
-			})
-		} else if cfg.Gateway.Enabled() {
-			addNS(cfg.Gateway.Namespace)
-		}
-		ingressRules = []networkingv1.NetworkPolicyIngressRule{{From: from}}
-		policyTypes = append(policyTypes, networkingv1.PolicyTypeIngress)
-	} else if !tightenOnly {
-		ingressRules = []networkingv1.NetworkPolicyIngressRule{{}}
-		policyTypes = append(policyTypes, networkingv1.PolicyTypeIngress)
+		seenNS[n] = struct{}{}
+		from = append(from, nsPeer(n))
 	}
-
-	np := &networkingv1.NetworkPolicy{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels},
-		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{},
-			Ingress:     ingressRules,
-			PolicyTypes: policyTypes,
-		},
+	for _, n := range cfg.Network.SystemNamespaces {
+		addNS(n)
 	}
-
-	mode := effectiveEgressMode(net)
-	denyCIDRs := effectiveEgressDenyCIDRs(net, cfg)
-	if mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(net, cfg) {
-		if len(np.Spec.PolicyTypes) == 0 {
-			return nil
+	addNS(cfg.Network.SandboxNamespace)
+	for _, n := range net.IngressAllowNamespaces {
+		addNS(n)
+	}
+	for _, n := range extraIngressNS {
+		addNS(n)
+	}
+	if net.GatewayAccessMode == gatewayDedicatedMode {
+		labelKey, labelVal := "gateway.scclabs.dev/namespace", ns
+		if wsName != "" {
+			labelKey, labelVal = "gateway.scclabs.dev/workspace", wsName
 		}
-		return np
+		from = append(from, networkingv1.NetworkPolicyPeer{
+			NamespaceSelector: &metav1.LabelSelector{},
+			PodSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{labelKey: labelVal},
+			},
+		})
+	} else if cfg.Gateway.Enabled() {
+		addNS(cfg.Gateway.Namespace)
 	}
+	return []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, []networkingv1.NetworkPolicyIngressRule{{From: from}}
+}
 
+func buildNetworkPolicyEgress(
+	net v1.WorkspaceNetworkSpec,
+	cfg *platform.Config,
+	ns string,
+	mode v1.EgressMode,
+	denyCIDRs []string,
+	isolateEastWest bool,
+) []networkingv1.NetworkPolicyEgressRule {
+	same := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}}
 	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
 	dns := intstr.FromInt32(53)
-	np.Spec.PolicyTypes = append(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
 
 	egressTo := []networkingv1.NetworkPolicyPeer{same}
+	seenNS := map[string]struct{}{ns: {}}
+	addEgressNS := func(raw string) {
+		n := strings.TrimSpace(raw)
+		if n == "" {
+			return
+		}
+		if _, dup := seenNS[n]; dup {
+			return
+		}
+		seenNS[n] = struct{}{}
+		egressTo = append(egressTo, nsPeer(n))
+	}
 	for _, allowedNS := range platformAllowedNamespaces(cfg) {
-		egressTo = append(egressTo, nsPeer(allowedNS))
+		addEgressNS(allowedNS)
 	}
 	for _, cidr := range cfg.Network.AllowedEgressCIDRs {
 		if cidr != "" {
@@ -200,6 +228,9 @@ func buildNetworkPolicy(
 
 	switch mode {
 	case v1.EgressModeAllowlist:
+		for _, n := range net.EgressAllowNamespaces {
+			addEgressNS(n)
+		}
 		for _, cidr := range net.EgressAllowCIDRs {
 			if cidr != "" {
 				if blk, ok := allowIPBlockWithDenies(cidr, denyCIDRs); ok {
@@ -212,10 +243,19 @@ func buildNetworkPolicy(
 			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
 				NamespaceSelector: &metav1.LabelSelector{},
 			})
+		} else {
+			for _, n := range net.EgressAllowNamespaces {
+				addEgressNS(n)
+			}
 		}
 		egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
 			IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: networkPolicyAllowAllExcept(denyCIDRs, cfg)},
 		})
+		if hasIPv6CIDRs(net, denyCIDRs, cfg) {
+			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
+				IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: networkPolicyAllowAllExceptV6(denyCIDRs, cfg)},
+			})
+		}
 	}
 
 	egressRules := []networkingv1.NetworkPolicyEgressRule{
@@ -236,8 +276,44 @@ func buildNetworkPolicy(
 			egressRules = append(egressRules, *nodeRule)
 		}
 	}
+	return egressRules
+}
 
-	np.Spec.Egress = egressRules
+func buildNetworkPolicy(
+	net v1.WorkspaceNetworkSpec,
+	cfg *platform.Config,
+	ns, name string,
+	labels map[string]string,
+	wsName string,
+	extraIngressNS []string,
+	tightenOnly bool,
+) *networkingv1.NetworkPolicy {
+	isolateEastWest := net.IsolateCrossWorkspace == nil || *net.IsolateCrossWorkspace
+	policyTypes, ingressRules := buildNetworkPolicyIngress(
+		net, cfg, ns, wsName, extraIngressNS, isolateEastWest, tightenOnly,
+	)
+
+	np := &networkingv1.NetworkPolicy{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{},
+			Ingress:     ingressRules,
+			PolicyTypes: policyTypes,
+		},
+	}
+
+	mode := effectiveEgressMode(net)
+	denyCIDRs := effectiveEgressDenyCIDRs(net, cfg)
+	if mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(net, cfg) {
+		if len(np.Spec.PolicyTypes) == 0 {
+			return nil
+		}
+		return np
+	}
+
+	np.Spec.PolicyTypes = append(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
+	np.Spec.Egress = buildNetworkPolicyEgress(net, cfg, ns, mode, denyCIDRs, isolateEastWest)
 	return np
 }
 
@@ -317,7 +393,16 @@ func buildCiliumNetworkPolicy(
 		})
 	}
 
-	if allowedNS := platformAllowedNamespaces(cfg); len(allowedNS) > 0 {
+	allowedNS := platformAllowedNamespaces(cfg)
+	if mode == v1.EgressModeAllowlist || mode == v1.EgressModeAllowAll {
+		for _, raw := range net.EgressAllowNamespaces {
+			n := strings.TrimSpace(raw)
+			if n != "" && n != ns && !slices.Contains(allowedNS, n) {
+				allowedNS = append(allowedNS, n)
+			}
+		}
+	}
+	if len(allowedNS) > 0 {
 		peers := make([]any, 0, len(allowedNS))
 		for _, n := range allowedNS {
 			peers = append(peers, map[string]any{
@@ -432,6 +517,25 @@ func networkPolicyAllowAllExcept(denyCIDRs []string, cfg *platform.Config) []str
 	}
 	addExcept(cfg.Network.PodCIDRs)
 	addExcept(cfg.Network.ServiceCIDRs)
+	return except
+}
+
+func networkPolicyAllowAllExceptV6(denyCIDRs []string, cfg *platform.Config) []string {
+	except := ipv6CIDRs(denyCIDRs)
+	addExcept := func(cidrs []string) {
+		for _, c := range ipv6CIDRs(cidrs) {
+			if c != "" && !slices.Contains(except, c) {
+				except = append(except, c)
+			}
+		}
+	}
+	if cfg != nil {
+		for _, r := range cfg.Network.IntranetCIDRs {
+			addExcept([]string{r.CIDR})
+		}
+		addExcept(cfg.Network.PodCIDRs)
+		addExcept(cfg.Network.ServiceCIDRs)
+	}
 	return except
 }
 
@@ -577,9 +681,10 @@ func deleteCiliumPolicyNamed(ctx context.Context, c client.Client, ns, name stri
 const annotationMultiNetworkPolicyFor = "k8s.v1.cni.cncf.io/policy-for"
 
 func buildMultiNetworkPolicy(
-	ns, name, policyFor string,
+	ns, policyFor string,
 	labels map[string]string,
-	extraAllowNS []string,
+	extraIngressNS []string,
+	extraEgressNS ...string,
 ) *unstructured.Unstructured {
 	// Use a single namespaceSelector with matchExpressions (In) covering both
 	// the local namespace and any explicitly peered namespaces:
@@ -587,22 +692,27 @@ func buildMultiNetworkPolicy(
 	//      telekom/multi-networkpolicy-nftables v0.4.1 evaluates across all namespaces.
 	//   2. Collapses multiple peered namespaces into one peer/nft set, avoiding
 	//      duplicate "<all>" rule comment collisions across multiple namespaceSelector peers.
-	allowedNS := []any{ns}
-	seenNS := map[string]struct{}{ns: {}}
-	for _, raw := range extraAllowNS {
-		allowed := strings.TrimSpace(raw)
-		if allowed == "" {
-			continue
+	collectNS := func(lists ...[]string) []any {
+		out := []any{ns}
+		seen := map[string]struct{}{ns: {}}
+		for _, list := range lists {
+			for _, raw := range list {
+				allowed := strings.TrimSpace(raw)
+				if allowed == "" {
+					continue
+				}
+				if _, ok := seen[allowed]; ok {
+					continue
+				}
+				seen[allowed] = struct{}{}
+				out = append(out, allowed)
+			}
 		}
-		if _, ok := seenNS[allowed]; ok {
-			continue
-		}
-		seenNS[allowed] = struct{}{}
-		allowedNS = append(allowedNS, allowed)
+		return out
 	}
-	makePeer := func() map[string]any {
-		vals := make([]any, len(allowedNS))
-		copy(vals, allowedNS)
+	makePeer := func(allowed []any) map[string]any {
+		vals := make([]any, len(allowed))
+		copy(vals, allowed)
 		return map[string]any{
 			"namespaceSelector": map[string]any{
 				"matchExpressions": []any{
@@ -616,22 +726,24 @@ func buildMultiNetworkPolicy(
 		}
 	}
 
+	ingressNS := collectNS(extraIngressNS)
+	egressNS := collectNS(extraEgressNS)
 	u := &unstructured.Unstructured{
 		Object: map[string]any{
 			"spec": map[string]any{
 				"podSelector": map[string]any{},
 				"policyTypes": []any{"Ingress", "Egress"},
 				"ingress": []any{
-					map[string]any{"from": []any{makePeer()}},
+					map[string]any{"from": []any{makePeer(ingressNS)}},
 				},
 				"egress": []any{
-					map[string]any{"to": []any{makePeer()}},
+					map[string]any{"to": []any{makePeer(egressNS)}},
 				},
 			},
 		},
 	}
 	u.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
-	u.SetName(name)
+	u.SetName(naming.NamespaceRoCENetworkPolicyName)
 	u.SetNamespace(ns)
 	u.SetLabels(labels)
 	u.SetAnnotations(map[string]string{

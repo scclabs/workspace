@@ -19,7 +19,9 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -28,6 +30,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -78,7 +82,7 @@ func TestEnsureNamespaceRejectsReservedNamespaces(t *testing.T) {
 				ManagersNamespace: "custom-managers",
 			}
 			ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "evil"}, Spec: v1.WorkspaceSpec{Namespace: nsName}}
-			_, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, nsName)
+			_, _, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, nsName)
 			if err == nil {
 				t.Fatalf("expected reserved namespace %q to be rejected", nsName)
 			}
@@ -417,5 +421,218 @@ func TestFinalizeIdentityToleratesForbiddenServiceAccountDelete(t *testing.T) {
 	}
 	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-forbidden", Name: "wsa-team-forbidden-alice-binding"}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected tenant RoleBinding to be removed even when SA delete is forbidden, got err=%v", err)
+	}
+}
+
+func TestNamespaceAccessOIDCUsersGroupsTTLAndEvents(t *testing.T) {
+	s := identityTestScheme(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	const nsName = "oidc-team"
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   nsName,
+			Labels: map[string]string{naming.LabelAccessEnabled: valueTrue},
+		},
+	}
+	longEmail := "very.long.department.ml.researcher.alice.example@sub.corp.example.com"
+	punctEmailA := "alice.smith@example.com"
+	punctEmailB := "alice-smith@example.com"
+	expSoon := metav1.NewTime(now.Add(30 * time.Minute))
+	expLater := metav1.NewTime(now.Add(2 * time.Hour))
+
+	na := &v1.NamespaceAccess{
+		ObjectMeta: metav1.ObjectMeta{Name: nsName, Generation: 1},
+		Spec: v1.NamespaceAccessSpec{
+			DelegateIssuance: true,
+			Subjects: []v1.NamespaceAccessSubject{
+				{Name: "ci-bot", Role: naming.AccessRoleRunner, ExpiresAt: &expSoon},
+				{Kind: v1.AccessSubjectKindUser, Name: longEmail, Role: naming.AccessRoleAdmin, ExpiresAt: &expLater},
+				{Kind: v1.AccessSubjectKindUser, Name: punctEmailA, Role: naming.AccessRoleView},
+				{Kind: v1.AccessSubjectKindUser, Name: punctEmailB, Role: naming.AccessRoleView},
+				{Kind: v1.AccessSubjectKindGroup, Name: "oidc:ml-platform-devs", Role: naming.AccessRoleRunner},
+			},
+		},
+	}
+
+	var nextUID int
+	fc := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(na).
+		WithObjects(ns, na).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if sa, ok := obj.(*corev1.ServiceAccount); ok && sa.UID == "" {
+					nextUID++
+					sa.UID = types.UID(strings.Repeat("u", nextUID))
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	rec := events.NewFakeRecorder(32)
+	r := &NamespaceAccessReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Recorder:  rec,
+		Now:       func() time.Time { return now },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: nsName}}
+
+	// 1. Initial reconcile provisions 1 SA + 5 RoleBindings + delegated issuer RoleBinding with OIDC User admin!
+	res, err := r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("Reconcile initial: %v", err)
+	}
+	if res.RequeueAfter != 30*time.Minute {
+		t.Fatalf("RequeueAfter = %v, want 30m (earliest ExpiresAt)", res.RequeueAfter)
+	}
+
+	saList := &corev1.ServiceAccountList{}
+	if err := fc.List(ctx, saList, client.InNamespace(naming.AccountsNamespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(saList.Items) != 1 || saList.Items[0].Name != naming.NamespaceAccountName(nsName, "ci-bot") {
+		t.Fatalf("expected exactly 1 SA (for ci-bot only, none for User/Group), got %+v", saList.Items)
+	}
+
+	rbList := &rbacv1.RoleBindingList{}
+	if err := fc.List(ctx, rbList, client.InNamespace(nsName)); err != nil {
+		t.Fatal(err)
+	}
+	if len(rbList.Items) != 5 {
+		t.Fatalf("expected 5 RoleBindings, got %d", len(rbList.Items))
+	}
+	var foundLongUser, foundGroup bool
+	for _, rb := range rbList.Items {
+		if len(rb.Name) > 63 {
+			t.Fatalf("RoleBinding name %q exceeds 63 chars", rb.Name)
+		}
+		if len(rb.Subjects) == 1 && rb.Subjects[0].Kind == rbacv1.UserKind && rb.Subjects[0].Name == longEmail {
+			foundLongUser = true
+			if rb.Subjects[0].APIGroup != rbacv1.GroupName || rb.RoleRef.Name != naming.ClusterRoleWorkspaceAdmin {
+				t.Fatalf("unexpected User RoleBinding: %+v", rb)
+			}
+		}
+		if len(rb.Subjects) == 1 && rb.Subjects[0].Kind == rbacv1.GroupKind && rb.Subjects[0].Name == "oidc:ml-platform-devs" {
+			foundGroup = true
+			if rb.Subjects[0].APIGroup != rbacv1.GroupName || rb.RoleRef.Name != naming.ClusterRoleExternalRunner {
+				t.Fatalf("unexpected Group RoleBinding: %+v", rb)
+			}
+		}
+	}
+	if !foundLongUser || !foundGroup {
+		t.Fatalf("expected User and Group RoleBindings: longUser=%v group=%v", foundLongUser, foundGroup)
+	}
+
+	// Verify OIDC User admin is bound in delegated issuer RoleBinding.
+	issuerRB := &rbacv1.RoleBinding{}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: naming.NamespaceIssuerRoleName(nsName)}, issuerRB); err != nil {
+		t.Fatalf("expected delegated issuer RoleBinding for OIDC User admin: %v", err)
+	}
+	if len(issuerRB.Subjects) != 1 || issuerRB.Subjects[0].Kind != rbacv1.UserKind || issuerRB.Subjects[0].Name != longEmail {
+		t.Fatalf("unexpected issuer RoleBinding subjects: %+v", issuerRB.Subjects)
+	}
+
+	// Verify modular_ready metric is 1.
+	if val, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{
+		"kind": naming.OwnerKindNamespaceAccess, "name": nsName,
+	}); !ok || val != 1 {
+		t.Fatalf("expected workspace_modular_ready=1 for NamespaceAccess, got val=%v ok=%v", val, ok)
+	}
+
+	// 2. Increment RevokeNonce on ci-bot -> rotates SA UID and emits TokenRevoked Normal event.
+	gotNA := &v1.NamespaceAccess{}
+	_ = fc.Get(ctx, req.NamespacedName, gotNA)
+	gotNA.Spec.Subjects[0].RevokeNonce = 1
+	if err := fc.Update(ctx, gotNA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile rotate: %v", err)
+	}
+	evs := drainEvents(rec)
+	if !strings.Contains(strings.Join(evs, "\n"), reasonTokenRevoked) {
+		t.Fatalf("expected TokenRevoked event on UID rotation, got %v", evs)
+	}
+
+	// 3. Advance clock to 45m (past ci-bot 30m TTL, before longEmail 2h TTL):
+	// ci-bot RoleBinding AND SA are deleted, State=Expired, SubjectExpired Warning event emitted, RequeueAfter=1h15m!
+	now = now.Add(45 * time.Minute)
+	res, err = r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("Reconcile after ci-bot expiry: %v", err)
+	}
+	if res.RequeueAfter != 75*time.Minute {
+		t.Fatalf("RequeueAfter = %v, want 1h15m for remaining expiring User", res.RequeueAfter)
+	}
+	_ = fc.Get(ctx, req.NamespacedName, gotNA)
+	if gotNA.Status.Accounts[0].State != accessStateExpired || gotNA.Status.Accounts[0].Kind != v1.AccessSubjectKindServiceAccount {
+		t.Fatalf("expected ci-bot Expired, got %+v", gotNA.Status.Accounts[0])
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: naming.NamespaceAccountName(nsName, "ci-bot")}, &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected expired SA deleted to invalidate old JWTs, got err=%v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: nsName, Name: naming.TenantRoleBindingName(naming.NamespaceAccountName(nsName, "ci-bot"))}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected expired SA RoleBinding deleted, got err=%v", err)
+	}
+	evs = drainEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], reasonSubjectExpired) {
+		t.Fatalf("expected 1 SubjectExpired Warning event, got %v", evs)
+	}
+	// Re-reconciling must NOT emit duplicate SubjectExpired event.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if dup := drainEvents(rec); len(dup) != 0 {
+		t.Fatalf("expected no duplicate SubjectExpired event, got %v", dup)
+	}
+
+	// 4. Advance clock past longEmail 2h TTL -> User RoleBinding deleted, State=Expired, SubjectExpired emitted.
+	now = expLater.Add(time.Minute)
+	res, err = r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("Reconcile after User expiry: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("expected no RequeueAfter once all TTLs expired, got %v", res.RequeueAfter)
+	}
+	userRBName := externalSubjectRoleBindingName(nsName, v1.AccessSubjectKindUser, longEmail)
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: nsName, Name: userRBName}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected expired User RoleBinding deleted, got err=%v", err)
+	}
+	evs = drainEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], reasonSubjectExpired) {
+		t.Fatalf("expected SubjectExpired event for expired OIDC User, got %v", evs)
+	}
+
+	// 5. Removing access-enabled label emits AccessNotEnabled Warning event and revokes remaining RoleBindings.
+	curNS := &corev1.Namespace{}
+	_ = fc.Get(ctx, types.NamespacedName{Name: nsName}, curNS)
+	delete(curNS.Labels, naming.LabelAccessEnabled)
+	if err := fc.Update(ctx, curNS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile access disabled: %v", err)
+	}
+	if evs := drainEvents(rec); !strings.Contains(strings.Join(evs, "\n"), reasonAccessNotEnabled) {
+		t.Fatalf("expected AccessNotEnabled Warning event, got %v", evs)
+	}
+
+	// 6. Deleting NamespaceAccess cleans up modular_ready metric.
+	_ = fc.Get(ctx, req.NamespacedName, gotNA)
+	if err := fc.Delete(ctx, gotNA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("finalize NamespaceAccess: %v", err)
+	}
+	if _, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{
+		"kind": naming.OwnerKindNamespaceAccess, "name": nsName,
+	}); ok {
+		t.Fatalf("expected workspace_modular_ready deleted on NamespaceAccess finalize")
 	}
 }
