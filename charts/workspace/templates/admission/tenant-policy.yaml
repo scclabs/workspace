@@ -110,6 +110,11 @@ spec:
     expression: >-
       has(namespaceObject.metadata.labels) &&
       namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Strict') == 'Optional'
+  - name: nsWebhookMutated
+    expression: >-
+      has(namespaceObject.metadata.labels) && (
+        namespaceObject.metadata.labels[?'workspace.scclabs.dev/webhook-mutate'].orValue('') == 'true' ||
+        ('workspace.scclabs.dev/name' in namespaceObject.metadata.labels))
   {{- if $kueueEnabled }}
   - name: nsKueueManaged
     expression: >-
@@ -147,10 +152,12 @@ spec:
         k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/'))
   - name: hasCNIGranted
     expression: >-
+      variables.nsWebhookMutated &&
       has(object.metadata.annotations) &&
       object.metadata.annotations[?'security.workspace.scclabs.dev/cni-granted'].orValue('') == 'true'
   - name: hasMIGGranted
     expression: >-
+      variables.nsWebhookMutated &&
       has(object.metadata.annotations) &&
       object.metadata.annotations[?'security.workspace.scclabs.dev/mig-granted'].orValue('') == 'true'
   - name: hasForbiddenMIGResource
@@ -262,11 +269,12 @@ spec:
       !variables.nsKueueManaged ||
       variables.isCreate || variables.isKueueController || (
         object.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') &&
+        object.metadata.?labels[?'kueue.x-k8s.io/max-exec-time-seconds'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/max-exec-time-seconds'].orValue('') &&
         (!has(oldObject.spec.schedulingGates) ||
           oldObject.spec.schedulingGates.all(og,
             !og.name.startsWith('kueue.x-k8s.io/') ||
             (has(object.spec.schedulingGates) && object.spec.schedulingGates.exists(ng, ng.name == og.name)))))
-    message: "Kueue schedulingGates and kueue.x-k8s.io/managed label may only be modified or cleared by kueue-system controllers"
+    message: "Kueue schedulingGates, kueue.x-k8s.io/managed, and kueue.x-k8s.io/max-exec-time-seconds labels may only be modified or cleared by kueue-system controllers"
     reason: Forbidden
   {{- end }}
   - expression: >-

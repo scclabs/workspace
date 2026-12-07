@@ -81,7 +81,7 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 ## 升级说明（0.23.0 → 0.24.0）
 
 - **全量向后兼容、零中断升级**：新字段（`fairSharingWeight`、`cohort`、`suspendPolicy`、`maxExecutionTime`、`topologyLevels`/`topologyName`、`namespaceMetadata`、`expiresAt`、`quota.limitRange`、`access`、`egressAllowNamespaces`、`sharedResources`、`gpu`）均可选且保持 0.23.0 默认语义；`admissionPolicy.imagePolicy.enabled` 与 `prometheus.rules.enabled` 默认均为 `false`，不会在升级时意外拦截存量镜像或要求 Prometheus Operator CRD。
-- **CRD 与 RBAC 变更**：先更新 CRD（`charts/workspace/templates/crd/` 或 `make install`），再执行 `helm upgrade`。`manager-role` 新增 `events.k8s.io` `events`、`""` `limitranges`（`quota`/`workspace` 模块）、`kueue.x-k8s.io` `topologies`（`resourcePool` + Kueue 开启）与 `namespaceaccesses`（`workspace`/`access` 模块），继续保持按模块最小裁剪。
+- **CRD 与 RBAC 变更**：先更新 CRD（`charts/workspace/templates/crd/` 或 `make install`），再执行 `helm upgrade`。`manager-role` 新增 `events.k8s.io` `events`、`""` `limitranges`（`quota`/`workspace` 模块）、`kueue.x-k8s.io` `topologies`（`resourcePool` + Kueue 开启）与 `namespaceaccesses`（`workspace`/`access` 模块），并在仅启用 `queue` + `webhook.enabled=true` 时补充最小只读 `secrets`/`resourcequotas` `get` 权限，继续保持按模块最小裁剪。
 - **按需启用新能力**：
   - 镜像准入白名单：灰度阶段设置 `admissionPolicy.imagePolicy.enabled=true`、`actions={Warn,Audit}`，确认无误后再切回 `[Deny]`。
   - 受控 MIG：需同时启用 `webhook.enabled=true` 与平台配置 `gpu.allowMIGInstanceTypes: true` 并创建 MIG `InstanceType`。
@@ -110,10 +110,10 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 | `Ready=False` 且提示 `resource pool ... does not exist` | `spec.resourcePools` 引用了不存在的池 |
 | `QueuesProjected=False (KueueNotInstalled` / `Disabled)` | 集群缺少 Kueue `v1beta2`，或关闭了 Kueue / ResourcePool（如 `profile=basic` 或 `--enable-kueue=false`） |
 | `NetworkIsolationReady` 为 `DegradedNoCilium` | 配置了 `egressAllowDomains` 但集群未安装 Cilium CRD |
-| Pod / 工作负载被 `image-policy` 拒绝 | 镜像未命中 `admissionPolicy.imagePolicy.allowedRegistries` 前缀，或开启 `forbidLatestTag=true` 时使用了 `:latest`/无 tag 且无 `@sha256:` 摘要的镜像 |
-| MIG Pod 被 `tenant-policy` 拒绝 | 未开启 `webhook.enabled=true` + `gpu.allowMIGInstanceTypes: true`，或租户直接手写 `nvidia.com/mig-*` 而未通过管理员预置的 MIG `InstanceType` |
+| Pod / 工作负载 / DevBox 被 `image-policy` 拒绝 | 镜像未命中 `admissionPolicy.imagePolicy.allowedRegistries` 前缀，或开启 `forbidLatestTag=true` 时使用了 `:latest`/无 tag 且无 `@sha256:` 摘要的镜像（`profile=ai` 下 `DevBox` 由 `devbox-image-policy` 校验 `spec.image`） |
+| MIG Pod 被 `tenant-policy` 拒绝 | 未开启 `webhook.enabled=true` + `gpu.allowMIGInstanceTypes: true`、目标 Namespace 缺少 `workspace.scclabs.dev/webhook-mutate=true`（或 `workspace.scclabs.dev/name`），或租户直接手写 `nvidia.com/mig-*` 而未通过管理员预置的 MIG `InstanceType` |
 | 非 NVIDIA GPU Pod 申请 `runtimeClassName: nvidia` 被拒 | `runtimeClassName: nvidia` 严格绑定 NVIDIA（`nvidia.com/gpu` 或获印章的 `nvidia.com/mig-*`）；AMD/昇腾等非 NVIDIA 负载应保持默认空 `runtimeClassName` |
-| Pod 被 Webhook 拒绝 | `InstanceType` 不存在，或在非 RDMA 规格上声明 `rdma=true`，或违反 `Optional` 护栏 |
+| Pod 被 Webhook 拒绝 | `InstanceType` 不存在，或在非 RDMA 规格上声明 `rdma=true`，或 `kueue.x-k8s.io/max-exec-time-seconds` 超出目标队列上限/非法，或违反 `Optional` 护栏 |
 | DevBox 创建被拒 | 缺少 `instance-type` 或 `queue-name` 标签，或 `Strict` 模式下手填 `spec.resources`，或使用了白名单外的 `kueue.x-k8s.io/*` 标签（仅允许 `queue-name`/`priority-class`/`max-exec-time-seconds`，见 [安全与接入](./security.md)） |
 | `RegistryConflict` / `Conflict` | Harbor 同名项目归属其他 Workspace/集群；按 [部署指南](./deployment.md) 接管或改名 |
 | Pod 因 `exec format error` 崩溃 | 镜像架构不对，需 `linux/amd64`（或对应节点架构） |

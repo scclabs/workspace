@@ -93,6 +93,14 @@ rules:
   - patch
   - update
   - watch
+{{- else if $webhook }}
+# Admission webhooks inspect namespace compute ResourceQuotas for Optional guardrails.
+- apiGroups:
+  - ""
+  resources:
+  - resourcequotas
+  verbs:
+  - get
 {{- end }}
 {{- if or $ws $reg }}
 - apiGroups:
@@ -107,6 +115,14 @@ rules:
   - patch
   - update
   - watch
+{{- else if $webhook }}
+# Admission webhooks inspect referenced Secrets for platform-secret and envFrom guards.
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
 {{- end }}
 {{- if or $rp (and $queue $kueue) }}
 - apiGroups:

@@ -144,7 +144,7 @@ spec:
     instanceTypePolicy: Strict    # Strict（默认）| Optional（外部原生 resources + 护栏）
     cohort: dept-llm              # 可选；挂入部门中间 Kueue Cohort（父级为 root-gpu-pool，禁止填 root-gpu-pool）
     fairSharingWeight: 2          # 可选（1..10000）；Kueue Cohort 内 Fair Sharing 权重
-    maxExecutionTime: 72h         # 可选（≥1s）；ondemand 默认最大执行时长（spot 未单设时同时兜底）
+    maxExecutionTime: 72h         # 可选（≥1s）；ondemand 默认与上限最大执行时长（spot 未单设时同时兜底）
     guarantees:                   # CEL 约束：ondemandEnabled=false 时禁止配置 guarantees
       - gpuModel: 5090
         rdma: true
@@ -153,7 +153,7 @@ spec:
         # lendingLimitGPUs: 0     # 省略=全额出借，0=独占
     spot:
       enabled: true               # 默认 true
-      maxExecutionTime: 12h       # 可选（≥1s）；spot 队列默认最大执行时长
+      maxExecutionTime: 12h       # 可选（≥1s）；spot 队列默认与上限最大执行时长
       borrowLimitByFamily:
         5090-rdma: 16
 
@@ -204,7 +204,9 @@ spec:
 
 **`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady`、`AccessReady`、`Expired`。
 
-**`Workspace.spec.namespaceMetadata` 校验**：CEL 严格禁止键包含保留前缀或域名（`workspace.scclabs.dev/`、`*.workspace.scclabs.dev/`、`kubernetes.io/`、`k8s.io/`，涵盖 `pod-security.kubernetes.io/` 与 `kueue.x-k8s.io/`）。
+**`Workspace.spec.namespaceMetadata` 校验**：CEL 与控制器严格禁止键包含保留前缀或域名（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 与 `obs.scclabs.dev/*`）。
+
+**`maxExecutionTime` 上限约束**：除在省略 `kueue.x-k8s.io/max-exec-time-seconds` 时由 Webhook 自动补齐默认值外，显式指定超过目标队列上限（或格式非法/`<= 0`）的值会在 `CREATE`/`UPDATE` 时被拒绝；工作负载切换队列时按目标队列上限重新校验，无法借切换队列绕过上限；在 `tenant-policy` 保护下，独立 Pod 上的 `kueue.x-k8s.io/max-exec-time-seconds` 在 `UPDATE` 时不可变（仅 `kueue-system` 与受信任控制器可修改）。
 
 **`Workspace.status.observability`**：除 `metricsURL`、`credentialsSecret`、`grafanaURL`、`grafanaOrgID`、`grafanaLoginSecret` 外，平台配置 `observability.logsGatewayURL` 后自动补充 `logsURL`。
 
@@ -231,12 +233,12 @@ spec:
   fairSharingWeight: 1              # 可选（1..10000）
   ondemandEnabled: false            # 不创建 ondemand 队列（CEL 禁止同时声明 guarantees）
   defaultQueue: spot                # 用户不填 queue-name 时自动路由至 spot 并注入 kp-spot-opportunistic
-  # maxExecutionTime: 24h           # ondemand 默认最大执行时长（spot 未单设时兜底）
+  # maxExecutionTime: 24h           # ondemand 默认与上限最大执行时长（spot 未单设时兜底）
   # instanceTypePolicy: Optional    # 独立使用时未配置默认补 Optional；也可显式设为 Strict
   # defaultInstanceType: gpu-5090-1x
   spot:
     enabled: true
-    maxExecutionTime: 6h            # spot 队列默认最大执行时长（投影为 kueue.x-k8s.io/max-exec-time-seconds）
+    maxExecutionTime: 6h            # spot 队列默认与上限最大执行时长（投影为 kueue.x-k8s.io/max-exec-time-seconds 并强制上限校验）
     borrowLimitByFamily:
       5090-rdma: 16
 ```
@@ -321,6 +323,8 @@ spec:
 ```
 
 `status.accounts[]` 逐条回报 `name`、`kind`、`serviceAccount`（仅 `kind=ServiceAccount` 填充）、`role`、`state`（`Active` | `Suspended` | `Expired`）、`observedRevokeNonce` 与 `expiresAt`。
+
+**主体校验约束**：`kind: User` 与 `kind: Group` 禁止绑定 `system:*` 内置系统主体（如 `system:masters`、`system:authenticated`、`system:serviceaccounts:*` 等），防止误将集群内置群体授权到租户 Namespace。
 
 ### NamespaceRegistry（`nsreg`，Namespaced 单例）
 

@@ -16,8 +16,9 @@
 {{- $workloadPolicyName := include "workspace.resourceName" (dict "suffix" "workload-image-policy" "context" $) }}
 {{- /*
 Optional tenant container image allowlist and tag hygiene policy for Pods
-(including pods/ephemeralcontainers) and top-level workload controllers in
-Workspace-managed namespaces. Opt-in via admissionPolicy.imagePolicy.enabled.
+(including pods/ephemeralcontainers), top-level workload controllers, and (in
+profile=ai) DevBox CRs in Workspace-managed namespaces. Opt-in via
+admissionPolicy.imagePolicy.enabled.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -279,5 +280,113 @@ spec:
         operator: Exists
       - key: workspace.scclabs.dev/security-policy
         operator: DoesNotExist
+{{- end }}
+{{- if not $isBasic }}
+{{- $devboxPolicyName := include "workspace.resourceName" (dict "suffix" "devbox-image-policy" "context" $) }}
+---
+{{- /*
+Prevents confused-deputy bypass of image-policy via DevBox CRs whose Pods are
+reconciled by the trusted devbox-system controller in profile=ai.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $devboxPolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $failurePolicy }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["devbox.scclabs.dev"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["devboxes"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: >-
+      !object.metadata.namespace.endsWith('-build') ||
+      (has(namespaceObject.metadata.labels) && ('workspace.scclabs.dev/instance-type-policy' in namespaceObject.metadata.labels))
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: image
+    expression: "(has(object.spec) && has(object.spec.image) && type(object.spec.image) == string) ? string(object.spec.image) : ''"
+  - name: oldImage
+    expression: "(!variables.isCreate && has(oldObject.spec) && has(oldObject.spec.image) && type(oldObject.spec.image) == string) ? string(oldObject.spec.image) : ''"
+  validations:
+  {{- if gt (len $registries) 0 }}
+  - expression: >-
+      variables.image == '' ||
+      (!variables.isCreate && variables.image == variables.oldImage) ||
+      [{{ $registriesCEL }}].exists(p,
+        p.endsWith('/') ? variables.image.startsWith(p) : (variables.image == p || variables.image.startsWith(p + '/') || variables.image.startsWith(p + ':') || variables.image.startsWith(p + '@')))
+    message: "DevBox image must come from an allowed registry prefix ({{ join ", " $registries }})"
+    reason: Forbidden
+  {{- end }}
+  {{- if $forbidLatest }}
+  - expression: >-
+      variables.image == '' ||
+      (!variables.isCreate && variables.image == variables.oldImage) ||
+      (variables.image.contains('@sha256:') && !variables.image.endsWith('@sha256:')) ||
+      (!variables.image.endsWith(':latest') && !variables.image.endsWith(':') && variables.image.lastIndexOf(':') > variables.image.lastIndexOf('/'))
+    message: "DevBox image must specify an immutable digest (@sha256:...) or an explicit non-latest tag"
+    reason: Forbidden
+  {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-image-policy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $devboxPolicyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/security-policy
+        operator: In
+        values: ["enforce"]
+{{- if $legacyBinding }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "devbox-image-policy-legacy-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $devboxPolicyName }}
+  validationActions:
+  {{- range $actions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/name
+        operator: Exists
+      - key: workspace.scclabs.dev/security-policy
+        operator: DoesNotExist
+{{- end }}
 {{- end }}
 {{- end }}

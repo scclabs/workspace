@@ -935,6 +935,80 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		Expect(amdErr).To(Satisfy(apierrors.IsForbidden))
 		Expect(amdErr.Error()).To(ContainSubstring("tenant-policy"))
 	})
+
+	It("locks kueue.x-k8s.io/max-exec-time-seconds immutable on Pod UPDATE for non-trusted callers while allowing Kueue updates", func() {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-max-exec-lock",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name":         "ondemand",
+					"kueue.x-k8s.io/managed":            "true",
+					naming.LabelKueueMaxExecTimeSeconds: "3600",
+					naming.LabelInstanceType:            "cpu-4c16g",
+				},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, pod)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, pod)) })
+
+		// Preserving kueue.x-k8s.io/max-exec-time-seconds while updating unrelated metadata succeeds.
+		cur := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), cur)).To(Succeed())
+		cur.Annotations = map[string]string{"user.example.com/note": "keep"}
+		Expect(tenantCli.Update(ctx, cur)).To(Succeed())
+
+		// Tenant UPDATE raising kueue.x-k8s.io/max-exec-time-seconds is denied.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), cur)).To(Succeed())
+		raise := cur.DeepCopy()
+		raise.Labels[naming.LabelKueueMaxExecTimeSeconds] = "999999"
+		raiseErr := tenantCli.Update(ctx, raise)
+		Expect(raiseErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(raiseErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// Tenant UPDATE deleting kueue.x-k8s.io/max-exec-time-seconds is denied.
+		strip := cur.DeepCopy()
+		delete(strip.Labels, naming.LabelKueueMaxExecTimeSeconds)
+		stripErr := tenantCli.Update(ctx, strip)
+		Expect(stripErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(stripErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// Kueue controller CAN update the Pod (including clearing schedulingGates or adjusting max-exec-time-seconds).
+		kueueUpd := cur.DeepCopy()
+		kueueUpd.Spec.SchedulingGates = nil
+		kueueUpd.Labels[naming.LabelKueueMaxExecTimeSeconds] = "7200"
+		Expect(kueueCli.Update(ctx, kueueUpd)).To(Succeed())
+
+		// Tenant UPDATE adding kueue.x-k8s.io/max-exec-time-seconds onto a Pod that had none is also denied.
+		unlabeledPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-max-exec-add",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name": "ondemand",
+					"kueue.x-k8s.io/managed":    "true",
+					naming.LabelInstanceType:    "cpu-4c16g",
+				},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, unlabeledPod)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, unlabeledPod)) })
+
+		addLbl := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(unlabeledPod), addLbl)).To(Succeed())
+		addLbl.Labels[naming.LabelKueueMaxExecTimeSeconds] = "999999"
+		addErr := tenantCli.Update(ctx, addLbl)
+		Expect(addErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(addErr.Error()).To(ContainSubstring("tenant-policy"))
+	})
 })
 
 var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, func() {
@@ -942,12 +1016,45 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 
 	var (
 		createdObjs []*unstructured.Unstructured
+		devboxCRD   *unstructured.Unstructured
 		tenantCli   client.Client
 		devboxCli   client.Client
 		kueueCli    client.Client
 	)
 
 	BeforeAll(func() {
+		// Ensure minimal DevBox CRD is present and served so devbox-image-policy executes live.
+		Eventually(func() error {
+			crd := minimalDevBoxCRD()
+			err := k8sClient.Create(ctx, crd)
+			if err == nil {
+				devboxCRD = crd
+				return nil
+			}
+			if !apierrors.IsAlreadyExists(err) {
+				return err
+			}
+			existing := &unstructured.Unstructured{}
+			existing.SetGroupVersionKind(crd.GroupVersionKind())
+			if getErr := k8sClient.Get(ctx, types.NamespacedName{Name: crd.GetName()}, existing); getErr != nil {
+				return getErr
+			}
+			if existing.GetDeletionTimestamp() != nil {
+				return errors.New("waiting for previous DevBox CRD deletion to finish")
+			}
+			return nil
+		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
+		DeferCleanup(func() {
+			if devboxCRD != nil {
+				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, devboxCRD))
+			}
+		})
+		Eventually(func() error {
+			list := &unstructured.UnstructuredList{}
+			list.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBoxList"})
+			return k8sClient.List(ctx, list)
+		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
+
 		vaps := renderChartVAPsForRelease("vapimg",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,harbor.example.com:5000/,nvcr.io/}",
@@ -993,7 +1100,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 		devboxCli = clientAsUser("system:serviceaccount:devbox-system:controller")
 		kueueCli = clientAsUser("system:serviceaccount:kueue-system:controller")
 
-		// Wait until image-policy and workload-image-policy activate and pass CEL type checking with zero warnings.
+		// Wait until image-policy, workload-image-policy, and devbox-image-policy activate and pass CEL type checking with zero warnings.
 		Eventually(func() bool {
 			probe := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "img-warmup-probe", Namespace: imgNS},
@@ -1015,7 +1122,19 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 				},
 			}
 			jobErr := tenantCli.Create(ctx, jobProbe, client.DryRunAll)
-			return apierrors.IsForbidden(jobErr) && strings.Contains(jobErr.Error(), "vapimg-workspace-workload-image-policy")
+			if !apierrors.IsForbidden(jobErr) || !strings.Contains(jobErr.Error(), "vapimg-workspace-workload-image-policy") {
+				return false
+			}
+			dbProbe := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "devbox.scclabs.dev/v1alpha1",
+					"kind":       "DevBox",
+					"metadata":   map[string]any{"name": "img-db-warmup-probe", "namespace": imgNS},
+					"spec":       map[string]any{"image": "docker.io/library/ubuntu:24.04"},
+				},
+			}
+			dbErr := tenantCli.Create(ctx, dbProbe, client.DryRunAll)
+			return apierrors.IsForbidden(dbErr) && strings.Contains(dbErr.Error(), "vapimg-workspace-devbox-image-policy")
 		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
 
 		Eventually(func(g Gomega) {
@@ -1173,14 +1292,92 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 		cur.Spec.SchedulingGates = nil
 		Expect(kueueCli.Update(ctx, cur)).To(Succeed())
 	})
+
+	It("enforces devbox-image-policy on DevBox CR CREATE and UPDATE in profile=ai", func() {
+		newDevBox := func(name string, spec map[string]any) *unstructured.Unstructured {
+			return &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "devbox.scclabs.dev/v1alpha1",
+					"kind":       "DevBox",
+					"metadata":   map[string]any{"name": name, "namespace": imgNS},
+					"spec":       spec,
+				},
+			}
+		}
+
+		// 1. Whitelisted tagged, port-qualified tagged, immutable digest, and empty spec.image DevBoxes are allowed.
+		okBoxes := []struct {
+			name string
+			spec map[string]any
+		}{
+			{"db-ok-tag", map[string]any{"image": "harbor.example.com/team/devbox:v1.0"}},
+			{"db-ok-port-tag", map[string]any{"image": "harbor.example.com:5000/team/devbox:v1.0"}},
+			{"db-ok-digest", map[string]any{"image": "nvcr.io/nvidia/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
+			{"db-ok-empty", map[string]any{}},
+		}
+		for _, tc := range okBoxes {
+			box := newDevBox(tc.name, tc.spec)
+			Expect(tenantCli.Create(ctx, box)).To(Succeed(), "expected allow for %s", tc.name)
+		}
+
+		// 2. Untrusted registry, prefix spoof, :latest, untagged, port-untagged, empty tag/digest are denied.
+		for _, tc := range []struct {
+			name  string
+			image string
+		}{
+			{"untrusted", "docker.io/library/ubuntu:24.04"},
+			{"prefix-spoof", "harbor.example.com.evil.io/team/devbox:v1.0"},
+			{"latest", "harbor.example.com/team/devbox:latest"},
+			{"untagged", "harbor.example.com/team/devbox"},
+			{"port-untagged", "harbor.example.com:5000/team/devbox"},
+			{"empty-tag", "harbor.example.com/team/devbox:"},
+			{"empty-digest", "harbor.example.com/team/devbox@sha256:"},
+		} {
+			bad := newDevBox("db-bad-"+tc.name, map[string]any{"image": tc.image})
+			err := tenantCli.Create(ctx, bad)
+			Expect(err).To(Satisfy(apierrors.IsForbidden), "expected deny for %s (%s)", tc.name, tc.image)
+			Expect(err.Error()).To(ContainSubstring("devbox-image-policy"))
+		}
+
+		// 3. Tenant UPDATE changing spec.image to untrusted or :latest is denied; changing to another allowed tag succeeds.
+		cur := &unstructured.Unstructured{}
+		cur.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBox"})
+		Expect(tenantCli.Get(ctx, types.NamespacedName{Namespace: imgNS, Name: "db-ok-tag"}, cur)).To(Succeed())
+
+		badUpd := cur.DeepCopy()
+		Expect(unstructured.SetNestedField(badUpd.Object, "docker.io/library/ubuntu:24.04", "spec", "image")).To(Succeed())
+		Expect(tenantCli.Update(ctx, badUpd)).To(Satisfy(apierrors.IsForbidden))
+
+		latestUpd := cur.DeepCopy()
+		Expect(unstructured.SetNestedField(latestUpd.Object, "harbor.example.com/team/devbox:latest", "spec", "image")).To(Succeed())
+		Expect(tenantCli.Update(ctx, latestUpd)).To(Satisfy(apierrors.IsForbidden))
+
+		okUpd := cur.DeepCopy()
+		Expect(unstructured.SetNestedField(okUpd.Object, "harbor.example.com/team/devbox:v2.0", "spec", "image")).To(Succeed())
+		Expect(tenantCli.Update(ctx, okUpd)).To(Succeed())
+
+		// 4. Trusted controller SA is exempt on CREATE, and subsequent non-image UPDATE preserving spec.image succeeds.
+		trustedBox := newDevBox("db-trusted-legacy", map[string]any{"image": "ubuntu:latest"})
+		Expect(devboxCli.Create(ctx, trustedBox)).To(Succeed())
+
+		keepImg := &unstructured.Unstructured{}
+		keepImg.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBox"})
+		Expect(kueueCli.Get(ctx, types.NamespacedName{Namespace: imgNS, Name: "db-trusted-legacy"}, keepImg)).To(Succeed())
+		keepImg.SetAnnotations(map[string]string{"example.com/note": "unchanged-image"})
+		Expect(tenantCli.Update(ctx, keepImg)).To(Succeed())
+	})
 })
 
 var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", Ordered, func() {
-	const migNS = "vap-mig-ws"
+	const (
+		migNS                = "vap-mig-ws"
+		standaloneNoMutateNS = "vap-mig-nomutate"
+	)
 
 	var (
 		createdObjs []*unstructured.Unstructured
 		tenantCli   client.Client
+		jobCtrlCli  client.Client
 	)
 
 	BeforeAll(func() {
@@ -1218,11 +1415,24 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 				Labels: map[string]string{
 					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
 					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+					naming.LabelWebhookMutate:      valueTrue,
 				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ns)) })
+
+		noMutateNS := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: standaloneNoMutateNS,
+				Labels: map[string]string{
+					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
+					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, noMutateNS)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, noMutateNS)) })
 
 		rc := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "nvidia"}, Handler: "nvidia"}
 		if err := k8sClient.Create(ctx, rc); err == nil {
@@ -1232,6 +1442,7 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 		}
 
 		tenantCli = clientAsUser("system:serviceaccount:workspace-accounts:wsa-mig-alice")
+		jobCtrlCli = clientAsUser("system:serviceaccount:kube-system:job-controller")
 
 		Eventually(func() bool {
 			probe := &corev1.Pod{
@@ -1357,5 +1568,82 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 		amdBadErr := tenantCli.Create(ctx, amdBadRC)
 		Expect(amdBadErr).To(Satisfy(apierrors.IsForbidden))
 		Expect(amdBadErr.Error()).To(ContainSubstring("tenant-policy"))
+	})
+
+	It("denies forged mig-granted and cni-granted annotations on standalone namespaces without webhook-mutate=true", func() {
+		// 1. Forged mig-granted=true on standalone namespace WITHOUT webhook-mutate=true is denied.
+		forgedMIG := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "forged-mig-nomutate",
+				Namespace:   standaloneNoMutateNS,
+				Annotations: map[string]string{naming.AnnotationMIGGranted: valueTrue},
+			},
+			Spec: corev1.PodSpec{
+				RuntimeClassName: new("nvidia"),
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Image: "ubuntu:24.04",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							corev1.ResourceName("nvidia.com/mig-1g.5gb"): resource.MustParse("1"),
+						},
+					},
+				}},
+			},
+		}
+		forgedMIGErr := tenantCli.Create(ctx, forgedMIG)
+		Expect(forgedMIGErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(forgedMIGErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// Even without runtimeClassName: nvidia, forged mig-granted=true with MIG resource is denied.
+		forgedMIGNoRC := forgedMIG.DeepCopy()
+		forgedMIGNoRC.Name = "forged-mig-nomutate-norc"
+		forgedMIGNoRC.Spec.RuntimeClassName = nil
+		forgedMIGNoRCErr := tenantCli.Create(ctx, forgedMIGNoRC)
+		Expect(forgedMIGNoRCErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(forgedMIGNoRCErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// 2. Forged cni-granted=true on standalone namespace WITHOUT webhook-mutate=true is denied
+		// even when submitted by job-controller with a controller Job ownerReference and rdma=true.
+		newRDMAPod := func(name, ns string) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: ns,
+					Labels: map[string]string{
+						naming.LabelNetworkRDMA: valueTrue,
+					},
+					Annotations: map[string]string{
+						"k8s.v1.cni.cncf.io/networks": "spiderpool/hca",
+						naming.AnnotationCNIGranted:   valueTrue,
+					},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "batch/v1",
+						Kind:       "Job",
+						Name:       "rdma-job",
+						UID:        types.UID("11111111-2222-3333-4444-555555555555"),
+						Controller: new(true),
+					}},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "trainer",
+						Image: "ubuntu:24.04",
+						Resources: corev1.ResourceRequirements{
+							Limits: corev1.ResourceList{
+								corev1.ResourceName("rdma/hca"): resource.MustParse("1"),
+							},
+						},
+					}},
+				},
+			}
+		}
+
+		forgedCNIErr := jobCtrlCli.Create(ctx, newRDMAPod("forged-cni-nomutate", standaloneNoMutateNS))
+		Expect(forgedCNIErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(forgedCNIErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// Contrast: the identical Pod in migNS (carrying webhook-mutate=true) is allowed.
+		Expect(jobCtrlCli.Create(ctx, newRDMAPod("granted-cni-ok", migNS))).To(Succeed())
 	})
 })

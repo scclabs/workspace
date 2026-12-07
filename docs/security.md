@@ -4,7 +4,7 @@
 
 在租户 Namespace 内提交 `Pod` / `Job` / `PyTorchJob` / `DevBox`：
 
-1. **队列与最大执行时长**：加标签 `kueue.x-k8s.io/queue-name: ondemand | spot`。启用 Webhook 时，未声明队列的根工作负载（`Job`/`JobSet`/`MPIJob`/`PyTorchJob`/`TrainJob`/`DevBox`）与独立 `Pod` 会自动注入 `Workspace.spec.compute.defaultQueue`（默认 `ondemand`）；若目标 Namespace 带有 `workspace.scclabs.dev/max-exec-time-ondemand` 或 `max-exec-time-spot` 标签且工作负载未显式设置 `kueue.x-k8s.io/max-exec-time-seconds`，Webhook 会自动补齐该最大执行时长标签。`kueue.enabled=true` 时，`workload-queue-policy` 会在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate`）。
+1. **队列与最大执行时长**：加标签 `kueue.x-k8s.io/queue-name: ondemand | spot`。启用 Webhook 时，未声明队列的根工作负载（`Job`/`JobSet`/`MPIJob`/`PyTorchJob`/`TrainJob`/`DevBox`）与独立 `Pod` 会自动注入 `Workspace.spec.compute.defaultQueue`（默认 `ondemand`）；若目标 Namespace 带有 `workspace.scclabs.dev/max-exec-time-ondemand` 或 `max-exec-time-spot` 标签，Webhook 不仅在工作负载省略 `kueue.x-k8s.io/max-exec-time-seconds` 时自动补齐默认值，还强制校验上限——显式填写超出队列上限或非法（非整数 / `<= 0`）的值会在 `CREATE`/`UPDATE` 时被拒绝，切换队列时按目标队列上限重新校验，无法通过切换队列绕过上限；同时 `tenant-policy` 在 Pod `UPDATE` 阶段锁定 `kueue.x-k8s.io/max-exec-time-seconds` 不可变（仅 `kueue-system` 与受信任控制器可修改），防止租户对已排队 Pod 篡改或剥离超时限制。`kueue.enabled=true` 时，`workload-queue-policy` 会在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate`）。
 2. **规格、多厂商 GPU 与受控 MIG**：加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`（标签优先；若 `Workspace` 配置了 `spec.compute.defaultInstanceType` 则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workload` 与 `/mutate--v1-pod`）会自动：
    - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/GPU 扩展资源/`ephemeral-storage`），第三方 CRD 无需手填 `resources`，防止资源碎片；
    - 为未声明资源的非 sidecar InitContainer 补齐 CPU/内存，保持 `Guaranteed` QoS；
@@ -56,8 +56,8 @@ spec:
 | `workspace.scclabs.dev/kueue-managed` | `"true"` | 启用 `workload-queue-policy` VAP | `Workspace` / `NamespaceQueue` 控制器 / 管理员 |
 | `workspace.scclabs.dev/default-queue` | `<queue>` | Webhook 零 CRD 查询读取的默认队列（如 `ondemand` / `spot`） | `Workspace` / `NamespaceQueue` 控制器 |
 | `workspace.scclabs.dev/default-instance-type` | `<it>` | Webhook 零 CRD 查询读取的兜底规格（配置非空时写入） | `Workspace` / `NamespaceQueue` 控制器 |
-| `workspace.scclabs.dev/max-exec-time-ondemand` | `<seconds>` | Webhook 零 CRD 查询读取的 `ondemand` 默认最大执行时长（秒） | `Workspace` / `NamespaceQueue` 控制器 |
-| `workspace.scclabs.dev/max-exec-time-spot` | `<seconds>` | Webhook 零 CRD 查询读取的 `spot` 默认最大执行时长（秒） | `Workspace` / `NamespaceQueue` 控制器 |
+| `workspace.scclabs.dev/max-exec-time-ondemand` | `<seconds>` | Webhook 零 CRD 查询读取的 `ondemand` 默认与上限最大执行时长（秒） | `Workspace` / `NamespaceQueue` 控制器 |
+| `workspace.scclabs.dev/max-exec-time-spot` | `<seconds>` | Webhook 零 CRD 查询读取的 `spot` 默认与上限最大执行时长（秒） | `Workspace` / `NamespaceQueue` 控制器 |
 | `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（独立 `NamespaceQueue` 缺省补 `Optional`） | `Workspace` / `NamespaceQueue` 控制器 / 管理员 |
 | `workspace.scclabs.dev/access-enabled` | `"true"` | 允许 `NamespaceAccess` 对该存量 NS 生效 | 集群管理员 |
 
@@ -71,7 +71,7 @@ kubectl label ns team-alpha \
 
 需要 Webhook 注入或 Kueue 队列校验时，再分别追加 `workspace.scclabs.dev/webhook-mutate=true` 或 `workspace.scclabs.dev/kueue-managed=true`。
 
-`Workspace.spec.namespaceMetadata` 支持向托管 Namespace 合并业务自定义标签/注解（各最多 32 项），CEL 在准入时拒绝任何保留键（`workspace.scclabs.dev/`、`*.workspace.scclabs.dev/`、`kubernetes.io/`、`k8s.io/`），防止绕过安全边界。
+`Workspace.spec.namespaceMetadata` 支持向托管 Namespace 合并业务自定义标签/注解（各最多 32 项），CEL 与控制器在准入及协调时拒绝任何保留键（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 与 `obs.scclabs.dev/*`），防止绕过安全边界。
 
 ---
 
@@ -79,9 +79,9 @@ kubectl label ns team-alpha \
 
 - **PSA 基线（`baseline`）**：租户 Namespace 的 `pod-security.kubernetes.io/{enforce,audit,warn}` 默认均为 `baseline`。DevBox 由宿主机 `overlay-nri` 完成无特权根盘组装，RDMA 节点须在 containerd `base_runtime_spec` 配置 `RLIMIT_MEMLOCK=-1` 取代 `CAP_IPC_LOCK`。
 - **零信任 VAP（`enforceTenantSecurityPolicy`）**：
-  - `tenant-policy` / `pod-hardening-policy` / `workload-hardening-policy` / `job-helper-policy` / `service-policy`：禁止 `hostNetwork`、特权容器、任意 `capabilities.add`（含 `IPC_LOCK`/`NET_ADMIN`）、`hostPath`、`hostPID`、`spec.nodeName`、0 卡或非 NVIDIA GPU 申请 `nvidia` RuntimeClass、未获 `mig-granted` 印章的 `nvidia.com/mig-*` 资源、`NVIDIA_VISIBLE_DEVICES`、`emptyDir: Memory` 无 `sizeLimit`、`workspace.scclabs.dev/*` 污点容忍、Service `externalIPs`；同步保护 `overlay.nri.scclabs.dev/*`（非授信调用者不可创建或篡改），并将 `k8s.v1.cni.cncf.io/network-status` / `networks-status` 的 `UPDATE` 写入严格限定在 `admissionPolicy.cniStatusServiceAccounts` 白名单（禁止 `CREATE` 预填与租户篡改）。
+  - `tenant-policy` / `pod-hardening-policy` / `workload-hardening-policy` / `job-helper-policy` / `service-policy`：禁止 `hostNetwork`、特权容器、任意 `capabilities.add`（含 `IPC_LOCK`/`NET_ADMIN`）、`hostPath`、`hostPID`、`spec.nodeName`、0 卡或非 NVIDIA GPU 申请 `nvidia` RuntimeClass、未获 `mig-granted` 印章的 `nvidia.com/mig-*` 资源、`NVIDIA_VISIBLE_DEVICES`、`emptyDir: Memory` 无 `sizeLimit`、`workspace.scclabs.dev/*` 污点容忍、Service `externalIPs`；`mig-granted` 与 `cni-granted` 印章仅在目标 Namespace 带有 `workspace.scclabs.dev/webhook-mutate=true`（或 `workspace.scclabs.dev/name`）时生效，防止未启用 Webhook 的存量 Namespace 中租户伪造印章绕过 MIG/RDMA 控制；在 `kueue.enabled=true` 时于 Pod `UPDATE` 阶段锁定 `schedulingGates`、`kueue.x-k8s.io/managed` 与 `kueue.x-k8s.io/max-exec-time-seconds` 不可被租户篡改或删除；同步保护 `overlay.nri.scclabs.dev/*`（非授信调用者不可创建或篡改），并将 `k8s.v1.cni.cncf.io/network-status` / `networks-status` 的 `UPDATE` 写入严格限定在 `admissionPolicy.cniStatusServiceAccounts` 白名单（禁止 `CREATE` 预填与租户篡改）。
   - `devbox-policy` / `devbox-hardening-policy`（`ai` 模式）：要求租户 NS 内的 `DevBox` 声明 `instance-type` 与 `queue-name`，`forbidDevBoxExplicitResources=true` 时拒绝手填 `spec.resources`，限制 `kueue.x-k8s.io/*` 仅放行 `queue-name`/`priority-class`/`max-exec-time-seconds`，拦截池/系统污点容忍、MIG/RDMA 扩展资源与 `overlay.nri.scclabs.dev/*`。
-  - `image-policy` / `workload-image-policy`（可选，默认关闭，通过 `admissionPolicy.imagePolicy.enabled=true` 开启）：覆盖 `pods`、`pods/ephemeralcontainers` 以及顶层 `jobs`/`cronjobs`/`deployments`/`replicasets`/`statefulsets`/`daemonsets`（提交时即时反馈）；支持 `allowedRegistries` 前缀白名单（防域名前缀混淆）、`forbidLatestTag`（禁止 `:latest` 及仅带仓库端口无 tag 且无 `@sha256:` 摘要的镜像），以及独立 `actions`（如 `[Warn, Audit]` 灰度发布）；自动豁免删除中对象、`-build` 命名空间、kubelet、受信任控制器 SA 前缀、`helper` Pod 与 `trusted-workload` 平台 Pod。
+  - `image-policy` / `workload-image-policy` / `devbox-image-policy`（可选，默认关闭，通过 `admissionPolicy.imagePolicy.enabled=true` 开启）：覆盖 `pods`、`pods/ephemeralcontainers`、顶层 `jobs`/`cronjobs`/`deployments`/`replicasets`/`statefulsets`/`daemonsets`（提交时即时反馈），以及 `profile=ai` 下的 `devbox.scclabs.dev` `devboxes`（通过 `devbox-image-policy` 校验 `spec.image`，防止租户借受信任的 `devbox-system` 控制器以混淆代理方式绕过镜像限制；`profile=basic` 不渲染 `devbox-image-policy`）；支持 `allowedRegistries` 前缀白名单（防域名前缀混淆，并拒绝单引号、反斜杠与空白字符）、`forbidLatestTag`（禁止 `:latest` 及仅带仓库端口无 tag 且无 `@sha256:` 摘要的镜像），以及独立 `actions`（如 `[Warn, Audit]` 灰度发布）；自动豁免删除中对象、`-build` 命名空间、kubelet、受信任控制器 SA 前缀、`helper` Pod 与 `trusted-workload` 平台 Pod。
   - `secret-policy`：防止非授信主体创建、篡改或删除带 `app.kubernetes.io/managed-by in ['workspace','devbox']` 或 `workspace.scclabs.dev/platform-secret=true` 标签的平台托管 Secret 与 `ConfigMap`（含平台 `sharedResources` 镜像的受管对象）。
   - `namespace-label-guard`：限制仅 Manager SA、`clusterAdminGroups` 与 `clusterAdminUsers` 可变更 Namespace 上的 `workspace.scclabs.dev/*` 标签（信息性标签 `workspace.scclabs.dev/identity` 除外）。
   - `workspace-adopt-scope-policy`：仅集群管理员可设置 `Workspace.spec.adoptExistingNamespace=true`，阻止 Tier 1 平台管理员借此纳管非授权 Namespace。
@@ -144,7 +144,7 @@ subjects: [{kind: ServiceAccount, name: wsm-kubeport, namespace: workspace-manag
 支持两种管理方式（可共存，互不冲突）：
 
 1. **声明式 `NamespaceAccess` / `Workspace.spec.access`（推荐，适用 Workspace NS 与 `access-enabled=true` 存量 NS）**：
-   - 支持 `kind: ServiceAccount`（托管 `workspace-accounts/wsn-<ns>-<subject>`）、OIDC `kind: User` 与 `kind: Group`，并支持 `expiresAt` TTL 到期自动撤销 RoleBinding；
+   - 支持 `kind: ServiceAccount`（托管 `workspace-accounts/wsn-<ns>-<subject>`）、OIDC `kind: User` 与 `kind: Group`（禁止绑定 `system:*` 内置系统主体，如 `system:masters`、`system:authenticated`、`system:serviceaccounts:*`），并支持 `expiresAt` TTL 到期自动撤销 RoleBinding；
    - 可通过 `kubectl ws access ... -n <namespace>` 直接声明式操作 `NamespaceAccess` 并签发短期 kubeconfig：
    ```bash
    kubectl label ns team-alpha workspace.scclabs.dev/access-enabled=true

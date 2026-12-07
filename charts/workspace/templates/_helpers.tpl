@@ -259,8 +259,8 @@ true
 {{- $imgPol := (.Values.admissionPolicy | default dict).imagePolicy | default dict -}}
 {{- $regs := $imgPol.allowedRegistries | default list -}}
 {{- range $i, $r := $regs -}}
-{{-   if or (not (kindIs "string" $r)) (eq $r "") (contains "'" $r) (regexMatch "[[:space:]]" $r) -}}
-{{-     fail (printf "admissionPolicy.imagePolicy.allowedRegistries entry %q must be a non-empty string without single quotes or whitespace" $r) -}}
+{{-   if or (not (kindIs "string" $r)) (eq $r "") (contains "'" $r) (contains "\\" $r) (regexMatch "[[:space:]]" $r) -}}
+{{-     fail (printf "admissionPolicy.imagePolicy.allowedRegistries entry %q must be a non-empty string without single quotes, backslashes, or whitespace" $r) -}}
 {{-   end -}}
 {{-   if $i }}, {{ end }}'{{ $r }}'
 {{- end -}}

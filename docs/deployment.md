@@ -64,7 +64,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `profile` | `ai` | 部署模式：`ai`（全栈自研 AI 平台增强）或 `basic`（通用 K8s + 开源训练/推理：关闭 Kueue 与 ResourcePool 控制器、移除 `DevBox`/`kubeport` 特权耦合、默认 `instanceTypes.defaultPolicy: Optional`） |
-| `controllers.*` | 全 `true`（`resourcePool: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`access`、`registry`、`observability`）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration`；`manager-role` 自动按模块裁剪 `limitranges`、`topologies`、`namespaceaccesses` 等权限（始终保留 `""` 与 `events.k8s.io` `events` 上报权限） |
+| `controllers.*` | 全 `true`（`resourcePool: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`access`、`registry`、`observability`）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration`；`manager-role` 自动按模块裁剪 `limitranges`、`topologies`、`namespaceaccesses` 等权限（始终保留 `""` 与 `events.k8s.io` `events` 上报权限；仅开 `queue` + `webhook.enabled=true` 时自动授予最小只读 `secrets` 与 `resourcequotas` `get` 供准入安全校验） |
 | `kueue.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；同时联动 `tenant-policy` 队列门控、`workload-queue-policy` 与 Kueue RBAC（含 `topologies`） |
 | `resourcePool.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；关闭后不运行节点池/硬件探测/Cohort 控制器 |
 | `manager.enabled` | `true` | 为 `false` 时只装 CRD 与 RBAC |
@@ -98,10 +98,10 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | `admissionPolicy.tenantPolicyActions` | `[Deny]` | 既有租户策略动作（`tenant-policy`、`job-helper-policy`、`workload-queue-policy`、`service-policy`） |
 | `admissionPolicy.devboxHardeningActions` | `[Deny]` | 加固策略动作（`pod-hardening-policy`、`workload-hardening-policy`、`devbox-hardening-policy`、`secret-policy`）；灰度期可设为 `[Warn, Audit]` |
 | `admissionPolicy.failurePolicy` | `Fail` | VAP 失败策略 |
-| `admissionPolicy.imagePolicy.enabled` | `false` | 可选开启租户镜像白名单与标签规范 VAP（`image-policy` + `workload-image-policy`）；启用时要求 `allowedRegistries` 非空或 `forbidLatestTag=true`，否则 `helm template` 快速失败 |
-| `admissionPolicy.imagePolicy.allowedRegistries` | `[]` | 允许的镜像仓库/前缀列表（推荐带尾斜杠，如 `["harbor.example.com/", "nvcr.io/"]`）；非空时所有容器、`initContainers` 与 `ephemeralContainers` 必须命中 |
+| `admissionPolicy.imagePolicy.enabled` | `false` | 可选开启租户镜像白名单与标签规范 VAP（`image-policy` + `workload-image-policy`，`profile=ai` 下同步渲染 `devbox-image-policy`）；启用时要求 `allowedRegistries` 非空或 `forbidLatestTag=true`，否则 `helm template` 快速失败 |
+| `admissionPolicy.imagePolicy.allowedRegistries` | `[]` | 允许的镜像仓库/前缀列表（推荐带尾斜杠，如 `["harbor.example.com/", "nvcr.io/"]`；禁止包含单引号、反斜杠与空白字符）；非空时所有容器、`initContainers`、`ephemeralContainers` 及 `profile=ai` 下的 `DevBox` `spec.image` 必须命中 |
 | `admissionPolicy.imagePolicy.forbidLatestTag` | `false` | 为 `true` 时拒绝 `:latest`、无显式 tag（含仅带仓库端口 `host:5000/repo`）且无 `@sha256:` 摘要的镜像 |
-| `admissionPolicy.imagePolicy.actions` | `[Deny]` | `image-policy` 与 `workload-image-policy` 的校验动作，灰度可设为 `[Warn, Audit]` |
+| `admissionPolicy.imagePolicy.actions` | `[Deny]` | `image-policy`、`workload-image-policy` 与 `devbox-image-policy` 的校验动作，灰度可设为 `[Warn, Audit]` |
 | `prometheus.enabled` | `false` | 渲染 `ServiceMonitor`（需 prometheus-operator） |
 | `prometheus.rules.enabled` | `false` | 渲染 `monitoring.coreos.com/v1` `PrometheusRule` 内置告警规则（共 7 条，独立于 `prometheus.enabled`） |
 | `prometheus.rules.labels` / `annotations` | `{}` / `{}` | 附加到 `PrometheusRule` 的自定义标签与注解（如 `release: kube-prometheus`） |
@@ -134,6 +134,9 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | `--trusted-sa-prefixes` | `""` | 额外豁免租户准入的 SA 前缀（逗号分隔） |
 | `--platform-client-sa` | `""` | 可选内部平台客户端 SA 名 |
 | `--accounts-namespace` / `--managers-namespace` | `workspace-accounts` / `workspace-managers` | 身份命名空间；同时用于准入排除与 Workspace 清理/聚合绑定 |
+| `--kube-api-qps` | `50` | 控制器客户端访问 Kubernetes API Server 的最大 QPS |
+| `--kube-api-burst` | `100` | 控制器客户端访问 Kubernetes API Server 的突发请求上限 |
+| `--max-concurrent-reconciles` | `4` | 按 Namespace 维度控制器的最大并发协调数 |
 
 环境变量 `WORKSPACE_NAMESPACE` 指定平台 ConfigMap 与 Operator 所在命名空间，默认 `workspace-system`；Chart 自动设为 release 命名空间。
 
@@ -219,6 +222,13 @@ observability:
   logsGatewayURL: ""              # 非空时写入 status.observability.logsURL 与 NamespaceObservability.status.logsURL
   grafanaURL: ""
 ```
+
+**平台配置补充说明**：
+
+- **双栈原生 `NetworkPolicy` IPv6 兜底激活**：仅当网络配置中存在任意 IPv6 CIDR 时，原生 `NetworkPolicy` 的 `AllowAll` 出口规则才会额外渲染 `::/0` IPv6 兜底放行（纯 IPv4 集群不会下发 `::/0`）。在双栈集群上，请在 `workspace-platform` 中配置 IPv6 `network.podCIDRs` / `network.serviceCIDRs` 或 IPv6 拒绝 CIDR（如 `defaultEgressDenyCIDRs` / `intranetCIDRs`），以激活 IPv6 `::/0` 兜底规则。
+- **`sharedResources.secrets` 源 Secret 安全校验**：
+  - 敏感类型（`kubernetes.io/service-account-token`、`helm.sh/release.v1`、`bootstrap.kubernetes.io/token`）、带 `workspace.scclabs.dev/platform-secret=true` 标签的平台密钥，以及 Webhook/Metrics 服务端证书 Secret **始终禁止被镜像同步**；
+  - `kubernetes.io/tls` 类型 Secret 与跨命名空间源 Secret（`namespace` 不同于 Operator 所在命名空间）必须显式携带 opt-in 标签 `workspace.scclabs.dev/shareable: "true"` 才允许同步。
 
 ## Harbor 集成
 

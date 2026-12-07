@@ -62,7 +62,7 @@ Workspace (Composite) ──► WorkspaceReconciler
 | `NamespaceAccessReconciler` | 为已开放授权（`access-enabled=true` 或 Workspace 托管）的 Namespace 管理 `wsn-<ns>-<subject>` Tier 2 账号及 OIDC `User`/`Group` `RoleBinding`，支持 `expiresAt` TTL 到期自动撤销与 `revokeNonce` UID 轮换吊销 |
 | `NamespaceRegistryReconciler` | 在租户 Namespace 内以单例 `default` 自助开通同名 Harbor 项目与拉取凭据（仅写本 Namespace），上报 robot 过期与轮换失败指标 |
 | `NamespaceObservabilityReconciler` | 在租户 Namespace 内以单例 `default` 投影可选 `obs.scclabs.dev/v1alpha1` `MetricsTenant`（转发 `grafanaRole`/`rotateID`），并暴露专属 Prometheus / Logs / Grafana URL |
-| `PodMutator` / `WorkloadMutator`（可选） | `--enable-webhook` 且启用 `workspace` 或 `queue` 控制器时注册 `/mutate--v1-pod` 与 `/mutate-workload`：基于目标 Namespace 标签补齐默认队列、规格资源（含多厂商 GPU 与受控 MIG 印章 `security.workspace.scclabs.dev/mig-granted`）、`kueue.x-k8s.io/max-exec-time-seconds`、节点选择器、容忍度、`spot` 低优先级对齐、`Optional` 护栏与 RDMA 设置，并记录 `workspace_webhook_admissions_total` 指标 |
+| `PodMutator` / `WorkloadMutator`（可选） | `--enable-webhook` 且启用 `workspace` 或 `queue` 控制器时注册 `/mutate--v1-pod` 与 `/mutate-workload`：基于目标 Namespace 标签补齐默认队列、规格资源（含多厂商 GPU 与受控 MIG 印章 `security.workspace.scclabs.dev/mig-granted`）、`kueue.x-k8s.io/max-exec-time-seconds` 默认值与上限校验、节点选择器、容忍度、`spot` 低优先级对齐、`Optional` 护栏与 RDMA 设置，并记录 `workspace_webhook_admissions_total` 指标 |
 
 ## 存量 Namespace 模块化与 Composite 协同架构
 
@@ -105,7 +105,7 @@ Flavor 统一按硬件族命名为 `<family>`（`HardwareFamilyKey(gpuModel, rdm
 - **分级部门 Cohort（`cohort`）**：未配置时 `ClusterQueue` 直接挂在根 Cohort `root-gpu-pool` 下；配置 `cohort: <dept>` 时，`CohortProjectionReconciler` 自动创建并维护中间部门 Cohort（`parentName: root-gpu-pool`，标签 `workspace.scclabs.dev/cohort-managed: "true"`），使同部门工作空间优先在部门内互相借用，空闲时再向上跨部门共享。
 - **Fair Sharing（`fairSharingWeight`）**：在 `Workspace.spec.compute.fairSharingWeight` / `NamespaceQueue.spec.fairSharingWeight`（范围 `1..10000`）配置，或通过平台配置 `compute.enableFairSharing: true` 全局启用默认权重。高权重队列在竞争 Cohort 借用额度时按权重比例优先获得配额。
 - **暂停与排空（`suspend` / `suspendPolicy`）**：`suspend: true`（或 `Workspace.spec.expiresAt` 到期触发自动暂停）时，将所有托管 `ClusterQueue` 的 `stopPolicy` 设为 `Hold`（默认，仅拦截新任务入队）或 `HoldAndDrain`（同时驱逐运行中工作负载），`status.queues[].state` 显示 `Suspended`。
-- **默认最大执行时长（`maxExecutionTime`）**：队列级 `maxExecutionTime` / `spot.maxExecutionTime` 投影到目标 Namespace 标签 `workspace.scclabs.dev/max-exec-time-ondemand` 与 `workspace.scclabs.dev/max-exec-time-spot`，由 Webhook 自动注入为工作负载标签 `kueue.x-k8s.io/max-exec-time-seconds`（工作负载显式指定时保持其值）。
+- **最大执行时长默认值与上限（`maxExecutionTime`）**：队列级 `maxExecutionTime` / `spot.maxExecutionTime` 投影到目标 Namespace 标签 `workspace.scclabs.dev/max-exec-time-ondemand` 与 `workspace.scclabs.dev/max-exec-time-spot`。Webhook 在工作负载省略 `kueue.x-k8s.io/max-exec-time-seconds` 时自动注入默认值，同时在 `CREATE`/`UPDATE` 阶段强制执行上限约束——显式值超过目标队列上限（或非法/`<= 0`）将被拒绝，切换队列时按目标队列上限重新校验；配合 `tenant-policy` 在 Pod `UPDATE` 阶段锁定该标签不可变（仅 `kueue-system` 与受信任控制器可修改），防止租户绕过或延长超时限制。
 - **潮汐 GPU 集群（纯 Spot）**：在 `workspace-platform` 设置 `compute.ondemandEnabled: false` 与 `compute.defaultQueue: spot`（或在单租户 CR 设置），即可关闭按需队列、仅开放 `spot` 队列并让缺省提交自动落入 `spot`（对齐 `kp-spot-opportunistic`，准入层禁止高优先级混入）。
 
 ### 拓扑感知调度（Kueue TAS）
