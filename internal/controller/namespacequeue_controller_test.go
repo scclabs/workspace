@@ -258,13 +258,24 @@ var _ = Describe("NamespaceQueue and Composite Workspace v0.22", Ordered, func()
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: naming.ResourceQuotaName}, &corev1.ResourceQuota{}))).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
 
-		// Deleting Workspace cleans up all 3 owned child CRs cleanly.
+		// Deleting a Retain-policy Workspace deletes NamespaceQueue while detaching
+		// NamespaceNetwork and NamespaceQuota so running Pods keep isolation and quotas.
 		Expect(k8sClient.Delete(ctx, ws)).To(Succeed())
+		DeferCleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: nsName}}))
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: nsName}}))
+		})
 		Eventually(func(g Gomega) {
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, &v1.Workspace{}))).To(BeTrue())
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, &v1.NamespaceNetwork{}))).To(BeTrue())
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, &v1.NamespaceQuota{}))).To(BeTrue())
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, &v1.NamespaceQueue{}))).To(BeTrue())
+
+			nn := &v1.NamespaceNetwork{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, nn)).To(Succeed())
+			g.Expect(nn.OwnerReferences).To(BeEmpty())
+
+			nq := &v1.NamespaceQuota{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, nq)).To(Succeed())
+			g.Expect(nq.OwnerReferences).To(BeEmpty())
 		}, timeout, interval).Should(Succeed())
 	})
 })

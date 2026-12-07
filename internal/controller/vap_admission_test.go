@@ -1352,7 +1352,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			}
 		}
 
-		// 1. Whitelisted tagged, port-qualified tagged, immutable digest, and empty spec.image DevBoxes are allowed.
+		// 1. Whitelisted tagged, port-qualified tagged, and immutable digest DevBoxes are allowed.
 		okBoxes := []struct {
 			name string
 			spec map[string]any
@@ -1360,14 +1360,27 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			{"db-ok-tag", map[string]any{"image": "harbor.example.com/team/devbox:v1.0"}},
 			{"db-ok-port-tag", map[string]any{"image": "harbor.example.com:5000/team/devbox:v1.0"}},
 			{"db-ok-digest", map[string]any{"image": "nvcr.io/nvidia/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
-			{"db-ok-empty", map[string]any{}},
 		}
 		for _, tc := range okBoxes {
 			box := newDevBox(tc.name, tc.spec)
 			Expect(tenantCli.Create(ctx, box)).To(Succeed(), "expected allow for %s", tc.name)
 		}
 
-		// 2. Untrusted registry, prefix spoof, :latest, untagged, port-untagged, empty tag/digest are denied.
+		// 1b. Empty/missing spec.image is denied (hardened against image-policy bypass).
+		for _, tc := range []struct {
+			name string
+			spec map[string]any
+		}{
+			{"missing-image", map[string]any{}},
+			{"empty-image", map[string]any{"image": ""}},
+		} {
+			bad := newDevBox("db-bad-"+tc.name, tc.spec)
+			err := tenantCli.Create(ctx, bad)
+			Expect(err).To(Satisfy(apierrors.IsForbidden), "expected deny for %s", tc.name)
+			Expect(err.Error()).To(ContainSubstring("devbox-image-policy"))
+		}
+
+		// 2. Untrusted registry, prefix spoof, :latest, untagged, port-untagged, empty/malformed tag/digest are denied.
 		for _, tc := range []struct {
 			name  string
 			image string
@@ -1379,6 +1392,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			{"port-untagged", "harbor.example.com:5000/team/devbox"},
 			{"empty-tag", "harbor.example.com/team/devbox:"},
 			{"empty-digest", "harbor.example.com/team/devbox@sha256:"},
+			{"malformed-digest", "harbor.example.com/team/devbox@sha256:bad"},
 		} {
 			bad := newDevBox("db-bad-"+tc.name, map[string]any{"image": tc.image})
 			err := tenantCli.Create(ctx, bad)

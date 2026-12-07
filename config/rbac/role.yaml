@@ -12,7 +12,6 @@ rules:
   - namespaces
   - resourcequotas
   - secrets
-  - serviceaccounts
   verbs:
   - create
   - delete
@@ -42,9 +41,14 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - serviceaccounts/token
+  - serviceaccounts
   verbs:
   - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - ""
   - events.k8s.io
@@ -131,7 +135,6 @@ rules:
   - rbac.authorization.k8s.io
   resources:
   - rolebindings
-  - roles
   verbs:
   - create
   - delete
@@ -204,3 +207,34 @@ rules:
   - get
   - patch
   - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manager-role
+  namespace: workspace-accounts
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts/token
+  verbs:
+  - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - roles
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch

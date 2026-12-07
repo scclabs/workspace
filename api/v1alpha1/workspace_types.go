@@ -410,7 +410,7 @@ type NamespaceMetadataSpec struct {
 }
 
 // WorkspaceSpec defines the desired state of Workspace.
-// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.namespace) ? '' : oldSelf.namespace) == (!has(self.namespace) ? '' : self.namespace)",message="spec.namespace is immutable"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__) || oldSelf.__namespace__ == self.__namespace__)",message="spec.namespace is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !has(oldSelf.registry.project)) == (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project)",message="spec.registry.project is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace) == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)",message="spec.adoptExistingNamespace is immutable"
 type WorkspaceSpec struct {
