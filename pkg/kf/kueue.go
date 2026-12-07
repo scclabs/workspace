@@ -2,7 +2,6 @@ package kf
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -101,14 +100,15 @@ type resourceLayout struct {
 
 func resolveResourceLayout(flavors []FlavorQuota, gpuResources, extra []string) resourceLayout {
 	defaultGPU := string(instancetype.ResourceGPU)
-	managedSet := map[string]bool{defaultGPU: true}
+	seen := make(map[string]bool, 1+len(baseUncappedResources)+len(gpuResources)+len(extra))
+	seen[defaultGPU] = true
 	var otherGPUs []string
 	addManagedGPU := func(raw string) {
 		res := strings.TrimSpace(raw)
-		if res == "" || managedSet[res] {
+		if res == "" || seen[res] {
 			return
 		}
-		managedSet[res] = true
+		seen[res] = true
 		otherGPUs = append(otherGPUs, res)
 	}
 	for _, fq := range flavors {
@@ -118,14 +118,14 @@ func resolveResourceLayout(flavors []FlavorQuota, gpuResources, extra []string) 
 	}
 	for _, raw := range gpuResources {
 		res := strings.TrimSpace(raw)
-		if res == "" || managedSet[res] || instancetype.IsMIGResourceName(corev1.ResourceName(res)) {
+		if res == "" || seen[res] || instancetype.IsMIGResourceName(corev1.ResourceName(res)) {
 			continue
 		}
 		addManagedGPU(res)
 	}
 	for _, raw := range extra {
 		res := strings.TrimSpace(raw)
-		if res == "" || managedSet[res] {
+		if res == "" || seen[res] {
 			continue
 		}
 		rn := corev1.ResourceName(res)
@@ -138,7 +138,6 @@ func resolveResourceLayout(flavors []FlavorQuota, gpuResources, extra []string) 
 	managedGPUs = append(managedGPUs, defaultGPU)
 	managedGPUs = append(managedGPUs, otherGPUs...)
 
-	seen := maps.Clone(managedSet)
 	uncapped := make([]uncappedResource, 0, len(baseUncappedResources)+len(gpuResources)+len(extra))
 	for _, u := range baseUncappedResources {
 		if seen[u.name] {
@@ -507,6 +506,16 @@ func QueueState(stopPolicy string) string {
 	return queueStateOpen
 }
 
+func asTrimmedString(raw any) string {
+	if raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(fmt.Sprint(raw))
+}
+
 func parseUnstructuredGPUQty(raw any) int32 {
 	switch v := raw.(type) {
 	case int64:
@@ -514,6 +523,9 @@ func parseUnstructuredGPUQty(raw any) int32 {
 	case float64:
 		return int32(v)
 	case string:
+		if n, err := strconv.ParseInt(v, 10, 32); err == nil {
+			return int32(n)
+		}
 		if q, err := resource.ParseQuantity(v); err == nil {
 			return int32(q.Value())
 		}
@@ -531,36 +543,39 @@ func ExtractClusterQueueFlavorUsage(cq *unstructured.Unstructured) map[string]in
 	return ExtractClusterQueueFlavorUsageWithGPU(cq)
 }
 
+var usageStatusFields = [2]string{"flavorsUsage", "flavorsReservation"}
+
 // ExtractClusterQueueFlavorUsageWithGPU returns active GPU allocations or reservations keyed
 // by Kueue ResourceFlavor name, recognizing NVIDIA, generic multi-vendor, MIG, and extra GPU resources.
 func ExtractClusterQueueFlavorUsageWithGPU(cq *unstructured.Unstructured, extraGPUs ...string) map[string]int32 {
 	if cq == nil {
 		return nil
 	}
-	for _, field := range []string{"flavorsUsage", "flavorsReservation"} {
-		flavors, found, _ := unstructured.NestedSlice(cq.Object, naming.KeyStatus, field)
-		if !found || len(flavors) == 0 {
+	statusObj, _ := cq.Object[naming.KeyStatus].(map[string]any)
+	if len(statusObj) == 0 {
+		return nil
+	}
+	for _, field := range usageStatusFields {
+		flavors, _ := statusObj[field].([]any)
+		if len(flavors) == 0 {
 			continue
 		}
-		byFlavor := map[string]int32{}
+		var byFlavor map[string]int32
 		var total int32
 		for _, f := range flavors {
 			fm, ok := f.(map[string]any)
 			if !ok {
 				continue
 			}
-			flavorName := strings.TrimSpace(fmt.Sprint(fm[naming.KeyName]))
-			if fm[naming.KeyName] == nil {
-				flavorName = ""
-			}
-			resList, _, _ := unstructured.NestedSlice(fm, keyResources)
+			flavorName := asTrimmedString(fm[naming.KeyName])
+			resList, _ := fm[keyResources].([]any)
 			var fSum int32
 			for _, r := range resList {
 				rm, ok := r.(map[string]any)
 				if !ok || rm[naming.KeyName] == nil {
 					continue
 				}
-				resName := corev1.ResourceName(strings.TrimSpace(fmt.Sprint(rm[naming.KeyName])))
+				resName := corev1.ResourceName(asTrimmedString(rm[naming.KeyName]))
 				if !instancetype.IsGPUResourceNameWithExtra(resName, extraGPUs) &&
 					!instancetype.IsMIGResourceName(resName) {
 					continue
@@ -570,6 +585,9 @@ func ExtractClusterQueueFlavorUsageWithGPU(cq *unstructured.Unstructured, extraG
 			if fSum > 0 {
 				total += fSum
 				if flavorName != "" {
+					if byFlavor == nil {
+						byFlavor = make(map[string]int32, len(flavors))
+					}
 					byFlavor[flavorName] += fSum
 				}
 			}

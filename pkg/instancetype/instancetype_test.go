@@ -1,6 +1,7 @@
 package instancetype
 
 import (
+	"fmt"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -530,5 +531,296 @@ func TestMultiVendorGPUAndMIGHelpers(t *testing.T) {
 	gCnt, milli, _ := PodEffectiveRequestsWithExtra(pod, "cambricon.com/mlu")
 	if gCnt != 2 || milli != 4000 {
 		t.Fatalf("PodEffectiveRequestsWithExtra = (%d, %d), want (2, 4000)", gCnt, milli)
+	}
+}
+
+func TestPodEffectiveRequestsScalarParity(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	cases := []struct {
+		name    string
+		pod     *corev1.Pod
+		extra   []string
+		wantRes string
+	}{
+		{name: "nil-pod", pod: nil},
+		{name: "empty-pod", pod: &corev1.Pod{}},
+		{
+			name: "multi-container-gpu-overhead",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "c1",
+							Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1500m"),
+								corev1.ResourceMemory: resource.MustParse("4Gi"),
+								ResourceGPU:           resource.MustParse("2"),
+							}},
+						},
+						{
+							Name: "c2",
+							Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("500m"),
+								corev1.ResourceMemory: resource.MustParse("2Gi"),
+								ResourceGPU:           resource.MustParse("2"),
+							}},
+						},
+					},
+					Overhead: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("250m"),
+						corev1.ResourceMemory: resource.MustParse("512Mi"),
+					},
+				},
+			},
+			wantRes: string(ResourceGPU),
+		},
+		{
+			name: "init-exceeds-containers-with-sidecar-and-overhead",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					InitContainers: []corev1.Container{
+						{
+							Name:          "sidecar-1",
+							RestartPolicy: &always,
+							Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("500m"),
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							}},
+						},
+						{
+							Name: "heavy-init",
+							Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("6"),
+								corev1.ResourceMemory: resource.MustParse("16Gi"),
+								ResourceGPU:           resource.MustParse("4"),
+							}},
+						},
+						{
+							Name:          "sidecar-2",
+							RestartPolicy: &always,
+							Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1"),
+								corev1.ResourceMemory: resource.MustParse("2Gi"),
+							}},
+						},
+					},
+					Containers: []corev1.Container{{
+						Name: "app",
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("2"),
+							corev1.ResourceMemory: resource.MustParse("8Gi"),
+							ResourceGPU:           resource.MustParse("1"),
+						}},
+					}},
+					Overhead: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("100m"),
+						corev1.ResourceMemory: resource.MustParse("256Mi"),
+					},
+				},
+			},
+			wantRes: string(ResourceGPU),
+		},
+		{
+			name: "pod-level-resources-and-amd-gpu",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Resources: &corev1.ResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("16"),
+						corev1.ResourceMemory: resource.MustParse("64Gi"),
+						"amd.com/gpu":         resource.MustParse("4"),
+					}},
+					Containers: []corev1.Container{{
+						Name: "app",
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("4"),
+							corev1.ResourceMemory: resource.MustParse("16Gi"),
+							"amd.com/gpu":         resource.MustParse("2"),
+						}},
+					}},
+				},
+			},
+			wantRes: "amd.com/gpu",
+		},
+		{
+			name: "extra-custom-gpu-resource",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name: "train",
+						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+							corev1.ResourceCPU:    resource.MustParse("8"),
+							corev1.ResourceMemory: resource.MustParse("32Gi"),
+							"cambricon.com/mlu":   resource.MustParse("2"),
+						}},
+					}},
+				},
+			},
+			extra:   []string{"cambricon.com/mlu"},
+			wantRes: "cambricon.com/mlu",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := PodRequests(tc.pod)
+			wantCPU := int64(0)
+			if q, ok := reqs[corev1.ResourceCPU]; ok {
+				wantCPU = q.MilliValue()
+			}
+			wantMem := int64(0)
+			if q, ok := reqs[corev1.ResourceMemory]; ok {
+				wantMem = q.Value()
+			}
+			var wantGPU int64
+			for k, q := range reqs {
+				if IsGPUResourceNameWithExtra(k, tc.extra) && q.Sign() > 0 {
+					wantGPU += q.Value()
+				}
+			}
+
+			gotCPU, gotMem, gotGPU, gotRes := PodEffectiveRequestsScalar(tc.pod, tc.extra...)
+			if gotCPU != wantCPU || gotMem != wantMem || gotGPU != wantGPU || gotRes != tc.wantRes {
+				t.Fatalf("PodEffectiveRequestsScalar = (%d, %d, %d, %q), want (%d, %d, %d, %q)",
+					gotCPU, gotMem, gotGPU, gotRes, wantCPU, wantMem, wantGPU, tc.wantRes)
+			}
+		})
+	}
+}
+
+func TestNodeGPUInfoCPUShortCircuit(t *testing.T) {
+	cpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cpu-labeled",
+			Labels: map[string]string{naming.LabelGPUModel: naming.GPUModelCPU},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				corev1.ResourcePods:   resource.MustParse("110"),
+			},
+			Capacity: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				corev1.ResourcePods:   resource.MustParse("110"),
+			},
+		},
+	}
+	if res, cnt := NodeGPUInfo(cpuNode); res != "" || cnt != 0 {
+		t.Fatalf("NodeGPUInfo(cpuNode) = (%q, %d), want ('', 0)", res, cnt)
+	}
+
+	// If an extended GPU resource appears on Allocatable, it is still detected.
+	cpuNode.Status.Allocatable["amd.com/gpu"] = resource.MustParse("4")
+	if res, cnt := NodeGPUInfo(cpuNode); res != "amd.com/gpu" || cnt != 4 {
+		t.Fatalf("NodeGPUInfo(cpuNode+amd) = (%q, %d), want (amd.com/gpu, 4)", res, cnt)
+	}
+}
+
+func BenchmarkPodEffectiveRequestsScalar(b *testing.B) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{
+					Name:          "sidecar",
+					RestartPolicy: &always,
+					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("500m"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					}},
+				},
+				{
+					Name: "init",
+					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("4"),
+						corev1.ResourceMemory: resource.MustParse("8Gi"),
+					}},
+				},
+			},
+			Containers: []corev1.Container{{
+				Name: "train",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("16"),
+					corev1.ResourceMemory: resource.MustParse("128Gi"),
+					ResourceGPU:           resource.MustParse("8"),
+				}},
+			}},
+			Overhead: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("250m"),
+				corev1.ResourceMemory: resource.MustParse("512Mi"),
+			},
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		cpu, mem, gpu, res := PodEffectiveRequestsScalar(pod)
+		if cpu == 0 || mem == 0 || gpu != 8 || res != string(ResourceGPU) {
+			b.Fatalf("unexpected result: %d %d %d %q", cpu, mem, gpu, res)
+		}
+	}
+}
+
+func BenchmarkSynthesizeInstanceTypes_5000Nodes(b *testing.B) {
+	var cfg platform.InstanceTypes
+	cfg.Reserved.CPU = resource.MustParse("8")
+	cfg.Reserved.Memory = resource.MustParse("64Gi")
+	cfg.RDMA = platform.InstanceTypeRDMA{
+		Mode:        string(v1.RDMAModeMultus),
+		Resources:   corev1.ResourceList{"rdma/hca": resource.MustParse("1")},
+		Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": "kube-system/roce-net"},
+	}
+
+	const totalNodes = 5000
+	gpuModels := []string{"NVIDIA-H800-80GB", "NVIDIA-H100-80GB", "NVIDIA-A100-80GB", "NVIDIA-GeForce-RTX-5090"}
+	nodes := make([]*corev1.Node, 0, totalNodes)
+	for i := range totalNodes {
+		if i%2 == 0 {
+			model := gpuModels[(i/2)%len(gpuModels)]
+			rdma := "false"
+			if i%4 == 0 {
+				rdma = "true"
+			}
+			nodes = append(nodes, &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: fmt.Sprintf("gpu-%05d", i),
+					Labels: map[string]string{
+						naming.LabelGPUProduct:  model,
+						naming.LabelNetworkRDMA: rdma,
+					},
+				},
+				Status: corev1.NodeStatus{
+					Allocatable: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("120"),
+						corev1.ResourceMemory: resource.MustParse("1088Gi"),
+						ResourceGPU:           resource.MustParse("8"),
+					},
+				},
+			})
+			continue
+		}
+		nodes = append(nodes, &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   fmt.Sprintf("cpu-%05d", i),
+				Labels: map[string]string{naming.LabelGPUModel: naming.GPUModelCPU},
+			},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("72"),
+					corev1.ResourceMemory: resource.MustParse("320Gi"),
+					corev1.ResourcePods:   resource.MustParse("110"),
+				},
+			},
+		})
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		got := SynthesizeInstanceTypesFromNodesWithGPU(nodes, cfg, platform.GPUConfig{})
+		if len(got) == 0 {
+			b.Fatal("expected synthesized InstanceTypes")
+		}
 	}
 }

@@ -216,6 +216,14 @@ spec:
                 description: freeGPU is the unrequested GPUs on schedulable nodes.
                 format: int32
                 type: integer
+              freeGPUBuckets:
+                additionalProperties:
+                  format: int32
+                  type: integer
+                description: |-
+                  freeGPUBuckets aggregates the number of schedulable nodes by discrete free GPU
+                  count bucket (e.g. "0", "1", "2", "4", "8") so large pools remain compact under etcd limits.
+                type: object
               healthyNodes:
                 description: healthyNodes counts Ready matched nodes.
                 format: int32
@@ -283,6 +291,11 @@ spec:
                 x-kubernetes-list-map-keys:
                 - node
                 x-kubernetes-list-type: map
+              nodeSlotsTruncated:
+                description: |-
+                  nodeSlotsTruncated reports that nodeSlots was capped to keep the ResourcePool status
+                  safely below etcd's object size limit; consult freeGPUBuckets for cluster-wide counts.
+                type: boolean
               observedGeneration:
                 description: observedGeneration is the last reconciled generation.
                 format: int64

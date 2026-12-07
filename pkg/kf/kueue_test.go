@@ -287,3 +287,34 @@ func TestMultiVendorGPUResourcesAndUsageExtraction(t *testing.T) {
 		t.Fatalf("ExtractClusterQueueFlavorUsageWithGPU = %v, want h800-rdma=4 mi300x=2 910b=8 gcu=3 h100=2", got)
 	}
 }
+
+func BenchmarkExtractClusterQueueFlavorUsage(b *testing.B) {
+	liveCQ := &unstructured.Unstructured{Object: map[string]any{
+		"status": map[string]any{
+			"flavorsUsage": []any{
+				map[string]any{
+					"name": "h800-rdma",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "total": "8"},
+						map[string]any{"name": "cpu", "total": "64"},
+						map[string]any{"name": "memory", "total": "512Gi"},
+					},
+				},
+				map[string]any{
+					"name": "5090",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "total": "0"},
+					},
+				},
+			},
+		},
+	}}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		got := ExtractClusterQueueFlavorUsage(liveCQ)
+		if got["h800-rdma"] != 8 {
+			b.Fatalf("unexpected usage: %v", got)
+		}
+	}
+}

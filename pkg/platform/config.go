@@ -1,6 +1,6 @@
 // Package platform loads the platform config the operator reads: namespace
 // prefix, ingress/gateway settings, instance type reservation, N+1 hot spares,
-// network settings, shared storage defaults, and pod security labels.
+// network settings, shared storage defaults, security settings, and pod security labels.
 // The config is an optional ConfigMap written by the platform; missing ConfigMap
 // falls back to Parse(nil) defaults.
 package platform
@@ -8,6 +8,7 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,20 +39,35 @@ const (
 	DefaultNamespace = "workspace-system"
 	// PodSecurityBaseline is the default Pod Security Admission level enforced on workspace namespaces.
 	PodSecurityBaseline = "baseline"
-	queueNameOnDemand   = "ondemand"
-	queueNameSpot       = "spot"
+	// DefaultDedicatedWorkspaceLabel is the default Pod label key identifying dedicated gateway Pods for a Workspace.
+	DefaultDedicatedWorkspaceLabel = naming.PrefixGateway + "workspace"
+	// DefaultDedicatedNamespaceLabel is the default Pod label key identifying dedicated gateway Pods for a Namespace.
+	DefaultDedicatedNamespaceLabel = naming.PrefixGateway + "namespace"
+	// DefaultHotSpareNodesCount is the default N+1 hot-spare node reserve when omitted in platform config.
+	DefaultHotSpareNodesCount int32 = 1
+
+	queueNameOnDemand        = "ondemand"
+	queueNameSpot            = "spot"
+	defaultCacheTTL          = 15 * time.Second
+	maxTopologyLevels        = 8
+	multusNetworksAnnotation = "k8s.v1.cni.cncf.io/networks"
+	spiderpoolIPAMPrefix     = "ipam.spidernet.io/"
+	spiderpoolStaticIP       = "ipam.spidernet.io/ip"
+	spiderpoolStaticIPs      = "ipam.spidernet.io/ips"
+	ascendResourcePrefix     = "huawei.com/Ascend"
+	migResourcePrefix        = "nvidia.com/mig-"
 )
 
 // Ingress is how user-facing services are exposed.
 type Ingress struct {
-	ClassName string `json:"className,omitempty"`
 	// Domain is the wildcard DNS suffix, e.g. dev1.example.com.
 	Domain string `json:"domain,omitempty"`
 	// Port is the external HTTPS port (443 is omitted from URLs).
 	Port int `json:"port,omitempty"`
-	// TLSSecret is an optional certificate Secret in each project namespace;
-	// empty uses the ingress controller default certificate.
-	TLSSecret string `json:"tlsSecret,omitempty"`
+	// Namespace optionally names the ingress controller namespace for NetworkPolicy rules.
+	Namespace string `json:"namespace,omitempty"`
+	// CIDRs optionally lists ingress VIP/load-balancer CIDRs allowed on the ingress port.
+	CIDRs []string `json:"cidrs,omitempty"`
 }
 
 // Gateway publishes services through a Gateway API Gateway.
@@ -59,10 +76,32 @@ type Gateway struct {
 	// must admit routes from the workspace namespaces.
 	Name      string `json:"name,omitempty"`
 	Namespace string `json:"namespace,omitempty"`
+	// DedicatedWorkspaceLabel is the Pod label key matching dedicated gateway Pods
+	// for a Workspace (defaults to "gateway.scclabs.dev/workspace").
+	DedicatedWorkspaceLabel string `json:"dedicatedWorkspaceLabel,omitempty"`
+	// DedicatedNamespaceLabel is the Pod label key matching dedicated gateway Pods
+	// for a standalone NamespaceNetwork (defaults to "gateway.scclabs.dev/namespace").
+	DedicatedNamespaceLabel string `json:"dedicatedNamespaceLabel,omitempty"`
 }
 
 // Enabled reports whether a gateway is configured.
 func (g Gateway) Enabled() bool { return g.Name != "" }
+
+// EffectiveDedicatedWorkspaceLabel returns the configured dedicated workspace label or its default.
+func (g Gateway) EffectiveDedicatedWorkspaceLabel() string {
+	if s := strings.TrimSpace(g.DedicatedWorkspaceLabel); s != "" {
+		return s
+	}
+	return DefaultDedicatedWorkspaceLabel
+}
+
+// EffectiveDedicatedNamespaceLabel returns the configured dedicated namespace label or its default.
+func (g Gateway) EffectiveDedicatedNamespaceLabel() string {
+	if s := strings.TrimSpace(g.DedicatedNamespaceLabel); s != "" {
+		return s
+	}
+	return DefaultDedicatedNamespaceLabel
+}
 
 // InstanceTypeRDMA configures default RDMA injection settings for synthesized
 // full-node GPU InstanceTypes on RDMA-capable nodes.
@@ -124,6 +163,33 @@ type CIDRRange struct {
 	Except []string `json:"except,omitempty"`
 }
 
+// PortRange represents a validated inclusive TCP port range [Start, End].
+type PortRange struct {
+	Start int
+	End   int
+}
+
+// DefaultEgressDenyCIDRs returns the default cloud metadata and link-local CIDRs
+// denied on outbound workspace traffic when network.defaultEgressDenyCIDRs is omitted.
+func DefaultEgressDenyCIDRs() []string {
+	return []string{
+		"169.254.169.254/32",
+		"169.254.170.2/32",
+		"100.100.100.200/32",
+		"fd00:ec2::254/128",
+		"fe80::/10",
+	}
+}
+
+// DefaultTrustedControllerNamespaces returns the default controller namespaces trusted
+// by admission webhooks when security.trustedControllerNamespaces is omitted.
+func DefaultTrustedControllerNamespaces() []string {
+	return []string{
+		"kube-system",
+		"kueue-system",
+	}
+}
+
 // DefaultDeniedNodePorts returns the default TCP management ports blocked toward
 // cluster nodes when network.nodeCIDRs is configured without explicit deniedNodePorts.
 func DefaultDeniedNodePorts() []string {
@@ -167,13 +233,15 @@ func ParsePortRange(raw string) (start, end int, err error) {
 
 // Network configures workspace isolation.
 type Network struct {
-	// SystemNamespaces may always reach workspace pods (ingress controller,
-	// monitoring).
+	// SystemNamespaces may always reach workspace pods (ingress controller, monitoring).
 	SystemNamespaces []string `json:"systemNamespaces,omitempty"`
 	// DNSNamespace runs the cluster DNS, allowed when egress is restricted.
 	DNSNamespace string `json:"dnsNamespace,omitempty"`
-	// SandboxNamespace runs the sandbox controller, which reaches workspace pods.
+	// SandboxNamespace optionally names a sandbox controller namespace permitted to reach workspace pods.
 	SandboxNamespace string `json:"sandboxNamespace,omitempty"`
+	// ReservedNamespaces lists extra platform or sibling-project namespaces that Workspaces
+	// and modular Namespace* CRs must never claim or label.
+	ReservedNamespaces []string `json:"reservedNamespaces,omitempty"`
 	// AllowedEgressNamespaces lists internal platform namespaces (e.g. Harbor,
 	// MinIO/S3, internal PyPI/HF mirrors) that remain reachable even when
 	// egress is restricted.
@@ -181,13 +249,15 @@ type Network struct {
 	// AllowedEgressCIDRs lists internal IP CIDR blocks (e.g. private registry,
 	// object storage, K8s API endpoints) allowed when egress is restricted.
 	AllowedEgressCIDRs []string `json:"allowedEgressCIDRs,omitempty"`
-	// DefaultEgressDenyCIDRs lists IPv4 CIDRs denied by default on every workspace's
-	// outbound traffic when omitted in config (defaults to ["169.254.169.254/32"] to
-	// block cloud instance metadata services). Set to [] explicitly to disable defaults.
+	// DefaultEgressDenyCIDRs lists IPv4/IPv6 CIDRs denied by default on every workspace's
+	// outbound traffic when omitted in config (defaults to DefaultEgressDenyCIDRs() to block
+	// cloud metadata services and IPv6 link-local). Set to [] explicitly to disable defaults.
 	DefaultEgressDenyCIDRs []string `json:"defaultEgressDenyCIDRs,omitempty"`
 	// IntranetCIDRs lists internal/private CIDR ranges denied on outbound workspace
 	// traffic (via Cilium toCIDRSet with optional except, and native NetworkPolicy IPBlock.Except).
 	IntranetCIDRs []CIDRRange `json:"intranetCIDRs,omitempty"`
+	// ClusterCIDRs lists cluster Pod/cluster CIDRs excluded from native NetworkPolicy allow-all.
+	ClusterCIDRs []string `json:"clusterCIDRs,omitempty"`
 	// NodeCIDRs lists cluster node network CIDRs whose management ports
 	// (DeniedNodePorts) are blocked on outbound workspace traffic.
 	NodeCIDRs []string `json:"nodeCIDRs,omitempty"`
@@ -220,9 +290,56 @@ type DefaultQuota struct {
 	LoadBalancers          *int32 `json:"loadBalancers,omitempty"`
 }
 
-// Storage configures project trash retention defaults.
-type Storage struct {
-	DefaultTrashRetention string `json:"defaultTrashRetention,omitempty"`
+// CSIConfigMaskRule declares one CSI driver credential-masking projection rule
+// mounted over sensitive driver config paths inside tenant Pods.
+type CSIConfigMaskRule struct {
+	// Provisioner matches a StorageClass provisioner (e.g. "csi.juicefs.com").
+	Provisioner string `json:"provisioner,omitempty"`
+	// StorageClassPrefix optionally matches StorageClass names by prefix.
+	StorageClassPrefix string `json:"storageClassPrefix,omitempty"`
+	// ConfigMapName is the namespace-local mask ConfigMap projected into tenant Pods.
+	ConfigMapName string `json:"configMapName,omitempty"`
+	// MountSubPath is the container mount path or sub-path to mask (e.g. ".config").
+	MountSubPath string `json:"mountSubPath,omitempty"`
+	// MaskFileName is the ConfigMap data key mounted at MountSubPath (e.g. "empty").
+	MaskFileName string `json:"maskFileName,omitempty"`
+}
+
+// StorageConfig configures project trash retention defaults and CSI credential-masking rules.
+type StorageConfig struct {
+	DefaultTrashRetention string              `json:"defaultTrashRetention,omitempty"`
+	CSIConfigMasks        []CSIConfigMaskRule `json:"csiConfigMasks,omitempty"`
+}
+
+// Storage is an alias for StorageConfig preserved for caller compatibility.
+type Storage = StorageConfig
+
+// RegistryConfig configures container registry policy defaults.
+type RegistryConfig struct {
+	// ReservedProjects lists extra registry project names that Workspaces
+	// and NamespaceRegistries must never claim or create.
+	ReservedProjects []string `json:"reservedProjects,omitempty"`
+}
+
+// IntegrationsConfig toggles optional ecosystem integrations managed by the operator.
+type IntegrationsConfig struct {
+	// DevBox enables DevBox workload integration.
+	DevBox bool `json:"devBox,omitempty"`
+	// OverlayNRI enables overlay-NRI runtime integration.
+	OverlayNRI bool `json:"overlayNRI,omitempty"`
+	// MetricsTenant enables scclabs/observability MetricsTenant CR projection.
+	MetricsTenant bool `json:"metricsTenant,omitempty"`
+}
+
+// SecurityConfig configures admission trust boundaries and shared-resource protections.
+type SecurityConfig struct {
+	// TrustedControllerNamespaces lists Kubernetes namespaces whose controller
+	// ServiceAccounts are trusted by admission webhooks (defaults to ["kube-system", "kueue-system"]).
+	// Set to [] explicitly to disable defaults.
+	TrustedControllerNamespaces []string `json:"trustedControllerNamespaces,omitempty"`
+	// BlockedSharedSecretNames lists additional Secret names forbidden from being mirrored
+	// via sharedResources.secrets.
+	BlockedSharedSecretNames []string `json:"blockedSharedSecretNames,omitempty"`
 }
 
 // PodSecurityConfig controls Pod Security Admission labels applied to workspace namespaces.
@@ -251,8 +368,12 @@ type Observability struct {
 	GrafanaURL string `json:"grafanaURL,omitempty"`
 }
 
-// ComputeConfig configures cluster-wide Kueue queue defaults (e.g. spot-only tidal clusters).
+// ComputeConfig configures cluster-wide Kueue queue defaults (e.g. spot-only tidal clusters)
+// and N+1 hot-spare node reserve defaults.
 type ComputeConfig struct {
+	// DefaultHotSpareNodes configures the cluster default N+1 hot-spare reserve for pools
+	// in hardware families with guaranteed tenant quotas (defaults to 1 when omitted; set 0 to disable).
+	DefaultHotSpareNodes int32 `json:"defaultHotSpareNodes,omitempty"`
 	// OnDemandEnabled controls whether namespaces get an "ondemand" queue by default.
 	// Nil defaults to true; set false on pure tidal/spot-only clusters.
 	OnDemandEnabled *bool `json:"ondemandEnabled,omitempty"`
@@ -288,10 +409,10 @@ func (c ComputeConfig) EffectiveDefaultQueue() string {
 }
 
 // SharedObjectRef identifies a platform ConfigMap or Secret mirrored into Workspace namespaces.
-// Source Secrets from outside the operator platform namespace or of type kubernetes.io/tls
-// must explicitly carry label workspace.scclabs.dev/shareable="true". Sensitive system Secrets
-// (ServiceAccount tokens, bootstrap tokens, Helm releases, platform-managed Secrets, and webhook/metrics
-// certificates) are always refused.
+// Every mirrored Secret — including Secrets inside the platform namespace — must explicitly
+// carry label workspace.scclabs.dev/shareable="true". Sensitive system Secrets (ServiceAccount
+// tokens, bootstrap tokens, Helm releases, platform-managed Secrets, webhook/metrics
+// certificates, and security.blockedSharedSecretNames) are always refused.
 type SharedObjectRef struct {
 	// Name is the source object name (required, DNS-1123 subdomain).
 	Name string `json:"name"`
@@ -336,12 +457,37 @@ type GPUConfig struct {
 	AllowMIGInstanceTypes bool `json:"allowMIGInstanceTypes,omitempty"`
 }
 
+// parsedNetworkCache holds immutable pre-parsed IPv4/IPv6 CIDR slices, netip prefixes,
+// and TCP port ranges built once during Parse() so network controllers do zero repeated
+// string/CIDR/port parsing per reconcile.
+type parsedNetworkCache struct {
+	defaultEgressDenyV4     []string
+	defaultEgressDenyV6     []string
+	defaultEgressDenyPrefix []netip.Prefix
+
+	allowedEgressV4     []string
+	allowedEgressV6     []string
+	allowedEgressPrefix []netip.Prefix
+
+	allowAllExceptV4 []string
+	allowAllExceptV6 []string
+
+	nodeCIDRsV4 []string
+	nodeCIDRsV6 []string
+	nodeIPCIDRs []string
+
+	ingressCIDRsV4 []string
+	ingressCIDRsV6 []string
+
+	deniedNodePorts []PortRange
+	hasIPv6         bool
+}
+
 // Config is the platform config the operator reads.
 type Config struct {
 	// NamespacePrefix is optionally prepended to workspace names (empty for 1:1 naming).
 	NamespacePrefix string `json:"namespacePrefix,omitempty"`
-	// DefaultHotSpareNodes configures the cluster default N+1 hot-spare reserve for pools
-	// in hardware families with guaranteed tenant quotas.
+	// DefaultHotSpareNodes mirrors Compute.DefaultHotSpareNodes for legacy top-level callers.
 	DefaultHotSpareNodes int32 `json:"defaultHotSpareNodes,omitempty"`
 
 	Ingress Ingress `json:"ingress"`
@@ -350,12 +496,166 @@ type Config struct {
 	Compute         ComputeConfig         `json:"compute,omitzero"`
 	InstanceTypes   InstanceTypes         `json:"instanceTypes"`
 	Network         Network               `json:"network"`
-	Storage         Storage               `json:"storage"`
+	Storage         StorageConfig         `json:"storage"`
+	Registry        RegistryConfig        `json:"registry,omitzero"`
+	Integrations    IntegrationsConfig    `json:"integrations,omitzero"`
+	Security        SecurityConfig        `json:"security,omitzero"`
 	DefaultQuota    DefaultQuota          `json:"defaultQuota,omitzero"`
 	PodSecurity     PodSecurityConfig     `json:"podSecurity"`
 	Observability   Observability         `json:"observability,omitzero"`
 	SharedResources SharedResourcesConfig `json:"sharedResources,omitzero"`
 	GPU             GPUConfig             `json:"gpu,omitzero"`
+
+	netCache *parsedNetworkCache
+}
+
+// networkCache returns the pre-parsed immutable network cache built during Parse,
+// or computes one on the fly for manually constructed test Config literals.
+func (c *Config) networkCache() *parsedNetworkCache {
+	if c == nil {
+		return nil
+	}
+	if c.netCache != nil {
+		return c.netCache
+	}
+	return buildParsedNetworkCache(&c.Network, &c.Ingress)
+}
+
+// DefaultEgressDenyCIDRsV4 returns pre-parsed IPv4 CIDRs from Network.DefaultEgressDenyCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) DefaultEgressDenyCIDRsV4() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.defaultEgressDenyV4
+	}
+	return nil
+}
+
+// DefaultEgressDenyCIDRsV6 returns pre-parsed IPv6 CIDRs from Network.DefaultEgressDenyCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) DefaultEgressDenyCIDRsV6() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.defaultEgressDenyV6
+	}
+	return nil
+}
+
+// DefaultEgressDenyPrefixes returns pre-parsed netip.Prefix entries for Network.DefaultEgressDenyCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) DefaultEgressDenyPrefixes() []netip.Prefix {
+	if nc := c.networkCache(); nc != nil {
+		return nc.defaultEgressDenyPrefix
+	}
+	return nil
+}
+
+// AllowedEgressCIDRsV4 returns pre-parsed IPv4 CIDRs from Network.AllowedEgressCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) AllowedEgressCIDRsV4() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.allowedEgressV4
+	}
+	return nil
+}
+
+// AllowedEgressCIDRsV6 returns pre-parsed IPv6 CIDRs from Network.AllowedEgressCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) AllowedEgressCIDRsV6() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.allowedEgressV6
+	}
+	return nil
+}
+
+// AllowedEgressPrefixes returns pre-parsed netip.Prefix entries for Network.AllowedEgressCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) AllowedEgressPrefixes() []netip.Prefix {
+	if nc := c.networkCache(); nc != nil {
+		return nc.allowedEgressPrefix
+	}
+	return nil
+}
+
+// AllowAllExceptCIDRsV4 returns the deduplicated pre-parsed IPv4 exclusion CIDRs
+// combining DefaultEgressDenyCIDRs, IntranetCIDRs, ClusterCIDRs, PodCIDRs, and ServiceCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) AllowAllExceptCIDRsV4() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.allowAllExceptV4
+	}
+	return nil
+}
+
+// AllowAllExceptCIDRsV6 returns the deduplicated pre-parsed IPv6 exclusion CIDRs
+// combining DefaultEgressDenyCIDRs, IntranetCIDRs, ClusterCIDRs, PodCIDRs, and ServiceCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) AllowAllExceptCIDRsV6() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.allowAllExceptV6
+	}
+	return nil
+}
+
+// NodeCIDRsV4 returns pre-parsed IPv4 CIDRs from Network.NodeCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) NodeCIDRsV4() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.nodeCIDRsV4
+	}
+	return nil
+}
+
+// NodeCIDRsV6 returns pre-parsed IPv6 CIDRs from Network.NodeCIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) NodeCIDRsV6() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.nodeCIDRsV6
+	}
+	return nil
+}
+
+// NodeIPCIDRs returns pre-formatted host CIDRs (/32 or /128) for Network.NodeIPs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) NodeIPCIDRs() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.nodeIPCIDRs
+	}
+	return nil
+}
+
+// IngressCIDRsV4 returns pre-parsed IPv4 CIDRs from Ingress.CIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) IngressCIDRsV4() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.ingressCIDRsV4
+	}
+	return nil
+}
+
+// IngressCIDRsV6 returns pre-parsed IPv6 CIDRs from Ingress.CIDRs.
+// Callers must treat the returned slice as read-only.
+func (c *Config) IngressCIDRsV6() []string {
+	if nc := c.networkCache(); nc != nil {
+		return nc.ingressCIDRsV6
+	}
+	return nil
+}
+
+// ParsedDeniedNodePorts returns the pre-parsed denied TCP node port ranges
+// (falling back to DefaultDeniedNodePorts when NodeCIDRs is set and DeniedNodePorts is empty).
+// Callers must treat the returned slice as read-only.
+func (c *Config) ParsedDeniedNodePorts() []PortRange {
+	if nc := c.networkCache(); nc != nil {
+		return nc.deniedNodePorts
+	}
+	return nil
+}
+
+// HasIPv6CIDRs reports whether any configured platform network or ingress CIDR uses IPv6.
+func (c *Config) HasIPv6CIDRs() bool {
+	if nc := c.networkCache(); nc != nil {
+		return nc.hasIPv6
+	}
+	return false
 }
 
 func defaultQuantity(q *resource.Quantity, v string) {
@@ -383,6 +683,26 @@ func validateOptionalGuardrails(g OptionalInstanceTypeGuardrails) error {
 	return nil
 }
 
+func isAllowedRDMAAnnotationKey(k string) bool {
+	if k == multusNetworksAnnotation {
+		return true
+	}
+	return strings.HasPrefix(k, spiderpoolIPAMPrefix) && k != spiderpoolStaticIP && k != spiderpoolStaticIPs
+}
+
+func isForbiddenRDMAResource(name corev1.ResourceName) bool {
+	switch name {
+	case corev1.ResourceCPU,
+		corev1.ResourceMemory,
+		corev1.ResourceEphemeralStorage,
+		"nvidia.com/gpu",
+		"amd.com/gpu":
+		return true
+	}
+	s := string(name)
+	return strings.HasPrefix(s, ascendResourcePrefix) || strings.HasPrefix(s, migResourcePrefix)
+}
+
 func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
 	switch rdma.Mode {
 	case "IB":
@@ -402,13 +722,20 @@ func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
 	if len(rdma.Annotations) > 32 {
 		return fmt.Errorf("instanceTypes.rdma.annotations has %d entries; max is 32", len(rdma.Annotations))
 	}
+	for k := range rdma.Annotations {
+		if !isAllowedRDMAAnnotationKey(k) {
+			return fmt.Errorf(
+				"instanceTypes.rdma.annotations[%q] is not allowed; only %s and non-static-IP %s* keys are permitted",
+				k, multusNetworksAnnotation, spiderpoolIPAMPrefix,
+			)
+		}
+	}
 	if len(rdma.Resources) > 8 {
 		return fmt.Errorf("instanceTypes.rdma.resources has %d entries; max is 8", len(rdma.Resources))
 	}
 	for name, qty := range rdma.Resources {
-		switch name {
-		case corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage, "nvidia.com/gpu":
-			return fmt.Errorf("instanceTypes.rdma.resources must not declare base compute resource %q", name)
+		if isForbiddenRDMAResource(name) {
+			return fmt.Errorf("instanceTypes.rdma.resources must not declare base/GPU/MIG resource %q", name)
 		}
 		if qty.Sign() <= 0 {
 			return fmt.Errorf("instanceTypes.rdma.resources[%q] must be greater than zero", name)
@@ -417,63 +744,148 @@ func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
 	return nil
 }
 
-// Parse parses YAML and applies defaults.
+type computeConfigAlias ComputeConfig
+
+type rawComputeConfig struct {
+	computeConfigAlias
+	RawDefaultHotSpareNodes *int32 `json:"defaultHotSpareNodes,omitempty"`
+}
+
+type configAlias Config
+
+type rawConfig struct {
+	configAlias
+	RawDefaultHotSpareNodes *int32           `json:"defaultHotSpareNodes,omitempty"`
+	RawCompute              rawComputeConfig `json:"compute,omitzero"`
+}
+
+// Parse parses YAML in a single pass, applies defaults, validates all fields
+// strictly, and builds the immutable pre-parsed network cache.
 func Parse(data []byte) (*Config, error) {
-	c := &Config{}
-	if err := yaml.Unmarshal(data, c); err != nil {
-		return nil, fmt.Errorf("parse platform config: %w", err)
-	}
-	var rawPresence struct {
-		Network *struct {
-			SandboxNamespace *string `json:"sandboxNamespace"`
-		} `json:"network"`
-	}
+	var raw rawConfig
 	if len(data) > 0 {
-		_ = yaml.Unmarshal(data, &rawPresence)
-	}
-	if c.Ingress.Port == 0 {
-		c.Ingress.Port = 443
-	}
-	c.InstanceTypes.DefaultPolicy = strings.TrimSpace(c.InstanceTypes.DefaultPolicy)
-	if c.InstanceTypes.DefaultPolicy == "" {
-		c.InstanceTypes.DefaultPolicy = "Strict"
-	}
-	if c.InstanceTypes.DefaultPolicy != "Strict" && c.InstanceTypes.DefaultPolicy != "Optional" {
-		return nil, fmt.Errorf(
-			"invalid instanceTypes.defaultPolicy %q: must be Strict or Optional",
-			c.InstanceTypes.DefaultPolicy,
-		)
-	}
-	defaultQuantity(&c.InstanceTypes.Reserved.CPU, "2")
-	defaultQuantity(&c.InstanceTypes.Reserved.Memory, "16Gi")
-	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.MaxCPUPerGPU, "24")
-	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.MaxMemoryPerGPU, "192Gi")
-	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.MaxCPUOnlyPodCPU, "32")
-	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.MaxCPUOnlyPodMemory, "128Gi")
-	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.DefaultCPU, "500m")
-	defaultQuantity(&c.InstanceTypes.OptionalGuardrails.DefaultMemory, "1Gi")
-	if err := validateOptionalGuardrails(c.InstanceTypes.OptionalGuardrails); err != nil {
-		return nil, err
-	}
-	if c.InstanceTypes.RDMA.Mode == "" {
-		if len(c.InstanceTypes.RDMA.Annotations) > 0 {
-			c.InstanceTypes.RDMA.Mode = "Multus"
-		} else {
-			c.InstanceTypes.RDMA.Mode = "IB"
+		if err := yaml.Unmarshal(data, &raw); err != nil {
+			return nil, fmt.Errorf("parse platform config: %w", err)
 		}
 	}
-	if err := validateInstanceTypeRDMA(c.InstanceTypes.RDMA); err != nil {
+	c := (*Config)(&raw.configAlias)
+	c.Compute = ComputeConfig(raw.RawCompute.computeConfigAlias)
+
+	if err := applyHotSpareDefault(c, raw.RawCompute.RawDefaultHotSpareNodes, raw.RawDefaultHotSpareNodes); err != nil {
 		return nil, err
 	}
+	if err := applyIngressAndGatewayDefaults(&c.Ingress, &c.Gateway); err != nil {
+		return nil, err
+	}
+	if err := applyInstanceTypesDefaults(&c.InstanceTypes); err != nil {
+		return nil, err
+	}
+	applyBaseDefaults(c)
+
+	if err := validateAllConfigSections(c); err != nil {
+		return nil, err
+	}
+	c.netCache = buildParsedNetworkCache(&c.Network, &c.Ingress)
+	return c, nil
+}
+
+func applyHotSpareDefault(c *Config, computeVal, topLevelVal *int32) error {
+	switch {
+	case computeVal != nil:
+		if *computeVal < 0 {
+			return fmt.Errorf("compute.defaultHotSpareNodes must be >= 0, got %d", *computeVal)
+		}
+		c.Compute.DefaultHotSpareNodes = *computeVal
+		c.DefaultHotSpareNodes = *computeVal
+	case topLevelVal != nil:
+		if *topLevelVal < 0 {
+			return fmt.Errorf("defaultHotSpareNodes must be >= 0, got %d", *topLevelVal)
+		}
+		c.DefaultHotSpareNodes = *topLevelVal
+		c.Compute.DefaultHotSpareNodes = *topLevelVal
+	default:
+		c.Compute.DefaultHotSpareNodes = DefaultHotSpareNodesCount
+		c.DefaultHotSpareNodes = DefaultHotSpareNodesCount
+	}
+	return nil
+}
+
+func applyIngressAndGatewayDefaults(ing *Ingress, gw *Gateway) error {
+	if ing.Port == 0 {
+		ing.Port = 443
+	}
+	if ing.Port < 1 || ing.Port > 65535 {
+		return fmt.Errorf("ingress.port must be between 1 and 65535, got %d", ing.Port)
+	}
+	ing.Domain = strings.TrimSpace(ing.Domain)
+	ing.Namespace = strings.TrimSpace(ing.Namespace)
+	if ing.Namespace != "" {
+		if errs := validation.IsDNS1123Label(ing.Namespace); len(errs) > 0 {
+			return fmt.Errorf("ingress.namespace %q: %s", ing.Namespace, errs[0])
+		}
+	}
+	if err := validateCIDRSlice("ingress.cidrs", ing.CIDRs); err != nil {
+		return err
+	}
+
+	gw.Name = strings.TrimSpace(gw.Name)
+	gw.Namespace = strings.TrimSpace(gw.Namespace)
+	gw.DedicatedWorkspaceLabel = strings.TrimSpace(gw.DedicatedWorkspaceLabel)
+	if gw.DedicatedWorkspaceLabel == "" {
+		gw.DedicatedWorkspaceLabel = DefaultDedicatedWorkspaceLabel
+	}
+	if errs := validation.IsQualifiedName(gw.DedicatedWorkspaceLabel); len(errs) > 0 {
+		return fmt.Errorf("gateway.dedicatedWorkspaceLabel %q: %s", gw.DedicatedWorkspaceLabel, errs[0])
+	}
+	gw.DedicatedNamespaceLabel = strings.TrimSpace(gw.DedicatedNamespaceLabel)
+	if gw.DedicatedNamespaceLabel == "" {
+		gw.DedicatedNamespaceLabel = DefaultDedicatedNamespaceLabel
+	}
+	if errs := validation.IsQualifiedName(gw.DedicatedNamespaceLabel); len(errs) > 0 {
+		return fmt.Errorf("gateway.dedicatedNamespaceLabel %q: %s", gw.DedicatedNamespaceLabel, errs[0])
+	}
+	return nil
+}
+
+func applyInstanceTypesDefaults(it *InstanceTypes) error {
+	it.DefaultPolicy = strings.TrimSpace(it.DefaultPolicy)
+	if it.DefaultPolicy == "" {
+		it.DefaultPolicy = "Strict"
+	}
+	if it.DefaultPolicy != "Strict" && it.DefaultPolicy != "Optional" {
+		return fmt.Errorf(
+			"invalid instanceTypes.defaultPolicy %q: must be Strict or Optional",
+			it.DefaultPolicy,
+		)
+	}
+	defaultQuantity(&it.Reserved.CPU, "2")
+	defaultQuantity(&it.Reserved.Memory, "16Gi")
+	defaultQuantity(&it.OptionalGuardrails.MaxCPUPerGPU, "24")
+	defaultQuantity(&it.OptionalGuardrails.MaxMemoryPerGPU, "192Gi")
+	defaultQuantity(&it.OptionalGuardrails.MaxCPUOnlyPodCPU, "32")
+	defaultQuantity(&it.OptionalGuardrails.MaxCPUOnlyPodMemory, "128Gi")
+	defaultQuantity(&it.OptionalGuardrails.DefaultCPU, "500m")
+	defaultQuantity(&it.OptionalGuardrails.DefaultMemory, "1Gi")
+	if err := validateOptionalGuardrails(it.OptionalGuardrails); err != nil {
+		return err
+	}
+	if it.RDMA.Mode == "" {
+		if len(it.RDMA.Annotations) > 0 {
+			it.RDMA.Mode = "Multus"
+		} else {
+			it.RDMA.Mode = "IB"
+		}
+	}
+	return validateInstanceTypeRDMA(it.RDMA)
+}
+
+func applyBaseDefaults(c *Config) {
+	c.Network.SandboxNamespace = strings.TrimSpace(c.Network.SandboxNamespace)
 	if c.Network.DNSNamespace == "" {
 		c.Network.DNSNamespace = "kube-system"
 	}
-	sandboxExplicit := rawPresence.Network != nil && rawPresence.Network.SandboxNamespace != nil
-	if c.Network.SandboxNamespace == "" && !sandboxExplicit {
-		c.Network.SandboxNamespace = "agent-sandbox-system"
-	}
 	if c.Network.DefaultEgressDenyCIDRs == nil {
-		c.Network.DefaultEgressDenyCIDRs = []string{"169.254.169.254/32"}
+		c.Network.DefaultEgressDenyCIDRs = DefaultEgressDenyCIDRs()
 	}
 	if c.Storage.DefaultTrashRetention == "" {
 		c.Storage.DefaultTrashRetention = "168h"
@@ -487,28 +899,127 @@ func Parse(data []byte) (*Config, error) {
 	if c.PodSecurity.Warn == "" {
 		c.PodSecurity.Warn = PodSecurityBaseline
 	}
-	if err := c.Observability.normalize(); err != nil {
-		return nil, err
+	if c.Security.TrustedControllerNamespaces == nil {
+		c.Security.TrustedControllerNamespaces = DefaultTrustedControllerNamespaces()
 	}
-	if err := validateNetworkConfig(&c.Network); err != nil {
-		return nil, err
-	}
-	if err := validateDefaultQuota(c.DefaultQuota); err != nil {
-		return nil, err
-	}
-	if err := validateComputeConfig(&c.Compute); err != nil {
-		return nil, err
-	}
-	if err := validateSharedResources(&c.SharedResources); err != nil {
-		return nil, err
-	}
-	if err := validateGPUConfig(&c.GPU); err != nil {
-		return nil, err
-	}
-	return c, nil
 }
 
-const maxTopologyLevels = 8
+func validateAllConfigSections(c *Config) error {
+	if err := c.Observability.normalize(); err != nil {
+		return err
+	}
+	if err := validateNetworkConfig(&c.Network); err != nil {
+		return err
+	}
+	if err := validateStorageConfig(&c.Storage); err != nil {
+		return err
+	}
+	if err := validateRegistryConfig(&c.Registry); err != nil {
+		return err
+	}
+	if err := validateSecurityConfig(&c.Security); err != nil {
+		return err
+	}
+	if err := validateDefaultQuota(c.DefaultQuota); err != nil {
+		return err
+	}
+	if err := validateComputeConfig(&c.Compute); err != nil {
+		return err
+	}
+	if err := validateSharedResources(&c.SharedResources); err != nil {
+		return err
+	}
+	return validateGPUConfig(&c.GPU)
+}
+
+func validateCIDRSlice(field string, vals []string) error {
+	for i, raw := range vals {
+		v := strings.TrimSpace(raw)
+		if _, err := netip.ParsePrefix(v); err != nil {
+			return fmt.Errorf("%s[%d] %q: %w", field, i, raw, err)
+		}
+		vals[i] = v
+	}
+	return nil
+}
+
+func validateDNSLabelSlice(field string, vals []string) error {
+	for i, raw := range vals {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return fmt.Errorf("%s[%d]: must not be empty", field, i)
+		}
+		if errs := validation.IsDNS1123Label(v); len(errs) > 0 {
+			return fmt.Errorf("%s[%d] %q: %s", field, i, raw, errs[0])
+		}
+		vals[i] = v
+	}
+	return nil
+}
+
+func hasUnsafePathSegment(p string) bool {
+	if strings.ContainsRune(p, '\x00') || strings.ContainsRune(p, '\\') {
+		return true
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func validateStorageConfig(s *StorageConfig) error {
+	for i := range s.CSIConfigMasks {
+		r := &s.CSIConfigMasks[i]
+		r.Provisioner = strings.TrimSpace(r.Provisioner)
+		r.StorageClassPrefix = strings.TrimSpace(r.StorageClassPrefix)
+		r.ConfigMapName = strings.TrimSpace(r.ConfigMapName)
+		r.MountSubPath = strings.TrimSpace(r.MountSubPath)
+		r.MaskFileName = strings.TrimSpace(r.MaskFileName)
+		if r.Provisioner == "" && r.StorageClassPrefix == "" {
+			return fmt.Errorf("storage.csiConfigMasks[%d]: provisioner or storageClassPrefix is required", i)
+		}
+		if r.ConfigMapName == "" {
+			return fmt.Errorf("storage.csiConfigMasks[%d].configMapName is required", i)
+		}
+		if errs := validation.IsDNS1123Subdomain(r.ConfigMapName); len(errs) > 0 {
+			return fmt.Errorf("storage.csiConfigMasks[%d].configMapName %q: %s", i, r.ConfigMapName, errs[0])
+		}
+		if r.MountSubPath == "" || hasUnsafePathSegment(r.MountSubPath) {
+			return fmt.Errorf("storage.csiConfigMasks[%d].mountSubPath %q is invalid", i, r.MountSubPath)
+		}
+		if r.MaskFileName == "" || strings.Contains(r.MaskFileName, "/") || hasUnsafePathSegment(r.MaskFileName) {
+			return fmt.Errorf("storage.csiConfigMasks[%d].maskFileName %q is invalid", i, r.MaskFileName)
+		}
+	}
+	return nil
+}
+
+func validateRegistryConfig(r *RegistryConfig) error {
+	for i, raw := range r.ReservedProjects {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return fmt.Errorf("registry.reservedProjects[%d]: must not be empty", i)
+		}
+		r.ReservedProjects[i] = v
+	}
+	return nil
+}
+
+func validateSecurityConfig(s *SecurityConfig) error {
+	if err := validateDNSLabelSlice("security.trustedControllerNamespaces", s.TrustedControllerNamespaces); err != nil {
+		return err
+	}
+	for i, raw := range s.BlockedSharedSecretNames {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return fmt.Errorf("security.blockedSharedSecretNames[%d]: must not be empty", i)
+		}
+		s.BlockedSharedSecretNames[i] = v
+	}
+	return nil
+}
 
 func validateComputeConfig(c *ComputeConfig) error {
 	c.DefaultQueue = strings.TrimSpace(c.DefaultQueue)
@@ -565,7 +1076,11 @@ func isBlockedSharedSourceSecretName(name string) bool {
 
 // ValidateSharedSecretSource rejects sensitive, internal, or unapproved source
 // Secrets before the Workspace controller mirrors them into tenant namespaces.
-func ValidateSharedSecretSource(src *corev1.Secret, platformNS string) error {
+// Every mirrored Secret — including Secrets in platformNS — must explicitly
+// carry label workspace.scclabs.dev/shareable="true". Optional blockedNames
+// (e.g. cfg.Security.BlockedSharedSecretNames...) are rejected in addition to
+// the built-in reserved Secret names.
+func ValidateSharedSecretSource(src *corev1.Secret, platformNS string, blockedNames ...string) error {
 	if src == nil {
 		return fmt.Errorf("source Secret is nil")
 	}
@@ -587,15 +1102,19 @@ func ValidateSharedSecretSource(src *corev1.Secret, platformNS string) error {
 	if isBlockedSharedSourceSecretName(src.Name) {
 		return fmt.Errorf("secret name %q is reserved and cannot be mirrored", src.Name)
 	}
-	shareable := src.Labels[naming.LabelShareable] == "true"
-	if src.Type == corev1.SecretTypeTLS && !shareable {
-		return fmt.Errorf("TLS secret requires opt-in label %s=true to be mirrored", naming.LabelShareable)
+	for _, raw := range blockedNames {
+		if b := strings.TrimSpace(raw); b != "" && src.Name == b {
+			return fmt.Errorf("secret name %q is blocked by security policy and cannot be mirrored", src.Name)
+		}
 	}
-	if src.Namespace != platformNS && !shareable {
-		return fmt.Errorf(
-			"cross-namespace secret in %q requires opt-in label %s=true to be mirrored",
-			src.Namespace, naming.LabelShareable,
-		)
+	if src.Labels[naming.LabelShareable] != "true" {
+		if src.Namespace != "" && platformNS != "" && src.Namespace != platformNS {
+			return fmt.Errorf(
+				"cross-namespace secret in %q requires opt-in label %s=true to be mirrored",
+				src.Namespace, naming.LabelShareable,
+			)
+		}
+		return fmt.Errorf("secret requires opt-in label %s=true to be mirrored", naming.LabelShareable)
 	}
 	return nil
 }
@@ -682,33 +1201,32 @@ func validateGPUConfig(g *GPUConfig) error {
 }
 
 func validateNetworkConfig(n *Network) error {
+	if err := validateDNSLabelSlice("network.reservedNamespaces", n.ReservedNamespaces); err != nil {
+		return err
+	}
 	for i := range n.IntranetCIDRs {
 		r := &n.IntranetCIDRs[i]
 		r.CIDR = strings.TrimSpace(r.CIDR)
 		if _, err := netip.ParsePrefix(r.CIDR); err != nil {
 			return fmt.Errorf("network.intranetCIDRs[%d].cidr %q: %w", i, r.CIDR, err)
 		}
-		for j := range r.Except {
-			r.Except[j] = strings.TrimSpace(r.Except[j])
-			if _, err := netip.ParsePrefix(r.Except[j]); err != nil {
-				return fmt.Errorf("network.intranetCIDRs[%d].except[%d] %q: %w", i, j, r.Except[j], err)
-			}
+		if err := validateCIDRSlice(fmt.Sprintf("network.intranetCIDRs[%d].except", i), r.Except); err != nil {
+			return err
 		}
 	}
 	for _, list := range []struct {
 		name string
 		vals []string
 	}{
+		{"network.defaultEgressDenyCIDRs", n.DefaultEgressDenyCIDRs},
+		{"network.allowedEgressCIDRs", n.AllowedEgressCIDRs},
+		{"network.clusterCIDRs", n.ClusterCIDRs},
 		{"network.nodeCIDRs", n.NodeCIDRs},
 		{"network.podCIDRs", n.PodCIDRs},
 		{"network.serviceCIDRs", n.ServiceCIDRs},
 	} {
-		for i, raw := range list.vals {
-			v := strings.TrimSpace(raw)
-			if _, err := netip.ParsePrefix(v); err != nil {
-				return fmt.Errorf("%s[%d] %q: %w", list.name, i, raw, err)
-			}
-			list.vals[i] = v
+		if err := validateCIDRSlice(list.name, list.vals); err != nil {
+			return err
 		}
 	}
 	for i, raw := range n.NodeIPs {
@@ -735,7 +1253,117 @@ func validateNetworkConfig(n *Network) error {
 	return nil
 }
 
-const multusNetworksAnnotation = "k8s.v1.cni.cncf.io/networks"
+func splitCIDRs(cidrs []string) (v4, v6 []string, prefixes []netip.Prefix) {
+	if len(cidrs) == 0 {
+		return nil, nil, nil
+	}
+	prefixes = make([]netip.Prefix, 0, len(cidrs))
+	for _, raw := range cidrs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			continue
+		}
+		prefixes = append(prefixes, p)
+		if p.Addr().Is6() {
+			v6 = append(v6, s)
+		} else {
+			v4 = append(v4, s)
+		}
+	}
+	return v4, v6, prefixes
+}
+
+func appendUniqueStrings(dst, src []string) []string {
+	for _, s := range src {
+		if s != "" && !slices.Contains(dst, s) {
+			dst = append(dst, s)
+		}
+	}
+	return dst
+}
+
+func buildParsedNetworkCache(n *Network, ing *Ingress) *parsedNetworkCache {
+	nc := &parsedNetworkCache{}
+	nc.defaultEgressDenyV4, nc.defaultEgressDenyV6, nc.defaultEgressDenyPrefix = splitCIDRs(n.DefaultEgressDenyCIDRs)
+	nc.allowedEgressV4, nc.allowedEgressV6, nc.allowedEgressPrefix = splitCIDRs(n.AllowedEgressCIDRs)
+	nc.nodeCIDRsV4, nc.nodeCIDRsV6, _ = splitCIDRs(n.NodeCIDRs)
+	nc.ingressCIDRsV4, nc.ingressCIDRsV6, _ = splitCIDRs(ing.CIDRs)
+
+	podV4, podV6, _ := splitCIDRs(n.PodCIDRs)
+	clusterV4, clusterV6, _ := splitCIDRs(n.ClusterCIDRs)
+	svcV4, svcV6, _ := splitCIDRs(n.ServiceCIDRs)
+
+	nc.allowAllExceptV4 = appendUniqueStrings(nc.allowAllExceptV4, nc.defaultEgressDenyV4)
+	nc.allowAllExceptV6 = appendUniqueStrings(nc.allowAllExceptV6, nc.defaultEgressDenyV6)
+	hasIntranetV6 := false
+	for _, r := range n.IntranetCIDRs {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(r.CIDR)); err == nil {
+			s := strings.TrimSpace(r.CIDR)
+			if p.Addr().Is6() {
+				hasIntranetV6 = true
+				nc.allowAllExceptV6 = appendUniqueStrings(nc.allowAllExceptV6, []string{s})
+			} else {
+				nc.allowAllExceptV4 = appendUniqueStrings(nc.allowAllExceptV4, []string{s})
+			}
+		}
+		for _, ex := range r.Except {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(ex)); err == nil && p.Addr().Is6() {
+				hasIntranetV6 = true
+			}
+		}
+	}
+	nc.allowAllExceptV4 = appendUniqueStrings(nc.allowAllExceptV4, clusterV4)
+	nc.allowAllExceptV4 = appendUniqueStrings(nc.allowAllExceptV4, podV4)
+	nc.allowAllExceptV4 = appendUniqueStrings(nc.allowAllExceptV4, svcV4)
+	nc.allowAllExceptV6 = appendUniqueStrings(nc.allowAllExceptV6, clusterV6)
+	nc.allowAllExceptV6 = appendUniqueStrings(nc.allowAllExceptV6, podV6)
+	nc.allowAllExceptV6 = appendUniqueStrings(nc.allowAllExceptV6, svcV6)
+
+	if len(n.NodeIPs) > 0 {
+		nc.nodeIPCIDRs = make([]string, 0, len(n.NodeIPs))
+		for _, raw := range n.NodeIPs {
+			ip := strings.TrimSpace(raw)
+			addr, err := netip.ParseAddr(ip)
+			if err != nil {
+				continue
+			}
+			if addr.Is6() {
+				nc.nodeIPCIDRs = append(nc.nodeIPCIDRs, ip+"/128")
+				nc.hasIPv6 = true
+			} else {
+				nc.nodeIPCIDRs = append(nc.nodeIPCIDRs, ip+"/32")
+			}
+		}
+	}
+
+	rawPorts := n.DeniedNodePorts
+	if len(rawPorts) == 0 && len(n.NodeCIDRs) > 0 {
+		rawPorts = DefaultDeniedNodePorts()
+	}
+	if len(rawPorts) > 0 {
+		nc.deniedNodePorts = make([]PortRange, 0, len(rawPorts))
+		for _, raw := range rawPorts {
+			if start, end, err := ParsePortRange(raw); err == nil {
+				nc.deniedNodePorts = append(nc.deniedNodePorts, PortRange{Start: start, End: end})
+			}
+		}
+	}
+
+	nc.hasIPv6 = nc.hasIPv6 ||
+		hasIntranetV6 ||
+		len(nc.defaultEgressDenyV6) > 0 ||
+		len(nc.allowedEgressV6) > 0 ||
+		len(nc.nodeCIDRsV6) > 0 ||
+		len(nc.ingressCIDRsV6) > 0 ||
+		len(clusterV6) > 0 ||
+		len(podV6) > 0 ||
+		len(svcV6) > 0
+	return nc
+}
 
 // normalizeNamespacedNADRef trims whitespace, strips an optional @ifname suffix,
 // and verifies the remaining string is a namespace-qualified "<namespace>/<name>".
@@ -869,39 +1497,146 @@ func Load(ctx context.Context, c client.Reader, namespace string) (*Config, erro
 	return Parse([]byte(cm.Data[ConfigKey]))
 }
 
-// Loader caches the platform config for a short time.
+type cachedConfig struct {
+	cfg             *Config
+	resourceVersion string
+	notFound        bool
+	fetchedAt       time.Time
+}
+
+type refreshCall struct {
+	done chan struct{}
+	cfg  *Config
+	err  error
+}
+
+// Loader caches the platform config using a lock-free atomic fast path,
+// ResourceVersion short-circuiting, and single-flight slow-path refresh.
 type Loader struct {
 	Reader    client.Reader
 	Namespace string
+	// TTL optionally overrides the default 15s cache lifetime when positive.
+	TTL time.Duration
 
-	mu   sync.Mutex
-	cfg  *Config
-	time time.Time
+	cache     atomic.Pointer[cachedConfig]
+	refreshMu sync.Mutex
+	inFlight  *refreshCall
+	gen       uint64
 }
 
-// Get returns the cached config, reloading it after 15 seconds.
-func (l *Loader) Get(ctx context.Context) (*Config, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.cfg != nil && time.Since(l.time) < 15*time.Second {
-		return l.cfg, nil
+func (l *Loader) ttl() time.Duration {
+	if l.TTL > 0 {
+		return l.TTL
 	}
-	cfg, err := Load(ctx, l.Reader, l.Namespace)
+	return defaultCacheTTL
+}
+
+// Get returns the cached config via a lock-free atomic fast path, reloading it
+// at most once per TTL (default 15 seconds) via single-flight refresh.
+func (l *Loader) Get(ctx context.Context) (*Config, error) {
+	if snap := l.cache.Load(); snap != nil && snap.cfg != nil && time.Since(snap.fetchedAt) < l.ttl() {
+		return snap.cfg, nil
+	}
+	return l.refresh(ctx)
+}
+
+func (l *Loader) refresh(ctx context.Context) (*Config, error) {
+	for {
+		l.refreshMu.Lock()
+		if snap := l.cache.Load(); snap != nil && snap.cfg != nil && time.Since(snap.fetchedAt) < l.ttl() {
+			l.refreshMu.Unlock()
+			return snap.cfg, nil
+		}
+		if call := l.inFlight; call != nil {
+			l.refreshMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err == nil {
+					return call.cfg, nil
+				}
+				if ctx.Err() == nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) {
+					continue
+				}
+				return nil, call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		startGen := l.gen
+		prevSnap := l.cache.Load()
+		call := &refreshCall{done: make(chan struct{})}
+		l.inFlight = call
+		l.refreshMu.Unlock()
+
+		nextSnap, err := l.fetch(ctx, prevSnap)
+		if err == nil {
+			call.cfg = nextSnap.cfg
+		} else {
+			call.err = err
+		}
+
+		l.refreshMu.Lock()
+		if err == nil && l.gen == startGen {
+			l.cache.Store(nextSnap)
+		}
+		if l.inFlight == call {
+			l.inFlight = nil
+		}
+		close(call.done)
+		l.refreshMu.Unlock()
+
+		if err != nil {
+			return nil, err
+		}
+		return nextSnap.cfg, nil
+	}
+}
+
+func (l *Loader) fetch(ctx context.Context, prev *cachedConfig) (*cachedConfig, error) {
+	cm := &corev1.ConfigMap{}
+	err := l.Reader.Get(ctx, types.NamespacedName{Namespace: l.Namespace, Name: ConfigMapName}, cm)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			if prev != nil && prev.notFound && prev.cfg != nil {
+				return &cachedConfig{cfg: prev.cfg, notFound: true, fetchedAt: time.Now()}, nil
+			}
+			cfg, parseErr := Parse(nil)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			return &cachedConfig{cfg: cfg, notFound: true, fetchedAt: time.Now()}, nil
+		}
+		return nil, fmt.Errorf("get platform config %s/%s: %w", l.Namespace, ConfigMapName, err)
+	}
+	if prev != nil && !prev.notFound && prev.cfg != nil &&
+		cm.ResourceVersion != "" && cm.ResourceVersion == prev.resourceVersion {
+		return &cachedConfig{
+			cfg:             prev.cfg,
+			resourceVersion: cm.ResourceVersion,
+			fetchedAt:       time.Now(),
+		}, nil
+	}
+	cfg, err := Parse([]byte(cm.Data[ConfigKey]))
 	if err != nil {
 		return nil, err
 	}
-	l.cfg, l.time = cfg, time.Now()
-	return cfg, nil
+	return &cachedConfig{
+		cfg:             cfg,
+		resourceVersion: cm.ResourceVersion,
+		fetchedAt:       time.Now(),
+	}, nil
 }
 
-// Invalidate drops the cached config, so that the next Get reads the
-// ConfigMap again. Controllers call it when the ConfigMap changes, so that a
-// change takes effect at once instead of after the cache expires.
+// Invalidate drops the cached config so that the next Get reads the ConfigMap
+// again immediately instead of waiting for the cache TTL to expire.
 func (l *Loader) Invalidate() {
 	if l == nil {
 		return
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.cfg = nil
+	l.refreshMu.Lock()
+	l.gen++
+	l.inFlight = nil
+	l.cache.Store(nil)
+	l.refreshMu.Unlock()
 }

@@ -16,6 +16,11 @@ const (
 	// LabelWorkspace is set on workspace namespaces and every object the operator
 	// creates for a Workspace (value = Workspace name).
 	LabelWorkspace = "workspace.scclabs.dev/name"
+	// LabelBuildFor links a companion <ns>-build namespace to its owning Workspace
+	// without tagging it as a primary Workspace tenant namespace.
+	LabelBuildFor = "workspace.scclabs.dev/build-for"
+	// PrefixGateway is the protected metadata key prefix reserved for gateway integration.
+	PrefixGateway = "gateway.scclabs.dev/"
 	// LabelInstanceType selects or records an InstanceType on a Pod.
 	LabelInstanceType = "workspace.scclabs.dev/instance-type"
 	// LabelInstanceTypePolicy records the Workspace's instanceTypePolicy ("Strict" | "Optional")
@@ -338,13 +343,38 @@ func GPUSlug(raw string) string {
 	return "generic"
 }
 
-// HardwareFamilyKey returns the normalized hardware family key, e.g. "h800-rdma", "rtx-5090", or "cpu".
-func HardwareFamilyKey(gpuSlug string, rdma bool) string {
-	slug := SanitizeName(gpuSlug)
+// GPUSlugFromResourceName derives a canonical GPU slug from a Kubernetes extended
+// resource name (e.g. "amd.com/gpu" -> "amd", "huawei.com/Ascend910" -> "ascend910",
+// "huawei.com/Ascend910B" -> "910b").
+func GPUSlugFromResourceName(resName string) string {
+	vendor, device, ok := strings.Cut(resName, "/")
+	if !ok {
+		return GPUSlug(resName)
+	}
+	if device != "" && !strings.EqualFold(device, "gpu") {
+		return GPUSlug(device)
+	}
+	if prefix, _, hasDot := strings.Cut(vendor, "."); hasDot && prefix != "" {
+		if s := SanitizeName(prefix); s != "" {
+			return s
+		}
+	}
+	return GPUSlug(vendor)
+}
+
+// HardwareFamilyKey returns the normalized hardware family key, e.g. "h800-rdma", "5090", or "cpu".
+// Raw node GPU product strings (such as "NVIDIA-H800-80GB-HBM3") are normalized via GPUSlug
+// so pool, flavor, and guarantee keys always match 1:1.
+func HardwareFamilyKey(gpuModel string, hasRDMA bool) string {
+	trimmed := strings.TrimSpace(gpuModel)
+	if trimmed == "" || strings.EqualFold(trimmed, GPUModelCPU) {
+		return GPUModelCPU
+	}
+	slug := GPUSlug(trimmed)
 	if slug == "" || slug == GPUModelCPU {
 		return GPUModelCPU
 	}
-	if rdma && !strings.HasSuffix(slug, "-rdma") {
+	if hasRDMA && !strings.HasSuffix(slug, "-rdma") {
 		return slug + "-rdma"
 	}
 	return slug
@@ -470,8 +500,9 @@ func AccessRoleClusterRole(role string) (string, bool) {
 }
 
 // IsReservedNamespace reports whether ns is a system, platform, companion-build,
-// or identity namespace that a Workspace or Namespace* CR must never claim or label.
-func IsReservedNamespace(ns, platformNS, accountsNS, managersNS string) bool {
+// identity, or extra platform-configured reserved namespace that a Workspace or
+// Namespace* CR must never claim or label.
+func IsReservedNamespace(ns, platformNS, accountsNS, managersNS string, extra ...string) bool {
 	if ns == "" {
 		return true
 	}
@@ -485,11 +516,15 @@ func IsReservedNamespace(ns, platformNS, accountsNS, managersNS string) bool {
 		AccountsNamespace,
 		ManagersNamespace,
 		"kueue-system",
-		"devbox-system",
 		"cert-manager",
 		"cilium-secrets",
 	} {
 		if reserved != "" && ns == reserved {
+			return true
+		}
+	}
+	for _, raw := range extra {
+		if reserved := strings.TrimSpace(raw); reserved != "" && ns == reserved {
 			return true
 		}
 	}

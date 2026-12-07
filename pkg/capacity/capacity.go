@@ -121,14 +121,25 @@ type familyAcc struct {
 }
 
 type poolIndex struct {
-	byName   map[string]*v1.ResourcePool
-	matchers []poolMatcher
+	byName         map[string]*v1.ResourcePool
+	byPoolLabel    map[string]*v1.ResourcePool
+	byAutoLabel    map[string]*v1.ResourcePool
+	matchers       []poolMatcher
+	customMatchers []poolMatcher
 }
 
 type poolMatcher struct {
-	pool *v1.ResourcePool
-	sel  labels.Selector
+	pool     *v1.ResourcePool
+	labelKey string
+	labelVal string
+	sel      labels.Selector
 }
+
+var (
+	zeroBorrowLimit          int32
+	defaultBorrowMaxPrioVal  = naming.DefaultBorrowMaxPriorityThreshold
+	defaultFairSharingWeight = int32(1)
+)
 
 func compilePoolIndex(pools []v1.ResourcePool) poolIndex {
 	idx := poolIndex{
@@ -138,15 +149,42 @@ func compilePoolIndex(pools []v1.ResourcePool) poolIndex {
 	for i := range pools {
 		p := &pools[i]
 		idx.byName[p.Name] = p
-		var sel labels.Selector
-		if len(p.Spec.NodeSelector) > 0 {
-			sel = labels.SelectorFromSet(p.Spec.NodeSelector)
-		}
-		idx.matchers[i] = poolMatcher{pool: p, sel: sel}
+		idx.matchers[i] = poolMatcher{pool: p}
 	}
 	slices.SortFunc(idx.matchers, func(a, b poolMatcher) int {
 		return strings.Compare(a.pool.Name, b.pool.Name)
 	})
+	for i := range idx.matchers {
+		m := &idx.matchers[i]
+		ns := m.pool.Spec.NodeSelector
+		switch len(ns) {
+		case 0:
+			continue
+		case 1:
+			if v, ok := ns[naming.LabelPool]; ok {
+				m.labelKey, m.labelVal = naming.LabelPool, v
+				if idx.byPoolLabel == nil {
+					idx.byPoolLabel = make(map[string]*v1.ResourcePool, len(pools))
+				}
+				if _, exists := idx.byPoolLabel[v]; !exists {
+					idx.byPoolLabel[v] = m.pool
+				}
+				continue
+			}
+			if v, ok := ns[naming.LabelAutoPool]; ok {
+				m.labelKey, m.labelVal = naming.LabelAutoPool, v
+				if idx.byAutoLabel == nil {
+					idx.byAutoLabel = make(map[string]*v1.ResourcePool, len(pools))
+				}
+				if _, exists := idx.byAutoLabel[v]; !exists {
+					idx.byAutoLabel[v] = m.pool
+				}
+				continue
+			}
+		}
+		m.sel = labels.SelectorFromSet(ns)
+		idx.customMatchers = append(idx.customMatchers, *m)
+	}
 	return idx
 }
 
@@ -192,7 +230,7 @@ func indexPools(
 ) {
 	for _, m := range pIdx.matchers {
 		p := m.pool
-		k, ok := poolFamilyKeyWithSelector(p, m.sel, nodes, gpuResources)
+		k, ok := poolFamilyKeyWithMatcher(m, nodes, gpuResources)
 		if !ok {
 			continue
 		}
@@ -239,7 +277,7 @@ func scanHealthyNodes(
 			continue
 		}
 		gpuRes, gpus := instancetype.NodeGPUInfo(n, gpuResources...)
-		gpuModel, rdma := nodeIdentityWithGPU(n, gpuResources)
+		gpuModel, rdma := nodeIdentityFromGPUInfo(n, gpuRes, gpus)
 		k := familyKey{gpuModel: gpuModel, rdma: rdma}
 		acc := getFam(k)
 		acc.healthyNodes++
@@ -412,8 +450,7 @@ func resolveQueueLaneConfig(nq *v1.NamespaceQueue, computeCfg platform.ComputeCo
 		w := *nq.Spec.FairSharingWeight
 		fairSharingWeight = &w
 	} else if computeCfg.EffectiveFairSharingEnabled() {
-		w := int32(1)
-		fairSharingWeight = &w
+		fairSharingWeight = &defaultFairSharingWeight
 	}
 	stopPolicy := string(v1.SuspendPolicyHold)
 	if nq.Spec.SuspendPolicy == v1.SuspendPolicyHoldAndDrain {
@@ -425,14 +462,6 @@ func resolveQueueLaneConfig(nq *v1.NamespaceQueue, computeCfg platform.ComputeCo
 		fairSharingWeight: fairSharingWeight,
 		stopPolicy:        stopPolicy,
 	}
-}
-
-func cloneInt32Ptr(p *int32) *int32 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
 }
 
 // BuildNamespaceQueues constructs the desired Kueue queue lanes (ondemand and/or spot)
@@ -456,28 +485,38 @@ func BuildNamespaceQueues(
 		return nil, ErrNoQueuesEnabled
 	}
 
-	qctx := collectQueueFamilies(capRes, pools, nq)
+	var familiesBuf [inlineFamilyCap]resolvedFamily
+	var guaranteesBuf [inlineGuaranteeCap]normalizedGuarantee
+	families, guarantees, wsQuotaByFam := collectQueueFamilies(
+		familiesBuf[:0], guaranteesBuf[:0], capRes, pools, nq,
+	)
 	laneCfg := resolveQueueLaneConfig(nq, computeCfg)
-	thresh := naming.DefaultBorrowMaxPriorityThreshold
 
-	out := make([]NamespaceQueueLane, 0, 2)
+	laneCount := 0
 	if onDemandEnabled {
-		out = append(out, buildOnDemandQueueLane(
-			buildOnDemandFlavors(qctx),
-			thresh,
-			laneCfg,
-		))
+		laneCount++
+	}
+	if spotEnabled {
+		laneCount++
+	}
+	flavorCount := max(len(families), 1)
+	flavorPool := make([]kf.FlavorQuota, 0, flavorCount*laneCount)
+	out := make([]NamespaceQueueLane, 0, laneCount)
+
+	if onDemandEnabled {
+		odFlavors := appendOnDemandFlavors(flavorPool, families, guarantees, wsQuotaByFam)
+		n := len(odFlavors)
+		odFlavors = odFlavors[:n:n]
+		flavorPool = flavorPool[n:n:cap(flavorPool)]
+		out = append(out, buildOnDemandQueueLane(odFlavors, laneCfg))
 	}
 	if spotEnabled {
 		var borrowByFamily map[string]int32
 		if nq.Spec.Spot != nil {
 			borrowByFamily = nq.Spec.Spot.BorrowLimitByFamily
 		}
-		out = append(out, buildSpotQueueLane(
-			borrowByFamily,
-			qctx,
-			laneCfg,
-		))
+		spotFlavors := appendSpotFlavors(flavorPool, families, borrowByFamily)
+		out = append(out, buildSpotQueueLane(spotFlavors, laneCfg))
 	}
 	return out, nil
 }
@@ -511,16 +550,37 @@ func EffectiveDefaultQueue(
 	return naming.OndemandQueueName
 }
 
+const (
+	inlineFamilyCap    = 16
+	inlineGuaranteeCap = 8
+)
+
 type resolvedFamily struct {
 	key         familyKey
 	flavorName  string
 	gpuResource string
 }
 
-type queueFamilyContext struct {
-	families     []resolvedFamily
-	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota
-	access       poolAccess
+type normalizedGuarantee struct {
+	key   familyKey
+	quota v1.WorkspaceComputeQuota
+}
+
+func lookupGuarantee(
+	fk familyKey,
+	guarantees []normalizedGuarantee,
+	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota,
+) (v1.WorkspaceComputeQuota, bool) {
+	if wsQuotaByFam != nil {
+		cq, ok := wsQuotaByFam[fk]
+		return cq, ok
+	}
+	for _, g := range slices.Backward(guarantees) {
+		if g.key == fk {
+			return g.quota, true
+		}
+	}
+	return v1.WorkspaceComputeQuota{}, false
 }
 
 // poolAccess is the set of hardware families a namespace may use, derived from
@@ -556,17 +616,36 @@ func namespacePoolAccess(resourcePools []string, pools []v1.ResourcePool) poolAc
 	return access
 }
 
+func resolvedFamiliesSorted(rs []resolvedFamily) bool {
+	for i := 1; i < len(rs); i++ {
+		a, b := rs[i-1].key, rs[i].key
+		if a.gpuModel > b.gpuModel || (a.gpuModel == b.gpuModel && a.rdma && !b.rdma) {
+			return false
+		}
+	}
+	return true
+}
+
 func collectQueueFamilies(
+	resolved []resolvedFamily,
+	guarantees []normalizedGuarantee,
 	capRes *ClusterCapacityResult,
 	pools []v1.ResourcePool,
 	nq *v1.NamespaceQueue,
-) queueFamilyContext {
-	qctx := queueFamilyContext{}
-	if len(nq.Spec.Guarantees) > 0 {
-		qctx.wsQuotaByFam = make(map[familyKey]v1.WorkspaceComputeQuota, len(nq.Spec.Guarantees))
+) ([]resolvedFamily, []normalizedGuarantee, map[familyKey]v1.WorkspaceComputeQuota) {
+	var wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota
+	if n := len(nq.Spec.Guarantees); n > cap(guarantees) {
+		wsQuotaByFam = make(map[familyKey]v1.WorkspaceComputeQuota, n)
 	}
-	capHint := max(len(capRes.Flavors)+len(nq.Spec.Guarantees), 4)
-	resolved := make([]resolvedFamily, 0, capHint)
+
+	capHint := len(capRes.Flavors) + len(nq.Spec.Guarantees)
+	if nq.Spec.Spot != nil {
+		capHint += len(nq.Spec.Spot.BorrowLimitByFamily)
+	}
+	if capHint > cap(resolved) {
+		resolved = make([]resolvedFamily, 0, capHint)
+	}
+
 	addFamily := func(fk familyKey, flavor, gpuResource string) {
 		for i := range resolved {
 			if resolved[i].key == fk {
@@ -602,7 +681,11 @@ func collectQueueFamilies(
 	for _, cq := range nq.Spec.Guarantees {
 		fk := familyKey{gpuModel: normalizeGPUModel(cq.GPUModel), rdma: cq.RDMA}
 		addFamily(fk, "", "")
-		qctx.wsQuotaByFam[fk] = cq
+		if wsQuotaByFam != nil {
+			wsQuotaByFam[fk] = cq
+		} else {
+			guarantees = append(guarantees, normalizedGuarantee{key: fk, quota: cq})
+		}
 	}
 	if nq.Spec.Spot != nil {
 		for famStr := range nq.Spec.Spot.BorrowLimitByFamily {
@@ -614,35 +697,35 @@ func collectQueueFamilies(
 
 	// spec.resourcePools narrows the flavors to the pools the namespace may use,
 	// so Kueue itself refuses to place its workloads anywhere else.
-	if qctx.access = namespacePoolAccess(nq.Spec.ResourcePools, pools); qctx.access != nil {
+	if access := namespacePoolAccess(nq.Spec.ResourcePools, pools); access != nil {
 		kept := resolved[:0]
 		for _, rf := range resolved {
-			if _, guaranteed := qctx.wsQuotaByFam[rf.key]; guaranteed || qctx.access.allows(rf.key) {
+			if _, guaranteed := lookupGuarantee(rf.key, guarantees, wsQuotaByFam); guaranteed || access.allows(rf.key) {
 				kept = append(kept, rf)
 			}
 		}
 		resolved = kept
 	}
-	slices.SortFunc(resolved, func(a, b resolvedFamily) int {
-		if a.key.gpuModel != b.key.gpuModel {
-			return strings.Compare(a.key.gpuModel, b.key.gpuModel)
-		}
-		switch {
-		case !a.key.rdma && b.key.rdma:
-			return -1
-		case a.key.rdma && !b.key.rdma:
-			return 1
-		default:
-			return 0
-		}
-	})
-	qctx.families = resolved
-	return qctx
+	if !resolvedFamiliesSorted(resolved) {
+		slices.SortFunc(resolved, func(a, b resolvedFamily) int {
+			if a.key.gpuModel != b.key.gpuModel {
+				return strings.Compare(a.key.gpuModel, b.key.gpuModel)
+			}
+			switch {
+			case !a.key.rdma && b.key.rdma:
+				return -1
+			case a.key.rdma && !b.key.rdma:
+				return 1
+			default:
+				return 0
+			}
+		})
+	}
+	return resolved, guarantees, wsQuotaByFam
 }
 
 func buildOnDemandQueueLane(
 	flavors []kf.FlavorQuota,
-	thresh int32,
 	laneCfg queueLaneConfig,
 ) NamespaceQueueLane {
 	return NamespaceQueueLane{
@@ -651,19 +734,18 @@ func buildOnDemandQueueLane(
 		QueueClass:                 queueClassOD,
 		Cohort:                     laneCfg.cohort,
 		DepartmentCohort:           laneCfg.departmentCohort,
-		FairSharingWeight:          cloneInt32Ptr(laneCfg.fairSharingWeight),
+		FairSharingWeight:          laneCfg.fairSharingWeight,
 		StopPolicy:                 laneCfg.stopPolicy,
 		WithinClusterQueue:         policyLowerPrio,
 		ReclaimWithinCohort:        policyAny,
 		BorrowWithinCohortPolicy:   policyLowerPrio,
-		BorrowMaxPriorityThreshold: &thresh,
+		BorrowMaxPriorityThreshold: &defaultBorrowMaxPrioVal,
 		Flavors:                    flavors,
 	}
 }
 
 func buildSpotQueueLane(
-	borrowByFlavor map[string]int32,
-	qctx queueFamilyContext,
+	flavors []kf.FlavorQuota,
 	laneCfg queueLaneConfig,
 ) NamespaceQueueLane {
 	return NamespaceQueueLane{
@@ -672,63 +754,66 @@ func buildSpotQueueLane(
 		QueueClass:               queueClassSpot,
 		Cohort:                   laneCfg.cohort,
 		DepartmentCohort:         laneCfg.departmentCohort,
-		FairSharingWeight:        cloneInt32Ptr(laneCfg.fairSharingWeight),
+		FairSharingWeight:        laneCfg.fairSharingWeight,
 		StopPolicy:               laneCfg.stopPolicy,
 		WithinClusterQueue:       policyNever,
 		ReclaimWithinCohort:      policyNever,
 		BorrowWithinCohortPolicy: policyNever,
-		Flavors:                  buildSpotFlavors(qctx, borrowByFlavor),
+		Flavors:                  flavors,
 	}
 }
 
-func buildOnDemandFlavors(qctx queueFamilyContext) []kf.FlavorQuota {
-	flavors := make([]kf.FlavorQuota, 0, max(len(qctx.families), 1))
-	for _, rf := range qctx.families {
+func appendOnDemandFlavors(
+	dst []kf.FlavorQuota,
+	families []resolvedFamily,
+	guarantees []normalizedGuarantee,
+	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota,
+) []kf.FlavorQuota {
+	for _, rf := range families {
 		entry := kf.FlavorQuota{
 			Name:        rf.flavorName,
 			GPUResource: rf.gpuResource,
 		}
-		if cq, ok := qctx.wsQuotaByFam[rf.key]; ok {
+		if cq, ok := lookupGuarantee(rf.key, guarantees, wsQuotaByFam); ok {
 			entry.NominalGPU = cq.GuaranteedGPUs
 			entry.BorrowLimitPtr = cq.BorrowLimitGPUs
 			entry.LendingLimit = cq.LendingLimitGPUs
 		} else if rf.key.gpuModel != naming.GPUModelCPU {
 			// GPU families omitted from guarantees default to borrowingLimit=0 on the
 			// ondemand queue so opportunistic GPU usage must go through the spot queue.
-			zero := int32(0)
-			entry.BorrowLimitPtr = &zero
+			entry.BorrowLimitPtr = &zeroBorrowLimit
 		}
-		flavors = append(flavors, entry)
+		dst = append(dst, entry)
 	}
-	if len(flavors) == 0 {
-		flavors = append(flavors, kf.FlavorQuota{
+	if len(dst) == 0 {
+		dst = append(dst, kf.FlavorQuota{
 			Name:       naming.GPUModelCPU,
 			NominalGPU: 0,
 		})
 	}
-	return flavors
+	return dst
 }
 
-func buildSpotFlavors(
-	qctx queueFamilyContext,
+func appendSpotFlavors(
+	dst []kf.FlavorQuota,
+	families []resolvedFamily,
 	borrowByFlavor map[string]int32,
 ) []kf.FlavorQuota {
-	spotFlavors := make([]kf.FlavorQuota, 0, max(len(qctx.families), 1))
-	for _, rf := range qctx.families {
-		spotFlavors = append(spotFlavors, kf.FlavorQuota{
+	for _, rf := range families {
+		dst = append(dst, kf.FlavorQuota{
 			Name:           rf.flavorName,
 			GPUResource:    rf.gpuResource,
 			NominalGPU:     0,
 			BorrowLimitPtr: lookupFamilyLimit(borrowByFlavor, rf),
 		})
 	}
-	if len(spotFlavors) == 0 {
-		spotFlavors = append(spotFlavors, kf.FlavorQuota{
+	if len(dst) == 0 {
+		dst = append(dst, kf.FlavorQuota{
 			Name:       naming.GPUModelCPU,
 			NominalGPU: 0,
 		})
 	}
-	return spotFlavors
+	return dst
 }
 
 func lookupFamilyLimit(byFlavor map[string]int32, rf resolvedFamily) *int32 {
@@ -777,46 +862,40 @@ func matchingPoolForNode(n *corev1.Node, pIdx poolIndex) *v1.ResourcePool {
 		if p, ok := pIdx.byName[pName]; ok {
 			return p
 		}
+		if p, ok := pIdx.byPoolLabel[pName]; ok {
+			return p
+		}
 	}
 	if apName := n.Labels[naming.LabelAutoPool]; apName != "" {
 		if p, ok := pIdx.byName[apName]; ok {
 			return p
 		}
+		if p, ok := pIdx.byAutoLabel[apName]; ok {
+			return p
+		}
+	}
+	if len(pIdx.customMatchers) == 0 {
+		return nil
 	}
 	nodeLabels := labels.Set(n.Labels)
-	for _, m := range pIdx.matchers {
-		if m.sel != nil && m.sel.Matches(nodeLabels) {
+	for _, m := range pIdx.customMatchers {
+		if m.sel.Matches(nodeLabels) {
 			return m.pool
 		}
 	}
 	return nil
 }
 
-func gpuSlugFromResourceName(res corev1.ResourceName) string {
-	vendor, device, ok := strings.Cut(string(res), "/")
-	if !ok {
-		return naming.GPUSlug(string(res))
-	}
-	if device != "" && !strings.EqualFold(device, "gpu") {
-		return naming.GPUSlug(device)
-	}
-	if prefix, _, hasDot := strings.Cut(vendor, "."); hasDot && prefix != "" {
-		return naming.SanitizeName(prefix)
-	}
-	return naming.GPUSlug(vendor)
-}
-
-func nodeIdentityWithGPU(n *corev1.Node, gpuResources []string) (gpuModel string, rdma bool) {
+func nodeIdentityFromGPUInfo(n *corev1.Node, gpuRes corev1.ResourceName, gpuCount int32) (gpuModel string, rdma bool) {
 	gpuModel = strings.TrimSpace(n.Labels[naming.LabelGPUModel])
 	if gpuModel == "" {
-		gpuRes, gpuCount := instancetype.NodeGPUInfo(n, gpuResources...)
 		rawModel := instancetype.NodeGPUModel(n)
 		switch {
 		case rawModel != "":
 			gpuModel = naming.GPUSlug(rawModel)
 		case gpuCount > 0:
 			if gpuRes != "" && gpuRes != instancetype.ResourceGPU {
-				gpuModel = gpuSlugFromResourceName(gpuRes)
+				gpuModel = naming.GPUSlugFromResourceName(string(gpuRes))
 			} else {
 				gpuModel = naming.GPUSlug("")
 			}
@@ -837,39 +916,52 @@ func nodeIdentityWithGPU(n *corev1.Node, gpuResources []string) (gpuModel string
 	return gpuModel, rdma
 }
 
-func poolFamilyKey(p *v1.ResourcePool) (familyKey, bool) {
-	var sel labels.Selector
-	if p != nil && len(p.Spec.NodeSelector) > 0 {
-		sel = labels.SelectorFromSet(p.Spec.NodeSelector)
+func nodeIdentityWithGPU(n *corev1.Node, gpuResources []string) (gpuModel string, rdma bool) {
+	if strings.TrimSpace(n.Labels[naming.LabelGPUModel]) != "" {
+		return nodeIdentityFromGPUInfo(n, "", 0)
 	}
-	return poolFamilyKeyWithSelector(p, sel, nil, nil)
+	gpuRes, gpuCount := instancetype.NodeGPUInfo(n, gpuResources...)
+	return nodeIdentityFromGPUInfo(n, gpuRes, gpuCount)
 }
 
-func poolFamilyKeyWithSelector(
-	p *v1.ResourcePool,
-	sel labels.Selector,
+func poolFamilyKey(p *v1.ResourcePool) (familyKey, bool) {
+	return poolFamilyKeyWithMatcher(poolMatcher{pool: p}, nil, nil)
+}
+
+func poolFamilyKeyWithMatcher(
+	m poolMatcher,
 	nodes []corev1.Node,
 	gpuResources []string,
 ) (familyKey, bool) {
+	p := m.pool
 	if p == nil {
 		return familyKey{}, false
 	}
-	if m := strings.TrimSpace(p.Spec.GPUModel); m != "" {
-		return familyKey{gpuModel: normalizeGPUModel(m), rdma: p.Spec.RDMA}, true
+	if model := strings.TrimSpace(p.Spec.GPUModel); model != "" {
+		return familyKey{gpuModel: normalizeGPUModel(model), rdma: p.Spec.RDMA}, true
 	}
-	if m := strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel]); m != "" {
+	if model := strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel]); model != "" {
 		rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
-		return familyKey{gpuModel: normalizeGPUModel(m), rdma: rdma}, true
+		return familyKey{gpuModel: normalizeGPUModel(model), rdma: rdma}, true
 	}
-	if sel != nil && len(nodes) > 0 {
-		for i := range nodes {
-			if sel.Matches(labels.Set(nodes[i].Labels)) {
-				m, r := nodeIdentityWithGPU(&nodes[i], gpuResources)
-				return familyKey{gpuModel: m, rdma: r}, true
+	if len(nodes) > 0 {
+		if m.labelKey != "" {
+			for i := range nodes {
+				if nodes[i].Labels[m.labelKey] == m.labelVal {
+					model, rdma := nodeIdentityWithGPU(&nodes[i], gpuResources)
+					return familyKey{gpuModel: model, rdma: rdma}, true
+				}
+			}
+		} else if m.sel != nil {
+			for i := range nodes {
+				if m.sel.Matches(labels.Set(nodes[i].Labels)) {
+					model, rdma := nodeIdentityWithGPU(&nodes[i], gpuResources)
+					return familyKey{gpuModel: model, rdma: rdma}, true
+				}
 			}
 		}
 	}
-	if m := instancetype.FirstNodeLabel(
+	if model := instancetype.FirstNodeLabel(
 		p.Spec.NodeSelector,
 		naming.LabelGPUProduct,
 		"gpu.nvidia.com/model",
@@ -877,9 +969,9 @@ func poolFamilyKeyWithSelector(
 		"huawei.com/ascend-type",
 		"accelerator",
 		"workspace.scclabs.dev/gpu-type",
-	); m != "" {
+	); model != "" {
 		rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
-		return familyKey{gpuModel: normalizeGPUModel(m), rdma: rdma}, true
+		return familyKey{gpuModel: normalizeGPUModel(model), rdma: rdma}, true
 	}
 	trimmed := strings.TrimPrefix(p.Name, "elastic-")
 	for _, suf := range naming.LegacyFlavorSuffixes {

@@ -128,7 +128,7 @@ func IsReclaimableSpotPod(p *corev1.Pod) bool {
 	if p == nil {
 		return false
 	}
-	if strings.EqualFold(p.Labels[naming.LabelQueueClass], "Spot") {
+	if qc := p.Labels[naming.LabelQueueClass]; qc == "Spot" || strings.EqualFold(qc, "Spot") {
 		return true
 	}
 	if p.Spec.PriorityClassName == naming.PrioritySpotOpportunistic ||
@@ -163,6 +163,9 @@ func SummarizeNodeAllocation(
 func SummarizeNodeAllocationWithGPU(
 	node *corev1.Node, pods []corev1.Pod, extraGPUResources ...string,
 ) (NodeAllocationStats, v1.ResourcePoolNodeSlot) {
+	if node == nil {
+		return NodeAllocationStats{}, v1.ResourcePoolNodeSlot{}
+	}
 	var (
 		stats           NodeAllocationStats
 		usedMilliCPU    int64
@@ -170,9 +173,10 @@ func SummarizeNodeAllocationWithGPU(
 		usedMemBytes    int64
 		reclaimMemBytes int64
 	)
+	nodeName := node.Name
 	for i := range pods {
 		p := &pods[i]
-		if node == nil || p.Spec.NodeName != node.Name {
+		if p.Spec.NodeName != nodeName {
 			continue
 		}
 		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
@@ -201,15 +205,12 @@ func SummarizeNodeAllocationWithGPU(
 		stats.ReclaimMemGiB = int32((reclaimMemBytes + gib - 1) >> 30)
 	}
 
-	if node == nil {
-		return stats, v1.ResourcePoolNodeSlot{}
-	}
 	totalGPU := instancetype.NodeGPUCountWithExtra(node, extraGPUResources...)
 	totalCPU := int32(instancetype.NodeResource(node, corev1.ResourceCPU))
 	totalMemGiB := int32(instancetype.NodeResource(node, corev1.ResourceMemory) / gib)
 	availGPU := max(totalGPU-stats.AllocGPU, 0)
 	slot := v1.ResourcePoolNodeSlot{
-		Node:               node.Name,
+		Node:               nodeName,
 		TotalCPU:           totalCPU,
 		TotalMemoryGiB:     totalMemGiB,
 		FreeGPU:            availGPU,

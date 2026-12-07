@@ -5,6 +5,8 @@ package metrics
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -150,6 +152,11 @@ var (
 		Help: "Seconds remaining until the active registry robot credential expires.",
 	}, robotLabels)
 
+	registryRobotExpiryTimestampSeconds = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "workspace_registry_robot_expiry_timestamp_seconds",
+		Help: "Unix timestamp in seconds when the active registry robot credential expires.",
+	}, robotLabels)
+
 	registryRotationFailuresTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "workspace_registry_rotation_failures_total",
 		Help: "Total number of registry robot credential rotation failures.",
@@ -165,8 +172,16 @@ var (
 		Help: "Whether a modular Namespace* CR is Ready (1) or not (0).",
 	}, modularReadyLabels)
 
+	compactCardinality atomic.Bool
+
 	cohortMu          sync.Mutex
 	lastCohortFlavors = map[string]struct{}{}
+
+	workspaceMu       sync.Mutex
+	workspaceFamilies = map[string]map[string]struct{}{}
+
+	queueMu        sync.Mutex
+	queueAllocKeys = map[string]map[QueueAllocKey]struct{}{}
 )
 
 func init() {
@@ -189,10 +204,44 @@ func init() {
 		queueReady,
 		queueSuspended,
 		registryRobotExpirySeconds,
+		registryRobotExpiryTimestampSeconds,
 		registryRotationFailuresTotal,
 		webhookAdmissionsTotal,
 		modularReady,
 	)
+}
+
+// SetCardinalityMode configures whether high-cardinality per-family gauges
+// (workspace_compute_guaranteed_gpus and workspace_queue_allocated_gpus) are
+// skipped while preserving summary gauges. Enabling compact mode also clears
+// any previously published high-cardinality series in O(1) per tracked key.
+func SetCardinalityMode(compact bool) {
+	compactCardinality.Store(compact)
+	if !compact {
+		return
+	}
+	workspaceMu.Lock()
+	for ws, fams := range workspaceFamilies {
+		for fam := range fams {
+			workspaceGuaranteedGPUs.DeleteLabelValues(ws, fam)
+		}
+	}
+	clear(workspaceFamilies)
+	workspaceMu.Unlock()
+
+	queueMu.Lock()
+	for ns, keys := range queueAllocKeys {
+		for k := range keys {
+			queueAllocatedGPUs.DeleteLabelValues(ns, k.Family, k.QueueClass)
+		}
+	}
+	clear(queueAllocKeys)
+	queueMu.Unlock()
+}
+
+// IsCompactCardinality reports whether compact metrics cardinality mode is enabled.
+func IsCompactCardinality() bool {
+	return compactCardinality.Load()
 }
 
 func boolGauge(b bool) float64 {
@@ -211,28 +260,68 @@ func ObservePool(name string, st v1.ResourcePoolStatus) {
 	poolGPUHotSpare.WithLabelValues(name).Set(float64(st.HotSpareGPU))
 }
 
-// DeletePool removes metrics for a deleted ResourcePool.
+// DeletePool removes metrics for a deleted ResourcePool in O(1).
 func DeletePool(name string) {
-	poolGPUTotal.DeletePartialMatch(prometheus.Labels{labelPool: name})
-	poolGPUAllocated.DeletePartialMatch(prometheus.Labels{labelPool: name})
-	poolGPUFree.DeletePartialMatch(prometheus.Labels{labelPool: name})
-	poolGPUReclaimable.DeletePartialMatch(prometheus.Labels{labelPool: name})
-	poolGPUHotSpare.DeletePartialMatch(prometheus.Labels{labelPool: name})
+	poolGPUTotal.DeleteLabelValues(name)
+	poolGPUAllocated.DeleteLabelValues(name)
+	poolGPUFree.DeleteLabelValues(name)
+	poolGPUReclaimable.DeleteLabelValues(name)
+	poolGPUHotSpare.DeleteLabelValues(name)
 }
 
-// ObserveWorkspace records readiness and guaranteed GPU quotas for one Workspace.
+// ObserveWorkspace records readiness and guaranteed GPU quotas for one Workspace,
+// updating active families in place without scrape flicker and removing only
+// disappeared families in O(1).
 func ObserveWorkspace(workspace string, ready bool, guaranteedByFamily map[string]int32) {
 	workspaceReady.WithLabelValues(workspace).Set(boolGauge(ready))
-	workspaceGuaranteedGPUs.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
+	if compactCardinality.Load() {
+		return
+	}
+
+	workspaceMu.Lock()
+	prev := workspaceFamilies[workspace]
+	if len(guaranteedByFamily) == 0 {
+		for fam := range prev {
+			workspaceGuaranteedGPUs.DeleteLabelValues(workspace, fam)
+		}
+		delete(workspaceFamilies, workspace)
+		workspaceMu.Unlock()
+		return
+	}
+
 	for fam, count := range guaranteedByFamily {
 		workspaceGuaranteedGPUs.WithLabelValues(workspace, fam).Set(float64(count))
 	}
+	if prev == nil {
+		next := make(map[string]struct{}, len(guaranteedByFamily))
+		for fam := range guaranteedByFamily {
+			next[fam] = struct{}{}
+		}
+		workspaceFamilies[workspace] = next
+	} else {
+		for fam := range prev {
+			if _, ok := guaranteedByFamily[fam]; !ok {
+				workspaceGuaranteedGPUs.DeleteLabelValues(workspace, fam)
+				delete(prev, fam)
+			}
+		}
+		for fam := range guaranteedByFamily {
+			prev[fam] = struct{}{}
+		}
+	}
+	workspaceMu.Unlock()
 }
 
-// DeleteWorkspace removes metrics for a deleted Workspace.
+// DeleteWorkspace removes metrics for a deleted Workspace in O(1) per tracked family.
 func DeleteWorkspace(workspace string) {
 	workspaceReady.DeleteLabelValues(workspace)
-	workspaceGuaranteedGPUs.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
+	workspaceMu.Lock()
+	prev := workspaceFamilies[workspace]
+	for fam := range prev {
+		workspaceGuaranteedGPUs.DeleteLabelValues(workspace, fam)
+	}
+	delete(workspaceFamilies, workspace)
+	workspaceMu.Unlock()
 }
 
 // ObserveCohort records the shared compute cohort capacity invariant, phase, and
@@ -269,33 +358,86 @@ func ObserveCohort(phase string, invariantHeld bool, flavors []CohortFlavorMetri
 }
 
 // ObserveNamespaceQueue records readiness, suspension state, and GPU allocation
-// showback gauges for one NamespaceQueue.
+// showback gauges for one NamespaceQueue, updating active keys in place without
+// scrape flicker and removing only disappeared keys in O(1).
 func ObserveNamespaceQueue(
 	namespace string, ready, suspended bool, allocByFamilyQueue map[QueueAllocKey]int32,
 ) {
 	queueReady.WithLabelValues(namespace).Set(boolGauge(ready))
 	queueSuspended.WithLabelValues(namespace).Set(boolGauge(suspended))
-	queueAllocatedGPUs.DeletePartialMatch(prometheus.Labels{labelNamespace: namespace})
+	if compactCardinality.Load() {
+		return
+	}
+
+	queueMu.Lock()
+	prev := queueAllocKeys[namespace]
+	if len(allocByFamilyQueue) == 0 {
+		for key := range prev {
+			queueAllocatedGPUs.DeleteLabelValues(namespace, key.Family, key.QueueClass)
+		}
+		delete(queueAllocKeys, namespace)
+		queueMu.Unlock()
+		return
+	}
+
 	for key, count := range allocByFamilyQueue {
 		queueAllocatedGPUs.WithLabelValues(namespace, key.Family, key.QueueClass).Set(float64(count))
 	}
+	if prev == nil {
+		next := make(map[QueueAllocKey]struct{}, len(allocByFamilyQueue))
+		for key := range allocByFamilyQueue {
+			next[key] = struct{}{}
+		}
+		queueAllocKeys[namespace] = next
+	} else {
+		for key := range prev {
+			if _, ok := allocByFamilyQueue[key]; !ok {
+				queueAllocatedGPUs.DeleteLabelValues(namespace, key.Family, key.QueueClass)
+				delete(prev, key)
+			}
+		}
+		for key := range allocByFamilyQueue {
+			prev[key] = struct{}{}
+		}
+	}
+	queueMu.Unlock()
 }
 
-// DeleteNamespaceQueue removes metrics for a deleted NamespaceQueue.
+// DeleteNamespaceQueue removes metrics for a deleted NamespaceQueue in O(1) per tracked key.
 func DeleteNamespaceQueue(namespace string) {
 	queueReady.DeleteLabelValues(namespace)
 	queueSuspended.DeleteLabelValues(namespace)
-	queueAllocatedGPUs.DeletePartialMatch(prometheus.Labels{labelNamespace: namespace})
+	queueMu.Lock()
+	prev := queueAllocKeys[namespace]
+	for key := range prev {
+		queueAllocatedGPUs.DeleteLabelValues(namespace, key.Family, key.QueueClass)
+	}
+	delete(queueAllocKeys, namespace)
+	queueMu.Unlock()
 }
 
-// ObserveRegistryRobotExpiry records remaining seconds until a managed registry robot expires.
+// ObserveRegistryRobotExpiry records remaining seconds until a managed registry robot
+// expires and derives the corresponding Unix expiry timestamp gauge from time.Now().
+// Prefer ObserveRegistryRobotExpiryAt when the exact expiration time.Time is available.
 func ObserveRegistryRobotExpiry(namespace, secret string, secondsRemaining float64) {
 	registryRobotExpirySeconds.WithLabelValues(namespace, secret).Set(secondsRemaining)
+	registryRobotExpiryTimestampSeconds.WithLabelValues(namespace, secret).Set(
+		float64(time.Now().Unix()) + secondsRemaining,
+	)
 }
 
-// DeleteRegistryRobotMetrics removes robot expiry and rotation failure series for a Secret.
+// ObserveRegistryRobotExpiryAt records both the exact Unix expiration timestamp
+// (workspace_registry_robot_expiry_timestamp_seconds) and remaining seconds
+// (workspace_registry_robot_expiry_seconds) for a managed registry robot credential.
+func ObserveRegistryRobotExpiryAt(namespace, secret string, expiry time.Time) {
+	registryRobotExpiryTimestampSeconds.WithLabelValues(namespace, secret).Set(float64(expiry.Unix()))
+	registryRobotExpirySeconds.WithLabelValues(namespace, secret).Set(time.Until(expiry).Seconds())
+}
+
+// DeleteRegistryRobotMetrics removes robot expiry and rotation failure series for a Secret in O(1).
 func DeleteRegistryRobotMetrics(namespace, secret string) {
 	registryRobotExpirySeconds.DeleteLabelValues(namespace, secret)
+	registryRobotExpiryTimestampSeconds.DeleteLabelValues(namespace, secret)
 	registryRotationFailuresTotal.DeleteLabelValues(namespace, secret)
 }
 

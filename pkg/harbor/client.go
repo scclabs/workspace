@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +14,14 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/scclabs/workspace/pkg/registry"
 )
+
+// Compile-time check that *Client implements registry.Provider directly.
+var _ registry.Provider = (*Client)(nil)
 
 const (
 	// DefaultProjectPrefix prefixes Harbor projects created for workspaces.
@@ -31,75 +37,88 @@ const (
 	DefaultRotationThreshold = 0.2
 	// OwnerLabelName is the Harbor project-scoped label recording workspace ownership.
 	OwnerLabelName = "scclabs.dev/owner"
+
+	maxErrorBodyBytes  = 512
+	robotListPageSize  = 100
+	maxRobotListPages  = 100
+	defaultIdleConns   = 100
+	defaultHostConns   = 64
+	defaultHTTPTimeout = 30 * time.Second
 )
 
-// ErrProjectConflict is returned when an existing Harbor project is not owned
-// by the requesting workspace and adoption is not explicitly allowed.
-var ErrProjectConflict = errors.New("harbor project ownership conflict")
+// Type aliases expose backend-agnostic registry types directly from pkg/harbor.
+type (
+	Config               = registry.Config
+	Project              = registry.Project
+	ProjectInfo          = registry.ProjectInfo
+	RobotAccount         = registry.RobotAccount
+	Robot                = registry.Robot
+	RobotAccess          = registry.RobotAccess
+	Access               = registry.Access
+	RobotPermission      = registry.RobotPermission
+	Permission           = registry.Permission
+	CreateRobotRequest   = registry.CreateRobotRequest
+	EnsureProjectRequest = registry.EnsureProjectRequest
+)
 
-// ErrProjectNotEmpty is returned when Harbor refuses to delete a project that
-// still holds repositories or Helm charts.
-var ErrProjectNotEmpty = errors.New("harbor project is not empty")
+// Sentinel errors returned by Client methods.
+var (
+	// ErrProjectConflict is returned when an existing Harbor project is not owned
+	// by the requesting workspace and adoption is not explicitly allowed.
+	ErrProjectConflict = registry.ErrProjectConflict
+	// ErrProjectNotEmpty is returned when Harbor refuses to delete a project that
+	// still holds repositories or Helm charts.
+	ErrProjectNotEmpty = registry.ErrProjectNotEmpty
+	// ErrRedirectDisallowed is returned when an upstream Harbor endpoint replies
+	// with an HTTP redirect, preventing BasicAuth credential leaks or downgrades.
+	ErrRedirectDisallowed = errors.New("harbor client refuses HTTP redirects")
+)
 
-// Config configures Harbor project and robot orchestration.
-type Config struct {
-	URL                 string
-	Username            string
-	Password            string
-	Insecure            bool
-	ClusterName         string
-	ProjectPrefix       string
-	PublicProject       string
-	StorageQuotaBytes   int64
-	RobotTTL            time.Duration
-	RotationGracePeriod time.Duration
-	RotationThreshold   float64
-	HTTPClient          *http.Client
+// Options configures optional Harbor client behaviors beyond registry.Config.
+type Options struct {
+	// AllowInsecureHTTP permits plain http:// Harbor URLs (intended for local tests only).
+	AllowInsecureHTTP bool
 }
 
 // Client talks to Harbor's /api/v2.0 endpoints.
 type Client struct {
-	cfg        Config
-	baseURL    string
-	httpClient *http.Client
+	cfg          Config
+	baseURL      string
+	registryHost string
+	httpClient   *http.Client
 }
 
-// Robot represents a Harbor robot account.
-type Robot struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	Secret    string    `json:"secret,omitempty"`
-	ExpiresAt time.Time `json:"-"`
-}
-
-// Access describes one Harbor permission action on a resource.
-type Access struct {
-	Resource string `json:"resource"`
-	Action   string `json:"action"`
-}
-
-// Permission scopes a set of Access rules to one Harbor project namespace.
-type Permission struct {
-	Kind      string   `json:"kind"`
-	Namespace string   `json:"namespace"`
-	Access    []Access `json:"access"`
-}
-
-// CreateRobotRequest describes a system-level robot scoped to specific projects.
-type CreateRobotRequest struct {
-	Name        string       `json:"name"`
-	Description string       `json:"description,omitempty"`
-	Level       string       `json:"level"`
-	Duration    int64        `json:"duration"`
-	Permissions []Permission `json:"permissions"`
+func refuseRedirect(*http.Request, []*http.Request) error {
+	return ErrRedirectDisallowed
 }
 
 // NewClient creates a Harbor v2 client with defaults applied.
+// Plain http:// URLs are rejected unless cfg.AllowInsecureHTTP is true.
 func NewClient(cfg Config) (*Client, error) {
+	return NewClientWithOptions(cfg, Options{AllowInsecureHTTP: cfg.AllowInsecureHTTP})
+}
+
+// NewClientWithOptions creates a Harbor v2 client with explicit Options.
+func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	if base == "" {
 		return nil, errors.New("harbor URL is required")
 	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("invalid harbor URL %q", base)
+	}
+	allowHTTP := opts.AllowInsecureHTTP || cfg.AllowInsecureHTTP
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if !allowHTTP {
+			return nil, fmt.Errorf("harbor URL %q uses insecure http:// scheme (requires https://)", base)
+		}
+	default:
+		return nil, fmt.Errorf("harbor URL %q must use https:// scheme", base)
+	}
+	cfg.AllowInsecureHTTP = allowHTTP
 	if cfg.PublicProject == "" {
 		cfg.PublicProject = DefaultPublicProject
 	}
@@ -112,16 +131,32 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.RotationThreshold <= 0 || cfg.RotationThreshold >= 1 {
 		cfg.RotationThreshold = DefaultRotationThreshold
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
+	var hc *http.Client
+	if cfg.HTTPClient != nil {
+		cp := *cfg.HTTPClient
+		cp.CheckRedirect = refuseRedirect
+		hc = &cp
+	} else {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConns = defaultIdleConns
+		tr.MaxIdleConnsPerHost = defaultHostConns
+		tr.MaxConnsPerHost = defaultHostConns
 		if cfg.Insecure {
 			//nolint:gosec // explicitly configured via --harbor-insecure
 			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 		}
-		hc = &http.Client{Transport: tr, Timeout: 30 * time.Second}
+		hc = &http.Client{
+			Transport:     tr,
+			Timeout:       defaultHTTPTimeout,
+			CheckRedirect: refuseRedirect,
+		}
 	}
-	return &Client{cfg: cfg, baseURL: base, httpClient: hc}, nil
+	return &Client{
+		cfg:          cfg,
+		baseURL:      base,
+		registryHost: u.Host,
+		httpClient:   hc,
+	}, nil
 }
 
 // Config returns the normalized Harbor configuration.
@@ -130,15 +165,8 @@ func (c *Client) Config() Config { return c.cfg }
 // BaseURL returns the normalized Harbor base URL without a trailing slash.
 func (c *Client) BaseURL() string { return c.baseURL }
 
-// RegistryHost returns the registry host[:port] used as the auth key in dockerconfigjson.
-func (c *Client) RegistryHost() string {
-	u, err := url.Parse(c.baseURL)
-	if err == nil && u.Host != "" {
-		return u.Host
-	}
-	s := strings.TrimPrefix(strings.TrimPrefix(c.baseURL, "https://"), "http://")
-	return strings.TrimRight(s, "/")
-}
+// RegistryHost returns the cached registry host[:port] used as the auth key in dockerconfigjson.
+func (c *Client) RegistryHost() string { return c.registryHost }
 
 // ProjectName returns the Harbor project name for a workspace namespace.
 func (c *Client) ProjectName(namespace string) string {
@@ -147,7 +175,7 @@ func (c *Client) ProjectName(namespace string) string {
 
 // OCIPrefix returns the OCI image prefix for a project (host/project).
 func (c *Client) OCIPrefix(project string) string {
-	return c.RegistryHost() + "/" + project
+	return c.registryHost + "/" + project
 }
 
 // PublicOCIPrefix returns the OCI image prefix for the configured public project.
@@ -155,7 +183,7 @@ func (c *Client) PublicOCIPrefix() string {
 	if c.cfg.PublicProject == "" {
 		return ""
 	}
-	return c.RegistryHost() + "/" + c.cfg.PublicProject
+	return c.registryHost + "/" + c.cfg.PublicProject
 }
 
 // ConsoleURL returns the Harbor Web UI URL for a numeric project ID.
@@ -195,34 +223,9 @@ type harborQuota struct {
 	Hard map[string]int64 `json:"hard"`
 }
 
-// EnsureProjectRequest configures Harbor project creation, ownership checks, and quota sync.
-type EnsureProjectRequest struct {
-	Name              string
-	StorageQuotaBytes int64
-	// Owner is the ownership marker stamped on projects this caller creates.
-	Owner string
-	// AllowAdopt binds to an existing project regardless of its owner marker.
-	AllowAdopt bool
-	// KnownProjectID is the project ID this caller previously reconciled. An
-	// unlabelled project with this ID is re-labelled instead of reported as a
-	// conflict (the label was lost or never written after creation).
-	KnownProjectID int64
-	// ClaimUnlabeled lets the caller claim an unlabelled project it already
-	// provably uses (e.g. robots provisioned by an earlier operator release).
-	ClaimUnlabeled bool
-}
-
-// ProjectInfo describes a reconciled Harbor project.
-type ProjectInfo struct {
-	ProjectID int64
-	Name      string
-	Owner     string
-	Created   bool
-}
-
 // EnsureProject creates a private Harbor project if it does not already exist,
 // enforces ownership via Harbor project-scoped labels, and syncs storage quota.
-func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*ProjectInfo, error) {
+func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*Project, error) {
 	p, found, err := c.getProject(ctx, req.Name)
 	if err != nil {
 		return nil, err
@@ -245,7 +248,7 @@ func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*
 					return nil, err
 				}
 			}
-			return &ProjectInfo{ProjectID: p.ProjectID, Name: p.Name, Owner: req.Owner, Created: true}, nil
+			return &Project{ProjectID: p.ProjectID, Name: p.Name, Owner: req.Owner, Created: true}, nil
 		}
 		// Someone else created it between our lookup and POST: fall through to
 		// the ownership check instead of stamping our label on their project.
@@ -289,7 +292,7 @@ func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*
 			return nil, err
 		}
 	}
-	return &ProjectInfo{ProjectID: p.ProjectID, Name: p.Name, Owner: owner}, nil
+	return &Project{ProjectID: p.ProjectID, Name: p.Name, Owner: owner}, nil
 }
 
 // createProject POSTs a private project; it reports false when the project
@@ -309,7 +312,7 @@ func (c *Client) createProject(ctx context.Context, req EnsureProjectRequest) (b
 	case http.StatusConflict:
 		return false, nil
 	default:
-		return false, fmt.Errorf("create harbor project %q: status %d: %s", req.Name, status, strings.TrimSpace(string(body)))
+		return false, fmt.Errorf("create harbor project %q: status %d: %s", req.Name, status, sanitizeErrorBody(body))
 	}
 }
 
@@ -336,7 +339,7 @@ func (c *Client) getProjectOwnerLabel(ctx context.Context, projectID int64) (str
 	if status != http.StatusOK {
 		return "", fmt.Errorf(
 			"list harbor project %d labels: status %d: %s",
-			projectID, status, strings.TrimSpace(string(body)),
+			projectID, status, sanitizeErrorBody(body),
 		)
 	}
 	var labels []harborLabel
@@ -367,7 +370,7 @@ func (c *Client) setProjectOwnerLabel(ctx context.Context, projectID int64, owne
 	}
 	return fmt.Errorf(
 		"create harbor owner label on project %d: status %d: %s",
-		projectID, status, strings.TrimSpace(string(body)),
+		projectID, status, sanitizeErrorBody(body),
 	)
 }
 
@@ -381,7 +384,7 @@ func (c *Client) syncProjectQuota(ctx context.Context, projectID, storageBytes i
 		return nil
 	}
 	if status != http.StatusOK {
-		return fmt.Errorf("list harbor project %d quotas: status %d: %s", projectID, status, strings.TrimSpace(string(body)))
+		return fmt.Errorf("list harbor project %d quotas: status %d: %s", projectID, status, sanitizeErrorBody(body))
 	}
 	var quotas []harborQuota
 	if err := json.Unmarshal(body, &quotas); err != nil {
@@ -400,7 +403,7 @@ func (c *Client) syncProjectQuota(ctx context.Context, projectID, storageBytes i
 		return err
 	}
 	if uStatus != http.StatusOK && uStatus != http.StatusNoContent {
-		return fmt.Errorf("update harbor quota %d: status %d: %s", q.ID, uStatus, strings.TrimSpace(string(uBody)))
+		return fmt.Errorf("update harbor quota %d: status %d: %s", q.ID, uStatus, sanitizeErrorBody(uBody))
 	}
 	return nil
 }
@@ -428,7 +431,7 @@ func (c *Client) EnsureOIDCGroupMember(ctx context.Context, projectName, groupNa
 	}
 	return fmt.Errorf(
 		"bind harbor oidc group %q on project %q: status %d: %s",
-		groupName, projectName, status, strings.TrimSpace(string(body)),
+		groupName, projectName, status, sanitizeErrorBody(body),
 	)
 }
 
@@ -445,9 +448,9 @@ func (c *Client) DeleteProject(ctx context.Context, name string) error {
 	case http.StatusOK, http.StatusNoContent, http.StatusNotFound:
 		return nil
 	case http.StatusPreconditionFailed:
-		return fmt.Errorf("%w: %q: %s", ErrProjectNotEmpty, name, strings.TrimSpace(string(body)))
+		return fmt.Errorf("%w: %q: %s", ErrProjectNotEmpty, name, sanitizeErrorBody(body))
 	}
-	return fmt.Errorf("delete harbor project %q: status %d: %s", name, status, strings.TrimSpace(string(body)))
+	return fmt.Errorf("delete harbor project %q: status %d: %s", name, status, sanitizeErrorBody(body))
 }
 
 func (c *Client) getProject(ctx context.Context, name string) (*harborProject, bool, error) {
@@ -468,7 +471,7 @@ func (c *Client) getProject(ctx context.Context, name string) (*harborProject, b
 		}
 	}
 	if status != http.StatusOK {
-		return nil, false, fmt.Errorf("get harbor project %q: status %d: %s", name, status, strings.TrimSpace(string(body)))
+		return nil, false, fmt.Errorf("get harbor project %q: status %d: %s", name, status, sanitizeErrorBody(body))
 	}
 	var p harborProject
 	if err := json.Unmarshal(body, &p); err != nil {
@@ -490,12 +493,13 @@ func (c *Client) projectExists(ctx context.Context, name string) (bool, error) {
 	case http.StatusNotFound:
 		return false, nil
 	}
-	return false, fmt.Errorf("check harbor project %q: status %d: %s", name, status, strings.TrimSpace(string(body)))
+	return false, fmt.Errorf("check harbor project %q: status %d: %s", name, status, sanitizeErrorBody(body))
 }
 
 type rawRobot struct {
 	ID        int64  `json:"id"`
 	Name      string `json:"name"`
+	Level     string `json:"level,omitempty"`
 	Secret    string `json:"secret,omitempty"`
 	ExpiresAt int64  `json:"expires_at"`
 }
@@ -503,7 +507,7 @@ type rawRobot struct {
 // CreateRobot creates a Harbor system-level robot account. If a robot with the
 // same short name already exists (409 Conflict), it deletes the stale robot and
 // recreates it so the caller always receives a valid secret.
-func (c *Client) CreateRobot(ctx context.Context, req CreateRobotRequest) (*Robot, error) {
+func (c *Client) CreateRobot(ctx context.Context, req CreateRobotRequest) (*RobotAccount, error) {
 	if req.Level == "" {
 		req.Level = "system"
 	}
@@ -517,7 +521,7 @@ func (c *Client) CreateRobot(ctx context.Context, req CreateRobotRequest) (*Robo
 		return nil, err
 	}
 	if status == http.StatusConflict {
-		if err := c.deleteRobotByName(ctx, req.Name); err != nil {
+		if err := c.deleteRobotByName(ctx, req.Name, req.Level); err != nil {
 			return nil, err
 		}
 		status, body, err = c.doJSON(ctx, http.MethodPost, "/api/v2.0/robots", req)
@@ -526,7 +530,7 @@ func (c *Client) CreateRobot(ctx context.Context, req CreateRobotRequest) (*Robo
 		}
 	}
 	if status != http.StatusCreated && status != http.StatusOK {
-		return nil, fmt.Errorf("create harbor robot %q: status %d: %s", req.Name, status, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("create harbor robot %q: status %d: %s", req.Name, status, sanitizeErrorBody(body))
 	}
 	var rr rawRobot
 	if err := json.Unmarshal(body, &rr); err != nil {
@@ -536,7 +540,7 @@ func (c *Client) CreateRobot(ctx context.Context, req CreateRobotRequest) (*Robo
 	if rr.ExpiresAt > 0 {
 		exp = time.Unix(rr.ExpiresAt, 0).UTC()
 	}
-	return &Robot{
+	return &RobotAccount{
 		ID:        rr.ID,
 		Name:      rr.Name,
 		Secret:    rr.Secret,
@@ -544,24 +548,47 @@ func (c *Client) CreateRobot(ctx context.Context, req CreateRobotRequest) (*Robo
 	}, nil
 }
 
-func (c *Client) deleteRobotByName(ctx context.Context, shortName string) error {
+func matchesExactRobotName(fullName, shortName string) bool {
+	if shortName == "" {
+		return false
+	}
+	if fullName == shortName {
+		return true
+	}
+	if idx := strings.LastIndexAny(fullName, "$+"); idx >= 0 {
+		return fullName[idx+1:] == shortName
+	}
+	return false
+}
+
+func (c *Client) deleteRobotByName(ctx context.Context, shortName, level string) error {
 	q := url.QueryEscape("name=~" + shortName)
-	status, body, err := c.doJSON(ctx, http.MethodGet, "/api/v2.0/robots?page_size=50&q="+q, nil)
-	if err != nil {
-		return err
-	}
-	if status != http.StatusOK {
-		return fmt.Errorf("list harbor robots for %q: status %d: %s", shortName, status, strings.TrimSpace(string(body)))
-	}
-	var list []rawRobot
-	if err := json.Unmarshal(body, &list); err != nil {
-		return fmt.Errorf("decode harbor robot list: %w", err)
-	}
-	for _, r := range list {
-		if r.Name == shortName || strings.HasSuffix(r.Name, "$"+shortName) || strings.HasSuffix(r.Name, "+"+shortName) {
-			if err := c.DeleteRobot(ctx, r.ID); err != nil {
-				return err
+	for page := 1; page <= maxRobotListPages; page++ {
+		path := fmt.Sprintf("/api/v2.0/robots?page=%d&page_size=%d&q=%s", page, robotListPageSize, q)
+		status, body, err := c.doJSON(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			return err
+		}
+		if status != http.StatusOK {
+			return fmt.Errorf("list harbor robots for %q: status %d: %s", shortName, status, sanitizeErrorBody(body))
+		}
+		var list []rawRobot
+		if err := json.Unmarshal(body, &list); err != nil {
+			return fmt.Errorf("decode harbor robot list: %w", err)
+		}
+		if len(list) == 0 {
+			return nil
+		}
+		for _, r := range list {
+			if level != "" && r.Level != "" && r.Level != level {
+				continue
 			}
+			if matchesExactRobotName(r.Name, shortName) {
+				return c.DeleteRobot(ctx, r.ID)
+			}
+		}
+		if len(list) < robotListPageSize {
+			return nil
 		}
 	}
 	return nil
@@ -579,7 +606,7 @@ func (c *Client) DeleteRobot(ctx context.Context, id int64) error {
 	if status == http.StatusNotFound || status == http.StatusOK || status == http.StatusNoContent {
 		return nil
 	}
-	return fmt.Errorf("delete harbor robot %d: status %d: %s", id, status, strings.TrimSpace(string(body)))
+	return fmt.Errorf("delete harbor robot %d: status %d: %s", id, status, sanitizeErrorBody(body))
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (int, []byte, error) {
@@ -614,17 +641,69 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (
 	return resp.StatusCode, data, nil
 }
 
+// sanitizeErrorBody strips control characters, collapses newlines/tabs into single
+// spaces, and truncates upstream HTTP error payloads to at most 512 bytes.
+func sanitizeErrorBody(body []byte) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxErrorBodyBytes))
+	truncated := false
+	prevSpace := false
+	for _, r := range string(trimmed) {
+		var add string
+		var single byte
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			if prevSpace {
+				continue
+			}
+			single = ' '
+			prevSpace = true
+		case r < 0x20 || r == 0x7f:
+			continue
+		case r < 0x80:
+			single = byte(r)
+			prevSpace = r == ' '
+		default:
+			if unicode.IsControl(r) {
+				continue
+			}
+			add = string(r)
+			prevSpace = false
+		}
+		need := 1
+		if add != "" {
+			need = len(add)
+		}
+		if b.Len()+need > maxErrorBodyBytes {
+			truncated = true
+			break
+		}
+		if add != "" {
+			b.WriteString(add)
+		} else {
+			b.WriteByte(single)
+		}
+	}
+	res := strings.TrimSpace(b.String())
+	if truncated {
+		const suffix = "..."
+		if len(res) > maxErrorBodyBytes-len(suffix) {
+			cut := maxErrorBodyBytes - len(suffix)
+			for cut > 0 && !utf8.RuneStart(res[cut]) {
+				cut--
+			}
+			res = res[:cut]
+		}
+		res += suffix
+	}
+	return res
+}
+
 // DockerConfigJSON builds a kubernetes.io/dockerconfigjson payload for a single registry host.
 func DockerConfigJSON(host, username, secret string) ([]byte, error) {
-	auth := base64.StdEncoding.EncodeToString([]byte(username + ":" + secret))
-	doc := map[string]any{
-		"auths": map[string]any{
-			host: map[string]string{
-				"username": username,
-				"password": secret,
-				"auth":     auth,
-			},
-		},
-	}
-	return json.Marshal(doc)
+	return registry.DockerConfigJSON(host, username, secret)
 }

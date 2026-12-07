@@ -101,9 +101,10 @@ func isGenericNonNVIDIAGPUResource(name corev1.ResourceName) bool {
 }
 
 func findGenericNodeGPU(list, allocatable corev1.ResourceList, skipAllocatableZero bool) (corev1.ResourceName, int32) {
-	var names []string
+	var best corev1.ResourceName
+	var bestCount int32
 	for name, q := range list {
-		if q.Value() <= 0 || !isGenericNonNVIDIAGPUResource(name) {
+		if !isGenericNonNVIDIAGPUResource(name) || q.Value() <= 0 {
 			continue
 		}
 		if skipAllocatableZero {
@@ -111,15 +112,12 @@ func findGenericNodeGPU(list, allocatable corev1.ResourceList, skipAllocatableZe
 				continue
 			}
 		}
-		names = append(names, string(name))
+		if best == "" || name < best {
+			best = name
+			bestCount = int32(q.Value())
+		}
 	}
-	if len(names) == 0 {
-		return "", 0
-	}
-	slices.Sort(names)
-	res := corev1.ResourceName(names[0])
-	q := list[res]
-	return res, int32(q.Value())
+	return best, bestCount
 }
 
 // NodeGPUInfo detects the primary GPU extended resource and allocatable count (falling back to Capacity)
@@ -142,6 +140,10 @@ func NodeGPUInfo(n *corev1.Node, extraResources ...string) (resName corev1.Resou
 	}
 	if res, cnt := findGenericNodeGPU(n.Status.Allocatable, n.Status.Allocatable, false); cnt > 0 {
 		return res, cnt
+	}
+	// Short-circuit on probed CPU-only nodes when Allocatable reports no extended GPU resources.
+	if n.Labels[naming.LabelGPUModel] == naming.GPUModelCPU && len(n.Status.Allocatable) > 0 {
+		return "", 0
 	}
 	if res, cnt := findGenericNodeGPU(n.Status.Capacity, n.Status.Allocatable, true); cnt > 0 {
 		return res, cnt
@@ -285,26 +287,33 @@ func nodeHasAnyResource(n *corev1.Node, targets corev1.ResourceList) bool {
 	return false
 }
 
+func detectNodeRDMAResourceInList(list corev1.ResourceList) corev1.ResourceName {
+	if q, ok := list[ResourceRDMA]; ok && q.Value() > 0 {
+		return ResourceRDMA
+	}
+	var best corev1.ResourceName
+	for name, q := range list {
+		if !strings.HasPrefix(string(name), rdmaResourcePrefix) || q.Value() <= 0 {
+			continue
+		}
+		if best == "" || name < best {
+			best = name
+		}
+	}
+	return best
+}
+
 func detectNodeRDMAResource(n *corev1.Node) corev1.ResourceName {
-	for _, list := range []corev1.ResourceList{n.Status.Allocatable, n.Status.Capacity} {
-		if q, ok := list[ResourceRDMA]; ok && q.Value() > 0 {
-			return ResourceRDMA
-		}
-		var names []string
-		for name, q := range list {
-			if q.Value() > 0 && strings.HasPrefix(string(name), rdmaResourcePrefix) {
-				names = append(names, string(name))
-			}
-		}
-		if len(names) > 0 {
-			slices.Sort(names)
-			return corev1.ResourceName(names[0])
-		}
+	if r := detectNodeRDMAResourceInList(n.Status.Allocatable); r != "" {
+		return r
+	}
+	if r := detectNodeRDMAResourceInList(n.Status.Capacity); r != "" {
+		return r
 	}
 	return ResourceRDMA
 }
 
-func resolveRDMASpec(n *corev1.Node, cfg platform.InstanceTypeRDMA) *v1.InstanceTypeRDMASpec {
+func resolveRDMASpecFromSKU(sig nodeSKUSignature, cfg platform.InstanceTypeRDMA) *v1.InstanceTypeRDMASpec {
 	mode := v1.RDMAModeIB
 	if len(cfg.Annotations) > 0 {
 		mode = v1.RDMAModeMultus
@@ -317,7 +326,7 @@ func resolveRDMASpec(n *corev1.Node, cfg platform.InstanceTypeRDMA) *v1.Instance
 	case v1.RDMAModeIB:
 		mode = v1.RDMAModeIB
 	}
-	if override := v1.RDMAMode(strings.TrimSpace(n.Labels[naming.LabelRDMAMode])); override != "" {
+	if override := v1.RDMAMode(sig.rdmaModeOverride); override != "" {
 		switch override {
 		case v1.RDMAModeMultus:
 			if len(cfg.Annotations) > 0 {
@@ -332,8 +341,12 @@ func resolveRDMASpec(n *corev1.Node, cfg platform.InstanceTypeRDMA) *v1.Instance
 	if len(cfg.Resources) > 0 {
 		resources = cfg.Resources.DeepCopy()
 	} else {
+		rdmaRes := sig.rdmaRes
+		if rdmaRes == "" {
+			rdmaRes = ResourceRDMA
+		}
 		resources = corev1.ResourceList{
-			detectNodeRDMAResource(n): *resource.NewQuantity(1, resource.DecimalSI),
+			rdmaRes: *resource.NewQuantity(1, resource.DecimalSI),
 		}
 	}
 
@@ -510,6 +523,132 @@ func ClusterGPUResourceNames(nodes []corev1.Node, extra []string) []string {
 	return out
 }
 
+func pickPrimaryGPUResource(cur, cand string) string {
+	if cand == "" {
+		return cur
+	}
+	if cur == "" || cand < cur {
+		return cand
+	}
+	return cur
+}
+
+func listGPURequestScalar(list corev1.ResourceList, extra []string) (int64, string) {
+	if len(list) == 0 {
+		return 0, ""
+	}
+	var total int64
+	var primary string
+	for k, q := range list {
+		if k == corev1.ResourceCPU || k == corev1.ResourceMemory || k == corev1.ResourceEphemeralStorage {
+			continue
+		}
+		if q.Sign() <= 0 || !IsGPUResourceNameWithExtra(k, extra) {
+			continue
+		}
+		total += q.Value()
+		primary = pickPrimaryGPUResource(primary, string(k))
+	}
+	return total, primary
+}
+
+// PodEffectiveRequestsScalar computes a Pod's effective CPU (millicores), memory (bytes),
+// GPU count, and primary GPU extended resource name matching exact PodRequests semantics
+// (max(sum(containers)+sidecars, each initContainer+preceding sidecars, pod.Spec.Resources)
+// + pod.Spec.Overhead) with zero heap allocations.
+func PodEffectiveRequestsScalar(
+	pod *corev1.Pod, extraGPUResources ...string,
+) (milliCPU, memBytes, gpuCount int64, gpuResource string) {
+	if pod == nil {
+		return 0, 0, 0, ""
+	}
+	for i := range pod.Spec.Containers {
+		reqs := pod.Spec.Containers[i].Resources.Requests
+		if len(reqs) == 0 {
+			continue
+		}
+		if q, ok := reqs[corev1.ResourceCPU]; ok {
+			milliCPU += q.MilliValue()
+		}
+		if q, ok := reqs[corev1.ResourceMemory]; ok {
+			memBytes += q.Value()
+		}
+		if g, res := listGPURequestScalar(reqs, extraGPUResources); g > 0 {
+			gpuCount += g
+			gpuResource = pickPrimaryGPUResource(gpuResource, res)
+		}
+	}
+
+	var sidecarCPU, sidecarMem, sidecarGPU int64
+	for i := range pod.Spec.InitContainers {
+		ic := &pod.Spec.InitContainers[i]
+		reqs := ic.Resources.Requests
+		if len(reqs) == 0 {
+			continue
+		}
+		var cCPU, cMem int64
+		if q, ok := reqs[corev1.ResourceCPU]; ok {
+			cCPU = q.MilliValue()
+		}
+		if q, ok := reqs[corev1.ResourceMemory]; ok {
+			cMem = q.Value()
+		}
+		cGPU, cRes := listGPURequestScalar(reqs, extraGPUResources)
+		if cGPU > 0 {
+			gpuResource = pickPrimaryGPUResource(gpuResource, cRes)
+		}
+		if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			milliCPU += cCPU
+			memBytes += cMem
+			gpuCount += cGPU
+			sidecarCPU += cCPU
+			sidecarMem += cMem
+			sidecarGPU += cGPU
+			continue
+		}
+		if need := sidecarCPU + cCPU; need > milliCPU {
+			milliCPU = need
+		}
+		if need := sidecarMem + cMem; need > memBytes {
+			memBytes = need
+		}
+		if need := sidecarGPU + cGPU; need > gpuCount {
+			gpuCount = need
+		}
+	}
+
+	if pod.Spec.Resources != nil && len(pod.Spec.Resources.Requests) > 0 {
+		reqs := pod.Spec.Resources.Requests
+		if q, ok := reqs[corev1.ResourceCPU]; ok && q.MilliValue() > milliCPU {
+			milliCPU = q.MilliValue()
+		}
+		if q, ok := reqs[corev1.ResourceMemory]; ok && q.Value() > memBytes {
+			memBytes = q.Value()
+		}
+		if g, res := listGPURequestScalar(reqs, extraGPUResources); g > 0 {
+			if g > gpuCount {
+				gpuCount = g
+			}
+			gpuResource = pickPrimaryGPUResource(gpuResource, res)
+		}
+	}
+
+	if len(pod.Spec.Overhead) > 0 {
+		if q, ok := pod.Spec.Overhead[corev1.ResourceCPU]; ok {
+			milliCPU += q.MilliValue()
+		}
+		if q, ok := pod.Spec.Overhead[corev1.ResourceMemory]; ok {
+			memBytes += q.Value()
+		}
+		if g, res := listGPURequestScalar(pod.Spec.Overhead, extraGPUResources); g > 0 {
+			gpuCount += g
+			gpuResource = pickPrimaryGPUResource(gpuResource, res)
+		}
+	}
+
+	return milliCPU, memBytes, gpuCount, gpuResource
+}
+
 // PodEffectiveRequests returns a pod's effective GPU, milliCPU, and memory byte requests.
 func PodEffectiveRequests(p *corev1.Pod) (gpu int32, milliCPU, memBytes int64) {
 	return PodEffectiveRequestsWithExtra(p)
@@ -518,24 +657,11 @@ func PodEffectiveRequests(p *corev1.Pod) (gpu int32, milliCPU, memBytes int64) {
 // PodEffectiveRequestsWithExtra returns a pod's effective GPU, milliCPU, and memory byte
 // requests, recognizing extra configured GPU extended resource names.
 func PodEffectiveRequestsWithExtra(p *corev1.Pod, extraGPUs ...string) (gpu int32, milliCPU, memBytes int64) {
-	reqs := PodRequests(p)
-	var gpuSum int64
-	for k, q := range reqs {
-		if IsGPUResourceNameWithExtra(k, extraGPUs) && q.Sign() > 0 {
-			val := q.Value()
-			if val > math.MaxInt32-gpuSum {
-				gpuSum = math.MaxInt32
-			} else {
-				gpuSum += val
-			}
-		}
-	}
-	gpu = int32(gpuSum)
-	if q, ok := reqs[corev1.ResourceCPU]; ok {
-		milliCPU = q.MilliValue()
-	}
-	if q, ok := reqs[corev1.ResourceMemory]; ok {
-		memBytes = q.Value()
+	milliCPU, memBytes, gpuCount, _ := PodEffectiveRequestsScalar(p, extraGPUs...)
+	if gpuCount > math.MaxInt32 {
+		gpu = math.MaxInt32
+	} else {
+		gpu = int32(gpuCount)
 	}
 	return gpu, milliCPU, memBytes
 }
@@ -566,11 +692,13 @@ func CPUSliceCounts(maxCPU int32) []int32 {
 }
 
 func usableCPUAndMemoryGiB(n *corev1.Node, cfg platform.InstanceTypes) (cpuCores, memGiB int32) {
-	rawMilli := NodeResource(n, corev1.ResourceCPU) * milliCore
-	rawMem := NodeResource(n, corev1.ResourceMemory)
+	var rawMilli int64
 	if q, ok := n.Status.Allocatable[corev1.ResourceCPU]; ok && q.MilliValue() > 0 {
 		rawMilli = q.MilliValue()
+	} else {
+		rawMilli = NodeResource(n, corev1.ResourceCPU) * milliCore
 	}
+	rawMem := NodeResource(n, corev1.ResourceMemory)
 	resMilli := cfg.Reserved.CPU.MilliValue()
 	resMem := cfg.Reserved.Memory.Value()
 	if rawMilli > resMilli {
@@ -584,65 +712,89 @@ func usableCPUAndMemoryGiB(n *corev1.Node, cfg platform.InstanceTypes) (cpuCores
 	return cpuCores, memGiB
 }
 
-func gpuSlugFromResourceName(res corev1.ResourceName) string {
-	vendor, device, ok := strings.Cut(string(res), "/")
-	if !ok {
-		return naming.GPUSlug(string(res))
-	}
-	if device != "" && !strings.EqualFold(device, "gpu") {
-		return naming.GPUSlug(device)
-	}
-	if prefix, _, hasDot := strings.Cut(vendor, "."); hasDot && prefix != "" {
-		return naming.SanitizeName(prefix)
-	}
-	return naming.GPUSlug(vendor)
+type nodeSKUSignature struct {
+	cpuCores         int32
+	memGiB           int32
+	gpuRes           corev1.ResourceName
+	gpuCount         int32
+	rawGPUModel      string
+	hasRDMA          bool
+	rdmaModeOverride string
+	rdmaRes          corev1.ResourceName
+	cpuLabelKey      string
+	cpuRawModel      string
 }
 
-// InstanceTypesForNode derives standard sliced InstanceType specs for node,
-// deducting platform system reservations when node capacity exceeds them.
-func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
-	return InstanceTypesForNodeWithGPU(n, cfg, platform.GPUConfig{})
-}
-
-// InstanceTypesForNodeWithGPU derives standard sliced InstanceType specs for node,
-// recognizing platform-configured multi-vendor GPU extended resources.
-// Non-NVIDIA GPU nodes set spec.gpuModel to the extended resource name verbatim so
-// GPUResourceName and ResourceList project the vendor resource key accurately.
-func InstanceTypesForNodeWithGPU(
+func computeNodeSKUSignature(
 	n *corev1.Node, cfg platform.InstanceTypes, gpuCfg platform.GPUConfig,
-) []*v1.InstanceType {
+) (nodeSKUSignature, bool) {
 	if !IsComputeNode(n) {
-		return nil
+		return nodeSKUSignature{}, false
 	}
 	cpuCores, memGiB := usableCPUAndMemoryGiB(n, cfg)
 	gpuRes, gpuCount := NodeGPUInfo(n, gpuCfg.ResourceNames...)
-
 	if gpuCount > 0 {
-		rawModel := NodeGPUModel(n)
+		hasRDMA := NodeHasRDMA(n) || nodeHasAnyResource(n, cfg.RDMA.Resources)
+		var rdmaOverride string
+		var rdmaRes corev1.ResourceName
+		if hasRDMA {
+			rdmaOverride = strings.TrimSpace(n.Labels[naming.LabelRDMAMode])
+			if len(cfg.RDMA.Resources) == 0 {
+				rdmaRes = detectNodeRDMAResource(n)
+			}
+		}
+		return nodeSKUSignature{
+			cpuCores:         cpuCores,
+			memGiB:           memGiB,
+			gpuRes:           gpuRes,
+			gpuCount:         gpuCount,
+			rawGPUModel:      NodeGPUModel(n),
+			hasRDMA:          hasRDMA,
+			rdmaModeOverride: rdmaOverride,
+			rdmaRes:          rdmaRes,
+		}, true
+	}
+	if NodeHasGPUIdentity(n) {
+		return nodeSKUSignature{}, false
+	}
+	var cpuLabelKey, cpuRawModel string
+	if cfg.IncludeCPUModelInName {
+		cpuLabelKey, cpuRawModel = NodeCPUModel(n)
+	}
+	return nodeSKUSignature{
+		cpuCores:    cpuCores,
+		memGiB:      memGiB,
+		cpuLabelKey: cpuLabelKey,
+		cpuRawModel: cpuRawModel,
+	}, true
+}
+
+func instanceTypesForSKU(sig nodeSKUSignature, cfg platform.InstanceTypes) []*v1.InstanceType {
+	if sig.gpuCount > 0 {
+		rawModel := sig.rawGPUModel
 		specGPUModel := rawModel
 		slug := naming.GPUSlug(rawModel)
 		displayModel := rawModel
-		if gpuRes != ResourceGPU {
-			specGPUModel = string(gpuRes)
+		if sig.gpuRes != ResourceGPU {
+			specGPUModel = string(sig.gpuRes)
 			if rawModel == "" {
-				slug = gpuSlugFromResourceName(gpuRes)
-				displayModel = string(gpuRes)
+				slug = naming.GPUSlugFromResourceName(string(sig.gpuRes))
+				displayModel = string(sig.gpuRes)
 			}
 		} else if displayModel == "" {
 			displayModel = strings.ToUpper(slug)
 		}
-		hasRDMA := NodeHasRDMA(n) || nodeHasAnyResource(n, cfg.RDMA.Resources)
-		gpuSlices := GPUSliceCounts(gpuCount)
+		gpuSlices := GPUSliceCounts(sig.gpuCount)
 		out := make([]*v1.InstanceType, 0, len(gpuSlices))
 		for _, count := range gpuSlices {
 			g := count
-			sliceCPU := max(cpuCores*count/gpuCount, 1)
-			sliceMem := max(memGiB*count/gpuCount, 1)
+			sliceCPU := max(sig.cpuCores*count/sig.gpuCount, 1)
+			sliceMem := max(sig.memGiB*count/sig.gpuCount, 1)
 			name := fmt.Sprintf("gpu-%s-%dx", slug, count)
 			display := fmt.Sprintf("%d×%s (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
 			var rdmaSpec *v1.InstanceTypeRDMASpec
-			if hasRDMA && count == gpuCount {
-				rdmaSpec = resolveRDMASpec(n, cfg.RDMA)
+			if sig.hasRDMA && count == sig.gpuCount {
+				rdmaSpec = resolveRDMASpecFromSKU(sig, cfg.RDMA)
 			}
 			out = append(out, &v1.InstanceType{
 				ObjectMeta: metav1.ObjectMeta{
@@ -664,28 +816,21 @@ func InstanceTypesForNodeWithGPU(
 		return out
 	}
 
-	if NodeHasGPUIdentity(n) {
-		return nil
-	}
-
-	cpuSlices := CPUSliceCounts(cpuCores)
-	var cpuLabelKey, cpuRawModel, cpuSlug string
-	if cfg.IncludeCPUModelInName {
-		cpuLabelKey, cpuRawModel = NodeCPUModel(n)
-		if cpuRawModel != "" {
-			cpuSlug = naming.SanitizeName(cpuRawModel)
-		}
+	cpuSlices := CPUSliceCounts(sig.cpuCores)
+	var cpuSlug string
+	if sig.cpuRawModel != "" {
+		cpuSlug = naming.SanitizeName(sig.cpuRawModel)
 	}
 	out := make([]*v1.InstanceType, 0, len(cpuSlices))
 	for _, c := range cpuSlices {
-		sliceMem := max(memGiB*c/cpuCores, 1)
+		sliceMem := max(sig.memGiB*c/sig.cpuCores, 1)
 		name := fmt.Sprintf("cpu-%dc%dg", c, sliceMem)
 		display := fmt.Sprintf("CPU %dC / %dGi", c, sliceMem)
 		var selector map[string]string
 		if cpuSlug != "" {
 			name = fmt.Sprintf("cpu-%s-%dc%dg", cpuSlug, c, sliceMem)
-			display = fmt.Sprintf("CPU %s %dC / %dGi", cpuRawModel, c, sliceMem)
-			selector = map[string]string{cpuLabelKey: cpuRawModel}
+			display = fmt.Sprintf("CPU %s %dC / %dGi", sig.cpuRawModel, c, sliceMem)
+			selector = map[string]string{sig.cpuLabelKey: sig.cpuRawModel}
 		}
 		out = append(out, &v1.InstanceType{
 			ObjectMeta: metav1.ObjectMeta{
@@ -705,22 +850,51 @@ func InstanceTypesForNodeWithGPU(
 	return out
 }
 
+// InstanceTypesForNode derives standard sliced InstanceType specs for node,
+// deducting platform system reservations when node capacity exceeds them.
+func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
+	return InstanceTypesForNodeWithGPU(n, cfg, platform.GPUConfig{})
+}
+
+// InstanceTypesForNodeWithGPU derives standard sliced InstanceType specs for node,
+// recognizing platform-configured multi-vendor GPU extended resources.
+// Non-NVIDIA GPU nodes set spec.gpuModel to the extended resource name verbatim so
+// GPUResourceName and ResourceList project the vendor resource key accurately.
+func InstanceTypesForNodeWithGPU(
+	n *corev1.Node, cfg platform.InstanceTypes, gpuCfg platform.GPUConfig,
+) []*v1.InstanceType {
+	sig, ok := computeNodeSKUSignature(n, cfg, gpuCfg)
+	if !ok {
+		return nil
+	}
+	return instanceTypesForSKU(sig, cfg)
+}
+
 // SynthesizeInstanceTypesFromNodes deduplicates and sorts derived InstanceType specs across nodes.
 func SynthesizeInstanceTypesFromNodes(nodes []*corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
 	return SynthesizeInstanceTypesFromNodesWithGPU(nodes, cfg, platform.GPUConfig{})
 }
 
-// SynthesizeInstanceTypesFromNodesWithGPU deduplicates and sorts derived InstanceType specs
-// across nodes using multi-vendor GPU configuration.
+// SynthesizeInstanceTypesFromNodesWithGPU deduplicates nodes by hardware SKU signature
+// before allocating InstanceType specs, then deduplicates and sorts derived specs across nodes.
 func SynthesizeInstanceTypesFromNodesWithGPU(
 	nodes []*corev1.Node, cfg platform.InstanceTypes, gpuCfg platform.GPUConfig,
 ) []*v1.InstanceType {
 	if len(nodes) == 0 {
 		return nil
 	}
-	byName := map[string]*v1.InstanceType{}
+	seenSKU := make(map[nodeSKUSignature]struct{}, 16)
+	byName := make(map[string]*v1.InstanceType, 32)
 	for _, n := range nodes {
-		for _, it := range InstanceTypesForNodeWithGPU(n, cfg, gpuCfg) {
+		sig, ok := computeNodeSKUSignature(n, cfg, gpuCfg)
+		if !ok {
+			continue
+		}
+		if _, dup := seenSKU[sig]; dup {
+			continue
+		}
+		seenSKU[sig] = struct{}{}
+		for _, it := range instanceTypesForSKU(sig, cfg) {
 			if cur, exists := byName[it.Name]; !exists || (cur.Spec.RDMA == nil && it.Spec.RDMA != nil) {
 				byName[it.Name] = it
 			}

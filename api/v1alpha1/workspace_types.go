@@ -176,7 +176,7 @@ type WorkspaceSpotQuota struct {
 // WorkspaceComputeSpec groups all Kueue compute-queue configuration of a Workspace:
 // ondemand enablement, guaranteed per-family quotas, and the opportunistic Spot tier.
 // +kubebuilder:validation:XValidation:rule="!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)",message="at least one of ondemand or spot queue must be enabled"
-// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'ondemand' && (!has(self.ondemandEnabled) || self.ondemandEnabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="spec.compute.defaultQueue must select an enabled ondemand or spot queue"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'ondemand' && (!has(self.ondemandEnabled) || self.ondemandEnabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="defaultQueue must select an enabled ondemand or spot queue"
 // +kubebuilder:validation:XValidation:rule="!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.guarantees) && size(self.guarantees) > 0)",message="guarantees cannot be configured when ondemandEnabled is false"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="maxExecutionTime must be a positive duration of at least 1s"
 type WorkspaceComputeSpec struct {
@@ -243,7 +243,7 @@ const (
 )
 
 // WorkspaceNetworkSpec configures network isolation, outbound egress, and gateway access mode.
-// +kubebuilder:validation:XValidation:rule="self.egressMode != 'DenyAll' || (!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0)",message="egressAllowCIDRs and egressAllowDomains must be empty when egressMode is DenyAll"
+// +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0))",message="egressAllowCIDRs and egressAllowDomains must be empty when egressMode is DenyAll"
 type WorkspaceNetworkSpec struct {
 	// isolateCrossWorkspace blocks east-west traffic between distinct Workspaces (defaults to true when nil).
 	// +optional
@@ -396,8 +396,8 @@ type WorkspaceObservabilityStatus struct {
 
 // NamespaceMetadataSpec declares custom labels and annotations propagated to the
 // Workspace's managed Kubernetes Namespace.
-// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/'))",message="namespaceMetadata.labels must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, or obs.scclabs.dev keys"
-// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/'))",message="namespaceMetadata.annotations must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, or obs.scclabs.dev keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/') && !k.startsWith('gateway.scclabs.dev/'))",message="namespaceMetadata.labels must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev, or gateway.scclabs.dev keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/') && !k.startsWith('gateway.scclabs.dev/'))",message="namespaceMetadata.annotations must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev, or gateway.scclabs.dev keys"
 type NamespaceMetadataSpec struct {
 	// labels are custom labels merged onto the Workspace's managed Namespace.
 	// +optional
@@ -410,6 +410,7 @@ type NamespaceMetadataSpec struct {
 }
 
 // WorkspaceSpec defines the desired state of Workspace.
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.namespace) ? ” : oldSelf.namespace) == (!has(self.namespace) ? ” : self.namespace)",message="spec.namespace is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !has(oldSelf.registry.project)) == (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project)",message="spec.registry.project is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace) == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)",message="spec.adoptExistingNamespace is immutable"
 type WorkspaceSpec struct {
@@ -422,7 +423,6 @@ type WorkspaceSpec struct {
 	// +optional
 	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec.namespace is immutable"
 	// +kubebuilder:validation:XValidation:rule="!self.endsWith('-build')",message="spec.namespace must not end with reserved '-build' suffix"
 	Namespace string `json:"namespace,omitempty"`
 	// adoptExistingNamespace explicitly permits adopting a pre-existing Namespace

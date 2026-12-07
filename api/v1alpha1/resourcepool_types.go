@@ -151,6 +151,14 @@ type ResourcePoolStatus struct {
 	// +listType=map
 	// +listMapKey=node
 	NodeSlots []ResourcePoolNodeSlot `json:"nodeSlots,omitempty"`
+	// freeGPUBuckets aggregates the number of schedulable nodes by discrete free GPU
+	// count bucket (e.g. "0", "1", "2", "4", "8") so large pools remain compact under etcd limits.
+	// +optional
+	FreeGPUBuckets map[string]int32 `json:"freeGPUBuckets,omitempty"`
+	// nodeSlotsTruncated reports that nodeSlots was capped to keep the ResourcePool status
+	// safely below etcd's object size limit; consult freeGPUBuckets for cluster-wide counts.
+	// +optional
+	NodeSlotsTruncated bool `json:"nodeSlotsTruncated,omitempty"`
 	// schedulableNodes counts Ready, uncordoned nodes without warming taints.
 	// +optional
 	SchedulableNodes int32 `json:"schedulableNodes,omitempty"`

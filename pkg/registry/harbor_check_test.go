@@ -15,8 +15,8 @@ var _ registry.Provider = (*harbor.Client)(nil)
 
 type fakeProvider struct {
 	cfg        registry.Config
-	projects   map[string]registry.ProjectInfo
-	robots     map[int64]registry.Robot
+	projects   map[string]registry.Project
+	robots     map[int64]registry.RobotAccount
 	nextID     int64
 	oidcGroups map[string][]string
 }
@@ -33,7 +33,7 @@ func (f *fakeProvider) ProjectAPIURL(project string) string {
 	return "https://registry.example.com/api/v2.0/projects/" + project
 }
 
-func (f *fakeProvider) EnsureProject(_ context.Context, req registry.EnsureProjectRequest) (*registry.ProjectInfo, error) {
+func (f *fakeProvider) EnsureProject(_ context.Context, req registry.EnsureProjectRequest) (*registry.Project, error) {
 	if p, ok := f.projects[req.Name]; ok {
 		if req.Owner != "" && p.Owner != req.Owner && !req.AllowAdopt {
 			return nil, registry.ErrProjectConflict
@@ -41,7 +41,7 @@ func (f *fakeProvider) EnsureProject(_ context.Context, req registry.EnsureProje
 		return &p, nil
 	}
 	f.nextID++
-	p := registry.ProjectInfo{ProjectID: f.nextID, Name: req.Name, Owner: req.Owner, Created: true}
+	p := registry.Project{ProjectID: f.nextID, Name: req.Name, Owner: req.Owner, Created: true}
 	f.projects[req.Name] = p
 	return &p, nil
 }
@@ -64,9 +64,9 @@ func (f *fakeProvider) DeleteProject(_ context.Context, name string) error {
 	return nil
 }
 
-func (f *fakeProvider) CreateRobot(_ context.Context, req registry.CreateRobotRequest) (*registry.Robot, error) {
+func (f *fakeProvider) CreateRobot(_ context.Context, req registry.CreateRobotRequest) (*registry.RobotAccount, error) {
 	f.nextID++
-	r := registry.Robot{
+	r := registry.RobotAccount{
 		ID:        f.nextID,
 		Name:      "robot$" + req.Name,
 		Secret:    "s3cr3t",
@@ -84,8 +84,8 @@ func (f *fakeProvider) DeleteRobot(_ context.Context, id int64) error {
 func TestRegistryProviderInterfaceAndDockerConfigJSON(t *testing.T) {
 	var p registry.Provider = &fakeProvider{
 		cfg:        registry.Config{PublicProject: "public"},
-		projects:   map[string]registry.ProjectInfo{},
-		robots:     map[int64]registry.Robot{},
+		projects:   map[string]registry.Project{},
+		robots:     map[int64]registry.RobotAccount{},
 		oidcGroups: map[string][]string{},
 	}
 
@@ -101,7 +101,14 @@ func TestRegistryProviderInterfaceAndDockerConfigJSON(t *testing.T) {
 	if err != nil || !found || owner != "cluster/ws-a" {
 		t.Fatalf("ProjectOwner = (%q, %v, %v)", owner, found, err)
 	}
-	robot, err := p.CreateRobot(ctx, registry.CreateRobotRequest{Name: "team-a-pull-a"})
+	robot, err := p.CreateRobot(ctx, registry.CreateRobotRequest{
+		Name: "team-a-pull-a",
+		Permissions: []registry.RobotPermission{{
+			Kind:      "project",
+			Namespace: "team-a",
+			Access:    []registry.RobotAccess{{Resource: "repository", Action: "pull"}},
+		}},
+	})
 	if err != nil || robot.ID <= 0 || robot.Secret == "" {
 		t.Fatalf("CreateRobot = (%+v, %v)", robot, err)
 	}
@@ -131,5 +138,26 @@ func TestRegistryProviderInterfaceAndDockerConfigJSON(t *testing.T) {
 	var provider registry.Provider = hc
 	if got := provider.OCIPrefix("team-a"); got != "harbor.example.com/team-a" {
 		t.Fatalf("OCIPrefix = %q, want harbor.example.com/team-a", got)
+	}
+}
+
+func TestIsNil(t *testing.T) {
+	if !registry.IsNil(nil) {
+		t.Fatal("expected IsNil(nil) == true")
+	}
+	var typedNilHarbor *harbor.Client
+	if !registry.IsNil(typedNilHarbor) {
+		t.Fatal("expected IsNil((*harbor.Client)(nil)) == true")
+	}
+	var typedNilFake *fakeProvider
+	if !registry.IsNil(typedNilFake) {
+		t.Fatal("expected IsNil((*fakeProvider)(nil)) == true")
+	}
+	hc, err := harbor.NewClient(registry.Config{URL: "https://harbor.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registry.IsNil(hc) {
+		t.Fatal("expected IsNil(non-nil *harbor.Client) == false")
 	}
 }
