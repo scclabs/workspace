@@ -29,10 +29,13 @@ const (
 	// ResourceRDMA is the default RDMA device plugin resource name.
 	ResourceRDMA corev1.ResourceName = "rdma/hca"
 
-	rdmaResourcePrefix = "rdma/"
-	valueTrue          = "true"
-	milliCore          = int64(1000)
-	gib                = int64(1) << 30
+	rdmaResourcePrefix   = "rdma/"
+	migResourcePrefix    = "nvidia.com/mig-"
+	ascendResourcePrefix = "huawei.com/Ascend"
+	gpuResourceSuffix    = "/gpu"
+	valueTrue            = "true"
+	milliCore            = int64(1000)
+	gib                  = int64(1) << 30
 )
 
 // IsComputeNode reports whether node is an active non-control-plane compute node.
@@ -75,18 +78,89 @@ func NodeHasTaintKey(n *corev1.Node, key string) bool {
 	return false
 }
 
-// NodeGPUCount returns the allocatable NVIDIA GPU count (falling back to Capacity).
-func NodeGPUCount(n *corev1.Node) int32 {
+func nodeExplicitResourceCount(n *corev1.Node, name corev1.ResourceName) (int32, bool) {
+	if q, ok := n.Status.Allocatable[name]; ok {
+		if q.Value() > 0 {
+			return int32(q.Value()), true
+		}
+		return 0, true
+	}
+	if q, ok := n.Status.Capacity[name]; ok && q.Value() > 0 {
+		return int32(q.Value()), true
+	}
+	return 0, false
+}
+
+func isGenericNonNVIDIAGPUResource(name corev1.ResourceName) bool {
+	if name == ResourceGPU {
+		return false
+	}
+	s := string(name)
+	return (len(s) > len(gpuResourceSuffix) && strings.HasSuffix(s, gpuResourceSuffix)) ||
+		strings.HasPrefix(s, ascendResourcePrefix)
+}
+
+func findGenericNodeGPU(list, allocatable corev1.ResourceList, skipAllocatableZero bool) (corev1.ResourceName, int32) {
+	var names []string
+	for name, q := range list {
+		if q.Value() <= 0 || !isGenericNonNVIDIAGPUResource(name) {
+			continue
+		}
+		if skipAllocatableZero {
+			if _, present := allocatable[name]; present {
+				continue
+			}
+		}
+		names = append(names, string(name))
+	}
+	if len(names) == 0 {
+		return "", 0
+	}
+	slices.Sort(names)
+	res := corev1.ResourceName(names[0])
+	q := list[res]
+	return res, int32(q.Value())
+}
+
+// NodeGPUInfo detects the primary GPU extended resource and allocatable count (falling back to Capacity)
+// on a node. Precedence: nvidia.com/gpu, then configured extraResources, then generic */gpu or huawei.com/Ascend*.
+func NodeGPUInfo(n *corev1.Node, extraResources ...string) (resName corev1.ResourceName, count int32) {
 	if n == nil {
-		return 0
+		return "", 0
 	}
-	if q, ok := n.Status.Allocatable[ResourceGPU]; ok {
-		return int32(q.Value())
+	if cnt, present := nodeExplicitResourceCount(n, ResourceGPU); present && cnt > 0 {
+		return ResourceGPU, cnt
 	}
-	if q, ok := n.Status.Capacity[ResourceGPU]; ok {
-		return int32(q.Value())
+	for _, raw := range extraResources {
+		res := corev1.ResourceName(strings.TrimSpace(raw))
+		if res == "" || res == ResourceGPU {
+			continue
+		}
+		if cnt, present := nodeExplicitResourceCount(n, res); present && cnt > 0 {
+			return res, cnt
+		}
 	}
-	return 0
+	if res, cnt := findGenericNodeGPU(n.Status.Allocatable, n.Status.Allocatable, false); cnt > 0 {
+		return res, cnt
+	}
+	if res, cnt := findGenericNodeGPU(n.Status.Capacity, n.Status.Allocatable, true); cnt > 0 {
+		return res, cnt
+	}
+	return "", 0
+}
+
+// NodeGPUCount returns the allocatable GPU count (falling back to Capacity),
+// checking NVIDIA GPUs first and generic non-NVIDIA GPU resources next.
+func NodeGPUCount(n *corev1.Node) int32 {
+	_, count := NodeGPUInfo(n)
+	return count
+}
+
+// NodeGPUCountWithExtra returns the allocatable GPU count (falling back to Capacity),
+// also checking platform-configured extended GPU resource names.
+func NodeGPUCountWithExtra(n *corev1.Node, extraResources ...string) int32 {
+	_, count := NodeGPUInfo(n, extraResources...)
+	return count
 }
 
 // FirstNodeLabel returns the first non-empty label value for candidate keys.
@@ -107,6 +181,8 @@ func NodeGPUModel(n *corev1.Node) string {
 	return FirstNodeLabel(n.Labels,
 		naming.LabelGPUProduct,
 		"gpu.nvidia.com/model",
+		"amd.com/gpu.product-name",
+		"huawei.com/ascend-type",
 		"accelerator",
 		"workspace.scclabs.dev/gpu-type",
 	)
@@ -290,13 +366,19 @@ func NodeResource(n *corev1.Node, name corev1.ResourceName) int64 {
 // NodeWarmingReady reports whether a newly joined node has passed readiness
 // and hardware capability checks (GPU device plugin & RDMA HCA when required).
 func NodeWarmingReady(n *corev1.Node, pool *v1.ResourcePool) bool {
+	return NodeWarmingReadyWithGPU(n, pool)
+}
+
+// NodeWarmingReadyWithGPU reports whether a newly joined node has passed readiness
+// and hardware capability checks, recognizing configured extra GPU resource names.
+func NodeWarmingReadyWithGPU(n *corev1.Node, pool *v1.ResourcePool, extraGPUs ...string) bool {
 	if !NodeReady(n) || n.Spec.Unschedulable {
 		return false
 	}
 	if pool != nil && pool.Spec.RDMA && !NodeHasRDMA(n) {
 		return false
 	}
-	if (NodeGPUModel(n) != "" || n.Labels["gpu.nvidia.com/class"] != "") && NodeGPUCount(n) <= 0 {
+	if (NodeGPUModel(n) != "" || n.Labels["gpu.nvidia.com/class"] != "") && NodeGPUCountWithExtra(n, extraGPUs...) <= 0 {
 		return false
 	}
 	return true
@@ -345,17 +427,101 @@ func PodRequests(p *corev1.Pod) corev1.ResourceList {
 	return reqs
 }
 
-// IsGPUResourceName reports whether name is a GPU extended resource (e.g. nvidia.com/gpu, amd.com/gpu).
+// IsMIGResourceName reports whether name is an NVIDIA MIG device plugin resource (nvidia.com/mig-*).
+func IsMIGResourceName(name corev1.ResourceName) bool {
+	return strings.HasPrefix(string(name), migResourcePrefix)
+}
+
+// IsNVIDIAGPUResource reports whether name is a full NVIDIA GPU or MIG resource.
+func IsNVIDIAGPUResource(name corev1.ResourceName) bool {
+	return name == ResourceGPU || IsMIGResourceName(name)
+}
+
+// IsGPUResourceName reports whether name is a GPU extended resource
+// (e.g. nvidia.com/gpu, amd.com/gpu, huawei.com/Ascend910).
 func IsGPUResourceName(name corev1.ResourceName) bool {
-	return name == ResourceGPU || strings.HasSuffix(string(name), "/gpu")
+	return IsGPUResourceNameWithExtra(name, nil)
+}
+
+// IsGPUResourceNameWithExtra reports whether name is a GPU extended resource,
+// matching nvidia.com/gpu, */gpu, huawei.com/Ascend*, or any entry in extra
+// (including explicit nvidia.com/mig-* names or trailing "*" prefix patterns).
+func IsGPUResourceNameWithExtra(name corev1.ResourceName, extra []string) bool {
+	s := string(name)
+	if s == "" {
+		return false
+	}
+	if name == ResourceGPU ||
+		(len(s) > len(gpuResourceSuffix) && strings.HasSuffix(s, gpuResourceSuffix)) ||
+		strings.HasPrefix(s, ascendResourcePrefix) {
+		return true
+	}
+	for _, raw := range extra {
+		e := strings.TrimSpace(raw)
+		if e == "" {
+			continue
+		}
+		if prefix, ok := strings.CutSuffix(e, "*"); ok {
+			if strings.HasPrefix(s, prefix) {
+				return true
+			}
+			continue
+		}
+		if s == e {
+			return true
+		}
+	}
+	return false
+}
+
+// ClusterGPUResourceNames collects distinct GPU extended resource names across cluster
+// nodes and configured extras so Kueue ClusterQueues and Cohorts cover multi-vendor GPUs.
+// Always falls back to ["nvidia.com/gpu"] when no GPU resources are discovered.
+func ClusterGPUResourceNames(nodes []corev1.Node, extra []string) []string {
+	seen := map[string]bool{}
+	for _, raw := range extra {
+		e := strings.TrimSpace(raw)
+		if e != "" && !strings.HasSuffix(e, "*") {
+			seen[e] = true
+		}
+	}
+	addList := func(list corev1.ResourceList) {
+		for name, q := range list {
+			if q.Sign() <= 0 {
+				continue
+			}
+			if IsGPUResourceNameWithExtra(name, extra) || IsMIGResourceName(name) {
+				seen[string(name)] = true
+			}
+		}
+	}
+	for i := range nodes {
+		addList(nodes[i].Status.Allocatable)
+		addList(nodes[i].Status.Capacity)
+	}
+	if len(seen) == 0 {
+		seen[string(ResourceGPU)] = true
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // PodEffectiveRequests returns a pod's effective GPU, milliCPU, and memory byte requests.
 func PodEffectiveRequests(p *corev1.Pod) (gpu int32, milliCPU, memBytes int64) {
+	return PodEffectiveRequestsWithExtra(p)
+}
+
+// PodEffectiveRequestsWithExtra returns a pod's effective GPU, milliCPU, and memory byte
+// requests, recognizing extra configured GPU extended resource names.
+func PodEffectiveRequestsWithExtra(p *corev1.Pod, extraGPUs ...string) (gpu int32, milliCPU, memBytes int64) {
 	reqs := PodRequests(p)
 	var gpuSum int64
 	for k, q := range reqs {
-		if IsGPUResourceName(k) && q.Sign() > 0 {
+		if IsGPUResourceNameWithExtra(k, extraGPUs) && q.Sign() > 0 {
 			val := q.Value()
 			if val > math.MaxInt32-gpuSum {
 				gpuSum = math.MaxInt32
@@ -418,18 +584,53 @@ func usableCPUAndMemoryGiB(n *corev1.Node, cfg platform.InstanceTypes) (cpuCores
 	return cpuCores, memGiB
 }
 
+func gpuSlugFromResourceName(res corev1.ResourceName) string {
+	vendor, device, ok := strings.Cut(string(res), "/")
+	if !ok {
+		return naming.GPUSlug(string(res))
+	}
+	if device != "" && !strings.EqualFold(device, "gpu") {
+		return naming.GPUSlug(device)
+	}
+	if prefix, _, hasDot := strings.Cut(vendor, "."); hasDot && prefix != "" {
+		return naming.SanitizeName(prefix)
+	}
+	return naming.GPUSlug(vendor)
+}
+
 // InstanceTypesForNode derives standard sliced InstanceType specs for node,
 // deducting platform system reservations when node capacity exceeds them.
 func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
+	return InstanceTypesForNodeWithGPU(n, cfg, platform.GPUConfig{})
+}
+
+// InstanceTypesForNodeWithGPU derives standard sliced InstanceType specs for node,
+// recognizing platform-configured multi-vendor GPU extended resources.
+// Non-NVIDIA GPU nodes set spec.gpuModel to the extended resource name verbatim so
+// GPUResourceName and ResourceList project the vendor resource key accurately.
+func InstanceTypesForNodeWithGPU(
+	n *corev1.Node, cfg platform.InstanceTypes, gpuCfg platform.GPUConfig,
+) []*v1.InstanceType {
 	if !IsComputeNode(n) {
 		return nil
 	}
 	cpuCores, memGiB := usableCPUAndMemoryGiB(n, cfg)
-	gpuCount := NodeGPUCount(n)
+	gpuRes, gpuCount := NodeGPUInfo(n, gpuCfg.ResourceNames...)
 
 	if gpuCount > 0 {
-		gpuModel := NodeGPUModel(n)
-		slug := naming.GPUSlug(gpuModel)
+		rawModel := NodeGPUModel(n)
+		specGPUModel := rawModel
+		slug := naming.GPUSlug(rawModel)
+		displayModel := rawModel
+		if gpuRes != ResourceGPU {
+			specGPUModel = string(gpuRes)
+			if rawModel == "" {
+				slug = gpuSlugFromResourceName(gpuRes)
+				displayModel = string(gpuRes)
+			}
+		} else if displayModel == "" {
+			displayModel = strings.ToUpper(slug)
+		}
 		hasRDMA := NodeHasRDMA(n) || nodeHasAnyResource(n, cfg.RDMA.Resources)
 		gpuSlices := GPUSliceCounts(gpuCount)
 		out := make([]*v1.InstanceType, 0, len(gpuSlices))
@@ -437,10 +638,6 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 			g := count
 			sliceCPU := max(cpuCores*count/gpuCount, 1)
 			sliceMem := max(memGiB*count/gpuCount, 1)
-			displayModel := gpuModel
-			if displayModel == "" {
-				displayModel = strings.ToUpper(slug)
-			}
 			name := fmt.Sprintf("gpu-%s-%dx", slug, count)
 			display := fmt.Sprintf("%d×%s (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
 			var rdmaSpec *v1.InstanceTypeRDMASpec
@@ -459,7 +656,7 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 					CPU:         *resource.NewQuantity(int64(sliceCPU), resource.DecimalSI),
 					Memory:      *resource.NewQuantity(int64(sliceMem)*gib, resource.BinarySI),
 					GPU:         g,
-					GPUModel:    gpuModel,
+					GPUModel:    specGPUModel,
 					RDMA:        rdmaSpec,
 				},
 			})
@@ -510,12 +707,20 @@ func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.Inst
 
 // SynthesizeInstanceTypesFromNodes deduplicates and sorts derived InstanceType specs across nodes.
 func SynthesizeInstanceTypesFromNodes(nodes []*corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
+	return SynthesizeInstanceTypesFromNodesWithGPU(nodes, cfg, platform.GPUConfig{})
+}
+
+// SynthesizeInstanceTypesFromNodesWithGPU deduplicates and sorts derived InstanceType specs
+// across nodes using multi-vendor GPU configuration.
+func SynthesizeInstanceTypesFromNodesWithGPU(
+	nodes []*corev1.Node, cfg platform.InstanceTypes, gpuCfg platform.GPUConfig,
+) []*v1.InstanceType {
 	if len(nodes) == 0 {
 		return nil
 	}
 	byName := map[string]*v1.InstanceType{}
 	for _, n := range nodes {
-		for _, it := range InstanceTypesForNode(n, cfg) {
+		for _, it := range InstanceTypesForNodeWithGPU(n, cfg, gpuCfg) {
 			if cur, exists := byName[it.Name]; !exists || (cur.Spec.RDMA == nil && it.Spec.RDMA != nil) {
 				byName[it.Name] = it
 			}

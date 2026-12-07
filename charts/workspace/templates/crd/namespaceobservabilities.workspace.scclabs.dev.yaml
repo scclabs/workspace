@@ -159,6 +159,11 @@ spec:
                 description: grafanaURL is the shared Grafana console (with ?orgId=
                   when provisioned).
                 type: string
+              logsURL:
+                description: |-
+                  logsURL is the namespace-scoped log query endpoint published when
+                  platform observability.logsGatewayURL is configured.
+                type: string
               metricsURL:
                 description: |-
                   metricsURL is the Prometheus-compatible query endpoint scoped to this

@@ -70,6 +70,90 @@ spec:
                 description: quota caps namespace resources (pods, CPU, memory, GPUs,
                   storage, per-StorageClass limits).
                 properties:
+                  limitRange:
+                    description: |-
+                      limitRange optionally projects a Kubernetes LimitRange with per-container
+                      CPU/memory defaults and upper bounds into the namespace.
+                    properties:
+                      defaultCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultCPU sets the default container CPU limit
+                          (LimitRange default.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultMemory sets the default container memory
+                          limit (LimitRange default.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultRequestCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultRequestCPU sets the default container
+                          CPU request (LimitRange defaultRequest.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      defaultRequestMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: defaultRequestMemory sets the default container
+                          memory request (LimitRange defaultRequest.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      maxCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: maxCPU caps per-container CPU requests and limits
+                          (LimitRange max.cpu).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      maxMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: maxMemory caps per-container memory requests
+                          and limits (LimitRange max.memory).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                    x-kubernetes-validations:
+                    - message: limitRange.defaultCPU must be greater than zero
+                      rule: '!has(self.defaultCPU) || quantity(string(self.defaultCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultMemory must be greater than zero
+                      rule: '!has(self.defaultMemory) || quantity(string(self.defaultMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestCPU must be greater than zero
+                      rule: '!has(self.defaultRequestCPU) || quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestMemory must be greater than
+                        zero
+                      rule: '!has(self.defaultRequestMemory) || quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.maxCPU must be greater than zero
+                      rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.maxMemory must be greater than zero
+                      rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
+                    - message: limitRange.defaultRequestCPU must not exceed limitRange.defaultCPU
+                      rule: '!has(self.defaultRequestCPU) || !has(self.defaultCPU)
+                        || !quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(string(self.defaultCPU)))'
+                    - message: limitRange.defaultRequestMemory must not exceed limitRange.defaultMemory
+                      rule: '!has(self.defaultRequestMemory) || !has(self.defaultMemory)
+                        || !quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(string(self.defaultMemory)))'
+                    - message: limitRange.defaultCPU must not exceed limitRange.maxCPU
+                      rule: '!has(self.defaultCPU) || !has(self.maxCPU) || !quantity(string(self.defaultCPU)).isGreaterThan(quantity(string(self.maxCPU)))'
+                    - message: limitRange.defaultMemory must not exceed limitRange.maxMemory
+                      rule: '!has(self.defaultMemory) || !has(self.maxMemory) || !quantity(string(self.defaultMemory)).isGreaterThan(quantity(string(self.maxMemory)))'
+                    - message: limitRange.defaultRequestCPU must not exceed limitRange.maxCPU
+                      rule: '!has(self.defaultRequestCPU) || !has(self.maxCPU) ||
+                        !quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(string(self.maxCPU)))'
+                    - message: limitRange.defaultRequestMemory must not exceed limitRange.maxMemory
+                      rule: '!has(self.defaultRequestMemory) || !has(self.maxMemory)
+                        || !quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(string(self.maxMemory)))'
                   maxCPU:
                     anyOf:
                     - type: integer

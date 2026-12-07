@@ -56,10 +56,10 @@ var _ = Describe("Modular Namespace Controllers", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: nsName},
 			Spec: v1.NamespaceNetworkSpec{
 				WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
-					EgressMode:       v1.EgressModeAllowlist,
-					EgressAllowCIDRs: []string{"10.20.0.0/16"},
+					EgressMode:             v1.EgressModeAllowlist,
+					EgressAllowCIDRs:       []string{"10.20.0.0/16"},
+					IngressAllowNamespaces: []string{"monitoring"},
 				},
-				IngressAllowNamespaces: []string{"monitoring"},
 			},
 		}
 		Expect(k8sClient.Create(ctx, nn)).To(Succeed())
@@ -635,7 +635,9 @@ var _ = Describe("Modular Namespace Controllers", func() {
 		nn := &v1.NamespaceNetwork{
 			ObjectMeta: metav1.ObjectMeta{Name: nsName},
 			Spec: v1.NamespaceNetworkSpec{
-				IngressAllowNamespaces: []string{"partner-ns"},
+				WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
+					IngressAllowNamespaces: []string{"partner-ns"},
+				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, nn)).To(Succeed())

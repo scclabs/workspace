@@ -1,0 +1,247 @@
+package metrics
+
+import (
+	"testing"
+
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+)
+
+func gatherMetricValue(t *testing.T, name string, wantLabels map[string]string) (float64, bool) {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather metrics: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if len(m.GetLabel()) != len(wantLabels) {
+				continue
+			}
+			matched := true
+			for _, lp := range m.GetLabel() {
+				if wantLabels[lp.GetName()] != lp.GetValue() {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			if g := m.GetGauge(); g != nil {
+				return g.GetValue(), true
+			}
+			if c := m.GetCounter(); c != nil {
+				return c.GetValue(), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func gatherSeriesCount(t *testing.T, name string) int {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather metrics: %v", err)
+	}
+	for _, mf := range families {
+		if mf.GetName() == name {
+			return len(mf.GetMetric())
+		}
+	}
+	return 0
+}
+
+func assertMetric(t *testing.T, name string, labels map[string]string, want float64) {
+	t.Helper()
+	got, ok := gatherMetricValue(t, name, labels)
+	if !ok {
+		t.Fatalf("metric %s%v not found", name, labels)
+	}
+	if got != want {
+		t.Fatalf("metric %s%v = %v, want %v", name, labels, got, want)
+	}
+}
+
+func TestObserveAndDeletePoolAndWorkspace(t *testing.T) {
+	ObservePool("pool-test-a", v1.ResourcePoolStatus{
+		TotalGPU:           16,
+		AllocatedGPU:       8,
+		FreeGPU:            6,
+		ReclaimableSpotGPU: 2,
+		HotSpareGPU:        8,
+	})
+	assertMetric(t, "workspace_resourcepool_gpu_total", map[string]string{"pool": "pool-test-a"}, 16)
+	assertMetric(t, "workspace_resourcepool_gpu_allocated", map[string]string{"pool": "pool-test-a"}, 8)
+	assertMetric(t, "workspace_resourcepool_gpu_free", map[string]string{"pool": "pool-test-a"}, 6)
+	assertMetric(t, "workspace_resourcepool_gpu_reclaimable_spot", map[string]string{"pool": "pool-test-a"}, 2)
+	assertMetric(t, "workspace_resourcepool_gpu_hot_spare", map[string]string{"pool": "pool-test-a"}, 8)
+	DeletePool("pool-test-a")
+	if _, ok := gatherMetricValue(t, "workspace_resourcepool_gpu_total", map[string]string{"pool": "pool-test-a"}); ok {
+		t.Fatalf("expected pool-test-a metrics to be deleted")
+	}
+
+	ObserveWorkspace("ws-test-a", true, map[string]int32{"h800-rdma": 8, "5090": 4})
+	assertMetric(t, "workspace_ready", map[string]string{"workspace": "ws-test-a"}, 1)
+	assertMetric(t, "workspace_compute_guaranteed_gpus", map[string]string{"workspace": "ws-test-a", "family": "h800-rdma"}, 8)
+	assertMetric(t, "workspace_compute_guaranteed_gpus", map[string]string{"workspace": "ws-test-a", "family": "5090"}, 4)
+
+	// Updating guarantees drops removed family labels.
+	ObserveWorkspace("ws-test-a", false, map[string]int32{"h800-rdma": 4})
+	assertMetric(t, "workspace_ready", map[string]string{"workspace": "ws-test-a"}, 0)
+	assertMetric(t, "workspace_compute_guaranteed_gpus", map[string]string{"workspace": "ws-test-a", "family": "h800-rdma"}, 4)
+	if _, ok := gatherMetricValue(t, "workspace_compute_guaranteed_gpus", map[string]string{"workspace": "ws-test-a", "family": "5090"}); ok {
+		t.Fatalf("expected removed family 5090 to be cleared")
+	}
+	DeleteWorkspace("ws-test-a")
+	if _, ok := gatherMetricValue(t, "workspace_ready", map[string]string{"workspace": "ws-test-a"}); ok {
+		t.Fatalf("expected ws-test-a ready metric to be deleted")
+	}
+}
+
+func TestObserveCohortAndStaleFlavorCleanup(t *testing.T) {
+	ObserveCohort("Ready", true, []CohortFlavorMetric{
+		{
+			Flavor:                "h800-rdma",
+			SchedulableGPUs:       64,
+			ReservedGPUs:          32,
+			HotSpareGPUs:          8,
+			SellableGuaranteeGPUs: 24,
+			ShortfallGPUs:         0,
+		},
+		{
+			Flavor:                "5090",
+			SchedulableGPUs:       16,
+			ReservedGPUs:          8,
+			HotSpareGPUs:          0,
+			SellableGuaranteeGPUs: 8,
+			ShortfallGPUs:         0,
+		},
+	})
+
+	assertMetric(t, "workspace_cohort_invariant_held", map[string]string{}, 1)
+	assertMetric(t, "workspace_cohort_phase", map[string]string{"phase": "Ready"}, 1)
+	assertMetric(t, "workspace_cohort_phase", map[string]string{"phase": "Degraded"}, 0)
+	assertMetric(t, "workspace_cohort_phase", map[string]string{"phase": "Oversubscribed"}, 0)
+	assertMetric(t, "workspace_cohort_flavor_schedulable_gpus", map[string]string{"flavor": "h800-rdma"}, 64)
+	assertMetric(t, "workspace_cohort_flavor_reserved_gpus", map[string]string{"flavor": "h800-rdma"}, 32)
+	assertMetric(t, "workspace_cohort_flavor_hot_spare_gpus", map[string]string{"flavor": "h800-rdma"}, 8)
+	assertMetric(t, "workspace_cohort_flavor_sellable_guarantee_gpus", map[string]string{"flavor": "h800-rdma"}, 24)
+	assertMetric(t, "workspace_cohort_flavor_shortfall_gpus", map[string]string{"flavor": "h800-rdma"}, 0)
+	if got := gatherSeriesCount(t, "workspace_cohort_flavor_schedulable_gpus"); got != 2 {
+		t.Fatalf("flavor count = %d, want 2", got)
+	}
+
+	// Flavor "5090" disappears and phase shifts to Oversubscribed with shortfall.
+	ObserveCohort("Oversubscribed", false, []CohortFlavorMetric{
+		{
+			Flavor:                "h800-rdma",
+			SchedulableGPUs:       24,
+			ReservedGPUs:          32,
+			HotSpareGPUs:          8,
+			SellableGuaranteeGPUs: 0,
+			ShortfallGPUs:         16,
+		},
+	})
+	assertMetric(t, "workspace_cohort_invariant_held", map[string]string{}, 0)
+	assertMetric(t, "workspace_cohort_phase", map[string]string{"phase": "Ready"}, 0)
+	assertMetric(t, "workspace_cohort_phase", map[string]string{"phase": "Oversubscribed"}, 1)
+	assertMetric(t, "workspace_cohort_flavor_shortfall_gpus", map[string]string{"flavor": "h800-rdma"}, 16)
+	if got := gatherSeriesCount(t, "workspace_cohort_flavor_schedulable_gpus"); got != 1 {
+		t.Fatalf("stale flavor not cleaned up: count = %d, want 1", got)
+	}
+	if _, ok := gatherMetricValue(t, "workspace_cohort_flavor_reserved_gpus", map[string]string{"flavor": "5090"}); ok {
+		t.Fatalf("stale flavor 5090 should have been deleted")
+	}
+
+	// Clearing all flavors leaves 0 flavor series.
+	ObserveCohort("Degraded", true, nil)
+	assertMetric(t, "workspace_cohort_phase", map[string]string{"phase": "Degraded"}, 1)
+	if got := gatherSeriesCount(t, "workspace_cohort_flavor_schedulable_gpus"); got != 0 {
+		t.Fatalf("expected 0 flavor series after empty ObserveCohort, got %d", got)
+	}
+}
+
+func TestObserveAndDeleteNamespaceQueue(t *testing.T) {
+	ObserveNamespaceQueue("team-a", true, false, map[QueueAllocKey]int32{
+		{Family: "h800-rdma", QueueClass: "OnDemand"}: 8,
+		{Family: "5090", QueueClass: "Spot"}:          4,
+	})
+	assertMetric(t, "workspace_queue_ready", map[string]string{"namespace": "team-a"}, 1)
+	assertMetric(t, "workspace_queue_suspended", map[string]string{"namespace": "team-a"}, 0)
+	assertMetric(t, "workspace_queue_allocated_gpus", map[string]string{
+		"namespace": "team-a", "family": "h800-rdma", "queue_class": "OnDemand",
+	}, 8)
+	assertMetric(t, "workspace_queue_allocated_gpus", map[string]string{
+		"namespace": "team-a", "family": "5090", "queue_class": "Spot",
+	}, 4)
+
+	// Update drops removed allocation bucket and marks suspended.
+	ObserveNamespaceQueue("team-a", true, true, map[QueueAllocKey]int32{
+		{Family: "h800-rdma", QueueClass: "OnDemand"}: 2,
+	})
+	assertMetric(t, "workspace_queue_suspended", map[string]string{"namespace": "team-a"}, 1)
+	assertMetric(t, "workspace_queue_allocated_gpus", map[string]string{
+		"namespace": "team-a", "family": "h800-rdma", "queue_class": "OnDemand",
+	}, 2)
+	if _, ok := gatherMetricValue(t, "workspace_queue_allocated_gpus", map[string]string{
+		"namespace": "team-a", "family": "5090", "queue_class": "Spot",
+	}); ok {
+		t.Fatalf("stale Spot allocation series should have been deleted")
+	}
+
+	DeleteNamespaceQueue("team-a")
+	if got := gatherSeriesCount(t, "workspace_queue_allocated_gpus"); got != 0 {
+		t.Fatalf("workspace_queue_allocated_gpus not deleted: count = %d", got)
+	}
+	if got := gatherSeriesCount(t, "workspace_queue_ready"); got != 0 {
+		t.Fatalf("workspace_queue_ready not deleted: count = %d", got)
+	}
+	if got := gatherSeriesCount(t, "workspace_queue_suspended"); got != 0 {
+		t.Fatalf("workspace_queue_suspended not deleted: count = %d", got)
+	}
+}
+
+func TestRegistryWebhookAndModularMetrics(t *testing.T) {
+	ObserveRegistryRobotExpiry("team-b", "workspace-registry-pull", 86400)
+	assertMetric(t, "workspace_registry_robot_expiry_seconds", map[string]string{
+		"namespace": "team-b", "secret": "workspace-registry-pull",
+	}, 86400)
+
+	IncRegistryRotationFailure("team-b", "workspace-registry-pull")
+	IncRegistryRotationFailure("team-b", "workspace-registry-pull")
+	assertMetric(t, "workspace_registry_rotation_failures_total", map[string]string{
+		"namespace": "team-b", "secret": "workspace-registry-pull",
+	}, 2)
+
+	DeleteRegistryRobotMetrics("team-b", "workspace-registry-pull")
+	if got := gatherSeriesCount(t, "workspace_registry_robot_expiry_seconds"); got != 0 {
+		t.Fatalf("workspace_registry_robot_expiry_seconds not deleted: count = %d", got)
+	}
+	if got := gatherSeriesCount(t, "workspace_registry_rotation_failures_total"); got != 0 {
+		t.Fatalf("workspace_registry_rotation_failures_total not deleted: count = %d", got)
+	}
+
+	ObserveWebhookAdmission("pod-mutator", "allowed", "instance-type-injected")
+	ObserveWebhookAdmission("pod-mutator", "denied", "missing-instance-type")
+	assertMetric(t, "workspace_webhook_admissions_total", map[string]string{
+		"webhook": "pod-mutator", "result": "allowed", "reason": "instance-type-injected",
+	}, 1)
+	assertMetric(t, "workspace_webhook_admissions_total", map[string]string{
+		"webhook": "pod-mutator", "result": "denied", "reason": "missing-instance-type",
+	}, 1)
+
+	ObserveModularReady("NamespaceNetwork", "team-c", true)
+	assertMetric(t, "workspace_modular_ready", map[string]string{"kind": "NamespaceNetwork", "name": "team-c"}, 1)
+	ObserveModularReady("NamespaceNetwork", "team-c", false)
+	assertMetric(t, "workspace_modular_ready", map[string]string{"kind": "NamespaceNetwork", "name": "team-c"}, 0)
+	DeleteModularReady("NamespaceNetwork", "team-c")
+	if got := gatherSeriesCount(t, "workspace_modular_ready"); got != 0 {
+		t.Fatalf("workspace_modular_ready not deleted: count = %d", got)
+	}
+}

@@ -45,3 +45,60 @@ func TestNames(t *testing.T) {
 		t.Errorf("FlavorName cpu = %q", got)
 	}
 }
+
+func TestV024NamingHelpersAndConstants(t *testing.T) {
+	if AnnotationMIGGranted != "security.workspace.scclabs.dev/mig-granted" {
+		t.Errorf("AnnotationMIGGranted = %q", AnnotationMIGGranted)
+	}
+	if LabelDefaultMaxExecTimeOnDemand != "workspace.scclabs.dev/max-exec-time-ondemand" {
+		t.Errorf("LabelDefaultMaxExecTimeOnDemand = %q", LabelDefaultMaxExecTimeOnDemand)
+	}
+	if LabelDefaultMaxExecTimeSpot != "workspace.scclabs.dev/max-exec-time-spot" {
+		t.Errorf("LabelDefaultMaxExecTimeSpot = %q", LabelDefaultMaxExecTimeSpot)
+	}
+	if LabelKueueMaxExecTimeSeconds != "kueue.x-k8s.io/max-exec-time-seconds" {
+		t.Errorf("LabelKueueMaxExecTimeSeconds = %q", LabelKueueMaxExecTimeSeconds)
+	}
+	if LimitRangeName != "namespace-limits" {
+		t.Errorf("LimitRangeName = %q", LimitRangeName)
+	}
+	if LabelSharedResource != "workspace.scclabs.dev/shared-resource" {
+		t.Errorf("LabelSharedResource = %q", LabelSharedResource)
+	}
+	if LabelCohortManaged != "workspace.scclabs.dev/cohort-managed" {
+		t.Errorf("LabelCohortManaged = %q", LabelCohortManaged)
+	}
+	if DefaultClusterTopologyName != "ws-topo-default" {
+		t.Errorf("DefaultClusterTopologyName = %q", DefaultClusterTopologyName)
+	}
+
+	if got := PoolTopologyName("h800-rdma"); got != "ws-topo-h800-rdma" {
+		t.Errorf("PoolTopologyName(h800-rdma) = %q", got)
+	}
+	if got := PoolTopologyName("Pool_A/1"); got != "ws-topo-pool-a-1" {
+		t.Errorf("PoolTopologyName(Pool_A/1) = %q", got)
+	}
+	if got := PoolTopologyName(""); got != DefaultClusterTopologyName {
+		t.Errorf("PoolTopologyName('') = %q, want %q", got, DefaultClusterTopologyName)
+	}
+	longPool := "very-long-resource-pool-name-exceeding-sixty-three-characters-limit"
+	if got := PoolTopologyName(longPool); len(got) > 63 {
+		t.Errorf("PoolTopologyName(long) len = %d > 63 (%q)", len(got), got)
+	}
+
+	if got := DepartmentCohortName("team-nlp"); got != "team-nlp" {
+		t.Errorf("DepartmentCohortName(team-nlp) = %q", got)
+	}
+	if got := DepartmentCohortName("Dept_Vision"); got != "dept-vision" {
+		t.Errorf("DepartmentCohortName(Dept_Vision) = %q", got)
+	}
+	if got := DepartmentCohortName(RootCohort); got != "" {
+		t.Errorf("DepartmentCohortName(RootCohort) = %q, want empty", got)
+	}
+	if got := DepartmentCohortName("   "); got != "" {
+		t.Errorf("DepartmentCohortName(blank) = %q, want empty", got)
+	}
+	if got := DepartmentCohortName(longPool); len(got) > 63 || got == "" {
+		t.Errorf("DepartmentCohortName(long) = %q (len %d)", got, len(got))
+	}
+}

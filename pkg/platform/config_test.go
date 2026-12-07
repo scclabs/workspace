@@ -385,3 +385,97 @@ network:
 		}
 	}
 }
+
+func TestV024PlatformConfigParsing(t *testing.T) {
+	cfg, err := Parse([]byte(`
+observability:
+  metricsGatewayURL: "https://metrics.example.com/"
+  logsGatewayURL: "https://logs.example.com/"
+  grafanaURL: "https://grafana.example.com/"
+compute:
+  defaultTopologyLevels:
+    - nvidia.com/superpod-su
+    - kubernetes.io/hostname
+  enableFairSharing: true
+sharedResources:
+  configMaps:
+    - name: pip-mirror
+      targetName: pip-conf
+    - name: hf-mirror
+      namespace: shared-cfg
+  secrets:
+    - name: corp-ca
+    - name: private-ghcr
+      namespace: shared-secrets
+      targetName: ghcr-pull
+      attachImagePullSecret: true
+gpu:
+  resourceNames:
+    - amd.com/gpu
+    - huawei.com/Ascend910
+    - metax-tech.com/gpu
+  allowMIGInstanceTypes: true
+`))
+	if err != nil {
+		t.Fatalf("Parse valid v0.24 config failed: %v", err)
+	}
+	if cfg.Observability.LogsGatewayURL != "https://logs.example.com" {
+		t.Fatalf("logsGatewayURL = %q, want trimmed URL", cfg.Observability.LogsGatewayURL)
+	}
+	if len(cfg.Compute.DefaultTopologyLevels) != 2 ||
+		cfg.Compute.DefaultTopologyLevels[0] != "nvidia.com/superpod-su" ||
+		!cfg.Compute.EffectiveFairSharingEnabled() {
+		t.Fatalf("unexpected compute config: %+v", cfg.Compute)
+	}
+	if len(cfg.SharedResources.ConfigMaps) != 2 ||
+		cfg.SharedResources.ConfigMaps[0].EffectiveTargetName() != "pip-conf" ||
+		cfg.SharedResources.ConfigMaps[0].EffectiveNamespace("workspace-system") != "workspace-system" ||
+		cfg.SharedResources.ConfigMaps[1].EffectiveNamespace("workspace-system") != "shared-cfg" {
+		t.Fatalf("unexpected shared ConfigMaps: %+v", cfg.SharedResources.ConfigMaps)
+	}
+	if len(cfg.SharedResources.Secrets) != 2 ||
+		cfg.SharedResources.Secrets[0].EffectiveTargetName() != "corp-ca" ||
+		!cfg.SharedResources.Secrets[1].AttachImagePullSecret {
+		t.Fatalf("unexpected shared Secrets: %+v", cfg.SharedResources.Secrets)
+	}
+	if len(cfg.GPU.ResourceNames) != 3 || !cfg.GPU.AllowMIGInstanceTypes {
+		t.Fatalf("unexpected gpu config: %+v", cfg.GPU)
+	}
+
+	def, err := Parse(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Compute.EffectiveFairSharingEnabled() {
+		t.Fatalf("default EffectiveFairSharingEnabled = true, want false")
+	}
+
+	for _, bad := range []string{
+		"observability:\n  logsGatewayURL: \"ftp://logs.example.com\"\n",
+		"observability:\n  logsGatewayURL: \"https://logs.example.com?q=1\"\n",
+		"compute:\n  defaultTopologyLevels: [\"bad label\"]\n",
+		"compute:\n  defaultTopologyLevels: [kubernetes.io/hostname, kubernetes.io/hostname]\n",
+		"compute:\n  defaultTopologyLevels: [a, b, c, d, e, f, g, h, i]\n",
+		"sharedResources:\n  configMaps:\n    - name: \"\"\n",
+		"sharedResources:\n  configMaps:\n    - name: BAD_NAME\n",
+		"sharedResources:\n  configMaps:\n    - name: ok\n      namespace: BAD_NS\n",
+		"sharedResources:\n  configMaps:\n    - name: ok\n      targetName: workspace-jfs-mask\n",
+		"sharedResources:\n  configMaps:\n    - name: ok\n      attachImagePullSecret: true\n",
+		"sharedResources:\n  configMaps:\n    - name: a\n      targetName: same\n    - name: b\n      targetName: same\n",
+		"sharedResources:\n  secrets:\n    - name: workspace-registry-pull\n",
+		"sharedResources:\n  secrets:\n    - name: custom\n      targetName: workspace-registry\n",
+		"sharedResources:\n  secrets:\n    - name: custom\n      targetName: namespace-registry-pull\n",
+		"sharedResources:\n  secrets:\n    - name: default-token-abcde\n",
+		"gpu:\n  resourceNames: [cpu]\n",
+		"gpu:\n  resourceNames: [memory]\n",
+		"gpu:\n  resourceNames: [ephemeral-storage]\n",
+		"gpu:\n  resourceNames: [rdma/hca]\n",
+		"gpu:\n  resourceNames: [noslash]\n",
+		"gpu:\n  resourceNames: [kubernetes.io/gpu]\n",
+		"gpu:\n  resourceNames: [amd.com/gpu, amd.com/gpu]\n",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Fatalf("expected invalid v0.24 config to fail Parse:\n%s", bad)
+		}
+	}
+}

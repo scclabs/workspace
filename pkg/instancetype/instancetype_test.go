@@ -375,3 +375,160 @@ func TestPodEffectiveRequestsWithSidecars(t *testing.T) {
 		t.Fatalf("PodEffectiveRequests = (%d, %d, %d), want (2, 4500, 16Gi)", gpu, milliCPU, mem)
 	}
 }
+
+func TestMultiVendorGPUAndMIGHelpers(t *testing.T) {
+	if !IsMIGResourceName("nvidia.com/mig-1g.5gb") || IsMIGResourceName(ResourceGPU) {
+		t.Fatalf("IsMIGResourceName unexpected results")
+	}
+	if !IsNVIDIAGPUResource(ResourceGPU) || !IsNVIDIAGPUResource("nvidia.com/mig-3g.40gb") || IsNVIDIAGPUResource("amd.com/gpu") {
+		t.Fatalf("IsNVIDIAGPUResource unexpected results")
+	}
+	if !IsGPUResourceName(ResourceGPU) || !IsGPUResourceName("amd.com/gpu") || !IsGPUResourceName("huawei.com/Ascend910") {
+		t.Fatalf("IsGPUResourceName should match NVIDIA, */gpu, and huawei.com/Ascend*")
+	}
+	if IsGPUResourceName("nvidia.com/mig-1g.5gb") || IsGPUResourceName("rdma/hca") || IsGPUResourceName("/gpu") {
+		t.Fatalf("IsGPUResourceName matched non-standard resource unexpectedly")
+	}
+	if !IsGPUResourceNameWithExtra("cambricon.com/mlu", []string{"cambricon.com/mlu"}) ||
+		!IsGPUResourceNameWithExtra("nvidia.com/mig-1g.5gb", []string{"nvidia.com/mig-*"}) ||
+		!IsGPUResourceNameWithExtra("nvidia.com/mig-1g.5gb", []string{"nvidia.com/mig-1g.5gb"}) {
+		t.Fatalf("IsGPUResourceNameWithExtra failed to match configured extras")
+	}
+
+	amdNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "amd-node-01",
+			Labels: map[string]string{"amd.com/gpu.product-name": "MI300X"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("128"),
+				corev1.ResourceMemory: resource.MustParse("1024Gi"),
+				"amd.com/gpu":         resource.MustParse("8"),
+			},
+		},
+	}
+	ascendNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "ascend-node-01"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:     resource.MustParse("96"),
+				corev1.ResourceMemory:  resource.MustParse("512Gi"),
+				"huawei.com/Ascend910": resource.MustParse("4"),
+			},
+		},
+	}
+	customNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "mlu-node-01"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("256Gi"),
+				"cambricon.com/mlu":   resource.MustParse("2"),
+			},
+		},
+	}
+	migNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "mig-node-01"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				"nvidia.com/mig-1g.5gb": resource.MustParse("7"),
+			},
+		},
+	}
+
+	if res, cnt := NodeGPUInfo(amdNode); res != "amd.com/gpu" || cnt != 8 {
+		t.Fatalf("NodeGPUInfo(amd) = (%q, %d), want (amd.com/gpu, 8)", res, cnt)
+	}
+	if cnt := NodeGPUCount(ascendNode); cnt != 4 {
+		t.Fatalf("NodeGPUCount(ascend) = %d, want 4", cnt)
+	}
+	if res, cnt := NodeGPUInfo(customNode, "cambricon.com/mlu"); res != "cambricon.com/mlu" || cnt != 2 {
+		t.Fatalf("NodeGPUInfo(custom) = (%q, %d), want (cambricon.com/mlu, 2)", res, cnt)
+	}
+	if cnt := NodeGPUCountWithExtra(customNode, "cambricon.com/mlu"); cnt != 2 {
+		t.Fatalf("NodeGPUCountWithExtra(custom) = %d, want 2", cnt)
+	}
+	// Allocatable zero must not fall back to Capacity.
+	unhealthyNV := &corev1.Node{
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{ResourceGPU: resource.MustParse("0")},
+			Capacity:    corev1.ResourceList{ResourceGPU: resource.MustParse("8")},
+		},
+	}
+	if cnt := NodeGPUCount(unhealthyNV); cnt != 0 {
+		t.Fatalf("NodeGPUCount(allocatable=0) = %d, want 0", cnt)
+	}
+
+	// ClusterGPUResourceNames fallback on CPU-only cluster.
+	cpuOnly := corev1.Node{
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16")}},
+	}
+	fallback := ClusterGPUResourceNames([]corev1.Node{cpuOnly}, nil)
+	if len(fallback) != 1 || fallback[0] != string(ResourceGPU) {
+		t.Fatalf("ClusterGPUResourceNames fallback = %v, want [nvidia.com/gpu]", fallback)
+	}
+	clusterRes := ClusterGPUResourceNames(
+		[]corev1.Node{*amdNode, *ascendNode, *customNode, *migNode},
+		[]string{"cambricon.com/mlu", "metax-tech.com/gpu"},
+	)
+	wantClusterRes := []string{
+		"amd.com/gpu",
+		"cambricon.com/mlu",
+		"huawei.com/Ascend910",
+		"metax-tech.com/gpu",
+		"nvidia.com/mig-1g.5gb",
+	}
+	if len(clusterRes) != len(wantClusterRes) {
+		t.Fatalf("ClusterGPUResourceNames = %v, want %v", clusterRes, wantClusterRes)
+	}
+	for i := range wantClusterRes {
+		if clusterRes[i] != wantClusterRes[i] {
+			t.Fatalf("ClusterGPUResourceNames[%d] = %q, want %q", i, clusterRes[i], wantClusterRes[i])
+		}
+	}
+
+	// Multi-vendor InstanceType synthesis preserves exact vendor resource name in spec.gpuModel.
+	var itCfg platform.InstanceTypes
+	itCfg.Reserved.CPU = resource.MustParse("8")
+	itCfg.Reserved.Memory = resource.MustParse("64Gi")
+	gpuCfg := platform.GPUConfig{ResourceNames: []string{"cambricon.com/mlu"}}
+
+	amdTypes := InstanceTypesForNodeWithGPU(amdNode, itCfg, gpuCfg)
+	if len(amdTypes) != 4 || amdTypes[3].Name != "gpu-mi300x-8x" || amdTypes[3].Spec.GPUModel != "amd.com/gpu" {
+		t.Fatalf("unexpected AMD InstanceTypes: %+v", amdTypes)
+	}
+	resList := ResourceList(&amdTypes[3].Spec)
+	if q := resList["amd.com/gpu"]; q.Value() != 8 {
+		t.Fatalf("AMD ResourceList = %+v, want amd.com/gpu=8", resList)
+	}
+
+	ascendTypes := InstanceTypesForNodeWithGPU(ascendNode, itCfg, gpuCfg)
+	if len(ascendTypes) != 3 || ascendTypes[2].Name != "gpu-ascend910-4x" || ascendTypes[2].Spec.GPUModel != "huawei.com/Ascend910" {
+		t.Fatalf("unexpected Ascend InstanceTypes: %+v", ascendTypes)
+	}
+
+	customTypes := SynthesizeInstanceTypesFromNodesWithGPU([]*corev1.Node{customNode}, itCfg, gpuCfg)
+	if len(customTypes) != 2 || customTypes[1].Name != "gpu-mlu-2x" || customTypes[1].Spec.GPUModel != "cambricon.com/mlu" {
+		t.Fatalf("unexpected custom GPU InstanceTypes: %+v", customTypes)
+	}
+
+	// PodEffectiveRequestsWithExtra counts configured custom GPUs.
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "train",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						"cambricon.com/mlu": resource.MustParse("2"),
+						corev1.ResourceCPU:  resource.MustParse("4"),
+					},
+				},
+			}},
+		},
+	}
+	gCnt, milli, _ := PodEffectiveRequestsWithExtra(pod, "cambricon.com/mlu")
+	if gCnt != 2 || milli != 4000 {
+		t.Fatalf("PodEffectiveRequestsWithExtra = (%d, %d), want (2, 4000)", gCnt, milli)
+	}
+}

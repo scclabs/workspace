@@ -26,12 +26,6 @@ import (
 // +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0))",message="egressAllowCIDRs and egressAllowDomains must be empty when egressMode is DenyAll"
 type NamespaceNetworkSpec struct {
 	WorkspaceNetworkSpec `json:",inline"`
-
-	// ingressAllowNamespaces lists additional Kubernetes Namespace names allowed to
-	// initiate ingress connections into this namespace when isolateCrossWorkspace is true.
-	// +optional
-	// +kubebuilder:validation:MaxItems=64
-	IngressAllowNamespaces []string `json:"ingressAllowNamespaces,omitempty"`
 }
 
 // NamespaceNetworkStatus defines the observed state of NamespaceNetwork.
