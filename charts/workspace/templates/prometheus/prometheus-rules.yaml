@@ -1,0 +1,86 @@
+{{- $prom := .Values.prometheus | default dict }}
+{{- $rules := $prom.rules | default dict }}
+{{- if $rules.enabled }}
+{{- $warningSeconds := 172800 }}
+{{- if and (hasKey $rules "robotExpiryWarningSeconds") (not (kindIs "invalid" $rules.robotExpiryWarningSeconds)) }}
+{{- $warningSeconds = $rules.robotExpiryWarningSeconds }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "alerts" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- with $rules.labels }}
+    {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+  {{- with $rules.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  groups:
+  - name: workspace.rules
+    rules:
+    - alert: WorkspaceCohortOversubscribed
+      expr: workspace_cohort_invariant_held == 0
+      for: 5m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Shared compute cohort guaranteed GPU invariant violated"
+        description: "Schedulable GPU capacity in root-gpu-pool has fallen below reserved tenant guaranteed GPUs for more than 5 minutes."
+    - alert: WorkspaceCohortDegraded
+      expr: workspace_cohort_phase{phase="Degraded"} == 1
+      for: 10m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Shared compute cohort is in Degraded phase"
+        description: "Schedulable GPU capacity in root-gpu-pool is below guaranteed reservations plus N+1 hot-spare reserve for more than 10 minutes."
+    - alert: WorkspaceNotReady
+      expr: workspace_ready == 0
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Workspace {{ "{{ $labels.workspace }}" }} is not Ready"
+        description: "Workspace {{ "{{ $labels.workspace }}" }} has been unready for more than 15 minutes. Check kubectl describe workspace {{ "{{ $labels.workspace }}" }}."
+    - alert: WorkspaceModularResourceNotReady
+      expr: workspace_modular_ready == 0
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "{{ "{{ $labels.kind }}" }}/{{ "{{ $labels.name }}" }} is not Ready"
+        description: "Modular workspace resource {{ "{{ $labels.kind }}" }}/{{ "{{ $labels.name }}" }} has been unready for more than 15 minutes."
+    - alert: WorkspaceHarborRobotExpiringSoon
+      expr: workspace_registry_robot_expiry_seconds < {{ $warningSeconds }}
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Harbor robot credential {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.secret }}" }} expiring soon"
+        description: "Managed registry robot secret {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.secret }}" }} expires in less than {{ $warningSeconds }} seconds (current: {{ "{{ $value | humanizeDuration }}" }})."
+    - alert: WorkspaceHarborRotationFailures
+      expr: increase(workspace_registry_rotation_failures_total[15m]) > 0
+      labels:
+        severity: warning
+      annotations:
+        summary: "Harbor robot rotation failures for {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.secret }}" }}"
+        description: "Registry controller recorded robot credential rotation failures for {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.secret }}" }} in the last 15 minutes."
+    - alert: WorkspaceWebhookDenialSpike
+      expr: rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "High admission webhook denial rate on {{ "{{ $labels.webhook }}" }}"
+        description: "Admission webhook {{ "{{ $labels.webhook }}" }} (reason={{ "{{ $labels.reason }}" }}) has been denying more than 1 request/sec over the last 5 minutes."
+{{- end }}

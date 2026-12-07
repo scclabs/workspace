@@ -10,6 +10,9 @@ spec:
   gpuModel: h800
   rdma: true
   hotSpareNodes: 1
+  topologyLevels:
+  - nvidia.com/superpod-su
+  - kubernetes.io/hostname
 ---
 apiVersion: workspace.scclabs.dev/v1alpha1
 kind: ResourcePool
@@ -21,6 +24,7 @@ spec:
     dedicated-team: alpha
   gpuModel: h800
   rdma: true
+  # topologyName: ws-topo-h800-rdma
   taints:
   - key: workspace.scclabs.dev/dedicated
     value: alpha

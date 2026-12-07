@@ -149,6 +149,10 @@ spec:
     expression: >-
       has(object.metadata.annotations) &&
       object.metadata.annotations[?'security.workspace.scclabs.dev/cni-granted'].orValue('') == 'true'
+  - name: hasMIGGranted
+    expression: >-
+      has(object.metadata.annotations) &&
+      object.metadata.annotations[?'security.workspace.scclabs.dev/mig-granted'].orValue('') == 'true'
   - name: hasForbiddenMIGResource
     expression: >-
       object.spec.containers.exists(c,
@@ -185,17 +189,47 @@ spec:
     expression: >-
       object.spec.containers.exists(c,
         has(c.resources) && (
-          (has(c.resources.requests) && ('nvidia.com/gpu' in c.resources.requests) && quantity(string(c.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) ||
-          (has(c.resources.limits) && ('nvidia.com/gpu' in c.resources.limits) && quantity(string(c.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+          (has(c.resources.requests) && (
+            (('nvidia.com/gpu' in c.resources.requests) && quantity(string(c.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+            {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+            || (variables.hasMIGGranted && c.resources.requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(c.resources.requests[r])).isGreaterThan(quantity('0'))))
+            {{- end }}
+          )) ||
+          (has(c.resources.limits) && (
+            (('nvidia.com/gpu' in c.resources.limits) && quantity(string(c.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+            {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+            || (variables.hasMIGGranted && c.resources.limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(c.resources.limits[r])).isGreaterThan(quantity('0'))))
+            {{- end }}
+          ))
         )) ||
       (has(object.spec.initContainers) && object.spec.initContainers.exists(ic,
         has(ic.resources) && (
-          (has(ic.resources.requests) && ('nvidia.com/gpu' in ic.resources.requests) && quantity(string(ic.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) ||
-          (has(ic.resources.limits) && ('nvidia.com/gpu' in ic.resources.limits) && quantity(string(ic.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+          (has(ic.resources.requests) && (
+            (('nvidia.com/gpu' in ic.resources.requests) && quantity(string(ic.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+            {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+            || (variables.hasMIGGranted && ic.resources.requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(ic.resources.requests[r])).isGreaterThan(quantity('0'))))
+            {{- end }}
+          )) ||
+          (has(ic.resources.limits) && (
+            (('nvidia.com/gpu' in ic.resources.limits) && quantity(string(ic.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+            {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+            || (variables.hasMIGGranted && ic.resources.limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(ic.resources.limits[r])).isGreaterThan(quantity('0'))))
+            {{- end }}
+          ))
         ))) ||
       (has(object.spec.resources) && (
-        (has(object.spec.resources.requests) && ('nvidia.com/gpu' in object.spec.resources.requests) && quantity(string(object.spec.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) ||
-        (has(object.spec.resources.limits) && ('nvidia.com/gpu' in object.spec.resources.limits) && quantity(string(object.spec.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+        (has(object.spec.resources.requests) && (
+          (('nvidia.com/gpu' in object.spec.resources.requests) && quantity(string(object.spec.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+          {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+          || (variables.hasMIGGranted && object.spec.resources.requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(object.spec.resources.requests[r])).isGreaterThan(quantity('0'))))
+          {{- end }}
+        )) ||
+        (has(object.spec.resources.limits) && (
+          (('nvidia.com/gpu' in object.spec.resources.limits) && quantity(string(object.spec.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
+          {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+          || (variables.hasMIGGranted && object.spec.resources.limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(object.spec.resources.limits[r])).isGreaterThan(quantity('0'))))
+          {{- end }}
+        ))
       ))
   - name: hasForbiddenNVIDIAEnv
     expression: >-
@@ -324,14 +358,18 @@ spec:
         {{- else }}
         (!has(object.spec.priorityClassName) || !object.spec.priorityClassName.startsWith('system-'))
         {{- end }}))
-    message: "Direct spec.nodeName, disallowed runtimeClassName/priorityClassName, runtimeClassName 'nvidia' without nvidia.com/gpu, wildcard Exists toleration, control-plane tolerations, and workspace.scclabs.dev/* pool tolerations are forbidden in Workspace namespaces"
+    message: "Direct spec.nodeName, disallowed runtimeClassName/priorityClassName, runtimeClassName 'nvidia' without nvidia.com/gpu or granted MIG, wildcard Exists toleration, control-plane tolerations, and workspace.scclabs.dev/* pool tolerations are forbidden in Workspace namespaces"
     reason: Forbidden
   - expression: "!variables.hasForbiddenNVIDIAEnv"
     message: "NVIDIA_VISIBLE_DEVICES and NVIDIA_MOUNT_DEVICES env/envFrom overrides are forbidden in Workspace namespaces"
     reason: Forbidden
   - expression: >-
       (variables.isCreate
-        ? (!variables.hasForbiddenMIGResource &&
+        ? ((!variables.hasForbiddenMIGResource
+             {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+             || variables.hasMIGGranted
+             {{- end }}
+           ) &&
            !(has(object.metadata.annotations) && (('ipam.spidernet.io/ip' in object.metadata.annotations) || ('ipam.spidernet.io/ips' in object.metadata.annotations))) &&
            (!(variables.hasCNIAnnotation || variables.hasRDMADeviceResource)
              {{- if eq (include "workspace.webhookEnabled" .) "true" }}
@@ -346,7 +384,7 @@ spec:
              (variables.isMultusController && k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) ||
              !(k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/')) ||
              (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))))
-    message: "Multus/Spiderpool CNI/IPAM annotations, security.workspace.scclabs.dev/* annotations, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload"
+    message: "Multus/Spiderpool CNI/IPAM annotations, security.workspace.scclabs.dev/* annotations, ungranted MIG resources, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload or MIG via a curated MIG InstanceType"
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

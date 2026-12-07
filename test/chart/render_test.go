@@ -953,4 +953,284 @@ func TestChartDualProfileRendering(t *testing.T) {
 			t.Fatal("expected manager ClusterRole to render cleanly when webhook map is null (--reuse-values safety)")
 		}
 	})
+
+	t.Run("image-policy-defaults-enabled-and-misconfig", func(t *testing.T) {
+		// Disabled by default in both ai and basic profiles.
+		defObjs, _ := renderChart(t, "workspace-system")
+		for _, name := range []string{
+			"testrel-workspace-image-policy",
+			"testrel-workspace-workload-image-policy",
+		} {
+			if findObject(defObjs, "ValidatingAdmissionPolicy", "", name) != nil {
+				t.Errorf("%s must not render when admissionPolicy.imagePolicy.enabled=false", name)
+			}
+		}
+
+		// Enabled with allowedRegistries, forbidLatestTag, and canary actions.
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "admissionPolicy.imagePolicy.enabled=true",
+			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,nvcr.io/}",
+			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
+			"--set", "admissionPolicy.imagePolicy.actions={Warn,Audit}",
+		)
+		assertUniqueResources(t, objs)
+
+		for _, vapName := range []string{
+			"testrel-workspace-image-policy",
+			"testrel-workspace-workload-image-policy",
+		} {
+			vap := findObject(objs, "ValidatingAdmissionPolicy", "", vapName)
+			if vap == nil {
+				t.Fatalf("expected ValidatingAdmissionPolicy/%s when imagePolicy.enabled=true", vapName)
+			}
+			raw, _ := vap.MarshalJSON()
+			s := string(raw)
+			for _, want := range []string{
+				"'harbor.example.com/', 'nvcr.io/'",
+				":latest",
+				"@sha256:",
+			} {
+				if !strings.Contains(s, want) {
+					t.Errorf("%s missing expected expression fragment %q", vapName, want)
+				}
+			}
+		}
+
+		for _, bindingName := range []string{
+			"testrel-workspace-image-policy-binding",
+			"testrel-workspace-image-policy-legacy-binding",
+			"testrel-workspace-workload-image-policy-binding",
+			"testrel-workspace-workload-image-policy-legacy-binding",
+		} {
+			b := findObject(objs, "ValidatingAdmissionPolicyBinding", "", bindingName)
+			if b == nil {
+				t.Fatalf("expected ValidatingAdmissionPolicyBinding/%s", bindingName)
+			}
+			actions, _, _ := unstructured.NestedStringSlice(b.Object, "spec", "validationActions")
+			if !slices.Equal(actions, []string{"Warn", "Audit"}) {
+				t.Errorf("binding %s validationActions = %v, want [Warn Audit]", bindingName, actions)
+			}
+		}
+
+		// legacyWorkspaceLabelBinding=false omits legacy image-policy bindings.
+		noLegacyObjs, _ := renderChart(t, "workspace-system",
+			"--set", "admissionPolicy.imagePolicy.enabled=true",
+			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
+			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=false",
+		)
+		assertUniqueResources(t, noLegacyObjs)
+		if findObject(noLegacyObjs, "ValidatingAdmissionPolicyBinding", "", "testrel-workspace-image-policy-legacy-binding") != nil {
+			t.Error("expected image-policy-legacy-binding omitted when legacyWorkspaceLabelBinding=false")
+		}
+		if imgVAP := findObject(noLegacyObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-image-policy"); imgVAP == nil {
+			t.Fatal("expected image-policy when forbidLatestTag=true alone")
+		} else {
+			validations, _, _ := unstructured.NestedSlice(imgVAP.Object, "spec", "validations")
+			if len(validations) != 1 {
+				t.Errorf("expected 1 validation when only forbidLatestTag=true, got %d", len(validations))
+			}
+		}
+
+		// Misconfiguration: enabled=true with empty allowedRegistries and forbidLatestTag=false must fail.
+		if _, err := exec.LookPath("helm"); err == nil {
+			chartDir := filepath.Join("..", "..", "charts", "workspace")
+			out, err := exec.Command("helm", "template", "testrel", chartDir,
+				"--namespace", "workspace-system",
+				"--set", "admissionPolicy.imagePolicy.enabled=true",
+			).CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected misconfigured imagePolicy (no registries and forbidLatestTag=false) to fail helm template, got:\n%s", string(out))
+			}
+
+			// Invalid registry prefix containing single quote must fail.
+			outQuote, errQuote := exec.Command("helm", "template", "testrel", chartDir,
+				"--namespace", "workspace-system",
+				"--set", "admissionPolicy.imagePolicy.enabled=true",
+				"--set", "admissionPolicy.imagePolicy.allowedRegistries={bad'reg/}",
+			).CombinedOutput()
+			if errQuote == nil {
+				t.Fatalf("expected invalid registry prefix with single quote to fail helm template, got:\n%s", string(outQuote))
+			}
+		}
+
+		// --reuse-values safety: admissionPolicy.imagePolicy=null renders cleanly.
+		nullObjs, _ := renderChart(t, "workspace-system", "--set", "admissionPolicy.imagePolicy=null")
+		assertUniqueResources(t, nullObjs)
+	})
+
+	t.Run("prometheus-rules-disabled-default-and-enabled-alerts", func(t *testing.T) {
+		defObjs, _ := renderChart(t, "workspace-system")
+		if findObject(defObjs, "PrometheusRule", "workspace-system", "testrel-workspace-alerts") != nil {
+			t.Error("PrometheusRule must not render when prometheus.rules.enabled=false")
+		}
+
+		objs, raw := renderChart(t, "workspace-system",
+			"--set", "prometheus.rules.enabled=true",
+			"--set", "prometheus.rules.labels.release=kube-prometheus",
+			"--set", "prometheus.rules.annotations.team=platform",
+			"--set", "prometheus.rules.robotExpiryWarningSeconds=86400",
+		)
+		assertUniqueResources(t, objs)
+
+		pr := findObject(objs, "PrometheusRule", "workspace-system", "testrel-workspace-alerts")
+		if pr == nil {
+			t.Fatal("expected PrometheusRule/testrel-workspace-alerts when prometheus.rules.enabled=true")
+		}
+		if pr.GetAPIVersion() != "monitoring.coreos.com/v1" {
+			t.Errorf("PrometheusRule apiVersion = %q, want monitoring.coreos.com/v1", pr.GetAPIVersion())
+		}
+		if got := pr.GetLabels()["release"]; got != "kube-prometheus" {
+			t.Errorf("PrometheusRule custom label release = %q, want kube-prometheus", got)
+		}
+		if got := pr.GetAnnotations()["team"]; got != "platform" {
+			t.Errorf("PrometheusRule custom annotation team = %q, want platform", got)
+		}
+		for _, want := range []string{
+			"WorkspaceCohortOversubscribed",
+			"workspace_cohort_invariant_held == 0",
+			"WorkspaceCohortDegraded",
+			`workspace_cohort_phase{phase="Degraded"} == 1`,
+			"WorkspaceNotReady",
+			"workspace_ready == 0",
+			"WorkspaceModularResourceNotReady",
+			"workspace_modular_ready == 0",
+			"WorkspaceHarborRobotExpiringSoon",
+			"workspace_registry_robot_expiry_seconds < 86400",
+			"WorkspaceHarborRotationFailures",
+			"increase(workspace_registry_rotation_failures_total[15m]) > 0",
+			"WorkspaceWebhookDenialSpike",
+			`rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1`,
+			"{{ $labels.workspace }}",
+		} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("PrometheusRule missing %q", want)
+			}
+		}
+
+		// --reuse-values safety: prometheus.rules=null (upgrade from 0.23.0) renders cleanly.
+		nullObjs, _ := renderChart(t, "workspace-system", "--set", "prometheus.rules=null")
+		assertUniqueResources(t, nullObjs)
+	})
+
+	t.Run("tenant-policy-mig-gate-devbox-max-exec-time-and-v024-rbac", func(t *testing.T) {
+		// Default (webhook.enabled=false): tenant-policy does not reference variables.hasMIGGranted,
+		// and devbox-hardening-policy allows kueue.x-k8s.io/max-exec-time-seconds.
+		defObjs, _ := renderChart(t, "workspace-system")
+		assertUniqueResources(t, defObjs)
+
+		dep := findObject(defObjs, "Deployment", "workspace-system", "testrel-workspace-controller-manager")
+		if dep == nil {
+			t.Fatal("expected controller-manager Deployment")
+		}
+		if got := dep.GetLabels()["workspace.scclabs.dev/dependency-version"]; got != "0.24.0" {
+			t.Errorf("Deployment dependency-version = %q, want 0.24.0", got)
+		}
+
+		noWHTenant := findObject(defObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")
+		if noWHTenant == nil {
+			t.Fatal("expected tenant-policy")
+		}
+		noWHRaw, _ := noWHTenant.MarshalJSON()
+		if strings.Contains(string(noWHRaw), "variables.hasMIGGranted") {
+			t.Error("tenant-policy must not accept variables.hasMIGGranted when webhook.enabled=false")
+		}
+
+		devboxHardening := findObject(defObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy")
+		if devboxHardening == nil {
+			t.Fatal("expected devbox-hardening-policy")
+		}
+		if dbRaw, _ := devboxHardening.MarshalJSON(); !strings.Contains(string(dbRaw), "kueue.x-k8s.io/max-exec-time-seconds") {
+			t.Error("devbox-hardening-policy must allow kueue.x-k8s.io/max-exec-time-seconds")
+		}
+
+		// webhook.enabled=true: tenant-policy gates MIG and nvidia RuntimeClass via variables.hasMIGGranted.
+		whObjs, _ := renderChart(t, "workspace-system", "--set", "webhook.enabled=true", "--set", "certManager.enabled=true")
+		whTenant := findObject(whObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")
+		if whTenant == nil {
+			t.Fatal("expected tenant-policy with webhook enabled")
+		}
+		whRaw, _ := whTenant.MarshalJSON()
+		if !strings.Contains(string(whRaw), "variables.hasMIGGranted") {
+			t.Error("tenant-policy must reference variables.hasMIGGranted when webhook.enabled=true")
+		}
+
+		// Default manager-role includes events.k8s.io, limitranges, topologies, and namespaceaccesses.
+		defCR := findObject(defObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if defCR == nil {
+			t.Fatal("expected default manager-role")
+		}
+		defCRRaw, _ := defCR.MarshalJSON()
+		defCRStr := string(defCRRaw)
+		for _, want := range []string{`"events.k8s.io"`, `"events"`, `"limitranges"`, `"topologies"`, `"namespaceaccesses"`} {
+			if !strings.Contains(defCRStr, want) {
+				t.Errorf("default manager-role missing %s: %s", want, defCRStr)
+			}
+		}
+
+		// Minimal network-only manager-role keeps events.k8s.io but prunes limitranges, topologies, and namespaceaccesses.
+		netObjs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.resourcePool=false",
+			"--set", "controllers.quota=false",
+			"--set", "controllers.queue=false",
+			"--set", "controllers.access=false",
+			"--set", "controllers.registry=false",
+			"--set", "controllers.observability=false",
+			"--set", "controllers.network=true",
+		)
+		netCR := findObject(netObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if netCR == nil {
+			t.Fatal("expected network-only manager-role")
+		}
+		netCRRaw, _ := netCR.MarshalJSON()
+		netCRStr := string(netCRRaw)
+		if !strings.Contains(netCRStr, `"events.k8s.io"`) {
+			t.Errorf("minimal network manager-role must retain events.k8s.io events permission: %s", netCRStr)
+		}
+		for _, forbid := range []string{`"limitranges"`, `"topologies"`, `"namespaceaccesses"`} {
+			if strings.Contains(netCRStr, forbid) {
+				t.Errorf("minimal network manager-role must omit %s: %s", forbid, netCRStr)
+			}
+		}
+
+		// Standalone quota-only gets limitranges without topologies or namespaceaccesses.
+		quotaObjs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.resourcePool=false",
+			"--set", "controllers.network=false",
+			"--set", "controllers.queue=false",
+			"--set", "controllers.access=false",
+			"--set", "controllers.registry=false",
+			"--set", "controllers.observability=false",
+			"--set", "controllers.quota=true",
+		)
+		quotaCR := findObject(quotaObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if quotaCR == nil {
+			t.Fatal("expected quota-only manager-role")
+		}
+		quotaCRRaw, _ := quotaCR.MarshalJSON()
+		quotaCRStr := string(quotaCRRaw)
+		if !strings.Contains(quotaCRStr, `"limitranges"`) {
+			t.Errorf("quota-only manager-role must include limitranges: %s", quotaCRStr)
+		}
+		for _, forbid := range []string{`"topologies"`, `"namespaceaccesses"`} {
+			if strings.Contains(quotaCRStr, forbid) {
+				t.Errorf("quota-only manager-role must omit %s: %s", forbid, quotaCRStr)
+			}
+		}
+
+		// ResourcePool without Kueue omits topologies.
+		rpNoKueueObjs, _ := renderChart(t, "workspace-system",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.resourcePool=true",
+			"--set", "kueue.enabled=false",
+		)
+		rpNoKueueCR := findObject(rpNoKueueObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if rpNoKueueCR == nil {
+			t.Fatal("expected resourcePool-without-kueue manager-role")
+		}
+		if raw, _ := rpNoKueueCR.MarshalJSON(); strings.Contains(string(raw), `"topologies"`) {
+			t.Errorf("manager-role must omit topologies when kueue.enabled=false: %s", string(raw))
+		}
+	})
 }

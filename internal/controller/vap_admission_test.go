@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -31,8 +32,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -64,11 +67,15 @@ func clientAsUserWithGroups(username string, groups []string) client.Client {
 }
 
 func renderChartVAPs(extraArgs ...string) []*unstructured.Unstructured {
+	return renderChartVAPsForRelease("vaptest", extraArgs...)
+}
+
+func renderChartVAPsForRelease(releaseName string, extraArgs ...string) []*unstructured.Unstructured {
 	if _, err := exec.LookPath("helm"); err != nil {
 		Skip("helm binary not found in PATH")
 	}
 	chartDir := filepath.Join("..", "..", "charts", "workspace")
-	args := append([]string{"template", "vaptest", chartDir, "--namespace", "workspace-system"}, extraArgs...)
+	args := append([]string{"template", releaseName, chartDir, "--namespace", "workspace-system"}, extraArgs...)
 	out, err := exec.Command("helm", args...).CombinedOutput()
 	Expect(err).NotTo(HaveOccurred(), "helm template failed: %s", string(out))
 
@@ -408,8 +415,14 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			naming.LabelInstanceType:        "cpu-4c16g",
 		}
 
-		// Valid DevBox passes.
-		okBox := newDevBox("ok-box", baseLabels, nil, map[string]any{"image": "ubuntu:24.04"})
+		// Valid DevBox passes (including kueue.x-k8s.io/max-exec-time-seconds).
+		okLabels := map[string]string{
+			"kueue.x-k8s.io/queue-name":            "ondemand",
+			"kueue.x-k8s.io/priority-class":        "kp-devbox",
+			"kueue.x-k8s.io/max-exec-time-seconds": "3600",
+			naming.LabelInstanceType:               "cpu-4c16g",
+		}
+		okBox := newDevBox("ok-box", okLabels, nil, map[string]any{"image": "ubuntu:24.04"})
 		Expect(tenantCli.Create(ctx, okBox)).To(Succeed())
 
 		// Explicit spec.resources in Strict workspace rejected (forbidDevBoxExplicitResources defaults true).
@@ -843,5 +856,506 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 
 		delete(cur.Annotations, "k8s.v1.cni.cncf.io/network-status")
 		Expect(tenantCli.Update(ctx, cur)).To(Satisfy(apierrors.IsForbidden))
+	})
+
+	It("forbids MIG unconditionally when webhook is disabled while allowing non-NVIDIA GPUs without nvidia RuntimeClass", func() {
+		rc := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "nvidia"}, Handler: "nvidia"}
+		if err := k8sClient.Create(ctx, rc); err == nil {
+			DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, rc)) })
+		} else {
+			Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(), "unexpected RuntimeClass create error: %v", err)
+		}
+
+		// Even with a spoofed mig-granted annotation, webhook.enabled=false must reject MIG Pods.
+		spoofMIG := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-no-wh-mig",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name": "ondemand",
+					"kueue.x-k8s.io/managed":    "true",
+					naming.LabelInstanceType:    "gpu-a100-mig-1g",
+				},
+				Annotations: map[string]string{
+					naming.AnnotationMIGGranted: valueTrue,
+				},
+			},
+			Spec: corev1.PodSpec{
+				RuntimeClassName: new("nvidia"),
+				SchedulingGates:  []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Image: "ubuntu:24.04",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							corev1.ResourceName("nvidia.com/mig-1g.5gb"): resource.MustParse("1"),
+						},
+					},
+				}},
+			},
+		}
+		spoofErr := tenantCli.Create(ctx, spoofMIG)
+		Expect(spoofErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(spoofErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// Non-NVIDIA GPU Pod (amd.com/gpu) is allowed with empty/default runtimeClassName...
+		amdPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-amd-gpu-ok",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name": "ondemand",
+					"kueue.x-k8s.io/managed":    "true",
+					naming.LabelInstanceType:    "gpu-mi300x-1x",
+				},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Image: "ubuntu:24.04",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							corev1.ResourceName("amd.com/gpu"): resource.MustParse("1"),
+						},
+					},
+				}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, amdPod)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, amdPod)) })
+
+		// ...but requesting runtimeClassName: nvidia for a non-NVIDIA GPU Pod is forbidden by tenant-policy.
+		amdNvidiaRuntime := amdPod.DeepCopy()
+		amdNvidiaRuntime.Name = "vap-amd-nvidia-rc-bad"
+		amdNvidiaRuntime.ResourceVersion = ""
+		amdNvidiaRuntime.UID = ""
+		amdNvidiaRuntime.Spec.RuntimeClassName = new("nvidia")
+		amdErr := tenantCli.Create(ctx, amdNvidiaRuntime)
+		Expect(amdErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(amdErr.Error()).To(ContainSubstring("tenant-policy"))
+	})
+})
+
+var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, func() {
+	const imgNS = "vap-img-ws"
+
+	var (
+		createdObjs []*unstructured.Unstructured
+		tenantCli   client.Client
+		devboxCli   client.Client
+		kueueCli    client.Client
+	)
+
+	BeforeAll(func() {
+		vaps := renderChartVAPsForRelease("vapimg",
+			"--set", "admissionPolicy.imagePolicy.enabled=true",
+			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,harbor.example.com:5000/,nvcr.io/}",
+			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
+		)
+		var imgVAPs []*unstructured.Unstructured
+		for _, u := range vaps {
+			if strings.Contains(u.GetName(), "image-policy") {
+				imgVAPs = append(imgVAPs, u)
+			}
+		}
+		Expect(imgVAPs).NotTo(BeEmpty())
+
+		for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
+			for _, u := range imgVAPs {
+				if u.GetKind() != kind {
+					continue
+				}
+				obj := u.DeepCopy()
+				Expect(k8sClient.Create(ctx, obj)).To(Succeed(), "create %s/%s", obj.GetKind(), obj.GetName())
+				createdObjs = append(createdObjs, obj)
+			}
+		}
+		DeferCleanup(func() {
+			for _, obj := range slices.Backward(createdObjs) {
+				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, obj))
+			}
+		})
+
+		ns := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: imgNS,
+				Labels: map[string]string{
+					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
+					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ns)) })
+
+		tenantCli = clientAsUser("system:serviceaccount:workspace-accounts:wsa-img-alice")
+		devboxCli = clientAsUser("system:serviceaccount:devbox-system:controller")
+		kueueCli = clientAsUser("system:serviceaccount:kueue-system:controller")
+
+		// Wait until image-policy and workload-image-policy activate and pass CEL type checking with zero warnings.
+		Eventually(func() bool {
+			probe := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "img-warmup-probe", Namespace: imgNS},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "docker.io/library/ubuntu:24.04"}}},
+			}
+			err := tenantCli.Create(ctx, probe, client.DryRunAll)
+			if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "vapimg-workspace-image-policy") {
+				return false
+			}
+			jobProbe := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "img-job-warmup-probe", Namespace: imgNS},
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							RestartPolicy: corev1.RestartPolicyNever,
+							Containers:    []corev1.Container{{Name: "run", Image: "docker.io/library/ubuntu:24.04"}},
+						},
+					},
+				},
+			}
+			jobErr := tenantCli.Create(ctx, jobProbe, client.DryRunAll)
+			return apierrors.IsForbidden(jobErr) && strings.Contains(jobErr.Error(), "vapimg-workspace-workload-image-policy")
+		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
+
+		Eventually(func(g Gomega) {
+			for _, obj := range createdObjs {
+				if obj.GetKind() != "ValidatingAdmissionPolicy" {
+					continue
+				}
+				policy := &unstructured.Unstructured{}
+				policy.SetGroupVersionKind(obj.GroupVersionKind())
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), policy)).To(Succeed())
+				warns, _, _ := unstructured.NestedSlice(policy.Object, "status", "typeChecking", "expressionWarnings")
+				g.Expect(warns).To(BeEmpty(), "policy %s has CEL type warnings: %v", obj.GetName(), warns)
+			}
+		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
+	})
+
+	It("enforces allowedRegistries and forbidLatestTag on Pods, ephemeralContainers, and workloads while exempting trusted SAs", func() {
+		// 1. Whitelisted registry (with or without explicit port) + explicit tag allowed.
+		okTagPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "ok-tag-pod", Namespace: imgNS},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "init", Image: "harbor.example.com:5000/team/init:v1.0"}},
+				Containers:     []corev1.Container{{Name: "app", Image: "harbor.example.com/team/app:v2.3.4"}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, okTagPod)).To(Succeed())
+
+		// 2. Whitelisted registry + immutable digest allowed.
+		okDigestPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "ok-digest-pod", Namespace: imgNS},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Image: "nvcr.io/nvidia/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, okDigestPod)).To(Succeed())
+
+		// 3. Untrusted registry, prefix spoof, :latest, untagged (including port-only colon), and empty tag/digest denied on Pod CREATE.
+		for _, tc := range []struct {
+			name  string
+			image string
+		}{
+			{"untrusted-reg", "docker.io/library/ubuntu:24.04"},
+			{"prefix-spoof", "harbor.example.com.evil.io/team/app:v1.0"},
+			{"latest-tag", "harbor.example.com/team/app:latest"},
+			{"untagged", "harbor.example.com/team/app"},
+			{"port-untagged", "harbor.example.com:5000/team/app"},
+			{"empty-tag", "harbor.example.com/team/app:"},
+			{"empty-digest", "harbor.example.com/team/app@sha256:"},
+		} {
+			badPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "bad-" + tc.name, Namespace: imgNS},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: tc.image}}},
+			}
+			Expect(tenantCli.Create(ctx, badPod)).To(Satisfy(apierrors.IsForbidden), "expected deny for %s (%s)", tc.name, tc.image)
+		}
+
+		// 4. Untrusted initContainer image denied.
+		badInitPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-init-pod", Namespace: imgNS},
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "init", Image: "docker.io/busybox:1.36"}},
+				Containers:     []corev1.Container{{Name: "app", Image: "harbor.example.com/team/app:v1.0"}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, badInitPod)).To(Satisfy(apierrors.IsForbidden))
+
+		// 5. Ephemeral container with untrusted or :latest image denied on pods/ephemeralcontainers UPDATE; whitelisted tagged allowed.
+		ephBad := okTagPod.DeepCopy()
+		ephBad.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "dbg-bad", Image: "docker.io/nicolaka/netshoot:v0.12"},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephBad)).To(Satisfy(apierrors.IsForbidden))
+
+		ephLatest := okTagPod.DeepCopy()
+		ephLatest.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "dbg-latest", Image: "harbor.example.com/tools/debug:latest"},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephLatest)).To(Satisfy(apierrors.IsForbidden))
+
+		ephOK := okTagPod.DeepCopy()
+		ephOK.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "dbg-ok", Image: "harbor.example.com/tools/debug:v1.0"},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephOK)).To(Succeed())
+
+		// 6. Top-level Deployment, Job, and CronJob give immediate feedback at submit time.
+		badDeploy := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-deploy", Namespace: imgNS},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "bad"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "bad"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "harbor.example.com/team/app:latest"}}},
+				},
+			},
+		}
+		Expect(tenantCli.Create(ctx, badDeploy)).To(Satisfy(apierrors.IsForbidden))
+
+		okDeploy := badDeploy.DeepCopy()
+		okDeploy.Name = "ok-deploy"
+		okDeploy.Spec.Template.Spec.Containers[0].Image = "harbor.example.com/team/app:v1.0"
+		Expect(tenantCli.Create(ctx, okDeploy)).To(Succeed())
+
+		badJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-job", Namespace: imgNS},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers:    []corev1.Container{{Name: "run", Image: "docker.io/library/python:3.12"}},
+					},
+				},
+			},
+		}
+		Expect(tenantCli.Create(ctx, badJob)).To(Satisfy(apierrors.IsForbidden))
+
+		badCronJob := &batchv1.CronJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-cron", Namespace: imgNS},
+			Spec: batchv1.CronJobSpec{
+				Schedule: "*/5 * * * *",
+				JobTemplate: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								RestartPolicy: corev1.RestartPolicyNever,
+								Containers:    []corev1.Container{{Name: "cron", Image: "harbor.example.com/team/cron"}},
+							},
+						},
+					},
+				},
+			},
+		}
+		Expect(tenantCli.Create(ctx, badCronJob)).To(Satisfy(apierrors.IsForbidden))
+
+		okCronJob := badCronJob.DeepCopy()
+		okCronJob.Name = "ok-cron"
+		okCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image = "harbor.example.com/team/cron:v1.0"
+		Expect(tenantCli.Create(ctx, okCronJob)).To(Succeed())
+
+		// 7. Trusted controller SA is exempt on CREATE, and subsequent non-image UPDATE (e.g. Kueue gate clear) still succeeds.
+		trustedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "trusted-sa-pod", Namespace: imgNS},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:      []corev1.Container{{Name: "devbox", Image: "ubuntu:latest"}},
+			},
+		}
+		Expect(devboxCli.Create(ctx, trustedPod)).To(Succeed())
+
+		cur := &corev1.Pod{}
+		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(trustedPod), cur)).To(Succeed())
+		cur.Spec.SchedulingGates = nil
+		Expect(kueueCli.Update(ctx, cur)).To(Succeed())
+	})
+})
+
+var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", Ordered, func() {
+	const migNS = "vap-mig-ws"
+
+	var (
+		createdObjs []*unstructured.Unstructured
+		tenantCli   client.Client
+	)
+
+	BeforeAll(func() {
+		vaps := renderChartVAPsForRelease("vapmig",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+		)
+		var tenantVAPs []*unstructured.Unstructured
+		for _, u := range vaps {
+			if strings.Contains(u.GetName(), "tenant-policy") {
+				tenantVAPs = append(tenantVAPs, u)
+			}
+		}
+		Expect(tenantVAPs).NotTo(BeEmpty())
+
+		for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
+			for _, u := range tenantVAPs {
+				if u.GetKind() != kind {
+					continue
+				}
+				obj := u.DeepCopy()
+				Expect(k8sClient.Create(ctx, obj)).To(Succeed(), "create %s/%s", obj.GetKind(), obj.GetName())
+				createdObjs = append(createdObjs, obj)
+			}
+		}
+		DeferCleanup(func() {
+			for _, obj := range slices.Backward(createdObjs) {
+				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, obj))
+			}
+		})
+
+		ns := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: migNS,
+				Labels: map[string]string{
+					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
+					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ns)) })
+
+		rc := &nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "nvidia"}, Handler: "nvidia"}
+		if err := k8sClient.Create(ctx, rc); err == nil {
+			DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, rc)) })
+		} else {
+			Expect(apierrors.IsAlreadyExists(err)).To(BeTrue(), "unexpected RuntimeClass create error: %v", err)
+		}
+
+		tenantCli = clientAsUser("system:serviceaccount:workspace-accounts:wsa-mig-alice")
+
+		Eventually(func() bool {
+			probe := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "mig-warmup-probe", Namespace: migNS},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "app",
+						Image: "ubuntu:24.04",
+						Resources: corev1.ResourceRequirements{
+							Limits: corev1.ResourceList{
+								corev1.ResourceName("nvidia.com/mig-1g.5gb"): resource.MustParse("1"),
+							},
+						},
+					}},
+				},
+			}
+			err := tenantCli.Create(ctx, probe, client.DryRunAll)
+			if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "vapmig-workspace-tenant-policy") {
+				return false
+			}
+			// Also confirm any previously deleted tenant-policy has been evicted from the apiserver VAP informer.
+			grantedProbe := probe.DeepCopy()
+			grantedProbe.Name = "mig-granted-warmup-probe"
+			grantedProbe.Annotations = map[string]string{naming.AnnotationMIGGranted: valueTrue}
+			grantedProbe.Spec.RuntimeClassName = new("nvidia")
+			return tenantCli.Create(ctx, grantedProbe, client.DryRunAll) == nil
+		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
+
+		Eventually(func(g Gomega) {
+			for _, obj := range createdObjs {
+				if obj.GetKind() != "ValidatingAdmissionPolicy" {
+					continue
+				}
+				policy := &unstructured.Unstructured{}
+				policy.SetGroupVersionKind(obj.GroupVersionKind())
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), policy)).To(Succeed())
+				warns, _, _ := unstructured.NestedSlice(policy.Object, "status", "typeChecking", "expressionWarnings")
+				g.Expect(warns).To(BeEmpty(), "policy %s has CEL type warnings: %v", obj.GetName(), warns)
+			}
+		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
+	})
+
+	It("gates MIG behind mig-granted + nvidia RuntimeClass and permits non-NVIDIA GPUs without nvidia RuntimeClass", func() {
+		// 1. Raw MIG Pod without mig-granted is denied.
+		rawMIG := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "raw-mig-denied", Namespace: migNS},
+			Spec: corev1.PodSpec{
+				RuntimeClassName: new("nvidia"),
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Image: "ubuntu:24.04",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							corev1.ResourceName("nvidia.com/mig-1g.5gb"): resource.MustParse("1"),
+						},
+					},
+				}},
+			},
+		}
+		rawMIGErr := tenantCli.Create(ctx, rawMIG)
+		Expect(rawMIGErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(rawMIGErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// 2. Webhook-stamped MIG Pod (mig-granted=true + nvidia.com/mig-* > 0 + runtimeClassName=nvidia) is allowed.
+		grantedMIG := rawMIG.DeepCopy()
+		grantedMIG.Name = "granted-mig-ok"
+		grantedMIG.Annotations = map[string]string{naming.AnnotationMIGGranted: valueTrue}
+		Expect(tenantCli.Create(ctx, grantedMIG)).To(Succeed())
+
+		// 3. mig-granted=true with zero GPU/MIG must still be denied when requesting runtimeClassName=nvidia.
+		zeroMIG := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "zero-mig-nvidia-rc-denied",
+				Namespace:   migNS,
+				Annotations: map[string]string{naming.AnnotationMIGGranted: valueTrue},
+			},
+			Spec: corev1.PodSpec{
+				RuntimeClassName: new("nvidia"),
+				Containers:       []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+			},
+		}
+		zeroMIGErr := tenantCli.Create(ctx, zeroMIG)
+		Expect(zeroMIGErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(zeroMIGErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// 4. Non-NVIDIA GPUs (amd.com/gpu, huawei.com/Ascend910) run cleanly with empty/default runtimeClassName.
+		for _, tc := range []struct {
+			name string
+			res  corev1.ResourceName
+		}{
+			{"amd-ok", corev1.ResourceName("amd.com/gpu")},
+			{"ascend-ok", corev1.ResourceName("huawei.com/Ascend910")},
+		} {
+			gpuPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: migNS},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "app",
+						Image: "ubuntu:24.04",
+						Resources: corev1.ResourceRequirements{
+							Limits: corev1.ResourceList{tc.res: resource.MustParse("1")},
+						},
+					}},
+				},
+			}
+			Expect(tenantCli.Create(ctx, gpuPod)).To(Succeed())
+		}
+
+		// 5. Non-NVIDIA GPU Pod requesting runtimeClassName: nvidia is denied by tenant-policy.
+		amdBadRC := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "amd-nvidia-rc-denied", Namespace: migNS},
+			Spec: corev1.PodSpec{
+				RuntimeClassName: new("nvidia"),
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Image: "ubuntu:24.04",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{corev1.ResourceName("amd.com/gpu"): resource.MustParse("1")},
+					},
+				}},
+			},
+		}
+		amdBadErr := tenantCli.Create(ctx, amdBadRC)
+		Expect(amdBadErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(amdBadErr.Error()).To(ContainSubstring("tenant-policy"))
 	})
 })

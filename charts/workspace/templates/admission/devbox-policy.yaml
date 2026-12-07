@@ -167,21 +167,21 @@ spec:
   - expression: >-
       variables.isKueueController || (
         variables.isCreate
-          ? (!(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('kueue.x-k8s.io/') && !(k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']))) &&
-             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('kueue.x-k8s.io/') && !(k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']))))
+          ? (!(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('kueue.x-k8s.io/') && !(k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']))) &&
+             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('kueue.x-k8s.io/') && !(k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']))))
           : ((!has(object.metadata.labels) || object.metadata.labels.all(k,
-               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']) ||
+               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']) ||
                (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
              (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']) ||
+               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']) ||
                (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))) &&
              (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']) ||
+               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']) ||
                (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
              (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
-               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class']) ||
+               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']) ||
                (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))))
-    message: "Only kueue.x-k8s.io/queue-name and kueue.x-k8s.io/priority-class may be set by tenant callers on DevBox; other kueue.x-k8s.io/* metadata is reserved for Kueue controllers"
+    message: "Only kueue.x-k8s.io/queue-name, kueue.x-k8s.io/priority-class, and kueue.x-k8s.io/max-exec-time-seconds may be set by tenant callers on DevBox; other kueue.x-k8s.io/* metadata is reserved for Kueue controllers"
     reason: Forbidden
   - expression: >-
       !has(object.spec.tolerations) || object.spec.tolerations.all(t,

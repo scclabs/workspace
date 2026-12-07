@@ -254,3 +254,14 @@ true
 {{- end -}}
 {{- range $i, $s := $sas }}{{ if $i }}, {{ end }}'{{ $s }}'{{- end -}}
 {{- end }}
+
+{{- define "workspace.imagePolicyRegistriesCEL" -}}
+{{- $imgPol := (.Values.admissionPolicy | default dict).imagePolicy | default dict -}}
+{{- $regs := $imgPol.allowedRegistries | default list -}}
+{{- range $i, $r := $regs -}}
+{{-   if or (not (kindIs "string" $r)) (eq $r "") (contains "'" $r) (regexMatch "[[:space:]]" $r) -}}
+{{-     fail (printf "admissionPolicy.imagePolicy.allowedRegistries entry %q must be a non-empty string without single quotes or whitespace" $r) -}}
+{{-   end -}}
+{{-   if $i }}, {{ end }}'{{ $r }}'
+{{- end -}}
+{{- end }}

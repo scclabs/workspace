@@ -44,6 +44,13 @@ rules:
   verbs:
   - create
   - patch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
 {{- if or $ws $rp $net $quota $queue $obs }}
 - apiGroups:
   - ""
@@ -76,6 +83,7 @@ rules:
   # Workspace reconciler manages the JuiceFS mask ConfigMap.
   - configmaps
   {{- end }}
+  - limitranges
   - resourcequotas
   verbs:
   - create
@@ -230,6 +238,7 @@ rules:
   {{- if $rp }}
   - cohorts
   - resourceflavors
+  - topologies
   {{- end }}
   verbs:
   - create
@@ -312,8 +321,10 @@ rules:
 {{- $crdFin = append $crdFin "namespacequeues/finalizers" }}
 {{- $crdStatus = append $crdStatus "namespacequeues/status" }}
 {{- end }}
-{{- if $acc }}
+{{- if or $ws $acc }}
 {{- $crdRW = append $crdRW "namespaceaccesses" }}
+{{- end }}
+{{- if $acc }}
 {{- $crdFin = append $crdFin "namespaceaccesses/finalizers" }}
 {{- $crdStatus = append $crdStatus "namespaceaccesses/status" }}
 {{- end }}
