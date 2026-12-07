@@ -21,10 +21,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -324,11 +327,13 @@ func TestCapacityDashboardReadyDegradedOversubscribed(t *testing.T) {
 	nq := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
 		Spec: v1.NamespaceQueueSpec{
-			Guarantees: []v1.WorkspaceComputeQuota{{
-				GPUModel:       "h800",
-				RDMA:           true,
-				GuaranteedGPUs: 8,
-			}},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       "h800",
+					RDMA:           true,
+					GuaranteedGPUs: 8,
+				}},
+			},
 		},
 	}
 
@@ -720,7 +725,48 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 	nq := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-ok"},
 		Spec: v1.NamespaceQueueSpec{
-			Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8}},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8}},
+			},
+		},
+	}
+	wlPath := "/mutate-workload"
+	podPath := "/mutate--v1-pod"
+	healthyWebhook := &admissionregistrationv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "00-workspace-mutating-webhook-configuration",
+			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+		},
+		Webhooks: []admissionregistrationv1.MutatingWebhook{
+			{
+				Name: "00-mworkload.workspace.scclabs.dev",
+				ClientConfig: admissionregistrationv1.WebhookClientConfig{
+					CABundle: []byte("fake-ca-cert"),
+					Service:  &admissionregistrationv1.ServiceReference{Namespace: platform.DefaultNamespace, Name: "workspace-webhook-service", Path: &wlPath},
+				},
+			},
+			{
+				Name: "01-mpod.workspace.scclabs.dev",
+				ClientConfig: admissionregistrationv1.WebhookClientConfig{
+					CABundle: []byte("fake-ca-cert"),
+					Service:  &admissionregistrationv1.ServiceReference{Namespace: platform.DefaultNamespace, Name: "workspace-webhook-service", Path: &podPath},
+				},
+			},
+		},
+	}
+	healthyVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "workspace-tenant-policy",
+			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+		},
+	}
+	healthyVAPBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "workspace-tenant-policy-binding",
+			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName: "workspace-tenant-policy",
 		},
 	}
 
@@ -729,6 +775,9 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 		[]runtime.Object{
 			readyPod,
 			validCM,
+			healthyWebhook,
+			healthyVAP,
+			healthyVAPBinding,
 			makeComputeNode("gpu-1", "h800", true, 8, true),
 			makeComputeNode("gpu-2", "h800", true, 8, true),
 		},
@@ -794,7 +843,9 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 	oversubNQ := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-broken"},
 		Spec: v1.NamespaceQueueSpec{
-			Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 32}},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 32}},
+			},
 		},
 	}
 	svcFail, _, _, outFail, _ := newFullTestService(t,
@@ -1323,5 +1374,286 @@ func TestCLIWiringAndNamespaceRegistryDoctorChecks(t *testing.T) {
 	}
 	if !strings.Contains(svc.Out.(*bytes.Buffer).String(), "[FAIL] harbor-pull-secret") {
 		t.Fatalf("expected [FAIL] harbor-pull-secret, got:\n%s", svc.Out.(*bytes.Buffer).String())
+	}
+}
+
+func TestWriteKubeconfigFileAtomicAndSymlinkSafe(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "sub", "tenant.kubeconfig")
+
+	// 1. Fresh write creates parent dir (0700) and file (0600) with no leftover temp files.
+	if err := WriteKubeconfigFile(outPath, []byte("token-v1\n")); err != nil {
+		t.Fatalf("WriteKubeconfigFile v1: %v", err)
+	}
+	info, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatalf("stat kubeconfig: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected mode 0600, got %o", perm)
+	}
+	entries, err := os.ReadDir(filepath.Dir(outPath))
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "tenant.kubeconfig" {
+		t.Fatalf("expected no leftover temp files, got %v", entries)
+	}
+
+	// 2. Atomic overwrite replaces symlink itself rather than writing through symlink target.
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("original-secret"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	linkPath := filepath.Join(dir, "link.kubeconfig")
+	if err := os.Symlink(victim, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if err := WriteKubeconfigFile(linkPath, []byte("token-v2\n")); err != nil {
+		t.Fatalf("WriteKubeconfigFile over symlink: %v", err)
+	}
+	victimBytes, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatalf("read victim: %v", err)
+	}
+	if string(victimBytes) != "original-secret" {
+		t.Fatalf("expected symlink target untouched, got %q", string(victimBytes))
+	}
+	linkInfo, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("lstat linkPath: %v", err)
+	}
+	if linkInfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("expected atomic rename to replace symlink with regular file")
+	}
+	if linkInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected replaced file mode 0600, got %o", linkInfo.Mode().Perm())
+	}
+	got, err := os.ReadFile(linkPath)
+	if err != nil || string(got) != "token-v2\n" {
+		t.Fatalf("unexpected kubeconfig contents: %q (err=%v)", string(got), err)
+	}
+}
+
+func TestStatusQuotaAndAccessSections(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	exp := metav1.NewTime(now.Add(48 * time.Hour))
+
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "team-qa",
+			CreationTimestamp: metav1.NewTime(now.Add(-24 * time.Hour)),
+		},
+		Status: v1.WorkspaceStatus{
+			Namespace: "team-qa",
+			Phase:     phaseRunning,
+			Conditions: []metav1.Condition{{
+				Type:   v1.ConditionReady,
+				Status: metav1.ConditionTrue,
+				Reason: phaseReady,
+			}},
+		},
+	}
+	nqt := &v1.NamespaceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-qa"},
+		Spec: v1.NamespaceQuotaSpec{
+			StoragePools: []string{"nvme-fast"},
+			Quota: v1.WorkspaceQuota{
+				MaxPods: 100,
+			},
+		},
+	}
+	rq := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: "team-qa"},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourcePods:        resource.MustParse("100"),
+				corev1.ResourceRequestsCPU: resource.MustParse("64"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourcePods:        resource.MustParse("12"),
+				corev1.ResourceRequestsCPU: resource.MustParse("8"),
+			},
+		},
+	}
+	na := &v1.NamespaceAccess{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-qa"},
+		Spec:       v1.NamespaceAccessSpec{DelegateIssuance: true},
+		Status: v1.NamespaceAccessStatus{
+			Accounts: []v1.NamespaceAccessAccountStatus{
+				{
+					Name:           "alice",
+					Kind:           v1.AccessSubjectKindServiceAccount,
+					ServiceAccount: "wsn-team-qa-alice",
+					Role:           "admin",
+					State:          "Active",
+					ExpiresAt:      &exp,
+				},
+				{
+					Name:  "oidc:ml-team",
+					Kind:  v1.AccessSubjectKindGroup,
+					Role:  "runner",
+					State: "Active",
+				},
+			},
+		},
+	}
+
+	svc, _, _, outBuf, _ := newFullTestService(t, []runtime.Object{rq}, []ctrlclient.Object{ws, nqt, na})
+	svc.Now = func() time.Time { return now }
+
+	if err := svc.Status(ctx, StatusOptions{Workspace: "team-qa"}); err != nil {
+		t.Fatalf("Status detail: %v", err)
+	}
+	out := outBuf.String()
+	for _, want := range []string{
+		"Quota:",
+		"StoragePools:  nvme-fast",
+		"ResourceQuota: " + naming.ResourceQuotaName,
+		"pods",
+		"12",
+		"100",
+		"requests.cpu",
+		"Access:",
+		"DelegateIssuance: true",
+		"alice",
+		"wsn-team-qa-alice",
+		"oidc:ml-team",
+		"Group",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("status detail missing %q:\n%s", want, out)
+		}
+	}
+
+	// JSON output contract stays v1.Workspace.
+	outBuf.Reset()
+	if err := svc.Status(ctx, StatusOptions{Workspace: "team-qa", Output: "json"}); err != nil {
+		t.Fatalf("Status json: %v", err)
+	}
+	var decoded v1.Workspace
+	if err := json.Unmarshal(outBuf.Bytes(), &decoded); err != nil || decoded.Name != "team-qa" {
+		t.Fatalf("expected v1.Workspace JSON output, got err=%v decoded=%+v", err, decoded)
+	}
+}
+
+func TestDoctorWebhooksVAPAndNamespaceObservability(t *testing.T) {
+	ctx := context.Background()
+	wlPath := "/mutate-workload"
+
+	// 1. Cluster doctor: missing CA bundle on webhook -> FAIL; unbound VAP -> FAIL.
+	badWebhook := &admissionregistrationv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "00-workspace-mutating-webhook-configuration",
+			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+		},
+		Webhooks: []admissionregistrationv1.MutatingWebhook{{
+			Name: "00-mworkload.workspace.scclabs.dev",
+			ClientConfig: admissionregistrationv1.WebhookClientConfig{
+				Service: &admissionregistrationv1.ServiceReference{Namespace: platform.DefaultNamespace, Name: "ws-webhook", Path: &wlPath},
+			},
+		}},
+	}
+	unboundVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "workspace-tenant-policy",
+			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+		},
+	}
+	svcBad, kubeBad, _, outBad, _ := newFullTestService(t, []runtime.Object{badWebhook, unboundVAP}, nil)
+	kubeBad.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()
+	err := svcBad.Doctor(ctx, DoctorOptions{})
+	if exitErr, ok := errors.AsType[*ExitCodeError](err); !ok || exitErr.Code != 1 {
+		t.Fatalf("expected doctor FAIL on missing CA bundle and unbound VAP, got %v", err)
+	}
+	for _, want := range []string{"[FAIL] mutating-webhooks", "missing CA bundle", "[FAIL] validating-admission-policies", "have no binding"} {
+		if !strings.Contains(outBad.String(), want) {
+			t.Fatalf("expected %q in cluster doctor output:\n%s", want, outBad.String())
+		}
+	}
+
+	// 2. Target doctor inspects NamespaceObservability singleton ("default").
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-obs",
+			Labels: map[string]string{
+				naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+				naming.LabelWebhookMutate:      "true",
+			},
+		},
+	}
+	nobsFail := &v1.NamespaceObservability{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "team-obs"},
+		Status: v1.NamespaceObservabilityStatus{
+			Phase: "Error",
+			Conditions: []metav1.Condition{{
+				Type:    v1.ConditionReady,
+				Status:  metav1.ConditionFalse,
+				Reason:  "MetricsTenantError",
+				Message: "failed to sync MetricsTenant",
+			}},
+		},
+	}
+	svcObs, _, _, outObs, _ := newFullTestService(t, []runtime.Object{ns}, []ctrlclient.Object{nobsFail})
+	err = svcObs.Doctor(ctx, DoctorOptions{Namespace: "team-obs"})
+	if exitErr, ok := errors.AsType[*ExitCodeError](err); !ok || exitErr.Code != 1 {
+		t.Fatalf("expected target doctor FAIL for unhealthy NamespaceObservability, got %v", err)
+	}
+	if !strings.Contains(outObs.String(), "[FAIL] namespaceobservability/team-obs/default") {
+		t.Fatalf("expected NamespaceObservability check failure in doctor output:\n%s", outObs.String())
+	}
+}
+
+func TestCapacityNodeSlotsTruncatedAndFreeGPUBuckets(t *testing.T) {
+	ctx := context.Background()
+	largePool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "h800-mega"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
+		Status: v1.ResourcePoolStatus{
+			Phase:              phaseRunning,
+			SchedulableNodes:   300,
+			HealthyNodes:       300,
+			TotalNodes:         300,
+			AllocatedGPU:       400,
+			FreeGPU:            2000,
+			TotalGPU:           2400,
+			HotSpareGPU:        8,
+			NodeSlotsTruncated: true,
+			FreeGPUBuckets: map[string]int32{
+				"8": 220,
+				"4": 60,
+				"0": 20,
+			},
+		},
+	}
+
+	svc, _, _, outBuf, _ := newFullTestService(t, nil, []ctrlclient.Object{largePool})
+	if err := svc.Capacity(ctx, CapacityOptions{}); err != nil {
+		t.Fatalf("Capacity table: %v", err)
+	}
+	out := outBuf.String()
+	for _, want := range []string{
+		"FREE_GPU_BUCKETS",
+		"0g=20,4g=60,8g=220 (truncated)",
+		"per-node NodeSlots truncated on pool(s) h800-mega",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("capacity output missing %q:\n%s", want, out)
+		}
+	}
+
+	// JSON output preserves freeGPUBuckets and nodeSlotsTruncated.
+	outBuf.Reset()
+	if err := svc.Capacity(ctx, CapacityOptions{Output: "json"}); err != nil {
+		t.Fatalf("Capacity json: %v", err)
+	}
+	var report CapacityReport
+	if err := json.Unmarshal(outBuf.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal capacity JSON: %v", err)
+	}
+	if len(report.ResourcePools) != 1 || !report.ResourcePools[0].NodeSlotsTruncated || report.ResourcePools[0].FreeGPUBuckets["8"] != 220 {
+		t.Fatalf("unexpected capacity JSON pools: %+v", report.ResourcePools)
 	}
 }

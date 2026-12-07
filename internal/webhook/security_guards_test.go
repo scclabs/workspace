@@ -33,7 +33,18 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
+
+func testJuiceFSMaskRules() []platform.CSIConfigMaskRule {
+	return []platform.CSIConfigMaskRule{{
+		Provisioner:        "csi.juicefs.com",
+		StorageClassPrefix: "shared-juice",
+		ConfigMapName:      naming.JuiceFSMaskConfigMapName,
+		MountSubPath:       ".config",
+		MaskFileName:       "empty",
+	}}
+}
 
 func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 	s := testScheme(t)
@@ -118,15 +129,18 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 	).Build()
 	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
 
-	runPod := func(pod *corev1.Pod, user string) admission.Response {
+	runPodWith := func(mut *PodMutator, pod *corev1.Pod, user string) admission.Response {
 		raw, _ := json.Marshal(pod)
-		return m.Handle(context.Background(), admission.Request{
+		return mut.Handle(context.Background(), admission.Request{
 			AdmissionRequest: admissionv1.AdmissionRequest{
 				Namespace: "modelbest",
 				UserInfo:  authnv1.UserInfo{Username: user},
 				Object:    runtime.RawExtension{Raw: raw},
 			},
 		})
+	}
+	runPod := func(pod *corev1.Pod, user string) admission.Response {
+		return runPodWith(m, pod, user)
 	}
 
 	basePod := func() *corev1.Pod {
@@ -155,9 +169,19 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 		t.Fatal("expected tenant mounting jupyter-dev-hostkey via volumes[].secret to be denied")
 	}
 
-	// 2. Trusted DevBox controller mounting jupyter-dev-hostkey -> ALLOWED.
-	if resp := runPod(pVol, "system:serviceaccount:kubeport-system:kp-devbox-controller-manager"); !resp.Allowed {
-		t.Fatalf("expected trusted devbox controller mounting hostkey to be allowed, got: %+v", resp.Result)
+	// 2a. Unconfigured kubeport-system is NOT trusted by default -> DENIED.
+	if resp := runPod(pVol, "system:serviceaccount:kubeport-system:kp-devbox-controller-manager"); resp.Allowed {
+		t.Fatal("expected kubeport-system NOT to be trusted by default without explicit TrustedSAPrefixes")
+	}
+
+	// 2b. Explicitly trusted controller mounting jupyter-dev-hostkey -> ALLOWED.
+	mTrusted := &PodMutator{
+		Client:            c,
+		Decoder:           admission.NewDecoder(s),
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "system:serviceaccount:kubeport-system:", true),
+	}
+	if resp := runPodWith(mTrusted, pVol, "system:serviceaccount:kubeport-system:kp-devbox-controller-manager"); !resp.Allowed {
+		t.Fatalf("expected explicitly trusted controller mounting hostkey to be allowed, got: %+v", resp.Result)
 	}
 
 	// 3. Projected volume referencing workspace-registry-pull -> DENIED.
@@ -253,17 +277,37 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 	if resp := runPod(pDevBoxFakeShared, "alice@example.com"); resp.Allowed {
 		t.Fatal("expected managed-by=devbox Secret to remain denied even with shared-resource=true")
 	}
+
+	// 10. H-1 TOCTOU: Reserved platform Secret names/patterns must be DENIED even when NotFound!
+	for _, reservedName := range []string{
+		"workspace-registry-pull",
+		"workspace-registry-push",
+		"namespace-registry-pull",
+		"namespace-registry-push",
+		"future-box-hostkey",
+		"metrics-credentials",
+	} {
+		pPre := basePod()
+		pPre.Spec.Volumes = []corev1.Volume{{
+			Name:         "pre",
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: reservedName}},
+		}}
+		if resp := runPod(pPre, "alice@example.com"); resp.Allowed {
+			t.Fatalf("expected NotFound reserved platform Secret %q to be denied (H-1 TOCTOU)", reservedName)
+		}
+	}
 }
 
-func TestMaskJuiceFSConfigMounts(t *testing.T) {
+func TestMaskCSIConfigMounts(t *testing.T) {
 	s := testScheme(t)
+	rules := testJuiceFSMaskRules()
 	jfsSCName := "shared-juice"
 	customJFSSCName := "custom-jfs"
 	nvmeSCName := "block-nvme"
 
 	scCustom := &storagev1.StorageClass{
 		ObjectMeta:  metav1.ObjectMeta{Name: customJFSSCName},
-		Provisioner: juiceFSProvisioner,
+		Provisioner: "csi.juicefs.com",
 	}
 	scNVMe := &storagev1.StorageClass{
 		ObjectMeta:  metav1.ObjectMeta{Name: nvmeSCName},
@@ -272,14 +316,17 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 	pvcJFS := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "data-jfs", Namespace: "modelbest"},
 		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: &jfsSCName},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	pvcCustomJFS := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "custom-jfs-pvc", Namespace: "modelbest"},
 		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: &customJFSSCName},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	pvcNVMe := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "data-nvme", Namespace: "modelbest"},
 		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: &nvmeSCName},
+		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(scCustom, scNVMe, pvcJFS, pvcCustomJFS, pvcNVMe).Build()
@@ -319,19 +366,26 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 		},
 	}
 
-	changed, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", pod)
+	// When rules is empty, maskCSIConfigMounts must be an O(1) no-op doing zero API calls.
+	emptyPod := pod.DeepCopy()
+	if ch, err := maskCSIConfigMounts(context.Background(), nil, nil, "modelbest", emptyPod, nil, nil); err != nil || ch {
+		t.Fatalf("empty rules must be a no-op with zero API calls, got (%v, %v)", ch, err)
+	}
+
+	var cache pvcMaskCache
+	changed, err := maskCSIConfigMounts(context.Background(), c, c, "modelbest", pod, rules, &cache)
 	if err != nil {
-		t.Fatalf("maskJuiceFSConfigMounts returned unexpected error: %v", err)
+		t.Fatalf("maskCSIConfigMounts returned unexpected error: %v", err)
 	}
 	if !changed {
-		t.Fatal("expected maskJuiceFSConfigMounts to mutate Pod")
+		t.Fatal("expected maskCSIConfigMounts to mutate Pod")
 	}
 
 	// Verify projected mask volume was injected with mode 0444.
 	var foundVol bool
 	for _, v := range pod.Spec.Volumes {
 		if v.Name == naming.JuiceFSMaskConfigMapName {
-			if !isValidJuiceFSMaskVolume(&v) || v.Projected.DefaultMode == nil || *v.Projected.DefaultMode != 0444 {
+			if !isValidCSIMaskVolume(&v, rules[0]) || v.Projected.DefaultMode == nil || *v.Projected.DefaultMode != 0444 {
 				t.Fatalf("invalid mask volume: %+v", v)
 			}
 			foundVol = true
@@ -361,10 +415,10 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 	assertHasMask("container main", pod.Spec.Containers[0].VolumeMounts, "/mnt/juice/.config", "/mnt/juice-copy/.config", "/mnt/custom/.config")
 	assertHasMask("ephemeralContainer debug", pod.Spec.EphemeralContainers[0].VolumeMounts, "/dbg/.config")
 
-	// Idempotent on second call.
-	changedAgain, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", pod)
+	// Idempotent on second call (and hits bound PVC cache!).
+	changedAgain, err := maskCSIConfigMounts(context.Background(), c, c, "modelbest", pod, rules, &cache)
 	if err != nil || changedAgain {
-		t.Fatalf("second maskJuiceFSConfigMounts call = (%v, %v), want (false, nil)", changedAgain, err)
+		t.Fatalf("second maskCSIConfigMounts call = (%v, %v), want (false, nil)", changedAgain, err)
 	}
 
 	// Direct subPath: ".config" bypass attempt is rejected.
@@ -385,12 +439,11 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 			}},
 		},
 	}
-	if _, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", bypassPod); err == nil {
+	if _, err := maskCSIConfigMounts(context.Background(), c, c, "modelbest", bypassPod, rules, &cache); err == nil {
 		t.Fatal("expected subPath=.config bypass attempt to be denied")
 	}
 
-	// subPathExpr is kubelet-expanded from env at container start, so it cannot
-	// be validated statically: any subPathExpr on a JuiceFS volume is rejected.
+	// subPathExpr is kubelet-expanded from env at container start, so any subPathExpr on a CSI-masked volume is rejected.
 	exprPod := bypassPod.DeepCopy()
 	exprPod.Spec.Containers = []corev1.Container{{
 		Name: "main",
@@ -402,15 +455,39 @@ func TestMaskJuiceFSConfigMounts(t *testing.T) {
 			ReadOnly:    true,
 		}},
 	}}
-	if _, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", exprPod); err == nil {
-		t.Fatal("expected subPathExpr on a JuiceFS volume to be denied")
+	if _, err := maskCSIConfigMounts(context.Background(), c, c, "modelbest", exprPod, rules, &cache); err == nil {
+		t.Fatal("expected subPathExpr on a CSI-masked volume to be denied")
+	}
+
+	// H-1: NotFound PVC must fail closed when CSI config masks are configured.
+	missingPVCPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "missing-pvc", Namespace: "modelbest"},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name:         "future-jfs",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "does-not-exist-yet"}},
+			}},
+			Containers: []corev1.Container{{
+				Name:         "main",
+				VolumeMounts: []corev1.VolumeMount{{Name: "future-jfs", MountPath: "/data"}},
+			}},
+		},
+	}
+	if _, err := maskCSIConfigMounts(context.Background(), c, c, "modelbest", missingPVCPod, rules, &cache); err == nil {
+		t.Fatal("expected NotFound PVC to fail closed when CSIConfigMasks is enabled")
 	}
 }
 
 func TestIsTrustedCallerWithPrefixes_EmptySliceFailsClosed(t *testing.T) {
-	// nil falls back to platform defaults; explicit empty []string{} must fail closed.
+	// nil falls back to release-namespace default only (no hardcoded devbox-system / kubeport-system).
 	if !isTrustedCallerWithPrefixes("system:serviceaccount:workspace-system:controller", nil) {
-		t.Fatal("expected nil prefixes to use defaultTrustedSAPrefixes")
+		t.Fatal("expected nil prefixes to trust workspace-system")
+	}
+	if isTrustedCallerWithPrefixes("system:serviceaccount:devbox-system:controller", nil) {
+		t.Fatal("expected nil prefixes NOT to hardcode devbox-system")
+	}
+	if isTrustedCallerWithPrefixes("system:serviceaccount:kubeport-system:controller", nil) {
+		t.Fatal("expected nil prefixes NOT to hardcode kubeport-system")
 	}
 	if isTrustedCallerWithPrefixes("system:serviceaccount:workspace-system:controller", []string{}) {
 		t.Fatal("expected explicit empty customPrefixes []string{} to fail closed")
@@ -421,50 +498,73 @@ func TestIsTrustedCallerWithPrefixes_EmptySliceFailsClosed(t *testing.T) {
 	if !isTrustedCallerWithPrefixes("system:node:worker-1", []string{}) {
 		t.Fatal("expected kubelet node identity to remain trusted")
 	}
+	// With Integrations.DevBox enabled, devbox-system is trusted unless customPrefixes is explicit empty.
+	devBoxCfg := &platform.Config{Integrations: platform.IntegrationsConfig{DevBox: true}}
+	if !isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg) {
+		t.Fatal("expected devbox-system trusted when Integrations.DevBox=true")
+	}
+	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", []string{}, devBoxCfg) {
+		t.Fatal("expected explicit empty customPrefixes []string{} to fail closed even when Integrations.DevBox=true")
+	}
 }
 
-func TestMaskJuiceFSConfigMounts_EphemeralVolumeProtected(t *testing.T) {
+func TestMaskCSIConfigMounts_EphemeralAndDefaultStorageClass(t *testing.T) {
 	s := testScheme(t)
-	jfsClass := &storagev1.StorageClass{
-		ObjectMeta:  metav1.ObjectMeta{Name: "fast-jfs"},
-		Provisioner: juiceFSProvisioner,
+	rules := testJuiceFSMaskRules()
+	defaultJFSClass := &storagev1.StorageClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "cluster-default-jfs",
+			Annotations: map[string]string{annDefaultSC: "true"},
+		},
+		Provisioner: "csi.juicefs.com",
 	}
-	scName := "fast-jfs"
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(jfsClass).Build()
+	pvcNoSC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-default-sc", Namespace: "modelbest"},
+		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: nil},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(defaultJFSClass, pvcNoSC).Build()
 
+	// Ephemeral volume with StorageClassName == nil resolves cluster default StorageClass.
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "eph-jfs", Namespace: "modelbest"},
 		Spec: corev1.PodSpec{
-			Volumes: []corev1.Volume{{
-				Name: "jfs-eph",
-				VolumeSource: corev1.VolumeSource{
-					Ephemeral: &corev1.EphemeralVolumeSource{
-						VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
-							Spec: corev1.PersistentVolumeClaimSpec{
-								StorageClassName: &scName,
+			Volumes: []corev1.Volume{
+				{
+					Name: "jfs-eph",
+					VolumeSource: corev1.VolumeSource{
+						Ephemeral: &corev1.EphemeralVolumeSource{
+							VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
+								Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: nil},
 							},
 						},
 					},
 				},
-			}},
+				{
+					Name:         "jfs-def",
+					VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-default-sc"}},
+				},
+			},
 			Containers: []corev1.Container{{
-				Name:         "main",
-				VolumeMounts: []corev1.VolumeMount{{Name: "jfs-eph", MountPath: "/data"}},
+				Name: "main",
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: "jfs-eph", MountPath: "/data"},
+					{Name: "jfs-def", MountPath: "/pvc"},
+				},
 			}},
 		},
 	}
-	changed, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", pod)
+	changed, err := maskCSIConfigMounts(context.Background(), c, c, "modelbest", pod, rules, nil)
 	if err != nil || !changed {
-		t.Fatalf("expected JuiceFS generic ephemeral volume to be masked, got changed=%v err=%v", changed, err)
+		t.Fatalf("expected default-SC ephemeral & PVC volumes to be masked, got changed=%v err=%v", changed, err)
 	}
-	var masked bool
+	gotPaths := map[string]bool{}
 	for _, vm := range pod.Spec.Containers[0].VolumeMounts {
-		if vm.Name == naming.JuiceFSMaskConfigMapName && vm.MountPath == "/data/.config" && vm.ReadOnly {
-			masked = true
+		if vm.Name == naming.JuiceFSMaskConfigMapName && vm.ReadOnly {
+			gotPaths[vm.MountPath] = true
 		}
 	}
-	if !masked {
-		t.Fatalf("expected /data/.config mask mount on ephemeral JuiceFS volume, got %+v", pod.Spec.Containers[0].VolumeMounts)
+	if !gotPaths["/data/.config"] || !gotPaths["/pvc/.config"] {
+		t.Fatalf("expected /data/.config and /pvc/.config mask mounts, got %+v", pod.Spec.Containers[0].VolumeMounts)
 	}
 
 	bypass := pod.DeepCopy()
@@ -473,7 +573,7 @@ func TestMaskJuiceFSConfigMounts_EphemeralVolumeProtected(t *testing.T) {
 		MountPath: "/tmp/leaked",
 		SubPath:   ".config",
 	}}
-	if _, err := maskJuiceFSConfigMountsWithCatalog(context.Background(), c, c, "modelbest", bypass); err == nil {
-		t.Fatal("expected subPath=.config on ephemeral JuiceFS volume to be denied")
+	if _, err := maskCSIConfigMounts(context.Background(), c, c, "modelbest", bypass, rules, nil); err == nil {
+		t.Fatal("expected subPath=.config on ephemeral default-SC CSI volume to be denied")
 	}
 }
