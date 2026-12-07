@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
@@ -58,7 +60,8 @@ const (
 // N+1 hot-spare accounting, and per-node capacity slot observation.
 type ResourcePoolReconciler struct {
 	client.Client
-	Config *platform.Loader
+	Config   *platform.Loader
+	Recorder events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch;delete
@@ -67,6 +70,8 @@ type ResourcePoolReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacequeues,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=pods;configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // SetupWithManager registers the ResourcePool controller and pod nodeName index.
 func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -226,7 +231,7 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	matchedNodes := matchPoolNodes(nodes.Items, sel)
 
-	if err := r.clearReadyWarmingTaints(ctx, &pool, matchedNodes); err != nil {
+	if err := r.clearReadyWarmingTaints(ctx, &pool, matchedNodes, cfg.GPU.ResourceNames); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -258,6 +263,7 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.patchPoolStatus(ctx, &pool, base); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.emitPoolPhaseEvent(base.Status.Phase, &pool)
 	if !hasManagedTaints && controllerutil.ContainsFinalizer(&pool, naming.FinalizerResourcePool) {
 		metaBase := pool.DeepCopy()
 		controllerutil.RemoveFinalizer(&pool, naming.FinalizerResourcePool)
@@ -269,6 +275,25 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *ResourcePoolReconciler) emitPoolPhaseEvent(prevPhase string, pool *v1.ResourcePool) {
+	if r.Recorder == nil || pool == nil || prevPhase == pool.Status.Phase {
+		return
+	}
+	switch pool.Status.Phase {
+	case phaseDegraded:
+		r.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, "PoolDegraded", "Reconcile",
+			"ResourcePool degraded: %d/%d nodes healthy (%d/%d schedulable)",
+			pool.Status.HealthyNodes, pool.Status.TotalNodes,
+			pool.Status.SchedulableNodes, pool.Status.TotalNodes)
+	case phaseRunning:
+		if prevPhase == phaseDegraded {
+			r.Recorder.Eventf(pool, nil, corev1.EventTypeNormal, "PoolRecovered", "Reconcile",
+				"ResourcePool recovered: %d/%d nodes healthy",
+				pool.Status.HealthyNodes, pool.Status.TotalNodes)
+		}
+	}
 }
 
 func (r *ResourcePoolReconciler) platformConfig(ctx context.Context) (*platform.Config, error) {
@@ -297,11 +322,17 @@ func (r *ResourcePoolReconciler) clearReadyWarmingTaints(
 	ctx context.Context,
 	pool *v1.ResourcePool,
 	matchedNodes []*corev1.Node,
+	extraGPUs []string,
 ) error {
 	for _, node := range matchedNodes {
-		if instancetype.NodeHasTaintKey(node, naming.TaintNodeWarming) && instancetype.NodeWarmingReady(node, pool) {
+		if instancetype.NodeHasTaintKey(node, naming.TaintNodeWarming) &&
+			instancetype.NodeWarmingReadyWithGPU(node, pool, extraGPUs...) {
 			if err := r.stripTaintKeyFromNode(ctx, node, naming.TaintNodeWarming); err != nil {
 				return err
+			}
+			if r.Recorder != nil {
+				r.Recorder.Eventf(pool, node, corev1.EventTypeNormal, "NodeWarmingCleared", "ClearTaint",
+					"Cleared %s taint on ready node %s", naming.TaintNodeWarming, node.Name)
 			}
 		}
 	}
@@ -328,7 +359,7 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 		if ready {
 			healthy++
 		}
-		gpu := instancetype.NodeGPUCount(node)
+		gpu := instancetype.NodeGPUCountWithExtra(node, cfg.GPU.ResourceNames...)
 		totalGPU += gpu
 		if gpu > maxGPUPerNode {
 			maxGPUPerNode = gpu
@@ -337,7 +368,7 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 		if err != nil {
 			return false, err
 		}
-		stats, slot := resourcepool.SummarizeNodeAllocation(node, nodePods)
+		stats, slot := resourcepool.SummarizeNodeAllocationWithGPU(node, nodePods, cfg.GPU.ResourceNames...)
 		allocated += stats.AllocGPU
 
 		warming := instancetype.NodeHasTaintKey(node, naming.TaintNodeWarming)
@@ -362,7 +393,7 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 		if pool.Spec.HotSpareNodes != nil {
 			hotSpareNodes = *pool.Spec.HotSpareNodes
 		} else {
-			hasReserved, rErr := r.familyHasGuaranteedGPUs(ctx, pool, matchedNodes)
+			hasReserved, rErr := r.familyHasGuaranteedGPUsWithConfig(ctx, pool, matchedNodes, cfg.Compute)
 			if rErr != nil {
 				return false, rErr
 			}
@@ -409,18 +440,32 @@ func (r *ResourcePoolReconciler) familyHasGuaranteedGPUs(
 	pool *v1.ResourcePool,
 	matchedNodes []*corev1.Node,
 ) (bool, error) {
+	return r.familyHasGuaranteedGPUsWithConfig(ctx, pool, matchedNodes, platform.ComputeConfig{})
+}
+
+func (r *ResourcePoolReconciler) familyHasGuaranteedGPUsWithConfig(
+	ctx context.Context,
+	pool *v1.ResourcePool,
+	matchedNodes []*corev1.Node,
+	computeCfg platform.ComputeConfig,
+) (bool, error) {
 	gpuModel := pool.Spec.GPUModel
 	if strings.TrimSpace(gpuModel) == "" && len(matchedNodes) > 0 {
 		gpuModel = instancetype.NodeGPUModel(matchedNodes[0])
+		if strings.TrimSpace(gpuModel) == "" {
+			gpuModel = strings.TrimSpace(matchedNodes[0].Labels[naming.LabelGPUModel])
+		}
 	}
 	poolFam := naming.HardwareFamilyKey(gpuModel, pool.Spec.RDMA)
 	var queues v1.NamespaceQueueList
-	err := r.List(ctx, &queues, client.MatchingFields{IndexQueueGuaranteeFamily: poolFam}, client.Limit(1))
+	err := r.List(ctx, &queues, client.MatchingFields{IndexQueueGuaranteeFamily: poolFam})
 	if err == nil {
 		for i := range queues.Items {
-			if queues.Items[i].DeletionTimestamp.IsZero() {
-				return true, nil
+			nq := &queues.Items[i]
+			if capacity.IsInactiveQueueForReservations(nq) || !capacity.EffectiveOnDemandEnabled(nq, computeCfg) {
+				continue
 			}
+			return true, nil
 		}
 		return false, nil
 	}
@@ -438,7 +483,7 @@ func (r *ResourcePoolReconciler) familyHasGuaranteedGPUs(
 	}
 	for i := range queues.Items {
 		nq := &queues.Items[i]
-		if !nq.DeletionTimestamp.IsZero() {
+		if capacity.IsInactiveQueueForReservations(nq) || !capacity.EffectiveOnDemandEnabled(nq, computeCfg) {
 			continue
 		}
 		for _, g := range nq.Spec.Guarantees {

@@ -17,7 +17,11 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"fmt"
+	"strings"
+	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,11 +34,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 var _ = Describe("NamespaceQueue and Composite Workspace v0.22", Ordered, func() {
@@ -254,3 +262,276 @@ var _ = Describe("NamespaceQueue and Composite Workspace v0.22", Ordered, func()
 		}, timeout, interval).Should(Succeed())
 	})
 })
+
+func TestNamespaceQueueFairSharingHoldAndDrainCohortMaxExecMetricsEvents(t *testing.T) {
+	s := newControllerTestScheme(t)
+	nsName := "team-v024-unit"
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
+	weight := int32(4)
+	odMax := metav1.Duration{Duration: 24 * time.Hour}
+	spotMax := metav1.Duration{Duration: 2 * time.Hour}
+
+	nq := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       nsName,
+			UID:        types.UID("nq-uid-1"),
+			Generation: 1,
+		},
+		Spec: v1.NamespaceQueueSpec{
+			Cohort:            "dept-ai",
+			FairSharingWeight: &weight,
+			MaxExecutionTime:  &odMax,
+			Spot: &v1.WorkspaceSpotQuota{
+				MaxExecutionTime: &spotMax,
+			},
+			Guarantees: []v1.WorkspaceComputeQuota{{
+				GPUModel:       "h800",
+				RDMA:           true,
+				GuaranteedGPUs: 4,
+			}},
+		},
+	}
+
+	// Pre-seed live ClusterQueues with status.flavorsUsage so metrics capture BOTH OnDemand & Spot!
+	odCQ := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{"name": naming.QueueClusterQueue(nsName, naming.OndemandQueueName)},
+		"status": map[string]any{
+			"flavorsUsage": []any{
+				map[string]any{
+					"name": "h800-rdma",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "total": "4"},
+					},
+				},
+			},
+		},
+	}}
+	odCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
+	spotCQ := &unstructured.Unstructured{Object: map[string]any{
+		"metadata": map[string]any{"name": naming.QueueClusterQueue(nsName, naming.SpotQueueName)},
+		"status": map[string]any{
+			"flavorsUsage": []any{
+				map[string]any{
+					"name": "mi300x",
+					"resources": []any{
+						map[string]any{"name": "amd.com/gpu", "total": "6"},
+					},
+				},
+			},
+		},
+	}}
+	spotCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
+
+	amdNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "amd-unit-1",
+			Labels: map[string]string{"amd.com/gpu.product-name": "AMD-Instinct-MI300X"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("64"),
+				corev1.ResourceMemory: resource.MustParse("512Gi"),
+				"amd.com/gpu":         resource.MustParse("8"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithRESTMapper(newKueueTestRESTMapper(false)).
+		WithStatusSubresource(&v1.NamespaceQueue{}).
+		WithObjects(ns, nq, readyTestH800Node("h800-unit-1"), amdNode, odCQ, spotCQ).
+		Build()
+
+	rec := events.NewFakeRecorder(16)
+	r := &NamespaceQueueReconciler{
+		Client:              c,
+		APIReader:           c,
+		Config:              &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Recorder:            rec,
+		Kueue:               true,
+		ResourcePoolEnabled: true,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: nsName}}
+
+	// 1. Initial reconcile: projects FairSharing, Cohort, MaxExecutionTime labels, metrics, and QueuesProjected event.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile 1: %v", err)
+	}
+
+	gotNS := &corev1.Namespace{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, gotNS); err != nil {
+		t.Fatal(err)
+	}
+	if gotNS.Labels[naming.LabelDefaultMaxExecTimeOnDemand] != "86400" ||
+		gotNS.Labels[naming.LabelDefaultMaxExecTimeSpot] != "7200" {
+		t.Fatalf("unexpected max-exec-time labels: %v", gotNS.Labels)
+	}
+
+	gotOD := &unstructured.Unstructured{}
+	gotOD.SetGroupVersionKind(kf.ClusterQueueGVK)
+	if err := c.Get(context.Background(), types.NamespacedName{Name: naming.QueueClusterQueue(nsName, naming.OndemandQueueName)}, gotOD); err != nil {
+		t.Fatal(err)
+	}
+	if cn, _, _ := unstructured.NestedString(gotOD.Object, "spec", "cohortName"); cn != "dept-ai" {
+		t.Fatalf("CQ cohortName = %q, want dept-ai", cn)
+	}
+	if fw, _, _ := unstructured.NestedString(gotOD.Object, "spec", "fairSharing", "weight"); fw != "4" {
+		t.Fatalf("CQ fairSharing.weight = %q, want 4", fw)
+	}
+
+	// Verify Prometheus metrics for BOTH OnDemand & Spot + ModularReady!
+	if v, ok := gatherControllerMetric(t, "workspace_queue_ready", map[string]string{"namespace": nsName}); !ok || v != 1 {
+		t.Fatalf("workspace_queue_ready = %v (ok=%v), want 1", v, ok)
+	}
+	if v, ok := gatherControllerMetric(t, "workspace_queue_suspended", map[string]string{"namespace": nsName}); !ok || v != 0 {
+		t.Fatalf("workspace_queue_suspended = %v (ok=%v), want 0", v, ok)
+	}
+	if v, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{"kind": "NamespaceQueue", "name": nsName}); !ok || v != 1 {
+		t.Fatalf("workspace_modular_ready = %v (ok=%v), want 1", v, ok)
+	}
+	if v, ok := gatherControllerMetric(t, "workspace_queue_allocated_gpus", map[string]string{
+		"namespace": nsName, "family": "h800-rdma", "queue_class": "OnDemand",
+	}); !ok || v != 4 {
+		t.Fatalf("OnDemand allocated GPUs metric = %v (ok=%v), want 4", v, ok)
+	}
+	if v, ok := gatherControllerMetric(t, "workspace_queue_allocated_gpus", map[string]string{
+		"namespace": nsName, "family": "mi300x", "queue_class": "Spot",
+	}); !ok || v != 6 {
+		t.Fatalf("Spot allocated GPUs metric = %v (ok=%v), want 6", v, ok)
+	}
+
+	evs := drainRecorderEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], v1.ConditionQueues) {
+		t.Fatalf("expected 1 QueuesProjected event, got %v", evs)
+	}
+
+	// Repeat steady-state reconcile => no duplicate events.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if evs := drainRecorderEvents(rec); len(evs) != 0 {
+		t.Fatalf("expected no duplicate events on steady reconcile, got %v", evs)
+	}
+
+	// 2. Suspend with HoldAndDrain + clear spot.maxExecutionTime (falls back to spec.maxExecutionTime).
+	curNQ := &v1.NamespaceQueue{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, curNQ); err != nil {
+		t.Fatal(err)
+	}
+	curNQ.Spec.Suspend = true
+	curNQ.Spec.SuspendPolicy = v1.SuspendPolicyHoldAndDrain
+	curNQ.Spec.Spot.MaxExecutionTime = nil
+	curNQ.Generation = 2
+	if err := c.Update(context.Background(), curNQ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile Suspend: %v", err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: naming.QueueClusterQueue(nsName, naming.OndemandQueueName)}, gotOD); err != nil {
+		t.Fatal(err)
+	}
+	if sp, _, _ := unstructured.NestedString(gotOD.Object, "spec", "stopPolicy"); sp != "HoldAndDrain" {
+		t.Fatalf("suspended CQ stopPolicy = %q, want HoldAndDrain", sp)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, gotNS); err != nil {
+		t.Fatal(err)
+	}
+	if gotNS.Labels[naming.LabelDefaultMaxExecTimeSpot] != "86400" {
+		t.Fatalf("expected spot max-exec-time fallback to 86400, got %v", gotNS.Labels)
+	}
+	if v, _ := gatherControllerMetric(t, "workspace_queue_suspended", map[string]string{"namespace": nsName}); v != 1 {
+		t.Fatalf("workspace_queue_suspended = %v, want 1", v)
+	}
+	evs = drainRecorderEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], reasonQueueSuspended) || !strings.Contains(evs[0], "HoldAndDrain") {
+		t.Fatalf("expected Suspended HoldAndDrain event, got %v", evs)
+	}
+
+	// 3. Resume + test PoolNotFound Warning event and recovery.
+	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, curNQ); err != nil {
+		t.Fatal(err)
+	}
+	curNQ.Spec.Suspend = false
+	curNQ.Spec.MaxExecutionTime = nil
+	curNQ.Generation = 3
+	if err := c.Update(context.Background(), curNQ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	evs = drainRecorderEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], reasonQueueResumed) {
+		t.Fatalf("expected Resumed event, got %v", evs)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, gotNS); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gotNS.Labels[naming.LabelDefaultMaxExecTimeOnDemand]; ok {
+		t.Fatalf("expected ondemand max-exec-time label removed when unset, got %v", gotNS.Labels)
+	}
+	if _, ok := gotNS.Labels[naming.LabelDefaultMaxExecTimeSpot]; ok {
+		t.Fatalf("expected spot max-exec-time label removed when unset, got %v", gotNS.Labels)
+	}
+
+	// Missing ResourcePool => PoolNotFound Warning event.
+	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, curNQ); err != nil {
+		t.Fatal(err)
+	}
+	curNQ.Spec.ResourcePools = []string{"missing-pool"}
+	curNQ.Generation = 4
+	if err := c.Update(context.Background(), curNQ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	evs = drainRecorderEvents(rec)
+	if len(evs) != 1 || !strings.Contains(evs[0], corev1.EventTypeWarning) || !strings.Contains(evs[0], reasonPoolNotFound) {
+		t.Fatalf("expected Warning PoolNotFound event, got %v", evs)
+	}
+	if v, _ := gatherControllerMetric(t, "workspace_queue_ready", map[string]string{"namespace": nsName}); v != 0 {
+		t.Fatalf("workspace_queue_ready on PoolNotFound = %v, want 0", v)
+	}
+
+	// 4. Delete NamespaceQueue: cleans labels and deletes Prometheus metrics!
+	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, curNQ); err != nil {
+		t.Fatal(err)
+	}
+	curNQ.Spec.ResourcePools = nil
+	curNQ.Spec.MaxExecutionTime = &odMax
+	if err := c.Update(context.Background(), curNQ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(context.Background(), curNQ); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile Delete: %v", err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, gotNS); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{
+		naming.LabelDefaultQueue,
+		naming.LabelDefaultMaxExecTimeOnDemand,
+		naming.LabelDefaultMaxExecTimeSpot,
+		naming.LabelKueueManaged,
+	} {
+		if _, exists := gotNS.Labels[k]; exists {
+			t.Fatalf("expected label %s cleaned on delete, got %v", k, gotNS.Labels)
+		}
+	}
+	if _, ok := gatherControllerMetric(t, "workspace_queue_ready", map[string]string{"namespace": nsName}); ok {
+		t.Fatalf("expected workspace_queue_ready metric deleted on cleanup")
+	}
+	if _, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{"kind": "NamespaceQueue", "name": nsName}); ok {
+		t.Fatalf("expected workspace_modular_ready metric deleted on cleanup")
+	}
+}

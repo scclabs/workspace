@@ -155,6 +155,14 @@ type NodeAllocationStats struct {
 func SummarizeNodeAllocation(
 	node *corev1.Node, pods []corev1.Pod,
 ) (NodeAllocationStats, v1.ResourcePoolNodeSlot) {
+	return SummarizeNodeAllocationWithGPU(node, pods)
+}
+
+// SummarizeNodeAllocationWithGPU computes allocated and reclaimable resources on node across pods,
+// recognizing optional platform-configured multi-vendor GPU extended resource names.
+func SummarizeNodeAllocationWithGPU(
+	node *corev1.Node, pods []corev1.Pod, extraGPUResources ...string,
+) (NodeAllocationStats, v1.ResourcePoolNodeSlot) {
 	var (
 		stats           NodeAllocationStats
 		usedMilliCPU    int64
@@ -170,7 +178,7 @@ func SummarizeNodeAllocation(
 		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		gpuReq, milliCPU, memBytes := instancetype.PodEffectiveRequests(p)
+		gpuReq, milliCPU, memBytes := instancetype.PodEffectiveRequestsWithExtra(p, extraGPUResources...)
 		stats.AllocGPU += gpuReq
 		usedMilliCPU += milliCPU
 		usedMemBytes += memBytes
@@ -196,7 +204,7 @@ func SummarizeNodeAllocation(
 	if node == nil {
 		return stats, v1.ResourcePoolNodeSlot{}
 	}
-	totalGPU := instancetype.NodeGPUCount(node)
+	totalGPU := instancetype.NodeGPUCountWithExtra(node, extraGPUResources...)
 	totalCPU := int32(instancetype.NodeResource(node, corev1.ResourceCPU))
 	totalMemGiB := int32(instancetype.NodeResource(node, corev1.ResourceMemory) / gib)
 	availGPU := max(totalGPU-stats.AllocGPU, 0)
