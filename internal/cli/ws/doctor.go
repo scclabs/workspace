@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -56,6 +57,7 @@ const (
 	reasonChildConflict               = "ChildConflict"
 	reasonRegistryConflict            = "RegistryConflict"
 	registrySingletonName             = "default"
+	workspaceAppLabelSelector         = "app.kubernetes.io/name=workspace"
 	robotExpiryWarnWindow             = 72 * time.Hour
 )
 
@@ -164,6 +166,8 @@ func (s *Service) runClusterDoctor(ctx context.Context) *DoctorReport {
 	report := &DoctorReport{Scope: "cluster"}
 	s.checkManagerPods(ctx, report)
 	s.checkWorkspaceCRDs(report)
+	s.checkMutatingWebhooks(ctx, report)
+	s.checkValidatingAdmissionPolicies(ctx, report)
 	s.checkKueueAPI(report)
 	s.checkCiliumAPI(report)
 	s.checkMultiNetworkPolicyAPI(report)
@@ -172,6 +176,185 @@ func (s *Service) runClusterDoctor(ctx context.Context) *DoctorReport {
 	s.checkClusterWorkspaces(ctx, report)
 	s.checkClusterResourcePools(ctx, report)
 	return report
+}
+
+func (s *Service) checkMutatingWebhooks(ctx context.Context, report *DoctorReport) {
+	client := s.Clients.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations()
+	list, err := client.List(ctx, metav1.ListOptions{LabelSelector: workspaceAppLabelSelector})
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			report.add("mutating-webhooks", SeverityWarn,
+				fmt.Sprintf("cannot list MutatingWebhookConfigurations: %v", err),
+				"Grant read access to admissionregistration.k8s.io/mutatingwebhookconfigurations to verify webhook health")
+			return
+		}
+		report.add("mutating-webhooks", SeverityFail,
+			fmt.Sprintf("failed to list MutatingWebhookConfigurations: %v", err), "")
+		return
+	}
+	configs := list.Items
+	if len(configs) == 0 {
+		all, allErr := client.List(ctx, metav1.ListOptions{})
+		if allErr == nil {
+			for i := range all.Items {
+				if isWorkspaceMutatingWebhookConfig(&all.Items[i]) {
+					configs = append(configs, all.Items[i])
+				}
+			}
+		}
+	}
+	if len(configs) == 0 {
+		report.add("mutating-webhooks", SeverityWarn,
+			"no workspace MutatingWebhookConfiguration found",
+			"Enable webhook.enabled=true in Helm if InstanceType/Kueue admission mutation is expected")
+		return
+	}
+
+	var missingCA []string
+	var totalHooks int
+	var hasWorkloadHook, hasPodHook bool
+	for i := range configs {
+		cfg := &configs[i]
+		for j := range cfg.Webhooks {
+			w := &cfg.Webhooks[j]
+			totalHooks++
+			if len(w.ClientConfig.CABundle) == 0 {
+				missingCA = append(missingCA, fmt.Sprintf("%s/%s", cfg.Name, w.Name))
+			}
+			if w.ClientConfig.Service != nil && w.ClientConfig.Service.Path != nil {
+				switch *w.ClientConfig.Service.Path {
+				case "/mutate-workload":
+					hasWorkloadHook = true
+				case "/mutate--v1-pod":
+					hasPodHook = true
+				}
+			}
+		}
+	}
+	if totalHooks == 0 {
+		report.add("mutating-webhooks", SeverityFail,
+			fmt.Sprintf("workspace MutatingWebhookConfiguration %q defines 0 webhooks", configs[0].Name),
+			"Re-apply charts/workspace/templates/webhook/mutating-webhook-configuration.yaml")
+		return
+	}
+	if len(missingCA) > 0 {
+		report.add("mutating-webhooks", SeverityFail,
+			fmt.Sprintf("MutatingWebhookConfiguration missing CA bundle on %d webhook(s): %s",
+				len(missingCA), strings.Join(missingCA, ", ")),
+			"Verify cert-manager CA injector or set webhook.caBundle in Helm values")
+		return
+	}
+	var missingPaths []string
+	if !hasWorkloadHook {
+		missingPaths = append(missingPaths, "/mutate-workload")
+	}
+	if !hasPodHook {
+		missingPaths = append(missingPaths, "/mutate--v1-pod")
+	}
+	if len(missingPaths) > 0 {
+		report.add("mutating-webhooks", SeverityWarn,
+			fmt.Sprintf("%d MutatingWebhookConfiguration(s) missing expected path(s): %s",
+				len(configs), strings.Join(missingPaths, ", ")),
+			"Check charts/workspace/templates/webhook/mutating-webhook-configuration.yaml for complete webhook rules")
+		return
+	}
+	report.add("mutating-webhooks", SeverityPass,
+		fmt.Sprintf("%d workspace MutatingWebhookConfiguration(s) healthy (%d webhook(s), CA bundle present)",
+			len(configs), totalHooks), "")
+}
+
+func isWorkspaceMutatingWebhookConfig(cfg *admissionregistrationv1.MutatingWebhookConfiguration) bool {
+	if cfg == nil {
+		return false
+	}
+	for i := range cfg.Webhooks {
+		w := &cfg.Webhooks[i]
+		if strings.HasSuffix(w.Name, ".workspace.scclabs.dev") {
+			return true
+		}
+		if w.ClientConfig.Service != nil && w.ClientConfig.Service.Path != nil {
+			if p := *w.ClientConfig.Service.Path; p == "/mutate-workload" || p == "/mutate--v1-pod" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *DoctorReport) {
+	adm := s.Clients.Kube.AdmissionregistrationV1()
+	policies, err := adm.ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{LabelSelector: workspaceAppLabelSelector})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			report.add("validating-admission-policies", SeverityWarn,
+				"admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy API not available",
+				"Kubernetes 1.30+ is required for ValidatingAdmissionPolicy defense-in-depth enforcement")
+			return
+		}
+		if apierrors.IsForbidden(err) {
+			report.add("validating-admission-policies", SeverityWarn,
+				fmt.Sprintf("cannot list ValidatingAdmissionPolicies: %v", err),
+				"Grant read access to admissionregistration.k8s.io/validatingadmissionpolicies to verify policy health")
+			return
+		}
+		report.add("validating-admission-policies", SeverityFail,
+			fmt.Sprintf("failed to list ValidatingAdmissionPolicies: %v", err), "")
+		return
+	}
+	if len(policies.Items) == 0 {
+		report.add("validating-admission-policies", SeverityWarn,
+			"no workspace ValidatingAdmissionPolicy found",
+			"Enable admissionPolicy.enforceTenantSecurityPolicy=true in Helm for defense-in-depth admission enforcement")
+		return
+	}
+
+	bindings, bErr := adm.ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{LabelSelector: workspaceAppLabelSelector})
+	if bErr != nil {
+		if apierrors.IsForbidden(bErr) {
+			report.add("validating-admission-policies", SeverityWarn,
+				fmt.Sprintf("cannot list ValidatingAdmissionPolicyBindings: %v", bErr),
+				"Grant read access to admissionregistration.k8s.io/validatingadmissionpolicybindings")
+			return
+		}
+		report.add("validating-admission-policies", SeverityFail,
+			fmt.Sprintf("failed to list ValidatingAdmissionPolicyBindings: %v", bErr), "")
+		return
+	}
+	boundPolicies := make(map[string]int, len(bindings.Items))
+	for i := range bindings.Items {
+		boundPolicies[bindings.Items[i].Spec.PolicyName]++
+	}
+
+	var unbound []string
+	var typeWarnings []string
+	for i := range policies.Items {
+		p := &policies.Items[i]
+		if boundPolicies[p.Name] == 0 {
+			unbound = append(unbound, p.Name)
+		}
+		if p.Status.TypeChecking != nil && len(p.Status.TypeChecking.ExpressionWarnings) > 0 {
+			typeWarnings = append(typeWarnings, fmt.Sprintf("%s(%d)", p.Name, len(p.Status.TypeChecking.ExpressionWarnings)))
+		}
+	}
+	slices.Sort(unbound)
+	slices.Sort(typeWarnings)
+	if len(unbound) > 0 {
+		report.add("validating-admission-policies", SeverityFail,
+			fmt.Sprintf("%d/%d workspace ValidatingAdmissionPolicy(ies) have no binding: %s",
+				len(unbound), len(policies.Items), strings.Join(unbound, ", ")),
+			"Apply matching ValidatingAdmissionPolicyBinding manifests from charts/workspace/templates/admission/")
+		return
+	}
+	if len(typeWarnings) > 0 {
+		report.add("validating-admission-policies", SeverityWarn,
+			fmt.Sprintf("%d workspace ValidatingAdmissionPolicy(ies) have CEL type-checking warning(s): %s",
+				len(typeWarnings), strings.Join(typeWarnings, ", ")),
+			"Inspect policy status.typeChecking.expressionWarnings via `kubectl describe validatingadmissionpolicy`")
+		return
+	}
+	report.add("validating-admission-policies", SeverityPass,
+		fmt.Sprintf("%d workspace ValidatingAdmissionPolicy(ies) active and bound (%d binding(s))",
+			len(policies.Items), len(bindings.Items)), "")
 }
 
 func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) {
@@ -187,7 +370,7 @@ func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) {
 	}
 	if len(podList.Items) == 0 {
 		altList, altErr := s.Clients.Kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
-			LabelSelector: "app.kubernetes.io/name=workspace",
+			LabelSelector: workspaceAppLabelSelector,
 		})
 		if altErr == nil && len(altList.Items) > 0 {
 			podList = altList
@@ -508,6 +691,7 @@ type targetResources struct {
 	nqt   *v1.NamespaceQuota
 	na    *v1.NamespaceAccess
 	nr    *v1.NamespaceRegistry
+	nobs  *v1.NamespaceObservability
 }
 
 func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *DoctorReport {
@@ -605,6 +789,10 @@ func (s *Service) fetchTargetCRs(ctx context.Context, targetNS string, res *targ
 	nr := &v1.NamespaceRegistry{}
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: registrySingletonName}, nr); err == nil {
 		res.nr = nr
+	}
+	nobs := &v1.NamespaceObservability{}
+	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: registrySingletonName}, nobs); err == nil {
+		res.nobs = nobs
 	}
 }
 
@@ -767,6 +955,9 @@ func (s *Service) checkTargetCRConditions(targetNS string, res *targetResources,
 	}
 	if res.nr != nil {
 		inspectCRConditions("namespaceregistry/"+targetNS+"/"+res.nr.Name, res.nr.Status.Conditions, report)
+	}
+	if res.nobs != nil {
+		inspectCRConditions("namespaceobservability/"+targetNS+"/"+res.nobs.Name, res.nobs.Status.Conditions, report)
 	}
 }
 

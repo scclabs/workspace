@@ -344,19 +344,49 @@ func RenderKubeconfig(endpoint ClusterEndpoint, userName, namespace, token strin
 	return clientcmd.Write(*cfg)
 }
 
-// WriteKubeconfigFile writes kubeconfig bytes with strict 0600 permissions.
+// WriteKubeconfigFile atomically writes kubeconfig bytes with strict 0600 permissions.
+// Writing to a same-directory temporary file created with 0600 permissions before
+// renaming closes TOCTOU permission windows and prevents symlink-following attacks.
 func WriteKubeconfigFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if dir != "" && dir != "." {
+	if dir == "" {
+		dir = "."
+	}
+	if dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create output directory %q: %w", dir, err)
 		}
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return fmt.Errorf("write kubeconfig %q: %w", path, err)
+	tmp, err := os.CreateTemp(dir, ".kubeconfig-*")
+	if err != nil {
+		return fmt.Errorf("create temporary kubeconfig in %q: %w", dir, err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return fmt.Errorf("chmod kubeconfig %q: %w", path, err)
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temporary kubeconfig %q: %w", tmpPath, err)
 	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temporary kubeconfig %q: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temporary kubeconfig %q: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temporary kubeconfig %q: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename kubeconfig %q -> %q: %w", tmpPath, path, err)
+	}
+	renamed = true
 	return nil
 }

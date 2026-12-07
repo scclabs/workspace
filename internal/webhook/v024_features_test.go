@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
@@ -151,8 +152,9 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, nsOpt, nsUnmanaged, itCPU, itMIG).Build()
-	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true}
-	wm := &WorkloadMutator{Client: c, KueueEnabled: true}
+	devBoxCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n")
+	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), Config: devBoxCfg, KueueEnabled: true}
+	wm := &WorkloadMutator{Client: c, Config: devBoxCfg, KueueEnabled: true}
 
 	runPod := func(ns, user string, pod *corev1.Pod) admission.Response {
 		raw, _ := json.Marshal(pod)
@@ -594,7 +596,10 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 			Memory: resource.MustParse("8Gi"),
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU).Build()
+	webRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: "team-timeout"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU, webRS).Build()
 	wm := &WorkloadMutator{Client: c, KueueEnabled: true}
 	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true}
 
@@ -1099,8 +1104,8 @@ func TestControlledMIGInstanceTypeSupport(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, nsOpt, itMIG, itCPU).Build()
 
-	cfgDisabled := newPlatformLoaderForTest(t, s, "gpu:\n  allowMIGInstanceTypes: false\n")
-	cfgEnabled := newPlatformLoaderForTest(t, s, "gpu:\n  allowMIGInstanceTypes: true\n  resourceNames:\n    - nvidia.com/mig-1g.10gb\n")
+	cfgDisabled := newPlatformLoaderForTest(t, s, "gpu:\n  allowMIGInstanceTypes: false\nintegrations:\n  devBox: true\n")
+	cfgEnabled := newPlatformLoaderForTest(t, s, "gpu:\n  allowMIGInstanceTypes: true\n  resourceNames:\n    - nvidia.com/mig-1g.10gb\nintegrations:\n  devBox: true\n")
 
 	pmDisabled := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), Config: cfgDisabled}
 	pmEnabled := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), Config: cfgEnabled}
@@ -1401,6 +1406,8 @@ func TestMultiVendorGPUStrictAndOptionalModes(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, nsOpt, itAMD, itAscend, itCPU).Build()
 	cfgLoader := newPlatformLoaderForTest(t, s, `
+integrations:
+  devBox: true
 gpu:
   resourceNames:
     - amd.com/gpu

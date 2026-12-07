@@ -25,10 +25,13 @@ import (
 	authnv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -281,6 +284,320 @@ func BenchmarkPodUpperBoundResources(b *testing.B) {
 		gpu, nvGPU, cpu, mem, err := podUpperBoundResources(spec)
 		if err != nil || gpu != 2 || nvGPU != 2 || cpu <= 0 || mem <= 0 {
 			b.Fatalf("unexpected result gpu=%d nvGPU=%d cpu=%d mem=%d err=%v", gpu, nvGPU, cpu, mem, err)
+		}
+	}
+}
+
+// inMemoryCatalogReader emulates controller-runtime's informer cache (DeepCopyInto,
+// without fake.Client's JSON serialization overhead) so benchmarks also measure
+// real production webhook CPU and allocation cost.
+type inMemoryCatalogReader struct {
+	client.Reader
+	namespaces    map[string]*corev1.Namespace
+	instanceTypes map[string]*v1.InstanceType
+}
+
+func (r *inMemoryCatalogReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch out := obj.(type) {
+	case *corev1.Namespace:
+		if ns, ok := r.namespaces[key.Name]; ok {
+			ns.DeepCopyInto(out)
+			return nil
+		}
+		return errors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, key.Name)
+	case *v1.InstanceType:
+		if it, ok := r.instanceTypes[key.Name]; ok {
+			it.DeepCopyInto(out)
+			return nil
+		}
+		return errors.NewNotFound(schema.GroupResource{Group: v1.GroupVersion.Group, Resource: "instancetypes"}, key.Name)
+	}
+	if r.Reader != nil {
+		return r.Reader.Get(ctx, key, obj, opts...)
+	}
+	return errors.NewNotFound(schema.GroupResource{}, key.Name)
+}
+
+func newBenchCatalogFixtures() (*corev1.Namespace, *v1.InstanceType, *inMemoryCatalogReader) {
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-bench",
+			Labels: map[string]string{
+				naming.LabelWorkspace:           "team-bench",
+				naming.LabelWebhookMutate:       "true",
+				naming.LabelDefaultQueue:        "ondemand",
+				naming.LabelDefaultInstanceType: "h800-1x",
+			},
+		},
+	}
+	it := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "h800-1x"},
+		Spec: v1.InstanceTypeSpec{
+			GPUModel: "h800",
+			GPU:      1,
+			CPU:      resource.MustParse("8"),
+			Memory:   resource.MustParse("64Gi"),
+		},
+	}
+	cat := &inMemoryCatalogReader{
+		namespaces:    map[string]*corev1.Namespace{ns.Name: ns},
+		instanceTypes: map[string]*v1.InstanceType{it.Name: it},
+	}
+	return ns, it, cat
+}
+
+func BenchmarkPodMutator_Handle_Create_CachedCatalog(b *testing.B) {
+	s := benchScheme(b)
+	ns, it, cat := newBenchCatalogFixtures()
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build()
+	cat.Reader = cl
+	mutator := &PodMutator{
+		Client:        cl,
+		CatalogReader: cat,
+		Decoder:       admission.NewDecoder(s),
+		KueueEnabled:  true,
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "train-pod",
+			Namespace: "team-bench",
+			Labels:    map[string]string{naming.LabelInstanceType: "h800-1x"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "main",
+				Image: "nvcr.io/nvidia/pytorch:24.07",
+			}},
+		},
+	}
+	raw, err := json.Marshal(pod)
+	if err != nil {
+		b.Fatal(err)
+	}
+	req := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-bench",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:workspace-accounts:tenant-bench"},
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		resp := mutator.Handle(ctx, req)
+		if !resp.Allowed {
+			b.Fatalf("expected allowed, got %s", resp.Result.Message)
+		}
+	}
+}
+
+func BenchmarkWorkloadMutator_Handle_Update_NoOp(b *testing.B) {
+	s := benchScheme(b)
+	ns, it, cat := newBenchCatalogFixtures()
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build()
+	cat.Reader = cl
+	mutator := &WorkloadMutator{
+		Client:        cl,
+		CatalogReader: cat,
+		KueueEnabled:  true,
+	}
+
+	one := int32(1)
+	rc := runtimeClassNVIDIA
+	job := &batchv1.Job{
+		TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "bench-job-noop",
+			Namespace: "team-bench",
+			Labels: map[string]string{
+				naming.LabelInstanceType: "h800-1x",
+				labelKueueQueueName:      "ondemand",
+			},
+		},
+		Spec: batchv1.JobSpec{
+			Parallelism: &one,
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{
+						naming.LabelInstanceType: "h800-1x",
+					},
+					Annotations: map[string]string{
+						"security.workspace.scclabs.dev/verified": "true",
+					},
+				},
+				Spec: corev1.PodSpec{
+					RestartPolicy:    corev1.RestartPolicyNever,
+					RuntimeClassName: &rc,
+					Tolerations: []corev1.Toleration{{
+						Key:      naming.TaintDedicatedPool,
+						Operator: corev1.TolerationOpEqual,
+						Value:    "pool-a",
+						Effect:   corev1.TaintEffectNoSchedule,
+					}},
+					Containers: []corev1.Container{{
+						Name:  "trainer",
+						Image: "nvcr.io/nvidia/pytorch:24.07",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:       resource.MustParse("8"),
+								corev1.ResourceMemory:    resource.MustParse("64Gi"),
+								instancetype.ResourceGPU: resource.MustParse("1"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceCPU:       resource.MustParse("8"),
+								corev1.ResourceMemory:    resource.MustParse("64Gi"),
+								instancetype.ResourceGPU: resource.MustParse("1"),
+							},
+						},
+					}},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(job)
+	if err != nil {
+		b.Fatal(err)
+	}
+	req := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Namespace: "team-bench",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:kueue-system:kueue-controller-manager"},
+			Object:    runtime.RawExtension{Raw: raw},
+			OldObject: runtime.RawExtension{Raw: raw},
+		},
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		resp := mutator.Handle(ctx, req)
+		if !resp.Allowed || len(resp.Patches) != 0 {
+			b.Fatalf("expected allowed no-op, got allowed=%v patches=%d", resp.Allowed, len(resp.Patches))
+		}
+	}
+}
+
+func BenchmarkWorkloadMutator_Handle_Update_JobSet(b *testing.B) {
+	s := benchScheme(b)
+	ns, it, cat := newBenchCatalogFixtures()
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build()
+	cat.Reader = cl
+	mutator := &WorkloadMutator{
+		Client:        cl,
+		CatalogReader: cat,
+		KueueEnabled:  true,
+	}
+
+	makeJobSet := func(suspend bool) []byte {
+		js := map[string]any{
+			"apiVersion": "jobset.x-k8s.io/v1alpha2",
+			"kind":       "JobSet",
+			"metadata": map[string]any{
+				"name":      "bench-jobset",
+				"namespace": "team-bench",
+				"labels": map[string]string{
+					naming.LabelInstanceType: "h800-1x",
+					labelKueueQueueName:      "ondemand",
+				},
+			},
+			"spec": map[string]any{
+				"suspend": suspend,
+				"replicatedJobs": []any{
+					map[string]any{
+						"name":     "leader",
+						"replicas": 1,
+						"template": map[string]any{
+							"spec": map[string]any{
+								"template": map[string]any{
+									"metadata": map[string]any{
+										"labels": map[string]string{naming.LabelInstanceType: "h800-1x"},
+									},
+									"spec": map[string]any{
+										"runtimeClassName": runtimeClassNVIDIA,
+										"containers": []any{
+											map[string]any{
+												"name":  "leader",
+												"image": "nvcr.io/nvidia/pytorch:24.07",
+												"resources": map[string]any{
+													"requests": map[string]string{"cpu": "7900m", "memory": "65408Mi", "nvidia.com/gpu": "1"},
+													"limits":   map[string]string{"cpu": "7900m", "memory": "65408Mi", "nvidia.com/gpu": "1"},
+												},
+											},
+											map[string]any{
+												"name":  "metrics",
+												"image": "prom/node-exporter:v1.8",
+												"resources": map[string]any{
+													"requests": map[string]string{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "1Gi"},
+													"limits":   map[string]string{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "1Gi"},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					map[string]any{
+						"name":     "workers",
+						"replicas": 4,
+						"template": map[string]any{
+							"spec": map[string]any{
+								"template": map[string]any{
+									"metadata": map[string]any{
+										"labels": map[string]string{naming.LabelInstanceType: "h800-1x"},
+									},
+									"spec": map[string]any{
+										"runtimeClassName": runtimeClassNVIDIA,
+										"containers": []any{
+											map[string]any{
+												"name":  "worker",
+												"image": "nvcr.io/nvidia/pytorch:24.07",
+												"resources": map[string]any{
+													"requests": map[string]string{"cpu": "8", "memory": "64Gi", "nvidia.com/gpu": "1"},
+													"limits":   map[string]string{"cpu": "8", "memory": "64Gi", "nvidia.com/gpu": "1"},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(js)
+		if err != nil {
+			b.Fatal(err)
+		}
+		return raw
+	}
+
+	rawOld := makeJobSet(true)
+	rawNew := makeJobSet(false)
+	req := admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Namespace: "team-bench",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:kueue-system:kueue-controller-manager"},
+			OldObject: runtime.RawExtension{Raw: rawOld},
+			Object:    runtime.RawExtension{Raw: rawNew},
+		},
+	}
+
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		resp := mutator.Handle(ctx, req)
+		if !resp.Allowed || len(resp.Patches) != 0 {
+			b.Fatalf("expected allowed no-op JobSet unsuspend, got allowed=%v patches=%d msg=%v", resp.Allowed, len(resp.Patches), resp.Result)
 		}
 	}
 }

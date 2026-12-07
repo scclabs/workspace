@@ -24,13 +24,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/http"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
 
+	"gomodules.xyz/jsonpatch/v2"
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -51,6 +52,7 @@ const (
 	labelKueueQueueName      = "kueue.x-k8s.io/queue-name"
 	labelWorkloadRole        = "devbox.scclabs.dev/workload-role"
 	workloadRoleHelper       = "helper"
+	devBoxMetadataPrefix     = "devbox.scclabs.dev/"
 	kindJob                  = "Job"
 	kindCronJob              = "CronJob"
 	kindJobSet               = "JobSet"
@@ -60,6 +62,7 @@ const (
 	kindTFJob                = "TFJob"
 	kindPaddleJob            = "PaddleJob"
 	kindXGBoostJob           = "XGBoostJob"
+	kindMXJob                = "MXJob"
 	kindJAXJob               = "JAXJob"
 	kindDeployment           = "Deployment"
 	kindReplicaSet           = "ReplicaSet"
@@ -68,6 +71,8 @@ const (
 	kindLeaderWorkerSet      = "LeaderWorkerSet"
 	kindRayCluster           = "RayCluster"
 	kindRayJob               = "RayJob"
+	kindSandboxTemplate      = "SandboxTemplate"
+	kindTrainingRuntime      = "TrainingRuntime"
 	kindDevBox               = "DevBox"
 	kindPod                  = "Pod"
 	saJobController          = "system:serviceaccount:kube-system:job-controller"
@@ -86,22 +91,25 @@ const (
 	overlayNRIAnnotationPrefix       = "overlay.nri.scclabs.dev/"
 	overlayShmSizePercentAnnotPrefix = overlayNRIAnnotationPrefix + "shm-size-percent."
 	shmMountPath                     = "/dev/shm"
+
+	primaryMinCPUMilli = int64(100)
+	primaryMinMemBytes = int64(64 << 20)
+	primaryMinEphBytes = int64(128 << 20)
 )
 
 var (
-	// protectedMetadataPrefixes are reserved for platform controllers and webhooks.
-	// Non-trusted callers may not set these keys on Workloads or PodTemplates.
-	protectedMetadataPrefixes = []string{
-		"devbox.scclabs.dev/",
+	// coreProtectedMetadataPrefixes are always reserved for platform controllers and webhooks.
+	// Non-trusted callers may not set these keys on Workloads, PodTemplates, or Pods.
+	coreProtectedMetadataPrefixes = []string{
 		"security.workspace.scclabs.dev/",
 		"k8s.v1.cni.cncf.io/",
 		"v1.multus-cni.io/",
 		"ipam.spidernet.io/",
-		overlayNRIAnnotationPrefix,
+		naming.PrefixGateway,
 	}
 
 	// cniAnnotationPrefixes are stripped on non-trusted Pod CREATE before
-	// authoritative RDMA injection so unknown CRDs cannot smuggle CNI/IPAM config.
+	// authoritative RDMA/MIG injection so unknown CRDs cannot smuggle CNI/IPAM config.
 	cniAnnotationPrefixes = []string{
 		"k8s.v1.cni.cncf.io/",
 		"v1.multus-cni.io/",
@@ -109,12 +117,22 @@ var (
 		"security.workspace.scclabs.dev/",
 	}
 
-	// platformStripPrefixes are non-CNI platform hook annotation prefixes stripped
-	// on non-trusted Pod CREATE so tenants cannot trigger privileged node NRI hooks.
-	platformStripPrefixes = []string{
-		overlayNRIAnnotationPrefix,
-	}
+	defaultStrictSecondaryCPU = resource.MustParse("100m")
+	defaultStrictSecondaryMem = resource.MustParse("128Mi")
+	defaultStrictSecondaryEph = resource.MustParse("1Gi")
 )
+
+func isGatewayProtectedKey(key string, cfg *platform.Config) bool {
+	if strings.HasPrefix(key, naming.PrefixGateway) {
+		return true
+	}
+	if cfg != nil {
+		if key == cfg.Gateway.EffectiveDedicatedWorkspaceLabel() || key == cfg.Gateway.EffectiveDedicatedNamespaceLabel() {
+			return true
+		}
+	}
+	return false
+}
 
 // PodMutator enforces InstanceType resource alignment, defaults the Kueue queue
 // label on standalone/leaf-queued Pods, sets the GPU RuntimeClass, injects
@@ -123,10 +141,11 @@ var (
 type PodMutator struct {
 	Client client.Reader
 	// CatalogReader optionally provides a cached client.Reader for low-cardinality
-	// catalog lookups (Namespace, InstanceType, StorageClass). Falls back to Client.
+	// catalog lookups (Namespace, InstanceType, StorageClass, ResourceQuota). Falls back to Client.
 	CatalogReader client.Reader
 	Decoder       admission.Decoder
-	// Config optionally provides platform-wide Optional-mode resource guardrails.
+	// Config optionally provides platform-wide Optional-mode resource guardrails,
+	// integration toggles, security allowlists, and CSI config mask rules.
 	Config *platform.Loader
 	// KueueEnabled controls whether default kueue.x-k8s.io/queue-name labels are
 	// injected onto Pods without Kueue-suspended parents.
@@ -137,6 +156,9 @@ type PodMutator struct {
 	// IdentityNamespaces lists dedicated identity namespaces (e.g. workspace-accounts,
 	// workspace-managers) whose ServiceAccounts must never be treated as system controllers.
 	IdentityNamespaces []string
+
+	pvcCache  pvcMaskCache
+	rdmaCache rdmaOwnerCache
 }
 
 func (m *PodMutator) catalogReader() client.Reader {
@@ -146,7 +168,7 @@ func (m *PodMutator) catalogReader() client.Reader {
 	return m.Client
 }
 
-// Handle processes Pod admission mutation requests.
+// Handle processes Pod admission mutation requests (CREATE and pods/ephemeralcontainers UPDATE).
 func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admission.Response {
 	resp, reason := m.handle(ctx, req)
 	observeAdmission(webhookNamePod, resp, reason)
@@ -179,9 +201,14 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("namespace is not a managed workspace workload namespace"), reasonNotManaged
 	}
 
-	trusted := isTrustedCallerWithPrefixes(req.UserInfo.Username, m.TrustedSAPrefixes) ||
+	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg) ||
 		isVerifiedPlatformServingPod(pod, req.UserInfo.Username)
-	if pod.Labels[labelWorkloadRole] == workloadRoleHelper {
+
+	if req.Operation == admissionv1.Update && req.SubResource == "ephemeralcontainers" {
+		return m.handleEphemeralContainersUpdate(ctx, req, pod, nsName, trusted, cfg)
+	}
+
+	if cfg != nil && cfg.Integrations.DevBox && pod.Labels[labelWorkloadRole] == workloadRoleHelper {
 		if !isJobOwnedHelperPod(pod.OwnerReferences, req.UserInfo.Username) && !trusted {
 			return admission.Denied(fmt.Sprintf(
 				"label %s=%s is reserved for platform controllers",
@@ -191,32 +218,31 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
 	}
 
-	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, trusted, m.KueueEnabled); denyMsg != "" {
+	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, trusted, m.KueueEnabled, cfg); denyMsg != "" {
 		return admission.Denied(denyMsg), reason
 	}
 	if !trusted {
-		if err := validateForbiddenEnvFrom(ctx, m.Client, nsName, &pod.Spec); err != nil {
+		if err := validatePodSecretAndEnvRefs(ctx, catReader, m.Client, nsName, &pod.Spec); err != nil {
 			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
-		if err := validateForbiddenPlatformSecrets(ctx, m.Client, nsName, &pod.Spec); err != nil {
-			return admission.Denied(err.Error()), reasonSecurityGuard
-		}
-		if err := m.verifyPodControllerOwner(ctx, nsName, req.UserInfo.Username, pod.OwnerReferences); err != nil {
+		if err := m.verifyPodControllerOwner(ctx, nsName, req.UserInfo.Username, pod.OwnerReferences, cfg); err != nil {
 			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 	}
 
-	mutated := pod.DeepCopy()
-	changed := applyTenantPodBaseline(mutated, trusted)
-	jfsChanged, err := maskJuiceFSConfigMountsWithCatalog(ctx, m.Client, catReader, nsName, mutated)
-	if err != nil {
-		return admission.Denied(err.Error()), reasonSecurityGuard
-	}
-	if jfsChanged {
-		changed = true
+	origSnap := snapshotPod(pod)
+	changed := applyTenantPodBaseline(pod, trusted, cfg)
+	if len(cfg.Storage.CSIConfigMasks) > 0 {
+		csiChanged, csiErr := maskCSIConfigMounts(ctx, m.Client, catReader, nsName, pod, cfg.Storage.CSIConfigMasks, &m.pvcCache)
+		if csiErr != nil {
+			return admission.Denied(csiErr.Error()), reasonSecurityGuard
+		}
+		if csiChanged {
+			changed = true
+		}
 	}
 
-	qChanged, qErr := m.applyPodQueueAlignment(ctx, mutated, nsInfo, trusted)
+	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, trusted)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonQueuePolicy)
 	}
@@ -224,21 +250,33 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		changed = true
 	}
 
-	rdmaRequested, err := parseRDMARequest(mutated.Labels, mutated.Annotations)
+	rdmaRequested, err := parseRDMARequest(pod.Labels, pod.Annotations)
 	if err != nil {
 		return admission.Denied(err.Error()), reasonRDMAPolicy
 	}
 	if rdmaRequested {
-		if err := verifyPodMultiNodeOwner(ctx, m.Client, nsName, mutated.OwnerReferences); err != nil {
+		if err := m.verifyPodMultiNodeOwner(ctx, nsName, pod.OwnerReferences); err != nil {
 			return admission.Denied(err.Error()), reasonRDMAPolicy
 		}
 	}
 
-	itName := resolvePodInstanceTypeName(mutated, nsInfo.defaultInstanceType, trusted, &changed)
+	itName := resolvePodInstanceTypeName(pod, nsInfo.defaultInstanceType, trusted, &changed)
 	if itName == "" {
-		return m.handlePodWithoutInstanceType(ctx, req, nsInfo.ns, cfg, mutated, rdmaRequested, trusted, changed)
+		return m.handlePodWithoutInstanceType(ctx, req, nsInfo.ns, cfg, &origSnap, pod, rdmaRequested, trusted, changed)
 	}
+	return m.handlePodWithInstanceType(ctx, cfg, &origSnap, pod, itName, rdmaRequested, trusted, changed)
+}
 
+func (m *PodMutator) handlePodWithInstanceType(
+	ctx context.Context,
+	cfg *platform.Config,
+	origSnap *podPatchSnapshot,
+	pod *corev1.Pod,
+	itName string,
+	rdmaRequested bool,
+	trusted bool,
+	changed bool,
+) (admission.Response, string) {
 	it, itErr := m.fetchAndCheckInstanceType(ctx, itName, rdmaRequested, cfg)
 	if itErr != nil {
 		return admission.Denied(itErr.Error()), denyReason(itErr, reasonInstanceTypeNotFound)
@@ -251,14 +289,103 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 	}
 
 	extraGPUs := gpuExtraResources(cfg)
-	applyInstanceTypeToPod(mutated, it, rdmaRequested, extraGPUs...)
+	if applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, rdmaRequested, true, extraGPUs...) {
+		changed = true
+	}
+	if cfg != nil && cfg.Integrations.OverlayNRI && backfillOverlayShmSizeLimits(pod) {
+		changed = true
+	}
 	if !trusted {
-		allowMIG := mutated.Annotations[naming.AnnotationMIGGranted] == valueTrue
-		if err := validateFinalRuntimeClass(&mutated.Spec, allowMIG, extraGPUs...); err != nil {
+		allowMIG := pod.Annotations[naming.AnnotationMIGGranted] == valueTrue
+		if err := validateFinalRuntimeClass(&pod.Spec, allowMIG, extraGPUs...); err != nil {
 			return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
 		}
 	}
-	return marshalPatch(req, mutated), reasonOK
+	if !changed {
+		return admission.Allowed("pod requires no mutation"), reasonOK
+	}
+	return patchedResponse(buildPodPatches(origSnap, pod)), reasonOK
+}
+
+func (m *PodMutator) handleEphemeralContainersUpdate(
+	ctx context.Context,
+	req admission.Request,
+	pod *corev1.Pod,
+	nsName string,
+	trusted bool,
+	cfg *platform.Config,
+) (admission.Response, string) {
+	if trusted {
+		return admission.Allowed("trusted caller ephemeral container update allowed"), reasonExempt
+	}
+	if len(pod.Spec.EphemeralContainers) == 0 {
+		return admission.Allowed("no ephemeral containers to validate"), reasonOK
+	}
+
+	var oldNames map[string]struct{}
+	if len(req.OldObject.Raw) > 0 {
+		var oldPod struct {
+			Spec struct {
+				EphemeralContainers []struct {
+					Name string `json:"name"`
+				} `json:"ephemeralContainers"`
+			} `json:"spec"`
+		}
+		if err := json.Unmarshal(req.OldObject.Raw, &oldPod); err != nil {
+			return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode oldObject: %w", err)), reasonInvalidRequest
+		}
+		if len(oldPod.Spec.EphemeralContainers) > 0 {
+			oldNames = make(map[string]struct{}, len(oldPod.Spec.EphemeralContainers))
+			for i := range oldPod.Spec.EphemeralContainers {
+				oldNames[oldPod.Spec.EphemeralContainers[i].Name] = struct{}{}
+			}
+		}
+	}
+
+	var newIndices []int
+	var newECs []corev1.EphemeralContainer
+	for i := range pod.Spec.EphemeralContainers {
+		ec := pod.Spec.EphemeralContainers[i]
+		if _, existed := oldNames[ec.Name]; existed {
+			continue
+		}
+		newIndices = append(newIndices, i)
+		newECs = append(newECs, ec)
+	}
+	if len(newECs) == 0 {
+		return admission.Allowed("no new ephemeral containers added"), reasonOK
+	}
+
+	if err := validateTenantEphemeralContainers(newECs); err != nil {
+		return admission.Denied(err.Error()), reasonSecurityGuard
+	}
+	catReader := m.catalogReader()
+	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, catReader, m.Client, nsName, newECs); err != nil {
+		return admission.Denied(err.Error()), reasonSecurityGuard
+	}
+	if len(cfg.Storage.CSIConfigMasks) == 0 {
+		return admission.Allowed("ephemeral containers validated"), reasonOK
+	}
+
+	origMountLens := make([]int, len(newIndices))
+	for j, idx := range newIndices {
+		origMountLens[j] = len(pod.Spec.EphemeralContainers[idx].VolumeMounts)
+	}
+	csiChanged, err := maskEphemeralContainersCSIMounts(ctx, m.Client, catReader, nsName, pod, newIndices, cfg.Storage.CSIConfigMasks, &m.pvcCache)
+	if err != nil {
+		return admission.Denied(err.Error()), reasonSecurityGuard
+	}
+	if !csiChanged {
+		return admission.Allowed("ephemeral containers validated"), reasonOK
+	}
+	var ops []jsonpatch.JsonPatchOperation
+	for j, idx := range newIndices {
+		mounts := pod.Spec.EphemeralContainers[idx].VolumeMounts
+		if len(mounts) > origMountLens[j] {
+			appendVolumeMountPatches(&ops, "/spec/ephemeralContainers/"+strconv.Itoa(idx)+"/volumeMounts", origMountLens[j], mounts)
+		}
+	}
+	return patchedResponse(ops), reasonOK
 }
 
 func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
@@ -271,7 +398,7 @@ func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
 	}
 }
 
-func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEnabled bool) (string, string) {
+func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEnabled bool, cfg *platform.Config) (string, string) {
 	if trusted {
 		return "", ""
 	}
@@ -281,7 +408,15 @@ func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEn
 		!hasKueueSchedulingGate(pod.Spec.SchedulingGates) {
 		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
 	}
+	for k := range pod.Labels {
+		if isGatewayProtectedKey(k, cfg) {
+			return fmt.Sprintf("label %q is reserved for platform gateway controllers", k), reasonSecurityGuard
+		}
+	}
 	for k, v := range pod.Annotations {
+		if isGatewayProtectedKey(k, cfg) {
+			return fmt.Sprintf("annotation %q is reserved for platform gateway controllers", k), reasonSecurityGuard
+		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
 			strings.EqualFold(strings.TrimSpace(v), "unconfined") {
 			return fmt.Sprintf("annotation %q=unconfined is forbidden in Workspace namespaces", k), reasonSecurityGuard
@@ -306,12 +441,15 @@ func hasKueueSchedulingGate(gates []corev1.PodSchedulingGate) bool {
 	return false
 }
 
-func applyTenantPodBaseline(pod *corev1.Pod, trusted bool) bool {
+func applyTenantPodBaseline(pod *corev1.Pod, trusted bool, cfg *platform.Config) bool {
 	if trusted {
 		return false
 	}
 	cniChanged := stripProtectedCNIAnnotations(pod.Annotations)
-	platformChanged := stripProtectedPlatformAnnotations(pod.Annotations)
+	platformChanged := false
+	if cfg != nil && cfg.Integrations.OverlayNRI {
+		platformChanged = stripOverlayNRIAnnotations(pod.Annotations)
+	}
 	secChanged := ensurePodSecurityDefaults(pod)
 	return cniChanged || platformChanged || secChanged
 }
@@ -368,26 +506,27 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	req admission.Request,
 	nsObj *corev1.Namespace,
 	cfg *platform.Config,
-	mutated *corev1.Pod,
+	origSnap *podPatchSnapshot,
+	pod *corev1.Pod,
 	rdmaRequested bool,
 	trusted bool,
 	changed bool,
 ) (admission.Response, string) {
 	extraGPUs := gpuExtraResources(cfg)
-	if trusted && isPlatformServingControllerPod(mutated.OwnerReferences) && !rdmaRequested {
+	if trusted && isPlatformServingControllerPod(pod.OwnerReferences) && !rdmaRequested {
 		nsName := req.Namespace
 		if nsObj != nil && nsObj.Name != "" {
 			nsName = nsObj.Name
 		}
-		if namespaceHasComputeResourceQuota(ctx, m.Client, nsName) && cfg != nil {
-			if defaultOptionalContainerResources(&mutated.Spec, cfg.InstanceTypes.OptionalGuardrails, extraGPUs...) {
+		if namespaceHasComputeResourceQuota(ctx, m.catalogReader(), nsName) && cfg != nil {
+			if defaultOptionalContainerResources(&pod.Spec, cfg.InstanceTypes.OptionalGuardrails, extraGPUs...) {
 				changed = true
 			}
 		}
 		if !changed {
 			return admission.Allowed("platform controller pod requires no instanceType mutation"), reasonExempt
 		}
-		return marshalPatch(req, mutated), reasonOK
+		return patchedResponse(buildPodPatches(origSnap, pod)), reasonOK
 	}
 	if !isOptionalInstanceType(nsObj, cfg) {
 		return admission.Denied(fmt.Sprintf(
@@ -395,19 +534,19 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 			naming.LabelInstanceType,
 		)), reasonInstanceTypeMissing
 	}
-	optChanged, optErr := applyOptionalNativePodSpec(ctx, m.catalogReader(), &mutated.Spec, &mutated.Annotations, rdmaRequested, true, cfg)
+	optChanged, optErr := applyOptionalNativePodSpec(ctx, m.catalogReader(), &pod.Spec, &pod.Annotations, rdmaRequested, true, cfg)
 	if optErr != nil {
 		return admission.Denied(optErr.Error()), denyReason(optErr, reasonOptionalGuardrail)
 	}
 	if !trusted {
-		if err := validateFinalRuntimeClass(&mutated.Spec, false, extraGPUs...); err != nil {
+		if err := validateFinalRuntimeClass(&pod.Spec, false, extraGPUs...); err != nil {
 			return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
 		}
 	}
 	if !changed && !optChanged {
 		return admission.Allowed("optional instanceType pod requires no mutation"), reasonOK
 	}
-	return marshalPatch(req, mutated), reasonOK
+	return patchedResponse(buildPodPatches(origSnap, pod)), reasonOK
 }
 
 func namespaceHasComputeResourceQuota(ctx context.Context, c client.Reader, ns string) bool {
@@ -429,14 +568,6 @@ func namespaceHasComputeResourceQuota(ctx context.Context, c client.Reader, ns s
 	return false
 }
 
-func marshalPatch(req admission.Request, obj any) admission.Response {
-	raw, err := json.Marshal(obj)
-	if err != nil {
-		return admission.Errored(http.StatusInternalServerError, err)
-	}
-	return admission.PatchResponseFromRaw(req.Object.Raw, raw)
-}
-
 func stripProtectedCNIAnnotations(annotations map[string]string) bool {
 	if len(annotations) == 0 {
 		return false
@@ -454,18 +585,15 @@ func stripProtectedCNIAnnotations(annotations map[string]string) bool {
 	return changed
 }
 
-func stripProtectedPlatformAnnotations(annotations map[string]string) bool {
+func stripOverlayNRIAnnotations(annotations map[string]string) bool {
 	if len(annotations) == 0 {
 		return false
 	}
 	changed := false
 	for k := range annotations {
-		for _, p := range platformStripPrefixes {
-			if strings.HasPrefix(k, p) {
-				delete(annotations, k)
-				changed = true
-				break
-			}
+		if strings.HasPrefix(k, overlayNRIAnnotationPrefix) {
+			delete(annotations, k)
+			changed = true
 		}
 	}
 	return changed
@@ -522,10 +650,10 @@ func isJobOwnedHelperPod(refs []metav1.OwnerReference, username string) bool {
 // verifyPodMultiNodeOwner walks up to 4 controllerOwnerRef hops (supporting
 // multi-hop chains such as LWS -> Leader StatefulSet -> Leader Pod -> Worker
 // StatefulSet -> Worker Pod) to ensure a Pod requesting RDMA belongs to a
-// workload with at least 2 RDMA replicas.
-func verifyPodMultiNodeOwner(
+// workload with at least 2 RDMA replicas. Verified chains are cached for a
+// short TTL (2s) so large multi-node fan-outs avoid redundant API GET storms.
+func (m *PodMutator) verifyPodMultiNodeOwner(
 	ctx context.Context,
-	c client.Reader,
 	namespace string,
 	refs []metav1.OwnerReference,
 ) error {
@@ -533,8 +661,31 @@ func verifyPodMultiNodeOwner(
 	if ref == nil {
 		return fmt.Errorf("%s=true is only permitted on multi-node distributed workloads, not standalone Pods", naming.LabelNetworkRDMA)
 	}
+	cacheKey := rdmaOwnerCacheKey{
+		namespace:  namespace,
+		apiVersion: ref.APIVersion,
+		kind:       ref.Kind,
+		name:       ref.Name,
+		uid:        ref.UID,
+	}
+	if m.rdmaCache.hasVerified(cacheKey) {
+		return nil
+	}
+	if err := verifyPodMultiNodeOwnerChain(ctx, m.Client, namespace, refs, ref); err != nil {
+		return err
+	}
+	m.rdmaCache.markVerified(cacheKey)
+	return nil
+}
+
+func verifyPodMultiNodeOwnerChain(
+	ctx context.Context,
+	c client.Reader,
+	namespace string,
+	refs []metav1.OwnerReference,
+	firstRef *metav1.OwnerReference,
+) error {
 	curRefs := refs
-	firstRef := ref
 	for range 4 {
 		cur := controllerOwnerRef(curRefs)
 		if cur == nil {
@@ -586,31 +737,21 @@ func fetchOwnerObject(
 }
 
 func isMultiNodeCapableKind(kind string) bool {
-	return slices.Contains([]string{
-		kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
-		kindPaddleJob, kindXGBoostJob, kindJAXJob, kindDeployment, kindReplicaSet,
-		kindStatefulSet, kindLeaderWorkerSet, kindRayCluster, kindRayJob,
-	}, kind)
+	switch kind {
+	case kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
+		kindPaddleJob, kindXGBoostJob, kindMXJob, kindJAXJob, kindDeployment, kindReplicaSet,
+		kindStatefulSet, kindLeaderWorkerSet, kindRayCluster, kindRayJob:
+		return true
+	}
+	return false
 }
 
-func effectiveIdentityNamespaces(configured []string) []string {
-	if len(configured) > 0 {
-		return configured
+func isServingOwnerKind(kind string) bool {
+	switch kind {
+	case kindReplicaSet, kindStatefulSet, kindDaemonSet:
+		return true
 	}
-	return []string{naming.AccountsNamespace, naming.ManagersNamespace}
-}
-
-func isSystemControllerCaller(username, workloadNamespace string, identityNamespaces []string) bool {
-	if !strings.HasPrefix(username, "system:serviceaccount:") ||
-		strings.HasPrefix(username, "system:serviceaccount:"+workloadNamespace+":") {
-		return false
-	}
-	for _, ns := range effectiveIdentityNamespaces(identityNamespaces) {
-		if ns != "" && strings.HasPrefix(username, "system:serviceaccount:"+ns+":") {
-			return false
-		}
-	}
-	return true
+	return false
 }
 
 func (m *PodMutator) verifyPodControllerOwner(
@@ -618,18 +759,23 @@ func (m *PodMutator) verifyPodControllerOwner(
 	namespace string,
 	username string,
 	refs []metav1.OwnerReference,
+	cfg *platform.Config,
 ) error {
 	ref := controllerOwnerRef(refs)
 	if ref == nil {
 		return nil
 	}
-	if !isSystemControllerCaller(username, namespace, m.IdentityNamespaces) {
+	if !isAllowedControllerCaller(username, namespace, m.IdentityNamespaces, cfg) {
 		return fmt.Errorf("controller ownerReference %s/%s cannot be set on Pods by tenant callers", ref.Kind, ref.Name)
 	}
 	if ref.Kind == kindJob && username != saJobController {
 		return fmt.Errorf("controller ownerReference Kind=Job is reserved for %s", saJobController)
 	}
-	if hasKueueSuspendedParent(refs) && ref.Kind != kindJob {
+	if ref.Kind == kindJob {
+		return nil
+	}
+	isKueueParent := hasKueueSuspendedParent(refs)
+	if isKueueParent || isServingOwnerKind(ref.Kind) {
 		owner, err := fetchOwnerObject(ctx, m.Client, namespace, ref)
 		if err != nil {
 			return fmt.Errorf("verify parent %s/%s: %w", ref.Kind, ref.Name, err)
@@ -637,7 +783,7 @@ func (m *PodMutator) verifyPodControllerOwner(
 		if ref.UID != "" && owner.GetUID() != ref.UID {
 			return fmt.Errorf("parent %s/%s UID mismatch", ref.Kind, ref.Name)
 		}
-		if isParentWorkloadSuspended(owner) {
+		if isKueueParent && isParentWorkloadSuspended(owner) {
 			return fmt.Errorf("cannot create child Pod while parent %s/%s is suspended", ref.Kind, ref.Name)
 		}
 	}
@@ -664,7 +810,7 @@ func hasParentWorkloadOwner(refs []metav1.OwnerReference) bool {
 	}
 	switch ref.Kind {
 	case kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
-		kindPaddleJob, kindXGBoostJob, kindJAXJob, kindRayCluster, kindRayJob,
+		kindPaddleJob, kindXGBoostJob, kindMXJob, kindJAXJob, kindRayCluster, kindRayJob,
 		kindDeployment, kindReplicaSet, kindStatefulSet, kindDaemonSet, kindLeaderWorkerSet:
 		return true
 	}
@@ -681,7 +827,7 @@ func hasKueueSuspendedParent(refs []metav1.OwnerReference) bool {
 	}
 	switch ref.Kind {
 	case kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
-		kindPaddleJob, kindXGBoostJob, kindJAXJob, kindRayCluster, kindRayJob:
+		kindPaddleJob, kindXGBoostJob, kindMXJob, kindJAXJob, kindRayCluster, kindRayJob:
 		return true
 	}
 	return false
@@ -730,16 +876,15 @@ func parseRDMARequest(labels, annotations map[string]string) (bool, error) {
 
 func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType, enableRDMA bool, extraGPUs ...string) {
 	applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, enableRDMA, true, extraGPUs...)
-	backfillOverlayShmSizeLimits(pod)
 }
 
 // backfillOverlayShmSizeLimits sizes memory-backed /dev/shm emptyDir volumes
 // for containers carrying overlay.nri.scclabs.dev/shm-size-percent.<container>
 // once InstanceType memory limits have been injected onto the Pod. Existing
 // sizeLimits are preserved so explicit sizing is never overwritten.
-func backfillOverlayShmSizeLimits(pod *corev1.Pod) {
+func backfillOverlayShmSizeLimits(pod *corev1.Pod) bool {
 	if pod == nil || len(pod.Annotations) == 0 || len(pod.Spec.Volumes) == 0 {
-		return
+		return false
 	}
 	var keys []string
 	for k := range pod.Annotations {
@@ -748,9 +893,10 @@ func backfillOverlayShmSizeLimits(pod *corev1.Pod) {
 		}
 	}
 	if len(keys) == 0 {
-		return
+		return false
 	}
 	slices.Sort(keys)
+	changed := false
 	for _, k := range keys {
 		ctrName := strings.TrimPrefix(k, overlayShmSizePercentAnnotPrefix)
 		if ctrName == "" {
@@ -777,7 +923,9 @@ func backfillOverlayShmSizeLimits(pod *corev1.Pod) {
 			continue
 		}
 		vol.EmptyDir.SizeLimit = resource.NewQuantity(bytes, resource.BinarySI)
+		changed = true
 	}
+	return changed
 }
 
 func findContainerByName(containers []corev1.Container, name string) *corev1.Container {
@@ -806,7 +954,136 @@ func findShmMemoryVolumeForContainer(c *corev1.Container, volumes []corev1.Volum
 	return nil
 }
 
-// applyInstanceTypeToPodSpec authoritatively applies an InstanceType to a PodSpec.
+func alignStrictContainerResource(
+	res *corev1.ResourceRequirements,
+	name corev1.ResourceName,
+	fallback resource.Quantity,
+	onMutate func(),
+) {
+	req, hasReq := res.Requests[name]
+	lim, hasLim := res.Limits[name]
+
+	var target resource.Quantity
+	switch {
+	case hasReq && !req.IsZero() && hasLim && !lim.IsZero():
+		if lim.Cmp(req) > 0 {
+			target = lim
+		} else {
+			target = req
+		}
+	case hasLim && !lim.IsZero():
+		target = lim
+	case hasReq && !req.IsZero():
+		target = req
+	default:
+		if fallback.Sign() <= 0 {
+			return
+		}
+		target = fallback
+	}
+
+	if !hasReq || req.Cmp(target) != 0 {
+		if onMutate != nil {
+			onMutate()
+		}
+		if res.Requests == nil {
+			res.Requests = corev1.ResourceList{}
+		}
+		res.Requests[name] = target.DeepCopy()
+	}
+	if !hasLim || lim.Cmp(target) != 0 {
+		if onMutate != nil {
+			onMutate()
+		}
+		if res.Limits == nil {
+			res.Limits = corev1.ResourceList{}
+		}
+		res.Limits[name] = target.DeepCopy()
+	}
+}
+
+func alignStrictSecondaryContainer(c *corev1.Container, defaultEph resource.Quantity, onMutate func()) {
+	alignStrictContainerResource(&c.Resources, corev1.ResourceCPU, defaultStrictSecondaryCPU, onMutate)
+	alignStrictContainerResource(&c.Resources, corev1.ResourceMemory, defaultStrictSecondaryMem, onMutate)
+	alignStrictContainerResource(&c.Resources, corev1.ResourceEphemeralStorage, defaultEph, onMutate)
+}
+
+func adjustPrimaryFlavorForSidecars(
+	spec *corev1.PodSpec,
+	itSpec *v1.InstanceTypeSpec,
+	primaryFlavor corev1.ResourceList,
+	markChanged func(),
+) {
+	if len(spec.Containers) <= 1 && len(spec.InitContainers) == 0 {
+		return
+	}
+	defaultSecEph := defaultStrictSecondaryEph
+	if itEph, ok := primaryFlavor[corev1.ResourceEphemeralStorage]; ok && itEph.Sign() > 0 && itEph.Cmp(defaultSecEph) < 0 {
+		defaultSecEph = itEph
+	}
+
+	for i := 1; i < len(spec.Containers); i++ {
+		alignStrictSecondaryContainer(&spec.Containers[i], defaultSecEph, markChanged)
+	}
+	for i := range spec.InitContainers {
+		if isSidecar(&spec.InitContainers[i]) {
+			alignStrictSecondaryContainer(&spec.InitContainers[i], defaultSecEph, markChanged)
+		}
+	}
+
+	sidecarCPU, sidecarMem, sidecarEph := secondaryAndSidecarRequests(spec, false)
+	if sidecarCPU > 0 {
+		remMilli := max(itSpec.CPU.MilliValue()-sidecarCPU, primaryMinCPUMilli)
+		primaryFlavor[corev1.ResourceCPU] = *resource.NewMilliQuantity(remMilli, resource.DecimalSI)
+	}
+	if sidecarMem > 0 {
+		remMem := max(itSpec.Memory.Value()-sidecarMem, primaryMinMemBytes)
+		primaryFlavor[corev1.ResourceMemory] = *resource.NewQuantity(remMem, resource.BinarySI)
+	}
+	if sidecarEph > 0 {
+		if itEph, hasEph := primaryFlavor[corev1.ResourceEphemeralStorage]; hasEph && itEph.Sign() > 0 {
+			remEph := max(itEph.Value()-sidecarEph, primaryMinEphBytes)
+			primaryFlavor[corev1.ResourceEphemeralStorage] = *resource.NewQuantity(remEph, resource.BinarySI)
+		}
+	}
+}
+
+func alignStrictNonSidecarInitContainers(spec *corev1.PodSpec, primaryFlavor corev1.ResourceList, markChanged func()) {
+	if len(spec.InitContainers) == 0 {
+		return
+	}
+	initCPU := primaryFlavor[corev1.ResourceCPU]
+	initMem := primaryFlavor[corev1.ResourceMemory]
+	initEph := defaultStrictSecondaryEph
+	if q, ok := primaryFlavor[corev1.ResourceEphemeralStorage]; ok && q.Sign() > 0 {
+		initEph = q
+	}
+	for i := range spec.InitContainers {
+		c := &spec.InitContainers[i]
+		if isSidecar(c) {
+			continue
+		}
+		alignStrictContainerResource(&c.Resources, corev1.ResourceCPU, initCPU, markChanged)
+		alignStrictContainerResource(&c.Resources, corev1.ResourceMemory, initMem, markChanged)
+		alignStrictContainerResource(&c.Resources, corev1.ResourceEphemeralStorage, initEph, markChanged)
+	}
+}
+
+func resourceListEqual(a, b corev1.ResourceList) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, qa := range a {
+		qb, ok := b[k]
+		if !ok || qa.Cmp(qb) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// applyInstanceTypeToPodSpec authoritatively applies an InstanceType to a PodSpec
+// and reports whether any field in spec or annotations actually changed.
 // When stampTrustGrants is false (used at top-level workload admission), CNI/Spiderpool
 // annotations and security.workspace.scclabs.dev/* grant annotations are deferred to
 // PodMutator while resources and selectors are populated so Kueue computes exact quota.
@@ -817,47 +1094,65 @@ func applyInstanceTypeToPodSpec(
 	enableRDMA bool,
 	stampTrustGrants bool,
 	extraGPUs ...string,
-) {
+) bool {
+	return applyInstanceTypeToPodSpecWithHook(spec, annotations, it, enableRDMA, stampTrustGrants, nil, extraGPUs...)
+}
+
+func applyInstanceTypeToPodSpecWithHook(
+	spec *corev1.PodSpec,
+	annotations *map[string]string,
+	it *v1.InstanceType,
+	enableRDMA bool,
+	stampTrustGrants bool,
+	onFirstMutate func(),
+	extraGPUs ...string,
+) bool {
+	changed := false
+	markChanged := func() {
+		if !changed {
+			if onFirstMutate != nil {
+				onFirstMutate()
+			}
+			changed = true
+		}
+	}
+
 	// Clear Pod-level spec.resources so KEP-2837 Pod-level resources cannot
 	// bypass Strict InstanceType slice alignment or smuggle extended devices.
-	spec.Resources = nil
-
-	flavor := instancetype.ResourceList(&it.Spec)
-	sidecarCPU, sidecarMem := secondaryAndSidecarRequests(spec)
-	primaryFlavor := maps.Clone(flavor)
-	if sidecarCPU > 0 {
-		remMilli := max(it.Spec.CPU.MilliValue()-sidecarCPU, 100)
-		primaryFlavor[corev1.ResourceCPU] = *resource.NewMilliQuantity(remMilli, resource.DecimalSI)
+	if spec.Resources != nil {
+		markChanged()
+		spec.Resources = nil
 	}
-	if sidecarMem > 0 {
-		remMem := max(it.Spec.Memory.Value()-sidecarMem, 64<<20)
-		primaryFlavor[corev1.ResourceMemory] = *resource.NewQuantity(remMem, resource.BinarySI)
+
+	primaryFlavor := instancetype.ResourceList(&it.Spec)
+	adjustPrimaryFlavorForSidecars(spec, &it.Spec, primaryFlavor, markChanged)
+	if enableRDMA && it.Spec.RDMA != nil {
+		for name, qty := range it.Spec.RDMA.Resources {
+			primaryFlavor[name] = qty.DeepCopy()
+		}
+	}
+	if !itSpecHasGPU(it) {
+		clearGPUResources(primaryFlavor, extraGPUs)
 	}
 	if len(spec.Containers) > 0 {
-		overwriteFlavorResources(&spec.Containers[0].Resources, primaryFlavor, it.Spec.GPU > 0, extraGPUs...)
-	}
-	initShape := corev1.ResourceList{}
-	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
-		if q, ok := primaryFlavor[name]; ok {
-			initShape[name] = q
-		}
-	}
-	for i := range spec.InitContainers {
-		c := &spec.InitContainers[i]
-		if isSidecar(c) {
-			continue
-		}
-		if len(c.Resources.Requests) == 0 && len(c.Resources.Limits) == 0 {
-			fillResources(&c.Resources, initShape)
+		res := &spec.Containers[0].Resources
+		if !resourceListEqual(res.Requests, primaryFlavor) || !resourceListEqual(res.Limits, primaryFlavor) {
+			markChanged()
+			overwriteFlavorResources(res, primaryFlavor, it.Spec.GPU > 0, extraGPUs...)
 		}
 	}
 
+	alignStrictNonSidecarInitContainers(spec, primaryFlavor, markChanged)
+
+	// Unconditionally enforce every InstanceType nodeSelector key so tenants
+	// cannot override hardware/pool placement constraints.
 	if len(it.Spec.NodeSelector) > 0 {
-		if spec.NodeSelector == nil {
-			spec.NodeSelector = map[string]string{}
-		}
 		for k, v := range it.Spec.NodeSelector {
-			if _, exists := spec.NodeSelector[k]; !exists {
+			if spec.NodeSelector[k] != v {
+				markChanged()
+				if spec.NodeSelector == nil {
+					spec.NodeSelector = make(map[string]string, len(it.Spec.NodeSelector))
+				}
 				spec.NodeSelector[k] = v
 			}
 		}
@@ -866,6 +1161,7 @@ func applyInstanceTypeToPodSpec(
 	for i := range it.Spec.Tolerations {
 		tol := it.Spec.Tolerations[i]
 		if !hasToleration(spec.Tolerations, tol.Key) {
+			markChanged()
 			spec.Tolerations = append(spec.Tolerations, tol)
 		}
 	}
@@ -873,20 +1169,29 @@ func applyInstanceTypeToPodSpec(
 	gpuResName := instancetype.GPUResourceName(it.Spec.GPUModel)
 	if it.Spec.GPU > 0 {
 		if spec.RuntimeClassName == nil && instancetype.IsNVIDIAGPUResource(gpuResName) {
+			markChanged()
 			rc := runtimeClassNVIDIA
 			spec.RuntimeClassName = &rc
 		}
 		if len(spec.Containers) > 0 && stampTrustGrants && annotations != nil && instancetype.IsMIGResourceName(gpuResName) {
-			if *annotations == nil {
-				*annotations = map[string]string{}
+			if (*annotations)[naming.AnnotationMIGGranted] != valueTrue {
+				markChanged()
+				if *annotations == nil {
+					*annotations = map[string]string{}
+				}
+				(*annotations)[naming.AnnotationMIGGranted] = valueTrue
 			}
-			(*annotations)[naming.AnnotationMIGGranted] = valueTrue
 		}
 	}
 
 	if enableRDMA && it.Spec.RDMA != nil {
-		applyRDMAToPodSpec(spec, annotations, it.Spec.RDMA, stampTrustGrants)
+		applyRDMAToPodSpecWithHook(spec, annotations, it.Spec.RDMA, stampTrustGrants, markChanged)
 	}
+	return changed
+}
+
+func itSpecHasGPU(it *v1.InstanceType) bool {
+	return it != nil && it.Spec.GPU > 0
 }
 
 func applyRDMAToPodSpec(
@@ -895,25 +1200,49 @@ func applyRDMAToPodSpec(
 	rdma *v1.InstanceTypeRDMASpec,
 	stampCNIGranted bool,
 ) bool {
+	return applyRDMAToPodSpecWithHook(spec, annotations, rdma, stampCNIGranted, nil)
+}
+
+func applyRDMAToPodSpecWithHook(
+	spec *corev1.PodSpec,
+	annotations *map[string]string,
+	rdma *v1.InstanceTypeRDMASpec,
+	stampCNIGranted bool,
+	onMutate func(),
+) bool {
 	changed := false
+	notify := func() {
+		if !changed {
+			if onMutate != nil {
+				onMutate()
+			}
+			changed = true
+		}
+	}
 	if len(spec.Containers) > 0 && len(rdma.Resources) > 0 {
 		res := &spec.Containers[0].Resources
+		needsOverwrite := false
 		for name, qty := range rdma.Resources {
 			if cur, ok := res.Requests[name]; !ok || cur.Cmp(qty) != 0 {
-				changed = true
+				needsOverwrite = true
+				break
 			}
 			if cur, ok := res.Limits[name]; !ok || cur.Cmp(qty) != 0 {
-				changed = true
+				needsOverwrite = true
+				break
 			}
 		}
-		overwriteResources(res, rdma.Resources)
-	}
-	if spec.NodeSelector == nil {
-		spec.NodeSelector = map[string]string{}
+		if needsOverwrite {
+			notify()
+			overwriteResources(res, rdma.Resources)
+		}
 	}
 	if spec.NodeSelector[naming.LabelNetworkRDMA] != valueTrue {
+		notify()
+		if spec.NodeSelector == nil {
+			spec.NodeSelector = map[string]string{}
+		}
 		spec.NodeSelector[naming.LabelNetworkRDMA] = valueTrue
-		changed = true
 	}
 
 	mode := rdma.Mode
@@ -927,20 +1256,32 @@ func applyRDMAToPodSpec(
 	switch mode {
 	case v1.RDMAModeMultus:
 		if stampCNIGranted && annotations != nil {
-			if *annotations == nil {
-				*annotations = map[string]string{}
+			for k, v := range rdma.Annotations {
+				if (*annotations)[k] != v {
+					notify()
+					if *annotations == nil {
+						*annotations = map[string]string{}
+					}
+					(*annotations)[k] = v
+				}
 			}
-			maps.Copy(*annotations, rdma.Annotations)
-			(*annotations)[naming.AnnotationCNIGranted] = valueTrue
-			changed = true
+			if (*annotations)[naming.AnnotationCNIGranted] != valueTrue {
+				notify()
+				if *annotations == nil {
+					*annotations = map[string]string{}
+				}
+				(*annotations)[naming.AnnotationCNIGranted] = valueTrue
+			}
 		}
 	case v1.RDMAModeIB:
 		if stampCNIGranted && annotations != nil {
-			if *annotations == nil {
-				*annotations = map[string]string{}
+			if (*annotations)[naming.AnnotationCNIGranted] != valueTrue {
+				notify()
+				if *annotations == nil {
+					*annotations = map[string]string{}
+				}
+				(*annotations)[naming.AnnotationCNIGranted] = valueTrue
 			}
-			(*annotations)[naming.AnnotationCNIGranted] = valueTrue
-			changed = true
 		}
 	}
 	return changed
@@ -969,10 +1310,8 @@ func overwriteFlavorResources(
 	hasGPU bool,
 	extraGPUs ...string,
 ) {
-	clearGPUResources(res.Requests, extraGPUs)
-	clearGPUResources(res.Limits, extraGPUs)
-	res.Requests = corev1.ResourceList{}
-	res.Limits = corev1.ResourceList{}
+	res.Requests = make(corev1.ResourceList, len(flavor))
+	res.Limits = make(corev1.ResourceList, len(flavor))
 	overwriteResources(res, flavor)
 	if !hasGPU {
 		clearGPUResources(res.Requests, extraGPUs)
@@ -980,20 +1319,33 @@ func overwriteFlavorResources(
 	}
 }
 
-// secondaryAndSidecarRequests returns the sum of CPU (milliCPU) and Memory (bytes)
-// requested/limited across containers[1..N] and native sidecar initContainers.
-func secondaryAndSidecarRequests(ps *corev1.PodSpec) (milliCPU, memBytes int64) {
+func containerEffectiveBaseResources(c *corev1.Container, applyDefaults bool) (milliCPU, memBytes, ephBytes int64) {
+	milliCPU = max(c.Resources.Requests.Cpu().MilliValue(), c.Resources.Limits.Cpu().MilliValue())
+	memBytes = max(c.Resources.Requests.Memory().Value(), c.Resources.Limits.Memory().Value())
+	ephBytes = max(c.Resources.Requests.StorageEphemeral().Value(), c.Resources.Limits.StorageEphemeral().Value())
+	if applyDefaults {
+		if milliCPU == 0 {
+			milliCPU = defaultStrictSecondaryCPU.MilliValue()
+		}
+		if memBytes == 0 {
+			memBytes = defaultStrictSecondaryMem.Value()
+		}
+		if ephBytes == 0 {
+			ephBytes = defaultStrictSecondaryEph.Value()
+		}
+	}
+	return milliCPU, memBytes, ephBytes
+}
+
+// secondaryAndSidecarRequests returns the overflow-saturated sum of CPU (milliCPU),
+// memory (bytes), and ephemeral-storage (bytes) requested/limited across
+// containers[1..N] and native sidecar initContainers.
+func secondaryAndSidecarRequests(ps *corev1.PodSpec, applyDefaults bool) (milliCPU, memBytes, ephBytes int64) {
 	accum := func(c *corev1.Container) {
-		cpu := c.Resources.Requests.Cpu().MilliValue()
-		if lim := c.Resources.Limits.Cpu().MilliValue(); lim > cpu {
-			cpu = lim
-		}
-		mem := c.Resources.Requests.Memory().Value()
-		if lim := c.Resources.Limits.Memory().Value(); lim > mem {
-			mem = lim
-		}
-		milliCPU += cpu
-		memBytes += mem
+		cpu, mem, eph := containerEffectiveBaseResources(c, applyDefaults)
+		milliCPU, _ = safeAddInt64(milliCPU, cpu)
+		memBytes, _ = safeAddInt64(memBytes, mem)
+		ephBytes, _ = safeAddInt64(ephBytes, eph)
 	}
 	for i := 1; i < len(ps.Containers); i++ {
 		accum(&ps.Containers[i])
@@ -1003,89 +1355,179 @@ func secondaryAndSidecarRequests(ps *corev1.PodSpec) (milliCPU, memBytes int64) 
 			accum(&ps.InitContainers[i])
 		}
 	}
-	return milliCPU, memBytes
+	return milliCPU, memBytes, ephBytes
 }
 
-// validateStrictSecondaryContainers blocks secondary app containers (containers[1..N]),
-// initContainers (including native sidecars), and Pod-level spec.resources from
-// requesting extended device resources (e.g. nvidia.com/*, rdma/*) or exceeding the
-// InstanceType's CPU/memory slice.
-func validateStrictSecondaryContainers(ps *corev1.PodSpec, itSpec *v1.InstanceTypeSpec) error {
-	if ps.Resources != nil {
-		if err := checkNoExtendedResourceList("pod spec.resources", ps.Resources.Requests); err != nil {
-			return err
-		}
-		if err := checkNoExtendedResourceList("pod spec.resources", ps.Resources.Limits); err != nil {
+func validateStrictContainerResourceBounds(scopeKind, scopeName string, res *corev1.ResourceRequirements) error {
+	for name, qty := range res.Requests {
+		if err := validateQuantityBounds(scopeKind, scopeName, name, qty, nil); err != nil {
 			return err
 		}
 	}
-	for i := 1; i < len(ps.Containers); i++ {
-		if err := checkNoExtendedResources(&ps.Containers[i]); err != nil {
+	for name, qty := range res.Limits {
+		if err := validateQuantityBounds(scopeKind, scopeName, name, qty, nil); err != nil {
 			return err
-		}
-	}
-	var runningSidecarCPU, runningSidecarMem int64
-	for i := range ps.InitContainers {
-		ic := &ps.InitContainers[i]
-		if err := checkNoExtendedResources(ic); err != nil {
-			return err
-		}
-		icCPU := max(ic.Resources.Requests.Cpu().MilliValue(), ic.Resources.Limits.Cpu().MilliValue())
-		icMem := max(ic.Resources.Requests.Memory().Value(), ic.Resources.Limits.Memory().Value())
-		if isSidecar(ic) {
-			runningSidecarCPU += icCPU
-			runningSidecarMem += icMem
-			continue
-		}
-		if itSpec != nil {
-			if runningSidecarCPU+icCPU > itSpec.CPU.MilliValue() {
-				return fmt.Errorf("initContainer %q + preceding sidecars CPU (%dm) exceeds InstanceType slice (%s)",
-					ic.Name, runningSidecarCPU+icCPU, itSpec.CPU.String())
-			}
-			if runningSidecarMem+icMem > itSpec.Memory.Value() {
-				return fmt.Errorf("initContainer %q + preceding sidecars memory (%d) exceeds InstanceType slice (%s)",
-					ic.Name, runningSidecarMem+icMem, itSpec.Memory.String())
-			}
-		}
-	}
-	if itSpec != nil {
-		secCPU, secMem := secondaryAndSidecarRequests(ps)
-		// Reserve the primary container's 100m CPU / 64Mi memory floor applied by
-		// applyInstanceTypeToPodSpec so secondary/sidecar totals cannot push the Pod above InstanceType.
-		const primaryMinCPU = int64(100)
-		const primaryMinMem = int64(64 << 20)
-		maxSecCPU := itSpec.CPU.MilliValue() - primaryMinCPU
-		if maxSecCPU <= 0 {
-			maxSecCPU = max(itSpec.CPU.MilliValue()-1, 0)
-		}
-		if secCPU > 0 && secCPU > maxSecCPU {
-			return fmt.Errorf("secondary/sidecar containers CPU (%dm) exceeds maximum headroom (%dm) of InstanceType CPU (%s)",
-				secCPU, maxSecCPU, itSpec.CPU.String())
-		}
-		maxSecMem := itSpec.Memory.Value() - primaryMinMem
-		if maxSecMem <= 0 {
-			maxSecMem = max(itSpec.Memory.Value()-1, 0)
-		}
-		if secMem > 0 && secMem > maxSecMem {
-			return fmt.Errorf("secondary/sidecar containers memory (%d) exceeds maximum headroom (%d) of InstanceType memory (%s)",
-				secMem, maxSecMem, itSpec.Memory.String())
 		}
 	}
 	return nil
 }
 
-func checkNoExtendedResources(c *corev1.Container) error {
-	scope := fmt.Sprintf("container %q", c.Name)
-	if err := checkNoExtendedResourceList(scope, c.Resources.Requests); err != nil {
-		return err
-	}
-	return checkNoExtendedResourceList(scope, c.Resources.Limits)
+type strictResourceSum struct {
+	cpu int64
+	mem int64
+	eph int64
 }
 
-func checkNoExtendedResourceList(scope string, list corev1.ResourceList) error {
+func (s *strictResourceSum) addChecked(cpu, mem, eph int64) error {
+	var err error
+	if s.cpu, err = checkedAddInt64(s.cpu, cpu, string(corev1.ResourceCPU)); err != nil {
+		return err
+	}
+	if s.mem, err = checkedAddInt64(s.mem, mem, string(corev1.ResourceMemory)); err != nil {
+		return err
+	}
+	if s.eph, err = checkedAddInt64(s.eph, eph, string(corev1.ResourceEphemeralStorage)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func checkInitContainerAgainstSlice(name string, runningSidecars strictResourceSum, icCPU, icMem, icEph int64, itSpec *v1.InstanceTypeSpec) error {
+	if itSpec == nil {
+		return nil
+	}
+	totCPU, err := checkedAddInt64(runningSidecars.cpu, icCPU, string(corev1.ResourceCPU))
+	if err != nil {
+		return err
+	}
+	if totCPU > itSpec.CPU.MilliValue() {
+		return fmt.Errorf("initContainer %q + preceding sidecars CPU (%dm) exceeds InstanceType slice (%s)",
+			name, totCPU, itSpec.CPU.String())
+	}
+	totMem, err := checkedAddInt64(runningSidecars.mem, icMem, string(corev1.ResourceMemory))
+	if err != nil {
+		return err
+	}
+	if totMem > itSpec.Memory.Value() {
+		return fmt.Errorf("initContainer %q + preceding sidecars memory (%d) exceeds InstanceType slice (%s)",
+			name, totMem, itSpec.Memory.String())
+	}
+	if itSpec.EphemeralStorage != nil && itSpec.EphemeralStorage.Sign() > 0 && icEph > 0 {
+		totEph, err := checkedAddInt64(runningSidecars.eph, icEph, string(corev1.ResourceEphemeralStorage))
+		if err != nil {
+			return err
+		}
+		if totEph > itSpec.EphemeralStorage.Value() {
+			return fmt.Errorf("initContainer %q + preceding sidecars ephemeral-storage (%d) exceeds InstanceType slice (%s)",
+				name, totEph, itSpec.EphemeralStorage.String())
+		}
+	}
+	return nil
+}
+
+func checkSecondaryTotalsAgainstSlice(sec strictResourceSum, itSpec *v1.InstanceTypeSpec) error {
+	if itSpec == nil {
+		return nil
+	}
+	maxSecCPU := itSpec.CPU.MilliValue() - primaryMinCPUMilli
+	if maxSecCPU <= 0 {
+		maxSecCPU = max(itSpec.CPU.MilliValue()-1, 0)
+	}
+	if sec.cpu > 0 && sec.cpu > maxSecCPU {
+		return fmt.Errorf("secondary/sidecar containers CPU (%dm) exceeds maximum headroom (%dm) of InstanceType CPU (%s)",
+			sec.cpu, maxSecCPU, itSpec.CPU.String())
+	}
+	maxSecMem := itSpec.Memory.Value() - primaryMinMemBytes
+	if maxSecMem <= 0 {
+		maxSecMem = max(itSpec.Memory.Value()-1, 0)
+	}
+	if sec.mem > 0 && sec.mem > maxSecMem {
+		return fmt.Errorf("secondary/sidecar containers memory (%d) exceeds maximum headroom (%d) of InstanceType memory (%s)",
+			sec.mem, maxSecMem, itSpec.Memory.String())
+	}
+	if itSpec.EphemeralStorage != nil && itSpec.EphemeralStorage.Sign() > 0 && sec.eph > 0 {
+		maxSecEph := itSpec.EphemeralStorage.Value() - primaryMinEphBytes
+		if maxSecEph <= 0 {
+			maxSecEph = max(itSpec.EphemeralStorage.Value()-1, 0)
+		}
+		if sec.eph > maxSecEph {
+			return fmt.Errorf("secondary/sidecar containers ephemeral-storage (%d) exceeds maximum headroom (%d) of InstanceType ephemeral-storage (%s)",
+				sec.eph, maxSecEph, itSpec.EphemeralStorage.String())
+		}
+	}
+	return nil
+}
+
+// validateStrictSecondaryContainers blocks secondary app containers (containers[1..N]),
+// initContainers (including native sidecars), and Pod-level spec.resources from
+// requesting extended device resources (e.g. nvidia.com/*, rdma/*), overflowing
+// int64 arithmetic, or exceeding the InstanceType's CPU/memory/ephemeral-storage slice.
+func validateStrictSecondaryContainers(ps *corev1.PodSpec, itSpec *v1.InstanceTypeSpec) error {
+	if ps.Resources != nil {
+		if err := checkNoExtendedResourceList("pod spec.resources", "", ps.Resources.Requests); err != nil {
+			return err
+		}
+		if err := checkNoExtendedResourceList("pod spec.resources", "", ps.Resources.Limits); err != nil {
+			return err
+		}
+		if err := validateStrictContainerResourceBounds("pod spec.resources", "", ps.Resources); err != nil {
+			return err
+		}
+	}
+
+	var sec, runningSidecars strictResourceSum
+	for i := 1; i < len(ps.Containers); i++ {
+		c := &ps.Containers[i]
+		if err := checkNoExtendedResources("container", c); err != nil {
+			return err
+		}
+		if err := validateStrictContainerResourceBounds("container", c.Name, &c.Resources); err != nil {
+			return err
+		}
+		cpu, mem, eph := containerEffectiveBaseResources(c, true)
+		if err := sec.addChecked(cpu, mem, eph); err != nil {
+			return err
+		}
+	}
+
+	for i := range ps.InitContainers {
+		ic := &ps.InitContainers[i]
+		if err := checkNoExtendedResources("initContainer", ic); err != nil {
+			return err
+		}
+		if err := validateStrictContainerResourceBounds("initContainer", ic.Name, &ic.Resources); err != nil {
+			return err
+		}
+		if isSidecar(ic) {
+			icCPU, icMem, icEph := containerEffectiveBaseResources(ic, true)
+			if err := runningSidecars.addChecked(icCPU, icMem, icEph); err != nil {
+				return err
+			}
+			if err := sec.addChecked(icCPU, icMem, icEph); err != nil {
+				return err
+			}
+			continue
+		}
+		icCPU, icMem, icEph := containerEffectiveBaseResources(ic, false)
+		if err := checkInitContainerAgainstSlice(ic.Name, runningSidecars, icCPU, icMem, icEph, itSpec); err != nil {
+			return err
+		}
+	}
+	return checkSecondaryTotalsAgainstSlice(sec, itSpec)
+}
+
+func checkNoExtendedResources(scopeKind string, c *corev1.Container) error {
+	if err := checkNoExtendedResourceList(scopeKind, c.Name, c.Resources.Requests); err != nil {
+		return err
+	}
+	return checkNoExtendedResourceList(scopeKind, c.Name, c.Resources.Limits)
+}
+
+func checkNoExtendedResourceList(scopeKind, scopeName string, list corev1.ResourceList) error {
 	for name, qty := range list {
 		if qty.Sign() > 0 && (strings.Contains(string(name), "/") || strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix)) {
-			return fmt.Errorf("%s: extended resource %q is only managed on the primary container via InstanceType", scope, name)
+			return fmt.Errorf("%s: extended resource %q is only managed on the primary container via InstanceType",
+				formatScope(scopeKind, scopeName), name)
 		}
 	}
 	return nil
@@ -1097,10 +1539,10 @@ func overwriteResources(res *corev1.ResourceRequirements, src corev1.ResourceLis
 		return
 	}
 	if res.Requests == nil {
-		res.Requests = corev1.ResourceList{}
+		res.Requests = make(corev1.ResourceList, len(src))
 	}
 	if res.Limits == nil {
-		res.Limits = corev1.ResourceList{}
+		res.Limits = make(corev1.ResourceList, len(src))
 	}
 	for name, qty := range src {
 		res.Requests[name] = qty.DeepCopy()
@@ -1108,33 +1550,9 @@ func overwriteResources(res *corev1.ResourceRequirements, src corev1.ResourceLis
 	}
 }
 
-// fillResources sets every flavor resource missing from the container's
-// requests and limits.
-func fillResources(res *corev1.ResourceRequirements, flavor corev1.ResourceList) {
-	if len(flavor) == 0 {
-		return
-	}
-	if res.Requests == nil {
-		res.Requests = corev1.ResourceList{}
-	}
-	if res.Limits == nil {
-		res.Limits = corev1.ResourceList{}
-	}
-	for name, qty := range flavor {
-		setResourceIfMissing(res.Requests, name, qty)
-		setResourceIfMissing(res.Limits, name, qty)
-	}
-}
-
-func setResourceIfMissing(dst corev1.ResourceList, name corev1.ResourceName, qty resource.Quantity) {
-	if _, ok := dst[name]; !ok {
-		dst[name] = qty.DeepCopy()
-	}
-}
-
 func hasToleration(tols []corev1.Toleration, key string) bool {
-	for _, t := range tols {
-		if t.Key == key {
+	for i := range tols {
+		if tols[i].Key == key {
 			return true
 		}
 	}

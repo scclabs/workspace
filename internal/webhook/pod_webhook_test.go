@@ -138,21 +138,42 @@ func TestPodMutator(t *testing.T) {
 		t.Fatalf("unexpected hostNetwork or rdma nodeSelector without rdma=true: hostNet=%v ns=%+v",
 			mutated.Spec.HostNetwork, mutated.Spec.NodeSelector)
 	}
-	if q := main.Limits[corev1.ResourceMemory]; q.Cmp(resource.MustParse("256Gi")) != 0 {
-		t.Fatalf("main container memory limit = %v, want 256Gi", q.String())
+	// H-4: Native sidecar initContainer gets bounded default 100m CPU / 128Mi memory / 1Gi ephemeral-storage
+	// deducted from primary container so no container is left unbounded in Strict mode.
+	wantMainMem := resource.MustParse("256Gi")
+	wantMainMem.Sub(defaultStrictSecondaryMem)
+	if q := main.Limits[corev1.ResourceMemory]; q.Cmp(wantMainMem) != 0 {
+		t.Fatalf("main container memory limit = %v, want %v", q.String(), wantMainMem.String())
 	}
+	wantMainCPU := resource.MustParse("32")
+	wantMainCPU.Sub(defaultStrictSecondaryCPU)
 	install := mutated.Spec.InitContainers[0].Resources
 	for _, list := range []corev1.ResourceList{install.Requests, install.Limits} {
-		if len(list) != 2 || list.Cpu().Cmp(resource.MustParse("32")) != 0 ||
-			list.Memory().Cmp(resource.MustParse("256Gi")) != 0 {
-			t.Fatalf("init container resources = %+v, want cpu=32 memory=256Gi only", install)
+		if len(list) != 3 || list.Cpu().Cmp(wantMainCPU) != 0 ||
+			list.Memory().Cmp(wantMainMem) != 0 ||
+			list.StorageEphemeral().Cmp(defaultStrictSecondaryEph) != 0 {
+			t.Fatalf("init container resources = %+v, want cpu=%s memory=%s ephemeral-storage=%s",
+				install, wantMainCPU.String(), wantMainMem.String(), defaultStrictSecondaryEph.String())
 		}
 	}
-	if sized := mutated.Spec.InitContainers[1].Resources; len(sized.Requests) != 0 || len(sized.Limits) != 1 {
-		t.Fatalf("init container with its own resources was changed: %+v", sized)
+	// Partially-specified initContainer keeps explicit 1Gi memory mirrored to requests==limits
+	// and fills missing CPU and ephemeral-storage limits.
+	sized := mutated.Spec.InitContainers[1].Resources
+	for _, list := range []corev1.ResourceList{sized.Requests, sized.Limits} {
+		if list.Memory().Cmp(resource.MustParse("1Gi")) != 0 ||
+			list.Cpu().Cmp(wantMainCPU) != 0 ||
+			list.StorageEphemeral().Cmp(defaultStrictSecondaryEph) != 0 {
+			t.Fatalf("partially-specified init container resources = %+v, want explicit requests==limits", sized)
+		}
 	}
-	if sidecar := mutated.Spec.InitContainers[2].Resources; len(sidecar.Requests) != 0 || len(sidecar.Limits) != 0 {
-		t.Fatalf("native sidecar must not get the flavor shape: %+v", sidecar)
+	// Native sidecar gets bounded defaults with requests==limits (never the full flavor shape).
+	sidecar := mutated.Spec.InitContainers[2].Resources
+	for _, list := range []corev1.ResourceList{sidecar.Requests, sidecar.Limits} {
+		if list.Cpu().Cmp(defaultStrictSecondaryCPU) != 0 ||
+			list.Memory().Cmp(defaultStrictSecondaryMem) != 0 ||
+			list.StorageEphemeral().Cmp(defaultStrictSecondaryEph) != 0 {
+			t.Fatalf("native sidecar resources = %+v, want bounded defaults", sidecar)
+		}
 	}
 	if rc := mutated.Spec.RuntimeClassName; rc == nil || *rc != runtimeClassNVIDIA {
 		t.Fatalf("runtimeClassName = %v, want %s", rc, runtimeClassNVIDIA)
@@ -375,7 +396,8 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU).Build()
-	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+	devBoxCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n")
+	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), Config: devBoxCfg}
 
 	// Missing instance-type without workspace defaultInstanceType is denied.
 	podNoIT := &corev1.Pod{
@@ -1295,9 +1317,11 @@ func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itGPU).Build()
+	overlayCfg := newPlatformLoaderForTest(t, s, "integrations:\n  overlayNRI: true\n")
 	m := &PodMutator{
 		Client:       c,
 		Decoder:      admission.NewDecoder(s),
+		Config:       overlayCfg,
 		KueueEnabled: true,
 	}
 
@@ -1397,6 +1421,7 @@ func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
 		},
 	}
 	applyInstanceTypeToPod(devboxPod, itGPU, false)
+	backfillOverlayShmSizeLimits(devboxPod)
 	if devboxPod.Spec.Volumes[0].EmptyDir.SizeLimit == nil {
 		t.Fatal("expected /dev/shm emptyDir.sizeLimit to be backfilled")
 	}
@@ -1456,6 +1481,7 @@ func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
 		},
 	}
 	applyInstanceTypeToPod(sidecarDevbox, itGPU, false)
+	backfillOverlayShmSizeLimits(sidecarDevbox)
 	// devbox gets 480Gi - 80Gi = 400Gi -> 50% = 200Gi; helper has 80Gi -> 25% = 20Gi.
 	wantDevboxShm := resource.MustParse("200Gi")
 	wantHelperShm := resource.MustParse("20Gi")
@@ -1491,6 +1517,7 @@ func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
 		},
 	}
 	applyInstanceTypeToPod(presetShmPod, itGPU, false)
+	backfillOverlayShmSizeLimits(presetShmPod)
 	if got := presetShmPod.Spec.Volumes[0].EmptyDir.SizeLimit; got == nil || got.Value() != existingLimit.Value() {
 		t.Fatalf("existing /dev/shm sizeLimit was overwritten: got %v, want %s", got, existingLimit.String())
 	}

@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	authnv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -59,7 +60,10 @@ func TestIdentityNamespacesCannotSpoofControllerOwnerReferences(t *testing.T) {
 			Memory: resource.MustParse("4Gi"),
 		},
 	}
-	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU).Build()
+	genuineRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "real-rs", Namespace: "team-a"},
+	}
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU, genuineRS).Build()
 
 	podMutator := &PodMutator{
 		Client:             fc,
@@ -161,7 +165,7 @@ func TestIdentityNamespacesCannotSpoofControllerOwnerReferences(t *testing.T) {
 		t.Fatal("default PodMutator must deny controller ownerRef spoofing from workspace-managers")
 	}
 
-	// Genuine kube-system controller remains allowed.
+	// H-2: Non-existent ReplicaSet ownerRef must be denied even for kube-system replicaset-controller.
 	if resp := podMutator.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Operation: admissionv1.Create,
@@ -169,7 +173,22 @@ func TestIdentityNamespacesCannotSpoofControllerOwnerReferences(t *testing.T) {
 			UserInfo:  authnv1.UserInfo{Username: saRSController},
 			Object:    runtime.RawExtension{Raw: rawPod},
 		},
+	}); resp.Allowed {
+		t.Fatal("expected non-existent ReplicaSet ownerRef to be denied even for replicaset-controller")
+	}
+
+	// Genuine kube-system controller with existing ReplicaSet owner remains allowed.
+	genuinePod := spoofPod.DeepCopy()
+	genuinePod.OwnerReferences[0].Name = "real-rs"
+	rawGenuinePod, _ := json.Marshal(genuinePod)
+	if resp := podMutator.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-a",
+			UserInfo:  authnv1.UserInfo{Username: saRSController},
+			Object:    runtime.RawExtension{Raw: rawGenuinePod},
+		},
 	}); !resp.Allowed {
-		t.Fatalf("expected kube-system replicaset-controller to remain allowed, got %+v", resp.Result)
+		t.Fatalf("expected kube-system replicaset-controller with existing ReplicaSet to remain allowed, got %+v", resp.Result)
 	}
 }
