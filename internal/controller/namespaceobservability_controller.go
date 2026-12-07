@@ -69,9 +69,15 @@ func (r *NamespaceObservabilityReconciler) Reconcile(ctx context.Context, req ct
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	cfg, err := r.Config.Get(ctx)
-	if err != nil {
-		return ctrl.Result{}, err
+	var cfg *platform.Config
+	if r.Config != nil {
+		var err error
+		cfg, err = r.Config.Get(ctx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	} else {
+		cfg = &platform.Config{}
 	}
 
 	if err := ensureMetricsTenantForObservability(ctx, r.Client, no); err != nil {

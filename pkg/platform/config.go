@@ -664,6 +664,9 @@ func (l *Loader) Get(ctx context.Context) (*Config, error) {
 // ConfigMap again. Controllers call it when the ConfigMap changes, so that a
 // change takes effect at once instead of after the cache expires.
 func (l *Loader) Invalidate() {
+	if l == nil {
+		return
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.cfg = nil

@@ -363,17 +363,20 @@ func rejectKueueManagedTamper(req admission.Request, obj, oldObj *unstructured.U
 		return nil
 	}
 	newVals := collectKueueProtectedLabels(obj)
-	if len(newVals) == 0 {
-		return nil
-	}
 	if req.Operation != admissionv1.Update || oldObj == nil {
 		for k := range newVals {
 			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
 		}
+		return nil
 	}
 	oldVals := collectKueueProtectedLabels(oldObj)
 	for k, v := range newVals {
-		if oldVals[k] != v {
+		if ov, ok := oldVals[k]; !ok || ov != v {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+	}
+	for k := range oldVals {
+		if _, ok := newVals[k]; !ok {
 			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
 		}
 	}
@@ -393,8 +396,8 @@ func collectKueueProtectedLabels(obj *unstructured.Unstructured) map[string]stri
 	if obj.GetKind() == kindCronJob {
 		record("spec.jobTemplate", stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels"))
 	}
-	for i, tmpl := range collectPodTemplates(obj.Object) {
-		record(fmt.Sprintf("tmpl[%d]", i), stringMapAt(tmpl, "metadata", "labels"))
+	for _, entry := range collectPodTemplatesWithPaths(obj.Object) {
+		record(entry.path, stringMapAt(entry.tmpl, "metadata", "labels"))
 	}
 	if overrides, found, _ := unstructured.NestedSlice(obj.Object, "spec", "podTemplateOverrides"); found {
 		for i, item := range overrides {
@@ -1638,7 +1641,11 @@ func jobSetRDMAPods(root map[string]any, topLabels, topAnns map[string]string) i
 		}
 		replicas, hasRep := nestedInt64(rj, "replicas")
 		par, hasPar := nestedInt64(rj, "template", "spec", "parallelism")
-		total += defaultOneIfOmitted(replicas, hasRep) * defaultOneIfOmitted(par, hasPar)
+		effPar := defaultOneIfOmitted(par, hasPar)
+		if comp, hasComp := nestedInt64(rj, "template", "spec", "completions"); hasComp {
+			effPar = min(effPar, max(comp, int64(0)))
+		}
+		total += defaultOneIfOmitted(replicas, hasRep) * effPar
 	}
 	return total
 }
@@ -1724,8 +1731,8 @@ func walkForPodTemplates(node any, curPath string, out *[]podTemplateEntry) {
 			*out = append(*out, podTemplateEntry{path: curPath, tmpl: cur})
 			return
 		}
-		for k, v := range cur {
-			walkForPodTemplates(v, curPath+"."+k, out)
+		for _, k := range slices.Sorted(maps.Keys(cur)) {
+			walkForPodTemplates(cur[k], curPath+"."+k, out)
 		}
 	case []any:
 		for i, item := range cur {
