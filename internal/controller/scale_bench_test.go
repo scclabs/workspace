@@ -30,14 +30,18 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func benchControllerScheme(b *testing.B) *runtime.Scheme {
@@ -123,11 +127,13 @@ func benchmarkFamilyHasGuaranteedGPUs(b *testing.B, n int) {
 		nq := &v1.NamespaceQueue{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ns-%05d", i)},
 			Spec: v1.NamespaceQueueSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{
-					GPUModel:       models[i%len(models)],
-					RDMA:           true,
-					GuaranteedGPUs: 8,
-				}},
+				WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+					Guarantees: []v1.WorkspaceComputeQuota{{
+						GPUModel:       models[i%len(models)],
+						RDMA:           true,
+						GuaranteedGPUs: 8,
+					}},
+				},
 			},
 		}
 		if err := idx.Add(nq); err != nil {
@@ -359,4 +365,161 @@ func BenchmarkCacheTransform_Pod100(b *testing.B) {
 	}
 	b.ReportMetric(float64(len(rawBefore)), "rawBytesBefore")
 	b.ReportMetric(float64(len(rawAfter)), "rawBytesAfter")
+}
+
+func BenchmarkNodeAccountingStore_100kPods_Delta(b *testing.B) {
+	store := NewNodeAccountingStore()
+	const (
+		totalPods  = 100000
+		totalNodes = 2000
+	)
+	nodeNames := make([]string, totalNodes)
+	for i := range totalNodes {
+		nodeNames[i] = fmt.Sprintf("gpu-node-%04d", i)
+	}
+	cpuReq := resource.MustParse("8")
+	memReq := resource.MustParse("64Gi")
+	gpuReq := resource.MustParse("1")
+	baseReqs := corev1.ResourceList{
+		corev1.ResourceCPU:       cpuReq,
+		corev1.ResourceMemory:    memReq,
+		instancetype.ResourceGPU: gpuReq,
+	}
+	for i := range totalPods {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("pod-%06d", i),
+				Namespace: "team-scale",
+				UID:       types.UID(fmt.Sprintf("uid-%06d", i)),
+			},
+			Spec: corev1.PodSpec{
+				NodeName: nodeNames[i%totalNodes],
+				Containers: []corev1.Container{{
+					Resources: corev1.ResourceRequirements{Requests: baseReqs},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		store.UpsertPod(p)
+	}
+
+	probePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-churn",
+			Namespace: "team-scale",
+			UID:       "uid-churn",
+			Labels:    map[string]string{naming.LabelQueueClass: "Spot"},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: nodeNames[0],
+			Containers: []corev1.Container{{
+				Resources: corev1.ResourceRequirements{Requests: baseReqs},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		probePod.Spec.NodeName = nodeNames[i%totalNodes]
+		store.UpsertPod(probePod)
+		_, _, _, _, _ = store.NodeTotals(probePod.Spec.NodeName)
+		i++
+	}
+}
+
+func BenchmarkClusterHardwareCatalog_10kQueues_Lookup(b *testing.B) {
+	cat := NewClusterHardwareCatalog()
+	pools := []v1.ResourcePool{
+		{ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"}, Spec: v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "elastic-h100-rdma"}, Spec: v1.ResourcePoolSpec{GPUModel: "h100", RDMA: true}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "elastic-a100"}, Spec: v1.ResourcePoolSpec{GPUModel: "a100"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "elastic-cpu"}, Spec: v1.ResourcePoolSpec{GPUModel: "cpu"}},
+	}
+	res := capacity.ClusterCapacityResult{
+		Phase:         phaseReady,
+		InvariantHeld: true,
+		Flavors: []capacity.FlavorStatus{
+			{Flavor: "a100", GPUModel: "a100", GPUResource: "nvidia.com/gpu", HealthyNodes: 500, SchedulableGPUs: 4000},
+			{Flavor: "cpu", GPUModel: "cpu", HealthyNodes: 1000},
+			{Flavor: "h100-rdma", GPUModel: "h100", GPUResource: "nvidia.com/gpu", RDMA: true, HealthyNodes: 500, SchedulableGPUs: 4000},
+			{Flavor: "h800-rdma", GPUModel: "h800", GPUResource: "nvidia.com/gpu", RDMA: true, HealthyNodes: 1000, SchedulableGPUs: 8000},
+		},
+	}
+	cat.Update(res, pools, []string{"nvidia.com/gpu"}, []string{"rdma/hca"})
+
+	const totalQueues = 10000
+	queues := make([]v1.NamespaceQueue, totalQueues)
+	for i := range totalQueues {
+		queues[i] = v1.NamespaceQueue{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("team-%05d", i)},
+			Spec: v1.NamespaceQueueSpec{
+				ResourcePools: []string{"elastic-h800-rdma", "elastic-cpu"},
+				WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+					Guarantees: []v1.WorkspaceComputeQuota{{
+						GPUModel:       "h800",
+						RDMA:           true,
+						GuaranteedGPUs: 8,
+					}},
+				},
+			},
+		}
+	}
+	computeCfg := platform.ComputeConfig{}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	idx := 0
+	for b.Loop() {
+		snap := cat.Load()
+		nq := &queues[idx%totalQueues]
+		for _, poolName := range nq.Spec.ResourcePools {
+			if !snap.HasPool(poolName) {
+				b.Fatalf("missing pool %s", poolName)
+			}
+		}
+		if _, err := capacity.BuildNamespaceQueues(nq, &snap.CapacityResult, snap.Pools, computeCfg); err != nil {
+			b.Fatal(err)
+		}
+		idx++
+	}
+}
+
+func BenchmarkApplyIfChanged_SteadyStateNoOp(b *testing.B) {
+	s := benchControllerScheme(b)
+	fc := fake.NewClientBuilder().WithScheme(s).WithRESTMapper(newKueueTestRESTMapper(false)).Build()
+	ctx := context.Background()
+
+	borrowZero := int32(0)
+	cq := kf.ClusterQueue(kf.ClusterQueueOptions{
+		Namespace:  "team-bench",
+		QueueName:  naming.OndemandQueueName,
+		Cohort:     naming.RootCohort,
+		QueueClass: "OnDemand",
+		Flavors: []kf.FlavorQuota{
+			{Name: "h800-rdma", NominalGPU: 8},
+			{Name: "a100", NominalGPU: 0, BorrowLimitPtr: &borrowZero},
+			{Name: "cpu", NominalGPU: 0},
+		},
+		GPUResources:   []string{"nvidia.com/gpu"},
+		ExtraResources: []string{"rdma/hca"},
+	})
+	if applied, err := applyIfChanged(ctx, fc, cq.DeepCopy()); err != nil || !applied {
+		b.Fatalf("seed applyIfChanged: applied=%v err=%v", applied, err)
+	}
+
+	cc := &countingClient{Client: fc}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		applied, err := applyIfChanged(ctx, cc, cq)
+		if err != nil || applied {
+			b.Fatalf("expected steady-state no-op: applied=%v err=%v", applied, err)
+		}
+	}
+	if cc.applies.Load() != 0 {
+		b.Fatalf("expected 0 API applies in steady state, got %d", cc.applies.Load())
+	}
 }

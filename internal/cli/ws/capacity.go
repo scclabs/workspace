@@ -17,9 +17,12 @@ limitations under the License.
 package ws
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -39,17 +42,19 @@ type CapacityOptions struct {
 
 // PoolCapacitySummary captures physical pool metrics shown in `kubectl ws capacity`.
 type PoolCapacitySummary struct {
-	Pool               string `json:"pool"`
-	Phase              string `json:"phase"`
-	SchedulableNodes   int32  `json:"schedulableNodes"`
-	HealthyNodes       int32  `json:"healthyNodes"`
-	TotalNodes         int32  `json:"totalNodes"`
-	AllocatedGPU       int32  `json:"allocatedGPU"`
-	FreeGPU            int32  `json:"freeGPU"`
-	TotalGPU           int32  `json:"totalGPU"`
-	ReclaimableSpotGPU int32  `json:"reclaimableSpotGPU"`
-	HotSpareGPU        int32  `json:"hotSpareGPU"`
-	Topology           string `json:"topology,omitempty"`
+	Pool               string           `json:"pool"`
+	Phase              string           `json:"phase"`
+	SchedulableNodes   int32            `json:"schedulableNodes"`
+	HealthyNodes       int32            `json:"healthyNodes"`
+	TotalNodes         int32            `json:"totalNodes"`
+	AllocatedGPU       int32            `json:"allocatedGPU"`
+	FreeGPU            int32            `json:"freeGPU"`
+	TotalGPU           int32            `json:"totalGPU"`
+	ReclaimableSpotGPU int32            `json:"reclaimableSpotGPU"`
+	HotSpareGPU        int32            `json:"hotSpareGPU"`
+	FreeGPUBuckets     map[string]int32 `json:"freeGPUBuckets,omitempty"`
+	NodeSlotsTruncated bool             `json:"nodeSlotsTruncated,omitempty"`
+	Topology           string           `json:"topology,omitempty"`
 }
 
 // FlavorCapacitySummary captures root-cohort hardware family accounting.
@@ -152,6 +157,8 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 			TotalGPU:           p.Status.TotalGPU,
 			ReclaimableSpotGPU: p.Status.ReclaimableSpotGPU,
 			HotSpareGPU:        p.Status.HotSpareGPU,
+			FreeGPUBuckets:     maps.Clone(p.Status.FreeGPUBuckets),
+			NodeSlotsTruncated: p.Status.NodeSlotsTruncated,
 			Topology:           effectivePoolTopology(p, cfg),
 		})
 	}
@@ -208,20 +215,29 @@ func (s *Service) renderCapacityTables(report *CapacityReport) error {
 		_, _ = fmt.Fprintln(out, "  (none)")
 	} else {
 		tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-		_, _ = fmt.Fprintln(tw, "POOL\tPHASE\tNODES (SCHED/HEALTHY/TOTAL)\tGPU (ALLOC/FREE/TOTAL)\tRECLAIMABLE_SPOT\tHOT_SPARE\tTOPOLOGY")
+		_, _ = fmt.Fprintln(tw, "POOL\tPHASE\tNODES (SCHED/HEALTHY/TOTAL)\tGPU (ALLOC/FREE/TOTAL)\tRECLAIMABLE_SPOT\tHOT_SPARE\tFREE_GPU_BUCKETS\tTOPOLOGY")
+		var truncatedPools []string
 		for _, p := range report.ResourcePools {
-			_, _ = fmt.Fprintf(tw, "%s\t%s\t%d/%d/%d\t%d/%d/%d\t%d\t%d\t%s\n",
+			if p.NodeSlotsTruncated {
+				truncatedPools = append(truncatedPools, p.Pool)
+			}
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%d/%d/%d\t%d/%d/%d\t%d\t%d\t%s\t%s\n",
 				p.Pool,
 				valueOrDash(p.Phase),
 				p.SchedulableNodes, p.HealthyNodes, p.TotalNodes,
 				p.AllocatedGPU, p.FreeGPU, p.TotalGPU,
 				p.ReclaimableSpotGPU,
 				p.HotSpareGPU,
+				formatFreeGPUBuckets(p.FreeGPUBuckets, p.NodeSlotsTruncated),
 				valueOrDash(p.Topology),
 			)
 		}
 		if err := tw.Flush(); err != nil {
 			return err
+		}
+		if len(truncatedPools) > 0 {
+			_, _ = fmt.Fprintf(out, "Note: per-node NodeSlots truncated on pool(s) %s; consult FREE_GPU_BUCKETS for cluster-wide free GPU distribution.\n",
+				strings.Join(truncatedPools, ", "))
 		}
 	}
 
@@ -250,4 +266,36 @@ func (s *Service) renderCapacityTables(report *CapacityReport) error {
 	_, _ = fmt.Fprintf(out, "\nCluster Invariant: %s (%s) - %s\n",
 		report.Invariant.Phase, report.Invariant.Reason, report.Invariant.Message)
 	return nil
+}
+
+func formatFreeGPUBuckets(buckets map[string]int32, truncated bool) string {
+	var keys []string
+	for k, v := range buckets {
+		if v > 0 {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		if truncated {
+			return "truncated"
+		}
+		return "-"
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		ai, aErr := strconv.Atoi(a)
+		bi, bErr := strconv.Atoi(b)
+		if aErr == nil && bErr == nil {
+			return cmp.Compare(ai, bi)
+		}
+		return strings.Compare(a, b)
+	})
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%sg=%d", k, buckets[k]))
+	}
+	summary := strings.Join(parts, ",")
+	if truncated {
+		return summary + " (truncated)"
+	}
+	return summary
 }

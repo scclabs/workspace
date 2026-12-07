@@ -134,9 +134,9 @@ spec:
                       'ServiceAccount') || (!has(self.revokeNonce) || self.revokeNonce
                       == 0)
                   - message: User and Group subject names must not start with reserved
-                      'system:' prefix
+                      'system:' or 'kubeadm:' prefix
                     rule: (!has(self.kind) || size(self.kind) == 0 || self.kind ==
-                      'ServiceAccount') || !self.name.startsWith('system:')
+                      'ServiceAccount') || (!self.name.startsWith('system:') && !self.name.startsWith('kubeadm:'))
                 maxItems: 128
                 type: array
                 x-kubernetes-list-map-keys:

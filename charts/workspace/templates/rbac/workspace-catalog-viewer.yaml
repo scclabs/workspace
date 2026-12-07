@@ -1,8 +1,11 @@
-{{- if .Values.rbac.externalAccessRoles.enabled }}
+{{- $rbac := .Values.rbac | default dict }}
+{{- $ext := $rbac.externalAccessRoles | default dict }}
+{{- if $ext.enabled }}
 # Read-only ClusterRole for non-sensitive cluster-scoped catalogs that external
 # kubeconfig users need when submitting workloads (InstanceTypes, PriorityClasses,
-# StorageClasses, ClusterTrainingRuntimes). Does not expose Nodes, Namespaces,
-# Workspaces, ResourcePools, or other tenants' ClusterQueues.
+# StorageClasses, plus optional integration catalogs). Aggregates every ClusterRole
+# labelled workspace.scclabs.dev/aggregate-to-catalog-viewer=true. Does not expose
+# Nodes, Namespaces, Workspaces, ResourcePools, or other tenants' ClusterQueues.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -12,6 +15,21 @@ metadata:
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
+aggregationRule:
+  clusterRoleSelectors:
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-catalog-viewer-core
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"
 rules:
 - apiGroups:
   - workspace.scclabs.dev
@@ -33,14 +51,6 @@ rules:
   - storage.k8s.io
   resources:
   - storageclasses
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - clustertrainingruntimes
   verbs:
   - get
   - list

@@ -180,7 +180,14 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 	}
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU).Build()
-	m := &WorkloadMutator{Client: c}
+	ctrlCfg := newPlatformLoaderForTest(t, s, `
+security:
+  trustedControllerNamespaces:
+    - kube-system
+    - kueue-system
+    - kubeflow-system
+`)
+	m := &WorkloadMutator{Client: c, Config: ctrlCfg}
 
 	jobSet := map[string]any{
 		"apiVersion": "jobset.x-k8s.io/v1alpha2",
@@ -426,7 +433,8 @@ func TestWorkloadMutatorOptionalInstanceType(t *testing.T) {
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA).Build()
-	m := &WorkloadMutator{Client: c, KueueEnabled: true}
+	devBoxCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n")
+	m := &WorkloadMutator{Client: c, Config: devBoxCfg, KueueEnabled: true}
 
 	// Open-source PyTorchJob without queue-name or instance-type: allowed, gets default queue,
 	// default CPU/memory where omitted, nvidia runtimeClassName, and GPU toleration.
@@ -720,7 +728,12 @@ func TestWorkloadMutatorSecurityHardening(t *testing.T) {
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU).Build()
-	m := &WorkloadMutator{Client: c}
+	devBoxCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n")
+	m := &WorkloadMutator{
+		Client:            c,
+		Config:            devBoxCfg,
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "system:serviceaccount:kubeport-system:", true),
+	}
 
 	submitJob := func(metaLabels, tmplLabels, tmplAnns map[string]any, podSpec map[string]any) admission.Response {
 		job := map[string]any{
@@ -1273,7 +1286,8 @@ func TestWorkloadMutatorDevBoxHardeningOverlayNRIAndCapabilities(t *testing.T) {
 		Status: v1.WorkspaceStatus{Namespace: "team-opt", LocalQueue: "ondemand"},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, wsStrict, nsOpt, wsOpt).Build()
-	m := &WorkloadMutator{Client: c, KueueEnabled: true}
+	integCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n  overlayNRI: true\n")
+	m := &WorkloadMutator{Client: c, Config: integCfg, KueueEnabled: true}
 
 	admit := func(op admissionv1.Operation, ns, user string, obj, oldObj map[string]any) admission.Response {
 		raw, _ := json.Marshal(obj)
@@ -1518,7 +1532,8 @@ func TestWorkloadMutatorKueueUpdatePreservesPlatformMetadata(t *testing.T) {
 		Status: v1.WorkspaceStatus{Namespace: "team-opt", LocalQueue: "ondemand"},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws).Build()
-	m := &WorkloadMutator{Client: c, KueueEnabled: true}
+	devBoxCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n")
+	m := &WorkloadMutator{Client: c, Config: devBoxCfg, KueueEnabled: true}
 
 	newJob := func(suspend bool, extra map[string]any) map[string]any {
 		labels := map[string]any{

@@ -148,7 +148,10 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 	)
 
 	BeforeAll(func() {
-		vaps := renderChartVAPs()
+		vaps := renderChartVAPs(
+			"--set", "integrations.devbox.enabled=true",
+			"--set", "integrations.overlayNRI.enabled=true",
+		)
 		Expect(vaps).NotTo(BeEmpty())
 
 		// Install minimal DevBox CRD so devbox-policy and devbox-hardening-policy execute live.
@@ -572,6 +575,49 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			},
 		}
 		Expect(tenantCli.Create(ctx, spoofPlatformSec)).To(Satisfy(apierrors.IsForbidden))
+
+		// Tenant cannot pre-create reserved Harbor registry Secret names even without managed-by labels.
+		for _, reservedSec := range []string{
+			naming.RegistryPullSecretName,
+			naming.RegistryPushSecretName,
+			naming.NamespaceRegistryPullSecretName,
+			naming.NamespaceRegistryPushSecretName,
+		} {
+			forged := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: reservedSec, Namespace: testWS,
+					Annotations: map[string]string{naming.AnnotationRobotID: "9999"},
+				},
+			}
+			Expect(tenantCli.Create(ctx, forged)).To(Satisfy(apierrors.IsForbidden))
+		}
+
+		// Tenant cannot spoof gateway.scclabs.dev/* labels on Pods or create non-ClusterIP Services.
+		gwPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "spoof-gateway-pod", Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name":        "ondemand",
+					"kueue.x-k8s.io/managed":           "true",
+					naming.LabelInstanceType:           "cpu-4c16g",
+					naming.PrefixGateway + "workspace": "other-ws",
+				},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu"}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, gwPod)).To(Satisfy(apierrors.IsForbidden))
+
+		nodePortSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-nodeport", Namespace: testWS},
+			Spec: corev1.ServiceSpec{
+				Type:  corev1.ServiceTypeNodePort,
+				Ports: []corev1.ServicePort{{Port: 80}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, nodePortSvc)).To(Satisfy(apierrors.IsForbidden))
 
 		realPlatformSec := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1056,6 +1102,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
 
 		vaps := renderChartVAPsForRelease("vapimg",
+			"--set", "integrations.devbox.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,harbor.example.com:5000/,nvcr.io/}",
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
@@ -1305,7 +1352,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			}
 		}
 
-		// 1. Whitelisted tagged, port-qualified tagged, immutable digest, and empty spec.image DevBoxes are allowed.
+		// 1. Whitelisted tagged, port-qualified tagged, and immutable digest DevBoxes are allowed.
 		okBoxes := []struct {
 			name string
 			spec map[string]any
@@ -1313,14 +1360,27 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			{"db-ok-tag", map[string]any{"image": "harbor.example.com/team/devbox:v1.0"}},
 			{"db-ok-port-tag", map[string]any{"image": "harbor.example.com:5000/team/devbox:v1.0"}},
 			{"db-ok-digest", map[string]any{"image": "nvcr.io/nvidia/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
-			{"db-ok-empty", map[string]any{}},
 		}
 		for _, tc := range okBoxes {
 			box := newDevBox(tc.name, tc.spec)
 			Expect(tenantCli.Create(ctx, box)).To(Succeed(), "expected allow for %s", tc.name)
 		}
 
-		// 2. Untrusted registry, prefix spoof, :latest, untagged, port-untagged, empty tag/digest are denied.
+		// 1b. Empty/missing spec.image is denied (hardened against image-policy bypass).
+		for _, tc := range []struct {
+			name string
+			spec map[string]any
+		}{
+			{"missing-image", map[string]any{}},
+			{"empty-image", map[string]any{"image": ""}},
+		} {
+			bad := newDevBox("db-bad-"+tc.name, tc.spec)
+			err := tenantCli.Create(ctx, bad)
+			Expect(err).To(Satisfy(apierrors.IsForbidden), "expected deny for %s", tc.name)
+			Expect(err.Error()).To(ContainSubstring("devbox-image-policy"))
+		}
+
+		// 2. Untrusted registry, prefix spoof, :latest, untagged, port-untagged, empty/malformed tag/digest are denied.
 		for _, tc := range []struct {
 			name  string
 			image string
@@ -1332,6 +1392,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			{"port-untagged", "harbor.example.com:5000/team/devbox"},
 			{"empty-tag", "harbor.example.com/team/devbox:"},
 			{"empty-digest", "harbor.example.com/team/devbox@sha256:"},
+			{"malformed-digest", "harbor.example.com/team/devbox@sha256:bad"},
 		} {
 			bad := newDevBox("db-bad-"+tc.name, map[string]any{"image": tc.image})
 			err := tenantCli.Create(ctx, bad)

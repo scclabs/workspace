@@ -2,21 +2,26 @@
 
 | CRD | 简称 | 作用域 | 是否有控制器 | 说明 |
 | --- | --- | --- | --- | --- |
-| `InstanceType` | `it` | Cluster | 无（静态目录，CEL 准入校验） | 可选算力切片：CPU、内存、多厂商 GPU / 受控 MIG、RDMA、nodeSelector、容忍度 |
-| `ResourcePool` | `rp` | Cluster | 有 | 物理硬件池归组、污点权属、N+1 热备、Kueue TAS 拓扑声明与动态容量/槽位统计 |
-| `Workspace` | `ws` | Cluster | 有（Composite） | 全家桶租户边界：Namespace（支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 编排 `NamespaceNetwork`/`NamespaceQuota`/`NamespaceQueue`/`NamespaceAccess` + 共享资源同步 + Harbor 项目 |
-| `NamespaceNetwork` | `nsnet` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立网络隔离、双栈 IPv6 与入/出站白名单 |
-| `NamespaceQuota` | `nsquota` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立 `ResourceQuota`、`LimitRange` 与存储池白名单 |
-| `NamespaceQueue` | `nsqueue` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立 Kueue 队列树、分级 Cohort、Fair Sharing、`suspendPolicy`、`maxExecutionTime` 与纯 `spot` 潮汐配置 |
-| `NamespaceAccess` | `nsacc` | Cluster | 有 | 面向已开放 Namespace（`access-enabled=true` 或 Workspace NS）的声明式 Tier 2 授权（SA / OIDC `User` / `Group`、`expiresAt` TTL 与吊销） |
-| `NamespaceRegistry` | `nsreg` | Namespaced | 有 | 每 Namespace 单例（`name: default`），租户自助开通同名 Harbor 项目与拉取凭据 |
-| `NamespaceObservability` | `nsobs` | Namespaced | 有 | 每 Namespace 单例（`name: default`），可选投影 `MetricsTenant` 并暴露本 Namespace 专属 Prometheus / Logs / Grafana 连接地址 |
+| `InstanceType` | `it` | Cluster | 无（静态目录，CEL 准入校验） | 可选算力切片：CPU、内存、多厂商 GPU / 受控 MIG、RDMA（受限 CNI 注解白名单）、nodeSelector、容忍度（Tier 0 可写） |
+| `ResourcePool` | `rp` | Cluster | 有 | 物理硬件池归组、污点权属、N+1 热备、Kueue TAS 拓扑声明、动态容量与 `freeGPUBuckets`/有界 `nodeSlots` 统计（Tier 0 可写） |
+| `Workspace` | `ws` | Cluster | 有（Composite） | 全家桶租户边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`、隔离 `<ns>-build`）+ 编排 `NamespaceNetwork`/`NamespaceQuota`/`NamespaceQueue`/`NamespaceAccess` + 共享资源同步 + Harbor 项目 |
+| `NamespaceNetwork` | `nsnet` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立网络隔离、双栈 IPv6、Dedicated 网关隔离与入/出站白名单 |
+| `NamespaceQuota` | `nsquota` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立 `ResourceQuota`（全空时省略内部 `ResourceQuota`）、`LimitRange` 与存储池白名单 |
+| `NamespaceQueue` | `nsqueue` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立 Kueue 队列树（嵌入 `WorkspaceComputeSpec`、同步 `instanceTypePolicy`）、分级 Cohort、Fair Sharing、`suspendPolicy`、`maxExecutionTime` 与纯 `spot` 潮汐配置 |
+| `NamespaceAccess` | `nsacc` | Cluster | 有 | 面向已开放 Namespace（`access-enabled=true` 或 Workspace NS）的声明式 Tier 2 授权（SA / OIDC `User` / `Group`，禁止 `system:*` 与 `kubeadm:*`、`expiresAt` TTL 与吊销） |
+| `NamespaceRegistry` | `nsreg` | Namespaced | 有 | 每 Namespace 单例（`name: default`，拒绝保留/系统命名空间），租户自助开通同名 Harbor 项目与拉取凭据 |
+| `NamespaceObservability` | `nsobs` | Namespaced | 有 | 每 Namespace 单例（`name: default`，拒绝保留/系统命名空间），发布本 Namespace 专属端点，并在开启 `integrations.metricsTenant` 时投影 `MetricsTenant` |
 
 ---
 
 ## InstanceType
 
-集群级静态目录对象，无控制器、无 `status`。规格由 CEL 规则在准入时校验：`cpu`/`memory` 必须大于 0，`gpuModel` 与 `gpu` 必须成对出现，`rdma.resources` 必须至少包含一个正的扩展资源且不能覆盖 `cpu`/`memory`/`ephemeral-storage`/`nvidia.com/gpu`。
+集群级静态目录对象，无控制器、无 `status`；仅 Tier 0 集群管理员可写（Tier 1 `workspace-platform-client` 为只读 `get`/`list`/`watch`）。规格由 CEL 规则在准入时校验：
+
+- `cpu`/`memory` 必须大于 0；
+- `gpuModel` 与 `gpu` 必须成对出现；
+- **多厂商 GPU 防护**：`gpuModel` 含 `/` 时作为多厂商扩展资源名（如 `amd.com/gpu`、`huawei.com/Ascend910`、`nvidia.com/mig-1g.5gb`），禁止与基础计算资源或保留前缀冲突；`rdma.resources` 必须至少包含一个正的扩展资源，且不能覆盖 `cpu`/`memory`/`ephemeral-storage`/`nvidia.com/gpu` 或多厂商 GPU 扩展资源；
+- **RDMA 注解白名单**：`rdma.annotations` 仅在 `mode: Multus` 时允许且必填，且仅放行精确键 `k8s.v1.cni.cncf.io/networks` 及非静态 IP 的 `ipam.spidernet.io/*`（禁止 `ipam.spidernet.io/ip` 与 `ipam.spidernet.io/ips`），防止通过规格目录向租户 Pod 注入非 CNI 平台注解或伪造静态 IP。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -31,7 +36,7 @@ spec:
   gpuModel: h800                   # 多厂商或受控 MIG 可直接写扩展资源名，如 amd.com/gpu、huawei.com/Ascend910、nvidia.com/mig-1g.5gb
   ephemeralStorage: 1Ti
   rdma:
-    mode: Multus                   # Multus（默认，RoCE + Spiderpool）| IB
+    mode: Multus                   # CRD 默认 Multus（RoCE + Spiderpool）| IB；平台 config 未填 annotations 时默认 IB
     resources:
       rdma/hca: "1"
     annotations:
@@ -51,10 +56,10 @@ spec:
 | `gpu` | 否 | 卡数；`0` 或省略表示纯 CPU |
 | `gpuModel` | 与 `gpu` 成对 | 加速卡型号 slug（`h800`、`5090`、`a100`…）；含 `/` 时直接作为扩展资源名（如 `amd.com/gpu`、`huawei.com/Ascend910`、`nvidia.com/mig-1g.5gb`） |
 | `ephemeralStorage` | 否 | 本地临时盘上限 |
-| `rdma.mode` | 否 | `Multus`（默认，权威覆写 Multus/Spiderpool CNI 注解并签发防伪门票）、`IB`（只注入资源）；禁止 `HostNetwork` |
-| `rdma.resources` | `rdma` 存在时必填 | 至少一个正的扩展资源，最多 8 个 |
-| `rdma.annotations` | `mode: Multus` 时必填 | 最多 32 个，其他模式禁止 |
-| `nodeSelector` / `tolerations` | 否 | 由 Webhook 合并到 Pod（不覆盖 Pod 已有值） |
+| `rdma.mode` | 否 | `Multus`（权威覆写白名单内 Multus/Spiderpool CNI 注解并签发防伪门票）、`IB`（只注入资源）；禁止 `HostNetwork` |
+| `rdma.resources` | `rdma` 存在时必填 | 至少一个正的扩展资源，最多 8 个；禁止覆盖基础计算与 GPU 扩展资源 |
+| `rdma.annotations` | `mode: Multus` 时必填 | 最多 32 个，仅允许白名单 CNI/IPAM 注解前缀；`mode: IB` 时禁止填写 |
+| `nodeSelector` / `tolerations` | 否 | 由 Webhook 注入到 Pod（`nodeSelector` 权威覆写冲突键，防止租户伪造 GPU/池选型；`tolerations` 去重合并） |
 
 **自动生成规则**：`NodeHardwareProbeReconciler` 发现计算节点后按 `cpu`/`memory` 扣除 `instanceTypes.reserved` 切片：
 
@@ -68,7 +73,7 @@ spec:
 
 ## ResourcePool
 
-集群级对象，表示一组物理节点的硬件供给池（节点上下线/排空由外部系统控制）。
+集群级对象，表示一组物理节点的硬件供给池（节点上下线/排空由外部系统控制；仅 Tier 0 集群管理员可写，Tier 1 为只读）。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -82,7 +87,7 @@ spec:
   nodeSelector:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
-  hotSpareNodes: 1                # 可选；未设置时有保底承诺继承 defaultHotSpareNodes，纯 spot 无保底时自动为 0
+  hotSpareNodes: 1                # 可选；未设置时有保底承诺继承 compute.defaultHotSpareNodes (1)，纯 spot 无保底时自动为 0
   # topologyName: custom-topo     # 可选；引用已有外部 Kueue Topology，或覆盖 topologyLevels 投影出的 Topology 名称
   topologyLevels:                 # 可选；按从粗到细排列的节点拓扑标签键（最多 8 项），投影 Kueue Topology 用于 TAS
     - nvidia.com/superpod-su
@@ -108,13 +113,18 @@ spec:
 | `status.schedulableNodes` / `schedulableGPU` | 排除 Cordon 与 `workspace.scclabs.dev/node-warming` 预热污点后的动态可用容量 |
 | `status.hotSpareGPU` | 预留的 N+1 热备卡数 |
 | `status.reclaimableSpotGPU` | 被低优 `spot` Pod 占用、可随时回收的卡数 |
-| `status.nodeSlots[]` | 逐节点的 `freeCPU` / `freeMemoryGiB` / `freeGPU` 与可回收资源 |
+| `status.freeGPUBuckets` | 按节点空闲 GPU 档位（如 1/2/4/8 卡）聚合的离散可启动槽位分布统计，在大规模集群下始终保持准确且固定小体积 |
+| `status.nodeSlots[]` | 逐节点的 `freeCPU` / `freeMemoryGiB` / `freeGPU` 与可回收资源明细（超大节点池下按上限截断以防止 etcd 对象过大） |
+| `status.nodeSlotsTruncated` | 布尔标记：`true` 表示池内节点数超过 `nodeSlots` 上限已截断（前端/调用方应以 `freeGPUBuckets` 为准计算可启动规格槽位） |
 
 ---
 
 ## Workspace
 
-集群级全家桶租户边界（Composite 控制器）。维护对应 Namespace（及伴生 `<ns>-build`）、平台共享资源镜像、Harbor 项目，并通过 `OwnerReference` 自动下发并汇聚同名 `NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue` 与可选 `NamespaceAccess` 子 CR。名称必须是 DNS label 且不超过 40 字符（且不能以 `-build` 结尾）。
+集群级全家桶租户边界（Composite 控制器）。维护对应 Namespace（及携带 `workspace.scclabs.dev/build-for: <ws>` 的隔离伴生 `<ns>-build`）、平台共享资源镜像、Harbor 项目，并通过 `OwnerReference` 始终下发并汇聚同名 `NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue`（及配置 `spec.access` 时的 `NamespaceAccess`）子 CR。名称必须是 DNS label 且不超过 40 字符（且不能以 `-build` 结尾）。
+
+- **`spec.namespace` 不可变**：创建时可选指定目标 Namespace（默认 `<namespacePrefix><name>`），创建后通过 CEL 强制不可变，防止漂移或劫持其他 Namespace。
+- **`NamespaceQuota` 子 CR 语义**：`Workspace` 控制器**始终创建并维护**同名 `NamespaceQuota` 子 CR（通过 `OwnerReference` 绑定）；当有效配额字段、`storagePools`、`suspend` 与平台 `defaultQuota` 均为空时，`NamespaceQuotaReconciler` 会省略/清理内部的 Kubernetes `ResourceQuota` 对象而保持 `NamespaceQuota` CR 为 `Ready=True`。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -123,7 +133,7 @@ metadata:
   name: team-llm
 spec:
   displayName: "LLM 研发团队"
-  # namespace: custom-ns          # 不可变；默认 <namespacePrefix><name>
+  # namespace: custom-ns          # 不可变（CEL 强制）；默认 <namespacePrefix><name>
   # adoptExistingNamespace: false # 不可变；true 时无损纳管已有非保留 Namespace（仅集群管理员可设置）
   suspend: false                  # true：下发到 NamespaceQuota (pods=0) + NamespaceQueue (ClusterQueue stopPolicy)
   suspendPolicy: Hold             # Hold（默认，仅拦截新任务）| HoldAndDrain（同时驱逐运行中工作负载）
@@ -141,7 +151,7 @@ spec:
     ondemandEnabled: true         # 潮汐集群可设 false（仅开放 spot 队列；空指针时跟随平台 compute.ondemandEnabled）
     defaultQueue: ondemand        # 默认注入队列：ondemand | spot（空时跟随平台 compute.defaultQueue）
     # defaultInstanceType: ""     # 可选兜底规格；同步到 Namespace 标签供 Webhook 读取
-    instanceTypePolicy: Strict    # Strict（默认）| Optional（外部原生 resources + 护栏）
+    instanceTypePolicy: Strict    # Strict（默认）| Optional（同步至子 NamespaceQueue 与 Namespace 标签）
     cohort: dept-llm              # 可选；挂入部门中间 Kueue Cohort（父级为 root-gpu-pool，禁止填 root-gpu-pool）
     fairSharingWeight: 2          # 可选（1..10000）；Kueue Cohort 内 Fair Sharing 权重
     maxExecutionTime: 72h         # 可选（≥1s）；ondemand 默认与上限最大执行时长（spot 未单设时同时兜底）
@@ -157,7 +167,7 @@ spec:
       borrowLimitByFamily:
         5090-rdma: 16
 
-  quota:                          # 任一项、storagePools 非空、defaultQuota 非零或 suspend=true 时下发 NamespaceQuota
+  quota:                          # Workspace 始终下发 NamespaceQuota；全空且未 suspend 时省略内部 ResourceQuota
     maxPods: 128
     maxStorage: 4Ti
     storageClasses:
@@ -180,12 +190,12 @@ spec:
     egressAllowDomains: ["*.huggingface.co", "pypi.org"]
     egressAllowCIDRs: ["10.20.0.0/16", "fd00:10::/48"]  # 支持 IPv4 与双栈 IPv6 CIDR
     egressDenyCIDRs: []
-    gatewayAccessMode: Shared     # Shared（默认）| Dedicated
+    gatewayAccessMode: Shared     # Shared（默认）| Dedicated（严格匹配 gateway NamespaceSelector）
 
   access:                         # 可选；通过 OwnerReference 投影为同名 NamespaceAccess（状态汇总到 Condition AccessReady）
     delegateIssuance: false
     subjects:
-      - kind: ServiceAccount      # ServiceAccount（默认）| User | Group
+      - kind: ServiceAccount      # ServiceAccount（默认）| User | Group（禁止 system:* 与 kubeadm:*）
         name: ci-bot
         role: runner              # runner（默认）| admin | view
       - kind: User
@@ -197,14 +207,14 @@ spec:
         # expiresAt: "2027-01-01T00:00:00Z"
 
   registry:
-    storageQuota: 200Gi
+    storageQuota: 200Gi           # spec.registry.project 与 spec.registry.allowAdopt 仅集群管理员可设置
   trashRetention: 168h
   deletionPolicy: Retain          # Retain（默认）| Delete
 ```
 
 **`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady`、`AccessReady`、`Expired`。
 
-**`Workspace.spec.namespaceMetadata` 校验**：CEL 与控制器严格禁止键包含保留前缀或域名（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 与 `obs.scclabs.dev/*`）。
+**`Workspace.spec.namespaceMetadata` 校验**：CEL 与控制器严格禁止键包含保留前缀或域名（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`gateway.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 与 `obs.scclabs.dev/*`）。
 
 **`maxExecutionTime` 上限约束**：除在省略 `kueue.x-k8s.io/max-exec-time-seconds` 时由 Webhook 自动补齐默认值外，显式指定超过目标队列上限（或格式非法/`<= 0`）的值会在 `CREATE`/`UPDATE` 时被拒绝；工作负载切换队列时按目标队列上限重新校验，无法借切换队列绕过上限；在 `tenant-policy` 保护下，独立 Pod 上的 `kueue.x-k8s.io/max-exec-time-seconds` 在 `UPDATE` 时不可变（仅 `kueue-system` 与受信任控制器可修改）。
 
@@ -214,11 +224,11 @@ spec:
 
 ## 存量 Namespace 模块化 CRD
 
-面向已有业务 Namespace（运行 Ray / Kubeflow / Argo / vLLM 等负载），无需创建 `Workspace` 即可按需独立挂载以下能力：
+面向已有业务 Namespace（运行 Ray / Kubeflow / Argo / vLLM 等负载），无需创建 `Workspace` 即可按需独立挂载以下能力。全部 6 个控制器均执行一致的保留/系统 Namespace 拒绝校验（命中置 `Ready=False (ReservedNamespace)`）：
 
 ### NamespaceQueue（`nsqueue`，Cluster）
 
-与目标 Namespace 同名（1:1），独立投影 Kueue `LocalQueue` / `ClusterQueue`，并将 `default-queue`、`default-instance-type`、`max-exec-time-ondemand`、`max-exec-time-spot`、`webhook-mutate=true`、`kueue-managed=true` 同步到目标 Namespace 标签（若目标 Namespace 未显式设置 `instance-type-policy`，默认补 `Optional` 以兼容存量原生工作负载）。
+与目标 Namespace 同名（1:1）。**内联嵌入 `WorkspaceComputeSpec`**，确保 `Workspace.spec.compute` 与 `NamespaceQueue.spec` 字段 100% 同步（含 `instanceTypePolicy`、`defaultQueue`、`defaultInstanceType`、`ondemandEnabled`、`cohort`、`fairSharingWeight`、`maxExecutionTime`、`guarantees`、`spot`），并同步投影到目标 Namespace 标签（独立使用时若目标 Namespace 与 `spec.instanceTypePolicy` 均未显式设置，默认补 `Optional` 以兼容存量原生工作负载；由 `Workspace` 下发时同步继承 `Workspace` 的 `instanceTypePolicy`）。
 
 ```yaml
 # 潮汐 GPU 集群示例：不给租户配置保底/按需资源，仅开 spot 队列且缺省落入 spot
@@ -234,7 +244,7 @@ spec:
   ondemandEnabled: false            # 不创建 ondemand 队列（CEL 禁止同时声明 guarantees）
   defaultQueue: spot                # 用户不填 queue-name 时自动路由至 spot 并注入 kp-spot-opportunistic
   # maxExecutionTime: 24h           # ondemand 默认与上限最大执行时长（spot 未单设时兜底）
-  # instanceTypePolicy: Optional    # 独立使用时未配置默认补 Optional；也可显式设为 Strict
+  # instanceTypePolicy: Optional    # 嵌入 WorkspaceComputeSpec：独立使用默认 Optional，可显式设 Strict
   # defaultInstanceType: gpu-5090-1x
   spot:
     enabled: true
@@ -247,7 +257,7 @@ spec:
 
 ### NamespaceNetwork（`nsnet`，Cluster）
 
-与目标 Namespace 同名（1:1）。复用 `WorkspaceNetworkSpec`（独立创建时 `gatewayAccessMode` 设为 `Shared`；由 `Workspace` Composite 下发时支持 `Dedicated`），支持 `ingressAllowNamespaces` 与 `egressAllowNamespaces`（各最多 64 项）以及双栈 IPv4/IPv6 CIDR 规则。当集群安装 `k8s.cni.cncf.io/v1beta1` `MultiNetworkPolicy` 且解析出 RoCE NAD（`network.rocePolicyFor` 或 `instanceTypes.rdma.annotations`）时，在 `isolateCrossWorkspace: true` 下同步投影 `MultiNetworkPolicy/namespace-roce-isolation` 隔离辅网卡 RoCE IP；若独立存量 Namespace 缺失 `workspace.scclabs.dev/security-policy=enforce`，状态条件会上报 `DegradedUnprotectedPodNetns` 提醒补齐安全护栏。
+与目标 Namespace 同名（1:1）。复用 `WorkspaceNetworkSpec`（独立创建时 `gatewayAccessMode` 设为 `Shared`；由 `Workspace` Composite 下发时支持 `Dedicated`，通过 `gateway.dedicatedNamespaceLabel`/`dedicatedWorkspaceLabel` 实施严格 `NamespaceSelector` 隔离），支持 `ingressAllowNamespaces` 与 `egressAllowNamespaces`（各最多 64 项）以及双栈 IPv4/IPv6 CIDR 规则。当集群安装 `k8s.cni.cncf.io/v1beta1` `MultiNetworkPolicy` 且解析出 RoCE NAD（`network.rocePolicyFor` 或 `instanceTypes.rdma.annotations`）时，在 `isolateCrossWorkspace: true` 下同步投影 `MultiNetworkPolicy/namespace-roce-isolation` 隔离辅网卡 RoCE IP；若独立存量 Namespace 缺失 `workspace.scclabs.dev/security-policy=enforce`，状态条件会上报 `DegradedUnprotectedPodNetns` 提醒补齐安全护栏。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -267,7 +277,7 @@ spec:
 
 ### NamespaceQuota（`nsquota`，Cluster）
 
-与目标 Namespace 同名（1:1），渲染独立 `ResourceQuota/namespace-quota`（独立使用时可与用户自有 `ResourceQuota` 叠加生效，不注入平台 `defaultQuota` 对象计数限制），并在配置 `spec.quota.limitRange` 时投影 `LimitRange/namespace-limits`。
+与目标 Namespace 同名（1:1），渲染独立 `ResourceQuota/namespace-quota`（独立使用时默认 `applyPlatformDefaults: false`，可与用户自有 `ResourceQuota` 叠加生效；当所有配额上限、`storagePools`、`suspend` 与平台 `defaultQuota` 均为空时省略或清理内部 `ResourceQuota`），并在配置 `spec.quota.limitRange` 时投影 `LimitRange/namespace-limits`。`Workspace` 控制器始终为其托管 Namespace 创建同名 `NamespaceQuota` 子 CR。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -324,15 +334,15 @@ spec:
 
 `status.accounts[]` 逐条回报 `name`、`kind`、`serviceAccount`（仅 `kind=ServiceAccount` 填充）、`role`、`state`（`Active` | `Suspended` | `Expired`）、`observedRevokeNonce` 与 `expiresAt`。
 
-**主体校验约束**：`kind: User` 与 `kind: Group` 禁止绑定 `system:*` 内置系统主体（如 `system:masters`、`system:authenticated`、`system:serviceaccounts:*` 等），防止误将集群内置群体授权到租户 Namespace。
+**主体校验约束**：`NamespaceAccess` 与 `Workspace.spec.access` 严格禁止绑定 `system:*` 与 `kubeadm:*` 保留系统主体（如 `system:masters`、`system:authenticated`、`system:serviceaccounts:*`、`kubeadm:cluster-admins` 等），在 CRD CEL 与 `adopt-scope-policy`/`modular-scope-policy` VAP 双层拦截。
 
 ### NamespaceRegistry（`nsreg`，Namespaced 单例）
 
-每 Namespace 单例，CEL 强制 `metadata.name == "default"`。控制器按 `metadata.namespace` 自动计算项目名（`<harborProjectPrefix><namespace>`）和归属标签（`<clusterName>/<namespaceUID>`），仅在本 Namespace 内写 Secret（从不写入 `<ns>-build`）。
+每 Namespace 单例，CEL 强制 `metadata.name == "default"`，并对目标 `metadata.namespace` 执行保留/系统命名空间校验（拒绝 `default`、`kube-*`、`*-build` 与平台/身份命名空间）。控制器按 `metadata.namespace` 自动计算项目名（`<harborProjectPrefix><namespace>`）和归属标签（`<clusterName>/<namespaceUID>`），仅在本 Namespace 内写 Secret（`namespace-registry-pull` / `namespace-registry-push`，从不写入 `<ns>-build`）。
 
 ### NamespaceObservability（`nsobs`，Namespaced 单例）
 
-每 Namespace 单例，CEL 强制 `metadata.name == "default"`。从平台配置读取 `observability.metricsGatewayURL`、`logsGatewayURL` 与 `grafanaURL` 返回本 Namespace 专属端点；当集群安装了 `scclabs/observability`（`obs.scclabs.dev/v1alpha1` `MetricsTenant` CRD）时，同步在目标 Namespace 投影 `MetricsTenant`（并结合 `obs.scclabs.dev/enabled=true` 标签）以自动签发监控凭据与独立 Grafana Organization。
+每 Namespace 单例，CEL 强制 `metadata.name == "default"`，并执行保留/系统命名空间校验（命中置 `Ready=False (ReservedNamespace)`）。从平台配置读取 `observability.metricsGatewayURL`、`logsGatewayURL` 与 `grafanaURL` 返回本 Namespace 专属端点；**仅当开启 `integrations.metricsTenant.enabled=true`（即 `platform.config.integrations.metricsTenant: true`）且集群安装了 `obs.scclabs.dev/v1alpha1` `MetricsTenant` CRD 时**，才同步在目标 Namespace 投影 `MetricsTenant`（并结合 `obs.scclabs.dev/enabled=true` 标签）以签发监控凭据与独立 Grafana Organization；未开启时仅发布平台 URL 端点，不要求 `obs.scclabs.dev` RBAC 或 CRD。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -341,7 +351,7 @@ metadata:
   name: default
   namespace: team-alpha
 spec:
-  grafanaRole: Viewer               # 可选：Viewer | Editor，转发至 MetricsTenant 作为 Grafana Org 默认角色
+  grafanaRole: Viewer               # 可选：Viewer | Editor，转发至 MetricsTenant（开启 integrations.metricsTenant 时生效）
   rotateID: "2026-q4"               # 可选（≤128 字符）；变更时触发底层 MetricsTenant 凭据轮换
 ```
 
@@ -352,7 +362,7 @@ spec:
 | `status.phase` | `Ready` 或 `Disabled` |
 | `status.metricsURL` | 本 Namespace 专属 Prometheus 查询地址（`<metricsGatewayURL>/ns/<ns>/prometheus`） |
 | `status.logsURL` | 本 Namespace 专属日志查询地址（平台配置 `observability.logsGatewayURL` 时发布） |
-| `status.credentialsSecret` | 监控操作员在本 Namespace 签发的 Basic Auth / Bearer 凭据 Secret 名 |
+| `status.credentialsSecret` | 监控操作员在本 Namespace 签发的 Basic Auth / Bearer 凭据 Secret 名（开启 `metricsTenant` 集成时填充） |
 | `status.grafanaURL` | 共享 Grafana 控制台地址（已配置独立 Org 时自动带 `?orgId=`） |
 | `status.grafanaOrgID` | 本 Namespace 专属 Grafana Organization ID |
 | `status.grafanaLoginSecret` | 启用本地 Grafana 用户时签发的登录凭据 Secret 名 |

@@ -3,24 +3,24 @@
 ## 目录结构
 
 ```text
-cmd/main.go                    Manager 入口：flag、缓存、模块化控制器与可选 Webhook 注册
-cmd/kubectl-ws/                分级 Kubeconfig、容量观测、诊断与生命周期管理 CLI（kubectl ws 插件）
-api/v1alpha1/*_types.go        CRD Schema（Workspace、ResourcePool、InstanceType、6 个 Namespace*）
-internal/controller/           控制器实现（含 Composite Workspace、Cohort/TAS、Namespace*）及 envtest 集成测试
+cmd/main.go                    Manager 入口：flag（QPS/Burst/并发/HTTP2/指标基数）、缓存、模块化控制器与可选 Webhook 注册
+cmd/kubectl-ws/                分级 Kubeconfig（原子写盘）、容量观测、状态/诊断与生命周期管理 CLI（kubectl ws 插件）
+api/v1alpha1/*_types.go        CRD Schema（Workspace、ResourcePool、InstanceType、6 个 Namespace*，含 CEL 准入校验）
+internal/controller/           控制器实现（含 Composite Workspace、Cohort/TAS、Namespace*、统一保留 NS 防护）及 envtest 测试
 internal/identity/             Tier 1/2 ServiceAccount、RoleBinding 与 UID 轮换吊销逻辑
-internal/webhook/              可选 PodMutator 与 WorkloadMutator（基于 Namespace 标签零 CRD 查询，含多厂商 GPU/受控 MIG/max-exec-time）
-pkg/platform/                  平台 ConfigMap 解析与缓存（含 sharedResources、gpu、defaultTopologyLevels、dual-stack CIDR）
-pkg/naming/                    Workspace、队列、标签、污点、Topology、Cohort 与 Flavor 命名
+internal/webhook/              可选 PodMutator（含 pods/ephemeralcontainers）与 WorkloadMutator（基于 Namespace 标签零 CRD 查询）
+pkg/platform/                  平台 ConfigMap 解析与缓存（integrations、security、storage.csiConfigMasks、sharedResources、gpu、dual-stack CIDR）
+pkg/naming/                    Workspace、伴生 build-for、队列、标签、污点、Topology、Cohort 与 Flavor 命名
 pkg/instancetype/              多厂商节点硬件识别、切片推导与规格校验
 pkg/resourcepool/              节点归池选择与污点集合计算
 pkg/capacity/                  N+1 不变量、根 Cohort 与队列配额推导
 pkg/kf/                        Kueue（v1beta2，含 Topology/Cohort/FairSharing）与 Cilium unstructured 构造
 pkg/harbor/                    Harbor v2 API 客户端
 pkg/registry/                  镜像仓库提供商抽象接口
-pkg/metrics/                   Prometheus 指标（资源池、Cohort、队列 Showback、Harbor Robot、Webhook、模块化就绪）
+pkg/metrics/                   Prometheus 指标（资源池、Cohort、队列 Showback、Harbor Robot 过期时间戳、Webhook、模块化就绪与低基数模式）
 config/                        kustomize 清单（CRD、RBAC、manager、samples）
-charts/workspace/              Helm Chart（templates/crd/ 为生成物副本；含 VAP 与可选 PrometheusRule）
-test/chart/                    Helm Chart 渲染与最小 RBAC 单测
+charts/workspace/              Helm Chart（templates/crd/ 为生成物副本；解耦 integrations.*、聚合 RBAC、零信任 VAP 与 PrometheusRule）
+test/chart/                    Helm Chart 渲染矩阵、集成解耦、CEL 净化、安全不变量与 --reuse-values 空值保护单测
 ```
 
 ## 研发红线
@@ -38,10 +38,13 @@ make fmt vet
 make lint
 make test          # envtest；离线时设置 KUBEBUILDER_ASSETS 或直接 go test ./...
 make helm-lint
+go test -v ./test/chart/...
 make build-cli     # 构建 bin/kubectl-ws（支持 version / completion / capacity / status / doctor / suspend / resume / access / platform）
 ```
 
 `make test` 会通过 `setup-envtest` 下载与 `k8s.io/api` 版本匹配的二进制；无法联网时可用 `go test ./...` 跳过 envtest 套件。
+
+`Dockerfile` 使用多阶段构建并在 `go build` 中采用 `-trimpath -ldflags="-s -w"`（去除 `-a` 以复用标准库构建缓存并产出精简可复现的静态二进制）。
 
 ## 发布流程
 

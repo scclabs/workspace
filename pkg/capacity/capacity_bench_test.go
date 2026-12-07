@@ -79,11 +79,13 @@ func makeBenchDataset(numNodes, numPools, numQueues int) ([]corev1.Node, []v1.Re
 		queues = append(queues, v1.NamespaceQueue{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("team-%05d", i)},
 			Spec: v1.NamespaceQueueSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{
-					GPUModel:       shortModels[i%len(shortModels)],
-					RDMA:           i%2 == 0,
-					GuaranteedGPUs: 8,
-				}},
+				WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+					Guarantees: []v1.WorkspaceComputeQuota{{
+						GPUModel:       shortModels[i%len(shortModels)],
+						RDMA:           i%2 == 0,
+						GuaranteedGPUs: 8,
+					}},
+				},
 			},
 		})
 	}

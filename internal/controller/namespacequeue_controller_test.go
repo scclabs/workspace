@@ -35,11 +35,15 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -74,7 +78,9 @@ var _ = Describe("NamespaceQueue and Composite Workspace v0.22", Ordered, func()
 		nq := &v1.NamespaceQueue{
 			ObjectMeta: metav1.ObjectMeta{Name: nsName},
 			Spec: v1.NamespaceQueueSpec{
-				DefaultInstanceType: "gpu-h200-1x",
+				WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+					DefaultInstanceType: "gpu-h200-1x",
+				},
 			},
 		}
 		Expect(k8sClient.Create(ctx, nq)).To(Succeed())
@@ -252,13 +258,24 @@ var _ = Describe("NamespaceQueue and Composite Workspace v0.22", Ordered, func()
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: naming.ResourceQuotaName}, &corev1.ResourceQuota{}))).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
 
-		// Deleting Workspace cleans up all 3 owned child CRs cleanly.
+		// Deleting a Retain-policy Workspace deletes NamespaceQueue while detaching
+		// NamespaceNetwork and NamespaceQuota so running Pods keep isolation and quotas.
 		Expect(k8sClient.Delete(ctx, ws)).To(Succeed())
+		DeferCleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: nsName}}))
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, &v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: nsName}}))
+		})
 		Eventually(func(g Gomega) {
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, &v1.Workspace{}))).To(BeTrue())
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, &v1.NamespaceNetwork{}))).To(BeTrue())
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, &v1.NamespaceQuota{}))).To(BeTrue())
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, &v1.NamespaceQueue{}))).To(BeTrue())
+
+			nn := &v1.NamespaceNetwork{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, nn)).To(Succeed())
+			g.Expect(nn.OwnerReferences).To(BeEmpty())
+
+			nq := &v1.NamespaceQuota{}
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, nq)).To(Succeed())
+			g.Expect(nq.OwnerReferences).To(BeEmpty())
 		}, timeout, interval).Should(Succeed())
 	})
 })
@@ -278,17 +295,19 @@ func TestNamespaceQueueFairSharingHoldAndDrainCohortMaxExecMetricsEvents(t *test
 			Generation: 1,
 		},
 		Spec: v1.NamespaceQueueSpec{
-			Cohort:            "dept-ai",
-			FairSharingWeight: &weight,
-			MaxExecutionTime:  &odMax,
-			Spot: &v1.WorkspaceSpotQuota{
-				MaxExecutionTime: &spotMax,
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Cohort:            "dept-ai",
+				FairSharingWeight: &weight,
+				MaxExecutionTime:  &odMax,
+				Spot: &v1.WorkspaceSpotQuota{
+					MaxExecutionTime: &spotMax,
+				},
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       "h800",
+					RDMA:           true,
+					GuaranteedGPUs: 4,
+				}},
 			},
-			Guarantees: []v1.WorkspaceComputeQuota{{
-				GPUModel:       "h800",
-				RDMA:           true,
-				GuaranteedGPUs: 4,
-			}},
 		},
 	}
 
@@ -533,5 +552,227 @@ func TestNamespaceQueueFairSharingHoldAndDrainCohortMaxExecMetricsEvents(t *test
 	}
 	if _, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{"kind": "NamespaceQueue", "name": nsName}); ok {
 		t.Fatalf("expected workspace_modular_ready metric deleted on cleanup")
+	}
+}
+
+func TestNamespaceQueueCatalogFastPathAndUsageOnlyStatusPath(t *testing.T) {
+	s := newControllerTestScheme(t)
+	const nsName = "team-fastpath"
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}
+	nq := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: nsName, UID: "nq-fast-uid", Generation: 1},
+		Spec: v1.NamespaceQueueSpec{
+			ResourcePools: []string{"elastic-h800-rdma"},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       "h800",
+					RDMA:           true,
+					GuaranteedGPUs: 4,
+				}},
+			},
+		},
+	}
+
+	cat := NewClusterHardwareCatalog()
+	cat.Update(
+		capacity.ClusterCapacityResult{
+			Phase:         phaseReady,
+			InvariantHeld: true,
+			Flavors: []capacity.FlavorStatus{{
+				Flavor:          "h800-rdma",
+				GPUModel:        "h800",
+				GPUResource:     "nvidia.com/gpu",
+				RDMA:            true,
+				HealthyNodes:    8,
+				SchedulableGPUs: 64,
+			}},
+		},
+		[]v1.ResourcePool{{
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
+			Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
+		}},
+		[]string{"nvidia.com/gpu"},
+		[]string{"rdma/hca"},
+	)
+
+	fc := fake.NewClientBuilder().
+		WithScheme(s).
+		WithRESTMapper(newKueueTestRESTMapper(false)).
+		WithStatusSubresource(&v1.NamespaceQueue{}).
+		WithObjects(ns, nq).
+		Build()
+	cc := &countingClient{Client: fc}
+	r := &NamespaceQueueReconciler{
+		Client:              cc,
+		Catalog:             cat,
+		Kueue:               true,
+		ResourcePoolEnabled: true,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: nsName}}
+
+	// 1. Initial reconcile with Catalog populated does 0 Node lists & 0 ResourcePool lists!
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile 1: %v", err)
+	}
+	if cc.nodeLists.Load() != 0 || cc.poolLists.Load() != 0 {
+		t.Fatalf("expected 0 Node/Pool lists with Catalog wired, got nodeLists=%d poolLists=%d",
+			cc.nodeLists.Load(), cc.poolLists.Load())
+	}
+
+	// 2. Steady-state 2nd reconcile does 0 Apply calls via applyIfChanged!
+	cc.resetCounts()
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile 2: %v", err)
+	}
+	if cc.applies.Load() != 0 || cc.nodeLists.Load() != 0 || cc.poolLists.Load() != 0 {
+		t.Fatalf("expected 0 applies/nodeLists/poolLists on steady state, got applies=%d nodeLists=%d poolLists=%d",
+			cc.applies.Load(), cc.nodeLists.Load(), cc.poolLists.Load())
+	}
+
+	// 3. ClusterQueue.Status.flavorsUsage update takes the fast status-only path (0 Applies, 0 LocalQueue lists)!
+	cqName := naming.QueueClusterQueue(nsName, naming.OndemandQueueName)
+	oldCQ := &unstructured.Unstructured{}
+	oldCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: cqName}, oldCQ); err != nil {
+		t.Fatal(err)
+	}
+	newCQ := oldCQ.DeepCopy()
+	_ = unstructured.SetNestedSlice(newCQ.Object, []any{
+		map[string]any{
+			"name": "h800-rdma",
+			"resources": []any{
+				map[string]any{"name": "nvidia.com/gpu", "total": "4"},
+			},
+		},
+	}, "status", "flavorsUsage")
+	if err := fc.Update(context.Background(), newCQ); err != nil {
+		t.Fatal(err)
+	}
+
+	wq := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	defer wq.ShutDown()
+	r.clusterQueueWatchHandler().Update(context.Background(), event.UpdateEvent{ObjectOld: oldCQ, ObjectNew: newCQ}, wq)
+	if wq.Len() != 1 {
+		t.Fatalf("expected 1 enqueued request from ClusterQueue usage change, got %d", wq.Len())
+	}
+
+	cc.resetCounts()
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile usage-only: %v", err)
+	}
+	if cc.applies.Load() != 0 || cc.nodeLists.Load() != 0 || cc.poolLists.Load() != 0 || cc.lqLists.Load() != 0 {
+		t.Fatalf("usage-only fast path should skip applies & lists, got applies=%d nodeLists=%d poolLists=%d lqLists=%d",
+			cc.applies.Load(), cc.nodeLists.Load(), cc.poolLists.Load(), cc.lqLists.Load())
+	}
+	var gotNQ v1.NamespaceQueue
+	if err := fc.Get(context.Background(), req.NamespacedName, &gotNQ); err != nil {
+		t.Fatal(err)
+	}
+	if gotNQ.Status.AllocatedGPUs["h800-rdma"] != 4 {
+		t.Fatalf("AllocatedGPUs = %v, want h800-rdma=4", gotNQ.Status.AllocatedGPUs)
+	}
+}
+
+func TestNamespaceQueueBugD4NonKueueLabelCleanup(t *testing.T) {
+	s := newControllerTestScheme(t)
+	isCtrl := true
+	maxDur := metav1.Duration{Duration: time.Hour}
+
+	// Case 1: !Kueue && !ResourcePoolEnabled on Workspace-owned NamespaceQueue clears stale Kueue labels.
+	wsNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ws-nokueue",
+			Labels: map[string]string{
+				naming.LabelWorkspace:                  "ws-nokueue",
+				naming.LabelDefaultQueue:               naming.OndemandQueueName,
+				naming.LabelDefaultMaxExecTimeOnDemand: "3600",
+				naming.LabelDefaultMaxExecTimeSpot:     "3600",
+				naming.LabelKueueManaged:               valueTrue,
+			},
+		},
+	}
+	wsNQ := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ws-nokueue",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: v1.GroupVersion.String(),
+				Kind:       naming.OwnerKindWorkspace,
+				Name:       "ws-nokueue",
+				UID:        "ws-uid-1",
+				Controller: &isCtrl,
+			}},
+		},
+		Spec: v1.NamespaceQueueSpec{
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				DefaultInstanceType: "cpu-4c8g",
+				MaxExecutionTime:    &maxDur,
+			},
+		},
+	}
+	fc1 := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&v1.NamespaceQueue{}).WithObjects(wsNS, wsNQ).Build()
+	r1 := &NamespaceQueueReconciler{Client: fc1, Kueue: false, ResourcePoolEnabled: false}
+	if _, err := r1.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "ws-nokueue"}}); err != nil {
+		t.Fatalf("Case 1 Reconcile: %v", err)
+	}
+	var gotWSNS corev1.Namespace
+	if err := fc1.Get(context.Background(), types.NamespacedName{Name: "ws-nokueue"}, &gotWSNS); err != nil {
+		t.Fatal(err)
+	}
+	if gotWSNS.Labels[naming.LabelDefaultInstanceType] != "cpu-4c8g" {
+		t.Fatalf("expected default-instance-type preserved, got %v", gotWSNS.Labels)
+	}
+	for _, stale := range []string{
+		naming.LabelDefaultQueue,
+		naming.LabelDefaultMaxExecTimeOnDemand,
+		naming.LabelDefaultMaxExecTimeSpot,
+		naming.LabelKueueManaged,
+	} {
+		if _, exists := gotWSNS.Labels[stale]; exists {
+			t.Fatalf("Case 1: expected stale Kueue label %s cleared on Workspace-owned NS, got %v", stale, gotWSNS.Labels)
+		}
+	}
+
+	// Case 2: !Kueue && ResourcePoolEnabled must NOT write default-queue or max-exec-time-* labels.
+	rpNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "rp-nokueue",
+			Labels: map[string]string{
+				naming.LabelDefaultQueue:               naming.OndemandQueueName,
+				naming.LabelDefaultMaxExecTimeOnDemand: "3600",
+				naming.LabelDefaultMaxExecTimeSpot:     "3600",
+				naming.LabelKueueManaged:               valueTrue,
+			},
+		},
+	}
+	rpNQ := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "rp-nokueue"},
+		Spec: v1.NamespaceQueueSpec{
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				DefaultInstanceType: "gpu-h800-1x",
+				MaxExecutionTime:    &maxDur,
+			},
+		},
+	}
+	fc2 := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&v1.NamespaceQueue{}).WithObjects(rpNS, rpNQ).Build()
+	r2 := &NamespaceQueueReconciler{Client: fc2, Kueue: false, ResourcePoolEnabled: true}
+	if _, err := r2.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "rp-nokueue"}}); err != nil {
+		t.Fatalf("Case 2 Reconcile: %v", err)
+	}
+	var gotRPNS corev1.Namespace
+	if err := fc2.Get(context.Background(), types.NamespacedName{Name: "rp-nokueue"}, &gotRPNS); err != nil {
+		t.Fatal(err)
+	}
+	if gotRPNS.Labels[naming.LabelDefaultInstanceType] != "gpu-h800-1x" {
+		t.Fatalf("Case 2: expected default-instance-type set, got %v", gotRPNS.Labels)
+	}
+	for _, forbidden := range []string{
+		naming.LabelDefaultQueue,
+		naming.LabelDefaultMaxExecTimeOnDemand,
+		naming.LabelDefaultMaxExecTimeSpot,
+		naming.LabelKueueManaged,
+	} {
+		if _, exists := gotRPNS.Labels[forbidden]; exists {
+			t.Fatalf("Case 2: label %s must not be written when Kueue=false, got %v", forbidden, gotRPNS.Labels)
+		}
 	}
 }

@@ -61,7 +61,7 @@ spec:
         summary: "{{ "{{ $labels.kind }}" }}/{{ "{{ $labels.name }}" }} is not Ready"
         description: "Modular workspace resource {{ "{{ $labels.kind }}" }}/{{ "{{ $labels.name }}" }} has been unready for more than 15 minutes."
     - alert: WorkspaceHarborRobotExpiringSoon
-      expr: workspace_registry_robot_expiry_seconds < {{ $warningSeconds }}
+      expr: (workspace_registry_robot_expiry_timestamp_seconds - time()) < {{ $warningSeconds }}
       for: 15m
       labels:
         severity: warning

@@ -19,6 +19,19 @@ package controller
 import (
 	"fmt"
 	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/naming"
 )
 
 // Controller module names accepted by --controllers.
@@ -31,6 +44,11 @@ const (
 	NameAccess        = "access"
 	NameRegistry      = "registry"
 	NameObservability = "observability"
+
+	// MetricsCardinalityFull exports all per-family workspace/queue gauges.
+	MetricsCardinalityFull = "full"
+	// MetricsCardinalityCompact suppresses high-cardinality per-family gauges.
+	MetricsCardinalityCompact = "compact"
 )
 
 var allControllerNames = []string{
@@ -47,6 +65,22 @@ var allControllerNames = []string{
 // DefaultControllersCSV returns all supported controller module names joined by commas.
 func DefaultControllersCSV() string {
 	return strings.Join(allControllerNames, ",")
+}
+
+// ParseMetricsCardinality validates the --metrics-cardinality flag value and
+// returns whether compact cardinality mode is selected.
+func ParseMetricsCardinality(raw string) (compact bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", MetricsCardinalityFull:
+		return false, nil
+	case MetricsCardinalityCompact, "low":
+		return true, nil
+	default:
+		return false, fmt.Errorf(
+			"unknown metrics cardinality %q (valid: %s, %s)",
+			raw, MetricsCardinalityFull, MetricsCardinalityCompact,
+		)
+	}
 }
 
 // ParseControllers parses a comma-separated --controllers flag value.
@@ -88,4 +122,97 @@ func ParseControllers(raw string, flagSet, enableResourcePool bool) (map[string]
 		enabled[NameResourcePool] = false
 	}
 	return enabled, nil
+}
+
+func unstructuredCacheKey(gvk schema.GroupVersionKind) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(gvk)
+	return u
+}
+
+// BuildManagerCacheOptions constructs the controller-runtime cache options with
+// apiserver-side label/field selectors and memory-shrinking object transforms for
+// all enabled controllers. Secret .Data is intentionally never stripped so
+// managed registry credentials and platform sharedResources remain intact.
+func BuildManagerCacheOptions(
+	enabledControllers map[string]bool,
+	enableKueue bool,
+	platformNamespace, accountsNamespace, managersNamespace string,
+) cache.Options {
+	managedSelector := labels.SelectorFromSet(labels.Set{naming.LabelManagedBy: naming.ManagedBy})
+	managed := cache.ByObject{Label: managedSelector}
+	platformNS := cache.ByObject{
+		Namespaces: map[string]cache.Config{platformNamespace: {}},
+	}
+
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.ConfigMap{}: platformNS,
+	}
+	if enabledControllers[NameWorkspace] || enabledControllers[NameQuota] {
+		byObject[&corev1.ResourceQuota{}] = managed
+		byObject[&corev1.LimitRange{}] = managed
+	}
+	if enabledControllers[NameWorkspace] || enabledControllers[NameNetwork] {
+		byObject[&networkingv1.NetworkPolicy{}] = managed
+		stripStatus := StripUnstructuredStatusTransform()
+		byObject[unstructuredCacheKey(kf.CiliumNetworkPolicyGVK)] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: stripStatus,
+		}
+		byObject[unstructuredCacheKey(kf.MultiNetworkPolicyGVK)] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: stripStatus,
+		}
+	}
+	if enabledControllers[NameWorkspace] || enabledControllers[NameAccess] {
+		byObject[&rbacv1.RoleBinding{}] = managed
+	}
+	if enabledControllers[NameRegistry] || enabledControllers[NameWorkspace] {
+		// Keep Secret .Data untouched for managed registry credentials and mirroring;
+		// platformNamespace source secrets are read via APIReader or platform cache without stripping.
+		byObject[&corev1.Secret{}] = managed
+	}
+
+	// Only identity ServiceAccounts are watched: platform-manager accounts
+	// (workspace-managers) and NamespaceAccess-managed tenant accounts (workspace-accounts).
+	saNamespaces := map[string]cache.Config{}
+	if enabledControllers[NameWorkspace] && managersNamespace != "" {
+		saNamespaces[managersNamespace] = cache.Config{}
+	}
+	if enabledControllers[NameAccess] && accountsNamespace != "" {
+		saNamespaces[accountsNamespace] = cache.Config{}
+	}
+	if len(saNamespaces) > 0 {
+		byObject[&corev1.ServiceAccount{}] = cache.ByObject{Namespaces: saNamespaces}
+	}
+
+	if enableKueue && (enabledControllers[NameQueue] || enabledControllers[NameWorkspace]) {
+		byObject[unstructuredCacheKey(kf.LocalQueueGVK)] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: StripUnstructuredStatusTransform(),
+		}
+		byObject[unstructuredCacheKey(kf.ClusterQueueGVK)] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: StripClusterQueueCacheTransform(),
+		}
+	}
+
+	if enabledControllers[NameResourcePool] {
+		byObject[&corev1.Pod{}] = cache.ByObject{
+			Field:     fields.ParseSelectorOrDie("status.phase!=Succeeded,status.phase!=Failed"),
+			Transform: StripPodCacheTransform(),
+		}
+		byObject[&corev1.Node{}] = cache.ByObject{
+			Transform: StripNodeCacheTransform(),
+		}
+	} else if enabledControllers[NameQueue] {
+		byObject[&corev1.Node{}] = cache.ByObject{
+			Transform: StripNodeCacheTransform(),
+		}
+	}
+
+	return cache.Options{
+		DefaultTransform: StripManagerObjectTransform(),
+		ByObject:         byObject,
+	}
 }

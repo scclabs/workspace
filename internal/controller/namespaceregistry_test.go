@@ -36,10 +36,12 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 	"github.com/scclabs/workspace/pkg/registry"
 )
 
@@ -114,14 +116,14 @@ func TestNamespaceRegistryProvisionConflictAndDelete(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	hc, err := harbor.NewClient(harbor.Config{
+	hc, err := harbor.NewClientWithOptions(harbor.Config{
 		URL:               srv.URL,
 		Username:          "admin",
 		Password:          "pass",
 		ClusterName:       "bz1-dev1",
 		PublicProject:     "library",
 		StorageQuotaBytes: 100 << 30,
-	})
+	}, harbor.Options{AllowInsecureHTTP: true})
 	if err != nil {
 		t.Fatalf("harbor.NewClient: %v", err)
 	}
@@ -309,5 +311,100 @@ func TestNamespaceRegistryEventsAndModularMetrics(t *testing.T) {
 		"kind": naming.OwnerKindNamespaceRegistry, "name": nsName,
 	}); ok {
 		t.Fatalf("expected workspace_modular_ready deleted after NamespaceRegistry finalize")
+	}
+}
+
+func TestNamespaceRegistryReservedSystemNamespaceSteadyStateAndPredicate(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+
+	// 1. Bug #8: Platform-configured system namespace (e.g. ingress-nginx in allowedEgressNamespaces) is rejected.
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data:       map[string]string{platform.ConfigKey: "network:\n  allowedEgressNamespaces: [ingress-nginx]\n"},
+	}
+	sysNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ingress-nginx", UID: "uid-ing"}}
+	sysNR := &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "ingress-nginx", Generation: 1}}
+	clock := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	stub := &stubRegistryProvider{
+		cfg:   registry.Config{ClusterName: "c1", PublicProject: "library", RobotTTL: 24 * time.Hour, RotationThreshold: 0.2, StorageQuotaBytes: -1},
+		clock: func() time.Time { return clock },
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(sysNR).WithObjects(cm, sysNS, sysNR).Build()
+	r := &NamespaceRegistryReconciler{
+		Client:    c,
+		APIReader: c,
+		Config:    &platform.Loader{Reader: c, Namespace: "workspace-system"},
+		Harbor:    stub,
+		Now:       func() time.Time { return clock },
+	}
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ingress-nginx", Name: singletonCRName}}); err != nil {
+		t.Fatalf("Reconcile reserved system NS: %v", err)
+	}
+	gotSys := &v1.NamespaceRegistry{}
+	_ = c.Get(t.Context(), types.NamespacedName{Namespace: "ingress-nginx", Name: singletonCRName}, gotSys)
+	if cond := meta.FindStatusCondition(gotSys.Status.Conditions, v1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonReservedNamespace {
+		t.Fatalf("expected Ready=False (ReservedNamespace) for system namespace, got %+v", cond)
+	}
+
+	// 2. Steady-state 0 Harbor HTTP calls on converged NamespaceRegistry.
+	fh, srv := newFakeHarbor(t)
+	hc, err := harbor.NewClientWithOptions(harbor.Config{
+		URL: srv.URL, Username: "admin", Password: "pw",
+		ClusterName: "c1", PublicProject: "library", StorageQuotaBytes: 10 << 30,
+	}, harbor.Options{AllowInsecureHTTP: true})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	okNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "nsreg-steady", UID: "uid-steady"}}
+	okSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "nsreg-steady"}}
+	okNR := &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "nsreg-steady", Generation: 1}}
+	c2 := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(okNR).WithObjects(okNS, okSA, okNR).Build()
+	r2 := &NamespaceRegistryReconciler{
+		Client:    c2,
+		APIReader: c2,
+		Harbor:    hc,
+		Now:       func() time.Time { return time.Now().UTC() },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "nsreg-steady", Name: singletonCRName}}
+	if _, err := r2.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("initial NamespaceRegistry Reconcile: %v", err)
+	}
+	fh.mu.Lock()
+	fh.requests = 0
+	fh.mu.Unlock()
+	res, err := r2.Reconcile(t.Context(), req)
+	if err != nil {
+		t.Fatalf("steady-state NamespaceRegistry Reconcile: %v", err)
+	}
+	if res.RequeueAfter < minRobotRotateRequeue {
+		t.Fatalf("expected proactive rotation requeue >= %v, got %v", minRobotRotateRequeue, res.RequeueAfter)
+	}
+	fh.mu.Lock()
+	calls := fh.requests
+	fh.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 Harbor HTTP calls on steady-state NamespaceRegistry reconcile, got %d", calls)
+	}
+
+	// 3. workspaceRegistryWatchPredicate ignores unrelated status churn and fires on Namespace/Enabled/Deletion changes.
+	pred := workspaceRegistryWatchPredicate()
+	wsOld := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "w1"}, Status: v1.WorkspaceStatus{Namespace: "w1", Phase: phasePending}}
+	wsSame := wsOld.DeepCopy()
+	wsSame.Status.Phase = phaseRunning
+	if pred.Update(event.UpdateEvent{ObjectOld: wsOld, ObjectNew: wsSame}) {
+		t.Fatal("predicate must ignore unrelated Workspace phase update")
+	}
+	wsDisabled := wsOld.DeepCopy()
+	wsDisabled.Spec.Registry = &v1.WorkspaceRegistrySpec{Enabled: new(false)}
+	if !pred.Update(event.UpdateEvent{ObjectOld: wsOld, ObjectNew: wsDisabled}) {
+		t.Fatal("predicate must pass when spec.registry.enabled toggles")
+	}
+	wsDeleting := wsOld.DeepCopy()
+	nowMeta := metav1.Now()
+	wsDeleting.DeletionTimestamp = &nowMeta
+	if !pred.Update(event.UpdateEvent{ObjectOld: wsOld, ObjectNew: wsDeleting}) {
+		t.Fatal("predicate must pass when Workspace DeletionTimestamp is set")
 	}
 }

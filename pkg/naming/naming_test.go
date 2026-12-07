@@ -32,17 +32,88 @@ func TestNames(t *testing.T) {
 	if got := HardwareFamilyKey("h800", true); got != "h800-rdma" {
 		t.Errorf("HardwareFamilyKey = %q", got)
 	}
+	if got := HardwareFamilyKey("NVIDIA-H800-80GB-HBM3", true); got != "h800-rdma" {
+		t.Errorf("HardwareFamilyKey(raw H800) = %q, want h800-rdma", got)
+	}
+	if got := HardwareFamilyKey("NVIDIA-GeForce-RTX-5090", false); got != "5090" {
+		t.Errorf("HardwareFamilyKey(raw 5090) = %q, want 5090", got)
+	}
 	if got := HardwareFamilyKey("cpu", true); got != "cpu" {
 		t.Errorf("HardwareFamilyKey(cpu) = %q", got)
+	}
+	if got := HardwareFamilyKey("", true); got != "cpu" {
+		t.Errorf("HardwareFamilyKey(empty) = %q", got)
 	}
 	if got := FlavorName("H800", true); got != "h800-rdma" {
 		t.Errorf("FlavorName = %q", got)
 	}
-	if got := FlavorName("rtx-5090", false); got != "rtx-5090" {
-		t.Errorf("FlavorName default = %q", got)
+	if got := FlavorName("rtx-5090", false); got != "5090" {
+		t.Errorf("FlavorName default = %q, want 5090", got)
 	}
 	if got := FlavorName("cpu", false); got != "cpu" {
 		t.Errorf("FlavorName cpu = %q", got)
+	}
+}
+
+func TestGPUSlugFromResourceName(t *testing.T) {
+	for in, want := range map[string]string{
+		"amd.com/gpu":           "amd",
+		"nvidia.com/gpu":        "nvidia",
+		"huawei.com/Ascend910":  "ascend910",
+		"huawei.com/Ascend910B": "910b",
+		"cambricon.com/mlu":     "mlu",
+		"enflame.com/gcu":       "gcu",
+		"metax-tech.com/gpu":    "metax-tech",
+		"custom/gpu":            "custom",
+		"NVIDIA-H800-80GB":      "h800",
+		"":                      "generic",
+	} {
+		if got := GPUSlugFromResourceName(in); got != want {
+			t.Errorf("GPUSlugFromResourceName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestConstantsAndReservedNamespaces(t *testing.T) {
+	if LabelBuildFor != "workspace.scclabs.dev/build-for" {
+		t.Errorf("LabelBuildFor = %q", LabelBuildFor)
+	}
+	if PrefixGateway != "gateway.scclabs.dev/" {
+		t.Errorf("PrefixGateway = %q", PrefixGateway)
+	}
+
+	const (
+		platformNS = "workspace-system"
+		accountsNS = AccountsNamespace
+		managersNS = ManagersNamespace
+	)
+	for _, ns := range []string{
+		"",
+		"default",
+		"kube-system",
+		"kube-public",
+		"team-a-build",
+		platformNS,
+		accountsNS,
+		managersNS,
+		"kueue-system",
+		"cert-manager",
+		"cilium-secrets",
+	} {
+		if !IsReservedNamespace(ns, platformNS, accountsNS, managersNS) {
+			t.Errorf("IsReservedNamespace(%q) = false, want true", ns)
+		}
+	}
+	// Sibling project namespaces are no longer hardcoded; they opt in via extra reservedNamespaces.
+	for _, ns := range []string{"devbox-system", "kubeport-system", "agent-sandbox-system", "team-a"} {
+		if IsReservedNamespace(ns, platformNS, accountsNS, managersNS) {
+			t.Errorf("IsReservedNamespace(%q) without extra = true, want false", ns)
+		}
+	}
+	for _, ns := range []string{"devbox-system", "kubeport-system", "agent-sandbox-system"} {
+		if !IsReservedNamespace(ns, platformNS, accountsNS, managersNS, "devbox-system", "kubeport-system", "agent-sandbox-system") {
+			t.Errorf("IsReservedNamespace(%q) with extra = false, want true", ns)
+		}
 	}
 }
 

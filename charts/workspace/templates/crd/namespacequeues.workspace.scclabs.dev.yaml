@@ -68,7 +68,7 @@ spec:
             properties:
               cohort:
                 description: |-
-                  cohort optionally assigns this namespace's ClusterQueues to an intermediate department
+                  cohort optionally assigns this workspace's ClusterQueues to an intermediate department
                   Kueue Cohort (parented under root-gpu-pool) instead of directly under root-gpu-pool.
                 maxLength: 63
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -78,8 +78,9 @@ spec:
                   rule: self != 'root-gpu-pool'
               defaultInstanceType:
                 description: |-
-                  defaultInstanceType optionally names a fallback InstanceType projected onto the
-                  Namespace for webhook injection when a workload omits workspace.scclabs.dev/instance-type.
+                  defaultInstanceType optionally names a fallback InstanceType injected when a
+                  workload omits workspace.scclabs.dev/instance-type. Empty (default) requires
+                  every workload to declare an InstanceType explicitly when instanceTypePolicy is Strict.
                 maxLength: 63
                 pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                 type: string
@@ -94,7 +95,7 @@ spec:
                 type: string
               fairSharingWeight:
                 description: |-
-                  fairSharingWeight optionally sets the Kueue FairSharing weight for this namespace's
+                  fairSharingWeight optionally sets the Kueue FairSharing weight for this workspace's
                   ClusterQueues within its cohort (higher weight receives proportionally more borrowed quota).
                 format: int32
                 maximum: 10000
@@ -104,7 +105,8 @@ spec:
                 description: |-
                   guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
                   and lending limits in the shared compute cohort. Entries are keyed by
-                  (gpuModel, rdma); GPU families omitted here default to borrowingLimit=0 on ondemand.
+                  (gpuModel, rdma); keep them unique. GPU families omitted here default to
+                  borrowingLimit=0 on the ondemand queue (opportunistic usage must use spot).
                 items:
                   description: |-
                     WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
@@ -145,10 +147,9 @@ spec:
                 x-kubernetes-list-type: atomic
               instanceTypePolicy:
                 description: |-
-                  instanceTypePolicy controls whether standalone NamespaceQueue projects Strict or Optional
-                  workspace.scclabs.dev/instance-type-policy onto the Namespace. When omitted on a standalone
-                  NamespaceQueue, defaults to Optional (unless the Namespace already carries an explicit policy label)
-                  so pre-existing native workloads continue admitting safely.
+                  instanceTypePolicy controls whether workloads in this workspace must resolve an
+                  InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
+                  Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
                 enum:
                 - Strict
                 - Optional
@@ -160,7 +161,7 @@ spec:
                 type: string
               ondemandEnabled:
                 description: |-
-                  ondemandEnabled controls whether this namespace receives a managed "ondemand" queue.
+                  ondemandEnabled controls whether this workspace receives a managed "ondemand" queue.
                   When nil, inherits platform compute.ondemandEnabled (defaults to true; false on tidal/spot-only clusters).
                 type: boolean
               resourcePools:
@@ -214,7 +215,7 @@ spec:
             - message: at least one of ondemand or spot queue must be enabled
               rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot)
                 && has(self.spot.enabled) && !self.spot.enabled)'
-            - message: spec.defaultQueue must select an enabled ondemand or spot queue
+            - message: defaultQueue must select an enabled ondemand or spot queue
               rule: '!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue
                 == ''ondemand'' && (!has(self.ondemandEnabled) || self.ondemandEnabled))
                 || (self.defaultQueue == ''spot'' && (!has(self.spot) || !has(self.spot.enabled)

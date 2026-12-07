@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,12 +36,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -60,6 +63,8 @@ func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {
 	cfg.Gateway.Name = "shared-gw"
 	cfg.Gateway.Namespace = "envoy-gateway-system"
 	cfg.Ingress.Domain = "dev1.example.com"
+	cfg.Ingress.Namespace = "ingress-nginx"
+	cfg.Ingress.CIDRs = []string{"198.51.100.10/32"}
 	cfg.Ingress.Port = 7443
 
 	ws := &v1.Workspace{
@@ -81,6 +86,7 @@ func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {
 	egress, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egress")
 	s := fmt.Sprint(egress)
 	for _, want := range []string{
+		"toCIDR:[169.254.25.10/32]",
 		"toEntities:[host]",
 		"port:53",
 		"matchPattern:*",
@@ -89,7 +95,7 @@ func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {
 		"harbor",
 		"envoy-gateway-system",
 		"172.23.0.1/32",
-		"toEntities:[host remote-node cluster]",
+		"198.51.100.10/32",
 		"port:7443",
 		"matchName:pypi.org",
 		"matchPattern:*.huggingface.co",
@@ -99,6 +105,9 @@ func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {
 			t.Fatalf("missing %q in Cilium egress rules: %s", want, s)
 		}
 	}
+	if strings.Contains(s, "cluster") || strings.Contains(s, "remote-node") {
+		t.Fatalf("Cilium egress must never emit blanket cluster/remote-node entity rules: %s", s)
+	}
 	deny, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egressDeny")
 	if !strings.Contains(fmt.Sprint(deny), "169.254.169.254/32") {
 		t.Fatalf("missing Cilium egressDeny rule: %v", deny)
@@ -106,9 +115,23 @@ func TestCiliumNetworkPolicyAllowlistAndDeny(t *testing.T) {
 }
 
 func TestCiliumNetworkPolicyModes(t *testing.T) {
+	// Domain alone without ingress.namespace or ingress.cidrs must NEVER open reserved:cluster.
+	cfgDomainOnly := &platform.Config{}
+	cfgDomainOnly.Network.DNSNamespace = "kube-system"
+	cfgDomainOnly.Ingress.Domain = "dev1.example.com"
+	cnpDomainOnly := ciliumNetworkPolicy(&v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-domain-only"},
+		Spec:       v1.WorkspaceSpec{Network: v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeAllowAll}},
+	}, cfgDomainOnly, "team-domain-only")
+	egressDomainOnly, _, _ := unstructured.NestedSlice(cnpDomainOnly.Object, "spec", "egress")
+	if strings.Contains(fmt.Sprint(egressDomainOnly), "cluster") {
+		t.Fatalf("Ingress.Domain without namespace/cidrs must never emit cluster entity rule: %v", egressDomainOnly)
+	}
+
 	cfg := &platform.Config{}
 	cfg.Network.DNSNamespace = "kube-system"
 	cfg.Ingress.Domain = "dev1.example.com"
+	cfg.Ingress.Namespace = "ingress-nginx"
 
 	for _, mode := range []v1.EgressMode{v1.EgressModeAllowAll} {
 		ws := &v1.Workspace{
@@ -118,11 +141,11 @@ func TestCiliumNetworkPolicyModes(t *testing.T) {
 		cnp := ciliumNetworkPolicy(ws, cfg, "team-open")
 		egress, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egress")
 		s := fmt.Sprint(egress)
-		if !strings.Contains(s, "toEntities:[host]") || !strings.Contains(s, "port:53") {
-			t.Fatalf("%s missing host NodeLocalDNS rule: %s", mode, s)
+		if !strings.Contains(s, "toEntities:[host]") || !strings.Contains(s, "toCIDR:[169.254.25.10/32]") || !strings.Contains(s, "port:53") {
+			t.Fatalf("%s missing scoped DNS rules: %s", mode, s)
 		}
-		if strings.Contains(s, "toEntities:[all]") {
-			t.Fatalf("%s must not allow toEntities:[all]: %s", mode, s)
+		if strings.Contains(s, "toEntities:[all]") || strings.Contains(s, "cluster") {
+			t.Fatalf("%s must not allow toEntities:[all] or cluster: %s", mode, s)
 		}
 		if !strings.Contains(s, "toEntities:[world]") {
 			t.Fatalf("%s missing toEntities:[world]: %s", mode, s)
@@ -130,8 +153,8 @@ func TestCiliumNetworkPolicyModes(t *testing.T) {
 		if !strings.Contains(s, "toEntities:[kube-apiserver]") || !strings.Contains(s, "port:6443") {
 			t.Fatalf("%s missing port-scoped kube-apiserver egress rule: %s", mode, s)
 		}
-		if !strings.Contains(s, "toEntities:[host remote-node cluster]") || !strings.Contains(s, "port:443") {
-			t.Fatalf("%s missing ingress VIP port rule: %s", mode, s)
+		if !strings.Contains(s, "ingress-nginx") || !strings.Contains(s, "port:443") {
+			t.Fatalf("%s missing scoped ingress namespace port 443 rule: %s", mode, s)
 		}
 		if strings.Contains(s, "matchPattern:*") {
 			t.Fatalf("%s should not install DNS L7 proxy interception: %s", mode, s)
@@ -145,11 +168,11 @@ func TestCiliumNetworkPolicyModes(t *testing.T) {
 	cnpDeny := ciliumNetworkPolicy(wsDeny, cfg, "team-deny")
 	egressDeny, _, _ := unstructured.NestedSlice(cnpDeny.Object, "spec", "egress")
 	sDeny := fmt.Sprint(egressDeny)
-	if strings.Contains(sDeny, "toEntities:[all]") || strings.Contains(sDeny, "toEntities:[world]") {
-		t.Fatalf("DenyAll must not allow all/world egress: %s", sDeny)
+	if strings.Contains(sDeny, "toEntities:[all]") || strings.Contains(sDeny, "toEntities:[world]") || strings.Contains(sDeny, "cluster") {
+		t.Fatalf("DenyAll must not allow all/world/cluster egress: %s", sDeny)
 	}
-	if !strings.Contains(sDeny, "port:443") {
-		t.Fatalf("DenyAll with empty Ingress.Port should default internal ingress port to 443: %s", sDeny)
+	if !strings.Contains(sDeny, "ingress-nginx") || !strings.Contains(sDeny, "port:443") {
+		t.Fatalf("DenyAll with empty Ingress.Port should default internal ingress port to 443 scoped to ingress-nginx: %s", sDeny)
 	}
 }
 
@@ -342,7 +365,10 @@ func TestObservabilityStatus(t *testing.T) {
 		t.Fatalf("grafana-only status = %+v", got2)
 	}
 
-	// Dynamic MetricsTenant projection populates Secrets and Grafana Org ID/URL.
+	// Dynamic MetricsTenant projection populates Secrets and Grafana Org ID/URL when enabled and CRD is installed.
+	cfg.Integrations.MetricsTenant = true
+	mtMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{metricsTenantGVK.GroupVersion()})
+	mtMapper.Add(metricsTenantGVK, meta.RESTScopeNamespace)
 	sch := runtime.NewScheme()
 	mtObj := &unstructured.Unstructured{}
 	mtObj.SetGroupVersionKind(metricsTenantGVK)
@@ -360,7 +386,7 @@ func TestObservabilityStatus(t *testing.T) {
 		},
 	}
 	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(mtObj).Build()
-	proj, pending, err := projectObservabilityStatus(t.Context(), fc, cfg, "team-a")
+	proj, pending, err := projectObservabilityStatus(t.Context(), fc, mtMapper, cfg, "team-a")
 	if err != nil || pending || proj == nil {
 		t.Fatalf("projectObservabilityStatus = %+v pending=%v err=%v", proj, pending, err)
 	}
@@ -373,7 +399,7 @@ func TestObservabilityStatus(t *testing.T) {
 
 	// Missing MetricsTenant falls back cleanly to static platform URLs.
 	emptyFC := fake.NewClientBuilder().WithScheme(sch).Build()
-	fb, fbPending, fbErr := projectObservabilityStatus(t.Context(), emptyFC, cfg, "team-a")
+	fb, fbPending, fbErr := projectObservabilityStatus(t.Context(), emptyFC, mtMapper, cfg, "team-a")
 	if fbErr != nil || fbPending || fb == nil || fb.MetricsURL != "https://metrics.example.com/ns/team-a/prometheus" {
 		t.Fatalf("fallback status = %+v pending=%v err=%v", fb, fbPending, fbErr)
 	}
@@ -398,10 +424,10 @@ func TestEffectiveDefaultQueue(t *testing.T) {
 		want    string
 	}{
 		{name: "empty defaults to ondemand", nq: &v1.NamespaceQueue{}, desired: desiredBoth, cfg: cfgDefault, want: naming.OndemandQueueName},
-		{name: "spot selected", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{DefaultQueue: naming.SpotQueueName}}, desired: desiredBoth, cfg: cfgDefault, want: naming.SpotQueueName},
+		{name: "spot selected", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{DefaultQueue: naming.SpotQueueName}}}, desired: desiredBoth, cfg: cfgDefault, want: naming.SpotQueueName},
 		{name: "platform defaultQueue=spot", nq: &v1.NamespaceQueue{}, desired: desiredBoth, cfg: cfgSpotDefault, want: naming.SpotQueueName},
 		{name: "spot-only queue falls back to spot", nq: &v1.NamespaceQueue{}, desired: desiredSpotOnly, cfg: cfgDefault, want: naming.SpotQueueName},
-		{name: "missing queue falls back to first available", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{DefaultQueue: "unknown"}}, desired: desiredBoth, cfg: cfgDefault, want: naming.OndemandQueueName},
+		{name: "missing queue falls back to first available", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{DefaultQueue: "unknown"}}}, desired: desiredBoth, cfg: cfgDefault, want: naming.OndemandQueueName},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -468,7 +494,9 @@ network:
 		if peer.IPBlock.CIDR == "10.20.0.0/16" {
 			foundAllow10 = true
 		}
-		if peer.IPBlock.CIDR == "169.254.0.0/16" && len(peer.IPBlock.Except) == 1 && peer.IPBlock.Except[0] == "169.254.169.254/32" {
+		if peer.IPBlock.CIDR == "169.254.0.0/16" &&
+			slices.Contains(peer.IPBlock.Except, "169.254.169.254/32") &&
+			slices.Contains(peer.IPBlock.Except, "169.254.170.2/32") {
 			foundSupernetWithExcept = true
 		}
 	}
@@ -476,7 +504,7 @@ network:
 		t.Fatalf("expected 10.20.0.0/16 allowed: %+v", npAllow.Spec.Egress)
 	}
 	if !foundSupernetWithExcept {
-		t.Fatalf("expected 169.254.0.0/16 with Except [169.254.169.254/32]: %+v", npAllow.Spec.Egress)
+		t.Fatalf("expected 169.254.0.0/16 with IMDS/ECS Except [169.254.169.254/32, 169.254.170.2/32]: %+v", npAllow.Spec.Egress)
 	}
 }
 
@@ -532,6 +560,7 @@ func TestCiliumAndNetworkPolicyIntranetAndNodePortHardening(t *testing.T) {
 	cfg, err := platform.Parse([]byte(`
 ingress:
   domain: dev1.bz1.paratera.com
+  namespace: ingress-nginx
   port: 7443
 network:
   dnsNamespace: kube-system
@@ -589,11 +618,14 @@ defaultQuota:
 		t.Fatalf("AllowAll CNP missing ingress port 7443 allow rule: %s", egressStr)
 	}
 
-	// Verify there is a ports-only DNS rule (port 53 with NO to* selectors).
-	foundPortsOnlyDNS := false
+	// Verify EVERY port 53 DNS rule is strictly destination-scoped (never a destination-less port 53 tunnel bypass).
+	foundScopedDNS := false
 	for _, raw := range egress {
 		rule, ok := raw.(map[string]any)
 		if !ok {
+			continue
+		}
+		if !strings.Contains(fmt.Sprint(rule[keyToPorts]), "port:53") {
 			continue
 		}
 		hasToSelector := false
@@ -603,13 +635,13 @@ defaultQuota:
 				break
 			}
 		}
-		if !hasToSelector && strings.Contains(fmt.Sprint(rule[keyToPorts]), "port:53") {
-			foundPortsOnlyDNS = true
-			break
+		if !hasToSelector {
+			t.Fatalf("AllowAll CNP must NEVER emit a destination-less port 53 DNS rule: %v", rule)
 		}
+		foundScopedDNS = true
 	}
-	if !foundPortsOnlyDNS {
-		t.Fatalf("AllowAll CNP must contain a ports-only DNS (53) rule without to* selectors: %v", egress)
+	if !foundScopedDNS {
+		t.Fatalf("AllowAll CNP missing scoped DNS (53) rules: %v", egress)
 	}
 
 	// Verify egressDeny contains toCIDRSet with except, entity-level node port deny,
@@ -629,13 +661,28 @@ defaultQuota:
 		t.Fatalf("CNP egressDeny must never deny API port 6443: %s", denyStr)
 	}
 
-	// Verify native NetworkPolicy Except includes all intranetCIDRs + pod/service CIDRs,
-	// has a ports-only DNS rule, and has a dedicated port-scoped NodeIPs allow rule.
+	// Verify native NetworkPolicy Except includes all intranetCIDRs + nodeCIDRs + pod/service CIDRs,
+	// has a strictly destination-scoped DNS rule (never destination-less port 53), and has a dedicated
+	// port-scoped NodeIPs allow rule.
 	np := networkPolicy(ws, cfg, "modelbest")
-	var foundWorldBlock, foundNodePeer, foundNPPortsOnlyDNS bool
+	var foundWorldBlock, foundNodePeer, foundNPScopedDNS bool
 	for _, rule := range np.Spec.Egress {
-		if len(rule.To) == 0 && len(rule.Ports) == 2 && rule.Ports[0].Port.IntVal == 53 {
-			foundNPPortsOnlyDNS = true
+		if len(rule.Ports) == 2 && rule.Ports[0].Port != nil && rule.Ports[0].Port.IntVal == 53 {
+			if len(rule.To) == 0 {
+				t.Fatalf("native NetworkPolicy must NEVER emit a destination-less port 53 DNS rule: %+v", rule)
+			}
+			var hasNodeLocal, hasDNSNS bool
+			for _, peer := range rule.To {
+				if peer.IPBlock != nil && peer.IPBlock.CIDR == nodeLocalDNSCIDR {
+					hasNodeLocal = true
+				}
+				if peer.NamespaceSelector != nil && peer.NamespaceSelector.MatchLabels[corev1.LabelMetadataName] == "kube-system" {
+					hasDNSNS = true
+				}
+			}
+			if hasNodeLocal && hasDNSNS {
+				foundNPScopedDNS = true
+			}
 		}
 		for _, peer := range rule.To {
 			if peer.IPBlock == nil {
@@ -658,9 +705,9 @@ defaultQuota:
 			}
 		}
 	}
-	if !foundWorldBlock || !foundNodePeer || !foundNPPortsOnlyDNS {
-		t.Fatalf("native NetworkPolicy missing expected rules: world=%v nodePeer=%v portsOnlyDNS=%v egress=%+v",
-			foundWorldBlock, foundNodePeer, foundNPPortsOnlyDNS, np.Spec.Egress)
+	if !foundWorldBlock || !foundNodePeer || !foundNPScopedDNS {
+		t.Fatalf("native NetworkPolicy missing expected rules: world=%v nodePeer=%v scopedDNS=%v egress=%+v",
+			foundWorldBlock, foundNodePeer, foundNPScopedDNS, np.Spec.Egress)
 	}
 
 	// Verify DefaultQuota is merged into Workspace ResourceQuota.
@@ -742,7 +789,7 @@ func TestBuildMultiNetworkPolicy(t *testing.T) {
 
 func networkPolicy(ws *v1.Workspace, cfg *platform.Config, ns string) *networkingv1.NetworkPolicy {
 	return buildNetworkPolicy(
-		ws.Spec.Network, cfg, ns, naming.NetworkPolicyName, workspaceLabels(ws), ws.Name, nil, false,
+		ws.Spec.Network, cfg, ns, naming.NetworkPolicyName, workspaceLabels(ws), ws.Name, false,
 	)
 }
 
@@ -832,6 +879,8 @@ func TestObservabilityLogsURLAndMetrics(t *testing.T) {
 
 	// MetricsTenant status.logsURL overrides/projects cleanly even when platform URLs are empty.
 	sch := runtime.NewScheme()
+	mtMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{metricsTenantGVK.GroupVersion()})
+	mtMapper.Add(metricsTenantGVK, meta.RESTScopeNamespace)
 	mtObj := &unstructured.Unstructured{}
 	mtObj.SetGroupVersionKind(metricsTenantGVK)
 	mtObj.SetNamespace("team-logs")
@@ -841,13 +890,15 @@ func TestObservabilityLogsURLAndMetrics(t *testing.T) {
 		"logsURL": "https://loki.example.com/ns/team-logs/logs",
 	}
 	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(mtObj).Build()
-	proj, pending, err := projectObservabilityStatus(t.Context(), fc, &platform.Config{}, "team-logs")
+	mtCfg := &platform.Config{Integrations: platform.IntegrationsConfig{MetricsTenant: true}}
+	proj, pending, err := projectObservabilityStatus(t.Context(), fc, mtMapper, mtCfg, "team-logs")
 	if err != nil || pending || proj == nil || proj.LogsURL != "https://loki.example.com/ns/team-logs/logs" {
 		t.Fatalf("projectObservabilityStatus logsURL = %+v pending=%v err=%v", proj, pending, err)
 	}
 
 	// NamespaceObservabilityReconciler populates logsURL and modular_ready metric, then cleans up on NotFound.
 	s := controllerUnitScheme(t)
+	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "obs-metric-ns"}}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
 		Data: map[string]string{
@@ -857,7 +908,7 @@ func TestObservabilityLogsURLAndMetrics(t *testing.T) {
 	no := &v1.NamespaceObservability{
 		ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "obs-metric-ns", Generation: 1},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(no).WithObjects(cm, no).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(no).WithObjects(nsObj, cm, no).Build()
 	rec := &NamespaceObservabilityReconciler{
 		Client:    c,
 		APIReader: c,
@@ -967,7 +1018,7 @@ network:
 	}
 
 	// 2. Pure IPv4 config must NOT emit ::/0 peer.
-	ipv4OnlyCfg, err := platform.Parse([]byte("network:\n  podCIDRs: [10.244.0.0/16]\n"))
+	ipv4OnlyCfg, err := platform.Parse([]byte("network:\n  podCIDRs: [10.244.0.0/16]\n  defaultEgressDenyCIDRs: [169.254.169.254/32]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1829,7 +1880,12 @@ sharedResources:
     - name: cross-ns-shareable
       namespace: external-ns
     - name: platform-ns-opaque
+    - name: platform-ns-unlabelled
+    - name: blocked-by-config
     - name: shareable-tls
+security:
+  blockedSharedSecretNames:
+    - blocked-by-config
 `,
 		},
 	}
@@ -1888,9 +1944,19 @@ sharedResources:
 			Data:       map[string][]byte{"k": []byte("shared-ok")},
 		},
 		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "platform-ns-opaque", Namespace: "workspace-system"},
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-ns-opaque", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
 			Type:       corev1.SecretTypeOpaque,
 			Data:       map[string][]byte{"k": []byte("plat-ok")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "platform-ns-unlabelled", Namespace: "workspace-system"},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"k": []byte("must-block")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "blocked-by-config", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"k": []byte("must-block-m1")},
 		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "shareable-tls", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
@@ -1918,7 +1984,7 @@ sharedResources:
 	for _, blockedName := range []string{
 		"sa-token-secret", "helm-rel-secret", "platform-locked-secret", "ws-managed-secret",
 		"workspace-webhook-server-cert", "workspace-metrics-server-cert", "workspace-harbor",
-		"unlabelled-tls", "cross-ns-unlabelled",
+		"unlabelled-tls", "cross-ns-unlabelled", "platform-ns-unlabelled", "blocked-by-config",
 	} {
 		if err := c.Get(t.Context(), types.NamespacedName{Namespace: "safe-ws", Name: blockedName}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected blocked secret %q NOT to be mirrored, got err=%v", blockedName, err)
@@ -1930,8 +1996,8 @@ sharedResources:
 		}
 	}
 	evs := strings.Join(drainEvents(rec), "\n")
-	if count := strings.Count(evs, reasonSharedResourceBlocked); count != 9 {
-		t.Fatalf("expected 9 SharedResourceBlocked events, got %d:\n%s", count, evs)
+	if count := strings.Count(evs, reasonSharedResourceBlocked); count != 11 {
+		t.Fatalf("expected 11 SharedResourceBlocked events, got %d:\n%s", count, evs)
 	}
 
 	// Removing shareable=true from cross-ns-shareable immediately prunes the previously mirrored copy.
@@ -2186,5 +2252,691 @@ func TestNamespaceNetworkDenyAllRoCEIngressDoesNotLeakToEgress(t *testing.T) {
 	}
 	if !strings.Contains(fmt.Sprint(outRules), "roce-deny-ns") {
 		t.Fatalf("DenyAll RoCE egress must still allow intra-namespace traffic, got %v", outRules)
+	}
+}
+
+// Security C-1: <ns>-build uses workspace.scclabs.dev/build-for (stripping stale
+// workspace.scclabs.dev/name on upgrade), disables default SA token automount,
+// enforces workspace-build-isolation NetworkPolicy, and is deleted on DeletionDelete.
+func TestSecurityC1BuildNamespaceUpgradeHardeningAndDeleteCleanup(t *testing.T) {
+	s := controllerUnitScheme(t)
+	ctx := t.Context()
+	const wsName = "team-c1"
+	const bns = wsName + naming.BuildNamespaceSuffix
+
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: wsName, UID: "uid-c1"},
+		Spec:       v1.WorkspaceSpec{DeletionPolicy: v1.DeletionDelete},
+	}
+	primaryNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: wsName, Labels: workspaceLabels(ws)},
+	}
+	// Pre-hardening <ns>-build carried stale workspace.scclabs.dev/name.
+	staleBuildNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   bns,
+			Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelWorkspace: wsName},
+		},
+	}
+	foreignBuildNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "other-ws-build",
+			Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelBuildFor: "other-ws"},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(s).
+		WithTypeConverters(managedfields.NewDeducedTypeConverter()).
+		WithObjects(ws, primaryNS, staleBuildNS, foreignBuildNS).Build()
+	r := &WorkspaceReconciler{Client: fc, APIReader: fc, Scheme: s}
+
+	cfg, err := platform.Parse([]byte("network:\n  dnsNamespace: kube-system\n  allowedEgressNamespaces: [harbor]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ensureBuildNamespace(ctx, ws, cfg, bns); err != nil {
+		t.Fatalf("ensureBuildNamespace: %v", err)
+	}
+
+	gotBNS := &corev1.Namespace{}
+	if err := fc.Get(ctx, types.NamespacedName{Name: bns}, gotBNS); err != nil {
+		t.Fatalf("get build NS: %v", err)
+	}
+	if gotBNS.Labels[naming.LabelBuildFor] != wsName {
+		t.Fatalf("expected %s=%s, got %q", naming.LabelBuildFor, wsName, gotBNS.Labels[naming.LabelBuildFor])
+	}
+	if _, hasWS := gotBNS.Labels[naming.LabelWorkspace]; hasWS {
+		t.Fatalf("stale %s must be stripped from build namespace", naming.LabelWorkspace)
+	}
+
+	gotSA := &corev1.ServiceAccount{}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: bns, Name: defaultServiceAccount}, gotSA); err != nil {
+		t.Fatalf("get build default SA: %v", err)
+	}
+	if gotSA.AutomountServiceAccountToken == nil || *gotSA.AutomountServiceAccountToken {
+		t.Fatalf("expected build default SA automountServiceAccountToken=false, got %v", gotSA.AutomountServiceAccountToken)
+	}
+
+	gotNP := &networkingv1.NetworkPolicy{}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: bns, Name: buildNetworkPolicyName}, gotNP); err != nil {
+		t.Fatalf("get build isolation NetworkPolicy: %v", err)
+	}
+	if len(gotNP.Spec.Ingress) != 0 {
+		t.Fatalf("build NetworkPolicy must deny all ingress, got %+v", gotNP.Spec.Ingress)
+	}
+	if !slices.Contains(gotNP.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) ||
+		!slices.Contains(gotNP.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) {
+		t.Fatalf("build NetworkPolicy must enforce both Ingress and Egress, got %+v", gotNP.Spec.PolicyTypes)
+	}
+
+	// Finalize with DeletionDelete deletes both primary NS and <ns>-build.
+	done, err := r.finalize(ctx, ws, cfg, wsName)
+	if err != nil || !done {
+		t.Fatalf("finalize DeletionDelete: done=%v err=%v", done, err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Name: wsName}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected primary NS deleted, got %v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Name: bns}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected <ns>-build deleted on DeletionDelete, got %v", err)
+	}
+
+	// Foreign <ns>-build must NEVER be deleted by another Workspace.
+	if err := r.deleteOwnedBuildNamespace(ctx, ws, "other-ws"); err != nil {
+		t.Fatalf("deleteOwnedBuildNamespace foreign: %v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Name: "other-ws-build"}, &corev1.Namespace{}); err != nil {
+		t.Fatalf("foreign build namespace must remain intact: %v", err)
+	}
+}
+
+// Security C-2 & H-3: Dedicated gateway pins NamespaceSelector to cfg.Gateway.Namespace
+// (omitted when empty), nil cfg never panics, NodeCIDRs are included in native NetworkPolicy
+// Except, isolateEastWest always emits PolicyTypeEgress even with empty defaultEgressDenyCIDRs,
+// and gateway.scclabs.dev/* is blocked in Workspace namespaceMetadata.
+func TestSecurityC2AndH3NetworkPolicyHardeningAndNilSafety(t *testing.T) {
+	// Nil config safety across all network builders (#10 Bug #5).
+	_ = buildNetworkPolicy(v1.WorkspaceNetworkSpec{}, nil, "nil-ns", "np", nil, "nil-ws", false)
+	_ = buildCiliumNetworkPolicy(v1.WorkspaceNetworkSpec{}, nil, "nil-ns", "cnp", nil)
+	_ = buildBuildNamespaceNetworkPolicy(nil, "nil-ns-build", "nil-ws")
+
+	// C-2: Dedicated mode with configured gateway namespace + custom dedicated label keys.
+	cfgGW := &platform.Config{}
+	cfgGW.Gateway.Namespace = "envoy-gateway-system"
+	cfgGW.Gateway.DedicatedWorkspaceLabel = "custom.gw/ws"
+	cfgGW.Gateway.DedicatedNamespaceLabel = "custom.gw/ns"
+	netSpec := v1.WorkspaceNetworkSpec{GatewayAccessMode: gatewayDedicatedMode}
+	npPinned := buildNetworkPolicy(netSpec, cfgGW, "team-c2", "np", nil, "ws-c2", false)
+	var foundDedicatedPeer bool
+	for _, peer := range npPinned.Spec.Ingress[0].From {
+		if peer.PodSelector != nil && peer.PodSelector.MatchLabels["custom.gw/ws"] == "ws-c2" {
+			foundDedicatedPeer = true
+			if peer.NamespaceSelector == nil || peer.NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != "envoy-gateway-system" {
+				t.Fatalf("Dedicated gateway peer MUST pin NamespaceSelector to envoy-gateway-system, got %+v", peer.NamespaceSelector)
+			}
+		}
+	}
+	if !foundDedicatedPeer {
+		t.Fatalf("expected dedicated gateway ingress peer with custom.gw/ws=ws-c2, got %+v", npPinned.Spec.Ingress)
+	}
+
+	// C-2: Dedicated mode with empty gateway.namespace must OMIT the dedicated gateway peer completely.
+	cfgNoGW := &platform.Config{}
+	npNoGW := buildNetworkPolicy(netSpec, cfgNoGW, "team-c2", "np", nil, "ws-c2", false)
+	for _, peer := range npNoGW.Spec.Ingress[0].From {
+		if peer.NamespaceSelector != nil && len(peer.NamespaceSelector.MatchLabels) == 0 {
+			t.Fatalf("Dedicated gateway with empty namespace must NEVER emit wildcard NamespaceSelector{}: %+v", peer)
+		}
+		if peer.PodSelector != nil && len(peer.PodSelector.MatchLabels) > 0 {
+			t.Fatalf("Dedicated gateway with empty namespace must omit dedicated PodSelector peer: %+v", peer)
+		}
+	}
+
+	// H-3: NodeCIDRs must be enforced in native NetworkPolicy Except (both IPv4 & IPv6).
+	cfgNode, err := platform.Parse([]byte("network:\n  nodeCIDRs: [10.99.0.0/16, fd00:99::/48]\n  defaultEgressDenyCIDRs: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	npNode := buildNetworkPolicy(v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeAllowAll}, cfgNode, "team-node", "np", nil, "team-node", false)
+	if !strings.Contains(fmt.Sprint(npNode.Spec.Egress), "10.99.0.0/16") ||
+		!strings.Contains(fmt.Sprint(npNode.Spec.Egress), "fd00:99::/48") {
+		t.Fatalf("native NetworkPolicy Except missing nodeCIDRs: %+v", npNode.Spec.Egress)
+	}
+
+	// H-3: isolateEastWest=true ALWAYS emits PolicyTypeEgress even when defaultEgressDenyCIDRs is explicitly empty.
+	cfgEmptyDeny, err := platform.Parse([]byte("network:\n  defaultEgressDenyCIDRs: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	npIso := buildNetworkPolicy(v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeAllowAll}, cfgEmptyDeny, "team-iso", "np", nil, "team-iso", false)
+	if !slices.Contains(npIso.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) {
+		t.Fatalf("isolateEastWest=true must ALWAYS include PolicyTypeEgress even with empty denies: %+v", npIso.Spec.PolicyTypes)
+	}
+
+	// gateway.scclabs.dev/* is rejected by isForbiddenNamespaceMetadataKey.
+	if !isForbiddenNamespaceMetadataKey(naming.PrefixGateway + "workspace") {
+		t.Fatal("gateway.scclabs.dev/* must be forbidden in namespaceMetadata")
+	}
+}
+
+// Deliverable 2 & Bug #8: CSI mask ConfigMaps are opt-in only, MetricsTenant &
+// obs.scclabs.dev/enabled are gated behind cfg.Integrations.MetricsTenant + RESTMapper,
+// GrafanaLoginSecret-only status is never dropped, and NamespaceObservability enforces
+// reserved/system namespaces + sets obs.scclabs.dev/enabled=true without 2s polling.
+func TestCSIConfigMasksAndObservabilityGating(t *testing.T) {
+	s := controllerUnitScheme(t)
+	ctx := t.Context()
+
+	// 1. Unconfigured CSIConfigMasks creates NO workspace-jfs-mask ConfigMap; MetricsTenant=false omits obs label.
+	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-clean", UID: "uid-clean", Generation: 1}}
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data:       map[string]string{platform.ConfigKey: "observability:\n  grafanaURL: https://grafana.example.com\n"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(
+		ws, &v1.NamespaceQuota{}, &v1.NamespaceNetwork{}, &v1.NamespaceQueue{},
+	).WithObjects(cfgCM, ws).Build()
+	r := &WorkspaceReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    s,
+		Config:    &platform.Loader{Reader: c, Namespace: "workspace-system"},
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-clean"}}); err != nil {
+		t.Fatalf("Reconcile default config: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "team-clean", Name: naming.JuiceFSMaskConfigMapName}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected NO workspace-jfs-mask when storage.csiConfigMasks is empty, got err=%v", err)
+	}
+	gotNS := &corev1.Namespace{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "team-clean"}, gotNS); err != nil {
+		t.Fatal(err)
+	}
+	if got := gotNS.Labels[naming.LabelObservabilityEnabled]; got != "" {
+		t.Fatalf("obs.scclabs.dev/enabled must NOT be set when integrations.metricsTenant=false, got %q", got)
+	}
+
+	// 2. Configured storage.csiConfigMasks creates the configured immutable mask ConfigMap.
+	maskCfg, err := platform.Parse([]byte("storage:\n  csiConfigMasks:\n    - provisioner: csi.juicefs.com\n      configMapName: custom-csi-mask\n      mountSubPath: .config\n      maskFileName: blank\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ensureCSIMaskConfigMaps(ctx, ws, maskCfg, "team-clean"); err != nil {
+		t.Fatalf("ensureCSIMaskConfigMaps: %v", err)
+	}
+	gotMask := &corev1.ConfigMap{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "team-clean", Name: "custom-csi-mask"}, gotMask); err != nil {
+		t.Fatalf("expected custom-csi-mask ConfigMap: %v", err)
+	}
+	if gotMask.Immutable == nil || !*gotMask.Immutable || gotMask.Data["blank"] != "" {
+		t.Fatalf("unexpected mask ConfigMap: immutable=%v data=%v", gotMask.Immutable, gotMask.Data)
+	}
+
+	// 3. projectObservabilityStatus: disabled skips MetricsTenant lookup; enabled preserves GrafanaLoginSecret-only status.
+	mtMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{metricsTenantGVK.GroupVersion()})
+	mtMapper.Add(metricsTenantGVK, meta.RESTScopeNamespace)
+	mtObj := metricsTenantObject()
+	mtObj.SetNamespace("team-obs")
+	mtObj.SetName(singletonCRName)
+	mtObj.Object["status"] = map[string]any{
+		"phase": "Provisioning",
+		"grafana": map[string]any{
+			"loginSecret": "grafana-login-only",
+		},
+	}
+	mtGetCalls := 0
+	mtClient := fake.NewClientBuilder().WithScheme(s).WithObjects(mtObj).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == metricsTenantGVK {
+					mtGetCalls++
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+	disabledCfg := &platform.Config{}
+	if st, _, err := projectObservabilityStatus(ctx, mtClient, mtMapper, disabledCfg, "team-obs"); err != nil || st != nil {
+		t.Fatalf("expected nil status when metricsTenant disabled, got st=%+v err=%v", st, err)
+	}
+	if mtGetCalls != 0 {
+		t.Fatalf("expected 0 MetricsTenant GETs when integrations.metricsTenant=false, got %d", mtGetCalls)
+	}
+
+	enabledCfg := &platform.Config{Integrations: platform.IntegrationsConfig{MetricsTenant: true}}
+	st, pending, err := projectObservabilityStatus(ctx, mtClient, mtMapper, enabledCfg, "team-obs")
+	if err != nil || !pending || st == nil || st.GrafanaLoginSecret != "grafana-login-only" {
+		t.Fatalf("GrafanaLoginSecret-only status must NOT be dropped as nil: st=%+v pending=%v err=%v", st, pending, err)
+	}
+
+	// 4. NamespaceObservabilityReconciler: projects obs.scclabs.dev/enabled=true, no 2s polling requeue, enforces reserved/missing NS.
+	obsNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-obs"}}
+	obsNO := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "team-obs", Generation: 1}}
+	sysNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ingress-nginx"}}
+	sysNO := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "ingress-nginx", Generation: 1}}
+	missingNO := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "gone-ns", Generation: 1}}
+	obsCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data:       map[string]string{platform.ConfigKey: "integrations:\n  metricsTenant: true\nnetwork:\n  allowedEgressNamespaces: [ingress-nginx]\n"},
+	}
+	cObs := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(obsNO, sysNO, missingNO).
+		WithObjects(obsCM, obsNS, obsNO, sysNS, sysNO, missingNO, mtObj.DeepCopy()).Build()
+	obsRec := &NamespaceObservabilityReconciler{
+		Client:     cObs,
+		APIReader:  cObs,
+		RESTMapper: mtMapper,
+		Config:     &platform.Loader{Reader: cObs, Namespace: "workspace-system"},
+	}
+	res, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-obs", Name: singletonCRName}})
+	if err != nil {
+		t.Fatalf("NamespaceObservability Reconcile: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("NamespaceObservability must NOT emit 2s polling requeue, got %v", res.RequeueAfter)
+	}
+	gotObsNS := &corev1.Namespace{}
+	_ = cObs.Get(ctx, types.NamespacedName{Name: "team-obs"}, gotObsNS)
+	if gotObsNS.Labels[naming.LabelObservabilityEnabled] != valueTrue {
+		t.Fatalf("expected obs.scclabs.dev/enabled=true on standalone Namespace, got %+v", gotObsNS.Labels)
+	}
+
+	// Reserved system namespace rejected (#10 Bug #8).
+	if _, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ingress-nginx", Name: singletonCRName}}); err != nil {
+		t.Fatalf("Reconcile reserved system NS: %v", err)
+	}
+	gotSysNO := &v1.NamespaceObservability{}
+	_ = cObs.Get(ctx, types.NamespacedName{Namespace: "ingress-nginx", Name: singletonCRName}, gotSysNO)
+	if cond := meta.FindStatusCondition(gotSysNO.Status.Conditions, v1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonReservedNamespace {
+		t.Fatalf("expected Ready=False (ReservedNamespace), got %+v", cond)
+	}
+
+	// Missing namespace rejected.
+	if _, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "gone-ns", Name: singletonCRName}}); err != nil {
+		t.Fatalf("Reconcile missing NS: %v", err)
+	}
+	gotMissingNO := &v1.NamespaceObservability{}
+	_ = cObs.Get(ctx, types.NamespacedName{Namespace: "gone-ns", Name: singletonCRName}, gotMissingNO)
+	if cond := meta.FindStatusCondition(gotMissingNO.Status.Conditions, v1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonNamespaceNotFound {
+		t.Fatalf("expected Ready=False (NamespaceNotFound), got %+v", cond)
+	}
+}
+
+// Bug #3: Workspace DeletionRetain strips Workspace/Kueue governance labels so
+// retained Namespaces are never deadlocked without LocalQueues, while detaching
+// NamespaceNetwork & NamespaceQuota into active standalone CRs so isolation and
+// quota never drop.
+func TestWorkspaceDeletionRetainGovernanceConsistencyBug3(t *testing.T) {
+	s := controllerUnitScheme(t)
+	ctx := t.Context()
+	const wsName = "team-retain-clean"
+
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: wsName, UID: "uid-ret"},
+		Spec:       v1.WorkspaceSpec{DeletionPolicy: v1.DeletionRetain},
+	}
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: wsName,
+			Labels: map[string]string{
+				"custom-user-label":              "preserve-me",
+				naming.LabelManagedBy:            naming.ManagedBy,
+				naming.LabelWorkspace:            wsName,
+				naming.LabelKueueManaged:         valueTrue,
+				naming.LabelWebhookMutate:        valueTrue,
+				naming.LabelSecurityPolicy:       naming.SecurityPolicyEnforce,
+				naming.LabelInstanceTypePolicy:   string(v1.InstanceTypePolicyStrict),
+				naming.LabelNetworkIsolated:      valueTrue,
+				naming.LabelObservabilityEnabled: valueTrue,
+			},
+			Annotations: map[string]string{
+				naming.AnnotationTrashRetention: "72h",
+			},
+		},
+	}
+	ownerRef := []metav1.OwnerReference{workspaceOwnerRef(ws)}
+	nn := &v1.NamespaceNetwork{
+		ObjectMeta: metav1.ObjectMeta{Name: wsName, Labels: workspaceLabels(ws), OwnerReferences: ownerRef},
+	}
+	nq := &v1.NamespaceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: wsName, Labels: workspaceLabels(ws), OwnerReferences: ownerRef},
+	}
+	nqueue := &v1.NamespaceQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: wsName, Labels: workspaceLabels(ws), OwnerReferences: ownerRef},
+	}
+	nacc := &v1.NamespaceAccess{
+		ObjectMeta: metav1.ObjectMeta{Name: wsName, Labels: workspaceLabels(ws), OwnerReferences: ownerRef},
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(ws, ns, nn, nq, nqueue, nacc).Build()
+	r := &WorkspaceReconciler{Client: fc, APIReader: fc, Scheme: s}
+
+	// Pass 1 deletes NamespaceQueue and NamespaceAccess and waits until they disappear.
+	done, err := r.finalize(ctx, ws, &platform.Config{}, wsName)
+	if err != nil {
+		t.Fatalf("finalize pass 1: %v", err)
+	}
+	if done {
+		t.Fatal("expected finalize pass 1 to wait for deleted NamespaceQueue/NamespaceAccess")
+	}
+	// Pass 2 completes retain cleanup: strips Workspace/Kueue labels and detaches NamespaceNetwork/NamespaceQuota.
+	done, err = r.finalize(ctx, ws, &platform.Config{}, wsName)
+	if err != nil || !done {
+		t.Fatalf("finalize pass 2: done=%v err=%v", done, err)
+	}
+
+	gotNS := &corev1.Namespace{}
+	if err := fc.Get(ctx, types.NamespacedName{Name: wsName}, gotNS); err != nil {
+		t.Fatalf("retained NS must still exist: %v", err)
+	}
+	if gotNS.Labels["custom-user-label"] != "preserve-me" {
+		t.Fatalf("custom user label lost on retain: %+v", gotNS.Labels)
+	}
+	if gotNS.Labels[naming.LabelNetworkIsolated] != valueTrue {
+		t.Fatalf("LabelNetworkIsolated should be preserved alongside detached NamespaceNetwork: %+v", gotNS.Labels)
+	}
+	for _, stripped := range []string{
+		naming.LabelWorkspace, naming.LabelKueueManaged, naming.LabelWebhookMutate,
+		naming.LabelInstanceTypePolicy, naming.LabelSecurityPolicy, naming.LabelObservabilityEnabled,
+	} {
+		if _, exists := gotNS.Labels[stripped]; exists {
+			t.Fatalf("expected governance label %s stripped on DeletionRetain, got %+v", stripped, gotNS.Labels)
+		}
+	}
+
+	// NamespaceQueue and NamespaceAccess were deleted.
+	if err := fc.Get(ctx, types.NamespacedName{Name: wsName}, &v1.NamespaceQueue{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected NamespaceQueue deleted on DeletionRetain, got %v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Name: wsName}, &v1.NamespaceAccess{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected NamespaceAccess deleted on DeletionRetain, got %v", err)
+	}
+
+	// NamespaceNetwork and NamespaceQuota remain alive and detached (no OwnerReference or LabelWorkspace).
+	gotNN := &v1.NamespaceNetwork{}
+	if err := fc.Get(ctx, types.NamespacedName{Name: wsName}, gotNN); err != nil {
+		t.Fatalf("expected NamespaceNetwork retained: %v", err)
+	}
+	if len(gotNN.OwnerReferences) != 0 || gotNN.Labels[naming.LabelWorkspace] != "" {
+		t.Fatalf("expected detached NamespaceNetwork, got owners=%+v labels=%+v", gotNN.OwnerReferences, gotNN.Labels)
+	}
+	gotNQ := &v1.NamespaceQuota{}
+	if err := fc.Get(ctx, types.NamespacedName{Name: wsName}, gotNQ); err != nil {
+		t.Fatalf("expected NamespaceQuota retained: %v", err)
+	}
+	if len(gotNQ.OwnerReferences) != 0 || gotNQ.Labels[naming.LabelWorkspace] != "" {
+		t.Fatalf("expected detached NamespaceQuota, got owners=%+v labels=%+v", gotNQ.OwnerReferences, gotNQ.Labels)
+	}
+}
+
+// Deliverable 1: Create-then-cached-Get NotFound race sets Reconciling (not Failed),
+// C-10 syncs InstanceTypePolicy into child NamespaceQueue, D-3 watches shared sources,
+// StorageClass watch only enqueues storagePools quotas, child watch predicate filters noise,
+// and finalizer-less delete cleans up Workspace metrics.
+func TestWorkspaceCreateThenCachedGetRaceInstanceTypePolicyAndPredicates(t *testing.T) {
+	s := controllerUnitScheme(t)
+	ctx := t.Context()
+
+	// 1. Create-then-cached-Get race + C-10 InstanceTypePolicy sync.
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-race", UID: "uid-race", Generation: 1},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{InstanceTypePolicy: v1.InstanceTypePolicyOptional},
+		},
+	}
+	hideQuotaOnce := true
+	fc := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(
+		ws, &v1.NamespaceQuota{}, &v1.NamespaceNetwork{}, &v1.NamespaceQueue{},
+	).WithObjects(ws).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*v1.NamespaceQuota); ok && hideQuotaOnce {
+				// Simulate cache lag on the Get immediately after Apply.
+				var probe v1.NamespaceQuota
+				if cl.Get(ctx, key, &probe) == nil {
+					hideQuotaOnce = false
+					return apierrors.NewNotFound(schema.GroupResource{Group: v1.GroupVersion.Group, Resource: "namespacequotas"}, key.Name)
+				}
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	r := &WorkspaceReconciler{Client: fc, APIReader: fc, Scheme: s}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-race"}}); err != nil {
+		t.Fatalf("create-then-cached-Get race must NOT fail reconcile, got %v", err)
+	}
+	gotWS := &v1.Workspace{}
+	_ = fc.Get(ctx, types.NamespacedName{Name: "team-race"}, gotWS)
+	if gotWS.Status.Phase == "Failed" {
+		t.Fatalf("expected Pending/Reconciling instead of Failed on cache lag, got %+v", gotWS.Status)
+	}
+	if cond := meta.FindStatusCondition(gotWS.Status.Conditions, v1.ConditionQuota); cond == nil || cond.Reason != "Reconciling" {
+		t.Fatalf("expected Quota condition Reconciling on cache lag, got %+v", cond)
+	}
+	gotQueue := &v1.NamespaceQueue{}
+	if err := fc.Get(ctx, types.NamespacedName{Name: "team-race"}, gotQueue); err != nil {
+		t.Fatalf("expected child NamespaceQueue: %v", err)
+	}
+	if gotQueue.Spec.InstanceTypePolicy != v1.InstanceTypePolicyOptional {
+		t.Fatalf("C-10: expected NamespaceQueue.Spec.InstanceTypePolicy=Optional, got %q", gotQueue.Spec.InstanceTypePolicy)
+	}
+
+	// 2. Finalizer-less delete cleans up Workspace metrics.
+	nowMeta := metav1.Now()
+	wsNoFin := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-nofin", DeletionTimestamp: &nowMeta, Finalizers: []string{"other.io/keep"}},
+	}
+	fcNoFin := fake.NewClientBuilder().WithScheme(s).WithObjects(wsNoFin).Build()
+	rNoFin := &WorkspaceReconciler{Client: fcNoFin, APIReader: fcNoFin, Scheme: s}
+	if _, err := rNoFin.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-nofin"}}); err != nil {
+		t.Fatalf("finalizer-less delete reconcile: %v", err)
+	}
+	if _, ok := gatherControllerMetric(t, "workspace_ready", map[string]string{"workspace": "team-nofin"}); ok {
+		t.Fatal("expected workspace_ready metric removed on finalizer-less delete")
+	}
+
+	// 3. StorageClass watch filter only enqueues NamespaceQuotas with spec.storagePools.
+	qWithPools := &v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: "ns-with-pools"}, Spec: v1.NamespaceQuotaSpec{StoragePools: []string{"fast"}}}
+	qNoPools := &v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: "ns-no-pools"}}
+	fcSC := fake.NewClientBuilder().WithScheme(s).WithObjects(qWithPools, qNoPools).Build()
+	reqs := namespaceQuotaStoragePoolRequests(ctx, fcSC)
+	if len(reqs) != 1 || reqs[0].Name != "ns-with-pools" {
+		t.Fatalf("StorageClass watch filter expected [ns-with-pools], got %+v", reqs)
+	}
+
+	// 4. D-3 shared ConfigMap/Secret watch predicates.
+	r.updateSharedSourceWatchSets(&platform.Config{
+		SharedResources: platform.SharedResourcesConfig{
+			ConfigMaps: []platform.SharedObjectRef{{Name: "corp-ca"}},
+			Secrets:    []platform.SharedObjectRef{{Name: "corp-pull"}},
+		},
+	})
+	cmPred := r.platformOrSharedConfigMapPredicate("workspace-system")
+	caOld := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "corp-ca", Namespace: "workspace-system"}, Data: map[string]string{"ca.crt": "v1"}}
+	caNew := caOld.DeepCopy()
+	caNew.Data["ca.crt"] = "v2"
+	if !cmPred.Update(event.UpdateEvent{ObjectOld: caOld, ObjectNew: caNew}) {
+		t.Fatal("shared ConfigMap predicate must fire when data rotates")
+	}
+	if cmPred.Update(event.UpdateEvent{ObjectOld: caOld, ObjectNew: caOld.DeepCopy()}) {
+		t.Fatal("shared ConfigMap predicate must ignore no-op update")
+	}
+	secPred := r.sharedSourceSecretPredicate("workspace-system")
+	secOld := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "corp-pull", Namespace: "workspace-system"}, Data: map[string][]byte{"k": []byte("v1")}}
+	secNew := secOld.DeepCopy()
+	secNew.Data["k"] = []byte("v2")
+	if !secPred.Update(event.UpdateEvent{ObjectOld: secOld, ObjectNew: secNew}) {
+		t.Fatal("shared Secret predicate must fire when data rotates")
+	}
+
+	// 5. Workspace child watch predicate ignores no-op updates and passes Ready/AllocatedGPUs changes.
+	cPred := workspaceChildWatchPredicate()
+	qOld := &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: "team-race", OwnerReferences: []metav1.OwnerReference{workspaceOwnerRef(ws)}}}
+	qSame := qOld.DeepCopy()
+	qSame.ResourceVersion = "99"
+	if cPred.Update(event.UpdateEvent{ObjectOld: qOld, ObjectNew: qSame}) {
+		t.Fatal("child watch predicate must ignore resourceVersion-only update")
+	}
+	qReady := qOld.DeepCopy()
+	setReadyCondition(&qReady.Status.Conditions, 1, metav1.ConditionTrue, reasonApplied, "ok")
+	if !cPred.Update(event.UpdateEvent{ObjectOld: qOld, ObjectNew: qReady}) {
+		t.Fatal("child watch predicate must pass Ready condition transition")
+	}
+}
+
+// Deliverable 1: Verify 0 steady-state API writes across Workspace (full + status-only
+// fast path), NamespaceNetwork, NamespaceQuota, and NamespaceObservability reconcilers.
+func TestSteadyStateZeroAPIWritesAcrossTenantControllers(t *testing.T) {
+	s := controllerUnitScheme(t)
+	ctx := t.Context()
+
+	var writes int
+	countWrites := interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			writes++
+			return cl.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			writes++
+			return cl.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			writes++
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			writes++
+			return cl.Delete(ctx, obj, opts...)
+		},
+		Apply: func(ctx context.Context, cl client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+			writes++
+			return cl.Apply(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			writes++
+			return cl.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			writes++
+			return cl.SubResource(subResourceName).Update(ctx, obj, opts...)
+		},
+	}
+
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data:       map[string]string{platform.ConfigKey: "observability:\n  grafanaURL: https://grafana.example.com\n"},
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-zero"}}
+	nn := &v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: "team-zero", Generation: 1}}
+	nq := &v1.NamespaceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-zero", Generation: 1},
+		Spec:       v1.NamespaceQuotaSpec{Quota: v1.WorkspaceQuota{MaxPods: 10}},
+	}
+	no := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "team-zero", Generation: 1}}
+
+	fc := fake.NewClientBuilder().WithScheme(s).
+		WithTypeConverters(managedfields.NewDeducedTypeConverter()).
+		WithStatusSubresource(nn, nq, no).
+		WithObjects(cm, ns, nn, nq, no).
+		WithInterceptorFuncs(countWrites).Build()
+	loader := &platform.Loader{Reader: fc, Namespace: "workspace-system"}
+
+	// 1. NamespaceNetwork steady-state: 0 API writes.
+	netRec := &NamespaceNetworkReconciler{Client: fc, APIReader: fc, Config: loader}
+	if _, err := netRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-zero"}}); err != nil {
+		t.Fatalf("NamespaceNetwork initial: %v", err)
+	}
+	writes = 0
+	if _, err := netRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-zero"}}); err != nil {
+		t.Fatalf("NamespaceNetwork steady-state: %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 API writes on steady-state NamespaceNetwork reconcile, got %d", writes)
+	}
+
+	// 2. NamespaceQuota steady-state: 0 API writes.
+	quotaRec := &NamespaceQuotaReconciler{Client: fc, APIReader: fc, Config: loader}
+	if _, err := quotaRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-zero"}}); err != nil {
+		t.Fatalf("NamespaceQuota initial: %v", err)
+	}
+	writes = 0
+	if _, err := quotaRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-zero"}}); err != nil {
+		t.Fatalf("NamespaceQuota steady-state: %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 API writes on steady-state NamespaceQuota reconcile, got %d", writes)
+	}
+
+	// 3. NamespaceObservability steady-state: 0 API writes.
+	obsRec := &NamespaceObservabilityReconciler{Client: fc, APIReader: fc, Config: loader}
+	if _, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-zero", Name: singletonCRName}}); err != nil {
+		t.Fatalf("NamespaceObservability initial: %v", err)
+	}
+	writes = 0
+	if _, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-zero", Name: singletonCRName}}); err != nil {
+		t.Fatalf("NamespaceObservability steady-state: %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 API writes on steady-state NamespaceObservability reconcile, got %d", writes)
+	}
+
+	// 4. WorkspaceReconciler steady-state (both full reconcile and status-only fast path): 0 API writes!
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ws-zero", UID: "uid-ws-zero", Generation: 1},
+		Spec:       v1.WorkspaceSpec{Quota: v1.WorkspaceQuota{MaxPods: 8}},
+	}
+	fcWS := fake.NewClientBuilder().WithScheme(s).
+		WithTypeConverters(managedfields.NewDeducedTypeConverter()).
+		WithStatusSubresource(ws, &v1.NamespaceQuota{}, &v1.NamespaceNetwork{}, &v1.NamespaceQueue{}).
+		WithObjects(cm.DeepCopy(), ws).
+		WithInterceptorFuncs(countWrites).Build()
+	wsRec := &WorkspaceReconciler{
+		Client:    fcWS,
+		APIReader: fcWS,
+		Scheme:    s,
+		Config:    &platform.Loader{Reader: fcWS, Namespace: "workspace-system"},
+	}
+	wsReq := ctrl.Request{NamespacedName: types.NamespacedName{Name: "ws-zero"}}
+	if _, err := wsRec.Reconcile(ctx, wsReq); err != nil {
+		t.Fatalf("Workspace initial reconcile: %v", err)
+	}
+	// Mark child CRs Ready so Workspace converges to Running.
+	for _, child := range []client.Object{&v1.NamespaceQuota{}, &v1.NamespaceNetwork{}, &v1.NamespaceQueue{}} {
+		if err := fcWS.Get(ctx, types.NamespacedName{Name: "ws-zero"}, child); err != nil {
+			t.Fatalf("get child %T: %v", child, err)
+		}
+		switch c := child.(type) {
+		case *v1.NamespaceQuota:
+			c.Status.ObservedGeneration = c.Generation
+			setReadyCondition(&c.Status.Conditions, c.Generation, metav1.ConditionTrue, reasonApplied, "ok")
+		case *v1.NamespaceNetwork:
+			c.Status.ObservedGeneration = c.Generation
+			setReadyCondition(&c.Status.Conditions, c.Generation, metav1.ConditionTrue, reasonApplied, "ok")
+		case *v1.NamespaceQueue:
+			c.Status.ObservedGeneration = c.Generation
+			setReadyCondition(&c.Status.Conditions, c.Generation, metav1.ConditionTrue, reasonApplied, "ok")
+		}
+		if err := fcWS.Status().Update(ctx, child); err != nil {
+			t.Fatalf("update child %T status: %v", child, err)
+		}
+	}
+	if _, err := wsRec.Reconcile(ctx, wsReq); err != nil {
+		t.Fatalf("Workspace converge reconcile: %v", err)
+	}
+
+	// Steady-state full reconcile: 0 API writes.
+	writes = 0
+	if _, err := wsRec.Reconcile(ctx, wsReq); err != nil {
+		t.Fatalf("Workspace steady-state full reconcile: %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 API writes on steady-state Workspace full reconcile, got %d", writes)
+	}
+
+	// Steady-state fast status-only path (triggered by child status event): 0 API writes.
+	wsRec.markStatusOnly("ws-zero")
+	writes = 0
+	if _, err := wsRec.Reconcile(ctx, wsReq); err != nil {
+		t.Fatalf("Workspace steady-state status-only reconcile: %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 API writes on steady-state Workspace status-only reconcile, got %d", writes)
 	}
 }

@@ -13,9 +13,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -107,7 +109,7 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	hc, err := harbor.NewClient(harbor.Config{
+	hc, err := harbor.NewClientWithOptions(harbor.Config{
 		URL:                 srv.URL,
 		Username:            "admin",
 		Password:            "pw",
@@ -115,13 +117,14 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 		PublicProject:       "library",
 		RobotTTL:            30 * 24 * time.Hour,
 		RotationGracePeriod: 10 * time.Minute,
-	})
+	}, harbor.Options{AllowInsecureHTTP: true})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
 
 	sch := runtime.NewScheme()
 	_ = corev1.AddToScheme(sch)
+	_ = networkingv1.AddToScheme(sch)
 	_ = v1.AddToScheme(sch)
 
 	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-a", UID: "ws-uid-1"}}
@@ -131,7 +134,7 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "existing-secret"}},
 	}
 
-	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(ws, ns, sa).Build()
+	fc := fake.NewClientBuilder().WithScheme(sch).WithTypeConverters(managedfields.NewDeducedTypeConverter()).WithObjects(ws, ns, sa).Build()
 	r := &WorkspaceReconciler{
 		Client:    fc,
 		APIReader: fc,
@@ -183,14 +186,22 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 	if err := fc.Get(ctx, types.NamespacedName{Name: "team-a-build"}, buildNS); err != nil {
 		t.Fatalf("build namespace missing: %v", err)
 	}
-	for _, k := range []string{
-		"pod-security.kubernetes.io/enforce",
-		"pod-security.kubernetes.io/audit",
-		"pod-security.kubernetes.io/warn",
-	} {
-		if got := buildNS.Labels[k]; got != "baseline" {
-			t.Fatalf("build namespace label %s = %q, want baseline", k, got)
-		}
+	if got := buildNS.Labels[naming.LabelBuildFor]; got != "team-a" {
+		t.Fatalf("build namespace %s = %q, want team-a", naming.LabelBuildFor, got)
+	}
+	if got := buildNS.Labels[naming.LabelWorkspace]; got != "" {
+		t.Fatalf("build namespace must not carry %s, got %q", naming.LabelWorkspace, got)
+	}
+	buildSA := &corev1.ServiceAccount{}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: defaultServiceAccount}, buildSA); err != nil {
+		t.Fatalf("build namespace default SA missing: %v", err)
+	}
+	if buildSA.AutomountServiceAccountToken == nil || *buildSA.AutomountServiceAccountToken {
+		t.Fatalf("build namespace default SA automountServiceAccountToken = %v, want false", buildSA.AutomountServiceAccountToken)
+	}
+	buildNP := &networkingv1.NetworkPolicy{}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: buildNetworkPolicyName}, buildNP); err != nil {
+		t.Fatalf("build namespace isolation NetworkPolicy missing: %v", err)
 	}
 
 	// Verify default SA has both existing-secret and workspace-registry-pull.
@@ -329,12 +340,13 @@ func TestRegistryProviderInterfaceMetricsAndConflictEvents(t *testing.T) {
 
 	sch := runtime.NewScheme()
 	_ = corev1.AddToScheme(sch)
+	_ = networkingv1.AddToScheme(sch)
 	_ = v1.AddToScheme(sch)
 
 	const nsName = "reg-metric-ns"
 	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: nsName, UID: "uid-reg-m"}}
 	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: nsName}}
-	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(ws, sa).Build()
+	fc := fake.NewClientBuilder().WithScheme(sch).WithTypeConverters(managedfields.NewDeducedTypeConverter()).WithObjects(ws, sa).Build()
 	rec := events.NewFakeRecorder(16)
 	r := &WorkspaceReconciler{
 		Client:    fc,
@@ -353,14 +365,24 @@ func TestRegistryProviderInterfaceMetricsAndConflictEvents(t *testing.T) {
 		t.Fatalf("typed-nil Harbor provider should be ignored safely, got %v", err)
 	}
 
-	// 2. Provision via custom registry.Provider records robot expiry metric.
-	if _, err := r.reconcileRegistry(ctx, ws, nsName); err != nil {
+	// 2. Provision via custom registry.Provider records robot expiry timestamp metric and proactive rotation requeue.
+	requeue, err := r.reconcileRegistry(ctx, ws, nsName)
+	if err != nil {
 		t.Fatalf("reconcileRegistry via custom Provider: %v", err)
 	}
-	if val, ok := gatherControllerMetric(t, "workspace_registry_robot_expiry_seconds", map[string]string{
+	if requeue <= 0 {
+		t.Fatalf("expected positive proactive robot rotation requeue, got %v", requeue)
+	}
+	wantExp := float64(clock.Add(24 * time.Hour).Unix())
+	if val, ok := gatherControllerMetric(t, "workspace_registry_robot_expiry_timestamp_seconds", map[string]string{
 		"namespace": nsName, "secret": naming.RegistryPullSecretName,
-	}); !ok || val != float64((24*time.Hour).Seconds()) {
-		t.Fatalf("expected robot expiry metric = 86400, got val=%v ok=%v", val, ok)
+	}); !ok || val != wantExp {
+		t.Fatalf("expected robot expiry timestamp metric = %v, got val=%v ok=%v", wantExp, val, ok)
+	}
+	if _, ok := gatherControllerMetric(t, "workspace_registry_robot_expiry_seconds", map[string]string{
+		"namespace": nsName, "secret": naming.RegistryPullSecretName,
+	}); !ok {
+		t.Fatalf("expected robot expiry seconds metric to be recorded")
 	}
 
 	// 3. Advance clock 21h into rotation window and inject CreateRobot error -> failure counter increments!

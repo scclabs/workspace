@@ -1,7 +1,10 @@
 package metrics
 
 import (
+	"fmt"
+	"math"
 	"testing"
+	"time"
 
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -212,6 +215,18 @@ func TestRegistryWebhookAndModularMetrics(t *testing.T) {
 	assertMetric(t, "workspace_registry_robot_expiry_seconds", map[string]string{
 		"namespace": "team-b", "secret": "workspace-registry-pull",
 	}, 86400)
+	ts, ok := gatherMetricValue(t, "workspace_registry_robot_expiry_timestamp_seconds", map[string]string{
+		"namespace": "team-b", "secret": "workspace-registry-pull",
+	})
+	if !ok || math.Abs(ts-(float64(time.Now().Unix())+86400)) > 5 {
+		t.Fatalf("workspace_registry_robot_expiry_timestamp_seconds = (%v, %v), want ~now+86400", ts, ok)
+	}
+
+	exactExpiry := time.Date(2030, time.January, 15, 12, 0, 0, 0, time.UTC)
+	ObserveRegistryRobotExpiryAt("team-b", "workspace-registry-pull", exactExpiry)
+	assertMetric(t, "workspace_registry_robot_expiry_timestamp_seconds", map[string]string{
+		"namespace": "team-b", "secret": "workspace-registry-pull",
+	}, float64(exactExpiry.Unix()))
 
 	IncRegistryRotationFailure("team-b", "workspace-registry-pull")
 	IncRegistryRotationFailure("team-b", "workspace-registry-pull")
@@ -222,6 +237,9 @@ func TestRegistryWebhookAndModularMetrics(t *testing.T) {
 	DeleteRegistryRobotMetrics("team-b", "workspace-registry-pull")
 	if got := gatherSeriesCount(t, "workspace_registry_robot_expiry_seconds"); got != 0 {
 		t.Fatalf("workspace_registry_robot_expiry_seconds not deleted: count = %d", got)
+	}
+	if got := gatherSeriesCount(t, "workspace_registry_robot_expiry_timestamp_seconds"); got != 0 {
+		t.Fatalf("workspace_registry_robot_expiry_timestamp_seconds not deleted: count = %d", got)
 	}
 	if got := gatherSeriesCount(t, "workspace_registry_rotation_failures_total"); got != 0 {
 		t.Fatalf("workspace_registry_rotation_failures_total not deleted: count = %d", got)
@@ -243,5 +261,104 @@ func TestRegistryWebhookAndModularMetrics(t *testing.T) {
 	DeleteModularReady("NamespaceNetwork", "team-c")
 	if got := gatherSeriesCount(t, "workspace_modular_ready"); got != 0 {
 		t.Fatalf("workspace_modular_ready not deleted: count = %d", got)
+	}
+}
+
+func TestCompactCardinalityMode(t *testing.T) {
+	t.Cleanup(func() {
+		SetCardinalityMode(false)
+		DeleteWorkspace("ws-compact")
+		DeleteNamespaceQueue("ns-compact")
+	})
+
+	// Seed series in full mode, then switch to compact mode -> per-family series cleared.
+	SetCardinalityMode(false)
+	ObserveWorkspace("ws-compact", true, map[string]int32{"h800-rdma": 8})
+	ObserveNamespaceQueue("ns-compact", true, false, map[QueueAllocKey]int32{
+		{Family: "h800-rdma", QueueClass: "OnDemand"}: 8,
+	})
+	if got := gatherSeriesCount(t, "workspace_compute_guaranteed_gpus"); got != 1 {
+		t.Fatalf("full mode workspace_compute_guaranteed_gpus count = %d, want 1", got)
+	}
+	if got := gatherSeriesCount(t, "workspace_queue_allocated_gpus"); got != 1 {
+		t.Fatalf("full mode workspace_queue_allocated_gpus count = %d, want 1", got)
+	}
+
+	SetCardinalityMode(true)
+	if !IsCompactCardinality() {
+		t.Fatal("expected IsCompactCardinality() == true")
+	}
+	if got := gatherSeriesCount(t, "workspace_compute_guaranteed_gpus"); got != 0 {
+		t.Fatalf("compact mode should clear workspace_compute_guaranteed_gpus, got %d", got)
+	}
+	if got := gatherSeriesCount(t, "workspace_queue_allocated_gpus"); got != 0 {
+		t.Fatalf("compact mode should clear workspace_queue_allocated_gpus, got %d", got)
+	}
+
+	// Observing under compact mode preserves summary gauges and skips per-family gauges.
+	ObserveWorkspace("ws-compact", true, map[string]int32{"h800-rdma": 16})
+	ObserveNamespaceQueue("ns-compact", true, true, map[QueueAllocKey]int32{
+		{Family: "h800-rdma", QueueClass: "OnDemand"}: 16,
+	})
+	assertMetric(t, "workspace_ready", map[string]string{"workspace": "ws-compact"}, 1)
+	assertMetric(t, "workspace_queue_ready", map[string]string{"namespace": "ns-compact"}, 1)
+	assertMetric(t, "workspace_queue_suspended", map[string]string{"namespace": "ns-compact"}, 1)
+	if got := gatherSeriesCount(t, "workspace_compute_guaranteed_gpus"); got != 0 {
+		t.Fatalf("compact mode should skip workspace_compute_guaranteed_gpus, got %d", got)
+	}
+	if got := gatherSeriesCount(t, "workspace_queue_allocated_gpus"); got != 0 {
+		t.Fatalf("compact mode should skip workspace_queue_allocated_gpus, got %d", got)
+	}
+}
+
+func BenchmarkObserveNamespaceQueue_10000(b *testing.B) {
+	const count = 10000
+	names := make([]string, count)
+	alloc := map[QueueAllocKey]int32{
+		{Family: "h800-rdma", QueueClass: "OnDemand"}: 8,
+		{Family: "5090", QueueClass: "Spot"}:          4,
+	}
+	for i := range count {
+		names[i] = fmt.Sprintf("bench-ns-%05d", i)
+		ObserveNamespaceQueue(names[i], true, false, alloc)
+	}
+	defer func() {
+		for _, ns := range names {
+			DeleteNamespaceQueue(ns)
+		}
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		ObserveNamespaceQueue(names[i%count], true, false, alloc)
+		i++
+	}
+}
+
+func BenchmarkObserveWorkspace_10000(b *testing.B) {
+	const count = 10000
+	names := make([]string, count)
+	guarantees := map[string]int32{
+		"h800-rdma": 8,
+		"5090":      4,
+	}
+	for i := range count {
+		names[i] = fmt.Sprintf("bench-ws-%05d", i)
+		ObserveWorkspace(names[i], true, guarantees)
+	}
+	defer func() {
+		for _, ws := range names {
+			DeleteWorkspace(ws)
+		}
+	}()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		ObserveWorkspace(names[i%count], true, guarantees)
+		i++
 	}
 }

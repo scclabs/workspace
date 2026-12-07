@@ -1,8 +1,45 @@
 ## Deployment profile:
-## - "ai" (default): Full multi-tenant GPU/AI operator (ResourcePool, Kueue, DevBox/platform suite).
-## - "basic": Generic Kubernetes + open-source AI training/inference (PyTorchJob, Ray, JobSet, LWS, vLLM).
-##   Disables ResourcePool/Kueue controllers and DevBox/kubeport coupling, defaults instanceTypePolicy to Optional.
+## - "ai" (default): Full multi-tenant GPU/AI operator (ResourcePool, Kueue, Strict InstanceType default).
+## - "basic": Generic Kubernetes mode. Disables ResourcePool/Kueue controllers and forces all
+##   optional/AI integrations off, defaulting instanceTypePolicy to Optional.
 profile: ai
+
+## Opt-in integrations with sibling and third-party Kubernetes projects.
+## All toggles default to false so workspace has zero hard coupling out of the box.
+## Setting profile=basic forces all optional/AI integrations off.
+integrations:
+  ## DevBox CR integration (devbox-policy, devbox-image-policy, DevBox RBAC aggregation,
+  ## devbox-system trusted SA/controller namespace, platform.config.integrations.devbox).
+  devbox:
+    enabled: false
+  ## Node overlay-nri integration (overlay.nri.scclabs.dev/* VAP guards and
+  ## platform.config.integrations.overlayNRI).
+  overlayNRI:
+    enabled: false
+  ## JuiceFS CSI .config mask integration (workspace-jfs-mask ConfigMap protection,
+  ## PVC/StorageClass webhook RBAC, default JuiceFS entry in platform.config.storage.csiConfigMasks).
+  juicefsMask:
+    enabled: false
+  ## Observability MetricsTenant integration (obs.scclabs.dev metricstenants RBAC and
+  ## platform.config.integrations.metricsTenant).
+  metricsTenant:
+    enabled: false
+  ## Kubeflow Training Operator & Trainer CRDs (kubeflow.org, trainer.kubeflow.org)
+  ## in aggregated RBAC, webhook rules, workload-queue-policy, and manager-role.
+  kubeflow:
+    enabled: false
+  ## KubeRay CRDs (ray.io: RayJob, RayCluster).
+  ray:
+    enabled: false
+  ## Kubernetes JobSet CRDs (jobset.x-k8s.io: JobSet).
+  jobset:
+    enabled: false
+  ## LeaderWorkerSet CRDs (leaderworkerset.x-k8s.io: LeaderWorkerSet).
+  lws:
+    enabled: false
+  ## Agent Sandbox CRDs (agents.x-k8s.io, extensions.agents.x-k8s.io).
+  agents:
+    enabled: false
 
 ## Kueue queue/cohort/flavor projection (null inherits profile: true for ai, false for basic).
 kueue:
@@ -51,7 +88,20 @@ manager:
     # tag: ""
     pullPolicy: IfNotPresent
 
-  ## Arguments
+  ## Scale and runtime tuning flags passed to the controller-manager.
+  kubeAPIQPS: 100
+  kubeAPIBurst: 200
+  maxConcurrentReconciles: 8
+  ## Prometheus metrics cardinality mode ("full" or "compact").
+  metricsCardinality: full
+  ## Enable HTTP/2 for webhook and metrics servers.
+  enableHTTP2: true
+  ## Enable zap development-mode logging (false = structured JSON production logging).
+  zapDevelopment: false
+  ## Go runtime soft memory limit (GOMEMLIMIT env var; set "" to omit).
+  gomemlimit: "440MiB"
+
+  ## Additional arguments appended after managed flags
   ##
   args:
     - --leader-elect
@@ -88,11 +138,11 @@ manager:
   ##
   resources:
     limits:
-      cpu: 500m
-      memory: 128Mi
+      cpu: 1000m
+      memory: 512Mi
     requests:
-      cpu: 10m
-      memory: 64Mi
+      cpu: 100m
+      memory: 128Mi
 
   ## Manager pod's affinity
   ##
@@ -158,7 +208,7 @@ rbac:
 
   ## Allow project-member-edit (workspace-edit) to open interactive pods/exec and
   ## pods/attach sessions (pods/portforward stays allowed). Set false in shared
-  ## multi-user namespaces where DevBox access should go exclusively through SSH.
+  ## multi-user namespaces where interactive shell access should go through SSH.
   allowMemberPodExec: true
 
   ## Static ClusterRoles for external kubeconfig users (workspace-external-runner
@@ -166,8 +216,8 @@ rbac:
   externalAccessRoles:
     enabled: true
     # Grant secrets CRUD to workspace-external-runner. Defaults to false so Tier 2
-    # runner kubeconfigs cannot read platform/DevBox Secrets (<devbox>-hostkey,
-    # temporary <commit>-registry); use `--role admin` for Secret management.
+    # runner kubeconfigs cannot read platform or sensitive Secrets; use `--role admin`
+    # for Secret management.
     allowSecrets: false
 
   ## Optional internal platform client ServiceAccount and RBAC bindings
@@ -182,7 +232,7 @@ rbac:
 ## used by kubectl-ws for Tier 1 (platform/global managers) and Tier 2 (tenant users).
 identity:
   # Install identity namespaces, workspace-platform-client/workspace-accounts-issuer roles,
-  # and the workspace-platform-rb-scope-policy ValidatingAdmissionPolicy.
+  # and the platform scope ValidatingAdmissionPolicies.
   enabled: true
   # Whether the chart creates the identity namespaces (set false when pre-provisioned).
   createNamespaces: true
@@ -253,42 +303,58 @@ webhook:
   # Base64 PEM CA that signed the webhook serving cert. Required when
   # certManager.enabled=false (cert-manager injects it otherwise).
   caBundle: ""
-  # Failure policy for the Pod mutating webhook (Fail or Ignore).
+  # Failure policy for the mutating webhooks (Fail or Ignore).
   failurePolicy: Fail
 
 ## ValidatingAdmissionPolicy rules enforced on Workspace-managed namespaces
-## (namespaces carrying workspace.scclabs.dev/name). Requires Kubernetes 1.30+.
+## (namespaces carrying workspace.scclabs.dev/security-policy=enforce). Requires Kubernetes 1.30+.
 ##
 admissionPolicy:
   # Require DevBox resources in Workspace namespaces to specify both
   # workspace.scclabs.dev/instance-type and kueue.x-k8s.io/queue-name.
-  # Defaults to true for profile=ai and false for profile=basic when null.
+  # Only takes effect when integrations.devbox.enabled=true (null defaults to true
+  # when integrations.devbox.enabled=true, false otherwise).
   requireDevBoxInstanceTypeAndQueue: null
-  # When true, also reject DevBox resources that explicitly set spec.resources
-  # instead of relying on workspace.scclabs.dev/instance-type injection.
+  # When true (and integrations.devbox.enabled=true), reject DevBox resources that
+  # explicitly set spec.resources instead of relying on workspace.scclabs.dev/instance-type.
   forbidDevBoxExplicitResources: true
-  # Enforce multi-tenant Pod/Service security (no hostNetwork/privileged/hostPath/hostPID,
-  # PSS Baseline + volume/runtime/priority/toleration guards, 0-GPU nvidia RuntimeClass and
-  # NVIDIA_VISIBLE_DEVICES blocking, and Webhook-verified multi-node Multus/Spiderpool RDMA).
+  # Enforce multi-tenant Pod/Service/ConfigMap/Secret security (no hostNetwork/privileged/
+  # hostPath/hostPID, PSS Baseline + volume/runtime/priority/toleration guards, 0-GPU nvidia
+  # RuntimeClass and NVIDIA_VISIBLE_DEVICES blocking on Pods/ConfigMaps/Secrets,
+  # gateway.scclabs.dev/* metadata protection, trusted-workload UPDATE lock, and
+  # Webhook-verified multi-node Multus/Spiderpool RDMA).
   enforceTenantSecurityPolicy: true
   # Require standalone Pods to be admitted by Kueue (kueue.x-k8s.io/managed=true or schedulingGates)
   # so bare Pod creation cannot bypass ClusterQueue quotas if Kueue pod integration is disabled.
-  # Defaults to kueue.enabled (true for profile=ai, false for profile=basic) when null.
+  # Defaults to kueue.enabled (true for profile=ai, false for basic) when null.
   requireKueueOnStandalonePods: null
-  # Validation actions for tenant-policy, workload-queue-policy, and service-policy
+  # Validation actions for tenant-policy, job-helper-policy, config-env-policy,
+  # workload-queue-policy, and service-policy
   # (use ["Warn", "Audit"] during rollout, ["Deny"] to enforce).
   tenantPolicyActions:
     - Deny
-  # Validation actions for newly added hardening policies (pod-hardening-policy,
+  # Validation actions for hardening policies (pod-hardening-policy,
   # workload-hardening-policy, devbox-hardening-policy, secret-policy).
-  # Use ["Warn", "Audit"] during canary rollout without weakening tenantPolicyActions.
-  devboxHardeningActions:
-    - Deny
-  # ServiceAccount username prefixes exempted from tenant-policy (the release
-  # namespace prefix is always added automatically). When null, defaults to
-  # [workspace-system, devbox-system, kubeport-system] for profile=ai and [] for profile=basic.
-  # Set [] explicitly to strip all extra trusted prefixes.
+  # Defaults to ["Deny"] when null. Use ["Warn", "Audit"] during canary rollout
+  # without weakening tenantPolicyActions.
+  hardeningPolicyActions: null
+  # Deprecated alias for hardeningPolicyActions (kept for backward compatibility).
+  devboxHardeningActions: null
+  # ServiceAccount username prefixes exempted from tenant-policy (each entry must use full
+  # "system:serviceaccount:<namespace>:" format; the release namespace prefix
+  # "system:serviceaccount:<release-ns>:" is always included automatically).
+  # When null, defaults to only the release namespace (plus "system:serviceaccount:devbox-system:"
+  # when integrations.devbox.enabled=true). Set [] explicitly to strip all extra prefixes.
+  # Example:
+  #   trustedServiceAccountPrefixes:
+  #     - "system:serviceaccount:my-platform-system:"
   trustedServiceAccountPrefixes: null
+  # Explicit allowlist of controller namespaces whose ServiceAccounts are recognized
+  # as system workload controllers in tenant-policy and workload-queue-policy.
+  # When null, defaults to ["kube-system", "kueue-system"] plus enabled integration
+  # controller namespaces (e.g. devbox-system, kubeflow, kubeflow-system, ray-system,
+  # kuberay-system, jobset-system, lws-system, agent-sandbox-system).
+  trustedControllerNamespaces: null
   # Also render transition VAP Bindings and MutatingWebhook entries matching the
   # legacy workspace.scclabs.dev/name label (when the new split label is absent)
   # for zero-downtime 0.20.x -> 0.21.0 upgrades.
@@ -325,10 +391,10 @@ admissionPolicy:
     # Allowed registry or repository prefixes (e.g. ["harbor.example.com/", "nvcr.io/"]).
     # When non-empty, every container, initContainer, and ephemeralContainer image must match.
     allowedRegistries: []
-    # Reject images ending in :latest or carrying neither an explicit tag nor a @sha256: digest.
+    # Reject images ending in :latest or carrying neither an explicit tag nor a valid @sha256:<64-hex> digest.
     forbidLatestTag: false
-    # Validation actions for image-policy and workload-image-policy
-    # (use ["Warn", "Audit"] during canary rollout, ["Deny"] to enforce).
+    # Validation actions for image-policy, workload-image-policy, and (when integrations.devbox.enabled)
+    # devbox-image-policy (use ["Warn", "Audit"] during canary rollout, ["Deny"] to enforce).
     actions:
       - Deny
 
@@ -361,10 +427,11 @@ prometheus:
 networkPolicy:
   enabled: false
 
-## Platform-wide configuration ConfigMap rendered optionally in the release namespace.
+## Platform-wide configuration ConfigMap rendered in the release namespace.
 ##
 platform:
-  ## When non-empty, renders ConfigMap "workspace-platform" with data["config.yaml"].
+  ## Merged with chart-derived integration/security/storage defaults into
+  ## ConfigMap "workspace-platform" (data["config.yaml"]).
   config: {}
 
 ## Optional Harbor integration for workspace project and dual-slot robot credentials.
@@ -372,6 +439,9 @@ platform:
 harbor:
   ## Base URL of Harbor (empty disables Harbor integration).
   url: ""
+  ## Allow insecure HTTP or skip TLS verification when connecting to Harbor (--harbor-insecure).
+  allowInsecureHTTP: false
+  ## Deprecated alias for allowInsecureHTTP (kept for backward compatibility).
   insecure: false
   ## Cluster identifier written into Harbor project owner labels and robot names.
   ## Set a distinct value per cluster when several clusters share one Harbor.
@@ -384,8 +454,7 @@ harbor:
   robotTTL: "720h"
   rotationGracePeriod: "10m"
   ## Existing Secret (keys: username, password) with Harbor credentials. A system
-  ## robot is recommended over admin; see README.md for the permissions.
+  ## robot is recommended over admin; see docs/deployment.md for the permissions.
   existingSecret: ""
   usernameKey: "username"
   passwordKey: "password"
-

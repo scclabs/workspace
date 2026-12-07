@@ -29,12 +29,15 @@ var (
 	MultiNetworkPolicyGVK  = schema.GroupVersionKind{
 		Group: MultiNetworkPolicyGroup, Version: "v1beta1", Kind: "MultiNetworkPolicy",
 	}
+	kueueRequiredGVKs = []schema.GroupVersionKind{
+		ResourceFlavorGVK, ClusterQueueGVK, LocalQueueGVK, CohortGVK,
+	}
 )
 
 // KueueInstalled reports whether the Kueue v1beta2 ResourceFlavor, ClusterQueue,
 // LocalQueue and Cohort APIs are all served.
 func KueueInstalled(mapper meta.RESTMapper) bool {
-	for _, gvk := range []schema.GroupVersionKind{ResourceFlavorGVK, ClusterQueueGVK, LocalQueueGVK, CohortGVK} {
+	for _, gvk := range kueueRequiredGVKs {
 		if !gvkServed(mapper, gvk) {
 			return false
 		}

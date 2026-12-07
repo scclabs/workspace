@@ -8,14 +8,21 @@
 {{- $obs := eq (include "workspace.controllerEnabled" (dict "name" "observability" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
+{{- $metricsTenant := eq (include "workspace.integrationEnabled" (dict "name" "metricsTenant" "context" .)) "true" }}
+{{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
+{{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
+{{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
+{{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
+{{- $rbac := .Values.rbac | default dict }}
 apiVersion: rbac.authorization.k8s.io/v1
-{{- if .Values.rbac.namespaced }}
+{{- if $rbac.namespaced }}
 kind: Role
 {{- else }}
 kind: ClusterRole
 {{- end }}
 metadata:
-{{- if .Values.rbac.namespaced }}
+{{- if $rbac.namespaced }}
   namespace: {{ .Release.Namespace }}
 {{- end }}
   name: {{ include "workspace.resourceName" (dict "suffix" "manager-role" "context" $) }}
@@ -61,13 +68,15 @@ rules:
   - list
   - watch
 {{- end }}
-{{- if or $ws $rp $queue }}
+{{- if or $ws $rp $queue (and $webhook $csiMasks) }}
 - apiGroups:
   - ""
   resources:
+  {{- if or $ws $rp $queue }}
   - pods
-  {{- if or $ws $queue }}
-  # Pod/workload webhooks resolve PVC-backed volumes for platform secret guards.
+  {{- end }}
+  {{- if and $webhook $csiMasks }}
+  # Pod/workload webhooks resolve PVC-backed volumes when CSI config masks are configured.
   - persistentvolumeclaims
   {{- end }}
   verbs:
@@ -80,7 +89,7 @@ rules:
   - ""
   resources:
   {{- if $ws }}
-  # Workspace reconciler manages the JuiceFS mask ConfigMap.
+  # Workspace reconciler manages shared ConfigMaps and optional CSI mask ConfigMaps.
   - configmaps
   {{- end }}
   - limitranges
@@ -157,6 +166,7 @@ rules:
 - apiGroups:
   - apps
   resources:
+  - daemonsets
   - deployments
   - replicasets
   - statefulsets
@@ -168,12 +178,15 @@ rules:
   - jobs
   verbs:
   - get
+{{- if $jobset }}
 - apiGroups:
   - jobset.x-k8s.io
   resources:
   - jobsets
   verbs:
   - get
+{{- end }}
+{{- if $kubeflow }}
 - apiGroups:
   - kubeflow.org
   resources:
@@ -186,11 +199,21 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - trainer.kubeflow.org
+  resources:
+  - trainjobs
+  verbs:
+  - get
+{{- end }}
+{{- if $lws }}
+- apiGroups:
   - leaderworkerset.x-k8s.io
   resources:
   - leaderworkersets
   verbs:
   - get
+{{- end }}
+{{- if $ray }}
 - apiGroups:
   - ray.io
   resources:
@@ -198,12 +221,7 @@ rules:
   - rayjobs
   verbs:
   - get
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainjobs
-  verbs:
-  - get
+{{- end }}
 {{- end }}
 {{- if or $ws $net }}
 - apiGroups:
@@ -306,7 +324,7 @@ rules:
   - watch
   {{- end }}
 {{- end }}
-{{- if or $ws $quota $webhook }}
+{{- if or $ws $quota (and $webhook $csiMasks) }}
 - apiGroups:
   - storage.k8s.io
   resources:
@@ -421,7 +439,7 @@ rules:
   - patch
   - update
 {{- end }}
-{{- if or $ws $obs }}
+{{- if and $metricsTenant (or $ws $obs) }}
 - apiGroups:
   - obs.scclabs.dev
   resources:
@@ -430,7 +448,9 @@ rules:
   - get
   - list
   - watch
+  {{- if $obs }}
   - create
   - update
   - patch
+  {{- end }}
 {{- end }}

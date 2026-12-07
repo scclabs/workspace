@@ -38,6 +38,7 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 )
@@ -50,7 +51,8 @@ const (
 	IndexIdentityTier         = "metadata.labels.identityTier"
 	IndexQueueGuaranteeFamily = "spec.guarantees.family"
 
-	annotationLastAppliedConfig = "kubectl.kubernetes.io/last-applied-configuration"
+	annotationLastAppliedConfig    = "kubectl.kubernetes.io/last-applied-configuration"
+	defaultMaxConcurrentReconciles = 8
 )
 
 // RegisterFieldIndexes installs field indexes used across enabled Workspace controllers to
@@ -179,8 +181,9 @@ func StripManagerObjectTransform() toolscache.TransformFunc {
 }
 
 // StripPodCacheTransform discards heavy unused Pod fields (envs, args, mounts,
-// volumes, probes, annotations, statuses) while retaining the exact subset used
-// by ResourcePool node slot & reclaimable-spot accounting.
+// volumes, probes, annotations, resource limits, statuses) while retaining the
+// exact minimal subset required by NodeAccountingStore and Pod effective request
+// accounting.
 func StripPodCacheTransform() toolscache.TransformFunc {
 	return func(obj any) (any, error) {
 		pod, ok := obj.(*corev1.Pod)
@@ -191,19 +194,33 @@ func StripPodCacheTransform() toolscache.TransformFunc {
 		if qc, exists := pod.Labels[naming.LabelQueueClass]; exists {
 			keptLabels = map[string]string{naming.LabelQueueClass: qc}
 		}
-		keepContainers := func(src []corev1.Container) []corev1.Container {
+		keepContainers := func(src []corev1.Container, keepRestartPolicy bool) []corev1.Container {
 			if len(src) == 0 {
 				return nil
 			}
-			dst := make([]corev1.Container, len(src))
+			var dst []corev1.Container
 			for i := range src {
-				dst[i] = corev1.Container{
-					Name:          src[i].Name,
-					RestartPolicy: src[i].RestartPolicy,
-					Resources:     src[i].Resources,
+				if len(src[i].Resources.Requests) == 0 {
+					continue
 				}
+				c := corev1.Container{
+					Resources: corev1.ResourceRequirements{
+						Requests: src[i].Resources.Requests,
+					},
+				}
+				if keepRestartPolicy && src[i].RestartPolicy != nil &&
+					*src[i].RestartPolicy == corev1.ContainerRestartPolicyAlways {
+					c.RestartPolicy = src[i].RestartPolicy
+				}
+				dst = append(dst, c)
 			}
 			return dst
+		}
+		var podResources *corev1.ResourceRequirements
+		if pod.Spec.Resources != nil && len(pod.Spec.Resources.Requests) > 0 {
+			podResources = &corev1.ResourceRequirements{
+				Requests: pod.Spec.Resources.Requests,
+			}
 		}
 		*pod = corev1.Pod{
 			TypeMeta: pod.TypeMeta,
@@ -220,9 +237,9 @@ func StripPodCacheTransform() toolscache.TransformFunc {
 				PriorityClassName: pod.Spec.PriorityClassName,
 				Priority:          pod.Spec.Priority,
 				Overhead:          pod.Spec.Overhead,
-				Resources:         pod.Spec.Resources,
-				Containers:        keepContainers(pod.Spec.Containers),
-				InitContainers:    keepContainers(pod.Spec.InitContainers),
+				Resources:         podResources,
+				Containers:        keepContainers(pod.Spec.Containers, false),
+				InitContainers:    keepContainers(pod.Spec.InitContainers, true),
 			},
 			Status: corev1.PodStatus{
 				Phase: pod.Status.Phase,
@@ -232,24 +249,102 @@ func StripPodCacheTransform() toolscache.TransformFunc {
 	}
 }
 
-// StripNodeCacheTransform clears heavy Node status lists (Images, VolumesAttached,
-// VolumesInUse, Addresses) plus ManagedFields and last-applied-configuration.
+// StripNodeCacheTransform retains only the minimal Node metadata, scheduling,
+// capacity/allocatable, and NodeReady condition fields required by hardware
+// probing, ResourcePool accounting, and Cohort capacity projection.
 func StripNodeCacheTransform() toolscache.TransformFunc {
+	return func(obj any) (any, error) {
+		node, ok := obj.(*corev1.Node)
+		if !ok {
+			return obj, nil
+		}
+		var keptAnns map[string]string
+		if raw, exists := node.Annotations[naming.AnnotationManagedPoolTaints]; exists {
+			keptAnns = map[string]string{naming.AnnotationManagedPoolTaints: raw}
+		}
+		var readyCond []corev1.NodeCondition
+		for i := range node.Status.Conditions {
+			if node.Status.Conditions[i].Type == corev1.NodeReady {
+				readyCond = []corev1.NodeCondition{{
+					Type:   corev1.NodeReady,
+					Status: node.Status.Conditions[i].Status,
+				}}
+				break
+			}
+		}
+		*node = corev1.Node{
+			TypeMeta: node.TypeMeta,
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              node.Name,
+				UID:               node.UID,
+				ResourceVersion:   node.ResourceVersion,
+				DeletionTimestamp: node.DeletionTimestamp,
+				Labels:            node.Labels,
+				Annotations:       keptAnns,
+			},
+			Spec: corev1.NodeSpec{
+				Taints:        node.Spec.Taints,
+				Unschedulable: node.Spec.Unschedulable,
+			},
+			Status: corev1.NodeStatus{
+				Capacity:    node.Status.Capacity,
+				Allocatable: node.Status.Allocatable,
+				Conditions:  readyCond,
+			},
+		}
+		return node, nil
+	}
+}
+
+// StripUnstructuredStatusTransform strips ManagedFields, last-applied-configuration,
+// and the entire status section from cached unstructured objects (e.g.
+// CiliumNetworkPolicy, MultiNetworkPolicy, LocalQueue).
+func StripUnstructuredStatusTransform() toolscache.TransformFunc {
 	base := StripManagerObjectTransform()
 	return func(obj any) (any, error) {
 		res, err := base(obj)
 		if err != nil {
 			return nil, err
 		}
-		node, ok := res.(*corev1.Node)
-		if !ok {
+		if u, ok := res.(*unstructured.Unstructured); ok && u.Object != nil {
+			delete(u.Object, naming.KeyStatus)
+		}
+		return res, nil
+	}
+}
+
+// StripClusterQueueCacheTransform strips ManagedFields, last-applied-configuration,
+// and heavy unused ClusterQueue status fields while retaining spec plus
+// status.flavorsUsage and status.flavorsReservation for GPU usage tracking.
+func StripClusterQueueCacheTransform() toolscache.TransformFunc {
+	base := StripManagerObjectTransform()
+	return func(obj any) (any, error) {
+		res, err := base(obj)
+		if err != nil {
+			return nil, err
+		}
+		u, ok := res.(*unstructured.Unstructured)
+		if !ok || u.Object == nil {
 			return res, nil
 		}
-		node.Status.Images = nil
-		node.Status.VolumesAttached = nil
-		node.Status.VolumesInUse = nil
-		node.Status.Addresses = nil
-		return node, nil
+		statusObj, _ := u.Object[naming.KeyStatus].(map[string]any)
+		if len(statusObj) == 0 {
+			delete(u.Object, naming.KeyStatus)
+			return u, nil
+		}
+		compact := make(map[string]any, 2)
+		if v, exists := statusObj["flavorsUsage"]; exists {
+			compact["flavorsUsage"] = v
+		}
+		if v, exists := statusObj["flavorsReservation"]; exists {
+			compact["flavorsReservation"] = v
+		}
+		if len(compact) == 0 {
+			delete(u.Object, naming.KeyStatus)
+		} else {
+			u.Object[naming.KeyStatus] = compact
+		}
+		return u, nil
 	}
 }
 
@@ -267,7 +362,7 @@ func patchStatusIfChanged[T client.Object, S any](
 
 func controllerOptions(concurrency int) controller.Options {
 	if concurrency <= 0 {
-		concurrency = 4
+		concurrency = defaultMaxConcurrentReconciles
 	}
 	return controller.Options{MaxConcurrentReconciles: concurrency}
 }
@@ -301,6 +396,100 @@ var specOrDeletionPredicate = predicate.Or(
 	predicate.GenerationChangedPredicate{},
 	deletionTransitionPredicate(),
 )
+
+// nodeChangedPredicate triggers when a Node's scheduling state, labels, taints,
+// allocatable/capacity resources, Ready status, or deletion state changes.
+func nodeChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*corev1.Node)
+			n, ok2 := e.ObjectNew.(*corev1.Node)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero() ||
+				!maps.Equal(o.Labels, n.Labels) ||
+				o.Spec.Unschedulable != n.Spec.Unschedulable ||
+				!equality.Semantic.DeepEqual(o.Spec.Taints, n.Spec.Taints) ||
+				!equality.Semantic.DeepEqual(o.Status.Allocatable, n.Status.Allocatable) ||
+				!equality.Semantic.DeepEqual(o.Status.Capacity, n.Status.Capacity) ||
+				instancetype.NodeReady(o) != instancetype.NodeReady(n)
+		},
+	}
+}
+
+// nodeHardwareChangedPredicate triggers when a Node's hardware identity, GPU/RDMA
+// extended resources, pool membership labels, or schedulability changes.
+func nodeHardwareChangedPredicate() predicate.Predicate {
+	nodeExtendedResourceQuantitiesEqual := func(a, b *corev1.Node) bool {
+		collect := func(n *corev1.Node) map[corev1.ResourceName]int64 {
+			var out map[corev1.ResourceName]int64
+			add := func(list corev1.ResourceList, onlyMissing bool) {
+				for k, q := range list {
+					if q.Sign() <= 0 || !strings.Contains(string(k), "/") {
+						continue
+					}
+					if onlyMissing && out != nil {
+						if _, ok := out[k]; ok {
+							continue
+						}
+					}
+					if out == nil {
+						out = map[corev1.ResourceName]int64{}
+					}
+					out[k] = q.Value()
+				}
+			}
+			add(n.Status.Allocatable, false)
+			add(n.Status.Capacity, true)
+			return out
+		}
+		return maps.Equal(collect(a), collect(b))
+	}
+	relevantChanged := func(oldNode, newNode *corev1.Node) bool {
+		oldRes, oldCnt := instancetype.NodeGPUInfo(oldNode)
+		newRes, newCnt := instancetype.NodeGPUInfo(newNode)
+		if instancetype.IsComputeNode(oldNode) != instancetype.IsComputeNode(newNode) ||
+			instancetype.NodeReady(oldNode) != instancetype.NodeReady(newNode) ||
+			oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
+			instancetype.NodeHasTaintKey(oldNode, naming.TaintNodeWarming) != instancetype.NodeHasTaintKey(newNode, naming.TaintNodeWarming) ||
+			instancetype.NodeHasTaintKey(oldNode, naming.TaintDedicatedPool) != instancetype.NodeHasTaintKey(newNode, naming.TaintDedicatedPool) ||
+			oldRes != newRes || oldCnt != newCnt ||
+			instancetype.NodeGPUModel(oldNode) != instancetype.NodeGPUModel(newNode) ||
+			instancetype.NodeHasRDMA(oldNode) != instancetype.NodeHasRDMA(newNode) ||
+			!nodeExtendedResourceQuantitiesEqual(oldNode, newNode) {
+			return true
+		}
+		for _, k := range []string{
+			naming.LabelGPUModel,
+			"gpu.nvidia.com/class",
+			naming.LabelNetworkRDMA,
+			naming.LabelPool,
+			naming.LabelAutoPool,
+		} {
+			if oldNode.Labels[k] != newNode.Labels[k] {
+				return true
+			}
+		}
+		return false
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
+			newNode, ok2 := e.ObjectNew.(*corev1.Node)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return relevantChanged(oldNode, newNode)
+		},
+	}
+}
 
 func namespaceQueueReservationPredicate() predicate.Predicate {
 	inactiveChanged := predicate.Funcs{

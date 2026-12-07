@@ -131,3 +131,45 @@ func TestSummarizeNodeAllocationWithExtraGPUResources(t *testing.T) {
 		t.Fatalf("unexpected custom GPU stats=%+v slot=%+v", stats, slot)
 	}
 }
+
+func BenchmarkSummarizeNodeAllocation_64Pods(b *testing.B) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-01"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("128"),
+				corev1.ResourceMemory:    resource.MustParse("1024Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+			},
+		},
+	}
+	pods := make([]corev1.Pod, 64)
+	for i := range pods {
+		lbls := map[string]string{}
+		if i%4 == 0 {
+			lbls[naming.LabelQueueClass] = "Spot"
+		}
+		pods[i] = corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Labels: lbls},
+			Spec: corev1.PodSpec{
+				NodeName: "gpu-01",
+				Containers: []corev1.Container{{
+					Name: "c",
+					Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+						corev1.ResourceCPU:       resource.MustParse("1"),
+						corev1.ResourceMemory:    resource.MustParse("8Gi"),
+						instancetype.ResourceGPU: resource.MustParse("1"),
+					}},
+				}},
+			},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		stats, slot := SummarizeNodeAllocation(node, pods)
+		if stats.AllocGPU != 64 || slot.Node != "gpu-01" {
+			b.Fatalf("unexpected stats=%+v slot=%+v", stats, slot)
+		}
+	}
+}

@@ -60,11 +60,13 @@ func TestComputeClusterCapacityHotSpareStates(t *testing.T) {
 	queues := []v1.NamespaceQueue{{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
 		Spec: v1.NamespaceQueueSpec{
-			Guarantees: []v1.WorkspaceComputeQuota{{
-				GPUModel:       "h800",
-				RDMA:           true,
-				GuaranteedGPUs: 12,
-			}},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       "h800",
+					RDMA:           true,
+					GuaranteedGPUs: 12,
+				}},
+			},
 		},
 	}}
 
@@ -124,14 +126,16 @@ func TestBuildNamespaceQueuesAntiBypassAndSpotOnly(t *testing.T) {
 	nq := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
 		Spec: v1.NamespaceQueueSpec{
-			Guarantees: []v1.WorkspaceComputeQuota{{
-				GPUModel:        "h800",
-				RDMA:            true,
-				GuaranteedGPUs:  4,
-				BorrowLimitGPUs: &borrow,
-			}},
-			Spot: &v1.WorkspaceSpotQuota{
-				BorrowLimitByFamily: map[string]int32{"h800-rdma": 16},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:        "h800",
+					RDMA:            true,
+					GuaranteedGPUs:  4,
+					BorrowLimitGPUs: &borrow,
+				}},
+				Spot: &v1.WorkspaceSpotQuota{
+					BorrowLimitByFamily: map[string]int32{"h800-rdma": 16},
+				},
 			},
 		},
 	}
@@ -202,8 +206,10 @@ func TestBuildNamespaceQueuesAntiBypassAndSpotOnly(t *testing.T) {
 	noneNQ := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "none"},
 		Spec: v1.NamespaceQueueSpec{
-			OnDemandEnabled: &odDisabled,
-			Spot:            &v1.WorkspaceSpotQuota{Enabled: &spotFalse},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				OnDemandEnabled: &odDisabled,
+				Spot:            &v1.WorkspaceSpotQuota{Enabled: &spotFalse},
+			},
 		},
 	}
 	if _, err := BuildNamespaceQueues(noneNQ, &capRes, pools, platform.ComputeConfig{}); !errors.Is(err, ErrNoQueuesEnabled) {
@@ -274,12 +280,14 @@ func TestBugB1DisabledOnDemandQueuesNeverReserveCapacityOrHotSpare(t *testing.T)
 	queues := []v1.NamespaceQueue{{
 		ObjectMeta: metav1.ObjectMeta{Name: "spot-only-team"},
 		Spec: v1.NamespaceQueueSpec{
-			OnDemandEnabled: &odFalse,
-			Guarantees: []v1.WorkspaceComputeQuota{{
-				GPUModel:       "h800",
-				RDMA:           true,
-				GuaranteedGPUs: 12,
-			}},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				OnDemandEnabled: &odFalse,
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       "h800",
+					RDMA:           true,
+					GuaranteedGPUs: 12,
+				}},
+			},
 		},
 	}}
 	res := ComputeClusterCapacity(ClusterCapacityOptions{DefaultHotSpareNodes: 1}, nodes, pools, queues)
@@ -416,9 +424,9 @@ func TestComputeClusterCapacityTopologyAndMultiVendorGPU(t *testing.T) {
 	nq := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-ai"},
 		Spec: v1.NamespaceQueueSpec{
-			Cohort:        "dept-ai",
-			Suspend:       true,
-			SuspendPolicy: v1.SuspendPolicyHoldAndDrain,
+			Suspend:              true,
+			SuspendPolicy:        v1.SuspendPolicyHoldAndDrain,
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Cohort: "dept-ai"},
 		},
 	}
 	lanes, err := BuildNamespaceQueues(nq, &res, pools, platform.ComputeConfig{EnableFairSharing: &fsOn})
@@ -454,5 +462,87 @@ func TestComputeClusterCapacityTopologyAndMultiVendorGPU(t *testing.T) {
 	}
 	if lanes2[0].FairSharingWeight == nil || *lanes2[0].FairSharingWeight != 7 || lanes2[0].StopPolicy != "Hold" {
 		t.Fatalf("unexpected explicit weight / default stopPolicy: %+v", lanes2[0])
+	}
+}
+
+func TestPoolIndexLabelGroupingAndCustomSelectorFallback(t *testing.T) {
+	// Pool A selects via LabelPool value distinct from pool name (O(1) byPoolLabel).
+	// Pool B selects via LabelAutoPool value (O(1) byAutoLabel).
+	// Pool C selects via custom multi-label selector (customMatchers fallback).
+	pools := []v1.ResourcePool{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "custom-named-pool"},
+			Spec: v1.ResourcePoolSpec{
+				GPUModel:     "h800",
+				RDMA:         true,
+				NodeSelector: map[string]string{naming.LabelPool: "h800-dedicated"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "auto-a100-pool"},
+			Spec: v1.ResourcePoolSpec{
+				NodeSelector: map[string]string{naming.LabelAutoPool: "auto-a100-key"},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "zone-custom-pool"},
+			Spec: v1.ResourcePoolSpec{
+				GPUModel: "l40s",
+				NodeSelector: map[string]string{
+					naming.LabelTopologyZone: "az-1",
+					"rack":                   "r1",
+				},
+			},
+		},
+	}
+
+	n1 := makeReadyH800Node("h800-ded-1")
+	n1.Labels[naming.LabelPool] = "h800-dedicated"
+
+	n2 := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "a100-auto-1",
+			Labels: map[string]string{
+				naming.LabelAutoPool:   "auto-a100-key",
+				naming.LabelGPUProduct: "NVIDIA-A100-80GB",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				instancetype.ResourceGPU: *resource.NewQuantity(4, resource.DecimalSI),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	n3 := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "l40s-custom-1",
+			Labels: map[string]string{
+				naming.LabelTopologyZone: "az-1",
+				"rack":                   "r1",
+				naming.LabelGPUProduct:   "NVIDIA-L40S",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				instancetype.ResourceGPU: *resource.NewQuantity(2, resource.DecimalSI),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+
+	res := ComputeClusterCapacity(ClusterCapacityOptions{}, []corev1.Node{n1, n2, n3}, pools, nil)
+	byFlavor := map[string]FlavorStatus{}
+	for _, f := range res.Flavors {
+		byFlavor[f.Flavor] = f
+	}
+	if byFlavor["h800-rdma"].SchedulableGPUs != 8 {
+		t.Fatalf("expected h800-rdma=8 via byPoolLabel, got %+v", byFlavor["h800-rdma"])
+	}
+	if byFlavor["a100"].SchedulableGPUs != 4 {
+		t.Fatalf("expected a100=4 via byAutoLabel, got %+v", byFlavor["a100"])
+	}
+	if byFlavor["l40s"].SchedulableGPUs != 2 {
+		t.Fatalf("expected l40s=2 via customMatchers, got %+v", byFlavor["l40s"])
 	}
 }

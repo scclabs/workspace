@@ -45,10 +45,11 @@ const (
 	harborActionPull = "pull"
 	harborActionPush = "push"
 
-	registryPhaseReady    = "Ready"
-	registryPhaseConflict = "Conflict"
-	registryPhaseError    = "Error"
-	registryPhaseDisabled = "Disabled"
+	registryPhaseReady        = "Ready"
+	registryPhaseConflict     = "Conflict"
+	registryPhaseError        = "Error"
+	registryPhaseDisabled     = "Disabled"
+	reasonReservedProjectName = "ReservedProjectName"
 
 	registrySAFieldOwner = client.FieldOwner("workspace-controller-registry-sa")
 
@@ -65,7 +66,6 @@ var reservedHarborProjects = map[string]struct{}{
 	"kube-system":         {},
 	"kube-public":         {},
 	"kube-node-lease":     {},
-	"kubeport-system":     {},
 }
 
 func (r *WorkspaceReconciler) now() time.Time {
@@ -75,6 +75,31 @@ func (r *WorkspaceReconciler) now() time.Time {
 	return time.Now().UTC()
 }
 
+func (r *WorkspaceReconciler) getRegistryOIDCGroup(wsName string) (string, bool) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	if r.registryOIDCGroup == nil {
+		return "", false
+	}
+	v, ok := r.registryOIDCGroup[wsName]
+	return v, ok
+}
+
+func (r *WorkspaceReconciler) setRegistryOIDCGroup(wsName, group string) {
+	r.stateMu.Lock()
+	if r.registryOIDCGroup == nil {
+		r.registryOIDCGroup = map[string]string{}
+	}
+	r.registryOIDCGroup[wsName] = group
+	r.stateMu.Unlock()
+}
+
+func (r *WorkspaceReconciler) clearRegistryOIDCGroup(wsName string) {
+	r.stateMu.Lock()
+	delete(r.registryOIDCGroup, wsName)
+	r.stateMu.Unlock()
+}
+
 // reconcileRegistry provisions the workspace's Harbor project, dual-slot
 // pull/push robot Secrets, and non-sensitive connection details in
 // ws.Status.Registry. Pull credentials are written to the business namespace
@@ -82,6 +107,12 @@ func (r *WorkspaceReconciler) now() time.Time {
 // directly to <ns>-build so business-namespace members cannot read them.
 func (r *WorkspaceReconciler) reconcileRegistry(
 	ctx context.Context, ws *v1.Workspace, ns string,
+) (time.Duration, error) {
+	return r.reconcileRegistryWithConfig(ctx, ws, ws, nil, ns)
+}
+
+func (r *WorkspaceReconciler) reconcileRegistryWithConfig(
+	ctx context.Context, ws, orig *v1.Workspace, platformCfg *platform.Config, ns string,
 ) (time.Duration, error) {
 	if isNilRegistryProvider(r.Harbor) {
 		return 0, nil
@@ -102,7 +133,11 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 
 	cfg := r.Harbor.Config()
 	projectName := resolveHarborProjectName(r.Harbor, ws, ns)
-	if reason, msg := validateHarborProjectName(projectName, cfg.PublicProject); reason != "" {
+	var extraReserved []string
+	if platformCfg != nil {
+		extraReserved = platformCfg.Registry.ReservedProjects
+	}
+	if reason, msg := validateHarborProjectName(projectName, cfg.PublicProject, extraReserved...); reason != "" {
 		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
 			Phase:   registryPhaseConflict,
 			Project: projectName,
@@ -120,64 +155,23 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 	if ws.Spec.Registry != nil && ws.Spec.Registry.StorageQuota != nil {
 		quotaBytes = ws.Spec.Registry.StorageQuota.Value()
 	}
-	allowAdopt := ws.Spec.Registry != nil && ws.Spec.Registry.AllowAdopt
-	owner := workspaceRegistryOwner(cfg.ClusterName, ws)
 	robotBase := harborRobotBaseName(projectName, cfg.ClusterName)
-	var knownID int64
-	if ws.Status.Registry != nil && ws.Status.Registry.Project == projectName {
-		knownID = ws.Status.Registry.ProjectID
+	oidcGroup := ""
+	if ws.Spec.Registry != nil {
+		oidcGroup = strings.TrimSpace(ws.Spec.Registry.OIDCAdminGroup)
 	}
-	claim, err := r.holdsRobotFor(ctx, ns, projectName, robotBase)
-	if err != nil {
+
+	projectSynced := isWorkspaceRegistryProjectSynced(r.Harbor, ws, orig, projectName, quotaBytes)
+	proj, retryAfter, err := r.ensureWorkspaceHarborProject(ctx, ws, orig, ns, projectName, robotBase, quotaBytes, projectSynced, prevConflict)
+	if err != nil || retryAfter > 0 {
+		return retryAfter, err
+	}
+	if err := r.syncWorkspaceHarborOIDCGroup(ctx, ws, proj, oidcGroup, projectSynced); err != nil {
 		return 0, err
 	}
 
-	proj, err := r.Harbor.EnsureProject(ctx, registry.EnsureProjectRequest{
-		Name:              projectName,
-		StorageQuotaBytes: quotaBytes,
-		Owner:             owner,
-		AllowAdopt:        allowAdopt,
-		KnownProjectID:    knownID,
-		ClaimUnlabeled:    claim,
-	})
-	if err != nil {
-		if errors.Is(err, registry.ErrProjectConflict) {
-			ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-				Phase:   registryPhaseConflict,
-				Project: projectName,
-				Message: err.Error(),
-			}
-			setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, reasonRegistryConflict, err.Error())
-			if !prevConflict {
-				recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonRegistryConflict, "ProvisionRegistry",
-					"Registry project %q conflict: %s", projectName, err.Error())
-			}
-			return registryConflictRetry, nil
-		}
-		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-			Phase:   registryPhaseError,
-			Project: projectName,
-			Message: err.Error(),
-		}
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "RegistryError", err.Error())
-		return 0, fmt.Errorf("ensure harbor project %s: %w", projectName, err)
-	}
-
-	if ws.Spec.Registry != nil && strings.TrimSpace(ws.Spec.Registry.OIDCAdminGroup) != "" {
-		if err := r.Harbor.EnsureOIDCGroupMember(ctx, proj.Name, ws.Spec.Registry.OIDCAdminGroup); err != nil {
-			ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-				Phase:     registryPhaseError,
-				Project:   proj.Name,
-				ProjectID: proj.ProjectID,
-				Message:   err.Error(),
-			}
-			setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "OIDCGroupBindFailed", err.Error())
-			return 0, fmt.Errorf("bind harbor oidc admin group: %w", err)
-		}
-	}
-
 	bns := naming.BuildNamespace(ns)
-	if err := r.ensureBuildNamespace(ctx, ws, bns); err != nil {
+	if err := r.ensureBuildNamespace(ctx, ws, platformCfg, bns); err != nil {
 		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "BuildNamespaceFailed", err.Error())
 		return 0, fmt.Errorf("ensure build namespace %s: %w", bns, err)
 	}
@@ -219,6 +213,103 @@ func (r *WorkspaceReconciler) reconcileRegistry(
 		fmt.Sprintf("harbor project %s is ready", proj.Name))
 
 	return minPositiveDuration(pullRequeue, saRequeue, pushRequeue), nil
+}
+
+func isWorkspaceRegistryProjectSynced(
+	hc registry.Provider, ws, orig *v1.Workspace, projectName string, quotaBytes int64,
+) bool {
+	return orig != nil &&
+		orig.Status.ObservedGeneration == ws.Generation &&
+		orig.Status.Registry != nil &&
+		orig.Status.Registry.Phase == registryPhaseReady &&
+		orig.Status.Registry.Project == projectName &&
+		orig.Status.Registry.ProjectID > 0 &&
+		orig.Status.Registry.StorageQuotaBytes != nil && *orig.Status.Registry.StorageQuotaBytes == quotaBytes &&
+		orig.Status.Registry.OCIPrefix == hc.OCIPrefix(projectName) &&
+		orig.Status.Registry.PublicOCIPrefix == hc.PublicOCIPrefix() &&
+		orig.Status.Registry.ConsoleURL == hc.ConsoleURL(orig.Status.Registry.ProjectID) &&
+		orig.Status.Registry.APIURL == hc.ProjectAPIURL(projectName)
+}
+
+func (r *WorkspaceReconciler) ensureWorkspaceHarborProject(
+	ctx context.Context,
+	ws, orig *v1.Workspace,
+	ns, projectName, robotBase string,
+	quotaBytes int64,
+	projectSynced, prevConflict bool,
+) (*registry.ProjectInfo, time.Duration, error) {
+	if projectSynced {
+		return &registry.ProjectInfo{
+			Name:      orig.Status.Registry.Project,
+			ProjectID: orig.Status.Registry.ProjectID,
+		}, 0, nil
+	}
+	allowAdopt := ws.Spec.Registry != nil && ws.Spec.Registry.AllowAdopt
+	owner := workspaceRegistryOwner(r.Harbor.Config().ClusterName, ws)
+	var knownID int64
+	if ws.Status.Registry != nil && ws.Status.Registry.Project == projectName {
+		knownID = ws.Status.Registry.ProjectID
+	}
+	claim, err := r.holdsRobotFor(ctx, ws, ns, projectName, robotBase)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	proj, err := r.Harbor.EnsureProject(ctx, registry.EnsureProjectRequest{
+		Name:              projectName,
+		StorageQuotaBytes: quotaBytes,
+		Owner:             owner,
+		AllowAdopt:        allowAdopt,
+		KnownProjectID:    knownID,
+		ClaimUnlabeled:    claim,
+	})
+	if err != nil {
+		if errors.Is(err, registry.ErrProjectConflict) {
+			ws.Status.Registry = &v1.WorkspaceRegistryStatus{
+				Phase:   registryPhaseConflict,
+				Project: projectName,
+				Message: err.Error(),
+			}
+			setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, reasonRegistryConflict, err.Error())
+			if !prevConflict {
+				recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonRegistryConflict, "ProvisionRegistry",
+					"Registry project %q conflict: %s", projectName, err.Error())
+			}
+			return nil, registryConflictRetry, nil
+		}
+		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
+			Phase:   registryPhaseError,
+			Project: projectName,
+			Message: err.Error(),
+		}
+		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "RegistryError", err.Error())
+		return nil, 0, fmt.Errorf("ensure harbor project %s: %w", projectName, err)
+	}
+	return proj, 0, nil
+}
+
+func (r *WorkspaceReconciler) syncWorkspaceHarborOIDCGroup(
+	ctx context.Context, ws *v1.Workspace, proj *registry.ProjectInfo, oidcGroup string, projectSynced bool,
+) error {
+	if oidcGroup == "" {
+		r.setRegistryOIDCGroup(ws.Name, "")
+		return nil
+	}
+	prevGroup, recorded := r.getRegistryOIDCGroup(ws.Name)
+	if !projectSynced || (recorded && prevGroup != oidcGroup) {
+		if err := r.Harbor.EnsureOIDCGroupMember(ctx, proj.Name, oidcGroup); err != nil {
+			ws.Status.Registry = &v1.WorkspaceRegistryStatus{
+				Phase:     registryPhaseError,
+				Project:   proj.Name,
+				ProjectID: proj.ProjectID,
+				Message:   err.Error(),
+			}
+			setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "OIDCGroupBindFailed", err.Error())
+			return fmt.Errorf("bind harbor oidc admin group: %w", err)
+		}
+	}
+	r.setRegistryOIDCGroup(ws.Name, oidcGroup)
+	return nil
 }
 
 // finalizeRegistryWithOptions revokes Harbor robot accounts created for this workspace and,
@@ -268,12 +359,14 @@ func (r *WorkspaceReconciler) finalizeRegistryWithOptions(ctx context.Context, w
 func (r *WorkspaceReconciler) revokeRegistryCredentials(
 	ctx context.Context, ws *v1.Workspace, ns string, deleteSecrets bool,
 ) error {
+	r.clearRegistryOIDCGroup(ws.Name)
 	bns := naming.BuildNamespace(ns)
+	requiredLabels := workspaceLabels(ws)
 	for _, target := range []types.NamespacedName{
 		{Namespace: ns, Name: naming.RegistryPullSecretName},
 		{Namespace: bns, Name: naming.RegistryPushSecretName},
 	} {
-		if err := revokeHarborRobotSecret(ctx, r.Client, r.apiReader(), r.Harbor, ws.Name, target, deleteSecrets); err != nil {
+		if err := revokeHarborRobotSecret(ctx, r.Client, r.apiReader(), r.Harbor, ws.Name, target, requiredLabels, deleteSecrets); err != nil {
 			return err
 		}
 	}
@@ -286,14 +379,17 @@ func (r *WorkspaceReconciler) revokeRegistryCredentials(
 // holdsRobotFor reports whether the workspace's managed pull Secret already
 // carries a robot for project (current or pre-ownership-label naming), which
 // proves an earlier reconcile provisioned that project for this workspace.
-func (r *WorkspaceReconciler) holdsRobotFor(ctx context.Context, ns, project, robotBase string) (bool, error) {
+func (r *WorkspaceReconciler) holdsRobotFor(ctx context.Context, ws *v1.Workspace, ns, project, robotBase string) (bool, error) {
 	sec := &corev1.Secret{}
-	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RegistryPullSecretName}, sec)
+	err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RegistryPullSecretName}, sec)
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if !registrySecretOwned(sec, workspaceLabels(ws)) {
+		return false, nil
 	}
 	name := sec.Annotations[naming.AnnotationRobotName]
 	slot := sec.Annotations[naming.AnnotationRobotSlot]
@@ -315,15 +411,20 @@ func resolveHarborProjectName(hc registry.Provider, ws *v1.Workspace, ns string)
 	return hc.ProjectName(ns)
 }
 
-func validateHarborProjectName(projectName, publicProject string) (reason, msg string) {
+func validateHarborProjectName(projectName, publicProject string, extraReserved ...string) (reason, msg string) {
 	if len(projectName) < 2 {
 		return "InvalidProjectName", fmt.Sprintf("harbor project name %q must be at least 2 characters", projectName)
 	}
 	if _, reserved := reservedHarborProjects[projectName]; reserved {
-		return "ReservedProjectName", fmt.Sprintf("harbor project name %q is reserved by the platform", projectName)
+		return reasonReservedProjectName, fmt.Sprintf("harbor project name %q is reserved by the platform", projectName)
+	}
+	for _, raw := range extraReserved {
+		if reserved := strings.TrimSpace(raw); reserved != "" && strings.EqualFold(projectName, reserved) {
+			return reasonReservedProjectName, fmt.Sprintf("harbor project name %q is reserved by the platform", projectName)
+		}
 	}
 	if publicProject != "" && strings.EqualFold(projectName, publicProject) {
-		return "ReservedProjectName", fmt.Sprintf("harbor project name %q conflicts with platform public project", projectName)
+		return reasonReservedProjectName, fmt.Sprintf("harbor project name %q conflicts with platform public project", projectName)
 	}
 	return "", ""
 }
@@ -337,40 +438,59 @@ func workspaceRegistryOwner(clusterName string, ws *v1.Workspace) string {
 }
 
 func harborRobotBaseName(projectName, clusterName string) string {
-	slug := sanitizeRobotSlug(clusterName)
+	slug := naming.SanitizeName(strings.TrimSpace(clusterName))
 	if slug == "" {
 		return projectName
 	}
 	return projectName + "-" + slug
 }
 
-func sanitizeRobotSlug(s string) string {
-	var b strings.Builder
-	lastDash := false
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-			lastDash = false
-		default:
-			if !lastDash && b.Len() > 0 {
-				b.WriteByte('-')
-				lastDash = true
-			}
-		}
+func buildNamespaceLabels(ws *v1.Workspace) map[string]string {
+	return map[string]string{
+		naming.LabelManagedBy:                naming.ManagedBy,
+		naming.LabelBuildFor:                 ws.Name,
+		"pod-security.kubernetes.io/enforce": platform.PodSecurityBaseline,
+		"pod-security.kubernetes.io/audit":   platform.PodSecurityBaseline,
+		"pod-security.kubernetes.io/warn":    platform.PodSecurityBaseline,
 	}
-	return strings.Trim(b.String(), "-")
 }
 
-func (r *WorkspaceReconciler) ensureBuildNamespace(ctx context.Context, ws *v1.Workspace, bns string) error {
-	labels := workspaceLabels(ws)
-	labels["pod-security.kubernetes.io/enforce"] = platform.PodSecurityBaseline
-	labels["pod-security.kubernetes.io/audit"] = platform.PodSecurityBaseline
-	labels["pod-security.kubernetes.io/warn"] = platform.PodSecurityBaseline
-	return apply(ctx, r.Client, &corev1.Namespace{
+func (r *WorkspaceReconciler) ensureBuildNamespace(
+	ctx context.Context, ws *v1.Workspace, platformCfg *platform.Config, bns string,
+) error {
+	cur := &corev1.Namespace{}
+	err := r.Get(ctx, types.NamespacedName{Name: bns}, cur)
+	if err == nil {
+		if owner := cur.Labels[naming.LabelBuildFor]; owner != "" && owner != ws.Name {
+			return &namespaceConflictError{ns: bns}
+		}
+		if wsOwner := cur.Labels[naming.LabelWorkspace]; wsOwner != "" {
+			if wsOwner != ws.Name {
+				return &namespaceConflictError{ns: bns}
+			}
+			// Remove stale workspace.scclabs.dev/name from pre-hardening build namespaces
+			// so <ns>-build is never misclassified as a primary tenant Workspace namespace.
+			if patchErr := patchNamespaceLabel(ctx, r.Client, cur, naming.LabelWorkspace, ""); patchErr != nil {
+				return patchErr
+			}
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+
+	if _, err := applyIfChanged(ctx, r.Client, &corev1.Namespace{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
-		ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: labels},
-	})
+		ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: buildNamespaceLabels(ws)},
+	}); err != nil {
+		return fmt.Errorf("apply build Namespace: %w", err)
+	}
+	if err := r.ensureDefaultServiceAccount(ctx, bns); err != nil {
+		return fmt.Errorf("ensure build default ServiceAccount: %w", err)
+	}
+	if _, err := applyIfChanged(ctx, r.Client, buildBuildNamespaceNetworkPolicy(platformCfg, bns, ws.Name)); err != nil {
+		return fmt.Errorf("apply build NetworkPolicy: %w", err)
+	}
+	return nil
 }
 
 func (r *WorkspaceReconciler) reconcileRobotSecret(

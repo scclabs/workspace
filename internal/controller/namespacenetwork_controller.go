@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -52,6 +51,7 @@ type NamespaceNetworkReconciler struct {
 	RESTMapper              meta.RESTMapper
 	Config                  *platform.Loader
 	Recorder                events.EventRecorder
+	PlatformNamespace       string
 	AccountsNamespace       string
 	ManagersNamespace       string
 	MaxConcurrentReconciles int
@@ -66,11 +66,15 @@ type NamespaceNetworkReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-func (r *NamespaceNetworkReconciler) apiReader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
+func (r *NamespaceNetworkReconciler) base() namespaceReconcilerBase {
+	return namespaceReconcilerBase{
+		Client:            r.Client,
+		APIReader:         r.APIReader,
+		Config:            r.Config,
+		PlatformNamespace: r.PlatformNamespace,
+		AccountsNamespace: r.AccountsNamespace,
+		ManagersNamespace: r.ManagersNamespace,
 	}
-	return r.Client
 }
 
 func (r *NamespaceNetworkReconciler) restMapper() meta.RESTMapper {
@@ -83,27 +87,6 @@ func (r *NamespaceNetworkReconciler) restMapper() meta.RESTMapper {
 	return nil
 }
 
-func (r *NamespaceNetworkReconciler) platformNamespace() string {
-	if r.Config != nil && strings.TrimSpace(r.Config.Namespace) != "" {
-		return strings.TrimSpace(r.Config.Namespace)
-	}
-	return platform.Namespace()
-}
-
-func (r *NamespaceNetworkReconciler) accountsNamespace() string {
-	if ns := strings.TrimSpace(r.AccountsNamespace); ns != "" {
-		return ns
-	}
-	return naming.AccountsNamespace
-}
-
-func (r *NamespaceNetworkReconciler) managersNamespace() string {
-	if ns := strings.TrimSpace(r.ManagersNamespace); ns != "" {
-		return ns
-	}
-	return naming.ManagersNamespace
-}
-
 func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	nn := &v1.NamespaceNetwork{}
@@ -111,6 +94,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	ns := nn.Name
+	b := r.base()
 
 	if !nn.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(nn, naming.FinalizerNamespaceNetwork) {
@@ -133,18 +117,12 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	orig := nn.DeepCopy()
 	nn.Status.ObservedGeneration = nn.Generation
 
-	var cfg *platform.Config
-	if r.Config != nil {
-		var cfgErr error
-		cfg, cfgErr = r.Config.Get(ctx)
-		if cfgErr != nil {
-			return ctrl.Result{}, cfgErr
-		}
-	} else {
-		cfg, _ = platform.Parse(nil)
+	cfg, err := b.platformConfig(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
+	if b.isReservedOrSystemNamespace(ns, cfg) {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
 		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
@@ -155,7 +133,7 @@ func (r *NamespaceNetworkReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nn, orig, &nn.Status, &orig.Status)
 	}
 
-	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
+	curNS, active, err := b.getActiveNamespace(ctx, ns)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -221,22 +199,21 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 	labels := ownerLabels(naming.OwnerKindNamespaceNetwork)
 	tightenOnly := wsName == ""
 	np := buildNetworkPolicy(
-		nn.Spec.WorkspaceNetworkSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, wsName,
-		nn.Spec.IngressAllowNamespaces, tightenOnly,
+		nn.Spec.WorkspaceNetworkSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, wsName, tightenOnly,
 	)
 	if np == nil {
-		if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
+		if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceNetworkPolicyName, Namespace: ns},
-		})); err != nil {
+		}); err != nil {
 			return fmt.Errorf("delete empty NetworkPolicy: %w", err)
 		}
-	} else if err := apply(ctx, r.Client, np); err != nil {
+	} else if _, err := applyIfChanged(ctx, r.Client, np); err != nil {
 		return fmt.Errorf("apply NetworkPolicy: %w", err)
 	}
 
 	if ciliumAvailable {
 		cnp := buildCiliumNetworkPolicy(nn.Spec.WorkspaceNetworkSpec, cfg, ns, naming.NamespaceCiliumNetworkPolicyName, labels)
-		if err := apply(ctx, r.Client, cnp); err != nil {
+		if _, err := applyIfChanged(ctx, r.Client, cnp); err != nil {
 			return fmt.Errorf("apply CiliumNetworkPolicy: %w", err)
 		}
 	}
@@ -252,7 +229,7 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 				ns, rocePolicyFor, labels,
 				nn.Spec.IngressAllowNamespaces, mnpEgressNS...,
 			)
-			if err := apply(ctx, r.Client, mnp); err != nil {
+			if _, err := applyIfChanged(ctx, r.Client, mnp); err != nil {
 				return fmt.Errorf("apply MultiNetworkPolicy: %w", err)
 			}
 			roceApplied = true
@@ -293,9 +270,9 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 }
 
 func (r *NamespaceNetworkReconciler) deletePolicies(ctx context.Context, ns string, ciliumAvailable, mnpAvailable bool) error {
-	if err := client.IgnoreNotFound(r.Delete(ctx, &networkingv1.NetworkPolicy{
+	if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceNetworkPolicyName, Namespace: ns},
-	})); err != nil {
+	}); err != nil {
 		return err
 	}
 	if ciliumAvailable {
@@ -318,7 +295,8 @@ func (r *NamespaceNetworkReconciler) cleanup(ctx context.Context, nn *v1.Namespa
 	if !stripLabel {
 		return nil
 	}
-	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
+	b := r.base()
+	curNS, active, err := b.getActiveNamespace(ctx, ns)
 	if err != nil || !active {
 		return err
 	}
@@ -332,8 +310,12 @@ func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.RESTMapper == nil {
 		r.RESTMapper = mgr.GetRESTMapper()
 	}
+	b := r.base()
+	platformNS := b.platformNamespace()
 	allNetworks := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-		r.Config.Invalidate()
+		if r.Config != nil {
+			r.Config.Invalidate()
+		}
 		list := &v1.NamespaceNetworkList{}
 		if err := mgr.GetClient().List(ctx, list); err != nil {
 			return nil
@@ -344,29 +326,29 @@ func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return out
 	})
-	b := ctrl.NewControllerManagedBy(mgr).
+	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.NamespaceNetwork{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
 		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&networkingv1.NetworkPolicy{},
 			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork))).
 		Watches(&corev1.ConfigMap{}, allNetworks, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
-			return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
+			return o.GetNamespace() == platformNS && o.GetName() == platform.ConfigMapName
 		}))).
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles))
 	if kf.CiliumInstalled(r.restMapper()) {
 		cnp := &unstructured.Unstructured{}
 		cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
-		b = b.Watches(cnp,
+		ctrlBuilder = ctrlBuilder.Watches(cnp,
 			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork)))
 	}
 	if kf.MultiNetworkPolicyInstalled(r.restMapper()) {
 		mnp := &unstructured.Unstructured{}
 		mnp.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
-		b = b.Watches(mnp,
+		ctrlBuilder = ctrlBuilder.Watches(mnp,
 			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork)))
 	}
-	return b.Named("namespacenetwork").Complete(r)
+	return ctrlBuilder.Named("namespacenetwork").Complete(r)
 }

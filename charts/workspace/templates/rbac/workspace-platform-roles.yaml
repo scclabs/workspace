@@ -1,9 +1,20 @@
-{{- if or .Values.identity.enabled .Values.rbac.platformClient.enabled }}
+{{- $id := .Values.identity | default dict }}
+{{- $rbac := .Values.rbac | default dict }}
+{{- $pc := $rbac.platformClient | default dict }}
+{{- if or $id.enabled $pc.enabled }}
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
 {{- $managersNS := include "workspace.managersNamespace" . }}
-{{- $legacySA := .Values.rbac.platformClient.name | default "workspace-platform-client" }}
+{{- $legacySA := $pc.name | default "workspace-platform-client" }}
 {{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
-# Static RBAC roles and RoleBinding scope ValidatingAdmissionPolicy for Tier 1
+{{- $rbScopePolicyName := include "workspace.resourceName" (dict "suffix" "platform-rb-scope-policy" "context" $) }}
+{{- $adoptScopePolicyName := include "workspace.resourceName" (dict "suffix" "adopt-scope-policy" "context" $) }}
+{{- $modularScopePolicyName := include "workspace.resourceName" (dict "suffix" "modular-scope-policy" "context" $) }}
+{{- $trustedCtrlNS := (include "workspace.trustedControllerNamespacesData" . | fromJson).items }}
+{{- $platformCfg := (.Values.platform | default dict).config | default dict }}
+{{- $userReservedNS := ($platformCfg.network | default dict).reservedNamespaces | default list }}
+{{- $reservedNSList := concat (list .Release.Namespace $accountsNS $managersNS "cert-manager" "cilium-secrets") $trustedCtrlNS $userReservedNS | uniq }}
+{{- $reservedNSCEL := include "workspace.celStringList" (dict "items" $reservedNSList "field" "platform.config.network.reservedNamespaces") }}
+# Static RBAC roles and platform scope ValidatingAdmissionPolicies for Tier 1
 # global platform / workspace manager ServiceAccounts (created in {{ $managersNS }}
 # via kubectl-ws or statically via rbac.platformClient.enabled=true).
 # ServiceAccount + TokenRequest creation is strictly scoped to {{ $accountsNS }}
@@ -53,8 +64,6 @@ rules:
   - workspace.scclabs.dev
   resources:
   - workspaces
-  - resourcepools
-  - instancetypes
   - namespacenetworks
   - namespacequotas
   - namespacequeues
@@ -67,6 +76,17 @@ rules:
   - update
   - patch
   - delete
+# InstanceTypes and ResourcePools are Tier 0 (cluster-admin) owned hardware
+# catalogs; Tier 1 platform managers have read-only visibility.
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - resourcepools
+  - instancetypes
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - workspace.scclabs.dev
   resources:
@@ -126,12 +146,14 @@ rules:
 {{- end }}
 ---
 # Restricts Tier 1 platform/manager ServiceAccounts so RoleBinding mutations are
-# allowed only inside Workspace-managed namespaces, only for identity-namespace
-# ServiceAccount subjects, and only referencing allowlisted tenant ClusterRoles.
+# allowed only inside Workspace-managed namespaces (never *-build companion
+# namespaces), only for identity-namespace ServiceAccount subjects, only
+# referencing allowlisted tenant ClusterRoles, and UPDATE/DELETE is limited to
+# Tier-1-managed RoleBindings (never platform/controller-managed bindings).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: workspace-platform-rb-scope-policy
+  name: {{ $rbScopePolicyName }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -150,15 +172,17 @@ spec:
     expression: >-
       request.userInfo.username != '{{ $managerSA }}' &&
       (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
-      {{- if .Values.rbac.platformClient.enabled }} ||
+      {{- if $pc.enabled }} ||
       request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
       {{- end }})
   validations:
   - expression: >-
       has(namespaceObject.metadata.labels) &&
       ('workspace.scclabs.dev/name' in namespaceObject.metadata.labels) &&
-      namespaceObject.metadata.labels['workspace.scclabs.dev/name'] != ''
-    message: "platform managers may only manage RoleBindings inside Workspace-managed namespaces"
+      namespaceObject.metadata.labels['workspace.scclabs.dev/name'] != '' &&
+      !namespaceObject.metadata.name.endsWith('-build') &&
+      !('workspace.scclabs.dev/build-for' in namespaceObject.metadata.labels)
+    message: "platform managers may only manage RoleBindings inside Workspace-managed namespaces (not companion -build namespaces)"
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' ||
@@ -174,28 +198,39 @@ spec:
        object.roleRef.name in ['workspace-admin', 'workspace-edit', 'workspace-view', 'workspace-external-runner'])
     message: "platform managers may only bind allowlisted workspace ClusterRoles"
     reason: Forbidden
+  - expression: >-
+      request.operation == 'CREATE' || (
+        oldObject.metadata.name != 'workspace-platform-managers' &&
+        !(has(oldObject.metadata.labels) && ('workspace.scclabs.dev/owner-kind' in oldObject.metadata.labels)) &&
+        !(has(oldObject.metadata.ownerReferences) && size(oldObject.metadata.ownerReferences) > 0) &&
+        ((has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/managed-by'].orValue('') == 'platform-manager') ||
+         (oldObject.roleRef.kind == 'ClusterRole' &&
+          oldObject.roleRef.name in ['workspace-admin', 'workspace-edit', 'workspace-view', 'workspace-external-runner'] &&
+          has(oldObject.subjects) && size(oldObject.subjects) > 0 &&
+          oldObject.subjects.all(s, s.kind == 'ServiceAccount' && has(s.namespace) && s.namespace == '{{ $accountsNS }}'))))
+    message: "platform managers may only update or delete Tier-1-managed tenant RoleBindings, not platform or controller-managed bindings"
+    reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: workspace-platform-rb-scope-policy-binding
+  name: {{ include "workspace.resourceName" (dict "suffix" "platform-rb-scope-policy-binding" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  policyName: workspace-platform-rb-scope-policy
+  policyName: {{ $rbScopePolicyName }}
   validationActions: ["Deny"]
 ---
-# Tier 1 platform managers may create Workspaces, but adopting a pre-existing Namespace
-# is a cluster-administrator decision: adoption hands the platform-manager identity a
-# workspace-admin RoleBinding inside that Namespace, which would otherwise bypass the
-# workspace.scclabs.dev/access-enabled gate enforced for NamespaceAccess.
+# Tier 1 platform managers may create Workspaces, but adopting a pre-existing
+# Namespace or Harbor project (or binding reserved system:/kubeadm: access
+# subjects) is a cluster-administrator decision.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: workspace-adopt-scope-policy
+  name: {{ $adoptScopePolicyName }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -214,7 +249,7 @@ spec:
     expression: >-
       request.userInfo.username != '{{ $managerSA }}' &&
       (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
-      {{- if .Values.rbac.platformClient.enabled }} ||
+      {{- if $pc.enabled }} ||
       request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
       {{- end }})
   validations:
@@ -222,26 +257,41 @@ spec:
       !(has(object.spec.adoptExistingNamespace) && object.spec.adoptExistingNamespace == true)
     message: "spec.adoptExistingNamespace may only be set by a cluster administrator"
     reason: Forbidden
+  - expression: >-
+      !has(object.spec.registry) || (
+        (!(has(object.spec.registry.allowAdopt) && object.spec.registry.allowAdopt == true) ||
+         (request.operation == 'UPDATE' && has(oldObject.spec.registry) && has(oldObject.spec.registry.allowAdopt) && oldObject.spec.registry.allowAdopt == true)) &&
+        (!(has(object.spec.registry.project) && object.spec.registry.project != '') ||
+         (request.operation == 'UPDATE' && has(oldObject.spec.registry) && has(oldObject.spec.registry.project) && oldObject.spec.registry.project == object.spec.registry.project)))
+    message: "spec.registry.allowAdopt and spec.registry.project may only be set by a cluster administrator"
+    reason: Forbidden
+  - expression: >-
+      !has(object.spec.access) || !has(object.spec.access.subjects) ||
+      object.spec.access.subjects.all(s,
+        !(has(s.name) && (s.name.startsWith('system:') || s.name.startsWith('kubeadm:'))))
+    message: "Workspace spec.access.subjects must not bind reserved system:* or kubeadm:* subjects"
+    reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: workspace-adopt-scope-policy-binding
+  name: {{ include "workspace.resourceName" (dict "suffix" "adopt-scope-policy-binding" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  policyName: workspace-adopt-scope-policy
+  policyName: {{ $adoptScopePolicyName }}
   validationActions: ["Deny"]
 ---
 # Restricts Tier 1 platform managers on cluster-scoped Namespace* CRs so they cannot
-# target reserved/build namespaces or directly mutate/delete Workspace-owned composite child CRs.
+# target reserved/build namespaces, directly mutate/delete Workspace-owned composite
+# child CRs, or bind reserved system:*/kubeadm:* subjects in NamespaceAccess.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: workspace-modular-scope-policy
+  name: {{ $modularScopePolicyName }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -260,7 +310,7 @@ spec:
     expression: >-
       request.userInfo.username != '{{ $managerSA }}' &&
       (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
-      {{- if .Values.rbac.platformClient.enabled }} ||
+      {{- if $pc.enabled }} ||
       request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
       {{- end }})
   variables:
@@ -272,7 +322,7 @@ spec:
       !(variables.targetNS == 'default' ||
         variables.targetNS.startsWith('kube-') ||
         variables.targetNS.endsWith('-build') ||
-        variables.targetNS in ['{{ .Release.Namespace }}', '{{ $accountsNS }}', '{{ $managersNS }}', 'kueue-system', 'devbox-system', 'cert-manager', 'cilium-secrets'])
+        variables.targetNS in [{{ $reservedNSCEL }}])
     message: "platform managers may not attach Namespace* resources to reserved or companion build namespaces"
     reason: Forbidden
   - expression: >-
@@ -280,17 +330,24 @@ spec:
       (request.operation == 'DELETE' || !(has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o, o.kind == 'Workspace')))
     message: "Workspace-owned Namespace* child resources are managed through their parent Workspace CR"
     reason: Forbidden
+  - expression: >-
+      request.operation == 'DELETE' || object.kind != 'NamespaceAccess' ||
+      !has(dyn(object).spec) || !has(dyn(object).spec.subjects) ||
+      dyn(object).spec.subjects.all(s,
+        !(has(s.name) && (string(s.name).startsWith('system:') || string(s.name).startsWith('kubeadm:'))))
+    message: "NamespaceAccess spec.subjects must not bind reserved system:* or kubeadm:* subjects"
+    reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: workspace-modular-scope-policy-binding
+  name: {{ include "workspace.resourceName" (dict "suffix" "modular-scope-policy-binding" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  policyName: workspace-modular-scope-policy
+  policyName: {{ $modularScopePolicyName }}
   validationActions: ["Deny"]
 {{- end }}

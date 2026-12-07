@@ -24,6 +24,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -35,14 +37,18 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
@@ -50,14 +56,100 @@ import (
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
+// DefaultInstanceTypeSyncDebounce coalesces cluster-wide InstanceType synthesis
+// across large Node startup bursts so synthesis runs once per burst instead of
+// once per Node.
+const DefaultInstanceTypeSyncDebounce = 500 * time.Millisecond
+
+// coalescedSingletonTrigger debounces rapid bursts of Trigger calls into a
+// single GenericEvent on a buffered channel for a singleton worker controller.
+type coalescedSingletonTrigger struct {
+	debounce time.Duration
+	ch       chan event.GenericEvent
+
+	mu      sync.Mutex
+	pending bool
+	stopped bool
+	timer   *time.Timer
+}
+
+func newCoalescedSingletonTrigger(debounce time.Duration) *coalescedSingletonTrigger {
+	return &coalescedSingletonTrigger{
+		debounce: debounce,
+		ch:       make(chan event.GenericEvent, 1),
+	}
+}
+
+func (t *coalescedSingletonTrigger) Channel() <-chan event.GenericEvent {
+	return t.ch
+}
+
+func (t *coalescedSingletonTrigger) emit() {
+	select {
+	case t.ch <- event.GenericEvent{
+		Object: &v1.InstanceType{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName}},
+	}:
+	default:
+	}
+}
+
+func (t *coalescedSingletonTrigger) Trigger() {
+	if t == nil {
+		return
+	}
+	if t.debounce <= 0 {
+		t.emit()
+		return
+	}
+	t.mu.Lock()
+	if t.stopped || t.pending {
+		t.mu.Unlock()
+		return
+	}
+	t.pending = true
+	t.timer = time.AfterFunc(t.debounce, func() {
+		t.mu.Lock()
+		stopped := t.stopped
+		t.pending = false
+		t.timer = nil
+		t.mu.Unlock()
+		if !stopped {
+			t.emit()
+		}
+	})
+	t.mu.Unlock()
+}
+
+func (t *coalescedSingletonTrigger) Stop() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.stopped = true
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	t.pending = false
+	t.mu.Unlock()
+}
+
 // NodeHardwareProbeReconciler watches cluster Nodes to stamp normalized hardware
-// labels, maintain platform PriorityClasses, synthesize initial InstanceType
-// flavors (without overwriting admin customizations), and create homogeneous
+// labels, synthesize initial InstanceType flavors via a coalesced singleton
+// worker (without overwriting admin customizations), and create homogeneous
 // auto-managed elastic ResourcePools for unclaimed nodes.
 type NodeHardwareProbeReconciler struct {
 	client.Client
-	Config   *platform.Loader
-	Recorder events.EventRecorder
+	Config                  *platform.Loader
+	Recorder                events.EventRecorder
+	MaxConcurrentReconciles int
+
+	// InstanceTypeSyncDebounce optionally overrides DefaultInstanceTypeSyncDebounce (500ms).
+	// Set negative to run without debounce.
+	InstanceTypeSyncDebounce time.Duration
+
+	itTrigger             *coalescedSingletonTrigger
+	devBoxPriorityEnsured atomic.Bool
 }
 
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
@@ -68,34 +160,45 @@ type NodeHardwareProbeReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch
 
-// SetupWithManager registers the node hardware probe controller.
-func (r *NodeHardwareProbeReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	nodeChanged := predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return true },
-		DeleteFunc: func(event.DeleteEvent) bool { return true },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			o, n := e.ObjectOld.(*corev1.Node), e.ObjectNew.(*corev1.Node)
-			return !maps.Equal(o.Labels, n.Labels) || o.Spec.Unschedulable != n.Spec.Unschedulable ||
-				!equality.Semantic.DeepEqual(o.Spec.Taints, n.Spec.Taints) ||
-				!equality.Semantic.DeepEqual(o.Status.Allocatable, n.Status.Allocatable) ||
-				instancetype.NodeReady(o) != instancetype.NodeReady(n)
-		},
+func (r *NodeHardwareProbeReconciler) effectiveDebounce() time.Duration {
+	if r.InstanceTypeSyncDebounce < 0 {
+		return 0
 	}
-	allNodes := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-		var list corev1.NodeList
-		if err := r.List(ctx, &list); err != nil {
-			return nil
-		}
-		reqs := make([]reconcile.Request, 0, len(list.Items))
-		for i := range list.Items {
-			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: list.Items[i].Name}})
-		}
-		return reqs
+	if r.InstanceTypeSyncDebounce > 0 {
+		return r.InstanceTypeSyncDebounce
+	}
+	return DefaultInstanceTypeSyncDebounce
+}
+
+// SetupWithManager registers the per-Node hardware probe controller and its
+// coalesced singleton InstanceType synthesis controller.
+func (r *NodeHardwareProbeReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	trigger := newCoalescedSingletonTrigger(r.effectiveDebounce())
+	r.itTrigger = trigger
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		<-ctx.Done()
+		trigger.Stop()
+		return nil
+	})); err != nil {
+		return fmt.Errorf("register instancetype trigger lifecycle: %w", err)
+	}
+
+	itReconciler := reconcile.Func(func(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+		return ctrl.Result{}, r.reconcileClusterInstanceTypes(ctx)
 	})
+	if err := ctrl.NewControllerManagedBy(mgr).
+		WatchesRawSource(source.Channel(trigger.Channel(), &handler.EnqueueRequestForObject{})).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		Named("hardware-probe-instancetypes").
+		Complete(itReconciler); err != nil {
+		return fmt.Errorf("setup hardware-probe-instancetypes controller: %w", err)
+	}
+
 	configChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		if r.Config != nil {
 			r.Config.Invalidate()
 		}
+		trigger.Trigger()
 		var list corev1.NodeList
 		if err := r.List(ctx, &list); err != nil {
 			return nil
@@ -116,25 +219,128 @@ func (r *NodeHardwareProbeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return true
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&corev1.Node{}, builder.WithPredicates(nodeChanged)).
-		Watches(&v1.ResourcePool{}, allNodes, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&corev1.Node{}, builder.WithPredicates(nodeChangedPredicate())).
+		Watches(&v1.ResourcePool{}, r.resourcePoolWatchHandler()).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("hardware-probe").
 		Complete(r)
 }
 
-// Reconcile probes one Node, updates normalized hardware labels, ensures platform
-// PriorityClasses, and reconciles auto-managed InstanceTypes and elastic ResourcePools.
-func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	var cfg *platform.Config
-	if r.Config != nil {
-		var err error
-		cfg, err = r.Config.Get(ctx)
-		if err != nil {
-			return ctrl.Result{}, err
+// resourcePoolWatchHandler scopes ResourcePool events so auto-managed pool
+// creations and updates enqueue 0 Nodes, auto-managed pool deletions enqueue
+// only Nodes carrying that LabelAutoPool, and manual pool events enqueue only
+// Nodes matching the affected pool's NodeSelector(s).
+func (r *NodeHardwareProbeReconciler) resourcePoolWatchHandler() handler.EventHandler {
+	enqueueMatching := func(
+		ctx context.Context,
+		q workqueue.TypedRateLimitingInterface[reconcile.Request],
+		autoPoolName string,
+		selectors ...labels.Selector,
+	) {
+		var list corev1.NodeList
+		if err := r.List(ctx, &list); err != nil {
+			return
 		}
-	} else {
-		cfg, _ = platform.Parse(nil)
+		for i := range list.Items {
+			n := &list.Items[i]
+			matched := autoPoolName != "" && n.Labels[naming.LabelAutoPool] == autoPoolName
+			if !matched {
+				nLabels := labels.Set(n.Labels)
+				for _, sel := range selectors {
+					if sel != nil && !sel.Empty() && sel.Matches(nLabels) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: n.Name}})
+			}
+		}
+	}
+
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			rp, ok := e.Object.(*v1.ResourcePool)
+			if !ok || rp.Annotations[naming.AnnotationAutoManaged] == valueTrue || len(rp.Spec.NodeSelector) == 0 {
+				return
+			}
+			enqueueMatching(ctx, q, "", labels.SelectorFromSet(rp.Spec.NodeSelector))
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			rp, ok := e.Object.(*v1.ResourcePool)
+			if !ok {
+				return
+			}
+			if rp.Annotations[naming.AnnotationAutoManaged] == valueTrue {
+				enqueueMatching(ctx, q, rp.Name)
+				return
+			}
+			if len(rp.Spec.NodeSelector) == 0 {
+				return
+			}
+			enqueueMatching(ctx, q, "", labels.SelectorFromSet(rp.Spec.NodeSelector))
+		},
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			oldRP, ok1 := e.ObjectOld.(*v1.ResourcePool)
+			newRP, ok2 := e.ObjectNew.(*v1.ResourcePool)
+			if !ok1 || !ok2 {
+				return
+			}
+			oldAuto := oldRP.Annotations[naming.AnnotationAutoManaged] == valueTrue
+			newAuto := newRP.Annotations[naming.AnnotationAutoManaged] == valueTrue
+			if oldAuto && newAuto {
+				return
+			}
+			if oldAuto == newAuto && maps.Equal(oldRP.Spec.NodeSelector, newRP.Spec.NodeSelector) {
+				return
+			}
+			var sels []labels.Selector
+			if !oldAuto && len(oldRP.Spec.NodeSelector) > 0 {
+				sels = append(sels, labels.SelectorFromSet(oldRP.Spec.NodeSelector))
+			}
+			if !newAuto && len(newRP.Spec.NodeSelector) > 0 {
+				sels = append(sels, labels.SelectorFromSet(newRP.Spec.NodeSelector))
+			}
+			if len(sels) > 0 {
+				enqueueMatching(ctx, q, "", sels...)
+			}
+		},
+	}
+}
+
+func (r *NodeHardwareProbeReconciler) loadPlatformConfig(ctx context.Context) (*platform.Config, error) {
+	if r.Config != nil {
+		return r.Config.Get(ctx)
+	}
+	return platform.Parse(nil)
+}
+
+func (r *NodeHardwareProbeReconciler) reconcileClusterInstanceTypes(ctx context.Context) error {
+	cfg, err := r.loadPlatformConfig(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	if cfg.Integrations.DevBox && !r.devBoxPriorityEnsured.Load() {
+		if pErr := ensureDevBoxPriorityClass(ctx, r.Client); pErr != nil {
+			errs = append(errs, pErr)
+		} else {
+			r.devBoxPriorityEnsured.Store(true)
+		}
+	}
+	errs = append(errs, reconcileHardwareInstanceTypes(ctx, r.Client, cfg.InstanceTypes, cfg.GPU))
+	return errors.Join(errs...)
+}
+
+// Reconcile probes one Node, merges normalized hardware + auto-pool labels in
+// a single Node patch, ensures its auto-managed ResourcePool, and triggers the
+// coalesced cluster-wide InstanceType synthesizer.
+func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	cfg, err := r.loadPlatformConfig(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 	var node corev1.Node
 	nodeErr := r.Get(ctx, req.NamespacedName, &node)
@@ -144,12 +350,13 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	var errs []error
 	if nodeErr == nil {
-		errs = append(errs,
-			ensureNormalizedNodeLabels(ctx, r.Client, &node, cfg.GPU.ResourceNames),
-			ensureAutoElasticPoolForNode(ctx, r.Client, &node, cfg.GPU.ResourceNames, r.Recorder),
-		)
+		errs = append(errs, reconcileNodeHardwareAndAutoPool(ctx, r.Client, &node, cfg.GPU.ResourceNames, r.Recorder))
 	}
-	errs = append(errs, reconcileHardwareInstanceTypes(ctx, r.Client, cfg.InstanceTypes, cfg.GPU))
+	if r.itTrigger != nil {
+		r.itTrigger.Trigger()
+	} else {
+		errs = append(errs, r.reconcileClusterInstanceTypes(ctx))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -161,6 +368,7 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 // is no need to revisit them on every Node event.
 type PriorityClassInstaller struct {
 	Client client.Client
+	Config *platform.Loader
 }
 
 // NeedLeaderElection makes only the leader create the PriorityClasses.
@@ -170,7 +378,16 @@ func (PriorityClassInstaller) NeedLeaderElection() bool { return true }
 func (p PriorityClassInstaller) Start(ctx context.Context) error {
 	log := logf.FromContext(ctx).WithName("priorityclass-installer")
 	return wait.PollUntilContextCancel(ctx, 10*time.Second, true, func(ctx context.Context) (bool, error) {
-		if err := ensurePlatformPriorityClasses(ctx, p.Client); err != nil {
+		includeDevBox := false
+		if p.Config != nil {
+			cfg, err := p.Config.Get(ctx)
+			if err != nil {
+				log.Error(err, "Failed to load platform ConfigMap for PriorityClasses, retrying")
+				return false, nil
+			}
+			includeDevBox = cfg.Integrations.DevBox
+		}
+		if err := ensurePlatformPriorityClasses(ctx, p.Client, includeDevBox); err != nil {
 			log.Error(err, "Failed to ensure platform PriorityClasses, retrying")
 			return false, nil
 		}
@@ -178,7 +395,25 @@ func (p PriorityClassInstaller) Start(ctx context.Context) error {
 	})
 }
 
-func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
+func devBoxPriorityClass() schedulingv1.PriorityClass {
+	lower := corev1.PreemptLowerPriority
+	return schedulingv1.PriorityClass{
+		ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityDevBox},
+		Value:            5000,
+		PreemptionPolicy: &lower,
+		Description:      "Standard priority for interactive development sandboxes.",
+	}
+}
+
+func ensureDevBoxPriorityClass(ctx context.Context, c client.Client) error {
+	pc := devBoxPriorityClass()
+	if err := c.Create(ctx, &pc); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create priorityclass %s: %w", pc.Name, err)
+	}
+	return nil
+}
+
+func ensurePlatformPriorityClasses(ctx context.Context, c client.Client, includeDevBox bool) error {
 	never := corev1.PreemptNever
 	lower := corev1.PreemptLowerPriority
 	classes := []schedulingv1.PriorityClass{
@@ -187,12 +422,6 @@ func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 			Value:            10000,
 			PreemptionPolicy: &lower,
 			Description:      "High priority for online inference serving workloads.",
-		},
-		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityDevBox},
-			Value:            5000,
-			PreemptionPolicy: &lower,
-			Description:      "Standard priority for interactive development sandboxes.",
 		},
 		{
 			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityTrain},
@@ -206,6 +435,9 @@ func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 			PreemptionPolicy: &never,
 			Description:      "Opportunistic preemptible priority for Spot workloads; yields to all regular workloads.",
 		},
+	}
+	if includeDevBox {
+		classes = append(classes, devBoxPriorityClass())
 	}
 	var errs []error
 	log := logf.FromContext(ctx)
@@ -223,16 +455,17 @@ func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 	return errors.Join(errs...)
 }
 
-// ensureNormalizedNodeLabels stamps the canonical Kueue ResourceFlavor hardware
-// label keys (gpu-model, rdma) onto eligible compute nodes and removes the
-// legacy provisioning label if still present.
-func ensureNormalizedNodeLabels(
+// reconcileNodeHardwareAndAutoPool merges canonical hardware flavor labels
+// (gpu-model, rdma, removing legacy provisioning) and LabelAutoPool into a
+// single Node patch, then ensures the node's auto-managed elastic ResourcePool.
+func reconcileNodeHardwareAndAutoPool(
 	ctx context.Context,
 	c client.Client,
 	node *corev1.Node,
 	extraGPUs []string,
+	recorder events.EventRecorder,
 ) error {
-	if !instancetype.IsComputeNode(node) {
+	if node == nil || !instancetype.IsComputeNode(node) {
 		return nil
 	}
 
@@ -242,30 +475,67 @@ func ensureNormalizedNodeLabels(
 		rdmaVal = valueTrue
 	}
 
-	orig := node.DeepCopy()
-	if node.Labels == nil {
-		node.Labels = map[string]string{}
+	var pools v1.ResourcePoolList
+	if err := c.List(ctx, &pools); err != nil {
+		return fmt.Errorf("list resourcepools: %w", err)
 	}
-	changed := false
-	if node.Labels[naming.LabelGPUModel] != gpuModel {
+
+	effectiveLabels := effectiveNormalizedLabels(node.Labels, gpuModel, rdmaVal)
+	eligible := isNodeEligibleForAutoPoolWithLabels(node, effectiveLabels, pools.Items, extraGPUs)
+
+	var (
+		wantAutoPool string
+		displayName  string
+		poolGPU      string
+		poolRDMA     bool
+	)
+	if eligible {
+		wantAutoPool, displayName, poolGPU, poolRDMA = autoElasticPoolIdentity(node, extraGPUs)
+	}
+
+	_, hasLegacy := node.Labels[naming.LegacyLabelProvisioning]
+	labelsChanged := node.Labels[naming.LabelGPUModel] != gpuModel ||
+		node.Labels[naming.LabelNetworkRDMA] != rdmaVal ||
+		hasLegacy ||
+		node.Labels[naming.LabelAutoPool] != wantAutoPool
+
+	if labelsChanged {
+		orig := node.DeepCopy()
+		if node.Labels == nil {
+			node.Labels = map[string]string{}
+		}
 		node.Labels[naming.LabelGPUModel] = gpuModel
-		changed = true
-	}
-	if node.Labels[naming.LabelNetworkRDMA] != rdmaVal {
 		node.Labels[naming.LabelNetworkRDMA] = rdmaVal
-		changed = true
+		if hasLegacy {
+			delete(node.Labels, naming.LegacyLabelProvisioning)
+		}
+		if wantAutoPool != "" {
+			node.Labels[naming.LabelAutoPool] = wantAutoPool
+		} else {
+			delete(node.Labels, naming.LabelAutoPool)
+		}
+		if err := c.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+			return fmt.Errorf("patch hardware labels on node %s: %w", node.Name, err)
+		}
 	}
-	if _, hasLegacy := node.Labels[naming.LegacyLabelProvisioning]; hasLegacy {
-		delete(node.Labels, naming.LegacyLabelProvisioning)
-		changed = true
-	}
-	if !changed {
+
+	if !eligible {
 		return nil
 	}
-	if err := c.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
-		return fmt.Errorf("normalize flavor labels on node %s: %w", node.Name, err)
+	return ensureAutoManagedPoolObject(ctx, c, node, pools.Items, wantAutoPool, displayName, poolGPU, poolRDMA, recorder)
+}
+
+func effectiveNormalizedLabels(cur map[string]string, gpuModel, rdmaVal string) map[string]string {
+	_, hasLegacy := cur[naming.LegacyLabelProvisioning]
+	if cur[naming.LabelGPUModel] == gpuModel && cur[naming.LabelNetworkRDMA] == rdmaVal && !hasLegacy {
+		return cur
 	}
-	return nil
+	out := make(map[string]string, len(cur)+2)
+	maps.Copy(out, cur)
+	out[naming.LabelGPUModel] = gpuModel
+	out[naming.LabelNetworkRDMA] = rdmaVal
+	delete(out, naming.LegacyLabelProvisioning)
+	return out
 }
 
 func ensureAutoElasticPoolForNode(
@@ -304,41 +574,63 @@ func ensureAutoElasticPoolForNode(
 			return fmt.Errorf("label node %s for auto pool %s: %w", node.Name, poolName, err)
 		}
 	}
+	return ensureAutoManagedPoolObject(ctx, c, node, pools.Items, poolName, displayName, gpuModel, rdma, recorder)
+}
 
-	var existing v1.ResourcePool
-	err := c.Get(ctx, client.ObjectKey{Name: poolName}, &existing)
-	if apierrors.IsNotFound(err) {
-		rp := &v1.ResourcePool{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: poolName,
-				Annotations: map[string]string{
-					naming.AnnotationAutoManaged: valueTrue,
+func ensureAutoManagedPoolObject(
+	ctx context.Context,
+	c client.Client,
+	node *corev1.Node,
+	pools []v1.ResourcePool,
+	poolName, displayName, gpuModel string,
+	rdma bool,
+	recorder events.EventRecorder,
+) error {
+	var existing *v1.ResourcePool
+	for i := range pools {
+		if pools[i].Name == poolName {
+			existing = &pools[i]
+			break
+		}
+	}
+	if existing == nil {
+		var fetched v1.ResourcePool
+		err := c.Get(ctx, client.ObjectKey{Name: poolName}, &fetched)
+		if apierrors.IsNotFound(err) {
+			rp := &v1.ResourcePool{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: poolName,
+					Annotations: map[string]string{
+						naming.AnnotationAutoManaged: valueTrue,
+					},
 				},
-			},
-			Spec: v1.ResourcePoolSpec{
-				DisplayName:  displayName,
-				RDMA:         rdma,
-				GPUModel:     gpuModel,
-				NodeSelector: map[string]string{naming.LabelAutoPool: poolName},
-			},
-		}
-		if err := c.Create(ctx, rp); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				return nil
+				Spec: v1.ResourcePoolSpec{
+					DisplayName:  displayName,
+					RDMA:         rdma,
+					GPUModel:     gpuModel,
+					NodeSelector: map[string]string{naming.LabelAutoPool: poolName},
+				},
 			}
-			return fmt.Errorf("create auto resourcepool %s: %w", poolName, err)
+			if err := c.Create(ctx, rp); err != nil {
+				if apierrors.IsAlreadyExists(err) {
+					return nil
+				}
+				return fmt.Errorf("create auto resourcepool %s: %w", poolName, err)
+			}
+			logf.FromContext(ctx).Info("Created auto-managed ResourcePool", "resourcepool", poolName)
+			if recorder != nil {
+				recorder.Eventf(rp, node, corev1.EventTypeNormal, "AutoPoolCreated", "Create",
+					"Created auto-managed ResourcePool %s for node %s (gpuModel=%s, rdma=%t)",
+					poolName, node.Name, gpuModel, rdma)
+			}
+			return nil
 		}
-		logf.FromContext(ctx).Info("Created auto-managed ResourcePool", "resourcepool", poolName)
-		if recorder != nil {
-			recorder.Eventf(rp, node, corev1.EventTypeNormal, "AutoPoolCreated", "Create",
-				"Created auto-managed ResourcePool %s for node %s (gpuModel=%s, rdma=%t)",
-				poolName, node.Name, gpuModel, rdma)
+		if err != nil {
+			return fmt.Errorf("get auto resourcepool %s: %w", poolName, err)
 		}
-		return nil
+		existing = &fetched
 	}
-	if err != nil {
-		return fmt.Errorf("get auto resourcepool %s: %w", poolName, err)
-	}
+
 	// The operator owns auto-managed pools: keep their hardware identity in
 	// line with the nodes they select, since flavors and spec.resourcePools
 	// access are derived from it.
@@ -349,7 +641,7 @@ func ensureAutoElasticPoolForNode(
 	orig := existing.DeepCopy()
 	existing.Spec.GPUModel = gpuModel
 	existing.Spec.RDMA = rdma
-	if err := c.Patch(ctx, &existing, client.MergeFrom(orig)); err != nil {
+	if err := c.Patch(ctx, existing, client.MergeFrom(orig)); err != nil {
 		return fmt.Errorf("correct auto resourcepool %s hardware: %w", poolName, err)
 	}
 	logf.FromContext(ctx).Info("Corrected auto-managed ResourcePool hardware",
@@ -358,10 +650,22 @@ func ensureAutoElasticPoolForNode(
 }
 
 func isNodeEligibleForAutoPool(node *corev1.Node, pools []v1.ResourcePool, extraGPUs []string) bool {
+	if node == nil {
+		return false
+	}
+	return isNodeEligibleForAutoPoolWithLabels(node, node.Labels, pools, extraGPUs)
+}
+
+func isNodeEligibleForAutoPoolWithLabels(
+	node *corev1.Node,
+	nodeLabels map[string]string,
+	pools []v1.ResourcePool,
+	extraGPUs []string,
+) bool {
 	if !instancetype.IsComputeNode(node) {
 		return false
 	}
-	if node.Labels[naming.LabelPool] != "" {
+	if nodeLabels[naming.LabelPool] != "" {
 		return false
 	}
 	for _, t := range node.Spec.Taints {
@@ -374,30 +678,17 @@ func isNodeEligibleForAutoPool(node *corev1.Node, pools []v1.ResourcePool, extra
 		}
 		return false
 	}
+	labelSet := labels.Set(nodeLabels)
 	for i := range pools {
 		rp := &pools[i]
 		if rp.Annotations[naming.AnnotationAutoManaged] == valueTrue || len(rp.Spec.NodeSelector) == 0 {
 			continue
 		}
-		if labels.SelectorFromSet(rp.Spec.NodeSelector).Matches(labels.Set(node.Labels)) {
+		if labels.SelectorFromSet(rp.Spec.NodeSelector).Matches(labelSet) {
 			return false
 		}
 	}
 	return true
-}
-
-func gpuSlugFromResourceName(res corev1.ResourceName) string {
-	vendor, device, ok := strings.Cut(string(res), "/")
-	if !ok {
-		return naming.GPUSlug(string(res))
-	}
-	if device != "" && !strings.EqualFold(device, "gpu") {
-		return naming.GPUSlug(device)
-	}
-	if prefix, _, hasDot := strings.Cut(vendor, "."); hasDot && prefix != "" {
-		return naming.SanitizeName(prefix)
-	}
-	return naming.GPUSlug(vendor)
 }
 
 func resolvedNodeHardware(node *corev1.Node, extraGPUs []string) (gpuSlug, displayModel string, rdma bool) {
@@ -416,7 +707,7 @@ func resolvedNodeHardware(node *corev1.Node, extraGPUs []string) (gpuSlug, displ
 			return slug, strings.ToUpper(slug), rdma
 		}
 		if gpuRes != "" && gpuRes != instancetype.ResourceGPU {
-			slug := gpuSlugFromResourceName(gpuRes)
+			slug := naming.GPUSlugFromResourceName(string(gpuRes))
 			return slug, string(gpuRes), rdma
 		}
 		slug := naming.GPUSlug("")

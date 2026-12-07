@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,42 @@ import (
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/registry"
 )
+
+const minRobotRotateRequeue = time.Minute
+
+func sameClientReader(c client.Client, reader client.Reader) bool {
+	if reader == nil || c == nil {
+		return true
+	}
+	rt, ct := reflect.TypeOf(reader), reflect.TypeOf(c)
+	return rt.Comparable() && ct.Comparable() && reader == c
+}
+
+// registrySecretOwned verifies that sec is managed by the workspace operator and
+// carries every required owner label before reading/deleting robot IDs or modifying it.
+func registrySecretOwned(sec *corev1.Secret, requiredLabels map[string]string) bool {
+	if sec == nil || sec.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+		return false
+	}
+	for k, v := range requiredLabels {
+		if sec.Labels[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func nextRobotRotateDelay(now, exp time.Time, cfg registry.Config) time.Duration {
+	if exp.IsZero() {
+		return 0
+	}
+	rotateWindow := time.Duration(float64(cfg.RobotTTL) * cfg.RotationThreshold)
+	delay := exp.Sub(now) - rotateWindow
+	if delay < minRobotRotateRequeue {
+		return minRobotRotateRequeue
+	}
+	return delay
+}
 
 func formatRegistryOwner(clusterName, id string) string {
 	cluster := strings.TrimSpace(clusterName)
@@ -91,14 +128,33 @@ func reconcileHarborRobotSecret(
 		reader = c
 	}
 
+	key := types.NamespacedName{Namespace: ns, Name: secretName}
 	cur := &corev1.Secret{}
-	err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: secretName}, cur)
+	err := c.Get(ctx, key, cur)
 	exists := true
 	if apierrors.IsNotFound(err) {
 		exists = false
 		cur = nil
+		// Check live APIReader on cache miss so unmanaged Secrets carrying reserved
+		// registry names are detected and never adopted or overwritten.
+		if reader != nil && !sameClientReader(c, reader) {
+			live := &corev1.Secret{}
+			liveErr := reader.Get(ctx, key, live)
+			switch {
+			case liveErr == nil:
+				exists = true
+				cur = live
+			case apierrors.IsNotFound(liveErr):
+			default:
+				return 0, liveErr
+			}
+		}
 	} else if err != nil {
 		return 0, err
+	}
+
+	if exists && !registrySecretOwned(cur, labels) {
+		return 0, fmt.Errorf("registry Secret %s/%s already exists and is not managed by %s", ns, secretName, ownerDesc)
 	}
 
 	var requeue time.Duration
@@ -146,7 +202,8 @@ func reconcileHarborRobotSecret(
 		}
 	}
 	if !needsProvision {
-		metrics.ObserveRegistryRobotExpiry(ns, secretName, curExp.Sub(now).Seconds())
+		metrics.ObserveRegistryRobotExpiryAt(ns, secretName, curExp)
+		requeue = minPositiveDuration(requeue, nextRobotRotateDelay(now, curExp, cfg))
 		return requeue, nil
 	}
 
@@ -199,7 +256,8 @@ func reconcileHarborRobotSecret(
 		metrics.IncRegistryRotationFailure(ns, secretName)
 		return 0, err
 	}
-	metrics.ObserveRegistryRobotExpiry(ns, secretName, robot.ExpiresAt.Sub(now).Seconds())
+	metrics.ObserveRegistryRobotExpiryAt(ns, secretName, robot.ExpiresAt)
+	requeue = minPositiveDuration(requeue, nextRobotRotateDelay(now, robot.ExpiresAt, cfg))
 	log.Info("Provisioned Harbor robot Secret",
 		"owner", ownerDesc, "namespace", ns, "secret", secretName, "slot", nextSlot, "robot", robot.Name)
 	return requeue, nil
@@ -219,6 +277,7 @@ func revokeHarborRobotSecret(
 	hc registry.Provider,
 	ownerDesc string,
 	target types.NamespacedName,
+	requiredLabels map[string]string,
 	deleteSecret bool,
 ) error {
 	log := logf.FromContext(ctx)
@@ -233,6 +292,11 @@ func revokeHarborRobotSecret(
 	}
 	if err != nil {
 		return err
+	}
+	if !registrySecretOwned(sec, requiredLabels) {
+		log.Info("Skipping unmanaged Secret during Harbor robot revocation",
+			"owner", ownerDesc, "namespace", target.Namespace, "secret", target.Name)
+		return nil
 	}
 	if !isNilRegistryProvider(hc) {
 		for _, key := range []string{naming.AnnotationRobotID, naming.AnnotationRobotPrevID} {

@@ -12,21 +12,25 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 // fakeHarbor is a minimal in-memory Harbor v2 API covering projects, owner
 // labels, quotas, and robots.
 type fakeHarbor struct {
 	mu       sync.Mutex
+	requests int
 	projects map[string]int64
 	owners   map[int64]string
 	nonEmpty map[string]bool
@@ -60,6 +64,9 @@ func (f *fakeHarbor) addProject(name, owner string) int64 {
 }
 
 func (f *fakeHarbor) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests++
+	f.mu.Unlock()
 	if r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/projects" {
 		var req struct {
 			ProjectName string `json:"project_name"`
@@ -140,17 +147,18 @@ func (f *fakeHarbor) serve(w http.ResponseWriter, r *http.Request) {
 
 func newRegistryTestReconciler(t *testing.T, srvURL, prefix string, objs ...client.Object) (*WorkspaceReconciler, client.Client) {
 	t.Helper()
-	hc, err := harbor.NewClient(harbor.Config{
+	hc, err := harbor.NewClientWithOptions(harbor.Config{
 		URL: srvURL, Username: "admin", Password: "pw",
 		ClusterName: "c1", ProjectPrefix: prefix, PublicProject: "public",
-	})
+	}, harbor.Options{AllowInsecureHTTP: true})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
 	sch := runtime.NewScheme()
 	_ = corev1.AddToScheme(sch)
+	_ = networkingv1.AddToScheme(sch)
 	_ = v1.AddToScheme(sch)
-	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(objs...).Build()
+	fc := fake.NewClientBuilder().WithScheme(sch).WithTypeConverters(managedfields.NewDeducedTypeConverter()).WithObjects(objs...).Build()
 	return &WorkspaceReconciler{Client: fc, APIReader: fc, Scheme: sch, Harbor: hc}, fc
 }
 
@@ -167,6 +175,10 @@ func TestRegistryClaimsLegacyUnlabelledProject(t *testing.T) {
 
 	legacy := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name: naming.RegistryPullSecretName, Namespace: "team-a",
+		Labels: map[string]string{
+			naming.LabelManagedBy: naming.ManagedBy,
+			naming.LabelWorkspace: "team-a",
+		},
 		Annotations: map[string]string{
 			naming.AnnotationRobotName: "robot$ws-team-a-pull-a",
 			naming.AnnotationRobotSlot: robotSlotA,
@@ -302,5 +314,118 @@ func TestFinalizeRegistryOnlyDeletesOwnedEmptyProject(t *testing.T) {
 	}
 	if _, ok := fh.projects["foreign"]; !ok {
 		t.Fatal("foreign project must be retained")
+	}
+}
+
+// Security C-4: Unmanaged Secrets with forged robot annotations must NEVER claim
+// unlabeled projects, trigger DeleteRobot, or be adopted/deleted by the operator.
+func TestRegistryRefusesUnmanagedSecretAndRobotDeletionC4(t *testing.T) {
+	fh, srv := newFakeHarbor(t)
+	fh.addProject("team-victim", "")
+	fh.mu.Lock()
+	fh.robots[777] = "robot$victim-real-robot"
+	fh.robots[888] = "robot$victim-prev-robot"
+	fh.mu.Unlock()
+
+	forgedSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      naming.RegistryPullSecretName,
+			Namespace: "team-victim",
+			// Deliberately missing app.kubernetes.io/managed-by=workspace and workspace owner label.
+			Annotations: map[string]string{
+				naming.AnnotationRobotName:         "robot$team-victim-pull-a",
+				naming.AnnotationRobotSlot:         robotSlotA,
+				naming.AnnotationRobotID:           "777",
+				naming.AnnotationRobotPrevID:       "888",
+				naming.AnnotationRobotPrevRetireAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+			},
+		},
+		Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+	}
+	r, fc := newRegistryTestReconciler(t, srv.URL, "", forgedSecret, defaultSA("team-victim"))
+	ctx := context.Background()
+	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-victim", UID: "uid-attacker"}}
+
+	// 1. Forged unmanaged Secret cannot claim an unlabeled Harbor project.
+	if _, err := r.reconcileRegistry(ctx, ws, "team-victim"); err != nil {
+		t.Fatalf("unexpected error on unlabeled project conflict: %v", err)
+	}
+	if ws.Status.Registry == nil || ws.Status.Registry.Phase != registryPhaseConflict {
+		t.Fatalf("unmanaged forged secret must not claim project, got %+v", ws.Status.Registry)
+	}
+
+	// 2. Even on an owned project, reconcile refuses to adopt/overwrite or retire forged prev-id.
+	fh.mu.Lock()
+	fh.owners[fh.projects["team-victim"]] = "c1/uid-attacker"
+	fh.mu.Unlock()
+	if _, err := r.reconcileRegistry(ctx, ws, "team-victim"); err == nil {
+		t.Fatal("expected error refusing to adopt unmanaged registry Secret")
+	}
+	fh.mu.Lock()
+	_, robot777Alive := fh.robots[777]
+	_, robot888Alive := fh.robots[888]
+	fh.mu.Unlock()
+	if !robot777Alive || !robot888Alive {
+		t.Fatalf("unmanaged secret robot IDs must NEVER be deleted: 777=%v 888=%v", robot777Alive, robot888Alive)
+	}
+
+	// 3. Revoking credentials must NEVER delete robot IDs or the unmanaged Secret.
+	if err := r.revokeRegistryCredentials(ctx, ws, "team-victim", true); err != nil {
+		t.Fatalf("revokeRegistryCredentials: %v", err)
+	}
+	fh.mu.Lock()
+	_, robot777Alive = fh.robots[777]
+	_, robot888Alive = fh.robots[888]
+	fh.mu.Unlock()
+	if !robot777Alive || !robot888Alive {
+		t.Fatalf("revoke must NEVER delete robot IDs from unmanaged Secret: 777=%v 888=%v", robot777Alive, robot888Alive)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: "team-victim", Name: naming.RegistryPullSecretName}, &corev1.Secret{}); err != nil {
+		t.Fatalf("unmanaged Secret must not be deleted on revoke: %v", err)
+	}
+}
+
+// Steady-state reconciles must make 0 Harbor HTTP calls while still scheduling
+// proactive rotation requeue (>= 1m) and honoring platform reservedProjects.
+func TestWorkspaceRegistrySteadyStateZeroHarborCallsAndReservedProjects(t *testing.T) {
+	fh, srv := newFakeHarbor(t)
+	r, _ := newRegistryTestReconciler(t, srv.URL, "", defaultSA("team-steady"))
+	ctx := context.Background()
+
+	// Platform-configured reservedProjects rejects matching project names (and kubeport-system is no longer hardcoded).
+	platformCfg := &platform.Config{Registry: platform.RegistryConfig{ReservedProjects: []string{"corp-infra"}}}
+	if reason, _ := validateHarborProjectName("kubeport-system", "library"); reason != "" {
+		t.Fatalf("kubeport-system must not be hardcoded reserved anymore, got reason=%q", reason)
+	}
+	if reason, _ := validateHarborProjectName("corp-infra", "library", platformCfg.Registry.ReservedProjects...); reason != "ReservedProjectName" {
+		t.Fatalf("expected ReservedProjectName for platform reservedProjects entry, got %q", reason)
+	}
+
+	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-steady", UID: "uid-steady", Generation: 1}}
+	requeue1, err := r.reconcileRegistryWithConfig(ctx, ws, ws.DeepCopy(), platformCfg, "team-steady")
+	if err != nil {
+		t.Fatalf("initial reconcileRegistryWithConfig: %v", err)
+	}
+	if requeue1 < minRobotRotateRequeue {
+		t.Fatalf("expected proactive rotation requeue >= %v, got %v", minRobotRotateRequeue, requeue1)
+	}
+	ws.Status.ObservedGeneration = ws.Generation
+
+	fh.mu.Lock()
+	fh.requests = 0
+	fh.mu.Unlock()
+
+	requeue2, err := r.reconcileRegistryWithConfig(ctx, ws, ws.DeepCopy(), platformCfg, "team-steady")
+	if err != nil {
+		t.Fatalf("steady-state reconcileRegistryWithConfig: %v", err)
+	}
+	if requeue2 < minRobotRotateRequeue {
+		t.Fatalf("expected steady-state proactive rotation requeue >= %v, got %v", minRobotRotateRequeue, requeue2)
+	}
+	fh.mu.Lock()
+	steadyCalls := fh.requests
+	fh.mu.Unlock()
+	if steadyCalls != 0 {
+		t.Fatalf("expected 0 Harbor HTTP calls on steady-state reconcile, got %d", steadyCalls)
 	}
 }

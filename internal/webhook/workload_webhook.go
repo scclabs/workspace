@@ -17,34 +17,30 @@ limitations under the License.
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
+	"gomodules.xyz/jsonpatch/v2"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
-
-var defaultTrustedSAPrefixes = []string{
-	"system:serviceaccount:workspace-system:",
-	"system:serviceaccount:devbox-system:",
-	"system:serviceaccount:kubeport-system:",
-}
 
 var (
 	allowedRuntimeClasses = []string{
@@ -74,7 +70,57 @@ var (
 		"kueue.x-k8s.io/priority-class",
 		naming.LabelKueueMaxExecTimeSeconds,
 	}
+	workspacePrefixBytes = []byte("workspace.scclabs.dev/")
 )
+
+type lightweightObjectMeta struct {
+	Name              string                  `json:"name,omitempty"`
+	Namespace         string                  `json:"namespace,omitempty"`
+	DeletionTimestamp *metav1.Time            `json:"deletionTimestamp,omitempty"`
+	Labels            map[string]string       `json:"labels,omitempty"`
+	Annotations       map[string]string       `json:"annotations,omitempty"`
+	OwnerReferences   []metav1.OwnerReference `json:"ownerReferences,omitempty"`
+}
+
+type workloadEnvelope struct {
+	APIVersion string                `json:"apiVersion"`
+	Kind       string                `json:"kind"`
+	Metadata   lightweightObjectMeta `json:"metadata"`
+	Spec       json.RawMessage       `json:"spec,omitempty"`
+}
+
+type cronJobMetaState struct {
+	hasMeta     bool
+	labels      map[string]string
+	annotations map[string]string
+	origLabels  map[string]string
+}
+
+type workloadMutationContext struct {
+	namespace               string
+	env                     *workloadEnvelope
+	oldEnv                  *workloadEnvelope
+	templates               []extractedTemplate
+	cronMeta                *cronJobMetaState
+	nsInfo                  *admissionNamespaceInfo
+	trusted                 bool
+	isKueueCaller           bool
+	protectedExistingMarker bool
+	defaultIT               string
+	optionalIT              bool
+	effectiveQueue          string
+	injectQueueDefaults     bool
+	valOpts                 tenantPodValidateOpts
+	cfg                     *platform.Config
+	topRDMA                 bool
+	ops                     []jsonpatch.JsonPatchOperation
+}
+
+type protectedMetaKey struct {
+	scope    string
+	metaKind string
+	key      string
+}
 
 type tenantPodValidateOpts struct {
 	kueueEnabled         bool
@@ -84,9 +130,10 @@ type tenantPodValidateOpts struct {
 	// identical to oldObject so pre-existing objects remain editable.
 	devBoxResourcesUnchanged bool
 	// preservedProtected holds protected metadata key/value pairs already present
-	// anywhere in oldObject on UPDATE, so non-trusted controllers such as Kueue can
-	// update workloads created by platform controllers without re-adding them.
-	preservedProtected map[string]string
+	// in top-level or pod-template metadata of oldObject on UPDATE, so non-trusted
+	// controllers such as Kueue can update workloads created by platform controllers
+	// without re-adding them.
+	preservedProtected map[protectedMetaKey]string
 }
 
 // WorkloadMutator injects the Workspace default Kueue queue onto root workloads
@@ -99,7 +146,8 @@ type WorkloadMutator struct {
 	// CatalogReader optionally provides a cached client.Reader for low-cardinality
 	// catalog lookups (Namespace, InstanceType). Falls back to Client.
 	CatalogReader client.Reader
-	// Config optionally provides platform-wide Optional-mode resource guardrails.
+	// Config optionally provides platform-wide Optional-mode resource guardrails,
+	// integration toggles, and security allowlists.
 	Config *platform.Loader
 	// KueueEnabled controls whether default kueue.x-k8s.io/queue-name labels are
 	// injected onto root workloads.
@@ -110,6 +158,8 @@ type WorkloadMutator struct {
 	// IdentityNamespaces lists dedicated identity namespaces (e.g. workspace-accounts,
 	// workspace-managers) whose ServiceAccounts must never be treated as system controllers.
 	IdentityNamespaces []string
+	// SecretCacheEnabled indicates CatalogReader has RBAC and informer caching for managed Secrets.
+	SecretCacheEnabled bool
 }
 
 func (m *WorkloadMutator) catalogReader() client.Reader {
@@ -117,6 +167,16 @@ func (m *WorkloadMutator) catalogReader() client.Reader {
 		return m.CatalogReader
 	}
 	return m.Client
+}
+
+func (m *WorkloadMutator) secretReader() client.Reader {
+	if m.SecretCacheEnabled && m.CatalogReader != nil {
+		return m.CatalogReader
+	}
+	if m.Client == nil {
+		return m.CatalogReader
+	}
+	return nil
 }
 
 // Handle processes top-level workload CREATE and UPDATE admission requests.
@@ -127,17 +187,17 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 }
 
 func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (admission.Response, string) {
-	obj := &unstructured.Unstructured{}
-	if err := json.Unmarshal(req.Object.Raw, &obj.Object); err != nil {
+	var env workloadEnvelope
+	if err := json.Unmarshal(req.Object.Raw, &env); err != nil {
 		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
 	}
-	if obj.GetDeletionTimestamp() != nil {
+	if env.Metadata.DeletionTimestamp != nil {
 		return admission.Allowed("deleting workload is exempt"), reasonExempt
 	}
 
 	nsName := req.Namespace
 	if nsName == "" {
-		nsName = obj.GetNamespace()
+		nsName = env.Metadata.Namespace
 	}
 	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
 	if cfgErr != nil {
@@ -151,220 +211,394 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Allowed("namespace is not a managed workspace workload namespace"), reasonNotManaged
 	}
 
-	var oldObj *unstructured.Unstructured
+	templates, err := extractWorkloadTemplates(env.Kind, env.Spec, cfg, false)
+	if err != nil {
+		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
+	}
+
+	var cronMeta *cronJobMetaState
+	if env.Kind == kindCronJob {
+		cronMeta = extractCronJobMeta(env.Spec)
+	}
+
+	origTopLabels := maps.Clone(env.Metadata.Labels)
+
+	var oldEnv *workloadEnvelope
+	var oldTemplates []extractedTemplate
+	var oldCronMeta *cronJobMetaState
 	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
-		oldObj = &unstructured.Unstructured{}
-		if err := json.Unmarshal(req.OldObject.Raw, &oldObj.Object); err != nil {
-			return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode oldObject: %w", err)), reasonInvalidRequest
+		if bytes.Equal(req.Object.Raw, req.OldObject.Raw) {
+			oldEnvCopy := env
+			oldEnvCopy.Metadata.Labels = origTopLabels
+			oldEnv = &oldEnvCopy
+			oldTemplates = templates
+			if cronMeta != nil {
+				oldCronCopy := cronJobMetaState{
+					hasMeta:     cronMeta.hasMeta,
+					labels:      cronMeta.origLabels,
+					annotations: cronMeta.annotations,
+				}
+				oldCronMeta = &oldCronCopy
+			}
+		} else {
+			oldEnv = &workloadEnvelope{}
+			if err := json.Unmarshal(req.OldObject.Raw, oldEnv); err != nil {
+				return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode oldObject: %w", err)), reasonInvalidRequest
+			}
+			if oldEnv.Kind == env.Kind && bytes.Equal(oldEnv.Spec, env.Spec) {
+				oldTemplates = templates
+			} else {
+				oldTemplates, err = extractWorkloadTemplates(oldEnv.Kind, oldEnv.Spec, cfg, true)
+				if err != nil {
+					return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode oldObject templates: %w", err)), reasonInvalidRequest
+				}
+			}
+			if oldEnv.Kind == kindCronJob {
+				oldCronMeta = extractCronJobMeta(oldEnv.Spec)
+			}
 		}
 	}
 
-	trusted := m.isTrustedCaller(req.UserInfo.Username) ||
-		m.isVerifiedTrustedReplicaSet(ctx, nsName, req.UserInfo.Username, obj)
-	if denyMsg, reason := m.validateIncomingWorkload(req, nsName, obj, oldObj, trusted); denyMsg != "" {
+	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg) ||
+		m.isVerifiedTrustedReplicaSet(ctx, nsName, req.UserInfo.Username, &env)
+
+	protectedExistingMarker, denyMsg, reason := m.validateIncomingWorkload(
+		req, nsName, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, cfg,
+	)
+	if denyMsg != "" {
 		return admission.Denied(denyMsg), reason
 	}
 
-	hasParent := hasParentWorkloadOwner(obj.GetOwnerReferences())
+	hasParent := hasParentWorkloadOwner(env.Metadata.OwnerReferences)
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
-	effectiveQueue, injectQueueDefaults, changed, qErr := m.prepareTopLevelQueue(
-		req, obj, oldObj, nsInfo, hasParent, trusted, isKueueCaller,
+	effectiveQueue, injectQueueDefaults, qErr := m.prepareTopLevelQueue(
+		req, &env, oldEnv, cronMeta, oldCronMeta, nsInfo, hasParent, trusted, isKueueCaller, cfg,
 	)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonMaxExecTime)
 	}
 
-	defaultIT := nsInfo.defaultInstanceType
-	optionalIT := isOptionalInstanceType(nsInfo.ns, cfg)
-	valOpts := m.buildWorkloadValidateOpts(obj, oldObj, isKueueCaller)
+	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, isKueueCaller, cfg)
+	wctx := &workloadMutationContext{
+		namespace:               nsName,
+		env:                     &env,
+		oldEnv:                  oldEnv,
+		templates:               templates,
+		cronMeta:                cronMeta,
+		nsInfo:                  nsInfo,
+		trusted:                 trusted,
+		isKueueCaller:           isKueueCaller,
+		protectedExistingMarker: protectedExistingMarker,
+		defaultIT:               nsInfo.defaultInstanceType,
+		optionalIT:              isOptionalInstanceType(nsInfo.ns, cfg),
+		effectiveQueue:          effectiveQueue,
+		injectQueueDefaults:     injectQueueDefaults,
+		valOpts:                 valOpts,
+		cfg:                     cfg,
+	}
 
-	mutated, anyRDMA, err := m.applyWorkloadInstanceType(
-		ctx, nsName, obj, nsInfo, trusted, isKueueCaller, defaultIT, optionalIT,
-		effectiveQueue, injectQueueDefaults, valOpts, cfg,
-	)
+	_, anyRDMA, err := m.applyWorkloadInstanceType(ctx, wctx)
 	if err != nil {
 		return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
 	}
-	if mutated {
-		changed = true
-	}
 
-	if (!hasParent || obj.GetKind() == kindJobSet) && anyRDMA && !isTemplateOnlyKind(obj.GetKind()) {
-		if err := validateMultinodeRDMAWorkload(obj); err != nil {
+	if (!hasParent || env.Kind == kindJobSet) && anyRDMA && !isTemplateOnlyKind(env.Kind) {
+		if err := validateMultinodeRDMAFromEnvelope(&env, cfg); err != nil {
 			return admission.Denied(err.Error()), reasonRDMAPolicy
 		}
 	}
 
-	if !changed {
+	diffStringMap(&wctx.ops, "/metadata/labels", origTopLabels, env.Metadata.Labels)
+	if cronMeta != nil {
+		diffTemplateMetadata(&wctx.ops, "/spec/jobTemplate", cronMeta.hasMeta, cronMeta.origLabels, cronMeta.labels, nil, nil)
+	}
+
+	if len(wctx.ops) == 0 {
 		return admission.Allowed("no workload mutation needed"), reasonOK
 	}
-	return marshalPatch(req, obj.Object), reasonOK
+	return patchedResponse(wctx.ops), reasonOK
+}
+
+func extractCronJobMeta(specRaw json.RawMessage) *cronJobMetaState {
+	state := &cronJobMetaState{}
+	if !isNonNullJSON(specRaw) {
+		return state
+	}
+	var spec struct {
+		JobTemplate struct {
+			Metadata json.RawMessage `json:"metadata,omitempty"`
+		} `json:"jobTemplate"`
+	}
+	if err := json.Unmarshal(specRaw, &spec); err != nil {
+		return state
+	}
+	state.hasMeta = isNonNullJSON(spec.JobTemplate.Metadata)
+	if !state.hasMeta {
+		return state
+	}
+	var meta rawTemplateMeta
+	if err := json.Unmarshal(spec.JobTemplate.Metadata, &meta); err != nil {
+		return state
+	}
+	state.labels = meta.Labels
+	state.annotations = meta.Annotations
+	state.origLabels = maps.Clone(meta.Labels)
+	return state
 }
 
 func (m *WorkloadMutator) validateIncomingWorkload(
 	req admission.Request,
 	nsName string,
-	obj, oldObj *unstructured.Unstructured,
+	env, oldEnv *workloadEnvelope,
+	templates, oldTemplates []extractedTemplate,
+	cronMeta, oldCronMeta *cronJobMetaState,
 	trusted bool,
-) (string, string) {
+	cfg *platform.Config,
+) (protectedExistingMarker bool, denyMsg string, reason string) {
 	if trusted {
-		return "", ""
+		return false, "", ""
 	}
 	if req.Operation == admissionv1.Create {
-		if ref := controllerOwnerRef(obj.GetOwnerReferences()); ref != nil &&
-			!isSystemControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces) {
-			return fmt.Sprintf("controller ownerReference %s/%s cannot be set on workloads by tenant callers", ref.Kind, ref.Name), reasonSecurityGuard
+		if ref := controllerOwnerRef(env.Metadata.OwnerReferences); ref != nil &&
+			!isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg) {
+			return false, fmt.Sprintf("controller ownerReference %s/%s cannot be set on workloads by tenant callers", ref.Kind, ref.Name), reasonSecurityGuard
 		}
 	}
-	if kErr := rejectKueueManagedTamper(req, obj, oldObj, req.UserInfo.Username); kErr != nil {
-		return kErr.Error(), reasonKueueTamper
+	if req.Operation == admissionv1.Update && oldEnv != nil {
+		markerFound, err := validateProtectedTrustedOrHelperUpdate(env, oldEnv, oldTemplates, oldCronMeta, cfg)
+		if err != nil {
+			return false, err.Error(), reasonSecurityGuard
+		}
+		protectedExistingMarker = markerFound
 	}
-	if obj.GetKind() == kindDevBox {
-		if dErr := rejectDevBoxDisallowedKueueMetadata(req, obj, oldObj, req.UserInfo.Username); dErr != nil {
-			return dErr.Error(), reasonKueueTamper
+	if kErr := rejectKueueManagedTamperEnv(req, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, req.UserInfo.Username); kErr != nil {
+		return false, kErr.Error(), reasonKueueTamper
+	}
+	if a := lookupWorkloadAdapter(env.Kind, cfg); a != nil && a.validateIncoming != nil {
+		if aErr := a.validateIncoming(req, env, oldEnv, req.UserInfo.Username); aErr != nil {
+			return false, aErr.Error(), reasonKueueTamper
 		}
 	}
-	return "", ""
+	return protectedExistingMarker, "", ""
+}
+
+// validateProtectedTrustedOrHelperUpdate closes confused-deputy UPDATE bypasses
+// (C-3): if an existing workload carries trusted-workload="true" or
+// devbox.scclabs.dev/workload-role="helper", non-trusted callers may ONLY update
+// non-template metadata or suspend/replicas (never spec.template, Job
+// parallelism/completions, or any other spec field).
+func validateProtectedTrustedOrHelperUpdate(
+	env, oldEnv *workloadEnvelope,
+	oldTemplates []extractedTemplate,
+	oldCronMeta *cronJobMetaState,
+	cfg *platform.Config,
+) (bool, error) {
+	marker := findProtectedWorkloadMarker(oldEnv, oldTemplates, oldCronMeta, cfg)
+	if marker == "" {
+		return false, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(oldEnv.Spec), bytes.TrimSpace(env.Spec)) {
+		return true, nil
+	}
+	var oldSpecMap, newSpecMap map[string]any
+	if isNonNullJSON(oldEnv.Spec) {
+		if err := json.Unmarshal(oldEnv.Spec, &oldSpecMap); err != nil {
+			return true, fmt.Errorf("cannot verify spec immutability for workload carrying %s: %w", marker, err)
+		}
+	}
+	if isNonNullJSON(env.Spec) {
+		if err := json.Unmarshal(env.Spec, &newSpecMap); err != nil {
+			return true, fmt.Errorf("cannot verify spec immutability for workload carrying %s: %w", marker, err)
+		}
+	}
+	stripAllowedProtectedUpdateSpecFields(env.Kind, oldSpecMap)
+	stripAllowedProtectedUpdateSpecFields(env.Kind, newSpecMap)
+	if !equality.Semantic.DeepEqual(oldSpecMap, newSpecMap) {
+		return true, fmt.Errorf("cannot modify spec of workload carrying %s as a non-trusted caller", marker)
+	}
+	return true, nil
+}
+
+func findProtectedWorkloadMarker(
+	oldEnv *workloadEnvelope,
+	oldTemplates []extractedTemplate,
+	oldCronMeta *cronJobMetaState,
+	cfg *platform.Config,
+) string {
+	if oldEnv == nil {
+		return ""
+	}
+	devBoxEnabled := cfg != nil && cfg.Integrations.DevBox
+	if oldEnv.Metadata.Annotations[naming.AnnotationTrustedWorkload] == valueTrue {
+		return naming.AnnotationTrustedWorkload
+	}
+	if devBoxEnabled && oldEnv.Metadata.Labels[labelWorkloadRole] == workloadRoleHelper {
+		return labelWorkloadRole + "=" + workloadRoleHelper
+	}
+	if oldCronMeta != nil {
+		if oldCronMeta.annotations[naming.AnnotationTrustedWorkload] == valueTrue {
+			return naming.AnnotationTrustedWorkload
+		}
+		if devBoxEnabled && oldCronMeta.labels[labelWorkloadRole] == workloadRoleHelper {
+			return labelWorkloadRole + "=" + workloadRoleHelper
+		}
+	}
+	for i := range oldTemplates {
+		if oldTemplates[i].annotations[naming.AnnotationTrustedWorkload] == valueTrue {
+			return naming.AnnotationTrustedWorkload
+		}
+		if devBoxEnabled && oldTemplates[i].labels[labelWorkloadRole] == workloadRoleHelper {
+			return labelWorkloadRole + "=" + workloadRoleHelper
+		}
+	}
+	return ""
+}
+
+func stripAllowedProtectedUpdateSpecFields(kind string, specMap map[string]any) {
+	if len(specMap) == 0 {
+		return
+	}
+	delete(specMap, "suspend")
+	if kind != kindJob {
+		delete(specMap, "replicas")
+	}
+	if rp, ok := specMap["runPolicy"].(map[string]any); ok {
+		delete(rp, "suspend")
+		if len(rp) == 0 {
+			delete(specMap, "runPolicy")
+		}
+	}
 }
 
 func (m *WorkloadMutator) buildWorkloadValidateOpts(
-	obj, oldObj *unstructured.Unstructured,
+	env, oldEnv *workloadEnvelope,
+	oldTemplates []extractedTemplate,
+	oldCronMeta *cronJobMetaState,
 	isKueueCaller bool,
+	cfg *platform.Config,
 ) tenantPodValidateOpts {
 	valOpts := tenantPodValidateOpts{
 		kueueEnabled:         m.KueueEnabled,
 		allowPoolTolerations: m.KueueEnabled && isKueueCaller,
 	}
-	if oldObj != nil {
-		valOpts.existingPoolTols = collectExistingPoolTolerations(oldObj)
-		valOpts.preservedProtected = collectPreservedProtectedMetadata(oldObj)
-		if obj.GetKind() == kindDevBox {
-			valOpts.devBoxResourcesUnchanged = devBoxResourcesUnchanged(oldObj, obj)
+	if oldEnv != nil {
+		valOpts.existingPoolTols = collectExistingPoolTolerationsEnv(oldEnv, oldTemplates)
+		valOpts.preservedProtected = collectPreservedProtectedMetadataEnv(oldEnv, oldTemplates, oldCronMeta, cfg)
+		if env.Kind == kindDevBox && cfg != nil && cfg.Integrations.DevBox {
+			valOpts.devBoxResourcesUnchanged = devBoxResourcesUnchangedRaw(oldEnv.Spec, env.Spec)
 		}
 	}
 	return valOpts
 }
 
-func (m *WorkloadMutator) isTrustedCaller(username string) bool {
-	return isTrustedCallerWithPrefixes(username, m.TrustedSAPrefixes)
-}
-
 func (m *WorkloadMutator) prepareTopLevelQueue(
 	req admission.Request,
-	obj, oldObj *unstructured.Unstructured,
+	env, oldEnv *workloadEnvelope,
+	cronMeta, oldCronMeta *cronJobMetaState,
 	nsInfo *admissionNamespaceInfo,
-	hasParent bool,
-	trusted bool,
-	isKueueCaller bool,
-) (string, bool, bool, error) {
-	changed := m.maybeInjectTopLevelQueue(obj, nsInfo.defaultQueue, hasParent, trusted)
-	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(obj.GetKind()) {
-		return "", false, changed, nil
+	hasParent, trusted, isKueueCaller bool,
+	cfg *platform.Config,
+) (string, bool, error) {
+	m.maybeInjectTopLevelQueue(env, cronMeta, nsInfo.defaultQueue, hasParent, trusted, cfg)
+	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
+		return "", false, nil
 	}
-	effectiveQueue := workloadEffectiveQueue(obj)
+	effectiveQueue := workloadEffectiveQueueEnv(env, cronMeta)
 	injectQueueDefaults := effectiveQueue != "" && req.Operation != admissionv1.Update
 	if injectQueueDefaults && effectiveQueue == naming.SpotQueueName {
-		topLabels := obj.GetLabels()
-		if topLabels[naming.LabelQueueClass] != queueClassSpot {
-			if topLabels == nil {
-				topLabels = map[string]string{}
+		if env.Metadata.Labels[naming.LabelQueueClass] != queueClassSpot {
+			if env.Metadata.Labels == nil {
+				env.Metadata.Labels = map[string]string{}
 			}
-			topLabels[naming.LabelQueueClass] = queueClassSpot
-			obj.SetLabels(topLabels)
-			changed = true
+			env.Metadata.Labels[naming.LabelQueueClass] = queueClassSpot
 		}
 	}
-	maxExecChanged, err := m.applyWorkloadMaxExecTime(
-		req, obj, oldObj, nsInfo, effectiveQueue, hasParent, trusted, isKueueCaller,
-	)
-	if err != nil {
-		return "", false, false, err
+	if err := m.applyWorkloadMaxExecTime(
+		req, env, oldEnv, cronMeta, oldCronMeta, nsInfo, effectiveQueue, hasParent, trusted, isKueueCaller, cfg,
+	); err != nil {
+		return "", false, err
 	}
-	if maxExecChanged {
-		changed = true
-	}
-	return effectiveQueue, injectQueueDefaults, changed, nil
+	return effectiveQueue, injectQueueDefaults, nil
 }
 
 func (m *WorkloadMutator) applyWorkloadMaxExecTime(
 	req admission.Request,
-	obj, oldObj *unstructured.Unstructured,
+	env, oldEnv *workloadEnvelope,
+	cronMeta, oldCronMeta *cronJobMetaState,
 	nsInfo *admissionNamespaceInfo,
 	effectiveQueue string,
 	hasParent, trusted, isKueueCaller bool,
-) (bool, error) {
-	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(obj.GetKind()) {
-		return false, nil
+	cfg *platform.Config,
+) error {
+	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
+		return nil
 	}
-	if trusted && (obj.GetLabels()[labelWorkloadRole] == workloadRoleHelper || isServingWorkloadKind(obj.GetKind())) {
-		return false, nil
+	isHelper := cfg != nil && cfg.Integrations.DevBox && env.Metadata.Labels[labelWorkloadRole] == workloadRoleHelper
+	if trusted && (isHelper || isServingWorkloadKind(env.Kind)) {
+		return nil
 	}
 	ceilingSecs, ceilingStr := nsInfo.maxExecTimeForQueue(effectiveQueue)
 	enforceTenant := !trusted && !isKueueCaller
 	if req.Operation == admissionv1.Update {
 		if !enforceTenant {
-			return false, nil
+			return nil
 		}
-		return applyUpdateWorkloadMaxExecTime(obj, oldObj, effectiveQueue, ceilingSecs, ceilingStr)
+		return applyUpdateWorkloadMaxExecTimeEnv(env, oldEnv, cronMeta, oldCronMeta, effectiveQueue, ceilingSecs, ceilingStr)
 	}
-	return applyCreateWorkloadMaxExecTime(obj, ceilingSecs, ceilingStr, enforceTenant)
+	return applyCreateWorkloadMaxExecTimeEnv(env, cronMeta, ceilingSecs, ceilingStr, enforceTenant)
 }
 
-func applyCreateWorkloadMaxExecTime(
-	obj *unstructured.Unstructured,
+func applyCreateWorkloadMaxExecTimeEnv(
+	env *workloadEnvelope,
+	cronMeta *cronJobMetaState,
 	ceilingSecs int64,
 	ceilingStr string,
 	enforceTenant bool,
-) (bool, error) {
-	topLabels := obj.GetLabels()
-	topRaw, hasTop := topLabels[naming.LabelKueueMaxExecTimeSeconds]
-	if obj.GetKind() == kindCronJob {
-		return applyCreateCronJobMaxExecTime(obj, topLabels, topRaw, hasTop, ceilingSecs, ceilingStr, enforceTenant)
+) error {
+	topRaw, hasTop := env.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds]
+	if env.Kind == kindCronJob && cronMeta != nil {
+		return applyCreateCronJobMaxExecTimeEnv(env, cronMeta, topRaw, hasTop, ceilingSecs, ceilingStr, enforceTenant)
 	}
 	if hasTop {
 		if enforceTenant {
-			if err := validateMaxExecTimeValue(topRaw, ceilingSecs); err != nil {
-				return false, err
-			}
+			return validateMaxExecTimeValue(topRaw, ceilingSecs)
 		}
-		return false, nil
+		return nil
 	}
 	if ceilingStr == "" {
-		return false, nil
+		return nil
 	}
-	if topLabels == nil {
-		topLabels = map[string]string{}
+	if env.Metadata.Labels == nil {
+		env.Metadata.Labels = map[string]string{}
 	}
-	topLabels[naming.LabelKueueMaxExecTimeSeconds] = ceilingStr
-	obj.SetLabels(topLabels)
-	return true, nil
+	env.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds] = ceilingStr
+	return nil
 }
 
-func applyCreateCronJobMaxExecTime(
-	obj *unstructured.Unstructured,
-	topLabels map[string]string,
+func applyCreateCronJobMaxExecTimeEnv(
+	env *workloadEnvelope,
+	cronMeta *cronJobMetaState,
 	topRaw string,
 	hasTop bool,
 	ceilingSecs int64,
 	ceilingStr string,
 	enforceTenant bool,
-) (bool, error) {
-	jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
-	jobRaw, hasJob := jobLabels[naming.LabelKueueMaxExecTimeSeconds]
+) error {
+	jobRaw, hasJob := cronMeta.labels[naming.LabelKueueMaxExecTimeSeconds]
 	if enforceTenant {
 		if hasTop {
 			if err := validateMaxExecTimeValue(topRaw, ceilingSecs); err != nil {
-				return false, err
+				return err
 			}
 		}
 		if hasJob {
 			if err := validateMaxExecTimeValue(jobRaw, ceilingSecs); err != nil {
-				return false, err
+				return err
 			}
 		}
 	}
 	if hasTop && hasJob {
-		return false, nil
+		return nil
 	}
 	chosen := ceilingStr
 	if hasJob {
@@ -373,114 +607,104 @@ func applyCreateCronJobMaxExecTime(
 		chosen = topRaw
 	}
 	if chosen == "" {
-		return false, nil
+		return nil
 	}
-	changed := false
 	if !hasTop {
-		if topLabels == nil {
-			topLabels = map[string]string{}
+		if env.Metadata.Labels == nil {
+			env.Metadata.Labels = map[string]string{}
 		}
-		topLabels[naming.LabelKueueMaxExecTimeSeconds] = chosen
-		obj.SetLabels(topLabels)
-		changed = true
+		env.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds] = chosen
 	}
 	if !hasJob {
-		if jobLabels == nil {
-			jobLabels = map[string]string{}
+		if cronMeta.labels == nil {
+			cronMeta.labels = map[string]string{}
 		}
-		jobLabels[naming.LabelKueueMaxExecTimeSeconds] = chosen
-		setStringMapAt(obj.Object, jobLabels, "spec", "jobTemplate", "metadata", "labels")
-		changed = true
+		cronMeta.labels[naming.LabelKueueMaxExecTimeSeconds] = chosen
 	}
-	return changed, nil
+	return nil
 }
 
-func applyUpdateWorkloadMaxExecTime(
-	obj, oldObj *unstructured.Unstructured,
+func applyUpdateWorkloadMaxExecTimeEnv(
+	env, oldEnv *workloadEnvelope,
+	cronMeta, oldCronMeta *cronJobMetaState,
 	effectiveQueue string,
 	ceilingSecs int64,
 	ceilingStr string,
-) (bool, error) {
-	queueChanged := oldObj == nil || workloadEffectiveQueue(oldObj) != effectiveQueue
+) error {
+	queueChanged := oldEnv == nil || workloadEffectiveQueueEnv(oldEnv, oldCronMeta) != effectiveQueue
 	var oldTopLabels map[string]string
-	if oldObj != nil {
-		oldTopLabels = oldObj.GetLabels()
+	if oldEnv != nil {
+		oldTopLabels = oldEnv.Metadata.Labels
 	}
-	topLabels := obj.GetLabels()
-	topVal, hasTop := topLabels[naming.LabelKueueMaxExecTimeSeconds]
+	topVal, hasTop := env.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds]
 	oldTopVal, hasOldTop := oldTopLabels[naming.LabelKueueMaxExecTimeSeconds]
 
-	if obj.GetKind() == kindCronJob {
-		return applyUpdateCronJobMaxExecTime(
-			obj, oldObj, topLabels, topVal, hasTop, oldTopVal, hasOldTop,
+	if env.Kind == kindCronJob && cronMeta != nil {
+		return applyUpdateCronJobMaxExecTimeEnv(
+			env, cronMeta, oldCronMeta, topVal, hasTop, oldTopVal, hasOldTop,
 			queueChanged, ceilingSecs, ceilingStr,
 		)
 	}
 	if hasTop {
 		if queueChanged || !hasOldTop || topVal != oldTopVal {
-			if err := validateMaxExecTimeValue(topVal, ceilingSecs); err != nil {
-				return false, err
-			}
+			return validateMaxExecTimeValue(topVal, ceilingSecs)
 		}
-		return false, nil
+		return nil
 	}
 	if hasOldTop && ceilingSecs > 0 {
-		return false, denyErr(
+		return denyErr(
 			reasonMaxExecTime,
 			"%s cannot be removed when namespace queue limit (%ds) is configured",
 			naming.LabelKueueMaxExecTimeSeconds, ceilingSecs,
 		)
 	}
 	if queueChanged && ceilingSecs > 0 && ceilingStr != "" {
-		if topLabels == nil {
-			topLabels = map[string]string{}
+		if env.Metadata.Labels == nil {
+			env.Metadata.Labels = map[string]string{}
 		}
-		topLabels[naming.LabelKueueMaxExecTimeSeconds] = ceilingStr
-		obj.SetLabels(topLabels)
-		return true, nil
+		env.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds] = ceilingStr
 	}
-	return false, nil
+	return nil
 }
 
-func applyUpdateCronJobMaxExecTime(
-	obj, oldObj *unstructured.Unstructured,
-	topLabels map[string]string,
+func applyUpdateCronJobMaxExecTimeEnv(
+	env *workloadEnvelope,
+	cronMeta, oldCronMeta *cronJobMetaState,
 	topVal string, hasTop bool,
 	oldTopVal string, hasOldTop bool,
 	queueChanged bool,
 	ceilingSecs int64,
 	ceilingStr string,
-) (bool, error) {
-	jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
-	jobVal, hasJob := jobLabels[naming.LabelKueueMaxExecTimeSeconds]
+) error {
+	jobVal, hasJob := cronMeta.labels[naming.LabelKueueMaxExecTimeSeconds]
 	var oldJobLabels map[string]string
-	if oldObj != nil {
-		oldJobLabels = stringMapAt(oldObj.Object, "spec", "jobTemplate", "metadata", "labels")
+	if oldCronMeta != nil {
+		oldJobLabels = oldCronMeta.labels
 	}
 	oldJobVal, hasOldJob := oldJobLabels[naming.LabelKueueMaxExecTimeSeconds]
 
 	if hasTop && (queueChanged || !hasOldTop || topVal != oldTopVal) {
 		if err := validateMaxExecTimeValue(topVal, ceilingSecs); err != nil {
-			return false, err
+			return err
 		}
 	}
 	if hasJob && (queueChanged || !hasOldJob || jobVal != oldJobVal) {
 		if err := validateMaxExecTimeValue(jobVal, ceilingSecs); err != nil {
-			return false, err
+			return err
 		}
 	}
 	if (!hasTop && hasOldTop && ceilingSecs > 0) || (!hasJob && hasOldJob && ceilingSecs > 0) {
-		return false, denyErr(
+		return denyErr(
 			reasonMaxExecTime,
 			"%s cannot be removed when namespace queue limit (%ds) is configured",
 			naming.LabelKueueMaxExecTimeSeconds, ceilingSecs,
 		)
 	}
 	if hasTop && hasJob {
-		return false, nil
+		return nil
 	}
 	if !queueChanged && !hasTop && !hasJob {
-		return false, nil
+		return nil
 	}
 	chosen := ceilingStr
 	if hasJob {
@@ -489,66 +713,90 @@ func applyUpdateCronJobMaxExecTime(
 		chosen = topVal
 	}
 	if chosen == "" {
-		return false, nil
+		return nil
 	}
-	changed := false
 	if !hasTop {
-		if topLabels == nil {
-			topLabels = map[string]string{}
+		if env.Metadata.Labels == nil {
+			env.Metadata.Labels = map[string]string{}
 		}
-		topLabels[naming.LabelKueueMaxExecTimeSeconds] = chosen
-		obj.SetLabels(topLabels)
-		changed = true
+		env.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds] = chosen
 	}
 	if !hasJob {
-		if jobLabels == nil {
-			jobLabels = map[string]string{}
+		if cronMeta.labels == nil {
+			cronMeta.labels = map[string]string{}
 		}
-		jobLabels[naming.LabelKueueMaxExecTimeSeconds] = chosen
-		setStringMapAt(obj.Object, jobLabels, "spec", "jobTemplate", "metadata", "labels")
-		changed = true
+		cronMeta.labels[naming.LabelKueueMaxExecTimeSeconds] = chosen
 	}
-	return changed, nil
+	return nil
 }
 
 func (m *WorkloadMutator) maybeInjectTopLevelQueue(
-	obj *unstructured.Unstructured,
+	env *workloadEnvelope,
+	cronMeta *cronJobMetaState,
 	defaultQueue string,
-	hasParent bool,
-	trusted bool,
-) bool {
-	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(obj.GetKind()) {
-		return false
+	hasParent, trusted bool,
+	cfg *platform.Config,
+) {
+	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
+		return
 	}
-	if trusted && (obj.GetLabels()[labelWorkloadRole] == workloadRoleHelper || isServingWorkloadKind(obj.GetKind())) {
-		return false
+	isHelper := cfg != nil && cfg.Integrations.DevBox && env.Metadata.Labels[labelWorkloadRole] == workloadRoleHelper
+	if trusted && (isHelper || isServingWorkloadKind(env.Kind)) {
+		return
 	}
-	return ensureTopLevelQueueLabel(obj, defaultQueue)
+	if env.Kind == kindCronJob && cronMeta != nil {
+		chosen := cronMeta.labels[labelKueueQueueName]
+		if chosen == "" {
+			chosen = env.Metadata.Labels[labelKueueQueueName]
+		}
+		if chosen == "" {
+			chosen = defaultQueue
+		}
+		if env.Metadata.Labels[labelKueueQueueName] != chosen {
+			if env.Metadata.Labels == nil {
+				env.Metadata.Labels = map[string]string{}
+			}
+			env.Metadata.Labels[labelKueueQueueName] = chosen
+		}
+		if cronMeta.labels[labelKueueQueueName] != chosen {
+			if cronMeta.labels == nil {
+				cronMeta.labels = map[string]string{}
+			}
+			cronMeta.labels[labelKueueQueueName] = chosen
+		}
+		return
+	}
+	if env.Metadata.Labels[labelKueueQueueName] != "" {
+		return
+	}
+	if env.Metadata.Labels == nil {
+		env.Metadata.Labels = map[string]string{}
+	}
+	env.Metadata.Labels[labelKueueQueueName] = defaultQueue
 }
 
-func workloadEffectiveQueue(obj *unstructured.Unstructured) string {
-	if obj == nil {
+func workloadEffectiveQueueEnv(env *workloadEnvelope, cronMeta *cronJobMetaState) string {
+	if env == nil {
 		return ""
 	}
-	if obj.GetKind() == kindCronJob {
-		jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
-		if q := jobLabels[labelKueueQueueName]; q != "" {
+	if env.Kind == kindCronJob && cronMeta != nil {
+		if q := cronMeta.labels[labelKueueQueueName]; q != "" {
 			return q
 		}
 	}
-	return obj.GetLabels()[labelKueueQueueName]
+	return env.Metadata.Labels[labelKueueQueueName]
 }
 
 func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
 	ctx context.Context,
 	namespace string,
 	username string,
-	obj *unstructured.Unstructured,
+	env *workloadEnvelope,
 ) bool {
-	if username != saDeploymentController || obj.GetKind() != kindReplicaSet {
+	if username != saDeploymentController || env.Kind != kindReplicaSet {
 		return false
 	}
-	ref := controllerOwnerRef(obj.GetOwnerReferences())
+	ref := controllerOwnerRef(env.Metadata.OwnerReferences)
 	if ref == nil || ref.Kind != kindDeployment {
 		return false
 	}
@@ -560,85 +808,33 @@ func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
 	return anns[naming.AnnotationTrustedWorkload] == valueTrue
 }
 
-func rejectDevBoxDisallowedKueueMetadata(req admission.Request, obj, oldObj *unstructured.Unstructured, caller string) error {
-	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
-		return nil
-	}
-	newVals := collectDevBoxDisallowedKueueMeta(obj)
-	if req.Operation != admissionv1.Update || oldObj == nil {
-		if len(newVals) == 0 {
-			return nil
-		}
-		keys := make([]string, 0, len(newVals))
-		for k := range newVals {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		return fmt.Errorf("DevBox %s is reserved for Kueue controllers; only %s are permitted",
-			describeScopedKey(keys[0]), strings.Join(allowedDevBoxKueueKeys, ", "))
-	}
-	oldVals := collectDevBoxDisallowedKueueMeta(oldObj)
-	if maps.Equal(oldVals, newVals) {
-		return nil
-	}
-	var changed []string
-	for k, v := range newVals {
-		if ov, ok := oldVals[k]; !ok || ov != v {
-			changed = append(changed, k)
-		}
-	}
-	for k := range oldVals {
-		if _, ok := newVals[k]; !ok {
-			changed = append(changed, k)
-		}
-	}
-	slices.Sort(changed)
-	return fmt.Errorf("DevBox %s may only be modified by Kueue controllers", describeScopedKey(changed[0]))
-}
-
 // describeScopedKey renders a "label:key" / "annotation:key" entry as `label "key"`.
 func describeScopedKey(scoped string) string {
 	scope, key, _ := strings.Cut(scoped, ":")
 	return fmt.Sprintf("%s %q", scope, key)
 }
 
-// devBoxResourcesUnchanged reports whether DevBox spec.resources is identical
-// between oldObj and the incoming object.
-func devBoxResourcesUnchanged(oldObj, obj *unstructured.Unstructured) bool {
-	if oldObj == nil {
-		return false
-	}
-	oldRes, _, _ := unstructured.NestedFieldNoCopy(oldObj.Object, "spec", "resources")
-	newRes, _, _ := unstructured.NestedFieldNoCopy(obj.Object, "spec", "resources")
-	return equality.Semantic.DeepEqual(oldRes, newRes)
-}
-
-func collectDevBoxDisallowedKueueMeta(obj *unstructured.Unstructured) map[string]string {
-	out := map[string]string{}
-	record := func(scope string, m map[string]string) {
-		for k, v := range m {
-			if strings.HasPrefix(k, labelKueuePrefix) && !slices.Contains(allowedDevBoxKueueKeys, k) {
-				out[scope+":"+k] = v
-			}
-		}
-	}
-	record("label", obj.GetLabels())
-	record("annotation", obj.GetAnnotations())
-	return out
-}
-
-func rejectKueueManagedTamper(req admission.Request, obj, oldObj *unstructured.Unstructured, caller string) error {
+func rejectKueueManagedTamperEnv(
+	req admission.Request,
+	env, oldEnv *workloadEnvelope,
+	templates, oldTemplates []extractedTemplate,
+	cronMeta, oldCronMeta *cronJobMetaState,
+	caller string,
+) error {
 	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
 		return nil
 	}
-	newVals := collectKueueProtectedLabels(obj)
-	if req.Operation != admissionv1.Update || oldObj == nil {
+	newVals := collectKueueProtectedLabelsEnv(env, templates, cronMeta)
+	if req.Operation != admissionv1.Update || oldEnv == nil {
 		for k := range newVals {
 			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
 		}
 		return nil
 	}
-	oldVals := collectKueueProtectedLabels(oldObj)
+	oldVals := collectKueueProtectedLabelsEnv(oldEnv, oldTemplates, oldCronMeta)
+	if len(newVals) == 0 && len(oldVals) == 0 {
+		return nil
+	}
 	for k, v := range newVals {
 		if ov, ok := oldVals[k]; !ok || ov != v {
 			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
@@ -652,7 +848,79 @@ func rejectKueueManagedTamper(req admission.Request, obj, oldObj *unstructured.U
 	return nil
 }
 
-func collectKueueProtectedLabels(obj *unstructured.Unstructured) map[string]string {
+func collectKueueProtectedLabelsEnv(
+	env *workloadEnvelope,
+	templates []extractedTemplate,
+	cronMeta *cronJobMetaState,
+) map[string]string {
+	var out map[string]string
+	record := func(scope string, m map[string]string) {
+		if len(m) == 0 {
+			return
+		}
+		if v, ok := m[labelKueueManaged]; ok {
+			if out == nil {
+				out = make(map[string]string, 2)
+			}
+			out[scope+":"+labelKueueManaged] = v
+		}
+		if v, ok := m[labelKueueWorkload]; ok {
+			if out == nil {
+				out = make(map[string]string, 2)
+			}
+			out[scope+":"+labelKueueWorkload] = v
+		}
+	}
+	record("top", env.Metadata.Labels)
+	if cronMeta != nil {
+		record("spec.jobTemplate", cronMeta.labels)
+	}
+	for i := range templates {
+		record(templates[i].path, templates[i].labels)
+	}
+	if env.Kind == kindTrainJob && bytes.Contains(env.Spec, []byte(labelKueuePrefix)) {
+		var spec struct {
+			PodTemplateOverrides []struct {
+				Metadata rawTemplateMeta `json:"metadata,omitempty"`
+			} `json:"podTemplateOverrides,omitempty"`
+		}
+		if err := json.Unmarshal(env.Spec, &spec); err == nil {
+			for i := range spec.PodTemplateOverrides {
+				record("override["+strconv.Itoa(i)+"]", spec.PodTemplateOverrides[i].Metadata.Labels)
+			}
+		}
+	}
+	return out
+}
+
+// rejectKueueManagedTamper validates Kueue protected label tamper on unstructured
+// objects (used by regression unit tests).
+func rejectKueueManagedTamper(req admission.Request, obj, oldObj *unstructured.Unstructured, caller string) error {
+	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
+		return nil
+	}
+	newVals := collectKueueProtectedLabelsUnstructured(obj)
+	if req.Operation != admissionv1.Update || oldObj == nil {
+		for k := range newVals {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+		return nil
+	}
+	oldVals := collectKueueProtectedLabelsUnstructured(oldObj)
+	for k, v := range newVals {
+		if ov, ok := oldVals[k]; !ok || ov != v {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+	}
+	for k := range oldVals {
+		if _, ok := newVals[k]; !ok {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+	}
+	return nil
+}
+
+func collectKueueProtectedLabelsUnstructured(obj *unstructured.Unstructured) map[string]string {
 	out := map[string]string{}
 	record := func(scope string, m map[string]string) {
 		for _, k := range []string{labelKueueManaged, labelKueueWorkload} {
@@ -665,43 +933,36 @@ func collectKueueProtectedLabels(obj *unstructured.Unstructured) map[string]stri
 	if obj.GetKind() == kindCronJob {
 		record("spec.jobTemplate", stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels"))
 	}
-	for _, entry := range collectPodTemplatesWithPaths(obj.Object) {
-		record(entry.path, stringMapAt(entry.tmpl, "metadata", "labels"))
+	if spec, ok := obj.Object["spec"].(map[string]any); ok {
+		var entries []podTemplateEntry
+		walkForPodTemplates(spec, "spec", "/spec", &entries)
+		for _, entry := range entries {
+			record(entry.path, stringMapAt(entry.tmpl, "metadata", "labels"))
+		}
 	}
 	if overrides, found, _ := unstructured.NestedSlice(obj.Object, "spec", "podTemplateOverrides"); found {
 		for i, item := range overrides {
 			if ov, ok := item.(map[string]any); ok {
-				record(fmt.Sprintf("override[%d]", i), stringMapAt(ov, "metadata", "labels"))
+				record("override["+strconv.Itoa(i)+"]", stringMapAt(ov, "metadata", "labels"))
 			}
 		}
 	}
 	return out
 }
 
-func isTemplateOnlyKind(kind string) bool {
-	return kind == "TrainingRuntime" || kind == "SandboxTemplate"
-}
-
-func isServingWorkloadKind(kind string) bool {
-	switch kind {
-	case kindDeployment, kindReplicaSet, kindStatefulSet, kindDaemonSet:
-		return true
-	}
-	return false
-}
-
-func scopedProtectedKey(scope, metaKind, key string) string {
-	return scope + "|" + metaKind + "|" + key
-}
-
-func rejectProtectedMetadata(kind, scope string, labels, annotations, preserved map[string]string) error {
+func rejectProtectedMetadata(
+	kind, scope string,
+	labels, annotations map[string]string,
+	preserved map[protectedMetaKey]string,
+	cfg *platform.Config,
+) error {
 	for k, v := range labels {
-		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, scope, "labels", k, v) {
+		if isProtectedKey(kind, k, cfg) && !isPreservedProtected(preserved, scope, "labels", k, v) {
 			return fmt.Errorf("label %q is reserved for platform controllers", k)
 		}
 	}
 	for k, v := range annotations {
-		if isProtectedKey(kind, k) && !isPreservedProtected(preserved, scope, "annotations", k, v) {
+		if isProtectedKey(kind, k, cfg) && !isPreservedProtected(preserved, scope, "annotations", k, v) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
 		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
@@ -712,103 +973,115 @@ func rejectProtectedMetadata(kind, scope string, labels, annotations, preserved 
 	return nil
 }
 
-func isPreservedProtected(preserved map[string]string, scope, metaKind, key, value string) bool {
+func isPreservedProtected(preserved map[protectedMetaKey]string, scope, metaKind, key, value string) bool {
 	if len(preserved) == 0 {
 		return false
 	}
-	old, ok := preserved[scopedProtectedKey(scope, metaKind, key)]
+	old, ok := preserved[protectedMetaKey{scope: scope, metaKind: metaKind, key: key}]
 	return ok && old == value
 }
 
-// collectPreservedProtectedMetadata walks every labels/annotations map in the
-// UPDATE oldObj and records protected keys scoped by their metadata path.
-func collectPreservedProtectedMetadata(oldObj *unstructured.Unstructured) map[string]string {
-	if oldObj == nil || len(oldObj.Object) == 0 {
+// collectPreservedProtectedMetadataEnv inspects ONLY top-level metadata, CronJob
+// jobTemplate metadata, extracted PodTemplate metadata, and TrainJob
+// podTemplateOverrides metadata (never walking status, env, or managedFields).
+func collectPreservedProtectedMetadataEnv(
+	oldEnv *workloadEnvelope,
+	oldTemplates []extractedTemplate,
+	oldCronMeta *cronJobMetaState,
+	cfg *platform.Config,
+) map[protectedMetaKey]string {
+	if oldEnv == nil {
 		return nil
 	}
-	out := map[string]string{}
-	var walk func(v any, curPath string)
-	walk = func(v any, curPath string) {
-		switch t := v.(type) {
-		case map[string]any:
-			for k, child := range t {
-				if k == "labels" || k == "annotations" {
-					if m, ok := child.(map[string]any); ok {
-						scope := strings.TrimSuffix(curPath, "metadata")
-						scope = strings.TrimSuffix(scope, ".")
-						for mk, mv := range m {
-							sv, isStr := mv.(string)
-							if !isStr {
-								continue
-							}
-							for _, p := range protectedMetadataPrefixes {
-								if strings.HasPrefix(mk, p) {
-									out[scopedProtectedKey(scope, k, mk)] = sv
-									break
-								}
-							}
-						}
-						continue
-					}
+	var out map[protectedMetaKey]string
+	recordMap := func(scope, metaKind string, m map[string]string) {
+		for k, v := range m {
+			if isProtectedMetadataPrefix(k, cfg) {
+				if out == nil {
+					out = make(map[protectedMetaKey]string, 4)
 				}
-				nextPath := k
-				if curPath != "" {
-					nextPath = curPath + "." + k
-				}
-				walk(child, nextPath)
-			}
-		case []any:
-			for i, child := range t {
-				walk(child, fmt.Sprintf("%s[%d]", curPath, i))
+				out[protectedMetaKey{scope: scope, metaKind: metaKind, key: k}] = v
 			}
 		}
 	}
-	walk(oldObj.Object, "")
+	recordMap("", "labels", oldEnv.Metadata.Labels)
+	recordMap("", "annotations", oldEnv.Metadata.Annotations)
+	if oldCronMeta != nil {
+		recordMap("spec.jobTemplate", "labels", oldCronMeta.labels)
+		recordMap("spec.jobTemplate", "annotations", oldCronMeta.annotations)
+	}
+	for i := range oldTemplates {
+		recordMap(oldTemplates[i].path, "labels", oldTemplates[i].labels)
+		recordMap(oldTemplates[i].path, "annotations", oldTemplates[i].annotations)
+	}
+	if oldEnv.Kind == kindTrainJob && isNonNullJSON(oldEnv.Spec) {
+		var spec struct {
+			PodTemplateOverrides []struct {
+				Metadata rawTemplateMeta `json:"metadata,omitempty"`
+			} `json:"podTemplateOverrides,omitempty"`
+		}
+		if err := json.Unmarshal(oldEnv.Spec, &spec); err == nil {
+			for i := range spec.PodTemplateOverrides {
+				scope := "spec.podTemplateOverrides[" + strconv.Itoa(i) + "]"
+				recordMap(scope, "labels", spec.PodTemplateOverrides[i].Metadata.Labels)
+				recordMap(scope, "annotations", spec.PodTemplateOverrides[i].Metadata.Annotations)
+			}
+		}
+	}
 	return out
 }
 
-func isProtectedKey(kind string, key string) bool {
-	for _, p := range protectedMetadataPrefixes {
+func isProtectedMetadataPrefix(key string, cfg *platform.Config) bool {
+	for _, p := range coreProtectedMetadataPrefixes {
 		if strings.HasPrefix(key, p) {
-			if p == "devbox.scclabs.dev/" && kind == "DevBox" && key != labelWorkloadRole {
-				return false
-			}
 			return true
 		}
+	}
+	if isGatewayProtectedKey(key, cfg) {
+		return true
+	}
+	if cfg != nil && cfg.Integrations.DevBox && strings.HasPrefix(key, devBoxMetadataPrefix) {
+		return true
+	}
+	if cfg != nil && cfg.Integrations.OverlayNRI && strings.HasPrefix(key, overlayNRIAnnotationPrefix) {
+		return true
 	}
 	return false
 }
 
-func (m *WorkloadMutator) applyWorkloadInstanceType(
-	ctx context.Context,
-	namespace string,
-	obj *unstructured.Unstructured,
-	nsInfo *admissionNamespaceInfo,
-	trusted bool,
-	isKueueCaller bool,
-	defaultIT string,
-	optionalIT bool,
-	effectiveQueue string,
-	injectQueueDefaults bool,
-	valOpts tenantPodValidateOpts,
-	cfg *platform.Config,
-) (bool, bool, error) {
-	topLabels := obj.GetLabels()
-	topAnns := obj.GetAnnotations()
-	if topLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !trusted && !isPreservedProtected(valOpts.preservedProtected, "", "labels", labelWorkloadRole, workloadRoleHelper) {
+func isProtectedKey(kind, key string, cfg *platform.Config) bool {
+	if !isProtectedMetadataPrefix(key, cfg) {
+		return false
+	}
+	if kind == kindDevBox && cfg != nil && cfg.Integrations.DevBox &&
+		strings.HasPrefix(key, devBoxMetadataPrefix) && key != labelWorkloadRole {
+		return false
+	}
+	return true
+}
+
+func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *workloadMutationContext) (bool, bool, error) {
+	topLabels := wctx.env.Metadata.Labels
+	topAnns := wctx.env.Metadata.Annotations
+	devBoxEnabled := wctx.cfg != nil && wctx.cfg.Integrations.DevBox
+
+	if devBoxEnabled && topLabels[labelWorkloadRole] == workloadRoleHelper {
+		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, "", "labels", labelWorkloadRole, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
-		return false, false, nil
+		if wctx.trusted {
+			return false, false, nil
+		}
+		// Non-trusted UPDATE on an existing helper object: never return early
+		// before validating top-level, CronJob, and template protected metadata.
 	}
-	if !trusted {
-		if err := rejectProtectedMetadata(obj.GetKind(), "", topLabels, topAnns, valOpts.preservedProtected); err != nil {
+
+	if !wctx.trusted {
+		if err := rejectProtectedMetadata(wctx.env.Kind, "", topLabels, topAnns, wctx.valOpts.preservedProtected, wctx.cfg); err != nil {
 			return false, false, err
 		}
-		if obj.GetKind() == kindCronJob {
-			jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
-			jobAnns := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "annotations")
-			if err := rejectProtectedMetadata(kindCronJob, "spec.jobTemplate", jobLabels, jobAnns, valOpts.preservedProtected); err != nil {
+		if wctx.env.Kind == kindCronJob && wctx.cronMeta != nil {
+			if err := rejectProtectedMetadata(kindCronJob, "spec.jobTemplate", wctx.cronMeta.labels, wctx.cronMeta.annotations, wctx.valOpts.preservedProtected, wctx.cfg); err != nil {
 				return false, false, err
 			}
 		}
@@ -818,29 +1091,21 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 	if err != nil {
 		return false, false, err
 	}
+	wctx.topRDMA = topRDMA
 
-	if obj.GetKind() == kindTrainJob {
-		if !trusted {
-			if oErr := validateTrainJobOverrides(ctx, m.Client, namespace, obj.Object, nsInfo, effectiveQueue, isKueueCaller, valOpts); oErr != nil {
-				return false, false, oErr
-			}
+	if a := lookupWorkloadAdapter(wctx.env.Kind, wctx.cfg); a != nil && a.applyCustom != nil {
+		return a.applyCustom(ctx, m, wctx)
+	}
+
+	if len(wctx.templates) == 0 {
+		if wctx.protectedExistingMarker {
+			return false, topRDMA, nil
 		}
-		mutated, rdma, tErr := m.mutateTrainJob(ctx, obj, topLabels, topAnns, defaultIT, optionalIT, trusted, cfg)
-		return mutated, rdma || topRDMA, tErr
-	}
-
-	if obj.GetKind() == kindDevBox {
-		return m.applyDevBoxInstanceType(ctx, obj, topLabels, topAnns, defaultIT, optionalIT, trusted, topRDMA, valOpts, cfg)
-	}
-
-	templates := collectPodTemplatesWithPaths(obj.Object)
-	if len(templates) == 0 {
-		if defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
-			if topLabels == nil {
-				topLabels = map[string]string{}
+		if wctx.defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
+			if wctx.env.Metadata.Labels == nil {
+				wctx.env.Metadata.Labels = map[string]string{}
 			}
-			topLabels[naming.LabelInstanceType] = defaultIT
-			obj.SetLabels(topLabels)
+			wctx.env.Metadata.Labels[naming.LabelInstanceType] = wctx.defaultIT
 			return true, topRDMA, nil
 		}
 		return false, topRDMA, nil
@@ -848,11 +1113,8 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 
 	changed := false
 	anyRDMA := topRDMA
-	for _, entry := range templates {
-		mutated, tmplRDMA, mErr := m.mutatePodTemplate(
-			ctx, namespace, entry.path, entry.tmpl, topLabels, topAnns, nsInfo, defaultIT, optionalIT,
-			trusted, isKueueCaller, effectiveQueue, injectQueueDefaults, valOpts, cfg,
-		)
+	for i := range wctx.templates {
+		mutated, tmplRDMA, mErr := m.mutatePodTemplate(ctx, wctx, &wctx.templates[i])
 		if mErr != nil {
 			return false, false, mErr
 		}
@@ -864,224 +1126,6 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(
 		}
 	}
 	return changed, anyRDMA, nil
-}
-
-func (m *WorkloadMutator) applyDevBoxInstanceType(
-	ctx context.Context,
-	obj *unstructured.Unstructured,
-	topLabels, topAnns map[string]string,
-	defaultIT string,
-	optionalIT, trusted, topRDMA bool,
-	valOpts tenantPodValidateOpts,
-	cfg *platform.Config,
-) (bool, bool, error) {
-	itName := instanceTypeFromMeta(topLabels, topAnns)
-	if itName == "" {
-		itName = defaultIT
-	}
-	if itName != "" {
-		it := &v1.InstanceType{}
-		if getErr := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); getErr == nil {
-			if migErr := validateInstanceTypeMIGPolicy(it, cfg); migErr != nil {
-				return false, false, migErr
-			}
-		} else if !apierrors.IsNotFound(getErr) {
-			return false, false, fmt.Errorf("read instance type %q: %w", itName, getErr)
-		}
-	}
-	if !trusted {
-		if dErr := validateDevBoxWorkload(obj, topLabels, topAnns, defaultIT, optionalIT, valOpts, cfg); dErr != nil {
-			return false, false, dErr
-		}
-	}
-	if defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
-		if topLabels == nil {
-			topLabels = map[string]string{}
-		}
-		topLabels[naming.LabelInstanceType] = defaultIT
-		obj.SetLabels(topLabels)
-		return true, topRDMA, nil
-	}
-	return false, topRDMA, nil
-}
-
-// validateDevBoxWorkload enforces tenant toleration and resource guardrails at
-// the DevBox CR boundary so the trusted devbox-system controller cannot be used
-// as a confused deputy to bypass Pod-level security checks.
-func validateDevBoxWorkload(
-	obj *unstructured.Unstructured,
-	topLabels, topAnns map[string]string,
-	defaultIT string,
-	optionalIT bool,
-	valOpts tenantPodValidateOpts,
-	cfg *platform.Config,
-) error {
-	if rawTols, found, err := unstructured.NestedSlice(obj.Object, "spec", "tolerations"); err != nil {
-		return fmt.Errorf("read DevBox spec.tolerations: %w", err)
-	} else if found && len(rawTols) > 0 {
-		b, err := json.Marshal(rawTols)
-		if err != nil {
-			return fmt.Errorf("marshal DevBox spec.tolerations: %w", err)
-		}
-		var tols []corev1.Toleration
-		if err := json.Unmarshal(b, &tols); err != nil {
-			return fmt.Errorf("invalid DevBox spec.tolerations: %w", err)
-		}
-		if err := validateTenantTolerations(tols, valOpts); err != nil {
-			return err
-		}
-	}
-
-	rawRes, foundRes, err := unstructured.NestedMap(obj.Object, "spec", "resources")
-	if err != nil {
-		return fmt.Errorf("read DevBox spec.resources: %w", err)
-	}
-	if !foundRes || len(rawRes) == 0 || valOpts.devBoxResourcesUnchanged {
-		return nil
-	}
-	b, err := json.Marshal(rawRes)
-	if err != nil {
-		return fmt.Errorf("marshal DevBox spec.resources: %w", err)
-	}
-	var res corev1.ResourceRequirements
-	if err := json.Unmarshal(b, &res); err != nil {
-		return fmt.Errorf("invalid DevBox spec.resources: %w", err)
-	}
-	ps := &corev1.PodSpec{Containers: []corev1.Container{{Name: "devbox", Resources: res}}}
-	var configuredRDMA corev1.ResourceList
-	if cfg != nil {
-		configuredRDMA = cfg.InstanceTypes.RDMA.Resources
-	}
-	if err := rejectOptionalUnauthorizedDevices(ps, configuredRDMA); err != nil {
-		return err
-	}
-	itName := instanceTypeFromMeta(topLabels, topAnns)
-	if itName == "" {
-		itName = defaultIT
-	}
-	if optionalIT && itName == "" {
-		bounds, err := podUpperBoundResourcesWithExtra(ps, gpuExtraResources(cfg))
-		if err != nil {
-			return err
-		}
-		if cfg != nil {
-			if err := validateOptionalResourceGuardrails(bounds.gpu, bounds.milliCPU, bounds.memBytes, cfg.InstanceTypes.OptionalGuardrails); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// mutateTrainJob populates spec.trainer.resourcesPerNode on Kubeflow TrainJob
-// from its InstanceType so Kueue's TrainJob integration computes exact quota,
-// and ensures the InstanceType label sits on TrainJob metadata so the child
-// JobSet inherits it.
-func (m *WorkloadMutator) mutateTrainJob(
-	ctx context.Context,
-	obj *unstructured.Unstructured,
-	topLabels, topAnns map[string]string,
-	defaultIT string,
-	optionalIT bool,
-	trustedCaller bool,
-	cfg *platform.Config,
-) (bool, bool, error) {
-	rdmaRequested, err := parseRDMARequest(topLabels, topAnns)
-	if err != nil {
-		return false, false, err
-	}
-	itName := instanceTypeFromMeta(topLabels, topAnns)
-	if itName == "" {
-		itName = defaultIT
-	}
-	if itName == "" {
-		if !optionalIT {
-			if !trustedCaller {
-				return false, false, denyErr(reasonInstanceTypeMissing, "TrainJob must specify %s in labels or annotations", naming.LabelInstanceType)
-			}
-			return false, rdmaRequested, nil
-		}
-		return m.validateOptionalTrainJob(ctx, obj, rdmaRequested, cfg)
-	}
-
-	it, rdmaRequested, err := m.resolveAndValidateInstanceType(ctx, itName, topLabels, topAnns, topLabels, topAnns, cfg)
-	if err != nil {
-		return false, false, err
-	}
-
-	if topLabels == nil {
-		topLabels = map[string]string{}
-	}
-	if topLabels[naming.LabelInstanceType] == "" {
-		topLabels[naming.LabelInstanceType] = itName
-	}
-	if rdmaRequested && topLabels[naming.LabelNetworkRDMA] == "" {
-		topLabels[naming.LabelNetworkRDMA] = valueTrue
-	}
-	obj.SetLabels(topLabels)
-
-	res, _, err := decodeTrainJobResourcesPerNode(obj.Object)
-	if err != nil {
-		return false, false, err
-	}
-	overwriteFlavorResources(&res, instancetype.ResourceList(&it.Spec), it.Spec.GPU > 0, gpuExtraResources(cfg)...)
-	if rdmaRequested && it.Spec.RDMA != nil {
-		overwriteResources(&res, it.Spec.RDMA.Resources)
-	}
-
-	resBytes, err := json.Marshal(&res)
-	if err != nil {
-		return false, false, fmt.Errorf("marshal trainer resourcesPerNode: %w", err)
-	}
-	var resMap map[string]any
-	if err := json.Unmarshal(resBytes, &resMap); err != nil {
-		return false, false, fmt.Errorf("decode trainer resourcesPerNode: %w", err)
-	}
-	if err := unstructured.SetNestedMap(obj.Object, resMap, "spec", "trainer", "resourcesPerNode"); err != nil {
-		return false, false, fmt.Errorf("set trainer resourcesPerNode: %w", err)
-	}
-	return true, rdmaRequested, nil
-}
-
-func ensureTopLevelQueueLabel(obj *unstructured.Unstructured, defaultQueue string) bool {
-	labels := obj.GetLabels()
-	if obj.GetKind() == kindCronJob {
-		jobLabels := stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels")
-		chosen := jobLabels[labelKueueQueueName]
-		if chosen == "" {
-			chosen = labels[labelKueueQueueName]
-		}
-		if chosen == "" {
-			chosen = defaultQueue
-		}
-		changed := false
-		if labels[labelKueueQueueName] != chosen {
-			if labels == nil {
-				labels = map[string]string{}
-			}
-			labels[labelKueueQueueName] = chosen
-			obj.SetLabels(labels)
-			changed = true
-		}
-		if jobLabels[labelKueueQueueName] != chosen {
-			if jobLabels == nil {
-				jobLabels = map[string]string{}
-			}
-			jobLabels[labelKueueQueueName] = chosen
-			setStringMapAt(obj.Object, jobLabels, "spec", "jobTemplate", "metadata", "labels")
-			changed = true
-		}
-		return changed
-	}
-	if labels[labelKueueQueueName] != "" {
-		return false
-	}
-	if labels == nil {
-		labels = map[string]string{}
-	}
-	labels[labelKueueQueueName] = defaultQueue
-	obj.SetLabels(labels)
-	return true
 }
 
 func (m *WorkloadMutator) resolveAndValidateInstanceType(
@@ -1120,193 +1164,6 @@ func (m *WorkloadMutator) resolveAndValidateInstanceType(
 	return it, rdmaRequested, nil
 }
 
-func decodeTrainJobResourcesPerNode(root map[string]any) (corev1.ResourceRequirements, bool, error) {
-	var res corev1.ResourceRequirements
-	rawRes, found, err := unstructured.NestedMap(root, "spec", "trainer", "resourcesPerNode")
-	if err != nil {
-		return res, false, fmt.Errorf("read spec.trainer.resourcesPerNode: %w", err)
-	}
-	if !found || len(rawRes) == 0 {
-		return res, false, nil
-	}
-	b, err := json.Marshal(rawRes)
-	if err != nil {
-		return res, false, fmt.Errorf("marshal spec.trainer.resourcesPerNode: %w", err)
-	}
-	if err := json.Unmarshal(b, &res); err != nil {
-		return res, false, fmt.Errorf("invalid spec.trainer.resourcesPerNode: %w", err)
-	}
-	return res, true, nil
-}
-
-func validateTrainJobOverrides(
-	ctx context.Context,
-	c client.Reader,
-	namespace string,
-	root map[string]any,
-	nsInfo *admissionNamespaceInfo,
-	effectiveQueue string,
-	isKueueCaller bool,
-	valOpts tenantPodValidateOpts,
-) error {
-	if err := validateTrainJobRuntimePatches(root, effectiveQueue, valOpts.kueueEnabled); err != nil {
-		return err
-	}
-	overrides, found, err := unstructured.NestedSlice(root, "spec", "podTemplateOverrides")
-	if err != nil {
-		return fmt.Errorf("read spec.podTemplateOverrides: %w", err)
-	}
-	if !found {
-		return nil
-	}
-	for idx, item := range overrides {
-		ov, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		ovLabels := stringMapAt(ov, "metadata", "labels")
-		ovAnns := stringMapAt(ov, "metadata", "annotations")
-		ovScope := fmt.Sprintf("spec.podTemplateOverrides[%d]", idx)
-		if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, ovLabels, ovAnns, valOpts.preservedProtected); err != nil {
-			return err
-		}
-		if valOpts.kueueEnabled && !isKueueCaller {
-			if raw, exists := ovLabels[naming.LabelKueueMaxExecTimeSeconds]; exists {
-				queue := effectiveQueue
-				if q := ovLabels[labelKueueQueueName]; q != "" {
-					queue = q
-				}
-				if queue == "" && nsInfo != nil {
-					queue = nsInfo.defaultQueue
-				}
-				ceilingSecs, _ := nsInfo.maxExecTimeForQueue(queue)
-				if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
-					return err
-				}
-			}
-		}
-		if ovLabels[naming.LabelNetworkRDMA] != "" || ovAnns[naming.LabelNetworkRDMA] != "" {
-			return denyErr(reasonRDMAPolicy, "%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelNetworkRDMA)
-		}
-		rawSpec, hasSpec := ov["spec"]
-		if !hasSpec || rawSpec == nil {
-			continue
-		}
-		b, err := json.Marshal(rawSpec)
-		if err != nil {
-			return fmt.Errorf("marshal podTemplateOverrides spec: %w", err)
-		}
-		var ps corev1.PodSpec
-		if err := json.Unmarshal(b, &ps); err != nil {
-			return fmt.Errorf("unmarshal podTemplateOverrides spec: %w", err)
-		}
-		if err := validateTenantPodTemplateSpec(&ps, valOpts); err != nil {
-			return err
-		}
-		if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &ps, false, false); err != nil {
-			return err
-		}
-		if err := validateForbiddenEnvFrom(ctx, c, namespace, &ps); err != nil {
-			return err
-		}
-		if err := validateForbiddenPlatformSecrets(ctx, c, namespace, &ps); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validateTrainJobRuntimePatches(root map[string]any, effectiveQueue string, kueueEnabled bool) error {
-	patches, found, err := unstructured.NestedSlice(root, "spec", "runtimePatches")
-	if err != nil || !found {
-		return err
-	}
-	var walk func(v any) error
-	walk = func(v any) error {
-		switch t := v.(type) {
-		case map[string]any:
-			if rawPrio, ok := t["priorityClassName"]; ok {
-				if prio, isStr := rawPrio.(string); isStr && prio != "" {
-					if err := validateTenantPriorityClass(prio, kueueEnabled); err != nil {
-						return err
-					}
-					ps := corev1.PodSpec{PriorityClassName: prio}
-					if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &ps, false, false); err != nil {
-						return err
-					}
-				}
-			}
-			for _, child := range t {
-				if err := walk(child); err != nil {
-					return err
-				}
-			}
-		case []any:
-			for _, child := range t {
-				if err := walk(child); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	return walk(patches)
-}
-
-func (m *WorkloadMutator) validateOptionalTrainJob(
-	ctx context.Context,
-	obj *unstructured.Unstructured,
-	rdmaRequested bool,
-	cfg *platform.Config,
-) (bool, bool, error) {
-	res, found, err := decodeTrainJobResourcesPerNode(obj.Object)
-	if err != nil {
-		return false, false, err
-	}
-	if !found {
-		if rdmaRequested {
-			return false, false, denyErr(
-				reasonRDMAPolicy,
-				"%s=true on Optional TrainJob without InstanceType requires explicit spec.trainer.resourcesPerNode",
-				naming.LabelNetworkRDMA,
-			)
-		}
-		return false, false, nil
-	}
-	ps := &corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Resources: res}}}
-	changed, err := applyOptionalNativePodSpec(ctx, m.catalogReader(), ps, nil, rdmaRequested, false, cfg)
-	if err != nil {
-		return false, false, err
-	}
-	labelChanged := false
-	if rdmaRequested {
-		topLabels := obj.GetLabels()
-		if topLabels[naming.LabelNetworkRDMA] == "" {
-			if topLabels == nil {
-				topLabels = map[string]string{}
-			}
-			topLabels[naming.LabelNetworkRDMA] = valueTrue
-			obj.SetLabels(topLabels)
-			labelChanged = true
-		}
-	}
-	if !changed {
-		return labelChanged, rdmaRequested, nil
-	}
-	resBytes, err := json.Marshal(&ps.Containers[0].Resources)
-	if err != nil {
-		return false, false, fmt.Errorf("marshal trainer resourcesPerNode: %w", err)
-	}
-	var resMap map[string]any
-	if err := json.Unmarshal(resBytes, &resMap); err != nil {
-		return false, false, fmt.Errorf("decode trainer resourcesPerNode: %w", err)
-	}
-	if err := unstructured.SetNestedMap(obj.Object, resMap, "spec", "trainer", "resourcesPerNode"); err != nil {
-		return false, false, fmt.Errorf("set trainer resourcesPerNode: %w", err)
-	}
-	return true, rdmaRequested, nil
-}
-
 func (m *WorkloadMutator) validateTenantTemplate(
 	ctx context.Context,
 	namespace string,
@@ -1316,10 +1173,7 @@ func (m *WorkloadMutator) validateTenantTemplate(
 	if err := validateTenantPodTemplateSpec(podSpec, valOpts); err != nil {
 		return err
 	}
-	if err := validateForbiddenEnvFrom(ctx, m.Client, namespace, podSpec); err != nil {
-		return err
-	}
-	return validateForbiddenPlatformSecrets(ctx, m.Client, namespace, podSpec)
+	return validatePodSecretAndEnvRefs(ctx, m.secretReader(), m.Client, namespace, podSpec)
 }
 
 func resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns map[string]string, defaultIT string) string {
@@ -1335,238 +1189,271 @@ func resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns map[st
 func (m *WorkloadMutator) validatePodTemplateMetadata(
 	tmplScope string,
 	tmplLabels, tmplAnns map[string]string,
-	nsInfo *admissionNamespaceInfo,
-	trustedCaller, isKueueCaller bool,
-	effectiveQueue string,
-	valOpts tenantPodValidateOpts,
+	wctx *workloadMutationContext,
 ) (exempt bool, err error) {
-	if tmplLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !trustedCaller && !isPreservedProtected(valOpts.preservedProtected, tmplScope, "labels", labelWorkloadRole, workloadRoleHelper) {
+	devBoxEnabled := wctx.cfg != nil && wctx.cfg.Integrations.DevBox
+	if devBoxEnabled && tmplLabels[labelWorkloadRole] == workloadRoleHelper {
+		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, tmplScope, "labels", labelWorkloadRole, workloadRoleHelper) {
 			return false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
 		}
-		return true, nil
+		if wctx.trusted {
+			return true, nil
+		}
+		// Non-trusted UPDATE on an existing helper template: still validate all
+		// template metadata before honoring the C-3-verified unchanged template.
 	}
-	if trustedCaller {
+	if wctx.trusted {
 		return false, nil
 	}
-	if err := rejectProtectedMetadata("PodTemplate", tmplScope, tmplLabels, tmplAnns, valOpts.preservedProtected); err != nil {
+	if err := rejectProtectedMetadata("PodTemplate", tmplScope, tmplLabels, tmplAnns, wctx.valOpts.preservedProtected, wctx.cfg); err != nil {
 		return false, err
 	}
-	if m.KueueEnabled && !isKueueCaller {
+	if m.KueueEnabled && !wctx.isKueueCaller {
 		if raw, exists := tmplLabels[naming.LabelKueueMaxExecTimeSeconds]; exists {
-			queue := effectiveQueue
+			queue := wctx.effectiveQueue
 			if q := tmplLabels[labelKueueQueueName]; q != "" {
 				queue = q
 			}
-			if queue == "" && nsInfo != nil {
-				queue = nsInfo.defaultQueue
+			if queue == "" && wctx.nsInfo != nil {
+				queue = wctx.nsInfo.defaultQueue
 			}
-			ceilingSecs, _ := nsInfo.maxExecTimeForQueue(queue)
+			ceilingSecs, _ := wctx.nsInfo.maxExecTimeForQueue(queue)
 			if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
 				return false, err
 			}
 		}
 	}
+	if wctx.protectedExistingMarker {
+		// C-3 already verified that spec / spec.template is completely unchanged
+		// from oldObject; skip rejecting unchanged platform-owned templates for
+		// missing tenant InstanceType or platform-only PodSpec settings.
+		return true, nil
+	}
 	return false, nil
-}
-
-func writeMutatedPodTemplateSpec(tmpl map[string]any, podSpec *corev1.PodSpec) error {
-	mutatedSpecBytes, err := json.Marshal(podSpec)
-	if err != nil {
-		return fmt.Errorf("marshal mutated pod template spec: %w", err)
-	}
-	var mutatedSpec map[string]any
-	if err := json.Unmarshal(mutatedSpecBytes, &mutatedSpec); err != nil {
-		return fmt.Errorf("decode mutated pod template spec: %w", err)
-	}
-	tmpl["spec"] = mutatedSpec
-	return nil
 }
 
 func (m *WorkloadMutator) mutatePodTemplate(
 	ctx context.Context,
-	namespace string,
-	tmplScope string,
-	tmpl map[string]any,
-	topLabels, topAnns map[string]string,
-	nsInfo *admissionNamespaceInfo,
-	defaultIT string,
-	optionalIT bool,
-	trustedCaller bool,
-	isKueueCaller bool,
-	effectiveQueue string,
-	injectQueueDefaults bool,
-	valOpts tenantPodValidateOpts,
-	cfg *platform.Config,
+	wctx *workloadMutationContext,
+	entry *extractedTemplate,
 ) (bool, bool, error) {
-	tmplLabels := stringMapAt(tmpl, "metadata", "labels")
-	tmplAnns := stringMapAt(tmpl, "metadata", "annotations")
-	exempt, err := m.validatePodTemplateMetadata(
-		tmplScope, tmplLabels, tmplAnns, nsInfo, trustedCaller, isKueueCaller,
-		effectiveQueue, valOpts,
-	)
+	tmplLabels := entry.labels
+	tmplAnns := entry.annotations
+	exempt, err := m.validatePodTemplateMetadata(entry.path, tmplLabels, tmplAnns, wctx)
 	if err != nil || exempt {
 		return false, false, err
 	}
 
+	topLabels := wctx.env.Metadata.Labels
+	topAnns := wctx.env.Metadata.Annotations
 	rdmaRequested, err := resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns)
 	if err != nil {
 		return false, false, err
 	}
 
-	rawSpec, err := json.Marshal(tmpl["spec"])
-	if err != nil {
-		return false, false, fmt.Errorf("marshal pod template spec: %w", err)
-	}
-	var podSpec corev1.PodSpec
-	if err := json.Unmarshal(rawSpec, &podSpec); err != nil {
-		return false, false, fmt.Errorf("unmarshal pod template spec: %w", err)
+	var podSpec *corev1.PodSpec
+	if entry.podSpec != nil {
+		podSpec = entry.podSpec
+	} else {
+		podSpec = &corev1.PodSpec{}
+		if err := json.Unmarshal(entry.specRaw, podSpec); err != nil {
+			return false, false, fmt.Errorf("unmarshal pod template spec: %w", err)
+		}
 	}
 
-	if !trustedCaller {
-		if err := m.validateTenantTemplate(ctx, namespace, &podSpec, valOpts); err != nil {
+	if !wctx.trusted {
+		if err := m.validateTenantTemplate(ctx, wctx.namespace, podSpec, wctx.valOpts); err != nil {
 			return false, false, err
 		}
 	}
 
+	origLabels := tmplLabels
+	labelsCloned := false
+	ensureLabelsWritable := func() {
+		if !labelsCloned {
+			tmplLabels = maps.Clone(origLabels)
+			if tmplLabels == nil {
+				tmplLabels = make(map[string]string, 2)
+			}
+			labelsCloned = true
+		}
+	}
+	origAnns := tmplAnns
+	annsCloned := false
+	ensureAnnsWritable := func() {
+		if !annsCloned {
+			tmplAnns = maps.Clone(origAnns)
+			if tmplAnns == nil {
+				tmplAnns = make(map[string]string, 2)
+			}
+			annsCloned = true
+		}
+	}
+	var origSpec podSpecPatchSnapshot
+	specSnapshotted := false
+	ensureSpecSnap := func() {
+		if !specSnapshotted {
+			origSpec = snapshotPodSpec(podSpec)
+			specSnapshotted = true
+		}
+	}
+
+	if wctx.injectQueueDefaults {
+		ensureLabelsWritable()
+		ensureSpecSnap()
+	}
 	queueAligned, qErr := alignQueuePriorityAndLabels(
-		effectiveQueue, &tmplLabels, &podSpec, injectQueueDefaults, trustedCaller || isKueueCaller,
+		wctx.effectiveQueue, &tmplLabels, podSpec, wctx.injectQueueDefaults, wctx.trusted || wctx.isKueueCaller,
 	)
 	if qErr != nil {
 		return false, false, qErr
 	}
 
-	itName := resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns, defaultIT)
+	itName := resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns, wctx.defaultIT)
 	if itName == "" {
 		return m.mutatePodTemplateWithoutInstanceType(
-			ctx, tmpl, &podSpec, tmplLabels, tmplAnns, rdmaRequested, optionalIT, trustedCaller, queueAligned, cfg,
+			ctx, wctx, entry, podSpec, &origSpec, ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable,
+			origLabels, &tmplLabels, origAnns, &tmplAnns, rdmaRequested, queueAligned,
 		)
 	}
+	return m.mutatePodTemplateWithInstanceType(
+		ctx, wctx, entry, podSpec, itName, &origSpec, ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable,
+		origLabels, &tmplLabels, origAnns, &tmplAnns, queueAligned,
+	)
+}
 
-	it, rdmaRequested, err := m.resolveAndValidateInstanceType(ctx, itName, tmplLabels, tmplAnns, topLabels, topAnns, cfg)
+func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
+	ctx context.Context,
+	wctx *workloadMutationContext,
+	entry *extractedTemplate,
+	podSpec *corev1.PodSpec,
+	itName string,
+	origSpec *podSpecPatchSnapshot,
+	ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable func(),
+	origLabels map[string]string,
+	tmplLabels *map[string]string,
+	origAnns map[string]string,
+	tmplAnns *map[string]string,
+	queueAligned bool,
+) (bool, bool, error) {
+	topLabels := wctx.env.Metadata.Labels
+	topAnns := wctx.env.Metadata.Annotations
+	it, rdmaRequested, err := m.resolveAndValidateInstanceType(ctx, itName, *tmplLabels, *tmplAnns, topLabels, topAnns, wctx.cfg)
 	if err != nil {
 		return false, false, err
 	}
-	if !trustedCaller {
-		if err := validateStrictSecondaryContainers(&podSpec, &it.Spec); err != nil {
+	if !wctx.trusted {
+		if err := validateStrictSecondaryContainers(podSpec, &it.Spec); err != nil {
 			return false, false, err
 		}
 	}
 
-	if tmplLabels == nil {
-		tmplLabels = map[string]string{}
+	labelChanged := queueAligned
+	if (*tmplLabels)[naming.LabelInstanceType] == "" {
+		ensureLabelsWritable()
+		(*tmplLabels)[naming.LabelInstanceType] = itName
+		labelChanged = true
 	}
-	if tmplLabels[naming.LabelInstanceType] == "" {
-		tmplLabels[naming.LabelInstanceType] = itName
-	}
-	if rdmaRequested && tmplLabels[naming.LabelNetworkRDMA] == "" {
-		tmplLabels[naming.LabelNetworkRDMA] = valueTrue
-	}
-	setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
-	if trustedCaller {
-		if tmplAnns == nil {
-			tmplAnns = map[string]string{}
-		}
-		tmplAnns[naming.AnnotationTrustedWorkload] = valueTrue
+	if rdmaRequested && (*tmplLabels)[naming.LabelNetworkRDMA] == "" {
+		ensureLabelsWritable()
+		(*tmplLabels)[naming.LabelNetworkRDMA] = valueTrue
+		labelChanged = true
 	}
 
-	extraGPUs := gpuExtraResources(cfg)
+	annChanged := false
+	if wctx.trusted && (*tmplAnns)[naming.AnnotationTrustedWorkload] != valueTrue {
+		ensureAnnsWritable()
+		(*tmplAnns)[naming.AnnotationTrustedWorkload] = valueTrue
+		annChanged = true
+	}
+
+	extraGPUs := gpuExtraResources(wctx.cfg)
 	// Defer CNI/Spiderpool and security.workspace.scclabs.dev/* grant annotations
 	// to PodMutator so direct user-authored CNI/MIG grants on workload templates
 	// are always rejected.
-	applyInstanceTypeToPodSpec(&podSpec, &tmplAnns, it, rdmaRequested, false, extraGPUs...)
-	if !trustedCaller {
-		if err := validateFinalRuntimeClass(&podSpec, isMIGInstanceType(it), extraGPUs...); err != nil {
+	specChanged := applyInstanceTypeToPodSpecWithHook(podSpec, tmplAnns, it, rdmaRequested, false, ensureSpecSnap, extraGPUs...)
+	if !wctx.trusted {
+		if err := validateFinalRuntimeClass(podSpec, isMIGInstanceType(it), extraGPUs...); err != nil {
 			return false, false, err
 		}
 	}
 
-	if len(tmplAnns) > 0 {
-		setStringMapAt(tmpl, tmplAnns, "metadata", "annotations")
+	if !labelChanged && !annChanged && !specChanged && !queueAligned {
+		return false, rdmaRequested, nil
 	}
-	if err := writeMutatedPodTemplateSpec(tmpl, &podSpec); err != nil {
-		return false, false, err
+
+	beforeLen := len(wctx.ops)
+	if labelChanged || annChanged {
+		diffTemplateMetadata(&wctx.ops, entry.jsonPtr, entry.hasMetadata, origLabels, *tmplLabels, origAnns, *tmplAnns)
 	}
-	return true, rdmaRequested, nil
+	if specChanged || queueAligned {
+		appendPodSpecPatches(&wctx.ops, entry.jsonPtr+"/spec", origSpec, podSpec)
+	}
+	return len(wctx.ops) > beforeLen, rdmaRequested, nil
 }
 
 func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	ctx context.Context,
-	tmpl map[string]any,
+	wctx *workloadMutationContext,
+	entry *extractedTemplate,
 	podSpec *corev1.PodSpec,
-	tmplLabels, tmplAnns map[string]string,
+	origSpec *podSpecPatchSnapshot,
+	ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable func(),
+	origLabels map[string]string,
+	tmplLabels *map[string]string,
+	origAnns map[string]string,
+	tmplAnns *map[string]string,
 	rdmaRequested bool,
-	optionalIT bool,
-	trustedCaller bool,
 	queueAligned bool,
-	cfg *platform.Config,
 ) (bool, bool, error) {
 	annChanged := false
-	if trustedCaller && tmplAnns[naming.AnnotationTrustedWorkload] != valueTrue {
-		if tmplAnns == nil {
-			tmplAnns = map[string]string{}
-		}
-		tmplAnns[naming.AnnotationTrustedWorkload] = valueTrue
-		setStringMapAt(tmpl, tmplAnns, "metadata", "annotations")
+	if wctx.trusted && (*tmplAnns)[naming.AnnotationTrustedWorkload] != valueTrue {
+		ensureAnnsWritable()
+		(*tmplAnns)[naming.AnnotationTrustedWorkload] = valueTrue
 		annChanged = true
 	}
-	if !optionalIT {
-		if !trustedCaller {
+	if !wctx.optionalIT {
+		if !wctx.trusted {
 			return false, false, denyErr(reasonInstanceTypeMissing, "workload must specify %s in labels or annotations", naming.LabelInstanceType)
 		}
-		if !queueAligned {
-			return annChanged, rdmaRequested, nil
+		if !queueAligned && !annChanged {
+			return false, rdmaRequested, nil
 		}
-		if len(tmplLabels) > 0 {
-			setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
+		beforeLen := len(wctx.ops)
+		diffTemplateMetadata(&wctx.ops, entry.jsonPtr, entry.hasMetadata, origLabels, *tmplLabels, origAnns, *tmplAnns)
+		if queueAligned {
+			appendPodSpecPatches(&wctx.ops, entry.jsonPtr+"/spec", origSpec, podSpec)
 		}
-		mutatedSpecBytes, err := json.Marshal(podSpec)
-		if err != nil {
-			return false, false, fmt.Errorf("marshal mutated pod template spec: %w", err)
-		}
-		var mutatedSpec map[string]any
-		if err := json.Unmarshal(mutatedSpecBytes, &mutatedSpec); err != nil {
-			return false, false, fmt.Errorf("decode mutated pod template spec: %w", err)
-		}
-		tmpl["spec"] = mutatedSpec
-		return true, rdmaRequested, nil
+		return len(wctx.ops) > beforeLen, rdmaRequested, nil
 	}
-	optChanged, err := applyOptionalNativePodSpec(ctx, m.catalogReader(), podSpec, &tmplAnns, rdmaRequested, false, cfg)
+
+	ensureSpecSnap()
+	optChanged, err := applyOptionalNativePodSpec(ctx, m.catalogReader(), podSpec, tmplAnns, rdmaRequested, false, wctx.cfg)
 	if err != nil {
 		return false, false, err
 	}
-	if !trustedCaller {
-		if err := validateFinalRuntimeClass(podSpec, false, gpuExtraResources(cfg)...); err != nil {
+	if !wctx.trusted {
+		if err := validateFinalRuntimeClass(podSpec, false, gpuExtraResources(wctx.cfg)...); err != nil {
 			return false, false, err
 		}
 	}
 	labelChanged := false
-	if rdmaRequested && tmplLabels[naming.LabelNetworkRDMA] == "" {
-		if tmplLabels == nil {
-			tmplLabels = map[string]string{}
-		}
-		tmplLabels[naming.LabelNetworkRDMA] = valueTrue
+	if rdmaRequested && (*tmplLabels)[naming.LabelNetworkRDMA] == "" {
+		ensureLabelsWritable()
+		(*tmplLabels)[naming.LabelNetworkRDMA] = valueTrue
 		labelChanged = true
 	}
 	if !optChanged && !labelChanged && !annChanged && !queueAligned {
 		return false, rdmaRequested, nil
 	}
-	if len(tmplLabels) > 0 && (labelChanged || queueAligned) {
-		setStringMapAt(tmpl, tmplLabels, "metadata", "labels")
+	beforeLen := len(wctx.ops)
+	if labelChanged || annChanged || queueAligned {
+		diffTemplateMetadata(&wctx.ops, entry.jsonPtr, entry.hasMetadata, origLabels, *tmplLabels, origAnns, *tmplAnns)
 	}
-	if len(tmplAnns) > 0 {
-		setStringMapAt(tmpl, tmplAnns, "metadata", "annotations")
+	if optChanged || queueAligned {
+		appendPodSpecPatches(&wctx.ops, entry.jsonPtr+"/spec", origSpec, podSpec)
 	}
-	mutatedSpecBytes, err := json.Marshal(podSpec)
-	if err != nil {
-		return false, false, fmt.Errorf("marshal mutated pod template spec: %w", err)
-	}
-	var mutatedSpec map[string]any
-	if err := json.Unmarshal(mutatedSpecBytes, &mutatedSpec); err != nil {
-		return false, false, fmt.Errorf("decode mutated pod template spec: %w", err)
-	}
-	tmpl["spec"] = mutatedSpec
-	return true, rdmaRequested, nil
+	return len(wctx.ops) > beforeLen, rdmaRequested, nil
 }
 
 func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpts) error {
@@ -1637,50 +1524,53 @@ func validateTenantTolerations(tolerations []corev1.Toleration, opts tenantPodVa
 	return nil
 }
 
-func collectExistingPoolTolerations(oldObj *unstructured.Unstructured) []corev1.Toleration {
-	if oldObj == nil || len(oldObj.Object) == 0 {
+func collectExistingPoolTolerationsEnv(oldEnv *workloadEnvelope, oldTemplates []extractedTemplate) []corev1.Toleration {
+	if oldEnv == nil || !bytes.Contains(oldEnv.Spec, workspacePrefixBytes) {
 		return nil
 	}
 	var out []corev1.Toleration
-	appendFromSpec := func(rawSpec any) {
-		if rawSpec == nil {
-			return
-		}
-		b, err := json.Marshal(rawSpec)
-		if err != nil {
-			return
-		}
-		var ps corev1.PodSpec
-		if err := json.Unmarshal(b, &ps); err != nil {
-			return
-		}
-		for _, t := range ps.Tolerations {
-			if strings.HasPrefix(t.Key, "workspace.scclabs.dev/") && !slices.Contains(out, t) {
-				out = append(out, t)
+	appendTols := func(tols []corev1.Toleration) {
+		for i := range tols {
+			if strings.HasPrefix(tols[i].Key, "workspace.scclabs.dev/") && !slices.Contains(out, tols[i]) {
+				out = append(out, tols[i])
 			}
 		}
 	}
-	for _, tmpl := range collectPodTemplates(oldObj.Object) {
-		appendFromSpec(tmpl["spec"])
-	}
-	if overrides, found, _ := unstructured.NestedSlice(oldObj.Object, "spec", "podTemplateOverrides"); found {
-		for _, item := range overrides {
-			if ov, ok := item.(map[string]any); ok {
-				appendFromSpec(ov["spec"])
-			}
+	decodeSpecTols := func(specRaw json.RawMessage) {
+		if !bytes.Contains(specRaw, workspacePrefixBytes) {
+			return
+		}
+		var partial struct {
+			Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+		}
+		if err := json.Unmarshal(specRaw, &partial); err == nil {
+			appendTols(partial.Tolerations)
 		}
 	}
-	if rawTols, found, _ := unstructured.NestedSlice(oldObj.Object, "spec", "tolerations"); found && len(rawTols) > 0 {
-		if b, err := json.Marshal(rawTols); err == nil {
-			var tols []corev1.Toleration
-			if err := json.Unmarshal(b, &tols); err == nil {
-				for _, t := range tols {
-					if strings.HasPrefix(t.Key, "workspace.scclabs.dev/") && !slices.Contains(out, t) {
-						out = append(out, t)
-					}
-				}
+	for i := range oldTemplates {
+		switch {
+		case oldTemplates[i].podSpec != nil:
+			appendTols(oldTemplates[i].podSpec.Tolerations)
+		case len(oldTemplates[i].tolerations) > 0:
+			appendTols(oldTemplates[i].tolerations)
+		case len(oldTemplates[i].specRaw) > 0:
+			decodeSpecTols(oldTemplates[i].specRaw)
+		}
+	}
+	switch oldEnv.Kind {
+	case kindTrainJob:
+		var spec struct {
+			PodTemplateOverrides []struct {
+				Spec json.RawMessage `json:"spec,omitempty"`
+			} `json:"podTemplateOverrides,omitempty"`
+		}
+		if err := json.Unmarshal(oldEnv.Spec, &spec); err == nil {
+			for i := range spec.PodTemplateOverrides {
+				decodeSpecTols(spec.PodTemplateOverrides[i].Spec)
 			}
 		}
+	case kindDevBox:
+		decodeSpecTols(oldEnv.Spec)
 	}
 	return out
 }
@@ -1791,265 +1681,6 @@ func validateTenantContainer(c *corev1.Container) error {
 	return nil
 }
 
-func validateMultinodeRDMAWorkload(obj *unstructured.Unstructured) error {
-	topLabels := obj.GetLabels()
-	topAnns := obj.GetAnnotations()
-	if countWorkloadRDMAPods(obj, topLabels, topAnns) >= 2 {
-		return nil
-	}
-	return fmt.Errorf(
-		"%s=true is only permitted on multi-node distributed workloads with at least 2 RDMA-enabled replicas (got kind %s)",
-		naming.LabelNetworkRDMA, obj.GetKind(),
-	)
-}
-
-func templateHasRDMA(tmpl, topLabels, topAnns map[string]string) bool {
-	on, err := resolveTemplateRDMA(tmpl, nil, topLabels, topAnns)
-	return err == nil && on
-}
-
-func mapTemplateHasRDMA(tmpl map[string]any, topLabels, topAnns map[string]string) bool {
-	if tmpl == nil {
-		on, err := parseRDMARequest(topLabels, topAnns)
-		return err == nil && on
-	}
-	on, err := resolveTemplateRDMA(
-		stringMapAt(tmpl, "metadata", "labels"),
-		stringMapAt(tmpl, "metadata", "annotations"),
-		topLabels, topAnns,
-	)
-	return err == nil && on
-}
-
-func defaultOneIfOmitted(val int64, present bool) int64 {
-	if !present {
-		return 1
-	}
-	if val <= 0 {
-		return 0
-	}
-	return val
-}
-
-func countWorkloadRDMAPods(obj *unstructured.Unstructured, topLabels, topAnns map[string]string) int64 {
-	switch obj.GetKind() {
-	case kindJob:
-		tmpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "template")
-		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
-			return 0
-		}
-		par, hasPar := nestedInt64(obj.Object, "spec", "parallelism")
-		comp, hasComp := nestedInt64(obj.Object, "spec", "completions")
-		effPar := defaultOneIfOmitted(par, hasPar)
-		effComp := effPar
-		if hasComp {
-			effComp = max(comp, 0)
-		}
-		return min(effPar, effComp)
-	case kindCronJob:
-		return cronJobRDMAPods(obj.Object, topLabels, topAnns)
-	case kindTrainJob:
-		if !templateHasRDMA(nil, topLabels, topAnns) {
-			return 0
-		}
-		numNodes, hasNodes := nestedInt64(obj.Object, "spec", "trainer", "numNodes")
-		return defaultOneIfOmitted(numNodes, hasNodes)
-	case kindJobSet:
-		return jobSetRDMAPods(obj.Object, topLabels, topAnns)
-	case kindMPIJob:
-		return mpiJobRDMAPods(obj.Object, topLabels, topAnns)
-	case kindPyTorchJob:
-		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "pytorchReplicaSpecs")
-	case kindTFJob:
-		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "tfReplicaSpecs")
-	case kindPaddleJob:
-		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "paddleReplicaSpecs")
-	case kindXGBoostJob:
-		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "xgboostReplicaSpecs")
-	case kindJAXJob:
-		return replicaSpecRDMAPods(obj.Object, topLabels, topAnns, "spec", "jaxReplicaSpecs")
-	case kindDeployment, kindReplicaSet, kindStatefulSet:
-		tmpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "template")
-		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
-			return 0
-		}
-		rep, hasRep := nestedInt64(obj.Object, "spec", "replicas")
-		return defaultOneIfOmitted(rep, hasRep)
-	case kindLeaderWorkerSet:
-		return lwsRDMAPodsPerGroup(obj.Object, topLabels, topAnns)
-	case kindRayCluster:
-		return rayClusterRDMAPods(obj.Object, topLabels, topAnns, "spec")
-	case kindRayJob:
-		return rayClusterRDMAPods(obj.Object, topLabels, topAnns, "spec", "rayClusterSpec")
-	}
-	return 0
-}
-
-func cronJobRDMAPods(root map[string]any, topLabels, topAnns map[string]string) int64 {
-	effLabels := maps.Clone(topLabels)
-	if jl := stringMapAt(root, "spec", "jobTemplate", "metadata", "labels"); len(jl) > 0 {
-		if effLabels == nil {
-			effLabels = map[string]string{}
-		}
-		maps.Copy(effLabels, jl)
-	}
-	effAnns := maps.Clone(topAnns)
-	if ja := stringMapAt(root, "spec", "jobTemplate", "metadata", "annotations"); len(ja) > 0 {
-		if effAnns == nil {
-			effAnns = map[string]string{}
-		}
-		maps.Copy(effAnns, ja)
-	}
-	tmpl, _, _ := unstructured.NestedMap(root, "spec", "jobTemplate", "spec", "template")
-	if !mapTemplateHasRDMA(tmpl, effLabels, effAnns) {
-		return 0
-	}
-	par, hasPar := nestedInt64(root, "spec", "jobTemplate", "spec", "parallelism")
-	comp, hasComp := nestedInt64(root, "spec", "jobTemplate", "spec", "completions")
-	effPar := defaultOneIfOmitted(par, hasPar)
-	effComp := effPar
-	if hasComp {
-		effComp = max(comp, 0)
-	}
-	return min(effPar, effComp)
-}
-
-func mpiJobRDMAPods(root map[string]any, topLabels, topAnns map[string]string) int64 {
-	workerTmpl, _, _ := unstructured.NestedMap(root, "spec", "mpiReplicaSpecs", "Worker", "template")
-	if !mapTemplateHasRDMA(workerTmpl, topLabels, topAnns) {
-		return 0
-	}
-	workers, hasW := nestedInt64(root, "spec", "mpiReplicaSpecs", "Worker", "replicas")
-	if !hasW || workers < 2 {
-		return 0
-	}
-	return workers
-}
-
-func lwsRDMAPodsPerGroup(root map[string]any, topLabels, topAnns map[string]string) int64 {
-	rep, hasRep := nestedInt64(root, "spec", "replicas")
-	if defaultOneIfOmitted(rep, hasRep) <= 0 {
-		return 0
-	}
-	size, hasSize := nestedInt64(root, "spec", "leaderWorkerTemplate", "size")
-	effSize := defaultOneIfOmitted(size, hasSize)
-	if effSize < 2 {
-		return 0
-	}
-	workerTmpl, _, _ := unstructured.NestedMap(root, "spec", "leaderWorkerTemplate", "workerTemplate")
-	workerRDMA := mapTemplateHasRDMA(workerTmpl, topLabels, topAnns)
-	leaderTmpl, hasLeader, _ := unstructured.NestedMap(root, "spec", "leaderWorkerTemplate", "leaderTemplate")
-	if !hasLeader || len(leaderTmpl) == 0 {
-		if workerRDMA {
-			return effSize
-		}
-		return 0
-	}
-	var count int64
-	if mapTemplateHasRDMA(leaderTmpl, topLabels, topAnns) {
-		count++
-	}
-	if workerRDMA {
-		count += effSize - 1
-	}
-	return count
-}
-
-func rayClusterRDMAPods(root map[string]any, topLabels, topAnns map[string]string, prefix ...string) int64 {
-	spec, found, _ := unstructured.NestedMap(root, prefix...)
-	if !found {
-		return 0
-	}
-	var total int64
-	headTmpl, hasHead, _ := unstructured.NestedMap(spec, "headGroupSpec", "template")
-	if hasHead && mapTemplateHasRDMA(headTmpl, topLabels, topAnns) {
-		total++
-	}
-	workers, found, _ := unstructured.NestedSlice(spec, "workerGroupSpecs")
-	if !found {
-		return total
-	}
-	for _, item := range workers {
-		wg, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		tmpl, _, _ := unstructured.NestedMap(wg, "template")
-		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
-			continue
-		}
-		rep, hasRep := nestedInt64(wg, "replicas")
-		total += defaultOneIfOmitted(rep, hasRep)
-	}
-	return total
-}
-
-func jobSetRDMAPods(root map[string]any, topLabels, topAnns map[string]string) int64 {
-	rjs, found, _ := unstructured.NestedSlice(root, "spec", "replicatedJobs")
-	if !found {
-		return 0
-	}
-	var total int64
-	for _, item := range rjs {
-		rj, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		tmpl, _, _ := unstructured.NestedMap(rj, "template", "spec", "template")
-		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
-			continue
-		}
-		replicas, hasRep := nestedInt64(rj, "replicas")
-		par, hasPar := nestedInt64(rj, "template", "spec", "parallelism")
-		effPar := defaultOneIfOmitted(par, hasPar)
-		if comp, hasComp := nestedInt64(rj, "template", "spec", "completions"); hasComp {
-			effPar = min(effPar, max(comp, int64(0)))
-		}
-		total += defaultOneIfOmitted(replicas, hasRep) * effPar
-	}
-	return total
-}
-
-func replicaSpecRDMAPods(root map[string]any, topLabels, topAnns map[string]string, path ...string) int64 {
-	specs, found, _ := unstructured.NestedMap(root, path...)
-	if !found {
-		return 0
-	}
-	var total int64
-	for _, v := range specs {
-		rs, ok := v.(map[string]any)
-		if !ok {
-			continue
-		}
-		tmpl, _, _ := unstructured.NestedMap(rs, "template")
-		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
-			continue
-		}
-		rep, hasRep := nestedInt64(rs, "replicas")
-		total += defaultOneIfOmitted(rep, hasRep)
-	}
-	return total
-}
-
-func nestedInt64(obj map[string]any, fields ...string) (int64, bool) {
-	val, found, err := unstructured.NestedFieldNoCopy(obj, fields...)
-	if err != nil || !found || val == nil {
-		return 0, false
-	}
-	switch n := val.(type) {
-	case int64:
-		return n, true
-	case float64:
-		return int64(n), true
-	case int:
-		return int64(n), true
-	case int32:
-		return int64(n), true
-	default:
-		return 0, false
-	}
-}
-
 func resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns map[string]string) (bool, error) {
 	if tmplLabels[naming.LabelNetworkRDMA] != "" || tmplAnns[naming.LabelNetworkRDMA] != "" {
 		return parseRDMARequest(tmplLabels, tmplAnns)
@@ -2058,45 +1689,25 @@ func resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns map[string]str
 }
 
 type podTemplateEntry struct {
-	path string
-	tmpl map[string]any
+	path    string
+	jsonPtr string
+	tmpl    map[string]any
 }
 
-// collectPodTemplates finds embedded PodTemplateSpec maps across standard and
-// third-party workload specs (Job spec.template, JobSet
-// replicatedJobs[*].template.spec.template, MPIJob/PyTorchJob replicaSpecs).
-func collectPodTemplates(root map[string]any) []map[string]any {
-	entries := collectPodTemplatesWithPaths(root)
-	out := make([]map[string]any, len(entries))
-	for i, e := range entries {
-		out[i] = e.tmpl
-	}
-	return out
-}
-
-func collectPodTemplatesWithPaths(root map[string]any) []podTemplateEntry {
-	spec, ok := root["spec"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	var out []podTemplateEntry
-	walkForPodTemplates(spec, "spec", &out)
-	return out
-}
-
-func walkForPodTemplates(node any, curPath string, out *[]podTemplateEntry) {
+func walkForPodTemplates(node any, curPath, curPtr string, out *[]podTemplateEntry) {
 	switch cur := node.(type) {
 	case map[string]any:
 		if isPodTemplate(cur) {
-			*out = append(*out, podTemplateEntry{path: curPath, tmpl: cur})
+			*out = append(*out, podTemplateEntry{path: curPath, jsonPtr: curPtr, tmpl: cur})
 			return
 		}
 		for _, k := range slices.Sorted(maps.Keys(cur)) {
-			walkForPodTemplates(cur[k], curPath+"."+k, out)
+			walkForPodTemplates(cur[k], curPath+"."+k, curPtr+"/"+escapeJSONPointer(k), out)
 		}
 	case []any:
 		for i, item := range cur {
-			walkForPodTemplates(item, fmt.Sprintf("%s[%d]", curPath, i), out)
+			idx := strconv.Itoa(i)
+			walkForPodTemplates(item, curPath+"["+idx+"]", curPtr+"/"+idx, out)
 		}
 	}
 }
@@ -2116,8 +1727,4 @@ func stringMapAt(obj map[string]any, fields ...string) map[string]string {
 		return nil
 	}
 	return raw
-}
-
-func setStringMapAt(obj map[string]any, val map[string]string, fields ...string) {
-	_ = unstructured.SetNestedStringMap(obj, val, fields...)
 }

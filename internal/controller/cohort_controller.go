@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -45,16 +46,30 @@ import (
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
+// DefaultCohortDebounce coalesces bursty Node, ResourcePool, and NamespaceQueue
+// updates into a single cluster capacity projection pass.
+const DefaultCohortDebounce = 250 * time.Millisecond
+
 // CohortProjectionReconciler computes cluster-wide N+1 hot-spare capacity across
 // Nodes, ResourcePools, and NamespaceQueues (the single source of truth for
-// guaranteed quotas), and projects single-tier hardware-family Kueue ResourceFlavors,
-// optional TAS Topologies, department Cohorts, and the cluster root Cohort ("root-gpu-pool").
+// guaranteed quotas), publishes the compact ClusterHardwareCatalog snapshot, and
+// projects single-tier hardware-family Kueue ResourceFlavors, optional TAS
+// Topologies, department Cohorts, and the cluster root Cohort ("root-gpu-pool").
 type CohortProjectionReconciler struct {
 	client.Client
 	Config   *platform.Loader
 	Recorder events.EventRecorder
+	Catalog  *ClusterHardwareCatalog
+
+	// DebounceInterval optionally overrides DefaultCohortDebounce (250ms) when
+	// managed via SetupWithManager. Set negative to disable debouncing.
+	DebounceInterval time.Duration
+	// Now optionally overrides time.Now in tests.
+	Now func() time.Time
 
 	stateMu           sync.Mutex
+	watchEnabled      bool
+	lastReconcileAt   time.Time
 	lastPhase         string
 	lastMessage       string
 	cohortConflicts   map[string]bool
@@ -68,6 +83,52 @@ type CohortProjectionReconciler struct {
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors;cohorts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=topologies,verbs=get;list;watch;create;update;patch;delete
 
+func (r *CohortProjectionReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *CohortProjectionReconciler) debounceWindow() time.Duration {
+	if r.DebounceInterval < 0 {
+		return 0
+	}
+	if r.DebounceInterval > 0 {
+		return r.DebounceInterval
+	}
+	r.stateMu.Lock()
+	enabled := r.watchEnabled
+	r.stateMu.Unlock()
+	if enabled {
+		return DefaultCohortDebounce
+	}
+	return 0
+}
+
+func (r *CohortProjectionReconciler) checkDebounce() time.Duration {
+	window := r.debounceWindow()
+	if window <= 0 {
+		return 0
+	}
+	r.stateMu.Lock()
+	last := r.lastReconcileAt
+	r.stateMu.Unlock()
+	if last.IsZero() {
+		return 0
+	}
+	if elapsed := r.now().Sub(last); elapsed < window {
+		return window - elapsed
+	}
+	return 0
+}
+
+func (r *CohortProjectionReconciler) recordReconciled() {
+	r.stateMu.Lock()
+	r.lastReconcileAt = r.now()
+	r.stateMu.Unlock()
+}
+
 func (r *CohortProjectionReconciler) platformNamespace() string {
 	if r.Config != nil && r.Config.Namespace != "" {
 		return r.Config.Namespace
@@ -77,6 +138,10 @@ func (r *CohortProjectionReconciler) platformNamespace() string {
 
 // SetupWithManager registers the cohort projection reconciler.
 func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.stateMu.Lock()
+	r.watchEnabled = true
+	r.stateMu.Unlock()
+
 	mapToRoot := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}}
 	})
@@ -98,10 +163,15 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// Reconcile recomputes cluster capacity and projects Kueue ResourceFlavors, optional
-// TAS Topologies, department Cohorts, and the root Cohort ("root-gpu-pool"). It is
-// only registered when Kueue v1beta2 is installed and enabled.
+// Reconcile recomputes cluster capacity, publishes the ClusterHardwareCatalog
+// snapshot, and projects Kueue ResourceFlavors, optional TAS Topologies,
+// department Cohorts, and the root Cohort ("root-gpu-pool"). It is only
+// registered when Kueue v1beta2 is installed and enabled.
 func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	if waitFor := r.checkDebounce(); waitFor > 0 {
+		return ctrl.Result{RequeueAfter: waitFor}, nil
+	}
+
 	var (
 		defaultHotSpare int32
 		rdmaCfg         platform.InstanceTypeRDMA
@@ -177,7 +247,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		}
 
 		rf := kf.ResourceFlavorWithTopology(proj.Name, poolName, proj.NodeLabels, proj.Taints, topologyName)
-		if err := apply(ctx, r.Client, rf); err != nil {
+		if _, err := applyIfChanged(ctx, r.Client, rf); err != nil {
 			return ctrl.Result{}, fmt.Errorf("apply ResourceFlavor %s: %w", proj.Name, err)
 		}
 		desiredFlavors[proj.Name] = true
@@ -192,7 +262,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	gpuResources := instancetype.ClusterGPUResourceNames(nodes.Items, gpuCfg.ResourceNames)
 	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, rdmaCfg)
 	rootCohort := kf.RootCohortWithResources(naming.RootCohort, cohortFlavors, gpuResources, extraResources)
-	if err := apply(ctx, r.Client, rootCohort); err != nil {
+	if _, err := applyIfChanged(ctx, r.Client, rootCohort); err != nil {
 		return ctrl.Result{}, fmt.Errorf("apply Cohort %s: %w", naming.RootCohort, err)
 	}
 	r.observeCapacityTransition(ctx, rootCohort, res)
@@ -208,6 +278,10 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	if err := r.pruneLegacyFlavors(ctx, desiredFlavors); err != nil {
 		return ctrl.Result{}, err
 	}
+	if r.Catalog != nil {
+		r.Catalog.Update(res, pools.Items, gpuResources, extraResources)
+	}
+	r.recordReconciled()
 	return ctrl.Result{}, nil
 }
 
@@ -327,10 +401,12 @@ func (r *CohortProjectionReconciler) ensureManagedTopology(
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(kf.TopologyGVK)
 	err := r.Get(ctx, client.ObjectKey{Name: topologyName}, existing)
+	foundExisting := false
 	switch {
 	case meta.IsNoMatchError(err):
 		return false, nil
 	case err == nil:
+		foundExisting = true
 		if !isManagedTopology(existing) {
 			if r.markConflictOnce(&r.topologyConflicts, activeConflicts, topologyName) {
 				logf.FromContext(ctx).Info("Skipping unmanaged Topology conflict", "topology", topologyName)
@@ -345,6 +421,9 @@ func (r *CohortProjectionReconciler) ensureManagedTopology(
 	}
 
 	topo := kf.Topology(topologyName, levels)
+	if foundExisting && managedObjectMatches(topo, existing) {
+		return true, nil
+	}
 	if err := apply(ctx, r.Client, topo); err != nil {
 		if meta.IsNoMatchError(err) {
 			return false, nil
@@ -388,10 +467,12 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 		existing := &unstructured.Unstructured{}
 		existing.SetGroupVersionKind(kf.CohortGVK)
 		err := r.Get(ctx, client.ObjectKey{Name: dept}, existing)
+		foundExisting := false
 		switch {
 		case meta.IsNoMatchError(err):
 			return nil
 		case err == nil:
+			foundExisting = true
 			if !isManagedDepartmentCohort(existing) {
 				if r.markConflictOnce(&r.cohortConflicts, activeConflicts, dept) {
 					logf.FromContext(ctx).Info("Skipping unmanaged department Cohort conflict", "cohort", dept)
@@ -406,6 +487,9 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 		}
 
 		obj := kf.DepartmentCohort(dept, naming.RootCohort, deptWeight)
+		if foundExisting && managedObjectMatches(obj, existing) {
+			continue
+		}
 		if err := apply(ctx, r.Client, obj); err != nil {
 			return fmt.Errorf("apply department Cohort %s: %w", dept, err)
 		}

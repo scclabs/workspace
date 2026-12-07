@@ -23,10 +23,6 @@ import (
 
 // NamespaceQueueSpec configures Kueue queues, hardware pool access, and default
 // admission queue/instance-type metadata for a Kubernetes Namespace (1:1 mapped by metadata.name).
-// +kubebuilder:validation:XValidation:rule="!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)",message="at least one of ondemand or spot queue must be enabled"
-// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'ondemand' && (!has(self.ondemandEnabled) || self.ondemandEnabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="spec.defaultQueue must select an enabled ondemand or spot queue"
-// +kubebuilder:validation:XValidation:rule="!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.guarantees) && size(self.guarantees) > 0)",message="guarantees cannot be configured when ondemandEnabled is false"
-// +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="maxExecutionTime must be a positive duration of at least 1s"
 type NamespaceQueueSpec struct {
 	// suspend freezes compute queues by setting stopPolicy on every managed ClusterQueue.
 	// +optional
@@ -40,56 +36,10 @@ type NamespaceQueueSpec struct {
 	// (empty allows all pools).
 	// +optional
 	ResourcePools []string `json:"resourcePools,omitempty"`
-	// defaultQueue selects the LocalQueue automatically injected onto workloads
-	// that omit kueue.x-k8s.io/queue-name ("ondemand" or "spot").
-	// Empty inherits platform compute.defaultQueue (or falls back to the enabled queue).
-	// +kubebuilder:validation:Enum=ondemand;spot
-	// +optional
-	DefaultQueue string `json:"defaultQueue,omitempty"`
-	// defaultInstanceType optionally names a fallback InstanceType projected onto the
-	// Namespace for webhook injection when a workload omits workspace.scclabs.dev/instance-type.
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
-	// +kubebuilder:validation:MaxLength=63
-	// +optional
-	DefaultInstanceType string `json:"defaultInstanceType,omitempty"`
-	// instanceTypePolicy controls whether standalone NamespaceQueue projects Strict or Optional
-	// workspace.scclabs.dev/instance-type-policy onto the Namespace. When omitted on a standalone
-	// NamespaceQueue, defaults to Optional (unless the Namespace already carries an explicit policy label)
-	// so pre-existing native workloads continue admitting safely.
-	// +kubebuilder:validation:Enum=Strict;Optional
-	// +optional
-	InstanceTypePolicy InstanceTypePolicy `json:"instanceTypePolicy,omitempty"`
-	// ondemandEnabled controls whether this namespace receives a managed "ondemand" queue.
-	// When nil, inherits platform compute.ondemandEnabled (defaults to true; false on tidal/spot-only clusters).
-	// +optional
-	OnDemandEnabled *bool `json:"ondemandEnabled,omitempty"`
-	// fairSharingWeight optionally sets the Kueue FairSharing weight for this namespace's
-	// ClusterQueues within its cohort (higher weight receives proportionally more borrowed quota).
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=10000
-	// +optional
-	FairSharingWeight *int32 `json:"fairSharingWeight,omitempty"`
-	// cohort optionally assigns this namespace's ClusterQueues to an intermediate department
-	// Kueue Cohort (parented under root-gpu-pool) instead of directly under root-gpu-pool.
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:XValidation:rule="self != 'root-gpu-pool'",message="cohort must not be the reserved root cohort 'root-gpu-pool'"
-	// +optional
-	Cohort string `json:"cohort,omitempty"`
-	// maxExecutionTime optionally sets the default maximum workload execution time for the
-	// ondemand queue (and fallback for spot when spot.maxExecutionTime is unset).
-	// +optional
-	MaxExecutionTime *metav1.Duration `json:"maxExecutionTime,omitempty"`
-	// guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
-	// and lending limits in the shared compute cohort. Entries are keyed by
-	// (gpuModel, rdma); GPU families omitted here default to borrowingLimit=0 on ondemand.
-	// +optional
-	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=32
-	Guarantees []WorkspaceComputeQuota `json:"guarantees,omitempty"`
-	// spot configures opportunistic Spot queue caps per hardware family.
-	// +optional
-	Spot *WorkspaceSpotQuota `json:"spot,omitempty"`
+	// WorkspaceComputeSpec embeds queue enablement, default queue/instance-type,
+	// instanceTypePolicy, fair-sharing weight, cohort, execution time limit,
+	// guarantees, and opportunistic spot caps.
+	WorkspaceComputeSpec `json:",inline"`
 }
 
 // NamespaceQueueStatus defines the observed Kueue queue state of a NamespaceQueue.

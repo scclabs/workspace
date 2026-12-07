@@ -1,5 +1,9 @@
 {{- $acc := eq (include "workspace.controllerEnabled" (dict "name" "access" "context" .)) "true" }}
-{{- if and .Values.identity.createNamespaces (or $acc .Values.identity.enabled .Values.rbac.externalAccessRoles.enabled .Values.rbac.platformClient.enabled) }}
+{{- $id := .Values.identity | default dict }}
+{{- $rbac := .Values.rbac | default dict }}
+{{- $ext := $rbac.externalAccessRoles | default dict }}
+{{- $pc := $rbac.platformClient | default dict }}
+{{- if and $id.createNamespaces (or $acc $id.enabled $ext.enabled $pc.enabled) }}
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
 {{- $managersNS := include "workspace.managersNamespace" . }}
 # Dedicated identity namespaces hosting ServiceAccounts only (no workloads).
