@@ -21,10 +21,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
-	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,6 +44,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/capacity"
@@ -66,6 +68,15 @@ const (
 	reasonQueueResumed      = "Resumed"
 )
 
+type queueSyncState struct {
+	synced        bool
+	needsFull     bool
+	usageOnly     bool
+	catalogHash   string
+	configGen     uint64
+	controllerUID types.UID
+}
+
 // NamespaceQueueReconciler is the single controller projecting Kueue ClusterQueues,
 // LocalQueues, ResourcePool allowlists, and Namespace admission default-queue/instance-type
 // labels for both standalone Namespaces and Workspace-owned NamespaceQueues.
@@ -74,12 +85,17 @@ type NamespaceQueueReconciler struct {
 	APIReader               client.Reader
 	Config                  *platform.Loader
 	Recorder                events.EventRecorder
+	Catalog                 *ClusterHardwareCatalog
 	Kueue                   bool
 	ResourcePoolEnabled     bool
 	PlatformNamespace       string
 	AccountsNamespace       string
 	ManagersNamespace       string
 	MaxConcurrentReconciles int
+
+	configGen atomic.Uint64
+	stateMu   sync.Mutex
+	syncState map[string]queueSyncState
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacequeues,verbs=get;list;watch;create;update;patch;delete
@@ -92,49 +108,133 @@ type NamespaceQueueReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-func (r *NamespaceQueueReconciler) apiReader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
+func (r *NamespaceQueueReconciler) base() namespaceReconcilerBase {
+	return namespaceReconcilerBase{
+		Client:            r.Client,
+		APIReader:         r.APIReader,
+		Config:            r.Config,
+		PlatformNamespace: r.PlatformNamespace,
+		AccountsNamespace: r.AccountsNamespace,
+		ManagersNamespace: r.ManagersNamespace,
 	}
-	return r.Client
 }
 
 func (r *NamespaceQueueReconciler) platformNamespace() string {
-	if ns := strings.TrimSpace(r.PlatformNamespace); ns != "" {
-		return ns
-	}
-	if r.Config != nil && strings.TrimSpace(r.Config.Namespace) != "" {
-		return strings.TrimSpace(r.Config.Namespace)
-	}
-	return platform.Namespace()
-}
-
-func (r *NamespaceQueueReconciler) accountsNamespace() string {
-	if ns := strings.TrimSpace(r.AccountsNamespace); ns != "" {
-		return ns
-	}
-	return naming.AccountsNamespace
-}
-
-func (r *NamespaceQueueReconciler) managersNamespace() string {
-	if ns := strings.TrimSpace(r.ManagersNamespace); ns != "" {
-		return ns
-	}
-	return naming.ManagersNamespace
+	b := r.base()
+	return b.platformNamespace()
 }
 
 func (r *NamespaceQueueReconciler) platformConfig(ctx context.Context) (*platform.Config, error) {
-	if r.Config != nil {
-		return r.Config.Get(ctx)
+	b := r.base()
+	return b.platformConfig(ctx)
+}
+
+func controllerRefUID(obj client.Object) types.UID {
+	if ref := metav1.GetControllerOf(obj); ref != nil {
+		return ref.UID
 	}
-	return platform.Parse(nil)
+	return ""
+}
+
+func (r *NamespaceQueueReconciler) markNeedsFull(ns string) {
+	if ns == "" {
+		return
+	}
+	r.stateMu.Lock()
+	if r.syncState == nil {
+		r.syncState = map[string]queueSyncState{}
+	}
+	st := r.syncState[ns]
+	st.needsFull = true
+	st.usageOnly = false
+	r.syncState[ns] = st
+	r.stateMu.Unlock()
+}
+
+func (r *NamespaceQueueReconciler) markAllNeedsFull() {
+	r.stateMu.Lock()
+	for ns, st := range r.syncState {
+		st.needsFull = true
+		st.usageOnly = false
+		r.syncState[ns] = st
+	}
+	r.stateMu.Unlock()
+}
+
+func (r *NamespaceQueueReconciler) markUsageOnly(ns string) {
+	if ns == "" {
+		return
+	}
+	r.stateMu.Lock()
+	if st, ok := r.syncState[ns]; ok && st.synced && !st.needsFull {
+		st.usageOnly = true
+		r.syncState[ns] = st
+	}
+	r.stateMu.Unlock()
+}
+
+func (r *NamespaceQueueReconciler) clearSyncState(ns string) {
+	r.stateMu.Lock()
+	delete(r.syncState, ns)
+	r.stateMu.Unlock()
+}
+
+func (r *NamespaceQueueReconciler) consumeUsageOnly(nq *v1.NamespaceQueue) bool {
+	if !r.Kueue || nq == nil || !nq.DeletionTimestamp.IsZero() ||
+		nq.Status.ObservedGeneration != nq.Generation ||
+		len(nq.Status.Queues) == 0 ||
+		!meta.IsStatusConditionTrue(nq.Status.Conditions, v1.ConditionQueues) {
+		return false
+	}
+	curCatalogHash := ""
+	if r.Catalog != nil {
+		curCatalogHash = r.Catalog.Hash()
+	}
+	curConfigGen := r.configGen.Load()
+	curCtrlUID := controllerRefUID(nq)
+
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	st, ok := r.syncState[nq.Name]
+	if !ok || !st.synced || !st.usageOnly || st.needsFull {
+		return false
+	}
+	if st.catalogHash != curCatalogHash || st.configGen != curConfigGen || st.controllerUID != curCtrlUID {
+		return false
+	}
+	st.usageOnly = false
+	r.syncState[nq.Name] = st
+	return true
+}
+
+func (r *NamespaceQueueReconciler) recordFullSync(nq *v1.NamespaceQueue, catalogHash string, cfgGen uint64) {
+	if nq == nil {
+		return
+	}
+	r.stateMu.Lock()
+	if r.syncState == nil {
+		r.syncState = map[string]queueSyncState{}
+	}
+	st := r.syncState[nq.Name]
+	st.synced = true
+	st.needsFull = false
+	st.usageOnly = false
+	st.catalogHash = catalogHash
+	st.configGen = cfgGen
+	st.controllerUID = controllerRefUID(nq)
+	r.syncState[nq.Name] = st
+	r.stateMu.Unlock()
 }
 
 func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	nq := &v1.NamespaceQueue{}
 	if err := r.Get(ctx, req.NamespacedName, nq); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			r.clearSyncState(req.Name)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
 	}
 	ns := nq.Name
 
@@ -142,6 +242,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if !controllerutil.ContainsFinalizer(nq, naming.FinalizerNamespaceQueue) {
 			metrics.DeleteNamespaceQueue(ns)
 			metrics.DeleteModularReady(naming.OwnerKindNamespaceQueue, ns)
+			r.clearSyncState(ns)
 			return ctrl.Result{}, nil
 		}
 		if err := r.cleanup(ctx, nq, ns, true); err != nil {
@@ -149,6 +250,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		}
 		metrics.DeleteNamespaceQueue(ns)
 		metrics.DeleteModularReady(naming.OwnerKindNamespaceQueue, ns)
+		r.clearSyncState(ns)
 		controllerutil.RemoveFinalizer(nq, naming.FinalizerNamespaceQueue)
 		return ctrl.Result{}, r.Update(ctx, nq)
 	}
@@ -159,21 +261,32 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	orig := nq.DeepCopy()
-	nq.Status.ObservedGeneration = nq.Generation
-
+	cfgGen := r.configGen.Load()
 	cfg, err := r.platformConfig(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
+	if r.consumeUsageOnly(nq) {
+		if ok, uErr := r.reconcileUsageStatusOnly(ctx, nq, orig, cfg); uErr != nil {
+			return ctrl.Result{}, uErr
+		} else if ok {
+			return ctrl.Result{}, nil
+		}
+	}
+
+	nq.Status.ObservedGeneration = nq.Generation
+	b := r.base()
+
+	if b.isReservedOrSystemNamespace(ns, cfg) {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
 		observeNamespaceQueueMetrics(ns, nq, nil)
+		r.clearSyncState(ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
-	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
+	curNS, active, err := b.getActiveNamespace(ctx, ns)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -181,6 +294,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
 		observeNamespaceQueueMetrics(ns, nq, nil)
+		r.clearSyncState(ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
@@ -192,10 +306,11 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonManagedByWorkspace, fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
 		observeNamespaceQueueMetrics(ns, nq, nil)
+		r.clearSyncState(ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
-	allocByFamilyQueue, err := r.reconcileQueuesWithMetrics(ctx, nq, curNS, cfg, wsName)
+	allocByFamilyQueue, catalogHash, err := r.reconcileQueuesWithMetrics(ctx, nq, curNS, cfg, wsName)
 	if err != nil {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonQueuesApplyFailed, err.Error())
@@ -214,7 +329,65 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		meta.IsStatusConditionTrue(nq.Status.Conditions, v1.ConditionReady) {
 		log.Info("Reconciled NamespaceQueue", "namespace", ns, "defaultQueue", nq.Status.LocalQueue)
 	}
-	return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
+	if err := patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status); err != nil {
+		return ctrl.Result{}, err
+	}
+	if meta.IsStatusConditionTrue(nq.Status.Conditions, v1.ConditionQueues) {
+		r.recordFullSync(nq, catalogHash, cfgGen)
+	}
+	return ctrl.Result{}, nil
+}
+
+// reconcileUsageStatusOnly refreshes AllocatedGPUs and Prometheus showback
+// gauges directly from cached ClusterQueues without listing Nodes/Pools,
+// recomputing capacity, or calling SSA Apply. Returns (false, nil) to fall
+// back to a full reconcile if any projected ClusterQueue is missing.
+func (r *NamespaceQueueReconciler) reconcileUsageStatusOnly(
+	ctx context.Context,
+	nq, orig *v1.NamespaceQueue,
+	cfg *platform.Config,
+) (bool, error) {
+	var onDemandUsage map[string]int32
+	allocByFamilyQueue := map[metrics.QueueAllocKey]int32{}
+	updatedQueues := make([]v1.QueueStatus, len(nq.Status.Queues))
+	copy(updatedQueues, nq.Status.Queues)
+
+	for i := range updatedQueues {
+		qs := &updatedQueues[i]
+		cqName := qs.ClusterQueue
+		if cqName == "" {
+			cqName = naming.QueueClusterQueue(nq.Name, qs.Name)
+		}
+		var liveCQ unstructured.Unstructured
+		liveCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
+		if err := r.Get(ctx, client.ObjectKey{Name: cqName}, &liveCQ); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if sp, found, _ := unstructured.NestedString(liveCQ.Object, naming.KeySpec, keyStopPolicy); found {
+			qs.State = kf.QueueState(sp)
+		}
+		usage := kf.ExtractClusterQueueFlavorUsageWithGPU(&liveCQ, cfg.GPU.ResourceNames...)
+		if qs.Name == naming.OndemandQueueName {
+			onDemandUsage = usage
+		}
+		for fam, count := range allocatedGPUsFromUsage(usage) {
+			allocByFamilyQueue[metrics.QueueAllocKey{
+				Family:     fam,
+				QueueClass: qs.QueueClass,
+			}] += count
+		}
+	}
+
+	nq.Status.Queues = updatedQueues
+	nq.Status.AllocatedGPUs = allocatedGPUsFromUsage(onDemandUsage)
+	observeNamespaceQueueMetrics(nq.Name, nq, allocByFamilyQueue)
+	if err := patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *NamespaceQueueReconciler) reconcileQueues(
@@ -224,8 +397,48 @@ func (r *NamespaceQueueReconciler) reconcileQueues(
 	cfg *platform.Config,
 	wsName string,
 ) error {
-	_, err := r.reconcileQueuesWithMetrics(ctx, nq, curNS, cfg, wsName)
+	_, _, err := r.reconcileQueuesWithMetrics(ctx, nq, curNS, cfg, wsName)
 	return err
+}
+
+func (r *NamespaceQueueReconciler) loadHardwareContext(
+	ctx context.Context,
+	cfg *platform.Config,
+) (
+	capRes capacity.ClusterCapacityResult,
+	pools []v1.ResourcePool,
+	poolLookup func(string) bool,
+	gpuResources []string,
+	extraResources []string,
+	catalogHash string,
+	err error,
+) {
+	if snap := r.Catalog.Load(); snap != nil {
+		return snap.CapacityResult, snap.Pools, snap.HasPool, snap.GPUResources, snap.RDMAResources, snap.CatalogHash, nil
+	}
+
+	var (
+		nodeList corev1.NodeList
+		poolList v1.ResourcePoolList
+	)
+	if err = r.List(ctx, &nodeList); err != nil {
+		return capRes, nil, nil, nil, nil, "", fmt.Errorf("list nodes: %w", err)
+	}
+	if err = r.List(ctx, &poolList); err != nil && (r.ResourcePoolEnabled || !meta.IsNoMatchError(err)) {
+		return capRes, nil, nil, nil, nil, "", fmt.Errorf("list resourcepools: %w", err)
+	}
+	pools = poolList.Items
+	capRes = capacity.ComputeClusterCapacity(
+		capacity.ClusterCapacityOptions{
+			DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
+			ComputeConfig:        cfg.Compute,
+			GPUResources:         cfg.GPU.ResourceNames,
+		},
+		nodeList.Items, pools, nil,
+	)
+	gpuResources = instancetype.ClusterGPUResourceNames(nodeList.Items, cfg.GPU.ResourceNames)
+	extraResources = instancetype.ClusterRDMAResourceNames(nodeList.Items, cfg.InstanceTypes.RDMA)
+	return capRes, pools, nil, gpuResources, extraResources, "", nil
 }
 
 func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
@@ -234,7 +447,7 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 	curNS *corev1.Namespace,
 	cfg *platform.Config,
 	wsName string,
-) (map[metrics.QueueAllocKey]int32, error) {
+) (map[metrics.QueueAllocKey]int32, string, error) {
 	ns := curNS.Name
 	standalone := wsName == ""
 
@@ -244,22 +457,23 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 				reasonResourcePoolOff, "spec.resourcePools requires the resource pool controller to be enabled")
 			setQueueCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 				reasonResourcePoolOff, "spec.resourcePools requires the resource pool controller to be enabled")
-			return nil, nil
+			return nil, "", nil
 		}
+		// Clear stale Kueue labels on BOTH standalone and Workspace-owned NamespaceQueues.
 		updates := map[string]string{
-			naming.LabelDefaultInstanceType: nq.Spec.DefaultInstanceType,
+			naming.LabelDefaultInstanceType:        nq.Spec.DefaultInstanceType,
+			naming.LabelDefaultQueue:               "",
+			naming.LabelDefaultMaxExecTimeOnDemand: "",
+			naming.LabelDefaultMaxExecTimeSpot:     "",
+			naming.LabelKueueManaged:               "",
 		}
 		var annUpdates map[string]string
 		if standalone {
-			updates[naming.LabelDefaultQueue] = ""
-			updates[naming.LabelDefaultMaxExecTimeOnDemand] = ""
-			updates[naming.LabelDefaultMaxExecTimeSpot] = ""
-			updates[naming.LabelKueueManaged] = ""
 			updates[naming.LabelWebhookMutate] = valueTrue
 			applyStandaloneITPolicyUpdates(nq, curNS, updates, &annUpdates)
 		}
 		if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, updates, annUpdates); err != nil {
-			return nil, fmt.Errorf("patch namespace %s queue labels: %w", ns, err)
+			return nil, "", fmt.Errorf("patch namespace %s queue labels: %w", ns, err)
 		}
 		nq.Status.ClusterQueue = ""
 		nq.Status.LocalQueue = ""
@@ -269,43 +483,40 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 			reasonDisabled, "kueue and resource pool controllers are disabled")
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue,
 			reasonDisabled, "kueue and resource pool controllers are disabled")
-		return nil, nil
+		return nil, "", nil
 	}
 
-	var (
-		nodes corev1.NodeList
-		pools v1.ResourcePoolList
-	)
-	if err := r.List(ctx, &nodes); err != nil {
-		return nil, fmt.Errorf("list nodes: %w", err)
-	}
-	if err := r.List(ctx, &pools); err != nil && (r.ResourcePoolEnabled || !meta.IsNoMatchError(err)) {
-		return nil, fmt.Errorf("list resourcepools: %w", err)
+	capRes, pools, hasPoolFn, gpuResources, extraResources, catalogHash, err := r.loadHardwareContext(ctx, cfg)
+	if err != nil {
+		return nil, "", err
 	}
 
-	if missing := firstMissingPool(nq.Spec.ResourcePools, pools.Items); missing != "" {
+	var missing string
+	if hasPoolFn != nil {
+		for _, poolName := range nq.Spec.ResourcePools {
+			if !hasPoolFn(poolName) {
+				missing = poolName
+				break
+			}
+		}
+	} else {
+		missing = firstMissingPool(nq.Spec.ResourcePools, pools)
+	}
+	if missing != "" {
 		msg := fmt.Sprintf("resource pool %s does not exist", missing)
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse, reasonPoolNotFound, msg)
 		setQueueCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse, reasonPoolNotFound, msg)
-		return nil, nil
+		return nil, catalogHash, nil
 	}
 
-	capRes := capacity.ComputeClusterCapacity(
-		capacity.ClusterCapacityOptions{
-			DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
-			ComputeConfig:        cfg.Compute,
-			GPUResources:         cfg.GPU.ResourceNames,
-		},
-		nodes.Items, pools.Items, nil,
-	)
-	desired, err := capacity.BuildNamespaceQueues(nq, &capRes, pools.Items, cfg.Compute)
+	desired, err := capacity.BuildNamespaceQueues(nq, &capRes, pools, cfg.Compute)
 	if err != nil {
 		if errors.Is(err, capacity.ErrNoQueuesEnabled) {
 			setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse, reasonNoQueuesEnabled, err.Error())
 			setQueueCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse, reasonNoQueuesEnabled, err.Error())
-			return nil, nil
+			return nil, catalogHash, nil
 		}
-		return nil, err
+		return nil, catalogHash, err
 	}
 
 	defLQ := capacity.EffectiveDefaultQueue(nq, desired, cfg.Compute)
@@ -313,23 +524,29 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 	nq.Status.LocalQueue = defLQ
 	nq.Status.ClusterQueue = defCQ
 
-	odMaxExec, spotMaxExec := maxExecTimeLabels(nq)
 	nsLabelUpdates := map[string]string{
-		naming.LabelDefaultQueue:               defLQ,
-		naming.LabelDefaultInstanceType:        nq.Spec.DefaultInstanceType,
-		naming.LabelDefaultMaxExecTimeOnDemand: odMaxExec,
-		naming.LabelDefaultMaxExecTimeSpot:     spotMaxExec,
+		naming.LabelDefaultInstanceType: nq.Spec.DefaultInstanceType,
 	}
 	var nsAnnUpdates map[string]string
 	if r.Kueue {
+		odMaxExec, spotMaxExec := maxExecTimeLabels(nq)
+		nsLabelUpdates[naming.LabelDefaultQueue] = defLQ
+		nsLabelUpdates[naming.LabelDefaultMaxExecTimeOnDemand] = odMaxExec
+		nsLabelUpdates[naming.LabelDefaultMaxExecTimeSpot] = spotMaxExec
 		nsLabelUpdates[naming.LabelKueueManaged] = valueTrue
+	} else {
+		// When Kueue is disabled, never project Kueue-specific queue or max-exec-time labels.
+		nsLabelUpdates[naming.LabelDefaultQueue] = ""
+		nsLabelUpdates[naming.LabelDefaultMaxExecTimeOnDemand] = ""
+		nsLabelUpdates[naming.LabelDefaultMaxExecTimeSpot] = ""
+		nsLabelUpdates[naming.LabelKueueManaged] = ""
 	}
 	if standalone {
 		nsLabelUpdates[naming.LabelWebhookMutate] = valueTrue
 		applyStandaloneITPolicyUpdates(nq, curNS, nsLabelUpdates, &nsAnnUpdates)
 	}
 	if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, nsLabelUpdates, nsAnnUpdates); err != nil {
-		return nil, fmt.Errorf("patch namespace %s queue labels: %w", ns, err)
+		return nil, catalogHash, fmt.Errorf("patch namespace %s queue labels: %w", ns, err)
 	}
 
 	if !r.Kueue {
@@ -354,7 +571,7 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 			reasonKueueNotInstalled, "kueue API not installed; logical queues recorded in status only")
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue,
 			reasonKueueNotInstalled, "kueue API not installed; logical queues recorded in status only")
-		return nil, nil
+		return nil, catalogHash, nil
 	}
 
 	var ownerRefs []any
@@ -366,9 +583,6 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 	liveQueues := make([]v1.QueueStatus, 0, len(desired))
 	var onDemandUsage map[string]int32
 	allocByFamilyQueue := map[metrics.QueueAllocKey]int32{}
-
-	gpuResources := instancetype.ClusterGPUResourceNames(nodes.Items, cfg.GPU.ResourceNames)
-	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, cfg.InstanceTypes.RDMA)
 
 	for i := range desired {
 		dq := &desired[i]
@@ -390,14 +604,14 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 			GPUResources:               gpuResources,
 			OwnerReferences:            ownerRefs,
 		})
-		if err := apply(ctx, r.Client, cq); err != nil {
-			return nil, fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
+		if _, err := applyIfChanged(ctx, r.Client, cq); err != nil {
+			return nil, catalogHash, fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
 		}
 		wantCQs[cqName] = true
 
 		lq := kf.LocalQueue(ns, dq.Name, ownerRefs)
-		if err := apply(ctx, r.Client, lq); err != nil {
-			return nil, fmt.Errorf("apply LocalQueue %s/%s: %w", ns, dq.Name, err)
+		if _, err := applyIfChanged(ctx, r.Client, lq); err != nil {
+			return nil, catalogHash, fmt.Errorf("apply LocalQueue %s/%s: %w", ns, dq.Name, err)
 		}
 		wantLQs[dq.Name] = true
 
@@ -429,7 +643,7 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 	}
 
 	if err := r.pruneStaleQueues(ctx, ns, wsName, wantLQs, wantCQs); err != nil {
-		return nil, err
+		return nil, catalogHash, err
 	}
 
 	slices.SortFunc(liveQueues, func(a, b v1.QueueStatus) int { return cmp.Compare(a.Name, b.Name) })
@@ -439,7 +653,7 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 	msg := fmt.Sprintf("projected %d Kueue queue(s)", len(liveQueues))
 	setQueueCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue, reasonApplied, msg)
 	setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionTrue, reasonApplied, msg)
-	return allocByFamilyQueue, nil
+	return allocByFamilyQueue, catalogHash, nil
 }
 
 func firstMissingPool(requested []string, pools []v1.ResourcePool) string {
@@ -549,7 +763,8 @@ func (r *NamespaceQueueReconciler) cleanup(
 	stripLabels bool,
 ) error {
 	var wsName string
-	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
+	b := r.base()
+	curNS, active, err := b.getActiveNamespace(ctx, ns)
 	if err != nil {
 		return err
 	}
@@ -733,6 +948,47 @@ func setQueueCondition(conds *[]metav1.Condition, gen int64, status metav1.Condi
 	})
 }
 
+func (r *NamespaceQueueReconciler) clusterQueueWatchHandler() handler.EventHandler {
+	driftPred := ownerKindPredicate(naming.OwnerKindNamespaceQueue)
+	usagePred := clusterQueueUsagePredicate()
+	enqueue := func(o client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request], usageOnly bool) {
+		if o == nil {
+			return
+		}
+		ns := o.GetLabels()[naming.LabelQueueNamespace]
+		if ns == "" {
+			return
+		}
+		if usageOnly {
+			r.markUsageOnly(ns)
+		} else {
+			r.markNeedsFull(ns)
+		}
+		q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: ns}})
+	}
+	return handler.Funcs{
+		CreateFunc: func(_ context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if driftPred.Create(e) {
+				enqueue(e.Object, q, false)
+			}
+		},
+		DeleteFunc: func(_ context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if driftPred.Delete(e) {
+				enqueue(e.Object, q, false)
+			}
+		},
+		UpdateFunc: func(_ context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			if driftPred.Update(e) {
+				enqueue(e.ObjectNew, q, false)
+				return
+			}
+			if usagePred.Update(e) {
+				enqueue(e.ObjectNew, q, true)
+			}
+		},
+	}
+}
+
 func (r *NamespaceQueueReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	allQueues := func(ctx context.Context) []reconcile.Request {
 		list := &v1.NamespaceQueueList{}
@@ -745,17 +1001,28 @@ func (r *NamespaceQueueReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return out
 	}
-	enqueueAll := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+	enqueueAllFull := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		r.markAllNeedsFull()
 		return allQueues(ctx)
 	})
 	configChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		if r.Config != nil {
 			r.Config.Invalidate()
 		}
+		r.configGen.Add(1)
+		r.markAllNeedsFull()
 		return allQueues(ctx)
 	})
-	byQueueNamespace := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+	byNamespaceFull := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+		if o.GetName() == "" {
+			return nil
+		}
+		r.markNeedsFull(o.GetName())
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: o.GetName()}}}
+	})
+	byQueueNamespaceFull := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		if ns := o.GetLabels()[naming.LabelQueueNamespace]; ns != "" {
+			r.markNeedsFull(ns)
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: ns}}}
 		}
 		return nil
@@ -764,7 +1031,7 @@ func (r *NamespaceQueueReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.NamespaceQueue{}, builder.WithPredicates(childSpecOrOwnershipPredicate)).
-		Watches(&corev1.Namespace{}, byNamespaceName(), builder.WithPredicates(namespaceRelevantPredicate)).
+		Watches(&corev1.Namespace{}, byNamespaceFull, builder.WithPredicates(namespaceRelevantPredicate)).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
 			return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
 		}))).
@@ -774,80 +1041,18 @@ func (r *NamespaceQueueReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		lq.SetGroupVersionKind(kf.LocalQueueGVK)
 		cq := &unstructured.Unstructured{}
 		cq.SetGroupVersionKind(kf.ClusterQueueGVK)
-		b = b.Watches(lq, byQueueNamespace, ownedByQueue).
-			Watches(cq, byQueueNamespace, ownedByQueue)
+		b = b.Watches(lq, byQueueNamespaceFull, ownedByQueue).
+			Watches(cq, r.clusterQueueWatchHandler())
 	}
-	if r.ResourcePoolEnabled {
-		b = b.Watches(&v1.ResourcePool{}, enqueueAll, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
-	}
-	if r.ResourcePoolEnabled || r.Kueue {
-		b = b.Watches(&corev1.Node{}, enqueueAll, builder.WithPredicates(nodeHardwareChangedPredicate()))
+	if r.Catalog != nil {
+		b = b.WatchesRawSource(source.Channel(r.Catalog.Subscribe(), enqueueAllFull))
+	} else {
+		if r.ResourcePoolEnabled {
+			b = b.Watches(&v1.ResourcePool{}, enqueueAllFull, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		}
+		if r.ResourcePoolEnabled || r.Kueue {
+			b = b.Watches(&corev1.Node{}, enqueueAllFull, builder.WithPredicates(nodeHardwareChangedPredicate()))
+		}
 	}
 	return b.Named("namespacequeue").Complete(r)
-}
-
-func nodeHardwareChangedPredicate() predicate.Predicate {
-	nodeExtendedResourceQuantitiesEqual := func(a, b *corev1.Node) bool {
-		collect := func(n *corev1.Node) map[corev1.ResourceName]int64 {
-			var out map[corev1.ResourceName]int64
-			add := func(list corev1.ResourceList, onlyMissing bool) {
-				for k, q := range list {
-					if q.Sign() <= 0 || !strings.Contains(string(k), "/") {
-						continue
-					}
-					if onlyMissing && out != nil {
-						if _, ok := out[k]; ok {
-							continue
-						}
-					}
-					if out == nil {
-						out = map[corev1.ResourceName]int64{}
-					}
-					out[k] = q.Value()
-				}
-			}
-			add(n.Status.Allocatable, false)
-			add(n.Status.Capacity, true)
-			return out
-		}
-		return maps.Equal(collect(a), collect(b))
-	}
-	relevantChanged := func(oldNode, newNode *corev1.Node) bool {
-		if instancetype.IsComputeNode(oldNode) != instancetype.IsComputeNode(newNode) ||
-			instancetype.NodeReady(oldNode) != instancetype.NodeReady(newNode) ||
-			oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
-			instancetype.NodeHasTaintKey(oldNode, naming.TaintNodeWarming) != instancetype.NodeHasTaintKey(newNode, naming.TaintNodeWarming) ||
-			instancetype.NodeHasTaintKey(oldNode, naming.TaintDedicatedPool) != instancetype.NodeHasTaintKey(newNode, naming.TaintDedicatedPool) ||
-			instancetype.NodeGPUCount(oldNode) != instancetype.NodeGPUCount(newNode) ||
-			!nodeExtendedResourceQuantitiesEqual(oldNode, newNode) {
-			return true
-		}
-		for _, k := range []string{
-			naming.LabelGPUModel,
-			naming.LabelGPUProduct,
-			"amd.com/gpu.product-name",
-			"huawei.com/ascend-type",
-			naming.LabelNetworkRDMA,
-			naming.LabelPool,
-			naming.LabelAutoPool,
-		} {
-			if oldNode.Labels[k] != newNode.Labels[k] {
-				return true
-			}
-		}
-		return false
-	}
-	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return true },
-		DeleteFunc:  func(event.DeleteEvent) bool { return true },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldNode, ok1 := e.ObjectOld.(*corev1.Node)
-			newNode, ok2 := e.ObjectNew.(*corev1.Node)
-			if !ok1 || !ok2 {
-				return true
-			}
-			return relevantChanged(oldNode, newNode)
-		},
-	}
 }

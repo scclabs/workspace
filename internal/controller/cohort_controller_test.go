@@ -123,11 +123,13 @@ func TestCohortProjectionMetricsAndTransitionEvents(t *testing.T) {
 	nq := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
 		Spec: v1.NamespaceQueueSpec{
-			Guarantees: []v1.WorkspaceComputeQuota{{
-				GPUModel:       "h800",
-				RDMA:           true,
-				GuaranteedGPUs: 8,
-			}},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       "h800",
+					RDMA:           true,
+					GuaranteedGPUs: 8,
+				}},
+			},
 		},
 	}
 	c := fake.NewClientBuilder().
@@ -247,11 +249,13 @@ func TestCohortProjectionBugB1SpotOnlyConfigIgnoresStaleGuarantees(t *testing.T)
 	nq := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "legacy-team"},
 		Spec: v1.NamespaceQueueSpec{
-			Guarantees: []v1.WorkspaceComputeQuota{{
-				GPUModel:       "h800",
-				RDMA:           true,
-				GuaranteedGPUs: 12,
-			}},
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{{
+					GPUModel:       "h800",
+					RDMA:           true,
+					GuaranteedGPUs: 12,
+				}},
+			},
 		},
 	}
 	c := fake.NewClientBuilder().
@@ -285,11 +289,11 @@ func TestCohortProjectionHierarchicalCohortsAndPruning(t *testing.T) {
 	}
 	nqAI := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-ai"},
-		Spec:       v1.NamespaceQueueSpec{Cohort: "dept-ai"},
+		Spec:       v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Cohort: "dept-ai"}},
 	}
 	nqCV := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-cv"},
-		Spec:       v1.NamespaceQueueSpec{Cohort: "dept-cv"},
+		Spec:       v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Cohort: "dept-cv"}},
 	}
 	staleManaged := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{
@@ -565,7 +569,7 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 
 	nq := &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-user"},
-		Spec:       v1.NamespaceQueueSpec{Cohort: "dept-user"},
+		Spec:       v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Cohort: "dept-user"}},
 	}
 	pool := &v1.ResourcePool{
 		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
@@ -707,5 +711,88 @@ func TestNamespaceQueueReservationPredicate(t *testing.T) {
 	deleting.DeletionTimestamp = &now
 	if !pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: deleting}) {
 		t.Fatal("expected deletion transition to trigger reconcile")
+	}
+}
+
+func TestCohortProjectionDebounceCatalogAndZeroSteadyStateApplies(t *testing.T) {
+	s := newControllerTestScheme(t)
+	pool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
+	}
+	fc := fake.NewClientBuilder().
+		WithScheme(s).
+		WithRESTMapper(newKueueTestRESTMapper(false)).
+		WithObjects(pool, readyTestH800Node("h800-1"), readyTestH800Node("h800-2")).
+		Build()
+	cc := &countingClient{Client: fc}
+	cat := NewClusterHardwareCatalog()
+	sub := cat.Subscribe()
+
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	r := &CohortProjectionReconciler{
+		Client:           cc,
+		Catalog:          cat,
+		DebounceInterval: 250 * time.Millisecond,
+		Now:              func() time.Time { return now },
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}
+
+	// 1. Initial reconcile applies ResourceFlavor + Cohort and publishes Catalog.
+	res, err := r.Reconcile(context.Background(), req)
+	if err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("initial Reconcile: res=%+v err=%v", res, err)
+	}
+	if cc.applies.Load() != 2 {
+		t.Fatalf("expected 2 initial applies (ResourceFlavor + Cohort), got %d", cc.applies.Load())
+	}
+	if cat.Load() == nil || len(cat.Load().Flavors) != 1 || cat.Load().Flavors[0].Flavor != "h800-rdma" {
+		t.Fatalf("unexpected Catalog snapshot: %+v", cat.Load())
+	}
+	select {
+	case <-sub:
+	case <-time.After(time.Second):
+		t.Fatal("expected initial Catalog notification")
+	}
+
+	// 2. Rapid burst within 250ms returns RequeueAfter without listing or applying.
+	now = now.Add(100 * time.Millisecond)
+	cc.resetCounts()
+	res, err = r.Reconcile(context.Background(), req)
+	if err != nil || res.RequeueAfter != 150*time.Millisecond || cc.nodeLists.Load() != 0 {
+		t.Fatalf("expected debounced RequeueAfter=150ms and 0 lists, got res=%+v lists=%d err=%v", res, cc.nodeLists.Load(), err)
+	}
+
+	// 3. Steady-state reconcile after debounce window executes 0 Apply calls!
+	now = now.Add(200 * time.Millisecond)
+	cc.resetCounts()
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if cc.applies.Load() != 0 {
+		t.Fatalf("expected 0 steady-state applies via applyIfChanged, got %d", cc.applies.Load())
+	}
+
+	// 4. Cordoning 1 of 2 nodes updates Cohort capacity but keeps CatalogHash unchanged (0 queue fanout!).
+	var n2 corev1.Node
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: "h800-2"}, &n2); err != nil {
+		t.Fatal(err)
+	}
+	n2.Spec.Unschedulable = true
+	if err := fc.Update(context.Background(), &n2); err != nil {
+		t.Fatal(err)
+	}
+	prevHash := cat.Hash()
+	now = now.Add(300 * time.Millisecond)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if cat.Hash() != prevHash {
+		t.Fatalf("expected CatalogHash unchanged on 1-node cordon: prev=%s new=%s", prevHash, cat.Hash())
+	}
+	select {
+	case ev := <-sub:
+		t.Fatalf("expected 0 Catalog notifications on 1-node cordon, got %v", ev)
+	default:
 	}
 }

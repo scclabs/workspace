@@ -49,6 +49,7 @@ import (
 type NamespaceRegistryReconciler struct {
 	client.Client
 	APIReader               client.Reader
+	Config                  *platform.Loader
 	Harbor                  registry.Provider
 	Recorder                events.EventRecorder
 	WorkspaceEnabled        bool

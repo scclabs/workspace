@@ -398,10 +398,10 @@ func TestEffectiveDefaultQueue(t *testing.T) {
 		want    string
 	}{
 		{name: "empty defaults to ondemand", nq: &v1.NamespaceQueue{}, desired: desiredBoth, cfg: cfgDefault, want: naming.OndemandQueueName},
-		{name: "spot selected", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{DefaultQueue: naming.SpotQueueName}}, desired: desiredBoth, cfg: cfgDefault, want: naming.SpotQueueName},
+		{name: "spot selected", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{DefaultQueue: naming.SpotQueueName}}}, desired: desiredBoth, cfg: cfgDefault, want: naming.SpotQueueName},
 		{name: "platform defaultQueue=spot", nq: &v1.NamespaceQueue{}, desired: desiredBoth, cfg: cfgSpotDefault, want: naming.SpotQueueName},
 		{name: "spot-only queue falls back to spot", nq: &v1.NamespaceQueue{}, desired: desiredSpotOnly, cfg: cfgDefault, want: naming.SpotQueueName},
-		{name: "missing queue falls back to first available", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{DefaultQueue: "unknown"}}, desired: desiredBoth, cfg: cfgDefault, want: naming.OndemandQueueName},
+		{name: "missing queue falls back to first available", nq: &v1.NamespaceQueue{Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{DefaultQueue: "unknown"}}}, desired: desiredBoth, cfg: cfgDefault, want: naming.OndemandQueueName},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

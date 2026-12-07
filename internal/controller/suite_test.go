@@ -115,11 +115,13 @@ var _ = BeforeSuite(func() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(SetupManagerFieldIndexes(mgr, nil, true)).To(Succeed())
-	loader := &platform.Loader{Reader: mgr.GetAPIReader(), Namespace: configNamespace}
+	loader := &platform.Loader{Reader: mgr.GetClient(), Namespace: configNamespace}
+	catalog := NewClusterHardwareCatalog()
+	accounting := NewNodeAccountingStore()
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
 		&NodeHardwareProbeReconciler{Client: mgr.GetClient(), Config: loader},
-		&ResourcePoolReconciler{Client: mgr.GetClient(), Config: loader},
-		&CohortProjectionReconciler{Client: mgr.GetClient(), Config: loader},
+		&ResourcePoolReconciler{Client: mgr.GetClient(), Config: loader, Accounting: accounting},
+		&CohortProjectionReconciler{Client: mgr.GetClient(), Config: loader, Catalog: catalog},
 		&WorkspaceReconciler{
 			Client:              mgr.GetClient(),
 			APIReader:           mgr.GetAPIReader(),
@@ -145,17 +147,20 @@ var _ = BeforeSuite(func() {
 			Client:              mgr.GetClient(),
 			APIReader:           mgr.GetAPIReader(),
 			Config:              loader,
+			Catalog:             catalog,
 			Kueue:               true,
 			ResourcePoolEnabled: true,
 		},
 		&NamespaceAccessReconciler{
 			Client:            mgr.GetClient(),
 			APIReader:         mgr.GetAPIReader(),
+			Config:            loader,
 			PlatformNamespace: configNamespace,
 		},
 		&NamespaceRegistryReconciler{
 			Client:            mgr.GetClient(),
 			APIReader:         mgr.GetAPIReader(),
+			Config:            loader,
 			WorkspaceEnabled:  true,
 			PlatformNamespace: configNamespace,
 		},

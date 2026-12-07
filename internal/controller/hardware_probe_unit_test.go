@@ -20,17 +20,23 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
@@ -543,5 +549,168 @@ func TestNodeHardwareProbeMultiVendorGPUAndAutoPoolEvent(t *testing.T) {
 	}
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "gpu-mi300x-8x"}, &itAMD); err != nil {
 		t.Fatalf("expected gpu-mi300x-8x preserved during AMD plugin flap: %v", err)
+	}
+}
+
+func TestHardwareProbeSingleMergedNodePatch(t *testing.T) {
+	s := newControllerTestScheme(t)
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "h800-fresh",
+			Labels: map[string]string{
+				naming.LabelGPUProduct:         "NVIDIA-H800-80GB",
+				naming.LegacyLabelProvisioning: "old",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("128"),
+				corev1.ResourceMemory:    resource.MustParse("1024Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+				"rdma/hca":               resource.MustParse("8"),
+			},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(node).Build()
+	cc := &countingClient{Client: fc}
+	r := &NodeHardwareProbeReconciler{Client: cc}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "h800-fresh"}}); err != nil {
+		t.Fatal(err)
+	}
+	if cc.nodePatches.Load() != 1 {
+		t.Fatalf("expected exactly 1 merged Node patch for normalized + auto-pool labels, got %d", cc.nodePatches.Load())
+	}
+	var got corev1.Node
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: "h800-fresh"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Labels[naming.LabelGPUModel] != "h800" ||
+		got.Labels[naming.LabelNetworkRDMA] != valueTrue ||
+		got.Labels[naming.LabelAutoPool] != "elastic-h800-rdma" ||
+		got.Labels[naming.LegacyLabelProvisioning] != "" {
+		t.Fatalf("unexpected merged labels: %v", got.Labels)
+	}
+
+	// Steady-state reconcile performs 0 Node patches.
+	cc.resetCounts()
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "h800-fresh"}}); err != nil {
+		t.Fatal(err)
+	}
+	if cc.nodePatches.Load() != 0 {
+		t.Fatalf("expected 0 Node patches on steady-state reconcile, got %d", cc.nodePatches.Load())
+	}
+}
+
+func TestCoalescedSingletonTriggerBurst(t *testing.T) {
+	trig := newCoalescedSingletonTrigger(25 * time.Millisecond)
+	defer trig.Stop()
+
+	for range 5000 {
+		trig.Trigger()
+	}
+
+	select {
+	case <-trig.Channel():
+	case <-time.After(time.Second):
+		t.Fatal("expected coalesced trigger event")
+	}
+
+	// No extra duplicate event should arrive from the 5,000-trigger burst.
+	select {
+	case ev := <-trig.Channel():
+		t.Fatalf("expected exactly 1 coalesced event, got extra %v", ev)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// A subsequent trigger after completion schedules a fresh coalesced run.
+	trig.Trigger()
+	select {
+	case <-trig.Channel():
+	case <-time.After(time.Second):
+		t.Fatal("expected trailing trigger event")
+	}
+}
+
+func TestHardwareProbeResourcePoolWatchScoping(t *testing.T) {
+	s := newControllerTestScheme(t)
+	n1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{naming.LabelAutoPool: "elastic-h800", "team": "a"}}}
+	n2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n2", Labels: map[string]string{naming.LabelAutoPool: "elastic-a100", "team": "b"}}}
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(n1, n2).Build()
+	r := &NodeHardwareProbeReconciler{Client: fc}
+	h := r.resourcePoolWatchHandler()
+
+	drainQueue := func(q workqueue.TypedRateLimitingInterface[reconcile.Request]) []string {
+		var names []string
+		for q.Len() > 0 {
+			item, _ := q.Get()
+			names = append(names, item.Name)
+			q.Done(item)
+		}
+		return names
+	}
+
+	// 1. Auto-managed ResourcePool Create & Update enqueue ZERO nodes.
+	wq := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	defer wq.ShutDown()
+	autoRP := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800", Annotations: map[string]string{naming.AnnotationAutoManaged: valueTrue}},
+		Spec:       v1.ResourcePoolSpec{NodeSelector: map[string]string{naming.LabelAutoPool: "elastic-h800"}},
+	}
+	h.Create(context.Background(), event.CreateEvent{Object: autoRP}, wq)
+	h.Update(context.Background(), event.UpdateEvent{ObjectOld: autoRP, ObjectNew: autoRP.DeepCopy()}, wq)
+	if got := drainQueue(wq); len(got) != 0 {
+		t.Fatalf("auto-managed pool Create/Update should enqueue 0 nodes, got %v", got)
+	}
+
+	// 2. Auto-managed ResourcePool Delete enqueues ONLY n1 (matching LabelAutoPool).
+	h.Delete(context.Background(), event.DeleteEvent{Object: autoRP}, wq)
+	if got := drainQueue(wq); len(got) != 1 || got[0] != "n1" {
+		t.Fatalf("auto-managed pool Delete should enqueue only [n1], got %v", got)
+	}
+
+	// 3. Manual ResourcePool Create enqueues ONLY matching node [n1], not n2.
+	manualRP := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a-pool"},
+		Spec:       v1.ResourcePoolSpec{NodeSelector: map[string]string{"team": "a"}},
+	}
+	h.Create(context.Background(), event.CreateEvent{Object: manualRP}, wq)
+	if got := drainQueue(wq); len(got) != 1 || got[0] != "n1" {
+		t.Fatalf("manual pool Create should enqueue only [n1], got %v", got)
+	}
+
+	// 4. Manual pool non-selector Update (e.g. DisplayName/Taints) enqueues 0 nodes.
+	manualUpdated := manualRP.DeepCopy()
+	manualUpdated.Spec.DisplayName = "Renamed"
+	h.Update(context.Background(), event.UpdateEvent{ObjectOld: manualRP, ObjectNew: manualUpdated}, wq)
+	if got := drainQueue(wq); len(got) != 0 {
+		t.Fatalf("manual pool non-selector Update should enqueue 0 nodes, got %v", got)
+	}
+}
+
+func TestPlatformPriorityClassesGateDevBox(t *testing.T) {
+	s := newControllerTestScheme(t)
+
+	// DevBox disabled (default): kp-devbox must NOT be created.
+	cOff := fake.NewClientBuilder().WithScheme(s).Build()
+	if err := ensurePlatformPriorityClasses(context.Background(), cOff, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{naming.PriorityInferHigh, naming.PriorityTrain, naming.PrioritySpotOpportunistic} {
+		if err := cOff.Get(context.Background(), client.ObjectKey{Name: want}, &schedulingv1.PriorityClass{}); err != nil {
+			t.Fatalf("expected PriorityClass %s: %v", want, err)
+		}
+	}
+	if err := cOff.Get(context.Background(), client.ObjectKey{Name: naming.PriorityDevBox}, &schedulingv1.PriorityClass{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected kp-devbox omitted when integrations.devBox=false, got err=%v", err)
+	}
+
+	// DevBox enabled: kp-devbox IS created.
+	cOn := fake.NewClientBuilder().WithScheme(s).Build()
+	if err := ensurePlatformPriorityClasses(context.Background(), cOn, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := cOn.Get(context.Background(), client.ObjectKey{Name: naming.PriorityDevBox}, &schedulingv1.PriorityClass{}); err != nil {
+		t.Fatalf("expected kp-devbox created when integrations.devBox=true: %v", err)
 	}
 }

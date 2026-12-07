@@ -16,7 +16,18 @@ limitations under the License.
 
 package controller
 
-import "testing"
+import (
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+
+	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/naming"
+)
 
 func TestParseControllers(t *testing.T) {
 	all, err := ParseControllers(DefaultControllersCSV(), false, true)
@@ -58,5 +69,111 @@ func TestParseControllers(t *testing.T) {
 
 	if _, err := ParseControllers("network,bogus", true, true); err == nil {
 		t.Fatalf("expected error on unknown controller")
+	}
+}
+
+func TestParseMetricsCardinality(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		compact bool
+		wantErr bool
+	}{
+		{in: "", compact: false},
+		{in: "full", compact: false},
+		{in: "FULL", compact: false},
+		{in: "compact", compact: true},
+		{in: " COMPACT ", compact: true},
+		{in: "minimal", wantErr: true},
+	} {
+		got, err := ParseMetricsCardinality(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("ParseMetricsCardinality(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if got != tc.compact {
+			t.Errorf("ParseMetricsCardinality(%q) = %v, want %v", tc.in, got, tc.compact)
+		}
+	}
+}
+
+func TestBuildManagerCacheOptions(t *testing.T) {
+	all, err := ParseControllers(DefaultControllersCSV(), false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := BuildManagerCacheOptions(all, true, "workspace-system", "workspace-accounts", "workspace-managers")
+	if opts.DefaultTransform == nil {
+		t.Fatal("expected DefaultTransform to be set")
+	}
+
+	var (
+		podOpt    *cache.ByObject
+		nodeOpt   *cache.ByObject
+		secretOpt *cache.ByObject
+		gvkOpts   = map[schema.GroupVersionKind]cache.ByObject{}
+	)
+	for obj, bo := range opts.ByObject {
+		switch o := obj.(type) {
+		case *corev1.Pod:
+			cp := bo
+			podOpt = &cp
+		case *corev1.Node:
+			cp := bo
+			nodeOpt = &cp
+		case *corev1.Secret:
+			cp := bo
+			secretOpt = &cp
+		case *unstructured.Unstructured:
+			gvkOpts[o.GroupVersionKind()] = bo
+		}
+	}
+
+	if podOpt == nil || podOpt.Field == nil || podOpt.Transform == nil {
+		t.Fatalf("expected Pod cache ByObject with Field selector and Transform, got %+v", podOpt)
+	}
+	if got := podOpt.Field.String(); got != "status.phase!=Failed,status.phase!=Succeeded" &&
+		got != "status.phase!=Succeeded,status.phase!=Failed" {
+		t.Fatalf("unexpected Pod field selector: %q", got)
+	}
+	if nodeOpt == nil || nodeOpt.Transform == nil {
+		t.Fatalf("expected Node cache ByObject with Transform, got %+v", nodeOpt)
+	}
+	if secretOpt == nil || secretOpt.Transform != nil {
+		t.Fatalf("Secret cache must be label-scoped without stripping .Data, got %+v", secretOpt)
+	}
+	// Verify DefaultTransform preserves Secret .Data while stripping ManagedFields.
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:          "shared-tls",
+			Namespace:     "workspace-system",
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "helm"}},
+		},
+		Data: map[string][]byte{"tls.crt": []byte("cert-bytes")},
+	}
+	transformed, err := opts.DefaultTransform(sec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSec := transformed.(*corev1.Secret)
+	if string(gotSec.Data["tls.crt"]) != "cert-bytes" || len(gotSec.ManagedFields) != 0 {
+		t.Fatalf("DefaultTransform altered Secret Data or left ManagedFields: %+v", gotSec)
+	}
+
+	for _, gvk := range []schema.GroupVersionKind{
+		kf.CiliumNetworkPolicyGVK,
+		kf.MultiNetworkPolicyGVK,
+		kf.LocalQueueGVK,
+		kf.ClusterQueueGVK,
+	} {
+		bo, ok := gvkOpts[gvk]
+		if !ok {
+			t.Fatalf("missing ByObject cache config for %s", gvk)
+		}
+		if bo.Label == nil || bo.Label.String() != naming.LabelManagedBy+"="+naming.ManagedBy {
+			t.Fatalf("%s missing managed-by label selector, got %v", gvk, bo.Label)
+		}
+		if bo.Transform == nil {
+			t.Fatalf("%s missing status-stripping Transform", gvk)
+		}
 	}
 }

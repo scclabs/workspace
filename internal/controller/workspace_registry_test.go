@@ -107,7 +107,7 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	hc, err := harbor.NewClient(harbor.Config{
+	hc, err := harbor.NewClientWithOptions(harbor.Config{
 		URL:                 srv.URL,
 		Username:            "admin",
 		Password:            "pw",
@@ -115,7 +115,7 @@ func TestReconcileRegistryProvisionAndDualSlotRotation(t *testing.T) {
 		PublicProject:       "library",
 		RobotTTL:            30 * 24 * time.Hour,
 		RotationGracePeriod: 10 * time.Minute,
-	})
+	}, harbor.Options{AllowInsecureHTTP: true})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

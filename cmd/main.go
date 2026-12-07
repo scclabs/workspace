@@ -27,15 +27,10 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
-	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -49,6 +44,7 @@ import (
 	wswebhook "github.com/scclabs/workspace/internal/webhook"
 	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 	"github.com/scclabs/workspace/pkg/registry"
@@ -70,6 +66,7 @@ func init() {
 // nolint:gocyclo
 func main() {
 	var metricsAddr string
+	var metricsCardinality string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
 	var webhookPort int
@@ -94,6 +91,8 @@ func main() {
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
+	flag.StringVar(&metricsCardinality, "metrics-cardinality", controller.MetricsCardinalityFull,
+		"Prometheus metrics cardinality mode (full or compact).")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081",
 		"The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -116,7 +115,7 @@ func main() {
 		"The name of the metrics server certificate file.")
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key",
 		"The name of the metrics server key file.")
-	flag.BoolVar(&enableHTTP2, "enable-http2", false,
+	flag.BoolVar(&enableHTTP2, "enable-http2", true,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers.")
 	flag.BoolVar(&enableKueue, "enable-kueue", true,
 		"Maintain Kueue ClusterQueues, LocalQueues, Cohorts and ResourceFlavors when Kueue is installed.")
@@ -131,7 +130,7 @@ func main() {
 	flag.StringVar(&harborPassword, "harbor-password", os.Getenv("HARBOR_PASSWORD"),
 		"Harbor admin or system robot password/secret.")
 	flag.BoolVar(&harborInsecure, "harbor-insecure", false,
-		"Skip TLS verification when connecting to Harbor.")
+		"Skip TLS verification and permit plain HTTP when connecting to Harbor.")
 	flag.StringVar(&harborClusterName, "harbor-cluster-name", os.Getenv("HARBOR_CLUSTER_NAME"),
 		"Cluster identifier recorded in Harbor project ownership labels and robot names.")
 	flag.StringVar(&harborProjectPrefix, "harbor-project-prefix", harbor.DefaultProjectPrefix,
@@ -152,14 +151,14 @@ func main() {
 		"Namespace holding Tier 2 per-Workspace tenant ServiceAccounts.")
 	flag.StringVar(&managersNamespace, "managers-namespace", naming.ManagersNamespace,
 		"Namespace holding Tier 1 global platform and workspace manager ServiceAccounts.")
-	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 50,
+	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 100,
 		"Maximum queries per second to the Kubernetes API server from controller clients.")
-	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 100,
+	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 200,
 		"Maximum burst queries to the Kubernetes API server from controller clients.")
-	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 4,
-		"Maximum concurrent reconciles for per-namespace controllers.")
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8,
+		"Maximum concurrent reconciles for controllers.")
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -176,6 +175,16 @@ func main() {
 	})
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	compactMetrics, err := controller.ParseMetricsCardinality(metricsCardinality)
+	if err != nil {
+		setupLog.Error(err, "Invalid --metrics-cardinality flag")
+		os.Exit(1)
+	}
+	if compactMetrics {
+		metrics.SetCardinalityMode(true)
+		setupLog.Info("Enabled compact Prometheus metrics cardinality mode")
+	}
 
 	enabledControllers, err := controller.ParseControllers(controllersCSV, controllersSet, enableResourcePoolController)
 	if err != nil {
@@ -232,47 +241,13 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	managed := cache.ByObject{
-		Label: labels.SelectorFromSet(labels.Set{naming.LabelManagedBy: naming.ManagedBy}),
-	}
-	platformNS := cache.ByObject{
-		Namespaces: map[string]cache.Config{platform.Namespace(): {}},
-	}
-	byObject := map[client.Object]cache.ByObject{
-		&corev1.ConfigMap{}: platformNS,
-	}
-	if enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota] {
-		byObject[&corev1.ResourceQuota{}] = managed
-		byObject[&corev1.LimitRange{}] = managed
-	}
-	if enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameNetwork] {
-		byObject[&networkingv1.NetworkPolicy{}] = managed
-	}
-	if enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameAccess] {
-		byObject[&rbacv1.RoleBinding{}] = managed
-	}
-	if enabledControllers[controller.NameRegistry] {
-		byObject[&corev1.Secret{}] = managed
-	}
-	// Only identity ServiceAccounts are watched: platform-manager accounts (workspace-managers)
-	// and NamespaceAccess-managed tenant accounts (workspace-accounts). Every other ServiceAccount
-	// read goes through the uncached APIReader, so a cluster-wide cache stays unnecessary.
-	saNamespaces := map[string]cache.Config{}
-	if enabledControllers[controller.NameWorkspace] {
-		saNamespaces[managersNamespace] = cache.Config{}
-	}
-	if enabledControllers[controller.NameAccess] {
-		saNamespaces[accountsNamespace] = cache.Config{}
-	}
-	if len(saNamespaces) > 0 {
-		byObject[&corev1.ServiceAccount{}] = cache.ByObject{Namespaces: saNamespaces}
-	}
-	if enabledControllers[controller.NameResourcePool] {
-		byObject[&corev1.Pod{}] = cache.ByObject{Transform: controller.StripPodCacheTransform()}
-		byObject[&corev1.Node{}] = cache.ByObject{Transform: controller.StripNodeCacheTransform()}
-	} else if enabledControllers[controller.NameQueue] {
-		byObject[&corev1.Node{}] = cache.ByObject{Transform: controller.StripNodeCacheTransform()}
-	}
+	cacheOpts := controller.BuildManagerCacheOptions(
+		enabledControllers,
+		enableKueue,
+		platform.Namespace(),
+		accountsNamespace,
+		managersNamespace,
+	)
 
 	restCfg := ctrl.GetConfigOrDie()
 	if kubeAPIQPS > 0 {
@@ -282,11 +257,8 @@ func main() {
 		restCfg.Burst = kubeAPIBurst
 	}
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
-		Scheme: scheme,
-		Cache: cache.Options{
-			DefaultTransform: controller.StripManagerObjectTransform(),
-			ByObject:         byObject,
-		},
+		Scheme:                 scheme,
+		Cache:                  cacheOpts,
 		Client:                 client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
@@ -299,7 +271,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	cfg := &platform.Loader{Reader: mgr.GetAPIReader(), Namespace: platform.Namespace()}
+	cfg := &platform.Loader{Reader: mgr.GetClient(), Namespace: platform.Namespace()}
 	kueue := enableKueue && kf.KueueInstalled(mgr.GetRESTMapper())
 	if !kueue {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
@@ -310,10 +282,9 @@ func main() {
 	}
 
 	needHarbor := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameRegistry]
-	var harborClient *harbor.Client
+	var regProvider registry.Provider
 	if strings.TrimSpace(harborURL) != "" && needHarbor {
-		var hErr error
-		harborClient, hErr = harbor.NewClient(harbor.Config{
+		harborClient, hErr := harbor.NewClientWithOptions(harbor.Config{
 			URL:                 harborURL,
 			Username:            harborUsername,
 			Password:            harborPassword,
@@ -324,11 +295,12 @@ func main() {
 			StorageQuotaBytes:   harborStorageQuotaBytes,
 			RobotTTL:            harborRobotTTL,
 			RotationGracePeriod: harborRotationGrace,
-		})
+		}, harbor.Options{AllowInsecureHTTP: harborInsecure})
 		if hErr != nil {
 			setupLog.Error(hErr, "Failed to initialize Harbor client")
 			os.Exit(1)
 		}
+		regProvider = harborClient
 		setupLog.Info("Harbor integration enabled",
 			"harborURL", harborURL, "clusterName", harborClusterName,
 			"projectPrefix", harborProjectPrefix, "publicProject", harborPublicProject)
@@ -338,9 +310,13 @@ func main() {
 		}
 	}
 
-	var regProvider registry.Provider
-	if harborClient != nil {
-		regProvider = harborClient
+	var hardwareCatalog *controller.ClusterHardwareCatalog
+	if enabledControllers[controller.NameResourcePool] && kueue {
+		hardwareCatalog = controller.NewClusterHardwareCatalog()
+	}
+	var nodeAccounting *controller.NodeAccountingStore
+	if enabledControllers[controller.NameResourcePool] {
+		nodeAccounting = controller.NewNodeAccountingStore()
 	}
 
 	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
@@ -365,23 +341,30 @@ func main() {
 	}
 	if enabledControllers[controller.NameResourcePool] {
 		reconcilers[controller.NameResourcePool] = &controller.ResourcePoolReconciler{
-			Client:   mgr.GetClient(),
-			Config:   cfg,
-			Recorder: mgr.GetEventRecorder("workspace-resourcepool"),
+			Client:                  mgr.GetClient(),
+			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-resourcepool"),
+			Accounting:              nodeAccounting,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 		if kueue {
 			reconcilers["cohort"] = &controller.CohortProjectionReconciler{
 				Client:   mgr.GetClient(),
 				Config:   cfg,
 				Recorder: mgr.GetEventRecorder("workspace-cohort"),
+				Catalog:  hardwareCatalog,
 			}
 		}
 		reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
-			Client:   mgr.GetClient(),
-			Config:   cfg,
-			Recorder: mgr.GetEventRecorder("workspace-hardware-probe"),
+			Client:                  mgr.GetClient(),
+			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-hardware-probe"),
+			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
-		if err := mgr.Add(controller.PriorityClassInstaller{Client: mgr.GetClient()}); err != nil {
+		if err := mgr.Add(controller.PriorityClassInstaller{
+			Client: mgr.GetClient(),
+			Config: cfg,
+		}); err != nil {
 			setupLog.Error(err, "Failed to add PriorityClass installer")
 			os.Exit(1)
 		}
@@ -416,6 +399,7 @@ func main() {
 			APIReader:               mgr.GetAPIReader(),
 			Config:                  cfg,
 			Recorder:                mgr.GetEventRecorder("workspace-queue"),
+			Catalog:                 hardwareCatalog,
 			Kueue:                   kueue,
 			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
 			PlatformNamespace:       platform.Namespace(),
@@ -428,6 +412,7 @@ func main() {
 		reconcilers[controller.NameAccess] = &controller.NamespaceAccessReconciler{
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
 			Recorder:                mgr.GetEventRecorder("workspace-access"),
 			PlatformNamespace:       platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,
@@ -439,6 +424,7 @@ func main() {
 		reconcilers[controller.NameRegistry] = &controller.NamespaceRegistryReconciler{
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
 			Harbor:                  regProvider,
 			Recorder:                mgr.GetEventRecorder("workspace-registry"),
 			WorkspaceEnabled:        enabledControllers[controller.NameWorkspace],
