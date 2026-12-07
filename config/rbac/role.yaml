@@ -12,6 +12,7 @@ rules:
   - namespaces
   - resourcequotas
   - secrets
+  - serviceaccounts
   verbs:
   - create
   - delete
@@ -33,7 +34,6 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - persistentvolumeclaims
   - pods
   verbs:
   - get
@@ -42,14 +42,9 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - serviceaccounts
+  - serviceaccounts/token
   verbs:
   - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - ""
   - events.k8s.io
@@ -58,20 +53,6 @@ rules:
   verbs:
   - create
   - patch
-- apiGroups:
-  - apps
-  resources:
-  - deployments
-  - replicasets
-  - statefulsets
-  verbs:
-  - get
-- apiGroups:
-  - batch
-  resources:
-  - jobs
-  verbs:
-  - get
 - apiGroups:
   - cilium.io
   resources:
@@ -85,12 +66,6 @@ rules:
   - update
   - watch
 - apiGroups:
-  - jobset.x-k8s.io
-  resources:
-  - jobsets
-  verbs:
-  - get
-- apiGroups:
   - k8s.cni.cncf.io
   resources:
   - multi-networkpolicies
@@ -102,17 +77,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - kubeflow.org
-  resources:
-  - jaxjobs
-  - mpijobs
-  - paddlejobs
-  - pytorchjobs
-  - tfjobs
-  - xgboostjobs
-  verbs:
-  - get
 - apiGroups:
   - kueue.x-k8s.io
   resources:
@@ -129,12 +93,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets
-  verbs:
-  - get
 - apiGroups:
   - networking.k8s.io
   resources:
@@ -159,16 +117,10 @@ rules:
   - update
   - watch
 - apiGroups:
-  - ray.io
-  resources:
-  - rayclusters
-  - rayjobs
-  verbs:
-  - get
-- apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:
   - workspace-admin
+  - workspace-edit
   - workspace-external-runner
   - workspace-view
   resources:
@@ -179,6 +131,7 @@ rules:
   - rbac.authorization.k8s.io
   resources:
   - rolebindings
+  - roles
   verbs:
   - create
   - delete
@@ -204,12 +157,6 @@ rules:
   - get
   - list
   - watch
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainjobs
-  verbs:
-  - get
 - apiGroups:
   - workspace.scclabs.dev
   resources:

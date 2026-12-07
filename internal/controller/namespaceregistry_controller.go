@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,8 +32,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -66,43 +67,32 @@ type NamespaceRegistryReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-func (r *NamespaceRegistryReconciler) apiReader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
+func (r *NamespaceRegistryReconciler) base() namespaceReconcilerBase {
+	return namespaceReconcilerBase{
+		Client:            r.Client,
+		APIReader:         r.APIReader,
+		Config:            r.Config,
+		PlatformNamespace: r.PlatformNamespace,
+		AccountsNamespace: r.AccountsNamespace,
+		ManagersNamespace: r.ManagersNamespace,
+		Now:               r.Now,
 	}
-	return r.Client
 }
 
-func (r *NamespaceRegistryReconciler) now() time.Time {
-	if r.Now != nil {
-		return r.Now().UTC()
+func (r *NamespaceRegistryReconciler) loadPlatformConfigBestEffort(ctx context.Context, b *namespaceReconcilerBase) (*platform.Config, error) {
+	cfg, err := b.platformConfig(ctx)
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			return platform.Parse(nil)
+		}
+		return nil, err
 	}
-	return time.Now().UTC()
-}
-
-func (r *NamespaceRegistryReconciler) platformNamespace() string {
-	if ns := strings.TrimSpace(r.PlatformNamespace); ns != "" {
-		return ns
-	}
-	return platform.Namespace()
-}
-
-func (r *NamespaceRegistryReconciler) accountsNamespace() string {
-	if ns := strings.TrimSpace(r.AccountsNamespace); ns != "" {
-		return ns
-	}
-	return naming.AccountsNamespace
-}
-
-func (r *NamespaceRegistryReconciler) managersNamespace() string {
-	if ns := strings.TrimSpace(r.ManagersNamespace); ns != "" {
-		return ns
-	}
-	return naming.ManagersNamespace
+	return cfg, nil
 }
 
 func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
+	b := r.base()
 	nr := &v1.NamespaceRegistry{}
 	if err := r.Get(ctx, req.NamespacedName, nr); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -114,7 +104,7 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			metrics.DeleteModularReady(naming.OwnerKindNamespaceRegistry, ns)
 			return ctrl.Result{}, nil
 		}
-		if err := r.finalize(ctx, nr, ns); err != nil {
+		if err := r.finalize(ctx, &b, nr, ns); err != nil {
 			return ctrl.Result{}, err
 		}
 		metrics.DeleteModularReady(naming.OwnerKindNamespaceRegistry, ns)
@@ -141,7 +131,12 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
-	if naming.IsReservedNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace()) {
+	platformCfg, err := r.loadPlatformConfigBestEffort(ctx, &b)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if b.isReservedOrSystemNamespace(ns, platformCfg) {
 		nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
 			Phase:   registryPhaseConflict,
 			Message: fmt.Sprintf("namespace %s is reserved by the platform", ns),
@@ -156,7 +151,7 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
-	curNS, active, err := getActiveNamespace(ctx, r.apiReader(), ns)
+	curNS, active, err := b.getActiveNamespace(ctx, ns)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -169,7 +164,7 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if managedByWS, wsName, err := r.isWorkspaceManagingRegistry(ctx, curNS); err != nil {
 		return ctrl.Result{}, err
 	} else if managedByWS {
-		if err := r.cleanupSecrets(ctx, ns, true); err != nil {
+		if err := r.cleanupSecrets(ctx, &b, ns, true); err != nil {
 			return ctrl.Result{}, err
 		}
 		nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
@@ -182,7 +177,7 @@ func (r *NamespaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nr, orig, &nr.Status, &orig.Status)
 	}
 
-	requeueAfter, err := r.reconcileHarbor(ctx, nr, curNS)
+	requeueAfter, err := r.reconcileHarbor(ctx, &b, nr, orig, curNS, platformCfg)
 	ready := meta.IsStatusConditionTrue(nr.Status.Conditions, v1.ConditionReady)
 	metrics.ObserveModularReady(naming.OwnerKindNamespaceRegistry, ns, ready)
 	if err != nil {
@@ -204,7 +199,7 @@ func (r *NamespaceRegistryReconciler) isWorkspaceManagingRegistry(ctx context.Co
 		return true, wsName, nil
 	}
 	ws := &v1.Workspace{}
-	if err := r.apiReader().Get(ctx, types.NamespacedName{Name: wsName}, ws); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: wsName}, ws); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, "", nil
 		}
@@ -213,20 +208,24 @@ func (r *NamespaceRegistryReconciler) isWorkspaceManagingRegistry(ctx context.Co
 		}
 		return false, "", err
 	}
-	if ws.Spec.Registry != nil && ws.Spec.Registry.Enabled != nil && !*ws.Spec.Registry.Enabled {
+	if !workspaceRegistryEnabled(ws) {
 		return false, wsName, nil
 	}
 	return true, wsName, nil
 }
 
 func (r *NamespaceRegistryReconciler) reconcileHarbor(
-	ctx context.Context, nr *v1.NamespaceRegistry, curNS *corev1.Namespace,
+	ctx context.Context, b *namespaceReconcilerBase, nr, orig *v1.NamespaceRegistry, curNS *corev1.Namespace, platformCfg *platform.Config,
 ) (time.Duration, error) {
 	ns := curNS.Name
 	prevConflict := nr.Status.Phase == registryPhaseConflict
 	cfg := r.Harbor.Config()
 	projectName := r.Harbor.ProjectName(ns)
-	if reason, msg := validateHarborProjectName(projectName, cfg.PublicProject); reason != "" {
+	var extraReserved []string
+	if platformCfg != nil {
+		extraReserved = platformCfg.Registry.ReservedProjects
+	}
+	if reason, msg := validateHarborProjectName(projectName, cfg.PublicProject, extraReserved...); reason != "" {
 		nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
 			Phase:   registryPhaseConflict,
 			Project: projectName,
@@ -240,50 +239,72 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 		return registryConflictRetry, nil
 	}
 
-	owner := formatRegistryOwner(cfg.ClusterName, string(curNS.UID))
-	var knownID int64
-	if nr.Status.Project == projectName {
-		knownID = nr.Status.ProjectID
-	}
-	proj, err := r.Harbor.EnsureProject(ctx, registry.EnsureProjectRequest{
-		Name:              projectName,
-		StorageQuotaBytes: cfg.StorageQuotaBytes,
-		Owner:             owner,
-		AllowAdopt:        false,
-		KnownProjectID:    knownID,
-		ClaimUnlabeled:    false,
-	})
-	if err != nil {
-		if errors.Is(err, registry.ErrProjectConflict) {
+	projectSynced := orig != nil &&
+		orig.Status.ObservedGeneration == nr.Generation &&
+		orig.Status.Phase == registryPhaseReady &&
+		orig.Status.Project == projectName &&
+		orig.Status.ProjectID > 0 &&
+		orig.Status.StorageQuotaBytes != nil && *orig.Status.StorageQuotaBytes == cfg.StorageQuotaBytes &&
+		orig.Status.OCIPrefix == r.Harbor.OCIPrefix(projectName) &&
+		orig.Status.PublicOCIPrefix == r.Harbor.PublicOCIPrefix() &&
+		orig.Status.ConsoleURL == r.Harbor.ConsoleURL(orig.Status.ProjectID) &&
+		orig.Status.APIURL == r.Harbor.ProjectAPIURL(projectName)
+
+	var proj *registry.ProjectInfo
+	if projectSynced {
+		proj = &registry.ProjectInfo{
+			Name:      orig.Status.Project,
+			ProjectID: orig.Status.ProjectID,
+		}
+	} else {
+		owner := formatRegistryOwner(cfg.ClusterName, string(curNS.UID))
+		var knownID int64
+		if nr.Status.Project == projectName {
+			knownID = nr.Status.ProjectID
+		}
+		var err error
+		proj, err = r.Harbor.EnsureProject(ctx, registry.EnsureProjectRequest{
+			Name:              projectName,
+			StorageQuotaBytes: cfg.StorageQuotaBytes,
+			Owner:             owner,
+			AllowAdopt:        false,
+			KnownProjectID:    knownID,
+			ClaimUnlabeled:    false,
+		})
+		if err != nil {
+			if errors.Is(err, registry.ErrProjectConflict) {
+				nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
+					Phase:   registryPhaseConflict,
+					Project: projectName,
+					Message: err.Error(),
+				}
+				setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
+					reasonRegistryConflict, err.Error())
+				if !prevConflict {
+					recordEventf(r.Recorder, nr, corev1.EventTypeWarning, reasonRegistryConflict, "ProvisionRegistry",
+						"Registry project %q conflict: %s", projectName, err.Error())
+				}
+				return registryConflictRetry, nil
+			}
 			nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
-				Phase:   registryPhaseConflict,
+				Phase:   registryPhaseError,
 				Project: projectName,
 				Message: err.Error(),
 			}
 			setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
-				reasonRegistryConflict, err.Error())
-			if !prevConflict {
-				recordEventf(r.Recorder, nr, corev1.EventTypeWarning, reasonRegistryConflict, "ProvisionRegistry",
-					"Registry project %q conflict: %s", projectName, err.Error())
-			}
-			return registryConflictRetry, nil
+				"RegistryError", err.Error())
+			return 0, fmt.Errorf("ensure harbor project %s: %w", projectName, err)
 		}
-		nr.Status.WorkspaceRegistryStatus = v1.WorkspaceRegistryStatus{
-			Phase:   registryPhaseError,
-			Project: projectName,
-			Message: err.Error(),
-		}
-		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
-			"RegistryError", err.Error())
-		return 0, fmt.Errorf("ensure harbor project %s: %w", projectName, err)
 	}
 
 	ownerDesc := "ns/" + ns
 	labels := ownerLabels(naming.OwnerKindNamespaceRegistry)
 	robotBase := harborRobotBaseName(proj.Name, cfg.ClusterName)
+	now := b.now()
+	reader := b.apiReader()
 
 	pullRequeue, err := reconcileHarborRobotSecret(
-		ctx, r.Client, r.apiReader(), r.Harbor, r.now(), ownerDesc,
+		ctx, r.Client, reader, r.Harbor, now, ownerDesc,
 		ns, naming.NamespaceRegistryPullSecretName, robotBase+"-pull", labels,
 		harborPullPermissions(proj.Name, cfg.PublicProject),
 	)
@@ -296,9 +317,9 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 	var saRequeue time.Duration
 	attachDefault := nr.Spec.AttachToDefaultSA == nil || *nr.Spec.AttachToDefaultSA
 	if attachDefault {
-		saRequeue, err = ensureDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, naming.NamespaceRegistryPullSecretName)
+		saRequeue, err = ensureDefaultSAPullSecret(ctx, r.Client, reader, ns, naming.NamespaceRegistryPullSecretName)
 	} else {
-		err = removeDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, naming.NamespaceRegistryPullSecretName)
+		err = removeDefaultSAPullSecret(ctx, r.Client, reader, ns, naming.NamespaceRegistryPullSecretName)
 	}
 	if err != nil {
 		setReadyCondition(&nr.Status.Conditions, nr.Generation, metav1.ConditionFalse,
@@ -310,7 +331,7 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 	pushSecretName := ""
 	if nr.Spec.PushSecret == v1.PushSecretSameNamespace {
 		pushRequeue, err = reconcileHarborRobotSecret(
-			ctx, r.Client, r.apiReader(), r.Harbor, r.now(), ownerDesc,
+			ctx, r.Client, reader, r.Harbor, now, ownerDesc,
 			ns, naming.NamespaceRegistryPushSecretName, robotBase+"-push", labels,
 			harborPushPermissions(proj.Name),
 		)
@@ -322,8 +343,8 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 		pushSecretName = naming.NamespaceRegistryPushSecretName
 	} else {
 		if err := revokeHarborRobotSecret(
-			ctx, r.Client, r.apiReader(), r.Harbor, ownerDesc,
-			types.NamespacedName{Namespace: ns, Name: naming.NamespaceRegistryPushSecretName}, true,
+			ctx, r.Client, r.Client, r.Harbor, ownerDesc,
+			types.NamespacedName{Namespace: ns, Name: naming.NamespaceRegistryPushSecretName}, labels, true,
 		); err != nil {
 			return 0, err
 		}
@@ -347,32 +368,34 @@ func (r *NamespaceRegistryReconciler) reconcileHarbor(
 	return minPositiveDuration(pullRequeue, saRequeue, pushRequeue), nil
 }
 
-func (r *NamespaceRegistryReconciler) cleanupSecrets(ctx context.Context, ns string, deleteSecrets bool) error {
+func (r *NamespaceRegistryReconciler) cleanupSecrets(ctx context.Context, b *namespaceReconcilerBase, ns string, deleteSecrets bool) error {
 	ownerDesc := "ns/" + ns
+	labels := ownerLabels(naming.OwnerKindNamespaceRegistry)
+	reader := b.apiReader()
 	for _, name := range []string{naming.NamespaceRegistryPullSecretName, naming.NamespaceRegistryPushSecretName} {
 		if err := revokeHarborRobotSecret(
-			ctx, r.Client, r.apiReader(), r.Harbor, ownerDesc,
-			types.NamespacedName{Namespace: ns, Name: name}, deleteSecrets,
+			ctx, r.Client, reader, r.Harbor, ownerDesc,
+			types.NamespacedName{Namespace: ns, Name: name}, labels, deleteSecrets,
 		); err != nil {
 			return err
 		}
 	}
 	if deleteSecrets {
-		return removeDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, naming.NamespaceRegistryPullSecretName)
+		return removeDefaultSAPullSecret(ctx, r.Client, reader, ns, naming.NamespaceRegistryPullSecretName)
 	}
 	return nil
 }
 
-func (r *NamespaceRegistryReconciler) finalize(ctx context.Context, nr *v1.NamespaceRegistry, ns string) error {
+func (r *NamespaceRegistryReconciler) finalize(ctx context.Context, b *namespaceReconcilerBase, nr *v1.NamespaceRegistry, ns string) error {
 	log := logf.FromContext(ctx)
-	if err := r.cleanupSecrets(ctx, ns, true); err != nil {
+	if err := r.cleanupSecrets(ctx, b, ns, true); err != nil {
 		return err
 	}
 	if isNilRegistryProvider(r.Harbor) || nr.Spec.DeletionPolicy != v1.DeletionDelete || nr.Status.Project == "" {
 		return nil
 	}
 	curNS := &corev1.Namespace{}
-	if err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, curNS); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, curNS); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
@@ -402,6 +425,35 @@ func (r *NamespaceRegistryReconciler) finalize(ctx context.Context, nr *v1.Names
 	return nil
 }
 
+func workspaceRegistryEnabled(ws *v1.Workspace) bool {
+	return ws == nil || ws.Spec.Registry == nil || ws.Spec.Registry.Enabled == nil || *ws.Spec.Registry.Enabled
+}
+
+func workspaceRegistryWatchPredicate() predicate.Predicate {
+	hasNamespace := func(o client.Object) bool {
+		ws, ok := o.(*v1.Workspace)
+		return ok && ws.Status.Namespace != ""
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return hasNamespace(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return hasNamespace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldWS, okOld := e.ObjectOld.(*v1.Workspace)
+			newWS, okNew := e.ObjectNew.(*v1.Workspace)
+			if !okOld || !okNew {
+				return false
+			}
+			if oldWS.Status.Namespace == "" && newWS.Status.Namespace == "" {
+				return false
+			}
+			return oldWS.Status.Namespace != newWS.Status.Namespace ||
+				workspaceRegistryEnabled(oldWS) != workspaceRegistryEnabled(newWS) ||
+				oldWS.DeletionTimestamp.IsZero() != newWS.DeletionTimestamp.IsZero()
+		},
+	}
+}
+
 func (r *NamespaceRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	byNamespace := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: o.GetName(), Name: singletonCRName}}}
@@ -425,7 +477,7 @@ func (r *NamespaceRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ws.Status.Namespace, Name: singletonCRName}}}
 		})
-		b = b.Watches(&v1.Workspace{}, byWorkspace)
+		b = b.Watches(&v1.Workspace{}, byWorkspace, builder.WithPredicates(workspaceRegistryWatchPredicate()))
 	}
 	return b.Named("namespaceregistry").Complete(r)
 }

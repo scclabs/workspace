@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/identity"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -82,7 +84,7 @@ func TestEnsureNamespaceRejectsReservedNamespaces(t *testing.T) {
 				ManagersNamespace: "custom-managers",
 			}
 			ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "evil"}, Spec: v1.WorkspaceSpec{Namespace: nsName}}
-			_, _, err := r.ensureNamespaceWithAdopted(ctx, ws, cfg, nsName)
+			_, _, err := r.ensureNamespaceWithAdopted(ctx, ws, ws, cfg, nsName)
 			if err == nil {
 				t.Fatalf("expected reserved namespace %q to be rejected", nsName)
 			}
@@ -634,5 +636,323 @@ func TestNamespaceAccessOIDCUsersGroupsTTLAndEvents(t *testing.T) {
 		"kind": naming.OwnerKindNamespaceAccess, "name": nsName,
 	}); ok {
 		t.Fatalf("expected workspace_modular_ready deleted on NamespaceAccess finalize")
+	}
+}
+
+// Bug #2 & non-blocking rotation: CLI bumping revocation-generation must NEVER
+// suppress a subsequent spec.subjects[].revokeNonce rotation, and a terminating
+// ServiceAccount must requeue non-blockingly without sleeping.
+func TestNamespaceAccessRevokeNonceAfterCLIRotationAndNonBlockingPending(t *testing.T) {
+	s := identityTestScheme(t)
+	ctx := context.Background()
+	const nsName = "team-bug2"
+
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   nsName,
+			Labels: map[string]string{naming.LabelAccessEnabled: valueTrue},
+		},
+	}
+	na := &v1.NamespaceAccess{
+		ObjectMeta: metav1.ObjectMeta{Name: nsName, Generation: 1},
+		Spec: v1.NamespaceAccessSpec{
+			Subjects: []v1.NamespaceAccessSubject{
+				{Name: "ci-bot", Role: naming.AccessRoleRunner, RevokeNonce: 0},
+			},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(na).WithObjects(ns, na).Build()
+	rec := events.NewFakeRecorder(16)
+	r := &NamespaceAccessReconciler{
+		Client:    fc,
+		APIReader: fc,
+		Recorder:  rec,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: nsName}}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial Reconcile: %v", err)
+	}
+
+	// Simulate CLI manual rotation bumping revocation-generation to "5" while observed-revoke-nonce stays "0".
+	saName := naming.NamespaceAccountName(nsName, "ci-bot")
+	saKey := types.NamespacedName{Namespace: naming.AccountsNamespace, Name: saName}
+	sa := &corev1.ServiceAccount{}
+	if err := fc.Get(ctx, saKey, sa); err != nil {
+		t.Fatalf("get SA: %v", err)
+	}
+	sa.UID = types.UID("uid-after-cli")
+	sa.Annotations[naming.AnnotationRevocationGeneration] = "5"
+	if err := fc.Update(ctx, sa); err != nil {
+		t.Fatalf("update SA after CLI rotation: %v", err)
+	}
+
+	// Now bump declarative revokeNonce from 0 -> 1 (< 5!). Rotation MUST still happen and increment revGen to "6".
+	gotNA := &v1.NamespaceAccess{}
+	if err := fc.Get(ctx, req.NamespacedName, gotNA); err != nil {
+		t.Fatal(err)
+	}
+	gotNA.Generation = 2
+	gotNA.Spec.Subjects[0].RevokeNonce = 1
+	if err := fc.Update(ctx, gotNA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile after revokeNonce=1: %v", err)
+	}
+
+	rotatedSA := &corev1.ServiceAccount{}
+	if err := fc.Get(ctx, saKey, rotatedSA); err != nil {
+		t.Fatalf("get rotated SA: %v", err)
+	}
+	if rotatedSA.UID == types.UID("uid-after-cli") {
+		t.Fatal("expected SA UID to be rotated when revokeNonce incremented after CLI rotation")
+	}
+	if got := rotatedSA.Annotations[naming.AnnotationRevocationGeneration]; got != "6" {
+		t.Fatalf("expected monotonic revocation-generation=6, got %q", got)
+	}
+	if got := rotatedSA.Annotations[identity.AnnotationObservedRevokeNonce]; got != "1" {
+		t.Fatalf("expected observed-revoke-nonce=1, got %q", got)
+	}
+	if err := fc.Get(ctx, req.NamespacedName, gotNA); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotNA.Status.Accounts) != 1 || gotNA.Status.Accounts[0].ObservedRevokeNonce != 1 {
+		t.Fatalf("unexpected status accounts: %+v", gotNA.Status.Accounts)
+	}
+	if evs := strings.Join(drainEvents(rec), "\n"); !strings.Contains(evs, reasonTokenRevoked) {
+		t.Fatalf("expected TokenRevoked event, got %q", evs)
+	}
+
+	// Non-blocking pending rotation: a SA with a finalizer stays Terminating on Delete -> immediate requeue, no sleep.
+	rotatedSA.Finalizers = []string{"test.scclabs.dev/hold"}
+	if err := fc.Update(ctx, rotatedSA); err != nil {
+		t.Fatal(err)
+	}
+	gotNA.Generation = 3
+	gotNA.Spec.Subjects[0].RevokeNonce = 2
+	if err := fc.Update(ctx, gotNA); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	res, err := r.Reconcile(ctx, req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("non-blocking pending rotation must not return error, got %v", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("non-blocking rotation slept too long (%v)", elapsed)
+	}
+	if res.RequeueAfter != rotationRetryDelay {
+		t.Fatalf("expected RequeueAfter=%v, got %v", rotationRetryDelay, res.RequeueAfter)
+	}
+	if err := fc.Get(ctx, req.NamespacedName, gotNA); err != nil {
+		t.Fatal(err)
+	}
+	if cond := meta.FindStatusCondition(gotNA.Status.Conditions, v1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonRotationPending {
+		t.Fatalf("expected Ready=False (RotationPending), got %+v", cond)
+	}
+	if gotNA.Status.Accounts[0].ObservedRevokeNonce != 1 {
+		t.Fatalf("observedRevokeNonce must not advance while rotation is pending, got %d", gotNA.Status.Accounts[0].ObservedRevokeNonce)
+	}
+
+	// Once the finalizer clears and the SA disappears, the next reconcile creates the new SA with monotonic revGen=7.
+	if err := fc.Get(ctx, saKey, rotatedSA); err != nil {
+		t.Fatal(err)
+	}
+	rotatedSA.Finalizers = nil
+	if err := fc.Update(ctx, rotatedSA); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("Reconcile after pending SA gone: %v", err)
+	}
+	if res2.RequeueAfter != 0 {
+		t.Fatalf("expected no requeue after rotation finishes, got %v", res2.RequeueAfter)
+	}
+	recreated := &corev1.ServiceAccount{}
+	if err := fc.Get(ctx, saKey, recreated); err != nil {
+		t.Fatalf("recreated SA missing: %v", err)
+	}
+	if got := recreated.Annotations[naming.AnnotationRevocationGeneration]; got != "7" {
+		t.Fatalf("expected monotonic revocation-generation=7 across async rotation, got %q", got)
+	}
+	if got := recreated.Annotations[identity.AnnotationObservedRevokeNonce]; got != "2" {
+		t.Fatalf("expected observed-revoke-nonce=2, got %q", got)
+	}
+}
+
+// Bug #8 & steady-state 0 API writes in NamespaceAccessReconciler.
+func TestNamespaceAccessReservedSystemNamespaceAndSteadyStateZeroWrites(t *testing.T) {
+	s := identityTestScheme(t)
+	ctx := context.Background()
+
+	// 1. Platform-configured system namespace is rejected with ReservedNamespace.
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
+		Data:       map[string]string{platform.ConfigKey: "gateway:\n  namespace: envoy-gateway-system\n"},
+	}
+	gwNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "envoy-gateway-system", Labels: map[string]string{naming.LabelAccessEnabled: valueTrue}},
+	}
+	gwNA := &v1.NamespaceAccess{
+		ObjectMeta: metav1.ObjectMeta{Name: "envoy-gateway-system", Generation: 1},
+		Spec:       v1.NamespaceAccessSpec{Subjects: []v1.NamespaceAccessSubject{{Name: "bot", Role: naming.AccessRoleView}}},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(gwNA).WithObjects(cm, gwNS, gwNA).Build()
+	r := &NamespaceAccessReconciler{
+		Client:    c,
+		APIReader: c,
+		Config:    &platform.Loader{Reader: c, Namespace: "workspace-system"},
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "envoy-gateway-system"}}); err != nil {
+		t.Fatalf("Reconcile reserved system NS: %v", err)
+	}
+	gotGW := &v1.NamespaceAccess{}
+	_ = c.Get(ctx, types.NamespacedName{Name: "envoy-gateway-system"}, gotGW)
+	if cond := meta.FindStatusCondition(gotGW.Status.Conditions, v1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonReservedNamespace {
+		t.Fatalf("expected Ready=False (ReservedNamespace) for gateway namespace, got %+v", cond)
+	}
+
+	// 2. Steady-state NamespaceAccess reconcile issues 0 API writes (Create/Update/Patch/Delete/Apply).
+	var writes int
+	okNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-steady-acc", Labels: map[string]string{naming.LabelAccessEnabled: valueTrue}},
+	}
+	okNA := &v1.NamespaceAccess{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-steady-acc", Generation: 1},
+		Spec: v1.NamespaceAccessSpec{
+			DelegateIssuance: true,
+			Subjects: []v1.NamespaceAccessSubject{
+				{Name: "admin-bot", Role: naming.AccessRoleAdmin},
+				{Kind: v1.AccessSubjectKindUser, Name: "alice@example.com", Role: naming.AccessRoleView},
+			},
+		},
+	}
+	c2 := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(okNA).WithObjects(cm, okNS, okNA).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				writes++
+				return cl.Create(ctx, obj, opts...)
+			},
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				writes++
+				return cl.Update(ctx, obj, opts...)
+			},
+			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				writes++
+				return cl.Patch(ctx, obj, patch, opts...)
+			},
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				writes++
+				return cl.Delete(ctx, obj, opts...)
+			},
+			Apply: func(ctx context.Context, cl client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+				writes++
+				return cl.Apply(ctx, obj, opts...)
+			},
+		}).Build()
+	r2 := &NamespaceAccessReconciler{
+		Client:    c2,
+		APIReader: c2,
+		Config:    &platform.Loader{Reader: c2, Namespace: "workspace-system"},
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-steady-acc"}}
+	if _, err := r2.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial Reconcile: %v", err)
+	}
+	writes = 0
+	if _, err := r2.Reconcile(ctx, req); err != nil {
+		t.Fatalf("steady-state Reconcile: %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected 0 API writes on steady-state NamespaceAccess reconcile, got %d", writes)
+	}
+}
+
+// Bug #4: WorkspaceReconciler.finalize MUST clean owned NamespaceAccess CRs and
+// LabelAccessNamespace identities even when AccessDisabled == true (without deadlocking
+// on FinalizerNamespaceAccess), while never touching foreign namespaces.
+func TestWorkspaceFinalizeAccessDisabledCleansIdentitiesWithoutDeadlock(t *testing.T) {
+	s := identityTestScheme(t)
+	ctx := context.Background()
+	const wsName = "team-acc-off"
+	const nsName = "team-acc-off"
+
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: wsName, UID: "uid-acc-off"},
+		Spec:       v1.WorkspaceSpec{DeletionPolicy: v1.DeletionRetain},
+	}
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   nsName,
+			Labels: map[string]string{naming.LabelWorkspace: wsName},
+		},
+	}
+	na := &v1.NamespaceAccess{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            nsName,
+			Labels:          workspaceLabels(ws),
+			OwnerReferences: []metav1.OwnerReference{workspaceOwnerRef(ws)},
+			Finalizers:      []string{naming.FinalizerNamespaceAccess},
+		},
+	}
+	accLabels := namespaceAccessLabels(nsName, naming.AccessRoleAdmin)
+	saName := naming.NamespaceAccountName(nsName, "ci-bot")
+	accSA := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: naming.AccountsNamespace, Labels: accLabels},
+	}
+	accRB := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.TenantRoleBindingName(saName), Namespace: nsName, Labels: accLabels},
+	}
+	issuerName := naming.NamespaceIssuerRoleName(nsName)
+	issuerLabels := map[string]string{
+		naming.LabelManagedBy:       naming.ManagedBy,
+		naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
+		naming.LabelAccessNamespace: nsName,
+	}
+	issuerRole := &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: issuerName, Namespace: naming.AccountsNamespace, Labels: issuerLabels},
+	}
+	issuerRB := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: issuerName, Namespace: naming.AccountsNamespace, Labels: issuerLabels},
+	}
+
+	// Foreign NamespaceAccess identity in another namespace must remain untouched.
+	otherLabels := namespaceAccessLabels("other-ns", naming.AccessRoleView)
+	otherSA := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceAccountName("other-ns", "bob"), Namespace: naming.AccountsNamespace, Labels: otherLabels},
+	}
+
+	fc := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		ws, ns, na, accSA, accRB, issuerRole, issuerRB, otherSA,
+	).Build()
+	r := &WorkspaceReconciler{
+		Client:         fc,
+		APIReader:      fc,
+		AccessDisabled: true,
+	}
+
+	done, err := r.finalize(ctx, ws, &platform.Config{}, nsName)
+	if err != nil || !done {
+		t.Fatalf("finalize with AccessDisabled=true failed: done=%v err=%v", done, err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Name: nsName}, &v1.NamespaceAccess{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected owned NamespaceAccess deleted even when AccessDisabled=true, got err=%v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: saName}, &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected NamespaceAccess SA deleted, got err=%v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: nsName, Name: accRB.Name}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected NamespaceAccess RoleBinding deleted, got err=%v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: issuerName}, &rbacv1.Role{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected delegated issuer Role deleted, got err=%v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: issuerName}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected delegated issuer RoleBinding deleted, got err=%v", err)
+	}
+	if err := fc.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: otherSA.Name}, &corev1.ServiceAccount{}); err != nil {
+		t.Fatalf("foreign NamespaceAccess SA must not be touched: %v", err)
 	}
 }

@@ -148,7 +148,10 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 	)
 
 	BeforeAll(func() {
-		vaps := renderChartVAPs()
+		vaps := renderChartVAPs(
+			"--set", "integrations.devbox.enabled=true",
+			"--set", "integrations.overlayNRI.enabled=true",
+		)
 		Expect(vaps).NotTo(BeEmpty())
 
 		// Install minimal DevBox CRD so devbox-policy and devbox-hardening-policy execute live.
@@ -572,6 +575,49 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			},
 		}
 		Expect(tenantCli.Create(ctx, spoofPlatformSec)).To(Satisfy(apierrors.IsForbidden))
+
+		// Tenant cannot pre-create reserved Harbor registry Secret names even without managed-by labels.
+		for _, reservedSec := range []string{
+			naming.RegistryPullSecretName,
+			naming.RegistryPushSecretName,
+			naming.NamespaceRegistryPullSecretName,
+			naming.NamespaceRegistryPushSecretName,
+		} {
+			forged := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: reservedSec, Namespace: testWS,
+					Annotations: map[string]string{naming.AnnotationRobotID: "9999"},
+				},
+			}
+			Expect(tenantCli.Create(ctx, forged)).To(Satisfy(apierrors.IsForbidden))
+		}
+
+		// Tenant cannot spoof gateway.scclabs.dev/* labels on Pods or create non-ClusterIP Services.
+		gwPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "spoof-gateway-pod", Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name":        "ondemand",
+					"kueue.x-k8s.io/managed":           "true",
+					naming.LabelInstanceType:           "cpu-4c16g",
+					naming.PrefixGateway + "workspace": "other-ws",
+				},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu"}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, gwPod)).To(Satisfy(apierrors.IsForbidden))
+
+		nodePortSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "bad-nodeport", Namespace: testWS},
+			Spec: corev1.ServiceSpec{
+				Type:  corev1.ServiceTypeNodePort,
+				Ports: []corev1.ServicePort{{Port: 80}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, nodePortSvc)).To(Satisfy(apierrors.IsForbidden))
 
 		realPlatformSec := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1056,6 +1102,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
 
 		vaps := renderChartVAPsForRelease("vapimg",
+			"--set", "integrations.devbox.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,harbor.example.com:5000/,nvcr.io/}",
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
