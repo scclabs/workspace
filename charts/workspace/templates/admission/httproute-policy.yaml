@@ -53,7 +53,7 @@ spec:
   - name: parentRefs
     expression: "has(dyn(object.spec).parentRefs) ? dyn(object.spec).parentRefs : []"
   - name: tenantSuffix
-    expression: "'.' + request.namespace + '.' + {{ $domain | quote }}"
+    expression: "'.' + request.namespace + '.{{ $domain }}'"
   validations:
   # An HTTPRoute without hostnames matches every hostname and would shadow other
   # tenants, so hostnames are mandatory for tenant routes.
@@ -62,7 +62,7 @@ spec:
     reason: Forbidden
   - expression: >-
       variables.hostnames.all(h,
-        h == '*.' + request.namespace + '.' + {{ $domain | quote }} ||
+        h == '*.' + request.namespace + '.{{ $domain }}' ||
         (h.endsWith(variables.tenantSuffix) && h.size() > variables.tenantSuffix.size()))
     message: "HTTPRoute spec.hostnames must match *.<namespace>.{{ $domain }} or <label>.<namespace>.{{ $domain }}"
     reason: Forbidden
@@ -73,8 +73,8 @@ spec:
       variables.parentRefs.all(p,
         (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
         (!has(p.kind) || p.kind == 'Gateway') &&
-        has(p.name) && p.name == {{ $gwName | quote }} &&
-        has(p.namespace) && p.namespace == {{ $gwNS | quote }})
+        has(p.name) && p.name == '{{ $gwName }}' &&
+        has(p.namespace) && p.namespace == '{{ $gwNS }}')
     message: "HTTPRoute spec.parentRefs must reference the platform Gateway {{ $gwNS }}/{{ $gwName }} by name and namespace"
     reason: Forbidden
 ---

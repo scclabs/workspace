@@ -321,8 +321,10 @@ func (r *NamespaceNetworkReconciler) cleanup(ctx context.Context, nn *v1.Namespa
 	if wsName := curNS.Labels[naming.LabelWorkspace]; wsName != "" && !ownedByWorkspace(nn, wsName) {
 		return nil
 	}
-	if err := deleteReferenceGrant(ctx, r.Client, ns); err != nil {
-		return fmt.Errorf("delete ReferenceGrant: %w", err)
+	if r.gatewayAPIWatchEnabled() && kf.GatewayAPIInstalled(r.restMapper()) {
+		if err := deleteReferenceGrant(ctx, r.Client, ns); err != nil {
+			return fmt.Errorf("delete ReferenceGrant: %w", err)
+		}
 	}
 	if err := patchNamespaceLabel(ctx, r.Client, curNS, naming.LabelEgressProxyProfile, ""); err != nil {
 		return err
@@ -373,7 +375,7 @@ func (r *NamespaceNetworkReconciler) applyEgressProfileState(
 func (r *NamespaceNetworkReconciler) reconcileReferenceGrant(
 	ctx context.Context, curNS *corev1.Namespace, cfg *platform.Config,
 ) error {
-	if !kf.GatewayAPIInstalled(r.restMapper()) {
+	if cfg == nil || !cfg.Integrations.GatewayAPI || !kf.GatewayAPIInstalled(r.restMapper()) {
 		return nil
 	}
 	ns := curNS.Name
@@ -429,7 +431,7 @@ func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork)))
 	}
-	if kf.GatewayAPIInstalled(r.restMapper()) {
+	if r.gatewayAPIWatchEnabled() && kf.GatewayAPIInstalled(r.restMapper()) {
 		grant := &unstructured.Unstructured{}
 		grant.SetGroupVersionKind(kf.ReferenceGrantGVK)
 		ctrlBuilder = ctrlBuilder.Watches(grant,
@@ -437,4 +439,12 @@ func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork)))
 	}
 	return ctrlBuilder.Named("namespacenetwork").Complete(r)
+}
+
+func (r *NamespaceNetworkReconciler) gatewayAPIWatchEnabled() bool {
+	if r.Config == nil {
+		return false
+	}
+	cfg, err := r.Config.Get(context.Background())
+	return err == nil && cfg != nil && cfg.Integrations.GatewayAPI
 }

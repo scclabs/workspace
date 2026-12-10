@@ -453,11 +453,18 @@ func auditAccess(a *v1.NamespaceAccess, now time.Time) (subjects, active int, ea
 
 // auditAbnormalConditions renders conditions that are not healthy.
 func auditAbnormalConditions(prefix string, conditions []metav1.Condition) []string {
-	var out []string
+	out := make([]string, 0, len(conditions))
 	for i := range conditions {
 		cond := &conditions[i]
-		if cond.Status == metav1.ConditionTrue {
-			continue
+		switch cond.Type {
+		case v1.ConditionExpired, naming.ConditionRetentionExpired, naming.ConditionBudgetWarning:
+			if cond.Status != metav1.ConditionTrue {
+				continue
+			}
+		default:
+			if cond.Status == metav1.ConditionTrue {
+				continue
+			}
 		}
 		out = append(out, fmt.Sprintf("%s/%s: %s", prefix, cond.Type, cond.Reason))
 	}
