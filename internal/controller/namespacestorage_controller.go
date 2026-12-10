@@ -132,13 +132,8 @@ func (r *NamespaceStorageReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	if b.isReservedOrSystemNamespace(ns, cfg) {
-		setReadyCondition(&st.Status.Conditions, st.Generation, metav1.ConditionFalse,
-			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
-		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
-			recordEventf(r.Recorder, st, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
-				"Namespace %s is reserved by the platform", ns)
-		}
-		metrics.ObserveModularReady(naming.OwnerKindNamespaceStorage, ns, false)
+		rejectReservedNamespace(r.Recorder, st, &st.Status.Conditions, st.Generation,
+			conditionReason(orig.Status.Conditions, v1.ConditionReady), naming.OwnerKindNamespaceStorage, ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, st, orig, &st.Status, &orig.Status)
 	}
 
@@ -147,9 +142,7 @@ func (r *NamespaceStorageReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 	if !active {
-		setReadyCondition(&st.Status.Conditions, st.Generation, metav1.ConditionFalse,
-			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
-		metrics.ObserveModularReady(naming.OwnerKindNamespaceStorage, ns, false)
+		rejectInactiveNamespace(&st.Status.Conditions, st.Generation, naming.OwnerKindNamespaceStorage, ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, st, orig, &st.Status, &orig.Status)
 	}
 
@@ -158,9 +151,7 @@ func (r *NamespaceStorageReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if err := r.cleanup(ctx, ns); err != nil {
 			return ctrl.Result{}, err
 		}
-		setReadyCondition(&st.Status.Conditions, st.Generation, metav1.ConditionFalse,
-			reasonManagedByWorkspace, fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
-		metrics.ObserveModularReady(naming.OwnerKindNamespaceStorage, ns, false)
+		markManagedByWorkspace(&st.Status.Conditions, st.Generation, naming.OwnerKindNamespaceStorage, ns, wsName)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, st, orig, &st.Status, &orig.Status)
 	}
 

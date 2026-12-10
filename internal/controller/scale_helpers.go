@@ -453,18 +453,6 @@ func ShardPredicate(shardID, shardCount int) predicate.Predicate {
 	}
 }
 
-func patchStatusIfChanged[T client.Object, S any](
-	ctx context.Context,
-	sc client.StatusClient,
-	obj, orig T,
-	curStatus, origStatus *S,
-) error {
-	if equality.Semantic.DeepEqual(curStatus, origStatus) {
-		return nil
-	}
-	return sc.Status().Patch(ctx, obj, statusPatch(orig))
-}
-
 func controllerOptions(concurrency int) controller.Options {
 	if concurrency <= 0 {
 		concurrency = defaultMaxConcurrentReconciles

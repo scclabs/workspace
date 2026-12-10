@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,6 +45,7 @@ import (
 
 	"github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 	"github.com/scclabs/workspace/pkg/registry"
@@ -177,6 +180,38 @@ func setReadyCondition(conds *[]metav1.Condition, gen int64, status metav1.Condi
 		Message:            msg,
 		ObservedGeneration: gen,
 	})
+}
+
+// rejectReservedNamespace marks a modular Namespace* CR not ready because the
+// target namespace belongs to the platform. The validation event is emitted only
+// on a reason transition so steady-state reconciles stay quiet.
+func rejectReservedNamespace(
+	rec events.EventRecorder, obj client.Object, conds *[]metav1.Condition,
+	generation int64, prevReason, ownerKind, ns string,
+) {
+	setReadyCondition(conds, generation, metav1.ConditionFalse, reasonReservedNamespace,
+		fmt.Sprintf("namespace %s is reserved by the platform", ns))
+	if prevReason != reasonReservedNamespace {
+		recordEventf(rec, obj, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
+			"Namespace %s is reserved by the platform", ns)
+	}
+	metrics.ObserveModularReady(ownerKind, ns, false)
+}
+
+// rejectInactiveNamespace marks a modular Namespace* CR not ready because the
+// target namespace is missing or terminating.
+func rejectInactiveNamespace(conds *[]metav1.Condition, generation int64, ownerKind, ns string) {
+	setReadyCondition(conds, generation, metav1.ConditionFalse, reasonNamespaceNotFound,
+		fmt.Sprintf("namespace %s does not exist or is terminating", ns))
+	metrics.ObserveModularReady(ownerKind, ns, false)
+}
+
+// markManagedByWorkspace marks a modular Namespace* CR not ready because another
+// Workspace owns the target namespace, so the standalone CR defers to it.
+func markManagedByWorkspace(conds *[]metav1.Condition, generation int64, ownerKind, ns, wsName string) {
+	setReadyCondition(conds, generation, metav1.ConditionFalse, reasonManagedByWorkspace,
+		fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
+	metrics.ObserveModularReady(ownerKind, ns, false)
 }
 
 func getActiveNamespace(ctx context.Context, r client.Reader, name string) (*corev1.Namespace, bool, error) {
@@ -421,6 +456,62 @@ func clusterQueueStatusUsageFields(cq *unstructured.Unstructured) (flavorsUsage,
 		return nil, nil
 	}
 	return statusObj["flavorsUsage"], statusObj["flavorsReservation"]
+}
+
+// patchStatusIfChanged patches obj's status only when it differs from orig.
+// Optimistic-lock conflicts (409) are replayed with a freshly read
+// ResourceVersion, so metadata-only races—for example a Namespace* controller
+// reacting to a Workspace that was just created—no longer surface as errors.
+// Replaying is skipped when the generation or status moved underneath us: that
+// reconcile's view is stale, and overwriting a newer status would leave the
+// object permanently behind. The conflict is returned instead so the workqueue
+// schedules a fresh reconcile.
+func patchStatusIfChanged[T client.Object, S any](
+	ctx context.Context,
+	sc client.StatusClient,
+	obj, orig T,
+	curStatus, origStatus *S,
+) error {
+	if equality.Semantic.DeepEqual(curStatus, origStatus) {
+		return nil
+	}
+	reader, canRead := sc.(client.Reader)
+	if !canRead {
+		return sc.Status().Patch(ctx, obj, statusPatch(orig))
+	}
+	err := sc.Status().Patch(ctx, obj, statusPatch(orig))
+	if !apierrors.IsConflict(err) {
+		return err
+	}
+	latest := obj.DeepCopyObject().(T)
+	if getErr := reader.Get(ctx, client.ObjectKeyFromObject(obj), latest); getErr != nil {
+		return err
+	}
+	if latest.GetGeneration() != orig.GetGeneration() ||
+		!reflect.DeepEqual(statusField(latest), any(origStatus)) {
+		return err
+	}
+	base := orig.DeepCopyObject().(T)
+	base.SetResourceVersion(latest.GetResourceVersion())
+	return sc.Status().Patch(ctx, obj, statusPatch(base))
+}
+
+// statusField returns the addressable Status field of obj, or nil when the
+// type carries none. It lets patchStatusIfChanged compare a re-read object's
+// status without a type-specific accessor.
+func statusField(obj any) any {
+	v := reflect.ValueOf(obj)
+	if v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	f := v.FieldByName("Status")
+	if !f.IsValid() || !f.CanAddr() {
+		return nil
+	}
+	return f.Addr().Interface()
 }
 
 // applyIfChanged compares desired obj against the locally cached object before

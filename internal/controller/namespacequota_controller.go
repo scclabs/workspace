@@ -112,13 +112,8 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if b.isReservedOrSystemNamespace(ns, cfg) {
-		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
-			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
-		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
-			recordEventf(r.Recorder, nq, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
-				"Namespace %s is reserved by the platform", ns)
-		}
-		metrics.ObserveModularReady(naming.OwnerKindNamespaceQuota, ns, false)
+		rejectReservedNamespace(r.Recorder, nq, &nq.Status.Conditions, nq.Generation,
+			conditionReason(orig.Status.Conditions, v1.ConditionReady), naming.OwnerKindNamespaceQuota, ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
@@ -127,9 +122,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if !active {
-		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
-			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
-		metrics.ObserveModularReady(naming.OwnerKindNamespaceQuota, ns, false)
+		rejectInactiveNamespace(&nq.Status.Conditions, nq.Generation, naming.OwnerKindNamespaceQuota, ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
@@ -138,9 +131,7 @@ func (r *NamespaceQuotaReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if err := r.cleanup(ctx, ns); err != nil {
 			return ctrl.Result{}, err
 		}
-		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
-			reasonManagedByWorkspace, fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
-		metrics.ObserveModularReady(naming.OwnerKindNamespaceQuota, ns, false)
+		markManagedByWorkspace(&nq.Status.Conditions, nq.Generation, naming.OwnerKindNamespaceQuota, ns, wsName)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
