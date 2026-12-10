@@ -416,7 +416,9 @@ func toGPUUsage(alloc map[metrics.QueueAllocKey]int32) map[metrics.GPUUsageKey]i
 	}
 	out := make(map[metrics.GPUUsageKey]int32, len(alloc))
 	for key, count := range alloc {
-		out[metrics.GPUUsageKey(key)] = count
+		// NamespaceQueue showback carries no billing cost center; the label stays
+		// empty so the series remains compatible with the per-Workspace series.
+		out[metrics.GPUUsageKey{Family: key.Family, QueueClass: key.QueueClass}] = count
 	}
 	return out
 }

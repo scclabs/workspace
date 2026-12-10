@@ -9,10 +9,23 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"time"
 )
+
+// RedactedValue replaces credential material in String and GoString output so
+// fmt verbs (%v, %+v, %#v, %s) never leak secrets into logs, Events, or status.
+const RedactedValue = "[REDACTED]"
+
+// redacted reports value verbatim unless it is non-empty credential material.
+func redacted(value string) string {
+	if value == "" {
+		return ""
+	}
+	return RedactedValue
+}
 
 // ErrProjectConflict is returned when an existing registry project is not owned
 // by the requesting workspace and adoption is not explicitly allowed.
@@ -39,6 +52,27 @@ type Config struct {
 	HTTPClient          *http.Client
 }
 
+// String renders Config for logs with the Password field redacted. It
+// implements fmt.Stringer so %v and %+v never leak registry credentials.
+func (c Config) String() string {
+	return fmt.Sprintf("registry.Config{URL:%q Username:%q Password:%q Insecure:%t AllowInsecureHTTP:%t "+
+		"ClusterName:%q ProjectPrefix:%q PublicProject:%q StorageQuotaBytes:%d RobotTTL:%s "+
+		"RotationGracePeriod:%s RotationThreshold:%v}",
+		c.URL, c.Username, redacted(c.Password), c.Insecure, c.AllowInsecureHTTP,
+		c.ClusterName, c.ProjectPrefix, c.PublicProject, c.StorageQuotaBytes, c.RobotTTL,
+		c.RotationGracePeriod, c.RotationThreshold)
+}
+
+// GoString renders Config for %#v with the Password field redacted.
+func (c Config) GoString() string {
+	return fmt.Sprintf("registry.Config{URL:%q, Username:%q, Password:%q, Insecure:%t, "+
+		"AllowInsecureHTTP:%t, ClusterName:%q, ProjectPrefix:%q, PublicProject:%q, "+
+		"StorageQuotaBytes:%d, RobotTTL:%d, RotationGracePeriod:%d, RotationThreshold:%v}",
+		c.URL, c.Username, redacted(c.Password), c.Insecure, c.AllowInsecureHTTP,
+		c.ClusterName, c.ProjectPrefix, c.PublicProject, c.StorageQuotaBytes,
+		int64(c.RobotTTL), int64(c.RotationGracePeriod), c.RotationThreshold)
+}
+
 // Project describes a reconciled OCI registry project.
 type Project struct {
 	ProjectID int64
@@ -56,6 +90,18 @@ type RobotAccount struct {
 	Name      string    `json:"name"`
 	Secret    string    `json:"secret,omitempty"`
 	ExpiresAt time.Time `json:"-"`
+}
+
+// String renders RobotAccount for logs with the Secret redacted.
+func (r RobotAccount) String() string {
+	return fmt.Sprintf("registry.RobotAccount{ID:%d Name:%q Secret:%q ExpiresAt:%s}",
+		r.ID, r.Name, redacted(r.Secret), r.ExpiresAt.UTC().Format(time.RFC3339))
+}
+
+// GoString renders RobotAccount for %#v with the Secret redacted.
+func (r RobotAccount) GoString() string {
+	return fmt.Sprintf("registry.RobotAccount{ID:%d, Name:%q, Secret:%q, ExpiresAt:%d}",
+		r.ID, r.Name, redacted(r.Secret), r.ExpiresAt.Unix())
 }
 
 // Robot is an alias for RobotAccount preserved for caller compatibility.

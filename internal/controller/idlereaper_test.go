@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -39,6 +40,7 @@ import (
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -405,4 +407,141 @@ func (q staticQuerier) PodGPUUtilization(_ context.Context, namespace string) (m
 	out := map[string]float64{}
 	maps.Copy(out, q[namespace])
 	return out, nil
+}
+
+// errorQuerier simulates an unreachable or failing metrics backend.
+type errorQuerier struct{ err error }
+
+func (q errorQuerier) PodGPUUtilization(context.Context, string) (map[string]float64, error) {
+	return nil, q.err
+}
+
+// idleAnnotationsPresent reports whether a Pod still carries idle bookkeeping.
+func idleAnnotationsPresent(pod *corev1.Pod) bool {
+	return pod.Annotations[naming.AnnotationIdleSince] != "" || pod.Annotations[naming.AnnotationIdleWarned] != ""
+}
+
+func TestIdleReaperFailSafeOnQueryError(t *testing.T) {
+	policy := &v1.IdleReaperPolicy{
+		Enabled:     new(true),
+		Action:      v1.IdleReaperEvict,
+		GracePeriod: &metav1.Duration{Duration: time.Minute},
+	}
+	ns := "idle-query-error"
+	h := newIdleReaperHarness(t, idleTestQueue(ns, policy))
+	pod := idleTestPod(ns, "busy-pod", nil, map[string]string{
+		naming.AnnotationIdleSince: h.now.Add(-10 * time.Hour).Format(time.RFC3339),
+	})
+	if err := h.reconciler.Create(context.Background(), pod); err != nil {
+		t.Fatalf("Create pod: %v", err)
+	}
+	h.setQuerier(errorQuerier{err: errors.New("prometheus unreachable")})
+
+	res := h.reconcile(t)
+	if res.RequeueAfter != IdleReaperSampleInterval {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, IdleReaperSampleInterval)
+	}
+	if len(h.evictor.evicted) != 0 {
+		t.Fatalf("query failure must never evict, got %v", h.evictor.evicted)
+	}
+	if !idleAnnotationsPresent(h.pod(t, ns, "busy-pod")) {
+		t.Fatal("query failure must preserve idle tracking annotations")
+	}
+	if v := idleCounterValue(t, ns, metrics.IdleActionSkip); v != 1 {
+		t.Fatalf("skip counter = %v, want 1", v)
+	}
+	if recorded := drainRecorderEvents(h.recorder); !slices.ContainsFunc(recorded, func(e string) bool {
+		return strings.Contains(e, "IdleReaperQueryFailed")
+	}) {
+		t.Fatalf("expected IdleReaperQueryFailed event, got %v", recorded)
+	}
+}
+
+func TestIdleReaperFailSafeOnEmptyMetrics(t *testing.T) {
+	policy := &v1.IdleReaperPolicy{
+		Enabled:     new(true),
+		Action:      v1.IdleReaperEvict,
+		GracePeriod: &metav1.Duration{Duration: time.Minute},
+	}
+	ns := "idle-empty-metrics"
+	h := newIdleReaperHarness(t, idleTestQueue(ns, policy))
+	pod := idleTestPod(ns, "busy-pod", nil, map[string]string{
+		naming.AnnotationIdleSince: h.now.Add(-10 * time.Hour).Format(time.RFC3339),
+	})
+	if err := h.reconciler.Create(context.Background(), pod); err != nil {
+		t.Fatalf("Create pod: %v", err)
+	}
+	// An empty vector is ambiguous: it must not be read as 0% utilization.
+	h.setQuerier(staticQuerier{ns: {}})
+
+	res := h.reconcile(t)
+	if res.RequeueAfter != IdleReaperSampleInterval {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, IdleReaperSampleInterval)
+	}
+	if len(h.evictor.evicted) != 0 {
+		t.Fatalf("empty metrics must never evict, got %v", h.evictor.evicted)
+	}
+	if !idleAnnotationsPresent(h.pod(t, ns, "busy-pod")) {
+		t.Fatal("empty metrics must preserve idle tracking annotations")
+	}
+	if v := idleCounterValue(t, ns, metrics.IdleActionSkip); v != 1 {
+		t.Fatalf("skip counter = %v, want 1", v)
+	}
+}
+
+func TestIdleReaperClearsAnnotationsForNonRunningPod(t *testing.T) {
+	policy := &v1.IdleReaperPolicy{Enabled: new(true)}
+	ns := "idle-pending"
+	h := newIdleReaperHarness(t, idleTestQueue(ns, policy))
+	pod := idleTestPod(ns, "pending-pod", nil, map[string]string{
+		naming.AnnotationIdleSince:  h.now.Add(-3 * time.Hour).Format(time.RFC3339),
+		naming.AnnotationIdleWarned: h.now.Add(-time.Hour).Format(time.RFC3339),
+	})
+	pod.Status.Phase = corev1.PodPending
+	if err := h.reconciler.Create(context.Background(), pod); err != nil {
+		t.Fatalf("Create pod: %v", err)
+	}
+	h.setQuerier(staticQuerier{ns: {"pending-pod": 0}})
+	h.reconcile(t)
+
+	if got := h.pod(t, ns, "pending-pod").Annotations; got[naming.AnnotationIdleSince] != "" || got[naming.AnnotationIdleWarned] != "" {
+		t.Fatalf("non-Running Pod must drop idle annotations, got %v", got)
+	}
+	if len(h.evictor.evicted) != 0 {
+		t.Fatalf("non-Running Pod must not be evicted, got %v", h.evictor.evicted)
+	}
+}
+
+func TestPrometheusQuerierRefusesRedirect(t *testing.T) {
+	var redirected bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirected = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/v1/query", http.StatusFound)
+	}))
+	defer source.Close()
+
+	q := NewPrometheusQuerier(source.URL)
+	if _, err := q.PodGPUUtilization(context.Background(), "tenant-a"); err == nil {
+		t.Fatal("redirect must surface as an error instead of being followed")
+	}
+	if redirected {
+		t.Fatal("redirect target was contacted")
+	}
+}
+
+func TestPrometheusQuerierRejectsOversizedBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("a", 2<<20)))
+	}))
+	defer server.Close()
+
+	q := NewPrometheusQuerier(server.URL)
+	q.Client = server.Client()
+	if _, err := q.PodGPUUtilization(context.Background(), "tenant-a"); err == nil {
+		t.Fatal("oversized Prometheus body must be rejected")
+	}
 }

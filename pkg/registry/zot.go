@@ -28,6 +28,21 @@ type ZotOptions struct {
 	CredentialTTL time.Duration
 }
 
+// String renders ZotOptions for logs with the pull secret redacted.
+func (o ZotOptions) String() string {
+	return fmt.Sprintf("registry.ZotOptions{PullUsername:%q PullSecret:%q "+
+		"PullCredentialSecret:%q HealthPath:%q CredentialTTL:%s}",
+		o.PullUsername, redacted(o.PullSecret), o.PullCredentialSecret, o.HealthPath, o.CredentialTTL)
+}
+
+// GoString renders ZotOptions for %#v with the pull secret redacted.
+func (o ZotOptions) GoString() string {
+	return fmt.Sprintf("registry.ZotOptions{PullUsername:%q, PullSecret:%q, "+
+		"PullCredentialSecret:%q, HealthPath:%q, CredentialTTL:%d}",
+		o.PullUsername, redacted(o.PullSecret), o.PullCredentialSecret, o.HealthPath,
+		int64(o.CredentialTTL))
+}
+
 // DefaultGenericCredentialTTL is used when neither ZotOptions.CredentialTTL nor
 // Config.RobotTTL is set.
 const DefaultGenericCredentialTTL = 30 * 24 * time.Hour

@@ -38,6 +38,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/httpclient"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
@@ -96,12 +97,22 @@ type PrometheusQuerier struct {
 	Client   *http.Client
 }
 
-// NewPrometheusQuerier builds the default Prometheus-backed MetricQuerier.
+// NewPrometheusQuerier builds the default Prometheus-backed MetricQuerier. The
+// client refuses redirects so a spoofed endpoint cannot bounce the query to an
+// unintended target, and every network phase is bounded by IdleReaperQueryTimeout.
 func NewPrometheusQuerier(endpoint string) *PrometheusQuerier {
 	return &PrometheusQuerier{
 		Endpoint: endpoint,
-		Client:   &http.Client{Timeout: IdleReaperQueryTimeout},
+		Client:   newIdleReaperHTTPClient(),
 	}
+}
+
+func newIdleReaperHTTPClient() *http.Client {
+	return httpclient.NewSafeClient(httpclient.Options{
+		Timeout:               IdleReaperQueryTimeout,
+		MaxResponseBytes:      httpclient.DefaultMaxResponseBytes,
+		InsecureSkipTLSVerify: false,
+	})
 }
 
 // PodGPUUtilization implements MetricQuerier.
@@ -119,7 +130,13 @@ func (q *PrometheusQuerier) PodGPUUtilization(ctx context.Context, namespace str
 	}
 	httpClient := q.Client
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: IdleReaperQueryTimeout}
+		httpClient = newIdleReaperHTTPClient()
+	} else {
+		// Honor an injected client's transport (tests, custom TLS) but never let
+		// it follow a redirect away from the configured Prometheus endpoint.
+		cp := *httpClient
+		cp.CheckRedirect = httpclient.RefuseRedirect
+		httpClient = &cp
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -128,6 +145,11 @@ func (q *PrometheusQuerier) PodGPUUtilization(ctx context.Context, namespace str
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("prometheus query returned status %d", resp.StatusCode)
+	}
+
+	body, err := httpclient.ReadLimited(resp.Body, httpclient.DefaultMaxResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read prometheus response: %w", err)
 	}
 
 	var payload struct {
@@ -141,7 +163,7 @@ func (q *PrometheusQuerier) PodGPUUtilization(ctx context.Context, namespace str
 			} `json:"result"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("decode prometheus response: %w", err)
 	}
 	if payload.Status != "success" {
@@ -212,8 +234,16 @@ func (r *IdleReaperReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	now := r.now()
 	utilization, err := r.Querier.PodGPUUtilization(ctx, nq.Name)
 	if err != nil {
-		r.Recorder.Eventf(nq, nil, corev1.EventTypeWarning, "IdleReaperQueryFailed", "Sample",
-			"Failed to query GPU utilization for namespace %s: %v", nq.Name, err)
+		// Fail-safe: a failed, timed-out, or non-200 query is never evidence of
+		// idleness. Keep every Pod's tracked state untouched and retry next tick.
+		r.recordQueryFailure(nq, fmt.Sprintf("Failed to query GPU utilization for namespace %s: %v", nq.Name, err))
+		return ctrl.Result{RequeueAfter: r.sampleInterval()}, nil
+	}
+	if len(utilization) == 0 {
+		// Fail-safe: an empty result is ambiguous (no GPU series exported, a
+		// scrape gap, or an empty selector). Treating it as 0% utilization would
+		// evict fully loaded training jobs, so skip this sample entirely.
+		r.recordQueryFailure(nq, fmt.Sprintf("Prometheus returned no GPU utilization series for namespace %s; skipping sample", nq.Name))
 		return ctrl.Result{RequeueAfter: r.sampleInterval()}, nil
 	}
 
@@ -240,6 +270,18 @@ func (r *IdleReaperReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	for i := range podList.Items {
 		pod := &podList.Items[i]
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+		if pod.Status.Phase != corev1.PodRunning {
+			// A pending, succeeded, or failed Pod must not carry idle
+			// bookkeeping into its next incarnation: drop the tracking
+			// annotations so a restart starts a fresh idle window.
+			if err := r.clearIdleAnnotations(ctx, pod); err != nil {
+				return ctrl.Result{}, err
+			}
+			continue
+		}
 		if skipIdleReaperCandidate(pod, exempt) {
 			continue
 		}
@@ -248,6 +290,7 @@ func (r *IdleReaperReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		util, observed := utilization[pod.Name]
 		if !observed {
+			// Missing per-Pod series is not 0%: leave the Pod's state untouched.
 			continue
 		}
 		if err := r.reconcileIdlePod(ctx, nq, pod, util, threshold, idleDuration, gracePeriod, action, now); err != nil {
@@ -258,6 +301,16 @@ func (r *IdleReaperReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	log.V(1).Info("Sampled idle GPU utilization",
 		"namespaceQueue", nq.Name, "pods", len(podList.Items), "threshold", threshold)
 	return ctrl.Result{RequeueAfter: r.sampleInterval()}, nil
+}
+
+// recordQueryFailure surfaces an unusable metric sample as a Warning Event and
+// a bounded counter. No Pod state is advanced, so unreadable telemetry can
+// never be mistaken for idleness.
+func (r *IdleReaperReconciler) recordQueryFailure(nq *v1.NamespaceQueue, message string) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(nq, nil, corev1.EventTypeWarning, "IdleReaperQueryFailed", "Sample", "%s", message)
+	}
+	metrics.IncIdleReaperAction(nq.Name, metrics.IdleActionSkip)
 }
 
 // reconcileIdlePod advances one Pod through active → idle-since → warned → evicted.
