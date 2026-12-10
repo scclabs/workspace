@@ -19,7 +19,6 @@ Chart 位于 `charts/workspace`，发布到 `oci://ghcr.io/scclabs/charts`：
 ```bash
 # 核心多租户 GPU/AI 模式（默认 profile=ai，所有外部/兄弟项目 integrations.* 默认关闭、零耦合）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set harbor.url=https://harbor.example.com \
   --set harbor.clusterName=bz1-dev1 \
@@ -29,7 +28,6 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 按需启用第三方 AI 算子或兄弟项目集成（例如 Kubeflow + Ray + JobSet + DevBox）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set webhook.enabled=true --set certManager.enabled=true \
   --set integrations.kubeflow.enabled=true \
@@ -40,13 +38,11 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 通用 K8s 模式（profile=basic：关闭 Kueue/ResourcePool 控制器并强制关闭所有可选/AI 集成）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set webhook.enabled=true --set certManager.enabled=true
 
 # 可选开启租户镜像仓库白名单（灰度可先设 actions={Warn,Audit}）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set admissionPolicy.imagePolicy.enabled=true \
   --set 'admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,nvcr.io/}' \
@@ -54,7 +50,6 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 最小裁剪示例：仅部署存量 Namespace 网络隔离控制器（自动裁剪为最小 RBAC 且不渲染 Webhook）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set controllers.workspace=false --set controllers.resourcePool=false \
   --set controllers.quota=false --set controllers.queue=false --set controllers.access=false \
@@ -67,7 +62,7 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 **必须是 linux/amd64 镜像**（或与节点一致的多架构镜像）；Apple Silicon 上 `docker build` 默认产出 arm64，Pod 会以 `exec format error` 崩溃：
 
 ```bash
-docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.25.0 --push .
+docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --push .
 ```
 
 ## Chart 参数
@@ -120,7 +115,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.25.0 -
 | `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | `secure=false` 走明文 HTTP |
 | `certManager.enabled` / `issuerRef` | `false` / `Issuer`/空 | 空名称时生成 chart 内自签 Issuer |
 | `webhook.enabled` / `port` / `secretName` / `caBundle` / `failurePolicy` | `false` / `9443` / 生成名 / 空 / `Fail` | `enabled=true` 时要求 cert-manager 或 `caBundle`；Webhook 自动附带 `not-deleting` 与 `skip-noop-update` CEL `matchConditions`，`PodMutator` 同时拦截 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE` |
-| `admissionPolicy.legacyWorkspaceLabelBinding` | `false` | 默认只渲染新标签（`workspace.scclabs.dev/security-policy`）VAP Binding，VAP Binding 数量与每次准入的 CEL 求值开销减半；仍依赖 0.20.x 过渡绑定的存量集群可显式设回 `true` |
+| `admissionPolicy.legacyWorkspaceLabelBinding` | `false` | 默认只渲染新标签（`workspace.scclabs.dev/security-policy`）VAP Binding，VAP Binding 数量与每次准入的 CEL 求值开销减半；仍依赖旧标签过渡绑定的存量集群可显式设回 `true` |
 | `admissionPolicy.enforceNamespaceLabelGuard` / `clusterAdminGroups` | `true` / `[system:masters, kubeadm:cluster-admins]` | 启用 `namespace-label-guard` VAP，防止非 Manager SA / 非集群管理员篡改 Namespace 上的 `workspace.scclabs.dev/*` 标签（含 `build-for`） |
 | `admissionPolicy.clusterAdminUsers` | `[]` | 额外豁免 `namespace-label-guard` 的用户名（如 GitOps Controller SA 或 OIDC 绑定 `cluster-admin` 管理员）；信息性标签 `workspace.scclabs.dev/identity` 不受保护 |
 | `admissionPolicy.cniStatusServiceAccounts` | `[system:serviceaccount:spiderpool:spiderpool-agent, system:serviceaccount:kube-system:spiderpool-agent, system:serviceaccount:kube-system:multus, system:serviceaccount:kube-system:kube-multus-ds, system:serviceaccount:spiderpool:multus]` | 允许在 Pod `UPDATE` 阶段写入 `k8s.v1.cni.cncf.io/network-status` 的 Multus ServiceAccount 精确白名单，防止租户伪造 RoCE IP 欺骗 `MultiNetworkPolicy` |

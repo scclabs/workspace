@@ -1,6 +1,6 @@
 # workspace
 
-`workspace` 是面向多租户 GPU/AI 集群的 Kubernetes Operator（API 组 `workspace.scclabs.dev/v1alpha1`，目标版本 `0.25.0`）。它遵循“物理供给与逻辑配额分离”、“核心零耦合 + 按需解耦集成（`integrations.*`）”以及“模块化原子 CRD + 全家桶 Composite 控制器”的设计：`ResourcePool` 纯粹做物理硬件池划分、拓扑声明（TAS）与容量/分桶槽位观测（节点上下线/排空交由外部系统），`Workspace` 提供全家桶租户边界（内部编排隔离的 `<ns>-build` 与 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue` / `NamespaceAccess` 子资源，支持生命周期 `expiresAt`、`namespaceMetadata` 与平台共享资源同步），Kueue 负责 CPU / 内存 / GPU 配额、分级 Cohort、Fair Sharing 与借用，`InstanceType` 提供多厂商 GPU 与受控 MIG 规格目录；同时提供 8 个模块化 `Namespace*` CRD，支持对存量 Namespace 按需叠加网络隔离（含出口白名单 `egressProfiles` / `injectProxy`）、配额（含 `LimitRange`）、Kueue 队列（含潮汐纯 `spot` 队列、最大执行时长、定时 `schedules` 与 `admissionChecks`）、账号授权（SA / OIDC `User` / `Group` 与 TTL）、Harbor、监控发现与 `NamespaceStorage` 存储声明（共享数据集 / 卷）。此外 `WorkspaceTemplate` 作为 Tier 0 预置模板统一收敛租户默认网络/配额/计算/存储与 `deletionProtection`/`lifecycle`。
+`workspace` 是面向多租户 GPU/AI 集群的 Kubernetes Operator（API 组 `workspace.scclabs.dev/v1alpha1`）。它遵循“物理供给与逻辑配额分离”、“核心零耦合 + 按需解耦集成（`integrations.*`）”以及“模块化原子 CRD + 全家桶 Composite 控制器”的设计：`ResourcePool` 纯粹做物理硬件池划分、拓扑声明（TAS）与容量/分桶槽位观测（节点上下线/排空交由外部系统），`Workspace` 提供全家桶租户边界（内部编排隔离的 `<ns>-build` 与 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue` / `NamespaceAccess` 子资源，支持生命周期 `expiresAt`、`namespaceMetadata` 与平台共享资源同步），Kueue 负责 CPU / 内存 / GPU 配额、分级 Cohort、Fair Sharing 与借用，`InstanceType` 提供多厂商 GPU 与受控 MIG 规格目录；同时提供 8 个模块化 `Namespace*` CRD，支持对存量 Namespace 按需叠加网络隔离（含出口白名单 `egressProfiles` / `injectProxy`）、配额（含 `LimitRange`）、Kueue 队列（含潮汐纯 `spot` 队列、最大执行时长、定时 `schedules` 与 `admissionChecks`）、账号授权（SA / OIDC `User` / `Group` 与 TTL）、Harbor、监控发现与 `NamespaceStorage` 存储声明（共享数据集 / 卷）。此外 `WorkspaceTemplate` 作为 Tier 0 预置模板统一收敛租户默认网络/配额/计算/存储与 `deletionProtection`/`lifecycle`。
 
 ## 核心能力与 CRD
 
@@ -36,7 +36,6 @@
 ```bash
 # 核心多租户 GPU/AI 模式（默认 profile=ai，外部/兄弟集成全部默认关闭）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set harbor.url=https://harbor.example.com \
   --set harbor.clusterName=bz1-dev1 \
@@ -45,7 +44,6 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 按需启用第三方 AI 算子或兄弟项目集成（如 Kubeflow + Ray + JobSet + DevBox）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set webhook.enabled=true --set certManager.enabled=true \
   --set integrations.kubeflow.enabled=true \
@@ -55,7 +53,6 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 通用 K8s 模式（profile=basic：无 Kueue/ResourcePool 且强制关闭所有可选集成）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set webhook.enabled=true --set certManager.enabled=true
 ```
