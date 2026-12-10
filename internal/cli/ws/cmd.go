@@ -76,6 +76,9 @@ func NewRootCmd(out, errOut io.Writer, loader func(*KubeFlags) (*Clients, error)
 			"  - `status`:     view Workspace summary or detailed overview.\n" +
 			"  - `suspend` / `resume`: pause or resume Workspaces and standalone NamespaceQueues/Quotas.\n" +
 			"  - `doctor`:     run read-only cluster or Workspace/Namespace diagnostics.\n" +
+			"  - `simulate`:   read-only What-If projection of a guaranteed-GPU change.\n" +
+			"  - `dry-run`:    rehearse a manifest through admission (Server-Side DryRun).\n" +
+			"  - `audit`:      export the multi-tenant compliance ledger (table/json/csv).\n" +
 			"  - `platform` (Tier 0 / cluster-admin only): manage global platform/workspace manager accounts in workspace-managers.\n" +
 			"  - `access`   (Tier 0 or Tier 1): manage per-Workspace or declarative NamespaceAccess tenant accounts.",
 		SilenceUsage:  true,
@@ -99,6 +102,9 @@ func NewRootCmd(out, errOut io.Writer, loader func(*KubeFlags) (*Clients, error)
 		newSuspendCmd(newSvc),
 		newResumeCmd(newSvc),
 		newDoctorCmd(newSvc),
+		newSimulateCmd(newSvc),
+		newDryRunCmd(newSvc),
+		newAuditCmd(newSvc),
 		newPlatformCmd(newSvc),
 		newAccessCmd(newSvc),
 	)
@@ -230,6 +236,98 @@ func newDoctorCmd(newSvc func() (*Service, error)) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Inspect a specific Namespace instead of the whole cluster or a Workspace")
 	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: text | json | yaml")
+	return cmd
+}
+
+func newSimulateCmd(newSvc func() (*Service, error)) *cobra.Command {
+	var (
+		workspace  string
+		gpuModel   string
+		rdma       bool
+		guaranteed int32
+		jsonOut    bool
+		output     string
+	)
+	cmd := &cobra.Command{
+		Use:   "simulate --workspace <name> --gpu-model <model> [--rdma] [--guaranteed <n>]",
+		Short: "Read-only What-If projection of the cohort capacity impact of a guaranteed-GPU change",
+		Long: "Snapshot ResourcePools and NamespaceQueues, then project SchedulableGPUs, ReservedGPUs,\n" +
+			"HotSpareGPUs, SellableGuaranteeGPUs, and CohortPhase before and after the change.\n" +
+			"Zero cluster writes are performed.",
+		Args: cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error {
+			svc, err := newSvc()
+			if err != nil {
+				return err
+			}
+			format := output
+			if jsonOut {
+				format = outputFormatJSON
+			}
+			return svc.Simulate(c.Context(), SimulateOptions{
+				Workspace:     workspace,
+				GPUModel:      gpuModel,
+				RDMA:          rdma,
+				Guaranteed:    guaranteed,
+				GuaranteedSet: c.Flags().Changed("guaranteed"),
+				Output:        format,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&workspace, "workspace", "", "Workspace whose guaranteed GPU quota should be simulated (required)")
+	cmd.Flags().StringVar(&gpuModel, "gpu-model", "", "GPU family to simulate (inferred from the existing guarantee or ResourcePool when omitted)")
+	cmd.Flags().BoolVar(&rdma, "rdma", false, "Simulate the RDMA-capable variant of the GPU family")
+	cmd.Flags().Int32Var(&guaranteed, "guaranteed", 0, "Guaranteed GPUs to simulate (defaults to the current guarantee)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit the simulation report as JSON")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: table | json (overrides --json)")
+	return cmd
+}
+
+func newDryRunCmd(newSvc func() (*Service, error)) *cobra.Command {
+	var (
+		file      string
+		namespace string
+		output    string
+	)
+	cmd := &cobra.Command{
+		Use:   "dry-run -f <manifest.yaml> [-n <namespace>]",
+		Short: "Rehearse a (multi-document) manifest through admission with Server-Side DryRun",
+		Long: "Submit each document with DryRun=All so mutating webhooks and ValidatingAdmissionPolicies\n" +
+			"run exactly as in production while nothing is persisted. Prints the injected field diff\n" +
+			"queue-name, InstanceType resources, runtimeClassName, max-exec-time-seconds, and rdma,\n" +
+			"or the VAP/Webhook rejection with remediation hints.",
+		Args: cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error {
+			svc, err := newSvc()
+			if err != nil {
+				return err
+			}
+			return svc.DryRun(c.Context(), DryRunOptions{File: file, Namespace: namespace, Output: output})
+		},
+	}
+	cmd.Flags().StringVarP(&file, "filename", "f", "", "Manifest file containing one or more YAML documents (use - for stdin)")
+	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Default namespace for documents that omit metadata.namespace")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: table | json")
+	return cmd
+}
+
+func newAuditCmd(newSvc func() (*Service, error)) *cobra.Command {
+	var format string
+	cmd := &cobra.Command{
+		Use:   "audit",
+		Short: "Export the cluster-wide compliance ledger for Workspaces and standalone Namespace* CRs",
+		Long: "Report isolation, Pod Security Admission level, guaranteed/Spot quota, expiry,\n" +
+			"NamespaceAccess subjects and TTLs, Harbor robot credential expiry, and abnormal conditions.",
+		Args: cobra.NoArgs,
+		RunE: func(c *cobra.Command, _ []string) error {
+			svc, err := newSvc()
+			if err != nil {
+				return err
+			}
+			return svc.Audit(c.Context(), AuditOptions{Format: format})
+		},
+	}
+	cmd.Flags().StringVar(&format, "format", "", "Output format: table | json | csv")
 	return cmd
 }
 
