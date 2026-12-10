@@ -371,7 +371,7 @@ webhook RBAC in manager-role. Returns JSON {"items": [...]}.
 {{-   else -}}
 {{-     include "workspace.resourcePoolEnabled" $ctx -}}
 {{-   end -}}
-{{- else if and $wsEnabled (or (eq $name "network") (eq $name "quota") (eq $name "queue")) -}}
+{{- else if and $wsEnabled (or (eq $name "network") (eq $name "quota") (eq $name "queue") (eq $name "storage")) -}}
 true
 {{- else if hasKey $c $name -}}
 {{-   if kindIs "invalid" (index $c $name) -}}
@@ -386,7 +386,7 @@ true
 
 {{- define "workspace.controllersCSV" -}}
 {{- $enabled := list -}}
-{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "access" "registry" "observability" -}}
+{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "access" "registry" "observability" "storage" -}}
 {{-   if eq (include "workspace.controllerEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}

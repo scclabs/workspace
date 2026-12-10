@@ -63,6 +63,7 @@ const (
 
 var expectedWorkspaceCRDs = []string{
 	"workspaces",
+	"workspacetemplates",
 	"resourcepools",
 	"instancetypes",
 	"namespacequeues",
@@ -70,6 +71,7 @@ var expectedWorkspaceCRDs = []string{
 	"namespacenetworks",
 	"namespaceaccesses",
 	"namespaceregistries",
+	"namespacestorages",
 	"namespaceobservabilities",
 }
 

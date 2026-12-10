@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -179,6 +180,15 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 	mode := effectiveEgressMode(nn.Spec.WorkspaceNetworkSpec)
 	rocePolicyFor := cfg.EffectiveRoCEPolicyFor()
 
+	profiles, applyPolicies, err := r.applyEgressProfileState(ctx, nn, orig, curNS, cfg)
+	if err != nil {
+		return err
+	}
+	if !applyPolicies {
+		return nil
+	}
+	netSpec := profiles.Network
+
 	labelVal := ""
 	if isolateEastWest {
 		labelVal = valueTrue
@@ -187,7 +197,7 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 		return fmt.Errorf("patch namespace %s isolation label: %w", ns, err)
 	}
 
-	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(nn.Spec.WorkspaceNetworkSpec, cfg) {
+	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(netSpec, cfg) {
 		if err := r.deletePolicies(ctx, ns, ciliumAvailable, mnpAvailable); err != nil {
 			return err
 		}
@@ -199,7 +209,7 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 	labels := ownerLabels(naming.OwnerKindNamespaceNetwork)
 	tightenOnly := wsName == ""
 	np := buildNetworkPolicy(
-		nn.Spec.WorkspaceNetworkSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, wsName, tightenOnly,
+		netSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, wsName, tightenOnly,
 	)
 	if np == nil {
 		if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
@@ -207,12 +217,20 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 		}); err != nil {
 			return fmt.Errorf("delete empty NetworkPolicy: %w", err)
 		}
-	} else if _, err := applyIfChanged(ctx, r.Client, np); err != nil {
-		return fmt.Errorf("apply NetworkPolicy: %w", err)
+	} else {
+		if mode == v1.EgressModeAllowlist {
+			applyProfilePortRulesToNetworkPolicy(np, profiles.PortScoped, effectiveDenyPrefixes(netSpec, cfg))
+		}
+		if _, err := applyIfChanged(ctx, r.Client, np); err != nil {
+			return fmt.Errorf("apply NetworkPolicy: %w", err)
+		}
 	}
 
 	if ciliumAvailable {
-		cnp := buildCiliumNetworkPolicy(nn.Spec.WorkspaceNetworkSpec, cfg, ns, naming.NamespaceCiliumNetworkPolicyName, labels)
+		cnp := buildCiliumNetworkPolicy(netSpec, cfg, ns, naming.NamespaceCiliumNetworkPolicyName, labels)
+		if mode == v1.EgressModeAllowlist {
+			applyProfilePortRulesToCilium(cnp, profiles.PortScoped)
+		}
 		if _, err := applyIfChanged(ctx, r.Client, cnp); err != nil {
 			return fmt.Errorf("apply CiliumNetworkPolicy: %w", err)
 		}
@@ -255,7 +273,7 @@ func (r *NamespaceNetworkReconciler) reconcilePolicies(
 			"CiliumEnforced", "network isolation enforced via CiliumNetworkPolicy")
 		return nil
 	}
-	if len(nn.Spec.EgressAllowDomains) > 0 {
+	if len(netSpec.EgressAllowDomains) > 0 {
 		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionTrue,
 			reasonDegradedNoCilium, "egressAllowDomains requires CiliumNetworkPolicy; L3/L4 NetworkPolicy applied")
 		if prevReason != reasonDegradedNoCilium {
@@ -303,7 +321,70 @@ func (r *NamespaceNetworkReconciler) cleanup(ctx context.Context, nn *v1.Namespa
 	if wsName := curNS.Labels[naming.LabelWorkspace]; wsName != "" && !ownedByWorkspace(nn, wsName) {
 		return nil
 	}
+	if r.gatewayAPIWatchEnabled() && kf.GatewayAPIInstalled(r.restMapper()) {
+		if err := deleteReferenceGrant(ctx, r.Client, ns); err != nil {
+			return fmt.Errorf("delete ReferenceGrant: %w", err)
+		}
+	}
+	if err := patchNamespaceLabel(ctx, r.Client, curNS, naming.LabelEgressProxyProfile, ""); err != nil {
+		return err
+	}
 	return patchNamespaceLabel(ctx, r.Client, curNS, naming.LabelNetworkIsolated, "")
+}
+
+// applyEgressProfileState resolves the referenced platform egress profiles,
+// projects the Namespace egress proxy label and the Gateway API ReferenceGrant,
+// and reports whether the NetworkPolicy/CiliumNetworkPolicy projection should
+// proceed. Unknown profile references fail closed without touching any policy.
+func (r *NamespaceNetworkReconciler) applyEgressProfileState(
+	ctx context.Context, nn, orig *v1.NamespaceNetwork, curNS *corev1.Namespace, cfg *platform.Config,
+) (egressProfileResolution, bool, error) {
+	ns := curNS.Name
+	profiles := resolveEgressProfiles(nn.Spec, cfg.Network.EgressProfiles)
+	if len(profiles.Unknown) > 0 {
+		setReadyCondition(&nn.Status.Conditions, nn.Generation, metav1.ConditionFalse,
+			reasonUnknownEgressProfile,
+			fmt.Sprintf("unknown egress profile(s): %s; define them in workspace-platform network.egressProfiles",
+				strings.Join(profiles.Unknown, ", ")))
+		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonUnknownEgressProfile {
+			recordEventf(r.Recorder, nn, corev1.EventTypeWarning, reasonUnknownEgressProfile, "Validate",
+				"NamespaceNetwork %s references unknown egress profile(s): %s",
+				ns, strings.Join(profiles.Unknown, ", "))
+		}
+		return profiles, false, nil
+	}
+
+	proxyProfile := ""
+	if nn.Spec.InjectProxy != nil && *nn.Spec.InjectProxy && profiles.ProxyProfile != "" {
+		proxyProfile = profiles.ProxyProfile
+	}
+	if err := patchNamespaceLabel(ctx, r.Client, curNS, naming.LabelEgressProxyProfile, proxyProfile); err != nil {
+		return profiles, false, fmt.Errorf("patch namespace %s egress proxy label: %w", ns, err)
+	}
+
+	if err := r.reconcileReferenceGrant(ctx, curNS, cfg); err != nil {
+		return profiles, false, fmt.Errorf("reconcile ReferenceGrant: %w", err)
+	}
+	return profiles, true, nil
+}
+
+// reconcileReferenceGrant projects a tenant-namespace ReferenceGrant allowing
+// HTTPRoutes in the platform Gateway namespace to reference tenant Services when
+// integrations.gatewayAPI and a platform Gateway are configured. It is a soft
+// dependency: the CRD is skipped when it is not served.
+func (r *NamespaceNetworkReconciler) reconcileReferenceGrant(
+	ctx context.Context, curNS *corev1.Namespace, cfg *platform.Config,
+) error {
+	if cfg == nil || !cfg.Integrations.GatewayAPI || !kf.GatewayAPIInstalled(r.restMapper()) {
+		return nil
+	}
+	ns := curNS.Name
+	if !gatewayReferenceGrantEnabled(cfg) {
+		return deleteReferenceGrant(ctx, r.Client, ns)
+	}
+	grant := desiredReferenceGrant(ns, cfg, ownerLabels(naming.OwnerKindNamespaceNetwork))
+	_, err := applyIfChanged(ctx, r.Client, grant)
+	return err
 }
 
 func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -350,5 +431,20 @@ func (r *NamespaceNetworkReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
 			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork)))
 	}
+	if r.gatewayAPIWatchEnabled() && kf.GatewayAPIInstalled(r.restMapper()) {
+		grant := &unstructured.Unstructured{}
+		grant.SetGroupVersionKind(kf.ReferenceGrantGVK)
+		ctrlBuilder = ctrlBuilder.Watches(grant,
+			byOwnerKindNamespace(naming.OwnerKindNamespaceNetwork),
+			builder.WithPredicates(ownerKindPredicate(naming.OwnerKindNamespaceNetwork)))
+	}
 	return ctrlBuilder.Named("namespacenetwork").Complete(r)
+}
+
+func (r *NamespaceNetworkReconciler) gatewayAPIWatchEnabled() bool {
+	if r.Config == nil {
+		return false
+	}
+	cfg, err := r.Config.Get(context.Background())
+	return err == nil && cfg != nil && cfg.Integrations.GatewayAPI
 }

@@ -1,0 +1,51 @@
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- if ne $adm.enforceDeletionGuard false }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "workspace-deletion-guard" "context" $) }}
+{{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
+{{- /*
+Blocks DELETE of a Workspace whose spec.deletionProtection is true. The guard
+applies to every caller including cluster administrators: the protection must be
+cleared (spec.deletionProtection=false) before deletion is admitted, preventing
+an accidental `kubectl delete workspace` from tearing down a tenant namespace.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["workspace.scclabs.dev"]
+      apiVersions: ["v1alpha1"]
+      operations: ["DELETE"]
+      resources: ["workspaces"]
+  matchConditions:
+  - name: not-manager-sa
+    expression: "request.userInfo.username != '{{ $managerSA }}'"
+  - name: not-system-garbage-collector
+    expression: >-
+      request.userInfo.username != 'system:serviceaccount:kube-system:generic-garbage-collector'
+  validations:
+  - expression: "!has(oldObject.spec.deletionProtection) || oldObject.spec.deletionProtection != true"
+    message: "Workspace deletion is protected: set spec.deletionProtection=false before deleting"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "workspace-deletion-guard-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions: ["Deny"]
+{{- end }}

@@ -1,0 +1,264 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package template
+
+import (
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+)
+
+func mustQuantity(t *testing.T, raw string) *resource.Quantity {
+	t.Helper()
+	q := resource.MustParse(raw)
+	return &q
+}
+
+func ptrDuration(d time.Duration) *metav1.Duration { return &metav1.Duration{Duration: d} }
+
+func fullDefaults(t *testing.T) *v1.WorkspaceTemplateDefaults {
+	t.Helper()
+	return &v1.WorkspaceTemplateDefaults{
+		Network: &v1.WorkspaceNetworkSpec{
+			IsolateCrossWorkspace: new(true),
+			EgressMode:            v1.EgressModeAllowlist,
+			EgressAllowDomains:    []string{"pypi.org", "huggingface.co"},
+			GatewayAccessMode:     "Shared",
+		},
+		Quota: &v1.WorkspaceQuota{
+			MaxPods:    200,
+			MaxStorage: mustQuantity(t, "2Ti"),
+			LimitRange: &v1.ContainerLimitRange{
+				DefaultCPU:           mustQuantity(t, "500m"),
+				DefaultRequestMemory: mustQuantity(t, "1Gi"),
+			},
+		},
+		Compute: &v1.WorkspaceComputeSpec{
+			DefaultQueue:       "ondemand",
+			InstanceTypePolicy: v1.InstanceTypePolicyStrict,
+			MaxExecutionTime:   ptrDuration(72 * time.Hour),
+			Spot: &v1.WorkspaceSpotQuota{
+				Enabled:          new(true),
+				MaxExecutionTime: ptrDuration(24 * time.Hour),
+			},
+		},
+		StoragePools:       []string{"fast-nvme"},
+		ResourcePools:      []string{"pool-a"},
+		DeletionProtection: new(true),
+		Lifecycle: &v1.WorkspaceLifecycleSpec{
+			FreezeAccessOnExpiry:   new(true),
+			GracePeriodAfterExpiry: ptrDuration(7 * 24 * time.Hour),
+		},
+	}
+}
+
+func TestMergeNilDefaultsReturnsCopy(t *testing.T) {
+	spec := v1.WorkspaceSpec{
+		DisplayName: "team-a",
+		Network:     v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
+	}
+	got := Merge(spec, nil)
+	if !equality.Semantic.DeepEqual(got, spec) {
+		t.Fatalf("Merge with nil defaults changed the spec: got %+v want %+v", got, spec)
+	}
+	got.Network.EgressAllowDomains = []string{"changed"}
+	if len(spec.Network.EgressAllowDomains) != 0 {
+		t.Fatalf("Merge result aliases the input spec")
+	}
+}
+
+func TestMergeInheritsUnsetWorkspaceFields(t *testing.T) {
+	def := fullDefaults(t)
+	got := Merge(v1.WorkspaceSpec{DisplayName: "team-a"}, def)
+
+	if got.Network.EgressMode != v1.EgressModeAllowlist {
+		t.Errorf("EgressMode = %q, want Allowlist", got.Network.EgressMode)
+	}
+	if !equality.Semantic.DeepEqual(got.Network.EgressAllowDomains, []string{"pypi.org", "huggingface.co"}) {
+		t.Errorf("EgressAllowDomains = %v", got.Network.EgressAllowDomains)
+	}
+	if got.Quota.MaxPods != 200 {
+		t.Errorf("Quota.MaxPods = %d, want 200", got.Quota.MaxPods)
+	}
+	if got.Quota.MaxStorage == nil || got.Quota.MaxStorage.Cmp(resource.MustParse("2Ti")) != 0 {
+		t.Errorf("Quota.MaxStorage = %v, want 2Ti", got.Quota.MaxStorage)
+	}
+	if got.Quota.LimitRange == nil || got.Quota.LimitRange.DefaultCPU.Cmp(resource.MustParse("500m")) != 0 {
+		t.Errorf("Quota.LimitRange.DefaultCPU = %v, want 500m", got.Quota.LimitRange)
+	}
+	if got.Compute == nil || got.Compute.DefaultQueue != "ondemand" {
+		t.Fatalf("Compute = %+v, want template compute", got.Compute)
+	}
+	if got.Compute.MaxExecutionTime == nil || got.Compute.MaxExecutionTime.Duration != 72*time.Hour {
+		t.Errorf("Compute.MaxExecutionTime = %v", got.Compute.MaxExecutionTime)
+	}
+	if got.Compute.Spot == nil || got.Compute.Spot.Enabled == nil || !*got.Compute.Spot.Enabled {
+		t.Errorf("Compute.Spot = %+v, want enabled", got.Compute.Spot)
+	}
+	if !equality.Semantic.DeepEqual(got.StoragePools, []string{"fast-nvme"}) {
+		t.Errorf("StoragePools = %v", got.StoragePools)
+	}
+	if !equality.Semantic.DeepEqual(got.ResourcePools, []string{"pool-a"}) {
+		t.Errorf("ResourcePools = %v", got.ResourcePools)
+	}
+	if got.DeletionProtection == nil || !*got.DeletionProtection {
+		t.Errorf("DeletionProtection = %v, want true", got.DeletionProtection)
+	}
+	if got.Lifecycle == nil || got.Lifecycle.GracePeriodAfterExpiry == nil ||
+		got.Lifecycle.GracePeriodAfterExpiry.Duration != 7*24*time.Hour {
+		t.Errorf("Lifecycle = %+v", got.Lifecycle)
+	}
+}
+
+func TestMergeWorkspaceFieldsWin(t *testing.T) {
+	def := fullDefaults(t)
+	spec := v1.WorkspaceSpec{
+		Network: v1.WorkspaceNetworkSpec{
+			IsolateCrossWorkspace: new(false),
+			EgressMode:            v1.EgressModeDenyAll,
+			EgressAllowCIDRs:      []string{"10.0.0.0/8"},
+		},
+		Quota: v1.WorkspaceQuota{
+			MaxPods: 10,
+			LimitRange: &v1.ContainerLimitRange{
+				MaxCPU: mustQuantity(t, "4"),
+			},
+		},
+		Compute: &v1.WorkspaceComputeSpec{
+			DefaultQueue:     "spot",
+			Spot:             &v1.WorkspaceSpotQuota{Enabled: new(false)},
+			MaxExecutionTime: ptrDuration(time.Hour),
+		},
+		StoragePools:       []string{"own-class"},
+		DeletionProtection: new(false),
+		Lifecycle: &v1.WorkspaceLifecycleSpec{
+			FreezeAccessOnExpiry: new(false),
+		},
+	}
+	got := Merge(spec, def)
+
+	if *got.Network.IsolateCrossWorkspace {
+		t.Errorf("IsolateCrossWorkspace = true, want explicit false")
+	}
+	if got.Network.EgressMode != v1.EgressModeDenyAll {
+		t.Errorf("EgressMode = %q, want DenyAll", got.Network.EgressMode)
+	}
+	if !equality.Semantic.DeepEqual(got.Network.EgressAllowDomains, []string{"pypi.org", "huggingface.co"}) {
+		t.Errorf("EgressAllowDomains = %v, want inherited template domains", got.Network.EgressAllowDomains)
+	}
+	if got.Quota.MaxPods != 10 {
+		t.Errorf("Quota.MaxPods = %d, want explicit 10", got.Quota.MaxPods)
+	}
+	// LimitRange merges per field: MaxCPU explicit, DefaultCPU/DefaultRequestMemory inherited.
+	if got.Quota.LimitRange.MaxCPU.Cmp(resource.MustParse("4")) != 0 {
+		t.Errorf("LimitRange.MaxCPU = %v, want 4", got.Quota.LimitRange.MaxCPU)
+	}
+	if got.Quota.LimitRange.DefaultCPU == nil || got.Quota.LimitRange.DefaultCPU.Cmp(resource.MustParse("500m")) != 0 {
+		t.Errorf("LimitRange.DefaultCPU = %v, want inherited 500m", got.Quota.LimitRange.DefaultCPU)
+	}
+	if got.Compute.DefaultQueue != "spot" {
+		t.Errorf("Compute.DefaultQueue = %q, want spot", got.Compute.DefaultQueue)
+	}
+	if got.Compute.MaxExecutionTime.Duration != time.Hour {
+		t.Errorf("Compute.MaxExecutionTime = %v, want 1h", got.Compute.MaxExecutionTime)
+	}
+	if got.Compute.Spot.Enabled == nil || *got.Compute.Spot.Enabled {
+		t.Errorf("Compute.Spot.Enabled = %v, want explicit false", got.Compute.Spot.Enabled)
+	}
+	if got.Compute.Spot.MaxExecutionTime == nil || got.Compute.Spot.MaxExecutionTime.Duration != 24*time.Hour {
+		t.Errorf("Compute.Spot.MaxExecutionTime = %v, want inherited 24h", got.Compute.Spot.MaxExecutionTime)
+	}
+	if !equality.Semantic.DeepEqual(got.StoragePools, []string{"own-class"}) {
+		t.Errorf("StoragePools = %v, want explicit own-class", got.StoragePools)
+	}
+	if got.DeletionProtection == nil || *got.DeletionProtection {
+		t.Errorf("DeletionProtection = %v, want explicit false", got.DeletionProtection)
+	}
+	if got.Lifecycle.FreezeAccessOnExpiry == nil || *got.Lifecycle.FreezeAccessOnExpiry {
+		t.Errorf("Lifecycle.FreezeAccessOnExpiry = %v, want explicit false", got.Lifecycle.FreezeAccessOnExpiry)
+	}
+	if got.Lifecycle.GracePeriodAfterExpiry == nil {
+		t.Errorf("Lifecycle.GracePeriodAfterExpiry not inherited")
+	}
+}
+
+func TestMergeDoesNotMutateInputs(t *testing.T) {
+	def := fullDefaults(t)
+	spec := v1.WorkspaceSpec{
+		Quota:   v1.WorkspaceQuota{MaxPods: 0, LimitRange: &v1.ContainerLimitRange{MaxMemory: mustQuantity(t, "8Gi")}},
+		Compute: &v1.WorkspaceComputeSpec{Spot: &v1.WorkspaceSpotQuota{}},
+		Network: v1.WorkspaceNetworkSpec{EgressAllowDomains: []string{"corp.example.com"}},
+	}
+	defCopy := def.DeepCopy()
+	specCopy := spec.DeepCopy()
+
+	got := Merge(spec, def)
+	if !equality.Semantic.DeepEqual(def, defCopy) {
+		t.Fatalf("Merge mutated template defaults: %+v", def)
+	}
+	if !equality.Semantic.DeepEqual(spec, *specCopy) {
+		t.Fatalf("Merge mutated workspace spec: %+v", spec)
+	}
+
+	// The result must not alias template-owned objects.
+	*got.Quota.LimitRange.DefaultCPU = resource.MustParse("7")
+	got.StoragePools[0] = "mutated"
+	got.Lifecycle.GracePeriodAfterExpiry.Duration = 0
+	if def.Quota.LimitRange.DefaultCPU.Cmp(resource.MustParse("500m")) != 0 {
+		t.Errorf("result aliases template LimitRange")
+	}
+	if def.StoragePools[0] != "fast-nvme" {
+		t.Errorf("result aliases template StoragePools")
+	}
+	if def.Lifecycle.GracePeriodAfterExpiry.Duration != 7*24*time.Hour {
+		t.Errorf("result aliases template Lifecycle")
+	}
+	if got.Network.EgressAllowDomains[0] != "corp.example.com" {
+		t.Errorf("explicit EgressAllowDomains lost: %v", got.Network.EgressAllowDomains)
+	}
+}
+
+func TestMergeDeterministic(t *testing.T) {
+	def := fullDefaults(t)
+	spec := v1.WorkspaceSpec{DisplayName: "team-a"}
+	first := Merge(spec, def)
+	second := Merge(spec, def)
+	if !equality.Semantic.DeepEqual(first, second) {
+		t.Fatalf("Merge is not deterministic")
+	}
+}
+
+func TestMergeZeroValueDefaultsKeepsSpec(t *testing.T) {
+	spec := v1.WorkspaceSpec{
+		Quota: v1.WorkspaceQuota{MaxPods: 5},
+	}
+	got := Merge(spec, &v1.WorkspaceTemplateDefaults{})
+	if got.Quota.MaxPods != 5 {
+		t.Errorf("Quota.MaxPods = %d, want 5", got.Quota.MaxPods)
+	}
+	if got.Compute != nil {
+		t.Errorf("Compute = %+v, want nil", got.Compute)
+	}
+	if got.Lifecycle != nil || got.DeletionProtection != nil {
+		t.Errorf("unexpected inherited lifecycle/deletionProtection")
+	}
+}

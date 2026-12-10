@@ -32,6 +32,10 @@ import (
 )
 
 const (
+	// schemeHTTP and schemeHTTPS are the accepted URL schemes for platform proxy and
+	// monitoring endpoints.
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
 	// ConfigMapName holds the platform config under key ConfigKey.
 	ConfigMapName = "workspace-platform"
 	ConfigKey     = "config.yaml"
@@ -231,6 +235,28 @@ func ParsePortRange(raw string) (start, end int, err error) {
 	return start, start, nil
 }
 
+// EgressProfile is a platform-defined, Tier 0-owned named egress allowlist group
+// optionally paired with a corporate HTTP proxy template. Tenants only reference
+// profiles by name from NamespaceNetwork.spec.egressProfiles.
+type EgressProfile struct {
+	// Domains lists outbound DNS names or wildcard patterns (e.g. "*.hf.co")
+	// enforced through CiliumNetworkPolicy toFQDNs.
+	Domains []string `json:"domains,omitempty"`
+	// CIDRs lists outbound IP/CIDR blocks allowed when the profile is referenced.
+	CIDRs []string `json:"cidrs,omitempty"`
+	// Ports optionally restricts CIDRs to the listed TCP destination ports.
+	Ports []int32 `json:"ports,omitempty"`
+	// HTTPProxy is the proxy URL injected as HTTP_PROXY/HTTPS_PROXY when a
+	// NamespaceNetwork opts in via spec.injectProxy.
+	HTTPProxy string `json:"httpProxy,omitempty"`
+	// NoProxy is injected as NO_PROXY and should list cluster-internal suffixes
+	// (e.g. ".svc,.cluster.local") plus bypassed CIDRs.
+	NoProxy string `json:"noProxy,omitempty"`
+}
+
+// maxEgressProfilePorts bounds the port list of a single egress profile.
+const maxEgressProfilePorts = 16
+
 // Network configures workspace isolation.
 type Network struct {
 	// SystemNamespaces may always reach workspace pods (ingress controller, monitoring).
@@ -277,6 +303,10 @@ type Network struct {
 	// When empty, it is automatically derived from
 	// instanceTypes.rdma.annotations["k8s.v1.cni.cncf.io/networks"].
 	RoCEPolicyFor []string `json:"rocePolicyFor,omitempty"`
+	// EgressProfiles defines platform-owned named egress allowlist groups
+	// referenced by NamespaceNetwork.spec.egressProfiles. Only Tier 0
+	// (workspace-platform ConfigMap) may define them.
+	EgressProfiles map[string]EgressProfile `json:"egressProfiles,omitempty"`
 }
 
 // DefaultQuota configures platform-wide default namespace ResourceQuota object
@@ -305,10 +335,28 @@ type CSIConfigMaskRule struct {
 	MaskFileName string `json:"maskFileName,omitempty"`
 }
 
-// StorageConfig configures project trash retention defaults and CSI credential-masking rules.
+// StorageConfig configures project trash retention defaults, CSI credential-masking
+// rules, and the read-only shared dataset catalog.
 type StorageConfig struct {
 	DefaultTrashRetention string              `json:"defaultTrashRetention,omitempty"`
 	CSIConfigMasks        []CSIConfigMaskRule `json:"csiConfigMasks,omitempty"`
+	// SharedDatasets lists read-only platform datasets distributable to tenants.
+	SharedDatasets []SharedDatasetConfig `json:"sharedDatasets,omitempty"`
+}
+
+// SharedDatasetConfig declares a read-only platform dataset and the storage
+// pool it is projected from into tenant Namespaces.
+type SharedDatasetConfig struct {
+	// Name is the catalog name tenants reference from NamespaceStorage.
+	Name string `json:"name"`
+	// StorageClassName selects the platform storage pool backing the dataset.
+	StorageClassName string `json:"storageClassName,omitempty"`
+	// VolumeHandle identifies the pre-provisioned volume or CSI handle.
+	VolumeHandle string `json:"volumeHandle,omitempty"`
+	// Size is the advertised dataset size (e.g. "10Ti").
+	Size string `json:"size,omitempty"`
+	// AccessMode is restricted to read-only modes (defaults to ReadOnlyMany).
+	AccessMode string `json:"accessMode,omitempty"`
 }
 
 // Storage is an alias for StorageConfig preserved for caller compatibility.
@@ -329,6 +377,52 @@ type IntegrationsConfig struct {
 	OverlayNRI bool `json:"overlayNRI,omitempty"`
 	// MetricsTenant enables scclabs/observability MetricsTenant CR projection.
 	MetricsTenant bool `json:"metricsTenant,omitempty"`
+	// GatewayAPI enables Gateway API tenant isolation (ReferenceGrant projection
+	// and HTTPRoute hostname/parentRef guards).
+	GatewayAPI bool `json:"gatewayAPI,omitempty"`
+	// IdleReaper enables the optional idle GPU reaper that queries Prometheus/DCGM.
+	IdleReaper bool `json:"idleReaper,omitempty"`
+	// KueueProvisioning enables Kueue ProvisioningRequest admission check passthrough.
+	KueueProvisioning bool `json:"kueueProvisioning,omitempty"`
+}
+
+// IdleReaperConfig configures the optional idle GPU reaper endpoints (F6 phase two).
+type IdleReaperConfig struct {
+	// PrometheusURL is the Prometheus/DCGM query endpoint used for utilization sampling.
+	PrometheusURL string `json:"prometheusURL,omitempty"`
+	// GPUUtilizationMetric overrides the utilization metric name.
+	GPUUtilizationMetric string `json:"gpuUtilizationMetric,omitempty"`
+	// QueryTimeout is the per-sample query timeout (Go duration, defaults to 10s).
+	QueryTimeout string `json:"queryTimeout,omitempty"`
+}
+
+// NodeConditionMatcher matches a Node status condition marking the node unhealthy.
+type NodeConditionMatcher struct {
+	// Type is the Node condition type (e.g. GpuXidError).
+	Type string `json:"type"`
+	// Status is the condition status to match (defaults to True).
+	Status string `json:"status,omitempty"`
+	// Reason optionally narrows the match to a condition reason.
+	Reason string `json:"reason,omitempty"`
+}
+
+// ResourcePoolConfig configures node hardware health awareness for physical capacity.
+type ResourcePoolConfig struct {
+	// UnhealthyNodeConditions lists Node conditions whose presence excludes a node
+	// from sellable pool capacity (and optionally taints it).
+	UnhealthyNodeConditions []NodeConditionMatcher `json:"unhealthyNodeConditions,omitempty"`
+	// UnhealthyNodeLabels lists node label key/value pairs marking a node unhealthy.
+	UnhealthyNodeLabels map[string]string `json:"unhealthyNodeLabels,omitempty"`
+	// AutoTaintUnhealthy adds a NoSchedule taint to unhealthy nodes when true.
+	AutoTaintUnhealthy bool `json:"autoTaintUnhealthy,omitempty"`
+}
+
+// LifecycleConfig configures tenant lifecycle defaults applied when the
+// Workspace does not set the corresponding field explicitly.
+type LifecycleConfig struct {
+	// DefaultDeletionProtection is applied to Workspaces that leave
+	// spec.deletionProtection unset.
+	DefaultDeletionProtection bool `json:"defaultDeletionProtection,omitempty"`
 }
 
 // SecurityConfig configures admission trust boundaries and shared-resource protections.
@@ -505,6 +599,9 @@ type Config struct {
 	Observability   Observability         `json:"observability,omitzero"`
 	SharedResources SharedResourcesConfig `json:"sharedResources,omitzero"`
 	GPU             GPUConfig             `json:"gpu,omitzero"`
+	ResourcePool    ResourcePoolConfig    `json:"resourcePool,omitzero"`
+	IdleReaper      IdleReaperConfig      `json:"idleReaper,omitzero"`
+	Lifecycle       LifecycleConfig       `json:"lifecycle,omitzero"`
 
 	netCache *parsedNetworkCache
 }
@@ -929,6 +1026,12 @@ func validateAllConfigSections(c *Config) error {
 	if err := validateSharedResources(&c.SharedResources); err != nil {
 		return err
 	}
+	if err := validateResourcePoolConfig(&c.ResourcePool); err != nil {
+		return err
+	}
+	if err := validateIdleReaperConfig(&c.IdleReaper); err != nil {
+		return err
+	}
 	return validateGPUConfig(&c.GPU)
 }
 
@@ -970,6 +1073,9 @@ func hasUnsafePathSegment(p string) bool {
 }
 
 func validateStorageConfig(s *StorageConfig) error {
+	if err := validateSharedDatasets(s.SharedDatasets); err != nil {
+		return err
+	}
 	for i := range s.CSIConfigMasks {
 		r := &s.CSIConfigMasks[i]
 		r.Provisioner = strings.TrimSpace(r.Provisioner)
@@ -1200,8 +1306,168 @@ func validateGPUConfig(g *GPUConfig) error {
 	return nil
 }
 
+// validateEgressProfiles validates the Tier 0 egress profile catalog. Profile
+// names are DNS labels so they can be projected onto Namespace labels.
+func validateEgressProfiles(profiles map[string]EgressProfile) error {
+	proxyOwner := ""
+	for name, profile := range profiles {
+		field := "network.egressProfiles." + name
+		if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
+			return fmt.Errorf("%s: profile name %q: %s", field, name, errs[0])
+		}
+		for i, raw := range profile.Domains {
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				return fmt.Errorf("%s.domains[%d]: must not be empty", field, i)
+			}
+			if strings.ContainsAny(v, " \t\r\n/") {
+				return fmt.Errorf("%s.domains[%d] %q: must be a DNS name or wildcard pattern", field, i, raw)
+			}
+			profile.Domains[i] = v
+		}
+		if err := validateCIDRSlice(field+".cidrs", profile.CIDRs); err != nil {
+			return err
+		}
+		if len(profile.Ports) > maxEgressProfilePorts {
+			return fmt.Errorf("%s.ports has %d entries; max is %d", field, len(profile.Ports), maxEgressProfilePorts)
+		}
+		seenPorts := make(map[int32]struct{}, len(profile.Ports))
+		for i, port := range profile.Ports {
+			if port < 1 || port > 65535 {
+				return fmt.Errorf("%s.ports[%d]: port %d must be between 1 and 65535", field, i, port)
+			}
+			if _, dup := seenPorts[port]; dup {
+				return fmt.Errorf("%s.ports[%d]: duplicate port %d", field, i, port)
+			}
+			seenPorts[port] = struct{}{}
+		}
+		if len(profile.Ports) > 0 && len(profile.CIDRs) == 0 {
+			return fmt.Errorf("%s.ports requires at least one cidr", field)
+		}
+		profile.HTTPProxy = strings.TrimSpace(profile.HTTPProxy)
+		profile.NoProxy = strings.TrimSpace(profile.NoProxy)
+		if profile.HTTPProxy != "" {
+			u, err := url.Parse(profile.HTTPProxy)
+			if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
+				return fmt.Errorf("%s.httpProxy %q: must be an absolute http(s) URL", field, profile.HTTPProxy)
+			}
+			if proxyOwner != "" {
+				return fmt.Errorf(
+					"%s.httpProxy: profiles %q and %q both define httpProxy; a namespace may reference only one proxy profile",
+					field, proxyOwner, name,
+				)
+			}
+			proxyOwner = name
+		}
+		profiles[name] = profile
+	}
+	return nil
+}
+
+// validateSharedDatasets validates the read-only shared dataset catalog.
+func validateSharedDatasets(datasets []SharedDatasetConfig) error {
+	seen := make(map[string]struct{}, len(datasets))
+	for i := range datasets {
+		d := &datasets[i]
+		d.Name = strings.TrimSpace(d.Name)
+		d.StorageClassName = strings.TrimSpace(d.StorageClassName)
+		d.VolumeHandle = strings.TrimSpace(d.VolumeHandle)
+		d.Size = strings.TrimSpace(d.Size)
+		d.AccessMode = strings.TrimSpace(d.AccessMode)
+		field := fmt.Sprintf("storage.sharedDatasets[%d]", i)
+		if errs := validation.IsDNS1123Label(d.Name); len(errs) > 0 {
+			return fmt.Errorf("%s.name %q: %s", field, d.Name, errs[0])
+		}
+		if _, dup := seen[d.Name]; dup {
+			return fmt.Errorf("%s.name %q: duplicate dataset", field, d.Name)
+		}
+		seen[d.Name] = struct{}{}
+		if d.StorageClassName == "" || d.VolumeHandle == "" {
+			return fmt.Errorf("%s: storageClassName and volumeHandle are required", field)
+		}
+		if d.Size != "" {
+			if _, err := resource.ParseQuantity(d.Size); err != nil {
+				return fmt.Errorf("%s.size %q: %w", field, d.Size, err)
+			}
+		}
+		if d.AccessMode == "" {
+			d.AccessMode = "ReadOnlyMany"
+		}
+		if d.AccessMode != "ReadOnlyMany" && d.AccessMode != "ReadOnlyOnce" {
+			return fmt.Errorf("%s.accessMode %q: shared datasets must be ReadOnlyMany or ReadOnlyOnce", field, d.AccessMode)
+		}
+	}
+	return nil
+}
+
+// validateResourcePoolConfig validates node health matchers.
+func validateResourcePoolConfig(rp *ResourcePoolConfig) error {
+	for i := range rp.UnhealthyNodeConditions {
+		c := &rp.UnhealthyNodeConditions[i]
+		c.Type = strings.TrimSpace(c.Type)
+		c.Status = strings.TrimSpace(c.Status)
+		c.Reason = strings.TrimSpace(c.Reason)
+		if c.Type == "" || strings.ContainsAny(c.Type, " \t\r\n") {
+			return fmt.Errorf("resourcePool.unhealthyNodeConditions[%d].type %q is invalid", i, c.Type)
+		}
+		if c.Status == "" {
+			c.Status = string(corev1.ConditionTrue)
+		}
+		switch corev1.ConditionStatus(c.Status) {
+		case corev1.ConditionTrue, corev1.ConditionFalse, corev1.ConditionUnknown:
+		default:
+			return fmt.Errorf(
+				"resourcePool.unhealthyNodeConditions[%d].status %q: must be True, False, or Unknown", i, c.Status,
+			)
+		}
+	}
+	seen := make(map[string]struct{}, len(rp.UnhealthyNodeLabels))
+	for key, val := range rp.UnhealthyNodeLabels {
+		if errs := validation.IsQualifiedName(key); len(errs) > 0 {
+			return fmt.Errorf("resourcePool.unhealthyNodeLabels %q: %s", key, errs[0])
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("resourcePool.unhealthyNodeLabels %q: duplicate label key", key)
+		}
+		seen[key] = struct{}{}
+		if errs := validation.IsValidLabelValue(val); len(errs) > 0 {
+			return fmt.Errorf("resourcePool.unhealthyNodeLabels[%q] %q: %s", key, val, errs[0])
+		}
+	}
+	return nil
+}
+
+// validateIdleReaperConfig validates the optional idle reaper endpoint settings.
+func validateIdleReaperConfig(r *IdleReaperConfig) error {
+	r.PrometheusURL = strings.TrimSpace(r.PrometheusURL)
+	r.GPUUtilizationMetric = strings.TrimSpace(r.GPUUtilizationMetric)
+	r.QueryTimeout = strings.TrimSpace(r.QueryTimeout)
+	if r.PrometheusURL != "" {
+		u, err := url.Parse(r.PrometheusURL)
+		if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
+			return fmt.Errorf("idleReaper.prometheusURL %q: must be an absolute http(s) URL", r.PrometheusURL)
+		}
+	}
+	if r.GPUUtilizationMetric == "" {
+		r.GPUUtilizationMetric = DefaultIdleReaperMetric
+	}
+	if r.QueryTimeout == "" {
+		r.QueryTimeout = "10s"
+	}
+	if d, err := time.ParseDuration(r.QueryTimeout); err != nil || d <= 0 {
+		return fmt.Errorf("idleReaper.queryTimeout %q: must be a positive duration", r.QueryTimeout)
+	}
+	return nil
+}
+
+// DefaultIdleReaperMetric is the default DCGM utilization metric queried by the idle reaper.
+const DefaultIdleReaperMetric = "DCGM_FI_DEV_GPU_UTIL"
+
 func validateNetworkConfig(n *Network) error {
 	if err := validateDNSLabelSlice("network.reservedNamespaces", n.ReservedNamespaces); err != nil {
+		return err
+	}
+	if err := validateEgressProfiles(n.EgressProfiles); err != nil {
 		return err
 	}
 	for i := range n.IntranetCIDRs {
@@ -1468,7 +1734,7 @@ func (o *Observability) normalize() error {
 			continue
 		}
 		u, err := url.Parse(v)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" ||
 			u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 			return fmt.Errorf("%s must be an absolute http(s) URL without query, fragment or userinfo, got %q", f.name, *f.val)
 		}

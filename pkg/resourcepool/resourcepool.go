@@ -18,6 +18,56 @@ const (
 	milliCore = int64(1000)
 )
 
+// NodeHardwareUnhealthy reports whether node is flagged hardware-degraded by the
+// ResourcePool health check, either through a matching Node condition or a
+// matching Node label. A nil health check never flags a node.
+func NodeHardwareUnhealthy(node *corev1.Node, hc *v1.ResourcePoolHealthCheck) bool {
+	if node == nil || hc == nil {
+		return false
+	}
+	for i := range hc.UnhealthyNodeConditions {
+		matcher := hc.UnhealthyNodeConditions[i]
+		want := matcher.Status
+		if want == "" {
+			want = string(corev1.ConditionTrue)
+		}
+		for _, cond := range node.Status.Conditions {
+			if cond.Type == corev1.NodeConditionType(matcher.Type) && string(cond.Status) == want {
+				return true
+			}
+		}
+	}
+	for key, want := range hc.UnhealthyNodeLabels {
+		if got, ok := node.Labels[key]; ok && got == want {
+			return true
+		}
+	}
+	return false
+}
+
+// NodeHardwareUnhealthyTaint returns the NoSchedule taint applied to unhealthy nodes
+// when autoTaintUnhealthy is enabled.
+func NodeHardwareUnhealthyTaint() v1.ResourcePoolTaint {
+	return v1.ResourcePoolTaint{
+		Key:    naming.TaintHardwareUnhealthy,
+		Value:  "true",
+		Effect: string(corev1.TaintEffectNoSchedule),
+	}
+}
+
+// NodeExcludedFromSchedulable reports whether node must be treated as hardware
+// unavailable for pool capacity accounting: either the pool health check flags it
+// or it already carries the operator-managed hardware-unhealthy taint.
+func NodeExcludedFromSchedulable(node *corev1.Node, hc *v1.ResourcePoolHealthCheck) bool {
+	if node == nil {
+		return true
+	}
+	if instancetype.NodeHasTaintKey(node, naming.TaintHardwareUnhealthy) {
+		return true
+	}
+	return NodeHardwareUnhealthy(node, hc)
+}
+
 // ParseManagedPoolTaints decodes the per-pool taint ownership JSON annotation on a Node.
 func ParseManagedPoolTaints(raw string) map[string][]v1.ResourcePoolTaint {
 	if strings.TrimSpace(raw) == "" {

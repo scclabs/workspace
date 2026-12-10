@@ -44,6 +44,7 @@ const (
 	NameAccess        = "access"
 	NameRegistry      = "registry"
 	NameObservability = "observability"
+	NameStorage       = "storage"
 
 	// MetricsCardinalityFull exports all per-family workspace/queue gauges.
 	MetricsCardinalityFull = "full"
@@ -60,6 +61,7 @@ var allControllerNames = []string{
 	NameAccess,
 	NameRegistry,
 	NameObservability,
+	NameStorage,
 }
 
 // DefaultControllersCSV returns all supported controller module names joined by commas.
@@ -117,6 +119,7 @@ func ParseControllers(raw string, flagSet, enableResourcePool bool) (map[string]
 		enabled[NameNetwork] = true
 		enabled[NameQuota] = true
 		enabled[NameQueue] = true
+		enabled[NameStorage] = true
 	}
 	if !enableResourcePool {
 		enabled[NameResourcePool] = false
@@ -166,6 +169,10 @@ func BuildManagerCacheOptions(
 	}
 	if enabledControllers[NameWorkspace] || enabledControllers[NameAccess] {
 		byObject[&rbacv1.RoleBinding{}] = managed
+	}
+	if enabledControllers[NameStorage] || enabledControllers[NameWorkspace] {
+		// Only operator-projected claims are watched; tenant claims stay out of the cache.
+		byObject[&corev1.PersistentVolumeClaim{}] = managed
 	}
 	if enabledControllers[NameRegistry] || enabledControllers[NameWorkspace] {
 		// Keep Secret .Data untouched for managed registry credentials and mirroring;

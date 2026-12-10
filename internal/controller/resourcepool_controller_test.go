@@ -727,3 +727,117 @@ func TestResourcePoolPodsOnNodeDoesNotFallbackOnArbitraryErrors(t *testing.T) {
 		t.Fatalf("expected 1 list call without full-cluster fallback on non-index error, got %d", fc.listCalls)
 	}
 }
+
+func TestResourcePoolHealthCheckExcludesAndAutoTaintsUnhealthyNodes(t *testing.T) {
+	s := newControllerTestScheme(t)
+	unhealthy := newResourcePoolHealthTestNode("health-node-xid", corev1.ConditionTrue)
+	healthy := newResourcePoolHealthTestNode("health-node-ok", corev1.ConditionFalse)
+	// An administrator taint must survive the managed taint lifecycle.
+	healthy.Spec.Taints = []corev1.Taint{{Key: "admin-custom", Value: "keep", Effect: corev1.TaintEffectNoSchedule}}
+	healthy.Status.Allocatable[instancetype.ResourceGPU] = resource.MustParse("8")
+
+	pool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "health-pool"},
+		Spec: v1.ResourcePoolSpec{
+			NodeSelector: map[string]string{"pool": "health"},
+			HealthCheck: &v1.ResourcePoolHealthCheck{
+				UnhealthyNodeConditions: []v1.ResourcePoolNodeCondition{{Type: "XidError"}},
+				AutoTaintUnhealthy:      new(true),
+			},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(s).
+		WithStatusSubresource(&v1.ResourcePool{}).
+		WithObjects(unhealthy, healthy, pool).Build()
+	r := &ResourcePoolReconciler{
+		Client:     fc,
+		Accounting: NewNodeAccountingStore(),
+		Recorder:   events.NewFakeRecorder(32),
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: "health-pool"}}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	gotNode := &corev1.Node{}
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: "health-node-xid"}, gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if !instancetype.NodeHasTaintKey(gotNode, naming.TaintHardwareUnhealthy) {
+		t.Fatalf("expected hardware-unhealthy taint on degraded node, got %+v", gotNode.Spec.Taints)
+	}
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: "health-node-ok"}, gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if instancetype.NodeHasTaintKey(gotNode, naming.TaintHardwareUnhealthy) {
+		t.Fatalf("healthy node must not be tainted")
+	}
+	if !instancetype.NodeHasTaintKey(gotNode, "admin-custom") {
+		t.Fatalf("administrator taint was removed: %+v", gotNode.Spec.Taints)
+	}
+
+	gotPool := &v1.ResourcePool{}
+	if err := fc.Get(context.Background(), req.NamespacedName, gotPool); err != nil {
+		t.Fatal(err)
+	}
+	if gotPool.Status.UnhealthyNodes != 1 {
+		t.Fatalf("status.unhealthyNodes = %d, want 1", gotPool.Status.UnhealthyNodes)
+	}
+	if len(gotPool.Status.UnhealthyNodeNames) != 1 || gotPool.Status.UnhealthyNodeNames[0] != "health-node-xid" {
+		t.Fatalf("status.unhealthyNodeNames = %v", gotPool.Status.UnhealthyNodeNames)
+	}
+	if gotPool.Status.SchedulableNodes != 1 {
+		t.Fatalf("status.schedulableNodes = %d, want 1 healthy node", gotPool.Status.SchedulableNodes)
+	}
+	if gotPool.Status.Phase != phaseDegraded {
+		t.Fatalf("status.phase = %q, want Degraded", gotPool.Status.Phase)
+	}
+
+	// Recovery clears the managed taint again while leaving the admin taint intact.
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: "health-node-xid"}, gotNode); err != nil {
+		t.Fatal(err)
+	}
+	for i := range gotNode.Status.Conditions {
+		if gotNode.Status.Conditions[i].Type == "XidError" {
+			gotNode.Status.Conditions[i].Status = corev1.ConditionFalse
+		}
+	}
+	if err := fc.Status().Update(context.Background(), gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile after recovery: %v", err)
+	}
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: "health-node-xid"}, gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if instancetype.NodeHasTaintKey(gotNode, naming.TaintHardwareUnhealthy) {
+		t.Fatalf("expected hardware-unhealthy taint removed after recovery, got %+v", gotNode.Spec.Taints)
+	}
+	if err := fc.Get(context.Background(), req.NamespacedName, gotPool); err != nil {
+		t.Fatal(err)
+	}
+	if gotPool.Status.UnhealthyNodes != 0 || len(gotPool.Status.UnhealthyNodeNames) != 0 {
+		t.Fatalf("unhealthy status not cleared: %+v", gotPool.Status)
+	}
+}
+
+func newResourcePoolHealthTestNode(name string, xid corev1.ConditionStatus) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: map[string]string{"pool": "health", naming.LabelGPUProduct: "NVIDIA-H800"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("64"),
+				corev1.ResourceMemory:    resource.MustParse("512Gi"),
+				instancetype.ResourceGPU: resource.MustParse("8"),
+			},
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+				{Type: "XidError", Status: xid},
+			},
+		},
+	}
+}

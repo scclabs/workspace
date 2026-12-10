@@ -40,6 +40,24 @@ integrations:
   ## Agent Sandbox CRDs (agents.x-k8s.io, extensions.agents.x-k8s.io).
   agents:
     enabled: false
+  ## Gateway API tenant isolation (gateway.networking.k8s.io). When enabled (and
+  ## platform.config.gateway.name/namespace plus platform.config.ingress.domain are
+  ## set) the chart renders the <fullname>-httproute-policy VAP (tenant HTTPRoute
+  ## hostnames scoped to *.<namespace>.<ingress.domain> and parentRefs limited to the
+  ## platform Gateway) plus aggregated HTTPRoute/GRPCRoute RBAC, and sets
+  ## platform.config.integrations.gatewayAPI so NamespaceNetwork projects a
+  ## tenant-namespace ReferenceGrant for the platform Gateway.
+  gatewayAPI:
+    enabled: false
+  ## Idle GPU reaper (F6 phase two). Sets platform.config.integrations.idleReaper;
+  ## endpoints are configured under platform.config.idleReaper (prometheusURL,
+  ## gpuUtilizationMetric, queryTimeout).
+  idleReaper:
+    enabled: false
+  ## Kueue ProvisioningRequest admission check passthrough. Sets
+  ## platform.config.integrations.kueueProvisioning.
+  kueueProvisioning:
+    enabled: false
 
 ## Kueue queue/cohort/flavor projection (null inherits profile: true for ai, false for basic).
 kueue:
@@ -62,6 +80,7 @@ controllers:
   access: true
   registry: true
   observability: true
+  storage: true
 
 ## String to partially override chart.fullname template (will maintain the release name)
 ##

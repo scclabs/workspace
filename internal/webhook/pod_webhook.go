@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"path"
 	"slices"
@@ -49,11 +50,14 @@ import (
 )
 
 const (
-	labelKueueQueueName      = "kueue.x-k8s.io/queue-name"
-	labelWorkloadRole        = "devbox.scclabs.dev/workload-role"
-	workloadRoleHelper       = "helper"
-	devBoxMetadataPrefix     = "devbox.scclabs.dev/"
-	kindJob                  = "Job"
+	labelKueueQueueName  = "kueue.x-k8s.io/queue-name"
+	labelWorkloadRole    = "devbox.scclabs.dev/workload-role"
+	workloadRoleHelper   = "helper"
+	devBoxMetadataPrefix = "devbox.scclabs.dev/"
+	kindJob              = "Job"
+	// minDefaultJobTTLSeconds is the floor for a Namespace-projected default
+	// batch/v1 Job ttlSecondsAfterFinished.
+	minDefaultJobTTLSeconds  = 60
 	kindCronJob              = "CronJob"
 	kindJobSet               = "JobSet"
 	kindTrainJob             = "TrainJob"
@@ -256,6 +260,9 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 
 	origSnap := snapshotPod(pod)
 	changed := applyTenantPodBaseline(pod, trusted, cfg)
+	if applyEgressProxyEnv(pod, nsInfo.egressProxyProfile, cfg) {
+		changed = true
+	}
 	if len(cfg.Storage.CSIConfigMasks) > 0 {
 		csiChanged, csiErr := maskCSIConfigMounts(ctx, m.Client, catReader, nsName, pod, cfg.Storage.CSIConfigMasks, &m.pvcCache)
 		if csiErr != nil {
@@ -1663,6 +1670,12 @@ type admissionNamespaceInfo struct {
 	defaultInstanceType string
 	maxExecTimeOnDemand string
 	maxExecTimeSpot     string
+	// egressProxyProfile names the platform egress profile whose httpProxy is
+	// injected into Pods (workspace.scclabs.dev/egress-proxy-profile).
+	egressProxyProfile string
+	// defaultJobTTL carries the Namespace default spec.ttlSecondsAfterFinished
+	// for batch/v1 Jobs (workspace.scclabs.dev/default-job-ttl).
+	defaultJobTTL int32
 }
 
 // lookupNamespaceAdmission resolves admission defaults purely from the target
@@ -1706,13 +1719,84 @@ func lookupNamespaceAdmission(
 	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeSpot])); ok {
 		maxExecSpot = strconv.FormatInt(secs, 10)
 	}
+	var defaultJobTTL int32
+	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultJobTTL])); ok &&
+		secs >= minDefaultJobTTLSeconds && secs <= math.MaxInt32 {
+		defaultJobTTL = int32(secs)
+	}
 	return &admissionNamespaceInfo{
 		ns:                  ns,
 		defaultQueue:        defQueue,
 		defaultInstanceType: strings.TrimSpace(ns.Labels[naming.LabelDefaultInstanceType]),
 		maxExecTimeOnDemand: maxExecOnDemand,
 		maxExecTimeSpot:     maxExecSpot,
+		egressProxyProfile:  strings.TrimSpace(ns.Labels[naming.LabelEgressProxyProfile]),
+		defaultJobTTL:       defaultJobTTL,
 	}, false, nil
+}
+
+// egressProxyEnvVars returns the proxy env defaults for a platform egress
+// profile, or nil when the profile is unknown or defines no httpProxy.
+func egressProxyEnvVars(profile string, cfg *platform.Config) []corev1.EnvVar {
+	profile = strings.TrimSpace(profile)
+	if profile == "" || cfg == nil {
+		return nil
+	}
+	p, ok := cfg.Network.EgressProfiles[profile]
+	if !ok || strings.TrimSpace(p.HTTPProxy) == "" {
+		return nil
+	}
+	env := []corev1.EnvVar{
+		{Name: "HTTP_PROXY", Value: p.HTTPProxy},
+		{Name: "HTTPS_PROXY", Value: p.HTTPProxy},
+	}
+	if noProxy := strings.TrimSpace(p.NoProxy); noProxy != "" {
+		env = append(env, corev1.EnvVar{Name: "NO_PROXY", Value: noProxy})
+	}
+	return env
+}
+
+// applyEgressProxyEnv injects the platform egress proxy defaults into Pod
+// containers that do not declare the same variable explicitly, so tenant values
+// always win. It returns whether the Pod was mutated.
+func applyEgressProxyEnv(pod *corev1.Pod, profile string, cfg *platform.Config) bool {
+	defaults := egressProxyEnvVars(profile, cfg)
+	if len(defaults) == 0 {
+		return false
+	}
+	changed := false
+	for i := range pod.Spec.InitContainers {
+		if injectDefaultEnvVars(&pod.Spec.InitContainers[i], defaults) {
+			changed = true
+		}
+	}
+	for i := range pod.Spec.Containers {
+		if injectDefaultEnvVars(&pod.Spec.Containers[i], defaults) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// injectDefaultEnvVars appends defaults whose names are not already declared by
+// the container (compared case-insensitively, the way proxy resolvers treat them).
+func injectDefaultEnvVars(c *corev1.Container, defaults []corev1.EnvVar) bool {
+	if c == nil {
+		return false
+	}
+	declared := make(map[string]struct{}, len(c.Env))
+	for _, e := range c.Env {
+		declared[strings.ToUpper(e.Name)] = struct{}{}
+	}
+	changed := false
+	for _, d := range defaults {
+		if _, exists := declared[strings.ToUpper(d.Name)]; exists {
+			continue
+		}
+		c.Env = append(c.Env, d)
+		changed = true
+	}
+	return changed
 }
 
 // applyPodQueueAlignment defaults the Kueue queue and max execution time on

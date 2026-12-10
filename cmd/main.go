@@ -80,7 +80,9 @@ func main() {
 	var enableKueue bool
 	var enableWebhook bool
 	var enableResourcePoolController bool
+	var enableIdleReaper bool
 	var controllersCSV string
+	var registryProviderKind string
 	var harborURL, harborUsername, harborPassword string
 	var harborInsecure bool
 	var harborClusterName, harborProjectPrefix, harborPublicProject string
@@ -124,8 +126,12 @@ func main() {
 		"Maintain Kueue ClusterQueues, LocalQueues, Cohorts and ResourceFlavors when Kueue is installed.")
 	flag.BoolVar(&enableResourcePoolController, "enable-resourcepool-controller", true,
 		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
+	flag.BoolVar(&enableIdleReaper, "enable-idle-reaper", false,
+		"Run the optional IdleReaper controller to warn or evict idle GPU Pods via DCGM metrics.")
 	flag.StringVar(&controllersCSV, "controllers", controller.DefaultControllersCSV(),
 		"Comma-separated list of controllers to enable ("+controller.DefaultControllersCSV()+").")
+	flag.StringVar(&registryProviderKind, "registry-provider", "harbor",
+		"Container registry provider kind (harbor, generic, zot).")
 	flag.StringVar(&harborURL, "harbor-url", os.Getenv("HARBOR_URL"),
 		"Base URL of Harbor for workspace project and robot credential provisioning (empty disables Harbor integration).")
 	flag.StringVar(&harborUsername, "harbor-username", os.Getenv("HARBOR_USERNAME"),
@@ -287,27 +293,31 @@ func main() {
 	needHarbor := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameRegistry]
 	var regProvider registry.Provider
 	if strings.TrimSpace(harborURL) != "" && needHarbor {
-		harborClient, hErr := harbor.NewClientWithOptions(harbor.Config{
-			URL:                 harborURL,
-			Username:            harborUsername,
-			Password:            harborPassword,
-			Insecure:            harborInsecure,
-			ClusterName:         harborClusterName,
-			ProjectPrefix:       harborProjectPrefix,
-			PublicProject:       harborPublicProject,
-			StorageQuotaBytes:   harborStorageQuotaBytes,
-			RobotTTL:            harborRobotTTL,
-			RotationGracePeriod: harborRotationGrace,
-		}, harbor.Options{AllowInsecureHTTP: harborInsecure})
+		prov, hErr := registry.NewProvider(registry.ProviderConfig{
+			Kind: registry.ProviderKind(registryProviderKind),
+			Config: registry.Config{
+				URL:                 harborURL,
+				Username:            harborUsername,
+				Password:            harborPassword,
+				Insecure:            harborInsecure,
+				AllowInsecureHTTP:   harborInsecure,
+				ClusterName:         harborClusterName,
+				ProjectPrefix:       harborProjectPrefix,
+				PublicProject:       harborPublicProject,
+				StorageQuotaBytes:   harborStorageQuotaBytes,
+				RobotTTL:            harborRobotTTL,
+				RotationGracePeriod: harborRotationGrace,
+			},
+		})
 		if hErr != nil {
-			setupLog.Error(hErr, "Failed to initialize Harbor client")
+			setupLog.Error(hErr, "Failed to initialize registry provider", "provider", registryProviderKind)
 			os.Exit(1)
 		}
-		regProvider = harborClient
-		setupLog.Info("Harbor integration enabled",
-			"harborURL", harborURL, "clusterName", harborClusterName,
+		regProvider = prov
+		setupLog.Info("Registry integration enabled",
+			"provider", registryProviderKind, "url", harborURL, "clusterName", harborClusterName,
 			"projectPrefix", harborProjectPrefix, "publicProject", harborPublicProject)
-		if strings.TrimSpace(harborClusterName) == "" {
+		if (registryProviderKind == "" || registryProviderKind == "harbor") && strings.TrimSpace(harborClusterName) == "" {
 			setupLog.Info("WARNING: --harbor-cluster-name is empty; robot names are not cluster-scoped, " +
 				"so clusters sharing this Harbor without distinct names will rotate each other's robots")
 		}
@@ -459,6 +469,18 @@ func main() {
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
+	if enabledControllers[controller.NameStorage] {
+		reconcilers[controller.NameStorage] = &controller.NamespaceStorageReconciler{
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-storage"),
+			PlatformNamespace:       platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
+		}
+	}
 	if enabledControllers[controller.NameObservability] {
 		reconcilers[controller.NameObservability] = &controller.NamespaceObservabilityReconciler{
 			Client:                  mgr.GetClient(),
@@ -469,6 +491,15 @@ func main() {
 			PlatformNamespace:       platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,
 			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
+		}
+	}
+	if enableIdleReaper {
+		reconcilers["idle-reaper"] = &controller.IdleReaperReconciler{
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-idle-reaper"),
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}

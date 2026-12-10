@@ -98,6 +98,18 @@ spec:
                 - Allowlist
                 - DenyAll
                 type: string
+              egressProfiles:
+                description: |-
+                  egressProfiles references platform-owned named egress allowlist groups defined
+                  in workspace-platform network.egressProfiles.
+                items:
+                  maxLength: 63
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                  type: string
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: set
               gatewayAccessMode:
                 default: Shared
                 description: gatewayAccessMode controls whether this workspace accepts
@@ -114,6 +126,11 @@ spec:
                   type: string
                 maxItems: 64
                 type: array
+              injectProxy:
+                description: |-
+                  injectProxy enables zero-CRD HTTP_PROXY/HTTPS_PROXY/NO_PROXY injection into Pods
+                  when a referenced egressProfile defines an httpProxy endpoint.
+                type: boolean
               isolateCrossWorkspace:
                 description: isolateCrossWorkspace blocks east-west traffic between
                   distinct Workspaces (defaults to true when nil).

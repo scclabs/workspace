@@ -164,6 +164,12 @@ var _ = BeforeSuite(func() {
 			WorkspaceEnabled:  true,
 			PlatformNamespace: configNamespace,
 		},
+		&NamespaceStorageReconciler{
+			Client:            mgr.GetClient(),
+			APIReader:         mgr.GetAPIReader(),
+			Config:            loader,
+			PlatformNamespace: configNamespace,
+		},
 		&NamespaceObservabilityReconciler{
 			Client:    mgr.GetClient(),
 			APIReader: mgr.GetAPIReader(),

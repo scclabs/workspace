@@ -423,7 +423,9 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	wantTaints := append([]v1.ResourcePoolTaint(nil), pool.Spec.Taints...)
-	hasManagedTaints := len(pool.Spec.NodeSelector) > 0 && len(wantTaints) > 0
+	effectiveHC := effectivePoolHealthCheck(pool.Spec.HealthCheck, cfg)
+	hasManagedTaints := len(pool.Spec.NodeSelector) > 0 &&
+		(len(wantTaints) > 0 || healthAutoTaintEnabled(effectiveHC))
 	if hasManagedTaints && controllerutil.AddFinalizer(&pool, naming.FinalizerResourcePool) {
 		if err := r.Patch(ctx, &pool, client.MergeFrom(base)); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add resourcepool finalizer: %w", err)
@@ -432,7 +434,7 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if len(pool.Spec.NodeSelector) > 0 {
-		if err := r.syncNodeTaintsAndLabels(ctx, &pool, wantTaints, sel, nodes.Items); err != nil {
+		if err := r.syncNodeTaintsAndLabels(ctx, &pool, wantTaints, effectiveHC, sel, nodes.Items); err != nil {
 			return ctrl.Result{}, err
 		}
 	} else if controllerutil.ContainsFinalizer(&pool, naming.FinalizerResourcePool) {
@@ -451,6 +453,7 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	r.recordStatusSynced(pool.Name)
 	r.emitPoolPhaseEvent(base.Status.Phase, &pool)
+	r.emitHardwareHealthEvent(base.Status.UnhealthyNodes, &pool)
 	if !hasManagedTaints && controllerutil.ContainsFinalizer(&pool, naming.FinalizerResourcePool) {
 		metaBase := pool.DeepCopy()
 		controllerutil.RemoveFinalizer(&pool, naming.FinalizerResourcePool)
@@ -477,6 +480,24 @@ func (r *ResourcePoolReconciler) emitPoolPhaseEvent(prevPhase string, pool *v1.R
 				"ResourcePool recovered: %d/%d nodes healthy",
 				pool.Status.HealthyNodes, pool.Status.TotalNodes)
 		}
+	}
+}
+
+// emitHardwareHealthEvent records a Warning when the pool newly observes
+// hardware-unhealthy nodes and a Normal event once every node recovered.
+func (r *ResourcePoolReconciler) emitHardwareHealthEvent(prevUnhealthy int32, pool *v1.ResourcePool) {
+	if r.Recorder == nil || pool == nil {
+		return
+	}
+	cur := pool.Status.UnhealthyNodes
+	switch {
+	case cur > prevUnhealthy:
+		r.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, "HardwareUnhealthy", "ObserveHealth",
+			"%d node(s) flagged hardware-unhealthy: %s",
+			cur, strings.Join(pool.Status.UnhealthyNodeNames, ","))
+	case cur == 0 && prevUnhealthy > 0:
+		r.Recorder.Eventf(pool, nil, corev1.EventTypeNormal, "HardwareRecovered", "ObserveHealth",
+			"All nodes report healthy hardware again")
 	}
 }
 
@@ -533,11 +554,13 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 	cfg *platform.Config,
 ) error {
 	maxSlots := r.maxNodeSlots()
+	healthCheck := effectivePoolHealthCheck(pool.Spec.HealthCheck, cfg)
 	var (
 		total, healthy, totalGPU, maxGPUPerNode, schedulableNodes int32
 		schedulableGPU, schedulableFreeGPU, reclaimableSpotGPU    int32
-		allocated                                                 int32
+		allocated, unhealthy                                      int32
 		nodeSlots                                                 []v1.ResourcePoolNodeSlot
+		unhealthyNames                                            []string
 		freeGPUBuckets                                            map[string]int32
 		truncated                                                 bool
 	)
@@ -547,6 +570,10 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 		ready := instancetype.NodeReady(node)
 		if ready {
 			healthy++
+		}
+		if NodeHardwareUnhealthy(node, healthCheck) {
+			unhealthy++
+			unhealthyNames = appendUnhealthyNodeName(unhealthyNames, node.Name)
 		}
 		gpu := instancetype.NodeGPUCountWithExtra(node, cfg.GPU.ResourceNames...)
 		totalGPU += gpu
@@ -570,7 +597,7 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 		allocated += stats.AllocGPU
 
 		warming := instancetype.NodeHasTaintKey(node, naming.TaintNodeWarming)
-		if ready && !node.Spec.Unschedulable && !warming {
+		if PoolNodeSchedulable(node, ready, warming, healthCheck) {
 			schedulableNodes++
 			schedulableGPU += gpu
 			freeOnNode := max(gpu-stats.AllocGPU, 0)
@@ -617,6 +644,8 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 
 	pool.Status.TotalNodes = total
 	pool.Status.HealthyNodes = healthy
+	pool.Status.UnhealthyNodes = unhealthy
+	pool.Status.UnhealthyNodeNames = unhealthyNames
 	pool.Status.TotalGPU = totalGPU
 	pool.Status.HotSpareGPU = hotSpareGPUs
 	pool.Status.AllocatedGPU = allocated
@@ -630,7 +659,7 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 	pool.Status.ObservedGeneration = pool.Generation
 
 	pool.Status.Phase = phaseRunning
-	if healthy < total {
+	if healthy < total || unhealthy > 0 {
 		pool.Status.Phase = phaseDegraded
 	}
 	if total == 0 {
@@ -777,10 +806,12 @@ func (r *ResourcePoolReconciler) syncNodeTaintsAndLabels(
 	ctx context.Context,
 	pool *v1.ResourcePool,
 	wantTaints []v1.ResourcePoolTaint,
+	healthCheck *v1.ResourcePoolHealthCheck,
 	sel labels.Selector,
 	nodes []corev1.Node,
 ) error {
 	isAutoPool := pool.Annotations[naming.AnnotationAutoManaged] == valueTrue
+	autoTaint := healthAutoTaintEnabled(healthCheck)
 	for i := range nodes {
 		node := &nodes[i]
 		matched := sel.Matches(labels.Set(node.Labels))
@@ -794,6 +825,9 @@ func (r *ResourcePoolReconciler) syncNodeTaintsAndLabels(
 		var targetTaints []v1.ResourcePoolTaint
 		if matched {
 			targetTaints = wantTaints
+			if autoTaint && resourcepool.NodeHardwareUnhealthy(node, healthCheck) {
+				targetTaints = appendHardwareUnhealthyTaint(targetTaints)
+			}
 		}
 		needTaintSync := len(targetTaints) > 0 || hadManaged
 		var nextTaints []corev1.Taint
@@ -929,4 +963,56 @@ func setStatusCondition(conditions *[]metav1.Condition, cond metav1.Condition) {
 		return
 	}
 	meta.SetStatusCondition(conditions, cond)
+}
+
+// healthAutoTaintEnabled reports whether the pool opts into automatic
+// hardware-unhealthy tainting.
+func healthAutoTaintEnabled(hc *v1.ResourcePoolHealthCheck) bool {
+	return hc != nil && hc.AutoTaintUnhealthy != nil && *hc.AutoTaintUnhealthy
+}
+
+// effectivePoolHealthCheck returns the pool's explicit healthCheck when set,
+// otherwise falling back to cluster-wide defaults from workspace-platform.
+func effectivePoolHealthCheck(poolHC *v1.ResourcePoolHealthCheck, cfg *platform.Config) *v1.ResourcePoolHealthCheck {
+	if poolHC != nil {
+		return poolHC
+	}
+	if cfg == nil {
+		return nil
+	}
+	rp := cfg.ResourcePool
+	if len(rp.UnhealthyNodeConditions) == 0 && len(rp.UnhealthyNodeLabels) == 0 && !rp.AutoTaintUnhealthy {
+		return nil
+	}
+	out := &v1.ResourcePoolHealthCheck{
+		UnhealthyNodeLabels: maps.Clone(rp.UnhealthyNodeLabels),
+	}
+	if len(rp.UnhealthyNodeConditions) > 0 {
+		out.UnhealthyNodeConditions = make([]v1.ResourcePoolNodeCondition, len(rp.UnhealthyNodeConditions))
+		for i, c := range rp.UnhealthyNodeConditions {
+			out.UnhealthyNodeConditions[i] = v1.ResourcePoolNodeCondition{
+				Type:   c.Type,
+				Status: c.Status,
+			}
+		}
+	}
+	if rp.AutoTaintUnhealthy {
+		v := true
+		out.AutoTaintUnhealthy = &v
+	}
+	return out
+}
+
+// appendHardwareUnhealthyTaint returns a copy of taints with the managed
+// hardware-unhealthy NoSchedule taint appended unless it is already declared.
+func appendHardwareUnhealthyTaint(taints []v1.ResourcePoolTaint) []v1.ResourcePoolTaint {
+	out := make([]v1.ResourcePoolTaint, len(taints), len(taints)+1)
+	copy(out, taints)
+	want := resourcepool.NodeHardwareUnhealthyTaint()
+	for _, t := range out {
+		if t.Key == want.Key && t.Effect == want.Effect {
+			return out
+		}
+	}
+	return append(out, want)
 }

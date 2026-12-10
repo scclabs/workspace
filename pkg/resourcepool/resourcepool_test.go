@@ -173,3 +173,66 @@ func BenchmarkSummarizeNodeAllocation_64Pods(b *testing.B) {
 		}
 	}
 }
+
+func TestNodeHardwareUnhealthyConditionsAndLabels(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gpu-xid",
+			Labels: map[string]string{"scclabs.dev/hw-degraded": "true"},
+		},
+		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+			{Type: "XidError", Status: corev1.ConditionTrue},
+			{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+		}},
+	}
+	hc := &v1.ResourcePoolHealthCheck{
+		UnhealthyNodeConditions: []v1.ResourcePoolNodeCondition{{Type: "XidError"}},
+	}
+	if !NodeHardwareUnhealthy(node, hc) {
+		t.Fatalf("expected default True condition status to mark node unhealthy")
+	}
+
+	hc = &v1.ResourcePoolHealthCheck{
+		UnhealthyNodeConditions: []v1.ResourcePoolNodeCondition{{Type: "XidError", Status: "False"}},
+	}
+	if NodeHardwareUnhealthy(node, hc) {
+		t.Fatalf("condition status mismatch must stay healthy")
+	}
+
+	hc = &v1.ResourcePoolHealthCheck{UnhealthyNodeLabels: map[string]string{"scclabs.dev/hw-degraded": "true"}}
+	if !NodeHardwareUnhealthy(node, hc) {
+		t.Fatalf("expected matching label to mark node unhealthy")
+	}
+	if NodeHardwareUnhealthy(node, nil) {
+		t.Fatalf("nil health check must never flag a node")
+	}
+}
+
+func TestNodeExcludedFromSchedulableHonorsManagedTaint(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-tainted"},
+		Spec: corev1.NodeSpec{Taints: []corev1.Taint{{
+			Key:    naming.TaintHardwareUnhealthy,
+			Value:  "true",
+			Effect: corev1.TaintEffectNoSchedule,
+		}}},
+	}
+	if !NodeExcludedFromSchedulable(node, nil) {
+		t.Fatalf("node carrying the hardware-unhealthy taint must be excluded")
+	}
+	if NodeExcludedFromSchedulable(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "healthy"}}, nil) {
+		t.Fatalf("healthy node must stay schedulable")
+	}
+}
+
+func TestReconcileNodeTaintsRemovesHardwareUnhealthyOnRecovery(t *testing.T) {
+	unhealthy := NodeHardwareUnhealthyTaint()
+	existing := []corev1.Taint{
+		{Key: "admin-custom", Value: "keep", Effect: corev1.TaintEffectNoSchedule},
+		{Key: unhealthy.Key, Value: unhealthy.Value, Effect: corev1.TaintEffectNoSchedule},
+	}
+	next := ReconcileNodeTaints(existing, []v1.ResourcePoolTaint{unhealthy}, nil, nil)
+	if len(next) != 1 || next[0].Key != "admin-custom" {
+		t.Fatalf("expected only the admin taint to remain, got %+v", next)
+	}
+}

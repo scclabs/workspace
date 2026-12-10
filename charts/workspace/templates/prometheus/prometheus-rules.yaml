@@ -83,4 +83,28 @@ spec:
       annotations:
         summary: "High admission webhook denial rate on {{ "{{ $labels.webhook }}" }}"
         description: "Admission webhook {{ "{{ $labels.webhook }}" }} (reason={{ "{{ $labels.reason }}" }}) has been denying more than 1 request/sec over the last 5 minutes."
+    - alert: WorkspaceExpiredRetentionElapsed
+      expr: workspace_expired{stage="retention_expired"} == 1
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Workspace {{ "{{ $labels.workspace }}" }} retention grace period elapsed"
+        description: "Expired workspace {{ "{{ $labels.workspace }}" }} has passed its retention grace period and is eligible for review or cleanup."
+    - alert: WorkspaceResourcePoolUnhealthyNodes
+      expr: workspace_resourcepool_unhealthy_nodes > 0
+      for: 10m
+      labels:
+        severity: warning
+      annotations:
+        summary: "ResourcePool {{ "{{ $labels.pool }}" }} has hardware-unhealthy nodes"
+        description: "ResourcePool {{ "{{ $labels.pool }}" }} currently excludes {{ "{{ $value }}" }} node(s) due to unhealthy hardware conditions or labels."
+    - alert: WorkspaceBudgetExceeded
+      expr: workspace_budget_utilization_ratio >= 1
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Workspace {{ "{{ $labels.workspace }}" }} exceeded its GPU-hour budget"
+        description: "Workspace {{ "{{ $labels.workspace }}" }} has reached {{ "{{ $value | humanizePercentage }}" }} of its configured GPU-hour budget."
 {{- end }}

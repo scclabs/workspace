@@ -1,0 +1,757 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: workspacetemplates.workspace.scclabs.dev
+spec:
+  group: workspace.scclabs.dev
+  names:
+    categories:
+    - workspace
+    kind: WorkspaceTemplate
+    listKind: WorkspaceTemplateList
+    plural: workspacetemplates
+    shortNames:
+    - wst
+    singular: workspacetemplate
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.displayName
+      name: Display
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          WorkspaceTemplate declares one reusable Workspace tier (network, quota, compute,
+          deletion-protection, and lifecycle defaults) that Workspaces may reference.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of WorkspaceTemplate
+            properties:
+              defaults:
+                description: defaults are merged into a Workspace that references
+                  this template.
+                properties:
+                  compute:
+                    description: compute presets Kueue queue, InstanceType policy,
+                      and Spot defaults.
+                    properties:
+                      admissionChecks:
+                        description: |-
+                          admissionChecks is projected verbatim to ClusterQueue.spec.admissionChecks
+                          (for example Kueue ProvisioningRequest checks from Cluster Autoscaler).
+                        items:
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                        maxItems: 8
+                        type: array
+                        x-kubernetes-list-type: set
+                      cohort:
+                        description: |-
+                          cohort optionally assigns this workspace's ClusterQueues to an intermediate department
+                          Kueue Cohort (parented under root-gpu-pool) instead of directly under root-gpu-pool.
+                        maxLength: 63
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                        x-kubernetes-validations:
+                        - message: cohort must not be the reserved root cohort 'root-gpu-pool'
+                          rule: self != 'root-gpu-pool'
+                      defaultInstanceType:
+                        description: |-
+                          defaultInstanceType optionally names a fallback InstanceType injected when a
+                          workload omits workspace.scclabs.dev/instance-type. Empty (default) requires
+                          every workload to declare an InstanceType explicitly when instanceTypePolicy is Strict.
+                        maxLength: 63
+                        pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                        type: string
+                      defaultJobTTLSecondsAfterFinished:
+                        description: |-
+                          defaultJobTTLSecondsAfterFinished is projected to the Namespace label
+                          workspace.scclabs.dev/default-job-ttl so the mutating webhook can default
+                          batch/v1 Job spec.ttlSecondsAfterFinished without CRD lookups (minimum 60).
+                        format: int32
+                        maximum: 2592000
+                        minimum: 60
+                        type: integer
+                      defaultQueue:
+                        description: |-
+                          defaultQueue selects the LocalQueue automatically injected onto workloads
+                          that omit kueue.x-k8s.io/queue-name ("ondemand" or "spot").
+                          Empty inherits platform compute.defaultQueue (or falls back to the enabled queue).
+                        enum:
+                        - ondemand
+                        - spot
+                        type: string
+                      fairSharingWeight:
+                        description: |-
+                          fairSharingWeight optionally sets the Kueue FairSharing weight for this workspace's
+                          ClusterQueues within its cohort (higher weight receives proportionally more borrowed quota).
+                        format: int32
+                        maximum: 10000
+                        minimum: 1
+                        type: integer
+                      guarantees:
+                        description: |-
+                          guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
+                          and lending limits in the shared compute cohort. Entries are keyed by
+                          (gpuModel, rdma); keep them unique. GPU families omitted here default to
+                          borrowingLimit=0 on the ondemand queue (opportunistic usage must use spot).
+                        items:
+                          description: |-
+                            WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
+                            accelerator family inside the shared compute cohort.
+                          properties:
+                            borrowLimitGPUs:
+                              description: borrowLimitGPUs caps additional GPUs borrowed
+                                from the shared cohort (nil = unlimited, 0 = forbid
+                                borrowing).
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            gpuModel:
+                              description: gpuModel is the normalized accelerator
+                                family slug (e.g. "h800", "5090", "cpu").
+                              minLength: 1
+                              type: string
+                            guaranteedGPUs:
+                              description: guaranteedGPUs is the logical nominalQuota
+                                protected from eviction (0 = pure elastic).
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            lendingLimitGPUs:
+                              description: lendingLimitGPUs caps how many idle guaranteed
+                                GPUs may be lent out (nil = full lending, 0 = exclusive).
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            rdma:
+                              description: rdma distinguishes RDMA-capable fabric
+                                nodes from non-RDMA nodes.
+                              type: boolean
+                          required:
+                          - gpuModel
+                          type: object
+                        maxItems: 32
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      idlePolicy:
+                        description: idlePolicy configures optional idle GPU detection
+                          and reaping for this namespace.
+                        properties:
+                          action:
+                            default: Warn
+                            description: action selects Warn (default) or Evict once
+                              idleDuration plus gracePeriod elapsed.
+                            enum:
+                            - Warn
+                            - Evict
+                            type: string
+                          enabled:
+                            default: true
+                            description: enabled turns idle reaping on for this namespace
+                              (defaults to true when idlePolicy is set).
+                            type: boolean
+                          exemptLabelSelector:
+                            description: exemptLabelSelector skips matching Pods (e.g.
+                              production online inference).
+                            maxLength: 1024
+                            type: string
+                          gpuUtilizationThreshold:
+                            default: 5
+                            description: |-
+                              gpuUtilizationThreshold is the GPU utilization percentage at or below which a
+                              workload counts as idle (defaults to 5).
+                            format: int32
+                            maximum: 100
+                            minimum: 0
+                            type: integer
+                          gracePeriod:
+                            description: |-
+                              gracePeriod is the additional warning window after idleDuration before action applies
+                              (defaults to 30m).
+                            type: string
+                          idleDuration:
+                            description: |-
+                              idleDuration is how long a workload must stay under the threshold before it is
+                              flagged (minimum 30m, defaults to 4h).
+                            type: string
+                        type: object
+                        x-kubernetes-validations:
+                        - message: idleDuration must be at least 30m
+                          rule: '!(has(self.idleDuration)) || duration(self.idleDuration)
+                            >= duration(''30m'')'
+                        - message: gracePeriod must be a positive duration
+                          rule: '!(has(self.gracePeriod)) || duration(self.gracePeriod)
+                            >= duration(''1s'')'
+                        - message: gracePeriod must not exceed 24h
+                          rule: '!(has(self.gracePeriod)) || duration(self.gracePeriod)
+                            <= duration(''24h'')'
+                      instanceTypePolicy:
+                        description: |-
+                          instanceTypePolicy controls whether workloads in this workspace must resolve an
+                          InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
+                          Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
+                        enum:
+                        - Strict
+                        - Optional
+                        type: string
+                      maxExecutionTime:
+                        description: |-
+                          maxExecutionTime optionally sets the default maximum workload execution time for the
+                          ondemand queue (and fallback for spot when spot.maxExecutionTime is unset).
+                        type: string
+                      ondemandEnabled:
+                        description: |-
+                          ondemandEnabled controls whether this workspace receives a managed "ondemand" queue.
+                          When nil, inherits platform compute.ondemandEnabled (defaults to true; false on tidal/spot-only clusters).
+                        type: boolean
+                      schedules:
+                        description: |-
+                          schedules declares cron-based tidal quota windows. The active window's guarantees
+                          replace the baseline guarantees in the projected ClusterQueue and cohort accounting.
+                        items:
+                          description: |-
+                            QuotaScheduleWindow declares one cron-based tidal quota window. While the window is
+                            active its guarantees overlay the baseline spec.guarantees by (gpuModel, rdma) family;
+                            outside the window the baseline guarantees apply again.
+                          properties:
+                            cron:
+                              description: |-
+                                cron is the standard 5-field schedule (minute hour day-of-month month day-of-week)
+                                evaluated in timezone, e.g. "0 9 * * 1-5".
+                              maxLength: 128
+                              minLength: 1
+                              type: string
+                            duration:
+                              description: duration is how long each firing stays
+                                active (maximum 168h).
+                              type: string
+                            guarantees:
+                              description: guarantees overrides baseline guaranteed
+                                GPUs while the window is active.
+                              items:
+                                description: |-
+                                  WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
+                                  accelerator family inside the shared compute cohort.
+                                properties:
+                                  borrowLimitGPUs:
+                                    description: borrowLimitGPUs caps additional GPUs
+                                      borrowed from the shared cohort (nil = unlimited,
+                                      0 = forbid borrowing).
+                                    format: int32
+                                    minimum: 0
+                                    type: integer
+                                  gpuModel:
+                                    description: gpuModel is the normalized accelerator
+                                      family slug (e.g. "h800", "5090", "cpu").
+                                    minLength: 1
+                                    type: string
+                                  guaranteedGPUs:
+                                    description: guaranteedGPUs is the logical nominalQuota
+                                      protected from eviction (0 = pure elastic).
+                                    format: int32
+                                    minimum: 0
+                                    type: integer
+                                  lendingLimitGPUs:
+                                    description: lendingLimitGPUs caps how many idle
+                                      guaranteed GPUs may be lent out (nil = full
+                                      lending, 0 = exclusive).
+                                    format: int32
+                                    minimum: 0
+                                    type: integer
+                                  rdma:
+                                    description: rdma distinguishes RDMA-capable fabric
+                                      nodes from non-RDMA nodes.
+                                    type: boolean
+                                required:
+                                - gpuModel
+                                type: object
+                              maxItems: 32
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            name:
+                              description: name uniquely identifies this window within
+                                spec.schedules.
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                            timezone:
+                              description: timezone is the IANA time zone the cron
+                                is evaluated in (defaults to UTC).
+                              maxLength: 64
+                              type: string
+                          type: object
+                          x-kubernetes-validations:
+                          - message: cron must be a standard 5-field expression (minute
+                              hour day-of-month month day-of-week)
+                            rule: self.cron.split(' ').filter(f, size(f) > 0).size()
+                              == 5
+                          - message: duration must be a positive duration
+                            rule: duration(self.duration) > duration('0s')
+                          - message: duration must not exceed 168h
+                            rule: duration(self.duration) <= duration('168h')
+                          - message: schedule guarantees must be non-negative
+                            rule: self.guarantees.all(g, g.guaranteedGPUs >= 0)
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      spot:
+                        description: spot configures opportunistic Spot queue caps
+                          per hardware family.
+                        properties:
+                          borrowLimitByFamily:
+                            additionalProperties:
+                              format: int32
+                              type: integer
+                            description: 'borrowLimitByFamily caps simultaneous Spot
+                              GPUs per hardware family key (e.g. "h800-rdma": 32).'
+                            type: object
+                          enabled:
+                            description: enabled controls whether the namespace receives
+                              a managed "spot" queue (defaults to true).
+                            type: boolean
+                          maxExecutionTime:
+                            description: |-
+                              maxExecutionTime optionally sets the default maximum workload execution time for the spot queue
+                              (projected to workloads via kueue.x-k8s.io/max-exec-time-seconds when omitted).
+                            type: string
+                        type: object
+                        x-kubernetes-validations:
+                        - message: spot.maxExecutionTime must be a positive duration
+                            of at least 1s
+                          rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                            >= duration(''1s'')'
+                    type: object
+                    x-kubernetes-validations:
+                    - message: at least one of ondemand or spot queue must be enabled
+                      rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled
+                        && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)'
+                    - message: defaultQueue must select an enabled ondemand or spot
+                        queue
+                      rule: '!has(self.defaultQueue) || size(self.defaultQueue) ==
+                        0 || (self.defaultQueue == ''ondemand'' && (!has(self.ondemandEnabled)
+                        || self.ondemandEnabled)) || (self.defaultQueue == ''spot''
+                        && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))'
+                    - message: guarantees cannot be configured when ondemandEnabled
+                        is false
+                      rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled
+                        && has(self.guarantees) && size(self.guarantees) > 0)'
+                    - message: maxExecutionTime must be a positive duration of at
+                        least 1s
+                      rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                        >= duration(''1s'')'
+                    - message: schedule names must be unique
+                      rule: '!has(self.schedules) || self.schedules.all(s, self.schedules.filter(x,
+                        x.name == s.name).size() == 1)'
+                  deletionProtection:
+                    description: deletionProtection presets spec.deletionProtection
+                      on the Workspace.
+                    type: boolean
+                  lifecycle:
+                    description: lifecycle presets expiry freeze and grace-period
+                      defaults.
+                    properties:
+                      freezeAccessOnExpiry:
+                        description: |-
+                          freezeAccessOnExpiry suspends every Tier 2 subject of the managed NamespaceAccess
+                          (revoking RoleBindings and therefore external kubeconfig access) once spec.expiresAt
+                          passes, in addition to suspending the queues. Defaults to false.
+                        type: boolean
+                      gracePeriodAfterExpiry:
+                        description: |-
+                          gracePeriodAfterExpiry keeps the workspace data untouched after spec.expiresAt while
+                          reporting RetentionExpired only once the grace period elapses. The namespace is never
+                          deleted automatically.
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: lifecycle.gracePeriodAfterExpiry must be a duration
+                        of at least 1h
+                      rule: '!has(self.gracePeriodAfterExpiry) || duration(self.gracePeriodAfterExpiry)
+                        >= duration(''1h'')'
+                  network:
+                    description: network presets isolation, egress, and gateway defaults.
+                    properties:
+                      egressAllowCIDRs:
+                        description: egressAllowCIDRs lists outbound IP/CIDR allowlist
+                          entries (applied when egressMode is Allowlist).
+                        items:
+                          type: string
+                        type: array
+                      egressAllowDomains:
+                        description: egressAllowDomains lists outbound DNS/wildcard
+                          patterns (enforced via CiliumNetworkPolicy toFQDNs).
+                        items:
+                          type: string
+                        type: array
+                      egressAllowNamespaces:
+                        description: |-
+                          egressAllowNamespaces lists additional Kubernetes Namespace names this namespace
+                          may initiate egress connections to.
+                        items:
+                          type: string
+                        maxItems: 64
+                        type: array
+                      egressDenyCIDRs:
+                        description: egressDenyCIDRs lists outbound IP/CIDR blocklist
+                          entries (deny always overrides allow).
+                        items:
+                          type: string
+                        type: array
+                      egressMode:
+                        default: AllowAll
+                        description: 'egressMode controls outbound traffic: AllowAll
+                          (default), Allowlist, or DenyAll.'
+                        enum:
+                        - AllowAll
+                        - Allowlist
+                        - DenyAll
+                        type: string
+                      egressProfiles:
+                        description: |-
+                          egressProfiles references platform-owned named egress allowlist groups defined
+                          in workspace-platform network.egressProfiles.
+                        items:
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-type: set
+                      gatewayAccessMode:
+                        default: Shared
+                        description: gatewayAccessMode controls whether this workspace
+                          accepts Shared gateways (default) or Dedicated gateways.
+                        enum:
+                        - Shared
+                        - Dedicated
+                        type: string
+                      ingressAllowNamespaces:
+                        description: |-
+                          ingressAllowNamespaces lists additional Kubernetes Namespace names allowed to
+                          initiate ingress connections into this namespace when isolateCrossWorkspace is true.
+                        items:
+                          type: string
+                        maxItems: 64
+                        type: array
+                      injectProxy:
+                        description: |-
+                          injectProxy enables zero-CRD HTTP_PROXY/HTTPS_PROXY/NO_PROXY injection into Pods
+                          when a referenced egressProfile defines an httpProxy endpoint.
+                        type: boolean
+                      isolateCrossWorkspace:
+                        description: isolateCrossWorkspace blocks east-west traffic
+                          between distinct Workspaces (defaults to true when nil).
+                        type: boolean
+                    type: object
+                    x-kubernetes-validations:
+                    - message: egressAllowCIDRs and egressAllowDomains must be empty
+                        when egressMode is DenyAll
+                      rule: (!has(self.egressMode) || self.egressMode != 'DenyAll')
+                        || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs)
+                        == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains)
+                        == 0))
+                  quota:
+                    description: quota presets ResourceQuota, StorageClass, and LimitRange
+                      defaults.
+                    properties:
+                      limitRange:
+                        description: |-
+                          limitRange optionally projects a Kubernetes LimitRange with per-container
+                          CPU/memory defaults and upper bounds into the namespace.
+                        properties:
+                          defaultCPU:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: defaultCPU sets the default container CPU
+                              limit (LimitRange default.cpu).
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          defaultMemory:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: defaultMemory sets the default container
+                              memory limit (LimitRange default.memory).
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          defaultRequestCPU:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: defaultRequestCPU sets the default container
+                              CPU request (LimitRange defaultRequest.cpu).
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          defaultRequestMemory:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: defaultRequestMemory sets the default container
+                              memory request (LimitRange defaultRequest.memory).
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          maxCPU:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: maxCPU caps per-container CPU requests and
+                              limits (LimitRange max.cpu).
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          maxMemory:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: maxMemory caps per-container memory requests
+                              and limits (LimitRange max.memory).
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                        type: object
+                        x-kubernetes-validations:
+                        - message: limitRange.defaultCPU must be greater than zero
+                          rule: '!has(self.defaultCPU) || quantity(string(self.defaultCPU)).isGreaterThan(quantity(''0''))'
+                        - message: limitRange.defaultMemory must be greater than zero
+                          rule: '!has(self.defaultMemory) || quantity(string(self.defaultMemory)).isGreaterThan(quantity(''0''))'
+                        - message: limitRange.defaultRequestCPU must be greater than
+                            zero
+                          rule: '!has(self.defaultRequestCPU) || quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(''0''))'
+                        - message: limitRange.defaultRequestMemory must be greater
+                            than zero
+                          rule: '!has(self.defaultRequestMemory) || quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(''0''))'
+                        - message: limitRange.maxCPU must be greater than zero
+                          rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
+                        - message: limitRange.maxMemory must be greater than zero
+                          rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
+                        - message: limitRange.defaultRequestCPU must not exceed limitRange.defaultCPU
+                          rule: '!has(self.defaultRequestCPU) || !has(self.defaultCPU)
+                            || !quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(string(self.defaultCPU)))'
+                        - message: limitRange.defaultRequestMemory must not exceed
+                            limitRange.defaultMemory
+                          rule: '!has(self.defaultRequestMemory) || !has(self.defaultMemory)
+                            || !quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(string(self.defaultMemory)))'
+                        - message: limitRange.defaultCPU must not exceed limitRange.maxCPU
+                          rule: '!has(self.defaultCPU) || !has(self.maxCPU) || !quantity(string(self.defaultCPU)).isGreaterThan(quantity(string(self.maxCPU)))'
+                        - message: limitRange.defaultMemory must not exceed limitRange.maxMemory
+                          rule: '!has(self.defaultMemory) || !has(self.maxMemory)
+                            || !quantity(string(self.defaultMemory)).isGreaterThan(quantity(string(self.maxMemory)))'
+                        - message: limitRange.defaultRequestCPU must not exceed limitRange.maxCPU
+                          rule: '!has(self.defaultRequestCPU) || !has(self.maxCPU)
+                            || !quantity(string(self.defaultRequestCPU)).isGreaterThan(quantity(string(self.maxCPU)))'
+                        - message: limitRange.defaultRequestMemory must not exceed
+                            limitRange.maxMemory
+                          rule: '!has(self.defaultRequestMemory) || !has(self.maxMemory)
+                            || !quantity(string(self.defaultRequestMemory)).isGreaterThan(quantity(string(self.maxMemory)))'
+                      maxCPU:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          maxCPU optionally caps total CPU requests across the workspace namespace.
+                          Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      maxGPUs:
+                        description: |-
+                          maxGPUs optionally caps total GPU requests (requests.nvidia.com/gpu) across
+                          the workspace namespace via native ResourceQuota. Leave nil when Kueue manages
+                          GPU quotas; set 0 to forbid GPU requests or a positive integer to cap them.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                      maxMemory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          maxMemory optionally caps total memory requests across the workspace namespace.
+                          Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      maxPods:
+                        description: maxPods caps simultaneously running pods in the
+                          workspace namespace (0 means unlimited).
+                        format: int32
+                        minimum: 0
+                        type: integer
+                      maxStorage:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: maxStorage caps persistent and shared storage
+                          combined (nil means unlimited).
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      storageClasses:
+                        description: storageClasses limits capacity and PVC count
+                          per StorageClass.
+                        items:
+                          description: StorageClassQuota limits storage capacity and
+                            PVC count for one StorageClass.
+                          properties:
+                            storage:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              description: storage is the total requested capacity
+                                for PVCs using this StorageClass.
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            storageClassName:
+                              description: storageClassName is the Kubernetes StorageClass
+                                name.
+                              minLength: 1
+                              type: string
+                            volumes:
+                              description: volumes is the maximum number of PVCs using
+                                this StorageClass.
+                              format: int32
+                              minimum: 0
+                              type: integer
+                          required:
+                          - storageClassName
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - storageClassName
+                        x-kubernetes-list-type: map
+                    type: object
+                    x-kubernetes-validations:
+                    - message: quota.maxCPU must be greater than zero
+                      rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
+                    - message: quota.maxMemory must be greater than zero
+                      rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
+                  resourcePools:
+                    description: resourcePools presets the ResourcePool allowlist
+                      for the workspace namespace.
+                    items:
+                      type: string
+                    maxItems: 64
+                    type: array
+                  storagePools:
+                    description: storagePools presets the StorageClass allowlist for
+                      the workspace namespace.
+                    items:
+                      type: string
+                    maxItems: 64
+                    type: array
+                type: object
+              description:
+                description: description documents the tier's intent and the defaults
+                  it applies.
+                maxLength: 4096
+                type: string
+              displayName:
+                description: displayName is a human-readable tier name shown in the
+                  UI and kubectl output.
+                maxLength: 256
+                type: string
+            required:
+            - defaults
+            type: object
+          status:
+            description: status defines the observed state of WorkspaceTemplate
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                format: int64
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: WorkspaceTemplate name must be a DNS-1123 subdomain
+          rule: self.metadata.name.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$') &&
+            size(self.metadata.name) <= 253 && !self.metadata.name.contains('..')
+    served: true
+    storage: true
+    subresources:
+      status: {}

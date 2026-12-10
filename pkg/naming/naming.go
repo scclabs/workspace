@@ -55,6 +55,9 @@ const (
 	// LabelDefaultMaxExecTimeSpot records the default max execution time in whole seconds
 	// for spot workloads on a managed Namespace for zero-CRD webhook injection.
 	LabelDefaultMaxExecTimeSpot = "workspace.scclabs.dev/max-exec-time-spot"
+	// LabelDefaultJobTTL records the default spec.ttlSecondsAfterFinished in whole seconds
+	// for batch/v1 Jobs admitted into a managed Namespace (zero-CRD webhook injection).
+	LabelDefaultJobTTL = "workspace.scclabs.dev/default-job-ttl"
 	// LabelKueueMaxExecTimeSeconds is Kueue's workload label setting spec.maximumExecutionTimeSeconds.
 	LabelKueueMaxExecTimeSeconds = "kueue.x-k8s.io/max-exec-time-seconds"
 	// LabelSharedResource marks a ConfigMap or Secret mirrored into Workspace namespaces
@@ -96,6 +99,9 @@ const (
 	LabelPlatformSecret = "workspace.scclabs.dev/platform-secret"
 	// LabelNetworkIsolated marks a Namespace participating in east-west network isolation ("true").
 	LabelNetworkIsolated = "workspace.scclabs.dev/network-isolated"
+	// LabelEgressProxyProfile names the platform egress profile whose httpProxy
+	// is injected into Pods of the Namespace (read by the Pod webhook).
+	LabelEgressProxyProfile = "workspace.scclabs.dev/egress-proxy-profile"
 	// LabelWebhookMutate enables admission MutatingWebhooks on a Namespace ("true").
 	LabelWebhookMutate = "workspace.scclabs.dev/webhook-mutate"
 	// LabelSecurityPolicy enables tenant security ValidatingAdmissionPolicies on a Namespace ("enforce").
@@ -149,6 +155,16 @@ const (
 	TaintNodeWarming = "workspace.scclabs.dev/node-warming"
 	// TaintTidalDraining is kept in tenant admission deny-lists for backward compatibility.
 	TaintTidalDraining = "workspace.scclabs.dev/tidal-draining"
+	// TaintHardwareUnhealthy excludes nodes flagged by a ResourcePool hardware health
+	// check when autoTaintUnhealthy is enabled; never applied to external taints.
+	TaintHardwareUnhealthy = "workspace.scclabs.dev/hardware-unhealthy"
+
+	// AnnotationIdleSince records when the idle reaper first observed a low-utilization
+	// GPU Pod (RFC3339 timestamp) so the idle window survives controller restarts.
+	AnnotationIdleSince = "workspace.scclabs.dev/idle-since"
+	// AnnotationIdleWarned records that the idle reaper already emitted a warning for the
+	// current idle interval, so grace-period notices are emitted exactly once.
+	AnnotationIdleWarned = "workspace.scclabs.dev/idle-warned"
 
 	// AnnotationAutoManaged marks auto-synthesized ResourcePools and InstanceTypes.
 	AnnotationAutoManaged = "workspace.scclabs.dev/auto-managed"
@@ -542,3 +558,48 @@ const (
 	KeySpec       = "spec"
 	KeyStatus     = "status"
 )
+
+// WorkspaceTemplate, soft-deletion, storage, and billing metadata constants.
+const (
+	// LabelManagedDataset marks a read-only shared dataset PVC projected by NamespaceStorage.
+	LabelManagedDataset = "workspace.scclabs.dev/managed-dataset"
+	// LabelDatasetName records the platform shared dataset name on a projected PVC.
+	LabelDatasetName = "workspace.scclabs.dev/dataset"
+	// LabelStorageVolumeKind distinguishes NamespaceStorage-managed PVC kinds ("volume" | "sharedDataset").
+	LabelStorageVolumeKind = "workspace.scclabs.dev/storage-volume-kind"
+	// LabelDeletionProtected mirrors Workspace.spec.deletionProtection=true onto the managed Namespace
+	// so deletion-guard admission policies can deny Namespace DELETE without a CRD lookup.
+	LabelDeletionProtected = "workspace.scclabs.dev/deletion-protected"
+
+	// AnnotationReclaimPolicy records the effective reclaim policy on NamespaceStorage-managed PVCs.
+	AnnotationReclaimPolicy = "workspace.scclabs.dev/reclaim-policy"
+	// AnnotationAccessFrozen marks a NamespaceAccess projected into the expired-access freeze state.
+	AnnotationAccessFrozen = "workspace.scclabs.dev/access-frozen"
+	// AnnotationTemplateName records the WorkspaceTemplate merged into a Workspace child CR.
+	AnnotationTemplateName = "workspace.scclabs.dev/template-name"
+	// AnnotationTemplateGeneration records the WorkspaceTemplate generation merged into a child CR.
+	AnnotationTemplateGeneration = "workspace.scclabs.dev/template-generation"
+
+	// OwnerKindNamespaceStorage is the NamespaceStorage CRD kind owning PVCs.
+	OwnerKindNamespaceStorage = "NamespaceStorage"
+	// FinalizerNamespaceStorage protects NamespaceStorage teardown until PVCs are deleted or detached.
+	FinalizerNamespaceStorage = "workspace.scclabs.dev/namespacestorage"
+
+	// ConditionStorage reports NamespaceStorage projection readiness on a Workspace.
+	ConditionStorage = "StorageReady"
+	// ConditionTemplateResolved reports WorkspaceTemplate resolution state on a Workspace.
+	ConditionTemplateResolved = "TemplateResolved"
+	// ConditionRetentionExpired reports that an expired Workspace exceeded its post-expiry grace period.
+	ConditionRetentionExpired = "RetentionExpired"
+	// ConditionBudgetWarning reports that a Workspace approached or exceeded its GPU-hour budget.
+	ConditionBudgetWarning = "BudgetWarning"
+)
+
+// Storage volume kinds recorded on LabelStorageVolumeKind.
+const (
+	StorageVolumeKindVolume        = "volume"
+	StorageVolumeKindSharedDataset = "sharedDataset"
+)
+
+// DatasetPVCName returns the default projected PVC name for a platform shared dataset.
+func DatasetPVCName(name string) string { return BoundedName("dataset-" + SanitizeName(name)) }

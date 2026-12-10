@@ -10,6 +10,7 @@ rules:
   - configmaps
   - limitranges
   - namespaces
+  - persistentvolumeclaims
   - resourcequotas
   - secrets
   verbs:
@@ -33,11 +34,26 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods
+  - persistentvolumes
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/eviction
+  verbs:
+  - create
 - apiGroups:
   - ""
   resources:
@@ -170,6 +186,7 @@ rules:
   - namespacequeues
   - namespacequotas
   - namespaceregistries
+  - namespacestorages
   - resourcepools
   - workspaces
   verbs:
@@ -188,6 +205,7 @@ rules:
   - namespacequeues/finalizers
   - namespacequotas/finalizers
   - namespaceregistries/finalizers
+  - namespacestorages/finalizers
   - resourcepools/finalizers
   - workspaces/finalizers
   verbs:
@@ -201,12 +219,21 @@ rules:
   - namespacequeues/status
   - namespacequotas/status
   - namespaceregistries/status
+  - namespacestorages/status
   - resourcepools/status
   - workspaces/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - workspacetemplates
+  verbs:
+  - get
+  - list
+  - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

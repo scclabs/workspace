@@ -1,0 +1,314 @@
+{{- if .Values.crd.enabled }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: namespacestorages.workspace.scclabs.dev
+spec:
+  group: workspace.scclabs.dev
+  names:
+    categories:
+    - workspace
+    kind: NamespaceStorage
+    listKind: NamespaceStorageList
+    plural: namespacestorages
+    shortNames:
+    - nsstorage
+    singular: namespacestorage
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].reason
+      name: Reason
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          NamespaceStorage declares persistent volumes and read-only shared datasets for a
+          Kubernetes Namespace matching metadata.name (standalone and Workspace-owned).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              NamespaceStorageSpec declares persistent volumes and read-only shared datasets
+              projected into one Kubernetes Namespace (1:1 mapped by metadata.name).
+            properties:
+              sharedDatasets:
+                description: |-
+                  sharedDatasets projects platform-curated read-only datasets (models, weights,
+                  tokenizers) as ReadOnlyMany PVCs labeled workspace.scclabs.dev/managed-dataset=true.
+                items:
+                  description: |-
+                    SharedDatasetSpec projects one platform-curated read-only dataset into the target
+                    namespace as a ReadOnlyMany PersistentVolumeClaim.
+                  properties:
+                    name:
+                      description: name is the platform dataset catalog name (DNS-1123
+                        label).
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    pvcName:
+                      description: pvcName overrides the projected PVC name; it defaults
+                        to "dataset-<name>".
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    size:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        size is the requested capacity; when empty and volumeName is set the bound PV
+                        capacity is used, and non-positive values are rejected by the controller.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    storageClassName:
+                      description: storageClassName optionally selects the StorageClass
+                        for dynamic projection.
+                      maxLength: 253
+                      type: string
+                    volumeName:
+                      description: volumeName binds the projected PVC to a specific
+                        pre-provisioned ReadOnlyMany PV.
+                      maxLength: 253
+                      pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - name
+                  type: object
+                  x-kubernetes-validations:
+                  - message: sharedDatasets[].storageClassName must be a non-empty
+                      StorageClass name
+                    rule: '!has(self.storageClassName) || (size(self.storageClassName)
+                      > 0 && self.storageClassName.matches(''^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$''))'
+                  - message: sharedDatasets[] must set volumeName (static PV binding)
+                      or storageClassName (dynamic provisioning)
+                    rule: has(self.volumeName) || has(self.storageClassName)
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              storagePools:
+                description: |-
+                  storagePools lists StorageClass names allowed for this namespace's volumes.
+                  Empty allows any StorageClass that exists in the cluster. Entries are enforced by
+                  the controller against the StorageClasses present in the cluster.
+                items:
+                  maxLength: 253
+                  type: string
+                maxItems: 64
+                type: array
+              volumes:
+                description: volumes declares read-write persistent data volumes for
+                  the namespace.
+                items:
+                  description: |-
+                    StorageVolumeSpec declares one persistent data volume provisioned into the
+                    target namespace as a PersistentVolumeClaim.
+                  properties:
+                    accessMode:
+                      default: ReadWriteMany
+                      description: accessMode is the PVC access mode (defaults to
+                        ReadWriteMany for shared team volumes).
+                      enum:
+                      - ReadWriteOnce
+                      - ReadWriteMany
+                      - ReadOnlyMany
+                      - ReadWriteOncePod
+                      type: string
+                    name:
+                      description: name is the PVC name created inside the target
+                        namespace (DNS-1123 label).
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    reclaimPolicy:
+                      default: Retain
+                      description: |-
+                        reclaimPolicy decides what happens to this volume when the volume entry or the
+                        NamespaceStorage is removed: Retain (default) detaches and keeps the PVC,
+                        Delete removes the PVC.
+                      enum:
+                      - Retain
+                      - Delete
+                      type: string
+                    size:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: |-
+                        size is the requested capacity (e.g. "500Gi"); values <= 0 are rejected by the
+                        NamespaceStorage controller (the quantity cost rules do not fit the CRD CEL budget).
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    storageClassName:
+                      description: |-
+                        storageClassName is the StorageClass backing this volume and must match the
+                        allowed storagePools of the namespace (or an existing StorageClass when unset).
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  - size
+                  - storageClassName
+                  type: object
+                  x-kubernetes-validations:
+                  - message: volumes[].storageClassName must be a non-empty StorageClass
+                      name
+                    rule: '!has(self.storageClassName) || (size(self.storageClassName)
+                      > 0 && self.storageClassName.matches(''^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$''))'
+                  - message: volumes[].accessMode must be writable; read-only data
+                      belongs in sharedDatasets
+                    rule: '!has(self.accessMode) || size(self.accessMode) == 0 ||
+                      self.accessMode != ''ReadOnlyMany'''
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+            type: object
+            x-kubernetes-validations:
+            - message: volumes[].name must not collide with a projected shared dataset
+                PVC name
+              rule: '!(has(self.volumes) && has(self.sharedDatasets)) || !self.volumes.exists(v,
+                self.sharedDatasets.exists(s, (has(s.pvcName) && size(s.pvcName) >
+                0 ? s.pvcName : ''dataset-'' + s.name) == v.name))'
+          status:
+            description: NamespaceStorageStatus defines the observed state of NamespaceStorage.
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                format: int64
+                type: integer
+              volumes:
+                description: volumes reports each projected volume and dataset.
+                items:
+                  description: NamespaceStorageVolumeStatus reports the reconciled
+                    state of one projected volume or dataset.
+                  properties:
+                    accessMode:
+                      description: accessMode is the effective PVC access mode.
+                      type: string
+                    kind:
+                      description: kind is "volume" or "sharedDataset".
+                      type: string
+                    name:
+                      description: name is the spec entry name (volume name or dataset
+                        name).
+                      type: string
+                    phase:
+                      description: phase is Bound, Pending, Missing, or Invalid.
+                      type: string
+                    pvcName:
+                      description: pvcName is the projected PersistentVolumeClaim
+                        name inside the namespace.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: NamespaceStorage name must be a DNS-1123 label matching the target
+            Namespace
+          rule: self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name)
+            <= 63
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

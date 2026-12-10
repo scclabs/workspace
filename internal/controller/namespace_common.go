@@ -71,6 +71,7 @@ const (
 	reasonApplied                     = "Applied"
 	reasonDisabled                    = "Disabled"
 	reasonDegradedNoCilium            = "DegradedNoCilium"
+	reasonUnknownEgressProfile        = "UnknownEgressProfile"
 	reasonDegradedUnprotectedPodNetns = "DegradedUnprotectedPodNetns"
 	singletonCRName                   = "default"
 )
@@ -375,6 +376,9 @@ func ownedObjectPayloadEqual(oldObj, newObj client.Object) bool {
 		n, ok := newObj.(*corev1.ConfigMap)
 		return ok && equality.Semantic.DeepEqual(o.Data, n.Data) &&
 			equality.Semantic.DeepEqual(o.BinaryData, n.BinaryData)
+	case *corev1.PersistentVolumeClaim:
+		n, ok := newObj.(*corev1.PersistentVolumeClaim)
+		return ok && pvcPayloadMatches(o, n)
 	case *unstructured.Unstructured:
 		n, ok := newObj.(*unstructured.Unstructured)
 		return ok && equality.Semantic.DeepEqual(o.Object[naming.KeySpec], n.Object[naming.KeySpec])
@@ -502,6 +506,8 @@ func newEmptyObjectLike(obj client.Object) client.Object {
 		return &corev1.ServiceAccount{}
 	case *corev1.Namespace:
 		return &corev1.Namespace{}
+	case *corev1.PersistentVolumeClaim:
+		return &corev1.PersistentVolumeClaim{}
 	case *v1alpha1.NamespaceNetwork:
 		return &v1alpha1.NamespaceNetwork{}
 	case *v1alpha1.NamespaceQuota:
@@ -623,6 +629,9 @@ func managedCorePayloadMatches(desired, existing client.Object) (matched, handle
 	case *corev1.Namespace:
 		_, ok := existing.(*corev1.Namespace)
 		return ok, true
+	case *corev1.PersistentVolumeClaim:
+		e, ok := existing.(*corev1.PersistentVolumeClaim)
+		return ok && pvcPayloadMatches(d, e), true
 	default:
 		return false, false
 	}
@@ -647,6 +656,34 @@ func serviceAccountPayloadMatches(d, e *corev1.ServiceAccount) bool {
 	}
 	if len(d.ImagePullSecrets) > 0 && !equality.Semantic.DeepEqual(d.ImagePullSecrets, e.ImagePullSecrets) {
 		return false
+	}
+	return true
+}
+
+// pvcPayloadMatches compares only the claim fields the operator owns. The API
+// server defaults volumeMode and, once bound, sets spec.volumeName on dynamically
+// provisioned claims, so a whole-Spec comparison would never converge.
+func pvcPayloadMatches(desired, existing *corev1.PersistentVolumeClaim) bool {
+	if len(desired.Spec.AccessModes) != len(existing.Spec.AccessModes) {
+		return false
+	}
+	for _, mode := range desired.Spec.AccessModes {
+		if !slices.Contains(existing.Spec.AccessModes, mode) {
+			return false
+		}
+	}
+	if desired.Spec.StorageClassName != nil &&
+		(existing.Spec.StorageClassName == nil || *desired.Spec.StorageClassName != *existing.Spec.StorageClassName) {
+		return false
+	}
+	if desired.Spec.VolumeName != "" && desired.Spec.VolumeName != existing.Spec.VolumeName {
+		return false
+	}
+	for name, want := range desired.Spec.Resources.Requests {
+		got, ok := existing.Spec.Resources.Requests[name]
+		if !ok || got.Cmp(want) != 0 {
+			return false
+		}
 	}
 	return true
 }
