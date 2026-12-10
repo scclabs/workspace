@@ -405,6 +405,7 @@ func main() {
 			Config:                  cfg,
 			Recorder:                mgr.GetEventRecorder("workspace-resourcepool"),
 			Accounting:              nodeAccounting,
+			ClusterIndex:            controller.NewClusterStateIndex(),
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 		if kueue {

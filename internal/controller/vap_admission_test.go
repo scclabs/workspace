@@ -151,6 +151,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		vaps := renderChartVAPs(
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
+			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=true",
 		)
 		Expect(vaps).NotTo(BeEmpty())
 
@@ -473,6 +474,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				Name: "vap-opt-ws",
 				Labels: map[string]string{
 					naming.LabelWorkspace:          "vap-opt-ws",
+					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
 					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
 				},
 			},

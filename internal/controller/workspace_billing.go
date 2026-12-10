@@ -62,7 +62,11 @@ func (r *WorkspaceReconciler) sampleBillingUsage(ws *v1.Workspace, st *v1.Worksp
 			continue
 		}
 		totalGPUs += int64(count)
-		usage[metrics.GPUUsageKey{Family: family, QueueClass: "OnDemand"}] = count
+		usage[metrics.GPUUsageKey{
+			Family:     family,
+			QueueClass: "OnDemand",
+			CostCenter: ws.Spec.Billing.CostCenter,
+		}] = count
 	}
 	if totalGPUs <= 0 {
 		return
