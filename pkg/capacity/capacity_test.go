@@ -557,15 +557,15 @@ func TestEffectiveGuaranteesOverlaysActiveWindow(t *testing.T) {
 					{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8},
 					{GPUModel: "5090", GuaranteedGPUs: 4},
 				},
+				Schedules: []v1.QuotaScheduleWindow{{
+					Name:     "business-hours",
+					Cron:     "0 9 * * *",
+					Duration: metav1.Duration{Duration: 8 * time.Hour},
+					Guarantees: []v1.WorkspaceComputeQuota{
+						{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 16},
+					},
+				}},
 			},
-			Schedules: []v1.QuotaScheduleWindow{{
-				Name:     "business-hours",
-				Cron:     "0 9 * * *",
-				Duration: metav1.Duration{Duration: 8 * time.Hour},
-				Guarantees: []v1.WorkspaceComputeQuota{
-					{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 16},
-				},
-			}},
 		},
 	}
 

@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -148,6 +149,7 @@ type WorkspaceReconciler struct {
 	configGen            atomic.Uint64
 	stateMu              sync.Mutex
 	syncState            map[string]workspaceSyncState
+	billingSampleAt      map[string]time.Time
 	registryOIDCGroup    map[string]string
 	sharedCMKeys         map[types.NamespacedName]struct{}
 	sharedSecretKeys     map[types.NamespacedName]struct{}
@@ -368,7 +370,8 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.clearWorkspaceState(req.Name)
-			metrics.DeleteWorkspace(req.Name)
+			r.clearBillingSample(req.Name)
+			deleteWorkspaceMetrics(req.Name)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -382,7 +385,8 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if !ws.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
 			r.clearWorkspaceState(ws.Name)
-			metrics.DeleteWorkspace(ws.Name)
+			r.clearBillingSample(ws.Name)
+			deleteWorkspaceMetrics(ws.Name)
 			return ctrl.Result{}, nil
 		}
 		done, err := r.finalize(ctx, ws, cfg, ns)
@@ -390,7 +394,8 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{RequeueAfter: time.Second}, err
 		}
 		r.clearWorkspaceState(ws.Name)
-		metrics.DeleteWorkspace(ws.Name)
+		r.clearBillingSample(ws.Name)
+		deleteWorkspaceMetrics(ws.Name)
 		controllerutil.RemoveFinalizer(ws, naming.FinalizerWorkspace)
 		return ctrl.Result{}, r.Update(ctx, ws)
 	}
@@ -411,7 +416,11 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	expired, ttlRequeue := r.evaluateWorkspaceTTL(ws, orig)
-	effectiveSuspend := ws.Spec.Suspend || expired
+	budgetSuspend, budgetPolicy := r.evaluateWorkspaceBilling(ws, orig)
+	if budgetPolicy != "" {
+		ws.Spec.SuspendPolicy = budgetPolicy
+	}
+	effectiveSuspend := ws.Spec.Suspend || expired || budgetSuspend
 	accessFrozen := accessFreezeActive(ws, expired)
 
 	var allChildrenReady bool
@@ -601,10 +610,32 @@ func (r *WorkspaceReconciler) isWorkspaceExpired(ws *v1.Workspace) bool {
 	return ws != nil && ws.Spec.ExpiresAt != nil && !r.now().Before(ws.Spec.ExpiresAt.Time)
 }
 
+func deleteWorkspaceMetrics(name string) {
+	metrics.DeleteWorkspace(name)
+	metrics.DeleteExpired(name)
+	metrics.DeleteBudgetUtilization(name)
+	metrics.DeleteComputeGPUSeconds(name)
+}
+
+func (r *WorkspaceReconciler) clearBillingSample(name string) {
+	r.stateMu.Lock()
+	delete(r.billingSampleAt, name)
+	r.stateMu.Unlock()
+}
+
+const (
+	expiredStageSuspended        = "suspended"
+	expiredStageRetentionExpired = "retention_expired"
+)
+
 func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool, time.Duration) {
 	if ws.Spec.ExpiresAt == nil {
 		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionExpired)
 		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionRetentionExpired)
+		metrics.ObserveExpiredState(ws.Name, map[string]bool{
+			expiredStageSuspended:        false,
+			expiredStageRetentionExpired: false,
+		})
 		return false, 0
 	}
 	now := r.now()
@@ -616,12 +647,155 @@ func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool
 			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonWorkspaceExpired, "Expire",
 				"Workspace %s expired at %s and has been suspended", ws.Name, expStr)
 		}
-		return true, r.evaluateRetentionGrace(ws, orig, now, expStr)
+		requeue := r.evaluateRetentionGrace(ws, orig, now, expStr)
+		metrics.ObserveExpiredState(ws.Name, map[string]bool{
+			expiredStageSuspended:        true,
+			expiredStageRetentionExpired: meta.IsStatusConditionTrue(ws.Status.Conditions, naming.ConditionRetentionExpired),
+		})
+		return true, requeue
 	}
 	setCondition(ws, v1.ConditionExpired, metav1.ConditionFalse, "Active",
 		fmt.Sprintf("workspace expires at %s", expStr))
 	meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionRetentionExpired)
+	metrics.ObserveExpiredState(ws.Name, map[string]bool{
+		expiredStageSuspended:        false,
+		expiredStageRetentionExpired: false,
+	})
 	return false, ws.Spec.ExpiresAt.Sub(now)
+}
+
+const (
+	budgetStateWithin   = "WithinBudget"
+	budgetStateWarning  = "Warning"
+	budgetStateExceeded = "Exceeded"
+)
+
+func (r *WorkspaceReconciler) sampleBillingUsage(ws *v1.Workspace, st *v1.WorkspaceBillingStatus, now time.Time) {
+	r.stateMu.Lock()
+	if r.billingSampleAt == nil {
+		r.billingSampleAt = make(map[string]time.Time)
+	}
+	prev, hasPrev := r.billingSampleAt[ws.Name]
+	r.billingSampleAt[ws.Name] = now
+	r.stateMu.Unlock()
+
+	if !hasPrev || !now.After(prev) || len(ws.Status.AllocatedGPUs) == 0 {
+		return
+	}
+	elapsedSec := now.Sub(prev).Seconds()
+	usage := make(map[metrics.GPUUsageKey]int32, len(ws.Status.AllocatedGPUs))
+	var totalGPUs int64
+	for family, count := range ws.Status.AllocatedGPUs {
+		if count <= 0 {
+			continue
+		}
+		totalGPUs += int64(count)
+		usage[metrics.GPUUsageKey{Family: family, QueueClass: "OnDemand"}] = count
+	}
+	if totalGPUs <= 0 {
+		return
+	}
+	metrics.AddComputeGPUSeconds(ws.Name, usage, elapsedSec)
+	addedMilliHours := int64((float64(totalGPUs) * elapsedSec / 3600.0) * 1000.0)
+	if addedMilliHours <= 0 {
+		return
+	}
+	cur := int64(0)
+	if st.ConsumedGPUHours != nil {
+		cur = st.ConsumedGPUHours.MilliValue()
+	}
+	st.ConsumedGPUHours = resource.NewMilliQuantity(cur+addedMilliHours, resource.DecimalSI)
+}
+
+func (r *WorkspaceReconciler) evaluateWorkspaceBilling(ws, orig *v1.Workspace) (bool, v1.SuspendPolicy) {
+	if ws.Spec.Billing == nil {
+		ws.Status.Billing = nil
+		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionBudgetWarning)
+		metrics.DeleteBudgetUtilization(ws.Name)
+		r.clearBillingSample(ws.Name)
+		return false, ""
+	}
+	now := r.now().UTC()
+	st := &v1.WorkspaceBillingStatus{}
+	if ws.Status.Billing != nil {
+		st = ws.Status.Billing.DeepCopy()
+	}
+	period := v1.BillingPeriodMonthly
+	if ws.Spec.Billing.Budget != nil && ws.Spec.Billing.Budget.Period != "" {
+		period = ws.Spec.Billing.Budget.Period
+	}
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	if st.PeriodStart == nil || (period == v1.BillingPeriodMonthly && st.PeriodStart.UTC().Before(monthStart)) {
+		ps := metav1.NewTime(monthStart)
+		if period == v1.BillingPeriodTotal {
+			ps = metav1.NewTime(now)
+		}
+		st.PeriodStart = &ps
+		zero := resource.MustParse("0")
+		st.ConsumedGPUHours = &zero
+	}
+
+	r.sampleBillingUsage(ws, st, now)
+
+	budget := ws.Spec.Billing.Budget
+	if budget == nil || budget.LimitGPUHours <= 0 {
+		st.BudgetState = budgetStateWithin
+		ws.Status.Billing = st
+		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionBudgetWarning)
+		metrics.DeleteBudgetUtilization(ws.Name)
+		return false, ""
+	}
+	return r.applyBudgetThresholds(ws, orig, st, budget)
+}
+
+func (r *WorkspaceReconciler) applyBudgetThresholds(
+	ws, orig *v1.Workspace, st *v1.WorkspaceBillingStatus, budget *v1.WorkspaceBudgetSpec,
+) (bool, v1.SuspendPolicy) {
+	consumedHours := float64(0)
+	if st.ConsumedGPUHours != nil {
+		consumedHours = float64(st.ConsumedGPUHours.MilliValue()) / 1000.0
+	}
+	ratio := consumedHours / float64(budget.LimitGPUHours)
+	metrics.ObserveBudgetUtilization(ws.Name, ratio)
+
+	warnPct := int32(80)
+	if budget.WarningThresholdPercent != nil && *budget.WarningThresholdPercent > 0 {
+		warnPct = *budget.WarningThresholdPercent
+	}
+	switch {
+	case ratio >= 1.0:
+		st.BudgetState = budgetStateExceeded
+		setCondition(ws, naming.ConditionBudgetWarning, metav1.ConditionTrue, budgetStateExceeded,
+			fmt.Sprintf("consumed %.2f / %d GPU-hours (%.0f%%)", consumedHours, budget.LimitGPUHours, ratio*100))
+		if orig.Status.Billing == nil || orig.Status.Billing.BudgetState != budgetStateExceeded {
+			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, budgetStateExceeded, "Budget",
+				"Workspace %s exceeded GPU-hour budget (%.2f / %d)", ws.Name, consumedHours, budget.LimitGPUHours)
+		}
+		ws.Status.Billing = st
+		if budget.ExceededAction == v1.BudgetExceededSuspendHold {
+			return true, v1.SuspendPolicyHold
+		}
+		if budget.ExceededAction == v1.BudgetExceededSuspendHoldAndDrain {
+			return true, v1.SuspendPolicyHoldAndDrain
+		}
+		return false, ""
+	case ratio*100 >= float64(warnPct):
+		st.BudgetState = budgetStateWarning
+		setCondition(ws, naming.ConditionBudgetWarning, metav1.ConditionTrue, "BudgetWarning",
+			fmt.Sprintf("consumed %.2f / %d GPU-hours (%.0f%%)", consumedHours, budget.LimitGPUHours, ratio*100))
+		if orig.Status.Billing == nil || orig.Status.Billing.BudgetState != budgetStateWarning {
+			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, "BudgetWarning", "Budget",
+				"Workspace %s reached %.0f%% of GPU-hour budget", ws.Name, ratio*100)
+		}
+		ws.Status.Billing = st
+		return false, ""
+	default:
+		st.BudgetState = budgetStateWithin
+		setCondition(ws, naming.ConditionBudgetWarning, metav1.ConditionFalse, budgetStateWithin,
+			fmt.Sprintf("consumed %.2f / %d GPU-hours", consumedHours, budget.LimitGPUHours))
+		ws.Status.Billing = st
+		return false, ""
+	}
 }
 
 // evaluateRetentionGrace gates post-expiry deletion on lifecycle.gracePeriodAfterExpiry.
@@ -1138,15 +1312,7 @@ func (r *WorkspaceReconciler) reconcileChildQueue(
 	}
 	guaranteedByFamily := workspaceGuaranteedByFamily(ws)
 	if ws.Spec.Compute != nil {
-		spec.DefaultQueue = ws.Spec.Compute.DefaultQueue
-		spec.DefaultInstanceType = ws.Spec.Compute.DefaultInstanceType
-		spec.InstanceTypePolicy = ws.Spec.Compute.InstanceTypePolicy
-		spec.OnDemandEnabled = ws.Spec.Compute.OnDemandEnabled
-		spec.FairSharingWeight = ws.Spec.Compute.FairSharingWeight
-		spec.Cohort = ws.Spec.Compute.Cohort
-		spec.MaxExecutionTime = ws.Spec.Compute.MaxExecutionTime
-		spec.Guarantees = ws.Spec.Compute.Guarantees
-		spec.Spot = ws.Spec.Compute.Spot
+		spec.WorkspaceComputeSpec = *ws.Spec.Compute.DeepCopy()
 	}
 	anns, err := r.prepareChildAnnotations(ctx, ws, ns, adopted, naming.OwnerKindNamespaceQueue, &v1.NamespaceQueue{})
 	if err != nil {

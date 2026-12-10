@@ -164,7 +164,7 @@ func (r *NamespaceStorageReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, st, orig, &st.Status, &orig.Status)
 	}
 
-	if err := r.reconcileStorage(ctx, st, ns, wsName); err != nil {
+	if err := r.reconcileStorage(ctx, st, cfg, ns, wsName); err != nil {
 		setReadyCondition(&st.Status.Conditions, st.Generation, metav1.ConditionFalse,
 			reasonStorageApplyFailed, err.Error())
 		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonStorageApplyFailed {
@@ -186,7 +186,7 @@ func (r *NamespaceStorageReconciler) Reconcile(ctx context.Context, req ctrl.Req
 // reconcileStorage projects every declared volume and shared dataset, prunes
 // undeclared managed PVCs, and aggregates the workload status.
 func (r *NamespaceStorageReconciler) reconcileStorage(
-	ctx context.Context, st *v1.NamespaceStorage, ns, wsName string,
+	ctx context.Context, st *v1.NamespaceStorage, cfg *platform.Config, ns, wsName string,
 ) error {
 	labels := ownerLabels(naming.OwnerKindNamespaceStorage)
 	if wsName != "" && ownedByWorkspace(st, wsName) {
@@ -238,7 +238,7 @@ func (r *NamespaceStorageReconciler) reconcileStorage(
 	}
 
 	for i := range st.Spec.SharedDatasets {
-		ds := &st.Spec.SharedDatasets[i]
+		ds := resolveSharedDatasetSpec(&st.Spec.SharedDatasets[i], cfg)
 		pvcName := sharedDatasetPVCName(ds)
 		desired[pvcName] = struct{}{}
 		status := v1.NamespaceStorageVolumeStatus{
@@ -377,6 +377,32 @@ func sharedDatasetPVCName(ds *v1.SharedDatasetSpec) string {
 		return ds.PVCName
 	}
 	return naming.DatasetPVCName(ds.Name)
+}
+
+// resolveSharedDatasetSpec enriches a tenant SharedDatasetSpec with matching
+// platform-level defaults from workspace-platform storage.sharedDatasets when
+// storageClassName or size are omitted.
+func resolveSharedDatasetSpec(ds *v1.SharedDatasetSpec, cfg *platform.Config) *v1.SharedDatasetSpec {
+	if ds == nil || cfg == nil || len(cfg.Storage.SharedDatasets) == 0 {
+		return ds
+	}
+	for i := range cfg.Storage.SharedDatasets {
+		pds := &cfg.Storage.SharedDatasets[i]
+		if pds.Name != ds.Name {
+			continue
+		}
+		out := ds.DeepCopy()
+		if out.StorageClassName == "" {
+			out.StorageClassName = pds.StorageClassName
+		}
+		if out.Size == nil && pds.Size != "" {
+			if q, err := resource.ParseQuantity(pds.Size); err == nil {
+				out.Size = &q
+			}
+		}
+		return out
+	}
+	return ds
 }
 
 func buildStorageVolumePVC(

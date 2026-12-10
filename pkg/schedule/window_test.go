@@ -217,12 +217,12 @@ func TestNextTransitionPrefersEarliestAcrossWindows(t *testing.T) {
 func TestNextTransitionForQueues(t *testing.T) {
 	now := time.Date(2026, time.March, 2, 9, 30, 0, 0, time.UTC)
 	queues := []v1.NamespaceQueue{
-		{Spec: v1.NamespaceQueueSpec{Schedules: []v1.QuotaScheduleWindow{
+		{Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Schedules: []v1.QuotaScheduleWindow{
 			window("a", "0 9 * * *", "2h", "UTC"),
-		}}},
-		{Spec: v1.NamespaceQueueSpec{Schedules: []v1.QuotaScheduleWindow{
+		}}}},
+		{Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Schedules: []v1.QuotaScheduleWindow{
 			window("b", "0 9 * * *", "1h", "UTC"),
-		}}},
+		}}}},
 		{Spec: v1.NamespaceQueueSpec{}},
 	}
 	next, ok := NextTransitionForQueues(queues, now)

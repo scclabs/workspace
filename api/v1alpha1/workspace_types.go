@@ -179,6 +179,7 @@ type WorkspaceSpotQuota struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'ondemand' && (!has(self.ondemandEnabled) || self.ondemandEnabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="defaultQueue must select an enabled ondemand or spot queue"
 // +kubebuilder:validation:XValidation:rule="!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.guarantees) && size(self.guarantees) > 0)",message="guarantees cannot be configured when ondemandEnabled is false"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="maxExecutionTime must be a positive duration of at least 1s"
+// +kubebuilder:validation:XValidation:rule="!has(self.schedules) || self.schedules.all(s, self.schedules.filter(x, x.name == s.name).size() == 1)",message="schedule names must be unique"
 type WorkspaceComputeSpec struct {
 	// defaultQueue selects the LocalQueue automatically injected onto workloads
 	// that omit kueue.x-k8s.io/queue-name ("ondemand" or "spot").
@@ -230,6 +231,30 @@ type WorkspaceComputeSpec struct {
 	// spot configures opportunistic Spot queue caps per hardware family.
 	// +optional
 	Spot *WorkspaceSpotQuota `json:"spot,omitempty"`
+	// defaultJobTTLSecondsAfterFinished is projected to the Namespace label
+	// workspace.scclabs.dev/default-job-ttl so the mutating webhook can default
+	// batch/v1 Job spec.ttlSecondsAfterFinished without CRD lookups (minimum 60).
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=2592000
+	// +optional
+	DefaultJobTTLSecondsAfterFinished *int32 `json:"defaultJobTTLSecondsAfterFinished,omitempty"`
+	// idlePolicy configures optional idle GPU detection and reaping for this namespace.
+	// +optional
+	IdlePolicy *IdleReaperPolicy `json:"idlePolicy,omitempty"`
+	// schedules declares cron-based tidal quota windows. The active window's guarantees
+	// replace the baseline guarantees in the projected ClusterQueue and cohort accounting.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=16
+	Schedules []QuotaScheduleWindow `json:"schedules,omitempty"`
+	// admissionChecks is projected verbatim to ClusterQueue.spec.admissionChecks
+	// (for example Kueue ProvisioningRequest checks from Cluster Autoscaler).
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+	AdmissionChecks []string `json:"admissionChecks,omitempty"`
 }
 
 // EgressMode controls outbound traffic from workspace pods.
@@ -271,6 +296,19 @@ type WorkspaceNetworkSpec struct {
 	// egressDenyCIDRs lists outbound IP/CIDR blocklist entries (deny always overrides allow).
 	// +optional
 	EgressDenyCIDRs []string `json:"egressDenyCIDRs,omitempty"`
+	// egressProfiles references platform-owned named egress allowlist groups defined
+	// in workspace-platform network.egressProfiles.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	EgressProfiles []string `json:"egressProfiles,omitempty"`
+	// injectProxy enables zero-CRD HTTP_PROXY/HTTPS_PROXY/NO_PROXY injection into Pods
+	// when a referenced egressProfile defines an httpProxy endpoint.
+	// +optional
+	InjectProxy *bool `json:"injectProxy,omitempty"`
 	// gatewayAccessMode controls whether this workspace accepts Shared gateways (default) or Dedicated gateways.
 	// +kubebuilder:validation:Enum=Shared;Dedicated
 	// +kubebuilder:default=Shared

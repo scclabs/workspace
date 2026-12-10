@@ -57,10 +57,10 @@ func idleTestQueue(namespace string, policy *v1.IdleReaperPolicy) *v1.NamespaceQ
 	return &v1.NamespaceQueue{
 		ObjectMeta: metav1.ObjectMeta{Name: namespace},
 		Spec: v1.NamespaceQueueSpec{
-			IdlePolicy: policy,
 			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
 				DefaultInstanceType: "nvidia-gpu",
 				DefaultQueue:        "ondemand",
+				IdlePolicy:          policy,
 			},
 		},
 	}

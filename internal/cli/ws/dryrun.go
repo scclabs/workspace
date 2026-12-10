@@ -480,7 +480,7 @@ func renderDryRunRejection(out io.Writer, rej *DryRunRejection) error {
 			return err
 		}
 	}
-	for _, line := range strings.Split(rej.Message, "\n") {
+	for line := range strings.SplitSeq(rej.Message, "\n") {
 		if _, err := fmt.Fprintf(out, "  %s\n", strings.TrimSpace(line)); err != nil {
 			return err
 		}

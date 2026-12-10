@@ -61,6 +61,10 @@ func mergeNetwork(dst v1.WorkspaceNetworkSpec, def *v1.WorkspaceNetworkSpec) v1.
 	if len(dst.EgressDenyCIDRs) == 0 && len(def.EgressDenyCIDRs) > 0 {
 		dst.EgressDenyCIDRs = slices.Clone(def.EgressDenyCIDRs)
 	}
+	if len(dst.EgressProfiles) == 0 && len(def.EgressProfiles) > 0 {
+		dst.EgressProfiles = slices.Clone(def.EgressProfiles)
+	}
+	dst.InjectProxy = boolOr(dst.InjectProxy, def.InjectProxy)
 	if dst.GatewayAccessMode == "" {
 		dst.GatewayAccessMode = def.GatewayAccessMode
 	}
@@ -129,6 +133,20 @@ func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
 		out.Guarantees = slices.Clone(def.Guarantees)
 	}
 	out.Spot = mergeSpot(out.Spot, def.Spot)
+	out.DefaultJobTTLSecondsAfterFinished = int32Or(
+		out.DefaultJobTTLSecondsAfterFinished, def.DefaultJobTTLSecondsAfterFinished)
+	if out.IdlePolicy == nil && def.IdlePolicy != nil {
+		out.IdlePolicy = def.IdlePolicy.DeepCopy()
+	}
+	if len(out.Schedules) == 0 && len(def.Schedules) > 0 {
+		out.Schedules = make([]v1.QuotaScheduleWindow, len(def.Schedules))
+		for i := range def.Schedules {
+			out.Schedules[i] = *def.Schedules[i].DeepCopy()
+		}
+	}
+	if len(out.AdmissionChecks) == 0 && len(def.AdmissionChecks) > 0 {
+		out.AdmissionChecks = slices.Clone(def.AdmissionChecks)
+	}
 	return out
 }
 

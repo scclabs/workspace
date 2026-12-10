@@ -105,10 +105,6 @@ type QuotaScheduleWindow struct {
 
 // NamespaceQueueSpec configures Kueue queues, hardware pool access, and default
 // admission queue/instance-type metadata for a Kubernetes Namespace (1:1 mapped by metadata.name).
-// +kubebuilder:validation:XValidation:rule="!has(self.schedules) || self.schedules.all(s, self.schedules.filter(x, x.name == s.name).size() == 1)",message="schedule names must be unique"
-// +kubebuilder:validation:XValidation:rule="!has(self.schedules) || size(self.schedules) <= 16",message="at most 16 quota schedule windows are supported"
-// +kubebuilder:validation:XValidation:rule="!has(self.admissionChecks) || self.admissionChecks.all(a, a.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'))",message="admissionChecks entries must be DNS-1123 subdomain AdmissionCheck names"
-// +kubebuilder:validation:XValidation:rule="!has(self.admissionChecks) || self.admissionChecks.all(a, self.admissionChecks.filter(x, x == a).size() == 1)",message="admissionChecks must be unique"
 type NamespaceQueueSpec struct {
 	// suspend freezes compute queues by setting stopPolicy on every managed ClusterQueue.
 	// +optional
@@ -122,33 +118,10 @@ type NamespaceQueueSpec struct {
 	// (empty allows all pools).
 	// +optional
 	ResourcePools []string `json:"resourcePools,omitempty"`
-	// defaultJobTTLSecondsAfterFinished is projected to the Namespace label
-	// workspace.scclabs.dev/default-job-ttl so the mutating webhook can default
-	// batch/v1 Job spec.ttlSecondsAfterFinished without CRD lookups (minimum 60).
-	// +kubebuilder:validation:Minimum=60
-	// +kubebuilder:validation:Maximum=2592000
-	// +optional
-	DefaultJobTTLSecondsAfterFinished *int32 `json:"defaultJobTTLSecondsAfterFinished,omitempty"`
-	// idlePolicy configures optional idle GPU detection and reaping for this namespace.
-	// +optional
-	IdlePolicy *IdleReaperPolicy `json:"idlePolicy,omitempty"`
-	// schedules declares cron-based tidal quota windows. The active window's guarantees
-	// replace the baseline guarantees in the projected ClusterQueue and cohort accounting.
-	// +optional
-	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=16
-	Schedules []QuotaScheduleWindow `json:"schedules,omitempty"`
-	// admissionChecks is projected verbatim to ClusterQueue.spec.admissionChecks
-	// (for example Kueue ProvisioningRequest checks from Cluster Autoscaler).
-	// +optional
-	// +listType=set
-	// +kubebuilder:validation:MaxItems=8
-	// +kubebuilder:validation:items:MaxLength=253
-	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
-	AdmissionChecks []string `json:"admissionChecks,omitempty"`
 	// WorkspaceComputeSpec embeds queue enablement, default queue/instance-type,
 	// instanceTypePolicy, fair-sharing weight, cohort, execution time limit,
-	// guarantees, and opportunistic spot caps.
+	// guarantees, opportunistic spot caps, default job TTL, idle policy,
+	// cron quota schedules, and Kueue admission checks.
 	WorkspaceComputeSpec `json:",inline"`
 }
 

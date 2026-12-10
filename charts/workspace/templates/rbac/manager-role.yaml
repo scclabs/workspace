@@ -5,11 +5,14 @@
 {{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" }}
 {{- $acc := eq (include "workspace.controllerEnabled" (dict "name" "access" "context" .)) "true" }}
 {{- $reg := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
+{{- $storage := eq (include "workspace.controllerEnabled" (dict "name" "storage" "context" .)) "true" }}
 {{- $obs := eq (include "workspace.controllerEnabled" (dict "name" "observability" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
 {{- $metricsTenant := eq (include "workspace.integrationEnabled" (dict "name" "metricsTenant" "context" .)) "true" }}
+{{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
+{{- $idleReaper := eq (include "workspace.integrationEnabled" (dict "name" "idleReaper" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
@@ -374,6 +377,13 @@ rules:
 {{- $crdFin = append $crdFin "namespaceregistries/finalizers" }}
 {{- $crdStatus = append $crdStatus "namespaceregistries/status" }}
 {{- end }}
+{{- if or $ws $storage }}
+{{- $crdRW = append $crdRW "namespacestorages" }}
+{{- end }}
+{{- if $storage }}
+{{- $crdFin = append $crdFin "namespacestorages/finalizers" }}
+{{- $crdStatus = append $crdStatus "namespacestorages/status" }}
+{{- end }}
 {{- if $obs }}
 {{- $crdRW = append $crdRW "namespaceobservabilities" }}
 {{- $crdStatus = append $crdStatus "namespaceobservabilities/status" }}
@@ -438,6 +448,81 @@ rules:
   - get
   - patch
   - update
+{{- end }}
+{{- if $ws }}
+# WorkspaceReconciler watches WorkspaceTemplate catalog definitions read-only.
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - workspacetemplates
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if $storage }}
+# NamespaceStorageReconciler manages tenant PVCs and reads PVs / StorageClasses.
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumeclaims
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - storageclasses
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if $idleReaper }}
+# IdleReaper annotates and evicts idle GPU Pods when integrations.idleReaper is enabled.
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - pods/eviction
+  verbs:
+  - create
+{{- end }}
+{{- if and $gatewayAPI $net }}
+# NamespaceNetworkReconciler projects ReferenceGrants when integrations.gatewayAPI is enabled.
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - referencegrants
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 {{- end }}
 {{- if and $metricsTenant (or $ws $obs) }}
 - apiGroups:

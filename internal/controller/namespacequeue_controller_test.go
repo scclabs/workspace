@@ -795,20 +795,20 @@ func TestNamespaceQueueProjectsJobTTLAdmissionChecksAndActiveSchedule(t *testing
 					RDMA:           true,
 					GuaranteedGPUs: 4,
 				}},
-			},
-			DefaultJobTTLSecondsAfterFinished: &ttl,
-			AdmissionChecks:                   []string{"provisioning-request"},
-			Schedules: []v1.QuotaScheduleWindow{{
-				Name:     "business-hours",
-				Cron:     "0 9 * * *",
-				Duration: metav1.Duration{Duration: 8 * time.Hour},
-				Timezone: "UTC",
-				Guarantees: []v1.WorkspaceComputeQuota{{
-					GPUModel:       "h800",
-					RDMA:           true,
-					GuaranteedGPUs: 16,
+				DefaultJobTTLSecondsAfterFinished: &ttl,
+				AdmissionChecks:                   []string{"provisioning-request"},
+				Schedules: []v1.QuotaScheduleWindow{{
+					Name:     "business-hours",
+					Cron:     "0 9 * * *",
+					Duration: metav1.Duration{Duration: 8 * time.Hour},
+					Timezone: "UTC",
+					Guarantees: []v1.WorkspaceComputeQuota{{
+						GPUModel:       "h800",
+						RDMA:           true,
+						GuaranteedGPUs: 16,
+					}},
 				}},
-			}},
+			},
 		},
 	}
 

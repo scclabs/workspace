@@ -49,9 +49,6 @@ type GenericProvider struct {
 	httpClient *http.Client
 }
 
-// genericProviderKind guards against accidentally duplicating factory wiring.
-const genericProviderKind = "generic"
-
 // NewGenericProvider validates cfg and builds a static-credential provider.
 func NewGenericProvider(cfg Config, opts GenericOptions) (*GenericProvider, error) {
 	base, host, client, err := normalizeProviderEndpoint(cfg)
@@ -60,7 +57,8 @@ func NewGenericProvider(cfg Config, opts GenericOptions) (*GenericProvider, erro
 	}
 	opts.PullUsername = strings.TrimSpace(opts.PullUsername)
 	if opts.PullUsername != "" && !opts.ExpiresAt.IsZero() && opts.ExpiresAt.Before(time.Now()) {
-		return nil, fmt.Errorf("registry provider static credential already expired at %s", opts.ExpiresAt.UTC().Format(time.RFC3339))
+		return nil, fmt.Errorf("registry provider static credential already expired at %s",
+			opts.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	cfg.PublicProject = strings.TrimSpace(cfg.PublicProject)
 	cfg.ProjectPrefix = strings.TrimSpace(cfg.ProjectPrefix)
@@ -130,7 +128,8 @@ func (p *GenericProvider) DeleteProject(_ context.Context, _ string) error { ret
 // The backend holds no robot accounts, so nothing is created remotely.
 func (p *GenericProvider) CreateRobot(_ context.Context, req CreateRobotRequest) (*RobotAccount, error) {
 	if p.opts.PullUsername == "" || p.opts.PullSecret == "" {
-		return nil, fmt.Errorf("%w: set registry pull credentials (generic provider) for %q", ErrNoStaticCredentials, req.Name)
+		return nil, fmt.Errorf("%w: set registry pull credentials (generic provider) for %q",
+			ErrNoStaticCredentials, req.Name)
 	}
 	name := p.opts.PullUsername
 	if p.cfg.ClusterName != "" {

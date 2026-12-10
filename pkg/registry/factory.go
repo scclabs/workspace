@@ -91,7 +91,8 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		constructorsMu.RUnlock()
 		if !ok {
 			return nil, fmt.Errorf(
-				"registry provider %q is not linked into this binary: import github.com/scclabs/workspace/pkg/harbor or select %q/%q",
+				"registry provider %q is not linked into this binary: "+
+					"import github.com/scclabs/workspace/pkg/harbor or select %q/%q",
 				ProviderHarbor, ProviderGeneric, ProviderZot)
 		}
 		return ctor(cfg)

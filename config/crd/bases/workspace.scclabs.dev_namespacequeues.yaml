@@ -369,17 +369,6 @@ spec:
                 type: string
             type: object
             x-kubernetes-validations:
-            - message: schedule names must be unique
-              rule: '!has(self.schedules) || self.schedules.all(s, self.schedules.filter(x,
-                x.name == s.name).size() == 1)'
-            - message: at most 16 quota schedule windows are supported
-              rule: '!has(self.schedules) || size(self.schedules) <= 16'
-            - message: admissionChecks entries must be DNS-1123 subdomain AdmissionCheck
-                names
-              rule: '!has(self.admissionChecks) || self.admissionChecks.all(a, a.matches(''^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$''))'
-            - message: admissionChecks must be unique
-              rule: '!has(self.admissionChecks) || self.admissionChecks.all(a, self.admissionChecks.filter(x,
-                x == a).size() == 1)'
             - message: at least one of ondemand or spot queue must be enabled
               rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot)
                 && has(self.spot.enabled) && !self.spot.enabled)'
@@ -394,6 +383,9 @@ spec:
             - message: maxExecutionTime must be a positive duration of at least 1s
               rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
                 >= duration(''1s'')'
+            - message: schedule names must be unique
+              rule: '!has(self.schedules) || self.schedules.all(s, self.schedules.filter(x,
+                x.name == s.name).size() == 1)'
           status:
             description: NamespaceQueueStatus defines the observed Kueue queue state
               of a NamespaceQueue.

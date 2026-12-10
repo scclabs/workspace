@@ -103,14 +103,23 @@ func (s *Service) Audit(ctx context.Context, opts AuditOptions) error {
 	}
 }
 
-// ComputeAudit gathers every Workspace plus standalone Namespace* CRs into a
-// deterministic compliance ledger.
-func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
+type auditSnapshot struct {
+	workspaces []v1.Workspace
+	queueList  []v1.NamespaceQueue
+	quotaList  []v1.NamespaceQuota
+	netList    []v1.NamespaceNetwork
+	accessList []v1.NamespaceAccess
+	namespaces map[string]*corev1.Namespace
+	queues     map[string]*v1.NamespaceQueue
+	accesses   map[string]*v1.NamespaceAccess
+	registries map[string]*v1.NamespaceRegistry
+}
+
+func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, error) {
 	ctrlClient, err := s.requireCtrlClient()
 	if err != nil {
 		return nil, err
 	}
-
 	var wsList v1.WorkspaceList
 	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
 		return nil, fmt.Errorf("list Workspaces: %w", err)
@@ -135,41 +144,53 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	if err := ctrlClient.List(ctx, &registryList); err != nil && !meta.IsNoMatchError(err) {
 		return nil, fmt.Errorf("list NamespaceRegistries: %w", err)
 	}
-
 	nsList, err := s.Clients.Kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list Namespaces: %w", err)
 	}
-	namespaces := make(map[string]*corev1.Namespace, len(nsList.Items))
+	snap := &auditSnapshot{
+		workspaces: wsList.Items,
+		queueList:  queueList.Items,
+		quotaList:  quotaList.Items,
+		netList:    networkList.Items,
+		accessList: accessList.Items,
+		namespaces: make(map[string]*corev1.Namespace, len(nsList.Items)),
+		queues:     make(map[string]*v1.NamespaceQueue, len(queueList.Items)),
+		accesses:   make(map[string]*v1.NamespaceAccess, len(accessList.Items)),
+		registries: make(map[string]*v1.NamespaceRegistry, len(registryList.Items)),
+	}
 	for i := range nsList.Items {
-		namespaces[nsList.Items[i].Name] = &nsList.Items[i]
+		snap.namespaces[nsList.Items[i].Name] = &nsList.Items[i]
 	}
-	queues := make(map[string]*v1.NamespaceQueue, len(queueList.Items))
 	for i := range queueList.Items {
-		queues[queueList.Items[i].Name] = &queueList.Items[i]
+		snap.queues[queueList.Items[i].Name] = &queueList.Items[i]
 	}
-	quotas := make(map[string]*v1.NamespaceQuota, len(quotaList.Items))
-	for i := range quotaList.Items {
-		quotas[quotaList.Items[i].Name] = &quotaList.Items[i]
-	}
-	networks := make(map[string]*v1.NamespaceNetwork, len(networkList.Items))
-	for i := range networkList.Items {
-		networks[networkList.Items[i].Name] = &networkList.Items[i]
-	}
-	accesses := make(map[string]*v1.NamespaceAccess, len(accessList.Items))
 	for i := range accessList.Items {
-		accesses[accessList.Items[i].Name] = &accessList.Items[i]
+		snap.accesses[accessList.Items[i].Name] = &accessList.Items[i]
 	}
-	registries := make(map[string]*v1.NamespaceRegistry, len(registryList.Items))
 	for i := range registryList.Items {
-		registries[registryList.Items[i].Namespace] = &registryList.Items[i]
+		snap.registries[registryList.Items[i].Namespace] = &registryList.Items[i]
 	}
+	return snap, nil
+}
+
+// ComputeAudit gathers every Workspace plus standalone Namespace* CRs into a
+// deterministic compliance ledger.
+func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
+	snap, err := s.collectAuditSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	namespaces := snap.namespaces
+	queues := snap.queues
+	accesses := snap.accesses
+	registries := snap.registries
 
 	now := s.now()
-	rows := make([]AuditRow, 0, len(wsList.Items)+len(queueList.Items))
-	managed := make(map[string]string, len(wsList.Items))
-	for i := range wsList.Items {
-		ws := &wsList.Items[i]
+	rows := make([]AuditRow, 0, len(snap.workspaces)+len(queues))
+	managed := make(map[string]string, len(snap.workspaces))
+	for i := range snap.workspaces {
+		ws := &snap.workspaces[i]
 		ns := workspaceTargetNamespace(ws)
 		if ns != "" {
 			managed[ns] = ws.Name
@@ -200,8 +221,8 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 		rows = append(rows, row)
 	}
 
-	for i := range queueList.Items {
-		q := &queueList.Items[i]
+	for i := range snap.queueList {
+		q := &snap.queueList[i]
 		if _, ok := managed[q.Name]; ok {
 			continue
 		}
@@ -222,8 +243,8 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 		s.auditRegistry(ctx, q.Name, nil, registries[q.Name], now, &row)
 		rows = append(rows, row)
 	}
-	for i := range quotaList.Items {
-		q := &quotaList.Items[i]
+	for i := range snap.quotaList {
+		q := &snap.quotaList[i]
 		if _, ok := managed[q.Name]; ok {
 			continue
 		}
@@ -237,8 +258,8 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 			Conditions:  auditAbnormalConditions("NamespaceQuota", q.Status.Conditions),
 		})
 	}
-	for i := range networkList.Items {
-		n := &networkList.Items[i]
+	for i := range snap.netList {
+		n := &snap.netList[i]
 		if _, ok := managed[n.Name]; ok {
 			continue
 		}
@@ -252,8 +273,8 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 			Conditions:  auditAbnormalConditions("NamespaceNetwork", n.Status.Conditions),
 		})
 	}
-	for i := range accessList.Items {
-		a := &accessList.Items[i]
+	for i := range snap.accessList {
+		a := &snap.accessList[i]
 		if _, ok := managed[a.Name]; ok {
 			continue
 		}
@@ -416,7 +437,7 @@ func auditAccess(a *v1.NamespaceAccess, now time.Time) (subjects, active int, ea
 		if sub.Suspended {
 			continue
 		}
-		if sub.ExpiresAt != nil && !sub.ExpiresAt.Time.After(now) {
+		if sub.ExpiresAt != nil && !sub.ExpiresAt.After(now) {
 			continue
 		}
 		active++

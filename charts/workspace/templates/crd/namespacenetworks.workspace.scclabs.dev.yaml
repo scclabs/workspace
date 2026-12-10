@@ -3,6 +3,9 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
     controller-gen.kubebuilder.io/version: v0.22.0
   name: namespacenetworks.workspace.scclabs.dev
 spec:
@@ -97,10 +100,8 @@ spec:
                 type: string
               egressProfiles:
                 description: |-
-                  egressProfiles references platform-defined egress allowlist groups
-                  (workspace-platform network.egressProfiles). Only Tier 0 may define the
-                  profiles themselves; tenants may only reference them by name.
-                  Duplicate entries are rejected by listType=set.
+                  egressProfiles references platform-owned named egress allowlist groups defined
+                  in workspace-platform network.egressProfiles.
                 items:
                   maxLength: 63
                   minLength: 1
@@ -109,9 +110,6 @@ spec:
                 maxItems: 16
                 type: array
                 x-kubernetes-list-type: set
-                x-kubernetes-validations:
-                - message: egressProfiles entries must be non-empty DNS-1123 labels
-                  rule: self.all(p, p.size() > 0)
               gatewayAccessMode:
                 default: Shared
                 description: gatewayAccessMode controls whether this workspace accepts
@@ -130,8 +128,8 @@ spec:
                 type: array
               injectProxy:
                 description: |-
-                  injectProxy injects HTTP_PROXY/HTTPS_PROXY/NO_PROXY into Pods when one of
-                  the referenced egressProfiles defines a platform httpProxy (defaults to false).
+                  injectProxy enables zero-CRD HTTP_PROXY/HTTPS_PROXY/NO_PROXY injection into Pods
+                  when a referenced egressProfile defines an httpProxy endpoint.
                 type: boolean
               isolateCrossWorkspace:
                 description: isolateCrossWorkspace blocks east-west traffic between

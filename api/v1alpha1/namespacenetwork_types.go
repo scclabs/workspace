@@ -25,22 +25,6 @@ import (
 // and egress policy for a Kubernetes Namespace (1:1 mapped by metadata.name).
 type NamespaceNetworkSpec struct {
 	WorkspaceNetworkSpec `json:",inline"`
-	// egressProfiles references platform-defined egress allowlist groups
-	// (workspace-platform network.egressProfiles). Only Tier 0 may define the
-	// profiles themselves; tenants may only reference them by name.
-	// Duplicate entries are rejected by listType=set.
-	// +optional
-	// +kubebuilder:validation:MaxItems=16
-	// +listType=set
-	// +kubebuilder:validation:items:MinLength=1
-	// +kubebuilder:validation:items:MaxLength=63
-	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-	// +kubebuilder:validation:XValidation:rule="self.all(p, p.size() > 0)",message="egressProfiles entries must be non-empty DNS-1123 labels"
-	EgressProfiles []string `json:"egressProfiles,omitempty"`
-	// injectProxy injects HTTP_PROXY/HTTPS_PROXY/NO_PROXY into Pods when one of
-	// the referenced egressProfiles defines a platform httpProxy (defaults to false).
-	// +optional
-	InjectProxy *bool `json:"injectProxy,omitempty"`
 }
 
 // NamespaceNetworkStatus defines the observed state of NamespaceNetwork.

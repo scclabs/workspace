@@ -46,9 +46,9 @@ func TestResolveEgressProfilesMergesAndDeduplicates(t *testing.T) {
 			EgressMode:         v1.EgressModeAllowlist,
 			EgressAllowDomains: []string{"internal.example.com", "pypi.org"},
 			EgressAllowCIDRs:   []string{"192.0.2.0/24"},
+			EgressProfiles:     []string{"pypi", "huggingface", "corp-proxy"},
+			InjectProxy:        new(true),
 		},
-		EgressProfiles: []string{"pypi", "huggingface", "corp-proxy"},
-		InjectProxy:    new(true),
 	}
 
 	res := resolveEgressProfiles(spec, cfg.Network.EgressProfiles)
@@ -74,7 +74,9 @@ func TestResolveEgressProfilesMergesAndDeduplicates(t *testing.T) {
 }
 
 func TestResolveEgressProfilesUnknown(t *testing.T) {
-	spec := v1.NamespaceNetworkSpec{EgressProfiles: []string{"missing", "pypi", "missing"}}
+	spec := v1.NamespaceNetworkSpec{WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
+		EgressProfiles: []string{"missing", "pypi", "missing"},
+	}}
 	res := resolveEgressProfiles(spec, map[string]platform.EgressProfile{"pypi": {Domains: []string{"pypi.org"}}})
 	if !slices.Equal(res.Unknown, []string{"missing"}) {
 		t.Fatalf("unknown = %v, want [missing]", res.Unknown)

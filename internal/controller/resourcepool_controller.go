@@ -423,8 +423,9 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	wantTaints := append([]v1.ResourcePoolTaint(nil), pool.Spec.Taints...)
+	effectiveHC := effectivePoolHealthCheck(pool.Spec.HealthCheck, cfg)
 	hasManagedTaints := len(pool.Spec.NodeSelector) > 0 &&
-		(len(wantTaints) > 0 || healthAutoTaintEnabled(pool.Spec.HealthCheck))
+		(len(wantTaints) > 0 || healthAutoTaintEnabled(effectiveHC))
 	if hasManagedTaints && controllerutil.AddFinalizer(&pool, naming.FinalizerResourcePool) {
 		if err := r.Patch(ctx, &pool, client.MergeFrom(base)); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add resourcepool finalizer: %w", err)
@@ -433,7 +434,7 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if len(pool.Spec.NodeSelector) > 0 {
-		if err := r.syncNodeTaintsAndLabels(ctx, &pool, wantTaints, sel, nodes.Items); err != nil {
+		if err := r.syncNodeTaintsAndLabels(ctx, &pool, wantTaints, effectiveHC, sel, nodes.Items); err != nil {
 			return ctrl.Result{}, err
 		}
 	} else if controllerutil.ContainsFinalizer(&pool, naming.FinalizerResourcePool) {
@@ -553,7 +554,7 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 	cfg *platform.Config,
 ) error {
 	maxSlots := r.maxNodeSlots()
-	healthCheck := pool.Spec.HealthCheck
+	healthCheck := effectivePoolHealthCheck(pool.Spec.HealthCheck, cfg)
 	var (
 		total, healthy, totalGPU, maxGPUPerNode, schedulableNodes int32
 		schedulableGPU, schedulableFreeGPU, reclaimableSpotGPU    int32
@@ -805,11 +806,12 @@ func (r *ResourcePoolReconciler) syncNodeTaintsAndLabels(
 	ctx context.Context,
 	pool *v1.ResourcePool,
 	wantTaints []v1.ResourcePoolTaint,
+	healthCheck *v1.ResourcePoolHealthCheck,
 	sel labels.Selector,
 	nodes []corev1.Node,
 ) error {
 	isAutoPool := pool.Annotations[naming.AnnotationAutoManaged] == valueTrue
-	autoTaint := healthAutoTaintEnabled(pool.Spec.HealthCheck)
+	autoTaint := healthAutoTaintEnabled(healthCheck)
 	for i := range nodes {
 		node := &nodes[i]
 		matched := sel.Matches(labels.Set(node.Labels))
@@ -823,7 +825,7 @@ func (r *ResourcePoolReconciler) syncNodeTaintsAndLabels(
 		var targetTaints []v1.ResourcePoolTaint
 		if matched {
 			targetTaints = wantTaints
-			if autoTaint && resourcepool.NodeHardwareUnhealthy(node, pool.Spec.HealthCheck) {
+			if autoTaint && resourcepool.NodeHardwareUnhealthy(node, healthCheck) {
 				targetTaints = appendHardwareUnhealthyTaint(targetTaints)
 			}
 		}
@@ -967,6 +969,38 @@ func setStatusCondition(conditions *[]metav1.Condition, cond metav1.Condition) {
 // hardware-unhealthy tainting.
 func healthAutoTaintEnabled(hc *v1.ResourcePoolHealthCheck) bool {
 	return hc != nil && hc.AutoTaintUnhealthy != nil && *hc.AutoTaintUnhealthy
+}
+
+// effectivePoolHealthCheck returns the pool's explicit healthCheck when set,
+// otherwise falling back to cluster-wide defaults from workspace-platform.
+func effectivePoolHealthCheck(poolHC *v1.ResourcePoolHealthCheck, cfg *platform.Config) *v1.ResourcePoolHealthCheck {
+	if poolHC != nil {
+		return poolHC
+	}
+	if cfg == nil {
+		return nil
+	}
+	rp := cfg.ResourcePool
+	if len(rp.UnhealthyNodeConditions) == 0 && len(rp.UnhealthyNodeLabels) == 0 && !rp.AutoTaintUnhealthy {
+		return nil
+	}
+	out := &v1.ResourcePoolHealthCheck{
+		UnhealthyNodeLabels: maps.Clone(rp.UnhealthyNodeLabels),
+	}
+	if len(rp.UnhealthyNodeConditions) > 0 {
+		out.UnhealthyNodeConditions = make([]v1.ResourcePoolNodeCondition, len(rp.UnhealthyNodeConditions))
+		for i, c := range rp.UnhealthyNodeConditions {
+			out.UnhealthyNodeConditions[i] = v1.ResourcePoolNodeCondition{
+				Type:   c.Type,
+				Status: c.Status,
+			}
+		}
+	}
+	if rp.AutoTaintUnhealthy {
+		v := true
+		out.AutoTaintUnhealthy = &v
+	}
+	return out
 }
 
 // appendHardwareUnhealthyTaint returns a copy of taints with the managed
