@@ -66,6 +66,17 @@ spec:
               NamespaceQueueSpec configures Kueue queues, hardware pool access, and default
               admission queue/instance-type metadata for a Kubernetes Namespace (1:1 mapped by metadata.name).
             properties:
+              admissionChecks:
+                description: |-
+                  admissionChecks is projected verbatim to ClusterQueue.spec.admissionChecks
+                  (for example Kueue ProvisioningRequest checks from Cluster Autoscaler).
+                items:
+                  maxLength: 253
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                  type: string
+                maxItems: 8
+                type: array
+                x-kubernetes-list-type: set
               cohort:
                 description: |-
                   cohort optionally assigns this workspace's ClusterQueues to an intermediate department
@@ -84,6 +95,15 @@ spec:
                 maxLength: 63
                 pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                 type: string
+              defaultJobTTLSecondsAfterFinished:
+                description: |-
+                  defaultJobTTLSecondsAfterFinished is projected to the Namespace label
+                  workspace.scclabs.dev/default-job-ttl so the mutating webhook can default
+                  batch/v1 Job spec.ttlSecondsAfterFinished without CRD lookups (minimum 60).
+                format: int32
+                maximum: 2592000
+                minimum: 60
+                type: integer
               defaultQueue:
                 description: |-
                   defaultQueue selects the LocalQueue automatically injected onto workloads
@@ -145,6 +165,58 @@ spec:
                 maxItems: 32
                 type: array
                 x-kubernetes-list-type: atomic
+              idlePolicy:
+                description: idlePolicy configures optional idle GPU detection and
+                  reaping for this namespace.
+                properties:
+                  action:
+                    default: Warn
+                    description: action selects Warn (default) or Evict once idleDuration
+                      plus gracePeriod elapsed.
+                    enum:
+                    - Warn
+                    - Evict
+                    type: string
+                  enabled:
+                    default: true
+                    description: enabled turns idle reaping on for this namespace
+                      (defaults to true when idlePolicy is set).
+                    type: boolean
+                  exemptLabelSelector:
+                    description: exemptLabelSelector skips matching Pods (e.g. production
+                      online inference).
+                    maxLength: 1024
+                    type: string
+                  gpuUtilizationThreshold:
+                    default: 5
+                    description: |-
+                      gpuUtilizationThreshold is the GPU utilization percentage at or below which a
+                      workload counts as idle (defaults to 5).
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
+                  gracePeriod:
+                    description: |-
+                      gracePeriod is the additional warning window after idleDuration before action applies
+                      (defaults to 30m).
+                    type: string
+                  idleDuration:
+                    description: |-
+                      idleDuration is how long a workload must stay under the threshold before it is
+                      flagged (minimum 30m, defaults to 4h).
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: idleDuration must be at least 30m
+                  rule: '!(has(self.idleDuration)) || duration(self.idleDuration)
+                    >= duration(''30m'')'
+                - message: gracePeriod must be a positive duration
+                  rule: '!(has(self.gracePeriod)) || duration(self.gracePeriod) >=
+                    duration(''1s'')'
+                - message: gracePeriod must not exceed 24h
+                  rule: '!(has(self.gracePeriod)) || duration(self.gracePeriod) <=
+                    duration(''24h'')'
               instanceTypePolicy:
                 description: |-
                   instanceTypePolicy controls whether workloads in this workspace must resolve an
@@ -171,6 +243,94 @@ spec:
                 items:
                   type: string
                 type: array
+              schedules:
+                description: |-
+                  schedules declares cron-based tidal quota windows. The active window's guarantees
+                  replace the baseline guarantees in the projected ClusterQueue and cohort accounting.
+                items:
+                  description: |-
+                    QuotaScheduleWindow declares one cron-based tidal quota window. While the window is
+                    active its guarantees overlay the baseline spec.guarantees by (gpuModel, rdma) family;
+                    outside the window the baseline guarantees apply again.
+                  properties:
+                    cron:
+                      description: |-
+                        cron is the standard 5-field schedule (minute hour day-of-month month day-of-week)
+                        evaluated in timezone, e.g. "0 9 * * 1-5".
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    duration:
+                      description: duration is how long each firing stays active (maximum
+                        168h).
+                      type: string
+                    guarantees:
+                      description: guarantees overrides baseline guaranteed GPUs while
+                        the window is active.
+                      items:
+                        description: |-
+                          WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
+                          accelerator family inside the shared compute cohort.
+                        properties:
+                          borrowLimitGPUs:
+                            description: borrowLimitGPUs caps additional GPUs borrowed
+                              from the shared cohort (nil = unlimited, 0 = forbid
+                              borrowing).
+                            format: int32
+                            minimum: 0
+                            type: integer
+                          gpuModel:
+                            description: gpuModel is the normalized accelerator family
+                              slug (e.g. "h800", "5090", "cpu").
+                            minLength: 1
+                            type: string
+                          guaranteedGPUs:
+                            description: guaranteedGPUs is the logical nominalQuota
+                              protected from eviction (0 = pure elastic).
+                            format: int32
+                            minimum: 0
+                            type: integer
+                          lendingLimitGPUs:
+                            description: lendingLimitGPUs caps how many idle guaranteed
+                              GPUs may be lent out (nil = full lending, 0 = exclusive).
+                            format: int32
+                            minimum: 0
+                            type: integer
+                          rdma:
+                            description: rdma distinguishes RDMA-capable fabric nodes
+                              from non-RDMA nodes.
+                            type: boolean
+                        required:
+                        - gpuModel
+                        type: object
+                      maxItems: 32
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: name uniquely identifies this window within spec.schedules.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    timezone:
+                      description: timezone is the IANA time zone the cron is evaluated
+                        in (defaults to UTC).
+                      maxLength: 64
+                      type: string
+                  type: object
+                  x-kubernetes-validations:
+                  - message: cron must be a standard 5-field expression (minute hour
+                      day-of-month month day-of-week)
+                    rule: self.cron.split(' ').filter(f, size(f) > 0).size() == 5
+                  - message: duration must be a positive duration
+                    rule: duration(self.duration) > duration('0s')
+                  - message: duration must not exceed 168h
+                    rule: duration(self.duration) <= duration('168h')
+                  - message: schedule guarantees must be non-negative
+                    rule: self.guarantees.all(g, g.guaranteedGPUs >= 0)
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: atomic
               spot:
                 description: spot configures opportunistic Spot queue caps per hardware
                   family.
@@ -212,6 +372,17 @@ spec:
                 type: string
             type: object
             x-kubernetes-validations:
+            - message: schedule names must be unique
+              rule: '!has(self.schedules) || self.schedules.all(s, self.schedules.filter(x,
+                x.name == s.name).size() == 1)'
+            - message: at most 16 quota schedule windows are supported
+              rule: '!has(self.schedules) || size(self.schedules) <= 16'
+            - message: admissionChecks entries must be DNS-1123 subdomain AdmissionCheck
+                names
+              rule: '!has(self.admissionChecks) || self.admissionChecks.all(a, a.matches(''^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$''))'
+            - message: admissionChecks must be unique
+              rule: '!has(self.admissionChecks) || self.admissionChecks.all(a, self.admissionChecks.filter(x,
+                x == a).size() == 1)'
             - message: at least one of ondemand or spot queue must be enabled
               rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot)
                 && has(self.spot.enabled) && !self.spot.enabled)'
@@ -230,6 +401,12 @@ spec:
             description: NamespaceQueueStatus defines the observed Kueue queue state
               of a NamespaceQueue.
             properties:
+              activeSchedule:
+                description: |-
+                  activeSchedule names the QuotaSchedule window currently projected, or empty
+                  when the baseline guarantees apply.
+                maxLength: 63
+                type: string
               allocatedGPUs:
                 additionalProperties:
                   format: int32

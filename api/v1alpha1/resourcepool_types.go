@@ -36,6 +36,44 @@ type ResourcePoolTaint struct {
 	Effect string `json:"effect,omitempty"`
 }
 
+// ResourcePoolNodeCondition selects Node status conditions that flag a member node
+// as hardware-unhealthy (e.g. NVIDIA Xid errors or NVLink/RDMA link-down written by
+// Node Problem Detector or an external inspection agent).
+type ResourcePoolNodeCondition struct {
+	// type is the Node condition type (e.g. "GpuXidError", "RdmaLinkDown").
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Type string `json:"type"`
+	// status is the condition status that flags the node unhealthy.
+	// +kubebuilder:validation:Enum=True;False;Unknown
+	// +kubebuilder:default=True
+	// +optional
+	Status string `json:"status,omitempty"`
+}
+
+// ResourcePoolHealthCheck declares how the operator recognizes hardware-degraded
+// member nodes so they are excluded from sellable capacity. Detection is purely
+// observational; only autoTaintUnhealthy mutates nodes, and only via the same
+// managed-pool-taints ownership bookkeeping used for spec.taints.
+// +kubebuilder:validation:XValidation:rule="(has(self.unhealthyNodeConditions) && size(self.unhealthyNodeConditions) > 0) || (has(self.unhealthyNodeLabels) && size(self.unhealthyNodeLabels) > 0) || (has(self.autoTaintUnhealthy) && self.autoTaintUnhealthy)",message="healthCheck must declare unhealthyNodeConditions, unhealthyNodeLabels, or enable autoTaintUnhealthy"
+type ResourcePoolHealthCheck struct {
+	// unhealthyNodeConditions lists Node status conditions that flag a node unhealthy.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	// +kubebuilder:validation:MaxItems=8
+	UnhealthyNodeConditions []ResourcePoolNodeCondition `json:"unhealthyNodeConditions,omitempty"`
+	// unhealthyNodeLabels lists node label key/value pairs that flag a node unhealthy.
+	// +optional
+	// +kubebuilder:validation:MaxProperties=8
+	UnhealthyNodeLabels map[string]string `json:"unhealthyNodeLabels,omitempty"`
+	// autoTaintUnhealthy adds workspace.scclabs.dev/hardware-unhealthy:NoSchedule to
+	// unhealthy member nodes and removes it once the node recovers. Defaults to false so
+	// the operator only excludes capacity without interrupting running workloads.
+	// +optional
+	AutoTaintUnhealthy *bool `json:"autoTaintUnhealthy,omitempty"`
+}
+
 // ResourcePoolSpec declares physical node membership, optional node taints,
 // hardware profile, and optional N+1 hot-spare node reserve.
 type ResourcePoolSpec struct {
@@ -82,6 +120,10 @@ type ResourcePoolSpec struct {
 	// +kubebuilder:validation:items:MaxLength=317
 	// +kubebuilder:validation:XValidation:rule="self.all(l, !l.contains(' ')) && self.all(l, self.filter(x, x == l).size() == 1)",message="topologyLevels entries must be unique non-whitespace node label keys"
 	TopologyLevels []string `json:"topologyLevels,omitempty"`
+	// healthCheck optionally excludes hardware-degraded member nodes (Xid/ECC errors,
+	// NVLink/RDMA link-down) from sellable capacity and optionally auto-taints them.
+	// +optional
+	HealthCheck *ResourcePoolHealthCheck `json:"healthCheck,omitempty"`
 }
 
 // ResourcePoolNodeSlot summarizes remaining schedulable and reclaimable capacity
@@ -140,6 +182,16 @@ type ResourcePoolStatus struct {
 	// healthyNodes counts Ready matched nodes.
 	// +optional
 	HealthyNodes int32 `json:"healthyNodes,omitempty"`
+	// unhealthyNodes counts matched nodes flagged by spec.healthCheck or carrying the
+	// workspace.scclabs.dev/hardware-unhealthy taint.
+	// +optional
+	UnhealthyNodes int32 `json:"unhealthyNodes,omitempty"`
+	// unhealthyNodeNames lists up to 20 hardware-unhealthy node names for fast triage;
+	// the full set is exported through workspace_resourcepool_unhealthy_nodes.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=20
+	UnhealthyNodeNames []string `json:"unhealthyNodeNames,omitempty"`
 	// totalNodes counts all matched nodes.
 	// +optional
 	TotalNodes int32 `json:"totalNodes,omitempty"`

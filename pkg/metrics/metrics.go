@@ -28,6 +28,9 @@ const (
 	labelReason     = "reason"
 	labelKind       = "kind"
 	labelName       = "name"
+	labelStage      = "stage"
+	labelAction     = "action"
+	labelCostCenter = "cost_center"
 )
 
 var (
@@ -41,8 +44,38 @@ var (
 	robotLabels        = []string{labelNamespace, labelSecret}
 	webhookLabels      = []string{labelWebhook, labelResult, labelReason}
 	modularReadyLabels = []string{labelKind, labelName}
+	expiredLabels      = []string{labelWorkspace, labelStage}
+	idleReaperLabels   = []string{labelNamespace, labelAction}
+	gpuSecondsLabels   = []string{labelWorkspace, labelFamily, labelQueueClass}
 
 	cohortPhases = []string{"Ready", "Degraded", "Oversubscribed"}
+)
+
+// Stages reported by workspace_expired for the two-phase expiry lifecycle.
+const (
+	// ExpiredStageSuspended marks a Workspace whose expiresAt passed and whose queues
+	// were suspended (the resource still exists).
+	ExpiredStageSuspended = "suspended"
+	// ExpiredStageRetentionExpired marks a Workspace past its post-expiry grace period.
+	ExpiredStageRetentionExpired = "retention_expired"
+)
+
+var expiredStages = []string{ExpiredStageSuspended, ExpiredStageRetentionExpired}
+
+// Stages reported by workspace_budget_utilization_ratio consumers.
+const (
+	// BudgetStateWithinBudget means consumption is below the warning threshold.
+	BudgetStateWithinBudget = "WithinBudget"
+	// BudgetStateWarning means consumption crossed warningThresholdPercent.
+	BudgetStateWarning = "Warning"
+	// BudgetStateExceeded means consumption reached or exceeded the budget limit.
+	BudgetStateExceeded = "Exceeded"
+)
+
+// Idle reaper action label values for workspace_idle_reaper_actions_total.
+const (
+	IdleActionWarn  = "Warn"
+	IdleActionEvict = "Evict"
 )
 
 // CohortFlavorMetric carries one hardware flavor's cohort capacity breakdown for Prometheus export.
@@ -86,6 +119,31 @@ var (
 		Name: "workspace_resourcepool_gpu_hot_spare",
 		Help: "N+1 hot-spare GPU reserve withheld in a ResourcePool.",
 	}, poolLabels)
+
+	poolUnhealthyNodes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "workspace_resourcepool_unhealthy_nodes",
+		Help: "Nodes flagged hardware-unhealthy by the ResourcePool health check.",
+	}, poolLabels)
+
+	computeGPUSecondsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "workspace_compute_gpu_seconds_total",
+		Help: "Cumulative GPU-seconds consumed by a Workspace, by hardware family and queue class.",
+	}, gpuSecondsLabels)
+
+	budgetUtilizationRatio = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "workspace_budget_utilization_ratio",
+		Help: "Consumed budget as a ratio of limitGPUHours for a Workspace.",
+	}, workspaceLabels)
+
+	workspaceExpired = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "workspace_expired",
+		Help: "Whether a Workspace reached the given expiry stage (1) or not (0).",
+	}, expiredLabels)
+
+	idleReaperActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "workspace_idle_reaper_actions_total",
+		Help: "Total idle GPU reaper warnings and evictions by namespace and action.",
+	}, idleReaperLabels)
 
 	workspaceGuaranteedGPUs = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "workspace_compute_guaranteed_gpus",
@@ -191,6 +249,11 @@ func init() {
 		poolGPUFree,
 		poolGPUReclaimable,
 		poolGPUHotSpare,
+		poolUnhealthyNodes,
+		computeGPUSecondsTotal,
+		budgetUtilizationRatio,
+		workspaceExpired,
+		idleReaperActionsTotal,
 		workspaceGuaranteedGPUs,
 		workspaceReady,
 		cohortInvariantHeld,
@@ -258,6 +321,7 @@ func ObservePool(name string, st v1.ResourcePoolStatus) {
 	poolGPUFree.WithLabelValues(name).Set(float64(st.FreeGPU))
 	poolGPUReclaimable.WithLabelValues(name).Set(float64(st.ReclaimableSpotGPU))
 	poolGPUHotSpare.WithLabelValues(name).Set(float64(st.HotSpareGPU))
+	poolUnhealthyNodes.WithLabelValues(name).Set(float64(st.UnhealthyNodes))
 }
 
 // DeletePool removes metrics for a deleted ResourcePool in O(1).
@@ -267,6 +331,88 @@ func DeletePool(name string) {
 	poolGPUFree.DeleteLabelValues(name)
 	poolGPUReclaimable.DeleteLabelValues(name)
 	poolGPUHotSpare.DeleteLabelValues(name)
+	poolUnhealthyNodes.DeleteLabelValues(name)
+}
+
+// GPUUsageKey identifies one (hardware family, queue class) allocation bucket for
+// GPU-second showback accounting.
+type GPUUsageKey struct {
+	Family     string
+	QueueClass string
+}
+
+// AddComputeGPUSeconds accumulates seconds of GPU occupancy for workspace. In compact
+// cardinality mode the family and queue-class labels collapse to empty strings so the
+// series count stays bounded by the number of Workspaces.
+func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds float64) {
+	if workspace == "" || seconds <= 0 {
+		return
+	}
+	compact := compactCardinality.Load()
+	for key, gpus := range usage {
+		if gpus <= 0 {
+			continue
+		}
+		family, queueClass := key.Family, key.QueueClass
+		if compact {
+			family, queueClass = "", ""
+		}
+		computeGPUSecondsTotal.WithLabelValues(workspace, family, queueClass).Add(float64(gpus) * seconds)
+	}
+}
+
+// DeleteComputeGPUSeconds drops every GPU-second series for a deleted Workspace.
+func DeleteComputeGPUSeconds(workspace string) {
+	computeGPUSecondsTotal.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
+}
+
+// ObserveBudgetUtilization records consumed/limit budget ratio for a Workspace.
+// Ratios outside [0,1] are clamped so a misconfigured budget never breaks queries.
+func ObserveBudgetUtilization(workspace string, ratio float64) {
+	if workspace == "" {
+		return
+	}
+	ratio = max(0, min(ratio, 1))
+	budgetUtilizationRatio.WithLabelValues(workspace).Set(ratio)
+}
+
+// DeleteBudgetUtilization removes the budget ratio series for a deleted Workspace.
+func DeleteBudgetUtilization(workspace string) {
+	budgetUtilizationRatio.DeleteLabelValues(workspace)
+}
+
+// ObserveExpired sets the workspace_expired gauge for one expiry stage.
+func ObserveExpired(workspace, stage string, expired bool) {
+	if workspace == "" || stage == "" {
+		return
+	}
+	workspaceExpired.WithLabelValues(workspace, stage).Set(boolGauge(expired))
+}
+
+// ObserveExpiredState publishes every known expiry stage for a Workspace so a stage
+// that no longer applies returns to 0 instead of leaving a stale series.
+func ObserveExpiredState(workspace string, stages map[string]bool) {
+	for _, stage := range expiredStages {
+		ObserveExpired(workspace, stage, stages[stage])
+	}
+}
+
+// DeleteExpired removes all expiry-stage series for a deleted Workspace.
+func DeleteExpired(workspace string) {
+	workspaceExpired.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
+}
+
+// IncIdleReaperAction counts one idle reaper decision for a namespace.
+func IncIdleReaperAction(namespace, action string) {
+	if namespace == "" || action == "" {
+		return
+	}
+	idleReaperActionsTotal.WithLabelValues(namespace, action).Inc()
+}
+
+// DeleteIdleReaperActions removes idle reaper counters for a deleted NamespaceQueue.
+func DeleteIdleReaperActions(namespace string) {
+	idleReaperActionsTotal.DeletePartialMatch(prometheus.Labels{labelNamespace: namespace})
 }
 
 // ObserveWorkspace records readiness and guaranteed GPU quotas for one Workspace,

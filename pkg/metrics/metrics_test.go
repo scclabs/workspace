@@ -362,3 +362,79 @@ func BenchmarkObserveWorkspace_10000(b *testing.B) {
 		i++
 	}
 }
+
+func TestComputeGPUSecondsAccrualAndCardinality(t *testing.T) {
+	const ws = "ws-gpu-seconds"
+	usage := map[GPUUsageKey]int32{{Family: "h800", QueueClass: "OnDemand"}: 2}
+	AddComputeGPUSeconds(ws, usage, 60)
+	assertMetric(t, "workspace_compute_gpu_seconds_total",
+		map[string]string{"workspace": ws, "family": "h800", "queue_class": "OnDemand"}, 120)
+	AddComputeGPUSeconds(ws, usage, 30)
+	assertMetric(t, "workspace_compute_gpu_seconds_total",
+		map[string]string{"workspace": ws, "family": "h800", "queue_class": "OnDemand"}, 180)
+	DeleteComputeGPUSeconds(ws)
+	if _, ok := gatherMetricValue(t, "workspace_compute_gpu_seconds_total", map[string]string{"workspace": ws}); ok {
+		t.Fatalf("expected GPU-second series removed")
+	}
+
+	SetCardinalityMode(true)
+	t.Cleanup(func() { SetCardinalityMode(false) })
+	AddComputeGPUSeconds(ws, usage, 10)
+	assertMetric(t, "workspace_compute_gpu_seconds_total",
+		map[string]string{"workspace": ws, "family": "", "queue_class": ""}, 20)
+	if n := gatherSeriesCount(t, "workspace_compute_gpu_seconds_total"); n != 1 {
+		t.Fatalf("compact mode series = %d, want 1", n)
+	}
+	DeleteComputeGPUSeconds(ws)
+}
+
+func TestBudgetUtilizationClampsAndDeletes(t *testing.T) {
+	const ws = "ws-budget"
+	ObserveBudgetUtilization(ws, 1.5)
+	assertMetric(t, "workspace_budget_utilization_ratio", map[string]string{"workspace": ws}, 1)
+	ObserveBudgetUtilization(ws, -0.2)
+	assertMetric(t, "workspace_budget_utilization_ratio", map[string]string{"workspace": ws}, 0)
+	ObserveBudgetUtilization(ws, 0.65)
+	assertMetric(t, "workspace_budget_utilization_ratio", map[string]string{"workspace": ws}, 0.65)
+	DeleteBudgetUtilization(ws)
+	if _, ok := gatherMetricValue(t, "workspace_budget_utilization_ratio", map[string]string{"workspace": ws}); ok {
+		t.Fatalf("expected budget ratio series removed")
+	}
+}
+
+func TestExpiredStagesAndIdleReaperCounters(t *testing.T) {
+	const ws = "ws-expired"
+	ObserveExpiredState(ws, map[string]bool{ExpiredStageSuspended: true})
+	assertMetric(t, "workspace_expired",
+		map[string]string{"workspace": ws, "stage": ExpiredStageSuspended}, 1)
+	assertMetric(t, "workspace_expired",
+		map[string]string{"workspace": ws, "stage": ExpiredStageRetentionExpired}, 0)
+	DeleteExpired(ws)
+	if _, ok := gatherMetricValue(t, "workspace_expired",
+		map[string]string{"workspace": ws, "stage": ExpiredStageSuspended}); ok {
+		t.Fatalf("expected expired stage series removed")
+	}
+
+	const ns = "ns-idle-counters"
+	IncIdleReaperAction(ns, IdleActionWarn)
+	IncIdleReaperAction(ns, IdleActionWarn)
+	IncIdleReaperAction(ns, IdleActionEvict)
+	assertMetric(t, "workspace_idle_reaper_actions_total",
+		map[string]string{"namespace": ns, "action": IdleActionWarn}, 2)
+	assertMetric(t, "workspace_idle_reaper_actions_total",
+		map[string]string{"namespace": ns, "action": IdleActionEvict}, 1)
+	DeleteIdleReaperActions(ns)
+	if n := gatherSeriesCount(t, "workspace_idle_reaper_actions_total"); n != 0 {
+		t.Fatalf("expected idle reaper series removed, got %d", n)
+	}
+}
+
+func TestObservePoolUnhealthyNodes(t *testing.T) {
+	const pool = "pool-unhealthy-metric"
+	ObservePool(pool, v1.ResourcePoolStatus{TotalGPU: 8, UnhealthyNodes: 3})
+	assertMetric(t, "workspace_resourcepool_unhealthy_nodes", map[string]string{"pool": pool}, 3)
+	DeletePool(pool)
+	if _, ok := gatherMetricValue(t, "workspace_resourcepool_unhealthy_nodes", map[string]string{"pool": pool}); ok {
+		t.Fatalf("expected unhealthy node gauge removed with pool")
+	}
+}

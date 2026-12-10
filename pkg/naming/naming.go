@@ -55,6 +55,9 @@ const (
 	// LabelDefaultMaxExecTimeSpot records the default max execution time in whole seconds
 	// for spot workloads on a managed Namespace for zero-CRD webhook injection.
 	LabelDefaultMaxExecTimeSpot = "workspace.scclabs.dev/max-exec-time-spot"
+	// LabelDefaultJobTTL records the default spec.ttlSecondsAfterFinished in whole seconds
+	// for batch/v1 Jobs admitted into a managed Namespace (zero-CRD webhook injection).
+	LabelDefaultJobTTL = "workspace.scclabs.dev/default-job-ttl"
 	// LabelKueueMaxExecTimeSeconds is Kueue's workload label setting spec.maximumExecutionTimeSeconds.
 	LabelKueueMaxExecTimeSeconds = "kueue.x-k8s.io/max-exec-time-seconds"
 	// LabelSharedResource marks a ConfigMap or Secret mirrored into Workspace namespaces
@@ -155,6 +158,16 @@ const (
 	TaintNodeWarming = "workspace.scclabs.dev/node-warming"
 	// TaintTidalDraining is kept in tenant admission deny-lists for backward compatibility.
 	TaintTidalDraining = "workspace.scclabs.dev/tidal-draining"
+	// TaintHardwareUnhealthy excludes nodes flagged by a ResourcePool hardware health
+	// check when autoTaintUnhealthy is enabled; never applied to external taints.
+	TaintHardwareUnhealthy = "workspace.scclabs.dev/hardware-unhealthy"
+
+	// AnnotationIdleSince records when the idle reaper first observed a low-utilization
+	// GPU Pod (RFC3339 timestamp) so the idle window survives controller restarts.
+	AnnotationIdleSince = "workspace.scclabs.dev/idle-since"
+	// AnnotationIdleWarned records that the idle reaper already emitted a warning for the
+	// current idle interval, so grace-period notices are emitted exactly once.
+	AnnotationIdleWarned = "workspace.scclabs.dev/idle-warned"
 
 	// AnnotationAutoManaged marks auto-synthesized ResourcePools and InstanceTypes.
 	AnnotationAutoManaged = "workspace.scclabs.dev/auto-managed"

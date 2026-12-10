@@ -53,6 +53,7 @@ import (
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
+	"github.com/scclabs/workspace/pkg/schedule"
 )
 
 const (
@@ -66,15 +67,22 @@ const (
 	reasonQueuesApplyFailed = "ApplyFailed"
 	reasonQueueSuspended    = "Suspended"
 	reasonQueueResumed      = "Resumed"
+
+	// DefaultComputeAccountingInterval is the GPU-second accrual cadence used when a
+	// namespace currently holds GPU allocations.
+	DefaultComputeAccountingInterval = time.Minute
 )
 
 type queueSyncState struct {
-	synced        bool
-	needsFull     bool
-	usageOnly     bool
-	catalogHash   string
-	configGen     uint64
-	controllerUID types.UID
+	synced         bool
+	needsFull      bool
+	usageOnly      bool
+	catalogHash    string
+	configGen      uint64
+	controllerUID  types.UID
+	scheduleName   string
+	accountedAt    time.Time
+	accountedAlloc map[metrics.GPUUsageKey]int32
 }
 
 // NamespaceQueueReconciler is the single controller projecting Kueue ClusterQueues,
@@ -92,6 +100,8 @@ type NamespaceQueueReconciler struct {
 	AccountsNamespace       string
 	ManagersNamespace       string
 	MaxConcurrentReconciles int
+	// Now optionally overrides time.Now for QuotaSchedule and accounting evaluation.
+	Now func() time.Time
 
 	configGen atomic.Uint64
 	stateMu   sync.Mutex
@@ -117,6 +127,13 @@ func (r *NamespaceQueueReconciler) base() namespaceReconcilerBase {
 		AccountsNamespace: r.AccountsNamespace,
 		ManagersNamespace: r.ManagersNamespace,
 	}
+}
+
+func (r *NamespaceQueueReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
 }
 
 func (r *NamespaceQueueReconciler) platformNamespace() string {
@@ -179,7 +196,7 @@ func (r *NamespaceQueueReconciler) clearSyncState(ns string) {
 	r.stateMu.Unlock()
 }
 
-func (r *NamespaceQueueReconciler) consumeUsageOnly(nq *v1.NamespaceQueue) bool {
+func (r *NamespaceQueueReconciler) consumeUsageOnly(nq *v1.NamespaceQueue, scheduleName string) bool {
 	if !r.Kueue || nq == nil || !nq.DeletionTimestamp.IsZero() ||
 		nq.Status.ObservedGeneration != nq.Generation ||
 		len(nq.Status.Queues) == 0 ||
@@ -199,7 +216,8 @@ func (r *NamespaceQueueReconciler) consumeUsageOnly(nq *v1.NamespaceQueue) bool 
 	if !ok || !st.synced || !st.usageOnly || st.needsFull {
 		return false
 	}
-	if st.catalogHash != curCatalogHash || st.configGen != curConfigGen || st.controllerUID != curCtrlUID {
+	if st.catalogHash != curCatalogHash || st.configGen != curConfigGen || st.controllerUID != curCtrlUID ||
+		st.scheduleName != scheduleName {
 		return false
 	}
 	st.usageOnly = false
@@ -207,7 +225,9 @@ func (r *NamespaceQueueReconciler) consumeUsageOnly(nq *v1.NamespaceQueue) bool 
 	return true
 }
 
-func (r *NamespaceQueueReconciler) recordFullSync(nq *v1.NamespaceQueue, catalogHash string, cfgGen uint64) {
+func (r *NamespaceQueueReconciler) recordFullSync(
+	nq *v1.NamespaceQueue, catalogHash string, cfgGen uint64, scheduleName string,
+) {
 	if nq == nil {
 		return
 	}
@@ -222,6 +242,7 @@ func (r *NamespaceQueueReconciler) recordFullSync(nq *v1.NamespaceQueue, catalog
 	st.catalogHash = catalogHash
 	st.configGen = cfgGen
 	st.controllerUID = controllerRefUID(nq)
+	st.scheduleName = scheduleName
 	r.syncState[nq.Name] = st
 	r.stateMu.Unlock()
 }
@@ -261,17 +282,19 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	orig := nq.DeepCopy()
+	now := r.now()
+	activeSchedule := schedule.ActiveScheduleName(nq.Spec.Schedules, now)
 	cfgGen := r.configGen.Load()
 	cfg, err := r.platformConfig(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if r.consumeUsageOnly(nq) {
+	if r.consumeUsageOnly(nq, activeSchedule) {
 		if ok, uErr := r.reconcileUsageStatusOnly(ctx, nq, orig, cfg); uErr != nil {
 			return ctrl.Result{}, uErr
 		} else if ok {
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: r.nextRequeue(nq, now)}, nil
 		}
 	}
 
@@ -310,7 +333,8 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status)
 	}
 
-	allocByFamilyQueue, catalogHash, err := r.reconcileQueuesWithMetrics(ctx, nq, curNS, cfg, wsName)
+	nq.Status.ActiveSchedule = activeSchedule
+	allocByFamilyQueue, catalogHash, err := r.reconcileQueuesWithMetrics(ctx, nq, curNS, cfg, wsName, now)
 	if err != nil {
 		setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse,
 			reasonQueuesApplyFailed, err.Error())
@@ -323,6 +347,7 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	observeNamespaceQueueMetrics(ns, nq, allocByFamilyQueue)
+	r.accountComputeGPU(ns, allocByFamilyQueue, now)
 	r.emitQueueTransitionEvents(orig, nq, nil)
 
 	if !meta.IsStatusConditionTrue(orig.Status.Conditions, v1.ConditionReady) &&
@@ -333,9 +358,67 @@ func (r *NamespaceQueueReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, err
 	}
 	if meta.IsStatusConditionTrue(nq.Status.Conditions, v1.ConditionQueues) {
-		r.recordFullSync(nq, catalogHash, cfgGen)
+		r.recordFullSync(nq, catalogHash, cfgGen, activeSchedule)
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: r.nextRequeue(nq, now)}, nil
+}
+
+// nextRequeue returns the exact delay until the next QuotaSchedule transition,
+// shortened to the GPU-second accrual cadence while allocations are active.
+func (r *NamespaceQueueReconciler) nextRequeue(nq *v1.NamespaceQueue, now time.Time) time.Duration {
+	var delay time.Duration
+	if next, ok := schedule.NextTransition(nq.Spec.Schedules, now); ok {
+		delay = next.Sub(now)
+	}
+	if len(nq.Status.AllocatedGPUs) > 0 &&
+		(delay <= 0 || delay > DefaultComputeAccountingInterval) {
+		delay = DefaultComputeAccountingInterval
+	}
+	if delay > 0 && delay < time.Second {
+		return time.Second
+	}
+	return delay
+}
+
+// accountComputeGPU accrues workspace_compute_gpu_seconds_total between reconciles
+// using the allocation snapshot observed at the previous pass.
+func (r *NamespaceQueueReconciler) accountComputeGPU(
+	ns string, alloc map[metrics.QueueAllocKey]int32, now time.Time,
+) {
+	if ns == "" {
+		return
+	}
+	r.stateMu.Lock()
+	if r.syncState == nil {
+		r.syncState = map[string]queueSyncState{}
+	}
+	st := r.syncState[ns]
+	prevAt, prevAlloc := st.accountedAt, st.accountedAlloc
+	st.accountedAt = now
+	st.accountedAlloc = toGPUUsage(alloc)
+	r.syncState[ns] = st
+	r.stateMu.Unlock()
+
+	if prevAt.IsZero() || !now.After(prevAt) || len(prevAlloc) == 0 {
+		return
+	}
+	elapsed := now.Sub(prevAt)
+	if elapsed > 24*time.Hour {
+		// Cap manager downtime gaps so a long outage cannot fabricate billing data.
+		elapsed = DefaultComputeAccountingInterval
+	}
+	metrics.AddComputeGPUSeconds(ns, prevAlloc, elapsed.Seconds())
+}
+
+func toGPUUsage(alloc map[metrics.QueueAllocKey]int32) map[metrics.GPUUsageKey]int32 {
+	if len(alloc) == 0 {
+		return nil
+	}
+	out := make(map[metrics.GPUUsageKey]int32, len(alloc))
+	for key, count := range alloc {
+		out[metrics.GPUUsageKey(key)] = count
+	}
+	return out
 }
 
 // reconcileUsageStatusOnly refreshes AllocatedGPUs and Prometheus showback
@@ -384,6 +467,7 @@ func (r *NamespaceQueueReconciler) reconcileUsageStatusOnly(
 	nq.Status.Queues = updatedQueues
 	nq.Status.AllocatedGPUs = allocatedGPUsFromUsage(onDemandUsage)
 	observeNamespaceQueueMetrics(nq.Name, nq, allocByFamilyQueue)
+	r.accountComputeGPU(nq.Name, allocByFamilyQueue, r.now())
 	if err := patchStatusIfChanged(ctx, r, nq, orig, &nq.Status, &orig.Status); err != nil {
 		return false, err
 	}
@@ -397,7 +481,7 @@ func (r *NamespaceQueueReconciler) reconcileQueues(
 	cfg *platform.Config,
 	wsName string,
 ) error {
-	_, _, err := r.reconcileQueuesWithMetrics(ctx, nq, curNS, cfg, wsName)
+	_, _, err := r.reconcileQueuesWithMetrics(ctx, nq, curNS, cfg, wsName, r.now())
 	return err
 }
 
@@ -447,6 +531,7 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 	curNS *corev1.Namespace,
 	cfg *platform.Config,
 	wsName string,
+	now time.Time,
 ) (map[metrics.QueueAllocKey]int32, string, error) {
 	ns := curNS.Name
 	standalone := wsName == ""
@@ -466,6 +551,7 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 			naming.LabelDefaultMaxExecTimeOnDemand: "",
 			naming.LabelDefaultMaxExecTimeSpot:     "",
 			naming.LabelKueueManaged:               "",
+			naming.LabelDefaultJobTTL:              defaultJobTTLLabel(nq),
 		}
 		var annUpdates map[string]string
 		if standalone {
@@ -509,7 +595,8 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 		return nil, catalogHash, nil
 	}
 
-	desired, err := capacity.BuildNamespaceQueues(nq, &capRes, pools, cfg.Compute)
+	effNQ := effectiveQueueAt(nq, now)
+	desired, err := capacity.BuildNamespaceQueues(effNQ, &capRes, pools, cfg.Compute)
 	if err != nil {
 		if errors.Is(err, capacity.ErrNoQueuesEnabled) {
 			setReadyCondition(&nq.Status.Conditions, nq.Generation, metav1.ConditionFalse, reasonNoQueuesEnabled, err.Error())
@@ -519,13 +606,14 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 		return nil, catalogHash, err
 	}
 
-	defLQ := capacity.EffectiveDefaultQueue(nq, desired, cfg.Compute)
+	defLQ := capacity.EffectiveDefaultQueue(effNQ, desired, cfg.Compute)
 	defCQ := naming.QueueClusterQueue(ns, defLQ)
 	nq.Status.LocalQueue = defLQ
 	nq.Status.ClusterQueue = defCQ
 
 	nsLabelUpdates := map[string]string{
 		naming.LabelDefaultInstanceType: nq.Spec.DefaultInstanceType,
+		naming.LabelDefaultJobTTL:       defaultJobTTLLabel(nq),
 	}
 	var nsAnnUpdates map[string]string
 	if r.Kueue {
@@ -600,6 +688,7 @@ func (r *NamespaceQueueReconciler) reconcileQueuesWithMetrics(
 			ReclaimWithinCohort:        dq.ReclaimWithinCohort,
 			BorrowWithinCohortPolicy:   dq.BorrowWithinCohortPolicy,
 			BorrowMaxPriorityThreshold: dq.BorrowMaxPriorityThreshold,
+			AdmissionChecks:            nq.Spec.AdmissionChecks,
 			ExtraResources:             extraResources,
 			GPUResources:               gpuResources,
 			OwnerReferences:            ownerRefs,
@@ -795,6 +884,7 @@ func (r *NamespaceQueueReconciler) cleanup(
 		naming.LabelDefaultInstanceType:        "",
 		naming.LabelDefaultMaxExecTimeOnDemand: "",
 		naming.LabelDefaultMaxExecTimeSpot:     "",
+		naming.LabelDefaultJobTTL:              "",
 		naming.LabelKueueManaged:               "",
 	}
 	var annUpdates map[string]string
@@ -812,6 +902,31 @@ func observeNamespaceQueueMetrics(ns string, nq *v1.NamespaceQueue, alloc map[me
 	ready := meta.IsStatusConditionTrue(nq.Status.Conditions, v1.ConditionReady)
 	metrics.ObserveNamespaceQueue(ns, ready, nq.Spec.Suspend, alloc)
 	metrics.ObserveModularReady(naming.OwnerKindNamespaceQueue, ns, ready)
+}
+
+// defaultJobTTLLabel renders spec.defaultJobTTLSecondsAfterFinished as the
+// zero-CRD Namespace label consumed by the Job mutating webhook.
+func defaultJobTTLLabel(nq *v1.NamespaceQueue) string {
+	if nq == nil || nq.Spec.DefaultJobTTLSecondsAfterFinished == nil {
+		return ""
+	}
+	return strconv.FormatInt(int64(*nq.Spec.DefaultJobTTLSecondsAfterFinished), 10)
+}
+
+// effectiveQueueAt returns nq with its guarantees overlaid by the QuotaSchedule
+// window active at now. It returns the original object untouched when no window
+// applies, avoiding a per-reconcile deep copy on schedule-free namespaces.
+func effectiveQueueAt(nq *v1.NamespaceQueue, now time.Time) *v1.NamespaceQueue {
+	if nq == nil || len(nq.Spec.Schedules) == 0 {
+		return nq
+	}
+	guarantees := capacity.EffectiveGuarantees(nq, now)
+	if slices.Equal(guarantees, nq.Spec.Guarantees) {
+		return nq
+	}
+	eff := nq.DeepCopy()
+	eff.Spec.Guarantees = guarantees
+	return eff
 }
 
 func maxExecTimeSecondsLabel(d *metav1.Duration) string {

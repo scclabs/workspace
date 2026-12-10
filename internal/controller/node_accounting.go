@@ -30,13 +30,47 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
+	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 const (
 	accountingMilliCore = int64(1000)
 	accountingGiB       = int64(1) << 30
+
+	// MaxUnhealthyNodeNames caps ResourcePool.status.unhealthyNodeNames so a wide
+	// hardware incident never inflates the object past etcd size limits.
+	MaxUnhealthyNodeNames = 20
 )
+
+// PoolNodeSchedulable reports whether node can host new Pods for a ResourcePool:
+// Ready, uncordoned, not warming, and not excluded by the pool hardware health check.
+func PoolNodeSchedulable(node *corev1.Node, ready, warming bool, hc *v1.ResourcePoolHealthCheck) bool {
+	if node == nil || !ready || node.Spec.Unschedulable || warming {
+		return false
+	}
+	return !resourcepool.NodeExcludedFromSchedulable(node, hc)
+}
+
+// NodeHardwareUnhealthy reports whether node is flagged by the pool health check or
+// already carries the operator-managed hardware-unhealthy taint.
+func NodeHardwareUnhealthy(node *corev1.Node, hc *v1.ResourcePoolHealthCheck) bool {
+	if node == nil {
+		return false
+	}
+	if resourcepool.NodeHardwareUnhealthy(node, hc) {
+		return true
+	}
+	return instancetype.NodeHasTaintKey(node, naming.TaintHardwareUnhealthy)
+}
+
+// appendUnhealthyNodeName records name in the bounded status list.
+func appendUnhealthyNodeName(names []string, name string) []string {
+	if len(names) >= MaxUnhealthyNodeNames || name == "" {
+		return names
+	}
+	return append(names, name)
+}
 
 // podSummary stores the compact (~48 byte) accounting footprint of one active
 // scheduled Pod keyed by Pod UID inside NodeAccountingStore.

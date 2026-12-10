@@ -136,21 +136,35 @@ func RegisterFieldIndexes(
 }
 
 // ExtractQueueGuaranteeFamilies indexes a NamespaceQueue by every positive-GPU
-// hardware family declared in spec.guarantees.
+// hardware family declared in spec.guarantees or inside any QuotaSchedule window,
+// so N+1 hot-spare accounting reacts to tidal guarantees too.
 func ExtractQueueGuaranteeFamilies(obj client.Object) []string {
 	nq, ok := obj.(*v1.NamespaceQueue)
-	if !ok || !nq.DeletionTimestamp.IsZero() || len(nq.Spec.Guarantees) == 0 {
+	if !ok || !nq.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	out := make([]string, 0, len(nq.Spec.Guarantees))
-	for _, g := range nq.Spec.Guarantees {
-		if g.GuaranteedGPUs <= 0 {
-			continue
+	total := len(nq.Spec.Guarantees)
+	for i := range nq.Spec.Schedules {
+		total += len(nq.Spec.Schedules[i].Guarantees)
+	}
+	if total == 0 {
+		return nil
+	}
+	out := make([]string, 0, total)
+	add := func(guarantees []v1.WorkspaceComputeQuota) {
+		for _, g := range guarantees {
+			if g.GuaranteedGPUs <= 0 {
+				continue
+			}
+			fam := naming.HardwareFamilyKey(g.GPUModel, g.RDMA)
+			if !slices.Contains(out, fam) {
+				out = append(out, fam)
+			}
 		}
-		fam := naming.HardwareFamilyKey(g.GPUModel, g.RDMA)
-		if !slices.Contains(out, fam) {
-			out = append(out, fam)
-		}
+	}
+	add(nq.Spec.Guarantees)
+	for i := range nq.Spec.Schedules {
+		add(nq.Spec.Schedules[i].Guarantees)
 	}
 	return out
 }
@@ -416,7 +430,8 @@ func nodeChangedPredicate() predicate.Predicate {
 				!equality.Semantic.DeepEqual(o.Spec.Taints, n.Spec.Taints) ||
 				!equality.Semantic.DeepEqual(o.Status.Allocatable, n.Status.Allocatable) ||
 				!equality.Semantic.DeepEqual(o.Status.Capacity, n.Status.Capacity) ||
-				instancetype.NodeReady(o) != instancetype.NodeReady(n)
+				instancetype.NodeReady(o) != instancetype.NodeReady(n) ||
+				nodeConditionsChanged(o, n)
 		},
 	}
 }
@@ -457,6 +472,8 @@ func nodeHardwareChangedPredicate() predicate.Predicate {
 			oldNode.Spec.Unschedulable != newNode.Spec.Unschedulable ||
 			instancetype.NodeHasTaintKey(oldNode, naming.TaintNodeWarming) != instancetype.NodeHasTaintKey(newNode, naming.TaintNodeWarming) ||
 			instancetype.NodeHasTaintKey(oldNode, naming.TaintDedicatedPool) != instancetype.NodeHasTaintKey(newNode, naming.TaintDedicatedPool) ||
+			instancetype.NodeHasTaintKey(oldNode, naming.TaintHardwareUnhealthy) != instancetype.NodeHasTaintKey(newNode, naming.TaintHardwareUnhealthy) ||
+			nodeConditionsChanged(oldNode, newNode) ||
 			oldRes != newRes || oldCnt != newCnt ||
 			instancetype.NodeGPUModel(oldNode) != instancetype.NodeGPUModel(newNode) ||
 			instancetype.NodeHasRDMA(oldNode) != instancetype.NodeHasRDMA(newNode) ||
@@ -489,6 +506,25 @@ func nodeHardwareChangedPredicate() predicate.Predicate {
 			return relevantChanged(oldNode, newNode)
 		},
 	}
+}
+
+// nodeConditionsChanged reports whether any Node condition changed type or status,
+// ignoring heartbeat time churn so NPD/Xid condition flips always wake controllers
+// without reacting to every kubelet resync.
+func nodeConditionsChanged(a, b *corev1.Node) bool {
+	if len(a.Status.Conditions) != len(b.Status.Conditions) {
+		return true
+	}
+	byType := make(map[corev1.NodeConditionType]corev1.ConditionStatus, len(a.Status.Conditions))
+	for _, c := range a.Status.Conditions {
+		byType[c.Type] = c.Status
+	}
+	for _, c := range b.Status.Conditions {
+		if byType[c.Type] != c.Status {
+			return true
+		}
+	}
+	return false
 }
 
 func namespaceQueueReservationPredicate() predicate.Predicate {

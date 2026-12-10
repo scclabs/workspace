@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -544,5 +545,51 @@ func TestPoolIndexLabelGroupingAndCustomSelectorFallback(t *testing.T) {
 	}
 	if byFlavor["l40s"].SchedulableGPUs != 2 {
 		t.Fatalf("expected l40s=2 via customMatchers, got %+v", byFlavor["l40s"])
+	}
+}
+
+func TestEffectiveGuaranteesOverlaysActiveWindow(t *testing.T) {
+	now := time.Date(2026, 3, 2, 10, 0, 0, 0, time.UTC)
+	nq := &v1.NamespaceQueue{
+		Spec: v1.NamespaceQueueSpec{
+			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
+				Guarantees: []v1.WorkspaceComputeQuota{
+					{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8},
+					{GPUModel: "5090", GuaranteedGPUs: 4},
+				},
+			},
+			Schedules: []v1.QuotaScheduleWindow{{
+				Name:     "business-hours",
+				Cron:     "0 9 * * *",
+				Duration: metav1.Duration{Duration: 8 * time.Hour},
+				Guarantees: []v1.WorkspaceComputeQuota{
+					{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 16},
+				},
+			}},
+		},
+	}
+
+	active := EffectiveGuarantees(nq, now)
+	if len(active) != 2 {
+		t.Fatalf("guarantees = %+v, want baseline families preserved", active)
+	}
+	byFamily := map[string]int32{}
+	for _, g := range active {
+		byFamily[g.GPUModel] = g.GuaranteedGPUs
+	}
+	if byFamily["h800"] != 16 {
+		t.Fatalf("active window h800 = %d, want 16", byFamily["h800"])
+	}
+	if byFamily["5090"] != 4 {
+		t.Fatalf("baseline 5090 = %d, want 4", byFamily["5090"])
+	}
+
+	outside := EffectiveGuarantees(nq, now.Add(12*time.Hour))
+	if !slices.Equal(outside, nq.Spec.Guarantees) {
+		t.Fatalf("outside window guarantees = %+v, want baseline", outside)
+	}
+
+	if EffectiveGuarantees(nil, now) != nil {
+		t.Fatalf("nil queue must return nil guarantees")
 	}
 }
