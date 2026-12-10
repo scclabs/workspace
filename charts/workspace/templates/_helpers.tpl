@@ -233,8 +233,8 @@ Input dict:
 {{-   fail (printf "%s must be a list of strings" $field) -}}
 {{- end -}}
 {{- range $i, $v := $items -}}
-{{-   if or (not (kindIs "string" $v)) (eq $v "") (contains "'" $v) (contains "\\" $v) (regexMatch "[[:space:]]" $v) -}}
-{{-     fail (printf "%s[%d] (%v) must be a non-empty string without single quotes, backslashes, or whitespace" $field $i $v) -}}
+{{-   if or (not (kindIs "string" $v)) (eq $v "") (contains "'" $v) (contains "\"" $v) (contains "\\" $v) (regexMatch "[[:space:]]" $v) (regexMatch "[[:cntrl:]]" $v) -}}
+{{-     fail (printf "%s[%d] (%v) must be a non-empty string without single quotes, double quotes, backslashes, control characters, or whitespace" $field $i $v) -}}
 {{-   end -}}
 {{-   if $requireSAPrefix -}}
 {{-     if not (and (hasPrefix "system:serviceaccount:" $v) (hasSuffix ":" $v)) -}}

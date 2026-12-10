@@ -19,7 +19,7 @@ Chart 位于 `charts/workspace`，发布到 `oci://ghcr.io/scclabs/charts`：
 ```bash
 # 核心多租户 GPU/AI 模式（默认 profile=ai，所有外部/兄弟项目 integrations.* 默认关闭、零耦合）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.24.0 \
+  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set harbor.url=https://harbor.example.com \
   --set harbor.clusterName=bz1-dev1 \
@@ -29,7 +29,7 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 按需启用第三方 AI 算子或兄弟项目集成（例如 Kubeflow + Ray + JobSet + DevBox）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.24.0 \
+  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set webhook.enabled=true --set certManager.enabled=true \
   --set integrations.kubeflow.enabled=true \
@@ -40,13 +40,13 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 通用 K8s 模式（profile=basic：关闭 Kueue/ResourcePool 控制器并强制关闭所有可选/AI 集成）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.24.0 \
+  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set webhook.enabled=true --set certManager.enabled=true
 
 # 可选开启租户镜像仓库白名单（灰度可先设 actions={Warn,Audit}）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.24.0 \
+  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set admissionPolicy.imagePolicy.enabled=true \
   --set 'admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,nvcr.io/}' \
@@ -54,7 +54,7 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
 
 # 最小裁剪示例：仅部署存量 Namespace 网络隔离控制器（自动裁剪为最小 RBAC 且不渲染 Webhook）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
-  --version 0.24.0 \
+  --version 0.25.0 \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set controllers.workspace=false --set controllers.resourcePool=false \
   --set controllers.quota=false --set controllers.queue=false --set controllers.access=false \
@@ -62,12 +62,12 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --set controllers.network=true
 ```
 
-默认安装内容：CRD（`crd.enabled=true`，卸载保留）、Deployment（1 副本，`--leader-elect`）、ServiceAccount、按模块最小裁剪的 ClusterRole/ClusterRoleBinding、`workspace-platform` ConfigMap（与 Helm `integrations.*` / `security` 保持同步）、metrics Service（`:8443`，TLS + 鉴权）、身份基础设施及 `ValidatingAdmissionPolicy`。
+默认安装内容：11 个 CRD（含 `WorkspaceTemplate` 与 `NamespaceStorage`，`crd.enabled=true`，卸载保留）、Deployment（1 副本，`--leader-elect`）、ServiceAccount、按模块最小裁剪的 ClusterRole/ClusterRoleBinding、`workspace-platform` ConfigMap（与 Helm `integrations.*` / `security` 保持同步）、metrics Service（`:8443`，TLS + 鉴权）、身份基础设施及 `ValidatingAdmissionPolicy`。
 
 **必须是 linux/amd64 镜像**（或与节点一致的多架构镜像）；Apple Silicon 上 `docker build` 默认产出 arm64，Pod 会以 `exec format error` 崩溃：
 
 ```bash
-docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 --push .
+docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.25.0 --push .
 ```
 
 ## Chart 参数
@@ -91,7 +91,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `controllers.*` | 全 `true`（`resourcePool: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`access`、`registry`、`observability`）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration`；`manager-role` 自动按模块及 `integrations.*` 裁剪最小权限（PVC/StorageClass Webhook 权限仅在启用 `juicefsMask` 或配置 `storage.csiConfigMasks` 时授予；`metricstenants` 仅在同时开启 `integrations.metricsTenant.enabled` 与 `controllers.observability` 时授予） |
+| `controllers.*` | 全 `true`（`resourcePool: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`access`、`registry`、`observability`、`storage`）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration`；`manager-role` 自动按模块及 `integrations.*` 裁剪最小权限（PVC/StorageClass Webhook 权限仅在启用 `juicefsMask` 或配置 `storage.csiConfigMasks` 时授予；`metricstenants` 仅在同时开启 `integrations.metricsTenant.enabled` 与 `controllers.observability` 时授予） |
 | `kueue.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；同时联动 `tenant-policy` 队列门控、`workload-queue-policy` 与 Kueue RBAC（含 `topologies`） |
 | `resourcePool.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；关闭后不运行节点池/硬件探测/Cohort 控制器 |
 | `manager.enabled` | `true` | 为 `false` 时只装 CRD 与 RBAC |
@@ -99,6 +99,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | `manager.image.repository` / `tag` | `ghcr.io/scclabs/workspace` / Chart `appVersion` | |
 | `manager.kubeAPIQPS` / `kubeAPIBurst` | `100` / `200` | 控制客户端访问 API Server 的 QPS 与 Burst（100x 规模默认调优） |
 | `manager.maxConcurrentReconciles` | `8` | 按 Namespace 维度控制器的最大并发协调 worker 数 |
+| `manager.sharding.enabled` / `shardID` / `shardCount` | `false` / `0` / `1` | 可选水平分片：启用后向 Manager 注入 `--shard-id` / `--shard-count`，租户级控制器按 Namespace 哈希分片。要求 `1 <= shardCount` 且 `0 <= shardID < shardCount`，否则 `helm template` 失败 |
 | `manager.metricsCardinality` | `full` | Prometheus 指标基数模式（`full` 或 `compact`；超大集群建议 `compact` 以降低时序基数） |
 | `manager.enableHTTP2` | `true` | Webhook 与 Metrics 服务端启用 HTTP/2 多路复用 |
 | `manager.zapDevelopment` | `false` | 生产默认 `false`（结构化 JSON 日志）；排障时可设为 `true` |
@@ -119,7 +120,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | `secure=false` 走明文 HTTP |
 | `certManager.enabled` / `issuerRef` | `false` / `Issuer`/空 | 空名称时生成 chart 内自签 Issuer |
 | `webhook.enabled` / `port` / `secretName` / `caBundle` / `failurePolicy` | `false` / `9443` / 生成名 / 空 / `Fail` | `enabled=true` 时要求 cert-manager 或 `caBundle`；Webhook 自动附带 `not-deleting` 与 `skip-noop-update` CEL `matchConditions`，`PodMutator` 同时拦截 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE` |
-| `admissionPolicy.legacyWorkspaceLabelBinding` | `true` | 0.20.x → 0.21.0 升级过渡期同时渲染匹配旧 `workspace.scclabs.dev/name` 标签的 VAP/Webhook 副本 |
+| `admissionPolicy.legacyWorkspaceLabelBinding` | `false` | 默认只渲染新标签（`workspace.scclabs.dev/security-policy`）VAP Binding，VAP Binding 数量与每次准入的 CEL 求值开销减半；仍依赖 0.20.x 过渡绑定的存量集群可显式设回 `true` |
 | `admissionPolicy.enforceNamespaceLabelGuard` / `clusterAdminGroups` | `true` / `[system:masters, kubeadm:cluster-admins]` | 启用 `namespace-label-guard` VAP，防止非 Manager SA / 非集群管理员篡改 Namespace 上的 `workspace.scclabs.dev/*` 标签（含 `build-for`） |
 | `admissionPolicy.clusterAdminUsers` | `[]` | 额外豁免 `namespace-label-guard` 的用户名（如 GitOps Controller SA 或 OIDC 绑定 `cluster-admin` 管理员）；信息性标签 `workspace.scclabs.dev/identity` 不受保护 |
 | `admissionPolicy.cniStatusServiceAccounts` | `[system:serviceaccount:spiderpool:spiderpool-agent, system:serviceaccount:kube-system:spiderpool-agent, system:serviceaccount:kube-system:multus, system:serviceaccount:kube-system:kube-multus-ds, system:serviceaccount:spiderpool:multus]` | 允许在 Pod `UPDATE` 阶段写入 `k8s.v1.cni.cncf.io/network-status` 的 Multus ServiceAccount 精确白名单，防止租户伪造 RoCE IP 欺骗 `MultiNetworkPolicy` |
@@ -137,7 +138,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | `admissionPolicy.imagePolicy.forbidLatestTag` | `false` | 为 `true` 时拒绝 `:latest`、无显式 tag 且无合法 `@sha256:[0-9a-f]{64}` 摘要的镜像（含畸形 `@sha256:bad`） |
 | `admissionPolicy.imagePolicy.actions` | `[Deny]` | `image-policy`、`workload-image-policy` 与 `devbox-image-policy` 的校验动作，灰度可设为 `[Warn, Audit]` |
 | `prometheus.enabled` | `false` | 渲染 `ServiceMonitor`（需 prometheus-operator） |
-| `prometheus.rules.enabled` | `false` | 渲染 `monitoring.coreos.com/v1` `PrometheusRule` 内置告警规则（共 7 条，独立于 `prometheus.enabled`） |
+| `prometheus.rules.enabled` | `false` | 渲染 `monitoring.coreos.com/v1` `PrometheusRule` 内置告警规则（共 10 条，独立于 `prometheus.enabled`） |
 | `prometheus.rules.labels` / `annotations` | `{}` / `{}` | 附加到 `PrometheusRule` 的自定义标签与注解（如 `release: kube-prometheus`） |
 | `prometheus.rules.robotExpiryWarningSeconds` | `172800`（48h） | `WorkspaceHarborRobotExpiringSoon` 告警的剩余有效期阈值（秒），基于 `(workspace_registry_robot_expiry_timestamp_seconds - time())` |
 | `networkPolicy.enabled` | `false` | 限制访问 manager 的入站流量 |
@@ -185,6 +186,10 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:0.24.0 -
 | `--kube-api-burst` | `200` | 控制器客户端访问 Kubernetes API Server 的突发请求上限 |
 | `--max-concurrent-reconciles` | `8` | 按 Namespace 维度控制器的最大并发协调数 |
 | `--metrics-cardinality` | `full` | Prometheus 指标基数模式（`full` / `compact`） |
+| `--registry-provider` | `harbor` | 镜像仓库提供方（当前支持 `harbor`；设为 `none` 关闭仓库编排） |
+| `--enable-idle-reaper` | `false` | 启用闲置工作负载回收器（读取 `Workspace.spec.compute.idlePolicy`） |
+| `--shard-id` | `0` | 当前 Manager 分片序号（租户级控制器按 Namespace 哈希取模）；需配合 `--shard-count` |
+| `--shard-count` | `1` | 分片总数；`1` 表示不分片（等价于单副本语义），要求 `0 <= shard-id < shard-count` |
 
 环境变量 `WORKSPACE_NAMESPACE` 指定平台 ConfigMap 与 Operator 所在命名空间，默认 `workspace-system`（Chart 自动设为 release 命名空间）；`GOMEMLIMIT` 默认由 Chart 设为 `440MiB`。
 
@@ -322,6 +327,13 @@ observability:
 | 全部 project（`namespace: *`） | `project:read,update,delete`；`label:create,list,read`；`robot:create,delete,list,read`；`repository:pull,push,list,read`；`member:create`（仅 OIDC 组绑定需要）；`quota:read` |
 
 多集群共用一个 Harbor 时，`harbor.clusterName` 必须唯一，否则各集群会互相轮换对方的 robot。
+
+## 模板、分片与闲置回收
+
+- **`WorkspaceTemplate`（Tier 0 模板）**：集群管理员预置 `defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`，租户在 `Workspace.spec.templateRef` 引用（`syncPolicy: Once|Continuous`）；Tier 1 `adopt-scope-policy` 禁止在 `UPDATE` 阶段改指向。
+- **`manager.sharding`**：`shardCount=1`（默认）行为与单副本完全一致；扩容时按分片数部署多个 Manager 副本（每分片一个 leader）并设置互不相同的 `shardID`。分片仅覆盖租户级控制器。
+- **闲置回收**：`--enable-idle-reaper` 依据 `compute.idlePolicy`（`idleTimeoutMinutes` 与 `action`）暂停/排空闲置租户负载，指标 `workspace_idle_reaper_actions_total` 可按租户观测。
+- **一致性门禁**：`make helm-lint`、`go test ./test/chart/...` 与 `./hack/verify-consistency.sh`（或 `make verify-consistency`）共同校验 Chart/CRD/指标/文档一致性。
 
 ## 本地开发部署
 

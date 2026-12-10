@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -864,10 +865,24 @@ func TestChartSecurityInvariants(t *testing.T) {
 		"object.spec.registry.project",
 		"s.name.startsWith('system:')",
 		"s.name.startsWith('kubeadm:')",
+		// S3: Tier 1 may not tamper with budget guardrails, deletion protection, or template presets.
+		"object.spec.billing.budget.limitGPUHours",
+		"object.spec.billing.costCenter",
+		"object.spec.billing.budget.warningThresholdPercent",
+		"object.spec.billing.budget.exceededAction",
+		"oldObject.spec.deletionProtection == true",
+		"object.spec.deletionProtection == true",
+		"object.spec.templateRef.name == oldObject.spec.templateRef.name",
+		"object.spec.templateRef.syncPolicy == oldObject.spec.templateRef.syncPolicy",
 	} {
 		if !strings.Contains(adoptStr, want) {
 			t.Errorf("adopt-scope-policy missing %q", want)
 		}
+	}
+	if !strings.Contains(adoptStr, "Workspace spec.billing") ||
+		!strings.Contains(adoptStr, "Workspace spec.deletionProtection") ||
+		!strings.Contains(adoptStr, "Workspace spec.templateRef") {
+		t.Errorf("adopt-scope-policy missing billing/deletionProtection/templateRef denial messages: %s", adoptStr)
 	}
 
 	// 4. modular-scope-policy blocks system:*/kubeadm:* subjects on NamespaceAccess.
@@ -1785,6 +1800,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,nvcr.io/}",
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
 			"--set", "admissionPolicy.imagePolicy.actions={Warn,Audit}",
+			// Legacy transition bindings are opt-in since 0.25.0; this subtest covers both sets.
+			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=true",
 		)
 		assertUniqueResources(t, objs)
 
@@ -1891,8 +1908,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if dep == nil {
 			t.Fatal("expected controller-manager Deployment")
 		}
-		if got := dep.GetLabels()["workspace.scclabs.dev/dependency-version"]; got != "0.24.0" {
-			t.Errorf("Deployment dependency-version = %q, want 0.24.0", got)
+		if got := dep.GetLabels()["workspace.scclabs.dev/dependency-version"]; got != "0.25.0" {
+			t.Errorf("Deployment dependency-version = %q, want 0.25.0", got)
 		}
 
 		noWHTenant := findObject(defObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")
@@ -1946,6 +1963,211 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		if raw, _ := rpNoKueueCR.MarshalJSON(); strings.Contains(string(raw), `"topologies"`) {
 			t.Errorf("manager-role must omit topologies when kueue.enabled=false: %s", string(raw))
+		}
+	})
+}
+
+// vapBindingNames returns the metadata.name of every rendered
+// ValidatingAdmissionPolicyBinding.
+func vapBindingNames(objs []*unstructured.Unstructured) []string {
+	var names []string
+	for _, u := range objs {
+		if u.GetKind() == "ValidatingAdmissionPolicyBinding" {
+			names = append(names, u.GetName())
+		}
+	}
+	return names
+}
+
+func TestChartLegacyWorkspaceLabelBindingDefault(t *testing.T) {
+	t.Run("default-renders-only-new-label-bindings", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
+		assertUniqueResources(t, objs)
+
+		names := vapBindingNames(objs)
+		if len(names) == 0 {
+			t.Fatal("expected tenant ValidatingAdmissionPolicyBindings")
+		}
+		for _, name := range names {
+			if strings.Contains(name, "legacy") {
+				t.Errorf("default install must not render the legacy transition binding %q", name)
+			}
+		}
+		if !slices.Contains(names, "testrel-workspace-tenant-policy-binding") {
+			t.Errorf("expected the new-label tenant-policy binding, got %v", names)
+		}
+
+		// Every binding selects the split security-policy label rather than the legacy
+		// workspace.scclabs.dev/name label.
+		for _, u := range objs {
+			if u.GetKind() != "ValidatingAdmissionPolicyBinding" || !strings.HasSuffix(u.GetName(), "-policy-binding") {
+				continue
+			}
+			exprs, _, _ := unstructured.NestedSlice(u.Object, "spec", "matchResources", "namespaceSelector", "matchExpressions")
+			if len(exprs) == 0 {
+				continue
+			}
+			first, _ := exprs[0].(map[string]any)
+			if key, _, _ := unstructured.NestedString(first, "key"); key == "workspace.scclabs.dev/name" {
+				t.Errorf("binding %q still selects the legacy workspace.scclabs.dev/name label", u.GetName())
+			}
+		}
+	})
+
+	t.Run("explicit-true-renders-legacy-transition-bindings", func(t *testing.T) {
+		defObjs, _ := renderChart(t, "workspace-system")
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=true",
+		)
+		assertUniqueResources(t, objs)
+
+		defNames := vapBindingNames(defObjs)
+		names := vapBindingNames(objs)
+
+		legacy := 0
+		var legacyObjs []*unstructured.Unstructured
+		for _, u := range objs {
+			if u.GetKind() == "ValidatingAdmissionPolicyBinding" && strings.Contains(u.GetName(), "legacy") {
+				legacy++
+				legacyObjs = append(legacyObjs, u)
+			}
+		}
+		if legacy == 0 {
+			t.Fatalf("expected legacy transition bindings when legacyWorkspaceLabelBinding=true, got %v", names)
+		}
+		if len(names) != len(defNames)+legacy {
+			t.Errorf("legacy bindings should add %d bindings on top of the %d default bindings, got %d", legacy, len(defNames), len(names))
+		}
+		for _, u := range legacyObjs {
+			exprs, _, _ := unstructured.NestedSlice(u.Object, "spec", "matchResources", "namespaceSelector", "matchExpressions")
+			raw, _ := u.MarshalJSON()
+			if !strings.Contains(string(raw), "workspace.scclabs.dev/name") {
+				t.Errorf("legacy binding %q must match the legacy workspace.scclabs.dev/name label: %s", u.GetName(), string(raw))
+			}
+			if len(exprs) == 0 {
+				t.Errorf("legacy binding %q is missing matchExpressions", u.GetName())
+			}
+		}
+	})
+}
+
+func TestChartHTTPRoutePolicyCELSanitization(t *testing.T) {
+	// All three interpolated values are supplied through --set-json so no later --set
+	// assignment can mask the value under test (helm applies --set last).
+	routeArgs := func(domain, gwName, gwNS string) []string {
+		return []string{
+			"--set-json", `integrations.gatewayAPI.enabled=true`,
+			"--set-json", "platform.config.gateway.name=" + strconv.Quote(gwName),
+			"--set-json", "platform.config.gateway.namespace=" + strconv.Quote(gwNS),
+			"--set-json", "platform.config.ingress.domain=" + strconv.Quote(domain),
+		}
+	}
+
+	t.Run("valid-values-render-sanitized-literals", func(t *testing.T) {
+		objs, raw := renderChart(t, "workspace-system", routeArgs("apps.example.com", "platform-gw", "gateway-system")...)
+		assertUniqueResources(t, objs)
+		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-httproute-policy") == nil {
+			t.Fatal("expected testrel-workspace-httproute-policy")
+		}
+		for _, want := range []string{
+			"'.' + request.namespace + '.' + 'apps.example.com'",
+			"h == '*.' + request.namespace + '.' + 'apps.example.com'",
+			"p.name == 'platform-gw'",
+			"p.namespace == 'gateway-system'",
+		} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("httproute-policy missing sanitized expression %q", want)
+			}
+		}
+	})
+
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "domain-single-quote",
+			args:    routeArgs("apps'.example.com", "platform-gw", "gateway-system"),
+			wantErr: "single quotes",
+		},
+		{
+			name:    "domain-double-quote",
+			args:    routeArgs(`apps".example.com`, "platform-gw", "gateway-system"),
+			wantErr: "double quotes",
+		},
+		{
+			name:    "domain-backslash",
+			args:    routeArgs(`apps\example.com`, "platform-gw", "gateway-system"),
+			wantErr: "backslashes",
+		},
+		{
+			name:    "domain-whitespace",
+			args:    routeArgs("apps example.com", "platform-gw", "gateway-system"),
+			wantErr: "whitespace",
+		},
+		{
+			name:    "gateway-name-single-quote",
+			args:    routeArgs("apps.example.com", "gw' || true", "gateway-system"),
+			wantErr: "single quotes",
+		},
+		{
+			name:    "gateway-namespace-backslash",
+			args:    routeArgs("apps.example.com", "platform-gw", `gateway\ns`),
+			wantErr: "backslashes",
+		},
+		{
+			name:    "gateway-namespace-whitespace",
+			args:    routeArgs("apps.example.com", "platform-gw", "gateway system"),
+			wantErr: "whitespace",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := renderChartExpectFail(t, "workspace-system", tc.args...)
+			if !strings.Contains(out, tc.wantErr) {
+				t.Errorf("error output missing %q, got:\n%s", tc.wantErr, out)
+			}
+		})
+	}
+}
+
+func TestChartManagerSharding(t *testing.T) {
+	t.Run("disabled-by-default", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
+		args := managerContainerArgs(t, objs)
+		for _, a := range args {
+			if strings.HasPrefix(a, "--shard-id") || strings.HasPrefix(a, "--shard-count") {
+				t.Errorf("sharding flags must not be rendered by default, got %q", a)
+			}
+		}
+	})
+
+	t.Run("enabled-passes-shard-flags", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "manager.sharding.enabled=true",
+			"--set", "manager.sharding.shardID=1",
+			"--set", "manager.sharding.shardCount=3",
+		)
+		assertUniqueResources(t, objs)
+		args := managerContainerArgs(t, objs)
+		if !containsArg(args, "--shard-id=1") {
+			t.Errorf("expected --shard-id=1 in manager args: %v", args)
+		}
+		if !containsArg(args, "--shard-count=3") {
+			t.Errorf("expected --shard-count=3 in manager args: %v", args)
+		}
+	})
+
+	t.Run("invalid-shard-range-rejected", func(t *testing.T) {
+		out := renderChartExpectFail(t, "workspace-system",
+			"--set", "manager.sharding.enabled=true",
+			"--set", "manager.sharding.shardID=3",
+			"--set", "manager.sharding.shardCount=3",
+		)
+		if !strings.Contains(out, "manager.sharding") {
+			t.Errorf("expected sharding validation error, got:\n%s", out)
 		}
 	})
 }

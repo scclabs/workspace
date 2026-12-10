@@ -11,6 +11,8 @@
 | `NamespaceAccess` | `nsacc` | Cluster | 有 | 面向已开放 Namespace（`access-enabled=true` 或 Workspace NS）的声明式 Tier 2 授权（SA / OIDC `User` / `Group`，禁止 `system:*` 与 `kubeadm:*`、`expiresAt` TTL 与吊销） |
 | `NamespaceRegistry` | `nsreg` | Namespaced | 有 | 每 Namespace 单例（`name: default`，拒绝保留/系统命名空间），租户自助开通同名 Harbor 项目与拉取凭据 |
 | `NamespaceObservability` | `nsobs` | Namespaced | 有 | 每 Namespace 单例（`name: default`，拒绝保留/系统命名空间），发布本 Namespace 专属端点，并在开启 `integrations.metricsTenant` 时投影 `MetricsTenant` |
+| `NamespaceStorage` | `nsstorage` | Cluster | 有 | 面向 Namespace（同名 1:1）的存储：`storagePools` 白名单、`volumes[]` PVC 与 `sharedDatasets[]` 只读共享数据集 |
+| `WorkspaceTemplate` | `wst` | Cluster | 无（Tier 0 模板目录，CEL 准入校验） | Tier 0 预置模板：`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`，供 `Workspace.spec.templateRef` 以 `Once`/`Continuous` 合并（Tier 1 只读） |
 
 ---
 
@@ -92,6 +94,11 @@ spec:
   topologyLevels:                 # 可选；按从粗到细排列的节点拓扑标签键（最多 8 项），投影 Kueue Topology 用于 TAS
     - nvidia.com/superpod-su
     - kubernetes.io/hostname
+  healthCheck:                    # 可选；节点健康探测，不健康节点从可调度容量剔除
+    enabled: true
+    intervalSeconds: 60
+    timeoutSeconds: 10
+    failureThreshold: 3
 ```
 
 | 字段 | 说明 |
@@ -102,6 +109,7 @@ spec:
 | `hotSpareNodes` | 可选节点级 N+1 热备数 |
 | `topologyName` | 可选（DNS-1123 Label，≤63 字符）；配合 `topologyLevels` 覆盖生成名（默认 `ws-topo-<pool>`），或单独指定以引用外部已存在的 Kueue `Topology` |
 | `topologyLevels` | 可选（最多 8 个唯一非空白节点标签键）；由 `CohortProjectionReconciler` 投影为 Kueue `Topology` 并绑定到对应 `ResourceFlavor` |
+| `healthCheck` | 可选；节点健康探测参数（`intervalSeconds`/`timeoutSeconds`/`failureThreshold`），不健康节点不计入 `schedulableGPU` 并触发 `WorkspaceResourcePoolUnhealthyNodes` 告警 |
 
 `status` 字段：
 
@@ -155,6 +163,21 @@ spec:
     cohort: dept-llm              # 可选；挂入部门中间 Kueue Cohort（父级为 root-gpu-pool，禁止填 root-gpu-pool）
     fairSharingWeight: 2          # 可选（1..10000）；Kueue Cohort 内 Fair Sharing 权重
     maxExecutionTime: 72h         # 可选（≥1s）；ondemand 默认与上限最大执行时长（spot 未单设时同时兜底）
+    defaultJobTTLSecondsAfterFinished: 86400  # 可选（60..2592000）；托管 Job 的 TTL 清理秒数
+    idlePolicy:                   # 可选；配合 --enable-idle-reaper 回收闲置工作负载
+      enabled: true
+      idleTimeoutMinutes: 120     # 判定闲置的连续空闲分钟数
+      action: Suspend             # Suspend（默认）| HoldAndDrain
+    schedules:                    # 可选（≤16）；按时间窗调节保底额度
+      - name: workhours
+        days: [Mon, Tue, Wed, Thu, Fri]
+        startHour: 8
+        endHour: 20
+        timezone: Asia/Shanghai
+        guaranteedGPUs: 8
+    admissionChecks:              # 可选（≤8）；租户侧提交前 CEL 自检
+      - expression: "!has(object.spec.hostNetwork) || object.spec.hostNetwork == false"
+        message: "hostNetwork is not allowed"
     guarantees:                   # CEL 约束：ondemandEnabled=false 时禁止配置 guarantees
       - gpuModel: 5090
         rdma: true
@@ -190,6 +213,14 @@ spec:
     egressAllowDomains: ["*.huggingface.co", "pypi.org"]
     egressAllowCIDRs: ["10.20.0.0/16", "fd00:10::/48"]  # 支持 IPv4 与双栈 IPv6 CIDR
     egressDenyCIDRs: []
+    egressProfiles:               # 可选（≤16）；命名化出口策略，供工作负载按名引用
+      - name: pypi
+        allowDomains: ["pypi.org", "*.pythonhosted.org"]
+        allowCIDRs: ["151.101.0.0/16"]
+    injectProxy:                  # 可选；向匹配工作负载注入 HTTP(S)_PROXY 环境变量
+      enabled: true
+      proxyURL: http://egress-proxy.network-system:3128
+      noProxy: ["10.0.0.0/8", ".svc"]
     gatewayAccessMode: Shared     # Shared（默认）| Dedicated（严格匹配 gateway NamespaceSelector）
 
   access:                         # 可选；通过 OwnerReference 投影为同名 NamespaceAccess（状态汇总到 Condition AccessReady）
@@ -208,17 +239,96 @@ spec:
 
   registry:
     storageQuota: 200Gi           # spec.registry.project 与 spec.registry.allowAdopt 仅集群管理员可设置
+
+  templateRef:                    # 可选；引用 WorkspaceTemplate 合并默认值（UPDATE 时不可变）
+    name: tier-llm
+    syncPolicy: Continuous        # Once（仅创建时合并）| Continuous（模板变更时持续回填）
+
+  storage:                        # 可选；投影为同名 NamespaceStorage
+    storagePools: [shared-vast-cs]
+    volumes:
+      - name: scratch
+        size: 200Gi
+        storageClassName: shared-vast-cs
+    sharedDatasets:
+      - name: common-weights
+        claimName: shared-weights-pvc
+        mountPath: /datasets/weights
+
+  lifecycle:                      # 可选；到期生命周期策略
+    freezeAccessOnExpiry: true    # 到期后冻结 NamespaceAccess
+    gracePeriodAfterExpiry: 24h   # 到期后宽限期（≥1h）
+
+  billing:                        # 可选；仅集群管理员可设置/修改（adopt-scope-policy 保护）
+    costCenter: ai-platform
+    owner: llm-team
+    budget:
+      period: Monthly             # Monthly | Total
+      limitGPUHours: 5000         # ≥1
+      warningThresholdPercent: 80 # 1..100（默认 80）
+      exceededAction: SuspendHold # Warn | SuspendHold | SuspendHoldAndDrain
+
+  deletionProtection: true        # 可选；防删锁，Tier 1 可开启但不可关闭/移除
   trashRetention: 168h
   deletionPolicy: Retain          # Retain（默认）| Delete
 ```
 
-**`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady`、`AccessReady`、`Expired`。
+**`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady`、`AccessReady`、`TemplateReady`、`StorageReady`、`Expired`。
 
 **`Workspace.spec.namespaceMetadata` 校验**：CEL 与控制器严格禁止键包含保留前缀或域名（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`gateway.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 与 `obs.scclabs.dev/*`）。
 
 **`maxExecutionTime` 上限约束**：除在省略 `kueue.x-k8s.io/max-exec-time-seconds` 时由 Webhook 自动补齐默认值外，显式指定超过目标队列上限（或格式非法/`<= 0`）的值会在 `CREATE`/`UPDATE` 时被拒绝；工作负载切换队列时按目标队列上限重新校验，无法借切换队列绕过上限；在 `tenant-policy` 保护下，独立 Pod 上的 `kueue.x-k8s.io/max-exec-time-seconds` 在 `UPDATE` 时不可变（仅 `kueue-system` 与受信任控制器可修改）。
 
 **`Workspace.status.observability`**：除 `metricsURL`、`credentialsSecret`、`grafanaURL`、`grafanaOrgID`、`grafanaLoginSecret` 外，平台配置 `observability.logsGatewayURL` 后自动补充 `logsURL`。
+
+---
+
+## WorkspaceTemplate
+
+集群级 Tier 0 模板目录（无控制器，`status` 仅记录 `observedGeneration` 与 `conditions`；Tier 1 `workspace-platform-client` 只读）。模板本身不创建任何资源，只作为 `Workspace.spec.templateRef` 的默认值来源：
+
+```yaml
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: WorkspaceTemplate
+metadata:
+  name: tier-llm
+spec:
+  displayName: "LLM 团队标准模板"
+  description: "研发团队默认网络/配额/计算与到期策略"
+  defaults:
+    network:
+      isolateCrossWorkspace: true
+      egressMode: Allowlist
+      egressAllowDomains: ["*.huggingface.co", "pypi.org"]
+    quota:
+      maxPods: 128
+      maxStorage: 4Ti
+      limitRange:
+        defaultRequestCPU: 500m
+        defaultRequestMemory: 1Gi
+    compute:
+      ondemandEnabled: true
+      defaultQueue: ondemand
+      instanceTypePolicy: Strict
+      maxExecutionTime: 72h
+      defaultJobTTLSecondsAfterFinished: 86400
+    storagePools: [shared-vast-cs]
+    resourcePools: [h800-rdma, 5090-rdma]
+    deletionProtection: true
+    lifecycle:
+      freezeAccessOnExpiry: true
+      gracePeriodAfterExpiry: 24h
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `displayName` / `description` | 展示信息 |
+| `defaults.network` / `defaults.quota` / `defaults.compute` | 与 `Workspace` 同构的默认网络/配额/计算策略 |
+| `defaults.storagePools` / `defaults.resourcePools` | 默认存储池与资源池白名单 |
+| `defaults.deletionProtection` | 默认防删锁（`Workspace` 已显式设置时以显式值为准） |
+| `defaults.lifecycle` | 默认到期生命周期（`freezeAccessOnExpiry`、`gracePeriodAfterExpiry ≥1h`） |
+
+**合并语义**：`Workspace.spec.templateRef.syncPolicy=Once` 仅在创建时合并一次；`Continuous` 在模板变更时持续回填，但从不覆盖租户已显式设置的字段。`spec.templateRef` 在 `UPDATE` 阶段受 `adopt-scope-policy` 保护（Tier 1 不得改指向）。
 
 ---
 
@@ -251,9 +361,19 @@ spec:
     maxExecutionTime: 6h            # spot 队列默认与上限最大执行时长（投影为 kueue.x-k8s.io/max-exec-time-seconds 并强制上限校验）
     borrowLimitByFamily:
       5090-rdma: 16
+  schedules:                        # 可选（≤16）；按时间窗调节保底
+    - name: night
+      days: [Mon, Tue, Wed, Thu, Fri]
+      startHour: 20
+      endHour: 8
+      timezone: Asia/Shanghai
+      guaranteedGPUs: 0
+  admissionChecks:                  # 可选（≤8）；提交前 CEL 自检
+    - expression: "object.spec.template.spec.hostNetwork == false"
+      message: "hostNetwork is not allowed"
 ```
 
-`status` 字段包含 `observedGeneration`、`clusterQueue`、`localQueue`、`queues[]`、`allocatedGPUs` 与 `conditions`（`Ready`、`QueuesProjected`）。
+`status` 字段包含 `observedGeneration`、`clusterQueue`、`localQueue`、`queues[]`、`allocatedGPUs`、`activeSchedule`（当前生效的 `schedules` 名称）与 `conditions`（`Ready`、`QueuesProjected`）。
 
 ### NamespaceNetwork（`nsnet`，Cluster）
 
@@ -336,7 +456,35 @@ spec:
 
 **主体校验约束**：`NamespaceAccess` 与 `Workspace.spec.access` 严格禁止绑定 `system:*` 与 `kubeadm:*` 保留系统主体（如 `system:masters`、`system:authenticated`、`system:serviceaccounts:*`、`kubeadm:cluster-admins` 等），在 CRD CEL 与 `adopt-scope-policy`/`modular-scope-policy` VAP 双层拦截。
 
+### NamespaceStorage（`nsstorage`，Cluster）
+
+与目标 Namespace 同名（1:1），声明式管理该 Namespace 的存储资源：`storagePools` 白名单、`volumes[]`（受管 PVC）与 `sharedDatasets[]`（只读共享数据集）。控制器拒绝保留/系统 Namespace（`Ready=False (ReservedNamespace)`），从不接管 Namespace 生命周期。
+
+```yaml
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: NamespaceStorage
+metadata:
+  name: team-alpha
+spec:
+  storagePools: [shared-vast-cs]    # 空 = 不限；非空时仅允许这些 StorageClass
+  volumes:
+    - name: scratch
+      storageClassName: shared-vast-cs
+      size: 200Gi
+      accessMode: ReadWriteMany    # ReadWriteOnce（默认）| ReadWriteMany | ReadOnlyMany
+      reclaimPolicy: Retain        # Retain（默认）| Delete
+  sharedDatasets:
+    - name: common-weights
+      pvcName: shared-weights-pvc  # 可选：引用既有 PVC
+      # volumeName: pv-weights     # 与 pvcName 二选一：引用既有 PV
+      # storageClassName: shared-vast-cs
+      # size: 500Gi                # 新建数据集时填写
+```
+
+`status` 字段：`observedGeneration`、`volumes[]`（`name`、`kind`、`pvcName`、`accessMode`、`phase`）与 `conditions`（`Ready`）。
+
 ### NamespaceRegistry（`nsreg`，Namespaced 单例）
+
 
 每 Namespace 单例，CEL 强制 `metadata.name == "default"`，并对目标 `metadata.namespace` 执行保留/系统命名空间校验（拒绝 `default`、`kube-*`、`*-build` 与平台/身份命名空间）。控制器按 `metadata.namespace` 自动计算项目名（`<harborProjectPrefix><namespace>`）和归属标签（`<clusterName>/<namespaceUID>`），仅在本 Namespace 内写 Secret（`namespace-registry-pull` / `namespace-registry-push`，从不写入 `<ns>-build`）。
 

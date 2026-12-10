@@ -125,6 +125,17 @@ manager:
   args:
     - --leader-elect
 
+  ## Horizontal sharding of tenant-level controllers (Workspace, Namespace*, IdleReaper).
+  ## When enabled, the manager receives --shard-id/--shard-count so replicas can split
+  ## tenants by hash without competing for the same objects. Cluster-scoped controllers
+  ## (ResourcePool, CohortProjection, NodeHardwareProbe) stay on shard 0.
+  ## NOTE: the flags are only consumed by managers built with Phase 2 sharding support;
+  ## keep disabled (the default) otherwise.
+  sharding:
+    enabled: false
+    shardID: 0
+    shardCount: 1
+
   ## Health probes.
   ## The manager serves the liveness (/healthz) and readiness (/readyz) endpoints on this port.
   ##
@@ -374,10 +385,11 @@ admissionPolicy:
   # controller namespaces (e.g. devbox-system, kubeflow, kubeflow-system, ray-system,
   # kuberay-system, jobset-system, lws-system, agent-sandbox-system).
   trustedControllerNamespaces: null
-  # Also render transition VAP Bindings and MutatingWebhook entries matching the
-  # legacy workspace.scclabs.dev/name label (when the new split label is absent)
-  # for zero-downtime 0.20.x -> 0.21.0 upgrades.
-  legacyWorkspaceLabelBinding: true
+  # Also render transition VAP Bindings matching the legacy workspace.scclabs.dev/name
+  # label (when the new split label is absent). Defaults to false to halve the number
+  # of VAP Bindings and the per-admission CEL evaluation cost. Clusters upgraded from
+  # 0.20.x that still rely on the transition binding may explicitly set this to true.
+  legacyWorkspaceLabelBinding: false
   # Enforce namespace-label-guard VAP restricting workspace.scclabs.dev/* label
   # mutations on Namespaces to the controller-manager SA and clusterAdminGroups.
   enforceNamespaceLabelGuard: true

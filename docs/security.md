@@ -81,7 +81,7 @@ kubectl label ns team-alpha \
 - **Tier 0 / Tier 1 / Tier 2 严格权限分离**：
   - `InstanceType` 与 `ResourcePool` 为 Tier 0（集群管理员）独占可写的硬件目录，`ClusterRole/workspace-platform-client`（Tier 1）仅授予 `get`/`list`/`watch` 只读权限，防止 Tier 1 通过修改规格目录或节点池污点横向提权；
   - `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`）；`workspace-view`（`project-member-view`）提供 `deployments`/`statefulsets`/`replicasets`/`services`/`configmaps` 等完整只读排障能力而不含 `secrets`；第三方 AI / DevBox CRD 权限全部通过 opt-in 聚合 `ClusterRole`（`workspace.scclabs.dev/aggregate-to-{admin,edit,view,external-runner,catalog-viewer}: "true"`）按需启用。
-- **Helm 严格 CEL 字符串列表净化**：Chart `_helpers.tpl` 使用共享 `workspace.celStringList` 校验器，对全部 6 个插入 CEL 的列表参数（`trustedServiceAccountPrefixes`、`trustedControllerNamespaces`、`clusterAdminGroups`、`clusterAdminUsers`、`cniStatusServiceAccounts`、`imagePolicy.allowedRegistries`）在渲染期拒绝非字符串、空字符串 `""`、单引号 `'`、反斜杠 `\` 与空白字符；同时强制 `trustedServiceAccountPrefixes` 每项必须采用完整的 `system:serviceaccount:<namespace>:` 格式（默认仅包含 release 命名空间，不再硬编码 `kubeport-system`，仅在 `integrations.devbox.enabled=true` 时加入 `devbox-system`）。
+- **Helm 严格 CEL 字符串净化（列表 + 单值）**：Chart `_helpers.tpl` 使用共享 `workspace.celStringList` 校验器，对全部 6 个插入 CEL 的列表参数（`trustedServiceAccountPrefixes`、`trustedControllerNamespaces`、`clusterAdminGroups`、`clusterAdminUsers`、`cniStatusServiceAccounts`、`imagePolicy.allowedRegistries`）**以及**`httproute-policy` 的 `platform.config.gateway.name` / `gateway.namespace` / `ingress.domain` 三个单值参数，在渲染期拒绝非字符串、空字符串 `""`、单引号 `'`、双引号 `"`、反斜杠 `\`、控制字符与空白字符；同时强制 `trustedServiceAccountPrefixes` 每项必须采用完整的 `system:serviceaccount:<namespace>:` 格式（默认仅包含 release 命名空间，不再硬编码 `kubeport-system`，仅在 `integrations.devbox.enabled=true` 时加入 `devbox-system`）。
 - **显式 `trustedControllerNamespaces` 控制器白名单**：`tenant-policy`、`job-helper-policy` 与 `workload-queue-policy` 全面废弃旧版负向黑名单 `isSystemController`，改为显式可配置的 `admissionPolicy.trustedControllerNamespaces` 白名单（默认 `["kube-system", "kueue-system"]` + 已启用集成的控制器命名空间，并同步至 `workspace-platform` 的 `security.trustedControllerNamespaces`），同时叠加租户与身份命名空间纵深防御排除，彻底杜绝跨租户 SA 冒充系统控制器。
 - **Dedicated 网关 `NamespaceSelector` 与 `gateway.scclabs.dev/` 元数据保护**：`gatewayAccessMode: Dedicated` 通过 `gateway.dedicatedNamespaceLabel`/`dedicatedWorkspaceLabel` 实施严格命名空间级网络隔离；同时 `tenant-policy`、`job-helper-policy`、`pod-hardening-policy`、`workload-hardening-policy`（及启用 DevBox 时的 `devbox-policy`）无条件禁止非授信租户创建、修改或删除 `gateway.scclabs.dev/*` 标签与注解。
 - **`trusted-workload` 与 `helper` `UPDATE` 锁定**：`tenant-policy` 与 `job-helper-policy` 禁止非授信租户在 `UPDATE` 阶段篡改携带 `security.workspace.scclabs.dev/trusted-workload=true`（或启用 DevBox 时 `devbox.scclabs.dev/workload-role=helper`）的 Pod / `Job` / `Deployment` / `StatefulSet` / `DaemonSet` / `ReplicaSet` 的 `spec` 或 `spec.template`（仅允许 `trustedControllerNamespaces` 中的系统控制器如 Kueue/HPA 变更 `suspend`/`replicas` 且 `spec.template` 保持严格不变），彻底封堵租户通过修改平台托管工作负载模板实现特权逃逸的路径。
@@ -94,8 +94,9 @@ kubectl label ns team-alpha \
   - `image-policy` / `workload-image-policy` / `devbox-image-policy`（可选，默认关闭，`devbox-image-policy` 仅在 `integrations.devbox.enabled=true` 时渲染）：支持 `allowedRegistries` 前缀白名单与 `forbidLatestTag`（强制严格摘要正则 `^.+@sha256:[0-9a-f]{64}$` 拒绝畸形 `@sha256:bad`，且 `devbox-image-policy` 拒绝空 `spec.image`）。
   - `namespace-label-guard`：限制仅 Manager SA、`clusterAdminGroups` 与 `clusterAdminUsers` 可变更 Namespace 上的 `workspace.scclabs.dev/*` 标签（含 `build-for`；仅豁免信息性标签 `workspace.scclabs.dev/identity`）。
   - `<fullname>-platform-rb-scope-policy`：限制 Tier 1 仅能在租户 `Workspace` 托管的 Namespace 内（**明确排除 `endsWith('-build')` 及携带 `workspace.scclabs.dev/build-for` 的构建命名空间**）绑定身份命名空间 SA 到白名单 ClusterRole，并将 `UPDATE`/`DELETE` 严格限制在 Tier 1 自身管理的 RoleBinding（禁止修改或删除 `workspace-platform-managers`、`NamespaceAccess` 控制器托管或集群管理员创建的 RoleBinding）。
-  - `<fullname>-adopt-scope-policy`：禁止 Tier 1 设置 `spec.adoptExistingNamespace=true`、`spec.registry.allowAdopt=true`、非空 `spec.registry.project`，并拦截 `Workspace.spec.access.subjects` 中的 `system:*` 与 `kubeadm:*` 主体。
+  - `<fullname>-adopt-scope-policy`：禁止 Tier 1 设置 `spec.adoptExistingNamespace=true`、`spec.registry.allowAdopt=true`、非空 `spec.registry.project`，并拦截 `Workspace.spec.access.subjects` 中的 `system:*` 与 `kubeadm:*` 主体；同时新增三条越权保护：① 非集群管理员不得在 `CREATE` 时设置或 `UPDATE` 时修改 `spec.billing`（`costCenter`/`owner`/`budget.limitGPUHours`/`period`/`exceededAction`/`warningThresholdPercent`），防止绕过 GPU-hour 预算熔断；② `spec.deletionProtection` 由 `true` 改为 `false` 或被移除时拒绝，防删锁不可被 Tier 1 关闭；③ `UPDATE` 阶段不得变更 `spec.templateRef`（`name`/`syncPolicy`），Tier 1 可在创建时选择模板但不可改指向。
   - `<fullname>-modular-scope-policy`：禁止 Tier 1 将 `Namespace*` 挂载到系统/保留/`*-build` 命名空间、直接篡改/删除 `Workspace` 子 CR，或向 `NamespaceAccess` 注入 `system:*`/`kubeadm:*` 主体。
+  - `<fullname>-httproute-policy`（启用 `integrations.gatewayAPI` 且配置网关与域名时渲染）：要求租户 `HTTPRoute.spec.hostnames` 至少一项且必须位于 `*.<ns>.<ingress.domain>` 之下，`parentRefs` 必须指向平台 Gateway；所有插值参数经 `workspace.celStringList` 严格净化后以单引号 CEL 字面量拼接，渲染期拒绝引号/反斜杠/空白/控制字符，杜绝 CEL 模板注入。
   - `spot` 队列优先级双保险：`PodMutator`/`WorkloadMutator` 与 `tenant-policy`/`workload-queue-policy` VAP 均禁止在 `spot` 队列声明高优先级（`kp-infer-high`/`kp-devbox`/`kp-train`），缺省自动对齐 `kp-spot-opportunistic`。
 
 ---
@@ -187,6 +188,10 @@ subjects: [{kind: ServiceAccount, name: wsm-platform-ops, namespace: workspace-m
 kubectl ws capacity                              # 查看集群各 ResourcePool 与硬件族 GPU 总量/已分配/空闲/热备/可回收 Spot
 kubectl ws status [team-llm]                     # 查看单个 Workspace 的阶段、暂停/过期、Cohort、队列、已分配 GPU、Harbor、观测与 Conditions（省略参数时表格汇总全部 Workspace）
 kubectl ws doctor [team-llm | -n <ns>]           # 集群级只读诊断（Manager Pod、CRD、Kueue/Cilium/MultiNetworkPolicy API、workspace-platform、Cohort 容量、Workspace 与 ResourcePool 健康）；指定对象时检查目标 Namespace、治理标签、子 CR 条件、Kueue 队列与 Harbor 拉取凭据
+kubectl ws simulate --workspace team-llm --gpu-model 5090 --guaranteed 16
+                                                 # 只读 What-If：对比调整保底前后的可调度/预留/热备/可售保底与 Shortfall（零写入）
+kubectl ws dry-run -f job.yaml -n team-llm       # Server-Side DryRun 走完 Webhook + VAP，打印注入字段 diff 或拒绝原因（零持久化）
+kubectl ws audit [--format table|json|csv]       # 导出合规台账：隔离模式、PSA、保底/Spot 配额、到期、NamespaceAccess 主体/TTL、Harbor robot 到期
 kubectl ws suspend team-llm                      # 暂停 Workspace（Hold）；追加 --drain 使用 HoldAndDrain 排空运行中负载
 kubectl ws resume team-llm                       # 恢复已暂停的 Workspace
 kubectl ws version                               # 打印 kubectl-ws 版本与构建信息
@@ -197,6 +202,7 @@ kubectl ws completion zsh                        # 生成 bash / zsh / fish / po
 
 - `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），隔离平台与敏感凭据；需要管理业务 Secret 的主体请分配 `admin`，只读排障请分配 `view`。
 - `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。
+- `kubectl ws dry-run` 使用 Kubernetes Server-Side DryRun：完整经过 Mutating/Validating Webhook 与 VAP，但不会持久化任何对象；`kubectl ws simulate` 与 `kubectl ws audit` 均为只读，可放心在生产集群执行。
 - `suspend` 仅移除 RBAC 绑定（立即可返回 `403 Forbidden`），不吊销已签发 JWT；凭据疑似泄漏时必须执行 `revoke`（或递增 `NamespaceAccess` 的 `revokeNonce`）轮换 SA UID（受 `kube-apiserver` 约 10s JWT 认证缓存影响，已用过的旧 Token 约 10s 后彻底返回 `401 Unauthorized`；如需立即断权，先 `suspend` 或直接 `delete`）。
 - CLI 创建的所有租户 `RoleBinding` 均携带 `app.kubernetes.io/managed-by=workspace` 与 `workspace.scclabs.dev/name=<ws>` 标签，以配合删除 `Workspace` 时的级联清理。
 - 卸载 Helm Release（或同时关闭 `identity.enabled`、`rbac.externalAccessRoles.enabled`、`rbac.platformClient.enabled`）会删除 Helm 托管的身份命名空间及其中的全部 SA；如需跨卸载保留，请预建命名空间并设置 `identity.createNamespaces=false`。
