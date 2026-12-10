@@ -116,8 +116,8 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 
 ## 升级说明
 
-- **`v0.25.0`**：Chart `version`/`appVersion` 同步为 `0.25.0`。
-  - `admissionPolicy.legacyWorkspaceLabelBinding` 默认值改为 `false`：默认安装只渲染一套新标签（`workspace.scclabs.dev/security-policy`）VAP Binding，集群 VAP Binding 数量与每次 API Server 准入的 CEL 求值开销直接减半；仍依赖 0.20.x 过渡绑定的存量集群可显式设置 `admissionPolicy.legacyWorkspaceLabelBinding=true`。
+- **默认关闭旧标签过渡绑定（`admissionPolicy.legacyWorkspaceLabelBinding=false`）**：默认安装只渲染一套新标签（`workspace.scclabs.dev/security-policy`）VAP Binding，集群 VAP Binding 数量与每次 API Server 准入的 CEL 求值开销直接减半；仍依赖旧标签过渡绑定的存量集群可显式设置 `admissionPolicy.legacyWorkspaceLabelBinding=true`。
+- **水平分片与安全策略加固**：
   - 新增 `manager.sharding.{enabled,shardID,shardCount}`（默认关闭，`shardCount=1` 保持单副本语义），启用后向 Manager 传入 `--shard-id` / `--shard-count`；`--shard-id` 必须满足 `0 <= shardID < shardCount`，否则渲染失败。
   - `adopt-scope-policy` 新增 Tier 1 越权保护：禁止非集群管理员设置或修改 `Workspace.spec.billing`（预算熔断）、将 `spec.deletionProtection` 由 `true` 改为 `false`/移除（防删锁）、以及变更 `spec.templateRef`（模板预设）。
   - `httproute-policy` 对 `platform.config.gateway.name`/`namespace` 与 `platform.config.ingress.domain` 执行严格 CEL 净化（拒绝空串、单/双引号、反斜杠、控制字符与空白），渲染期即拒绝注入型配置。
