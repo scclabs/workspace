@@ -59,6 +59,7 @@ import (
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 	"github.com/scclabs/workspace/pkg/registry"
+	"github.com/scclabs/workspace/pkg/template"
 )
 
 const (
@@ -86,6 +87,12 @@ const (
 	phaseSuspended                   = "Suspended"
 	gatewayDedicatedMode             = "Dedicated"
 	kindRoleBinding                  = "RoleBinding"
+
+	reasonGracePeriod      = "GracePeriod"
+	reasonRetentionExpired = "RetentionExpired"
+	reasonTemplateNotFound = "TemplateNotFound"
+	reasonTemplateApplied  = "TemplateApplied"
+	reasonStorageDisabled  = "StorageControllerDisabled"
 )
 
 type workspaceSyncState struct {
@@ -94,6 +101,7 @@ type workspaceSyncState struct {
 	statusOnly bool
 	configGen  uint64
 	suspended  bool
+	frozen     bool
 	generation int64
 }
 
@@ -117,6 +125,8 @@ type WorkspaceReconciler struct {
 	ResourcePoolEnabled bool
 	// AccessDisabled is true when the NamespaceAccess controller is disabled via --controllers.
 	AccessDisabled bool
+	// StorageDisabled is true when the NamespaceStorage controller is disabled via --controllers.
+	StorageDisabled bool
 	// Harbor optionally provisions workspace Harbor projects and dual-slot pull/push robot Secrets.
 	Harbor registry.Provider
 	// PlatformClientSA optionally names the legacy static platform ServiceAccount
@@ -147,7 +157,8 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses;namespacestorages,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspacetemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
@@ -295,7 +306,7 @@ func (r *WorkspaceReconciler) clearWorkspaceState(wsName string) {
 	r.stateMu.Unlock()
 }
 
-func (r *WorkspaceReconciler) recordFullSync(ws *v1.Workspace, cfgGen uint64, suspended bool) {
+func (r *WorkspaceReconciler) recordFullSync(ws *v1.Workspace, cfgGen uint64, suspended, frozen bool) {
 	if ws == nil {
 		return
 	}
@@ -309,12 +320,13 @@ func (r *WorkspaceReconciler) recordFullSync(ws *v1.Workspace, cfgGen uint64, su
 		statusOnly: false,
 		configGen:  cfgGen,
 		suspended:  suspended,
+		frozen:     frozen,
 		generation: ws.Generation,
 	}
 	r.stateMu.Unlock()
 }
 
-func (r *WorkspaceReconciler) consumeStatusOnly(ws *v1.Workspace, effectiveSuspend bool) bool {
+func (r *WorkspaceReconciler) consumeStatusOnly(ws *v1.Workspace, effectiveSuspend, frozen bool) bool {
 	if ws == nil || !ws.DeletionTimestamp.IsZero() ||
 		ws.Status.ObservedGeneration != ws.Generation ||
 		ws.Status.Namespace == "" ||
@@ -334,7 +346,8 @@ func (r *WorkspaceReconciler) consumeStatusOnly(ws *v1.Workspace, effectiveSuspe
 	if !ok || !st.synced || !st.statusOnly || st.needsFull {
 		return false
 	}
-	if st.configGen != curCfgGen || st.generation != ws.Generation || st.suspended != effectiveSuspend {
+	if st.configGen != curCfgGen || st.generation != ws.Generation ||
+		st.suspended != effectiveSuspend || st.frozen != frozen {
 		return false
 	}
 	st.statusOnly = false
@@ -392,12 +405,18 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	ws.Status.ObservedGeneration = ws.Generation
 	cfgGen := r.configGen.Load()
 
+	if err := r.resolveTemplateDefaults(ctx, ws); err != nil {
+		metrics.ObserveWorkspace(ws.Name, false, nil)
+		return r.handleReconcileError(ctx, ws, orig, err)
+	}
+
 	expired, ttlRequeue := r.evaluateWorkspaceTTL(ws, orig)
 	effectiveSuspend := ws.Spec.Suspend || expired
+	accessFrozen := accessFreezeActive(ws, expired)
 
 	var allChildrenReady bool
 	var requeueAfter time.Duration
-	if r.consumeStatusOnly(orig, effectiveSuspend) {
+	if r.consumeStatusOnly(orig, effectiveSuspend, accessFrozen) {
 		var ok bool
 		allChildrenReady, ok, err = r.reconcileChildStatusOnly(ctx, ws, cfg, ns)
 		if err != nil {
@@ -409,20 +428,22 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		} else {
 			// A child CR disappeared; fall back to full reconcile to recreate it.
 			r.markNeedsFull(ws.Name)
-			allChildrenReady, effectiveSuspend, requeueAfter, err = r.reconcileWorkspace(ctx, ws, orig, cfg, ns, effectiveSuspend, ttlRequeue)
+			allChildrenReady, effectiveSuspend, requeueAfter, err = r.reconcileWorkspace(
+				ctx, ws, orig, cfg, ns, effectiveSuspend, accessFrozen, ttlRequeue)
 			if err != nil {
 				metrics.ObserveWorkspace(ws.Name, false, nil)
 				return r.handleReconcileError(ctx, ws, orig, err)
 			}
-			r.recordFullSync(ws, cfgGen, effectiveSuspend)
+			r.recordFullSync(ws, cfgGen, effectiveSuspend, accessFrozen)
 		}
 	} else {
-		allChildrenReady, effectiveSuspend, requeueAfter, err = r.reconcileWorkspace(ctx, ws, orig, cfg, ns, effectiveSuspend, ttlRequeue)
+		allChildrenReady, effectiveSuspend, requeueAfter, err = r.reconcileWorkspace(
+			ctx, ws, orig, cfg, ns, effectiveSuspend, accessFrozen, ttlRequeue)
 		if err != nil {
 			metrics.ObserveWorkspace(ws.Name, false, nil)
 			return r.handleReconcileError(ctx, ws, orig, err)
 		}
-		r.recordFullSync(ws, cfgGen, effectiveSuspend)
+		r.recordFullSync(ws, cfgGen, effectiveSuspend, accessFrozen)
 	}
 
 	if allChildrenReady {
@@ -583,6 +604,7 @@ func (r *WorkspaceReconciler) isWorkspaceExpired(ws *v1.Workspace) bool {
 func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool, time.Duration) {
 	if ws.Spec.ExpiresAt == nil {
 		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionExpired)
+		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionRetentionExpired)
 		return false, 0
 	}
 	now := r.now()
@@ -594,11 +616,101 @@ func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool
 			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonWorkspaceExpired, "Expire",
 				"Workspace %s expired at %s and has been suspended", ws.Name, expStr)
 		}
-		return true, 0
+		return true, r.evaluateRetentionGrace(ws, orig, now, expStr)
 	}
 	setCondition(ws, v1.ConditionExpired, metav1.ConditionFalse, "Active",
 		fmt.Sprintf("workspace expires at %s", expStr))
+	meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionRetentionExpired)
 	return false, ws.Spec.ExpiresAt.Sub(now)
+}
+
+// evaluateRetentionGrace gates post-expiry deletion on lifecycle.gracePeriodAfterExpiry.
+// The namespace is never deleted automatically: the RetentionExpired condition marks
+// the workspace as eligible for external retention policy or manual cleanup.
+func (r *WorkspaceReconciler) evaluateRetentionGrace(
+	ws, orig *v1.Workspace, now time.Time, expStr string,
+) time.Duration {
+	var grace time.Duration
+	if ws.Spec.Lifecycle != nil && ws.Spec.Lifecycle.GracePeriodAfterExpiry != nil {
+		grace = ws.Spec.Lifecycle.GracePeriodAfterExpiry.Duration
+	}
+	if grace <= 0 {
+		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionRetentionExpired)
+		return 0
+	}
+	deadline := ws.Spec.ExpiresAt.Add(grace)
+	deadlineStr := deadline.UTC().Format(time.RFC3339)
+	if now.Before(deadline) {
+		setCondition(ws, naming.ConditionRetentionExpired, metav1.ConditionFalse, reasonGracePeriod,
+			fmt.Sprintf("workspace expired at %s and is retained until %s", expStr, deadlineStr))
+		if conditionReason(orig.Status.Conditions, naming.ConditionRetentionExpired) != reasonGracePeriod {
+			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonGracePeriod, "Expire",
+				"Workspace %s expired at %s and is retained until %s", ws.Name, expStr, deadlineStr)
+		}
+		return deadline.Sub(now)
+	}
+	setCondition(ws, naming.ConditionRetentionExpired, metav1.ConditionTrue, reasonRetentionExpired,
+		fmt.Sprintf("workspace retention grace period ended at %s", deadlineStr))
+	if !meta.IsStatusConditionTrue(orig.Status.Conditions, naming.ConditionRetentionExpired) {
+		recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonRetentionExpired, "Expire",
+			"Workspace %s retention grace period ended at %s", ws.Name, deadlineStr)
+	}
+	return 0
+}
+
+// accessFreezeActive reports whether expired workspace access must be frozen.
+func accessFreezeActive(ws *v1.Workspace, expired bool) bool {
+	return expired && ws.Spec.Lifecycle != nil &&
+		ws.Spec.Lifecycle.FreezeAccessOnExpiry != nil && *ws.Spec.Lifecycle.FreezeAccessOnExpiry
+}
+
+// resolveTemplateDefaults merges WorkspaceTemplate defaults into the in-memory
+// spec projection used to build child CRs for this reconcile pass. Workspace.spec
+// itself is never written back, so removing templateRef reverts the projection.
+func (r *WorkspaceReconciler) resolveTemplateDefaults(ctx context.Context, ws *v1.Workspace) error {
+	ref := ws.Spec.TemplateRef
+	if ref == nil {
+		ws.Status.AppliedTemplate = nil
+		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionTemplateResolved)
+		return nil
+	}
+	policy := ref.SyncPolicy
+	if policy == "" {
+		policy = v1.TemplateSyncOnce
+	}
+	tpl := &v1.WorkspaceTemplate{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ref.Name}, tpl); err != nil {
+		if apierrors.IsNotFound(err) {
+			setCondition(ws, naming.ConditionTemplateResolved, metav1.ConditionFalse, reasonTemplateNotFound,
+				fmt.Sprintf("WorkspaceTemplate %s does not exist", ref.Name))
+			return nil
+		}
+		return err
+	}
+
+	ws.Spec = template.Merge(ws.Spec, &tpl.Spec.Defaults)
+
+	applied := ws.Status.AppliedTemplate
+	if applied == nil || applied.Name != ref.Name ||
+		applied.Generation != tpl.Generation || applied.SyncPolicy != string(policy) {
+		appliedAt := metav1.NewTime(r.now())
+		if applied != nil && applied.Name == ref.Name && applied.AppliedAt != nil {
+			appliedAt = *applied.AppliedAt
+		}
+		ws.Status.AppliedTemplate = &v1.WorkspaceAppliedTemplateStatus{
+			Name:       ref.Name,
+			Generation: tpl.Generation,
+			SyncPolicy: string(policy),
+			AppliedAt:  &appliedAt,
+		}
+		if applied == nil || applied.Name != ref.Name {
+			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, reasonTemplateApplied, "ApplyTemplate",
+				"Applied WorkspaceTemplate %s to Workspace %s", ref.Name, ws.Name)
+		}
+	}
+	setCondition(ws, naming.ConditionTemplateResolved, metav1.ConditionTrue, reasonTemplateApplied,
+		fmt.Sprintf("applied WorkspaceTemplate %s generation %d", ref.Name, tpl.Generation))
+	return nil
 }
 
 // applyIfChangedWithReader compares desired obj against the object read via reader
@@ -747,19 +859,38 @@ func (r *WorkspaceReconciler) reconcileChildStatusOnly(
 		accessReady = r.aggregateAccessStatus(ws, liveAccess)
 	}
 
+	storageReady := true
+	if ws.Spec.Storage == nil {
+		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionStorage)
+	} else if r.StorageDisabled {
+		setCondition(ws, naming.ConditionStorage, metav1.ConditionFalse, reasonStorageDisabled,
+			"NamespaceStorage controller is disabled on this operator")
+		storageReady = false
+	} else {
+		liveStorage := &v1.NamespaceStorage{}
+		if err := r.Get(ctx, types.NamespacedName{Name: ns}, liveStorage); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, false, nil
+			}
+			return false, true, err
+		}
+		storageReady = r.aggregateStorageStatus(ws, liveStorage)
+	}
+
 	obsSt, _, err := projectObservabilityStatus(ctx, r.metricsTenantReader(), r.restMapper(), cfg, ns)
 	if err != nil {
 		return false, true, err
 	}
 	ws.Status.Observability = obsSt
 
-	allReady := quotaReady && netReady && queueReady && accessReady
+	allReady := quotaReady && netReady && queueReady && accessReady && storageReady
 	metrics.ObserveWorkspace(ws.Name, allReady, guaranteedByFamily)
 	return allReady, true, nil
 }
 
 func (r *WorkspaceReconciler) reconcileWorkspace(
-	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string, effectiveSuspend bool, ttlRequeue time.Duration,
+	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string,
+	effectiveSuspend, accessFrozen bool, ttlRequeue time.Duration,
 ) (bool, bool, time.Duration, error) {
 	adopted, hadShared, err := r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
 	if err != nil {
@@ -817,13 +948,23 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, 0, err
 	}
 
-	accessReady, err := r.reconcileChildAccess(ctx, ws, ns, adopted)
+	accessReady, err := r.reconcileChildAccess(ctx, ws, ns, adopted, accessFrozen)
 	if err != nil {
 		reason := "AccessFailed"
 		if _, ok := errors.AsType[*childConflictError](err); ok {
 			reason = reasonChildConflict
 		}
 		setCondition(ws, v1.ConditionAccess, metav1.ConditionFalse, reason, err.Error())
+		return false, effectiveSuspend, 0, err
+	}
+
+	storageReady, err := r.reconcileChildStorage(ctx, ws, ns, adopted)
+	if err != nil {
+		reason := reasonStorageApplyFailed
+		if _, ok := errors.AsType[*childConflictError](err); ok {
+			reason = reasonChildConflict
+		}
+		setCondition(ws, naming.ConditionStorage, metav1.ConditionFalse, reason, err.Error())
 		return false, effectiveSuspend, 0, err
 	}
 
@@ -840,7 +981,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	}
 	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, regRequeue)
 
-	allReady := quotaReady && netReady && queueReady && accessReady
+	allReady := quotaReady && netReady && queueReady && accessReady && storageReady
 	metrics.ObserveWorkspace(ws.Name, allReady, guaranteedByFamily)
 	return allReady, effectiveSuspend, requeueAfter, nil
 }
@@ -1048,7 +1189,7 @@ func (r *WorkspaceReconciler) aggregateAccessStatus(ws *v1.Workspace, live *v1.N
 }
 
 func (r *WorkspaceReconciler) reconcileChildAccess(
-	ctx context.Context, ws *v1.Workspace, ns string, adopted bool,
+	ctx context.Context, ws *v1.Workspace, ns string, adopted, frozen bool,
 ) (bool, error) {
 	if ws.Spec.Access == nil {
 		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionAccess)
@@ -1078,7 +1219,7 @@ func (r *WorkspaceReconciler) reconcileChildAccess(
 			Annotations:     anns,
 			OwnerReferences: []metav1.OwnerReference{workspaceOwnerRef(ws)},
 		},
-		Spec: *ws.Spec.Access.DeepCopy(),
+		Spec: freezeAccessSpec(*ws.Spec.Access.DeepCopy(), frozen),
 	}
 	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
 		return false, fmt.Errorf("apply NamespaceAccess %s: %w", ns, err)
@@ -1093,6 +1234,105 @@ func (r *WorkspaceReconciler) reconcileChildAccess(
 		return false, err
 	}
 	return r.aggregateAccessStatus(ws, live), nil
+}
+
+// freezeAccessSpec projects an expired workspace's access policy with every
+// tenant RoleBinding revoked; the frozen spec is applied to the NamespaceAccess
+// child and never written back into Workspace.spec.
+func freezeAccessSpec(spec v1.NamespaceAccessSpec, frozen bool) v1.NamespaceAccessSpec {
+	if !frozen || len(spec.Subjects) == 0 {
+		return spec
+	}
+	subjects := make([]v1.NamespaceAccessSubject, len(spec.Subjects))
+	for i, subject := range spec.Subjects {
+		subject.Suspended = true
+		subjects[i] = subject
+	}
+	spec.Subjects = subjects
+	return spec
+}
+
+// namespaceStorageSpec projects Workspace.spec.storage as a NamespaceStorage spec,
+// inheriting the Workspace StorageClass allowlist when storage.storagePools is unset.
+func namespaceStorageSpec(ws *v1.Workspace) v1.NamespaceStorageSpec {
+	out := v1.NamespaceStorageSpec{
+		Volumes:        make([]v1.StorageVolumeSpec, len(ws.Spec.Storage.Volumes)),
+		SharedDatasets: make([]v1.SharedDatasetSpec, len(ws.Spec.Storage.SharedDatasets)),
+	}
+	for i := range ws.Spec.Storage.Volumes {
+		out.Volumes[i] = *ws.Spec.Storage.Volumes[i].DeepCopy()
+	}
+	for i := range ws.Spec.Storage.SharedDatasets {
+		out.SharedDatasets[i] = *ws.Spec.Storage.SharedDatasets[i].DeepCopy()
+	}
+	if pools := ws.Spec.Storage.StoragePools; len(pools) > 0 {
+		out.StoragePools = slices.Clone(pools)
+	} else {
+		out.StoragePools = slices.Clone(ws.Spec.StoragePools)
+	}
+	return out
+}
+
+// reconcileChildStorage projects spec.storage into the Workspace-owned
+// NamespaceStorage child and aggregates its readiness.
+func (r *WorkspaceReconciler) reconcileChildStorage(
+	ctx context.Context, ws *v1.Workspace, ns string, adopted bool,
+) (bool, error) {
+	if ws.Spec.Storage == nil {
+		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionStorage)
+		if !r.StorageDisabled {
+			if _, err := r.deleteOwnedChild(ctx, ws.Name, &v1.NamespaceStorage{
+				ObjectMeta: metav1.ObjectMeta{Name: ns},
+			}, true); err != nil {
+				return false, fmt.Errorf("cleanup NamespaceStorage %s: %w", ns, err)
+			}
+		}
+		return true, nil
+	}
+	if r.StorageDisabled {
+		setCondition(ws, naming.ConditionStorage, metav1.ConditionFalse, reasonStorageDisabled,
+			"NamespaceStorage controller is disabled on this operator")
+		return false, nil
+	}
+	anns, err := r.prepareChildAnnotations(ctx, ws, ns, adopted, naming.OwnerKindNamespaceStorage, &v1.NamespaceStorage{})
+	if err != nil {
+		return false, err
+	}
+	desired := &v1.NamespaceStorage{
+		TypeMeta: metav1.TypeMeta{APIVersion: v1.GroupVersion.String(), Kind: naming.OwnerKindNamespaceStorage},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            ns,
+			Labels:          workspaceLabels(ws),
+			Annotations:     anns,
+			OwnerReferences: []metav1.OwnerReference{workspaceOwnerRef(ws)},
+		},
+		Spec: namespaceStorageSpec(ws),
+	}
+	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
+		return false, fmt.Errorf("apply NamespaceStorage %s: %w", ns, err)
+	}
+
+	live := &v1.NamespaceStorage{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			setCondition(ws, naming.ConditionStorage, metav1.ConditionFalse, "Reconciling",
+				"waiting for NamespaceStorage to reconcile")
+			return false, nil
+		}
+		return false, err
+	}
+	return r.aggregateStorageStatus(ws, live), nil
+}
+
+func (r *WorkspaceReconciler) aggregateStorageStatus(ws *v1.Workspace, live *v1.NamespaceStorage) bool {
+	cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
+	if live.Status.ObservedGeneration != live.Generation || cond == nil {
+		setCondition(ws, naming.ConditionStorage, metav1.ConditionFalse, "Reconciling",
+			"waiting for NamespaceStorage to reconcile")
+		return false
+	}
+	setCondition(ws, naming.ConditionStorage, cond.Status, cond.Reason, cond.Message)
+	return cond.Status == metav1.ConditionTrue
 }
 
 func (r *WorkspaceReconciler) deleteLegacyNetworkPolicies(ctx context.Context, ns string) error {
@@ -1949,6 +2189,7 @@ func workspaceChildObjects(ns string) []client.Object {
 		&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 	}
 }
 
@@ -1966,6 +2207,9 @@ func (r *WorkspaceReconciler) deleteFinalizeChildren(
 	}
 	if !r.AccessDisabled {
 		children = append(children, &v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	}
+	if !r.StorageDisabled && !retainPolicy {
+		children = append(children, &v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}})
 	}
 	allGone := true
 	for _, child := range children {
@@ -2030,10 +2274,14 @@ func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
 			return err
 		}
 	}
-	for _, child := range []client.Object{
+	detached := []client.Object{
 		&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-	} {
+	}
+	if !r.StorageDisabled {
+		detached = append(detached, &v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	}
+	for _, child := range detached {
 		if err := r.detachOwnedChild(ctx, ws.Name, child); err != nil {
 			return err
 		}
@@ -2426,6 +2674,37 @@ func (r *WorkspaceReconciler) childWatchHandler() handler.EventHandler {
 	}
 }
 
+// templateGenerationPredicate reacts to WorkspaceTemplate default changes.
+var templateGenerationPredicate = predicate.GenerationChangedPredicate{}
+
+// workspacesUsingTemplate enqueues Continuous-sync workspaces referencing the
+// changed WorkspaceTemplate. Once-sync workspaces keep their applied defaults.
+func (r *WorkspaceReconciler) workspacesUsingTemplate(
+	ctx context.Context, c client.Reader, name string,
+) []reconcile.Request {
+	list := &v1.WorkspaceList{}
+	if err := c.List(ctx, list, client.MatchingFields{IndexTemplateRefName: name}); err != nil {
+		// Field index unavailable (e.g. unit tests): fall back to a full scan.
+		list = &v1.WorkspaceList{}
+		if err := c.List(ctx, list); err != nil {
+			return nil
+		}
+	}
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		ws := &list.Items[i]
+		if ws.Spec.TemplateRef == nil || ws.Spec.TemplateRef.Name != name {
+			continue
+		}
+		if ws.Spec.TemplateRef.SyncPolicy != v1.TemplateSyncContinuous {
+			continue
+		}
+		r.markNeedsFull(ws.Name)
+		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: ws.Name}})
+	}
+	return out
+}
+
 func (r *WorkspaceReconciler) platformOrSharedConfigMapPredicate(platformNS string) predicate.Predicate {
 	matches := func(o client.Object) bool {
 		if o == nil || o.GetNamespace() != platformNS {
@@ -2548,6 +2827,12 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	childHandler := r.childWatchHandler()
 	childPred := builder.WithPredicates(workspaceChildWatchPredicate())
+	templateChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		if o == nil {
+			return nil
+		}
+		return r.workspacesUsingTemplate(ctx, mgr.GetClient(), o.GetName())
+	})
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.Workspace{}, builder.WithPredicates(specOrDeletionPredicate)).
@@ -2557,7 +2842,11 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if !r.AccessDisabled {
 		b = b.Watches(&v1.NamespaceAccess{}, childHandler, childPred)
 	}
+	if !r.StorageDisabled {
+		b = b.Watches(&v1.NamespaceStorage{}, childHandler, childPred)
+	}
 	b = b.
+		Watches(&v1.WorkspaceTemplate{}, templateChanged, builder.WithPredicates(templateGenerationPredicate)).
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
 		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
 		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS)))

@@ -1,11 +1,8 @@
-{{- if .Values.crd.enabled }}
+---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    {{- if .Values.crd.keep }}
-    "helm.sh/resource-policy": keep
-    {{- end }}
     controller-gen.kubebuilder.io/version: v0.22.0
   name: workspaces.workspace.scclabs.dev
 spec:
@@ -162,6 +159,64 @@ spec:
                   retained when the Workspace is deleted (regardless of deletionPolicy).
                   Immutable once set.
                 type: boolean
+              billing:
+                description: billing optionally declares chargeback metadata and GPU-hour
+                  budget guardrails.
+                properties:
+                  budget:
+                    description: budget optionally enforces a GPU-hour budget for
+                      this workspace.
+                    properties:
+                      exceededAction:
+                        default: Warn
+                        description: exceededAction selects the queue action once
+                          100% of the budget is consumed (defaults to Warn).
+                        enum:
+                        - Warn
+                        - SuspendHold
+                        - SuspendHoldAndDrain
+                        type: string
+                      limitGPUHours:
+                        description: limitGPUHours is the period budget in GPU-hours
+                          (must be greater than zero).
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      period:
+                        default: Monthly
+                        description: period selects the accounting window (defaults
+                          to Monthly).
+                        enum:
+                        - Monthly
+                        - Total
+                        type: string
+                      warningThresholdPercent:
+                        default: 80
+                        description: warningThresholdPercent is the usage percentage
+                          that raises ConditionBudgetWarning (defaults to 80).
+                        format: int32
+                        maximum: 100
+                        minimum: 1
+                        type: integer
+                    required:
+                    - limitGPUHours
+                    type: object
+                    x-kubernetes-validations:
+                    - message: billing.budget.warningThresholdPercent must be between
+                        1 and 100
+                      rule: '!has(self.warningThresholdPercent) || (self.warningThresholdPercent
+                        >= 1 && self.warningThresholdPercent <= 100)'
+                  costCenter:
+                    description: costCenter is the chargeback cost center label (e.g.
+                      "dept-nlp-2026").
+                    maxLength: 128
+                    type: string
+                  owner:
+                    description: owner is the human accountable for this workspace's
+                      spend (e.g. "alice@example.com").
+                    maxLength: 256
+                    type: string
+                type: object
               compute:
                 description: 'compute groups Kueue queue configuration: guarantees
                   and spot.'
@@ -315,6 +370,11 @@ spec:
                 - Retain
                 - Delete
                 type: string
+              deletionProtection:
+                description: |-
+                  deletionProtection refuses DELETE of this Workspace while true
+                  (enforced by the workspace-deletion-guard admission policy). Defaults to false.
+                type: boolean
               displayName:
                 description: displayName is shown in the UI.
                 type: string
@@ -324,6 +384,28 @@ spec:
                   is automatically suspended and reports ConditionExpired=True.
                 format: date-time
                 type: string
+              lifecycle:
+                description: lifecycle configures expiry-time access freeze and post-expiry
+                  retention grace period.
+                properties:
+                  freezeAccessOnExpiry:
+                    description: |-
+                      freezeAccessOnExpiry suspends every Tier 2 subject of the managed NamespaceAccess
+                      (revoking RoleBindings and therefore external kubeconfig access) once spec.expiresAt
+                      passes, in addition to suspending the queues. Defaults to false.
+                    type: boolean
+                  gracePeriodAfterExpiry:
+                    description: |-
+                      gracePeriodAfterExpiry keeps the workspace data untouched after spec.expiresAt while
+                      reporting RetentionExpired only once the grace period elapses. The namespace is never
+                      deleted automatically.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: lifecycle.gracePeriodAfterExpiry must be a duration of
+                    at least 1h
+                  rule: '!has(self.gracePeriodAfterExpiry) || duration(self.gracePeriodAfterExpiry)
+                    >= duration(''1h'')'
               namespace:
                 description: |-
                   namespace explicitly selects the target Kubernetes Namespace name.
@@ -665,6 +747,147 @@ spec:
                 items:
                   type: string
                 type: array
+              storage:
+                description: |-
+                  storage optionally projects persistent volumes and read-only shared datasets
+                  through a Workspace-owned NamespaceStorage.
+                properties:
+                  sharedDatasets:
+                    description: sharedDatasets projects platform-curated read-only
+                      datasets as ReadOnlyMany PVCs.
+                    items:
+                      description: |-
+                        SharedDatasetSpec projects one platform-curated read-only dataset into the target
+                        namespace as a ReadOnlyMany PersistentVolumeClaim.
+                      properties:
+                        name:
+                          description: name is the platform dataset catalog name (DNS-1123
+                            label).
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        pvcName:
+                          description: pvcName overrides the projected PVC name; it
+                            defaults to "dataset-<name>".
+                          maxLength: 63
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        size:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            size is the requested capacity; when empty and volumeName is set the bound PV
+                            capacity is used, and non-positive values are rejected by the controller.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        storageClassName:
+                          description: storageClassName optionally selects the StorageClass
+                            for dynamic projection.
+                          maxLength: 253
+                          type: string
+                        volumeName:
+                          description: volumeName binds the projected PVC to a specific
+                            pre-provisioned ReadOnlyMany PV.
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                          type: string
+                      required:
+                      - name
+                      type: object
+                      x-kubernetes-validations:
+                      - message: sharedDatasets[].storageClassName must be a non-empty
+                          StorageClass name
+                        rule: '!has(self.storageClassName) || (size(self.storageClassName)
+                          > 0 && self.storageClassName.matches(''^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$''))'
+                      - message: sharedDatasets[] must set volumeName (static PV binding)
+                          or storageClassName (dynamic provisioning)
+                        rule: has(self.volumeName) || has(self.storageClassName)
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  storagePools:
+                    description: |-
+                      storagePools lists StorageClass names allowed for this namespace's volumes.
+                      Empty inherits spec.storagePools (Workspace StorageClass allowlist).
+                    items:
+                      type: string
+                    maxItems: 64
+                    type: array
+                  volumes:
+                    description: volumes declares read-write persistent data volumes
+                      for the namespace.
+                    items:
+                      description: |-
+                        StorageVolumeSpec declares one persistent data volume provisioned into the
+                        target namespace as a PersistentVolumeClaim.
+                      properties:
+                        accessMode:
+                          default: ReadWriteMany
+                          description: accessMode is the PVC access mode (defaults
+                            to ReadWriteMany for shared team volumes).
+                          enum:
+                          - ReadWriteOnce
+                          - ReadWriteMany
+                          - ReadOnlyMany
+                          - ReadWriteOncePod
+                          type: string
+                        name:
+                          description: name is the PVC name created inside the target
+                            namespace (DNS-1123 label).
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        reclaimPolicy:
+                          default: Retain
+                          description: |-
+                            reclaimPolicy decides what happens to this volume when the volume entry or the
+                            NamespaceStorage is removed: Retain (default) detaches and keeps the PVC,
+                            Delete removes the PVC.
+                          enum:
+                          - Retain
+                          - Delete
+                          type: string
+                        size:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            size is the requested capacity (e.g. "500Gi"); values <= 0 are rejected by the
+                            NamespaceStorage controller (the quantity cost rules do not fit the CRD CEL budget).
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        storageClassName:
+                          description: |-
+                            storageClassName is the StorageClass backing this volume and must match the
+                            allowed storagePools of the namespace (or an existing StorageClass when unset).
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      - size
+                      - storageClassName
+                      type: object
+                      x-kubernetes-validations:
+                      - message: volumes[].storageClassName must be a non-empty StorageClass
+                          name
+                        rule: '!has(self.storageClassName) || (size(self.storageClassName)
+                          > 0 && self.storageClassName.matches(''^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$''))'
+                      - message: volumes[].accessMode must be writable; read-only
+                          data belongs in sharedDatasets
+                        rule: '!has(self.accessMode) || size(self.accessMode) == 0
+                          || self.accessMode != ''ReadOnlyMany'''
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                type: object
               storagePools:
                 description: |-
                   storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
@@ -686,6 +909,33 @@ spec:
                 - Hold
                 - HoldAndDrain
                 type: string
+              templateRef:
+                description: |-
+                  templateRef optionally references a WorkspaceTemplate whose defaults are merged
+                  into this Workspace. Explicit Workspace fields always take precedence.
+                properties:
+                  name:
+                    description: name is the WorkspaceTemplate name (DNS-1123 subdomain).
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  syncPolicy:
+                    default: Once
+                    description: |-
+                      syncPolicy selects whether template defaults are applied once (default) or
+                      re-merged continuously whenever the template changes.
+                    enum:
+                    - Once
+                    - Continuous
+                    type: string
+                required:
+                - name
+                type: object
+                x-kubernetes-validations:
+                - message: templateRef.syncPolicy must be Once or Continuous
+                  rule: '!has(self.syncPolicy) || size(self.syncPolicy) == 0 || self.syncPolicy
+                    in [''Once'', ''Continuous'']'
               trashRetention:
                 description: |-
                   trashRetention is how long deleted volumes are kept before they are
@@ -712,6 +962,51 @@ spec:
                   type: integer
                 description: allocatedGPUs tracks active non-Spot GPU allocations
                   per hardware family key.
+                type: object
+              appliedTemplate:
+                description: appliedTemplate records the WorkspaceTemplate merged
+                  into this Workspace.
+                properties:
+                  appliedAt:
+                    description: appliedAt is when the template defaults were last
+                      merged.
+                    format: date-time
+                    type: string
+                  generation:
+                    description: generation is the WorkspaceTemplate generation that
+                      was merged.
+                    format: int64
+                    type: integer
+                  name:
+                    description: name is the applied WorkspaceTemplate name.
+                    type: string
+                  syncPolicy:
+                    description: syncPolicy is the effective template sync policy
+                      (Once | Continuous).
+                    type: string
+                required:
+                - name
+                type: object
+              billing:
+                description: billing reports the current GPU-hour accounting period
+                  when spec.billing is set.
+                properties:
+                  budgetState:
+                    description: budgetState is WithinBudget | Warning | Exceeded.
+                    type: string
+                  consumedGPUHours:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: consumedGPUHours is the GPU-hours consumed in the
+                      current period.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  periodStart:
+                    description: periodStart is the start of the current accounting
+                      period.
+                    format: date-time
+                    type: string
                 type: object
               clusterQueue:
                 description: clusterQueue is the default Kueue ClusterQueue ("<ns>-ondemand").
@@ -913,4 +1208,3 @@ spec:
     storage: true
     subresources:
       status: {}
-{{- end }}

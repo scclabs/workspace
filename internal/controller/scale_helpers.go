@@ -50,6 +50,9 @@ const (
 	IndexWorkspaceName        = "metadata.labels.workspace"
 	IndexIdentityTier         = "metadata.labels.identityTier"
 	IndexQueueGuaranteeFamily = "spec.guarantees.family"
+	// IndexTemplateRefName indexes a Workspace by spec.templateRef.name so a
+	// WorkspaceTemplate change enqueues only Continuous-sync workspaces using it.
+	IndexTemplateRefName = "spec.templateRef.name"
 
 	annotationLastAppliedConfig    = "kubectl.kubernetes.io/last-applied-configuration"
 	defaultMaxConcurrentReconciles = 8
@@ -100,6 +103,17 @@ func RegisterFieldIndexes(
 		}
 		if err := indexer.IndexField(ctx, &rbacv1.RoleBinding{}, IndexWorkspaceName, labelExtractor(naming.LabelWorkspace)); err != nil {
 			return fmt.Errorf("index RoleBinding %s: %w", IndexWorkspaceName, err)
+		}
+	}
+	if allow(NameWorkspace) {
+		if err := indexer.IndexField(ctx, &v1.Workspace{}, IndexTemplateRefName, func(obj client.Object) []string {
+			ws, ok := obj.(*v1.Workspace)
+			if !ok || ws.Spec.TemplateRef == nil || ws.Spec.TemplateRef.Name == "" {
+				return nil
+			}
+			return []string{ws.Spec.TemplateRef.Name}
+		}); err != nil {
+			return fmt.Errorf("index Workspace %s: %w", IndexTemplateRefName, err)
 		}
 	}
 	if allow(NameResourcePool, NameQueue) {

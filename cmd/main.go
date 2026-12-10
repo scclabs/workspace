@@ -459,6 +459,18 @@ func main() {
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
+	if enabledControllers[controller.NameStorage] {
+		reconcilers[controller.NameStorage] = &controller.NamespaceStorageReconciler{
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-storage"),
+			PlatformNamespace:       platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
+		}
+	}
 	if enabledControllers[controller.NameObservability] {
 		reconcilers[controller.NameObservability] = &controller.NamespaceObservabilityReconciler{
 			Client:                  mgr.GetClient(),

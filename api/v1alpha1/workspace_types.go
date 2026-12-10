@@ -409,6 +409,136 @@ type NamespaceMetadataSpec struct {
 	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
+// WorkspaceLifecycleSpec configures the two-stage expiry lifecycle of a Workspace:
+// expiry-time access freeze and a post-expiry retention grace period.
+// +kubebuilder:validation:XValidation:rule="!has(self.gracePeriodAfterExpiry) || duration(self.gracePeriodAfterExpiry) >= duration('1h')",message="lifecycle.gracePeriodAfterExpiry must be a duration of at least 1h"
+type WorkspaceLifecycleSpec struct {
+	// freezeAccessOnExpiry suspends every Tier 2 subject of the managed NamespaceAccess
+	// (revoking RoleBindings and therefore external kubeconfig access) once spec.expiresAt
+	// passes, in addition to suspending the queues. Defaults to false.
+	// +optional
+	FreezeAccessOnExpiry *bool `json:"freezeAccessOnExpiry,omitempty"`
+	// gracePeriodAfterExpiry keeps the workspace data untouched after spec.expiresAt while
+	// reporting RetentionExpired only once the grace period elapses. The namespace is never
+	// deleted automatically.
+	// +optional
+	GracePeriodAfterExpiry *metav1.Duration `json:"gracePeriodAfterExpiry,omitempty"`
+}
+
+// WorkspaceStorageSpec reuses the NamespaceStorage volume and shared dataset
+// definitions to project optional persistent storage for a Workspace namespace.
+type WorkspaceStorageSpec struct {
+	// storagePools lists StorageClass names allowed for this namespace's volumes.
+	// Empty inherits spec.storagePools (Workspace StorageClass allowlist).
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	StoragePools []string `json:"storagePools,omitempty"`
+	// volumes declares read-write persistent data volumes for the namespace.
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Volumes []StorageVolumeSpec `json:"volumes,omitempty"`
+	// sharedDatasets projects platform-curated read-only datasets as ReadOnlyMany PVCs.
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	SharedDatasets []SharedDatasetSpec `json:"sharedDatasets,omitempty"`
+}
+
+// BillingPeriod selects the accounting window of a Workspace budget.
+// +kubebuilder:validation:Enum=Monthly;Total
+type BillingPeriod string
+
+const (
+	// BillingPeriodMonthly resets consumed GPU-hours at the start of each calendar month.
+	BillingPeriodMonthly BillingPeriod = "Monthly"
+	// BillingPeriodTotal accumulates GPU-hours for the lifetime of the Workspace.
+	BillingPeriodTotal BillingPeriod = "Total"
+)
+
+// BudgetExceededAction selects the queue action applied once a budget is exhausted.
+// +kubebuilder:validation:Enum=Warn;SuspendHold;SuspendHoldAndDrain
+type BudgetExceededAction string
+
+const (
+	// BudgetExceededWarn only reports ConditionBudgetWarning and events (default).
+	BudgetExceededWarn BudgetExceededAction = "Warn"
+	// BudgetExceededSuspendHold blocks new admissions without evicting running workloads.
+	BudgetExceededSuspendHold BudgetExceededAction = "SuspendHold"
+	// BudgetExceededSuspendHoldAndDrain blocks new admissions and evicts running workloads.
+	BudgetExceededSuspendHoldAndDrain BudgetExceededAction = "SuspendHoldAndDrain"
+)
+
+// WorkspaceBudgetSpec declares the GPU-hour budget guardrails of a Workspace.
+// +kubebuilder:validation:XValidation:rule="!has(self.warningThresholdPercent) || (self.warningThresholdPercent >= 1 && self.warningThresholdPercent <= 100)",message="billing.budget.warningThresholdPercent must be between 1 and 100"
+type WorkspaceBudgetSpec struct {
+	// period selects the accounting window (defaults to Monthly).
+	// +kubebuilder:validation:Enum=Monthly;Total
+	// +kubebuilder:default=Monthly
+	// +optional
+	Period BillingPeriod `json:"period,omitempty"`
+	// limitGPUHours is the period budget in GPU-hours (must be greater than zero).
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	LimitGPUHours int64 `json:"limitGPUHours"`
+	// warningThresholdPercent is the usage percentage that raises ConditionBudgetWarning (defaults to 80).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +kubebuilder:default=80
+	// +optional
+	WarningThresholdPercent *int32 `json:"warningThresholdPercent,omitempty"`
+	// exceededAction selects the queue action once 100% of the budget is consumed (defaults to Warn).
+	// +kubebuilder:validation:Enum=Warn;SuspendHold;SuspendHoldAndDrain
+	// +kubebuilder:default=Warn
+	// +optional
+	ExceededAction BudgetExceededAction `json:"exceededAction,omitempty"`
+}
+
+// WorkspaceBillingSpec declares chargeback metadata and optional GPU-hour budget guardrails.
+type WorkspaceBillingSpec struct {
+	// costCenter is the chargeback cost center label (e.g. "dept-nlp-2026").
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	CostCenter string `json:"costCenter,omitempty"`
+	// owner is the human accountable for this workspace's spend (e.g. "alice@example.com").
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	Owner string `json:"owner,omitempty"`
+	// budget optionally enforces a GPU-hour budget for this workspace.
+	// +optional
+	Budget *WorkspaceBudgetSpec `json:"budget,omitempty"`
+}
+
+// WorkspaceAppliedTemplateStatus records the WorkspaceTemplate merged into a Workspace.
+type WorkspaceAppliedTemplateStatus struct {
+	// name is the applied WorkspaceTemplate name.
+	Name string `json:"name"`
+	// generation is the WorkspaceTemplate generation that was merged.
+	// +optional
+	Generation int64 `json:"generation,omitempty"`
+	// syncPolicy is the effective template sync policy (Once | Continuous).
+	// +optional
+	SyncPolicy string `json:"syncPolicy,omitempty"`
+	// appliedAt is when the template defaults were last merged.
+	// +optional
+	AppliedAt *metav1.Time `json:"appliedAt,omitempty"`
+}
+
+// WorkspaceBillingStatus reports the current accounting period of a Workspace.
+type WorkspaceBillingStatus struct {
+	// consumedGPUHours is the GPU-hours consumed in the current period.
+	// +optional
+	ConsumedGPUHours *resource.Quantity `json:"consumedGPUHours,omitempty"`
+	// periodStart is the start of the current accounting period.
+	// +optional
+	PeriodStart *metav1.Time `json:"periodStart,omitempty"`
+	// budgetState is WithinBudget | Warning | Exceeded.
+	// +optional
+	BudgetState string `json:"budgetState,omitempty"`
+}
+
 // WorkspaceSpec defines the desired state of Workspace.
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__) || oldSelf.__namespace__ == self.__namespace__)",message="spec.namespace is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !has(oldSelf.registry.project)) == (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project)",message="spec.registry.project is immutable"
@@ -481,6 +611,24 @@ type WorkspaceSpec struct {
 	// +optional
 	// +kubebuilder:default=Retain
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
+	// templateRef optionally references a WorkspaceTemplate whose defaults are merged
+	// into this Workspace. Explicit Workspace fields always take precedence.
+	// +optional
+	TemplateRef *WorkspaceTemplateRef `json:"templateRef,omitempty"`
+	// deletionProtection refuses DELETE of this Workspace while true
+	// (enforced by the workspace-deletion-guard admission policy). Defaults to false.
+	// +optional
+	DeletionProtection *bool `json:"deletionProtection,omitempty"`
+	// lifecycle configures expiry-time access freeze and post-expiry retention grace period.
+	// +optional
+	Lifecycle *WorkspaceLifecycleSpec `json:"lifecycle,omitempty"`
+	// storage optionally projects persistent volumes and read-only shared datasets
+	// through a Workspace-owned NamespaceStorage.
+	// +optional
+	Storage *WorkspaceStorageSpec `json:"storage,omitempty"`
+	// billing optionally declares chargeback metadata and GPU-hour budget guardrails.
+	// +optional
+	Billing *WorkspaceBillingSpec `json:"billing,omitempty"`
 }
 
 // QueueStatus reports one Kueue LocalQueue available inside the workspace namespace.
@@ -528,6 +676,12 @@ type WorkspaceStatus struct {
 	// platform config publishes them.
 	// +optional
 	Observability *WorkspaceObservabilityStatus `json:"observability,omitempty"`
+	// appliedTemplate records the WorkspaceTemplate merged into this Workspace.
+	// +optional
+	AppliedTemplate *WorkspaceAppliedTemplateStatus `json:"appliedTemplate,omitempty"`
+	// billing reports the current GPU-hour accounting period when spec.billing is set.
+	// +optional
+	Billing *WorkspaceBillingStatus `json:"billing,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional

@@ -1,0 +1,63 @@
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- if $adm.enforceTenantSecurityPolicy }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "storage-policy" "context" $) }}
+{{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $hardeningActions := (include "workspace.hardeningPolicyActionsData" . | fromJson).items }}
+{{- /*
+Protects NamespaceStorage-projected read-only shared datasets (PersistentVolumeClaims
+labeled workspace.scclabs.dev/managed-dataset=true) from tenant label spoofing on
+CREATE, tampering or relabeling on UPDATE, and direct DELETE. Kubernetes
+namespace/garbage-collection controllers remain permitted so normal teardown works.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["persistentvolumeclaims"]
+  matchConditions:
+  - name: not-build-namespace
+    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  - name: not-system-cleanup-delete
+    expression: >-
+      !(request.operation == 'DELETE' &&
+        request.userInfo.username in [
+          'system:serviceaccount:kube-system:generic-garbage-collector',
+          'system:serviceaccount:kube-system:namespace-controller'
+        ])
+  variables:
+  - name: newIsManagedDataset
+    expression: >-
+      request.operation != 'DELETE' && has(object.metadata.labels) &&
+      object.metadata.labels[?'workspace.scclabs.dev/managed-dataset'].orValue('') == 'true'
+  - name: oldIsManagedDataset
+    expression: >-
+      request.operation != 'CREATE' && has(oldObject.metadata.labels) &&
+      oldObject.metadata.labels[?'workspace.scclabs.dev/managed-dataset'].orValue('') == 'true'
+  validations:
+  - expression: "request.operation != 'CREATE' || !variables.newIsManagedDataset"
+    message: "Read-only shared dataset claims are reserved for platform controllers"
+    reason: Forbidden
+  - expression: "request.operation != 'UPDATE' || (!variables.oldIsManagedDataset && !variables.newIsManagedDataset)"
+    message: "Read-only shared dataset claims cannot be modified or relabeled by tenant callers"
+    reason: Forbidden
+  - expression: "request.operation != 'DELETE' || !variables.oldIsManagedDataset"
+    message: "Read-only shared dataset claims cannot be deleted directly by tenant callers"
+    reason: Forbidden
+---
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "storage-policy-binding" "legacySuffix" "storage-policy-legacy-binding" "actions" $hardeningActions) }}
+{{- end }}

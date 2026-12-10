@@ -80,6 +80,7 @@ controllers:
   access: true
   registry: true
   observability: true
+  storage: true
 
 ## String to partially override chart.fullname template (will maintain the release name)
 ##
