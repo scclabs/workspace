@@ -773,6 +773,202 @@ func buildCiliumEgressDeny(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []
 	return out
 }
 
+// referenceGrantName is the tenant-namespace ReferenceGrant projected when the
+// Gateway API integration is enabled.
+const referenceGrantName = "workspace-gateway-access"
+
+// profilePortCIDR is a platform egress-profile CIDR reachable only on the listed
+// TCP destination ports.
+type profilePortCIDR struct {
+	CIDR  string
+	Ports []int32
+}
+
+// egressProfileResolution is the expansion of NamespaceNetwork.spec.egressProfiles
+// against the platform egress profile catalog.
+type egressProfileResolution struct {
+	// Network is a copy of the spec with profile domains and portless CIDRs merged in.
+	Network v1.WorkspaceNetworkSpec
+	// PortScoped lists profile CIDRs that must only be reachable on the given ports.
+	PortScoped []profilePortCIDR
+	// ProxyProfile names the profile supplying the injected httpProxy ("" when none).
+	ProxyProfile string
+	// HTTPProxy and NoProxy are the resolved proxy environment values.
+	HTTPProxy string
+	NoProxy   string
+	// Unknown lists referenced profile names absent from the platform catalog.
+	Unknown []string
+}
+
+// resolveEgressProfiles expands the referenced platform egress profiles into the
+// NamespaceNetwork spec. Domains and portless CIDRs are merged with the tenant's
+// explicit egressAllowDomains/egressAllowCIDRs and deduplicated. Referenced names
+// missing from the catalog are reported in Unknown instead of silently relaxing
+// the network policy.
+func resolveEgressProfiles(
+	spec v1.NamespaceNetworkSpec, profiles map[string]platform.EgressProfile,
+) egressProfileResolution {
+	net := spec.WorkspaceNetworkSpec
+	res := egressProfileResolution{Network: net}
+	if len(spec.EgressProfiles) == 0 {
+		return res
+	}
+	domains := make([]string, 0, len(net.EgressAllowDomains))
+	for _, raw := range net.EgressAllowDomains {
+		if v := strings.TrimSpace(raw); v != "" {
+			domains = append(domains, v)
+		}
+	}
+	cidrs := make([]string, 0, len(net.EgressAllowCIDRs))
+	for _, raw := range net.EgressAllowCIDRs {
+		if v := strings.TrimSpace(raw); v != "" {
+			cidrs = append(cidrs, v)
+		}
+	}
+	seenPortScoped := make(map[string]struct{}, len(profiles))
+	for _, raw := range spec.EgressProfiles {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		profile, ok := profiles[name]
+		if !ok {
+			if !slices.Contains(res.Unknown, name) {
+				res.Unknown = append(res.Unknown, name)
+			}
+			continue
+		}
+		for _, rawDomain := range profile.Domains {
+			if v := strings.TrimSpace(rawDomain); v != "" {
+				domains = append(domains, v)
+			}
+		}
+		for _, rawCIDR := range profile.CIDRs {
+			v := strings.TrimSpace(rawCIDR)
+			if v == "" {
+				continue
+			}
+			if len(profile.Ports) > 0 {
+				if _, dup := seenPortScoped[v]; dup {
+					continue
+				}
+				seenPortScoped[v] = struct{}{}
+				res.PortScoped = append(res.PortScoped, profilePortCIDR{
+					CIDR:  v,
+					Ports: slices.Clone(profile.Ports),
+				})
+				continue
+			}
+			cidrs = append(cidrs, v)
+		}
+		if profile.HTTPProxy != "" && res.ProxyProfile == "" {
+			res.ProxyProfile = name
+			res.HTTPProxy = profile.HTTPProxy
+			res.NoProxy = profile.NoProxy
+		}
+	}
+	slices.Sort(domains)
+	slices.Sort(cidrs)
+	res.Network.EgressAllowDomains = slices.Compact(domains)
+	res.Network.EgressAllowCIDRs = slices.Compact(cidrs)
+	slices.Sort(res.Unknown)
+	return res
+}
+
+// applyProfilePortRulesToNetworkPolicy appends port-restricted allowlist rules for
+// port-scoped profile CIDRs to a native NetworkPolicy.
+func applyProfilePortRulesToNetworkPolicy(
+	np *networkingv1.NetworkPolicy, portScoped []profilePortCIDR, denyPrefixes []netip.Prefix,
+) {
+	if np == nil || len(portScoped) == 0 || effectiveEgressMode(v1.WorkspaceNetworkSpec{
+		EgressMode: v1.EgressModeAllowlist,
+	}) != v1.EgressModeAllowlist {
+		return
+	}
+	for _, entry := range portScoped {
+		blk, ok := allowCIDRWithDenies(entry.CIDR, denyPrefixes)
+		if !ok {
+			continue
+		}
+		ports := make([]networkingv1.NetworkPolicyPort, 0, len(entry.Ports))
+		for _, p := range entry.Ports {
+			port := intstr.FromInt32(p)
+			proto := corev1.ProtocolTCP
+			ports = append(ports, networkingv1.NetworkPolicyPort{Protocol: &proto, Port: &port})
+		}
+		np.Spec.Egress = append(np.Spec.Egress, networkingv1.NetworkPolicyEgressRule{
+			To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &blk}},
+			Ports: ports,
+		})
+	}
+}
+
+// applyProfilePortRulesToCilium appends port-restricted allowlist rules for
+// port-scoped profile CIDRs to a CiliumNetworkPolicy egress list.
+func applyProfilePortRulesToCilium(cnp *unstructured.Unstructured, portScoped []profilePortCIDR) {
+	if cnp == nil || len(portScoped) == 0 {
+		return
+	}
+	egress, _, err := unstructured.NestedSlice(cnp.Object, naming.KeySpec, "egress")
+	if err != nil {
+		return
+	}
+	for _, entry := range portScoped {
+		ports := make([]any, 0, len(entry.Ports))
+		for _, p := range entry.Ports {
+			ports = append(ports, map[string]any{keyPort: strconv.Itoa(int(p)), keyProtocol: protoTCP})
+		}
+		egress = append(egress, map[string]any{
+			keyToCIDR:  []any{entry.CIDR},
+			keyToPorts: []any{map[string]any{keyPorts: ports}},
+		})
+	}
+	_ = unstructured.SetNestedSlice(cnp.Object, egress, naming.KeySpec, "egress")
+}
+
+// desiredReferenceGrant builds the tenant-namespace ReferenceGrant allowing
+// HTTPRoutes in the platform Gateway namespace to reference Services in ns.
+func desiredReferenceGrant(ns string, cfg *platform.Config, labels map[string]string) *unstructured.Unstructured {
+	gwNS := strings.TrimSpace(cfg.Gateway.Namespace)
+	grant := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName:      referenceGrantName,
+			naming.KeyNamespace: ns,
+		},
+		naming.KeySpec: map[string]any{
+			"from": []any{
+				map[string]any{keyGroup: kf.GatewayAPIGroup, keyKind: kf.HTTPRouteGVK.Kind, keyNamespace: gwNS},
+				map[string]any{keyGroup: kf.GatewayAPIGroup, keyKind: kf.GRPCRouteGVK.Kind, keyNamespace: gwNS},
+			},
+			"to": []any{
+				map[string]any{keyGroup: "", keyKind: "Service"},
+			},
+		},
+	}}
+	grant.SetGroupVersionKind(kf.ReferenceGrantGVK)
+	if len(labels) > 0 {
+		grant.SetLabels(labels)
+	}
+	return grant
+}
+
+// gatewayReferenceGrantEnabled reports whether the operator should project the
+// Gateway API ReferenceGrant for this config.
+func gatewayReferenceGrantEnabled(cfg *platform.Config) bool {
+	return cfg != nil && cfg.Integrations.GatewayAPI && cfg.Gateway.Enabled() &&
+		strings.TrimSpace(cfg.Gateway.Namespace) != ""
+}
+
+// deleteReferenceGrant removes the projected tenant-namespace ReferenceGrant.
+func deleteReferenceGrant(ctx context.Context, c client.Client, ns string) error {
+	grant := &unstructured.Unstructured{}
+	grant.SetGroupVersionKind(kf.ReferenceGrantGVK)
+	grant.SetName(referenceGrantName)
+	grant.SetNamespace(ns)
+	_, err := deleteIfPresentInCache(ctx, c, grant)
+	return err
+}
+
 func deleteCiliumPolicyNamed(ctx context.Context, c client.Client, ns, name string) error {
 	cnp := &unstructured.Unstructured{}
 	cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)

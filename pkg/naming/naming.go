@@ -96,6 +96,12 @@ const (
 	LabelPlatformSecret = "workspace.scclabs.dev/platform-secret"
 	// LabelNetworkIsolated marks a Namespace participating in east-west network isolation ("true").
 	LabelNetworkIsolated = "workspace.scclabs.dev/network-isolated"
+	// LabelEgressProxyProfile names the platform egress profile whose httpProxy
+	// is injected into Pods of the Namespace (read by the Pod webhook).
+	LabelEgressProxyProfile = "workspace.scclabs.dev/egress-proxy-profile"
+	// LabelDefaultJobTTL carries the default batch/v1 Job spec.ttlSecondsAfterFinished
+	// projected by NamespaceQueue (read by the workload webhook).
+	LabelDefaultJobTTL = "workspace.scclabs.dev/default-job-ttl"
 	// LabelWebhookMutate enables admission MutatingWebhooks on a Namespace ("true").
 	LabelWebhookMutate = "workspace.scclabs.dev/webhook-mutate"
 	// LabelSecurityPolicy enables tenant security ValidatingAdmissionPolicies on a Namespace ("enforce").

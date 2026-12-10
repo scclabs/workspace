@@ -3,6 +3,9 @@
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
 {{- $juicefsMask := eq (include "workspace.integrationEnabled" (dict "name" "juicefsMask" "context" .)) "true" }}
 {{- $metricsTenant := eq (include "workspace.integrationEnabled" (dict "name" "metricsTenant" "context" .)) "true" }}
+{{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
+{{- $idleReaper := eq (include "workspace.integrationEnabled" (dict "name" "idleReaper" "context" .)) "true" }}
+{{- $kueueProvisioning := eq (include "workspace.integrationEnabled" (dict "name" "kueueProvisioning" "context" .)) "true" }}
 {{- $platform := .Values.platform | default dict }}
 {{- $userCfg := $platform.config | default dict }}
 {{- $harbor := .Values.harbor | default dict }}
@@ -13,6 +16,9 @@
         "devbox" $devbox
         "overlayNRI" $overlayNRI
         "metricsTenant" $metricsTenant
+        "gatewayAPI" $gatewayAPI
+        "idleReaper" $idleReaper
+        "kueueProvisioning" $kueueProvisioning
       )
       "security" (dict
         "trustedControllerNamespaces" $trustedCtrlNS

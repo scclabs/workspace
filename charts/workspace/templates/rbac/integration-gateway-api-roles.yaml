@@ -1,0 +1,52 @@
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
+{{- /*
+Optional Gateway API integration: aggregate tenant management of HTTPRoute and
+GRPCRoute into the workspace edit/admin roles. Route hostnames and Gateway
+attachment remain constrained by the <fullname>-httproute-policy VAP.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-gateway-api-edit" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    workspace.scclabs.dev/aggregate-to-edit: "true"
+rules:
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - httproutes
+  - grpcroutes
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-gateway-api-view" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    workspace.scclabs.dev/aggregate-to-view: "true"
+rules:
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - httproutes
+  - grpcroutes
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}

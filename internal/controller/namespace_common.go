@@ -71,6 +71,7 @@ const (
 	reasonApplied                     = "Applied"
 	reasonDisabled                    = "Disabled"
 	reasonDegradedNoCilium            = "DegradedNoCilium"
+	reasonUnknownEgressProfile        = "UnknownEgressProfile"
 	reasonDegradedUnprotectedPodNetns = "DegradedUnprotectedPodNetns"
 	singletonCRName                   = "default"
 )

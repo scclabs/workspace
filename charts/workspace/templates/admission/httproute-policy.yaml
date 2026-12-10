@@ -1,0 +1,83 @@
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
+{{- $userCfg := (.Values.platform | default dict).config | default dict }}
+{{- $gw := $userCfg.gateway | default dict }}
+{{- $ing := $userCfg.ingress | default dict }}
+{{- $gwName := $gw.name | default "" | trim }}
+{{- $gwNS := $gw.namespace | default "" | trim }}
+{{- $domain := $ing.domain | default "" | trim | trimSuffix "." }}
+{{- if and $gwName $gwNS $domain }}
+{{- $policyName := include "workspace.resourceName" (dict "suffix" "httproute-policy" "context" $) }}
+{{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
+{{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
+{{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
+{{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
+{{- /*
+Prevents cross-tenant HTTPRoute hostname hijacking and Gateway attachment: tenant
+routes must use hostnames under *.<namespace>.<ingress.domain> (or a single-label
+subdomain of it) and may only parentRef the platform Gateway. Gated by
+integrations.gatewayAPI.enabled and requires platform.config.gateway name/namespace
+plus platform.config.ingress.domain.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["gateway.networking.k8s.io"]
+      apiVersions: ["v1", "v1beta1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["httproutes"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-manager-sa
+    expression: "request.userInfo.username != '{{ $managerSA }}'"
+  - name: not-cluster-admin-group
+    expression: "!(has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in [{{ $adminGroupsCEL }}]))"
+  {{- if $adminUsersCEL }}
+  - name: not-cluster-admin-user
+    expression: "!(request.userInfo.username in [{{ $adminUsersCEL }}])"
+  {{- end }}
+  variables:
+  - name: hostnames
+    expression: "has(dyn(object.spec).hostnames) ? dyn(object.spec).hostnames : []"
+  - name: parentRefs
+    expression: "has(dyn(object.spec).parentRefs) ? dyn(object.spec).parentRefs : []"
+  - name: tenantSuffix
+    expression: "'.' + request.namespace + '.' + {{ $domain | quote }}"
+  validations:
+  # An HTTPRoute without hostnames matches every hostname and would shadow other
+  # tenants, so hostnames are mandatory for tenant routes.
+  - expression: "variables.hostnames.size() > 0"
+    message: "HTTPRoute spec.hostnames must list at least one hostname under *.<namespace>.{{ $domain }}"
+    reason: Forbidden
+  - expression: >-
+      variables.hostnames.all(h,
+        h == '*.' + request.namespace + '.' + {{ $domain | quote }} ||
+        (h.endsWith(variables.tenantSuffix) && h.size() > variables.tenantSuffix.size()))
+    message: "HTTPRoute spec.hostnames must match *.<namespace>.{{ $domain }} or <label>.<namespace>.{{ $domain }}"
+    reason: Forbidden
+  # parentRefs must name the platform Gateway explicitly so tenants cannot attach
+  # to another tenant's or an unmanaged Gateway.
+  - expression: >-
+      variables.parentRefs.size() > 0 &&
+      variables.parentRefs.all(p,
+        (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
+        (!has(p.kind) || p.kind == 'Gateway') &&
+        has(p.name) && p.name == {{ $gwName | quote }} &&
+        has(p.namespace) && p.namespace == {{ $gwNS | quote }})
+    message: "HTTPRoute spec.parentRefs must reference the platform Gateway {{ $gwNS }}/{{ $gwName }} by name and namespace"
+    reason: Forbidden
+---
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "httproute-policy-binding" "legacySuffix" "httproute-policy-legacy-binding" "actions" $tenantActions) }}
+{{- end }}
+{{- end }}

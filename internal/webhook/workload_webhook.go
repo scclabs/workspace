@@ -308,6 +308,10 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		}
 	}
 
+	if req.Operation == admissionv1.Create {
+		wctx.ops = append(wctx.ops, injectDefaultJobTTL(&env, nsInfo)...)
+	}
+
 	diffStringMap(&wctx.ops, "/metadata/labels", origTopLabels, env.Metadata.Labels)
 	if cronMeta != nil {
 		diffTemplateMetadata(&wctx.ops, "/spec/jobTemplate", cronMeta.hasMeta, cronMeta.origLabels, cronMeta.labels, nil, nil)
@@ -809,6 +813,31 @@ func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
 }
 
 // describeScopedKey renders a "label:key" / "annotation:key" entry as `label "key"`.
+// injectDefaultJobTTL injects the Namespace default spec.ttlSecondsAfterFinished
+// onto batch/v1 Jobs that do not set it explicitly. It runs only on CREATE and
+// reads the workspace.scclabs.dev/default-job-ttl label, so no CRD lookup is
+// performed on the admission hot path.
+func injectDefaultJobTTL(env *workloadEnvelope, nsInfo *admissionNamespaceInfo) []jsonpatch.JsonPatchOperation {
+	if env == nil || env.Kind != kindJob || nsInfo == nil || nsInfo.defaultJobTTL <= 0 {
+		return nil
+	}
+	if !isNonNullJSON(env.Spec) {
+		return nil
+	}
+	var spec map[string]any
+	if err := json.Unmarshal(env.Spec, &spec); err != nil {
+		return nil
+	}
+	if existing, ok := spec["ttlSecondsAfterFinished"]; ok && existing != nil {
+		return nil
+	}
+	return []jsonpatch.JsonPatchOperation{{
+		Operation: "add",
+		Path:      "/spec/ttlSecondsAfterFinished",
+		Value:     nsInfo.defaultJobTTL,
+	}}
+}
+
 func describeScopedKey(scoped string) string {
 	scope, key, _ := strings.Cut(scoped, ":")
 	return fmt.Sprintf("%s %q", scope, key)

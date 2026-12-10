@@ -836,3 +836,202 @@ security:
 		}
 	}
 }
+
+func TestEgressProfilesConfig(t *testing.T) {
+	c, err := Parse([]byte(`
+network:
+  egressProfiles:
+    pypi:
+      domains: ["pypi.org", "files.pythonhosted.org"]
+    corp-proxy:
+      cidrs: ["10.20.30.40/32"]
+      ports: [3128]
+      httpProxy: "http://10.20.30.40:3128"
+      noProxy: ".svc,.cluster.local,10.0.0.0/8"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Network.EgressProfiles["pypi"].Domains; !slices.Equal(got, []string{"pypi.org", "files.pythonhosted.org"}) {
+		t.Fatalf("pypi domains = %v", got)
+	}
+	proxy := c.Network.EgressProfiles["corp-proxy"]
+	if !slices.Equal(proxy.CIDRs, []string{"10.20.30.40/32"}) || !slices.Equal(proxy.Ports, []int32{3128}) ||
+		proxy.HTTPProxy != "http://10.20.30.40:3128" || proxy.NoProxy != ".svc,.cluster.local,10.0.0.0/8" {
+		t.Fatalf("corp-proxy profile = %+v", proxy)
+	}
+
+	invalidCases := map[string]string{
+		"bad name": `
+network:
+  egressProfiles:
+    "Bad_Name":
+      domains: ["pypi.org"]
+`,
+		"bad cidr": `
+network:
+  egressProfiles:
+    pypi:
+      cidrs: ["not-a-cidr"]
+`,
+		"bad port": `
+network:
+  egressProfiles:
+    pypi:
+      cidrs: ["10.0.0.1/32"]
+      ports: [70000]
+`,
+		"ports without cidrs": `
+network:
+  egressProfiles:
+    pypi:
+      ports: [3128]
+`,
+		"bad proxy url": `
+network:
+  egressProfiles:
+    pypi:
+      httpProxy: "not-a-url"
+`,
+		"duplicate proxy profiles": `
+network:
+  egressProfiles:
+    a:
+      httpProxy: "http://proxy-a:3128"
+    b:
+      httpProxy: "http://proxy-b:3128"
+`,
+		"empty domain": `
+network:
+  egressProfiles:
+    pypi:
+      domains: ["  "]
+`,
+	}
+	for name, data := range invalidCases {
+		if _, err := Parse([]byte(data)); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}
+
+func TestSharedDatasetsConfig(t *testing.T) {
+	c, err := Parse([]byte(`
+storage:
+  sharedDatasets:
+    - name: hf-models-ro
+      storageClassName: juicefs-shared
+      volumeHandle: jfs-public-models
+      size: 10Ti
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Storage.SharedDatasets) != 1 {
+		t.Fatalf("sharedDatasets = %+v", c.Storage.SharedDatasets)
+	}
+	ds := c.Storage.SharedDatasets[0]
+	if ds.Name != "hf-models-ro" || ds.StorageClassName != "juicefs-shared" ||
+		ds.VolumeHandle != "jfs-public-models" || ds.Size != "10Ti" || ds.AccessMode != "ReadOnlyMany" {
+		t.Fatalf("shared dataset = %+v", ds)
+	}
+
+	invalid := map[string]string{
+		"duplicate": `
+storage:
+  sharedDatasets:
+    - {name: dup, storageClassName: sc, volumeHandle: a}
+    - {name: dup, storageClassName: sc, volumeHandle: b}
+`,
+		"missing handle": `
+storage:
+  sharedDatasets:
+    - {name: no-handle, storageClassName: sc}
+`,
+		"writable mode": `
+storage:
+  sharedDatasets:
+    - {name: rw, storageClassName: sc, volumeHandle: a, accessMode: ReadWriteMany}
+`,
+		"bad size": `
+storage:
+  sharedDatasets:
+    - {name: bad-size, storageClassName: sc, volumeHandle: a, size: ten-ti}
+`,
+	}
+	for name, data := range invalid {
+		if _, err := Parse([]byte(data)); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}
+
+func TestResourcePoolHealthAndLifecycleConfig(t *testing.T) {
+	c, err := Parse([]byte(`
+resourcePool:
+  unhealthyNodeConditions:
+    - type: GpuXidError
+    - type: RdmaLinkDown
+      status: "False"
+  unhealthyNodeLabels:
+    node.kubernetes.io/gpu-unhealthy: "true"
+  autoTaintUnhealthy: true
+lifecycle:
+  defaultDeletionProtection: true
+integrations:
+  gatewayAPI: true
+  idleReaper: true
+  kueueProvisioning: true
+idleReaper:
+  prometheusURL: "http://prometheus.monitoring:9090"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conds := c.ResourcePool.UnhealthyNodeConditions
+	if len(conds) != 2 || conds[0].Type != "GpuXidError" || conds[0].Status != "True" || conds[1].Status != "False" {
+		t.Fatalf("unhealthyNodeConditions = %+v", conds)
+	}
+	if c.ResourcePool.UnhealthyNodeLabels["node.kubernetes.io/gpu-unhealthy"] != "true" || !c.ResourcePool.AutoTaintUnhealthy {
+		t.Fatalf("resourcePool = %+v", c.ResourcePool)
+	}
+	if !c.Lifecycle.DefaultDeletionProtection {
+		t.Fatal("expected lifecycle.defaultDeletionProtection=true")
+	}
+	if !c.Integrations.GatewayAPI || !c.Integrations.IdleReaper || !c.Integrations.KueueProvisioning {
+		t.Fatalf("integrations = %+v", c.Integrations)
+	}
+	if c.IdleReaper.GPUUtilizationMetric != DefaultIdleReaperMetric || c.IdleReaper.QueryTimeout != "10s" {
+		t.Fatalf("idleReaper defaults = %+v", c.IdleReaper)
+	}
+
+	for name, data := range map[string]string{
+		"bad condition status": `
+resourcePool:
+  unhealthyNodeConditions:
+    - {type: GpuXidError, status: Maybe}
+`,
+		"empty condition type": `
+resourcePool:
+  unhealthyNodeConditions:
+    - {status: "True"}
+`,
+		"bad label key": `
+resourcePool:
+  unhealthyNodeLabels:
+    "not a key": "true"
+`,
+		"bad prometheus url": `
+idleReaper:
+  prometheusURL: "prometheus:9090"
+`,
+		"bad query timeout": `
+idleReaper:
+  queryTimeout: "-5s"
+`,
+	} {
+		if _, err := Parse([]byte(data)); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}
