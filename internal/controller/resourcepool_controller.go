@@ -78,6 +78,11 @@ type ResourcePoolReconciler struct {
 	Accounting              *NodeAccountingStore
 	MaxConcurrentReconciles int
 
+	// ClusterIndex optionally mirrors Node and ResourcePool state into an immutable
+	// ClusterSnapshot, letting other controllers read cluster capacity in O(1)
+	// instead of listing Nodes/Pools. When nil the reconciler behaves exactly as before.
+	ClusterIndex *ClusterStateIndex
+
 	// MaxNodeSlotsInStatus optionally overrides DefaultMaxNodeSlotsInStatus (256).
 	MaxNodeSlotsInStatus int
 	// PodStatusDebounceInterval optionally overrides DefaultPodStatusDebounce (2s).
@@ -205,6 +210,29 @@ func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(extra []string) {
 }
 
 // SetupWithManager registers the ResourcePool controller and Pod accounting.
+// attachClusterIndex feeds Node informer events into the optional ClusterStateIndex,
+// keeping the materialized snapshot current without extra API reads. Pod usage is
+// resolved through NodeAccountingStore when available.
+func (r *ResourcePoolReconciler) attachClusterIndex(ctx context.Context, mgr ctrl.Manager) error {
+	inf, err := mgr.GetCache().GetInformer(ctx, &corev1.Node{})
+	if err != nil {
+		return fmt.Errorf("get node informer for cluster snapshot: %w", err)
+	}
+	h := clusterIndexNodeHandler{index: r.ClusterIndex, usage: r.clusterIndexNodeUsage}
+	if _, err := inf.AddEventHandler(h); err != nil {
+		return fmt.Errorf("register cluster snapshot node handler: %w", err)
+	}
+	return nil
+}
+
+func (r *ResourcePoolReconciler) clusterIndexNodeUsage(node *corev1.Node) (int32, int32) {
+	if r.Accounting == nil || node == nil {
+		return 0, 0
+	}
+	acc := r.Accounting.SnapshotNode(node.Name)
+	return int32(acc.UsedGPUs), int32(acc.ReclaimableGPUs)
+}
+
 func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Accounting != nil {
 		if err := r.Accounting.AttachToManager(context.Background(), mgr); err != nil {
@@ -219,6 +247,12 @@ func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return []string{pod.Spec.NodeName}
 		}); err != nil {
 			return fmt.Errorf("index pods by spec.nodeName: %w", err)
+		}
+	}
+
+	if r.ClusterIndex != nil {
+		if err := r.attachClusterIndex(context.Background(), mgr); err != nil {
+			return err
 		}
 	}
 
@@ -390,6 +424,9 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if apierrors.IsNotFound(err) {
 			metrics.DeletePool(req.Name)
 			r.clearPoolDebounceState(req.Name)
+			if r.ClusterIndex != nil {
+				r.ClusterIndex.DeletePool(req.Name)
+			}
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -445,6 +482,9 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	if err := r.computePoolStatus(ctx, &pool, matchedNodes, cfg); err != nil {
 		return ctrl.Result{}, err
+	}
+	if r.ClusterIndex != nil {
+		r.ClusterIndex.UpsertPool(&pool)
 	}
 	metrics.ObservePool(pool.Name, pool.Status)
 

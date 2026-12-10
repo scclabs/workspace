@@ -208,19 +208,25 @@ func StripManagerObjectTransform() toolscache.TransformFunc {
 	}
 }
 
-// StripPodCacheTransform discards heavy unused Pod fields (envs, args, mounts,
-// volumes, probes, annotations, resource limits, statuses) while retaining the
-// exact minimal subset required by NodeAccountingStore and Pod effective request
-// accounting.
+// StripPodCacheTransform discards heavy unused Pod fields (envs, envFrom, args,
+// mounts, volumes, probes, statuses, managedFields, last-applied-configuration)
+// while retaining the exact subset required by NodeAccountingStore, queue/quota
+// accounting, and Pod effective request accounting: ObjectMeta labels/annotations,
+// deletion timestamp, spec.nodeName, spec.priorityClassName, and per-container
+// resource requests.
 func StripPodCacheTransform() toolscache.TransformFunc {
 	return func(obj any) (any, error) {
 		pod, ok := obj.(*corev1.Pod)
 		if !ok {
 			return obj, nil
 		}
-		var keptLabels map[string]string
-		if qc, exists := pod.Labels[naming.LabelQueueClass]; exists {
-			keptLabels = map[string]string{naming.LabelQueueClass: qc}
+		keptLabels := maps.Clone(pod.Labels)
+		keptAnns := maps.Clone(pod.Annotations)
+		if _, exists := keptAnns[annotationLastAppliedConfig]; exists {
+			delete(keptAnns, annotationLastAppliedConfig)
+			if len(keptAnns) == 0 {
+				keptAnns = nil
+			}
 		}
 		keepContainers := func(src []corev1.Container, keepRestartPolicy bool) []corev1.Container {
 			if len(src) == 0 {
@@ -259,6 +265,7 @@ func StripPodCacheTransform() toolscache.TransformFunc {
 				ResourceVersion:   pod.ResourceVersion,
 				DeletionTimestamp: pod.DeletionTimestamp,
 				Labels:            keptLabels,
+				Annotations:       keptAnns,
 			},
 			Spec: corev1.PodSpec{
 				NodeName:          pod.Spec.NodeName,
@@ -373,6 +380,76 @@ func StripClusterQueueCacheTransform() toolscache.TransformFunc {
 			u.Object[naming.KeyStatus] = compact
 		}
 		return u, nil
+	}
+}
+
+// MaxShardCount bounds --shard-count so fnv32a hashing stays evenly distributed and
+// shard ids remain representable in a single byte for CLI flags.
+const MaxShardCount = 1024
+
+// fnv32a computes the FNV-1a 32-bit hash used for stable, dependency-free sharding
+// and snapshot bucket placement. Distribution is uniform for Kubernetes object names.
+func fnv32a(s string) uint32 {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= prime32
+	}
+	return h
+}
+
+// ValidateShardConfig rejects out-of-range shard flags. shardCount defaults to 1
+// (no sharding) so a zero value keeps single-replica behavior.
+func ValidateShardConfig(shardID, shardCount int) error {
+	if shardCount == 0 {
+		shardCount = 1
+	}
+	if shardCount < 0 {
+		return fmt.Errorf("shard-count must be >= 1, got %d", shardCount)
+	}
+	if shardCount > MaxShardCount {
+		return fmt.Errorf("shard-count must be <= %d, got %d", MaxShardCount, shardCount)
+	}
+	if shardID < 0 || shardID >= shardCount {
+		return fmt.Errorf("shard-id must be in [0,%d), got %d", shardCount, shardID)
+	}
+	return nil
+}
+
+// ShardFor reports whether name belongs to shardID for the given shardCount.
+// shardCount <= 1 always matches so unsharded deployments observe every object.
+func ShardFor(name string, shardID, shardCount int) bool {
+	if shardCount <= 1 {
+		return true
+	}
+	return int(fnv32a(name)%uint32(shardCount)) == shardID
+}
+
+// ShardPredicate filters tenant-scoped controller events by a stable hash of the
+// object name so N replicas each own a disjoint slice of tenants. An invalid shard
+// configuration fails open (all objects pass) to avoid silently wedging a deployment;
+// ValidateShardConfig is expected to reject bad flags at startup.
+func ShardPredicate(shardID, shardCount int) predicate.Predicate {
+	if ValidateShardConfig(shardID, shardCount) != nil {
+		return predicate.Funcs{
+			CreateFunc:  func(event.CreateEvent) bool { return true },
+			UpdateFunc:  func(event.UpdateEvent) bool { return true },
+			DeleteFunc:  func(event.DeleteEvent) bool { return true },
+			GenericFunc: func(event.GenericEvent) bool { return true },
+		}
+	}
+	matches := func(obj client.Object) bool {
+		return obj == nil || ShardFor(obj.GetName(), shardID, shardCount)
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },
+		UpdateFunc:  func(e event.UpdateEvent) bool { return matches(e.ObjectNew) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return matches(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return matches(e.Object) },
 	}
 }
 

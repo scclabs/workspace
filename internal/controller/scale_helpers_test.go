@@ -972,3 +972,262 @@ func TestClusterHardwareCatalogHashAndNotifications(t *testing.T) {
 		t.Fatal("expected subscriber notification when new flavor added")
 	}
 }
+
+func TestPodCacheTransformRetainsSchedulingFieldsAndStripsHeavyPayload(t *testing.T) {
+	prio := int32(-1000)
+	mounts := []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "train-0",
+			Namespace:         "team-a",
+			UID:               "pod-uid",
+			ResourceVersion:   "42",
+			DeletionTimestamp: &metav1.Time{Time: time.Unix(100, 0)},
+			Labels:            map[string]string{naming.LabelQueueClass: "Spot", "app": "train"},
+			Annotations: map[string]string{
+				annotationLastAppliedConfig:        strings.Repeat("a", 2048),
+				"security.workspace.scclabs.dev/x": "keep",
+			},
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kube-scheduler"}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:          "node-1",
+			PriorityClassName: naming.PrioritySpotOpportunistic,
+			Priority:          &prio,
+			Volumes:           []corev1.Volume{{Name: "data"}},
+			Containers: []corev1.Container{{
+				Name:         "main",
+				Image:        "nvcr.io/nvidia/pytorch:24.07",
+				Command:      []string{"python", strings.Repeat("x", 1024)},
+				Env:          []corev1.EnvVar{{Name: "HUGE", Value: strings.Repeat("y", 2048)}},
+				EnvFrom:      []corev1.EnvFromSource{{Prefix: "P_"}},
+				VolumeMounts: mounts,
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:                    resource.MustParse("8"),
+						corev1.ResourceMemory:                 resource.MustParse("64Gi"),
+						corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+					},
+				},
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase:                 corev1.PodRunning,
+			Conditions:            []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, Message: strings.Repeat("c", 512)}},
+			ContainerStatuses:     []corev1.ContainerStatus{{Name: "main", Image: strings.Repeat("i", 256)}},
+			InitContainerStatuses: []corev1.ContainerStatus{{Name: "init"}},
+		},
+	}
+	rawBefore, err := json.Marshal(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	strippedAny, err := StripPodCacheTransform()(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strippedAny.(*corev1.Pod)
+	rawAfter, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Scheduling / quota / GPU accounting fields must survive.
+	if got.Spec.NodeName != "node-1" || got.Spec.PriorityClassName != naming.PrioritySpotOpportunistic ||
+		got.Status.Phase != corev1.PodRunning || got.DeletionTimestamp == nil {
+		t.Fatalf("expected scheduling fields retained, got %+v", got)
+	}
+	if len(got.Spec.Containers) != 1 || got.Spec.Containers[0].Resources.Requests.Cpu().String() != "8" ||
+		got.Spec.Containers[0].Resources.Requests.Name(corev1.ResourceName("nvidia.com/gpu"), resource.DecimalSI).String() != "1" {
+		t.Fatalf("expected container requests retained, got %+v", got.Spec.Containers)
+	}
+	if got.Labels[naming.LabelQueueClass] != "Spot" || got.Labels["app"] != "train" {
+		t.Fatalf("expected labels retained, got %v", got.Labels)
+	}
+	if got.Annotations["security.workspace.scclabs.dev/x"] != "keep" {
+		t.Fatalf("expected non-kubectl annotations retained, got %v", got.Annotations)
+	}
+	if _, exists := got.Annotations[annotationLastAppliedConfig]; exists {
+		t.Fatalf("expected last-applied-configuration stripped, got %v", got.Annotations)
+	}
+
+	// Heavy payload must be gone.
+	if len(got.Spec.Containers[0].Env) != 0 || len(got.Spec.Containers[0].EnvFrom) != 0 ||
+		len(got.Spec.Containers[0].VolumeMounts) != 0 || len(got.Spec.Volumes) != 0 ||
+		len(got.Spec.Containers[0].Resources.Limits) != 0 {
+		t.Fatalf("expected env/envFrom/volumes/mounts/limits stripped, got %+v", got.Spec)
+	}
+	if got.Status.Conditions != nil || got.Status.ContainerStatuses != nil || got.Status.InitContainerStatuses != nil ||
+		len(got.ManagedFields) != 0 {
+		t.Fatalf("expected status conditions/statuses and managedFields stripped, got %+v", got)
+	}
+	if len(rawAfter)*4 > len(rawBefore) {
+		t.Fatalf("expected >4x Pod shrink, before=%d after=%d", len(rawBefore), len(rawAfter))
+	}
+}
+
+func TestNodeCacheTransformStripsVolatileStatusAndMetadata(t *testing.T) {
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "node-1",
+			UID:             "node-uid",
+			ResourceVersion: "7",
+			Labels: map[string]string{
+				naming.LabelGPUProduct:  "NVIDIA-H800",
+				naming.LabelNetworkRDMA: "true",
+				naming.LabelPool:        "pool-a",
+			},
+			Annotations: map[string]string{
+				annotationLastAppliedConfig:        strings.Repeat("a", 2048),
+				naming.AnnotationManagedPoolTaints: `{"pool-a":[]}`,
+			},
+			ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+		},
+		Spec: corev1.NodeSpec{
+			Unschedulable: true,
+			PodCIDR:       "10.244.1.0/24",
+			Taints:        []corev1.Taint{{Key: naming.TaintDedicatedPool, Effect: corev1.TaintEffectNoSchedule}},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:                    resource.MustParse("64"),
+				corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8"),
+			},
+			Capacity:        corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("64")},
+			Images:          []corev1.ContainerImage{{Names: []string{strings.Repeat("img", 100)}, SizeBytes: 12345}},
+			VolumesInUse:    []corev1.UniqueVolumeName{"kubernetes.io/csi/pv-1"},
+			VolumesAttached: []corev1.AttachedVolume{{Name: "kubernetes.io/csi/pv-1"}},
+			NodeInfo:        corev1.NodeSystemInfo{OSImage: strings.Repeat("os", 64)},
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeDiskPressure, Status: corev1.ConditionFalse, Message: strings.Repeat("m", 256)},
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	rawBefore, err := json.Marshal(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	strippedAny, err := StripNodeCacheTransform()(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strippedAny.(*corev1.Node)
+	rawAfter, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(got.Status.Images) != 0 || len(got.Status.VolumesInUse) != 0 || len(got.Status.VolumesAttached) != 0 ||
+		len(got.ManagedFields) != 0 || got.Status.NodeInfo.OSImage != "" || got.Spec.PodCIDR != "" {
+		t.Fatalf("expected heavy Node fields stripped: %+v", got)
+	}
+	if _, exists := got.Annotations[annotationLastAppliedConfig]; exists {
+		t.Fatalf("expected last-applied stripped, got %v", got.Annotations)
+	}
+	if got.Annotations[naming.AnnotationManagedPoolTaints] == "" {
+		t.Fatalf("expected managed pool taint annotation retained, got %v", got.Annotations)
+	}
+	if got.Labels[naming.LabelGPUProduct] != "NVIDIA-H800" || !got.Spec.Unschedulable ||
+		len(got.Spec.Taints) != 1 || len(got.Status.Conditions) != 1 ||
+		got.Status.Conditions[0].Type != corev1.NodeReady ||
+		got.Status.Allocatable.Name(corev1.ResourceName("nvidia.com/gpu"), resource.DecimalSI).String() != "8" {
+		t.Fatalf("expected node scheduling/capacity fields retained: %+v", got)
+	}
+	if len(rawAfter)*2 > len(rawBefore) {
+		t.Fatalf("expected significant Node shrink, before=%d after=%d", len(rawBefore), len(rawAfter))
+	}
+}
+
+func TestValidateShardConfig(t *testing.T) {
+	cases := []struct {
+		name       string
+		shardID    int
+		shardCount int
+		wantErr    bool
+	}{
+		{name: "default single shard", shardID: 0, shardCount: 0},
+		{name: "valid shard", shardID: 3, shardCount: 4},
+		{name: "last shard", shardID: 7, shardCount: 8},
+		{name: "negative count", shardID: 0, shardCount: -1, wantErr: true},
+		{name: "negative id", shardID: -1, shardCount: 4, wantErr: true},
+		{name: "id out of range", shardID: 4, shardCount: 4, wantErr: true},
+		{name: "count too large", shardID: 0, shardCount: MaxShardCount + 1, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateShardConfig(tc.shardID, tc.shardCount)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for shardID=%d shardCount=%d", tc.shardID, tc.shardCount)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestShardPredicateDistributionAndBoundaries(t *testing.T) {
+	const total = 10000
+	const shards = 8
+	counts := make([]int, shards)
+	for i := range total {
+		name := fmt.Sprintf("team-%05d", i)
+		matched := 0
+		for shard := range shards {
+			if ShardFor(name, shard, shards) {
+				matched++
+				counts[shard]++
+			}
+		}
+		if matched != 1 {
+			t.Fatalf("name %s matched %d shards, want exactly 1", name, matched)
+		}
+	}
+	mean := float64(total) / float64(shards)
+	for shard, count := range counts {
+		if float64(count) < mean*0.85 || float64(count) > mean*1.15 {
+			t.Fatalf("shard %d skewed: count=%d mean=%.0f", shard, count, mean)
+		}
+	}
+
+	// shardCount <= 1 always matches everything.
+	for i := range 100 {
+		if !ShardFor(fmt.Sprintf("team-%d", i), 0, 1) || !ShardFor(fmt.Sprintf("team-%d", i), 0, 0) {
+			t.Fatalf("expected unsharded deployment to match every object")
+		}
+	}
+
+	// Predicate wiring matches ShardFor for every event type.
+	pred := ShardPredicate(1, 4)
+	for i := range 200 {
+		name := fmt.Sprintf("team-%03d", i)
+		obj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		other := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name + "-old"}}
+		want := ShardFor(name, 1, 4)
+		if pred.Create(event.CreateEvent{Object: obj}) != want {
+			t.Fatalf("create predicate mismatch for %s", name)
+		}
+		if pred.Update(event.UpdateEvent{ObjectOld: other, ObjectNew: obj}) != want {
+			t.Fatalf("update predicate mismatch for %s", name)
+		}
+		if pred.Delete(event.DeleteEvent{Object: obj}) != want {
+			t.Fatalf("delete predicate mismatch for %s", name)
+		}
+		if pred.Generic(event.GenericEvent{Object: obj}) != want {
+			t.Fatalf("generic predicate mismatch for %s", name)
+		}
+	}
+
+	// Invalid shard config fails open rather than silently dropping tenants.
+	failOpen := ShardPredicate(9, 4)
+	obj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "any"}}
+	if !failOpen.Create(event.CreateEvent{Object: obj}) || !failOpen.Delete(event.DeleteEvent{Object: obj}) {
+		t.Fatalf("expected invalid shard config to fail open")
+	}
+}
