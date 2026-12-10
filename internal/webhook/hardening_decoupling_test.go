@@ -1760,3 +1760,321 @@ func TestPodMutator_EnvFromConfigMapAndStandaloneSecretQuotaReaderBypass(t *test
 		t.Fatalf("expected Pod with tenant ConfigMap/Secret envFrom allowed via APIReader, got %+v", resp.Result)
 	}
 }
+
+func TestPodMutator_WSDevBox1_NVIDIAVisibleDevicesAndShmBackfill(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-devbox",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-devbox",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
+	}
+	itGPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-a100-1x"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("8"),
+			Memory:   resource.MustParse("64Gi"),
+			GPU:      1,
+			GPUModel: "a100",
+		},
+	}
+	itAMD := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-amd-1x"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("8"),
+			Memory:   resource.MustParse("64Gi"),
+			GPU:      1,
+			GPUModel: "amd.com/gpu",
+		},
+	}
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c16g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("16Gi"),
+		},
+	}
+	// Only DevBox integration enabled (OverlayNRI=false) to verify WS-DEVBOX-2 shm backfill too.
+	loader := newPlatformLoaderForTest(t, s, "integrations:\n  devbox: true\n  overlayNRI: false\n")
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itGPU, itAMD, itCPU).Build()
+	pm := &PodMutator{
+		Client:        cli,
+		CatalogReader: cli,
+		Decoder:       admission.NewDecoder(s),
+		Config:        loader,
+	}
+
+	admitAsDevBox := func(pod *corev1.Pod) admission.Response {
+		raw, err := json.Marshal(pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pm.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: pod.Namespace,
+				UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:devbox-system:devbox-controller-manager"},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	// 1. NVIDIA GPU InstanceType strips NVIDIA_VISIBLE_DEVICES=void/none/"" and keeps other env vars.
+	for _, val := range []string{"void", "none", "", "VOID"} {
+		t.Run("strip-nvidia-visible-devices/"+val, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "devbox-gpu",
+					Namespace: "team-devbox",
+					Labels:    map[string]string{naming.LabelInstanceType: "gpu-a100-1x"},
+					Annotations: map[string]string{
+						"overlay.nri.scclabs.dev/shm-size-percent.devbox": "50",
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:  "devbox",
+						Image: "ubuntu:24.04",
+						Env: []corev1.EnvVar{
+							{Name: "FOO", Value: "bar"},
+							{Name: "NVIDIA_VISIBLE_DEVICES", Value: val},
+						},
+						VolumeMounts: []corev1.VolumeMount{{Name: "shm", MountPath: "/dev/shm"}},
+					}},
+					Volumes: []corev1.Volume{{
+						Name: "shm",
+						VolumeSource: corev1.VolumeSource{
+							EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+						},
+					}},
+				},
+			}
+			resp := admitAsDevBox(pod)
+			if !resp.Allowed {
+				t.Fatalf("expected GPU DevBox pod allowed, got %+v", resp.Result)
+			}
+			var foundEnvPatch, foundShmPatch bool
+			for _, op := range resp.Patches {
+				if op.Path == "/spec/containers/0/env" {
+					foundEnvPatch = true
+					if op.Operation != patchOpReplace {
+						t.Fatalf("expected replace on /spec/containers/0/env, got %+v", op)
+					}
+					envs, ok := op.Value.([]corev1.EnvVar)
+					if !ok || len(envs) != 1 || envs[0].Name != "FOO" || envs[0].Value != "bar" {
+						t.Fatalf("expected only FOO=bar remaining in env patch, got %#v", op.Value)
+					}
+				}
+				if op.Path == "/spec/volumes/0/emptyDir/sizeLimit" {
+					foundShmPatch = true
+					if op.Value != "32Gi" {
+						t.Fatalf("expected /dev/shm sizeLimit=32Gi (50%% of 64Gi), got %v", op.Value)
+					}
+				}
+			}
+			if !foundEnvPatch {
+				t.Fatalf("expected JSON patch removing NVIDIA_VISIBLE_DEVICES=%q, patches=%+v", val, resp.Patches)
+			}
+			if !foundShmPatch {
+				t.Fatalf("expected /dev/shm sizeLimit backfill when Integrations.DevBox=true (OverlayNRI=false), patches=%+v", resp.Patches)
+			}
+		})
+	}
+
+	// 2. When NVIDIA_VISIBLE_DEVICES=void is the only env var, patch removes /spec/containers/0/env.
+	t.Run("strip-only-env-removes-field", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "devbox-gpu-only-void",
+				Namespace: "team-devbox",
+				Labels:    map[string]string{naming.LabelInstanceType: "gpu-a100-1x"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:  "devbox",
+					Image: "ubuntu:24.04",
+					Env:   []corev1.EnvVar{{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}},
+				}},
+			},
+		}
+		resp := admitAsDevBox(pod)
+		if !resp.Allowed {
+			t.Fatalf("expected GPU DevBox pod allowed, got %+v", resp.Result)
+		}
+		var foundRemove bool
+		for _, op := range resp.Patches {
+			if op.Path == "/spec/containers/0/env" && op.Operation == patchOpRemove {
+				foundRemove = true
+			}
+		}
+		if !foundRemove {
+			t.Fatalf("expected remove patch on /spec/containers/0/env, patches=%+v", resp.Patches)
+		}
+	})
+
+	// 3. Non-NVIDIA GPU InstanceType does NOT strip NVIDIA_VISIBLE_DEVICES=void.
+	t.Run("non-nvidia-gpu-preserves-void", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "devbox-amd",
+				Namespace: "team-devbox",
+				Labels:    map[string]string{naming.LabelInstanceType: "gpu-amd-1x"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:  "devbox",
+					Image: "ubuntu:24.04",
+					Env:   []corev1.EnvVar{{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}},
+				}},
+			},
+		}
+		resp := admitAsDevBox(pod)
+		if !resp.Allowed {
+			t.Fatalf("expected AMD GPU DevBox pod allowed, got %+v", resp.Result)
+		}
+		for _, op := range resp.Patches {
+			if op.Path == "/spec/containers/0/env" {
+				t.Fatalf("expected AMD GPU InstanceType not to strip NVIDIA_VISIBLE_DEVICES=void, got patch %+v", op)
+			}
+		}
+	})
+
+	// 4. CPU-only InstanceType (GPU==0) on Pod creation injects NVIDIA_VISIBLE_DEVICES=void when absent.
+	t.Run("cpu-pod-injects-void", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cpu-pod",
+				Namespace: "team-devbox",
+				Labels:    map[string]string{naming.LabelInstanceType: "cpu-4c16g"},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+			},
+		}
+		resp := admitAsDevBox(pod)
+		if !resp.Allowed {
+			t.Fatalf("expected CPU pod allowed, got %+v", resp.Result)
+		}
+		var foundAdd bool
+		for _, op := range resp.Patches {
+			if op.Path == "/spec/containers/0/env" && op.Operation == patchOpAdd {
+				envs, ok := op.Value.([]corev1.EnvVar)
+				if ok && len(envs) == 1 && envs[0].Name == "NVIDIA_VISIBLE_DEVICES" && envs[0].Value == "void" {
+					foundAdd = true
+				}
+			}
+		}
+		if !foundAdd {
+			t.Fatalf("expected CPU pod to get NVIDIA_VISIBLE_DEVICES=void, patches=%+v", resp.Patches)
+		}
+	})
+
+	// 5. Workload template mutation (stampTrustGrants=false) does NOT inject NVIDIA_VISIBLE_DEVICES=void.
+	t.Run("workload-template-cpu-no-void", func(t *testing.T) {
+		ps := &corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+		}
+		applyInstanceTypeToPodSpec(ps, nil, itCPU, false, false)
+		for _, e := range ps.Containers[0].Env {
+			if e.Name == "NVIDIA_VISIBLE_DEVICES" {
+				t.Fatalf("workload template must not inject NVIDIA_VISIBLE_DEVICES (would block tenant UPDATEs), got %+v", ps.Containers[0].Env)
+			}
+		}
+	})
+}
+
+func TestDevBoxPortAuthSecretRefValidation_WSDevBox2(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-dbauth",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-dbauth",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
+	}
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-2c4g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("2"),
+			Memory: resource.MustParse("4Gi"),
+		},
+	}
+	loader := newPlatformLoaderForTest(t, s, "integrations:\n  devbox: true\n")
+	platformSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "custom-platform-cred",
+			Namespace: "team-dbauth",
+			Labels:    map[string]string{naming.LabelPlatformSecret: "true"},
+		},
+		Data: map[string][]byte{"token": []byte("secret")},
+	}
+	tenantSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-port-auth",
+			Namespace: "team-dbauth",
+		},
+		Data: map[string][]byte{"token": []byte("ok")},
+	}
+	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU, platformSec, tenantSec).Build()
+	wm := &WorkloadMutator{
+		Client:        cli,
+		CatalogReader: cli,
+		Config:        loader,
+	}
+
+	admitDevBox := func(secretName string) admission.Response {
+		db := map[string]any{
+			"apiVersion": "devbox.scclabs.dev/v1alpha1",
+			"kind":       "DevBox",
+			"metadata": map[string]any{
+				"name":      "my-devbox",
+				"namespace": "team-dbauth",
+				"labels":    map[string]string{naming.LabelInstanceType: "cpu-2c4g"},
+			},
+			"spec": map[string]any{
+				"access": map[string]any{
+					"ports": []any{
+						map[string]any{
+							"name": "web",
+							"port": 8080,
+							"auth": map[string]any{
+								"mode":      "Bearer",
+								"secretRef": map[string]any{"name": secretName},
+							},
+						},
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wm.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: "team-dbauth",
+				UserInfo:  authnv1.UserInfo{Username: "alice"},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	for _, forbidden := range []string{
+		naming.RegistryPullSecretName,
+		naming.RegistryPushSecretName,
+		"custom-platform-cred",
+	} {
+		if resp := admitDevBox(forbidden); resp.Allowed {
+			t.Fatalf("expected DevBox port auth secretRef %q to be denied", forbidden)
+		}
+	}
+	if resp := admitDevBox("my-port-auth"); !resp.Allowed {
+		t.Fatalf("expected DevBox port auth secretRef to tenant Secret to be allowed, got %+v", resp.Result)
+	}
+}

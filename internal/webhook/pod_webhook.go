@@ -316,7 +316,7 @@ func (m *PodMutator) handlePodWithInstanceType(
 	if applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, rdmaRequested, true, extraGPUs...) {
 		changed = true
 	}
-	if cfg != nil && cfg.Integrations.OverlayNRI && backfillOverlayShmSizeLimits(pod) {
+	if cfg != nil && (cfg.Integrations.OverlayNRI || cfg.Integrations.DevBox) && backfillOverlayShmSizeLimits(pod) {
 		changed = true
 	}
 	if !trusted {
@@ -1190,12 +1190,32 @@ func applyInstanceTypeToPodSpecWithHook(
 		}
 	}
 
+	applyInstanceTypeGPUAndEnv(spec, annotations, it, stampTrustGrants, markChanged)
+
+	if enableRDMA && it.Spec.RDMA != nil {
+		applyRDMAToPodSpecWithHook(spec, annotations, it.Spec.RDMA, stampTrustGrants, markChanged)
+	}
+	return changed
+}
+
+func applyInstanceTypeGPUAndEnv(
+	spec *corev1.PodSpec,
+	annotations *map[string]string,
+	it *v1.InstanceType,
+	stampTrustGrants bool,
+	markChanged func(),
+) {
 	gpuResName := instancetype.GPUResourceName(it.Spec.GPUModel)
 	if it.Spec.GPU > 0 {
 		if spec.RuntimeClassName == nil && instancetype.IsNVIDIAGPUResource(gpuResName) {
 			markChanged()
 			rc := runtimeClassNVIDIA
 			spec.RuntimeClassName = &rc
+		}
+		if len(spec.Containers) > 0 && instancetype.IsNVIDIAGPUResource(gpuResName) {
+			if stripVoidNVIDIAVisibleDevices(&spec.Containers[0]) {
+				markChanged()
+			}
 		}
 		if len(spec.Containers) > 0 && stampTrustGrants && annotations != nil && instancetype.IsMIGResourceName(gpuResName) {
 			if (*annotations)[naming.AnnotationMIGGranted] != valueTrue {
@@ -1206,16 +1226,70 @@ func applyInstanceTypeToPodSpecWithHook(
 				(*annotations)[naming.AnnotationMIGGranted] = valueTrue
 			}
 		}
+		return
 	}
-
-	if enableRDMA && it.Spec.RDMA != nil {
-		applyRDMAToPodSpecWithHook(spec, annotations, it.Spec.RDMA, stampTrustGrants, markChanged)
+	if stampTrustGrants && len(spec.Containers) > 0 && ensureVoidNVIDIAVisibleDevices(&spec.Containers[0]) {
+		markChanged()
 	}
-	return changed
 }
 
 func itSpecHasGPU(it *v1.InstanceType) bool {
 	return it != nil && it.Spec.GPU > 0
+}
+
+const (
+	envNVIDIAVisibleDevices  = "NVIDIA_VISIBLE_DEVICES"
+	nvidiaVisibleDevicesVoid = "void"
+)
+
+func isVoidNVIDIAVisibleDevices(e corev1.EnvVar) bool {
+	if e.Name != envNVIDIAVisibleDevices || e.ValueFrom != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(e.Value)) {
+	case "", "void", "none":
+		return true
+	}
+	return false
+}
+
+// stripVoidNVIDIAVisibleDevices removes NVIDIA_VISIBLE_DEVICES entries that
+// suppress GPU visibility ("void", "none", or "") from the primary container
+// when an NVIDIA GPU InstanceType is injected (e.g. DevBox Pods whose CR
+// omitted spec.resources so the DevBox controller defaulted to void).
+func stripVoidNVIDIAVisibleDevices(c *corev1.Container) bool {
+	if c == nil || !slices.ContainsFunc(c.Env, isVoidNVIDIAVisibleDevices) {
+		return false
+	}
+	kept := make([]corev1.EnvVar, 0, len(c.Env)-1)
+	for i := range c.Env {
+		if isVoidNVIDIAVisibleDevices(c.Env[i]) {
+			continue
+		}
+		kept = append(kept, c.Env[i])
+	}
+	if len(kept) == 0 {
+		c.Env = nil
+	} else {
+		c.Env = kept
+	}
+	return true
+}
+
+// ensureVoidNVIDIAVisibleDevices injects NVIDIA_VISIBLE_DEVICES=void onto the
+// primary container of a 0-GPU Pod when no NVIDIA_VISIBLE_DEVICES entry is set.
+func ensureVoidNVIDIAVisibleDevices(c *corev1.Container) bool {
+	if c == nil {
+		return false
+	}
+	if slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == envNVIDIAVisibleDevices }) {
+		return false
+	}
+	c.Env = append(c.Env, corev1.EnvVar{
+		Name:  envNVIDIAVisibleDevices,
+		Value: nvidiaVisibleDevicesVoid,
+	})
+	return true
 }
 
 func applyRDMAToPodSpec(

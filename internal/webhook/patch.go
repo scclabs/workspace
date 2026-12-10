@@ -24,6 +24,7 @@ import (
 
 	"gomodules.xyz/jsonpatch/v2"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -228,6 +229,7 @@ func diffTemplateMetadata(
 type containerPatchSnapshot struct {
 	origReq   corev1.ResourceList
 	origLim   corev1.ResourceList
+	origEnv   []corev1.EnvVar
 	hadSecCtx bool
 	hadCaps   bool
 	dropLen   int
@@ -319,6 +321,7 @@ func snapshotContainers(cs []corev1.Container) []containerPatchSnapshot {
 		s := containerPatchSnapshot{
 			origReq:   maps.Clone(c.Resources.Requests),
 			origLim:   maps.Clone(c.Resources.Limits),
+			origEnv:   slices.Clone(c.Env),
 			hadSecCtx: c.SecurityContext != nil,
 			mountsLen: len(c.VolumeMounts),
 		}
@@ -485,6 +488,7 @@ func appendContainerListPatches(
 		c := &cs[i]
 		cBase := listPath + "/" + strconv.Itoa(i)
 		diffResourceRequirements(ops, cBase+"/resources", o.origReq, o.origLim, c.Resources.Requests, c.Resources.Limits, len(c.Resources.Claims) > 0)
+		diffEnvVars(ops, cBase+"/env", o.origEnv, c.Env)
 		if !o.hadSecCtx && c.SecurityContext != nil {
 			*ops = append(*ops, jsonpatch.JsonPatchOperation{
 				Operation: patchOpAdd,
@@ -542,4 +546,58 @@ func appendVolumeMountPatches(
 			Value:     mounts[j],
 		})
 	}
+}
+
+func diffEnvVars(ops *[]jsonpatch.JsonPatchOperation, path string, orig, cur []corev1.EnvVar) {
+	if len(orig) == 0 {
+		if len(cur) == 0 {
+			return
+		}
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpAdd,
+			Path:      path,
+			Value:     cur,
+		})
+		return
+	}
+	if len(cur) == 0 {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpRemove,
+			Path:      path,
+		})
+		return
+	}
+	if envSlicesEqual(orig, cur) {
+		return
+	}
+	*ops = append(*ops, jsonpatch.JsonPatchOperation{
+		Operation: patchOpReplace,
+		Path:      path,
+		Value:     cur,
+	})
+}
+
+func envSlicesEqual(a, b []corev1.EnvVar) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !envVarsEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func envVarsEqual(a, b corev1.EnvVar) bool {
+	if a.Name != b.Name || a.Value != b.Value {
+		return false
+	}
+	if a.ValueFrom == nil && b.ValueFrom == nil {
+		return true
+	}
+	if a.ValueFrom == nil || b.ValueFrom == nil {
+		return false
+	}
+	return equality.Semantic.DeepEqual(a.ValueFrom, b.ValueFrom)
 }

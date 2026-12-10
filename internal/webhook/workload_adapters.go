@@ -646,6 +646,19 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 // volume, securityContext, runtimeClassName, and nodeName guardrails at the
 // DevBox CR boundary so the trusted devbox-system controller cannot be used
 // as a confused deputy to bypass Pod-level security checks.
+type devBoxAccessPayload struct {
+	Ports []devBoxPortPayload `json:"ports,omitempty"`
+}
+
+type devBoxPortPayload struct {
+	Name string                 `json:"name,omitempty"`
+	Auth *devBoxPortAuthPayload `json:"auth,omitempty"`
+}
+
+type devBoxPortAuthPayload struct {
+	SecretRef *corev1.LocalObjectReference `json:"secretRef,omitempty"`
+}
+
 type devBoxSpecPayload struct {
 	HostNetwork        bool                         `json:"hostNetwork,omitempty"`
 	HostPID            bool                         `json:"hostPID,omitempty"`
@@ -661,6 +674,7 @@ type devBoxSpecPayload struct {
 	Env                []corev1.EnvVar              `json:"env,omitempty"`
 	EnvFrom            []corev1.EnvFromSource       `json:"envFrom,omitempty"`
 	Volumes            []corev1.Volume              `json:"volumes,omitempty"`
+	Access             *devBoxAccessPayload         `json:"access,omitempty"`
 }
 
 func validateDevBoxSecurityFields(spec *devBoxSpecPayload, specRaw json.RawMessage, valOpts tenantPodValidateOpts) error {
@@ -747,6 +761,9 @@ func validateDevBoxWorkload(
 			return err
 		}
 	}
+	if err := validateDevBoxPortAuthSecrets(ctx, catReader, apiReader, namespace, spec.Access); err != nil {
+		return err
+	}
 
 	if spec.Resources == nil || (len(spec.Resources.Requests) == 0 && len(spec.Resources.Limits) == 0) || valOpts.devBoxResourcesUnchanged {
 		return nil
@@ -772,6 +789,32 @@ func validateDevBoxWorkload(
 			if err := validateOptionalResourceGuardrails(bounds.gpu, bounds.milliCPU, bounds.memBytes, cfg.InstanceTypes.OptionalGuardrails); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func validateDevBoxPortAuthSecrets(
+	ctx context.Context,
+	catReader, apiReader client.Reader,
+	namespace string,
+	access *devBoxAccessPayload,
+) error {
+	if access == nil || len(access.Ports) == 0 || namespace == "" {
+		return nil
+	}
+	secVal := newSecretEnvValidator(catReader, apiReader, namespace)
+	for i := range access.Ports {
+		port := &access.Ports[i]
+		if port.Auth == nil || port.Auth.SecretRef == nil {
+			continue
+		}
+		portLabel := port.Name
+		if portLabel == "" {
+			portLabel = strconv.Itoa(i)
+		}
+		if _, err := secVal.getSecret(ctx, "DevBox port auth", portLabel, port.Auth.SecretRef.Name); err != nil {
+			return err
 		}
 	}
 	return nil
