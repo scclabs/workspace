@@ -426,9 +426,12 @@ spec:
                           type: string
                         type: array
                       egressMode:
-                        default: AllowAll
-                        description: 'egressMode controls outbound traffic: AllowAll
-                          (default), Allowlist, or DenyAll.'
+                        description: |-
+                          egressMode controls outbound traffic: AllowAll (default when unset), Allowlist, or DenyAll.
+                          It intentionally carries no OpenAPI default: an API-server default would be
+                          applied before template merging and would silently override
+                          WorkspaceTemplate.spec.defaults.network.egressMode. The reconcilers treat an
+                          empty value as AllowAll after merging.
                         enum:
                         - AllowAll
                         - Allowlist

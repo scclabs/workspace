@@ -11,7 +11,12 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `workspace_resourcepool_gpu_free` | Gauge | `pool` | 池内未请求空闲可调度 GPU 数 |
 | `workspace_resourcepool_gpu_reclaimable_spot` | Gauge | `pool` | 池内可回收 Spot GPU 数 |
 | `workspace_resourcepool_gpu_hot_spare` | Gauge | `pool` | 池内预留 N+1 热备 GPU 数 |
+| `workspace_resourcepool_unhealthy_nodes` | Gauge | `pool` | 被 `ResourcePool.spec.healthCheck` 判定为硬件不健康、已从可调度容量中排除的节点数 |
+| `workspace_compute_gpu_seconds_total` | Counter | `workspace`, `family`, `queue_class` | Workspace 按硬件族与队列等级（`OnDemand` / `Spot`）累计消耗的 GPU 秒数（F5 计量源） |
 | `workspace_compute_guaranteed_gpus` | Gauge | `workspace`, `family` | Workspace 按硬件族声明的保底 GPU 数 |
+| `workspace_budget_utilization_ratio` | Gauge | `workspace` | Workspace 已消耗预算占 `spec.billing.budget.limitGPUHours` 的比例（`>= 1` 表示已超预算） |
+| `workspace_expired` | Gauge | `workspace`, `stage` | Workspace 是否进入指定到期阶段（`suspended`：到期暂停；`retention_expired`：保留宽限期已过），`1` / `0` |
+| `workspace_idle_reaper_actions_total` | Counter | `namespace`, `action` | 空闲 GPU 回收器的累计动作次数（`Warn` 告警 / `Evict` 驱逐） |
 | `workspace_ready` | Gauge | `workspace` | Workspace 就绪状态（`1` 就绪 / `0` 未就绪） |
 | `workspace_cohort_invariant_held` | Gauge | 无 | 共享 Cohort 容量不变量是否满足（`1` 正常 / `0` 超卖违约） |
 | `workspace_cohort_phase` | Gauge | `phase` | 共享 Cohort 当前阶段指标（`Ready` / `Degraded` / `Oversubscribed`） |
@@ -23,6 +28,7 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `workspace_queue_allocated_gpus` | Gauge | `namespace`, `family`, `queue_class` | 各 Namespace 按硬件族与队列等级（`OnDemand`/`Spot`）统计的活跃 GPU 占用（Showback） |
 | `workspace_queue_ready` | Gauge | `namespace` | `NamespaceQueue` 就绪状态（`1` / `0`） |
 | `workspace_queue_suspended` | Gauge | `namespace` | `NamespaceQueue` 暂停状态（`1` 暂停 / `0` 活跃） |
+| `workspace_registry_robot_expiry_seconds` | Gauge | `namespace`, `secret` | Harbor 托管 robot 凭据的剩余有效秒数（按最近一次协调计算，适合直接展示） |
 | `workspace_registry_robot_expiry_timestamp_seconds` | Gauge | `namespace`, `secret` | Harbor 托管 robot 凭据的过期 Unix 时间戳（秒），避免未重协调期间剩余时间指标失真 |
 | `workspace_registry_rotation_failures_total` | Counter | `namespace`, `secret` | Harbor 托管 robot 凭据轮换失败累计次数 |
 | `workspace_webhook_admissions_total` | Counter | `webhook`, `result`, `reason` | 准入 Webhook 决策累计计数（按 webhook、结果与原因分类） |
@@ -30,7 +36,7 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 
 ## 内置 `PrometheusRule` 告警
 
-启用 `prometheus.rules.enabled=true`（需安装 Prometheus Operator `monitoring.coreos.com/v1` CRD）会渲染 `<fullname>-alerts` `PrometheusRule`，包含以下 7 条内置告警：
+启用 `prometheus.rules.enabled=true`（需安装 Prometheus Operator `monitoring.coreos.com/v1` CRD）会渲染 `<fullname>-alerts` `PrometheusRule`，包含以下 10 条内置告警：
 
 | 告警名 | 表达式 | 持续时长 | 级别 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -41,6 +47,9 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `WorkspaceHarborRobotExpiringSoon` | `(workspace_registry_robot_expiry_timestamp_seconds - time()) < <robotExpiryWarningSeconds>` | `15m` | `warning` | Harbor robot 距离过期剩余时间低于阈值（默认 `172800` 秒 / 48h，按 `namespace`/`secret` 标签标识） |
 | `WorkspaceHarborRotationFailures` | `increase(workspace_registry_rotation_failures_total[15m]) > 0` | 立即 | `warning` | 15 分钟内出现 Harbor robot 轮换失败 |
 | `WorkspaceWebhookDenialSpike` | `rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1` | `5m` | `warning` | 准入 Webhook 拒绝速率持续超过 1 req/s |
+| `WorkspaceExpiredRetentionElapsed` | `workspace_expired{stage="retention_expired"} == 1` | `15m` | `warning` | Workspace 已过到期后的保留宽限期（`spec.lifecycle.gracePeriodAfterExpiry`），数据可安排复核或清理 |
+| `WorkspaceResourcePoolUnhealthyNodes` | `workspace_resourcepool_unhealthy_nodes > 0` | `10m` | `warning` | ResourcePool 内存在硬件不健康节点，已从可调度容量中排除 |
+| `WorkspaceBudgetExceeded` | `workspace_budget_utilization_ratio >= 1` | `5m` | `warning` | Workspace 已达或超过 `spec.billing.budget.limitGPUHours` 预算 |
 
 ## 大规模集群性能与运行时调优
 
@@ -56,6 +65,8 @@ Chart 默认配置已面向千节点 / 数百租户规模完成调优：
 | `manager.metricsCardinality` | `full`（超大集群可设 `compact`） | 按需降低 Prometheus 高基数标签开销 |
 | Webhook CEL `matchConditions` | `not-deleting` + `skip-noop-update` | 在 API Server 侧直接跳过删除中对象与 `spec`/`labels`/`annotations` 未变更的 UPDATE，显著降低 Webhook 流量 |
 | `ResourcePool.status.freeGPUBuckets` / `nodeSlotsTruncated` | 自动启用 | 超大节点池自动截断逐节点 `nodeSlots` 防 etcd 膨胀，同时保留精确的空闲卡数分桶统计 |
+| `manager.sharding.enabled` / `shardID` / `shardCount` | `false` / `0` / `1` | 可选的水平分片开关：启用后向 Manager 传入 `--shard-id` / `--shard-count`，租户级控制器按 `namespace` 哈希分片，单副本语义不变（`shardCount=1` 时零侵入） |
+| `controllers.storage` | `true` | 启用 `NamespaceStorage` 控制器（PVC/共享数据集投影）；关闭后自动裁剪对应 RBAC 与 CRD 控制器 |
 
 ## Kubernetes Events
 
@@ -78,6 +89,14 @@ kubectl ws doctor team-llm                  # 单个 Workspace 诊断（NS/治�
 kubectl ws capacity                         # 集群各 ResourcePool 与硬件族 GPU 容量汇总
 kubectl ws status                           # 汇总列出全部 Workspace 阶段、队列、GPU、Harbor 与到期状态
 kubectl ws status team-llm                  # 查看单个 Workspace 详细状态与 Conditions
+kubectl ws simulate --workspace team-llm --gpu-model 5090 --guaranteed 16
+                                            # 只读 What-If：快照 ResourcePool 与 NamespaceQueue，对比调整保底前后的
+                                            # Schedulable/Reserved/HotSpare/SellableGuarantee/Shortfall 与 Cohort 阶段（零写入）
+kubectl ws dry-run -f job.yaml -n team-llm  # 以 Server-Side DryRun 走完准入（Webhook + VAP），打印注入字段 diff
+                                            # （queue-name、InstanceType 资源、runtimeClassName、max-exec-time、RDMA）
+                                            # 或 VAP/Webhook 拒绝原因与修复建议（零持久化）
+kubectl ws audit                            # 导出集群级合规台账：隔离模式、PSA、保底/Spot 配额、到期、
+                                            # NamespaceAccess 主体与 TTL、Harbor robot 到期与异常 Conditions（table/json/csv）
 kubectl -n workspace-system get deploy,pod
 kubectl get crd | grep workspace.scclabs.dev
 kubectl get it,rp,ws
@@ -97,6 +116,13 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 
 ## 升级说明
 
+- **`v0.25.0`**：Chart `version`/`appVersion` 同步为 `0.25.0`。
+  - `admissionPolicy.legacyWorkspaceLabelBinding` 默认值改为 `false`：默认安装只渲染一套新标签（`workspace.scclabs.dev/security-policy`）VAP Binding，集群 VAP Binding 数量与每次 API Server 准入的 CEL 求值开销直接减半；仍依赖 0.20.x 过渡绑定的存量集群可显式设置 `admissionPolicy.legacyWorkspaceLabelBinding=true`。
+  - 新增 `manager.sharding.{enabled,shardID,shardCount}`（默认关闭，`shardCount=1` 保持单副本语义），启用后向 Manager 传入 `--shard-id` / `--shard-count`；`--shard-id` 必须满足 `0 <= shardID < shardCount`，否则渲染失败。
+  - `adopt-scope-policy` 新增 Tier 1 越权保护：禁止非集群管理员设置或修改 `Workspace.spec.billing`（预算熔断）、将 `spec.deletionProtection` 由 `true` 改为 `false`/移除（防删锁）、以及变更 `spec.templateRef`（模板预设）。
+  - `httproute-policy` 对 `platform.config.gateway.name`/`namespace` 与 `platform.config.ingress.domain` 执行严格 CEL 净化（拒绝空串、单/双引号、反斜杠、控制字符与空白），渲染期即拒绝注入型配置。
+  - 新增 `workspace_compute_gpu_seconds_total`、`workspace_budget_utilization_ratio`、`workspace_expired`、`workspace_idle_reaper_actions_total`、`workspace_registry_robot_expiry_seconds`、`workspace_resourcepool_unhealthy_nodes` 指标与 3 条告警（共 10 条）。
+  - 新增 `hack/verify-consistency.sh` / `make verify-consistency` 门禁：校验 CRD 清单一致性、Chart 版本一致性、全部 `workspace_*` 指标文档覆盖与禁用 `sort` 导入。
 - **外部与兄弟项目按需解耦（`integrations.*`）**：默认安装下全部 9 个 `integrations.*` 开关均为 `false`（不再硬编码 `devbox`、`overlayNRI`、`juicefsMask`、`metricsTenant`、`kubeflow`、`ray`、`jobset`、`lws`、`agents` 与 `kubeport-system`）。依赖这些外部算子或兄弟项目的集群在升级时请按需开启对应 `integrations.<name>.enabled=true`。
 - **向后兼容与 `--reuse-values` 安全**：
   - `admissionPolicy.devboxHardeningActions` 已更名为 `admissionPolicy.hardeningPolicyActions`，保留旧键兼容回退；

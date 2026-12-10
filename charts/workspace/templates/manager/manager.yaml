@@ -41,6 +41,22 @@
 {{- if and (hasKey $mgr "enableHTTP2") (not (kindIs "invalid" $mgr.enableHTTP2)) }}
 {{-   $enableHTTP2 = $mgr.enableHTTP2 }}
 {{- end }}
+{{- $sharding := $mgr.sharding | default dict }}
+{{- $shardingEnabled := false }}
+{{- if and (hasKey $sharding "enabled") (not (kindIs "invalid" $sharding.enabled)) $sharding.enabled }}
+{{-   $shardingEnabled = true }}
+{{- end }}
+{{- $shardID := 0 }}
+{{- if and (hasKey $sharding "shardID") (not (kindIs "invalid" $sharding.shardID)) (ne (toString $sharding.shardID) "") }}
+{{-   $shardID = $sharding.shardID | int }}
+{{- end }}
+{{- $shardCount := 1 }}
+{{- if and (hasKey $sharding "shardCount") (not (kindIs "invalid" $sharding.shardCount)) (ne (toString $sharding.shardCount) "") }}
+{{-   $shardCount = $sharding.shardCount | int }}
+{{- end }}
+{{- if and $shardingEnabled (or (lt $shardCount 1) (lt $shardID 0) (ge $shardID $shardCount)) }}
+{{-   fail (printf "manager.sharding requires 1 <= shardCount and 0 <= shardID < shardCount (got shardID=%d shardCount=%d)" $shardID $shardCount) }}
+{{- end }}
 {{- $zapDevelopment := false }}
 {{- if and (hasKey $mgr "zapDevelopment") (not (kindIs "invalid" $mgr.zapDevelopment)) }}
 {{-   $zapDevelopment = $mgr.zapDevelopment }}
@@ -146,6 +162,10 @@ spec:
         - --metrics-cardinality={{ $metricsCardinality }}
         - --enable-http2={{ $enableHTTP2 }}
         - --zap-devel={{ $zapDevelopment }}
+        {{- if $shardingEnabled }}
+        - --shard-id={{ $shardID }}
+        - --shard-count={{ $shardCount }}
+        {{- end }}
         {{- if eq (include "workspace.kueueEnabled" .) "false" }}
         - --enable-kueue=false
         {{- end }}

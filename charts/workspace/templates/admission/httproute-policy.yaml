@@ -7,6 +7,15 @@
 {{- $gwNS := $gw.namespace | default "" | trim }}
 {{- $domain := $ing.domain | default "" | trim | trimSuffix "." }}
 {{- if and $gwName $gwNS $domain }}
+{{- /*
+Strictly sanitize every interpolated value before it is embedded in a CEL
+expression. workspace.celStringList rejects non-strings, empty values, single
+and double quotes, backslashes, control characters, and whitespace, and returns
+the value already rendered as a single-quoted CEL string literal.
+*/}}
+{{- $gwNameCEL := include "workspace.celStringList" (dict "items" (list $gwName) "field" "platform.config.gateway.name") }}
+{{- $gwNSCEL := include "workspace.celStringList" (dict "items" (list $gwNS) "field" "platform.config.gateway.namespace") }}
+{{- $domainCEL := include "workspace.celStringList" (dict "items" (list $domain) "field" "platform.config.ingress.domain") }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "httproute-policy" "context" $) }}
 {{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
 {{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
@@ -53,7 +62,7 @@ spec:
   - name: parentRefs
     expression: "has(dyn(object.spec).parentRefs) ? dyn(object.spec).parentRefs : []"
   - name: tenantSuffix
-    expression: "'.' + request.namespace + '.{{ $domain }}'"
+    expression: "'.' + request.namespace + '.' + {{ $domainCEL }}"
   validations:
   # An HTTPRoute without hostnames matches every hostname and would shadow other
   # tenants, so hostnames are mandatory for tenant routes.
@@ -62,7 +71,7 @@ spec:
     reason: Forbidden
   - expression: >-
       variables.hostnames.all(h,
-        h == '*.' + request.namespace + '.{{ $domain }}' ||
+        h == '*.' + request.namespace + '.' + {{ $domainCEL }} ||
         (h.endsWith(variables.tenantSuffix) && h.size() > variables.tenantSuffix.size()))
     message: "HTTPRoute spec.hostnames must match *.<namespace>.{{ $domain }} or <label>.<namespace>.{{ $domain }}"
     reason: Forbidden
@@ -73,8 +82,8 @@ spec:
       variables.parentRefs.all(p,
         (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
         (!has(p.kind) || p.kind == 'Gateway') &&
-        has(p.name) && p.name == '{{ $gwName }}' &&
-        has(p.namespace) && p.namespace == '{{ $gwNS }}')
+        has(p.name) && p.name == {{ $gwNameCEL }} &&
+        has(p.namespace) && p.namespace == {{ $gwNSCEL }})
     message: "HTTPRoute spec.parentRefs must reference the platform Gateway {{ $gwNS }}/{{ $gwName }} by name and namespace"
     reason: Forbidden
 ---

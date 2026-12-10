@@ -523,3 +523,162 @@ func BenchmarkApplyIfChanged_SteadyStateNoOp(b *testing.B) {
 		b.Fatalf("expected 0 API applies in steady state, got %d", cc.applies.Load())
 	}
 }
+
+// BenchmarkPodTransform_100kPods exercises the Pod cache Transform over a 100k Pod
+// population. Red line: the stripped payload must stay under 1.2 KiB per Pod.
+func BenchmarkPodTransform_100kPods(b *testing.B) {
+	const totalPods = 100000
+	pods := make([]*corev1.Pod, totalPods)
+	for i := range totalPods {
+		envs := make([]corev1.EnvVar, 0, 16)
+		for e := range 16 {
+			envs = append(envs, corev1.EnvVar{Name: fmt.Sprintf("VAR_%d", e), Value: strings.Repeat("x", 64)})
+		}
+		pods[i] = &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("pod-%06d", i),
+				Namespace: fmt.Sprintf("team-%03d", i%256),
+				UID:       types.UID(fmt.Sprintf("uid-%06d", i)),
+				Labels: map[string]string{
+					naming.LabelQueueClass:   "Spot",
+					naming.LabelInstanceType: "h800-1x",
+				},
+				Annotations: map[string]string{
+					annotationLastAppliedConfig:   strings.Repeat("a", 512),
+					"workspace.scclabs.dev/queue": "ondemand",
+				},
+				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kube-scheduler"}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:          fmt.Sprintf("gpu-node-%04d", i%2000),
+				PriorityClassName: naming.PrioritySpotOpportunistic,
+				Volumes:           []corev1.Volume{{Name: "data"}},
+				Containers: []corev1.Container{{
+					Name:    "trainer",
+					Image:   "nvcr.io/nvidia/pytorch:24.07",
+					Command: []string{"python", "-c", strings.Repeat("z", 256)},
+					Env:     envs,
+					VolumeMounts: []corev1.VolumeMount{{
+						Name: "data", MountPath: "/data",
+					}},
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:                    resource.MustParse("8"),
+							corev1.ResourceMemory:                 resource.MustParse("64Gi"),
+							corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+						},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			},
+		}
+	}
+
+	transform := StripPodCacheTransform()
+	rawBefore, err := json.Marshal(pods[0])
+	if err != nil {
+		b.Fatal(err)
+	}
+	sampleAny, err := transform(pods[0].DeepCopy())
+	if err != nil {
+		b.Fatal(err)
+	}
+	rawAfter, err := json.Marshal(sampleAny)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if len(rawAfter) >= 1229 {
+		b.Fatalf("stripped Pod payload %d bytes exceeds 1.2 KiB budget", len(rawAfter))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		if _, err := transform(pods[i%totalPods]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(len(rawAfter)), "stripped-bytes/pod")
+	b.ReportMetric(float64(len(rawBefore)), "raw-bytes/pod")
+}
+
+// BenchmarkNodeTransform_10kNodes exercises the Node cache Transform over a 10k Node
+// population carrying kubelet image/volume status churn.
+func BenchmarkNodeTransform_10kNodes(b *testing.B) {
+	const totalNodes = 10000
+	nodes := make([]*corev1.Node, totalNodes)
+	images := make([]corev1.ContainerImage, 0, 32)
+	for i := range 32 {
+		images = append(images, corev1.ContainerImage{
+			Names:     []string{fmt.Sprintf("registry.example.com/train:%d", i)},
+			SizeBytes: 1 << 30,
+		})
+	}
+	for i := range totalNodes {
+		nodes[i] = &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            fmt.Sprintf("gpu-node-%05d", i),
+				UID:             types.UID(fmt.Sprintf("node-uid-%05d", i)),
+				ResourceVersion: "123456",
+				Labels: map[string]string{
+					naming.LabelGPUProduct:        "NVIDIA-H800",
+					naming.LabelNetworkRDMA:       "true",
+					naming.LabelPool:              "pool-a",
+					"topology.kubernetes.io/zone": "az-1",
+				},
+				Annotations: map[string]string{
+					annotationLastAppliedConfig:        strings.Repeat("a", 1024),
+					naming.AnnotationManagedPoolTaints: `{"pool-a":[]}`,
+				},
+				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+			},
+			Spec: corev1.NodeSpec{
+				PodCIDR: "10.244.0.0/24",
+				Taints:  []corev1.Taint{{Key: naming.TaintDedicatedPool, Effect: corev1.TaintEffectNoSchedule}},
+			},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{
+					corev1.ResourceCPU:                    resource.MustParse("128"),
+					corev1.ResourceMemory:                 resource.MustParse("1Ti"),
+					corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8"),
+				},
+				Capacity: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("128")},
+				Images:   images,
+				VolumesInUse: []corev1.UniqueVolumeName{
+					"kubernetes.io/csi/pv-1", "kubernetes.io/csi/pv-2",
+				},
+				Conditions: []corev1.NodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+					{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse},
+				},
+			},
+		}
+	}
+
+	transform := StripNodeCacheTransform()
+	rawBefore, err := json.Marshal(nodes[0])
+	if err != nil {
+		b.Fatal(err)
+	}
+	sampleAny, err := transform(nodes[0].DeepCopy())
+	if err != nil {
+		b.Fatal(err)
+	}
+	rawAfter, err := json.Marshal(sampleAny)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		if _, err := transform(nodes[i%totalNodes]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(len(rawAfter)), "stripped-bytes/node")
+	b.ReportMetric(float64(len(rawBefore)), "raw-bytes/node")
+}

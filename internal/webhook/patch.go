@@ -17,10 +17,12 @@ limitations under the License.
 package webhook
 
 import (
+	"bytes"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gomodules.xyz/jsonpatch/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -40,6 +42,86 @@ func escapeJSONPointer(s string) string {
 	}
 	s = strings.ReplaceAll(s, "~", "~0")
 	return strings.ReplaceAll(s, "/", "~1")
+}
+
+// patchBufferPool recycles the scratch buffers used to encode JSON Pointer paths.
+// Path building was the dominant source of short-lived allocations in the patch
+// hot path (key escapes plus numeric index formatting); reusing the buffer keeps
+// the mutation path close to one allocation per emitted operation.
+var patchBufferPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+const maxPooledPatchBufferBytes = 1024
+
+func getPatchBuffer() *bytes.Buffer {
+	buf, ok := patchBufferPool.Get().(*bytes.Buffer)
+	if !ok {
+		return new(bytes.Buffer)
+	}
+	buf.Reset()
+	return buf
+}
+
+func putPatchBuffer(buf *bytes.Buffer) {
+	if buf.Cap() > maxPooledPatchBufferBytes {
+		return
+	}
+	buf.Reset()
+	patchBufferPool.Put(buf)
+}
+
+func writeJSONPointerSegment(buf *bytes.Buffer, segment string) {
+	for i := 0; i < len(segment); i++ {
+		switch segment[i] {
+		case '~':
+			buf.WriteString("~0")
+		case '/':
+			buf.WriteString("~1")
+		default:
+			buf.WriteByte(segment[i])
+		}
+	}
+}
+
+// pointerPath joins basePath and a JSON Pointer segment. Segments that need
+// escaping are built in a pooled buffer to avoid the intermediate allocations of
+// two chained strings.ReplaceAll calls.
+func pointerPath(basePath, segment string) string {
+	if !strings.ContainsAny(segment, "~/") {
+		return basePath + "/" + segment
+	}
+	buf := getPatchBuffer()
+	buf.WriteString(basePath)
+	buf.WriteByte('/')
+	writeJSONPointerSegment(buf, segment)
+	out := buf.String()
+	putPatchBuffer(buf)
+	return out
+}
+
+// indexPath joins basePath and a numeric array index using a pooled buffer so the
+// strconv.Itoa intermediate is never allocated.
+func indexPath(basePath string, index int) string {
+	buf := getPatchBuffer()
+	buf.WriteString(basePath)
+	buf.WriteByte('/')
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(index), 10))
+	out := buf.String()
+	putPatchBuffer(buf)
+	return out
+}
+
+// indexSuffixPath is indexPath(basePath, index) + suffix, encoded in one pass.
+func indexSuffixPath(basePath string, index int, suffix string) string {
+	buf := getPatchBuffer()
+	buf.WriteString(basePath)
+	buf.WriteByte('/')
+	buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(index), 10))
+	buf.WriteString(suffix)
+	out := buf.String()
+	putPatchBuffer(buf)
+	return out
 }
 
 func patchedResponse(ops []jsonpatch.JsonPatchOperation) admission.Response {
@@ -89,7 +171,7 @@ func diffStringMap(ops *[]jsonpatch.JsonPatchOperation, basePath string, orig, c
 	for _, k := range removed {
 		*ops = append(*ops, jsonpatch.JsonPatchOperation{
 			Operation: patchOpRemove,
-			Path:      basePath + "/" + escapeJSONPointer(k),
+			Path:      pointerPath(basePath, k),
 		})
 	}
 
@@ -109,7 +191,7 @@ func diffStringMap(ops *[]jsonpatch.JsonPatchOperation, basePath string, orig, c
 		}
 		*ops = append(*ops, jsonpatch.JsonPatchOperation{
 			Operation: op,
-			Path:      basePath + "/" + escapeJSONPointer(k),
+			Path:      pointerPath(basePath, k),
 			Value:     cur[k],
 		})
 	}
@@ -147,7 +229,7 @@ func diffResourceList(ops *[]jsonpatch.JsonPatchOperation, basePath string, orig
 	for _, k := range removed {
 		*ops = append(*ops, jsonpatch.JsonPatchOperation{
 			Operation: patchOpRemove,
-			Path:      basePath + "/" + escapeJSONPointer(string(k)),
+			Path:      pointerPath(basePath, string(k)),
 		})
 	}
 
@@ -168,7 +250,7 @@ func diffResourceList(ops *[]jsonpatch.JsonPatchOperation, basePath string, orig
 		q := cur[k]
 		*ops = append(*ops, jsonpatch.JsonPatchOperation{
 			Operation: op,
-			Path:      basePath + "/" + escapeJSONPointer(string(k)),
+			Path:      pointerPath(basePath, string(k)),
 			Value:     q.String(),
 		})
 	}
@@ -354,7 +436,7 @@ func appendPodSpecPatches(ops *[]jsonpatch.JsonPatchOperation, basePath string, 
 		if len(mounts) <= origLen {
 			continue
 		}
-		cBase := basePath + "/ephemeralContainers/" + strconv.Itoa(i)
+		cBase := indexPath(basePath+"/ephemeralContainers", i)
 		appendVolumeMountPatches(ops, cBase+"/volumeMounts", origLen, mounts)
 	}
 }
@@ -453,7 +535,7 @@ func appendPodSpecTolerationsAndVolumesPatches(ops *[]jsonpatch.JsonPatchOperati
 		if !orig.volHadSizeLimit[i] && ps.Volumes[i].EmptyDir != nil && ps.Volumes[i].EmptyDir.SizeLimit != nil {
 			*ops = append(*ops, jsonpatch.JsonPatchOperation{
 				Operation: patchOpAdd,
-				Path:      basePath + "/volumes/" + strconv.Itoa(i) + "/emptyDir/sizeLimit",
+				Path:      indexSuffixPath(basePath+"/volumes", i, "/emptyDir/sizeLimit"),
 				Value:     ps.Volumes[i].EmptyDir.SizeLimit.String(),
 			})
 		}
@@ -486,7 +568,7 @@ func appendContainerListPatches(
 	for i := 0; i < len(orig) && i < len(cs); i++ {
 		o := &orig[i]
 		c := &cs[i]
-		cBase := listPath + "/" + strconv.Itoa(i)
+		cBase := indexPath(listPath, i)
 		diffResourceRequirements(ops, cBase+"/resources", o.origReq, o.origLim, c.Resources.Requests, c.Resources.Limits, len(c.Resources.Claims) > 0)
 		diffEnvVars(ops, cBase+"/env", o.origEnv, c.Env)
 		if !o.hadSecCtx && c.SecurityContext != nil {

@@ -46,7 +46,7 @@ var (
 	modularReadyLabels = []string{labelKind, labelName}
 	expiredLabels      = []string{labelWorkspace, labelStage}
 	idleReaperLabels   = []string{labelNamespace, labelAction}
-	gpuSecondsLabels   = []string{labelWorkspace, labelFamily, labelQueueClass}
+	gpuSecondsLabels   = []string{labelWorkspace, labelFamily, labelQueueClass, labelCostCenter}
 
 	cohortPhases = []string{"Ready", "Degraded", "Oversubscribed"}
 )
@@ -76,6 +76,10 @@ const (
 const (
 	IdleActionWarn  = "Warn"
 	IdleActionEvict = "Evict"
+	// IdleActionSkip counts samples the reaper refused to act on because the
+	// metrics backend failed or returned no series for the namespace. Skips are
+	// recorded separately so a monitoring outage never looks like idleness.
+	IdleActionSkip = "Skip"
 )
 
 // CohortFlavorMetric carries one hardware flavor's cohort capacity breakdown for Prometheus export.
@@ -334,16 +338,19 @@ func DeletePool(name string) {
 	poolUnhealthyNodes.DeleteLabelValues(name)
 }
 
-// GPUUsageKey identifies one (hardware family, queue class) allocation bucket for
-// GPU-second showback accounting.
+// GPUUsageKey identifies one (hardware family, queue class, cost center)
+// allocation bucket for GPU-second showback accounting. CostCenter is the
+// Workspace.spec.billing.costCenter value; an empty value is emitted as an
+// empty label so pre-billing callers keep working unchanged.
 type GPUUsageKey struct {
 	Family     string
 	QueueClass string
+	CostCenter string
 }
 
 // AddComputeGPUSeconds accumulates seconds of GPU occupancy for workspace. In compact
-// cardinality mode the family and queue-class labels collapse to empty strings so the
-// series count stays bounded by the number of Workspaces.
+// cardinality mode the family, queue-class, and cost-center labels collapse to empty
+// strings so the series count stays bounded by the number of Workspaces.
 func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds float64) {
 	if workspace == "" || seconds <= 0 {
 		return
@@ -353,11 +360,12 @@ func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds
 		if gpus <= 0 {
 			continue
 		}
-		family, queueClass := key.Family, key.QueueClass
+		family, queueClass, costCenter := key.Family, key.QueueClass, key.CostCenter
 		if compact {
-			family, queueClass = "", ""
+			family, queueClass, costCenter = "", "", ""
 		}
-		computeGPUSecondsTotal.WithLabelValues(workspace, family, queueClass).Add(float64(gpus) * seconds)
+		computeGPUSecondsTotal.WithLabelValues(workspace, family, queueClass, costCenter).
+			Add(float64(gpus) * seconds)
 	}
 }
 

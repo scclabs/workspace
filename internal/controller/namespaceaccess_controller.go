@@ -175,13 +175,8 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	if b.isReservedOrSystemNamespace(ns, cfg) {
-		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
-			reasonReservedNamespace, fmt.Sprintf("namespace %s is reserved by the platform", ns))
-		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
-			recordEventf(r.Recorder, na, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
-				"Namespace %s is reserved by the platform", ns)
-		}
-		metrics.ObserveModularReady(naming.OwnerKindNamespaceAccess, ns, false)
+		rejectReservedNamespace(r.Recorder, na, &na.Status.Conditions, na.Generation,
+			conditionReason(orig.Status.Conditions, v1.ConditionReady), naming.OwnerKindNamespaceAccess, ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 	}
 
@@ -196,9 +191,7 @@ func (r *NamespaceAccessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 		na.Status.Accounts = nil
-		setReadyCondition(&na.Status.Conditions, na.Generation, metav1.ConditionFalse,
-			reasonNamespaceNotFound, fmt.Sprintf("namespace %s does not exist or is terminating", ns))
-		metrics.ObserveModularReady(naming.OwnerKindNamespaceAccess, ns, false)
+		rejectInactiveNamespace(&na.Status.Conditions, na.Generation, naming.OwnerKindNamespaceAccess, ns)
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, na, orig, &na.Status, &orig.Status)
 	}
 

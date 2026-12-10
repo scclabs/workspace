@@ -1521,14 +1521,14 @@ storage:
 	for i := range defaultWebhookCacheMaxEntries + 50 {
 		pc.set(pvcMaskCacheKey{namespace: "ns", claimName: fmt.Sprintf("pvc-%d", i)}, pvcMaskCacheEntry{matched: true})
 	}
-	if got := len(pc.entries); got > defaultWebhookCacheMaxEntries {
+	if got := pc.entryCount(); got > defaultWebhookCacheMaxEntries {
 		t.Fatalf("pvcMaskCache exceeded bound %d: got %d", defaultWebhookCacheMaxEntries, got)
 	}
 	var rc rdmaOwnerCache
 	for i := range defaultWebhookCacheMaxEntries + 50 {
 		rc.markVerified(rdmaOwnerCacheKey{namespace: "ns", kind: "Job", name: fmt.Sprintf("j-%d", i)})
 	}
-	if got := len(rc.entries); got > defaultWebhookCacheMaxEntries {
+	if got := rc.entryCount(); got > defaultWebhookCacheMaxEntries {
 		t.Fatalf("rdmaOwnerCache exceeded bound %d: got %d", defaultWebhookCacheMaxEntries, got)
 	}
 

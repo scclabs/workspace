@@ -19,7 +19,9 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
+	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	authnv1 "k8s.io/api/authentication/v1"
@@ -30,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -600,4 +603,79 @@ func BenchmarkWorkloadMutator_Handle_Update_JobSet(b *testing.B) {
 			b.Fatalf("expected allowed no-op JobSet unsuspend, got allowed=%v patches=%d msg=%v", resp.Allowed, len(resp.Patches), resp.Result)
 		}
 	}
+}
+
+func benchmarkPvcMaskCacheGet(b *testing.B, parallel bool) {
+	const entries = 1024
+	var c pvcMaskCache
+	keys := make([]pvcMaskCacheKey, entries)
+	for i := range entries {
+		keys[i] = pvcMaskCacheKey{
+			namespace: fmt.Sprintf("team-%03d", i%128),
+			claimName: fmt.Sprintf("pvc-%05d", i),
+			rulesKey:  "csi.example.com\x00\x00config\x00/mnt\x00mask.conf",
+		}
+		c.set(keys[i], pvcMaskCacheEntry{matched: i%2 == 0})
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	if parallel {
+		b.RunParallel(func(pb *testing.PB) {
+			i := 0
+			for pb.Next() {
+				if _, ok := c.get(keys[i%entries]); !ok {
+					b.Fatal("expected cache hit")
+				}
+				i++
+			}
+		})
+		return
+	}
+	for i := 0; b.Loop(); i++ {
+		if _, ok := c.get(keys[i%entries]); !ok {
+			b.Fatal("expected cache hit")
+		}
+	}
+}
+
+// BenchmarkPvcMaskCache_Get_Sequential measures the sharded cache read path.
+func BenchmarkPvcMaskCache_Get_Sequential(b *testing.B) {
+	benchmarkPvcMaskCacheGet(b, false)
+}
+
+// BenchmarkPvcMaskCache_Get_Parallel measures read throughput and lock contention
+// under concurrent admission traffic.
+func BenchmarkPvcMaskCache_Get_Parallel(b *testing.B) {
+	benchmarkPvcMaskCacheGet(b, true)
+}
+
+func BenchmarkRdmaOwnerCache_HasVerified_Parallel(b *testing.B) {
+	const entries = 1024
+	now := time.Unix(2000, 0)
+	var c rdmaOwnerCache
+	c.now = func() time.Time { return now }
+	keys := make([]rdmaOwnerCacheKey, entries)
+	for i := range entries {
+		keys[i] = rdmaOwnerCacheKey{
+			namespace:  fmt.Sprintf("team-%03d", i%128),
+			apiVersion: "apps/v1",
+			kind:       "Deployment",
+			name:       fmt.Sprintf("deploy-%05d", i),
+			uid:        types.UID(fmt.Sprintf("uid-%05d", i)),
+		}
+		c.markVerified(keys[i])
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			if !c.hasVerified(keys[i%entries]) {
+				b.Fatal("expected cache hit")
+			}
+			i++
+		}
+	})
 }

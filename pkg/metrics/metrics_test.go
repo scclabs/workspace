@@ -365,13 +365,13 @@ func BenchmarkObserveWorkspace_10000(b *testing.B) {
 
 func TestComputeGPUSecondsAccrualAndCardinality(t *testing.T) {
 	const ws = "ws-gpu-seconds"
-	usage := map[GPUUsageKey]int32{{Family: "h800", QueueClass: "OnDemand"}: 2}
+	usage := map[GPUUsageKey]int32{{Family: "h800", QueueClass: "OnDemand", CostCenter: "research"}: 2}
 	AddComputeGPUSeconds(ws, usage, 60)
 	assertMetric(t, "workspace_compute_gpu_seconds_total",
-		map[string]string{"workspace": ws, "family": "h800", "queue_class": "OnDemand"}, 120)
+		map[string]string{"workspace": ws, "family": "h800", "queue_class": "OnDemand", "cost_center": "research"}, 120)
 	AddComputeGPUSeconds(ws, usage, 30)
 	assertMetric(t, "workspace_compute_gpu_seconds_total",
-		map[string]string{"workspace": ws, "family": "h800", "queue_class": "OnDemand"}, 180)
+		map[string]string{"workspace": ws, "family": "h800", "queue_class": "OnDemand", "cost_center": "research"}, 180)
 	DeleteComputeGPUSeconds(ws)
 	if _, ok := gatherMetricValue(t, "workspace_compute_gpu_seconds_total", map[string]string{"workspace": ws}); ok {
 		t.Fatalf("expected GPU-second series removed")
@@ -381,7 +381,7 @@ func TestComputeGPUSecondsAccrualAndCardinality(t *testing.T) {
 	t.Cleanup(func() { SetCardinalityMode(false) })
 	AddComputeGPUSeconds(ws, usage, 10)
 	assertMetric(t, "workspace_compute_gpu_seconds_total",
-		map[string]string{"workspace": ws, "family": "", "queue_class": ""}, 20)
+		map[string]string{"workspace": ws, "family": "", "queue_class": "", "cost_center": ""}, 20)
 	if n := gatherSeriesCount(t, "workspace_compute_gpu_seconds_total"); n != 1 {
 		t.Fatalf("compact mode series = %d, want 1", n)
 	}

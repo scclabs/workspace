@@ -19,6 +19,7 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -93,6 +94,7 @@ func main() {
 	var accountsNamespace, managersNamespace string
 	var kubeAPIQPS float64
 	var kubeAPIBurst, maxConcurrentReconciles int
+	var shardID, shardCount int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
@@ -166,6 +168,10 @@ func main() {
 		"Maximum burst queries to the Kubernetes API server from controller clients.")
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8,
 		"Maximum concurrent reconciles for controllers.")
+	flag.IntVar(&shardID, "shard-id", 0,
+		"Zero-based shard index for horizontal scaling of tenant-scoped controllers.")
+	flag.IntVar(&shardCount, "shard-count", 1,
+		"Total number of shards; tenant namespaces are partitioned by fnv32a(namespace) %% shardCount.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -183,7 +189,17 @@ func main() {
 		}
 	})
 
+	if shardCount < 1 || shardID < 0 || shardID >= shardCount {
+		setupLog.Error(fmt.Errorf("shard-id %d out of range [0,%d)", shardID, shardCount),
+			"Invalid --shard-id/--shard-count flags")
+		os.Exit(1)
+	}
+
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if shardCount > 1 {
+		setupLog.Info("Sharding enabled", "shardID", shardID, "shardCount", shardCount)
+	}
 
 	compactMetrics, err := controller.ParseMetricsCardinality(metricsCardinality)
 	if err != nil {
@@ -328,7 +344,11 @@ func main() {
 		hardwareCatalog = controller.NewClusterHardwareCatalog()
 	}
 	var nodeAccounting *controller.NodeAccountingStore
-	if enabledControllers[controller.NameResourcePool] {
+	// Cluster-global controllers must run on exactly one shard so that
+	// ResourcePool accounting, cohort projection and node hardware probing do not
+	// race across replicas.
+	clusterGlobal := shardID == 0
+	if enabledControllers[controller.NameResourcePool] && clusterGlobal {
 		nodeAccounting = controller.NewNodeAccountingStore()
 	}
 
@@ -374,12 +394,18 @@ func main() {
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
-	if enabledControllers[controller.NameResourcePool] {
+	if enabledControllers[controller.NameResourcePool] && !clusterGlobal {
+		setupLog.Info("Skipping cluster-global controllers on non-zero shard",
+			"shardID", shardID, "shardCount", shardCount,
+			"controllers", "resourcepool,cohort,hardware-probe,PriorityClassInstaller")
+	}
+	if enabledControllers[controller.NameResourcePool] && clusterGlobal {
 		reconcilers[controller.NameResourcePool] = &controller.ResourcePoolReconciler{
 			Client:                  mgr.GetClient(),
 			Config:                  cfg,
 			Recorder:                mgr.GetEventRecorder("workspace-resourcepool"),
 			Accounting:              nodeAccounting,
+			ClusterIndex:            controller.NewClusterStateIndex(),
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 		if kueue {

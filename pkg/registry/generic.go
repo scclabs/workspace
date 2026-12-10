@@ -2,13 +2,14 @@ package registry
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/scclabs/workspace/pkg/httpclient"
 )
 
 // defaultProbeTimeout bounds registry health probes.
@@ -36,6 +37,19 @@ type GenericOptions struct {
 	// ExpiresAt optionally bounds the credential lifetime. Zero means the
 	// credential does not expire, so no rotation is scheduled.
 	ExpiresAt time.Time
+}
+
+// String renders GenericOptions for logs with the pull secret redacted.
+func (o GenericOptions) String() string {
+	return fmt.Sprintf("registry.GenericOptions{PullUsername:%q PullSecret:%q PullCredentialSecret:%q ExpiresAt:%s}",
+		o.PullUsername, redacted(o.PullSecret), o.PullCredentialSecret,
+		o.ExpiresAt.UTC().Format(time.RFC3339))
+}
+
+// GoString renders GenericOptions for %#v with the pull secret redacted.
+func (o GenericOptions) GoString() string {
+	return fmt.Sprintf("registry.GenericOptions{PullUsername:%q, PullSecret:%q, PullCredentialSecret:%q, ExpiresAt:%d}",
+		o.PullUsername, redacted(o.PullSecret), o.PullCredentialSecret, o.ExpiresAt.Unix())
 }
 
 // GenericProvider implements Provider for backends that require no dynamic
@@ -179,14 +193,16 @@ func normalizeProviderEndpoint(cfg Config) (string, string, *http.Client, error)
 	var client *http.Client
 	if cfg.HTTPClient != nil {
 		cp := *cfg.HTTPClient
+		// Refuse redirects even for caller-supplied clients: a 3xx must never
+		// replay the probe (and any bearer credentials) against another origin.
+		cp.CheckRedirect = httpclient.RefuseRedirect
 		client = &cp
 	} else {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		if cfg.Insecure {
-			//nolint:gosec // explicitly configured insecure registry access
-			tr.TLSClientConfig = insecureTLSConfig()
-		}
-		client = &http.Client{Transport: tr, Timeout: defaultProbeTimeout}
+		client = httpclient.NewSafeClient(httpclient.Options{
+			Timeout:               defaultProbeTimeout,
+			MaxResponseBytes:      httpclient.DefaultMaxResponseBytes,
+			InsecureSkipTLSVerify: cfg.Insecure,
+		})
 	}
 	return base, u.Host, client, nil
 }
@@ -210,12 +226,6 @@ func probeRegistry(ctx context.Context, client *http.Client, path string) error 
 	default:
 		return fmt.Errorf("registry %s rejected the probe: status %d", path, resp.StatusCode)
 	}
-}
-
-// insecureTLSConfig returns a TLS config that skips verification, only used when
-// insecure access is explicitly configured.
-func insecureTLSConfig() *tls.Config {
-	return &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit operator opt-in
 }
 
 // Ensure GenericProvider is returned only through the Provider interface.

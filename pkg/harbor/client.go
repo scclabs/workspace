@@ -5,7 +5,6 @@ package harbor
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/scclabs/workspace/pkg/httpclient"
 	"github.com/scclabs/workspace/pkg/registry"
 )
 
@@ -137,19 +137,17 @@ func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 		cp.CheckRedirect = refuseRedirect
 		hc = &cp
 	} else {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.MaxIdleConns = defaultIdleConns
-		tr.MaxIdleConnsPerHost = defaultHostConns
-		tr.MaxConnsPerHost = defaultHostConns
-		if cfg.Insecure {
-			//nolint:gosec // explicitly configured via --harbor-insecure
-			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-		}
-		hc = &http.Client{
-			Transport:     tr,
-			Timeout:       defaultHTTPTimeout,
-			CheckRedirect: refuseRedirect,
-		}
+		hc = httpclient.NewSafeClient(httpclient.Options{
+			Timeout:               defaultHTTPTimeout,
+			MaxIdleConns:          defaultIdleConns,
+			MaxIdleConnsPerHost:   defaultHostConns,
+			MaxConnsPerHost:       defaultHostConns,
+			MaxResponseBytes:      httpclient.DefaultMaxResponseBytes,
+			InsecureSkipTLSVerify: cfg.Insecure,
+		})
+		// Harbor surfaces a typed error instead of the generic 3xx response so
+		// callers can distinguish a redirect attempt from an upstream failure.
+		hc.CheckRedirect = refuseRedirect
 	}
 	return &Client{
 		cfg:          cfg,
@@ -634,9 +632,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (
 		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := httpclient.ReadLimited(resp.Body, httpclient.DefaultMaxResponseBytes)
 	if err != nil {
-		return resp.StatusCode, nil, err
+		// An oversized body is rejected instead of buffered; the truncated
+		// prefix is dropped because Harbor API payloads must be complete JSON.
+		return resp.StatusCode, nil, fmt.Errorf("read harbor response: %w", err)
 	}
 	return resp.StatusCode, data, nil
 }

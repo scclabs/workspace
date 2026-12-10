@@ -283,8 +283,11 @@ type WorkspaceNetworkSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	EgressAllowNamespaces []string `json:"egressAllowNamespaces,omitempty"`
-	// egressMode controls outbound traffic: AllowAll (default), Allowlist, or DenyAll.
-	// +kubebuilder:default=AllowAll
+	// egressMode controls outbound traffic: AllowAll (default when unset), Allowlist, or DenyAll.
+	// It intentionally carries no OpenAPI default: an API-server default would be
+	// applied before template merging and would silently override
+	// WorkspaceTemplate.spec.defaults.network.egressMode. The reconcilers treat an
+	// empty value as AllowAll after merging.
 	// +optional
 	EgressMode EgressMode `json:"egressMode,omitempty"`
 	// egressAllowCIDRs lists outbound IP/CIDR allowlist entries (applied when egressMode is Allowlist).

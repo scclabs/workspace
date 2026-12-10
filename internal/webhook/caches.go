@@ -29,7 +29,33 @@ import (
 const (
 	defaultWebhookCacheMaxEntries = 4096
 	defaultRDMAOwnerCacheTTL      = 2 * time.Second
+
+	// cacheShardCount spreads both webhook caches across independent RWMutex shards.
+	// Admission traffic is dominated by concurrent reads on a small hot key set, so
+	// sharding removes the single-lock convoy that formed under Burst fan-out.
+	cacheShardCount = 16
 )
+
+// webhookShardHasher is an allocation-free FNV-1a accumulator used to pick a cache
+// shard. Keys are hashed field by field so no concatenated key string is allocated.
+type webhookShardHasher uint32
+
+func newWebhookShardHasher() webhookShardHasher {
+	return webhookShardHasher(2166136261)
+}
+
+func (h *webhookShardHasher) write(s string) {
+	v := uint32(*h)
+	for i := 0; i < len(s); i++ {
+		v ^= uint32(s[i])
+		v *= 16777619
+	}
+	*h = webhookShardHasher(v)
+}
+
+func (h webhookShardHasher) shard() int {
+	return int(uint32(h) % cacheShardCount)
+}
 
 type pvcMaskCacheKey struct {
 	namespace string
@@ -37,17 +63,31 @@ type pvcMaskCacheKey struct {
 	rulesKey  string
 }
 
+func (k pvcMaskCacheKey) shard() int {
+	h := newWebhookShardHasher()
+	h.write(k.namespace)
+	h.write(k.claimName)
+	h.write(k.rulesKey)
+	return h.shard()
+}
+
 type pvcMaskCacheEntry struct {
 	matched bool
 	rule    platform.CSIConfigMaskRule
 }
 
+type pvcMaskCacheShard struct {
+	mu      sync.RWMutex
+	entries map[pvcMaskCacheKey]pvcMaskCacheEntry
+}
+
 // pvcMaskCache is a bounded, concurrency-safe cache mapping immutable bound PVCs
-// to their matched CSI config masking rule (or negative match).
+// to their matched CSI config masking rule (or negative match). Reads take a
+// per-shard RLock and return value copies, so hot gets never contend with other
+// shards or allocate.
 type pvcMaskCache struct {
-	mu         sync.RWMutex
 	maxEntries int
-	entries    map[pvcMaskCacheKey]pvcMaskCacheEntry
+	shards     [cacheShardCount]pvcMaskCacheShard
 }
 
 func (c *pvcMaskCache) capLimit() int {
@@ -57,24 +97,42 @@ func (c *pvcMaskCache) capLimit() int {
 	return defaultWebhookCacheMaxEntries
 }
 
+func (c *pvcMaskCache) shardLimit() int {
+	limit := c.capLimit()
+	return (limit + cacheShardCount - 1) / cacheShardCount
+}
+
 func (c *pvcMaskCache) get(key pvcMaskCacheKey) (pvcMaskCacheEntry, bool) {
-	c.mu.RLock()
-	entry, ok := c.entries[key]
-	c.mu.RUnlock()
+	shard := &c.shards[key.shard()]
+	shard.mu.RLock()
+	entry, ok := shard.entries[key]
+	shard.mu.RUnlock()
 	return entry, ok
 }
 
 func (c *pvcMaskCache) set(key pvcMaskCacheKey, entry pvcMaskCacheEntry) {
-	limit := c.capLimit()
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[pvcMaskCacheKey]pvcMaskCacheEntry, 64)
+	shard := &c.shards[key.shard()]
+	limit := c.shardLimit()
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[pvcMaskCacheKey]pvcMaskCacheEntry, 16)
 	}
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= limit {
-		clear(c.entries)
+	if _, exists := shard.entries[key]; !exists && len(shard.entries) >= limit {
+		clear(shard.entries)
 	}
-	c.entries[key] = entry
-	c.mu.Unlock()
+	shard.entries[key] = entry
+	shard.mu.Unlock()
+}
+
+// entryCount reports the bounded number of cached entries across all shards.
+func (c *pvcMaskCache) entryCount() int {
+	var n int
+	for i := range c.shards {
+		c.shards[i].mu.RLock()
+		n += len(c.shards[i].entries)
+		c.shards[i].mu.RUnlock()
+	}
+	return n
 }
 
 func csiRulesFingerprint(rules []platform.CSIConfigMaskRule) string {
@@ -108,15 +166,29 @@ type rdmaOwnerCacheKey struct {
 	uid        types.UID
 }
 
+func (k rdmaOwnerCacheKey) shard() int {
+	h := newWebhookShardHasher()
+	h.write(k.namespace)
+	h.write(k.apiVersion)
+	h.write(k.kind)
+	h.write(k.name)
+	h.write(string(k.uid))
+	return h.shard()
+}
+
+type rdmaOwnerCacheShard struct {
+	mu      sync.RWMutex
+	entries map[rdmaOwnerCacheKey]time.Time
+}
+
 // rdmaOwnerCache is a bounded, short-TTL concurrency-safe cache of verified
 // multi-node RDMA controller owner chains so large JobSet/LWS fan-outs avoid
 // repeating synchronous owner-chain API GETs for every Pod.
 type rdmaOwnerCache struct {
-	mu         sync.RWMutex
 	maxEntries int
 	ttl        time.Duration
 	now        func() time.Time
-	entries    map[rdmaOwnerCacheKey]time.Time
+	shards     [cacheShardCount]rdmaOwnerCacheShard
 }
 
 func (c *rdmaOwnerCache) capLimit() int {
@@ -124,6 +196,11 @@ func (c *rdmaOwnerCache) capLimit() int {
 		return c.maxEntries
 	}
 	return defaultWebhookCacheMaxEntries
+}
+
+func (c *rdmaOwnerCache) shardLimit() int {
+	limit := c.capLimit()
+	return (limit + cacheShardCount - 1) / cacheShardCount
 }
 
 func (c *rdmaOwnerCache) entryTTL() time.Duration {
@@ -142,30 +219,43 @@ func (c *rdmaOwnerCache) currentTime() time.Time {
 
 func (c *rdmaOwnerCache) hasVerified(key rdmaOwnerCacheKey) bool {
 	now := c.currentTime()
-	c.mu.RLock()
-	exp, ok := c.entries[key]
-	c.mu.RUnlock()
+	shard := &c.shards[key.shard()]
+	shard.mu.RLock()
+	exp, ok := shard.entries[key]
+	shard.mu.RUnlock()
 	return ok && now.Before(exp)
 }
 
 func (c *rdmaOwnerCache) markVerified(key rdmaOwnerCacheKey) {
 	now := c.currentTime()
-	limit := c.capLimit()
+	limit := c.shardLimit()
 	exp := now.Add(c.entryTTL())
-	c.mu.Lock()
-	if c.entries == nil {
-		c.entries = make(map[rdmaOwnerCacheKey]time.Time, 64)
+	shard := &c.shards[key.shard()]
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[rdmaOwnerCacheKey]time.Time, 16)
 	}
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= limit {
-		for k, v := range c.entries {
+	if _, exists := shard.entries[key]; !exists && len(shard.entries) >= limit {
+		for k, v := range shard.entries {
 			if !now.Before(v) {
-				delete(c.entries, k)
+				delete(shard.entries, k)
 			}
 		}
-		if len(c.entries) >= limit {
-			clear(c.entries)
+		if len(shard.entries) >= limit {
+			clear(shard.entries)
 		}
 	}
-	c.entries[key] = exp
-	c.mu.Unlock()
+	shard.entries[key] = exp
+	shard.mu.Unlock()
+}
+
+// entryCount reports the bounded number of cached entries across all shards.
+func (c *rdmaOwnerCache) entryCount() int {
+	var n int
+	for i := range c.shards {
+		c.shards[i].mu.RLock()
+		n += len(c.shards[i].entries)
+		c.shards[i].mu.RUnlock()
+	}
+	return n
 }
