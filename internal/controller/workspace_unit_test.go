@@ -1767,10 +1767,20 @@ sharedResources:
 		Config:    loader,
 		Recorder:  rec,
 	}
+	syncRec := &NamespaceSyncReconciler{
+		Client:            c,
+		APIReader:         c,
+		Config:            loader,
+		Recorder:          rec,
+		PlatformNamespace: "workspace-system",
+	}
 
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "shared-ws"}}
 	if _, err := r.Reconcile(t.Context(), req); err != nil {
 		t.Fatalf("Reconcile shared resources: %v", err)
+	}
+	if _, err := syncRec.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("NamespaceSyncReconciler initial reconcile: %v", err)
 	}
 
 	// Verify mirrored ConfigMap.
@@ -1824,6 +1834,9 @@ sharedResources:
 	if _, err := r.Reconcile(t.Context(), req); err != nil {
 		t.Fatalf("Reconcile update shared ConfigMap: %v", err)
 	}
+	if _, err := syncRec.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("NamespaceSyncReconciler update shared ConfigMap: %v", err)
+	}
 	_ = c.Get(t.Context(), types.NamespacedName{Namespace: "shared-ws", Name: "corp-ca"}, mirroredCM)
 	if mirroredCM.Data["ca.crt"] != "CERT-V2" {
 		t.Fatalf("mirrored ConfigMap not updated: %+v", mirroredCM.Data)
@@ -1838,6 +1851,9 @@ sharedResources:
 	loader.Invalidate()
 	if _, err := r.Reconcile(t.Context(), req); err != nil {
 		t.Fatalf("Reconcile prune shared resources: %v", err)
+	}
+	if _, err := syncRec.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("NamespaceSyncReconciler prune shared resources: %v", err)
 	}
 	if err := c.Get(t.Context(), types.NamespacedName{Namespace: "shared-ws", Name: "corp-ca"}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected stale shared ConfigMap pruned, got err=%v", err)
@@ -1969,16 +1985,27 @@ security:
 		ws, &v1.NamespaceQuota{}, &v1.NamespaceNetwork{}, &v1.NamespaceQueue{},
 	).WithObjects(objs...).Build()
 	rec := events.NewFakeRecorder(32)
+	loader := &platform.Loader{Reader: c, Namespace: "workspace-system"}
 	r := &WorkspaceReconciler{
 		Client:    c,
 		APIReader: c,
 		Scheme:    s,
-		Config:    &platform.Loader{Reader: c, Namespace: "workspace-system"},
+		Config:    loader,
 		Recorder:  rec,
+	}
+	syncRec := &NamespaceSyncReconciler{
+		Client:            c,
+		APIReader:         c,
+		Config:            loader,
+		Recorder:          rec,
+		PlatformNamespace: "workspace-system",
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "safe-ws"}}
 	if _, err := r.Reconcile(t.Context(), req); err != nil {
 		t.Fatalf("Reconcile: %v", err)
+	}
+	if _, err := syncRec.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("NamespaceSyncReconciler: %v", err)
 	}
 
 	for _, blockedName := range []string{
@@ -2011,6 +2038,9 @@ security:
 	}
 	if _, err := r.Reconcile(t.Context(), req); err != nil {
 		t.Fatalf("Reconcile after revoking shareable: %v", err)
+	}
+	if _, err := syncRec.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("NamespaceSyncReconciler after revoking shareable: %v", err)
 	}
 	if err := c.Get(t.Context(), types.NamespacedName{Namespace: "safe-ws", Name: "cross-ns-shareable"}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected previously mirrored secret pruned after shareable label removed, got err=%v", err)

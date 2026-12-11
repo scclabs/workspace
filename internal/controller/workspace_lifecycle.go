@@ -287,7 +287,7 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 
 	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared)
 	desired := &corev1.Namespace{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: kindNamespace},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        ns,
 			Labels:      labels,
@@ -333,6 +333,7 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 	}
 	labels[naming.LabelWebhookMutate] = valueTrue
 	labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
+	labels[naming.LabelSyncShared] = valueTrue
 	if r.Kueue {
 		labels[naming.LabelKueueManaged] = valueTrue
 	}
@@ -439,8 +440,10 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		}
 	}
 
-	if err := r.finalizeRegistryWithOptions(ctx, ws, ns, adopted || retainPolicy); err != nil {
-		return false, err
+	if r.RegistryDisabled {
+		if err := r.finalizeRegistryWithOptions(ctx, ws, ns, adopted || retainPolicy); err != nil {
+			return false, err
+		}
 	}
 	if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
 		return false, err
@@ -478,6 +481,8 @@ func workspaceChildObjects(ns string) []client.Object {
 		&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}},
+		&v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}},
+		&v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}},
 	}
 }
 
@@ -498,6 +503,12 @@ func (r *WorkspaceReconciler) deleteFinalizeChildren(
 	}
 	if !r.StorageDisabled && !retainPolicy {
 		children = append(children, &v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	}
+	if !r.RegistryDisabled && !isNilRegistryProvider(r.Harbor) {
+		children = append(children, &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}})
+	}
+	if !r.ObservabilityDisabled {
+		children = append(children, &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}})
 	}
 	allGone := true
 	for _, child := range children {
@@ -624,6 +635,7 @@ func (r *WorkspaceReconciler) cleanupRetainedNamespace(
 		naming.LabelDefaultMaxExecTimeOnDemand,
 		naming.LabelDefaultMaxExecTimeSpot,
 		naming.LabelObservabilityEnabled,
+		naming.LabelSyncShared,
 	} {
 		delete(cur.Labels, k)
 	}

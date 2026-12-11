@@ -45,6 +45,7 @@ const (
 	NameRegistry      = "registry"
 	NameObservability = "observability"
 	NameStorage       = "storage"
+	NameSync          = "sync"
 
 	// MetricsCardinalityFull exports all per-family workspace/queue gauges.
 	MetricsCardinalityFull = "full"
@@ -62,6 +63,7 @@ var allControllerNames = []string{
 	NameRegistry,
 	NameObservability,
 	NameStorage,
+	NameSync,
 }
 
 // DefaultControllersCSV returns all supported controller module names joined by commas.
@@ -114,8 +116,8 @@ func ParseControllers(raw string, flagSet, enableResourcePool bool) (map[string]
 		enabled[name] = true
 	}
 	if enabled[NameWorkspace] {
-		// Workspace is a composite controller delegating network, quota, and queue
-		// reconciliation to the corresponding atomic Namespace* controllers.
+		// Workspace is a composite controller delegating network, quota, queue,
+		// and storage reconciliation to the corresponding atomic Namespace* controllers.
 		enabled[NameNetwork] = true
 		enabled[NameQuota] = true
 		enabled[NameQueue] = true
@@ -174,7 +176,7 @@ func BuildManagerCacheOptions(
 		// Only operator-projected claims are watched; tenant claims stay out of the cache.
 		byObject[&corev1.PersistentVolumeClaim{}] = managed
 	}
-	if enabledControllers[NameRegistry] || enabledControllers[NameWorkspace] {
+	if enabledControllers[NameRegistry] || enabledControllers[NameWorkspace] || enabledControllers[NameSync] {
 		// Keep Secret .Data untouched for managed registry credentials and mirroring;
 		// platformNamespace source secrets are read via APIReader or platform cache without stripping.
 		byObject[&corev1.Secret{}] = managed

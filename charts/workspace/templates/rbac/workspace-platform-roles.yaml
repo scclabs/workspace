@@ -9,6 +9,7 @@
 {{- $rbScopePolicyName := include "workspace.resourceName" (dict "suffix" "platform-rb-scope-policy" "context" $) }}
 {{- $adoptScopePolicyName := include "workspace.resourceName" (dict "suffix" "adopt-scope-policy" "context" $) }}
 {{- $modularScopePolicyName := include "workspace.resourceName" (dict "suffix" "modular-scope-policy" "context" $) }}
+{{- $namespacedChildGuardPolicyName := include "workspace.resourceName" (dict "suffix" "namespaced-child-guard" "context" $) }}
 {{- $trustedCtrlNS := (include "workspace.trustedControllerNamespacesData" . | fromJson).items }}
 {{- $platformCfg := (.Values.platform | default dict).config | default dict }}
 {{- $userReservedNS := ($platformCfg.network | default dict).reservedNamespaces | default list }}
@@ -344,7 +345,7 @@ spec:
     - apiGroups: ["workspace.scclabs.dev"]
       apiVersions: ["v1alpha1"]
       operations: ["CREATE", "UPDATE", "DELETE"]
-      resources: ["namespacenetworks", "namespacequotas", "namespacequeues", "namespaceaccesses"]
+      resources: ["namespacenetworks", "namespacequotas", "namespacequeues", "namespaceaccesses", "namespacestorages", "namespaceregistries", "namespaceobservabilities"]
   matchConditions:
   - name: is-platform-manager
     expression: >-
@@ -355,7 +356,7 @@ spec:
       {{- end }})
   variables:
   - name: targetNS
-    expression: "request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name"
+    expression: "request.operation == 'DELETE' ? (has(oldObject.metadata.namespace) && oldObject.metadata.namespace != '' ? oldObject.metadata.namespace : oldObject.metadata.name) : (has(object.metadata.namespace) && object.metadata.namespace != '' ? object.metadata.namespace : object.metadata.name)"
   validations:
   - expression: >-
       request.operation == 'DELETE' ||
@@ -377,6 +378,13 @@ spec:
         !(has(s.name) && (string(s.name).startsWith('system:') || string(s.name).startsWith('kubeadm:'))))
     message: "NamespaceAccess spec.subjects must not bind reserved system:* or kubeadm:* subjects"
     reason: Forbidden
+  - expression: >-
+      request.operation == 'DELETE' || object.kind != 'NamespaceQueue' ||
+      (request.operation == 'CREATE' ? !has(dyn(object).spec.billing) :
+       (has(dyn(object).spec.billing) == has(dyn(oldObject).spec.billing) &&
+        (!has(dyn(object).spec.billing) || dyn(object).spec.billing == dyn(oldObject).spec.billing)))
+    message: "only cluster administrators may set or modify NamespaceQueue spec.billing"
+    reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -389,5 +397,63 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   policyName: {{ $modularScopePolicyName }}
+  validationActions: ["Deny"]
+---
+# Protect Workspace-owned namespaced child CRs (NamespaceRegistry, NamespaceObservability)
+# and privileged NamespaceRegistry fields from tenant or non-admin modification.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $namespacedChildGuardPolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["workspace.scclabs.dev"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE", "DELETE"]
+      resources: ["namespaceregistries", "namespaceobservabilities"]
+  matchConditions:
+  - name: not-manager-or-cluster-admin
+    expression: >-
+      request.userInfo.username != '{{ $managerSA }}' &&
+      !(request.userInfo.groups.exists(g, g in [{{ include "workspace.clusterAdminGroupsCEL" . }}]))
+      {{- if (include "workspace.clusterAdminUsersCEL" .) }} &&
+      !(request.userInfo.username in [{{ include "workspace.clusterAdminUsersCEL" . }}])
+      {{- end }}
+  validations:
+  - expression: >-
+      (request.operation == 'CREATE' || !(has(oldObject.metadata.ownerReferences) && oldObject.metadata.ownerReferences.exists(o, o.kind == 'Workspace'))) &&
+      (request.operation == 'DELETE' || !(has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o, o.kind == 'Workspace')))
+    message: "Workspace-owned NamespaceRegistry and NamespaceObservability resources are managed by their parent Workspace"
+    reason: Forbidden
+  - expression: >-
+      request.operation == 'DELETE' || object.kind != 'NamespaceRegistry' ||
+      !has(dyn(object).spec) || (
+        (!has(dyn(object).spec.pushSecret) || dyn(object).spec.pushSecret != 'CompanionBuildNamespace') &&
+        (!has(dyn(object).spec.project) || dyn(object).spec.project == '') &&
+        (!has(dyn(object).spec.allowAdopt) || !dyn(object).spec.allowAdopt) &&
+        (!has(dyn(object).spec.storageQuota)) &&
+        (!has(dyn(object).spec.oidcAdminGroup) || dyn(object).spec.oidcAdminGroup == '')
+      )
+    message: "privileged NamespaceRegistry fields (CompanionBuildNamespace, project, allowAdopt, storageQuota, oidcAdminGroup) are restricted to cluster administrators and the Workspace controller"
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "namespaced-child-guard-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $namespacedChildGuardPolicyName }}
   validationActions: ["Deny"]
 {{- end }}

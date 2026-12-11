@@ -44,6 +44,62 @@ import (
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
+func (r *WorkspaceReconciler) prepareNamespacedChildAnnotations(
+	ctx context.Context,
+	ws *v1.Workspace,
+	ns, name string,
+	adopted bool,
+	kind string,
+	probe client.Object,
+) (map[string]string, error) {
+	err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, probe)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ctrlRef := metav1.GetControllerOf(probe)
+	if ctrlRef != nil && (ctrlRef.Kind != naming.OwnerKindWorkspace || ctrlRef.Name != ws.Name) {
+		return nil, &childConflictError{
+			msg: fmt.Sprintf("%s %s/%s is already controlled by %s/%s", kind, ns, name, ctrlRef.Kind, ctrlRef.Name),
+		}
+	}
+	if ctrlRef == nil {
+		if !adopted {
+			return nil, &childConflictError{
+				msg: fmt.Sprintf("standalone %s %s/%s already exists; set adoptExistingNamespace=true or delete it first", kind, ns, name),
+			}
+		}
+		return map[string]string{naming.AnnotationPreExistingChild: valueTrue}, nil
+	}
+	if probe.GetAnnotations()[naming.AnnotationPreExistingChild] == valueTrue {
+		return map[string]string{naming.AnnotationPreExistingChild: valueTrue}, nil
+	}
+	return nil, nil
+}
+
+func workspaceNamespacedChildObjectMeta(ws *v1.Workspace, ns, name string, anns map[string]string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name:            name,
+		Namespace:       ns,
+		Labels:          workspaceLabels(ws),
+		Annotations:     anns,
+		OwnerReferences: []metav1.OwnerReference{workspaceOwnerRef(ws)},
+	}
+}
+
+func isWorkspaceBudgetSuspended(ws *v1.Workspace) bool {
+	if ws == nil || ws.Spec.Billing == nil || ws.Spec.Billing.Budget == nil || ws.Status.Billing == nil {
+		return false
+	}
+	if ws.Status.Billing.BudgetState != budgetStateExceeded {
+		return false
+	}
+	action := ws.Spec.Billing.Budget.ExceededAction
+	return action == v1.BudgetExceededSuspendHold || action == v1.BudgetExceededSuspendHoldAndDrain
+}
+
 func (r *WorkspaceReconciler) prepareChildAnnotations(
 	ctx context.Context,
 	ws *v1.Workspace,
@@ -168,6 +224,19 @@ func (r *WorkspaceReconciler) reconcileChildStatusOnly(
 		return false, true, err
 	}
 
+	optReady, handled, err := r.reconcileOptionalChildStatusOnly(ctx, ws, cfg, ns)
+	if err != nil || !handled {
+		return false, handled, err
+	}
+
+	allReady := quotaReady && netReady && queueReady && optReady
+	metrics.ObserveWorkspace(ws.Name, allReady, guaranteedByFamily)
+	return allReady, true, nil
+}
+
+func (r *WorkspaceReconciler) reconcileOptionalChildStatusOnly(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+) (bool, bool, error) {
 	accessReady := true
 	if ws.Spec.Access == nil {
 		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionAccess)
@@ -204,15 +273,34 @@ func (r *WorkspaceReconciler) reconcileChildStatusOnly(
 		storageReady = r.aggregateStorageStatus(ws, liveStorage)
 	}
 
-	obsSt, _, err := projectObservabilityStatus(ctx, r.metricsTenantReader(), r.restMapper(), cfg, ns)
-	if err != nil {
-		return false, true, err
+	if !r.ObservabilityDisabled && shouldProjectChildObservability(ws, cfg) {
+		liveObs := &v1.NamespaceObservability{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: singletonCRName}, liveObs); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, false, nil
+			}
+			return false, true, err
+		}
+		r.aggregateObservabilityStatus(ws, cfg, ns, liveObs)
+	} else {
+		obsSt, _, err := projectObservabilityStatus(ctx, r.metricsTenantReader(), r.restMapper(), cfg, ns)
+		if err != nil {
+			return false, true, err
+		}
+		ws.Status.Observability = obsSt
 	}
-	ws.Status.Observability = obsSt
 
-	allReady := quotaReady && netReady && queueReady && accessReady && storageReady
-	metrics.ObserveWorkspace(ws.Name, allReady, guaranteedByFamily)
-	return allReady, true, nil
+	if !isNilRegistryProvider(r.Harbor) && !r.RegistryDisabled {
+		liveReg := &v1.NamespaceRegistry{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: singletonCRName}, liveReg); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, false, nil
+			}
+			return false, true, err
+		}
+		r.aggregateRegistryStatus(ws, liveReg)
+	}
+	return accessReady && storageReady, true, nil
 }
 
 func (r *WorkspaceReconciler) reconcileWorkspace(
@@ -230,18 +318,21 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 			return false, effectiveSuspend, 0, err
 		}
 	}
-	if err := r.ensureCSIMaskConfigMaps(ctx, ws, cfg, ns); err != nil {
-		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "MaskConfigMapFailed", err.Error())
-		return false, effectiveSuspend, 0, err
-	}
 	if err := r.ensurePlatformClientRoleBinding(ctx, ws, ns); err != nil {
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "RoleBindingFailed", err.Error())
 		return false, effectiveSuspend, 0, err
 	}
-	sharedRequeue, err := r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared)
-	if err != nil {
-		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "SharedResourcesFailed", err.Error())
-		return false, effectiveSuspend, 0, err
+	var sharedRequeue time.Duration
+	if r.SyncDisabled {
+		if err := r.ensureCSIMaskConfigMaps(ctx, ws, cfg, ns); err != nil {
+			setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "MaskConfigMapFailed", err.Error())
+			return false, effectiveSuspend, 0, err
+		}
+		sharedRequeue, err = r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared)
+		if err != nil {
+			setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "SharedResourcesFailed", err.Error())
+			return false, effectiveSuspend, 0, err
+		}
 	}
 	setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, "Provisioned", "namespace "+ns+" is ready")
 
@@ -295,14 +386,12 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, 0, err
 	}
 
-	obsSt, _, err := projectObservabilityStatus(ctx, r.metricsTenantReader(), r.restMapper(), cfg, ns)
-	if err != nil {
+	if err := r.reconcileChildObservability(ctx, ws, cfg, ns, adopted); err != nil {
 		return false, effectiveSuspend, 0, err
 	}
-	ws.Status.Observability = obsSt
 
 	// Registry runs last so a Harbor outage never blocks queue projection.
-	regRequeue, err := r.reconcileRegistryWithConfig(ctx, ws, orig, cfg, ns)
+	regRequeue, err := r.reconcileChildRegistry(ctx, ws, orig, cfg, ns, adopted)
 	if err != nil {
 		return false, effectiveSuspend, 0, err
 	}
@@ -413,6 +502,16 @@ func (r *WorkspaceReconciler) aggregateQueueStatus(ws *v1.Workspace, live *v1.Na
 	} else {
 		ws.Status.AllocatedGPUs = nil
 	}
+	if live.Status.Billing != nil {
+		ws.Status.Billing = live.Status.Billing.DeepCopy()
+	} else {
+		ws.Status.Billing = nil
+	}
+	if budgetCond := meta.FindStatusCondition(live.Status.Conditions, naming.ConditionBudgetWarning); budgetCond != nil {
+		setCondition(ws, naming.ConditionBudgetWarning, budgetCond.Status, budgetCond.Reason, budgetCond.Message)
+	} else {
+		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionBudgetWarning)
+	}
 
 	readyCond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady)
 	queueCond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionQueues)
@@ -442,6 +541,9 @@ func (r *WorkspaceReconciler) reconcileChildQueue(
 		Suspend:       effectiveSuspend,
 		SuspendPolicy: ws.Spec.SuspendPolicy,
 		ResourcePools: ws.Spec.ResourcePools,
+	}
+	if ws.Spec.Billing != nil {
+		spec.Billing = ws.Spec.Billing.DeepCopy()
 	}
 	guaranteedByFamily := workspaceGuaranteedByFamily(ws)
 	if ws.Spec.Compute != nil {
@@ -628,8 +730,160 @@ func observabilityStatus(cfg *platform.Config, ns string) *v1.WorkspaceObservabi
 	return st
 }
 
+func shouldProjectChildObservability(ws *v1.Workspace, cfg *platform.Config) bool {
+	if ws != nil && ws.Spec.Observability != nil {
+		return true
+	}
+	if cfg == nil {
+		return false
+	}
+	if cfg.Integrations.MetricsTenant {
+		return true
+	}
+	o := cfg.Observability
+	return o.MetricsGatewayURL != "" || o.LogsGatewayURL != "" || o.GrafanaURL != ""
+}
+
+func (r *WorkspaceReconciler) aggregateObservabilityStatus(
+	ws *v1.Workspace, cfg *platform.Config, ns string, live *v1.NamespaceObservability,
+) {
+	if live == nil {
+		ws.Status.Observability = observabilityStatus(cfg, ns)
+		return
+	}
+	if live.Status.ObservedGeneration == live.Generation && live.Status.Phase != "" {
+		st := live.Status.WorkspaceObservabilityStatus
+		if st != (v1.WorkspaceObservabilityStatus{}) {
+			ws.Status.Observability = &st
+		} else {
+			ws.Status.Observability = nil
+		}
+		if cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady); cond != nil {
+			setCondition(ws, v1.ConditionObservability, cond.Status, cond.Reason, cond.Message)
+		}
+		return
+	}
+	ws.Status.Observability = observabilityStatus(cfg, ns)
+	setCondition(ws, v1.ConditionObservability, metav1.ConditionFalse, "Reconciling",
+		"waiting for NamespaceObservability to reconcile")
+}
+
+func (r *WorkspaceReconciler) reconcileChildObservability(
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string, adopted bool,
+) error {
+	if r.ObservabilityDisabled || !shouldProjectChildObservability(ws, cfg) {
+		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionObservability)
+		obsSt, _, err := projectObservabilityStatus(ctx, r.metricsTenantReader(), r.restMapper(), cfg, ns)
+		if err != nil {
+			return err
+		}
+		ws.Status.Observability = obsSt
+		return nil
+	}
+	anns, err := r.prepareNamespacedChildAnnotations(
+		ctx, ws, ns, singletonCRName, adopted, naming.OwnerKindNamespaceObservability, &v1.NamespaceObservability{},
+	)
+	if err != nil {
+		return err
+	}
+	var spec v1.NamespaceObservabilitySpec
+	if ws.Spec.Observability != nil {
+		spec = *ws.Spec.Observability.DeepCopy()
+	}
+	desired := &v1.NamespaceObservability{
+		TypeMeta:   metav1.TypeMeta{APIVersion: v1.GroupVersion.String(), Kind: naming.OwnerKindNamespaceObservability},
+		ObjectMeta: workspaceNamespacedChildObjectMeta(ws, ns, singletonCRName, anns),
+		Spec:       spec,
+	}
+	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
+		return fmt.Errorf("apply NamespaceObservability %s/%s: %w", ns, singletonCRName, err)
+	}
+	live := &v1.NamespaceObservability{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: singletonCRName}, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.aggregateObservabilityStatus(ws, cfg, ns, nil)
+			return nil
+		}
+		return err
+	}
+	r.aggregateObservabilityStatus(ws, cfg, ns, live)
+	return nil
+}
+
+func (r *WorkspaceReconciler) aggregateRegistryStatus(ws *v1.Workspace, live *v1.NamespaceRegistry) {
+	if live == nil {
+		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "Reconciling",
+			"waiting for NamespaceRegistry to reconcile")
+		return
+	}
+	if live.Status.ObservedGeneration == live.Generation && live.Status.Phase != "" {
+		st := live.Status.WorkspaceRegistryStatus
+		ws.Status.Registry = &st
+		if cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady); cond != nil {
+			setCondition(ws, v1.ConditionRegistry, cond.Status, cond.Reason, cond.Message)
+		}
+		return
+	}
+	setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "Reconciling",
+		"waiting for NamespaceRegistry to reconcile")
+}
+
+func (r *WorkspaceReconciler) reconcileChildRegistry(
+	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string, adopted bool,
+) (time.Duration, error) {
+	if isNilRegistryProvider(r.Harbor) {
+		return 0, nil
+	}
+	if r.RegistryDisabled {
+		return r.reconcileRegistryWithConfig(ctx, ws, orig, cfg, ns)
+	}
+	anns, err := r.prepareNamespacedChildAnnotations(
+		ctx, ws, ns, singletonCRName, adopted, naming.OwnerKindNamespaceRegistry, &v1.NamespaceRegistry{},
+	)
+	if err != nil {
+		return 0, err
+	}
+	t := true
+	spec := v1.NamespaceRegistrySpec{
+		AttachToDefaultSA: &t,
+		PushSecret:        v1.PushSecretCompanionBuildNamespace,
+		DeletionPolicy:    v1.DeletionRetain,
+	}
+	if ws.Spec.Registry != nil {
+		spec.Enabled = ws.Spec.Registry.Enabled
+		spec.Project = ws.Spec.Registry.Project
+		if ws.Spec.Registry.StorageQuota != nil {
+			q := ws.Spec.Registry.StorageQuota.DeepCopy()
+			spec.StorageQuota = &q
+		}
+		spec.AllowAdopt = ws.Spec.Registry.AllowAdopt
+		spec.OIDCAdminGroup = ws.Spec.Registry.OIDCAdminGroup
+		if ws.Spec.Registry.DeletionPolicy != "" {
+			spec.DeletionPolicy = ws.Spec.Registry.DeletionPolicy
+		}
+	}
+	desired := &v1.NamespaceRegistry{
+		TypeMeta:   metav1.TypeMeta{APIVersion: v1.GroupVersion.String(), Kind: naming.OwnerKindNamespaceRegistry},
+		ObjectMeta: workspaceNamespacedChildObjectMeta(ws, ns, singletonCRName, anns),
+		Spec:       spec,
+	}
+	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
+		return 0, fmt.Errorf("apply NamespaceRegistry %s/%s: %w", ns, singletonCRName, err)
+	}
+	live := &v1.NamespaceRegistry{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: singletonCRName}, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.aggregateRegistryStatus(ws, nil)
+			return 0, nil
+		}
+		return 0, err
+	}
+	r.aggregateRegistryStatus(ws, live)
+	return 0, nil
+}
+
 func (r *WorkspaceReconciler) detachOwnedChild(ctx context.Context, wsName string, obj client.Object) error {
-	err := r.Get(ctx, types.NamespacedName{Name: obj.GetName()}, obj)
+	err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return nil
 	}
@@ -664,14 +918,14 @@ func (r *WorkspaceReconciler) patchDetachChild(ctx context.Context, wsName strin
 }
 
 func (r *WorkspaceReconciler) ownedChildExists(ctx context.Context, wsName string, obj client.Object) bool {
-	if err := r.Get(ctx, types.NamespacedName{Name: obj.GetName()}, obj); err != nil {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
 		return false
 	}
 	return ownedByWorkspace(obj, wsName)
 }
 
 func (r *WorkspaceReconciler) deleteOwnedChild(ctx context.Context, wsName string, obj client.Object, detachPreExisting bool) (bool, error) {
-	err := r.Get(ctx, types.NamespacedName{Name: obj.GetName()}, obj)
+	err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return true, nil
 	}
@@ -760,8 +1014,21 @@ func childStatusChanged(oldObj, newObj client.Object) bool {
 			o.Status.LocalQueue != n.Status.LocalQueue ||
 			findConditionTuple(o.Status.Conditions, v1.ConditionReady) != findConditionTuple(n.Status.Conditions, v1.ConditionReady) ||
 			findConditionTuple(o.Status.Conditions, v1.ConditionQueues) != findConditionTuple(n.Status.Conditions, v1.ConditionQueues) ||
+			findConditionTuple(o.Status.Conditions, naming.ConditionBudgetWarning) != findConditionTuple(n.Status.Conditions, naming.ConditionBudgetWarning) ||
 			!equality.Semantic.DeepEqual(o.Status.Queues, n.Status.Queues) ||
-			!equality.Semantic.DeepEqual(o.Status.AllocatedGPUs, n.Status.AllocatedGPUs)
+			!equality.Semantic.DeepEqual(o.Status.AllocatedGPUs, n.Status.AllocatedGPUs) ||
+			!equality.Semantic.DeepEqual(o.Status.Billing, n.Status.Billing)
+	case *v1.NamespaceRegistry:
+		n, ok := newObj.(*v1.NamespaceRegistry)
+		return !ok || o.Status.ObservedGeneration != n.Status.ObservedGeneration ||
+			findConditionTuple(o.Status.Conditions, v1.ConditionReady) != findConditionTuple(n.Status.Conditions, v1.ConditionReady) ||
+			!equality.Semantic.DeepEqual(o.Status.WorkspaceRegistryStatus, n.Status.WorkspaceRegistryStatus)
+	case *v1.NamespaceObservability:
+		n, ok := newObj.(*v1.NamespaceObservability)
+		return !ok || o.Status.ObservedGeneration != n.Status.ObservedGeneration ||
+			o.Status.Phase != n.Status.Phase ||
+			findConditionTuple(o.Status.Conditions, v1.ConditionReady) != findConditionTuple(n.Status.Conditions, v1.ConditionReady) ||
+			!equality.Semantic.DeepEqual(o.Status.WorkspaceObservabilityStatus, n.Status.WorkspaceObservabilityStatus)
 	default:
 		return true
 	}

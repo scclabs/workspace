@@ -353,8 +353,10 @@ func main() {
 	}
 
 	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
-	if enabledControllers[controller.NameWorkspace] {
-		sharedSecretCache, cacheErr := cache.New(mgr.GetConfig(), cache.Options{
+	var sharedSecretCache cache.Cache
+	if enabledControllers[controller.NameSync] || enabledControllers[controller.NameWorkspace] {
+		var cacheErr error
+		sharedSecretCache, cacheErr = cache.New(mgr.GetConfig(), cache.Options{
 			Scheme: mgr.GetScheme(),
 			Mapper: mgr.GetRESTMapper(),
 			ByObject: map[client.Object]cache.ByObject{
@@ -375,6 +377,8 @@ func main() {
 			setupLog.Error(addErr, "Failed to register shared Secret watch cache")
 			os.Exit(1)
 		}
+	}
+	if enabledControllers[controller.NameWorkspace] {
 		reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
 			Client:                  mgr.GetClient(),
 			APIReader:               mgr.GetAPIReader(),
@@ -386,9 +390,26 @@ func main() {
 			Kueue:                   kueue,
 			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
 			AccessDisabled:          !enabledControllers[controller.NameAccess],
+			StorageDisabled:         !enabledControllers[controller.NameStorage],
+			RegistryDisabled:        !enabledControllers[controller.NameRegistry],
+			ObservabilityDisabled:   !enabledControllers[controller.NameObservability],
+			SyncDisabled:            !enabledControllers[controller.NameSync],
 			Harbor:                  regProvider,
 			PlatformClientSA:        platformClientSA,
 			PlatformClientNamespace: platform.Namespace(),
+			AccountsNamespace:       accountsNamespace,
+			ManagersNamespace:       managersNamespace,
+			MaxConcurrentReconciles: maxConcurrentReconciles,
+		}
+	}
+	if enabledControllers[controller.NameSync] {
+		reconcilers[controller.NameSync] = &controller.NamespaceSyncReconciler{
+			Client:                  mgr.GetClient(),
+			APIReader:               mgr.GetAPIReader(),
+			Config:                  cfg,
+			Recorder:                mgr.GetEventRecorder("workspace-sync"),
+			SharedSecretCache:       sharedSecretCache,
+			PlatformNamespace:       platform.Namespace(),
 			AccountsNamespace:       accountsNamespace,
 			ManagersNamespace:       managersNamespace,
 			MaxConcurrentReconciles: maxConcurrentReconciles,

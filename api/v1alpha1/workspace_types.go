@@ -644,6 +644,10 @@ type WorkspaceSpec struct {
 	// registry configures Harbor project provisioning, storage quota, and ownership policy.
 	// +optional
 	Registry *WorkspaceRegistrySpec `json:"registry,omitempty"`
+	// observability optionally configures NamespaceObservability defaults (grafanaRole, rotateID)
+	// projected to the Workspace-owned NamespaceObservability/default singleton.
+	// +optional
+	Observability *NamespaceObservabilitySpec `json:"observability,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
 	// purged, unless a volume sets its own expiry. Defaults to the platform setting.
 	// +optional
@@ -731,14 +735,15 @@ type WorkspaceStatus struct {
 
 // Condition types of a Workspace.
 const (
-	ConditionReady     = "Ready"
-	ConditionNamespace = "NamespaceReady"
-	ConditionQuota     = "QuotaReady"
-	ConditionNetwork   = "NetworkIsolationReady"
-	ConditionQueues    = "QueuesProjected"
-	ConditionRegistry  = "RegistryReady"
-	ConditionAccess    = "AccessReady"
-	ConditionExpired   = "Expired"
+	ConditionReady         = "Ready"
+	ConditionNamespace     = "NamespaceReady"
+	ConditionQuota         = "QuotaReady"
+	ConditionNetwork       = "NetworkIsolationReady"
+	ConditionQueues        = "QueuesProjected"
+	ConditionRegistry      = "RegistryReady"
+	ConditionObservability = "ObservabilityReady"
+	ConditionAccess        = "AccessReady"
+	ConditionExpired       = "Expired"
 )
 
 // +kubebuilder:object:root=true

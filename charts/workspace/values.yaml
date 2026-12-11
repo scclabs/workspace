@@ -81,6 +81,8 @@ controllers:
   registry: true
   observability: true
   storage: true
+  # null inherits controllers.workspace.
+  sync: null
 
 ## String to partially override chart.fullname template (will maintain the release name)
 ##

@@ -66,6 +66,11 @@ spec:
               NamespaceRegistrySpec configures self-service Harbor project provisioning
               for the Namespace containing this singleton resource (metadata.name == "default").
             properties:
+              allowAdopt:
+                description: |-
+                  allowAdopt permits binding to an existing Harbor project that does not carry
+                  this namespace's ownership label. Restricted to cluster admins and Workspace controller.
+                type: boolean
               attachToDefaultSA:
                 description: |-
                   attachToDefaultSA appends the managed pull Secret to the Namespace's default
@@ -80,16 +85,54 @@ spec:
                 - Retain
                 - Delete
                 type: string
+              enabled:
+                description: |-
+                  enabled toggles Harbor project and credential provisioning for this namespace.
+                  Defaults to true when omitted.
+                type: boolean
+              oidcAdminGroup:
+                description: |-
+                  oidcAdminGroup optionally names a Harbor OIDC user group to grant ProjectAdmin
+                  access on this Harbor project. Restricted to cluster admins and Workspace controller.
+                maxLength: 255
+                type: string
+              project:
+                description: |-
+                  project optionally overrides the Harbor project name.
+                  Empty defaults to the operator projectPrefix + metadata.namespace.
+                  Immutable once set or left empty. Restricted to cluster admins and Workspace controller.
+                maxLength: 255
+                minLength: 2
+                pattern: ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$
+                type: string
+                x-kubernetes-validations:
+                - message: spec.project must not use the reserved name library
+                  rule: self != 'library'
               pushSecret:
                 default: None
                 description: |-
-                  pushSecret controls whether a push robot Secret is written into the same Namespace.
-                  Defaults to None.
+                  pushSecret controls whether a push robot Secret is provisioned and where it is placed.
+                  Defaults to None. CompanionBuildNamespace is restricted to cluster admins and Workspace controller.
                 enum:
                 - None
                 - SameNamespace
+                - CompanionBuildNamespace
                 type: string
+              storageQuota:
+                anyOf:
+                - type: integer
+                - type: string
+                description: |-
+                  storageQuota optionally caps Harbor project storage usage (e.g. "200Gi").
+                  Empty uses the operator default (--harbor-storage-quota-bytes).
+                  Restricted to cluster admins and Workspace controller.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
             type: object
+            x-kubernetes-validations:
+            - message: spec.project is immutable
+              rule: has(oldSelf.project) == has(self.project) && (!has(self.project)
+                || oldSelf.project == self.project)
           status:
             description: NamespaceRegistryStatus defines the observed state of NamespaceRegistry.
             properties:

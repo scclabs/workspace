@@ -479,7 +479,7 @@ func (r *WorkspaceReconciler) ensureBuildNamespace(
 	}
 
 	if _, err := applyIfChanged(ctx, r.Client, &corev1.Namespace{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: kindNamespace},
 		ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: buildNamespaceLabels(ws)},
 	}); err != nil {
 		return fmt.Errorf("apply build Namespace: %w", err)
