@@ -21,22 +21,19 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// TemplateSyncPolicy controls whether a Workspace re-applies WorkspaceTemplate
-// defaults when the referenced template changes.
-// +kubebuilder:validation:Enum=Once;Continuous
+// TemplateSyncPolicy controls how a Workspace applies WorkspaceTemplate defaults.
+// +kubebuilder:validation:Enum=Once
 type TemplateSyncPolicy string
 
 const (
 	// TemplateSyncOnce applies template defaults at creation and then stops tracking
 	// the template, protecting existing production tenants from template edits (default).
 	TemplateSyncOnce TemplateSyncPolicy = "Once"
-	// TemplateSyncContinuous re-merges template defaults whenever the template changes.
-	TemplateSyncContinuous TemplateSyncPolicy = "Continuous"
 )
 
 // WorkspaceTemplateRef references a cluster-scoped WorkspaceTemplate whose defaults
-// are merged into this Workspace.
-// +kubebuilder:validation:XValidation:rule="!has(self.syncPolicy) || size(self.syncPolicy) == 0 || self.syncPolicy in ['Once', 'Continuous']",message="templateRef.syncPolicy must be Once or Continuous"
+// are merged once into this Workspace.
+// +kubebuilder:validation:XValidation:rule="!has(self.syncPolicy) || size(self.syncPolicy) == 0 || self.syncPolicy == 'Once'",message="templateRef.syncPolicy must be Once"
 type WorkspaceTemplateRef struct {
 	// name is the WorkspaceTemplate name (DNS-1123 subdomain).
 	// +required
@@ -44,8 +41,7 @@ type WorkspaceTemplateRef struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
 	Name string `json:"name"`
-	// syncPolicy selects whether template defaults are applied once (default) or
-	// re-merged continuously whenever the template changes.
+	// syncPolicy selects template sync semantics (Once).
 	// +kubebuilder:default=Once
 	// +optional
 	SyncPolicy TemplateSyncPolicy `json:"syncPolicy,omitempty"`

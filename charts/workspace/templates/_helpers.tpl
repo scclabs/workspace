@@ -392,7 +392,7 @@ true
 
 {{- define "workspace.controllersCSV" -}}
 {{- $enabled := list -}}
-{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "access" "registry" "observability" "storage" "sync" -}}
+{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "access" "registry" "storage" "sync" -}}
 {{-   if eq (include "workspace.controllerEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}

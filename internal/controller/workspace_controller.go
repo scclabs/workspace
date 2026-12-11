@@ -49,7 +49,6 @@ import (
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/registry"
 )
 
 const (
@@ -120,12 +119,10 @@ type WorkspaceReconciler struct {
 	StorageDisabled bool
 	// RegistryDisabled is true when the NamespaceRegistry controller is disabled via --controllers.
 	RegistryDisabled bool
-	// ObservabilityDisabled is true when the NamespaceObservability controller is disabled via --controllers.
-	ObservabilityDisabled bool
+	// RegistryEnabled is true when Harbor integration is configured on the operator.
+	RegistryEnabled bool
 	// SyncDisabled is true when the NamespaceSync controller is disabled via --controllers.
 	SyncDisabled bool
-	// Harbor optionally provisions workspace Harbor projects and dual-slot pull/push robot Secrets.
-	Harbor registry.Provider
 	// PlatformClientSA optionally names the legacy static platform ServiceAccount
 	// merged into workspace-platform-managers inside each managed Workspace namespace.
 	PlatformClientSA        string
@@ -136,29 +133,23 @@ type WorkspaceReconciler struct {
 	ManagersNamespace string
 	// MaxConcurrentReconciles optionally overrides worker concurrency.
 	MaxConcurrentReconciles int
-	// BillingSampleInterval optionally overrides the steady-state requeue cadence
-	// used to accrue spec.billing usage. Defaults to one minute.
-	BillingSampleInterval time.Duration
 	// SharedSecretCache optionally supplies a namespace+shareable-label-scoped cache
 	// for watching platform sharedResources source Secrets without widening the main Secret cache.
 	SharedSecretCache cache.Cache
 	// Now overrides time.Now in tests.
 	Now func() time.Time
 
-	configGen            atomic.Uint64
-	stateMu              sync.Mutex
-	syncState            map[string]workspaceSyncState
-	billingSampleAt      map[string]time.Time
-	registryOIDCGroup    map[string]string
-	sharedCMKeys         map[types.NamespacedName]struct{}
-	sharedSecretKeys     map[types.NamespacedName]struct{}
-	metricsTenantWatched bool
+	configGen        atomic.Uint64
+	stateMu          sync.Mutex
+	syncState        map[string]workspaceSyncState
+	sharedCMKeys     map[types.NamespacedName]struct{}
+	sharedSecretKeys map[types.NamespacedName]struct{}
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses;namespacestorages;namespaceregistries;namespaceobservabilities,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses;namespacestorages;namespaceregistries,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspacetemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
@@ -266,7 +257,6 @@ func (r *WorkspaceReconciler) markStatusOnly(wsName string) {
 func (r *WorkspaceReconciler) clearWorkspaceState(wsName string) {
 	r.stateMu.Lock()
 	delete(r.syncState, wsName)
-	delete(r.registryOIDCGroup, wsName)
 	r.stateMu.Unlock()
 }
 
@@ -297,7 +287,7 @@ func (r *WorkspaceReconciler) consumeStatusOnly(ws *v1.Workspace, effectiveSuspe
 		!meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNamespace) {
 		return false
 	}
-	if !isNilRegistryProvider(r.Harbor) {
+	if r.RegistryEnabled && !r.RegistryDisabled {
 		if ws.Status.Registry == nil ||
 			(ws.Status.Registry.Phase != registryPhaseReady && ws.Status.Registry.Phase != registryPhaseDisabled) {
 			return false
@@ -332,7 +322,6 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.clearWorkspaceState(req.Name)
-			r.clearBillingSample(req.Name)
 			deleteWorkspaceMetrics(req.Name)
 			return ctrl.Result{}, nil
 		}
@@ -347,7 +336,6 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if !ws.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
 			r.clearWorkspaceState(ws.Name)
-			r.clearBillingSample(ws.Name)
 			deleteWorkspaceMetrics(ws.Name)
 			return ctrl.Result{}, nil
 		}
@@ -356,7 +344,6 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			return ctrl.Result{RequeueAfter: time.Second}, err
 		}
 		r.clearWorkspaceState(ws.Name)
-		r.clearBillingSample(ws.Name)
 		deleteWorkspaceMetrics(ws.Name)
 		controllerutil.RemoveFinalizer(ws, naming.FinalizerWorkspace)
 		return ctrl.Result{}, r.Update(ctx, ws)
@@ -415,7 +402,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if allChildrenReady {
 		setCondition(ws, v1.ConditionReady, metav1.ConditionTrue, phaseReady, "")
-		if effectiveSuspend || isWorkspaceBudgetSuspended(ws) {
+		if effectiveSuspend {
 			ws.Status.Phase = phaseSuspended
 			if orig.Status.Phase != phaseSuspended {
 				recordEventf(r.Recorder, ws, corev1.EventTypeNormal, phaseSuspended, "Suspend",
@@ -532,7 +519,6 @@ func apply(ctx context.Context, c client.Client, obj client.Object) error {
 func deleteWorkspaceMetrics(name string) {
 	metrics.DeleteWorkspace(name)
 	metrics.DeleteExpired(name)
-	metrics.DeleteBudgetUtilization(name)
 	metrics.DeleteComputeGPUSeconds(name)
 }
 
@@ -653,12 +639,6 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	childHandler := r.childWatchHandler()
 	childPred := builder.WithPredicates(workspaceChildWatchPredicate())
-	templateChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-		if o == nil {
-			return nil
-		}
-		return r.workspacesUsingTemplate(ctx, mgr.GetClient(), o.GetName())
-	})
 
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.Workspace{}, builder.WithPredicates(specOrDeletionPredicate)).
@@ -674,11 +654,7 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if !r.RegistryDisabled {
 		b = b.Watches(&v1.NamespaceRegistry{}, childHandler, childPred)
 	}
-	if !r.ObservabilityDisabled {
-		b = b.Watches(&v1.NamespaceObservability{}, childHandler, childPred)
-	}
 	b = b.
-		Watches(&v1.WorkspaceTemplate{}, templateChanged, builder.WithPredicates(templateGenerationPredicate)).
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
 		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
 		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS)))
@@ -697,25 +673,6 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		} else {
 			b = b.Watches(&corev1.Secret{}, allWorkspacesFull, builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
 		}
-	}
-
-	if r.ObservabilityDisabled && initCfg != nil && initCfg.Integrations.MetricsTenant && metricsTenantInstalled(r.restMapper()) {
-		byMetricsTenant := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-			if o.GetNamespace() == "" {
-				return nil
-			}
-			nsObj := &corev1.Namespace{}
-			if err := mgr.GetClient().Get(ctx, types.NamespacedName{Name: o.GetNamespace()}, nsObj); err != nil {
-				return nil
-			}
-			if wsName := nsObj.Labels[naming.LabelWorkspace]; wsName != "" {
-				r.markStatusOnly(wsName)
-				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: wsName}}}
-			}
-			return nil
-		})
-		b = b.Watches(metricsTenantObject(), byMetricsTenant, builder.WithPredicates(metricsTenantPredicate(false)))
-		r.metricsTenantWatched = true
 	}
 
 	return b.

@@ -1,0 +1,182 @@
+package platform
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const defaultCacheTTL = 15 * time.Second
+
+// Namespace returns the platform namespace from WORKSPACE_NAMESPACE or the default.
+func Namespace() string {
+	if ns := os.Getenv("WORKSPACE_NAMESPACE"); ns != "" {
+		return ns
+	}
+	return DefaultNamespace
+}
+
+// Load reads the platform ConfigMap, returning default Parse(nil) config if the ConfigMap is absent.
+func Load(ctx context.Context, c client.Reader, namespace string) (*Config, error) {
+	cm := &corev1.ConfigMap{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ConfigMapName}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return Parse(nil)
+		}
+		return nil, fmt.Errorf("get platform config %s/%s: %w", namespace, ConfigMapName, err)
+	}
+	return Parse([]byte(cm.Data[ConfigKey]))
+}
+
+type cachedConfig struct {
+	cfg             *Config
+	resourceVersion string
+	notFound        bool
+	fetchedAt       time.Time
+}
+
+type refreshCall struct {
+	done chan struct{}
+	cfg  *Config
+	err  error
+}
+
+// Loader caches the platform config using a lock-free atomic fast path,
+// ResourceVersion short-circuiting, and single-flight slow-path refresh.
+type Loader struct {
+	Reader    client.Reader
+	Namespace string
+	// TTL optionally overrides the default 15s cache lifetime when positive.
+	TTL time.Duration
+
+	cache     atomic.Pointer[cachedConfig]
+	refreshMu sync.Mutex
+	inFlight  *refreshCall
+	gen       uint64
+}
+
+func (l *Loader) ttl() time.Duration {
+	if l.TTL > 0 {
+		return l.TTL
+	}
+	return defaultCacheTTL
+}
+
+// Get returns the cached config via a lock-free atomic fast path, reloading it
+// at most once per TTL (default 15 seconds) via single-flight refresh.
+func (l *Loader) Get(ctx context.Context) (*Config, error) {
+	if snap := l.cache.Load(); snap != nil && snap.cfg != nil && time.Since(snap.fetchedAt) < l.ttl() {
+		return snap.cfg, nil
+	}
+	return l.refresh(ctx)
+}
+
+func (l *Loader) refresh(ctx context.Context) (*Config, error) {
+	for {
+		l.refreshMu.Lock()
+		if snap := l.cache.Load(); snap != nil && snap.cfg != nil && time.Since(snap.fetchedAt) < l.ttl() {
+			l.refreshMu.Unlock()
+			return snap.cfg, nil
+		}
+		if call := l.inFlight; call != nil {
+			l.refreshMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err == nil {
+					return call.cfg, nil
+				}
+				if ctx.Err() == nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) {
+					continue
+				}
+				return nil, call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		startGen := l.gen
+		prevSnap := l.cache.Load()
+		call := &refreshCall{done: make(chan struct{})}
+		l.inFlight = call
+		l.refreshMu.Unlock()
+
+		nextSnap, err := l.fetch(ctx, prevSnap)
+		if err == nil {
+			call.cfg = nextSnap.cfg
+		} else {
+			call.err = err
+		}
+
+		l.refreshMu.Lock()
+		if err == nil && l.gen == startGen {
+			l.cache.Store(nextSnap)
+		}
+		if l.inFlight == call {
+			l.inFlight = nil
+		}
+		close(call.done)
+		l.refreshMu.Unlock()
+
+		if err != nil {
+			return nil, err
+		}
+		return nextSnap.cfg, nil
+	}
+}
+
+func (l *Loader) fetch(ctx context.Context, prev *cachedConfig) (*cachedConfig, error) {
+	cm := &corev1.ConfigMap{}
+	err := l.Reader.Get(ctx, types.NamespacedName{Namespace: l.Namespace, Name: ConfigMapName}, cm)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			if prev != nil && prev.notFound && prev.cfg != nil {
+				return &cachedConfig{cfg: prev.cfg, notFound: true, fetchedAt: time.Now()}, nil
+			}
+			cfg, parseErr := Parse(nil)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			return &cachedConfig{cfg: cfg, notFound: true, fetchedAt: time.Now()}, nil
+		}
+		return nil, fmt.Errorf("get platform config %s/%s: %w", l.Namespace, ConfigMapName, err)
+	}
+	if prev != nil && !prev.notFound && prev.cfg != nil &&
+		cm.ResourceVersion != "" && cm.ResourceVersion == prev.resourceVersion {
+		return &cachedConfig{
+			cfg:             prev.cfg,
+			resourceVersion: cm.ResourceVersion,
+			fetchedAt:       time.Now(),
+		}, nil
+	}
+	cfg, err := Parse([]byte(cm.Data[ConfigKey]))
+	if err != nil {
+		return nil, err
+	}
+	return &cachedConfig{
+		cfg:             cfg,
+		resourceVersion: cm.ResourceVersion,
+		fetchedAt:       time.Now(),
+	}, nil
+}
+
+// Invalidate drops the cached config so that the next Get reads the ConfigMap
+// again immediately instead of waiting for the cache TTL to expire.
+func (l *Loader) Invalidate() {
+	if l == nil {
+		return
+	}
+	l.refreshMu.Lock()
+	l.gen++
+	l.inFlight = nil
+	l.cache.Store(nil)
+	l.refreshMu.Unlock()
+}

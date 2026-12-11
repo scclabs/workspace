@@ -45,7 +45,6 @@ var (
 	webhookLabels      = []string{labelWebhook, labelResult, labelReason}
 	modularReadyLabels = []string{labelKind, labelName}
 	expiredLabels      = []string{labelWorkspace, labelStage}
-	idleReaperLabels   = []string{labelNamespace, labelAction}
 	gpuSecondsLabels   = []string{labelWorkspace, labelFamily, labelQueueClass, labelCostCenter}
 
 	cohortPhases = []string{"Ready", "Degraded", "Oversubscribed"}
@@ -61,26 +60,6 @@ const (
 )
 
 var expiredStages = []string{ExpiredStageSuspended, ExpiredStageRetentionExpired}
-
-// Stages reported by workspace_budget_utilization_ratio consumers.
-const (
-	// BudgetStateWithinBudget means consumption is below the warning threshold.
-	BudgetStateWithinBudget = "WithinBudget"
-	// BudgetStateWarning means consumption crossed warningThresholdPercent.
-	BudgetStateWarning = "Warning"
-	// BudgetStateExceeded means consumption reached or exceeded the budget limit.
-	BudgetStateExceeded = "Exceeded"
-)
-
-// Idle reaper action label values for workspace_idle_reaper_actions_total.
-const (
-	IdleActionWarn  = "Warn"
-	IdleActionEvict = "Evict"
-	// IdleActionSkip counts samples the reaper refused to act on because the
-	// metrics backend failed or returned no series for the namespace. Skips are
-	// recorded separately so a monitoring outage never looks like idleness.
-	IdleActionSkip = "Skip"
-)
 
 // CohortFlavorMetric carries one hardware flavor's cohort capacity breakdown for Prometheus export.
 type CohortFlavorMetric struct {
@@ -134,20 +113,10 @@ var (
 		Help: "Cumulative GPU-seconds consumed by a Workspace, by hardware family and queue class.",
 	}, gpuSecondsLabels)
 
-	budgetUtilizationRatio = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "workspace_budget_utilization_ratio",
-		Help: "Consumed budget as a ratio of limitGPUHours for a Workspace.",
-	}, workspaceLabels)
-
 	workspaceExpired = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "workspace_expired",
 		Help: "Whether a Workspace reached the given expiry stage (1) or not (0).",
 	}, expiredLabels)
-
-	idleReaperActionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "workspace_idle_reaper_actions_total",
-		Help: "Total idle GPU reaper warnings and evictions by namespace and action.",
-	}, idleReaperLabels)
 
 	workspaceGuaranteedGPUs = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "workspace_compute_guaranteed_gpus",
@@ -255,9 +224,7 @@ func init() {
 		poolGPUHotSpare,
 		poolUnhealthyNodes,
 		computeGPUSecondsTotal,
-		budgetUtilizationRatio,
 		workspaceExpired,
-		idleReaperActionsTotal,
 		workspaceGuaranteedGPUs,
 		workspaceReady,
 		cohortInvariantHeld,
@@ -374,21 +341,6 @@ func DeleteComputeGPUSeconds(workspace string) {
 	computeGPUSecondsTotal.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
 }
 
-// ObserveBudgetUtilization records consumed/limit budget ratio for a Workspace.
-// Ratios outside [0,1] are clamped so a misconfigured budget never breaks queries.
-func ObserveBudgetUtilization(workspace string, ratio float64) {
-	if workspace == "" {
-		return
-	}
-	ratio = max(0, min(ratio, 1))
-	budgetUtilizationRatio.WithLabelValues(workspace).Set(ratio)
-}
-
-// DeleteBudgetUtilization removes the budget ratio series for a deleted Workspace.
-func DeleteBudgetUtilization(workspace string) {
-	budgetUtilizationRatio.DeleteLabelValues(workspace)
-}
-
 // ObserveExpired sets the workspace_expired gauge for one expiry stage.
 func ObserveExpired(workspace, stage string, expired bool) {
 	if workspace == "" || stage == "" {
@@ -408,19 +360,6 @@ func ObserveExpiredState(workspace string, stages map[string]bool) {
 // DeleteExpired removes all expiry-stage series for a deleted Workspace.
 func DeleteExpired(workspace string) {
 	workspaceExpired.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
-}
-
-// IncIdleReaperAction counts one idle reaper decision for a namespace.
-func IncIdleReaperAction(namespace, action string) {
-	if namespace == "" || action == "" {
-		return
-	}
-	idleReaperActionsTotal.WithLabelValues(namespace, action).Inc()
-}
-
-// DeleteIdleReaperActions removes idle reaper counters for a deleted NamespaceQueue.
-func DeleteIdleReaperActions(namespace string) {
-	idleReaperActionsTotal.DeletePartialMatch(prometheus.Labels{labelNamespace: namespace})
 }
 
 // ObserveWorkspace records readiness and guaranteed GPU quotas for one Workspace,

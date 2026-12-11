@@ -365,20 +365,13 @@ var _ = Describe("Modular Namespace CRD CEL validation", func() {
 		}).Should(Succeed())
 	})
 
-	It("enforces singleton name 'default' on NamespaceRegistry and NamespaceObservability", func() {
+	It("enforces singleton name 'default' on NamespaceRegistry", func() {
 		badReg := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
 			"kind":       "NamespaceRegistry",
 			"metadata":   map[string]any{"name": "not-default", "namespace": configNamespace},
 		}}
 		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badReg))).To(BeTrue())
-
-		badObs := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceObservability",
-			"metadata":   map[string]any{"name": "not-default", "namespace": configNamespace},
-		}}
-		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badObs))).To(BeTrue())
 	})
 
 	It("keeps Workspace spec.adoptExistingNamespace immutable", func() {

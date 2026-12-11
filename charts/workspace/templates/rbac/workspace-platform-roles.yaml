@@ -345,7 +345,7 @@ spec:
     - apiGroups: ["workspace.scclabs.dev"]
       apiVersions: ["v1alpha1"]
       operations: ["CREATE", "UPDATE", "DELETE"]
-      resources: ["namespacenetworks", "namespacequotas", "namespacequeues", "namespaceaccesses", "namespacestorages", "namespaceregistries", "namespaceobservabilities"]
+      resources: ["namespacenetworks", "namespacequotas", "namespacequeues", "namespaceaccesses", "namespacestorages", "namespaceregistries"]
   matchConditions:
   - name: is-platform-manager
     expression: >-
@@ -417,7 +417,7 @@ spec:
     - apiGroups: ["workspace.scclabs.dev"]
       apiVersions: ["v1alpha1"]
       operations: ["CREATE", "UPDATE", "DELETE"]
-      resources: ["namespaceregistries", "namespaceobservabilities"]
+      resources: ["namespaceregistries"]
   matchConditions:
   - name: not-manager-or-cluster-admin
     expression: >-
@@ -430,7 +430,7 @@ spec:
   - expression: >-
       (request.operation == 'CREATE' || !(has(oldObject.metadata.ownerReferences) && oldObject.metadata.ownerReferences.exists(o, o.kind == 'Workspace'))) &&
       (request.operation == 'DELETE' || !(has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o, o.kind == 'Workspace')))
-    message: "Workspace-owned NamespaceRegistry and NamespaceObservability resources are managed by their parent Workspace"
+    message: "Workspace-owned NamespaceRegistry resources are managed by their parent Workspace"
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' || object.kind != 'NamespaceRegistry' ||

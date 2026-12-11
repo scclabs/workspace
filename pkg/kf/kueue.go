@@ -76,7 +76,6 @@ type ClusterQueueOptions struct {
 	ReclaimWithinCohort        string
 	BorrowWithinCohortPolicy   string
 	BorrowMaxPriorityThreshold *int32
-	AdmissionChecks            []string
 	ExtraResources             []string
 	GPUResources               []string
 	OwnerReferences            []any
@@ -454,18 +453,6 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 	if opts.FairSharingWeight != nil && *opts.FairSharingWeight > 0 {
 		spec[keyFairSharing] = map[string]any{
 			keyWeight: strconv.Itoa(int(*opts.FairSharingWeight)),
-		}
-	}
-	if len(opts.AdmissionChecks) > 0 {
-		checks := make([]any, 0, len(opts.AdmissionChecks))
-		for _, name := range opts.AdmissionChecks {
-			if name == "" {
-				continue
-			}
-			checks = append(checks, map[string]any{naming.KeyName: name})
-		}
-		if len(checks) > 0 {
-			spec["admissionChecks"] = checks
 		}
 	}
 	if opts.Suspend {

@@ -36,16 +36,15 @@ import (
 
 // Controller module names accepted by --controllers.
 const (
-	NameWorkspace     = "workspace"
-	NameResourcePool  = "resourcepool"
-	NameNetwork       = "network"
-	NameQuota         = "quota"
-	NameQueue         = "queue"
-	NameAccess        = "access"
-	NameRegistry      = "registry"
-	NameObservability = "observability"
-	NameStorage       = "storage"
-	NameSync          = "sync"
+	NameWorkspace    = "workspace"
+	NameResourcePool = "resourcepool"
+	NameNetwork      = "network"
+	NameQuota        = "quota"
+	NameQueue        = "queue"
+	NameAccess       = "access"
+	NameRegistry     = "registry"
+	NameStorage      = "storage"
+	NameSync         = "sync"
 
 	// MetricsCardinalityFull exports all per-family workspace/queue gauges.
 	MetricsCardinalityFull = "full"
@@ -61,7 +60,6 @@ var allControllerNames = []string{
 	NameQueue,
 	NameAccess,
 	NameRegistry,
-	NameObservability,
 	NameStorage,
 	NameSync,
 }

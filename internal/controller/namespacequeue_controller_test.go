@@ -796,18 +796,6 @@ func TestNamespaceQueueProjectsJobTTLAdmissionChecksAndActiveSchedule(t *testing
 					GuaranteedGPUs: 4,
 				}},
 				DefaultJobTTLSecondsAfterFinished: &ttl,
-				AdmissionChecks:                   []string{"provisioning-request"},
-				Schedules: []v1.QuotaScheduleWindow{{
-					Name:     "business-hours",
-					Cron:     "0 9 * * *",
-					Duration: metav1.Duration{Duration: 8 * time.Hour},
-					Timezone: "UTC",
-					Guarantees: []v1.WorkspaceComputeQuota{{
-						GPUModel:       "h800",
-						RDMA:           true,
-						GuaranteedGPUs: 16,
-					}},
-				}},
 			},
 		},
 	}
@@ -819,7 +807,6 @@ func TestNamespaceQueueProjectsJobTTLAdmissionChecksAndActiveSchedule(t *testing
 		WithObjects(ns, nq, readyTestH800Node("h800-track-c-1")).
 		Build()
 
-	activeAt := time.Date(2026, 3, 2, 10, 0, 0, 0, time.UTC)
 	r := &NamespaceQueueReconciler{
 		Client:              c,
 		APIReader:           c,
@@ -827,10 +814,8 @@ func TestNamespaceQueueProjectsJobTTLAdmissionChecksAndActiveSchedule(t *testing
 		Recorder:            events.NewFakeRecorder(16),
 		Kueue:               true,
 		ResourcePoolEnabled: true,
-		Now:                 func() time.Time { return activeAt },
 	}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: nsName}})
-	if err != nil {
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: nsName}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
 
@@ -842,41 +827,8 @@ func TestNamespaceQueueProjectsJobTTLAdmissionChecksAndActiveSchedule(t *testing
 		t.Fatalf("default-job-ttl label = %q, want 3600", got)
 	}
 
-	gotNQ := &v1.NamespaceQueue{}
-	if err := c.Get(context.Background(), types.NamespacedName{Name: nsName}, gotNQ); err != nil {
-		t.Fatal(err)
-	}
-	if gotNQ.Status.ActiveSchedule != "business-hours" {
-		t.Fatalf("status.activeSchedule = %q, want business-hours", gotNQ.Status.ActiveSchedule)
-	}
-
 	odCQ := &unstructured.Unstructured{}
 	odCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
-	if err := c.Get(context.Background(), types.NamespacedName{
-		Name: naming.QueueClusterQueue(nsName, naming.OndemandQueueName),
-	}, odCQ); err != nil {
-		t.Fatal(err)
-	}
-	checks, _, _ := unstructured.NestedSlice(odCQ.Object, "spec", "admissionChecks")
-	if len(checks) != 1 {
-		t.Fatalf("admissionChecks = %v, want one entry", checks)
-	}
-	if name, _, _ := unstructured.NestedString(checks[0].(map[string]any), "name"); name != "provisioning-request" {
-		t.Fatalf("admissionChecks[0].name = %q", name)
-	}
-	if quota := h800NominalQuota(t, odCQ); quota != "16" {
-		t.Fatalf("h800-rdma nominalQuota = %q, want active window value 16", quota)
-	}
-
-	if res.RequeueAfter <= 0 {
-		t.Fatalf("RequeueAfter = %v, want next schedule transition", res.RequeueAfter)
-	}
-
-	// Outside the window the baseline guarantees and the cleared TTL label must return.
-	r.Now = func() time.Time { return activeAt.Add(12 * time.Hour) }
-	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: nsName}}); err != nil {
-		t.Fatalf("Reconcile outside window: %v", err)
-	}
 	if err := c.Get(context.Background(), types.NamespacedName{
 		Name: naming.QueueClusterQueue(nsName, naming.OndemandQueueName),
 	}, odCQ); err != nil {

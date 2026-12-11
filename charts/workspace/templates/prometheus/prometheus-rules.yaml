@@ -99,12 +99,4 @@ spec:
       annotations:
         summary: "ResourcePool {{ "{{ $labels.pool }}" }} has hardware-unhealthy nodes"
         description: "ResourcePool {{ "{{ $labels.pool }}" }} currently excludes {{ "{{ $value }}" }} node(s) due to unhealthy hardware conditions or labels."
-    - alert: WorkspaceBudgetExceeded
-      expr: workspace_budget_utilization_ratio >= 1
-      for: 5m
-      labels:
-        severity: warning
-      annotations:
-        summary: "Workspace {{ "{{ $labels.workspace }}" }} exceeded its GPU-hour budget"
-        description: "Workspace {{ "{{ $labels.workspace }}" }} has reached {{ "{{ $value | humanizePercentage }}" }} of its configured GPU-hour budget."
 {{- end }}

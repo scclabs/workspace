@@ -35,25 +35,11 @@ rules:
   - ""
   resources:
   - persistentvolumes
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - pods
   verbs:
   - get
   - list
-  - patch
   - watch
-- apiGroups:
-  - ""
-  resources:
-  - pods/eviction
-  verbs:
-  - create
 - apiGroups:
   - ""
   resources:
@@ -126,17 +112,6 @@ rules:
   - update
   - watch
 - apiGroups:
-  - obs.scclabs.dev
-  resources:
-  - metricstenants
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:
   - workspace-admin
@@ -182,7 +157,6 @@ rules:
   - instancetypes
   - namespaceaccesses
   - namespacenetworks
-  - namespaceobservabilities
   - namespacequeues
   - namespacequotas
   - namespaceregistries
@@ -215,7 +189,6 @@ rules:
   resources:
   - namespaceaccesses/status
   - namespacenetworks/status
-  - namespaceobservabilities/status
   - namespacequeues/status
   - namespacequotas/status
   - namespaceregistries/status

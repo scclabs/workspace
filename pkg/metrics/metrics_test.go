@@ -388,21 +388,7 @@ func TestComputeGPUSecondsAccrualAndCardinality(t *testing.T) {
 	DeleteComputeGPUSeconds(ws)
 }
 
-func TestBudgetUtilizationClampsAndDeletes(t *testing.T) {
-	const ws = "ws-budget"
-	ObserveBudgetUtilization(ws, 1.5)
-	assertMetric(t, "workspace_budget_utilization_ratio", map[string]string{"workspace": ws}, 1)
-	ObserveBudgetUtilization(ws, -0.2)
-	assertMetric(t, "workspace_budget_utilization_ratio", map[string]string{"workspace": ws}, 0)
-	ObserveBudgetUtilization(ws, 0.65)
-	assertMetric(t, "workspace_budget_utilization_ratio", map[string]string{"workspace": ws}, 0.65)
-	DeleteBudgetUtilization(ws)
-	if _, ok := gatherMetricValue(t, "workspace_budget_utilization_ratio", map[string]string{"workspace": ws}); ok {
-		t.Fatalf("expected budget ratio series removed")
-	}
-}
-
-func TestExpiredStagesAndIdleReaperCounters(t *testing.T) {
+func TestExpiredStages(t *testing.T) {
 	const ws = "ws-expired"
 	ObserveExpiredState(ws, map[string]bool{ExpiredStageSuspended: true})
 	assertMetric(t, "workspace_expired",
@@ -413,19 +399,6 @@ func TestExpiredStagesAndIdleReaperCounters(t *testing.T) {
 	if _, ok := gatherMetricValue(t, "workspace_expired",
 		map[string]string{"workspace": ws, "stage": ExpiredStageSuspended}); ok {
 		t.Fatalf("expected expired stage series removed")
-	}
-
-	const ns = "ns-idle-counters"
-	IncIdleReaperAction(ns, IdleActionWarn)
-	IncIdleReaperAction(ns, IdleActionWarn)
-	IncIdleReaperAction(ns, IdleActionEvict)
-	assertMetric(t, "workspace_idle_reaper_actions_total",
-		map[string]string{"namespace": ns, "action": IdleActionWarn}, 2)
-	assertMetric(t, "workspace_idle_reaper_actions_total",
-		map[string]string{"namespace": ns, "action": IdleActionEvict}, 1)
-	DeleteIdleReaperActions(ns)
-	if n := gatherSeriesCount(t, "workspace_idle_reaper_actions_total"); n != 0 {
-		t.Fatalf("expected idle reaper series removed, got %d", n)
 	}
 }
 

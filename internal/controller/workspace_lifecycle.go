@@ -31,8 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/kf"
@@ -42,8 +40,11 @@ import (
 	"github.com/scclabs/workspace/pkg/template"
 )
 
-func (r *WorkspaceReconciler) isWorkspaceExpired(ws *v1.Workspace) bool {
-	return ws != nil && ws.Spec.ExpiresAt != nil && !r.now().Before(ws.Spec.ExpiresAt.Time)
+func (r *WorkspaceReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 const (
@@ -337,10 +338,6 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 	if r.Kueue {
 		labels[naming.LabelKueueManaged] = valueTrue
 	}
-	effectiveSuspend := ws.Spec.Suspend || r.isWorkspaceExpired(ws)
-	if cfg != nil && cfg.Integrations.MetricsTenant && !effectiveSuspend {
-		labels[naming.LabelObservabilityEnabled] = valueTrue
-	}
 	if !adopted {
 		if cfg.PodSecurity.Enforce != "" {
 			labels["pod-security.kubernetes.io/enforce"] = cfg.PodSecurity.Enforce
@@ -440,11 +437,6 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		}
 	}
 
-	if r.RegistryDisabled {
-		if err := r.finalizeRegistryWithOptions(ctx, ws, ns, adopted || retainPolicy); err != nil {
-			return false, err
-		}
-	}
 	if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
 		return false, err
 	}
@@ -482,7 +474,6 @@ func workspaceChildObjects(ns string) []client.Object {
 		&v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}},
-		&v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}},
 	}
 }
 
@@ -504,11 +495,8 @@ func (r *WorkspaceReconciler) deleteFinalizeChildren(
 	if !r.StorageDisabled && !retainPolicy {
 		children = append(children, &v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}})
 	}
-	if !r.RegistryDisabled && !isNilRegistryProvider(r.Harbor) {
+	if !r.RegistryDisabled && r.RegistryEnabled {
 		children = append(children, &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}})
-	}
-	if !r.ObservabilityDisabled {
-		children = append(children, &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}})
 	}
 	allGone := true
 	for _, child := range children {
@@ -653,35 +641,4 @@ func (r *WorkspaceReconciler) cleanupRetainedNamespace(
 		return nil
 	}
 	return client.IgnoreNotFound(r.Patch(ctx, cur, client.MergeFrom(orig)))
-}
-
-// templateGenerationPredicate reacts to WorkspaceTemplate default changes.
-var templateGenerationPredicate = predicate.GenerationChangedPredicate{}
-
-// workspacesUsingTemplate enqueues Continuous-sync workspaces referencing the
-// changed WorkspaceTemplate. Once-sync workspaces keep their applied defaults.
-func (r *WorkspaceReconciler) workspacesUsingTemplate(
-	ctx context.Context, c client.Reader, name string,
-) []reconcile.Request {
-	list := &v1.WorkspaceList{}
-	if err := c.List(ctx, list, client.MatchingFields{IndexTemplateRefName: name}); err != nil {
-		// Field index unavailable (e.g. unit tests): fall back to a full scan.
-		list = &v1.WorkspaceList{}
-		if err := c.List(ctx, list); err != nil {
-			return nil
-		}
-	}
-	out := make([]reconcile.Request, 0, len(list.Items))
-	for i := range list.Items {
-		ws := &list.Items[i]
-		if ws.Spec.TemplateRef == nil || ws.Spec.TemplateRef.Name != name {
-			continue
-		}
-		if ws.Spec.TemplateRef.SyncPolicy != v1.TemplateSyncContinuous {
-			continue
-		}
-		r.markNeedsFull(ws.Name)
-		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: ws.Name}})
-	}
-	return out
 }

@@ -1,6 +1,6 @@
 # workspace
 
-`workspace` 是面向多租户 GPU/AI 集群的 Kubernetes Operator（API 组 `workspace.scclabs.dev/v1alpha1`）。它遵循“物理供给与逻辑配额分离”、“核心零耦合 + 按需解耦集成（`integrations.*`）”以及“模块化原子 CRD + 全家桶 Composite 控制器”的设计：`ResourcePool` 纯粹做物理硬件池划分、拓扑声明（TAS）与容量/分桶槽位观测（节点上下线/排空交由外部系统），`Workspace` 提供全家桶租户边界（内部编排隔离的 `<ns>-build` 与 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue` / `NamespaceAccess` 子资源，支持生命周期 `expiresAt`、`namespaceMetadata` 与平台共享资源同步），Kueue 负责 CPU / 内存 / GPU 配额、分级 Cohort、Fair Sharing 与借用，`InstanceType` 提供多厂商 GPU 与受控 MIG 规格目录；同时提供 8 个模块化 `Namespace*` CRD，支持对存量 Namespace 按需叠加网络隔离（含出口白名单 `egressProfiles` / `injectProxy`）、配额（含 `LimitRange`）、Kueue 队列（含潮汐纯 `spot` 队列、最大执行时长、定时 `schedules` 与 `admissionChecks`）、账号授权（SA / OIDC `User` / `Group` 与 TTL）、Harbor、监控发现与 `NamespaceStorage` 存储声明（共享数据集 / 卷）。此外 `WorkspaceTemplate` 作为 Tier 0 预置模板统一收敛租户默认网络/配额/计算/存储与 `deletionProtection`/`lifecycle`。
+`workspace` 是面向多租户 GPU/AI 集群的 Kubernetes Operator（API 组 `workspace.scclabs.dev/v1alpha1`）。它遵循“物理供给与逻辑配额分离”、“核心零耦合 + 按需解耦集成（`integrations.*`）”以及“模块化原子 CRD + 全家桶 Composite 控制器”的设计：`ResourcePool` 纯粹做物理硬件池划分、拓扑声明（TAS）与容量/分桶槽位观测（节点上下线/排空交由外部系统），`Workspace` 提供全家桶租户边界（内部编排隔离的 `<ns>-build` 与 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue` / `NamespaceAccess` / `NamespaceStorage` / `NamespaceRegistry` 子资源，支持生命周期 `expiresAt`、`namespaceMetadata` 与平台共享资源同步，直接投影平台观测地址），Kueue 负责 CPU / 内存 / GPU 配额、分级 Cohort、Fair Sharing 与借用，`InstanceType` 提供多厂商 GPU 与受控 MIG 规格目录；同时提供 6 个模块化 `Namespace*` CRD，支持对存量 Namespace 按需叠加网络隔离（含出口白名单 `egressProfiles` / `injectProxy`）、配额（含 `LimitRange`）、Kueue 队列（含潮汐纯 `spot` 队列、最大执行时长）、账号授权（SA / OIDC `User` / `Group` 与 TTL）、Harbor 镜像仓库与 `NamespaceStorage` 存储声明（共享数据集 / 卷）。此外 `WorkspaceTemplate` 作为 Tier 0 预置模板统一收敛租户默认网络/配额/计算/存储与 `deletionProtection`/`lifecycle`。
 
 ## 核心能力与 CRD
 
@@ -13,10 +13,9 @@
 | `NamespaceQuota` | `nsquota` | Cluster | 面向 Namespace（1:1 同名）的独立 `ResourceQuota`（全空时省略内部 `ResourceQuota`）、`LimitRange`（`quota.limitRange`）与存储池白名单 |
 | `NamespaceQueue` | `nsqueue` | Cluster | 面向 Namespace（1:1 同名）的独立 Kueue 队列树（嵌入 `WorkspaceComputeSpec`、同步 `instanceTypePolicy`）、分级 Cohort、Fair Sharing、`suspendPolicy`（`Hold`/`HoldAndDrain`）与 `maxExecutionTime` |
 | `NamespaceAccess` | `nsacc` | Cluster | 面向已开放 Namespace 的声明式 Tier 2 授权，支持托管 `ServiceAccount`、OIDC `User`/`Group`（禁止 `system:*`/`kubeadm:*`）、`expiresAt` 自动过期、冻结与 `revokeNonce` 吊销 |
-| `NamespaceRegistry` | `nsreg` | Namespaced | 每 Namespace 单例（`name: default`），租户自助开通同名 Harbor 项目与拉取凭据 |
-| `NamespaceObservability` | `nsobs` | Namespaced | 每 Namespace 单例（`name: default`），发布本 Namespace 专属 Prometheus / Logs / Grafana 查询地址，并在启用 `integrations.metricsTenant` 时投影 `MetricsTenant` |
+| `NamespaceRegistry` | `nsreg` | Namespaced | 每 Namespace 单例（`name: default`），租户自助或由 `Workspace` 委托开通同名 Harbor 项目与拉取/推送凭据 |
 | `NamespaceStorage` | `nsstorage` | Cluster | 面向 Namespace（同名 1:1）的声明式存储：`storagePools` 白名单、`volumes[]`（PVC）与 `sharedDatasets[]`（只读共享数据集），由 storage 控制器投影并观测容量 |
-| `WorkspaceTemplate` | `wst` | Cluster | Tier 0 预置模板（`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`），供 `Workspace.spec.templateRef` 一次性/持续合并（Tier 1 只读） |
+| `WorkspaceTemplate` | `wst` | Cluster | Tier 0 预置模板（`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`），供 `Workspace.spec.templateRef` 一次性合并（Tier 1 只读） |
 
 设计原则：
 
@@ -25,9 +24,8 @@
 - **潮汐集群零感知分层**：通过 `NamespaceQueue`（或平台全局 `compute.ondemandEnabled=false`、`defaultQueue=spot`）实现“零保底、仅开 `spot` 队列、用户缺省提交落入 `spot`”，Cohort 容量按 Ready 且未 Cordon 节点自动收敛。
 - **纵深零信任准入与 100x 大规模默认调优**：Webhook 零 CRD 查询并通过 CEL `matchConditions` 跳过删除与无变化更新（`PodMutator` 同步覆盖 `pods/ephemeralcontainers` `UPDATE`）；VAP 覆盖 PSS Baseline、`gateway.scclabs.dev/*` 保护、`trusted-workload`/`helper` 模板不可变锁、`ConfigMap`/`Secret` `NVIDIA_VISIBLE_DEVICES` TOCTOU 拦截、保留 Harbor Secret 名称保护、显式 `trustedControllerNamespaces` 白名单与严格 CEL 参数净化；默认启用 `--kube-api-qps=100`、`--kube-api-burst=200`、`--max-concurrent-reconciles=8`、`--enable-http2=true`、`GOMEMLIMIT=440MiB`（`512Mi` 内存上限）与可选 `--metrics-cardinality=compact`。
 - **多厂商加速卡与受控 MIG**：除 `nvidia.com/gpu` 外支持配置 `gpu.resourceNames`（如 `amd.com/gpu`、`huawei.com/Ascend910`），并支持通过 `gpu.allowMIGInstanceTypes` + Webhook 防伪印章安全放行管理员预置 MIG 规格。
-- **模板化租户预设与计量预算**：`WorkspaceTemplate` 提供 Tier 0 预置（网络/配额/计算/存储/`deletionProtection`/`lifecycle`），`Workspace.spec.templateRef` 支持 `Once`/`Continuous` 合并；`Workspace.spec.billing` 记录 `costCenter`/`owner` 与 GPU-hour 预算（`period`/`limitGPUHours`/`warningThresholdPercent`/`exceededAction`），越限可按 `Warn`/`SuspendHold`/`SuspendHoldAndDrain` 熔断；`spec.deletionProtection` 作为防删锁由 Tier 1 `adopt-scope-policy` 保护不可关闭。
-- **闲置回收、定时窗口与准入自检**：`--enable-idle-reaper` 依据 `compute.idlePolicy` 回收闲置工作空间；`compute.schedules`（≤16 个 `QuotaScheduleWindow`）按时间窗调节保底，`compute.admissionChecks`（≤8 条 CEL）在租户侧做提交前自检；`ResourcePool.spec.healthCheck` 定期探测节点健康；`compute.defaultJobTTLSecondsAfterFinished`（60–2592000s）统一 Job 清理。
-- **模块化可裁剪与全链路可观测**：支持通过 `--controllers` / `controllers.*` 仅启用所需控制器（共 9 个模块，含 `storage`）并自动裁剪为最小 RBAC；提供完整 Prometheus 指标（含 `workspace_registry_robot_expiry_timestamp_seconds`）、可选 `PrometheusRule` 告警、Kubernetes `Event` 与 `kubectl-ws`（`capacity`/`status`/`doctor`/`simulate`/`dry-run`/`audit`/`suspend`/`resume`/`access`/`platform`/`version`/`completion`）。
+- **模板化租户预设与安全防删**：`WorkspaceTemplate` 提供 Tier 0 预置（网络/配额/计算/存储/`deletionProtection`/`lifecycle`），`Workspace.spec.templateRef` 支持创建时 `Once` 合并；`spec.deletionProtection` 作为防删锁由 Tier 1 `adopt-scope-policy` 保护不可关闭；`compute.defaultJobTTLSecondsAfterFinished`（60–2592000s）统一 Job 清理，`ResourcePool` 自动剔除硬件异常节点。
+- **模块化可裁剪与全链路可观测**：支持通过 `--controllers` / `controllers.*` 仅启用所需控制器（共 9 个模块，含 `storage` 与 `sync`）并自动裁剪为最小 RBAC；提供完整 Prometheus 指标（含 `workspace_compute_gpu_seconds_total` 与 `workspace_registry_robot_expiry_timestamp_seconds`）、可选 `PrometheusRule` 告警、Kubernetes `Event` 与 `kubectl-ws`（`capacity`/`status`/`doctor`/`simulate`/`dry-run`/`audit`/`suspend`/`resume`/`access`/`platform`/`version`/`completion`）。
 
 ## 快速开始
 

@@ -50,29 +50,6 @@ func TestRegistryConfigRedactsPassword(t *testing.T) {
 	}
 }
 
-func TestGenericOptionsRedactPullSecret(t *testing.T) {
-	opts := GenericOptions{
-		PullUsername:         "pull-user",
-		PullSecret:           testSecret,
-		PullCredentialSecret: "platform/registry-pull",
-		ExpiresAt:            time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC),
-	}
-	assertRedacted(t, "registry.GenericOptions", opts)
-	assertRedacted(t, "registry.GenericOptions pointer", &opts)
-}
-
-func TestZotOptionsRedactPullSecret(t *testing.T) {
-	opts := ZotOptions{
-		PullUsername:         "pull-user",
-		PullSecret:           testSecret,
-		PullCredentialSecret: "platform/registry-pull",
-		HealthPath:           "/v2/",
-		CredentialTTL:        time.Hour,
-	}
-	assertRedacted(t, "registry.ZotOptions", opts)
-	assertRedacted(t, "registry.ZotOptions pointer", &opts)
-}
-
 func TestRobotAccountRedactsSecret(t *testing.T) {
 	robot := RobotAccount{
 		ID:        42,

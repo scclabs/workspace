@@ -22,7 +22,6 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -201,46 +200,6 @@ func (w *brokenStatusWriter) Patch(
 ) error {
 	w.c.patches++
 	return apierrors.NewNotFound(v1.GroupVersion.WithResource("workspaces").GroupResource(), obj.GetName())
-}
-
-func TestBillingRequeueAfter(t *testing.T) {
-	r := &WorkspaceReconciler{}
-	billing := &v1.WorkspaceBillingSpec{CostCenter: "cc"}
-	cases := []struct {
-		name      string
-		billing   *v1.WorkspaceBillingSpec
-		phase     string
-		suspended bool
-		want      time.Duration
-	}{
-		{name: "running billed workspace samples every minute", billing: billing, phase: phaseRunning, want: time.Minute},
-		{name: "suspended workspace does not accrue", billing: billing, phase: phaseRunning, suspended: true},
-		{name: "unbilled workspace is not requeued", phase: phaseRunning},
-		{name: "non-running workspace is not requeued", billing: billing, phase: "Pending"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ws := newRefactorTestWorkspace()
-			ws.Spec.Billing = tc.billing
-			ws.Status.Phase = tc.phase
-			if got := r.billingRequeueAfter(ws, tc.suspended); got != tc.want {
-				t.Fatalf("billingRequeueAfter() = %v, want %v", got, tc.want)
-			}
-		})
-	}
-
-	ws := newRefactorTestWorkspace()
-	ws.Spec.Billing = billing
-	if got := r.billingRequeueAfter(ws, false); got != defaultBillingSampleInterval {
-		t.Fatalf("default cadence = %v, want %v", got, defaultBillingSampleInterval)
-	}
-	r.BillingSampleInterval = 15 * time.Second
-	if got := r.billingRequeueAfter(ws, false); got != 15*time.Second {
-		t.Fatalf("overridden cadence = %v, want 15s", got)
-	}
-	if got := r.billingRequeueAfter(nil, false); got != 0 {
-		t.Fatalf("nil workspace cadence = %v, want 0", got)
-	}
 }
 
 func TestEffectiveEgressModeFallback(t *testing.T) {

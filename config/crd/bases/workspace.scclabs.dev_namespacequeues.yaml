@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.22.0
+    controller-gen.kubebuilder.io/version: v0.19.0
   name: namespacequeues.workspace.scclabs.dev
 spec:
   group: workspace.scclabs.dev
@@ -63,76 +63,6 @@ spec:
               NamespaceQueueSpec configures Kueue queues, hardware pool access, and default
               admission queue/instance-type metadata for a Kubernetes Namespace (1:1 mapped by metadata.name).
             properties:
-              admissionChecks:
-                description: |-
-                  admissionChecks is projected verbatim to ClusterQueue.spec.admissionChecks
-                  (for example Kueue ProvisioningRequest checks from Cluster Autoscaler).
-                items:
-                  maxLength: 253
-                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                  type: string
-                maxItems: 8
-                type: array
-                x-kubernetes-list-type: set
-              billing:
-                description: |-
-                  billing optionally declares chargeback metadata and GPU-hour budget guardrails
-                  enforced directly by the queue controller using observed AllocatedGPUs.
-                properties:
-                  budget:
-                    description: budget optionally enforces a GPU-hour budget for
-                      this workspace.
-                    properties:
-                      exceededAction:
-                        default: Warn
-                        description: exceededAction selects the queue action once
-                          100% of the budget is consumed (defaults to Warn).
-                        enum:
-                        - Warn
-                        - SuspendHold
-                        - SuspendHoldAndDrain
-                        type: string
-                      limitGPUHours:
-                        description: limitGPUHours is the period budget in GPU-hours
-                          (must be greater than zero).
-                        format: int64
-                        minimum: 1
-                        type: integer
-                      period:
-                        default: Monthly
-                        description: period selects the accounting window (defaults
-                          to Monthly).
-                        enum:
-                        - Monthly
-                        - Total
-                        type: string
-                      warningThresholdPercent:
-                        default: 80
-                        description: warningThresholdPercent is the usage percentage
-                          that raises ConditionBudgetWarning (defaults to 80).
-                        format: int32
-                        maximum: 100
-                        minimum: 1
-                        type: integer
-                    required:
-                    - limitGPUHours
-                    type: object
-                    x-kubernetes-validations:
-                    - message: billing.budget.warningThresholdPercent must be between
-                        1 and 100
-                      rule: '!has(self.warningThresholdPercent) || (self.warningThresholdPercent
-                        >= 1 && self.warningThresholdPercent <= 100)'
-                  costCenter:
-                    description: costCenter is the chargeback cost center label (e.g.
-                      "dept-nlp-2026").
-                    maxLength: 128
-                    type: string
-                  owner:
-                    description: owner is the human accountable for this workspace's
-                      spend (e.g. "alice@example.com").
-                    maxLength: 256
-                    type: string
-                type: object
               cohort:
                 description: |-
                   cohort optionally assigns this workspace's ClusterQueues to an intermediate department
@@ -221,58 +151,6 @@ spec:
                 maxItems: 32
                 type: array
                 x-kubernetes-list-type: atomic
-              idlePolicy:
-                description: idlePolicy configures optional idle GPU detection and
-                  reaping for this namespace.
-                properties:
-                  action:
-                    default: Warn
-                    description: action selects Warn (default) or Evict once idleDuration
-                      plus gracePeriod elapsed.
-                    enum:
-                    - Warn
-                    - Evict
-                    type: string
-                  enabled:
-                    default: true
-                    description: enabled turns idle reaping on for this namespace
-                      (defaults to true when idlePolicy is set).
-                    type: boolean
-                  exemptLabelSelector:
-                    description: exemptLabelSelector skips matching Pods (e.g. production
-                      online inference).
-                    maxLength: 1024
-                    type: string
-                  gpuUtilizationThreshold:
-                    default: 5
-                    description: |-
-                      gpuUtilizationThreshold is the GPU utilization percentage at or below which a
-                      workload counts as idle (defaults to 5).
-                    format: int32
-                    maximum: 100
-                    minimum: 0
-                    type: integer
-                  gracePeriod:
-                    description: |-
-                      gracePeriod is the additional warning window after idleDuration before action applies
-                      (defaults to 30m).
-                    type: string
-                  idleDuration:
-                    description: |-
-                      idleDuration is how long a workload must stay under the threshold before it is
-                      flagged (minimum 30m, defaults to 4h).
-                    type: string
-                type: object
-                x-kubernetes-validations:
-                - message: idleDuration must be at least 30m
-                  rule: '!(has(self.idleDuration)) || duration(self.idleDuration)
-                    >= duration(''30m'')'
-                - message: gracePeriod must be a positive duration
-                  rule: '!(has(self.gracePeriod)) || duration(self.gracePeriod) >=
-                    duration(''1s'')'
-                - message: gracePeriod must not exceed 24h
-                  rule: '!(has(self.gracePeriod)) || duration(self.gracePeriod) <=
-                    duration(''24h'')'
               instanceTypePolicy:
                 description: |-
                   instanceTypePolicy controls whether workloads in this workspace must resolve an
@@ -299,94 +177,6 @@ spec:
                 items:
                   type: string
                 type: array
-              schedules:
-                description: |-
-                  schedules declares cron-based tidal quota windows. The active window's guarantees
-                  replace the baseline guarantees in the projected ClusterQueue and cohort accounting.
-                items:
-                  description: |-
-                    QuotaScheduleWindow declares one cron-based tidal quota window. While the window is
-                    active its guarantees overlay the baseline spec.guarantees by (gpuModel, rdma) family;
-                    outside the window the baseline guarantees apply again.
-                  properties:
-                    cron:
-                      description: |-
-                        cron is the standard 5-field schedule (minute hour day-of-month month day-of-week)
-                        evaluated in timezone, e.g. "0 9 * * 1-5".
-                      maxLength: 128
-                      minLength: 1
-                      type: string
-                    duration:
-                      description: duration is how long each firing stays active (maximum
-                        168h).
-                      type: string
-                    guarantees:
-                      description: guarantees overrides baseline guaranteed GPUs while
-                        the window is active.
-                      items:
-                        description: |-
-                          WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
-                          accelerator family inside the shared compute cohort.
-                        properties:
-                          borrowLimitGPUs:
-                            description: borrowLimitGPUs caps additional GPUs borrowed
-                              from the shared cohort (nil = unlimited, 0 = forbid
-                              borrowing).
-                            format: int32
-                            minimum: 0
-                            type: integer
-                          gpuModel:
-                            description: gpuModel is the normalized accelerator family
-                              slug (e.g. "h800", "5090", "cpu").
-                            minLength: 1
-                            type: string
-                          guaranteedGPUs:
-                            description: guaranteedGPUs is the logical nominalQuota
-                              protected from eviction (0 = pure elastic).
-                            format: int32
-                            minimum: 0
-                            type: integer
-                          lendingLimitGPUs:
-                            description: lendingLimitGPUs caps how many idle guaranteed
-                              GPUs may be lent out (nil = full lending, 0 = exclusive).
-                            format: int32
-                            minimum: 0
-                            type: integer
-                          rdma:
-                            description: rdma distinguishes RDMA-capable fabric nodes
-                              from non-RDMA nodes.
-                            type: boolean
-                        required:
-                        - gpuModel
-                        type: object
-                      maxItems: 32
-                      type: array
-                      x-kubernetes-list-type: atomic
-                    name:
-                      description: name uniquely identifies this window within spec.schedules.
-                      maxLength: 63
-                      minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                      type: string
-                    timezone:
-                      description: timezone is the IANA time zone the cron is evaluated
-                        in (defaults to UTC).
-                      maxLength: 64
-                      type: string
-                  type: object
-                  x-kubernetes-validations:
-                  - message: cron must be a standard 5-field expression (minute hour
-                      day-of-month month day-of-week)
-                    rule: self.cron.split(' ').filter(f, size(f) > 0).size() == 5
-                  - message: duration must be a positive duration
-                    rule: duration(self.duration) > duration('0s')
-                  - message: duration must not exceed 168h
-                    rule: duration(self.duration) <= duration('168h')
-                  - message: schedule guarantees must be non-negative
-                    rule: self.guarantees.all(g, g.guaranteedGPUs >= 0)
-                maxItems: 16
-                type: array
-                x-kubernetes-list-type: atomic
               spot:
                 description: spot configures opportunistic Spot queue caps per hardware
                   family.
@@ -442,46 +232,16 @@ spec:
             - message: maxExecutionTime must be a positive duration of at least 1s
               rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
                 >= duration(''1s'')'
-            - message: schedule names must be unique
-              rule: '!has(self.schedules) || self.schedules.all(s, self.schedules.filter(x,
-                x.name == s.name).size() == 1)'
           status:
             description: NamespaceQueueStatus defines the observed Kueue queue state
               of a NamespaceQueue.
             properties:
-              activeSchedule:
-                description: |-
-                  activeSchedule names the QuotaSchedule window currently projected, or empty
-                  when the baseline guarantees apply.
-                maxLength: 63
-                type: string
               allocatedGPUs:
                 additionalProperties:
                   format: int32
                   type: integer
                 description: allocatedGPUs tracks active OnDemand GPU allocations
                   per hardware family key.
-                type: object
-              billing:
-                description: billing reports the current GPU-hour accounting period
-                  when spec.billing is set.
-                properties:
-                  budgetState:
-                    description: budgetState is WithinBudget | Warning | Exceeded.
-                    type: string
-                  consumedGPUHours:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: consumedGPUHours is the GPU-hours consumed in the
-                      current period.
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                  periodStart:
-                    description: periodStart is the start of the current accounting
-                      period.
-                    format: date-time
-                    type: string
                 type: object
               clusterQueue:
                 description: clusterQueue is the default Kueue ClusterQueue (e.g.

@@ -611,8 +611,6 @@ func newEmptyObjectLike(obj client.Object) client.Object {
 		return &v1alpha1.NamespaceStorage{}
 	case *v1alpha1.NamespaceRegistry:
 		return &v1alpha1.NamespaceRegistry{}
-	case *v1alpha1.NamespaceObservability:
-		return &v1alpha1.NamespaceObservability{}
 	default:
 		return nil
 	}
@@ -804,9 +802,6 @@ func managedWorkspacePayloadMatches(desired, existing client.Object) bool {
 		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
 	case *v1alpha1.NamespaceRegistry:
 		e, ok := existing.(*v1alpha1.NamespaceRegistry)
-		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
-	case *v1alpha1.NamespaceObservability:
-		e, ok := existing.(*v1alpha1.NamespaceObservability)
 		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
 	default:
 		return false
