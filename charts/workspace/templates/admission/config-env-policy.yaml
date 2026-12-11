@@ -1,0 +1,44 @@
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- if $adm.enforceTenantSecurityPolicy }}
+{{- $configEnvPolicyName := include "workspace.resourceName" (dict "suffix" "config-env-policy" "context" $) }}
+{{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
+{{- /*
+Prevents envFrom TOCTOU GPU isolation escape by blocking NVIDIA_VISIBLE_DEVICES
+and NVIDIA_MOUNT_DEVICES keys inside tenant ConfigMaps and Secrets on CREATE and UPDATE.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $configEnvPolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["configmaps", "secrets"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-build-namespace
+    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+  validations:
+  - expression: >-
+      !(has(dyn(object).data) && (('NVIDIA_VISIBLE_DEVICES' in dyn(object).data) || ('NVIDIA_MOUNT_DEVICES' in dyn(object).data))) &&
+      !(has(dyn(object).stringData) && (('NVIDIA_VISIBLE_DEVICES' in dyn(object).stringData) || ('NVIDIA_MOUNT_DEVICES' in dyn(object).stringData))) &&
+      !(has(dyn(object).binaryData) && (('NVIDIA_VISIBLE_DEVICES' in dyn(object).binaryData) || ('NVIDIA_MOUNT_DEVICES' in dyn(object).binaryData)))
+    message: "NVIDIA_VISIBLE_DEVICES and NVIDIA_MOUNT_DEVICES keys are forbidden in tenant ConfigMaps and Secrets"
+    reason: Forbidden
+---
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $configEnvPolicyName "bindingSuffix" "config-env-policy-binding" "legacySuffix" "config-env-policy-legacy-binding" "actions" $tenantActions) }}
+{{- end }}

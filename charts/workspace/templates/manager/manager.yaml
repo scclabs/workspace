@@ -172,9 +172,6 @@ spec:
         {{- if not $rpEnabled }}
         - --enable-resourcepool-controller=false
         {{- end }}
-        {{- if eq (include "workspace.integrationEnabled" (dict "name" "idleReaper" "context" .)) "true" }}
-        - --enable-idle-reaper
-        {{- end }}
         {{- if and $wsEnabled $pc.enabled }}
         - --platform-client-sa={{ $pc.name | default "workspace-platform-client" }}
         {{- end }}
@@ -185,9 +182,6 @@ spec:
         - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
         {{- end }}
         {{- if $harborActive }}
-        {{- with $harbor.provider }}
-        - --registry-provider={{ . }}
-        {{- end }}
         - --harbor-url={{ $harbor.url }}
         {{- if or $harbor.allowInsecureHTTP $harbor.insecure }}
         - --harbor-insecure

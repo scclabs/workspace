@@ -364,45 +364,6 @@ func TestObservabilityStatus(t *testing.T) {
 	if got2 == nil || got2.MetricsURL != "" || got2.GrafanaURL == "" {
 		t.Fatalf("grafana-only status = %+v", got2)
 	}
-
-	// Dynamic MetricsTenant projection populates Secrets and Grafana Org ID/URL when enabled and CRD is installed.
-	cfg.Integrations.MetricsTenant = true
-	mtMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{metricsTenantGVK.GroupVersion()})
-	mtMapper.Add(metricsTenantGVK, meta.RESTScopeNamespace)
-	sch := runtime.NewScheme()
-	mtObj := &unstructured.Unstructured{}
-	mtObj.SetGroupVersionKind(metricsTenantGVK)
-	mtObj.SetNamespace("team-a")
-	mtObj.SetName(singletonCRName)
-	mtObj.Object["status"] = map[string]any{
-		"phase":             "Ready",
-		"metricsURL":        "https://metrics.example.com/ns/team-a/prometheus",
-		"credentialsSecret": "observability-credentials",
-		"grafana": map[string]any{
-			"phase":       "Ready",
-			"url":         "https://grafana.example.com/?orgId=7",
-			"orgID":       int64(7),
-			"loginSecret": "observability-grafana-login",
-		},
-	}
-	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(mtObj).Build()
-	proj, pending, err := projectObservabilityStatus(t.Context(), fc, mtMapper, cfg, "team-a")
-	if err != nil || pending || proj == nil {
-		t.Fatalf("projectObservabilityStatus = %+v pending=%v err=%v", proj, pending, err)
-	}
-	if proj.CredentialsSecret != "observability-credentials" ||
-		proj.GrafanaOrgID != 7 ||
-		proj.GrafanaURL != "https://grafana.example.com/?orgId=7" ||
-		proj.GrafanaLoginSecret != "observability-grafana-login" {
-		t.Fatalf("unexpected projected status: %+v", proj)
-	}
-
-	// Missing MetricsTenant falls back cleanly to static platform URLs.
-	emptyFC := fake.NewClientBuilder().WithScheme(sch).Build()
-	fb, fbPending, fbErr := projectObservabilityStatus(t.Context(), emptyFC, mtMapper, cfg, "team-a")
-	if fbErr != nil || fbPending || fb == nil || fb.MetricsURL != "https://metrics.example.com/ns/team-a/prometheus" {
-		t.Fatalf("fallback status = %+v pending=%v err=%v", fb, fbPending, fbErr)
-	}
 }
 
 func TestEffectiveDefaultQueue(t *testing.T) {
@@ -875,71 +836,6 @@ func TestObservabilityLogsURLAndMetrics(t *testing.T) {
 	got := observabilityStatus(cfgLogsOnly, "team-logs")
 	if got == nil || got.LogsURL != "https://logs.example.com/ns/team-logs/logs" || got.MetricsURL != "" || got.GrafanaURL != "" {
 		t.Fatalf("logs-only observabilityStatus = %+v", got)
-	}
-
-	// MetricsTenant status.logsURL overrides/projects cleanly even when platform URLs are empty.
-	sch := runtime.NewScheme()
-	mtMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{metricsTenantGVK.GroupVersion()})
-	mtMapper.Add(metricsTenantGVK, meta.RESTScopeNamespace)
-	mtObj := &unstructured.Unstructured{}
-	mtObj.SetGroupVersionKind(metricsTenantGVK)
-	mtObj.SetNamespace("team-logs")
-	mtObj.SetName(singletonCRName)
-	mtObj.Object["status"] = map[string]any{
-		"phase":   "Ready",
-		"logsURL": "https://loki.example.com/ns/team-logs/logs",
-	}
-	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(mtObj).Build()
-	mtCfg := &platform.Config{Integrations: platform.IntegrationsConfig{MetricsTenant: true}}
-	proj, pending, err := projectObservabilityStatus(t.Context(), fc, mtMapper, mtCfg, "team-logs")
-	if err != nil || pending || proj == nil || proj.LogsURL != "https://loki.example.com/ns/team-logs/logs" {
-		t.Fatalf("projectObservabilityStatus logsURL = %+v pending=%v err=%v", proj, pending, err)
-	}
-
-	// NamespaceObservabilityReconciler populates logsURL and modular_ready metric, then cleans up on NotFound.
-	s := controllerUnitScheme(t)
-	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "obs-metric-ns"}}
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
-		Data: map[string]string{
-			platform.ConfigKey: "observability:\n  logsGatewayURL: https://logs.example.com\n",
-		},
-	}
-	no := &v1.NamespaceObservability{
-		ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "obs-metric-ns", Generation: 1},
-	}
-	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(no).WithObjects(nsObj, cm, no).Build()
-	rec := &NamespaceObservabilityReconciler{
-		Client:    c,
-		APIReader: c,
-		Config:    &platform.Loader{Reader: c, Namespace: "workspace-system"},
-	}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "obs-metric-ns", Name: singletonCRName}}
-	if _, err := rec.Reconcile(t.Context(), req); err != nil {
-		t.Fatalf("NamespaceObservability Reconcile: %v", err)
-	}
-	gotNO := &v1.NamespaceObservability{}
-	if err := c.Get(t.Context(), req.NamespacedName, gotNO); err != nil {
-		t.Fatalf("get NamespaceObservability: %v", err)
-	}
-	if gotNO.Status.Phase != registryPhaseReady || gotNO.Status.LogsURL != "https://logs.example.com/ns/obs-metric-ns/logs" {
-		t.Fatalf("unexpected NamespaceObservability status: %+v", gotNO.Status)
-	}
-	if val, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{
-		"kind": naming.OwnerKindNamespaceObservability, "name": "obs-metric-ns",
-	}); !ok || val != 1 {
-		t.Fatalf("expected workspace_modular_ready=1 for NamespaceObservability, got val=%v ok=%v", val, ok)
-	}
-	if err := c.Delete(t.Context(), gotNO); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rec.Reconcile(t.Context(), req); err != nil {
-		t.Fatalf("Reconcile after delete: %v", err)
-	}
-	if _, ok := gatherControllerMetric(t, "workspace_modular_ready", map[string]string{
-		"kind": naming.OwnerKindNamespaceObservability, "name": "obs-metric-ns",
-	}); ok {
-		t.Fatalf("expected workspace_modular_ready series deleted for removed NamespaceObservability")
 	}
 }
 
@@ -2323,8 +2219,8 @@ func TestSecurityC1BuildNamespaceUpgradeHardeningAndDeleteCleanup(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.ensureBuildNamespace(ctx, ws, cfg, bns); err != nil {
-		t.Fatalf("ensureBuildNamespace: %v", err)
+	if err := ensureBuildNamespaceForRegistry(ctx, fc, fc, cfg, bns, wsName); err != nil {
+		t.Fatalf("ensureBuildNamespaceForRegistry: %v", err)
 	}
 
 	gotBNS := &corev1.Namespace{}
@@ -2499,94 +2395,6 @@ func TestCSIConfigMasksAndObservabilityGating(t *testing.T) {
 	}
 	if gotMask.Immutable == nil || !*gotMask.Immutable || gotMask.Data["blank"] != "" {
 		t.Fatalf("unexpected mask ConfigMap: immutable=%v data=%v", gotMask.Immutable, gotMask.Data)
-	}
-
-	// 3. projectObservabilityStatus: disabled skips MetricsTenant lookup; enabled preserves GrafanaLoginSecret-only status.
-	mtMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{metricsTenantGVK.GroupVersion()})
-	mtMapper.Add(metricsTenantGVK, meta.RESTScopeNamespace)
-	mtObj := metricsTenantObject()
-	mtObj.SetNamespace("team-obs")
-	mtObj.SetName(singletonCRName)
-	mtObj.Object["status"] = map[string]any{
-		"phase": "Provisioning",
-		"grafana": map[string]any{
-			"loginSecret": "grafana-login-only",
-		},
-	}
-	mtGetCalls := 0
-	mtClient := fake.NewClientBuilder().WithScheme(s).WithObjects(mtObj).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == metricsTenantGVK {
-					mtGetCalls++
-				}
-				return cl.Get(ctx, key, obj, opts...)
-			},
-		}).Build()
-
-	disabledCfg := &platform.Config{}
-	if st, _, err := projectObservabilityStatus(ctx, mtClient, mtMapper, disabledCfg, "team-obs"); err != nil || st != nil {
-		t.Fatalf("expected nil status when metricsTenant disabled, got st=%+v err=%v", st, err)
-	}
-	if mtGetCalls != 0 {
-		t.Fatalf("expected 0 MetricsTenant GETs when integrations.metricsTenant=false, got %d", mtGetCalls)
-	}
-
-	enabledCfg := &platform.Config{Integrations: platform.IntegrationsConfig{MetricsTenant: true}}
-	st, pending, err := projectObservabilityStatus(ctx, mtClient, mtMapper, enabledCfg, "team-obs")
-	if err != nil || !pending || st == nil || st.GrafanaLoginSecret != "grafana-login-only" {
-		t.Fatalf("GrafanaLoginSecret-only status must NOT be dropped as nil: st=%+v pending=%v err=%v", st, pending, err)
-	}
-
-	// 4. NamespaceObservabilityReconciler: projects obs.scclabs.dev/enabled=true, no 2s polling requeue, enforces reserved/missing NS.
-	obsNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-obs"}}
-	obsNO := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "team-obs", Generation: 1}}
-	sysNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ingress-nginx"}}
-	sysNO := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "ingress-nginx", Generation: 1}}
-	missingNO := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "gone-ns", Generation: 1}}
-	obsCM := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
-		Data:       map[string]string{platform.ConfigKey: "integrations:\n  metricsTenant: true\nnetwork:\n  allowedEgressNamespaces: [ingress-nginx]\n"},
-	}
-	cObs := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(obsNO, sysNO, missingNO).
-		WithObjects(obsCM, obsNS, obsNO, sysNS, sysNO, missingNO, mtObj.DeepCopy()).Build()
-	obsRec := &NamespaceObservabilityReconciler{
-		Client:     cObs,
-		APIReader:  cObs,
-		RESTMapper: mtMapper,
-		Config:     &platform.Loader{Reader: cObs, Namespace: "workspace-system"},
-	}
-	res, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-obs", Name: singletonCRName}})
-	if err != nil {
-		t.Fatalf("NamespaceObservability Reconcile: %v", err)
-	}
-	if res.RequeueAfter != 0 {
-		t.Fatalf("NamespaceObservability must NOT emit 2s polling requeue, got %v", res.RequeueAfter)
-	}
-	gotObsNS := &corev1.Namespace{}
-	_ = cObs.Get(ctx, types.NamespacedName{Name: "team-obs"}, gotObsNS)
-	if gotObsNS.Labels[naming.LabelObservabilityEnabled] != valueTrue {
-		t.Fatalf("expected obs.scclabs.dev/enabled=true on standalone Namespace, got %+v", gotObsNS.Labels)
-	}
-
-	// Reserved system namespace rejected (#10 Bug #8).
-	if _, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ingress-nginx", Name: singletonCRName}}); err != nil {
-		t.Fatalf("Reconcile reserved system NS: %v", err)
-	}
-	gotSysNO := &v1.NamespaceObservability{}
-	_ = cObs.Get(ctx, types.NamespacedName{Namespace: "ingress-nginx", Name: singletonCRName}, gotSysNO)
-	if cond := meta.FindStatusCondition(gotSysNO.Status.Conditions, v1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonReservedNamespace {
-		t.Fatalf("expected Ready=False (ReservedNamespace), got %+v", cond)
-	}
-
-	// Missing namespace rejected.
-	if _, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "gone-ns", Name: singletonCRName}}); err != nil {
-		t.Fatalf("Reconcile missing NS: %v", err)
-	}
-	gotMissingNO := &v1.NamespaceObservability{}
-	_ = cObs.Get(ctx, types.NamespacedName{Namespace: "gone-ns", Name: singletonCRName}, gotMissingNO)
-	if cond := meta.FindStatusCondition(gotMissingNO.Status.Conditions, v1.ConditionReady); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != reasonNamespaceNotFound {
-		t.Fatalf("expected Ready=False (NamespaceNotFound), got %+v", cond)
 	}
 }
 
@@ -2859,12 +2667,11 @@ func TestSteadyStateZeroAPIWritesAcrossTenantControllers(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "team-zero", Generation: 1},
 		Spec:       v1.NamespaceQuotaSpec{Quota: v1.WorkspaceQuota{MaxPods: 10}},
 	}
-	no := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: "team-zero", Generation: 1}}
 
 	fc := fake.NewClientBuilder().WithScheme(s).
 		WithTypeConverters(managedfields.NewDeducedTypeConverter()).
-		WithStatusSubresource(nn, nq, no).
-		WithObjects(cm, ns, nn, nq, no).
+		WithStatusSubresource(nn, nq).
+		WithObjects(cm, ns, nn, nq).
 		WithInterceptorFuncs(countWrites).Build()
 	loader := &platform.Loader{Reader: fc, Namespace: "workspace-system"}
 
@@ -2894,20 +2701,7 @@ func TestSteadyStateZeroAPIWritesAcrossTenantControllers(t *testing.T) {
 		t.Fatalf("expected 0 API writes on steady-state NamespaceQuota reconcile, got %d", writes)
 	}
 
-	// 3. NamespaceObservability steady-state: 0 API writes.
-	obsRec := &NamespaceObservabilityReconciler{Client: fc, APIReader: fc, Config: loader}
-	if _, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-zero", Name: singletonCRName}}); err != nil {
-		t.Fatalf("NamespaceObservability initial: %v", err)
-	}
-	writes = 0
-	if _, err := obsRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-zero", Name: singletonCRName}}); err != nil {
-		t.Fatalf("NamespaceObservability steady-state: %v", err)
-	}
-	if writes != 0 {
-		t.Fatalf("expected 0 API writes on steady-state NamespaceObservability reconcile, got %d", writes)
-	}
-
-	// 4. WorkspaceReconciler steady-state (both full reconcile and status-only fast path): 0 API writes!
+	// 3. WorkspaceReconciler steady-state (both full reconcile and status-only fast path): 0 API writes!
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "ws-zero", UID: "uid-ws-zero", Generation: 1},
 		Spec:       v1.WorkspaceSpec{Quota: v1.WorkspaceQuota{MaxPods: 8}},

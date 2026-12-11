@@ -36,7 +36,88 @@ import (
 	"github.com/scclabs/workspace/pkg/registry"
 )
 
-const minRobotRotateRequeue = time.Minute
+const (
+	minRobotRotateRequeue = time.Minute
+
+	robotSlotA       = "a"
+	robotSlotB       = "b"
+	harborKindProj   = "project"
+	harborResRepo    = "repository"
+	harborActionPull = "pull"
+	harborActionPush = "push"
+
+	registryPhaseReady        = "Ready"
+	registryPhaseConflict     = "Conflict"
+	registryPhaseError        = "Error"
+	registryPhaseDisabled     = "Disabled"
+	reasonReservedProjectName = "ReservedProjectName"
+
+	registrySAFieldOwner  = client.FieldOwner("workspace-controller-registry-sa")
+	registryConflictRetry = 5 * time.Minute
+	defaultServiceAccount = "default"
+)
+
+var reservedHarborProjects = map[string]struct{}{
+	"library":             {},
+	defaultServiceAccount: {},
+	"kube-system":         {},
+	"kube-public":         {},
+	"kube-node-lease":     {},
+}
+
+func validateHarborProjectName(projectName, publicProject string, extraReserved ...string) (reason, msg string) {
+	if len(projectName) < 2 {
+		return "InvalidProjectName", fmt.Sprintf("harbor project name %q must be at least 2 characters", projectName)
+	}
+	if _, reserved := reservedHarborProjects[projectName]; reserved {
+		return reasonReservedProjectName, fmt.Sprintf("harbor project name %q is reserved by the platform", projectName)
+	}
+	for _, raw := range extraReserved {
+		if reserved := strings.TrimSpace(raw); reserved != "" && strings.EqualFold(projectName, reserved) {
+			return reasonReservedProjectName, fmt.Sprintf("harbor project name %q is reserved by the platform", projectName)
+		}
+	}
+	if publicProject != "" && strings.EqualFold(projectName, publicProject) {
+		return reasonReservedProjectName, fmt.Sprintf("harbor project name %q conflicts with platform public project", projectName)
+	}
+	return "", ""
+}
+
+func harborRobotBaseName(projectName, clusterName string) string {
+	slug := naming.SanitizeName(strings.TrimSpace(clusterName))
+	if slug == "" {
+		return projectName
+	}
+	return projectName + "-" + slug
+}
+
+func parsePendingRetirement(ann map[string]string) (int64, time.Time) {
+	if len(ann) == 0 {
+		return 0, time.Time{}
+	}
+	id, err := strconv.ParseInt(ann[naming.AnnotationRobotPrevID], 10, 64)
+	if err != nil || id <= 0 {
+		return 0, time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, ann[naming.AnnotationRobotPrevRetireAt])
+	if err != nil {
+		return id, time.Time{}
+	}
+	return id, t
+}
+
+func minPositiveDuration(ds ...time.Duration) time.Duration {
+	var best time.Duration
+	for _, d := range ds {
+		if d <= 0 {
+			continue
+		}
+		if best == 0 || d < best {
+			best = d
+		}
+	}
+	return best
+}
 
 func sameClientReader(c client.Client, reader client.Reader) bool {
 	if reader == nil || c == nil {

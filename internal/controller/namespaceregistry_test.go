@@ -408,3 +408,161 @@ func TestNamespaceRegistryReservedSystemNamespaceSteadyStateAndPredicate(t *test
 		t.Fatal("predicate must pass when Workspace DeletionTimestamp is set")
 	}
 }
+
+type stubRegistryProvider struct {
+	cfg            registry.Config
+	clock          func() time.Time
+	createRobotErr error
+	ensureProjErr  error
+	nextRobotID    int64
+	deletedRobots  []int64
+}
+
+func (s *stubRegistryProvider) Config() registry.Config      { return s.cfg }
+func (s *stubRegistryProvider) RegistryHost() string         { return "reg.example.com" }
+func (s *stubRegistryProvider) ProjectName(ns string) string { return s.cfg.ProjectPrefix + ns }
+func (s *stubRegistryProvider) OCIPrefix(p string) string    { return "reg.example.com/" + p }
+func (s *stubRegistryProvider) PublicOCIPrefix() string {
+	return "reg.example.com/" + s.cfg.PublicProject
+}
+func (s *stubRegistryProvider) ConsoleURL(id int64) string {
+	return "https://reg.example.com/projects/" + strconv.FormatInt(id, 10)
+}
+func (s *stubRegistryProvider) ProjectAPIURL(p string) string {
+	return "https://reg.example.com/api/" + p
+}
+func (s *stubRegistryProvider) EnsureProject(_ context.Context, req registry.EnsureProjectRequest) (*registry.ProjectInfo, error) {
+	if s.ensureProjErr != nil {
+		return nil, s.ensureProjErr
+	}
+	return &registry.ProjectInfo{ProjectID: 42, Name: req.Name}, nil
+}
+func (s *stubRegistryProvider) ProjectOwner(_ context.Context, _ string) (string, bool, error) {
+	return "", false, nil
+}
+func (s *stubRegistryProvider) EnsureOIDCGroupMember(_ context.Context, _, _ string) error {
+	return nil
+}
+func (s *stubRegistryProvider) DeleteProject(_ context.Context, _ string) error { return nil }
+func (s *stubRegistryProvider) CreateRobot(_ context.Context, req registry.CreateRobotRequest) (*registry.Robot, error) {
+	if s.createRobotErr != nil {
+		return nil, s.createRobotErr
+	}
+	s.nextRobotID++
+	return &registry.Robot{
+		ID:        s.nextRobotID,
+		Name:      "robot$" + req.Name,
+		Secret:    "tok-" + strconv.FormatInt(s.nextRobotID, 10),
+		ExpiresAt: s.clock().Add(s.cfg.RobotTTL),
+	}, nil
+}
+func (s *stubRegistryProvider) DeleteRobot(_ context.Context, id int64) error {
+	s.deletedRobots = append(s.deletedRobots, id)
+	return nil
+}
+
+type fakeHarbor struct {
+	mu       sync.Mutex
+	requests int
+	projects map[string]int64
+	owners   map[int64]string
+	nonEmpty map[string]bool
+	robots   map[int64]string
+	nextID   int64
+}
+
+func newFakeHarbor(t *testing.T) (*fakeHarbor, *httptest.Server) {
+	t.Helper()
+	f := &fakeHarbor{
+		projects: map[string]int64{},
+		owners:   map[int64]string{},
+		nonEmpty: map[string]bool{},
+		robots:   map[int64]string{},
+		nextID:   100,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(srv.Close)
+	return f, srv
+}
+
+func (f *fakeHarbor) addProject(name, owner string) int64 {
+	f.nextID++
+	f.projects[name] = f.nextID
+	if owner != "" {
+		f.owners[f.nextID] = owner
+	}
+	return f.nextID
+}
+
+func (f *fakeHarbor) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests++
+	defer f.mu.Unlock()
+	path := r.URL.Path
+	switch {
+	case r.Method == http.MethodPost && path == "/api/v2.0/projects":
+		var req struct {
+			ProjectName string `json:"project_name"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if _, ok := f.projects[req.ProjectName]; ok {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		f.addProject(req.ProjectName, "")
+		w.WriteHeader(http.StatusCreated)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/v2.0/projects/"):
+		name := strings.TrimPrefix(path, "/api/v2.0/projects/")
+		id, ok := f.projects[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"project_id": id, "name": name})
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/api/v2.0/projects/"):
+		name := strings.TrimPrefix(path, "/api/v2.0/projects/")
+		if f.nonEmpty[name] {
+			http.Error(w, "project contains repositories", http.StatusPreconditionFailed)
+			return
+		}
+		delete(f.projects, name)
+		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodGet && path == "/api/v2.0/labels":
+		pid, _ := strconv.ParseInt(r.URL.Query().Get("project_id"), 10, 64)
+		out := []map[string]any{}
+		if o, ok := f.owners[pid]; ok {
+			out = append(out, map[string]any{"name": harbor.OwnerLabelName, "description": o, "scope": "p", "project_id": pid})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case r.Method == http.MethodPost && path == "/api/v2.0/labels":
+		var l struct {
+			Description string `json:"description"`
+			ProjectID   int64  `json:"project_id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&l)
+		if _, ok := f.owners[l.ProjectID]; ok {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		f.owners[l.ProjectID] = l.Description
+		w.WriteHeader(http.StatusCreated)
+	case r.Method == http.MethodGet && path == "/api/v2.0/quotas":
+		_ = json.NewEncoder(w).Encode([]any{})
+	case r.Method == http.MethodPost && path == "/api/v2.0/robots":
+		var req harbor.CreateRobotRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.nextID++
+		f.robots[f.nextID] = "robot$" + req.Name
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": f.nextID, "name": "robot$" + req.Name, "secret": "s",
+			"expires_at": time.Now().Add(30 * 24 * time.Hour).Unix(),
+		})
+	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/api/v2.0/robots/"):
+		id, _ := strconv.ParseInt(strings.TrimPrefix(path, "/api/v2.0/robots/"), 10, 64)
+		delete(f.robots, id)
+		w.WriteHeader(http.StatusOK)
+	default:
+		http.NotFound(w, r)
+	}
+}

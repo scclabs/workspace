@@ -525,50 +525,20 @@ var _ = Describe("Modular Namespace Controllers", func() {
 		}, timeout, interval).Should(Succeed())
 	})
 
-	It("projects NamespaceObservability URLs and NamespaceRegistry Disabled state (AC-5)", func() {
+	It("projects NamespaceRegistry Disabled state (AC-5)", func() {
 		const nsName = "mod-obs-ns"
 		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}})).To(Succeed())
 
-		obs := &v1.NamespaceObservability{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: nsName}}
 		reg := &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: nsName}}
-		Expect(k8sClient.Create(ctx, obs)).To(Succeed())
 		Expect(k8sClient.Create(ctx, reg)).To(Succeed())
 		DeferCleanup(func() {
-			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, obs))
 			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, reg))
 		})
 
-		// Initially observability URLs are unset -> Disabled; Harbor client nil -> Disabled.
 		Eventually(func(g Gomega) {
-			curObs := &v1.NamespaceObservability{}
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: singletonCRName}, curObs)).To(Succeed())
-			g.Expect(curObs.Status.Phase).To(Equal(registryPhaseDisabled))
-
 			curReg := &v1.NamespaceRegistry{}
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: singletonCRName}, curReg)).To(Succeed())
 			g.Expect(curReg.Status.Phase).To(Equal(registryPhaseDisabled))
-		}, timeout, interval).Should(Succeed())
-
-		// Update platform ConfigMap with observability endpoints -> NamespaceObservability updates automatically.
-		cm := &corev1.ConfigMap{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: configNamespace, Name: platform.ConfigMapName}, cm)).To(Succeed())
-		origData := cm.Data[platform.ConfigKey]
-		DeferCleanup(func() {
-			cur := &corev1.ConfigMap{}
-			if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: configNamespace, Name: platform.ConfigMapName}, cur); err == nil {
-				cur.Data[platform.ConfigKey] = origData
-				_ = k8sClient.Update(ctx, cur)
-			}
-		})
-		cm.Data[platform.ConfigKey] = origData + "\nobservability:\n  metricsGatewayURL: https://metrics.example.com\n  grafanaURL: https://grafana.example.com\n"
-		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
-
-		Eventually(func(g Gomega) {
-			curObs := &v1.NamespaceObservability{}
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: singletonCRName}, curObs)).To(Succeed())
-			g.Expect(curObs.Status.Phase).To(Equal(registryPhaseReady))
-			g.Expect(curObs.Status.MetricsURL).To(Equal("https://metrics.example.com/ns/" + nsName + "/prometheus"))
-			g.Expect(curObs.Status.GrafanaURL).To(Equal("https://grafana.example.com"))
 		}, timeout, interval).Should(Succeed())
 
 		_ = slices.Contains([]string{nsName}, nsName)

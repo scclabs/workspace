@@ -121,13 +121,12 @@ const (
 	// LabelAccessNamespace records the target Namespace of a NamespaceAccess-managed SA/RoleBinding.
 	LabelAccessNamespace = "workspace.scclabs.dev/access-namespace"
 
-	OwnerKindWorkspace              = "Workspace"
-	OwnerKindNamespaceNetwork       = "NamespaceNetwork"
-	OwnerKindNamespaceQuota         = "NamespaceQuota"
-	OwnerKindNamespaceQueue         = "NamespaceQueue"
-	OwnerKindNamespaceAccess        = "NamespaceAccess"
-	OwnerKindNamespaceRegistry      = "NamespaceRegistry"
-	OwnerKindNamespaceObservability = "NamespaceObservability"
+	OwnerKindWorkspace         = "Workspace"
+	OwnerKindNamespaceNetwork  = "NamespaceNetwork"
+	OwnerKindNamespaceQuota    = "NamespaceQuota"
+	OwnerKindNamespaceQueue    = "NamespaceQueue"
+	OwnerKindNamespaceAccess   = "NamespaceAccess"
+	OwnerKindNamespaceRegistry = "NamespaceRegistry"
 )
 
 // Kueue cohort and priority threshold constants.

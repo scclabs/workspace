@@ -44,7 +44,6 @@ import (
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/schedule"
 )
 
 // DefaultCohortDebounce coalesces bursty Node, ResourcePool, and NamespaceQueue
@@ -205,12 +204,10 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		return ctrl.Result{}, fmt.Errorf("list namespacequeues: %w", err)
 	}
 
-	now := r.now()
 	opts := capacity.ClusterCapacityOptions{
 		DefaultHotSpareNodes: defaultHotSpare,
 		ComputeConfig:        computeCfg,
 		GPUResources:         gpuCfg.ResourceNames,
-		Now:                  now,
 	}
 	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, queues.Items)
 	observeCohortMetrics(res)
@@ -285,21 +282,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		r.Catalog.Update(res, pools.Items, gpuResources, extraResources)
 	}
 	r.recordReconciled()
-	return ctrl.Result{RequeueAfter: scheduleRequeueAfter(queues.Items, now)}, nil
-}
-
-// scheduleRequeueAfter returns the exact delay until the next QuotaSchedule window
-// transition so tidal quota flips apply without polling.
-func scheduleRequeueAfter(queues []v1.NamespaceQueue, now time.Time) time.Duration {
-	next, ok := schedule.NextTransitionForQueues(queues, now)
-	if !ok {
-		return 0
-	}
-	delay := next.Sub(now)
-	if delay < time.Second {
-		return time.Second
-	}
-	return delay
+	return ctrl.Result{}, nil
 }
 
 func observeCohortMetrics(res capacity.ClusterCapacityResult) {

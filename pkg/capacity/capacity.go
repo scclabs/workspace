@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -21,7 +20,6 @@ import (
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 	"github.com/scclabs/workspace/pkg/resourcepool"
-	"github.com/scclabs/workspace/pkg/schedule"
 )
 
 const (
@@ -44,9 +42,6 @@ type ClusterCapacityOptions struct {
 	DefaultHotSpareNodes int32
 	ComputeConfig        platform.ComputeConfig
 	GPUResources         []string
-	// Now evaluates active QuotaSchedule windows. Zero means time.Now(), which keeps
-	// schedule-free configurations deterministic and byte-identical to pre-window behavior.
-	Now time.Time
 }
 
 // FlavorStatus summarizes the observed physical capacity, hot-spare buffer,
@@ -220,15 +215,10 @@ func ComputeClusterCapacity(
 		return acc
 	}
 
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-
 	pIdx := compilePoolIndex(pools)
 	indexPools(pIdx, nodes, opts.GPUResources, getFam)
 	scanHealthyNodes(nodes, pIdx, opts.GPUResources, getFam)
-	aggregateQueueReservations(queues, opts.ComputeConfig, now, getFam)
+	aggregateQueueReservations(queues, opts.ComputeConfig, getFam)
 
 	return buildClusterCapacityResult(opts, byFam)
 }
@@ -331,7 +321,6 @@ func IsInactiveQueueForReservations(nq *v1.NamespaceQueue) bool {
 func aggregateQueueReservations(
 	queues []v1.NamespaceQueue,
 	computeCfg platform.ComputeConfig,
-	now time.Time,
 	getFam func(familyKey) *familyAcc,
 ) {
 	for i := range queues {
@@ -339,49 +328,13 @@ func aggregateQueueReservations(
 		if IsInactiveQueueForReservations(nq) || !EffectiveOnDemandEnabled(nq, computeCfg) {
 			continue
 		}
-		for _, cq := range EffectiveGuarantees(nq, now) {
+		for _, cq := range nq.Spec.Guarantees {
 			gpuModel := normalizeGPUModel(cq.GPUModel)
 			k := familyKey{gpuModel: gpuModel, rdma: cq.RDMA}
 			acc := getFam(k)
 			acc.reservedGPUs += cq.GuaranteedGPUs
 		}
 	}
-}
-
-// EffectiveGuarantees returns the guaranteed quotas reserved by nq at now. When a
-// QuotaSchedule window is active, its guarantees overlay the baseline
-// spec.guarantees by (gpuModel, rdma) family; families the window does not mention
-// keep their baseline quota. The returned slice never aliases the input slices.
-func EffectiveGuarantees(nq *v1.NamespaceQueue, now time.Time) []v1.WorkspaceComputeQuota {
-	if nq == nil {
-		return nil
-	}
-	base := nq.Spec.Guarantees
-	window, ok := schedule.ActiveWindow(nq.Spec.Schedules, now)
-	if !ok || len(window.Guarantees) == 0 {
-		return base
-	}
-	out := make([]v1.WorkspaceComputeQuota, 0, len(base)+len(window.Guarantees))
-	index := make(map[familyKey]int, len(base)+len(window.Guarantees))
-	for _, g := range base {
-		k := familyKey{gpuModel: normalizeGPUModel(g.GPUModel), rdma: g.RDMA}
-		if _, dup := index[k]; dup {
-			out = append(out, g)
-			continue
-		}
-		index[k] = len(out)
-		out = append(out, g)
-	}
-	for _, g := range window.Guarantees {
-		k := familyKey{gpuModel: normalizeGPUModel(g.GPUModel), rdma: g.RDMA}
-		if pos, exists := index[k]; exists {
-			out[pos] = g
-			continue
-		}
-		index[k] = len(out)
-		out = append(out, g)
-	}
-	return out
 }
 
 func buildClusterCapacityResult(

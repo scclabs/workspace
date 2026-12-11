@@ -1538,11 +1538,11 @@ func TestStatusQuotaAndAccessSections(t *testing.T) {
 	}
 }
 
-func TestDoctorWebhooksVAPAndNamespaceObservability(t *testing.T) {
+func TestDoctorWebhooksAndVAP(t *testing.T) {
 	ctx := context.Background()
 	wlPath := "/mutate-workload"
 
-	// 1. Cluster doctor: missing CA bundle on webhook -> FAIL; unbound VAP -> FAIL.
+	// Cluster doctor: missing CA bundle on webhook -> FAIL; unbound VAP -> FAIL.
 	badWebhook := &admissionregistrationv1.MutatingWebhookConfiguration{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "00-workspace-mutating-webhook-configuration",
@@ -1571,38 +1571,6 @@ func TestDoctorWebhooksVAPAndNamespaceObservability(t *testing.T) {
 		if !strings.Contains(outBad.String(), want) {
 			t.Fatalf("expected %q in cluster doctor output:\n%s", want, outBad.String())
 		}
-	}
-
-	// 2. Target doctor inspects NamespaceObservability singleton ("default").
-	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "team-obs",
-			Labels: map[string]string{
-				naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
-				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
-				naming.LabelWebhookMutate:      "true",
-			},
-		},
-	}
-	nobsFail := &v1.NamespaceObservability{
-		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "team-obs"},
-		Status: v1.NamespaceObservabilityStatus{
-			Phase: "Error",
-			Conditions: []metav1.Condition{{
-				Type:    v1.ConditionReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  "MetricsTenantError",
-				Message: "failed to sync MetricsTenant",
-			}},
-		},
-	}
-	svcObs, _, _, outObs, _ := newFullTestService(t, []runtime.Object{ns}, []ctrlclient.Object{nobsFail})
-	err = svcObs.Doctor(ctx, DoctorOptions{Namespace: "team-obs"})
-	if exitErr, ok := errors.AsType[*ExitCodeError](err); !ok || exitErr.Code != 1 {
-		t.Fatalf("expected target doctor FAIL for unhealthy NamespaceObservability, got %v", err)
-	}
-	if !strings.Contains(outObs.String(), "[FAIL] namespaceobservability/team-obs/default") {
-		t.Fatalf("expected NamespaceObservability check failure in doctor output:\n%s", outObs.String())
 	}
 }
 

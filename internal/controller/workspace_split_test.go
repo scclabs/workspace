@@ -18,7 +18,6 @@ package controller
 
 import (
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,7 +36,7 @@ import (
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
-func TestWorkspaceDelegatesRegistryAndObservabilityToChildren(t *testing.T) {
+func TestWorkspaceDelegatesRegistryAndProjectsObservability(t *testing.T) {
 	s := controllerUnitScheme(t)
 	ctx := t.Context()
 
@@ -61,9 +60,6 @@ observability:
 				StorageQuota: &quota50Gi,
 				AllowAdopt:   true,
 			},
-			Observability: &v1.NamespaceObservabilitySpec{
-				GrafanaRole: "Editor",
-			},
 		},
 	}
 
@@ -73,7 +69,6 @@ observability:
 		&v1.NamespaceNetwork{},
 		&v1.NamespaceQueue{},
 		&v1.NamespaceRegistry{},
-		&v1.NamespaceObservability{},
 	).WithObjects(cfgCM, ws).Build()
 
 	_, srv := newFakeHarbor(t)
@@ -90,12 +85,12 @@ observability:
 	loader := &platform.Loader{Reader: c, Namespace: "workspace-system"}
 	rec := events.NewFakeRecorder(32)
 	wsRec := &WorkspaceReconciler{
-		Client:    c,
-		APIReader: c,
-		Scheme:    s,
-		Config:    loader,
-		Recorder:  rec,
-		Harbor:    hc,
+		Client:          c,
+		APIReader:       c,
+		Scheme:          s,
+		Config:          loader,
+		Recorder:        rec,
+		RegistryEnabled: true,
 	}
 	regRec := &NamespaceRegistryReconciler{
 		Client:            c,
@@ -104,13 +99,6 @@ observability:
 		Harbor:            hc,
 		Recorder:          rec,
 		WorkspaceEnabled:  true,
-		PlatformNamespace: "workspace-system",
-	}
-	obsRec := &NamespaceObservabilityReconciler{
-		Client:            c,
-		APIReader:         c,
-		Config:            loader,
-		Recorder:          rec,
 		PlatformNamespace: "workspace-system",
 	}
 
@@ -132,22 +120,10 @@ observability:
 		t.Fatalf("projected NamespaceRegistry missing Workspace OwnerReference: %+v", nr.OwnerReferences)
 	}
 
-	// Verify Workspace projected NamespaceObservability/default with GrafanaRole.
-	no := &v1.NamespaceObservability{}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: "team-split", Name: singletonCRName}, no); err != nil {
-		t.Fatalf("get projected NamespaceObservability: %v", err)
-	}
-	if no.Spec.GrafanaRole != "Editor" || !ownedByWorkspace(no, "team-split") {
-		t.Fatalf("unexpected projected NamespaceObservability: %+v", no)
-	}
-
-	// Reconcile both delegated child controllers.
+	// Reconcile delegated registry controller.
 	childReq := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-split", Name: singletonCRName}}
 	if _, err := regRec.Reconcile(ctx, childReq); err != nil {
 		t.Fatalf("NamespaceRegistryReconciler reconcile: %v", err)
-	}
-	if _, err := obsRec.Reconcile(ctx, childReq); err != nil {
-		t.Fatalf("NamespaceObservabilityReconciler reconcile: %v", err)
 	}
 
 	// Verify companion build namespace and push/pull secrets were provisioned by NamespaceRegistryReconciler.
@@ -158,7 +134,7 @@ observability:
 		t.Fatalf("expected push secret in team-split-build: %v", err)
 	}
 
-	// Re-reconcile Workspace and verify status aggregation from both children.
+	// Re-reconcile Workspace and verify status aggregation.
 	if _, err := wsRec.Reconcile(ctx, wsReq); err != nil {
 		t.Fatalf("WorkspaceReconciler status aggregate reconcile: %v", err)
 	}
@@ -173,10 +149,7 @@ observability:
 		t.Fatalf("expected ConditionRegistry=True, got %+v", gotWS.Status.Conditions)
 	}
 	if gotWS.Status.Observability == nil || gotWS.Status.Observability.MetricsURL == "" || gotWS.Status.Observability.GrafanaURL != "https://grafana.example.com" {
-		t.Fatalf("unexpected aggregated Workspace.Status.Observability: %+v", gotWS.Status.Observability)
-	}
-	if !meta.IsStatusConditionTrue(gotWS.Status.Conditions, v1.ConditionObservability) {
-		t.Fatalf("expected ConditionObservability=True, got %+v", gotWS.Status.Conditions)
+		t.Fatalf("unexpected Workspace.Status.Observability: %+v", gotWS.Status.Observability)
 	}
 }
 
@@ -251,61 +224,5 @@ storage:
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "existing-team", Name: "ca-bundle"}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ca-bundle pruned after opt-out, got err=%v", err)
-	}
-}
-
-func TestNamespaceQueueBillingCircuitBreaker(t *testing.T) {
-	s := controllerUnitScheme(t)
-	ctx := t.Context()
-
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "billing-ns"}}
-	consumed := resource.MustParse("10")
-	start := metav1.NewTime(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
-	nq := &v1.NamespaceQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "billing-ns", Generation: 1},
-		Spec: v1.NamespaceQueueSpec{
-			Billing: &v1.WorkspaceBillingSpec{
-				CostCenter: "dept-ai",
-				Owner:      "alice@example.com",
-				Budget: &v1.WorkspaceBudgetSpec{
-					Period:         v1.BillingPeriodMonthly,
-					LimitGPUHours:  10,
-					ExceededAction: v1.BudgetExceededSuspendHold,
-				},
-			},
-		},
-		Status: v1.NamespaceQueueStatus{
-			AllocatedGPUs: map[string]int32{"h800-rdma": 4},
-			Billing: &v1.WorkspaceBillingStatus{
-				ConsumedGPUHours: &consumed,
-				PeriodStart:      &start,
-			},
-		},
-	}
-
-	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(nq).WithObjects(ns, nq).Build()
-	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
-	queueRec := &NamespaceQueueReconciler{
-		Client:            c,
-		APIReader:         c,
-		Config:            &platform.Loader{Reader: c, Namespace: "workspace-system"},
-		Recorder:          events.NewFakeRecorder(16),
-		PlatformNamespace: "workspace-system",
-		Now:               func() time.Time { return now },
-	}
-
-	if _, err := queueRec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "billing-ns"}}); err != nil {
-		t.Fatalf("NamespaceQueueReconciler billing reconcile: %v", err)
-	}
-
-	got := &v1.NamespaceQueue{}
-	if err := c.Get(ctx, types.NamespacedName{Name: "billing-ns"}, got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Billing == nil || got.Status.Billing.BudgetState != budgetStateExceeded {
-		t.Fatalf("expected BudgetState=Exceeded, got %+v", got.Status.Billing)
-	}
-	if !meta.IsStatusConditionTrue(got.Status.Conditions, naming.ConditionBudgetWarning) {
-		t.Fatalf("expected ConditionBudgetWarning=True, got %+v", got.Status.Conditions)
 	}
 }

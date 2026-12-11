@@ -719,7 +719,6 @@ registry:
 integrations:
   devBox: true
   overlayNRI: true
-  metricsTenant: true
 storage:
   defaultTrashRetention: 24h
   csiConfigMasks:
@@ -778,7 +777,7 @@ security:
 	if !slices.Equal(full.Registry.ReservedProjects, []string{"platform", "infra"}) {
 		t.Fatalf("unexpected registry config: %+v", full.Registry)
 	}
-	if !full.Integrations.DevBox || !full.Integrations.OverlayNRI || !full.Integrations.MetricsTenant {
+	if !full.Integrations.DevBox || !full.Integrations.OverlayNRI {
 		t.Fatalf("unexpected integrations: %+v", full.Integrations)
 	}
 	if len(full.Storage.CSIConfigMasks) != 1 || full.Storage.CSIConfigMasks[0].Provisioner != "csi.juicefs.com" {
@@ -980,10 +979,6 @@ lifecycle:
   defaultDeletionProtection: true
 integrations:
   gatewayAPI: true
-  idleReaper: true
-  kueueProvisioning: true
-idleReaper:
-  prometheusURL: "http://prometheus.monitoring:9090"
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -998,11 +993,8 @@ idleReaper:
 	if !c.Lifecycle.DefaultDeletionProtection {
 		t.Fatal("expected lifecycle.defaultDeletionProtection=true")
 	}
-	if !c.Integrations.GatewayAPI || !c.Integrations.IdleReaper || !c.Integrations.KueueProvisioning {
+	if !c.Integrations.GatewayAPI {
 		t.Fatalf("integrations = %+v", c.Integrations)
-	}
-	if c.IdleReaper.GPUUtilizationMetric != DefaultIdleReaperMetric || c.IdleReaper.QueryTimeout != "10s" {
-		t.Fatalf("idleReaper defaults = %+v", c.IdleReaper)
 	}
 
 	for name, data := range map[string]string{
@@ -1020,14 +1012,6 @@ resourcePool:
 resourcePool:
   unhealthyNodeLabels:
     "not a key": "true"
-`,
-		"bad prometheus url": `
-idleReaper:
-  prometheusURL: "prometheus:9090"
-`,
-		"bad query timeout": `
-idleReaper:
-  queryTimeout: "-5s"
 `,
 	} {
 		if _, err := Parse([]byte(data)); err == nil {

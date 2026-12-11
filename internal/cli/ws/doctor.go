@@ -72,7 +72,6 @@ var expectedWorkspaceCRDs = []string{
 	"namespaceaccesses",
 	"namespaceregistries",
 	"namespacestorages",
-	"namespaceobservabilities",
 }
 
 // DoctorOptions configures `kubectl ws doctor [workspace | -n <namespace>]`.
@@ -693,7 +692,6 @@ type targetResources struct {
 	nqt   *v1.NamespaceQuota
 	na    *v1.NamespaceAccess
 	nr    *v1.NamespaceRegistry
-	nobs  *v1.NamespaceObservability
 }
 
 func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *DoctorReport {
@@ -791,10 +789,6 @@ func (s *Service) fetchTargetCRs(ctx context.Context, targetNS string, res *targ
 	nr := &v1.NamespaceRegistry{}
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: registrySingletonName}, nr); err == nil {
 		res.nr = nr
-	}
-	nobs := &v1.NamespaceObservability{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: registrySingletonName}, nobs); err == nil {
-		res.nobs = nobs
 	}
 }
 
@@ -957,9 +951,6 @@ func (s *Service) checkTargetCRConditions(targetNS string, res *targetResources,
 	}
 	if res.nr != nil {
 		inspectCRConditions("namespaceregistry/"+targetNS+"/"+res.nr.Name, res.nr.Status.Conditions, report)
-	}
-	if res.nobs != nil {
-		inspectCRConditions("namespaceobservability/"+targetNS+"/"+res.nobs.Name, res.nobs.Status.Conditions, report)
 	}
 }
 

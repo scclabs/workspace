@@ -135,18 +135,6 @@ func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
 	out.Spot = mergeSpot(out.Spot, def.Spot)
 	out.DefaultJobTTLSecondsAfterFinished = int32Or(
 		out.DefaultJobTTLSecondsAfterFinished, def.DefaultJobTTLSecondsAfterFinished)
-	if out.IdlePolicy == nil && def.IdlePolicy != nil {
-		out.IdlePolicy = def.IdlePolicy.DeepCopy()
-	}
-	if len(out.Schedules) == 0 && len(def.Schedules) > 0 {
-		out.Schedules = make([]v1.QuotaScheduleWindow, len(def.Schedules))
-		for i := range def.Schedules {
-			out.Schedules[i] = *def.Schedules[i].DeepCopy()
-		}
-	}
-	if len(out.AdmissionChecks) == 0 && len(def.AdmissionChecks) > 0 {
-		out.AdmissionChecks = slices.Clone(def.AdmissionChecks)
-	}
 	return out
 }
 

@@ -50,9 +50,6 @@ const (
 	IndexWorkspaceName        = "metadata.labels.workspace"
 	IndexIdentityTier         = "metadata.labels.identityTier"
 	IndexQueueGuaranteeFamily = "spec.guarantees.family"
-	// IndexTemplateRefName indexes a Workspace by spec.templateRef.name so a
-	// WorkspaceTemplate change enqueues only Continuous-sync workspaces using it.
-	IndexTemplateRefName = "spec.templateRef.name"
 
 	annotationLastAppliedConfig    = "kubectl.kubernetes.io/last-applied-configuration"
 	defaultMaxConcurrentReconciles = 8
@@ -105,17 +102,6 @@ func RegisterFieldIndexes(
 			return fmt.Errorf("index RoleBinding %s: %w", IndexWorkspaceName, err)
 		}
 	}
-	if allow(NameWorkspace) {
-		if err := indexer.IndexField(ctx, &v1.Workspace{}, IndexTemplateRefName, func(obj client.Object) []string {
-			ws, ok := obj.(*v1.Workspace)
-			if !ok || ws.Spec.TemplateRef == nil || ws.Spec.TemplateRef.Name == "" {
-				return nil
-			}
-			return []string{ws.Spec.TemplateRef.Name}
-		}); err != nil {
-			return fmt.Errorf("index Workspace %s: %w", IndexTemplateRefName, err)
-		}
-	}
 	if allow(NameResourcePool, NameQueue) {
 		if err := indexer.IndexField(ctx, &v1.NamespaceQueue{}, IndexQueueGuaranteeFamily, ExtractQueueGuaranteeFamilies); err != nil {
 			return fmt.Errorf("index NamespaceQueue %s: %w", IndexQueueGuaranteeFamily, err)
@@ -150,35 +136,21 @@ func RegisterFieldIndexes(
 }
 
 // ExtractQueueGuaranteeFamilies indexes a NamespaceQueue by every positive-GPU
-// hardware family declared in spec.guarantees or inside any QuotaSchedule window,
-// so N+1 hot-spare accounting reacts to tidal guarantees too.
+// hardware family declared in spec.guarantees.
 func ExtractQueueGuaranteeFamilies(obj client.Object) []string {
 	nq, ok := obj.(*v1.NamespaceQueue)
-	if !ok || !nq.DeletionTimestamp.IsZero() {
+	if !ok || !nq.DeletionTimestamp.IsZero() || len(nq.Spec.Guarantees) == 0 {
 		return nil
 	}
-	total := len(nq.Spec.Guarantees)
-	for i := range nq.Spec.Schedules {
-		total += len(nq.Spec.Schedules[i].Guarantees)
-	}
-	if total == 0 {
-		return nil
-	}
-	out := make([]string, 0, total)
-	add := func(guarantees []v1.WorkspaceComputeQuota) {
-		for _, g := range guarantees {
-			if g.GuaranteedGPUs <= 0 {
-				continue
-			}
-			fam := naming.HardwareFamilyKey(g.GPUModel, g.RDMA)
-			if !slices.Contains(out, fam) {
-				out = append(out, fam)
-			}
+	out := make([]string, 0, len(nq.Spec.Guarantees))
+	for _, g := range nq.Spec.Guarantees {
+		if g.GuaranteedGPUs <= 0 {
+			continue
 		}
-	}
-	add(nq.Spec.Guarantees)
-	for i := range nq.Spec.Schedules {
-		add(nq.Spec.Schedules[i].Guarantees)
+		fam := naming.HardwareFamilyKey(g.GPUModel, g.RDMA)
+		if !slices.Contains(out, fam) {
+			out = append(out, fam)
+		}
 	}
 	return out
 }

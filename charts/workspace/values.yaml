@@ -20,10 +20,6 @@ integrations:
   ## PVC/StorageClass webhook RBAC, default JuiceFS entry in platform.config.storage.csiConfigMasks).
   juicefsMask:
     enabled: false
-  ## Observability MetricsTenant integration (obs.scclabs.dev metricstenants RBAC and
-  ## platform.config.integrations.metricsTenant).
-  metricsTenant:
-    enabled: false
   ## Kubeflow Training Operator & Trainer CRDs (kubeflow.org, trainer.kubeflow.org)
   ## in aggregated RBAC, webhook rules, workload-queue-policy, and manager-role.
   kubeflow:
@@ -49,15 +45,6 @@ integrations:
   ## tenant-namespace ReferenceGrant for the platform Gateway.
   gatewayAPI:
     enabled: false
-  ## Idle GPU reaper (F6 phase two). Sets platform.config.integrations.idleReaper;
-  ## endpoints are configured under platform.config.idleReaper (prometheusURL,
-  ## gpuUtilizationMetric, queryTimeout).
-  idleReaper:
-    enabled: false
-  ## Kueue ProvisioningRequest admission check passthrough. Sets
-  ## platform.config.integrations.kueueProvisioning.
-  kueueProvisioning:
-    enabled: false
 
 ## Kueue queue/cohort/flavor projection (null inherits profile: true for ai, false for basic).
 kueue:
@@ -79,7 +66,6 @@ controllers:
   queue: true
   access: true
   registry: true
-  observability: true
   storage: true
   # null inherits controllers.workspace.
   sync: null

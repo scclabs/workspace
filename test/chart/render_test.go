@@ -535,7 +535,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		for _, want := range []string{
 			"devbox: false",
 			"overlayNRI: false",
-			"metricsTenant: false",
 			"- kube-system",
 			"- kueue-system",
 			"- testrel-workspace-webhook-server-cert",
@@ -667,7 +666,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		for _, want := range []string{
 			"overlay.nri.scclabs.dev/",
 			"system:serviceaccount:devbox-system:",
-			"metricstenants",
 			"persistentvolumeclaims",
 			"kubeflow.org",
 			"trainer.kubeflow.org",
@@ -702,8 +700,8 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if parseErr != nil {
 			t.Fatalf("rendered workspace-platform ConfigMap failed platform.Parse: %v\n%s", parseErr, cfgYAML)
 		}
-		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.OverlayNRI || !parsedCfg.Integrations.MetricsTenant {
-			t.Errorf("expected all 3 platform integrations true, got %+v", parsedCfg.Integrations)
+		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.OverlayNRI {
+			t.Errorf("expected platform integrations true, got %+v", parsedCfg.Integrations)
 		}
 		if len(parsedCfg.Storage.CSIConfigMasks) != 1 || parsedCfg.Storage.CSIConfigMasks[0].MountSubPath != ".config" || parsedCfg.Storage.CSIConfigMasks[0].MaskFileName != "empty" {
 			t.Errorf("unexpected juicefsMask CSIConfigMasks: %+v", parsedCfg.Storage.CSIConfigMasks)
@@ -711,7 +709,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		for _, want := range []string{
 			"devbox: true",
 			"overlayNRI: true",
-			"metricsTenant: true",
 			"provisioner: csi.juicefs.com",
 			"storageClassPrefix: shared-juice",
 			"mountSubPath: .config",
@@ -729,44 +726,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			if !strings.Contains(cfgYAML, want) {
 				t.Errorf("workspace-platform ConfigMap missing %q:\n%s", want, cfgYAML)
 			}
-		}
-	})
-
-	t.Run("metricsTenant-rbac-scoped-to-workspace-read-and-observability-write", func(t *testing.T) {
-		// Neither workspace nor observability controller -> no metricstenants RBAC.
-		noneObjs, _ := renderChart(t, "workspace-system",
-			"--set", "integrations.metricsTenant.enabled=true",
-			"--set", "controllers.workspace=false",
-			"--set", "controllers.observability=false",
-			"--set", "controllers.network=true",
-		)
-		crNone := findObject(noneObjs, "ClusterRole", "", "testrel-workspace-manager-role")
-		if crNone == nil {
-			t.Fatal("expected manager-role")
-		}
-		if got := roleVerbsForResource(t, crNone, "obs.scclabs.dev", "metricstenants"); len(got) != 0 {
-			t.Errorf("metricstenants RBAC must be omitted when both workspace and observability are disabled, got %v", got)
-		}
-
-		// Workspace enabled, observability disabled -> read-only get/list/watch for WorkspaceReconciler watch.
-		wsOnlyObjs, _ := renderChart(t, "workspace-system",
-			"--set", "integrations.metricsTenant.enabled=true",
-			"--set", "controllers.workspace=true",
-			"--set", "controllers.observability=false",
-		)
-		crWS := findObject(wsOnlyObjs, "ClusterRole", "", "testrel-workspace-manager-role")
-		if got := roleVerbsForResource(t, crWS, "obs.scclabs.dev", "metricstenants"); !slices.Equal(got, []string{"get", "list", "watch"}) {
-			t.Errorf("expected read-only metricstenants verbs for workspace=true,observability=false, got %v", got)
-		}
-
-		// Observability enabled -> full read + write verbs.
-		withObsObjs, _ := renderChart(t, "workspace-system",
-			"--set", "integrations.metricsTenant.enabled=true",
-			"--set", "controllers.observability=true",
-		)
-		cr2 := findObject(withObsObjs, "ClusterRole", "", "testrel-workspace-manager-role")
-		if got := roleVerbsForResource(t, cr2, "obs.scclabs.dev", "metricstenants"); !slices.Equal(got, []string{"create", "get", "list", "patch", "update", "watch"}) {
-			t.Errorf("expected full metricstenants verbs when observability=true, got %v", got)
 		}
 	})
 

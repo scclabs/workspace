@@ -6,14 +6,11 @@
 {{- $acc := eq (include "workspace.controllerEnabled" (dict "name" "access" "context" .)) "true" }}
 {{- $reg := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
 {{- $storage := eq (include "workspace.controllerEnabled" (dict "name" "storage" "context" .)) "true" }}
-{{- $obs := eq (include "workspace.controllerEnabled" (dict "name" "observability" "context" .)) "true" }}
 {{- $sync := eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
-{{- $metricsTenant := eq (include "workspace.integrationEnabled" (dict "name" "metricsTenant" "context" .)) "true" }}
 {{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
-{{- $idleReaper := eq (include "workspace.integrationEnabled" (dict "name" "idleReaper" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
@@ -62,7 +59,7 @@ rules:
   verbs:
   - create
   - patch
-{{- if or $ws $rp $net $quota $queue $obs $sync }}
+{{- if or $ws $rp $net $quota $queue $sync }}
 - apiGroups:
   - ""
   resources:
@@ -401,10 +398,6 @@ rules:
 {{- $crdFin = append $crdFin "namespacestorages/finalizers" }}
 {{- $crdStatus = append $crdStatus "namespacestorages/status" }}
 {{- end }}
-{{- if $obs }}
-{{- $crdRW = append $crdRW "namespaceobservabilities" }}
-{{- $crdStatus = append $crdStatus "namespaceobservabilities/status" }}
-{{- end }}
 {{- if and $rp (not $queue) }}
 # ResourcePool / Cohort projection watches NamespaceQueues read-only.
 - apiGroups:
@@ -508,24 +501,6 @@ rules:
   - list
   - watch
 {{- end }}
-{{- if $idleReaper }}
-# IdleReaper annotates and evicts idle GPU Pods when integrations.idleReaper is enabled.
-- apiGroups:
-  - ""
-  resources:
-  - pods
-  verbs:
-  - get
-  - list
-  - watch
-  - patch
-- apiGroups:
-  - ""
-  resources:
-  - pods/eviction
-  verbs:
-  - create
-{{- end }}
 {{- if and $gatewayAPI $net }}
 # NamespaceNetworkReconciler projects ReferenceGrants when integrations.gatewayAPI is enabled.
 - apiGroups:
@@ -540,19 +515,4 @@ rules:
   - patch
   - update
   - watch
-{{- end }}
-{{- if and $metricsTenant (or $ws $obs) }}
-- apiGroups:
-  - obs.scclabs.dev
-  resources:
-  - metricstenants
-  verbs:
-  - get
-  - list
-  - watch
-  {{- if $obs }}
-  - create
-  - update
-  - patch
-  {{- end }}
 {{- end }}

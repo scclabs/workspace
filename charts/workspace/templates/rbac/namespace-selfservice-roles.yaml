@@ -17,7 +17,6 @@ rules:
   - workspace.scclabs.dev
   resources:
   - namespaceregistries
-  - namespaceobservabilities
   verbs:
   - get
   - list
@@ -30,7 +29,6 @@ rules:
   - workspace.scclabs.dev
   resources:
   - namespaceregistries/status
-  - namespaceobservabilities/status
   verbs:
   - get
 ---
@@ -51,8 +49,6 @@ rules:
   resources:
   - namespaceregistries
   - namespaceregistries/status
-  - namespaceobservabilities
-  - namespaceobservabilities/status
   verbs:
   - get
   - list

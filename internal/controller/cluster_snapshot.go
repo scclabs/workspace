@@ -28,7 +28,6 @@ import (
 	toolscache "k8s.io/client-go/tools/cache"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 )
@@ -212,13 +211,6 @@ func NewClusterStateIndex(extraGPUResources ...string) *ClusterStateIndex {
 	}
 	i.current.Store(emptyClusterSnapshot)
 	return i
-}
-
-func (i *ClusterStateIndex) now() time.Time {
-	if i != nil && i.Now != nil {
-		return i.Now()
-	}
-	return time.Now()
 }
 
 // SetExtraGPUResources updates the custom GPU extended resource names recognized
@@ -418,7 +410,7 @@ func (i *ClusterStateIndex) UpsertQueue(nq *v1.NamespaceQueue) {
 		i.DeleteQueue(nq.Namespace, nq.Name)
 		return
 	}
-	families := effectiveQueueFamilies(nq, i.now())
+	families := effectiveQueueFamilies(nq)
 	key := queueKey(nq.Namespace, nq.Name)
 
 	i.mu.Lock()
@@ -612,9 +604,12 @@ func buildPoolState(cur *ClusterSnapshot, pool *v1.ResourcePool, selector labels
 	return ps
 }
 
-func effectiveQueueFamilies(nq *v1.NamespaceQueue, now time.Time) map[string]int32 {
+func effectiveQueueFamilies(nq *v1.NamespaceQueue) map[string]int32 {
+	if nq == nil {
+		return nil
+	}
 	var out map[string]int32
-	for _, g := range capacity.EffectiveGuarantees(nq, now) {
+	for _, g := range nq.Spec.Guarantees {
 		if g.GuaranteedGPUs <= 0 {
 			continue
 		}
