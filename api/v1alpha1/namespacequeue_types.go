@@ -123,6 +123,10 @@ type NamespaceQueueSpec struct {
 	// guarantees, opportunistic spot caps, default job TTL, idle policy,
 	// cron quota schedules, and Kueue admission checks.
 	WorkspaceComputeSpec `json:",inline"`
+	// billing optionally declares chargeback metadata and GPU-hour budget guardrails
+	// enforced directly by the queue controller using observed AllocatedGPUs.
+	// +optional
+	Billing *WorkspaceBillingSpec `json:"billing,omitempty"`
 }
 
 // NamespaceQueueStatus defines the observed Kueue queue state of a NamespaceQueue.
@@ -148,6 +152,9 @@ type NamespaceQueueStatus struct {
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
 	ActiveSchedule string `json:"activeSchedule,omitempty"`
+	// billing reports the current GPU-hour accounting period when spec.billing is set.
+	// +optional
+	Billing *WorkspaceBillingStatus `json:"billing,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional

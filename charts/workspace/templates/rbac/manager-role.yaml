@@ -7,6 +7,7 @@
 {{- $reg := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
 {{- $storage := eq (include "workspace.controllerEnabled" (dict "name" "storage" "context" .)) "true" }}
 {{- $obs := eq (include "workspace.controllerEnabled" (dict "name" "observability" "context" .)) "true" }}
+{{- $sync := eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
@@ -39,10 +40,10 @@ rules:
   - get
   - list
   - watch
-  {{- if or $ws $net $queue }}
+  {{- if or $ws $net $queue $sync $reg }}
   - patch
   {{- end }}
-  {{- if $ws }}
+  {{- if or $ws $reg }}
   - create
   - update
   - delete
@@ -61,7 +62,7 @@ rules:
   verbs:
   - create
   - patch
-{{- if or $ws $rp $net $quota $queue $obs }}
+{{- if or $ws $rp $net $quota $queue $obs $sync }}
 - apiGroups:
   - ""
   resources:
@@ -92,7 +93,7 @@ rules:
   - ""
   resources:
   {{- if $ws }}
-  # Workspace reconciler manages shared ConfigMaps and optional CSI mask ConfigMaps.
+  # Workspace reconciler manages fallback shared ConfigMaps and optional CSI mask ConfigMaps when sync is disabled.
   - configmaps
   {{- end }}
   - limitranges
@@ -114,7 +115,21 @@ rules:
   verbs:
   - get
 {{- end }}
-{{- if or $ws $reg }}
+{{- if and $sync (not $ws) }}
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+{{- end }}
+{{- if or $ws $reg $sync }}
 - apiGroups:
   - ""
   resources:
@@ -150,7 +165,7 @@ rules:
   - update
   {{- end }}
 {{- end }}
-{{- if or $ws $reg }}
+{{- if or $ws $reg $sync }}
 - apiGroups:
   - ""
   resources:
@@ -251,6 +266,8 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
+{{- if or $ws $net $reg }}
 - apiGroups:
   - networking.k8s.io
   resources:

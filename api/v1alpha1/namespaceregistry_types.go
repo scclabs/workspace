@@ -17,12 +17,13 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // PushSecretMode controls whether NamespaceRegistry provisions a Harbor push Secret.
-// +kubebuilder:validation:Enum=None;SameNamespace
+// +kubebuilder:validation:Enum=None;SameNamespace;CompanionBuildNamespace
 type PushSecretMode string
 
 const (
@@ -30,17 +31,49 @@ const (
 	PushSecretNone PushSecretMode = "None"
 	// PushSecretSameNamespace also provisions a push Secret in the same Namespace.
 	PushSecretSameNamespace PushSecretMode = "SameNamespace"
+	// PushSecretCompanionBuildNamespace provisions a push Secret in the isolated
+	// companion build Namespace (<ns>-build) and uses workspace-registry-pull / workspace-registry names.
+	// Reserved for Workspace-managed or cluster-admin provisioned NamespaceRegistries.
+	PushSecretCompanionBuildNamespace PushSecretMode = "CompanionBuildNamespace"
 )
 
 // NamespaceRegistrySpec configures self-service Harbor project provisioning
 // for the Namespace containing this singleton resource (metadata.name == "default").
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.project) == has(self.project) && (!has(self.project) || oldSelf.project == self.project)",message="spec.project is immutable"
 type NamespaceRegistrySpec struct {
+	// enabled toggles Harbor project and credential provisioning for this namespace.
+	// Defaults to true when omitted.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// project optionally overrides the Harbor project name.
+	// Empty defaults to the operator projectPrefix + metadata.namespace.
+	// Immutable once set or left empty. Restricted to cluster admins and Workspace controller.
+	// +optional
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$"
+	// +kubebuilder:validation:XValidation:rule="self != 'library'",message="spec.project must not use the reserved name library"
+	Project string `json:"project,omitempty"`
+	// storageQuota optionally caps Harbor project storage usage (e.g. "200Gi").
+	// Empty uses the operator default (--harbor-storage-quota-bytes).
+	// Restricted to cluster admins and Workspace controller.
+	// +optional
+	StorageQuota *resource.Quantity `json:"storageQuota,omitempty"`
+	// allowAdopt permits binding to an existing Harbor project that does not carry
+	// this namespace's ownership label. Restricted to cluster admins and Workspace controller.
+	// +optional
+	AllowAdopt bool `json:"allowAdopt,omitempty"`
+	// oidcAdminGroup optionally names a Harbor OIDC user group to grant ProjectAdmin
+	// access on this Harbor project. Restricted to cluster admins and Workspace controller.
+	// +optional
+	// +kubebuilder:validation:MaxLength=255
+	OIDCAdminGroup string `json:"oidcAdminGroup,omitempty"`
 	// attachToDefaultSA appends the managed pull Secret to the Namespace's default
 	// ServiceAccount imagePullSecrets (defaults to true when omitted).
 	// +optional
 	AttachToDefaultSA *bool `json:"attachToDefaultSA,omitempty"`
-	// pushSecret controls whether a push robot Secret is written into the same Namespace.
-	// Defaults to None.
+	// pushSecret controls whether a push robot Secret is provisioned and where it is placed.
+	// Defaults to None. CompanionBuildNamespace is restricted to cluster admins and Workspace controller.
 	// +kubebuilder:default=None
 	// +optional
 	PushSecret PushSecretMode `json:"pushSecret,omitempty"`

@@ -74,6 +74,65 @@ spec:
                 maxItems: 8
                 type: array
                 x-kubernetes-list-type: set
+              billing:
+                description: |-
+                  billing optionally declares chargeback metadata and GPU-hour budget guardrails
+                  enforced directly by the queue controller using observed AllocatedGPUs.
+                properties:
+                  budget:
+                    description: budget optionally enforces a GPU-hour budget for
+                      this workspace.
+                    properties:
+                      exceededAction:
+                        default: Warn
+                        description: exceededAction selects the queue action once
+                          100% of the budget is consumed (defaults to Warn).
+                        enum:
+                        - Warn
+                        - SuspendHold
+                        - SuspendHoldAndDrain
+                        type: string
+                      limitGPUHours:
+                        description: limitGPUHours is the period budget in GPU-hours
+                          (must be greater than zero).
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      period:
+                        default: Monthly
+                        description: period selects the accounting window (defaults
+                          to Monthly).
+                        enum:
+                        - Monthly
+                        - Total
+                        type: string
+                      warningThresholdPercent:
+                        default: 80
+                        description: warningThresholdPercent is the usage percentage
+                          that raises ConditionBudgetWarning (defaults to 80).
+                        format: int32
+                        maximum: 100
+                        minimum: 1
+                        type: integer
+                    required:
+                    - limitGPUHours
+                    type: object
+                    x-kubernetes-validations:
+                    - message: billing.budget.warningThresholdPercent must be between
+                        1 and 100
+                      rule: '!has(self.warningThresholdPercent) || (self.warningThresholdPercent
+                        >= 1 && self.warningThresholdPercent <= 100)'
+                  costCenter:
+                    description: costCenter is the chargeback cost center label (e.g.
+                      "dept-nlp-2026").
+                    maxLength: 128
+                    type: string
+                  owner:
+                    description: owner is the human accountable for this workspace's
+                      spend (e.g. "alice@example.com").
+                    maxLength: 256
+                    type: string
+                type: object
               cohort:
                 description: |-
                   cohort optionally assigns this workspace's ClusterQueues to an intermediate department
@@ -402,6 +461,27 @@ spec:
                   type: integer
                 description: allocatedGPUs tracks active OnDemand GPU allocations
                   per hardware family key.
+                type: object
+              billing:
+                description: billing reports the current GPU-hour accounting period
+                  when spec.billing is set.
+                properties:
+                  budgetState:
+                    description: budgetState is WithinBudget | Warning | Exceeded.
+                    type: string
+                  consumedGPUHours:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: consumedGPUHours is the GPU-hours consumed in the
+                      current period.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  periodStart:
+                    description: periodStart is the start of the current accounting
+                      period.
+                    format: date-time
+                    type: string
                 type: object
               clusterQueue:
                 description: clusterQueue is the default Kueue ClusterQueue (e.g.

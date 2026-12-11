@@ -114,6 +114,8 @@ const (
 	LabelObservabilityEnabled = "obs.scclabs.dev/enabled"
 	// LabelAccessEnabled marks a standalone Namespace opted in for NamespaceAccess management ("true").
 	LabelAccessEnabled = "workspace.scclabs.dev/access-enabled"
+	// LabelSyncShared opts a Namespace into platform sharedResources and CSI config mask mirroring ("true").
+	LabelSyncShared = "workspace.scclabs.dev/sync-shared"
 	// LabelOwnerKind identifies the atomic Namespace* CRD kind owning a child resource.
 	LabelOwnerKind = "workspace.scclabs.dev/owner-kind"
 	// LabelAccessNamespace records the target Namespace of a NamespaceAccess-managed SA/RoleBinding.

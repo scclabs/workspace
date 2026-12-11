@@ -703,6 +703,25 @@ spec:
                     ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) ==
                     0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains)
                     == 0))
+              observability:
+                description: |-
+                  observability optionally configures NamespaceObservability defaults (grafanaRole, rotateID)
+                  projected to the Workspace-owned NamespaceObservability/default singleton.
+                properties:
+                  grafanaRole:
+                    description: |-
+                      grafanaRole sets the default Managed Grafana Organization role ("Viewer" or "Editor")
+                      forwarded to MetricsTenant when the observability operator is installed.
+                    enum:
+                    - Viewer
+                    - Editor
+                    type: string
+                  rotateID:
+                    description: rotateID triggers a credential rotation on the underlying
+                      MetricsTenant when changed.
+                    maxLength: 128
+                    type: string
+                type: object
               quota:
                 description: quota caps non-Kueue namespace resources (pods, storage,
                   PVC count).

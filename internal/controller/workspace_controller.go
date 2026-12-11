@@ -77,6 +77,7 @@ const (
 	phaseSuspended                   = "Suspended"
 	gatewayDedicatedMode             = "Dedicated"
 	kindRoleBinding                  = "RoleBinding"
+	kindNamespace                    = "Namespace"
 
 	reasonGracePeriod      = "GracePeriod"
 	reasonRetentionExpired = "RetentionExpired"
@@ -117,6 +118,12 @@ type WorkspaceReconciler struct {
 	AccessDisabled bool
 	// StorageDisabled is true when the NamespaceStorage controller is disabled via --controllers.
 	StorageDisabled bool
+	// RegistryDisabled is true when the NamespaceRegistry controller is disabled via --controllers.
+	RegistryDisabled bool
+	// ObservabilityDisabled is true when the NamespaceObservability controller is disabled via --controllers.
+	ObservabilityDisabled bool
+	// SyncDisabled is true when the NamespaceSync controller is disabled via --controllers.
+	SyncDisabled bool
 	// Harbor optionally provisions workspace Harbor projects and dual-slot pull/push robot Secrets.
 	Harbor registry.Provider
 	// PlatformClientSA optionally names the legacy static platform ServiceAccount
@@ -151,7 +158,7 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses;namespacestorages,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses;namespacestorages;namespaceregistries;namespaceobservabilities,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspacetemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
@@ -371,11 +378,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	expired, ttlRequeue := r.evaluateWorkspaceTTL(ws, orig)
-	budgetSuspend, budgetPolicy := r.evaluateWorkspaceBilling(ws, orig)
-	if budgetPolicy != "" {
-		ws.Spec.SuspendPolicy = budgetPolicy
-	}
-	effectiveSuspend := ws.Spec.Suspend || expired || budgetSuspend
+	effectiveSuspend := ws.Spec.Suspend || expired
 	accessFrozen := accessFreezeActive(ws, expired)
 
 	var allChildrenReady bool
@@ -412,7 +415,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	if allChildrenReady {
 		setCondition(ws, v1.ConditionReady, metav1.ConditionTrue, phaseReady, "")
-		if effectiveSuspend {
+		if effectiveSuspend || isWorkspaceBudgetSuspended(ws) {
 			ws.Status.Phase = phaseSuspended
 			if orig.Status.Phase != phaseSuspended {
 				recordEventf(r.Recorder, ws, corev1.EventTypeNormal, phaseSuspended, "Suspend",
@@ -442,7 +445,6 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 		ws.Status.Phase = phasePending
 	}
-	requeueAfter = minPositiveDuration(requeueAfter, r.billingRequeueAfter(ws, effectiveSuspend))
 	return ctrl.Result{RequeueAfter: requeueAfter}, patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
 }
 
@@ -669,27 +671,35 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if !r.StorageDisabled {
 		b = b.Watches(&v1.NamespaceStorage{}, childHandler, childPred)
 	}
+	if !r.RegistryDisabled {
+		b = b.Watches(&v1.NamespaceRegistry{}, childHandler, childPred)
+	}
+	if !r.ObservabilityDisabled {
+		b = b.Watches(&v1.NamespaceObservability{}, childHandler, childPred)
+	}
 	b = b.
 		Watches(&v1.WorkspaceTemplate{}, templateChanged, builder.WithPredicates(templateGenerationPredicate)).
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
 		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
 		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS)))
-	if r.SharedSecretCache != nil {
-		allWorkspacesForSecret := handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, _ *corev1.Secret) []reconcile.Request {
-			r.markAllNeedsFull()
-			return workspaceRequests(ctx)
-		})
-		b = b.WatchesRawSource(source.Kind(
-			r.SharedSecretCache,
-			&corev1.Secret{},
-			allWorkspacesForSecret,
-			r.sharedSourceSecretTypedPredicate(platformNS),
-		))
-	} else {
-		b = b.Watches(&corev1.Secret{}, allWorkspacesFull, builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
+	if r.SyncDisabled {
+		if r.SharedSecretCache != nil {
+			allWorkspacesForSecret := handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, _ *corev1.Secret) []reconcile.Request {
+				r.markAllNeedsFull()
+				return workspaceRequests(ctx)
+			})
+			b = b.WatchesRawSource(source.Kind(
+				r.SharedSecretCache,
+				&corev1.Secret{},
+				allWorkspacesForSecret,
+				r.sharedSourceSecretTypedPredicate(platformNS),
+			))
+		} else {
+			b = b.Watches(&corev1.Secret{}, allWorkspacesFull, builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
+		}
 	}
 
-	if initCfg != nil && initCfg.Integrations.MetricsTenant && metricsTenantInstalled(r.restMapper()) {
+	if r.ObservabilityDisabled && initCfg != nil && initCfg.Integrations.MetricsTenant && metricsTenantInstalled(r.restMapper()) {
 		byMetricsTenant := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 			if o.GetNamespace() == "" {
 				return nil
