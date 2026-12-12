@@ -37,6 +37,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -115,7 +116,7 @@ var _ = BeforeSuite(func() {
 	})
 	Expect(err).NotTo(HaveOccurred())
 	Expect(SetupManagerFieldIndexes(mgr, nil, true)).To(Succeed())
-	loader := &platform.Loader{Reader: mgr.GetClient(), Namespace: configNamespace}
+	loader := &platformloader.Loader{Reader: mgr.GetClient(), Namespace: configNamespace}
 	catalog := NewClusterHardwareCatalog()
 	accounting := NewNodeAccountingStore()
 	for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{

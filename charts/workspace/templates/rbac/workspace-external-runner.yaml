@@ -1,6 +1,14 @@
 {{- $rbac := .Values.rbac | default dict }}
 {{- $ext := $rbac.externalAccessRoles | default dict }}
 {{- if $ext.enabled }}
+{{- $allowMemberExec := true }}
+{{- if and (hasKey $rbac "allowMemberPodExec") (not (kindIs "invalid" $rbac.allowMemberPodExec)) }}
+{{-   $allowMemberExec = $rbac.allowMemberPodExec }}
+{{- end }}
+{{- $allowRunnerExec := $allowMemberExec }}
+{{- if and (hasKey $rbac "allowRunnerPodExec") (not (kindIs "invalid" $rbac.allowRunnerPodExec)) }}
+{{-   $allowRunnerExec = $rbac.allowRunnerPodExec }}
+{{- end }}
 # Scoped workload runner role bound via RoleBinding inside a single Workspace
 # namespace for external kubeconfig users. Aggregates every ClusterRole labelled
 # workspace.scclabs.dev/aggregate-to-external-runner=true.
@@ -19,10 +27,10 @@ aggregationRule:
       workspace.scclabs.dev/aggregate-to-external-runner: "true"
 ---
 # Core Kubernetes and Workspace rules aggregated into workspace-external-runner.
-# Permits tenant workloads (including standalone Pods and interactive pods/exec,
-# pods/attach, pods/portforward) while omitting DaemonSets, pods/binding,
-# pods/ephemeralcontainers, Namespace/Quota/NetworkPolicy/Kueue writes, and
-# Multus/Spiderpool CNI/IPAM CRDs.
+# Permits tenant workloads (and optionally interactive pods/exec, pods/attach,
+# pods/portforward when rbac.allowRunnerPodExec is true) while omitting DaemonSets,
+# pods/binding, pods/ephemeralcontainers, Namespace/Quota/NetworkPolicy/Kueue
+# writes, and Multus/CNI/IPAM CRDs.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -52,6 +60,7 @@ rules:
   - update
   - patch
   - delete
+{{- if $allowRunnerExec }}
 - apiGroups:
   - ""
   resources:
@@ -61,6 +70,7 @@ rules:
   verbs:
   - get
   - create
+{{- end }}
 - apiGroups:
   - ""
   resources:

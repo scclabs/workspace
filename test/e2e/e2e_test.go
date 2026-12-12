@@ -42,8 +42,13 @@ const serviceAccountName = "workspace-controller-manager"
 // metricsServiceName is the name of the metrics service of the project
 const metricsServiceName = "workspace-controller-manager-metrics-service"
 
-// metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-const metricsRoleBindingName = "workspace-metrics-binding"
+// metricsReaderClusterRole is the ClusterRole granting /metrics scrape access.
+func metricsReaderClusterRole() string {
+	if v := os.Getenv("METRICS_READER_CLUSTER_ROLE"); v != "" {
+		return v
+	}
+	return "workspace-metrics-reader"
+}
 
 var _ = Describe("Manager", Ordered, func() {
 	var controllerPodName string
@@ -68,8 +73,11 @@ var _ = Describe("Manager", Ordered, func() {
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
-		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
+		By("deploying the controller-manager via Helm")
+		cmd = exec.Command("make", "helm-deploy",
+			fmt.Sprintf("IMG=%s", managerImage),
+			fmt.Sprintf("HELM_NAMESPACE=%s", namespace),
+		)
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
 	})
@@ -81,8 +89,8 @@ var _ = Describe("Manager", Ordered, func() {
 		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace)
 		_, _ = utils.Run(cmd)
 
-		By("undeploying the controller-manager")
-		cmd = exec.Command("make", "undeploy")
+		By("uninstalling the controller-manager Helm release")
+		cmd = exec.Command("make", "helm-uninstall", fmt.Sprintf("HELM_NAMESPACE=%s", namespace))
 		_, _ = utils.Run(cmd)
 
 		By("uninstalling CRDs")
@@ -175,8 +183,8 @@ var _ = Describe("Manager", Ordered, func() {
 
 		It("should ensure the metrics endpoint is serving metrics", func() {
 			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
-			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
-				"--clusterrole=workspace-metrics-reader",
+			cmd := exec.Command("kubectl", "create", "clusterrolebinding", "workspace-metrics-binding",
+				fmt.Sprintf("--clusterrole=%s", metricsReaderClusterRole()),
 				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
 			)
 			_, err := utils.Run(cmd)

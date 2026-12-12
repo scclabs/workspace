@@ -90,6 +90,34 @@ func validateSecurityConfig(s *SecurityConfig) error {
 		}
 		s.BlockedSharedSecretNames[i] = v
 	}
+	for i, raw := range s.ProtectedMetadataPrefixes {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return fmt.Errorf("security.protectedMetadataPrefixes[%d]: must not be empty", i)
+		}
+		s.ProtectedMetadataPrefixes[i] = v
+	}
+	for i, raw := range s.ProtectedManagedBy {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return fmt.Errorf("security.protectedManagedBy[%d]: must not be empty", i)
+		}
+		s.ProtectedManagedBy[i] = v
+	}
+	for i, raw := range s.ReservedSecretNames {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return fmt.Errorf("security.reservedSecretNames[%d]: must not be empty", i)
+		}
+		s.ReservedSecretNames[i] = v
+	}
+	for i, raw := range s.ExemptNamespaceSuffixes {
+		v := strings.TrimSpace(raw)
+		if v == "" || strings.ContainsAny(v, " \t\r\n/") {
+			return fmt.Errorf("security.exemptNamespaceSuffixes[%d] %q is invalid", i, raw)
+		}
+		s.ExemptNamespaceSuffixes[i] = v
+	}
 	return nil
 }
 
@@ -150,19 +178,23 @@ func validateComputeConfig(c *ComputeConfig) error {
 
 const secretTypeHelmReleaseV1 corev1.SecretType = "helm.sh/release.v1"
 
-func isReservedSharedSecretName(name string) bool {
-	switch name {
-	case "imgbuild-registry-pull",
-		"observability-credentials",
-		"observability-grafana-login",
-		ConfigMapName:
+func isReservedSharedSecretName(name string, extraReserved []string) bool {
+	if name == ConfigMapName || name == "webhook-server-cert" || name == "metrics-server-cert" {
 		return true
 	}
-	return strings.HasPrefix(name, "default-token-")
+	if strings.HasPrefix(name, "default-token-") {
+		return true
+	}
+	for _, raw := range extraReserved {
+		if r := strings.TrimSpace(raw); r != "" && name == r {
+			return true
+		}
+	}
+	return false
 }
 
-func isBlockedSharedSourceSecretName(name string) bool {
-	if isReservedSharedSecretName(name) {
+func isBlockedSharedSourceSecretName(name string, extraReserved []string) bool {
+	if isReservedSharedSecretName(name, extraReserved) {
 		return true
 	}
 	return strings.HasSuffix(name, "-webhook-server-cert") ||
@@ -194,13 +226,8 @@ func ValidateSharedSecretSource(src *corev1.Secret, platformNS string, blockedNa
 	if src.Labels[naming.LabelManagedBy] == naming.ManagedBy {
 		return fmt.Errorf("secret is managed by %s and cannot be re-mirrored", naming.ManagedBy)
 	}
-	if isBlockedSharedSourceSecretName(src.Name) {
+	if isBlockedSharedSourceSecretName(src.Name, blockedNames) {
 		return fmt.Errorf("secret name %q is reserved and cannot be mirrored", src.Name)
-	}
-	for _, raw := range blockedNames {
-		if b := strings.TrimSpace(raw); b != "" && src.Name == b {
-			return fmt.Errorf("secret name %q is blocked by security policy and cannot be mirrored", src.Name)
-		}
 	}
 	if src.Labels[naming.LabelShareable] != "true" {
 		if src.Namespace != "" && platformNS != "" && src.Namespace != platformNS {
@@ -214,11 +241,21 @@ func ValidateSharedSecretSource(src *corev1.Secret, platformNS string, blockedNa
 	return nil
 }
 
-func isReservedSharedConfigMapName(name string) bool {
-	return name == naming.JuiceFSMaskConfigMapName || name == "kube-root-ca.crt" || name == ConfigMapName
+func isReservedSharedConfigMapName(name string, masks []CSIConfigMaskRule) bool {
+	if name == "kube-root-ca.crt" || name == ConfigMapName {
+		return true
+	}
+	for _, m := range masks {
+		if m.ConfigMapName != "" && name == m.ConfigMapName {
+			return true
+		}
+	}
+	return false
 }
 
-func validateSharedObjectRefs(kind string, refs []SharedObjectRef, isSecret bool) error {
+func validateSharedObjectRefs(
+	kind string, refs []SharedObjectRef, isSecret bool, reservedSecrets []string, masks []CSIConfigMaskRule,
+) error {
 	seenTargets := make(map[string]struct{}, len(refs))
 	for i := range refs {
 		ref := &refs[i]
@@ -247,14 +284,14 @@ func validateSharedObjectRefs(kind string, refs []SharedObjectRef, isSecret bool
 		}
 		seenTargets[target] = struct{}{}
 		if isSecret {
-			if isReservedSharedSecretName(target) {
+			if isBlockedSharedSourceSecretName(target, reservedSecrets) {
 				return fmt.Errorf("sharedResources.%s[%d]: targetName %q is reserved by the platform", kind, i, target)
 			}
 		} else {
 			if ref.AttachImagePullSecret {
 				return fmt.Errorf("sharedResources.%s[%d]: attachImagePullSecret is only valid for secrets", kind, i)
 			}
-			if isReservedSharedConfigMapName(target) {
+			if isReservedSharedConfigMapName(target, masks) {
 				return fmt.Errorf("sharedResources.%s[%d]: targetName %q is reserved by the platform", kind, i, target)
 			}
 		}
@@ -262,11 +299,11 @@ func validateSharedObjectRefs(kind string, refs []SharedObjectRef, isSecret bool
 	return nil
 }
 
-func validateSharedResources(sr *SharedResourcesConfig) error {
-	if err := validateSharedObjectRefs("configMaps", sr.ConfigMaps, false); err != nil {
+func validateSharedResources(sr *SharedResourcesConfig, reservedSecrets []string, masks []CSIConfigMaskRule) error {
+	if err := validateSharedObjectRefs("configMaps", sr.ConfigMaps, false, reservedSecrets, masks); err != nil {
 		return err
 	}
-	return validateSharedObjectRefs("secrets", sr.Secrets, true)
+	return validateSharedObjectRefs("secrets", sr.Secrets, true, reservedSecrets, masks)
 }
 
 func validateGPUConfig(g *GPUConfig) error {
@@ -400,6 +437,15 @@ func validateResourcePoolConfig(rp *ResourcePoolConfig) error {
 }
 
 func validateNetworkConfig(n *Network) error {
+	n.Engine = strings.ToLower(strings.TrimSpace(n.Engine))
+	switch n.Engine {
+	case "", NetworkEngineAuto, NetworkEngineKubernetes, NetworkEngineCilium, NetworkEngineDual:
+	default:
+		return fmt.Errorf("invalid network.engine %q: must be auto, kubernetes, cilium, or dual", n.Engine)
+	}
+	if err := validateDNSLabelSlice("network.globalIngressAllowNamespaces", n.GlobalIngressAllowNamespaces); err != nil {
+		return err
+	}
 	if err := validateDNSLabelSlice("network.reservedNamespaces", n.ReservedNamespaces); err != nil {
 		return err
 	}
@@ -543,7 +589,7 @@ func buildParsedNetworkCache(n *Network, ing *Ingress) *parsedNetworkCache {
 	}
 
 	rawPorts := n.DeniedNodePorts
-	if len(rawPorts) == 0 && len(n.NodeCIDRs) > 0 {
+	if len(rawPorts) == 0 {
 		rawPorts = DefaultDeniedNodePorts()
 	}
 	if len(rawPorts) > 0 {

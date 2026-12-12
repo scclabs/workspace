@@ -44,6 +44,7 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 type countingReader struct {
@@ -139,6 +140,9 @@ func TestGatewayMetadataProtection_C2(t *testing.T) {
 gateway:
   dedicatedWorkspaceLabel: custom.gw.io/workspace
   dedicatedNamespaceLabel: custom.gw.io/namespace
+security:
+  protectedMetadataPrefixes:
+    - gateway.scclabs.dev/
 `)
 	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), Config: cfg, TrustedSAPrefixes: []string{"system:serviceaccount:platform-sys:"}}
 	wm := &WorkloadMutator{Client: c, Config: cfg, TrustedSAPrefixes: []string{"system:serviceaccount:platform-sys:"}}
@@ -149,8 +153,8 @@ gateway:
 		lbls map[string]string
 		anns map[string]string
 	}{
-		{"default-prefix-label", map[string]string{naming.LabelInstanceType: "cpu-2c4g", naming.PrefixGateway + "route": "true"}, nil},
-		{"default-prefix-ann", map[string]string{naming.LabelInstanceType: "cpu-2c4g"}, map[string]string{naming.PrefixGateway + "backend": "internal"}},
+		{"default-prefix-label", map[string]string{naming.LabelInstanceType: "cpu-2c4g", platform.DefaultGatewayPrefix + "route": "true"}, nil},
+		{"default-prefix-ann", map[string]string{naming.LabelInstanceType: "cpu-2c4g"}, map[string]string{platform.DefaultGatewayPrefix + "backend": "internal"}},
 		{"custom-ws-label", map[string]string{naming.LabelInstanceType: "cpu-2c4g", "custom.gw.io/workspace": "other"}, nil},
 		{"custom-ns-ann", map[string]string{naming.LabelInstanceType: "cpu-2c4g"}, map[string]string{"custom.gw.io/namespace": "other"}},
 	} {
@@ -180,8 +184,8 @@ gateway:
 			Name:      "gw-pod",
 			Namespace: "team-gw",
 			Labels: map[string]string{
-				naming.LabelInstanceType:       "cpu-2c4g",
-				naming.PrefixGateway + "route": "true",
+				naming.LabelInstanceType:                "cpu-2c4g",
+				platform.DefaultGatewayPrefix + "route": "true",
 			},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}},
@@ -205,7 +209,7 @@ gateway:
 		"metadata": map[string]any{
 			"name":      "d",
 			"namespace": "team-gw",
-			"labels":    map[string]string{naming.LabelInstanceType: "cpu-2c4g", naming.PrefixGateway + "dedicated-workspace": "other"},
+			"labels":    map[string]string{naming.LabelInstanceType: "cpu-2c4g", platform.DefaultGatewayPrefix + "dedicated-workspace": "other"},
 		},
 		"spec": map[string]any{
 			"template": map[string]any{
@@ -233,7 +237,7 @@ gateway:
 		"spec": map[string]any{
 			"template": map[string]any{
 				"metadata": map[string]any{
-					"annotations": map[string]string{naming.PrefixGateway + "egress": "bypass"},
+					"annotations": map[string]string{platform.DefaultGatewayPrefix + "egress": "bypass"},
 				},
 				"spec": map[string]any{"containers": []any{map[string]any{"name": "main", "image": "busybox"}}},
 			},
@@ -266,7 +270,16 @@ func TestConfusedDeputyProtectedWorkloadUpdate_C3(t *testing.T) {
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
-	cfgDevBox := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n")
+	cfgDevBox := newPlatformLoaderForTest(t, s, `
+integrations:
+  devBox: true
+security:
+  protectedMetadataPrefixes:
+    - gateway.scclabs.dev/
+  reservedSecretNames:
+    - imgbuild-registry-pull
+    - observability-grafana-login
+`)
 	wm := &WorkloadMutator{Client: c, Config: cfgDevBox, KueueEnabled: true}
 
 	admitUpdate := func(user string, oldObj, newObj map[string]any) admission.Response {
@@ -333,7 +346,7 @@ func TestConfusedDeputyProtectedWorkloadUpdate_C3(t *testing.T) {
 		"metadata": map[string]any{
 			"name":        "platform-svc",
 			"namespace":   "team-c3",
-			"annotations": map[string]string{naming.PrefixGateway + "hijack": "true"},
+			"annotations": map[string]string{platform.DefaultDedicatedWorkspaceLabel: "other"},
 		},
 		"spec": oldTrustedDep["spec"],
 	}
@@ -515,6 +528,11 @@ storage:
       configMapName: shared-csi-mask
       mountSubPath: .csi-config.json
       maskFileName: .csi-config.json
+security:
+  reservedSecretNames:
+    - imgbuild-registry-pull
+    - observability-credentials
+    - observability-grafana-login
 `)
 	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), Config: cfgCSI}
 
@@ -1096,7 +1114,16 @@ func TestTrainJobRuntimePatchesAndDevBoxHardening_M3(t *testing.T) {
 		Spec:       v1.InstanceTypeSpec{CPU: resource.MustParse("2"), Memory: resource.MustParse("4Gi")},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build()
-	cfgDevBox := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n")
+	cfgDevBox := newPlatformLoaderForTest(t, s, `
+integrations:
+  devBox: true
+security:
+  protectedMetadataPrefixes:
+    - gateway.scclabs.dev/
+  reservedSecretNames:
+    - imgbuild-registry-pull
+    - observability-grafana-login
+`)
 	wm := &WorkloadMutator{Client: c, Config: cfgDevBox, KueueEnabled: true}
 
 	admitCreate := func(obj map[string]any) admission.Response {
@@ -1127,7 +1154,7 @@ func TestTrainJobRuntimePatchesAndDevBoxHardening_M3(t *testing.T) {
 		{"securityContext-unconfined", map[string]any{"training": map[string]any{"spec": map[string]any{"securityContext": map[string]any{"seccompProfile": map[string]any{"type": "Unconfined"}}}}}},
 		{"runtimeClassName", map[string]any{"training": map[string]any{"spec": map[string]any{"runtimeClassName": "nvidia"}}}},
 		{"nodeName", map[string]any{"training": map[string]any{"spec": map[string]any{"nodeName": "gpu-node-01"}}}},
-		{"gateway-annotation", map[string]any{"training": map[string]any{"metadata": map[string]any{"annotations": map[string]any{naming.PrefixGateway + "bypass": "true"}}}}},
+		{"gateway-annotation", map[string]any{"training": map[string]any{"metadata": map[string]any{"annotations": map[string]any{platform.DefaultGatewayPrefix + "bypass": "true"}}}}},
 		{"kueue-label", map[string]any{"training": map[string]any{"metadata": map[string]any{"labels": map[string]any{"kueue.x-k8s.io/managed": "false"}}}}},
 	}
 	for _, tc := range badPatches {
@@ -1198,7 +1225,7 @@ func TestDecouplingDefaultsOff(t *testing.T) {
 	pm := &PodMutator{Client: cr, CatalogReader: cr, Decoder: admission.NewDecoder(s)}
 
 	// 1. Default trusted SA prefixes do NOT include devbox-system or kubeport-system.
-	defaults := BuildTrustedSAPrefixes("workspace-system", "", false)
+	defaults := BuildTrustedSAPrefixes("workspace-system", "", nil)
 	for _, p := range defaults {
 		if strings.Contains(p, "devbox-system") || strings.Contains(p, "kubeport-system") {
 			t.Fatalf("default trusted SA prefixes must not hardcode sibling projects, got %v", defaults)
@@ -1208,10 +1235,10 @@ func TestDecouplingDefaultsOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, defCfg) {
+	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, defCfg, nil) {
 		t.Fatal("devbox-system SA must not be trusted when Integrations.DevBox=false")
 	}
-	if isTrustedCallerForConfig("system:serviceaccount:kubeport-system:controller", nil, defCfg) {
+	if isTrustedCallerForConfig("system:serviceaccount:kubeport-system:controller", nil, defCfg, nil) {
 		t.Fatal("kubeport-system SA must not be trusted by default")
 	}
 
@@ -1552,6 +1579,7 @@ storage:
 					Containers: []corev1.Container{{
 						Name:  "main",
 						Image: "busybox",
+						Env:   []corev1.EnvVar{{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}},
 						Resources: corev1.ResourceRequirements{
 							Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")},
 							Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")},
@@ -2003,7 +2031,14 @@ func TestDevBoxPortAuthSecretRefValidation_WSDevBox2(t *testing.T) {
 			Memory: resource.MustParse("4Gi"),
 		},
 	}
-	loader := newPlatformLoaderForTest(t, s, "integrations:\n  devbox: true\n")
+	loader := newPlatformLoaderForTest(t, s, `
+integrations:
+  devbox: true
+security:
+  reservedSecretNames:
+    - imgbuild-registry-pull
+    - observability-grafana-login
+`)
 	platformSec := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "custom-platform-cred",

@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # Cross-artifact consistency gate.
 #
-# Verifies that the Helm chart, generated CRD manifests, Prometheus metrics and
-# the user-facing docs have not drifted apart. Designed to run in CI and locally:
+# Verifies that the Helm chart, generated CRD manifests, Prometheus metrics,
+# Go dependencies, samples, and user-facing docs have not drifted apart.
+# Designed to run in CI and locally:
 #
 #   ./hack/verify-consistency.sh
 #
 # Checks:
-#   1. config/crd/bases/workspace.scclabs.dev_*.yaml and
-#      charts/workspace/templates/crd/*.workspace.scclabs.dev.yaml carry the same
-#      CRD set and identical content (ignoring Helm wrapper lines).
-#   2. charts/workspace/Chart.yaml version and appVersion match.
-#   3. Bidirectional Prometheus metric parity between pkg/metrics/metrics.go and
-#      docs/operations.md.
-#   4. Forbidden legacy terms do not appear in docs/ or charts/.
-#   5. No Go source imports the deprecated stdlib "sort" package (use "slices").
+#   1. CRD parity (config/crd/bases <-> charts/workspace/templates/crd).
+#   2. Chart version == appVersion == internal/cli/ws/version.go default Version.
+#   3. Bidirectional Prometheus metric parity (pkg/metrics/metrics.go <->
+#      docs/operations.md <-> charts/workspace/templates/prometheus/prometheus-rules.yaml).
+#   4. Zero forbidden legacy terms in README.md, docs/, charts/, config/.
+#   5. Zero Go stdlib "sort" imports (use "slices").
+#   6. Zero controller-runtime dependency in ./cmd/kubectl-ws and ./pkg/access.
+#   7. config/samples/kustomization.yaml includes all 4 CRD samples.
+#   8. Zero sibling/third-party hardcoding in default helm template render.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,7 +31,7 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 # 1. CRD manifest parity ------------------------------------------------------
-section "CRD manifest parity (config/crd/bases <-> charts/workspace/templates/crd)"
+section "1. CRD manifest parity (config/crd/bases <-> charts/workspace/templates/crd)"
 
 base_dir="config/crd/bases"
 chart_dir="charts/workspace/templates/crd"
@@ -39,9 +41,7 @@ if [ ! -d "$base_dir" ]; then
 elif [ ! -d "$chart_dir" ]; then
   fail "missing $chart_dir"
 else
-  # workspace.scclabs.dev_instancetypes.yaml -> instancetypes
   (cd "$base_dir" && ls workspace.scclabs.dev_*.yaml 2>/dev/null | sed -e 's/^workspace\.scclabs\.dev_//' -e 's/\.yaml$//') >"$tmp_dir/base-crds.txt" || true
-  # instancetypes.workspace.scclabs.dev.yaml -> instancetypes
   (cd "$chart_dir" && ls ./*.workspace.scclabs.dev.yaml 2>/dev/null | sed -e 's#^\./##' -e 's/\.workspace\.scclabs\.dev\.yaml$//') >"$tmp_dir/chart-crds.txt" || true
 
   sort -o "$tmp_dir/base-crds.txt" "$tmp_dir/base-crds.txt"
@@ -72,6 +72,10 @@ else
       awk '
         $0 == "{{- if .Values.crd.enabled }}" { next }
         $0 == "{{- end }}" { next }
+        $0 == "  {{- if .Values.crd.keep }}" { in_keep = 1; next }
+        in_keep && $0 == "  annotations:" { next }
+        in_keep && $0 == "    \"helm.sh/resource-policy\": keep" { next }
+        in_keep && $0 == "  {{- end }}" { in_keep = 0; next }
         $0 == "    {{- if .Values.crd.keep }}" { next }
         $0 == "    \"helm.sh/resource-policy\": keep" { next }
         $0 == "    {{- end }}" { next }
@@ -89,10 +93,11 @@ else
   fi
 fi
 
-# 2. Chart version parity -----------------------------------------------------
-section "Chart version parity (charts/workspace/Chart.yaml)"
+# 2. Chart & CLI version parity -----------------------------------------------
+section "2. Version parity (Chart.yaml version == appVersion == internal/cli/ws/version.go)"
 
 chart_yaml="charts/workspace/Chart.yaml"
+cli_version_file="internal/cli/ws/version.go"
 if [ ! -f "$chart_yaml" ]; then
   fail "missing $chart_yaml"
 else
@@ -105,15 +110,29 @@ else
   elif [ "$chart_version" != "$app_version" ]; then
     fail "Chart.yaml version ($chart_version) != appVersion ($app_version)"
   else
-    pass "version == appVersion ($chart_version)"
+    pass "Chart.yaml version == appVersion ($chart_version)"
+  fi
+
+  if [ ! -f "$cli_version_file" ]; then
+    fail "missing $cli_version_file"
+  else
+    cli_version="$(awk '$1 == "Version" && $2 == "=" { gsub(/"/, "", $3); print $3; exit }' "$cli_version_file")"
+    if [ -z "$cli_version" ]; then
+      fail "could not parse default Version from $cli_version_file"
+    elif [ "$cli_version" != "$chart_version" ]; then
+      fail "CLI default Version ($cli_version) != Chart.yaml version ($chart_version)"
+    else
+      pass "CLI default Version == Chart.yaml version ($cli_version)"
+    fi
   fi
 fi
 
-# 3. Metric documentation -----------------------------------------------------
-section "Prometheus metric documentation (pkg/metrics/metrics.go <-> docs/operations.md)"
+# 3. Metric documentation & alert rules parity --------------------------------
+section "3. Prometheus metrics (pkg/metrics/metrics.go <-> docs/operations.md <-> prometheus-rules.yaml)"
 
 metrics_file="pkg/metrics/metrics.go"
 operations_doc="docs/operations.md"
+prom_rules="charts/workspace/templates/prometheus/prometheus-rules.yaml"
 if [ ! -f "$metrics_file" ]; then
   fail "missing $metrics_file"
 elif [ ! -f "$operations_doc" ]; then
@@ -139,7 +158,7 @@ else
       fi
     done <"$tmp_dir/metrics.txt"
     if [ "$missing" -eq 0 ]; then
-      pass "all $metric_count workspace_* metrics documented"
+      pass "all $metric_count workspace_* metrics documented in $operations_doc"
     fi
 
     stale=0
@@ -153,23 +172,41 @@ else
     if [ "$stale" -eq 0 ]; then
       pass "no stale workspace_* metrics in $operations_doc"
     fi
+
+    if [ ! -f "$prom_rules" ]; then
+      fail "missing $prom_rules"
+    else
+      grep -hoE 'workspace_[a-z0-9_]+' "$prom_rules" \
+        | sort -u >"$tmp_dir/rule-metrics.txt" || true
+      rule_stale=0
+      while IFS= read -r rule_metric; do
+        [ -n "$rule_metric" ] || continue
+        if ! grep -Fxq "$rule_metric" "$tmp_dir/metrics.txt"; then
+          fail "alert rule metric $rule_metric in $prom_rules does not exist in $metrics_file"
+          rule_stale=$((rule_stale + 1))
+        fi
+      done <"$tmp_dir/rule-metrics.txt"
+      if [ "$rule_stale" -eq 0 ]; then
+        pass "all PrometheusRule metrics exist in $metrics_file"
+      fi
+    fi
   fi
 fi
 
 # 4. Forbidden legacy terms ---------------------------------------------------
-section "Forbidden legacy terms in docs/ and charts/"
+section "4. Forbidden legacy terms in README.md, docs/, charts/, config/"
 
-legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP'
-if grep -rnE "$legacy_pattern" docs/ charts/ \
+legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|adopt-legacy|tidal-draining'
+if grep -rnE "$legacy_pattern" README.md docs/ charts/ config/ \
   --exclude='implementation-plan.md' >"$tmp_dir/legacy-terms.txt" 2>/dev/null; then
-  fail "forbidden legacy term(s) found in docs/ or charts/:"
+  fail "forbidden legacy term(s) found:"
   sed 's/^/        /' "$tmp_dir/legacy-terms.txt" >&2
 else
-  pass "no forbidden legacy terms in docs/ or charts/"
+  pass "no forbidden legacy terms in README.md, docs/, charts/, config/"
 fi
 
 # 5. Forbidden "sort" import --------------------------------------------------
-section "Go imports (stdlib \"sort\" is forbidden, use \"slices\")"
+section "5. Go imports (stdlib \"sort\" is forbidden, use \"slices\")"
 
 if grep -rnE '^[[:space:]]*([a-zA-Z_][a-zA-Z0-9_]*[[:space:]]+)?"sort"[[:space:]]*$' \
   --exclude-dir=.git --exclude-dir=bin --exclude-dir=vendor \
@@ -178,6 +215,65 @@ if grep -rnE '^[[:space:]]*([a-zA-Z_][a-zA-Z0-9_]*[[:space:]]+)?"sort"[[:space:]
   sed 's/^/        /' "$tmp_dir/sort-imports.txt" >&2
 else
   pass "no \"sort\" imports"
+fi
+
+# 6. Pure client-go boundary (zero controller-runtime in CLI & pkg/access) ----
+section "6. Dependency boundary (zero controller-runtime in ./cmd/kubectl-ws and ./pkg/access)"
+
+if command -v go >/dev/null 2>&1; then
+  if go list -deps ./cmd/kubectl-ws ./pkg/access 2>"$tmp_dir/golist.err" | grep -E '^sigs\.k8s\.io/controller-runtime' >"$tmp_dir/ctrl-deps.txt"; then
+    fail "forbidden sigs.k8s.io/controller-runtime dependency found in ./cmd/kubectl-ws or ./pkg/access:"
+    sed 's/^/        /' "$tmp_dir/ctrl-deps.txt" >&2
+  elif [ -s "$tmp_dir/golist.err" ]; then
+    fail "go list -deps failed for ./cmd/kubectl-ws ./pkg/access:"
+    sed 's/^/        /' "$tmp_dir/golist.err" >&2
+  else
+    pass "zero controller-runtime dependency in ./cmd/kubectl-ws and ./pkg/access"
+  fi
+else
+  fail "go binary not found in PATH"
+fi
+
+# 7. Samples kustomization completeness ---------------------------------------
+section "7. Samples completeness (config/samples/kustomization.yaml includes all 4 CRDs)"
+
+samples_kust="config/samples/kustomization.yaml"
+if [ ! -f "$samples_kust" ]; then
+  fail "missing $samples_kust"
+else
+  missing_samples=0
+  for sample in \
+    workspace_v1alpha1_workspace.yaml \
+    workspace_v1alpha1_resourcepool.yaml \
+    workspace_v1alpha1_instancetype.yaml \
+    workspace_v1alpha1_workspacetemplate.yaml; do
+    if ! grep -Fq "$sample" "$samples_kust"; then
+      fail "$samples_kust is missing $sample"
+      missing_samples=$((missing_samples + 1))
+    elif [ ! -f "config/samples/$sample" ]; then
+      fail "missing sample file config/samples/$sample"
+      missing_samples=$((missing_samples + 1))
+    fi
+  done
+  if [ "$missing_samples" -eq 0 ]; then
+    pass "all 4 CRD samples registered in $samples_kust"
+  fi
+fi
+
+# 8. Zero sibling/third-party hardcoding in default Helm template render ------
+section "8. Zero sibling/third-party hardcoding in default helm template render"
+
+if command -v helm >/dev/null 2>&1; then
+  helm template workspace charts/workspace --namespace workspace-system --set crd.enabled=false >"$tmp_dir/default-render.yaml"
+  coupling_pattern='imgbuild|observability|obs\.scclabs\.dev|devbox|spiderpool|ipam\.spidernet\.io'
+  if grep -niE "$coupling_pattern" "$tmp_dir/default-render.yaml" >"$tmp_dir/coupling-leaks.txt"; then
+    fail "default helm template render leaked sibling/third-party hardcoding:"
+    head -n 30 "$tmp_dir/coupling-leaks.txt" | sed 's/^/        /' >&2
+  else
+    pass "zero sibling/third-party hardcoding in default helm template render"
+  fi
+else
+  fail "helm binary not found in PATH"
 fi
 
 # Summary ---------------------------------------------------------------------

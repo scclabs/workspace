@@ -18,12 +18,9 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -36,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -46,7 +44,7 @@ import (
 type NamespaceSyncReconciler struct {
 	client.Client
 	APIReader               client.Reader
-	Config                  *platform.Loader
+	Config                  *platformloader.Loader
 	Recorder                events.EventRecorder
 	SharedSecretCache       cache.Cache
 	PlatformNamespace       string
@@ -123,7 +121,8 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
-	if err := ensureCSIMaskConfigMapsForNS(ctx, r.Client, b.apiReader(), cfg, ns.Name, wsName); err != nil {
+	shardLabel := ShardLabelValue(NamespaceShardKey(ns), r.ShardCount)
+	if err := ensureCSIMaskConfigMapsForNS(ctx, r.Client, cfg, ns.Name, wsName, shardLabel); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -142,7 +141,7 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if hasConfiguredCM || hadShared {
-		desiredCMs, err := syncer.syncConfigMaps(ctx, ns, ns.Name, wsName, cfg.SharedResources.ConfigMaps)
+		desiredCMs, err := syncer.syncConfigMaps(ctx, ns, ns.Name, wsName, shardLabel, cfg.SharedResources.ConfigMaps)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -153,7 +152,7 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	var requeue time.Duration
 	if hasConfiguredSec || hadShared {
-		desiredSecrets, secRequeue, err := syncer.syncSecrets(ctx, ns, ns.Name, wsName, cfg, cfg.SharedResources.Secrets)
+		desiredSecrets, secRequeue, err := syncer.syncSecrets(ctx, ns, ns.Name, wsName, shardLabel, cfg, cfg.SharedResources.Secrets)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -173,56 +172,10 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
-func ensureCSIMaskConfigMapsForNS(
-	ctx context.Context, c client.Client, reader client.Reader, cfg *platform.Config, ns, wsName string,
-) error {
-	if cfg == nil || len(cfg.Storage.CSIConfigMasks) == 0 {
-		return nil
-	}
-	byName := make(map[string]map[string]string, len(cfg.Storage.CSIConfigMasks))
-	order := make([]string, 0, len(cfg.Storage.CSIConfigMasks))
-	for _, rule := range cfg.Storage.CSIConfigMasks {
-		cmName := strings.TrimSpace(rule.ConfigMapName)
-		if cmName == "" {
-			continue
-		}
-		maskFile := strings.TrimSpace(rule.MaskFileName)
-		if maskFile == "" {
-			maskFile = "empty"
-		}
-		if _, ok := byName[cmName]; !ok {
-			byName[cmName] = map[string]string{}
-			order = append(order, cmName)
-		}
-		byName[cmName][maskFile] = ""
-	}
-	immutable := true
-	lbls := map[string]string{naming.LabelManagedBy: naming.ManagedBy}
-	if wsName != "" {
-		lbls[naming.LabelWorkspace] = wsName
-	}
-	for _, cmName := range order {
-		cm := &corev1.ConfigMap{
-			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      cmName,
-				Namespace: ns,
-				Labels:    lbls,
-			},
-			Immutable: &immutable,
-			Data:      byName[cmName],
-		}
-		if err := applyIfChangedWithReader(ctx, c, reader, cm); err != nil {
-			return fmt.Errorf("apply CSI mask ConfigMap %s/%s: %w", ns, cmName, err)
-		}
-	}
-	return nil
-}
-
 func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	base := r.base()
 	platformNS := base.platformNamespace()
-	if initCfg, err := platform.Load(context.Background(), mgr.GetAPIReader(), platformNS); err == nil && initCfg != nil {
+	if initCfg, err := platformloader.Load(context.Background(), mgr.GetAPIReader(), platformNS); err == nil && initCfg != nil {
 		r.sharedWatchSets.update(initCfg, platformNS)
 	}
 
@@ -250,11 +203,11 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		reqs := make([]reconcile.Request, 0, len(list.Items))
 		for i := range list.Items {
-			name := list.Items[i].Name
-			if !ShardFor(name, r.ShardID, r.ShardCount) {
+			nsObj := &list.Items[i]
+			if !ShardFor(NamespaceShardKey(nsObj), r.ShardID, r.ShardCount) {
 				continue
 			}
-			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Name: nsObj.Name}})
 		}
 		return reqs
 	}
@@ -272,7 +225,7 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	})
 
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&corev1.Namespace{}, builder.WithPredicates(ShardPredicate(r.ShardID, r.ShardCount), nsPredicate)).
+		For(&corev1.Namespace{}, builder.WithPredicates(NamespaceShardPredicate(r.ShardID, r.ShardCount), nsPredicate)).
 		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.sharedWatchSets.platformOrSharedConfigMapPredicate(platformNS))).
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles))
 

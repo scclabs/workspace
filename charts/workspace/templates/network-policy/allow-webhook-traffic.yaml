@@ -1,24 +1,49 @@
-{{- if and .Values.networkPolicy.enabled (eq (include "workspace.webhookEnabled" .) "true") }}
-# The metrics NetworkPolicy isolates the manager Pod for ingress; let the API
-# server reach the Pod admission webhook. API server source IPs are not
-# selectable portably, so only the port is restricted.
+{{- $np := .Values.networkPolicy | default dict }}
+{{- $wh := .Values.webhook | default dict }}
+{{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $dedicated := eq (include "workspace.webhookDedicated" .) "true" }}
+{{- $healthPort := ((.Values.manager | default dict).healthProbe | default dict).port | default 8081 }}
+{{- $allowedCIDRs := $wh.allowedClientCIDRs | default list }}
+{{- if and $np.enabled $webhookEnabled }}
+# Allows the Kubernetes API server to reach the admission webhook port (and
+# kubelet health probes when running a dedicated webhook Deployment). Restrict
+# source CIDRs via webhook.allowedClientCIDRs where API server IPs are known.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
   name: {{ include "workspace.resourceName" (dict "suffix" "allow-webhook-traffic" "context" $) }}
   namespace: {{ .Release.Namespace }}
 spec:
   podSelector:
     matchLabels:
+      {{- if $dedicated }}
+      control-plane: webhook-server
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- else }}
       control-plane: controller-manager
+      {{- end }}
       app.kubernetes.io/name: {{ include "workspace.name" . }}
   policyTypes:
     - Ingress
   ingress:
+    {{- if $dedicated }}
     - ports:
-        - port: {{ .Values.webhook.port | default 9443 }}
+        - port: {{ $healthPort }}
+          protocol: TCP
+    {{- end }}
+    - {{- if gt (len $allowedCIDRs) 0 }}
+      from:
+      {{- range $cidr := $allowedCIDRs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+      {{- end }}
+      {{- end }}
+      ports:
+        - port: {{ $wh.port | default 9443 }}
           protocol: TCP
 {{- end }}

@@ -535,18 +535,17 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			t.Errorf("default ai profile must pass empty --trusted-sa-prefixes=; got %v", args)
 		}
 
-		// workspace-platform ConfigMap mirrors integrations=false and default trustedControllerNamespaces.
+		// workspace-platform ConfigMap omits disabled integrations (zero-coupling default) and mirrors trustedControllerNamespaces & blocked certs.
 		cm := findObject(objs, "ConfigMap", "workspace-system", "workspace-platform")
 		if cm == nil {
 			t.Fatal("expected ConfigMap/workspace-platform")
 		}
 		cfgYAML, _, _ := unstructured.NestedString(cm.Object, "data", "config.yaml")
 		for _, want := range []string{
-			"devbox: false",
-			"overlayNRI: false",
 			"- kube-system",
 			"- kueue-system",
 			"- testrel-workspace-webhook-server-cert",
+			"- testrel-workspace-metrics-server-cert",
 		} {
 			if !strings.Contains(cfgYAML, want) {
 				t.Errorf("workspace-platform ConfigMap missing %q:\n%s", want, cfgYAML)
@@ -573,29 +572,27 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		)
 		assertUniqueResources(t, objs)
 
-		// All integration ClusterRoles rendered with expected aggregation labels.
+		// All integration ClusterRoles rendered with release-prefixed workspace.resourceName and consistent edit/view/runner aggregation.
 		expectedAggRoles := map[string]string{
-			"workspace-integration-devbox-edit":              "workspace.scclabs.dev/aggregate-to-edit",
-			"workspace-integration-devbox-view":              "workspace.scclabs.dev/aggregate-to-view",
-			"workspace-integration-devbox-external-runner":   "workspace.scclabs.dev/aggregate-to-external-runner",
-			"workspace-integration-kubeflow-admin":           "workspace.scclabs.dev/aggregate-to-admin",
-			"workspace-integration-kubeflow-edit":            "workspace.scclabs.dev/aggregate-to-edit",
-			"workspace-integration-kubeflow-view":            "workspace.scclabs.dev/aggregate-to-view",
-			"workspace-integration-kubeflow-external-runner": "workspace.scclabs.dev/aggregate-to-external-runner",
-			"workspace-integration-kubeflow-catalog-viewer":  "workspace.scclabs.dev/aggregate-to-catalog-viewer",
-			"workspace-integration-ray-admin":                "workspace.scclabs.dev/aggregate-to-admin",
-			"workspace-integration-ray-view":                 "workspace.scclabs.dev/aggregate-to-view",
-			"workspace-integration-ray-external-runner":      "workspace.scclabs.dev/aggregate-to-external-runner",
-			"workspace-integration-jobset-admin":             "workspace.scclabs.dev/aggregate-to-admin",
-			"workspace-integration-jobset-edit":              "workspace.scclabs.dev/aggregate-to-edit",
-			"workspace-integration-jobset-view":              "workspace.scclabs.dev/aggregate-to-view",
-			"workspace-integration-jobset-external-runner":   "workspace.scclabs.dev/aggregate-to-external-runner",
-			"workspace-integration-lws-admin":                "workspace.scclabs.dev/aggregate-to-admin",
-			"workspace-integration-lws-view":                 "workspace.scclabs.dev/aggregate-to-view",
-			"workspace-integration-lws-external-runner":      "workspace.scclabs.dev/aggregate-to-external-runner",
-			"workspace-integration-agents-edit":              "workspace.scclabs.dev/aggregate-to-edit",
-			"workspace-integration-agents-view":              "workspace.scclabs.dev/aggregate-to-view",
-			"workspace-integration-agents-external-runner":   "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-devbox-edit":      "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-devbox-view":      "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-devbox-runner":    "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-kubeflow-edit":    "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-kubeflow-view":    "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-kubeflow-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-kubeflow-catalog": "workspace.scclabs.dev/aggregate-to-catalog-viewer",
+			"testrel-workspace-integration-ray-edit":         "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-ray-view":         "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-ray-runner":       "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-jobset-edit":      "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-jobset-view":      "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-jobset-runner":    "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-lws-edit":         "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-lws-view":         "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-lws-runner":       "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-agents-edit":      "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-agents-view":      "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-agents-runner":    "workspace.scclabs.dev/aggregate-to-external-runner",
 		}
 		for roleName, wantLabel := range expectedAggRoles {
 			cr := findObject(objs, "ClusterRole", "", roleName)
@@ -630,7 +627,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy"); secVAP != nil {
 			b, _ := secVAP.MarshalJSON()
 			s := string(b)
-			for _, want := range []string{"'workspace', 'imgbuild', 'observability', 'devbox'", "'workspace-jfs-mask'"} {
+			for _, want := range []string{"'workspace', 'devbox'", "'workspace-jfs-mask'"} {
 				if !strings.Contains(s, want) {
 					t.Errorf("secret-policy with devbox+juicefsMask missing %q", want)
 				}
@@ -724,8 +721,8 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if cr == nil {
 			t.Fatal("expected manager-role")
 		}
-		if got := roleVerbsForResource(t, cr, "apps", "daemonsets"); !slices.Equal(got, []string{"get"}) {
-			t.Errorf("expected webhook apps/daemonsets get verb, got %v", got)
+		if got := roleVerbsForResource(t, cr, "apps", "daemonsets"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("expected webhook apps/daemonsets read verbs [get list watch], got %v", got)
 		}
 		if got := roleVerbsForResource(t, cr, "", "persistentvolumeclaims"); !slices.Equal(got, []string{"get", "list", "watch"}) {
 			t.Errorf("expected persistentvolumeclaims read RBAC for custom csiConfigMasks, got %v", got)
@@ -763,7 +760,7 @@ func TestChartSecurityInvariants(t *testing.T) {
 		}
 	}
 
-	// 2. platform-rb-scope-policy excludes *-build and build-for namespaces, and restricts DELETE/UPDATE to Tier-1-managed bindings.
+	// 2. platform-rb-scope-policy enforces granted-by-tier=platform, symmetric accountsNS subjects, and protects platform/Tier 0 bindings.
 	rbScope := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-platform-rb-scope-policy")
 	if rbScope == nil {
 		t.Fatal("expected testrel-workspace-platform-rb-scope-policy")
@@ -771,14 +768,14 @@ func TestChartSecurityInvariants(t *testing.T) {
 	rbRaw, _ := rbScope.MarshalJSON()
 	rbStr := string(rbRaw)
 	for _, want := range []string{
-		"!namespaceObject.metadata.name.endsWith('-build')",
 		"!('workspace.scclabs.dev/build-for' in namespaceObject.metadata.labels)",
 		"workspace.scclabs.dev/access-enabled",
 		"s.kind in ['User', 'Group']",
 		"!s.name.startsWith('system:')",
 		"!s.name.startsWith('kubeadm:')",
+		"object.metadata.name != 'workspace-platform-managers'",
 		"oldObject.metadata.name != 'workspace-platform-managers'",
-		"workspace.scclabs.dev/managed-by",
+		"workspace.scclabs.dev/granted-by-tier",
 	} {
 		if !strings.Contains(rbStr, want) {
 			t.Errorf("platform-rb-scope-policy missing %q", want)
@@ -825,7 +822,8 @@ func TestChartSecurityInvariants(t *testing.T) {
 		"gateway.scclabs.dev/",
 		"isProtectedPod",
 		"['kube-system', 'kueue-system'].exists(ns",
-		"!request.namespace.endsWith('-build')",
+		"workspace.scclabs.dev/queue-managed",
+		"hasBlockedSecretRef",
 	} {
 		if !strings.Contains(tenantStr, want) {
 			t.Errorf("tenant-policy missing %q", want)
@@ -848,8 +846,9 @@ func TestChartSecurityInvariants(t *testing.T) {
 	for _, want := range []string{
 		"gateway.scclabs.dev/",
 		"isProtectedWorkload",
-		"object.spec.template == oldObject.spec.template",
+		"variables.podTemplate == variables.oldPodTemplate",
 		"object.spec == oldObject.spec",
+		`"cronjobs"`,
 		"['kube-system', 'kueue-system'].exists(ns",
 	} {
 		if !strings.Contains(helperStr, want) {
@@ -875,21 +874,19 @@ func TestChartSecurityInvariants(t *testing.T) {
 		}
 	}
 
-	// 7. secret-policy protects sibling-operator managedBy labels and reserved platform Secret names even when unmanaged.
+	// 7. secret-policy defaults to zero-coupling ("workspace" only, no hardcoded sibling project secrets).
 	secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy")
 	if secVAP == nil {
 		t.Fatal("expected secret-policy")
 	}
 	secRaw, _ := secVAP.MarshalJSON()
 	secStr := string(secRaw)
-	for _, want := range []string{
-		"'workspace', 'imgbuild', 'observability'",
-		"'imgbuild-registry-pull'",
-		"'observability-credentials'",
-		"'observability-grafana-login'",
-	} {
-		if !strings.Contains(secStr, want) {
-			t.Errorf("secret-policy missing protected label or reserved secret %s", want)
+	if !strings.Contains(secStr, "in ['workspace']") {
+		t.Errorf("default secret-policy should guard ['workspace'] managed-by, got %s", secStr)
+	}
+	for _, forbid := range []string{"imgbuild", "observability"} {
+		if strings.Contains(secStr, forbid) {
+			t.Errorf("default secret-policy must not hardcode sibling project %q", forbid)
 		}
 	}
 
@@ -983,7 +980,7 @@ func TestChartManagerRuntimeTuningAndReuseValuesNullSafety(t *testing.T) {
 			"--kube-api-qps=100",
 			"--kube-api-burst=200",
 			"--max-concurrent-reconciles=8",
-			"--metrics-cardinality=full",
+			"--metrics-cardinality=compact",
 			"--enable-http2=true",
 			"--zap-devel=false",
 		} {
@@ -1065,7 +1062,7 @@ func TestChartManagerRuntimeTuningAndReuseValuesNullSafety(t *testing.T) {
 			"--kube-api-qps=100",
 			"--kube-api-burst=200",
 			"--max-concurrent-reconciles=8",
-			"--metrics-cardinality=full",
+			"--metrics-cardinality=compact",
 			"--enable-http2=true",
 			"--zap-devel=false",
 		} {
@@ -1466,18 +1463,18 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if !strings.Contains(crStr, `"workspaces"`) || !strings.Contains(crStr, `"clusterqueues"`) {
 			t.Errorf("expected workspaces (read-only) and clusterqueues in queue+resourcepool manager-role: %s", crStr)
 		}
-		if got := roleVerbsForResource(t, cr, "", "secrets"); !slices.Equal(got, []string{"get"}) {
-			t.Errorf("queue+webhook without workspace must grant read-only get on secrets, got %v", got)
+		if got := roleVerbsForResource(t, cr, "", "secrets"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("queue+webhook without workspace must grant read-only [get list watch] on secrets, got %v", got)
 		}
-		if got := roleVerbsForResource(t, cr, "", "resourcequotas"); !slices.Equal(got, []string{"get"}) {
-			t.Errorf("queue+webhook without workspace/quota must grant read-only get on resourcequotas, got %v", got)
+		if got := roleVerbsForResource(t, cr, "", "resourcequotas"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("queue+webhook without workspace/quota must grant read-only [get list watch] on resourcequotas, got %v", got)
 		}
-		// Without juicefsMask or csiConfigMasks, queue+webhook omits PVC and StorageClass RBAC.
+		// Without juicefsMask or csiConfigMasks, queue+webhook omits PVC RBAC, while StorageClasses remain readable for webhooks.
 		if got := roleVerbsForResource(t, cr, "", "persistentvolumeclaims"); len(got) != 0 {
 			t.Errorf("queue+webhook without CSI masks must omit persistentvolumeclaims RBAC, got %v", got)
 		}
-		if got := roleVerbsForResource(t, cr, "storage.k8s.io", "storageclasses"); len(got) != 0 {
-			t.Errorf("queue+webhook without workspace/quota/CSI masks must omit storageclasses RBAC, got %v", got)
+		if got := roleVerbsForResource(t, cr, "storage.k8s.io", "storageclasses"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("queue+webhook must grant read-only storageclasses RBAC, got %v", got)
 		}
 	})
 
@@ -1629,11 +1626,11 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if got := roleVerbsForResource(t, qWHRole, "", "persistentvolumeclaims"); !slices.Equal(got, []string{"get", "list", "watch"}) {
 			t.Errorf("expected read-only persistentvolumeclaims get/list/watch for queue+webhook+juicefsMask, got %v", got)
 		}
-		if got := roleVerbsForResource(t, qWHRole, "", "secrets"); !slices.Equal(got, []string{"get"}) {
-			t.Errorf("expected read-only secrets get for queue+webhook without workspace/registry, got %v", got)
+		if got := roleVerbsForResource(t, qWHRole, "", "secrets"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("expected read-only secrets [get list watch] for queue+webhook without workspace, got %v", got)
 		}
-		if got := roleVerbsForResource(t, qWHRole, "", "resourcequotas"); !slices.Equal(got, []string{"get"}) {
-			t.Errorf("expected read-only resourcequotas get for queue+webhook without workspace/quota, got %v", got)
+		if got := roleVerbsForResource(t, qWHRole, "", "resourcequotas"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("expected read-only resourcequotas [get list watch] for queue+webhook without workspace/quota, got %v", got)
 		}
 	})
 
@@ -1992,30 +1989,510 @@ func TestChartManagerSharding(t *testing.T) {
 		}
 	})
 
-	t.Run("enabled-passes-shard-flags", func(t *testing.T) {
+	t.Run("enabled-renders-parallel-statefulset-with-pod-index", func(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system",
 			"--set", "manager.sharding.enabled=true",
-			"--set", "manager.sharding.shardID=1",
 			"--set", "manager.sharding.shardCount=3",
 		)
 		assertUniqueResources(t, objs)
-		args := managerContainerArgs(t, objs)
-		if !containsArg(args, "--shard-id=1") {
-			t.Errorf("expected --shard-id=1 in manager args: %v", args)
+		sts := findObject(objs, "StatefulSet", "workspace-system", "testrel-workspace-controller-manager")
+		if sts == nil {
+			t.Fatal("expected StatefulSet when manager.sharding.enabled=true and shardCount > 1")
 		}
-		if !containsArg(args, "--shard-count=3") {
-			t.Errorf("expected --shard-count=3 in manager args: %v", args)
+		if findObject(objs, "Deployment", "workspace-system", "testrel-workspace-controller-manager") != nil {
+			t.Error("must not render Deployment alongside sharded StatefulSet")
+		}
+		if findObject(objs, "Service", "workspace-system", "testrel-workspace-controller-manager-headless") == nil {
+			t.Error("expected headless Service for sharded StatefulSet")
+		}
+		replicasVal, found, _ := unstructured.NestedFieldNoCopy(sts.Object, "spec", "replicas")
+		if !found || (replicasVal != int64(3) && replicasVal != float64(3)) {
+			t.Errorf("StatefulSet replicas = %v (%T), want 3", replicasVal, replicasVal)
+		}
+		podMgmt, _, _ := unstructured.NestedString(sts.Object, "spec", "podManagementPolicy")
+		if podMgmt != "Parallel" {
+			t.Errorf("StatefulSet podManagementPolicy = %q, want Parallel", podMgmt)
+		}
+		stsRaw, _ := sts.MarshalJSON()
+		stsStr := string(stsRaw)
+		for _, want := range []string{
+			`"POD_INDEX"`,
+			`metadata.labels['apps.kubernetes.io/pod-index']`,
+			`"--shard-id=$(POD_INDEX)"`,
+			`"--shard-count=3"`,
+		} {
+			if !strings.Contains(stsStr, want) {
+				t.Errorf("sharded StatefulSet missing %s", want)
+			}
 		}
 	})
 
 	t.Run("invalid-shard-range-rejected", func(t *testing.T) {
-		out := renderChartExpectFail(t, "workspace-system",
-			"--set", "manager.sharding.enabled=true",
-			"--set", "manager.sharding.shardID=3",
-			"--set", "manager.sharding.shardCount=3",
+		for _, tc := range [][]string{
+			{"--set", "manager.sharding.enabled=true", "--set", "manager.sharding.shardID=3", "--set", "manager.sharding.shardCount=3"},
+			{"--set", "manager.sharding.enabled=true", "--set", "manager.sharding.shardCount=65"},
+		} {
+			out := renderChartExpectFail(t, "workspace-system", tc...)
+			if !strings.Contains(out, "manager.sharding") {
+				t.Errorf("expected sharding validation error for %v, got:\n%s", tc, out)
+			}
+		}
+	})
+}
+
+// vapExpressionsText concatenates unescaped CEL expressions from matchConditions,
+// variables, and validations of a ValidatingAdmissionPolicy for substring assertions.
+func vapExpressionsText(vap *unstructured.Unstructured) string {
+	var b strings.Builder
+	for _, field := range []string{"matchConditions", "variables", "validations"} {
+		items, _, _ := unstructured.NestedSlice(vap.Object, "spec", field)
+		for _, item := range items {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, ok := m["name"].(string); ok {
+				b.WriteString(name)
+				b.WriteByte('\n')
+			}
+			if expr, ok := m["expression"].(string); ok {
+				b.WriteString(expr)
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return b.String()
+}
+
+func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
+	t.Run("default-render-zero-sibling-or-third-party-coupling", func(t *testing.T) {
+		objs, raw := renderChart(t, "workspace-system", "--set", "crd.enabled=false")
+		assertUniqueResources(t, objs)
+		lower := strings.ToLower(raw)
+		for _, forbid := range []string{
+			"imgbuild",
+			"observability",
+			"obs.scclabs.dev",
+			"devbox",
+			"spiderpool",
+			"ipam.spidernet.io",
+			"kubeflow",
+			"ray.io",
+			"jobset",
+			"leaderworkerset",
+		} {
+			if strings.Contains(lower, forbid) {
+				t.Errorf("default render leaked sibling/third-party string %q", forbid)
+			}
+		}
+	})
+
+	t.Run("scclabs-ecosystem-preset-renders-cleanly", func(t *testing.T) {
+		presetPath := filepath.Join("..", "..", "charts", "workspace", "presets", "scclabs-ecosystem-values.yaml")
+		objs, raw := renderChart(t, "workspace-system",
+			"-f", presetPath,
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
 		)
-		if !strings.Contains(out, "manager.sharding") {
-			t.Errorf("expected sharding validation error, got:\n%s", out)
+		assertUniqueResources(t, objs)
+		for _, want := range []string{
+			"'imgbuild'",
+			"'observability'",
+			"'imgbuild-registry-pull'",
+			"'observability-credentials'",
+			"'observability-grafana-login'",
+			"system:serviceaccount:spiderpool:spiderpool-agent",
+			"ipam.spidernet.io/ip",
+			"'-build'",
+		} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("ecosystem preset render missing %q", want)
+			}
+		}
+	})
+}
+
+func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
+	t.Run("s2-s3-s5-s7-s11-s12-b1-invariants", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+			"--set", "integrations.kubeflow.enabled=true",
+			"--set", "integrations.lws.enabled=true",
+			"--set", "integrations.devbox.enabled=true",
+			"--set", "integrations.overlayNRI.enabled=true",
+			"--set", "admissionPolicy.imagePolicy.enabled=true",
+			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.corp}",
+			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
+			"--set", "admissionPolicy.reservedSecretNames={custom-secret}",
+			"--set", "platform.config.instanceTypes.rdma.resources.custom\\.rdma/dev=1",
+		)
+		assertUniqueResources(t, objs)
+
+		// S2 & S3 & S12 on tenant-policy (inspect unescaped validation expressions and variables).
+		tenantVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")
+		if tenantVAP == nil {
+			t.Fatal("expected tenant-policy")
+		}
+		ts := vapExpressionsText(tenantVAP)
+		for _, want := range []string{
+			"workspace.scclabs.dev/queue-managed",
+			"hasBlockedSecretRef",
+			"'custom-secret'",
+			"'workspace-platform'",
+			"-webhook-server-cert",
+			"-metrics-server-cert",
+			"ec.ports.exists(p, has(p.hostPort) && p.hostPort != 0)",
+			"custom.rdma/dev",
+			"e.value == 'void'",
+		} {
+			if !strings.Contains(ts, want) {
+				t.Errorf("tenant-policy missing %q", want)
+			}
+		}
+
+		// S5: workspace-deletion-guard removes generic-garbage-collector exemption; adopt-scope-policy guards ownerReferences.
+		delGuard := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workspace-deletion-guard")
+		if delGuard == nil {
+			t.Fatal("expected workspace-deletion-guard")
+		}
+		if db, _ := delGuard.MarshalJSON(); strings.Contains(string(db), "generic-garbage-collector") {
+			t.Error("workspace-deletion-guard must not exempt generic-garbage-collector (S5)")
+		}
+		adoptVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-adopt-scope-policy")
+		if adoptVAP == nil {
+			t.Fatal("expected adopt-scope-policy")
+		}
+		if ab, _ := adoptVAP.MarshalJSON(); !strings.Contains(string(ab), "ownerReferences") {
+			t.Error("adopt-scope-policy must forbid non-cluster-admin ownerReferences mutation (S5)")
+		}
+
+		// S11: platform-rb-scope-policy symmetric accountsNS scope and granted-by-tier=platform.
+		rbScope := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-platform-rb-scope-policy")
+		if rbScope == nil {
+			t.Fatal("expected platform-rb-scope-policy")
+		}
+		rbb, _ := rbScope.MarshalJSON()
+		rbs := string(rbb)
+		if strings.Contains(rbs, "workspace.scclabs.dev/managed-by") {
+			t.Error("platform-rb-scope-policy must not reference dead label workspace.scclabs.dev/managed-by")
+		}
+		if strings.Contains(rbs, "s.namespace == 'workspace-managers'") {
+			t.Error("platform-rb-scope-policy must not allow binding workspace-managers SAs on CREATE (S11)")
+		}
+		if !strings.Contains(rbs, "workspace.scclabs.dev/granted-by-tier") {
+			t.Error("platform-rb-scope-policy must require workspace.scclabs.dev/granted-by-tier=platform")
+		}
+
+		// S12: workload-queue-policy covers all 6 Kubeflow kinds.
+		wqp := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy")
+		if wqp == nil {
+			t.Fatal("expected workload-queue-policy")
+		}
+		wqpb, _ := wqp.MarshalJSON()
+		wqps := string(wqpb)
+		for _, want := range []string{
+			"pytorchReplicaSpecs",
+			"mpiReplicaSpecs",
+			"tfReplicaSpecs",
+			"paddleReplicaSpecs",
+			"xgbReplicaSpecs",
+			"jaxReplicaSpecs",
+		} {
+			if !strings.Contains(wqps, want) {
+				t.Errorf("workload-queue-policy missing Kubeflow spot check %q", want)
+			}
+		}
+
+		// S12: workload-hardening-policy includes cronjobs.
+		whp := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-hardening-policy")
+		if whp == nil {
+			t.Fatal("expected workload-hardening-policy")
+		}
+		if whpb, _ := whp.MarshalJSON(); !strings.Contains(string(whpb), `"cronjobs"`) {
+			t.Error("workload-hardening-policy must include cronjobs")
+		}
+
+		// S12: image-policy enforces '/' boundary for bare registry hosts and rejects ':v1'.
+		imgVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-image-policy")
+		if imgVAP == nil {
+			t.Fatal("expected image-policy")
+		}
+		imgs := vapExpressionsText(imgVAP)
+		for _, want := range []string{
+			"p.contains('/') && (img.startsWith(p + ':') || img.startsWith(p + '@'))",
+			"img.lastIndexOf(':') > 0 && img.lastIndexOf(':') > img.lastIndexOf('/') + 1",
+		} {
+			if !strings.Contains(imgs, want) {
+				t.Errorf("image-policy missing hardened check %q", want)
+			}
+		}
+
+		// S12: devbox-hardening-policy protects extraVolumes.
+		dbHarden := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy")
+		if dbHarden == nil {
+			t.Fatal("expected devbox-hardening-policy")
+		}
+		if dbb, _ := dbHarden.MarshalJSON(); !strings.Contains(string(dbb), "extraVolumes") {
+			t.Error("devbox-hardening-policy must protect extraVolumes against hostPath/reserved Secrets")
+		}
+
+		// S7 & B1: MutatingWebhookConfiguration includes */scale subresources and workspace-mutator.
+		mwc := findObject(objs, "MutatingWebhookConfiguration", "", "00-testrel-workspace-mutating-webhook-configuration")
+		if mwc == nil {
+			t.Fatal("expected MutatingWebhookConfiguration")
+		}
+		mwcb, _ := mwc.MarshalJSON()
+		mwcs := string(mwcb)
+		for _, want := range []string{
+			`"deployments/scale"`,
+			`"replicasets/scale"`,
+			`"statefulsets/scale"`,
+			`"leaderworkersets/scale"`,
+			`"/mutate-workspace-scclabs-dev-v1alpha1-workspace"`,
+			`"00-mworkspace.workspace.scclabs.dev"`,
+		} {
+			if !strings.Contains(mwcs, want) {
+				t.Errorf("MutatingWebhookConfiguration missing %s", want)
+			}
+		}
+	})
+
+	t.Run("s9-rejects-scalar-cel-injection", func(t *testing.T) {
+		for _, tc := range [][]string{
+			{"--set", "serviceAccount.enabled=false", "--set", "serviceAccount.name=bad'sa"},
+			{"--set", "rbac.platformClient.enabled=true", "--set", "rbac.platformClient.name=bad' || true"},
+		} {
+			out := renderChartExpectFail(t, "workspace-system", tc...)
+			if !strings.Contains(out, "DNS-1123") {
+				t.Errorf("expected DNS-1123 validation error for %v, got:\n%s", tc, out)
+			}
+		}
+	})
+
+	t.Run("s10-gatewayapi-fails-without-required-config-and-enforces-single-label", func(t *testing.T) {
+		out := renderChartExpectFail(t, "workspace-system",
+			"--set", "integrations.gatewayAPI.enabled=true",
+		)
+		if !strings.Contains(out, "platform.config.gateway.name") {
+			t.Errorf("expected gatewayAPI fail-fast error, got:\n%s", out)
+		}
+
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "integrations.gatewayAPI.enabled=true",
+			"--set", "platform.config.gateway.name=gw",
+			"--set", "platform.config.gateway.namespace=gw-ns",
+			"--set", "platform.config.ingress.domain=apps.example.com",
+		)
+		httpVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-httproute-policy")
+		if httpVAP == nil {
+			t.Fatal("expected httproute-policy")
+		}
+		hb, _ := httpVAP.MarshalJSON()
+		hs := string(hb)
+		if !strings.Contains(hs, ".contains('.')") || !strings.Contains(hs, "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$") {
+			t.Errorf("httproute-policy must enforce single valid DNS label before tenantSuffix: %s", hs)
+		}
+	})
+}
+
+func TestChartRBACCertsNetPolAndPriorityClasses(t *testing.T) {
+	t.Run("b8-priorityclasses-rendered-statically", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system", "--set", "resourcePool.enabled=false")
+		assertUniqueResources(t, objs)
+		for _, name := range []string{"ws-serving", "ws-interactive", "ws-batch", "ws-spot"} {
+			if findObject(objs, "PriorityClass", "", name) == nil {
+				t.Errorf("expected static PriorityClass/%s even when resourcePool.enabled=false", name)
+			}
+		}
+	})
+
+	t.Run("b6-platform-client-sa-labels", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system", "--set", "rbac.platformClient.enabled=true")
+		sa := findObject(objs, "ServiceAccount", "workspace-managers", "workspace-platform-client")
+		if sa == nil {
+			t.Fatal("expected platform client ServiceAccount in workspace-managers")
+		}
+		if got := sa.GetLabels()["workspace.scclabs.dev/identity-tier"]; got != "platform" {
+			t.Errorf("identity-tier label = %q, want platform", got)
+		}
+		if got := sa.GetLabels()["app.kubernetes.io/managed-by"]; got != "workspace" {
+			t.Errorf("managed-by label = %q, want workspace", got)
+		}
+	})
+
+	t.Run("s16-leader-election-and-sync-secrets-rbac", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
+		leRole := findObject(objs, "Role", "workspace-system", "testrel-workspace-leader-election-role")
+		if leRole == nil {
+			t.Fatal("expected leader-election-role")
+		}
+		if got := roleVerbsForResource(t, leRole, "", "configmaps"); len(got) != 0 {
+			t.Errorf("leader-election-role must not grant configmaps verbs, got %v", got)
+		}
+
+		// Default: sync.secrets.enabled is null & no sharedResources.secrets -> zero cluster-wide secrets verbs.
+		mgrCR := findObject(objs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if mgrCR == nil {
+			t.Fatal("expected manager-role")
+		}
+		if got := roleVerbsForResource(t, mgrCR, "", "secrets"); len(got) != 0 {
+			t.Errorf("default manager-role must have zero cluster-wide secrets permissions, got %v", got)
+		}
+		if findObject(objs, "Role", "workspace-system", "testrel-workspace-source-secrets-reader") == nil {
+			t.Error("expected namespace-scoped source-secrets-reader Role when sync.secrets.enabled=false")
+		}
+
+		// Explicit sync.secrets.enabled=true -> grants cluster-wide secrets CRUD.
+		syncObjs, _ := renderChart(t, "workspace-system", "--set", "sync.secrets.enabled=true")
+		syncCR := findObject(syncObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if got := roleVerbsForResource(t, syncCR, "", "secrets"); !slices.Contains(got, "create") {
+			t.Errorf("sync.secrets.enabled=true must grant cluster-wide secrets CRUD, got %v", got)
+		}
+	})
+
+	t.Run("s17-runner-pod-exec-gating", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system", "--set", "rbac.allowRunnerPodExec=false")
+		runnerCore := findObject(objs, "ClusterRole", "", "workspace-external-runner-core")
+		if runnerCore == nil {
+			t.Fatal("expected workspace-external-runner-core")
+		}
+		for _, res := range []string{"pods/exec", "pods/attach", "pods/portforward"} {
+			if got := roleVerbsForResource(t, runnerCore, "", res); len(got) != 0 {
+				t.Errorf("allowRunnerPodExec=false must omit %s, got %v", res, got)
+			}
+		}
+	})
+
+	t.Run("s18-servicemonitor-metrics-cert-netpol-and-manager-disabled", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "prometheus.enabled=true",
+			"--set", "certManager.enabled=true",
+			"--set", "webhook.enabled=true",
+			"--set", "networkPolicy.enabled=true",
+			"--set", "webhook.allowedClientCIDRs={10.0.0.0/8}",
+		)
+		assertUniqueResources(t, objs)
+
+		sm := findObject(objs, "ServiceMonitor", "workspace-system", "testrel-workspace-controller-manager-metrics-monitor")
+		if sm == nil {
+			t.Fatal("expected ServiceMonitor")
+		}
+		smb, _ := sm.MarshalJSON()
+		sms := string(smb)
+		if strings.Contains(sms, "keySecret") || strings.Contains(sms, "tls.key") {
+			t.Errorf("ServiceMonitor must never expose server private key: %s", sms)
+		}
+		if !strings.Contains(sms, "testrel-workspace-metrics-server-cert") {
+			t.Errorf("ServiceMonitor must reference release-prefixed metrics-server-cert: %s", sms)
+		}
+
+		npMetrics := findObject(objs, "NetworkPolicy", "workspace-system", "testrel-workspace-allow-metrics-traffic")
+		if npMetrics == nil {
+			t.Fatal("expected allow-metrics-traffic NetworkPolicy")
+		}
+		if npb, _ := npMetrics.MarshalJSON(); !strings.Contains(string(npb), "8081") {
+			t.Error("allow-metrics-traffic must allow health probe port 8081")
+		}
+
+		npWH := findObject(objs, "NetworkPolicy", "workspace-system", "testrel-workspace-allow-webhook-traffic")
+		if npWH == nil {
+			t.Fatal("expected allow-webhook-traffic NetworkPolicy")
+		}
+		if npwb, _ := npWH.MarshalJSON(); !strings.Contains(string(npwb), "10.0.0.0/8") {
+			t.Error("allow-webhook-traffic must apply webhook.allowedClientCIDRs")
+		}
+
+		// manager.enabled=false must omit dangling Services, ServiceMonitor, NetworkPolicy, PDB, Certs, WebhookConfig.
+		noMgrObjs, _ := renderChart(t, "workspace-system",
+			"--set", "manager.enabled=false",
+			"--set", "manager.pdb.enabled=true",
+			"--set", "prometheus.enabled=true",
+			"--set", "certManager.enabled=true",
+			"--set", "webhook.enabled=true",
+			"--set", "networkPolicy.enabled=true",
+		)
+		for _, u := range noMgrObjs {
+			switch u.GetKind() {
+			case "Deployment", "StatefulSet", "Service", "ServiceMonitor", "NetworkPolicy", "PodDisruptionBudget", "Certificate", "Issuer", "MutatingWebhookConfiguration":
+				if u.GetNamespace() == "workspace-system" || u.GetKind() == "MutatingWebhookConfiguration" {
+					t.Errorf("manager.enabled=false must not render dangling %s/%s", u.GetKind(), u.GetName())
+				}
+			}
+		}
+	})
+}
+
+func TestChartModesAndDedicatedWebhookDeployment(t *testing.T) {
+	t.Run("b4-rejects-plural-controllers-mode", func(t *testing.T) {
+		out := renderChartExpectFail(t, "workspace-system", "--set", "manager.mode=controllers")
+		if !strings.Contains(out, "manager.mode") {
+			t.Errorf("expected invalid manager.mode error, got:\n%s", out)
+		}
+	})
+
+	t.Run("b4-mode-controller-disables-webhook-and-mode-webhook-enables-it", func(t *testing.T) {
+		ctrlObjs, _ := renderChart(t, "workspace-system",
+			"--set", "manager.mode=controller",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+		)
+		for _, u := range ctrlObjs {
+			if u.GetKind() == "MutatingWebhookConfiguration" {
+				t.Error("manager.mode=controller must not render MutatingWebhookConfiguration")
+			}
+		}
+
+		whObjs, _ := renderChart(t, "workspace-system",
+			"--set", "manager.mode=webhook",
+			"--set", "controllers.workspace=false",
+			"--set", "controllers.queue=false",
+			"--set", "certManager.enabled=true",
+		)
+		if findObject(whObjs, "MutatingWebhookConfiguration", "", "00-testrel-workspace-mutating-webhook-configuration") == nil {
+			t.Error("manager.mode=webhook must render MutatingWebhookConfiguration even when workspace/queue controllers are disabled")
+		}
+	})
+
+	t.Run("x2-dedicated-webhook-deployment-and-hpa", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+			"--set", "webhook.deployment.dedicated=true",
+			"--set", "webhook.hpa.enabled=true",
+			"--set", "webhook.deployment.pdb.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+
+		ctrlDep := findObject(objs, "Deployment", "workspace-system", "testrel-workspace-controller-manager")
+		if ctrlDep == nil {
+			t.Fatal("expected controller-manager Deployment")
+		}
+		if cb, _ := ctrlDep.MarshalJSON(); !strings.Contains(string(cb), `"--mode=controller"`) || strings.Contains(string(cb), `"--enable-webhook"`) {
+			t.Errorf("controller Deployment in dedicated webhook mode must run --mode=controller without --enable-webhook")
+		}
+
+		whDep := findObject(objs, "Deployment", "workspace-system", "testrel-workspace-webhook")
+		if whDep == nil {
+			t.Fatal("expected dedicated webhook Deployment")
+		}
+		if wb, _ := whDep.MarshalJSON(); !strings.Contains(string(wb), `"--mode=webhook"`) {
+			t.Errorf("dedicated webhook Deployment must run --mode=webhook")
+		}
+
+		if findObject(objs, "HorizontalPodAutoscaler", "workspace-system", "testrel-workspace-webhook") == nil {
+			t.Error("expected webhook HorizontalPodAutoscaler")
+		}
+		if findObject(objs, "PodDisruptionBudget", "workspace-system", "testrel-workspace-webhook") == nil {
+			t.Error("expected webhook PodDisruptionBudget")
+		}
+
+		whSvc := findObject(objs, "Service", "workspace-system", "testrel-workspace-webhook-service")
+		if whSvc == nil {
+			t.Fatal("expected webhook Service")
+		}
+		if sb, _ := whSvc.MarshalJSON(); !strings.Contains(string(sb), `"control-plane":"webhook-server"`) {
+			t.Errorf("webhook Service must target control-plane=webhook-server in dedicated mode: %s", string(sb))
 		}
 	})
 }

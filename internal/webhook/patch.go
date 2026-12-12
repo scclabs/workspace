@@ -337,6 +337,7 @@ type podSpecPatchSnapshot struct {
 	containers         []containerPatchSnapshot
 	initContainers     []containerPatchSnapshot
 	ephemeralMountsLen []int
+	ephemeralEnv       [][]corev1.EnvVar
 }
 
 type podPatchSnapshot struct {
@@ -391,8 +392,10 @@ func snapshotPodSpec(ps *corev1.PodSpec) podSpecPatchSnapshot {
 	}
 	if len(ps.EphemeralContainers) > 0 {
 		snap.ephemeralMountsLen = make([]int, len(ps.EphemeralContainers))
+		snap.ephemeralEnv = make([][]corev1.EnvVar, len(ps.EphemeralContainers))
 		for i := range ps.EphemeralContainers {
 			snap.ephemeralMountsLen[i] = len(ps.EphemeralContainers[i].VolumeMounts)
+			snap.ephemeralEnv[i] = slices.Clone(ps.EphemeralContainers[i].Env)
 		}
 	}
 	return snap
@@ -433,13 +436,15 @@ func appendPodSpecPatches(ops *[]jsonpatch.JsonPatchOperation, basePath string, 
 	appendContainerListPatches(ops, basePath+"/containers", orig.containers, ps.Containers)
 	appendContainerListPatches(ops, basePath+"/initContainers", orig.initContainers, ps.InitContainers)
 	for i := 0; i < len(orig.ephemeralMountsLen) && i < len(ps.EphemeralContainers); i++ {
+		cBase := indexPath(basePath+"/ephemeralContainers", i)
+		if i < len(orig.ephemeralEnv) {
+			diffEnvVars(ops, cBase+"/env", orig.ephemeralEnv[i], ps.EphemeralContainers[i].Env)
+		}
 		origLen := orig.ephemeralMountsLen[i]
 		mounts := ps.EphemeralContainers[i].VolumeMounts
-		if len(mounts) <= origLen {
-			continue
+		if len(mounts) > origLen {
+			appendVolumeMountPatches(ops, cBase+"/volumeMounts", origLen, mounts)
 		}
-		cBase := indexPath(basePath+"/ephemeralContainers", i)
-		appendVolumeMountPatches(ops, cBase+"/volumeMounts", origLen, mounts)
 	}
 }
 

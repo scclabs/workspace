@@ -26,7 +26,6 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -106,8 +105,7 @@ func (s *Service) Capacity(ctx context.Context, opts CapacityOptions) error {
 // ComputeCapacityReport gathers Nodes, ResourcePools, NamespaceQueues, and platform config
 // to build a deterministic cluster capacity snapshot.
 func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, error) {
-	ctrlClient, err := s.requireCtrlClient()
-	if err != nil {
+	if _, err := s.requireCoreClient(); err != nil {
 		return nil, err
 	}
 	cfg, err := s.loadPlatformConfig(ctx)
@@ -119,33 +117,42 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 		return nil, fmt.Errorf("list Nodes: %w", err)
 	}
 
-	var poolList v1.ResourcePoolList
-	if err := ctrlClient.List(ctx, &poolList); err != nil && !meta.IsNoMatchError(err) {
+	poolList, err := s.listResourcePools(ctx)
+	if err != nil && !isResourceMissingErr(err) {
 		return nil, fmt.Errorf("list ResourcePools: %w", err)
 	}
-	slices.SortFunc(poolList.Items, func(a, b v1.ResourcePool) int {
+	var poolItems []v1.ResourcePool
+	if poolList != nil {
+		poolItems = poolList.Items
+	}
+	slices.SortFunc(poolItems, func(a, b v1.ResourcePool) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 
-	var wsList v1.WorkspaceList
-	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
+	wsList, err := s.listWorkspaces(ctx)
+	if err != nil && !isResourceMissingErr(err) {
 		return nil, fmt.Errorf("list Workspaces: %w", err)
+	}
+	var wsItems []v1.Workspace
+	if wsList != nil {
+		wsItems = wsList.Items
 	}
 
 	capRes := capacity.ComputeClusterCapacity(
 		capacity.ClusterCapacityOptions{
 			DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
 			ComputeConfig:        cfg.Compute,
+			ResourcePoolConfig:   cfg.ResourcePool,
 			GPUResources:         cfg.GPU.ResourceNames,
 		},
 		nodeList.Items,
-		poolList.Items,
-		wsList.Items,
+		poolItems,
+		wsItems,
 	)
 
-	pools := make([]PoolCapacitySummary, 0, len(poolList.Items))
-	for i := range poolList.Items {
-		p := &poolList.Items[i]
+	pools := make([]PoolCapacitySummary, 0, len(poolItems))
+	for i := range poolItems {
+		p := &poolItems[i]
 		pools = append(pools, PoolCapacitySummary{
 			Pool:               p.Name,
 			Phase:              p.Status.Phase,

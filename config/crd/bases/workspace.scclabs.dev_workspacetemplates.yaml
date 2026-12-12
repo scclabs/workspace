@@ -31,6 +31,7 @@ spec:
         description: |-
           WorkspaceTemplate declares one reusable Workspace tier (network, quota, compute,
           deletion-protection, and lifecycle defaults) that Workspaces may reference.
+          It is a statically declared catalog entry: no status subresource is required.
         properties:
           apiVersion:
             description: |-
@@ -80,9 +81,9 @@ spec:
                         type: string
                       defaultJobTTLSecondsAfterFinished:
                         description: |-
-                          defaultJobTTLSecondsAfterFinished is projected to the Namespace label
-                          workspace.scclabs.dev/default-job-ttl so the mutating webhook can default
-                          batch/v1 Job spec.ttlSecondsAfterFinished without CRD lookups (minimum 60).
+                          defaultJobTTLSecondsAfterFinished sets the default batch/v1 Job
+                          spec.ttlSecondsAfterFinished injected by the mutating webhook from the cached
+                          Workspace object (minimum 60, maximum 2592000).
                         format: int32
                         maximum: 2592000
                         minimum: 60
@@ -201,6 +202,7 @@ spec:
                                 gpuModel:
                                   description: gpuModel is the normalized accelerator
                                     family slug (e.g. "h800", "5090", "cpu").
+                                  maxLength: 63
                                   minLength: 1
                                   type: string
                                 gpus:
@@ -237,6 +239,12 @@ spec:
                             is false
                           rule: '!(has(self.enabled) && !self.enabled && has(self.quotas)
                             && size(self.quotas) > 0)'
+                        - message: reserved.quotas must not contain duplicate (gpuModel,
+                            rdma) entries
+                          rule: '!has(self.quotas) || self.quotas.all(q, self.quotas.exists_one(x,
+                            x.gpuModel.lowerAscii() == q.gpuModel.lowerAscii() &&
+                            (has(x.rdma) ? x.rdma : false) == (has(q.rdma) ? q.rdma
+                            : false)))'
                       spot:
                         description: spot configures the post-paid preemptible opportunistic
                           queue ("spot").
@@ -290,12 +298,11 @@ spec:
                         !self.reserved.enabled && has(self.ondemand) && has(self.ondemand.enabled)
                         && !self.ondemand.enabled && has(self.spot) && has(self.spot.enabled)
                         && !self.spot.enabled)'
-                    - message: defaultQueue must select an enabled reserved, ondemand,
-                        or spot queue
+                    - message: defaultQueue must not select an explicitly disabled
+                        queue
                       rule: '!has(self.defaultQueue) || size(self.defaultQueue) ==
-                        0 || (self.defaultQueue == ''reserved'' && has(self.reserved)
-                        && (!has(self.reserved.enabled) ? (has(self.reserved.quotas)
-                        && size(self.reserved.quotas) > 0) : self.reserved.enabled))
+                        0 || (self.defaultQueue == ''reserved'' && (!has(self.reserved)
+                        || !has(self.reserved.enabled) || self.reserved.enabled))
                         || (self.defaultQueue == ''ondemand'' && (!has(self.ondemand)
                         || !has(self.ondemand.enabled) || self.ondemand.enabled))
                         || (self.defaultQueue == ''spot'' && (!has(self.spot) || !has(self.spot.enabled)
@@ -384,9 +391,10 @@ spec:
                         type: array
                         x-kubernetes-list-type: set
                       gatewayAccessMode:
-                        default: Shared
-                        description: gatewayAccessMode controls whether this workspace
-                          accepts Shared gateways (default) or Dedicated gateways.
+                        description: |-
+                          gatewayAccessMode controls whether this workspace accepts Shared gateways (default when unset)
+                          or Dedicated gateways. It intentionally carries no OpenAPI default so WorkspaceTemplate
+                          defaults are not overwritten before template merging.
                         enum:
                         - Shared
                         - Dedicated
@@ -416,6 +424,16 @@ spec:
                         || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs)
                         == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains)
                         == 0))
+                    - message: egressAllowNamespaces must not include reserved system
+                        namespaces
+                      rule: '!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns,
+                        !(ns in [''kube-system'', ''kube-public'', ''kube-node-lease'',
+                        ''workspace-system'']))'
+                    - message: ingressAllowNamespaces must not include reserved system
+                        namespaces
+                      rule: '!has(self.ingressAllowNamespaces) || self.ingressAllowNamespaces.all(ns,
+                        !(ns in [''kube-system'', ''kube-public'', ''kube-node-lease'',
+                        ''workspace-system'']))'
                   quota:
                     description: quota presets ResourceQuota, StorageClass, and LimitRange
                       defaults.
@@ -615,72 +633,6 @@ spec:
             required:
             - defaults
             type: object
-          status:
-            description: status defines the observed state of WorkspaceTemplate
-            properties:
-              conditions:
-                items:
-                  description: Condition contains details for one aspect of the current
-                    state of this API Resource.
-                  properties:
-                    lastTransitionTime:
-                      description: |-
-                        lastTransitionTime is the last time the condition transitioned from one status to another.
-                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
-                      format: date-time
-                      type: string
-                    message:
-                      description: |-
-                        message is a human readable message indicating details about the transition.
-                        This may be an empty string.
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      description: |-
-                        observedGeneration represents the .metadata.generation that the condition was set based upon.
-                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
-                        with respect to the current state of the instance.
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      description: |-
-                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
-                        Producers of specific condition types may define expected values and meanings for this field,
-                        and whether the values are considered a guaranteed API.
-                        The value should be a CamelCase string.
-                        This field may not be empty.
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      description: status of the condition, one of True, False, Unknown.
-                      enum:
-                      - "True"
-                      - "False"
-                      - Unknown
-                      type: string
-                    type:
-                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
-              observedGeneration:
-                format: int64
-                type: integer
-            type: object
         required:
         - spec
         type: object
@@ -690,5 +642,4 @@ spec:
             size(self.metadata.name) <= 253 && !self.metadata.name.contains('..')
     served: true
     storage: true
-    subresources:
-      status: {}
+    subresources: {}

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,9 +32,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -45,25 +46,25 @@ const (
 	reasonPoolNotFound            = "ResourcePoolNotFound"
 	reasonResourcePoolOff         = "ResourcePoolDisabled"
 	reasonNoQueuesEnabled         = "NoQueuesEnabled"
+	reasonQueueProgressing        = "Progressing"
 
 	queueStateOpen      = "Open"
 	queueStateSuspended = "Suspended"
 	keyStopPolicy       = "stopPolicy"
-)
 
-type queueStageLabels struct {
-	kueueManaged bool
-}
+	localQueueRecreationRequeue = 500 * time.Millisecond
+)
 
 // reconcileQueueStage projects (or cleans up when spec.compute is nil) the three-tier
 // Kueue queues (reserved, ondemand, spot) directly for a Workspace.
+// Returns (ready, requeueAfter, err).
 func (r *WorkspaceReconciler) reconcileQueueStage(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string, effectiveSuspend bool,
-) (bool, queueStageLabels, error) {
+) (bool, time.Duration, error) {
 	if ws.Spec.Compute == nil {
 		if !r.QueueDisabled && r.Kueue {
 			if err := r.cleanupQueueStage(ctx, ns); err != nil {
-				return false, queueStageLabels{}, err
+				return false, 0, err
 			}
 		}
 		ws.Status.ClusterQueue = ""
@@ -72,21 +73,19 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 		ws.Status.AllocatedGPUs = nil
 		metrics.DeleteNamespaceQueue(ns)
 		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionQueues)
-		return true, queueStageLabels{}, nil
+		return true, 0, nil
 	}
 	if r.QueueDisabled {
 		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, reasonQueueControllerDisabled,
 			"queue module is disabled on this operator")
-		return false, queueStageLabels{}, nil
+		return false, 0, nil
 	}
-
-	ql := queueStageLabels{}
 
 	if !r.Kueue && !r.ResourcePoolEnabled {
 		if len(ws.Spec.ResourcePools) > 0 {
 			setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, reasonResourcePoolOff,
 				"spec.resourcePools requires the resource pool controller to be enabled")
-			return false, ql, nil
+			return false, 0, nil
 		}
 		ws.Status.ClusterQueue = ""
 		ws.Status.LocalQueue = ""
@@ -94,12 +93,12 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 		ws.Status.AllocatedGPUs = nil
 		setCondition(ws, v1.ConditionQueues, metav1.ConditionTrue, reasonDisabled,
 			"kueue and resource pool controllers are disabled")
-		return true, ql, nil
+		return true, 0, nil
 	}
 
 	capRes, pools, hasPoolFn, gpuResources, extraResources, err := r.loadQueueHardwareContext(ctx, cfg)
 	if err != nil {
-		return false, ql, err
+		return false, 0, err
 	}
 
 	var missing string
@@ -116,16 +115,16 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 	if missing != "" {
 		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, reasonPoolNotFound,
 			fmt.Sprintf("resource pool %s does not exist", missing))
-		return false, ql, nil
+		return false, 0, nil
 	}
 
 	desired, err := capacity.BuildWorkspaceQueues(ws, &capRes, pools, cfg.Compute)
 	if err != nil {
 		if errors.Is(err, capacity.ErrNoQueuesEnabled) {
 			setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, reasonNoQueuesEnabled, err.Error())
-			return false, ql, nil
+			return false, 0, nil
 		}
-		return false, ql, err
+		return false, 0, err
 	}
 
 	defLQ := capacity.EffectiveDefaultQueue(ws, desired, cfg.Compute)
@@ -139,23 +138,25 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 	ws.Status.LocalQueue = defLQ
 	ws.Status.ClusterQueue = defCQ
 
-	if r.Kueue {
-		ql.kueueManaged = true
-	}
-
 	if !r.Kueue {
 		recordLogicalQueues(ws, ns, desired, effectiveSuspend)
 		setCondition(ws, v1.ConditionQueues, metav1.ConditionTrue, reasonKueueNotInstalled,
 			"kueue API not installed; logical queues recorded in status only")
-		return true, ql, nil
+		return true, 0, nil
 	}
 
-	if err := r.projectKueueQueues(ctx, ws, cfg, ns, desired, &capRes, pools, effectiveSuspend, gpuResources, extraResources); err != nil {
-		return false, ql, err
+	progressing, err := r.projectKueueQueues(ctx, ws, cfg, ns, desired, effectiveSuspend, gpuResources, extraResources)
+	if err != nil {
+		return false, 0, err
+	}
+	if progressing {
+		setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, reasonQueueProgressing,
+			"waiting for LocalQueue recreation after clusterQueue transition")
+		return false, localQueueRecreationRequeue, nil
 	}
 	setCondition(ws, v1.ConditionQueues, metav1.ConditionTrue, reasonApplied,
 		fmt.Sprintf("projected %d Kueue queue(s)", len(ws.Status.Queues)))
-	return true, ql, nil
+	return true, 0, nil
 }
 
 func laneClusterQueueName(ns string, dq *capacity.WorkspaceQueueLane, effectiveSuspend bool) string {
@@ -191,54 +192,36 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 	cfg *platform.Config,
 	ns string,
 	desired []capacity.WorkspaceQueueLane,
-	capRes *capacity.ClusterCapacityResult,
-	pools []v1.ResourcePool,
 	effectiveSuspend bool,
 	gpuResources, extraResources []string,
-) error {
+) (bool, error) {
 	var ownerRefs []any
 	if ws.UID != "" {
 		ownerRefs = []any{workspaceOwnerRefMap(ws)}
 	}
+	shardLabel := ShardLabelValue(ws.Name, r.ShardCount)
 	wantCQs := make(map[string]bool, len(desired))
 	wantLQs := make(map[string]bool, len(desired))
 	liveQueues := make([]v1.QueueStatus, 0, len(desired))
 	nonSpotUsage := map[string]int32{}
 	allocByFamilyQueue := map[metrics.QueueAllocKey]int32{}
+	progressing := false
 
 	for i := range desired {
 		dq := &desired[i]
 		useShared := dq.SharedClusterQueue && !effectiveSuspend
 		cqName := laneClusterQueueName(ns, dq, effectiveSuspend)
-		var cq *unstructured.Unstructured
-		if useShared {
-			// Ensure the cohort-shared ClusterQueue exists before binding the LocalQueue.
-			sharedLane := capacity.BuildSharedElasticClusterQueue(dq.Cohort, dq.Name, capRes, pools, cfg.Compute)
-			cq = kf.ClusterQueue(kf.ClusterQueueOptions{
-				Name:                       cqName,
-				QueueName:                  sharedLane.Name,
-				Cohort:                     sharedLane.Cohort,
-				QueueClass:                 sharedLane.QueueClass,
-				Shared:                     true,
-				QueueingStrategy:           sharedLane.QueueingStrategy,
-				Flavors:                    sharedLane.Flavors,
-				FairSharingWeight:          sharedLane.FairSharingWeight,
-				WithinClusterQueue:         sharedLane.WithinClusterQueue,
-				ReclaimWithinCohort:        sharedLane.ReclaimWithinCohort,
-				BorrowWithinCohortPolicy:   sharedLane.BorrowWithinCohortPolicy,
-				BorrowMaxPriorityThreshold: sharedLane.BorrowMaxPriorityThreshold,
-				ExtraResources:             extraResources,
-				GPUResources:               gpuResources,
-			})
-			if _, err := applyIfChanged(ctx, r.Client, cq); err != nil {
-				return fmt.Errorf("apply shared ClusterQueue %s: %w", cqName, err)
-			}
-		} else {
-			cq = kf.ClusterQueue(kf.ClusterQueueOptions{
+		var stopPolicy string
+		if !useShared {
+			// Global cohort-shared ClusterQueues (ws-shared-<cohort>-*) are exclusively
+			// reconciled by Shard 0 CohortProjectionReconciler (B3) to prevent cross-shard
+			// SSA overwrite storms. WorkspaceReconciler only manages per-workspace CQs.
+			cq := kueue.ClusterQueue(kueue.ClusterQueueOptions{
 				Namespace:                  ns,
 				QueueName:                  dq.Name,
 				Cohort:                     dq.Cohort,
 				QueueClass:                 dq.QueueClass,
+				ShardLabel:                 shardLabel,
 				QueueingStrategy:           dq.QueueingStrategy,
 				Flavors:                    dq.Flavors,
 				Suspend:                    effectiveSuspend,
@@ -253,50 +236,23 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 				OwnerReferences:            ownerRefs,
 			})
 			if _, err := applyIfChanged(ctx, r.Client, cq); err != nil {
-				return fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
+				return false, fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
 			}
 			wantCQs[cqName] = true
+			stopPolicy, _, _ = unstructured.NestedString(cq.Object, naming.KeySpec, keyStopPolicy)
 		}
 
-		lq := kf.LocalQueueForClusterQueue(ns, dq.Name, cqName, ownerRefs)
-		if err := applyLocalQueue(ctx, r.Client, lq); err != nil {
-			return fmt.Errorf("apply LocalQueue %s/%s: %w", ns, dq.Name, err)
+		lq := kueue.LocalQueueForClusterQueue(ns, dq.Name, cqName, ownerRefs, shardLabel)
+		lqRequeue, err := applyLocalQueue(ctx, r.Client, lq)
+		if err != nil {
+			return false, fmt.Errorf("apply LocalQueue %s/%s: %w", ns, dq.Name, err)
+		}
+		if lqRequeue {
+			progressing = true
 		}
 		wantLQs[dq.Name] = true
 
-		var liveCQ unstructured.Unstructured
-		liveCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
-		stopPolicy, _, _ := unstructured.NestedString(cq.Object, naming.KeySpec, keyStopPolicy)
-		if !useShared {
-			if err := r.Get(ctx, client.ObjectKey{Name: cqName}, &liveCQ); err == nil {
-				usage := kf.ExtractClusterQueueFlavorUsageWithGPU(&liveCQ, cfg.GPU.ResourceNames...)
-				for fam, count := range allocatedGPUsFromUsage(usage) {
-					allocByFamilyQueue[metrics.QueueAllocKey{
-						Family:     fam,
-						QueueClass: dq.QueueClass,
-					}] += count
-					if dq.QueueClass != naming.QueueClassSpot {
-						nonSpotUsage[fam] += count
-					}
-				}
-			}
-		} else {
-			// For shared ClusterQueues, read per-namespace usage from LocalQueue.status.flavorsUsage.
-			var liveLQ unstructured.Unstructured
-			liveLQ.SetGroupVersionKind(kf.LocalQueueGVK)
-			if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: dq.Name}, &liveLQ); err == nil {
-				usage := kf.ExtractClusterQueueFlavorUsageWithGPU(&liveLQ, cfg.GPU.ResourceNames...)
-				for fam, count := range allocatedGPUsFromUsage(usage) {
-					allocByFamilyQueue[metrics.QueueAllocKey{
-						Family:     fam,
-						QueueClass: dq.QueueClass,
-					}] += count
-					if dq.QueueClass != naming.QueueClassSpot {
-						nonSpotUsage[fam] += count
-					}
-				}
-			}
-		}
+		r.accumulateQueueLaneUsage(ctx, cfg, ns, dq.Name, dq.QueueClass, cqName, useShared, allocByFamilyQueue, nonSpotUsage)
 
 		state := queueStateOpen
 		if stopPolicy != "" && stopPolicy != stopPolicyNone {
@@ -311,7 +267,7 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 	}
 
 	if err := r.pruneStaleWorkspaceQueues(ctx, ns, wantCQs, wantLQs); err != nil {
-		return err
+		return false, err
 	}
 
 	slices.SortFunc(liveQueues, func(a, b v1.QueueStatus) int { return cmp.Compare(a.Name, b.Name) })
@@ -322,32 +278,115 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 		ws.Status.AllocatedGPUs = nil
 	}
 
+	metrics.ObserveNamespaceQueue(ns, !progressing, effectiveSuspend, allocByFamilyQueue)
+	return progressing, nil
+}
+
+func (r *WorkspaceReconciler) accumulateQueueLaneUsage(
+	ctx context.Context,
+	cfg *platform.Config,
+	ns, queueName, queueClass, cqName string,
+	useShared bool,
+	allocByFamilyQueue map[metrics.QueueAllocKey]int32,
+	nonSpotUsage map[string]int32,
+) {
+	var extraGPUs []string
+	if cfg != nil {
+		extraGPUs = cfg.GPU.ResourceNames
+	}
+	var usage map[string]int32
+	if !useShared {
+		var liveCQ unstructured.Unstructured
+		liveCQ.SetGroupVersionKind(kueue.ClusterQueueGVK)
+		if err := r.Get(ctx, client.ObjectKey{Name: cqName}, &liveCQ); err == nil {
+			usage = kueue.ExtractClusterQueueFlavorUsageWithGPU(&liveCQ, extraGPUs...)
+		}
+	} else {
+		// For shared ClusterQueues, read per-namespace usage from LocalQueue.status.flavorsUsage/flavorsReservation.
+		var liveLQ unstructured.Unstructured
+		liveLQ.SetGroupVersionKind(kueue.LocalQueueGVK)
+		if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: queueName}, &liveLQ); err == nil {
+			usage = kueue.ExtractClusterQueueFlavorUsageWithGPU(&liveLQ, extraGPUs...)
+		}
+	}
+	for fam, count := range allocatedGPUsFromUsage(usage) {
+		allocByFamilyQueue[metrics.QueueAllocKey{
+			Family:     fam,
+			QueueClass: queueClass,
+		}] += count
+		if queueClass != naming.QueueClassSpot {
+			nonSpotUsage[fam] += count
+		}
+	}
+}
+
+// refreshWorkspaceQueueUsage executes the P2 fast path: reads only live
+// LocalQueue/ClusterQueue status usage for the already-projected queues without
+// rebuilding specs or touching any other workspace stages.
+func (r *WorkspaceReconciler) refreshWorkspaceQueueUsage(
+	ctx context.Context,
+	ws *v1.Workspace,
+	cfg *platform.Config,
+	ns string,
+	effectiveSuspend bool,
+) {
+	if len(ws.Status.Queues) == 0 {
+		return
+	}
+	nonSpotUsage := map[string]int32{}
+	allocByFamilyQueue := map[metrics.QueueAllocKey]int32{}
+	for i := range ws.Status.Queues {
+		q := &ws.Status.Queues[i]
+		useShared := q.ClusterQueue != naming.QueueClusterQueue(ns, q.Name)
+		r.accumulateQueueLaneUsage(ctx, cfg, ns, q.Name, q.QueueClass, q.ClusterQueue, useShared, allocByFamilyQueue, nonSpotUsage)
+	}
+	if len(nonSpotUsage) > 0 {
+		ws.Status.AllocatedGPUs = nonSpotUsage
+	} else {
+		ws.Status.AllocatedGPUs = nil
+	}
 	metrics.ObserveNamespaceQueue(ns, true, effectiveSuspend, allocByFamilyQueue)
-	return nil
 }
 
 // applyLocalQueue creates or updates a LocalQueue, recreating it when spec.clusterQueue
 // changes because Kueue v1beta2 marks LocalQueue.spec.clusterQueue immutable.
-func applyLocalQueue(ctx context.Context, c client.Client, desired *unstructured.Unstructured) error {
+// When asynchronous deletion is still waiting on Kueue's resource-in-use finalizer,
+// returns (requeue=true, err=nil) so the caller reports Progressing instead of Failed (B8).
+func applyLocalQueue(ctx context.Context, c client.Client, desired *unstructured.Unstructured) (bool, error) {
 	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(kf.LocalQueueGVK)
+	existing.SetGroupVersionKind(kueue.LocalQueueGVK)
 	err := c.Get(ctx, client.ObjectKey{Namespace: desired.GetNamespace(), Name: desired.GetName()}, existing)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			return err
+			return false, err
 		}
-		return c.Create(ctx, desired)
+		if createErr := c.Create(ctx, desired); createErr != nil {
+			if apierrors.IsAlreadyExists(createErr) {
+				return true, nil
+			}
+			return false, createErr
+		}
+		return false, nil
 	}
 	oldCQ, _, _ := unstructured.NestedString(existing.Object, naming.KeySpec, "clusterQueue")
 	newCQ, _, _ := unstructured.NestedString(desired.Object, naming.KeySpec, "clusterQueue")
 	if oldCQ != newCQ {
-		if err := c.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
-			return err
+		if !existing.GetDeletionTimestamp().IsZero() {
+			return true, nil
 		}
-		return c.Create(ctx, desired)
+		if err := c.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		if createErr := c.Create(ctx, desired); createErr != nil {
+			if apierrors.IsAlreadyExists(createErr) {
+				return true, nil
+			}
+			return false, createErr
+		}
+		return false, nil
 	}
 	_, err = applyIfChanged(ctx, c, desired)
-	return err
+	return false, err
 }
 
 func (r *WorkspaceReconciler) loadQueueHardwareContext(
@@ -367,6 +406,7 @@ func (r *WorkspaceReconciler) loadQueueHardwareContext(
 	opts := capacity.ClusterCapacityOptions{
 		DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
 		ComputeConfig:        cfg.Compute,
+		ResourcePoolConfig:   cfg.ResourcePool,
 		GPUResources:         cfg.GPU.ResourceNames,
 	}
 	capRes := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, nil)
@@ -379,7 +419,7 @@ func (r *WorkspaceReconciler) pruneStaleWorkspaceQueues(
 	ctx context.Context, ns string, wantCQs, wantLQs map[string]bool,
 ) error {
 	lqList := &unstructured.UnstructuredList{}
-	lqList.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("LocalQueueList"))
+	lqList.SetGroupVersionKind(kueue.GroupVersion.WithKind("LocalQueueList"))
 	if err := r.List(ctx, lqList, client.InNamespace(ns), client.MatchingLabels{
 		naming.LabelManagedBy: naming.ManagedBy,
 	}); err != nil && !meta.IsNoMatchError(err) && !apierrors.IsNotFound(err) {
@@ -396,7 +436,7 @@ func (r *WorkspaceReconciler) pruneStaleWorkspaceQueues(
 	}
 
 	cqList := &unstructured.UnstructuredList{}
-	cqList.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ClusterQueueList"))
+	cqList.SetGroupVersionKind(kueue.GroupVersion.WithKind("ClusterQueueList"))
 	if err := r.List(ctx, cqList, client.MatchingFields{IndexQueueNamespace: ns}); err != nil {
 		if isMissingIndexError(err) {
 			if lErr := r.List(ctx, cqList, client.MatchingLabels{

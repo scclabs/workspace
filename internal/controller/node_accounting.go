@@ -35,9 +35,6 @@ import (
 )
 
 const (
-	accountingMilliCore = int64(1000)
-	accountingGiB       = int64(1) << 30
-
 	// MaxUnhealthyNodeNames caps ResourcePool.status.unhealthyNodeNames so a wide
 	// hardware incident never inflates the object past etcd size limits.
 	MaxUnhealthyNodeNames = 20
@@ -362,7 +359,7 @@ func (s *NodeAccountingStore) PodCount() int {
 }
 
 // SummarizeNode builds NodeAllocationStats and ResourcePoolNodeSlot for node in O(1)
-// using the exact ceiling-division semantics of pkg/resourcepool.SummarizeNodeAllocationWithGPU.
+// by delegating slot arithmetic to pkg/resourcepool.SummarizeNodeFromTotals.
 func (s *NodeAccountingStore) SummarizeNode(
 	node *corev1.Node, extraGPUResources ...string,
 ) (resourcepool.NodeAllocationStats, v1.ResourcePoolNodeSlot) {
@@ -370,41 +367,14 @@ func (s *NodeAccountingStore) SummarizeNode(
 		return resourcepool.NodeAllocationStats{}, v1.ResourcePoolNodeSlot{}
 	}
 	acc := s.SnapshotNode(node.Name)
-	stats := resourcepool.NodeAllocationStats{
-		AllocGPU:   int32(acc.UsedGPUs),
-		ReclaimGPU: int32(acc.ReclaimableGPUs),
-	}
-	if acc.UsedMilliCPU > 0 {
-		stats.UsedCPU = int32((acc.UsedMilliCPU + accountingMilliCore - 1) / accountingMilliCore)
-	}
-	if acc.ReclaimMilliCPU > 0 {
-		stats.ReclaimCPU = int32((acc.ReclaimMilliCPU + accountingMilliCore - 1) / accountingMilliCore)
-	}
-	if acc.UsedMemBytes > 0 {
-		stats.UsedMemGiB = int32((acc.UsedMemBytes + accountingGiB - 1) >> 30)
-	}
-	if acc.ReclaimMemBytes > 0 {
-		stats.ReclaimMemGiB = int32((acc.ReclaimMemBytes + accountingGiB - 1) >> 30)
-	}
-
-	totalGPU := instancetype.NodeGPUCountWithExtra(node, extraGPUResources...)
-	totalCPU := int32(instancetype.NodeResource(node, corev1.ResourceCPU))
-	totalMemGiB := int32(instancetype.NodeResource(node, corev1.ResourceMemory) / accountingGiB)
-	availGPU := max(totalGPU-stats.AllocGPU, 0)
-	slot := v1.ResourcePoolNodeSlot{
-		Node:               node.Name,
-		TotalCPU:           totalCPU,
-		TotalMemoryGiB:     totalMemGiB,
-		FreeGPU:            availGPU,
-		ReclaimableSpotGPU: stats.ReclaimGPU,
-	}
-	if totalCPU > 0 {
-		slot.FreeCPU = max(totalCPU-stats.UsedCPU, 0)
-		slot.ReclaimableSpotCPU = stats.ReclaimCPU
-	}
-	if totalMemGiB > 0 {
-		slot.FreeMemoryGiB = max(totalMemGiB-stats.UsedMemGiB, 0)
-		slot.ReclaimableSpotMemoryGiB = stats.ReclaimMemGiB
-	}
-	return stats, slot
+	return resourcepool.SummarizeNodeFromTotals(
+		node,
+		int32(acc.UsedGPUs),
+		int32(acc.ReclaimableGPUs),
+		acc.UsedMilliCPU,
+		acc.ReclaimMilliCPU,
+		acc.UsedMemBytes,
+		acc.ReclaimMemBytes,
+		extraGPUResources...,
+	)
 }

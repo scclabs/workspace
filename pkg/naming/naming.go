@@ -16,8 +16,9 @@ const (
 	// LabelWorkspace is set on workspace namespaces and every object the operator
 	// creates for a Workspace (value = Workspace name).
 	LabelWorkspace = "workspace.scclabs.dev/name"
-	// PrefixGateway is the protected metadata key prefix reserved for gateway integration.
-	PrefixGateway = "gateway.scclabs.dev/"
+	// LabelShard records the deterministic shard ordinal ("0".."N-1") on managed
+	// Workspaces and their child resources for server-side sharded informer filtering.
+	LabelShard = "workspace.scclabs.dev/shard"
 	// LabelInstanceType selects or records an InstanceType on a Pod.
 	LabelInstanceType = "workspace.scclabs.dev/instance-type"
 	// LabelInstanceTypePolicy records the Workspace's instanceTypePolicy ("Strict" | "Optional")
@@ -51,24 +52,6 @@ const (
 	QueueClassOnDemand = "OnDemand"
 	// QueueClassSpot marks post-paid preemptible opportunistic queue workloads.
 	QueueClassSpot = "Spot"
-	// LabelDefaultQueue records the effective default LocalQueue ("reserved" | "ondemand" | "spot")
-	// on a managed Namespace so admission webhooks can read it without CRD lookups.
-	LabelDefaultQueue = "workspace.scclabs.dev/default-queue"
-	// LabelDefaultInstanceType optionally records the effective fallback InstanceType
-	// on a managed Namespace so admission webhooks can read it without CRD lookups.
-	LabelDefaultInstanceType = "workspace.scclabs.dev/default-instance-type"
-	// LabelDefaultMaxExecTimeReserved records the default max execution time in whole seconds
-	// for reserved workloads on a managed Namespace for zero-CRD webhook injection.
-	LabelDefaultMaxExecTimeReserved = "workspace.scclabs.dev/max-exec-time-reserved"
-	// LabelDefaultMaxExecTimeOnDemand records the default max execution time in whole seconds
-	// for ondemand workloads on a managed Namespace for zero-CRD webhook injection.
-	LabelDefaultMaxExecTimeOnDemand = "workspace.scclabs.dev/max-exec-time-ondemand"
-	// LabelDefaultMaxExecTimeSpot records the default max execution time in whole seconds
-	// for spot workloads on a managed Namespace for zero-CRD webhook injection.
-	LabelDefaultMaxExecTimeSpot = "workspace.scclabs.dev/max-exec-time-spot"
-	// LabelDefaultJobTTL records the default spec.ttlSecondsAfterFinished in whole seconds
-	// for batch/v1 Jobs admitted into a managed Namespace (zero-CRD webhook injection).
-	LabelDefaultJobTTL = "workspace.scclabs.dev/default-job-ttl"
 	// LabelKueueMaxExecTimeSeconds is Kueue's workload label setting spec.maximumExecutionTimeSeconds.
 	LabelKueueMaxExecTimeSeconds = "kueue.x-k8s.io/max-exec-time-seconds"
 	// LabelSharedResource marks a ConfigMap or Secret mirrored into Workspace namespaces
@@ -78,13 +61,10 @@ const (
 	LabelShareable = "workspace.scclabs.dev/shareable"
 	// LabelCohortManaged marks intermediate department Kueue Cohorts managed by the operator.
 	LabelCohortManaged = "workspace.scclabs.dev/cohort-managed"
-	// LabelQueueNamespace records the target Namespace of a NamespaceQueue-managed ClusterQueue/LocalQueue.
+	// LabelQueueNamespace records the target Namespace of a Workspace-managed ClusterQueue/LocalQueue.
 	LabelQueueNamespace = "workspace.scclabs.dev/queue-namespace"
-	// LabelTopologyZone is the standard Kubernetes availability zone label.
-	LabelTopologyZone = "topology.kubernetes.io/zone"
-	// LabelGPUProduct and LabelGPUMemory come from NVIDIA GPU feature discovery.
+	// LabelGPUProduct comes from NVIDIA GPU feature discovery.
 	LabelGPUProduct = "nvidia.com/gpu.product"
-	LabelGPUMemory  = "nvidia.com/gpu.memory"
 	// LabelIdentity marks dedicated identity namespaces ("accounts" | "managers").
 	LabelIdentity = "workspace.scclabs.dev/identity"
 	// IdentityAccounts is the LabelIdentity value on the tenant accounts namespace.
@@ -125,19 +105,22 @@ const (
 	SecurityPolicyEnforce = "enforce"
 	// LabelKueueManaged enables Kueue queue enforcement on a Namespace ("true").
 	LabelKueueManaged = "workspace.scclabs.dev/kueue-managed"
-	// LabelAccessEnabled marks a standalone Namespace opted in for NamespaceAccess management ("true").
+	// LabelQueueManaged marks a Workspace Namespace with active spec.compute queues ("true")
+	// so admission policies decouple Kueue queue enforcement from general workspace security.
+	LabelQueueManaged = "workspace.scclabs.dev/queue-managed"
+	// LabelAccessEnabled marks a standalone Namespace opted in for native Tier 2 access management ("true").
 	LabelAccessEnabled = "workspace.scclabs.dev/access-enabled"
+	// LabelGrantedByTier identifies which identity tier ("platform") created a tenant RoleBinding
+	// so admission policies enforce symmetric Tier 1 update/delete boundaries without risking Tier 0 bindings.
+	LabelGrantedByTier = "workspace.scclabs.dev/granted-by-tier"
 	// LabelSyncShared opts a Namespace into platform sharedResources and CSI config mask mirroring ("true").
 	LabelSyncShared = "workspace.scclabs.dev/sync-shared"
-	// LabelOwnerKind identifies the atomic Namespace* CRD kind owning a child resource.
+	// LabelOwnerKind identifies the owning CRD kind of a child resource.
 	LabelOwnerKind = "workspace.scclabs.dev/owner-kind"
-	// LabelAccessNamespace records the target Namespace of a NamespaceAccess-managed SA/RoleBinding.
+	// LabelAccessNamespace records the target Namespace of a managed Tier 2 SA/RoleBinding.
 	LabelAccessNamespace = "workspace.scclabs.dev/access-namespace"
 
-	OwnerKindWorkspace        = "Workspace"
-	OwnerKindNamespaceNetwork = "NamespaceNetwork"
-	OwnerKindNamespaceQuota   = "NamespaceQuota"
-	OwnerKindNamespaceQueue   = "NamespaceQueue"
+	OwnerKindWorkspace = "Workspace"
 )
 
 // Kueue cohort and priority threshold constants.
@@ -154,9 +137,6 @@ const (
 	// QueueingStrategyBestEffortFIFO and QueueingStrategyStrictFIFO are Kueue ClusterQueue queueing strategies.
 	QueueingStrategyBestEffortFIFO = "BestEffortFIFO"
 	QueueingStrategyStrictFIFO     = "StrictFIFO"
-
-	// LegacyLabelProvisioning is the deprecated node label removed in v0.22.0.
-	LegacyLabelProvisioning = "workspace.scclabs.dev/provisioning"
 )
 
 // Platform Kubernetes PriorityClass names managed by PriorityClassInstaller.
@@ -185,18 +165,9 @@ const (
 	TaintDedicatedPool = "workspace.scclabs.dev/dedicated"
 	// TaintNodeWarming holds newly joined/returned nodes until readiness and hardware probes pass.
 	TaintNodeWarming = "workspace.scclabs.dev/node-warming"
-	// TaintTidalDraining is kept in tenant admission deny-lists for backward compatibility.
-	TaintTidalDraining = "workspace.scclabs.dev/tidal-draining"
 	// TaintHardwareUnhealthy excludes nodes flagged by a ResourcePool hardware health
 	// check when autoTaintUnhealthy is enabled; never applied to external taints.
 	TaintHardwareUnhealthy = "workspace.scclabs.dev/hardware-unhealthy"
-
-	// AnnotationIdleSince records when the idle reaper first observed a low-utilization
-	// GPU Pod (RFC3339 timestamp) so the idle window survives controller restarts.
-	AnnotationIdleSince = "workspace.scclabs.dev/idle-since"
-	// AnnotationIdleWarned records that the idle reaper already emitted a warning for the
-	// current idle interval, so grace-period notices are emitted exactly once.
-	AnnotationIdleWarned = "workspace.scclabs.dev/idle-warned"
 
 	// AnnotationAutoManaged marks auto-synthesized ResourcePools and InstanceTypes.
 	AnnotationAutoManaged = "workspace.scclabs.dev/auto-managed"
@@ -226,8 +197,12 @@ const (
 	AnnotationLastExpiresAt        = "workspace.scclabs.dev/last-expires-at"
 	// AnnotationExpiresAt records an optional RFC3339 expiration timestamp on a managed RoleBinding.
 	AnnotationExpiresAt = "workspace.scclabs.dev/expires-at"
-	// AnnotationFrozenRole records the original role when a RoleBinding is frozen by Workspace expiry.
-	AnnotationFrozenRole = "workspace.scclabs.dev/frozen-role"
+	// AnnotationFrozenRoleRef stores the original RoleRef/subjects snapshot JSON when a
+	// managed RoleBinding is frozen by Workspace expiry so extending expiresAt restores access losslessly.
+	AnnotationFrozenRoleRef = "workspace.scclabs.dev/frozen-role-ref"
+	// AnnotationTemplateApplied records "<templateName>@<generation>" once a WorkspaceTemplate
+	// has been materialized into Workspace.spec.
+	AnnotationTemplateApplied = "workspace.scclabs.dev/template-applied"
 	// AnnotationAdopted marks an existing Namespace explicitly adopted by a Workspace.
 	AnnotationAdopted = "workspace.scclabs.dev/adopted"
 	// AnnotationHasSharedResources records on a Workspace Namespace that shared platform
@@ -255,8 +230,6 @@ const (
 	NamespaceCiliumNetworkPolicyName = "namespace-network-egress"
 	NamespaceRoCENetworkPolicyName   = "namespace-roce-isolation"
 	NamespaceResourceQuotaName       = "namespace-quota"
-	JuiceFSMaskConfigMapName         = "workspace-jfs-mask"
-	BuildNamespaceSuffix             = "-build"
 	AccountsNamespace                = "workspace-accounts"
 	ManagersNamespace                = "workspace-managers"
 	PlatformManagersRoleBindingName  = "workspace-platform-managers"
@@ -265,15 +238,11 @@ const (
 	ClusterRoleWorkspaceEdit         = "workspace-edit"
 	ClusterRoleWorkspaceView         = "workspace-view"
 	ClusterRolePlatformClient        = "workspace-platform-client"
-	ClusterRoleCatalogViewer         = "workspace-catalog-viewer"
 	RoleAccountsIssuer               = "workspace-accounts-issuer"
 )
 
 // Namespace is the target namespace of a Workspace.
 func Namespace(prefix, workspace string) string { return prefix + workspace }
-
-// BuildNamespace is the isolated build namespace paired with a workspace namespace.
-func BuildNamespace(namespace string) string { return namespace + BuildNamespaceSuffix }
 
 // QueueClusterQueue is the ClusterQueue backing a named LocalQueue inside namespace.
 func QueueClusterQueue(namespace, queue string) string {
@@ -442,9 +411,6 @@ func DepartmentCohortName(name string) string {
 	return BoundedName(s)
 }
 
-// LegacyFlavorSuffixes lists the pre-0.22.0 provisioning suffixes pruned during upgrade.
-var LegacyFlavorSuffixes = []string{"-ondemand", "-tidal", "-iaas-spot"}
-
 const maxDNSLabelLen = 63
 
 // BoundedName ensures raw fits within maxDNSLabelLen (63 chars) while preserving
@@ -503,16 +469,6 @@ func TenantRoleBindingName(saName string) string {
 	return BoundedName(saName + "-binding")
 }
 
-// LegacyTenantServiceAccountName returns the legacy hack/issue-kubeconfig.sh SA name.
-func LegacyTenantServiceAccountName(workspace string) string {
-	return BoundedName("tenant-" + SanitizeName(workspace))
-}
-
-// LegacyTenantRoleBindingName returns the legacy hack/issue-kubeconfig.sh RoleBinding name.
-func LegacyTenantRoleBindingName(workspace string) string {
-	return BoundedName("tenant-" + SanitizeName(workspace) + "-runner")
-}
-
 // ExternalSubjectRoleBindingName returns a deterministic DNS-1123 RoleBinding name
 // for an OIDC User or Group subject inside a tenant namespace.
 func ExternalSubjectRoleBindingName(kind, subject string) string {
@@ -548,15 +504,25 @@ func AccessRoleClusterRole(role string) (string, bool) {
 	}
 }
 
-// IsReservedNamespace reports whether ns is a system, platform, companion-build,
-// identity, or extra platform-configured reserved namespace that a Workspace or
-// Namespace* CR must never claim or label.
+// IsReservedNamespace reports whether ns is a system, platform, identity, or
+// extra platform-configured reserved namespace that a Workspace must never claim or label.
 func IsReservedNamespace(ns, platformNS, accountsNS, managersNS string, extra ...string) bool {
+	return IsReservedNamespaceWithSuffixes(ns, platformNS, accountsNS, managersNS, nil, extra)
+}
+
+// IsReservedNamespaceWithSuffixes extends IsReservedNamespace with optional
+// platform-configured reserved namespace suffixes (e.g. "-build" for external build operators).
+func IsReservedNamespaceWithSuffixes(ns, platformNS, accountsNS, managersNS string, suffixes, extra []string) bool {
 	if ns == "" {
 		return true
 	}
-	if ns == "default" || strings.HasPrefix(ns, "kube-") || strings.HasSuffix(ns, BuildNamespaceSuffix) {
+	if ns == "default" || strings.HasPrefix(ns, "kube-") {
 		return true
+	}
+	for _, suf := range suffixes {
+		if s := strings.TrimSpace(suf); s != "" && strings.HasSuffix(ns, s) {
+			return true
+		}
 	}
 	for _, reserved := range []string{
 		platformNS,
@@ -590,23 +556,14 @@ const (
 	KeyStatus    = "status"
 )
 
-// WorkspaceTemplate, soft-deletion, and lifecycle metadata constants.
+// WorkspaceTemplate and lifecycle metadata constants.
 const (
-	// LabelDeletionProtected mirrors Workspace.spec.deletionProtection=true onto the managed Namespace
-	// so deletion-guard admission policies can deny Namespace DELETE without a CRD lookup.
-	LabelDeletionProtected = "workspace.scclabs.dev/deletion-protected"
-
-	// AnnotationAccessFrozen marks a Workspace Namespace projected into the expired-access freeze state.
+	// AnnotationAccessFrozen marks a Workspace Namespace or Tier 2 ServiceAccount/RoleBinding
+	// projected into the expired-access freeze state.
 	AnnotationAccessFrozen = "workspace.scclabs.dev/access-frozen"
-	// AnnotationTemplateName records the WorkspaceTemplate merged into a Workspace.
-	AnnotationTemplateName = "workspace.scclabs.dev/template-name"
-	// AnnotationTemplateGeneration records the WorkspaceTemplate generation merged into a Workspace.
-	AnnotationTemplateGeneration = "workspace.scclabs.dev/template-generation"
 
 	// ConditionTemplateResolved reports WorkspaceTemplate resolution state on a Workspace.
 	ConditionTemplateResolved = "TemplateResolved"
 	// ConditionRetentionExpired reports that an expired Workspace exceeded its post-expiry grace period.
 	ConditionRetentionExpired = "RetentionExpired"
-	// ConditionBudgetWarning reports that a Workspace approached or exceeded its GPU-hour budget.
-	ConditionBudgetWarning = "BudgetWarning"
 )

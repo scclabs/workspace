@@ -9,8 +9,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -155,13 +155,13 @@ func TestBuildWorkspaceQueuesThreeTierOrthogonal(t *testing.T) {
 		t.Fatalf("unexpected spot lane: %+v", spotLane)
 	}
 
-	findFlavor := func(flavors []kf.FlavorQuota, name string) (kf.FlavorQuota, bool) {
+	findFlavor := func(flavors []kueue.FlavorQuota, name string) (kueue.FlavorQuota, bool) {
 		for _, f := range flavors {
 			if f.Name == name {
 				return f, true
 			}
 		}
-		return kf.FlavorQuota{}, false
+		return kueue.FlavorQuota{}, false
 	}
 	h800Res, ok := findFlavor(resLane.Flavors, "h800-rdma")
 	if !ok || h800Res.NominalGPU != 8 || h800Res.BorrowLimitPtr == nil || *h800Res.BorrowLimitPtr != 0 || h800Res.LendingLimit == nil || *h800Res.LendingLimit != 0 {

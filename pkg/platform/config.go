@@ -7,7 +7,9 @@ package platform
 
 import (
 	"fmt"
+	"hash/fnv"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -31,18 +33,26 @@ const (
 	DefaultNamespace = "workspace-system"
 	// PodSecurityBaseline is the default Pod Security Admission level enforced on workspace namespaces.
 	PodSecurityBaseline = "baseline"
+	// DefaultGatewayPrefix is the default metadata key prefix for optional gateway integration.
+	DefaultGatewayPrefix = "gateway.scclabs.dev/"
 	// DefaultDedicatedWorkspaceLabel is the default Pod label key identifying dedicated gateway Pods for a Workspace.
-	DefaultDedicatedWorkspaceLabel = naming.PrefixGateway + "workspace"
+	DefaultDedicatedWorkspaceLabel = DefaultGatewayPrefix + "workspace"
 	// DefaultDedicatedNamespaceLabel is the default Pod label key identifying dedicated gateway Pods for a Namespace.
-	DefaultDedicatedNamespaceLabel = naming.PrefixGateway + "namespace"
+	DefaultDedicatedNamespaceLabel = DefaultGatewayPrefix + "namespace"
 	// DefaultHotSpareNodesCount is the default N+1 hot-spare node reserve when omitted in platform config.
 	DefaultHotSpareNodesCount int32 = 1
+
+	// NetworkEngineAuto uses Cilium when installed (without emitting overlapping allow-all native
+	// NetworkPolicy rules that undermine Cilium entity isolation), otherwise native Kubernetes NetworkPolicy.
+	NetworkEngineAuto       = "auto"
+	NetworkEngineKubernetes = "kubernetes"
+	NetworkEngineCilium     = "cilium"
+	NetworkEngineDual       = "dual"
 
 	queueNameOnDemand        = "ondemand"
 	queueNameSpot            = "spot"
 	maxTopologyLevels        = 8
 	multusNetworksAnnotation = "k8s.v1.cni.cncf.io/networks"
-	spiderpoolIPAMPrefix     = "ipam.spidernet.io/"
 	spiderpoolStaticIP       = "ipam.spidernet.io/ip"
 	spiderpoolStaticIPs      = "ipam.spidernet.io/ips"
 	ascendResourcePrefix     = "huawei.com/Ascend"
@@ -71,7 +81,7 @@ type Gateway struct {
 	// for a Workspace (defaults to "gateway.scclabs.dev/workspace").
 	DedicatedWorkspaceLabel string `json:"dedicatedWorkspaceLabel,omitempty"`
 	// DedicatedNamespaceLabel is the Pod label key matching dedicated gateway Pods
-	// for a standalone NamespaceNetwork (defaults to "gateway.scclabs.dev/namespace").
+	// for a Namespace (defaults to "gateway.scclabs.dev/namespace").
 	DedicatedNamespaceLabel string `json:"dedicatedNamespaceLabel,omitempty"`
 }
 
@@ -106,6 +116,13 @@ type InstanceTypeRDMA struct {
 	Resources corev1.ResourceList `json:"resources,omitempty"`
 	// Annotations declares Pod CNI annotations (e.g. Multus networks) injected when Mode is Multus.
 	Annotations map[string]string `json:"annotations,omitempty"`
+	// AllowedAnnotationPrefixes optionally restricts which CNI/IPAM annotation prefixes may
+	// appear in rdma.annotations (in addition to k8s.v1.cni.cncf.io/networks). Empty allows
+	// any non-reserved CNI/IPAM annotation except ForbiddenAnnotationKeys.
+	AllowedAnnotationPrefixes []string `json:"allowedAnnotationPrefixes,omitempty"`
+	// ForbiddenAnnotationKeys lists exact CNI/IPAM annotation keys never allowed in rdma.annotations
+	// (defaults to static IP override keys such as ipam.spidernet.io/ip and ipam.spidernet.io/ips).
+	ForbiddenAnnotationKeys []string `json:"forbiddenAnnotationKeys,omitempty"`
 }
 
 // OptionalInstanceTypeGuardrails bounds native container resource requests when a
@@ -182,7 +199,7 @@ func DefaultTrustedControllerNamespaces() []string {
 }
 
 // DefaultDeniedNodePorts returns the default TCP management ports blocked toward
-// cluster nodes when network.nodeCIDRs is configured without explicit deniedNodePorts.
+// cluster nodes when network.deniedNodePorts is omitted.
 func DefaultDeniedNodePorts() []string {
 	return []string{
 		"22",
@@ -224,7 +241,7 @@ func ParsePortRange(raw string) (start, end int, err error) {
 
 // EgressProfile is a platform-defined, Tier 0-owned named egress allowlist group
 // optionally paired with a corporate HTTP proxy template. Tenants only reference
-// profiles by name from NamespaceNetwork.spec.egressProfiles.
+// profiles by name from Workspace.spec.network.egressProfiles.
 type EgressProfile struct {
 	// Domains lists outbound DNS names or wildcard patterns (e.g. "*.hf.co")
 	// enforced through CiliumNetworkPolicy toFQDNs.
@@ -234,7 +251,7 @@ type EgressProfile struct {
 	// Ports optionally restricts CIDRs to the listed TCP destination ports.
 	Ports []int32 `json:"ports,omitempty"`
 	// HTTPProxy is the proxy URL injected as HTTP_PROXY/HTTPS_PROXY when a
-	// NamespaceNetwork opts in via spec.injectProxy.
+	// Workspace opts in via spec.network.injectProxy.
 	HTTPProxy string `json:"httpProxy,omitempty"`
 	// NoProxy is injected as NO_PROXY and should list cluster-internal suffixes
 	// (e.g. ".svc,.cluster.local") plus bypassed CIDRs.
@@ -246,14 +263,23 @@ const maxEgressProfilePorts = 16
 
 // Network configures workspace isolation.
 type Network struct {
+	// Engine selects the network isolation backend: "auto" (default: pure Cilium when
+	// CiliumNetworkPolicy CRD is installed, otherwise Kubernetes NetworkPolicy),
+	// "kubernetes", "cilium", or "dual" (both policies; requires explicit pod/cluster CIDRs
+	// so native allow-all does not undermine Cilium entity isolation).
+	Engine string `json:"engine,omitempty"`
 	// SystemNamespaces may always reach workspace pods (ingress controller, monitoring).
 	SystemNamespaces []string `json:"systemNamespaces,omitempty"`
 	// DNSNamespace runs the cluster DNS, allowed when egress is restricted.
 	DNSNamespace string `json:"dnsNamespace,omitempty"`
+	// GlobalIngressAllowNamespaces lists extra controller/platform namespaces permitted to reach
+	// workspace pods (generalizes the deprecated sandboxNamespace field).
+	GlobalIngressAllowNamespaces []string `json:"globalIngressAllowNamespaces,omitempty"`
 	// SandboxNamespace optionally names a sandbox controller namespace permitted to reach workspace pods.
+	// Deprecated: prefer network.globalIngressAllowNamespaces.
 	SandboxNamespace string `json:"sandboxNamespace,omitempty"`
 	// ReservedNamespaces lists extra platform or sibling-project namespaces that Workspaces
-	// and modular Namespace* CRs must never claim or label.
+	// must never claim or label.
 	ReservedNamespaces []string `json:"reservedNamespaces,omitempty"`
 	// AllowedEgressNamespaces lists internal platform namespaces (e.g. Harbor,
 	// MinIO/S3, internal PyPI/HF mirrors) that remain reachable even when
@@ -291,9 +317,37 @@ type Network struct {
 	// instanceTypes.rdma.annotations["k8s.v1.cni.cncf.io/networks"].
 	RoCEPolicyFor []string `json:"rocePolicyFor,omitempty"`
 	// EgressProfiles defines platform-owned named egress allowlist groups
-	// referenced by NamespaceNetwork.spec.egressProfiles. Only Tier 0
+	// referenced by Workspace.spec.network.egressProfiles. Only Tier 0
 	// (workspace-platform ConfigMap) may define them.
 	EgressProfiles map[string]EgressProfile `json:"egressProfiles,omitempty"`
+}
+
+// EffectiveEngine returns the normalized network engine ("auto", "kubernetes", "cilium", or "dual").
+func (n Network) EffectiveEngine() string {
+	switch strings.ToLower(strings.TrimSpace(n.Engine)) {
+	case NetworkEngineKubernetes:
+		return NetworkEngineKubernetes
+	case NetworkEngineCilium:
+		return NetworkEngineCilium
+	case NetworkEngineDual:
+		return NetworkEngineDual
+	default:
+		return NetworkEngineAuto
+	}
+}
+
+// EffectiveGlobalIngressNamespaces merges GlobalIngressAllowNamespaces and legacy SandboxNamespace.
+func (n Network) EffectiveGlobalIngressNamespaces() []string {
+	out := make([]string, 0, len(n.GlobalIngressAllowNamespaces)+1)
+	for _, ns := range n.GlobalIngressAllowNamespaces {
+		if s := strings.TrimSpace(ns); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	if sb := strings.TrimSpace(n.SandboxNamespace); sb != "" && !slices.Contains(out, sb) {
+		out = append(out, sb)
+	}
+	return out
 }
 
 // DefaultQuota configures platform-wide default namespace ResourceQuota object
@@ -371,7 +425,7 @@ type LifecycleConfig struct {
 	DefaultDeletionProtection bool `json:"defaultDeletionProtection,omitempty"`
 }
 
-// SecurityConfig configures admission trust boundaries and shared-resource protections.
+// SecurityConfig configures admission trust boundaries, metadata prefixes, and shared-resource protections.
 type SecurityConfig struct {
 	// TrustedControllerNamespaces lists Kubernetes namespaces whose controller
 	// ServiceAccounts are trusted by admission webhooks (defaults to ["kube-system", "kueue-system"]).
@@ -380,6 +434,85 @@ type SecurityConfig struct {
 	// BlockedSharedSecretNames lists additional Secret names forbidden from being mirrored
 	// via sharedResources.secrets.
 	BlockedSharedSecretNames []string `json:"blockedSharedSecretNames,omitempty"`
+	// ProtectedMetadataPrefixes lists extra metadata label/annotation prefixes forbidden from
+	// tenant Workspace.spec.namespaceMetadata and Pod/Workload mutations (e.g. sibling operators).
+	ProtectedMetadataPrefixes []string `json:"protectedMetadataPrefixes,omitempty"`
+	// ProtectedManagedBy lists app.kubernetes.io/managed-by values whose Secrets are protected
+	// from tenant Pod mounting/env access (defaults to ["workspace"]).
+	ProtectedManagedBy []string `json:"protectedManagedBy,omitempty"`
+	// ReservedSecretNames lists exact Secret names protected from tenant Pod mounting/env access
+	// and forbidden as sharedResources.secrets targets (defaults to empty in zero-coupling Core mode).
+	ReservedSecretNames []string `json:"reservedSecretNames,omitempty"`
+	// ExemptNamespaceSuffixes lists optional companion namespace suffixes (e.g. "-build")
+	// reserved from Workspace claiming and exempted from tenant workload mutation.
+	ExemptNamespaceSuffixes []string `json:"exemptNamespaceSuffixes,omitempty"`
+}
+
+// EffectiveProtectedManagedBy returns the deduplicated app.kubernetes.io/managed-by values
+// always including "workspace".
+func (s SecurityConfig) EffectiveProtectedManagedBy() []string {
+	out := []string{naming.ManagedBy}
+	for _, raw := range s.ProtectedManagedBy {
+		if v := strings.TrimSpace(raw); v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// AcceleratorVendorRule describes vendor-specific GPU discovery, runtime, and zero-GPU isolation env rules.
+type AcceleratorVendorRule struct {
+	// ResourcePrefix matches extended resource names (exact match or prefix ending in '-' or '/').
+	ResourcePrefix string `json:"resourcePrefix"`
+	// MIGResourcePrefix optionally matches sliced/MIG resource names for this vendor.
+	MIGResourcePrefix string `json:"migResourcePrefix,omitempty"`
+	// RuntimeClassName optionally names the Pod RuntimeClass injected for GPU workloads.
+	RuntimeClassName string `json:"runtimeClassName,omitempty"`
+	// VoidIsolationEnvs maps container env vars injected into 0-GPU containers (including sidecars,
+	// initContainers, and ephemeralContainers) to prevent host device leakage.
+	VoidIsolationEnvs map[string]string `json:"voidIsolationEnvs,omitempty"`
+	// ForbiddenEnvKeys lists device-visibility env var names forbidden from tenant containers.
+	ForbiddenEnvKeys []string `json:"forbiddenEnvKeys,omitempty"`
+}
+
+// DefaultAcceleratorVendorRules returns built-in isolation rules for NVIDIA, AMD, and Huawei Ascend.
+func DefaultAcceleratorVendorRules() []AcceleratorVendorRule {
+	return []AcceleratorVendorRule{
+		{
+			ResourcePrefix:    "nvidia.com/gpu",
+			MIGResourcePrefix: migResourcePrefix,
+			RuntimeClassName:  "nvidia",
+			VoidIsolationEnvs: map[string]string{
+				"NVIDIA_VISIBLE_DEVICES": "void",
+			},
+			ForbiddenEnvKeys: []string{
+				"NVIDIA_VISIBLE_DEVICES",
+				"NVIDIA_MOUNT_DEVICES",
+			},
+		},
+		{
+			ResourcePrefix: "amd.com/gpu",
+			VoidIsolationEnvs: map[string]string{
+				"ROCR_VISIBLE_DEVICES": "",
+				"HIP_VISIBLE_DEVICES":  "",
+			},
+			ForbiddenEnvKeys: []string{
+				"ROCR_VISIBLE_DEVICES",
+				"HIP_VISIBLE_DEVICES",
+				"GPU_DEVICE_ORDINAL",
+			},
+		},
+		{
+			ResourcePrefix: ascendResourcePrefix,
+			VoidIsolationEnvs: map[string]string{
+				"ASCEND_RT_VISIBLE_DEVICES": "",
+			},
+			ForbiddenEnvKeys: []string{
+				"ASCEND_RT_VISIBLE_DEVICES",
+				"ASCEND_VISIBLE_DEVICES",
+			},
+		},
+	}
 }
 
 // PodSecurityConfig controls Pod Security Admission labels applied to workspace namespaces.
@@ -528,7 +661,7 @@ type SharedResourcesConfig struct {
 	Secrets    []SharedObjectRef `json:"secrets,omitempty"`
 }
 
-// GPUConfig configures multi-vendor GPU extended resources and controlled MIG support.
+// GPUConfig configures multi-vendor GPU extended resources, vendor isolation rules, and controlled MIG support.
 type GPUConfig struct {
 	// ResourceNames lists additional extended GPU resource names recognized across nodes,
 	// Kueue ClusterQueues, and InstanceTypes (e.g. "amd.com/gpu", "huawei.com/Ascend910").
@@ -536,6 +669,32 @@ type GPUConfig struct {
 	// AllowMIGInstanceTypes enables controlled nvidia.com/mig-* InstanceType injection
 	// via the admission webhook.
 	AllowMIGInstanceTypes bool `json:"allowMIGInstanceTypes,omitempty"`
+	// VendorRules optionally extends or overrides built-in accelerator vendor isolation rules.
+	VendorRules []AcceleratorVendorRule `json:"vendorRules,omitempty"`
+}
+
+// EffectiveVendorRules returns built-in vendor rules merged with configured overrides.
+func (g GPUConfig) EffectiveVendorRules() []AcceleratorVendorRule {
+	base := DefaultAcceleratorVendorRules()
+	if len(g.VendorRules) == 0 {
+		return base
+	}
+	out := make([]AcceleratorVendorRule, 0, len(base)+len(g.VendorRules))
+	out = append(out, base...)
+	for _, r := range g.VendorRules {
+		replaced := false
+		for i := range out {
+			if out[i].ResourcePrefix == r.ResourcePrefix {
+				out[i] = r
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // parsedNetworkCache holds immutable pre-parsed IPv4/IPv6 CIDR slices, netip prefixes,
@@ -587,8 +746,45 @@ type Config struct {
 	ResourcePool    ResourcePoolConfig    `json:"resourcePool,omitzero"`
 	Lifecycle       LifecycleConfig       `json:"lifecycle,omitzero"`
 
-	netCache   *parsedNetworkCache
-	csiRulesFP string
+	netCache      *parsedNetworkCache
+	csiRulesFP    string
+	configHash    uint64
+	hardwareHash  uint64
+	networkHash   uint64
+	sharedResHash uint64
+}
+
+// ConfigHash returns a deterministic 64-bit hash of the full platform configuration.
+func (c *Config) ConfigHash() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.configHash
+}
+
+// HardwareProbeHash returns a deterministic 64-bit hash covering only GPU, InstanceTypes,
+// and ResourcePool settings so unrelated ConfigMap edits do not re-enqueue all cluster Nodes.
+func (c *Config) HardwareProbeHash() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.hardwareHash
+}
+
+// NetworkHash returns a deterministic 64-bit hash covering Network, Ingress, and Gateway settings.
+func (c *Config) NetworkHash() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.networkHash
+}
+
+// SharedResourcesHash returns a deterministic 64-bit hash covering SharedResources and CSI masks.
+func (c *Config) SharedResourcesHash() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.sharedResHash
 }
 
 // CSIRulesFingerprint computes a deterministic cache key string for a slice of
@@ -806,14 +1002,44 @@ func validateOptionalGuardrails(g OptionalInstanceTypeGuardrails) error {
 	return nil
 }
 
-func isAllowedRDMAAnnotationKey(k string) bool {
+var defaultAllowedRDMAAnnotationPrefixes = []string{
+	"ipam.spidernet.io/",
+	"cni.projectcalico.org/",
+	"whereabouts.cni.cncf.io/",
+	"k8s.ovn.org/",
+}
+
+func isAllowedRDMAAnnotationKey(k string, rdma InstanceTypeRDMA) bool {
 	if k == multusNetworksAnnotation {
 		return true
 	}
-	return strings.HasPrefix(k, spiderpoolIPAMPrefix) && k != spiderpoolStaticIP && k != spiderpoolStaticIPs
+	if strings.HasPrefix(k, "workspace.scclabs.dev/") ||
+		strings.Contains(k, ".workspace.scclabs.dev/") ||
+		strings.Contains(k, "kubernetes.io/") ||
+		strings.Contains(k, "k8s.io/") {
+		return false
+	}
+	if k == spiderpoolStaticIP || k == spiderpoolStaticIPs {
+		return false
+	}
+	for _, bad := range rdma.ForbiddenAnnotationKeys {
+		if strings.TrimSpace(bad) == k {
+			return false
+		}
+	}
+	prefixes := rdma.AllowedAnnotationPrefixes
+	if len(prefixes) == 0 {
+		prefixes = defaultAllowedRDMAAnnotationPrefixes
+	}
+	for _, pfx := range prefixes {
+		if p := strings.TrimSpace(pfx); p != "" && strings.HasPrefix(k, p) {
+			return len(validation.IsQualifiedName(k)) == 0
+		}
+	}
+	return false
 }
 
-func isForbiddenRDMAResource(name corev1.ResourceName) bool {
+func isForbiddenRDMAResource(name corev1.ResourceName, extraGPUs []string) bool {
 	switch name {
 	case corev1.ResourceCPU,
 		corev1.ResourceMemory,
@@ -823,10 +1049,18 @@ func isForbiddenRDMAResource(name corev1.ResourceName) bool {
 		return true
 	}
 	s := string(name)
-	return strings.HasPrefix(s, ascendResourcePrefix) || strings.HasPrefix(s, migResourcePrefix)
+	if strings.HasPrefix(s, ascendResourcePrefix) || strings.HasPrefix(s, migResourcePrefix) {
+		return true
+	}
+	for _, g := range extraGPUs {
+		if strings.TrimSpace(g) == s {
+			return true
+		}
+	}
+	return false
 }
 
-func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
+func validateInstanceTypeRDMA(rdma InstanceTypeRDMA, extraGPUs []string) error {
 	switch rdma.Mode {
 	case "IB":
 		if len(rdma.Annotations) > 0 {
@@ -846,10 +1080,10 @@ func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
 		return fmt.Errorf("instanceTypes.rdma.annotations has %d entries; max is 32", len(rdma.Annotations))
 	}
 	for k := range rdma.Annotations {
-		if !isAllowedRDMAAnnotationKey(k) {
+		if !isAllowedRDMAAnnotationKey(k, rdma) {
 			return fmt.Errorf(
-				"instanceTypes.rdma.annotations[%q] is not allowed; only %s and non-static-IP %s* keys are permitted",
-				k, multusNetworksAnnotation, spiderpoolIPAMPrefix,
+				"instanceTypes.rdma.annotations[%q] is not allowed; reserved or static-IP keys are forbidden",
+				k,
 			)
 		}
 	}
@@ -857,7 +1091,7 @@ func validateInstanceTypeRDMA(rdma InstanceTypeRDMA) error {
 		return fmt.Errorf("instanceTypes.rdma.resources has %d entries; max is 8", len(rdma.Resources))
 	}
 	for name, qty := range rdma.Resources {
-		if isForbiddenRDMAResource(name) {
+		if isForbiddenRDMAResource(name, extraGPUs) {
 			return fmt.Errorf("instanceTypes.rdma.resources must not declare base/GPU/MIG resource %q", name)
 		}
 		if qty.Sign() <= 0 {
@@ -885,9 +1119,24 @@ type rawConfig struct {
 // Parse parses YAML in a single pass, applies defaults, validates all fields
 // strictly, and builds the immutable pre-parsed network cache.
 func Parse(data []byte) (*Config, error) {
+	return parseYAML(data, false)
+}
+
+// ParseStrict parses YAML rejecting unknown fields (useful for kubectl ws doctor and CI validation).
+func ParseStrict(data []byte) (*Config, error) {
+	return parseYAML(data, true)
+}
+
+func parseYAML(data []byte, strict bool) (*Config, error) {
 	var raw rawConfig
 	if len(data) > 0 {
-		if err := yaml.Unmarshal(data, &raw); err != nil {
+		var err error
+		if strict {
+			err = yaml.UnmarshalStrict(data, &raw)
+		} else {
+			err = yaml.Unmarshal(data, &raw)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("parse platform config: %w", err)
 		}
 	}
@@ -900,7 +1149,10 @@ func Parse(data []byte) (*Config, error) {
 	if err := applyIngressAndGatewayDefaults(&c.Ingress, &c.Gateway); err != nil {
 		return nil, err
 	}
-	if err := applyInstanceTypesDefaults(&c.InstanceTypes); err != nil {
+	if err := validateGPUConfig(&c.GPU); err != nil {
+		return nil, err
+	}
+	if err := applyInstanceTypesDefaults(&c.InstanceTypes, c.GPU.ResourceNames); err != nil {
 		return nil, err
 	}
 	applyBaseDefaults(c)
@@ -910,7 +1162,39 @@ func Parse(data []byte) (*Config, error) {
 	}
 	c.netCache = buildParsedNetworkCache(&c.Network, &c.Ingress)
 	c.csiRulesFP = CSIRulesFingerprint(c.Storage.CSIConfigMasks)
+	computeConfigHashes(c, data)
 	return c, nil
+}
+
+func hashMarshaled(v any) uint64 {
+	b, _ := yaml.Marshal(v)
+	h := fnv.New64a()
+	_, _ = h.Write(b)
+	return h.Sum64()
+}
+
+func computeConfigHashes(c *Config, rawData []byte) {
+	h := fnv.New64a()
+	if len(rawData) > 0 {
+		_, _ = h.Write(rawData)
+	} else {
+		_, _ = h.Write([]byte("default"))
+	}
+	c.configHash = h.Sum64()
+	c.hardwareHash = hashMarshaled(struct {
+		GPU           GPUConfig
+		InstanceTypes InstanceTypes
+		ResourcePool  ResourcePoolConfig
+	}{c.GPU, c.InstanceTypes, c.ResourcePool})
+	c.networkHash = hashMarshaled(struct {
+		Network Network
+		Ingress Ingress
+		Gateway Gateway
+	}{c.Network, c.Ingress, c.Gateway})
+	c.sharedResHash = hashMarshaled(struct {
+		SharedResources SharedResourcesConfig
+		CSIConfigMasks  []CSIConfigMaskRule
+	}{c.SharedResources, c.Storage.CSIConfigMasks})
 }
 
 func applyHotSpareDefault(c *Config, computeVal, topLevelVal *int32) error {
@@ -971,7 +1255,7 @@ func applyIngressAndGatewayDefaults(ing *Ingress, gw *Gateway) error {
 	return nil
 }
 
-func applyInstanceTypesDefaults(it *InstanceTypes) error {
+func applyInstanceTypesDefaults(it *InstanceTypes, extraGPUs []string) error {
 	it.DefaultPolicy = strings.TrimSpace(it.DefaultPolicy)
 	if it.DefaultPolicy == "" {
 		it.DefaultPolicy = "Optional"
@@ -1000,7 +1284,7 @@ func applyInstanceTypesDefaults(it *InstanceTypes) error {
 			it.RDMA.Mode = "IB"
 		}
 	}
-	return validateInstanceTypeRDMA(it.RDMA)
+	return validateInstanceTypeRDMA(it.RDMA, extraGPUs)
 }
 
 func applyBaseDefaults(c *Config) {
@@ -1044,11 +1328,10 @@ func validateAllConfigSections(c *Config) error {
 	if err := validateComputeConfig(&c.Compute); err != nil {
 		return err
 	}
-	if err := validateSharedResources(&c.SharedResources); err != nil {
+	if err := validateSharedResources(
+		&c.SharedResources, c.Security.ReservedSecretNames, c.Storage.CSIConfigMasks,
+	); err != nil {
 		return err
 	}
-	if err := validateResourcePoolConfig(&c.ResourcePool); err != nil {
-		return err
-	}
-	return validateGPUConfig(&c.GPU)
+	return validateResourcePoolConfig(&c.ResourcePool)
 }

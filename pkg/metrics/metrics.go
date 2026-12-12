@@ -1,6 +1,6 @@
 // Package metrics registers Prometheus gauges and counters for ResourcePool
-// capacity, Cohort invariants, Workspace/NamespaceQueue showback, webhook
-// admissions, and modular CR readiness.
+// capacity, Cohort invariants, Workspace queue showback, webhook admissions,
+// and platform configuration health.
 package metrics
 
 import (
@@ -162,18 +162,23 @@ var (
 
 	queueReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "workspace_queue_ready",
-		Help: "Whether a NamespaceQueue is Ready (1) or not (0).",
+		Help: "Whether a Workspace queue is Ready (1) or not (0).",
 	}, namespaceLabels)
 
 	queueSuspended = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "workspace_queue_suspended",
-		Help: "Whether a NamespaceQueue is suspended (1) or active (0).",
+		Help: "Whether a Workspace queue is suspended (1) or active (0).",
 	}, namespaceLabels)
 
 	webhookAdmissionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "workspace_webhook_admissions_total",
 		Help: "Total admission webhook decisions by webhook, result, and reason.",
 	}, webhookLabels)
+
+	platformConfigValid = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "workspace_platform_config_valid",
+		Help: "Whether the workspace-platform ConfigMap parsed cleanly (1) or fell back to last-known-good config (0).",
+	})
 
 	compactCardinality atomic.Bool
 
@@ -185,9 +190,13 @@ var (
 
 	queueMu        sync.Mutex
 	queueAllocKeys = map[string]map[QueueAllocKey]struct{}{}
+
+	gpuSecMu   sync.Mutex
+	gpuSecKeys = map[string]map[GPUUsageKey]struct{}{}
 )
 
 func init() {
+	platformConfigValid.Set(1)
 	ctrlmetrics.Registry.MustRegister(
 		poolGPUTotal,
 		poolGPUAllocated,
@@ -210,35 +219,53 @@ func init() {
 		queueReady,
 		queueSuspended,
 		webhookAdmissionsTotal,
+		platformConfigValid,
 	)
 }
 
-// SetCardinalityMode configures whether high-cardinality per-family gauges
-// (workspace_compute_guaranteed_gpus and workspace_queue_allocated_gpus) are
-// skipped while preserving summary gauges. Enabling compact mode also clears
-// any previously published high-cardinality series in O(1) per tracked key.
-func SetCardinalityMode(compact bool) {
-	compactCardinality.Store(compact)
-	if !compact {
-		return
-	}
-	workspaceMu.Lock()
-	for ws, fams := range workspaceFamilies {
-		for fam := range fams {
-			workspaceGuaranteedGPUs.DeleteLabelValues(ws, fam)
-		}
-	}
-	clear(workspaceFamilies)
-	workspaceMu.Unlock()
+// SetPlatformConfigValid records whether the latest workspace-platform ConfigMap parsed cleanly.
+func SetPlatformConfigValid(valid bool) {
+	platformConfigValid.Set(boolGauge(valid))
+}
 
+// SetCardinalityMode configures whether high-cardinality per-family gauges and labels
+// are collapsed while preserving summary gauges. Enabling compact mode clears any
+// previously published high-cardinality series atomically under each tracker lock.
+func SetCardinalityMode(compact bool) {
+	workspaceMu.Lock()
 	queueMu.Lock()
-	for ns, keys := range queueAllocKeys {
-		for k := range keys {
-			queueAllocatedGPUs.DeleteLabelValues(ns, k.Family, k.QueueClass)
+	gpuSecMu.Lock()
+	compactCardinality.Store(compact)
+	if compact {
+		for ws, fams := range workspaceFamilies {
+			for fam := range fams {
+				workspaceGuaranteedGPUs.DeleteLabelValues(ws, fam)
+			}
+		}
+		clear(workspaceFamilies)
+
+		for ns, keys := range queueAllocKeys {
+			for k := range keys {
+				queueAllocatedGPUs.DeleteLabelValues(ns, k.Family, k.QueueClass)
+			}
+		}
+		clear(queueAllocKeys)
+
+		for ws, keys := range gpuSecKeys {
+			for k := range keys {
+				if k.Family != "" || k.QueueClass != "" {
+					computeGPUSecondsTotal.DeleteLabelValues(ws, k.Family, k.QueueClass)
+					delete(keys, k)
+				}
+			}
+			if len(keys) == 0 {
+				delete(gpuSecKeys, ws)
+			}
 		}
 	}
-	clear(queueAllocKeys)
+	gpuSecMu.Unlock()
 	queueMu.Unlock()
+	workspaceMu.Unlock()
 }
 
 // IsCompactCardinality reports whether compact metrics cardinality mode is enabled.
@@ -287,7 +314,10 @@ func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds
 	if workspace == "" || seconds <= 0 {
 		return
 	}
+	gpuSecMu.Lock()
+	defer gpuSecMu.Unlock()
 	compact := compactCardinality.Load()
+	tracked := gpuSecKeys[workspace]
 	for key, gpus := range usage {
 		if gpus <= 0 {
 			continue
@@ -298,11 +328,19 @@ func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds
 		}
 		computeGPUSecondsTotal.WithLabelValues(workspace, family, queueClass).
 			Add(float64(gpus) * seconds)
+		if tracked == nil {
+			tracked = map[GPUUsageKey]struct{}{}
+			gpuSecKeys[workspace] = tracked
+		}
+		tracked[GPUUsageKey{Family: family, QueueClass: queueClass}] = struct{}{}
 	}
 }
 
 // DeleteComputeGPUSeconds drops every GPU-second series for a deleted Workspace.
 func DeleteComputeGPUSeconds(workspace string) {
+	gpuSecMu.Lock()
+	delete(gpuSecKeys, workspace)
+	gpuSecMu.Unlock()
 	computeGPUSecondsTotal.DeletePartialMatch(prometheus.Labels{labelWorkspace: workspace})
 }
 
@@ -332,18 +370,18 @@ func DeleteExpired(workspace string) {
 // disappeared families in O(1).
 func ObserveWorkspace(workspace string, ready bool, guaranteedByFamily map[string]int32) {
 	workspaceReady.WithLabelValues(workspace).Set(boolGauge(ready))
+
+	workspaceMu.Lock()
+	defer workspaceMu.Unlock()
 	if compactCardinality.Load() {
 		return
 	}
-
-	workspaceMu.Lock()
 	prev := workspaceFamilies[workspace]
 	if len(guaranteedByFamily) == 0 {
 		for fam := range prev {
 			workspaceGuaranteedGPUs.DeleteLabelValues(workspace, fam)
 		}
 		delete(workspaceFamilies, workspace)
-		workspaceMu.Unlock()
 		return
 	}
 
@@ -367,7 +405,6 @@ func ObserveWorkspace(workspace string, ready bool, guaranteedByFamily map[strin
 			prev[fam] = struct{}{}
 		}
 	}
-	workspaceMu.Unlock()
 }
 
 // DeleteWorkspace removes metrics for a deleted Workspace in O(1) per tracked family.
@@ -416,25 +453,25 @@ func ObserveCohort(phase string, invariantHeld bool, flavors []CohortFlavorMetri
 }
 
 // ObserveNamespaceQueue records readiness, suspension state, and GPU allocation
-// showback gauges for one NamespaceQueue, updating active keys in place without
+// showback gauges for one Workspace namespace, updating active keys in place without
 // scrape flicker and removing only disappeared keys in O(1).
 func ObserveNamespaceQueue(
 	namespace string, ready, suspended bool, allocByFamilyQueue map[QueueAllocKey]int32,
 ) {
 	queueReady.WithLabelValues(namespace).Set(boolGauge(ready))
 	queueSuspended.WithLabelValues(namespace).Set(boolGauge(suspended))
+
+	queueMu.Lock()
+	defer queueMu.Unlock()
 	if compactCardinality.Load() {
 		return
 	}
-
-	queueMu.Lock()
 	prev := queueAllocKeys[namespace]
 	if len(allocByFamilyQueue) == 0 {
 		for key := range prev {
 			queueAllocatedGPUs.DeleteLabelValues(namespace, key.Family, key.QueueClass)
 		}
 		delete(queueAllocKeys, namespace)
-		queueMu.Unlock()
 		return
 	}
 
@@ -458,10 +495,9 @@ func ObserveNamespaceQueue(
 			prev[key] = struct{}{}
 		}
 	}
-	queueMu.Unlock()
 }
 
-// DeleteNamespaceQueue removes metrics for a deleted NamespaceQueue in O(1) per tracked key.
+// DeleteNamespaceQueue removes queue metrics for a deleted Workspace namespace in O(1) per tracked key.
 func DeleteNamespaceQueue(namespace string) {
 	queueReady.DeleteLabelValues(namespace)
 	queueSuspended.DeleteLabelValues(namespace)

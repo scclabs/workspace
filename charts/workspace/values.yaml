@@ -29,13 +29,10 @@ integrations:
   ## Agent Sandbox CRDs (agents.x-k8s.io, extensions.agents.x-k8s.io).
   agents:
     enabled: false
-  ## Gateway API tenant isolation (gateway.networking.k8s.io). When enabled (and
-  ## platform.config.gateway.name/namespace plus platform.config.ingress.domain are
-  ## set) the chart renders the <fullname>-httproute-policy VAP (tenant HTTPRoute
-  ## hostnames scoped to *.<namespace>.<ingress.domain> and parentRefs limited to the
-  ## platform Gateway) plus aggregated HTTPRoute/GRPCRoute RBAC, and sets
-  ## platform.config.integrations.gatewayAPI so Workspace network reconciliation projects a
-  ## tenant-namespace ReferenceGrant for the platform Gateway.
+  ## Gateway API tenant isolation (gateway.networking.k8s.io). When enabled,
+  ## platform.config.gateway.name, platform.config.gateway.namespace, and
+  ## platform.config.ingress.domain MUST be configured (Helm fails otherwise) so
+  ## <fullname>-httproute-policy VAP always guards tenant HTTPRoute/GRPCRoute CRs.
   gatewayAPI:
     enabled: false
 
@@ -46,6 +43,20 @@ kueue:
 ## Physical ResourcePool, NodeHardwareProbe, CohortProjection, and PriorityClass controllers (default true).
 resourcePool:
   enabled: true
+
+## Built-in Kubernetes PriorityClass resources (ws-serving, ws-interactive, ws-batch, ws-spot).
+## Rendered statically via Helm so admission never fails when resourcePool.enabled=false.
+priorityClasses:
+  enabled: true
+
+## Cross-namespace shared resource syncing RBAC controls.
+sync:
+  secrets:
+    # Grant cluster-wide Secret CRUD to the controller-manager for mirroring platform
+    # sharedResources.secrets into tenant namespaces. When null (default), automatically
+    # enabled only when platform.config.sharedResources.secrets is non-empty; otherwise
+    # zero cluster-wide Secret write permissions are granted.
+    enabled: null
 
 ## Modular controller switches (single source of truth for manager --controllers
 ## and minimal RBAC rules in manager-role). Disable unused modules for minimal deployments.
@@ -67,10 +78,10 @@ controllers:
 ##
 # fullnameOverride: ""
 
-## Configure the controller manager deployment
+## Configure the controller manager Deployment / sharded StatefulSet
 ##
 manager:
-  ## Set to false to skip manager installation
+  ## Set to false to skip manager installation (renders only CRDs, RBAC, PriorityClasses, ConfigMap, and VAPs)
   ##
   enabled: true
 
@@ -85,13 +96,13 @@ manager:
     pullPolicy: IfNotPresent
 
   ## Scale and runtime tuning flags passed to the controller-manager.
-  ## Execution mode: "all" (default, controllers + webhook), "controllers", or "webhook".
+  ## Execution mode: "all" (default, controllers + optional webhook), "controller" (controllers only), or "webhook" (webhooks only).
   mode: all
   kubeAPIQPS: 100
   kubeAPIBurst: 200
   maxConcurrentReconciles: 8
-  ## Prometheus metrics cardinality mode ("full" or "compact").
-  metricsCardinality: full
+  ## Prometheus metrics cardinality mode ("compact" or "full"). Defaults to "compact" to prevent high-cardinality time series explosion at scale.
+  metricsCardinality: compact
   ## Enable HTTP/2 for webhook and metrics servers.
   enableHTTP2: true
   ## Enable zap development-mode logging (false = structured JSON production logging).
@@ -105,11 +116,10 @@ manager:
     - --leader-elect
 
   ## Horizontal sharding of tenant-level controllers (Workspace, Network, Quota, Queue, Sync).
-  ## When enabled, the manager receives --shard-id/--shard-count so replicas can split
-  ## tenants by hash without competing for the same objects. Cluster-scoped controllers
-  ## (ResourcePool, CohortProjection, NodeHardwareProbe) stay on shard 0.
-  ## NOTE: the flags are only consumed by managers built with Phase 2 sharding support;
-  ## keep disabled (the default) otherwise.
+  ## When enabled with shardCount > 1 (max 64), the chart renders a Parallel StatefulSet
+  ## with replicas=shardCount and injects POD_INDEX via the Downward API so each ordinal
+  ## owns shardID=POD_INDEX automatically. Cluster-scoped controllers (ResourcePool,
+  ## CohortProjection, NodeHardwareProbe) stay on shard 0.
   sharding:
     enabled: false
     shardID: 0
@@ -185,11 +195,11 @@ manager:
   ##
   terminationGracePeriodSeconds: 10
 
-  ## Custom Deployment labels
+  ## Custom Deployment/StatefulSet labels
   ##
   # labels: {}
 
-  ## Custom Deployment annotations
+  ## Custom Deployment/StatefulSet annotations
   ##
   # annotations: {}
 
@@ -214,12 +224,6 @@ manager:
 ## RBAC configuration
 ##
 rbac:
-  ## RBAC resource scope
-  ## - false (default): ClusterRole/ClusterRoleBinding (all namespaces)
-  ## - true: Role/RoleBinding (release namespace only)
-  ##
-  namespaced: false
-
   ## Helper roles for CRD management (admin/editor/viewer)
   ##
   helpers:
@@ -232,8 +236,12 @@ rbac:
   ## multi-user namespaces where interactive shell access should go through SSH.
   allowMemberPodExec: true
 
+  ## Allow workspace-external-runner to open interactive pods/exec, pods/attach,
+  ## and pods/portforward sessions. Defaults to rbac.allowMemberPodExec when null.
+  allowRunnerPodExec: null
+
   ## Static ClusterRoles for external kubeconfig users (workspace-external-runner
-  ## for scoped tenant workloads + pods/exec, and workspace-catalog-viewer for read-only public catalogs).
+  ## for scoped tenant workloads, and workspace-catalog-viewer for read-only public catalogs).
   externalAccessRoles:
     enabled: true
     # Grant secrets CRUD to workspace-external-runner. Defaults to false so Tier 2
@@ -269,7 +277,7 @@ serviceAccount:
   # Install default ServiceAccount provided
   enabled: true
 
-  ## Existing ServiceAccount name (required when enabled=false)
+  ## Existing ServiceAccount name (required when enabled=false; must be a valid DNS-1123 subdomain)
   ## Set to "default" to use the namespace default ServiceAccount
   ## Note: When enabled=true, respects nameOverride/fullnameOverride
   ##
@@ -326,11 +334,32 @@ webhook:
   caBundle: ""
   # Failure policy for the mutating webhooks (Fail or Ignore).
   failurePolicy: Fail
+  # Optional CIDR allowlist for allow-webhook-traffic NetworkPolicy (e.g. kube-apiserver CIDRs).
+  # Empty permits ingress on the webhook port from any source.
+  allowedClientCIDRs: []
+  # Optional dedicated stateless webhook Deployment (runs --mode=webhook separately from --mode=controller).
+  deployment:
+    dedicated: false
+    replicas: 2
+    resources: {}
+    pdb:
+      enabled: false
+      minAvailable: 1
+      # maxUnavailable: ""
+  # Optional HorizontalPodAutoscaler for the dedicated webhook Deployment.
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 16
+    targetCPUUtilizationPercentage: 70
 
 ## ValidatingAdmissionPolicy rules enforced on Workspace-managed namespaces
 ## (namespaces carrying workspace.scclabs.dev/security-policy=enforce). Requires Kubernetes 1.30+.
 ##
 admissionPolicy:
+  # Enforce workspace-deletion-guard VAP blocking DELETE of Workspaces with
+  # spec.deletionProtection=true.
+  enforceDeletionGuard: true
   # Require DevBox resources in Workspace namespaces to specify both
   # workspace.scclabs.dev/instance-type and kueue.x-k8s.io/queue-name.
   # Only takes effect when integrations.devbox.enabled=true (null defaults to true
@@ -342,8 +371,8 @@ admissionPolicy:
   # Enforce multi-tenant Pod/Service/ConfigMap/Secret security (no hostNetwork/privileged/
   # hostPath/hostPID, PSS Baseline + volume/runtime/priority/toleration guards, 0-GPU nvidia
   # RuntimeClass and NVIDIA_VISIBLE_DEVICES blocking on Pods/ConfigMaps/Secrets,
-  # gateway.scclabs.dev/* metadata protection, trusted-workload UPDATE lock, and
-  # Webhook-verified multi-node Multus/Spiderpool RDMA).
+  # reserved Secret mount/env blocking, gateway.scclabs.dev/* metadata protection,
+  # trusted-workload UPDATE lock, and Webhook-verified multi-node CNI/RDMA).
   enforceTenantSecurityPolicy: true
   # Require standalone Pods to be admitted by Kueue (kueue.x-k8s.io/managed=true or schedulingGates)
   # so bare Pod creation cannot bypass ClusterQueue quotas if Kueue pod integration is disabled.
@@ -364,17 +393,15 @@ admissionPolicy:
   # ServiceAccount username prefixes exempted from tenant-policy (each entry must use full
   # "system:serviceaccount:<namespace>:" format; the controller-manager ServiceAccount
   # "system:serviceaccount:<release-ns>:<sa-name>" is always included automatically).
-  # When null, defaults to only the controller-manager SA (plus "system:serviceaccount:devbox-system:"
-  # when integrations.devbox.enabled=true). Set [] explicitly to strip all extra prefixes.
-  # Example:
-  #   trustedServiceAccountPrefixes:
-  #     - "system:serviceaccount:my-platform-system:"
+  # Defaults to [] when integrations.devbox.enabled=false (or ["system:serviceaccount:devbox-system:"]
+  # when integrations.devbox.enabled=true and this field is null). Set [] explicitly to strip all extra prefixes.
   trustedServiceAccountPrefixes: null
+  # Namespace suffixes exempted from tenant admission VAPs (e.g. ["-build"] in ecosystem presets).
+  exemptNamespaceSuffixes: []
   # Explicit allowlist of controller namespaces whose ServiceAccounts are recognized
   # as system workload controllers in tenant-policy and workload-queue-policy.
   # When null, defaults to ["kube-system", "kueue-system"] plus enabled integration
-  # controller namespaces (e.g. devbox-system, kubeflow, kubeflow-system, ray-system,
-  # kuberay-system, jobset-system, lws-system, agent-sandbox-system).
+  # controller namespaces.
   trustedControllerNamespaces: null
   # Also render transition VAP Bindings matching the legacy workspace.scclabs.dev/name
   # label (when the new split label is absent). Defaults to false to halve the number
@@ -398,24 +425,23 @@ admissionPolicy:
   # Restricting this prevents tenants with Pod patch RBAC from spoofing RoCE IPs
   # consumed by MultiNetworkPolicy controllers.
   cniStatusServiceAccounts:
-    - system:serviceaccount:spiderpool:spiderpool-agent
-    - system:serviceaccount:kube-system:spiderpool-agent
     - system:serviceaccount:kube-system:multus
     - system:serviceaccount:kube-system:kube-multus-ds
-    - system:serviceaccount:spiderpool:multus
+  # CNI/IPAM annotation prefixes guarded by tenant-policy (only injectable by Webhook on verified multi-node RDMA Pods).
+  cniAnnotationPrefixes:
+    - k8s.v1.cni.cncf.io/
+    - v1.multus-cni.io/
+  # Exact CNI/IPAM annotation keys unconditionally forbidden on tenant Pods (e.g. static IP override keys).
+  forbiddenCNIAnnotations: []
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
   failurePolicy: Fail
   # app.kubernetes.io/managed-by values protected by secret-policy against tenant tampering.
   # "devbox" is appended automatically when integrations.devbox.enabled=true.
   protectedManagedBy:
     - workspace
-    - imgbuild
-    - observability
-  # Reserved Secret names in tenant namespaces protected by secret-policy even before creation.
-  reservedSecretNames:
-    - imgbuild-registry-pull
-    - observability-credentials
-    - observability-grafana-login
+  # Reserved Secret names in tenant namespaces protected by secret-policy and blocked from
+  # tenant Pod mount/env/envFrom/imagePullSecrets references even before creation.
+  reservedSecretNames: []
   # Optional tenant container image allowlist and tag hygiene policy (opt-in so
   # existing clusters are not unexpectedly blocked on upgrade).
   imagePolicy:

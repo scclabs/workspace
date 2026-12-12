@@ -2,7 +2,7 @@
 
 ## Prometheus 指标
 
-metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启用 `prometheus.enabled=true` 自动创建 `ServiceMonitor`；超大集群可通过 `manager.metricsCardinality=compact`（`--metrics-cardinality=compact`）裁剪高基数按对象维度标签以控制 Prometheus 内存占用：
+metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启用 `prometheus.enabled=true` 自动创建 `ServiceMonitor`（仅配置服务端 CA 校验证书，绝不向 Prometheus 暴露服务端私钥）。默认启用 `manager.metricsCardinality=compact`（`--metrics-cardinality=compact`）压缩高基数按硬件族维度序列；需要细粒度逐风味 Showback 序列时可显式设为 `full`：
 
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
@@ -12,9 +12,9 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `workspace_resourcepool_gpu_reclaimable_spot` | Gauge | `pool` | 池内可回收 Spot GPU 数 |
 | `workspace_resourcepool_gpu_hot_spare` | Gauge | `pool` | 池内预留 N+1 热备 GPU 数 |
 | `workspace_resourcepool_unhealthy_nodes` | Gauge | `pool` | 被 `ResourcePool.spec.healthCheck` 判定为硬件不健康、已从可调度容量中排除的节点数 |
-| `workspace_compute_gpu_seconds_total` | Counter | `workspace`, `family`, `queue_class` | Workspace 按硬件族与队列等级（`Reserved` / `OnDemand` / `Spot`）累计消耗的 GPU 秒数 |
+| `workspace_compute_gpu_seconds_total` | Counter | `workspace`, `family`, `queue_class` | Workspace 按硬件族与队列等级（`Reserved` / `OnDemand` / `Spot`）累计消耗的 GPU 秒数（由 `WorkloadAccountingReconciler` 统计） |
 | `workspace_compute_guaranteed_gpus` | Gauge | `workspace`, `family` | Workspace 按硬件族声明的保底 GPU 数 |
-| `workspace_expired` | Gauge | `workspace`, `stage` | Workspace 是否进入指定到期阶段（`suspended`：到期暂停；`retention_expired`：保留宽限期已过），`1` / `0` |
+| `workspace_expired` | Gauge | `workspace`, `stage` | Workspace 是否进入指定到期阶段（`suspended`：到期暂停；`retention_expired`：保留宽限期已过），`1` / `0`（仅对配置了 `spec.expiresAt` 的 Workspace 输出） |
 | `workspace_ready` | Gauge | `workspace` | Workspace 就绪状态（`1` 就绪 / `0` 未就绪） |
 | `workspace_cohort_invariant_held` | Gauge | 无 | 共享 Cohort 容量不变量是否满足（`1` 正常 / `0` 超卖违约） |
 | `workspace_cohort_phase` | Gauge | `phase` | 共享 Cohort 当前阶段指标（`Ready` / `Degraded` / `Oversubscribed`） |
@@ -27,6 +27,7 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `workspace_queue_ready` | Gauge | `namespace` | Workspace 队列阶段就绪状态（`1` / `0`） |
 | `workspace_queue_suspended` | Gauge | `namespace` | Workspace 队列暂停状态（`1` 暂停 / `0` 活跃） |
 | `workspace_webhook_admissions_total` | Counter | `webhook`, `result`, `reason` | 准入 Webhook 决策累计计数（按 webhook、结果与原因分类） |
+| `workspace_platform_config_valid` | Gauge | 无 | `workspace-platform` ConfigMap 是否解析合法（`1` 正常 / `0` 解析失败已回退至最近有效配置 LKG） |
 
 ## 内置 `PrometheusRule` 告警
 
@@ -43,25 +44,26 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 
 ## 大规模集群性能与运行时调优
 
-Chart 默认配置已面向千节点 / 数百租户规模完成调优：
+Chart 默认配置已面向万级 Workspace / 千节点规模完成调优：
 
 | 配置项 | 默认值 | 作用 |
 | --- | --- | --- |
-| `manager.kubeAPIQPS` / `kubeAPIBurst` | `100` / `200` | 提升高并发协调与批量更新时的 API Server 吞吐 |
-| `manager.maxConcurrentReconciles` | `8` | 提高按 Namespace 维度控制器的并发处理能力 |
+| `manager.kubeAPIQPS` / `kubeAPIBurst` | `100` / `200` | 提升高并发协调与批量更新时的 API Server 吞吐（Webhook 与 Controller 客户端限流隔离） |
+| `manager.maxConcurrentReconciles` | `8` | 提高租户控制器的并发处理能力 |
 | `manager.enableHTTP2` | `true` | Webhook 与 Metrics 端点启用 HTTP/2 多路复用，降低高并发准入延迟 |
 | `manager.zapDevelopment` | `false` | 生产环境使用低开销结构化 JSON 日志 |
-| `manager.gomemlimit` / `resources` | `"440MiB"` / `100m..1000m`, `128Mi..512Mi` | 配合 `512Mi` 内存上限配置 Go 软内存上限，避免高峰期 OOMKill |
-| `manager.metricsCardinality` | `full`（超大集群可设 `compact`） | 按需降低 Prometheus 高基数标签开销 |
+| `manager.gomemlimit` / `resources` | `"440MiB"` / `100m..1000m`, `128Mi..512Mi` | 配合 `512Mi` 内存上限与缓存结构体裁剪（含轻量 `Workload` 与 `PartialObjectMetadata` 投影），防止高峰期 OOMKill |
+| `manager.metricsCardinality` | `compact`（需要逐风味 Showback 时可设 `full`） | 默认采用紧凑指标基数避免大规模集群 Prometheus 时序爆炸 |
 | Webhook CEL `matchConditions` | `not-deleting` + `skip-noop-update` | 在 API Server 侧直接跳过删除中对象与 `spec`/`labels`/`annotations` 未变更的 UPDATE，显著降低 Webhook 流量 |
 | `ResourcePool.status.freeGPUBuckets` / `nodeSlotsTruncated` | 自动启用 | 超大节点池自动截断逐节点 `nodeSlots` 防 etcd 膨胀，同时保留精确的空闲卡数分桶统计 |
-| `manager.sharding.enabled` / `shardID` / `shardCount` | `false` / `0` / `1` | 可选的水平分片开关：启用后向 Manager 传入 `--shard-id` / `--shard-count`，租户级控制器按 `namespace` 哈希分片，单副本语义不变（`shardCount=1` 时零侵入） |
+| `manager.sharding.enabled` / `shardCount` | `false` / `1`（开启分片最大 `64`） | `shardCount > 1` 时渲染 `Parallel` `StatefulSet` 并通过 Downward API 注入 `POD_INDEX` 自动绑定 `--shard-id=$(POD_INDEX)`，服务端按 `workspace.scclabs.dev/shard` 切分 Informer 缓存 |
+| `webhook.deployment.dedicated` / `webhook.hpa.*` | `false` / `min 2 .. max 16` | 独立无状态 Webhook Deployment（`--mode=webhook`）+ HPA 弹性扩缩容，与 Controller（`--mode=controller`）解耦部署 |
 
 ## Kubernetes Events
 
 各控制器通过 `EventRecorder`（`""` 与 `events.k8s.io` `events` 权限）向对应 CR 写入关键生命周期事件，方便直接通过 `kubectl describe` 或事件聚合系统审计：
 
-- `Workspace`：队列投影、暂停/恢复（`Hold` / `HoldAndDrain`）、到期自动暂停（`Expired`）与共享资源同步异常。
+- `Workspace`：模板物化、队列投影、暂停/恢复（`Hold` / `HoldAndDrain`）、到期自动暂停（`Expired`）与共享资源同步异常。
 - `ResourcePool` / Cohort：节点容量变化、热备不足降级（`Degraded`）与保底超卖（`Oversubscribed`）。
 
 ```bash
@@ -72,7 +74,7 @@ kubectl get events --field-selector involvedObject.kind=Workspace --sort-by='.la
 ## 常用检查命令
 
 ```bash
-kubectl ws doctor                           # 集群只读健康诊断（Manager/CRD/API/平台配置/Cohort/WS/RP）
+kubectl ws doctor                           # 集群只读按需能力感知健康诊断（Manager/CRD/API/平台配置/Cohort/WS/RP）
 kubectl ws doctor team-llm                  # 单个 Workspace 诊断（NS/治理标签/配额与网络投影/队列）
 kubectl ws capacity                         # 集群各 ResourcePool 与硬件族 GPU 容量汇总
 kubectl ws status                           # 汇总列出全部 Workspace 阶段、队列、GPU 与到期状态
@@ -80,12 +82,12 @@ kubectl ws status team-llm                  # 查看单个 Workspace 详细状�
 kubectl ws simulate --workspace team-llm --gpu-model 5090 --guaranteed 16
                                             # 只读 What-If：快照 ResourcePool 与 Workspace 队列，对比调整保底前后的
                                             # Schedulable/Reserved/HotSpare/SellableGuarantee/Shortfall 与 Cohort 阶段（零写入）
-kubectl ws dry-run -f job.yaml -n team-llm  # 以 Server-Side DryRun 走完准入（Webhook + VAP），打印注入字段 diff
+kubectl ws dry-run -f job.yaml -n team-llm  # 以 Server-Side DryRun 走完准入（Webhook + VAP），打印归一化注入 diff
                                             # （queue-name、InstanceType 资源、runtimeClassName、max-exec-time、RDMA）
                                             # 或 VAP/Webhook 拒绝原因与修复建议（零持久化）
 kubectl ws audit                            # 导出集群级合规台账：隔离模式、PSA、保底/Spot 配额、到期、
                                             # 托管 Tier 2 主体与 TTL 及异常 Conditions（table/json/csv）
-kubectl -n workspace-system get deploy,pod
+kubectl -n workspace-system get deploy,sts,pod
 kubectl get crd | grep workspace.scclabs.dev
 kubectl get it,rp,ws,wst
 kubectl get priorityclass | grep ws-
@@ -102,38 +104,38 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 
 ## 升级说明
 
-- **默认关闭旧标签过渡绑定（`admissionPolicy.legacyWorkspaceLabelBinding=false`）**：默认安装只渲染一套新标签（`workspace.scclabs.dev/security-policy`）VAP Binding，集群 VAP Binding 数量与每次 API Server 准入的 CEL 求值开销直接减半；仍依赖旧标签过渡绑定的存量集群可显式设置 `admissionPolicy.legacyWorkspaceLabelBinding=true`。
-- **水平分片与安全策略加固**：
-  - 新增 `manager.sharding.{enabled,shardID,shardCount}`（默认关闭，`shardCount=1` 保持单副本语义），启用后向 Manager 传入 `--shard-id` / `--shard-count`；`--shard-id` 必须满足 `0 <= shardID < shardCount`，否则渲染失败。
-  - `adopt-scope-policy` 新增 Tier 1 越权保护：禁止非集群管理员将 `spec.deletionProtection` 由 `true` 改为 `false`/移除（防删锁）、以及变更 `spec.templateRef`（模板预设）。
-  - `httproute-policy` 对 `platform.config.gateway.name`/`namespace` 与 `platform.config.ingress.domain` 执行严格 CEL 净化（拒绝空串、单/双引号、反斜杠、控制字符与空白），渲染期即拒绝注入型配置。
-  - 新增 `workspace_compute_gpu_seconds_total`、`workspace_expired`、`workspace_resourcepool_unhealthy_nodes` 指标与内置 `PrometheusRule` 告警（共 6 条）。
-  - 新增 `hack/verify-consistency.sh` / `make verify-consistency` 门禁：校验 CRD 清单一致性、Chart 版本一致性、全部 `workspace_*` 指标文档覆盖与禁用 `sort` 导入。
-- **外部与兄弟项目按需解耦（`integrations.*`）**：默认安装下全部 9 个 `integrations.*` 开关均为 `false`（不再硬编码 `devbox`、`overlayNRI`、`juicefsMask`、`gatewayAPI`、`kubeflow`、`ray`、`jobset`、`lws`、`agents` 与 `kubeport-system`）。依赖这些外部算子或兄弟项目的集群在升级时请按需开启对应 `integrations.<name>.enabled=true`。
-- **向后兼容与 `--reuse-values` 安全**：
-  - `admissionPolicy.devboxHardeningActions` 已更名为 `admissionPolicy.hardeningPolicyActions`，保留旧键兼容回退；
-  - 新增嵌套配置键（`integrations.*`、`manager.*`、`admissionPolicy.*`、`prometheus.rules`、`platform`）均已做空值保护，支持 `helm upgrade --reuse-values` 平滑升级。
-- **平台范围 VAP 按 Release 命名**：`platform-rb-scope-policy` 与 `adopt-scope-policy` 现统一通过 `workspace.resourceName` 生成名称；若旧版通过非 `workspace` Release 名升级，Helm 会自动清理旧固定名称对象并创建按 Release 命名的新对象。
-- **CRD 与 RBAC 变更**：先更新 CRD（`charts/workspace/templates/crd/` 或 `make install`），再执行 `helm upgrade`。`workspace-external-runner` 与 `workspace-catalog-viewer` 现采用 `aggregationRule` 聚合架构；`workspace-platform-client` 对 `instancetypes`/`resourcepools` 收敛为只读；`manager-role` 仅在开启对应 `integrations.*` 或配置 `storage.csiConfigMasks` 时授予第三方 CRD / PVC 权限。
-- **共享 Secret 强制标签**：通过 `platform.config.sharedResources.secrets` 镜像的所有源 Secret 均须携带 `workspace.scclabs.dev/shareable: "true"` 标签，升级前请为既有源 Secret 补齐该标签。
+- **核心零外部耦合与内部预设文件**：默认安装已彻底剥离所有兄弟项目与第三方 CNI 硬编码（`protectedManagedBy: ["workspace"]`、`reservedSecretNames: []`、`exemptNamespaceSuffixes: []`、无 `spiderpool` SA）。使用完整 SCCLabs 生态栈的集群请在 `helm upgrade` 时追加 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml`。
+- **最小权限 RBAC 收窄**：
+  - `sync.secrets.enabled` 默认在未配置 `platform.config.sharedResources.secrets` 时为 `false`，不再向控制器授予集群级 `secrets` 写权限（源 Secret 读取收敛至 release 命名空间局部 `Role`）；
+  - `leader-election-role` 已移除多余的 `configmaps` 权限；
+  - `metrics-server-cert` Secret 现统一加前缀 `<fullname>-metrics-server-cert` 且 `ServiceMonitor` 已移除服务端私钥挂载；
+  - `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` 受 `rbac.allowRunnerPodExec`（默认继承 `rbac.allowMemberPodExec`）控制。
+- **默认指标基数切换为 `compact`**：核心告警与大盘聚合指标 100% 保持兼容；需要逐风味 Showback 序列时设置 `--set manager.metricsCardinality=full`。
+- **静态 `PriorityClass` 与 `WorkspaceTemplate` 物化**：`ws-serving`/`ws-interactive`/`ws-batch`/`ws-spot` 现由 Helm 静态渲染（`priorityClasses.enabled=true`）；`WorkspaceTemplate` 改为创建期物化进 `Workspace.spec`，存量带 `templateRef` 的 `Workspace` 升级后自动无感补写物化。
+- **Tier 1 RoleBinding 标签与防删锁加固**：`platform-rb-scope-policy` 统一要求 Tier 1 管理的 `RoleBinding` 携带 `workspace.scclabs.dev/granted-by-tier: platform` 且主体范围对称收敛为 `accountsNamespace`；`workspace-deletion-guard` 移除 GC 豁免且 `adopt-scope-policy` 禁止 Tier 1 设置或修改 `Workspace.metadata.ownerReferences`。
+- **默认关闭旧标签过渡绑定（`admissionPolicy.legacyWorkspaceLabelBinding=false`）**：`_helpers.tpl` 空值回退现已对齐为 `false`；仍依赖旧标签过渡绑定的存量集群可显式设回 `true`。
+- **CRD 与 RBAC 变更**：先更新 CRD（`charts/workspace/templates/crd/` 或 `make install`），再执行 `helm upgrade`。`integration-roles.yaml` 中的集成 ClusterRole 名称现统一通过 `workspace.resourceName` 生成以支持多 Release 并存。
+- **共享 Secret 强制标签**：通过 `platform.config.sharedResources.secrets` 镜像的所有源 Secret 均须携带 `workspace.scclabs.dev/shareable: "true"` 标签。
 
 ## 常见问题排查
 
 | 现象 | 检查 |
 | --- | --- |
+| `workspace_platform_config_valid == 0` | `workspace-platform` ConfigMap YAML 存在语法或校验错误，控制器已自动回退 LKG；检查 Manager 日志并运行 `kubectl ws doctor` |
 | `Ready=False (NamespaceConflict)` | 目标 Namespace 已存在且 `workspace.scclabs.dev/name` 不是该 Workspace；如需无损纳管存量 NS，创建时需由集群管理员设置 `spec.adoptExistingNamespace: true` |
-| `Ready=False (ReservedNamespace)` | `Workspace` 指向了 `default`、`kube-*`、`*-build` 或平台/身份/`network.reservedNamespaces` 保留 Namespace |
-| `Expired=True` 且 `Phase=Suspended` | `Workspace.spec.expiresAt` 已到期触发自动暂停；延长或清空 `spec.expiresAt` 后恢复 |
-| Tier 1 无法修改 `InstanceType` / `ResourcePool` 或删除平台 `RoleBinding` | 硬件目录写入仅限 Tier 0 集群管理员；Tier 1 仅能在非 `-build` 租户 NS 内管理 Tier 1 自建的 RoleBinding |
-| `sharedResources.secrets` 同步被拒（`SharedResourceBlocked`） | 确认源 Secret 已打标 `workspace.scclabs.dev/shareable=true` 且不在 `security.blockedSharedSecretNames` 或敏感类型黑名单中 |
+| `Ready=False (ReservedNamespace)` | `Workspace` 指向了 `default`、`kube-*` 或平台/身份/`network.reservedNamespaces` 保留 Namespace |
+| `Expired=True` 且 `Phase=Suspended` | `Workspace.spec.expiresAt` 已到期触发自动暂停；延长或清空 `spec.expiresAt` 后自动恢复队列与冻结的 RoleBinding |
+| Tier 1 无法修改 `InstanceType` / `ResourcePool` 或删除平台 `RoleBinding` | 硬件目录写入仅限 Tier 0 集群管理员；Tier 1 仅能在受管租户 NS 内管理携带 `workspace.scclabs.dev/granted-by-tier=platform` 的 RoleBinding |
+| `sharedResources.secrets` 同步被拒（`SharedResourceBlocked`） | 确认源 Secret 已打标 `workspace.scclabs.dev/shareable=true`、不在 `security.blockedSharedSecretNames` 黑名单中，且已开启 `sync.secrets.enabled=true`（配置了 `sharedResources.secrets` 时自动开启） |
 | `ConfigMap` / `Secret` 创建或更新被 `config-env-policy` 拒绝 | 租户 ConfigMap/Secret 禁止包含 `NVIDIA_VISIBLE_DEVICES` 或 `NVIDIA_MOUNT_DEVICES` 键 |
-| Pod / 工作负载被 `tenant-policy` 或 `job-helper-policy` 拒绝 | 检查是否设置了 `gateway.scclabs.dev/*`、`security.workspace.scclabs.dev/*`、尝试修改受保护 `trusted-workload`/`helper` 对象的 `spec`/`spec.template`，或调用方 SA 所在命名空间未列入 `admissionPolicy.trustedControllerNamespaces` |
+| Pod 因挂载/引用保留或证书 Secret 被 `tenant-policy` 拒绝 | 租户 Pod 禁止在 `volumes`/`projected`/`env`/`envFrom`/`imagePullSecrets` 中引用 `reservedSecretNames`、`workspace-platform` 或 `*-{webhook,metrics}-server-cert` |
+| Pod / 工作负载被 `tenant-policy` 或 `job-helper-policy` 拒绝 | 检查是否设置了 `gateway.scclabs.dev/*`、`security.workspace.scclabs.dev/*`、尝试修改受保护 `trusted-workload`/`helper` 对象的 `spec`/模板、在 `ephemeralContainers` 声明 `hostPort`，或调用方 SA 所在命名空间未列入 `admissionPolicy.trustedControllerNamespaces` |
 | 第三方 AI CRD（PyTorchJob / RayJob / JobSet / LWS / DevBox）缺少 RBAC 或未被 Webhook 注入 | 确认已在 Helm 中按需开启对应的 `integrations.<name>.enabled=true` |
 | `Ready=False` 且提示 `resource pool ... does not exist` | `spec.resourcePools` 引用了不存在的池 |
-| `QueuesProjected=False (KueueNotInstalled` / `Disabled)` | 集群缺少 Kueue `v1beta2`，或关闭了 Kueue / ResourcePool（如 `kueue.enabled=false` 或 `--enable-kueue=false`） |
+| `QueuesProjected=False (KueueNotInstalled` / `Disabled)` | 集群缺少 Kueue `v1beta2`，或关闭了 Kueue（如 `kueue.enabled=false` 或 `--enable-kueue=false`） |
 | `NetworkIsolationReady` 为 `DegradedNoCilium` | 配置了 `egressAllowDomains` 但集群未安装 Cilium CRD |
-| Pod / 工作负载 / DevBox 被 `image-policy` 拒绝 | 镜像未命中 `allowedRegistries` 前缀，或开启 `forbidLatestTag=true` 时使用了 `:latest`/无 tag/非 64 位小写 hex `@sha256:` 摘要（开启 DevBox 集成时 `devbox-image-policy` 同时拒绝空 `spec.image`） |
-| MIG Pod 被 `tenant-policy` 拒绝 | 未开启 `webhook.enabled=true` + `gpu.allowMIGInstanceTypes: true`、目标 Namespace 缺少 `workspace.scclabs.dev/webhook-mutate=true`（或 `workspace.scclabs.dev/name`），或租户直接手写 `nvidia.com/mig-*` 而未通过管理员预置的 MIG `InstanceType` |
+| Pod / 工作负载 / DevBox 被 `image-policy` 拒绝 | 镜像未命中 `allowedRegistries` 前缀（无尾斜杠主机名严格要求 `/` 边界，禁止端口拼接绕过），或开启 `forbidLatestTag=true` 时使用了 `:latest`/无 tag/空仓库名 `:v1`/非 64 位小写 hex `@sha256:` 摘要 |
+| MIG Pod 被 `tenant-policy` 拒绝 | 未开启 `webhook.enabled=true` + `gpu.allowMIGInstanceTypes: true`、目标 Namespace 缺少 `workspace.scclabs.dev/webhook-mutate=true`，或租户直接手写 `nvidia.com/mig-*` 而未通过管理员预置的 MIG `InstanceType` |
 | 非 NVIDIA GPU Pod 申请 `runtimeClassName: nvidia` 被拒 | `runtimeClassName: nvidia` 严格绑定 NVIDIA（`nvidia.com/gpu` 或获印章的 `nvidia.com/mig-*`）；AMD/昇腾等非 NVIDIA 负载应保持默认空 `runtimeClassName` |
-| Pod 被 Webhook 拒绝 | `InstanceType` 不存在，或在非 RDMA 规格上声明 `rdma=true`，或 `kueue.x-k8s.io/max-exec-time-seconds` 超出目标队列上限/非法，或违反 `Optional` 护栏 |
+| Pod 被 Webhook 拒绝 | `InstanceType` 不存在，或在非 RDMA 规格/单副本（含 `*/scale` 缩容）上声明 `rdma=true`，或 `kueue.x-k8s.io/max-exec-time-seconds` 超出目标队列上限/非法，或违反 `Optional` 护栏 |
 | Pod 因 `exec format error` 崩溃 | 镜像架构不对，需 `linux/amd64`（或对应节点架构） |

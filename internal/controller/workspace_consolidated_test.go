@@ -40,7 +40,8 @@ import (
 	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -181,7 +182,7 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 		APIReader:           cl,
 		Scheme:              s,
 		RESTMapper:          mapper,
-		Config:              &platform.Loader{Reader: cl, Namespace: platform.DefaultNamespace},
+		Config:              &platformloader.Loader{Reader: cl, Namespace: platform.DefaultNamespace},
 		Kueue:               true,
 		ResourcePoolEnabled: true,
 	}
@@ -211,11 +212,9 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 		t.Fatal(err)
 	}
 	if ns.Labels[naming.LabelKueueManaged] != "true" ||
-		ns.Labels[naming.LabelDefaultQueue] != "" ||
-		ns.Labels[naming.LabelDefaultMaxExecTimeReserved] != "" ||
-		ns.Labels[naming.LabelDefaultMaxExecTimeOnDemand] != "" ||
-		ns.Labels[naming.LabelDefaultMaxExecTimeSpot] != "" {
-		t.Fatalf("unexpected queue labels on namespace: %+v", ns.Labels)
+		ns.Labels[naming.LabelQueueManaged] != "true" ||
+		ns.Labels[naming.LabelWebhookMutate] != "true" {
+		t.Fatalf("unexpected governance labels on namespace: %+v", ns.Labels)
 	}
 
 	// Verify NetworkPolicy, ResourceQuota, and 3 LocalQueues exist.
@@ -227,7 +226,7 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 	}
 	for _, qName := range []string{naming.ReservedQueueName, naming.OndemandQueueName, naming.SpotQueueName} {
 		lq := &unstructured.Unstructured{}
-		lq.SetGroupVersionKind(kf.LocalQueueGVK)
+		lq.SetGroupVersionKind(kueue.LocalQueueGVK)
 		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: qName}, lq); err != nil {
 			t.Fatalf("expected LocalQueue %s: %v", qName, err)
 		}
@@ -289,7 +288,7 @@ func TestWorkspaceRoleBindingTTLExpiryAndFreeze(t *testing.T) {
 		Client:    cl,
 		APIReader: cl,
 		Scheme:    s,
-		Config:    &platform.Loader{Reader: cl, Namespace: platform.DefaultNamespace},
+		Config:    &platformloader.Loader{Reader: cl, Namespace: platform.DefaultNamespace},
 		Now:       func() time.Time { return now },
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-ttl"}}
@@ -328,8 +327,8 @@ func TestWorkspaceTemplateSyncOnceDoesNotReapplyMutatedTemplate(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(tpl, wsOnce).Build()
 	r := &WorkspaceReconciler{Client: cl, Scheme: s}
 
-	// First pass applies template generation 1.
-	if err := r.resolveTemplateDefaults(ctx, wsOnce); err != nil {
+	// First pass materializes template generation 1 onto persisted wsOnce.Spec.
+	if err := r.resolveTemplateDefaults(ctx, wsOnce, nil); err != nil {
 		t.Fatalf("resolveTemplateDefaults(wsOnce, gen 1): %v", err)
 	}
 	if wsOnce.Status.AppliedTemplate == nil || wsOnce.Status.AppliedTemplate.Generation != 1 {
@@ -337,6 +336,18 @@ func TestWorkspaceTemplateSyncOnceDoesNotReapplyMutatedTemplate(t *testing.T) {
 	}
 	if wsOnce.Spec.Network == nil || wsOnce.Spec.Network.EgressMode != v1.EgressModeDenyAll {
 		t.Fatalf("expected initial template defaults merged into wsOnce, got %+v", wsOnce.Spec.Network)
+	}
+	if wsOnce.Annotations[naming.AnnotationTemplateApplied] != "tpl-once@1" {
+		t.Fatalf("expected template-applied annotation tpl-once@1, got %q", wsOnce.Annotations[naming.AnnotationTemplateApplied])
+	}
+
+	// Verify persisted Workspace in API server now holds materialized spec (B1).
+	persisted := &v1.Workspace{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: "ws-once"}, persisted); err != nil {
+		t.Fatalf("get persisted wsOnce: %v", err)
+	}
+	if persisted.Spec.Network == nil || persisted.Spec.Network.EgressMode != v1.EgressModeDenyAll {
+		t.Fatalf("expected persisted spec.network.egressMode=DenyAll, got %+v", persisted.Spec.Network)
 	}
 
 	// Mutate template to generation 2 with a different EgressMode.
@@ -346,27 +357,17 @@ func TestWorkspaceTemplateSyncOnceDoesNotReapplyMutatedTemplate(t *testing.T) {
 		t.Fatalf("update template: %v", err)
 	}
 
-	// Subsequent reconcile of already-applied Once workspace must keep the frozen
-	// generation-1 defaults (DenyAll) rather than re-applying the mutated template (AllowAll).
-	wsOnceSecond := &v1.Workspace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "ws-once",
-			Generation:  1,
-			Annotations: wsOnce.Annotations,
-		},
-		Spec: v1.WorkspaceSpec{
-			TemplateRef: &v1.WorkspaceTemplateRef{Name: "tpl-once", SyncPolicy: v1.TemplateSyncOnce},
-		},
-		Status: wsOnce.Status,
-	}
-	if err := r.resolveTemplateDefaults(ctx, wsOnceSecond); err != nil {
+	// Subsequent reconcile of already-materialized workspace must preserve gen-1
+	// defaults (DenyAll) rather than re-applying the mutated template (AllowAll).
+	persisted.Status = wsOnce.Status
+	if err := r.resolveTemplateDefaults(ctx, persisted, nil); err != nil {
 		t.Fatalf("resolveTemplateDefaults(wsOnce, gen 2): %v", err)
 	}
-	if wsOnceSecond.Status.AppliedTemplate.Generation != 1 {
-		t.Fatalf("expected Once workspace to keep generation 1, got %d", wsOnceSecond.Status.AppliedTemplate.Generation)
+	if persisted.Status.AppliedTemplate.Generation != 1 {
+		t.Fatalf("expected Once workspace to keep generation 1, got %d", persisted.Status.AppliedTemplate.Generation)
 	}
-	if wsOnceSecond.Spec.Network == nil || wsOnceSecond.Spec.Network.EgressMode != v1.EgressModeDenyAll {
-		t.Fatalf("expected Once workspace to preserve frozen gen-1 default (DenyAll), got %+v", wsOnceSecond.Spec.Network)
+	if persisted.Spec.Network == nil || persisted.Spec.Network.EgressMode != v1.EgressModeDenyAll {
+		t.Fatalf("expected Once workspace to preserve materialized gen-1 default (DenyAll), got %+v", persisted.Spec.Network)
 	}
 }
 

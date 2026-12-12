@@ -34,15 +34,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
+
+const testJuiceFSMaskConfigMapName = "workspace-jfs-mask"
 
 func testJuiceFSMaskRules() []platform.CSIConfigMaskRule {
 	return []platform.CSIConfigMaskRule{{
 		Provisioner:        "csi.juicefs.com",
 		StorageClassPrefix: "shared-juice",
-		ConfigMapName:      naming.JuiceFSMaskConfigMapName,
+		ConfigMapName:      testJuiceFSMaskConfigMapName,
 		MountSubPath:       ".config",
 		MaskFileName:       "empty",
 	}}
@@ -69,14 +72,14 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "jupyter-dev-hostkey",
 			Namespace: "modelbest",
-			Labels:    map[string]string{naming.LabelManagedBy: managedByDevBox},
+			Labels:    map[string]string{naming.LabelManagedBy: "devbox"},
 		},
 	}
 	registrySec := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "imgbuild-registry-pull",
 			Namespace: "modelbest",
-			Labels:    map[string]string{naming.LabelManagedBy: managedByImgBuild},
+			Labels:    map[string]string{naming.LabelManagedBy: "imgbuild"},
 		},
 	}
 	platformFlagSec := &corev1.Secret{
@@ -119,17 +122,33 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 			Name:      "devbox-fake-shared",
 			Namespace: "modelbest",
 			Labels: map[string]string{
-				naming.LabelManagedBy:      managedByDevBox,
+				naming.LabelManagedBy:      "devbox",
 				naming.LabelSharedResource: valueTrue,
 			},
 		},
 	}
+	platformCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data: map[string]string{
+			platform.ConfigKey: `security:
+  protectedManagedBy:
+    - devbox
+    - imgbuild
+    - observability
+  reservedSecretNames:
+    - imgbuild-registry-pull
+    - observability-credentials
+    - observability-grafana-login
+`,
+		},
+	}
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(
-		ns, ws, hostkeySec, registrySec, platformFlagSec, tenantSec,
+		ns, ws, platformCM, hostkeySec, registrySec, platformFlagSec, tenantSec,
 		sharedSec, sharedPlatformSec, devboxLabeledSharedSec,
 	).Build()
-	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+	loader := &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace}
+	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), Config: loader}
 
 	runPodWith := func(mut *PodMutator, pod *corev1.Pod, user string) admission.Response {
 		raw, _ := json.Marshal(pod)
@@ -180,7 +199,8 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 	mTrusted := &PodMutator{
 		Client:            c,
 		Decoder:           admission.NewDecoder(s),
-		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "system:serviceaccount:kubeport-system:", true),
+		Config:            loader,
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", []string{"system:serviceaccount:kubeport-system:"}),
 	}
 	if resp := runPodWith(mTrusted, pVol, "system:serviceaccount:kubeport-system:kp-devbox-controller-manager"); !resp.Allowed {
 		t.Fatalf("expected explicitly trusted controller mounting hostkey to be allowed, got: %+v", resp.Result)
@@ -397,7 +417,7 @@ func TestMaskCSIConfigMounts(t *testing.T) {
 	// Verify projected mask volume was injected with mode 0444.
 	var foundVol bool
 	for _, v := range pod.Spec.Volumes {
-		if v.Name == naming.JuiceFSMaskConfigMapName {
+		if v.Name == testJuiceFSMaskConfigMapName {
 			if !isValidCSIMaskVolume(&v, rules[0]) || v.Projected.DefaultMode == nil || *v.Projected.DefaultMode != 0444 {
 				t.Fatalf("invalid mask volume: %+v", v)
 			}
@@ -411,7 +431,7 @@ func TestMaskCSIConfigMounts(t *testing.T) {
 	assertHasMask := func(scope string, mounts []corev1.VolumeMount, wantPaths ...string) {
 		got := map[string]bool{}
 		for _, vm := range mounts {
-			if vm.Name == naming.JuiceFSMaskConfigMapName && vm.SubPath == "empty" && vm.ReadOnly {
+			if vm.Name == testJuiceFSMaskConfigMapName && vm.SubPath == "empty" && vm.ReadOnly {
 				got[vm.MountPath] = true
 			}
 		}
@@ -529,11 +549,17 @@ func TestIsTrustedCallerWithPrefixes_EmptySliceFailsClosed(t *testing.T) {
 	}
 	// With Integrations.DevBox enabled, devbox-system is trusted unless customPrefixes is explicit empty.
 	devBoxCfg := &platform.Config{Integrations: platform.IntegrationsConfig{DevBox: true}}
-	if !isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg) {
+	if !isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg, nil) {
 		t.Fatal("expected devbox-system trusted when Integrations.DevBox=true")
 	}
-	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", []string{}, devBoxCfg) {
+	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", []string{}, devBoxCfg, nil) {
 		t.Fatal("expected explicit empty customPrefixes []string{} to fail closed even when Integrations.DevBox=true")
+	}
+	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg, map[string]bool{}) {
+		t.Fatal("expected devbox-system NOT trusted when EnabledIntegrations does not enable devbox")
+	}
+	if !isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg, map[string]bool{"devbox": true}) {
+		t.Fatal("expected devbox-system trusted when both Integrations.DevBox=true and EnabledIntegrations[devbox]=true")
 	}
 }
 
@@ -588,7 +614,7 @@ func TestMaskCSIConfigMounts_EphemeralAndDefaultStorageClass(t *testing.T) {
 	}
 	gotPaths := map[string]bool{}
 	for _, vm := range pod.Spec.Containers[0].VolumeMounts {
-		if vm.Name == naming.JuiceFSMaskConfigMapName && vm.ReadOnly {
+		if vm.Name == testJuiceFSMaskConfigMapName && vm.ReadOnly {
 			gotPaths[vm.MountPath] = true
 		}
 	}
@@ -643,12 +669,12 @@ func TestPVCMaskCacheTTLAndLRU(t *testing.T) {
 
 func TestForbiddenNVIDIAEnvFromPrefixSplitBypass(t *testing.T) {
 	for _, prefix := range []string{"N", "NV", "NVI", "NVIDIA_", "NVIDIA_VISIBLE_", "NVIDIA_MOUNT_", "NVIDIA_CUSTOM"} {
-		if !isForbiddenNVIDIAEnvPrefix(prefix) {
+		if !isForbiddenAcceleratorEnvPrefix(prefix, nil) {
 			t.Errorf("expected envFrom prefix %q to be forbidden", prefix)
 		}
 	}
 	for _, okPrefix := range []string{"", "APP_", "MY_NVIDIA_"} {
-		if isForbiddenNVIDIAEnvPrefix(okPrefix) {
+		if isForbiddenAcceleratorEnvPrefix(okPrefix, nil) {
 			t.Errorf("expected envFrom prefix %q to be allowed", okPrefix)
 		}
 	}
@@ -670,7 +696,7 @@ func TestForbiddenNVIDIAEnvFromPrefixSplitBypass(t *testing.T) {
 			}},
 		}},
 	}
-	if err := validatePodSecretAndEnvRefs(context.Background(), c, c, "team-a", ps); err == nil {
+	if err := validatePodSecretAndEnvRefs(context.Background(), nil, c, c, "team-a", ps, nil); err == nil {
 		t.Fatal("expected envFrom prefix \"N\" + ConfigMap key VIDIA_VISIBLE_DEVICES to be blocked")
 	}
 }

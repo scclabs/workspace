@@ -25,7 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/internal/integration/gateway"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -118,8 +118,8 @@ func TestDesiredReferenceGrant(t *testing.T) {
 	if !gatewayReferenceGrantEnabled(cfg) {
 		t.Fatal("expected ReferenceGrant enabled with gatewayAPI + gateway namespace")
 	}
-	grant := desiredReferenceGrant("team-a", cfg, ownerLabels(naming.OwnerKindNamespaceNetwork))
-	if grant.GroupVersionKind() != kf.ReferenceGrantGVK {
+	grant := desiredReferenceGrant("team-a", cfg, ownerLabels(naming.OwnerKindWorkspace))
+	if grant.GroupVersionKind() != gateway.ReferenceGrantGVK {
 		t.Fatalf("gvk = %v", grant.GroupVersionKind())
 	}
 	if grant.GetName() != referenceGrantName || grant.GetNamespace() != "team-a" {

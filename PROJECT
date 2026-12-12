@@ -8,7 +8,6 @@ layout:
 - go.kubebuilder.io/v4
 plugins:
   helm.kubebuilder.io/v2-alpha:
-    manifests: dist/install.yaml
     output: charts
 projectName: workspace
 repo: github.com/scclabs/workspace
@@ -27,6 +26,14 @@ resources:
   domain: scclabs.dev
   group: workspace
   kind: Workspace
+  path: github.com/scclabs/workspace/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+  controller: true
+  domain: scclabs.dev
+  group: workspace
+  kind: WorkspaceTemplate
   path: github.com/scclabs/workspace/api/v1alpha1
   version: v1alpha1
 - api:

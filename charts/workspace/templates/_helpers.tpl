@@ -50,17 +50,77 @@ Dynamically calculates safe truncation to ensure total name length <= 63 chars.
 {{- end }}
 
 {{/*
+Strict DNS-1123 label validator (<= 63 chars, lowercase alphanumeric and '-').
+Input dict: {value, field}
+*/}}
+{{- define "workspace.validateDNS1123Label" -}}
+{{- $val := .value -}}
+{{- $field := .field -}}
+{{- if or (not (kindIs "string" $val)) (eq $val "") (gt (len $val) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $val)) -}}
+{{-   fail (printf "%s (%v) must be a valid DNS-1123 label of at most 63 characters" $field $val) -}}
+{{- end -}}
+{{- $val -}}
+{{- end }}
+
+{{/*
+Strict DNS-1123 subdomain validator (<= 253 chars, lowercase alphanumeric, '-', '.').
+Used for Kubernetes ServiceAccount and object names interpolated into CEL expressions.
+Input dict: {value, field}
+*/}}
+{{- define "workspace.validateDNS1123Subdomain" -}}
+{{- $val := .value -}}
+{{- $field := .field -}}
+{{- if or (not (kindIs "string" $val)) (eq $val "") (gt (len $val) 253) (contains ".." $val) (not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $val)) -}}
+{{-   fail (printf "%s (%v) must be a valid DNS-1123 subdomain of at most 253 characters" $field $val) -}}
+{{- end -}}
+{{- $val -}}
+{{- end }}
+
+{{/*
+Strict scalar CEL single-quoted string sanitizer.
+Rejects non-strings, empty strings, quotes, backslashes, whitespace, and control chars.
+Input dict: {value, field}
+*/}}
+{{- define "workspace.celQuote" -}}
+{{- $val := .value -}}
+{{- $field := .field -}}
+{{- if or (not (kindIs "string" $val)) (eq $val "") (contains "'" $val) (contains "\"" $val) (contains "\\" $val) (regexMatch "[[:space:]]" $val) (regexMatch "[[:cntrl:]]" $val) -}}
+{{-   fail (printf "%s (%v) must be a non-empty string without single quotes, double quotes, backslashes, control characters, or whitespace" $field $val) -}}
+{{- end -}}
+'{{ $val }}'
+{{- end }}
+
+{{/*
 ServiceAccount name to use.
 When enabled, use the chart's ServiceAccount name.
-When disabled, serviceAccount.name must be set; use "default" to pick the namespace default ServiceAccount.
+When disabled, serviceAccount.name must be a valid DNS-1123 subdomain; use "default" to pick the namespace default ServiceAccount.
 */}}
 {{- define "workspace.serviceAccountName" -}}
 {{- $sa := .Values.serviceAccount | default dict -}}
-{{- if or (not (hasKey $sa "enabled")) $sa.enabled }}
-{{- include "workspace.resourceName" (dict "suffix" "controller-manager" "context" .) }}
-{{- else }}
-{{- required "serviceAccount.name is required when serviceAccount.enabled=false (set name: default explicitly to use the namespace default ServiceAccount)" $sa.name }}
+{{- if or (not (hasKey $sa "enabled")) (kindIs "invalid" $sa.enabled) $sa.enabled -}}
+{{- include "workspace.resourceName" (dict "suffix" "controller-manager" "context" .) -}}
+{{- else -}}
+{{- $name := required "serviceAccount.name is required when serviceAccount.enabled=false (set name: default explicitly to use the namespace default ServiceAccount)" $sa.name -}}
+{{- include "workspace.validateDNS1123Subdomain" (dict "value" $name "field" "serviceAccount.name") -}}
+{{- end -}}
 {{- end }}
+
+{{/*
+Validated static platform client ServiceAccount name (rbac.platformClient.name).
+*/}}
+{{- define "workspace.platformClientSAName" -}}
+{{- $pc := (.Values.rbac | default dict).platformClient | default dict -}}
+{{- $name := $pc.name | default "workspace-platform-client" -}}
+{{- include "workspace.validateDNS1123Subdomain" (dict "value" $name "field" "rbac.platformClient.name") -}}
+{{- end }}
+
+{{/*
+Sanitized CEL single-quoted literal for the controller-manager ServiceAccount username.
+*/}}
+{{- define "workspace.managerSACEL" -}}
+{{- $ns := include "workspace.validateDNS1123Label" (dict "value" .Release.Namespace "field" "Release.Namespace") -}}
+{{- $sa := include "workspace.serviceAccountName" . -}}
+{{- include "workspace.celQuote" (dict "value" (printf "system:serviceaccount:%s:%s" $ns $sa) "field" "controller-manager ServiceAccount") -}}
 {{- end }}
 
 {{/*
@@ -69,6 +129,98 @@ Effective webhook TLS certificate Secret name.
 {{- define "workspace.webhookCertSecretName" -}}
 {{- $wh := .Values.webhook | default dict -}}
 {{- $wh.secretName | default (include "workspace.resourceName" (dict "suffix" "webhook-server-cert" "context" .)) -}}
+{{- end }}
+
+{{/*
+Effective metrics TLS certificate Secret name (prefixed per release so shared-secret guards catch it).
+*/}}
+{{- define "workspace.metricsCertSecretName" -}}
+{{- include "workspace.resourceName" (dict "suffix" "metrics-server-cert" "context" .) -}}
+{{- end }}
+
+{{/*
+Null-safe manager.enabled helper (defaults to true).
+*/}}
+{{- define "workspace.managerEnabled" -}}
+{{- $mgr := .Values.manager | default dict -}}
+{{- if and (hasKey $mgr "enabled") (not (kindIs "invalid" $mgr.enabled)) -}}
+{{- printf "%t" $mgr.enabled -}}
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+Validated manager.mode helper: "all" | "controller" | "webhook".
+*/}}
+{{- define "workspace.managerMode" -}}
+{{- $mgr := .Values.manager | default dict -}}
+{{- $raw := "all" -}}
+{{- if and (hasKey $mgr "mode") (not (kindIs "invalid" $mgr.mode)) (ne (toString $mgr.mode) "") -}}
+{{-   $raw = lower (trim (toString $mgr.mode)) -}}
+{{- end -}}
+{{- if not (has $raw (list "all" "controller" "webhook")) -}}
+{{-   fail (printf "manager.mode (%q) must be one of: all, controller, webhook" $raw) -}}
+{{- end -}}
+{{- $raw -}}
+{{- end }}
+
+{{/*
+Whether a dedicated webhook Deployment is enabled (splits --mode=controller and --mode=webhook).
+*/}}
+{{- define "workspace.webhookDedicated" -}}
+{{- $mgrEnabled := eq (include "workspace.managerEnabled" .) "true" -}}
+{{- $mode := include "workspace.managerMode" . -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $whDep := $wh.deployment | default dict -}}
+{{- $dedicated := and (kindIs "map" $whDep) (hasKey $whDep "dedicated") (not (kindIs "invalid" $whDep.dedicated)) $whDep.dedicated -}}
+{{- if and $mgrEnabled $dedicated (ne $mode "webhook") -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end }}
+
+{{/*
+Null-safe metrics helpers.
+*/}}
+{{- define "workspace.metricsEnabled" -}}
+{{- $mgrEnabled := eq (include "workspace.managerEnabled" .) "true" -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- $enabled := true -}}
+{{- if and (hasKey $metrics "enabled") (not (kindIs "invalid" $metrics.enabled)) -}}
+{{-   $enabled = $metrics.enabled -}}
+{{- end -}}
+{{- if and $mgrEnabled $enabled -}}true{{- else -}}false{{- end -}}
+{{- end }}
+
+{{- define "workspace.metricsSecure" -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- if and (hasKey $metrics "secure") (not (kindIs "invalid" $metrics.secure)) -}}
+{{- printf "%t" $metrics.secure -}}
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+Whether cross-namespace shared Secret syncing (and cluster-wide Secret write RBAC) is enabled.
+Defaults to false unless sync.secrets.enabled=true or platform.config.sharedResources.secrets is non-empty.
+*/}}
+{{- define "workspace.syncSecretsEnabled" -}}
+{{- $sync := .Values.sync | default dict -}}
+{{- $syncSecrets := $sync.secrets | default dict -}}
+{{- if and (kindIs "map" $syncSecrets) (hasKey $syncSecrets "enabled") (not (kindIs "invalid" $syncSecrets.enabled)) -}}
+{{-   printf "%t" $syncSecrets.enabled -}}
+{{- else -}}
+{{-   $shared := (((.Values.platform | default dict).config | default dict).sharedResources | default dict) -}}
+{{-   $secList := $shared.secrets | default list -}}
+{{-   if and (kindIs "slice" $secList) (gt (len $secList) 0) -}}
+true
+{{-   else -}}
+false
+{{-   end -}}
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -139,6 +291,19 @@ false
 {{- else -}}
 false
 {{- end -}}
+{{- end }}
+
+{{/*
+Comma-separated list of enabled integrations passed to the manager --enabled-integrations flag.
+*/}}
+{{- define "workspace.enabledIntegrationsCSV" -}}
+{{- $enabled := list -}}
+{{- range $name := list "devbox" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" $name "context" $)) "true" -}}
+{{-     $enabled = append $enabled $name -}}
+{{-   end -}}
+{{- end -}}
+{{- join "," $enabled -}}
 {{- end }}
 
 {{- define "workspace.kueueEnabled" -}}
@@ -248,7 +413,8 @@ integrations.devbox.enabled=true. Returns JSON {"items": [...]}.
 {{- end }}
 
 {{- define "workspace.trustedSAPrefixesCEL" -}}
-{{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) -}}
+{{- $ns := include "workspace.validateDNS1123Label" (dict "value" .Release.Namespace "field" "Release.Namespace") -}}
+{{- $managerSA := printf "system:serviceaccount:%s:%s" $ns (include "workspace.serviceAccountName" .) -}}
 {{- $extra := (include "workspace.trustedSAPrefixesExtraData" . | fromJson).items -}}
 {{- $all := concat (list $managerSA) $extra | uniq -}}
 {{- include "workspace.celStringList" (dict "items" $all "field" "admissionPolicy.trustedServiceAccountPrefixes") -}}
@@ -374,23 +540,49 @@ true
 {{- join "," $enabled -}}
 {{- end }}
 
+{{/*
+Effective webhook enablement respecting manager.enabled, manager.mode, and webhook.deployment.dedicated.
+- manager.enabled=false -> false
+- manager.mode=controller (without webhook.deployment.dedicated) -> false
+- manager.mode=webhook -> true unless webhook.enabled is explicitly false
+- manager.mode=all (or dedicated webhook deployment) -> webhook.enabled && (workspace || queue || dedicated)
+*/}}
 {{- define "workspace.webhookEnabled" -}}
-{{- $ws := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" -}}
-{{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" -}}
-{{- $wh := .Values.webhook | default dict -}}
-{{- if and $wh.enabled (or $ws $queue) -}}
-true
-{{- else -}}
+{{- if ne (include "workspace.managerEnabled" .) "true" -}}
 false
+{{- else -}}
+{{-   $mode := include "workspace.managerMode" . -}}
+{{-   $wh := .Values.webhook | default dict -}}
+{{-   $dedicated := eq (include "workspace.webhookDedicated" .) "true" -}}
+{{-   if eq $mode "webhook" -}}
+true
+{{-   else if eq $mode "controller" -}}
+{{-     if and $dedicated $wh.enabled -}}
+true
+{{-     else -}}
+false
+{{-     end -}}
+{{-   else -}}
+{{-     $ws := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" -}}
+{{-     $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" -}}
+{{-     if and $wh.enabled (or $ws $queue $dedicated) -}}
+true
+{{-     else -}}
+false
+{{-     end -}}
+{{-   end -}}
 {{- end -}}
 {{- end }}
 
+{{/*
+Legacy transition VAP/webhook binding toggle. Defaults to false when unset/null (matching values.yaml).
+*/}}
 {{- define "workspace.legacyWorkspaceLabelBinding" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
 {{- if and (hasKey $adm "legacyWorkspaceLabelBinding") (not (kindIs "invalid" $adm.legacyWorkspaceLabelBinding)) -}}
 {{-   printf "%t" $adm.legacyWorkspaceLabelBinding -}}
 {{- else -}}
-true
+false
 {{- end -}}
 {{- end }}
 
@@ -414,11 +606,29 @@ true
 
 {{- define "workspace.cniStatusSAsCEL" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
-{{- $sas := list "system:serviceaccount:spiderpool:spiderpool-agent" "system:serviceaccount:kube-system:spiderpool-agent" "system:serviceaccount:kube-system:multus" "system:serviceaccount:kube-system:kube-multus-ds" "system:serviceaccount:spiderpool:multus" -}}
+{{- $sas := list "system:serviceaccount:kube-system:multus" "system:serviceaccount:kube-system:kube-multus-ds" -}}
 {{- if and (hasKey $adm "cniStatusServiceAccounts") (not (kindIs "invalid" $adm.cniStatusServiceAccounts)) -}}
 {{-   $sas = $adm.cniStatusServiceAccounts -}}
 {{- end -}}
 {{- include "workspace.celStringList" (dict "items" $sas "field" "admissionPolicy.cniStatusServiceAccounts") -}}
+{{- end }}
+
+{{- define "workspace.cniAnnotationPrefixesCEL" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $prefixes := list "k8s.v1.cni.cncf.io/" "v1.multus-cni.io/" -}}
+{{- if and (hasKey $adm "cniAnnotationPrefixes") (not (kindIs "invalid" $adm.cniAnnotationPrefixes)) -}}
+{{-   $prefixes = $adm.cniAnnotationPrefixes -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" ($prefixes | uniq) "field" "admissionPolicy.cniAnnotationPrefixes") -}}
+{{- end }}
+
+{{- define "workspace.forbiddenCNIAnnotationsCEL" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $keys := list -}}
+{{- if and (hasKey $adm "forbiddenCNIAnnotations") (not (kindIs "invalid" $adm.forbiddenCNIAnnotations)) -}}
+{{-   $keys = $adm.forbiddenCNIAnnotations -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" ($keys | uniq) "field" "admissionPolicy.forbiddenCNIAnnotations") -}}
 {{- end }}
 
 {{- define "workspace.imagePolicyRegistriesCEL" -}}
@@ -429,7 +639,7 @@ true
 
 {{- define "workspace.protectedManagedByCEL" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
-{{- $items := list "workspace" "imgbuild" "observability" -}}
+{{- $items := list "workspace" -}}
 {{- if and (hasKey $adm "protectedManagedBy") (not (kindIs "invalid" $adm.protectedManagedBy)) -}}
 {{-   $items = $adm.protectedManagedBy -}}
 {{- end -}}
@@ -439,24 +649,77 @@ true
 {{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.protectedManagedBy") -}}
 {{- end }}
 
-{{- define "workspace.reservedSecretNamesCEL" -}}
+{{- define "workspace.reservedSecretNamesData" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
-{{- $items := list "imgbuild-registry-pull" "observability-credentials" "observability-grafana-login" -}}
+{{- $items := list -}}
 {{- if and (hasKey $adm "reservedSecretNames") (not (kindIs "invalid" $adm.reservedSecretNames)) -}}
 {{-   $items = $adm.reservedSecretNames -}}
 {{- end -}}
-{{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.reservedSecretNames") -}}
+{{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.reservedSecretNames") -}}
+{{- dict "items" ($items | uniq) | toJson -}}
+{{- end }}
+
+{{- define "workspace.reservedSecretNamesCEL" -}}
+{{- $items := (include "workspace.reservedSecretNamesData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.reservedSecretNames") -}}
 {{- end }}
 
 {{/*
-Shared CEL matchCondition expression skipping legacy *-build companion namespaces
-(namespaces carrying workspace.scclabs.dev/build-for are also excluded natively by
-ValidatingAdmissionPolicyBinding matchResources.namespaceSelector).
-Note: Kubernetes ValidatingAdmissionPolicy matchConditions do not populate
-namespaceObject, so matchConditions must only inspect request/object/oldObject.
+Secret names forbidden from being mounted or referenced via env/envFrom/imagePullSecrets
+by tenant Pods in Workspace namespaces (S3 defense-in-depth).
 */}}
-{{- define "workspace.notBuildNamespaceCEL" -}}
-!request.namespace.endsWith('-build')
+{{- define "workspace.blockedPodSecretNamesCEL" -}}
+{{- $reserved := (include "workspace.reservedSecretNamesData" . | fromJson).items -}}
+{{- $base := list "workspace-platform" "metrics-server-cert" "webhook-server-cert" "workspace-metrics-server-cert" "workspace-webhook-server-cert" (include "workspace.metricsCertSecretName" .) (include "workspace.webhookCertSecretName" .) -}}
+{{- $all := concat $base $reserved | uniq -}}
+{{- include "workspace.celStringList" (dict "items" $all "field" "admissionPolicy.reservedSecretNames") -}}
+{{- end }}
+
+{{/*
+Extra RDMA device resource names configured under platform.config.instanceTypes.rdma.resources.
+*/}}
+{{- define "workspace.rdmaResourcesCEL" -}}
+{{- $rdma := (((.Values.platform | default dict).config | default dict).instanceTypes | default dict).rdma | default dict -}}
+{{- $resMap := $rdma.resources | default dict -}}
+{{- $names := list -}}
+{{- if kindIs "map" $resMap -}}
+{{-   range $k := keys $resMap | sortAlpha -}}
+{{-     $names = append $names $k -}}
+{{-   end -}}
+{{- end -}}
+{{- if gt (len $names) 0 -}}
+{{-   include "workspace.celStringList" (dict "items" ($names | uniq) "field" "platform.config.instanceTypes.rdma.resources") -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Exempt namespace suffixes (defaults to empty; e.g. ["-build"] in ecosystem presets).
+Returns JSON {"items": [...]}.
+*/}}
+{{- define "workspace.exemptNamespaceSuffixesData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $items := list -}}
+{{- if and (hasKey $adm "exemptNamespaceSuffixes") (not (kindIs "invalid" $adm.exemptNamespaceSuffixes)) -}}
+{{-   $items = $adm.exemptNamespaceSuffixes -}}
+{{- end -}}
+{{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.exemptNamespaceSuffixes") -}}
+{{- dict "items" ($items | uniq) | toJson -}}
+{{- end }}
+
+{{- define "workspace.exemptNamespaceConditionCEL" -}}
+{{- $items := (include "workspace.exemptNamespaceSuffixesData" . | fromJson).items -}}
+{{- if gt (len $items) 0 -}}
+{{-   $listCEL := include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.exemptNamespaceSuffixes") -}}
+![{{ $listCEL }}].exists(s, request.namespace.endsWith(s))
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.exemptNamespaceObjectConditionCEL" -}}
+{{- $items := (include "workspace.exemptNamespaceSuffixesData" . | fromJson).items -}}
+{{- if gt (len $items) 0 -}}
+{{-   $listCEL := include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.exemptNamespaceSuffixes") -}}
+![{{ $listCEL }}].exists(s, namespaceObject.metadata.name.endsWith(s))
+{{- end -}}
 {{- end }}
 
 {{/*

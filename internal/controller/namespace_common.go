@@ -37,10 +37,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
-	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -81,7 +80,7 @@ const (
 type namespaceReconcilerBase struct {
 	Client            client.Client
 	APIReader         client.Reader
-	Config            *platform.Loader
+	Config            *platformloader.Loader
 	PlatformNamespace string
 	AccountsNamespace string
 	ManagersNamespace string
@@ -200,16 +199,16 @@ func containsTrimmed(list []string, target string) bool {
 	return false
 }
 
-// isReservedOrSystemNamespace rejects static reserved namespaces as well as any
-// platform infrastructure namespaces configured in cfg (reservedNamespaces, DNS,
-// gateway, sandbox, systemNamespaces, and allowedEgressNamespaces such as
-// ingress-nginx or harbor).
+// isReservedOrSystemNamespace rejects static reserved namespaces, exempt suffixes,
+// and any platform infrastructure namespaces configured in cfg (reservedNamespaces,
+// DNS, gateway, globalIngressAllowNamespaces, systemNamespaces, and allowedEgressNamespaces).
 func isReservedOrSystemNamespace(ns, platformNS, accountsNS, managersNS string, cfg *platform.Config) bool {
-	var extra []string
+	var suffixes, extra []string
 	if cfg != nil {
+		suffixes = cfg.Security.ExemptNamespaceSuffixes
 		extra = cfg.Network.ReservedNamespaces
 	}
-	if naming.IsReservedNamespace(ns, platformNS, accountsNS, managersNS, extra...) {
+	if naming.IsReservedNamespaceWithSuffixes(ns, platformNS, accountsNS, managersNS, suffixes, extra) {
 		return true
 	}
 	if cfg == nil {
@@ -217,131 +216,15 @@ func isReservedOrSystemNamespace(ns, platformNS, accountsNS, managersNS string, 
 	}
 	for _, sysNS := range []string{
 		strings.TrimSpace(cfg.Network.DNSNamespace),
-		strings.TrimSpace(cfg.Network.SandboxNamespace),
 		strings.TrimSpace(cfg.Gateway.Namespace),
 	} {
 		if sysNS != "" && ns == sysNS {
 			return true
 		}
 	}
-	return containsTrimmed(cfg.Network.SystemNamespaces, ns) ||
+	return containsTrimmed(cfg.Network.EffectiveGlobalIngressNamespaces(), ns) ||
+		containsTrimmed(cfg.Network.SystemNamespaces, ns) ||
 		containsTrimmed(cfg.Network.AllowedEgressNamespaces, ns)
-}
-
-// ownerKindPredicate filters owned child object events by LabelOwnerKind while
-// ignoring status-only updates (e.g. ResourceQuota.Status.Used, Cilium/Kueue
-// status churn) that do not change Generation, Spec/payload, Labels,
-// Annotations, OwnerReferences, or DeletionTimestamp.
-func ownerKindPredicate(kind string) predicate.Predicate {
-	matchesOwner := func(o client.Object) bool {
-		return o != nil && o.GetLabels()[naming.LabelOwnerKind] == kind
-	}
-	return predicate.Funcs{
-		CreateFunc:  func(e event.CreateEvent) bool { return matchesOwner(e.Object) },
-		DeleteFunc:  func(e event.DeleteEvent) bool { return matchesOwner(e.Object) },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectOld == nil || e.ObjectNew == nil {
-				return false
-			}
-			oldMatch := matchesOwner(e.ObjectOld)
-			newMatch := matchesOwner(e.ObjectNew)
-			if !oldMatch && !newMatch {
-				return false
-			}
-			if oldMatch != newMatch {
-				return true
-			}
-			if e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() ||
-				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
-				!maps.Equal(e.ObjectOld.GetAnnotations(), e.ObjectNew.GetAnnotations()) ||
-				!equality.Semantic.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences()) {
-				return true
-			}
-			if e.ObjectOld.GetGeneration() > 0 || e.ObjectNew.GetGeneration() > 0 {
-				return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration()
-			}
-			return !ownedObjectPayloadEqual(e.ObjectOld, e.ObjectNew)
-		},
-	}
-}
-
-func ownedObjectPayloadEqual(oldObj, newObj client.Object) bool {
-	switch o := oldObj.(type) {
-	case *corev1.ResourceQuota:
-		n, ok := newObj.(*corev1.ResourceQuota)
-		return ok && equality.Semantic.DeepEqual(o.Spec, n.Spec)
-	case *corev1.LimitRange:
-		n, ok := newObj.(*corev1.LimitRange)
-		return ok && equality.Semantic.DeepEqual(o.Spec, n.Spec)
-	case *networkingv1.NetworkPolicy:
-		n, ok := newObj.(*networkingv1.NetworkPolicy)
-		return ok && equality.Semantic.DeepEqual(o.Spec, n.Spec)
-	case *rbacv1.Role:
-		n, ok := newObj.(*rbacv1.Role)
-		return ok && equality.Semantic.DeepEqual(o.Rules, n.Rules)
-	case *rbacv1.RoleBinding:
-		n, ok := newObj.(*rbacv1.RoleBinding)
-		return ok && equality.Semantic.DeepEqual(o.RoleRef, n.RoleRef) &&
-			equality.Semantic.DeepEqual(o.Subjects, n.Subjects)
-	case *corev1.ServiceAccount:
-		n, ok := newObj.(*corev1.ServiceAccount)
-		return ok &&
-			equality.Semantic.DeepEqual(o.Secrets, n.Secrets) &&
-			equality.Semantic.DeepEqual(o.ImagePullSecrets, n.ImagePullSecrets) &&
-			equality.Semantic.DeepEqual(o.AutomountServiceAccountToken, n.AutomountServiceAccountToken)
-	case *corev1.Secret:
-		n, ok := newObj.(*corev1.Secret)
-		return ok && o.Type == n.Type && equality.Semantic.DeepEqual(o.Data, n.Data)
-	case *corev1.ConfigMap:
-		n, ok := newObj.(*corev1.ConfigMap)
-		return ok && equality.Semantic.DeepEqual(o.Data, n.Data) &&
-			equality.Semantic.DeepEqual(o.BinaryData, n.BinaryData)
-	case *corev1.PersistentVolumeClaim:
-		n, ok := newObj.(*corev1.PersistentVolumeClaim)
-		return ok && pvcPayloadMatches(o, n)
-	case *unstructured.Unstructured:
-		n, ok := newObj.(*unstructured.Unstructured)
-		return ok && equality.Semantic.DeepEqual(o.Object[naming.KeySpec], n.Object[naming.KeySpec])
-	default:
-		return false
-	}
-}
-
-// clusterQueueUsagePredicate matches Update events on NamespaceQueue-owned
-// ClusterQueues where status.flavorsUsage or status.flavorsReservation changed,
-// allowing NamespaceQueueReconciler to run a fast status-only refresh.
-func clusterQueueUsagePredicate() predicate.Predicate {
-	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return false },
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldCQ, okOld := e.ObjectOld.(*unstructured.Unstructured)
-			newCQ, okNew := e.ObjectNew.(*unstructured.Unstructured)
-			if !okOld || !okNew {
-				return false
-			}
-			if newCQ.GetLabels()[naming.LabelOwnerKind] != naming.OwnerKindNamespaceQueue {
-				return false
-			}
-			oldUsage, oldRes := clusterQueueStatusUsageFields(oldCQ)
-			newUsage, newRes := clusterQueueStatusUsageFields(newCQ)
-			return !equality.Semantic.DeepEqual(oldUsage, newUsage) ||
-				!equality.Semantic.DeepEqual(oldRes, newRes)
-		},
-	}
-}
-
-func clusterQueueStatusUsageFields(cq *unstructured.Unstructured) (flavorsUsage, flavorsReservation any) {
-	if cq == nil {
-		return nil, nil
-	}
-	statusObj, _ := cq.Object[naming.KeyStatus].(map[string]any)
-	if len(statusObj) == 0 {
-		return nil, nil
-	}
-	return statusObj["flavorsUsage"], statusObj["flavorsReservation"]
 }
 
 // patchStatusIfChanged patches obj's status only when it differs from orig.
@@ -483,8 +366,6 @@ func newEmptyObjectLike(obj client.Object) client.Object {
 		return &corev1.ServiceAccount{}
 	case *corev1.Namespace:
 		return &corev1.Namespace{}
-	case *corev1.PersistentVolumeClaim:
-		return &corev1.PersistentVolumeClaim{}
 	default:
 		return nil
 	}
@@ -597,9 +478,6 @@ func managedCorePayloadMatches(desired, existing client.Object) (matched, handle
 	case *corev1.Namespace:
 		_, ok := existing.(*corev1.Namespace)
 		return ok, true
-	case *corev1.PersistentVolumeClaim:
-		e, ok := existing.(*corev1.PersistentVolumeClaim)
-		return ok && pvcPayloadMatches(d, e), true
 	default:
 		return false, false
 	}
@@ -624,34 +502,6 @@ func serviceAccountPayloadMatches(d, e *corev1.ServiceAccount) bool {
 	}
 	if len(d.ImagePullSecrets) > 0 && !equality.Semantic.DeepEqual(d.ImagePullSecrets, e.ImagePullSecrets) {
 		return false
-	}
-	return true
-}
-
-// pvcPayloadMatches compares only the claim fields the operator owns. The API
-// server defaults volumeMode and, once bound, sets spec.volumeName on dynamically
-// provisioned claims, so a whole-Spec comparison would never converge.
-func pvcPayloadMatches(desired, existing *corev1.PersistentVolumeClaim) bool {
-	if len(desired.Spec.AccessModes) != len(existing.Spec.AccessModes) {
-		return false
-	}
-	for _, mode := range desired.Spec.AccessModes {
-		if !slices.Contains(existing.Spec.AccessModes, mode) {
-			return false
-		}
-	}
-	if desired.Spec.StorageClassName != nil &&
-		(existing.Spec.StorageClassName == nil || *desired.Spec.StorageClassName != *existing.Spec.StorageClassName) {
-		return false
-	}
-	if desired.Spec.VolumeName != "" && desired.Spec.VolumeName != existing.Spec.VolumeName {
-		return false
-	}
-	for name, want := range desired.Spec.Resources.Requests {
-		got, ok := existing.Spec.Resources.Requests[name]
-		if !ok || got.Cmp(want) != 0 {
-			return false
-		}
 	}
 	return true
 }
@@ -689,17 +539,17 @@ func unstructuredSpecMatches(desired, existing *unstructured.Unstructured) bool 
 	dSpec, _ := desired.Object[naming.KeySpec].(map[string]any)
 	eSpec, _ := existing.Object[naming.KeySpec].(map[string]any)
 	switch desired.GroupVersionKind() {
-	case kf.ClusterQueueGVK:
+	case kueue.ClusterQueueGVK:
 		return clusterQueueSpecEqual(dSpec, eSpec)
-	case kf.LocalQueueGVK:
+	case kueue.LocalQueueGVK:
 		return unstructuredString(dSpec["clusterQueue"]) == unstructuredString(eSpec["clusterQueue"])
-	case kf.CohortGVK:
+	case kueue.CohortGVK:
 		return unstructuredString(dSpec["parentName"]) == unstructuredString(eSpec["parentName"]) &&
 			unstructuredKeysEqual(dSpec, eSpec, "resourceGroups", "fairSharing")
-	case kf.ResourceFlavorGVK:
+	case kueue.ResourceFlavorGVK:
 		return unstructuredString(dSpec["topologyName"]) == unstructuredString(eSpec["topologyName"]) &&
 			unstructuredKeysEqual(dSpec, eSpec, "nodeLabels", "nodeTaints", "tolerations")
-	case kf.TopologyGVK:
+	case kueue.TopologyGVK:
 		return unstructuredKeysEqual(dSpec, eSpec, "levels")
 	default:
 		return unstructuredValueEqual(dSpec, eSpec)

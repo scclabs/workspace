@@ -34,8 +34,9 @@ import (
 
 // Low-cardinality Prometheus label values for workspace_webhook_admissions_total.
 const (
-	webhookNamePod      = "pod"
-	webhookNameWorkload = "workload"
+	webhookNamePod       = "pod"
+	webhookNameWorkload  = "workload"
+	webhookNameWorkspace = "workspace"
 
 	metricResultAllowed = "allowed"
 	metricResultMutated = "mutated"

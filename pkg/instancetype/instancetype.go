@@ -78,15 +78,25 @@ func NodeHasTaintKey(n *corev1.Node, key string) bool {
 	return false
 }
 
+func clampInt32(v int64) int32 {
+	if v <= 0 {
+		return 0
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
+}
+
 func nodeExplicitResourceCount(n *corev1.Node, name corev1.ResourceName) (int32, bool) {
 	if q, ok := n.Status.Allocatable[name]; ok {
 		if q.Value() > 0 {
-			return int32(q.Value()), true
+			return clampInt32(q.Value()), true
 		}
 		return 0, true
 	}
 	if q, ok := n.Status.Capacity[name]; ok && q.Value() > 0 {
-		return int32(q.Value()), true
+		return clampInt32(q.Value()), true
 	}
 	return 0, false
 }
@@ -114,7 +124,7 @@ func findGenericNodeGPU(list, allocatable corev1.ResourceList, skipAllocatableZe
 		}
 		if best == "" || name < best {
 			best = name
-			bestCount = int32(q.Value())
+			bestCount = clampInt32(q.Value())
 		}
 	}
 	return best, bestCount
@@ -439,6 +449,20 @@ func IsMIGResourceName(name corev1.ResourceName) bool {
 	return strings.HasPrefix(string(name), migResourcePrefix)
 }
 
+// NodeResourceMilli returns allocatable resource in milli-units (falling back to Capacity).
+func NodeResourceMilli(n *corev1.Node, name corev1.ResourceName) int64 {
+	if n == nil {
+		return 0
+	}
+	if q, ok := n.Status.Allocatable[name]; ok && q.MilliValue() > 0 {
+		return q.MilliValue()
+	}
+	if q, ok := n.Status.Capacity[name]; ok && q.MilliValue() > 0 {
+		return q.MilliValue()
+	}
+	return 0
+}
+
 // IsNVIDIAGPUResource reports whether name is a full NVIDIA GPU or MIG resource.
 func IsNVIDIAGPUResource(name corev1.ResourceName) bool {
 	return name == ResourceGPU || IsMIGResourceName(name)
@@ -451,8 +475,7 @@ func IsGPUResourceName(name corev1.ResourceName) bool {
 }
 
 // IsGPUResourceNameWithExtra reports whether name is a GPU extended resource,
-// matching nvidia.com/gpu, */gpu, huawei.com/Ascend*, or any entry in extra
-// (including explicit nvidia.com/mig-* names or trailing "*" prefix patterns).
+// matching nvidia.com/gpu, */gpu, huawei.com/Ascend*, or any exact entry in extra.
 func IsGPUResourceNameWithExtra(name corev1.ResourceName, extra []string) bool {
 	s := string(name)
 	if s == "" {
@@ -465,16 +488,7 @@ func IsGPUResourceNameWithExtra(name corev1.ResourceName, extra []string) bool {
 	}
 	for _, raw := range extra {
 		e := strings.TrimSpace(raw)
-		if e == "" {
-			continue
-		}
-		if prefix, ok := strings.CutSuffix(e, "*"); ok {
-			if strings.HasPrefix(s, prefix) {
-				return true
-			}
-			continue
-		}
-		if s == e {
+		if e != "" && s == e {
 			return true
 		}
 	}
@@ -487,8 +501,7 @@ func IsGPUResourceNameWithExtra(name corev1.ResourceName, extra []string) bool {
 func ClusterGPUResourceNames(nodes []corev1.Node, extra []string) []string {
 	seen := map[string]bool{}
 	for _, raw := range extra {
-		e := strings.TrimSpace(raw)
-		if e != "" && !strings.HasSuffix(e, "*") {
+		if e := strings.TrimSpace(raw); e != "" {
 			seen[e] = true
 		}
 	}
@@ -870,7 +883,8 @@ func SynthesizeInstanceTypesFromNodes(nodes []*corev1.Node, cfg platform.Instanc
 }
 
 // SynthesizeInstanceTypesFromNodesWithGPU deduplicates nodes by hardware SKU signature
-// before allocating InstanceType specs, then deduplicates and sorts derived specs across nodes.
+// in deterministic order (conservative CPU/memory lower bound per flavor name, preferring RDMA
+// capabilities when present), then sorts derived specs across nodes.
 func SynthesizeInstanceTypesFromNodesWithGPU(
 	nodes []*corev1.Node, cfg platform.InstanceTypes, gpuCfg platform.GPUConfig,
 ) []*v1.InstanceType {
@@ -878,7 +892,7 @@ func SynthesizeInstanceTypesFromNodesWithGPU(
 		return nil
 	}
 	seenSKU := make(map[nodeSKUSignature]struct{}, 16)
-	byName := make(map[string]*v1.InstanceType, 32)
+	skus := make([]nodeSKUSignature, 0, 16)
 	for _, n := range nodes {
 		sig, ok := computeNodeSKUSignature(n, cfg, gpuCfg)
 		if !ok {
@@ -888,9 +902,43 @@ func SynthesizeInstanceTypesFromNodesWithGPU(
 			continue
 		}
 		seenSKU[sig] = struct{}{}
+		skus = append(skus, sig)
+	}
+	// Deterministic sort: conservative (smallest CPU, then smallest memory) first, with RDMA preferred.
+	slices.SortFunc(skus, func(a, b nodeSKUSignature) int {
+		if c := cmp.Compare(a.gpuRes, b.gpuRes); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.rawGPUModel, b.rawGPUModel); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.gpuCount, b.gpuCount); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.cpuCores, b.cpuCores); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.memGiB, b.memGiB); c != 0 {
+			return c
+		}
+		if a.hasRDMA != b.hasRDMA {
+			if a.hasRDMA {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.cpuRawModel, b.cpuRawModel)
+	})
+
+	byName := make(map[string]*v1.InstanceType, 32)
+	for _, sig := range skus {
 		for _, it := range instanceTypesForSKU(sig, cfg) {
-			if cur, exists := byName[it.Name]; !exists || (cur.Spec.RDMA == nil && it.Spec.RDMA != nil) {
+			if cur, exists := byName[it.Name]; !exists {
 				byName[it.Name] = it
+			} else if cur.Spec.RDMA == nil && it.Spec.RDMA != nil {
+				merged := cur.DeepCopy()
+				merged.Spec.RDMA = it.Spec.RDMA.DeepCopy()
+				byName[it.Name] = merged
 			}
 		}
 	}

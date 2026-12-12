@@ -5,10 +5,11 @@
 {{- $podHardeningName := include "workspace.resourceName" (dict "suffix" "pod-hardening-policy" "context" $) }}
 {{- $workloadHardeningName := include "workspace.resourceName" (dict "suffix" "workload-hardening-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $hardeningActions := (include "workspace.hardeningPolicyActionsData" . | fromJson).items }}
 {{- /*
 Integration Pod hardening policy (gateway.scclabs.dev/* metadata protection is
-enforced unconditionally by tenant-policy and job-helper-policy). Guards
+enforced once in tenant-policy and job-helper-policy). Guards
 overlay.nri.scclabs.dev/* when integrations.overlayNRI.enabled=true and locks
 devbox.scclabs.dev/* metadata on UPDATE when integrations.devbox.enabled=true.
 Uses admissionPolicy.hardeningPolicyActions so canary rollout never weakens
@@ -34,8 +35,10 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
-  - name: not-build-namespace
-    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
@@ -80,8 +83,8 @@ spec:
 ---
 {{- /*
 Integration Workload hardening policy. Guards overlay.nri.scclabs.dev/*
-annotations on Jobs and apps/v1 controllers (and their PodTemplates) when
-integrations.overlayNRI.enabled=true.
+annotations on Jobs, CronJobs, and apps/v1 controllers (and their PodTemplates)
+when integrations.overlayNRI.enabled=true.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -99,7 +102,7 @@ spec:
     - apiGroups: ["batch"]
       apiVersions: ["v1"]
       operations: ["CREATE", "UPDATE"]
-      resources: ["jobs"]
+      resources: ["jobs", "cronjobs"]
     - apiGroups: ["apps"]
       apiVersions: ["v1"]
       operations: ["CREATE", "UPDATE"]
@@ -107,8 +110,10 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
-  - name: not-build-namespace
-    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   - name: not-deployment-controller-replicaset
     expression: >-
       !(request.userInfo.username == 'system:serviceaccount:kube-system:deployment-controller' &&
@@ -121,6 +126,21 @@ spec:
   variables:
   - name: isUpdate
     expression: "request.operation == 'UPDATE'"
+  - name: podTemplate
+    expression: >-
+      object.kind == 'CronJob'
+        ? (has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.spec) && has(dyn(object).spec.jobTemplate.spec.template)
+           ? dyn(object).spec.jobTemplate.spec.template
+           : dyn({}))
+        : (has(dyn(object).spec.template) ? dyn(object).spec.template : dyn({}))
+  - name: oldPodTemplate
+    expression: >-
+      !variables.isUpdate ? dyn({}) : (
+        oldObject.kind == 'CronJob'
+          ? (has(dyn(oldObject).spec.jobTemplate) && has(dyn(oldObject).spec.jobTemplate.spec) && has(dyn(oldObject).spec.jobTemplate.spec.template)
+             ? dyn(oldObject).spec.jobTemplate.spec.template
+             : dyn({}))
+          : (has(dyn(oldObject).spec.template) ? dyn(oldObject).spec.template : dyn({})))
   validations:
   # On UPDATE only new or modified keys are rejected so non-trusted controllers
   # (e.g. Kueue unsuspending) can update objects created by platform controllers.
@@ -129,12 +149,12 @@ spec:
         !k.startsWith('overlay.nri.scclabs.dev/') ||
         (variables.isUpdate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
          oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
-      (!(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations)) ||
-        object.spec.template.metadata.annotations.all(k,
+      (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations)) ||
+        variables.podTemplate.metadata.annotations.all(k,
           !k.startsWith('overlay.nri.scclabs.dev/') ||
-          (variables.isUpdate && has(oldObject.spec.template) && has(oldObject.spec.template.metadata) &&
-           has(oldObject.spec.template.metadata.annotations) && (k in oldObject.spec.template.metadata.annotations) &&
-           oldObject.spec.template.metadata.annotations[k] == object.spec.template.metadata.annotations[k])))
+          (variables.isUpdate && has(variables.oldPodTemplate.metadata) &&
+           has(variables.oldPodTemplate.metadata.annotations) && (k in variables.oldPodTemplate.metadata.annotations) &&
+           variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k])))
     message: "overlay.nri.scclabs.dev/* annotations are reserved for platform controllers"
     reason: Forbidden
 ---

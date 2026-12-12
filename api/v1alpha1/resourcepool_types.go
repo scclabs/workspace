@@ -49,6 +49,11 @@ type ResourcePoolNodeCondition struct {
 	// +kubebuilder:default=True
 	// +optional
 	Status string `json:"status,omitempty"`
+	// reason optionally restricts matching to a specific Node condition Reason string.
+	// Empty matches any reason for the given type and status.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Reason string `json:"reason,omitempty"`
 }
 
 // ResourcePoolHealthCheck declares how the operator recognizes hardware-degraded
@@ -99,6 +104,7 @@ type ResourcePoolSpec struct {
 	// elastic capacity for this pool. When omitted, cluster defaultHotSpareNodes applies
 	// only if at least one tenant holds guaranteed GPUs in this hardware family.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=10000
 	// +optional
 	HotSpareNodes *int32 `json:"hotSpareNodes,omitempty"`
 	// topologyName optionally references an existing Kueue Topology, or overrides the

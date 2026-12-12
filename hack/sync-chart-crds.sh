@@ -13,14 +13,27 @@ for src in config/crd/bases/workspace.scclabs.dev_*.yaml; do
   plural="${src#config/crd/bases/workspace.scclabs.dev_}"
   plural="${plural%.yaml}"
   dst="charts/workspace/templates/crd/${plural}.workspace.scclabs.dev.yaml"
-  awk '
+  has_annotations=0
+  if grep -q '^  annotations:$' "$src"; then
+    has_annotations=1
+  fi
+  awk -v has_ann="$has_annotations" '
     BEGIN { print "{{- if .Values.crd.enabled }}" }
     NR == 1 && $0 == "---" { next }
-    /^  annotations:$/ && !done {
+    has_ann == 1 && /^  annotations:$/ && !done {
       print
       print "    {{- if .Values.crd.keep }}"
       print "    \"helm.sh/resource-policy\": keep"
       print "    {{- end }}"
+      done = 1
+      next
+    }
+    has_ann == 0 && /^metadata:$/ && !done {
+      print
+      print "  {{- if .Values.crd.keep }}"
+      print "  annotations:"
+      print "    \"helm.sh/resource-policy\": keep"
+      print "  {{- end }}"
       done = 1
       next
     }

@@ -24,6 +24,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/access"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -56,6 +58,8 @@ type KubeconfigOptions struct {
 	Stdout        bool
 }
 
+const defaultSAName = "default"
+
 func platformLabels() map[string]string {
 	return map[string]string{
 		naming.LabelManagedBy:    naming.ManagedBy,
@@ -63,30 +67,68 @@ func platformLabels() map[string]string {
 	}
 }
 
-func (s *Service) resolvePlatformSAName(ctx context.Context, subjectOrName, explicitName string) (string, error) {
+func isManagedPlatformSA(sa *corev1.ServiceAccount) bool {
+	return sa != nil &&
+		sa.Name != defaultSAName &&
+		sa.Labels[naming.LabelManagedBy] == naming.ManagedBy &&
+		sa.Labels[naming.LabelIdentityTier] == naming.IdentityTierPlatform
+}
+
+func validateManagedPlatformSA(sa *corev1.ServiceAccount, ns, name string) error {
+	if !isManagedPlatformSA(sa) {
+		return fmt.Errorf(
+			"ServiceAccount %s/%s is not a managed %s platform account (%s=%s, %s=%s required)",
+			ns, name, naming.ManagedBy,
+			naming.LabelManagedBy, naming.ManagedBy,
+			naming.LabelIdentityTier, naming.IdentityTierPlatform,
+		)
+	}
+	return nil
+}
+
+func (s *Service) resolvePlatformSA(ctx context.Context, subjectOrName, explicitName string) (*corev1.ServiceAccount, error) {
+	saClient := s.Clients.Kube.CoreV1().ServiceAccounts(s.ManagersNS)
 	if explicitName != "" {
 		if err := validateDNSLabel(explicitName); err != nil {
-			return "", err
+			return nil, err
 		}
-		return explicitName, nil
+		if explicitName == defaultSAName {
+			return nil, fmt.Errorf("ServiceAccount %s/default is reserved and cannot be managed as a platform account", s.ManagersNS)
+		}
+		sa, err := saClient.Get(ctx, explicitName, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("get platform ServiceAccount %s/%s: %w", s.ManagersNS, explicitName, err)
+		}
+		if err := validateManagedPlatformSA(sa, s.ManagersNS, explicitName); err != nil {
+			return nil, err
+		}
+		return sa, nil
 	}
+
 	canonical := naming.PlatformServiceAccountName(subjectOrName)
 	if canonical != "" {
-		if _, err := s.Clients.Kube.CoreV1().ServiceAccounts(s.ManagersNS).Get(ctx, canonical, metav1.GetOptions{}); err == nil {
-			return canonical, nil
+		if sa, err := saClient.Get(ctx, canonical, metav1.GetOptions{}); err == nil {
+			if valErr := validateManagedPlatformSA(sa, s.ManagersNS, canonical); valErr != nil {
+				return nil, valErr
+			}
+			return sa, nil
 		}
 	}
+	if subjectOrName == defaultSAName {
+		return nil, fmt.Errorf("ServiceAccount %s/default is reserved and cannot be managed as a platform account", s.ManagersNS)
+	}
 	if dnsLabelRe.MatchString(subjectOrName) && len(subjectOrName) <= 63 {
-		if sa, err := s.Clients.Kube.CoreV1().ServiceAccounts(s.ManagersNS).Get(ctx, subjectOrName, metav1.GetOptions{}); err == nil {
-			if sa.Labels[naming.LabelIdentityTier] == naming.IdentityTierPlatform {
-				return subjectOrName, nil
+		if sa, err := saClient.Get(ctx, subjectOrName, metav1.GetOptions{}); err == nil {
+			if valErr := validateManagedPlatformSA(sa, s.ManagersNS, subjectOrName); valErr != nil {
+				return nil, valErr
 			}
+			return sa, nil
 		}
 	}
 	if canonical == "" {
-		return "", fmt.Errorf("invalid platform account name %q", subjectOrName)
+		return nil, fmt.Errorf("invalid platform account name %q", subjectOrName)
 	}
-	return canonical, nil
+	return nil, fmt.Errorf("platform ServiceAccount %s/%s not found", s.ManagersNS, canonical)
 }
 
 // CreatePlatform creates or reconciles a Tier 1 ServiceAccount in ManagersNS and binds
@@ -115,11 +157,17 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 	if err := validateDNSLabel(saName); err != nil {
 		return err
 	}
+	if saName == defaultSAName {
+		return fmt.Errorf("ServiceAccount name %q is reserved and cannot be managed as a platform account", saName)
+	}
 
 	saClient := s.Clients.Kube.CoreV1().ServiceAccounts(s.ManagersNS)
 	existing, err := saClient.Get(ctx, saName, metav1.GetOptions{})
 	switch {
 	case err == nil:
+		if valErr := validateManagedPlatformSA(existing, s.ManagersNS, saName); valErr != nil {
+			return valErr
+		}
 		if colErr := checkNameCollision(existing, opts.Subject); colErr != nil {
 			return colErr
 		}
@@ -193,7 +241,7 @@ func (s *Service) ensurePlatformBindings(ctx context.Context, saName string) err
 		},
 		Subjects: subject,
 	}
-	if err := s.ensureClusterRoleBinding(ctx, crb); err != nil {
+	if err := s.ensurePlatformClusterRoleBinding(ctx, crb); err != nil {
 		return fmt.Errorf("ensure ClusterRoleBinding %s: %w", crb.Name, err)
 	}
 	rb := &rbacv1.RoleBinding{
@@ -209,10 +257,64 @@ func (s *Service) ensurePlatformBindings(ctx context.Context, saName string) err
 		},
 		Subjects: subject,
 	}
-	if err := s.ensureRoleBinding(ctx, rb); err != nil {
+	if err := s.ensurePlatformIssuerRoleBinding(ctx, rb); err != nil {
 		return fmt.Errorf("ensure RoleBinding %s/%s: %w", rb.Namespace, rb.Name, err)
 	}
 	return nil
+}
+
+func (s *Service) ensurePlatformClusterRoleBinding(ctx context.Context, crb *rbacv1.ClusterRoleBinding) error {
+	crbClient := s.Clients.Kube.RbacV1().ClusterRoleBindings()
+	existing, err := crbClient.Get(ctx, crb.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, createErr := crbClient.Create(ctx, crb, metav1.CreateOptions{})
+		return createErr
+	}
+	if err != nil {
+		return err
+	}
+	if existing.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+		return fmt.Errorf("ClusterRoleBinding %s is not managed by %s", crb.Name, naming.ManagedBy)
+	}
+	if existing.RoleRef != crb.RoleRef {
+		if delErr := crbClient.Delete(ctx, crb.Name, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+			return delErr
+		}
+		_, createErr := crbClient.Create(ctx, crb, metav1.CreateOptions{})
+		return createErr
+	}
+	updated := existing.DeepCopy()
+	updated.Labels = crb.Labels
+	updated.Subjects = crb.Subjects
+	_, err = crbClient.Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func (s *Service) ensurePlatformIssuerRoleBinding(ctx context.Context, rb *rbacv1.RoleBinding) error {
+	rbClient := s.Clients.Kube.RbacV1().RoleBindings(rb.Namespace)
+	existing, err := rbClient.Get(ctx, rb.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, createErr := rbClient.Create(ctx, rb, metav1.CreateOptions{})
+		return createErr
+	}
+	if err != nil {
+		return err
+	}
+	if existing.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+		return fmt.Errorf("RoleBinding %s/%s is not managed by %s", rb.Namespace, rb.Name, naming.ManagedBy)
+	}
+	if existing.RoleRef != rb.RoleRef {
+		if delErr := rbClient.Delete(ctx, rb.Name, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+			return delErr
+		}
+		_, createErr := rbClient.Create(ctx, rb, metav1.CreateOptions{})
+		return createErr
+	}
+	updated := existing.DeepCopy()
+	updated.Labels = rb.Labels
+	updated.Subjects = rb.Subjects
+	_, err = rbClient.Update(ctx, updated, metav1.UpdateOptions{})
+	return err
 }
 
 // ListPlatforms prints all Tier 1 platform/global manager accounts in ManagersNS.
@@ -249,12 +351,12 @@ func (s *Service) ListPlatforms(ctx context.Context) error {
 	return tw.Flush()
 }
 
-// IssuePlatformKubeconfig mints a TokenRequest for a Tier 1 platform account.
+// IssuePlatformKubeconfig mints a TokenRequest for a managed Tier 1 platform account.
 func (s *Service) IssuePlatformKubeconfig(ctx context.Context, opts KubeconfigOptions) error {
 	if err := s.validateIdentityNamespace(ctx, s.ManagersNS, naming.IdentityManagers); err != nil {
 		return err
 	}
-	saName, err := s.resolvePlatformSAName(ctx, opts.SubjectOrName, opts.Name)
+	sa, err := s.resolvePlatformSA(ctx, opts.SubjectOrName, opts.Name)
 	if err != nil {
 		return err
 	}
@@ -262,11 +364,59 @@ func (s *Service) IssuePlatformKubeconfig(ctx context.Context, opts KubeconfigOp
 	if duration == 0 {
 		duration = DefaultTokenDuration
 	}
-	data, expiresAt, err := s.mintTokenAndRender(ctx, s.ManagersNS, saName, s.PlatformNS, duration, true)
+	if _, err := ValidateDuration(duration); err != nil {
+		return err
+	}
+	if duration > access.DefaultMaxTokenTTL {
+		return fmt.Errorf("token duration %s exceeds maximum allowed %s", duration, access.DefaultMaxTokenTTL)
+	}
+	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
+		return fmt.Errorf("account %s/%s is suspended; resume it before issuing a kubeconfig", s.ManagersNS, sa.Name)
+	}
+	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return fmt.Errorf("account %s/%s is frozen", s.ManagersNS, sa.Name)
+	}
+	effectiveDuration := duration
+	if expRaw := strings.TrimSpace(sa.Annotations[naming.AnnotationExpiresAt]); expRaw != "" {
+		exp, parseErr := time.Parse(time.RFC3339, expRaw)
+		if parseErr != nil {
+			return fmt.Errorf("ServiceAccount %s/%s has invalid %s annotation %q: %w",
+				s.ManagersNS, sa.Name, naming.AnnotationExpiresAt, expRaw, parseErr)
+		}
+		remaining := exp.UTC().Sub(s.now().UTC())
+		if remaining <= 0 {
+			return fmt.Errorf("ServiceAccount %s/%s expired at %s", s.ManagersNS, sa.Name, expRaw)
+		}
+		if remaining < MinTokenDuration {
+			return fmt.Errorf("ServiceAccount %s/%s expires in %s (less than minimum %s TokenRequest lifetime)",
+				s.ManagersNS, sa.Name, remaining.Truncate(time.Second), MinTokenDuration)
+		}
+		if remaining < effectiveDuration {
+			effectiveDuration = remaining
+		}
+	}
+
+	expSec := max(int64(effectiveDuration.Seconds()), int64(MinTokenDuration.Seconds()))
+	tr, err := s.Clients.Kube.CoreV1().ServiceAccounts(s.ManagersNS).CreateToken(
+		ctx,
+		sa.Name,
+		&authnv1.TokenRequest{
+			Spec: authnv1.TokenRequestSpec{
+				ExpirationSeconds: &expSec,
+			},
+		},
+		metav1.CreateOptions{},
+	)
+	if err != nil {
+		return fmt.Errorf("create TokenRequest for %s/%s: %w", s.ManagersNS, sa.Name, err)
+	}
+	data, err := s.renderTokenKubeconfig(sa.Name, s.PlatformNS, tr.Status.Token)
 	if err != nil {
 		return err
 	}
-	return s.emitKubeconfig(data, opts.Output, opts.Stdout, fmt.Sprintf("%s/%s", s.ManagersNS, saName), s.PlatformNS, expiresAt)
+	expiresAt := tr.Status.ExpirationTimestamp.Time
+	s.recordAuditBestEffort(ctx, s.ManagersNS, sa.Name, expiresAt)
+	return s.emitKubeconfig(data, opts.Output, opts.Stdout, fmt.Sprintf("%s/%s", s.ManagersNS, sa.Name), s.PlatformNS, expiresAt)
 }
 
 // RevokePlatform deletes and recreates the Tier 1 ServiceAccount to rotate its UID.
@@ -274,16 +424,16 @@ func (s *Service) RevokePlatform(ctx context.Context, subjectOrName, explicitNam
 	if err := s.validateIdentityNamespace(ctx, s.ManagersNS, naming.IdentityManagers); err != nil {
 		return err
 	}
-	saName, err := s.resolvePlatformSAName(ctx, subjectOrName, explicitName)
+	sa, err := s.resolvePlatformSA(ctx, subjectOrName, explicitName)
 	if err != nil {
 		return err
 	}
-	created, oldUID, err := s.rotateServiceAccountUID(ctx, s.ManagersNS, saName)
+	created, oldUID, err := s.rotateServiceAccountUID(ctx, s.ManagersNS, sa.Name)
 	if err != nil {
 		return err
 	}
 	msg := fmt.Sprintf("Revoked all prior tokens for %s/%s (UID rotated %s -> %s, rev-gen=%s)",
-		s.ManagersNS, saName, oldUID, created.UID, created.Annotations[naming.AnnotationRevocationGeneration])
+		s.ManagersNS, sa.Name, oldUID, created.UID, created.Annotations[naming.AnnotationRevocationGeneration])
 	if created.Annotations[naming.AnnotationSuspended] == valueTrue {
 		msg += "; account remains suspended"
 	}
@@ -297,25 +447,25 @@ func (s *Service) SuspendPlatform(ctx context.Context, subjectOrName, explicitNa
 	if err := s.validateIdentityNamespace(ctx, s.ManagersNS, naming.IdentityManagers); err != nil {
 		return err
 	}
-	saName, err := s.resolvePlatformSAName(ctx, subjectOrName, explicitName)
+	sa, err := s.resolvePlatformSA(ctx, subjectOrName, explicitName)
 	if err != nil {
 		return err
 	}
 	// Step 1: mark suspended=true BEFORE deleting bindings so controller cannot re-add it.
-	if _, err := s.setSuspendedAnnotation(ctx, s.ManagersNS, saName, true); err != nil {
-		return fmt.Errorf("mark %s/%s suspended: %w", s.ManagersNS, saName, err)
+	if _, err := s.setSuspendedAnnotation(ctx, s.ManagersNS, sa.Name, true); err != nil {
+		return fmt.Errorf("mark %s/%s suspended: %w", s.ManagersNS, sa.Name, err)
 	}
 	// Step 2: remove control-plane ClusterRoleBinding and accounts-issuer RoleBinding.
-	if err := s.deletePlatformBindings(ctx, saName); err != nil {
+	if err := s.deletePlatformBindings(ctx, sa.Name); err != nil {
 		return err
 	}
 	// Step 3: wait best-effort for WorkspaceReconciler to remove SA from workspace-platform-managers.
-	if err := s.waitPlatformConvergence(ctx, saName, false); err != nil {
+	if err := s.waitPlatformConvergence(ctx, sa.Name, false); err != nil {
 		_, _ = fmt.Fprintf(s.errOut(), "Warning: %v\n", err)
 	}
 	_, _ = fmt.Fprintf(s.errOut(),
 		"Suspended %s/%s (RBAC bindings removed; existing JWTs remain valid for authentication — run `kubectl ws platform revoke` if tokens leaked)\n",
-		s.ManagersNS, saName)
+		s.ManagersNS, sa.Name)
 	return nil
 }
 
@@ -327,20 +477,20 @@ func (s *Service) ResumePlatform(ctx context.Context, subjectOrName, explicitNam
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
 	}
-	saName, err := s.resolvePlatformSAName(ctx, subjectOrName, explicitName)
+	sa, err := s.resolvePlatformSA(ctx, subjectOrName, explicitName)
 	if err != nil {
 		return err
 	}
-	if _, err := s.setSuspendedAnnotation(ctx, s.ManagersNS, saName, false); err != nil {
-		return fmt.Errorf("clear suspended annotation on %s/%s: %w", s.ManagersNS, saName, err)
+	if _, err := s.setSuspendedAnnotation(ctx, s.ManagersNS, sa.Name, false); err != nil {
+		return fmt.Errorf("clear suspended annotation on %s/%s: %w", s.ManagersNS, sa.Name, err)
 	}
-	if err := s.ensurePlatformBindings(ctx, saName); err != nil {
+	if err := s.ensurePlatformBindings(ctx, sa.Name); err != nil {
 		return err
 	}
-	if err := s.waitPlatformConvergence(ctx, saName, true); err != nil {
+	if err := s.waitPlatformConvergence(ctx, sa.Name, true); err != nil {
 		_, _ = fmt.Fprintf(s.errOut(), "Warning: %v\n", err)
 	}
-	_, _ = fmt.Fprintf(s.errOut(), "Resumed %s/%s\n", s.ManagersNS, saName)
+	_, _ = fmt.Fprintf(s.errOut(), "Resumed %s/%s\n", s.ManagersNS, sa.Name)
 	return nil
 }
 
@@ -349,37 +499,52 @@ func (s *Service) DeletePlatform(ctx context.Context, subjectOrName, explicitNam
 	if err := s.validateIdentityNamespace(ctx, s.ManagersNS, naming.IdentityManagers); err != nil {
 		return err
 	}
-	saName, err := s.resolvePlatformSAName(ctx, subjectOrName, explicitName)
+	sa, err := s.resolvePlatformSA(ctx, subjectOrName, explicitName)
 	if err != nil {
 		return err
 	}
-	if err := s.deletePlatformBindings(ctx, saName); err != nil {
+	if err := s.deletePlatformBindings(ctx, sa.Name); err != nil {
 		return err
 	}
-	if err := s.Clients.Kube.CoreV1().ServiceAccounts(s.ManagersNS).Delete(ctx, saName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete ServiceAccount %s/%s: %w", s.ManagersNS, saName, err)
+	if err := s.Clients.Kube.CoreV1().ServiceAccounts(s.ManagersNS).Delete(ctx, sa.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete ServiceAccount %s/%s: %w", s.ManagersNS, sa.Name, err)
 	}
-	_, _ = fmt.Fprintf(s.errOut(), "Deleted platform manager %s/%s and its RBAC bindings\n", s.ManagersNS, saName)
+	_, _ = fmt.Fprintf(s.errOut(), "Deleted platform manager %s/%s and its RBAC bindings\n", s.ManagersNS, sa.Name)
 	return nil
 }
 
 func (s *Service) deletePlatformBindings(ctx context.Context, saName string) error {
 	crbName := naming.PlatformClusterRoleBindingName(saName)
-	if err := s.Clients.Kube.RbacV1().ClusterRoleBindings().Delete(ctx, crbName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete ClusterRoleBinding %s: %w", crbName, err)
+	if existing, err := s.Clients.Kube.RbacV1().ClusterRoleBindings().Get(ctx, crbName, metav1.GetOptions{}); err == nil {
+		if existing.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+			return fmt.Errorf("ClusterRoleBinding %s is not managed by %s", crbName, naming.ManagedBy)
+		}
+		if delErr := s.Clients.Kube.RbacV1().ClusterRoleBindings().Delete(ctx, crbName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+			return fmt.Errorf("delete ClusterRoleBinding %s: %w", crbName, delErr)
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get ClusterRoleBinding %s: %w", crbName, err)
 	}
+
 	rbName := naming.PlatformIssuerRoleBindingName(saName)
-	if err := s.Clients.Kube.RbacV1().RoleBindings(s.AccountsNS).Delete(ctx, rbName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete RoleBinding %s/%s: %w", s.AccountsNS, rbName, err)
+	if existing, err := s.Clients.Kube.RbacV1().RoleBindings(s.AccountsNS).Get(ctx, rbName, metav1.GetOptions{}); err == nil {
+		if existing.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+			return fmt.Errorf("RoleBinding %s/%s is not managed by %s", s.AccountsNS, rbName, naming.ManagedBy)
+		}
+		if delErr := s.Clients.Kube.RbacV1().RoleBindings(s.AccountsNS).Delete(ctx, rbName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+			return fmt.Errorf("delete RoleBinding %s/%s: %w", s.AccountsNS, rbName, delErr)
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get RoleBinding %s/%s: %w", s.AccountsNS, rbName, err)
 	}
 	return nil
 }
 
 func (s *Service) waitPlatformConvergence(ctx context.Context, saName string, expectPresent bool) error {
-	if s.Clients.WS == nil {
+	if s.Clients == nil || s.Clients.Core == nil {
 		return nil
 	}
-	wsList, err := s.Clients.WS.ListWorkspaces(ctx)
+	wsList, err := s.Clients.Core.Workspaces().List(ctx)
 	if err != nil || len(wsList.Items) == 0 {
 		return nil
 	}
@@ -445,7 +610,7 @@ func (s *Service) emitKubeconfig(data []byte, output string, stdout bool, subjec
 		_, _ = fmt.Fprintf(s.errOut(), "Issued kubeconfig for %s (namespace=%s, expiresAt=%s)\n", subject, namespace, expStr)
 		return nil
 	}
-	if err := WriteKubeconfigFile(output, data); err != nil {
+	if err := access.WriteKubeconfigFile(output, data); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(s.errOut(), "Wrote kubeconfig (0600) for %s (namespace=%s, expiresAt=%s) to %s\n", subject, namespace, expStr, output)

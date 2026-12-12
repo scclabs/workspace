@@ -36,10 +36,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	k8stesting "k8s.io/client-go/testing"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/access"
@@ -47,29 +46,20 @@ import (
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
-// newEnhancementService builds a service and optionally swaps the controller
-// client for one carrying admission-like create interceptors.
+// newEnhancementService builds a service and optionally installs a dynamic client create reactor
+// to simulate admission webhook mutation or rejection.
 func newEnhancementService(
 	t *testing.T,
 	kubeObjs []runtime.Object,
-	ctrlObjs []ctrlclient.Object,
-	interceptorFuncs *interceptor.Funcs,
+	extraObjs []runtime.Object,
+	createReactor k8stesting.ReactionFunc,
 ) (*Service, *fakeClients) {
 	t.Helper()
-	svc, kube, ctrlCl, outBuf, errBuf := newFullTestService(t, kubeObjs, ctrlObjs)
-	handles := &fakeClients{kube: kube, out: outBuf, errOut: errBuf, ctrl: ctrlCl}
-	if interceptorFuncs == nil {
-		return svc, handles
+	svc, kube, coreCl, dynCl, outBuf, errBuf := newFullTestService(t, kubeObjs, extraObjs)
+	if createReactor != nil {
+		dynCl.PrependReactor("create", "*", createReactor)
 	}
-	scheme, err := NewClientScheme()
-	if err != nil {
-		t.Fatalf("NewClientScheme: %v", err)
-	}
-	cl := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(ctrlObjs...).WithInterceptorFuncs(*interceptorFuncs).Build()
-	svc.Clients.Ctrl = cl
-	svc.Clients.WS = NewCtrlWorkspaceReader(cl)
-	handles.ctrl = cl
-	return svc, handles
+	return svc, &fakeClients{kube: kube, out: outBuf, errOut: errBuf, core: coreCl, dyn: dynCl}
 }
 
 // fakeClients keeps the handles tests need after service construction.
@@ -77,11 +67,12 @@ type fakeClients struct {
 	kube   *fake.Clientset
 	out    *bytes.Buffer
 	errOut *bytes.Buffer
-	ctrl   ctrlclient.Client
+	core   *fakeCoreClient
+	dyn    *dynamicfake.FakeDynamicClient
 }
 
 // simulateFixture is the shared cluster snapshot for the simulate tests.
-func simulateFixture(hotSpareOne int32) []ctrlclient.Object {
+func simulateFixture(hotSpareOne int32) []runtime.Object {
 	pool := &v1.ResourcePool{
 		ObjectMeta: metav1.ObjectMeta{Name: "h800-pool"},
 		Spec: v1.ResourcePoolSpec{
@@ -101,7 +92,7 @@ func simulateFixture(hotSpareOne int32) []ctrlclient.Object {
 		},
 		Status: v1.WorkspaceStatus{Namespace: "team-llm"},
 	}
-	return []ctrlclient.Object{pool, ws}
+	return []runtime.Object{pool, ws}
 }
 
 // simulateKubeObjects is the node fleet behind the simulate fixture.
@@ -236,7 +227,7 @@ func TestSimulateJSONAndInferredQueue(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "team-new"},
 		Spec:       v1.WorkspaceSpec{Namespace: "team-new"},
 	}
-	svc, handles := newEnhancementService(t, simulateKubeObjects(), []ctrlclient.Object{pool, ws}, nil)
+	svc, handles := newEnhancementService(t, simulateKubeObjects(), []runtime.Object{pool, ws}, nil)
 
 	if err := svc.Simulate(ctx, SimulateOptions{
 		Workspace: "team-new", GPUModel: "h800", RDMA: true, Guaranteed: 4, GuaranteedSet: true, Output: "json",
@@ -312,70 +303,78 @@ spec:
   - port: 80
 `
 
-// mutatingAdmissionInterceptor mimics the workspace mutating webhook.
-func mutatingAdmissionInterceptor(t *testing.T) *interceptor.Funcs {
+// mutatingAdmissionReactor mimics the workspace mutating webhook on dynamic dry-run creates.
+func mutatingAdmissionReactor(t *testing.T) k8stesting.ReactionFunc {
 	t.Helper()
-	return &interceptor.Funcs{
-		Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
-			u, ok := obj.(*unstructured.Unstructured)
-			if ok && u.GetKind() == "Pod" {
-				labels := u.GetLabels()
-				if labels == nil {
-					labels = map[string]string{}
+	return func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ca, ok := action.(k8stesting.CreateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		u, ok := ca.GetObject().(*unstructured.Unstructured)
+		if !ok {
+			return false, nil, nil
+		}
+		out := u.DeepCopy()
+		if out.GetKind() == "Pod" {
+			labels := out.GetLabels()
+			if labels == nil {
+				labels = map[string]string{}
+			}
+			labels["kueue.x-k8s.io/queue-name"] = "ondemand"
+			out.SetLabels(labels)
+			annotations := out.GetAnnotations()
+			if annotations == nil {
+				annotations = map[string]string{}
+			}
+			annotations["kueue.x-k8s.io/max-exec-time-seconds"] = "86400"
+			out.SetAnnotations(annotations)
+			containers, _, err := unstructured.NestedSlice(out.Object, "spec", "containers")
+			if err != nil {
+				t.Errorf("nested containers: %v", err)
+			}
+			if len(containers) == 1 {
+				container := containers[0].(map[string]any)
+				container["resources"] = map[string]any{
+					"limits": map[string]any{"nvidia.com/gpu": int64(8)},
 				}
-				labels["kueue.x-k8s.io/queue-name"] = "ondemand"
-				u.SetLabels(labels)
-				annotations := u.GetAnnotations()
-				if annotations == nil {
-					annotations = map[string]string{}
-				}
-				annotations["kueue.x-k8s.io/max-exec-time-seconds"] = "86400"
-				u.SetAnnotations(annotations)
-				containers, _, err := unstructured.NestedSlice(u.Object, "spec", "containers")
-				if err != nil {
-					t.Errorf("nested containers: %v", err)
-				}
-				if len(containers) == 1 {
-					container := containers[0].(map[string]any)
-					container["resources"] = map[string]any{
-						"limits": map[string]any{"nvidia.com/gpu": int64(8)},
-					}
-					if err := unstructured.SetNestedSlice(u.Object, containers, "spec", "containers"); err != nil {
-						t.Errorf("set containers: %v", err)
-					}
-				}
-				if err := unstructured.SetNestedField(u.Object, "nvidia", "spec", "runtimeClassName"); err != nil {
-					t.Errorf("set runtimeClassName: %v", err)
+				if err := unstructured.SetNestedSlice(out.Object, containers, "spec", "containers"); err != nil {
+					t.Errorf("set containers: %v", err)
 				}
 			}
-			return c.Create(ctx, obj, opts...)
-		},
+			if err := unstructured.SetNestedField(out.Object, "nvidia", "spec", "runtimeClassName"); err != nil {
+				t.Errorf("set runtimeClassName: %v", err)
+			}
+		}
+		return true, out, nil
 	}
 }
 
-// rejectingAdmissionInterceptor mimics a ValidatingAdmissionPolicy refusal.
-func rejectingAdmissionInterceptor() *interceptor.Funcs {
-	return &interceptor.Funcs{
-		Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
-			u, ok := obj.(*unstructured.Unstructured)
-			if !ok || u.GetKind() != "Pod" {
-				return c.Create(ctx, obj, opts...)
-			}
-			return apierrors.NewInvalid(
-				schema.GroupKind{Group: "", Kind: "Pod"},
-				u.GetName(),
-				field.ErrorList{field.Invalid(
-					field.NewPath("spec", "containers").Index(0).Child("resources", "limits"),
-					"nvidia.com/gpu", "rdma pods must request all node GPUs in multiples of 8")},
-			)
-		},
+// rejectingAdmissionReactor mimics a ValidatingAdmissionPolicy refusal on dynamic dry-run creates.
+func rejectingAdmissionReactor() k8stesting.ReactionFunc {
+	return func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ca, ok := action.(k8stesting.CreateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		u, ok := ca.GetObject().(*unstructured.Unstructured)
+		if !ok || u.GetKind() != "Pod" {
+			return true, ca.GetObject().DeepCopyObject(), nil
+		}
+		return true, nil, apierrors.NewInvalid(
+			schema.GroupKind{Group: "", Kind: "Pod"},
+			u.GetName(),
+			field.ErrorList{field.Invalid(
+				field.NewPath("spec", "containers").Index(0).Child("resources", "limits"),
+				"nvidia.com/gpu", "rdma pods must request all node GPUs in multiples of 8")},
+		)
 	}
 }
 
 func TestDryRunInjectedDiff(t *testing.T) {
 	ctx := context.Background()
 	path := dryRunManifest(t, dryRunManifestSource)
-	svc, handles := newEnhancementService(t, nil, nil, mutatingAdmissionInterceptor(t))
+	svc, handles := newEnhancementService(t, nil, nil, mutatingAdmissionReactor(t))
 
 	report, err := svc.ComputeDryRun(ctx, DryRunOptions{File: path, Namespace: "team-llm"})
 	if err != nil {
@@ -437,7 +436,7 @@ func TestDryRunInjectedDiff(t *testing.T) {
 func TestDryRunAdmissionRejection(t *testing.T) {
 	ctx := context.Background()
 	path := dryRunManifest(t, dryRunManifestSource)
-	svc, handles := newEnhancementService(t, nil, nil, rejectingAdmissionInterceptor())
+	svc, handles := newEnhancementService(t, nil, nil, rejectingAdmissionReactor())
 
 	err := svc.DryRun(ctx, DryRunOptions{File: path})
 	if err == nil || !strings.Contains(err.Error(), "1 of 2 resource(s) rejected") {
@@ -474,7 +473,7 @@ func TestDryRunAdmissionRejection(t *testing.T) {
 
 func TestDryRunInputValidation(t *testing.T) {
 	ctx := context.Background()
-	svc, _ := newEnhancementService(t, nil, nil, mutatingAdmissionInterceptor(t))
+	svc, _ := newEnhancementService(t, nil, nil, mutatingAdmissionReactor(t))
 
 	if _, err := svc.ComputeDryRun(ctx, DryRunOptions{}); err == nil || !strings.Contains(err.Error(), "-f <manifest.yaml> is required") {
 		t.Fatalf("missing file error = %v", err)
@@ -500,7 +499,7 @@ func TestDryRunInputValidation(t *testing.T) {
 }
 
 // auditFixture builds Workspaces with native Tier 2 access bindings for the ledger.
-func auditFixture() ([]runtime.Object, []ctrlclient.Object) {
+func auditFixture() ([]runtime.Object, []runtime.Object) {
 	expiresSoon := fixedNow.Add(24 * time.Hour).UTC().Format(time.RFC3339)
 	expiresAt := metav1.NewTime(fixedNow.Add(30 * 24 * time.Hour))
 	isolated := true
@@ -598,8 +597,8 @@ func auditFixture() ([]runtime.Object, []ctrlclient.Object) {
 		},
 	}
 	kubeObjs := []runtime.Object{teamNS, aliceRB, bobRB, ciBotSA}
-	ctrlObjs := []ctrlclient.Object{ws, wsSuspended}
-	return kubeObjs, ctrlObjs
+	coreObjs := []runtime.Object{ws, wsSuspended}
+	return kubeObjs, coreObjs
 }
 
 func TestAuditFormats(t *testing.T) {

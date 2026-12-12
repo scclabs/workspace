@@ -21,7 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"slices"
+	"strconv"
 	"strings"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,8 +46,9 @@ import (
 
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/controller"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/platformloader"
 	wswebhook "github.com/scclabs/workspace/internal/webhook"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -80,19 +82,22 @@ func main() {
 	var enableWebhook bool
 	var enableResourcePoolController bool
 	var controllersCSV string
+	var enabledIntegrationsCSV string
 	var mode string
 	var trustedSAPrefixesCSV string
 	var managerSAName string
-	var platformClientSA string
 	var accountsNamespace, managersNamespace string
 	var kubeAPIQPS float64
-	var kubeAPIBurst, maxConcurrentReconciles int
+	var kubeAPIBurst int
+	var webhookKubeAPIQPS float64
+	var webhookKubeAPIBurst int
+	var maxConcurrentReconciles int
 	var shardID, shardCount int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
-	flag.StringVar(&metricsCardinality, "metrics-cardinality", controller.MetricsCardinalityFull,
-		"Prometheus metrics cardinality mode (full or compact).")
+	flag.StringVar(&metricsCardinality, "metrics-cardinality", controller.MetricsCardinalityCompact,
+		"Prometheus metrics cardinality mode (compact or full).")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081",
 		"The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -108,7 +113,7 @@ func main() {
 	flag.IntVar(&webhookPort, "webhook-port", 9443,
 		"Port the webhook server listens on when --enable-webhook is true.")
 	flag.BoolVar(&enableWebhook, "enable-webhook", false,
-		"Serve the Pod admission webhook that applies InstanceType defaults.")
+		"Serve admission webhooks for Pods, workloads, and Workspaces.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt",
@@ -123,14 +128,14 @@ func main() {
 		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
 	flag.StringVar(&controllersCSV, "controllers", controller.DefaultControllersCSV(),
 		"Comma-separated list of controllers to enable ("+controller.DefaultControllersCSV()+").")
+	flag.StringVar(&enabledIntegrationsCSV, "enabled-integrations", "",
+		"Comma-separated list of optional third-party integrations enabled for admission webhooks.")
 	flag.StringVar(&mode, "mode", "all",
 		"Operating mode: all (controllers + optional webhook), controller (controllers only), or webhook (webhooks only).")
 	flag.StringVar(&trustedSAPrefixesCSV, "trusted-sa-prefixes", "",
 		"Comma-separated ServiceAccount username prefixes exempted from tenant admission restrictions.")
 	flag.StringVar(&managerSAName, "manager-sa-name", "workspace-controller-manager",
 		"ServiceAccount name of this controller-manager trusted by admission webhooks.")
-	flag.StringVar(&platformClientSA, "platform-client-sa", "",
-		"Optional platform client ServiceAccount name bound to workspace-admin inside each Workspace namespace.")
 	flag.StringVar(&accountsNamespace, "accounts-namespace", naming.AccountsNamespace,
 		"Namespace holding Tier 2 per-Workspace tenant ServiceAccounts.")
 	flag.StringVar(&managersNamespace, "managers-namespace", naming.ManagersNamespace,
@@ -139,12 +144,17 @@ func main() {
 		"Maximum queries per second to the Kubernetes API server from controller clients.")
 	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 200,
 		"Maximum burst queries to the Kubernetes API server from controller clients.")
+	flag.Float64Var(&webhookKubeAPIQPS, "webhook-kube-api-qps", 1000,
+		"Maximum queries per second to the Kubernetes API server from admission webhook clients.")
+	flag.IntVar(&webhookKubeAPIBurst, "webhook-kube-api-burst", 2000,
+		"Maximum burst queries to the Kubernetes API server from admission webhook clients.")
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 8,
 		"Maximum concurrent reconciles for controllers.")
 	flag.IntVar(&shardID, "shard-id", 0,
-		"Zero-based shard index for horizontal scaling of tenant-scoped controllers.")
+		"Zero-based shard index for horizontal scaling of tenant-scoped controllers "+
+			"(auto-resolved from POD_INDEX env var if unset).")
 	flag.IntVar(&shardCount, "shard-count", 1,
-		"Total number of shards; tenant namespaces are partitioned by fnv32a(namespace) %% shardCount.")
+		"Total number of shards; tenants are partitioned by fnv32a(workspace) %% shardCount.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -152,20 +162,37 @@ func main() {
 	flag.Parse()
 
 	controllersSet := false
+	shardIDSet := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "controllers" {
+		switch f.Name {
+		case "controllers":
 			controllersSet = true
+		case "shard-id":
+			shardIDSet = true
 		}
 	})
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	// X1: auto-resolve --shard-id from Kubernetes StatefulSet Downward API POD_INDEX env var.
+	if !shardIDSet {
+		if rawIdx := strings.TrimSpace(os.Getenv("POD_INDEX")); rawIdx != "" {
+			parsedIdx, parseErr := strconv.Atoi(rawIdx)
+			if parseErr != nil {
+				setupLog.Error(parseErr, "Invalid POD_INDEX environment variable", "podIndex", rawIdx)
+				os.Exit(1)
+			}
+			shardID = parsedIdx
+		}
+	}
 
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	runControllers := true
 	switch mode {
 	case "", "all":
 		mode = "all"
-	case "controller":
+	case "controller", "controllers":
+		mode = "controller"
 		enableWebhook = false
 	case "webhook":
 		runControllers = false
@@ -201,6 +228,7 @@ func main() {
 		setupLog.Error(err, "Invalid --controllers flag")
 		os.Exit(1)
 	}
+	enabledIntegrations := parseCSVSet(enabledIntegrationsCSV)
 	if runControllers && enableWebhook &&
 		!enabledControllers[controller.NameWorkspace] && !enabledControllers[controller.NameQueue] {
 		setupLog.Info("Disabling admission webhooks because neither workspace nor queue controller is enabled")
@@ -252,26 +280,44 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	cacheOpts := controller.BuildManagerCacheOptions(
-		enabledControllers,
-		enableKueue,
-		platform.Namespace(),
-		accountsNamespace,
-		managersNamespace,
-	)
+	var cacheOpts cache.Options
+	if runControllers {
+		cacheOpts = controller.BuildManagerCacheOptions(
+			enabledControllers,
+			enableKueue,
+			platform.Namespace(),
+			managersNamespace,
+			shardID,
+			shardCount,
+		)
+	} else {
+		cacheOpts = controller.BuildWebhookCacheOptions(platform.Namespace())
+	}
 
-	restCfg := ctrl.GetConfigOrDie()
-	if kubeAPIQPS > 0 {
-		restCfg.QPS = float32(kubeAPIQPS)
+	baseRestCfg := ctrl.GetConfigOrDie()
+	mgrRestCfg := rest.CopyConfig(baseRestCfg)
+	if runControllers {
+		if kubeAPIQPS > 0 {
+			mgrRestCfg.QPS = float32(kubeAPIQPS)
+		}
+		if kubeAPIBurst > 0 {
+			mgrRestCfg.Burst = kubeAPIBurst
+		}
+	} else {
+		// Dedicated webhook mode uses the high-priority webhook API rate limits (P1).
+		if webhookKubeAPIQPS > 0 {
+			mgrRestCfg.QPS = float32(webhookKubeAPIQPS)
+		}
+		if webhookKubeAPIBurst > 0 {
+			mgrRestCfg.Burst = webhookKubeAPIBurst
+		}
 	}
-	if kubeAPIBurst > 0 {
-		restCfg.Burst = kubeAPIBurst
-	}
+
 	leaderElectionID := "workspace.scclabs.dev"
 	if shardCount > 1 {
 		leaderElectionID = fmt.Sprintf("%s-shard-%d", leaderElectionID, shardID)
 	}
-	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
+	mgr, err := ctrl.NewManager(mgrRestCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  cacheOpts,
 		Client:                 client.Options{Cache: &client.CacheOptions{Unstructured: true}},
@@ -286,19 +332,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	cfg := &platform.Loader{Reader: mgr.GetClient(), Namespace: platform.Namespace()}
-	kueue := enableKueue && kf.KueueInstalled(mgr.GetRESTMapper())
-	if !kueue {
+	cfg := &platformloader.Loader{
+		Reader:           mgr.GetClient(),
+		Namespace:        platform.Namespace(),
+		OnValidityChange: metrics.SetPlatformConfigValid,
+	}
+	kueueActive := enableKueue && kueue.Installed(mgr.GetRESTMapper())
+	if !kueueActive {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
 	}
 	if runControllers {
-		if err := controller.SetupManagerFieldIndexes(mgr, enabledControllers, kueue); err != nil {
+		if err := controller.SetupManagerFieldIndexes(mgr, enabledControllers, kueueActive); err != nil {
 			setupLog.Error(err, "Failed to register cache field indexes")
 			os.Exit(1)
 		}
 
 		var hardwareCatalog *controller.ClusterHardwareCatalog
-		if enabledControllers[controller.NameResourcePool] && kueue {
+		if enabledControllers[controller.NameResourcePool] && kueueActive {
 			hardwareCatalog = controller.NewClusterHardwareCatalog()
 		}
 		var nodeAccounting *controller.NodeAccountingStore
@@ -346,14 +396,12 @@ func main() {
 				Config:                  cfg,
 				Recorder:                mgr.GetEventRecorder("workspace-controller"),
 				Catalog:                 hardwareCatalog,
-				Kueue:                   kueue,
+				Kueue:                   kueueActive,
 				ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
 				NetworkDisabled:         !enabledControllers[controller.NameNetwork],
 				QuotaDisabled:           !enabledControllers[controller.NameQuota],
 				QueueDisabled:           !enabledControllers[controller.NameQueue],
 				SyncDisabled:            !enabledControllers[controller.NameSync],
-				PlatformClientSA:        platformClientSA,
-				PlatformClientNamespace: platform.Namespace(),
 				AccountsNamespace:       accountsNamespace,
 				ManagersNamespace:       managersNamespace,
 				MaxConcurrentReconciles: maxConcurrentReconciles,
@@ -396,14 +444,14 @@ func main() {
 				Accounting:              nodeAccounting,
 				MaxConcurrentReconciles: maxConcurrentReconciles,
 			}
-			if kueue {
+			if kueueActive {
 				reconcilers["cohort"] = &controller.CohortProjectionReconciler{
 					Client:   mgr.GetClient(),
 					Config:   cfg,
 					Recorder: mgr.GetEventRecorder("workspace-cohort"),
 					Catalog:  hardwareCatalog,
 				}
-				if kf.WorkloadInstalled(mgr.GetRESTMapper()) {
+				if kueue.WorkloadInstalled(mgr.GetRESTMapper()) {
 					reconcilers["workload-accounting"] = &controller.WorkloadAccountingReconciler{
 						Client: mgr.GetClient(),
 						Config: cfg,
@@ -416,6 +464,14 @@ func main() {
 				Recorder:                mgr.GetEventRecorder("workspace-hardware-probe"),
 				MaxConcurrentReconciles: maxConcurrentReconciles,
 			}
+		}
+		// B8: install platform PriorityClasses whenever kueue, webhook, queue, or
+		// resourcepool is active on Shard 0 so disabling resourcepool never breaks admission.
+		installPriorityClasses := kueueActive ||
+			enableWebhook ||
+			enabledControllers[controller.NameResourcePool] ||
+			enabledControllers[controller.NameQueue]
+		if clusterGlobal && installPriorityClasses {
 			if err := mgr.Add(controller.PriorityClassInstaller{
 				Client: mgr.GetClient(),
 				Config: cfg,
@@ -432,34 +488,72 @@ func main() {
 		}
 	}
 	if enableWebhook {
-		trustedPrefixes := buildManagerTrustedSAPrefixes(platform.Namespace(), managerSAName, trustedSAPrefixesCSV)
+		// P1: isolate admission webhook API client from controller QPS throttling.
+		webhookAPIReader := mgr.GetAPIReader()
+		if runControllers {
+			webhookRestCfg := rest.CopyConfig(baseRestCfg)
+			if webhookKubeAPIQPS > 0 {
+				webhookRestCfg.QPS = float32(webhookKubeAPIQPS)
+			}
+			if webhookKubeAPIBurst > 0 {
+				webhookRestCfg.Burst = webhookKubeAPIBurst
+			}
+			whClient, whErr := client.New(webhookRestCfg, client.Options{
+				Scheme: mgr.GetScheme(),
+				Mapper: mgr.GetRESTMapper(),
+			})
+			if whErr != nil {
+				setupLog.Error(whErr, "Failed to create dedicated webhook API client")
+				os.Exit(1)
+			}
+			webhookAPIReader = whClient
+		}
+
+		trustedPrefixes := wswebhook.BuildTrustedSAPrefixes(
+			platform.Namespace(),
+			managerSAName,
+			splitCSVList(trustedSAPrefixesCSV),
+		)
 		identityNamespaces := []string{accountsNamespace, managersNamespace}
-		quotaCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota]
-		secretCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameSync]
+		quotaCacheEnabled := runControllers &&
+			(enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota])
+		secretCacheEnabled := runControllers &&
+			(enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameSync])
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		ws := mgr.GetWebhookServer()
 		ws.Register("/mutate--v1-pod", &admission.Webhook{
 			Handler: &wswebhook.PodMutator{
-				Client:             mgr.GetAPIReader(),
-				CatalogReader:      mgr.GetClient(),
-				Decoder:            decoder,
-				Config:             cfg,
-				KueueEnabled:       kueue,
-				TrustedSAPrefixes:  trustedPrefixes,
-				IdentityNamespaces: identityNamespaces,
-				QuotaCacheEnabled:  quotaCacheEnabled,
-				SecretCacheEnabled: secretCacheEnabled,
+				Client:              webhookAPIReader,
+				CatalogReader:       mgr.GetClient(),
+				MetadataReader:      mgr.GetCache(),
+				Decoder:             decoder,
+				Config:              cfg,
+				KueueEnabled:        kueueActive,
+				EnabledIntegrations: enabledIntegrations,
+				TrustedSAPrefixes:   trustedPrefixes,
+				IdentityNamespaces:  identityNamespaces,
+				QuotaCacheEnabled:   quotaCacheEnabled,
+				SecretCacheEnabled:  secretCacheEnabled,
 			},
 		})
 		ws.Register("/mutate-workload", &admission.Webhook{
 			Handler: &wswebhook.WorkloadMutator{
-				Client:             mgr.GetAPIReader(),
-				CatalogReader:      mgr.GetClient(),
-				Config:             cfg,
-				KueueEnabled:       kueue,
-				TrustedSAPrefixes:  trustedPrefixes,
-				IdentityNamespaces: identityNamespaces,
-				SecretCacheEnabled: secretCacheEnabled,
+				Client:              webhookAPIReader,
+				CatalogReader:       mgr.GetClient(),
+				MetadataReader:      mgr.GetCache(),
+				Config:              cfg,
+				KueueEnabled:        kueueActive,
+				EnabledIntegrations: enabledIntegrations,
+				TrustedSAPrefixes:   trustedPrefixes,
+				IdentityNamespaces:  identityNamespaces,
+				SecretCacheEnabled:  secretCacheEnabled,
+			},
+		})
+		ws.Register("/mutate-workspace-scclabs-dev-v1alpha1-workspace", &admission.Webhook{
+			Handler: &wswebhook.WorkspaceMutator{
+				Client:     mgr.GetClient(),
+				Config:     cfg,
+				ShardCount: shardCount,
 			},
 		})
 		setupLog.Info("Registered admission webhooks", "port", effectiveWebhookPort)
@@ -482,23 +576,27 @@ func main() {
 	}
 }
 
-func buildManagerTrustedSAPrefixes(operatorNS, managerSAName, csv string) []string {
+func splitCSVList(csv string) []string {
+	if strings.TrimSpace(csv) == "" {
+		return nil
+	}
 	var out []string
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p != "" && !slices.Contains(out, p) {
-			out = append(out, p)
+	for part := range strings.SplitSeq(csv, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
 		}
 	}
-	if ns := strings.TrimSpace(operatorNS); ns != "" {
-		if sa := strings.TrimSpace(managerSAName); sa != "" {
-			add("system:serviceaccount:" + ns + ":" + sa)
-		} else {
-			add("system:serviceaccount:" + ns + ":")
-		}
+	return out
+}
+
+func parseCSVSet(csv string) map[string]bool {
+	items := splitCSVList(csv)
+	if len(items) == 0 {
+		return nil
 	}
-	for p := range strings.SplitSeq(csv, ",") {
-		add(p)
+	out := make(map[string]bool, len(items))
+	for _, s := range items {
+		out[strings.ToLower(s)] = true
 	}
 	return out
 }

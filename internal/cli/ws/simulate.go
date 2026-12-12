@@ -24,7 +24,6 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -39,7 +38,7 @@ type SimulateOptions struct {
 	RDMA          bool
 	Guaranteed    int32
 	GuaranteedSet bool
-	// Output is "", "table", or "json" (--json is shorthand for json).
+	// Output is "", "table", "json", or "yaml" (--json is shorthand for json).
 	Output string
 }
 
@@ -101,7 +100,7 @@ func (s *Service) Simulate(ctx context.Context, opts SimulateOptions) error {
 	case outputFormatJSON, outputFormatYAML:
 		return writeStructuredOutput(s.out(), strings.ToLower(strings.TrimSpace(opts.Output)), report)
 	default:
-		return fmt.Errorf("unsupported output format %q: expected table or json", opts.Output)
+		return fmt.Errorf("unsupported output format %q: expected table, json, or yaml", opts.Output)
 	}
 }
 
@@ -115,8 +114,7 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	if opts.Guaranteed < 0 {
 		return nil, fmt.Errorf("--guaranteed must be >= 0 (got %d)", opts.Guaranteed)
 	}
-	ctrlClient, err := s.requireCtrlClient()
-	if err != nil {
+	if _, err := s.requireCoreClient(); err != nil {
 		return nil, err
 	}
 	cfg, err := s.loadPlatformConfig(ctx)
@@ -133,25 +131,33 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	if err != nil {
 		return nil, fmt.Errorf("list Nodes: %w", err)
 	}
-	var poolList v1.ResourcePoolList
-	if err := ctrlClient.List(ctx, &poolList); err != nil && !meta.IsNoMatchError(err) {
+	poolList, err := s.listResourcePools(ctx)
+	if err != nil && !isResourceMissingErr(err) {
 		return nil, fmt.Errorf("list ResourcePools: %w", err)
 	}
-	var wsList v1.WorkspaceList
-	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
+	var poolItems []v1.ResourcePool
+	if poolList != nil {
+		poolItems = poolList.Items
+	}
+	wsList, err := s.listWorkspaces(ctx)
+	if err != nil && !isResourceMissingErr(err) {
 		return nil, fmt.Errorf("list Workspaces: %w", err)
+	}
+	var wsItems []v1.Workspace
+	if wsList != nil {
+		wsItems = wsList.Items
 	}
 
 	idx := -1
-	for i := range wsList.Items {
-		if wsList.Items[i].Name == ws.Name {
+	for i := range wsItems {
+		if wsItems[i].Name == ws.Name {
 			idx = i
 			break
 		}
 	}
 	existingQueue := ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil
 
-	gpuModel, err := resolveSimulatedGPUModel(opts, ws, poolList.Items)
+	gpuModel, err := resolveSimulatedGPUModel(opts, ws, poolItems)
 	if err != nil {
 		return nil, err
 	}
@@ -166,18 +172,19 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	optsCap := capacity.ClusterCapacityOptions{
 		DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
 		ComputeConfig:        cfg.Compute,
+		ResourcePoolConfig:   cfg.ResourcePool,
 		GPUResources:         cfg.GPU.ResourceNames,
 	}
-	before := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolList.Items, wsList.Items)
+	before := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolItems, wsItems)
 
 	changed := simulateWorkspace(ws, gpuModel, opts.RDMA, guaranteed)
-	afterWS := slices.Clone(wsList.Items)
+	afterWS := slices.Clone(wsItems)
 	if idx >= 0 {
 		afterWS[idx] = changed
 	} else {
 		afterWS = append(afterWS, changed)
 	}
-	after := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolList.Items, afterWS)
+	after := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolItems, afterWS)
 
 	flavorName := naming.FlavorName(gpuModel, opts.RDMA)
 	report := &SimulateReport{
@@ -192,7 +199,7 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 		After:          simulateSnapshot(after, flavorName),
 	}
 	report.Changes = simulateChanges(report.Before.TargetFlavor, report.After.TargetFlavor)
-	report.Warnings = simulateWarnings(ws, existingQueue, guaranteed, report)
+	report.Warnings = simulateWarnings(&changed, existingQueue, guaranteed, report)
 	return report, nil
 }
 
@@ -285,7 +292,6 @@ func simulateWorkspace(ws *v1.Workspace, gpuModel string, rdma bool, guaranteed 
 			GPUs:     guaranteed,
 		})
 	}
-	out.Status.Conditions = nil
 	return out
 }
 
@@ -357,7 +363,11 @@ func simulateWarnings(ws *v1.Workspace, existing bool, guaranteed int32, report 
 	}
 	if isWorkspaceEffectivelySuspended(ws) {
 		warnings = append(warnings, fmt.Sprintf(
-			"Workspace %q is suspended: its guarantees do not reserve capacity until resumed", ws.Name))
+			"Workspace %q is suspended: its guaranteed quotas still reserve cohort capacity while suspended", ws.Name))
+	}
+	if capacity.IsInactiveWorkspaceForReservations(ws) {
+		warnings = append(warnings, fmt.Sprintf(
+			"Workspace %q is currently inactive for capacity reservations (terminating or failed namespace admission); its quotas do not reserve capacity until resolved", ws.Name))
 	}
 	if guaranteed == 0 {
 		warnings = append(warnings, "guaranteedGPUs=0 keeps the family purely elastic (no protected quota)")

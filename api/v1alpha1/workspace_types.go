@@ -141,6 +141,7 @@ const (
 type WorkspaceReservedQuota struct {
 	// gpuModel is the normalized accelerator family slug (e.g. "h800", "5090", "cpu").
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
 	GPUModel string `json:"gpuModel"`
 	// rdma distinguishes RDMA-capable fabric nodes from non-RDMA nodes.
 	// +optional
@@ -157,6 +158,7 @@ type WorkspaceReservedQuota struct {
 // WorkspaceReservedQueueSpec configures the pre-paid guaranteed queue ("reserved").
 // +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="reserved.maxExecutionTime must be a positive duration of at least 1s"
 // +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && !self.enabled && has(self.quotas) && size(self.quotas) > 0)",message="reserved.quotas cannot be configured when reserved.enabled is false"
+// +kubebuilder:validation:XValidation:rule="!has(self.quotas) || self.quotas.all(q, self.quotas.exists_one(x, x.gpuModel.lowerAscii() == q.gpuModel.lowerAscii() && (has(x.rdma) ? x.rdma : false) == (has(q.rdma) ? q.rdma : false)))",message="reserved.quotas must not contain duplicate (gpuModel, rdma) entries"
 type WorkspaceReservedQueueSpec struct {
 	// enabled controls whether this workspace receives a managed "reserved" queue.
 	// When nil, defaults to true whenever quotas is non-empty, and false otherwise.
@@ -213,7 +215,7 @@ type WorkspaceElasticQueueSpec struct {
 // WorkspaceComputeSpec groups all three orthogonal Kueue compute-queue tiers of a Workspace:
 // reserved (pre-paid guaranteed), ondemand (post-paid full-price elastic), and spot (post-paid preemptible).
 // +kubebuilder:validation:XValidation:rule="!(has(self.reserved) && has(self.reserved.enabled) && !self.reserved.enabled && has(self.ondemand) && has(self.ondemand.enabled) && !self.ondemand.enabled && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)",message="at least one of reserved, ondemand, or spot queue must be enabled"
-// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'reserved' && has(self.reserved) && (!has(self.reserved.enabled) ? (has(self.reserved.quotas) && size(self.reserved.quotas) > 0) : self.reserved.enabled)) || (self.defaultQueue == 'ondemand' && (!has(self.ondemand) || !has(self.ondemand.enabled) || self.ondemand.enabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="defaultQueue must select an enabled reserved, ondemand, or spot queue"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'reserved' && (!has(self.reserved) || !has(self.reserved.enabled) || self.reserved.enabled)) || (self.defaultQueue == 'ondemand' && (!has(self.ondemand) || !has(self.ondemand.enabled) || self.ondemand.enabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="defaultQueue must not select an explicitly disabled queue"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="maxExecutionTime must be a positive duration of at least 1s"
 type WorkspaceComputeSpec struct {
 	// defaultQueue selects the LocalQueue automatically injected onto workloads
@@ -261,9 +263,9 @@ type WorkspaceComputeSpec struct {
 	// spot configures the post-paid preemptible opportunistic queue ("spot").
 	// +optional
 	Spot *WorkspaceElasticQueueSpec `json:"spot,omitempty"`
-	// defaultJobTTLSecondsAfterFinished is projected to the Namespace label
-	// workspace.scclabs.dev/default-job-ttl so the mutating webhook can default
-	// batch/v1 Job spec.ttlSecondsAfterFinished without CRD lookups (minimum 60).
+	// defaultJobTTLSecondsAfterFinished sets the default batch/v1 Job
+	// spec.ttlSecondsAfterFinished injected by the mutating webhook from the cached
+	// Workspace object (minimum 60, maximum 2592000).
 	// +kubebuilder:validation:Minimum=60
 	// +kubebuilder:validation:Maximum=2592000
 	// +optional
@@ -282,6 +284,8 @@ const (
 
 // WorkspaceNetworkSpec configures network isolation, outbound egress, and gateway access mode.
 // +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0))",message="egressAllowCIDRs and egressAllowDomains must be empty when egressMode is DenyAll"
+// +kubebuilder:validation:XValidation:rule="!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns, !(ns in ['kube-system', 'kube-public', 'kube-node-lease', 'workspace-system']))",message="egressAllowNamespaces must not include reserved system namespaces"
+// +kubebuilder:validation:XValidation:rule="!has(self.ingressAllowNamespaces) || self.ingressAllowNamespaces.all(ns, !(ns in ['kube-system', 'kube-public', 'kube-node-lease', 'workspace-system']))",message="ingressAllowNamespaces must not include reserved system namespaces"
 type WorkspaceNetworkSpec struct {
 	// isolateCrossWorkspace blocks east-west traffic between distinct Workspaces (defaults to true when nil).
 	// +optional
@@ -325,9 +329,10 @@ type WorkspaceNetworkSpec struct {
 	// when a referenced egressProfile defines an httpProxy endpoint.
 	// +optional
 	InjectProxy *bool `json:"injectProxy,omitempty"`
-	// gatewayAccessMode controls whether this workspace accepts Shared gateways (default) or Dedicated gateways.
+	// gatewayAccessMode controls whether this workspace accepts Shared gateways (default when unset)
+	// or Dedicated gateways. It intentionally carries no OpenAPI default so WorkspaceTemplate
+	// defaults are not overwritten before template merging.
 	// +kubebuilder:validation:Enum=Shared;Dedicated
-	// +kubebuilder:default=Shared
 	// +optional
 	GatewayAccessMode string `json:"gatewayAccessMode,omitempty"`
 }
@@ -345,8 +350,8 @@ const (
 
 // NamespaceMetadataSpec declares custom labels and annotations propagated to the
 // Workspace's managed Kubernetes Namespace.
-// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/') && !k.startsWith('imgbuild.scclabs.dev/') && !k.startsWith('gateway.scclabs.dev/'))",message="namespaceMetadata.labels must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev, imgbuild.scclabs.dev, or gateway.scclabs.dev keys"
-// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/') && !k.startsWith('imgbuild.scclabs.dev/') && !k.startsWith('gateway.scclabs.dev/'))",message="namespaceMetadata.annotations must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev, imgbuild.scclabs.dev, or gateway.scclabs.dev keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/'))",message="namespaceMetadata.labels must not use reserved workspace, pod-security, kubernetes.io, or k8s.io keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/'))",message="namespaceMetadata.annotations must not use reserved workspace, pod-security, kubernetes.io, or k8s.io keys"
 type NamespaceMetadataSpec struct {
 	// labels are custom labels merged onto the Workspace's managed Namespace.
 	// +optional
@@ -392,6 +397,7 @@ type WorkspaceAppliedTemplateStatus struct {
 // WorkspaceSpec defines the desired state of Workspace.
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__) || oldSelf.__namespace__ == self.__namespace__)",message="spec.namespace is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace) == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)",message="spec.adoptExistingNamespace is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue) || self.compute.defaultQueue != 'reserved' || (has(self.compute.reserved) && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas) && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))",message="defaultQueue 'reserved' requires an enabled reserved queue (or a templateRef providing one)"
 type WorkspaceSpec struct {
 	// displayName is shown in the UI.
 	// +optional
@@ -402,7 +408,6 @@ type WorkspaceSpec struct {
 	// +optional
 	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:XValidation:rule="!self.endsWith('-build')",message="spec.namespace must not end with reserved '-build' suffix"
 	Namespace string `json:"namespace,omitempty"`
 	// adoptExistingNamespace explicitly permits adopting a pre-existing Namespace
 	// that does not carry workspace.scclabs.dev/name. Adopted namespaces preserve
@@ -458,6 +463,8 @@ type WorkspaceSpec struct {
 	EnforceSecurityPolicy *bool `json:"enforceSecurityPolicy,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
 	// purged, unless a volume sets its own expiry. Defaults to the platform setting.
+	// Deprecated: prefer spec.namespaceMetadata.annotations for external volume-retention policies;
+	// retained in v1alpha1 for backward compatibility.
 	// +optional
 	TrashRetention *metav1.Duration `json:"trashRetention,omitempty"`
 	// deletionPolicy defaults to Retain.
@@ -542,7 +549,7 @@ const (
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name) <= 40 && !self.metadata.name.endsWith('-build')",message="workspace name must be a DNS label of at most 40 characters and must not end with '-build'"
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && size(self.metadata.name) <= 40",message="workspace name must be a DNS label of at most 40 characters"
 
 // Workspace is a tenant boundary: a labelled namespace with on-demand storage/freeze ResourceQuota,
 // network isolation, and Kueue queues.

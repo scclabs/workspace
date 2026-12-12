@@ -3,13 +3,18 @@
 {{- $defaultITPolicy := (((.Values.platform | default dict).config | default dict).instanceTypes | default dict).defaultPolicy | default "Optional" }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "devbox-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $cniPrefixesCEL := include "workspace.cniAnnotationPrefixesCEL" . }}
+{{- $blockedSecretsCEL := include "workspace.blockedPodSecretNamesCEL" . }}
+{{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
+{{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
 {{- $hardeningActions := (include "workspace.hardeningPolicyActionsData" . | fromJson).items }}
 {{- /*
 Requires every DevBox in a Strict Workspace namespace to carry an InstanceType
-and a Kueue queue, while forbidding single-Pod DevBoxes from requesting RDMA or
-forging protected CNI/Spiderpool/helper/gateway/platform metadata on CREATE or UPDATE.
-Only rendered when integrations.devbox.enabled=true.
+and a Kueue queue, while forbidding single-Pod DevBoxes from requesting RDMA,
+forging protected CNI/helper/gateway/platform metadata, or mounting hostPath /
+reserved platform Secrets via spec.extraVolumes. Only rendered when
+integrations.devbox.enabled=true.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -31,6 +36,10 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
@@ -78,15 +87,16 @@ spec:
       variables.isTrustedController || (
         !(has(object.metadata.labels) && (
           object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper' ||
+          object.metadata.labels[?'workspace.scclabs.dev/workload-role'].orValue('') == 'helper' ||
           object.metadata.labels.exists(k,
-            k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') ||
-            k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/') ||
+            [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+            k.startsWith('security.workspace.scclabs.dev/') ||
             k.startsWith('gateway.scclabs.dev/')))) &&
         !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
-          k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') ||
-          k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/') ||
+          [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+          k.startsWith('security.workspace.scclabs.dev/') ||
           k.startsWith('gateway.scclabs.dev/'))))
-    message: "devbox.scclabs.dev/workload-role=helper and CNI/Spiderpool/security.workspace.scclabs.dev/*/gateway.scclabs.dev/* metadata cannot be set on DevBoxes by tenant callers"
+    message: "helper workload-role and CNI/security.workspace.scclabs.dev/*/gateway.scclabs.dev/* metadata cannot be set on DevBoxes by tenant callers"
     reason: Forbidden
   {{- if ne $adm.forbidDevBoxExplicitResources false }}
   - expression: "variables.instanceTypeOptional || !variables.hasResources || (!variables.isCreate && variables.hadResources)"
@@ -100,7 +110,8 @@ spec:
 {{- /*
 Hardens DevBox CR admission against confused-deputy bypass through the trusted
 devbox-system controller: enforces kueue.x-k8s.io/* allowlist, blocks pool and
-system tolerations, rejects unauthorized RDMA/MIG device resources, and (when
+system tolerations, rejects unauthorized RDMA/MIG device resources, blocks
+hostPath and reserved/platform Secret mounts in spec.extraVolumes, and (when
 integrations.overlayNRI.enabled=true) blocks overlay.nri.scclabs.dev/* annotations.
 Bound separately with admissionPolicy.hardeningPolicyActions for canary rollout.
 */}}
@@ -124,6 +135,10 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
@@ -155,7 +170,7 @@ spec:
   - expression: >-
       !has(object.spec.tolerations) || object.spec.tolerations.all(t,
         !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') &&
-        !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/tidal-draining', 'workspace.scclabs.dev/node-warming']) &&
+        !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/node-warming']) &&
         (!(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')) ||
          variables.isKueueController ||
          (!variables.isCreate && has(oldObject.spec.tolerations) && oldObject.spec.tolerations.exists(ot, ot == t))))
@@ -165,10 +180,18 @@ spec:
       !has(object.spec.resources) ||
       (!variables.isCreate && has(oldObject.spec.resources) && oldObject.spec.resources == object.spec.resources) || (
         (!has(object.spec.resources.requests) || !object.spec.resources.requests.exists(r,
-          r.startsWith('nvidia.com/mig-') || r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce')) &&
+          r.startsWith('nvidia.com/mig-') || r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce'{{- if $rdmaResCEL }} || r in [{{ $rdmaResCEL }}]{{- end }})) &&
         (!has(object.spec.resources.limits) || !object.spec.resources.limits.exists(r,
-          r.startsWith('nvidia.com/mig-') || r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce')))
+          r.startsWith('nvidia.com/mig-') || r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce'{{- if $rdmaResCEL }} || r in [{{ $rdmaResCEL }}]{{- end }})))
     message: "DevBox spec.resources cannot request MIG or RDMA extended device resources"
+    reason: Forbidden
+  - expression: >-
+      !has(dyn(object.spec).extraVolumes) || dyn(object.spec).extraVolumes.all(v,
+        !has(v.hostPath) &&
+        !(has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || v.secret.secretName.endsWith('-webhook-server-cert') || v.secret.secretName.endsWith('-metrics-server-cert'))) &&
+        !(has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
+          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || s.secret.name.endsWith('-webhook-server-cert') || s.secret.name.endsWith('-metrics-server-cert')))))
+    message: "DevBox spec.extraVolumes cannot use hostPath or reference reserved/platform certificate Secrets"
     reason: Forbidden
   {{- if $overlayNRI }}
   - expression: >-

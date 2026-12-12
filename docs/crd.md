@@ -4,8 +4,8 @@
 | --- | --- | --- | --- | --- |
 | `InstanceType` | `it` | Cluster | 无（静态目录，CEL 准入校验） | 可选算力切片：CPU、内存、多厂商 GPU / 受控 MIG、RDMA（受限 CNI 注解白名单）、nodeSelector、容忍度（Tier 0 可写） |
 | `ResourcePool` | `rp` | Cluster | 有 | 物理硬件池归组、污点权属、N+1 热备、Kueue TAS 拓扑声明、动态容量与 `freeGPUBuckets`/有界 `nodeSlots` 统计（Tier 0 可写） |
-| `Workspace` | `ws` | Cluster | 有 | 唯一租户治理边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 按需进程内投影 `network` / `quota` / `compute`（`reserved`/`ondemand`/`spot` 三层队列） / `storagePools` 白名单 + 共享资源同步 + 托管 RoleBinding 过期清理与冻结 |
-| `WorkspaceTemplate` | `wst` | Cluster | 无（Tier 0 模板目录，CEL 准入校验） | Tier 0 预置模板：`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`，供 `Workspace.spec.templateRef` 创建时 `Once` 合并（Tier 1 只读） |
+| `Workspace` | `ws` | Cluster | 有 | 唯一租户治理边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 按需进程内投影 `network` / `quota` / `compute`（`reserved`/`ondemand`/`spot` 三层队列） / `storagePools` 白名单 + 共享资源同步 + 托管 RoleBinding 过期清理与无损冻结/恢复 |
+| `WorkspaceTemplate` | `wst` | Cluster | 无（Tier 0 模板目录，CEL 准入校验） | Tier 0 预置模板：`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`，在 `Workspace` 创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
 
 ---
 
@@ -15,8 +15,8 @@
 
 - `cpu`/`memory` 必须大于 0；
 - `gpuModel` 与 `gpu > 0` 必须成对出现（`gpu > 0` 时必填 `gpuModel`，填写 `gpuModel` 时必须 `gpu > 0`）；
-- **多厂商 GPU 与 RDMA 资源校验**：`gpuModel` 可为型号短名（如 `h800`）或含 `/` 的多厂商/受控 MIG 扩展资源名（如 `amd.com/gpu`、`huawei.com/Ascend910`、`nvidia.com/mig-1g.5gb`）；`rdma.resources` 必须至少包含一个正的扩展资源，且 CEL 禁止覆盖 `cpu`/`memory`/`ephemeral-storage`/`nvidia.com/gpu`/`amd.com/gpu`/`huawei.com/Ascend*` 或 `nvidia.com/mig-*`；
-- **RDMA 注解白名单**：`rdma.annotations` 仅在 `mode: Multus` 时允许且必填，且仅放行精确键 `k8s.v1.cni.cncf.io/networks` 及非静态 IP 的 `ipam.spidernet.io/*`（禁止 `ipam.spidernet.io/ip` 与 `ipam.spidernet.io/ips`）。
+- **多厂商 GPU 与 RDMA 资源校验**：`gpuModel` 可为型号短名（如 `h800`）或含 `/` 的多厂商/受控 MIG 扩展资源名（如 `amd.com/gpu`、`huawei.com/Ascend910`、`nvidia.com/mig-1g.5gb`）；`rdma.resources` 必须至少包含一个正的扩展资源，且 CEL 与平台校验禁止覆盖 `cpu`/`memory`/`ephemeral-storage` 或任何加速卡资源名；
+- **RDMA 模式与注解**：`rdma.mode` 默认为 `IB`；当使用 `mode: Multus` 时 `rdma.annotations` 必填且必须遵守平台允许的 CNI/IPAM 注解前缀与静态 IP 禁用清单。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -31,11 +31,11 @@ spec:
   gpuModel: h800                   # 多厂商或受控 MIG 可直接写扩展资源名，如 amd.com/gpu、nvidia.com/mig-1g.5gb
   ephemeralStorage: 1Ti
   rdma:
-    mode: Multus                   # Multus（RoCE + Spiderpool）| IB
+    mode: Multus                   # IB（默认）| Multus
     resources:
       rdma/hca: "1"
     annotations:
-      k8s.v1.cni.cncf.io/networks: spiderpool/hca
+      k8s.v1.cni.cncf.io/networks: kube-system/roce-net
   nodeSelector:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
@@ -45,9 +45,9 @@ spec:
       effect: NoSchedule
 ```
 
-**自动生成规则**：`NodeHardwareProbeReconciler` 发现计算节点后按 `cpu`/`memory` 扣除 `instanceTypes.reserved` 切片：
+**自动生成规则**：`NodeHardwareProbeReconciler` 发现计算节点后按 `cpu`/`memory` 扣除 `instanceTypes.reserved` 确定性切片：
 
-- GPU 节点：`gpu-<slug>-<n>x`，`n` 取 1、2、4…直到整机卡数；**RDMA 只挂在满卡规格上**，避免子切片独占整机 RDMA 设备；
+- GPU 节点：`gpu-<slug>-<n>x`，`n` 取 1、2、4…直到整机卡数；同组异构节点按保守最小可调度值聚合确保确定性；**RDMA 只挂在满卡规格上**，避免子切片独占整机 RDMA 设备；
 - **受控 MIG 规格**：由集群管理员手工声明 `spec.gpuModel: nvidia.com/mig-<profile>` 的 `InstanceType`，并在平台配置开启 `gpu.allowMIGInstanceTypes: true` 与 Webhook 后生效；
 - 纯 CPU 节点：`cpu-<c>c<mem>g`，CPU 取 2/4/8/16/32/64 与整机可用值。
 
@@ -69,12 +69,12 @@ spec:
   nodeSelector:
     workspace.scclabs.dev/gpu-model: h800
     workspace.scclabs.dev/rdma: "true"
-  hotSpareNodes: 1                # 可选；有保底承诺时默认继承 compute.defaultHotSpareNodes (1)，无保底时自动为 0
+  hotSpareNodes: 1                # 可选（0..10000）；有保底承诺时默认继承 compute.defaultHotSpareNodes (1)，无保底时自动为 0
   # topologyName: custom-topo     # 可选；引用已有外部 Kueue Topology，或覆盖 topologyLevels 投影出的 Topology 名称
   topologyLevels:                 # 可选；按从粗到细排列的节点拓扑标签键（最多 8 项），投影 Kueue Topology 用于 TAS
     - nvidia.com/superpod-su
     - kubernetes.io/hostname
-  taints:                         # 可选；由控制器施加到成员节点并同步至 Kueue ResourceFlavor 的污点列表
+  taints:                         # 可选；由控制器以乐观锁施加到成员节点并按专有池风味同步至 Kueue ResourceFlavor
     - key: workspace.scclabs.dev/pool
       value: h800-rdma
       effect: NoSchedule          # NoSchedule（默认）| PreferNoSchedule | NoExecute
@@ -82,6 +82,7 @@ spec:
     unhealthyNodeConditions:
       - type: GpuXidError
         status: "True"
+        # reason: XidFatal        # 可选；精确匹配 NodeCondition.Reason
     unhealthyNodeLabels:
       node.kubernetes.io/hardware-unhealthy: "true"
     autoTaintUnhealthy: false     # true 时自动打上 workspace.scclabs.dev/hardware-unhealthy:NoSchedule 污点
@@ -105,9 +106,9 @@ spec:
 
 ## Workspace
 
-唯一租户治理边界。名称必须是 DNS label 且不超过 40 字符（且不能以 `-build` 结尾）。
+唯一租户治理边界。名称必须是 DNS label 且不超过 40 字符。
 
-- **`spec.namespace` 不可变**：创建时可选指定目标 Namespace（默认 `<namespacePrefix><name>`），创建后通过 CEL 强制不可变。
+- **`spec.namespace` 不可变**：创建时可选指定目标 Namespace（默认 `<namespacePrefix><name>`），创建后固化并由 CEL 强制不可变。
 - **`spec.adoptExistingNamespace` 不可变**：设为 `true` 时非侵入式纳管存量 Namespace（保留既有 `default` SA 与 PSA 标签，删除 `Workspace` 时不删除 Namespace；仅集群管理员可设置）。
 - **按需模块化投影**：`spec.network`、`spec.quota`、`spec.compute` 为 `nil` 时不投影对应资源（从非空改为 `nil` 时自动清理对应托管资源）。
 
@@ -129,32 +130,37 @@ spec:
     annotations:
       owner: llm-team
 
-  resourcePools: []                 # 空表示不限；非空时队列只包含这些池提供的 Flavor
-  storagePools: [shared-vast-cs]    # 空表示不限；非空时其余 StorageClass 的 PVC 配额置 0
+  resourcePools: []                 # 空表示不限；非空时队列只包含这些池提供的 Flavor（含专有污点池隔离）
+  storagePools: [shared-vast-cs]    # 空表示不限；非空时其余 StorageClass 的 PVC 配额置 0（新增 StorageClass 自动刷新）
 
   compute:
-    defaultQueue: ondemand          # 默认注入队列：reserved | ondemand | spot
-    # defaultInstanceType: ""       # 可选兜底规格；同步到 Namespace 标签供 Webhook 读取
+    defaultQueue: ondemand          # 可选默认注入队列：reserved | ondemand | spot（省略时按 reserved -> ondemand -> spot 自动回退）
+    # defaultInstanceType: ""       # 可选兜底规格；由 Webhook 直接从本地缓存中的物化 Workspace 读取
     instanceTypePolicy: Optional    # Optional（默认）| Strict
     cohort: dept-llm                # 可选；挂入部门中间 Kueue Cohort（父级为 root-gpu-pool）
-    fairSharingWeight: 2            # 可选（1..10000）；Kueue Cohort 内 Fair Sharing 权重
+    fairSharingWeight: 2            # 可选（1..10000）；Kueue Cohort 内 Workspace 级 Fair Sharing 权重
     maxExecutionTime: 72h           # 可选（≥1s）；未单设队列上限时的兜底默认与上限最大执行时长
     defaultJobTTLSecondsAfterFinished: 86400  # 可选（60..2592000）；托管 Job 的 TTL 清理秒数
     reserved:                       # 预付费保底队列（borrowingLimit=0 绝不超支）
       # enabled: true               # 省略时 quotas 非空则默认 true
+      queueingStrategy: BestEffortFIFO # 可选：BestEffortFIFO（默认）| StrictFIFO
       maxExecutionTime: 168h
-      quotas:
+      quotas:                       # 归一化 (gpuModel, rdma) 必须唯一
         - gpuModel: h800
           rdma: true
           gpus: 8                   # NominalQuota，随时可夺回
           # lendingLimitGPUs: 0     # 省略=全额出借，0=独占
     ondemand:                       # 后付费全价弹性队列（nominalQuota=0）
       enabled: true                 # 潮汐纯 Spot 集群可设为 false
+      queueingStrategy: BestEffortFIFO # 可选：BestEffortFIFO（默认）| StrictFIFO
+      fairSharingWeight: 2          # 可选（1..10000）；覆盖该队列的 Fair Sharing 权重
       maxExecutionTime: 72h
       borrowLimitByFamily:          # Key 为硬件族名（kubectl ws capacity / kubectl get resourceflavors 查看）
         h800-rdma: 16
-    spot:                           # 后付费抢占式队列（nominalQuota=0，缺省 ws-spot）
+    spot:                           # 后付费抢占式队列（nominalQuota=0，缺省 ws-spot，平台默认 spotEnabled=false）
       enabled: true
+      queueingStrategy: BestEffortFIFO # 可选：BestEffortFIFO（默认）| StrictFIFO
+      fairSharingWeight: 1          # 可选（1..10000）；覆盖该队列的 Fair Sharing 权重
       maxExecutionTime: 12h
       borrowLimitByFamily:
         h800-rdma: 32
@@ -162,6 +168,9 @@ spec:
   quota:                            # 可选；全空且未 suspend/无 storagePools 时省略内部 ResourceQuota
     maxPods: 128
     maxStorage: 4Ti
+    # maxCPU: "64"                  # 可选；无 Kueue 或 Optional 模式下在 ResourceQuota 中强制限制 CPU 总量
+    # maxMemory: 512Gi              # 可选；无 Kueue 或 Optional 模式下在 ResourceQuota 中强制限制内存总量
+    # maxGPUs: 8                    # 可选；无 Kueue 或 Optional 模式下在 ResourceQuota 中强制限制 GPU 总量
     storageClasses:
       - storageClassName: shared-vast-cs
         storage: 2Ti
@@ -177,40 +186,39 @@ spec:
   network:
     isolateCrossWorkspace: true     # 默认 true
     ingressAllowNamespaces: [monitoring]
-    egressAllowNamespaces: [shared-datasets]
+    egressAllowNamespaces: [shared-datasets] # 系统保留命名空间（如 kube-system/workspace-system）禁止填入
     egressMode: Allowlist           # AllowAll（默认）| Allowlist | DenyAll
     egressAllowDomains: ["*.huggingface.co", "pypi.org"]
     egressAllowCIDRs: ["10.20.0.0/16", "fd00:10::/48"]
     egressDenyCIDRs: []
     egressProfiles: [pypi]          # 引用 workspace-platform 中定义的具名出口配置
     injectProxy: false
-    gatewayAccessMode: Shared       # Shared（默认）| Dedicated
+    gatewayAccessMode: Shared       # Shared（默认，合并模板后在控制器侧取默认）| Dedicated
 
   # syncSharedResources: true       # 默认新建 NS=true，纳管 NS=false
   # enforceSecurityPolicy: true     # 默认新建 NS=true，纳管 NS=false
 
-  templateRef:                      # 可选；引用 WorkspaceTemplate 一次性合并默认值（UPDATE 时不可变）
+  templateRef:                      # 可选；创建期一次性物化 WorkspaceTemplate 默认值到 Workspace.spec（UPDATE 时不可变）
     name: tier-llm
-    syncPolicy: Once
 
   lifecycle:                        # 可选；到期生命周期策略
-    freezeAccessOnExpiry: true      # 到期后冻结托管 Tier 2 RoleBinding
+    freezeAccessOnExpiry: true      # 到期后无损冻结托管 Tier 2 RoleBinding，延期后自动恢复
     gracePeriodAfterExpiry: 24h     # 到期后宽限期（≥1h）
 
   deletionProtection: true          # 可选；防删锁，Tier 1 可开启但不可关闭/移除
-  trashRetention: 168h              # 透传至 Namespace 注解，供外部回收站（如 voltrash）读取
+  trashRetention: 168h              # Deprecated：建议改用 namespaceMetadata.annotations；v1alpha1 周期内保留透传兼容
   deletionPolicy: Retain            # Retain（默认）| Delete
 ```
 
 **`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`TemplateResolved`、`Expired`、`RetentionExpired`。
 
-**`Workspace.spec.namespaceMetadata` 校验**：CEL 与控制器严格禁止键包含保留前缀或域名（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`gateway.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*`、`obs.scclabs.dev/*` 与 `imgbuild.scclabs.dev/*`）。
+**`Workspace.spec.namespaceMetadata` 校验**：CRD CEL 内置禁止 `workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 等核心保留前缀；控制器同时叠加校验 `workspace-platform` 中可配置的 `security.protectedMetadataPrefixes`（如内部生态预设中的 `gateway.scclabs.dev/`、`imgbuild.scclabs.dev/`、`obs.scclabs.dev/`）。
 
 ---
 
 ## WorkspaceTemplate
 
-集群级 Tier 0 模板目录（无控制器；Tier 1 `workspace-platform-client` 只读）。模板本身不创建任何资源，仅作为 `Workspace.spec.templateRef` 创建时的默认值来源：
+集群级 Tier 0 模板目录（无控制器、无 `status` 子资源；Tier 1 `workspace-platform-client` 只读）。模板本身不创建任何资源，仅作为 `Workspace.spec.templateRef` 创建期一次性物化继承的默认值来源：
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -237,6 +245,7 @@ spec:
       defaultJobTTLSecondsAfterFinished: 86400
       ondemand:
         enabled: true
+        queueingStrategy: BestEffortFIFO
       spot:
         enabled: true
         maxExecutionTime: 12h
@@ -248,6 +257,6 @@ spec:
       gracePeriodAfterExpiry: 24h
 ```
 
-**合并语义**：`Workspace.spec.templateRef.syncPolicy: Once` 仅在创建时合并一次，从不覆盖租户已显式设置的字段。`spec.templateRef` 在 `UPDATE` 阶段受 `adopt-scope-policy` 保护（Tier 1 不可改指向）。
+**物化合并语义**：创建携带 `spec.templateRef` 的 `Workspace` 时，`WorkspaceMutator`（及无 Webhook 时的 `WorkspaceReconciler` 兜底）将模板 `defaults` 一次性物化写回 `Workspace.spec` 并标记 `workspace.scclabs.dev/template-applied`，从不覆盖租户已显式设置的字段，保证 Webhook、Cohort、ResourcePool、防删 VAP 与 `kubectl-ws` 始终读取同一份完整 `Workspace.spec`。`spec.templateRef` 在 `UPDATE` 阶段受 `adopt-scope-policy` 保护（Tier 1 不可改指向）。
 
-> **说明**：多租户访问控制采用零 CRD 原生方案（`pkg/access` + `kubectl ws access`），监控、镜像构建（`<ns>-build`）与数据资产管理分别由独立项目承接。
+> **说明**：多租户访问控制采用纯 `client-go` 零 CRD 原生方案（`pkg/access` + `kubectl ws access`），监控、镜像构建与数据资产管理分别由独立项目承接。

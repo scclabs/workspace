@@ -22,6 +22,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -38,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -75,7 +77,7 @@ func assertWebhookMetricInc(t *testing.T, webhook, result, reason string, before
 	}
 }
 
-func newPlatformLoaderForTest(t *testing.T, s *runtime.Scheme, yamlData string) *platform.Loader {
+func newPlatformLoaderForTest(t *testing.T, s *runtime.Scheme, yamlData string) *platformloader.Loader {
 	t.Helper()
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -87,7 +89,7 @@ func newPlatformLoaderForTest(t *testing.T, s *runtime.Scheme, yamlData string) 
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(cm).Build()
-	return &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace}
+	return &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace}
 }
 
 func patchValueByPath(resp admission.Response, path string) (any, bool) {
@@ -114,10 +116,20 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "metrics-strict",
 			Labels: map[string]string{
-				naming.LabelWorkspace:                  "metrics-strict",
-				naming.LabelInstanceTypePolicy:         string(v1.InstanceTypePolicyStrict),
-				naming.LabelDefaultQueue:               naming.OndemandQueueName,
-				naming.LabelDefaultMaxExecTimeOnDemand: "3600",
+				naming.LabelWorkspace:          "metrics-strict",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
+	}
+	wsStrict := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "metrics-strict"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyStrict,
+				DefaultQueue:       naming.OndemandQueueName,
+				OnDemand: &v1.WorkspaceElasticQueueSpec{
+					MaxExecutionTime: &metav1.Duration{Duration: 3600 * time.Second},
+				},
 			},
 		},
 	}
@@ -127,7 +139,15 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 			Labels: map[string]string{
 				naming.LabelWorkspace:          "metrics-opt",
 				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
-				naming.LabelDefaultQueue:       naming.OndemandQueueName,
+			},
+		},
+	}
+	wsOpt := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "metrics-opt"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyOptional,
+				DefaultQueue:       naming.OndemandQueueName,
 			},
 		},
 	}
@@ -151,7 +171,7 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, nsOpt, nsUnmanaged, itCPU, itMIG).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, wsStrict, nsOpt, wsOpt, nsUnmanaged, itCPU, itMIG).Build()
 	devBoxCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n")
 	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), Config: devBoxCfg, KueueEnabled: true}
 	wm := &WorkloadMutator{Client: c, Config: devBoxCfg, KueueEnabled: true}
@@ -252,6 +272,7 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 			Containers: []corev1.Container{{
 				Name:  "c",
 				Image: "busybox",
+				Env:   []corev1.EnvVar{{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}},
 				SecurityContext: &corev1.SecurityContext{
 					Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}},
 				},
@@ -587,11 +608,23 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-timeout",
 			Labels: map[string]string{
-				naming.LabelWorkspace:                  "team-timeout",
-				naming.LabelInstanceTypePolicy:         string(v1.InstanceTypePolicyStrict),
-				naming.LabelDefaultQueue:               naming.OndemandQueueName,
-				naming.LabelDefaultMaxExecTimeOnDemand: "86400",
-				naming.LabelDefaultMaxExecTimeSpot:     "14400",
+				naming.LabelWorkspace:          "team-timeout",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-timeout"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyStrict,
+				DefaultQueue:       naming.OndemandQueueName,
+				OnDemand: &v1.WorkspaceElasticQueueSpec{
+					MaxExecutionTime: &metav1.Duration{Duration: 86400 * time.Second},
+				},
+				Spot: &v1.WorkspaceElasticQueueSpec{
+					MaxExecutionTime: &metav1.Duration{Duration: 14400 * time.Second},
+				},
 			},
 		},
 	}
@@ -605,7 +638,7 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 	webRS := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: "team-timeout"},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU, webRS).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU, webRS).Build()
 	wm := &WorkloadMutator{Client: c, KueueEnabled: true}
 	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true}
 
@@ -959,14 +992,24 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-spot-ceiling",
 			Labels: map[string]string{
-				naming.LabelWorkspace:              "team-spot-ceiling",
-				naming.LabelInstanceTypePolicy:     string(v1.InstanceTypePolicyStrict),
-				naming.LabelDefaultQueue:           naming.OndemandQueueName,
-				naming.LabelDefaultMaxExecTimeSpot: "14400",
+				naming.LabelWorkspace:          "team-spot-ceiling",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
 			},
 		},
 	}
-	cSpot := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpotOnlyCeiling, itCPU).Build()
+	wsSpotOnlyCeiling := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-spot-ceiling"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyStrict,
+				DefaultQueue:       naming.OndemandQueueName,
+				Spot: &v1.WorkspaceElasticQueueSpec{
+					MaxExecutionTime: &metav1.Duration{Duration: 14400 * time.Second},
+				},
+			},
+		},
+	}
+	cSpot := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpotOnlyCeiling, wsSpotOnlyCeiling, itCPU).Build()
 	wmSpot := &WorkloadMutator{Client: cSpot, KueueEnabled: true}
 	admitSpotUpdate := func(obj, oldObj map[string]any) admission.Response {
 		raw, _ := json.Marshal(obj)
@@ -1193,7 +1236,7 @@ func TestControlledMIGInstanceTypeSupport(t *testing.T) {
 	}
 	// Verify authoritative resource injection directly as well.
 	mutatedMIG := migPod.DeepCopy()
-	applyInstanceTypeToPod(mutatedMIG, itMIG, false)
+	applyInstanceTypeToPodSpec(&mutatedMIG.Spec, &mutatedMIG.Annotations, itMIG, false, true)
 	if q := mutatedMIG.Spec.Containers[0].Resources.Limits[corev1.ResourceName("nvidia.com/mig-1g.10gb")]; q.Value() != 1 {
 		t.Fatalf("expected nvidia.com/mig-1g.10gb=1 limit, got %+v", mutatedMIG.Spec.Containers[0].Resources.Limits)
 	}
@@ -1360,13 +1403,21 @@ func TestControlledMIGInstanceTypeSupport(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-mig-default",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "team-mig-default",
-				naming.LabelInstanceTypePolicy:  string(v1.InstanceTypePolicyStrict),
-				naming.LabelDefaultInstanceType: "gpu-mig-1g",
+				naming.LabelWorkspace:          "team-mig-default",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
 			},
 		},
 	}
-	cDefMIG := fake.NewClientBuilder().WithScheme(s).WithObjects(nsDefaultMIG, itMIG).Build()
+	wsDefaultMIG := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-mig-default"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy:  v1.InstanceTypePolicyStrict,
+				DefaultInstanceType: "gpu-mig-1g",
+			},
+		},
+	}
+	cDefMIG := fake.NewClientBuilder().WithScheme(s).WithObjects(nsDefaultMIG, wsDefaultMIG, itMIG).Build()
 	wmDefDisabled := &WorkloadMutator{Client: cDefMIG, Config: cfgDisabled}
 	defaultMIGDevBox := map[string]any{
 		"apiVersion": "devbox.scclabs.dev/v1alpha1",
@@ -1506,7 +1557,7 @@ gpu:
 			}
 
 			mutated := pod.DeepCopy()
-			applyInstanceTypeToPod(mutated, tc.it, false, "amd.com/gpu", "huawei.com/Ascend910", "cambricon.com/mlu")
+			applyInstanceTypeToPodSpec(&mutated.Spec, &mutated.Annotations, tc.it, false, true, "amd.com/gpu", "huawei.com/Ascend910", "cambricon.com/mlu")
 			if mutated.Spec.RuntimeClassName != nil {
 				t.Fatalf("expected nil RuntimeClassName for %s, got %q", tc.name, *mutated.Spec.RuntimeClassName)
 			}
@@ -1682,8 +1733,16 @@ func TestPodMutatorSyncsIntegerPriorityOnDefaultPriorityClass(t *testing.T) {
 			Name: "team-prio",
 			Labels: map[string]string{
 				naming.LabelWorkspace:          "team-prio",
-				naming.LabelDefaultQueue:       naming.OndemandQueueName,
 				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-prio"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:       naming.OndemandQueueName,
+				InstanceTypePolicy: v1.InstanceTypePolicyStrict,
 			},
 		},
 	}
@@ -1700,7 +1759,7 @@ func TestPodMutatorSyncsIntegerPriorityOnDefaultPriorityClass(t *testing.T) {
 	}
 
 	// Case 1: PriorityClass exists -> pre-filled priority=0 from built-in Priority mutator is updated to 1000.
-	cWithPC := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it, pcTrain).Build()
+	cWithPC := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it, pcTrain).Build()
 	pmWithPC := &PodMutator{Client: cWithPC, CatalogReader: cWithPC, Decoder: admission.NewDecoder(s), KueueEnabled: true}
 	zero := int32(0)
 	pod := &corev1.Pod{

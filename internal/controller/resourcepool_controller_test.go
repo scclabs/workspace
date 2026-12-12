@@ -28,7 +28,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,8 +39,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -170,26 +170,12 @@ var _ = Describe("ResourcePool Controller", Ordered, func() { // The auto-synthe
 		}, timeout, interval).Should(Succeed())
 	})
 
-	It("projects single-tier flavor, prunes legacy flavors, and respects external cordon", func() {
-		// Seed a legacy managed flavor to verify CohortProjectionReconciler prunes it.
-		legacyFlavor := &unstructured.Unstructured{Object: map[string]any{
-			"metadata": map[string]any{
-				"name":   "a100-ondemand",
-				"labels": map[string]any{naming.LabelManagedBy: naming.ManagedBy},
-			},
-			"spec": map[string]any{},
-		}}
-		legacyFlavor.SetGroupVersionKind(kf.ResourceFlavorGVK)
-		Expect(k8sClient.Create(ctx, legacyFlavor)).To(Succeed())
-
-		// Single-tier "a100" flavor is projected and legacy "a100-ondemand" is pruned.
+	It("projects single-tier flavor and respects external cordon", func() {
+		// Single-tier "a100" flavor is projected.
 		Eventually(func(g Gomega) {
 			rf := &unstructured.Unstructured{}
-			rf.SetGroupVersionKind(kf.ResourceFlavorGVK)
+			rf.SetGroupVersionKind(kueue.ResourceFlavorGVK)
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "a100"}, rf)).To(Succeed())
-			leg := &unstructured.Unstructured{}
-			leg.SetGroupVersionKind(kf.ResourceFlavorGVK)
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: "a100-ondemand"}, leg))).To(BeTrue())
 		}, timeout, interval).Should(Succeed())
 
 		// External system cordons rp-a100-1: controller drops capacity by 8 GPUs without overwriting Unschedulable.
@@ -226,8 +212,8 @@ var _ = Describe("ResourcePool Controller", Ordered, func() { // The auto-synthe
 
 func createGPUNode(name, product string) {
 	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{
-		naming.LabelGPUProduct: product,
-		naming.LabelGPUMemory:  "32768",
+		naming.LabelGPUProduct:  product,
+		"nvidia.com/gpu.memory": "32768",
 	}}}
 	Expect(k8sClient.Create(ctx, n)).To(Succeed())
 	// The hardware probe patches the node as soon as it appears, so write the
@@ -380,7 +366,7 @@ gpu:
 	rec := events.NewFakeRecorder(16)
 	r := &ResourcePoolReconciler{
 		Client:   c,
-		Config:   &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config:   &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 		Recorder: rec,
 	}
 	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: "pool-gcu"}}

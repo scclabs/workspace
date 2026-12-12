@@ -25,7 +25,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
-	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/internal/integration/cilium"
+	"github.com/scclabs/workspace/internal/integration/gateway"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/integration/multus"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -55,7 +58,8 @@ func TestParseControllers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !netOnly[NameNetwork] || !netOnly[NameQuota] || netOnly[NameWorkspace] || netOnly[NameQueue] {
+	// B6: enabling network/quota/queue automatically enables workspace so WorkspaceReconciler runs.
+	if !netOnly[NameNetwork] || !netOnly[NameQuota] || !netOnly[NameWorkspace] || netOnly[NameQueue] {
 		t.Errorf("unexpected controller map: %+v", netOnly)
 	}
 
@@ -101,7 +105,7 @@ func TestBuildManagerCacheOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := BuildManagerCacheOptions(all, true, "workspace-system", "workspace-accounts", "workspace-managers")
+	opts := BuildManagerCacheOptions(all, true, "workspace-system", "workspace-managers")
 	if opts.DefaultTransform == nil {
 		t.Fatal("expected DefaultTransform to be set")
 	}
@@ -160,10 +164,14 @@ func TestBuildManagerCacheOptions(t *testing.T) {
 	}
 
 	for _, gvk := range []schema.GroupVersionKind{
-		kf.CiliumNetworkPolicyGVK,
-		kf.MultiNetworkPolicyGVK,
-		kf.LocalQueueGVK,
-		kf.ClusterQueueGVK,
+		cilium.NetworkPolicyGVK,
+		multus.MultiNetworkPolicyGVK,
+		gateway.ReferenceGrantGVK,
+		kueue.LocalQueueGVK,
+		kueue.ClusterQueueGVK,
+		kueue.CohortGVK,
+		kueue.ResourceFlavorGVK,
+		kueue.TopologyGVK,
 	} {
 		bo, ok := gvkOpts[gvk]
 		if !ok {
@@ -173,7 +181,10 @@ func TestBuildManagerCacheOptions(t *testing.T) {
 			t.Fatalf("%s missing managed-by label selector, got %v", gvk, bo.Label)
 		}
 		if bo.Transform == nil {
-			t.Fatalf("%s missing status-stripping Transform", gvk)
+			t.Fatalf("%s missing Transform", gvk)
 		}
+	}
+	if bo, ok := gvkOpts[kueue.WorkloadGVK]; !ok || bo.Transform == nil {
+		t.Fatalf("expected WorkloadGVK with StripKueueWorkloadTransform, got %+v", bo)
 	}
 }

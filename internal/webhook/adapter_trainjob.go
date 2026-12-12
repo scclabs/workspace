@@ -23,8 +23,8 @@ func applyTrainJobAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloa
 	}
 	if !wctx.trusted {
 		if err := validateTrainJobOverridesAndPatches(
-			ctx, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec,
-			wctx.nsInfo, wctx.effectiveQueue, wctx.isKueueCaller, wctx.valOpts, wctx.cfg,
+			ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec,
+			wctx.nsInfo, wctx.effectiveQueue, wctx.isKueueCaller, wctx.valOpts, wctx.cfg, m.EnabledIntegrations,
 		); err != nil {
 			return false, false, err
 		}
@@ -217,7 +217,7 @@ func (m *WorkloadMutator) validateOptionalTrainJob(
 
 func validateTrainJobOverridesAndPatches(
 	ctx context.Context,
-	catReader, apiReader client.Reader,
+	metaReader, catReader, apiReader client.Reader,
 	namespace string,
 	specRaw json.RawMessage,
 	nsInfo *admissionNamespaceInfo,
@@ -225,6 +225,7 @@ func validateTrainJobOverridesAndPatches(
 	isKueueCaller bool,
 	valOpts tenantPodValidateOpts,
 	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
 ) error {
 	if !isNonNullJSON(specRaw) {
 		return nil
@@ -244,14 +245,14 @@ func validateTrainJobOverridesAndPatches(
 		if err := json.Unmarshal(spec.RuntimePatches, &patches); err != nil {
 			return fmt.Errorf("read spec.runtimePatches: %w", err)
 		}
-		if err := validateTrainJobRuntimePatchesSlice(ctx, catReader, apiReader, namespace, patches, effectiveQueue, valOpts, cfg); err != nil {
+		if err := validateTrainJobRuntimePatchesSlice(ctx, metaReader, catReader, apiReader, namespace, patches, effectiveQueue, valOpts, cfg, enabledIntegrations); err != nil {
 			return err
 		}
 	}
 	for idx := range spec.PodTemplateOverrides {
 		ov := &spec.PodTemplateOverrides[idx]
 		ovScope := "spec.podTemplateOverrides[" + strconv.Itoa(idx) + "]"
-		if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, ov.Metadata.Labels, ov.Metadata.Annotations, valOpts.preservedProtected, cfg); err != nil {
+		if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, ov.Metadata.Labels, ov.Metadata.Annotations, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
 			return err
 		}
 		if valOpts.kueueEnabled && !isKueueCaller {
@@ -279,7 +280,7 @@ func validateTrainJobOverridesAndPatches(
 		if err := json.Unmarshal(ov.Spec, &ps); err != nil {
 			return fmt.Errorf("unmarshal podTemplateOverrides spec: %w", err)
 		}
-		if err := validateTenantPodTemplateSpec(&ps, valOpts); err != nil {
+		if err := validateTenantPodTemplateSpec(&ps, valOpts, cfg); err != nil {
 			return err
 		}
 		var configuredRDMA corev1.ResourceList
@@ -292,7 +293,7 @@ func validateTrainJobOverridesAndPatches(
 		if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &ps, false, false); err != nil {
 			return err
 		}
-		if err := validatePodSecretAndEnvRefs(ctx, catReader, apiReader, namespace, &ps); err != nil {
+		if err := validatePodSecretAndEnvRefs(ctx, metaReader, catReader, apiReader, namespace, &ps, cfg); err != nil {
 			return err
 		}
 	}
@@ -301,19 +302,20 @@ func validateTrainJobOverridesAndPatches(
 
 func validateTrainJobRuntimePatchesSlice(
 	ctx context.Context,
-	catReader, apiReader client.Reader,
+	metaReader, catReader, apiReader client.Reader,
 	namespace string,
 	patches []any,
 	effectiveQueue string,
 	valOpts tenantPodValidateOpts,
 	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
 ) error {
-	secVal := newSecretEnvValidator(catReader, apiReader, namespace)
+	secVal := newSecretEnvValidator(metaReader, catReader, apiReader, namespace, cfg)
 	var walk func(v any, curPath string) error
 	walk = func(v any, curPath string) error {
 		switch t := v.(type) {
 		case map[string]any:
-			if err := validateRuntimePatchMap(ctx, secVal, t, curPath, effectiveQueue, valOpts, cfg); err != nil {
+			if err := validateRuntimePatchMap(ctx, secVal, t, curPath, effectiveQueue, valOpts, cfg, enabledIntegrations); err != nil {
 				return err
 			}
 			for k, child := range t {
@@ -345,11 +347,12 @@ func validateRuntimePatchMap(
 	effectiveQueue string,
 	valOpts tenantPodValidateOpts,
 	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
 ) error {
 	if err := validateRuntimePatchScalarFields(m, curPath, effectiveQueue, valOpts.kueueEnabled); err != nil {
 		return err
 	}
-	if err := validateRuntimePatchMetaMaps(m, curPath, valOpts.preservedProtected, cfg); err != nil {
+	if err := validateRuntimePatchMetaMaps(m, curPath, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
 		return err
 	}
 	return validateRuntimePatchNestedFields(ctx, secVal, m, curPath, valOpts, cfg)
@@ -412,7 +415,7 @@ func validateRuntimePatchBoolAndStringScalars(m map[string]any, curPath string) 
 	return nil
 }
 
-func validateRuntimePatchMetaMaps(m map[string]any, curPath string, preserved map[protectedMetaKey]string, cfg *platform.Config) error {
+func validateRuntimePatchMetaMaps(m map[string]any, curPath string, preserved map[protectedMetaKey]string, cfg *platform.Config, enabledIntegrations map[string]bool) error {
 	for _, metaField := range []string{"labels", "annotations"} {
 		raw, ok := m[metaField]
 		if !ok || raw == nil {
@@ -436,11 +439,11 @@ func validateRuntimePatchMetaMaps(m map[string]any, curPath string, preserved ma
 		}
 		scope := strings.TrimSuffix(curPath, ".metadata")
 		if metaField == "labels" {
-			if err := rejectProtectedMetadata("TrainJobRuntimePatch", scope, strMap, nil, preserved, cfg); err != nil {
+			if err := rejectProtectedMetadata("TrainJobRuntimePatch", scope, strMap, nil, preserved, cfg, enabledIntegrations); err != nil {
 				return err
 			}
 		} else {
-			if err := rejectProtectedMetadata("TrainJobRuntimePatch", scope, nil, strMap, preserved, cfg); err != nil {
+			if err := rejectProtectedMetadata("TrainJobRuntimePatch", scope, nil, strMap, preserved, cfg, enabledIntegrations); err != nil {
 				return err
 			}
 		}
@@ -504,19 +507,19 @@ func validateRuntimePatchNestedFields(
 			return err
 		}
 	}
-	if err := validateRuntimePatchSecuritySubfields(m, curPath); err != nil {
+	if err := validateRuntimePatchSecuritySubfields(m, curPath, cfg); err != nil {
 		return err
 	}
-	return validateRuntimePatchEnvFields(ctx, secVal, m, curPath)
+	return validateRuntimePatchEnvFields(ctx, secVal, m, curPath, cfg)
 }
 
-func validateRuntimePatchSecuritySubfields(m map[string]any, curPath string) error {
+func validateRuntimePatchSecuritySubfields(m map[string]any, curPath string, cfg *platform.Config) error {
 	if raw, ok := m["securityContext"]; ok && raw != nil {
 		b, err := json.Marshal(raw)
 		if err != nil {
 			return fmt.Errorf("marshal %s.securityContext: %w", curPath, err)
 		}
-		if err := validateRawSecurityContext(curPath+".securityContext", b); err != nil {
+		if err := validateRawSecurityContext(curPath+".securityContext", b, cfg); err != nil {
 			return err
 		}
 	}
@@ -542,12 +545,13 @@ func validateRuntimePatchEnvFields(
 	secVal *secretEnvValidator,
 	m map[string]any,
 	curPath string,
+	cfg *platform.Config,
 ) error {
 	if env, found, err := decodeNestedPatchField[[]corev1.EnvVar](m, "env", curPath); err != nil {
 		return err
 	} else if found {
 		for i := range env {
-			if isForbiddenNVIDIAEnvName(env[i].Name) {
+			if isForbiddenAcceleratorEnvVar(env[i], cfg) {
 				return fmt.Errorf("%s.env %q is forbidden in TrainJob runtimePatches", curPath, env[i].Name)
 			}
 		}

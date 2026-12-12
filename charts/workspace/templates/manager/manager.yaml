@@ -1,24 +1,23 @@
 {{- $mgr := .Values.manager | default dict }}
-{{- if or (not (hasKey $mgr "enabled")) $mgr.enabled }}
+{{- if eq (include "workspace.managerEnabled" .) "true" }}
+{{- $mode := include "workspace.managerMode" . }}
+{{- $dedicatedWebhook := eq (include "workspace.webhookDedicated" .) "true" }}
+{{- $effectiveMode := $mode }}
+{{- if $dedicatedWebhook }}
+{{-   $effectiveMode = "controller" }}
+{{- end }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
-{{- $wsEnabled := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
+{{- $managerRunsWebhook := and $webhookEnabled (not $dedicatedWebhook) }}
 {{- $rpEnabled := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
+{{- $enabledIntegrations := include "workspace.enabledIntegrationsCSV" . }}
 {{- $metrics := .Values.metrics | default dict }}
-{{- $metricsEnabled := true }}
-{{- if and (hasKey $metrics "enabled") (not (kindIs "invalid" $metrics.enabled)) }}
-{{-   $metricsEnabled = $metrics.enabled }}
-{{- end }}
-{{- $metricsSecure := true }}
-{{- if and (hasKey $metrics "secure") (not (kindIs "invalid" $metrics.secure)) }}
-{{-   $metricsSecure = $metrics.secure }}
-{{- end }}
+{{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
+{{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
 {{- $cm := .Values.certManager | default dict }}
-{{- $metricsCertEnabled := and $cm.enabled $metricsEnabled }}
+{{- $metricsCertEnabled := and $cm.enabled $metricsEnabled $metricsSecure }}
 {{- $healthProbe := $mgr.healthProbe | default dict }}
 {{- $healthPort := $healthProbe.port | default 8081 }}
 {{- $wh := .Values.webhook | default dict }}
-{{- $rbac := .Values.rbac | default dict }}
-{{- $pc := $rbac.platformClient | default dict }}
 {{- $img := $mgr.image | default dict }}
 {{- $kubeAPIQPS := 100 }}
 {{- if and (hasKey $mgr "kubeAPIQPS") (not (kindIs "invalid" $mgr.kubeAPIQPS)) }}
@@ -32,7 +31,7 @@
 {{- if and (hasKey $mgr "maxConcurrentReconciles") (not (kindIs "invalid" $mgr.maxConcurrentReconciles)) }}
 {{-   $maxConcurrentReconciles = $mgr.maxConcurrentReconciles }}
 {{- end }}
-{{- $metricsCardinality := "full" }}
+{{- $metricsCardinality := "compact" }}
 {{- if and (hasKey $mgr "metricsCardinality") (not (kindIs "invalid" $mgr.metricsCardinality)) (ne (toString $mgr.metricsCardinality) "") }}
 {{-   $metricsCardinality = $mgr.metricsCardinality }}
 {{- end }}
@@ -53,9 +52,10 @@
 {{- if and (hasKey $sharding "shardCount") (not (kindIs "invalid" $sharding.shardCount)) (ne (toString $sharding.shardCount) "") }}
 {{-   $shardCount = $sharding.shardCount | int }}
 {{- end }}
-{{- if and $shardingEnabled (or (lt $shardCount 1) (lt $shardID 0) (ge $shardID $shardCount)) }}
-{{-   fail (printf "manager.sharding requires 1 <= shardCount and 0 <= shardID < shardCount (got shardID=%d shardCount=%d)" $shardID $shardCount) }}
+{{- if and $shardingEnabled (or (lt $shardCount 1) (gt $shardCount 64) (lt $shardID 0) (ge $shardID $shardCount)) }}
+{{-   fail (printf "manager.sharding requires 1 <= shardCount <= 64 and 0 <= shardID < shardCount (got shardID=%d shardCount=%d)" $shardID $shardCount) }}
 {{- end }}
+{{- $useStatefulSet := and $shardingEnabled (gt $shardCount 1) (ne $effectiveMode "webhook") }}
 {{- $zapDevelopment := false }}
 {{- if and (hasKey $mgr "zapDevelopment") (not (kindIs "invalid" $mgr.zapDevelopment)) }}
 {{-   $zapDevelopment = $mgr.zapDevelopment }}
@@ -64,8 +64,29 @@
 {{- if and (hasKey $mgr "gomemlimit") (not (kindIs "invalid" $mgr.gomemlimit)) }}
 {{-   $gomemlimit = toString $mgr.gomemlimit }}
 {{- end }}
+{{- if $useStatefulSet }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "controller-manager-headless" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: controller-manager
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: controller-manager
+---
+{{- end }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $useStatefulSet }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
@@ -88,13 +109,22 @@ metadata:
     {{- toYaml $mgr.annotations | nindent 4 }}
   {{- end }}
 spec:
+  {{- if $useStatefulSet }}
+  serviceName: {{ include "workspace.resourceName" (dict "suffix" "controller-manager-headless" "context" $) }}
+  podManagementPolicy: Parallel
+  replicas: {{ $shardCount }}
+  {{- else }}
   {{- with $mgr.strategy }}
   strategy: {{ toYaml . | nindent 6 }}
   {{- end }}
   replicas: {{ $mgr.replicas | default 1 }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "workspace.name" . }}
+      {{- if $useStatefulSet }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- end }}
       control-plane: controller-manager
   template:
     metadata:
@@ -158,7 +188,7 @@ spec:
         - --accounts-namespace={{ include "workspace.accountsNamespace" . }}
         - --managers-namespace={{ include "workspace.managersNamespace" . }}
         - --manager-sa-name={{ include "workspace.serviceAccountName" . }}
-        - --mode={{ $mgr.mode | default "all" }}
+        - --mode={{ $effectiveMode }}
         - --controllers={{ include "workspace.controllersCSV" . }}
         - --kube-api-qps={{ $kubeAPIQPS }}
         - --kube-api-burst={{ $kubeAPIBurst }}
@@ -166,7 +196,13 @@ spec:
         - --metrics-cardinality={{ $metricsCardinality }}
         - --enable-http2={{ $enableHTTP2 }}
         - --zap-devel={{ $zapDevelopment }}
-        {{- if $shardingEnabled }}
+        {{- if ne $enabledIntegrations "" }}
+        - --enabled-integrations={{ $enabledIntegrations }}
+        {{- end }}
+        {{- if $useStatefulSet }}
+        - --shard-id=$(POD_INDEX)
+        - --shard-count={{ $shardCount }}
+        {{- else if $shardingEnabled }}
         - --shard-id={{ $shardID }}
         - --shard-count={{ $shardCount }}
         {{- end }}
@@ -176,10 +212,7 @@ spec:
         {{- if not $rpEnabled }}
         - --enable-resourcepool-controller=false
         {{- end }}
-        {{- if and $wsEnabled $pc.enabled }}
-        - --platform-client-sa={{ $pc.name | default "workspace-platform-client" }}
-        {{- end }}
-        {{- if $webhookEnabled }}
+        {{- if $managerRunsWebhook }}
         - --enable-webhook
         - --webhook-port={{ $wh.port | default 9443 }}
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
@@ -194,6 +227,12 @@ spec:
         # The namespace the operator and its platform ConfigMap live in.
         - name: WORKSPACE_NAMESPACE
           value: {{ .Release.Namespace }}
+        {{- if $useStatefulSet }}
+        - name: POD_INDEX
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+        {{- end }}
         {{- if ne $gomemlimit "" }}
         - name: GOMEMLIMIT
           value: {{ $gomemlimit | quote }}
@@ -218,7 +257,7 @@ spec:
           name: metrics
           protocol: TCP
         {{- end }}
-        {{- if $webhookEnabled }}
+        {{- if $managerRunsWebhook }}
         - containerPort: {{ $wh.port | default 9443 }}
           name: webhook-server
           protocol: TCP
@@ -242,7 +281,7 @@ spec:
           {}
           {{- end }}
         volumeMounts:
-          {{- if $webhookEnabled }}
+          {{- if $managerRunsWebhook }}
           - mountPath: /tmp/k8s-webhook-server/serving-certs
             name: cert
             readOnly: true
@@ -254,7 +293,7 @@ spec:
           {{- end }}
           {{- if $mgr.extraVolumeMounts }}
           {{- toYaml $mgr.extraVolumeMounts | nindent 10 }}
-          {{- else if not (or $webhookEnabled $metricsCertEnabled) }}
+          {{- else if not (or $managerRunsWebhook $metricsCertEnabled) }}
           []
           {{- end }}
       securityContext:
@@ -268,7 +307,7 @@ spec:
       terminationGracePeriodSeconds: {{ $mgr.terminationGracePeriodSeconds }}
       {{- end }}
       volumes:
-        {{- if $webhookEnabled }}
+        {{- if $managerRunsWebhook }}
         - name: cert
           secret:
             defaultMode: 420
@@ -278,11 +317,11 @@ spec:
         - name: metrics-certs
           secret:
             defaultMode: 420
-            secretName: metrics-server-cert
+            secretName: {{ include "workspace.metricsCertSecretName" . }}
         {{- end }}
         {{- if $mgr.extraVolumes }}
         {{- toYaml $mgr.extraVolumes | nindent 8 }}
-        {{- else if not (or $webhookEnabled $metricsCertEnabled) }}
+        {{- else if not (or $managerRunsWebhook $metricsCertEnabled) }}
         []
         {{- end }}
 {{- end }}

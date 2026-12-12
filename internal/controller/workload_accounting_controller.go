@@ -31,15 +31,83 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
-	"github.com/scclabs/workspace/pkg/platform"
 )
 
+const (
+	dedupRingBuckets         = 24
+	maxDedupEntriesPerBucket = 8192
+)
+
+// dedupRing is an O(1) 24-bucket hourly ring buffer for Workload completion
+// deduplication, replacing O(N^2) map scans under lock (P3).
+type dedupRing struct {
+	headHour int64
+	headIdx  int
+	buckets  [dedupRingBuckets]map[string]struct{}
+}
+
+func (d *dedupRing) advance(now time.Time) {
+	h := now.Unix() / 3600
+	if d.headHour == 0 {
+		d.headHour = h
+		d.headIdx = 0
+		return
+	}
+	delta := h - d.headHour
+	if delta <= 0 {
+		return
+	}
+	if delta >= dedupRingBuckets {
+		d.buckets = [dedupRingBuckets]map[string]struct{}{}
+		d.headHour = h
+		d.headIdx = 0
+		return
+	}
+	for range delta {
+		d.headIdx = (d.headIdx + 1) % dedupRingBuckets
+		d.buckets[d.headIdx] = nil
+		d.headHour++
+	}
+}
+
+func (d *dedupRing) contains(key string, now time.Time) bool {
+	d.advance(now)
+	for i := range dedupRingBuckets {
+		if b := d.buckets[i]; b != nil {
+			if _, ok := b[key]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *dedupRing) add(key string, now time.Time) {
+	d.advance(now)
+	b := d.buckets[d.headIdx]
+	if b == nil || len(b) >= maxDedupEntriesPerBucket {
+		b = make(map[string]struct{}, 64)
+		d.buckets[d.headIdx] = b
+	}
+	b[key] = struct{}{}
+}
+
+func (d *dedupRing) count() int {
+	total := 0
+	for i := range dedupRingBuckets {
+		total += len(d.buckets[i])
+	}
+	return total
+}
+
 type activeWorkloadSession struct {
+	uid        string
 	workspace  string
 	admittedAt time.Time
 	usage      map[metrics.GPUUsageKey]int32
@@ -50,12 +118,12 @@ type activeWorkloadSession struct {
 // workspace, hardware family, and queue class instead of reconcile-interval sampling.
 type WorkloadAccountingReconciler struct {
 	client.Client
-	Config *platform.Loader
+	Config *platformloader.Loader
 	Now    func() time.Time
 
 	mu       sync.Mutex
 	active   map[string]activeWorkloadSession
-	recorded map[string]time.Time
+	recorded dedupRing
 }
 
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch
@@ -73,7 +141,7 @@ func (r *WorkloadAccountingReconciler) now() time.Time {
 func (r *WorkloadAccountingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	key := req.String()
 	wl := &unstructured.Unstructured{}
-	wl.SetGroupVersionKind(kf.WorkloadGVK)
+	wl.SetGroupVersionKind(kueue.WorkloadGVK)
 	if err := r.Get(ctx, req.NamespacedName, wl); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.finishSession(key, r.now())
@@ -95,14 +163,19 @@ func (r *WorkloadAccountingReconciler) Reconcile(ctx context.Context, req ctrl.R
 		if wsName == "" {
 			return ctrl.Result{}, nil
 		}
-		if admittedAt.IsZero() {
-			admittedAt = r.now()
-		}
 		r.mu.Lock()
 		if r.active == nil {
 			r.active = map[string]activeWorkloadSession{}
 		}
+		if admittedAt.IsZero() {
+			if prev, exists := r.active[key]; exists && !prev.admittedAt.IsZero() {
+				admittedAt = prev.admittedAt
+			} else {
+				admittedAt = r.now()
+			}
+		}
 		r.active[key] = activeWorkloadSession{
+			uid:        string(wl.GetUID()),
 			workspace:  wsName,
 			admittedAt: admittedAt,
 			usage:      usage,
@@ -124,10 +197,19 @@ func (r *WorkloadAccountingReconciler) Reconcile(ctx context.Context, req ctrl.R
 }
 
 func (r *WorkloadAccountingReconciler) finishSession(key string, endAt time.Time) {
+	now := r.now()
 	r.mu.Lock()
 	sess, ok := r.active[key]
 	if ok {
 		delete(r.active, key)
+	}
+	var dedupKey string
+	if ok && sess.uid != "" && !sess.admittedAt.IsZero() {
+		dedupKey = sess.uid + "|" + sess.admittedAt.UTC().Format(time.RFC3339Nano)
+		if r.recorded.contains(dedupKey, now) {
+			r.mu.Unlock()
+			return
+		}
 	}
 	r.mu.Unlock()
 	if !ok || len(sess.usage) == 0 {
@@ -135,6 +217,11 @@ func (r *WorkloadAccountingReconciler) finishSession(key string, endAt time.Time
 	}
 	if elapsed := endAt.Sub(sess.admittedAt); elapsed > 0 {
 		metrics.AddComputeGPUSeconds(sess.workspace, sess.usage, elapsed.Seconds())
+		if dedupKey != "" {
+			r.mu.Lock()
+			r.recorded.add(dedupKey, now)
+			r.mu.Unlock()
+		}
 	}
 }
 
@@ -145,18 +232,24 @@ func (r *WorkloadAccountingReconciler) recordWorkloadCompletion(
 	admittedAt, endAt time.Time,
 ) {
 	uid := string(wl.GetUID())
-	dedupKey := uid + "|" + admittedAt.UTC().Format(time.RFC3339Nano)
+	now := r.now()
 
+	// B12: consume active session first so evicted/preempted workloads (where Kueue
+	// clears Admitted=True and workloadConditionTime returns zero) retain their real
+	// session admittedAt timestamp for exact GPU-second accounting and per-session dedup.
 	r.mu.Lock()
 	sess, hadActive := r.active[key]
 	if hadActive {
 		delete(r.active, key)
 	}
-	if r.recorded == nil {
-		r.recorded = map[string]time.Time{}
+	effectiveAdmittedAt := admittedAt
+	if hadActive && !sess.admittedAt.IsZero() {
+		effectiveAdmittedAt = sess.admittedAt
 	}
-	if uid != "" {
-		if _, dup := r.recorded[dedupKey]; dup {
+	var dedupKey string
+	if uid != "" && !effectiveAdmittedAt.IsZero() {
+		dedupKey = uid + "|" + effectiveAdmittedAt.UTC().Format(time.RFC3339Nano)
+		if r.recorded.contains(dedupKey, now) {
 			r.mu.Unlock()
 			return
 		}
@@ -164,7 +257,7 @@ func (r *WorkloadAccountingReconciler) recordWorkloadCompletion(
 	r.mu.Unlock()
 
 	if !hadActive {
-		if admittedAt.IsZero() {
+		if effectiveAdmittedAt.IsZero() {
 			return
 		}
 		usage := extractWorkloadGPUUsage(wl, r.extraGPUResources(ctx))
@@ -176,26 +269,18 @@ func (r *WorkloadAccountingReconciler) recordWorkloadCompletion(
 			return
 		}
 		sess = activeWorkloadSession{
+			uid:        uid,
 			workspace:  wsName,
-			admittedAt: admittedAt,
+			admittedAt: effectiveAdmittedAt,
 			usage:      usage,
 		}
 	}
 
 	if elapsed := endAt.Sub(sess.admittedAt); elapsed > 0 {
 		metrics.AddComputeGPUSeconds(sess.workspace, sess.usage, elapsed.Seconds())
-		if uid != "" {
+		if dedupKey != "" {
 			r.mu.Lock()
-			// Bound dedup map memory to avoid unbounded growth on long-lived clusters.
-			if len(r.recorded) > 10000 {
-				cutoff := r.now().Add(-24 * time.Hour)
-				for k, ts := range r.recorded {
-					if ts.Before(cutoff) {
-						delete(r.recorded, k)
-					}
-				}
-			}
-			r.recorded[dedupKey] = endAt
+			r.recorded.add(dedupKey, now)
 			r.mu.Unlock()
 		}
 	}
@@ -315,7 +400,7 @@ func asString(v any) string {
 // SetupWithManager registers the Kueue Workload lifecycle accounting watch.
 func (r *WorkloadAccountingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	wl := &unstructured.Unstructured{}
-	wl.SetGroupVersionKind(kf.WorkloadGVK)
+	wl.SetGroupVersionKind(kueue.WorkloadGVK)
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("kueue-workload-accounting").
 		For(wl).

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -30,7 +31,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/scclabs/workspace/pkg/kf"
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/cilium"
+	"github.com/scclabs/workspace/internal/integration/gateway"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/integration/multus"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -110,6 +115,12 @@ func ParseControllers(raw string, flagSet, enableResourcePool bool) (map[string]
 	if !enableResourcePool {
 		enabled[NameResourcePool] = false
 	}
+	// network, quota, and queue are in-process stages of WorkspaceReconciler;
+	// enabling any stage automatically enables the Workspace controller so it
+	// never silently idles (B6).
+	if enabled[NameNetwork] || enabled[NameQuota] || enabled[NameQueue] {
+		enabled[NameWorkspace] = true
+	}
 	return enabled, nil
 }
 
@@ -120,73 +131,133 @@ func unstructuredCacheKey(gvk schema.GroupVersionKind) *unstructured.Unstructure
 }
 
 // BuildManagerCacheOptions constructs the controller-runtime cache options with
-// apiserver-side label/field selectors and memory-shrinking object transforms for
+// apiserver-side label/field selectors, shard-scoped tenant filtering (when
+// shardCount > 1 on non-zero shards), and memory-shrinking object transforms for
 // all enabled controllers. Secret .Data is intentionally never stripped so
 // platform sharedResources remain intact.
+//
+// Optional shard arguments are (shardID, shardCount).
 func BuildManagerCacheOptions(
 	enabledControllers map[string]bool,
 	enableKueue bool,
-	platformNamespace, accountsNamespace, managersNamespace string,
+	platformNamespace, managersNamespace string,
+	shard ...int,
 ) cache.Options {
+	shardID, shardCount := 0, 1
+	if len(shard) >= 2 {
+		shardID, shardCount = shard[0], shard[1]
+	}
+	nonZeroShard := shardCount > 1 && shardID > 0 && ValidateShardConfig(shardID, shardCount) == nil
+
 	managedSelector := labels.SelectorFromSet(labels.Set{naming.LabelManagedBy: naming.ManagedBy})
-	managed := cache.ByObject{Label: managedSelector}
-	platformNS := cache.ByObject{
-		Namespaces: map[string]cache.Config{platformNamespace: {}},
+	tenantManagedSelector := managedSelector
+	if nonZeroShard {
+		tenantManagedSelector = labels.SelectorFromSet(labels.Set{
+			naming.LabelManagedBy: naming.ManagedBy,
+			naming.LabelShard:     strconv.Itoa(shardID),
+		})
+	}
+	tenantManaged := cache.ByObject{Label: tenantManagedSelector}
+	stripStatus := StripUnstructuredStatusTransform()
+
+	// Cache all ConfigMaps in platformNamespace (platform config + shared sources)
+	// and all workspace-managed ConfigMaps across namespaces (shared mirrors + CSI masks)
+	// to eliminate uncached API server reads on steady-state reconciles.
+	cmNamespaces := map[string]cache.Config{
+		cache.AllNamespaces: {LabelSelector: managedSelector},
+	}
+	if platformNamespace != "" {
+		cmNamespaces[platformNamespace] = cache.Config{}
+	}
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.ConfigMap{}: {Namespaces: cmNamespaces},
 	}
 
-	byObject := map[client.Object]cache.ByObject{
-		&corev1.ConfigMap{}: platformNS,
+	if nonZeroShard {
+		byObject[&v1.Workspace{}] = cache.ByObject{
+			Label: labels.SelectorFromSet(labels.Set{
+				naming.LabelShard: strconv.Itoa(shardID),
+			}),
+		}
 	}
+
 	if enabledControllers[NameWorkspace] || enabledControllers[NameQuota] {
-		byObject[&corev1.ResourceQuota{}] = managed
-		byObject[&corev1.LimitRange{}] = managed
+		byObject[&corev1.ResourceQuota{}] = tenantManaged
+		byObject[&corev1.LimitRange{}] = tenantManaged
 	}
 	if enabledControllers[NameWorkspace] || enabledControllers[NameNetwork] {
-		byObject[&networkingv1.NetworkPolicy{}] = managed
-		stripStatus := StripUnstructuredStatusTransform()
-		byObject[unstructuredCacheKey(kf.CiliumNetworkPolicyGVK)] = cache.ByObject{
-			Label:     managedSelector,
+		byObject[&networkingv1.NetworkPolicy{}] = tenantManaged
+		byObject[unstructuredCacheKey(cilium.NetworkPolicyGVK)] = cache.ByObject{
+			Label:     tenantManagedSelector,
 			Transform: stripStatus,
 		}
-		byObject[unstructuredCacheKey(kf.MultiNetworkPolicyGVK)] = cache.ByObject{
-			Label:     managedSelector,
+		byObject[unstructuredCacheKey(multus.MultiNetworkPolicyGVK)] = cache.ByObject{
+			Label:     tenantManagedSelector,
+			Transform: stripStatus,
+		}
+		byObject[unstructuredCacheKey(gateway.ReferenceGrantGVK)] = cache.ByObject{
+			Label:     tenantManagedSelector,
 			Transform: stripStatus,
 		}
 	}
 	if enabledControllers[NameWorkspace] {
-		byObject[&rbacv1.RoleBinding{}] = managed
+		byObject[&rbacv1.RoleBinding{}] = tenantManaged
 	}
 	if enabledControllers[NameWorkspace] || enabledControllers[NameSync] {
 		// Keep Secret .Data untouched for platform sharedResources mirroring;
-		// platformNamespace source secrets are read via APIReader or platform cache without stripping.
-		byObject[&corev1.Secret{}] = managed
+		// platformNamespace source secrets are read via SharedSecretCache without stripping.
+		byObject[&corev1.Secret{}] = cache.ByObject{Label: managedSelector}
 	}
 
-	// Only identity ServiceAccounts are watched: platform-manager accounts
-	// (workspace-managers).
+	// Cache platform-manager ServiceAccounts in managersNamespace and only the
+	// "default" ServiceAccount across tenant namespaces so ensureDefaultServiceAccount
+	// and imagePullSecrets attachment require zero uncached API reads.
 	saNamespaces := map[string]cache.Config{}
 	if enabledControllers[NameWorkspace] && managersNamespace != "" {
 		saNamespaces[managersNamespace] = cache.Config{}
+	}
+	if enabledControllers[NameWorkspace] || enabledControllers[NameSync] {
+		saNamespaces[cache.AllNamespaces] = cache.Config{
+			FieldSelector: fields.OneTermEqualSelector("metadata.name", defaultServiceAccount),
+		}
 	}
 	if len(saNamespaces) > 0 {
 		byObject[&corev1.ServiceAccount{}] = cache.ByObject{Namespaces: saNamespaces}
 	}
 
-	if enableKueue && (enabledControllers[NameQueue] || enabledControllers[NameWorkspace]) {
-		byObject[unstructuredCacheKey(kf.LocalQueueGVK)] = cache.ByObject{
-			Label:     managedSelector,
-			Transform: StripUnstructuredStatusTransform(),
+	if enableKueue && (enabledControllers[NameQueue] || enabledControllers[NameWorkspace] || enabledControllers[NameResourcePool]) {
+		queueTransform := StripQueueCacheTransform()
+		byObject[unstructuredCacheKey(kueue.LocalQueueGVK)] = cache.ByObject{
+			Label:     tenantManagedSelector,
+			Transform: queueTransform,
 		}
-		byObject[unstructuredCacheKey(kf.ClusterQueueGVK)] = cache.ByObject{
+		byObject[unstructuredCacheKey(kueue.ClusterQueueGVK)] = cache.ByObject{
+			Label:     tenantManagedSelector,
+			Transform: queueTransform,
+		}
+		byObject[unstructuredCacheKey(kueue.CohortGVK)] = cache.ByObject{
 			Label:     managedSelector,
-			Transform: StripClusterQueueCacheTransform(),
+			Transform: stripStatus,
+		}
+		byObject[unstructuredCacheKey(kueue.ResourceFlavorGVK)] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: stripStatus,
+		}
+		byObject[unstructuredCacheKey(kueue.TopologyGVK)] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: stripStatus,
+		}
+		byObject[unstructuredCacheKey(kueue.WorkloadGVK)] = cache.ByObject{
+			Transform: StripKueueWorkloadTransform(),
 		}
 	}
 
 	if enabledControllers[NameResourcePool] {
-		byObject[&corev1.Pod{}] = cache.ByObject{
-			Field:     fields.ParseSelectorOrDie("status.phase!=Succeeded,status.phase!=Failed"),
-			Transform: StripPodCacheTransform(),
+		if !nonZeroShard {
+			byObject[&corev1.Pod{}] = cache.ByObject{
+				Field:     fields.ParseSelectorOrDie("status.phase!=Succeeded,status.phase!=Failed"),
+				Transform: StripPodCacheTransform(),
+			}
 		}
 		byObject[&corev1.Node{}] = cache.ByObject{
 			Transform: StripNodeCacheTransform(),
@@ -197,6 +268,22 @@ func BuildManagerCacheOptions(
 		}
 	}
 
+	return cache.Options{
+		DefaultTransform: StripManagerObjectTransform(),
+		ByObject:         byObject,
+	}
+}
+
+// BuildWebhookCacheOptions constructs lightweight cache options for dedicated
+// --mode=webhook deployments, avoiding controller-only watches while keeping
+// platform ConfigMaps and metadata reads fast and memory-bounded.
+func BuildWebhookCacheOptions(platformNamespace string) cache.Options {
+	byObject := map[client.Object]cache.ByObject{}
+	if platformNamespace != "" {
+		byObject[&corev1.ConfigMap{}] = cache.ByObject{
+			Namespaces: map[string]cache.Config{platformNamespace: {}},
+		}
+	}
 	return cache.Options{
 		DefaultTransform: StripManagerObjectTransform(),
 		ByObject:         byObject,

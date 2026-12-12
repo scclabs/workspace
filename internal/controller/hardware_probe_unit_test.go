@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -77,7 +78,7 @@ func TestEnsureAutoElasticPoolCorrectsDriftedHardware(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(node, drifted).Build()
 
-	if err := ensureAutoElasticPoolForNode(context.Background(), c, node, nil, nil); err != nil {
+	if err := reconcileNodeHardwareAndAutoPool(context.Background(), c, node, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var got v1.ResourcePool
@@ -479,7 +480,7 @@ func TestNodeHardwareProbeMultiVendorGPUAndAutoPoolEvent(t *testing.T) {
 	rec := events.NewFakeRecorder(16)
 	r := &NodeHardwareProbeReconciler{
 		Client:   c,
-		Config:   &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config:   &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 		Recorder: rec,
 	}
 
@@ -557,8 +558,7 @@ func TestHardwareProbeSingleMergedNodePatch(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "h800-fresh",
 			Labels: map[string]string{
-				naming.LabelGPUProduct:         "NVIDIA-H800-80GB",
-				naming.LegacyLabelProvisioning: "old",
+				naming.LabelGPUProduct: "NVIDIA-H800-80GB",
 			},
 		},
 		Status: corev1.NodeStatus{
@@ -586,8 +586,7 @@ func TestHardwareProbeSingleMergedNodePatch(t *testing.T) {
 	}
 	if got.Labels[naming.LabelGPUModel] != "h800" ||
 		got.Labels[naming.LabelNetworkRDMA] != valueTrue ||
-		got.Labels[naming.LabelAutoPool] != "elastic-h800-rdma" ||
-		got.Labels[naming.LegacyLabelProvisioning] != "" {
+		got.Labels[naming.LabelAutoPool] != "elastic-h800-rdma" {
 		t.Fatalf("unexpected merged labels: %v", got.Labels)
 	}
 

@@ -23,7 +23,7 @@ func TestSynthesizeInstanceTypesFromNodes(t *testing.T) {
 			Name: "h800-node-01",
 			Labels: map[string]string{
 				naming.LabelGPUProduct:  "NVIDIA-H800-80GB",
-				naming.LabelGPUMemory:   "81920",
+				"nvidia.com/gpu.memory": "81920",
 				naming.LabelNetworkRDMA: "true",
 			},
 		},
@@ -391,7 +391,6 @@ func TestMultiVendorGPUAndMIGHelpers(t *testing.T) {
 		t.Fatalf("IsGPUResourceName matched non-standard resource unexpectedly")
 	}
 	if !IsGPUResourceNameWithExtra("cambricon.com/mlu", []string{"cambricon.com/mlu"}) ||
-		!IsGPUResourceNameWithExtra("nvidia.com/mig-1g.5gb", []string{"nvidia.com/mig-*"}) ||
 		!IsGPUResourceNameWithExtra("nvidia.com/mig-1g.5gb", []string{"nvidia.com/mig-1g.5gb"}) {
 		t.Fatalf("IsGPUResourceNameWithExtra failed to match configured extras")
 	}

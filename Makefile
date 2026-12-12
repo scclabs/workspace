@@ -45,7 +45,7 @@ help: ## Display this help.
 
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects and sync chart CRDs.
-	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd webhook paths="./api/...;./internal/controller/..." output:crd:artifacts:config=config/crd/bases
+	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd webhook paths="./api/...;./internal/controller/...;./internal/webhook/..." output:crd:artifacts:config=config/crd/bases
 	./hack/sync-chart-crds.sh
 
 .PHONY: generate
@@ -153,7 +153,7 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	awk '!done && /^FROM / { if ($$0 !~ /^FROM --platform=/) sub(/^FROM /, "FROM --platform=$${BUILDPLATFORM} "); done=1 } { print }' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name workspace-builder
 	$(CONTAINER_TOOL) buildx use workspace-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
 	- $(CONTAINER_TOOL) buildx rm workspace-builder
 	rm Dockerfile.cross
 

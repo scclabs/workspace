@@ -33,10 +33,50 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/internal/integration/cilium"
+	"github.com/scclabs/workspace/internal/integration/gateway"
+	"github.com/scclabs/workspace/internal/integration/multus"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
+
+func filterReservedPeerNamespaces(
+	in []string, platformNS, accountsNS, managersNS string, cfg *platform.Config,
+) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	var suffixes, extra []string
+	if cfg != nil {
+		suffixes = cfg.Security.ExemptNamespaceSuffixes
+		extra = cfg.Network.ReservedNamespaces
+	}
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		ns := strings.TrimSpace(raw)
+		if ns == "" {
+			continue
+		}
+		if naming.IsReservedNamespaceWithSuffixes(ns, platformNS, accountsNS, managersNS, suffixes, extra) {
+			continue
+		}
+		if !slices.Contains(out, ns) {
+			out = append(out, ns)
+		}
+	}
+	return out
+}
+
+func isReservedTenantPeerNS(ns string, cfg *platform.Config) bool {
+	var suffixes, extra []string
+	if cfg != nil {
+		suffixes = cfg.Security.ExemptNamespaceSuffixes
+		extra = cfg.Network.ReservedNamespaces
+	}
+	return naming.IsReservedNamespaceWithSuffixes(
+		ns, platform.Namespace(), naming.AccountsNamespace, naming.ManagersNamespace, suffixes, extra,
+	)
+}
 
 const (
 	nodeLocalDNSCIDR                = "169.254.25.10/32"
@@ -176,9 +216,13 @@ func buildNetworkPolicyIngress(
 	for _, n := range cfg.Network.SystemNamespaces {
 		addNS(n)
 	}
-	addNS(cfg.Network.SandboxNamespace)
-	for _, n := range net.IngressAllowNamespaces {
+	for _, n := range cfg.Network.EffectiveGlobalIngressNamespaces() {
 		addNS(n)
+	}
+	for _, n := range net.IngressAllowNamespaces {
+		if trimmed := strings.TrimSpace(n); trimmed != "" && !isReservedTenantPeerNS(trimmed, cfg) {
+			addNS(trimmed)
+		}
 	}
 	if net.GatewayAccessMode == gatewayDedicatedMode {
 		// Always scope dedicated gateway ingress to the configured gateway namespace
@@ -240,7 +284,9 @@ func buildNetworkPolicyEgress(
 	switch mode {
 	case v1.EgressModeAllowlist:
 		for _, n := range net.EgressAllowNamespaces {
-			addEgressNS(n)
+			if trimmed := strings.TrimSpace(n); trimmed != "" && !isReservedTenantPeerNS(trimmed, cfg) {
+				addEgressNS(trimmed)
+			}
 		}
 		for _, cidr := range net.EgressAllowCIDRs {
 			if strings.TrimSpace(cidr) != "" {
@@ -256,7 +302,9 @@ func buildNetworkPolicyEgress(
 			})
 		} else {
 			for _, n := range net.EgressAllowNamespaces {
-				addEgressNS(n)
+				if trimmed := strings.TrimSpace(n); trimmed != "" && !isReservedTenantPeerNS(trimmed, cfg) {
+					addEgressNS(trimmed)
+				}
 			}
 		}
 		egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
@@ -308,7 +356,7 @@ func buildNetworkPolicy(
 	}
 
 	mode := effectiveEgressMode(net)
-	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(net, cfg) {
+	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasNativePlatformEgressRestrictions(net, cfg) {
 		if len(np.Spec.PolicyTypes) == 0 {
 			return nil
 		}
@@ -348,7 +396,9 @@ func platformAllowedNamespaces(cfg *platform.Config) []string {
 			out = append(out, ns)
 		}
 	}
-	add(cfg.Network.SandboxNamespace)
+	for _, n := range cfg.Network.EffectiveGlobalIngressNamespaces() {
+		add(n)
+	}
 	for _, n := range cfg.Network.SystemNamespaces {
 		add(n)
 	}
@@ -408,14 +458,72 @@ func buildCiliumIngressEgressRules(cfg *platform.Config) []any {
 	return rules
 }
 
+func buildCiliumIngressRules(
+	net v1.WorkspaceNetworkSpec,
+	cfg *platform.Config,
+	ns, wsName string,
+) []any {
+	fromEndpoints := []any{map[string]any{}}
+	seenNS := map[string]struct{}{ns: {}}
+	addNS := func(raw string) {
+		n := strings.TrimSpace(raw)
+		if n == "" {
+			return
+		}
+		if _, dup := seenNS[n]; dup {
+			return
+		}
+		seenNS[n] = struct{}{}
+		fromEndpoints = append(fromEndpoints, map[string]any{
+			keyMatchLabels: map[string]any{ciliumPodNamespaceKey: n},
+		})
+	}
+	for _, n := range cfg.Network.SystemNamespaces {
+		addNS(n)
+	}
+	for _, n := range cfg.Network.EffectiveGlobalIngressNamespaces() {
+		addNS(n)
+	}
+	for _, n := range net.IngressAllowNamespaces {
+		if trimmed := strings.TrimSpace(n); trimmed != "" && !isReservedTenantPeerNS(trimmed, cfg) {
+			addNS(trimmed)
+		}
+	}
+	if net.GatewayAccessMode == gatewayDedicatedMode {
+		if gwNS := strings.TrimSpace(cfg.Gateway.Namespace); gwNS != "" {
+			labelKey, labelVal := cfg.Gateway.EffectiveDedicatedNamespaceLabel(), ns
+			if wsName != "" {
+				labelKey, labelVal = cfg.Gateway.EffectiveDedicatedWorkspaceLabel(), wsName
+			}
+			fromEndpoints = append(fromEndpoints, map[string]any{
+				keyMatchLabels: map[string]any{
+					ciliumPodNamespaceKey: gwNS,
+					"k8s:" + labelKey:     labelVal,
+				},
+			})
+		}
+	} else if cfg.Gateway.Enabled() {
+		addNS(cfg.Gateway.Namespace)
+	}
+	return []any{
+		map[string]any{"fromEndpoints": fromEndpoints},
+		map[string]any{"fromEntities": []any{entityHost}},
+	}
+}
+
 func buildCiliumNetworkPolicy(
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,
 	ns, name string,
 	labels map[string]string,
+	wsNameOpt ...string,
 ) *unstructured.Unstructured {
 	if cfg == nil {
 		cfg = &platform.Config{}
+	}
+	wsName := ""
+	if len(wsNameOpt) > 0 {
+		wsName = wsNameOpt[0]
 	}
 	mode := effectiveEgressMode(net)
 	allowFQDNs := nonEmptyStrings(net.EgressAllowDomains)
@@ -448,7 +556,7 @@ func buildCiliumNetworkPolicy(
 	if mode == v1.EgressModeAllowlist || mode == v1.EgressModeAllowAll {
 		for _, raw := range net.EgressAllowNamespaces {
 			n := strings.TrimSpace(raw)
-			if n != "" && n != ns && !slices.Contains(allowedNS, n) {
+			if n != "" && n != ns && !isReservedTenantPeerNS(n, cfg) && !slices.Contains(allowedNS, n) {
 				allowedNS = append(allowedNS, n)
 			}
 		}
@@ -520,6 +628,9 @@ func buildCiliumNetworkPolicy(
 		"endpointSelector": map[string]any{},
 		"egress":           egress,
 	}
+	if isolateEastWest {
+		spec["ingress"] = buildCiliumIngressRules(net, cfg, ns, wsName)
+	}
 	if len(egressDeny) > 0 {
 		spec["egressDeny"] = egressDeny
 	}
@@ -531,12 +642,12 @@ func buildCiliumNetworkPolicy(
 		},
 		naming.KeySpec: spec,
 	}}
-	u.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
+	u.SetGroupVersionKind(cilium.NetworkPolicyGVK)
 	u.SetLabels(labels)
 	return u
 }
 
-func hasPlatformEgressRestrictions(net v1.WorkspaceNetworkSpec, cfg *platform.Config) bool {
+func hasNativePlatformEgressRestrictions(net v1.WorkspaceNetworkSpec, cfg *platform.Config) bool {
 	if len(net.EgressDenyCIDRs) > 0 {
 		return true
 	}
@@ -546,8 +657,14 @@ func hasPlatformEgressRestrictions(net v1.WorkspaceNetworkSpec, cfg *platform.Co
 	return len(cfg.AllowAllExceptCIDRsV4()) > 0 ||
 		len(cfg.AllowAllExceptCIDRsV6()) > 0 ||
 		len(cfg.NodeCIDRsV4()) > 0 ||
-		len(cfg.NodeCIDRsV6()) > 0 ||
-		len(cfg.ParsedDeniedNodePorts()) > 0
+		len(cfg.NodeCIDRsV6()) > 0
+}
+
+func hasCiliumPlatformEgressRestrictions(net v1.WorkspaceNetworkSpec, cfg *platform.Config) bool {
+	if hasNativePlatformEgressRestrictions(net, cfg) {
+		return true
+	}
+	return cfg != nil && len(cfg.ParsedDeniedNodePorts()) > 0
 }
 
 func networkPolicyAllowAllExcept(ipv6 bool, net v1.WorkspaceNetworkSpec, cfg *platform.Config) []string {
@@ -874,15 +991,15 @@ func desiredReferenceGrant(ns string, cfg *platform.Config, labels map[string]st
 		},
 		naming.KeySpec: map[string]any{
 			"from": []any{
-				map[string]any{keyGroup: kf.GatewayAPIGroup, keyKind: kf.HTTPRouteGVK.Kind, keyNamespace: gwNS},
-				map[string]any{keyGroup: kf.GatewayAPIGroup, keyKind: kf.GRPCRouteGVK.Kind, keyNamespace: gwNS},
+				map[string]any{keyGroup: gateway.Group, keyKind: gateway.HTTPRouteGVK.Kind, keyNamespace: gwNS},
+				map[string]any{keyGroup: gateway.Group, keyKind: gateway.GRPCRouteGVK.Kind, keyNamespace: gwNS},
 			},
 			"to": []any{
 				map[string]any{keyGroup: "", keyKind: "Service"},
 			},
 		},
 	}}
-	grant.SetGroupVersionKind(kf.ReferenceGrantGVK)
+	grant.SetGroupVersionKind(gateway.ReferenceGrantGVK)
 	if len(labels) > 0 {
 		grant.SetLabels(labels)
 	}
@@ -905,7 +1022,7 @@ func deleteReferenceGrant(ctx context.Context, c client.Client, reader client.Re
 		reader = c
 	}
 	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(kf.ReferenceGrantGVK)
+	existing.SetGroupVersionKind(gateway.ReferenceGrantGVK)
 	err := reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: referenceGrantName}, existing)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || (ignoreForbidden && apierrors.IsForbidden(err)) {
 		return nil
@@ -925,7 +1042,7 @@ func deleteReferenceGrant(ctx context.Context, c client.Client, reader client.Re
 
 func deleteCiliumPolicyNamed(ctx context.Context, c client.Client, ns, name string) error {
 	cnp := &unstructured.Unstructured{}
-	cnp.SetGroupVersionKind(kf.CiliumNetworkPolicyGVK)
+	cnp.SetGroupVersionKind(cilium.NetworkPolicyGVK)
 	cnp.SetName(name)
 	cnp.SetNamespace(ns)
 	_, err := deleteIfPresentInCache(ctx, c, cnp)
@@ -950,7 +1067,7 @@ func buildMultiNetworkPolicy(
 		for _, list := range lists {
 			for _, raw := range list {
 				allowed := strings.TrimSpace(raw)
-				if allowed == "" {
+				if allowed == "" || isReservedTenantPeerNS(allowed, nil) {
 					continue
 				}
 				if _, ok := seen[allowed]; ok {
@@ -994,7 +1111,7 @@ func buildMultiNetworkPolicy(
 			},
 		},
 	}
-	u.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
+	u.SetGroupVersionKind(multus.MultiNetworkPolicyGVK)
 	u.SetName(naming.NamespaceRoCENetworkPolicyName)
 	u.SetNamespace(ns)
 	u.SetLabels(labels)
@@ -1006,7 +1123,7 @@ func buildMultiNetworkPolicy(
 
 func deleteMultiNetworkPolicyNamed(ctx context.Context, c client.Client, ns, name string) error {
 	mnp := &unstructured.Unstructured{}
-	mnp.SetGroupVersionKind(kf.MultiNetworkPolicyGVK)
+	mnp.SetGroupVersionKind(multus.MultiNetworkPolicyGVK)
 	mnp.SetName(name)
 	mnp.SetNamespace(ns)
 	_, err := deleteIfPresentInCache(ctx, c, mnp)

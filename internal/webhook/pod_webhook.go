@@ -24,7 +24,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"path"
 	"slices"
@@ -36,6 +35,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -45,9 +45,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
+	"github.com/scclabs/workspace/pkg/template"
 )
 
 const (
@@ -110,7 +112,6 @@ var (
 		"k8s.v1.cni.cncf.io/",
 		"v1.multus-cni.io/",
 		"ipam.spidernet.io/",
-		naming.PrefixGateway,
 	}
 
 	// cniAnnotationPrefixes are stripped on non-trusted Pod CREATE before
@@ -128,11 +129,32 @@ var (
 )
 
 func isGatewayProtectedKey(key string, cfg *platform.Config) bool {
-	if strings.HasPrefix(key, naming.PrefixGateway) {
-		return true
-	}
 	if cfg != nil {
-		if key == cfg.Gateway.EffectiveDedicatedWorkspaceLabel() || key == cfg.Gateway.EffectiveDedicatedNamespaceLabel() {
+		return key == cfg.Gateway.EffectiveDedicatedWorkspaceLabel() ||
+			key == cfg.Gateway.EffectiveDedicatedNamespaceLabel()
+	}
+	return key == platform.DefaultDedicatedWorkspaceLabel ||
+		key == platform.DefaultDedicatedNamespaceLabel
+}
+
+func matchesConfiguredProtectedPrefixes(key string, cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, raw := range cfg.Security.ProtectedMetadataPrefixes {
+		if p := strings.TrimSpace(raw); p != "" && strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExemptNamespaceSuffix(nsName string, cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, raw := range cfg.Security.ExemptNamespaceSuffixes {
+		if suf := strings.TrimSpace(raw); suf != "" && strings.HasSuffix(nsName, suf) {
 			return true
 		}
 	}
@@ -148,13 +170,19 @@ type PodMutator struct {
 	// CatalogReader optionally provides a cached client.Reader for low-cardinality
 	// catalog lookups (Namespace, InstanceType, StorageClass, ResourceQuota). Falls back to Client.
 	CatalogReader client.Reader
-	Decoder       admission.Decoder
+	// MetadataReader optionally provides a zero-RTT PartialObjectMetadata informer cache
+	// for Secret, Owner, and StorageClass lookups before falling back to Client.
+	MetadataReader client.Reader
+	Decoder        admission.Decoder
 	// Config optionally provides platform-wide Optional-mode resource guardrails,
 	// integration toggles, security allowlists, and CSI config mask rules.
-	Config *platform.Loader
+	Config *platformloader.Loader
 	// KueueEnabled controls whether default kueue.x-k8s.io/queue-name labels are
 	// injected onto Pods without Kueue-suspended parents.
 	KueueEnabled bool
+	// EnabledIntegrations optionally gates optional integrations (e.g. "devbox")
+	// to match startup flags / Helm release configuration.
+	EnabledIntegrations map[string]bool
 	// TrustedSAPrefixes optionally overrides controller ServiceAccount prefixes
 	// permitted to submit standalone helper pods or platform serving pods directly.
 	TrustedSAPrefixes []string
@@ -172,10 +200,7 @@ type PodMutator struct {
 }
 
 func (m *PodMutator) catalogReader() client.Reader {
-	if m.CatalogReader != nil {
-		return m.CatalogReader
-	}
-	return m.Client
+	return resolveCatalogReader(m.CatalogReader, m.Client)
 }
 
 func (m *PodMutator) quotaReader() client.Reader {
@@ -189,13 +214,7 @@ func (m *PodMutator) quotaReader() client.Reader {
 }
 
 func (m *PodMutator) secretReader() client.Reader {
-	if m.SecretCacheEnabled && m.CatalogReader != nil {
-		return m.CatalogReader
-	}
-	if m.Client == nil {
-		return m.CatalogReader
-	}
-	return nil
+	return resolveSecretReader(m.SecretCacheEnabled, m.CatalogReader, m.Client)
 }
 
 // Handle processes Pod admission mutation requests (CREATE and pods/ephemeralcontainers UPDATE).
@@ -231,14 +250,14 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("namespace is not a managed workspace workload namespace"), reasonNotManaged
 	}
 
-	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg) ||
+	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) ||
 		isVerifiedPlatformServingPod(pod, req.UserInfo.Username)
 
 	if req.Operation == admissionv1.Update && req.SubResource == "ephemeralcontainers" {
 		return m.handleEphemeralContainersUpdate(ctx, req, pod, nsName, nsInfo, trusted, cfg)
 	}
 
-	if helperKey, ok := helperRoleLabelKey(pod.Labels, cfg); ok {
+	if helperKey, ok := helperRoleLabelKey(pod.Labels, cfg, m.EnabledIntegrations); ok {
 		if !isJobOwnedHelperPod(pod.OwnerReferences, req.UserInfo.Username) && !trusted {
 			return admission.Denied(fmt.Sprintf(
 				"label %s=%s is reserved for platform controllers",
@@ -252,7 +271,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Denied(denyMsg), reason
 	}
 	if !trusted {
-		if err := validatePodSecretAndEnvRefs(ctx, m.secretReader(), m.Client, nsName, &pod.Spec); err != nil {
+		if err := validatePodSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, &pod.Spec, cfg); err != nil {
 			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 		if err := m.verifyPodControllerOwner(ctx, nsName, req.UserInfo.Username, pod.OwnerReferences, cfg); err != nil {
@@ -295,7 +314,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 
 	itName := resolvePodInstanceTypeName(pod, nsInfo.defaultInstanceType, trusted, &changed)
 	if itName == "" {
-		return m.handlePodWithoutInstanceType(ctx, req, nsInfo.ns, cfg, &origSnap, pod, rdmaRequested, trusted, changed)
+		return m.handlePodWithoutInstanceType(ctx, req, nsInfo, cfg, &origSnap, pod, rdmaRequested, trusted, changed)
 	}
 	return m.handlePodWithInstanceType(ctx, cfg, &origSnap, pod, itName, rdmaRequested, trusted, changed)
 }
@@ -310,7 +329,7 @@ func (m *PodMutator) handlePodWithInstanceType(
 	trusted bool,
 	changed bool,
 ) (admission.Response, string) {
-	it, itErr := m.fetchAndCheckInstanceType(ctx, itName, rdmaRequested, cfg)
+	it, itErr := fetchAndValidateInstanceType(ctx, m.catalogReader(), itName, rdmaRequested, cfg)
 	if itErr != nil {
 		return admission.Denied(itErr.Error()), denyReason(itErr, reasonInstanceTypeNotFound)
 	}
@@ -325,7 +344,10 @@ func (m *PodMutator) handlePodWithInstanceType(
 	if applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, rdmaRequested, true, extraGPUs...) {
 		changed = true
 	}
-	if cfg != nil && (cfg.Integrations.OverlayNRI || cfg.Integrations.DevBox) && backfillOverlayShmSizeLimits(pod) {
+	if enforceAcceleratorDeviceIsolation(&pod.Spec, cfg) {
+		changed = true
+	}
+	if cfg != nil && (cfg.Integrations.OverlayNRI || isDevBoxEnabled(cfg, m.EnabledIntegrations)) && backfillOverlayShmSizeLimits(pod) {
 		changed = true
 	}
 	if !trusted {
@@ -390,11 +412,11 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 		return admission.Allowed("no new ephemeral containers added"), reasonOK
 	}
 
-	if err := validateTenantEphemeralContainers(newECs); err != nil {
+	if err := validateTenantEphemeralContainers(newECs, cfg); err != nil {
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 	catReader := m.catalogReader()
-	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, m.secretReader(), m.Client, nsName, newECs); err != nil {
+	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, newECs, cfg); err != nil {
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 
@@ -413,6 +435,9 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 		if len(proxyDefaults) > 0 && injectDefaultEnvVarsSlice(&ec.Env, proxyDefaults) {
 			changed = true
 		}
+	}
+	if enforceEphemeralContainerDeviceIsolation(&pod.Spec, newIndices, cfg) {
+		changed = true
 	}
 
 	if len(cfg.Storage.CSIConfigMasks) > 0 {
@@ -548,10 +573,16 @@ func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEn
 		if isGatewayProtectedKey(k, cfg) {
 			return fmt.Sprintf("label %q is reserved for platform gateway controllers", k), reasonSecurityGuard
 		}
+		if matchesConfiguredProtectedPrefixes(k, cfg) {
+			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
+		}
 	}
 	for k, v := range pod.Annotations {
 		if isGatewayProtectedKey(k, cfg) {
 			return fmt.Sprintf("annotation %q is reserved for platform gateway controllers", k), reasonSecurityGuard
+		}
+		if matchesConfiguredProtectedPrefixes(k, cfg) {
+			return fmt.Sprintf("annotation %q is reserved for platform controllers", k), reasonSecurityGuard
 		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
 			strings.EqualFold(strings.TrimSpace(v), "unconfined") {
@@ -562,7 +593,7 @@ func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEn
 		kueueEnabled:         kueueEnabled,
 		allowPoolTolerations: kueueEnabled && (isKueue || hasKueueSuspendedParent(pod.OwnerReferences)),
 	}
-	if err := validateTenantPodTemplateSpec(&pod.Spec, opts); err != nil {
+	if err := validateTenantPodTemplateSpec(&pod.Spec, opts, cfg); err != nil {
 		return err.Error(), reasonSecurityGuard
 	}
 	return "", ""
@@ -604,43 +635,10 @@ func resolvePodInstanceTypeName(pod *corev1.Pod, defaultIT string, trusted bool,
 	return itName
 }
 
-func (m *PodMutator) fetchAndCheckInstanceType(
-	ctx context.Context,
-	itName string,
-	rdmaRequested bool,
-	cfg *platform.Config,
-) (*v1.InstanceType, error) {
-	it := &v1.InstanceType{}
-	if err := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
-		return nil, denyErr(reasonInstanceTypeNotFound, "instance type %q not found: %v", itName, err)
-	}
-	if err := validateInstanceTypeMIGPolicy(it, cfg); err != nil {
-		return nil, err
-	}
-	if !rdmaRequested {
-		return it, nil
-	}
-	if it.Spec.RDMA == nil {
-		return nil, denyErr(
-			reasonRDMAPolicy,
-			"instance type %q does not support RDMA; only full-node RDMA instance types may set %s=true",
-			itName, naming.LabelNetworkRDMA,
-		)
-	}
-	if it.Spec.RDMA.Mode != "" && it.Spec.RDMA.Mode != v1.RDMAModeMultus && it.Spec.RDMA.Mode != v1.RDMAModeIB {
-		return nil, denyErr(
-			reasonRDMAPolicy,
-			"instance type %q uses forbidden RDMA mode %q; only Multus (Spiderpool) or IB is allowed",
-			itName, it.Spec.RDMA.Mode,
-		)
-	}
-	return it, nil
-}
-
 func (m *PodMutator) handlePodWithoutInstanceType(
 	ctx context.Context,
 	req admission.Request,
-	nsObj *corev1.Namespace,
+	nsInfo *admissionNamespaceInfo,
 	cfg *platform.Config,
 	origSnap *podPatchSnapshot,
 	pod *corev1.Pod,
@@ -651,8 +649,8 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	extraGPUs := gpuExtraResources(cfg)
 	if trusted && isPlatformServingControllerPod(pod.OwnerReferences) && !rdmaRequested {
 		nsName := req.Namespace
-		if nsObj != nil && nsObj.Name != "" {
-			nsName = nsObj.Name
+		if nsInfo != nil && nsInfo.ns != nil && nsInfo.ns.Name != "" {
+			nsName = nsInfo.ns.Name
 		}
 		if namespaceHasComputeResourceQuota(ctx, m.quotaReader(), nsName) && cfg != nil {
 			if defaultOptionalContainerResources(&pod.Spec, cfg.InstanceTypes.OptionalGuardrails, extraGPUs...) {
@@ -664,7 +662,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 		}
 		return patchedResponse(buildPodPatches(origSnap, pod)), reasonOK
 	}
-	if !isOptionalInstanceType(nsObj, cfg) {
+	if !isOptionalInstanceType(nsInfo, cfg) {
 		return admission.Denied(fmt.Sprintf(
 			"pod must specify %s in labels",
 			naming.LabelInstanceType,
@@ -673,6 +671,9 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	optChanged, optErr := applyOptionalNativePodSpec(ctx, m.catalogReader(), &pod.Spec, &pod.Annotations, rdmaRequested, true, cfg)
 	if optErr != nil {
 		return admission.Denied(optErr.Error()), denyReason(optErr, reasonOptionalGuardrail)
+	}
+	if enforceAcceleratorDeviceIsolation(&pod.Spec, cfg) {
+		optChanged = true
 	}
 	if !trusted {
 		if err := validateFinalRuntimeClass(&pod.Spec, false, extraGPUs...); err != nil {
@@ -689,19 +690,15 @@ func namespaceHasComputeResourceQuota(ctx context.Context, c client.Reader, ns s
 	if c == nil || ns == "" {
 		return false
 	}
-	for _, rqName := range []string{naming.NamespaceResourceQuotaName, naming.ResourceQuotaName} {
-		rq := &corev1.ResourceQuota{}
-		if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: rqName}, rq); err != nil {
-			continue
-		}
-		if _, hasCPU := rq.Spec.Hard[corev1.ResourceRequestsCPU]; hasCPU {
-			return true
-		}
-		if _, hasMem := rq.Spec.Hard[corev1.ResourceRequestsMemory]; hasMem {
-			return true
-		}
+	rq := &corev1.ResourceQuota{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.NamespaceResourceQuotaName}, rq); err != nil {
+		return false
 	}
-	return false
+	if _, hasCPU := rq.Spec.Hard[corev1.ResourceRequestsCPU]; hasCPU {
+		return true
+	}
+	_, hasMem := rq.Spec.Hard[corev1.ResourceRequestsMemory]
+	return hasMem
 }
 
 func stripProtectedCNIAnnotations(annotations map[string]string) bool {
@@ -858,6 +855,27 @@ func controllerOwnerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
 	return nil
 }
 
+func fetchOwnerMetadata(
+	ctx context.Context,
+	c client.Reader,
+	namespace string,
+	ref *metav1.OwnerReference,
+) (*metav1.PartialObjectMetadata, error) {
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	if err != nil {
+		return nil, err
+	}
+	meta := &metav1.PartialObjectMetadata{}
+	meta.SetGroupVersionKind(gv.WithKind(ref.Kind))
+	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, meta); err != nil {
+		return nil, err
+	}
+	if ref.UID != "" && meta.GetUID() != ref.UID {
+		return nil, fmt.Errorf("owner %s/%s UID mismatch", ref.Kind, ref.Name)
+	}
+	return meta, nil
+}
+
 func fetchOwnerObject(
 	ctx context.Context,
 	c client.Reader,
@@ -872,6 +890,10 @@ func fetchOwnerObject(
 	u.SetGroupVersionKind(gv.WithKind(ref.Kind))
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, u); err != nil {
 		return nil, err
+	}
+	// S7: Verify ownerRef.UID == target.GetUID() on every hop whenever UID is set.
+	if ref.UID != "" && u.GetUID() != ref.UID {
+		return nil, fmt.Errorf("owner %s/%s UID mismatch", ref.Kind, ref.Name)
 	}
 	return u, nil
 }
@@ -888,7 +910,7 @@ func isMultiNodeCapableKind(kind string) bool {
 
 func isServingOwnerKind(kind string) bool {
 	switch kind {
-	case kindReplicaSet, kindStatefulSet, kindDaemonSet:
+	case kindReplicaSet, kindStatefulSet, kindDaemonSet, kindLeaderWorkerSet:
 		return true
 	}
 	return false
@@ -926,12 +948,22 @@ func (m *PodMutator) verifyPodControllerOwner(
 		if ref.UID != "" && m.ownerCache.hasVerified(cacheKey) {
 			return nil
 		}
+		// Zero-RTT PartialObjectMetadata UID check for serving owners when MetadataReader is configured.
+		if !isKueueParent && m.MetadataReader != nil {
+			_, metaErr := fetchOwnerMetadata(ctx, m.MetadataReader, namespace, ref)
+			if metaErr == nil {
+				if ref.UID != "" {
+					m.ownerCache.markVerified(cacheKey)
+				}
+				return nil
+			}
+			if !apierrors.IsNotFound(metaErr) {
+				return fmt.Errorf("verify parent %s/%s: %w", ref.Kind, ref.Name, metaErr)
+			}
+		}
 		owner, err := fetchOwnerObject(ctx, m.Client, namespace, ref)
 		if err != nil {
 			return fmt.Errorf("verify parent %s/%s: %w", ref.Kind, ref.Name, err)
-		}
-		if ref.UID != "" && owner.GetUID() != ref.UID {
-			return fmt.Errorf("parent %s/%s UID mismatch", ref.Kind, ref.Name)
 		}
 		if isKueueParent && isParentWorkloadSuspended(owner) {
 			return fmt.Errorf("cannot create child Pod while parent %s/%s is suspended", ref.Kind, ref.Name)
@@ -1022,10 +1054,6 @@ func parseRDMARequest(labels, annotations map[string]string) (bool, error) {
 	default:
 		return false, denyErr(reasonRDMAPolicy, "invalid %s value %q: must be \"true\" or \"false\"", naming.LabelNetworkRDMA, raw)
 	}
-}
-
-func applyInstanceTypeToPod(pod *corev1.Pod, it *v1.InstanceType, enableRDMA bool, extraGPUs ...string) {
-	applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, enableRDMA, true, extraGPUs...)
 }
 
 // backfillOverlayShmSizeLimits sizes memory-backed /dev/shm emptyDir volumes
@@ -1332,30 +1360,27 @@ func applyInstanceTypeGPUAndEnv(
 	markChanged func(),
 ) {
 	gpuResName := instancetype.GPUResourceName(it.Spec.GPUModel)
-	if it.Spec.GPU > 0 {
-		if spec.RuntimeClassName == nil && instancetype.IsNVIDIAGPUResource(gpuResName) {
-			markChanged()
-			rc := runtimeClassNVIDIA
-			spec.RuntimeClassName = &rc
-		}
-		if len(spec.Containers) > 0 && instancetype.IsNVIDIAGPUResource(gpuResName) {
-			if stripVoidNVIDIAVisibleDevices(&spec.Containers[0]) {
-				markChanged()
-			}
-		}
-		if len(spec.Containers) > 0 && stampTrustGrants && annotations != nil && instancetype.IsMIGResourceName(gpuResName) {
-			if (*annotations)[naming.AnnotationMIGGranted] != valueTrue {
-				markChanged()
-				if *annotations == nil {
-					*annotations = map[string]string{}
-				}
-				(*annotations)[naming.AnnotationMIGGranted] = valueTrue
-			}
-		}
+	if it.Spec.GPU <= 0 {
 		return
 	}
-	if stampTrustGrants && len(spec.Containers) > 0 && ensureVoidNVIDIAVisibleDevices(&spec.Containers[0]) {
+	if spec.RuntimeClassName == nil && instancetype.IsNVIDIAGPUResource(gpuResName) {
 		markChanged()
+		rc := runtimeClassNVIDIA
+		spec.RuntimeClassName = &rc
+	}
+	if len(spec.Containers) > 0 && instancetype.IsNVIDIAGPUResource(gpuResName) {
+		if stripVoidNVIDIAVisibleDevices(&spec.Containers[0]) {
+			markChanged()
+		}
+	}
+	if len(spec.Containers) > 0 && stampTrustGrants && annotations != nil && instancetype.IsMIGResourceName(gpuResName) {
+		if (*annotations)[naming.AnnotationMIGGranted] != valueTrue {
+			markChanged()
+			if *annotations == nil {
+				*annotations = map[string]string{}
+			}
+			(*annotations)[naming.AnnotationMIGGranted] = valueTrue
+		}
 	}
 }
 
@@ -1364,8 +1389,7 @@ func itSpecHasGPU(it *v1.InstanceType) bool {
 }
 
 const (
-	envNVIDIAVisibleDevices  = "NVIDIA_VISIBLE_DEVICES"
-	nvidiaVisibleDevicesVoid = "void"
+	envNVIDIAVisibleDevices = "NVIDIA_VISIBLE_DEVICES"
 )
 
 func isVoidNVIDIAVisibleDevices(e corev1.EnvVar) bool {
@@ -1399,22 +1423,6 @@ func stripVoidNVIDIAVisibleDevices(c *corev1.Container) bool {
 	} else {
 		c.Env = kept
 	}
-	return true
-}
-
-// ensureVoidNVIDIAVisibleDevices injects NVIDIA_VISIBLE_DEVICES=void onto the
-// primary container of a 0-GPU Pod when no NVIDIA_VISIBLE_DEVICES entry is set.
-func ensureVoidNVIDIAVisibleDevices(c *corev1.Container) bool {
-	if c == nil {
-		return false
-	}
-	if slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == envNVIDIAVisibleDevices }) {
-		return false
-	}
-	c.Env = append(c.Env, corev1.EnvVar{
-		Name:  envNVIDIAVisibleDevices,
-		Value: nvidiaVisibleDevicesVoid,
-	})
 	return true
 }
 
@@ -1785,6 +1793,7 @@ func hasToleration(tols []corev1.Toleration, key string) bool {
 
 type admissionNamespaceInfo struct {
 	ns                  *corev1.Namespace
+	instanceTypePolicy  string
 	defaultQueue        string
 	defaultInstanceType string
 	maxExecTimeReserved string
@@ -1793,15 +1802,15 @@ type admissionNamespaceInfo struct {
 	// egressProxyProfile names the platform egress profile whose httpProxy is
 	// injected into Pods (workspace.scclabs.dev/egress-proxy-profile).
 	egressProxyProfile string
-	// defaultJobTTL carries the Namespace default spec.ttlSecondsAfterFinished
-	// for batch/v1 Jobs (workspace.scclabs.dev/default-job-ttl).
+	// defaultJobTTL carries the Workspace default spec.ttlSecondsAfterFinished
+	// for batch/v1 Jobs.
 	defaultJobTTL int32
 }
 
-// lookupNamespaceAdmission resolves admission defaults purely from the target
-// Namespace labels (projected by Workspace and NamespaceQueue controllers and
-// protected by namespace-label-guard) plus platform defaults, without querying
-// Workspace or NamespaceQueue CRDs.
+// lookupNamespaceAdmission resolves admission defaults from the target Namespace
+// and its materialized Workspace CR in the local informer cache (zero APIServer RTT).
+// If the Workspace still references an unmaterialized WorkspaceTemplate, template
+// defaults are merged on the fly from cache as a safety net.
 func lookupNamespaceAdmission(
 	ctx context.Context,
 	c client.Reader,
@@ -1821,38 +1830,33 @@ func lookupNamespaceAdmission(
 	if ns.Labels[naming.LabelWebhookMutate] != valueTrue && ns.Labels[naming.LabelWorkspace] == "" {
 		return nil, true, nil
 	}
-	if strings.HasSuffix(nsName, naming.BuildNamespaceSuffix) && ns.Labels[naming.LabelInstanceTypePolicy] == "" {
+	if isExemptNamespaceSuffix(nsName, cfg) && ns.Labels[naming.LabelInstanceTypePolicy] == "" {
 		return nil, true, nil
 	}
 	info := &admissionNamespaceInfo{
-		ns:                  ns,
-		defaultQueue:        strings.TrimSpace(ns.Labels[naming.LabelDefaultQueue]),
-		defaultInstanceType: strings.TrimSpace(ns.Labels[naming.LabelDefaultInstanceType]),
-		egressProxyProfile:  strings.TrimSpace(ns.Labels[naming.LabelEgressProxyProfile]),
-	}
-	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeReserved])); ok {
-		info.maxExecTimeReserved = strconv.FormatInt(secs, 10)
-	}
-	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeOnDemand])); ok {
-		info.maxExecTimeOnDemand = strconv.FormatInt(secs, 10)
-	}
-	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeSpot])); ok {
-		info.maxExecTimeSpot = strconv.FormatInt(secs, 10)
-	}
-	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultJobTTL])); ok &&
-		secs >= minDefaultJobTTLSeconds && secs <= math.MaxInt32 {
-		info.defaultJobTTL = int32(secs)
+		ns:                 ns,
+		instanceTypePolicy: strings.TrimSpace(ns.Labels[naming.LabelInstanceTypePolicy]),
+		egressProxyProfile: strings.TrimSpace(ns.Labels[naming.LabelEgressProxyProfile]),
 	}
 
-	// Read Workspace directly from the local informer cache (zero API server RTT)
-	// instead of relying on Namespace label relay copies.
 	wsName := strings.TrimSpace(ns.Labels[naming.LabelWorkspace])
 	if wsName == "" {
 		wsName = nsName
 	}
 	ws := &v1.Workspace{}
-	if wsErr := c.Get(ctx, types.NamespacedName{Name: wsName}, ws); wsErr == nil && ws.Spec.Compute != nil {
-		applyWorkspaceAdmissionConfig(info, ws)
+	if wsErr := c.Get(ctx, types.NamespacedName{Name: wsName}, ws); wsErr == nil {
+		effectiveSpec := ws.Spec
+		if effectiveSpec.TemplateRef != nil &&
+			strings.TrimSpace(effectiveSpec.TemplateRef.Name) != "" &&
+			ws.Annotations[naming.AnnotationTemplateApplied] == "" {
+			tpl := &v1.WorkspaceTemplate{}
+			if tplErr := c.Get(ctx, types.NamespacedName{Name: strings.TrimSpace(effectiveSpec.TemplateRef.Name)}, tpl); tplErr == nil {
+				effectiveSpec = template.Merge(effectiveSpec, &tpl.Spec.Defaults)
+			}
+		}
+		if effectiveSpec.Compute != nil {
+			applyWorkspaceAdmissionConfig(info, effectiveSpec.Compute, ws.Status.LocalQueue)
+		}
 	}
 
 	if info.defaultQueue == "" {
@@ -1865,37 +1869,40 @@ func lookupNamespaceAdmission(
 	return info, false, nil
 }
 
-func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, ws *v1.Workspace) {
-	if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
+func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, compute *v1.WorkspaceComputeSpec, statusLocalQueue string) {
+	if info.instanceTypePolicy == "" && compute.InstanceTypePolicy != "" {
+		info.instanceTypePolicy = string(compute.InstanceTypePolicy)
+	}
+	if q := strings.TrimSpace(statusLocalQueue); q != "" {
 		info.defaultQueue = q
-	} else if q := strings.TrimSpace(ws.Spec.Compute.DefaultQueue); q != "" {
+	} else if q := strings.TrimSpace(compute.DefaultQueue); q != "" {
 		info.defaultQueue = q
 	}
-	if it := strings.TrimSpace(ws.Spec.Compute.DefaultInstanceType); it != "" {
+	if it := strings.TrimSpace(compute.DefaultInstanceType); it != "" {
 		info.defaultInstanceType = it
 	}
-	if ws.Spec.Compute.DefaultJobTTLSecondsAfterFinished != nil {
-		if ttl := *ws.Spec.Compute.DefaultJobTTLSecondsAfterFinished; ttl >= minDefaultJobTTLSeconds {
+	if compute.DefaultJobTTLSecondsAfterFinished != nil {
+		if ttl := *compute.DefaultJobTTLSecondsAfterFinished; ttl >= minDefaultJobTTLSeconds {
 			info.defaultJobTTL = ttl
 		}
 	}
-	if fallback := durationToWholeSeconds(ws.Spec.Compute.MaxExecutionTime); fallback != "" {
+	if fallback := durationToWholeSeconds(compute.MaxExecutionTime); fallback != "" {
 		info.maxExecTimeReserved = fallback
 		info.maxExecTimeOnDemand = fallback
 		info.maxExecTimeSpot = fallback
 	}
-	if ws.Spec.Compute.Reserved != nil {
-		if s := durationToWholeSeconds(ws.Spec.Compute.Reserved.MaxExecutionTime); s != "" {
+	if compute.Reserved != nil {
+		if s := durationToWholeSeconds(compute.Reserved.MaxExecutionTime); s != "" {
 			info.maxExecTimeReserved = s
 		}
 	}
-	if ws.Spec.Compute.OnDemand != nil {
-		if s := durationToWholeSeconds(ws.Spec.Compute.OnDemand.MaxExecutionTime); s != "" {
+	if compute.OnDemand != nil {
+		if s := durationToWholeSeconds(compute.OnDemand.MaxExecutionTime); s != "" {
 			info.maxExecTimeOnDemand = s
 		}
 	}
-	if ws.Spec.Compute.Spot != nil {
-		if s := durationToWholeSeconds(ws.Spec.Compute.Spot.MaxExecutionTime); s != "" {
+	if compute.Spot != nil {
+		if s := durationToWholeSeconds(compute.Spot.MaxExecutionTime); s != "" {
 			info.maxExecTimeSpot = s
 		}
 	}
@@ -2051,11 +2058,11 @@ func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1
 	return changed, nil
 }
 
-func helperRoleLabelKey(labels map[string]string, cfg *platform.Config) (string, bool) {
+func helperRoleLabelKey(labels map[string]string, cfg *platform.Config, enabledIntegrations map[string]bool) (string, bool) {
 	if labels[naming.LabelWorkloadRole] == naming.WorkloadRoleHelper {
 		return naming.LabelWorkloadRole, true
 	}
-	if cfg != nil && cfg.Integrations.DevBox && labels[labelWorkloadRole] == workloadRoleHelper {
+	if isDevBoxEnabled(cfg, enabledIntegrations) && labels[labelWorkloadRole] == workloadRoleHelper {
 		return labelWorkloadRole, true
 	}
 	return "", false

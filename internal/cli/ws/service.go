@@ -28,12 +28,11 @@ import (
 
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"k8s.io/client-go/dynamic"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/access"
@@ -64,7 +63,7 @@ const (
 
 var dnsLabelRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
-// Service executes Tier 1 (platform) and Tier 2 (access) identity operations.
+// Service executes Tier 1 (platform), Tier 2 (access), and cluster operations.
 type Service struct {
 	Clients    *Clients
 	AccountsNS string
@@ -156,63 +155,56 @@ func (s *Service) platformNS() string {
 	return platform.DefaultNamespace
 }
 
-func (s *Service) requireCtrlClient() (ctrlclient.Client, error) {
-	if s.Clients == nil || s.Clients.Ctrl == nil {
+func (s *Service) requireCoreClient() (CoreClient, error) {
+	if s.Clients == nil || s.Clients.Core == nil {
 		return nil, errors.New("workspace CRD client is not configured")
 	}
-	return s.Clients.Ctrl, nil
+	return s.Clients.Core, nil
+}
+
+func (s *Service) requireDynamicClient() (dynamic.Interface, error) {
+	if s.Clients == nil || s.Clients.Dynamic == nil {
+		return nil, errors.New("kubernetes dynamic client is not configured")
+	}
+	return s.Clients.Dynamic, nil
 }
 
 func (s *Service) getWorkspace(ctx context.Context, name string) (*v1.Workspace, error) {
-	if s.Clients == nil {
-		return nil, errors.New("kubernetes clients are not configured")
+	core, err := s.requireCoreClient()
+	if err != nil {
+		return nil, err
 	}
-	if s.Clients.WS != nil {
-		return s.Clients.WS.GetWorkspace(ctx, name)
-	}
-	if s.Clients.Ctrl != nil {
-		ws := &v1.Workspace{}
-		if err := s.Clients.Ctrl.Get(ctx, types.NamespacedName{Name: name}, ws); err != nil {
-			return nil, err
-		}
-		return ws, nil
-	}
-	return nil, errors.New("workspace client is not configured")
+	return core.Workspaces().Get(ctx, name)
 }
 
 func (s *Service) listWorkspaces(ctx context.Context) (*v1.WorkspaceList, error) {
-	if s.Clients == nil {
-		return nil, errors.New("kubernetes clients are not configured")
+	core, err := s.requireCoreClient()
+	if err != nil {
+		return nil, err
 	}
-	if s.Clients.WS != nil {
-		return s.Clients.WS.ListWorkspaces(ctx)
-	}
-	if s.Clients.Ctrl != nil {
-		list := &v1.WorkspaceList{}
-		if err := s.Clients.Ctrl.List(ctx, list); err != nil {
-			return nil, err
-		}
-		return list, nil
-	}
-	return nil, errors.New("workspace client is not configured")
+	return core.Workspaces().List(ctx)
 }
 
-func (s *Service) configMapReader() ctrlclient.Reader {
-	if s.Clients != nil && s.Clients.Kube != nil {
-		return kubeConfigMapReader{kube: s.Clients.Kube}
+func (s *Service) listResourcePools(ctx context.Context) (*v1.ResourcePoolList, error) {
+	core, err := s.requireCoreClient()
+	if err != nil {
+		return nil, err
 	}
-	if s.Clients != nil && s.Clients.Ctrl != nil {
-		return s.Clients.Ctrl
+	return core.ResourcePools().List(ctx)
+}
+
+func isResourceMissingErr(err error) bool {
+	if err == nil {
+		return false
 	}
-	return nil
+	return meta.IsNoMatchError(err) || apierrors.IsNotFound(err)
 }
 
 func (s *Service) loadPlatformConfig(ctx context.Context) (*platform.Config, error) {
-	reader := s.configMapReader()
-	if reader == nil {
+	if s.Clients == nil || s.Clients.Kube == nil {
 		return platform.Parse(nil)
 	}
-	return platform.Load(ctx, reader, s.platformNS())
+	return platform.LoadFromKube(ctx, s.Clients.Kube, s.platformNS())
 }
 
 // ResolveWorkspaceNamespace enforces the strict Workspace -> Namespace resolution invariant.
@@ -292,58 +284,18 @@ func (s *Service) rotateServiceAccountUID(ctx context.Context, ns, saName string
 	})
 }
 
-func (s *Service) mintTokenAndRender(
-	ctx context.Context,
-	saNS, saName, contextNS string,
-	duration time.Duration,
-	recordAudit bool,
-) ([]byte, time.Time, error) {
-	expSec, err := ValidateDuration(duration)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
+func (s *Service) renderTokenKubeconfig(saName, contextNS, token string) ([]byte, error) {
 	if s.Clients.EndpointErr != nil {
-		return nil, time.Time{}, s.Clients.EndpointErr
+		return nil, s.Clients.EndpointErr
 	}
-	sa, err := s.Clients.Kube.CoreV1().ServiceAccounts(saNS).Get(ctx, saName, metav1.GetOptions{})
-	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("get ServiceAccount %s/%s: %w", saNS, saName, err)
+	if strings.TrimSpace(token) == "" {
+		return nil, fmt.Errorf("apiserver returned empty token for %s", saName)
 	}
-	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
-		return nil, time.Time{}, fmt.Errorf("account %s/%s is suspended; resume it before issuing a kubeconfig", saNS, saName)
-	}
-
-	tr, err := s.Clients.Kube.CoreV1().ServiceAccounts(saNS).CreateToken(
-		ctx,
-		saName,
-		&authnv1.TokenRequest{
-			Spec: authnv1.TokenRequestSpec{
-				ExpirationSeconds: &expSec,
-			},
-		},
-		metav1.CreateOptions{},
-	)
-	if err != nil {
-		return nil, time.Time{}, fmt.Errorf("create TokenRequest for %s/%s: %w", saNS, saName, err)
-	}
-	if strings.TrimSpace(tr.Status.Token) == "" {
-		return nil, time.Time{}, fmt.Errorf("apiserver returned empty token for %s/%s", saNS, saName)
-	}
-
 	userName := saName
 	if s.Clients.Endpoint.ClusterName != "" {
 		userName = fmt.Sprintf("%s@%s", saName, s.Clients.Endpoint.ClusterName)
 	}
-	data, err := RenderKubeconfig(s.Clients.Endpoint, userName, contextNS, tr.Status.Token)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-
-	expiresAt := tr.Status.ExpirationTimestamp.Time
-	if recordAudit {
-		s.recordAuditBestEffort(ctx, saNS, saName, expiresAt)
-	}
-	return data, expiresAt, nil
+	return RenderKubeconfig(s.Clients.Endpoint, userName, contextNS, token)
 }
 
 func (s *Service) recordAuditBestEffort(ctx context.Context, saNS, saName string, expiresAt time.Time) {
@@ -380,54 +332,6 @@ func (s *Service) resolveCallerIdentity(ctx context.Context) string {
 		return ""
 	}
 	return strings.TrimSpace(ssr.Status.UserInfo.Username)
-}
-
-func (s *Service) ensureRoleBinding(ctx context.Context, rb *rbacv1.RoleBinding) error {
-	rbClient := s.Clients.Kube.RbacV1().RoleBindings(rb.Namespace)
-	existing, err := rbClient.Get(ctx, rb.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, createErr := rbClient.Create(ctx, rb, metav1.CreateOptions{})
-		return createErr
-	}
-	if err != nil {
-		return err
-	}
-	if existing.RoleRef != rb.RoleRef {
-		if delErr := rbClient.Delete(ctx, rb.Name, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
-			return delErr
-		}
-		_, createErr := rbClient.Create(ctx, rb, metav1.CreateOptions{})
-		return createErr
-	}
-	updated := existing.DeepCopy()
-	updated.Labels = rb.Labels
-	updated.Subjects = rb.Subjects
-	_, err = rbClient.Update(ctx, updated, metav1.UpdateOptions{})
-	return err
-}
-
-func (s *Service) ensureClusterRoleBinding(ctx context.Context, crb *rbacv1.ClusterRoleBinding) error {
-	crbClient := s.Clients.Kube.RbacV1().ClusterRoleBindings()
-	existing, err := crbClient.Get(ctx, crb.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, createErr := crbClient.Create(ctx, crb, metav1.CreateOptions{})
-		return createErr
-	}
-	if err != nil {
-		return err
-	}
-	if existing.RoleRef != crb.RoleRef {
-		if delErr := crbClient.Delete(ctx, crb.Name, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
-			return delErr
-		}
-		_, createErr := crbClient.Create(ctx, crb, metav1.CreateOptions{})
-		return createErr
-	}
-	updated := existing.DeepCopy()
-	updated.Labels = crb.Labels
-	updated.Subjects = crb.Subjects
-	_, err = crbClient.Update(ctx, updated, metav1.UpdateOptions{})
-	return err
 }
 
 var parseGeneration = access.ParseGeneration

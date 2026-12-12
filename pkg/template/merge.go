@@ -1,8 +1,6 @@
 // Package template implements deterministic structured merging of
 // WorkspaceTemplate defaults into a Workspace spec. Workspace fields that are
-// explicitly set (non-zero scalars, non-nil pointers, non-empty lists) always win;
-// the merge result is only used to project child CRs and is never written back
-// into Workspace.spec.
+// explicitly set (non-zero scalars, non-nil pointers, non-empty lists) always win.
 package template
 
 import (
@@ -147,6 +145,9 @@ func mergeReserved(dst, def *v1.WorkspaceReservedQueueSpec) *v1.WorkspaceReserve
 	}
 	dst.Enabled = boolOr(dst.Enabled, def.Enabled)
 	dst.MaxExecutionTime = durationOr(dst.MaxExecutionTime, def.MaxExecutionTime)
+	if dst.QueueingStrategy == "" {
+		dst.QueueingStrategy = def.QueueingStrategy
+	}
 	if len(dst.Quotas) == 0 && len(def.Quotas) > 0 {
 		dst.Quotas = def.Quotas
 	}
@@ -165,6 +166,10 @@ func mergeElastic(dst, def *v1.WorkspaceElasticQueueSpec) *v1.WorkspaceElasticQu
 		dst.BorrowLimitByFamily = def.BorrowLimitByFamily
 	}
 	dst.MaxExecutionTime = durationOr(dst.MaxExecutionTime, def.MaxExecutionTime)
+	if dst.QueueingStrategy == "" {
+		dst.QueueingStrategy = def.QueueingStrategy
+	}
+	dst.FairSharingWeight = int32Or(dst.FairSharingWeight, def.FairSharingWeight)
 	return dst
 }
 

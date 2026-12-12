@@ -1,0 +1,239 @@
+{{- if and (eq (include "workspace.webhookDedicated" .) "true") (eq (include "workspace.webhookEnabled" .) "true") }}
+{{- $mgr := .Values.manager | default dict }}
+{{- $wh := .Values.webhook | default dict }}
+{{- $whDep := $wh.deployment | default dict }}
+{{- $whPDB := $whDep.pdb | default dict }}
+{{- $whHPA := $wh.hpa | default dict }}
+{{- $img := $mgr.image | default dict }}
+{{- $healthPort := ($mgr.healthProbe | default dict).port | default 8081 }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
+{{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
+{{- $cm := .Values.certManager | default dict }}
+{{- $metricsCertEnabled := and $cm.enabled $metricsEnabled $metricsSecure }}
+{{- $enabledIntegrations := include "workspace.enabledIntegrationsCSV" . }}
+{{- $enableHTTP2 := true }}
+{{- if and (hasKey $mgr "enableHTTP2") (not (kindIs "invalid" $mgr.enableHTTP2)) }}
+{{-   $enableHTTP2 = $mgr.enableHTTP2 }}
+{{- end }}
+{{- $zapDevelopment := false }}
+{{- if and (hasKey $mgr "zapDevelopment") (not (kindIs "invalid" $mgr.zapDevelopment)) }}
+{{-   $zapDevelopment = $mgr.zapDevelopment }}
+{{- end }}
+{{- $gomemlimit := "440MiB" }}
+{{- if and (hasKey $mgr "gomemlimit") (not (kindIs "invalid" $mgr.gomemlimit)) }}
+{{-   $gomemlimit = toString $mgr.gomemlimit }}
+{{- end }}
+{{- $resources := $whDep.resources | default $mgr.resources }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "webhook" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+spec:
+  {{- if not ($whHPA.enabled | default false) }}
+  replicas: {{ $whDep.replicas | default 2 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "workspace.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      control-plane: webhook-server
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/default-container: webhook
+      labels:
+        app.kubernetes.io/name: {{ include "workspace.name" . }}
+        helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
+        control-plane: webhook-server
+    spec:
+      {{- with $mgr.topologySpreadConstraints }}
+      topologySpreadConstraints: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mgr.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with $mgr.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mgr.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mgr.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mgr.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+      - name: webhook
+        args:
+        {{- if $metricsEnabled }}
+        - --metrics-bind-address=:{{ $metrics.port | default 8443 }}
+        {{- if not $metricsSecure }}
+        - --metrics-secure=false
+        {{- end }}
+        {{- if $metricsCertEnabled }}
+        - --metrics-cert-path=/tmp/k8s-metrics-server/metrics-certs
+        {{- end }}
+        {{- else }}
+        - --metrics-bind-address=0
+        {{- end }}
+        - --health-probe-bind-address=:{{ $healthPort }}
+        - --accounts-namespace={{ include "workspace.accountsNamespace" . }}
+        - --managers-namespace={{ include "workspace.managersNamespace" . }}
+        - --manager-sa-name={{ include "workspace.serviceAccountName" . }}
+        - --mode=webhook
+        - --enable-webhook
+        - --webhook-port={{ $wh.port | default 9443 }}
+        - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
+        - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
+        - --enable-http2={{ $enableHTTP2 }}
+        - --zap-devel={{ $zapDevelopment }}
+        {{- if ne $enabledIntegrations "" }}
+        - --enabled-integrations={{ $enabledIntegrations }}
+        {{- end }}
+        {{- if eq (include "workspace.kueueEnabled" .) "false" }}
+        - --enable-kueue=false
+        {{- end }}
+        env:
+        - name: WORKSPACE_NAMESPACE
+          value: {{ .Release.Namespace }}
+        {{- if ne $gomemlimit "" }}
+        - name: GOMEMLIMIT
+          value: {{ $gomemlimit | quote }}
+        {{- end }}
+        image: "{{ $img.repository | default "controller" }}{{- if not (contains "@" ($img.repository | default "controller")) }}:{{ $img.tag | default .Chart.AppVersion }}{{- end }}"
+        {{- with $img.pullPolicy }}
+        imagePullPolicy: {{ . }}
+        {{- end }}
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: {{ $healthPort }}
+          initialDelaySeconds: 10
+          periodSeconds: 15
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: {{ $healthPort }}
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        ports:
+        - containerPort: {{ $healthPort }}
+          name: health
+          protocol: TCP
+        {{- if $metricsEnabled }}
+        - containerPort: {{ $metrics.port | default 8443 }}
+          name: metrics
+          protocol: TCP
+        {{- end }}
+        - containerPort: {{ $wh.port | default 9443 }}
+          name: webhook-server
+          protocol: TCP
+        resources:
+          {{- if $resources }}
+          {{- toYaml $resources | nindent 10 }}
+          {{- else }}
+          {}
+          {{- end }}
+        securityContext:
+          {{- if $mgr.securityContext }}
+          {{- toYaml $mgr.securityContext | nindent 10 }}
+          {{- else }}
+          {}
+          {{- end }}
+        volumeMounts:
+        - mountPath: /tmp/k8s-webhook-server/serving-certs
+          name: cert
+          readOnly: true
+        {{- if $metricsCertEnabled }}
+        - mountPath: /tmp/k8s-metrics-server/metrics-certs
+          name: metrics-certs
+          readOnly: true
+        {{- end }}
+      securityContext:
+        {{- if $mgr.podSecurityContext }}
+        {{- toYaml $mgr.podSecurityContext | nindent 8 }}
+        {{- else }}
+        {}
+        {{- end }}
+      serviceAccountName: {{ include "workspace.serviceAccountName" . }}
+      {{- if and (hasKey $mgr "terminationGracePeriodSeconds") (not (kindIs "invalid" $mgr.terminationGracePeriodSeconds)) }}
+      terminationGracePeriodSeconds: {{ $mgr.terminationGracePeriodSeconds }}
+      {{- end }}
+      volumes:
+      - name: cert
+        secret:
+          defaultMode: 420
+          secretName: {{ include "workspace.webhookCertSecretName" . }}
+      {{- if $metricsCertEnabled }}
+      - name: metrics-certs
+        secret:
+          defaultMode: 420
+          secretName: {{ include "workspace.metricsCertSecretName" . }}
+      {{- end }}
+{{- if $whHPA.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "webhook" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "workspace.resourceName" (dict "suffix" "webhook" "context" $) }}
+  minReplicas: {{ $whHPA.minReplicas | default 2 }}
+  maxReplicas: {{ $whHPA.maxReplicas | default 16 }}
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: {{ $whHPA.targetCPUUtilizationPercentage | default 70 }}
+{{- end }}
+{{- if $whPDB.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "webhook" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+spec:
+  {{- if and (hasKey $whPDB "maxUnavailable") (not (kindIs "invalid" $whPDB.maxUnavailable)) (ne (toString $whPDB.maxUnavailable) "") }}
+  maxUnavailable: {{ $whPDB.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ $whPDB.minAvailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "workspace.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      control-plane: webhook-server
+{{- end }}
+{{- end }}

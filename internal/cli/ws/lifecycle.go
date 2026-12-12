@@ -18,13 +18,13 @@ package ws
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
@@ -88,20 +88,22 @@ func (s *Service) resolveWorkspaceNameForLifecycle(ctx context.Context, workspac
 }
 
 func (s *Service) setWorkspaceSuspend(ctx context.Context, wsName string, suspend, drain bool) error {
-	ctrlClient, err := s.requireCtrlClient()
+	core, err := s.requireCoreClient()
 	if err != nil {
 		return err
 	}
-	ws := &v1.Workspace{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: wsName}, ws); err != nil {
-		return fmt.Errorf("get Workspace %q: %w", wsName, err)
+	specPatch := map[string]any{
+		"suspend": suspend,
 	}
-	orig := ws.DeepCopy()
-	ws.Spec.Suspend = suspend
 	if suspend && drain {
-		ws.Spec.SuspendPolicy = v1.SuspendPolicyHoldAndDrain
+		specPatch["suspendPolicy"] = v1.SuspendPolicyHoldAndDrain
 	}
-	if err := ctrlClient.Patch(ctx, ws, ctrlclient.MergeFrom(orig)); err != nil {
+	patchBytes, err := json.Marshal(map[string]any{"spec": specPatch})
+	if err != nil {
+		return fmt.Errorf("encode Workspace patch: %w", err)
+	}
+	ws, err := core.Workspaces().Patch(ctx, wsName, types.MergePatchType, patchBytes)
+	if err != nil {
 		return fmt.Errorf("patch Workspace %q: %w", wsName, err)
 	}
 	if suspend {

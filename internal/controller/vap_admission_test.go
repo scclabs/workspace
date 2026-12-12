@@ -603,11 +603,11 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(tenantCli.Create(ctx, spoofPlatformSec)).To(Satisfy(apierrors.IsForbidden))
 
-		// Tenant cannot pre-create reserved sibling-operator Secret names even without managed-by labels.
+		// Tenant cannot pre-create built-in platform-reserved Secret names even without managed-by labels.
 		for _, reservedSec := range []string{
-			"imgbuild-registry-pull",
-			"observability-credentials",
-			"observability-grafana-login",
+			"workspace-platform",
+			"workspace-webhook-server-cert",
+			"workspace-metrics-server-cert",
 		} {
 			forged := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
@@ -622,10 +622,10 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "spoof-gateway-pod", Namespace: testWS,
 				Labels: map[string]string{
-					"kueue.x-k8s.io/queue-name":        "ondemand",
-					"kueue.x-k8s.io/managed":           "true",
-					naming.LabelInstanceType:           "cpu-4c16g",
-					naming.PrefixGateway + "workspace": "other-ws",
+					"kueue.x-k8s.io/queue-name":     "ondemand",
+					"kueue.x-k8s.io/managed":        "true",
+					naming.LabelInstanceType:        "cpu-4c16g",
+					"gateway.scclabs.dev/workspace": "other-ws",
 				},
 			},
 			Spec: corev1.PodSpec{
@@ -845,7 +845,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 	})
 
 	It("restricts k8s.v1.cni.cncf.io/network-status mutations strictly to allowlisted Multus SAs", func() {
-		multusCli := clientAsUser("system:serviceaccount:spiderpool:spiderpool-agent")
+		multusCli := clientAsUser("system:serviceaccount:kube-system:multus")
 		otherSysCli := clientAsUser("system:serviceaccount:other-system:rogue")
 
 		// 1. Non-trusted tenant CREATE with pre-populated network-status is denied.

@@ -1,24 +1,24 @@
 {{- $rbac := .Values.rbac | default dict }}
 {{- $pc := $rbac.platformClient | default dict }}
 {{- if $pc.enabled }}
-{{- $saName := $pc.name | default "workspace-platform-client" }}
+{{- $saName := include "workspace.platformClientSAName" . }}
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
-{{- $saNS := $pc.namespace | default ($rbac.managersNamespace | default (include "workspace.managersNamespace" .)) }}
+{{- $saNS := include "workspace.managersNamespace" . }}
 # Optional static platform client ServiceAccount and bindings in the
-# managers namespace ({{ $saNS }}). Static roles (workspace-platform-client,
-# workspace-accounts-issuer) and RoleBinding scope VAP live in
-# workspace-platform-roles.yaml; the {{ $accountsNS }} and {{ $saNS }}
-# Namespaces live in identity-namespaces.yaml.
+# managers namespace ({{ $saNS }}). Tagged with workspace.scclabs.dev/identity-tier=platform
+# and app.kubernetes.io/managed-by=workspace so the controller discovers and binds
+# it into every managed Workspace namespace automatically (B6).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $saName }}
   namespace: {{ $saNS }}
   labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/managed-by: workspace
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
+    workspace.scclabs.dev/identity-tier: platform
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

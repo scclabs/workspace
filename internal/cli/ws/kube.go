@@ -26,15 +26,18 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery/cached/memory"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
@@ -93,17 +96,31 @@ type ClusterEndpoint struct {
 	InsecureSkipTLSVerify bool
 }
 
-// WorkspaceReader reads Workspace CRs from the cluster.
-type WorkspaceReader interface {
-	GetWorkspace(ctx context.Context, name string) (*v1.Workspace, error)
-	ListWorkspaces(ctx context.Context) (*v1.WorkspaceList, error)
+// ResourceClient provides typed CRUD and Patch operations for a cluster-scoped
+// workspace.scclabs.dev/v1alpha1 CRD using pure client-go REST.
+type ResourceClient[T any, L any] interface {
+	Get(ctx context.Context, name string) (*T, error)
+	List(ctx context.Context) (*L, error)
+	Create(ctx context.Context, obj *T) (*T, error)
+	Update(ctx context.Context, obj *T) (*T, error)
+	Patch(ctx context.Context, name string, pt types.PatchType, data []byte) (*T, error)
+	Delete(ctx context.Context, name string) error
 }
 
-// Clients bundles Kubernetes clients and selected cluster endpoint metadata.
+// CoreClient exposes typed pure client-go access to the 4 Core workspace CRDs.
+type CoreClient interface {
+	Workspaces() ResourceClient[v1.Workspace, v1.WorkspaceList]
+	ResourcePools() ResourceClient[v1.ResourcePool, v1.ResourcePoolList]
+	InstanceTypes() ResourceClient[v1.InstanceType, v1.InstanceTypeList]
+	WorkspaceTemplates() ResourceClient[v1.WorkspaceTemplate, v1.WorkspaceTemplateList]
+}
+
+// Clients bundles pure client-go Kubernetes clients and selected cluster endpoint metadata.
 type Clients struct {
 	Kube        kubernetes.Interface
-	WS          WorkspaceReader
-	Ctrl        ctrlclient.Client
+	Dynamic     dynamic.Interface
+	Mapper      meta.RESTMapper
+	Core        CoreClient
 	Endpoint    ClusterEndpoint
 	EndpointErr error
 }
@@ -120,64 +137,12 @@ func NewClientScheme() (*runtime.Scheme, error) {
 	return scheme, nil
 }
 
-type ctrlWorkspaceReader struct {
-	client ctrlclient.Client
-}
-
-// NewCtrlWorkspaceReader adapts a controller-runtime client to WorkspaceReader.
-func NewCtrlWorkspaceReader(c ctrlclient.Client) WorkspaceReader {
-	return ctrlWorkspaceReader{client: c}
-}
-
-func (r ctrlWorkspaceReader) GetWorkspace(ctx context.Context, name string) (*v1.Workspace, error) {
-	ws := &v1.Workspace{}
-	if err := r.client.Get(ctx, types.NamespacedName{Name: name}, ws); err != nil {
-		return nil, err
-	}
-	return ws, nil
-}
-
-func (r ctrlWorkspaceReader) ListWorkspaces(ctx context.Context) (*v1.WorkspaceList, error) {
-	list := &v1.WorkspaceList{}
-	if err := r.client.List(ctx, list); err != nil {
-		return nil, err
-	}
-	return list, nil
-}
-
-// kubeConfigMapReader adapts kubernetes.Interface to ctrlclient.Reader for platform.Load.
-type kubeConfigMapReader struct {
-	kube kubernetes.Interface
-}
-
-func (r kubeConfigMapReader) Get(
-	ctx context.Context,
-	key ctrlclient.ObjectKey,
-	obj ctrlclient.Object,
-	_ ...ctrlclient.GetOption,
-) error {
-	cm, ok := obj.(*corev1.ConfigMap)
-	if !ok {
-		return fmt.Errorf("kubeConfigMapReader only supports ConfigMap, got %T", obj)
-	}
-	got, err := r.kube.CoreV1().ConfigMaps(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	got.DeepCopyInto(cm)
-	return nil
-}
-
-func (r kubeConfigMapReader) List(_ context.Context, _ ctrlclient.ObjectList, _ ...ctrlclient.ListOption) error {
-	return errors.New("kubeConfigMapReader does not support List")
-}
-
-// restWorkspaceReader queries workspace.scclabs.dev/v1alpha1 via a standard RESTClient.
-type restWorkspaceReader struct {
+type restCoreClient struct {
 	restClient rest.Interface
 }
 
-func newRESTWorkspaceReader(cfg *rest.Config) (*restWorkspaceReader, error) {
+// NewRESTCoreClient constructs a pure client-go REST client for the 4 workspace.scclabs.dev/v1alpha1 CRDs.
+func NewRESTCoreClient(cfg *rest.Config) (CoreClient, error) {
 	scheme := runtime.NewScheme()
 	if err := v1.AddToScheme(scheme); err != nil {
 		return nil, err
@@ -194,34 +159,113 @@ func newRESTWorkspaceReader(cfg *rest.Config) (*restWorkspaceReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &restWorkspaceReader{restClient: rc}, nil
+	return &restCoreClient{restClient: rc}, nil
 }
 
-func (r *restWorkspaceReader) GetWorkspace(ctx context.Context, name string) (*v1.Workspace, error) {
-	raw, err := r.restClient.Get().Resource("workspaces").Name(name).DoRaw(ctx)
+func (c *restCoreClient) Workspaces() ResourceClient[v1.Workspace, v1.WorkspaceList] {
+	return restResourceClient[v1.Workspace, v1.WorkspaceList]{restClient: c.restClient, resource: "workspaces"}
+}
+
+func (c *restCoreClient) ResourcePools() ResourceClient[v1.ResourcePool, v1.ResourcePoolList] {
+	return restResourceClient[v1.ResourcePool, v1.ResourcePoolList]{restClient: c.restClient, resource: "resourcepools"}
+}
+
+func (c *restCoreClient) InstanceTypes() ResourceClient[v1.InstanceType, v1.InstanceTypeList] {
+	return restResourceClient[v1.InstanceType, v1.InstanceTypeList]{restClient: c.restClient, resource: "instancetypes"}
+}
+
+func (c *restCoreClient) WorkspaceTemplates() ResourceClient[v1.WorkspaceTemplate, v1.WorkspaceTemplateList] {
+	return restResourceClient[v1.WorkspaceTemplate, v1.WorkspaceTemplateList]{restClient: c.restClient, resource: "workspacetemplates"}
+}
+
+type restResourceClient[T any, L any] struct {
+	restClient rest.Interface
+	resource   string
+}
+
+func (c restResourceClient[T, L]) Get(ctx context.Context, name string) (*T, error) {
+	raw, err := c.restClient.Get().Resource(c.resource).Name(name).DoRaw(ctx)
 	if err != nil {
 		return nil, err
 	}
-	ws := &v1.Workspace{}
-	if err := json.Unmarshal(raw, ws); err != nil {
-		return nil, fmt.Errorf("decode Workspace %q: %w", name, err)
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode %s/%s: %w", c.resource, name, err)
 	}
-	return ws, nil
+	return &out, nil
 }
 
-func (r *restWorkspaceReader) ListWorkspaces(ctx context.Context) (*v1.WorkspaceList, error) {
-	raw, err := r.restClient.Get().Resource("workspaces").DoRaw(ctx)
+func (c restResourceClient[T, L]) List(ctx context.Context) (*L, error) {
+	raw, err := c.restClient.Get().Resource(c.resource).DoRaw(ctx)
 	if err != nil {
 		return nil, err
 	}
-	list := &v1.WorkspaceList{}
-	if err := json.Unmarshal(raw, list); err != nil {
-		return nil, fmt.Errorf("decode WorkspaceList: %w", err)
+	var out L
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode %s list: %w", c.resource, err)
 	}
-	return list, nil
+	return &out, nil
 }
 
-// LoadClients loads client-go clients and extracts the active context's exact cluster server and CA.
+func (c restResourceClient[T, L]) Create(ctx context.Context, obj *T) (*T, error) {
+	body, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s: %w", c.resource, err)
+	}
+	raw, err := c.restClient.Post().Resource(c.resource).
+		SetHeader("Content-Type", runtime.ContentTypeJSON).
+		Body(body).
+		DoRaw(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode created %s: %w", c.resource, err)
+	}
+	return &out, nil
+}
+
+func (c restResourceClient[T, L]) Update(ctx context.Context, obj *T) (*T, error) {
+	metaObj, ok := any(obj).(metav1.Object)
+	if !ok || strings.TrimSpace(metaObj.GetName()) == "" {
+		return nil, fmt.Errorf("%s update requires metadata.name", c.resource)
+	}
+	body, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode %s/%s: %w", c.resource, metaObj.GetName(), err)
+	}
+	raw, err := c.restClient.Put().Resource(c.resource).Name(metaObj.GetName()).
+		SetHeader("Content-Type", runtime.ContentTypeJSON).
+		Body(body).
+		DoRaw(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode updated %s/%s: %w", c.resource, metaObj.GetName(), err)
+	}
+	return &out, nil
+}
+
+func (c restResourceClient[T, L]) Patch(ctx context.Context, name string, pt types.PatchType, data []byte) (*T, error) {
+	raw, err := c.restClient.Patch(pt).Resource(c.resource).Name(name).Body(data).DoRaw(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode patched %s/%s: %w", c.resource, name, err)
+	}
+	return &out, nil
+}
+
+func (c restResourceClient[T, L]) Delete(ctx context.Context, name string) error {
+	return c.restClient.Delete().Resource(c.resource).Name(name).Do(ctx).Error()
+}
+
+// LoadClients loads pure client-go clients and extracts the active context's exact cluster server and CA.
 func LoadClients(flags *KubeFlags) (*Clients, error) {
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	if flags != nil && strings.TrimSpace(flags.Kubeconfig) != "" {
@@ -251,22 +295,20 @@ func LoadClients(flags *KubeFlags) (*Clients, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build kubernetes client: %w", err)
 	}
-	wsReader, err := newRESTWorkspaceReader(restCfg)
+	dynClient, err := dynamic.NewForConfig(restCfg)
 	if err != nil {
-		return nil, fmt.Errorf("build workspace client: %w", err)
+		return nil, fmt.Errorf("build dynamic client: %w", err)
 	}
-	scheme, err := NewClientScheme()
+	coreClient, err := NewRESTCoreClient(restCfg)
 	if err != nil {
-		return nil, fmt.Errorf("build client scheme: %w", err)
+		return nil, fmt.Errorf("build workspace core client: %w", err)
 	}
-	ctrlClient, err := ctrlclient.New(restCfg, ctrlclient.Options{Scheme: scheme})
-	if err != nil {
-		return nil, fmt.Errorf("build controller-runtime client: %w", err)
-	}
+	mapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(kubeClient.Discovery()))
 	return &Clients{
 		Kube:        kubeClient,
-		WS:          wsReader,
-		Ctrl:        ctrlClient,
+		Dynamic:     dynClient,
+		Mapper:      mapper,
+		Core:        coreClient,
 		Endpoint:    endpoint,
 		EndpointErr: endpointErr,
 	}, nil
@@ -345,51 +387,4 @@ func RenderKubeconfig(endpoint ClusterEndpoint, userName, namespace, token strin
 	}
 	cfg.CurrentContext = userName
 	return clientcmd.Write(*cfg)
-}
-
-// WriteKubeconfigFile atomically writes kubeconfig bytes with strict 0600 permissions.
-// Writing to a same-directory temporary file created with 0600 permissions before
-// renaming closes TOCTOU permission windows and prevents symlink-following attacks.
-func WriteKubeconfigFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if dir == "" {
-		dir = "."
-	}
-	if dir != "." {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("create output directory %q: %w", dir, err)
-		}
-	}
-	tmp, err := os.CreateTemp(dir, ".kubeconfig-*")
-	if err != nil {
-		return fmt.Errorf("create temporary kubeconfig in %q: %w", dir, err)
-	}
-	tmpPath := tmp.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temporary kubeconfig %q: %w", tmpPath, err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temporary kubeconfig %q: %w", tmpPath, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync temporary kubeconfig %q: %w", tmpPath, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temporary kubeconfig %q: %w", tmpPath, err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename kubeconfig %q -> %q: %w", tmpPath, path, err)
-	}
-	renamed = true
-	return nil
 }

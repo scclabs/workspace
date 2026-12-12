@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -28,13 +29,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/cilium"
+	"github.com/scclabs/workspace/internal/integration/gateway"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/integration/multus"
 	"github.com/scclabs/workspace/pkg/capacity"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -56,6 +57,8 @@ const (
 	reasonDegradedUnprotectedPodNetns = "DegradedUnprotectedPodNetns"
 	reasonChildConflict               = "ChildConflict"
 	workspaceAppLabelSelector         = "app.kubernetes.io/name=workspace"
+	certManagerGroupVersion           = "cert-manager.io/v1"
+	certManagerInjectCAAnnotation     = "cert-manager.io/inject-ca-from"
 )
 
 var expectedWorkspaceCRDs = []string{
@@ -163,7 +166,7 @@ func (s *Service) renderDoctorReport(report *DoctorReport) {
 }
 
 type clusterDoctorSnapshot struct {
-	ctrlErr    error
+	coreErr    error
 	nodes      []corev1.Node
 	nodesErr   error
 	pools      []v1.ResourcePool
@@ -172,11 +175,17 @@ type clusterDoctorSnapshot struct {
 	wsErr      error
 }
 
+// clusterCapabilities captures optional feature enablement detected from manager
+// Deployment/StatefulSet/Pod arguments and webhook annotations.
+type clusterCapabilities struct {
+	kueueFlag           *bool
+	certManagerExpected bool
+}
+
 func (s *Service) collectClusterDoctorSnapshot(ctx context.Context) *clusterDoctorSnapshot {
 	snap := &clusterDoctorSnapshot{}
-	ctrlClient, err := s.requireCtrlClient()
-	if err != nil {
-		snap.ctrlErr = err
+	if _, err := s.requireCoreClient(); err != nil {
+		snap.coreErr = err
 		return snap
 	}
 	if nodeList, nErr := s.Clients.Kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); nErr != nil {
@@ -184,39 +193,110 @@ func (s *Service) collectClusterDoctorSnapshot(ctx context.Context) *clusterDoct
 	} else {
 		snap.nodes = nodeList.Items
 	}
-	var poolList v1.ResourcePoolList
-	if pErr := ctrlClient.List(ctx, &poolList); pErr != nil {
+	if poolList, pErr := s.listResourcePools(ctx); pErr != nil {
 		snap.poolsErr = pErr
-	} else {
+	} else if poolList != nil {
 		snap.pools = poolList.Items
 	}
-	var wsList v1.WorkspaceList
-	if wErr := ctrlClient.List(ctx, &wsList); wErr != nil {
+	if wsList, wErr := s.listWorkspaces(ctx); wErr != nil {
 		snap.wsErr = wErr
-	} else {
+	} else if wsList != nil {
 		snap.workspaces = wsList.Items
 	}
 	return snap
 }
 
+const managerPodSelector = "control-plane=controller-manager"
+
+func (s *Service) detectManagerCapabilities(ctx context.Context, pods []corev1.Pod) clusterCapabilities {
+	var caps clusterCapabilities
+	ns := s.platformNS()
+
+	inspectContainers := func(containers []corev1.Container) {
+		for i := range containers {
+			args := append([]string(nil), containers[i].Command...)
+			args = append(args, containers[i].Args...)
+			parseManagerArgs(&caps, args)
+		}
+	}
+
+	if deps, err := s.Clients.Kube.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{
+		LabelSelector: managerPodSelector,
+	}); err == nil {
+		for i := range deps.Items {
+			inspectContainers(deps.Items[i].Spec.Template.Spec.Containers)
+		}
+	}
+	if stsList, err := s.Clients.Kube.AppsV1().StatefulSets(ns).List(ctx, metav1.ListOptions{
+		LabelSelector: managerPodSelector,
+	}); err == nil {
+		for i := range stsList.Items {
+			inspectContainers(stsList.Items[i].Spec.Template.Spec.Containers)
+		}
+	}
+	for i := range pods {
+		inspectContainers(pods[i].Spec.Containers)
+	}
+	return caps
+}
+
+func parseManagerArgs(caps *clusterCapabilities, args []string) {
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		switch {
+		case arg == "--enable-kueue":
+			v := true
+			caps.kueueFlag = &v
+		case strings.HasPrefix(arg, "--enable-kueue="):
+			if b, err := strconv.ParseBool(strings.TrimPrefix(arg, "--enable-kueue=")); err == nil {
+				caps.kueueFlag = &b
+			}
+		case strings.HasPrefix(arg, "--controllers="):
+			csv := strings.TrimPrefix(arg, "--controllers=")
+			if !csvContains(csv, "queue") {
+				v := false
+				caps.kueueFlag = &v
+			}
+		case arg == "--controllers" && i+1 < len(args):
+			i++
+			if !csvContains(args[i], "queue") {
+				v := false
+				caps.kueueFlag = &v
+			}
+		}
+	}
+}
+
+func csvContains(csv, target string) bool {
+	for item := range strings.SplitSeq(csv, ",") {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) runClusterDoctor(ctx context.Context) *DoctorReport {
 	report := &DoctorReport{Scope: "cluster"}
-	s.checkManagerPods(ctx, report)
+	pods := s.checkManagerPods(ctx, report)
+	caps := s.detectManagerCapabilities(ctx, pods)
 	s.checkWorkspaceCRDs(report)
-	s.checkMutatingWebhooks(ctx, report)
+	s.checkMutatingWebhooks(ctx, &caps, report)
 	s.checkValidatingAdmissionPolicies(ctx, report)
 	cfg := s.checkPlatformConfig(ctx, report)
-	s.checkKueueAPI(cfg, report)
+	snap := s.collectClusterDoctorSnapshot(ctx)
+	s.checkKueueAPI(cfg, caps, snap, report)
 	s.checkCiliumAPI(cfg, report)
 	s.checkMultiNetworkPolicyAPI(cfg, report)
-	snap := s.collectClusterDoctorSnapshot(ctx)
+	s.checkGatewayAPI(cfg, report)
+	s.checkCertManagerAPI(caps, report)
 	s.checkClusterCapacity(cfg, snap, report)
 	s.checkClusterWorkspaces(snap, report)
 	s.checkClusterResourcePools(snap, report)
 	return report
 }
 
-func (s *Service) checkMutatingWebhooks(ctx context.Context, report *DoctorReport) {
+func (s *Service) checkMutatingWebhooks(ctx context.Context, caps *clusterCapabilities, report *DoctorReport) {
 	client := s.Clients.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations()
 	list, err := client.List(ctx, metav1.ListOptions{LabelSelector: workspaceAppLabelSelector})
 	if err != nil {
@@ -253,6 +333,9 @@ func (s *Service) checkMutatingWebhooks(ctx context.Context, report *DoctorRepor
 	var hasWorkloadHook, hasPodHook bool
 	for i := range configs {
 		cfg := &configs[i]
+		if caps != nil && strings.TrimSpace(cfg.Annotations[certManagerInjectCAAnnotation]) != "" {
+			caps.certManagerExpected = true
+		}
 		for j := range cfg.Webhooks {
 			w := &cfg.Webhooks[j]
 			totalHooks++
@@ -395,16 +478,16 @@ func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *
 			len(policies.Items), len(bindings.Items)), "")
 }
 
-func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) {
+func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) []corev1.Pod {
 	ns := s.platformNS()
 	podList, err := s.Clients.Kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
-		LabelSelector: "control-plane=controller-manager",
+		LabelSelector: managerPodSelector,
 	})
 	if err != nil {
 		report.add("manager-pods", SeverityFail,
 			fmt.Sprintf("failed to list controller-manager pods in %s: %v", ns, err),
 			fmt.Sprintf("Verify RBAC and namespace %q (override with --platform-namespace or WORKSPACE_NAMESPACE)", ns))
-		return
+		return nil
 	}
 	if len(podList.Items) == 0 {
 		altList, altErr := s.Clients.Kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
@@ -419,7 +502,7 @@ func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) {
 		report.add("manager-pods", SeverityFail,
 			fmt.Sprintf("no controller-manager pods found in namespace %q", ns),
 			fmt.Sprintf("Check Helm release in %q or set --platform-namespace / WORKSPACE_NAMESPACE", ns))
-		return
+		return nil
 	}
 	ready := 0
 	for i := range podList.Items {
@@ -440,6 +523,7 @@ func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) {
 		report.add("manager-pods", SeverityPass,
 			fmt.Sprintf("%d/%d controller-manager pod(s) ready in %s", ready, total, ns), "")
 	}
+	return podList.Items
 }
 
 func isPodReady(pod *corev1.Pod) bool {
@@ -498,18 +582,53 @@ func (s *Service) checkWorkspaceCRDs(report *DoctorReport) {
 		fmt.Sprintf("all %d %s CRDs are installed", len(expectedWorkspaceCRDs), gv), "")
 }
 
-func isKueueEnabledInConfig(cfg *platform.Config) bool {
-	if cfg == nil {
+func isKueueExpected(cfg *platform.Config, caps clusterCapabilities, snap *clusterDoctorSnapshot) bool {
+	if caps.kueueFlag != nil {
+		return *caps.kueueFlag
+	}
+	if cfg != nil && !cfg.Compute.EffectiveReservedEnabled() &&
+		!cfg.Compute.EffectiveOnDemandEnabled() &&
+		!cfg.Compute.EffectiveSpotEnabled() {
+		return false
+	}
+	if hasExplicitKueueConfig(cfg) {
 		return true
 	}
-	return cfg.Compute.EffectiveReservedEnabled() ||
-		cfg.Compute.EffectiveOnDemandEnabled() ||
-		cfg.Compute.EffectiveSpotEnabled()
+	if snap != nil {
+		for i := range snap.workspaces {
+			if snap.workspaces[i].Spec.Compute != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasExplicitKueueConfig(cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	c := cfg.Compute
+	if (c.ReservedEnabled != nil && *c.ReservedEnabled) ||
+		(c.OnDemandEnabled != nil && *c.OnDemandEnabled) ||
+		(c.SpotEnabled != nil && *c.SpotEnabled) {
+		return true
+	}
+	if strings.TrimSpace(c.DefaultQueue) != "" ||
+		len(c.DefaultTopologyLevels) > 0 ||
+		(c.EnableFairSharing != nil && *c.EnableFairSharing) {
+		return true
+	}
+	return false
 }
 
 func isCiliumEnabledInConfig(cfg *platform.Config) bool {
 	if cfg == nil {
 		return false
+	}
+	switch cfg.Network.EffectiveEngine() {
+	case platform.NetworkEngineCilium, platform.NetworkEngineDual:
+		return true
 	}
 	if len(cfg.Network.IntranetCIDRs) > 0 {
 		return true
@@ -529,18 +648,25 @@ func isMultusEnabledInConfig(cfg *platform.Config) bool {
 	return cfg.EffectiveRoCEPolicyFor() != "" || cfg.InstanceTypes.RDMA.Mode == "Multus"
 }
 
-func (s *Service) checkKueueAPI(cfg *platform.Config, report *DoctorReport) {
-	gv := kf.KueueGroupVersion.String()
+func isGatewayEnabledInConfig(cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.Integrations.GatewayAPI || cfg.Gateway.Enabled()
+}
+
+func (s *Service) checkKueueAPI(cfg *platform.Config, caps clusterCapabilities, snap *clusterDoctorSnapshot, report *DoctorReport) {
+	gv := kueue.GroupVersion.String()
 	names, kinds, err := s.discoverResources(gv)
 	if err != nil {
-		if !isKueueEnabledInConfig(cfg) {
+		if !isKueueExpected(cfg, caps, snap) {
 			report.add("kueue-v1beta2", SeveritySkip,
-				fmt.Sprintf("Kueue %s APIs not available (Kueue queues disabled in platform config)", gv), "")
+				fmt.Sprintf("Kueue %s APIs not available (not enabled)", gv), "")
 			return
 		}
 		report.add("kueue-v1beta2", SeverityWarn,
 			fmt.Sprintf("Kueue %s APIs not available", gv),
-			"Install Kueue v0.11+ (v1beta2) for GPU queue scheduling, or disable Kueue queues in platform config")
+			"Install Kueue v0.11+ (v1beta2) for GPU queue scheduling, or disable Kueue with --enable-kueue=false")
 		return
 	}
 	required := []struct{ kind, plural string }{
@@ -566,12 +692,12 @@ func (s *Service) checkKueueAPI(cfg *platform.Config, report *DoctorReport) {
 }
 
 func (s *Service) checkCiliumAPI(cfg *platform.Config, report *DoctorReport) {
-	gv := schema.GroupVersion{Group: kf.CiliumGroup, Version: "v2"}.String()
+	gv := cilium.NetworkPolicyGVK.GroupVersion().String()
 	names, kinds, err := s.discoverResources(gv)
 	if err != nil || (!kinds["CiliumNetworkPolicy"] && !names["ciliumnetworkpolicies"]) {
 		if !isCiliumEnabledInConfig(cfg) {
 			report.add("cilium-cni", SeveritySkip,
-				"cilium.io/v2 CiliumNetworkPolicy API not available (no FQDN egress profiles or intranet CIDR rules configured)", "")
+				"cilium.io/v2 CiliumNetworkPolicy API not available (not enabled)", "")
 			return
 		}
 		report.add("cilium-cni", SeverityWarn,
@@ -583,12 +709,12 @@ func (s *Service) checkCiliumAPI(cfg *platform.Config, report *DoctorReport) {
 }
 
 func (s *Service) checkMultiNetworkPolicyAPI(cfg *platform.Config, report *DoctorReport) {
-	gv := schema.GroupVersion{Group: kf.MultiNetworkPolicyGroup, Version: "v1beta1"}.String()
+	gv := multus.MultiNetworkPolicyGVK.GroupVersion().String()
 	names, kinds, err := s.discoverResources(gv)
 	if err != nil || (!kinds["MultiNetworkPolicy"] && !names["multi-networkpolicies"]) {
 		if !isMultusEnabledInConfig(cfg) {
 			report.add("multus-multinetworkpolicy", SeveritySkip,
-				"k8s.cni.cncf.io/v1beta1 MultiNetworkPolicy API not available (Multus/RoCE policy not enabled in platform config)", "")
+				"k8s.cni.cncf.io/v1beta1 MultiNetworkPolicy API not available (not enabled)", "")
 			return
 		}
 		report.add("multus-multinetworkpolicy", SeverityWarn,
@@ -598,6 +724,50 @@ func (s *Service) checkMultiNetworkPolicyAPI(cfg *platform.Config, report *Docto
 	}
 	report.add("multus-multinetworkpolicy", SeverityPass,
 		"k8s.cni.cncf.io/v1beta1 MultiNetworkPolicy API available", "")
+}
+
+func (s *Service) checkGatewayAPI(cfg *platform.Config, report *DoctorReport) {
+	refGV := gateway.ReferenceGrantGVK.GroupVersion().String()
+	routeGV := gateway.HTTPRouteGVK.GroupVersion().String()
+	refNames, refKinds, refErr := s.discoverResources(refGV)
+	routeNames, routeKinds, routeErr := s.discoverResources(routeGV)
+
+	hasRefGrant := refErr == nil && (refKinds["ReferenceGrant"] || refNames["referencegrants"])
+	hasHTTPRoute := routeErr == nil && (routeKinds["HTTPRoute"] || routeNames["httproutes"])
+	if !hasRefGrant && !hasHTTPRoute {
+		if !isGatewayEnabledInConfig(cfg) {
+			report.add("gateway-api", SeveritySkip,
+				"gateway.networking.k8s.io APIs not available (not enabled)", "")
+			return
+		}
+		report.add("gateway-api", SeverityWarn,
+			"gateway.networking.k8s.io Gateway API CRDs not available",
+			"Install Kubernetes Gateway API CRDs (ReferenceGrant/HTTPRoute) or disable gateway integration in platform config")
+		return
+	}
+	if isGatewayEnabledInConfig(cfg) && (!hasRefGrant || !hasHTTPRoute) {
+		report.add("gateway-api", SeverityWarn,
+			fmt.Sprintf("gateway.networking.k8s.io partially installed (ReferenceGrant=%t, HTTPRoute=%t)", hasRefGrant, hasHTTPRoute),
+			"Install both Gateway API v1beta1 ReferenceGrant and v1 HTTPRoute CRDs")
+		return
+	}
+	report.add("gateway-api", SeverityPass, "gateway.networking.k8s.io APIs available", "")
+}
+
+func (s *Service) checkCertManagerAPI(caps clusterCapabilities, report *DoctorReport) {
+	names, kinds, err := s.discoverResources(certManagerGroupVersion)
+	if err != nil || (!kinds["Certificate"] && !names["certificates"]) {
+		if !caps.certManagerExpected {
+			report.add("cert-manager", SeveritySkip,
+				"cert-manager.io/v1 APIs not available (not enabled)", "")
+			return
+		}
+		report.add("cert-manager", SeverityWarn,
+			"cert-manager.io/v1 APIs not available (referenced by webhook cert-manager.io/inject-ca-from)",
+			"Install cert-manager or switch Helm webhook certificates to static caBundle")
+		return
+	}
+	report.add("cert-manager", SeverityPass, "cert-manager.io/v1 APIs available", "")
 }
 
 func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport) *platform.Config {
@@ -618,11 +788,11 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 		defCfg, _ := platform.Parse(nil)
 		return defCfg
 	}
-	cfg, parseErr := platform.Parse([]byte(cm.Data[platform.ConfigKey]))
+	cfg, parseErr := platform.ParseStrict([]byte(cm.Data[platform.ConfigKey]))
 	if parseErr != nil {
 		report.add("platform-config", SeverityFail,
 			fmt.Sprintf("invalid ConfigMap %s/%s: %v", ns, platform.ConfigMapName, parseErr),
-			fmt.Sprintf("Fix data[%q] in ConfigMap %s/%s", platform.ConfigKey, ns, platform.ConfigMapName))
+			fmt.Sprintf("Fix unknown or invalid fields in data[%q] of ConfigMap %s/%s", platform.ConfigKey, ns, platform.ConfigMapName))
 		defCfg, _ := platform.Parse(nil)
 		return defCfg
 	}
@@ -634,19 +804,19 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 }
 
 func (s *Service) checkClusterCapacity(cfg *platform.Config, snap *clusterDoctorSnapshot, report *DoctorReport) {
-	if snap.ctrlErr != nil {
-		report.add("cluster-capacity", SeverityWarn, snap.ctrlErr.Error(), "")
+	if snap.coreErr != nil {
+		report.add("cluster-capacity", SeverityWarn, snap.coreErr.Error(), "")
 		return
 	}
 	if snap.nodesErr != nil {
 		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list Nodes: %v", snap.nodesErr), "")
 		return
 	}
-	if snap.poolsErr != nil && !meta.IsNoMatchError(snap.poolsErr) {
+	if snap.poolsErr != nil && !isResourceMissingErr(snap.poolsErr) {
 		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list ResourcePools: %v", snap.poolsErr), "")
 		return
 	}
-	if snap.wsErr != nil && !meta.IsNoMatchError(snap.wsErr) {
+	if snap.wsErr != nil && !isResourceMissingErr(snap.wsErr) {
 		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list Workspaces: %v", snap.wsErr), "")
 		return
 	}
@@ -655,6 +825,7 @@ func (s *Service) checkClusterCapacity(cfg *platform.Config, snap *clusterDoctor
 	if cfg != nil {
 		capOpts.DefaultHotSpareNodes = cfg.DefaultHotSpareNodes
 		capOpts.ComputeConfig = cfg.Compute
+		capOpts.ResourcePoolConfig = cfg.ResourcePool
 		capOpts.GPUResources = cfg.GPU.ResourceNames
 	}
 	capRes := capacity.ComputeClusterCapacity(
@@ -679,11 +850,11 @@ func (s *Service) checkClusterCapacity(cfg *platform.Config, snap *clusterDoctor
 }
 
 func (s *Service) checkClusterWorkspaces(snap *clusterDoctorSnapshot, report *DoctorReport) {
-	if snap.ctrlErr != nil {
+	if snap.coreErr != nil {
 		return
 	}
 	if snap.wsErr != nil {
-		if meta.IsNoMatchError(snap.wsErr) {
+		if isResourceMissingErr(snap.wsErr) {
 			return
 		}
 		report.add("workspaces", SeverityFail, fmt.Sprintf("failed to list Workspaces: %v", snap.wsErr), "")
@@ -725,11 +896,11 @@ func (s *Service) checkClusterWorkspaces(snap *clusterDoctorSnapshot, report *Do
 }
 
 func (s *Service) checkClusterResourcePools(snap *clusterDoctorSnapshot, report *DoctorReport) {
-	if snap.ctrlErr != nil {
+	if snap.coreErr != nil {
 		return
 	}
 	if snap.poolsErr != nil {
-		if meta.IsNoMatchError(snap.poolsErr) {
+		if isResourceMissingErr(snap.poolsErr) {
 			return
 		}
 		report.add("resourcepools", SeverityFail, fmt.Sprintf("failed to list ResourcePools: %v", snap.poolsErr), "")
@@ -842,10 +1013,23 @@ func (s *Service) checkTargetNamespace(ctx context.Context, targetNS string, res
 	report.add("namespace", SeverityPass, fmt.Sprintf("Namespace %q exists and is Active", targetNS), "")
 }
 
+func workspaceDefaultQueue(ws *v1.Workspace) string {
+	if ws == nil {
+		return ""
+	}
+	if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
+		return q
+	}
+	if ws.Spec.Compute != nil {
+		return strings.TrimSpace(ws.Spec.Compute.DefaultQueue)
+	}
+	return ""
+}
+
 func (s *Service) checkGovernanceLabels(targetNS string, res *targetResources, report *DoctorReport) {
 	labels := res.nsObj.Labels
 	issues := checkSecurityGovernanceLabels(targetNS, labels, report)
-	issues += checkKueueGovernanceLabels(targetNS, labels, report)
+	issues += checkKueueGovernanceLabels(targetNS, labels, res, report)
 	issues += checkNetworkAndAccessLabels(targetNS, labels, res, report)
 
 	if issues == 0 {
@@ -855,7 +1039,7 @@ func (s *Service) checkGovernanceLabels(targetNS string, res *targetResources, r
 				valueOrDash(labels[naming.LabelInstanceTypePolicy]),
 				valueOrDash(labels[naming.LabelWebhookMutate]),
 				valueOrDash(labels[naming.LabelKueueManaged]),
-				valueOrDash(labels[naming.LabelDefaultQueue]),
+				valueOrDash(workspaceDefaultQueue(res.ws)),
 				valueOrDash(labels[naming.LabelNetworkIsolated]),
 				valueOrDash(labels[naming.LabelAccessEnabled])),
 			"")
@@ -905,28 +1089,25 @@ func checkSecurityGovernanceLabels(targetNS string, labels map[string]string, re
 	return issues
 }
 
-func checkKueueGovernanceLabels(targetNS string, labels map[string]string, report *DoctorReport) int {
+func checkKueueGovernanceLabels(targetNS string, labels map[string]string, res *targetResources, report *DoctorReport) int {
 	webhookMutate := labels[naming.LabelWebhookMutate]
-	kueueManaged := labels[naming.LabelKueueManaged]
-	defaultQueue := labels[naming.LabelDefaultQueue]
+	kueueManaged := labels[naming.LabelKueueManaged] == valueTrue || labels[naming.LabelQueueManaged] == valueTrue
 
 	issues := 0
-	if defaultQueue != "" && defaultQueue != naming.ReservedQueueName && defaultQueue != naming.OndemandQueueName && defaultQueue != naming.SpotQueueName {
+	if defaultQueue := workspaceDefaultQueue(res.ws); defaultQueue != "" &&
+		defaultQueue != naming.ReservedQueueName &&
+		defaultQueue != naming.OndemandQueueName &&
+		defaultQueue != naming.SpotQueueName {
 		report.add("governance-labels:default-queue", SeverityFail,
-			fmt.Sprintf("invalid %s=%q on namespace %q", naming.LabelDefaultQueue, defaultQueue, targetNS),
-			fmt.Sprintf("Set %s to %q, %q, or %q", naming.LabelDefaultQueue, naming.ReservedQueueName, naming.OndemandQueueName, naming.SpotQueueName))
+			fmt.Sprintf("invalid Workspace defaultQueue %q for namespace %q", defaultQueue, targetNS),
+			fmt.Sprintf("Set spec.compute.defaultQueue to %q, %q, or %q",
+				naming.ReservedQueueName, naming.OndemandQueueName, naming.SpotQueueName))
 		issues++
 	}
-	if kueueManaged == valueTrue && webhookMutate != valueTrue {
+	if kueueManaged && webhookMutate != valueTrue {
 		report.add("governance-labels:kueue-webhook", SeverityWarn,
-			fmt.Sprintf("%s=true is set without %s=true on namespace %q", naming.LabelKueueManaged, naming.LabelWebhookMutate, targetNS),
+			fmt.Sprintf("queue enforcement is enabled without %s=true on namespace %q", naming.LabelWebhookMutate, targetNS),
 			"Add workspace.scclabs.dev/webhook-mutate=true so WorkloadMutator injects kueue.x-k8s.io/queue-name")
-		issues++
-	}
-	if defaultQueue != "" && kueueManaged != valueTrue {
-		report.add("governance-labels:kueue-managed", SeverityWarn,
-			fmt.Sprintf("%s=%q is set without %s=true on namespace %q", naming.LabelDefaultQueue, defaultQueue, naming.LabelKueueManaged, targetNS),
-			"Add workspace.scclabs.dev/kueue-managed=true or verify Workspace status")
 		issues++
 	}
 	return issues
@@ -1023,23 +1204,34 @@ func inspectCRConditions(checkPrefix string, conditions []metav1.Condition, repo
 	}
 }
 
+func isAPIGroupNotInstalledErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if meta.IsNoMatchError(err) {
+		return true
+	}
+	return apierrors.IsNotFound(err) && strings.Contains(err.Error(), "could not find the requested resource")
+}
+
 func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, res *targetResources, report *DoctorReport) {
 	expected := expectedQueuesForTarget(targetNS, res)
 	if len(expected) == 0 {
 		return
 	}
-	ctrlClient, err := s.requireCtrlClient()
+	dynClient, err := s.requireDynamicClient()
 	if err != nil {
 		report.add("kueue-queues", SeverityWarn, err.Error(), "")
 		return
 	}
 
+	lqGVR := kueue.GroupVersion.WithResource("localqueues")
+	cqGVR := kueue.GroupVersion.WithResource("clusterqueues")
+
 	var missing []string
 	for _, q := range expected {
-		lq := &unstructured.Unstructured{}
-		lq.SetGroupVersionKind(kf.LocalQueueGVK)
-		if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: q.Name}, lq); err != nil {
-			if meta.IsNoMatchError(err) {
+		if _, err := dynClient.Resource(lqGVR).Namespace(targetNS).Get(ctx, q.Name, metav1.GetOptions{}); err != nil {
+			if isAPIGroupNotInstalledErr(err) {
 				report.add("kueue-queues", SeverityWarn,
 					"Kueue v1beta2 LocalQueue/ClusterQueue APIs are not installed",
 					"Install Kueue v1beta2 or disable Kueue on this cluster")
@@ -1058,10 +1250,8 @@ func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, r
 		if cqName == "" {
 			cqName = naming.QueueClusterQueue(targetNS, q.Name)
 		}
-		cq := &unstructured.Unstructured{}
-		cq.SetGroupVersionKind(kf.ClusterQueueGVK)
-		if err := ctrlClient.Get(ctx, types.NamespacedName{Name: cqName}, cq); err != nil {
-			if meta.IsNoMatchError(err) {
+		if _, err := dynClient.Resource(cqGVR).Get(ctx, cqName, metav1.GetOptions{}); err != nil {
+			if isAPIGroupNotInstalledErr(err) {
 				report.add("kueue-queues", SeverityWarn,
 					"Kueue v1beta2 ClusterQueue API is not installed", "")
 				return
@@ -1094,11 +1284,15 @@ func expectedQueuesForTarget(targetNS string, res *targetResources) []v1.QueueSt
 	if res.ws != nil && len(res.ws.Status.Queues) > 0 {
 		return res.ws.Status.Queues
 	}
-	if res.nsObj != nil && res.nsObj.Labels[naming.LabelKueueManaged] == valueTrue {
-		qName := res.nsObj.Labels[naming.LabelDefaultQueue]
-		if qName == "" {
-			qName = naming.OndemandQueueName
-		}
+	if qName := workspaceDefaultQueue(res.ws); qName != "" {
+		return []v1.QueueStatus{{
+			Name:         qName,
+			ClusterQueue: naming.QueueClusterQueue(targetNS, qName),
+		}}
+	}
+	if res.nsObj != nil &&
+		(res.nsObj.Labels[naming.LabelKueueManaged] == valueTrue || res.nsObj.Labels[naming.LabelQueueManaged] == valueTrue) {
+		qName := naming.OndemandQueueName
 		return []v1.QueueStatus{{
 			Name:         qName,
 			ClusterQueue: naming.QueueClusterQueue(targetNS, qName),

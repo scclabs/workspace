@@ -36,34 +36,54 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	fakediscovery "k8s.io/client-go/discovery/fake"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/pkg/access"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
 var fixedNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
+var testDynamicListKinds = map[schema.GroupVersionResource]string{
+	kueue.GroupVersion.WithResource("localqueues"):         "LocalQueueList",
+	kueue.GroupVersion.WithResource("clusterqueues"):       "ClusterQueueList",
+	{Group: "", Version: "v1", Resource: "pods"}:           "PodList",
+	{Group: "", Version: "v1", Resource: "services"}:       "ServiceList",
+	{Group: "", Version: "v1", Resource: "configmaps"}:     "ConfigMapList",
+	{Group: "example.io", Version: "v1", Resource: "foos"}: "FooList",
+	v1.GroupVersion.WithResource("workspaces"):             "WorkspaceList",
+}
+
 func newFullTestService(
 	t *testing.T,
 	kubeObjs []runtime.Object,
-	ctrlObjs []ctrlclient.Object,
-) (*Service, *fake.Clientset, ctrlclient.Client, *bytes.Buffer, *bytes.Buffer) {
+	extraObjs []runtime.Object,
+) (*Service, *fake.Clientset, *fakeCoreClient, *dynamicfake.FakeDynamicClient, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
 	scheme, err := NewClientScheme()
 	if err != nil {
 		t.Fatalf("NewClientScheme: %v", err)
 	}
-	ctrlCl := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(ctrlObjs...).Build()
+	var coreObjs []runtime.Object
+	var dynObjs []runtime.Object
+	for _, obj := range extraObjs {
+		switch obj.(type) {
+		case *v1.Workspace, *v1.ResourcePool, *v1.InstanceType, *v1.WorkspaceTemplate:
+			coreObjs = append(coreObjs, obj)
+		default:
+			dynObjs = append(dynObjs, obj)
+		}
+	}
+	coreCl := newFakeCoreClient(coreObjs...)
+	dynCl := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, testDynamicListKinds, dynObjs...)
 
 	accNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -106,9 +126,9 @@ func newFullTestService(
 	errBuf := &bytes.Buffer{}
 	svc := &Service{
 		Clients: &Clients{
-			Kube: kube,
-			WS:   NewCtrlWorkspaceReader(ctrlCl),
-			Ctrl: ctrlCl,
+			Kube:    kube,
+			Dynamic: dynCl,
+			Core:    coreCl,
 			Endpoint: ClusterEndpoint{
 				ClusterName: "bz1-dev1",
 				Server:      "https://api.bz1-dev1.example.com:6443",
@@ -124,7 +144,7 @@ func newFullTestService(
 		PollInterval:    2 * time.Millisecond,
 		ConvergeTimeout: 30 * time.Millisecond,
 	}
-	return svc, kube, ctrlCl, outBuf, errBuf
+	return svc, kube, coreCl, dynCl, outBuf, errBuf
 }
 
 func fullDiscoveryResources() []*metav1.APIResourceList {
@@ -138,7 +158,7 @@ func fullDiscoveryResources() []*metav1.APIResourceList {
 			APIResources: wsRes,
 		},
 		{
-			GroupVersion: kf.KueueGroupVersion.String(),
+			GroupVersion: kueue.GroupVersion.String(),
 			APIResources: []metav1.APIResource{
 				{Name: "resourceflavors", Kind: "ResourceFlavor"},
 				{Name: "clusterqueues", Kind: "ClusterQueue"},
@@ -349,7 +369,7 @@ func TestCapacityDashboardReadyDegradedOversubscribed(t *testing.T) {
 		makeComputeNode("gpu-3", "h800", true, 8, true),
 		makeComputeNode("rtx-1", "5090", false, 4, true),
 	}
-	svc, kube, ctrlCl, outBuf, _ := newFullTestService(t, kubeObjs, []ctrlclient.Object{h800Pool, rtxPool, ws})
+	svc, kube, coreCl, _, outBuf, _ := newFullTestService(t, kubeObjs, []runtime.Object{h800Pool, rtxPool, ws})
 
 	// Ready case: 24 schedulable - 8 hotSpare - 8 reserved = 8 sellable / 8 elastic.
 	if err := svc.Capacity(ctx, CapacityOptions{}); err != nil {
@@ -413,12 +433,12 @@ func TestCapacityDashboardReadyDegradedOversubscribed(t *testing.T) {
 	}
 
 	// Oversubscribed case: raise guarantee above 8 healthy GPUs.
-	wsUpd := &v1.Workspace{}
-	if err := ctrlCl.Get(ctx, types.NamespacedName{Name: "team-llm"}, wsUpd); err != nil {
+	wsUpd, err := coreCl.Workspaces().Get(ctx, "team-llm")
+	if err != nil {
 		t.Fatalf("get ws: %v", err)
 	}
 	wsUpd.Spec.Compute.Reserved.Quotas[0].GPUs = 16
-	if err := ctrlCl.Update(ctx, wsUpd); err != nil {
+	if _, err := coreCl.Workspaces().Update(ctx, wsUpd); err != nil {
 		t.Fatalf("update ws: %v", err)
 	}
 	outBuf.Reset()
@@ -493,7 +513,7 @@ func TestStatusSummaryAndDetail(t *testing.T) {
 		},
 	}
 
-	svc, _, _, outBuf, _ := newFullTestService(t, nil, []ctrlclient.Object{wsA, wsB, wsC})
+	svc, _, _, _, outBuf, _ := newFullTestService(t, nil, []runtime.Object{wsA, wsB, wsC})
 
 	// Summary table (omitted workspace)
 	if err := svc.Status(ctx, StatusOptions{}); err != nil {
@@ -571,9 +591,9 @@ func TestSuspendAndResumeWorkspaceByNameAndNamespace(t *testing.T) {
 	}
 	unmanagedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-unmanaged"}}
 
-	svc, _, ctrlCl, _, _ := newFullTestService(t,
+	svc, _, coreCl, _, _, _ := newFullTestService(t,
 		[]runtime.Object{teamNS, unmanagedNS},
-		[]ctrlclient.Object{ws},
+		[]runtime.Object{ws},
 	)
 
 	// Mutual exclusivity & missing args
@@ -588,8 +608,7 @@ func TestSuspendAndResumeWorkspaceByNameAndNamespace(t *testing.T) {
 	if err := svc.Suspend(ctx, SuspendOptions{Workspace: "team-llm"}); err != nil {
 		t.Fatalf("Suspend ws hold: %v", err)
 	}
-	gotWS := &v1.Workspace{}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "team-llm"}, gotWS)
+	gotWS, _ := coreCl.Workspaces().Get(ctx, "team-llm")
 	if !gotWS.Spec.Suspend || gotWS.Spec.SuspendPolicy == v1.SuspendPolicyHoldAndDrain {
 		t.Fatalf("expected suspend=true without HoldAndDrain, got %+v", gotWS.Spec)
 	}
@@ -598,7 +617,7 @@ func TestSuspendAndResumeWorkspaceByNameAndNamespace(t *testing.T) {
 	if err := svc.Suspend(ctx, SuspendOptions{Namespace: "team-llm", Drain: true}); err != nil {
 		t.Fatalf("Suspend ws via -n drain: %v", err)
 	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "team-llm"}, gotWS)
+	gotWS, _ = coreCl.Workspaces().Get(ctx, "team-llm")
 	if !gotWS.Spec.Suspend || gotWS.Spec.SuspendPolicy != v1.SuspendPolicyHoldAndDrain {
 		t.Fatalf("expected suspend=true and HoldAndDrain, got %+v", gotWS.Spec)
 	}
@@ -607,7 +626,7 @@ func TestSuspendAndResumeWorkspaceByNameAndNamespace(t *testing.T) {
 	if err := svc.Resume(ctx, ResumeOptions{Namespace: "team-llm"}); err != nil {
 		t.Fatalf("Resume ws via -n: %v", err)
 	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "team-llm"}, gotWS)
+	gotWS, _ = coreCl.Workspaces().Get(ctx, "team-llm")
 	if gotWS.Spec.Suspend {
 		t.Fatal("expected ws suspend=false after resume")
 	}
@@ -718,7 +737,7 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 	}
 
 	// 1. Healthy cluster
-	svc, kube, _, outBuf, _ := newFullTestService(t,
+	svc, kube, _, _, outBuf, _ := newFullTestService(t,
 		[]runtime.Object{
 			readyPod,
 			validCM,
@@ -728,7 +747,7 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			makeComputeNode("gpu-1", "h800", true, 8, true),
 			makeComputeNode("gpu-2", "h800", true, 8, true),
 		},
-		[]ctrlclient.Object{healthyPool, readyWS},
+		[]runtime.Object{healthyPool, readyWS},
 	)
 	kube.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()
 
@@ -750,14 +769,14 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 		Reason:  statusExpired,
 		Message: "expired",
 	})
-	svcWarn, kubeWarn, _, outWarn, _ := newFullTestService(t,
+	svcWarn, kubeWarn, _, _, outWarn, _ := newFullTestService(t,
 		[]runtime.Object{
 			readyPod,
 			validCM,
 			makeComputeNode("gpu-1", "h800", true, 8, true),
 			makeComputeNode("gpu-2", "h800", true, 8, false),
 		},
-		[]ctrlclient.Object{degradedPool, expiredWS},
+		[]runtime.Object{degradedPool, expiredWS},
 	)
 	// Only workspace CRDs + Kueue installed (no Cilium / MultiNetworkPolicy)
 	kubeWarn.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()[:2]
@@ -794,9 +813,9 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			Conditions: []metav1.Condition{{Type: v1.ConditionReady, Status: metav1.ConditionFalse, Reason: "ChildConflict"}},
 		},
 	}
-	svcFail, _, _, outFail, _ := newFullTestService(t,
+	svcFail, _, _, _, outFail, _ := newFullTestService(t,
 		[]runtime.Object{badCM, makeComputeNode("gpu-1", "h800", true, 8, true)},
-		[]ctrlclient.Object{failedWS},
+		[]runtime.Object{failedWS},
 	)
 	err := svcFail.Doctor(ctx, DoctorOptions{Output: "json"})
 	exitErr, ok := errors.AsType[*ExitCodeError](err)
@@ -825,7 +844,6 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
 				naming.LabelWebhookMutate:      "true",
 				naming.LabelKueueManaged:       "true",
-				naming.LabelDefaultQueue:       "ondemand",
 				naming.LabelNetworkIsolated:    "true",
 			},
 		},
@@ -833,9 +851,10 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 	healthyWS := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-ok"},
 		Status: v1.WorkspaceStatus{
-			Phase:     phaseRunning,
-			Namespace: "team-ok",
-			Queues:    []v1.QueueStatus{{Name: "ondemand", ClusterQueue: "team-ok-ondemand", State: "Open"}},
+			Phase:      phaseRunning,
+			Namespace:  "team-ok",
+			LocalQueue: "ondemand",
+			Queues:     []v1.QueueStatus{{Name: "ondemand", ClusterQueue: "team-ok-ondemand", State: "Open"}},
 			Conditions: []metav1.Condition{
 				{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: phaseReady},
 			},
@@ -843,22 +862,22 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 	}
 	healthyLQ := &unstructured.Unstructured{
 		Object: map[string]any{
-			"apiVersion": kf.KueueGroupVersion.String(),
+			"apiVersion": kueue.GroupVersion.String(),
 			"kind":       "LocalQueue",
 			"metadata":   map[string]any{"name": "ondemand", "namespace": "team-ok"},
 		},
 	}
 	healthyCQ := &unstructured.Unstructured{
 		Object: map[string]any{
-			"apiVersion": kf.KueueGroupVersion.String(),
+			"apiVersion": kueue.GroupVersion.String(),
 			"kind":       "ClusterQueue",
 			"metadata":   map[string]any{"name": "team-ok-ondemand"},
 		},
 	}
 
-	svcOK, _, _, outOK, _ := newFullTestService(t,
+	svcOK, _, _, _, outOK, _ := newFullTestService(t,
 		[]runtime.Object{healthyNS},
-		[]ctrlclient.Object{healthyWS, healthyLQ, healthyCQ},
+		[]runtime.Object{healthyWS, healthyLQ, healthyCQ},
 	)
 	if err := svcOK.Doctor(ctx, DoctorOptions{Workspace: "team-ok"}); err != nil {
 		t.Fatalf("expected healthy target doctor to pass, got %v\n%s", err, outOK.String())
@@ -878,7 +897,7 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 			},
 		},
 	}
-	svcMis, _, _, outMis, _ := newFullTestService(t,
+	svcMis, _, _, _, outMis, _ := newFullTestService(t,
 		[]runtime.Object{mislabeledNS},
 		nil,
 	)
@@ -920,9 +939,9 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 			},
 		},
 	}
-	svcBad, _, _, outBad, _ := newFullTestService(t,
+	svcBad, _, _, _, outBad, _ := newFullTestService(t,
 		[]runtime.Object{conflictNS},
-		[]ctrlclient.Object{conflictWS},
+		[]runtime.Object{conflictWS},
 	)
 	err = svcBad.Doctor(ctx, DoctorOptions{Workspace: "team-bad"})
 	if exitErr, ok := errors.AsType[*ExitCodeError](err); !ok || exitErr.Code != 1 {
@@ -951,7 +970,7 @@ func TestNativeAccessCRUDAndOIDC(t *testing.T) {
 	}
 	unoptedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "unopted-ns"}}
 
-	svc, kube, _, outBuf, errBuf := newFullTestService(t,
+	svc, kube, _, _, outBuf, errBuf := newFullTestService(t,
 		[]runtime.Object{nsObj, unoptedNS},
 		nil,
 	)
@@ -1084,9 +1103,9 @@ func TestCLIWiring(t *testing.T) {
 		},
 	}
 
-	svc, _, ctrlCl, _, _ := newFullTestService(t,
+	svc, _, coreCl, _, _, _ := newFullTestService(t,
 		nil,
-		[]ctrlclient.Object{ws},
+		[]runtime.Object{ws},
 	)
 	runCLI := func(args ...string) (string, error) {
 		var out, errOut bytes.Buffer
@@ -1107,8 +1126,7 @@ func TestCLIWiring(t *testing.T) {
 	if _, err := runCLI("suspend", "team-cli", "--drain"); err != nil {
 		t.Fatalf("CLI suspend failed: %v", err)
 	}
-	gotWS := &v1.Workspace{}
-	_ = ctrlCl.Get(context.Background(), types.NamespacedName{Name: "team-cli"}, gotWS)
+	gotWS, _ := coreCl.Workspaces().Get(context.Background(), "team-cli")
 	if !gotWS.Spec.Suspend || gotWS.Spec.SuspendPolicy != v1.SuspendPolicyHoldAndDrain {
 		t.Fatalf("CLI suspend did not patch workspace: %+v", gotWS.Spec)
 	}
@@ -1122,7 +1140,7 @@ func TestWriteKubeconfigFileAtomicAndSymlinkSafe(t *testing.T) {
 	outPath := filepath.Join(dir, "sub", "tenant.kubeconfig")
 
 	// 1. Fresh write creates parent dir (0700) and file (0600) with no leftover temp files.
-	if err := WriteKubeconfigFile(outPath, []byte("token-v1\n")); err != nil {
+	if err := access.WriteKubeconfigFile(outPath, []byte("token-v1\n")); err != nil {
 		t.Fatalf("WriteKubeconfigFile v1: %v", err)
 	}
 	info, err := os.Stat(outPath)
@@ -1149,7 +1167,7 @@ func TestWriteKubeconfigFileAtomicAndSymlinkSafe(t *testing.T) {
 	if err := os.Symlink(victim, linkPath); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
-	if err := WriteKubeconfigFile(linkPath, []byte("token-v2\n")); err != nil {
+	if err := access.WriteKubeconfigFile(linkPath, []byte("token-v2\n")); err != nil {
 		t.Fatalf("WriteKubeconfigFile over symlink: %v", err)
 	}
 	victimBytes, err := os.ReadFile(victim)
@@ -1200,7 +1218,7 @@ func TestStatusQuotaAndAccessSections(t *testing.T) {
 		},
 	}
 	rq := &corev1.ResourceQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: "team-qa"},
+		ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceResourceQuotaName, Namespace: "team-qa"},
 		Status: corev1.ResourceQuotaStatus{
 			Hard: corev1.ResourceList{
 				corev1.ResourcePods:        resource.MustParse("100"),
@@ -1247,7 +1265,7 @@ func TestStatusQuotaAndAccessSections(t *testing.T) {
 		},
 	}
 
-	svc, _, _, outBuf, _ := newFullTestService(t, []runtime.Object{rq, aliceSA, groupRB}, []ctrlclient.Object{ws})
+	svc, _, _, _, outBuf, _ := newFullTestService(t, []runtime.Object{rq, aliceSA, groupRB}, []runtime.Object{ws})
 	svc.Now = func() time.Time { return now }
 
 	if err := svc.Status(ctx, StatusOptions{Workspace: "team-qa"}); err != nil {
@@ -1257,7 +1275,7 @@ func TestStatusQuotaAndAccessSections(t *testing.T) {
 	for _, want := range []string{
 		"Quota:",
 		"StoragePools:  nvme-fast",
-		"ResourceQuota: " + naming.ResourceQuotaName,
+		"ResourceQuota: " + naming.NamespaceResourceQuotaName,
 		"pods",
 		"12",
 		"100",
@@ -1307,7 +1325,7 @@ func TestDoctorWebhooksAndVAP(t *testing.T) {
 			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
 		},
 	}
-	svcBad, kubeBad, _, outBad, _ := newFullTestService(t, []runtime.Object{badWebhook, unboundVAP}, nil)
+	svcBad, kubeBad, _, _, outBad, _ := newFullTestService(t, []runtime.Object{badWebhook, unboundVAP}, nil)
 	kubeBad.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()
 	err := svcBad.Doctor(ctx, DoctorOptions{})
 	if exitErr, ok := errors.AsType[*ExitCodeError](err); !ok || exitErr.Code != 1 {
@@ -1343,7 +1361,7 @@ func TestCapacityNodeSlotsTruncatedAndFreeGPUBuckets(t *testing.T) {
 		},
 	}
 
-	svc, _, _, outBuf, _ := newFullTestService(t, nil, []ctrlclient.Object{largePool})
+	svc, _, _, _, outBuf, _ := newFullTestService(t, nil, []runtime.Object{largePool})
 	if err := svc.Capacity(ctx, CapacityOptions{}); err != nil {
 		t.Fatalf("Capacity table: %v", err)
 	}
@@ -1425,7 +1443,7 @@ func TestDoctorOptionalIntegrationsSkipAndWarn(t *testing.T) {
 			platform.ConfigKey: "compute:\n  reservedEnabled: false\n  ondemandEnabled: false\n  spotEnabled: false\n",
 		},
 	}
-	svcSkip, kubeSkip, _, outSkip, _ := newFullTestService(t, []runtime.Object{readyPod, disabledCM}, nil)
+	svcSkip, kubeSkip, _, _, outSkip, _ := newFullTestService(t, []runtime.Object{readyPod, disabledCM}, nil)
 	kubeSkip.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()[:1]
 	if err := svcSkip.Doctor(ctx, DoctorOptions{}); err != nil {
 		t.Fatalf("expected doctor to exit 0 when optional APIs skipped, got %v\n%s", err, outSkip.String())
@@ -1436,14 +1454,14 @@ func TestDoctorOptionalIntegrationsSkipAndWarn(t *testing.T) {
 		}
 	}
 
-	// Cilium + Multus enabled in platform config -> WARN when APIs absent.
+	// Kueue + Cilium + Multus explicitly enabled in platform config -> WARN when APIs absent.
 	enabledCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
 		Data: map[string]string{
-			platform.ConfigKey: "network:\n  intranetCIDRs:\n    - cidr: 10.0.0.0/8\n  rocePolicyFor:\n    - kube-system/roce-net\n",
+			platform.ConfigKey: "compute:\n  defaultQueue: ondemand\nnetwork:\n  intranetCIDRs:\n    - cidr: 10.0.0.0/8\n  rocePolicyFor:\n    - kube-system/roce-net\n",
 		},
 	}
-	svcWarn, kubeWarn, _, outWarn, _ := newFullTestService(t, []runtime.Object{readyPod, enabledCM}, nil)
+	svcWarn, kubeWarn, _, _, outWarn, _ := newFullTestService(t, []runtime.Object{readyPod, enabledCM}, nil)
 	kubeWarn.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()[:1]
 	if err := svcWarn.Doctor(ctx, DoctorOptions{}); err != nil {
 		t.Fatalf("expected doctor warn-only to exit 0, got %v\n%s", err, outWarn.String())

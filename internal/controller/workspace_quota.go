@@ -56,7 +56,7 @@ func (r *WorkspaceReconciler) reconcileQuotaStage(
 	var scNames []string
 	if len(ws.Spec.StoragePools) > 0 {
 		var err error
-		scNames, err = listStorageClassNames(ctx, r.apiReader())
+		scNames, err = listStorageClassNames(ctx, r.Client)
 		if err != nil {
 			return false, err
 		}
@@ -75,7 +75,7 @@ func (r *WorkspaceReconciler) reconcileQuotaStage(
 		gpuRes = cfg.GPU.ResourceNames
 	}
 
-	labels := workspaceLabels(ws)
+	labels := r.workspaceLabels(ws)
 	rq := buildResourceQuota(
 		qSpec, effectiveSuspend, ws.Spec.StoragePools,
 		ns, naming.NamespaceResourceQuotaName, labels, scNames, defaults, gpuRes...,

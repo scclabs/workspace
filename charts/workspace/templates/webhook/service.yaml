@@ -1,4 +1,6 @@
 {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $wh := .Values.webhook | default dict }}
+{{- $dedicated := eq (include "workspace.webhookDedicated" .) "true" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -14,8 +16,13 @@ spec:
   - name: webhook
     port: 443
     protocol: TCP
-    targetPort: {{ .Values.webhook.port | default 9443 }}
+    targetPort: {{ $wh.port | default 9443 }}
   selector:
     app.kubernetes.io/name: {{ include "workspace.name" . }}
+    {{- if $dedicated }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+    {{- else }}
     control-plane: controller-manager
+    {{- end }}
 {{- end }}

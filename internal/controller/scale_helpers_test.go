@@ -41,8 +41,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/pkg/capacity"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 	"github.com/scclabs/workspace/pkg/resourcepool"
@@ -143,7 +143,7 @@ func TestCacheTransformsPreserveAccountingAndShrinkPayload(t *testing.T) {
 	}
 
 	// Accounting on stripped Pod + Node must still preserve 100% accuracy.
-	stats, slot := resourcepool.SummarizeNodeAllocation(strippedNode, []corev1.Pod{*strippedPod})
+	stats, slot := resourcepool.SummarizeNodeAllocationWithGPU(strippedNode, []corev1.Pod{*strippedPod})
 	if stats.AllocGPU != 1 || stats.ReclaimGPU != 1 || slot.FreeGPU != 7 {
 		t.Fatalf("unexpected accounting after transform: stats=%+v slot=%+v", stats, slot)
 	}
@@ -164,7 +164,7 @@ func TestNamespaceRelevantPredicate(t *testing.T) {
 	}
 
 	lblNS := oldNS.DeepCopy()
-	lblNS.Labels[naming.LabelDefaultQueue] = "spot"
+	lblNS.Labels[naming.LabelQueueManaged] = "true"
 	if !namespaceRelevantPredicate.Update(event.UpdateEvent{ObjectOld: oldNS, ObjectNew: lblNS}) {
 		t.Fatal("expected Namespace label change to trigger reconcile")
 	}
@@ -551,7 +551,7 @@ func TestTightenedCacheTransforms(t *testing.T) {
 		t.Fatalf("expected status stripped from unstructured object, got %v", gotCNP.Object)
 	}
 
-	// ClusterQueue status transform preserves flavorsUsage & flavorsReservation only.
+	// Queue status transform preserves flavorsUsage, flavorsReservation, admittedWorkloads, pendingWorkloads (B2).
 	cq := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"name": "team-a-ondemand"},
 		"spec":     map[string]any{"cohortName": naming.RootCohort},
@@ -560,26 +560,28 @@ func TestTightenedCacheTransforms(t *testing.T) {
 			"flavorsReservation": []any{map[string]any{"name": "h800"}},
 			"conditions":         []any{map[string]any{"type": "Active"}},
 			"admittedWorkloads":  int64(42),
+			"pendingWorkloads":   int64(3),
 		},
 	}}
-	gotCQAny, err := StripClusterQueueCacheTransform()(cq)
+	gotCQAny, err := StripQueueCacheTransform()(cq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	gotCQ := gotCQAny.(*unstructured.Unstructured)
 	st := gotCQ.Object["status"].(map[string]any)
-	if len(st) != 2 || st["flavorsUsage"] == nil || st["flavorsReservation"] == nil {
-		t.Fatalf("expected only flavorsUsage and flavorsReservation in ClusterQueue status, got %v", st)
+	if len(st) != 4 || st["flavorsUsage"] == nil || st["flavorsReservation"] == nil ||
+		st["admittedWorkloads"] == nil || st["pendingWorkloads"] == nil || st["conditions"] != nil {
+		t.Fatalf("unexpected compact queue status: %v", st)
 	}
 }
 
-func TestOwnerKindAndClusterQueueUsagePredicates(t *testing.T) {
-	quotaPred := ownerKindPredicate(naming.OwnerKindNamespaceQuota)
+func TestQueueAndResourceQuotaWatchPredicates(t *testing.T) {
+	rqPred := resourceQuotaWatchPredicate()
 	rqOld := &corev1.ResourceQuota{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "namespace-quota",
 			Namespace: "team-a",
-			Labels:    map[string]string{naming.LabelOwnerKind: naming.OwnerKindNamespaceQuota},
+			Labels:    map[string]string{naming.LabelManagedBy: naming.ManagedBy},
 		},
 		Spec: corev1.ResourceQuotaSpec{
 			Hard: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("50")},
@@ -590,22 +592,24 @@ func TestOwnerKindAndClusterQueueUsagePredicates(t *testing.T) {
 	}
 	rqStatusChurn := rqOld.DeepCopy()
 	rqStatusChurn.Status.Used[corev1.ResourcePods] = resource.MustParse("20")
-	if quotaPred.Update(event.UpdateEvent{ObjectOld: rqOld, ObjectNew: rqStatusChurn}) {
-		t.Fatal("expected ResourceQuota status-only update to be filtered by ownerKindPredicate")
+	if rqPred.Update(event.UpdateEvent{ObjectOld: rqOld, ObjectNew: rqStatusChurn}) {
+		t.Fatal("expected ResourceQuota status-only update to be filtered by resourceQuotaWatchPredicate")
 	}
 	rqSpecDrift := rqOld.DeepCopy()
 	rqSpecDrift.Spec.Hard[corev1.ResourcePods] = resource.MustParse("999")
-	if !quotaPred.Update(event.UpdateEvent{ObjectOld: rqOld, ObjectNew: rqSpecDrift}) {
-		t.Fatal("expected ResourceQuota spec drift to pass ownerKindPredicate")
+	if !rqPred.Update(event.UpdateEvent{ObjectOld: rqOld, ObjectNew: rqSpecDrift}) {
+		t.Fatal("expected ResourceQuota spec drift to pass resourceQuotaWatchPredicate")
 	}
 
-	// CRD object with Generation > 0: status-only update filtered, generation bump passes.
-	qPred := ownerKindPredicate(naming.OwnerKindNamespaceQueue)
+	// ClusterQueue and LocalQueue watch predicates filter admittedWorkloads-only churn,
+	// and pass flavorsUsage deltas (B2).
+	cqPred := clusterQueueWatchPredicate()
+	lqPred := localQueueWatchPredicate()
 	cqOld := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{
 			"name":       "team-a-ondemand",
 			"generation": int64(3),
-			"labels":     map[string]any{naming.LabelOwnerKind: naming.OwnerKindNamespaceQueue},
+			"labels":     map[string]any{naming.LabelManagedBy: naming.ManagedBy},
 		},
 		"spec": map[string]any{"cohortName": naming.RootCohort},
 		"status": map[string]any{
@@ -615,21 +619,21 @@ func TestOwnerKindAndClusterQueueUsagePredicates(t *testing.T) {
 	}}
 	cqStatusOnly := cqOld.DeepCopy()
 	_ = unstructured.SetNestedField(cqStatusOnly.Object, int64(2), "status", "admittedWorkloads")
-	if qPred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqStatusOnly}) {
-		t.Fatal("expected ClusterQueue status-only update to be filtered by ownerKindPredicate")
+	if cqPred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqStatusOnly}) {
+		t.Fatal("expected admittedWorkloads-only update to be filtered by clusterQueueWatchPredicate")
 	}
-
-	// clusterQueueUsagePredicate filters admittedWorkloads-only churn, passes flavorsUsage delta.
-	usagePred := clusterQueueUsagePredicate()
-	if usagePred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqStatusOnly}) {
-		t.Fatal("expected admittedWorkloads-only update to be filtered by clusterQueueUsagePredicate")
+	if lqPred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqStatusOnly}) {
+		t.Fatal("expected admittedWorkloads-only update to be filtered by localQueueWatchPredicate")
 	}
 	cqUsageChanged := cqOld.DeepCopy()
 	_ = unstructured.SetNestedSlice(cqUsageChanged.Object, []any{
 		map[string]any{"name": "h800", "resources": []any{map[string]any{"name": "nvidia.com/gpu", "total": "8"}}},
 	}, "status", "flavorsUsage")
-	if !usagePred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqUsageChanged}) {
-		t.Fatal("expected flavorsUsage delta to pass clusterQueueUsagePredicate")
+	if !cqPred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqUsageChanged}) {
+		t.Fatal("expected flavorsUsage delta to pass clusterQueueWatchPredicate")
+	}
+	if !lqPred.Update(event.UpdateEvent{ObjectOld: cqOld, ObjectNew: cqUsageChanged}) {
+		t.Fatal("expected flavorsUsage delta to pass localQueueWatchPredicate")
 	}
 }
 
@@ -640,12 +644,12 @@ func TestApplyIfChangedAndDeleteIfPresentInCache(t *testing.T) {
 	ctx := context.Background()
 
 	borrowZero := int32(0)
-	cq := kf.ClusterQueue(kf.ClusterQueueOptions{
+	cq := kueue.ClusterQueue(kueue.ClusterQueueOptions{
 		Namespace:  "team-a",
 		QueueName:  naming.OndemandQueueName,
 		Cohort:     naming.RootCohort,
 		QueueClass: "OnDemand",
-		Flavors: []kf.FlavorQuota{{
+		Flavors: []kueue.FlavorQuota{{
 			Name:           "h800-rdma",
 			NominalGPU:     4,
 			BorrowLimitPtr: &borrowZero,
@@ -660,7 +664,7 @@ func TestApplyIfChangedAndDeleteIfPresentInCache(t *testing.T) {
 
 	// Simulate Kueue CRD defaults & stringified quantities + foreign label on the cached object.
 	liveCQ := &unstructured.Unstructured{}
-	liveCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
+	liveCQ.SetGroupVersionKind(kueue.ClusterQueueGVK)
 	if err := fc.Get(ctx, client.ObjectKey{Name: cq.GetName()}, liveCQ); err != nil {
 		t.Fatal(err)
 	}
@@ -687,14 +691,14 @@ func TestApplyIfChangedAndDeleteIfPresentInCache(t *testing.T) {
 	}
 
 	// 3. Suspending (stopPolicy=Hold) triggers apply, then resuming (omitted vs live Hold) triggers apply!
-	suspendedCQ := kf.ClusterQueue(kf.ClusterQueueOptions{
+	suspendedCQ := kueue.ClusterQueue(kueue.ClusterQueueOptions{
 		Namespace:  "team-a",
 		QueueName:  naming.OndemandQueueName,
 		Cohort:     naming.RootCohort,
 		QueueClass: "OnDemand",
 		Suspend:    true,
 		StopPolicy: string(v1.SuspendPolicyHold),
-		Flavors: []kf.FlavorQuota{{
+		Flavors: []kueue.FlavorQuota{{
 			Name:           "h800-rdma",
 			NominalGPU:     4,
 			BorrowLimitPtr: &borrowZero,
@@ -746,6 +750,8 @@ func TestIsReservedOrSystemNamespaceIncludesConfiguredReserved(t *testing.T) {
 	cfg, err := platform.Parse([]byte(`
 gateway:
   namespace: envoy-gateway-system
+security:
+  exemptNamespaceSuffixes: ["-build"]
 network:
   dnsNamespace: coredns-system
   sandboxNamespace: sandbox-ctrl

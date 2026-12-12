@@ -168,7 +168,25 @@ func buildLimitRange(
 	}
 }
 
+func storageClassPartialMetadata() *metav1.PartialObjectMetadata {
+	meta := &metav1.PartialObjectMetadata{}
+	meta.SetGroupVersionKind(storagev1.SchemeGroupVersion.WithKind("StorageClass"))
+	return meta
+}
+
 func listStorageClassNames(ctx context.Context, r client.Reader) ([]string, error) {
+	metaList := &metav1.PartialObjectMetadataList{}
+	metaList.SetGroupVersionKind(storagev1.SchemeGroupVersion.WithKind("StorageClassList"))
+	if err := r.List(ctx, metaList); err == nil {
+		if len(metaList.Items) > 0 {
+			names := make([]string, 0, len(metaList.Items))
+			for i := range metaList.Items {
+				names = append(names, metaList.Items[i].Name)
+			}
+			return names, nil
+		}
+		return nil, nil
+	}
 	var list storagev1.StorageClassList
 	if err := r.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list storageclasses: %w", err)

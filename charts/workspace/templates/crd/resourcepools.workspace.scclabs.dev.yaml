@@ -94,6 +94,12 @@ spec:
                         as hardware-unhealthy (e.g. NVIDIA Xid errors or NVLink/RDMA link-down written by
                         Node Problem Detector or an external inspection agent).
                       properties:
+                        reason:
+                          description: |-
+                            reason optionally restricts matching to a specific Node condition Reason string.
+                            Empty matches any reason for the given type and status.
+                          maxLength: 253
+                          type: string
                         status:
                           default: "True"
                           description: status is the condition status that flags the
@@ -137,6 +143,7 @@ spec:
                   elastic capacity for this pool. When omitted, cluster defaultHotSpareNodes applies
                   only if at least one tenant holds guaranteed GPUs in this hardware family.
                 format: int32
+                maximum: 10000
                 minimum: 0
                 type: integer
               nodeSelector:

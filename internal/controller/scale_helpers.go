@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -36,9 +37,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -61,7 +62,7 @@ func RegisterFieldIndexes(
 	ctx context.Context,
 	indexer client.FieldIndexer,
 	enabledControllers map[string]bool,
-	kueue bool,
+	kueueEnabled bool,
 ) error {
 	allow := func(names ...string) bool {
 		if enabledControllers == nil {
@@ -94,9 +95,9 @@ func RegisterFieldIndexes(
 		}
 	}
 
-	if kueue && allow(NameQueue, NameWorkspace) {
+	if kueueEnabled && allow(NameQueue, NameWorkspace) {
 		cq := &unstructured.Unstructured{}
-		cq.SetGroupVersionKind(kf.ClusterQueueGVK)
+		cq.SetGroupVersionKind(kueue.ClusterQueueGVK)
 		if err := indexer.IndexField(ctx, cq, IndexQueueNamespace, labelExtractor(naming.LabelQueueNamespace)); err != nil {
 			return fmt.Errorf("index ClusterQueue %s: %w", IndexQueueNamespace, err)
 		}
@@ -294,7 +295,7 @@ func StripNodeCacheTransform() toolscache.TransformFunc {
 
 // StripUnstructuredStatusTransform strips ManagedFields, last-applied-configuration,
 // and the entire status section from cached unstructured objects (e.g.
-// CiliumNetworkPolicy, MultiNetworkPolicy, LocalQueue).
+// CiliumNetworkPolicy, MultiNetworkPolicy, Cohort, ResourceFlavor, Topology, ReferenceGrant).
 func StripUnstructuredStatusTransform() toolscache.TransformFunc {
 	base := StripManagerObjectTransform()
 	return func(obj any) (any, error) {
@@ -309,10 +310,11 @@ func StripUnstructuredStatusTransform() toolscache.TransformFunc {
 	}
 }
 
-// StripClusterQueueCacheTransform strips ManagedFields, last-applied-configuration,
-// and heavy unused ClusterQueue status fields while retaining spec plus
-// status.flavorsUsage and status.flavorsReservation for GPU usage tracking.
-func StripClusterQueueCacheTransform() toolscache.TransformFunc {
+// StripQueueCacheTransform strips ManagedFields, last-applied-configuration,
+// and heavy unused ClusterQueue/LocalQueue status fields while retaining spec plus
+// status.flavorsUsage, status.flavorsReservation, status.admittedWorkloads, and
+// status.pendingWorkloads for GPU usage tracking.
+func StripQueueCacheTransform() toolscache.TransformFunc {
 	base := StripManagerObjectTransform()
 	return func(obj any) (any, error) {
 		res, err := base(obj)
@@ -328,18 +330,135 @@ func StripClusterQueueCacheTransform() toolscache.TransformFunc {
 			delete(u.Object, naming.KeyStatus)
 			return u, nil
 		}
-		compact := make(map[string]any, 2)
-		if v, exists := statusObj["flavorsUsage"]; exists {
-			compact["flavorsUsage"] = v
-		}
-		if v, exists := statusObj["flavorsReservation"]; exists {
-			compact["flavorsReservation"] = v
+		compact := make(map[string]any, 4)
+		for _, k := range []string{"flavorsUsage", "flavorsReservation", "admittedWorkloads", "pendingWorkloads"} {
+			if v, exists := statusObj[k]; exists {
+				compact[k] = v
+			}
 		}
 		if len(compact) == 0 {
 			delete(u.Object, naming.KeyStatus)
 		} else {
 			u.Object[naming.KeyStatus] = compact
 		}
+		return u, nil
+	}
+}
+
+// StripClusterQueueCacheTransform is an alias for StripQueueCacheTransform retained
+// for backwards compatibility with existing callers and tests.
+func StripClusterQueueCacheTransform() toolscache.TransformFunc {
+	return StripQueueCacheTransform()
+}
+
+// StripKueueWorkloadTransform strips heavy spec.podSets templates, ManagedFields,
+// and non-accounting metadata/status fields from cached Kueue Workloads while
+// retaining metadata.{uid,name,namespace,resourceVersion,deletionTimestamp,labels},
+// spec.queueName, status.admission (clusterQueue + podSetAssignments[].{flavors,resourceUsage}),
+// and status.conditions (Admitted, Finished, Evicted).
+func compactKueueWorkloadAdmission(adm map[string]any) map[string]any {
+	compactAdm := make(map[string]any, 2)
+	if cq, exists := adm["clusterQueue"]; exists {
+		compactAdm["clusterQueue"] = cq
+	}
+	psas, ok := adm["podSetAssignments"].([]any)
+	if !ok || len(psas) == 0 {
+		return compactAdm
+	}
+	compactPSAs := make([]any, 0, len(psas))
+	for _, raw := range psas {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		entry := make(map[string]any, 2)
+		if f, exists := m["flavors"]; exists {
+			entry["flavors"] = f
+		}
+		if ru, exists := m["resourceUsage"]; exists {
+			entry["resourceUsage"] = ru
+		}
+		if len(entry) > 0 {
+			compactPSAs = append(compactPSAs, entry)
+		}
+	}
+	if len(compactPSAs) > 0 {
+		compactAdm["podSetAssignments"] = compactPSAs
+	}
+	return compactAdm
+}
+
+func compactKueueWorkloadConditions(conds []any) []any {
+	compactConds := make([]any, 0, 3)
+	for _, raw := range conds {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		condType, _ := m["type"].(string)
+		if condType != "Admitted" && condType != "Finished" && condType != "Evicted" {
+			continue
+		}
+		entry := map[string]any{
+			"type":   condType,
+			"status": m["status"],
+		}
+		if ts, exists := m["lastTransitionTime"]; exists {
+			entry["lastTransitionTime"] = ts
+		}
+		compactConds = append(compactConds, entry)
+	}
+	return compactConds
+}
+
+func StripKueueWorkloadTransform() toolscache.TransformFunc {
+	return func(obj any) (any, error) {
+		u, ok := obj.(*unstructured.Unstructured)
+		if !ok || u == nil || u.Object == nil {
+			return obj, nil
+		}
+		out := map[string]any{}
+		if av, ok := u.Object["apiVersion"]; ok {
+			out["apiVersion"] = av
+		}
+		if kind, ok := u.Object["kind"]; ok {
+			out["kind"] = kind
+		}
+
+		if metaObj, ok := u.Object[naming.KeyMetadata].(map[string]any); ok {
+			compactMeta := make(map[string]any, 6)
+			for _, k := range []string{"name", "namespace", "uid", "resourceVersion", "deletionTimestamp", "labels"} {
+				if v, exists := metaObj[k]; exists {
+					compactMeta[k] = v
+				}
+			}
+			out[naming.KeyMetadata] = compactMeta
+		}
+
+		if specObj, ok := u.Object[naming.KeySpec].(map[string]any); ok {
+			if qName, exists := specObj["queueName"]; exists {
+				out[naming.KeySpec] = map[string]any{"queueName": qName}
+			}
+		}
+
+		if statusObj, ok := u.Object[naming.KeyStatus].(map[string]any); ok && len(statusObj) > 0 {
+			compactStatus := make(map[string]any, 2)
+			if adm, ok := statusObj["admission"].(map[string]any); ok {
+				if compactAdm := compactKueueWorkloadAdmission(adm); len(compactAdm) > 0 {
+					compactStatus["admission"] = compactAdm
+				}
+			}
+			if conds, ok := statusObj["conditions"].([]any); ok && len(conds) > 0 {
+				if compactConds := compactKueueWorkloadConditions(conds); len(compactConds) > 0 {
+					compactStatus["conditions"] = compactConds
+				}
+			}
+			if len(compactStatus) > 0 {
+				out[naming.KeyStatus] = compactStatus
+			}
+		}
+
+		u.Object = out
 		return u, nil
 	}
 }
@@ -381,13 +500,68 @@ func ValidateShardConfig(shardID, shardCount int) error {
 	return nil
 }
 
+// ShardOrdinal returns the deterministic shard index in [0, shardCount) for name.
+// When shardCount <= 1 it returns 0.
+func ShardOrdinal(name string, shardCount int) int {
+	if shardCount <= 1 {
+		return 0
+	}
+	return int(fnv32a(name) % uint32(shardCount))
+}
+
+// ShardLabelValue returns the shard label string ("0".."N-1") for name when
+// shardCount > 1, or empty string when sharding is disabled.
+func ShardLabelValue(name string, shardCount int) string {
+	if shardCount <= 1 {
+		return ""
+	}
+	return strconv.Itoa(ShardOrdinal(name, shardCount))
+}
+
 // ShardFor reports whether name belongs to shardID for the given shardCount.
 // shardCount <= 1 always matches so unsharded deployments observe every object.
 func ShardFor(name string, shardID, shardCount int) bool {
 	if shardCount <= 1 {
 		return true
 	}
-	return int(fnv32a(name)%uint32(shardCount)) == shardID
+	return ShardOrdinal(name, shardCount) == shardID
+}
+
+// NamespaceShardKey returns the unified sharding key for a Namespace: the owning
+// Workspace name when labeled with workspace.scclabs.dev/name, otherwise the
+// Namespace name itself. This guarantees WorkspaceReconciler and
+// NamespaceSyncReconciler map every Workspace to the same shard regardless of
+// namespacePrefix or custom spec.namespace.
+func NamespaceShardKey(obj client.Object) string {
+	if obj == nil {
+		return ""
+	}
+	if wsName := obj.GetLabels()[naming.LabelWorkspace]; wsName != "" {
+		return wsName
+	}
+	return obj.GetName()
+}
+
+// NamespaceShardPredicate filters Namespace events using NamespaceShardKey so
+// Workspace-backed Namespaces land on the same shard as their Workspace CR.
+func NamespaceShardPredicate(shardID, shardCount int) predicate.Predicate {
+	if ValidateShardConfig(shardID, shardCount) != nil {
+		return predicate.Funcs{
+			CreateFunc:  func(event.CreateEvent) bool { return true },
+			UpdateFunc:  func(event.UpdateEvent) bool { return true },
+			DeleteFunc:  func(event.DeleteEvent) bool { return true },
+			GenericFunc: func(event.GenericEvent) bool { return true },
+		}
+	}
+	matches := func(obj client.Object) bool {
+		return obj == nil || ShardFor(NamespaceShardKey(obj), shardID, shardCount)
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },
+		UpdateFunc:  func(e event.UpdateEvent) bool { return matches(e.ObjectNew) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return matches(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return matches(e.Object) },
+	}
 }
 
 // ShardPredicate filters tenant-scoped controller events by a stable hash of the
@@ -636,6 +810,6 @@ func isMissingIndexError(err error) bool {
 
 // SetupManagerFieldIndexes is a test/entrypoint helper to register controller field
 // indexes on mgr using context.Background().
-func SetupManagerFieldIndexes(mgr ctrl.Manager, enabledControllers map[string]bool, kueue bool) error {
-	return RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer(), enabledControllers, kueue)
+func SetupManagerFieldIndexes(mgr ctrl.Manager, enabledControllers map[string]bool, kueueEnabled bool) error {
+	return RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer(), enabledControllers, kueueEnabled)
 }

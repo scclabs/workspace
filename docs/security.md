@@ -4,21 +4,20 @@
 
 在租户 Namespace 内提交 `Pod` / `Job` / `Deployment` / `StatefulSet`（以及按需启用的第三方 AI / DevBox 工作负载）：
 
-1. **队列与最大执行时长**：加标签 `kueue.x-k8s.io/queue-name: reserved | ondemand | spot`。启用 Webhook 时，未声明队列的根工作负载与独立 `Pod` 会自动注入 `Workspace.spec.compute.defaultQueue`（默认 `ondemand`）；若目标 Namespace 带有 `workspace.scclabs.dev/max-exec-time-reserved`、`max-exec-time-ondemand` 或 `max-exec-time-spot` 标签，Webhook 不仅在工作负载省略 `kueue.x-k8s.io/max-exec-time-seconds` 时自动补齐默认值，还强制校验上限——显式填写超出队列上限或非法（非整数 / `<= 0`）的值会在 `CREATE`/`UPDATE` 时被拒绝，切换队列时按目标队列上限重新校验，无法通过切换队列绕过上限；同时 `tenant-policy` 在 Pod `UPDATE` 阶段锁定 `kueue.x-k8s.io/max-exec-time-seconds` 不可变（仅 `kueue-system` 与受信任控制器可修改），防止租户对已排队 Pod 篡改或剥离超时限制。`kueue.enabled=true` 时，`workload-queue-policy` 会在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate` 及已启用的 `integrations.*` 第三方工作负载）。
-2. **规格、多厂商 GPU 与受控 MIG**：加标签 `workspace.scclabs.dev/instance-type: <it-name>`（仅支持 label；若 `Workspace` 配置了 `spec.compute.defaultInstanceType` 则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workload` 与 `/mutate--v1-pod`，前者自带 `not-deleting` 与 `skip-noop-update` CEL `matchConditions`，后者同时覆盖 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`）会自动：
-   - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/GPU 扩展资源/`ephemeral-storage`），第三方 CRD 无需手填 `resources`，防止资源碎片；
-   - 为未声明资源的非 sidecar InitContainer 补齐 CPU/内存，保持 `Guaranteed` QoS；
-   - 权威覆写 `nodeSelector` 冲突键（防止租户绕过规格硬件/资源池选型）并去重合并 `tolerations`；
-   - **NVIDIA 与多厂商 RuntimeClass 区分**：仅当规格使用 `nvidia.com/gpu` 或受控 `nvidia.com/mig-*` 时在缺省时设置 `runtimeClassName: nvidia`；非 NVIDIA GPU（`amd.com/gpu`、`huawei.com/Ascend*` 等）使用默认空 `runtimeClassName`，且 `tenant-policy` 严格禁止非 NVIDIA 负载申请 `runtimeClassName: nvidia`；
-   - **受控 MIG 流程**：仅当平台配置 `gpu.allowMIGInstanceTypes: true` 且 `webhook.enabled=true` 时，管理员预置的 MIG `InstanceType`（如 `spec.gpuModel: nvidia.com/mig-1g.5gb`）才会由 `PodMutator` 剥离用户伪造的 `security.workspace.scclabs.dev/*` 注解后权威注入 `nvidia.com/mig-*` 并签发 `security.workspace.scclabs.dev/mig-granted: "true"` 印章，`tenant-policy` 仅放行带该印章的 MIG Pod 使用 MIG 资源与 `runtimeClassName: nvidia`；Webhook 未开启时 `nvidia.com/mig-*` 一律无条件拒绝；
-   - **可选 `overlay-nri` `/dev/shm` 回填**：当开启 `integrations.overlayNRI.enabled=true` 时，Pod 路径按容器名读取 `overlay.nri.scclabs.dev/shm-size-percent.<container>`，在 `/dev/shm` `emptyDir{medium: Memory}` 的 `sizeLimit` 为空时按注入后的 memory limit 百分比自动回填；
-   - **可选 CSI 配置掩码**：当开启 `integrations.juicefsMask.enabled=true` 或配置 `platform.config.storage.csiConfigMasks` 时，`PodMutator` 自动向挂载对应 CSI PVC/临时卷的容器（含 `ephemeralContainers`）注入只读空文件掩码并禁止 `subPathExpr` 绕过。
-3. **RDMA**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与白名单 Multus/Spiderpool CNI 注解并签发 `security.workspace.scclabs.dev/cni-granted: "true"`；全面禁止 `spec.hostNetwork: true` 与手写 CNI/Spiderpool 注解，单副本或非 RDMA 规格声明 `rdma=true` 会被拒绝。
-4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`）；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生 `Deployment`/`Job` 与按需开启集成的 `PyTorchJob`/`MPIJob`/`RayJob`/`JobSet`/`LeaderWorkerSet`/vLLM 手写 `resources`（受 `optionalGuardrails` 校验，建议配合 `Workspace.spec.quota` 与 `quota.limitRange` 限制资源；若存量 `Workspace` 已落库 `Strict`，切换时需在 CR 上显式改为 `Optional`）。
-5. **辅助服务与镜像构建双模式**：
-   - **平台辅助服务（如托管 `fileserver`）**：由 `trustedServiceAccountPrefixes` 白名单内的控制器部署，`Deployment`/`StatefulSet` 自动签发 `security.workspace.scclabs.dev/trusted-workload: "true"` 免队列运行；一次性辅助 Job/Pod 可打标 `workspace.scclabs.dev/workload-role: helper` 免队列运行（非授信租户伪造会被拒绝）；
-   - **租户自建辅助服务**：`Deployment`/`StatefulSet` 默认走 `ondemand` 队列（Webhook 自动将 `queue-name` 下沉同步至 `PodTemplate`，且 `reserved`/`ondemand` 不对常驻服务注入默认 `max-exec-time-seconds`）；
-   - **镜像构建**：推荐通过 `scclabs/imgbuild` 聚合 RBAC 在业务 `<ns>` 提交并查看构建 CR、底层构建 Pod 隔离在 `<ns>-build` 执行；无 `imgbuild` 时持有 `runner`/`admin` 角色的租户也可在业务 `<ns>` 提交无特权 rootless 构建 `Job`（走 `ondemand` 队列）。
+1. **队列与最大执行时长**：加标签 `kueue.x-k8s.io/queue-name: reserved | ondemand | spot`。启用 Webhook 时，Webhook 直接从**本地内存投影缓存**读取物化后的 `Workspace.spec.compute`（零 APIServer GET 网络查询）：
+   - 未声明队列的根工作负载与独立 `Pod` 自动注入有效默认队列（显式 `defaultQueue`，否则按 `reserved -> ondemand -> spot` 自动回退至首个已启用队列）；
+   - 按 `Workspace.spec.compute.{reserved,ondemand,spot}.maxExecutionTime`（回退 `compute.maxExecutionTime`）在省略 `kueue.x-k8s.io/max-exec-time-seconds` 时自动补齐默认值，并在 `CREATE`/`UPDATE` 时强制校验上限（禁止超出队列上限或非法值）；`tenant-policy` 在 Pod `UPDATE` 阶段锁定该标签不可变；
+   - `kueue.enabled=true` 时，`workload-queue-policy` 在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate` 及已启用集成的全部 6 种 Kubeflow Job、`TrainJob`、`RayJob`/`RayCluster`、`JobSet`、`LeaderWorkerSet`）的队列标签与 `spot -> ws-spot` 优先级约束。
+2. **规格、多厂商 GPU、0-GPU 容器隔离与受控 MIG**：加标签 `workspace.scclabs.dev/instance-type: <it-name>`（仅支持 label；若物化后的 `Workspace.spec.compute.defaultInstanceType` 非空则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workspace-scclabs-dev-v1alpha1-workspace`、`/mutate-workload`（含 `deployments/scale`、`replicasets/scale`、`statefulsets/scale` 与 `leaderworkersets/scale`）与 `/mutate--v1-pod`（覆盖 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`））会自动：
+   - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/GPU 扩展资源/`ephemeral-storage`），为非 sidecar InitContainer 补齐 CPU/内存，权威覆写 `nodeSelector` 冲突键并去重合并 `tolerations`；
+   - **全容器 0-GPU 宿主机 GPU 逃逸隔离（S1）**：在所有模式（Strict / Optional / Adapter）下，对 Pod 内任意未声明正向 GPU 或受控 MIG 的 `Containers`、`InitContainers` 与 `EphemeralContainers` 无条件强制注入 `NVIDIA_VISIBLE_DEVICES=void`（并按多厂商加速卡表同步覆盖对应可见性变量），彻底杜绝副容器/临时容器读取镜像默认 `NVIDIA_VISIBLE_DEVICES=all` 窃取宿主机全卡；`tenant-policy` 允许显式 `NVIDIA_VISIBLE_DEVICES=void` 并封禁一切其他值与 `NVIDIA_MOUNT_DEVICES`；
+   - **NVIDIA 与多厂商 RuntimeClass 区分**：仅当规格使用 `nvidia.com/gpu` 或受控 `nvidia.com/mig-*` 时在缺省时设置 `runtimeClassName: nvidia`；非 NVIDIA GPU（`amd.com/gpu`、`huawei.com/Ascend*` 等）使用默认空 `runtimeClassName`；
+   - **受控 MIG 流程**：仅当 `gpu.allowMIGInstanceTypes: true` 且 `webhook.enabled=true` 时，管理员预置的 MIG `InstanceType` 才由 `PodMutator` 权威注入 `nvidia.com/mig-*` 并签发 `security.workspace.scclabs.dev/mig-granted: "true"` 印章；
+   - **可选 `overlay-nri` `/dev/shm` 回填**：仅在 `integrations.overlayNRI.enabled=true` 时介入；
+   - **可选 CSI 配置掩码（S4 加固）**：当开启 `integrations.juicefsMask.enabled=true` 或配置 `storage.csiConfigMasks` 时，`PodMutator` 剔除用户在掩码目标路径上的非平台卷挂载，并强制将只读掩码 `VolumeMount` 追加至 CSI PVC 挂载之后，防止挂载顺序覆盖绕过。
+3. **RDMA（S7 加固）**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与白名单 CNI 注解并签发 `security.workspace.scclabs.dev/cni-granted: "true"`；全面禁止 `spec.hostNetwork: true` 与手写 CNI 注解；`WorkloadMutator` 同步拦截 `deployments/scale`、`replicasets/scale`、`statefulsets/scale`（及 `leaderworkersets/scale`）防止准入后缩容至 1 副本绕过策略，属主链回溯每跳强制校验 `ownerRef.UID == obj.UID`。
+4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`，由 Helm 静态渲染）；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生工作负载手写 `resources`（受 `optionalGuardrails` 与 `Workspace.spec.quota` 约束）。
+5. **辅助服务与 `trusted-workload` 保护（S6）**：仅在 `CREATE` 且调用方位于 `trustedServiceAccountPrefixes` 时自动签发 `security.workspace.scclabs.dev/trusted-workload: "true"`，`UPDATE` 阶段严禁对存量租户工作负载隐式提权。
 
 ```yaml
 apiVersion: batch/v1
@@ -42,29 +41,24 @@ spec:
           command: ["torchrun", "train.py"]
 ```
 
-**Webhook 与 VAP 豁免**：伴生构建命名空间 `<ns>-build`（携带 `workspace.scclabs.dev/build-for: <ws>` 标签，由 `namespaceSelector` 与 `not-build-namespace` 双层排除）以及受信任控制器创建的 `workspace.scclabs.dev/workload-role=helper`（或开启 `integrations.devbox.enabled=true` 时 `devbox.scclabs.dev/workload-role=helper`）辅助 Pod 不在租户规格与队列注入范围内。
-
 ---
 
 ## Namespace 标签模型与存量 Namespace 护栏
 
-`Workspace` 管理的租户 Namespace 会自动写入以下能力标签，伴生 `<ns>-build` 仅写入 `workspace.scclabs.dev/build-for: <ws>`（绝不写入 `workspace.scclabs.dev/name`）：
+`Workspace` 管理的租户 Namespace 会自动写入以下治理标签（不再通过 6 个已废弃的中继标签向 Webhook 传递队列/规格/超时参数——Webhook 直接读取本地内存投影缓存中的物化 `Workspace` CR）：
 
 | 标签 | 值 | 控制对象 | 写入方 |
 | --- | --- | --- | --- |
-| `workspace.scclabs.dev/name` | `<ws>` | 表示该租户 NS 由 `Workspace` 全量托管，用于归属与互斥 | `Workspace` 控制器 |
-| `workspace.scclabs.dev/build-for` | `<ws>` | 标识伴生 `<ns>-build` 构建命名空间；原生排除在租户 VAP/Webhook 与 Tier 1 RoleBinding 作用域外 | 外部 `imgbuild` 控制器 |
+| `workspace.scclabs.dev/name` | `<ws>` | 表示该租户 NS 由 `Workspace` 全量托管，用于归属、互斥与本地缓存索引 | `Workspace` 控制器 |
+| `workspace.scclabs.dev/shard` | `"0".."N-1"` | 水平分片确定性分片序号，驱动多副本 StatefulSet 服务端 `LabelSelector` 缓存切分 | `WorkspaceMutator` / `Workspace` 控制器 |
 | `workspace.scclabs.dev/network-isolated` | `"true"` | 参与东西向隔离判定 | `Workspace` 控制器 |
-| `workspace.scclabs.dev/webhook-mutate` | `"true"` | 启用 2 个 Mutating Webhook（规格、默认队列与执行时长注入） | `Workspace` 控制器 / 管理员 |
+| `workspace.scclabs.dev/webhook-mutate` | `"true"` | 启用 Mutating Webhook（只要 `enforceSecurityPolicy=true`、`spec.compute != nil` 或启用 Egress Proxy / CSI Mask 即自动打标，防止无 `compute` 租户绕过安全准入） | `Workspace` 控制器 / 管理员 |
 | `workspace.scclabs.dev/security-policy` | `"enforce"` | 启用租户零信任 VAP（除 `workload-queue` 外的全部策略，含可选 `image-policy`） | `Workspace` 控制器 / 管理员 |
-| `workspace.scclabs.dev/kueue-managed` | `"true"` | 启用 `workload-queue-policy` VAP | `Workspace` 控制器 / 管理员 |
-| `workspace.scclabs.dev/default-queue` | `<queue>` | Webhook 零 CRD 查询读取的默认队列（`reserved` / `ondemand` / `spot`） | `Workspace` 控制器 |
-| `workspace.scclabs.dev/default-instance-type` | `<it>` | Webhook 零 CRD 查询读取的兜底规格（配置非空时写入） | `Workspace` 控制器 |
-| `workspace.scclabs.dev/max-exec-time-reserved` | `<seconds>` | Webhook 零 CRD 查询读取的 `reserved` 默认与上限最大执行时长（秒） | `Workspace` 控制器 |
-| `workspace.scclabs.dev/max-exec-time-ondemand` | `<seconds>` | Webhook 零 CRD 查询读取的 `ondemand` 默认与上限最大执行时长（秒） | `Workspace` 控制器 |
-| `workspace.scclabs.dev/max-exec-time-spot` | `<seconds>` | Webhook 零 CRD 查询读取的 `spot` 默认与上限最大执行时长（秒） | `Workspace` 控制器 |
-| `workspace.scclabs.dev/default-job-ttl` | `<seconds>` | Webhook 零 CRD 查询读取的托管 Job 默认 `ttlSecondsAfterFinished`（配置非空时写入） | `Workspace` 控制器 |
+| `workspace.scclabs.dev/queue-managed` | `"true"` | 标识该 Namespace 启用了 `spec.compute` 队列治理，`tenant-policy` 据此精确启用 `kueue.x-k8s.io/queue-name` 门控（解耦无 `compute` 租户安全准入） | `Workspace` 控制器 |
+| `workspace.scclabs.dev/kueue-managed` | `"true"` | 启用 `workload-queue-policy` VAP 与 Kueue 命名空间选择器 | `Workspace` 控制器 / 管理员 |
 | `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（缺省 `Optional`） | `Workspace` 控制器 / 管理员 |
+| `workspace.scclabs.dev/sync-shared` | `"true"` | 为独立 Namespace 开启共享资源与 CSI 掩码镜像同步 | `Workspace` 控制器 / 管理员 |
+| `workspace.scclabs.dev/access-enabled` | `"true"` | 允许 Tier 1 对独立非 Workspace 命名空间管理原生 Tier 2 RoleBinding | 集群管理员 |
 
 为存量 Namespace 按需开启安全护栏时，建议显式成对打标：
 
@@ -74,9 +68,9 @@ kubectl label ns team-alpha \
   workspace.scclabs.dev/instance-type-policy=Optional
 ```
 
-需要 Webhook 注入或 Kueue 队列校验时，再分别追加 `workspace.scclabs.dev/webhook-mutate=true` 或 `workspace.scclabs.dev/kueue-managed=true`。
+需要 Webhook 注入或 Kueue 队列校验时，再分别追加 `workspace.scclabs.dev/webhook-mutate=true` 或 `workspace.scclabs.dev/queue-managed=true` / `workspace.scclabs.dev/kueue-managed=true`。
 
-`Workspace.spec.namespaceMetadata` 支持向托管 Namespace 合并业务自定义标签/注解（各最多 32 项），CEL 与控制器拒绝任何保留键（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`gateway.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 与 `obs.scclabs.dev/*`），防止绕过安全边界。
+`Workspace.spec.namespaceMetadata` 支持向托管 Namespace 合并业务自定义标签/注解（各最多 32 项），CRD CEL 拒绝核心保留前缀（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*`），控制器并叠加校验 `workspace-platform` 中配置的 `security.protectedMetadataPrefixes`。
 
 ---
 
@@ -84,25 +78,20 @@ kubectl label ns team-alpha \
 
 - **PSA 基线（`baseline`）**：租户 Namespace 的 `pod-security.kubernetes.io/{enforce,audit,warn}` 默认均为 `baseline`。RDMA 节点须在 containerd `base_runtime_spec` 配置 `RLIMIT_MEMLOCK=-1` 取代 `CAP_IPC_LOCK`。
 - **Tier 0 / Tier 1 / Tier 2 严格权限分离**：
-  - `InstanceType` 与 `ResourcePool` 为 Tier 0（集群管理员）独占可写的硬件目录，`ClusterRole/workspace-platform-client`（Tier 1）仅授予 `get`/`list`/`watch` 只读权限，防止 Tier 1 通过修改规格目录或节点池污点横向提权；
-  - `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`）；`workspace-view`（`project-member-view`）提供 `deployments`/`statefulsets`/`replicasets`/`services`/`configmaps` 等完整只读排障能力而不含 `secrets`；第三方 AI / DevBox CRD 权限全部通过 opt-in 聚合 `ClusterRole`（`workspace.scclabs.dev/aggregate-to-{admin,edit,view,external-runner,catalog-viewer}: "true"`）按需启用。
-- **Helm 严格 CEL 字符串净化（列表 + 单值）**：Chart `_helpers.tpl` 使用共享 `workspace.celStringList` 校验器，对全部 6 个插入 CEL 的列表参数（`trustedServiceAccountPrefixes`、`trustedControllerNamespaces`、`clusterAdminGroups`、`clusterAdminUsers`、`cniStatusServiceAccounts`、`imagePolicy.allowedRegistries`）**以及**`httproute-policy` 的 `platform.config.gateway.name` / `gateway.namespace` / `ingress.domain` 三个单值参数，在渲染期拒绝非字符串、空字符串 `""`、单引号 `'`、双引号 `"`、反斜杠 `\`、控制字符与空白字符；同时强制 `trustedServiceAccountPrefixes` 每项必须采用完整的 `system:serviceaccount:<namespace>:` 格式（默认仅包含 release 命名空间，不再硬编码 `kubeport-system`，仅在 `integrations.devbox.enabled=true` 时加入 `devbox-system`）。
-- **显式 `trustedControllerNamespaces` 控制器白名单**：`tenant-policy`、`job-helper-policy` 与 `workload-queue-policy` 全面废弃旧版负向黑名单 `isSystemController`，改为显式可配置的 `admissionPolicy.trustedControllerNamespaces` 白名单（默认 `["kube-system", "kueue-system"]` + 已启用集成的控制器命名空间，并同步至 `workspace-platform` 的 `security.trustedControllerNamespaces`），同时叠加租户与身份命名空间纵深防御排除，彻底杜绝跨租户 SA 冒充系统控制器。
-- **Dedicated 网关 `NamespaceSelector` 与 `gateway.scclabs.dev/` 元数据保护**：`gatewayAccessMode: Dedicated` 通过 `gateway.dedicatedNamespaceLabel`/`dedicatedWorkspaceLabel` 实施严格命名空间级网络隔离；同时 `tenant-policy`、`job-helper-policy`、`pod-hardening-policy`、`workload-hardening-policy`（及启用 DevBox 时的 `devbox-policy`）无条件禁止非授信租户创建、修改或删除 `gateway.scclabs.dev/*` 标签与注解。
-- **`trusted-workload` 与 `helper` `UPDATE` 锁定**：`tenant-policy` 与 `job-helper-policy` 禁止非授信租户在 `UPDATE` 阶段篡改携带 `security.workspace.scclabs.dev/trusted-workload=true`（或启用 DevBox 时 `devbox.scclabs.dev/workload-role=helper`）的 Pod / `Job` / `Deployment` / `StatefulSet` / `DaemonSet` / `ReplicaSet` 的 `spec` 或 `spec.template`（仅允许 `trustedControllerNamespaces` 中的系统控制器如 Kueue/HPA 变更 `suspend`/`replicas` 且 `spec.template` 保持严格不变），彻底封堵租户通过修改平台托管工作负载模板实现特权逃逸的路径。
-- **`envFrom` TOCTOU GPU 逃逸防护（`config-env-policy` + `pods/ephemeralcontainers`）**：除 `tenant-policy` 在 Pod 上拦截 `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_MOUNT_DEVICES` 及 `NVIDIA*` 前缀 `envFrom` 外，新增 `config-env-policy` VAP 直接禁止租户在 `ConfigMap` 与 `Secret`（`data`/`stringData`/`binaryData`）中写入 `NVIDIA_VISIBLE_DEVICES` 或 `NVIDIA_MOUNT_DEVICES` 键，阻断先建空对象挂载 `envFrom` 再回填环境变量的 TOCTOU 绕过；同时 `PodMutator` 额外拦截 `pods/ephemeralcontainers` `UPDATE`。
-- **平台与兄弟组件保留 Secret 保护（`secret-policy`）**：保护带 `app.kubernetes.io/managed-by`（由 `admissionPolicy.protectedManagedBy` 参数化，默认 `["workspace", "imgbuild", "observability"]`，启用 DevBox 时追加 `"devbox"`）或 `workspace.scclabs.dev/platform-secret=true` 标签的平台对象，**并按名称无条件保护保留 Secret**（由 `admissionPolicy.reservedSecretNames` 参数化，默认 `["imgbuild-registry-pull", "observability-credentials", "observability-grafana-login"]`），即使缺少 `managed-by` 标签也禁止租户抢注、篡改或删除；CSI 掩码 ConfigMap（如 `workspace-jfs-mask` 或 `storage.csiConfigMasks[].configMapName`）在启用对应配置时自动纳入保护。
-- **共享 Secret 显式 opt-in 与自动黑名单**：`platform.config.sharedResources.secrets` 要求**所有被镜像同步的源 Secret**均携带 `workspace.scclabs.dev/shareable: "true"` 标签；Chart 自动将 Webhook 服务端证书 Secret 写入 `security.blockedSharedSecretNames` 永久禁止同步。
+  - `InstanceType`、`ResourcePool` 与 `WorkspaceTemplate` 为 Tier 0（集群管理员）独占可写目录，`ClusterRole/workspace-platform-client`（Tier 1）仅授予 `get`/`list`/`watch` 只读权限；
+  - `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 受 `rbac.allowRunnerPodExec`（默认继承 `rbac.allowMemberPodExec`）约束；
+  - `manager-role` 默认关闭跨命名空间 `secrets` 写权限（`sync.secrets.enabled` 未配置且无 `sharedResources.secrets` 时零集群级写动词）；`leader-election-role` 已移除多余的 `configmaps` 权限。
+- **Helm 全标量 + 列表严格 CEL 净化（S9）**：`_helpers.tpl` 通过 `workspace.celQuote`、`workspace.validateDNS1123Label`/`Subdomain` 与 `workspace.celStringList`，对所有插入 CEL 的列表参数及标量参数（含 `serviceAccount.name`、`rbac.platformClient.name`、`identity.accountsNamespace`、`identity.managersNamespace`、`platform.config.gateway.{name,namespace}`、`platform.config.ingress.domain`）执行渲染期白名单校验，杜绝 CEL 模板注入。
+- **VAP 纵深防御保留/证书 Secret 保护（S3）**：即便 `webhook.enabled=false`，`tenant-policy`（及启用 DevBox 时的 `devbox-hardening-policy`）在 VAP 层直接阻断租户 Pod 通过 `volumes[].secret`、`volumes[].projected`、`env[].valueFrom.secretKeyRef`、`envFrom[].secretRef` 与 `imagePullSecrets` 引用 `admissionPolicy.reservedSecretNames`、`workspace-platform` 及 `*-{webhook,metrics}-server-cert` 证书 Secret。
+- **防删锁与 GC 级联绕过封堵（S5）**：`<fullname>-workspace-deletion-guard` 移除对 `generic-garbage-collector` 的豁免，且 `<fullname>-adopt-scope-policy` 严禁非集群管理员在 `Workspace` 上设置或修改 `metadata.ownerReferences`。
+- **Tier 1 RoleBinding 对称边界（S11）**：`<fullname>-platform-rb-scope-policy` 统一使用标签 `workspace.scclabs.dev/granted-by-tier: platform`（CREATE 强制携带，UPDATE/DELETE 严格校验），禁止使用保留名称 `workspace-platform-managers` 或携带 `ownerReferences`，并令 CREATE 与 UPDATE/DELETE 主体范围严格对称（仅允许 `accountsNamespace` SA 或非系统 OIDC `User`/`Group`），彻底保护 Tier 0 管理员手工创建的绑定。
 - **零信任 VAP 总览（均按 `workspace.resourceName` 命名，支持多 Release 安装）**：
-  - `tenant-policy` / `job-helper-policy` / `config-env-policy` / `pod-hardening-policy` / `workload-hardening-policy` / `service-policy`：覆盖 PSS Baseline、无条件 `hostNetwork` 禁用、全部 `capabilities.add` 禁用、`pods/resize` 禁用、0 卡/非 NVIDIA `runtimeClassName: nvidia` 禁用、受控 MIG/RDMA 印章（绑定 `nsWebhookMutated`）、`gateway.scclabs.dev/*` 与 `trusted-workload` 锁定、`ConfigMap`/`Secret` `NVIDIA_*` 键拦截、Multus `network-status` 精确 SA 白名单、`Service` 禁 `externalIPs`/仅 `ClusterIP`，以及按需启用的 `overlay.nri.scclabs.dev/*`（`integrations.overlayNRI.enabled`）与 `devbox.scclabs.dev/*`（`integrations.devbox.enabled`）。`pod-hardening-policy` 与 `workload-hardening-policy` 在启用对应集成时渲染，通过 `admissionPolicy.hardeningPolicyActions`（兼容旧键 `devboxHardeningActions`）独立控制灰度动作。
-  - `devbox-policy` / `devbox-hardening-policy`（仅当 `integrations.devbox.enabled=true` 时渲染）：要求 `instance-type` 与 `queue-name`、禁手填 `spec.resources`、白名单约束 `kueue.x-k8s.io/*`、拦截池/系统容忍度、MIG/RDMA 设备资源与 `gateway.scclabs.dev/*`（以及启用 `overlayNRI` 时的 `overlay.nri.scclabs.dev/*`）。
-  - `image-policy` / `workload-image-policy` / `devbox-image-policy`（可选，默认关闭，`devbox-image-policy` 仅在 `integrations.devbox.enabled=true` 时渲染）：支持 `allowedRegistries` 前缀白名单与 `forbidLatestTag`（强制严格摘要正则 `^.+@sha256:[0-9a-f]{64}$` 拒绝畸形 `@sha256:bad`，且 `devbox-image-policy` 拒绝空 `spec.image`）。
-  - `namespace-label-guard`：限制仅 Manager SA、`clusterAdminGroups` 与 `clusterAdminUsers` 可变更 Namespace 上的 `workspace.scclabs.dev/*` 标签（含 `build-for`；仅豁免信息性标签 `workspace.scclabs.dev/identity`）。
-  - `<fullname>-workspace-deletion-guard`：拦截对启用 `spec.deletionProtection: true` 的 `Workspace` 执行 `DELETE`，防止误删受保护生产租户。
-  - `<fullname>-platform-rb-scope-policy`：限制 Tier 1 仅能在租户 `Workspace` 托管的 Namespace 内（**明确排除 `endsWith('-build')` 及携带 `workspace.scclabs.dev/build-for` 的构建命名空间**）绑定身份命名空间 SA 到白名单 ClusterRole，并将 `UPDATE`/`DELETE` 严格限制在 Tier 1 自身管理的 RoleBinding（禁止修改或删除 `workspace-platform-managers` 或集群管理员创建的 RoleBinding）。
-  - `<fullname>-adopt-scope-policy`：禁止 Tier 1 设置 `spec.adoptExistingNamespace=true`；同时保护 `spec.deletionProtection` 不可被 Tier 1 关闭/移除、以及 `UPDATE` 阶段不得变更 `spec.templateRef`（`name`/`syncPolicy`）。
-  - `<fullname>-httproute-policy`（启用 `integrations.gatewayAPI` 且配置网关与域名时渲染）：要求租户 `HTTPRoute` / `GRPCRoute` 的 `spec.hostnames` 至少一项且必须位于 `*.<ns>.<ingress.domain>` 之下，`parentRefs` 必须指向平台 Gateway；所有插值参数经 `workspace.celStringList` 严格净化后以单引号 CEL 字面量拼接，渲染期拒绝引号/反斜杠/空白/控制字符，杜绝 CEL 模板注入。
-  - `spot` 队列优先级双保险：`PodMutator`/`WorkloadMutator` 与 `tenant-policy`/`workload-queue-policy` VAP 均禁止在 `spot` 队列声明高优先级（`ws-serving`/`ws-interactive`/`ws-batch`），缺省自动对齐 `ws-spot`。
+  - `tenant-policy` / `job-helper-policy`（含 `cronjobs`） / `config-env-policy` / `pod-hardening-policy` / `workload-hardening-policy`（含 `cronjobs`） / `service-policy`：覆盖 PSS Baseline、无条件 `hostNetwork` 禁用、全部 `capabilities.add` 禁用、`pods/resize` 禁用、`ephemeralContainers` `hostPort` 禁用、保留/证书 Secret 引用拦截、参数化 RDMA 扩展资源保护、0 卡/非 NVIDIA `runtimeClassName: nvidia` 禁用、受控 MIG/RDMA 印章、`gateway.scclabs.dev/*` 与 `trusted-workload` 锁定、`ConfigMap`/`Secret` `NVIDIA_*` 键拦截、Multus `network-status` 精确 SA 白名单、`Service` 禁 `externalIPs`/仅 `ClusterIP`，以及按需启用的 `overlay.nri.scclabs.dev/*` 与 `devbox.scclabs.dev/*`。
+  - `workload-queue-policy`：覆盖 `Job`/`CronJob` 及所有已启用集成（含全部 6 种 Kubeflow Job：`PyTorchJob`/`MPIJob`/`TFJob`/`PaddleJob`/`XGBoostJob`/`JAXJob`）的队列标签与 `spot -> ws-spot` 优先级校验。
+  - `devbox-policy` / `devbox-hardening-policy`（仅 `integrations.devbox.enabled=true` 时渲染）：校验 `instance-type`/`queue-name`、保护敏感标签与 `extraVolumes`（禁止 `hostPath` 及保留/证书 Secret）。
+  - `image-policy` / `workload-image-policy` / `devbox-image-policy`（可选）：无尾斜杠仓库主机名强制 `/` 边界防止端口拼接绕过，强制合法非 `:latest` 标签（拒绝空仓库名 `:v1`）或严格 `@sha256:[0-9a-f]{64}` 摘要。
+  - `<fullname>-httproute-policy`（`integrations.gatewayAPI.enabled=true` 时必填网关与域名，否则渲染 `fail`）：校验 `spec.hostnames` 严格匹配 `*.<ns>.<domain>` 或单级合法 DNS 标签 `<label>.<ns>.<domain>`（禁止多级子域与非法字符），并限定 `parentRefs` 指向平台 Gateway。
+  - `namespace-label-guard`：限制仅 Manager SA、`clusterAdminGroups` 与 `clusterAdminUsers` 可变更 Namespace 上的 `workspace.scclabs.dev/*` 标签。
 
 ---
 
@@ -110,53 +99,21 @@ kubectl label ns team-alpha \
 
 ### Tier 1：全局平台 / 跨 Workspace 管理员（仅集群管理员执行）
 
-SA 位于 `workspace-managers`（`wsm-<subject>`，标签 `workspace.scclabs.dev/identity-tier: platform`），持有 `ClusterRole/workspace-platform-client`（对 `InstanceType`/`ResourcePool` 为只读）与 `workspace-accounts` 中的 `Role/workspace-accounts-issuer`，并由 `Workspace` 控制器自动加入每个 Workspace NS 的 `workspace-platform-managers` 绑定。
-
-可通过声明式原生 YAML（GitOps）或 `kubectl-ws` CLI 管理（`make build-cli` 生成 `bin/kubectl-ws`；写出 kubeconfig 时采用 `0600` 临时文件 + 原子 `rename` 落盘，杜绝半截文件或宽权限凭据暴露）：
+SA 位于 `workspace-managers`（`wsm-<subject>`，标签 `workspace.scclabs.dev/identity-tier: platform` 与 `app.kubernetes.io/managed-by: workspace`），持有 `ClusterRole/workspace-platform-client`（对 `InstanceType`/`ResourcePool`/`WorkspaceTemplate` 为只读）与 `workspace-accounts` 中的 `Role/workspace-accounts-issuer`，并由 `Workspace` 控制器自动加入每个 Workspace NS 的 `workspace-platform-managers` 绑定。
 
 ```bash
-# CLI 方式
+# CLI 方式（纯 client-go，零 controller-runtime 依赖）
 kubectl ws platform create platform-ops --issue --duration 720h -o platform.kubeconfig
 kubectl ws platform list
-kubectl ws platform revoke platform-ops    # 删除重建 SA 换 UID，旧 Token 失效
+kubectl ws platform revoke platform-ops    # 吊销旧 Token
 kubectl ws platform suspend platform-ops   # 移除 RBAC 绑定（立即 403，不使 JWT 失效）
 kubectl ws platform resume platform-ops
 kubectl ws platform delete platform-ops
 ```
 
-声明式 YAML 示例：
-
-```yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: wsm-platform-ops
-  namespace: workspace-managers
-  labels:
-    app.kubernetes.io/managed-by: workspace
-    workspace.scclabs.dev/identity-tier: platform
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: wsm-platform-ops-platform
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: workspace-platform-client}
-subjects: [{kind: ServiceAccount, name: wsm-platform-ops, namespace: workspace-managers}]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: wsm-platform-ops-issuer
-  namespace: workspace-accounts
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: workspace-accounts-issuer}
-subjects: [{kind: ServiceAccount, name: wsm-platform-ops, namespace: workspace-managers}]
-```
-
-签发：`kubectl -n workspace-managers create token wsm-platform-ops --duration=720h`。
-
 ### Tier 2：单 Workspace 使用者（零 CRD 原生方案）
 
-通过 `pkg/access` Go SDK 与 `kubectl ws access -w <workspace>`（或 `-n <namespace>`）直接编排 `workspace-accounts/wsa-<ws>-<subject>` `ServiceAccount`、OIDC `User`/`Group` `RoleBinding` 与 `TokenRequest`（支持 `--expires-at` / `--ttl` 自动过期清理与到期冻结）：
+通过纯 `client-go` 的 `pkg/access` Go SDK 与 `kubectl ws access -w <workspace>`（或 `-n <namespace>`）直接编排 `workspace-accounts/wsa-<ws>-<subject>` `ServiceAccount`、OIDC `User`/`Group` `RoleBinding`（自动打标 `workspace.scclabs.dev/granted-by-tier: platform`）与 `TokenRequest`（所有签发入口统一调用 `pkg/access.Client.CreateToken` 强制执行到期时间钳位与 `managed-by=workspace` 归属校验）：
 
 ```bash
 # 角色可选 runner（默认，workspace-external-runner）| admin（workspace-admin）| edit（workspace-edit）| view（workspace-view）
@@ -167,26 +124,23 @@ kubectl ws access kubeconfig alice -w team-llm --duration 24h -o alice.kubeconfi
 kubectl ws access list -w team-llm
 kubectl ws access set-role alice -w team-llm --role view
 kubectl ws access exec alice -w team-llm -- kubectl get pods   # 15m 短期免落盘会话
-kubectl ws access revoke alice -w team-llm                     # 换 UID 吊销
+kubectl ws access revoke alice -w team-llm                     # 吊销 Token
 kubectl ws access suspend alice -w team-llm                    # 移除 RoleBinding（冻结 ≠ 吊销）
 kubectl ws access resume alice -w team-llm
 kubectl ws access delete alice -w team-llm
-kubectl ws access adopt-legacy --dry-run                       # 纳管存量 tenant-<ws> 账号
 ```
 
 ### `kubectl-ws` 运维与诊断命令
 
-`kubectl-ws` 提供集群运维、状态总览、只读诊断与自动补全子命令：
-
 ```bash
 kubectl ws capacity                              # 查看集群各 ResourcePool 与硬件族 GPU 总量/已分配/空闲/热备/可回收 Spot
-kubectl ws status [team-llm]                     # 查看单个 Workspace 的阶段、暂停/过期、Cohort、队列、已分配 GPU 与 Conditions（省略参数时表格汇总全部 Workspace）
-kubectl ws doctor [team-llm | -n <ns>]           # 集群级只读诊断（Manager Pod、CRD、Kueue/Cilium/MultiNetworkPolicy API、workspace-platform、Cohort 容量、Workspace 与 ResourcePool 健康）；指定对象时检查目标 Namespace、治理标签、配额/网络投影与 Kueue 队列
+kubectl ws status [team-llm]                     # 查看单个 Workspace 的阶段、暂停/过期、Cohort、队列、已分配 GPU 与 Conditions
+kubectl ws doctor [team-llm | -n <ns>]           # 按需能力感知的只读诊断（未启用组件显示 SKIP）
 kubectl ws simulate --workspace team-llm --gpu-model 5090 --guaranteed 16
-                                                 # 只读 What-If：对比调整保底前后的可调度/预留/热备/可售保底与 Shortfall（零写入）
-kubectl ws dry-run -f job.yaml -n team-llm       # Server-Side DryRun 走完 Webhook + VAP，打印注入字段 diff 或拒绝原因（零持久化）
-kubectl ws audit [--format table|json|csv]       # 导出合规台账：隔离模式、PSA、保底/Spot 配额、到期、托管 Tier 2 主体/TTL 与异常 Conditions
-kubectl ws suspend team-llm                      # 暂停 Workspace（Hold）；追加 --drain 使用 HoldAndDrain 排空运行中负载
+                                                 # 只读 What-If 容量模拟（零写入）
+kubectl ws dry-run -f job.yaml -n team-llm       # Server-Side DryRun 走完 Webhook + VAP，打印归一化注入 diff 或拒绝原因
+kubectl ws audit [--format table|json|csv]       # 导出合规台账（权限不足/API 错误显式返回非零退出码）
+kubectl ws suspend team-llm                      # 暂停 Workspace（Hold）；追加 --drain 使用 HoldAndDrain
 kubectl ws resume team-llm                       # 恢复已暂停的 Workspace
 kubectl ws version                               # 打印 kubectl-ws 版本与构建信息
 kubectl ws completion zsh                        # 生成 bash / zsh / fish / powershell 自动补全脚本
@@ -194,9 +148,7 @@ kubectl ws completion zsh                        # 生成 bash / zsh / fish / po
 
 **安全注意事项**：
 
-- `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），隔离平台与敏感凭据；需要管理业务 Secret 的主体请分配 `admin`，只读排障请分配 `view`。
+- `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 可通过 `rbac.allowRunnerPodExec` 独立收口。
+- `pkg/access.Client.CreateToken` 严格校验目标 SA 归属（拒绝 `default` 或非受管 SA），并将签发 TTL 自动钳位至 `min(requestedTTL, maxTokenTTL, accountExpiresAt - now)`，已过期或已冻结账户一律拒绝签发。
 - `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。
-- `kubectl ws dry-run` 使用 Kubernetes Server-Side DryRun：完整经过 Mutating/Validating Webhook 与 VAP，但不会持久化任何对象；`kubectl ws simulate` 与 `kubectl ws audit` 均为只读，可放心在生产集群执行。
-- `suspend` 仅移除 RBAC 绑定（立即可返回 `403 Forbidden`），不吊销已签发 JWT；凭据疑似泄漏时必须执行 `revoke` 轮换 SA UID（受 `kube-apiserver` 约 10s JWT 认证缓存影响，已用过的旧 Token 约 10s 后彻底返回 `401 Unauthorized`；如需立即断权，先 `suspend` 或直接 `delete`）。
-- CLI 创建的所有租户 `RoleBinding` 均携带 `app.kubernetes.io/managed-by=workspace` 与 `workspace.scclabs.dev/name=<ws>` 标签，以配合删除 `Workspace` 时的级联清理。
 - 卸载 Helm Release（或同时关闭 `identity.enabled`、`rbac.externalAccessRoles.enabled`、`rbac.platformClient.enabled`）会删除 Helm 托管的身份命名空间及其中的全部 SA；如需跨卸载保留，请预建命名空间并设置 `identity.createNamespaces=false`。

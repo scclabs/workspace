@@ -33,7 +33,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/scclabs/workspace/pkg/naming"
 )
@@ -103,6 +102,9 @@ func RotateServiceAccountUID(
 		if err != nil {
 			return nil, "", fmt.Errorf("get ServiceAccount %s/%s: %w", ns, saName, err)
 		}
+		if orig.Name == defaultSAName || orig.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+			return nil, "", fmt.Errorf("ServiceAccount %s/%s is not managed by %s", ns, saName, naming.ManagedBy)
+		}
 		origUID := orig.UID
 		if opts.NonBlocking && !orig.DeletionTimestamp.IsZero() {
 			return nil, origUID, fmt.Errorf(
@@ -118,6 +120,7 @@ func RotateServiceAccountUID(
 			naming.AnnotationSubject,
 			naming.AnnotationDescription,
 			naming.AnnotationSuspended,
+			naming.AnnotationAccessFrozen,
 			naming.AnnotationExpiresAt,
 		} {
 			if v, ok := orig.Annotations[k]; ok {
@@ -242,41 +245,4 @@ func (s kubeSAStore) Delete(ctx context.Context, ns, name string, uid types.UID)
 		opts.Preconditions = &metav1.Preconditions{UID: &uid}
 	}
 	return s.kube.CoreV1().ServiceAccounts(ns).Delete(ctx, name, opts)
-}
-
-type ctrlSAStore struct {
-	client client.Client
-	reader client.Reader
-}
-
-// NewClientSAStore adapts a controller-runtime Client/APIReader pair to ServiceAccountStore.
-func NewClientSAStore(c client.Client, r client.Reader) ServiceAccountStore {
-	if r == nil {
-		r = c
-	}
-	return ctrlSAStore{client: c, reader: r}
-}
-
-func (s ctrlSAStore) Get(ctx context.Context, ns, name string) (*corev1.ServiceAccount, error) {
-	sa := &corev1.ServiceAccount{}
-	if err := s.reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, sa); err != nil {
-		return nil, err
-	}
-	return sa, nil
-}
-
-func (s ctrlSAStore) Create(ctx context.Context, sa *corev1.ServiceAccount) (*corev1.ServiceAccount, error) {
-	if err := s.client.Create(ctx, sa); err != nil {
-		return nil, err
-	}
-	return sa, nil
-}
-
-func (s ctrlSAStore) Delete(ctx context.Context, ns, name string, uid types.UID) error {
-	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
-	var opts []client.DeleteOption
-	if uid != "" {
-		opts = append(opts, client.Preconditions{UID: &uid})
-	}
-	return s.client.Delete(ctx, sa, opts...)
 }

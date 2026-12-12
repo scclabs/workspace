@@ -28,6 +28,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/scclabs/workspace/pkg/naming"
@@ -82,6 +83,7 @@ func (c *Client) tenantRBLabels(workspace, targetNS, kind, role string) map[stri
 	lbls := map[string]string{
 		naming.LabelManagedBy:       naming.ManagedBy,
 		naming.LabelIdentityTier:    naming.IdentityTierTenant,
+		naming.LabelGrantedByTier:   naming.IdentityTierPlatform,
 		naming.LabelAccessNamespace: targetNS,
 		naming.LabelSubjectKind:     kind,
 		naming.LabelAccessRole:      role,
@@ -90,6 +92,13 @@ func (c *Client) tenantRBLabels(workspace, targetNS, kind, role string) map[stri
 		lbls[naming.LabelWorkspace] = workspace
 	}
 	return lbls
+}
+
+func isManagedTenantSA(sa *corev1.ServiceAccount) bool {
+	return sa != nil &&
+		sa.Name != defaultSAName &&
+		sa.Labels[naming.LabelManagedBy] == naming.ManagedBy &&
+		sa.Labels[naming.LabelIdentityTier] == naming.IdentityTierTenant
 }
 
 // Grant provisions a Tier 2 ServiceAccount (when Kind==ServiceAccount) and its scoped
@@ -194,86 +203,19 @@ func (c *Client) grantServiceAccount(
 	if err := ValidateDNSLabel(saName); err != nil {
 		return nil, err
 	}
+	if saName == defaultSAName {
+		return nil, fmt.Errorf("ServiceAccount name %q is reserved and cannot be managed as a tenant account", saName)
+	}
 
 	accNS := c.accountsNS()
-	saClient := c.Kube.CoreV1().ServiceAccounts(accNS)
-	existing, err := saClient.Get(ctx, saName, metav1.GetOptions{})
-	var sa *corev1.ServiceAccount
 	expStr := ""
 	if expiresAt != nil {
 		expStr = expiresAt.UTC().Format(time.RFC3339)
 	}
-	switch {
-	case err == nil:
-		if existingSub := existing.Annotations[naming.AnnotationSubject]; existingSub != "" && existingSub != subject {
-			return nil, fmt.Errorf(
-				"ServiceAccount %s/%s already belongs to subject %q (requested %q)",
-				accNS, saName, existingSub, subject,
-			)
-		}
-		if wsName != "" && existing.Labels[naming.LabelWorkspace] != "" && existing.Labels[naming.LabelWorkspace] != wsName {
-			return nil, fmt.Errorf("ServiceAccount %s/%s belongs to Workspace %q, not %q",
-				accNS, saName, existing.Labels[naming.LabelWorkspace], wsName)
-		}
-		if existingNS := existing.Labels[naming.LabelAccessNamespace]; existingNS != "" && existingNS != targetNS {
-			return nil, fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
-				accNS, saName, existingNS, targetNS)
-		}
-		if existingRole := existing.Labels[naming.LabelAccessRole]; existingRole != "" && existingRole != role {
-			return nil, fmt.Errorf("account %s/%s already exists with role %q (requested %q); use set-role to change role",
-				accNS, saName, existingRole, role)
-		}
-		sa = existing
-		needsUpdate := false
-		updated := existing.DeepCopy()
-		if updated.Labels == nil {
-			updated.Labels = map[string]string{}
-		}
-		if updated.Labels[naming.LabelAccessNamespace] != targetNS {
-			updated.Labels[naming.LabelAccessNamespace] = targetNS
-			needsUpdate = true
-		}
-		if updated.Annotations == nil {
-			updated.Annotations = map[string]string{}
-		}
-		if description != "" && updated.Annotations[naming.AnnotationDescription] != description {
-			updated.Annotations[naming.AnnotationDescription] = description
-			needsUpdate = true
-		}
-		if expStr != "" && updated.Annotations[naming.AnnotationExpiresAt] != expStr {
-			updated.Annotations[naming.AnnotationExpiresAt] = expStr
-			needsUpdate = true
-		}
-		if needsUpdate {
-			if sa, err = saClient.Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-				return nil, err
-			}
-		}
-	case apierrors.IsNotFound(err):
-		automount := false
-		anns := map[string]string{
-			naming.AnnotationSubject:              subject,
-			naming.AnnotationRevocationGeneration: "0",
-		}
-		if description != "" {
-			anns[naming.AnnotationDescription] = description
-		}
-		if expStr != "" {
-			anns[naming.AnnotationExpiresAt] = expStr
-		}
-		desired := &corev1.ServiceAccount{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        saName,
-				Namespace:   accNS,
-				Labels:      c.tenantSALabels(scope, wsName, targetNS, role),
-				Annotations: anns,
-			},
-			AutomountServiceAccountToken: &automount,
-		}
-		if sa, err = saClient.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
-			return nil, fmt.Errorf("create tenant ServiceAccount %s/%s: %w", accNS, saName, err)
-		}
-	default:
+	sa, err := c.ensureTenantServiceAccount(
+		ctx, accNS, saName, scope, targetNS, wsName, subject, role, description, expStr,
+	)
+	if err != nil {
 		return nil, err
 	}
 
@@ -321,11 +263,116 @@ func (c *Client) grantServiceAccount(
 	}, nil
 }
 
-func roleBindingNameForSA(sa *corev1.ServiceAccount, scope string) string {
-	if scope != "" && sa.Name == naming.LegacyTenantServiceAccountName(scope) {
-		return naming.LegacyTenantRoleBindingName(scope)
-	}
+func roleBindingNameForSA(sa *corev1.ServiceAccount, _ string) string {
 	return naming.TenantRoleBindingName(sa.Name)
+}
+
+func (c *Client) ensureTenantServiceAccount(
+	ctx context.Context,
+	accNS, saName, scope, targetNS, wsName, subject, role, description, expStr string,
+) (*corev1.ServiceAccount, error) {
+	saClient := c.Kube.CoreV1().ServiceAccounts(accNS)
+	existing, err := saClient.Get(ctx, saName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		automount := false
+		anns := map[string]string{
+			naming.AnnotationSubject:              subject,
+			naming.AnnotationRevocationGeneration: "0",
+		}
+		if description != "" {
+			anns[naming.AnnotationDescription] = description
+		}
+		if expStr != "" {
+			anns[naming.AnnotationExpiresAt] = expStr
+		}
+		desired := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        saName,
+				Namespace:   accNS,
+				Labels:      c.tenantSALabels(scope, wsName, targetNS, role),
+				Annotations: anns,
+			},
+			AutomountServiceAccountToken: &automount,
+		}
+		sa, createErr := saClient.Create(ctx, desired, metav1.CreateOptions{})
+		if createErr != nil {
+			return nil, fmt.Errorf("create tenant ServiceAccount %s/%s: %w", accNS, saName, createErr)
+		}
+		return sa, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := validateExistingTenantSA(existing, accNS, saName, targetNS, wsName, subject, role); err != nil {
+		return nil, err
+	}
+	return c.syncExistingTenantSA(ctx, existing, accNS, targetNS, description, expStr)
+}
+
+func validateExistingTenantSA(
+	existing *corev1.ServiceAccount, accNS, saName, targetNS, wsName, subject, role string,
+) error {
+	if !isManagedTenantSA(existing) {
+		return fmt.Errorf(
+			"ServiceAccount %s/%s is not managed by %s (%s=%s, %s=%s required)",
+			accNS, saName, naming.ManagedBy,
+			naming.LabelManagedBy, naming.ManagedBy,
+			naming.LabelIdentityTier, naming.IdentityTierTenant,
+		)
+	}
+	if existingSub := existing.Annotations[naming.AnnotationSubject]; existingSub != "" && existingSub != subject {
+		return fmt.Errorf(
+			"ServiceAccount %s/%s already belongs to subject %q (requested %q)",
+			accNS, saName, existingSub, subject,
+		)
+	}
+	if wsName != "" && existing.Labels[naming.LabelWorkspace] != "" && existing.Labels[naming.LabelWorkspace] != wsName {
+		return fmt.Errorf("ServiceAccount %s/%s belongs to Workspace %q, not %q",
+			accNS, saName, existing.Labels[naming.LabelWorkspace], wsName)
+	}
+	if existingNS := existing.Labels[naming.LabelAccessNamespace]; existingNS != "" && existingNS != targetNS {
+		return fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
+			accNS, saName, existingNS, targetNS)
+	}
+	if existingRole := existing.Labels[naming.LabelAccessRole]; existingRole != "" && existingRole != role {
+		return fmt.Errorf("account %s/%s already exists with role %q (requested %q); use set-role to change role",
+			accNS, saName, existingRole, role)
+	}
+	return nil
+}
+
+func (c *Client) syncExistingTenantSA(
+	ctx context.Context, existing *corev1.ServiceAccount, accNS, targetNS, description, expStr string,
+) (*corev1.ServiceAccount, error) {
+	needsUpdate := false
+	updated := existing.DeepCopy()
+	if updated.Labels == nil {
+		updated.Labels = map[string]string{}
+	}
+	if updated.Labels[naming.LabelAccessNamespace] != targetNS {
+		updated.Labels[naming.LabelAccessNamespace] = targetNS
+		needsUpdate = true
+	}
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
+	}
+	if description != "" && updated.Annotations[naming.AnnotationDescription] != description {
+		updated.Annotations[naming.AnnotationDescription] = description
+		needsUpdate = true
+	}
+	if expStr != "" {
+		if updated.Annotations[naming.AnnotationExpiresAt] != expStr {
+			updated.Annotations[naming.AnnotationExpiresAt] = expStr
+			needsUpdate = true
+		}
+	} else if _, had := updated.Annotations[naming.AnnotationExpiresAt]; had {
+		delete(updated.Annotations, naming.AnnotationExpiresAt)
+		needsUpdate = true
+	}
+	if !needsUpdate {
+		return existing, nil
+	}
+	return c.Kube.CoreV1().ServiceAccounts(accNS).Update(ctx, updated, metav1.UpdateOptions{})
 }
 
 func (c *Client) ensureRoleBinding(ctx context.Context, desired *rbacv1.RoleBinding) error {
@@ -338,13 +385,31 @@ func (c *Client) ensureRoleBinding(ctx context.Context, desired *rbacv1.RoleBind
 	if err != nil {
 		return err
 	}
+	if existing.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+		return fmt.Errorf(
+			"RoleBinding %s/%s is not managed by %s (%s=%s required)",
+			desired.Namespace, desired.Name, naming.ManagedBy, naming.LabelManagedBy, naming.ManagedBy,
+		)
+	}
 	// RoleBinding.RoleRef is immutable in Kubernetes; recreate when it changes.
 	if existing.RoleRef != desired.RoleRef {
-		if err := rbClient.Delete(ctx, desired.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		delOpts := metav1.DeleteOptions{}
+		if existing.UID != "" {
+			uid := existing.UID
+			delOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+		}
+		if err := rbClient.Delete(ctx, desired.Name, delOpts); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
-		_, err = rbClient.Create(ctx, desired, metav1.CreateOptions{})
-		return err
+		if _, err = rbClient.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
+			// Best-effort rollback of the previous binding if recreating failed.
+			restore := existing.DeepCopy()
+			restore.ResourceVersion = ""
+			restore.UID = ""
+			_, _ = rbClient.Create(ctx, restore, metav1.CreateOptions{})
+			return err
+		}
+		return nil
 	}
 	updated := existing.DeepCopy()
 	if updated.Labels == nil {
@@ -355,6 +420,9 @@ func (c *Client) ensureRoleBinding(ctx context.Context, desired *rbacv1.RoleBind
 		updated.Annotations = map[string]string{}
 	}
 	maps.Copy(updated.Annotations, desired.Annotations)
+	if _, wantExp := desired.Annotations[naming.AnnotationExpiresAt]; !wantExp {
+		delete(updated.Annotations, naming.AnnotationExpiresAt)
+	}
 	updated.Subjects = desired.Subjects
 	_, err = rbClient.Update(ctx, updated, metav1.UpdateOptions{})
 	return err
@@ -367,6 +435,12 @@ func (c *Client) ResolveServiceAccount(
 	accNS := c.accountsNS()
 	saClient := c.Kube.CoreV1().ServiceAccounts(accNS)
 	matchesScope := func(sa *corev1.ServiceAccount) error {
+		if !isManagedTenantSA(sa) {
+			return fmt.Errorf(
+				"ServiceAccount %s/%s is not managed by %s tenant identity",
+				sa.Namespace, sa.Name, naming.ManagedBy,
+			)
+		}
 		if workspace != "" && sa.Labels[naming.LabelWorkspace] == workspace {
 			return nil
 		}
@@ -426,17 +500,38 @@ func (c *Client) ResolveServiceAccount(
 
 // Revoke rotates the ServiceAccount UID to immediately invalidate all prior JWTs.
 func (c *Client) Revoke(ctx context.Context, saName string) (*corev1.ServiceAccount, types.UID, error) {
+	sa, err := c.Kube.CoreV1().ServiceAccounts(c.accountsNS()).Get(ctx, saName, metav1.GetOptions{})
+	if err != nil {
+		return nil, "", fmt.Errorf("get ServiceAccount %s/%s: %w", c.accountsNS(), saName, err)
+	}
+	if !isManagedTenantSA(sa) {
+		return nil, "", fmt.Errorf(
+			"ServiceAccount %s/%s is not managed by %s tenant identity",
+			c.accountsNS(), saName, naming.ManagedBy,
+		)
+	}
 	return RotateServiceAccountUID(ctx, NewKubeSAStore(c.Kube), c.accountsNS(), saName, RotateOptions{})
 }
 
-// DeleteExternalSubject removes an OIDC User or Group RoleBinding from targetNS.
+// DeleteExternalSubject removes a managed OIDC User or Group RoleBinding from targetNS.
 func (c *Client) DeleteExternalSubject(ctx context.Context, targetNS, kind, subject string) error {
 	k, err := NormalizeKind(kind)
 	if err != nil {
 		return err
 	}
 	rbName := naming.ExternalSubjectRoleBindingName(k, subject)
-	err = c.Kube.RbacV1().RoleBindings(targetNS).Delete(ctx, rbName, metav1.DeleteOptions{})
+	rbClient := c.Kube.RbacV1().RoleBindings(targetNS)
+	existing, err := rbClient.Get(ctx, rbName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existing.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+		return fmt.Errorf("RoleBinding %s/%s is not managed by %s", targetNS, rbName, naming.ManagedBy)
+	}
+	err = rbClient.Delete(ctx, rbName, metav1.DeleteOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -444,19 +539,24 @@ func (c *Client) DeleteExternalSubject(ctx context.Context, targetNS, kind, subj
 }
 
 // List returns all managed Tier 2 subjects (both ServiceAccounts in accountsNS and OIDC
-// User/Group RoleBindings in targetNS when targetNS is specified).
+// User/Group RoleBindings in targetNS, or across all namespaces when targetNS is empty).
 func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]SubjectRecord, error) {
-	sel := fmt.Sprintf("%s=%s,%s=%s",
-		naming.LabelManagedBy, naming.ManagedBy,
-		naming.LabelIdentityTier, naming.IdentityTierTenant)
+	selSet := labels.Set{
+		naming.LabelManagedBy:    naming.ManagedBy,
+		naming.LabelIdentityTier: naming.IdentityTierTenant,
+	}
 	if workspace != "" {
-		sel += fmt.Sprintf(",%s=%s", naming.LabelWorkspace, workspace)
+		selSet[naming.LabelWorkspace] = workspace
 	} else if targetNS != "" {
-		sel += fmt.Sprintf(",%s=%s", naming.LabelAccessNamespace, targetNS)
+		selSet[naming.LabelAccessNamespace] = targetNS
+	}
+	sel, err := labels.ValidatedSelectorFromSet(selSet)
+	if err != nil {
+		return nil, fmt.Errorf("build label selector: %w", err)
 	}
 
 	saList, err := c.Kube.CoreV1().ServiceAccounts(c.accountsNS()).List(ctx, metav1.ListOptions{
-		LabelSelector: sel,
+		LabelSelector: sel.String(),
 	})
 	if err != nil {
 		return nil, err
@@ -469,6 +569,8 @@ func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]Subjec
 		status := StatusActive
 		if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
 			status = StatusSuspended
+		} else if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+			status = StatusFrozen
 		} else if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
 			if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
 				status = StatusExpired
@@ -491,43 +593,52 @@ func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]Subjec
 		})
 	}
 
-	if targetNS != "" {
-		rbList, rbErr := c.Kube.RbacV1().RoleBindings(targetNS).List(ctx, metav1.ListOptions{
-			LabelSelector: fmt.Sprintf("%s=%s", naming.LabelManagedBy, naming.ManagedBy),
+	rbSelSet := labels.Set{
+		naming.LabelManagedBy: naming.ManagedBy,
+	}
+	if workspace != "" {
+		rbSelSet[naming.LabelWorkspace] = workspace
+	}
+	rbSel, err := labels.ValidatedSelectorFromSet(rbSelSet)
+	if err != nil {
+		return nil, fmt.Errorf("build rolebinding selector: %w", err)
+	}
+	rbList, rbErr := c.Kube.RbacV1().RoleBindings(targetNS).List(ctx, metav1.ListOptions{
+		LabelSelector: rbSel.String(),
+	})
+	if rbErr != nil {
+		return nil, rbErr
+	}
+	for i := range rbList.Items {
+		rb := &rbList.Items[i]
+		kind := rb.Labels[naming.LabelSubjectKind]
+		if kind != KindUser && kind != KindGroup {
+			continue
+		}
+		subj := rb.Annotations[naming.AnnotationSubject]
+		if subj == "" && len(rb.Subjects) > 0 {
+			subj = rb.Subjects[0].Name
+		}
+		status := StatusActive
+		if rb.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+			status = StatusFrozen
+		} else if exp := rb.Annotations[naming.AnnotationExpiresAt]; exp != "" {
+			if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
+				status = StatusExpired
+			}
+		}
+		records = append(records, SubjectRecord{
+			Name:        rb.Name,
+			Kind:        kind,
+			Subject:     subj,
+			Namespace:   rb.Namespace,
+			Workspace:   rb.Labels[naming.LabelWorkspace],
+			Role:        rb.Labels[naming.LabelAccessRole],
+			Status:      status,
+			RoleBinding: rb.Name,
+			ExpiresAt:   rb.Annotations[naming.AnnotationExpiresAt],
+			CreatedAt:   rb.CreationTimestamp.Time,
 		})
-		if rbErr != nil {
-			return nil, rbErr
-		}
-		for i := range rbList.Items {
-			rb := &rbList.Items[i]
-			kind := rb.Labels[naming.LabelSubjectKind]
-			if kind != KindUser && kind != KindGroup {
-				continue
-			}
-			subj := rb.Annotations[naming.AnnotationSubject]
-			if subj == "" && len(rb.Subjects) > 0 {
-				subj = rb.Subjects[0].Name
-			}
-			status := StatusActive
-			exp := rb.Annotations[naming.AnnotationExpiresAt]
-			if exp != "" {
-				if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
-					status = StatusExpired
-				}
-			}
-			records = append(records, SubjectRecord{
-				Name:        rb.Name,
-				Kind:        kind,
-				Subject:     subj,
-				Namespace:   targetNS,
-				Workspace:   rb.Labels[naming.LabelWorkspace],
-				Role:        rb.Labels[naming.LabelAccessRole],
-				Status:      status,
-				RoleBinding: rb.Name,
-				ExpiresAt:   exp,
-				CreatedAt:   rb.CreationTimestamp.Time,
-			})
-		}
 	}
 
 	slices.SortFunc(records, func(a, b SubjectRecord) int {

@@ -122,9 +122,9 @@ spec:
                     maxProperties: 32
                     type: object
                   mode:
-                    default: Multus
-                    description: mode selects Multus (default, RoCE secondary CNI
-                      + Spiderpool) or IB (resources only).
+                    description: |-
+                      mode selects Multus (secondary CNI annotations + extended resources) or IB (extended resources only).
+                      When omitted, defaults to Multus if annotations are set, otherwise IB.
                     enum:
                     - Multus
                     - IB
@@ -153,16 +153,17 @@ spec:
                     && !k.startsWith('huawei.com/Ascend') && !k.startsWith('nvidia.com/mig-')
                     && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))
                 - message: rdma.annotations is only allowed when mode is Multus
-                  rule: self.mode == 'Multus' || !has(self.annotations) || size(self.annotations)
-                    == 0
+                  rule: '!has(self.mode) || self.mode != ''IB'' || !has(self.annotations)
+                    || size(self.annotations) == 0'
                 - message: rdma.annotations is required when mode is Multus
-                  rule: self.mode != 'Multus' || (has(self.annotations) && size(self.annotations)
-                    > 0)
-                - message: rdma.annotations only permits k8s.v1.cni.cncf.io/networks
-                    and non-static-IP ipam.spidernet.io/* keys
+                  rule: '!has(self.mode) || self.mode != ''Multus'' || (has(self.annotations)
+                    && size(self.annotations) > 0)'
+                - message: rdma.annotations must only use k8s.v1.cni.cncf.io/networks
+                    or non-reserved, non-static-IP CNI/IPAM annotations
                   rule: '!has(self.annotations) || self.annotations.all(k, k == ''k8s.v1.cni.cncf.io/networks''
-                    || (k.startsWith(''ipam.spidernet.io/'') && k != ''ipam.spidernet.io/ip''
-                    && k != ''ipam.spidernet.io/ips''))'
+                    || (!k.startsWith(''workspace.scclabs.dev/'') && !k.contains(''.workspace.scclabs.dev/'')
+                    && !k.contains(''kubernetes.io/'') && !k.contains(''k8s.io/'')
+                    && k != ''ipam.spidernet.io/ip'' && k != ''ipam.spidernet.io/ips''))'
               tolerations:
                 description: tolerations carry the pool/bare-metal tolerations this
                   flavor requires.

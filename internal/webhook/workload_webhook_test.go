@@ -23,6 +23,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -46,8 +48,15 @@ func TestWorkloadMutatorJobAndRDMA(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-a",
 			Labels: map[string]string{
-				naming.LabelWorkspace:    "team-a",
-				naming.LabelDefaultQueue: naming.SpotQueueName,
+				naming.LabelWorkspace: "team-a",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue: naming.SpotQueueName,
 			},
 		},
 	}
@@ -77,7 +86,7 @@ func TestWorkloadMutatorJobAndRDMA(t *testing.T) {
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itRDMA, itSub).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itRDMA, itSub).Build()
 	m := &WorkloadMutator{Client: c, KueueEnabled: true}
 
 	// Job with top-level instance-type & rdma=true, empty resources, and no queue-name.
@@ -166,9 +175,16 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-a",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "team-a",
-				naming.LabelDefaultQueue:        naming.SpotQueueName,
-				naming.LabelDefaultInstanceType: "cpu-4c16g",
+				naming.LabelWorkspace: "team-a",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        naming.SpotQueueName,
+				DefaultInstanceType: "cpu-4c16g",
 			},
 		},
 	}
@@ -180,7 +196,7 @@ func TestWorkloadMutatorJobSetAndDefaultInstanceType(t *testing.T) {
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU).Build()
 	ctrlCfg := newPlatformLoaderForTest(t, s, `
 security:
   trustedControllerNamespaces:
@@ -733,7 +749,7 @@ func TestWorkloadMutatorSecurityHardening(t *testing.T) {
 	m := &WorkloadMutator{
 		Client:            c,
 		Config:            devBoxCfg,
-		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "system:serviceaccount:kubeport-system:", true),
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", []string{"system:serviceaccount:kubeport-system:"}),
 	}
 
 	submitJob := func(metaLabels, tmplLabels, tmplAnns map[string]any, podSpec map[string]any) admission.Response {
@@ -1018,7 +1034,7 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 	m := &WorkloadMutator{
 		Client:            c,
 		KueueEnabled:      false,
-		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", true),
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", nil),
 	}
 
 	admitAs := func(user string, obj map[string]any) admission.Response {
@@ -1191,7 +1207,7 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 		t.Fatal("expected UPDATE adding new workspace.scclabs.dev/custom-pool toleration as tenant to be denied")
 	}
 
-	// tidal-draining is unconditionally forbidden even for kueue-system.
+	// node-warming is unconditionally forbidden even for kueue-system.
 	drainingJob := map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
@@ -1201,7 +1217,7 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 				"spec": map[string]any{
 					"restartPolicy": "Never",
 					"tolerations": []any{map[string]any{
-						"key":      naming.TaintTidalDraining,
+						"key":      naming.TaintNodeWarming,
 						"operator": "Exists",
 						"effect":   "NoSchedule",
 					}},
@@ -1211,7 +1227,7 @@ func TestWorkloadMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 		},
 	}
 	if r := admitAs("system:serviceaccount:kueue-system:kueue-controller-manager", drainingJob); r.Allowed {
-		t.Fatal("expected workspace.scclabs.dev/tidal-draining toleration to be unconditionally forbidden")
+		t.Fatal("expected workspace.scclabs.dev/node-warming toleration to be unconditionally forbidden")
 	}
 
 	// PriorityClass: basic (KueueEnabled=false) allows non-system custom classes; ai (KueueEnabled=true) requires kp-*.
@@ -1610,10 +1626,18 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "tidal-team",
 			Labels: map[string]string{
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelKueueManaged:        "true",
-				naming.LabelDefaultQueue:        naming.SpotQueueName,
-				naming.LabelDefaultInstanceType: "cpu-4c16g",
+				naming.LabelWorkspace:     "tidal-team",
+				naming.LabelWebhookMutate: "true",
+				naming.LabelKueueManaged:  "true",
+			},
+		},
+	}
+	wsSpot := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "tidal-team"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        naming.SpotQueueName,
+				DefaultInstanceType: "cpu-4c16g",
 			},
 		},
 	}
@@ -1621,13 +1645,20 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "prod-team",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "prod-team",
-				naming.LabelDefaultQueue:        naming.OndemandQueueName,
-				naming.LabelDefaultInstanceType: "cpu-4c16g",
+				naming.LabelWorkspace: "prod-team",
 			},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, nsOD, itCPU).Build()
+	wsOD := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-team"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        naming.OndemandQueueName,
+				DefaultInstanceType: "cpu-4c16g",
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, wsSpot, nsOD, wsOD, itCPU).Build()
 	m := &WorkloadMutator{Client: c, KueueEnabled: true}
 
 	admitCreate := func(nsName string, obj map[string]any) admission.Response {
@@ -1834,10 +1865,17 @@ func TestWorkloadMutator_SecurityRegressions(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-sec",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "team-sec",
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelDefaultQueue:        "ondemand",
-				naming.LabelDefaultInstanceType: "cpu-4c",
+				naming.LabelWorkspace:     "team-sec",
+				naming.LabelWebhookMutate: "true",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-sec"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        "ondemand",
+				DefaultInstanceType: "cpu-4c",
 			},
 		},
 	}
@@ -1849,7 +1887,7 @@ func TestWorkloadMutator_SecurityRegressions(t *testing.T) {
 		},
 	}
 	m := &WorkloadMutator{
-		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build(),
+		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it).Build(),
 		KueueEnabled: true,
 	}
 
@@ -1982,10 +2020,17 @@ func TestTrainJob_OverrideAndRuntimePatchResourceGuardrails(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-tj",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "team-tj",
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelDefaultQueue:        "ondemand",
-				naming.LabelDefaultInstanceType: "cpu-4c",
+				naming.LabelWorkspace:     "team-tj",
+				naming.LabelWebhookMutate: "true",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-tj"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        "ondemand",
+				DefaultInstanceType: "cpu-4c",
 			},
 		},
 	}
@@ -1997,7 +2042,7 @@ func TestTrainJob_OverrideAndRuntimePatchResourceGuardrails(t *testing.T) {
 		},
 	}
 	m := &WorkloadMutator{
-		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build(),
+		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it).Build(),
 		KueueEnabled: true,
 	}
 
@@ -2089,7 +2134,7 @@ func TestDevBox_RejectsNonexistentInstanceType(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, cm).Build()
 	m := &WorkloadMutator{
 		Client: c,
-		Config: &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config: &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 	}
 	raw, _ := json.Marshal(map[string]any{
 		"apiVersion": "devbox.scclabs.dev/v1alpha1",
@@ -2163,15 +2208,27 @@ func TestWorkloadMutator_ServingQueuePropagationAndMaxExecTime(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-aux",
 			Labels: map[string]string{
-				naming.LabelWorkspace:                  "team-aux",
-				naming.LabelInstanceTypePolicy:         "Optional",
-				naming.LabelDefaultQueue:               naming.OndemandQueueName,
-				naming.LabelDefaultMaxExecTimeOnDemand: "86400",
-				naming.LabelDefaultMaxExecTimeSpot:     "14400",
+				naming.LabelWorkspace:          "team-aux",
+				naming.LabelInstanceTypePolicy: "Optional",
 			},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-aux"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyOptional,
+				DefaultQueue:       naming.OndemandQueueName,
+				OnDemand: &v1.WorkspaceElasticQueueSpec{
+					MaxExecutionTime: &metav1.Duration{Duration: 86400 * time.Second},
+				},
+				Spot: &v1.WorkspaceElasticQueueSpec{
+					MaxExecutionTime: &metav1.Duration{Duration: 14400 * time.Second},
+				},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws).Build()
 	m := &WorkloadMutator{Client: c, KueueEnabled: true}
 
 	makeDep := func(topLabels, tmplLabels map[string]string) admission.Response {
@@ -2284,11 +2341,19 @@ func TestMutators_GenericWorkspaceHelperRoleWithoutDevBox(t *testing.T) {
 			Labels: map[string]string{
 				naming.LabelWorkspace:          "team-helper",
 				naming.LabelInstanceTypePolicy: "Strict",
-				naming.LabelDefaultQueue:       naming.OndemandQueueName,
 			},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-helper"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyStrict,
+				DefaultQueue:       naming.OndemandQueueName,
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws).Build()
 	trustedPrefix := []string{"system:serviceaccount:platform-helper:"}
 	wm := &WorkloadMutator{Client: c, KueueEnabled: true, TrustedSAPrefixes: trustedPrefix}
 	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true, TrustedSAPrefixes: trustedPrefix}

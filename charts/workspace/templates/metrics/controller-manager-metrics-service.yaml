@@ -1,4 +1,8 @@
-{{- if .Values.metrics.enabled }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
+{{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
+{{- $metricsPort := $metrics.port | default 8443 }}
+{{- if $metricsEnabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -12,10 +16,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   ports:
-  - name: {{ if .Values.metrics.secure }}https{{ else }}http{{ end }}
-    port: {{ .Values.metrics.port }}
+  - name: {{ if $metricsSecure }}https{{ else }}http{{ end }}
+    port: {{ $metricsPort }}
     protocol: TCP
-    targetPort: {{ .Values.metrics.port }}
+    targetPort: {{ $metricsPort }}
   selector:
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     control-plane: controller-manager

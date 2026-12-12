@@ -1,10 +1,18 @@
-{{- if and .Values.networkPolicy.enabled .Values.metrics.enabled }}
+{{- $np := .Values.networkPolicy | default dict }}
+{{- $mgrEnabled := eq (include "workspace.managerEnabled" .) "true" }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
+{{- $metricsPort := $metrics.port | default 8443 }}
+{{- $healthPort := ((.Values.manager | default dict).healthProbe | default dict).port | default 8081 }}
+{{- if and $np.enabled $mgrEnabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
   name: {{ include "workspace.resourceName" (dict "suffix" "allow-metrics-traffic" "context" $) }}
   namespace: {{ .Release.Namespace }}
 spec:
@@ -15,11 +23,17 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    # Allow kubelet health probes on the manager healthz/readyz port.
+    - ports:
+        - port: {{ $healthPort }}
+          protocol: TCP
+    {{- if $metricsEnabled }}
     - from:
       - namespaceSelector:
           matchLabels:
             metrics: enabled
       ports:
-        - port: {{ .Values.metrics.port }}
+        - port: {{ $metricsPort }}
           protocol: TCP
+    {{- end }}
 {{- end }}

@@ -26,12 +26,40 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/internal/integration/cilium"
+	"github.com/scclabs/workspace/internal/integration/gateway"
+	"github.com/scclabs/workspace/internal/integration/multus"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
-const reasonNetworkControllerDisabled = "NetworkControllerDisabled"
+const (
+	reasonNetworkControllerDisabled = "NetworkControllerDisabled"
+	reasonCiliumNotInstalled        = "CiliumNotInstalled"
+)
+
+func resolveNetworkEngine(cfg *platform.Config, ciliumAvailable bool) (applyNative, applyCilium, missingCilium bool) {
+	engine := platform.NetworkEngineAuto
+	if cfg != nil {
+		engine = cfg.Network.EffectiveEngine()
+	}
+	switch engine {
+	case platform.NetworkEngineCilium:
+		if !ciliumAvailable {
+			return false, false, true
+		}
+		return false, true, false
+	case platform.NetworkEngineKubernetes:
+		return true, false, false
+	case platform.NetworkEngineDual:
+		return true, ciliumAvailable, false
+	default: // NetworkEngineAuto
+		if ciliumAvailable {
+			return false, true, false
+		}
+		return true, false, false
+	}
+}
 
 // reconcileNetworkStage projects (or cleans up when spec.network is nil) NetworkPolicy,
 // CiliumNetworkPolicy, MultiNetworkPolicy, and Gateway API ReferenceGrant for a Workspace.
@@ -54,8 +82,9 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 		return false, "", nil
 	}
 
-	ciliumAvailable := kf.CiliumInstalled(r.restMapper())
-	mnpAvailable := kf.MultiNetworkPolicyInstalled(r.restMapper())
+	ciliumAvailable := cilium.Installed(r.restMapper())
+	mnpAvailable := multus.Installed(r.restMapper())
+	applyNative, applyCilium, missingCilium := resolveNetworkEngine(cfg, ciliumAvailable)
 	netIn := *ws.Spec.Network
 	isolateEastWest := netIn.IsolateCrossWorkspace == nil || *netIn.IsolateCrossWorkspace
 	mode := effectiveEgressMode(netIn)
@@ -75,16 +104,23 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 		return false, "", nil
 	}
 	netSpec := profiles.Network
+	// S13: strip reserved/system namespaces from tenant-supplied allowlists.
+	netSpec.IngressAllowNamespaces = filterReservedPeerNamespaces(
+		netSpec.IngressAllowNamespaces, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg)
+	netSpec.EgressAllowNamespaces = filterReservedPeerNamespaces(
+		netSpec.EgressAllowNamespaces, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg)
 	proxyProfile := ""
 	if netIn.InjectProxy != nil && *netIn.InjectProxy {
 		proxyProfile = profiles.ProxyProfile
 	}
 
-	if err := r.reconcileReferenceGrant(ctx, ns, cfg, workspaceLabels(ws)); err != nil {
+	if err := r.reconcileReferenceGrant(ctx, ns, cfg, r.workspaceLabels(ws)); err != nil {
 		return false, proxyProfile, err
 	}
 
-	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformEgressRestrictions(netSpec, cfg) {
+	hasPlatformRestrictions := (applyNative && hasNativePlatformEgressRestrictions(netSpec, cfg)) ||
+		(applyCilium && hasCiliumPlatformEgressRestrictions(netSpec, cfg))
+	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformRestrictions {
 		if err := r.deleteNetworkPolicies(ctx, ns, ciliumAvailable, mnpAvailable); err != nil {
 			return false, proxyProfile, err
 		}
@@ -92,15 +128,21 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 		return true, proxyProfile, nil
 	}
 
+	if missingCilium {
+		setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, reasonCiliumNotInstalled,
+			"network.engine=cilium requires CiliumNetworkPolicy CRD to be installed")
+		return false, proxyProfile, nil
+	}
+
 	roceApplied, err := r.applyNetworkPolicies(
-		ctx, ws, cfg, ns, netIn, netSpec, mode, profiles.PortScoped,
-		isolateEastWest, rocePolicyFor, ciliumAvailable, mnpAvailable,
+		ctx, ws, cfg, ns, netSpec, mode, profiles.PortScoped,
+		isolateEastWest, rocePolicyFor, applyNative, applyCilium, ciliumAvailable, mnpAvailable,
 	)
 	if err != nil {
 		return false, proxyProfile, err
 	}
 
-	r.setNetworkStageCondition(ws, orig, curNS, ns, netSpec, ciliumAvailable, roceApplied)
+	r.setNetworkStageCondition(ws, orig, curNS, ns, netSpec, applyCilium, roceApplied)
 	return true, proxyProfile, nil
 }
 
@@ -109,38 +151,53 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 	ws *v1.Workspace,
 	cfg *platform.Config,
 	ns string,
-	netIn, netSpec v1.WorkspaceNetworkSpec,
+	netSpec v1.WorkspaceNetworkSpec,
 	mode v1.EgressMode,
 	portScoped []profilePortCIDR,
 	isolateEastWest bool,
 	rocePolicyFor string,
-	ciliumAvailable, mnpAvailable bool,
+	applyNative, applyCilium, ciliumAvailable, mnpAvailable bool,
 ) (bool, error) {
-	labels := workspaceLabels(ws)
+	labels := r.workspaceLabels(ws)
 	tightenOnly := ws.Spec.AdoptExistingNamespace
-	np := buildNetworkPolicy(netSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, ws.Name, tightenOnly)
-	if np == nil {
+
+	if applyNative {
+		np := buildNetworkPolicy(netSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, ws.Name, tightenOnly)
+		if np == nil {
+			if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceNetworkPolicyName, Namespace: ns},
+			}); err != nil {
+				return false, fmt.Errorf("delete empty NetworkPolicy: %w", err)
+			}
+		} else {
+			if mode == v1.EgressModeAllowlist {
+				applyProfilePortRulesToNetworkPolicy(np, portScoped, effectiveDenyPrefixes(netSpec, cfg))
+			}
+			if _, err := applyIfChanged(ctx, r.Client, np); err != nil {
+				return false, fmt.Errorf("apply NetworkPolicy: %w", err)
+			}
+		}
+	} else {
+		// S8: remove legacy native NetworkPolicy when Cilium is the sole engine so
+		// native 0.0.0.0/0 allow rules never union with Cilium entity isolation.
 		if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceNetworkPolicyName, Namespace: ns},
 		}); err != nil {
-			return false, fmt.Errorf("delete empty NetworkPolicy: %w", err)
-		}
-	} else {
-		if mode == v1.EgressModeAllowlist {
-			applyProfilePortRulesToNetworkPolicy(np, portScoped, effectiveDenyPrefixes(netSpec, cfg))
-		}
-		if _, err := applyIfChanged(ctx, r.Client, np); err != nil {
-			return false, fmt.Errorf("apply NetworkPolicy: %w", err)
+			return false, fmt.Errorf("delete native NetworkPolicy under Cilium engine: %w", err)
 		}
 	}
 
-	if ciliumAvailable {
-		cnp := buildCiliumNetworkPolicy(netSpec, cfg, ns, naming.NamespaceCiliumNetworkPolicyName, labels)
+	if applyCilium {
+		cnp := buildCiliumNetworkPolicy(netSpec, cfg, ns, naming.NamespaceCiliumNetworkPolicyName, labels, ws.Name)
 		if mode == v1.EgressModeAllowlist {
 			applyProfilePortRulesToCilium(cnp, portScoped)
 		}
 		if _, err := applyIfChanged(ctx, r.Client, cnp); err != nil {
 			return false, fmt.Errorf("apply CiliumNetworkPolicy: %w", err)
+		}
+	} else if ciliumAvailable {
+		if err := deleteCiliumPolicyNamed(ctx, r.Client, ns, naming.NamespaceCiliumNetworkPolicyName); err != nil {
+			return false, fmt.Errorf("delete CiliumNetworkPolicy under Kubernetes engine: %w", err)
 		}
 	}
 
@@ -150,9 +207,9 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 	if isolateEastWest && rocePolicyFor != "" {
 		var mnpEgressNS []string
 		if mode != v1.EgressModeDenyAll {
-			mnpEgressNS = netIn.EgressAllowNamespaces
+			mnpEgressNS = netSpec.EgressAllowNamespaces
 		}
-		mnp := buildMultiNetworkPolicy(ns, rocePolicyFor, labels, netIn.IngressAllowNamespaces, mnpEgressNS...)
+		mnp := buildMultiNetworkPolicy(ns, rocePolicyFor, labels, netSpec.IngressAllowNamespaces, mnpEgressNS...)
 		if _, err := applyIfChanged(ctx, r.Client, mnp); err != nil {
 			return false, fmt.Errorf("apply MultiNetworkPolicy: %w", err)
 		}
@@ -199,7 +256,7 @@ func (r *WorkspaceReconciler) setNetworkStageCondition(
 }
 
 func (r *WorkspaceReconciler) reconcileReferenceGrant(ctx context.Context, ns string, cfg *platform.Config, labels map[string]string) error {
-	if !kf.GatewayAPIInstalled(r.restMapper()) {
+	if !gateway.Installed(r.restMapper()) {
 		return nil
 	}
 	if !gatewayReferenceGrantEnabled(cfg) {
@@ -236,12 +293,12 @@ func (r *WorkspaceReconciler) deleteNetworkPolicies(ctx context.Context, ns stri
 }
 
 func (r *WorkspaceReconciler) cleanupNetworkStage(ctx context.Context, cfg *platform.Config, ns string) error {
-	ciliumAvailable := kf.CiliumInstalled(r.restMapper())
-	mnpAvailable := kf.MultiNetworkPolicyInstalled(r.restMapper())
+	ciliumAvailable := cilium.Installed(r.restMapper())
+	mnpAvailable := multus.Installed(r.restMapper())
 	if err := r.deleteNetworkPolicies(ctx, ns, ciliumAvailable, mnpAvailable); err != nil {
 		return err
 	}
-	if kf.GatewayAPIInstalled(r.restMapper()) {
+	if gateway.Installed(r.restMapper()) {
 		if cfg == nil || !cfg.Integrations.GatewayAPI {
 			if err := deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true); err != nil {
 				return err
