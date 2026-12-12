@@ -28,9 +28,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/access"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -118,9 +118,10 @@ func (s *Service) statusOne(ctx context.Context, name, format string) error {
 	_, _ = fmt.Fprintf(out, "Age:            %s\n", formatAge(ws.CreationTimestamp.Time, now))
 
 	s.renderWorkspaceQueues(ws.Status.Queues)
-	nqt, rq, na := s.fetchWorkspaceQuotaAndAccess(ctx, ws)
-	s.renderWorkspaceQuota(ws, nqt, rq)
-	s.renderWorkspaceAccess(ws, na, now)
+	rq, subjects := s.fetchWorkspaceQuotaAndAccess(ctx, ws)
+	s.renderWorkspaceQuota(ws, rq)
+	s.renderWorkspaceVolumes(ws.Status.Volumes)
+	s.renderWorkspaceAccess(subjects)
 	s.renderWorkspaceConditions(ws.Status.Conditions)
 	return nil
 }
@@ -128,27 +129,8 @@ func (s *Service) statusOne(ctx context.Context, name, format string) error {
 func (s *Service) fetchWorkspaceQuotaAndAccess(
 	ctx context.Context,
 	ws *v1.Workspace,
-) (*v1.NamespaceQuota, *corev1.ResourceQuota, *v1.NamespaceAccess) {
-	targetNS := ws.Status.Namespace
-	if targetNS == "" {
-		targetNS = ws.Spec.Namespace
-	}
-	if targetNS == "" {
-		targetNS = ws.Name
-	}
-
-	var nqt *v1.NamespaceQuota
-	var na *v1.NamespaceAccess
-	if s.Clients != nil && s.Clients.Ctrl != nil {
-		gotQuota := &v1.NamespaceQuota{}
-		if err := s.Clients.Ctrl.Get(ctx, types.NamespacedName{Name: targetNS}, gotQuota); err == nil {
-			nqt = gotQuota
-		}
-		gotAccess := &v1.NamespaceAccess{}
-		if err := s.Clients.Ctrl.Get(ctx, types.NamespacedName{Name: targetNS}, gotAccess); err == nil {
-			na = gotAccess
-		}
-	}
+) (*corev1.ResourceQuota, []access.SubjectRecord) {
+	targetNS := workspaceTargetNamespace(ws)
 
 	var rq *corev1.ResourceQuota
 	if s.Clients != nil && s.Clients.Kube != nil && targetNS != "" {
@@ -160,30 +142,32 @@ func (s *Service) fetchWorkspaceQuotaAndAccess(
 			}
 		}
 	}
-	return nqt, rq, na
+
+	var subjects []access.SubjectRecord
+	if s.Clients != nil && s.Clients.Kube != nil {
+		if recs, err := s.accessClient().List(ctx, ws.Name, targetNS); err == nil {
+			subjects = recs
+		}
+	}
+	return rq, subjects
 }
 
-func (s *Service) renderWorkspaceQuota(ws *v1.Workspace, nqt *v1.NamespaceQuota, rq *corev1.ResourceQuota) {
+func (s *Service) renderWorkspaceQuota(ws *v1.Workspace, rq *corev1.ResourceQuota) {
 	out := s.out()
 	_, _ = fmt.Fprintln(out, "\nQuota:")
 
-	var storagePools []string
-	var suspended bool
-	quotaSpec := ws.Spec.Quota
-	if nqt != nil {
-		storagePools = nqt.Spec.StoragePools
-		suspended = nqt.Spec.Suspend
-		quotaSpec = nqt.Spec.Quota
-	} else {
-		storagePools = ws.Spec.StoragePools
+	storagePools := ws.Spec.StoragePools
+	var quotaSpec v1.WorkspaceQuota
+	if ws.Spec.Quota != nil {
+		quotaSpec = *ws.Spec.Quota
 	}
 
-	hasConfigured := hasConfiguredQuotaSpec(quotaSpec) || len(storagePools) > 0 || suspended
+	hasConfigured := hasConfiguredQuotaSpec(quotaSpec) || len(storagePools) > 0 || ws.Spec.Suspend
 	if rq == nil && !hasConfigured {
 		_, _ = fmt.Fprintln(out, "  (not configured)")
 		return
 	}
-	if suspended {
+	if ws.Spec.Suspend {
 		_, _ = fmt.Fprintln(out, "  Suspended:     true")
 	}
 	if len(storagePools) > 0 {
@@ -199,6 +183,26 @@ func (s *Service) renderWorkspaceQuota(ws *v1.Workspace, nqt *v1.NamespaceQuota,
 		return
 	}
 	renderConfiguredQuotaSpec(out, quotaSpec)
+}
+
+func (s *Service) renderWorkspaceVolumes(volumes []v1.StorageVolumeStatus) {
+	if len(volumes) == 0 {
+		return
+	}
+	out := s.out()
+	_, _ = fmt.Fprintln(out, "\nStorage:")
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "  VOLUME\tKIND\tPVC\tACCESS_MODE\tPHASE")
+	for _, v := range volumes {
+		_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n",
+			v.Name,
+			valueOrDash(v.Kind),
+			valueOrDash(v.PVCName),
+			valueOrDash(v.AccessMode),
+			valueOrDash(v.Phase),
+		)
+	}
+	_ = tw.Flush()
 }
 
 func hasConfiguredQuotaSpec(q v1.WorkspaceQuota) bool {
@@ -259,92 +263,32 @@ func renderConfiguredQuotaSpec(out io.Writer, q v1.WorkspaceQuota) {
 	}
 }
 
-func (s *Service) renderWorkspaceAccess(ws *v1.Workspace, na *v1.NamespaceAccess, now time.Time) {
+func (s *Service) renderWorkspaceAccess(subjects []access.SubjectRecord) {
 	out := s.out()
 	_, _ = fmt.Fprintln(out, "\nAccess:")
 
-	delegate := (na != nil && na.Spec.DelegateIssuance) || (na == nil && ws.Spec.Access != nil && ws.Spec.Access.DelegateIssuance)
-	if delegate {
-		_, _ = fmt.Fprintln(out, "  DelegateIssuance: true")
-	}
-
-	if na != nil && len(na.Status.Accounts) > 0 {
-		accounts := slices.Clone(na.Status.Accounts)
-		slices.SortFunc(accounts, func(a, b v1.NamespaceAccessAccountStatus) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-		_, _ = fmt.Fprintln(tw, "  SUBJECT\tKIND\tROLE\tSTATE\tSERVICE_ACCOUNT\tEXPIRES")
-		for _, acc := range accounts {
-			kind := acc.Kind
-			if kind == "" {
-				kind = v1.AccessSubjectKindServiceAccount
-			}
-			_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
-				acc.Name,
-				kind,
-				valueOrDash(acc.Role),
-				valueOrDash(acc.State),
-				valueOrDash(acc.ServiceAccount),
-				formatSubjectExpiresAt(acc.ExpiresAt, now),
-			)
-		}
-		_ = tw.Flush()
-		return
-	}
-
-	var subjects []v1.NamespaceAccessSubject
-	if na != nil && len(na.Spec.Subjects) > 0 {
-		subjects = na.Spec.Subjects
-	} else if ws.Spec.Access != nil && len(ws.Spec.Access.Subjects) > 0 {
-		subjects = ws.Spec.Access.Subjects
-	}
 	if len(subjects) == 0 {
-		if !delegate {
-			_, _ = fmt.Fprintln(out, "  (not configured)")
-		}
+		_, _ = fmt.Fprintln(out, "  (none)")
 		return
 	}
 
-	sorted := slices.Clone(subjects)
-	slices.SortFunc(sorted, func(a, b v1.NamespaceAccessSubject) int {
-		return strings.Compare(a.Name, b.Name)
-	})
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "  SUBJECT\tKIND\tROLE\tSTATE\tEXPIRES")
-	for _, sub := range sorted {
-		kind := sub.Kind
-		if kind == "" {
-			kind = v1.AccessSubjectKindServiceAccount
+	_, _ = fmt.Fprintln(tw, "  SUBJECT\tKIND\tROLE\tSTATE\tSERVICE_ACCOUNT\tEXPIRES")
+	for _, rec := range subjects {
+		exp := rec.ExpiresAt
+		if exp == "" {
+			exp = rec.LastExpiresAt
 		}
-		role := sub.Role
-		if role == "" {
-			role = "runner"
-		}
-		state := "Pending"
-		if sub.Suspended {
-			state = "Suspended"
-		}
-		_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n",
-			sub.Name,
-			kind,
-			role,
-			state,
-			formatSubjectExpiresAt(sub.ExpiresAt, now),
+		_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n",
+			valueOrDash(rec.Subject),
+			valueOrDash(rec.Kind),
+			valueOrDash(rec.Role),
+			valueOrDash(rec.Status),
+			valueOrDash(rec.ServiceAccount),
+			valueOrDash(exp),
 		)
 	}
 	_ = tw.Flush()
-}
-
-func formatSubjectExpiresAt(expiresAt *metav1.Time, now time.Time) string {
-	if expiresAt == nil || expiresAt.IsZero() {
-		return "-"
-	}
-	ts := expiresAt.UTC().Format(time.RFC3339)
-	if !expiresAt.After(now) {
-		return ts + " (expired)"
-	}
-	return ts
 }
 
 func (s *Service) renderWorkspaceQueues(queues []v1.QueueStatus) {

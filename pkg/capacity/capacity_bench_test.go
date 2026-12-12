@@ -30,7 +30,7 @@ import (
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
-func makeBenchDataset(numNodes, numPools, numQueues int) ([]corev1.Node, []v1.ResourcePool, []v1.NamespaceQueue) {
+func makeBenchDataset(numNodes, numPools, numWorkspaces int) ([]corev1.Node, []v1.ResourcePool, []v1.Workspace) {
 	gpuModels := []string{"NVIDIA-H800", "NVIDIA-H100", "NVIDIA-A100", "NVIDIA-L40S"}
 	nodes := make([]corev1.Node, 0, numNodes)
 	for i := range numNodes {
@@ -74,22 +74,24 @@ func makeBenchDataset(numNodes, numPools, numQueues int) ([]corev1.Node, []v1.Re
 		})
 	}
 
-	queues := make([]v1.NamespaceQueue, 0, numQueues)
-	for i := range numQueues {
-		queues = append(queues, v1.NamespaceQueue{
+	workspaces := make([]v1.Workspace, 0, numWorkspaces)
+	for i := range numWorkspaces {
+		workspaces = append(workspaces, v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("team-%05d", i)},
-			Spec: v1.NamespaceQueueSpec{
-				WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-					Guarantees: []v1.WorkspaceComputeQuota{{
-						GPUModel:       shortModels[i%len(shortModels)],
-						RDMA:           i%2 == 0,
-						GuaranteedGPUs: 8,
-					}},
+			Spec: v1.WorkspaceSpec{
+				Compute: &v1.WorkspaceComputeSpec{
+					Reserved: &v1.WorkspaceReservedQueueSpec{
+						Quotas: []v1.WorkspaceReservedQuota{{
+							GPUModel: shortModels[i%len(shortModels)],
+							RDMA:     i%2 == 0,
+							GPUs:     8,
+						}},
+					},
 				},
 			},
 		})
 	}
-	return nodes, pools, queues
+	return nodes, pools, workspaces
 }
 
 func benchmarkComputeClusterCapacity(b *testing.B, numNodes, numPools, numQueues int) {
@@ -121,7 +123,7 @@ func BenchmarkBuildNamespaceQueues_100(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		for i := range queues {
-			lanes, err := BuildNamespaceQueues(&queues[i], &capRes, pools, cfg)
+			lanes, err := BuildWorkspaceQueues(&queues[i], &capRes, pools, cfg)
 			if err != nil || len(lanes) == 0 {
 				b.Fatalf("unexpected error/lanes: %v", err)
 			}
@@ -137,7 +139,7 @@ func BenchmarkBuildNamespaceQueues_10000(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		for i := range queues {
-			lanes, err := BuildNamespaceQueues(&queues[i], &capRes, pools, cfg)
+			lanes, err := BuildWorkspaceQueues(&queues[i], &capRes, pools, cfg)
 			if err != nil || len(lanes) == 0 {
 				b.Fatalf("unexpected error/lanes: %v", err)
 			}

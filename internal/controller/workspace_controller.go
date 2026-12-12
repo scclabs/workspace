@@ -38,7 +38,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -95,12 +94,11 @@ type workspaceSyncState struct {
 	generation int64
 }
 
-// WorkspaceReconciler is a composite controller: it manages the Workspace
-// Namespace lifecycle, security baseline, platform manager RoleBinding, and
-// shared platform ConfigMaps/Secrets, while delegating network isolation,
-// ResourceQuota/LimitRange, Kueue queues, persistent storage, and optional
-// tenant access to owned NamespaceNetwork, NamespaceQuota, NamespaceQueue,
-// NamespaceStorage, and NamespaceAccess CRs.
+// WorkspaceReconciler manages the Workspace Namespace lifecycle, security
+// baseline, platform manager RoleBinding, shared platform ConfigMaps/Secrets,
+// and in-process stateless projection stages for network isolation,
+// ResourceQuota/LimitRange, three-tier Kueue queues, persistent storage, and
+// managed RoleBinding TTL/expiry lifecycle.
 type WorkspaceReconciler struct {
 	client.Client
 	// APIReader reads objects outside the label-filtered cache.
@@ -109,13 +107,19 @@ type WorkspaceReconciler struct {
 	RESTMapper meta.RESTMapper
 	Config     *platform.Loader
 	Recorder   events.EventRecorder
+	// Catalog optionally supplies the lock-free hardware snapshot published by CohortProjectionReconciler.
+	Catalog *ClusterHardwareCatalog
 	// Kueue is false when the cluster serves no Kueue v1beta2 API or --enable-kueue=false.
 	Kueue bool
 	// ResourcePoolEnabled mirrors --enable-resourcepool-controller.
 	ResourcePoolEnabled bool
-	// AccessDisabled is true when the NamespaceAccess controller is disabled via --controllers.
-	AccessDisabled bool
-	// StorageDisabled is true when the NamespaceStorage controller is disabled via --controllers.
+	// NetworkDisabled is true when the network stage is disabled via --controllers.
+	NetworkDisabled bool
+	// QuotaDisabled is true when the quota stage is disabled via --controllers.
+	QuotaDisabled bool
+	// QueueDisabled is true when the queue stage is disabled via --controllers.
+	QueueDisabled bool
+	// StorageDisabled is true when the storage stage is disabled via --controllers.
 	StorageDisabled bool
 	// SyncDisabled is true when the NamespaceSync controller is disabled via --controllers.
 	SyncDisabled bool
@@ -138,6 +142,7 @@ type WorkspaceReconciler struct {
 	configGen        atomic.Uint64
 	stateMu          sync.Mutex
 	syncState        map[string]workspaceSyncState
+	gpuAccrual       map[string]gpuAccrualSample
 	sharedCMKeys     map[types.NamespacedName]struct{}
 	sharedSecretKeys map[types.NamespacedName]struct{}
 }
@@ -145,10 +150,16 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses;namespacestorages,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspacetemplates,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspacetemplates;resourcepools,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps;resourcequotas;limitranges;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=nodes;pods;persistentvolumes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=multi-networkpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=referencegrants,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -238,21 +249,10 @@ func (r *WorkspaceReconciler) markAllNeedsFull() {
 	r.stateMu.Unlock()
 }
 
-func (r *WorkspaceReconciler) markStatusOnly(wsName string) {
-	if wsName == "" {
-		return
-	}
-	r.stateMu.Lock()
-	if st, ok := r.syncState[wsName]; ok && st.synced && !st.needsFull {
-		st.statusOnly = true
-		r.syncState[wsName] = st
-	}
-	r.stateMu.Unlock()
-}
-
 func (r *WorkspaceReconciler) clearWorkspaceState(wsName string) {
 	r.stateMu.Lock()
 	delete(r.syncState, wsName)
+	delete(r.gpuAccrual, wsName)
 	r.stateMu.Unlock()
 }
 
@@ -274,29 +274,6 @@ func (r *WorkspaceReconciler) recordFullSync(ws *v1.Workspace, cfgGen uint64, su
 		generation: ws.Generation,
 	}
 	r.stateMu.Unlock()
-}
-
-func (r *WorkspaceReconciler) consumeStatusOnly(ws *v1.Workspace, effectiveSuspend, frozen bool) bool {
-	if ws == nil || !ws.DeletionTimestamp.IsZero() ||
-		ws.Status.ObservedGeneration != ws.Generation ||
-		ws.Status.Namespace == "" ||
-		!meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNamespace) {
-		return false
-	}
-	curCfgGen := r.configGen.Load()
-	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
-	st, ok := r.syncState[ws.Name]
-	if !ok || !st.synced || !st.statusOnly || st.needsFull {
-		return false
-	}
-	if st.configGen != curCfgGen || st.generation != ws.Generation ||
-		st.suspended != effectiveSuspend || st.frozen != frozen {
-		return false
-	}
-	st.statusOnly = false
-	r.syncState[ws.Name] = st
-	return true
 }
 
 func targetNamespace(ws *v1.Workspace, cfg *platform.Config) string {
@@ -358,39 +335,15 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	effectiveSuspend := ws.Spec.Suspend || expired
 	accessFrozen := accessFreezeActive(ws, expired)
 
-	var allChildrenReady bool
-	var requeueAfter time.Duration
-	if r.consumeStatusOnly(orig, effectiveSuspend, accessFrozen) {
-		var ok bool
-		allChildrenReady, ok, err = r.reconcileChildStatusOnly(ctx, ws, ns)
-		if err != nil {
-			metrics.ObserveWorkspace(ws.Name, false, nil)
-			return r.handleReconcileError(ctx, ws, orig, err)
-		}
-		if ok {
-			requeueAfter = ttlRequeue
-		} else {
-			// A child CR disappeared; fall back to full reconcile to recreate it.
-			r.markNeedsFull(ws.Name)
-			allChildrenReady, effectiveSuspend, requeueAfter, err = r.reconcileWorkspace(
-				ctx, ws, orig, cfg, ns, effectiveSuspend, accessFrozen, ttlRequeue)
-			if err != nil {
-				metrics.ObserveWorkspace(ws.Name, false, nil)
-				return r.handleReconcileError(ctx, ws, orig, err)
-			}
-			r.recordFullSync(ws, cfgGen, effectiveSuspend, accessFrozen)
-		}
-	} else {
-		allChildrenReady, effectiveSuspend, requeueAfter, err = r.reconcileWorkspace(
-			ctx, ws, orig, cfg, ns, effectiveSuspend, accessFrozen, ttlRequeue)
-		if err != nil {
-			metrics.ObserveWorkspace(ws.Name, false, nil)
-			return r.handleReconcileError(ctx, ws, orig, err)
-		}
-		r.recordFullSync(ws, cfgGen, effectiveSuspend, accessFrozen)
+	allReady, effectiveSuspend, requeueAfter, err := r.reconcileWorkspace(
+		ctx, ws, orig, cfg, ns, effectiveSuspend, accessFrozen, ttlRequeue)
+	if err != nil {
+		metrics.ObserveWorkspace(ws.Name, false, nil)
+		return r.handleReconcileError(ctx, ws, orig, err)
 	}
+	r.recordFullSync(ws, cfgGen, effectiveSuspend, accessFrozen)
 
-	if allChildrenReady {
+	if allReady {
 		setCondition(ws, v1.ConditionReady, metav1.ConditionTrue, phaseReady, "")
 		if effectiveSuspend {
 			ws.Status.Phase = phaseSuspended
@@ -409,17 +362,16 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			log.Info("Reconciled Workspace", "namespace", ns)
 		}
 	} else {
-		if r.AccessDisabled && ws.Spec.Access != nil &&
-			conditionReason(ws.Status.Conditions, v1.ConditionAccess) == reasonAccessControllerDisabled &&
-			meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionQuota) &&
-			meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNetwork) &&
-			meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionQueues) {
-			setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, reasonAccessControllerDisabled,
-				"spec.access is configured but NamespaceAccess controller is disabled")
-		} else {
-			setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "ChildrenReconciling",
-				"waiting for owned NamespaceNetwork, NamespaceQuota, NamespaceQueue, and NamespaceAccess controllers")
+		reason := "StageNotReady"
+		msg := "one or more workspace stages are not ready"
+		for _, ct := range []string{v1.ConditionNetwork, v1.ConditionQuota, v1.ConditionQueues, v1.ConditionStorage} {
+			if c := meta.FindStatusCondition(ws.Status.Conditions, ct); c != nil && c.Status == metav1.ConditionFalse {
+				reason = c.Reason
+				msg = c.Message
+				break
+			}
 		}
+		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, reason, msg)
 		ws.Status.Phase = phasePending
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
@@ -470,18 +422,6 @@ func (e *childConflictError) Error() string { return e.msg }
 
 func workspaceLabels(ws *v1.Workspace) map[string]string {
 	return map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelWorkspace: ws.Name}
-}
-
-func workspaceOwnerRef(ws *v1.Workspace) metav1.OwnerReference {
-	t := true
-	return metav1.OwnerReference{
-		APIVersion:         v1.GroupVersion.String(),
-		Kind:               naming.OwnerKindWorkspace,
-		Name:               ws.Name,
-		UID:                ws.UID,
-		Controller:         &t,
-		BlockOwnerDeletion: &t,
-	}
 }
 
 // apply server-side applies obj (typed or unstructured) as the workspace field owner.
@@ -540,44 +480,6 @@ func applyIfChangedWithReader(ctx context.Context, c client.Client, reader clien
 	return apply(ctx, c, obj)
 }
 
-// deleteIfPresentWithReader reads via reader before issuing Delete, avoiding
-// unnecessary 404 Delete calls for objects outside the manager's filtered cache.
-func deleteIfPresentWithReader(ctx context.Context, c client.Client, reader client.Reader, obj client.Object) error {
-	if obj == nil {
-		return nil
-	}
-	if reader == nil {
-		reader = c
-	}
-	existing := newEmptyObjectLike(obj)
-	if existing == nil {
-		if err := c.Delete(ctx, obj); err != nil {
-			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-				return nil
-			}
-			return err
-		}
-		return nil
-	}
-	err := reader.Get(ctx, client.ObjectKeyFromObject(obj), existing)
-	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !existing.GetDeletionTimestamp().IsZero() {
-		return nil
-	}
-	if err := c.Delete(ctx, existing); err != nil {
-		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-			return nil
-		}
-		return err
-	}
-	return nil
-}
-
 func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.RESTMapper == nil {
 		r.RESTMapper = mgr.GetRESTMapper()
@@ -627,24 +529,14 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return workspaceRequests(ctx)
 	})
 
-	childHandler := r.childWatchHandler()
-	childPred := builder.WithPredicates(workspaceChildWatchPredicate())
-
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.Workspace{}, builder.WithPredicates(specOrDeletionPredicate)).
-		Watches(&v1.NamespaceNetwork{}, childHandler, childPred).
-		Watches(&v1.NamespaceQuota{}, childHandler, childPred).
-		Watches(&v1.NamespaceQueue{}, childHandler, childPred)
-	if !r.AccessDisabled {
-		b = b.Watches(&v1.NamespaceAccess{}, childHandler, childPred)
-	}
-	if !r.StorageDisabled {
-		b = b.Watches(&v1.NamespaceStorage{}, childHandler, childPred)
-	}
-	b = b.
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
 		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
 		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS)))
+	if r.Catalog != nil && !r.QueueDisabled {
+		b = b.WatchesRawSource(source.Channel(r.Catalog.Subscribe(), allWorkspacesFull))
+	}
 	if r.SyncDisabled {
 		if r.SharedSecretCache != nil {
 			allWorkspacesForSecret := handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, _ *corev1.Secret) []reconcile.Request {
@@ -666,12 +558,6 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("workspace").
 		Complete(r)
-}
-
-// storageClassAddedOrRemoved passes StorageClass create/delete events only; the
-// storagePools allowlist depends on which classes exist, not on their contents.
-var storageClassAddedOrRemoved = predicate.Funcs{
-	UpdateFunc: func(event.UpdateEvent) bool { return false },
 }
 
 func statusPatch(orig client.Object) client.Patch {

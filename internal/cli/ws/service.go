@@ -36,7 +36,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/internal/identity"
+	"github.com/scclabs/workspace/pkg/access"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -272,10 +272,20 @@ func (s *Service) setSuspendedAnnotation(ctx context.Context, ns, saName string,
 	return s.Clients.Kube.CoreV1().ServiceAccounts(ns).Update(ctx, updated, metav1.UpdateOptions{})
 }
 
+func (s *Service) accessClient() *access.Client {
+	return &access.Client{
+		Kube:       s.Clients.Kube,
+		AccountsNS: s.AccountsNS,
+		ManagersNS: s.ManagersNS,
+		PlatformNS: s.platformNS(),
+		Now:        s.now,
+	}
+}
+
 // rotateServiceAccountUID deletes and recreates a ServiceAccount so Kubernetes assigns
 // a brand-new UID, immediately invalidating every JWT previously minted for the old UID.
 func (s *Service) rotateServiceAccountUID(ctx context.Context, ns, saName string) (*corev1.ServiceAccount, types.UID, error) {
-	return identity.RotateServiceAccountUID(ctx, identity.NewKubeSAStore(s.Clients.Kube), ns, saName, identity.RotateOptions{
+	return access.RotateServiceAccountUID(ctx, access.NewKubeSAStore(s.Clients.Kube), ns, saName, access.RotateOptions{
 		MaxRetries:   revokeMaxRetries,
 		PollInterval: s.pollInterval(),
 		Timeout:      s.convergeTimeout(),
@@ -417,7 +427,7 @@ func (s *Service) ensureClusterRoleBinding(ctx context.Context, crb *rbacv1.Clus
 	return err
 }
 
-var parseGeneration = identity.ParseGeneration
+var parseGeneration = access.ParseGeneration
 
 func accountStatus(sa *corev1.ServiceAccount) string {
 	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {

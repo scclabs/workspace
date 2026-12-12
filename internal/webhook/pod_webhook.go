@@ -1668,6 +1668,7 @@ type admissionNamespaceInfo struct {
 	ns                  *corev1.Namespace
 	defaultQueue        string
 	defaultInstanceType string
+	maxExecTimeReserved string
 	maxExecTimeOnDemand string
 	maxExecTimeSpot     string
 	// egressProxyProfile names the platform egress profile whose httpProxy is
@@ -1712,7 +1713,10 @@ func lookupNamespaceAdmission(
 			defQueue = naming.OndemandQueueName
 		}
 	}
-	var maxExecOnDemand, maxExecSpot string
+	var maxExecReserved, maxExecOnDemand, maxExecSpot string
+	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeReserved])); ok {
+		maxExecReserved = strconv.FormatInt(secs, 10)
+	}
 	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeOnDemand])); ok {
 		maxExecOnDemand = strconv.FormatInt(secs, 10)
 	}
@@ -1728,6 +1732,7 @@ func lookupNamespaceAdmission(
 		ns:                  ns,
 		defaultQueue:        defQueue,
 		defaultInstanceType: strings.TrimSpace(ns.Labels[naming.LabelDefaultInstanceType]),
+		maxExecTimeReserved: maxExecReserved,
 		maxExecTimeOnDemand: maxExecOnDemand,
 		maxExecTimeSpot:     maxExecSpot,
 		egressProxyProfile:  strings.TrimSpace(ns.Labels[naming.LabelEgressProxyProfile]),
@@ -1928,10 +1933,33 @@ func alignQueuePriorityAndLabels(
 				)
 			}
 		}
-	case naming.OndemandQueueName:
-		if injectDefaults && !trusted && podSpec != nil && podSpec.PriorityClassName == "" {
-			podSpec.PriorityClassName = naming.PriorityTrain
+	case naming.ReservedQueueName, naming.OndemandQueueName:
+		qClass := naming.QueueClassOnDemand
+		if queueName == naming.ReservedQueueName {
+			qClass = naming.QueueClassReserved
+		}
+		if injectDefaults && lbls != nil && (*lbls)[naming.LabelQueueClass] != qClass {
+			if *lbls == nil {
+				*lbls = map[string]string{}
+			}
+			(*lbls)[naming.LabelQueueClass] = qClass
 			changed = true
+		}
+		if podSpec != nil {
+			if podSpec.PriorityClassName == "" {
+				if injectDefaults && !trusted {
+					podSpec.PriorityClassName = naming.PriorityTrain
+					changed = true
+				}
+			} else if !trusted &&
+				(podSpec.PriorityClassName == naming.PrioritySpotOpportunistic ||
+					podSpec.PriorityClassName == naming.PriorityTidalBatch) {
+				return false, denyErr(
+					reasonQueuePolicy,
+					"workloads in the %s queue must not use spot priorityClassName %q",
+					queueName, podSpec.PriorityClassName,
+				)
+			}
 		}
 	}
 	return changed, nil

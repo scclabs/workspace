@@ -399,19 +399,18 @@ func (i *ClusterStateIndex) DeletePool(poolName string) {
 	i.current.Store(&next)
 }
 
-// UpsertQueue records the effective guaranteed GPU quota of a NamespaceQueue,
-// honoring the active QuotaSchedule window at the index clock. A queue marked for
-// deletion is treated as removed.
-func (i *ClusterStateIndex) UpsertQueue(nq *v1.NamespaceQueue) {
-	if i == nil || nq == nil || nq.Name == "" {
+// UpsertWorkspace records the effective reserved GPU quota of a Workspace.
+// A Workspace marked for deletion or without compute is treated as removed.
+func (i *ClusterStateIndex) UpsertWorkspace(ws *v1.Workspace) {
+	if i == nil || ws == nil || ws.Name == "" {
 		return
 	}
-	if !nq.DeletionTimestamp.IsZero() {
-		i.DeleteQueue(nq.Namespace, nq.Name)
+	if !ws.DeletionTimestamp.IsZero() || ws.Spec.Compute == nil {
+		i.DeleteQueue(ws.Namespace, ws.Name)
 		return
 	}
-	families := effectiveQueueFamilies(nq)
-	key := queueKey(nq.Namespace, nq.Name)
+	families := effectiveWorkspaceFamilies(ws)
+	key := queueKey(ws.Namespace, ws.Name)
 
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -604,19 +603,22 @@ func buildPoolState(cur *ClusterSnapshot, pool *v1.ResourcePool, selector labels
 	return ps
 }
 
-func effectiveQueueFamilies(nq *v1.NamespaceQueue) map[string]int32 {
-	if nq == nil {
+func effectiveWorkspaceFamilies(ws *v1.Workspace) map[string]int32 {
+	if ws == nil || ws.Spec.Compute == nil || ws.Spec.Compute.Reserved == nil {
+		return nil
+	}
+	if ws.Spec.Compute.Reserved.Enabled != nil && !*ws.Spec.Compute.Reserved.Enabled {
 		return nil
 	}
 	var out map[string]int32
-	for _, g := range nq.Spec.Guarantees {
-		if g.GuaranteedGPUs <= 0 {
+	for _, rq := range ws.Spec.Compute.Reserved.Quotas {
+		if rq.GPUs <= 0 {
 			continue
 		}
 		if out == nil {
 			out = make(map[string]int32, 4)
 		}
-		out[naming.HardwareFamilyKey(g.GPUModel, g.RDMA)] += g.GuaranteedGPUs
+		out[naming.HardwareFamilyKey(rq.GPUModel, rq.RDMA)] += rq.GPUs
 	}
 	return out
 }

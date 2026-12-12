@@ -208,7 +208,7 @@ func TestObserveAndDeleteNamespaceQueue(t *testing.T) {
 	}
 }
 
-func TestWebhookAndModularMetrics(t *testing.T) {
+func TestWebhookMetrics(t *testing.T) {
 	ObserveWebhookAdmission("pod-mutator", "allowed", "instance-type-injected")
 	ObserveWebhookAdmission("pod-mutator", "denied", "missing-instance-type")
 	assertMetric(t, "workspace_webhook_admissions_total", map[string]string{
@@ -217,15 +217,6 @@ func TestWebhookAndModularMetrics(t *testing.T) {
 	assertMetric(t, "workspace_webhook_admissions_total", map[string]string{
 		"webhook": "pod-mutator", "result": "denied", "reason": "missing-instance-type",
 	}, 1)
-
-	ObserveModularReady("NamespaceNetwork", "team-c", true)
-	assertMetric(t, "workspace_modular_ready", map[string]string{"kind": "NamespaceNetwork", "name": "team-c"}, 1)
-	ObserveModularReady("NamespaceNetwork", "team-c", false)
-	assertMetric(t, "workspace_modular_ready", map[string]string{"kind": "NamespaceNetwork", "name": "team-c"}, 0)
-	DeleteModularReady("NamespaceNetwork", "team-c")
-	if got := gatherSeriesCount(t, "workspace_modular_ready"); got != 0 {
-		t.Fatalf("workspace_modular_ready not deleted: count = %d", got)
-	}
 }
 
 func TestCompactCardinalityMode(t *testing.T) {

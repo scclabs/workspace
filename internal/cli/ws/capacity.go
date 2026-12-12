@@ -127,9 +127,9 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 		return strings.Compare(a.Name, b.Name)
 	})
 
-	var queueList v1.NamespaceQueueList
-	if err := ctrlClient.List(ctx, &queueList); err != nil && !meta.IsNoMatchError(err) {
-		return nil, fmt.Errorf("list NamespaceQueues: %w", err)
+	var wsList v1.WorkspaceList
+	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
+		return nil, fmt.Errorf("list Workspaces: %w", err)
 	}
 
 	capRes := capacity.ComputeClusterCapacity(
@@ -140,7 +140,7 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 		},
 		nodeList.Items,
 		poolList.Items,
-		queueList.Items,
+		wsList.Items,
 	)
 
 	pools := make([]PoolCapacitySummary, 0, len(poolList.Items))

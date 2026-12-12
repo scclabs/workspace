@@ -71,8 +71,8 @@ func (c *indexedBenchClient) List(ctx context.Context, list client.ObjectList, o
 		if len(reqs) == 1 {
 			var gvk schema.GroupVersionKind
 			switch typedList := list.(type) {
-			case *v1.NamespaceQueueList:
-				gvk = v1.GroupVersion.WithKind("NamespaceQueue")
+			case *v1.WorkspaceList:
+				gvk = v1.GroupVersion.WithKind("Workspace")
 			case *corev1.ServiceAccountList:
 				gvk = corev1.SchemeGroupVersion.WithKind("ServiceAccount")
 			case *rbacv1.RoleBindingList:
@@ -87,10 +87,10 @@ func (c *indexedBenchClient) List(ctx context.Context, list client.ObjectList, o
 					return err
 				}
 				switch typed := list.(type) {
-				case *v1.NamespaceQueueList:
+				case *v1.WorkspaceList:
 					typed.Items = typed.Items[:0]
 					for _, raw := range items {
-						typed.Items = append(typed.Items, *raw.(*v1.NamespaceQueue))
+						typed.Items = append(typed.Items, *raw.(*v1.Workspace))
 					}
 				case *corev1.ServiceAccountList:
 					typed.Items = typed.Items[:0]
@@ -119,24 +119,26 @@ func benchmarkFamilyHasGuaranteedGPUs(b *testing.B, n int) {
 	s := benchControllerScheme(b)
 	idx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
 		IndexQueueGuaranteeFamily: func(obj any) ([]string, error) {
-			return ExtractQueueGuaranteeFamilies(obj.(client.Object)), nil
+			return ExtractWorkspaceReservedFamilies(obj.(client.Object)), nil
 		},
 	})
 	models := []string{"a100", "l40s", "h100", "h800"}
 	for i := range n {
-		nq := &v1.NamespaceQueue{
+		ws := &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("ns-%05d", i)},
-			Spec: v1.NamespaceQueueSpec{
-				WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-					Guarantees: []v1.WorkspaceComputeQuota{{
-						GPUModel:       models[i%len(models)],
-						RDMA:           true,
-						GuaranteedGPUs: 8,
-					}},
+			Spec: v1.WorkspaceSpec{
+				Compute: &v1.WorkspaceComputeSpec{
+					Reserved: &v1.WorkspaceReservedQueueSpec{
+						Quotas: []v1.WorkspaceReservedQuota{{
+							GPUModel: models[i%len(models)],
+							RDMA:     true,
+							GPUs:     8,
+						}},
+					},
 				},
 			},
 		}
-		if err := idx.Add(nq); err != nil {
+		if err := idx.Add(ws); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -144,7 +146,7 @@ func benchmarkFamilyHasGuaranteedGPUs(b *testing.B, n int) {
 	cl := &indexedBenchClient{
 		Client: base,
 		indexers: map[schema.GroupVersionKind]toolscache.Indexer{
-			v1.GroupVersion.WithKind("NamespaceQueue"): idx,
+			v1.GroupVersion.WithKind("Workspace"): idx,
 		},
 	}
 	r := &ResourcePoolReconciler{Client: cl}
@@ -170,76 +172,6 @@ func BenchmarkFamilyHasGuaranteedGPUs_100(b *testing.B) {
 
 func BenchmarkFamilyHasGuaranteedGPUs_10000(b *testing.B) {
 	benchmarkFamilyHasGuaranteedGPUs(b, 10000)
-}
-
-func benchmarkPruneRemovedAccounts(b *testing.B, n int) {
-	s := benchControllerScheme(b)
-	byAccessNS := func(obj any) ([]string, error) {
-		if v := obj.(client.Object).GetLabels()[naming.LabelAccessNamespace]; v != "" {
-			return []string{v}, nil
-		}
-		return nil, nil
-	}
-	saIdx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{IndexAccessNamespace: byAccessNS})
-	rbIdx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{IndexAccessNamespace: byAccessNS})
-	for i := range n {
-		ns := fmt.Sprintf("ns-%05d", i)
-		saName := fmt.Sprintf("sa-%05d", i)
-		sa := &corev1.ServiceAccount{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      saName,
-				Namespace: "workspace-accounts",
-				Labels: map[string]string{
-					naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
-					naming.LabelAccessNamespace: ns,
-				},
-			},
-		}
-		rb := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "rb-" + saName,
-				Namespace: ns,
-				Labels: map[string]string{
-					naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
-					naming.LabelAccessNamespace: ns,
-				},
-			},
-		}
-		if err := saIdx.Add(sa); err != nil {
-			b.Fatal(err)
-		}
-		if err := rbIdx.Add(rb); err != nil {
-			b.Fatal(err)
-		}
-	}
-	cl := &indexedBenchClient{
-		Client: fake.NewClientBuilder().WithScheme(s).Build(),
-		indexers: map[schema.GroupVersionKind]toolscache.Indexer{
-			corev1.SchemeGroupVersion.WithKind("ServiceAccount"): saIdx,
-			rbacv1.SchemeGroupVersion.WithKind("RoleBinding"):    rbIdx,
-		},
-	}
-	r := &NamespaceAccessReconciler{Client: cl}
-	targetNS := "ns-00000"
-	desiredSAs := map[string]struct{}{"sa-00000": {}}
-	desiredRBs := map[string]struct{}{"rb-sa-00000": {}}
-	ctx := context.Background()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if err := r.pruneRemovedAccounts(ctx, cl, "workspace-accounts", targetNS, desiredSAs, desiredRBs); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkPruneRemovedAccounts_100(b *testing.B) {
-	benchmarkPruneRemovedAccounts(b, 100)
-}
-
-func BenchmarkPruneRemovedAccounts_10000(b *testing.B) {
-	benchmarkPruneRemovedAccounts(b, 10000)
 }
 
 func benchmarkPruneStaleQueues(b *testing.B, n int) {
@@ -291,7 +223,7 @@ func benchmarkPruneStaleQueues(b *testing.B, n int) {
 			kf.ClusterQueueGVK: cqIdx,
 		},
 	}
-	r := &NamespaceQueueReconciler{Client: cl, Kueue: true}
+	r := &WorkspaceReconciler{Client: cl, Kueue: true}
 	targetNS := "ns-00000"
 	wantLQs := map[string]bool{"ondemand": true}
 	wantCQs := map[string]bool{naming.QueueClusterQueue(targetNS, "ondemand"): true}
@@ -300,7 +232,7 @@ func benchmarkPruneStaleQueues(b *testing.B, n int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if err := r.pruneStaleQueues(ctx, targetNS, targetNS, wantLQs, wantCQs); err != nil {
+		if err := r.pruneStaleWorkspaceQueues(ctx, targetNS, wantCQs, wantLQs); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -451,18 +383,20 @@ func BenchmarkClusterHardwareCatalog_10kQueues_Lookup(b *testing.B) {
 	cat.Update(res, pools, []string{"nvidia.com/gpu"}, []string{"rdma/hca"})
 
 	const totalQueues = 10000
-	queues := make([]v1.NamespaceQueue, totalQueues)
+	workspaces := make([]v1.Workspace, totalQueues)
 	for i := range totalQueues {
-		queues[i] = v1.NamespaceQueue{
+		workspaces[i] = v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("team-%05d", i)},
-			Spec: v1.NamespaceQueueSpec{
+			Spec: v1.WorkspaceSpec{
 				ResourcePools: []string{"elastic-h800-rdma", "elastic-cpu"},
-				WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-					Guarantees: []v1.WorkspaceComputeQuota{{
-						GPUModel:       "h800",
-						RDMA:           true,
-						GuaranteedGPUs: 8,
-					}},
+				Compute: &v1.WorkspaceComputeSpec{
+					Reserved: &v1.WorkspaceReservedQueueSpec{
+						Quotas: []v1.WorkspaceReservedQuota{{
+							GPUModel: "h800",
+							RDMA:     true,
+							GPUs:     8,
+						}},
+					},
 				},
 			},
 		}
@@ -474,13 +408,13 @@ func BenchmarkClusterHardwareCatalog_10kQueues_Lookup(b *testing.B) {
 	idx := 0
 	for b.Loop() {
 		snap := cat.Load()
-		nq := &queues[idx%totalQueues]
-		for _, poolName := range nq.Spec.ResourcePools {
+		ws := &workspaces[idx%totalQueues]
+		for _, poolName := range ws.Spec.ResourcePools {
 			if !snap.HasPool(poolName) {
 				b.Fatalf("missing pool %s", poolName)
 			}
 		}
-		if _, err := capacity.BuildNamespaceQueues(nq, &snap.CapacityResult, snap.Pools, computeCfg); err != nil {
+		if _, err := capacity.BuildWorkspaceQueues(ws, &snap.CapacityResult, snap.Pools, computeCfg); err != nil {
 			b.Fatal(err)
 		}
 		idx++

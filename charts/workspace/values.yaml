@@ -41,7 +41,7 @@ integrations:
   ## set) the chart renders the <fullname>-httproute-policy VAP (tenant HTTPRoute
   ## hostnames scoped to *.<namespace>.<ingress.domain> and parentRefs limited to the
   ## platform Gateway) plus aggregated HTTPRoute/GRPCRoute RBAC, and sets
-  ## platform.config.integrations.gatewayAPI so NamespaceNetwork projects a
+  ## platform.config.integrations.gatewayAPI so Workspace network reconciliation projects a
   ## tenant-namespace ReferenceGrant for the platform Gateway.
   gatewayAPI:
     enabled: false
@@ -64,7 +64,6 @@ controllers:
   network: true
   quota: true
   queue: true
-  access: true
   storage: true
   # null inherits controllers.workspace.
   sync: null

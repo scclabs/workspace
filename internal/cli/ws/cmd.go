@@ -27,7 +27,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/access"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -74,13 +74,13 @@ func NewRootCmd(out, errOut io.Writer, loader func(*KubeFlags) (*Clients, error)
 		Long: "kubectl-ws manages Workspace operations and identity credentials:\n" +
 			"  - `capacity`:   inspect ResourcePools, hardware families, and N+1 hot-spare invariant.\n" +
 			"  - `status`:     view Workspace summary or detailed overview.\n" +
-			"  - `suspend` / `resume`: pause or resume Workspaces and standalone NamespaceQueues/Quotas.\n" +
+			"  - `suspend` / `resume`: pause or resume Workspaces (by name or -n <namespace>).\n" +
 			"  - `doctor`:     run read-only cluster or Workspace/Namespace diagnostics.\n" +
-			"  - `simulate`:   read-only What-If projection of a guaranteed-GPU change.\n" +
+			"  - `simulate`:   read-only What-If projection of a reserved-GPU change.\n" +
 			"  - `dry-run`:    rehearse a manifest through admission (Server-Side DryRun).\n" +
 			"  - `audit`:      export the multi-tenant compliance ledger (table/json/csv).\n" +
 			"  - `platform` (Tier 0 / cluster-admin only): manage global platform/workspace manager accounts in workspace-managers.\n" +
-			"  - `access`   (Tier 0 or Tier 1): manage per-Workspace or declarative NamespaceAccess tenant accounts.",
+			"  - `access`   (Tier 0 or Tier 1): manage per-Workspace or per-Namespace tenant ServiceAccount/OIDC access.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -161,7 +161,7 @@ func newSuspendCmd(newSvc func() (*Service, error)) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "suspend [workspace]",
-		Short: "Suspend a Workspace or standalone NamespaceQueue/NamespaceQuota (-n <ns>)",
+		Short: "Suspend a Workspace (by name or -n <namespace>)",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -179,7 +179,7 @@ func newSuspendCmd(newSvc func() (*Service, error)) *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Target standalone Namespace (NamespaceQueue / NamespaceQuota) instead of a Workspace")
+	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Target Workspace-managed Namespace instead of a Workspace name")
 	cmd.Flags().BoolVar(&drain, "drain", false, "Set suspendPolicy=HoldAndDrain to evict running Kueue workloads")
 	return cmd
 }
@@ -188,7 +188,7 @@ func newResumeCmd(newSvc func() (*Service, error)) *cobra.Command {
 	var namespace string
 	cmd := &cobra.Command{
 		Use:   "resume [workspace]",
-		Short: "Resume a suspended Workspace or standalone NamespaceQueue/NamespaceQuota (-n <ns>)",
+		Short: "Resume a suspended Workspace (by name or -n <namespace>)",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -205,7 +205,7 @@ func newResumeCmd(newSvc func() (*Service, error)) *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Target standalone Namespace (NamespaceQueue / NamespaceQuota) instead of a Workspace")
+	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Target Workspace-managed Namespace instead of a Workspace name")
 	return cmd
 }
 
@@ -251,7 +251,7 @@ func newSimulateCmd(newSvc func() (*Service, error)) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "simulate --workspace <name> --gpu-model <model> [--rdma] [--guaranteed <n>]",
 		Short: "Read-only What-If projection of the cohort capacity impact of a guaranteed-GPU change",
-		Long: "Snapshot ResourcePools and NamespaceQueues, then project SchedulableGPUs, ReservedGPUs,\n" +
+		Long: "Snapshot ResourcePools and Workspaces, then project SchedulableGPUs, ReservedGPUs,\n" +
 			"HotSpareGPUs, SellableGuaranteeGPUs, and CohortPhase before and after the change.\n" +
 			"Zero cluster writes are performed.",
 		Args: cobra.NoArgs,
@@ -315,9 +315,9 @@ func newAuditCmd(newSvc func() (*Service, error)) *cobra.Command {
 	var format string
 	cmd := &cobra.Command{
 		Use:   "audit",
-		Short: "Export the cluster-wide compliance ledger for Workspaces and standalone Namespace* CRs",
-		Long: "Report isolation, Pod Security Admission level, guaranteed/Spot quota, expiry,\n" +
-			"NamespaceAccess subjects and TTLs, and abnormal conditions.",
+		Short: "Export the cluster-wide compliance ledger for Workspaces",
+		Long: "Report isolation, Pod Security Admission level, reserved/Spot quota, expiry,\n" +
+			"native Tier 2 access subjects and TTLs, and abnormal conditions.",
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			svc, err := newSvc()
@@ -481,7 +481,7 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 	return cmd
 }
 
-func validateAccessTargetFlags(ws, ns, explicitName string) (string, string, error) {
+func validateAccessTargetFlags(ws, ns string) (string, string, error) {
 	ws = strings.TrimSpace(ws)
 	ns = strings.TrimSpace(ns)
 	if ws != "" && ns != "" {
@@ -490,24 +490,13 @@ func validateAccessTargetFlags(ws, ns, explicitName string) (string, string, err
 	if ws == "" && ns == "" {
 		return "", "", errors.New("either --workspace or --namespace is required")
 	}
-	if ns != "" && strings.TrimSpace(explicitName) != "" {
-		return "", "", errors.New("--name is not supported with --namespace (NamespaceAccess derives ServiceAccount names canonically)")
-	}
 	return ws, ns, nil
-}
-
-func validateAccessKindFlag(kind, ns string) error {
-	if strings.TrimSpace(kind) != "" && ns == "" {
-		return errors.New("--kind is only supported with --namespace (NamespaceAccess)")
-	}
-	return nil
 }
 
 func newAccessSubjectActionCmd(
 	newSvc func() (*Service, error),
 	use, short string,
-	nsFn func(svc *Service, ctx context.Context, ns, kind, subject string) error,
-	wsFn func(svc *Service, ctx context.Context, ws, subject, saName string) error,
+	actionFn func(svc *Service, ctx context.Context, ws, ns, kind, subject, saName string) error,
 ) *cobra.Command {
 	var wsName, nsName, kind, saName string
 	cmd := &cobra.Command{
@@ -515,37 +504,31 @@ func newAccessSubjectActionCmd(
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			ws, ns, err := validateAccessTargetFlags(wsName, nsName, saName)
+			ws, ns, err := validateAccessTargetFlags(wsName, nsName)
 			if err != nil {
-				return err
-			}
-			if err := validateAccessKindFlag(kind, ns); err != nil {
 				return err
 			}
 			svc, err := newSvc()
 			if err != nil {
 				return err
 			}
-			if ns != "" {
-				return nsFn(svc, c.Context(), ns, kind, args[0])
-			}
-			return wsFn(svc, c.Context(), ws, args[0], saName)
+			return actionFn(svc, c.Context(), ws, ns, kind, args[0], saName)
 		},
 	}
 	cmd.Flags().StringVarP(&wsName, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	cmd.Flags().StringVarP(&nsName, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
-	cmd.Flags().StringVar(&kind, "kind", "", "Optional subject kind filter for --namespace: ServiceAccount | User | Group")
-	cmd.Flags().StringVar(&saName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
+	cmd.Flags().StringVarP(&nsName, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
+	cmd.Flags().StringVar(&kind, "kind", access.KindServiceAccount, "Subject kind: ServiceAccount | User | Group")
+	cmd.Flags().StringVar(&saName, "name", "", "Explicit ServiceAccount name override (ServiceAccount only)")
 	return cmd
 }
 
 func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "access",
-		Short: "Manage per-Workspace and declarative NamespaceAccess tenant accounts and kubeconfigs",
-		Long: "Manage Tier 2 tenant access credentials:\n" +
-			"  - `-w <workspace>`: imperative ServiceAccounts (wsa-*) in workspace-accounts.\n" +
-			"  - `-n <namespace>`: declarative subjects (ServiceAccount, OIDC User, Group) in NamespaceAccess/<namespace>.",
+		Short: "Manage per-Workspace and per-Namespace tenant accounts, OIDC bindings, and kubeconfigs",
+		Long: "Manage Tier 2 tenant access credentials using native ServiceAccounts, RoleBindings, and TokenRequests:\n" +
+			"  - `-w <workspace>`: target the Workspace's managed Namespace.\n" +
+			"  - `-n <namespace>`: target any Workspace-managed or access-enabled Namespace.",
 	}
 
 	var (
@@ -564,7 +547,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	)
 	createCmd := &cobra.Command{
 		Use:   "create <subject>",
-		Short: "Create or upsert a tenant account (-w <ws> imperative or -n <ns> declarative NamespaceAccess)",
+		Short: "Create or update a tenant access grant (ServiceAccount, OIDC User, or Group)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -589,14 +572,14 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		},
 	}
 	createCmd.Flags().StringVarP(&createWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	createCmd.Flags().StringVarP(&createNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
-	createCmd.Flags().StringVar(&createKind, "kind", v1.AccessSubjectKindServiceAccount, "Subject kind for --namespace: ServiceAccount | User | Group")
-	createCmd.Flags().StringVar(&createRole, "role", naming.AccessRoleRunner, "Tenant access role: runner | admin | view")
-	createCmd.Flags().StringVar(&createName, "name", "", "Explicit ServiceAccount name override (DNS-1123 label; --workspace only)")
-	createCmd.Flags().StringVar(&createDesc, "description", "", "Optional description recorded on the ServiceAccount (--workspace only)")
-	createCmd.Flags().StringVar(&createExpiresAt, "expires-at", "", "Optional RFC3339 expiration timestamp for --namespace (mutually exclusive with --ttl)")
-	createCmd.Flags().DurationVar(&createTTL, "ttl", 0, "Optional relative expiration duration from now for --namespace (mutually exclusive with --expires-at)")
-	createCmd.Flags().BoolVar(&createIssue, "issue", false, "Immediately issue a scoped kubeconfig after creating the account")
+	createCmd.Flags().StringVarP(&createNS, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
+	createCmd.Flags().StringVar(&createKind, "kind", access.KindServiceAccount, "Subject kind: ServiceAccount | User | Group")
+	createCmd.Flags().StringVar(&createRole, "role", naming.AccessRoleRunner, "Tenant access role: runner | edit | admin | view")
+	createCmd.Flags().StringVar(&createName, "name", "", "Explicit ServiceAccount name override (DNS-1123 label; ServiceAccount only)")
+	createCmd.Flags().StringVar(&createDesc, "description", "", "Optional description recorded on the ServiceAccount")
+	createCmd.Flags().StringVar(&createExpiresAt, "expires-at", "", "Optional RFC3339 expiration timestamp (mutually exclusive with --ttl)")
+	createCmd.Flags().DurationVar(&createTTL, "ttl", 0, "Optional relative expiration duration from now (mutually exclusive with --expires-at)")
+	createCmd.Flags().BoolVar(&createIssue, "issue", false, "Immediately issue a scoped kubeconfig after creating the ServiceAccount")
 	createCmd.Flags().DurationVar(&createDuration, "duration", DefaultTokenDuration, "Requested token lifetime (>= 10m; server cap still applies)")
 	createCmd.Flags().StringVarP(&createOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions)")
 	createCmd.Flags().BoolVar(&createStdout, "stdout", false, "Write kubeconfig to stdout")
@@ -607,7 +590,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	)
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List Tier 2 tenant accounts (Workspace or NamespaceAccess)",
+		Short: "List Tier 2 tenant accounts and OIDC RoleBindings",
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			svc, err := newSvc()
@@ -618,7 +601,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		},
 	}
 	listCmd.Flags().StringVarP(&listWS, "workspace", "w", "", "Filter by Workspace name")
-	listCmd.Flags().StringVarP(&listNS, "namespace", "n", "", "Filter by NamespaceAccess target Namespace")
+	listCmd.Flags().StringVarP(&listNS, "namespace", "n", "", "Filter by target Namespace")
 
 	var (
 		kcWS       string
@@ -630,7 +613,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	)
 	kubeconfigCmd := &cobra.Command{
 		Use:   "kubeconfig <subject>",
-		Short: "Issue a fresh scoped kubeconfig for a Tier 2 tenant account (-w <ws> or -n <ns>)",
+		Short: "Issue a fresh scoped kubeconfig for a Tier 2 tenant ServiceAccount (-w <ws> or -n <ns>)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -649,7 +632,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		},
 	}
 	kubeconfigCmd.Flags().StringVarP(&kcWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	kubeconfigCmd.Flags().StringVarP(&kcNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
+	kubeconfigCmd.Flags().StringVarP(&kcNS, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
 	kubeconfigCmd.Flags().StringVar(&kcName, "name", "", "Explicit ServiceAccount name override")
 	kubeconfigCmd.Flags().DurationVar(&kcDuration, "duration", DefaultTokenDuration, "Requested token lifetime (>= 10m; server cap still applies)")
 	kubeconfigCmd.Flags().StringVarP(&kcOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions)")
@@ -664,31 +647,25 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	)
 	setRoleCmd := &cobra.Command{
 		Use:   "set-role <subject>",
-		Short: "Change a tenant account's role (-w <ws> imperative or -n <ns> declarative NamespaceAccess)",
+		Short: "Change a tenant subject's role (-w <ws> or -n <ns>)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			ws, ns, err := validateAccessTargetFlags(setRoleWS, setRoleNS, setRoleName)
+			ws, ns, err := validateAccessTargetFlags(setRoleWS, setRoleNS)
 			if err != nil {
-				return err
-			}
-			if err := validateAccessKindFlag(setRoleKind, ns); err != nil {
 				return err
 			}
 			svc, err := newSvc()
 			if err != nil {
 				return err
 			}
-			if ns != "" {
-				return svc.SetNamespaceAccessRole(c.Context(), ns, setRoleKind, args[0], setRoleVal)
-			}
-			return svc.SetAccessRole(c.Context(), ws, args[0], setRoleName, setRoleVal)
+			return svc.SetAccessRole(c.Context(), ws, ns, setRoleKind, args[0], setRoleName, setRoleVal)
 		},
 	}
 	setRoleCmd.Flags().StringVarP(&setRoleWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	setRoleCmd.Flags().StringVarP(&setRoleNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
-	setRoleCmd.Flags().StringVar(&setRoleKind, "kind", "", "Optional subject kind filter for --namespace: ServiceAccount | User | Group")
-	setRoleCmd.Flags().StringVar(&setRoleName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
-	setRoleCmd.Flags().StringVar(&setRoleVal, "role", "", "New tenant access role: runner | admin | view (required)")
+	setRoleCmd.Flags().StringVarP(&setRoleNS, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
+	setRoleCmd.Flags().StringVar(&setRoleKind, "kind", access.KindServiceAccount, "Subject kind: ServiceAccount | User | Group")
+	setRoleCmd.Flags().StringVar(&setRoleName, "name", "", "Explicit ServiceAccount name override (ServiceAccount only)")
+	setRoleCmd.Flags().StringVar(&setRoleVal, "role", "", "New tenant access role: runner | edit | admin | view (required)")
 	_ = setRoleCmd.MarkFlagRequired("role")
 
 	var (
@@ -728,7 +705,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		},
 	}
 	execCmd.Flags().StringVarP(&execWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	execCmd.Flags().StringVarP(&execNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
+	execCmd.Flags().StringVarP(&execNS, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
 	execCmd.Flags().StringVar(&execName, "name", "", "Explicit ServiceAccount name override")
 	execCmd.Flags().DurationVar(&execDuration, "duration", DefaultExecDuration, "Requested ephemeral token lifetime (>= 10m)")
 
@@ -739,10 +716,10 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	)
 	revokeCmd := &cobra.Command{
 		Use:   "revoke <subject>",
-		Short: "Revoke all issued tokens (-w <ws> rotates SA UID; -n <ns> increments revokeNonce)",
+		Short: "Revoke all issued tokens by rotating the ServiceAccount UID (-w <ws> or -n <ns>)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			ws, ns, err := validateAccessTargetFlags(revokeWS, revokeNS, revokeName)
+			ws, ns, err := validateAccessTargetFlags(revokeWS, revokeNS)
 			if err != nil {
 				return err
 			}
@@ -750,47 +727,35 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if ns != "" {
-				return svc.RevokeNamespaceAccess(c.Context(), ns, args[0])
-			}
-			return svc.RevokeAccess(c.Context(), ws, args[0], revokeName)
+			return svc.RevokeAccess(c.Context(), ws, ns, args[0], revokeName)
 		},
 	}
 	revokeCmd.Flags().StringVarP(&revokeWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
-	revokeCmd.Flags().StringVarP(&revokeNS, "namespace", "n", "", "Target NamespaceAccess Namespace (mutually exclusive with --workspace)")
-	revokeCmd.Flags().StringVar(&revokeName, "name", "", "Explicit ServiceAccount name override (--workspace only)")
+	revokeCmd.Flags().StringVarP(&revokeNS, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
+	revokeCmd.Flags().StringVar(&revokeName, "name", "", "Explicit ServiceAccount name override")
 
 	suspendCmd := newAccessSubjectActionCmd(
 		newSvc,
 		"suspend <subject>",
-		"Suspend a tenant account (-w <ws> removes RoleBinding; -n <ns> sets suspended=true)",
-		func(svc *Service, ctx context.Context, ns, kind, subject string) error {
-			return svc.SuspendNamespaceAccess(ctx, ns, kind, subject)
-		},
-		func(svc *Service, ctx context.Context, ws, subject, saName string) error {
-			return svc.SuspendAccess(ctx, ws, subject, saName)
+		"Suspend a tenant ServiceAccount by removing its RoleBinding (-w <ws> or -n <ns>)",
+		func(svc *Service, ctx context.Context, ws, ns, kind, subject, saName string) error {
+			return svc.SuspendAccess(ctx, ws, ns, kind, subject, saName)
 		},
 	)
 	resumeCmd := newAccessSubjectActionCmd(
 		newSvc,
 		"resume <subject>",
-		"Resume a suspended tenant account (-w <ws> restores RoleBinding; -n <ns> sets suspended=false)",
-		func(svc *Service, ctx context.Context, ns, kind, subject string) error {
-			return svc.ResumeNamespaceAccess(ctx, ns, kind, subject)
-		},
-		func(svc *Service, ctx context.Context, ws, subject, saName string) error {
-			return svc.ResumeAccess(ctx, ws, subject, saName)
+		"Resume a suspended tenant ServiceAccount by restoring its RoleBinding (-w <ws> or -n <ns>)",
+		func(svc *Service, ctx context.Context, ws, ns, kind, subject, saName string) error {
+			return svc.ResumeAccess(ctx, ws, ns, kind, subject, saName)
 		},
 	)
 	deleteCmd := newAccessSubjectActionCmd(
 		newSvc,
 		"delete <subject>",
-		"Delete a tenant account (-w <ws> deletes SA+RoleBinding; -n <ns> removes subject from NamespaceAccess)",
-		func(svc *Service, ctx context.Context, ns, kind, subject string) error {
-			return svc.DeleteNamespaceAccess(ctx, ns, kind, subject)
-		},
-		func(svc *Service, ctx context.Context, ws, subject, saName string) error {
-			return svc.DeleteAccess(ctx, ws, subject, saName)
+		"Delete a tenant access grant (-w <ws> or -n <ns>)",
+		func(svc *Service, ctx context.Context, ws, ns, kind, subject, saName string) error {
+			return svc.DeleteAccess(ctx, ws, ns, kind, subject, saName)
 		},
 	)
 

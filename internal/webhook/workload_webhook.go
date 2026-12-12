@@ -509,12 +509,21 @@ func (m *WorkloadMutator) prepareTopLevelQueue(
 	}
 	effectiveQueue := workloadEffectiveQueueEnv(env, cronMeta)
 	injectQueueDefaults := effectiveQueue != "" && req.Operation != admissionv1.Update
-	if injectQueueDefaults && effectiveQueue == naming.SpotQueueName {
-		if env.Metadata.Labels[naming.LabelQueueClass] != queueClassSpot {
+	if injectQueueDefaults {
+		var qc string
+		switch effectiveQueue {
+		case naming.ReservedQueueName:
+			qc = naming.QueueClassReserved
+		case naming.OndemandQueueName:
+			qc = naming.QueueClassOnDemand
+		case naming.SpotQueueName:
+			qc = naming.QueueClassSpot
+		}
+		if qc != "" && env.Metadata.Labels[naming.LabelQueueClass] != qc {
 			if env.Metadata.Labels == nil {
 				env.Metadata.Labels = map[string]string{}
 			}
-			env.Metadata.Labels[naming.LabelQueueClass] = queueClassSpot
+			env.Metadata.Labels[naming.LabelQueueClass] = qc
 		}
 	}
 	if err := m.applyWorkloadMaxExecTime(

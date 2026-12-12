@@ -216,85 +216,102 @@ var _ = Describe("ResourcePool CRD validation", func() {
 	})
 })
 
-var _ = Describe("Modular Namespace CRD CEL validation", func() {
-	It("validates NamespaceNetwork gatewayAccessMode and DenyAll rules", func() {
+var _ = Describe("Consolidated Workspace CRD CEL validation", func() {
+	It("validates Workspace.spec.network gatewayAccessMode and DenyAll rules", func() {
 		ded := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceNetwork",
+			"kind":       "Workspace",
 			"metadata":   map[string]any{"name": "cel-net-ded"},
-			"spec":       map[string]any{"gatewayAccessMode": "Dedicated"},
+			"spec": map[string]any{
+				"network": map[string]any{"gatewayAccessMode": "Dedicated"},
+			},
 		}}
 		Expect(k8sClient.Create(ctx, ded)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ded) })
 
 		denyWithAllow := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceNetwork",
+			"kind":       "Workspace",
 			"metadata":   map[string]any{"name": "cel-net-deny"},
 			"spec": map[string]any{
-				"egressMode":       "DenyAll",
-				"egressAllowCIDRs": []any{"10.0.0.0/8"},
+				"network": map[string]any{
+					"egressMode":       "DenyAll",
+					"egressAllowCIDRs": []any{"10.0.0.0/8"},
+				},
 			},
 		}}
 		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, denyWithAllow))).To(BeTrue())
 	})
 
-	It("validates NamespaceQueue defaultQueue and dual-queue enable rules", func() {
+	It("validates three-tier Workspace.spec.compute defaultQueue and queue enable rules", func() {
 		badDefault := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceQueue",
-			"metadata":   map[string]any{"name": "cel-nq-bad-default"},
+			"kind":       "Workspace",
+			"metadata":   map[string]any{"name": "cel-q-bad-default"},
 			"spec": map[string]any{
-				"ondemandEnabled": false,
-				"defaultQueue":    "ondemand",
+				"compute": map[string]any{
+					"ondemand":     map[string]any{"enabled": false},
+					"defaultQueue": "ondemand",
+				},
 			},
 		}}
 		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badDefault))).To(BeTrue())
 
-		bothOff := &unstructured.Unstructured{Object: map[string]any{
+		badReservedDefault := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceQueue",
-			"metadata":   map[string]any{"name": "cel-nq-both-off"},
+			"kind":       "Workspace",
+			"metadata":   map[string]any{"name": "cel-q-bad-res-default"},
 			"spec": map[string]any{
-				"ondemandEnabled": false,
-				"spot":            map[string]any{"enabled": false},
+				"compute": map[string]any{
+					"defaultQueue": "reserved",
+				},
 			},
 		}}
-		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, bothOff))).To(BeTrue())
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badReservedDefault))).To(BeTrue())
+
+		allOff := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "workspace.scclabs.dev/v1alpha1",
+			"kind":       "Workspace",
+			"metadata":   map[string]any{"name": "cel-q-all-off"},
+			"spec": map[string]any{
+				"compute": map[string]any{
+					"reserved": map[string]any{"enabled": false},
+					"ondemand": map[string]any{"enabled": false},
+					"spot":     map[string]any{"enabled": false},
+				},
+			},
+		}}
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, allOff))).To(BeTrue())
 
 		badEnum := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceQueue",
-			"metadata":   map[string]any{"name": "cel-nq-bad-enum"},
+			"kind":       "Workspace",
+			"metadata":   map[string]any{"name": "cel-q-bad-enum"},
 			"spec": map[string]any{
-				"defaultQueue": "custom",
+				"compute": map[string]any{
+					"defaultQueue": "custom",
+				},
 			},
 		}}
 		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badEnum))).To(BeTrue())
-	})
 
-	It("enforces monotonic revokeNonce on NamespaceAccess", func() {
-		na := &unstructured.Unstructured{Object: map[string]any{
+		reservedOnlyOK := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceAccess",
-			"metadata":   map[string]any{"name": "cel-acc-mono"},
+			"kind":       "Workspace",
+			"metadata":   map[string]any{"name": "cel-q-reserved-only"},
 			"spec": map[string]any{
-				"subjects": []any{map[string]any{"name": "alice", "role": "runner", "revokeNonce": int64(2)}},
+				"compute": map[string]any{
+					"defaultQueue": "reserved",
+					"reserved": map[string]any{
+						"quotas": []any{map[string]any{"gpuModel": "h800", "gpus": int64(8)}},
+					},
+					"ondemand": map[string]any{"enabled": false},
+					"spot":     map[string]any{"enabled": false},
+				},
 			},
 		}}
-		Expect(k8sClient.Create(ctx, na)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, na) })
-
-		Eventually(func(g Gomega) {
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "cel-acc-mono"}, na)).To(Succeed())
-			down := na.DeepCopy()
-			g.Expect(unstructured.SetNestedSlice(down.Object, []any{
-				map[string]any{"name": "alice", "role": "runner", "revokeNonce": int64(1)},
-			}, "spec", "subjects")).To(Succeed())
-			err := k8sClient.Update(ctx, down)
-			g.Expect(apierrors.IsConflict(err)).To(BeFalse())
-			g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected CEL Invalid error, got %v", err)
-		}).Should(Succeed())
+		Expect(k8sClient.Create(ctx, reservedOnlyOK)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, reservedOnlyOK) })
 	})
 
 	It("keeps Workspace spec.adoptExistingNamespace immutable", func() {
@@ -319,16 +336,18 @@ var _ = Describe("Modular Namespace CRD CEL validation", func() {
 })
 
 var _ = Describe("v0.24.0 CRD CEL validation", func() {
-	It("forbids guarantees when ondemandEnabled is false on both Workspace and NamespaceQueue (B1)", func() {
+	It("forbids reserved.quotas when reserved.enabled is false on Workspace", func() {
 		badWS := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
 			"kind":       "Workspace",
-			"metadata":   map[string]any{"name": "cel-b1-ws-bad"},
+			"metadata":   map[string]any{"name": "cel-res-disabled-quotas"},
 			"spec": map[string]any{
 				"compute": map[string]any{
-					"ondemandEnabled": false,
-					"guarantees": []any{
-						map[string]any{"gpuModel": "h800", "guaranteedGPUs": int64(8)},
+					"reserved": map[string]any{
+						"enabled": false,
+						"quotas": []any{
+							map[string]any{"gpuModel": "h800", "gpus": int64(8)},
+						},
 					},
 				},
 			},
@@ -336,35 +355,23 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 		err := k8sClient.Create(ctx, badWS)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got %v", err)
 
-		badNQ := &unstructured.Unstructured{Object: map[string]any{
+		// Spot-only without reserved/ondemand is allowed.
+		okWS := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceQueue",
-			"metadata":   map[string]any{"name": "cel-b1-nq-bad"},
+			"kind":       "Workspace",
+			"metadata":   map[string]any{"name": "cel-spot-only-ok"},
 			"spec": map[string]any{
-				"ondemandEnabled": false,
-				"guarantees": []any{
-					map[string]any{"gpuModel": "h800", "guaranteedGPUs": int64(4)},
+				"compute": map[string]any{
+					"ondemand":     map[string]any{"enabled": false},
+					"defaultQueue": "spot",
 				},
 			},
 		}}
-		err = k8sClient.Create(ctx, badNQ)
-		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got %v", err)
-
-		// Spot-only without guarantees is allowed.
-		okNQ := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceQueue",
-			"metadata":   map[string]any{"name": "cel-b1-nq-ok"},
-			"spec": map[string]any{
-				"ondemandEnabled": false,
-				"defaultQueue":    "spot",
-			},
-		}}
-		Expect(k8sClient.Create(ctx, okNQ)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, okNQ) })
+		Expect(k8sClient.Create(ctx, okWS)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, okWS) })
 	})
 
-	It("validates Kueue advanced compute fields on Workspace and NamespaceQueue", func() {
+	It("validates Kueue advanced compute fields on Workspace", func() {
 		validWS := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
 			"kind":       "Workspace",
@@ -376,6 +383,13 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 					"fairSharingWeight": int64(100),
 					"cohort":            "dept-nlp",
 					"maxExecutionTime":  "24h",
+					"reserved": map[string]any{
+						"maxExecutionTime": "48h",
+						"quotas":           []any{map[string]any{"gpuModel": "h800", "gpus": int64(8)}},
+					},
+					"ondemand": map[string]any{
+						"maxExecutionTime": "12h",
+					},
 					"spot": map[string]any{
 						"maxExecutionTime": "4h",
 					},
@@ -384,23 +398,6 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 		}}
 		Expect(k8sClient.Create(ctx, validWS)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, validWS) })
-
-		validNQ := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceQueue",
-			"metadata":   map[string]any{"name": "cel-kueue-nq-ok"},
-			"spec": map[string]any{
-				"suspendPolicy":     "HoldAndDrain",
-				"fairSharingWeight": int64(10000),
-				"cohort":            "dept-vision",
-				"maxExecutionTime":  "12h",
-				"spot": map[string]any{
-					"maxExecutionTime": "2h",
-				},
-			},
-		}}
-		Expect(k8sClient.Create(ctx, validNQ)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, validNQ) })
 
 		for name, spec := range map[string]map[string]any{
 			"cel-kueue-bad-sp":       {"suspendPolicy": "EvictNow"},
@@ -411,6 +408,8 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 			"cel-kueue-exec-zero":    {"compute": map[string]any{"maxExecutionTime": "0s"}},
 			"cel-kueue-exec-neg":     {"compute": map[string]any{"maxExecutionTime": "-5m"}},
 			"cel-kueue-exec-subsec":  {"compute": map[string]any{"maxExecutionTime": "500ms"}},
+			"cel-kueue-res-exec-0s":  {"compute": map[string]any{"reserved": map[string]any{"maxExecutionTime": "0s"}}},
+			"cel-kueue-od-exec-0s":   {"compute": map[string]any{"ondemand": map[string]any{"maxExecutionTime": "0s"}}},
 			"cel-kueue-spot-exec-0s": {"compute": map[string]any{"spot": map[string]any{"maxExecutionTime": "0s"}}},
 		} {
 			u := &unstructured.Unstructured{Object: map[string]any{
@@ -422,14 +421,6 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 			err := k8sClient.Create(ctx, u)
 			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "case %s: got %v", name, err)
 		}
-
-		badNQCohort := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceQueue",
-			"metadata":   map[string]any{"name": "cel-nq-root-cohort"},
-			"spec":       map[string]any{"cohort": "root-gpu-pool"},
-		}}
-		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badNQCohort))).To(BeTrue())
 	})
 
 	It("validates ResourcePool topologyName and topologyLevels", func() {
@@ -464,72 +455,6 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 		}
 	})
 
-	It("validates OIDC User/Group subjects, expiresAt, and Workspace.spec.access", func() {
-		na := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceAccess",
-			"metadata":   map[string]any{"name": "cel-acc-oidc-ok"},
-			"spec": map[string]any{
-				"subjects": []any{
-					map[string]any{"name": "ci-bot", "role": "runner", "expiresAt": "2099-01-01T00:00:00Z"},
-					map[string]any{"kind": "User", "name": "alice@example.com", "role": "admin"},
-					map[string]any{"kind": "Group", "name": "oidc:team/ml-admins", "role": "view"},
-				},
-			},
-		}}
-		Expect(k8sClient.Create(ctx, na)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, na) })
-
-		for name, subj := range map[string]map[string]any{
-			"cel-acc-sa-email":     {"name": "alice@example.com", "role": "runner"},
-			"cel-acc-sa-upper":     {"kind": "ServiceAccount", "name": "Alice", "role": "runner"},
-			"cel-acc-user-space":   {"kind": "User", "name": "alice smith", "role": "runner"},
-			"cel-acc-user-system":  {"kind": "User", "name": "system:admin", "role": "admin"},
-			"cel-acc-group-system": {"kind": "Group", "name": "system:masters", "role": "admin"},
-			"cel-acc-group-auth":   {"kind": "Group", "name": "system:authenticated", "role": "view"},
-			"cel-acc-user-nonce":   {"kind": "User", "name": "alice@example.com", "revokeNonce": int64(1)},
-			"cel-acc-group-nonce":  {"kind": "Group", "name": "oidc:ml-team", "revokeNonce": int64(2)},
-			"cel-acc-invalid-kind": {"kind": "Bot", "name": "bot-1"},
-		} {
-			u := &unstructured.Unstructured{Object: map[string]any{
-				"apiVersion": "workspace.scclabs.dev/v1alpha1",
-				"kind":       "NamespaceAccess",
-				"metadata":   map[string]any{"name": name},
-				"spec":       map[string]any{"subjects": []any{subj}},
-			}}
-			err := k8sClient.Create(ctx, u)
-			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "case %s: got %v", name, err)
-		}
-
-		// Workspace.spec.access embeds NamespaceAccessSpec cleanly and enforces monotonic revokeNonce.
-		ws := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "Workspace",
-			"metadata":   map[string]any{"name": "cel-ws-access-ok"},
-			"spec": map[string]any{
-				"access": map[string]any{
-					"subjects": []any{
-						map[string]any{"name": "alice", "role": "admin", "revokeNonce": int64(2)},
-						map[string]any{"kind": "User", "name": "bob@example.com", "role": "runner"},
-					},
-				},
-			},
-		}}
-		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ws) })
-
-		Eventually(func(g Gomega) {
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "cel-ws-access-ok"}, ws)).To(Succeed())
-			down := ws.DeepCopy()
-			g.Expect(unstructured.SetNestedSlice(down.Object, []any{
-				map[string]any{"name": "alice", "role": "admin", "revokeNonce": int64(1)},
-			}, "spec", "access", "subjects")).To(Succeed())
-			err := k8sClient.Update(ctx, down)
-			g.Expect(apierrors.IsConflict(err)).To(BeFalse())
-			g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected CEL Invalid error, got %v", err)
-		}).Should(Succeed())
-	})
-
 	It("validates namespaceMetadata reserved keys, network allowNamespaces, and quota limitRange", func() {
 		validWS := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "workspace.scclabs.dev/v1alpha1",
@@ -558,18 +483,6 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 		}}
 		Expect(k8sClient.Create(ctx, validWS)).To(Succeed())
 		DeferCleanup(func() { _ = k8sClient.Delete(ctx, validWS) })
-
-		validNN := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceNetwork",
-			"metadata":   map[string]any{"name": "cel-nn-allow-ns"},
-			"spec": map[string]any{
-				"ingressAllowNamespaces": []any{"monitoring"},
-				"egressAllowNamespaces":  []any{"shared-db"},
-			},
-		}}
-		Expect(k8sClient.Create(ctx, validNN)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, validNN) })
 
 		for name, metaSpec := range map[string]map[string]any{
 			"cel-meta-ws-lbl":     {"labels": map[string]any{"workspace.scclabs.dev/name": "spoof"}},
@@ -608,7 +521,7 @@ var _ = Describe("v0.24.0 CRD CEL validation", func() {
 		} {
 			u := &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "workspace.scclabs.dev/v1alpha1",
-				"kind":       "NamespaceQuota",
+				"kind":       "Workspace",
 				"metadata":   map[string]any{"name": name},
 				"spec":       map[string]any{"quota": map[string]any{"limitRange": lr}},
 			}}

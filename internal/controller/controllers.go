@@ -41,7 +41,6 @@ const (
 	NameNetwork      = "network"
 	NameQuota        = "quota"
 	NameQueue        = "queue"
-	NameAccess       = "access"
 	NameStorage      = "storage"
 	NameSync         = "sync"
 
@@ -57,7 +56,6 @@ var allControllerNames = []string{
 	NameNetwork,
 	NameQuota,
 	NameQueue,
-	NameAccess,
 	NameStorage,
 	NameSync,
 }
@@ -111,14 +109,6 @@ func ParseControllers(raw string, flagSet, enableResourcePool bool) (map[string]
 		}
 		enabled[name] = true
 	}
-	if enabled[NameWorkspace] {
-		// Workspace is a composite controller delegating network, quota, queue,
-		// and storage reconciliation to the corresponding atomic Namespace* controllers.
-		enabled[NameNetwork] = true
-		enabled[NameQuota] = true
-		enabled[NameQueue] = true
-		enabled[NameStorage] = true
-	}
 	if !enableResourcePool {
 		enabled[NameResourcePool] = false
 	}
@@ -165,7 +155,7 @@ func BuildManagerCacheOptions(
 			Transform: stripStatus,
 		}
 	}
-	if enabledControllers[NameWorkspace] || enabledControllers[NameAccess] {
+	if enabledControllers[NameWorkspace] {
 		byObject[&rbacv1.RoleBinding{}] = managed
 	}
 	if enabledControllers[NameStorage] || enabledControllers[NameWorkspace] {
@@ -179,13 +169,10 @@ func BuildManagerCacheOptions(
 	}
 
 	// Only identity ServiceAccounts are watched: platform-manager accounts
-	// (workspace-managers) and NamespaceAccess-managed tenant accounts (workspace-accounts).
+	// (workspace-managers).
 	saNamespaces := map[string]cache.Config{}
 	if enabledControllers[NameWorkspace] && managersNamespace != "" {
 		saNamespaces[managersNamespace] = cache.Config{}
-	}
-	if enabledControllers[NameAccess] && accountsNamespace != "" {
-		saNamespaces[accountsNamespace] = cache.Config{}
 	}
 	if len(saNamespaces) > 0 {
 		byObject[&corev1.ServiceAccount{}] = cache.ByObject{Namespaces: saNamespaces}

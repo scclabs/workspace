@@ -31,17 +31,16 @@ const (
 )
 
 var (
-	poolLabels         = []string{labelPool}
-	quotaLabels        = []string{labelWorkspace, labelFamily}
-	workspaceLabels    = []string{labelWorkspace}
-	phaseLabels        = []string{labelPhase}
-	flavorLabels       = []string{labelFlavor}
-	namespaceLabels    = []string{labelNamespace}
-	queueAllocLabels   = []string{labelNamespace, labelFamily, labelQueueClass}
-	webhookLabels      = []string{labelWebhook, labelResult, labelReason}
-	modularReadyLabels = []string{labelKind, labelName}
-	expiredLabels      = []string{labelWorkspace, labelStage}
-	gpuSecondsLabels   = []string{labelWorkspace, labelFamily, labelQueueClass, labelCostCenter}
+	poolLabels       = []string{labelPool}
+	quotaLabels      = []string{labelWorkspace, labelFamily}
+	workspaceLabels  = []string{labelWorkspace}
+	phaseLabels      = []string{labelPhase}
+	flavorLabels     = []string{labelFlavor}
+	namespaceLabels  = []string{labelNamespace}
+	queueAllocLabels = []string{labelNamespace, labelFamily, labelQueueClass}
+	webhookLabels    = []string{labelWebhook, labelResult, labelReason}
+	expiredLabels    = []string{labelWorkspace, labelStage}
+	gpuSecondsLabels = []string{labelWorkspace, labelFamily, labelQueueClass, labelCostCenter}
 
 	cohortPhases = []string{"Ready", "Degraded", "Oversubscribed"}
 )
@@ -179,11 +178,6 @@ var (
 		Help: "Total admission webhook decisions by webhook, result, and reason.",
 	}, webhookLabels)
 
-	modularReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "workspace_modular_ready",
-		Help: "Whether a modular Namespace* CR is Ready (1) or not (0).",
-	}, modularReadyLabels)
-
 	compactCardinality atomic.Bool
 
 	cohortMu          sync.Mutex
@@ -219,7 +213,6 @@ func init() {
 		queueReady,
 		queueSuspended,
 		webhookAdmissionsTotal,
-		modularReady,
 	)
 }
 
@@ -490,14 +483,4 @@ func DeleteNamespaceQueue(namespace string) {
 // ObserveWebhookAdmission increments the webhook admission decision counter.
 func ObserveWebhookAdmission(webhook, result, reason string) {
 	webhookAdmissionsTotal.WithLabelValues(webhook, result, reason).Inc()
-}
-
-// ObserveModularReady records the Ready status (1 or 0) for a modular Namespace* CR.
-func ObserveModularReady(kind, name string, ready bool) {
-	modularReady.WithLabelValues(kind, name).Set(boolGauge(ready))
-}
-
-// DeleteModularReady removes readiness metrics for a deleted modular Namespace* CR.
-func DeleteModularReady(kind, name string) {
-	modularReady.DeleteLabelValues(kind, name)
 }

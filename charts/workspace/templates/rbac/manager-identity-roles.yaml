@@ -1,16 +1,14 @@
 {{- $ws := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
-{{- $acc := eq (include "workspace.controllerEnabled" (dict "name" "access" "context" .)) "true" }}
 {{- $mgr := .Values.manager | default dict }}
 {{- $id := .Values.identity | default dict }}
 {{- $rbac := .Values.rbac | default dict }}
 {{- $ext := $rbac.externalAccessRoles | default dict }}
 {{- $pc := $rbac.platformClient | default dict }}
-{{- if and (or (not (hasKey $mgr "enabled")) $mgr.enabled) (or $acc (and $ws (or $id.enabled $ext.enabled $pc.enabled))) }}
+{{- if and (or (not (hasKey $mgr "enabled")) $mgr.enabled) (and $ws (or $id.enabled $ext.enabled $pc.enabled)) }}
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
-# Scoped Role in {{ $accountsNS }} allowing the controller-manager to manage
-# Tier 2 tenant ServiceAccounts (and optional delegated issuer roles when
-# controllers.access=true) without granting cluster-wide ServiceAccount delete
-# or serviceaccounts/token permissions.
+# Scoped Role in {{ $accountsNS }} allowing the controller-manager to clean up
+# and freeze/unfreeze Tier 2 tenant ServiceAccounts without granting cluster-wide
+# ServiceAccount delete or serviceaccounts/token permissions.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -31,32 +29,8 @@ rules:
   - list
   - watch
   - delete
-  {{- if $acc }}
-  - create
-  - update
   - patch
-  {{- end }}
-{{- if $acc }}
-- apiGroups:
-  - ""
-  resources:
-  - serviceaccounts/token
-  verbs:
-  - create
-- apiGroups:
-  - rbac.authorization.k8s.io
-  resources:
-  - roles
-  - rolebindings
-  verbs:
-  - get
-  - list
-  - watch
-  - create
   - update
-  - patch
-  - delete
-{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

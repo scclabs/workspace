@@ -61,96 +61,6 @@ spec:
           spec:
             description: spec defines the desired state of Workspace
             properties:
-              access:
-                description: |-
-                  access optionally declares Tier 2 tenant subjects (ServiceAccounts, OIDC Users,
-                  and Groups) and delegated token issuance projected to a Workspace-owned NamespaceAccess.
-                properties:
-                  delegateIssuance:
-                    description: |-
-                      delegateIssuance, when true, grants active role=admin accounts in this Namespace permission
-                      to create TokenRequests in accountsNamespace strictly for this Namespace's wsn-* ServiceAccounts.
-                    type: boolean
-                  subjects:
-                    description: |-
-                      subjects declares the Tier 2 tenant ServiceAccounts, OIDC Users, and Groups bound for this Namespace.
-                      Entries are keyed by name for Server-Side Apply compatibility.
-                    items:
-                      description: |-
-                        NamespaceAccessSubject declares one Tier 2 tenant subject (ServiceAccount, User, or Group)
-                        scoped to a Namespace.
-                      properties:
-                        expiresAt:
-                          description: |-
-                            expiresAt optionally sets an expiration timestamp after which this subject's RoleBinding
-                            is revoked and its status state becomes Expired.
-                          format: date-time
-                          type: string
-                        kind:
-                          default: ServiceAccount
-                          description: 'kind selects the RBAC subject kind: ServiceAccount
-                            (default), User, or Group.'
-                          enum:
-                          - ServiceAccount
-                          - User
-                          - Group
-                          type: string
-                        name:
-                          description: name is the logical subject identifier (e.g.
-                            "alice", "ci-bot", "alice@example.com", or "oidc:ml-team").
-                          maxLength: 253
-                          minLength: 1
-                          pattern: ^[^[:space:][:cntrl:]]+$
-                          type: string
-                        revokeNonce:
-                          description: |-
-                            revokeNonce triggers ServiceAccount UID rotation (invalidating all previously issued JWTs)
-                            whenever incremented above status.accounts[].observedRevokeNonce. Only valid when kind is ServiceAccount.
-                          format: int64
-                          minimum: 0
-                          type: integer
-                        role:
-                          default: runner
-                          description: 'role selects the tenant ClusterRole bound
-                            in the target Namespace: runner (default), admin, or view.'
-                          enum:
-                          - runner
-                          - admin
-                          - view
-                          type: string
-                        suspended:
-                          description: suspended removes the target Namespace RoleBinding
-                            (immediate 403) without deleting the ServiceAccount.
-                          type: boolean
-                      required:
-                      - name
-                      type: object
-                      x-kubernetes-validations:
-                      - message: revokeNonce must be monotonically non-decreasing
-                        rule: '(!has(self.revokeNonce) ? 0 : self.revokeNonce) >=
-                          (!has(oldSelf.revokeNonce) ? 0 : oldSelf.revokeNonce)'
-                      - message: ServiceAccount subject name must be <= 63 chars matching
-                          ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$; User/Group name must
-                          be non-empty without whitespace
-                        rule: '(!has(self.kind) || size(self.kind) == 0 || self.kind
-                          == ''ServiceAccount'') ? (size(self.name) <= 63 && self.name.matches(''^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$''))
-                          : (size(self.name) > 0 && !self.name.contains('' ''))'
-                      - message: revokeNonce is only supported for ServiceAccount
-                          subjects
-                        rule: (!has(self.kind) || size(self.kind) == 0 || self.kind
-                          == 'ServiceAccount') || (!has(self.revokeNonce) || self.revokeNonce
-                          == 0)
-                      - message: User and Group subject names must not start with
-                          reserved 'system:' or 'kubeadm:' prefix
-                        rule: (!has(self.kind) || size(self.kind) == 0 || self.kind
-                          == 'ServiceAccount') || (!self.name.startsWith('system:')
-                          && !self.name.startsWith('kubeadm:'))
-                    maxItems: 128
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - name
-                    x-kubernetes-list-type: map
-                type: object
               adoptExistingNamespace:
                 description: |-
                   adoptExistingNamespace explicitly permits adopting a pre-existing Namespace
@@ -160,8 +70,9 @@ spec:
                   Immutable once set.
                 type: boolean
               compute:
-                description: 'compute groups Kueue queue configuration: guarantees
-                  and spot.'
+                description: |-
+                  compute optionally configures Kueue three-tier queues: reserved, ondemand, and spot.
+                  Nil disables Kueue queue projection for this workspace.
                 properties:
                   cohort:
                     description: |-
@@ -193,9 +104,11 @@ spec:
                   defaultQueue:
                     description: |-
                       defaultQueue selects the LocalQueue automatically injected onto workloads
-                      that omit kueue.x-k8s.io/queue-name ("ondemand" or "spot").
-                      Empty inherits platform compute.defaultQueue (or falls back to the enabled queue).
+                      that omit kueue.x-k8s.io/queue-name ("reserved", "ondemand", or "spot").
+                      Empty inherits platform compute.defaultQueue (if enabled) or falls back to
+                      reserved -> ondemand -> spot.
                     enum:
+                    - reserved
                     - ondemand
                     - spot
                     type: string
@@ -207,109 +120,155 @@ spec:
                     maximum: 10000
                     minimum: 1
                     type: integer
-                  guarantees:
-                    description: |-
-                      guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
-                      and lending limits in the shared compute cohort. Entries are keyed by
-                      (gpuModel, rdma); keep them unique. GPU families omitted here default to
-                      borrowingLimit=0 on the ondemand queue (opportunistic usage must use spot).
-                    items:
-                      description: |-
-                        WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
-                        accelerator family inside the shared compute cohort.
-                      properties:
-                        borrowLimitGPUs:
-                          description: borrowLimitGPUs caps additional GPUs borrowed
-                            from the shared cohort (nil = unlimited, 0 = forbid borrowing).
-                          format: int32
-                          minimum: 0
-                          type: integer
-                        gpuModel:
-                          description: gpuModel is the normalized accelerator family
-                            slug (e.g. "h800", "5090", "cpu").
-                          minLength: 1
-                          type: string
-                        guaranteedGPUs:
-                          description: guaranteedGPUs is the logical nominalQuota
-                            protected from eviction (0 = pure elastic).
-                          format: int32
-                          minimum: 0
-                          type: integer
-                        lendingLimitGPUs:
-                          description: lendingLimitGPUs caps how many idle guaranteed
-                            GPUs may be lent out (nil = full lending, 0 = exclusive).
-                          format: int32
-                          minimum: 0
-                          type: integer
-                        rdma:
-                          description: rdma distinguishes RDMA-capable fabric nodes
-                            from non-RDMA nodes.
-                          type: boolean
-                      required:
-                      - gpuModel
-                      type: object
-                    maxItems: 32
-                    type: array
-                    x-kubernetes-list-type: atomic
                   instanceTypePolicy:
                     description: |-
                       instanceTypePolicy controls whether workloads in this workspace must resolve an
                       InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
-                      Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
+                      Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict",
+                      or "Optional" when adoptExistingNamespace is true).
                     enum:
                     - Strict
                     - Optional
                     type: string
                   maxExecutionTime:
                     description: |-
-                      maxExecutionTime optionally sets the default maximum workload execution time for the
-                      ondemand queue (and fallback for spot when spot.maxExecutionTime is unset).
+                      maxExecutionTime optionally sets the fallback default and upper-bound maximum workload
+                      execution time for queues that do not declare their own maxExecutionTime.
                     type: string
-                  ondemandEnabled:
-                    description: |-
-                      ondemandEnabled controls whether this workspace receives a managed "ondemand" queue.
-                      When nil, inherits platform compute.ondemandEnabled (defaults to true; false on tidal/spot-only clusters).
-                    type: boolean
-                  spot:
-                    description: spot configures opportunistic Spot queue caps per
-                      hardware family.
+                  ondemand:
+                    description: ondemand configures the post-paid full-price elastic
+                      queue ("ondemand").
                     properties:
                       borrowLimitByFamily:
                         additionalProperties:
                           format: int32
                           type: integer
-                        description: 'borrowLimitByFamily caps simultaneous Spot GPUs
-                          per hardware family key (e.g. "h800-rdma": 32).'
+                        description: |-
+                          borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
+                          Omitted families default to unlimited borrowing up to cohort capacity; 0 forbids borrowing.
                         type: object
                       enabled:
-                        description: enabled controls whether the namespace receives
-                          a managed "spot" queue (defaults to true).
+                        description: |-
+                          enabled controls whether the namespace receives this managed elastic queue.
+                          When nil, inherits platform compute defaults (default true).
                         type: boolean
                       maxExecutionTime:
                         description: |-
-                          maxExecutionTime optionally sets the default maximum workload execution time for the spot queue
-                          (projected to workloads via kueue.x-k8s.io/max-exec-time-seconds when omitted).
+                          maxExecutionTime optionally sets the default and upper-bound maximum workload
+                          execution time for this elastic queue.
                         type: string
                     type: object
                     x-kubernetes-validations:
-                    - message: spot.maxExecutionTime must be a positive duration of
-                        at least 1s
+                    - message: elastic queue maxExecutionTime must be a positive duration
+                        of at least 1s
+                      rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                        >= duration(''1s'')'
+                  reserved:
+                    description: reserved configures the pre-paid guaranteed queue
+                      ("reserved").
+                    properties:
+                      enabled:
+                        description: |-
+                          enabled controls whether this workspace receives a managed "reserved" queue.
+                          When nil, defaults to true whenever quotas is non-empty, and false otherwise.
+                        type: boolean
+                      maxExecutionTime:
+                        description: |-
+                          maxExecutionTime optionally sets the default and upper-bound maximum workload
+                          execution time for the reserved queue.
+                        type: string
+                      quotas:
+                        description: |-
+                          quotas declares per-accelerator pre-paid guaranteed GPUs and optional lending limits.
+                          Entries are keyed by (gpuModel, rdma); keep them unique.
+                        items:
+                          description: |-
+                            WorkspaceReservedQuota declares pre-paid guaranteed GPU capacity for one
+                            accelerator family inside the shared compute cohort. Reserved queues always
+                            project borrowingLimit=0 so pre-paid workloads never spill into post-paid capacity.
+                          properties:
+                            gpuModel:
+                              description: gpuModel is the normalized accelerator
+                                family slug (e.g. "h800", "5090", "cpu").
+                              minLength: 1
+                              type: string
+                            gpus:
+                              description: gpus is the pre-paid nominalQuota protected
+                                from eviction.
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            lendingLimitGPUs:
+                              description: lendingLimitGPUs caps how many idle reserved
+                                GPUs may be lent out (nil = full lending, 0 = exclusive).
+                              format: int32
+                              minimum: 0
+                              type: integer
+                            rdma:
+                              description: rdma distinguishes RDMA-capable fabric
+                                nodes from non-RDMA nodes.
+                              type: boolean
+                          required:
+                          - gpuModel
+                          - gpus
+                          type: object
+                        maxItems: 32
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
+                    x-kubernetes-validations:
+                    - message: reserved.maxExecutionTime must be a positive duration
+                        of at least 1s
+                      rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
+                        >= duration(''1s'')'
+                    - message: reserved.quotas cannot be configured when reserved.enabled
+                        is false
+                      rule: '!(has(self.enabled) && !self.enabled && has(self.quotas)
+                        && size(self.quotas) > 0)'
+                  spot:
+                    description: spot configures the post-paid preemptible opportunistic
+                      queue ("spot").
+                    properties:
+                      borrowLimitByFamily:
+                        additionalProperties:
+                          format: int32
+                          type: integer
+                        description: |-
+                          borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
+                          Omitted families default to unlimited borrowing up to cohort capacity; 0 forbids borrowing.
+                        type: object
+                      enabled:
+                        description: |-
+                          enabled controls whether the namespace receives this managed elastic queue.
+                          When nil, inherits platform compute defaults (default true).
+                        type: boolean
+                      maxExecutionTime:
+                        description: |-
+                          maxExecutionTime optionally sets the default and upper-bound maximum workload
+                          execution time for this elastic queue.
+                        type: string
+                    type: object
+                    x-kubernetes-validations:
+                    - message: elastic queue maxExecutionTime must be a positive duration
+                        of at least 1s
                       rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
                         >= duration(''1s'')'
                 type: object
                 x-kubernetes-validations:
-                - message: at least one of ondemand or spot queue must be enabled
-                  rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot)
-                    && has(self.spot.enabled) && !self.spot.enabled)'
-                - message: defaultQueue must select an enabled ondemand or spot queue
+                - message: at least one of reserved, ondemand, or spot queue must
+                    be enabled
+                  rule: '!(has(self.reserved) && has(self.reserved.enabled) && !self.reserved.enabled
+                    && has(self.ondemand) && has(self.ondemand.enabled) && !self.ondemand.enabled
+                    && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)'
+                - message: defaultQueue must select an enabled reserved, ondemand,
+                    or spot queue
                   rule: '!has(self.defaultQueue) || size(self.defaultQueue) == 0 ||
-                    (self.defaultQueue == ''ondemand'' && (!has(self.ondemandEnabled)
-                    || self.ondemandEnabled)) || (self.defaultQueue == ''spot'' &&
-                    (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))'
-                - message: guarantees cannot be configured when ondemandEnabled is
-                    false
-                  rule: '!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.guarantees)
-                    && size(self.guarantees) > 0)'
+                    (self.defaultQueue == ''reserved'' && has(self.reserved) && (!has(self.reserved.enabled)
+                    ? (has(self.reserved.quotas) && size(self.reserved.quotas) > 0)
+                    : self.reserved.enabled)) || (self.defaultQueue == ''ondemand''
+                    && (!has(self.ondemand) || !has(self.ondemand.enabled) || self.ondemand.enabled))
+                    || (self.defaultQueue == ''spot'' && (!has(self.spot) || !has(self.spot.enabled)
+                    || self.spot.enabled))'
                 - message: maxExecutionTime must be a positive duration of at least
                     1s
                   rule: '!has(self.maxExecutionTime) || duration(self.maxExecutionTime)
@@ -329,6 +288,11 @@ spec:
               displayName:
                 description: displayName is shown in the UI.
                 type: string
+              enforceSecurityPolicy:
+                description: |-
+                  enforceSecurityPolicy controls whether workspace.scclabs.dev/security-policy=enforce
+                  is applied to this namespace. Nil defaults to true for managed workspaces and false for adopted namespaces.
+                type: boolean
               expiresAt:
                 description: |-
                   expiresAt optionally sets an expiration timestamp after which the Workspace
@@ -404,7 +368,9 @@ spec:
                     && !k.contains(''k8s.io/'') && !k.startsWith(''obs.scclabs.dev/'')
                     && !k.startsWith(''imgbuild.scclabs.dev/'') && !k.startsWith(''gateway.scclabs.dev/''))'
               network:
-                description: network configures isolation, egress, and gateway access.
+                description: |-
+                  network optionally configures isolation, egress, and gateway access.
+                  Nil disables network policy projection for this workspace.
                 properties:
                   egressAllowCIDRs:
                     description: egressAllowCIDRs lists outbound IP/CIDR allowlist
@@ -490,8 +456,9 @@ spec:
                     0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains)
                     == 0))
               quota:
-                description: quota caps non-Kueue namespace resources (pods, storage,
-                  PVC count).
+                description: |-
+                  quota optionally caps non-Kueue namespace resources (pods, storage, PVC count, LimitRange).
+                  Nil disables quota projection (unless suspend or storagePools requires a ResourceQuota).
                 properties:
                   limitRange:
                     description: |-
@@ -673,7 +640,7 @@ spec:
                       datasets as ReadOnlyMany PVCs.
                     items:
                       description: |-
-                        SharedDatasetSpec projects one platform-curated read-only dataset into the target
+                        SharedDatasetSpec projects one platform-curated read-only dataset into the workspace
                         namespace as a ReadOnlyMany PersistentVolumeClaim.
                       properties:
                         name:
@@ -727,7 +694,7 @@ spec:
                     x-kubernetes-list-type: map
                   storagePools:
                     description: |-
-                      storagePools lists StorageClass names allowed for this namespace's volumes.
+                      storagePools lists StorageClass names allowed for this workspace's volumes.
                       Empty inherits spec.storagePools (Workspace StorageClass allowlist).
                     items:
                       type: string
@@ -739,7 +706,7 @@ spec:
                     items:
                       description: |-
                         StorageVolumeSpec declares one persistent data volume provisioned into the
-                        target namespace as a PersistentVolumeClaim.
+                        workspace namespace as a PersistentVolumeClaim.
                       properties:
                         accessMode:
                           default: ReadWriteMany
@@ -761,9 +728,8 @@ spec:
                         reclaimPolicy:
                           default: Retain
                           description: |-
-                            reclaimPolicy decides what happens to this volume when the volume entry or the
-                            NamespaceStorage is removed: Retain (default) detaches and keeps the PVC,
-                            Delete removes the PVC.
+                            reclaimPolicy decides what happens to this volume when removed: Retain (default)
+                            detaches and keeps the PVC, Delete removes the PVC.
                           enum:
                           - Retain
                           - Delete
@@ -772,15 +738,14 @@ spec:
                           anyOf:
                           - type: integer
                           - type: string
-                          description: |-
-                            size is the requested capacity (e.g. "500Gi"); values <= 0 are rejected by the
-                            NamespaceStorage controller (the quantity cost rules do not fit the CRD CEL budget).
+                          description: size is the requested capacity (e.g. "500Gi");
+                            values <= 0 are rejected by the controller.
                           pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                           x-kubernetes-int-or-string: true
                         storageClassName:
                           description: |-
                             storageClassName is the StorageClass backing this volume and must match the
-                            allowed storagePools of the namespace (or an existing StorageClass when unset).
+                            allowed storagePools of the workspace (or an existing StorageClass when unset).
                           maxLength: 253
                           minLength: 1
                           type: string
@@ -804,6 +769,12 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+                x-kubernetes-validations:
+                - message: volumes[].name must not collide with a projected shared
+                    dataset PVC name
+                  rule: '!(has(self.volumes) && has(self.sharedDatasets)) || !self.volumes.exists(v,
+                    self.sharedDatasets.exists(s, (has(s.pvcName) && size(s.pvcName)
+                    > 0 ? s.pvcName : ''dataset-'' + s.name) == v.name))'
               storagePools:
                 description: |-
                   storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
@@ -825,6 +796,11 @@ spec:
                 - Hold
                 - HoldAndDrain
                 type: string
+              syncSharedResources:
+                description: |-
+                  syncSharedResources controls whether platform sharedResources are mirrored into
+                  this namespace. Nil defaults to true for managed workspaces and false for adopted namespaces.
+                type: boolean
               templateRef:
                 description: |-
                   templateRef optionally references a WorkspaceTemplate whose defaults are merged
@@ -869,8 +845,8 @@ spec:
                 additionalProperties:
                   format: int32
                   type: integer
-                description: allocatedGPUs tracks active non-Spot GPU allocations
-                  per hardware family key.
+                description: allocatedGPUs tracks active GPU allocations per hardware
+                  family key.
                 type: object
               appliedTemplate:
                 description: appliedTemplate records the WorkspaceTemplate merged
@@ -986,7 +962,8 @@ spec:
                         namespace.
                       type: string
                     queueClass:
-                      description: queueClass distinguishes "OnDemand" from "Spot".
+                      description: queueClass distinguishes "Reserved", "OnDemand",
+                        and "Spot".
                       type: string
                     state:
                       description: state is Open or Suspended as projected from Kueue
@@ -994,6 +971,37 @@ spec:
                       type: string
                   required:
                   - clusterQueue
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              volumes:
+                description: volumes reports each projected persistent volume and
+                  shared dataset.
+                items:
+                  description: StorageVolumeStatus reports the reconciled state of
+                    one projected volume or dataset.
+                  properties:
+                    accessMode:
+                      description: accessMode is the effective PVC access mode.
+                      type: string
+                    kind:
+                      description: kind is "volume" or "sharedDataset".
+                      type: string
+                    name:
+                      description: name is the spec entry name (volume name or dataset
+                        name).
+                      type: string
+                    phase:
+                      description: phase is Bound, Pending, Missing, or Invalid.
+                      type: string
+                    pvcName:
+                      description: pvcName is the projected PersistentVolumeClaim
+                        name inside the namespace.
+                      type: string
+                  required:
                   - name
                   type: object
                 type: array

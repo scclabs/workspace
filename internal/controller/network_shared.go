@@ -741,9 +741,9 @@ type egressProfileResolution struct {
 // missing from the catalog are reported in Unknown instead of silently relaxing
 // the network policy.
 func resolveEgressProfiles(
-	spec v1.NamespaceNetworkSpec, profiles map[string]platform.EgressProfile,
+	spec v1.WorkspaceNetworkSpec, profiles map[string]platform.EgressProfile,
 ) egressProfileResolution {
-	net := spec.WorkspaceNetworkSpec
+	net := spec
 	res := egressProfileResolution{Network: net}
 	if len(spec.EgressProfiles) == 0 {
 		return res

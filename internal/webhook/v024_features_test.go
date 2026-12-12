@@ -239,7 +239,10 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "p-unchanged",
 			Namespace: "metrics-opt",
-			Labels:    map[string]string{labelKueueQueueName: naming.OndemandQueueName},
+			Labels: map[string]string{
+				labelKueueQueueName:    naming.OndemandQueueName,
+				naming.LabelQueueClass: naming.QueueClassOnDemand,
+			},
 		},
 		Spec: corev1.PodSpec{
 			PriorityClassName: naming.PriorityTrain,
@@ -430,7 +433,10 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 		"metadata": map[string]any{
 			"name":      "db-unchanged",
 			"namespace": "metrics-opt",
-			"labels":    map[string]string{labelKueueQueueName: naming.OndemandQueueName},
+			"labels": map[string]string{
+				labelKueueQueueName:    naming.OndemandQueueName,
+				naming.LabelQueueClass: naming.QueueClassOnDemand,
+			},
 		},
 		"spec": map[string]any{"image": "ubuntu:24.04"},
 	})

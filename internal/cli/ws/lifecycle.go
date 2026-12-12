@@ -22,8 +22,6 @@ import (
 	"fmt"
 	"strings"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,44 +43,48 @@ type ResumeOptions struct {
 	Namespace string
 }
 
-func ownerWorkspaceName(obj metav1.Object) string {
-	ref := metav1.GetControllerOf(obj)
-	if ref != nil && ref.Kind == naming.OwnerKindWorkspace {
-		return ref.Name
-	}
-	return ""
-}
-
-// Suspend pauses workloads on a Workspace or standalone Namespace (NamespaceQueue + NamespaceQuota).
+// Suspend pauses workloads on a Workspace (identified by name or managed Namespace).
 func (s *Service) Suspend(ctx context.Context, opts SuspendOptions) error {
-	wsName := strings.TrimSpace(opts.Workspace)
-	nsName := strings.TrimSpace(opts.Namespace)
-	if wsName != "" && nsName != "" {
-		return errors.New("specify either a workspace name or --namespace, not both")
-	}
-	if wsName == "" && nsName == "" {
-		return errors.New("either a workspace name or --namespace is required")
-	}
-	if nsName != "" {
-		return s.setStandaloneNamespaceSuspend(ctx, nsName, true, opts.Drain)
+	wsName, err := s.resolveWorkspaceNameForLifecycle(ctx, opts.Workspace, opts.Namespace)
+	if err != nil {
+		return err
 	}
 	return s.setWorkspaceSuspend(ctx, wsName, true, opts.Drain)
 }
 
-// Resume unpauses workloads on a Workspace or standalone Namespace (NamespaceQueue + NamespaceQuota).
+// Resume unpauses workloads on a Workspace (identified by name or managed Namespace).
 func (s *Service) Resume(ctx context.Context, opts ResumeOptions) error {
-	wsName := strings.TrimSpace(opts.Workspace)
-	nsName := strings.TrimSpace(opts.Namespace)
-	if wsName != "" && nsName != "" {
-		return errors.New("specify either a workspace name or --namespace, not both")
-	}
-	if wsName == "" && nsName == "" {
-		return errors.New("either a workspace name or --namespace is required")
-	}
-	if nsName != "" {
-		return s.setStandaloneNamespaceSuspend(ctx, nsName, false, false)
+	wsName, err := s.resolveWorkspaceNameForLifecycle(ctx, opts.Workspace, opts.Namespace)
+	if err != nil {
+		return err
 	}
 	return s.setWorkspaceSuspend(ctx, wsName, false, false)
+}
+
+func (s *Service) resolveWorkspaceNameForLifecycle(ctx context.Context, workspace, namespace string) (string, error) {
+	wsName := strings.TrimSpace(workspace)
+	nsName := strings.TrimSpace(namespace)
+	if wsName != "" && nsName != "" {
+		return "", errors.New("specify either a workspace name or --namespace, not both")
+	}
+	if wsName == "" && nsName == "" {
+		return "", errors.New("either a workspace name or --namespace is required")
+	}
+	if wsName != "" {
+		return wsName, nil
+	}
+	if naming.IsReservedNamespace(nsName, s.platformNS(), s.AccountsNS, s.ManagersNS) {
+		return "", fmt.Errorf("namespace %q is reserved by the platform", nsName)
+	}
+	nsObj, err := s.Clients.Kube.CoreV1().Namespaces().Get(ctx, nsName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("get Namespace %q: %w", nsName, err)
+	}
+	ownerWS := strings.TrimSpace(nsObj.Labels[naming.LabelWorkspace])
+	if ownerWS == "" {
+		return "", fmt.Errorf("namespace %q is not managed by any Workspace (missing label %s)", nsName, naming.LabelWorkspace)
+	}
+	return ownerWS, nil
 }
 
 func (s *Service) setWorkspaceSuspend(ctx context.Context, wsName string, suspend, drain bool) error {
@@ -108,81 +110,5 @@ func (s *Service) setWorkspaceSuspend(ctx context.Context, wsName string, suspen
 		return nil
 	}
 	_, _ = fmt.Fprintf(s.out(), "Workspace %q resumed (suspend=false)\n", wsName)
-	return nil
-}
-
-func (s *Service) setStandaloneNamespaceSuspend(ctx context.Context, ns string, suspend, drain bool) error {
-	if naming.IsReservedNamespace(ns, s.platformNS(), s.AccountsNS, s.ManagersNS) {
-		return fmt.Errorf("namespace %q is reserved by the platform", ns)
-	}
-	ctrlClient, err := s.requireCtrlClient()
-	if err != nil {
-		return err
-	}
-
-	var (
-		updatedResources []string
-		foundQueue       bool
-		foundQuota       bool
-		effectivePolicy  = v1.SuspendPolicyHold
-	)
-
-	nq := &v1.NamespaceQueue{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: ns}, nq); err == nil {
-		foundQueue = true
-		if owner := ownerWorkspaceName(nq); owner != "" {
-			action := "resume"
-			if suspend {
-				action = "suspend"
-			}
-			return fmt.Errorf("NamespaceQueue %q is owned by Workspace %q; run `kubectl ws %s %s` instead", ns, owner, action, owner)
-		}
-		orig := nq.DeepCopy()
-		nq.Spec.Suspend = suspend
-		if suspend && drain {
-			nq.Spec.SuspendPolicy = v1.SuspendPolicyHoldAndDrain
-		}
-		effectivePolicy = effectiveSuspendPolicy(nq.Spec.SuspendPolicy)
-		if err := ctrlClient.Patch(ctx, nq, ctrlclient.MergeFrom(orig)); err != nil {
-			return fmt.Errorf("patch NamespaceQueue %q: %w", ns, err)
-		}
-		updatedResources = append(updatedResources, "NamespaceQueue/"+ns)
-	} else if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-		return fmt.Errorf("get NamespaceQueue %q: %w", ns, err)
-	}
-
-	nquota := &v1.NamespaceQuota{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: ns}, nquota); err == nil {
-		foundQuota = true
-		if owner := ownerWorkspaceName(nquota); owner != "" {
-			action := "resume"
-			if suspend {
-				action = "suspend"
-			}
-			return fmt.Errorf("NamespaceQuota %q is owned by Workspace %q; run `kubectl ws %s %s` instead", ns, owner, action, owner)
-		}
-		orig := nquota.DeepCopy()
-		nquota.Spec.Suspend = suspend
-		if err := ctrlClient.Patch(ctx, nquota, ctrlclient.MergeFrom(orig)); err != nil {
-			return fmt.Errorf("patch NamespaceQuota %q: %w", ns, err)
-		}
-		updatedResources = append(updatedResources, "NamespaceQuota/"+ns)
-	} else if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-		return fmt.Errorf("get NamespaceQuota %q: %w", ns, err)
-	}
-
-	if !foundQueue && !foundQuota {
-		return fmt.Errorf("neither NamespaceQueue nor NamespaceQuota found for namespace %q", ns)
-	}
-	if suspend {
-		if foundQueue {
-			_, _ = fmt.Fprintf(s.out(), "Suspended %s (suspend=true, suspendPolicy=%s)\n",
-				strings.Join(updatedResources, ", "), effectivePolicy)
-		} else {
-			_, _ = fmt.Fprintf(s.out(), "Suspended %s (suspend=true)\n", strings.Join(updatedResources, ", "))
-		}
-		return nil
-	}
-	_, _ = fmt.Fprintf(s.out(), "Resumed %s (suspend=false)\n", strings.Join(updatedResources, ", "))
 	return nil
 }

@@ -85,7 +85,7 @@ func RegisterFieldIndexes(
 		}
 	}
 
-	if allow(NameWorkspace, NameAccess) {
+	if allow(NameWorkspace) {
 		if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexAccessNamespace, labelExtractor(naming.LabelAccessNamespace)); err != nil {
 			return fmt.Errorf("index ServiceAccount %s: %w", IndexAccessNamespace, err)
 		}
@@ -102,13 +102,13 @@ func RegisterFieldIndexes(
 			return fmt.Errorf("index RoleBinding %s: %w", IndexWorkspaceName, err)
 		}
 	}
-	if allow(NameResourcePool, NameQueue) {
-		if err := indexer.IndexField(ctx, &v1.NamespaceQueue{}, IndexQueueGuaranteeFamily, ExtractQueueGuaranteeFamilies); err != nil {
-			return fmt.Errorf("index NamespaceQueue %s: %w", IndexQueueGuaranteeFamily, err)
+	if allow(NameResourcePool, NameQueue, NameWorkspace) {
+		if err := indexer.IndexField(ctx, &v1.Workspace{}, IndexQueueGuaranteeFamily, ExtractWorkspaceReservedFamilies); err != nil {
+			return fmt.Errorf("index Workspace %s: %w", IndexQueueGuaranteeFamily, err)
 		}
 	}
 
-	if kueue && allow(NameQueue) {
+	if kueue && allow(NameQueue, NameWorkspace) {
 		for _, gvk := range []struct {
 			kind string
 			u    *unstructured.Unstructured
@@ -135,19 +135,26 @@ func RegisterFieldIndexes(
 	return nil
 }
 
-// ExtractQueueGuaranteeFamilies indexes a NamespaceQueue by every positive-GPU
-// hardware family declared in spec.guarantees.
-func ExtractQueueGuaranteeFamilies(obj client.Object) []string {
-	nq, ok := obj.(*v1.NamespaceQueue)
-	if !ok || !nq.DeletionTimestamp.IsZero() || len(nq.Spec.Guarantees) == 0 {
+// ExtractWorkspaceReservedFamilies indexes a Workspace by every positive-GPU
+// hardware family declared in spec.compute.reserved.quotas.
+func ExtractWorkspaceReservedFamilies(obj client.Object) []string {
+	ws, ok := obj.(*v1.Workspace)
+	if !ok || !ws.DeletionTimestamp.IsZero() || ws.Spec.Compute == nil || ws.Spec.Compute.Reserved == nil {
 		return nil
 	}
-	out := make([]string, 0, len(nq.Spec.Guarantees))
-	for _, g := range nq.Spec.Guarantees {
-		if g.GuaranteedGPUs <= 0 {
+	if ws.Spec.Compute.Reserved.Enabled != nil && !*ws.Spec.Compute.Reserved.Enabled {
+		return nil
+	}
+	quotas := ws.Spec.Compute.Reserved.Quotas
+	if len(quotas) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(quotas))
+	for _, rq := range quotas {
+		if rq.GPUs <= 0 {
 			continue
 		}
-		fam := naming.HardwareFamilyKey(g.GPUModel, g.RDMA)
+		fam := naming.HardwareFamilyKey(rq.GPUModel, rq.RDMA)
 		if !slices.Contains(out, fam) {
 			out = append(out, fam)
 		}
@@ -578,18 +585,18 @@ func nodeConditionsChanged(a, b *corev1.Node) bool {
 	return false
 }
 
-func namespaceQueueReservationPredicate() predicate.Predicate {
+func workspaceReservationPredicate() predicate.Predicate {
 	inactiveChanged := predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldNQ, okOld := e.ObjectOld.(*v1.NamespaceQueue)
-			newNQ, okNew := e.ObjectNew.(*v1.NamespaceQueue)
+			oldWS, okOld := e.ObjectOld.(*v1.Workspace)
+			newWS, okNew := e.ObjectNew.(*v1.Workspace)
 			if !okOld || !okNew {
 				return true
 			}
-			return capacity.IsInactiveQueueForReservations(oldNQ) != capacity.IsInactiveQueueForReservations(newNQ)
+			return capacity.IsInactiveWorkspaceForReservations(oldWS) != capacity.IsInactiveWorkspaceForReservations(newWS)
 		},
 	}
 	return predicate.Or(specOrDeletionPredicate, inactiveChanged)

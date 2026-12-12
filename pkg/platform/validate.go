@@ -99,12 +99,18 @@ func validateSecurityConfig(s *SecurityConfig) error {
 func validateComputeConfig(c *ComputeConfig) error {
 	c.DefaultQueue = strings.TrimSpace(c.DefaultQueue)
 	switch c.DefaultQueue {
-	case "", queueNameOnDemand, queueNameSpot:
+	case "", naming.ReservedQueueName, queueNameOnDemand, queueNameSpot:
 	default:
-		return fmt.Errorf("invalid compute.defaultQueue %q: must be ondemand or spot", c.DefaultQueue)
+		return fmt.Errorf("invalid compute.defaultQueue %q: must be reserved, ondemand, or spot", c.DefaultQueue)
+	}
+	if c.DefaultQueue == naming.ReservedQueueName && !c.EffectiveReservedEnabled() {
+		return fmt.Errorf("compute.defaultQueue cannot be reserved when compute.reservedEnabled is false")
 	}
 	if c.DefaultQueue == queueNameOnDemand && !c.EffectiveOnDemandEnabled() {
 		return fmt.Errorf("compute.defaultQueue cannot be ondemand when compute.ondemandEnabled is false")
+	}
+	if c.DefaultQueue == queueNameSpot && !c.EffectiveSpotEnabled() {
+		return fmt.Errorf("compute.defaultQueue cannot be spot when compute.spotEnabled is false")
 	}
 	if len(c.DefaultTopologyLevels) > maxTopologyLevels {
 		return fmt.Errorf(

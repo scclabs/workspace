@@ -146,6 +146,8 @@ func (info *admissionNamespaceInfo) maxExecTimeForQueue(queue string) (int64, st
 	}
 	var raw string
 	switch queue {
+	case naming.ReservedQueueName:
+		raw = info.maxExecTimeReserved
 	case naming.OndemandQueueName:
 		raw = info.maxExecTimeOnDemand
 	case naming.SpotQueueName:

@@ -135,55 +135,74 @@ const (
 	InstanceTypePolicyOptional InstanceTypePolicy = "Optional"
 )
 
-// WorkspaceComputeQuota declares logical guaranteed and elastic limits for one
-// accelerator family inside the shared compute cohort.
-type WorkspaceComputeQuota struct {
+// WorkspaceReservedQuota declares pre-paid guaranteed GPU capacity for one
+// accelerator family inside the shared compute cohort. Reserved queues always
+// project borrowingLimit=0 so pre-paid workloads never spill into post-paid capacity.
+type WorkspaceReservedQuota struct {
 	// gpuModel is the normalized accelerator family slug (e.g. "h800", "5090", "cpu").
 	// +kubebuilder:validation:MinLength=1
 	GPUModel string `json:"gpuModel"`
 	// rdma distinguishes RDMA-capable fabric nodes from non-RDMA nodes.
 	// +optional
 	RDMA bool `json:"rdma,omitempty"`
-	// guaranteedGPUs is the logical nominalQuota protected from eviction (0 = pure elastic).
+	// gpus is the pre-paid nominalQuota protected from eviction.
 	// +kubebuilder:validation:Minimum=0
-	// +optional
-	GuaranteedGPUs int32 `json:"guaranteedGPUs,omitempty"`
-	// borrowLimitGPUs caps additional GPUs borrowed from the shared cohort (nil = unlimited, 0 = forbid borrowing).
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	BorrowLimitGPUs *int32 `json:"borrowLimitGPUs,omitempty"`
-	// lendingLimitGPUs caps how many idle guaranteed GPUs may be lent out (nil = full lending, 0 = exclusive).
+	GPUs int32 `json:"gpus"`
+	// lendingLimitGPUs caps how many idle reserved GPUs may be lent out (nil = full lending, 0 = exclusive).
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	LendingLimitGPUs *int32 `json:"lendingLimitGPUs,omitempty"`
 }
 
-// WorkspaceSpotQuota bounds opportunistic Spot queue consumption for one namespace.
-// +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="spot.maxExecutionTime must be a positive duration of at least 1s"
-type WorkspaceSpotQuota struct {
-	// enabled controls whether the namespace receives a managed "spot" queue (defaults to true).
+// WorkspaceReservedQueueSpec configures the pre-paid guaranteed queue ("reserved").
+// +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="reserved.maxExecutionTime must be a positive duration of at least 1s"
+// +kubebuilder:validation:XValidation:rule="!(has(self.enabled) && !self.enabled && has(self.quotas) && size(self.quotas) > 0)",message="reserved.quotas cannot be configured when reserved.enabled is false"
+type WorkspaceReservedQueueSpec struct {
+	// enabled controls whether this workspace receives a managed "reserved" queue.
+	// When nil, defaults to true whenever quotas is non-empty, and false otherwise.
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
-	// borrowLimitByFamily caps simultaneous Spot GPUs per hardware family key (e.g. "h800-rdma": 32).
+	// maxExecutionTime optionally sets the default and upper-bound maximum workload
+	// execution time for the reserved queue.
+	// +optional
+	MaxExecutionTime *metav1.Duration `json:"maxExecutionTime,omitempty"`
+	// quotas declares per-accelerator pre-paid guaranteed GPUs and optional lending limits.
+	// Entries are keyed by (gpuModel, rdma); keep them unique.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=32
+	Quotas []WorkspaceReservedQuota `json:"quotas,omitempty"`
+}
+
+// WorkspaceElasticQueueSpec bounds post-paid elastic queue consumption ("ondemand" or "spot")
+// for one workspace namespace. Elastic queues always project nominalQuota=0 and borrow from the cohort.
+// +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="elastic queue maxExecutionTime must be a positive duration of at least 1s"
+type WorkspaceElasticQueueSpec struct {
+	// enabled controls whether the namespace receives this managed elastic queue.
+	// When nil, inherits platform compute defaults (default true).
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+	// borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
+	// Omitted families default to unlimited borrowing up to cohort capacity; 0 forbids borrowing.
 	// +optional
 	BorrowLimitByFamily map[string]int32 `json:"borrowLimitByFamily,omitempty"`
-	// maxExecutionTime optionally sets the default maximum workload execution time for the spot queue
-	// (projected to workloads via kueue.x-k8s.io/max-exec-time-seconds when omitted).
+	// maxExecutionTime optionally sets the default and upper-bound maximum workload
+	// execution time for this elastic queue.
 	// +optional
 	MaxExecutionTime *metav1.Duration `json:"maxExecutionTime,omitempty"`
 }
 
-// WorkspaceComputeSpec groups all Kueue compute-queue configuration of a Workspace:
-// ondemand enablement, guaranteed per-family quotas, and the opportunistic Spot tier.
-// +kubebuilder:validation:XValidation:rule="!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)",message="at least one of ondemand or spot queue must be enabled"
-// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'ondemand' && (!has(self.ondemandEnabled) || self.ondemandEnabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="defaultQueue must select an enabled ondemand or spot queue"
-// +kubebuilder:validation:XValidation:rule="!(has(self.ondemandEnabled) && !self.ondemandEnabled && has(self.guarantees) && size(self.guarantees) > 0)",message="guarantees cannot be configured when ondemandEnabled is false"
+// WorkspaceComputeSpec groups all three orthogonal Kueue compute-queue tiers of a Workspace:
+// reserved (pre-paid guaranteed), ondemand (post-paid full-price elastic), and spot (post-paid preemptible).
+// +kubebuilder:validation:XValidation:rule="!(has(self.reserved) && has(self.reserved.enabled) && !self.reserved.enabled && has(self.ondemand) && has(self.ondemand.enabled) && !self.ondemand.enabled && has(self.spot) && has(self.spot.enabled) && !self.spot.enabled)",message="at least one of reserved, ondemand, or spot queue must be enabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.defaultQueue) || size(self.defaultQueue) == 0 || (self.defaultQueue == 'reserved' && has(self.reserved) && (!has(self.reserved.enabled) ? (has(self.reserved.quotas) && size(self.reserved.quotas) > 0) : self.reserved.enabled)) || (self.defaultQueue == 'ondemand' && (!has(self.ondemand) || !has(self.ondemand.enabled) || self.ondemand.enabled)) || (self.defaultQueue == 'spot' && (!has(self.spot) || !has(self.spot.enabled) || self.spot.enabled))",message="defaultQueue must select an enabled reserved, ondemand, or spot queue"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="maxExecutionTime must be a positive duration of at least 1s"
 type WorkspaceComputeSpec struct {
 	// defaultQueue selects the LocalQueue automatically injected onto workloads
-	// that omit kueue.x-k8s.io/queue-name ("ondemand" or "spot").
-	// Empty inherits platform compute.defaultQueue (or falls back to the enabled queue).
-	// +kubebuilder:validation:Enum=ondemand;spot
+	// that omit kueue.x-k8s.io/queue-name ("reserved", "ondemand", or "spot").
+	// Empty inherits platform compute.defaultQueue (if enabled) or falls back to
+	// reserved -> ondemand -> spot.
+	// +kubebuilder:validation:Enum=reserved;ondemand;spot
 	// +optional
 	DefaultQueue string `json:"defaultQueue,omitempty"`
 	// defaultInstanceType optionally names a fallback InstanceType injected when a
@@ -195,13 +214,10 @@ type WorkspaceComputeSpec struct {
 	DefaultInstanceType string `json:"defaultInstanceType,omitempty"`
 	// instanceTypePolicy controls whether workloads in this workspace must resolve an
 	// InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
-	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
+	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict",
+	// or "Optional" when adoptExistingNamespace is true).
 	// +optional
 	InstanceTypePolicy InstanceTypePolicy `json:"instanceTypePolicy,omitempty"`
-	// ondemandEnabled controls whether this workspace receives a managed "ondemand" queue.
-	// When nil, inherits platform compute.ondemandEnabled (defaults to true; false on tidal/spot-only clusters).
-	// +optional
-	OnDemandEnabled *bool `json:"ondemandEnabled,omitempty"`
 	// fairSharingWeight optionally sets the Kueue FairSharing weight for this workspace's
 	// ClusterQueues within its cohort (higher weight receives proportionally more borrowed quota).
 	// +kubebuilder:validation:Minimum=1
@@ -215,21 +231,19 @@ type WorkspaceComputeSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self != 'root-gpu-pool'",message="cohort must not be the reserved root cohort 'root-gpu-pool'"
 	// +optional
 	Cohort string `json:"cohort,omitempty"`
-	// maxExecutionTime optionally sets the default maximum workload execution time for the
-	// ondemand queue (and fallback for spot when spot.maxExecutionTime is unset).
+	// maxExecutionTime optionally sets the fallback default and upper-bound maximum workload
+	// execution time for queues that do not declare their own maxExecutionTime.
 	// +optional
 	MaxExecutionTime *metav1.Duration `json:"maxExecutionTime,omitempty"`
-	// guarantees declares per-accelerator logical guaranteed GPUs, borrowing limits,
-	// and lending limits in the shared compute cohort. Entries are keyed by
-	// (gpuModel, rdma); keep them unique. GPU families omitted here default to
-	// borrowingLimit=0 on the ondemand queue (opportunistic usage must use spot).
+	// reserved configures the pre-paid guaranteed queue ("reserved").
 	// +optional
-	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=32
-	Guarantees []WorkspaceComputeQuota `json:"guarantees,omitempty"`
-	// spot configures opportunistic Spot queue caps per hardware family.
+	Reserved *WorkspaceReservedQueueSpec `json:"reserved,omitempty"`
+	// ondemand configures the post-paid full-price elastic queue ("ondemand").
 	// +optional
-	Spot *WorkspaceSpotQuota `json:"spot,omitempty"`
+	OnDemand *WorkspaceElasticQueueSpec `json:"ondemand,omitempty"`
+	// spot configures the post-paid preemptible opportunistic queue ("spot").
+	// +optional
+	Spot *WorkspaceElasticQueueSpec `json:"spot,omitempty"`
 	// defaultJobTTLSecondsAfterFinished is projected to the Namespace label
 	// workspace.scclabs.dev/default-job-ttl so the mutating webhook can default
 	// batch/v1 Job spec.ttlSecondsAfterFinished without CRD lookups (minimum 60).
@@ -343,10 +357,89 @@ type WorkspaceLifecycleSpec struct {
 	GracePeriodAfterExpiry *metav1.Duration `json:"gracePeriodAfterExpiry,omitempty"`
 }
 
-// WorkspaceStorageSpec reuses the NamespaceStorage volume and shared dataset
-// definitions to project optional persistent storage for a Workspace namespace.
+// PersistentVolumeAccessMode is a PVC access mode supported by Workspace storage.
+// +kubebuilder:validation:Enum=ReadWriteOnce;ReadWriteMany;ReadOnlyMany;ReadWriteOncePod
+type PersistentVolumeAccessMode string
+
+const (
+	// AccessModeReadWriteOnce allows a single node to mount the volume read-write.
+	AccessModeReadWriteOnce PersistentVolumeAccessMode = "ReadWriteOnce"
+	// AccessModeReadWriteMany allows many nodes to mount the volume read-write.
+	AccessModeReadWriteMany PersistentVolumeAccessMode = "ReadWriteMany"
+	// AccessModeReadOnlyMany allows many nodes to mount the volume read-only.
+	AccessModeReadOnlyMany PersistentVolumeAccessMode = "ReadOnlyMany"
+	// AccessModeReadWriteOncePod allows a single pod to mount the volume read-write.
+	AccessModeReadWriteOncePod PersistentVolumeAccessMode = "ReadWriteOncePod"
+)
+
+// StorageVolumeSpec declares one persistent data volume provisioned into the
+// workspace namespace as a PersistentVolumeClaim.
+// +kubebuilder:validation:XValidation:rule="!has(self.storageClassName) || (size(self.storageClassName) > 0 && self.storageClassName.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))",message="volumes[].storageClassName must be a non-empty StorageClass name"
+// +kubebuilder:validation:XValidation:rule="!has(self.accessMode) || size(self.accessMode) == 0 || self.accessMode != 'ReadOnlyMany'",message="volumes[].accessMode must be writable; read-only data belongs in sharedDatasets"
+type StorageVolumeSpec struct {
+	// name is the PVC name created inside the target namespace (DNS-1123 label).
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Name string `json:"name"`
+	// storageClassName is the StorageClass backing this volume and must match the
+	// allowed storagePools of the workspace (or an existing StorageClass when unset).
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	StorageClassName string `json:"storageClassName"`
+	// size is the requested capacity (e.g. "500Gi"); values <= 0 are rejected by the controller.
+	// +required
+	Size resource.Quantity `json:"size"`
+	// accessMode is the PVC access mode (defaults to ReadWriteMany for shared team volumes).
+	// +kubebuilder:default=ReadWriteMany
+	// +optional
+	AccessMode PersistentVolumeAccessMode `json:"accessMode,omitempty"`
+	// reclaimPolicy decides what happens to this volume when removed: Retain (default)
+	// detaches and keeps the PVC, Delete removes the PVC.
+	// +kubebuilder:validation:Enum=Retain;Delete
+	// +kubebuilder:default=Retain
+	// +optional
+	ReclaimPolicy DeletionPolicy `json:"reclaimPolicy,omitempty"`
+}
+
+// SharedDatasetSpec projects one platform-curated read-only dataset into the workspace
+// namespace as a ReadOnlyMany PersistentVolumeClaim.
+// +kubebuilder:validation:XValidation:rule="!has(self.storageClassName) || (size(self.storageClassName) > 0 && self.storageClassName.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))",message="sharedDatasets[].storageClassName must be a non-empty StorageClass name"
+// +kubebuilder:validation:XValidation:rule="has(self.volumeName) || has(self.storageClassName)",message="sharedDatasets[] must set volumeName (static PV binding) or storageClassName (dynamic provisioning)"
+type SharedDatasetSpec struct {
+	// name is the platform dataset catalog name (DNS-1123 label).
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Name string `json:"name"`
+	// pvcName overrides the projected PVC name; it defaults to "dataset-<name>".
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	// +optional
+	PVCName string `json:"pvcName,omitempty"`
+	// volumeName binds the projected PVC to a specific pre-provisioned ReadOnlyMany PV.
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+	// +optional
+	VolumeName string `json:"volumeName,omitempty"`
+	// storageClassName optionally selects the StorageClass for dynamic projection.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
+	// size is the requested capacity; when empty and volumeName is set the bound PV
+	// capacity is used, and non-positive values are rejected by the controller.
+	// +optional
+	Size *resource.Quantity `json:"size,omitempty"`
+}
+
+// WorkspaceStorageSpec declares optional persistent volumes and read-only shared datasets
+// projected directly into a Workspace namespace.
+// +kubebuilder:validation:XValidation:rule="!(has(self.volumes) && has(self.sharedDatasets)) || !self.volumes.exists(v, self.sharedDatasets.exists(s, (has(s.pvcName) && size(s.pvcName) > 0 ? s.pvcName : 'dataset-' + s.name) == v.name))",message="volumes[].name must not collide with a projected shared dataset PVC name"
 type WorkspaceStorageSpec struct {
-	// storagePools lists StorageClass names allowed for this namespace's volumes.
+	// storagePools lists StorageClass names allowed for this workspace's volumes.
 	// Empty inherits spec.storagePools (Workspace StorageClass allowlist).
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
@@ -363,6 +456,24 @@ type WorkspaceStorageSpec struct {
 	// +listMapKey=name
 	// +optional
 	SharedDatasets []SharedDatasetSpec `json:"sharedDatasets,omitempty"`
+}
+
+// StorageVolumeStatus reports the reconciled state of one projected volume or dataset.
+type StorageVolumeStatus struct {
+	// name is the spec entry name (volume name or dataset name).
+	Name string `json:"name"`
+	// kind is "volume" or "sharedDataset".
+	// +optional
+	Kind string `json:"kind,omitempty"`
+	// pvcName is the projected PersistentVolumeClaim name inside the namespace.
+	// +optional
+	PVCName string `json:"pvcName,omitempty"`
+	// accessMode is the effective PVC access mode.
+	// +optional
+	AccessMode string `json:"accessMode,omitempty"`
+	// phase is Bound, Pending, Missing, or Invalid.
+	// +optional
+	Phase string `json:"phase,omitempty"`
 }
 
 // WorkspaceAppliedTemplateStatus records the WorkspaceTemplate merged into a Workspace.
@@ -427,19 +538,26 @@ type WorkspaceSpec struct {
 	// (empty allows all StorageClasses).
 	// +optional
 	StoragePools []string `json:"storagePools,omitempty"`
-	// quota caps non-Kueue namespace resources (pods, storage, PVC count).
+	// quota optionally caps non-Kueue namespace resources (pods, storage, PVC count, LimitRange).
+	// Nil disables quota projection (unless suspend or storagePools requires a ResourceQuota).
 	// +optional
-	Quota WorkspaceQuota `json:"quota,omitempty"`
-	// compute groups Kueue queue configuration: guarantees and spot.
+	Quota *WorkspaceQuota `json:"quota,omitempty"`
+	// compute optionally configures Kueue three-tier queues: reserved, ondemand, and spot.
+	// Nil disables Kueue queue projection for this workspace.
 	// +optional
 	Compute *WorkspaceComputeSpec `json:"compute,omitempty"`
-	// network configures isolation, egress, and gateway access.
+	// network optionally configures isolation, egress, and gateway access.
+	// Nil disables network policy projection for this workspace.
 	// +optional
-	Network WorkspaceNetworkSpec `json:"network,omitempty"`
-	// access optionally declares Tier 2 tenant subjects (ServiceAccounts, OIDC Users,
-	// and Groups) and delegated token issuance projected to a Workspace-owned NamespaceAccess.
+	Network *WorkspaceNetworkSpec `json:"network,omitempty"`
+	// syncSharedResources controls whether platform sharedResources are mirrored into
+	// this namespace. Nil defaults to true for managed workspaces and false for adopted namespaces.
 	// +optional
-	Access *NamespaceAccessSpec `json:"access,omitempty"`
+	SyncSharedResources *bool `json:"syncSharedResources,omitempty"`
+	// enforceSecurityPolicy controls whether workspace.scclabs.dev/security-policy=enforce
+	// is applied to this namespace. Nil defaults to true for managed workspaces and false for adopted namespaces.
+	// +optional
+	EnforceSecurityPolicy *bool `json:"enforceSecurityPolicy,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
 	// purged, unless a volume sets its own expiry. Defaults to the platform setting.
 	// +optional
@@ -469,7 +587,7 @@ type WorkspaceSpec struct {
 type QueueStatus struct {
 	// name is the LocalQueue name inside the workspace namespace.
 	Name string `json:"name"`
-	// queueClass distinguishes "OnDemand" from "Spot".
+	// queueClass distinguishes "Reserved", "OnDemand", and "Spot".
 	// +optional
 	QueueClass string `json:"queueClass,omitempty"`
 	// clusterQueue is the backing Kueue ClusterQueue name.
@@ -500,9 +618,14 @@ type WorkspaceStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	Queues []QueueStatus `json:"queues,omitempty"`
-	// allocatedGPUs tracks active non-Spot GPU allocations per hardware family key.
+	// allocatedGPUs tracks active GPU allocations per hardware family key.
 	// +optional
 	AllocatedGPUs map[string]int32 `json:"allocatedGPUs,omitempty"`
+	// volumes reports each projected persistent volume and shared dataset.
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Volumes []StorageVolumeStatus `json:"volumes,omitempty"`
 	// appliedTemplate records the WorkspaceTemplate merged into this Workspace.
 	// +optional
 	AppliedTemplate *WorkspaceAppliedTemplateStatus `json:"appliedTemplate,omitempty"`
@@ -519,7 +642,7 @@ const (
 	ConditionQuota     = "QuotaReady"
 	ConditionNetwork   = "NetworkIsolationReady"
 	ConditionQueues    = "QueuesProjected"
-	ConditionAccess    = "AccessReady"
+	ConditionStorage   = "StorageReady"
 	ConditionExpired   = "Expired"
 )
 

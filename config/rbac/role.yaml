@@ -72,6 +72,18 @@ rules:
   - update
   - watch
 - apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - referencegrants
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - k8s.cni.cncf.io
   resources:
   - multi-networkpolicies
@@ -113,17 +125,6 @@ rules:
   - watch
 - apiGroups:
   - rbac.authorization.k8s.io
-  resourceNames:
-  - workspace-admin
-  - workspace-edit
-  - workspace-external-runner
-  - workspace-view
-  resources:
-  - clusterroles
-  verbs:
-  - bind
-- apiGroups:
-  - rbac.authorization.k8s.io
   resources:
   - rolebindings
   verbs:
@@ -155,11 +156,6 @@ rules:
   - workspace.scclabs.dev
   resources:
   - instancetypes
-  - namespaceaccesses
-  - namespacenetworks
-  - namespacequeues
-  - namespacequotas
-  - namespacestorages
   - resourcepools
   - workspaces
   verbs:
@@ -173,11 +169,15 @@ rules:
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - namespaceaccesses/finalizers
-  - namespacenetworks/finalizers
-  - namespacequeues/finalizers
-  - namespacequotas/finalizers
-  - namespacestorages/finalizers
+  - namespacequeues
+  - workspacetemplates
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
   - resourcepools/finalizers
   - workspaces/finalizers
   verbs:
@@ -185,53 +185,9 @@ rules:
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - namespaceaccesses/status
-  - namespacenetworks/status
-  - namespacequeues/status
-  - namespacequotas/status
-  - namespacestorages/status
   - resourcepools/status
   - workspaces/status
   verbs:
   - get
   - patch
   - update
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
-  - workspacetemplates
-  verbs:
-  - get
-  - list
-  - watch
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: manager-role
-  namespace: workspace-accounts
-rules:
-- apiGroups:
-  - ""
-  resources:
-  - serviceaccounts
-  verbs:
-  - delete
-- apiGroups:
-  - ""
-  resources:
-  - serviceaccounts/token
-  verbs:
-  - create
-- apiGroups:
-  - rbac.authorization.k8s.io
-  resources:
-  - roles
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch

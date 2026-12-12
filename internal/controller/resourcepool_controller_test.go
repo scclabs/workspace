@@ -278,6 +278,7 @@ func TestResourcePoolBugB1MultiVendorGPUWarmingAndEvents(t *testing.T) {
 		Data: map[string]string{
 			platform.ConfigKey: `defaultHotSpareNodes: 1
 compute:
+  reservedEnabled: false
   ondemandEnabled: false
 gpu:
   resourceNames:
@@ -346,21 +347,25 @@ gpu:
 			NodeSelector: map[string]string{"pool-group": "gcu"},
 		},
 	}
-	odFalse := false
-	nqDisabled := &v1.NamespaceQueue{
+	resFalse := false
+	wsDisabled := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "aaa-disabled"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				OnDemandEnabled: &odFalse,
-				Guarantees:      []v1.WorkspaceComputeQuota{{GPUModel: "gcu", GuaranteedGPUs: 4}},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Enabled: &resFalse,
+					Quotas:  []v1.WorkspaceReservedQuota{{GPUModel: "gcu", GPUs: 4}},
+				},
 			},
 		},
 	}
-	nqInheritedOff := &v1.NamespaceQueue{
+	wsInheritedOff := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "bbb-inherited-off"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "gcu", GuaranteedGPUs: 4}},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{GPUModel: "gcu", GPUs: 4}},
+				},
 			},
 		},
 	}
@@ -368,8 +373,8 @@ gpu:
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithStatusSubresource(&v1.ResourcePool{}).
-		WithIndex(&v1.NamespaceQueue{}, IndexQueueGuaranteeFamily, ExtractQueueGuaranteeFamilies).
-		WithObjects(cfgCM, gcuNode1, gcuNode2, pod, pool, nqDisabled, nqInheritedOff).
+		WithIndex(&v1.Workspace{}, IndexQueueGuaranteeFamily, ExtractWorkspaceReservedFamilies).
+		WithObjects(cfgCM, gcuNode1, gcuNode2, pod, pool, wsDisabled, wsInheritedOff).
 		Build()
 
 	rec := events.NewFakeRecorder(16)
@@ -406,18 +411,20 @@ gpu:
 		t.Fatalf("expected NodeWarmingCleared event, got %v", evs)
 	}
 
-	// 2. Adding an explicitly enabled ondemand queue alongside disabled queues (indexed!) MUST trigger hot-spare deduction.
-	odTrue := true
-	nqActive := &v1.NamespaceQueue{
+	// 2. Adding an explicitly enabled reserved queue alongside disabled queues (indexed!) MUST trigger hot-spare deduction.
+	resTrue := true
+	wsActive := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "zzz-active"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				OnDemandEnabled: &odTrue,
-				Guarantees:      []v1.WorkspaceComputeQuota{{GPUModel: "gcu", GuaranteedGPUs: 4}},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Enabled: &resTrue,
+					Quotas:  []v1.WorkspaceReservedQuota{{GPUModel: "gcu", GPUs: 4}},
+				},
 			},
 		},
 	}
-	if err := c.Create(context.Background(), nqActive); err != nil {
+	if err := c.Create(context.Background(), wsActive); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {

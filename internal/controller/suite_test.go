@@ -128,40 +128,9 @@ var _ = BeforeSuite(func() {
 			Scheme:              mgr.GetScheme(),
 			RESTMapper:          mgr.GetRESTMapper(),
 			Config:              loader,
-			Kueue:               true,
-			ResourcePoolEnabled: true,
-		},
-		&NamespaceNetworkReconciler{
-			Client:     mgr.GetClient(),
-			APIReader:  mgr.GetAPIReader(),
-			RESTMapper: mgr.GetRESTMapper(),
-			Config:     loader,
-		},
-		&NamespaceQuotaReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			Config:            loader,
-			PlatformNamespace: configNamespace,
-		},
-		&NamespaceQueueReconciler{
-			Client:              mgr.GetClient(),
-			APIReader:           mgr.GetAPIReader(),
-			Config:              loader,
 			Catalog:             catalog,
 			Kueue:               true,
 			ResourcePoolEnabled: true,
-		},
-		&NamespaceAccessReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			Config:            loader,
-			PlatformNamespace: configNamespace,
-		},
-		&NamespaceStorageReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			Config:            loader,
-			PlatformNamespace: configNamespace,
 		},
 	} {
 		Expect(r.SetupWithManager(mgr)).To(Succeed())

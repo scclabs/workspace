@@ -29,6 +29,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -41,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/access"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -88,19 +90,18 @@ func simulateFixture(hotSpareOne int32) []ctrlclient.Object {
 			HotSpareNodes: &hotSpareOne,
 		},
 	}
-	queue := &v1.NamespaceQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8}},
-			},
-		},
-	}
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
-		Status:     v1.WorkspaceStatus{Namespace: "team-llm"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{GPUModel: "h800", RDMA: true, GPUs: 8}},
+				},
+			},
+		},
+		Status: v1.WorkspaceStatus{Namespace: "team-llm"},
 	}
-	return []ctrlclient.Object{pool, queue, ws}
+	return []ctrlclient.Object{pool, ws}
 }
 
 // simulateKubeObjects is the node fleet behind the simulate fixture.
@@ -199,7 +200,7 @@ func TestSimulatePhaseTransitions(t *testing.T) {
 			if got := report.After.TargetFlavor.SellableGuaranteeGPUs; got != tc.wantSellable {
 				t.Fatalf("sellableGuaranteeGPUs after = %d, want %d", got, tc.wantSellable)
 			}
-			if report.GPUModel != "h800" || !report.RDMA || report.Queue != "team-llm" {
+			if report.GPUModel != "h800" || !report.RDMA || report.Queue != naming.ReservedQueueName {
 				t.Fatalf("unexpected report identity: %+v", report)
 			}
 			if !tc.guaranteedOK && report.GuaranteedGPUs != 8 {
@@ -255,7 +256,7 @@ func TestSimulateJSONAndInferredQueue(t *testing.T) {
 	if report.After.TargetFlavor == nil || report.After.TargetFlavor.ReservedGPUs != 4 {
 		t.Fatalf("unexpected target flavor: %+v", report.After.TargetFlavor)
 	}
-	if !slices.ContainsFunc(report.Warnings, func(w string) bool { return strings.Contains(w, "not found") }) {
+	if !slices.ContainsFunc(report.Warnings, func(w string) bool { return strings.Contains(w, "no reserved quota") }) {
 		t.Fatalf("expected a synthesized-queue warning, got %v", report.Warnings)
 	}
 	// 24 schedulable - 8 hot spare - 4 reserved = 12 sellable.
@@ -498,25 +499,24 @@ func TestDryRunInputValidation(t *testing.T) {
 	}
 }
 
-// auditFixture builds a workspace plus a standalone namespace CR for the ledger.
+// auditFixture builds Workspaces with native Tier 2 access bindings for the ledger.
 func auditFixture() ([]runtime.Object, []ctrlclient.Object) {
-	expiresSoon := metav1.NewTime(fixedNow.Add(24 * time.Hour))
+	expiresSoon := fixedNow.Add(24 * time.Hour).UTC().Format(time.RFC3339)
 	expiresAt := metav1.NewTime(fixedNow.Add(30 * 24 * time.Hour))
 	isolated := true
-	queue := &v1.NamespaceQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8}},
-				Spot:       &v1.WorkspaceSpotQuota{BorrowLimitByFamily: map[string]int32{"h800-rdma": 4}},
-			},
-		},
-	}
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
 		Spec: v1.WorkspaceSpec{
 			ExpiresAt: &expiresAt,
-			Network:   v1.WorkspaceNetworkSpec{IsolateCrossWorkspace: &isolated},
+			Network:   &v1.WorkspaceNetworkSpec{IsolateCrossWorkspace: &isolated},
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{GPUModel: "h800", RDMA: true, GPUs: 8}},
+				},
+				Spot: &v1.WorkspaceElasticQueueSpec{
+					BorrowLimitByFamily: map[string]int32{"h800-rdma": 4},
+				},
+			},
 		},
 		Status: v1.WorkspaceStatus{
 			Namespace: "team-llm",
@@ -527,17 +527,13 @@ func auditFixture() ([]runtime.Object, []ctrlclient.Object) {
 			}},
 		},
 	}
-	access := &v1.NamespaceAccess{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
-		Spec: v1.NamespaceAccessSpec{Subjects: []v1.NamespaceAccessSubject{
-			{Name: "alice", Kind: v1.AccessSubjectKindUser, Role: "runner", ExpiresAt: &expiresSoon},
-			{Name: "bob", Kind: v1.AccessSubjectKindUser, Role: "admin"},
-			{Name: "ci-bot", Kind: v1.AccessSubjectKindServiceAccount, Role: "runner", Suspended: true},
-		}},
-	}
-	quota := &v1.NamespaceQuota{
+	wsSuspended := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "data-ns"},
-		Spec:       v1.NamespaceQuotaSpec{Suspend: true},
+		Spec: v1.WorkspaceSpec{
+			Suspend: true,
+			Network: &v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
+		},
+		Status: v1.WorkspaceStatus{Namespace: "data-ns"},
 	}
 	teamNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -549,8 +545,60 @@ func auditFixture() ([]runtime.Object, []ctrlclient.Object) {
 			},
 		},
 	}
-	kubeObjs := []runtime.Object{teamNS}
-	ctrlObjs := []ctrlclient.Object{ws, queue, access, quota}
+	aliceRB := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      naming.ExternalSubjectRoleBindingName(access.KindUser, "alice"),
+			Namespace: "team-llm",
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelIdentityTier:    naming.IdentityTierTenant,
+				naming.LabelWorkspace:       "team-llm",
+				naming.LabelAccessNamespace: "team-llm",
+				naming.LabelSubjectKind:     access.KindUser,
+				naming.LabelAccessRole:      naming.AccessRoleRunner,
+			},
+			Annotations: map[string]string{
+				naming.AnnotationSubject:   "alice",
+				naming.AnnotationExpiresAt: expiresSoon,
+			},
+		},
+	}
+	bobRB := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      naming.ExternalSubjectRoleBindingName(access.KindUser, "bob"),
+			Namespace: "team-llm",
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelIdentityTier:    naming.IdentityTierTenant,
+				naming.LabelWorkspace:       "team-llm",
+				naming.LabelAccessNamespace: "team-llm",
+				naming.LabelSubjectKind:     access.KindUser,
+				naming.LabelAccessRole:      naming.AccessRoleAdmin,
+			},
+			Annotations: map[string]string{
+				naming.AnnotationSubject: "bob",
+			},
+		},
+	}
+	ciBotSA := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      naming.TenantServiceAccountName("team-llm", "ci-bot"),
+			Namespace: naming.AccountsNamespace,
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelIdentityTier:    naming.IdentityTierTenant,
+				naming.LabelWorkspace:       "team-llm",
+				naming.LabelAccessNamespace: "team-llm",
+				naming.LabelAccessRole:      naming.AccessRoleRunner,
+			},
+			Annotations: map[string]string{
+				naming.AnnotationSubject:   "ci-bot",
+				naming.AnnotationSuspended: valueTrue,
+			},
+		},
+	}
+	kubeObjs := []runtime.Object{teamNS, aliceRB, bobRB, ciBotSA}
+	ctrlObjs := []ctrlclient.Object{ws, wsSuspended}
 	return kubeObjs, ctrlObjs
 }
 
@@ -564,14 +612,14 @@ func TestAuditFormats(t *testing.T) {
 		t.Fatalf("ComputeAudit: %v", err)
 	}
 	if len(report.Rows) != 2 {
-		t.Fatalf("rows = %d, want 2 (Workspace + standalone NamespaceQuota): %+v", len(report.Rows), report.Rows)
+		t.Fatalf("rows = %d, want 2 Workspaces: %+v", len(report.Rows), report.Rows)
 	}
 	wsRow := report.Rows[0]
-	if wsRow.Kind != "NamespaceQuota" || wsRow.Name != "data-ns" {
-		t.Fatalf("row 0 = %+v, want the standalone NamespaceQuota first", wsRow)
+	if wsRow.Kind != "Workspace" || wsRow.Name != "data-ns" {
+		t.Fatalf("row 0 = %+v, want Workspace data-ns first", wsRow)
 	}
-	if !wsRow.Suspended {
-		t.Fatalf("standalone quota should be reported as suspended: %+v", wsRow)
+	if !wsRow.Suspended || wsRow.EgressMode != string(v1.EgressModeDenyAll) {
+		t.Fatalf("data-ns should be reported as suspended with DenyAll egress: %+v", wsRow)
 	}
 	auditWS := report.Rows[1]
 	if auditWS.Kind != "Workspace" || auditWS.Namespace != "team-llm" {
@@ -604,7 +652,7 @@ func TestAuditFormats(t *testing.T) {
 		t.Fatalf("Audit table: %v", err)
 	}
 	table := handles.out.String()
-	for _, want := range []string{"KIND", "GUARANTEED", "CONDITIONS", "Workspace", "team-llm", "h800-rdma:8", "NamespaceQuota", "data-ns", "restricted"} {
+	for _, want := range []string{"KIND", "GUARANTEED", "CONDITIONS", "Workspace", "team-llm", "h800-rdma:8", "data-ns", "restricted"} {
 		if !strings.Contains(table, want) {
 			t.Fatalf("audit table missing %q:\n%s", want, table)
 		}
@@ -636,31 +684,11 @@ func TestAuditFormats(t *testing.T) {
 	if !slices.Equal(records[0], auditHeaders) {
 		t.Fatalf("csv header = %v, want %v", records[0], auditHeaders)
 	}
-	if records[1][0] != "NamespaceQuota" || records[2][0] != "Workspace" {
+	if records[1][0] != "Workspace" || records[2][0] != "Workspace" {
 		t.Fatalf("unexpected csv rows: %v", records)
 	}
 
 	if err := svc.Audit(ctx, AuditOptions{Format: "xml"}); err == nil {
 		t.Fatal("expected error for unsupported audit format")
-	}
-}
-
-func TestAuditIncludesStandaloneNamespaceCRs(t *testing.T) {
-	ctx := context.Background()
-	network := &v1.NamespaceNetwork{
-		ObjectMeta: metav1.ObjectMeta{Name: "edge-ns"},
-		Spec:       v1.NamespaceNetworkSpec{WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll}},
-	}
-	svc, _ := newEnhancementService(t, nil, []ctrlclient.Object{network}, nil)
-	report, err := svc.ComputeAudit(ctx)
-	if err != nil {
-		t.Fatalf("ComputeAudit: %v", err)
-	}
-	if len(report.Rows) != 1 {
-		t.Fatalf("rows = %+v, want the standalone NamespaceNetwork only", report.Rows)
-	}
-	row := report.Rows[0]
-	if row.Kind != "NamespaceNetwork" || row.EgressMode != string(v1.EgressModeDenyAll) {
-		t.Fatalf("unexpected row: %+v", row)
 	}
 }

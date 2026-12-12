@@ -329,13 +329,27 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 		instanceTypePolicy = v1.InstanceTypePolicyOptional
 	}
 	labels[naming.LabelInstanceTypePolicy] = string(instanceTypePolicy)
-	if ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace {
+	if ws.Spec.Network != nil && (ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace) {
 		labels[naming.LabelNetworkIsolated] = valueTrue
 	}
-	labels[naming.LabelWebhookMutate] = valueTrue
-	labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
-	labels[naming.LabelSyncShared] = valueTrue
-	if r.Kueue {
+	if ws.Spec.Compute != nil {
+		labels[naming.LabelWebhookMutate] = valueTrue
+	}
+	enforceSec := !adopted
+	if ws.Spec.EnforceSecurityPolicy != nil {
+		enforceSec = *ws.Spec.EnforceSecurityPolicy
+	}
+	if enforceSec {
+		labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
+	}
+	syncShared := !adopted
+	if ws.Spec.SyncSharedResources != nil {
+		syncShared = *ws.Spec.SyncSharedResources
+	}
+	if syncShared {
+		labels[naming.LabelSyncShared] = valueTrue
+	}
+	if r.Kueue && ws.Spec.Compute != nil {
 		labels[naming.LabelKueueManaged] = valueTrue
 	}
 	if !adopted {
@@ -417,13 +431,11 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 	adopted := nsOwned && cur.Annotations[naming.AnnotationAdopted] == valueTrue
 	retainPolicy := !adopted && ws.Spec.DeletionPolicy != v1.DeletionDelete
 
-	// Delete Workspace-created child CRs and wait for their finalizers, keeping
-	// pre-existing adopted CRs owned until LabelWorkspace is cleared below.
-	// On DeletionRetain, NamespaceNetwork and NamespaceQuota are preserved and
-	// detached into standalone CRs after stripping Workspace governance labels.
-	allGone, err := r.deleteFinalizeChildren(ctx, ws.Name, ns, retainPolicy)
-	if err != nil || !allGone {
-		return false, err
+	// Clean up Kueue queues first on every deletion policy.
+	if r.Kueue && !r.QueueDisabled {
+		if err := r.cleanupQueueStage(ctx, ns); err != nil {
+			return false, err
+		}
 	}
 
 	if nsOwned {
@@ -435,15 +447,27 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		if err := r.deleteLegacyNetworkPolicies(ctx, ns); err != nil {
 			return false, err
 		}
+		if !retainPolicy {
+			if !r.NetworkDisabled {
+				if err := r.cleanupNetworkStage(ctx, cfg, ns); err != nil {
+					return false, err
+				}
+			}
+			if !r.QuotaDisabled {
+				if err := r.cleanupQuotaStage(ctx, ns); err != nil {
+					return false, err
+				}
+			}
+			if !r.StorageDisabled {
+				if err := r.cleanupStorageStage(ctx, ns); err != nil {
+					return false, err
+				}
+			}
+		}
 	}
 
 	if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
 		return false, err
-	}
-	if r.AccessDisabled {
-		if err := r.finalizeAccessWhenDisabled(ctx, ws, cfg, ns, nsOwned); err != nil {
-			return false, err
-		}
 	}
 
 	if adopted {
@@ -457,7 +481,7 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		if err := r.finalizeRetainedWorkspace(ctx, ws, ns, cur, nsOwned); err != nil {
 			return false, err
 		}
-		log.Info("Retained Workspace Namespace with detached standalone network and quota policies", "namespace", ns)
+		log.Info("Retained Workspace Namespace with existing network and quota policies", "namespace", ns)
 		return true, nil
 	}
 	if err := r.finalizeDeletedWorkspace(ctx, ws, ns, cur, nsOwned); err != nil {
@@ -466,55 +490,9 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 	return true, nil
 }
 
-func workspaceChildObjects(ns string) []client.Object {
-	return []client.Object{
-		&v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-	}
-}
-
-func (r *WorkspaceReconciler) deleteFinalizeChildren(
-	ctx context.Context, wsName, ns string, retainPolicy bool,
-) (bool, error) {
-	children := []client.Object{
-		&v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-	}
-	if !retainPolicy {
-		children = append(children,
-			&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-			&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		)
-	}
-	if !r.AccessDisabled {
-		children = append(children, &v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}})
-	}
-	if !r.StorageDisabled && !retainPolicy {
-		children = append(children, &v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}})
-	}
-	allGone := true
-	for _, child := range children {
-		gone, err := r.deleteOwnedChild(ctx, wsName, child, false)
-		if err != nil {
-			return false, err
-		}
-		if !gone {
-			allGone = false
-		}
-	}
-	return allGone, nil
-}
-
 func (r *WorkspaceReconciler) finalizeDeletedWorkspace(
-	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool,
+	ctx context.Context, _ *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool,
 ) error {
-	for _, child := range workspaceChildObjects(ns) {
-		if _, err := r.deleteOwnedChild(ctx, ws.Name, child, true); err != nil {
-			return err
-		}
-	}
 	if nsOwned && cur.DeletionTimestamp.IsZero() {
 		logf.FromContext(ctx).Info("Deleting Workspace Namespace", "namespace", ns)
 		if err := r.Delete(ctx, cur); err != nil && !apierrors.IsNotFound(err) {
@@ -530,54 +508,119 @@ func (r *WorkspaceReconciler) finalizeAdoptedWorkspace(
 	if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
 		return err
 	}
-	if err := r.cleanupAdoptedNamespace(ctx, cur); err != nil {
-		return err
-	}
-	for _, child := range workspaceChildObjects(ns) {
-		if _, err := r.deleteOwnedChild(ctx, ws.Name, child, true); err != nil {
+	return r.cleanupAdoptedNamespace(ctx, cur)
+}
+
+func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
+	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool,
+) error {
+	keepNetwork := ws.Spec.Network != nil
+	if nsOwned {
+		if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
+			return err
+		}
+		if err := r.cleanupRetainedNamespace(ctx, cur, keepNetwork); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
-	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool,
-) error {
-	hasRetainedNetwork := r.ownedChildExists(ctx, ws.Name, &v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}})
-	if nsOwned {
-		if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
-			return err
-		}
-		// Strip Workspace governance labels (including kueue-managed, webhook-mutate,
-		// instance-type-policy, and workspace.scclabs.dev/name) before detaching
-		// NamespaceNetwork and NamespaceQuota so the retained Namespace stays
-		// cleanly isolated and quota-bound without broken Workspace/Kueue state.
-		if err := r.cleanupRetainedNamespace(ctx, cur, hasRetainedNetwork); err != nil {
-			return err
-		}
+func (r *WorkspaceReconciler) reconcileWorkspace(
+	ctx context.Context,
+	ws, orig *v1.Workspace,
+	cfg *platform.Config,
+	ns string,
+	effectiveSuspend, accessFrozen bool,
+	ttlRequeue time.Duration,
+) (bool, bool, time.Duration, error) {
+	adopted, hadShared, err := r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
+	if err != nil {
+		return false, effectiveSuspend, ttlRequeue, err
 	}
-	detached := []client.Object{
-		&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-	}
-	if !r.StorageDisabled {
-		detached = append(detached, &v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}})
-	}
-	for _, child := range detached {
-		if err := r.detachOwnedChild(ctx, ws.Name, child); err != nil {
-			return err
+	setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
+		fmt.Sprintf("namespace %s ready", ns))
+
+	if !adopted {
+		if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
+			return false, effectiveSuspend, ttlRequeue, err
 		}
 	}
-	for _, child := range []client.Object{
-		&v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-	} {
-		if _, err := r.deleteOwnedChild(ctx, ws.Name, child, true); err != nil {
-			return err
+	if err := r.ensurePlatformClientRoleBinding(ctx, ws, ns); err != nil {
+		return false, effectiveSuspend, ttlRequeue, err
+	}
+
+	syncShared := !adopted
+	if ws.Spec.SyncSharedResources != nil {
+		syncShared = *ws.Spec.SyncSharedResources
+	}
+	if r.SyncDisabled && syncShared {
+		if err := r.ensureCSIMaskConfigMaps(ctx, ws, cfg, ns); err != nil {
+			return false, effectiveSuspend, ttlRequeue, err
+		}
+		if _, err := r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared); err != nil {
+			return false, effectiveSuspend, ttlRequeue, err
 		}
 	}
-	return nil
+
+	curNS := &corev1.Namespace{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, curNS); err != nil {
+		return false, effectiveSuspend, ttlRequeue, err
+	}
+
+	netReady, proxyProfile, err := r.reconcileNetworkStage(ctx, ws, orig, curNS, cfg, ns)
+	if err != nil {
+		return false, effectiveSuspend, ttlRequeue, err
+	}
+	quotaReady, err := r.reconcileQuotaStage(ctx, ws, cfg, ns, effectiveSuspend)
+	if err != nil {
+		return false, effectiveSuspend, ttlRequeue, err
+	}
+	queueReady, ql, err := r.reconcileQueueStage(ctx, ws, cfg, ns, effectiveSuspend)
+	if err != nil {
+		return false, effectiveSuspend, ttlRequeue, err
+	}
+	storageReady, err := r.reconcileStorageStage(ctx, ws, cfg, ns)
+	if err != nil {
+		return false, effectiveSuspend, ttlRequeue, err
+	}
+
+	rbRequeue, err := r.reconcileRoleBindingLifecycle(ctx, ws, ns, accessFrozen)
+	if err != nil {
+		return false, effectiveSuspend, ttlRequeue, err
+	}
+	requeueAfter := minPositiveDuration(ttlRequeue, rbRequeue)
+
+	// Single atomic Namespace label update for network proxy + three-tier queue labels.
+	nsLabelUpdates := map[string]string{
+		naming.LabelEgressProxyProfile:         proxyProfile,
+		naming.LabelDefaultQueue:               ql.defaultQueue,
+		naming.LabelDefaultInstanceType:        ql.defaultInstanceType,
+		naming.LabelDefaultJobTTL:              ql.defaultJobTTL,
+		naming.LabelDefaultMaxExecTimeReserved: ql.maxExecReserved,
+		naming.LabelDefaultMaxExecTimeOnDemand: ql.maxExecOnDemand,
+		naming.LabelDefaultMaxExecTimeSpot:     ql.maxExecSpot,
+	}
+	if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, nsLabelUpdates, nil); err != nil {
+		return false, effectiveSuspend, requeueAfter, fmt.Errorf("patch namespace %s stage labels: %w", ns, err)
+	}
+
+	allReady := netReady && quotaReady && queueReady && storageReady
+	metrics.ObserveWorkspace(ws.Name, allReady, workspaceReservedByFamily(ws))
+	return allReady, effectiveSuspend, requeueAfter, nil
+}
+
+func workspaceReservedByFamily(ws *v1.Workspace) map[string]int32 {
+	out := map[string]int32{}
+	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil {
+		if ws.Spec.Compute.Reserved.Enabled == nil || *ws.Spec.Compute.Reserved.Enabled {
+			for _, rq := range ws.Spec.Compute.Reserved.Quotas {
+				fam := naming.HardwareFamilyKey(rq.GPUModel, rq.RDMA)
+				out[fam] += rq.GPUs
+			}
+		}
+	}
+	return out
 }
 
 func (r *WorkspaceReconciler) cleanupAdoptedNamespace(ctx context.Context, cur *corev1.Namespace) error {
@@ -598,6 +641,9 @@ func (r *WorkspaceReconciler) cleanupRetainedNamespace(
 		naming.LabelKueueManaged,
 		naming.LabelDefaultQueue,
 		naming.LabelDefaultInstanceType,
+		naming.LabelDefaultJobTTL,
+		naming.LabelEgressProxyProfile,
+		naming.LabelDefaultMaxExecTimeReserved,
 		naming.LabelDefaultMaxExecTimeOnDemand,
 		naming.LabelDefaultMaxExecTimeSpot,
 		naming.LabelSyncShared,
