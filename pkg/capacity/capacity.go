@@ -94,6 +94,8 @@ type WorkspaceQueueLane struct {
 	QueueClass                 string // "Reserved" | "OnDemand" | "Spot"
 	Cohort                     string
 	DepartmentCohort           string
+	SharedClusterQueue         bool
+	QueueingStrategy           string
 	FairSharingWeight          *int32
 	StopPolicy                 string
 	WithinClusterQueue         string
@@ -138,9 +140,11 @@ type poolMatcher struct {
 }
 
 var (
-	zeroBorrowLimit          int32
-	defaultBorrowMaxPrioVal  = naming.DefaultBorrowMaxPriorityThreshold
-	defaultFairSharingWeight = int32(1)
+	zeroBorrowLimit              int32
+	zeroStrBorrowLimit           = "0"
+	defaultBorrowMaxPrioVal      = naming.DefaultBorrowMaxPriorityThreshold
+	defaultFairSharingWeight     = int32(10)
+	defaultSpotFairSharingWeight = int32(1)
 )
 
 func compilePoolIndex(pools []v1.ResourcePool) poolIndex {
@@ -214,8 +218,19 @@ func EffectiveOnDemandEnabled(ws *v1.Workspace, computeCfg platform.ComputeConfi
 
 // EffectiveSpotEnabled reports whether ws has an active preemptible spot queue under computeCfg.
 func EffectiveSpotEnabled(ws *v1.Workspace, computeCfg platform.ComputeConfig) bool {
-	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.Spot != nil && ws.Spec.Compute.Spot.Enabled != nil {
-		return *ws.Spec.Compute.Spot.Enabled
+	if ws != nil && ws.Spec.Compute != nil {
+		if ws.Spec.Compute.Spot != nil && ws.Spec.Compute.Spot.Enabled != nil {
+			return *ws.Spec.Compute.Spot.Enabled
+		}
+		if ws.Spec.Compute.DefaultQueue == naming.SpotQueueName {
+			return true
+		}
+		if ws.Spec.Compute.Spot != nil && (len(ws.Spec.Compute.Spot.BorrowLimitByFamily) > 0 ||
+			ws.Spec.Compute.Spot.MaxExecutionTime != nil ||
+			ws.Spec.Compute.Spot.QueueingStrategy != "" ||
+			ws.Spec.Compute.Spot.FairSharingWeight != nil) {
+			return true
+		}
 	}
 	return computeCfg.EffectiveSpotEnabled()
 }
@@ -470,17 +485,63 @@ type queueLaneConfig struct {
 	cohort            string
 	departmentCohort  string
 	fairSharingWeight *int32
+	onDemandWeight    *int32
+	spotWeight        *int32
 	stopPolicy        string
+	reservedStrategy  string
+	onDemandStrategy  string
+	spotStrategy      string
+	sharedOnDemand    bool
+	sharedSpot        bool
+	cpuQuota          string
+	memoryQuota       string
 }
 
 func resolveQueueLaneConfig(ws *v1.Workspace, computeCfg platform.ComputeConfig) queueLaneConfig {
 	deptCohort := ""
 	var fairSharingWeight *int32
+	var onDemandWeight *int32
+	var spotWeight *int32
+	reservedStrategy := computeCfg.EffectiveQueueingStrategy(naming.ReservedQueueName)
+	onDemandStrategy := computeCfg.EffectiveQueueingStrategy(naming.OndemandQueueName)
+	spotStrategy := computeCfg.EffectiveQueueingStrategy(naming.SpotQueueName)
+	var cpuQuota, memoryQuota string
+
+	if ws != nil && ws.Spec.Quota != nil {
+		if ws.Spec.Quota.MaxCPU != nil {
+			cpuQuota = ws.Spec.Quota.MaxCPU.String()
+		}
+		if ws.Spec.Quota.MaxMemory != nil {
+			memoryQuota = ws.Spec.Quota.MaxMemory.String()
+		}
+	}
+
 	if ws != nil && ws.Spec.Compute != nil {
 		deptCohort = naming.DepartmentCohortName(ws.Spec.Compute.Cohort)
 		if ws.Spec.Compute.FairSharingWeight != nil && *ws.Spec.Compute.FairSharingWeight > 0 {
 			w := *ws.Spec.Compute.FairSharingWeight
 			fairSharingWeight = &w
+		}
+		if ws.Spec.Compute.Reserved != nil && ws.Spec.Compute.Reserved.QueueingStrategy != "" {
+			reservedStrategy = ws.Spec.Compute.Reserved.QueueingStrategy
+		}
+		if ws.Spec.Compute.OnDemand != nil {
+			if ws.Spec.Compute.OnDemand.QueueingStrategy != "" {
+				onDemandStrategy = ws.Spec.Compute.OnDemand.QueueingStrategy
+			}
+			if ws.Spec.Compute.OnDemand.FairSharingWeight != nil && *ws.Spec.Compute.OnDemand.FairSharingWeight > 0 {
+				w := *ws.Spec.Compute.OnDemand.FairSharingWeight
+				onDemandWeight = &w
+			}
+		}
+		if ws.Spec.Compute.Spot != nil {
+			if ws.Spec.Compute.Spot.QueueingStrategy != "" {
+				spotStrategy = ws.Spec.Compute.Spot.QueueingStrategy
+			}
+			if ws.Spec.Compute.Spot.FairSharingWeight != nil && *ws.Spec.Compute.Spot.FairSharingWeight > 0 {
+				w := *ws.Spec.Compute.Spot.FairSharingWeight
+				spotWeight = &w
+			}
 		}
 	}
 	cohort := naming.RootCohort
@@ -490,16 +551,94 @@ func resolveQueueLaneConfig(ws *v1.Workspace, computeCfg platform.ComputeConfig)
 	if fairSharingWeight == nil && computeCfg.EffectiveFairSharingEnabled() {
 		fairSharingWeight = &defaultFairSharingWeight
 	}
+	if onDemandWeight == nil {
+		onDemandWeight = fairSharingWeight
+	}
+	if spotWeight == nil && (computeCfg.EffectiveFairSharingEnabled() || fairSharingWeight != nil) {
+		spotWeight = &defaultSpotFairSharingWeight
+	}
 	stopPolicy := string(v1.SuspendPolicyHold)
 	if ws != nil && ws.Spec.SuspendPolicy == v1.SuspendPolicyHoldAndDrain {
 		stopPolicy = string(v1.SuspendPolicyHoldAndDrain)
+	}
+	var odSpec, spSpec *v1.WorkspaceElasticQueueSpec
+	if ws != nil && ws.Spec.Compute != nil {
+		odSpec = ws.Spec.Compute.OnDemand
+		spSpec = ws.Spec.Compute.Spot
 	}
 	return queueLaneConfig{
 		cohort:            cohort,
 		departmentCohort:  deptCohort,
 		fairSharingWeight: fairSharingWeight,
+		onDemandWeight:    onDemandWeight,
+		spotWeight:        spotWeight,
 		stopPolicy:        stopPolicy,
+		reservedStrategy:  reservedStrategy,
+		onDemandStrategy:  onDemandStrategy,
+		spotStrategy:      spotStrategy,
+		sharedOnDemand:    canUseSharedElasticCQ(ws, odSpec, naming.OndemandQueueName, computeCfg),
+		sharedSpot:        canUseSharedElasticCQ(ws, spSpec, naming.SpotQueueName, computeCfg),
+		cpuQuota:          cpuQuota,
+		memoryQuota:       memoryQuota,
 	}
+}
+
+func canUseSharedElasticCQ(
+	ws *v1.Workspace,
+	qSpec *v1.WorkspaceElasticQueueSpec,
+	queueName string,
+	computeCfg platform.ComputeConfig,
+) bool {
+	if ws == nil || ws.Spec.Compute == nil || !computeCfg.EffectiveSharedElasticClusterQueue() {
+		return false
+	}
+	if ws.Spec.Suspend || len(ws.Spec.ResourcePools) > 0 || ws.Spec.Compute.FairSharingWeight != nil {
+		return false
+	}
+	if ws.Spec.Quota != nil && (ws.Spec.Quota.MaxCPU != nil || ws.Spec.Quota.MaxMemory != nil) {
+		return false
+	}
+	if qSpec != nil {
+		if len(qSpec.BorrowLimitByFamily) > 0 || qSpec.FairSharingWeight != nil {
+			return false
+		}
+		if qSpec.QueueingStrategy != "" && qSpec.QueueingStrategy != computeCfg.EffectiveQueueingStrategy(queueName) {
+			return false
+		}
+	}
+	return true
+}
+
+// BuildSharedElasticClusterQueue constructs the cohort-shared elastic ClusterQueue lane
+// (ondemand or spot) used by standard Workspaces without per-tenant queue overrides.
+func BuildSharedElasticClusterQueue(
+	cohort, queueName string,
+	capRes *ClusterCapacityResult,
+	pools []v1.ResourcePool,
+	computeCfg platform.ComputeConfig,
+) WorkspaceQueueLane {
+	if capRes == nil {
+		capRes = &ClusterCapacityResult{}
+	}
+	var familiesBuf [inlineFamilyCap]resolvedFamily
+	var quotasBuf [inlineGuaranteeCap]normalizedReservedQuota
+	families, _, _ := collectQueueFamilies(familiesBuf[:0], quotasBuf[:0], capRes, pools, &v1.Workspace{})
+	flavors := appendElasticFlavors(make([]kf.FlavorQuota, 0, max(len(families), 1)), families, nil, "", "")
+	laneCfg := queueLaneConfig{
+		cohort:           cohort,
+		onDemandStrategy: computeCfg.EffectiveQueueingStrategy(naming.OndemandQueueName),
+		spotStrategy:     computeCfg.EffectiveQueueingStrategy(naming.SpotQueueName),
+		sharedOnDemand:   true,
+		sharedSpot:       true,
+	}
+	if computeCfg.EffectiveFairSharingEnabled() {
+		laneCfg.onDemandWeight = &defaultFairSharingWeight
+		laneCfg.spotWeight = &defaultSpotFairSharingWeight
+	}
+	if queueName == naming.SpotQueueName {
+		return buildSpotQueueLane(flavors, laneCfg)
+	}
+	return buildOnDemandQueueLane(flavors, laneCfg)
 }
 
 // BuildWorkspaceQueues constructs the desired Kueue queue lanes (reserved, ondemand, and/or spot)
@@ -546,7 +685,9 @@ func BuildWorkspaceQueues(
 	out := make([]WorkspaceQueueLane, 0, laneCount)
 
 	if reservedEnabled {
-		resFlavors := appendReservedFlavors(flavorPool, families, reservedQuotas, wsQuotaByFam)
+		resFlavors := appendReservedFlavors(
+			flavorPool, families, reservedQuotas, wsQuotaByFam, laneCfg.cpuQuota, laneCfg.memoryQuota,
+		)
 		n := len(resFlavors)
 		resFlavors = resFlavors[:n:n]
 		flavorPool = flavorPool[n:n:cap(flavorPool)]
@@ -557,7 +698,7 @@ func BuildWorkspaceQueues(
 		if ws.Spec.Compute.OnDemand != nil {
 			borrowByFamily = ws.Spec.Compute.OnDemand.BorrowLimitByFamily
 		}
-		odFlavors := appendElasticFlavors(flavorPool, families, borrowByFamily)
+		odFlavors := appendElasticFlavors(flavorPool, families, borrowByFamily, laneCfg.cpuQuota, laneCfg.memoryQuota)
 		n := len(odFlavors)
 		odFlavors = odFlavors[:n:n]
 		flavorPool = flavorPool[n:n:cap(flavorPool)]
@@ -568,7 +709,7 @@ func BuildWorkspaceQueues(
 		if ws.Spec.Compute.Spot != nil {
 			borrowByFamily = ws.Spec.Compute.Spot.BorrowLimitByFamily
 		}
-		spotFlavors := appendElasticFlavors(flavorPool, families, borrowByFamily)
+		spotFlavors := appendElasticFlavors(flavorPool, families, borrowByFamily, laneCfg.cpuQuota, laneCfg.memoryQuota)
 		out = append(out, buildSpotQueueLane(spotFlavors, laneCfg))
 	}
 	return out, nil
@@ -811,6 +952,7 @@ func buildReservedQueueLane(
 		QueueClass:               queueClassReserved,
 		Cohort:                   laneCfg.cohort,
 		DepartmentCohort:         laneCfg.departmentCohort,
+		QueueingStrategy:         laneCfg.reservedStrategy,
 		FairSharingWeight:        laneCfg.fairSharingWeight,
 		StopPolicy:               laneCfg.stopPolicy,
 		WithinClusterQueue:       policyLowerPrio,
@@ -830,7 +972,9 @@ func buildOnDemandQueueLane(
 		QueueClass:                 queueClassOD,
 		Cohort:                     laneCfg.cohort,
 		DepartmentCohort:           laneCfg.departmentCohort,
-		FairSharingWeight:          laneCfg.fairSharingWeight,
+		SharedClusterQueue:         laneCfg.sharedOnDemand,
+		QueueingStrategy:           laneCfg.onDemandStrategy,
+		FairSharingWeight:          laneCfg.onDemandWeight,
 		StopPolicy:                 laneCfg.stopPolicy,
 		WithinClusterQueue:         policyLowerPrio,
 		ReclaimWithinCohort:        policyAny,
@@ -850,7 +994,9 @@ func buildSpotQueueLane(
 		QueueClass:               queueClassSpot,
 		Cohort:                   laneCfg.cohort,
 		DepartmentCohort:         laneCfg.departmentCohort,
-		FairSharingWeight:        laneCfg.fairSharingWeight,
+		SharedClusterQueue:       laneCfg.sharedSpot,
+		QueueingStrategy:         laneCfg.spotStrategy,
+		FairSharingWeight:        laneCfg.spotWeight,
 		StopPolicy:               laneCfg.stopPolicy,
 		WithinClusterQueue:       policyNever,
 		ReclaimWithinCohort:      policyNever,
@@ -864,6 +1010,7 @@ func appendReservedFlavors(
 	families []resolvedFamily,
 	quotas []normalizedReservedQuota,
 	wsQuotaByFam map[familyKey]v1.WorkspaceReservedQuota,
+	cpuQuota, memoryQuota string,
 ) []kf.FlavorQuota {
 	for _, rf := range families {
 		entry := kf.FlavorQuota{
@@ -877,13 +1024,32 @@ func appendReservedFlavors(
 		} else if rf.key.gpuModel != naming.GPUModelCPU {
 			entry.BorrowLimitPtr = &zeroBorrowLimit
 		}
+		if rf.key.gpuModel == naming.GPUModelCPU {
+			if cpuQuota != "" {
+				entry.NominalCPU = cpuQuota
+				entry.BorrowCPULimit = &zeroStrBorrowLimit
+			}
+			if memoryQuota != "" {
+				entry.NominalMemory = memoryQuota
+				entry.BorrowMemLimit = &zeroStrBorrowLimit
+			}
+		}
 		dst = append(dst, entry)
 	}
 	if len(dst) == 0 {
-		dst = append(dst, kf.FlavorQuota{
+		entry := kf.FlavorQuota{
 			Name:       naming.GPUModelCPU,
 			NominalGPU: 0,
-		})
+		}
+		if cpuQuota != "" {
+			entry.NominalCPU = cpuQuota
+			entry.BorrowCPULimit = &zeroStrBorrowLimit
+		}
+		if memoryQuota != "" {
+			entry.NominalMemory = memoryQuota
+			entry.BorrowMemLimit = &zeroStrBorrowLimit
+		}
+		dst = append(dst, entry)
 	}
 	return dst
 }
@@ -892,20 +1058,37 @@ func appendElasticFlavors(
 	dst []kf.FlavorQuota,
 	families []resolvedFamily,
 	borrowByFlavor map[string]int32,
+	cpuQuota, memoryQuota string,
 ) []kf.FlavorQuota {
 	for _, rf := range families {
-		dst = append(dst, kf.FlavorQuota{
+		entry := kf.FlavorQuota{
 			Name:           rf.flavorName,
 			GPUResource:    rf.gpuResource,
 			NominalGPU:     0,
 			BorrowLimitPtr: lookupFamilyLimit(borrowByFlavor, rf),
-		})
+		}
+		if rf.key.gpuModel == naming.GPUModelCPU {
+			if cpuQuota != "" {
+				entry.NominalCPU = cpuQuota
+			}
+			if memoryQuota != "" {
+				entry.NominalMemory = memoryQuota
+			}
+		}
+		dst = append(dst, entry)
 	}
 	if len(dst) == 0 {
-		dst = append(dst, kf.FlavorQuota{
+		entry := kf.FlavorQuota{
 			Name:       naming.GPUModelCPU,
 			NominalGPU: 0,
-		})
+		}
+		if cpuQuota != "" {
+			entry.NominalCPU = cpuQuota
+		}
+		if memoryQuota != "" {
+			entry.NominalMemory = memoryQuota
+		}
+		dst = append(dst, entry)
 	}
 	return dst
 }

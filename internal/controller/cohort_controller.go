@@ -295,6 +295,12 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	if err := r.reconcileDepartmentCohorts(ctx, workspaces.Items, computeCfg); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.reconcileWorkloadPriorityClasses(ctx); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.reconcileSharedElasticClusterQueues(ctx, workspaces.Items, &res, pools.Items, computeCfg, gpuResources, extraResources); err != nil {
+		return ctrl.Result{}, err
+	}
 	if topologySupported {
 		if err := r.pruneStaleTopologies(ctx, desiredTopologies); err != nil {
 			return ctrl.Result{}, err
@@ -521,6 +527,128 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 	}
 	r.setActiveConflicts(&r.cohortConflicts, activeConflicts)
 	return r.pruneStaleDepartmentCohorts(ctx, desired)
+}
+
+func (r *CohortProjectionReconciler) reconcileWorkloadPriorityClasses(ctx context.Context) error {
+	if r.RESTMapper() != nil && !kf.WorkloadPriorityClassInstalled(r.RESTMapper()) {
+		return nil
+	}
+	specs := []struct {
+		name  string
+		desc  string
+		value int32
+	}{
+		{naming.WorkloadPriorityReserved, "Kueue workload priority for pre-paid reserved queue", naming.WorkloadPriorityReservedValue},
+		{naming.WorkloadPriorityOnDemand, "Kueue workload priority for post-paid ondemand queue", naming.WorkloadPriorityOnDemandValue},
+		{naming.WorkloadPrioritySpot, "Kueue workload priority for preemptible spot queue", naming.WorkloadPrioritySpotValue},
+	}
+	for _, s := range specs {
+		wpc := kf.WorkloadPriorityClass(s.name, s.desc, s.value)
+		if _, err := applyIfChanged(ctx, r.Client, wpc); err != nil {
+			if meta.IsNoMatchError(err) {
+				return nil
+			}
+			return fmt.Errorf("apply WorkloadPriorityClass %s: %w", s.name, err)
+		}
+	}
+	return nil
+}
+
+type sharedCQKey struct {
+	cohort    string
+	queueName string
+}
+
+func (r *CohortProjectionReconciler) reconcileSharedElasticClusterQueues(
+	ctx context.Context,
+	workspaces []v1.Workspace,
+	capRes *capacity.ClusterCapacityResult,
+	pools []v1.ResourcePool,
+	computeCfg platform.ComputeConfig,
+	gpuResources, extraResources []string,
+) error {
+	desired := map[string]sharedCQKey{}
+	if computeCfg.EffectiveSharedElasticClusterQueue() {
+		for i := range workspaces {
+			ws := &workspaces[i]
+			if ws.Spec.Compute == nil || !ws.DeletionTimestamp.IsZero() {
+				continue
+			}
+			lanes, err := capacity.BuildWorkspaceQueues(ws, capRes, pools, computeCfg)
+			if err != nil {
+				continue
+			}
+			for j := range lanes {
+				if !lanes[j].SharedClusterQueue {
+					continue
+				}
+				cqName := naming.SharedClusterQueue(lanes[j].Cohort, lanes[j].Name)
+				desired[cqName] = sharedCQKey{cohort: lanes[j].Cohort, queueName: lanes[j].Name}
+			}
+		}
+	}
+
+	names := make([]string, 0, len(desired))
+	for name := range desired {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	for _, cqName := range names {
+		key := desired[cqName]
+		lane := capacity.BuildSharedElasticClusterQueue(key.cohort, key.queueName, capRes, pools, computeCfg)
+		cq := kf.ClusterQueue(kf.ClusterQueueOptions{
+			Name:                       cqName,
+			QueueName:                  lane.Name,
+			Cohort:                     lane.Cohort,
+			QueueClass:                 lane.QueueClass,
+			Shared:                     true,
+			QueueingStrategy:           lane.QueueingStrategy,
+			Flavors:                    lane.Flavors,
+			FairSharingWeight:          lane.FairSharingWeight,
+			WithinClusterQueue:         lane.WithinClusterQueue,
+			ReclaimWithinCohort:        lane.ReclaimWithinCohort,
+			BorrowWithinCohortPolicy:   lane.BorrowWithinCohortPolicy,
+			BorrowMaxPriorityThreshold: lane.BorrowMaxPriorityThreshold,
+			ExtraResources:             extraResources,
+			GPUResources:               gpuResources,
+		})
+		if _, err := applyIfChanged(ctx, r.Client, cq); err != nil {
+			if meta.IsNoMatchError(err) {
+				return nil
+			}
+			return fmt.Errorf("apply shared ClusterQueue %s: %w", cqName, err)
+		}
+	}
+
+	return r.pruneStaleSharedClusterQueues(ctx, desired)
+}
+
+func (r *CohortProjectionReconciler) pruneStaleSharedClusterQueues(
+	ctx context.Context,
+	desired map[string]sharedCQKey,
+) error {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ClusterQueueList"))
+	if err := r.List(ctx, list, client.MatchingLabels{
+		naming.LabelManagedBy:   naming.ManagedBy,
+		naming.LabelSharedQueue: valueTrue,
+	}); err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("list managed shared ClusterQueues: %w", err)
+	}
+	for i := range list.Items {
+		cq := &list.Items[i]
+		if _, keep := desired[cq.GetName()]; keep || !cq.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		if err := r.Delete(ctx, cq); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete stale shared ClusterQueue %s: %w", cq.GetName(), err)
+		}
+	}
+	return nil
 }
 
 func (r *CohortProjectionReconciler) pruneStaleDepartmentCohorts(ctx context.Context, desired map[string]bool) error {

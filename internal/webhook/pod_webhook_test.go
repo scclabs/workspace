@@ -1636,22 +1636,22 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 	if !resp.Allowed {
 		t.Fatalf("expected standalone spot pod allowed, got %+v", resp.Result)
 	}
-	var sawQueueSpot, sawQueueClassSpot, sawSpotPrio bool
+	var sawQueueSpot, sawSpotWPC, sawSpotPrio bool
 	for _, p := range resp.Patches {
 		if (p.Path == "/metadata/labels/kueue.x-k8s.io~1queue-name" && p.Value == naming.SpotQueueName) ||
 			(p.Path == "/metadata/labels" && fmt.Sprint(p.Value) != "" && strings.Contains(fmt.Sprint(p.Value), "kueue.x-k8s.io/queue-name:spot")) {
 			sawQueueSpot = true
 		}
-		if (p.Path == "/metadata/labels/workspace.scclabs.dev~1queue-class" && p.Value == "Spot") ||
-			(p.Path == "/metadata/labels" && strings.Contains(fmt.Sprint(p.Value), "workspace.scclabs.dev/queue-class:Spot")) {
-			sawQueueClassSpot = true
+		if (p.Path == "/metadata/labels/kueue.x-k8s.io~1priority-class" && p.Value == naming.WorkloadPrioritySpot) ||
+			(p.Path == "/metadata/labels" && strings.Contains(fmt.Sprint(p.Value), "kueue.x-k8s.io/priority-class:"+naming.WorkloadPrioritySpot)) {
+			sawSpotWPC = true
 		}
 		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
 			sawSpotPrio = true
 		}
 	}
-	if !sawQueueSpot || !sawQueueClassSpot || !sawSpotPrio {
-		t.Fatalf("expected spot queue/class/priority patches, got %+v", resp.Patches)
+	if !sawQueueSpot || !sawSpotWPC || !sawSpotPrio {
+		t.Fatalf("expected spot queue/workload-priority/priorityClassName patches, got %+v", resp.Patches)
 	}
 
 	// 2. Submitting high-priority class to spot queue is denied.
@@ -1734,21 +1734,18 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 	if !respChild.Allowed {
 		t.Fatalf("expected child spot pod allowed, got %+v", respChild.Result)
 	}
-	var childClassSpot, childSpotPrio, childInjectedQueueName bool
+	var childSpotPrio, childInjectedQueueName bool
 	for _, p := range respChild.Patches {
 		if strings.Contains(p.Path, "queue-name") && !strings.Contains(p.Path, "local-queue-name") {
 			childInjectedQueueName = true
-		}
-		if strings.Contains(p.Path, "queue-class") && p.Value == "Spot" {
-			childClassSpot = true
 		}
 		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
 			childSpotPrio = true
 		}
 	}
-	if childInjectedQueueName || !childClassSpot || !childSpotPrio {
-		t.Fatalf("unexpected child spot pod patches (injectedQueue=%v class=%v prio=%v): %+v",
-			childInjectedQueueName, childClassSpot, childSpotPrio, respChild.Patches)
+	if childInjectedQueueName || !childSpotPrio {
+		t.Fatalf("unexpected child spot pod patches (injectedQueue=%v prio=%v): %+v",
+			childInjectedQueueName, childSpotPrio, respChild.Patches)
 	}
 
 	childHighPrio := childSpotPod.DeepCopy()

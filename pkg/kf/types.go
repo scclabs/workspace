@@ -21,14 +21,16 @@ const (
 
 // The operator speaks Kueue v1beta2 only.
 var (
-	KueueGroupVersion      = schema.GroupVersion{Group: KueueGroup, Version: "v1beta2"}
-	LocalQueueGVK          = KueueGroupVersion.WithKind("LocalQueue")
-	ClusterQueueGVK        = KueueGroupVersion.WithKind("ClusterQueue")
-	ResourceFlavorGVK      = KueueGroupVersion.WithKind("ResourceFlavor")
-	CohortGVK              = KueueGroupVersion.WithKind("Cohort")
-	TopologyGVK            = KueueGroupVersion.WithKind("Topology")
-	CiliumNetworkPolicyGVK = schema.GroupVersionKind{Group: CiliumGroup, Version: "v2", Kind: "CiliumNetworkPolicy"}
-	MultiNetworkPolicyGVK  = schema.GroupVersionKind{
+	KueueGroupVersion        = schema.GroupVersion{Group: KueueGroup, Version: "v1beta2"}
+	LocalQueueGVK            = KueueGroupVersion.WithKind("LocalQueue")
+	ClusterQueueGVK          = KueueGroupVersion.WithKind("ClusterQueue")
+	ResourceFlavorGVK        = KueueGroupVersion.WithKind("ResourceFlavor")
+	CohortGVK                = KueueGroupVersion.WithKind("Cohort")
+	TopologyGVK              = KueueGroupVersion.WithKind("Topology")
+	WorkloadGVK              = KueueGroupVersion.WithKind("Workload")
+	WorkloadPriorityClassGVK = KueueGroupVersion.WithKind("WorkloadPriorityClass")
+	CiliumNetworkPolicyGVK   = schema.GroupVersionKind{Group: CiliumGroup, Version: "v2", Kind: "CiliumNetworkPolicy"}
+	MultiNetworkPolicyGVK    = schema.GroupVersionKind{
 		Group: MultiNetworkPolicyGroup, Version: "v1beta1", Kind: "MultiNetworkPolicy",
 	}
 	ReferenceGrantGVK = schema.GroupVersionKind{Group: GatewayAPIGroup, Version: "v1beta1", Kind: "ReferenceGrant"}
@@ -53,6 +55,16 @@ func KueueInstalled(mapper meta.RESTMapper) bool {
 // TopologyInstalled reports whether the Kueue v1beta2 Topology API is served.
 func TopologyInstalled(mapper meta.RESTMapper) bool {
 	return gvkServed(mapper, TopologyGVK)
+}
+
+// WorkloadPriorityClassInstalled reports whether the Kueue v1beta2 WorkloadPriorityClass API is served.
+func WorkloadPriorityClassInstalled(mapper meta.RESTMapper) bool {
+	return gvkServed(mapper, WorkloadPriorityClassGVK)
+}
+
+// WorkloadInstalled reports whether the Kueue v1beta2 Workload API is served.
+func WorkloadInstalled(mapper meta.RESTMapper) bool {
+	return gvkServed(mapper, WorkloadGVK)
 }
 
 // CiliumInstalled reports whether cilium.io/v2 CiliumNetworkPolicy is served.

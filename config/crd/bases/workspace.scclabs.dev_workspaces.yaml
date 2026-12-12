@@ -149,12 +149,29 @@ spec:
                       enabled:
                         description: |-
                           enabled controls whether the namespace receives this managed elastic queue.
-                          When nil, inherits platform compute defaults (default true).
+                          When nil, inherits platform compute defaults (ondemand defaults to true; spot defaults to false
+                          unless ondemand is disabled on a tidal cluster or compute.spotEnabled is true).
                         type: boolean
+                      fairSharingWeight:
+                        description: |-
+                          fairSharingWeight optionally overrides the Kueue FairSharing weight for this elastic queue
+                          independently from spec.compute.fairSharingWeight.
+                        format: int32
+                        maximum: 10000
+                        minimum: 1
+                        type: integer
                       maxExecutionTime:
                         description: |-
                           maxExecutionTime optionally sets the default and upper-bound maximum workload
                           execution time for this elastic queue.
+                        type: string
+                      queueingStrategy:
+                        description: |-
+                          queueingStrategy selects the Kueue ClusterQueue queueing strategy for this elastic queue
+                          ("BestEffortFIFO" or "StrictFIFO"). Empty inherits platform defaults ("BestEffortFIFO").
+                        enum:
+                        - BestEffortFIFO
+                        - StrictFIFO
                         type: string
                     type: object
                     x-kubernetes-validations:
@@ -175,6 +192,15 @@ spec:
                         description: |-
                           maxExecutionTime optionally sets the default and upper-bound maximum workload
                           execution time for the reserved queue.
+                        type: string
+                      queueingStrategy:
+                        description: |-
+                          queueingStrategy selects the Kueue ClusterQueue queueing strategy for the reserved queue
+                          ("BestEffortFIFO" or "StrictFIFO"). Empty inherits platform compute.reservedQueueingStrategy
+                          (default "BestEffortFIFO"). Set "StrictFIFO" to prevent multi-node gang jobs from starvation.
+                        enum:
+                        - BestEffortFIFO
+                        - StrictFIFO
                         type: string
                       quotas:
                         description: |-
@@ -239,12 +265,29 @@ spec:
                       enabled:
                         description: |-
                           enabled controls whether the namespace receives this managed elastic queue.
-                          When nil, inherits platform compute defaults (default true).
+                          When nil, inherits platform compute defaults (ondemand defaults to true; spot defaults to false
+                          unless ondemand is disabled on a tidal cluster or compute.spotEnabled is true).
                         type: boolean
+                      fairSharingWeight:
+                        description: |-
+                          fairSharingWeight optionally overrides the Kueue FairSharing weight for this elastic queue
+                          independently from spec.compute.fairSharingWeight.
+                        format: int32
+                        maximum: 10000
+                        minimum: 1
+                        type: integer
                       maxExecutionTime:
                         description: |-
                           maxExecutionTime optionally sets the default and upper-bound maximum workload
                           execution time for this elastic queue.
+                        type: string
+                      queueingStrategy:
+                        description: |-
+                          queueingStrategy selects the Kueue ClusterQueue queueing strategy for this elastic queue
+                          ("BestEffortFIFO" or "StrictFIFO"). Empty inherits platform defaults ("BestEffortFIFO").
+                        enum:
+                        - BestEffortFIFO
+                        - StrictFIFO
                         type: string
                     type: object
                     x-kubernetes-validations:

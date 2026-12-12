@@ -637,7 +637,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, err
 	}
-	queueReady, ql, err := r.reconcileQueueStage(ctx, ws, cfg, ns, effectiveSuspend)
+	queueReady, _, err := r.reconcileQueueStage(ctx, ws, cfg, ns, effectiveSuspend)
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, err
 	}
@@ -648,15 +648,16 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	}
 	requeueAfter := minPositiveDuration(minPositiveDuration(ttlRequeue, sharedRequeue), rbRequeue)
 
-	// Single atomic Namespace label update for network proxy + three-tier queue labels.
+	// Update network proxy label and clear deprecated queue config relay labels
+	// (webhooks now read Workspace directly from the local informer cache).
 	nsLabelUpdates := map[string]string{
 		naming.LabelEgressProxyProfile:         proxyProfile,
-		naming.LabelDefaultQueue:               ql.defaultQueue,
-		naming.LabelDefaultInstanceType:        ql.defaultInstanceType,
-		naming.LabelDefaultJobTTL:              ql.defaultJobTTL,
-		naming.LabelDefaultMaxExecTimeReserved: ql.maxExecReserved,
-		naming.LabelDefaultMaxExecTimeOnDemand: ql.maxExecOnDemand,
-		naming.LabelDefaultMaxExecTimeSpot:     ql.maxExecSpot,
+		naming.LabelDefaultQueue:               "",
+		naming.LabelDefaultInstanceType:        "",
+		naming.LabelDefaultJobTTL:              "",
+		naming.LabelDefaultMaxExecTimeReserved: "",
+		naming.LabelDefaultMaxExecTimeOnDemand: "",
+		naming.LabelDefaultMaxExecTimeSpot:     "",
 	}
 	if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, nsLabelUpdates, nil); err != nil {
 		return false, effectiveSuspend, requeueAfter, fmt.Errorf("patch namespace %s stage labels: %w", ns, err)

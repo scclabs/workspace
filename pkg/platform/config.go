@@ -405,11 +405,26 @@ type ComputeConfig struct {
 	// Nil defaults to true; set false on pure tidal/spot-only clusters.
 	OnDemandEnabled *bool `json:"ondemandEnabled,omitempty"`
 	// SpotEnabled controls whether namespaces get a preemptible "spot" queue by default.
-	// Nil defaults to true.
+	// Nil defaults to false on regular clusters (reduces ClusterQueue fan-out) and true
+	// when ondemandEnabled is false (pure tidal/spot-only clusters) or defaultQueue is "spot".
 	SpotEnabled *bool `json:"spotEnabled,omitempty"`
+	// SharedElasticClusterQueue lets standard elastic LocalQueues (ondemand/spot) without
+	// per-tenant borrow limits, custom weights, pool restrictions, or suspend overrides
+	// share a cohort-level ClusterQueue instead of creating 1:1 per-workspace ClusterQueues.
+	// Nil defaults to true.
+	SharedElasticClusterQueue *bool `json:"sharedElasticClusterQueue,omitempty"`
 	// DefaultQueue selects the cluster-wide default LocalQueue ("reserved", "ondemand", or "spot").
 	// Empty defaults to "reserved" (when quotas are configured) -> "ondemand" -> "spot".
 	DefaultQueue string `json:"defaultQueue,omitempty"`
+	// ReservedQueueingStrategy optionally sets the default Kueue queueingStrategy for reserved
+	// ClusterQueues ("BestEffortFIFO" or "StrictFIFO"; empty defaults to "BestEffortFIFO").
+	ReservedQueueingStrategy string `json:"reservedQueueingStrategy,omitempty"`
+	// OnDemandQueueingStrategy optionally sets the default Kueue queueingStrategy for ondemand
+	// ClusterQueues ("BestEffortFIFO" or "StrictFIFO"; empty defaults to "BestEffortFIFO").
+	OnDemandQueueingStrategy string `json:"ondemandQueueingStrategy,omitempty"`
+	// SpotQueueingStrategy optionally sets the default Kueue queueingStrategy for spot
+	// ClusterQueues ("BestEffortFIFO" or "StrictFIFO"; empty defaults to "BestEffortFIFO").
+	SpotQueueingStrategy string `json:"spotQueueingStrategy,omitempty"`
 	// DefaultTopologyLevels optionally sets cluster-wide default Kueue Topology node label
 	// keys (broadest to narrowest) applied to GPU ResourceFlavors without pool-level override.
 	DefaultTopologyLevels []string `json:"defaultTopologyLevels,omitempty"`
@@ -428,8 +443,34 @@ func (c ComputeConfig) EffectiveOnDemandEnabled() bool {
 }
 
 // EffectiveSpotEnabled reports whether namespaces receive a "spot" queue by default.
+// Defaults to false unless explicitly enabled, defaultQueue is "spot", or ondemand is disabled.
 func (c ComputeConfig) EffectiveSpotEnabled() bool {
-	return c.SpotEnabled == nil || *c.SpotEnabled
+	if c.SpotEnabled != nil {
+		return *c.SpotEnabled
+	}
+	return !c.EffectiveOnDemandEnabled() || strings.TrimSpace(c.DefaultQueue) == queueNameSpot
+}
+
+// EffectiveSharedElasticClusterQueue reports whether standard elastic queues share a cohort-level ClusterQueue.
+func (c ComputeConfig) EffectiveSharedElasticClusterQueue() bool {
+	return c.SharedElasticClusterQueue == nil || *c.SharedElasticClusterQueue
+}
+
+// EffectiveQueueingStrategy returns the default Kueue queueingStrategy for the given logical queue name.
+func (c ComputeConfig) EffectiveQueueingStrategy(queueName string) string {
+	var raw string
+	switch queueName {
+	case naming.ReservedQueueName:
+		raw = strings.TrimSpace(c.ReservedQueueingStrategy)
+	case queueNameOnDemand:
+		raw = strings.TrimSpace(c.OnDemandQueueingStrategy)
+	case queueNameSpot:
+		raw = strings.TrimSpace(c.SpotQueueingStrategy)
+	}
+	if raw == "" {
+		return naming.QueueingStrategyBestEffortFIFO
+	}
+	return raw
 }
 
 // EffectiveFairSharingEnabled reports whether default Cohort FairSharing is enabled cluster-wide.

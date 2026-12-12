@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"gomodules.xyz/jsonpatch/v2"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -1820,39 +1821,88 @@ func lookupNamespaceAdmission(
 	if strings.HasSuffix(nsName, naming.BuildNamespaceSuffix) && ns.Labels[naming.LabelInstanceTypePolicy] == "" {
 		return nil, true, nil
 	}
-	defQueue := strings.TrimSpace(ns.Labels[naming.LabelDefaultQueue])
-	if defQueue == "" {
-		if cfg != nil {
-			defQueue = cfg.Compute.EffectiveDefaultQueue()
-		} else {
-			defQueue = naming.OndemandQueueName
-		}
+	info := &admissionNamespaceInfo{
+		ns:                  ns,
+		defaultQueue:        strings.TrimSpace(ns.Labels[naming.LabelDefaultQueue]),
+		defaultInstanceType: strings.TrimSpace(ns.Labels[naming.LabelDefaultInstanceType]),
+		egressProxyProfile:  strings.TrimSpace(ns.Labels[naming.LabelEgressProxyProfile]),
 	}
-	var maxExecReserved, maxExecOnDemand, maxExecSpot string
 	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeReserved])); ok {
-		maxExecReserved = strconv.FormatInt(secs, 10)
+		info.maxExecTimeReserved = strconv.FormatInt(secs, 10)
 	}
 	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeOnDemand])); ok {
-		maxExecOnDemand = strconv.FormatInt(secs, 10)
+		info.maxExecTimeOnDemand = strconv.FormatInt(secs, 10)
 	}
 	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultMaxExecTimeSpot])); ok {
-		maxExecSpot = strconv.FormatInt(secs, 10)
+		info.maxExecTimeSpot = strconv.FormatInt(secs, 10)
 	}
-	var defaultJobTTL int32
 	if secs, ok := parsePositiveSeconds(strings.TrimSpace(ns.Labels[naming.LabelDefaultJobTTL])); ok &&
 		secs >= minDefaultJobTTLSeconds && secs <= math.MaxInt32 {
-		defaultJobTTL = int32(secs)
+		info.defaultJobTTL = int32(secs)
 	}
-	return &admissionNamespaceInfo{
-		ns:                  ns,
-		defaultQueue:        defQueue,
-		defaultInstanceType: strings.TrimSpace(ns.Labels[naming.LabelDefaultInstanceType]),
-		maxExecTimeReserved: maxExecReserved,
-		maxExecTimeOnDemand: maxExecOnDemand,
-		maxExecTimeSpot:     maxExecSpot,
-		egressProxyProfile:  strings.TrimSpace(ns.Labels[naming.LabelEgressProxyProfile]),
-		defaultJobTTL:       defaultJobTTL,
-	}, false, nil
+
+	// Read Workspace directly from the local informer cache (zero API server RTT)
+	// instead of relying on Namespace label relay copies.
+	wsName := strings.TrimSpace(ns.Labels[naming.LabelWorkspace])
+	if wsName == "" {
+		wsName = nsName
+	}
+	ws := &v1.Workspace{}
+	if wsErr := c.Get(ctx, types.NamespacedName{Name: wsName}, ws); wsErr == nil && ws.Spec.Compute != nil {
+		applyWorkspaceAdmissionConfig(info, ws)
+	}
+
+	if info.defaultQueue == "" {
+		if cfg != nil {
+			info.defaultQueue = cfg.Compute.EffectiveDefaultQueue()
+		} else {
+			info.defaultQueue = naming.OndemandQueueName
+		}
+	}
+	return info, false, nil
+}
+
+func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, ws *v1.Workspace) {
+	if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
+		info.defaultQueue = q
+	} else if q := strings.TrimSpace(ws.Spec.Compute.DefaultQueue); q != "" {
+		info.defaultQueue = q
+	}
+	if it := strings.TrimSpace(ws.Spec.Compute.DefaultInstanceType); it != "" {
+		info.defaultInstanceType = it
+	}
+	if ws.Spec.Compute.DefaultJobTTLSecondsAfterFinished != nil {
+		if ttl := *ws.Spec.Compute.DefaultJobTTLSecondsAfterFinished; ttl >= minDefaultJobTTLSeconds {
+			info.defaultJobTTL = ttl
+		}
+	}
+	if fallback := durationToWholeSeconds(ws.Spec.Compute.MaxExecutionTime); fallback != "" {
+		info.maxExecTimeReserved = fallback
+		info.maxExecTimeOnDemand = fallback
+		info.maxExecTimeSpot = fallback
+	}
+	if ws.Spec.Compute.Reserved != nil {
+		if s := durationToWholeSeconds(ws.Spec.Compute.Reserved.MaxExecutionTime); s != "" {
+			info.maxExecTimeReserved = s
+		}
+	}
+	if ws.Spec.Compute.OnDemand != nil {
+		if s := durationToWholeSeconds(ws.Spec.Compute.OnDemand.MaxExecutionTime); s != "" {
+			info.maxExecTimeOnDemand = s
+		}
+	}
+	if ws.Spec.Compute.Spot != nil {
+		if s := durationToWholeSeconds(ws.Spec.Compute.Spot.MaxExecutionTime); s != "" {
+			info.maxExecTimeSpot = s
+		}
+	}
+}
+
+func durationToWholeSeconds(d *metav1.Duration) string {
+	if d == nil || d.Duration < time.Second {
+		return ""
+	}
+	return strconv.FormatInt(int64(d.Duration/time.Second), 10)
 }
 
 // egressProxyEnvVars returns the proxy env defaults for a platform egress
@@ -1945,6 +1995,15 @@ func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1
 	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
 		effectiveQueue = naming.SpotQueueName
 	}
+	if !hasSuspendedParent && !trusted && effectiveQueue != "" && mutated.Labels[naming.LabelKueuePriorityClass] == "" {
+		if wpc := defaultWorkloadPriorityClassForQueue(effectiveQueue); wpc != "" {
+			if mutated.Labels == nil {
+				mutated.Labels = map[string]string{}
+			}
+			mutated.Labels[naming.LabelKueuePriorityClass] = wpc
+			changed = true
+		}
+	}
 	origPriorityClass := mutated.Spec.PriorityClassName
 	qChanged, err := alignQueuePriorityAndLabels(
 		effectiveQueue,
@@ -2017,9 +2076,22 @@ func applyPodMaxExecTime(
 // workspace.scclabs.dev/queue-class=Spot and a low-priority PriorityClassName
 // (defaulting to kp-spot-opportunistic, rejecting high-priority classes), and
 // defaults empty priorityClassName on tenant ondemand workloads to kp-train.
+func defaultWorkloadPriorityClassForQueue(queueName string) string {
+	switch queueName {
+	case naming.ReservedQueueName:
+		return naming.WorkloadPriorityReserved
+	case naming.OndemandQueueName:
+		return naming.WorkloadPriorityOnDemand
+	case naming.SpotQueueName:
+		return naming.WorkloadPrioritySpot
+	default:
+		return ""
+	}
+}
+
 func alignQueuePriorityAndLabels(
 	queueName string,
-	lbls *map[string]string,
+	_ *map[string]string,
 	podSpec *corev1.PodSpec,
 	injectDefaults bool,
 	trusted bool,
@@ -2027,15 +2099,6 @@ func alignQueuePriorityAndLabels(
 	changed := false
 	switch queueName {
 	case naming.SpotQueueName:
-		if injectDefaults && lbls != nil {
-			if (*lbls)[naming.LabelQueueClass] != queueClassSpot {
-				if *lbls == nil {
-					*lbls = map[string]string{}
-				}
-				(*lbls)[naming.LabelQueueClass] = queueClassSpot
-				changed = true
-			}
-		}
 		if podSpec != nil {
 			if podSpec.PriorityClassName == "" {
 				if injectDefaults {
@@ -2053,17 +2116,6 @@ func alignQueuePriorityAndLabels(
 			}
 		}
 	case naming.ReservedQueueName, naming.OndemandQueueName:
-		qClass := naming.QueueClassOnDemand
-		if queueName == naming.ReservedQueueName {
-			qClass = naming.QueueClassReserved
-		}
-		if injectDefaults && lbls != nil && (*lbls)[naming.LabelQueueClass] != qClass {
-			if *lbls == nil {
-				*lbls = map[string]string{}
-			}
-			(*lbls)[naming.LabelQueueClass] = qClass
-			changed = true
-		}
 		if podSpec != nil {
 			if podSpec.PriorityClassName == "" {
 				if injectDefaults && !trusted {

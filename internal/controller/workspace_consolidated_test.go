@@ -205,15 +205,16 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 		t.Fatalf("expected 3 queues (ondemand, reserved, spot), got %+v", gotWS.Status.Queues)
 	}
 
-	// Verify Namespace labels carry all 3 max-exec-time labels.
+	// Verify Namespace keeps minimal governance labels and no longer relays queue config labels.
 	ns := &corev1.Namespace{}
 	if err := cl.Get(context.Background(), types.NamespacedName{Name: "team-hybrid"}, ns); err != nil {
 		t.Fatal(err)
 	}
-	if ns.Labels[naming.LabelDefaultQueue] != naming.ReservedQueueName ||
-		ns.Labels[naming.LabelDefaultMaxExecTimeReserved] != "604800" ||
-		ns.Labels[naming.LabelDefaultMaxExecTimeOnDemand] != "259200" ||
-		ns.Labels[naming.LabelDefaultMaxExecTimeSpot] != "43200" {
+	if ns.Labels[naming.LabelKueueManaged] != "true" ||
+		ns.Labels[naming.LabelDefaultQueue] != "" ||
+		ns.Labels[naming.LabelDefaultMaxExecTimeReserved] != "" ||
+		ns.Labels[naming.LabelDefaultMaxExecTimeOnDemand] != "" ||
+		ns.Labels[naming.LabelDefaultMaxExecTimeSpot] != "" {
 		t.Fatalf("unexpected queue labels on namespace: %+v", ns.Labels)
 	}
 

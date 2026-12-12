@@ -1286,7 +1286,14 @@ func TestWorkloadMutatorDevBoxHardeningOverlayNRIAndCapabilities(t *testing.T) {
 		},
 		Status: v1.WorkspaceStatus{Namespace: "team-opt", LocalQueue: "ondemand"},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, wsStrict, nsOpt, wsOpt).Build()
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c16g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("16Gi"),
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsStrict, wsStrict, nsOpt, wsOpt, itCPU).Build()
 	integCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devBox: true\n  overlayNRI: true\n")
 	m := &WorkloadMutator{Client: c, Config: integCfg, KueueEnabled: true}
 
@@ -1659,29 +1666,26 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 		}
 	}
 
-	// 1. Spot Job gets queue-name=spot, top-level + template queue-class=Spot, and priorityClassName=kp-spot-opportunistic.
+	// 1. Spot Job gets queue-name=spot, workload priority kwp-spot, and priorityClassName=kp-spot-opportunistic.
 	respSpot := admitCreate("tidal-team", makeJob("tidal-team", ""))
 	if !respSpot.Allowed {
 		t.Fatalf("expected spot job allowed, got %+v", respSpot.Result)
 	}
-	var sawSpotQueue, sawTopClass, sawTmplClass, sawSpotPrio bool
+	var sawSpotQueue, sawSpotWPC, sawSpotPrio bool
 	for _, p := range respSpot.Patches {
 		v := fmt.Sprint(p.Value)
 		if p.Path == "/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/queue-name:spot") {
 			sawSpotQueue = true
 		}
-		if p.Path == "/metadata/labels" && strings.Contains(v, "workspace.scclabs.dev/queue-class:Spot") {
-			sawTopClass = true
-		}
-		if p.Path == "/spec/template/metadata/labels" && strings.Contains(v, "workspace.scclabs.dev/queue-class:Spot") {
-			sawTmplClass = true
+		if p.Path == "/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/priority-class:"+naming.WorkloadPrioritySpot) {
+			sawSpotWPC = true
 		}
 		if p.Path == "/spec/template/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
 			sawSpotPrio = true
 		}
 	}
-	if !sawSpotQueue || !sawTopClass || !sawTmplClass || !sawSpotPrio {
-		t.Fatalf("expected spot queue/class/priority patches, got %+v", respSpot.Patches)
+	if !sawSpotQueue || !sawSpotWPC || !sawSpotPrio {
+		t.Fatalf("expected spot queue/workload-priority/priorityClassName patches, got %+v", respSpot.Patches)
 	}
 
 	// 2. Spot Job with explicit kp-train is denied.
@@ -1689,7 +1693,7 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 		t.Fatal("expected spot Job with kp-train priorityClassName to be denied")
 	}
 
-	// 3. Spot DevBox gets queue-name=spot and workspace.scclabs.dev/queue-class=Spot.
+	// 3. Spot DevBox gets queue-name=spot and kueue.x-k8s.io/priority-class=kwp-spot.
 	devbox := map[string]any{
 		"apiVersion": "devbox.scclabs.dev/v1alpha1",
 		"kind":       "DevBox",
@@ -1700,18 +1704,18 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 	if !respDB.Allowed {
 		t.Fatalf("expected spot DevBox allowed, got %+v", respDB.Result)
 	}
-	var sawDBQueue, sawDBClass bool
+	var sawDBQueue, sawDBWPC bool
 	for _, p := range respDB.Patches {
 		v := fmt.Sprint(p.Value)
 		if p.Path == "/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/queue-name:spot") {
 			sawDBQueue = true
 		}
-		if p.Path == "/metadata/labels" && strings.Contains(v, "workspace.scclabs.dev/queue-class:Spot") {
-			sawDBClass = true
+		if p.Path == "/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/priority-class:"+naming.WorkloadPrioritySpot) {
+			sawDBWPC = true
 		}
 	}
-	if !sawDBQueue || !sawDBClass {
-		t.Fatalf("expected DevBox spot queue + queue-class patches, got %+v", respDB.Patches)
+	if !sawDBQueue || !sawDBWPC {
+		t.Fatalf("expected DevBox spot queue + workload-priority patches, got %+v", respDB.Patches)
 	}
 
 	// 4. OnDemand Job gets default priorityClassName=kp-train on CREATE, keeps kp-infer-high if set,
