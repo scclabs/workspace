@@ -1,5 +1,11 @@
 {{- $cm := .Values.certManager | default dict }}
-{{- if and (eq (include "workspace.webhookEnabled" .) "true") $cm.enabled }}
+{{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $metricsEnabled := true }}
+{{- if and (hasKey $metrics "enabled") (not (kindIs "invalid" $metrics.enabled)) }}
+{{-   $metricsEnabled = $metrics.enabled }}
+{{- end }}
+{{- if and $cm.enabled (or $webhookEnabled $metricsEnabled) }}
 {{- $issuerName := "" }}
 {{- $issuerKind := "Issuer" }}
 {{- if and $cm.issuerRef $cm.issuerRef.name }}
@@ -19,8 +25,9 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   selfSigned: {}
----
 {{- end }}
+{{- if $webhookEnabled }}
+---
 {{- $svcName := include "workspace.resourceName" (dict "suffix" "webhook-service" "context" $) }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -40,4 +47,27 @@ spec:
     kind: {{ $issuerKind }}
     name: {{ $issuerName }}
   secretName: {{ include "workspace.webhookCertSecretName" . }}
+{{- end }}
+{{- if $metricsEnabled }}
+---
+{{- $metricsSvcName := include "workspace.resourceName" (dict "suffix" "controller-manager-metrics-service" "context" $) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "metrics-server-cert" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  dnsNames:
+  - {{ $metricsSvcName }}.{{ .Release.Namespace }}.svc
+  - {{ $metricsSvcName }}.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    kind: {{ $issuerKind }}
+    name: {{ $issuerName }}
+  secretName: metrics-server-cert
+{{- end }}
 {{- end }}

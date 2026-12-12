@@ -25,6 +25,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -894,14 +896,31 @@ func gatewayReferenceGrantEnabled(cfg *platform.Config) bool {
 		strings.TrimSpace(cfg.Gateway.Namespace) != ""
 }
 
-// deleteReferenceGrant removes the projected tenant-namespace ReferenceGrant.
-func deleteReferenceGrant(ctx context.Context, c client.Client, ns string) error {
-	grant := &unstructured.Unstructured{}
-	grant.SetGroupVersionKind(kf.ReferenceGrantGVK)
-	grant.SetName(referenceGrantName)
-	grant.SetNamespace(ns)
-	_, err := deleteIfPresentInCache(ctx, c, grant)
-	return err
+// deleteReferenceGrant removes the projected managed tenant-namespace ReferenceGrant.
+// When ignoreForbidden is true (e.g. integrations.gatewayAPI is disabled and RBAC
+// is not granted), 403 Forbidden is treated as a clean no-op and the caller should
+// pass an uncached reader so no ReferenceGrant informer is started.
+func deleteReferenceGrant(ctx context.Context, c client.Client, reader client.Reader, ns string, ignoreForbidden bool) error {
+	if reader == nil {
+		reader = c
+	}
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(kf.ReferenceGrantGVK)
+	err := reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: referenceGrantName}, existing)
+	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || (ignoreForbidden && apierrors.IsForbidden(err)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existing.GetLabels()[naming.LabelManagedBy] != naming.ManagedBy || !existing.GetDeletionTimestamp().IsZero() {
+		return nil
+	}
+	if err := c.Delete(ctx, existing); err != nil &&
+		!apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) && (!ignoreForbidden || !apierrors.IsForbidden(err)) {
+		return err
+	}
+	return nil
 }
 
 func deleteCiliumPolicyNamed(ctx context.Context, c client.Client, ns, name string) error {

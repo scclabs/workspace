@@ -160,6 +160,8 @@ type WorkloadMutator struct {
 	IdentityNamespaces []string
 	// SecretCacheEnabled indicates CatalogReader has RBAC and informer caching for managed Secrets.
 	SecretCacheEnabled bool
+
+	rsCache ownerVerifyCache
 }
 
 func (m *WorkloadMutator) catalogReader() client.Reader {
@@ -366,6 +368,16 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 		if ref := controllerOwnerRef(env.Metadata.OwnerReferences); ref != nil &&
 			!isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg) {
 			return false, fmt.Sprintf("controller ownerReference %s/%s cannot be set on workloads by tenant callers", ref.Kind, ref.Name), reasonSecurityGuard
+		}
+	}
+	if req.Operation == admissionv1.Update {
+		var oldRefs []metav1.OwnerReference
+		if oldEnv != nil {
+			oldRefs = oldEnv.Metadata.OwnerReferences
+		}
+		if ref := addedOrModifiedControllerOwnerRef(oldRefs, env.Metadata.OwnerReferences); ref != nil &&
+			!isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg) {
+			return false, fmt.Sprintf("controller ownerReference %s/%s cannot be added or modified on workloads by tenant callers", ref.Kind, ref.Name), reasonSecurityGuard
 		}
 	}
 	if req.Operation == admissionv1.Update && oldEnv != nil {
@@ -813,12 +825,48 @@ func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
 	if ref == nil || ref.Kind != kindDeployment {
 		return false
 	}
+	cacheKey := rdmaOwnerCacheKey{
+		namespace:  namespace,
+		apiVersion: ref.APIVersion,
+		kind:       ref.Kind,
+		name:       ref.Name,
+		uid:        ref.UID,
+	}
+	if ref.UID != "" && m.rsCache.hasVerified(cacheKey) {
+		return true
+	}
 	dep, err := fetchOwnerObject(ctx, m.Client, namespace, ref)
 	if err != nil || (ref.UID != "" && dep.GetUID() != ref.UID) {
 		return false
 	}
 	anns := stringMapAt(dep.Object, "spec", "template", "metadata", "annotations")
-	return anns[naming.AnnotationTrustedWorkload] == valueTrue
+	if anns[naming.AnnotationTrustedWorkload] == valueTrue {
+		if ref.UID != "" {
+			m.rsCache.markVerified(cacheKey)
+		}
+		return true
+	}
+	return false
+}
+
+func addedOrModifiedControllerOwnerRef(oldRefs, newRefs []metav1.OwnerReference) *metav1.OwnerReference {
+	for i := range newRefs {
+		nr := &newRefs[i]
+		if nr.Controller == nil || !*nr.Controller {
+			continue
+		}
+		matched := false
+		for j := range oldRefs {
+			if equality.Semantic.DeepEqual(nr, &oldRefs[j]) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nr
+		}
+	}
+	return nil
 }
 
 // describeScopedKey renders a "label:key" / "annotation:key" entry as `label "key"`.
@@ -925,63 +973,6 @@ func collectKueueProtectedLabelsEnv(
 		if err := json.Unmarshal(env.Spec, &spec); err == nil {
 			for i := range spec.PodTemplateOverrides {
 				record("override["+strconv.Itoa(i)+"]", spec.PodTemplateOverrides[i].Metadata.Labels)
-			}
-		}
-	}
-	return out
-}
-
-// rejectKueueManagedTamper validates Kueue protected label tamper on unstructured
-// objects (used by regression unit tests).
-func rejectKueueManagedTamper(req admission.Request, obj, oldObj *unstructured.Unstructured, caller string) error {
-	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
-		return nil
-	}
-	newVals := collectKueueProtectedLabelsUnstructured(obj)
-	if req.Operation != admissionv1.Update || oldObj == nil {
-		for k := range newVals {
-			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
-		}
-		return nil
-	}
-	oldVals := collectKueueProtectedLabelsUnstructured(oldObj)
-	for k, v := range newVals {
-		if ov, ok := oldVals[k]; !ok || ov != v {
-			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
-		}
-	}
-	for k := range oldVals {
-		if _, ok := newVals[k]; !ok {
-			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
-		}
-	}
-	return nil
-}
-
-func collectKueueProtectedLabelsUnstructured(obj *unstructured.Unstructured) map[string]string {
-	out := map[string]string{}
-	record := func(scope string, m map[string]string) {
-		for _, k := range []string{labelKueueManaged, labelKueueWorkload} {
-			if v, ok := m[k]; ok {
-				out[scope+":"+k] = v
-			}
-		}
-	}
-	record("top", obj.GetLabels())
-	if obj.GetKind() == kindCronJob {
-		record("spec.jobTemplate", stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels"))
-	}
-	if spec, ok := obj.Object["spec"].(map[string]any); ok {
-		var entries []podTemplateEntry
-		walkForPodTemplates(spec, "spec", "/spec", &entries)
-		for _, entry := range entries {
-			record(entry.path, stringMapAt(entry.tmpl, "metadata", "labels"))
-		}
-	}
-	if overrides, found, _ := unstructured.NestedSlice(obj.Object, "spec", "podTemplateOverrides"); found {
-		for i, item := range overrides {
-			if ov, ok := item.(map[string]any); ok {
-				record("override["+strconv.Itoa(i)+"]", stringMapAt(ov, "metadata", "labels"))
 			}
 		}
 	}
@@ -1633,6 +1624,7 @@ func validateTenantEphemeralContainers(containers []corev1.EphemeralContainer) e
 		ec := &containers[i]
 		if err := validateTenantContainer(&corev1.Container{
 			Name:            ec.Name,
+			Ports:           ec.Ports,
 			Env:             ec.Env,
 			EnvFrom:         ec.EnvFrom,
 			SecurityContext: ec.SecurityContext,

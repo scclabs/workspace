@@ -231,7 +231,7 @@ func (s *Service) ResolveWorkspaceNamespace(ctx context.Context, wsName string) 
 		return "", false, fmt.Errorf("workspace %q namespace is not ready (status.namespace=%q)", wsName, ws.Status.Namespace)
 	}
 	targetNS := ws.Status.Namespace
-	if naming.IsReservedNamespace(targetNS, s.PlatformNS, s.AccountsNS, s.ManagersNS) {
+	if naming.IsReservedNamespace(targetNS, s.platformNS(), s.AccountsNS, s.ManagersNS) {
 		return "", false, fmt.Errorf("workspace %q points to reserved namespace %q", wsName, targetNS)
 	}
 	nsObj, err := s.Clients.Kube.CoreV1().Namespaces().Get(ctx, targetNS, metav1.GetOptions{})
@@ -301,6 +301,9 @@ func (s *Service) mintTokenAndRender(
 	expSec, err := ValidateDuration(duration)
 	if err != nil {
 		return nil, time.Time{}, err
+	}
+	if s.Clients.EndpointErr != nil {
+		return nil, time.Time{}, s.Clients.EndpointErr
 	}
 	sa, err := s.Clients.Kube.CoreV1().ServiceAccounts(saNS).Get(ctx, saName, metav1.GetOptions{})
 	if err != nil {

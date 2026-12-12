@@ -824,3 +824,14 @@ func BenchmarkSynthesizeInstanceTypes_5000Nodes(b *testing.B) {
 		}
 	}
 }
+
+func TestSliceCountsNonPositive(t *testing.T) {
+	for _, v := range []int32{-4, 0} {
+		if got := GPUSliceCounts(v); got != nil {
+			t.Errorf("GPUSliceCounts(%d) = %v, want nil", v, got)
+		}
+		if got := CPUSliceCounts(v); got != nil {
+			t.Errorf("CPUSliceCounts(%d) = %v, want nil", v, got)
+		}
+	}
+}

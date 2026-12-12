@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strings"
@@ -56,10 +57,7 @@ func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool
 	if ws.Spec.ExpiresAt == nil {
 		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionExpired)
 		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionRetentionExpired)
-		metrics.ObserveExpiredState(ws.Name, map[string]bool{
-			expiredStageSuspended:        false,
-			expiredStageRetentionExpired: false,
-		})
+		metrics.DeleteExpired(ws.Name)
 		return false, 0
 	}
 	now := r.now()
@@ -130,17 +128,47 @@ func accessFreezeActive(ws *v1.Workspace, expired bool) bool {
 
 // resolveTemplateDefaults merges WorkspaceTemplate defaults into the in-memory
 // spec projection used to build child CRs for this reconcile pass. Workspace.spec
-// itself is never written back, so removing templateRef reverts the projection.
+const annotationAppliedTemplateDefaults = "workspace.scclabs.dev/applied-template-defaults"
+
+// resolveTemplateDefaults merges defaults from spec.templateRef into the
+// in-memory ws.Spec before stage projections run. For TemplateSyncOnce, the
+// first-applied defaults are snapshotted into annotationAppliedTemplateDefaults
+// on the Workspace so subsequent reconciles keep projecting the frozen defaults
+// without being affected by later edits to the WorkspaceTemplate.
 func (r *WorkspaceReconciler) resolveTemplateDefaults(ctx context.Context, ws *v1.Workspace) error {
 	ref := ws.Spec.TemplateRef
 	if ref == nil {
 		ws.Status.AppliedTemplate = nil
 		meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionTemplateResolved)
+		if ws.Annotations != nil && ws.Annotations[annotationAppliedTemplateDefaults] != "" {
+			base := ws.DeepCopy()
+			delete(ws.Annotations, annotationAppliedTemplateDefaults)
+			if err := r.Patch(ctx, ws, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
 		return nil
 	}
 	policy := ref.SyncPolicy
 	if policy == "" {
 		policy = v1.TemplateSyncOnce
+	}
+	applied := ws.Status.AppliedTemplate
+	if policy == v1.TemplateSyncOnce && applied != nil && applied.Name == ref.Name {
+		if raw := ws.Annotations[annotationAppliedTemplateDefaults]; raw != "" {
+			var snap v1.WorkspaceTemplateDefaults
+			if err := json.Unmarshal([]byte(raw), &snap); err == nil {
+				ws.Spec = template.Merge(ws.Spec, &snap)
+				if applied.SyncPolicy != string(policy) {
+					appliedCopy := *applied
+					appliedCopy.SyncPolicy = string(policy)
+					ws.Status.AppliedTemplate = &appliedCopy
+				}
+				setCondition(ws, naming.ConditionTemplateResolved, metav1.ConditionTrue, reasonTemplateApplied,
+					fmt.Sprintf("applied WorkspaceTemplate %s generation %d", applied.Name, applied.Generation))
+				return nil
+			}
+		}
 	}
 	tpl := &v1.WorkspaceTemplate{}
 	if err := r.Get(ctx, types.NamespacedName{Name: ref.Name}, tpl); err != nil {
@@ -152,9 +180,23 @@ func (r *WorkspaceReconciler) resolveTemplateDefaults(ctx context.Context, ws *v
 		return err
 	}
 
+	if policy == v1.TemplateSyncOnce {
+		if raw, err := json.Marshal(&tpl.Spec.Defaults); err == nil {
+			if ws.Annotations[annotationAppliedTemplateDefaults] != string(raw) {
+				base := ws.DeepCopy()
+				if ws.Annotations == nil {
+					ws.Annotations = map[string]string{}
+				}
+				ws.Annotations[annotationAppliedTemplateDefaults] = string(raw)
+				if err := r.Patch(ctx, ws, client.MergeFrom(base)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	ws.Spec = template.Merge(ws.Spec, &tpl.Spec.Defaults)
 
-	applied := ws.Status.AppliedTemplate
 	if applied == nil || applied.Name != ref.Name ||
 		applied.Generation != tpl.Generation || applied.SyncPolicy != string(policy) {
 		appliedAt := metav1.NewTime(r.now())
@@ -259,9 +301,9 @@ func workspaceNamespaceNeedsApply(desired, cur *corev1.Namespace, ws, orig *v1.W
 
 func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string,
-) (bool, bool, error) {
+) (*corev1.Namespace, bool, bool, error) {
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
-		return false, false, &namespaceConflictError{ns: ns}
+		return nil, false, false, &namespaceConflictError{ns: ns}
 	}
 	cur := &corev1.Namespace{}
 	err := r.Get(ctx, types.NamespacedName{Name: ns}, cur)
@@ -278,12 +320,12 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 		case owner == "" && ws.Spec.AdoptExistingNamespace:
 			adopted = true
 		default:
-			return false, false, &namespaceConflictError{ns: ns}
+			return nil, false, false, &namespaceConflictError{ns: ns}
 		}
 	case apierrors.IsNotFound(err):
 		adopted = false
 	default:
-		return false, false, err
+		return nil, false, false, err
 	}
 
 	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared)
@@ -296,9 +338,40 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 		},
 	}
 	if !workspaceNamespaceNeedsApply(desired, existing, ws, orig) {
-		return adopted, hadShared, nil
+		return existing, adopted, hadShared, nil
 	}
-	return adopted, hadShared, apply(ctx, r.Client, desired)
+	if err := apply(ctx, r.Client, desired); err != nil {
+		return nil, adopted, hadShared, err
+	}
+	return mergedAppliedNamespace(existing, desired), adopted, hadShared, nil
+}
+
+func mergedAppliedNamespace(existing, desired *corev1.Namespace) *corev1.Namespace {
+	if existing == nil {
+		return desired.DeepCopy()
+	}
+	out := existing.DeepCopy()
+	if len(desired.Labels) > 0 {
+		if out.Labels == nil {
+			out.Labels = make(map[string]string, len(desired.Labels))
+		}
+		maps.Copy(out.Labels, desired.Labels)
+	}
+	for _, k := range workspaceConditionalNamespaceLabels {
+		if _, want := desired.Labels[k]; !want {
+			delete(out.Labels, k)
+		}
+	}
+	if len(desired.Annotations) > 0 {
+		if out.Annotations == nil {
+			out.Annotations = make(map[string]string, len(desired.Annotations))
+		}
+		maps.Copy(out.Annotations, desired.Annotations)
+	}
+	if _, want := desired.Annotations[naming.AnnotationHasSharedResources]; !want {
+		delete(out.Annotations, naming.AnnotationHasSharedResources)
+	}
+	return out
 }
 
 func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
@@ -419,13 +492,13 @@ func (r *WorkspaceReconciler) ensureCSIMaskConfigMaps(
 	return nil
 }
 
-func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string) (bool, error) {
+func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string) error {
 	log := logf.FromContext(ctx)
 
 	cur := &corev1.Namespace{}
 	nsErr := r.Get(ctx, types.NamespacedName{Name: ns}, cur)
 	if nsErr != nil && !apierrors.IsNotFound(nsErr) {
-		return false, nsErr
+		return nsErr
 	}
 	nsOwned := nsErr == nil && cur.Labels[naming.LabelWorkspace] == ws.Name
 	adopted := nsOwned && cur.Annotations[naming.AnnotationAdopted] == valueTrue
@@ -434,7 +507,7 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 	// Clean up Kueue queues first on every deletion policy.
 	if r.Kueue && !r.QueueDisabled {
 		if err := r.cleanupQueueStage(ctx, ns); err != nil {
-			return false, err
+			return err
 		}
 	}
 
@@ -442,47 +515,44 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		if _, err := deleteIfPresentInCache(ctx, r.Client, &corev1.ResourceQuota{
 			ObjectMeta: metav1.ObjectMeta{Name: naming.ResourceQuotaName, Namespace: ns},
 		}); err != nil {
-			return false, err
+			return err
 		}
 		if err := r.deleteLegacyNetworkPolicies(ctx, ns); err != nil {
-			return false, err
+			return err
 		}
 		if !retainPolicy {
 			if !r.NetworkDisabled {
 				if err := r.cleanupNetworkStage(ctx, cfg, ns); err != nil {
-					return false, err
+					return err
 				}
 			}
 			if !r.QuotaDisabled {
 				if err := r.cleanupQuotaStage(ctx, ns); err != nil {
-					return false, err
+					return err
 				}
 			}
 		}
 	}
 
 	if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
-		return false, err
+		return err
 	}
 
 	if adopted {
 		if err := r.finalizeAdoptedWorkspace(ctx, ws, ns, cur); err != nil {
-			return false, err
+			return err
 		}
 		log.Info("Cleaned up adopted Workspace Namespace without deleting it", "namespace", ns)
-		return true, nil
+		return nil
 	}
 	if retainPolicy {
 		if err := r.finalizeRetainedWorkspace(ctx, ws, ns, cur, nsOwned); err != nil {
-			return false, err
+			return err
 		}
 		log.Info("Retained Workspace Namespace with existing network and quota policies", "namespace", ns)
-		return true, nil
+		return nil
 	}
-	if err := r.finalizeDeletedWorkspace(ctx, ws, ns, cur, nsOwned); err != nil {
-		return false, err
-	}
-	return true, nil
+	return r.finalizeDeletedWorkspace(ctx, ws, ns, cur, nsOwned)
 }
 
 func (r *WorkspaceReconciler) finalizeDeletedWorkspace(
@@ -529,7 +599,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	effectiveSuspend, accessFrozen bool,
 	ttlRequeue time.Duration,
 ) (bool, bool, time.Duration, error) {
-	adopted, hadShared, err := r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
+	curNS, adopted, hadShared, err := r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, err
 	}
@@ -545,6 +615,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, ttlRequeue, err
 	}
 
+	var sharedRequeue time.Duration
 	syncShared := !adopted
 	if ws.Spec.SyncSharedResources != nil {
 		syncShared = *ws.Spec.SyncSharedResources
@@ -553,14 +624,10 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		if err := r.ensureCSIMaskConfigMaps(ctx, ws, cfg, ns); err != nil {
 			return false, effectiveSuspend, ttlRequeue, err
 		}
-		if _, err := r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared); err != nil {
+		sharedRequeue, err = r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared)
+		if err != nil {
 			return false, effectiveSuspend, ttlRequeue, err
 		}
-	}
-
-	curNS := &corev1.Namespace{}
-	if err := r.Get(ctx, types.NamespacedName{Name: ns}, curNS); err != nil {
-		return false, effectiveSuspend, ttlRequeue, err
 	}
 
 	netReady, proxyProfile, err := r.reconcileNetworkStage(ctx, ws, orig, curNS, cfg, ns)
@@ -580,7 +647,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, err
 	}
-	requeueAfter := minPositiveDuration(ttlRequeue, rbRequeue)
+	requeueAfter := minPositiveDuration(minPositiveDuration(ttlRequeue, sharedRequeue), rbRequeue)
 
 	// Single atomic Namespace label update for network proxy + three-tier queue labels.
 	nsLabelUpdates := map[string]string{

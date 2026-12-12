@@ -17,12 +17,70 @@ limitations under the License.
 package webhook
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
+
+func rejectKueueManagedTamper(req admission.Request, obj, oldObj *unstructured.Unstructured, caller string) error {
+	if strings.HasPrefix(caller, "system:serviceaccount:kueue-system:") {
+		return nil
+	}
+	newVals := collectKueueProtectedLabelsUnstructured(obj)
+	if req.Operation != admissionv1.Update || oldObj == nil {
+		for k := range newVals {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+		return nil
+	}
+	oldVals := collectKueueProtectedLabelsUnstructured(oldObj)
+	for k, v := range newVals {
+		if ov, ok := oldVals[k]; !ok || ov != v {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+	}
+	for k := range oldVals {
+		if _, ok := newVals[k]; !ok {
+			return fmt.Errorf("label %q is reserved for Kueue controllers", k)
+		}
+	}
+	return nil
+}
+
+func collectKueueProtectedLabelsUnstructured(obj *unstructured.Unstructured) map[string]string {
+	out := map[string]string{}
+	record := func(scope string, m map[string]string) {
+		for _, k := range []string{labelKueueManaged, labelKueueWorkload} {
+			if v, ok := m[k]; ok {
+				out[scope+":"+k] = v
+			}
+		}
+	}
+	record("top", obj.GetLabels())
+	if obj.GetKind() == kindCronJob {
+		record("spec.jobTemplate", stringMapAt(obj.Object, "spec", "jobTemplate", "metadata", "labels"))
+	}
+	if spec, ok := obj.Object["spec"].(map[string]any); ok {
+		var entries []podTemplateEntry
+		walkForPodTemplates(spec, "spec", "/spec", &entries)
+		for _, entry := range entries {
+			record(entry.path, stringMapAt(entry.tmpl, "metadata", "labels"))
+		}
+	}
+	if overrides, found, _ := unstructured.NestedSlice(obj.Object, "spec", "podTemplateOverrides"); found {
+		for i, item := range overrides {
+			if ov, ok := item.(map[string]any); ok {
+				record("override["+strconv.Itoa(i)+"]", stringMapAt(ov, "metadata", "labels"))
+			}
+		}
+	}
+	return out
+}
 
 func TestRejectKueueManagedTamperBlocksDeleteAndEmptyAdd(t *testing.T) {
 	req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Update}}

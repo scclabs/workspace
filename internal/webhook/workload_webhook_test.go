@@ -37,6 +37,7 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func TestWorkloadMutatorJobAndRDMA(t *testing.T) {
@@ -1939,5 +1940,215 @@ func TestWorkloadMutator_SecurityRegressions(t *testing.T) {
 	})
 	if resp.Allowed {
 		t.Fatal("expected CronJob with protected annotation in spec.jobTemplate.metadata to be denied")
+	}
+
+	// 4. S8: Non-trusted caller adding or modifying controller ownerReference on UPDATE is denied.
+	oldCleanJob := baseJob(nil, nil)
+	addedOwnerJob := baseJob(nil, nil)
+	addedOwnerJob["metadata"].(map[string]any)["ownerReferences"] = []any{
+		map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"name":       "spoofed-dep",
+			"uid":        "uid-1",
+			"controller": true,
+		},
+	}
+	if r := admitUpdate(oldCleanJob, addedOwnerJob, nil); r.Allowed {
+		t.Fatal("expected non-trusted UPDATE adding controller ownerReference to be denied (S8)")
+	}
+	modifiedOwnerJob := baseJob(nil, nil)
+	modifiedOwnerJob["metadata"].(map[string]any)["ownerReferences"] = []any{
+		map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"name":       "spoofed-dep-2",
+			"uid":        "uid-2",
+			"controller": true,
+		},
+	}
+	if r := admitUpdate(addedOwnerJob, modifiedOwnerJob, nil); r.Allowed {
+		t.Fatal("expected non-trusted UPDATE modifying controller ownerReference to be denied (S8)")
+	}
+}
+
+func TestTrainJob_OverrideAndRuntimePatchResourceGuardrails(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-tj",
+			Labels: map[string]string{
+				naming.LabelWorkspace:           "team-tj",
+				naming.LabelWebhookMutate:       "true",
+				naming.LabelDefaultQueue:        "ondemand",
+				naming.LabelDefaultInstanceType: "cpu-4c",
+			},
+		},
+	}
+	it := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-4c"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("4"),
+			Memory: resource.MustParse("8Gi"),
+		},
+	}
+	m := &WorkloadMutator{
+		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build(),
+		KueueEnabled: true,
+	}
+
+	admitCreate := func(obj map[string]any) admission.Response {
+		raw, _ := json.Marshal(obj)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: "team-tj",
+				UserInfo:  authnv1.UserInfo{Username: "alice"},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+
+	// B14a: podTemplateOverrides requesting unauthorized MIG resource is rejected.
+	overrideMIG := map[string]any{
+		"apiVersion": "trainer.kubeflow.org/v1alpha1",
+		"kind":       "TrainJob",
+		"metadata":   map[string]any{"name": "tj-mig", "namespace": "team-tj"},
+		"spec": map[string]any{
+			"podTemplateOverrides": []any{
+				map[string]any{
+					"spec": map[string]any{
+						"containers": []any{
+							map[string]any{
+								"name":  "node",
+								"image": "ubuntu",
+								"resources": map[string]any{
+									"limits": map[string]any{"nvidia.com/mig-1g.10gb": "1"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	if r := admitCreate(overrideMIG); r.Allowed {
+		t.Fatal("expected TrainJob podTemplateOverrides with unauthorized MIG resource to be denied (B14)")
+	}
+
+	// B14b: runtimePatches requesting unauthorized RDMA resource is rejected.
+	runtimePatchRDMA := map[string]any{
+		"apiVersion": "trainer.kubeflow.org/v1alpha1",
+		"kind":       "TrainJob",
+		"metadata":   map[string]any{"name": "tj-rdma", "namespace": "team-tj"},
+		"spec": map[string]any{
+			"runtimePatches": []any{
+				map[string]any{
+					"trainingRuntimeSpec": map[string]any{
+						"template": map[string]any{
+							"spec": map[string]any{
+								"containers": []any{
+									map[string]any{
+										"name": "node",
+										"resources": map[string]any{
+											"limits": map[string]any{"rdma/hca": "1"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	if r := admitCreate(runtimePatchRDMA); r.Allowed {
+		t.Fatal("expected TrainJob runtimePatches with unauthorized RDMA resource to be denied (B14)")
+	}
+}
+
+func TestDevBox_RejectsNonexistentInstanceType(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-db",
+			Labels: map[string]string{
+				naming.LabelWorkspace:     "team-db",
+				naming.LabelWebhookMutate: "true",
+			},
+		},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data:       map[string]string{platform.ConfigKey: "integrations:\n  devbox: true\n"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, cm).Build()
+	m := &WorkloadMutator{
+		Client: c,
+		Config: &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata": map[string]any{
+			"name":      "db-missing-it",
+			"namespace": "team-db",
+			"labels":    map[string]any{naming.LabelInstanceType: "does-not-exist"},
+		},
+		"spec": map[string]any{},
+	})
+	resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-db",
+			UserInfo:  authnv1.UserInfo{Username: "alice"},
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if resp.Allowed {
+		t.Fatal("expected DevBox requesting nonexistent InstanceType to be denied (B15)")
+	}
+}
+
+func TestIsVerifiedTrustedReplicaSet_CacheCoalescing(t *testing.T) {
+	s := testScheme(t)
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "trusted-dep",
+			Namespace: "team-a",
+			UID:       "dep-uid-1",
+		},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{naming.AnnotationTrustedWorkload: "true"},
+				},
+			},
+		},
+	}
+	base := fake.NewClientBuilder().WithScheme(s).WithObjects(dep).Build()
+	var gets int
+	counting := &countingGetReader{Reader: base, onGet: func() { gets++ }}
+	m := &WorkloadMutator{Client: counting}
+	env := &workloadEnvelope{
+		Kind: kindReplicaSet,
+		Metadata: lightweightObjectMeta{
+			Name: "trusted-dep-rs",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       kindDeployment,
+				Name:       "trusted-dep",
+				UID:        "dep-uid-1",
+				Controller: new(true),
+			}},
+		},
+	}
+	for range 10 {
+		if !m.isVerifiedTrustedReplicaSet(context.Background(), "team-a", saDeploymentController, env) {
+			t.Fatal("expected trusted ReplicaSet to be verified")
+		}
+	}
+	if gets != 1 {
+		t.Fatalf("expected rsCache to coalesce 10 calls into 1 GET, got %d", gets)
 	}
 }

@@ -43,6 +43,9 @@ const (
 	StatusExpired   = "Expired"
 
 	valueTrue = "true"
+
+	// DefaultMaxTokenTTL caps the maximum lifetime of a minted TokenRequest JWT.
+	DefaultMaxTokenTTL = 30 * 24 * time.Hour
 )
 
 var dnsLabelRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
@@ -51,11 +54,12 @@ var saSubjectRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$`)
 // Client manages Tier 2 tenant ServiceAccounts, RoleBindings, and TokenRequests
 // directly against standard Kubernetes APIs without any intermediate CRD.
 type Client struct {
-	Kube       kubernetes.Interface
-	AccountsNS string
-	ManagersNS string
-	PlatformNS string
-	Now        func() time.Time
+	Kube        kubernetes.Interface
+	AccountsNS  string
+	ManagersNS  string
+	PlatformNS  string
+	MaxTokenTTL time.Duration
+	Now         func() time.Time
 }
 
 // NewClient constructs an access Client with default platform identity namespaces.
@@ -87,6 +91,13 @@ func (c *Client) platformNS() string {
 		return c.PlatformNS
 	}
 	return "workspace-system"
+}
+
+func (c *Client) maxTokenTTL() time.Duration {
+	if c.MaxTokenTTL > 0 {
+		return c.MaxTokenTTL
+	}
+	return DefaultMaxTokenTTL
 }
 
 func (c *Client) now() time.Time {
@@ -172,6 +183,13 @@ func ParseExpiration(expiresAtRaw string, ttl time.Duration, now time.Time) (*ti
 		return nil, fmt.Errorf("invalid expiresAt %q (must be RFC3339, e.g. 2027-01-01T00:00:00Z): %w", raw, err)
 	}
 	t := parsed.UTC()
+	refNow := now.UTC()
+	if refNow.IsZero() {
+		refNow = time.Now().UTC()
+	}
+	if t.Before(refNow) {
+		return nil, fmt.Errorf("expiresAt %q must not be in the past", raw)
+	}
 	return &t, nil
 }
 

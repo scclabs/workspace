@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -279,8 +280,14 @@ func validateGPUConfig(g *GPUConfig) error {
 // validateEgressProfiles validates the Tier 0 egress profile catalog. Profile
 // names are DNS labels so they can be projected onto Namespace labels.
 func validateEgressProfiles(profiles map[string]EgressProfile) error {
-	proxyOwner := ""
-	for name, profile := range profiles {
+	names := make([]string, 0, len(profiles))
+	for name := range profiles {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		profile := profiles[name]
 		field := "network.egressProfiles." + name
 		if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
 			return fmt.Errorf("%s: profile name %q: %s", field, name, errs[0])
@@ -321,13 +328,16 @@ func validateEgressProfiles(profiles map[string]EgressProfile) error {
 			if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
 				return fmt.Errorf("%s.httpProxy %q: must be an absolute http(s) URL", field, profile.HTTPProxy)
 			}
-			if proxyOwner != "" {
-				return fmt.Errorf(
-					"%s.httpProxy: profiles %q and %q both define httpProxy; a namespace may reference only one proxy profile",
-					field, proxyOwner, name,
-				)
+			if u.User != nil {
+				return fmt.Errorf("%s.httpProxy: must not embed credentials (userinfo)", field)
 			}
-			proxyOwner = name
+		}
+		if profile.NoProxy != "" {
+			for _, r := range profile.NoProxy {
+				if unicode.IsControl(r) || unicode.IsSpace(r) {
+					return fmt.Errorf("%s.noProxy: must not contain whitespace or control characters", field)
+				}
+			}
 		}
 		profiles[name] = profile
 	}

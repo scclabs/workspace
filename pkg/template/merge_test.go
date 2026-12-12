@@ -17,6 +17,7 @@ limitations under the License.
 package template
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -277,4 +278,34 @@ func TestMergeZeroValueDefaultsKeepsSpec(t *testing.T) {
 	if got.Lifecycle != nil || got.DeletionProtection != nil {
 		t.Errorf("unexpected inherited lifecycle/deletionProtection")
 	}
+}
+
+func FuzzTemplateMerge(f *testing.F) {
+	f.Add([]byte(`{"displayName":"team-a"}`), []byte(`{"storagePools":["fast"],"deletionProtection":true}`))
+	f.Add([]byte(`{"network":{"egressMode":"DenyAll"}}`), []byte(`{"network":{"egressMode":"Allowlist","egressAllowDomains":["pypi.org"]}}`))
+	f.Add([]byte(`{}`), []byte(`{}`))
+	f.Fuzz(func(t *testing.T, specJSON, defJSON []byte) {
+		var spec v1.WorkspaceSpec
+		if err := json.Unmarshal(specJSON, &spec); err != nil {
+			return
+		}
+		var def v1.WorkspaceTemplateDefaults
+		if err := json.Unmarshal(defJSON, &def); err != nil {
+			return
+		}
+		specBefore := spec.DeepCopy()
+		defBefore := def.DeepCopy()
+
+		got1 := Merge(spec, &def)
+		got2 := Merge(spec, &def)
+		if !equality.Semantic.DeepEqual(got1, got2) {
+			t.Fatalf("Merge is non-deterministic")
+		}
+		if !equality.Semantic.DeepEqual(&spec, specBefore) {
+			t.Fatalf("Merge mutated input spec")
+		}
+		if !equality.Semantic.DeepEqual(&def, defBefore) {
+			t.Fatalf("Merge mutated input defaults")
+		}
+	})
 }

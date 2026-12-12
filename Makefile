@@ -113,9 +113,15 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager cmd/main.go
 
+CHART_VER ?= $(shell awk '$$1 == "version:" { gsub(/"/, "", $$2); print $$2; exit }' $(HELM_CHART_DIR)/Chart.yaml)
+GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
 .PHONY: build-cli
 build-cli: fmt vet ## Build kubectl-ws CLI plugin binary.
-	go build -trimpath -o bin/kubectl-ws ./cmd/kubectl-ws
+	go build -trimpath \
+		-ldflags "-X main.Version=$(CHART_VER) -X main.GitCommit=$(GIT_COMMIT) -X main.BuildDate=$(BUILD_DATE)" \
+		-o bin/kubectl-ws ./cmd/kubectl-ws
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
@@ -144,7 +150,7 @@ PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
+	awk '!done && /^FROM / { if ($$0 !~ /^FROM --platform=/) sub(/^FROM /, "FROM --platform=$${BUILDPLATFORM} "); done=1 } { print }' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name workspace-builder
 	$(CONTAINER_TOOL) buildx use workspace-builder
 	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
@@ -181,13 +187,11 @@ $(LOCALBIN):
 ## Tool Binaries
 KUBECTL ?= kubectl
 KIND ?= kind
-KUSTOMIZE ?= $(LOCALBIN)/kustomize
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 
 ## Tool Versions
-KUSTOMIZE_VERSION ?= v5.8.1
 CONTROLLER_TOOLS_VERSION ?= v0.22.0
 
 #ENVTEST_VERSION is the version of tools/setup-envtest, which is a module of its own:
@@ -200,10 +204,6 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
   printf '%s\n' "$$v" | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')
 
 GOLANGCI_LINT_VERSION ?= v2.13.1
-.PHONY: kustomize
-kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
-$(KUSTOMIZE): $(LOCALBIN)
-	$(call go-install-tool,$(KUSTOMIZE),sigs.k8s.io/kustomize/kustomize/v5,$(KUSTOMIZE_VERSION))
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
@@ -267,19 +267,28 @@ HELM_CHART_DIR ?= charts/workspace
 HELM_EXTRA_ARGS ?=
 
 .PHONY: install-helm
-install-helm: ## Install the latest version of Helm.
+install-helm: ## Verify Helm is installed.
 	@command -v $(HELM) >/dev/null 2>&1 || { \
-		echo "Installing Helm..." && \
-		curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash; \
+		echo "Helm is not installed. Please install Helm from https://helm.sh/docs/intro/install/ and retry." >&2; \
+		exit 1; \
 	}
 
 .PHONY: helm-deploy
 helm-deploy: install-helm ## Deploy manager to the K8s cluster via Helm. Specify an image with IMG.
-	IMG="$(IMG)"; $(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
+	IMG="$(IMG)"; \
+	LAST_SEGMENT="$${IMG##*/}"; \
+	if [[ "$$LAST_SEGMENT" == *:* ]]; then \
+		IMG_REPO="$${IMG%:*}"; \
+		IMG_TAG="$${IMG##*:}"; \
+	else \
+		IMG_REPO="$$IMG"; \
+		IMG_TAG="latest"; \
+	fi; \
+	$(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
 		--namespace $(HELM_NAMESPACE) \
 		--create-namespace \
-		--set manager.image.repository=$${IMG%:*} \
-		--set manager.image.tag=$${IMG##*:} \
+		--set manager.image.repository="$$IMG_REPO" \
+		--set manager.image.tag="$$IMG_TAG" \
 		--wait \
 		--timeout 5m \
 		$(HELM_EXTRA_ARGS)

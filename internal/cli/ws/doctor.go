@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/capacity"
@@ -50,6 +49,8 @@ const (
 	SeverityWarn DoctorSeverity = "WARN"
 	// SeverityFail indicates a broken or misconfigured condition causing non-zero exit.
 	SeverityFail DoctorSeverity = "FAIL"
+	// SeveritySkip indicates a check skipped because the optional integration is not enabled.
+	SeveritySkip DoctorSeverity = "SKIP"
 
 	reasonDegradedNoCilium            = "DegradedNoCilium"
 	reasonDegradedUnprotectedPodNetns = "DegradedUnprotectedPodNetns"
@@ -81,11 +82,12 @@ type DoctorCheck struct {
 
 // DoctorReport aggregates all checks run by `kubectl ws doctor`.
 type DoctorReport struct {
-	Scope  string        `json:"scope"`
-	Checks []DoctorCheck `json:"checks"`
-	Passed int           `json:"passed"`
-	Warned int           `json:"warned"`
-	Failed int           `json:"failed"`
+	Scope   string        `json:"scope"`
+	Checks  []DoctorCheck `json:"checks"`
+	Passed  int           `json:"passed"`
+	Warned  int           `json:"warned"`
+	Failed  int           `json:"failed"`
+	Skipped int           `json:"skipped,omitempty"`
 }
 
 func (r *DoctorReport) add(name string, status DoctorSeverity, message, hint string) {
@@ -102,6 +104,8 @@ func (r *DoctorReport) add(name string, status DoctorSeverity, message, hint str
 		r.Warned++
 	case SeverityFail:
 		r.Failed++
+	case SeveritySkip:
+		r.Skipped++
 	}
 }
 
@@ -149,8 +153,50 @@ func (s *Service) renderDoctorReport(report *DoctorReport) {
 			_, _ = fmt.Fprintf(out, "       hint: %s\n", c.Hint)
 		}
 	}
-	_, _ = fmt.Fprintf(out, "\nSummary: %d passed, %d warning(s), %d failed\n",
-		report.Passed, report.Warned, report.Failed)
+	if report.Skipped > 0 {
+		_, _ = fmt.Fprintf(out, "\nSummary: %d passed, %d warning(s), %d failed, %d skipped\n",
+			report.Passed, report.Warned, report.Failed, report.Skipped)
+	} else {
+		_, _ = fmt.Fprintf(out, "\nSummary: %d passed, %d warning(s), %d failed\n",
+			report.Passed, report.Warned, report.Failed)
+	}
+}
+
+type clusterDoctorSnapshot struct {
+	ctrlErr    error
+	nodes      []corev1.Node
+	nodesErr   error
+	pools      []v1.ResourcePool
+	poolsErr   error
+	workspaces []v1.Workspace
+	wsErr      error
+}
+
+func (s *Service) collectClusterDoctorSnapshot(ctx context.Context) *clusterDoctorSnapshot {
+	snap := &clusterDoctorSnapshot{}
+	ctrlClient, err := s.requireCtrlClient()
+	if err != nil {
+		snap.ctrlErr = err
+		return snap
+	}
+	if nodeList, nErr := s.Clients.Kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); nErr != nil {
+		snap.nodesErr = nErr
+	} else {
+		snap.nodes = nodeList.Items
+	}
+	var poolList v1.ResourcePoolList
+	if pErr := ctrlClient.List(ctx, &poolList); pErr != nil {
+		snap.poolsErr = pErr
+	} else {
+		snap.pools = poolList.Items
+	}
+	var wsList v1.WorkspaceList
+	if wErr := ctrlClient.List(ctx, &wsList); wErr != nil {
+		snap.wsErr = wErr
+	} else {
+		snap.workspaces = wsList.Items
+	}
+	return snap
 }
 
 func (s *Service) runClusterDoctor(ctx context.Context) *DoctorReport {
@@ -159,13 +205,14 @@ func (s *Service) runClusterDoctor(ctx context.Context) *DoctorReport {
 	s.checkWorkspaceCRDs(report)
 	s.checkMutatingWebhooks(ctx, report)
 	s.checkValidatingAdmissionPolicies(ctx, report)
-	s.checkKueueAPI(report)
-	s.checkCiliumAPI(report)
-	s.checkMultiNetworkPolicyAPI(report)
 	cfg := s.checkPlatformConfig(ctx, report)
-	s.checkClusterCapacity(ctx, cfg, report)
-	s.checkClusterWorkspaces(ctx, report)
-	s.checkClusterResourcePools(ctx, report)
+	s.checkKueueAPI(cfg, report)
+	s.checkCiliumAPI(cfg, report)
+	s.checkMultiNetworkPolicyAPI(cfg, report)
+	snap := s.collectClusterDoctorSnapshot(ctx)
+	s.checkClusterCapacity(cfg, snap, report)
+	s.checkClusterWorkspaces(snap, report)
+	s.checkClusterResourcePools(snap, report)
 	return report
 }
 
@@ -444,20 +491,56 @@ func (s *Service) checkWorkspaceCRDs(report *DoctorReport) {
 	if len(missing) > 0 {
 		report.add("crds", SeverityFail,
 			fmt.Sprintf("missing %s CRD(s): %s", gv, strings.Join(missing, ", ")),
-			"Upgrade CRDs from charts/workspace/templates/crd/ to match operator v0.24.0")
+			"Upgrade CRDs from charts/workspace/templates/crd/ to match the installed operator version")
 		return
 	}
 	report.add("crds", SeverityPass,
 		fmt.Sprintf("all %d %s CRDs are installed", len(expectedWorkspaceCRDs), gv), "")
 }
 
-func (s *Service) checkKueueAPI(report *DoctorReport) {
+func isKueueEnabledInConfig(cfg *platform.Config) bool {
+	if cfg == nil {
+		return true
+	}
+	return cfg.Compute.EffectiveReservedEnabled() ||
+		cfg.Compute.EffectiveOnDemandEnabled() ||
+		cfg.Compute.EffectiveSpotEnabled()
+}
+
+func isCiliumEnabledInConfig(cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if len(cfg.Network.IntranetCIDRs) > 0 {
+		return true
+	}
+	for _, p := range cfg.Network.EgressProfiles {
+		if len(p.Domains) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isMultusEnabledInConfig(cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.EffectiveRoCEPolicyFor() != "" || cfg.InstanceTypes.RDMA.Mode == "Multus"
+}
+
+func (s *Service) checkKueueAPI(cfg *platform.Config, report *DoctorReport) {
 	gv := kf.KueueGroupVersion.String()
 	names, kinds, err := s.discoverResources(gv)
 	if err != nil {
+		if !isKueueEnabledInConfig(cfg) {
+			report.add("kueue-v1beta2", SeveritySkip,
+				fmt.Sprintf("Kueue %s APIs not available (Kueue queues disabled in platform config)", gv), "")
+			return
+		}
 		report.add("kueue-v1beta2", SeverityWarn,
 			fmt.Sprintf("Kueue %s APIs not available", gv),
-			"Install Kueue v0.11+ (v1beta2) for GPU queue scheduling, or ignore if running basic profile without Kueue")
+			"Install Kueue v0.11+ (v1beta2) for GPU queue scheduling, or disable Kueue queues in platform config")
 		return
 	}
 	required := []struct{ kind, plural string }{
@@ -482,10 +565,15 @@ func (s *Service) checkKueueAPI(report *DoctorReport) {
 		fmt.Sprintf("Kueue %s APIs available (ResourceFlavor, ClusterQueue, LocalQueue, Cohort)", gv), "")
 }
 
-func (s *Service) checkCiliumAPI(report *DoctorReport) {
+func (s *Service) checkCiliumAPI(cfg *platform.Config, report *DoctorReport) {
 	gv := schema.GroupVersion{Group: kf.CiliumGroup, Version: "v2"}.String()
 	names, kinds, err := s.discoverResources(gv)
 	if err != nil || (!kinds["CiliumNetworkPolicy"] && !names["ciliumnetworkpolicies"]) {
+		if !isCiliumEnabledInConfig(cfg) {
+			report.add("cilium-cni", SeveritySkip,
+				"cilium.io/v2 CiliumNetworkPolicy API not available (no FQDN egress profiles or intranet CIDR rules configured)", "")
+			return
+		}
 		report.add("cilium-cni", SeverityWarn,
 			"cilium.io/v2 CiliumNetworkPolicy API not available",
 			"FQDN egressAllowDomains and CIDR deny rules require Cilium; native L3/L4 NetworkPolicy fallback applies")
@@ -494,10 +582,15 @@ func (s *Service) checkCiliumAPI(report *DoctorReport) {
 	report.add("cilium-cni", SeverityPass, "cilium.io/v2 CiliumNetworkPolicy API available", "")
 }
 
-func (s *Service) checkMultiNetworkPolicyAPI(report *DoctorReport) {
+func (s *Service) checkMultiNetworkPolicyAPI(cfg *platform.Config, report *DoctorReport) {
 	gv := schema.GroupVersion{Group: kf.MultiNetworkPolicyGroup, Version: "v1beta1"}.String()
 	names, kinds, err := s.discoverResources(gv)
 	if err != nil || (!kinds["MultiNetworkPolicy"] && !names["multi-networkpolicies"]) {
+		if !isMultusEnabledInConfig(cfg) {
+			report.add("multus-multinetworkpolicy", SeveritySkip,
+				"k8s.cni.cncf.io/v1beta1 MultiNetworkPolicy API not available (Multus/RoCE policy not enabled in platform config)", "")
+			return
+		}
 		report.add("multus-multinetworkpolicy", SeverityWarn,
 			"k8s.cni.cncf.io/v1beta1 MultiNetworkPolicy API not available",
 			"Install Multus + MultiNetworkPolicy CRD if RoCE east-west namespace isolation is required")
@@ -509,26 +602,29 @@ func (s *Service) checkMultiNetworkPolicyAPI(report *DoctorReport) {
 
 func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport) *platform.Config {
 	ns := s.platformNS()
-	cmExists := true
-	if _, err := s.Clients.Kube.CoreV1().ConfigMaps(ns).Get(ctx, platform.ConfigMapName, metav1.GetOptions{}); err != nil {
-		if apierrors.IsNotFound(err) {
-			cmExists = false
-		}
-	}
-	cfg, err := s.loadPlatformConfig(ctx)
+	cm, err := s.Clients.Kube.CoreV1().ConfigMaps(ns).Get(ctx, platform.ConfigMapName, metav1.GetOptions{})
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			cfg, _ := platform.Parse(nil)
+			report.add("platform-config", SeverityPass,
+				fmt.Sprintf("ConfigMap %s/%s absent; using built-in defaults (defaultPolicy=%s, defaultQueue=%s)",
+					ns, platform.ConfigMapName, cfg.InstanceTypes.DefaultPolicy, cfg.Compute.EffectiveDefaultQueue()),
+				"")
+			return cfg
+		}
 		report.add("platform-config", SeverityFail,
-			fmt.Sprintf("invalid ConfigMap %s/%s: %v", ns, platform.ConfigMapName, err),
-			fmt.Sprintf("Fix data[%q] in ConfigMap %s/%s", platform.ConfigKey, ns, platform.ConfigMapName))
+			fmt.Sprintf("failed to read ConfigMap %s/%s: %v", ns, platform.ConfigMapName, err),
+			fmt.Sprintf("Verify RBAC and ConfigMap %s/%s", ns, platform.ConfigMapName))
 		defCfg, _ := platform.Parse(nil)
 		return defCfg
 	}
-	if !cmExists {
-		report.add("platform-config", SeverityPass,
-			fmt.Sprintf("ConfigMap %s/%s absent; using built-in defaults (defaultPolicy=%s, defaultQueue=%s)",
-				ns, platform.ConfigMapName, cfg.InstanceTypes.DefaultPolicy, cfg.Compute.EffectiveDefaultQueue()),
-			"")
-		return cfg
+	cfg, parseErr := platform.Parse([]byte(cm.Data[platform.ConfigKey]))
+	if parseErr != nil {
+		report.add("platform-config", SeverityFail,
+			fmt.Sprintf("invalid ConfigMap %s/%s: %v", ns, platform.ConfigMapName, parseErr),
+			fmt.Sprintf("Fix data[%q] in ConfigMap %s/%s", platform.ConfigKey, ns, platform.ConfigMapName))
+		defCfg, _ := platform.Parse(nil)
+		return defCfg
 	}
 	report.add("platform-config", SeverityPass,
 		fmt.Sprintf("ConfigMap %s/%s valid (defaultPolicy=%s, hotSpareNodes=%d, defaultQueue=%s)",
@@ -537,25 +633,21 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 	return cfg
 }
 
-func (s *Service) checkClusterCapacity(ctx context.Context, cfg *platform.Config, report *DoctorReport) {
-	ctrlClient, err := s.requireCtrlClient()
-	if err != nil {
-		report.add("cluster-capacity", SeverityWarn, err.Error(), "")
+func (s *Service) checkClusterCapacity(cfg *platform.Config, snap *clusterDoctorSnapshot, report *DoctorReport) {
+	if snap.ctrlErr != nil {
+		report.add("cluster-capacity", SeverityWarn, snap.ctrlErr.Error(), "")
 		return
 	}
-	nodeList, err := s.Clients.Kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list Nodes: %v", err), "")
+	if snap.nodesErr != nil {
+		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list Nodes: %v", snap.nodesErr), "")
 		return
 	}
-	var poolList v1.ResourcePoolList
-	if err := ctrlClient.List(ctx, &poolList); err != nil && !meta.IsNoMatchError(err) {
-		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list ResourcePools: %v", err), "")
+	if snap.poolsErr != nil && !meta.IsNoMatchError(snap.poolsErr) {
+		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list ResourcePools: %v", snap.poolsErr), "")
 		return
 	}
-	var wsList v1.WorkspaceList
-	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
-		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list Workspaces: %v", err), "")
+	if snap.wsErr != nil && !meta.IsNoMatchError(snap.wsErr) {
+		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list Workspaces: %v", snap.wsErr), "")
 		return
 	}
 
@@ -567,9 +659,9 @@ func (s *Service) checkClusterCapacity(ctx context.Context, cfg *platform.Config
 	}
 	capRes := capacity.ComputeClusterCapacity(
 		capOpts,
-		nodeList.Items,
-		poolList.Items,
-		wsList.Items,
+		snap.nodes,
+		snap.pools,
+		snap.workspaces,
 	)
 	switch capRes.Phase {
 	case phaseReady:
@@ -586,22 +678,25 @@ func (s *Service) checkClusterCapacity(ctx context.Context, cfg *platform.Config
 	}
 }
 
-func (s *Service) checkClusterWorkspaces(ctx context.Context, report *DoctorReport) {
-	wsList, err := s.listWorkspaces(ctx)
-	if err != nil {
-		if meta.IsNoMatchError(err) {
-			return
-		}
-		report.add("workspaces", SeverityFail, fmt.Sprintf("failed to list Workspaces: %v", err), "")
+func (s *Service) checkClusterWorkspaces(snap *clusterDoctorSnapshot, report *DoctorReport) {
+	if snap.ctrlErr != nil {
 		return
 	}
-	slices.SortFunc(wsList.Items, func(a, b v1.Workspace) int {
+	if snap.wsErr != nil {
+		if meta.IsNoMatchError(snap.wsErr) {
+			return
+		}
+		report.add("workspaces", SeverityFail, fmt.Sprintf("failed to list Workspaces: %v", snap.wsErr), "")
+		return
+	}
+	items := slices.Clone(snap.workspaces)
+	slices.SortFunc(items, func(a, b v1.Workspace) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	var notReady []string
 	var expired []string
-	for i := range wsList.Items {
-		ws := &wsList.Items[i]
+	for i := range items {
+		ws := &items[i]
 		readyCond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionReady)
 		if readyCond == nil || readyCond.Status != metav1.ConditionTrue {
 			reason := "Unknown"
@@ -616,11 +711,11 @@ func (s *Service) checkClusterWorkspaces(ctx context.Context, report *DoctorRepo
 	}
 	if len(notReady) > 0 {
 		report.add("workspaces", SeverityFail,
-			fmt.Sprintf("%d/%d Workspace(s) not Ready: %s", len(notReady), len(wsList.Items), strings.Join(notReady, ", ")),
+			fmt.Sprintf("%d/%d Workspace(s) not Ready: %s", len(notReady), len(items), strings.Join(notReady, ", ")),
 			"Run `kubectl ws doctor <workspace>` or `kubectl ws status <workspace>` for details")
 	} else {
 		report.add("workspaces", SeverityPass,
-			fmt.Sprintf("all %d Workspace(s) Ready", len(wsList.Items)), "")
+			fmt.Sprintf("all %d Workspace(s) Ready", len(items)), "")
 	}
 	if len(expired) > 0 {
 		report.add("workspaces-expired", SeverityWarn,
@@ -629,26 +724,25 @@ func (s *Service) checkClusterWorkspaces(ctx context.Context, report *DoctorRepo
 	}
 }
 
-func (s *Service) checkClusterResourcePools(ctx context.Context, report *DoctorReport) {
-	ctrlClient, err := s.requireCtrlClient()
-	if err != nil {
+func (s *Service) checkClusterResourcePools(snap *clusterDoctorSnapshot, report *DoctorReport) {
+	if snap.ctrlErr != nil {
 		return
 	}
-	var poolList v1.ResourcePoolList
-	if err := ctrlClient.List(ctx, &poolList); err != nil {
-		if meta.IsNoMatchError(err) {
+	if snap.poolsErr != nil {
+		if meta.IsNoMatchError(snap.poolsErr) {
 			return
 		}
-		report.add("resourcepools", SeverityFail, fmt.Sprintf("failed to list ResourcePools: %v", err), "")
+		report.add("resourcepools", SeverityFail, fmt.Sprintf("failed to list ResourcePools: %v", snap.poolsErr), "")
 		return
 	}
-	slices.SortFunc(poolList.Items, func(a, b v1.ResourcePool) int {
+	items := slices.Clone(snap.pools)
+	slices.SortFunc(items, func(a, b v1.ResourcePool) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	var failedPools []string
 	var degradedPools []string
-	for i := range poolList.Items {
-		p := &poolList.Items[i]
+	for i := range items {
+		p := &items[i]
 		capCond := meta.FindStatusCondition(p.Status.Conditions, v1.ConditionPoolCapacity)
 		if capCond != nil && capCond.Status == metav1.ConditionFalse {
 			failedPools = append(failedPools, fmt.Sprintf("%s(%s)", p.Name, valueOrDash(capCond.Reason)))
@@ -666,11 +760,11 @@ func (s *Service) checkClusterResourcePools(ctx context.Context, report *DoctorR
 			"Inspect pool status with `kubectl ws capacity` and controller logs")
 	case len(degradedPools) > 0:
 		report.add("resourcepools", SeverityWarn,
-			fmt.Sprintf("%d/%d ResourcePool(s) not Running: %s", len(degradedPools), len(poolList.Items), strings.Join(degradedPools, ", ")),
+			fmt.Sprintf("%d/%d ResourcePool(s) not Running: %s", len(degradedPools), len(items), strings.Join(degradedPools, ", ")),
 			"Run `kubectl ws capacity` to inspect unhealthy, cordoned, or warming nodes")
 	default:
 		report.add("resourcepools", SeverityPass,
-			fmt.Sprintf("all %d ResourcePool(s) Running", len(poolList.Items)), "")
+			fmt.Sprintf("all %d ResourcePool(s) Running", len(items)), "")
 	}
 }
 
@@ -907,7 +1001,7 @@ func inspectCRConditions(checkPrefix string, conditions []metav1.Condition, repo
 		case reasonChildConflict:
 			report.add(checkPrefix+":conflict", SeverityFail,
 				fmt.Sprintf("%s: %s", c.Reason, valueOrDash(c.Message)),
-				"Delete the conflicting standalone Namespace* CR or recreate the Workspace with spec.adoptExistingNamespace=true")
+				"Resolve the conflicting resource or recreate the Workspace with spec.adoptExistingNamespace=true")
 			findings++
 		default:
 			if c.Type == v1.ConditionReady && c.Status != metav1.ConditionTrue {
@@ -1018,6 +1112,3 @@ func expectedQueuesForTarget(targetNS string, res *targetResources) []v1.QueueSt
 	}
 	return nil
 }
-
-// Compile-time guard verifying ctrlclient is used via service helpers.
-var _ ctrlclient.Object = (*v1.Workspace)(nil)

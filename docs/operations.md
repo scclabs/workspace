@@ -12,11 +12,9 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `workspace_resourcepool_gpu_reclaimable_spot` | Gauge | `pool` | 池内可回收 Spot GPU 数 |
 | `workspace_resourcepool_gpu_hot_spare` | Gauge | `pool` | 池内预留 N+1 热备 GPU 数 |
 | `workspace_resourcepool_unhealthy_nodes` | Gauge | `pool` | 被 `ResourcePool.spec.healthCheck` 判定为硬件不健康、已从可调度容量中排除的节点数 |
-| `workspace_compute_gpu_seconds_total` | Counter | `workspace`, `family`, `queue_class` | Workspace 按硬件族与队列等级（`OnDemand` / `Spot`）累计消耗的 GPU 秒数（F5 计量源） |
+| `workspace_compute_gpu_seconds_total` | Counter | `workspace`, `family`, `queue_class` | Workspace 按硬件族与队列等级（`Reserved` / `OnDemand` / `Spot`）累计消耗的 GPU 秒数 |
 | `workspace_compute_guaranteed_gpus` | Gauge | `workspace`, `family` | Workspace 按硬件族声明的保底 GPU 数 |
-| `workspace_budget_utilization_ratio` | Gauge | `workspace` | Workspace 已消耗预算占 `spec.billing.budget.limitGPUHours` 的比例（`>= 1` 表示已超预算） |
 | `workspace_expired` | Gauge | `workspace`, `stage` | Workspace 是否进入指定到期阶段（`suspended`：到期暂停；`retention_expired`：保留宽限期已过），`1` / `0` |
-| `workspace_idle_reaper_actions_total` | Counter | `namespace`, `action` | 空闲 GPU 回收器的累计动作次数（`Warn` 告警 / `Evict` 驱逐） |
 | `workspace_ready` | Gauge | `workspace` | Workspace 就绪状态（`1` 就绪 / `0` 未就绪） |
 | `workspace_cohort_invariant_held` | Gauge | 无 | 共享 Cohort 容量不变量是否满足（`1` 正常 / `0` 超卖违约） |
 | `workspace_cohort_phase` | Gauge | `phase` | 共享 Cohort 当前阶段指标（`Ready` / `Degraded` / `Oversubscribed`） |
@@ -75,7 +73,7 @@ kubectl get events --field-selector involvedObject.kind=Workspace --sort-by='.la
 
 ```bash
 kubectl ws doctor                           # 集群只读健康诊断（Manager/CRD/API/平台配置/Cohort/WS/RP）
-kubectl ws doctor team-llm                  # 单个 Workspace 诊断（NS/治理标签/子 CR/队列）
+kubectl ws doctor team-llm                  # 单个 Workspace 诊断（NS/治理标签/配额与网络投影/队列）
 kubectl ws capacity                         # 集群各 ResourcePool 与硬件族 GPU 容量汇总
 kubectl ws status                           # 汇总列出全部 Workspace 阶段、队列、GPU 与到期状态
 kubectl ws status team-llm                  # 查看单个 Workspace 详细状态与 Conditions
@@ -107,18 +105,16 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 - **默认关闭旧标签过渡绑定（`admissionPolicy.legacyWorkspaceLabelBinding=false`）**：默认安装只渲染一套新标签（`workspace.scclabs.dev/security-policy`）VAP Binding，集群 VAP Binding 数量与每次 API Server 准入的 CEL 求值开销直接减半；仍依赖旧标签过渡绑定的存量集群可显式设置 `admissionPolicy.legacyWorkspaceLabelBinding=true`。
 - **水平分片与安全策略加固**：
   - 新增 `manager.sharding.{enabled,shardID,shardCount}`（默认关闭，`shardCount=1` 保持单副本语义），启用后向 Manager 传入 `--shard-id` / `--shard-count`；`--shard-id` 必须满足 `0 <= shardID < shardCount`，否则渲染失败。
-  - `adopt-scope-policy` 新增 Tier 1 越权保护：禁止非集群管理员设置或修改 `Workspace.spec.billing`（预算熔断）、将 `spec.deletionProtection` 由 `true` 改为 `false`/移除（防删锁）、以及变更 `spec.templateRef`（模板预设）。
+  - `adopt-scope-policy` 新增 Tier 1 越权保护：禁止非集群管理员将 `spec.deletionProtection` 由 `true` 改为 `false`/移除（防删锁）、以及变更 `spec.templateRef`（模板预设）。
   - `httproute-policy` 对 `platform.config.gateway.name`/`namespace` 与 `platform.config.ingress.domain` 执行严格 CEL 净化（拒绝空串、单/双引号、反斜杠、控制字符与空白），渲染期即拒绝注入型配置。
-  - 新增 `workspace_compute_gpu_seconds_total`、`workspace_budget_utilization_ratio`、`workspace_expired`、`workspace_idle_reaper_actions_total`、`workspace_registry_robot_expiry_seconds`、`workspace_resourcepool_unhealthy_nodes` 指标与 3 条告警（共 10 条）。
+  - 新增 `workspace_compute_gpu_seconds_total`、`workspace_expired`、`workspace_resourcepool_unhealthy_nodes` 指标与内置 `PrometheusRule` 告警（共 6 条）。
   - 新增 `hack/verify-consistency.sh` / `make verify-consistency` 门禁：校验 CRD 清单一致性、Chart 版本一致性、全部 `workspace_*` 指标文档覆盖与禁用 `sort` 导入。
-- **外部与兄弟项目按需解耦（`integrations.*`）**：默认安装下全部 9 个 `integrations.*` 开关均为 `false`（不再硬编码 `devbox`、`overlayNRI`、`juicefsMask`、`metricsTenant`、`kubeflow`、`ray`、`jobset`、`lws`、`agents` 与 `kubeport-system`）。依赖这些外部算子或兄弟项目的集群在升级时请按需开启对应 `integrations.<name>.enabled=true`。
+- **外部与兄弟项目按需解耦（`integrations.*`）**：默认安装下全部 9 个 `integrations.*` 开关均为 `false`（不再硬编码 `devbox`、`overlayNRI`、`juicefsMask`、`gatewayAPI`、`kubeflow`、`ray`、`jobset`、`lws`、`agents` 与 `kubeport-system`）。依赖这些外部算子或兄弟项目的集群在升级时请按需开启对应 `integrations.<name>.enabled=true`。
 - **向后兼容与 `--reuse-values` 安全**：
   - `admissionPolicy.devboxHardeningActions` 已更名为 `admissionPolicy.hardeningPolicyActions`，保留旧键兼容回退；
-  - `harbor.insecure` 已更名为 `harbor.allowInsecureHTTP`，保留旧键兼容回退；
   - 新增嵌套配置键（`integrations.*`、`manager.*`、`admissionPolicy.*`、`prometheus.rules`、`platform`）均已做空值保护，支持 `helm upgrade --reuse-values` 平滑升级。
-- **平台范围 VAP 按 Release 命名**：`platform-rb-scope-policy`、`adopt-scope-policy` 与 `modular-scope-policy` 现统一通过 `workspace.resourceName` 生成名称；若旧版通过非 `workspace` Release 名升级，Helm 会自动清理旧固定名称对象并创建按 Release 命名的新对象。
-- **CRD 与 RBAC 变更**：先更新 CRD（`charts/workspace/templates/crd/` 或 `make install`），再执行 `helm upgrade`。`workspace-external-runner` 与 `workspace-catalog-viewer` 现采用 `aggregationRule` 聚合架构；`workspace-platform-client` 对 `instancetypes`/`resourcepools` 收敛为只读；`manager-role` 仅在开启对应 `integrations.*` 或配置 `storage.csiConfigMasks` 时授予第三方 CRD / PVC / `metricstenants` 权限。
-- **Harbor Robot 过期指标变更**：指标名更新为时间戳 `workspace_registry_robot_expiry_timestamp_seconds`，内置 `PrometheusRule` 告警已同步切换为 `(workspace_registry_robot_expiry_timestamp_seconds - time()) < <robotExpiryWarningSeconds>`；如集群存在自定义 Grafana 面板或告警，请同步更新 PromQL。
+- **平台范围 VAP 按 Release 命名**：`platform-rb-scope-policy` 与 `adopt-scope-policy` 现统一通过 `workspace.resourceName` 生成名称；若旧版通过非 `workspace` Release 名升级，Helm 会自动清理旧固定名称对象并创建按 Release 命名的新对象。
+- **CRD 与 RBAC 变更**：先更新 CRD（`charts/workspace/templates/crd/` 或 `make install`），再执行 `helm upgrade`。`workspace-external-runner` 与 `workspace-catalog-viewer` 现采用 `aggregationRule` 聚合架构；`workspace-platform-client` 对 `instancetypes`/`resourcepools` 收敛为只读；`manager-role` 仅在开启对应 `integrations.*` 或配置 `storage.csiConfigMasks` 时授予第三方 CRD / PVC 权限。
 - **共享 Secret 强制标签**：通过 `platform.config.sharedResources.secrets` 镜像的所有源 Secret 均须携带 `workspace.scclabs.dev/shareable: "true"` 标签，升级前请为既有源 Secret 补齐该标签。
 
 ## 常见问题排查

@@ -1,17 +1,19 @@
-{{- $pc := (.Values.rbac | default dict).platformClient | default dict }}
+{{- $rbac := .Values.rbac | default dict }}
+{{- $pc := $rbac.platformClient | default dict }}
 {{- if $pc.enabled }}
 {{- $saName := $pc.name | default "workspace-platform-client" }}
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
-# Optional legacy static platform client ServiceAccount and bindings in the
-# release namespace. Static roles (workspace-platform-client,
+{{- $saNS := $pc.namespace | default ($rbac.managersNamespace | default (include "workspace.managersNamespace" .)) }}
+# Optional static platform client ServiceAccount and bindings in the
+# managers namespace ({{ $saNS }}). Static roles (workspace-platform-client,
 # workspace-accounts-issuer) and RoleBinding scope VAP live in
-# workspace-platform-roles.yaml; the {{ $accountsNS }} Namespace lives in
-# identity-namespaces.yaml.
+# workspace-platform-roles.yaml; the {{ $accountsNS }} and {{ $saNS }}
+# Namespaces live in identity-namespaces.yaml.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $saName }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ $saNS }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -35,7 +37,7 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: {{ $saName }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ $saNS }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -53,5 +55,5 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: {{ $saName }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ $saNS }}
 {{- end }}

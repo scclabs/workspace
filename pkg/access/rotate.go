@@ -48,6 +48,10 @@ const (
 // but has not yet completed; non-blocking callers should retry shortly.
 var ErrRotationPending = errors.New("serviceaccount deletion still in progress")
 
+// ErrRotationConflict indicates another caller already deleted and recreated the
+// ServiceAccount with a new UID while this rotation was waiting for deletion.
+var ErrRotationConflict = errors.New("serviceaccount was concurrently rotated")
+
 // ServiceAccountStore abstracts ServiceAccount CRUD for both client-go and controller-runtime callers.
 type ServiceAccountStore interface {
 	Get(ctx context.Context, ns, name string) (*corev1.ServiceAccount, error)
@@ -196,7 +200,10 @@ func waitServiceAccountGone(
 			return fmt.Errorf("wait for ServiceAccount %s/%s deletion: %w", ns, saName, err)
 		}
 		if origUID != "" && cur.UID != origUID {
-			return nil
+			return fmt.Errorf(
+				"%w: ServiceAccount %s/%s now has UID %s (expected old UID %s)",
+				ErrRotationConflict, ns, saName, cur.UID, origUID,
+			)
 		}
 		if nonBlocking {
 			return fmt.Errorf("%w: ServiceAccount %s/%s (UID %s)", ErrRotationPending, ns, saName, origUID)

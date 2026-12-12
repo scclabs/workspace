@@ -248,10 +248,10 @@ integrations.devbox.enabled=true. Returns JSON {"items": [...]}.
 {{- end }}
 
 {{- define "workspace.trustedSAPrefixesCEL" -}}
-{{- $releasePrefix := printf "system:serviceaccount:%s:" .Release.Namespace -}}
+{{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) -}}
 {{- $extra := (include "workspace.trustedSAPrefixesExtraData" . | fromJson).items -}}
-{{- $all := concat (list $releasePrefix) $extra | uniq -}}
-{{- include "workspace.celStringList" (dict "items" $all "field" "admissionPolicy.trustedServiceAccountPrefixes" "requireSAPrefix" true) -}}
+{{- $all := concat (list $managerSA) $extra | uniq -}}
+{{- include "workspace.celStringList" (dict "items" $all "field" "admissionPolicy.trustedServiceAccountPrefixes") -}}
 {{- end }}
 
 {{/*

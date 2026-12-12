@@ -46,13 +46,11 @@ type AuditGuarantee struct {
 	GuaranteedGPUs int32  `json:"guaranteedGPUs"`
 }
 
-// AuditRow is one compliance ledger line covering a Workspace or a standalone
-// Namespace* CR.
+// AuditRow is one compliance ledger line covering a Workspace.
 type AuditRow struct {
 	Kind                 string           `json:"kind"`
 	Name                 string           `json:"name"`
 	Namespace            string           `json:"namespace,omitempty"`
-	ManagedBy            string           `json:"managedBy,omitempty"`
 	Suspended            bool             `json:"suspended"`
 	Isolation            string           `json:"isolation"`
 	EgressMode           string           `json:"egressMode,omitempty"`
@@ -92,11 +90,13 @@ func (s *Service) Audit(ctx context.Context, opts AuditOptions) error {
 }
 
 type auditSnapshot struct {
-	workspaces []v1.Workspace
-	namespaces map[string]*corev1.Namespace
+	workspaces    []v1.Workspace
+	namespaces    map[string]*corev1.Namespace
+	saByWorkspace map[string][]access.SubjectRecord
+	rbByNamespace map[string][]access.SubjectRecord
 }
 
-func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, error) {
+func (s *Service) collectAuditSnapshot(ctx context.Context, now time.Time) (*auditSnapshot, error) {
 	ctrlClient, err := s.requireCtrlClient()
 	if err != nil {
 		return nil, err
@@ -110,24 +110,104 @@ func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, err
 		return nil, fmt.Errorf("list Namespaces: %w", err)
 	}
 	snap := &auditSnapshot{
-		workspaces: wsList.Items,
-		namespaces: make(map[string]*corev1.Namespace, len(nsList.Items)),
+		workspaces:    wsList.Items,
+		namespaces:    make(map[string]*corev1.Namespace, len(nsList.Items)),
+		saByWorkspace: make(map[string][]access.SubjectRecord),
+		rbByNamespace: make(map[string][]access.SubjectRecord),
 	}
 	for i := range nsList.Items {
 		snap.namespaces[nsList.Items[i].Name] = &nsList.Items[i]
 	}
+
+	// Batch-list managed tenant ServiceAccounts once instead of per-Workspace N+1 calls.
+	accNS := strings.TrimSpace(s.AccountsNS)
+	if accNS == "" {
+		accNS = naming.AccountsNamespace
+	}
+	saSel := fmt.Sprintf("%s=%s,%s=%s",
+		naming.LabelManagedBy, naming.ManagedBy,
+		naming.LabelIdentityTier, naming.IdentityTierTenant)
+	if saList, saErr := s.Clients.Kube.CoreV1().ServiceAccounts(accNS).List(ctx, metav1.ListOptions{
+		LabelSelector: saSel,
+	}); saErr == nil {
+		for i := range saList.Items {
+			sa := &saList.Items[i]
+			wsName := sa.Labels[naming.LabelWorkspace]
+			if wsName == "" {
+				continue
+			}
+			status := access.StatusActive
+			if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
+				status = access.StatusSuspended
+			} else if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
+				if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
+					status = access.StatusExpired
+				}
+			}
+			snap.saByWorkspace[wsName] = append(snap.saByWorkspace[wsName], access.SubjectRecord{
+				Name:           sa.Name,
+				Kind:           access.KindServiceAccount,
+				Subject:        sa.Annotations[naming.AnnotationSubject],
+				Namespace:      sa.Labels[naming.LabelAccessNamespace],
+				Workspace:      wsName,
+				Role:           sa.Labels[naming.LabelAccessRole],
+				Status:         status,
+				ServiceAccount: sa.Name,
+				ExpiresAt:      sa.Annotations[naming.AnnotationExpiresAt],
+				CreatedAt:      sa.CreationTimestamp.Time,
+			})
+		}
+	}
+
+	// Batch-list managed external-subject RoleBindings cluster-wide once.
+	rbSel := fmt.Sprintf("%s=%s", naming.LabelManagedBy, naming.ManagedBy)
+	if rbList, rbErr := s.Clients.Kube.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+		LabelSelector: rbSel,
+	}); rbErr == nil {
+		for i := range rbList.Items {
+			rb := &rbList.Items[i]
+			kind := rb.Labels[naming.LabelSubjectKind]
+			if kind != access.KindUser && kind != access.KindGroup {
+				continue
+			}
+			subj := rb.Annotations[naming.AnnotationSubject]
+			if subj == "" && len(rb.Subjects) > 0 {
+				subj = rb.Subjects[0].Name
+			}
+			status := access.StatusActive
+			exp := rb.Annotations[naming.AnnotationExpiresAt]
+			if exp != "" {
+				if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
+					status = access.StatusExpired
+				}
+			}
+			snap.rbByNamespace[rb.Namespace] = append(snap.rbByNamespace[rb.Namespace], access.SubjectRecord{
+				Name:        rb.Name,
+				Kind:        kind,
+				Subject:     subj,
+				Namespace:   rb.Namespace,
+				Workspace:   rb.Labels[naming.LabelWorkspace],
+				Role:        rb.Labels[naming.LabelAccessRole],
+				Status:      status,
+				RoleBinding: rb.Name,
+				ExpiresAt:   exp,
+				CreatedAt:   rb.CreationTimestamp.Time,
+			})
+		}
+	}
+
 	return snap, nil
 }
 
 // ComputeAudit gathers every Workspace into a deterministic compliance ledger.
 func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
-	snap, err := s.collectAuditSnapshot(ctx)
+	now := s.now()
+	snap, err := s.collectAuditSnapshot(ctx, now)
 	if err != nil {
 		return nil, err
 	}
 	namespaces := snap.namespaces
 
-	now := s.now()
 	rows := make([]AuditRow, 0, len(snap.workspaces))
 	for i := range snap.workspaces {
 		ws := &snap.workspaces[i]
@@ -153,9 +233,16 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 			}
 			row.SpotBorrow = auditSpot(ws.Spec.Compute.Spot)
 		}
-		if recs, listErr := s.accessClient().List(ctx, ws.Name, ns); listErr == nil {
-			row.AccessSubjects, row.AccessActive, row.AccessEarliestExpiry = auditAccessRecords(recs, now)
+		recs := snap.saByWorkspace[ws.Name]
+		if ns != "" {
+			if rbs := snap.rbByNamespace[ns]; len(rbs) > 0 {
+				combined := make([]access.SubjectRecord, 0, len(recs)+len(rbs))
+				combined = append(combined, recs...)
+				combined = append(combined, rbs...)
+				recs = combined
+			}
 		}
+		row.AccessSubjects, row.AccessActive, row.AccessEarliestExpiry = auditAccessRecords(recs, now)
 		rows = append(rows, row)
 	}
 

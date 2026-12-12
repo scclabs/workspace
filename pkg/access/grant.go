@@ -18,7 +18,6 @@ package access
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -113,14 +112,15 @@ func (c *Client) Grant(ctx context.Context, opts GrantOptions) (*SubjectRecord, 
 		return nil, fmt.Errorf("invalid role %q: must be one of runner, edit, admin, view", role)
 	}
 	targetNS := strings.TrimSpace(opts.Namespace)
-	if targetNS == "" {
-		return nil, errors.New("target namespace is required")
-	}
-	if naming.IsReservedNamespace(targetNS, c.platformNS(), c.accountsNS(), c.managersNS()) {
-		return nil, fmt.Errorf("namespace %q is reserved by the platform", targetNS)
+	validatedWS, err := c.ValidateTargetNamespace(ctx, targetNS)
+	if err != nil {
+		return nil, err
 	}
 
 	wsName := strings.TrimSpace(opts.Workspace)
+	if wsName == "" {
+		wsName = validatedWS
+	}
 	if kind != KindServiceAccount {
 		return c.grantExternalSubject(ctx, targetNS, wsName, kind, subject, role, clusterRole, opts.ExpiresAt)
 	}
@@ -214,6 +214,10 @@ func (c *Client) grantServiceAccount(
 		if wsName != "" && existing.Labels[naming.LabelWorkspace] != "" && existing.Labels[naming.LabelWorkspace] != wsName {
 			return nil, fmt.Errorf("ServiceAccount %s/%s belongs to Workspace %q, not %q",
 				accNS, saName, existing.Labels[naming.LabelWorkspace], wsName)
+		}
+		if existingNS := existing.Labels[naming.LabelAccessNamespace]; existingNS != "" && existingNS != targetNS {
+			return nil, fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
+				accNS, saName, existingNS, targetNS)
 		}
 		if existingRole := existing.Labels[naming.LabelAccessRole]; existingRole != "" && existingRole != role {
 			return nil, fmt.Errorf("account %s/%s already exists with role %q (requested %q); use set-role to change role",

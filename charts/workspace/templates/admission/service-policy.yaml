@@ -32,7 +32,7 @@ spec:
     expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   validations:
   # dyn() keeps the type checker from rejecting these fields for other
   # resources named "services" (e.g. serving.knative.dev) that share the plural.

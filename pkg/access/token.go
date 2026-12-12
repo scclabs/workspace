@@ -21,10 +21,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	authv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/scclabs/workspace/pkg/naming"
 )
 
 // CreateToken mints a short-lived bound JWT for saName in accountsNS via the Kubernetes TokenRequest API.
@@ -33,6 +36,27 @@ func (c *Client) CreateToken(
 ) (token string, expiresAt time.Time, err error) {
 	if duration <= 0 {
 		return "", time.Time{}, fmt.Errorf("token duration must be positive, got %s", duration)
+	}
+	maxTTL := c.maxTokenTTL()
+	if duration > maxTTL {
+		return "", time.Time{}, fmt.Errorf("token duration %s exceeds maximum allowed %s", duration, maxTTL)
+	}
+	sa, err := c.Kube.CoreV1().ServiceAccounts(c.accountsNS()).Get(ctx, saName, metav1.GetOptions{})
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("get ServiceAccount %s/%s: %w", c.accountsNS(), saName, err)
+	}
+	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
+		return "", time.Time{}, fmt.Errorf("ServiceAccount %s/%s is suspended", c.accountsNS(), saName)
+	}
+	if expRaw := strings.TrimSpace(sa.Annotations[naming.AnnotationExpiresAt]); expRaw != "" {
+		exp, parseErr := time.Parse(time.RFC3339, expRaw)
+		if parseErr != nil {
+			return "", time.Time{}, fmt.Errorf("ServiceAccount %s/%s has invalid %s annotation %q: %w",
+				c.accountsNS(), saName, naming.AnnotationExpiresAt, expRaw, parseErr)
+		}
+		if !c.now().Before(exp.UTC()) {
+			return "", time.Time{}, fmt.Errorf("ServiceAccount %s/%s expired at %s", c.accountsNS(), saName, expRaw)
+		}
 	}
 	secs := max(int64(duration.Seconds()), 600)
 	req := &authv1.TokenRequest{

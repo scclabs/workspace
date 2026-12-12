@@ -5,10 +5,11 @@
 ```text
 cmd/main.go                    Manager 入口：flag（QPS/Burst/并发/HTTP2/指标基数）、缓存、模块化控制器与可选 Webhook 注册
 cmd/kubectl-ws/                分级 Kubeconfig（原子写盘）、容量观测、状态/诊断与生命周期管理 CLI（kubectl ws 插件）
-api/v1alpha1/*_types.go        CRD Schema（Workspace、WorkspaceTemplate、ResourcePool、InstanceType、5 个 Namespace*，含 CEL 准入校验）
-internal/controller/           控制器实现（含 Composite Workspace、Cohort/TAS、Namespace*、统一保留 NS 防护）及 envtest 测试
-internal/identity/             Tier 1/2 ServiceAccount、RoleBinding 与 UID 轮换吊销逻辑
+api/v1alpha1/*_types.go        CRD Schema（4 个核心 CRD：Workspace、WorkspaceTemplate、ResourcePool、InstanceType，含 CEL 准入校验）
+internal/controller/           控制器实现（Workspace、ResourcePool、Cohort/TAS、NodeHardwareProbe、统一保留 NS 防护）及 envtest 测试
 internal/webhook/              可选 PodMutator（含 pods/ephemeralcontainers）与 WorkloadMutator（基于 Namespace 标签零 CRD 查询）
+pkg/access/                    零 CRD 原生 Tier 1/2 ServiceAccount、RoleBinding、TTL 与 UID 轮换吊销 SDK
+pkg/template/                  WorkspaceTemplate 默认值合并与解析逻辑
 pkg/platform/                  平台 ConfigMap 解析与缓存（integrations、security、storage.csiConfigMasks、sharedResources、gpu、dual-stack CIDR）
 pkg/naming/                    Workspace、队列、标签、污点、Topology、Cohort 与 Flavor 命名
 pkg/instancetype/              多厂商节点硬件识别、切片推导与规格校验
@@ -37,7 +38,7 @@ make lint
 make test          # envtest；离线时设置 KUBEBUILDER_ASSETS 或直接 go test ./...
 make helm-lint
 go test -v ./test/chart/...
-make build-cli     # 构建 bin/kubectl-ws（支持 version / completion / capacity / status / doctor / suspend / resume / access / platform）
+make build-cli     # 构建 bin/kubectl-ws（支持 version / completion / capacity / status / doctor / simulate / dry-run / audit / suspend / resume / access / platform）
 ```
 
 `make test` 会通过 `setup-envtest` 下载与 `k8s.io/api` 版本匹配的二进制；无法联网时可用 `go test ./...` 跳过 envtest 套件。

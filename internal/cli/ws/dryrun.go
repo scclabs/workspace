@@ -30,13 +30,50 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
 
-	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+const (
+	maxDryRunManifestBytes = 16 << 20 // 16 MiB
+	kindClusterRole        = "ClusterRole"
+)
+
+// dryRunClusterScopedKinds lists cluster-scoped Kubernetes and workspace/Kueue
+// resource kinds that must never receive a metadata.namespace stamp from -n.
+var dryRunClusterScopedKinds = map[string]bool{
+	"APIService":                       true,
+	"CSIDriver":                        true,
+	"CSINode":                          true,
+	"ClusterQueue":                     true,
+	kindClusterRole:                    true,
+	"ClusterRoleBinding":               true,
+	"Cohort":                           true,
+	"CustomResourceDefinition":         true,
+	"FlowSchema":                       true,
+	"GatewayClass":                     true,
+	"IngressClass":                     true,
+	"InstanceType":                     true,
+	"MutatingWebhookConfiguration":     true,
+	"Namespace":                        true,
+	"Node":                             true,
+	"PersistentVolume":                 true,
+	"PriorityClass":                    true,
+	"PriorityLevelConfiguration":       true,
+	"ResourceFlavor":                   true,
+	"ResourcePool":                     true,
+	"RuntimeClass":                     true,
+	"StorageClass":                     true,
+	"Topology":                         true,
+	"ValidatingAdmissionPolicy":        true,
+	"ValidatingAdmissionPolicyBinding": true,
+	"ValidatingWebhookConfiguration":   true,
+	"VolumeAttachment":                 true,
+	"Workspace":                        true,
+	"WorkspaceTemplate":                true,
+}
 
 // dryRunSkippedPaths are fields the API server always rewrites; they would
 // drown out the admission mutations the user cares about.
@@ -180,16 +217,26 @@ func (s *Service) ComputeDryRun(ctx context.Context, opts DryRunOptions) (*DryRu
 // readManifestDocuments parses a multi-document YAML/JSON stream.
 func readManifestDocuments(path, namespace string) ([]*unstructured.Unstructured, error) {
 	var (
-		data []byte
-		err  error
+		r   io.Reader
+		f   *os.File
+		err error
 	)
 	if path == "-" {
-		data, err = io.ReadAll(os.Stdin)
+		r = os.Stdin
 	} else {
-		data, err = os.ReadFile(path)
+		f, err = os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("read manifest %q: %w", path, err)
+		}
+		defer func() { _ = f.Close() }()
+		r = f
 	}
+	data, err := io.ReadAll(io.LimitReader(r, maxDryRunManifestBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read manifest %q: %w", path, err)
+	}
+	if len(data) > maxDryRunManifestBytes {
+		return nil, fmt.Errorf("manifest %q exceeds maximum size of %d bytes", path, maxDryRunManifestBytes)
 	}
 	dec := yamlutil.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
 	docs := make([]*unstructured.Unstructured, 0, 4)
@@ -207,7 +254,7 @@ func readManifestDocuments(path, namespace string) ([]*unstructured.Unstructured
 		if obj.GetAPIVersion() == "" || obj.GetKind() == "" {
 			return nil, fmt.Errorf("manifest %q document %d is missing apiVersion or kind", path, len(docs)+1)
 		}
-		if namespace != "" && obj.GetNamespace() == "" {
+		if namespace != "" && obj.GetNamespace() == "" && !dryRunClusterScopedKinds[obj.GetKind()] {
 			obj.SetNamespace(namespace)
 		}
 		if obj.GetName() == "" && obj.GetGenerateName() == "" {
@@ -397,12 +444,6 @@ func dryRunFormat(v any) string {
 		return ""
 	case string:
 		return val
-	case map[string]any, []any:
-		raw, err := json.Marshal(val)
-		if err != nil {
-			return fmt.Sprintf("%v", val)
-		}
-		return string(raw)
 	default:
 		raw, err := json.Marshal(val)
 		if err != nil {
@@ -507,10 +548,3 @@ func renderDryRunRejection(out io.Writer, rej *DryRunRejection) error {
 	}
 	return nil
 }
-
-// Compile-time guards: the dry-run path uses metav1 and the workspace API.
-var (
-	_ = metav1.DryRunAll
-	_ = v1.GroupVersion
-	_ = ctrlclient.DryRunAll
-)

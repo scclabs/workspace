@@ -106,12 +106,14 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 	}
 	if itName != "" {
 		it := &v1.InstanceType{}
-		if getErr := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); getErr == nil {
-			if migErr := validateInstanceTypeMIGPolicy(it, wctx.cfg); migErr != nil {
-				return false, false, migErr
+		if getErr := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); getErr != nil {
+			if apierrors.IsNotFound(getErr) {
+				return false, false, denyErr(reasonInstanceTypeNotFound, "instance type %q not found", itName)
 			}
-		} else if !apierrors.IsNotFound(getErr) {
 			return false, false, fmt.Errorf("read instance type %q: %w", itName, getErr)
+		}
+		if migErr := validateInstanceTypeMIGPolicy(it, wctx.cfg); migErr != nil {
+			return false, false, migErr
 		}
 	}
 	if !wctx.trusted {

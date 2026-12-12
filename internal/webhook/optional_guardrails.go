@@ -84,8 +84,12 @@ func isForbiddenNVIDIAEnvName(name string) bool {
 }
 
 func isForbiddenNVIDIAEnvPrefix(prefix string) bool {
-	return strings.HasPrefix(prefix, "NVIDIA_VISIBLE_DEVICES") ||
-		strings.HasPrefix(prefix, "NVIDIA_MOUNT_DEVICES")
+	if prefix == "" {
+		return false
+	}
+	return strings.HasPrefix("NVIDIA_VISIBLE_DEVICES", prefix) ||
+		strings.HasPrefix("NVIDIA_MOUNT_DEVICES", prefix) ||
+		strings.HasPrefix(prefix, "NVIDIA")
 }
 
 // validateFinalRuntimeClass ensures runtimeClassName=nvidia is only used on Pods

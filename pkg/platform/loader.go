@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const defaultCacheTTL = 15 * time.Second
@@ -59,6 +60,7 @@ type Loader struct {
 	TTL time.Duration
 
 	cache     atomic.Pointer[cachedConfig]
+	lkg       atomic.Pointer[Config]
 	refreshMu sync.Mutex
 	inFlight  *refreshCall
 	gen       uint64
@@ -159,8 +161,27 @@ func (l *Loader) fetch(ctx context.Context, prev *cachedConfig) (*cachedConfig, 
 	}
 	cfg, err := Parse([]byte(cm.Data[ConfigKey]))
 	if err != nil {
+		var fallback *Config
+		if prev != nil && prev.cfg != nil {
+			fallback = prev.cfg
+		} else {
+			fallback = l.lkg.Load()
+		}
+		if fallback != nil {
+			log.FromContext(ctx).Error(
+				err,
+				"Failed to parse platform ConfigMap; falling back to last-known-good config",
+				"namespace", l.Namespace,
+				"configMap", ConfigMapName,
+			)
+			return &cachedConfig{
+				cfg:       fallback,
+				fetchedAt: time.Now(),
+			}, nil
+		}
 		return nil, err
 	}
+	l.lkg.Store(cfg)
 	return &cachedConfig{
 		cfg:             cfg,
 		resourceVersion: cm.ResourceVersion,

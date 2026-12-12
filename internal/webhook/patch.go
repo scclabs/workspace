@@ -321,6 +321,7 @@ type containerPatchSnapshot struct {
 type podSpecPatchSnapshot struct {
 	nodeSelector       map[string]string
 	hadPodResources    bool
+	hadPodClaims       bool
 	podResReq          corev1.ResourceList
 	podResLim          corev1.ResourceList
 	hadSecCtx          bool
@@ -363,6 +364,7 @@ func snapshotPodSpec(ps *corev1.PodSpec) podSpecPatchSnapshot {
 	}
 	if ps.Resources != nil {
 		snap.hadPodResources = true
+		snap.hadPodClaims = len(ps.Resources.Claims) > 0
 		snap.podResReq = maps.Clone(ps.Resources.Requests)
 		snap.podResLim = maps.Clone(ps.Resources.Limits)
 	}
@@ -448,7 +450,7 @@ func appendPodSpecScalarPatches(ops *[]jsonpatch.JsonPatchOperation, basePath st
 			Path:      basePath + "/resources",
 		})
 	} else if ps.Resources != nil {
-		diffResourceRequirements(ops, basePath+"/resources", orig.podResReq, orig.podResLim, ps.Resources.Requests, ps.Resources.Limits, false)
+		diffResourceRequirements(ops, basePath+"/resources", orig.podResReq, orig.podResLim, ps.Resources.Requests, ps.Resources.Limits, orig.hadPodClaims || len(ps.Resources.Claims) > 0)
 	}
 
 	if orig.hadRuntimeClass && ps.RuntimeClassName == nil {

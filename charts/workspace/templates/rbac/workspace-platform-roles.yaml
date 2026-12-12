@@ -5,6 +5,7 @@
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
 {{- $managersNS := include "workspace.managersNamespace" . }}
 {{- $legacySA := $pc.name | default "workspace-platform-client" }}
+{{- $legacySANS := $pc.namespace | default ($rbac.managersNamespace | default $managersNS) }}
 {{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
 {{- $rbScopePolicyName := include "workspace.resourceName" (dict "suffix" "platform-rb-scope-policy" "context" $) }}
 {{- $adoptScopePolicyName := include "workspace.resourceName" (dict "suffix" "adopt-scope-policy" "context" $) }}
@@ -160,7 +161,7 @@ spec:
       request.userInfo.username != '{{ $managerSA }}' &&
       (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
       {{- if $pc.enabled }} ||
-      request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
+      request.userInfo.username == 'system:serviceaccount:{{ $legacySANS }}:{{ $legacySA }}'
       {{- end }})
   validations:
   - expression: >-
@@ -243,7 +244,7 @@ spec:
       request.userInfo.username != '{{ $managerSA }}' &&
       (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
       {{- if $pc.enabled }} ||
-      request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $legacySA }}'
+      request.userInfo.username == 'system:serviceaccount:{{ $legacySANS }}:{{ $legacySA }}'
       {{- end }})
   validations:
   - expression: >-
@@ -265,7 +266,7 @@ spec:
         (!has(object.spec.templateRef) && !has(oldObject.spec.templateRef)) ||
         (has(object.spec.templateRef) && has(oldObject.spec.templateRef) &&
          object.spec.templateRef.name == oldObject.spec.templateRef.name &&
-         object.spec.templateRef.syncPolicy == oldObject.spec.templateRef.syncPolicy))
+         object.spec.templateRef.?syncPolicy.orValue('Once') == oldObject.spec.templateRef.?syncPolicy.orValue('Once')))
     message: "Workspace spec.templateRef may not be changed by a platform manager"
     reason: Forbidden
 ---

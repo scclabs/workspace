@@ -52,7 +52,8 @@ webhooks:
       (!has(object.spec) != !has(oldObject.spec)) ||
       (has(object.spec) && object.spec != oldObject.spec) ||
       object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({}) ||
-      object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({})
+      object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({}) ||
+      object.metadata.?ownerReferences.orValue([]) != oldObject.metadata.?ownerReferences.orValue([])
   matchPolicy: Equivalent
   namespaceSelector:
     matchExpressions:
@@ -220,7 +221,8 @@ webhooks:
       (!has(object.spec) != !has(oldObject.spec)) ||
       (has(object.spec) && object.spec != oldObject.spec) ||
       object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({}) ||
-      object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({})
+      object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({}) ||
+      object.metadata.?ownerReferences.orValue([]) != oldObject.metadata.?ownerReferences.orValue([])
   matchPolicy: Equivalent
   namespaceSelector:
     matchExpressions:

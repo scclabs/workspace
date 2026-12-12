@@ -9,11 +9,12 @@
 # Checks:
 #   1. config/crd/bases/workspace.scclabs.dev_*.yaml and
 #      charts/workspace/templates/crd/*.workspace.scclabs.dev.yaml carry the same
-#      CRD set (same count and same names).
+#      CRD set and identical content (ignoring Helm wrapper lines).
 #   2. charts/workspace/Chart.yaml version and appVersion match.
-#   3. Every workspace_* metric registered in pkg/metrics/metrics.go is documented
-#      in docs/operations.md.
-#   4. No Go source imports the deprecated stdlib "sort" package (use "slices").
+#   3. Bidirectional Prometheus metric parity between pkg/metrics/metrics.go and
+#      docs/operations.md.
+#   4. Forbidden legacy terms do not appear in docs/ or charts/.
+#   5. No Go source imports the deprecated stdlib "sort" package (use "slices").
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -62,6 +63,29 @@ else
     sed 's/^/        /' "$tmp_dir/crd-diff.txt" >&2 || true
   elif [ "$base_count" -gt 0 ]; then
     pass "CRD names match"
+    content_diffs=0
+    while IFS= read -r crd; do
+      [ -n "$crd" ] || continue
+      base_file="$base_dir/workspace.scclabs.dev_${crd}.yaml"
+      chart_file="$chart_dir/${crd}.workspace.scclabs.dev.yaml"
+      awk 'NR == 1 && $0 == "---" { next } { print }' "$base_file" >"$tmp_dir/base-${crd}.yaml"
+      awk '
+        $0 == "{{- if .Values.crd.enabled }}" { next }
+        $0 == "{{- end }}" { next }
+        $0 == "    {{- if .Values.crd.keep }}" { next }
+        $0 == "    \"helm.sh/resource-policy\": keep" { next }
+        $0 == "    {{- end }}" { next }
+        { print }
+      ' "$chart_file" >"$tmp_dir/chart-${crd}.yaml"
+      if ! diff -u "$tmp_dir/base-${crd}.yaml" "$tmp_dir/chart-${crd}.yaml" >"$tmp_dir/crd-content-${crd}.diff"; then
+        fail "CRD content drift for $crd (run './hack/sync-chart-crds.sh')"
+        head -n 30 "$tmp_dir/crd-content-${crd}.diff" | sed 's/^/        /' >&2 || true
+        content_diffs=$((content_diffs + 1))
+      fi
+    done <"$tmp_dir/base-crds.txt"
+    if [ "$content_diffs" -eq 0 ]; then
+      pass "CRD content matches across all $base_count CRDs"
+    fi
   fi
 fi
 
@@ -86,7 +110,7 @@ else
 fi
 
 # 3. Metric documentation -----------------------------------------------------
-section "Prometheus metric documentation (pkg/metrics/metrics.go -> docs/operations.md)"
+section "Prometheus metric documentation (pkg/metrics/metrics.go <-> docs/operations.md)"
 
 metrics_file="pkg/metrics/metrics.go"
 operations_doc="docs/operations.md"
@@ -98,6 +122,9 @@ else
   grep -hoE 'Name: "workspace_[a-z0-9_]+"' "$metrics_file" \
     | sed -E 's/^Name: "([^"]+)"/\1/' \
     | sort -u >"$tmp_dir/metrics.txt" || true
+
+  grep -hoE 'workspace_[a-z0-9_]+' "$operations_doc" \
+    | sort -u >"$tmp_dir/doc-metrics.txt" || true
 
   metric_count="$(wc -l <"$tmp_dir/metrics.txt" | tr -d ' ')"
   if [ "$metric_count" -eq 0 ]; then
@@ -114,13 +141,38 @@ else
     if [ "$missing" -eq 0 ]; then
       pass "all $metric_count workspace_* metrics documented"
     fi
+
+    stale=0
+    while IFS= read -r doc_metric; do
+      [ -n "$doc_metric" ] || continue
+      if ! grep -Fxq "$doc_metric" "$tmp_dir/metrics.txt"; then
+        fail "stale metric $doc_metric in $operations_doc does not exist in $metrics_file"
+        stale=$((stale + 1))
+      fi
+    done <"$tmp_dir/doc-metrics.txt"
+    if [ "$stale" -eq 0 ]; then
+      pass "no stale workspace_* metrics in $operations_doc"
+    fi
   fi
 fi
 
-# 4. Forbidden "sort" import --------------------------------------------------
+# 4. Forbidden legacy terms ---------------------------------------------------
+section "Forbidden legacy terms in docs/ and charts/"
+
+legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP'
+if grep -rnE "$legacy_pattern" docs/ charts/ \
+  --exclude='implementation-plan.md' >"$tmp_dir/legacy-terms.txt" 2>/dev/null; then
+  fail "forbidden legacy term(s) found in docs/ or charts/:"
+  sed 's/^/        /' "$tmp_dir/legacy-terms.txt" >&2
+else
+  pass "no forbidden legacy terms in docs/ or charts/"
+fi
+
+# 5. Forbidden "sort" import --------------------------------------------------
 section "Go imports (stdlib \"sort\" is forbidden, use \"slices\")"
 
 if grep -rnE '^[[:space:]]*([a-zA-Z_][a-zA-Z0-9_]*[[:space:]]+)?"sort"[[:space:]]*$' \
+  --exclude-dir=.git --exclude-dir=bin --exclude-dir=vendor \
   --include='*.go' . >"$tmp_dir/sort-imports.txt" 2>/dev/null; then
   fail "forbidden \"sort\" import found:"
   sed 's/^/        /' "$tmp_dir/sort-imports.txt" >&2

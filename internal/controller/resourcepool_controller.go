@@ -78,11 +78,6 @@ type ResourcePoolReconciler struct {
 	Accounting              *NodeAccountingStore
 	MaxConcurrentReconciles int
 
-	// ClusterIndex optionally mirrors Node and ResourcePool state into an immutable
-	// ClusterSnapshot, letting other controllers read cluster capacity in O(1)
-	// instead of listing Nodes/Pools. When nil the reconciler behaves exactly as before.
-	ClusterIndex *ClusterStateIndex
-
 	// MaxNodeSlotsInStatus optionally overrides DefaultMaxNodeSlotsInStatus (256).
 	MaxNodeSlotsInStatus int
 	// PodStatusDebounceInterval optionally overrides DefaultPodStatusDebounce (2s).
@@ -100,7 +95,6 @@ type ResourcePoolReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools/finalizers,verbs=update
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacequeues,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups="",resources=pods;configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -155,8 +149,11 @@ func (r *ResourcePoolReconciler) markPoolPodDriven(name string) {
 }
 
 func (r *ResourcePoolReconciler) checkAndConsumeDebounce(pool *v1.ResourcePool) time.Duration {
+	if pool == nil {
+		return 0
+	}
 	window := r.podStatusDebounce()
-	if window <= 0 || pool == nil || pool.Generation != pool.Status.ObservedGeneration {
+	if window <= 0 || pool.Generation != pool.Status.ObservedGeneration {
 		r.markPoolUrgent(pool.Name)
 		return 0
 	}
@@ -194,7 +191,14 @@ func (r *ResourcePoolReconciler) clearPoolDebounceState(name string) {
 	r.debounceMu.Unlock()
 }
 
-func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(extra []string) {
+func (r *ResourcePoolReconciler) platformNamespace() string {
+	if r.Config != nil && strings.TrimSpace(r.Config.Namespace) != "" {
+		return strings.TrimSpace(r.Config.Namespace)
+	}
+	return platform.Namespace()
+}
+
+func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(ctx context.Context, extra []string) {
 	if r.Accounting == nil {
 		return
 	}
@@ -204,37 +208,27 @@ func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(extra []string) {
 		r.lastExtraGPUs = slices.Clone(extra)
 	}
 	r.debounceMu.Unlock()
-	if changed {
-		r.Accounting.SetExtraGPUResources(extra)
+	if !changed {
+		return
+	}
+	r.Accounting.SetExtraGPUResources(extra)
+	if r.Client != nil {
+		var pods corev1.PodList
+		if err := r.List(ctx, &pods); err == nil {
+			r.Accounting.ResyncPods(pods.Items)
+		}
 	}
 }
 
 // SetupWithManager registers the ResourcePool controller and Pod accounting.
-// attachClusterIndex feeds Node informer events into the optional ClusterStateIndex,
-// keeping the materialized snapshot current without extra API reads. Pod usage is
-// resolved through NodeAccountingStore when available.
-func (r *ResourcePoolReconciler) attachClusterIndex(ctx context.Context, mgr ctrl.Manager) error {
-	inf, err := mgr.GetCache().GetInformer(ctx, &corev1.Node{})
-	if err != nil {
-		return fmt.Errorf("get node informer for cluster snapshot: %w", err)
-	}
-	h := clusterIndexNodeHandler{index: r.ClusterIndex, usage: r.clusterIndexNodeUsage}
-	if _, err := inf.AddEventHandler(h); err != nil {
-		return fmt.Errorf("register cluster snapshot node handler: %w", err)
-	}
-	return nil
-}
-
-func (r *ResourcePoolReconciler) clusterIndexNodeUsage(node *corev1.Node) (int32, int32) {
-	if r.Accounting == nil || node == nil {
-		return 0, 0
-	}
-	acc := r.Accounting.SnapshotNode(node.Name)
-	return int32(acc.UsedGPUs), int32(acc.ReclaimableGPUs)
-}
-
 func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Accounting != nil {
+		if initCfg, err := platform.Load(context.Background(), mgr.GetAPIReader(), r.platformNamespace()); err == nil && initCfg != nil {
+			r.debounceMu.Lock()
+			r.lastExtraGPUs = slices.Clone(initCfg.GPU.ResourceNames)
+			r.debounceMu.Unlock()
+			r.Accounting.SetExtraGPUResources(initCfg.GPU.ResourceNames)
+		}
 		if err := r.Accounting.AttachToManager(context.Background(), mgr); err != nil {
 			return err
 		}
@@ -247,12 +241,6 @@ func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return []string{pod.Spec.NodeName}
 		}); err != nil {
 			return fmt.Errorf("index pods by spec.nodeName: %w", err)
-		}
-	}
-
-	if r.ClusterIndex != nil {
-		if err := r.attachClusterIndex(context.Background(), mgr); err != nil {
-			return err
 		}
 	}
 
@@ -278,7 +266,7 @@ func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	})
 	isPlatformConfig := predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return o.GetName() == platform.ConfigMapName
+		return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
 	})
 
 	allPools := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
@@ -424,9 +412,6 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if apierrors.IsNotFound(err) {
 			metrics.DeletePool(req.Name)
 			r.clearPoolDebounceState(req.Name)
-			if r.ClusterIndex != nil {
-				r.ClusterIndex.DeletePool(req.Name)
-			}
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -445,7 +430,7 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	r.syncAccountingExtraGPUs(cfg.GPU.ResourceNames)
+	r.syncAccountingExtraGPUs(ctx, cfg.GPU.ResourceNames)
 
 	sel := labels.SelectorFromSet(pool.Spec.NodeSelector)
 
@@ -482,9 +467,6 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	if err := r.computePoolStatus(ctx, &pool, matchedNodes, cfg); err != nil {
 		return ctrl.Result{}, err
-	}
-	if r.ClusterIndex != nil {
-		r.ClusterIndex.UpsertPool(&pool)
 	}
 	metrics.ObservePool(pool.Name, pool.Status)
 

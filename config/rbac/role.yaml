@@ -167,15 +167,6 @@ rules:
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - namespacequeues
-  - workspacetemplates
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
   - resourcepools/finalizers
   - workspaces/finalizers
   verbs:
@@ -189,3 +180,11 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - workspacetemplates
+  verbs:
+  - get
+  - list
+  - watch

@@ -24,7 +24,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -45,14 +44,13 @@ import (
 
 const (
 	// Field index keys registered on the controller-runtime Manager cache for O(1) lookups.
-	IndexAccessNamespace      = "metadata.labels.accessNamespace"
 	IndexQueueNamespace       = "metadata.labels.queueNamespace"
-	IndexWorkspaceName        = "metadata.labels.workspace"
 	IndexIdentityTier         = "metadata.labels.identityTier"
 	IndexQueueGuaranteeFamily = "spec.guarantees.family"
 
 	annotationLastAppliedConfig    = "kubectl.kubernetes.io/last-applied-configuration"
 	defaultMaxConcurrentReconciles = 8
+	maxNodeConditionMessageBytes   = 128
 )
 
 // RegisterFieldIndexes installs field indexes used across enabled Workspace controllers to
@@ -86,20 +84,8 @@ func RegisterFieldIndexes(
 	}
 
 	if allow(NameWorkspace) {
-		if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexAccessNamespace, labelExtractor(naming.LabelAccessNamespace)); err != nil {
-			return fmt.Errorf("index ServiceAccount %s: %w", IndexAccessNamespace, err)
-		}
-		if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexWorkspaceName, labelExtractor(naming.LabelWorkspace)); err != nil {
-			return fmt.Errorf("index ServiceAccount %s: %w", IndexWorkspaceName, err)
-		}
 		if err := indexer.IndexField(ctx, &corev1.ServiceAccount{}, IndexIdentityTier, labelExtractor(naming.LabelIdentityTier)); err != nil {
 			return fmt.Errorf("index ServiceAccount %s: %w", IndexIdentityTier, err)
-		}
-		if err := indexer.IndexField(ctx, &rbacv1.RoleBinding{}, IndexAccessNamespace, labelExtractor(naming.LabelAccessNamespace)); err != nil {
-			return fmt.Errorf("index RoleBinding %s: %w", IndexAccessNamespace, err)
-		}
-		if err := indexer.IndexField(ctx, &rbacv1.RoleBinding{}, IndexWorkspaceName, labelExtractor(naming.LabelWorkspace)); err != nil {
-			return fmt.Errorf("index RoleBinding %s: %w", IndexWorkspaceName, err)
 		}
 	}
 	if allow(NameResourcePool, NameQueue, NameWorkspace) {
@@ -109,27 +95,10 @@ func RegisterFieldIndexes(
 	}
 
 	if kueue && allow(NameQueue, NameWorkspace) {
-		for _, gvk := range []struct {
-			kind string
-			u    *unstructured.Unstructured
-		}{
-			{kind: "LocalQueue", u: func() *unstructured.Unstructured {
-				u := &unstructured.Unstructured{}
-				u.SetGroupVersionKind(kf.LocalQueueGVK)
-				return u
-			}()},
-			{kind: "ClusterQueue", u: func() *unstructured.Unstructured {
-				u := &unstructured.Unstructured{}
-				u.SetGroupVersionKind(kf.ClusterQueueGVK)
-				return u
-			}()},
-		} {
-			if err := indexer.IndexField(ctx, gvk.u, IndexQueueNamespace, labelExtractor(naming.LabelQueueNamespace)); err != nil {
-				return fmt.Errorf("index %s %s: %w", gvk.kind, IndexQueueNamespace, err)
-			}
-			if err := indexer.IndexField(ctx, gvk.u, IndexWorkspaceName, labelExtractor(naming.LabelWorkspace)); err != nil {
-				return fmt.Errorf("index %s %s: %w", gvk.kind, IndexWorkspaceName, err)
-			}
+		cq := &unstructured.Unstructured{}
+		cq.SetGroupVersionKind(kf.ClusterQueueGVK)
+		if err := indexer.IndexField(ctx, cq, IndexQueueNamespace, labelExtractor(naming.LabelQueueNamespace)); err != nil {
+			return fmt.Errorf("index ClusterQueue %s: %w", IndexQueueNamespace, err)
 		}
 	}
 	return nil
@@ -264,8 +233,8 @@ func StripPodCacheTransform() toolscache.TransformFunc {
 }
 
 // StripNodeCacheTransform retains only the minimal Node metadata, scheduling,
-// capacity/allocatable, and NodeReady condition fields required by hardware
-// probing, ResourcePool accounting, and Cohort capacity projection.
+// capacity/allocatable, NodeReady, and non-False condition fields required by
+// hardware probing, ResourcePool health/accounting, and Cohort capacity projection.
 func StripNodeCacheTransform() toolscache.TransformFunc {
 	return func(obj any) (any, error) {
 		node, ok := obj.(*corev1.Node)
@@ -276,14 +245,27 @@ func StripNodeCacheTransform() toolscache.TransformFunc {
 		if raw, exists := node.Annotations[naming.AnnotationManagedPoolTaints]; exists {
 			keptAnns = map[string]string{naming.AnnotationManagedPoolTaints: raw}
 		}
-		var readyCond []corev1.NodeCondition
+		var keptConds []corev1.NodeCondition
 		for i := range node.Status.Conditions {
-			if node.Status.Conditions[i].Type == corev1.NodeReady {
-				readyCond = []corev1.NodeCondition{{
+			c := node.Status.Conditions[i]
+			if c.Type == corev1.NodeReady {
+				keptConds = append(keptConds, corev1.NodeCondition{
 					Type:   corev1.NodeReady,
-					Status: node.Status.Conditions[i].Status,
-				}}
-				break
+					Status: c.Status,
+				})
+				continue
+			}
+			if c.Status != corev1.ConditionFalse {
+				msg := c.Message
+				if len(msg) > maxNodeConditionMessageBytes {
+					msg = msg[:maxNodeConditionMessageBytes]
+				}
+				keptConds = append(keptConds, corev1.NodeCondition{
+					Type:    c.Type,
+					Status:  c.Status,
+					Reason:  c.Reason,
+					Message: msg,
+				})
 			}
 		}
 		*node = corev1.Node{
@@ -303,7 +285,7 @@ func StripNodeCacheTransform() toolscache.TransformFunc {
 			Status: corev1.NodeStatus{
 				Capacity:    node.Status.Capacity,
 				Allocatable: node.Status.Allocatable,
-				Conditions:  readyCond,
+				Conditions:  keptConds,
 			},
 		}
 		return node, nil

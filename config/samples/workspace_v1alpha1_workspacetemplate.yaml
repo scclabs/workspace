@@ -1,0 +1,30 @@
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: WorkspaceTemplate
+metadata:
+  name: gpu-standard
+spec:
+  displayName: Standard GPU Tier
+  description: Default network isolation, quota, and Kueue compute settings for standard GPU tenants.
+  defaults:
+    network:
+      egressMode: Allowlist
+    quota:
+      maxPods: 64
+      maxStorage: 2Ti
+      limitRange:
+        defaultRequestCPU: 500m
+        defaultRequestMemory: 1Gi
+        defaultCPU: "4"
+        defaultMemory: 16Gi
+        maxCPU: "64"
+        maxMemory: 512Gi
+    compute:
+      defaultQueue: ondemand
+      instanceTypePolicy: Strict
+      maxExecutionTime: 72h
+      ondemand:
+        enabled: true
+      spot:
+        enabled: true
+        maxExecutionTime: 12h
+    deletionProtection: true

@@ -76,11 +76,9 @@ spec:
         has(object.metadata.ownerReferences) &&
         object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job'))
   {{- end }}
-  - name: not-kubelet
-    expression: "!request.userInfo.username.startsWith('system:node:')"
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
@@ -276,13 +274,13 @@ spec:
     expression: >-
       object.spec.containers.exists(c,
         (has(c.env) && c.env.exists(e, e.name in ['NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES'])) ||
-        (has(c.envFrom) && c.envFrom.exists(ef, has(ef.prefix) && (ef.prefix.startsWith('NVIDIA_VISIBLE_DEVICES') || ef.prefix.startsWith('NVIDIA_MOUNT_DEVICES') || ef.prefix.startsWith('NVIDIA'))))) ||
+        (has(c.envFrom) && c.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' && ('NVIDIA_VISIBLE_DEVICES'.startsWith(ef.prefix) || 'NVIDIA_MOUNT_DEVICES'.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA'))))) ||
       (has(object.spec.initContainers) && object.spec.initContainers.exists(ic,
         (has(ic.env) && ic.env.exists(e, e.name in ['NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES'])) ||
-        (has(ic.envFrom) && ic.envFrom.exists(ef, has(ef.prefix) && (ef.prefix.startsWith('NVIDIA_VISIBLE_DEVICES') || ef.prefix.startsWith('NVIDIA_MOUNT_DEVICES') || ef.prefix.startsWith('NVIDIA')))))) ||
+        (has(ic.envFrom) && ic.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' && ('NVIDIA_VISIBLE_DEVICES'.startsWith(ef.prefix) || 'NVIDIA_MOUNT_DEVICES'.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA')))))) ||
       (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(ec,
         (has(ec.env) && ec.env.exists(e, e.name in ['NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES'])) ||
-        (has(ec.envFrom) && ec.envFrom.exists(ef, has(ef.prefix) && (ef.prefix.startsWith('NVIDIA_VISIBLE_DEVICES') || ef.prefix.startsWith('NVIDIA_MOUNT_DEVICES') || ef.prefix.startsWith('NVIDIA'))))))
+        (has(ec.envFrom) && ec.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' && ('NVIDIA_VISIBLE_DEVICES'.startsWith(ef.prefix) || 'NVIDIA_MOUNT_DEVICES'.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA'))))))
   validations:
   - expression: "!has(request.subResource) || request.subResource != 'resize'"
     message: "In-place Pod vertical resize (pods/resize) is forbidden in Workspace namespaces; recreate the workload with the desired InstanceType or resource requests"

@@ -2,6 +2,7 @@ package kf
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -516,22 +517,38 @@ func asTrimmedString(raw any) string {
 	return strings.TrimSpace(fmt.Sprint(raw))
 }
 
+func clampInt32(v int64) int32 {
+	if v <= 0 {
+		return 0
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
+}
+
 func parseUnstructuredGPUQty(raw any) int32 {
 	switch v := raw.(type) {
 	case int64:
-		return int32(v)
+		return clampInt32(v)
 	case float64:
+		if math.IsNaN(v) || v <= 0 {
+			return 0
+		}
+		if v >= math.MaxInt32 {
+			return math.MaxInt32
+		}
 		return int32(v)
 	case string:
-		if n, err := strconv.ParseInt(v, 10, 32); err == nil {
-			return int32(n)
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return clampInt32(n)
 		}
 		if q, err := resource.ParseQuantity(v); err == nil {
-			return int32(q.Value())
+			return clampInt32(q.Value())
 		}
 	default:
 		if q, err := resource.ParseQuantity(fmt.Sprint(v)); err == nil {
-			return int32(q.Value())
+			return clampInt32(q.Value())
 		}
 	}
 	return 0

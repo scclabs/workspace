@@ -77,7 +77,7 @@ spec:
     expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   - name: not-kueue-controller
     expression: "!request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
   {{- if gt (len $childOwnerKinds) 0 }}
@@ -125,7 +125,55 @@ spec:
         : (object.kind == 'CronJob'
            ? (!has(dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName) ||
               dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch'])
-           : true))
+           : (object.kind == 'JobSet'
+              ? (!has(dyn(object).spec.replicatedJobs) ||
+                 dyn(object).spec.replicatedJobs.all(rj,
+                   !has(rj.template) || !has(rj.template.spec) || !has(rj.template.spec.template) ||
+                   !has(rj.template.spec.template.spec) || !has(rj.template.spec.template.spec.priorityClassName) ||
+                   rj.template.spec.template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']))
+              : (object.kind == 'TrainJob'
+                 ? (!has(dyn(object).spec.podTemplateOverrides) ||
+                    dyn(object).spec.podTemplateOverrides.all(o,
+                      !has(o.spec) || !has(o.spec.priorityClassName) ||
+                      o.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']))
+                 : (object.kind == 'PyTorchJob'
+                    ? (!has(dyn(object).spec.pytorchReplicaSpecs) ||
+                       dyn(object).spec.pytorchReplicaSpecs.all(r,
+                         !has(dyn(object).spec.pytorchReplicaSpecs[r].template) ||
+                         !has(dyn(object).spec.pytorchReplicaSpecs[r].template.spec) ||
+                         !has(dyn(object).spec.pytorchReplicaSpecs[r].template.spec.priorityClassName) ||
+                         dyn(object).spec.pytorchReplicaSpecs[r].template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']))
+                    : (object.kind == 'RayCluster'
+                       ? ((!has(dyn(object).spec.headGroupSpec) || !has(dyn(object).spec.headGroupSpec.template) ||
+                           !has(dyn(object).spec.headGroupSpec.template.spec) || !has(dyn(object).spec.headGroupSpec.template.spec.priorityClassName) ||
+                           dyn(object).spec.headGroupSpec.template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']) &&
+                          (!has(dyn(object).spec.workerGroupSpecs) ||
+                           dyn(object).spec.workerGroupSpecs.all(wg,
+                             !has(wg.template) || !has(wg.template.spec) || !has(wg.template.spec.priorityClassName) ||
+                             wg.template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch'])))
+                       : (object.kind == 'RayJob'
+                          ? ((!has(dyn(object).spec.submitterPodTemplate) || !has(dyn(object).spec.submitterPodTemplate.spec) ||
+                              !has(dyn(object).spec.submitterPodTemplate.spec.priorityClassName) ||
+                              dyn(object).spec.submitterPodTemplate.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']) &&
+                             (!has(dyn(object).spec.rayClusterSpec) || (
+                               (!has(dyn(object).spec.rayClusterSpec.headGroupSpec) || !has(dyn(object).spec.rayClusterSpec.headGroupSpec.template) ||
+                                !has(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec) || !has(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec.priorityClassName) ||
+                                dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']) &&
+                               (!has(dyn(object).spec.rayClusterSpec.workerGroupSpecs) ||
+                                dyn(object).spec.rayClusterSpec.workerGroupSpecs.all(wg,
+                                  !has(wg.template) || !has(wg.template.spec) || !has(wg.template.spec.priorityClassName) ||
+                                  wg.template.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch'])))))
+                          : (object.kind == 'LeaderWorkerSet'
+                             ? (!has(dyn(object).spec.leaderWorkerTemplate) || (
+                                 (!has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate) ||
+                                  !has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec) ||
+                                  !has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName) ||
+                                  dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']) &&
+                                 (!has(dyn(object).spec.leaderWorkerTemplate.workerTemplate) ||
+                                  !has(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec) ||
+                                  !has(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName) ||
+                                  dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch'])))
+                             : true))))))))
     message: "Workloads in the spot queue must use kp-spot-opportunistic priorityClassName"
     reason: Invalid
 ---

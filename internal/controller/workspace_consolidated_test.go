@@ -28,6 +28,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -303,5 +304,101 @@ func TestWorkspaceRoleBindingTTLExpiryAndFreeze(t *testing.T) {
 	}
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-ttl", Name: "ws-rb-user-active"}, &rbacv1.RoleBinding{}); err != nil {
 		t.Fatalf("expected active RoleBinding retained, got err=%v", err)
+	}
+}
+
+func TestWorkspaceTemplateSyncOnceDoesNotReapplyMutatedTemplate(t *testing.T) {
+	s := newWorkspaceTestScheme(t)
+	ctx := context.Background()
+	tpl := &v1.WorkspaceTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "tpl-once", Generation: 1},
+		Spec: v1.WorkspaceTemplateSpec{
+			Defaults: v1.WorkspaceTemplateDefaults{
+				Network: &v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
+			},
+		},
+	}
+	wsOnce := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ws-once", Generation: 1},
+		Spec: v1.WorkspaceSpec{
+			TemplateRef: &v1.WorkspaceTemplateRef{Name: "tpl-once", SyncPolicy: v1.TemplateSyncOnce},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(tpl, wsOnce).Build()
+	r := &WorkspaceReconciler{Client: cl, Scheme: s}
+
+	// First pass applies template generation 1.
+	if err := r.resolveTemplateDefaults(ctx, wsOnce); err != nil {
+		t.Fatalf("resolveTemplateDefaults(wsOnce, gen 1): %v", err)
+	}
+	if wsOnce.Status.AppliedTemplate == nil || wsOnce.Status.AppliedTemplate.Generation != 1 {
+		t.Fatalf("expected AppliedTemplate generation 1, got %+v", wsOnce.Status.AppliedTemplate)
+	}
+	if wsOnce.Spec.Network == nil || wsOnce.Spec.Network.EgressMode != v1.EgressModeDenyAll {
+		t.Fatalf("expected initial template defaults merged into wsOnce, got %+v", wsOnce.Spec.Network)
+	}
+
+	// Mutate template to generation 2 with a different EgressMode.
+	tpl.Generation = 2
+	tpl.Spec.Defaults.Network = &v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeAllowAll}
+	if err := cl.Update(ctx, tpl); err != nil {
+		t.Fatalf("update template: %v", err)
+	}
+
+	// Subsequent reconcile of already-applied Once workspace must keep the frozen
+	// generation-1 defaults (DenyAll) rather than re-applying the mutated template (AllowAll).
+	wsOnceSecond := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "ws-once",
+			Generation:  1,
+			Annotations: wsOnce.Annotations,
+		},
+		Spec: v1.WorkspaceSpec{
+			TemplateRef: &v1.WorkspaceTemplateRef{Name: "tpl-once", SyncPolicy: v1.TemplateSyncOnce},
+		},
+		Status: wsOnce.Status,
+	}
+	if err := r.resolveTemplateDefaults(ctx, wsOnceSecond); err != nil {
+		t.Fatalf("resolveTemplateDefaults(wsOnce, gen 2): %v", err)
+	}
+	if wsOnceSecond.Status.AppliedTemplate.Generation != 1 {
+		t.Fatalf("expected Once workspace to keep generation 1, got %d", wsOnceSecond.Status.AppliedTemplate.Generation)
+	}
+	if wsOnceSecond.Spec.Network == nil || wsOnceSecond.Spec.Network.EgressMode != v1.EgressModeDenyAll {
+		t.Fatalf("expected Once workspace to preserve frozen gen-1 default (DenyAll), got %+v", wsOnceSecond.Spec.Network)
+	}
+}
+
+func TestResourcePoolCheckAndConsumeDebounceNilSafe(t *testing.T) {
+	r := &ResourcePoolReconciler{}
+	if got := r.checkAndConsumeDebounce(nil); got != 0 {
+		t.Fatalf("checkAndConsumeDebounce(nil) = %v, want 0", got)
+	}
+}
+
+func TestNodeAccountingResyncPodsOnExtraGPUChange(t *testing.T) {
+	store := NewNodeAccountingStore()
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "ns1", UID: types.UID("uid-p1")},
+		Spec: corev1.PodSpec{
+			NodeName: "node-1",
+			Containers: []corev1.Container{{
+				Name: "c",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceName("acme.example.com/xpu"): resource.MustParse("4"),
+					},
+				},
+			}},
+		},
+	}
+	store.UpsertPod(&pod)
+	if _, _, gpus, _, _ := store.NodeTotals("node-1"); gpus != 0 {
+		t.Fatalf("expected 0 GPUs before extra GPU resource configured, got %d", gpus)
+	}
+	store.SetExtraGPUResources([]string{"acme.example.com/xpu"})
+	store.ResyncPods([]corev1.Pod{pod})
+	if _, _, gpus, _, _ := store.NodeTotals("node-1"); gpus != 4 {
+		t.Fatalf("expected 4 GPUs after SetExtraGPUResources + ResyncPods, got %d", gpus)
 	}
 }

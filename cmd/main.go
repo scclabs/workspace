@@ -21,6 +21,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -78,7 +80,9 @@ func main() {
 	var enableWebhook bool
 	var enableResourcePoolController bool
 	var controllersCSV string
+	var mode string
 	var trustedSAPrefixesCSV string
+	var managerSAName string
 	var platformClientSA string
 	var accountsNamespace, managersNamespace string
 	var kubeAPIQPS float64
@@ -119,8 +123,12 @@ func main() {
 		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
 	flag.StringVar(&controllersCSV, "controllers", controller.DefaultControllersCSV(),
 		"Comma-separated list of controllers to enable ("+controller.DefaultControllersCSV()+").")
+	flag.StringVar(&mode, "mode", "all",
+		"Operating mode: all (controllers + optional webhook), controller (controllers only), or webhook (webhooks only).")
 	flag.StringVar(&trustedSAPrefixesCSV, "trusted-sa-prefixes", "",
 		"Comma-separated ServiceAccount username prefixes exempted from tenant admission restrictions.")
+	flag.StringVar(&managerSAName, "manager-sa-name", "workspace-controller-manager",
+		"ServiceAccount name of this controller-manager trusted by admission webhooks.")
 	flag.StringVar(&platformClientSA, "platform-client-sa", "",
 		"Optional platform client ServiceAccount name bound to workspace-admin inside each Workspace namespace.")
 	flag.StringVar(&accountsNamespace, "accounts-namespace", naming.AccountsNamespace,
@@ -143,24 +151,36 @@ func main() {
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
-	trustedSAPrefixesSet := false
 	controllersSet := false
 	flag.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "trusted-sa-prefixes":
-			trustedSAPrefixesSet = true
-		case "controllers":
+		if f.Name == "controllers" {
 			controllersSet = true
 		}
 	})
 
-	if shardCount < 1 || shardID < 0 || shardID >= shardCount {
-		setupLog.Error(fmt.Errorf("shard-id %d out of range [0,%d)", shardID, shardCount),
-			"Invalid --shard-id/--shard-count flags")
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	runControllers := true
+	switch mode {
+	case "", "all":
+		mode = "all"
+	case "controller":
+		enableWebhook = false
+	case "webhook":
+		runControllers = false
+		enableWebhook = true
+		enableLeaderElection = false
+	default:
+		setupLog.Error(fmt.Errorf("unknown mode %q (valid: all, controller, webhook)", mode),
+			"Invalid --mode flag")
 		os.Exit(1)
 	}
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	if err := controller.ValidateShardConfig(shardID, shardCount); err != nil {
+		setupLog.Error(err, "Invalid --shard-id/--shard-count flags")
+		os.Exit(1)
+	}
 
 	if shardCount > 1 {
 		setupLog.Info("Sharding enabled", "shardID", shardID, "shardCount", shardCount)
@@ -181,7 +201,8 @@ func main() {
 		setupLog.Error(err, "Invalid --controllers flag")
 		os.Exit(1)
 	}
-	if enableWebhook && !enabledControllers[controller.NameWorkspace] && !enabledControllers[controller.NameQueue] {
+	if runControllers && enableWebhook &&
+		!enabledControllers[controller.NameWorkspace] && !enabledControllers[controller.NameQueue] {
 		setupLog.Info("Disabling admission webhooks because neither workspace nor queue controller is enabled")
 		enableWebhook = false
 	}
@@ -246,6 +267,10 @@ func main() {
 	if kubeAPIBurst > 0 {
 		restCfg.Burst = kubeAPIBurst
 	}
+	leaderElectionID := "workspace.scclabs.dev"
+	if shardCount > 1 {
+		leaderElectionID = fmt.Sprintf("%s-shard-%d", leaderElectionID, shardID)
+	}
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  cacheOpts,
@@ -254,7 +279,7 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "workspace.scclabs.dev",
+		LeaderElectionID:       leaderElectionID,
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -266,130 +291,142 @@ func main() {
 	if !kueue {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
 	}
-	if err := controller.SetupManagerFieldIndexes(mgr, enabledControllers, kueue); err != nil {
-		setupLog.Error(err, "Failed to register cache field indexes")
-		os.Exit(1)
-	}
+	if runControllers {
+		if err := controller.SetupManagerFieldIndexes(mgr, enabledControllers, kueue); err != nil {
+			setupLog.Error(err, "Failed to register cache field indexes")
+			os.Exit(1)
+		}
 
-	var hardwareCatalog *controller.ClusterHardwareCatalog
-	if enabledControllers[controller.NameResourcePool] && kueue {
-		hardwareCatalog = controller.NewClusterHardwareCatalog()
-	}
-	var nodeAccounting *controller.NodeAccountingStore
-	// Cluster-global controllers must run on exactly one shard so that
-	// ResourcePool accounting, cohort projection and node hardware probing do not
-	// race across replicas.
-	clusterGlobal := shardID == 0
-	if enabledControllers[controller.NameResourcePool] && clusterGlobal {
-		nodeAccounting = controller.NewNodeAccountingStore()
-	}
+		var hardwareCatalog *controller.ClusterHardwareCatalog
+		if enabledControllers[controller.NameResourcePool] && kueue {
+			hardwareCatalog = controller.NewClusterHardwareCatalog()
+		}
+		var nodeAccounting *controller.NodeAccountingStore
+		// Cluster-global controllers must run on exactly one shard so that
+		// ResourcePool accounting, cohort projection and node hardware probing do not
+		// race across replicas.
+		clusterGlobal := shardID == 0
+		if enabledControllers[controller.NameResourcePool] && clusterGlobal {
+			nodeAccounting = controller.NewNodeAccountingStore()
+		}
 
-	reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
-	var sharedSecretCache cache.Cache
-	if enabledControllers[controller.NameSync] || enabledControllers[controller.NameWorkspace] {
-		var cacheErr error
-		sharedSecretCache, cacheErr = cache.New(mgr.GetConfig(), cache.Options{
-			Scheme: mgr.GetScheme(),
-			Mapper: mgr.GetRESTMapper(),
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Secret{}: {
-					Namespaces: map[string]cache.Config{
-						platform.Namespace(): {
-							LabelSelector: labels.SelectorFromSet(labels.Set{naming.LabelShareable: "true"}),
+		reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
+		var sharedSecretCache cache.Cache
+		if enabledControllers[controller.NameSync] || enabledControllers[controller.NameWorkspace] {
+			var cacheErr error
+			sharedSecretCache, cacheErr = cache.New(mgr.GetConfig(), cache.Options{
+				Scheme: mgr.GetScheme(),
+				Mapper: mgr.GetRESTMapper(),
+				ByObject: map[client.Object]cache.ByObject{
+					&corev1.Secret{}: {
+						Namespaces: map[string]cache.Config{
+							platform.Namespace(): {
+								LabelSelector: labels.SelectorFromSet(labels.Set{naming.LabelShareable: "true"}),
+							},
 						},
 					},
 				},
-			},
-		})
-		if cacheErr != nil {
-			setupLog.Error(cacheErr, "Failed to create shared Secret watch cache")
-			os.Exit(1)
-		}
-		if addErr := mgr.Add(sharedSecretCache); addErr != nil {
-			setupLog.Error(addErr, "Failed to register shared Secret watch cache")
-			os.Exit(1)
-		}
-	}
-	if enabledControllers[controller.NameWorkspace] {
-		reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
-			Client:                  mgr.GetClient(),
-			APIReader:               mgr.GetAPIReader(),
-			SharedSecretCache:       sharedSecretCache,
-			Scheme:                  mgr.GetScheme(),
-			RESTMapper:              mgr.GetRESTMapper(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-controller"),
-			Catalog:                 hardwareCatalog,
-			Kueue:                   kueue,
-			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
-			NetworkDisabled:         !enabledControllers[controller.NameNetwork],
-			QuotaDisabled:           !enabledControllers[controller.NameQuota],
-			QueueDisabled:           !enabledControllers[controller.NameQueue],
-			SyncDisabled:            !enabledControllers[controller.NameSync],
-			PlatformClientSA:        platformClientSA,
-			PlatformClientNamespace: platform.Namespace(),
-			AccountsNamespace:       accountsNamespace,
-			ManagersNamespace:       managersNamespace,
-			MaxConcurrentReconciles: maxConcurrentReconciles,
-		}
-	}
-	if enabledControllers[controller.NameSync] {
-		reconcilers[controller.NameSync] = &controller.NamespaceSyncReconciler{
-			Client:                  mgr.GetClient(),
-			APIReader:               mgr.GetAPIReader(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-sync"),
-			SharedSecretCache:       sharedSecretCache,
-			PlatformNamespace:       platform.Namespace(),
-			AccountsNamespace:       accountsNamespace,
-			ManagersNamespace:       managersNamespace,
-			MaxConcurrentReconciles: maxConcurrentReconciles,
-		}
-	}
-	if enabledControllers[controller.NameResourcePool] && !clusterGlobal {
-		setupLog.Info("Skipping cluster-global controllers on non-zero shard",
-			"shardID", shardID, "shardCount", shardCount,
-			"controllers", "resourcepool,cohort,hardware-probe,PriorityClassInstaller")
-	}
-	if enabledControllers[controller.NameResourcePool] && clusterGlobal {
-		reconcilers[controller.NameResourcePool] = &controller.ResourcePoolReconciler{
-			Client:                  mgr.GetClient(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-resourcepool"),
-			Accounting:              nodeAccounting,
-			ClusterIndex:            controller.NewClusterStateIndex(),
-			MaxConcurrentReconciles: maxConcurrentReconciles,
-		}
-		if kueue {
-			reconcilers["cohort"] = &controller.CohortProjectionReconciler{
-				Client:   mgr.GetClient(),
-				Config:   cfg,
-				Recorder: mgr.GetEventRecorder("workspace-cohort"),
-				Catalog:  hardwareCatalog,
+			})
+			if cacheErr != nil {
+				setupLog.Error(cacheErr, "Failed to create shared Secret watch cache")
+				os.Exit(1)
+			}
+			if addErr := mgr.Add(sharedSecretCache); addErr != nil {
+				setupLog.Error(addErr, "Failed to register shared Secret watch cache")
+				os.Exit(1)
 			}
 		}
-		reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
-			Client:                  mgr.GetClient(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-hardware-probe"),
-			MaxConcurrentReconciles: maxConcurrentReconciles,
+		if enabledControllers[controller.NameWorkspace] {
+			reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
+				Client:                  mgr.GetClient(),
+				APIReader:               mgr.GetAPIReader(),
+				SharedSecretCache:       sharedSecretCache,
+				Scheme:                  mgr.GetScheme(),
+				RESTMapper:              mgr.GetRESTMapper(),
+				Config:                  cfg,
+				Recorder:                mgr.GetEventRecorder("workspace-controller"),
+				Catalog:                 hardwareCatalog,
+				Kueue:                   kueue,
+				ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
+				NetworkDisabled:         !enabledControllers[controller.NameNetwork],
+				QuotaDisabled:           !enabledControllers[controller.NameQuota],
+				QueueDisabled:           !enabledControllers[controller.NameQueue],
+				SyncDisabled:            !enabledControllers[controller.NameSync],
+				PlatformClientSA:        platformClientSA,
+				PlatformClientNamespace: platform.Namespace(),
+				AccountsNamespace:       accountsNamespace,
+				ManagersNamespace:       managersNamespace,
+				MaxConcurrentReconciles: maxConcurrentReconciles,
+				ShardID:                 shardID,
+				ShardCount:              shardCount,
+			}
 		}
-		if err := mgr.Add(controller.PriorityClassInstaller{
-			Client: mgr.GetClient(),
-			Config: cfg,
-		}); err != nil {
-			setupLog.Error(err, "Failed to add PriorityClass installer")
-			os.Exit(1)
+		if enabledControllers[controller.NameSync] {
+			reconcilers[controller.NameSync] = &controller.NamespaceSyncReconciler{
+				Client:                  mgr.GetClient(),
+				APIReader:               mgr.GetAPIReader(),
+				Config:                  cfg,
+				Recorder:                mgr.GetEventRecorder("workspace-sync"),
+				SharedSecretCache:       sharedSecretCache,
+				PlatformNamespace:       platform.Namespace(),
+				AccountsNamespace:       accountsNamespace,
+				ManagersNamespace:       managersNamespace,
+				MaxConcurrentReconciles: maxConcurrentReconciles,
+				ShardID:                 shardID,
+				ShardCount:              shardCount,
+			}
 		}
-	}
-	for name, r := range reconcilers {
-		if err := r.SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create controller", "controller", name)
-			os.Exit(1)
+		if enabledControllers[controller.NameResourcePool] && !clusterGlobal {
+			setupLog.Info("Skipping cluster-global controllers on non-zero shard",
+				"shardID", shardID, "shardCount", shardCount,
+				"controllers", "resourcepool,cohort,hardware-probe,PriorityClassInstaller")
+			if hardwareCatalog != nil {
+				reconcilers["hardware-catalog-sync"] = &controller.HardwareCatalogSyncReconciler{
+					Client:  mgr.GetClient(),
+					Config:  cfg,
+					Catalog: hardwareCatalog,
+				}
+			}
+		}
+		if enabledControllers[controller.NameResourcePool] && clusterGlobal {
+			reconcilers[controller.NameResourcePool] = &controller.ResourcePoolReconciler{
+				Client:                  mgr.GetClient(),
+				Config:                  cfg,
+				Recorder:                mgr.GetEventRecorder("workspace-resourcepool"),
+				Accounting:              nodeAccounting,
+				MaxConcurrentReconciles: maxConcurrentReconciles,
+			}
+			if kueue {
+				reconcilers["cohort"] = &controller.CohortProjectionReconciler{
+					Client:   mgr.GetClient(),
+					Config:   cfg,
+					Recorder: mgr.GetEventRecorder("workspace-cohort"),
+					Catalog:  hardwareCatalog,
+				}
+			}
+			reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
+				Client:                  mgr.GetClient(),
+				Config:                  cfg,
+				Recorder:                mgr.GetEventRecorder("workspace-hardware-probe"),
+				MaxConcurrentReconciles: maxConcurrentReconciles,
+			}
+			if err := mgr.Add(controller.PriorityClassInstaller{
+				Client: mgr.GetClient(),
+				Config: cfg,
+			}); err != nil {
+				setupLog.Error(err, "Failed to add PriorityClass installer")
+				os.Exit(1)
+			}
+		}
+		for name, r := range reconcilers {
+			if err := r.SetupWithManager(mgr); err != nil {
+				setupLog.Error(err, "Failed to create controller", "controller", name)
+				os.Exit(1)
+			}
 		}
 	}
 	if enableWebhook {
-		trustedPrefixes := wswebhook.BuildTrustedSAPrefixes(platform.Namespace(), trustedSAPrefixesCSV, trustedSAPrefixesSet)
+		trustedPrefixes := buildManagerTrustedSAPrefixes(platform.Namespace(), managerSAName, trustedSAPrefixesCSV)
 		identityNamespaces := []string{accountsNamespace, managersNamespace}
 		quotaCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota]
 		secretCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameSync]
@@ -432,9 +469,30 @@ func main() {
 		os.Exit(1)
 	}
 
-	setupLog.Info("Starting manager")
+	setupLog.Info("Starting manager", "mode", mode)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+func buildManagerTrustedSAPrefixes(operatorNS, managerSAName, csv string) []string {
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if ns := strings.TrimSpace(operatorNS); ns != "" {
+		if sa := strings.TrimSpace(managerSAName); sa != "" {
+			add("system:serviceaccount:" + ns + ":" + sa)
+		} else {
+			add("system:serviceaccount:" + ns + ":")
+		}
+	}
+	for p := range strings.SplitSeq(csv, ",") {
+		add(p)
+	}
+	return out
 }

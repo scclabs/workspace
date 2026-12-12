@@ -317,7 +317,7 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 	}
 	updated.Labels[naming.LabelAccessRole] = role
 	if sa, err = s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("update access-role label on %s/%s: %w", s.AccountsNS, sa.Name, err)
+		return fmt.Errorf("update access-role label on %s/%s: %w", s.AccountsNS, updated.Name, err)
 	}
 	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
 		_, _ = fmt.Fprintf(s.errOut(), "Updated role of suspended account %s/%s to %s (RoleBinding will apply on resume)\n",
@@ -368,7 +368,7 @@ func (s *Service) ensureTenantRoleBinding(
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: rbacv1.GroupName,
-			Kind:     "ClusterRole",
+			Kind:     kindClusterRole,
 			Name:     clusterRole,
 		},
 		Subjects: []rbacv1.Subject{{

@@ -376,12 +376,6 @@ func NodeResource(n *corev1.Node, name corev1.ResourceName) int64 {
 	return 0
 }
 
-// NodeWarmingReady reports whether a newly joined node has passed readiness
-// and hardware capability checks (GPU device plugin & RDMA HCA when required).
-func NodeWarmingReady(n *corev1.Node, pool *v1.ResourcePool) bool {
-	return NodeWarmingReadyWithGPU(n, pool)
-}
-
 // NodeWarmingReadyWithGPU reports whether a newly joined node has passed readiness
 // and hardware capability checks, recognizing configured extra GPU resource names.
 func NodeWarmingReadyWithGPU(n *corev1.Node, pool *v1.ResourcePool, extraGPUs ...string) bool {
@@ -668,6 +662,9 @@ func PodEffectiveRequestsWithExtra(p *corev1.Pod, extraGPUs ...string) (gpu int3
 
 // GPUSliceCounts returns power-of-two GPU slice sizes up to maxGPU.
 func GPUSliceCounts(maxGPU int32) []int32 {
+	if maxGPU <= 0 {
+		return nil
+	}
 	out := make([]int32, 0, 4)
 	for n := int32(1); n < maxGPU; n *= 2 {
 		out = append(out, n)
@@ -678,6 +675,9 @@ func GPUSliceCounts(maxGPU int32) []int32 {
 
 // CPUSliceCounts returns standard CPU slice sizes up to maxCPU.
 func CPUSliceCounts(maxCPU int32) []int32 {
+	if maxCPU <= 0 {
+		return nil
+	}
 	presets := []int32{2, 4, 8, 16, 32, 64}
 	out := make([]int32, 0, 4)
 	for _, c := range presets {
@@ -848,12 +848,6 @@ func instanceTypesForSKU(sig nodeSKUSignature, cfg platform.InstanceTypes) []*v1
 		})
 	}
 	return out
-}
-
-// InstanceTypesForNode derives standard sliced InstanceType specs for node,
-// deducting platform system reservations when node capacity exceeds them.
-func InstanceTypesForNode(n *corev1.Node, cfg platform.InstanceTypes) []*v1.InstanceType {
-	return InstanceTypesForNodeWithGPU(n, cfg, platform.GPUConfig{})
 }
 
 // InstanceTypesForNodeWithGPU derives standard sliced InstanceType specs for node,

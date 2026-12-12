@@ -186,11 +186,9 @@ func benchmarkPruneStaleQueues(b *testing.B, n int) {
 	}
 	lqIdx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
 		IndexQueueNamespace: byLabel(naming.LabelQueueNamespace),
-		IndexWorkspaceName:  byLabel(naming.LabelWorkspace),
 	})
 	cqIdx := toolscache.NewIndexer(toolscache.MetaNamespaceKeyFunc, toolscache.Indexers{
 		IndexQueueNamespace: byLabel(naming.LabelQueueNamespace),
-		IndexWorkspaceName:  byLabel(naming.LabelWorkspace),
 	})
 	for i := range n {
 		ns := fmt.Sprintf("ns-%05d", i)

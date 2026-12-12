@@ -505,10 +505,19 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			}
 		}
 
-		// Core hardening VAPs render unconditionally with gateway.scclabs.dev/ protection.
+		// Hardening VAPs are gated on overlayNRI/devbox now that gateway.scclabs.dev/
+		// protection is enforced once in tenant-policy and job-helper-policy.
 		for _, name := range []string{
 			"testrel-workspace-pod-hardening-policy",
 			"testrel-workspace-workload-hardening-policy",
+		} {
+			if vap := findObject(objs, "ValidatingAdmissionPolicy", "", name); vap != nil {
+				t.Fatalf("unexpected %s when overlayNRI and devbox integrations are disabled", name)
+			}
+		}
+		for _, name := range []string{
+			"testrel-workspace-tenant-policy",
+			"testrel-workspace-job-helper-policy",
 		} {
 			vap := findObject(objs, "ValidatingAdmissionPolicy", "", name)
 			if vap == nil {
@@ -789,7 +798,7 @@ func TestChartSecurityInvariants(t *testing.T) {
 		"oldObject.spec.deletionProtection == true",
 		"object.spec.deletionProtection == true",
 		"object.spec.templateRef.name == oldObject.spec.templateRef.name",
-		"object.spec.templateRef.syncPolicy == oldObject.spec.templateRef.syncPolicy",
+		"object.spec.templateRef.?syncPolicy.orValue('Once') == oldObject.spec.templateRef.?syncPolicy.orValue('Once')",
 	} {
 		if !strings.Contains(adoptStr, want) {
 			t.Errorf("adopt-scope-policy missing %q", want)
@@ -1096,17 +1105,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy") != nil {
 			t.Error("kueue.enabled=false must not render workload-queue-policy")
 		}
-		if podHardening := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-pod-hardening-policy"); podHardening == nil {
-			t.Error("must render pod-hardening-policy")
-		} else {
-			raw, _ := podHardening.MarshalJSON()
-			s := string(raw)
-			if !strings.Contains(s, "gateway.scclabs.dev/") {
-				t.Error("pod-hardening-policy missing gateway.scclabs.dev/ guard")
-			}
-			if strings.Contains(s, "overlay.nri.scclabs.dev/") || strings.Contains(s, "devbox.scclabs.dev") {
-				t.Error("pod-hardening-policy must not reference overlay.nri.scclabs.dev or devbox.scclabs.dev")
-			}
+		if podHardening := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-pod-hardening-policy"); podHardening != nil {
+			t.Error("default install with overlayNRI=false and devbox=false must not render pod-hardening-policy")
 		}
 		if secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy"); secVAP == nil {
 			t.Error("must render secret-policy")
@@ -1281,6 +1281,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 				objs, _ := renderChart(t, "workspace-system",
 					"--set", tc.flag,
 					"--set", "integrations.devbox.enabled=true",
+					"--set", "integrations.overlayNRI.enabled=true",
 					"--set", "rbac.externalAccessRoles.allowSecrets=true",
 					"--set", "rbac.allowMemberPodExec=false",
 				)

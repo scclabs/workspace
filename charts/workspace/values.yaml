@@ -85,6 +85,8 @@ manager:
     pullPolicy: IfNotPresent
 
   ## Scale and runtime tuning flags passed to the controller-manager.
+  ## Execution mode: "all" (default, controllers + webhook), "controllers", or "webhook".
+  mode: all
   kubeAPIQPS: 100
   kubeAPIBurst: 200
   maxConcurrentReconciles: 8
@@ -102,7 +104,7 @@ manager:
   args:
     - --leader-elect
 
-  ## Horizontal sharding of tenant-level controllers (Workspace, Namespace*, IdleReaper).
+  ## Horizontal sharding of tenant-level controllers (Workspace, Network, Quota, Queue, Sync).
   ## When enabled, the manager receives --shard-id/--shard-count so replicas can split
   ## tenants by hash without competing for the same objects. Cluster-scoped controllers
   ## (ResourcePool, CohortProjection, NodeHardwareProbe) stay on shard 0.
@@ -196,6 +198,18 @@ manager:
   # pod:
   #   labels: {}
   #   annotations: {}
+
+  ## PodDisruptionBudget for controller-manager high availability
+  ##
+  pdb:
+    enabled: false
+    minAvailable: 1
+    # maxUnavailable: ""
+
+  ## Extra volumes and volumeMounts appended to the manager container
+  ##
+  extraVolumes: []
+  extraVolumeMounts: []
 
 ## RBAC configuration
 ##
@@ -348,9 +362,9 @@ admissionPolicy:
   # Deprecated alias for hardeningPolicyActions (kept for backward compatibility).
   devboxHardeningActions: null
   # ServiceAccount username prefixes exempted from tenant-policy (each entry must use full
-  # "system:serviceaccount:<namespace>:" format; the release namespace prefix
-  # "system:serviceaccount:<release-ns>:" is always included automatically).
-  # When null, defaults to only the release namespace (plus "system:serviceaccount:devbox-system:"
+  # "system:serviceaccount:<namespace>:" format; the controller-manager ServiceAccount
+  # "system:serviceaccount:<release-ns>:<sa-name>" is always included automatically).
+  # When null, defaults to only the controller-manager SA (plus "system:serviceaccount:devbox-system:"
   # when integrations.devbox.enabled=true). Set [] explicitly to strip all extra prefixes.
   # Example:
   #   trustedServiceAccountPrefixes:

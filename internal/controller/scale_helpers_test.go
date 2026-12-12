@@ -216,10 +216,11 @@ func TestRegisterFieldIndexes_ModularControllers(t *testing.T) {
 			forbidKinds: []string{"ServiceAccount", "RoleBinding", "Workspace", "LocalQueue", "ClusterQueue"},
 		},
 		{
-			name:        "workspace-only registers ServiceAccount, RoleBinding, Workspace, LocalQueue, ClusterQueue",
+			name:        "workspace-only registers ServiceAccount, Workspace, and ClusterQueue",
 			controllers: map[string]bool{NameWorkspace: true},
 			kueue:       true,
-			wantKinds:   []string{"ServiceAccount", "RoleBinding", "Workspace", "LocalQueue", "ClusterQueue"},
+			wantKinds:   []string{"ServiceAccount", "Workspace", "ClusterQueue"},
+			forbidKinds: []string{"RoleBinding", "LocalQueue"},
 		},
 		{
 			name:        "resourcepool-only registers only Workspace index",
@@ -229,11 +230,11 @@ func TestRegisterFieldIndexes_ModularControllers(t *testing.T) {
 			forbidKinds: []string{"ServiceAccount", "RoleBinding", "LocalQueue", "ClusterQueue"},
 		},
 		{
-			name:        "queue-only with kueue=true registers Workspace, LocalQueue, and ClusterQueue",
+			name:        "queue-only with kueue=true registers Workspace and ClusterQueue",
 			controllers: map[string]bool{NameQueue: true},
 			kueue:       true,
-			wantKinds:   []string{"Workspace", "LocalQueue", "ClusterQueue"},
-			forbidKinds: []string{"ServiceAccount", "RoleBinding"},
+			wantKinds:   []string{"Workspace", "ClusterQueue"},
+			forbidKinds: []string{"ServiceAccount", "RoleBinding", "LocalQueue"},
 		},
 		{
 			name:        "queue-only with kueue=false omits LocalQueue and ClusterQueue",
@@ -1219,5 +1220,58 @@ func TestShardPredicateDistributionAndBoundaries(t *testing.T) {
 	obj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "any"}}
 	if !failOpen.Create(event.CreateEvent{Object: obj}) || !failOpen.Delete(event.DeleteEvent{Object: obj}) {
 		t.Fatalf("expected invalid shard config to fail open")
+	}
+}
+
+func TestStripNodeCacheTransformPreservesUnhealthyConditions(t *testing.T) {
+	longMsg := strings.Repeat("x", 256)
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-unhealthy"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{
+				{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Message: "kubelet ready"},
+				{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse, Message: "ok"},
+				{Type: "GpuXidError", Status: corev1.ConditionTrue, Reason: "Xid79", Message: longMsg},
+				{Type: "RdmaLinkDown", Status: corev1.ConditionTrue, Reason: "LinkDown", Message: "mlx5_0 down"},
+			},
+		},
+	}
+
+	gotAny, err := StripNodeCacheTransform()(node)
+	if err != nil {
+		t.Fatalf("StripNodeCacheTransform: %v", err)
+	}
+	got := gotAny.(*corev1.Node)
+
+	if len(got.Status.Conditions) != 3 {
+		t.Fatalf("expected NodeReady + 2 non-False conditions, got %+v", got.Status.Conditions)
+	}
+	condByType := make(map[corev1.NodeConditionType]corev1.NodeCondition, len(got.Status.Conditions))
+	for _, c := range got.Status.Conditions {
+		condByType[c.Type] = c
+	}
+	if _, ok := condByType[corev1.NodeMemoryPressure]; ok {
+		t.Fatalf("expected False MemoryPressure condition to be stripped")
+	}
+	xid, ok := condByType["GpuXidError"]
+	if !ok || xid.Status != corev1.ConditionTrue || xid.Reason != "Xid79" || len(xid.Message) != maxNodeConditionMessageBytes {
+		t.Fatalf("expected GpuXidError preserved with truncated message, got %+v", xid)
+	}
+	rdma, ok := condByType["RdmaLinkDown"]
+	if !ok || rdma.Status != corev1.ConditionTrue || rdma.Reason != "LinkDown" || rdma.Message != "mlx5_0 down" {
+		t.Fatalf("expected RdmaLinkDown preserved, got %+v", rdma)
+	}
+
+	hcXid := &v1.ResourcePoolHealthCheck{
+		UnhealthyNodeConditions: []v1.ResourcePoolNodeCondition{{Type: "GpuXidError"}},
+	}
+	if !NodeHardwareUnhealthy(got, hcXid) {
+		t.Fatalf("expected ResourcePool health check to detect GpuXidError=True on stripped Node")
+	}
+	hcRdma := &v1.ResourcePoolHealthCheck{
+		UnhealthyNodeConditions: []v1.ResourcePoolNodeCondition{{Type: "RdmaLinkDown", Status: "True"}},
+	}
+	if !NodeHardwareUnhealthy(got, hcRdma) {
+		t.Fatalf("expected ResourcePool health check to detect RdmaLinkDown=True on stripped Node")
 	}
 }

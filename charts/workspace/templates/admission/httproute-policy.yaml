@@ -44,7 +44,7 @@ spec:
     - apiGroups: ["gateway.networking.k8s.io"]
       apiVersions: ["v1", "v1beta1"]
       operations: ["CREATE", "UPDATE"]
-      resources: ["httproutes"]
+      resources: ["httproutes", "grpcroutes"]
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"

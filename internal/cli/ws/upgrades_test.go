@@ -764,7 +764,7 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 	if err := svcWarn.Doctor(ctx, DoctorOptions{}); err != nil {
 		t.Fatalf("expected degraded cluster (WARN only) to exit 0, got %v\n%s", err, outWarn.String())
 	}
-	for _, want := range []string{"[WARN] cilium-cni", "[WARN] multus-multinetworkpolicy", "[WARN] cluster-capacity", "[WARN] resourcepools", "[WARN] workspaces-expired"} {
+	for _, want := range []string{"[SKIP] cilium-cni", "[SKIP] multus-multinetworkpolicy", "[WARN] cluster-capacity", "[WARN] resourcepools", "[WARN] workspaces-expired"} {
 		if !strings.Contains(outWarn.String(), want) {
 			t.Fatalf("expected %q in degraded doctor output:\n%s", want, outWarn.String())
 		}
@@ -1369,5 +1369,88 @@ func TestCapacityNodeSlotsTruncatedAndFreeGPUBuckets(t *testing.T) {
 	}
 	if len(report.ResourcePools) != 1 || !report.ResourcePools[0].NodeSlotsTruncated || report.ResourcePools[0].FreeGPUBuckets["8"] != 220 {
 		t.Fatalf("unexpected capacity JSON pools: %+v", report.ResourcePools)
+	}
+}
+
+func TestDryRunClusterScopedAndSizeLimit(t *testing.T) {
+	manifest := `apiVersion: workspace.scclabs.dev/v1alpha1
+kind: Workspace
+metadata:
+  name: team-alpha
+spec: {}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: worker-1
+spec: {}
+`
+	tmp := t.TempDir() + "/mixed.yaml"
+	if err := os.WriteFile(tmp, []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	docs, err := readManifestDocuments(tmp, "team-alpha")
+	if err != nil {
+		t.Fatalf("readManifestDocuments: %v", err)
+	}
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 docs, got %d", len(docs))
+	}
+	if got := docs[0].GetNamespace(); got != "" {
+		t.Fatalf("expected cluster-scoped Workspace to have empty namespace, got %q", got)
+	}
+	if got := docs[1].GetNamespace(); got != "team-alpha" {
+		t.Fatalf("expected namespaced Pod to receive namespace team-alpha, got %q", got)
+	}
+}
+
+func TestDoctorOptionalIntegrationsSkipAndWarn(t *testing.T) {
+	ctx := context.Background()
+	readyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "workspace-controller-manager-0",
+			Namespace: platform.DefaultNamespace,
+			Labels:    map[string]string{"control-plane": "controller-manager"},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+
+	// All optional integrations disabled -> SKIP when APIs absent.
+	disabledCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data: map[string]string{
+			platform.ConfigKey: "compute:\n  reservedEnabled: false\n  ondemandEnabled: false\n  spotEnabled: false\n",
+		},
+	}
+	svcSkip, kubeSkip, _, outSkip, _ := newFullTestService(t, []runtime.Object{readyPod, disabledCM}, nil)
+	kubeSkip.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()[:1]
+	if err := svcSkip.Doctor(ctx, DoctorOptions{}); err != nil {
+		t.Fatalf("expected doctor to exit 0 when optional APIs skipped, got %v\n%s", err, outSkip.String())
+	}
+	for _, want := range []string{"[SKIP] kueue-v1beta2", "[SKIP] cilium-cni", "[SKIP] multus-multinetworkpolicy"} {
+		if !strings.Contains(outSkip.String(), want) {
+			t.Fatalf("expected %q in output:\n%s", want, outSkip.String())
+		}
+	}
+
+	// Cilium + Multus enabled in platform config -> WARN when APIs absent.
+	enabledCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data: map[string]string{
+			platform.ConfigKey: "network:\n  intranetCIDRs:\n    - cidr: 10.0.0.0/8\n  rocePolicyFor:\n    - kube-system/roce-net\n",
+		},
+	}
+	svcWarn, kubeWarn, _, outWarn, _ := newFullTestService(t, []runtime.Object{readyPod, enabledCM}, nil)
+	kubeWarn.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()[:1]
+	if err := svcWarn.Doctor(ctx, DoctorOptions{}); err != nil {
+		t.Fatalf("expected doctor warn-only to exit 0, got %v\n%s", err, outWarn.String())
+	}
+	for _, want := range []string{"[WARN] kueue-v1beta2", "[WARN] cilium-cni", "[WARN] multus-multinetworkpolicy"} {
+		if !strings.Contains(outWarn.String(), want) {
+			t.Fatalf("expected %q in output:\n%s", want, outWarn.String())
+		}
 	}
 }

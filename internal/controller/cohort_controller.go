@@ -32,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -154,13 +155,37 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	isPlatformConfig := predicate.NewPredicateFuncs(func(o client.Object) bool {
 		return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
 	})
-	return ctrl.NewControllerManagedBy(mgr).
+	managedKueueSelfHeal := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && e.Object.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			oldManaged := e.ObjectOld.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+			newManaged := e.ObjectNew.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+			if !oldManaged && !newManaged {
+				return false
+			}
+			return oldManaged != newManaged ||
+				e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
+		},
+	}
+	b := ctrl.NewControllerManagedBy(mgr).
 		Watches(&corev1.Node{}, mapToRoot, builder.WithPredicates(nodeHardwareChangedPredicate())).
 		Watches(&v1.ResourcePool{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
 		Watches(&v1.Workspace{}, mapToRoot, builder.WithPredicates(workspaceReservationPredicate())).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
-		Named("cohort-projection").
-		Complete(r)
+		Watches(unstructuredCacheKey(kf.CohortGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
+		Watches(unstructuredCacheKey(kf.ResourceFlavorGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
+	if kf.TopologyInstalled(mgr.GetRESTMapper()) {
+		b = b.Watches(unstructuredCacheKey(kf.TopologyGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
+	}
+	return b.Named("cohort-projection").Complete(r)
 }
 
 // Reconcile recomputes cluster capacity, publishes the ClusterHardwareCatalog
