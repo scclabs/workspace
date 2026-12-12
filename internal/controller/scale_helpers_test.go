@@ -184,8 +184,8 @@ func (r *recordingFieldIndexer) IndexField(_ context.Context, obj client.Object,
 		kind = "ServiceAccount"
 	case *rbacv1.RoleBinding:
 		kind = "RoleBinding"
-	case *v1.NamespaceQueue:
-		kind = "NamespaceQueue"
+	case *v1.Workspace:
+		kind = "Workspace"
 	case *unstructured.Unstructured:
 		kind = o.GetKind()
 	default:
@@ -207,40 +207,39 @@ func TestRegisterFieldIndexes_ModularControllers(t *testing.T) {
 			name:        "network-only registers no indexes",
 			controllers: map[string]bool{NameNetwork: true},
 			kueue:       true,
-			forbidKinds: []string{"ServiceAccount", "RoleBinding", "NamespaceQueue", "LocalQueue", "ClusterQueue"},
+			forbidKinds: []string{"ServiceAccount", "RoleBinding", "Workspace", "LocalQueue", "ClusterQueue"},
 		},
 		{
 			name:        "quota-only registers no indexes",
 			controllers: map[string]bool{NameQuota: true},
 			kueue:       true,
-			forbidKinds: []string{"ServiceAccount", "RoleBinding", "NamespaceQueue", "LocalQueue", "ClusterQueue"},
+			forbidKinds: []string{"ServiceAccount", "RoleBinding", "Workspace", "LocalQueue", "ClusterQueue"},
 		},
 		{
-			name:        "access-only registers only ServiceAccount and RoleBinding indexes",
-			controllers: map[string]bool{NameAccess: true},
+			name:        "workspace-only registers ServiceAccount, RoleBinding, Workspace, LocalQueue, ClusterQueue",
+			controllers: map[string]bool{NameWorkspace: true},
 			kueue:       true,
-			wantKinds:   []string{"ServiceAccount", "RoleBinding"},
-			forbidKinds: []string{"NamespaceQueue", "LocalQueue", "ClusterQueue"},
+			wantKinds:   []string{"ServiceAccount", "RoleBinding", "Workspace", "LocalQueue", "ClusterQueue"},
 		},
 		{
-			name:        "resourcepool-only registers only NamespaceQueue index",
+			name:        "resourcepool-only registers only Workspace index",
 			controllers: map[string]bool{NameResourcePool: true},
 			kueue:       true,
-			wantKinds:   []string{"NamespaceQueue"},
+			wantKinds:   []string{"Workspace"},
 			forbidKinds: []string{"ServiceAccount", "RoleBinding", "LocalQueue", "ClusterQueue"},
 		},
 		{
-			name:        "queue-only with kueue=true registers NamespaceQueue, LocalQueue, and ClusterQueue",
+			name:        "queue-only with kueue=true registers Workspace, LocalQueue, and ClusterQueue",
 			controllers: map[string]bool{NameQueue: true},
 			kueue:       true,
-			wantKinds:   []string{"NamespaceQueue", "LocalQueue", "ClusterQueue"},
+			wantKinds:   []string{"Workspace", "LocalQueue", "ClusterQueue"},
 			forbidKinds: []string{"ServiceAccount", "RoleBinding"},
 		},
 		{
 			name:        "queue-only with kueue=false omits LocalQueue and ClusterQueue",
 			controllers: map[string]bool{NameQueue: true},
 			kueue:       false,
-			wantKinds:   []string{"NamespaceQueue"},
+			wantKinds:   []string{"Workspace"},
 			forbidKinds: []string{"ServiceAccount", "RoleBinding", "LocalQueue", "ClusterQueue"},
 		},
 	}
@@ -279,17 +278,8 @@ func TestChildSpecOrOwnershipPredicate(t *testing.T) {
 		name string
 		mk   func() client.Object
 	}{
-		{name: "NamespaceNetwork", mk: func() client.Object {
-			return &v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Generation: 1, ResourceVersion: "10"}}
-		}},
-		{name: "NamespaceQuota", mk: func() client.Object {
-			return &v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Generation: 1, ResourceVersion: "10"}}
-		}},
-		{name: "NamespaceQueue", mk: func() client.Object {
-			return &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Generation: 1, ResourceVersion: "10"}}
-		}},
-		{name: "NamespaceAccess", mk: func() client.Object {
-			return &v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Generation: 1, ResourceVersion: "10"}}
+		{name: "Workspace", mk: func() client.Object {
+			return &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "ns-a", Generation: 1, ResourceVersion: "10"}}
 		}},
 	}
 

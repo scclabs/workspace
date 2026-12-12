@@ -55,7 +55,7 @@ func newKueueTestRESTMapper(includeTopology bool) meta.RESTMapper {
 	m.Add(corev1.SchemeGroupVersion.WithKind("ConfigMap"), meta.RESTScopeNamespace)
 	m.Add(corev1.SchemeGroupVersion.WithKind("Namespace"), meta.RESTScopeRoot)
 	m.Add(v1.GroupVersion.WithKind("ResourcePool"), meta.RESTScopeRoot)
-	m.Add(v1.GroupVersion.WithKind("NamespaceQueue"), meta.RESTScopeRoot)
+	m.Add(v1.GroupVersion.WithKind("Workspace"), meta.RESTScopeRoot)
 	m.Add(kf.ResourceFlavorGVK, meta.RESTScopeRoot)
 	m.Add(kf.CohortGVK, meta.RESTScopeRoot)
 	m.Add(kf.ClusterQueueGVK, meta.RESTScopeRoot)
@@ -120,22 +120,24 @@ func TestCohortProjectionMetricsAndTransitionEvents(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
 		Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
 	}
-	nq := &v1.NamespaceQueue{
+	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{
-					GPUModel:       "h800",
-					RDMA:           true,
-					GuaranteedGPUs: 8,
-				}},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{
+						GPUModel: "h800",
+						RDMA:     true,
+						GPUs:     8,
+					}},
+				},
 			},
 		},
 	}
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithRESTMapper(newKueueTestRESTMapper(false)).
-		WithObjects(cfgCM, pool, nq, readyTestH800Node("h800-1"), readyTestH800Node("h800-2"), readyTestH800Node("h800-3")).
+		WithObjects(cfgCM, pool, ws, readyTestH800Node("h800-1"), readyTestH800Node("h800-2"), readyTestH800Node("h800-3")).
 		Build()
 
 	rec := events.NewFakeRecorder(16)
@@ -164,8 +166,8 @@ func TestCohortProjectionMetricsAndTransitionEvents(t *testing.T) {
 	}
 
 	// 2. Increase reservation to 20 GPUs (> 16 usable, <= 24 schedulable) => Degraded + 1 Warning event.
-	nq.Spec.Guarantees[0].GuaranteedGPUs = 20
-	if err := c.Update(context.Background(), nq); err != nil {
+	ws.Spec.Compute.Reserved.Quotas[0].GPUs = 20
+	if err := c.Update(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -191,8 +193,8 @@ func TestCohortProjectionMetricsAndTransitionEvents(t *testing.T) {
 	}
 
 	// 3. Increase reservation to 28 GPUs (> 24 schedulable) => Oversubscribed + 1 Warning event.
-	nq.Spec.Guarantees[0].GuaranteedGPUs = 28
-	if err := c.Update(context.Background(), nq); err != nil {
+	ws.Spec.Compute.Reserved.Quotas[0].GPUs = 28
+	if err := c.Update(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -210,8 +212,8 @@ func TestCohortProjectionMetricsAndTransitionEvents(t *testing.T) {
 	}
 
 	// 4. Lower reservation back to 8 GPUs => recover to Ready + 1 Normal InvariantHeld event.
-	nq.Spec.Guarantees[0].GuaranteedGPUs = 8
-	if err := c.Update(context.Background(), nq); err != nil {
+	ws.Spec.Compute.Reserved.Quotas[0].GPUs = 8
+	if err := c.Update(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -239,29 +241,31 @@ func TestCohortProjectionBugB1SpotOnlyConfigIgnoresStaleGuarantees(t *testing.T)
 	cfgCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
 		Data: map[string]string{
-			platform.ConfigKey: "defaultHotSpareNodes: 1\ncompute:\n  ondemandEnabled: false\n",
+			platform.ConfigKey: "defaultHotSpareNodes: 1\ncompute:\n  reservedEnabled: false\n  ondemandEnabled: false\n",
 		},
 	}
 	pool := &v1.ResourcePool{
 		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
 		Spec:       v1.ResourcePoolSpec{GPUModel: "h800", RDMA: true},
 	}
-	nq := &v1.NamespaceQueue{
+	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "legacy-team"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{
-					GPUModel:       "h800",
-					RDMA:           true,
-					GuaranteedGPUs: 12,
-				}},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{
+						GPUModel: "h800",
+						RDMA:     true,
+						GPUs:     12,
+					}},
+				},
 			},
 		},
 	}
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithRESTMapper(newKueueTestRESTMapper(false)).
-		WithObjects(cfgCM, pool, nq, readyTestH800Node("h800-1"), readyTestH800Node("h800-2")).
+		WithObjects(cfgCM, pool, ws, readyTestH800Node("h800-1"), readyTestH800Node("h800-2")).
 		Build()
 
 	r := &CohortProjectionReconciler{
@@ -287,13 +291,13 @@ func TestCohortProjectionHierarchicalCohortsAndPruning(t *testing.T) {
 			platform.ConfigKey: "compute:\n  enableFairSharing: true\n",
 		},
 	}
-	nqAI := &v1.NamespaceQueue{
+	nqAI := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-ai"},
-		Spec:       v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Cohort: "dept-ai"}},
+		Spec:       v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{Cohort: "dept-ai"}},
 	}
-	nqCV := &v1.NamespaceQueue{
+	nqCV := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-cv"},
-		Spec:       v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Cohort: "dept-cv"}},
+		Spec:       v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{Cohort: "dept-cv"}},
 	}
 	staleManaged := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{
@@ -361,7 +365,7 @@ func TestCohortProjectionHierarchicalCohortsAndPruning(t *testing.T) {
 	}
 
 	// Clearing spec.cohort on team-cv prunes dept-cv on next reconcile.
-	nqCV.Spec.Cohort = ""
+	nqCV.Spec.Compute.Cohort = ""
 	if err := c.Update(context.Background(), nqCV); err != nil {
 		t.Fatal(err)
 	}
@@ -567,9 +571,9 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 	}}
 	userTopo.SetGroupVersionKind(kf.TopologyGVK)
 
-	nq := &v1.NamespaceQueue{
+	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-user"},
-		Spec:       v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{Cohort: "dept-user"}},
+		Spec:       v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{Cohort: "dept-user"}},
 	}
 	pool := &v1.ResourcePool{
 		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
@@ -583,7 +587,7 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithRESTMapper(newKueueTestRESTMapper(true)).
-		WithObjects(cfgCM, userCohort, userTopo, nq, pool, readyTestH800Node("h800-1")).
+		WithObjects(cfgCM, userCohort, userTopo, ws, pool, readyTestH800Node("h800-1")).
 		Build()
 	rec := events.NewFakeRecorder(16)
 	r := &CohortProjectionReconciler{
@@ -639,8 +643,8 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 	}
 
 	// 3. Clearing references must NOT delete either user-managed Cohort or user-managed Topology!
-	nq.Spec.Cohort = ""
-	if err := c.Update(context.Background(), nq); err != nil {
+	ws.Spec.Compute.Cohort = ""
+	if err := c.Update(context.Background(), ws); err != nil {
 		t.Fatal(err)
 	}
 	pool.Spec.TopologyLevels = nil
@@ -658,11 +662,12 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 	}
 }
 
-func TestNamespaceQueueReservationPredicate(t *testing.T) {
-	pred := namespaceQueueReservationPredicate()
-	base := &v1.NamespaceQueue{
+func TestWorkspaceReservationPredicate(t *testing.T) {
+	pred := workspaceReservationPredicate()
+	base := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Generation: 1},
-		Status: v1.NamespaceQueueStatus{
+		Spec:       v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{}},
+		Status: v1.WorkspaceStatus{
 			Conditions: []metav1.Condition{{
 				Type:   v1.ConditionReady,
 				Status: metav1.ConditionTrue,
@@ -678,9 +683,9 @@ func TestNamespaceQueueReservationPredicate(t *testing.T) {
 		t.Fatal("expected unrelated status update to be ignored")
 	}
 
-	// Transition into each inactive reason (NamespaceNotFound / ReservedNamespace / ManagedByWorkspace) -> true,
+	// Transition into each inactive reason (NamespaceNotFound / ReservedNamespace / NamespaceConflict) -> true,
 	// and recovery back to active -> true.
-	for _, reason := range []string{reasonNamespaceNotFound, reasonReservedNamespace, reasonManagedByWorkspace} {
+	for _, reason := range []string{reasonNamespaceNotFound, reasonReservedNamespace, reasonNamespaceConflict} {
 		inactive := base.DeepCopy()
 		inactive.Status.Conditions = []metav1.Condition{{
 			Type:   v1.ConditionReady,

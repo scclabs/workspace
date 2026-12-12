@@ -59,12 +59,14 @@ var _ = Describe("workspace operator", Ordered, func() {
 			Spec: v1.WorkspaceSpec{
 				DisplayName: "Demo Workspace",
 				Compute: &v1.WorkspaceComputeSpec{
-					Guarantees: []v1.WorkspaceComputeQuota{{
-						GPUModel:       "5090",
-						GuaranteedGPUs: 4,
-					}},
+					Reserved: &v1.WorkspaceReservedQueueSpec{
+						Quotas: []v1.WorkspaceReservedQuota{{
+							GPUModel: "5090",
+							GPUs:     4,
+						}},
+					},
 				},
-				Network: v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
+				Network: &v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
 			},
 		}
 		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
@@ -74,8 +76,8 @@ var _ = Describe("workspace operator", Ordered, func() {
 				ws.Status.Phase == phaseRunning
 		}, timeout, interval).Should(BeTrue(), func() string { return fmt.Sprintf("%+v", ws.Status) })
 		Expect(ws.Status.Namespace).To(Equal(ns))
-		Expect(ws.Status.LocalQueue).To(Equal(naming.OndemandQueueName))
-		Expect(ws.Status.ClusterQueue).To(Equal(naming.QueueClusterQueue(ns, naming.OndemandQueueName)))
+		Expect(ws.Status.LocalQueue).To(Equal(naming.ReservedQueueName))
+		Expect(ws.Status.ClusterQueue).To(Equal(naming.QueueClusterQueue(ns, naming.ReservedQueueName)))
 
 		nsObj := &corev1.Namespace{}
 		Expect(get(nsObj, "", ns)()).To(Succeed())
@@ -88,17 +90,6 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(k8sClient.List(ctx, lrList, client.InNamespace(ns))).To(Succeed())
 		Expect(lrList.Items).To(BeEmpty())
 
-		// Composite Workspace delegates to owned NamespaceNetwork, NamespaceQuota, and NamespaceQueue.
-		nsNet := &v1.NamespaceNetwork{}
-		Expect(get(nsNet, "", ns)()).To(Succeed())
-		Expect(nsNet.OwnerReferences).NotTo(BeEmpty())
-		nsQuota := &v1.NamespaceQuota{}
-		Expect(get(nsQuota, "", ns)()).To(Succeed())
-		Expect(nsQuota.OwnerReferences).NotTo(BeEmpty())
-		nsQueue := &v1.NamespaceQueue{}
-		Expect(get(nsQueue, "", ns)()).To(Succeed())
-		Expect(nsQueue.OwnerReferences).NotTo(BeEmpty())
-
 		np := &networkingv1.NetworkPolicy{}
 		Expect(get(np, ns, naming.NamespaceNetworkPolicyName)()).To(Succeed())
 		Expect(np.Spec.PolicyTypes).To(ConsistOf(networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress))
@@ -107,6 +98,10 @@ var _ = Describe("workspace operator", Ordered, func() {
 		cohort := &unstructured.Unstructured{}
 		cohort.SetGroupVersionKind(kf.CohortGVK)
 		Eventually(get(cohort, "", naming.RootCohort), timeout, interval).Should(Succeed())
+
+		resLQ := &unstructured.Unstructured{}
+		resLQ.SetGroupVersionKind(kf.LocalQueueGVK)
+		Expect(get(resLQ, ns, naming.ReservedQueueName)()).To(Succeed())
 
 		odCQ := &unstructured.Unstructured{}
 		odCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
@@ -125,8 +120,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(get(spotLQ, ns, naming.SpotQueueName)()).To(Succeed())
 	})
 
-	It("projects ComputeQuotas, dual ondemand/spot queues, and Suspend freeze", func() {
-		borrow := int32(4)
+	It("projects three-tier reserved/ondemand/spot queues and Suspend freeze", func() {
 		allowTrue := true
 		maxStorage := resource.MustParse("500Gi")
 		computeWS := &v1.Workspace{
@@ -134,17 +128,22 @@ var _ = Describe("workspace operator", Ordered, func() {
 			Spec: v1.WorkspaceSpec{
 				Namespace: "custom-compute",
 				Suspend:   true,
-				Quota: v1.WorkspaceQuota{
+				Quota: &v1.WorkspaceQuota{
 					MaxPods:    12,
 					MaxStorage: &maxStorage,
 				},
 				Compute: &v1.WorkspaceComputeSpec{
-					Guarantees: []v1.WorkspaceComputeQuota{{
-						GPUModel:        "5090",
-						GuaranteedGPUs:  2,
-						BorrowLimitGPUs: &borrow,
-					}},
-					Spot: &v1.WorkspaceSpotQuota{
+					Reserved: &v1.WorkspaceReservedQueueSpec{
+						Quotas: []v1.WorkspaceReservedQuota{{
+							GPUModel: "5090",
+							GPUs:     2,
+						}},
+					},
+					OnDemand: &v1.WorkspaceElasticQueueSpec{
+						Enabled:             &allowTrue,
+						BorrowLimitByFamily: map[string]int32{"5090": 4},
+					},
+					Spot: &v1.WorkspaceElasticQueueSpec{
 						Enabled: &allowTrue,
 					},
 				},
@@ -164,8 +163,8 @@ var _ = Describe("workspace operator", Ordered, func() {
 			g.Expect(get(computeWS, "", "compute-ws")()).To(Succeed())
 			g.Expect(computeWS.Status.Namespace).To(Equal("custom-compute"))
 			g.Expect(computeWS.Status.Phase).To(Equal(phaseSuspended))
-			g.Expect(computeWS.Status.LocalQueue).To(Equal(naming.OndemandQueueName))
-			g.Expect(computeWS.Status.Queues).To(HaveLen(2))
+			g.Expect(computeWS.Status.LocalQueue).To(Equal(naming.ReservedQueueName))
+			g.Expect(computeWS.Status.Queues).To(HaveLen(3))
 		}, timeout, interval).Should(Succeed())
 
 		rq := &corev1.ResourceQuota{}

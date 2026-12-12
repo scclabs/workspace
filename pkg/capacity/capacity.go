@@ -23,17 +23,18 @@ import (
 )
 
 const (
-	valueTrue       = "true"
-	valueFalse      = "false"
-	queueClassOD    = "OnDemand"
-	queueClassSpot  = "Spot"
-	policyNever     = "Never"
-	policyLowerPrio = "LowerPriority"
-	policyAny       = "Any"
+	valueTrue          = "true"
+	valueFalse         = "false"
+	queueClassReserved = "Reserved"
+	queueClassOD       = "OnDemand"
+	queueClassSpot     = "Spot"
+	policyNever        = "Never"
+	policyLowerPrio    = "LowerPriority"
+	policyAny          = "Any"
 )
 
-// ErrNoQueuesEnabled is returned when both ondemand and spot queues are disabled.
-var ErrNoQueuesEnabled = errors.New("at least one of ondemand or spot queue must be enabled")
+// ErrNoQueuesEnabled is returned when reserved, ondemand, and spot queues are all disabled.
+var ErrNoQueuesEnabled = errors.New("at least one of reserved, ondemand, or spot queue must be enabled")
 
 // ClusterCapacityOptions configures N+1 hot-spare defaults, platform compute
 // settings, and multi-vendor GPU resources for cluster-level capacity projection
@@ -86,11 +87,11 @@ type ClusterCapacityResult struct {
 	Projections   []FlavorProjection
 }
 
-// NamespaceQueueLane describes one Kueue ClusterQueue + LocalQueue pair projected for a NamespaceQueue.
-type NamespaceQueueLane struct {
+// WorkspaceQueueLane describes one Kueue ClusterQueue + LocalQueue pair projected for a Workspace.
+type WorkspaceQueueLane struct {
 	Name                       string
 	DisplayName                string
-	QueueClass                 string // "OnDemand" | "Spot"
+	QueueClass                 string // "Reserved" | "OnDemand" | "Spot"
 	Cohort                     string
 	DepartmentCohort           string
 	FairSharingWeight          *int32
@@ -189,21 +190,43 @@ func compilePoolIndex(pools []v1.ResourcePool) poolIndex {
 	return idx
 }
 
-// EffectiveOnDemandEnabled reports whether nq has an active ondemand queue under computeCfg.
-func EffectiveOnDemandEnabled(nq *v1.NamespaceQueue, computeCfg platform.ComputeConfig) bool {
-	if nq != nil && nq.Spec.OnDemandEnabled != nil {
-		return *nq.Spec.OnDemandEnabled
+// EffectiveReservedEnabled reports whether ws has an active reserved queue under computeCfg.
+func EffectiveReservedEnabled(ws *v1.Workspace, computeCfg platform.ComputeConfig) bool {
+	if ws == nil || ws.Spec.Compute == nil || ws.Spec.Compute.Reserved == nil {
+		return false
+	}
+	if ws.Spec.Compute.Reserved.Enabled != nil {
+		return *ws.Spec.Compute.Reserved.Enabled
+	}
+	if !computeCfg.EffectiveReservedEnabled() {
+		return false
+	}
+	return len(ws.Spec.Compute.Reserved.Quotas) > 0
+}
+
+// EffectiveOnDemandEnabled reports whether ws has an active post-paid ondemand queue under computeCfg.
+func EffectiveOnDemandEnabled(ws *v1.Workspace, computeCfg platform.ComputeConfig) bool {
+	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.OnDemand != nil && ws.Spec.Compute.OnDemand.Enabled != nil {
+		return *ws.Spec.Compute.OnDemand.Enabled
 	}
 	return computeCfg.EffectiveOnDemandEnabled()
 }
 
+// EffectiveSpotEnabled reports whether ws has an active preemptible spot queue under computeCfg.
+func EffectiveSpotEnabled(ws *v1.Workspace, computeCfg platform.ComputeConfig) bool {
+	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.Spot != nil && ws.Spec.Compute.Spot.Enabled != nil {
+		return *ws.Spec.Compute.Spot.Enabled
+	}
+	return computeCfg.EffectiveSpotEnabled()
+}
+
 // ComputeClusterCapacity evaluates N+1 hot spares, the capacity safety invariant,
-// and shared elastic headroom across all compute Nodes, ResourcePools, and NamespaceQueues.
+// and shared elastic headroom across all compute Nodes, ResourcePools, and Workspaces.
 func ComputeClusterCapacity(
 	opts ClusterCapacityOptions,
 	nodes []corev1.Node,
 	pools []v1.ResourcePool,
-	queues []v1.NamespaceQueue,
+	workspaces []v1.Workspace,
 ) ClusterCapacityResult {
 	byFam := map[familyKey]*familyAcc{}
 	getFam := func(k familyKey) *familyAcc {
@@ -218,7 +241,7 @@ func ComputeClusterCapacity(
 	pIdx := compilePoolIndex(pools)
 	indexPools(pIdx, nodes, opts.GPUResources, getFam)
 	scanHealthyNodes(nodes, pIdx, opts.GPUResources, getFam)
-	aggregateQueueReservations(queues, opts.ComputeConfig, getFam)
+	aggregateWorkspaceReservations(workspaces, opts.ComputeConfig, getFam)
 
 	return buildClusterCapacityResult(opts, byFam)
 }
@@ -302,37 +325,37 @@ func scanHealthyNodes(
 	}
 }
 
-// IsInactiveQueueForReservations reports whether nq is terminating or permanently
-// rejected so it should neither reserve cohort capacity nor sponsor department cohorts.
-func IsInactiveQueueForReservations(nq *v1.NamespaceQueue) bool {
-	if nq == nil || !nq.DeletionTimestamp.IsZero() {
+// IsInactiveWorkspaceForReservations reports whether ws is terminating, lacks compute,
+// or is permanently rejected so it should neither reserve cohort capacity nor sponsor department cohorts.
+func IsInactiveWorkspaceForReservations(ws *v1.Workspace) bool {
+	if ws == nil || !ws.DeletionTimestamp.IsZero() || ws.Spec.Compute == nil {
 		return true
 	}
-	cond := meta.FindStatusCondition(nq.Status.Conditions, v1.ConditionReady)
+	cond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionReady)
 	if cond != nil && cond.Status == metav1.ConditionFalse {
 		switch cond.Reason {
-		case "ReservedNamespace", "NamespaceNotFound", "ManagedByWorkspace":
+		case "ReservedNamespace", "NamespaceNotFound", "NamespaceConflict":
 			return true
 		}
 	}
 	return false
 }
 
-func aggregateQueueReservations(
-	queues []v1.NamespaceQueue,
+func aggregateWorkspaceReservations(
+	workspaces []v1.Workspace,
 	computeCfg platform.ComputeConfig,
 	getFam func(familyKey) *familyAcc,
 ) {
-	for i := range queues {
-		nq := &queues[i]
-		if IsInactiveQueueForReservations(nq) || !EffectiveOnDemandEnabled(nq, computeCfg) {
+	for i := range workspaces {
+		ws := &workspaces[i]
+		if IsInactiveWorkspaceForReservations(ws) || !EffectiveReservedEnabled(ws, computeCfg) {
 			continue
 		}
-		for _, cq := range nq.Spec.Guarantees {
-			gpuModel := normalizeGPUModel(cq.GPUModel)
-			k := familyKey{gpuModel: gpuModel, rdma: cq.RDMA}
+		for _, rq := range ws.Spec.Compute.Reserved.Quotas {
+			gpuModel := normalizeGPUModel(rq.GPUModel)
+			k := familyKey{gpuModel: gpuModel, rdma: rq.RDMA}
 			acc := getFam(k)
-			acc.reservedGPUs += cq.GuaranteedGPUs
+			acc.reservedGPUs += rq.GPUs
 		}
 	}
 }
@@ -450,21 +473,25 @@ type queueLaneConfig struct {
 	stopPolicy        string
 }
 
-func resolveQueueLaneConfig(nq *v1.NamespaceQueue, computeCfg platform.ComputeConfig) queueLaneConfig {
-	deptCohort := naming.DepartmentCohortName(nq.Spec.Cohort)
+func resolveQueueLaneConfig(ws *v1.Workspace, computeCfg platform.ComputeConfig) queueLaneConfig {
+	deptCohort := ""
+	var fairSharingWeight *int32
+	if ws != nil && ws.Spec.Compute != nil {
+		deptCohort = naming.DepartmentCohortName(ws.Spec.Compute.Cohort)
+		if ws.Spec.Compute.FairSharingWeight != nil && *ws.Spec.Compute.FairSharingWeight > 0 {
+			w := *ws.Spec.Compute.FairSharingWeight
+			fairSharingWeight = &w
+		}
+	}
 	cohort := naming.RootCohort
 	if deptCohort != "" {
 		cohort = deptCohort
 	}
-	var fairSharingWeight *int32
-	if nq.Spec.FairSharingWeight != nil && *nq.Spec.FairSharingWeight > 0 {
-		w := *nq.Spec.FairSharingWeight
-		fairSharingWeight = &w
-	} else if computeCfg.EffectiveFairSharingEnabled() {
+	if fairSharingWeight == nil && computeCfg.EffectiveFairSharingEnabled() {
 		fairSharingWeight = &defaultFairSharingWeight
 	}
 	stopPolicy := string(v1.SuspendPolicyHold)
-	if nq.Spec.SuspendPolicy == v1.SuspendPolicyHoldAndDrain {
+	if ws != nil && ws.Spec.SuspendPolicy == v1.SuspendPolicyHoldAndDrain {
 		stopPolicy = string(v1.SuspendPolicyHoldAndDrain)
 	}
 	return queueLaneConfig{
@@ -475,35 +502,39 @@ func resolveQueueLaneConfig(nq *v1.NamespaceQueue, computeCfg platform.ComputeCo
 	}
 }
 
-// BuildNamespaceQueues constructs the desired Kueue queue lanes (ondemand and/or spot)
-// for a NamespaceQueue using platform compute defaults.
-func BuildNamespaceQueues(
-	nq *v1.NamespaceQueue,
+// BuildWorkspaceQueues constructs the desired Kueue queue lanes (reserved, ondemand, and/or spot)
+// for a Workspace using platform compute defaults.
+func BuildWorkspaceQueues(
+	ws *v1.Workspace,
 	capRes *ClusterCapacityResult,
 	pools []v1.ResourcePool,
 	computeCfg platform.ComputeConfig,
-) ([]NamespaceQueueLane, error) {
-	if nq == nil || nq.Name == "" {
+) ([]WorkspaceQueueLane, error) {
+	if ws == nil || ws.Name == "" || ws.Spec.Compute == nil {
 		return nil, nil
 	}
 	if capRes == nil {
 		capRes = &ClusterCapacityResult{}
 	}
 
-	onDemandEnabled := EffectiveOnDemandEnabled(nq, computeCfg)
-	spotEnabled := nq.Spec.Spot == nil || nq.Spec.Spot.Enabled == nil || *nq.Spec.Spot.Enabled
-	if !onDemandEnabled && !spotEnabled {
+	reservedEnabled := EffectiveReservedEnabled(ws, computeCfg)
+	onDemandEnabled := EffectiveOnDemandEnabled(ws, computeCfg)
+	spotEnabled := EffectiveSpotEnabled(ws, computeCfg)
+	if !reservedEnabled && !onDemandEnabled && !spotEnabled {
 		return nil, ErrNoQueuesEnabled
 	}
 
 	var familiesBuf [inlineFamilyCap]resolvedFamily
-	var guaranteesBuf [inlineGuaranteeCap]normalizedGuarantee
-	families, guarantees, wsQuotaByFam := collectQueueFamilies(
-		familiesBuf[:0], guaranteesBuf[:0], capRes, pools, nq,
+	var quotasBuf [inlineGuaranteeCap]normalizedReservedQuota
+	families, reservedQuotas, wsQuotaByFam := collectQueueFamilies(
+		familiesBuf[:0], quotasBuf[:0], capRes, pools, ws,
 	)
-	laneCfg := resolveQueueLaneConfig(nq, computeCfg)
+	laneCfg := resolveQueueLaneConfig(ws, computeCfg)
 
 	laneCount := 0
+	if reservedEnabled {
+		laneCount++
+	}
 	if onDemandEnabled {
 		laneCount++
 	}
@@ -512,10 +543,21 @@ func BuildNamespaceQueues(
 	}
 	flavorCount := max(len(families), 1)
 	flavorPool := make([]kf.FlavorQuota, 0, flavorCount*laneCount)
-	out := make([]NamespaceQueueLane, 0, laneCount)
+	out := make([]WorkspaceQueueLane, 0, laneCount)
 
+	if reservedEnabled {
+		resFlavors := appendReservedFlavors(flavorPool, families, reservedQuotas, wsQuotaByFam)
+		n := len(resFlavors)
+		resFlavors = resFlavors[:n:n]
+		flavorPool = flavorPool[n:n:cap(flavorPool)]
+		out = append(out, buildReservedQueueLane(resFlavors, laneCfg))
+	}
 	if onDemandEnabled {
-		odFlavors := appendOnDemandFlavors(flavorPool, families, guarantees, wsQuotaByFam)
+		var borrowByFamily map[string]int32
+		if ws.Spec.Compute.OnDemand != nil {
+			borrowByFamily = ws.Spec.Compute.OnDemand.BorrowLimitByFamily
+		}
+		odFlavors := appendElasticFlavors(flavorPool, families, borrowByFamily)
 		n := len(odFlavors)
 		odFlavors = odFlavors[:n:n]
 		flavorPool = flavorPool[n:n:cap(flavorPool)]
@@ -523,19 +565,19 @@ func BuildNamespaceQueues(
 	}
 	if spotEnabled {
 		var borrowByFamily map[string]int32
-		if nq.Spec.Spot != nil {
-			borrowByFamily = nq.Spec.Spot.BorrowLimitByFamily
+		if ws.Spec.Compute.Spot != nil {
+			borrowByFamily = ws.Spec.Compute.Spot.BorrowLimitByFamily
 		}
-		spotFlavors := appendSpotFlavors(flavorPool, families, borrowByFamily)
+		spotFlavors := appendElasticFlavors(flavorPool, families, borrowByFamily)
 		out = append(out, buildSpotQueueLane(spotFlavors, laneCfg))
 	}
 	return out, nil
 }
 
-// EffectiveDefaultQueue resolves the effective default LocalQueue name for nq.
+// EffectiveDefaultQueue resolves the effective default LocalQueue name for ws.
 func EffectiveDefaultQueue(
-	nq *v1.NamespaceQueue,
-	desired []NamespaceQueueLane,
+	ws *v1.Workspace,
+	desired []WorkspaceQueueLane,
 	computeCfg platform.ComputeConfig,
 ) string {
 	hasQueue := func(name string) bool {
@@ -546,14 +588,17 @@ func EffectiveDefaultQueue(
 		}
 		return false
 	}
-	if nq != nil && nq.Spec.DefaultQueue != "" && hasQueue(nq.Spec.DefaultQueue) {
-		return nq.Spec.DefaultQueue
+	if ws != nil && ws.Spec.Compute != nil &&
+		ws.Spec.Compute.DefaultQueue != "" && hasQueue(ws.Spec.Compute.DefaultQueue) {
+		return ws.Spec.Compute.DefaultQueue
 	}
-	if def := computeCfg.EffectiveDefaultQueue(); def != "" && hasQueue(def) {
+	if def := strings.TrimSpace(computeCfg.DefaultQueue); def != "" && hasQueue(def) {
 		return def
 	}
-	if hasQueue(naming.OndemandQueueName) {
-		return naming.OndemandQueueName
+	for _, candidate := range []string{naming.ReservedQueueName, naming.OndemandQueueName, naming.SpotQueueName} {
+		if hasQueue(candidate) {
+			return candidate
+		}
 	}
 	if len(desired) > 0 {
 		return desired[0].Name
@@ -572,26 +617,26 @@ type resolvedFamily struct {
 	gpuResource string
 }
 
-type normalizedGuarantee struct {
+type normalizedReservedQuota struct {
 	key   familyKey
-	quota v1.WorkspaceComputeQuota
+	quota v1.WorkspaceReservedQuota
 }
 
-func lookupGuarantee(
+func lookupReservedQuota(
 	fk familyKey,
-	guarantees []normalizedGuarantee,
-	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota,
-) (v1.WorkspaceComputeQuota, bool) {
+	quotas []normalizedReservedQuota,
+	wsQuotaByFam map[familyKey]v1.WorkspaceReservedQuota,
+) (v1.WorkspaceReservedQuota, bool) {
 	if wsQuotaByFam != nil {
-		cq, ok := wsQuotaByFam[fk]
-		return cq, ok
+		rq, ok := wsQuotaByFam[fk]
+		return rq, ok
 	}
-	for _, g := range slices.Backward(guarantees) {
+	for _, g := range slices.Backward(quotas) {
 		if g.key == fk {
 			return g.quota, true
 		}
 	}
-	return v1.WorkspaceComputeQuota{}, false
+	return v1.WorkspaceReservedQuota{}, false
 }
 
 // poolAccess is the set of hardware families a namespace may use, derived from
@@ -637,21 +682,59 @@ func resolvedFamiliesSorted(rs []resolvedFamily) bool {
 	return true
 }
 
+func addElasticFamilies(addFamily func(familyKey, string, string), elastic *v1.WorkspaceElasticQueueSpec) {
+	if elastic == nil {
+		return
+	}
+	for famStr := range elastic.BorrowLimitByFamily {
+		if fk, ok := parseFamilyKey(famStr); ok {
+			addFamily(fk, "", "")
+		}
+	}
+}
+
+func sortResolvedFamilies(resolved []resolvedFamily) {
+	if resolvedFamiliesSorted(resolved) {
+		return
+	}
+	slices.SortFunc(resolved, func(a, b resolvedFamily) int {
+		if a.key.gpuModel != b.key.gpuModel {
+			return strings.Compare(a.key.gpuModel, b.key.gpuModel)
+		}
+		if a.key.rdma == b.key.rdma {
+			return 0
+		}
+		if !a.key.rdma {
+			return -1
+		}
+		return 1
+	})
+}
+
 func collectQueueFamilies(
 	resolved []resolvedFamily,
-	guarantees []normalizedGuarantee,
+	quotas []normalizedReservedQuota,
 	capRes *ClusterCapacityResult,
 	pools []v1.ResourcePool,
-	nq *v1.NamespaceQueue,
-) ([]resolvedFamily, []normalizedGuarantee, map[familyKey]v1.WorkspaceComputeQuota) {
-	var wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota
-	if n := len(nq.Spec.Guarantees); n > cap(guarantees) {
-		wsQuotaByFam = make(map[familyKey]v1.WorkspaceComputeQuota, n)
+	ws *v1.Workspace,
+) ([]resolvedFamily, []normalizedReservedQuota, map[familyKey]v1.WorkspaceReservedQuota) {
+	var wsQuotaByFam map[familyKey]v1.WorkspaceReservedQuota
+	var reservedQuotas []v1.WorkspaceReservedQuota
+	if ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil {
+		reservedQuotas = ws.Spec.Compute.Reserved.Quotas
+	}
+	if n := len(reservedQuotas); n > cap(quotas) {
+		wsQuotaByFam = make(map[familyKey]v1.WorkspaceReservedQuota, n)
 	}
 
-	capHint := len(capRes.Flavors) + len(nq.Spec.Guarantees)
-	if nq.Spec.Spot != nil {
-		capHint += len(nq.Spec.Spot.BorrowLimitByFamily)
+	capHint := len(capRes.Flavors) + len(reservedQuotas)
+	if ws.Spec.Compute != nil {
+		if ws.Spec.Compute.OnDemand != nil {
+			capHint += len(ws.Spec.Compute.OnDemand.BorrowLimitByFamily)
+		}
+		if ws.Spec.Compute.Spot != nil {
+			capHint += len(ws.Spec.Compute.Spot.BorrowLimitByFamily)
+		}
 	}
 	if capHint > cap(resolved) {
 		resolved = make([]resolvedFamily, 0, capHint)
@@ -689,59 +772,61 @@ func collectQueueFamilies(
 		}
 	}
 
-	for _, cq := range nq.Spec.Guarantees {
-		fk := familyKey{gpuModel: normalizeGPUModel(cq.GPUModel), rdma: cq.RDMA}
+	for _, rq := range reservedQuotas {
+		fk := familyKey{gpuModel: normalizeGPUModel(rq.GPUModel), rdma: rq.RDMA}
 		addFamily(fk, "", "")
 		if wsQuotaByFam != nil {
-			wsQuotaByFam[fk] = cq
+			wsQuotaByFam[fk] = rq
 		} else {
-			guarantees = append(guarantees, normalizedGuarantee{key: fk, quota: cq})
+			quotas = append(quotas, normalizedReservedQuota{key: fk, quota: rq})
 		}
 	}
-	if nq.Spec.Spot != nil {
-		for famStr := range nq.Spec.Spot.BorrowLimitByFamily {
-			if fk, ok := parseFamilyKey(famStr); ok {
-				addFamily(fk, "", "")
-			}
-		}
+	if ws.Spec.Compute != nil {
+		addElasticFamilies(addFamily, ws.Spec.Compute.OnDemand)
+		addElasticFamilies(addFamily, ws.Spec.Compute.Spot)
 	}
 
-	// spec.resourcePools narrows the flavors to the pools the namespace may use,
+	// spec.resourcePools narrows the flavors to the pools the workspace may use,
 	// so Kueue itself refuses to place its workloads anywhere else.
-	if access := namespacePoolAccess(nq.Spec.ResourcePools, pools); access != nil {
+	if access := namespacePoolAccess(ws.Spec.ResourcePools, pools); access != nil {
 		kept := resolved[:0]
 		for _, rf := range resolved {
-			if _, guaranteed := lookupGuarantee(rf.key, guarantees, wsQuotaByFam); guaranteed || access.allows(rf.key) {
+			if _, guaranteed := lookupReservedQuota(rf.key, quotas, wsQuotaByFam); guaranteed || access.allows(rf.key) {
 				kept = append(kept, rf)
 			}
 		}
 		resolved = kept
 	}
-	if !resolvedFamiliesSorted(resolved) {
-		slices.SortFunc(resolved, func(a, b resolvedFamily) int {
-			if a.key.gpuModel != b.key.gpuModel {
-				return strings.Compare(a.key.gpuModel, b.key.gpuModel)
-			}
-			switch {
-			case !a.key.rdma && b.key.rdma:
-				return -1
-			case a.key.rdma && !b.key.rdma:
-				return 1
-			default:
-				return 0
-			}
-		})
+	sortResolvedFamilies(resolved)
+	return resolved, quotas, wsQuotaByFam
+}
+
+func buildReservedQueueLane(
+	flavors []kf.FlavorQuota,
+	laneCfg queueLaneConfig,
+) WorkspaceQueueLane {
+	return WorkspaceQueueLane{
+		Name:                     naming.ReservedQueueName,
+		DisplayName:              "Reserved (Pre-Paid Guaranteed)",
+		QueueClass:               queueClassReserved,
+		Cohort:                   laneCfg.cohort,
+		DepartmentCohort:         laneCfg.departmentCohort,
+		FairSharingWeight:        laneCfg.fairSharingWeight,
+		StopPolicy:               laneCfg.stopPolicy,
+		WithinClusterQueue:       policyLowerPrio,
+		ReclaimWithinCohort:      policyAny,
+		BorrowWithinCohortPolicy: policyNever,
+		Flavors:                  flavors,
 	}
-	return resolved, guarantees, wsQuotaByFam
 }
 
 func buildOnDemandQueueLane(
 	flavors []kf.FlavorQuota,
 	laneCfg queueLaneConfig,
-) NamespaceQueueLane {
-	return NamespaceQueueLane{
+) WorkspaceQueueLane {
+	return WorkspaceQueueLane{
 		Name:                       naming.OndemandQueueName,
-		DisplayName:                "On-Demand (Guaranteed + Elastic)",
+		DisplayName:                "On-Demand (Post-Paid Elastic)",
 		QueueClass:                 queueClassOD,
 		Cohort:                     laneCfg.cohort,
 		DepartmentCohort:           laneCfg.departmentCohort,
@@ -758,8 +843,8 @@ func buildOnDemandQueueLane(
 func buildSpotQueueLane(
 	flavors []kf.FlavorQuota,
 	laneCfg queueLaneConfig,
-) NamespaceQueueLane {
-	return NamespaceQueueLane{
+) WorkspaceQueueLane {
+	return WorkspaceQueueLane{
 		Name:                     naming.SpotQueueName,
 		DisplayName:              "Spot (Preemptible Opportunistic)",
 		QueueClass:               queueClassSpot,
@@ -774,24 +859,22 @@ func buildSpotQueueLane(
 	}
 }
 
-func appendOnDemandFlavors(
+func appendReservedFlavors(
 	dst []kf.FlavorQuota,
 	families []resolvedFamily,
-	guarantees []normalizedGuarantee,
-	wsQuotaByFam map[familyKey]v1.WorkspaceComputeQuota,
+	quotas []normalizedReservedQuota,
+	wsQuotaByFam map[familyKey]v1.WorkspaceReservedQuota,
 ) []kf.FlavorQuota {
 	for _, rf := range families {
 		entry := kf.FlavorQuota{
 			Name:        rf.flavorName,
 			GPUResource: rf.gpuResource,
 		}
-		if cq, ok := lookupGuarantee(rf.key, guarantees, wsQuotaByFam); ok {
-			entry.NominalGPU = cq.GuaranteedGPUs
-			entry.BorrowLimitPtr = cq.BorrowLimitGPUs
-			entry.LendingLimit = cq.LendingLimitGPUs
+		if rq, ok := lookupReservedQuota(rf.key, quotas, wsQuotaByFam); ok {
+			entry.NominalGPU = rq.GPUs
+			entry.BorrowLimitPtr = &zeroBorrowLimit
+			entry.LendingLimit = rq.LendingLimitGPUs
 		} else if rf.key.gpuModel != naming.GPUModelCPU {
-			// GPU families omitted from guarantees default to borrowingLimit=0 on the
-			// ondemand queue so opportunistic GPU usage must go through the spot queue.
 			entry.BorrowLimitPtr = &zeroBorrowLimit
 		}
 		dst = append(dst, entry)
@@ -805,7 +888,7 @@ func appendOnDemandFlavors(
 	return dst
 }
 
-func appendSpotFlavors(
+func appendElasticFlavors(
 	dst []kf.FlavorQuota,
 	families []resolvedFamily,
 	borrowByFlavor map[string]int32,

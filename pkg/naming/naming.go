@@ -38,14 +38,23 @@ const (
 	LabelNetworkRDMA = "workspace.scclabs.dev/rdma"
 	// LabelRDMAMode optionally overrides the synthesized RDMA mode ("Multus" | "IB") per Node.
 	LabelRDMAMode = "workspace.scclabs.dev/rdma-mode"
-	// LabelQueueClass distinguishes logical workspace queues ("OnDemand" | "Spot").
+	// LabelQueueClass distinguishes logical workspace queues ("Reserved" | "OnDemand" | "Spot").
 	LabelQueueClass = "workspace.scclabs.dev/queue-class"
-	// LabelDefaultQueue records the effective default LocalQueue ("ondemand" | "spot")
+	// QueueClassReserved marks pre-paid guaranteed queue workloads.
+	QueueClassReserved = "Reserved"
+	// QueueClassOnDemand marks post-paid high-priority elastic queue workloads.
+	QueueClassOnDemand = "OnDemand"
+	// QueueClassSpot marks post-paid preemptible opportunistic queue workloads.
+	QueueClassSpot = "Spot"
+	// LabelDefaultQueue records the effective default LocalQueue ("reserved" | "ondemand" | "spot")
 	// on a managed Namespace so admission webhooks can read it without CRD lookups.
 	LabelDefaultQueue = "workspace.scclabs.dev/default-queue"
 	// LabelDefaultInstanceType optionally records the effective fallback InstanceType
 	// on a managed Namespace so admission webhooks can read it without CRD lookups.
 	LabelDefaultInstanceType = "workspace.scclabs.dev/default-instance-type"
+	// LabelDefaultMaxExecTimeReserved records the default max execution time in whole seconds
+	// for reserved workloads on a managed Namespace for zero-CRD webhook injection.
+	LabelDefaultMaxExecTimeReserved = "workspace.scclabs.dev/max-exec-time-reserved"
 	// LabelDefaultMaxExecTimeOnDemand records the default max execution time in whole seconds
 	// for ondemand workloads on a managed Namespace for zero-CRD webhook injection.
 	LabelDefaultMaxExecTimeOnDemand = "workspace.scclabs.dev/max-exec-time-ondemand"
@@ -83,10 +92,14 @@ const (
 	IdentityTierPlatform = "platform"
 	// IdentityTierTenant marks Tier 2 per-Workspace tenant ServiceAccounts.
 	IdentityTierTenant = "tenant"
-	// LabelAccessRole records the logical tenant access role ("runner" | "admin" | "view").
+	// LabelAccessRole records the logical tenant access role ("runner" | "edit" | "admin" | "view").
 	LabelAccessRole = "workspace.scclabs.dev/access-role"
+	// LabelSubjectKind records the RBAC subject kind ("ServiceAccount" | "User" | "Group") on managed RoleBindings.
+	LabelSubjectKind = "workspace.scclabs.dev/subject-kind"
 	// AccessRoleRunner maps to ClusterRole/workspace-external-runner.
 	AccessRoleRunner = "runner"
+	// AccessRoleEdit maps to ClusterRole/workspace-edit.
+	AccessRoleEdit = "edit"
 	// AccessRoleAdmin maps to ClusterRole/workspace-admin.
 	AccessRoleAdmin = "admin"
 	// AccessRoleView maps to ClusterRole/workspace-view.
@@ -187,6 +200,10 @@ const (
 	AnnotationLastIssuedAt         = "workspace.scclabs.dev/last-issued-at"
 	AnnotationLastIssuedBy         = "workspace.scclabs.dev/last-issued-by"
 	AnnotationLastExpiresAt        = "workspace.scclabs.dev/last-expires-at"
+	// AnnotationExpiresAt records an optional RFC3339 expiration timestamp on a managed RoleBinding.
+	AnnotationExpiresAt = "workspace.scclabs.dev/expires-at"
+	// AnnotationFrozenRole records the original role when a RoleBinding is frozen by Workspace expiry.
+	AnnotationFrozenRole = "workspace.scclabs.dev/frozen-role"
 	// AnnotationAdopted marks an existing Namespace explicitly adopted by a Workspace.
 	AnnotationAdopted = "workspace.scclabs.dev/adopted"
 	// AnnotationPreExistingChild marks a standalone Namespace* CR that existed prior to Workspace adoption
@@ -217,6 +234,7 @@ const (
 const (
 	RootCohort                       = "root-gpu-pool"
 	DefaultClusterTopologyName       = "ws-topo-default"
+	ReservedQueueName                = "reserved"
 	OndemandQueueName                = "ondemand"
 	SpotQueueName                    = "spot"
 	NetworkPolicyName                = "workspace-isolation"
@@ -483,11 +501,32 @@ func LegacyTenantRoleBindingName(workspace string) string {
 	return BoundedName("tenant-" + SanitizeName(workspace) + "-runner")
 }
 
+// ExternalSubjectRoleBindingName returns a deterministic DNS-1123 RoleBinding name
+// for an OIDC User or Group subject inside a tenant namespace.
+func ExternalSubjectRoleBindingName(kind, subject string) string {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k != "user" && k != "group" {
+		k = "subject"
+	}
+	sum := sha256.Sum256([]byte(k + ":" + subject))
+	hash := hex.EncodeToString(sum[:4])
+	san := SanitizeName(subject)
+	if san == "" {
+		return BoundedName("ws-rb-" + k + "-" + hash)
+	}
+	if len(san) > 36 {
+		san = strings.TrimRight(san[:36], "-")
+	}
+	return BoundedName("ws-rb-" + k + "-" + san + "-" + hash)
+}
+
 // AccessRoleClusterRole maps a logical tenant access role to its fixed ClusterRole name.
 func AccessRoleClusterRole(role string) (string, bool) {
 	switch role {
 	case AccessRoleRunner:
 		return ClusterRoleExternalRunner, true
+	case AccessRoleEdit:
+		return ClusterRoleWorkspaceEdit, true
 	case AccessRoleAdmin:
 		return ClusterRoleWorkspaceAdmin, true
 	case AccessRoleView:

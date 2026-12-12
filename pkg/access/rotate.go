@@ -14,9 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package identity provides shared ServiceAccount identity lifecycle helpers
-// (UID rotation for immediate JWT revocation) used by both controllers and CLI.
-package identity
+// Package access provides a reusable Kubernetes-native client SDK for managing
+// Tier 2 tenant ServiceAccounts, RoleBindings (ServiceAccount, OIDC User, Group),
+// short-lived TokenRequest issuance, and immediate JWT revocation via UID rotation.
+package access
 
 import (
 	"context"
@@ -41,15 +42,10 @@ const (
 	defaultRotateMaxRetries = 3
 	defaultPollInterval     = 150 * time.Millisecond
 	defaultConvergeTimeout  = 5 * time.Second
-
-	// AnnotationObservedRevokeNonce tracks the last NamespaceAccess spec.subjects[].revokeNonce
-	// reconciled onto a managed ServiceAccount, decoupled from CLI-driven revocation-generation.
-	AnnotationObservedRevokeNonce = "workspace.scclabs.dev/observed-revoke-nonce"
 )
 
 // ErrRotationPending indicates that the old ServiceAccount deletion has been issued
-// but has not yet completed; non-blocking controller callers should requeue shortly
-// instead of sleeping inside a worker goroutine.
+// but has not yet completed; non-blocking callers should retry shortly.
 var ErrRotationPending = errors.New("serviceaccount deletion still in progress")
 
 // ServiceAccountStore abstracts ServiceAccount CRUD for both client-go and controller-runtime callers.
@@ -64,10 +60,7 @@ type RotateOptions struct {
 	MaxRetries   int
 	PollInterval time.Duration
 	Timeout      time.Duration
-	// NonBlocking avoids synchronous sleep loops when waiting for ServiceAccount
-	// deletion to converge, returning ErrRotationPending after a single check so
-	// controller workers can requeue cleanly.
-	NonBlocking bool
+	NonBlocking  bool
 }
 
 // ParseGeneration parses a non-negative integer revocation generation annotation.
@@ -121,7 +114,7 @@ func RotateServiceAccountUID(
 			naming.AnnotationSubject,
 			naming.AnnotationDescription,
 			naming.AnnotationSuspended,
-			AnnotationObservedRevokeNonce,
+			naming.AnnotationExpiresAt,
 		} {
 			if v, ok := orig.Annotations[k]; ok {
 				newAnns[k] = v
@@ -139,7 +132,9 @@ func RotateServiceAccountUID(
 			return nil, origUID, fmt.Errorf("delete ServiceAccount %s/%s: %w", ns, saName, err)
 		}
 
-		if err := waitServiceAccountGone(ctx, store, ns, saName, origUID, pollInterval, timeout, opts.NonBlocking); err != nil {
+		if err := waitServiceAccountGone(
+			ctx, store, ns, saName, origUID, pollInterval, timeout, opts.NonBlocking,
+		); err != nil {
 			return nil, origUID, err
 		}
 
@@ -173,7 +168,10 @@ func RotateServiceAccountUID(
 			return nil, origUID, fmt.Errorf("recreate ServiceAccount %s/%s: %w", ns, saName, err)
 		}
 		if origUID != "" && created.UID == origUID {
-			return nil, origUID, fmt.Errorf("recreated ServiceAccount %s/%s retained old UID %s; old tokens may still be valid", ns, saName, origUID)
+			return nil, origUID, fmt.Errorf(
+				"recreated ServiceAccount %s/%s retained old UID %s; old tokens may still be valid",
+				ns, saName, origUID,
+			)
 		}
 		return created, origUID, nil
 	}

@@ -797,16 +797,19 @@ func TestChartSecurityInvariants(t *testing.T) {
 	for _, want := range []string{
 		"!namespaceObject.metadata.name.endsWith('-build')",
 		"!('workspace.scclabs.dev/build-for' in namespaceObject.metadata.labels)",
+		"workspace.scclabs.dev/access-enabled",
+		"s.kind in ['User', 'Group']",
+		"!s.name.startsWith('system:')",
+		"!s.name.startsWith('kubeadm:')",
 		"oldObject.metadata.name != 'workspace-platform-managers'",
 		"workspace.scclabs.dev/managed-by",
-		"workspace.scclabs.dev/owner-kind",
 	} {
 		if !strings.Contains(rbStr, want) {
 			t.Errorf("platform-rb-scope-policy missing %q", want)
 		}
 	}
 
-	// 3. adopt-scope-policy blocks spec.adoptExistingNamespace, billing, deletionProtection, templateRef, and system:*/kubeadm:* access subjects.
+	// 3. adopt-scope-policy blocks spec.adoptExistingNamespace, billing, deletionProtection, and templateRef.
 	adoptScope := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-adopt-scope-policy")
 	if adoptScope == nil {
 		t.Fatal("expected testrel-workspace-adopt-scope-policy")
@@ -815,8 +818,6 @@ func TestChartSecurityInvariants(t *testing.T) {
 	adoptStr := string(adoptRaw)
 	for _, want := range []string{
 		"object.spec.adoptExistingNamespace",
-		"s.name.startsWith('system:')",
-		"s.name.startsWith('kubeadm:')",
 		// S3: Tier 1 may not tamper with budget guardrails, deletion protection, or template presets.
 		"object.spec.billing.budget.limitGPUHours",
 		"object.spec.billing.costCenter",
@@ -837,21 +838,9 @@ func TestChartSecurityInvariants(t *testing.T) {
 		t.Errorf("adopt-scope-policy missing billing/deletionProtection/templateRef denial messages: %s", adoptStr)
 	}
 
-	// 4. modular-scope-policy blocks system:*/kubeadm:* subjects on NamespaceAccess.
-	modScope := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-modular-scope-policy")
-	if modScope == nil {
-		t.Fatal("expected testrel-workspace-modular-scope-policy")
-	}
-	modRaw, _ := modScope.MarshalJSON()
-	modStr := string(modRaw)
-	for _, want := range []string{
-		"object.kind != 'NamespaceAccess'",
-		"string(s.name).startsWith('system:')",
-		"string(s.name).startsWith('kubeadm:')",
-	} {
-		if !strings.Contains(modStr, want) {
-			t.Errorf("modular-scope-policy missing %q", want)
-		}
+	// 4. modular-scope-policy was removed along with standalone Namespace* CRDs.
+	if modScope := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-modular-scope-policy"); modScope != nil {
+		t.Fatal("unexpected testrel-workspace-modular-scope-policy after CRD consolidation")
 	}
 
 	// 5. tenant-policy & job-helper-policy protect gateway.scclabs.dev/, lock trusted-workload UPDATEs, and use explicit trustedControllerNamespaces allowlist.
@@ -1401,10 +1390,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "controllers.resourcePool=false",
 			"--set", "controllers.quota=false",
 			"--set", "controllers.queue=false",
-			"--set", "controllers.access=false",
-			"--set", "controllers.registry=false",
 			"--set", "controllers.storage=false",
-			"--set", "controllers.observability=false",
 			"--set", "controllers.network=true",
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
@@ -1416,7 +1402,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 				t.Fatalf("unexpected MutatingWebhookConfiguration rendered when controllers.workspace=false and controllers.queue=false: %s", u.GetName())
 			}
 			if u.GetKind() == "Role" && strings.Contains(u.GetName(), "accounts-cleaner") {
-				t.Fatalf("unexpected accounts-cleaner Role rendered when workspace and access controllers are disabled: %s", u.GetName())
+				t.Fatalf("unexpected accounts-cleaner Role rendered when workspace controller is disabled: %s", u.GetName())
 			}
 		}
 
@@ -1435,19 +1421,19 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		crRaw, _ := cr.MarshalJSON()
 		crStr := string(crRaw)
-		for _, want := range []string{`"namespacenetworks"`, `"networkpolicies"`, `"ciliumnetworkpolicies"`} {
+		for _, want := range []string{`"networkpolicies"`, `"ciliumnetworkpolicies"`} {
 			if !strings.Contains(crStr, want) {
 				t.Errorf("expected %s in minimal network manager-role", want)
 			}
 		}
-		for _, forbid := range []string{`"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"workspaces"`, `"namespacequeues"`, `"volumeattachments"`} {
+		for _, forbid := range []string{`"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"workspaces"`, `"namespacequeues"`, `"namespacenetworks"`, `"volumeattachments"`} {
 			if strings.Contains(crStr, forbid) {
 				t.Errorf("minimal network manager-role must not contain %s: %s", forbid, crStr)
 			}
 		}
 	})
 
-	t.Run("modular-resourcepool-kueue-reads-namespacequeues", func(t *testing.T) {
+	t.Run("modular-resourcepool-kueue-reads-workspaces", func(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system",
 			"--set", "controllers.workspace=false",
 			"--set", "controllers.queue=false",
@@ -1461,11 +1447,11 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		crRaw, _ := cr.MarshalJSON()
 		crStr := string(crRaw)
-		if !strings.Contains(crStr, `"namespacequeues"`) {
-			t.Errorf("resourcepool+kueue without workspace controller must keep namespacequeues read access: %s", crStr)
+		if !strings.Contains(crStr, `"workspaces"`) {
+			t.Errorf("resourcepool+kueue without workspace controller must keep workspaces read access: %s", crStr)
 		}
-		if strings.Contains(crStr, `"workspaces"`) {
-			t.Errorf("resourcepool+kueue without workspace controller must not require workspaces access: %s", crStr)
+		if strings.Contains(crStr, `"namespacequeues"`) {
+			t.Errorf("resourcepool+kueue must not reference removed namespacequeues: %s", crStr)
 		}
 		if strings.Contains(crStr, `"volumeattachments"`) {
 			t.Errorf("resourcepool manager-role must not request volumeattachments: %s", crStr)
@@ -1479,10 +1465,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "controllers.queue=true",
 			"--set", "controllers.network=false",
 			"--set", "controllers.quota=false",
-			"--set", "controllers.access=false",
-			"--set", "controllers.registry=false",
 			"--set", "controllers.storage=false",
-			"--set", "controllers.observability=false",
 			"--set", "kueue.enabled=true",
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
@@ -1522,14 +1505,11 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		crRaw, _ := cr.MarshalJSON()
 		crStr := string(crRaw)
-		if !strings.Contains(crStr, `"namespacequeues"`) || !strings.Contains(crStr, `"clusterqueues"`) {
-			t.Errorf("expected namespacequeues and clusterqueues in queue+resourcepool manager-role: %s", crStr)
-		}
-		if strings.Contains(crStr, `"workspaces"`) {
-			t.Errorf("queue+resourcepool without workspace controller must not require workspaces RBAC: %s", crStr)
+		if !strings.Contains(crStr, `"workspaces"`) || !strings.Contains(crStr, `"clusterqueues"`) {
+			t.Errorf("expected workspaces (read-only) and clusterqueues in queue+resourcepool manager-role: %s", crStr)
 		}
 		if got := roleVerbsForResource(t, cr, "", "secrets"); !slices.Equal(got, []string{"get"}) {
-			t.Errorf("queue+webhook without workspace/registry must grant read-only get on secrets, got %v", got)
+			t.Errorf("queue+webhook without workspace must grant read-only get on secrets, got %v", got)
 		}
 		if got := roleVerbsForResource(t, cr, "", "resourcequotas"); !slices.Equal(got, []string{"get"}) {
 			t.Errorf("queue+webhook without workspace/quota must grant read-only get on resourcequotas, got %v", got)
@@ -1540,28 +1520,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		if got := roleVerbsForResource(t, cr, "storage.k8s.io", "storageclasses"); len(got) != 0 {
 			t.Errorf("queue+webhook without workspace/quota/CSI masks must omit storageclasses RBAC, got %v", got)
-		}
-	})
-
-	t.Run("modular-access-only-without-identity", func(t *testing.T) {
-		objs, _ := renderChart(t, "workspace-system",
-			"--set", "controllers.workspace=false",
-			"--set", "controllers.access=true",
-			"--set", "identity.enabled=false",
-			"--set", "rbac.externalAccessRoles.enabled=false",
-			"--set", "rbac.platformClient.enabled=false",
-		)
-		assertUniqueResources(t, objs)
-		role := findObject(objs, "Role", "workspace-accounts", "testrel-workspace-accounts-cleaner")
-		if role == nil {
-			t.Fatal("expected accounts-cleaner Role in workspace-accounts when controllers.access=true")
-		}
-		roleRaw, _ := role.MarshalJSON()
-		if !strings.Contains(string(roleRaw), `"serviceaccounts/token"`) {
-			t.Errorf("accounts Role must grant serviceaccounts/token for NamespaceAccess: %s", string(roleRaw))
-		}
-		if findObject(objs, "Namespace", "", "workspace-accounts") == nil {
-			t.Error("expected workspace-accounts Namespace when controllers.access=true")
 		}
 	})
 
@@ -1612,14 +1570,14 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		pcRaw, _ := pc.MarshalJSON()
 		pcStr := string(pcRaw)
-		for _, want := range []string{`"namespacenetworks"`, `"namespacequotas"`, `"namespaceaccesses"`} {
+		for _, want := range []string{`"workspaces"`, `"resourcepools"`, `"instancetypes"`, `"workspacetemplates"`} {
 			if !strings.Contains(pcStr, want) {
 				t.Errorf("expected %s in workspace-platform-client", want)
 			}
 		}
-		for _, forbid := range []string{`"namespaceregistries"`, `"namespaceobservabilities"`} {
+		for _, forbid := range []string{`"namespacenetworks"`, `"namespacequotas"`, `"namespacequeues"`, `"namespaceaccesses"`, `"namespacestorages"`} {
 			if strings.Contains(pcStr, forbid) {
-				t.Errorf("workspace-platform-client must not grant tenant self-service CRD %s", forbid)
+				t.Errorf("workspace-platform-client must not reference removed CRD %s", forbid)
 			}
 		}
 
@@ -1827,8 +1785,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 			`workspace_cohort_phase{phase="Degraded"} == 1`,
 			"WorkspaceNotReady",
 			"workspace_ready == 0",
-			"WorkspaceModularResourceNotReady",
-			"workspace_modular_ready == 0",
 			"WorkspaceWebhookDenialSpike",
 			`rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1`,
 			"{{ $labels.workspace }}",
@@ -1885,7 +1841,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		defCRRaw, _ := defCR.MarshalJSON()
 		defCRStr := string(defCRRaw)
-		for _, want := range []string{`"events.k8s.io"`, `"events"`, `"limitranges"`, `"topologies"`, `"namespaceaccesses"`} {
+		for _, want := range []string{`"events.k8s.io"`, `"events"`, `"limitranges"`, `"topologies"`, `"workspaces"`} {
 			if !strings.Contains(defCRStr, want) {
 				t.Errorf("default manager-role missing %s: %s", want, defCRStr)
 			}

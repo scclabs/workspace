@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -39,13 +38,9 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/kf"
-	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -138,18 +133,6 @@ func (b *namespaceReconcilerBase) now() time.Time {
 	return time.Now().UTC()
 }
 
-// getActiveNamespace reads Namespace name from the cached Client (falling back
-// to APIReader only if Client is nil).
-func (b *namespaceReconcilerBase) getActiveNamespace(
-	ctx context.Context, name string,
-) (*corev1.Namespace, bool, error) {
-	var reader client.Reader = b.Client
-	if reader == nil {
-		reader = b.APIReader
-	}
-	return getActiveNamespace(ctx, reader, name)
-}
-
 func (b *namespaceReconcilerBase) isReservedOrSystemNamespace(ns string, cfg *platform.Config) bool {
 	return isReservedOrSystemNamespace(ns, b.platformNamespace(), b.accountsNamespace(), b.managersNamespace(), cfg)
 }
@@ -166,70 +149,6 @@ func conditionReason(conds []metav1.Condition, condType string) string {
 		return c.Reason
 	}
 	return ""
-}
-
-func setReadyCondition(conds *[]metav1.Condition, gen int64, status metav1.ConditionStatus, reason, msg string) {
-	meta.SetStatusCondition(conds, metav1.Condition{
-		Type:               v1alpha1.ConditionReady,
-		Status:             status,
-		Reason:             reason,
-		Message:            msg,
-		ObservedGeneration: gen,
-	})
-}
-
-// rejectReservedNamespace marks a modular Namespace* CR not ready because the
-// target namespace belongs to the platform. The validation event is emitted only
-// on a reason transition so steady-state reconciles stay quiet.
-func rejectReservedNamespace(
-	rec events.EventRecorder, obj client.Object, conds *[]metav1.Condition,
-	generation int64, prevReason, ownerKind, ns string,
-) {
-	setReadyCondition(conds, generation, metav1.ConditionFalse, reasonReservedNamespace,
-		fmt.Sprintf("namespace %s is reserved by the platform", ns))
-	if prevReason != reasonReservedNamespace {
-		recordEventf(rec, obj, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
-			"Namespace %s is reserved by the platform", ns)
-	}
-	metrics.ObserveModularReady(ownerKind, ns, false)
-}
-
-// rejectInactiveNamespace marks a modular Namespace* CR not ready because the
-// target namespace is missing or terminating.
-func rejectInactiveNamespace(conds *[]metav1.Condition, generation int64, ownerKind, ns string) {
-	setReadyCondition(conds, generation, metav1.ConditionFalse, reasonNamespaceNotFound,
-		fmt.Sprintf("namespace %s does not exist or is terminating", ns))
-	metrics.ObserveModularReady(ownerKind, ns, false)
-}
-
-// markManagedByWorkspace marks a modular Namespace* CR not ready because another
-// Workspace owns the target namespace, so the standalone CR defers to it.
-func markManagedByWorkspace(conds *[]metav1.Condition, generation int64, ownerKind, ns, wsName string) {
-	setReadyCondition(conds, generation, metav1.ConditionFalse, reasonManagedByWorkspace,
-		fmt.Sprintf("namespace %s is managed by Workspace %s", ns, wsName))
-	metrics.ObserveModularReady(ownerKind, ns, false)
-}
-
-func getActiveNamespace(ctx context.Context, r client.Reader, name string) (*corev1.Namespace, bool, error) {
-	ns := &corev1.Namespace{}
-	if err := r.Get(ctx, types.NamespacedName{Name: name}, ns); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	if !ns.DeletionTimestamp.IsZero() {
-		return ns, false, nil
-	}
-	return ns, true, nil
-}
-
-func patchNamespaceLabel(ctx context.Context, c client.Client, cur *corev1.Namespace, key, val string) error {
-	return patchNamespaceLabels(ctx, c, cur, map[string]string{key: val})
-}
-
-func patchNamespaceLabels(ctx context.Context, c client.Client, cur *corev1.Namespace, updates map[string]string) error {
-	return patchNamespaceLabelsAndAnnotations(ctx, c, cur, updates, nil)
 }
 
 func patchNamespaceLabelsAndAnnotations(
@@ -307,35 +226,6 @@ func isReservedOrSystemNamespace(ns, platformNS, accountsNS, managersNS string, 
 	}
 	return containsTrimmed(cfg.Network.SystemNamespaces, ns) ||
 		containsTrimmed(cfg.Network.AllowedEgressNamespaces, ns)
-}
-
-// ownedByWorkspace reports whether obj has a controller OwnerReference pointing
-// to the Workspace named wsName, allowing composite Workspace delegation while
-// rejecting unrelated standalone CRs on Workspace-managed namespaces.
-func ownedByWorkspace(obj client.Object, wsName string) bool {
-	if obj == nil || wsName == "" {
-		return false
-	}
-	ref := metav1.GetControllerOf(obj)
-	return ref != nil && ref.Kind == naming.OwnerKindWorkspace && ref.Name == wsName
-}
-
-func byNamespaceName() handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-		if o.GetName() == "" {
-			return nil
-		}
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: o.GetName()}}}
-	})
-}
-
-func byOwnerKindNamespace(kind string) handler.EventHandler {
-	return handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-		if o.GetLabels()[naming.LabelOwnerKind] == kind && o.GetNamespace() != "" {
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: o.GetNamespace()}}}
-		}
-		return nil
-	})
 }
 
 // ownerKindPredicate filters owned child object events by LabelOwnerKind while
@@ -595,16 +485,6 @@ func newEmptyObjectLike(obj client.Object) client.Object {
 		return &corev1.Namespace{}
 	case *corev1.PersistentVolumeClaim:
 		return &corev1.PersistentVolumeClaim{}
-	case *v1alpha1.NamespaceNetwork:
-		return &v1alpha1.NamespaceNetwork{}
-	case *v1alpha1.NamespaceQuota:
-		return &v1alpha1.NamespaceQuota{}
-	case *v1alpha1.NamespaceQueue:
-		return &v1alpha1.NamespaceQueue{}
-	case *v1alpha1.NamespaceAccess:
-		return &v1alpha1.NamespaceAccess{}
-	case *v1alpha1.NamespaceStorage:
-		return &v1alpha1.NamespaceStorage{}
 	default:
 		return nil
 	}
@@ -776,26 +656,8 @@ func pvcPayloadMatches(desired, existing *corev1.PersistentVolumeClaim) bool {
 	return true
 }
 
-func managedWorkspacePayloadMatches(desired, existing client.Object) bool {
-	switch d := desired.(type) {
-	case *v1alpha1.NamespaceNetwork:
-		e, ok := existing.(*v1alpha1.NamespaceNetwork)
-		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
-	case *v1alpha1.NamespaceQuota:
-		e, ok := existing.(*v1alpha1.NamespaceQuota)
-		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
-	case *v1alpha1.NamespaceQueue:
-		e, ok := existing.(*v1alpha1.NamespaceQueue)
-		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
-	case *v1alpha1.NamespaceAccess:
-		e, ok := existing.(*v1alpha1.NamespaceAccess)
-		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
-	case *v1alpha1.NamespaceStorage:
-		e, ok := existing.(*v1alpha1.NamespaceStorage)
-		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
-	default:
-		return false
-	}
+func managedWorkspacePayloadMatches(_, _ client.Object) bool {
+	return false
 }
 
 func secretDataEqual(desired, existing *corev1.Secret) bool {
@@ -862,10 +724,12 @@ func unstructuredString(v any) string {
 	return s
 }
 
+const stopPolicyNone = "None"
+
 func normalizeClusterQueueStopPolicy(v any) string {
 	s := unstructuredString(v)
-	if s == "" || s == "None" {
-		return "None"
+	if s == "" || s == stopPolicyNone {
+		return stopPolicyNone
 	}
 	return s
 }

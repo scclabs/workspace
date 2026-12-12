@@ -48,14 +48,6 @@ spec:
       annotations:
         summary: "Workspace {{ "{{ $labels.workspace }}" }} is not Ready"
         description: "Workspace {{ "{{ $labels.workspace }}" }} has been unready for more than 15 minutes. Check kubectl describe workspace {{ "{{ $labels.workspace }}" }}."
-    - alert: WorkspaceModularResourceNotReady
-      expr: workspace_modular_ready == 0
-      for: 15m
-      labels:
-        severity: warning
-      annotations:
-        summary: "{{ "{{ $labels.kind }}" }}/{{ "{{ $labels.name }}" }} is not Ready"
-        description: "Modular workspace resource {{ "{{ $labels.kind }}" }}/{{ "{{ $labels.name }}" }} has been unready for more than 15 minutes."
     - alert: WorkspaceWebhookDenialSpike
       expr: rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1
       for: 5m

@@ -356,7 +356,7 @@ func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
 	}
 
 	// set-role replaces immutable roleRef.
-	if err := svc.SetAccessRole(ctx, "team-llm", "a.b", "", "view"); err != nil {
+	if err := svc.SetAccessRole(ctx, "team-llm", "", "", "a.b", "", "view"); err != nil {
 		t.Fatalf("SetAccessRole: %v", err)
 	}
 	rbView, err := kube.RbacV1().RoleBindings("team-llm").Get(ctx, "wsa-team-llm-a-b-binding", metav1.GetOptions{})
@@ -389,7 +389,7 @@ func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
 	}
 
 	// Revoke rotates UID and keeps RoleBinding intact.
-	if err := svc.RevokeAccess(ctx, "team-llm", "a.b", ""); err != nil {
+	if err := svc.RevokeAccess(ctx, "team-llm", "", "a.b", ""); err != nil {
 		t.Fatalf("RevokeAccess: %v", err)
 	}
 	saRot, _ := kube.CoreV1().ServiceAccounts("workspace-accounts").Get(ctx, "wsa-team-llm-a-b", metav1.GetOptions{})
@@ -401,13 +401,13 @@ func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
 	}
 
 	// Suspend removes RoleBinding; Resume restores view RoleBinding.
-	if err := svc.SuspendAccess(ctx, "team-llm", "a.b", ""); err != nil {
+	if err := svc.SuspendAccess(ctx, "team-llm", "", "", "a.b", ""); err != nil {
 		t.Fatalf("SuspendAccess: %v", err)
 	}
 	if _, err := kube.RbacV1().RoleBindings("team-llm").Get(ctx, "wsa-team-llm-a-b-binding", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected tenant RoleBinding removed on suspend, got err=%v", err)
 	}
-	if err := svc.ResumeAccess(ctx, "team-llm", "a.b", ""); err != nil {
+	if err := svc.ResumeAccess(ctx, "team-llm", "", "", "a.b", ""); err != nil {
 		t.Fatalf("ResumeAccess: %v", err)
 	}
 	rbResumed, err := kube.RbacV1().RoleBindings("team-llm").Get(ctx, "wsa-team-llm-a-b-binding", metav1.GetOptions{})
@@ -447,9 +447,12 @@ func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
 		t.Fatal("expected NamespaceConflict Workspace to be rejected")
 	}
 
-	// NamespaceAccess wsn-* account discovery and kubeconfig issuance via --namespace.
+	// Opt-in namespace account discovery and kubeconfig issuance via --namespace.
 	_, err = kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "standalone-team"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "standalone-team",
+			Labels: map[string]string{naming.LabelAccessEnabled: "true"},
+		},
 	}, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("create standalone namespace: %v", err)

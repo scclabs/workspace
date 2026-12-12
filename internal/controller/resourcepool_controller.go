@@ -293,7 +293,7 @@ func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1.ResourcePool{}, builder.WithPredicates(specOrDeletionPredicate)).
 		Watches(&corev1.Node{}, r.nodeWatchHandler(), builder.WithPredicates(nodeChangedPredicate())).
 		Watches(&corev1.Pod{}, r.podWatchHandler(), builder.WithPredicates(podChanged)).
-		Watches(&v1.NamespaceQueue{}, allPools, builder.WithPredicates(namespaceQueueReservationPredicate())).
+		Watches(&v1.Workspace{}, allPools, builder.WithPredicates(workspaceReservationPredicate())).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("resourcepool").
@@ -752,12 +752,12 @@ func (r *ResourcePoolReconciler) familyHasGuaranteedGPUsWithConfig(
 		}
 	}
 	poolFam := naming.HardwareFamilyKey(gpuModel, pool.Spec.RDMA)
-	var queues v1.NamespaceQueueList
-	err := r.List(ctx, &queues, client.MatchingFields{IndexQueueGuaranteeFamily: poolFam})
+	var workspaces v1.WorkspaceList
+	err := r.List(ctx, &workspaces, client.MatchingFields{IndexQueueGuaranteeFamily: poolFam})
 	if err == nil {
-		for i := range queues.Items {
-			nq := &queues.Items[i]
-			if capacity.IsInactiveQueueForReservations(nq) || !capacity.EffectiveOnDemandEnabled(nq, computeCfg) {
+		for i := range workspaces.Items {
+			ws := &workspaces.Items[i]
+			if capacity.IsInactiveWorkspaceForReservations(ws) || !capacity.EffectiveReservedEnabled(ws, computeCfg) {
 				continue
 			}
 			return true, nil
@@ -768,21 +768,21 @@ func (r *ResourcePoolReconciler) familyHasGuaranteedGPUsWithConfig(
 		if meta.IsNoMatchError(err) {
 			return false, nil
 		}
-		return false, fmt.Errorf("list namespacequeues: %w", err)
+		return false, fmt.Errorf("list workspaces: %w", err)
 	}
-	if err := r.List(ctx, &queues); err != nil {
+	if err := r.List(ctx, &workspaces); err != nil {
 		if meta.IsNoMatchError(err) {
 			return false, nil
 		}
-		return false, fmt.Errorf("list namespacequeues: %w", err)
+		return false, fmt.Errorf("list workspaces: %w", err)
 	}
-	for i := range queues.Items {
-		nq := &queues.Items[i]
-		if capacity.IsInactiveQueueForReservations(nq) || !capacity.EffectiveOnDemandEnabled(nq, computeCfg) {
+	for i := range workspaces.Items {
+		ws := &workspaces.Items[i]
+		if capacity.IsInactiveWorkspaceForReservations(ws) || !capacity.EffectiveReservedEnabled(ws, computeCfg) {
 			continue
 		}
-		for _, g := range nq.Spec.Guarantees {
-			if g.GuaranteedGPUs > 0 && naming.HardwareFamilyKey(g.GPUModel, g.RDMA) == poolFam {
+		for _, rq := range ws.Spec.Compute.Reserved.Quotas {
+			if rq.GPUs > 0 && naming.HardwareFamilyKey(rq.GPUModel, rq.RDMA) == poolFam {
 				return true, nil
 			}
 		}

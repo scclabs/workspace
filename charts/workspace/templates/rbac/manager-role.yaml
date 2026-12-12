@@ -3,7 +3,6 @@
 {{- $net := eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true" }}
 {{- $quota := eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true" }}
 {{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" }}
-{{- $acc := eq (include "workspace.controllerEnabled" (dict "name" "access" "context" .)) "true" }}
 {{- $storage := eq (include "workspace.controllerEnabled" (dict "name" "storage" "context" .)) "true" }}
 {{- $sync := eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
@@ -237,7 +236,7 @@ rules:
   - get
 {{- end }}
 {{- end }}
-{{- if or $ws $net }}
+{{- if $net }}
 - apiGroups:
   - cilium.io
   resources:
@@ -262,8 +261,6 @@ rules:
   - patch
   - update
   - watch
-{{- end }}
-{{- if or $ws $net }}
 - apiGroups:
   - networking.k8s.io
   resources:
@@ -299,15 +296,14 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if or $ws $acc }}
+{{- if $ws }}
 - apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:
   - workspace-admin
-  {{- if $acc }}
+  - workspace-edit
   - workspace-view
   - workspace-external-runner
-  {{- end }}
   resources:
   - clusterroles
   verbs:
@@ -363,41 +359,12 @@ rules:
 {{- $crdFin = append $crdFin "resourcepools/finalizers" }}
 {{- $crdStatus = append $crdStatus "resourcepools/status" }}
 {{- end }}
-{{- if $net }}
-{{- $crdRW = append $crdRW "namespacenetworks" }}
-{{- $crdFin = append $crdFin "namespacenetworks/finalizers" }}
-{{- $crdStatus = append $crdStatus "namespacenetworks/status" }}
-{{- end }}
-{{- if $quota }}
-{{- $crdRW = append $crdRW "namespacequotas" }}
-{{- $crdFin = append $crdFin "namespacequotas/finalizers" }}
-{{- $crdStatus = append $crdStatus "namespacequotas/status" }}
-{{- end }}
-{{- if $queue }}
-{{- $crdRW = append $crdRW "namespacequeues" }}
-{{- $crdFin = append $crdFin "namespacequeues/finalizers" }}
-{{- $crdStatus = append $crdStatus "namespacequeues/status" }}
-{{- end }}
-{{- if or $ws $acc }}
-{{- $crdRW = append $crdRW "namespaceaccesses" }}
-{{- end }}
-{{- if $acc }}
-{{- $crdFin = append $crdFin "namespaceaccesses/finalizers" }}
-{{- $crdStatus = append $crdStatus "namespaceaccesses/status" }}
-{{- end }}
-{{- if or $ws $storage }}
-{{- $crdRW = append $crdRW "namespacestorages" }}
-{{- end }}
-{{- if $storage }}
-{{- $crdFin = append $crdFin "namespacestorages/finalizers" }}
-{{- $crdStatus = append $crdStatus "namespacestorages/status" }}
-{{- end }}
-{{- if and $rp (not $queue) }}
-# ResourcePool / Cohort projection watches NamespaceQueues read-only.
+{{- if and $rp (not $ws) }}
+# ResourcePool / Cohort projection watches Workspaces read-only.
 - apiGroups:
   - workspace.scclabs.dev
   resources:
-  - namespacequeues
+  - workspaces
   verbs:
   - get
   - list
@@ -465,7 +432,7 @@ rules:
   - watch
 {{- end }}
 {{- if $storage }}
-# NamespaceStorageReconciler manages tenant PVCs and reads PVs / StorageClasses.
+# Workspace storage stage manages tenant PVCs and reads PVs / StorageClasses.
 - apiGroups:
   - ""
   resources:
@@ -496,7 +463,7 @@ rules:
   - watch
 {{- end }}
 {{- if and $gatewayAPI $net }}
-# NamespaceNetworkReconciler projects ReferenceGrants when integrations.gatewayAPI is enabled.
+# Workspace network stage projects ReferenceGrants when integrations.gatewayAPI is enabled.
 - apiGroups:
   - gateway.networking.k8s.io
   resources:

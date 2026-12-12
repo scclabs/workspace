@@ -416,11 +416,17 @@ type ComputeConfig struct {
 	// DefaultHotSpareNodes configures the cluster default N+1 hot-spare reserve for pools
 	// in hardware families with guaranteed tenant quotas (defaults to 1 when omitted; set 0 to disable).
 	DefaultHotSpareNodes int32 `json:"defaultHotSpareNodes,omitempty"`
-	// OnDemandEnabled controls whether namespaces get an "ondemand" queue by default.
+	// ReservedEnabled controls whether namespaces with reserved quotas receive a "reserved" queue by default.
+	// Nil defaults to true; set false on pure elastic/tidal clusters.
+	ReservedEnabled *bool `json:"reservedEnabled,omitempty"`
+	// OnDemandEnabled controls whether namespaces get a post-paid "ondemand" queue by default.
 	// Nil defaults to true; set false on pure tidal/spot-only clusters.
 	OnDemandEnabled *bool `json:"ondemandEnabled,omitempty"`
-	// DefaultQueue selects the cluster-wide default LocalQueue ("ondemand" or "spot").
-	// Empty defaults to "ondemand" when OnDemandEnabled is true, or "spot" when false.
+	// SpotEnabled controls whether namespaces get a preemptible "spot" queue by default.
+	// Nil defaults to true.
+	SpotEnabled *bool `json:"spotEnabled,omitempty"`
+	// DefaultQueue selects the cluster-wide default LocalQueue ("reserved", "ondemand", or "spot").
+	// Empty defaults to "reserved" (when quotas are configured) -> "ondemand" -> "spot".
 	DefaultQueue string `json:"defaultQueue,omitempty"`
 	// DefaultTopologyLevels optionally sets cluster-wide default Kueue Topology node label
 	// keys (broadest to narrowest) applied to GPU ResourceFlavors without pool-level override.
@@ -429,9 +435,19 @@ type ComputeConfig struct {
 	EnableFairSharing *bool `json:"enableFairSharing,omitempty"`
 }
 
+// EffectiveReservedEnabled reports whether namespaces may receive a "reserved" queue by default.
+func (c ComputeConfig) EffectiveReservedEnabled() bool {
+	return c.ReservedEnabled == nil || *c.ReservedEnabled
+}
+
 // EffectiveOnDemandEnabled reports whether namespaces receive an "ondemand" queue by default.
 func (c ComputeConfig) EffectiveOnDemandEnabled() bool {
 	return c.OnDemandEnabled == nil || *c.OnDemandEnabled
+}
+
+// EffectiveSpotEnabled reports whether namespaces receive a "spot" queue by default.
+func (c ComputeConfig) EffectiveSpotEnabled() bool {
+	return c.SpotEnabled == nil || *c.SpotEnabled
 }
 
 // EffectiveFairSharingEnabled reports whether default Cohort FairSharing is enabled cluster-wide.
@@ -439,7 +455,7 @@ func (c ComputeConfig) EffectiveFairSharingEnabled() bool {
 	return c.EnableFairSharing != nil && *c.EnableFairSharing
 }
 
-// EffectiveDefaultQueue returns the cluster-wide default LocalQueue ("ondemand" or "spot").
+// EffectiveDefaultQueue returns the cluster-wide default LocalQueue ("reserved", "ondemand", or "spot").
 func (c ComputeConfig) EffectiveDefaultQueue() string {
 	if q := strings.TrimSpace(c.DefaultQueue); q != "" {
 		return q

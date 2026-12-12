@@ -27,6 +27,7 @@ func Merge(spec v1.WorkspaceSpec, defaults *v1.WorkspaceTemplateDefaults) v1.Wor
 	out.Network = mergeNetwork(out.Network, def.Network)
 	out.Quota = mergeQuota(out.Quota, def.Quota)
 	out.Compute = mergeCompute(out.Compute, def.Compute)
+	out.Storage = mergeStorage(out.Storage, def.Storage)
 	if len(out.StoragePools) == 0 && len(def.StoragePools) > 0 {
 		out.StoragePools = slices.Clone(def.StoragePools)
 	}
@@ -38,55 +39,83 @@ func Merge(spec v1.WorkspaceSpec, defaults *v1.WorkspaceTemplateDefaults) v1.Wor
 	return out
 }
 
-func mergeNetwork(dst v1.WorkspaceNetworkSpec, def *v1.WorkspaceNetworkSpec) v1.WorkspaceNetworkSpec {
+func mergeNetwork(dst, def *v1.WorkspaceNetworkSpec) *v1.WorkspaceNetworkSpec {
 	if def == nil {
 		return dst
 	}
-	dst.IsolateCrossWorkspace = boolOr(dst.IsolateCrossWorkspace, def.IsolateCrossWorkspace)
-	if len(dst.IngressAllowNamespaces) == 0 && len(def.IngressAllowNamespaces) > 0 {
-		dst.IngressAllowNamespaces = slices.Clone(def.IngressAllowNamespaces)
+	if dst == nil {
+		return def.DeepCopy()
 	}
-	if len(dst.EgressAllowNamespaces) == 0 && len(def.EgressAllowNamespaces) > 0 {
-		dst.EgressAllowNamespaces = slices.Clone(def.EgressAllowNamespaces)
+	out := dst.DeepCopy()
+	out.IsolateCrossWorkspace = boolOr(out.IsolateCrossWorkspace, def.IsolateCrossWorkspace)
+	if len(out.IngressAllowNamespaces) == 0 && len(def.IngressAllowNamespaces) > 0 {
+		out.IngressAllowNamespaces = slices.Clone(def.IngressAllowNamespaces)
 	}
-	if dst.EgressMode == "" {
-		dst.EgressMode = def.EgressMode
+	if len(out.EgressAllowNamespaces) == 0 && len(def.EgressAllowNamespaces) > 0 {
+		out.EgressAllowNamespaces = slices.Clone(def.EgressAllowNamespaces)
 	}
-	if len(dst.EgressAllowCIDRs) == 0 && len(def.EgressAllowCIDRs) > 0 {
-		dst.EgressAllowCIDRs = slices.Clone(def.EgressAllowCIDRs)
+	if out.EgressMode == "" {
+		out.EgressMode = def.EgressMode
 	}
-	if len(dst.EgressAllowDomains) == 0 && len(def.EgressAllowDomains) > 0 {
-		dst.EgressAllowDomains = slices.Clone(def.EgressAllowDomains)
+	if len(out.EgressAllowCIDRs) == 0 && len(def.EgressAllowCIDRs) > 0 {
+		out.EgressAllowCIDRs = slices.Clone(def.EgressAllowCIDRs)
 	}
-	if len(dst.EgressDenyCIDRs) == 0 && len(def.EgressDenyCIDRs) > 0 {
-		dst.EgressDenyCIDRs = slices.Clone(def.EgressDenyCIDRs)
+	if len(out.EgressAllowDomains) == 0 && len(def.EgressAllowDomains) > 0 {
+		out.EgressAllowDomains = slices.Clone(def.EgressAllowDomains)
 	}
-	if len(dst.EgressProfiles) == 0 && len(def.EgressProfiles) > 0 {
-		dst.EgressProfiles = slices.Clone(def.EgressProfiles)
+	if len(out.EgressDenyCIDRs) == 0 && len(def.EgressDenyCIDRs) > 0 {
+		out.EgressDenyCIDRs = slices.Clone(def.EgressDenyCIDRs)
 	}
-	dst.InjectProxy = boolOr(dst.InjectProxy, def.InjectProxy)
-	if dst.GatewayAccessMode == "" {
-		dst.GatewayAccessMode = def.GatewayAccessMode
+	if len(out.EgressProfiles) == 0 && len(def.EgressProfiles) > 0 {
+		out.EgressProfiles = slices.Clone(def.EgressProfiles)
 	}
-	return dst
+	out.InjectProxy = boolOr(out.InjectProxy, def.InjectProxy)
+	if out.GatewayAccessMode == "" {
+		out.GatewayAccessMode = def.GatewayAccessMode
+	}
+	return out
 }
 
-func mergeQuota(dst v1.WorkspaceQuota, def *v1.WorkspaceQuota) v1.WorkspaceQuota {
+func mergeQuota(dst, def *v1.WorkspaceQuota) *v1.WorkspaceQuota {
 	if def == nil {
 		return dst
 	}
-	if dst.MaxPods == 0 {
-		dst.MaxPods = def.MaxPods
+	if dst == nil {
+		return def.DeepCopy()
 	}
-	dst.MaxCPU = quantityOr(dst.MaxCPU, def.MaxCPU)
-	dst.MaxMemory = quantityOr(dst.MaxMemory, def.MaxMemory)
-	dst.MaxGPUs = int32Or(dst.MaxGPUs, def.MaxGPUs)
-	dst.MaxStorage = quantityOr(dst.MaxStorage, def.MaxStorage)
-	if len(dst.StorageClasses) == 0 && len(def.StorageClasses) > 0 {
-		dst.StorageClasses = slices.Clone(def.StorageClasses)
+	out := dst.DeepCopy()
+	if out.MaxPods == 0 {
+		out.MaxPods = def.MaxPods
 	}
-	dst.LimitRange = mergeLimitRange(dst.LimitRange, def.LimitRange)
-	return dst
+	out.MaxCPU = quantityOr(out.MaxCPU, def.MaxCPU)
+	out.MaxMemory = quantityOr(out.MaxMemory, def.MaxMemory)
+	out.MaxGPUs = int32Or(out.MaxGPUs, def.MaxGPUs)
+	out.MaxStorage = quantityOr(out.MaxStorage, def.MaxStorage)
+	if len(out.StorageClasses) == 0 && len(def.StorageClasses) > 0 {
+		out.StorageClasses = slices.Clone(def.StorageClasses)
+	}
+	out.LimitRange = mergeLimitRange(out.LimitRange, def.LimitRange)
+	return out
+}
+
+func mergeStorage(dst, def *v1.WorkspaceStorageSpec) *v1.WorkspaceStorageSpec {
+	if def == nil {
+		return dst
+	}
+	if dst == nil {
+		return def.DeepCopy()
+	}
+	out := dst.DeepCopy()
+	if len(out.StoragePools) == 0 && len(def.StoragePools) > 0 {
+		out.StoragePools = slices.Clone(def.StoragePools)
+	}
+	if len(out.Volumes) == 0 && len(def.Volumes) > 0 {
+		out.Volumes = slices.Clone(def.Volumes)
+	}
+	if len(out.SharedDatasets) == 0 && len(def.SharedDatasets) > 0 {
+		out.SharedDatasets = slices.Clone(def.SharedDatasets)
+	}
+	return out
 }
 
 func mergeLimitRange(dst, def *v1.ContainerLimitRange) *v1.ContainerLimitRange {
@@ -123,22 +152,36 @@ func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
 	if out.InstanceTypePolicy == "" {
 		out.InstanceTypePolicy = def.InstanceTypePolicy
 	}
-	out.OnDemandEnabled = boolOr(out.OnDemandEnabled, def.OnDemandEnabled)
 	out.FairSharingWeight = int32Or(out.FairSharingWeight, def.FairSharingWeight)
 	if out.Cohort == "" {
 		out.Cohort = def.Cohort
 	}
 	out.MaxExecutionTime = durationOr(out.MaxExecutionTime, def.MaxExecutionTime)
-	if len(out.Guarantees) == 0 && len(def.Guarantees) > 0 {
-		out.Guarantees = slices.Clone(def.Guarantees)
-	}
-	out.Spot = mergeSpot(out.Spot, def.Spot)
+	out.Reserved = mergeReserved(out.Reserved, def.Reserved)
+	out.OnDemand = mergeElastic(out.OnDemand, def.OnDemand)
+	out.Spot = mergeElastic(out.Spot, def.Spot)
 	out.DefaultJobTTLSecondsAfterFinished = int32Or(
 		out.DefaultJobTTLSecondsAfterFinished, def.DefaultJobTTLSecondsAfterFinished)
 	return out
 }
 
-func mergeSpot(dst, def *v1.WorkspaceSpotQuota) *v1.WorkspaceSpotQuota {
+func mergeReserved(dst, def *v1.WorkspaceReservedQueueSpec) *v1.WorkspaceReservedQueueSpec {
+	if def == nil {
+		return dst
+	}
+	if dst == nil {
+		return def.DeepCopy()
+	}
+	out := dst.DeepCopy()
+	out.Enabled = boolOr(out.Enabled, def.Enabled)
+	out.MaxExecutionTime = durationOr(out.MaxExecutionTime, def.MaxExecutionTime)
+	if len(out.Quotas) == 0 && len(def.Quotas) > 0 {
+		out.Quotas = slices.Clone(def.Quotas)
+	}
+	return out
+}
+
+func mergeElastic(dst, def *v1.WorkspaceElasticQueueSpec) *v1.WorkspaceElasticQueueSpec {
 	if def == nil {
 		return dst
 	}

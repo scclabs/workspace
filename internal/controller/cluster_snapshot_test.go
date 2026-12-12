@@ -187,16 +187,20 @@ func TestClusterStateIndexQueueGuarantees(t *testing.T) {
 	now := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 	idx.Now = func() time.Time { return now }
 
-	nq := &v1.NamespaceQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Namespace: "workspace-a"},
-		Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-			Guarantees: []v1.WorkspaceComputeQuota{
-				{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8},
-				{GPUModel: "l40s", GuaranteedGPUs: 4},
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{
+						{GPUModel: "h800", RDMA: true, GPUs: 8},
+						{GPUModel: "l40s", GPUs: 4},
+					},
+				},
 			},
-		}},
+		},
 	}
-	idx.UpsertQueue(nq)
+	idx.UpsertWorkspace(ws)
 
 	fam, ok := idx.FamilyCapacity("h800-rdma")
 	if !ok || fam.GuaranteedGPU != 8 || fam.Queues != 1 || fam.Nodes != 0 {
@@ -210,8 +214,8 @@ func TestClusterStateIndexQueueGuarantees(t *testing.T) {
 	}
 
 	// Updating replaces instead of accumulating.
-	nq.Spec.Guarantees = []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 16}}
-	idx.UpsertQueue(nq)
+	ws.Spec.Compute.Reserved.Quotas = []v1.WorkspaceReservedQuota{{GPUModel: "h800", RDMA: true, GPUs: 16}}
+	idx.UpsertWorkspace(ws)
 	if fam, _ := idx.FamilyCapacity("h800-rdma"); fam.GuaranteedGPU != 16 || fam.Queues != 1 {
 		t.Fatalf("expected replaced guarantees, got %+v", fam)
 	}
@@ -219,14 +223,14 @@ func TestClusterStateIndexQueueGuarantees(t *testing.T) {
 		t.Fatalf("expected l40s family dropped with no nodes/queues, got %+v", l40s)
 	}
 
-	idx.DeleteQueue("workspace-a", "team-a")
+	idx.DeleteQueue("", "team-a")
 	if _, ok := idx.FamilyCapacity("h800-rdma"); ok {
 		t.Fatalf("expected h800-rdma family dropped after queue deletion")
 	}
 
-	// A queue already marked for deletion is treated as removed.
-	nq.DeletionTimestamp = &metav1.Time{Time: now}
-	idx.UpsertQueue(nq)
+	// A workspace already marked for deletion is treated as removed.
+	ws.DeletionTimestamp = &metav1.Time{Time: now}
+	idx.UpsertWorkspace(ws)
 	if idx.Snapshot().QueueCount() != 0 {
 		t.Fatalf("expected deleting queue ignored, got %d", idx.Snapshot().QueueCount())
 	}
@@ -285,15 +289,17 @@ func TestClusterStateIndexConcurrentAccess(t *testing.T) {
 					idx.DeleteNode(name)
 				}
 				if r%7 == 0 {
-					idx.UpsertQueue(&v1.NamespaceQueue{
-						ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("q-%d", w), Namespace: "workspace-a"},
-						Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-							Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: int32(r % 8)}},
+					idx.UpsertWorkspace(&v1.Workspace{
+						ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("q-%d", w)},
+						Spec: v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{
+							Reserved: &v1.WorkspaceReservedQueueSpec{
+								Quotas: []v1.WorkspaceReservedQuota{{GPUModel: "h800", RDMA: true, GPUs: int32(r % 8)}},
+							},
 						}},
 					})
 				}
 				if r%11 == 0 {
-					idx.DeleteQueue("workspace-a", fmt.Sprintf("q-%d", w))
+					idx.DeleteQueue("", fmt.Sprintf("q-%d", w))
 				}
 			}
 		}(w)
@@ -374,12 +380,14 @@ func BenchmarkClusterSnapshot_10kNodes_1kQueues(b *testing.B) {
 		)
 	}
 	for i := range 1000 {
-		idx.UpsertQueue(&v1.NamespaceQueue{
-			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("queue-%04d", i), Namespace: "workspace-a"},
-			Spec: v1.NamespaceQueueSpec{WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{
-					{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8},
-					{GPUModel: "b200", RDMA: true, GuaranteedGPUs: 16},
+		idx.UpsertWorkspace(&v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("queue-%04d", i)},
+			Spec: v1.WorkspaceSpec{Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{
+						{GPUModel: "h800", RDMA: true, GPUs: 8},
+						{GPUModel: "b200", RDMA: true, GPUs: 16},
+					},
 				},
 			}},
 		})

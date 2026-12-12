@@ -53,10 +53,20 @@ func fullDefaults(t *testing.T) *v1.WorkspaceTemplateDefaults {
 			},
 		},
 		Compute: &v1.WorkspaceComputeSpec{
-			DefaultQueue:       "ondemand",
+			DefaultQueue:       "reserved",
 			InstanceTypePolicy: v1.InstanceTypePolicyStrict,
 			MaxExecutionTime:   ptrDuration(72 * time.Hour),
-			Spot: &v1.WorkspaceSpotQuota{
+			Reserved: &v1.WorkspaceReservedQueueSpec{
+				Enabled: new(true),
+				Quotas: []v1.WorkspaceReservedQuota{
+					{GPUModel: "h800", RDMA: true, GPUs: 8},
+				},
+			},
+			OnDemand: &v1.WorkspaceElasticQueueSpec{
+				Enabled:          new(true),
+				MaxExecutionTime: ptrDuration(48 * time.Hour),
+			},
+			Spot: &v1.WorkspaceElasticQueueSpec{
 				Enabled:          new(true),
 				MaxExecutionTime: ptrDuration(24 * time.Hour),
 			},
@@ -74,7 +84,7 @@ func fullDefaults(t *testing.T) *v1.WorkspaceTemplateDefaults {
 func TestMergeNilDefaultsReturnsCopy(t *testing.T) {
 	spec := v1.WorkspaceSpec{
 		DisplayName: "team-a",
-		Network:     v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
+		Network:     &v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
 	}
 	got := Merge(spec, nil)
 	if !equality.Semantic.DeepEqual(got, spec) {
@@ -105,8 +115,14 @@ func TestMergeInheritsUnsetWorkspaceFields(t *testing.T) {
 	if got.Quota.LimitRange == nil || got.Quota.LimitRange.DefaultCPU.Cmp(resource.MustParse("500m")) != 0 {
 		t.Errorf("Quota.LimitRange.DefaultCPU = %v, want 500m", got.Quota.LimitRange)
 	}
-	if got.Compute == nil || got.Compute.DefaultQueue != "ondemand" {
+	if got.Compute == nil || got.Compute.DefaultQueue != "reserved" {
 		t.Fatalf("Compute = %+v, want template compute", got.Compute)
+	}
+	if got.Compute.Reserved == nil || len(got.Compute.Reserved.Quotas) != 1 || got.Compute.Reserved.Quotas[0].GPUs != 8 {
+		t.Errorf("Compute.Reserved = %+v, want inherited reserved quotas", got.Compute.Reserved)
+	}
+	if got.Compute.OnDemand == nil || got.Compute.OnDemand.Enabled == nil || !*got.Compute.OnDemand.Enabled {
+		t.Errorf("Compute.OnDemand = %+v, want enabled", got.Compute.OnDemand)
 	}
 	if got.Compute.MaxExecutionTime == nil || got.Compute.MaxExecutionTime.Duration != 72*time.Hour {
 		t.Errorf("Compute.MaxExecutionTime = %v", got.Compute.MaxExecutionTime)
@@ -132,12 +148,12 @@ func TestMergeInheritsUnsetWorkspaceFields(t *testing.T) {
 func TestMergeWorkspaceFieldsWin(t *testing.T) {
 	def := fullDefaults(t)
 	spec := v1.WorkspaceSpec{
-		Network: v1.WorkspaceNetworkSpec{
+		Network: &v1.WorkspaceNetworkSpec{
 			IsolateCrossWorkspace: new(false),
 			EgressMode:            v1.EgressModeDenyAll,
 			EgressAllowCIDRs:      []string{"10.0.0.0/8"},
 		},
-		Quota: v1.WorkspaceQuota{
+		Quota: &v1.WorkspaceQuota{
 			MaxPods: 10,
 			LimitRange: &v1.ContainerLimitRange{
 				MaxCPU: mustQuantity(t, "4"),
@@ -145,7 +161,7 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 		},
 		Compute: &v1.WorkspaceComputeSpec{
 			DefaultQueue:     "spot",
-			Spot:             &v1.WorkspaceSpotQuota{Enabled: new(false)},
+			Spot:             &v1.WorkspaceElasticQueueSpec{Enabled: new(false)},
 			MaxExecutionTime: ptrDuration(time.Hour),
 		},
 		StoragePools:       []string{"own-class"},
@@ -204,9 +220,9 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 func TestMergeDoesNotMutateInputs(t *testing.T) {
 	def := fullDefaults(t)
 	spec := v1.WorkspaceSpec{
-		Quota:   v1.WorkspaceQuota{MaxPods: 0, LimitRange: &v1.ContainerLimitRange{MaxMemory: mustQuantity(t, "8Gi")}},
-		Compute: &v1.WorkspaceComputeSpec{Spot: &v1.WorkspaceSpotQuota{}},
-		Network: v1.WorkspaceNetworkSpec{EgressAllowDomains: []string{"corp.example.com"}},
+		Quota:   &v1.WorkspaceQuota{MaxPods: 0, LimitRange: &v1.ContainerLimitRange{MaxMemory: mustQuantity(t, "8Gi")}},
+		Compute: &v1.WorkspaceComputeSpec{Spot: &v1.WorkspaceElasticQueueSpec{}},
+		Network: &v1.WorkspaceNetworkSpec{EgressAllowDomains: []string{"corp.example.com"}},
 	}
 	defCopy := def.DeepCopy()
 	specCopy := spec.DeepCopy()
@@ -249,7 +265,7 @@ func TestMergeDeterministic(t *testing.T) {
 
 func TestMergeZeroValueDefaultsKeepsSpec(t *testing.T) {
 	spec := v1.WorkspaceSpec{
-		Quota: v1.WorkspaceQuota{MaxPods: 5},
+		Quota: &v1.WorkspaceQuota{MaxPods: 5},
 	}
 	got := Merge(spec, &v1.WorkspaceTemplateDefaults{})
 	if got.Quota.MaxPods != 5 {

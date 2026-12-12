@@ -105,7 +105,7 @@ func (s *Service) Simulate(ctx context.Context, opts SimulateOptions) error {
 	}
 }
 
-// ComputeSimulation snapshots ResourcePools and NamespaceQueues, then projects
+// ComputeSimulation snapshots ResourcePools and Workspaces, then projects
 // the root cohort accounting before and after applying the requested change.
 func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (*SimulateReport, error) {
 	wsName := strings.TrimSpace(opts.Workspace)
@@ -137,38 +137,29 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	if err := ctrlClient.List(ctx, &poolList); err != nil && !meta.IsNoMatchError(err) {
 		return nil, fmt.Errorf("list ResourcePools: %w", err)
 	}
-	var queueList v1.NamespaceQueueList
-	if err := ctrlClient.List(ctx, &queueList); err != nil && !meta.IsNoMatchError(err) {
-		return nil, fmt.Errorf("list NamespaceQueues: %w", err)
+	var wsList v1.WorkspaceList
+	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
+		return nil, fmt.Errorf("list Workspaces: %w", err)
 	}
 
 	idx := -1
-	for i := range queueList.Items {
-		if queueList.Items[i].Name == namespace {
+	for i := range wsList.Items {
+		if wsList.Items[i].Name == ws.Name {
 			idx = i
 			break
 		}
 	}
-	existingQueue := idx >= 0
-	queue := v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: namespace, Namespace: namespace}}
-	if existingQueue {
-		queue = *queueList.Items[idx].DeepCopy()
-	}
+	existingQueue := ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil
 
-	baselineQueues := queueList.Items
-	if !existingQueue {
-		baselineQueues = append(slices.Clone(queueList.Items), queue)
-	}
-
-	gpuModel, err := resolveSimulatedGPUModel(opts, &queue, poolList.Items)
+	gpuModel, err := resolveSimulatedGPUModel(opts, ws, poolList.Items)
 	if err != nil {
 		return nil, err
 	}
 
 	guaranteed := opts.Guaranteed
 	if !opts.GuaranteedSet {
-		if g, ok := findQueueGuarantee(&queue, gpuModel, opts.RDMA); ok {
-			guaranteed = g.GuaranteedGPUs
+		if g, ok := findWorkspaceReservedQuota(ws, gpuModel, opts.RDMA); ok {
+			guaranteed = g.GPUs
 		}
 	}
 
@@ -177,22 +168,22 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 		ComputeConfig:        cfg.Compute,
 		GPUResources:         cfg.GPU.ResourceNames,
 	}
-	before := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolList.Items, baselineQueues)
+	before := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolList.Items, wsList.Items)
 
-	changed := simulateQueue(s.Clients, &queue, gpuModel, opts.RDMA, guaranteed)
-	afterQueues := slices.Clone(queueList.Items)
-	if existingQueue {
-		afterQueues[idx] = changed
+	changed := simulateWorkspace(ws, gpuModel, opts.RDMA, guaranteed)
+	afterWS := slices.Clone(wsList.Items)
+	if idx >= 0 {
+		afterWS[idx] = changed
 	} else {
-		afterQueues = append(afterQueues, changed)
+		afterWS = append(afterWS, changed)
 	}
-	after := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolList.Items, afterQueues)
+	after := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolList.Items, afterWS)
 
 	flavorName := naming.FlavorName(gpuModel, opts.RDMA)
 	report := &SimulateReport{
 		Workspace:      ws.Name,
 		Namespace:      namespace,
-		Queue:          namespace,
+		Queue:          naming.ReservedQueueName,
 		QueueExisting:  existingQueue,
 		GPUModel:       gpuModel,
 		RDMA:           opts.RDMA,
@@ -201,7 +192,7 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 		After:          simulateSnapshot(after, flavorName),
 	}
 	report.Changes = simulateChanges(report.Before.TargetFlavor, report.After.TargetFlavor)
-	report.Warnings = simulateWarnings(ws, queue, existingQueue, guaranteed, report)
+	report.Warnings = simulateWarnings(ws, existingQueue, guaranteed, report)
 	return report, nil
 }
 
@@ -221,17 +212,19 @@ func workspaceTargetNamespace(ws *v1.Workspace) string {
 }
 
 // resolveSimulatedGPUModel picks the simulated family from flags, the existing
-// queue guarantees, or the first GPU ResourcePool.
-func resolveSimulatedGPUModel(opts SimulateOptions, queue *v1.NamespaceQueue, pools []v1.ResourcePool) (string, error) {
+// reserved quotas, or the first GPU ResourcePool.
+func resolveSimulatedGPUModel(opts SimulateOptions, ws *v1.Workspace, pools []v1.ResourcePool) (string, error) {
 	if raw := strings.TrimSpace(opts.GPUModel); raw != "" {
 		if strings.EqualFold(raw, naming.GPUModelCPU) {
 			return naming.GPUModelCPU, nil
 		}
 		return naming.GPUSlug(raw), nil
 	}
-	for _, g := range queue.Spec.Guarantees {
-		if g.RDMA == opts.RDMA {
-			return normalizeSimulatedGPUModel(g.GPUModel), nil
+	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil {
+		for _, g := range ws.Spec.Compute.Reserved.Quotas {
+			if g.RDMA == opts.RDMA {
+				return normalizeSimulatedGPUModel(g.GPUModel), nil
+			}
 		}
 	}
 	for i := range pools {
@@ -240,7 +233,7 @@ func resolveSimulatedGPUModel(opts SimulateOptions, queue *v1.NamespaceQueue, po
 			return model, nil
 		}
 	}
-	return "", fmt.Errorf("cannot infer the GPU family: pass --gpu-model (no ResourcePool or guarantee declares one)")
+	return "", fmt.Errorf("cannot infer the GPU family: pass --gpu-model (no ResourcePool or reserved quota declares one)")
 }
 
 // normalizeSimulatedGPUModel mirrors capacity's family normalization.
@@ -252,24 +245,33 @@ func normalizeSimulatedGPUModel(model string) string {
 	return naming.GPUSlug(s)
 }
 
-// findQueueGuarantee returns the guarantee matching one hardware family.
-func findQueueGuarantee(queue *v1.NamespaceQueue, gpuModel string, rdma bool) (v1.WorkspaceComputeQuota, bool) {
-	for _, g := range queue.Spec.Guarantees {
+// findWorkspaceReservedQuota returns the reserved quota matching one hardware family.
+func findWorkspaceReservedQuota(ws *v1.Workspace, gpuModel string, rdma bool) (v1.WorkspaceReservedQuota, bool) {
+	if ws == nil || ws.Spec.Compute == nil || ws.Spec.Compute.Reserved == nil {
+		return v1.WorkspaceReservedQuota{}, false
+	}
+	for _, g := range ws.Spec.Compute.Reserved.Quotas {
 		if normalizeSimulatedGPUModel(g.GPUModel) == gpuModel && g.RDMA == rdma {
 			return g, true
 		}
 	}
-	return v1.WorkspaceComputeQuota{}, false
+	return v1.WorkspaceReservedQuota{}, false
 }
 
-// simulateQueue returns a copy of queue with the target family guarantee set.
-func simulateQueue(_ *Clients, queue *v1.NamespaceQueue, gpuModel string, rdma bool, guaranteed int32) v1.NamespaceQueue {
-	out := *queue.DeepCopy()
+// simulateWorkspace returns a copy of ws with the target family reserved quota set.
+func simulateWorkspace(ws *v1.Workspace, gpuModel string, rdma bool, guaranteed int32) v1.Workspace {
+	out := *ws.DeepCopy()
+	if out.Spec.Compute == nil {
+		out.Spec.Compute = &v1.WorkspaceComputeSpec{}
+	}
+	if out.Spec.Compute.Reserved == nil {
+		out.Spec.Compute.Reserved = &v1.WorkspaceReservedQueueSpec{}
+	}
 	replaced := false
-	for i := range out.Spec.Guarantees {
-		g := &out.Spec.Guarantees[i]
+	for i := range out.Spec.Compute.Reserved.Quotas {
+		g := &out.Spec.Compute.Reserved.Quotas[i]
 		if normalizeSimulatedGPUModel(g.GPUModel) == gpuModel && g.RDMA == rdma {
-			g.GuaranteedGPUs = guaranteed
+			g.GPUs = guaranteed
 			if g.GPUModel == "" {
 				g.GPUModel = gpuModel
 			}
@@ -277,16 +279,11 @@ func simulateQueue(_ *Clients, queue *v1.NamespaceQueue, gpuModel string, rdma b
 		}
 	}
 	if !replaced {
-		out.Spec.Guarantees = append(out.Spec.Guarantees, v1.WorkspaceComputeQuota{
-			GPUModel:       gpuModel,
-			RDMA:           rdma,
-			GuaranteedGPUs: guaranteed,
+		out.Spec.Compute.Reserved.Quotas = append(out.Spec.Compute.Reserved.Quotas, v1.WorkspaceReservedQuota{
+			GPUModel: gpuModel,
+			RDMA:     rdma,
+			GPUs:     guaranteed,
 		})
-	}
-	// A simulated queue must be projected as active on-demand capacity.
-	if out.Spec.OnDemandEnabled == nil {
-		enabled := true
-		out.Spec.OnDemandEnabled = &enabled
 	}
 	out.Status.Conditions = nil
 	return out
@@ -352,11 +349,11 @@ func simulateChanges(before, after *SimulateFlavor) []SimulateChange {
 }
 
 // simulateWarnings explains phase transitions and evaluation caveats.
-func simulateWarnings(ws *v1.Workspace, queue v1.NamespaceQueue, existing bool, guaranteed int32, report *SimulateReport) []string {
+func simulateWarnings(ws *v1.Workspace, existing bool, guaranteed int32, report *SimulateReport) []string {
 	var warnings []string
 	if !existing {
 		warnings = append(warnings, fmt.Sprintf(
-			"NamespaceQueue %q not found; the change is simulated as a new on-demand queue", queue.Name))
+			"Workspace %q has no reserved quota yet; the change is simulated as a new reserved queue", ws.Name))
 	}
 	if isWorkspaceEffectivelySuspended(ws) {
 		warnings = append(warnings, fmt.Sprintf(

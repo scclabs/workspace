@@ -157,7 +157,17 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 
 		// Install minimal DevBox CRD so devbox-policy and devbox-hardening-policy execute live.
 		devboxCRD = minimalDevBoxCRD()
-		Expect(k8sClient.Create(ctx, devboxCRD)).To(Succeed())
+		Eventually(func() error {
+			err := k8sClient.Create(ctx, devboxCRD.DeepCopy())
+			if apierrors.IsAlreadyExists(err) {
+				cur := &unstructured.Unstructured{}
+				cur.SetGroupVersionKind(devboxCRD.GroupVersionKind())
+				if getErr := k8sClient.Get(ctx, types.NamespacedName{Name: devboxCRD.GetName()}, cur); getErr == nil && cur.GetDeletionTimestamp().IsZero() {
+					return nil
+				}
+			}
+			return err
+		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
 		DeferCleanup(func() {
 			if devboxCRD != nil {
 				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, devboxCRD))
@@ -777,33 +787,6 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(tier1Cli.Create(ctx, plain)).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, plain)) })
-
-		// Tier 1 cannot attach NamespaceQueue to reserved or companion build namespaces.
-		for _, badNS := range []string{"kueue-system", "vap-tier1-plain-target-build"} {
-			err := tier1Cli.Create(ctx, &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: badNS}})
-			Expect(err).To(Satisfy(apierrors.IsForbidden))
-			Expect(err.Error()).To(ContainSubstring("workspace-modular-scope-policy"))
-		}
-
-		// Tier 1 cannot directly create, update, or delete Workspace-owned composite child CRs.
-		ownedNQ := &v1.NamespaceQueue{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "vap-tier1-plain-target",
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: v1.GroupVersion.String(),
-					Kind:       naming.OwnerKindWorkspace,
-					Name:       plain.Name,
-					UID:        plain.UID,
-					Controller: new(true),
-				}},
-			},
-		}
-		Expect(k8sClient.Create(ctx, ownedNQ)).To(Succeed())
-		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ownedNQ)) })
-
-		delErr := tier1Cli.Delete(ctx, ownedNQ)
-		Expect(delErr).To(Satisfy(apierrors.IsForbidden))
-		Expect(delErr.Error()).To(ContainSubstring("workspace-modular-scope-policy"))
 
 		// Without webhook, tenant-policy and workload-queue-policy still block high-priority classes in spot queue.
 		badSpotPod := &corev1.Pod{

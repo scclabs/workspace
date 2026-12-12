@@ -41,14 +41,12 @@ func TestResolveEgressProfilesMergesAndDeduplicates(t *testing.T) {
 			NoProxy:   ".svc,.cluster.local",
 		},
 	}}}
-	spec := v1.NamespaceNetworkSpec{
-		WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
-			EgressMode:         v1.EgressModeAllowlist,
-			EgressAllowDomains: []string{"internal.example.com", "pypi.org"},
-			EgressAllowCIDRs:   []string{"192.0.2.0/24"},
-			EgressProfiles:     []string{"pypi", "huggingface", "corp-proxy"},
-			InjectProxy:        new(true),
-		},
+	spec := v1.WorkspaceNetworkSpec{
+		EgressMode:         v1.EgressModeAllowlist,
+		EgressAllowDomains: []string{"internal.example.com", "pypi.org"},
+		EgressAllowCIDRs:   []string{"192.0.2.0/24"},
+		EgressProfiles:     []string{"pypi", "huggingface", "corp-proxy"},
+		InjectProxy:        new(true),
 	}
 
 	res := resolveEgressProfiles(spec, cfg.Network.EgressProfiles)
@@ -74,9 +72,9 @@ func TestResolveEgressProfilesMergesAndDeduplicates(t *testing.T) {
 }
 
 func TestResolveEgressProfilesUnknown(t *testing.T) {
-	spec := v1.NamespaceNetworkSpec{WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
+	spec := v1.WorkspaceNetworkSpec{
 		EgressProfiles: []string{"missing", "pypi", "missing"},
-	}}
+	}
 	res := resolveEgressProfiles(spec, map[string]platform.EgressProfile{"pypi": {Domains: []string{"pypi.org"}}})
 	if !slices.Equal(res.Unknown, []string{"missing"}) {
 		t.Fatalf("unknown = %v, want [missing]", res.Unknown)
@@ -84,9 +82,9 @@ func TestResolveEgressProfilesUnknown(t *testing.T) {
 }
 
 func TestResolveEgressProfilesNoProfilesIsNoop(t *testing.T) {
-	spec := v1.NamespaceNetworkSpec{WorkspaceNetworkSpec: v1.WorkspaceNetworkSpec{
+	spec := v1.WorkspaceNetworkSpec{
 		EgressAllowDomains: []string{"b.example.com", "a.example.com"},
-	}}
+	}
 	res := resolveEgressProfiles(spec, nil)
 	if !slices.Equal(res.Network.EgressAllowDomains, spec.EgressAllowDomains) {
 		t.Fatalf("domains mutated without profiles: %v", res.Network.EgressAllowDomains)

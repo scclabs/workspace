@@ -20,22 +20,20 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
-	"github.com/scclabs/workspace/pkg/platform"
 )
 
 // ensureDefaultServiceAccount disables automountServiceAccountToken on the
@@ -158,116 +156,58 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 	return subjects, nil
 }
 
-// finalizeAccessWhenDisabled cleans up Workspace-owned NamespaceAccess CRs and
-// LabelAccessNamespace identities when the NamespaceAccess controller is disabled
-// so Workspace deletion neither deadlocks on NamespaceAccess finalizers nor leaks
-// active tenant ServiceAccounts/RoleBindings.
-func (r *WorkspaceReconciler) finalizeAccessWhenDisabled(
-	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string, nsOwned bool,
-) error {
-	na := &v1.NamespaceAccess{}
-	naErr := r.Get(ctx, types.NamespacedName{Name: ns}, na)
-	if naErr != nil && !apierrors.IsNotFound(naErr) && !meta.IsNoMatchError(naErr) {
-		return naErr
-	}
-	naOwned := naErr == nil && ownedByWorkspace(na, ws.Name)
-	if naOwned && na.Annotations[naming.AnnotationPreExistingChild] == valueTrue {
-		// Pre-existing standalone NamespaceAccess will be detached without revoking its accounts.
-		return nil
-	}
-
-	accountsNS := r.accountsNamespace()
-	if !isReservedOrSystemNamespace(ns, r.platformNamespace(), accountsNS, r.managersNamespace(), cfg) && (nsOwned || naOwned) {
-		if err := r.cleanupNamespaceAccessIdentities(ctx, ws.Name, accountsNS, ns, nsOwned); err != nil {
-			return err
-		}
-	}
-	if !naOwned {
-		return nil
-	}
-	if controllerutil.ContainsFinalizer(na, naming.FinalizerNamespaceAccess) {
-		controllerutil.RemoveFinalizer(na, naming.FinalizerNamespaceAccess)
-		if err := client.IgnoreNotFound(r.Update(ctx, na)); err != nil {
-			return err
-		}
-	}
-	return client.IgnoreNotFound(r.Delete(ctx, na))
-}
-
-func (r *WorkspaceReconciler) cleanupNamespaceAccessIdentities(
-	ctx context.Context, wsName, accountsNS, ns string, nsOwned bool,
-) error {
-	reader := r.apiReader()
-	match := client.MatchingLabels{
-		naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
-		naming.LabelAccessNamespace: ns,
-	}
-	saList := &corev1.ServiceAccountList{}
-	if err := reader.List(ctx, saList, client.InNamespace(accountsNS), match); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
-		return err
-	}
-	for i := range saList.Items {
-		sa := &saList.Items[i]
-		if !namespaceAccessOwned(sa.Labels, ns) {
-			continue
-		}
-		if err := r.Delete(ctx, sa); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
-			return err
-		}
-	}
-	if err := r.cleanupNamespaceAccessIssuerRBAC(ctx, reader, accountsNS, ns); err != nil {
-		return err
-	}
-	if !nsOwned {
-		return nil
-	}
-	return r.cleanupNamespaceAccessRoleBindings(ctx, reader, wsName, ns, match)
-}
-
-func (r *WorkspaceReconciler) cleanupNamespaceAccessIssuerRBAC(
-	ctx context.Context, reader client.Reader, accountsNS, ns string,
-) error {
-	issuerName := naming.NamespaceIssuerRoleName(ns)
-	if issuerName == "" {
-		return nil
-	}
-	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}} {
-		err := reader.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: issuerName}, obj)
-		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if !namespaceAccessOwned(obj.GetLabels(), ns) {
-			continue
-		}
-		if delErr := r.Delete(ctx, obj); delErr != nil && !apierrors.IsNotFound(delErr) && !apierrors.IsForbidden(delErr) {
-			return delErr
-		}
-	}
-	return nil
-}
-
-func (r *WorkspaceReconciler) cleanupNamespaceAccessRoleBindings(
-	ctx context.Context, reader client.Reader, wsName, ns string, match client.MatchingLabels,
-) error {
+// reconcileRoleBindingLifecycle enforces per-RoleBinding workspace.scclabs.dev/expires-at TTLs
+// and freezes tenant RoleBindings when an expired Workspace sets lifecycle.freezeAccessOnExpiry=true.
+func (r *WorkspaceReconciler) reconcileRoleBindingLifecycle(
+	ctx context.Context, ws *v1.Workspace, ns string, accessFrozen bool,
+) (time.Duration, error) {
 	rbList := &rbacv1.RoleBindingList{}
-	if err := reader.List(ctx, rbList, client.InNamespace(ns), match); err != nil && !apierrors.IsNotFound(err) {
-		return err
+	if err := r.List(ctx, rbList,
+		client.InNamespace(ns),
+		client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy},
+	); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, err
 	}
+	now := r.now()
+	var nextRequeue time.Duration
 	for i := range rbList.Items {
 		rb := &rbList.Items[i]
-		if !namespaceAccessOwned(rb.Labels, ns) {
+		if rb.Name == naming.PlatformManagersRoleBindingName || !rb.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
-			logf.FromContext(ctx).Error(err, "Failed to delete NamespaceAccess RoleBinding during Workspace finalize",
-				"workspace", wsName, "namespace", ns, "roleBinding", rb.Name)
-			return err
+		if accessFrozen {
+			if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+				return 0, err
+			}
+			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessFrozen", "Freeze",
+				"Removed tenant RoleBinding %s/%s due to Workspace expiry", ns, rb.Name)
+			continue
+		}
+		expRaw := strings.TrimSpace(rb.Annotations[naming.AnnotationExpiresAt])
+		if expRaw == "" {
+			continue
+		}
+		expTime, err := time.Parse(time.RFC3339, expRaw)
+		if err != nil {
+			continue
+		}
+		if !now.Before(expTime) {
+			if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+				return 0, err
+			}
+			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessExpired", "Expire",
+				"Removed expired tenant RoleBinding %s/%s (expired at %s)", ns, rb.Name, expRaw)
+			continue
+		}
+		rem := expTime.Sub(now)
+		if nextRequeue == 0 || rem < nextRequeue {
+			nextRequeue = rem
 		}
 	}
-	return nil
+	return nextRequeue, nil
 }
 
 // finalizeIdentity deletes all tenant ServiceAccounts scoped to ws in accountsNamespace

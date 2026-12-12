@@ -30,6 +30,8 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -43,6 +45,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/access"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -324,15 +327,17 @@ func TestCapacityDashboardReadyDegradedOversubscribed(t *testing.T) {
 			TotalGPU:         4,
 		},
 	}
-	nq := &v1.NamespaceQueue{
+	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{
-					GPUModel:       "h800",
-					RDMA:           true,
-					GuaranteedGPUs: 8,
-				}},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{
+						GPUModel: "h800",
+						RDMA:     true,
+						GPUs:     8,
+					}},
+				},
 			},
 		},
 	}
@@ -344,7 +349,7 @@ func TestCapacityDashboardReadyDegradedOversubscribed(t *testing.T) {
 		makeComputeNode("gpu-3", "h800", true, 8, true),
 		makeComputeNode("rtx-1", "5090", false, 4, true),
 	}
-	svc, kube, ctrlCl, outBuf, _ := newFullTestService(t, kubeObjs, []ctrlclient.Object{h800Pool, rtxPool, nq})
+	svc, kube, ctrlCl, outBuf, _ := newFullTestService(t, kubeObjs, []ctrlclient.Object{h800Pool, rtxPool, ws})
 
 	// Ready case: 24 schedulable - 8 hotSpare - 8 reserved = 8 sellable / 8 elastic.
 	if err := svc.Capacity(ctx, CapacityOptions{}); err != nil {
@@ -408,13 +413,13 @@ func TestCapacityDashboardReadyDegradedOversubscribed(t *testing.T) {
 	}
 
 	// Oversubscribed case: raise guarantee above 8 healthy GPUs.
-	nqUpd := &v1.NamespaceQueue{}
-	if err := ctrlCl.Get(ctx, types.NamespacedName{Name: "team-llm"}, nqUpd); err != nil {
-		t.Fatalf("get nq: %v", err)
+	wsUpd := &v1.Workspace{}
+	if err := ctrlCl.Get(ctx, types.NamespacedName{Name: "team-llm"}, wsUpd); err != nil {
+		t.Fatalf("get ws: %v", err)
 	}
-	nqUpd.Spec.Guarantees[0].GuaranteedGPUs = 16
-	if err := ctrlCl.Update(ctx, nqUpd); err != nil {
-		t.Fatalf("update nq: %v", err)
+	wsUpd.Spec.Compute.Reserved.Quotas[0].GPUs = 16
+	if err := ctrlCl.Update(ctx, wsUpd); err != nil {
+		t.Fatalf("update ws: %v", err)
 	}
 	outBuf.Reset()
 	if err := svc.Capacity(ctx, CapacityOptions{}); err != nil {
@@ -555,31 +560,24 @@ func TestStatusSummaryAndDetail(t *testing.T) {
 	}
 }
 
-func TestSuspendAndResumeWorkspaceAndStandaloneNamespace(t *testing.T) {
+func TestSuspendAndResumeWorkspaceByNameAndNamespace(t *testing.T) {
 	ctx := context.Background()
-	isCtrl := true
 	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-llm"}}
-	standaloneNQ := &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: "ns-mod"}}
-	standaloneQuota := &v1.NamespaceQuota{ObjectMeta: metav1.ObjectMeta{Name: "ns-mod"}}
-	queueOnlyNQ := &v1.NamespaceQueue{ObjectMeta: metav1.ObjectMeta{Name: "ns-qonly"}}
-	ownedNQ := &v1.NamespaceQueue{
+	teamNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "team-llm",
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: v1.GroupVersion.String(),
-				Kind:       naming.OwnerKindWorkspace,
-				Name:       "team-llm",
-				Controller: &isCtrl,
-			}},
+			Name:   "team-llm",
+			Labels: map[string]string{naming.LabelWorkspace: "team-llm"},
 		},
 	}
+	unmanagedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-unmanaged"}}
 
-	svc, _, ctrlCl, outBuf, _ := newFullTestService(t, nil, []ctrlclient.Object{
-		ws, standaloneNQ, standaloneQuota, queueOnlyNQ, ownedNQ,
-	})
+	svc, _, ctrlCl, _, _ := newFullTestService(t,
+		[]runtime.Object{teamNS, unmanagedNS},
+		[]ctrlclient.Object{ws},
+	)
 
 	// Mutual exclusivity & missing args
-	if err := svc.Suspend(ctx, SuspendOptions{Workspace: "team-llm", Namespace: "ns-mod"}); err == nil {
+	if err := svc.Suspend(ctx, SuspendOptions{Workspace: "team-llm", Namespace: "team-llm"}); err == nil {
 		t.Fatal("expected error when both workspace and namespace set")
 	}
 	if err := svc.Suspend(ctx, SuspendOptions{}); err == nil {
@@ -596,59 +594,31 @@ func TestSuspendAndResumeWorkspaceAndStandaloneNamespace(t *testing.T) {
 		t.Fatalf("expected suspend=true without HoldAndDrain, got %+v", gotWS.Spec)
 	}
 
-	// Workspace suspend with --drain sets HoldAndDrain
-	if err := svc.Suspend(ctx, SuspendOptions{Workspace: "team-llm", Drain: true}); err != nil {
-		t.Fatalf("Suspend ws drain: %v", err)
+	// Workspace suspend by -n <ns> with --drain sets HoldAndDrain
+	if err := svc.Suspend(ctx, SuspendOptions{Namespace: "team-llm", Drain: true}); err != nil {
+		t.Fatalf("Suspend ws via -n drain: %v", err)
 	}
 	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "team-llm"}, gotWS)
 	if !gotWS.Spec.Suspend || gotWS.Spec.SuspendPolicy != v1.SuspendPolicyHoldAndDrain {
 		t.Fatalf("expected suspend=true and HoldAndDrain, got %+v", gotWS.Spec)
 	}
 
-	// Workspace resume
-	if err := svc.Resume(ctx, ResumeOptions{Workspace: "team-llm"}); err != nil {
-		t.Fatalf("Resume ws: %v", err)
+	// Workspace resume by -n <ns>
+	if err := svc.Resume(ctx, ResumeOptions{Namespace: "team-llm"}); err != nil {
+		t.Fatalf("Resume ws via -n: %v", err)
 	}
 	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "team-llm"}, gotWS)
 	if gotWS.Spec.Suspend {
 		t.Fatal("expected ws suspend=false after resume")
 	}
 
-	// Standalone namespace suspend with --drain updates both NamespaceQueue and NamespaceQuota
-	outBuf.Reset()
-	if err := svc.Suspend(ctx, SuspendOptions{Namespace: "ns-mod", Drain: true}); err != nil {
-		t.Fatalf("Suspend standalone ns: %v", err)
+	// Unmanaged namespace rejected
+	if err := svc.Suspend(ctx, SuspendOptions{Namespace: "ns-unmanaged"}); err == nil {
+		t.Fatal("expected unmanaged namespace to be rejected")
 	}
-	gotNQ := &v1.NamespaceQueue{}
-	gotQuota := &v1.NamespaceQuota{}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "ns-mod"}, gotNQ)
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "ns-mod"}, gotQuota)
-	if !gotNQ.Spec.Suspend || gotNQ.Spec.SuspendPolicy != v1.SuspendPolicyHoldAndDrain || !gotQuota.Spec.Suspend {
-		t.Fatalf("expected both NamespaceQueue (HoldAndDrain) and NamespaceQuota suspended, got nq=%+v quota=%+v", gotNQ.Spec, gotQuota.Spec)
-	}
-
-	// Standalone namespace resume updates both
-	if err := svc.Resume(ctx, ResumeOptions{Namespace: "ns-mod"}); err != nil {
-		t.Fatalf("Resume standalone ns: %v", err)
-	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "ns-mod"}, gotNQ)
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "ns-mod"}, gotQuota)
-	if gotNQ.Spec.Suspend || gotQuota.Spec.Suspend {
-		t.Fatalf("expected both resumed, got nq=%+v quota=%+v", gotNQ.Spec, gotQuota.Spec)
-	}
-
-	// Standalone queue-only namespace succeeds without NamespaceQuota
-	if err := svc.Suspend(ctx, SuspendOptions{Namespace: "ns-qonly"}); err != nil {
-		t.Fatalf("Suspend queue-only ns: %v", err)
-	}
-
-	// Workspace-owned child CR via -n rejected
-	if err := svc.Suspend(ctx, SuspendOptions{Namespace: "team-llm"}); err == nil {
-		t.Fatal("expected error suspending Workspace-owned NamespaceQueue via -n")
-	}
-	// Missing standalone namespace fails
+	// Missing namespace fails
 	if err := svc.Suspend(ctx, SuspendOptions{Namespace: "nonexistent"}); err == nil {
-		t.Fatal("expected error when neither NamespaceQueue nor NamespaceQuota exists")
+		t.Fatal("expected error for nonexistent namespace")
 	}
 	// Reserved namespace rejected
 	if err := svc.Suspend(ctx, SuspendOptions{Namespace: "kube-system"}); err == nil {
@@ -694,18 +664,17 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 	}
 	readyWS := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-ok"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{GPUModel: "h800", RDMA: true, GPUs: 8}},
+				},
+			},
+		},
 		Status: v1.WorkspaceStatus{
 			Phase:      phaseRunning,
 			Namespace:  "team-ok",
 			Conditions: []metav1.Condition{{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: phaseReady}},
-		},
-	}
-	nq := &v1.NamespaceQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-ok"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 8}},
-			},
 		},
 	}
 	wlPath := "/mutate-workload"
@@ -759,7 +728,7 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			makeComputeNode("gpu-1", "h800", true, 8, true),
 			makeComputeNode("gpu-2", "h800", true, 8, true),
 		},
-		[]ctrlclient.Object{healthyPool, readyWS, nq},
+		[]ctrlclient.Object{healthyPool, readyWS},
 	)
 	kube.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()
 
@@ -788,7 +757,7 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			makeComputeNode("gpu-1", "h800", true, 8, true),
 			makeComputeNode("gpu-2", "h800", true, 8, false),
 		},
-		[]ctrlclient.Object{degradedPool, expiredWS, nq},
+		[]ctrlclient.Object{degradedPool, expiredWS},
 	)
 	// Only workspace CRDs + Kueue installed (no Cilium / MultiNetworkPolicy)
 	kubeWarn.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()[:2]
@@ -813,22 +782,21 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 	}
 	failedWS := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-broken"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{GPUModel: "h800", RDMA: true, GPUs: 32}},
+				},
+			},
+		},
 		Status: v1.WorkspaceStatus{
 			Phase:      "Failed",
 			Conditions: []metav1.Condition{{Type: v1.ConditionReady, Status: metav1.ConditionFalse, Reason: "ChildConflict"}},
 		},
 	}
-	oversubNQ := &v1.NamespaceQueue{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-broken"},
-		Spec: v1.NamespaceQueueSpec{
-			WorkspaceComputeSpec: v1.WorkspaceComputeSpec{
-				Guarantees: []v1.WorkspaceComputeQuota{{GPUModel: "h800", RDMA: true, GuaranteedGPUs: 32}},
-			},
-		},
-	}
 	svcFail, _, _, outFail, _ := newFullTestService(t,
 		[]runtime.Object{badCM, makeComputeNode("gpu-1", "h800", true, 8, true)},
-		[]ctrlclient.Object{failedWS, oversubNQ},
+		[]ctrlclient.Object{failedWS},
 	)
 	err := svcFail.Doctor(ctx, DoctorOptions{Output: "json"})
 	exitErr, ok := errors.AsType[*ExitCodeError](err)
@@ -899,8 +867,8 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 		t.Fatalf("expected all PASS for healthy workspace, got:\n%s", outOK.String())
 	}
 
-	// 2. Mislabeled standalone namespace: security-policy=enforce WITHOUT instance-type-policy,
-	//    kueue-managed=true without default-queue/webhook-mutate, and NamespaceAccess without access-enabled=true.
+	// 2. Mislabeled namespace: security-policy=enforce WITHOUT instance-type-policy,
+	//    kueue-managed=true without default-queue/webhook-mutate.
 	mislabeledNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "bad-labels",
@@ -910,21 +878,9 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 			},
 		},
 	}
-	naUnopted := &v1.NamespaceAccess{
-		ObjectMeta: metav1.ObjectMeta{Name: "bad-labels"},
-		Status: v1.NamespaceAccessStatus{
-			Accounts: []v1.NamespaceAccessAccountStatus{{Name: "old-bot", State: statusExpired}},
-			Conditions: []metav1.Condition{{
-				Type:    v1.ConditionReady,
-				Status:  metav1.ConditionFalse,
-				Reason:  "AccessNotEnabled",
-				Message: "namespace requires access-enabled=true",
-			}},
-		},
-	}
 	svcMis, _, _, outMis, _ := newFullTestService(t,
 		[]runtime.Object{mislabeledNS},
-		[]ctrlclient.Object{naUnopted},
+		nil,
 	)
 	err := svcMis.Doctor(ctx, DoctorOptions{Namespace: "bad-labels"})
 	if exitErr, ok := errors.AsType[*ExitCodeError](err); !ok || exitErr.Code != 1 {
@@ -932,9 +888,7 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 	}
 	for _, want := range []string{
 		"[FAIL] governance-labels:instance-type-policy",
-		"[FAIL] governance-labels:access-enabled",
 		"[WARN] governance-labels:kueue-default-queue",
-		"[WARN] namespaceaccess-expired-subjects",
 		"[FAIL] kueue-queues",
 	} {
 		if !strings.Contains(outMis.String(), want) {
@@ -961,22 +915,14 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 			Namespace: "team-bad",
 			Conditions: []metav1.Condition{
 				{Type: v1.ConditionReady, Status: metav1.ConditionFalse, Reason: reasonChildConflict, Message: "child owned elsewhere"},
+				{Type: v1.ConditionNetwork, Status: metav1.ConditionTrue, Reason: reasonDegradedNoCilium, Message: "no cilium"},
 				{Type: v1.ConditionExpired, Status: metav1.ConditionTrue, Reason: statusExpired, Message: "expired"},
-			},
-		},
-	}
-	degradedNN := &v1.NamespaceNetwork{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-bad"},
-		Status: v1.NamespaceNetworkStatus{
-			Conditions: []metav1.Condition{
-				{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: reasonDegradedNoCilium, Message: "no cilium"},
-				{Type: "RoCE", Status: metav1.ConditionTrue, Reason: reasonDegradedUnprotectedPodNetns, Message: "unprotected netns"},
 			},
 		},
 	}
 	svcBad, _, _, outBad, _ := newFullTestService(t,
 		[]runtime.Object{conflictNS},
-		[]ctrlclient.Object{conflictWS, degradedNN},
+		[]ctrlclient.Object{conflictWS},
 	)
 	err = svcBad.Doctor(ctx, DoctorOptions{Workspace: "team-bad"})
 	if exitErr, ok := errors.AsType[*ExitCodeError](err); !ok || exitErr.Code != 1 {
@@ -985,9 +931,8 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 	for _, want := range []string{
 		"[FAIL] workspace/team-bad:conflict",
 		"[WARN] workspace/team-bad:expired",
-		"[WARN] namespacenetwork/team-bad:degraded",
+		"[WARN] workspace/team-bad:degraded",
 		reasonDegradedNoCilium,
-		reasonDegradedUnprotectedPodNetns,
 		reasonChildConflict,
 	} {
 		if !strings.Contains(outBad.String(), want) {
@@ -996,7 +941,7 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 	}
 }
 
-func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
+func TestNativeAccessCRUDAndOIDC(t *testing.T) {
 	ctx := context.Background()
 	nsObj := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1004,42 +949,13 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 			Labels: map[string]string{naming.LabelAccessEnabled: "true"},
 		},
 	}
-	wsnSA := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.NamespaceAccountName("standalone-team", "alice"),
-			Namespace: naming.AccountsNamespace,
-			Labels: map[string]string{
-				naming.LabelManagedBy:       naming.ManagedBy,
-				naming.LabelIdentityTier:    naming.IdentityTierTenant,
-				naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
-				naming.LabelAccessNamespace: "standalone-team",
-				naming.LabelAccessRole:      naming.AccessRoleRunner,
-			},
-			Annotations: map[string]string{
-				naming.AnnotationSubject: "alice",
-			},
-		},
-	}
-	isCtrl := true
-	ownedNA := &v1.NamespaceAccess{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "ws-managed",
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: v1.GroupVersion.String(),
-				Kind:       naming.OwnerKindWorkspace,
-				Name:       "ws-managed",
-				Controller: &isCtrl,
-			}},
-		},
-	}
-	ownedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ws-managed"}}
+	unoptedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "unopted-ns"}}
 
-	svc, _, ctrlCl, outBuf, errBuf := newFullTestService(t,
-		[]runtime.Object{nsObj, ownedNS, wsnSA},
-		[]ctrlclient.Object{ownedNA},
+	svc, kube, _, outBuf, errBuf := newFullTestService(t,
+		[]runtime.Object{nsObj, unoptedNS},
+		nil,
 	)
 
-	// Helper running Cobra root CLI against svc.Clients.
 	runCLI := func(args ...string) (string, error) {
 		var out, eOut bytes.Buffer
 		root := NewRootCmd(&out, &eOut, func(*KubeFlags) (*Clients, error) {
@@ -1050,7 +966,7 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 		return out.String(), err
 	}
 
-	// 1. Create ServiceAccount subject with --ttl and --issue via Service (uses deterministic fixedNow)
+	// 1. Create ServiceAccount subject with --ttl and --issue via Service
 	if err := svc.CreateAccess(ctx, AccessCreateOptions{
 		Subject:   "alice",
 		Namespace: "standalone-team",
@@ -1066,14 +982,13 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 		t.Fatalf("expected kubeconfig stdout for standalone-team, got:\n%s", outBuf.String())
 	}
 
-	na := &v1.NamespaceAccess{}
-	if err := ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na); err != nil {
-		t.Fatalf("get NamespaceAccess: %v", err)
+	saName := naming.TenantServiceAccountName("standalone-team", "alice")
+	sa, err := kube.CoreV1().ServiceAccounts(naming.AccountsNamespace).Get(ctx, saName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get SA %s: %v", saName, err)
 	}
-	if len(na.Spec.Subjects) != 1 || na.Spec.Subjects[0].Name != "alice" ||
-		na.Spec.Subjects[0].Kind != v1.AccessSubjectKindServiceAccount ||
-		na.Spec.Subjects[0].ExpiresAt == nil || !na.Spec.Subjects[0].ExpiresAt.Time.Equal(fixedNow.Add(24*time.Hour)) {
-		t.Fatalf("unexpected created subject: %+v", na.Spec.Subjects)
+	if gotExp := sa.Annotations[naming.AnnotationExpiresAt]; gotExp != fixedNow.Add(24*time.Hour).UTC().Format(time.RFC3339) {
+		t.Fatalf("unexpected SA expiresAt=%q", gotExp)
 	}
 
 	// 2. Create OIDC User with --expires-at and Group via Cobra CLI
@@ -1091,144 +1006,58 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CLI access list -n: %v", err)
 	}
-	for _, want := range []string{"wsn-standalone-team-alice", "user:alice@example.com", "group:oidc:ml-team"} {
+	for _, want := range []string{saName, "alice@example.com", "oidc:ml-team", "User", "Group"} {
 		if !strings.Contains(listOut, want) {
 			t.Fatalf("access list -n missing %q:\n%s", want, listOut)
 		}
 	}
 
-	// 4. Upsert existing subject updates role while preserving ExpiresAt
-	if _, err := runCLI("access", "create", "alice", "-n", "standalone-team", "--role", "admin"); err != nil {
-		t.Fatalf("CLI upsert alice: %v", err)
-	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	idx, err := findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
-	if err != nil || idx < 0 || na.Spec.Subjects[idx].Role != "admin" || na.Spec.Subjects[idx].ExpiresAt == nil {
-		t.Fatalf("expected role updated to admin and expiresAt preserved, got err=%v subjects=%+v", err, na.Spec.Subjects)
-	}
-
-	// 5. set-role via CLI (including --kind filtering)
+	// 4. set-role via CLI (including --kind User)
 	if _, err := runCLI("access", "set-role", "alice", "-n", "standalone-team", "--kind", "ServiceAccount", "--role", "view"); err != nil {
-		t.Fatalf("CLI set-role -n: %v", err)
+		t.Fatalf("CLI set-role SA: %v", err)
 	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
-	if na.Spec.Subjects[idx].Role != "view" {
-		t.Fatalf("expected role=view after set-role, got %+v", na.Spec.Subjects)
+	if _, err := runCLI("access", "set-role", "alice@example.com", "-n", "standalone-team", "--kind", "User", "--role", "edit"); err != nil {
+		t.Fatalf("CLI set-role User: %v", err)
 	}
-	// Wrong --kind must not match alice
-	if _, err := runCLI("access", "set-role", "alice", "-n", "standalone-team", "--kind", "User", "--role", "admin"); err == nil {
-		t.Fatal("expected set-role with mismatched --kind User for ServiceAccount alice to fail")
-	}
-
-	// 6. revoke increments revokeNonce (accounting for status.observedRevokeNonce keyed by (Kind, Name))
-	na.Status.Accounts = []v1.NamespaceAccessAccountStatus{
-		{Name: "alice", Kind: v1.AccessSubjectKindUser, ObservedRevokeNonce: 99},
-		{Name: "alice", Kind: v1.AccessSubjectKindServiceAccount, ObservedRevokeNonce: 2},
-	}
-	_ = ctrlCl.Update(ctx, na)
-	if _, err := runCLI("access", "revoke", "alice", "-n", "standalone-team"); err != nil {
-		t.Fatalf("CLI revoke -n: %v", err)
-	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
-	if gotNonce := na.Spec.Subjects[idx].RevokeNonce; gotNonce != 3 {
-		t.Fatalf("expected revokeNonce=3 (ignoring User entry nonce=99), got %d", gotNonce)
-	}
-	// Revoking OIDC User is rejected
-	if _, err := runCLI("access", "revoke", "alice@example.com", "-n", "standalone-team"); err == nil {
-		t.Fatal("expected revoking User subject to be rejected")
+	userRBName := naming.ExternalSubjectRoleBindingName(access.KindUser, "alice@example.com")
+	userRB, err := kube.RbacV1().RoleBindings("standalone-team").Get(ctx, userRBName, metav1.GetOptions{})
+	if err != nil || userRB.RoleRef.Name != "workspace-edit" {
+		t.Fatalf("expected User RB roleRef=workspace-edit, got rb=%+v err=%v", userRB, err)
 	}
 
-	// 7. suspend & resume via CLI
+	// 5. suspend & resume SA via CLI
 	if _, err := runCLI("access", "suspend", "alice", "-n", "standalone-team", "--kind", "ServiceAccount"); err != nil {
 		t.Fatalf("CLI suspend -n: %v", err)
-	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
-	if !na.Spec.Subjects[idx].Suspended {
-		t.Fatal("expected alice suspended=true")
 	}
 	if _, err := runCLI("access", "resume", "alice", "-n", "standalone-team", "--kind", "ServiceAccount"); err != nil {
 		t.Fatalf("CLI resume -n: %v", err)
 	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
-	if na.Spec.Subjects[idx].Suspended {
-		t.Fatal("expected alice suspended=false")
-	}
 
-	// 7b. Subject that is BOTH suspended=true AND expired MUST display Expired (matching controller precedence).
-	pastExp := metav1.NewTime(fixedNow.Add(-time.Minute))
-	eqExp := metav1.NewTime(fixedNow)
-	if got := effectiveSubjectState(v1.NamespaceAccessSubject{Suspended: true, ExpiresAt: &pastExp}, fixedNow); got != statusExpired {
-		t.Fatalf("effectiveSubjectState(suspended+past) = %q, want %q", got, statusExpired)
-	}
-	if got := effectiveSubjectState(v1.NamespaceAccessSubject{Suspended: true, ExpiresAt: &eqExp}, fixedNow); got != statusExpired {
-		t.Fatalf("effectiveSubjectState(suspended+now) = %q, want %q", got, statusExpired)
-	}
-	na.Spec.Subjects = append(na.Spec.Subjects, v1.NamespaceAccessSubject{
-		Kind:      v1.AccessSubjectKindUser,
-		Name:      "expired-and-suspended@example.com",
-		Role:      naming.AccessRoleView,
-		Suspended: true,
-		ExpiresAt: &pastExp,
-	})
-	if err := ctrlCl.Update(ctx, na); err != nil {
-		t.Fatal(err)
-	}
-	outBuf.Reset()
-	if err := svc.ListAccessFiltered(ctx, "", "standalone-team"); err != nil {
-		t.Fatalf("ListAccessFiltered: %v", err)
-	}
-	var foundExpRow bool
-	for line := range strings.SplitSeq(outBuf.String(), "\n") {
-		if strings.Contains(line, "user:expired-and-suspended@example.com") {
-			foundExpRow = true
-			if !strings.Contains(line, statusExpired) || strings.Contains(line, statusSuspended) {
-				t.Fatalf("expected expired+suspended external subject row to report Expired, got: %q", line)
-			}
-		}
-	}
-	if !foundExpRow {
-		t.Fatalf("expected user:expired-and-suspended@example.com in list output:\n%s", outBuf.String())
-	}
-	// Clean up extra test subject via --kind User
-	if _, err := runCLI("access", "delete", "expired-and-suspended@example.com", "-n", "standalone-team", "--kind", "User"); err != nil {
-		t.Fatalf("CLI delete expired-and-suspended: %v", err)
-	}
-
-	// 8. delete removes alice while keeping OIDC User & Group
+	// 6. delete SA and OIDC User
 	if _, err := runCLI("access", "delete", "alice", "-n", "standalone-team", "--kind", "ServiceAccount"); err != nil {
-		t.Fatalf("CLI delete -n: %v", err)
+		t.Fatalf("CLI delete SA: %v", err)
 	}
-	_ = ctrlCl.Get(ctx, types.NamespacedName{Name: "standalone-team"}, na)
-	idx, _ = findSubjectIndex(na.Spec.Subjects, v1.AccessSubjectKindServiceAccount, "alice")
-	if idx >= 0 || len(na.Spec.Subjects) != 2 {
-		t.Fatalf("expected alice removed and 2 subjects remaining, got %+v", na.Spec.Subjects)
+	if _, err := kube.CoreV1().ServiceAccounts(naming.AccountsNamespace).Get(ctx, saName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected SA deleted, got err=%v", err)
+	}
+	if _, err := runCLI("access", "delete", "alice@example.com", "-n", "standalone-team", "--kind", "User"); err != nil {
+		t.Fatalf("CLI delete User: %v", err)
+	}
+	if _, err := kube.RbacV1().RoleBindings("standalone-team").Get(ctx, userRBName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected User RB deleted, got err=%v", err)
 	}
 
-	// 9. Guardrails & validation errors (including system:* rejection and --kind with -w)
+	// 7. Guardrails & validation errors
 	guardCases := [][]string{
 		{"access", "create", "bob", "-w", "ws", "-n", "standalone-team"},
 		{"access", "create", "bob"},
-		{"access", "create", "bob", "-w", "ws", "--kind", "User"},
-		{"access", "create", "bob", "-w", "ws", "--ttl", "1h"},
-		{"access", "create", "bob", "-n", "standalone-team", "--name", "custom-sa"},
 		{"access", "create", "bob", "-n", "standalone-team", "--ttl", "1h", "--expires-at", "2027-01-01T00:00:00Z"},
 		{"access", "create", "bob", "-n", "standalone-team", "--kind", "User", "--issue"},
 		{"access", "create", "system:admin", "-n", "standalone-team", "--kind", "User"},
 		{"access", "create", "system:masters", "-n", "standalone-team", "--kind", "Group"},
-		{"access", "create", "bob", "-n", "ws-managed"},
-		{"access", "set-role", "bob", "-w", "ws", "-n", "standalone-team", "--role", "view"},
-		{"access", "set-role", "bob", "-w", "ws", "--kind", "User", "--role", "view"},
-		{"access", "revoke", "bob", "-w", "ws", "-n", "standalone-team"},
-		{"access", "suspend", "bob", "-w", "ws", "-n", "standalone-team"},
-		{"access", "suspend", "bob", "-w", "ws", "--kind", "User"},
-		{"access", "resume", "bob", "-w", "ws", "-n", "standalone-team"},
-		{"access", "resume", "bob", "-w", "ws", "--kind", "User"},
-		{"access", "delete", "bob", "-w", "ws", "-n", "standalone-team"},
-		{"access", "delete", "bob", "-w", "ws", "--kind", "User"},
+		{"access", "create", "bob", "-n", "unopted-ns"},
+		{"access", "suspend", "bob", "-n", "standalone-team", "--kind", "User"},
+		{"access", "resume", "bob", "-n", "standalone-team", "--kind", "User"},
 	}
 	for _, tc := range guardCases {
 		if _, err := runCLI(tc...); err == nil {
@@ -1236,7 +1065,7 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 		}
 	}
 
-	// Sanitized SA collision in NamespaceAccess rejected (a.b vs a-b)
+	// Sanitized SA collision rejected (a.b vs a-b)
 	if _, err := runCLI("access", "create", "a.b", "-n", "standalone-team"); err != nil {
 		t.Fatalf("create a.b: %v", err)
 	}
@@ -1349,30 +1178,28 @@ func TestWriteKubeconfigFileAtomicAndSymlinkSafe(t *testing.T) {
 func TestStatusQuotaAndAccessSections(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
-	exp := metav1.NewTime(now.Add(48 * time.Hour))
+	expStr := now.Add(48 * time.Hour).UTC().Format(time.RFC3339)
 
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "team-qa",
 			CreationTimestamp: metav1.NewTime(now.Add(-24 * time.Hour)),
 		},
+		Spec: v1.WorkspaceSpec{
+			StoragePools: []string{"nvme-fast"},
+			Quota:        &v1.WorkspaceQuota{MaxPods: 100},
+		},
 		Status: v1.WorkspaceStatus{
 			Namespace: "team-qa",
 			Phase:     phaseRunning,
+			Volumes: []v1.StorageVolumeStatus{
+				{Name: "data", Kind: "volume", PVCName: "ws-vol-data", AccessMode: "ReadWriteMany", Phase: "Bound"},
+			},
 			Conditions: []metav1.Condition{{
 				Type:   v1.ConditionReady,
 				Status: metav1.ConditionTrue,
 				Reason: phaseReady,
 			}},
-		},
-	}
-	nqt := &v1.NamespaceQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-qa"},
-		Spec: v1.NamespaceQuotaSpec{
-			StoragePools: []string{"nvme-fast"},
-			Quota: v1.WorkspaceQuota{
-				MaxPods: 100,
-			},
 		},
 	}
 	rq := &corev1.ResourceQuota{
@@ -1388,30 +1215,42 @@ func TestStatusQuotaAndAccessSections(t *testing.T) {
 			},
 		},
 	}
-	na := &v1.NamespaceAccess{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-qa"},
-		Spec:       v1.NamespaceAccessSpec{DelegateIssuance: true},
-		Status: v1.NamespaceAccessStatus{
-			Accounts: []v1.NamespaceAccessAccountStatus{
-				{
-					Name:           "alice",
-					Kind:           v1.AccessSubjectKindServiceAccount,
-					ServiceAccount: "wsn-team-qa-alice",
-					Role:           "admin",
-					State:          "Active",
-					ExpiresAt:      &exp,
-				},
-				{
-					Name:  "oidc:ml-team",
-					Kind:  v1.AccessSubjectKindGroup,
-					Role:  "runner",
-					State: "Active",
-				},
+	aliceSA := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "wsa-team-qa-alice",
+			Namespace: naming.AccountsNamespace,
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelIdentityTier:    naming.IdentityTierTenant,
+				naming.LabelWorkspace:       "team-qa",
+				naming.LabelAccessNamespace: "team-qa",
+				naming.LabelAccessRole:      naming.AccessRoleAdmin,
+			},
+			Annotations: map[string]string{
+				naming.AnnotationSubject:   "alice",
+				naming.AnnotationExpiresAt: expStr,
+			},
+		},
+	}
+	groupRB := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      naming.ExternalSubjectRoleBindingName(access.KindGroup, "oidc:ml-team"),
+			Namespace: "team-qa",
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelIdentityTier:    naming.IdentityTierTenant,
+				naming.LabelWorkspace:       "team-qa",
+				naming.LabelAccessNamespace: "team-qa",
+				naming.LabelSubjectKind:     access.KindGroup,
+				naming.LabelAccessRole:      naming.AccessRoleRunner,
+			},
+			Annotations: map[string]string{
+				naming.AnnotationSubject: "oidc:ml-team",
 			},
 		},
 	}
 
-	svc, _, _, outBuf, _ := newFullTestService(t, []runtime.Object{rq}, []ctrlclient.Object{ws, nqt, na})
+	svc, _, _, outBuf, _ := newFullTestService(t, []runtime.Object{rq, aliceSA, groupRB}, []ctrlclient.Object{ws})
 	svc.Now = func() time.Time { return now }
 
 	if err := svc.Status(ctx, StatusOptions{Workspace: "team-qa"}); err != nil {
@@ -1426,10 +1265,11 @@ func TestStatusQuotaAndAccessSections(t *testing.T) {
 		"12",
 		"100",
 		"requests.cpu",
+		"Storage:",
+		"ws-vol-data",
 		"Access:",
-		"DelegateIssuance: true",
 		"alice",
-		"wsn-team-qa-alice",
+		"wsa-team-qa-alice",
 		"oidc:ml-team",
 		"Group",
 	} {

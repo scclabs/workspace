@@ -62,11 +62,6 @@ var expectedWorkspaceCRDs = []string{
 	"workspacetemplates",
 	"resourcepools",
 	"instancetypes",
-	"namespacequeues",
-	"namespacequotas",
-	"namespacenetworks",
-	"namespaceaccesses",
-	"namespacestorages",
 }
 
 // DoctorOptions configures `kubectl ws doctor [workspace | -n <namespace>]`.
@@ -558,9 +553,9 @@ func (s *Service) checkClusterCapacity(ctx context.Context, cfg *platform.Config
 		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list ResourcePools: %v", err), "")
 		return
 	}
-	var queueList v1.NamespaceQueueList
-	if err := ctrlClient.List(ctx, &queueList); err != nil && !meta.IsNoMatchError(err) {
-		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list NamespaceQueues: %v", err), "")
+	var wsList v1.WorkspaceList
+	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
+		report.add("cluster-capacity", SeverityFail, fmt.Sprintf("failed to list Workspaces: %v", err), "")
 		return
 	}
 
@@ -574,7 +569,7 @@ func (s *Service) checkClusterCapacity(ctx context.Context, cfg *platform.Config
 		capOpts,
 		nodeList.Items,
 		poolList.Items,
-		queueList.Items,
+		wsList.Items,
 	)
 	switch capRes.Phase {
 	case phaseReady:
@@ -583,11 +578,11 @@ func (s *Service) checkClusterCapacity(ctx context.Context, cfg *platform.Config
 	case phaseDegraded:
 		report.add("cluster-capacity", SeverityWarn,
 			fmt.Sprintf("%s (%s): %s", capRes.Phase, capRes.Reason, capRes.Message),
-			"Restore unhealthy/cordoned nodes or add capacity before selling new guaranteed quotas (`kubectl ws capacity`)")
+			"Restore unhealthy/cordoned nodes or add capacity before selling new reserved quotas (`kubectl ws capacity`)")
 	default:
 		report.add("cluster-capacity", SeverityFail,
 			fmt.Sprintf("%s (%s): %s", capRes.Phase, capRes.Reason, capRes.Message),
-			"Guaranteed GPUs exceed healthy physical capacity; add nodes or reduce NamespaceQueue guarantees (`kubectl ws capacity`)")
+			"Reserved GPUs exceed healthy physical capacity; add nodes or reduce Workspace reserved quotas (`kubectl ws capacity`)")
 	}
 }
 
@@ -682,10 +677,6 @@ func (s *Service) checkClusterResourcePools(ctx context.Context, report *DoctorR
 type targetResources struct {
 	nsObj *corev1.Namespace
 	ws    *v1.Workspace
-	nn    *v1.NamespaceNetwork
-	nq    *v1.NamespaceQueue
-	nqt   *v1.NamespaceQuota
-	na    *v1.NamespaceAccess
 }
 
 func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *DoctorReport {
@@ -724,11 +715,10 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 		}
 	}
 
-	s.fetchTargetCRs(ctx, targetNS, res)
 	if res.nsObj != nil {
 		s.checkGovernanceLabels(targetNS, res, report)
 	}
-	s.checkTargetCRConditions(targetNS, res, report)
+	s.checkTargetCRConditions(res, report)
 	s.checkTargetKueueQueues(ctx, targetNS, res, report)
 	return report
 }
@@ -756,29 +746,6 @@ func (s *Service) checkTargetNamespace(ctx context.Context, targetNS string, res
 		return
 	}
 	report.add("namespace", SeverityPass, fmt.Sprintf("Namespace %q exists and is Active", targetNS), "")
-}
-
-func (s *Service) fetchTargetCRs(ctx context.Context, targetNS string, res *targetResources) {
-	ctrlClient, err := s.requireCtrlClient()
-	if err != nil {
-		return
-	}
-	nn := &v1.NamespaceNetwork{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: targetNS}, nn); err == nil {
-		res.nn = nn
-	}
-	nqt := &v1.NamespaceQuota{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: targetNS}, nqt); err == nil {
-		res.nqt = nqt
-	}
-	nq := &v1.NamespaceQueue{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: targetNS}, nq); err == nil {
-		res.nq = nq
-	}
-	na := &v1.NamespaceAccess{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: targetNS}, na); err == nil {
-		res.na = na
-	}
 }
 
 func (s *Service) checkGovernanceLabels(targetNS string, res *targetResources, report *DoctorReport) {
@@ -850,16 +817,16 @@ func checkKueueGovernanceLabels(targetNS string, labels map[string]string, repor
 	defaultQueue := labels[naming.LabelDefaultQueue]
 
 	issues := 0
-	if defaultQueue != "" && defaultQueue != naming.OndemandQueueName && defaultQueue != naming.SpotQueueName {
+	if defaultQueue != "" && defaultQueue != naming.ReservedQueueName && defaultQueue != naming.OndemandQueueName && defaultQueue != naming.SpotQueueName {
 		report.add("governance-labels:default-queue", SeverityFail,
 			fmt.Sprintf("invalid %s=%q on namespace %q", naming.LabelDefaultQueue, defaultQueue, targetNS),
-			fmt.Sprintf("Set %s to %q or %q", naming.LabelDefaultQueue, naming.OndemandQueueName, naming.SpotQueueName))
+			fmt.Sprintf("Set %s to %q, %q, or %q", naming.LabelDefaultQueue, naming.ReservedQueueName, naming.OndemandQueueName, naming.SpotQueueName))
 		issues++
 	}
 	if kueueManaged == valueTrue && defaultQueue == "" {
 		report.add("governance-labels:kueue-default-queue", SeverityWarn,
 			fmt.Sprintf("%s=true is set without %s on namespace %q", naming.LabelKueueManaged, naming.LabelDefaultQueue, targetNS),
-			"Reconcile NamespaceQueue or set workspace.scclabs.dev/default-queue so workloads get a default LocalQueue")
+			"Reconcile Workspace or set workspace.scclabs.dev/default-queue so workloads get a default LocalQueue")
 		issues++
 	}
 	if kueueManaged == valueTrue && webhookMutate != valueTrue {
@@ -871,7 +838,7 @@ func checkKueueGovernanceLabels(targetNS string, labels map[string]string, repor
 	if defaultQueue != "" && kueueManaged != valueTrue {
 		report.add("governance-labels:kueue-managed", SeverityWarn,
 			fmt.Sprintf("%s=%q is set without %s=true on namespace %q", naming.LabelDefaultQueue, defaultQueue, naming.LabelKueueManaged, targetNS),
-			"Add workspace.scclabs.dev/kueue-managed=true or verify NamespaceQueue status")
+			"Add workspace.scclabs.dev/kueue-managed=true or verify Workspace status")
 		issues++
 	}
 	return issues
@@ -888,10 +855,10 @@ func checkNetworkAndAccessLabels(targetNS string, labels map[string]string, res 
 			"Set workspace.scclabs.dev/network-isolated=true or remove the label")
 		issues++
 	}
-	if res.nn != nil && (res.nn.Spec.IsolateCrossWorkspace == nil || *res.nn.Spec.IsolateCrossWorkspace) && netIsolated != valueTrue {
+	if res.ws != nil && res.ws.Spec.Network != nil && (res.ws.Spec.Network.IsolateCrossWorkspace == nil || *res.ws.Spec.Network.IsolateCrossWorkspace) && netIsolated != valueTrue {
 		report.add("governance-labels:network-isolated", SeverityWarn,
-			fmt.Sprintf("NamespaceNetwork %q expects %s=true on namespace %q", res.nn.Name, naming.LabelNetworkIsolated, targetNS),
-			"Wait for NamespaceNetwork controller to reconcile or check NamespaceNetwork Ready condition")
+			fmt.Sprintf("Workspace %q expects %s=true on namespace %q", res.ws.Name, naming.LabelNetworkIsolated, targetNS),
+			"Wait for Workspace controller to reconcile or check Workspace Network condition")
 		issues++
 	}
 	if accessEnabled != "" && accessEnabled != valueTrue {
@@ -900,43 +867,12 @@ func checkNetworkAndAccessLabels(targetNS string, labels map[string]string, res 
 			"Set workspace.scclabs.dev/access-enabled=true or remove the label")
 		issues++
 	}
-	if res.na != nil && labels[naming.LabelWorkspace] == "" && accessEnabled != valueTrue {
-		report.add("governance-labels:access-enabled", SeverityFail,
-			fmt.Sprintf("NamespaceAccess %q exists on standalone namespace %q without %s=true",
-				res.na.Name, targetNS, naming.LabelAccessEnabled),
-			fmt.Sprintf("Label namespace %q with %s=true (otherwise NamespaceAccessReconciler revokes all accounts)",
-				targetNS, naming.LabelAccessEnabled))
-		issues++
-	}
 	return issues
 }
 
-func (s *Service) checkTargetCRConditions(targetNS string, res *targetResources, report *DoctorReport) {
+func (s *Service) checkTargetCRConditions(res *targetResources, report *DoctorReport) {
 	if res.ws != nil {
 		inspectCRConditions("workspace/"+res.ws.Name, res.ws.Status.Conditions, report)
-	}
-	if res.nn != nil {
-		inspectCRConditions("namespacenetwork/"+res.nn.Name, res.nn.Status.Conditions, report)
-	}
-	if res.nqt != nil {
-		inspectCRConditions("namespacequota/"+res.nqt.Name, res.nqt.Status.Conditions, report)
-	}
-	if res.nq != nil {
-		inspectCRConditions("namespacequeue/"+res.nq.Name, res.nq.Status.Conditions, report)
-	}
-	if res.na != nil {
-		inspectCRConditions("namespaceaccess/"+res.na.Name, res.na.Status.Conditions, report)
-		var expiredAccounts []string
-		for _, acc := range res.na.Status.Accounts {
-			if acc.State == statusExpired {
-				expiredAccounts = append(expiredAccounts, acc.Name)
-			}
-		}
-		if len(expiredAccounts) > 0 {
-			report.add("namespaceaccess-expired-subjects", SeverityWarn,
-				fmt.Sprintf("NamespaceAccess %q has expired subject(s): %s", targetNS, strings.Join(expiredAccounts, ", ")),
-				fmt.Sprintf("Update expiresAt or remove expired subjects via `kubectl ws access delete <subject> -n %s`", targetNS))
-		}
 	}
 }
 
@@ -1055,7 +991,7 @@ func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, r
 	if len(missing) > 0 {
 		report.add("kueue-queues", SeverityFail,
 			fmt.Sprintf("missing Kueue object(s): %s", strings.Join(missing, ", ")),
-			fmt.Sprintf("Check NamespaceQueue/%s status and Kueue controller logs", targetNS))
+			fmt.Sprintf("Check Workspace status for namespace %q and Kueue controller logs", targetNS))
 		return
 	}
 	names := make([]string, 0, len(expected))
@@ -1067,9 +1003,6 @@ func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, r
 }
 
 func expectedQueuesForTarget(targetNS string, res *targetResources) []v1.QueueStatus {
-	if res.nq != nil && len(res.nq.Status.Queues) > 0 {
-		return res.nq.Status.Queues
-	}
 	if res.ws != nil && len(res.ws.Status.Queues) > 0 {
 		return res.ws.Status.Queues
 	}

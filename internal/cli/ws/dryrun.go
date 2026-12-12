@@ -260,10 +260,10 @@ func dryRunHints(text string) []string {
 	}
 	add("instance-type", "InstanceType policy rejected the workload: pick an InstanceType allowed by Workspace spec.compute.instanceTypePolicy (see `kubectl ws status <workspace>`)")
 	add("instance-type-policy", "InstanceType policy rejected the workload: request an allowed InstanceType or ask an admin to relax instanceTypePolicy to Optional")
-	add("max-exec-time", "The workload exceeds the namespace max execution time: shorten the Job/Pod or raise compute.maxExecutionTime on the Workspace/NamespaceQueue")
+	add("max-exec-time", "The workload exceeds the namespace max execution time: shorten the Job/Pod or raise compute.maxExecutionTime on the Workspace")
 	add("rdma", "RDMA resources need an RDMA-capable ResourcePool: confirm the family has rdma=true in `kubectl ws capacity` and request a multiple of the node GPU count")
 	add("queue-name", "Kueue queue label is required: run `kubectl ws doctor <workspace>` and check the namespace kueue-managed label plus LocalQueue names")
-	add("kueue", "Kueue rejected the queue reference: label workloads with kueue.x-k8s.io/queue-name=ondemand|spot and verify the ClusterQueue exists")
+	add("kueue", "Kueue rejected the queue reference: label workloads with kueue.x-k8s.io/queue-name=reserved|ondemand|spot and verify the ClusterQueue exists")
 	add("security-policy", "The security ValidatingAdmissionPolicy rejected this Pod: run as non-root with no privilege escalation and drop capabilities")
 	add("pod-security", "Pod Security Admission rejected this Pod: match the namespace pod-security.kubernetes.io/enforce level")
 	add("resourcequota", "The namespace ResourceQuota would be exceeded: check `kubectl ws status <workspace>` quota usage")

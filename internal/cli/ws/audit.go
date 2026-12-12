@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/access"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -92,13 +93,7 @@ func (s *Service) Audit(ctx context.Context, opts AuditOptions) error {
 
 type auditSnapshot struct {
 	workspaces []v1.Workspace
-	queueList  []v1.NamespaceQueue
-	quotaList  []v1.NamespaceQuota
-	netList    []v1.NamespaceNetwork
-	accessList []v1.NamespaceAccess
 	namespaces map[string]*corev1.Namespace
-	queues     map[string]*v1.NamespaceQueue
-	accesses   map[string]*v1.NamespaceAccess
 }
 
 func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, error) {
@@ -110,67 +105,36 @@ func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, err
 	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
 		return nil, fmt.Errorf("list Workspaces: %w", err)
 	}
-	var queueList v1.NamespaceQueueList
-	if err := ctrlClient.List(ctx, &queueList); err != nil && !meta.IsNoMatchError(err) {
-		return nil, fmt.Errorf("list NamespaceQueues: %w", err)
-	}
-	var quotaList v1.NamespaceQuotaList
-	if err := ctrlClient.List(ctx, &quotaList); err != nil && !meta.IsNoMatchError(err) {
-		return nil, fmt.Errorf("list NamespaceQuotas: %w", err)
-	}
-	var networkList v1.NamespaceNetworkList
-	if err := ctrlClient.List(ctx, &networkList); err != nil && !meta.IsNoMatchError(err) {
-		return nil, fmt.Errorf("list NamespaceNetworks: %w", err)
-	}
-	var accessList v1.NamespaceAccessList
-	if err := ctrlClient.List(ctx, &accessList); err != nil && !meta.IsNoMatchError(err) {
-		return nil, fmt.Errorf("list NamespaceAccesses: %w", err)
-	}
 	nsList, err := s.Clients.Kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list Namespaces: %w", err)
 	}
 	snap := &auditSnapshot{
 		workspaces: wsList.Items,
-		queueList:  queueList.Items,
-		quotaList:  quotaList.Items,
-		netList:    networkList.Items,
-		accessList: accessList.Items,
 		namespaces: make(map[string]*corev1.Namespace, len(nsList.Items)),
-		queues:     make(map[string]*v1.NamespaceQueue, len(queueList.Items)),
-		accesses:   make(map[string]*v1.NamespaceAccess, len(accessList.Items)),
 	}
 	for i := range nsList.Items {
 		snap.namespaces[nsList.Items[i].Name] = &nsList.Items[i]
 	}
-	for i := range queueList.Items {
-		snap.queues[queueList.Items[i].Name] = &queueList.Items[i]
-	}
-	for i := range accessList.Items {
-		snap.accesses[accessList.Items[i].Name] = &accessList.Items[i]
-	}
 	return snap, nil
 }
 
-// ComputeAudit gathers every Workspace plus standalone Namespace* CRs into a
-// deterministic compliance ledger.
+// ComputeAudit gathers every Workspace into a deterministic compliance ledger.
 func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	snap, err := s.collectAuditSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
 	namespaces := snap.namespaces
-	queues := snap.queues
-	accesses := snap.accesses
 
 	now := s.now()
-	rows := make([]AuditRow, 0, len(snap.workspaces)+len(queues))
-	managed := make(map[string]string, len(snap.workspaces))
+	rows := make([]AuditRow, 0, len(snap.workspaces))
 	for i := range snap.workspaces {
 		ws := &snap.workspaces[i]
 		ns := workspaceTargetNamespace(ws)
-		if ns != "" {
-			managed[ns] = ws.Name
+		egressMode := ""
+		if ws.Spec.Network != nil {
+			egressMode = string(ws.Spec.Network.EgressMode)
 		}
 		row := AuditRow{
 			Kind:        "Workspace",
@@ -178,93 +142,21 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 			Namespace:   ns,
 			Suspended:   isWorkspaceEffectivelySuspended(ws),
 			Isolation:   auditIsolation(ws, namespaces[ns]),
-			EgressMode:  string(ws.Spec.Network.EgressMode),
+			EgressMode:  egressMode,
 			PodSecurity: auditPodSecurity(namespaces[ns]),
 			ExpiresAt:   formatAuditTime(ws.Spec.ExpiresAt),
 			Conditions:  auditAbnormalConditions("Workspace", ws.Status.Conditions),
 		}
-		if q := queues[ns]; q != nil {
-			row.Guarantees = auditGuarantees(q.Spec.Guarantees)
-			row.SpotBorrow = auditSpot(q.Spec.Spot)
-			row.Suspended = row.Suspended || q.Spec.Suspend
-		} else if ws.Spec.Compute != nil {
-			row.Guarantees = auditGuarantees(ws.Spec.Compute.Guarantees)
+		if ws.Spec.Compute != nil {
+			if ws.Spec.Compute.Reserved != nil {
+				row.Guarantees = auditGuarantees(ws.Spec.Compute.Reserved.Quotas)
+			}
 			row.SpotBorrow = auditSpot(ws.Spec.Compute.Spot)
 		}
-		if a := accesses[ns]; a != nil {
-			row.AccessSubjects, row.AccessActive, row.AccessEarliestExpiry = auditAccess(a, now)
+		if recs, listErr := s.accessClient().List(ctx, ws.Name, ns); listErr == nil {
+			row.AccessSubjects, row.AccessActive, row.AccessEarliestExpiry = auditAccessRecords(recs, now)
 		}
 		rows = append(rows, row)
-	}
-
-	for i := range snap.queueList {
-		q := &snap.queueList[i]
-		if _, ok := managed[q.Name]; ok {
-			continue
-		}
-		row := AuditRow{
-			Kind:        "NamespaceQueue",
-			Name:        q.Name,
-			Namespace:   q.Name,
-			Suspended:   q.Spec.Suspend,
-			Isolation:   auditIsolation(nil, namespaces[q.Name]),
-			PodSecurity: auditPodSecurity(namespaces[q.Name]),
-			Guarantees:  auditGuarantees(q.Spec.Guarantees),
-			SpotBorrow:  auditSpot(q.Spec.Spot),
-			Conditions:  auditAbnormalConditions("NamespaceQueue", q.Status.Conditions),
-		}
-		if a := accesses[q.Name]; a != nil {
-			row.AccessSubjects, row.AccessActive, row.AccessEarliestExpiry = auditAccess(a, now)
-		}
-		rows = append(rows, row)
-	}
-	for i := range snap.quotaList {
-		q := &snap.quotaList[i]
-		if _, ok := managed[q.Name]; ok {
-			continue
-		}
-		rows = append(rows, AuditRow{
-			Kind:        "NamespaceQuota",
-			Name:        q.Name,
-			Namespace:   q.Name,
-			Suspended:   q.Spec.Suspend,
-			Isolation:   auditIsolation(nil, namespaces[q.Name]),
-			PodSecurity: auditPodSecurity(namespaces[q.Name]),
-			Conditions:  auditAbnormalConditions("NamespaceQuota", q.Status.Conditions),
-		})
-	}
-	for i := range snap.netList {
-		n := &snap.netList[i]
-		if _, ok := managed[n.Name]; ok {
-			continue
-		}
-		rows = append(rows, AuditRow{
-			Kind:        "NamespaceNetwork",
-			Name:        n.Name,
-			Namespace:   n.Name,
-			Isolation:   auditIsolation(nil, namespaces[n.Name]),
-			EgressMode:  string(n.Spec.EgressMode),
-			PodSecurity: auditPodSecurity(namespaces[n.Name]),
-			Conditions:  auditAbnormalConditions("NamespaceNetwork", n.Status.Conditions),
-		})
-	}
-	for i := range snap.accessList {
-		a := &snap.accessList[i]
-		if _, ok := managed[a.Name]; ok {
-			continue
-		}
-		subjects, active, earliest := auditAccess(a, now)
-		rows = append(rows, AuditRow{
-			Kind:                 "NamespaceAccess",
-			Name:                 a.Name,
-			Namespace:            a.Name,
-			Isolation:            auditIsolation(nil, namespaces[a.Name]),
-			PodSecurity:          auditPodSecurity(namespaces[a.Name]),
-			AccessSubjects:       subjects,
-			AccessActive:         active,
-			AccessEarliestExpiry: earliest,
-			Conditions:           auditAbnormalConditions("NamespaceAccess", a.Status.Conditions),
-		})
 	}
 
 	slices.SortFunc(rows, func(a, b AuditRow) int {
@@ -294,7 +186,7 @@ func auditIsolation(ws *v1.Workspace, ns *corev1.Namespace) string {
 			return "Isolated"
 		}
 	}
-	if ws != nil && ws.Spec.Network.IsolateCrossWorkspace != nil {
+	if ws != nil && ws.Spec.Network != nil && ws.Spec.Network.IsolateCrossWorkspace != nil {
 		if *ws.Spec.Network.IsolateCrossWorkspace {
 			return "Isolated"
 		}
@@ -317,8 +209,8 @@ func auditPodSecurity(ns *corev1.Namespace) string {
 	return "-"
 }
 
-// auditGuarantees renders guaranteed quotas per hardware family.
-func auditGuarantees(cq []v1.WorkspaceComputeQuota) []AuditGuarantee {
+// auditGuarantees renders reserved quotas per hardware family.
+func auditGuarantees(cq []v1.WorkspaceReservedQuota) []AuditGuarantee {
 	if len(cq) == 0 {
 		return nil
 	}
@@ -326,7 +218,7 @@ func auditGuarantees(cq []v1.WorkspaceComputeQuota) []AuditGuarantee {
 	for _, g := range cq {
 		out = append(out, AuditGuarantee{
 			Family:         naming.FlavorName(normalizeSimulatedGPUModel(g.GPUModel), g.RDMA),
-			GuaranteedGPUs: g.GuaranteedGPUs,
+			GuaranteedGPUs: g.GPUs,
 		})
 	}
 	slices.SortFunc(out, func(a, b AuditGuarantee) int { return strings.Compare(a.Family, b.Family) })
@@ -334,7 +226,7 @@ func auditGuarantees(cq []v1.WorkspaceComputeQuota) []AuditGuarantee {
 }
 
 // auditSpot summarizes opportunistic Spot quota.
-func auditSpot(spot *v1.WorkspaceSpotQuota) string {
+func auditSpot(spot *v1.WorkspaceElasticQueueSpec) string {
 	if spot == nil {
 		return ""
 	}
@@ -353,21 +245,22 @@ func auditSpot(spot *v1.WorkspaceSpotQuota) string {
 	return strings.Join(parts, ",")
 }
 
-// auditAccess counts declared subjects and reports the earliest access expiry.
-func auditAccess(a *v1.NamespaceAccess, now time.Time) (subjects, active int, earliest string) {
-	subjects = len(a.Spec.Subjects)
+// auditAccessRecords counts native Tier 2 subjects and reports the earliest access expiry.
+func auditAccessRecords(records []access.SubjectRecord, now time.Time) (subjects, active int, earliest string) {
+	subjects = len(records)
 	var earliestTime time.Time
-	for i := range a.Spec.Subjects {
-		sub := a.Spec.Subjects[i]
-		if sub.Suspended {
-			continue
-		}
-		if sub.ExpiresAt != nil && !sub.ExpiresAt.After(now) {
+	for i := range records {
+		rec := records[i]
+		if rec.Status != access.StatusActive {
 			continue
 		}
 		active++
-		if sub.ExpiresAt != nil && (earliestTime.IsZero() || sub.ExpiresAt.Time.Before(earliestTime)) {
-			earliestTime = sub.ExpiresAt.Time
+		if rec.ExpiresAt != "" {
+			if t, err := time.Parse(time.RFC3339, rec.ExpiresAt); err == nil && t.After(now) {
+				if earliestTime.IsZero() || t.Before(earliestTime) {
+					earliestTime = t
+				}
+			}
 		}
 	}
 	if !earliestTime.IsZero() {
@@ -422,11 +315,11 @@ func auditCells(row *AuditRow) []string {
 	for _, g := range row.Guarantees {
 		guaranteed = append(guaranteed, fmt.Sprintf("%s:%d", g.Family, g.GuaranteedGPUs))
 	}
-	access := "-"
+	accessStr := "-"
 	if row.AccessSubjects > 0 || row.AccessActive > 0 {
-		access = fmt.Sprintf("%d/%d", row.AccessActive, row.AccessSubjects)
+		accessStr = fmt.Sprintf("%d/%d", row.AccessActive, row.AccessSubjects)
 		if row.AccessEarliestExpiry != "" {
-			access += " until " + row.AccessEarliestExpiry
+			accessStr += " until " + row.AccessEarliestExpiry
 		}
 	}
 	conditions := "-"
@@ -443,7 +336,7 @@ func auditCells(row *AuditRow) []string {
 		valueOrDash(strings.Join(guaranteed, ",")),
 		valueOrDash(row.SpotBorrow),
 		valueOrDash(row.ExpiresAt),
-		access,
+		accessStr,
 		conditions,
 	}
 }

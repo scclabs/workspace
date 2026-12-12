@@ -173,7 +173,7 @@ func (c *ClusterHardwareCatalog) Update(
 
 func (c *ClusterHardwareCatalog) notifySubscribers(hash string) {
 	ev := event.GenericEvent{
-		Object: &v1.NamespaceQueue{
+		Object: &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: hash},
 		},
 	}

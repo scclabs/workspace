@@ -319,9 +319,12 @@ func main() {
 			RESTMapper:              mgr.GetRESTMapper(),
 			Config:                  cfg,
 			Recorder:                mgr.GetEventRecorder("workspace-controller"),
+			Catalog:                 hardwareCatalog,
 			Kueue:                   kueue,
 			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
-			AccessDisabled:          !enabledControllers[controller.NameAccess],
+			NetworkDisabled:         !enabledControllers[controller.NameNetwork],
+			QuotaDisabled:           !enabledControllers[controller.NameQuota],
+			QueueDisabled:           !enabledControllers[controller.NameQueue],
 			StorageDisabled:         !enabledControllers[controller.NameStorage],
 			SyncDisabled:            !enabledControllers[controller.NameSync],
 			PlatformClientSA:        platformClientSA,
@@ -378,69 +381,6 @@ func main() {
 		}); err != nil {
 			setupLog.Error(err, "Failed to add PriorityClass installer")
 			os.Exit(1)
-		}
-	}
-	if enabledControllers[controller.NameNetwork] {
-		reconcilers[controller.NameNetwork] = &controller.NamespaceNetworkReconciler{
-			Client:                  mgr.GetClient(),
-			APIReader:               mgr.GetAPIReader(),
-			RESTMapper:              mgr.GetRESTMapper(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-network"),
-			AccountsNamespace:       accountsNamespace,
-			ManagersNamespace:       managersNamespace,
-			MaxConcurrentReconciles: maxConcurrentReconciles,
-		}
-	}
-	if enabledControllers[controller.NameQuota] {
-		reconcilers[controller.NameQuota] = &controller.NamespaceQuotaReconciler{
-			Client:                  mgr.GetClient(),
-			APIReader:               mgr.GetAPIReader(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-quota"),
-			PlatformNamespace:       platform.Namespace(),
-			AccountsNamespace:       accountsNamespace,
-			ManagersNamespace:       managersNamespace,
-			MaxConcurrentReconciles: maxConcurrentReconciles,
-		}
-	}
-	if enabledControllers[controller.NameQueue] {
-		reconcilers[controller.NameQueue] = &controller.NamespaceQueueReconciler{
-			Client:                  mgr.GetClient(),
-			APIReader:               mgr.GetAPIReader(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-queue"),
-			Catalog:                 hardwareCatalog,
-			Kueue:                   kueue,
-			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
-			PlatformNamespace:       platform.Namespace(),
-			AccountsNamespace:       accountsNamespace,
-			ManagersNamespace:       managersNamespace,
-			MaxConcurrentReconciles: maxConcurrentReconciles,
-		}
-	}
-	if enabledControllers[controller.NameAccess] {
-		reconcilers[controller.NameAccess] = &controller.NamespaceAccessReconciler{
-			Client:                  mgr.GetClient(),
-			APIReader:               mgr.GetAPIReader(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-access"),
-			PlatformNamespace:       platform.Namespace(),
-			AccountsNamespace:       accountsNamespace,
-			ManagersNamespace:       managersNamespace,
-			MaxConcurrentReconciles: maxConcurrentReconciles,
-		}
-	}
-	if enabledControllers[controller.NameStorage] {
-		reconcilers[controller.NameStorage] = &controller.NamespaceStorageReconciler{
-			Client:                  mgr.GetClient(),
-			APIReader:               mgr.GetAPIReader(),
-			Config:                  cfg,
-			Recorder:                mgr.GetEventRecorder("workspace-storage"),
-			PlatformNamespace:       platform.Namespace(),
-			AccountsNamespace:       accountsNamespace,
-			ManagersNamespace:       managersNamespace,
-			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
 	for name, r := range reconcilers {

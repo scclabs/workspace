@@ -79,7 +79,7 @@ type CohortProjectionReconciler struct {
 // +kubebuilder:rbac:groups="",resources=nodes;configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools;namespacequeues,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools;workspaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors;cohorts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=topologies,verbs=get;list;watch;create;update;patch;delete
 
@@ -157,7 +157,7 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Watches(&corev1.Node{}, mapToRoot, builder.WithPredicates(nodeHardwareChangedPredicate())).
 		Watches(&v1.ResourcePool{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
-		Watches(&v1.NamespaceQueue{}, mapToRoot, builder.WithPredicates(namespaceQueueReservationPredicate())).
+		Watches(&v1.Workspace{}, mapToRoot, builder.WithPredicates(workspaceReservationPredicate())).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
 		Named("cohort-projection").
 		Complete(r)
@@ -190,9 +190,9 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	}
 
 	var (
-		nodes  corev1.NodeList
-		pools  v1.ResourcePoolList
-		queues v1.NamespaceQueueList
+		nodes      corev1.NodeList
+		pools      v1.ResourcePoolList
+		workspaces v1.WorkspaceList
 	)
 	if err := r.List(ctx, &nodes); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
@@ -200,8 +200,8 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	if err := r.List(ctx, &pools); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list resourcepools: %w", err)
 	}
-	if err := r.List(ctx, &queues); err != nil && !meta.IsNoMatchError(err) {
-		return ctrl.Result{}, fmt.Errorf("list namespacequeues: %w", err)
+	if err := r.List(ctx, &workspaces); err != nil && !meta.IsNoMatchError(err) {
+		return ctrl.Result{}, fmt.Errorf("list workspaces: %w", err)
 	}
 
 	opts := capacity.ClusterCapacityOptions{
@@ -209,7 +209,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		ComputeConfig:        computeCfg,
 		GPUResources:         gpuCfg.ResourceNames,
 	}
-	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, queues.Items)
+	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, workspaces.Items)
 	observeCohortMetrics(res)
 
 	topologySupported := kf.TopologyInstalled(r.RESTMapper())
@@ -267,7 +267,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	}
 	r.observeCapacityTransition(ctx, rootCohort, res)
 
-	if err := r.reconcileDepartmentCohorts(ctx, queues.Items, computeCfg); err != nil {
+	if err := r.reconcileDepartmentCohorts(ctx, workspaces.Items, computeCfg); err != nil {
 		return ctrl.Result{}, err
 	}
 	if topologySupported {
@@ -435,16 +435,16 @@ func (r *CohortProjectionReconciler) ensureManagedTopology(
 
 func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 	ctx context.Context,
-	queues []v1.NamespaceQueue,
+	workspaces []v1.Workspace,
 	computeCfg platform.ComputeConfig,
 ) error {
 	desired := map[string]bool{}
-	for i := range queues {
-		nq := &queues[i]
-		if capacity.IsInactiveQueueForReservations(nq) {
+	for i := range workspaces {
+		ws := &workspaces[i]
+		if capacity.IsInactiveWorkspaceForReservations(ws) {
 			continue
 		}
-		if dept := naming.DepartmentCohortName(nq.Spec.Cohort); dept != "" {
+		if dept := naming.DepartmentCohortName(ws.Spec.Compute.Cohort); dept != "" {
 			desired[dept] = true
 		}
 	}
