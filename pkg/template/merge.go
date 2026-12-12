@@ -27,7 +27,6 @@ func Merge(spec v1.WorkspaceSpec, defaults *v1.WorkspaceTemplateDefaults) v1.Wor
 	out.Network = mergeNetwork(out.Network, def.Network)
 	out.Quota = mergeQuota(out.Quota, def.Quota)
 	out.Compute = mergeCompute(out.Compute, def.Compute)
-	out.Storage = mergeStorage(out.Storage, def.Storage)
 	if len(out.StoragePools) == 0 && len(def.StoragePools) > 0 {
 		out.StoragePools = slices.Clone(def.StoragePools)
 	}
@@ -95,26 +94,6 @@ func mergeQuota(dst, def *v1.WorkspaceQuota) *v1.WorkspaceQuota {
 		out.StorageClasses = slices.Clone(def.StorageClasses)
 	}
 	out.LimitRange = mergeLimitRange(out.LimitRange, def.LimitRange)
-	return out
-}
-
-func mergeStorage(dst, def *v1.WorkspaceStorageSpec) *v1.WorkspaceStorageSpec {
-	if def == nil {
-		return dst
-	}
-	if dst == nil {
-		return def.DeepCopy()
-	}
-	out := dst.DeepCopy()
-	if len(out.StoragePools) == 0 && len(def.StoragePools) > 0 {
-		out.StoragePools = slices.Clone(def.StoragePools)
-	}
-	if len(out.Volumes) == 0 && len(def.Volumes) > 0 {
-		out.Volumes = slices.Clone(def.Volumes)
-	}
-	if len(out.SharedDatasets) == 0 && len(def.SharedDatasets) > 0 {
-		out.SharedDatasets = slices.Clone(def.SharedDatasets)
-	}
 	return out
 }
 

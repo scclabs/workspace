@@ -1,4 +1,3 @@
-{{- $isBasic := eq (include "workspace.isBasicProfile" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
 {{- $juicefsMask := eq (include "workspace.integrationEnabled" (dict "name" "juicefsMask" "context" .)) "true" }}
@@ -17,10 +16,6 @@
         "trustedControllerNamespaces" $trustedCtrlNS
       )
 }}
-{{- if $isBasic }}
-{{-   $_ := set $defaults "instanceTypes" (dict "defaultPolicy" "Optional") }}
-{{-   $_ := set $defaults "network" (dict "sandboxNamespace" "") }}
-{{- end }}
 {{- if $juicefsMask }}
 {{-   $_ := set $defaults "storage" (dict "csiConfigMasks" (list (dict "provisioner" "csi.juicefs.com" "storageClassPrefix" "shared-juice" "configMapName" "workspace-jfs-mask" "mountSubPath" ".config" "maskFileName" "empty"))) }}
 {{- end }}

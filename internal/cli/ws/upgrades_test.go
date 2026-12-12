@@ -1192,9 +1192,6 @@ func TestStatusQuotaAndAccessSections(t *testing.T) {
 		Status: v1.WorkspaceStatus{
 			Namespace: "team-qa",
 			Phase:     phaseRunning,
-			Volumes: []v1.StorageVolumeStatus{
-				{Name: "data", Kind: "volume", PVCName: "ws-vol-data", AccessMode: "ReadWriteMany", Phase: "Bound"},
-			},
 			Conditions: []metav1.Condition{{
 				Type:   v1.ConditionReady,
 				Status: metav1.ConditionTrue,
@@ -1265,8 +1262,6 @@ func TestStatusQuotaAndAccessSections(t *testing.T) {
 		"12",
 		"100",
 		"requests.cpu",
-		"Storage:",
-		"ws-vol-data",
 		"Access:",
 		"alice",
 		"wsa-team-qa-alice",

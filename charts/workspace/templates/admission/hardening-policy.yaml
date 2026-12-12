@@ -3,7 +3,6 @@
 {{- $podHardeningName := include "workspace.resourceName" (dict "suffix" "pod-hardening-policy" "context" $) }}
 {{- $workloadHardeningName := include "workspace.resourceName" (dict "suffix" "workload-hardening-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
-{{- $isBasic := eq (include "workspace.isBasicProfile" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
 {{- $hardeningActions := (include "workspace.hardeningPolicyActionsData" . | fromJson).items }}
@@ -46,9 +45,6 @@ spec:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
   - name: isVerifiedPlatformPod
-    {{- if $isBasic }}
-    expression: "false"
-    {{- else }}
     expression: >-
       request.userInfo.username in [
         'system:serviceaccount:kube-system:replicaset-controller',
@@ -61,7 +57,6 @@ spec:
       object.metadata.ownerReferences.exists(o,
         has(o.controller) && o.controller &&
         o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet'])
-    {{- end }}
   validations:
   - expression: >-
       variables.isCreate

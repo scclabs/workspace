@@ -308,8 +308,8 @@ spec:
                 properties:
                   freezeAccessOnExpiry:
                     description: |-
-                      freezeAccessOnExpiry suspends every Tier 2 subject of the managed NamespaceAccess
-                      (revoking RoleBindings and therefore external kubeconfig access) once spec.expiresAt
+                      freezeAccessOnExpiry suspends every managed Tier 2 RoleBinding
+                      (revoking external kubeconfig access) once spec.expiresAt
                       passes, in addition to suspending the queues. Defaults to false.
                     type: boolean
                   gracePeriodAfterExpiry:
@@ -633,151 +633,6 @@ spec:
                 items:
                   type: string
                 type: array
-              storage:
-                description: |-
-                  storage optionally projects persistent volumes and read-only shared datasets
-                  through a Workspace-owned NamespaceStorage.
-                properties:
-                  sharedDatasets:
-                    description: sharedDatasets projects platform-curated read-only
-                      datasets as ReadOnlyMany PVCs.
-                    items:
-                      description: |-
-                        SharedDatasetSpec projects one platform-curated read-only dataset into the workspace
-                        namespace as a ReadOnlyMany PersistentVolumeClaim.
-                      properties:
-                        name:
-                          description: name is the platform dataset catalog name (DNS-1123
-                            label).
-                          maxLength: 63
-                          minLength: 1
-                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                          type: string
-                        pvcName:
-                          description: pvcName overrides the projected PVC name; it
-                            defaults to "dataset-<name>".
-                          maxLength: 63
-                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                          type: string
-                        size:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          description: |-
-                            size is the requested capacity; when empty and volumeName is set the bound PV
-                            capacity is used, and non-positive values are rejected by the controller.
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
-                        storageClassName:
-                          description: storageClassName optionally selects the StorageClass
-                            for dynamic projection.
-                          maxLength: 253
-                          type: string
-                        volumeName:
-                          description: volumeName binds the projected PVC to a specific
-                            pre-provisioned ReadOnlyMany PV.
-                          maxLength: 253
-                          pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
-                          type: string
-                      required:
-                      - name
-                      type: object
-                      x-kubernetes-validations:
-                      - message: sharedDatasets[].storageClassName must be a non-empty
-                          StorageClass name
-                        rule: '!has(self.storageClassName) || (size(self.storageClassName)
-                          > 0 && self.storageClassName.matches(''^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$''))'
-                      - message: sharedDatasets[] must set volumeName (static PV binding)
-                          or storageClassName (dynamic provisioning)
-                        rule: has(self.volumeName) || has(self.storageClassName)
-                    maxItems: 16
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - name
-                    x-kubernetes-list-type: map
-                  storagePools:
-                    description: |-
-                      storagePools lists StorageClass names allowed for this workspace's volumes.
-                      Empty inherits spec.storagePools (Workspace StorageClass allowlist).
-                    items:
-                      type: string
-                    maxItems: 64
-                    type: array
-                  volumes:
-                    description: volumes declares read-write persistent data volumes
-                      for the namespace.
-                    items:
-                      description: |-
-                        StorageVolumeSpec declares one persistent data volume provisioned into the
-                        workspace namespace as a PersistentVolumeClaim.
-                      properties:
-                        accessMode:
-                          default: ReadWriteMany
-                          description: accessMode is the PVC access mode (defaults
-                            to ReadWriteMany for shared team volumes).
-                          enum:
-                          - ReadWriteOnce
-                          - ReadWriteMany
-                          - ReadOnlyMany
-                          - ReadWriteOncePod
-                          type: string
-                        name:
-                          description: name is the PVC name created inside the target
-                            namespace (DNS-1123 label).
-                          maxLength: 63
-                          minLength: 1
-                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                          type: string
-                        reclaimPolicy:
-                          default: Retain
-                          description: |-
-                            reclaimPolicy decides what happens to this volume when removed: Retain (default)
-                            detaches and keeps the PVC, Delete removes the PVC.
-                          enum:
-                          - Retain
-                          - Delete
-                          type: string
-                        size:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          description: size is the requested capacity (e.g. "500Gi");
-                            values <= 0 are rejected by the controller.
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
-                        storageClassName:
-                          description: |-
-                            storageClassName is the StorageClass backing this volume and must match the
-                            allowed storagePools of the workspace (or an existing StorageClass when unset).
-                          maxLength: 253
-                          minLength: 1
-                          type: string
-                      required:
-                      - name
-                      - size
-                      - storageClassName
-                      type: object
-                      x-kubernetes-validations:
-                      - message: volumes[].storageClassName must be a non-empty StorageClass
-                          name
-                        rule: '!has(self.storageClassName) || (size(self.storageClassName)
-                          > 0 && self.storageClassName.matches(''^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$''))'
-                      - message: volumes[].accessMode must be writable; read-only
-                          data belongs in sharedDatasets
-                        rule: '!has(self.accessMode) || size(self.accessMode) == 0
-                          || self.accessMode != ''ReadOnlyMany'''
-                    maxItems: 16
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - name
-                    x-kubernetes-list-type: map
-                type: object
-                x-kubernetes-validations:
-                - message: volumes[].name must not collide with a projected shared
-                    dataset PVC name
-                  rule: '!(has(self.volumes) && has(self.sharedDatasets)) || !self.volumes.exists(v,
-                    self.sharedDatasets.exists(s, (has(s.pvcName) && size(s.pvcName)
-                    > 0 ? s.pvcName : ''dataset-'' + s.name) == v.name))'
               storagePools:
                 description: |-
                   storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
@@ -974,37 +829,6 @@ spec:
                       type: string
                   required:
                   - clusterQueue
-                  - name
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
-              volumes:
-                description: volumes reports each projected persistent volume and
-                  shared dataset.
-                items:
-                  description: StorageVolumeStatus reports the reconciled state of
-                    one projected volume or dataset.
-                  properties:
-                    accessMode:
-                      description: accessMode is the effective PVC access mode.
-                      type: string
-                    kind:
-                      description: kind is "volume" or "sharedDataset".
-                      type: string
-                    name:
-                      description: name is the spec entry name (volume name or dataset
-                        name).
-                      type: string
-                    phase:
-                      description: phase is Bound, Pending, Missing, or Invalid.
-                      type: string
-                    pvcName:
-                      description: pvcName is the projected PersistentVolumeClaim
-                        name inside the namespace.
-                      type: string
-                  required:
                   - name
                   type: object
                 type: array

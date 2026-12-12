@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/scclabs/workspace/pkg/naming"
@@ -53,9 +52,6 @@ func hasUnsafePathSegment(p string) bool {
 }
 
 func validateStorageConfig(s *StorageConfig) error {
-	if err := validateSharedDatasets(s.SharedDatasets); err != nil {
-		return err
-	}
 	for i := range s.CSIConfigMasks {
 		r := &s.CSIConfigMasks[i]
 		r.Provisioner = strings.TrimSpace(r.Provisioner)
@@ -334,42 +330,6 @@ func validateEgressProfiles(profiles map[string]EgressProfile) error {
 			proxyOwner = name
 		}
 		profiles[name] = profile
-	}
-	return nil
-}
-
-// validateSharedDatasets validates the read-only shared dataset catalog.
-func validateSharedDatasets(datasets []SharedDatasetConfig) error {
-	seen := make(map[string]struct{}, len(datasets))
-	for i := range datasets {
-		d := &datasets[i]
-		d.Name = strings.TrimSpace(d.Name)
-		d.StorageClassName = strings.TrimSpace(d.StorageClassName)
-		d.VolumeHandle = strings.TrimSpace(d.VolumeHandle)
-		d.Size = strings.TrimSpace(d.Size)
-		d.AccessMode = strings.TrimSpace(d.AccessMode)
-		field := fmt.Sprintf("storage.sharedDatasets[%d]", i)
-		if errs := validation.IsDNS1123Label(d.Name); len(errs) > 0 {
-			return fmt.Errorf("%s.name %q: %s", field, d.Name, errs[0])
-		}
-		if _, dup := seen[d.Name]; dup {
-			return fmt.Errorf("%s.name %q: duplicate dataset", field, d.Name)
-		}
-		seen[d.Name] = struct{}{}
-		if d.StorageClassName == "" || d.VolumeHandle == "" {
-			return fmt.Errorf("%s: storageClassName and volumeHandle are required", field)
-		}
-		if d.Size != "" {
-			if _, err := resource.ParseQuantity(d.Size); err != nil {
-				return fmt.Errorf("%s.size %q: %w", field, d.Size, err)
-			}
-		}
-		if d.AccessMode == "" {
-			d.AccessMode = "ReadOnlyMany"
-		}
-		if d.AccessMode != "ReadOnlyMany" && d.AccessMode != "ReadOnlyOnce" {
-			return fmt.Errorf("%s.accessMode %q: shared datasets must be ReadOnlyMany or ReadOnlyOnce", field, d.AccessMode)
-		}
 	}
 	return nil
 }

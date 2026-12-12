@@ -862,57 +862,6 @@ network:
 	}
 }
 
-func TestSharedDatasetsConfig(t *testing.T) {
-	c, err := Parse([]byte(`
-storage:
-  sharedDatasets:
-    - name: hf-models-ro
-      storageClassName: juicefs-shared
-      volumeHandle: jfs-public-models
-      size: 10Ti
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(c.Storage.SharedDatasets) != 1 {
-		t.Fatalf("sharedDatasets = %+v", c.Storage.SharedDatasets)
-	}
-	ds := c.Storage.SharedDatasets[0]
-	if ds.Name != "hf-models-ro" || ds.StorageClassName != "juicefs-shared" ||
-		ds.VolumeHandle != "jfs-public-models" || ds.Size != "10Ti" || ds.AccessMode != "ReadOnlyMany" {
-		t.Fatalf("shared dataset = %+v", ds)
-	}
-
-	invalid := map[string]string{
-		"duplicate": `
-storage:
-  sharedDatasets:
-    - {name: dup, storageClassName: sc, volumeHandle: a}
-    - {name: dup, storageClassName: sc, volumeHandle: b}
-`,
-		"missing handle": `
-storage:
-  sharedDatasets:
-    - {name: no-handle, storageClassName: sc}
-`,
-		"writable mode": `
-storage:
-  sharedDatasets:
-    - {name: rw, storageClassName: sc, volumeHandle: a, accessMode: ReadWriteMany}
-`,
-		"bad size": `
-storage:
-  sharedDatasets:
-    - {name: bad-size, storageClassName: sc, volumeHandle: a, size: ten-ti}
-`,
-	}
-	for name, data := range invalid {
-		if _, err := Parse([]byte(data)); err == nil {
-			t.Errorf("%s: expected validation error", name)
-		}
-	}
-}
-
 func TestResourcePoolHealthAndLifecycleConfig(t *testing.T) {
 	c, err := Parse([]byte(`
 resourcePool:

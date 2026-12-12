@@ -322,28 +322,10 @@ type CSIConfigMaskRule struct {
 	MaskFileName string `json:"maskFileName,omitempty"`
 }
 
-// StorageConfig configures project trash retention defaults, CSI credential-masking
-// rules, and the read-only shared dataset catalog.
+// StorageConfig configures project trash retention defaults and CSI credential-masking rules.
 type StorageConfig struct {
 	DefaultTrashRetention string              `json:"defaultTrashRetention,omitempty"`
 	CSIConfigMasks        []CSIConfigMaskRule `json:"csiConfigMasks,omitempty"`
-	// SharedDatasets lists read-only platform datasets distributable to tenants.
-	SharedDatasets []SharedDatasetConfig `json:"sharedDatasets,omitempty"`
-}
-
-// SharedDatasetConfig declares a read-only platform dataset and the storage
-// pool it is projected from into tenant Namespaces.
-type SharedDatasetConfig struct {
-	// Name is the catalog name tenants reference from NamespaceStorage.
-	Name string `json:"name"`
-	// StorageClassName selects the platform storage pool backing the dataset.
-	StorageClassName string `json:"storageClassName,omitempty"`
-	// VolumeHandle identifies the pre-provisioned volume or CSI handle.
-	VolumeHandle string `json:"volumeHandle,omitempty"`
-	// Size is the advertised dataset size (e.g. "10Ti").
-	Size string `json:"size,omitempty"`
-	// AccessMode is restricted to read-only modes (defaults to ReadOnlyMany).
-	AccessMode string `json:"accessMode,omitempty"`
 }
 
 // Storage is an alias for StorageConfig preserved for caller compatibility.

@@ -325,7 +325,6 @@ func main() {
 			NetworkDisabled:         !enabledControllers[controller.NameNetwork],
 			QuotaDisabled:           !enabledControllers[controller.NameQuota],
 			QueueDisabled:           !enabledControllers[controller.NameQueue],
-			StorageDisabled:         !enabledControllers[controller.NameStorage],
 			SyncDisabled:            !enabledControllers[controller.NameSync],
 			PlatformClientSA:        platformClientSA,
 			PlatformClientNamespace: platform.Namespace(),

@@ -14,7 +14,7 @@
    - **可选 `overlay-nri` `/dev/shm` 回填**：当开启 `integrations.overlayNRI.enabled=true` 时，Pod 路径按容器名读取 `overlay.nri.scclabs.dev/shm-size-percent.<container>`，在 `/dev/shm` `emptyDir{medium: Memory}` 的 `sizeLimit` 为空时按注入后的 memory limit 百分比自动回填；
    - **可选 CSI 配置掩码**：当开启 `integrations.juicefsMask.enabled=true` 或配置 `platform.config.storage.csiConfigMasks` 时，`PodMutator` 自动向挂载对应 CSI PVC/临时卷的容器（含 `ephemeralContainers`）注入只读空文件掩码并禁止 `subPathExpr` 绕过。
 3. **RDMA**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与白名单 Multus/Spiderpool CNI 注解并签发 `security.workspace.scclabs.dev/cni-granted: "true"`；全面禁止 `spec.hostNetwork: true` 与手写 CNI/Spiderpool 注解，单副本或非 RDMA 规格声明 `rdma=true` 会被拒绝。
-4. **优先级与开源原生接入**：`profile=ai`（开启 Kueue）下按业务等级选择 `kp-*` PriorityClass；`profile=basic` 或 `instanceTypePolicy: Optional` 允许原生 `Deployment`/`Job` 与按需开启集成的 `PyTorchJob`/`MPIJob`/`RayJob`/`JobSet`/`LeaderWorkerSet`/vLLM 手写 `resources`（受 `optionalGuardrails` 校验，建议配合 `Workspace.spec.quota` 与 `quota.limitRange` 限制资源；若存量 `Workspace` 已落库 `Strict`，切换时需在 CR 上显式改为 `Optional`）。
+4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `kp-*` PriorityClass；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生 `Deployment`/`Job` 与按需开启集成的 `PyTorchJob`/`MPIJob`/`RayJob`/`JobSet`/`LeaderWorkerSet`/vLLM 手写 `resources`（受 `optionalGuardrails` 校验，建议配合 `Workspace.spec.quota` 与 `quota.limitRange` 限制资源；若存量 `Workspace` 已落库 `Strict`，切换时需在 CR 上显式改为 `Optional`）。
 
 ```yaml
 apiVersion: batch/v1
@@ -50,16 +50,16 @@ spec:
 | --- | --- | --- | --- |
 | `workspace.scclabs.dev/name` | `<ws>` | 表示该租户 NS 由 `Workspace` 全量托管，用于归属与互斥 | `Workspace` 控制器 |
 | `workspace.scclabs.dev/build-for` | `<ws>` | 标识伴生 `<ns>-build` 构建命名空间；原生排除在租户 VAP/Webhook 与 Tier 1 RoleBinding 作用域外 | `Workspace` 控制器 |
-| `workspace.scclabs.dev/network-isolated` | `"true"` | 参与东西向隔离判定 | `NamespaceNetwork` 控制器 |
-| `workspace.scclabs.dev/webhook-mutate` | `"true"` | 启用 2 个 Mutating Webhook（规格、默认队列与执行时长注入） | `Workspace` / `NamespaceQueue` 控制器 / 管理员 |
+| `workspace.scclabs.dev/network-isolated` | `"true"` | 参与东西向隔离判定 | `Workspace` 控制器 |
+| `workspace.scclabs.dev/webhook-mutate` | `"true"` | 启用 2 个 Mutating Webhook（规格、默认队列与执行时长注入） | `Workspace` 控制器 / 管理员 |
 | `workspace.scclabs.dev/security-policy` | `"enforce"` | 启用租户零信任 VAP（除 `workload-queue` 外的全部策略，含可选 `image-policy`） | `Workspace` 控制器 / 管理员 |
-| `workspace.scclabs.dev/kueue-managed` | `"true"` | 启用 `workload-queue-policy` VAP | `Workspace` / `NamespaceQueue` 控制器 / 管理员 |
-| `workspace.scclabs.dev/default-queue` | `<queue>` | Webhook 零 CRD 查询读取的默认队列（如 `ondemand` / `spot`） | `Workspace` / `NamespaceQueue` 控制器 |
-| `workspace.scclabs.dev/default-instance-type` | `<it>` | Webhook 零 CRD 查询读取的兜底规格（配置非空时写入） | `Workspace` / `NamespaceQueue` 控制器 |
-| `workspace.scclabs.dev/max-exec-time-ondemand` | `<seconds>` | Webhook 零 CRD 查询读取的 `ondemand` 默认与上限最大执行时长（秒） | `Workspace` / `NamespaceQueue` 控制器 |
-| `workspace.scclabs.dev/max-exec-time-spot` | `<seconds>` | Webhook 零 CRD 查询读取的 `spot` 默认与上限最大执行时长（秒） | `Workspace` / `NamespaceQueue` 控制器 |
-| `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（独立 `NamespaceQueue` 缺省补 `Optional`） | `Workspace` / `NamespaceQueue` 控制器 / 管理员 |
-| `workspace.scclabs.dev/access-enabled` | `"true"` | 允许 `NamespaceAccess` 对该存量 NS 生效 | 集群管理员 |
+| `workspace.scclabs.dev/kueue-managed` | `"true"` | 启用 `workload-queue-policy` VAP | `Workspace` 控制器 / 管理员 |
+| `workspace.scclabs.dev/default-queue` | `<queue>` | Webhook 零 CRD 查询读取的默认队列（`reserved` / `ondemand` / `spot`） | `Workspace` 控制器 |
+| `workspace.scclabs.dev/default-instance-type` | `<it>` | Webhook 零 CRD 查询读取的兜底规格（配置非空时写入） | `Workspace` 控制器 |
+| `workspace.scclabs.dev/max-exec-time-reserved` | `<seconds>` | Webhook 零 CRD 查询读取的 `reserved` 默认与上限最大执行时长（秒） | `Workspace` 控制器 |
+| `workspace.scclabs.dev/max-exec-time-ondemand` | `<seconds>` | Webhook 零 CRD 查询读取的 `ondemand` 默认与上限最大执行时长（秒） | `Workspace` 控制器 |
+| `workspace.scclabs.dev/max-exec-time-spot` | `<seconds>` | Webhook 零 CRD 查询读取的 `spot` 默认与上限最大执行时长（秒） | `Workspace` 控制器 |
+| `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（纳管存量 NS 缺省 `Optional`） | `Workspace` 控制器 / 管理员 |
 
 为存量 Namespace 按需开启安全护栏时，**必须成对打标**（否则缺失 `instance-type-policy` 将按 `Strict` 要求所有 Pod 声明 `InstanceType`）：
 
@@ -93,9 +93,8 @@ kubectl label ns team-alpha \
   - `devbox-policy` / `devbox-hardening-policy`（仅当 `integrations.devbox.enabled=true` 时渲染）：要求 `instance-type` 与 `queue-name`、禁手填 `spec.resources`、白名单约束 `kueue.x-k8s.io/*`、拦截池/系统容忍度、MIG/RDMA 设备资源与 `gateway.scclabs.dev/*`（以及启用 `overlayNRI` 时的 `overlay.nri.scclabs.dev/*`）。
   - `image-policy` / `workload-image-policy` / `devbox-image-policy`（可选，默认关闭，`devbox-image-policy` 仅在 `integrations.devbox.enabled=true` 时渲染）：支持 `allowedRegistries` 前缀白名单与 `forbidLatestTag`（强制严格摘要正则 `^.+@sha256:[0-9a-f]{64}$` 拒绝畸形 `@sha256:bad`，且 `devbox-image-policy` 拒绝空 `spec.image`）。
   - `namespace-label-guard`：限制仅 Manager SA、`clusterAdminGroups` 与 `clusterAdminUsers` 可变更 Namespace 上的 `workspace.scclabs.dev/*` 标签（含 `build-for`；仅豁免信息性标签 `workspace.scclabs.dev/identity`）。
-  - `<fullname>-platform-rb-scope-policy`：限制 Tier 1 仅能在租户 `Workspace` 托管的 Namespace 内（**明确排除 `endsWith('-build')` 及携带 `workspace.scclabs.dev/build-for` 的构建命名空间**）绑定身份命名空间 SA 到白名单 ClusterRole，并将 `UPDATE`/`DELETE` 严格限制在 Tier 1 自身管理的 RoleBinding（禁止修改或删除 `workspace-platform-managers`、`NamespaceAccess` 控制器托管或集群管理员创建的 RoleBinding）。
-  - `<fullname>-adopt-scope-policy`：禁止 Tier 1 设置 `spec.adoptExistingNamespace=true`，并拦截 `Workspace.spec.access.subjects` 中的 `system:*` 与 `kubeadm:*` 主体；同时包含三条越权保护：① 非集群管理员不得在 `CREATE` 时设置或 `UPDATE` 时修改 `spec.billing`；② `spec.deletionProtection` 由 `true` 改为 `false` 或被移除时拒绝，防删锁不可被 Tier 1 关闭；③ `UPDATE` 阶段不得变更 `spec.templateRef`（`name`/`syncPolicy`），Tier 1 可在创建时选择模板但不可改指向。
-  - `<fullname>-modular-scope-policy`：禁止 Tier 1 将 `Namespace*` 挂载到系统/保留/`*-build` 命名空间、直接篡改/删除 `Workspace` 子 CR，或向 `NamespaceAccess` 注入 `system:*`/`kubeadm:*` 主体。
+  - `<fullname>-platform-rb-scope-policy`：限制 Tier 1 仅能在租户 `Workspace` 托管的 Namespace 内（**明确排除 `endsWith('-build')` 及携带 `workspace.scclabs.dev/build-for` 的构建命名空间**）绑定身份命名空间 SA 到白名单 ClusterRole，并将 `UPDATE`/`DELETE` 严格限制在 Tier 1 自身管理的 RoleBinding（禁止修改或删除 `workspace-platform-managers` 或集群管理员创建的 RoleBinding）。
+  - `<fullname>-adopt-scope-policy`：禁止 Tier 1 设置 `spec.adoptExistingNamespace=true`；同时保护 `spec.deletionProtection` 不可被 Tier 1 关闭/移除、以及 `UPDATE` 阶段不得变更 `spec.templateRef`（`name`/`syncPolicy`）。
   - `<fullname>-httproute-policy`（启用 `integrations.gatewayAPI` 且配置网关与域名时渲染）：要求租户 `HTTPRoute.spec.hostnames` 至少一项且必须位于 `*.<ns>.<ingress.domain>` 之下，`parentRefs` 必须指向平台 Gateway；所有插值参数经 `workspace.celStringList` 严格净化后以单引号 CEL 字面量拼接，渲染期拒绝引号/反斜杠/空白/控制字符，杜绝 CEL 模板注入。
   - `spot` 队列优先级双保险：`PodMutator`/`WorkloadMutator` 与 `tenant-policy`/`workload-queue-policy` VAP 均禁止在 `spot` 队列声明高优先级（`kp-infer-high`/`kp-devbox`/`kp-train`），缺省自动对齐 `kp-spot-opportunistic`。
 
@@ -149,36 +148,23 @@ subjects: [{kind: ServiceAccount, name: wsm-platform-ops, namespace: workspace-m
 
 签发：`kubectl -n workspace-managers create token wsm-platform-ops --duration=720h`。
 
-### Tier 2：单 Workspace / 存量 Namespace 使用者
+### Tier 2：单 Workspace 使用者（零 CRD 原生方案）
 
-支持两种管理方式（可共存，互不冲突）：
+通过 `pkg/access` Go SDK 与 `kubectl ws access -w <workspace>` 直接编排 `workspace-accounts/wsa-<ws>-<subject>` `ServiceAccount`、OIDC `User`/`Group` `RoleBinding` 与 `TokenRequest`（支持 `--expires-at` TTL 自动过期清理与到期冻结）：
 
-1. **声明式 `NamespaceAccess` / `Workspace.spec.access`（推荐，适用 Workspace NS 与 `access-enabled=true` 存量 NS）**：
-   - 支持 `kind: ServiceAccount`（托管 `workspace-accounts/wsn-<ns>-<subject>`）、OIDC `kind: User` 与 `kind: Group`（严格禁止 `system:*` 与 `kubeadm:*` 保留系统主体），并支持 `expiresAt` TTL 到期自动撤销 RoleBinding；
-   - 可通过 `kubectl ws access ... -n <namespace>` 直接声明式操作 `NamespaceAccess` 并签发短期 kubeconfig：
-   ```bash
-   kubectl label ns team-alpha workspace.scclabs.dev/access-enabled=true
-   # 声明式管理 NamespaceAccess（支持 --kind ServiceAccount|User|Group 与 --expires-at）
-   kubectl ws access create alice -n team-alpha --role runner --issue --duration 24h -o alice.kubeconfig
-   kubectl ws access create alice@example.com -n team-alpha --kind User --role admin --expires-at 2027-01-01T00:00:00Z
-   kubectl ws access list -n team-alpha
-   kubectl ws access kubeconfig alice -n team-alpha --duration 24h -o alice.kubeconfig
-   kubectl ws access revoke alice -n team-alpha
-   kubectl ws access delete alice -n team-alpha
-   ```
-2. **命令式 `kubectl ws access -w <workspace>`（管理 `workspace-accounts/wsa-<ws>-<subject>`）**：
-   ```bash
-   # 角色可选 runner（默认，workspace-external-runner）| admin（workspace-admin）| view（workspace-view）
-   kubectl ws access create alice -w team-llm --role runner --issue --duration 720h -o alice.kubeconfig
-   kubectl ws access list -w team-llm
-   kubectl ws access set-role alice -w team-llm --role view
-   kubectl ws access exec alice -w team-llm -- kubectl get pods   # 15m 短期免落盘会话
-   kubectl ws access revoke alice -w team-llm                     # 换 UID 吊销
-   kubectl ws access suspend alice -w team-llm                    # 移除 RoleBinding（冻结 ≠ 吊销）
-   kubectl ws access resume alice -w team-llm
-   kubectl ws access delete alice -w team-llm
-   kubectl ws access adopt-legacy --dry-run                       # 纳管存量 tenant-<ws> 账号
-   ```
+```bash
+# 角色可选 runner（默认，workspace-external-runner）| admin（workspace-admin）| view（workspace-view）
+kubectl ws access create alice -w team-llm --role runner --issue --duration 720h -o alice.kubeconfig
+kubectl ws access create alice@example.com -w team-llm --kind User --role admin --expires-at 2027-01-01T00:00:00Z
+kubectl ws access list -w team-llm
+kubectl ws access set-role alice -w team-llm --role view
+kubectl ws access exec alice -w team-llm -- kubectl get pods   # 15m 短期免落盘会话
+kubectl ws access revoke alice -w team-llm                     # 换 UID 吊销
+kubectl ws access suspend alice -w team-llm                    # 移除 RoleBinding（冻结 ≠ 吊销）
+kubectl ws access resume alice -w team-llm
+kubectl ws access delete alice -w team-llm
+kubectl ws access adopt-legacy --dry-run                       # 纳管存量 tenant-<ws> 账号
+```
 
 ### `kubectl-ws` 运维与诊断命令
 
@@ -191,7 +177,7 @@ kubectl ws doctor [team-llm | -n <ns>]           # 集群级只读诊断（Manag
 kubectl ws simulate --workspace team-llm --gpu-model 5090 --guaranteed 16
                                                  # 只读 What-If：对比调整保底前后的可调度/预留/热备/可售保底与 Shortfall（零写入）
 kubectl ws dry-run -f job.yaml -n team-llm       # Server-Side DryRun 走完 Webhook + VAP，打印注入字段 diff 或拒绝原因（零持久化）
-kubectl ws audit [--format table|json|csv]       # 导出合规台账：隔离模式、PSA、保底/Spot 配额、到期、NamespaceAccess 主体/TTL 与异常 Conditions
+kubectl ws audit [--format table|json|csv]       # 导出合规台账：隔离模式、PSA、保底/Spot 配额、到期、托管 Tier 2 主体/TTL 与异常 Conditions
 kubectl ws suspend team-llm                      # 暂停 Workspace（Hold）；追加 --drain 使用 HoldAndDrain 排空运行中负载
 kubectl ws resume team-llm                       # 恢复已暂停的 Workspace
 kubectl ws version                               # 打印 kubectl-ws 版本与构建信息
@@ -203,6 +189,6 @@ kubectl ws completion zsh                        # 生成 bash / zsh / fish / po
 - `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），隔离平台与敏感凭据；需要管理业务 Secret 的主体请分配 `admin`，只读排障请分配 `view`。
 - `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。
 - `kubectl ws dry-run` 使用 Kubernetes Server-Side DryRun：完整经过 Mutating/Validating Webhook 与 VAP，但不会持久化任何对象；`kubectl ws simulate` 与 `kubectl ws audit` 均为只读，可放心在生产集群执行。
-- `suspend` 仅移除 RBAC 绑定（立即可返回 `403 Forbidden`），不吊销已签发 JWT；凭据疑似泄漏时必须执行 `revoke`（或递增 `NamespaceAccess` 的 `revokeNonce`）轮换 SA UID（受 `kube-apiserver` 约 10s JWT 认证缓存影响，已用过的旧 Token 约 10s 后彻底返回 `401 Unauthorized`；如需立即断权，先 `suspend` 或直接 `delete`）。
+- `suspend` 仅移除 RBAC 绑定（立即可返回 `403 Forbidden`），不吊销已签发 JWT；凭据疑似泄漏时必须执行 `revoke` 轮换 SA UID（受 `kube-apiserver` 约 10s JWT 认证缓存影响，已用过的旧 Token 约 10s 后彻底返回 `401 Unauthorized`；如需立即断权，先 `suspend` 或直接 `delete`）。
 - CLI 创建的所有租户 `RoleBinding` 均携带 `app.kubernetes.io/managed-by=workspace` 与 `workspace.scclabs.dev/name=<ws>` 标签，以配合删除 `Workspace` 时的级联清理。
 - 卸载 Helm Release（或同时关闭 `identity.enabled`、`rbac.externalAccessRoles.enabled`、`rbac.platformClient.enabled`）会删除 Helm 托管的身份命名空间及其中的全部 SA；如需跨卸载保留，请预建命名空间并设置 `identity.createNamespaces=false`。

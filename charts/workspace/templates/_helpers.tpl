@@ -119,23 +119,7 @@ Validate identity namespaces: distinct, valid DNS-1123 labels, and not reserved 
 {{- end }}
 
 {{/*
-Validated deployment profile: "ai" (default) or "basic".
-*/}}
-{{- define "workspace.profile" -}}
-{{- $p := default "ai" .Values.profile -}}
-{{- if not (or (eq $p "ai") (eq $p "basic")) -}}
-{{- fail (printf "invalid profile %q: must be \"ai\" or \"basic\"" $p) -}}
-{{- end -}}
-{{- $p -}}
-{{- end }}
-
-{{- define "workspace.isBasicProfile" -}}
-{{- if eq (include "workspace.profile" .) "basic" }}true{{ else }}false{{ end -}}
-{{- end }}
-
-{{/*
 Opt-in integration toggle helper (null-safe under --reuse-values).
-profile=basic forces all optional/AI integrations off cleanly.
 Input dict:
   - name: integration key under .Values.integrations (e.g. "devbox", "overlayNRI", "juicefsMask",
           "gatewayAPI", "kubeflow", "ray", "jobset", "lws", "agents")
@@ -144,20 +128,16 @@ Input dict:
 {{- define "workspace.integrationEnabled" -}}
 {{- $ctx := .context -}}
 {{- $name := .name -}}
-{{- if eq (include "workspace.isBasicProfile" $ctx) "true" -}}
-false
-{{- else -}}
-{{-   $integrations := $ctx.Values.integrations | default dict -}}
-{{-   if and (kindIs "map" $integrations) (hasKey $integrations $name) -}}
-{{-     $entry := index $integrations $name -}}
-{{-     if and (kindIs "map" $entry) (hasKey $entry "enabled") (not (kindIs "invalid" $entry.enabled)) $entry.enabled -}}
+{{- $integrations := $ctx.Values.integrations | default dict -}}
+{{- if and (kindIs "map" $integrations) (hasKey $integrations $name) -}}
+{{-   $entry := index $integrations $name -}}
+{{-   if and (kindIs "map" $entry) (hasKey $entry "enabled") (not (kindIs "invalid" $entry.enabled)) $entry.enabled -}}
 true
-{{-     else -}}
-false
-{{-     end -}}
 {{-   else -}}
 false
 {{-   end -}}
+{{- else -}}
+false
 {{- end -}}
 {{- end }}
 
@@ -165,8 +145,6 @@ false
 {{- $kueue := .Values.kueue | default dict -}}
 {{- if and (hasKey $kueue "enabled") (not (kindIs "invalid" $kueue.enabled)) -}}
 {{- printf "%t" $kueue.enabled -}}
-{{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
-false
 {{- else -}}
 true
 {{- end -}}
@@ -176,8 +154,6 @@ true
 {{- $rp := .Values.resourcePool | default dict -}}
 {{- if and (hasKey $rp "enabled") (not (kindIs "invalid" $rp.enabled)) -}}
 {{- printf "%t" $rp.enabled -}}
-{{- else if eq (include "workspace.isBasicProfile" .) "true" -}}
-false
 {{- else -}}
 true
 {{- end -}}
@@ -390,7 +366,7 @@ true
 
 {{- define "workspace.controllersCSV" -}}
 {{- $enabled := list -}}
-{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "storage" "sync" -}}
+{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "sync" -}}
 {{-   if eq (include "workspace.controllerEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}
