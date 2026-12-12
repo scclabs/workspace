@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -102,7 +103,7 @@ func (w *sharedSourceWatchSets) platformOrSharedConfigMapPredicate(platformNS st
 			if !okOld || !okNew {
 				return true
 			}
-			return !maps.Equal(oldCM.Data, newCM.Data) || !byteMapsEqual(oldCM.BinaryData, newCM.BinaryData)
+			return !maps.Equal(oldCM.Data, newCM.Data) || !byteMapEqual(oldCM.BinaryData, newCM.BinaryData)
 		},
 	}
 }
@@ -126,7 +127,7 @@ func (w *sharedSourceWatchSets) sharedSourceSecretPredicate(platformNS string) p
 			}
 			return oldSec.Type != newSec.Type ||
 				oldSec.Labels[naming.LabelShareable] != newSec.Labels[naming.LabelShareable] ||
-				!byteMapsEqual(oldSec.Data, newSec.Data)
+				!byteMapEqual(oldSec.Data, newSec.Data)
 		},
 	}
 }
@@ -148,18 +149,21 @@ func (w *sharedSourceWatchSets) sharedSourceSecretTypedPredicate(platformNS stri
 			}
 			return e.ObjectOld.Type != e.ObjectNew.Type ||
 				e.ObjectOld.Labels[naming.LabelShareable] != e.ObjectNew.Labels[naming.LabelShareable] ||
-				!byteMapsEqual(e.ObjectOld.Data, e.ObjectNew.Data)
+				!byteMapEqual(e.ObjectOld.Data, e.ObjectNew.Data)
 		},
 	}
 }
 
-func syncSharedLabels(wsName string) map[string]string {
+func syncSharedLabels(wsName, shardLabel string) map[string]string {
 	lbls := map[string]string{
 		naming.LabelManagedBy:      naming.ManagedBy,
 		naming.LabelSharedResource: valueTrue,
 	}
 	if wsName != "" {
 		lbls[naming.LabelWorkspace] = wsName
+	}
+	if shardLabel != "" {
+		lbls[naming.LabelShard] = shardLabel
 	}
 	return lbls
 }
@@ -185,17 +189,56 @@ func cloneByteMap(src map[string][]byte) map[string][]byte {
 	return dst
 }
 
-func byteMapsEqual(a, b map[string][]byte) bool {
-	if len(a) != len(b) {
-		return false
+// ensureCSIMaskConfigMapsForNS provisions immutable empty-file ConfigMaps declared in
+// cfg.Storage.CSIConfigMasks (used by PodMutator to mask sensitive CSI driver
+// config files inside tenant containers). Uses cached ConfigMap reads via c.
+func ensureCSIMaskConfigMapsForNS(
+	ctx context.Context, c client.Client, cfg *platform.Config, ns, wsName, shardLabel string,
+) error {
+	if cfg == nil || len(cfg.Storage.CSIConfigMasks) == 0 {
+		return nil
 	}
-	for k, va := range a {
-		vb, ok := b[k]
-		if !ok || !bytes.Equal(va, vb) {
-			return false
+	byName := make(map[string]map[string]string, len(cfg.Storage.CSIConfigMasks))
+	order := make([]string, 0, len(cfg.Storage.CSIConfigMasks))
+	for _, rule := range cfg.Storage.CSIConfigMasks {
+		cmName := strings.TrimSpace(rule.ConfigMapName)
+		if cmName == "" {
+			continue
+		}
+		maskFile := strings.TrimSpace(rule.MaskFileName)
+		if maskFile == "" {
+			maskFile = "empty"
+		}
+		if _, ok := byName[cmName]; !ok {
+			byName[cmName] = map[string]string{}
+			order = append(order, cmName)
+		}
+		byName[cmName][maskFile] = ""
+	}
+	immutable := true
+	lbls := map[string]string{naming.LabelManagedBy: naming.ManagedBy}
+	if wsName != "" {
+		lbls[naming.LabelWorkspace] = wsName
+	}
+	if shardLabel != "" {
+		lbls[naming.LabelShard] = shardLabel
+	}
+	for _, cmName := range order {
+		cm := &corev1.ConfigMap{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cmName,
+				Namespace: ns,
+				Labels:    lbls,
+			},
+			Immutable: &immutable,
+			Data:      byName[cmName],
+		}
+		if _, err := applyIfChanged(ctx, c, cm); err != nil {
+			return fmt.Errorf("apply CSI mask ConfigMap %s/%s: %w", ns, cmName, err)
 		}
 	}
-	return true
+	return nil
 }
 
 func secretPayloadData(src *corev1.Secret) map[string][]byte {
@@ -263,10 +306,9 @@ func (s *sharedResourceSyncer) getSourceSecret(
 }
 
 func (s *sharedResourceSyncer) syncConfigMaps(
-	ctx context.Context, eventObj client.Object, nsName, wsName string, refs []platform.SharedObjectRef,
+	ctx context.Context, eventObj client.Object, nsName, wsName, shardLabel string, refs []platform.SharedObjectRef,
 ) (map[string]struct{}, error) {
 	log := logf.FromContext(ctx)
-	destReader := s.uncachedReader()
 	desired := make(map[string]struct{}, len(refs))
 
 	for _, ref := range refs {
@@ -287,18 +329,27 @@ func (s *sharedResourceSyncer) syncConfigMaps(
 			return desired, fmt.Errorf("get shared ConfigMap %s/%s: %w", srcNS, ref.Name, err)
 		}
 
-		lbls := syncSharedLabels(wsName)
+		lbls := syncSharedLabels(wsName, shardLabel)
 		data := maps.Clone(src.Data)
 		binData := cloneByteMap(src.BinaryData)
 
+		// Managed ConfigMaps are cached by LabelManagedBy=workspace (P1), avoiding uncached API reads.
 		existing := &corev1.ConfigMap{}
-		err := destReader.Get(ctx, types.NamespacedName{Namespace: nsName, Name: targetName}, existing)
+		err := s.client.Get(ctx, types.NamespacedName{Namespace: nsName, Name: targetName}, existing)
 		if apierrors.IsNotFound(err) {
-			if createErr := s.client.Create(ctx, &corev1.ConfigMap{
+			createErr := s.client.Create(ctx, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: targetName, Namespace: nsName, Labels: lbls},
 				Data:       data,
 				BinaryData: binData,
-			}); createErr != nil {
+			})
+			if apierrors.IsAlreadyExists(createErr) {
+				log.Info("Skipping shared ConfigMap conflict with unmanaged object",
+					"namespace", nsName, "configMap", targetName)
+				recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceConflict, "SyncSharedResource",
+					"ConfigMap %s/%s already exists and is not managed as a shared resource", nsName, targetName)
+				continue
+			}
+			if createErr != nil {
 				return desired, fmt.Errorf("create shared ConfigMap %s/%s: %w", nsName, targetName, createErr)
 			}
 			continue
@@ -313,7 +364,7 @@ func (s *sharedResourceSyncer) syncConfigMaps(
 				"ConfigMap %s/%s already exists and is not managed as a shared resource", nsName, targetName)
 			continue
 		}
-		if !maps.Equal(existing.Labels, lbls) || !maps.Equal(existing.Data, data) || !byteMapsEqual(existing.BinaryData, binData) {
+		if !maps.Equal(existing.Labels, lbls) || !maps.Equal(existing.Data, data) || !byteMapEqual(existing.BinaryData, binData) {
 			existing.Labels = lbls
 			existing.Data = data
 			existing.BinaryData = binData
@@ -326,10 +377,9 @@ func (s *sharedResourceSyncer) syncConfigMaps(
 }
 
 func (s *sharedResourceSyncer) syncSecrets(
-	ctx context.Context, eventObj client.Object, nsName, wsName string, cfg *platform.Config, refs []platform.SharedObjectRef,
+	ctx context.Context, eventObj client.Object, nsName, wsName, shardLabel string, cfg *platform.Config, refs []platform.SharedObjectRef,
 ) (map[string]struct{}, time.Duration, error) {
 	log := logf.FromContext(ctx)
-	saReader := s.uncachedReader()
 	desired := make(map[string]struct{}, len(refs))
 	var blockedNames []string
 	if cfg != nil {
@@ -363,7 +413,7 @@ func (s *sharedResourceSyncer) syncSecrets(
 			continue
 		}
 
-		lbls := syncSharedLabels(wsName)
+		lbls := syncSharedLabels(wsName, shardLabel)
 		var anns map[string]string
 		if ref.AttachImagePullSecret {
 			anns = map[string]string{annotationSharedAttachPullSecret: valueTrue}
@@ -414,7 +464,7 @@ func (s *sharedResourceSyncer) syncSecrets(
 				}); createErr != nil {
 					return desired, requeue, fmt.Errorf("recreate shared Secret %s/%s: %w", nsName, targetName, createErr)
 				}
-			} else if !maps.Equal(existing.Labels, lbls) || !maps.Equal(existing.Annotations, anns) || !byteMapsEqual(existing.Data, data) {
+			} else if !maps.Equal(existing.Labels, lbls) || !maps.Equal(existing.Annotations, anns) || !byteMapEqual(existing.Data, data) {
 				existing.Labels = lbls
 				existing.Annotations = anns
 				existing.Data = data
@@ -425,13 +475,13 @@ func (s *sharedResourceSyncer) syncSecrets(
 		}
 
 		if ref.AttachImagePullSecret {
-			saReq, saErr := ensureDefaultSAPullSecret(ctx, s.client, saReader, nsName, targetName)
+			saReq, saErr := ensureDefaultSAPullSecret(ctx, s.client, s.client, nsName, targetName)
 			if saErr != nil {
 				return desired, requeue, fmt.Errorf("attach shared imagePullSecret %s/%s: %w", nsName, targetName, saErr)
 			}
 			requeue = minPositiveDuration(requeue, saReq)
 		} else if wasAttached {
-			if rmErr := removeDefaultSAPullSecret(ctx, s.client, saReader, nsName, targetName); rmErr != nil {
+			if rmErr := removeDefaultSAPullSecret(ctx, s.client, s.client, nsName, targetName); rmErr != nil {
 				return desired, requeue, fmt.Errorf("detach shared imagePullSecret %s/%s: %w", nsName, targetName, rmErr)
 			}
 		}
@@ -450,7 +500,8 @@ func (s *sharedResourceSyncer) pruneConfigMaps(
 		match[naming.LabelWorkspace] = wsName
 	}
 	cmList := &corev1.ConfigMapList{}
-	if err := s.uncachedReader().List(ctx, cmList, client.InNamespace(nsName), match); err != nil && !apierrors.IsNotFound(err) {
+	// Managed ConfigMaps are cached by LabelManagedBy=workspace (P1).
+	if err := s.client.List(ctx, cmList, client.InNamespace(nsName), match); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	for i := range cmList.Items {
@@ -478,7 +529,6 @@ func (s *sharedResourceSyncer) pruneSecrets(
 	if wsName != "" {
 		match[naming.LabelWorkspace] = wsName
 	}
-	saReader := s.uncachedReader()
 	secList := &corev1.SecretList{}
 	// Managed Secrets are cached by LabelManagedBy=workspace.
 	if err := s.client.List(ctx, secList, client.InNamespace(nsName), match); err != nil && !apierrors.IsNotFound(err) {
@@ -493,7 +543,7 @@ func (s *sharedResourceSyncer) pruneSecrets(
 			continue
 		}
 		if sec.Annotations[annotationSharedAttachPullSecret] == valueTrue {
-			if err := removeDefaultSAPullSecret(ctx, s.client, saReader, nsName, sec.Name); err != nil {
+			if err := removeDefaultSAPullSecret(ctx, s.client, s.client, nsName, sec.Name); err != nil {
 				return err
 			}
 		}
@@ -534,8 +584,9 @@ func (r *WorkspaceReconciler) reconcileSharedResources(
 		return 0, nil
 	}
 	syncer := r.sharedSyncer()
+	shardLabel := ShardLabelValue(ws.Name, r.ShardCount)
 	if hasConfiguredCM || hadShared {
-		desiredCMs, err := syncer.syncConfigMaps(ctx, ws, ns, ws.Name, cfg.SharedResources.ConfigMaps)
+		desiredCMs, err := syncer.syncConfigMaps(ctx, ws, ns, ws.Name, shardLabel, cfg.SharedResources.ConfigMaps)
 		if err != nil {
 			return 0, err
 		}
@@ -547,7 +598,7 @@ func (r *WorkspaceReconciler) reconcileSharedResources(
 	if hasConfiguredSec || hadShared {
 		var desiredSecrets map[string]struct{}
 		var err error
-		desiredSecrets, requeue, err = syncer.syncSecrets(ctx, ws, ns, ws.Name, cfg, cfg.SharedResources.Secrets)
+		desiredSecrets, requeue, err = syncer.syncSecrets(ctx, ws, ns, ws.Name, shardLabel, cfg, cfg.SharedResources.Secrets)
 		if err != nil {
 			return 0, err
 		}

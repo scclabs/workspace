@@ -279,7 +279,7 @@ func newSimulateCmd(newSvc func() (*Service, error)) *cobra.Command {
 	cmd.Flags().BoolVar(&rdma, "rdma", false, "Simulate the RDMA-capable variant of the GPU family")
 	cmd.Flags().Int32Var(&guaranteed, "guaranteed", 0, "Guaranteed GPUs to simulate (defaults to the current guarantee)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit the simulation report as JSON")
-	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: table | json (overrides --json)")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: table | json | yaml (overrides --json)")
 	return cmd
 }
 
@@ -307,7 +307,7 @@ func newDryRunCmd(newSvc func() (*Service, error)) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&file, "filename", "f", "", "Manifest file containing one or more YAML documents (use - for stdin)")
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", "Default namespace for documents that omit metadata.namespace")
-	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: table | json")
+	cmd.Flags().StringVarP(&output, "output", "o", "", "Output format: table | json | yaml")
 	return cmd
 }
 
@@ -327,7 +327,7 @@ func newAuditCmd(newSvc func() (*Service, error)) *cobra.Command {
 			return svc.Audit(c.Context(), AuditOptions{Format: format})
 		},
 	}
-	cmd.Flags().StringVar(&format, "format", "", "Output format: table | json | csv")
+	cmd.Flags().StringVar(&format, "format", "", "Output format: table | json | yaml | csv")
 	return cmd
 }
 
@@ -759,25 +759,6 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		},
 	)
 
-	var (
-		adoptWS     string
-		adoptDryRun bool
-	)
-	adoptCmd := &cobra.Command{
-		Use:   "adopt-legacy",
-		Short: "Add standard workspace labels to pre-existing tenant-<ws> ServiceAccounts and RoleBindings without rotating UID",
-		Args:  cobra.NoArgs,
-		RunE: func(c *cobra.Command, _ []string) error {
-			svc, err := newSvc()
-			if err != nil {
-				return err
-			}
-			return svc.AdoptLegacyAccess(c.Context(), adoptWS, adoptDryRun)
-		},
-	}
-	adoptCmd.Flags().StringVarP(&adoptWS, "workspace", "w", "", "Limit adoption to one Workspace name")
-	adoptCmd.Flags().BoolVar(&adoptDryRun, "dry-run", false, "Preview legacy accounts that would be adopted without modifying cluster objects")
-
-	cmd.AddCommand(createCmd, listCmd, kubeconfigCmd, setRoleCmd, execCmd, revokeCmd, suspendCmd, resumeCmd, deleteCmd, adoptCmd)
+	cmd.AddCommand(createCmd, listCmd, kubeconfigCmd, setRoleCmd, execCmd, revokeCmd, suspendCmd, resumeCmd, deleteCmd)
 	return cmd
 }

@@ -1,4 +1,4 @@
-package platform
+package platformloader
 
 import (
 	"context"
@@ -12,6 +12,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 func TestLoaderFallbackWhenMissing(t *testing.T) {
@@ -32,8 +34,8 @@ func TestLoaderFallbackWhenMissing(t *testing.T) {
 func TestLoaderInvalidate(t *testing.T) {
 	ctx := context.Background()
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},
-		Data:       map[string]string{ConfigKey: "namespacePrefix: old-\n"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: platform.ConfigMapName},
+		Data:       map[string]string{platform.ConfigKey: "namespacePrefix: old-\n"},
 	}
 	c := fake.NewClientBuilder().WithObjects(cm).Build()
 	l := &Loader{Reader: c, Namespace: "workspace-system"}
@@ -50,7 +52,6 @@ func TestLoaderInvalidate(t *testing.T) {
 		t.Fatalf("prefix = %q, want old-", got)
 	}
 
-	// The cache holds the old config until it is invalidated.
 	update(t, c, "namespacePrefix: new-\n")
 	if got := prefix(); got != "old-" {
 		t.Fatalf("cached prefix = %q, want old- before invalidation", got)
@@ -67,10 +68,10 @@ func TestLoaderResourceVersionShortCircuit(t *testing.T) {
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:       "workspace-system",
-			Name:            ConfigMapName,
+			Name:            platform.ConfigMapName,
 			ResourceVersion: "100",
 		},
-		Data: map[string]string{ConfigKey: "namespacePrefix: rv-\n"},
+		Data: map[string]string{platform.ConfigKey: "namespacePrefix: rv-\n"},
 	}
 	c := fake.NewClientBuilder().WithObjects(cm).Build()
 	l := &Loader{Reader: c, Namespace: "workspace-system", TTL: time.Millisecond}
@@ -81,7 +82,6 @@ func TestLoaderResourceVersionShortCircuit(t *testing.T) {
 	}
 	time.Sleep(5 * time.Millisecond)
 
-	// TTL expired, but ResourceVersion is unchanged -> returns identical *Config pointer without re-parsing.
 	second, err := l.Get(ctx)
 	if err != nil {
 		t.Fatalf("second Get: %v", err)
@@ -90,7 +90,6 @@ func TestLoaderResourceVersionShortCircuit(t *testing.T) {
 		t.Fatalf("expected ResourceVersion short-circuit to reuse *Config pointer")
 	}
 
-	// Updating the ConfigMap bumps ResourceVersion -> parses new Config.
 	update(t, c, "namespacePrefix: rv2-\n")
 	time.Sleep(5 * time.Millisecond)
 	third, err := l.Get(ctx)
@@ -129,8 +128,8 @@ func (b *blockingReader) Get(ctx context.Context, key client.ObjectKey, obj clie
 
 func TestLoaderSingleFlightAndContextCancellation(t *testing.T) {
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},
-		Data:       map[string]string{ConfigKey: "namespacePrefix: sf-\n"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: platform.ConfigMapName},
+		Data:       map[string]string{platform.ConfigKey: "namespacePrefix: sf-\n"},
 	}
 	base := fake.NewClientBuilder().WithObjects(cm).Build()
 	br := &blockingReader{
@@ -142,7 +141,7 @@ func TestLoaderSingleFlightAndContextCancellation(t *testing.T) {
 
 	const workers = 32
 	var wg sync.WaitGroup
-	results := make([]*Config, workers)
+	results := make([]*platform.Config, workers)
 	errs := make([]error, workers)
 	for i := range workers {
 		wg.Add(1)
@@ -152,17 +151,14 @@ func TestLoaderSingleFlightAndContextCancellation(t *testing.T) {
 		}(i)
 	}
 
-	// Wait until leader enters Reader.Get.
 	<-br.entered
 
-	// A follower with a short timeout must unblock on its own ctx cancellation.
 	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if _, err := l.Get(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected cancelled follower to return DeadlineExceeded, got %v", err)
 	}
 
-	// Release single-flight leader: all 32 workers share ONE API server Get call.
 	close(br.release)
 	wg.Wait()
 
@@ -181,8 +177,8 @@ func TestLoaderSingleFlightAndContextCancellation(t *testing.T) {
 
 func TestLoaderInvalidateDuringInFlightRefresh(t *testing.T) {
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},
-		Data:       map[string]string{ConfigKey: "namespacePrefix: stale-\n"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: platform.ConfigMapName},
+		Data:       map[string]string{platform.ConfigKey: "namespacePrefix: stale-\n"},
 	}
 	base := fake.NewClientBuilder().WithObjects(cm).Build()
 	br := &blockingReader{
@@ -192,61 +188,77 @@ func TestLoaderInvalidateDuringInFlightRefresh(t *testing.T) {
 	}
 	l := &Loader{Reader: br, Namespace: "workspace-system"}
 
-	done := make(chan error, 1)
-	go func() {
-		_, err := l.Get(context.Background())
-		done <- err
-	}()
+	type result struct {
+		cfg *platform.Config
+		err error
+	}
+	done := make(chan result, 2)
+	for range 2 {
+		go func() {
+			cfg, err := l.Get(context.Background())
+			done <- result{cfg: cfg, err: err}
+		}()
+	}
 	<-br.entered
+	time.Sleep(10 * time.Millisecond)
 
 	// Update ConfigMap and invalidate while first fetch is still blocked.
 	update(t, base, "namespacePrefix: fresh-\n")
 	l.Invalidate()
 	close(br.release)
-	if err := <-done; err != nil {
-		t.Fatalf("first Get failed: %v", err)
-	}
 
-	// Next Get must NOT see stale cached value from pre-invalidation flight.
-	cfg, err := l.Get(context.Background())
-	if err != nil {
-		t.Fatalf("post-invalidation Get: %v", err)
-	}
-	if cfg.NamespacePrefix != "fresh-" {
-		t.Fatalf("got prefix %q after concurrent Invalidate, want fresh-", cfg.NamespacePrefix)
+	for i := range 2 {
+		r := <-done
+		if r.err != nil {
+			t.Fatalf("caller %d failed: %v", i, r.err)
+		}
+		if r.cfg.NamespacePrefix != "fresh-" {
+			t.Fatalf("caller %d got stale prefix %q after concurrent Invalidate, want fresh-", i, r.cfg.NamespacePrefix)
+		}
 	}
 }
 
-func TestLoaderLastKnownGoodFallback(t *testing.T) {
+func TestLoaderLastKnownGoodFallbackAndValidityCallback(t *testing.T) {
 	ctx := context.Background()
 
-	// Cold start with invalid YAML must return an error (no prior LKG).
 	badCM := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},
-		Data:       map[string]string{ConfigKey: "ingress:\n  port: 99999\n"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: platform.ConfigMapName},
+		Data:       map[string]string{platform.ConfigKey: "ingress:\n  port: 99999\n"},
 	}
-	coldLoader := &Loader{Reader: fake.NewClientBuilder().WithObjects(badCM).Build(), Namespace: "workspace-system"}
+	var valid atomic.Bool
+	valid.Store(true)
+	coldLoader := &Loader{
+		Reader:           fake.NewClientBuilder().WithObjects(badCM).Build(),
+		Namespace:        "workspace-system",
+		OnValidityChange: func(v bool) { valid.Store(v) },
+	}
 	if _, err := coldLoader.Get(ctx); err == nil {
 		t.Fatal("expected cold-start invalid config to return error")
 	}
+	if valid.Load() {
+		t.Fatal("expected OnValidityChange(false) on invalid cold start")
+	}
 
-	// Warm loader with valid config, then corrupt the ConfigMap and reload.
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},
-		Data:       map[string]string{ConfigKey: "namespacePrefix: lkg-\n"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: platform.ConfigMapName},
+		Data:       map[string]string{platform.ConfigKey: "namespacePrefix: lkg-\n"},
 	}
 	c := fake.NewClientBuilder().WithObjects(cm).Build()
-	l := &Loader{Reader: c, Namespace: "workspace-system", TTL: time.Millisecond}
+	l := &Loader{
+		Reader:           c,
+		Namespace:        "workspace-system",
+		TTL:              time.Millisecond,
+		OnValidityChange: func(v bool) { valid.Store(v) },
+	}
 
 	good, err := l.Get(ctx)
 	if err != nil {
 		t.Fatalf("initial Get: %v", err)
 	}
-	if good.NamespacePrefix != "lkg-" {
-		t.Fatalf("initial prefix = %q, want lkg-", good.NamespacePrefix)
+	if !valid.Load() {
+		t.Fatal("expected valid=true after initial valid Get")
 	}
 
-	// Corrupt the ConfigMap and force reload via TTL expiry.
 	update(t, c, "ingress:\n  port: 99999\n")
 	time.Sleep(5 * time.Millisecond)
 
@@ -257,59 +269,28 @@ func TestLoaderLastKnownGoodFallback(t *testing.T) {
 	if fallback != good || fallback.NamespacePrefix != "lkg-" {
 		t.Fatalf("expected LKG config pointer, got %+v", fallback)
 	}
-
-	// Even after Invalidate, LKG fallback still protects against invalid YAML.
-	l.Invalidate()
-	fallbackAfterInv, err := l.Get(ctx)
-	if err != nil {
-		t.Fatalf("expected LKG fallback after Invalidate, got %v", err)
-	}
-	if fallbackAfterInv != good {
-		t.Fatalf("expected LKG config after Invalidate")
+	if valid.Load() {
+		t.Fatal("expected valid=false on LKG fallback")
 	}
 
-	// Once fixed, the next reload picks up the new valid config.
 	update(t, c, "namespacePrefix: recovered-\n")
 	l.Invalidate()
 	recovered, err := l.Get(ctx)
 	if err != nil {
 		t.Fatalf("recovered Get: %v", err)
 	}
-	if recovered.NamespacePrefix != "recovered-" {
-		t.Fatalf("recovered prefix = %q, want recovered-", recovered.NamespacePrefix)
+	if recovered.NamespacePrefix != "recovered-" || !valid.Load() {
+		t.Fatalf("recovered = %+v valid=%v, want recovered- and true", recovered, valid.Load())
 	}
-}
-
-func BenchmarkLoaderGetParallel(b *testing.B) {
-	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},
-		Data:       map[string]string{ConfigKey: "namespacePrefix: ws-\n"},
-	}
-	c := fake.NewClientBuilder().WithObjects(cm).Build()
-	l := &Loader{Reader: c, Namespace: "workspace-system"}
-	ctx := context.Background()
-	if _, err := l.Get(ctx); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			cfg, err := l.Get(ctx)
-			if err != nil || cfg == nil {
-				b.Fatalf("unexpected Get result: %v %v", cfg, err)
-			}
-		}
-	})
 }
 
 func update(t *testing.T, c client.Client, data string) {
 	t.Helper()
 	cm := &corev1.ConfigMap{}
-	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "workspace-system", Name: ConfigMapName}, cm); err != nil {
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "workspace-system", Name: platform.ConfigMapName}, cm); err != nil {
 		t.Fatal(err)
 	}
-	cm.Data[ConfigKey] = data
+	cm.Data[platform.ConfigKey] = data
 	if err := c.Update(context.Background(), cm); err != nil {
 		t.Fatal(err)
 	}

@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -39,26 +38,28 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
-// DefaultCohortDebounce coalesces bursty Node, ResourcePool, and NamespaceQueue
+// DefaultCohortDebounce coalesces bursty Node, ResourcePool, and Workspace
 // updates into a single cluster capacity projection pass.
 const DefaultCohortDebounce = 250 * time.Millisecond
 
 // CohortProjectionReconciler computes cluster-wide N+1 hot-spare capacity across
-// Nodes, ResourcePools, and NamespaceQueues (the single source of truth for
+// Nodes, ResourcePools, and Workspaces (the single source of truth for
 // guaranteed quotas), publishes the compact ClusterHardwareCatalog snapshot, and
 // projects single-tier hardware-family Kueue ResourceFlavors, optional TAS
-// Topologies, department Cohorts, and the cluster root Cohort ("root-gpu-pool").
+// Topologies, department Cohorts, cohort-shared ClusterQueues, WorkloadPriorityClasses,
+// and the cluster root Cohort ("root-gpu-pool").
 type CohortProjectionReconciler struct {
 	client.Client
-	Config   *platform.Loader
+	Config   *platformloader.Loader
 	Recorder events.EventRecorder
 	Catalog  *ClusterHardwareCatalog
 
@@ -81,7 +82,7 @@ type CohortProjectionReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools;workspaces,verbs=get;list;watch
-// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors;cohorts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors;cohorts;clusterqueues;workloadpriorityclasses,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=topologies,verbs=get;list;watch;create;update;patch;delete
 
 func (r *CohortProjectionReconciler) now() time.Time {
@@ -180,10 +181,10 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&v1.ResourcePool{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
 		Watches(&v1.Workspace{}, mapToRoot, builder.WithPredicates(workspaceReservationPredicate())).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
-		Watches(unstructuredCacheKey(kf.CohortGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
-		Watches(unstructuredCacheKey(kf.ResourceFlavorGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
-	if kf.TopologyInstalled(mgr.GetRESTMapper()) {
-		b = b.Watches(unstructuredCacheKey(kf.TopologyGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
+		Watches(unstructuredCacheKey(kueue.CohortGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
+		Watches(unstructuredCacheKey(kueue.ResourceFlavorGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
+	if kueue.TopologyInstalled(mgr.GetRESTMapper()) {
+		b = b.Watches(unstructuredCacheKey(kueue.TopologyGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
 	}
 	return b.Named("cohort-projection").Complete(r)
 }
@@ -201,6 +202,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		defaultHotSpare int32
 		rdmaCfg         platform.InstanceTypeRDMA
 		computeCfg      platform.ComputeConfig
+		rpCfg           platform.ResourcePoolConfig
 		gpuCfg          platform.GPUConfig
 	)
 	if r.Config != nil {
@@ -211,6 +213,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		defaultHotSpare = cfg.DefaultHotSpareNodes
 		rdmaCfg = cfg.InstanceTypes.RDMA
 		computeCfg = cfg.Compute
+		rpCfg = cfg.ResourcePool
 		gpuCfg = cfg.GPU
 	}
 
@@ -232,17 +235,17 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	opts := capacity.ClusterCapacityOptions{
 		DefaultHotSpareNodes: defaultHotSpare,
 		ComputeConfig:        computeCfg,
+		ResourcePoolConfig:   rpCfg,
 		GPUResources:         gpuCfg.ResourceNames,
 	}
 	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, workspaces.Items)
 	observeCohortMetrics(res)
 
-	topologySupported := kf.TopologyInstalled(r.RESTMapper())
+	topologySupported := kueue.TopologyInstalled(r.RESTMapper())
 	desiredTopologies := map[string]bool{}
 	appliedTopologies := map[string]bool{}
 	activeTopoConflicts := map[string]bool{}
-	cohortFlavors := make([]kf.FlavorQuota, 0, len(res.Projections))
-	desiredFlavors := make(map[string]bool, len(res.Projections))
+	cohortFlavors := make([]kueue.FlavorQuota, 0, len(res.Projections))
 	for _, proj := range res.Projections {
 		poolName := ""
 		if proj.OwningPool != nil {
@@ -271,12 +274,11 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 			topologyName = ""
 		}
 
-		rf := kf.ResourceFlavorWithTopology(proj.Name, poolName, proj.NodeLabels, proj.Taints, topologyName)
+		rf := kueue.ResourceFlavorWithTopology(proj.Name, poolName, proj.NodeLabels, proj.Taints, topologyName)
 		if _, err := applyIfChanged(ctx, r.Client, rf); err != nil {
 			return ctrl.Result{}, fmt.Errorf("apply ResourceFlavor %s: %w", proj.Name, err)
 		}
-		desiredFlavors[proj.Name] = true
-		cohortFlavors = append(cohortFlavors, kf.FlavorQuota{
+		cohortFlavors = append(cohortFlavors, kueue.FlavorQuota{
 			Name:        proj.Name,
 			GPUResource: proj.GPUResource,
 			NominalGPU:  proj.EffectiveCohortGPUs,
@@ -286,7 +288,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 
 	gpuResources := instancetype.ClusterGPUResourceNames(nodes.Items, gpuCfg.ResourceNames)
 	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, rdmaCfg)
-	rootCohort := kf.RootCohortWithResources(naming.RootCohort, cohortFlavors, gpuResources, extraResources)
+	rootCohort := kueue.RootCohortWithResources(naming.RootCohort, cohortFlavors, gpuResources, extraResources)
 	if _, err := applyIfChanged(ctx, r.Client, rootCohort); err != nil {
 		return ctrl.Result{}, fmt.Errorf("apply Cohort %s: %w", naming.RootCohort, err)
 	}
@@ -305,9 +307,6 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		if err := r.pruneStaleTopologies(ctx, desiredTopologies); err != nil {
 			return ctrl.Result{}, err
 		}
-	}
-	if err := r.pruneLegacyFlavors(ctx, desiredFlavors); err != nil {
-		return ctrl.Result{}, err
 	}
 	if r.Catalog != nil {
 		r.Catalog.Update(res, pools.Items, gpuResources, extraResources)
@@ -384,7 +383,7 @@ func (r *CohortProjectionReconciler) recordCohortEvent(
 	}
 	target := fallback
 	live := &unstructured.Unstructured{}
-	live.SetGroupVersionKind(kf.CohortGVK)
+	live.SetGroupVersionKind(kueue.CohortGVK)
 	if err := r.Get(ctx, client.ObjectKey{Name: naming.RootCohort}, live); err == nil {
 		target = live
 	}
@@ -430,7 +429,7 @@ func (r *CohortProjectionReconciler) ensureManagedTopology(
 	activeConflicts map[string]bool,
 ) (bool, error) {
 	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(kf.TopologyGVK)
+	existing.SetGroupVersionKind(kueue.TopologyGVK)
 	err := r.Get(ctx, client.ObjectKey{Name: topologyName}, existing)
 	foundExisting := false
 	switch {
@@ -451,7 +450,7 @@ func (r *CohortProjectionReconciler) ensureManagedTopology(
 		return true, fmt.Errorf("get Topology %s: %w", topologyName, err)
 	}
 
-	topo := kf.Topology(topologyName, levels)
+	topo := kueue.Topology(topologyName, levels)
 	if foundExisting && managedObjectMatches(topo, existing) {
 		return true, nil
 	}
@@ -496,7 +495,7 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 			continue
 		}
 		existing := &unstructured.Unstructured{}
-		existing.SetGroupVersionKind(kf.CohortGVK)
+		existing.SetGroupVersionKind(kueue.CohortGVK)
 		err := r.Get(ctx, client.ObjectKey{Name: dept}, existing)
 		foundExisting := false
 		switch {
@@ -517,7 +516,7 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 			return fmt.Errorf("get department Cohort %s: %w", dept, err)
 		}
 
-		obj := kf.DepartmentCohort(dept, naming.RootCohort, deptWeight)
+		obj := kueue.DepartmentCohort(dept, naming.RootCohort, deptWeight)
 		if foundExisting && managedObjectMatches(obj, existing) {
 			continue
 		}
@@ -530,7 +529,7 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 }
 
 func (r *CohortProjectionReconciler) reconcileWorkloadPriorityClasses(ctx context.Context) error {
-	if r.RESTMapper() != nil && !kf.WorkloadPriorityClassInstalled(r.RESTMapper()) {
+	if r.RESTMapper() != nil && !kueue.WorkloadPriorityClassInstalled(r.RESTMapper()) {
 		return nil
 	}
 	specs := []struct {
@@ -543,7 +542,7 @@ func (r *CohortProjectionReconciler) reconcileWorkloadPriorityClasses(ctx contex
 		{naming.WorkloadPrioritySpot, "Kueue workload priority for preemptible spot queue", naming.WorkloadPrioritySpotValue},
 	}
 	for _, s := range specs {
-		wpc := kf.WorkloadPriorityClass(s.name, s.desc, s.value)
+		wpc := kueue.WorkloadPriorityClass(s.name, s.desc, s.value)
 		if _, err := applyIfChanged(ctx, r.Client, wpc); err != nil {
 			if meta.IsNoMatchError(err) {
 				return nil
@@ -597,7 +596,7 @@ func (r *CohortProjectionReconciler) reconcileSharedElasticClusterQueues(
 	for _, cqName := range names {
 		key := desired[cqName]
 		lane := capacity.BuildSharedElasticClusterQueue(key.cohort, key.queueName, capRes, pools, computeCfg)
-		cq := kf.ClusterQueue(kf.ClusterQueueOptions{
+		cq := kueue.ClusterQueue(kueue.ClusterQueueOptions{
 			Name:                       cqName,
 			QueueName:                  lane.Name,
 			Cohort:                     lane.Cohort,
@@ -629,7 +628,7 @@ func (r *CohortProjectionReconciler) pruneStaleSharedClusterQueues(
 	desired map[string]sharedCQKey,
 ) error {
 	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ClusterQueueList"))
+	list.SetGroupVersionKind(kueue.GroupVersion.WithKind("ClusterQueueList"))
 	if err := r.List(ctx, list, client.MatchingLabels{
 		naming.LabelManagedBy:   naming.ManagedBy,
 		naming.LabelSharedQueue: valueTrue,
@@ -653,7 +652,7 @@ func (r *CohortProjectionReconciler) pruneStaleSharedClusterQueues(
 
 func (r *CohortProjectionReconciler) pruneStaleDepartmentCohorts(ctx context.Context, desired map[string]bool) error {
 	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("CohortList"))
+	list.SetGroupVersionKind(kueue.GroupVersion.WithKind("CohortList"))
 	if err := r.List(ctx, list, client.MatchingLabels{
 		naming.LabelManagedBy:     naming.ManagedBy,
 		naming.LabelCohortManaged: valueTrue,
@@ -678,7 +677,7 @@ func (r *CohortProjectionReconciler) pruneStaleDepartmentCohorts(ctx context.Con
 
 func (r *CohortProjectionReconciler) pruneStaleTopologies(ctx context.Context, desired map[string]bool) error {
 	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("TopologyList"))
+	list.SetGroupVersionKind(kueue.GroupVersion.WithKind("TopologyList"))
 	if err := r.List(ctx, list, client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy}); err != nil {
 		if meta.IsNoMatchError(err) {
 			return nil
@@ -696,42 +695,4 @@ func (r *CohortProjectionReconciler) pruneStaleTopologies(ctx context.Context, d
 		}
 	}
 	return nil
-}
-
-// pruneLegacyFlavors removes pre-0.22.0 operator-managed ResourceFlavors suffixed
-// with -ondemand, -tidal, or -iaas-spot once superseded by single-tier hardware
-// family flavors. If Kueue holds a resource-in-use finalizer while old workloads
-// drain, Delete marks the flavor Terminating without interrupting running Pods.
-func (r *CohortProjectionReconciler) pruneLegacyFlavors(ctx context.Context, desired map[string]bool) error {
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ResourceFlavorList"))
-	if err := r.List(ctx, list, client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy}); err != nil {
-		if meta.IsNoMatchError(err) {
-			return nil
-		}
-		return fmt.Errorf("list managed ResourceFlavors: %w", err)
-	}
-	for i := range list.Items {
-		rf := &list.Items[i]
-		name := rf.GetName()
-		if desired[name] || !rf.GetDeletionTimestamp().IsZero() {
-			continue
-		}
-		if !hasLegacyFlavorSuffix(name) {
-			continue
-		}
-		if err := r.Delete(ctx, rf); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete legacy ResourceFlavor %s: %w", name, err)
-		}
-	}
-	return nil
-}
-
-func hasLegacyFlavorSuffix(name string) bool {
-	for _, suf := range naming.LegacyFlavorSuffixes {
-		if strings.HasSuffix(name, suf) {
-			return true
-		}
-	}
-	return false
 }

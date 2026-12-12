@@ -1,0 +1,72 @@
+## Optional preset values overlay for internal SCCLabs full-stack deployments
+## running sibling projects (imgbuild, observability, devbox, overlay-nri,
+## juicefs-mask) and Spiderpool/Multus IPAM.
+##
+## Usage:
+##   helm upgrade --install workspace ./charts/workspace \
+##     -n workspace-system --create-namespace \
+##     -f charts/workspace/presets/scclabs-ecosystem-values.yaml
+
+integrations:
+  devbox:
+    enabled: true
+  overlayNRI:
+    enabled: true
+  juicefsMask:
+    enabled: true
+  kubeflow:
+    enabled: true
+  ray:
+    enabled: true
+  jobset:
+    enabled: true
+  lws:
+    enabled: true
+  agents:
+    enabled: true
+
+admissionPolicy:
+  exemptNamespaceSuffixes:
+    - "-build"
+  protectedManagedBy:
+    - workspace
+    - imgbuild
+    - observability
+  reservedSecretNames:
+    - imgbuild-registry-pull
+    - observability-credentials
+    - observability-grafana-login
+  trustedServiceAccountPrefixes:
+    - "system:serviceaccount:devbox-system:"
+    - "system:serviceaccount:imgbuild-system:"
+    - "system:serviceaccount:observability:"
+  cniStatusServiceAccounts:
+    - system:serviceaccount:spiderpool:spiderpool-agent
+    - system:serviceaccount:kube-system:spiderpool-agent
+    - system:serviceaccount:kube-system:multus
+    - system:serviceaccount:kube-system:kube-multus-ds
+    - system:serviceaccount:spiderpool:multus
+  cniAnnotationPrefixes:
+    - k8s.v1.cni.cncf.io/
+    - v1.multus-cni.io/
+    - ipam.spidernet.io/
+  forbiddenCNIAnnotations:
+    - ipam.spidernet.io/ip
+    - ipam.spidernet.io/ips
+
+platform:
+  config:
+    security:
+      protectedMetadataPrefixes:
+        - gateway.scclabs.dev/
+        - imgbuild.scclabs.dev/
+        - obs.scclabs.dev/
+      protectedManagedBy:
+        - workspace
+        - imgbuild
+        - observability
+        - devbox
+      reservedSecretNames:
+        - imgbuild-registry-pull
+        - observability-credentials
+        - observability-grafana-login

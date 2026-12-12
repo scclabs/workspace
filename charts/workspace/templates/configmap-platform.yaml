@@ -5,17 +5,27 @@
 {{- $platform := .Values.platform | default dict }}
 {{- $userCfg := $platform.config | default dict }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $cm := .Values.certManager | default dict }}
+{{- $metricsCertEnabled := and $cm.enabled (eq (include "workspace.metricsEnabled" .) "true") (eq (include "workspace.metricsSecure" .) "true") }}
 {{- $trustedCtrlNS := (include "workspace.trustedControllerNamespacesData" . | fromJson).items }}
+{{- $intDefaults := dict }}
+{{- if $devbox }}
+{{-   $_ := set $intDefaults "devbox" true }}
+{{- end }}
+{{- if $overlayNRI }}
+{{-   $_ := set $intDefaults "overlayNRI" true }}
+{{- end }}
+{{- if $gatewayAPI }}
+{{-   $_ := set $intDefaults "gatewayAPI" true }}
+{{- end }}
 {{- $defaults := dict
-      "integrations" (dict
-        "devbox" $devbox
-        "overlayNRI" $overlayNRI
-        "gatewayAPI" $gatewayAPI
-      )
       "security" (dict
         "trustedControllerNamespaces" $trustedCtrlNS
       )
 }}
+{{- if gt (len $intDefaults) 0 }}
+{{-   $_ := set $defaults "integrations" $intDefaults }}
+{{- end }}
 {{- if $juicefsMask }}
 {{-   $_ := set $defaults "storage" (dict "csiConfigMasks" (list (dict "provisioner" "csi.juicefs.com" "storageClassPrefix" "shared-juice" "configMapName" "workspace-jfs-mask" "mountSubPath" ".config" "maskFileName" "empty"))) }}
 {{- end }}
@@ -23,6 +33,9 @@
 {{- $autoBlocked := list }}
 {{- if $webhookEnabled }}
 {{-   $autoBlocked = append $autoBlocked (include "workspace.webhookCertSecretName" .) }}
+{{- end }}
+{{- if $metricsCertEnabled }}
+{{-   $autoBlocked = append $autoBlocked (include "workspace.metricsCertSecretName" .) }}
 {{- end }}
 {{- $sec := $effectiveCfg.security | default dict }}
 {{- $userBlocked := $sec.blockedSharedSecretNames | default list }}

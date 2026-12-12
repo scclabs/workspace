@@ -34,7 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/kf"
+	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -96,16 +96,16 @@ var _ = Describe("workspace operator", Ordered, func() {
 
 		// Root Cohort ("root-gpu-pool") projected by CohortProjectionReconciler.
 		cohort := &unstructured.Unstructured{}
-		cohort.SetGroupVersionKind(kf.CohortGVK)
+		cohort.SetGroupVersionKind(kueue.CohortGVK)
 		Eventually(get(cohort, "", naming.RootCohort), timeout, interval).Should(Succeed())
 
 		resLQ := &unstructured.Unstructured{}
-		resLQ.SetGroupVersionKind(kf.LocalQueueGVK)
+		resLQ.SetGroupVersionKind(kueue.LocalQueueGVK)
 		Expect(get(resLQ, ns, naming.ReservedQueueName)()).To(Succeed())
 
 		odCQ := &unstructured.Unstructured{}
-		odCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
-		Expect(get(odCQ, "", naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName))()).To(Succeed())
+		odCQ.SetGroupVersionKind(kueue.ClusterQueueGVK)
+		Eventually(get(odCQ, "", naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName)), timeout, interval).Should(Succeed())
 		cohortName, _, _ := unstructured.NestedString(odCQ.Object, "spec", "cohortName")
 		Expect(cohortName).To(Equal(naming.RootCohort))
 		thresh, found, _ := unstructured.NestedInt64(odCQ.Object, "spec", "preemption", "borrowWithinCohort", "maxPriorityThreshold")
@@ -113,10 +113,10 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(thresh).To(Equal(int64(-100)))
 
 		odLQ := &unstructured.Unstructured{}
-		odLQ.SetGroupVersionKind(kf.LocalQueueGVK)
+		odLQ.SetGroupVersionKind(kueue.LocalQueueGVK)
 		Expect(get(odLQ, ns, naming.OndemandQueueName)()).To(Succeed())
 		spotLQ := &unstructured.Unstructured{}
-		spotLQ.SetGroupVersionKind(kf.LocalQueueGVK)
+		spotLQ.SetGroupVersionKind(kueue.LocalQueueGVK)
 		Expect(get(spotLQ, ns, naming.SpotQueueName)()).NotTo(Succeed())
 	})
 
@@ -177,13 +177,13 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(podsQty.Value()).To(Equal(int64(0)))
 
 		odCQ := &unstructured.Unstructured{}
-		odCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
+		odCQ.SetGroupVersionKind(kueue.ClusterQueueGVK)
 		Expect(get(odCQ, "", "custom-compute-ondemand")()).To(Succeed())
 		sp, _, _ := unstructured.NestedString(odCQ.Object, "spec", "stopPolicy")
 		Expect(sp).To(Equal("Hold"))
 
 		spotLQ := &unstructured.Unstructured{}
-		spotLQ.SetGroupVersionKind(kf.LocalQueueGVK)
+		spotLQ.SetGroupVersionKind(kueue.LocalQueueGVK)
 		Expect(get(spotLQ, "custom-compute", naming.SpotQueueName)()).To(Succeed())
 
 		Expect(get(computeWS, "", "compute-ws")()).To(Succeed())

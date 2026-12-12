@@ -4,6 +4,7 @@ package resourcepool
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -12,6 +13,27 @@ import (
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 )
+
+func saturatingAddInt32(a, b int32) int32 {
+	sum := int64(a) + int64(b)
+	if sum <= 0 {
+		return 0
+	}
+	if sum > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(sum)
+}
+
+func clampInt32(v int64) int32 {
+	if v <= 0 {
+		return 0
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
+}
 
 const (
 	gib       = int64(1) << 30
@@ -33,7 +55,9 @@ func NodeHardwareUnhealthy(node *corev1.Node, hc *v1.ResourcePoolHealthCheck) bo
 		}
 		for _, cond := range node.Status.Conditions {
 			if cond.Type == corev1.NodeConditionType(matcher.Type) && string(cond.Status) == want {
-				return true
+				if matcher.Reason == "" || cond.Reason == matcher.Reason {
+					return true
+				}
 			}
 		}
 	}
@@ -205,11 +229,55 @@ type NodeAllocationStats struct {
 	ReclaimMemGiB int32
 }
 
-// SummarizeNodeAllocation computes allocated and reclaimable resources on node across pods.
-func SummarizeNodeAllocation(
-	node *corev1.Node, pods []corev1.Pod,
+// SummarizeNodeFromTotals computes a node's allocation stats and discrete free-capacity slot
+// from pre-aggregated pod request totals (shared by NodeAccountingStore and SummarizeNodeAllocationWithGPU).
+func SummarizeNodeFromTotals(
+	node *corev1.Node,
+	allocGPU, reclaimGPU int32,
+	usedMilliCPU, reclaimMilliCPU, usedMemBytes, reclaimMemBytes int64,
+	extraGPUResources ...string,
 ) (NodeAllocationStats, v1.ResourcePoolNodeSlot) {
-	return SummarizeNodeAllocationWithGPU(node, pods)
+	if node == nil {
+		return NodeAllocationStats{}, v1.ResourcePoolNodeSlot{}
+	}
+	stats := NodeAllocationStats{
+		AllocGPU:   max(allocGPU, 0),
+		ReclaimGPU: max(reclaimGPU, 0),
+	}
+	if usedMilliCPU > 0 {
+		stats.UsedCPU = clampInt32((usedMilliCPU + milliCore - 1) / milliCore)
+	}
+	if reclaimMilliCPU > 0 {
+		stats.ReclaimCPU = clampInt32((reclaimMilliCPU + milliCore - 1) / milliCore)
+	}
+	if usedMemBytes > 0 {
+		stats.UsedMemGiB = clampInt32((usedMemBytes + gib - 1) >> 30)
+	}
+	if reclaimMemBytes > 0 {
+		stats.ReclaimMemGiB = clampInt32((reclaimMemBytes + gib - 1) >> 30)
+	}
+
+	totalGPU := instancetype.NodeGPUCountWithExtra(node, extraGPUResources...)
+	// Floor fractional allocatable CPU millicores so we never overstate whole-core capacity.
+	totalCPU := clampInt32(instancetype.NodeResourceMilli(node, corev1.ResourceCPU) / milliCore)
+	totalMemGiB := clampInt32(instancetype.NodeResource(node, corev1.ResourceMemory) / gib)
+	availGPU := max(totalGPU-stats.AllocGPU, 0)
+	slot := v1.ResourcePoolNodeSlot{
+		Node:               node.Name,
+		TotalCPU:           totalCPU,
+		TotalMemoryGiB:     totalMemGiB,
+		FreeGPU:            availGPU,
+		ReclaimableSpotGPU: stats.ReclaimGPU,
+	}
+	if totalCPU > 0 {
+		slot.FreeCPU = max(totalCPU-stats.UsedCPU, 0)
+		slot.ReclaimableSpotCPU = stats.ReclaimCPU
+	}
+	if totalMemGiB > 0 {
+		slot.FreeMemoryGiB = max(totalMemGiB-stats.UsedMemGiB, 0)
+		slot.ReclaimableSpotMemoryGiB = stats.ReclaimMemGiB
+	}
+	return stats, slot
 }
 
 // SummarizeNodeAllocationWithGPU computes allocated and reclaimable resources on node across pods,
@@ -221,7 +289,8 @@ func SummarizeNodeAllocationWithGPU(
 		return NodeAllocationStats{}, v1.ResourcePoolNodeSlot{}
 	}
 	var (
-		stats           NodeAllocationStats
+		allocGPU        int32
+		reclaimGPU      int32
 		usedMilliCPU    int64
 		reclaimMilliCPU int64
 		usedMemBytes    int64
@@ -237,46 +306,18 @@ func SummarizeNodeAllocationWithGPU(
 			continue
 		}
 		gpuReq, milliCPU, memBytes := instancetype.PodEffectiveRequestsWithExtra(p, extraGPUResources...)
-		stats.AllocGPU += gpuReq
+		allocGPU = saturatingAddInt32(allocGPU, gpuReq)
 		usedMilliCPU += milliCPU
 		usedMemBytes += memBytes
 		if IsReclaimableSpotPod(p) {
-			stats.ReclaimGPU += gpuReq
+			reclaimGPU = saturatingAddInt32(reclaimGPU, gpuReq)
 			reclaimMilliCPU += milliCPU
 			reclaimMemBytes += memBytes
 		}
 	}
-	if usedMilliCPU > 0 {
-		stats.UsedCPU = int32((usedMilliCPU + milliCore - 1) / milliCore)
-	}
-	if reclaimMilliCPU > 0 {
-		stats.ReclaimCPU = int32((reclaimMilliCPU + milliCore - 1) / milliCore)
-	}
-	if usedMemBytes > 0 {
-		stats.UsedMemGiB = int32((usedMemBytes + gib - 1) >> 30)
-	}
-	if reclaimMemBytes > 0 {
-		stats.ReclaimMemGiB = int32((reclaimMemBytes + gib - 1) >> 30)
-	}
-
-	totalGPU := instancetype.NodeGPUCountWithExtra(node, extraGPUResources...)
-	totalCPU := int32(instancetype.NodeResource(node, corev1.ResourceCPU))
-	totalMemGiB := int32(instancetype.NodeResource(node, corev1.ResourceMemory) / gib)
-	availGPU := max(totalGPU-stats.AllocGPU, 0)
-	slot := v1.ResourcePoolNodeSlot{
-		Node:               nodeName,
-		TotalCPU:           totalCPU,
-		TotalMemoryGiB:     totalMemGiB,
-		FreeGPU:            availGPU,
-		ReclaimableSpotGPU: stats.ReclaimGPU,
-	}
-	if totalCPU > 0 {
-		slot.FreeCPU = max(totalCPU-stats.UsedCPU, 0)
-		slot.ReclaimableSpotCPU = stats.ReclaimCPU
-	}
-	if totalMemGiB > 0 {
-		slot.FreeMemoryGiB = max(totalMemGiB-stats.UsedMemGiB, 0)
-		slot.ReclaimableSpotMemoryGiB = stats.ReclaimMemGiB
-	}
-	return stats, slot
+	return SummarizeNodeFromTotals(
+		node, allocGPU, reclaimGPU,
+		usedMilliCPU, reclaimMilliCPU, usedMemBytes, reclaimMemBytes,
+		extraGPUResources...,
+	)
 }

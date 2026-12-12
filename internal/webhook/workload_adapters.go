@@ -94,8 +94,8 @@ func isNonNullJSON(raw json.RawMessage) bool {
 // multi-node RDMA replica counting, incoming validation, and custom mutation
 // for each known Kubernetes or third-party workload CRD.
 type workloadAdapter struct {
-	// enabled optionally gates this adapter behind platform config (e.g. Integrations.DevBox).
-	enabled func(cfg *platform.Config) bool
+	// enabled optionally gates this adapter behind platform config and startup integrations (e.g. DevBox).
+	enabled func(cfg *platform.Config, enabledIntegrations map[string]bool) bool
 	// templateOnly marks template CRDs (SandboxTemplate, TrainingRuntime) that
 	// do not receive top-level Kueue queue injection or multi-node RDMA replica checks.
 	templateOnly bool
@@ -224,9 +224,7 @@ var workloadAdapters = map[string]*workloadAdapter{
 		extractTemplatesLite: extractNoTemplates,
 	},
 	kindDevBox: {
-		enabled: func(cfg *platform.Config) bool {
-			return cfg != nil && cfg.Integrations.DevBox
-		},
+		enabled:              isDevBoxEnabled,
 		extractTemplates:     extractNoTemplates,
 		extractTemplatesLite: extractNoTemplates,
 		validateIncoming:     rejectDevBoxDisallowedKueueMetadataEnv,
@@ -234,12 +232,12 @@ var workloadAdapters = map[string]*workloadAdapter{
 	},
 }
 
-func lookupWorkloadAdapter(kind string, cfg *platform.Config) *workloadAdapter {
+func lookupWorkloadAdapter(kind string, cfg *platform.Config, enabledIntegrations map[string]bool) *workloadAdapter {
 	a, ok := workloadAdapters[kind]
 	if !ok {
 		return nil
 	}
-	if a.enabled != nil && !a.enabled(cfg) {
+	if a.enabled != nil && !a.enabled(cfg, enabledIntegrations) {
 		return nil
 	}
 	return a
@@ -479,8 +477,8 @@ func extractSandboxTemplates[S any](specRaw json.RawMessage) ([]extractedTemplat
 // in workloadAdapters and falls back to generic recursive PodTemplate discovery ONLY
 // for unknown third-party kinds. When lite is true (used for oldObject on UPDATE),
 // known kinds decode only template metadata and tolerations without parsing containers.
-func extractWorkloadTemplates(kind string, specRaw json.RawMessage, cfg *platform.Config, lite bool) ([]extractedTemplate, error) {
-	if a := lookupWorkloadAdapter(kind, cfg); a != nil {
+func extractWorkloadTemplates(kind string, specRaw json.RawMessage, cfg *platform.Config, enabledIntegrations map[string]bool, lite bool) ([]extractedTemplate, error) {
+	if a := lookupWorkloadAdapter(kind, cfg, enabledIntegrations); a != nil {
 		if lite && a.extractTemplatesLite != nil {
 			return a.extractTemplatesLite(specRaw)
 		}
@@ -539,8 +537,8 @@ func validateMultinodeRDMAWorkload(obj *unstructured.Unstructured) error {
 	)
 }
 
-func validateMultinodeRDMAFromEnvelope(env *workloadEnvelope, cfg *platform.Config) error {
-	a := lookupWorkloadAdapter(env.Kind, cfg)
+func validateMultinodeRDMAFromEnvelope(env *workloadEnvelope, cfg *platform.Config, enabledIntegrations map[string]bool) error {
+	a := lookupWorkloadAdapter(env.Kind, cfg, enabledIntegrations)
 	if a == nil || a.countRDMAPods == nil {
 		return fmt.Errorf(
 			"%s=true is only permitted on multi-node distributed workloads with at least 2 RDMA-enabled replicas (got kind %s)",

@@ -1,4 +1,4 @@
-package kf
+package kueue
 
 import (
 	"fmt"
@@ -68,7 +68,7 @@ func (fq FlavorQuota) effectiveGPUResource() string {
 	return string(instancetype.ResourceGPU)
 }
 
-// ClusterQueueOptions configures Kueue ClusterQueue projection for one NamespaceQueue lane
+// ClusterQueueOptions configures Kueue ClusterQueue projection for one Workspace queue lane
 // or a cohort-shared elastic ClusterQueue.
 type ClusterQueueOptions struct {
 	Name                       string
@@ -76,6 +76,7 @@ type ClusterQueueOptions struct {
 	QueueName                  string
 	Cohort                     string
 	QueueClass                 string
+	ShardLabel                 string
 	Shared                     bool
 	QueueingStrategy           string
 	Flavors                    []FlavorQuota
@@ -464,12 +465,15 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 
 	labels := map[string]any{
 		naming.LabelManagedBy: naming.ManagedBy,
-		naming.LabelOwnerKind: naming.OwnerKindNamespaceQueue,
+		naming.LabelOwnerKind: naming.OwnerKindWorkspace,
 	}
 	if opts.Shared {
 		labels[naming.LabelSharedQueue] = valueTrue
 	} else {
 		labels[naming.LabelQueueNamespace] = opts.Namespace
+		if opts.ShardLabel != "" {
+			labels[naming.LabelShard] = opts.ShardLabel
+		}
 	}
 	if opts.QueueClass != "" {
 		labels[naming.LabelQueueClass] = opts.QueueClass
@@ -549,15 +553,20 @@ func LocalQueue(
 func LocalQueueForClusterQueue(
 	namespace, name, clusterQueue string,
 	ownerRefs []any,
+	shardLabel ...string,
 ) *unstructured.Unstructured {
+	labels := map[string]any{
+		naming.LabelManagedBy:      naming.ManagedBy,
+		naming.LabelOwnerKind:      naming.OwnerKindWorkspace,
+		naming.LabelQueueNamespace: namespace,
+	}
+	if len(shardLabel) > 0 && shardLabel[0] != "" {
+		labels[naming.LabelShard] = shardLabel[0]
+	}
 	metaObj := map[string]any{
 		naming.KeyName:      name,
 		naming.KeyNamespace: namespace,
-		naming.KeyLabels: map[string]any{
-			naming.LabelManagedBy:      naming.ManagedBy,
-			naming.LabelOwnerKind:      naming.OwnerKindNamespaceQueue,
-			naming.LabelQueueNamespace: namespace,
-		},
+		naming.KeyLabels:    labels,
 	}
 	if len(ownerRefs) > 0 {
 		metaObj["ownerReferences"] = ownerRefs
@@ -633,10 +642,22 @@ func ExtractClusterQueueFlavorUsage(cq *unstructured.Unstructured) map[string]in
 	return ExtractClusterQueueFlavorUsageWithGPU(cq)
 }
 
+func saturatingAddInt32(a, b int32) int32 {
+	sum := int64(a) + int64(b)
+	if sum <= 0 {
+		return 0
+	}
+	if sum > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(sum)
+}
+
 var usageStatusFields = [2]string{"flavorsUsage", "flavorsReservation"}
 
 // ExtractClusterQueueFlavorUsageWithGPU returns active GPU allocations or reservations keyed
-// by Kueue ResourceFlavor name, recognizing NVIDIA, generic multi-vendor, MIG, and extra GPU resources.
+// by Kueue ResourceFlavor name, taking the per-flavor maximum across flavorsUsage and
+// flavorsReservation so admitted-but-starting workloads are never under-reported.
 func ExtractClusterQueueFlavorUsageWithGPU(cq *unstructured.Unstructured, extraGPUs ...string) map[string]int32 {
 	if cq == nil {
 		return nil
@@ -645,19 +666,22 @@ func ExtractClusterQueueFlavorUsageWithGPU(cq *unstructured.Unstructured, extraG
 	if len(statusObj) == 0 {
 		return nil
 	}
+	var merged map[string]int32
 	for _, field := range usageStatusFields {
 		flavors, _ := statusObj[field].([]any)
 		if len(flavors) == 0 {
 			continue
 		}
-		var byFlavor map[string]int32
-		var total int32
+		var fieldTotals map[string]int32
 		for _, f := range flavors {
 			fm, ok := f.(map[string]any)
 			if !ok {
 				continue
 			}
 			flavorName := asTrimmedString(fm[naming.KeyName])
+			if flavorName == "" {
+				continue
+			}
 			resList, _ := fm[keyResources].([]any)
 			var fSum int32
 			for _, r := range resList {
@@ -670,21 +694,23 @@ func ExtractClusterQueueFlavorUsageWithGPU(cq *unstructured.Unstructured, extraG
 					!instancetype.IsMIGResourceName(resName) {
 					continue
 				}
-				fSum += parseUnstructuredGPUQty(rm["total"])
+				fSum = saturatingAddInt32(fSum, parseUnstructuredGPUQty(rm["total"]))
 			}
 			if fSum > 0 {
-				total += fSum
-				if flavorName != "" {
-					if byFlavor == nil {
-						byFlavor = make(map[string]int32, len(flavors))
-					}
-					byFlavor[flavorName] += fSum
+				if fieldTotals == nil {
+					fieldTotals = make(map[string]int32, len(flavors))
 				}
+				fieldTotals[flavorName] = saturatingAddInt32(fieldTotals[flavorName], fSum)
 			}
 		}
-		if total > 0 {
-			return byFlavor
+		for flavorName, count := range fieldTotals {
+			if merged == nil {
+				merged = make(map[string]int32, len(fieldTotals))
+			}
+			if count > merged[flavorName] {
+				merged[flavorName] = count
+			}
 		}
 	}
-	return nil
+	return merged
 }

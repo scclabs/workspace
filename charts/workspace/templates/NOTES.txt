@@ -14,6 +14,12 @@ To learn more about the release, try:
   $ helm status {{ .Release.Name }} -n {{ .Release.Namespace }}
   $ helm get all {{ .Release.Name }} -n {{ .Release.Namespace }}
 
+NOTE: Default values ship with zero third-party or sibling-project coupling.
+If you are deploying inside the full SCCLabs ecosystem stack (with sibling
+operators and Multus IPAM presets), overlay the bundled preset values file:
+
+  -f charts/workspace/presets/scclabs-ecosystem-values.yaml
+
 {{- $id := .Values.identity | default dict }}
 {{- $rbac := .Values.rbac | default dict }}
 {{- $ext := $rbac.externalAccessRoles | default dict }}

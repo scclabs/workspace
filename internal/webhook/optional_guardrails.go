@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -72,27 +73,19 @@ func checkedAddInt64(a, b int64, resLabel string) (int64, error) {
 	return sum, nil
 }
 
-func isOptionalInstanceType(ns *corev1.Namespace, cfg *platform.Config) bool {
-	if ns != nil && ns.Labels[naming.LabelInstanceTypePolicy] != "" {
-		return ns.Labels[naming.LabelInstanceTypePolicy] == string(v1.InstanceTypePolicyOptional)
+func isOptionalInstanceType(info *admissionNamespaceInfo, cfg *platform.Config) bool {
+	if info != nil {
+		if info.instanceTypePolicy != "" {
+			return info.instanceTypePolicy == string(v1.InstanceTypePolicyOptional)
+		}
+		if info.ns != nil && info.ns.Labels[naming.LabelInstanceTypePolicy] != "" {
+			return info.ns.Labels[naming.LabelInstanceTypePolicy] == string(v1.InstanceTypePolicyOptional)
+		}
 	}
 	if cfg != nil && cfg.InstanceTypes.DefaultPolicy != "" {
 		return cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyOptional)
 	}
 	return true
-}
-
-func isForbiddenNVIDIAEnvName(name string) bool {
-	return name == "NVIDIA_VISIBLE_DEVICES" || name == "NVIDIA_MOUNT_DEVICES"
-}
-
-func isForbiddenNVIDIAEnvPrefix(prefix string) bool {
-	if prefix == "" {
-		return false
-	}
-	return strings.HasPrefix("NVIDIA_VISIBLE_DEVICES", prefix) ||
-		strings.HasPrefix("NVIDIA_MOUNT_DEVICES", prefix) ||
-		strings.HasPrefix(prefix, "NVIDIA")
 }
 
 // validateFinalRuntimeClass ensures runtimeClassName=nvidia is only used on Pods
@@ -122,7 +115,7 @@ var (
 	defaultCfgErr  error
 )
 
-func loadPlatformConfig(ctx context.Context, loader *platform.Loader) (*platform.Config, error) {
+func loadPlatformConfig(ctx context.Context, loader *platformloader.Loader) (*platform.Config, error) {
 	if loader == nil {
 		defaultCfgOnce.Do(func() {
 			defaultCfgVal, defaultCfgErr = platform.Parse(nil)
@@ -445,16 +438,6 @@ type podResourceUpperBounds struct {
 	migGPU    int32
 	milliCPU  int64
 	memBytes  int64
-}
-
-// podUpperBoundResources computes the effective Pod total GPU, NVIDIA GPU,
-// milliCPU, and memory upper bounds across both requests and limits.
-func podUpperBoundResources(spec *corev1.PodSpec) (gpu, nvidiaGPU int32, milliCPU, memBytes int64, err error) {
-	bounds, err := podUpperBoundResourcesWithExtra(spec, nil)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-	return bounds.gpu, bounds.nvidiaGPU, bounds.milliCPU, bounds.memBytes, nil
 }
 
 type resourceTuple struct {

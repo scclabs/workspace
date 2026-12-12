@@ -4,9 +4,12 @@
 {{- if or $id.enabled $pc.enabled }}
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
 {{- $managersNS := include "workspace.managersNamespace" . }}
-{{- $legacySA := $pc.name | default "workspace-platform-client" }}
-{{- $legacySANS := $pc.namespace | default ($rbac.managersNamespace | default $managersNS) }}
-{{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
+{{- $accountsNSCEL := include "workspace.celQuote" (dict "value" $accountsNS "field" "identity.accountsNamespace") }}
+{{- $managersPrefixCEL := include "workspace.celQuote" (dict "value" (printf "system:serviceaccount:%s:" $managersNS) "field" "identity.managersNamespace") }}
+{{- $legacySA := include "workspace.platformClientSAName" . }}
+{{- $legacySACEL := include "workspace.celQuote" (dict "value" (printf "system:serviceaccount:%s:%s" $managersNS $legacySA) "field" "rbac.platformClient.name") }}
+{{- $managerSACEL := include "workspace.managerSACEL" . }}
+{{- $exemptNSObj := include "workspace.exemptNamespaceObjectConditionCEL" . }}
 {{- $rbScopePolicyName := include "workspace.resourceName" (dict "suffix" "platform-rb-scope-policy" "context" $) }}
 {{- $adoptScopePolicyName := include "workspace.resourceName" (dict "suffix" "adopt-scope-policy" "context" $) }}
 # Static RBAC roles and platform scope ValidatingAdmissionPolicies for Tier 1
@@ -134,10 +137,12 @@ rules:
 {{- end }}
 ---
 # Restricts Tier 1 platform/manager ServiceAccounts so RoleBinding mutations are
-# allowed only inside Workspace-managed namespaces (never *-build companion
-# namespaces), only for identity-namespace ServiceAccount subjects, only
-# referencing allowlisted tenant ClusterRoles, and UPDATE/DELETE is limited to
-# Tier-1-managed RoleBindings (never platform/controller-managed bindings).
+# allowed only inside Workspace-managed or access-enabled namespaces, only for
+# tenant-accounts-namespace ServiceAccount or non-system OIDC User/Group subjects
+# (symmetric across CREATE/UPDATE/DELETE), only referencing allowlisted tenant
+# ClusterRoles, never using reserved name workspace-platform-managers or
+# ownerReferences, and strictly scoped via workspace.scclabs.dev/granted-by-tier=platform
+# so Tier 0 cluster-admin bindings cannot be modified or deleted by Tier 1 (S11).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -158,10 +163,10 @@ spec:
   matchConditions:
   - name: is-platform-manager
     expression: >-
-      request.userInfo.username != '{{ $managerSA }}' &&
-      (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
+      request.userInfo.username != {{ $managerSACEL }} &&
+      (request.userInfo.username.startsWith({{ $managersPrefixCEL }})
       {{- if $pc.enabled }} ||
-      request.userInfo.username == 'system:serviceaccount:{{ $legacySANS }}:{{ $legacySA }}'
+      request.userInfo.username == {{ $legacySACEL }}
       {{- end }})
   validations:
   - expression: >-
@@ -169,21 +174,27 @@ spec:
       ((('workspace.scclabs.dev/name' in namespaceObject.metadata.labels) &&
         namespaceObject.metadata.labels['workspace.scclabs.dev/name'] != '') ||
        namespaceObject.metadata.labels[?'workspace.scclabs.dev/access-enabled'].orValue('') == 'true') &&
-      !namespaceObject.metadata.name.endsWith('-build') &&
+      {{- if $exemptNSObj }}
+      {{ $exemptNSObj }} &&
+      {{- end }}
       !('workspace.scclabs.dev/build-for' in namespaceObject.metadata.labels)
-    message: "platform managers may only manage RoleBindings inside Workspace-managed or access-enabled namespaces (not companion -build namespaces)"
+    message: "platform managers may only manage RoleBindings inside Workspace-managed or access-enabled namespaces"
     reason: Forbidden
   - expression: >-
-      request.operation == 'DELETE' ||
-      (has(object.subjects) && size(object.subjects) > 0 && object.subjects.all(s,
-        (s.kind == 'ServiceAccount' &&
-         has(s.namespace) &&
-         (s.namespace == '{{ $accountsNS }}' || s.namespace == '{{ $managersNS }}')) ||
-        (s.kind in ['User', 'Group'] &&
-         has(s.name) && s.name != '' &&
-         !s.name.startsWith('system:') &&
-         !s.name.startsWith('kubeadm:'))))
-    message: "platform managers may only bind identity-namespace ServiceAccounts or non-system OIDC Users/Groups"
+      request.operation == 'DELETE' || (
+        object.metadata.name != 'workspace-platform-managers' &&
+        !(has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) > 0) &&
+        has(object.metadata.labels) &&
+        object.metadata.labels[?'workspace.scclabs.dev/granted-by-tier'].orValue('') == 'platform' &&
+        has(object.subjects) && size(object.subjects) > 0 && object.subjects.all(s,
+          (s.kind == 'ServiceAccount' &&
+           has(s.namespace) &&
+           s.namespace == {{ $accountsNSCEL }}) ||
+          (s.kind in ['User', 'Group'] &&
+           has(s.name) && s.name != '' &&
+           !s.name.startsWith('system:') &&
+           !s.name.startsWith('kubeadm:'))))
+    message: "platform managers may only create/update RoleBindings labelled workspace.scclabs.dev/granted-by-tier=platform without ownerReferences or reserved names, binding tenant accounts-namespace ServiceAccounts or non-system OIDC Users/Groups"
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' ||
@@ -195,14 +206,15 @@ spec:
       request.operation == 'CREATE' || (
         oldObject.metadata.name != 'workspace-platform-managers' &&
         !(has(oldObject.metadata.ownerReferences) && size(oldObject.metadata.ownerReferences) > 0) &&
-        ((has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/managed-by'].orValue('') == 'platform-manager') ||
-         (oldObject.roleRef.kind == 'ClusterRole' &&
-          oldObject.roleRef.name in ['workspace-admin', 'workspace-edit', 'workspace-view', 'workspace-external-runner'] &&
-          has(oldObject.subjects) && size(oldObject.subjects) > 0 &&
-          oldObject.subjects.all(s,
-            (s.kind == 'ServiceAccount' && has(s.namespace) && s.namespace == '{{ $accountsNS }}') ||
-            (s.kind in ['User', 'Group'] && has(s.name) && !s.name.startsWith('system:') && !s.name.startsWith('kubeadm:'))))))
-    message: "platform managers may only update or delete Tier-1-managed tenant RoleBindings, not platform or controller-managed bindings"
+        has(oldObject.metadata.labels) &&
+        oldObject.metadata.labels[?'workspace.scclabs.dev/granted-by-tier'].orValue('') == 'platform' &&
+        oldObject.roleRef.kind == 'ClusterRole' &&
+        oldObject.roleRef.name in ['workspace-admin', 'workspace-edit', 'workspace-view', 'workspace-external-runner'] &&
+        has(oldObject.subjects) && size(oldObject.subjects) > 0 &&
+        oldObject.subjects.all(s,
+          (s.kind == 'ServiceAccount' && has(s.namespace) && s.namespace == {{ $accountsNSCEL }}) ||
+          (s.kind in ['User', 'Group'] && has(s.name) && !s.name.startsWith('system:') && !s.name.startsWith('kubeadm:'))))
+    message: "platform managers may only update or delete Tier-1-managed tenant RoleBindings labelled workspace.scclabs.dev/granted-by-tier=platform"
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -219,8 +231,8 @@ spec:
   validationActions: ["Deny"]
 ---
 # Tier 1 platform managers may create Workspaces, but adopting a pre-existing
-# Namespace (or binding reserved system:/kubeadm: access subjects) is a
-# cluster-administrator decision.
+# Namespace, attaching ownerReferences (S5 GC-cascade bypass), disabling
+# deletionProtection, or changing templateRef are cluster-administrator decisions.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -241,15 +253,23 @@ spec:
   matchConditions:
   - name: is-platform-manager
     expression: >-
-      request.userInfo.username != '{{ $managerSA }}' &&
-      (request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:')
+      request.userInfo.username != {{ $managerSACEL }} &&
+      (request.userInfo.username.startsWith({{ $managersPrefixCEL }})
       {{- if $pc.enabled }} ||
-      request.userInfo.username == 'system:serviceaccount:{{ $legacySANS }}:{{ $legacySA }}'
+      request.userInfo.username == {{ $legacySACEL }}
       {{- end }})
   validations:
   - expression: >-
       !(has(object.spec.adoptExistingNamespace) && object.spec.adoptExistingNamespace == true)
     message: "spec.adoptExistingNamespace may only be set by a cluster administrator"
+    reason: Forbidden
+  # S5: Forbid non-cluster-admins from setting or mutating metadata.ownerReferences on Workspace
+  # so Kubernetes GC cannot be weaponized to cascade-delete deletion-protected Workspaces.
+  - expression: >-
+      request.operation == 'CREATE'
+        ? !(has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) > 0)
+        : (object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]))
+    message: "Workspace metadata.ownerReferences may only be set or modified by a cluster administrator"
     reason: Forbidden
   # Deletion protection may be enabled by Tier 1 but never disabled or removed, so the
   # workspace-deletion-guard policy cannot be bypassed.

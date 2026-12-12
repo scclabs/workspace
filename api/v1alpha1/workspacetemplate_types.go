@@ -32,8 +32,7 @@ const (
 )
 
 // WorkspaceTemplateRef references a cluster-scoped WorkspaceTemplate whose defaults
-// are merged once into this Workspace.
-// +kubebuilder:validation:XValidation:rule="!has(self.syncPolicy) || size(self.syncPolicy) == 0 || self.syncPolicy == 'Once'",message="templateRef.syncPolicy must be Once"
+// are merged once into this Workspace at creation.
 type WorkspaceTemplateRef struct {
 	// name is the WorkspaceTemplate name (DNS-1123 subdomain).
 	// +required
@@ -91,18 +90,7 @@ type WorkspaceTemplateSpec struct {
 	Defaults WorkspaceTemplateDefaults `json:"defaults"`
 }
 
-// WorkspaceTemplateStatus defines the observed state of WorkspaceTemplate.
-type WorkspaceTemplateStatus struct {
-	// +optional
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-	// +listType=map
-	// +listMapKey=type
-	// +optional
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
-}
-
 // +kubebuilder:object:root=true
-// +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=wst,categories=workspace
 // +kubebuilder:printcolumn:name="Display",type=string,JSONPath=`.spec.displayName`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
@@ -110,6 +98,7 @@ type WorkspaceTemplateStatus struct {
 
 // WorkspaceTemplate declares one reusable Workspace tier (network, quota, compute,
 // deletion-protection, and lifecycle defaults) that Workspaces may reference.
+// It is a statically declared catalog entry: no status subresource is required.
 type WorkspaceTemplate struct {
 	metav1.TypeMeta `json:",inline"`
 
@@ -120,10 +109,6 @@ type WorkspaceTemplate struct {
 	// spec defines the desired state of WorkspaceTemplate
 	// +required
 	Spec WorkspaceTemplateSpec `json:"spec"`
-
-	// status defines the observed state of WorkspaceTemplate
-	// +optional
-	Status WorkspaceTemplateStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true

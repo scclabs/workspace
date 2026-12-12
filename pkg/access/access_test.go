@@ -281,6 +281,10 @@ func TestAccessSecurityGuardrails(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "sa-suspended",
 				Namespace: naming.AccountsNamespace,
+				Labels: map[string]string{
+					naming.LabelManagedBy:    naming.ManagedBy,
+					naming.LabelIdentityTier: naming.IdentityTierTenant,
+				},
 				Annotations: map[string]string{
 					naming.AnnotationSuspended: "true",
 				},
@@ -288,8 +292,25 @@ func TestAccessSecurityGuardrails(t *testing.T) {
 		},
 		&corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sa-frozen",
+				Namespace: naming.AccountsNamespace,
+				Labels: map[string]string{
+					naming.LabelManagedBy:    naming.ManagedBy,
+					naming.LabelIdentityTier: naming.IdentityTierTenant,
+				},
+				Annotations: map[string]string{
+					naming.AnnotationAccessFrozen: "true",
+				},
+			},
+		},
+		&corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
 				Name:      "sa-expired",
 				Namespace: naming.AccountsNamespace,
+				Labels: map[string]string{
+					naming.LabelManagedBy:    naming.ManagedBy,
+					naming.LabelIdentityTier: naming.IdentityTierTenant,
+				},
 				Annotations: map[string]string{
 					naming.AnnotationExpiresAt: past.Format(time.RFC3339),
 				},
@@ -299,20 +320,36 @@ func TestAccessSecurityGuardrails(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "sa-active",
 				Namespace: naming.AccountsNamespace,
+				Labels: map[string]string{
+					naming.LabelManagedBy:    naming.ManagedBy,
+					naming.LabelIdentityTier: naming.IdentityTierTenant,
+				},
 				Annotations: map[string]string{
 					naming.AnnotationExpiresAt: future.Format(time.RFC3339),
 				},
 			},
 		},
+		&corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "unmanaged-sa",
+				Namespace: naming.AccountsNamespace,
+			},
+		},
 	)
+	var lastExpSecs int64
 	kube.PrependReactor("create", "serviceaccounts", func(action ktesting.Action) (bool, runtime.Object, error) {
 		if action.GetSubresource() != "token" {
 			return false, nil, nil
 		}
+		if createAct, ok := action.(ktesting.CreateAction); ok {
+			if tr, ok := createAct.GetObject().(*authv1.TokenRequest); ok && tr.Spec.ExpirationSeconds != nil {
+				lastExpSecs = *tr.Spec.ExpirationSeconds
+			}
+		}
 		return true, &authv1.TokenRequest{
 			Status: authv1.TokenRequestStatus{
 				Token:               "fake-jwt-token",
-				ExpirationTimestamp: metav1.NewTime(now.Add(time.Hour)),
+				ExpirationTimestamp: metav1.NewTime(now.Add(time.Duration(lastExpSecs) * time.Second)),
 			},
 		}, nil
 	})
@@ -349,18 +386,47 @@ func TestAccessSecurityGuardrails(t *testing.T) {
 		t.Fatal("expected cross-namespace SA hijack to be rejected")
 	}
 
-	// CreateToken rejects TTL > DefaultMaxTokenTTL, suspended SA, and expired SA.
+	// CreateToken rejects TTL > DefaultMaxTokenTTL, suspended, frozen, expired, and unmanaged SAs.
 	if _, _, err := c.CreateToken(t.Context(), "sa-active", DefaultMaxTokenTTL+time.Hour); err == nil {
 		t.Fatal("expected CreateToken to reject duration exceeding max TTL")
 	}
 	if _, _, err := c.CreateToken(t.Context(), "sa-suspended", time.Hour); err == nil {
 		t.Fatal("expected CreateToken to reject suspended ServiceAccount")
 	}
+	if _, _, err := c.CreateToken(t.Context(), "sa-frozen", time.Hour); err == nil {
+		t.Fatal("expected CreateToken to reject frozen ServiceAccount")
+	}
 	if _, _, err := c.CreateToken(t.Context(), "sa-expired", time.Hour); err == nil {
 		t.Fatal("expected CreateToken to reject expired ServiceAccount")
 	}
-	if _, _, err := c.CreateToken(t.Context(), "sa-active", time.Hour); err != nil {
+	if _, _, err := c.CreateToken(t.Context(), "unmanaged-sa", time.Hour); err == nil {
+		t.Fatal("expected CreateToken to reject unmanaged ServiceAccount")
+	}
+	// Grant rejects hijacking an unmanaged ServiceAccount or 'default'.
+	if _, err := c.Grant(t.Context(), GrantOptions{
+		Namespace:  "ns-a",
+		Kind:       KindServiceAccount,
+		Subject:    "alice",
+		ExplicitSA: "unmanaged-sa",
+		Role:       naming.AccessRoleRunner,
+	}); err == nil {
+		t.Fatal("expected Grant to reject hijacking unmanaged ServiceAccount")
+	}
+	if _, err := c.Grant(t.Context(), GrantOptions{
+		Namespace:  "ns-a",
+		Kind:       KindServiceAccount,
+		Subject:    "alice",
+		ExplicitSA: "default",
+		Role:       naming.AccessRoleRunner,
+	}); err == nil {
+		t.Fatal("expected Grant to reject default ServiceAccount")
+	}
+	// CreateToken clamps token duration to SA expiresAt (2h) when caller asks for 24h.
+	if _, _, err := c.CreateToken(t.Context(), "sa-active", 24*time.Hour); err != nil {
 		t.Fatalf("expected CreateToken on active SA to succeed, got %v", err)
+	}
+	if lastExpSecs != 7200 {
+		t.Fatalf("expected token expiration to clamp to 7200s (remaining SA TTL), got %d", lastExpSecs)
 	}
 }
 
@@ -398,6 +464,10 @@ func TestRotateServiceAccountUIDConcurrentConflict(t *testing.T) {
 				Name:      "wsa-team-bob",
 				Namespace: naming.AccountsNamespace,
 				UID:       "uid-orig",
+				Labels: map[string]string{
+					naming.LabelManagedBy:    naming.ManagedBy,
+					naming.LabelIdentityTier: naming.IdentityTierTenant,
+				},
 			},
 		},
 	}

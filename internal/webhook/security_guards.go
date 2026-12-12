@@ -26,34 +26,93 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const (
-	managedByDevBox        = "devbox"
-	managedByImgBuild      = "imgbuild"
-	managedByObservability = "observability"
-	devBoxSystemSAPrefix   = "system:serviceaccount:devbox-system:"
-	serviceAccountPrefix   = "system:serviceaccount:"
-	annBetaStorageProv     = "volume.beta.kubernetes.io/storage-provisioner"
-	annStorageProvisioner  = "volume.kubernetes.io/storage-provisioner"
-	annDefaultSC           = "storageclass.kubernetes.io/is-default-class"
-	annBetaDefaultSC       = "storageclass.beta.kubernetes.io/is-default-class"
-	csiMaskDefaultMode     = int32(0444)
+	devBoxSystemSAPrefix  = "system:serviceaccount:devbox-system:"
+	serviceAccountPrefix  = "system:serviceaccount:"
+	annBetaStorageProv    = "volume.beta.kubernetes.io/storage-provisioner"
+	annStorageProvisioner = "volume.kubernetes.io/storage-provisioner"
+	annDefaultSC          = "storageclass.kubernetes.io/is-default-class"
+	annBetaDefaultSC      = "storageclass.beta.kubernetes.io/is-default-class"
+	csiMaskDefaultMode    = int32(0444)
+	integrationKeyDevBox  = "devbox"
 )
 
 var defaultTrustedSAPrefixes = []string{
 	serviceAccountPrefix + platform.DefaultNamespace + ":",
 }
 
+// resolveCatalogReader returns catalogReader when configured, falling back to apiReader.
+func resolveCatalogReader(catalogReader, apiReader client.Reader) client.Reader {
+	if catalogReader != nil {
+		return catalogReader
+	}
+	return apiReader
+}
+
+// resolveSecretReader returns the cached Secret reader when SecretCacheEnabled is true
+// (or when apiReader is absent in unit tests).
+func resolveSecretReader(secretCacheEnabled bool, catalogReader, apiReader client.Reader) client.Reader {
+	if secretCacheEnabled && catalogReader != nil {
+		return catalogReader
+	}
+	if apiReader == nil {
+		return catalogReader
+	}
+	return nil
+}
+
+// fetchAndValidateInstanceType resolves an InstanceType from reader and validates
+// MIG and RDMA policy constraints shared by PodMutator and WorkloadMutator.
+func fetchAndValidateInstanceType(
+	ctx context.Context,
+	reader client.Reader,
+	itName string,
+	rdmaRequested bool,
+	cfg *platform.Config,
+) (*v1.InstanceType, error) {
+	it := &v1.InstanceType{}
+	if err := reader.Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
+		return nil, denyErr(reasonInstanceTypeNotFound, "instance type %q not found: %v", itName, err)
+	}
+	if err := validateInstanceTypeMIGPolicy(it, cfg); err != nil {
+		return nil, err
+	}
+	if !rdmaRequested {
+		return it, nil
+	}
+	if it.Spec.RDMA == nil {
+		return nil, denyErr(
+			reasonRDMAPolicy,
+			"instance type %q does not support RDMA; only full-node RDMA instance types may set %s=true",
+			itName, naming.LabelNetworkRDMA,
+		)
+	}
+	if it.Spec.RDMA.Mode != "" && it.Spec.RDMA.Mode != v1.RDMAModeMultus && it.Spec.RDMA.Mode != v1.RDMAModeIB {
+		return nil, denyErr(
+			reasonRDMAPolicy,
+			"instance type %q uses forbidden RDMA mode %q; only Multus or IB is allowed",
+			itName, it.Spec.RDMA.Mode,
+		)
+	}
+	return it, nil
+}
+
 // BuildTrustedSAPrefixes constructs the deduplicated list of trusted controller
-// ServiceAccount prefixes from the operator's own namespace and optional CSV flags.
-// No external sibling-project namespaces are hardcoded by default.
-func BuildTrustedSAPrefixes(operatorNamespace, csv string, explicit bool) []string {
+// ServiceAccount usernames/prefixes from the operator namespace, manager SA name,
+// and optional explicit prefixes. Exact system:serviceaccount:<platformNS>:<managerSA>
+// is always trusted when managerSA is non-empty (or prefix <platformNS>: when empty),
+// unless both platformNS and explicit are empty with a non-nil explicit slice.
+func BuildTrustedSAPrefixes(platformNS, managerSA string, explicit []string) []string {
 	var out []string
 	add := func(p string) {
 		p = strings.TrimSpace(p)
@@ -61,21 +120,35 @@ func BuildTrustedSAPrefixes(operatorNamespace, csv string, explicit bool) []stri
 			out = append(out, p)
 		}
 	}
-	if ns := strings.TrimSpace(operatorNamespace); ns != "" {
-		add(serviceAccountPrefix + ns + ":")
-	}
-	if explicit || strings.TrimSpace(csv) != "" {
-		for p := range strings.SplitSeq(csv, ",") {
-			add(p)
+	if ns := strings.TrimSpace(platformNS); ns != "" {
+		if sa := strings.TrimSpace(managerSA); sa != "" {
+			add(serviceAccountPrefix + ns + ":" + sa)
+		} else {
+			add(serviceAccountPrefix + ns + ":")
 		}
-		return out
+	}
+	for _, p := range explicit {
+		add(p)
 	}
 	if len(out) == 0 {
+		if explicit != nil {
+			return []string{}
+		}
 		for _, p := range defaultTrustedSAPrefixes {
 			add(p)
 		}
 	}
 	return out
+}
+
+func isDevBoxEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
+	if cfg == nil || !cfg.Integrations.DevBox {
+		return false
+	}
+	if enabledIntegrations != nil && !enabledIntegrations[integrationKeyDevBox] {
+		return false
+	}
+	return true
 }
 
 func isTrustedCallerWithPrefixes(username string, customPrefixes []string) bool {
@@ -98,13 +171,19 @@ func isTrustedCallerWithPrefixes(username string, customPrefixes []string) bool 
 	return false
 }
 
-func isTrustedCallerForConfig(username string, customPrefixes []string, cfg *platform.Config) bool {
+func isTrustedCallerForConfig(
+	username string,
+	customPrefixes []string,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) bool {
 	if isTrustedCallerWithPrefixes(username, customPrefixes) {
 		return true
 	}
-	// Gate devbox-system default trust behind cfg.Integrations.DevBox while
-	// honoring an explicit empty TrustedSAPrefixes slice (fail-closed).
-	if cfg != nil && cfg.Integrations.DevBox && (customPrefixes == nil || len(customPrefixes) > 0) {
+	// S12: Gate devbox-system trust on explicit enabledIntegrations["devbox"]
+	// (when enabledIntegrations != nil) in addition to cfg.Integrations.DevBox,
+	// while honoring an explicit empty TrustedSAPrefixes slice (fail-closed).
+	if isDevBoxEnabled(cfg, enabledIntegrations) && (customPrefixes == nil || len(customPrefixes) > 0) {
 		if strings.HasPrefix(username, devBoxSystemSAPrefix) {
 			return true
 		}
@@ -159,38 +238,318 @@ func isAllowedControllerCaller(
 	return slices.Contains(allowed, ns)
 }
 
-func isReservedPlatformSecretName(name string) bool {
+// isReservedPlatformSecretName rejects built-in platform Secret names/patterns
+// and configured cfg.Security.ReservedSecretNames even when the Secret does not
+// exist yet (closing S13 creation-order TOCTOU).
+func isReservedPlatformSecretName(name string, cfg *platform.Config) bool {
 	switch name {
-	case "imgbuild-registry-pull",
-		"observability-credentials",
-		"observability-grafana-login":
+	case platform.ConfigMapName,
+		"webhook-server-cert",
+		"metrics-server-cert":
 		return true
 	}
-	return strings.HasSuffix(name, "-hostkey") || strings.HasSuffix(name, "-credentials")
+	if strings.HasSuffix(name, "-webhook-server-cert") ||
+		strings.HasSuffix(name, "-metrics-server-cert") ||
+		strings.HasSuffix(name, "-hostkey") ||
+		strings.HasSuffix(name, "-credentials") {
+		return true
+	}
+	if cfg != nil {
+		for _, raw := range cfg.Security.ReservedSecretNames {
+			if r := strings.TrimSpace(raw); r != "" && name == r {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func isPlatformManagedSecret(sec *corev1.Secret) bool {
-	if sec == nil || len(sec.Labels) == 0 {
+func isPlatformManagedSecretLabels(labels map[string]string, cfg *platform.Config) bool {
+	if len(labels) == 0 {
 		return false
 	}
-	if sec.Labels[naming.LabelPlatformSecret] == valueTrue {
+	if labels[naming.LabelPlatformSecret] == valueTrue {
 		return true
 	}
-	switch sec.Labels[naming.LabelManagedBy] {
-	case naming.ManagedBy:
-		if sec.Labels[naming.LabelSharedResource] == valueTrue {
-			return false
+	managedBy := labels[naming.LabelManagedBy]
+	if managedBy == "" {
+		return false
+	}
+	if managedBy == naming.ManagedBy {
+		return labels[naming.LabelSharedResource] != valueTrue
+	}
+	if cfg != nil {
+		return slices.Contains(cfg.Security.EffectiveProtectedManagedBy(), managedBy)
+	}
+	return false
+}
+
+func isPlatformManagedSecret(sec *corev1.Secret, cfg *platform.Config) bool {
+	if sec == nil {
+		return false
+	}
+	return isPlatformManagedSecretLabels(sec.Labels, cfg)
+}
+
+// ---- S1: Unified Accelerator Device Isolation & Forbidden Env Validation ----
+
+func effectiveVendorRules(cfg *platform.Config) []platform.AcceleratorVendorRule {
+	if cfg != nil {
+		return cfg.GPU.EffectiveVendorRules()
+	}
+	return platform.DefaultAcceleratorVendorRules()
+}
+
+func matchesVendorResource(resName corev1.ResourceName, rule platform.AcceleratorVendorRule) bool {
+	s := string(resName)
+	if p := rule.ResourcePrefix; p != "" {
+		if s == p {
+			return true
 		}
-		return true
-	case managedByDevBox, managedByImgBuild, managedByObservability:
+		if strings.HasPrefix(s, p) &&
+			(strings.HasSuffix(p, "-") || strings.HasSuffix(p, "/") || p == "huawei.com/Ascend") {
+			return true
+		}
+	}
+	if m := rule.MIGResourcePrefix; m != "" && strings.HasPrefix(s, m) {
 		return true
 	}
 	return false
 }
 
+func resourceListRequestsVendor(list corev1.ResourceList, rule platform.AcceleratorVendorRule) bool {
+	for name, qty := range list {
+		if qty.Sign() > 0 && matchesVendorResource(name, rule) {
+			return true
+		}
+	}
+	return false
+}
+
+func containerRequestsVendorResource(res *corev1.ResourceRequirements, rule platform.AcceleratorVendorRule) bool {
+	if res == nil {
+		return false
+	}
+	return resourceListRequestsVendor(res.Requests, rule) || resourceListRequestsVendor(res.Limits, rule)
+}
+
+func podSpecRequestsVendorResource(spec *corev1.PodSpec, rule platform.AcceleratorVendorRule) bool {
+	if spec == nil {
+		return false
+	}
+	for i := range spec.Containers {
+		if containerRequestsVendorResource(&spec.Containers[i].Resources, rule) {
+			return true
+		}
+	}
+	for i := range spec.InitContainers {
+		if containerRequestsVendorResource(&spec.InitContainers[i].Resources, rule) {
+			return true
+		}
+	}
+	for i := range spec.EphemeralContainers {
+		if containerRequestsVendorResource(&spec.EphemeralContainers[i].Resources, rule) {
+			return true
+		}
+	}
+	if spec.Resources != nil && containerRequestsVendorResource(spec.Resources, rule) {
+		return true
+	}
+	return false
+}
+
+func isRuleConfiguredExplicitly(rule platform.AcceleratorVendorRule, cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for i := range cfg.GPU.VendorRules {
+		if cfg.GPU.VendorRules[i].ResourcePrefix == rule.ResourcePrefix {
+			return true
+		}
+	}
+	for _, rn := range cfg.GPU.ResourceNames {
+		if matchesVendorResource(corev1.ResourceName(strings.TrimSpace(rn)), rule) {
+			return true
+		}
+	}
+	return false
+}
+
+func activeIsolationVendorRules(spec *corev1.PodSpec, cfg *platform.Config) []platform.AcceleratorVendorRule {
+	rules := effectiveVendorRules(cfg)
+	var active []platform.AcceleratorVendorRule
+	for i := range rules {
+		r := rules[i]
+		if len(r.VoidIsolationEnvs) == 0 {
+			continue
+		}
+		if r.ResourcePrefix == string(instancetype.ResourceGPU) ||
+			isRuleConfiguredExplicitly(r, cfg) ||
+			podSpecRequestsVendorResource(spec, r) {
+			active = append(active, r)
+		}
+	}
+	return active
+}
+
+func ensureVoidEnvVars(env *[]corev1.EnvVar, voidEnvs map[string]string) bool {
+	if len(voidEnvs) == 0 {
+		return false
+	}
+	keys := make([]string, 0, len(voidEnvs))
+	for k := range voidEnvs {
+		keys = append(keys, k)
+	}
+	if len(keys) > 1 {
+		slices.Sort(keys)
+	}
+	changed := false
+	for _, k := range keys {
+		want := voidEnvs[k]
+		found := false
+		for i := range *env {
+			if (*env)[i].Name == k {
+				found = true
+				if (*env)[i].Value != want || (*env)[i].ValueFrom != nil {
+					(*env)[i].Value = want
+					(*env)[i].ValueFrom = nil
+					changed = true
+				}
+			}
+		}
+		if !found {
+			*env = append(*env, corev1.EnvVar{Name: k, Value: want})
+			changed = true
+		}
+	}
+	return changed
+}
+
+// enforceAcceleratorDeviceIsolation injects each active vendor's VoidIsolationEnvs
+// (e.g. NVIDIA_VISIBLE_DEVICES=void, ROCR_VISIBLE_DEVICES="", ASCEND_RT_VISIBLE_DEVICES="")
+// onto every container across Containers, InitContainers, and EphemeralContainers
+// that does NOT request that vendor's GPU/MIG resource. This closes S1 host GPU
+// escape via sidecars, initContainers, ephemeralContainers, and 0-GPU Optional Pods.
+func enforceAcceleratorDeviceIsolation(spec *corev1.PodSpec, cfg *platform.Config) bool {
+	if spec == nil {
+		return false
+	}
+	active := activeIsolationVendorRules(spec, cfg)
+	if len(active) == 0 {
+		return false
+	}
+	changed := false
+	for _, rule := range active {
+		for i := range spec.Containers {
+			if !containerRequestsVendorResource(&spec.Containers[i].Resources, rule) {
+				if ensureVoidEnvVars(&spec.Containers[i].Env, rule.VoidIsolationEnvs) {
+					changed = true
+				}
+			}
+		}
+		for i := range spec.InitContainers {
+			if !containerRequestsVendorResource(&spec.InitContainers[i].Resources, rule) {
+				if ensureVoidEnvVars(&spec.InitContainers[i].Env, rule.VoidIsolationEnvs) {
+					changed = true
+				}
+			}
+		}
+		for i := range spec.EphemeralContainers {
+			if !containerRequestsVendorResource(&spec.EphemeralContainers[i].Resources, rule) {
+				if ensureVoidEnvVars(&spec.EphemeralContainers[i].Env, rule.VoidIsolationEnvs) {
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
+// enforceEphemeralContainerDeviceIsolation applies VoidIsolationEnvs only to the
+// newly added ephemeralContainers at indices during pods/ephemeralcontainers UPDATE.
+func enforceEphemeralContainerDeviceIsolation(spec *corev1.PodSpec, indices []int, cfg *platform.Config) bool {
+	if spec == nil || len(indices) == 0 {
+		return false
+	}
+	active := activeIsolationVendorRules(spec, cfg)
+	if len(active) == 0 {
+		return false
+	}
+	changed := false
+	for _, rule := range active {
+		for _, idx := range indices {
+			if idx < 0 || idx >= len(spec.EphemeralContainers) {
+				continue
+			}
+			ec := &spec.EphemeralContainers[idx]
+			if !containerRequestsVendorResource(&ec.Resources, rule) {
+				if ensureVoidEnvVars(&ec.Env, rule.VoidIsolationEnvs) {
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func isForbiddenAcceleratorEnvName(name string, cfg *platform.Config) bool {
+	if name == "" {
+		return false
+	}
+	for _, rule := range effectiveVendorRules(cfg) {
+		if slices.Contains(rule.ForbiddenEnvKeys, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// isForbiddenAcceleratorEnvVar reports whether a container EnvVar attempts to set
+// a vendor device-visibility variable to anything other than the exact literal
+// platform VoidIsolationEnvs value (permitting webhook-injected isolation values
+// to round-trip cleanly across Workload UPDATE and controller Pod creation).
+func isForbiddenAcceleratorEnvVar(e corev1.EnvVar, cfg *platform.Config) bool {
+	if e.Name == "" {
+		return false
+	}
+	rules := effectiveVendorRules(cfg)
+	forbidden := false
+	for i := range rules {
+		if slices.Contains(rules[i].ForbiddenEnvKeys, e.Name) {
+			forbidden = true
+			if e.ValueFrom == nil {
+				if voidVal, ok := rules[i].VoidIsolationEnvs[e.Name]; ok && e.Value == voidVal {
+					return false
+				}
+			}
+		}
+	}
+	return forbidden
+}
+
+func isForbiddenAcceleratorEnvPrefix(prefix string, cfg *platform.Config) bool {
+	if prefix == "" {
+		return false
+	}
+	if strings.HasPrefix(prefix, "NVIDIA") {
+		return true
+	}
+	for _, rule := range effectiveVendorRules(cfg) {
+		for _, key := range rule.ForbiddenEnvKeys {
+			if strings.HasPrefix(key, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ---- Secret & ConfigMap Env/Volume Reference Validation ----
+
 type cachedSecretCheck struct {
 	notFound  bool
 	forbidden bool
+	hasData   bool
 	sec       *corev1.Secret
 }
 
@@ -200,27 +559,32 @@ type cachedCMCheck struct {
 }
 
 type secretEnvValidator struct {
-	catReader client.Reader
-	apiReader client.Reader
-	namespace string
-	secrets   map[string]cachedSecretCheck
-	cms       map[string]cachedCMCheck
+	metaReader client.Reader
+	catReader  client.Reader
+	apiReader  client.Reader
+	namespace  string
+	cfg        *platform.Config
+	secrets    map[string]cachedSecretCheck
+	cms        map[string]cachedCMCheck
 }
 
-func newSecretEnvValidator(catReader, apiReader client.Reader, namespace string) *secretEnvValidator {
+func newSecretEnvValidator(metaReader, catReader, apiReader client.Reader, namespace string, cfg *platform.Config) *secretEnvValidator {
 	return &secretEnvValidator{
-		catReader: catReader,
-		apiReader: apiReader,
-		namespace: namespace,
+		metaReader: metaReader,
+		catReader:  catReader,
+		apiReader:  apiReader,
+		namespace:  namespace,
+		cfg:        cfg,
 	}
 }
 
-func (v *secretEnvValidator) getSecret(ctx context.Context, scopeKind, scopeName, secretName string) (cachedSecretCheck, error) {
+func (v *secretEnvValidator) getSecret(ctx context.Context, scopeKind, scopeName, secretName string, needData bool) (cachedSecretCheck, error) {
 	name := strings.TrimSpace(secretName)
 	if name == "" {
 		return cachedSecretCheck{notFound: true}, nil
 	}
-	if isReservedPlatformSecretName(name) {
+	// S13: Immediately reject reserved platform Secret names even if currently NotFound.
+	if isReservedPlatformSecretName(name, v.cfg) {
 		return cachedSecretCheck{forbidden: true}, fmt.Errorf(
 			"%s %q: referencing reserved platform Secret %q is forbidden in Workspace namespaces",
 			scopeKind, scopeName, name,
@@ -234,11 +598,46 @@ func (v *secretEnvValidator) getSecret(ctx context.Context, scopeKind, scopeName
 					scopeKind, scopeName, name,
 				)
 			}
-			return entry, nil
+			if !needData || entry.hasData || entry.notFound {
+				return entry, nil
+			}
 		}
 	}
-	if v.catReader == nil && v.apiReader == nil {
+	if v.metaReader == nil && v.catReader == nil && v.apiReader == nil {
 		return cachedSecretCheck{notFound: true}, nil
+	}
+
+	// Zero-RTT PartialObjectMetadata fast path when MetadataReader is configured.
+	if v.metaReader != nil {
+		meta := &metav1.PartialObjectMetadata{}
+		meta.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
+		err := v.metaReader.Get(ctx, types.NamespacedName{Namespace: v.namespace, Name: name}, meta)
+		if err == nil {
+			forbidden := isPlatformManagedSecretLabels(meta.Labels, v.cfg)
+			if forbidden || !needData {
+				if v.secrets == nil {
+					v.secrets = make(map[string]cachedSecretCheck, 4)
+				}
+				entry := cachedSecretCheck{forbidden: forbidden}
+				v.secrets[name] = entry
+				if forbidden {
+					return entry, fmt.Errorf(
+						"%s %q: referencing platform-managed Secret %q is forbidden in Workspace namespaces",
+						scopeKind, scopeName, name,
+					)
+				}
+				return entry, nil
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return cachedSecretCheck{}, fmt.Errorf("%s %q: read Secret metadata %q: %w", scopeKind, scopeName, name, err)
+		} else if v.catReader == nil && v.apiReader == nil {
+			if v.secrets == nil {
+				v.secrets = make(map[string]cachedSecretCheck, 4)
+			}
+			entry := cachedSecretCheck{notFound: true}
+			v.secrets[name] = entry
+			return entry, nil
+		}
 	}
 
 	sec, found, err := fetchSecretCachedThenAPI(ctx, v.catReader, v.apiReader, v.namespace, name)
@@ -254,7 +653,8 @@ func (v *secretEnvValidator) getSecret(ctx context.Context, scopeKind, scopeName
 		return entry, nil
 	}
 	entry := cachedSecretCheck{
-		forbidden: isPlatformManagedSecret(sec),
+		forbidden: isPlatformManagedSecret(sec, v.cfg),
+		hasData:   true,
 		sec:       sec,
 	}
 	v.secrets[name] = entry
@@ -357,14 +757,14 @@ func (v *secretEnvValidator) checkEnvAndEnvFrom(
 ) error {
 	for i := range env {
 		if vf := env[i].ValueFrom; vf != nil && vf.SecretKeyRef != nil {
-			if _, err := v.getSecret(ctx, scopeKind, scopeName, vf.SecretKeyRef.Name); err != nil {
+			if _, err := v.getSecret(ctx, scopeKind, scopeName, vf.SecretKeyRef.Name, false); err != nil {
 				return err
 			}
 		}
 	}
 	for i := range envFrom {
 		src := &envFrom[i]
-		if isForbiddenNVIDIAEnvPrefix(src.Prefix) {
+		if isForbiddenAcceleratorEnvPrefix(src.Prefix, v.cfg) {
 			return fmt.Errorf("%s %q: envFrom prefix %q is forbidden in Workspace namespaces", scopeKind, scopeName, src.Prefix)
 		}
 		if src.ConfigMapRef != nil && src.ConfigMapRef.Name != "" {
@@ -374,13 +774,13 @@ func (v *secretEnvValidator) checkEnvAndEnvFrom(
 			}
 			if !entry.notFound && entry.cm != nil {
 				for k := range entry.cm.Data {
-					if isForbiddenNVIDIAEnvName(src.Prefix + k) {
+					if isForbiddenAcceleratorEnvName(src.Prefix+k, v.cfg) {
 						return fmt.Errorf("%s %q: envFrom ConfigMap %q defines forbidden env %q",
 							scopeKind, scopeName, src.ConfigMapRef.Name, src.Prefix+k)
 					}
 				}
 				for k := range entry.cm.BinaryData {
-					if isForbiddenNVIDIAEnvName(src.Prefix + k) {
+					if isForbiddenAcceleratorEnvName(src.Prefix+k, v.cfg) {
 						return fmt.Errorf("%s %q: envFrom ConfigMap %q defines forbidden env %q",
 							scopeKind, scopeName, src.ConfigMapRef.Name, src.Prefix+k)
 					}
@@ -388,19 +788,19 @@ func (v *secretEnvValidator) checkEnvAndEnvFrom(
 			}
 		}
 		if src.SecretRef != nil && src.SecretRef.Name != "" {
-			entry, err := v.getSecret(ctx, scopeKind, scopeName, src.SecretRef.Name)
+			entry, err := v.getSecret(ctx, scopeKind, scopeName, src.SecretRef.Name, true)
 			if err != nil {
 				return err
 			}
 			if !entry.notFound && entry.sec != nil {
 				for k := range entry.sec.Data {
-					if isForbiddenNVIDIAEnvName(src.Prefix + k) {
+					if isForbiddenAcceleratorEnvName(src.Prefix+k, v.cfg) {
 						return fmt.Errorf("%s %q: envFrom Secret %q defines forbidden env %q",
 							scopeKind, scopeName, src.SecretRef.Name, src.Prefix+k)
 					}
 				}
 				for k := range entry.sec.StringData {
-					if isForbiddenNVIDIAEnvName(src.Prefix + k) {
+					if isForbiddenAcceleratorEnvName(src.Prefix+k, v.cfg) {
 						return fmt.Errorf("%s %q: envFrom Secret %q defines forbidden env %q",
 							scopeKind, scopeName, src.SecretRef.Name, src.Prefix+k)
 					}
@@ -415,14 +815,14 @@ func (v *secretEnvValidator) checkVolumes(ctx context.Context, volumes []corev1.
 	for i := range volumes {
 		vol := &volumes[i]
 		if vol.Secret != nil {
-			if _, err := v.getSecret(ctx, "volume", vol.Name, vol.Secret.SecretName); err != nil {
+			if _, err := v.getSecret(ctx, "volume", vol.Name, vol.Secret.SecretName, false); err != nil {
 				return err
 			}
 		}
 		if vol.Projected != nil {
 			for j := range vol.Projected.Sources {
 				if src := vol.Projected.Sources[j].Secret; src != nil {
-					if _, err := v.getSecret(ctx, "volume", vol.Name, src.Name); err != nil {
+					if _, err := v.getSecret(ctx, "volume", vol.Name, src.Name, false); err != nil {
 						return err
 					}
 				}
@@ -434,17 +834,18 @@ func (v *secretEnvValidator) checkVolumes(ctx context.Context, volumes []corev1.
 
 // validatePodSecretAndEnvRefs performs a single deduplicated pass over volumes,
 // containers, initContainers, and ephemeralContainers to reject reserved or
-// platform-managed Secrets and forbidden NVIDIA env vars injected via envFrom.
+// platform-managed Secrets and forbidden accelerator env vars injected via envFrom.
 func validatePodSecretAndEnvRefs(
 	ctx context.Context,
-	catReader, apiReader client.Reader,
+	metaReader, catReader, apiReader client.Reader,
 	namespace string,
 	ps *corev1.PodSpec,
+	cfg *platform.Config,
 ) error {
 	if namespace == "" || ps == nil {
 		return nil
 	}
-	v := newSecretEnvValidator(catReader, apiReader, namespace)
+	v := newSecretEnvValidator(metaReader, catReader, apiReader, namespace, cfg)
 	if err := v.checkVolumes(ctx, ps.Volumes); err != nil {
 		return err
 	}
@@ -471,14 +872,15 @@ func validatePodSecretAndEnvRefs(
 
 func validateEphemeralContainersSecretAndEnvRefs(
 	ctx context.Context,
-	catReader, apiReader client.Reader,
+	metaReader, catReader, apiReader client.Reader,
 	namespace string,
 	ecs []corev1.EphemeralContainer,
+	cfg *platform.Config,
 ) error {
 	if namespace == "" || len(ecs) == 0 {
 		return nil
 	}
-	v := newSecretEnvValidator(catReader, apiReader, namespace)
+	v := newSecretEnvValidator(metaReader, catReader, apiReader, namespace, cfg)
 	for i := range ecs {
 		c := &ecs[i]
 		if err := v.checkEnvAndEnvFrom(ctx, "ephemeralContainer", c.Name, c.Env, c.EnvFrom); err != nil {
@@ -487,6 +889,8 @@ func validateEphemeralContainersSecretAndEnvRefs(
 	}
 	return nil
 }
+
+// ---- CSI Config Masking (S4 + WaitForFirstConsumer Pending PVC UID Caching) ----
 
 type csiVolumeResolver struct {
 	pvcReader  client.Reader
@@ -597,17 +1001,17 @@ func (r *csiVolumeResolver) matchStorageClass(ctx context.Context, scNamePtr *st
 }
 
 func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName string) (platform.CSIConfigMaskRule, bool, error) {
-	var cacheKey pvcMaskCacheKey
+	var boundKey pvcMaskCacheKey
 	if r.cache != nil {
 		if r.rulesKey == "" {
 			r.rulesKey = csiRulesFingerprint(r.rules)
 		}
-		cacheKey = pvcMaskCacheKey{
+		boundKey = pvcMaskCacheKey{
 			namespace: r.namespace,
 			claimName: claimName,
 			rulesKey:  r.rulesKey,
 		}
-		if entry, ok := r.cache.get(cacheKey); ok {
+		if entry, ok := r.cache.get(boundKey); ok {
 			return entry.rule, entry.matched, nil
 		}
 	}
@@ -621,6 +1025,20 @@ func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName str
 			)
 		}
 		return platform.CSIConfigMaskRule{}, false, fmt.Errorf("read PVC %q: %w", claimName, err)
+	}
+
+	isBound := pvc.Status.Phase == corev1.ClaimBound || pvc.Spec.VolumeName != ""
+	var uidKey pvcMaskCacheKey
+	if r.cache != nil && !isBound && pvc.UID != "" {
+		uidKey = pvcMaskCacheKey{
+			namespace: r.namespace,
+			claimName: claimName,
+			uid:       pvc.UID,
+			rulesKey:  r.rulesKey,
+		}
+		if entry, ok := r.cache.get(uidKey); ok {
+			return entry.rule, entry.matched, nil
+		}
 	}
 
 	var matchedRule platform.CSIConfigMaskRule
@@ -637,11 +1055,18 @@ func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName str
 		}
 	}
 
-	if r.cache != nil && (pvc.Status.Phase == corev1.ClaimBound || pvc.Spec.VolumeName != "") {
-		r.cache.set(cacheKey, pvcMaskCacheEntry{
+	if r.cache != nil {
+		entry := pvcMaskCacheEntry{
 			matched: matched,
 			rule:    matchedRule,
-		})
+		}
+		if isBound {
+			r.cache.set(boundKey, entry)
+		} else if pvc.UID != "" {
+			// Cache WaitForFirstConsumer Pending PVCs keyed by (ns, name, pvc.UID)
+			// so StorageClassName -> Provisioner is resolved at most once per PVC UID.
+			r.cache.set(uidKey, entry)
+		}
 	}
 	return matchedRule, matched, nil
 }
@@ -710,6 +1135,18 @@ func isValidCSIMaskVolume(v *corev1.Volume, rule platform.CSIConfigMaskRule) boo
 	return cm.Items[0].Key == rule.MaskFileName && cm.Items[0].Path == rule.MaskFileName
 }
 
+func isValidCSIMaskMount(m corev1.VolumeMount, rule platform.CSIConfigMaskRule) bool {
+	return m.Name == rule.ConfigMapName &&
+		m.ReadOnly &&
+		m.SubPath == rule.MaskFileName &&
+		m.SubPathExpr == ""
+}
+
+// maskContainerCSIMounts enforces CSI credential masking on every container mount
+// of a matched CSI volume. To close S4 (overmount bypass), any non-platform mount
+// targeting maskPath or any mount at maskPath that precedes the CSI PVC mount is
+// rejected, and new platform read-only mask mounts are always appended AFTER all
+// CSI PVC mounts in slice order.
 func maskContainerCSIMounts(
 	scopeKind, scopeName string,
 	maskedVols map[string]platform.CSIConfigMaskRule,
@@ -719,7 +1156,7 @@ func maskContainerCSIMounts(
 	if len(*mounts) == 0 {
 		return false, nil
 	}
-	var existing map[string]bool
+	var addedPaths map[string]bool
 	var additions []corev1.VolumeMount
 	for i := range *mounts {
 		vm := (*mounts)[i]
@@ -749,18 +1186,36 @@ func maskContainerCSIMounts(
 			continue
 		}
 
-		if existing == nil {
-			existing = make(map[string]bool, len(*mounts))
-			for j := range *mounts {
-				existing[path.Clean((*mounts)[j].MountPath)] = true
-			}
-		}
 		maskPath := path.Join(path.Clean(vm.MountPath), relMask)
-		if existing[maskPath] {
+		hasValidMaskAfter := false
+		for j := range *mounts {
+			other := (*mounts)[j]
+			if path.Clean(other.MountPath) != maskPath {
+				continue
+			}
+			if !isValidCSIMaskMount(other, rule) {
+				return false, fmt.Errorf(
+					"%s %q: mounting non-platform volume %q at CSI-masked path %q is forbidden",
+					scopeKind, scopeName, other.Name, maskPath,
+				)
+			}
+			if j < i {
+				return false, fmt.Errorf(
+					"%s %q: CSI mask mount at %q must not precede CSI volume mount %q",
+					scopeKind, scopeName, maskPath, vm.Name,
+				)
+			}
+			hasValidMaskAfter = true
+		}
+
+		usedRules[rule.ConfigMapName] = rule
+		if hasValidMaskAfter || addedPaths[maskPath] {
 			continue
 		}
-		existing[maskPath] = true
-		usedRules[rule.ConfigMapName] = rule
+		if addedPaths == nil {
+			addedPaths = make(map[string]bool, 2)
+		}
+		addedPaths[maskPath] = true
 		additions = append(additions, corev1.VolumeMount{
 			Name:      rule.ConfigMapName,
 			MountPath: maskPath,
@@ -775,9 +1230,9 @@ func maskContainerCSIMounts(
 	return true, nil
 }
 
-func ensureCSIMaskVolumes(pod *corev1.Pod, usedRules map[string]platform.CSIConfigMaskRule) error {
+func ensureCSIMaskVolumes(pod *corev1.Pod, usedRules map[string]platform.CSIConfigMaskRule) (bool, error) {
 	if len(usedRules) == 0 {
-		return nil
+		return false, nil
 	}
 	names := make([]string, 0, len(usedRules))
 	for name := range usedRules {
@@ -786,13 +1241,14 @@ func ensureCSIMaskVolumes(pod *corev1.Pod, usedRules map[string]platform.CSIConf
 	if len(names) > 1 {
 		slices.Sort(names)
 	}
+	changed := false
 	for _, cmName := range names {
 		rule := usedRules[cmName]
 		found := false
 		for i := range pod.Spec.Volumes {
 			if pod.Spec.Volumes[i].Name == rule.ConfigMapName {
 				if !isValidCSIMaskVolume(&pod.Spec.Volumes[i], rule) {
-					return fmt.Errorf("volume name %q is reserved for platform CSI config masking", rule.ConfigMapName)
+					return false, fmt.Errorf("volume name %q is reserved for platform CSI config masking", rule.ConfigMapName)
 				}
 				found = true
 				break
@@ -819,8 +1275,9 @@ func ensureCSIMaskVolumes(pod *corev1.Pod, usedRules map[string]platform.CSIConf
 				},
 			},
 		})
+		changed = true
 	}
-	return nil
+	return changed, nil
 }
 
 // maskCSIConfigMountsWithKey masks sensitive CSI driver config paths inside every
@@ -870,13 +1327,14 @@ func maskCSIConfigMountsWithKey(
 		}
 		changed = changed || cChanged
 	}
-	if !changed {
+	if len(usedRules) == 0 {
 		return false, nil
 	}
-	if err := ensureCSIMaskVolumes(pod, usedRules); err != nil {
+	volChanged, err := ensureCSIMaskVolumes(pod, usedRules)
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return changed || volChanged, nil
 }
 
 // maskEphemeralContainersCSIMountsWithKey validates and masks CSI volume mounts on
@@ -913,7 +1371,7 @@ func maskEphemeralContainersCSIMountsWithKey(
 		}
 		changed = changed || cChanged
 	}
-	if !changed {
+	if len(usedRules) == 0 {
 		return false, nil
 	}
 	for cmName, rule := range usedRules {
@@ -934,5 +1392,5 @@ func maskEphemeralContainersCSIMountsWithKey(
 			)
 		}
 	}
-	return true, nil
+	return changed, nil
 }

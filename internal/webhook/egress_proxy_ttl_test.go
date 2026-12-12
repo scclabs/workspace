@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -113,7 +114,7 @@ func TestPodMutatorInjectsEgressProxyEnv(t *testing.T) {
 	m := &PodMutator{
 		Client:  c,
 		Decoder: admission.NewDecoder(s),
-		Config:  &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config:  &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 	}
 
 	pod := &corev1.Pod{
@@ -184,7 +185,7 @@ func TestPodMutatorSkipsEgressProxyWithoutProfileLabel(t *testing.T) {
 	m := &PodMutator{
 		Client:  c,
 		Decoder: admission.NewDecoder(s),
-		Config:  &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config:  &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -219,11 +220,19 @@ func TestWorkloadMutatorInjectsDefaultJobTTL(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "cpu-small"},
 		Spec:       v1.InstanceTypeSpec{CPU: resource.MustParse("4"), Memory: resource.MustParse("8Gi")},
 	}
+	wsTTL := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-ttl"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultJobTTLSecondsAfterFinished: new(int32(3600)),
+			},
+		},
+	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(
 		newNamespace("team-ttl", map[string]string{
-			naming.LabelWorkspace:     "team-ttl",
-			naming.LabelDefaultJobTTL: "3600",
+			naming.LabelWorkspace: "team-ttl",
 		}),
+		wsTTL,
 		newNamespace("team-no-ttl", map[string]string{naming.LabelWorkspace: "team-no-ttl"}),
 		it,
 	).Build()

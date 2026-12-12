@@ -29,6 +29,36 @@ metadata:
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "workspace.resourceName" (dict "suffix" "serving-cert" "context" $) }}
   {{- end }}
 webhooks:
+- name: 00-mworkspace.workspace.scclabs.dev
+  admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: {{ include "workspace.resourceName" (dict "suffix" "webhook-service" "context" $) }}
+      namespace: {{ $.Release.Namespace }}
+      path: /mutate-workspace-scclabs-dev-v1alpha1-workspace
+      port: 443
+    {{- with $wh.caBundle }}
+    caBundle: {{ . }}
+    {{- end }}
+  failurePolicy: {{ $wh.failurePolicy | default "Fail" }}
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  matchPolicy: Equivalent
+  reinvocationPolicy: Never
+  rules:
+  - apiGroups:
+    - workspace.scclabs.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    resources:
+    - workspaces
+    scope: Cluster
+  sideEffects: None
+  timeoutSeconds: 10
 {{- range $v := $variants }}
 - name: {{ $v.wlPrefix }}-mworkload{{ $v.suffix }}.workspace.scclabs.dev
   admissionReviewVersions:
@@ -83,8 +113,11 @@ webhooks:
     - UPDATE
     resources:
     - deployments
+    - deployments/scale
     - replicasets
+    - replicasets/scale
     - statefulsets
+    - statefulsets/scale
     - daemonsets
     scope: Namespaced
   - apiGroups:
@@ -161,6 +194,7 @@ webhooks:
     - UPDATE
     resources:
     - leaderworkersets
+    - leaderworkersets/scale
     scope: Namespaced
   {{- end }}
   {{- if $agents }}

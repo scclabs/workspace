@@ -103,6 +103,9 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 	if itName == "" {
 		itName = wctx.defaultIT
 	}
+	if itName == "" && !wctx.optionalIT && !wctx.trusted {
+		return false, false, denyErr(reasonInstanceTypeMissing, "DevBox must specify %s in labels", naming.LabelInstanceType)
+	}
 	if itName != "" {
 		it := &v1.InstanceType{}
 		if getErr := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); getErr != nil {
@@ -116,7 +119,7 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 		}
 	}
 	if !wctx.trusted {
-		if dErr := validateDevBoxWorkload(ctx, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, wctx.defaultIT, wctx.optionalIT, wctx.valOpts, wctx.cfg); dErr != nil {
+		if dErr := validateDevBoxWorkload(ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, wctx.defaultIT, wctx.effectiveQueue, wctx.optionalIT, wctx.valOpts, wctx.cfg); dErr != nil {
 			return false, false, dErr
 		}
 	}
@@ -131,16 +134,17 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 }
 
 // validateDevBoxWorkload enforces tenant toleration, resource, env, envFrom,
-// volume, securityContext, runtimeClassName, and nodeName guardrails at the
-// DevBox CR boundary so the trusted devbox-system controller cannot be used
-// as a confused deputy to bypass Pod-level security checks.
+// volume, extraVolumes, ports, priorityClassName, securityContext, runtimeClassName,
+// and nodeName guardrails at the DevBox CR boundary so the trusted devbox-system
+// controller cannot be used as a confused deputy to bypass Pod-level security checks.
 type devBoxAccessPayload struct {
 	Ports []devBoxPortPayload `json:"ports,omitempty"`
 }
 
 type devBoxPortPayload struct {
-	Name string                 `json:"name,omitempty"`
-	Auth *devBoxPortAuthPayload `json:"auth,omitempty"`
+	Name     string                 `json:"name,omitempty"`
+	HostPort int32                  `json:"hostPort,omitempty"`
+	Auth     *devBoxPortAuthPayload `json:"auth,omitempty"`
 }
 
 type devBoxPortAuthPayload struct {
@@ -155,6 +159,7 @@ type devBoxSpecPayload struct {
 	Privileged         *bool                        `json:"privileged,omitempty"`
 	NodeName           string                       `json:"nodeName,omitempty"`
 	RuntimeClassName   string                       `json:"runtimeClassName,omitempty"`
+	PriorityClassName  string                       `json:"priorityClassName,omitempty"`
 	SecurityContext    json.RawMessage              `json:"securityContext,omitempty"`
 	PodSecurityContext *corev1.PodSecurityContext   `json:"podSecurityContext,omitempty"`
 	Tolerations        []corev1.Toleration          `json:"tolerations,omitempty"`
@@ -162,10 +167,37 @@ type devBoxSpecPayload struct {
 	Env                []corev1.EnvVar              `json:"env,omitempty"`
 	EnvFrom            []corev1.EnvFromSource       `json:"envFrom,omitempty"`
 	Volumes            []corev1.Volume              `json:"volumes,omitempty"`
+	ExtraVolumes       []corev1.Volume              `json:"extraVolumes,omitempty"`
+	Ports              []corev1.ContainerPort       `json:"ports,omitempty"`
+	ExtraPorts         []corev1.ContainerPort       `json:"extraPorts,omitempty"`
 	Access             *devBoxAccessPayload         `json:"access,omitempty"`
 }
 
-func validateDevBoxSecurityFields(spec *devBoxSpecPayload, specRaw json.RawMessage, valOpts tenantPodValidateOpts) error {
+func validateDevBoxHostPorts(spec *devBoxSpecPayload) error {
+	for i := range spec.Ports {
+		if spec.Ports[i].HostPort != 0 {
+			return fmt.Errorf("DevBox spec.ports hostPort is forbidden in Workspace namespaces")
+		}
+	}
+	for i := range spec.ExtraPorts {
+		if spec.ExtraPorts[i].HostPort != 0 {
+			return fmt.Errorf("DevBox spec.extraPorts hostPort is forbidden in Workspace namespaces")
+		}
+	}
+	if spec.Access != nil {
+		for i := range spec.Access.Ports {
+			if spec.Access.Ports[i].HostPort != 0 {
+				return fmt.Errorf("DevBox spec.access.ports hostPort is forbidden in Workspace namespaces")
+			}
+		}
+	}
+	return nil
+}
+
+func validateDevBoxSecurityFields(
+	spec *devBoxSpecPayload, specRaw json.RawMessage, effectiveQueue string,
+	valOpts tenantPodValidateOpts, cfg *platform.Config,
+) error {
 	if spec.HostNetwork {
 		return fmt.Errorf("DevBox spec.hostNetwork is forbidden in Workspace namespaces")
 	}
@@ -181,11 +213,22 @@ func validateDevBoxSecurityFields(spec *devBoxSpecPayload, specRaw json.RawMessa
 	if strings.TrimSpace(spec.RuntimeClassName) != "" {
 		return fmt.Errorf("DevBox spec.runtimeClassName cannot be set directly in Workspace namespaces")
 	}
+	if prio := strings.TrimSpace(spec.PriorityClassName); prio != "" {
+		if err := validateTenantPriorityClass(prio, valOpts.kueueEnabled); err != nil {
+			return err
+		}
+		if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &corev1.PodSpec{PriorityClassName: prio}, false, false); err != nil {
+			return err
+		}
+	}
+	if err := validateDevBoxHostPorts(spec); err != nil {
+		return err
+	}
 	if err := validateTenantPodSecurityContext(spec.PodSecurityContext); err != nil {
 		return err
 	}
 	if isNonNullJSON(spec.SecurityContext) {
-		if err := validateRawSecurityContext("DevBox spec.securityContext", spec.SecurityContext); err != nil {
+		if err := validateRawSecurityContext("DevBox spec.securityContext", spec.SecurityContext, cfg); err != nil {
 			return err
 		}
 	}
@@ -199,7 +242,12 @@ func validateDevBoxSecurityFields(spec *devBoxSpecPayload, specRaw json.RawMessa
 			return err
 		}
 	}
-	// Guard against hostPath nested in alternative DevBox volume fields (e.g. extraVolumes).
+	if len(spec.ExtraVolumes) > 0 {
+		if err := validateTenantVolumes(spec.ExtraVolumes); err != nil {
+			return err
+		}
+	}
+	// Guard against hostPath nested in alternative DevBox volume fields.
 	if bytes.Contains(specRaw, []byte(`"hostPath"`)) {
 		var rawMap map[string]any
 		if err := json.Unmarshal(specRaw, &rawMap); err == nil && hasNonNilKeyRecursive(rawMap, "hostPath") {
@@ -211,11 +259,12 @@ func validateDevBoxSecurityFields(spec *devBoxSpecPayload, specRaw json.RawMessa
 
 func validateDevBoxWorkload(
 	ctx context.Context,
-	catReader, apiReader client.Reader,
+	metaReader, catReader, apiReader client.Reader,
 	namespace string,
 	specRaw json.RawMessage,
 	topLabels map[string]string,
 	defaultIT string,
+	effectiveQueue string,
 	optionalIT bool,
 	valOpts tenantPodValidateOpts,
 	cfg *platform.Config,
@@ -227,29 +276,32 @@ func validateDevBoxWorkload(
 	if err := json.Unmarshal(specRaw, &spec); err != nil {
 		return fmt.Errorf("decode DevBox spec: %w", err)
 	}
-	if err := validateDevBoxSecurityFields(&spec, specRaw, valOpts); err != nil {
+	if err := validateDevBoxSecurityFields(&spec, specRaw, effectiveQueue, valOpts, cfg); err != nil {
 		return err
 	}
 	for i := range spec.Env {
-		if isForbiddenNVIDIAEnvName(spec.Env[i].Name) {
+		if isForbiddenAcceleratorEnvVar(spec.Env[i], cfg) {
 			return fmt.Errorf("DevBox spec.env %q is forbidden in Workspace namespaces", spec.Env[i].Name)
 		}
 	}
 	for i := range spec.EnvFrom {
-		if isForbiddenNVIDIAEnvPrefix(spec.EnvFrom[i].Prefix) {
+		if isForbiddenAcceleratorEnvPrefix(spec.EnvFrom[i].Prefix, cfg) {
 			return fmt.Errorf("DevBox spec.envFrom prefix %q is forbidden in Workspace namespaces", spec.EnvFrom[i].Prefix)
 		}
 	}
-	if len(spec.Volumes) > 0 || len(spec.Env) > 0 || len(spec.EnvFrom) > 0 {
+	if len(spec.Volumes) > 0 || len(spec.ExtraVolumes) > 0 || len(spec.Env) > 0 || len(spec.EnvFrom) > 0 {
+		allVolumes := make([]corev1.Volume, 0, len(spec.Volumes)+len(spec.ExtraVolumes))
+		allVolumes = append(allVolumes, spec.Volumes...)
+		allVolumes = append(allVolumes, spec.ExtraVolumes...)
 		ps := &corev1.PodSpec{
-			Volumes:    spec.Volumes,
+			Volumes:    allVolumes,
 			Containers: []corev1.Container{{Name: "devbox", Env: spec.Env, EnvFrom: spec.EnvFrom}},
 		}
-		if err := validatePodSecretAndEnvRefs(ctx, catReader, apiReader, namespace, ps); err != nil {
+		if err := validatePodSecretAndEnvRefs(ctx, metaReader, catReader, apiReader, namespace, ps, cfg); err != nil {
 			return err
 		}
 	}
-	if err := validateDevBoxPortAuthSecrets(ctx, catReader, apiReader, namespace, spec.Access); err != nil {
+	if err := validateDevBoxPortAuthSecrets(ctx, metaReader, catReader, apiReader, namespace, spec.Access, cfg); err != nil {
 		return err
 	}
 
@@ -284,14 +336,15 @@ func validateDevBoxWorkload(
 
 func validateDevBoxPortAuthSecrets(
 	ctx context.Context,
-	catReader, apiReader client.Reader,
+	metaReader, catReader, apiReader client.Reader,
 	namespace string,
 	access *devBoxAccessPayload,
+	cfg *platform.Config,
 ) error {
 	if access == nil || len(access.Ports) == 0 || namespace == "" {
 		return nil
 	}
-	secVal := newSecretEnvValidator(catReader, apiReader, namespace)
+	secVal := newSecretEnvValidator(metaReader, catReader, apiReader, namespace, cfg)
 	for i := range access.Ports {
 		port := &access.Ports[i]
 		if port.Auth == nil || port.Auth.SecretRef == nil {
@@ -301,19 +354,19 @@ func validateDevBoxPortAuthSecrets(
 		if portLabel == "" {
 			portLabel = strconv.Itoa(i)
 		}
-		if _, err := secVal.getSecret(ctx, "DevBox port auth", portLabel, port.Auth.SecretRef.Name); err != nil {
+		if _, err := secVal.getSecret(ctx, "DevBox port auth", portLabel, port.Auth.SecretRef.Name, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateRawSecurityContext(scope string, raw json.RawMessage) error {
+func validateRawSecurityContext(scope string, raw json.RawMessage, cfg *platform.Config) error {
 	var csc corev1.SecurityContext
 	if err := json.Unmarshal(raw, &csc); err != nil {
 		return fmt.Errorf("invalid %s: %w", scope, err)
 	}
-	if err := validateTenantContainer(&corev1.Container{Name: scope, SecurityContext: &csc}); err != nil {
+	if err := validateTenantContainer(&corev1.Container{Name: scope, SecurityContext: &csc}, cfg); err != nil {
 		return err
 	}
 	var psc corev1.PodSecurityContext

@@ -1,6 +1,6 @@
 {{- $mgr := .Values.manager | default dict }}
 {{- $pdb := $mgr.pdb | default dict }}
-{{- if and (or (not (hasKey $mgr "enabled")) $mgr.enabled) $pdb.enabled }}
+{{- if and (eq (include "workspace.managerEnabled" .) "true") $pdb.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

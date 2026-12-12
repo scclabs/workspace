@@ -280,6 +280,54 @@ func TestMergeZeroValueDefaultsKeepsSpec(t *testing.T) {
 	}
 }
 
+func TestMergeQueueingStrategyAndFairSharingWeight(t *testing.T) {
+	def := &v1.WorkspaceTemplateDefaults{
+		Compute: &v1.WorkspaceComputeSpec{
+			Reserved: &v1.WorkspaceReservedQueueSpec{
+				QueueingStrategy: "StrictFIFO",
+			},
+			OnDemand: &v1.WorkspaceElasticQueueSpec{
+				QueueingStrategy:  "StrictFIFO",
+				FairSharingWeight: new(int32(50)),
+			},
+			Spot: &v1.WorkspaceElasticQueueSpec{
+				QueueingStrategy:  "StrictFIFO",
+				FairSharingWeight: new(int32(10)),
+			},
+		},
+	}
+	spec := v1.WorkspaceSpec{
+		Compute: &v1.WorkspaceComputeSpec{
+			Reserved: &v1.WorkspaceReservedQueueSpec{
+				Quotas: []v1.WorkspaceReservedQuota{{GPUModel: "h800", GPUs: 8}},
+			},
+			OnDemand: &v1.WorkspaceElasticQueueSpec{
+				Enabled: new(true),
+			},
+			Spot: &v1.WorkspaceElasticQueueSpec{
+				Enabled:           new(true),
+				FairSharingWeight: new(int32(25)),
+			},
+		},
+	}
+	got := Merge(spec, def)
+	if got.Compute.Reserved.QueueingStrategy != "StrictFIFO" {
+		t.Errorf("Reserved.QueueingStrategy = %q, want StrictFIFO", got.Compute.Reserved.QueueingStrategy)
+	}
+	if got.Compute.OnDemand.QueueingStrategy != "StrictFIFO" {
+		t.Errorf("OnDemand.QueueingStrategy = %q, want StrictFIFO", got.Compute.OnDemand.QueueingStrategy)
+	}
+	if got.Compute.OnDemand.FairSharingWeight == nil || *got.Compute.OnDemand.FairSharingWeight != 50 {
+		t.Errorf("OnDemand.FairSharingWeight = %v, want 50", got.Compute.OnDemand.FairSharingWeight)
+	}
+	if got.Compute.Spot.QueueingStrategy != "StrictFIFO" {
+		t.Errorf("Spot.QueueingStrategy = %q, want StrictFIFO", got.Compute.Spot.QueueingStrategy)
+	}
+	if got.Compute.Spot.FairSharingWeight == nil || *got.Compute.Spot.FairSharingWeight != 25 {
+		t.Errorf("Spot.FairSharingWeight = %v, want explicit 25", got.Compute.Spot.FairSharingWeight)
+	}
+}
+
 func FuzzTemplateMerge(f *testing.F) {
 	f.Add([]byte(`{"displayName":"team-a"}`), []byte(`{"storagePools":["fast"],"deletionProtection":true}`))
 	f.Add([]byte(`{"network":{"egressMode":"DenyAll"}}`), []byte(`{"network":{"egressMode":"Allowlist","egressAllowDomains":["pypi.org"]}}`))

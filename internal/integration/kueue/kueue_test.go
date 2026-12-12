@@ -1,4 +1,4 @@
-package kf
+package kueue
 
 import (
 	"math"
@@ -60,7 +60,7 @@ func TestTopologyInstalledAndBuilders(t *testing.T) {
 	if TopologyInstalled(nil) {
 		t.Fatalf("expected TopologyInstalled(nil) == false")
 	}
-	emptyMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{KueueGroupVersion})
+	emptyMapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{GroupVersion})
 	if TopologyInstalled(emptyMapper) {
 		t.Fatalf("expected TopologyInstalled == false when TopologyGVK not mapped")
 	}

@@ -10,6 +10,7 @@
 {{- $actions := $imgPol.actions | default (list "Deny") }}
 {{- $failurePolicy := $adm.failurePolicy | default "Fail" }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "image-policy" "context" $) }}
 {{- $workloadPolicyName := include "workspace.resourceName" (dict "suffix" "workload-image-policy" "context" $) }}
@@ -39,8 +40,10 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
-  - name: not-build-namespace
-    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   - name: not-helper-pod
     expression: >-
       !(request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
@@ -89,7 +92,7 @@ spec:
       variables.images.all(img,
         (!variables.isCreate && img in variables.oldImages) ||
         [{{ $registriesCEL }}].exists(p,
-          p.endsWith('/') ? img.startsWith(p) : (img == p || img.startsWith(p + '/') || img.startsWith(p + ':') || img.startsWith(p + '@'))))
+          p.endsWith('/') ? img.startsWith(p) : (img == p || img.startsWith(p + '/') || (p.contains('/') && (img.startsWith(p + ':') || img.startsWith(p + '@'))))))
     message: "Container image must come from an allowed registry prefix ({{ join ", " $registries }})"
     reason: Forbidden
   {{- end }}
@@ -99,7 +102,7 @@ spec:
       variables.images.all(img,
         (!variables.isCreate && img in variables.oldImages) ||
         img.matches('^.+@sha256:[0-9a-f]{64}$') ||
-        (!img.contains('@') && !img.endsWith(':latest') && !img.endsWith(':') && img.lastIndexOf(':') > img.lastIndexOf('/')))
+        (!img.contains('@') && !img.endsWith(':latest') && !img.endsWith(':') && img.lastIndexOf(':') > 0 && img.lastIndexOf(':') > img.lastIndexOf('/') + 1))
     message: "Container image must specify a valid immutable digest (@sha256:<64-hex>) or an explicit non-latest tag"
     reason: Forbidden
   {{- end }}
@@ -130,8 +133,10 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
-  - name: not-build-namespace
-    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   - name: not-deployment-controller-replicaset
     expression: >-
       !(request.userInfo.username == 'system:serviceaccount:kube-system:deployment-controller' &&
@@ -166,7 +171,7 @@ spec:
       variables.images.all(img,
         (!variables.isCreate && img in variables.oldImages) ||
         [{{ $registriesCEL }}].exists(p,
-          p.endsWith('/') ? img.startsWith(p) : (img == p || img.startsWith(p + '/') || img.startsWith(p + ':') || img.startsWith(p + '@'))))
+          p.endsWith('/') ? img.startsWith(p) : (img == p || img.startsWith(p + '/') || (p.contains('/') && (img.startsWith(p + ':') || img.startsWith(p + '@'))))))
     message: "Container image must come from an allowed registry prefix ({{ join ", " $registries }})"
     reason: Forbidden
   {{- end }}
@@ -175,7 +180,7 @@ spec:
       variables.images.all(img,
         (!variables.isCreate && img in variables.oldImages) ||
         img.matches('^.+@sha256:[0-9a-f]{64}$') ||
-        (!img.contains('@') && !img.endsWith(':latest') && !img.endsWith(':') && img.lastIndexOf(':') > img.lastIndexOf('/')))
+        (!img.contains('@') && !img.endsWith(':latest') && !img.endsWith(':') && img.lastIndexOf(':') > 0 && img.lastIndexOf(':') > img.lastIndexOf('/') + 1))
     message: "Container image must specify a valid immutable digest (@sha256:<64-hex>) or an explicit non-latest tag"
     reason: Forbidden
   {{- end }}
@@ -209,8 +214,10 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
-  - name: not-build-namespace
-    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
@@ -227,7 +234,7 @@ spec:
       variables.image != '' && (
         (!variables.isCreate && variables.image == variables.oldImage) ||
         [{{ $registriesCEL }}].exists(p,
-          p.endsWith('/') ? variables.image.startsWith(p) : (variables.image == p || variables.image.startsWith(p + '/') || variables.image.startsWith(p + ':') || variables.image.startsWith(p + '@'))))
+          p.endsWith('/') ? variables.image.startsWith(p) : (variables.image == p || variables.image.startsWith(p + '/') || (p.contains('/') && (variables.image.startsWith(p + ':') || variables.image.startsWith(p + '@'))))))
     message: "DevBox spec.image must be non-empty and come from an allowed registry prefix ({{ join ", " $registries }})"
     reason: Forbidden
   {{- end }}
@@ -236,7 +243,7 @@ spec:
       variables.image != '' && (
         (!variables.isCreate && variables.image == variables.oldImage) ||
         variables.image.matches('^.+@sha256:[0-9a-f]{64}$') ||
-        (!variables.image.contains('@') && !variables.image.endsWith(':latest') && !variables.image.endsWith(':') && variables.image.lastIndexOf(':') > variables.image.lastIndexOf('/')))
+        (!variables.image.contains('@') && !variables.image.endsWith(':latest') && !variables.image.endsWith(':') && variables.image.lastIndexOf(':') > 0 && variables.image.lastIndexOf(':') > variables.image.lastIndexOf('/') + 1))
     message: "DevBox spec.image must be non-empty and specify a valid immutable digest (@sha256:<64-hex>) or an explicit non-latest tag"
     reason: Forbidden
   {{- end }}

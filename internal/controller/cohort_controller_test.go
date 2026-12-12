@@ -39,8 +39,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -49,19 +50,19 @@ func newKueueTestRESTMapper(includeTopology bool) meta.RESTMapper {
 	m := meta.NewDefaultRESTMapper([]schema.GroupVersion{
 		corev1.SchemeGroupVersion,
 		v1.GroupVersion,
-		kf.KueueGroupVersion,
+		kueue.GroupVersion,
 	})
 	m.Add(corev1.SchemeGroupVersion.WithKind("Node"), meta.RESTScopeRoot)
 	m.Add(corev1.SchemeGroupVersion.WithKind("ConfigMap"), meta.RESTScopeNamespace)
 	m.Add(corev1.SchemeGroupVersion.WithKind("Namespace"), meta.RESTScopeRoot)
 	m.Add(v1.GroupVersion.WithKind("ResourcePool"), meta.RESTScopeRoot)
 	m.Add(v1.GroupVersion.WithKind("Workspace"), meta.RESTScopeRoot)
-	m.Add(kf.ResourceFlavorGVK, meta.RESTScopeRoot)
-	m.Add(kf.CohortGVK, meta.RESTScopeRoot)
-	m.Add(kf.ClusterQueueGVK, meta.RESTScopeRoot)
-	m.Add(kf.LocalQueueGVK, meta.RESTScopeNamespace)
+	m.Add(kueue.ResourceFlavorGVK, meta.RESTScopeRoot)
+	m.Add(kueue.CohortGVK, meta.RESTScopeRoot)
+	m.Add(kueue.ClusterQueueGVK, meta.RESTScopeRoot)
+	m.Add(kueue.LocalQueueGVK, meta.RESTScopeNamespace)
 	if includeTopology {
-		m.Add(kf.TopologyGVK, meta.RESTScopeRoot)
+		m.Add(kueue.TopologyGVK, meta.RESTScopeRoot)
 	}
 	return m
 }
@@ -143,7 +144,7 @@ func TestCohortProjectionMetricsAndTransitionEvents(t *testing.T) {
 	rec := events.NewFakeRecorder(16)
 	r := &CohortProjectionReconciler{
 		Client:   c,
-		Config:   &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config:   &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 		Recorder: rec,
 	}
 	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}
@@ -270,7 +271,7 @@ func TestCohortProjectionBugB1SpotOnlyConfigIgnoresStaleGuarantees(t *testing.T)
 
 	r := &CohortProjectionReconciler{
 		Client: c,
-		Config: &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config: &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 	}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}); err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -309,14 +310,14 @@ func TestCohortProjectionHierarchicalCohortsAndPruning(t *testing.T) {
 		},
 		"spec": map[string]any{"parentName": naming.RootCohort},
 	}}
-	staleManaged.SetGroupVersionKind(kf.CohortGVK)
+	staleManaged.SetGroupVersionKind(kueue.CohortGVK)
 	externalCohort := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{
 			"name": "manual-external",
 		},
 		"spec": map[string]any{"parentName": naming.RootCohort},
 	}}
-	externalCohort.SetGroupVersionKind(kf.CohortGVK)
+	externalCohort.SetGroupVersionKind(kueue.CohortGVK)
 
 	c := fake.NewClientBuilder().
 		WithScheme(s).
@@ -326,7 +327,7 @@ func TestCohortProjectionHierarchicalCohortsAndPruning(t *testing.T) {
 
 	r := &CohortProjectionReconciler{
 		Client: c,
-		Config: &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config: &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 	}
 	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -335,7 +336,7 @@ func TestCohortProjectionHierarchicalCohortsAndPruning(t *testing.T) {
 
 	for _, dept := range []string{"dept-ai", "dept-cv"} {
 		got := &unstructured.Unstructured{}
-		got.SetGroupVersionKind(kf.CohortGVK)
+		got.SetGroupVersionKind(kueue.CohortGVK)
 		if err := c.Get(context.Background(), client.ObjectKey{Name: dept}, got); err != nil {
 			t.Fatalf("expected department Cohort %s: %v", dept, err)
 		}
@@ -352,13 +353,13 @@ func TestCohortProjectionHierarchicalCohortsAndPruning(t *testing.T) {
 
 	// Stale managed department cohort was pruned; external unmanaged cohort & root cohort remain.
 	checkGone := &unstructured.Unstructured{}
-	checkGone.SetGroupVersionKind(kf.CohortGVK)
+	checkGone.SetGroupVersionKind(kueue.CohortGVK)
 	if !apierrors.IsNotFound(c.Get(context.Background(), client.ObjectKey{Name: "dept-old"}, checkGone)) {
 		t.Fatalf("expected stale managed department Cohort dept-old to be pruned")
 	}
 	for _, keep := range []string{naming.RootCohort, "manual-external"} {
 		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(kf.CohortGVK)
+		obj.SetGroupVersionKind(kueue.CohortGVK)
 		if err := c.Get(context.Background(), client.ObjectKey{Name: keep}, obj); err != nil {
 			t.Fatalf("expected Cohort %s to be preserved: %v", keep, err)
 		}
@@ -444,12 +445,12 @@ gpu:
 			TopologyName: "external-amd-topo",
 		},
 	}
-	staleTopo := kf.Topology("ws-topo-stale", []string{"kubernetes.io/hostname"})
+	staleTopo := kueue.Topology("ws-topo-stale", []string{"kubernetes.io/hostname"})
 	extTopo := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"name": "external-amd-topo"},
 		"spec":     map[string]any{"levels": []any{map[string]any{"nodeLabel": "rack"}}},
 	}}
-	extTopo.SetGroupVersionKind(kf.TopologyGVK)
+	extTopo.SetGroupVersionKind(kueue.TopologyGVK)
 
 	c := fake.NewClientBuilder().
 		WithScheme(s).
@@ -459,7 +460,7 @@ gpu:
 
 	r := &CohortProjectionReconciler{
 		Client: c,
-		Config: &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config: &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 	}
 	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
@@ -469,13 +470,13 @@ gpu:
 	// Verify projected Topologies exist and stale managed Topology is pruned while external stays.
 	for _, name := range []string{naming.PoolTopologyName("elastic-h800-rdma"), naming.DefaultClusterTopologyName, "external-amd-topo"} {
 		topo := &unstructured.Unstructured{}
-		topo.SetGroupVersionKind(kf.TopologyGVK)
+		topo.SetGroupVersionKind(kueue.TopologyGVK)
 		if err := c.Get(context.Background(), client.ObjectKey{Name: name}, topo); err != nil {
 			t.Fatalf("expected Topology %s: %v", name, err)
 		}
 	}
 	goneTopo := &unstructured.Unstructured{}
-	goneTopo.SetGroupVersionKind(kf.TopologyGVK)
+	goneTopo.SetGroupVersionKind(kueue.TopologyGVK)
 	if !apierrors.IsNotFound(c.Get(context.Background(), client.ObjectKey{Name: "ws-topo-stale"}, goneTopo)) {
 		t.Fatalf("expected ws-topo-stale to be pruned")
 	}
@@ -484,7 +485,7 @@ gpu:
 	assertRFTopo := func(rfName, wantTopo string) {
 		t.Helper()
 		rf := &unstructured.Unstructured{}
-		rf.SetGroupVersionKind(kf.ResourceFlavorGVK)
+		rf.SetGroupVersionKind(kueue.ResourceFlavorGVK)
 		if err := c.Get(context.Background(), client.ObjectKey{Name: rfName}, rf); err != nil {
 			t.Fatalf("get ResourceFlavor %s: %v", rfName, err)
 		}
@@ -506,7 +507,7 @@ gpu:
 
 	// Verify multi-vendor GPU + MIG coverage on root Cohort.
 	root := &unstructured.Unstructured{}
-	root.SetGroupVersionKind(kf.CohortGVK)
+	root.SetGroupVersionKind(kueue.CohortGVK)
 	if err := c.Get(context.Background(), client.ObjectKey{Name: naming.RootCohort}, root); err != nil {
 		t.Fatal(err)
 	}
@@ -526,13 +527,13 @@ gpu:
 		Build()
 	rNoTopo := &CohortProjectionReconciler{
 		Client: cNoTopo,
-		Config: &platform.Loader{Reader: cNoTopo, Namespace: platform.DefaultNamespace},
+		Config: &platformloader.Loader{Reader: cNoTopo, Namespace: platform.DefaultNamespace},
 	}
 	if _, err := rNoTopo.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("Reconcile without Topology CRD should succeed: %v", err)
 	}
 	rfNoTopo := &unstructured.Unstructured{}
-	rfNoTopo.SetGroupVersionKind(kf.ResourceFlavorGVK)
+	rfNoTopo.SetGroupVersionKind(kueue.ResourceFlavorGVK)
 	if err := cNoTopo.Get(context.Background(), client.ObjectKey{Name: "h800-rdma"}, rfNoTopo); err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +558,7 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 			"fairSharing": map[string]any{"weight": "99"},
 		},
 	}}
-	userCohort.SetGroupVersionKind(kf.CohortGVK)
+	userCohort.SetGroupVersionKind(kueue.CohortGVK)
 
 	topoName := naming.PoolTopologyName("elastic-h800-rdma")
 	userTopo := &unstructured.Unstructured{Object: map[string]any{
@@ -569,7 +570,7 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 			"levels": []any{map[string]any{"nodeLabel": "custom.io/rack"}},
 		},
 	}}
-	userTopo.SetGroupVersionKind(kf.TopologyGVK)
+	userTopo.SetGroupVersionKind(kueue.TopologyGVK)
 
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-user"},
@@ -592,7 +593,7 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 	rec := events.NewFakeRecorder(16)
 	r := &CohortProjectionReconciler{
 		Client:   c,
-		Config:   &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config:   &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 		Recorder: rec,
 	}
 	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}
@@ -602,7 +603,7 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	gotCohort := &unstructured.Unstructured{}
-	gotCohort.SetGroupVersionKind(kf.CohortGVK)
+	gotCohort.SetGroupVersionKind(kueue.CohortGVK)
 	if err := c.Get(context.Background(), client.ObjectKey{Name: "dept-user"}, gotCohort); err != nil {
 		t.Fatalf("get user Cohort: %v", err)
 	}
@@ -617,7 +618,7 @@ func TestCohortProjectionPreservesUnmanagedCohortAndTopology(t *testing.T) {
 	}
 
 	gotTopo := &unstructured.Unstructured{}
-	gotTopo.SetGroupVersionKind(kf.TopologyGVK)
+	gotTopo.SetGroupVersionKind(kueue.TopologyGVK)
 	if err := c.Get(context.Background(), client.ObjectKey{Name: topoName}, gotTopo); err != nil {
 		t.Fatalf("get user Topology: %v", err)
 	}

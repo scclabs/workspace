@@ -133,12 +133,8 @@ func (s *Service) fetchWorkspaceQuotaAndAccess(
 
 	var rq *corev1.ResourceQuota
 	if s.Clients != nil && s.Clients.Kube != nil && targetNS != "" {
-		for _, rqName := range []string{naming.ResourceQuotaName, naming.NamespaceResourceQuotaName} {
-			gotRQ, err := s.Clients.Kube.CoreV1().ResourceQuotas(targetNS).Get(ctx, rqName, metav1.GetOptions{})
-			if err == nil {
-				rq = gotRQ
-				break
-			}
+		if gotRQ, err := s.Clients.Kube.CoreV1().ResourceQuotas(targetNS).Get(ctx, naming.NamespaceResourceQuotaName, metav1.GetOptions{}); err == nil {
+			rq = gotRQ
 		}
 	}
 

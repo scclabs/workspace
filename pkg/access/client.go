@@ -37,12 +37,15 @@ const (
 	KindUser           = "User"
 	KindGroup          = "Group"
 
-	// StatusActive, StatusSuspended, and StatusExpired report logical subject states.
+	// StatusActive, StatusSuspended, StatusFrozen, and StatusExpired report logical subject states.
 	StatusActive    = "Active"
 	StatusSuspended = "Suspended"
+	StatusFrozen    = "Frozen"
 	StatusExpired   = "Expired"
 
 	valueTrue = "true"
+
+	defaultSAName = "default"
 
 	// DefaultMaxTokenTTL caps the maximum lifetime of a minted TokenRequest JWT.
 	DefaultMaxTokenTTL = 30 * 24 * time.Hour

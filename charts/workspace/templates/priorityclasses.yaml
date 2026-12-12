@@ -1,0 +1,58 @@
+{{- $pc := .Values.priorityClasses | default dict }}
+{{- if or (not (hasKey $pc "enabled")) (kindIs "invalid" $pc.enabled) $pc.enabled }}
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: ws-serving
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+value: 10000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "High priority for online inference and serving workloads."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: ws-interactive
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+value: 5000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Standard priority for interactive development and notebook workloads."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: ws-batch
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+value: 1000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Standard priority for guaranteed training and batch jobs."
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: ws-spot
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+value: -1000
+globalDefault: false
+preemptionPolicy: Never
+description: "Opportunistic preemptible priority for Spot workloads; yields to all regular workloads."
+{{- end }}

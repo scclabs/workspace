@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/metrics"
@@ -73,7 +74,7 @@ const (
 // N+1 hot-spare accounting, and per-node capacity slot observation.
 type ResourcePoolReconciler struct {
 	client.Client
-	Config                  *platform.Loader
+	Config                  *platformloader.Loader
 	Recorder                events.EventRecorder
 	Accounting              *NodeAccountingStore
 	MaxConcurrentReconciles int
@@ -223,7 +224,7 @@ func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(ctx context.Context, ex
 // SetupWithManager registers the ResourcePool controller and Pod accounting.
 func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Accounting != nil {
-		if initCfg, err := platform.Load(context.Background(), mgr.GetAPIReader(), r.platformNamespace()); err == nil && initCfg != nil {
+		if initCfg, err := platformloader.Load(context.Background(), mgr.GetAPIReader(), r.platformNamespace()); err == nil && initCfg != nil {
 			r.debounceMu.Lock()
 			r.lastExtraGPUs = slices.Clone(initCfg.GPU.ResourceNames)
 			r.debounceMu.Unlock()
@@ -895,12 +896,15 @@ func patchNodePoolMetadata(ctx context.Context, c client.Client, orig, mod *core
 	clearedOnlyManagedAnn := orig.Annotations[naming.AnnotationManagedPoolTaints] != "" &&
 		len(mod.Annotations) == 0 && len(orig.Annotations) == 1
 	if !clearedOnlyManagedAnn {
-		return c.Patch(ctx, mod, client.MergeFrom(orig))
+		return c.Patch(ctx, mod, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}))
 	}
 	metaPatch := map[string]any{
 		"annotations": map[string]any{
 			naming.AnnotationManagedPoolTaints: nil,
 		},
+	}
+	if orig.ResourceVersion != "" {
+		metaPatch["resourceVersion"] = orig.ResourceVersion
 	}
 	if !maps.Equal(orig.Labels, mod.Labels) {
 		lblPatch := map[string]any{}
@@ -973,7 +977,7 @@ func (r *ResourcePoolReconciler) stripTaintKeyFromNode(ctx context.Context, node
 	}
 	node.Spec.Taints = kept
 	if !taintsEqual(orig.Spec.Taints, node.Spec.Taints) {
-		if err := r.Patch(ctx, node, client.MergeFrom(orig)); err != nil {
+		if err := r.Patch(ctx, node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
 			return fmt.Errorf("strip taint %s from node %s: %w", key, node.Name, err)
 		}
 	}
@@ -1015,6 +1019,7 @@ func effectivePoolHealthCheck(poolHC *v1.ResourcePoolHealthCheck, cfg *platform.
 			out.UnhealthyNodeConditions[i] = v1.ResourcePoolNodeCondition{
 				Type:   c.Type,
 				Status: c.Status,
+				Reason: c.Reason,
 			}
 		}
 	}

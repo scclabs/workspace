@@ -31,13 +31,16 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -60,7 +63,6 @@ var (
 		"node-role.kubernetes.io/control-plane",
 		"node-role.kubernetes.io/master",
 		"CriticalAddonsOnly",
-		naming.TaintTidalDraining,
 		naming.TaintNodeWarming,
 	}
 	labelKueuePrefix       = "kueue.x-k8s.io/"
@@ -96,10 +98,12 @@ type cronJobMetaState struct {
 }
 
 type workloadMutationContext struct {
+	operation               admissionv1.Operation
 	namespace               string
 	env                     *workloadEnvelope
 	oldEnv                  *workloadEnvelope
 	templates               []extractedTemplate
+	oldTemplates            []extractedTemplate
 	cronMeta                *cronJobMetaState
 	nsInfo                  *admissionNamespaceInfo
 	trusted                 bool
@@ -145,12 +149,18 @@ type WorkloadMutator struct {
 	// CatalogReader optionally provides a cached client.Reader for low-cardinality
 	// catalog lookups (Namespace, InstanceType). Falls back to Client.
 	CatalogReader client.Reader
+	// MetadataReader optionally provides a zero-RTT PartialObjectMetadata informer cache
+	// for Secret and Owner metadata lookups before falling back to Client.
+	MetadataReader client.Reader
 	// Config optionally provides platform-wide Optional-mode resource guardrails,
 	// integration toggles, and security allowlists.
-	Config *platform.Loader
+	Config *platformloader.Loader
 	// KueueEnabled controls whether default kueue.x-k8s.io/queue-name labels are
 	// injected onto root workloads.
 	KueueEnabled bool
+	// EnabledIntegrations optionally gates optional integrations (e.g. "devbox")
+	// to match startup flags / Helm release configuration.
+	EnabledIntegrations map[string]bool
 	// TrustedSAPrefixes optionally overrides the controller ServiceAccount
 	// prefixes exempted from tenant PodSpec privilege checks.
 	TrustedSAPrefixes []string
@@ -164,20 +174,11 @@ type WorkloadMutator struct {
 }
 
 func (m *WorkloadMutator) catalogReader() client.Reader {
-	if m.CatalogReader != nil {
-		return m.CatalogReader
-	}
-	return m.Client
+	return resolveCatalogReader(m.CatalogReader, m.Client)
 }
 
 func (m *WorkloadMutator) secretReader() client.Reader {
-	if m.SecretCacheEnabled && m.CatalogReader != nil {
-		return m.CatalogReader
-	}
-	if m.Client == nil {
-		return m.CatalogReader
-	}
-	return nil
+	return resolveSecretReader(m.SecretCacheEnabled, m.CatalogReader, m.Client)
 }
 
 // Handle processes top-level workload CREATE and UPDATE admission requests.
@@ -187,7 +188,57 @@ func (m *WorkloadMutator) Handle(ctx context.Context, req admission.Request) adm
 	return resp
 }
 
+func decodeOldWorkloadEnvelope(
+	req admission.Request,
+	env *workloadEnvelope,
+	origTopLabels map[string]string,
+	templates []extractedTemplate,
+	cronMeta *cronJobMetaState,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) (*workloadEnvelope, []extractedTemplate, *cronJobMetaState, error) {
+	if req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 {
+		return nil, nil, nil, nil
+	}
+	if bytes.Equal(req.Object.Raw, req.OldObject.Raw) {
+		oldEnvCopy := *env
+		oldEnvCopy.Metadata.Labels = origTopLabels
+		var oldCronMeta *cronJobMetaState
+		if cronMeta != nil {
+			oldCronCopy := cronJobMetaState{
+				hasMeta:     cronMeta.hasMeta,
+				labels:      cronMeta.origLabels,
+				annotations: cronMeta.annotations,
+			}
+			oldCronMeta = &oldCronCopy
+		}
+		return &oldEnvCopy, templates, oldCronMeta, nil
+	}
+	oldEnv := &workloadEnvelope{}
+	if err := json.Unmarshal(req.OldObject.Raw, oldEnv); err != nil {
+		return nil, nil, nil, fmt.Errorf("decode oldObject: %w", err)
+	}
+	var oldTemplates []extractedTemplate
+	var err error
+	if oldEnv.Kind == env.Kind && bytes.Equal(oldEnv.Spec, env.Spec) {
+		oldTemplates = templates
+	} else {
+		oldTemplates, err = extractWorkloadTemplates(oldEnv.Kind, oldEnv.Spec, cfg, enabledIntegrations, true)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("decode oldObject templates: %w", err)
+		}
+	}
+	var oldCronMeta *cronJobMetaState
+	if oldEnv.Kind == kindCronJob {
+		oldCronMeta = extractCronJobMeta(oldEnv.Spec)
+	}
+	return oldEnv, oldTemplates, oldCronMeta, nil
+}
+
 func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (admission.Response, string) {
+	if req.SubResource == "scale" {
+		return m.handleScaleSubresource(ctx, req)
+	}
 	var env workloadEnvelope
 	if err := json.Unmarshal(req.Object.Raw, &env); err != nil {
 		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
@@ -212,7 +263,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Allowed("namespace is not a managed workspace workload namespace"), reasonNotManaged
 	}
 
-	templates, err := extractWorkloadTemplates(env.Kind, env.Spec, cfg, false)
+	templates, err := extractWorkloadTemplates(env.Kind, env.Spec, cfg, m.EnabledIntegrations, false)
 	if err != nil {
 		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
 	}
@@ -224,43 +275,14 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	origTopLabels := maps.Clone(env.Metadata.Labels)
 
-	var oldEnv *workloadEnvelope
-	var oldTemplates []extractedTemplate
-	var oldCronMeta *cronJobMetaState
-	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
-		if bytes.Equal(req.Object.Raw, req.OldObject.Raw) {
-			oldEnvCopy := env
-			oldEnvCopy.Metadata.Labels = origTopLabels
-			oldEnv = &oldEnvCopy
-			oldTemplates = templates
-			if cronMeta != nil {
-				oldCronCopy := cronJobMetaState{
-					hasMeta:     cronMeta.hasMeta,
-					labels:      cronMeta.origLabels,
-					annotations: cronMeta.annotations,
-				}
-				oldCronMeta = &oldCronCopy
-			}
-		} else {
-			oldEnv = &workloadEnvelope{}
-			if err := json.Unmarshal(req.OldObject.Raw, oldEnv); err != nil {
-				return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode oldObject: %w", err)), reasonInvalidRequest
-			}
-			if oldEnv.Kind == env.Kind && bytes.Equal(oldEnv.Spec, env.Spec) {
-				oldTemplates = templates
-			} else {
-				oldTemplates, err = extractWorkloadTemplates(oldEnv.Kind, oldEnv.Spec, cfg, true)
-				if err != nil {
-					return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode oldObject templates: %w", err)), reasonInvalidRequest
-				}
-			}
-			if oldEnv.Kind == kindCronJob {
-				oldCronMeta = extractCronJobMeta(oldEnv.Spec)
-			}
-		}
+	oldEnv, oldTemplates, oldCronMeta, err := decodeOldWorkloadEnvelope(
+		req, &env, origTopLabels, templates, cronMeta, cfg, m.EnabledIntegrations,
+	)
+	if err != nil {
+		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
 	}
 
-	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg) ||
+	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) ||
 		m.isVerifiedTrustedReplicaSet(ctx, nsName, req.UserInfo.Username, &env)
 
 	protectedExistingMarker, denyMsg, reason := m.validateIncomingWorkload(
@@ -281,17 +303,19 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, isKueueCaller, cfg)
 	wctx := &workloadMutationContext{
+		operation:               req.Operation,
 		namespace:               nsName,
 		env:                     &env,
 		oldEnv:                  oldEnv,
 		templates:               templates,
+		oldTemplates:            oldTemplates,
 		cronMeta:                cronMeta,
 		nsInfo:                  nsInfo,
 		trusted:                 trusted,
 		isKueueCaller:           isKueueCaller,
 		protectedExistingMarker: protectedExistingMarker,
 		defaultIT:               nsInfo.defaultInstanceType,
-		optionalIT:              isOptionalInstanceType(nsInfo.ns, cfg),
+		optionalIT:              isOptionalInstanceType(nsInfo, cfg),
 		effectiveQueue:          effectiveQueue,
 		injectQueueDefaults:     injectQueueDefaults,
 		valOpts:                 valOpts,
@@ -304,7 +328,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 	}
 
 	if (!hasParent || env.Kind == kindJobSet) && anyRDMA && !isTemplateOnlyKind(env.Kind) {
-		if err := validateMultinodeRDMAFromEnvelope(&env, cfg); err != nil {
+		if err := validateMultinodeRDMAFromEnvelope(&env, cfg, m.EnabledIntegrations); err != nil {
 			return admission.Denied(err.Error()), reasonRDMAPolicy
 		}
 	}
@@ -322,6 +346,90 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Allowed("no workload mutation needed"), reasonOK
 	}
 	return patchedResponse(wctx.ops), reasonOK
+}
+
+// handleScaleSubresource enforces S7 multi-node RDMA protection on */scale UPDATE
+// requests (e.g. kubectl scale --replicas=1 on a 2-replica RDMA Deployment/StatefulSet).
+func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admission.Request) (admission.Response, string) {
+	if req.Operation != admissionv1.Update {
+		return admission.Allowed("scale subresource mutation only checks update"), reasonOK
+	}
+	var scale struct {
+		Metadata struct {
+			Name      string `json:"name,omitempty"`
+			Namespace string `json:"namespace,omitempty"`
+		} `json:"metadata"`
+		Spec struct {
+			Replicas int32 `json:"replicas"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(req.Object.Raw, &scale); err != nil {
+		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
+	}
+	if scale.Spec.Replicas == 0 || scale.Spec.Replicas >= 2 {
+		return admission.Allowed("scale replicas allowed"), reasonOK
+	}
+	nsName := req.Namespace
+	if nsName == "" {
+		nsName = scale.Metadata.Namespace
+	}
+	objName := req.Name
+	if objName == "" {
+		objName = scale.Metadata.Name
+	}
+	cfg, cfgErr := loadPlatformConfig(ctx, m.Config)
+	if cfgErr != nil {
+		return admission.Errored(http.StatusInternalServerError, cfgErr), reasonInternalError
+	}
+	if isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) {
+		return admission.Allowed("trusted caller scale allowed"), reasonExempt
+	}
+	_, skip, err := lookupNamespaceAdmission(ctx, m.catalogReader(), nsName, cfg)
+	if err != nil {
+		return admission.Errored(http.StatusInternalServerError, err), reasonInternalError
+	}
+	if skip || m.Client == nil || objName == "" {
+		return admission.Allowed("scale allowed"), reasonOK
+	}
+
+	gvk, ok := scaleTargetGVK(req.Resource)
+	if !ok {
+		return admission.Allowed("scale target kind does not require RDMA validation"), reasonOK
+	}
+	parent := &unstructured.Unstructured{}
+	parent.SetGroupVersionKind(gvk)
+	if err := m.Client.Get(ctx, types.NamespacedName{Namespace: nsName, Name: objName}, parent); err != nil {
+		if apierrors.IsNotFound(err) {
+			return admission.Allowed("scale target not found"), reasonOK
+		}
+		return admission.Errored(http.StatusInternalServerError, err), reasonInternalError
+	}
+	// Only enforce multi-node RDMA check if the workload actually uses RDMA.
+	if countWorkloadRDMAPods(parent, parent.GetLabels(), parent.GetAnnotations()) == 0 {
+		return admission.Allowed("non-RDMA workload scale allowed"), reasonOK
+	}
+	if err := unstructured.SetNestedField(parent.Object, int64(scale.Spec.Replicas), "spec", "replicas"); err != nil {
+		return admission.Errored(http.StatusInternalServerError, err), reasonInternalError
+	}
+	if err := validateMultinodeRDMAWorkload(parent); err != nil {
+		return admission.Denied(err.Error()), reasonRDMAPolicy
+	}
+	return admission.Allowed("multi-node RDMA scale allowed"), reasonOK
+}
+
+func scaleTargetGVK(res metav1.GroupVersionResource) (schema.GroupVersionKind, bool) {
+	switch res.Resource {
+	case "deployments":
+		return schema.GroupVersionKind{Group: res.Group, Version: res.Version, Kind: kindDeployment}, true
+	case "replicasets":
+		return schema.GroupVersionKind{Group: res.Group, Version: res.Version, Kind: kindReplicaSet}, true
+	case "statefulsets":
+		return schema.GroupVersionKind{Group: res.Group, Version: res.Version, Kind: kindStatefulSet}, true
+	case "leaderworkersets":
+		return schema.GroupVersionKind{Group: res.Group, Version: res.Version, Kind: kindLeaderWorkerSet}, true
+	default:
+		return schema.GroupVersionKind{}, false
+	}
 }
 
 func extractCronJobMeta(specRaw json.RawMessage) *cronJobMetaState {
@@ -380,7 +488,7 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 		}
 	}
 	if req.Operation == admissionv1.Update && oldEnv != nil {
-		markerFound, err := validateProtectedTrustedOrHelperUpdate(env, oldEnv, oldTemplates, oldCronMeta, cfg)
+		markerFound, err := validateProtectedTrustedOrHelperUpdate(env, oldEnv, oldTemplates, oldCronMeta, cfg, m.EnabledIntegrations)
 		if err != nil {
 			return false, err.Error(), reasonSecurityGuard
 		}
@@ -389,7 +497,7 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 	if kErr := rejectKueueManagedTamperEnv(req, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, req.UserInfo.Username); kErr != nil {
 		return false, kErr.Error(), reasonKueueTamper
 	}
-	if a := lookupWorkloadAdapter(env.Kind, cfg); a != nil && a.validateIncoming != nil {
+	if a := lookupWorkloadAdapter(env.Kind, cfg, m.EnabledIntegrations); a != nil && a.validateIncoming != nil {
 		if aErr := a.validateIncoming(req, env, oldEnv, req.UserInfo.Username); aErr != nil {
 			return false, aErr.Error(), reasonKueueTamper
 		}
@@ -407,8 +515,9 @@ func validateProtectedTrustedOrHelperUpdate(
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
 	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
 ) (bool, error) {
-	marker := findProtectedWorkloadMarker(oldEnv, oldTemplates, oldCronMeta, cfg)
+	marker := findProtectedWorkloadMarker(oldEnv, oldTemplates, oldCronMeta, cfg, enabledIntegrations)
 	if marker == "" {
 		return false, nil
 	}
@@ -439,6 +548,7 @@ func findProtectedWorkloadMarker(
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
 	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
 ) string {
 	if oldEnv == nil {
 		return ""
@@ -446,14 +556,14 @@ func findProtectedWorkloadMarker(
 	if oldEnv.Metadata.Annotations[naming.AnnotationTrustedWorkload] == valueTrue {
 		return naming.AnnotationTrustedWorkload
 	}
-	if helperKey, ok := helperRoleLabelKey(oldEnv.Metadata.Labels, cfg); ok {
+	if helperKey, ok := helperRoleLabelKey(oldEnv.Metadata.Labels, cfg, enabledIntegrations); ok {
 		return helperKey + "=" + workloadRoleHelper
 	}
 	if oldCronMeta != nil {
 		if oldCronMeta.annotations[naming.AnnotationTrustedWorkload] == valueTrue {
 			return naming.AnnotationTrustedWorkload
 		}
-		if helperKey, ok := helperRoleLabelKey(oldCronMeta.labels, cfg); ok {
+		if helperKey, ok := helperRoleLabelKey(oldCronMeta.labels, cfg, enabledIntegrations); ok {
 			return helperKey + "=" + workloadRoleHelper
 		}
 	}
@@ -461,7 +571,7 @@ func findProtectedWorkloadMarker(
 		if oldTemplates[i].annotations[naming.AnnotationTrustedWorkload] == valueTrue {
 			return naming.AnnotationTrustedWorkload
 		}
-		if helperKey, ok := helperRoleLabelKey(oldTemplates[i].labels, cfg); ok {
+		if helperKey, ok := helperRoleLabelKey(oldTemplates[i].labels, cfg, enabledIntegrations); ok {
 			return helperKey + "=" + workloadRoleHelper
 		}
 	}
@@ -497,8 +607,8 @@ func (m *WorkloadMutator) buildWorkloadValidateOpts(
 	}
 	if oldEnv != nil {
 		valOpts.existingPoolTols = collectExistingPoolTolerationsEnv(oldEnv, oldTemplates)
-		valOpts.preservedProtected = collectPreservedProtectedMetadataEnv(oldEnv, oldTemplates, oldCronMeta, cfg)
-		if env.Kind == kindDevBox && cfg != nil && cfg.Integrations.DevBox {
+		valOpts.preservedProtected = collectPreservedProtectedMetadataEnv(oldEnv, oldTemplates, oldCronMeta, cfg, m.EnabledIntegrations)
+		if env.Kind == kindDevBox && isDevBoxEnabled(cfg, m.EnabledIntegrations) {
 			valOpts.devBoxResourcesUnchanged = devBoxResourcesUnchangedRaw(oldEnv.Spec, env.Spec)
 		}
 	}
@@ -558,7 +668,7 @@ func (m *WorkloadMutator) applyWorkloadMaxExecTime(
 	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
 		return nil
 	}
-	_, isHelper := helperRoleLabelKey(env.Metadata.Labels, cfg)
+	_, isHelper := helperRoleLabelKey(env.Metadata.Labels, cfg, m.EnabledIntegrations)
 	if trusted && (isHelper || isServingWorkloadKind(env.Kind)) {
 		return nil
 	}
@@ -776,7 +886,7 @@ func (m *WorkloadMutator) maybeInjectTopLevelQueue(
 	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
 		return nil
 	}
-	_, isHelper := helperRoleLabelKey(env.Metadata.Labels, cfg)
+	_, isHelper := helperRoleLabelKey(env.Metadata.Labels, cfg, m.EnabledIntegrations)
 	if trusted && (isHelper || isServingWorkloadKind(env.Kind)) {
 		return nil
 	}
@@ -1021,14 +1131,15 @@ func rejectProtectedMetadata(
 	labels, annotations map[string]string,
 	preserved map[protectedMetaKey]string,
 	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
 ) error {
 	for k, v := range labels {
-		if isProtectedKey(kind, k, cfg) && !isPreservedProtected(preserved, scope, "labels", k, v) {
+		if isProtectedKey(kind, k, cfg, enabledIntegrations) && !isPreservedProtected(preserved, scope, "labels", k, v) {
 			return fmt.Errorf("label %q is reserved for platform controllers", k)
 		}
 	}
 	for k, v := range annotations {
-		if isProtectedKey(kind, k, cfg) && !isPreservedProtected(preserved, scope, "annotations", k, v) {
+		if isProtectedKey(kind, k, cfg, enabledIntegrations) && !isPreservedProtected(preserved, scope, "annotations", k, v) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
 		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
@@ -1055,6 +1166,7 @@ func collectPreservedProtectedMetadataEnv(
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
 	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
 ) map[protectedMetaKey]string {
 	if oldEnv == nil {
 		return nil
@@ -1062,7 +1174,7 @@ func collectPreservedProtectedMetadataEnv(
 	var out map[protectedMetaKey]string
 	recordMap := func(scope, metaKind string, m map[string]string) {
 		for k, v := range m {
-			if isProtectedMetadataPrefix(k, cfg) {
+			if isProtectedMetadataPrefix(k, cfg, enabledIntegrations) {
 				if out == nil {
 					out = make(map[protectedMetaKey]string, 4)
 				}
@@ -1097,7 +1209,7 @@ func collectPreservedProtectedMetadataEnv(
 	return out
 }
 
-func isProtectedMetadataPrefix(key string, cfg *platform.Config) bool {
+func isProtectedMetadataPrefix(key string, cfg *platform.Config, enabledIntegrations map[string]bool) bool {
 	for _, p := range coreProtectedMetadataPrefixes {
 		if strings.HasPrefix(key, p) {
 			return true
@@ -1109,7 +1221,10 @@ func isProtectedMetadataPrefix(key string, cfg *platform.Config) bool {
 	if isGatewayProtectedKey(key, cfg) {
 		return true
 	}
-	if cfg != nil && cfg.Integrations.DevBox && strings.HasPrefix(key, devBoxMetadataPrefix) {
+	if matchesConfiguredProtectedPrefixes(key, cfg) {
+		return true
+	}
+	if isDevBoxEnabled(cfg, enabledIntegrations) && strings.HasPrefix(key, devBoxMetadataPrefix) {
 		return true
 	}
 	if cfg != nil && cfg.Integrations.OverlayNRI && strings.HasPrefix(key, overlayNRIAnnotationPrefix) {
@@ -1118,11 +1233,11 @@ func isProtectedMetadataPrefix(key string, cfg *platform.Config) bool {
 	return false
 }
 
-func isProtectedKey(kind, key string, cfg *platform.Config) bool {
-	if !isProtectedMetadataPrefix(key, cfg) {
+func isProtectedKey(kind, key string, cfg *platform.Config, enabledIntegrations map[string]bool) bool {
+	if !isProtectedMetadataPrefix(key, cfg, enabledIntegrations) {
 		return false
 	}
-	if kind == kindDevBox && cfg != nil && cfg.Integrations.DevBox &&
+	if kind == kindDevBox && isDevBoxEnabled(cfg, enabledIntegrations) &&
 		strings.HasPrefix(key, devBoxMetadataPrefix) && key != labelWorkloadRole {
 		return false
 	}
@@ -1132,7 +1247,7 @@ func isProtectedKey(kind, key string, cfg *platform.Config) bool {
 func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *workloadMutationContext) (bool, bool, error) {
 	topLabels := wctx.env.Metadata.Labels
 	topAnns := wctx.env.Metadata.Annotations
-	if helperKey, ok := helperRoleLabelKey(topLabels, wctx.cfg); ok {
+	if helperKey, ok := helperRoleLabelKey(topLabels, wctx.cfg, m.EnabledIntegrations); ok {
 		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, "", "labels", helperKey, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", helperKey, workloadRoleHelper)
 		}
@@ -1144,11 +1259,11 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *w
 	}
 
 	if !wctx.trusted {
-		if err := rejectProtectedMetadata(wctx.env.Kind, "", topLabels, topAnns, wctx.valOpts.preservedProtected, wctx.cfg); err != nil {
+		if err := rejectProtectedMetadata(wctx.env.Kind, "", topLabels, topAnns, wctx.valOpts.preservedProtected, wctx.cfg, m.EnabledIntegrations); err != nil {
 			return false, false, err
 		}
 		if wctx.env.Kind == kindCronJob && wctx.cronMeta != nil {
-			if err := rejectProtectedMetadata(kindCronJob, "spec.jobTemplate", wctx.cronMeta.labels, wctx.cronMeta.annotations, wctx.valOpts.preservedProtected, wctx.cfg); err != nil {
+			if err := rejectProtectedMetadata(kindCronJob, "spec.jobTemplate", wctx.cronMeta.labels, wctx.cronMeta.annotations, wctx.valOpts.preservedProtected, wctx.cfg, m.EnabledIntegrations); err != nil {
 				return false, false, err
 			}
 		}
@@ -1160,7 +1275,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *w
 	}
 	wctx.topRDMA = topRDMA
 
-	if a := lookupWorkloadAdapter(wctx.env.Kind, wctx.cfg); a != nil && a.applyCustom != nil {
+	if a := lookupWorkloadAdapter(wctx.env.Kind, wctx.cfg, m.EnabledIntegrations); a != nil && a.applyCustom != nil {
 		return a.applyCustom(ctx, m, wctx)
 	}
 
@@ -1201,32 +1316,13 @@ func (m *WorkloadMutator) resolveAndValidateInstanceType(
 	tmplLabels, tmplAnns, topLabels, topAnns map[string]string,
 	cfg *platform.Config,
 ) (*v1.InstanceType, bool, error) {
-	it := &v1.InstanceType{}
-	if err := m.catalogReader().Get(ctx, types.NamespacedName{Name: itName}, it); err != nil {
-		return nil, false, denyErr(reasonInstanceTypeNotFound, "instance type %q not found: %v", itName, err)
-	}
-	if err := validateInstanceTypeMIGPolicy(it, cfg); err != nil {
-		return nil, false, err
-	}
 	rdmaRequested, err := resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns)
 	if err != nil {
 		return nil, false, err
 	}
-	if rdmaRequested {
-		if it.Spec.RDMA == nil {
-			return nil, false, denyErr(
-				reasonRDMAPolicy,
-				"instance type %q does not support RDMA; only full-node RDMA instance types may set %s=true",
-				itName, naming.LabelNetworkRDMA,
-			)
-		}
-		if it.Spec.RDMA.Mode != "" && it.Spec.RDMA.Mode != v1.RDMAModeMultus && it.Spec.RDMA.Mode != v1.RDMAModeIB {
-			return nil, false, denyErr(
-				reasonRDMAPolicy,
-				"instance type %q uses forbidden RDMA mode %q; only Multus (Spiderpool) or IB is allowed",
-				itName, it.Spec.RDMA.Mode,
-			)
-		}
+	it, err := fetchAndValidateInstanceType(ctx, m.catalogReader(), itName, rdmaRequested, cfg)
+	if err != nil {
+		return nil, false, err
 	}
 	return it, rdmaRequested, nil
 }
@@ -1236,11 +1332,12 @@ func (m *WorkloadMutator) validateTenantTemplate(
 	namespace string,
 	podSpec *corev1.PodSpec,
 	valOpts tenantPodValidateOpts,
+	cfg *platform.Config,
 ) error {
-	if err := validateTenantPodTemplateSpec(podSpec, valOpts); err != nil {
+	if err := validateTenantPodTemplateSpec(podSpec, valOpts, cfg); err != nil {
 		return err
 	}
-	return validatePodSecretAndEnvRefs(ctx, m.secretReader(), m.Client, namespace, podSpec)
+	return validatePodSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, namespace, podSpec, cfg)
 }
 
 func resolveTemplateInstanceType(tmplLabels, topLabels map[string]string, defaultIT string) string {
@@ -1258,7 +1355,7 @@ func (m *WorkloadMutator) validatePodTemplateMetadata(
 	tmplLabels, tmplAnns map[string]string,
 	wctx *workloadMutationContext,
 ) (exempt bool, err error) {
-	if helperKey, ok := helperRoleLabelKey(tmplLabels, wctx.cfg); ok {
+	if helperKey, ok := helperRoleLabelKey(tmplLabels, wctx.cfg, m.EnabledIntegrations); ok {
 		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, tmplScope, "labels", helperKey, workloadRoleHelper) {
 			return false, fmt.Errorf("label %s=%s is reserved for platform controllers", helperKey, workloadRoleHelper)
 		}
@@ -1271,7 +1368,7 @@ func (m *WorkloadMutator) validatePodTemplateMetadata(
 	if wctx.trusted {
 		return false, nil
 	}
-	if err := rejectProtectedMetadata("PodTemplate", tmplScope, tmplLabels, tmplAnns, wctx.valOpts.preservedProtected, wctx.cfg); err != nil {
+	if err := rejectProtectedMetadata("PodTemplate", tmplScope, tmplLabels, tmplAnns, wctx.valOpts.preservedProtected, wctx.cfg, m.EnabledIntegrations); err != nil {
 		return false, err
 	}
 	if m.KueueEnabled && !wctx.isKueueCaller {
@@ -1328,7 +1425,7 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	}
 
 	if !wctx.trusted {
-		if err := m.validateTenantTemplate(ctx, wctx.namespace, podSpec, wctx.valOpts); err != nil {
+		if err := m.validateTenantTemplate(ctx, wctx.namespace, podSpec, wctx.valOpts, wctx.cfg); err != nil {
 			return false, false, err
 		}
 	}
@@ -1433,7 +1530,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
 	}
 
 	annChanged := false
-	if wctx.trusted && (*tmplAnns)[naming.AnnotationTrustedWorkload] != valueTrue {
+	if shouldStampTrustedWorkload(wctx, entry.path) && (*tmplAnns)[naming.AnnotationTrustedWorkload] != valueTrue {
 		ensureAnnsWritable()
 		(*tmplAnns)[naming.AnnotationTrustedWorkload] = valueTrue
 		annChanged = true
@@ -1444,6 +1541,10 @@ func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
 	// to PodMutator so direct user-authored CNI/MIG grants on workload templates
 	// are always rejected.
 	specChanged := applyInstanceTypeToPodSpecWithHook(podSpec, tmplAnns, it, rdmaRequested, false, ensureSpecSnap, extraGPUs...)
+	ensureSpecSnap()
+	if enforceAcceleratorDeviceIsolation(podSpec, wctx.cfg) {
+		specChanged = true
+	}
 	if !wctx.trusted {
 		if err := validateFinalRuntimeClass(podSpec, isMIGInstanceType(it), extraGPUs...); err != nil {
 			return false, false, err
@@ -1464,6 +1565,29 @@ func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
 	return len(wctx.ops) > beforeLen, rdmaRequested, nil
 }
 
+// shouldStampTrustedWorkload enforces S6: trusted-workload="true" is only stamped
+// on CREATE by a trusted caller, and on UPDATE is only preserved when oldObject
+// already carried trusted-workload="true" (preventing confused-deputy privilege
+// escalation when a trusted controller patches a tenant-owned workload).
+func shouldStampTrustedWorkload(wctx *workloadMutationContext, tmplPath string) bool {
+	if !wctx.trusted {
+		return false
+	}
+	if wctx.operation != admissionv1.Update {
+		return true
+	}
+	if wctx.oldEnv != nil && wctx.oldEnv.Metadata.Annotations[naming.AnnotationTrustedWorkload] == valueTrue {
+		return true
+	}
+	for i := range wctx.oldTemplates {
+		if wctx.oldTemplates[i].path == tmplPath &&
+			wctx.oldTemplates[i].annotations[naming.AnnotationTrustedWorkload] == valueTrue {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	ctx context.Context,
 	wctx *workloadMutationContext,
@@ -1479,7 +1603,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	queueAligned bool,
 ) (bool, bool, error) {
 	annChanged := false
-	if wctx.trusted && (*tmplAnns)[naming.AnnotationTrustedWorkload] != valueTrue {
+	if shouldStampTrustedWorkload(wctx, entry.path) && (*tmplAnns)[naming.AnnotationTrustedWorkload] != valueTrue {
 		ensureAnnsWritable()
 		(*tmplAnns)[naming.AnnotationTrustedWorkload] = valueTrue
 		annChanged = true
@@ -1503,6 +1627,9 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	optChanged, err := applyOptionalNativePodSpec(ctx, m.catalogReader(), podSpec, tmplAnns, rdmaRequested, false, wctx.cfg)
 	if err != nil {
 		return false, false, err
+	}
+	if enforceAcceleratorDeviceIsolation(podSpec, wctx.cfg) {
+		optChanged = true
 	}
 	if !wctx.trusted {
 		if err := validateFinalRuntimeClass(podSpec, false, gpuExtraResources(wctx.cfg)...); err != nil {
@@ -1528,7 +1655,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	return len(wctx.ops) > beforeLen, rdmaRequested, nil
 }
 
-func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpts) error {
+func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpts, cfg *platform.Config) error {
 	if ps.HostNetwork {
 		return fmt.Errorf("spec.hostNetwork is forbidden in Workspace namespaces; enable Multus/Spiderpool RDMA via %s=true on a multi-node workload", naming.LabelNetworkRDMA)
 	}
@@ -1554,16 +1681,16 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 		return err
 	}
 	for i := range ps.InitContainers {
-		if err := validateTenantContainer(&ps.InitContainers[i]); err != nil {
+		if err := validateTenantContainer(&ps.InitContainers[i], cfg); err != nil {
 			return err
 		}
 	}
 	for i := range ps.Containers {
-		if err := validateTenantContainer(&ps.Containers[i]); err != nil {
+		if err := validateTenantContainer(&ps.Containers[i], cfg); err != nil {
 			return err
 		}
 	}
-	return validateTenantEphemeralContainers(ps.EphemeralContainers)
+	return validateTenantEphemeralContainers(ps.EphemeralContainers, cfg)
 }
 
 func validateTenantPriorityClass(name string, kueueEnabled bool) error {
@@ -1662,7 +1789,7 @@ func validateTenantVolumes(volumes []corev1.Volume) error {
 	return nil
 }
 
-func validateTenantEphemeralContainers(containers []corev1.EphemeralContainer) error {
+func validateTenantEphemeralContainers(containers []corev1.EphemeralContainer, cfg *platform.Config) error {
 	for i := range containers {
 		ec := &containers[i]
 		if err := validateTenantContainer(&corev1.Container{
@@ -1671,7 +1798,7 @@ func validateTenantEphemeralContainers(containers []corev1.EphemeralContainer) e
 			Env:             ec.Env,
 			EnvFrom:         ec.EnvFrom,
 			SecurityContext: ec.SecurityContext,
-		}); err != nil {
+		}, cfg); err != nil {
 			return err
 		}
 	}
@@ -1707,19 +1834,19 @@ func isAllowedVolume(v *corev1.Volume) bool {
 		v.Ephemeral != nil
 }
 
-func validateTenantContainer(c *corev1.Container) error {
+func validateTenantContainer(c *corev1.Container, cfg *platform.Config) error {
 	for i := range c.Ports {
 		if c.Ports[i].HostPort != 0 {
 			return fmt.Errorf("container %q: hostPort is forbidden in Workspace namespaces", c.Name)
 		}
 	}
 	for i := range c.Env {
-		if isForbiddenNVIDIAEnvName(c.Env[i].Name) {
+		if isForbiddenAcceleratorEnvVar(c.Env[i], cfg) {
 			return fmt.Errorf("container %q: env %q is forbidden in Workspace namespaces", c.Name, c.Env[i].Name)
 		}
 	}
 	for i := range c.EnvFrom {
-		if isForbiddenNVIDIAEnvPrefix(c.EnvFrom[i].Prefix) {
+		if isForbiddenAcceleratorEnvPrefix(c.EnvFrom[i].Prefix, cfg) {
 			return fmt.Errorf("container %q: envFrom prefix %q is forbidden in Workspace namespaces", c.Name, c.EnvFrom[i].Prefix)
 		}
 	}

@@ -27,8 +27,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/access"
@@ -85,7 +85,7 @@ func (s *Service) Audit(ctx context.Context, opts AuditOptions) error {
 	case "csv":
 		return s.renderAuditCSV(report)
 	default:
-		return fmt.Errorf("unsupported format %q: expected table, json, or csv", opts.Format)
+		return fmt.Errorf("unsupported format %q: expected table, json, yaml, or csv", opts.Format)
 	}
 }
 
@@ -97,20 +97,20 @@ type auditSnapshot struct {
 }
 
 func (s *Service) collectAuditSnapshot(ctx context.Context, now time.Time) (*auditSnapshot, error) {
-	ctrlClient, err := s.requireCtrlClient()
-	if err != nil {
-		return nil, err
-	}
-	var wsList v1.WorkspaceList
-	if err := ctrlClient.List(ctx, &wsList); err != nil && !meta.IsNoMatchError(err) {
+	wsList, err := s.listWorkspaces(ctx)
+	if err != nil && !isResourceMissingErr(err) {
 		return nil, fmt.Errorf("list Workspaces: %w", err)
+	}
+	var workspaces []v1.Workspace
+	if wsList != nil {
+		workspaces = wsList.Items
 	}
 	nsList, err := s.Clients.Kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list Namespaces: %w", err)
 	}
 	snap := &auditSnapshot{
-		workspaces:    wsList.Items,
+		workspaces:    workspaces,
 		namespaces:    make(map[string]*corev1.Namespace, len(nsList.Items)),
 		saByWorkspace: make(map[string][]access.SubjectRecord),
 		rbByNamespace: make(map[string][]access.SubjectRecord),
@@ -124,76 +124,93 @@ func (s *Service) collectAuditSnapshot(ctx context.Context, now time.Time) (*aud
 	if accNS == "" {
 		accNS = naming.AccountsNamespace
 	}
-	saSel := fmt.Sprintf("%s=%s,%s=%s",
-		naming.LabelManagedBy, naming.ManagedBy,
-		naming.LabelIdentityTier, naming.IdentityTierTenant)
-	if saList, saErr := s.Clients.Kube.CoreV1().ServiceAccounts(accNS).List(ctx, metav1.ListOptions{
-		LabelSelector: saSel,
-	}); saErr == nil {
-		for i := range saList.Items {
-			sa := &saList.Items[i]
-			wsName := sa.Labels[naming.LabelWorkspace]
-			if wsName == "" {
-				continue
-			}
-			status := access.StatusActive
-			if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
-				status = access.StatusSuspended
-			} else if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
-				if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
-					status = access.StatusExpired
-				}
-			}
-			snap.saByWorkspace[wsName] = append(snap.saByWorkspace[wsName], access.SubjectRecord{
-				Name:           sa.Name,
-				Kind:           access.KindServiceAccount,
-				Subject:        sa.Annotations[naming.AnnotationSubject],
-				Namespace:      sa.Labels[naming.LabelAccessNamespace],
-				Workspace:      wsName,
-				Role:           sa.Labels[naming.LabelAccessRole],
-				Status:         status,
-				ServiceAccount: sa.Name,
-				ExpiresAt:      sa.Annotations[naming.AnnotationExpiresAt],
-				CreatedAt:      sa.CreationTimestamp.Time,
-			})
+	saSel, err := labels.ValidatedSelectorFromSet(labels.Set{
+		naming.LabelManagedBy:    naming.ManagedBy,
+		naming.LabelIdentityTier: naming.IdentityTierTenant,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build tenant ServiceAccount selector: %w", err)
+	}
+	saList, saErr := s.Clients.Kube.CoreV1().ServiceAccounts(accNS).List(ctx, metav1.ListOptions{
+		LabelSelector: saSel.String(),
+	})
+	if saErr != nil {
+		return nil, fmt.Errorf("list tenant ServiceAccounts in %s: %w", accNS, saErr)
+	}
+	for i := range saList.Items {
+		sa := &saList.Items[i]
+		wsName := sa.Labels[naming.LabelWorkspace]
+		if wsName == "" {
+			continue
 		}
+		status := access.StatusActive
+		if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
+			status = access.StatusSuspended
+		} else if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+			status = access.StatusFrozen
+		} else if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
+			if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
+				status = access.StatusExpired
+			}
+		}
+		snap.saByWorkspace[wsName] = append(snap.saByWorkspace[wsName], access.SubjectRecord{
+			Name:           sa.Name,
+			Kind:           access.KindServiceAccount,
+			Subject:        sa.Annotations[naming.AnnotationSubject],
+			Namespace:      sa.Labels[naming.LabelAccessNamespace],
+			Workspace:      wsName,
+			Role:           sa.Labels[naming.LabelAccessRole],
+			Status:         status,
+			ServiceAccount: sa.Name,
+			ExpiresAt:      sa.Annotations[naming.AnnotationExpiresAt],
+			CreatedAt:      sa.CreationTimestamp.Time,
+		})
 	}
 
 	// Batch-list managed external-subject RoleBindings cluster-wide once.
-	rbSel := fmt.Sprintf("%s=%s", naming.LabelManagedBy, naming.ManagedBy)
-	if rbList, rbErr := s.Clients.Kube.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
-		LabelSelector: rbSel,
-	}); rbErr == nil {
-		for i := range rbList.Items {
-			rb := &rbList.Items[i]
-			kind := rb.Labels[naming.LabelSubjectKind]
-			if kind != access.KindUser && kind != access.KindGroup {
-				continue
-			}
-			subj := rb.Annotations[naming.AnnotationSubject]
-			if subj == "" && len(rb.Subjects) > 0 {
-				subj = rb.Subjects[0].Name
-			}
-			status := access.StatusActive
-			exp := rb.Annotations[naming.AnnotationExpiresAt]
-			if exp != "" {
-				if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
-					status = access.StatusExpired
-				}
-			}
-			snap.rbByNamespace[rb.Namespace] = append(snap.rbByNamespace[rb.Namespace], access.SubjectRecord{
-				Name:        rb.Name,
-				Kind:        kind,
-				Subject:     subj,
-				Namespace:   rb.Namespace,
-				Workspace:   rb.Labels[naming.LabelWorkspace],
-				Role:        rb.Labels[naming.LabelAccessRole],
-				Status:      status,
-				RoleBinding: rb.Name,
-				ExpiresAt:   exp,
-				CreatedAt:   rb.CreationTimestamp.Time,
-			})
+	rbSel, err := labels.ValidatedSelectorFromSet(labels.Set{
+		naming.LabelManagedBy: naming.ManagedBy,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build tenant RoleBinding selector: %w", err)
+	}
+	rbList, rbErr := s.Clients.Kube.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+		LabelSelector: rbSel.String(),
+	})
+	if rbErr != nil {
+		return nil, fmt.Errorf("list tenant RoleBindings: %w", rbErr)
+	}
+	for i := range rbList.Items {
+		rb := &rbList.Items[i]
+		kind := rb.Labels[naming.LabelSubjectKind]
+		if kind != access.KindUser && kind != access.KindGroup {
+			continue
 		}
+		subj := rb.Annotations[naming.AnnotationSubject]
+		if subj == "" && len(rb.Subjects) > 0 {
+			subj = rb.Subjects[0].Name
+		}
+		status := access.StatusActive
+		exp := rb.Annotations[naming.AnnotationExpiresAt]
+		if rb.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+			status = access.StatusFrozen
+		} else if exp != "" {
+			if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
+				status = access.StatusExpired
+			}
+		}
+		snap.rbByNamespace[rb.Namespace] = append(snap.rbByNamespace[rb.Namespace], access.SubjectRecord{
+			Name:        rb.Name,
+			Kind:        kind,
+			Subject:     subj,
+			Namespace:   rb.Namespace,
+			Workspace:   rb.Labels[naming.LabelWorkspace],
+			Role:        rb.Labels[naming.LabelAccessRole],
+			Status:      status,
+			RoleBinding: rb.Name,
+			ExpiresAt:   exp,
+			CreatedAt:   rb.CreationTimestamp.Time,
+		})
 	}
 
 	return snap, nil
@@ -317,6 +334,9 @@ func auditSpot(spot *v1.WorkspaceElasticQueueSpec) string {
 	if spot == nil {
 		return ""
 	}
+	if spot.Enabled != nil && !*spot.Enabled {
+		return "disabled"
+	}
 	if len(spot.BorrowLimitByFamily) == 0 {
 		return "enabled"
 	}
@@ -362,7 +382,7 @@ func auditAbnormalConditions(prefix string, conditions []metav1.Condition) []str
 	for i := range conditions {
 		cond := &conditions[i]
 		switch cond.Type {
-		case v1.ConditionExpired, naming.ConditionRetentionExpired, naming.ConditionBudgetWarning:
+		case v1.ConditionExpired, naming.ConditionRetentionExpired:
 			if cond.Status != metav1.ConditionTrue {
 				continue
 			}

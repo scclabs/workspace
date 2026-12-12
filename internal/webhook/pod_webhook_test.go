@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -134,7 +135,7 @@ func TestPodMutator(t *testing.T) {
 
 	// Without explicit workspace.scclabs.dev/rdma=true, full-node flavor does not enable RDMA.
 	mutated := pod.DeepCopy()
-	applyInstanceTypeToPod(mutated, it, false)
+	applyInstanceTypeToPodSpec(&mutated.Spec, &mutated.Annotations, it, false, true)
 	main := mutated.Spec.Containers[0].Resources
 	if q := main.Limits[instancetype.ResourceGPU]; q.Value() != 8 {
 		t.Fatalf("main container GPU limit = %v, want 8", q.String())
@@ -194,15 +195,15 @@ func TestPodMutator(t *testing.T) {
 
 	explicit := pod.DeepCopy()
 	explicit.Spec.RuntimeClassName = new("custom")
-	applyInstanceTypeToPod(explicit, it, false)
+	applyInstanceTypeToPodSpec(&explicit.Spec, &explicit.Annotations, it, false, true)
 	if *explicit.Spec.RuntimeClassName != "custom" {
 		t.Fatalf("explicit runtimeClassName overwritten: %s", *explicit.Spec.RuntimeClassName)
 	}
 
 	cpuOnly := pod.DeepCopy()
-	applyInstanceTypeToPod(cpuOnly, &v1.InstanceType{Spec: v1.InstanceTypeSpec{
+	applyInstanceTypeToPodSpec(&cpuOnly.Spec, &cpuOnly.Annotations, &v1.InstanceType{Spec: v1.InstanceTypeSpec{
 		CPU: resource.MustParse("4"), Memory: resource.MustParse("16Gi"),
-	}}, false)
+	}}, false, true)
 	if cpuOnly.Spec.RuntimeClassName != nil {
 		t.Fatalf("CPU flavor set runtimeClassName %q", *cpuOnly.Spec.RuntimeClassName)
 	}
@@ -307,7 +308,7 @@ func TestPodMutatorRDMAModes(t *testing.T) {
 		"custom/keep":                 "1",
 		"k8s.v1.cni.cncf.io/networks": "evil/other-net",
 	}
-	applyInstanceTypeToPod(multusPod, multusIT, true)
+	applyInstanceTypeToPodSpec(&multusPod.Spec, &multusPod.Annotations, multusIT, true, true)
 	if multusPod.Spec.HostNetwork {
 		t.Fatal("Multus mode must not enable hostNetwork")
 	}
@@ -338,7 +339,7 @@ func TestPodMutatorRDMAModes(t *testing.T) {
 		},
 	}
 	ibPod := basePod()
-	applyInstanceTypeToPod(ibPod, ibIT, true)
+	applyInstanceTypeToPodSpec(&ibPod.Spec, &ibPod.Annotations, ibIT, true, true)
 	if ibPod.Spec.HostNetwork || len(ibPod.Annotations) != 1 || ibPod.Annotations[naming.AnnotationCNIGranted] != "true" {
 		t.Fatalf("IB mode expected no hostNetwork and only cni-granted=true: hostNet=%v ann=%+v", ibPod.Spec.HostNetwork, ibPod.Annotations)
 	}
@@ -365,8 +366,16 @@ func TestPodMutatorSkipsCompanionBuildNamespace(t *testing.T) {
 			Labels: map[string]string{naming.LabelWorkspace: "team-a"},
 		},
 	}
-	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(ws, buildNS).Build()
-	m := &PodMutator{Client: fc, Decoder: admission.NewDecoder(sch)}
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data:       map[string]string{platform.ConfigKey: "security:\n  exemptNamespaceSuffixes:\n    - \"-build\"\n"},
+	}
+	fc := fake.NewClientBuilder().WithScheme(sch).WithObjects(ws, buildNS, cfgCM).Build()
+	m := &PodMutator{
+		Client:  fc,
+		Decoder: admission.NewDecoder(sch),
+		Config:  &platformloader.Loader{Reader: fc, Namespace: platform.DefaultNamespace},
+	}
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "buildkit-job", Namespace: "team-a-build"},
@@ -523,7 +532,7 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 			}},
 		},
 	}
-	applyInstanceTypeToPod(misaligned, itCPU, false)
+	applyInstanceTypeToPodSpec(&misaligned.Spec, &misaligned.Annotations, itCPU, false, true)
 	gotRes := misaligned.Spec.Containers[0].Resources
 	if gotRes.Requests.Cpu().Cmp(resource.MustParse("4")) != 0 ||
 		gotRes.Limits.Memory().Cmp(resource.MustParse("16Gi")) != 0 {
@@ -533,10 +542,18 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 		t.Fatalf("expected stray GPU limit stripped on CPU flavor, got %+v", gotRes.Limits)
 	}
 
-	// Namespace default-instance-type label fallback allows pods without explicit instance-type label (zero CRD lookup).
+	// Workspace defaultInstanceType fallback allows pods without explicit instance-type label.
 	nsFallback := ns.DeepCopy()
-	nsFallback.Labels[naming.LabelDefaultInstanceType] = "cpu-4c16g"
-	cFallback := fake.NewClientBuilder().WithScheme(s).WithObjects(nsFallback, itCPU).Build()
+	wsFallback := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy:  v1.InstanceTypePolicyStrict,
+				DefaultInstanceType: "cpu-4c16g",
+			},
+		},
+	}
+	cFallback := fake.NewClientBuilder().WithScheme(s).WithObjects(nsFallback, wsFallback, itCPU).Build()
 	mFallback := &PodMutator{Client: cFallback, Decoder: admission.NewDecoder(s)}
 	respFallback := mFallback.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
@@ -1133,7 +1150,7 @@ func TestPodMutatorSecurityHardening(t *testing.T) {
 			},
 		},
 	}
-	applyInstanceTypeToPod(sidecarPod, itRDMA, false)
+	applyInstanceTypeToPodSpec(&sidecarPod.Spec, &sidecarPod.Annotations, itRDMA, false, true)
 	if sidecarPod.Spec.Resources != nil {
 		t.Fatalf("expected Pod-level spec.resources cleared in Strict mode, got %+v", sidecarPod.Spec.Resources)
 	}
@@ -1227,7 +1244,7 @@ func TestPodMutatorBasicProfileAndSecurityHardening(t *testing.T) {
 		Client:            c,
 		Decoder:           admission.NewDecoder(s),
 		KueueEnabled:      false,
-		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", true),
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", nil),
 	}
 
 	// Verify explicit empty trusted SA prefixes excludes devbox-system and kubeport-system.
@@ -1453,7 +1470,7 @@ func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
 			}},
 		},
 	}
-	applyInstanceTypeToPod(devboxPod, itGPU, false)
+	applyInstanceTypeToPodSpec(&devboxPod.Spec, &devboxPod.Annotations, itGPU, false, true)
 	backfillOverlayShmSizeLimits(devboxPod)
 	if devboxPod.Spec.Volumes[0].EmptyDir.SizeLimit == nil {
 		t.Fatal("expected /dev/shm emptyDir.sizeLimit to be backfilled")
@@ -1513,7 +1530,7 @@ func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
 			},
 		},
 	}
-	applyInstanceTypeToPod(sidecarDevbox, itGPU, false)
+	applyInstanceTypeToPodSpec(&sidecarDevbox.Spec, &sidecarDevbox.Annotations, itGPU, false, true)
 	backfillOverlayShmSizeLimits(sidecarDevbox)
 	// devbox gets 480Gi - 80Gi = 400Gi -> 50% = 200Gi; helper has 80Gi -> 25% = 20Gi.
 	wantDevboxShm := resource.MustParse("200Gi")
@@ -1549,7 +1566,7 @@ func TestPodMutatorOverlayNRIStripShmBackfillAndCapabilities(t *testing.T) {
 			}},
 		},
 	}
-	applyInstanceTypeToPod(presetShmPod, itGPU, false)
+	applyInstanceTypeToPodSpec(&presetShmPod.Spec, &presetShmPod.Annotations, itGPU, false, true)
 	backfillOverlayShmSizeLimits(presetShmPod)
 	if got := presetShmPod.Spec.Volumes[0].EmptyDir.SizeLimit; got == nil || got.Value() != existingLimit.Value() {
 		t.Fatalf("existing /dev/shm sizeLimit was overwritten: got %v, want %s", got, existingLimit.String())
@@ -1565,15 +1582,22 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 			Memory: resource.MustParse("16Gi"),
 		},
 	}
-	// Standalone namespace managed by NamespaceQueue (NO Workspace CR exists at all).
 	nsSpot := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "tidal-ns",
 			Labels: map[string]string{
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelKueueManaged:        "true",
-				naming.LabelDefaultQueue:        naming.SpotQueueName,
-				naming.LabelDefaultInstanceType: "cpu-4c16g",
+				naming.LabelWorkspace:     "tidal-ns",
+				naming.LabelWebhookMutate: "true",
+				naming.LabelKueueManaged:  "true",
+			},
+		},
+	}
+	wsSpot := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "tidal-ns"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        naming.SpotQueueName,
+				DefaultInstanceType: "cpu-4c16g",
 			},
 		},
 	}
@@ -1581,19 +1605,34 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "prod-ns",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "prod-ns",
-				naming.LabelDefaultQueue:        naming.OndemandQueueName,
-				naming.LabelDefaultInstanceType: "cpu-4c16g",
+				naming.LabelWorkspace: "prod-ns",
 			},
 		},
 	}
-	// Namespace without default-queue label falls back to platform compute.defaultQueue=spot.
+	wsOnDemand := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-ns"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        naming.OndemandQueueName,
+				DefaultInstanceType: "cpu-4c16g",
+			},
+		},
+	}
+	// Workspace without defaultQueue falls back to platform compute.defaultQueue=spot.
 	nsPlatformDefault := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "fallback-ns",
 			Labels: map[string]string{
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelDefaultInstanceType: "cpu-4c16g",
+				naming.LabelWorkspace:     "fallback-ns",
+				naming.LabelWebhookMutate: "true",
+			},
+		},
+	}
+	wsPlatformDefault := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "fallback-ns"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultInstanceType: "cpu-4c16g",
 			},
 		},
 	}
@@ -1604,12 +1643,12 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, nsOnDemand, nsPlatformDefault, itCPU, cfgCM).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, wsSpot, nsOnDemand, wsOnDemand, nsPlatformDefault, wsPlatformDefault, itCPU, cfgCM).Build()
 	m := &PodMutator{
 		Client:       c,
 		Decoder:      admission.NewDecoder(s),
 		KueueEnabled: true,
-		Config:       &platform.Loader{Reader: c, Namespace: "workspace-system"},
+		Config:       &platformloader.Loader{Reader: c, Namespace: "workspace-system"},
 	}
 
 	admit := func(nsName string, pod *corev1.Pod) admission.Response {
@@ -1704,12 +1743,12 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 	//    and rejects high-priority classes smuggled via parent runtime templates.
 	isCtrl := true
 	parentJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "train-node-0", Namespace: "tidal-ns"}}
-	cWithJob := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, itCPU, cfgCM, parentJob).Build()
+	cWithJob := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, wsSpot, itCPU, cfgCM, parentJob).Build()
 	mWithJob := &PodMutator{
 		Client:       cWithJob,
 		Decoder:      admission.NewDecoder(s),
 		KueueEnabled: true,
-		Config:       &platform.Loader{Reader: cWithJob, Namespace: "workspace-system"},
+		Config:       &platformloader.Loader{Reader: cWithJob, Namespace: "workspace-system"},
 	}
 	childSpotPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1828,10 +1867,17 @@ func TestPodMutator_SecurityRegressions(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-sec",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "team-sec",
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelDefaultQueue:        "ondemand",
-				naming.LabelDefaultInstanceType: "cpu-4c",
+				naming.LabelWorkspace:     "team-sec",
+				naming.LabelWebhookMutate: "true",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-sec"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        "ondemand",
+				DefaultInstanceType: "cpu-4c",
 			},
 		},
 	}
@@ -1843,7 +1889,7 @@ func TestPodMutator_SecurityRegressions(t *testing.T) {
 		},
 	}
 	m := &PodMutator{
-		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build(),
+		Client:       fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it).Build(),
 		Decoder:      admission.NewDecoder(s),
 		KueueEnabled: true,
 	}
@@ -1954,7 +2000,7 @@ network:
 	m := &PodMutator{
 		Client:  c,
 		Decoder: admission.NewDecoder(s),
-		Config:  &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+		Config:  &platformloader.Loader{Reader: c, Namespace: platform.DefaultNamespace},
 	}
 
 	oldPod := &corev1.Pod{

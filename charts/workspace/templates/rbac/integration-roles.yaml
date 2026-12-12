@@ -11,7 +11,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-devbox-edit
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-devbox-edit" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -35,7 +35,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-devbox-view
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-devbox-view" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -56,7 +56,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-devbox-external-runner
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-devbox-runner" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -93,13 +93,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-kubeflow-admin
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-kubeflow-edit" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-admin: "true"
+    workspace.scclabs.dev/aggregate-to-edit: "true"
 rules:
 - apiGroups:
   - kubeflow.org
@@ -118,18 +118,6 @@ rules:
   - update
   - patch
   - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: workspace-integration-kubeflow-edit
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-rules:
 - apiGroups:
   - trainer.kubeflow.org
   resources:
@@ -147,7 +135,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-kubeflow-view
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-kubeflow-view" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -182,7 +170,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-kubeflow-external-runner
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-kubeflow-runner" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -224,7 +212,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-kubeflow-catalog-viewer
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-kubeflow-catalog" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -247,13 +235,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-ray-admin
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-ray-edit" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-admin: "true"
+    workspace.scclabs.dev/aggregate-to-edit: "true"
 rules:
 - apiGroups:
   - ray.io
@@ -272,7 +260,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-ray-view
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-ray-view" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -294,7 +282,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-ray-external-runner
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-ray-runner" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -322,13 +310,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-jobset-admin
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-jobset-edit" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-admin: "true"
+    workspace.scclabs.dev/aggregate-to-edit: "true"
 rules:
 - apiGroups:
   - jobset.x-k8s.io
@@ -346,27 +334,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-jobset-edit
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-rules:
-- apiGroups:
-  - jobset.x-k8s.io
-  resources:
-  - jobsets
-  verbs:
-  - get
-  - list
-  - watch
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: workspace-integration-jobset-view
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-jobset-view" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -387,7 +355,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-jobset-external-runner
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-jobset-runner" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -414,13 +382,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-lws-admin
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-lws-edit" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-admin: "true"
+    workspace.scclabs.dev/aggregate-to-edit: "true"
 rules:
 - apiGroups:
   - leaderworkerset.x-k8s.io
@@ -438,7 +406,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-lws-view
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-lws-view" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -459,7 +427,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-lws-external-runner
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-lws-runner" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -486,7 +454,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-agents-edit
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-agents-edit" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -530,7 +498,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-agents-view
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-agents-view" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -561,7 +529,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: workspace-integration-agents-external-runner
+  name: {{ include "workspace.resourceName" (dict "suffix" "integration-agents-runner" "context" $) }}
   labels:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/name: {{ include "workspace.name" . }}

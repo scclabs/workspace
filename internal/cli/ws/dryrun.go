@@ -30,10 +30,13 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
-
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"k8s.io/client-go/discovery/cached/memory"
+	"k8s.io/client-go/restmapper"
 )
 
 const (
@@ -41,9 +44,9 @@ const (
 	kindClusterRole        = "ClusterRole"
 )
 
-// dryRunClusterScopedKinds lists cluster-scoped Kubernetes and workspace/Kueue
-// resource kinds that must never receive a metadata.namespace stamp from -n.
-var dryRunClusterScopedKinds = map[string]bool{
+// dryRunFallbackClusterScopedKinds is used ONLY when a live Discovery/RESTMapper
+// is unavailable (e.g., offline unit tests or fake clients without discovery data).
+var dryRunFallbackClusterScopedKinds = map[string]bool{
 	"APIService":                       true,
 	"CSIDriver":                        true,
 	"CSINode":                          true,
@@ -75,7 +78,7 @@ var dryRunClusterScopedKinds = map[string]bool{
 	"WorkspaceTemplate":                true,
 }
 
-// dryRunSkippedPaths are fields the API server always rewrites; they would
+// dryRunSkippedKeys are fields the API server always rewrites; they would
 // drown out the admission mutations the user cares about.
 var dryRunSkippedKeys = map[string]bool{
 	"creationTimestamp":    true,
@@ -166,12 +169,44 @@ func (s *Service) DryRun(ctx context.Context, opts DryRunOptions) error {
 			return err
 		}
 	default:
-		return fmt.Errorf("unsupported output format %q: expected table or json", opts.Output)
+		return fmt.Errorf("unsupported output format %q: expected table, json, or yaml", opts.Output)
 	}
 	if report.Rejected > 0 {
 		return fmt.Errorf("%d of %d resource(s) rejected by admission (nothing was created)", report.Rejected, len(report.Resources))
 	}
 	return nil
+}
+
+func (s *Service) effectiveRESTMapper() meta.RESTMapper {
+	if s.Clients == nil {
+		return nil
+	}
+	if s.Clients.Mapper != nil {
+		return s.Clients.Mapper
+	}
+	if s.Clients.Kube != nil && s.Clients.Kube.Discovery() != nil {
+		if groups, err := s.Clients.Kube.Discovery().ServerGroups(); err == nil && len(groups.Groups) > 0 {
+			return restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(s.Clients.Kube.Discovery()))
+		}
+	}
+	return nil
+}
+
+// resolveDryRunMapping resolves GVR and scope using the cluster RESTMapper, falling back
+// to UnsafeGuessKindToResource + static cluster-scoped kinds only when no mapper is configured.
+func (s *Service) resolveDryRunMapping(
+	mapper meta.RESTMapper,
+	gvk schema.GroupVersionKind,
+) (gvr schema.GroupVersionResource, clusterScoped bool, err error) {
+	if mapper != nil {
+		mapping, mapErr := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		if mapErr == nil {
+			return mapping.Resource, mapping.Scope.Name() == meta.RESTScopeNameRoot, nil
+		}
+		return schema.GroupVersionResource{}, false, mapErr
+	}
+	guessed, _ := meta.UnsafeGuessKindToResource(gvk)
+	return guessed, dryRunFallbackClusterScopedKinds[gvk.Kind], nil
 }
 
 // ComputeDryRun parses the manifest and performs one dry-run create per document.
@@ -180,17 +215,28 @@ func (s *Service) ComputeDryRun(ctx context.Context, opts DryRunOptions) (*DryRu
 	if path == "" {
 		return nil, fmt.Errorf("-f <manifest.yaml> is required")
 	}
-	ctrlClient, err := s.requireCtrlClient()
+	dynClient, err := s.requireDynamicClient()
 	if err != nil {
 		return nil, err
 	}
-	docs, err := readManifestDocuments(path, opts.Namespace)
+	mapper := s.effectiveRESTMapper()
+	isClusterScoped := func(gvk schema.GroupVersionKind) bool {
+		if mapper != nil {
+			if mapping, mapErr := mapper.RESTMapping(gvk.GroupKind(), gvk.Version); mapErr == nil {
+				return mapping.Scope.Name() == meta.RESTScopeNameRoot
+			}
+		}
+		return dryRunFallbackClusterScopedKinds[gvk.Kind]
+	}
+
+	docs, err := readManifestDocumentsWithScope(path, opts.Namespace, isClusterScoped)
 	if err != nil {
 		return nil, err
 	}
 	if len(docs) == 0 {
 		return nil, fmt.Errorf("no Kubernetes objects found in %q", path)
 	}
+	createOpts := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
 	report := &DryRunReport{File: path, DryRun: true, Resources: make([]DryRunResourceResult, 0, len(docs))}
 	for _, submitted := range docs {
 		result := DryRunResourceResult{
@@ -198,10 +244,25 @@ func (s *Service) ComputeDryRun(ctx context.Context, opts DryRunOptions) (*DryRu
 			Name:      submitted.GetName(),
 			Namespace: submitted.GetNamespace(),
 		}
+		gvr, clusterScoped, mapErr := s.resolveDryRunMapping(mapper, submitted.GroupVersionKind())
+		if mapErr != nil {
+			result.Rejection = dryRunRejection(mapErr)
+			report.Rejected++
+			report.Resources = append(report.Resources, result)
+			continue
+		}
 		original := submitted.DeepCopy()
-		mutated := submitted.DeepCopy()
-		if err := ctrlClient.Create(ctx, mutated, ctrlclient.DryRunAll); err != nil {
-			result.Rejection = dryRunRejection(err)
+		var (
+			mutated   *unstructured.Unstructured
+			createErr error
+		)
+		if clusterScoped {
+			mutated, createErr = dynClient.Resource(gvr).Create(ctx, submitted.DeepCopy(), createOpts)
+		} else {
+			mutated, createErr = dynClient.Resource(gvr).Namespace(submitted.GetNamespace()).Create(ctx, submitted.DeepCopy(), createOpts)
+		}
+		if createErr != nil {
+			result.Rejection = dryRunRejection(createErr)
 			report.Rejected++
 			report.Resources = append(report.Resources, result)
 			continue
@@ -214,8 +275,15 @@ func (s *Service) ComputeDryRun(ctx context.Context, opts DryRunOptions) (*DryRu
 	return report, nil
 }
 
-// readManifestDocuments parses a multi-document YAML/JSON stream.
+// readManifestDocuments parses a multi-document YAML/JSON stream using the offline scope fallback.
 func readManifestDocuments(path, namespace string) ([]*unstructured.Unstructured, error) {
+	return readManifestDocumentsWithScope(path, namespace, nil)
+}
+
+func readManifestDocumentsWithScope(
+	path, namespace string,
+	isClusterScoped func(schema.GroupVersionKind) bool,
+) ([]*unstructured.Unstructured, error) {
 	var (
 		r   io.Reader
 		f   *os.File
@@ -254,7 +322,11 @@ func readManifestDocuments(path, namespace string) ([]*unstructured.Unstructured
 		if obj.GetAPIVersion() == "" || obj.GetKind() == "" {
 			return nil, fmt.Errorf("manifest %q document %d is missing apiVersion or kind", path, len(docs)+1)
 		}
-		if namespace != "" && obj.GetNamespace() == "" && !dryRunClusterScopedKinds[obj.GetKind()] {
+		clusterScoped := dryRunFallbackClusterScopedKinds[obj.GetKind()]
+		if isClusterScoped != nil {
+			clusterScoped = isClusterScoped(obj.GroupVersionKind())
+		}
+		if namespace != "" && obj.GetNamespace() == "" && !clusterScoped {
 			obj.SetNamespace(namespace)
 		}
 		if obj.GetName() == "" && obj.GetGenerateName() == "" {
@@ -361,7 +433,7 @@ func diffValues(before, after any, path string, out *[]DryRunChange) {
 				diffValues(bVal, aVal, childPath, out)
 				continue
 			}
-			if dryRunEqual(aVal, bVal) {
+			if dryRunEqualAtPath(childPath, bVal, aVal) {
 				continue
 			}
 			*out = append(*out, newDryRunChange(childPath, bVal, aVal))
@@ -369,7 +441,7 @@ func diffValues(before, after any, path string, out *[]DryRunChange) {
 	case []any:
 		bv, ok := before.([]any)
 		if !ok || len(bv) != len(av) {
-			if !dryRunEqual(before, after) {
+			if !dryRunEqualAtPath(path, before, after) {
 				*out = append(*out, newDryRunChange(path, before, after))
 			}
 			return
@@ -380,13 +452,13 @@ func diffValues(before, after any, path string, out *[]DryRunChange) {
 				diffValues(bv[i], av[i], childPath, out)
 				continue
 			}
-			if dryRunEqual(bv[i], av[i]) {
+			if dryRunEqualAtPath(childPath, bv[i], av[i]) {
 				continue
 			}
 			*out = append(*out, newDryRunChange(childPath, bv[i], av[i]))
 		}
 	default:
-		if !dryRunEqual(before, after) {
+		if !dryRunEqualAtPath(path, before, after) {
 			*out = append(*out, newDryRunChange(path, before, after))
 		}
 	}
@@ -432,9 +504,46 @@ func isMapOrSlice(v any) bool {
 	}
 }
 
-// dryRunEqual compares two scalar or composite values semantically.
-func dryRunEqual(a, b any) bool {
-	return dryRunFormat(a) == dryRunFormat(b)
+// isResourceQuantityPath reports whether path identifies a Kubernetes resource.Quantity leaf
+// so semantically equal quantities like "1000m" vs "1" or "1024Mi" vs "1Gi" are not flagged as diffs.
+func isResourceQuantityPath(path string) bool {
+	lower := strings.ToLower(path)
+	for _, marker := range []string{
+		"resources.limits",
+		"resources.requests",
+		"spec.hard",
+		"spec.quota.",
+		".default.",
+		".default[",
+		".defaultrequest.",
+		".defaultrequest[",
+		".min.",
+		".min[",
+		".max.",
+		".max[",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// dryRunEqualAtPath compares two scalar or composite values semantically,
+// normalizing Kubernetes resource.Quantity values on resource paths.
+func dryRunEqualAtPath(path string, a, b any) bool {
+	sa, sb := dryRunFormat(a), dryRunFormat(b)
+	if sa == sb {
+		return true
+	}
+	if sa != "" && sb != "" && isResourceQuantityPath(path) {
+		qa, errA := resource.ParseQuantity(sa)
+		qb, errB := resource.ParseQuantity(sb)
+		if errA == nil && errB == nil && qa.Cmp(qb) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // dryRunFormat renders a value for display, using JSON for composites.

@@ -37,9 +37,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -193,7 +193,7 @@ func benchmarkPruneStaleQueues(b *testing.B, n int) {
 	for i := range n {
 		ns := fmt.Sprintf("ns-%05d", i)
 		lq := &unstructured.Unstructured{}
-		lq.SetGroupVersionKind(kf.LocalQueueGVK)
+		lq.SetGroupVersionKind(kueue.LocalQueueGVK)
 		lq.SetNamespace(ns)
 		lq.SetName("ondemand")
 		lq.SetLabels(map[string]string{
@@ -201,7 +201,7 @@ func benchmarkPruneStaleQueues(b *testing.B, n int) {
 			naming.LabelWorkspace:      ns,
 		})
 		cq := &unstructured.Unstructured{}
-		cq.SetGroupVersionKind(kf.ClusterQueueGVK)
+		cq.SetGroupVersionKind(kueue.ClusterQueueGVK)
 		cq.SetName(naming.QueueClusterQueue(ns, "ondemand"))
 		cq.SetLabels(map[string]string{
 			naming.LabelQueueNamespace: ns,
@@ -217,8 +217,8 @@ func benchmarkPruneStaleQueues(b *testing.B, n int) {
 	cl := &indexedBenchClient{
 		Client: fake.NewClientBuilder().WithScheme(s).Build(),
 		indexers: map[schema.GroupVersionKind]toolscache.Indexer{
-			kf.LocalQueueGVK:   lqIdx,
-			kf.ClusterQueueGVK: cqIdx,
+			kueue.LocalQueueGVK:   lqIdx,
+			kueue.ClusterQueueGVK: cqIdx,
 		},
 	}
 	r := &WorkspaceReconciler{Client: cl, Kueue: true}
@@ -425,12 +425,12 @@ func BenchmarkApplyIfChanged_SteadyStateNoOp(b *testing.B) {
 	ctx := context.Background()
 
 	borrowZero := int32(0)
-	cq := kf.ClusterQueue(kf.ClusterQueueOptions{
+	cq := kueue.ClusterQueue(kueue.ClusterQueueOptions{
 		Namespace:  "team-bench",
 		QueueName:  naming.OndemandQueueName,
 		Cohort:     naming.RootCohort,
 		QueueClass: "OnDemand",
-		Flavors: []kf.FlavorQuota{
+		Flavors: []kueue.FlavorQuota{
 			{Name: "h800-rdma", NominalGPU: 8},
 			{Name: "a100", NominalGPU: 0, BorrowLimitPtr: &borrowZero},
 			{Name: "cpu", NominalGPU: 0},

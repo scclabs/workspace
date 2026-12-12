@@ -6,7 +6,9 @@
 {{- $gwName := $gw.name | default "" | trim }}
 {{- $gwNS := $gw.namespace | default "" | trim }}
 {{- $domain := $ing.domain | default "" | trim | trimSuffix "." }}
-{{- if and $gwName $gwNS $domain }}
+{{- if not (and $gwName $gwNS $domain) }}
+{{-   fail "integrations.gatewayAPI.enabled=true requires platform.config.gateway.name, platform.config.gateway.namespace, and platform.config.ingress.domain to be non-empty so httproute-policy can guard tenant HTTPRoute/GRPCRoute hostnames and parentRefs" }}
+{{- end }}
 {{- /*
 Strictly sanitize every interpolated value before it is embedded in a CEL
 expression. workspace.celStringList rejects non-strings, empty values, single
@@ -17,16 +19,18 @@ the value already rendered as a single-quoted CEL string literal.
 {{- $gwNSCEL := include "workspace.celStringList" (dict "items" (list $gwNS) "field" "platform.config.gateway.namespace") }}
 {{- $domainCEL := include "workspace.celStringList" (dict "items" (list $domain) "field" "platform.config.ingress.domain") }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "httproute-policy" "context" $) }}
-{{- $managerSA := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "workspace.serviceAccountName" .) }}
+{{- $managerSACEL := include "workspace.managerSACEL" . }}
 {{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
 {{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
+{{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
-Prevents cross-tenant HTTPRoute hostname hijacking and Gateway attachment: tenant
-routes must use hostnames under *.<namespace>.<ingress.domain> (or a single-label
-subdomain of it) and may only parentRef the platform Gateway. Gated by
-integrations.gatewayAPI.enabled and requires platform.config.gateway name/namespace
-plus platform.config.ingress.domain.
+Prevents cross-tenant HTTPRoute/GRPCRoute hostname hijacking and Gateway
+attachment: tenant routes must use hostnames matching *.<namespace>.<ingress.domain>
+or <single-dns-label>.<namespace>.<ingress.domain> and may only parentRef the
+platform Gateway. Gated by integrations.gatewayAPI.enabled and fails rendering
+if platform.config.gateway.{name,namespace} or platform.config.ingress.domain
+are omitted (S10).
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -48,8 +52,12 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   - name: not-manager-sa
-    expression: "request.userInfo.username != '{{ $managerSA }}'"
+    expression: "request.userInfo.username != {{ $managerSACEL }}"
   - name: not-cluster-admin-group
     expression: "!(has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in [{{ $adminGroupsCEL }}]))"
   {{- if $adminUsersCEL }}
@@ -72,7 +80,10 @@ spec:
   - expression: >-
       variables.hostnames.all(h,
         h == '*.' + request.namespace + '.' + {{ $domainCEL }} ||
-        (h.endsWith(variables.tenantSuffix) && h.size() > variables.tenantSuffix.size()))
+        (h.endsWith(variables.tenantSuffix) &&
+         h.size() > variables.tenantSuffix.size() &&
+         !h.substring(0, h.size() - variables.tenantSuffix.size()).contains('.') &&
+         h.substring(0, h.size() - variables.tenantSuffix.size()).matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')))
     message: "HTTPRoute spec.hostnames must match *.<namespace>.{{ $domain }} or <label>.<namespace>.{{ $domain }}"
     reason: Forbidden
   # parentRefs must name the platform Gateway explicitly so tenants cannot attach
@@ -88,5 +99,4 @@ spec:
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "httproute-policy-binding" "legacySuffix" "httproute-policy-legacy-binding" "actions" $tenantActions) }}
-{{- end }}
 {{- end }}

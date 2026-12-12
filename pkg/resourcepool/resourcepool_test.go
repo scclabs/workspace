@@ -72,7 +72,7 @@ func TestSummarizeNodeAllocationAndReclaimable(t *testing.T) {
 			},
 		},
 	}
-	stats, slot := SummarizeNodeAllocation(node, pods)
+	stats, slot := SummarizeNodeAllocationWithGPU(node, pods)
 	if stats.AllocGPU != 6 || stats.ReclaimGPU != 2 || slot.FreeGPU != 2 || slot.ReclaimableSpotGPU != 2 {
 		t.Fatalf("unexpected node stats=%+v slot=%+v", stats, slot)
 	}
@@ -167,7 +167,7 @@ func BenchmarkSummarizeNodeAllocation_64Pods(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		stats, slot := SummarizeNodeAllocation(node, pods)
+		stats, slot := SummarizeNodeAllocationWithGPU(node, pods)
 		if stats.AllocGPU != 64 || slot.Node != "gpu-01" {
 			b.Fatalf("unexpected stats=%+v slot=%+v", stats, slot)
 		}

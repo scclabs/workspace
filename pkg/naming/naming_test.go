@@ -75,10 +75,6 @@ func TestGPUSlugFromResourceName(t *testing.T) {
 }
 
 func TestConstantsAndReservedNamespaces(t *testing.T) {
-	if PrefixGateway != "gateway.scclabs.dev/" {
-		t.Errorf("PrefixGateway = %q", PrefixGateway)
-	}
-
 	const (
 		platformNS = "workspace-system"
 		accountsNS = AccountsNamespace
@@ -89,7 +85,6 @@ func TestConstantsAndReservedNamespaces(t *testing.T) {
 		"default",
 		"kube-system",
 		"kube-public",
-		"team-a-build",
 		platformNS,
 		accountsNS,
 		managersNS,
@@ -101,11 +96,14 @@ func TestConstantsAndReservedNamespaces(t *testing.T) {
 			t.Errorf("IsReservedNamespace(%q) = false, want true", ns)
 		}
 	}
-	// Sibling project namespaces are no longer hardcoded; they opt in via extra reservedNamespaces.
-	for _, ns := range []string{"devbox-system", "kubeport-system", "agent-sandbox-system", "team-a"} {
+	// Sibling project namespaces and companion suffixes are no longer hardcoded; they opt in via config.
+	for _, ns := range []string{"devbox-system", "kubeport-system", "agent-sandbox-system", "team-a", "team-a-build"} {
 		if IsReservedNamespace(ns, platformNS, accountsNS, managersNS) {
 			t.Errorf("IsReservedNamespace(%q) without extra = true, want false", ns)
 		}
+	}
+	if !IsReservedNamespaceWithSuffixes("team-a-build", platformNS, accountsNS, managersNS, []string{"-build"}, nil) {
+		t.Errorf("IsReservedNamespaceWithSuffixes(team-a-build) = false, want true")
 	}
 	for _, ns := range []string{"devbox-system", "kubeport-system", "agent-sandbox-system"} {
 		if !IsReservedNamespace(ns, platformNS, accountsNS, managersNS, "devbox-system", "kubeport-system", "agent-sandbox-system") {
@@ -118,11 +116,14 @@ func TestV024NamingHelpersAndConstants(t *testing.T) {
 	if AnnotationMIGGranted != "security.workspace.scclabs.dev/mig-granted" {
 		t.Errorf("AnnotationMIGGranted = %q", AnnotationMIGGranted)
 	}
-	if LabelDefaultMaxExecTimeOnDemand != "workspace.scclabs.dev/max-exec-time-ondemand" {
-		t.Errorf("LabelDefaultMaxExecTimeOnDemand = %q", LabelDefaultMaxExecTimeOnDemand)
+	if LabelQueueManaged != "workspace.scclabs.dev/queue-managed" {
+		t.Errorf("LabelQueueManaged = %q", LabelQueueManaged)
 	}
-	if LabelDefaultMaxExecTimeSpot != "workspace.scclabs.dev/max-exec-time-spot" {
-		t.Errorf("LabelDefaultMaxExecTimeSpot = %q", LabelDefaultMaxExecTimeSpot)
+	if LabelShard != "workspace.scclabs.dev/shard" {
+		t.Errorf("LabelShard = %q", LabelShard)
+	}
+	if LabelGrantedByTier != "workspace.scclabs.dev/granted-by-tier" {
+		t.Errorf("LabelGrantedByTier = %q", LabelGrantedByTier)
 	}
 	if LabelKueueMaxExecTimeSeconds != "kueue.x-k8s.io/max-exec-time-seconds" {
 		t.Errorf("LabelKueueMaxExecTimeSeconds = %q", LabelKueueMaxExecTimeSeconds)

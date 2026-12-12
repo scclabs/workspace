@@ -2,6 +2,7 @@
 {{- if $adm.enforceTenantSecurityPolicy }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "service-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
+{{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
 Prevents tenant-created Services in Workspace namespaces from hijacking cluster
@@ -28,8 +29,10 @@ spec:
   matchConditions:
   - name: not-deleting
     expression: "!has(object.metadata.deletionTimestamp)"
-  - name: not-build-namespace
-    expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)

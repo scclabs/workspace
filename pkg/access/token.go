@@ -45,20 +45,42 @@ func (c *Client) CreateToken(
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("get ServiceAccount %s/%s: %w", c.accountsNS(), saName, err)
 	}
+	if !isManagedTenantSA(sa) {
+		return "", time.Time{}, fmt.Errorf(
+			"ServiceAccount %s/%s is not a managed %s tenant account",
+			c.accountsNS(), saName, naming.ManagedBy,
+		)
+	}
 	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
 		return "", time.Time{}, fmt.Errorf("ServiceAccount %s/%s is suspended", c.accountsNS(), saName)
 	}
+	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return "", time.Time{}, fmt.Errorf(
+			"ServiceAccount %s/%s is frozen due to workspace expiration", c.accountsNS(), saName,
+		)
+	}
+	effectiveDuration := duration
 	if expRaw := strings.TrimSpace(sa.Annotations[naming.AnnotationExpiresAt]); expRaw != "" {
 		exp, parseErr := time.Parse(time.RFC3339, expRaw)
 		if parseErr != nil {
 			return "", time.Time{}, fmt.Errorf("ServiceAccount %s/%s has invalid %s annotation %q: %w",
 				c.accountsNS(), saName, naming.AnnotationExpiresAt, expRaw, parseErr)
 		}
-		if !c.now().Before(exp.UTC()) {
+		remaining := exp.UTC().Sub(c.now())
+		if remaining <= 0 {
 			return "", time.Time{}, fmt.Errorf("ServiceAccount %s/%s expired at %s", c.accountsNS(), saName, expRaw)
 		}
+		if remaining < 600*time.Second {
+			return "", time.Time{}, fmt.Errorf(
+				"ServiceAccount %s/%s expires in %s (less than minimum 10m Kubernetes TokenRequest lifetime)",
+				c.accountsNS(), saName, remaining.Truncate(time.Second),
+			)
+		}
+		if remaining < effectiveDuration {
+			effectiveDuration = remaining
+		}
 	}
-	secs := max(int64(duration.Seconds()), 600)
+	secs := max(int64(effectiveDuration.Seconds()), 600)
 	req := &authv1.TokenRequest{
 		Spec: authv1.TokenRequestSpec{
 			ExpirationSeconds: &secs,

@@ -6,24 +6,22 @@
 {{- $sync := eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $syncSecrets := eq (include "workspace.syncSecretsEnabled" .) "true" }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
 {{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
 {{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
-{{- $rbac := .Values.rbac | default dict }}
 apiVersion: rbac.authorization.k8s.io/v1
-{{- if $rbac.namespaced }}
-kind: Role
-{{- else }}
 kind: ClusterRole
-{{- end }}
 metadata:
-{{- if $rbac.namespaced }}
-  namespace: {{ .Release.Namespace }}
-{{- end }}
   name: {{ include "workspace.resourceName" (dict "suffix" "manager-role" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
 rules:
 # Common permissions required across enabled controllers.
 - apiGroups:
@@ -56,7 +54,7 @@ rules:
   verbs:
   - create
   - patch
-{{- if or $ws $rp $net $quota $queue $sync }}
+{{- if or $ws $rp $net $quota $queue $sync $webhook }}
 - apiGroups:
   - ""
   resources:
@@ -108,6 +106,8 @@ rules:
   - resourcequotas
   verbs:
   - get
+  - list
+  - watch
 {{- end }}
 {{- if and $sync (not $ws) }}
 - apiGroups:
@@ -123,7 +123,8 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if or $ws $sync }}
+{{- if and $syncSecrets (or $ws $sync) }}
+# Cross-namespace shared Secret mirroring is explicitly enabled (sync.secrets.enabled or sharedResources.secrets).
 - apiGroups:
   - ""
   resources:
@@ -137,13 +138,15 @@ rules:
   - update
   - watch
 {{- else if $webhook }}
-# Admission webhooks inspect referenced Secrets for platform-secret and envFrom guards.
+# Admission webhooks watch Secret metadata (PartialObjectMetadata) for platform-secret guards; zero write verbs.
 - apiGroups:
   - ""
   resources:
   - secrets
   verbs:
   - get
+  - list
+  - watch
 {{- end }}
 {{- if or $rp (and $queue $kueue) }}
 - apiGroups:
@@ -184,12 +187,16 @@ rules:
   - statefulsets
   verbs:
   - get
+  - list
+  - watch
 - apiGroups:
   - batch
   resources:
   - jobs
   verbs:
   - get
+  - list
+  - watch
 {{- if $jobset }}
 - apiGroups:
   - jobset.x-k8s.io
@@ -197,6 +204,8 @@ rules:
   - jobsets
   verbs:
   - get
+  - list
+  - watch
 {{- end }}
 {{- if $kubeflow }}
 - apiGroups:
@@ -210,12 +219,16 @@ rules:
   - xgboostjobs
   verbs:
   - get
+  - list
+  - watch
 - apiGroups:
   - trainer.kubeflow.org
   resources:
   - trainjobs
   verbs:
   - get
+  - list
+  - watch
 {{- end }}
 {{- if $lws }}
 - apiGroups:
@@ -224,6 +237,8 @@ rules:
   - leaderworkersets
   verbs:
   - get
+  - list
+  - watch
 {{- end }}
 {{- if $ray }}
 - apiGroups:
@@ -233,6 +248,8 @@ rules:
   - rayjobs
   verbs:
   - get
+  - list
+  - watch
 {{- end }}
 {{- end }}
 {{- if $net }}
@@ -333,22 +350,19 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if or $rp $webhook }}
+{{- if or $rp $queue $webhook }}
 - apiGroups:
   - scheduling.k8s.io
   resources:
   - priorityclasses
   verbs:
-  {{- if $rp }}
-  - create
-  {{- end }}
-  {{- if $webhook }}
   - get
   - list
   - watch
-  {{- end }}
+  - create
+  - patch
 {{- end }}
-{{- if or $ws $quota (and $webhook $csiMasks) }}
+{{- if or $ws $quota $webhook }}
 - apiGroups:
   - storage.k8s.io
   resources:
@@ -371,8 +385,8 @@ rules:
 {{- $crdFin = append $crdFin "resourcepools/finalizers" }}
 {{- $crdStatus = append $crdStatus "resourcepools/status" }}
 {{- end }}
-{{- if and $rp (not $ws) }}
-# ResourcePool / Cohort projection watches Workspaces read-only.
+{{- if and (or $rp $webhook) (not $ws) }}
+# ResourcePool / Cohort projection and admission webhooks watch Workspaces read-only.
 - apiGroups:
   - workspace.scclabs.dev
   resources:
@@ -382,7 +396,7 @@ rules:
   - list
   - watch
 {{- end }}
-{{- if and (or $ws $queue) (not $rp) }}
+{{- if and (or $ws $queue $webhook) (not $rp) }}
 # Webhook / queue reconciler reads InstanceTypes and ResourcePools.
 - apiGroups:
   - workspace.scclabs.dev
@@ -432,8 +446,8 @@ rules:
   - patch
   - update
 {{- end }}
-{{- if $ws }}
-# WorkspaceReconciler watches WorkspaceTemplate catalog definitions read-only.
+{{- if or $ws $webhook }}
+# WorkspaceReconciler and WorkspaceMutatingWebhook read WorkspaceTemplate catalog definitions.
 - apiGroups:
   - workspace.scclabs.dev
   resources:
@@ -457,4 +471,47 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
+{{- if and (not $syncSecrets) (or $ws $sync) }}
+---
+# Namespace-scoped Role in the release namespace for reading platform source Secrets
+# without granting cluster-wide Secret CRUD when sync.secrets.enabled=false (S16).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "source-secrets-reader" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "source-secrets-reader" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "workspace.resourceName" (dict "suffix" "source-secrets-reader" "context" $) }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "workspace.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
 {{- end }}

@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -38,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
@@ -260,8 +262,22 @@ func computeCatalogHash(
 // cluster-global Kueue objects.
 type HardwareCatalogSyncReconciler struct {
 	client.Client
-	Config  *platform.Loader
+	Config  *platformloader.Loader
 	Catalog *ClusterHardwareCatalog
+}
+
+type catalogWarmupRunnable struct {
+	cache cache.Cache
+	sync  func(context.Context) error
+}
+
+func (catalogWarmupRunnable) NeedLeaderElection() bool { return false }
+
+func (w catalogWarmupRunnable) Start(ctx context.Context) error {
+	if w.cache != nil && !w.cache.WaitForCacheSync(ctx) {
+		return ctx.Err()
+	}
+	return w.sync(ctx)
 }
 
 func (r *HardwareCatalogSyncReconciler) platformNamespace() string {
@@ -271,8 +287,18 @@ func (r *HardwareCatalogSyncReconciler) platformNamespace() string {
 	return platform.Namespace()
 }
 
-// SetupWithManager registers read-only watches to keep Catalog fresh on non-zero shards.
+// SetupWithManager registers read-only watches and a cold-start warmup runnable
+// so Catalog.Load() is populated immediately on non-zero shards even on an empty cluster (B3).
 func (r *HardwareCatalogSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.Add(catalogWarmupRunnable{
+		cache: mgr.GetCache(),
+		sync: func(ctx context.Context) error {
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}})
+			return err
+		},
+	}); err != nil {
+		return fmt.Errorf("register hardware catalog warmup runnable: %w", err)
+	}
 	mapToCatalog := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}}
 	})
@@ -293,6 +319,12 @@ func (r *HardwareCatalogSyncReconciler) SetupWithManager(mgr ctrl.Manager) error
 		Complete(r)
 }
 
+// Start satisfies manager.Runnable so callers can also run an initial cold-start sync directly.
+func (r *HardwareCatalogSyncReconciler) Start(ctx context.Context) error {
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}})
+	return err
+}
+
 // Reconcile refreshes the in-memory ClusterHardwareCatalog without modifying cluster state.
 func (r *HardwareCatalogSyncReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	if r.Catalog == nil {
@@ -302,6 +334,7 @@ func (r *HardwareCatalogSyncReconciler) Reconcile(ctx context.Context, _ ctrl.Re
 		defaultHotSpare int32
 		rdmaCfg         platform.InstanceTypeRDMA
 		computeCfg      platform.ComputeConfig
+		rpCfg           platform.ResourcePoolConfig
 		gpuCfg          platform.GPUConfig
 	)
 	if r.Config != nil {
@@ -312,6 +345,7 @@ func (r *HardwareCatalogSyncReconciler) Reconcile(ctx context.Context, _ ctrl.Re
 		defaultHotSpare = cfg.DefaultHotSpareNodes
 		rdmaCfg = cfg.InstanceTypes.RDMA
 		computeCfg = cfg.Compute
+		rpCfg = cfg.ResourcePool
 		gpuCfg = cfg.GPU
 	}
 
@@ -328,6 +362,7 @@ func (r *HardwareCatalogSyncReconciler) Reconcile(ctx context.Context, _ ctrl.Re
 	opts := capacity.ClusterCapacityOptions{
 		DefaultHotSpareNodes: defaultHotSpare,
 		ComputeConfig:        computeCfg,
+		ResourcePoolConfig:   rpCfg,
 		GPUResources:         gpuCfg.ResourceNames,
 	}
 	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, nil)

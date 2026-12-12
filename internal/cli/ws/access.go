@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -31,7 +30,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -64,15 +62,6 @@ type AccessExecOptions struct {
 	Namespace     string
 	Duration      time.Duration
 	Command       []string
-}
-
-func tenantLabels(workspace, role string) map[string]string {
-	return map[string]string{
-		naming.LabelManagedBy:    naming.ManagedBy,
-		naming.LabelIdentityTier: naming.IdentityTierTenant,
-		naming.LabelWorkspace:    workspace,
-		naming.LabelAccessRole:   role,
-	}
 }
 
 func (s *Service) resolveAccessTarget(ctx context.Context, workspace, namespace string) (targetNS, wsName string, wsSuspended bool, err error) {
@@ -112,11 +101,52 @@ func (s *Service) resolveAccessTargetAndSA(
 	return targetNS, wsName, wsSuspended, sa, nil
 }
 
-func tenantRoleBindingNameForSA(sa *corev1.ServiceAccount, scope string) string {
-	if scope != "" && sa.Name == naming.LegacyTenantServiceAccountName(scope) {
-		return naming.LegacyTenantRoleBindingName(scope)
+func parseOptionalRFC3339(raw string) *time.Time {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
 	}
-	return naming.TenantRoleBindingName(sa.Name)
+	t, err := time.Parse(time.RFC3339, trimmed)
+	if err != nil {
+		return nil
+	}
+	utc := t.UTC()
+	return &utc
+}
+
+func (s *Service) grantOptionsFromSA(targetNS, wsName string, sa *corev1.ServiceAccount, role string) access.GrantOptions {
+	subject := strings.TrimSpace(sa.Annotations[naming.AnnotationSubject])
+	if subject == "" {
+		subject = sa.Name
+	}
+	return access.GrantOptions{
+		Namespace:   targetNS,
+		Workspace:   wsName,
+		Kind:        access.KindServiceAccount,
+		Subject:     subject,
+		ExplicitSA:  sa.Name,
+		Role:        role,
+		Description: sa.Annotations[naming.AnnotationDescription],
+		ExpiresAt:   parseOptionalRFC3339(sa.Annotations[naming.AnnotationExpiresAt]),
+	}
+}
+
+func (s *Service) deleteManagedTenantRoleBinding(ctx context.Context, targetNS, rbName string) error {
+	rbClient := s.Clients.Kube.RbacV1().RoleBindings(targetNS)
+	existing, err := rbClient.Get(ctx, rbName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get RoleBinding %s/%s: %w", targetNS, rbName, err)
+	}
+	if existing.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+		return fmt.Errorf("RoleBinding %s/%s is not managed by %s", targetNS, rbName, naming.ManagedBy)
+	}
+	if delErr := rbClient.Delete(ctx, rbName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+		return fmt.Errorf("delete RoleBinding %s/%s: %w", targetNS, rbName, delErr)
+	}
+	return nil
 }
 
 // CreateAccess creates or reconciles a native Tier 2 access grant (ServiceAccount + RoleBinding
@@ -184,11 +214,6 @@ func (s *Service) CreateAccess(ctx context.Context, opts AccessCreateOptions) er
 	return nil
 }
 
-// ListAccess prints all managed Tier 2 tenant accounts (optionally filtered by Workspace).
-func (s *Service) ListAccess(ctx context.Context, workspace string) error {
-	return s.ListAccessFiltered(ctx, workspace, "")
-}
-
 // ListAccessFiltered prints managed Tier 2 tenant subjects filtered by Workspace or Namespace.
 func (s *Service) ListAccessFiltered(ctx context.Context, workspace, namespace string) error {
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
@@ -238,7 +263,7 @@ func (s *Service) ListAccessFiltered(ctx context.Context, workspace, namespace s
 	return tw.Flush()
 }
 
-// IssueAccessKubeconfig mints a scoped kubeconfig locked to the target Namespace.
+// IssueAccessKubeconfig mints a scoped kubeconfig locked to the target Namespace via pkg/access.Client.CreateToken.
 func (s *Service) IssueAccessKubeconfig(ctx context.Context, opts KubeconfigOptions) error {
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
@@ -254,10 +279,18 @@ func (s *Service) IssueAccessKubeconfig(ctx context.Context, opts KubeconfigOpti
 	if duration == 0 {
 		duration = DefaultTokenDuration
 	}
-	data, expiresAt, err := s.mintTokenAndRender(ctx, s.AccountsNS, sa.Name, targetNS, duration, true)
+	if _, err := ValidateDuration(duration); err != nil {
+		return err
+	}
+	token, expiresAt, err := s.accessClient().CreateToken(ctx, sa.Name, duration)
 	if err != nil {
 		return err
 	}
+	data, err := s.renderTokenKubeconfig(sa.Name, targetNS, token)
+	if err != nil {
+		return err
+	}
+	s.recordAuditBestEffort(ctx, s.AccountsNS, sa.Name, expiresAt)
 	return s.emitKubeconfig(data, opts.Output, opts.Stdout, fmt.Sprintf("%s/%s", s.AccountsNS, sa.Name), targetNS, expiresAt)
 }
 
@@ -282,19 +315,13 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 		if getErr != nil {
 			return fmt.Errorf("get RoleBinding %s/%s: %w", targetNS, rbName, getErr)
 		}
-		var expiresAt *time.Time
-		if rawExp := existing.Annotations[naming.AnnotationExpiresAt]; rawExp != "" {
-			if t, parseErr := time.Parse(time.RFC3339, rawExp); parseErr == nil {
-				expiresAt = &t
-			}
-		}
 		if _, grantErr := s.accessClient().Grant(ctx, access.GrantOptions{
 			Namespace: targetNS,
 			Workspace: wsName,
 			Kind:      kind,
 			Subject:   subjectOrName,
 			Role:      role,
-			ExpiresAt: expiresAt,
+			ExpiresAt: parseOptionalRFC3339(existing.Annotations[naming.AnnotationExpiresAt]),
 		}); grantErr != nil {
 			return grantErr
 		}
@@ -324,62 +351,11 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 			s.AccountsNS, sa.Name, role)
 		return nil
 	}
-	scope := wsName
-	if scope == "" {
-		scope = targetNS
-	}
-	if err := s.ensureTenantRoleBinding(ctx, targetNS, wsName, scope, sa, role, clusterRole); err != nil {
+	if _, err := s.accessClient().Grant(ctx, s.grantOptionsFromSA(targetNS, wsName, sa, role)); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(s.errOut(), "Updated %s/%s role to %s (ClusterRole/%s in namespace %s)\n",
 		s.AccountsNS, sa.Name, role, clusterRole, targetNS)
-	return nil
-}
-
-func (s *Service) ensureTenantRoleBinding(
-	ctx context.Context,
-	targetNS, workspace, scope string,
-	sa *corev1.ServiceAccount,
-	role, clusterRole string,
-) error {
-	lbls := map[string]string{
-		naming.LabelManagedBy:       naming.ManagedBy,
-		naming.LabelIdentityTier:    naming.IdentityTierTenant,
-		naming.LabelAccessNamespace: targetNS,
-		naming.LabelSubjectKind:     access.KindServiceAccount,
-		naming.LabelAccessRole:      role,
-	}
-	if workspace != "" {
-		lbls[naming.LabelWorkspace] = workspace
-	}
-	anns := map[string]string{}
-	if sub := sa.Annotations[naming.AnnotationSubject]; sub != "" {
-		anns[naming.AnnotationSubject] = sub
-	}
-	if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
-		anns[naming.AnnotationExpiresAt] = exp
-	}
-	rb := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        tenantRoleBindingNameForSA(sa, scope),
-			Namespace:   targetNS,
-			Labels:      lbls,
-			Annotations: anns,
-		},
-		RoleRef: rbacv1.RoleRef{
-			APIGroup: rbacv1.GroupName,
-			Kind:     kindClusterRole,
-			Name:     clusterRole,
-		},
-		Subjects: []rbacv1.Subject{{
-			Kind:      rbacv1.ServiceAccountKind,
-			Name:      sa.Name,
-			Namespace: s.AccountsNS,
-		}},
-	}
-	if err := s.ensureRoleBinding(ctx, rb); err != nil {
-		return fmt.Errorf("ensure RoleBinding %s/%s: %w", targetNS, rb.Name, err)
-	}
 	return nil
 }
 
@@ -400,8 +376,16 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 	if duration == 0 {
 		duration = DefaultExecDuration
 	}
-	// recordAudit=false: avoid etcd SA write amplification on ephemeral exec sessions.
-	data, expiresAt, err := s.mintTokenAndRender(ctx, s.AccountsNS, sa.Name, targetNS, duration, false)
+	if _, err := ValidateDuration(duration); err != nil {
+		return 1, err
+	}
+	// Delegate token issuance to pkg/access.Client.CreateToken so expired/suspended/frozen
+	// and TTL-clamping guardrails are enforced identically to kubeconfig issuance.
+	token, expiresAt, err := s.accessClient().CreateToken(ctx, sa.Name, duration)
+	if err != nil {
+		return 1, err
+	}
+	data, err := s.renderTokenKubeconfig(sa.Name, targetNS, token)
 	if err != nil {
 		return 1, err
 	}
@@ -415,7 +399,7 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 		return 1, fmt.Errorf("chmod temp dir: %w", err)
 	}
 	kubeconfigPath := filepath.Join(tmpDir, "kubeconfig")
-	if err := WriteKubeconfigFile(kubeconfigPath, data); err != nil {
+	if err := access.WriteKubeconfigFile(kubeconfigPath, data); err != nil {
 		return 1, err
 	}
 
@@ -509,7 +493,7 @@ func replaceEnv(env []string, key, val string) []string {
 	return out
 }
 
-// RevokeAccess rotates the tenant ServiceAccount UID to immediately invalidate all prior JWTs.
+// RevokeAccess rotates the tenant ServiceAccount UID via pkg/access.Client.Revoke to immediately invalidate all prior JWTs.
 func (s *Service) RevokeAccess(ctx context.Context, workspace, namespace, subjectOrName, explicitName string) error {
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
@@ -518,7 +502,7 @@ func (s *Service) RevokeAccess(ctx context.Context, workspace, namespace, subjec
 	if err != nil {
 		return err
 	}
-	created, oldUID, err := s.rotateServiceAccountUID(ctx, s.AccountsNS, sa.Name)
+	created, oldUID, err := s.accessClient().Revoke(ctx, sa.Name)
 	if err != nil {
 		return err
 	}
@@ -543,20 +527,16 @@ func (s *Service) SuspendAccess(ctx context.Context, workspace, namespace, kindR
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
 	}
-	targetNS, wsName, _, sa, err := s.resolveAccessTargetAndSA(ctx, workspace, namespace, subjectOrName, explicitName)
+	targetNS, _, _, sa, err := s.resolveAccessTargetAndSA(ctx, workspace, namespace, subjectOrName, explicitName)
 	if err != nil {
 		return err
 	}
 	if _, err := s.setSuspendedAnnotation(ctx, s.AccountsNS, sa.Name, true); err != nil {
 		return fmt.Errorf("mark %s/%s suspended: %w", s.AccountsNS, sa.Name, err)
 	}
-	scope := wsName
-	if scope == "" {
-		scope = targetNS
-	}
-	rbName := tenantRoleBindingNameForSA(sa, scope)
-	if err := s.Clients.Kube.RbacV1().RoleBindings(targetNS).Delete(ctx, rbName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete RoleBinding %s/%s: %w", targetNS, rbName, err)
+	rbName := naming.TenantRoleBindingName(sa.Name)
+	if err := s.deleteManagedTenantRoleBinding(ctx, targetNS, rbName); err != nil {
+		return err
 	}
 	_, _ = fmt.Fprintf(s.errOut(),
 		"Suspended %s/%s (RoleBinding %s/%s removed; existing JWTs remain valid for authentication — run `kubectl ws access revoke` if tokens leaked)\n",
@@ -564,7 +544,7 @@ func (s *Service) SuspendAccess(ctx context.Context, workspace, namespace, kindR
 	return nil
 }
 
-// ResumeAccess removes suspended=true and recreates the RoleBinding for the account's role.
+// ResumeAccess removes suspended=true and recreates the RoleBinding for the account's role via pkg/access.Client.Grant.
 func (s *Service) ResumeAccess(ctx context.Context, workspace, namespace, kindRaw, subjectOrName, explicitName string) error {
 	kind, err := access.NormalizeKind(kindRaw)
 	if err != nil {
@@ -584,18 +564,13 @@ func (s *Service) ResumeAccess(ctx context.Context, workspace, namespace, kindRa
 	if role == "" {
 		role = naming.AccessRoleRunner
 	}
-	clusterRole, ok := naming.AccessRoleClusterRole(role)
-	if !ok {
+	if _, ok := naming.AccessRoleClusterRole(role); !ok {
 		return fmt.Errorf("account %s/%s has unsupported role label %q", s.AccountsNS, sa.Name, role)
 	}
 	if sa, err = s.setSuspendedAnnotation(ctx, s.AccountsNS, sa.Name, false); err != nil {
 		return fmt.Errorf("clear suspended annotation on %s/%s: %w", s.AccountsNS, sa.Name, err)
 	}
-	scope := wsName
-	if scope == "" {
-		scope = targetNS
-	}
-	if err := s.ensureTenantRoleBinding(ctx, targetNS, wsName, scope, sa, role, clusterRole); err != nil {
+	if _, err := s.accessClient().Grant(ctx, s.grantOptionsFromSA(targetNS, wsName, sa, role)); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(s.errOut(), "Resumed %s/%s (role=%s in namespace %s)\n", s.AccountsNS, sa.Name, role, targetNS)
@@ -634,86 +609,14 @@ func (s *Service) DeleteAccess(ctx context.Context, workspace, namespace, kindRa
 		return err
 	}
 	if targetErr == nil && targetNS != "" {
-		scope := wsName
-		if scope == "" {
-			scope = targetNS
-		}
-		rbName := tenantRoleBindingNameForSA(sa, scope)
-		if delErr := s.Clients.Kube.RbacV1().RoleBindings(targetNS).Delete(ctx, rbName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
-			return fmt.Errorf("delete RoleBinding %s/%s: %w", targetNS, rbName, delErr)
+		rbName := naming.TenantRoleBindingName(sa.Name)
+		if delErr := s.deleteManagedTenantRoleBinding(ctx, targetNS, rbName); delErr != nil {
+			return delErr
 		}
 	}
 	if err := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).Delete(ctx, sa.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete ServiceAccount %s/%s: %w", s.AccountsNS, sa.Name, err)
 	}
 	_, _ = fmt.Fprintf(s.errOut(), "Deleted tenant access %s/%s\n", s.AccountsNS, sa.Name)
-	return nil
-}
-
-// AdoptLegacyAccess labels pre-existing tenant-<ws> ServiceAccounts and RoleBindings
-// created by hack/issue-kubeconfig.sh without rotating their UID (zero disruption).
-func (s *Service) AdoptLegacyAccess(ctx context.Context, workspace string, dryRun bool) error {
-	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
-		return err
-	}
-	list, err := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return err
-	}
-
-	adopted := 0
-	for i := range list.Items {
-		sa := &list.Items[i]
-		if !strings.HasPrefix(sa.Name, "tenant-") {
-			continue
-		}
-		if sa.Labels[naming.LabelManagedBy] == naming.ManagedBy &&
-			sa.Labels[naming.LabelIdentityTier] == naming.IdentityTierTenant {
-			continue
-		}
-		wsName := strings.TrimPrefix(sa.Name, "tenant-")
-		if workspace != "" && wsName != workspace {
-			continue
-		}
-		targetNS, _, nsErr := s.ResolveWorkspaceNamespace(ctx, wsName)
-		if nsErr != nil {
-			_, _ = fmt.Fprintf(s.errOut(), "Skipping %s/%s: %v\n", s.AccountsNS, sa.Name, nsErr)
-			continue
-		}
-		if dryRun {
-			_, _ = fmt.Fprintf(s.out(), "[dry-run] adopt %s/%s -> workspace=%s namespace=%s role=runner\n",
-				s.AccountsNS, sa.Name, wsName, targetNS)
-			adopted++
-			continue
-		}
-
-		updSA := sa.DeepCopy()
-		if updSA.Labels == nil {
-			updSA.Labels = map[string]string{}
-		}
-		maps.Copy(updSA.Labels, tenantLabels(wsName, naming.AccessRoleRunner))
-		updSA.Labels[naming.LabelAccessNamespace] = targetNS
-		if updSA.Annotations == nil {
-			updSA.Annotations = map[string]string{}
-		}
-		if updSA.Annotations[naming.AnnotationSubject] == "" {
-			updSA.Annotations[naming.AnnotationSubject] = sa.Name
-		}
-		if updSA.Annotations[naming.AnnotationRevocationGeneration] == "" {
-			updSA.Annotations[naming.AnnotationRevocationGeneration] = "0"
-		}
-		if _, err := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).Update(ctx, updSA, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("adopt ServiceAccount %s/%s: %w", s.AccountsNS, sa.Name, err)
-		}
-		if err := s.ensureTenantRoleBinding(ctx, targetNS, wsName, wsName, updSA, naming.AccessRoleRunner, naming.ClusterRoleExternalRunner); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(s.out(), "Adopted %s/%s (workspace=%s, namespace=%s, role=runner)\n",
-			s.AccountsNS, sa.Name, wsName, targetNS)
-		adopted++
-	}
-	if adopted == 0 {
-		_, _ = fmt.Fprintln(s.errOut(), "No legacy tenant-* ServiceAccounts found to adopt.")
-	}
 	return nil
 }

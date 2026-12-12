@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -36,28 +37,25 @@ import (
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
+type frozenRoleBindingSnapshot struct {
+	RoleRef  rbacv1.RoleRef   `json:"roleRef"`
+	Subjects []rbacv1.Subject `json:"subjects,omitempty"`
+}
+
 // ensureDefaultServiceAccount disables automountServiceAccountToken on the
 // workspace namespace's default ServiceAccount so tenant workloads do not
 // receive an unnecessary Kubernetes API token by default.
 func (r *WorkspaceReconciler) ensureDefaultServiceAccount(ctx context.Context, ns string) error {
 	automount := false
-	return applyIfChangedWithReader(ctx, r.Client, r.apiReader(), &corev1.ServiceAccount{
+	_, err := applyIfChanged(ctx, r.Client, &corev1.ServiceAccount{
 		TypeMeta:                     metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
 		ObjectMeta:                   metav1.ObjectMeta{Name: defaultServiceAccount, Namespace: ns},
 		AutomountServiceAccountToken: &automount,
 	})
+	return err
 }
 
 func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Context, ws *v1.Workspace, ns string) error {
-	// Pre-0.18 releases bound the static platform client via "<sa>-admin"; that
-	// binding is now merged into workspace-platform-managers, so drop the legacy
-	// copy on upgrade or it would keep granting workspace-admin after suspend.
-	if legacy := strings.TrimSpace(r.PlatformClientSA); legacy != "" {
-		legacyRB := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: legacy + "-admin", Namespace: ns}}
-		if _, err := deleteIfPresentInCache(ctx, r.Client, legacyRB); err != nil {
-			return err
-		}
-	}
 	subjects, err := r.activePlatformSubjects(ctx)
 	if err != nil {
 		return err
@@ -75,7 +73,7 @@ func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Contex
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      naming.PlatformManagersRoleBindingName,
 			Namespace: ns,
-			Labels:    workspaceLabels(ws),
+			Labels:    r.workspaceLabels(ws),
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
@@ -98,7 +96,7 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 			if !apierrors.IsNotFound(err) {
 				return nil, err
 			}
-		} else if lErr := r.apiReader().List(ctx, saList,
+		} else if lErr := r.List(ctx, saList,
 			client.InNamespace(managersNS),
 			client.MatchingLabels{
 				naming.LabelManagedBy:    naming.ManagedBy,
@@ -109,7 +107,7 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 		}
 	}
 
-	subjects := make([]rbacv1.Subject, 0, len(saList.Items)+1)
+	subjects := make([]rbacv1.Subject, 0, len(saList.Items))
 	for i := range saList.Items {
 		sa := &saList.Items[i]
 		if sa.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
@@ -125,25 +123,6 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 		})
 	}
 
-	if legacyName := strings.TrimSpace(r.PlatformClientSA); legacyName != "" {
-		legacyNS := strings.TrimSpace(r.PlatformClientNamespace)
-		if legacyNS == "" {
-			legacyNS = r.platformNamespace()
-		}
-		legacySA := &corev1.ServiceAccount{}
-		err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: legacyNS, Name: legacyName}, legacySA)
-		if err == nil && legacySA.DeletionTimestamp.IsZero() &&
-			legacySA.Annotations[naming.AnnotationSuspended] != valueTrue {
-			subjects = append(subjects, rbacv1.Subject{
-				Kind:      rbacv1.ServiceAccountKind,
-				Name:      legacyName,
-				Namespace: legacyNS,
-			})
-		} else if err != nil && !apierrors.IsNotFound(err) {
-			return nil, err
-		}
-	}
-
 	slices.SortFunc(subjects, func(a, b rbacv1.Subject) int {
 		if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
 			return c
@@ -156,8 +135,45 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 	return subjects, nil
 }
 
+// setTier2ServiceAccountsFrozen marks or clears AnnotationAccessFrozen on managed
+// Tier 2 ServiceAccounts in accountsNamespace referenced by subjects (best-effort).
+func (r *WorkspaceReconciler) setTier2ServiceAccountsFrozen(
+	ctx context.Context, subjects []rbacv1.Subject, frozen bool,
+) {
+	accountsNS := r.accountsNamespace()
+	reader := r.apiReader()
+	for _, sub := range subjects {
+		if sub.Kind != rbacv1.ServiceAccountKind || sub.Namespace != accountsNS || sub.Name == "" {
+			continue
+		}
+		sa := &corev1.ServiceAccount{}
+		if err := reader.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: sub.Name}, sa); err != nil {
+			continue
+		}
+		if sa.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
+			sa.Labels[naming.LabelIdentityTier] != naming.IdentityTierTenant {
+			continue
+		}
+		currentlyFrozen := sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue
+		if currentlyFrozen == frozen {
+			continue
+		}
+		orig := sa.DeepCopy()
+		if frozen {
+			if sa.Annotations == nil {
+				sa.Annotations = map[string]string{}
+			}
+			sa.Annotations[naming.AnnotationAccessFrozen] = valueTrue
+		} else {
+			delete(sa.Annotations, naming.AnnotationAccessFrozen)
+		}
+		_ = r.Patch(ctx, sa, client.MergeFrom(orig))
+	}
+}
+
 // reconcileRoleBindingLifecycle enforces per-RoleBinding workspace.scclabs.dev/expires-at TTLs
-// and freezes tenant RoleBindings when an expired Workspace sets lifecycle.freezeAccessOnExpiry=true.
+// and reversibly freezes/restores tenant RoleBindings when an expired Workspace sets
+// lifecycle.freezeAccessOnExpiry=true (B11).
 func (r *WorkspaceReconciler) reconcileRoleBindingLifecycle(
 	ctx context.Context, ws *v1.Workspace, ns string, accessFrozen bool,
 ) (time.Duration, error) {
@@ -179,13 +195,57 @@ func (r *WorkspaceReconciler) reconcileRoleBindingLifecycle(
 			continue
 		}
 		if accessFrozen {
-			if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+			if rb.Annotations[naming.AnnotationAccessFrozen] == valueTrue && len(rb.Subjects) == 0 {
+				continue
+			}
+			orig := rb.DeepCopy()
+			if rb.Annotations == nil {
+				rb.Annotations = map[string]string{}
+			}
+			origSubjects := rb.Subjects
+			if rb.Annotations[naming.AnnotationFrozenRoleRef] == "" {
+				snap := frozenRoleBindingSnapshot{
+					RoleRef:  rb.RoleRef,
+					Subjects: rb.Subjects,
+				}
+				raw, err := json.Marshal(snap)
+				if err != nil {
+					return 0, err
+				}
+				rb.Annotations[naming.AnnotationFrozenRoleRef] = string(raw)
+			}
+			rb.Annotations[naming.AnnotationAccessFrozen] = valueTrue
+			rb.Subjects = nil
+			if err := r.Patch(ctx, rb, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
 				return 0, err
 			}
+			r.setTier2ServiceAccountsFrozen(ctx, origSubjects, true)
 			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessFrozen", "Freeze",
-				"Removed tenant RoleBinding %s/%s due to Workspace expiry", ns, rb.Name)
+				"Froze tenant RoleBinding %s/%s due to Workspace expiry", ns, rb.Name)
 			continue
 		}
+
+		// Restore RoleBinding if it was previously frozen by Workspace expiry and expiresAt was extended.
+		if rb.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+			orig := rb.DeepCopy()
+			var restoredSubjects []rbacv1.Subject
+			if raw := rb.Annotations[naming.AnnotationFrozenRoleRef]; raw != "" {
+				var snap frozenRoleBindingSnapshot
+				if err := json.Unmarshal([]byte(raw), &snap); err == nil {
+					restoredSubjects = snap.Subjects
+					rb.Subjects = snap.Subjects
+				}
+			}
+			delete(rb.Annotations, naming.AnnotationAccessFrozen)
+			delete(rb.Annotations, naming.AnnotationFrozenRoleRef)
+			if err := r.Patch(ctx, rb, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
+				return 0, err
+			}
+			r.setTier2ServiceAccountsFrozen(ctx, restoredSubjects, false)
+			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessRestored", "Unfreeze",
+				"Restored tenant RoleBinding %s/%s after Workspace expiry cleared", ns, rb.Name)
+		}
+
 		expRaw := strings.TrimSpace(rb.Annotations[naming.AnnotationExpiresAt])
 		if expRaw == "" {
 			continue
@@ -245,18 +305,6 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 			return err
 		}
 	}
-	// Clean up legacy unlabelled tenant-<ws> ServiceAccount if it belongs to this workspace.
-	legacySAName := naming.LegacyTenantServiceAccountName(ws.Name)
-	legacySA := &corev1.ServiceAccount{}
-	if err := reader.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: legacySAName}, legacySA); err == nil {
-		if owner := legacySA.Labels[naming.LabelWorkspace]; owner == "" || owner == ws.Name {
-			if delErr := deleteSA(legacySA); delErr != nil {
-				return delErr
-			}
-		}
-	} else if !apierrors.IsNotFound(err) {
-		return err
-	}
 
 	// Never touch RoleBindings inside reserved namespaces or namespaces not owned by ws.
 	if naming.IsReservedNamespace(ns, r.platformNamespace(), accountsNS, r.managersNamespace()) {
@@ -273,18 +321,9 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 		return nil
 	}
 
-	knownRBs := []string{
-		naming.PlatformManagersRoleBindingName,
-		naming.LegacyTenantRoleBindingName(ws.Name),
-	}
-	if legacySA := strings.TrimSpace(r.PlatformClientSA); legacySA != "" {
-		knownRBs = append(knownRBs, legacySA+"-admin")
-	}
-	for _, rbName := range knownRBs {
-		rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: rbName, Namespace: ns}}
-		if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
+	pmRB := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: naming.PlatformManagersRoleBindingName, Namespace: ns}}
+	if err := r.Delete(ctx, pmRB); err != nil && !apierrors.IsNotFound(err) {
+		return err
 	}
 
 	rbList := &rbacv1.RoleBindingList{}

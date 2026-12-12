@@ -33,7 +33,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -44,27 +43,7 @@ import (
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
-type fakeWSReader struct {
-	items map[string]*v1.Workspace
-}
-
-func (f *fakeWSReader) GetWorkspace(_ context.Context, name string) (*v1.Workspace, error) {
-	ws, ok := f.items[name]
-	if !ok {
-		return nil, apierrors.NewNotFound(schema.GroupResource{Group: v1.GroupVersion.Group, Resource: "workspaces"}, name)
-	}
-	return ws.DeepCopy(), nil
-}
-
-func (f *fakeWSReader) ListWorkspaces(_ context.Context) (*v1.WorkspaceList, error) {
-	list := &v1.WorkspaceList{}
-	for _, ws := range f.items {
-		list.Items = append(list.Items, *ws.DeepCopy())
-	}
-	return list, nil
-}
-
-func newTestService(t *testing.T, objs ...runtime.Object) (*Service, *fake.Clientset, *fakeWSReader, *bytes.Buffer, *bytes.Buffer) {
+func newTestService(t *testing.T, objs ...runtime.Object) (*Service, *fake.Clientset, *fakeCoreClient, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
 	accNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -103,7 +82,7 @@ func newTestService(t *testing.T, objs ...runtime.Object) (*Service, *fake.Clien
 				exp = *tr.Spec.ExpirationSeconds
 			}
 			tr.Status.Token = fmt.Sprintf("jwt-token-%d", uidSeq.Add(1))
-			tr.Status.ExpirationTimestamp = metav1.NewTime(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC).Add(time.Duration(exp) * time.Second))
+			tr.Status.ExpirationTimestamp = metav1.NewTime(time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC).Add(time.Duration(exp) * time.Second))
 			return true, tr, nil
 		}
 		sa := ca.GetObject().(*corev1.ServiceAccount)
@@ -120,27 +99,23 @@ func newTestService(t *testing.T, objs ...runtime.Object) (*Service, *fake.Clien
 		}, nil
 	})
 
-	wsReader := &fakeWSReader{
-		items: map[string]*v1.Workspace{
-			"team-llm": {
-				ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
-				Status: v1.WorkspaceStatus{
-					Namespace: "team-llm",
-					Conditions: []metav1.Condition{{
-						Type:   v1.ConditionNamespace,
-						Status: metav1.ConditionTrue,
-					}},
-				},
-			},
+	coreClient := newFakeCoreClient(&v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-llm"},
+		Status: v1.WorkspaceStatus{
+			Namespace: "team-llm",
+			Conditions: []metav1.Condition{{
+				Type:   v1.ConditionNamespace,
+				Status: metav1.ConditionTrue,
+			}},
 		},
-	}
+	})
 
 	outBuf := &bytes.Buffer{}
 	errBuf := &bytes.Buffer{}
 	svc := &Service{
 		Clients: &Clients{
 			Kube: kube,
-			WS:   wsReader,
+			Core: coreClient,
 			Endpoint: ClusterEndpoint{
 				ClusterName: "bz1-dev1",
 				Server:      "https://api.bz1-dev1.example.com:6443",
@@ -156,7 +131,7 @@ func newTestService(t *testing.T, objs ...runtime.Object) (*Service, *fake.Clien
 		PollInterval:    5 * time.Millisecond,
 		ConvergeTimeout: 50 * time.Millisecond,
 	}
-	return svc, kube, wsReader, outBuf, errBuf
+	return svc, kube, coreClient, outBuf, errBuf
 }
 
 func TestExtractClusterEndpointUsesSelectedContext(t *testing.T) {
@@ -310,16 +285,9 @@ func TestPlatformLifecycleRevokeSuspendResume(t *testing.T) {
 	}
 }
 
-func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
+func TestAccessLifecycleSetRoleAndExec(t *testing.T) {
 	ctx := context.Background()
-	legacySA := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "tenant-team-llm",
-			Namespace: "workspace-accounts",
-			UID:       "legacy-uid-42",
-		},
-	}
-	svc, kube, wsReader, outBuf, _ := newTestService(t, legacySA)
+	svc, kube, coreClient, outBuf, _ := newTestService(t)
 
 	// Invalid role rejected.
 	if err := svc.CreateAccess(ctx, AccessCreateOptions{Subject: "alice", Workspace: "team-llm", Role: "superadmin"}); err == nil {
@@ -415,24 +383,8 @@ func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
 		t.Fatalf("expected view RoleBinding restored on resume, got rb=%+v err=%v", rbResumed, err)
 	}
 
-	// Adopt legacy tenant-team-llm without rotating UID.
-	outBuf.Reset()
-	if err := svc.AdoptLegacyAccess(ctx, "team-llm", true); err != nil {
-		t.Fatalf("AdoptLegacyAccess dry-run: %v", err)
-	}
-	if !strings.Contains(outBuf.String(), "[dry-run] adopt workspace-accounts/tenant-team-llm") {
-		t.Fatalf("unexpected dry-run output: %q", outBuf.String())
-	}
-	if err := svc.AdoptLegacyAccess(ctx, "team-llm", false); err != nil {
-		t.Fatalf("AdoptLegacyAccess: %v", err)
-	}
-	adoptedSA, _ := kube.CoreV1().ServiceAccounts("workspace-accounts").Get(ctx, "tenant-team-llm", metav1.GetOptions{})
-	if adoptedSA.UID != "legacy-uid-42" || adoptedSA.Labels[naming.LabelWorkspace] != "team-llm" {
-		t.Fatalf("expected legacy SA adopted in-place preserving UID, got %+v", adoptedSA)
-	}
-
 	// Namespace resolution invariant rejects conflicted Workspace pointing to kube-system.
-	wsReader.items["evil"] = &v1.Workspace{
+	coreClient.workspaces.put("evil", &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "evil"},
 		Status: v1.WorkspaceStatus{
 			Namespace: "kube-system",
@@ -442,7 +394,7 @@ func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
 				Reason: "NamespaceConflict",
 			}},
 		},
-	}
+	})
 	if _, _, err := svc.ResolveWorkspaceNamespace(ctx, "evil"); err == nil {
 		t.Fatal("expected NamespaceConflict Workspace to be rejected")
 	}

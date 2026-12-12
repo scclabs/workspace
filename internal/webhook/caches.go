@@ -190,6 +190,7 @@ func (c *shardedLRUCache[K, V]) entryCount() int {
 type pvcMaskCacheKey struct {
 	namespace string
 	claimName string
+	uid       types.UID
 	rulesKey  string
 }
 
@@ -197,6 +198,7 @@ func (k pvcMaskCacheKey) shard() int {
 	h := newWebhookShardHasher()
 	h.write(k.namespace)
 	h.write(k.claimName)
+	h.write(string(k.uid))
 	h.write(k.rulesKey)
 	return h.shard()
 }

@@ -32,8 +32,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/pkg/capacity"
-	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -105,13 +105,13 @@ func TestQueueImprovementsSharedCQDefaultSpotOffAndStrategies(t *testing.T) {
 		t.Fatalf("expected spot FairSharingWeight=1 (< ondemand 10), got %v", byName[naming.SpotQueueName].FairSharingWeight)
 	}
 
-	// Verify kf.ClusterQueue projects StrictFIFO and real CPU/Memory quota on cpu flavor.
-	resCQ := kf.ClusterQueue(kf.ClusterQueueOptions{
+	// Verify kueue.ClusterQueue projects StrictFIFO and real CPU/Memory quota on cpu flavor.
+	resCQ := kueue.ClusterQueue(kueue.ClusterQueueOptions{
 		Namespace:        "team-custom",
 		QueueName:        naming.ReservedQueueName,
 		Cohort:           naming.RootCohort,
 		QueueingStrategy: byName[naming.ReservedQueueName].QueueingStrategy,
-		Flavors: []kf.FlavorQuota{{
+		Flavors: []kueue.FlavorQuota{{
 			Name:          naming.GPUModelCPU,
 			NominalCPU:    "32",
 			NominalMemory: "128Gi",
@@ -129,18 +129,18 @@ func TestApplyLocalQueueRecreatesOnClusterQueueSwitch(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(s).Build()
 	ctx := context.Background()
 
-	lqShared := kf.LocalQueueForClusterQueue("team-a", naming.OndemandQueueName, naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName), nil)
-	if err := applyLocalQueue(ctx, c, lqShared); err != nil {
-		t.Fatalf("initial applyLocalQueue: %v", err)
+	lqShared := kueue.LocalQueueForClusterQueue("team-a", naming.OndemandQueueName, naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName), nil)
+	if requeue, err := applyLocalQueue(ctx, c, lqShared); err != nil || requeue {
+		t.Fatalf("initial applyLocalQueue: requeue=%v err=%v", requeue, err)
 	}
 
-	lqDedicated := kf.LocalQueueForClusterQueue("team-a", naming.OndemandQueueName, naming.QueueClusterQueue("team-a", naming.OndemandQueueName), nil)
-	if err := applyLocalQueue(ctx, c, lqDedicated); err != nil {
-		t.Fatalf("switch applyLocalQueue: %v", err)
+	lqDedicated := kueue.LocalQueueForClusterQueue("team-a", naming.OndemandQueueName, naming.QueueClusterQueue("team-a", naming.OndemandQueueName), nil)
+	if requeue, err := applyLocalQueue(ctx, c, lqDedicated); err != nil || requeue {
+		t.Fatalf("switch applyLocalQueue: requeue=%v err=%v", requeue, err)
 	}
 
 	got := &unstructured.Unstructured{}
-	got.SetGroupVersionKind(kf.LocalQueueGVK)
+	got.SetGroupVersionKind(kueue.LocalQueueGVK)
 	if err := c.Get(ctx, client.ObjectKey{Namespace: "team-a", Name: naming.OndemandQueueName}, got); err != nil {
 		t.Fatalf("get LocalQueue after switch: %v", err)
 	}
@@ -193,7 +193,7 @@ func TestWorkloadAccountingReconcilerLifecycle(t *testing.T) {
 			},
 		},
 	}}
-	wl.SetGroupVersionKind(kf.WorkloadGVK)
+	wl.SetGroupVersionKind(kueue.WorkloadGVK)
 
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, wl).Build()
 	r := &WorkloadAccountingReconciler{
@@ -234,15 +234,15 @@ func TestWorkloadAccountingReconcilerLifecycle(t *testing.T) {
 	if len(r.active) != 0 {
 		t.Fatalf("expected 0 active sessions after finish, got %d", len(r.active))
 	}
-	if len(r.recorded) != 1 {
-		t.Fatalf("expected 1 recorded completion entry, got %d", len(r.recorded))
+	if r.recorded.count() != 1 {
+		t.Fatalf("expected 1 recorded completion entry, got %d", r.recorded.count())
 	}
 
 	// 3. Reconciling the same finished Workload again is deduplicated.
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("reconcile finished duplicate: %v", err)
 	}
-	if len(r.recorded) != 1 {
-		t.Fatalf("expected deduplicated recorded map size 1, got %d", len(r.recorded))
+	if r.recorded.count() != 1 {
+		t.Fatalf("expected deduplicated recorded ring size 1, got %d", r.recorded.count())
 	}
 }

@@ -61,10 +61,17 @@ func BenchmarkPodMutator_Handle_Create(b *testing.B) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-bench",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "team-bench",
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelDefaultQueue:        "ondemand",
-				naming.LabelDefaultInstanceType: "h800-1x",
+				naming.LabelWorkspace:     "team-bench",
+				naming.LabelWebhookMutate: "true",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-bench"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        "ondemand",
+				DefaultInstanceType: "h800-1x",
 			},
 		},
 	}
@@ -77,7 +84,7 @@ func BenchmarkPodMutator_Handle_Create(b *testing.B) {
 			Memory:   resource.MustParse("64Gi"),
 		},
 	}
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build()
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it).Build()
 	mutator := &PodMutator{
 		Client:       cl,
 		Decoder:      admission.NewDecoder(s),
@@ -127,10 +134,17 @@ func BenchmarkWorkloadMutator_Handle_Update(b *testing.B) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-bench",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "team-bench",
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelDefaultQueue:        "ondemand",
-				naming.LabelDefaultInstanceType: "h800-1x",
+				naming.LabelWorkspace:     "team-bench",
+				naming.LabelWebhookMutate: "true",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-bench"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        "ondemand",
+				DefaultInstanceType: "h800-1x",
 			},
 		},
 	}
@@ -143,7 +157,7 @@ func BenchmarkWorkloadMutator_Handle_Update(b *testing.B) {
 			Memory:   resource.MustParse("64Gi"),
 		},
 	}
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, it).Build()
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, it).Build()
 	mutator := &WorkloadMutator{
 		Client:       cl,
 		KueueEnabled: true,
@@ -284,9 +298,9 @@ func BenchmarkPodUpperBoundResources(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		gpu, nvGPU, cpu, mem, err := podUpperBoundResources(spec)
-		if err != nil || gpu != 2 || nvGPU != 2 || cpu <= 0 || mem <= 0 {
-			b.Fatalf("unexpected result gpu=%d nvGPU=%d cpu=%d mem=%d err=%v", gpu, nvGPU, cpu, mem, err)
+		bounds, err := podUpperBoundResourcesWithExtra(spec, nil)
+		if err != nil || bounds.gpu != 2 || bounds.nvidiaGPU != 2 || bounds.milliCPU <= 0 || bounds.memBytes <= 0 {
+			b.Fatalf("unexpected result bounds=%+v err=%v", bounds, err)
 		}
 	}
 }
@@ -297,6 +311,7 @@ func BenchmarkPodUpperBoundResources(b *testing.B) {
 type inMemoryCatalogReader struct {
 	client.Reader
 	namespaces    map[string]*corev1.Namespace
+	workspaces    map[string]*v1.Workspace
 	instanceTypes map[string]*v1.InstanceType
 }
 
@@ -308,6 +323,12 @@ func (r *inMemoryCatalogReader) Get(ctx context.Context, key client.ObjectKey, o
 			return nil
 		}
 		return errors.NewNotFound(schema.GroupResource{Resource: "namespaces"}, key.Name)
+	case *v1.Workspace:
+		if ws, ok := r.workspaces[key.Name]; ok {
+			ws.DeepCopyInto(out)
+			return nil
+		}
+		return errors.NewNotFound(schema.GroupResource{Group: v1.GroupVersion.Group, Resource: "workspaces"}, key.Name)
 	case *v1.InstanceType:
 		if it, ok := r.instanceTypes[key.Name]; ok {
 			it.DeepCopyInto(out)
@@ -326,10 +347,17 @@ func newBenchCatalogFixtures() (*corev1.Namespace, *v1.InstanceType, *inMemoryCa
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-bench",
 			Labels: map[string]string{
-				naming.LabelWorkspace:           "team-bench",
-				naming.LabelWebhookMutate:       "true",
-				naming.LabelDefaultQueue:        "ondemand",
-				naming.LabelDefaultInstanceType: "h800-1x",
+				naming.LabelWorkspace:     "team-bench",
+				naming.LabelWebhookMutate: "true",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-bench"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue:        "ondemand",
+				DefaultInstanceType: "h800-1x",
 			},
 		},
 	}
@@ -344,6 +372,7 @@ func newBenchCatalogFixtures() (*corev1.Namespace, *v1.InstanceType, *inMemoryCa
 	}
 	cat := &inMemoryCatalogReader{
 		namespaces:    map[string]*corev1.Namespace{ns.Name: ns},
+		workspaces:    map[string]*v1.Workspace{ws.Name: ws},
 		instanceTypes: map[string]*v1.InstanceType{it.Name: it},
 	}
 	return ns, it, cat
@@ -535,6 +564,9 @@ func BenchmarkWorkloadMutator_Handle_Update_JobSet(b *testing.B) {
 											map[string]any{
 												"name":  "metrics",
 												"image": "prom/node-exporter:v1.8",
+												"env": []any{
+													map[string]any{"name": "NVIDIA_VISIBLE_DEVICES", "value": "void"},
+												},
 												"resources": map[string]any{
 													"requests": map[string]string{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "1Gi"},
 													"limits":   map[string]string{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "1Gi"},
