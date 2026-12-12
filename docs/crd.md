@@ -135,7 +135,7 @@ spec:
   compute:
     defaultQueue: ondemand          # 默认注入队列：reserved | ondemand | spot
     # defaultInstanceType: ""       # 可选兜底规格；同步到 Namespace 标签供 Webhook 读取
-    instanceTypePolicy: Strict      # Strict（默认）| Optional（纳管存量 NS 默认 Optional）
+    instanceTypePolicy: Optional    # Optional（默认）| Strict
     cohort: dept-llm                # 可选；挂入部门中间 Kueue Cohort（父级为 root-gpu-pool）
     fairSharingWeight: 2            # 可选（1..10000）；Kueue Cohort 内 Fair Sharing 权重
     maxExecutionTime: 72h           # 可选（≥1s）；未单设队列上限时的兜底默认与上限最大执行时长

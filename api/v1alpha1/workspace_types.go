@@ -214,8 +214,7 @@ type WorkspaceComputeSpec struct {
 	DefaultInstanceType string `json:"defaultInstanceType,omitempty"`
 	// instanceTypePolicy controls whether workloads in this workspace must resolve an
 	// InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
-	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict",
-	// or "Optional" when adoptExistingNamespace is true).
+	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Optional").
 	// +optional
 	InstanceTypePolicy InstanceTypePolicy `json:"instanceTypePolicy,omitempty"`
 	// fairSharingWeight optionally sets the Kueue FairSharing weight for this workspace's

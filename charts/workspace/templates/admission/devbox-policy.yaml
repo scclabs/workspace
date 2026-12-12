@@ -1,5 +1,6 @@
 {{- if eq (include "workspace.requireDevBoxPolicy" .) "true" }}
 {{- $adm := .Values.admissionPolicy | default dict }}
+{{- $defaultITPolicy := (((.Values.platform | default dict).config | default dict).instanceTypes | default dict).defaultPolicy | default "Optional" }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "devbox-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
@@ -39,16 +40,14 @@ spec:
   - name: instanceTypeOptional
     expression: >-
       has(namespaceObject.metadata.labels) &&
-      namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Strict') == 'Optional'
+      namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('{{ $defaultITPolicy }}') == 'Optional'
   - name: hasInstanceType
     expression: >-
-      (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
-      (has(object.metadata.annotations) && object.metadata.annotations[?'workspace.scclabs.dev/instance-type'].orValue('') != '')
+      has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != ''
   - name: hadInstanceType
     expression: >-
-      !variables.isCreate && (
-      (has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
-      (has(oldObject.metadata.annotations) && oldObject.metadata.annotations[?'workspace.scclabs.dev/instance-type'].orValue('') != ''))
+      !variables.isCreate &&
+      has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != ''
   - name: hasQueue
     expression: >-
       has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''
@@ -65,7 +64,7 @@ spec:
   {{- end }}
   validations:
   - expression: "variables.instanceTypeOptional || variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
-    message: "DevBox must specify workspace.scclabs.dev/instance-type in metadata.labels or metadata.annotations"
+    message: "DevBox must specify workspace.scclabs.dev/instance-type in metadata.labels"
     reason: Invalid
   - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
     message: "DevBox must specify kueue.x-k8s.io/queue-name in metadata.labels"

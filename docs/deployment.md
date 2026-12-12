@@ -218,7 +218,7 @@ gpu:
   resourceNames: []               # 可选：额外识别的多厂商 GPU 扩展资源名，如 ["amd.com/gpu", "huawei.com/Ascend910"]
   allowMIGInstanceTypes: false    # 可选：允许 Webhook 依据管理员预置 MIG InstanceType 注入 nvidia.com/mig-* 并签发 mig-granted 印章
 instanceTypes:
-  defaultPolicy: Strict           # Strict（默认）| Optional
+  defaultPolicy: Optional         # Optional（默认）| Strict
   reserved:
     cpu: "2"                      # 自动切片时每节点预留
     memory: 16Gi

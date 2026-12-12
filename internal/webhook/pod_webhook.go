@@ -587,7 +587,7 @@ func applyTenantPodBaseline(pod *corev1.Pod, trusted bool, cfg *platform.Config)
 }
 
 func resolvePodInstanceTypeName(pod *corev1.Pod, defaultIT string, trusted bool, changed *bool) string {
-	itName := instanceTypeFromMeta(pod.Labels, pod.Annotations)
+	itName := instanceTypeFromLabels(pod.Labels)
 	if itName == "" && defaultIT != "" &&
 		(!trusted || !isPlatformServingControllerPod(pod.OwnerReferences)) {
 		itName = defaultIT
@@ -662,7 +662,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	}
 	if !isOptionalInstanceType(nsObj, cfg) {
 		return admission.Denied(fmt.Sprintf(
-			"pod must specify %s in labels or annotations",
+			"pod must specify %s in labels",
 			naming.LabelInstanceType,
 		)), reasonInstanceTypeMissing
 	}
@@ -996,11 +996,8 @@ func isPlatformServingControllerPod(refs []metav1.OwnerReference) bool {
 	return false
 }
 
-func instanceTypeFromMeta(labels, annotations map[string]string) string {
-	if v := labels[naming.LabelInstanceType]; v != "" {
-		return v
-	}
-	return annotations[naming.LabelInstanceType]
+func instanceTypeFromLabels(labels map[string]string) string {
+	return labels[naming.LabelInstanceType]
 }
 
 func parseRDMARequest(labels, annotations map[string]string) (bool, error) {

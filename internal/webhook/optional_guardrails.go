@@ -76,7 +76,10 @@ func isOptionalInstanceType(ns *corev1.Namespace, cfg *platform.Config) bool {
 	if ns != nil && ns.Labels[naming.LabelInstanceTypePolicy] != "" {
 		return ns.Labels[naming.LabelInstanceTypePolicy] == string(v1.InstanceTypePolicyOptional)
 	}
-	return cfg != nil && cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyOptional)
+	if cfg != nil && cfg.InstanceTypes.DefaultPolicy != "" {
+		return cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyOptional)
+	}
+	return true
 }
 
 func isForbiddenNVIDIAEnvName(name string) bool {

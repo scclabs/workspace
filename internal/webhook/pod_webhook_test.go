@@ -57,7 +57,13 @@ func testScheme(t *testing.T) *runtime.Scheme {
 func TestPodMutator(t *testing.T) {
 	s := testScheme(t)
 	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-a",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-a",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
 	}
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
@@ -384,7 +390,13 @@ func TestPodMutatorSkipsCompanionBuildNamespace(t *testing.T) {
 func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 	s := testScheme(t)
 	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-a",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-a",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
 	}
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
@@ -415,6 +427,19 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 	})
 	if respNoIT.Allowed {
 		t.Fatal("expected pod without instance-type to be denied")
+	}
+
+	// InstanceType in annotations only is ignored and denied in Strict mode.
+	podAnnOnly := podNoIT.DeepCopy()
+	podAnnOnly.Annotations = map[string]string{naming.LabelInstanceType: "cpu-4c16g"}
+	rawAnnOnly, _ := json.Marshal(podAnnOnly)
+	if respAnnOnly := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-a",
+			Object:    runtime.RawExtension{Raw: rawAnnOnly},
+		},
+	}); respAnnOnly.Allowed {
+		t.Fatal("expected pod with instance-type only in annotations to be denied in Strict mode")
 	}
 
 	// Helper pod from trusted devbox controller is exempt from instance-type requirement,
@@ -873,7 +898,13 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 func TestPodMutatorSecurityHardening(t *testing.T) {
 	s := testScheme(t)
 	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "team-a", Labels: map[string]string{naming.LabelWorkspace: "team-a"}},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-a",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-a",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+			},
+		},
 	}
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-a"},
@@ -2061,6 +2092,66 @@ func (r *countingGetReader) Get(ctx context.Context, key client.ObjectKey, obj c
 		r.onGet()
 	}
 	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestPodMutatorDefaultsToOptionalAndIgnoresInstanceTypeAnnotation(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "team-default-opt",
+			Labels: map[string]string{naming.LabelWorkspace: "team-default-opt"},
+		},
+	}
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-8c32g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("8"),
+			Memory: resource.MustParse("32Gi"),
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU).Build()
+	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+
+	// Pod without instance-type label (only annotation) is allowed under default Optional policy
+	// and keeps its native resources instead of being overwritten by cpu-8c32g.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "native-ann-pod",
+			Namespace:   "team-default-opt",
+			Annotations: map[string]string{naming.LabelInstanceType: "cpu-8c32g"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "app",
+				Image: "ubuntu:24.04",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("2Gi"),
+					},
+				},
+			}},
+		},
+	}
+	raw, _ := json.Marshal(pod)
+	resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-default-opt",
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if !resp.Allowed {
+		t.Fatalf("expected pod in default Optional namespace to be allowed, got denied: %v", resp.Result)
+	}
+	for _, p := range resp.Patches {
+		if strings.HasPrefix(p.Path, "/spec/containers/0/resources") {
+			t.Fatalf("expected annotation instance-type to be ignored and native resources untouched, got patch %+v", p)
+		}
+	}
 }
 
 func FuzzBuildPodJSONPatch(f *testing.F) {
