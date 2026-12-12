@@ -1,4 +1,5 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
+{{- $defaultITPolicy := (((.Values.platform | default dict).config | default dict).instanceTypes | default dict).defaultPolicy | default "Optional" }}
 {{- if $adm.enforceTenantSecurityPolicy }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "tenant-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
@@ -141,7 +142,7 @@ spec:
   - name: instanceTypeOptional
     expression: >-
       has(namespaceObject.metadata.labels) &&
-      namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Strict') == 'Optional'
+      namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('{{ $defaultITPolicy }}') == 'Optional'
   - name: nsWebhookMutated
     expression: >-
       has(namespaceObject.metadata.labels) && (
@@ -166,13 +167,11 @@ spec:
   {{- end }}
   - name: hasInstanceType
     expression: >-
-      (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
-      (has(object.metadata.annotations) && object.metadata.annotations[?'workspace.scclabs.dev/instance-type'].orValue('') != '')
+      has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != ''
   - name: hadInstanceType
     expression: >-
-      !variables.isCreate && (
-      (has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != '') ||
-      (has(oldObject.metadata.annotations) && oldObject.metadata.annotations[?'workspace.scclabs.dev/instance-type'].orValue('') != ''))
+      !variables.isCreate &&
+      has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != ''
   - name: rdmaRequested
     expression: >-
       (has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/rdma'].orValue('') == 'true') ||

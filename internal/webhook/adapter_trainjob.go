@@ -114,14 +114,14 @@ func (m *WorkloadMutator) mutateTrainJob(ctx context.Context, wctx *workloadMuta
 	if err != nil {
 		return false, false, err
 	}
-	itName := instanceTypeFromMeta(topLabels, topAnns)
+	itName := instanceTypeFromLabels(topLabels)
 	if itName == "" {
 		itName = wctx.defaultIT
 	}
 	if itName == "" {
 		if !wctx.optionalIT {
 			if !wctx.trusted {
-				return false, false, denyErr(reasonInstanceTypeMissing, "TrainJob must specify %s in labels or annotations", naming.LabelInstanceType)
+				return false, false, denyErr(reasonInstanceTypeMissing, "TrainJob must specify %s in labels", naming.LabelInstanceType)
 			}
 			return false, rdmaRequested, nil
 		}

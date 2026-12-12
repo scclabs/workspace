@@ -28,7 +28,7 @@ func TestDefaults(t *testing.T) {
 		c.Gateway.DedicatedNamespaceLabel != DefaultDedicatedNamespaceLabel {
 		t.Errorf("default gateway labels = %+v", c.Gateway)
 	}
-	if c.InstanceTypes.DefaultPolicy != "Strict" ||
+	if c.InstanceTypes.DefaultPolicy != "Optional" ||
 		c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
 		c.InstanceTypes.IncludeCPUModelInName || c.InstanceTypes.RDMA.Mode != "IB" {
 		t.Errorf("defaults: %+v", c.InstanceTypes)

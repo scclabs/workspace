@@ -262,10 +262,10 @@ func effectiveInstanceTypePolicy(ws *v1.Workspace, cfg *platform.Config) v1.Inst
 	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.InstanceTypePolicy != "" {
 		return ws.Spec.Compute.InstanceTypePolicy
 	}
-	if cfg != nil && cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyOptional) {
-		return v1.InstanceTypePolicyOptional
+	if cfg != nil && cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyStrict) {
+		return v1.InstanceTypePolicyStrict
 	}
-	return v1.InstanceTypePolicyStrict
+	return v1.InstanceTypePolicyOptional
 }
 
 var workspaceConditionalNamespaceLabels = []string{
@@ -395,10 +395,9 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 	maps.Copy(labels, workspaceLabels(ws))
 	instanceTypePolicy := effectiveInstanceTypePolicy(ws, cfg)
 	if adopted && (ws.Spec.Compute == nil || ws.Spec.Compute.InstanceTypePolicy == "") {
-		// An adopted Namespace already runs third-party workloads. security-policy=enforce
-		// treats a missing instance-type-policy as Strict, which would reject every Pod that
-		// does not declare an InstanceType, so adoption defaults to Optional unless the
-		// Workspace explicitly asks for Strict.
+		// An adopted Namespace already runs third-party workloads, so adoption always
+		// defaults to Optional even if the cluster platform config sets defaultPolicy=Strict,
+		// unless the Workspace explicitly asks for Strict.
 		instanceTypePolicy = v1.InstanceTypePolicyOptional
 	}
 	labels[naming.LabelInstanceTypePolicy] = string(instanceTypePolicy)

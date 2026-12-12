@@ -1130,7 +1130,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *w
 		if wctx.protectedExistingMarker {
 			return false, topRDMA, nil
 		}
-		if wctx.defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
+		if wctx.defaultIT != "" && instanceTypeFromLabels(topLabels) == "" {
 			if wctx.env.Metadata.Labels == nil {
 				wctx.env.Metadata.Labels = map[string]string{}
 			}
@@ -1205,11 +1205,11 @@ func (m *WorkloadMutator) validateTenantTemplate(
 	return validatePodSecretAndEnvRefs(ctx, m.secretReader(), m.Client, namespace, podSpec)
 }
 
-func resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns map[string]string, defaultIT string) string {
-	if itName := instanceTypeFromMeta(tmplLabels, tmplAnns); itName != "" {
+func resolveTemplateInstanceType(tmplLabels, topLabels map[string]string, defaultIT string) string {
+	if itName := instanceTypeFromLabels(tmplLabels); itName != "" {
 		return itName
 	}
-	if itName := instanceTypeFromMeta(topLabels, topAnns); itName != "" {
+	if itName := instanceTypeFromLabels(topLabels); itName != "" {
 		return itName
 	}
 	return defaultIT
@@ -1338,7 +1338,7 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		return false, false, qErr
 	}
 
-	itName := resolveTemplateInstanceType(tmplLabels, tmplAnns, topLabels, topAnns, wctx.defaultIT)
+	itName := resolveTemplateInstanceType(tmplLabels, topLabels, wctx.defaultIT)
 	if itName == "" {
 		return m.mutatePodTemplateWithoutInstanceType(
 			ctx, wctx, entry, podSpec, &origSpec, ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable,
@@ -1443,7 +1443,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 	}
 	if !wctx.optionalIT {
 		if !wctx.trusted {
-			return false, false, denyErr(reasonInstanceTypeMissing, "workload must specify %s in labels or annotations", naming.LabelInstanceType)
+			return false, false, denyErr(reasonInstanceTypeMissing, "workload must specify %s in labels", naming.LabelInstanceType)
 		}
 		if !queueAligned && !annChanged {
 			return false, rdmaRequested, nil

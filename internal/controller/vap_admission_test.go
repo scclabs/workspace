@@ -198,8 +198,15 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			}
 		})
 
-		// Reconcile a real Workspace and verify its namespace gets PSA baseline labels.
-		ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: testWS}}
+		// Reconcile a real Strict Workspace and verify its namespace gets PSA baseline labels.
+		ws := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: testWS},
+			Spec: v1.WorkspaceSpec{
+				Compute: &v1.WorkspaceComputeSpec{
+					InstanceTypePolicy: v1.InstanceTypePolicyStrict,
+				},
+			},
+		}
 		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
 		DeferCleanup(func() {
 			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, ws))
@@ -445,6 +452,14 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			"resources": map[string]any{"limits": map[string]any{"cpu": "4"}},
 		})
 		Expect(tenantCli.Create(ctx, resBox)).To(Satisfy(apierrors.IsInvalid))
+
+		// InstanceType in annotations only is ignored and rejected in Strict workspace.
+		annOnlyBox := newDevBox("ann-only-it-box", map[string]string{
+			"kueue.x-k8s.io/queue-name": "ondemand",
+		}, map[string]string{
+			naming.LabelInstanceType: "cpu-4c16g",
+		}, map[string]any{"image": "ubuntu:24.04"})
+		Expect(tenantCli.Create(ctx, annOnlyBox)).To(Satisfy(apierrors.IsInvalid))
 
 		// Disallowed kueue.x-k8s.io/* label rejected for tenant, allowed for kueue-system.
 		kueueLabels := map[string]string{

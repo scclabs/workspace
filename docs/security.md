@@ -5,7 +5,7 @@
 在租户 Namespace 内提交 `Pod` / `Job` / `Deployment` / `StatefulSet`（以及按需启用的第三方 AI / DevBox 工作负载）：
 
 1. **队列与最大执行时长**：加标签 `kueue.x-k8s.io/queue-name: reserved | ondemand | spot`。启用 Webhook 时，未声明队列的根工作负载与独立 `Pod` 会自动注入 `Workspace.spec.compute.defaultQueue`（默认 `ondemand`）；若目标 Namespace 带有 `workspace.scclabs.dev/max-exec-time-reserved`、`max-exec-time-ondemand` 或 `max-exec-time-spot` 标签，Webhook 不仅在工作负载省略 `kueue.x-k8s.io/max-exec-time-seconds` 时自动补齐默认值，还强制校验上限——显式填写超出队列上限或非法（非整数 / `<= 0`）的值会在 `CREATE`/`UPDATE` 时被拒绝，切换队列时按目标队列上限重新校验，无法通过切换队列绕过上限；同时 `tenant-policy` 在 Pod `UPDATE` 阶段锁定 `kueue.x-k8s.io/max-exec-time-seconds` 不可变（仅 `kueue-system` 与受信任控制器可修改），防止租户对已排队 Pod 篡改或剥离超时限制。`kueue.enabled=true` 时，`workload-queue-policy` 会在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate` 及已启用的 `integrations.*` 第三方工作负载）。
-2. **规格、多厂商 GPU 与受控 MIG**：加标签或注解 `workspace.scclabs.dev/instance-type: <it-name>`（标签优先；若 `Workspace` 配置了 `spec.compute.defaultInstanceType` 则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workload` 与 `/mutate--v1-pod`，前者自带 `not-deleting` 与 `skip-noop-update` CEL `matchConditions`，后者同时覆盖 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`）会自动：
+2. **规格、多厂商 GPU 与受控 MIG**：加标签 `workspace.scclabs.dev/instance-type: <it-name>`（仅支持 label；若 `Workspace` 配置了 `spec.compute.defaultInstanceType` 则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workload` 与 `/mutate--v1-pod`，前者自带 `not-deleting` 与 `skip-noop-update` CEL `matchConditions`，后者同时覆盖 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`）会自动：
    - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/GPU 扩展资源/`ephemeral-storage`），第三方 CRD 无需手填 `resources`，防止资源碎片；
    - 为未声明资源的非 sidecar InitContainer 补齐 CPU/内存，保持 `Guaranteed` QoS；
    - 权威覆写 `nodeSelector` 冲突键（防止租户绕过规格硬件/资源池选型）并去重合并 `tolerations`；
@@ -60,9 +60,9 @@ spec:
 | `workspace.scclabs.dev/max-exec-time-ondemand` | `<seconds>` | Webhook 零 CRD 查询读取的 `ondemand` 默认与上限最大执行时长（秒） | `Workspace` 控制器 |
 | `workspace.scclabs.dev/max-exec-time-spot` | `<seconds>` | Webhook 零 CRD 查询读取的 `spot` 默认与上限最大执行时长（秒） | `Workspace` 控制器 |
 | `workspace.scclabs.dev/default-job-ttl` | `<seconds>` | Webhook 零 CRD 查询读取的托管 Job 默认 `ttlSecondsAfterFinished`（配置非空时写入） | `Workspace` 控制器 |
-| `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（纳管存量 NS 缺省 `Optional`） | `Workspace` 控制器 / 管理员 |
+| `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（缺省 `Optional`） | `Workspace` 控制器 / 管理员 |
 
-为存量 Namespace 按需开启安全护栏时，**必须成对打标**（否则缺失 `instance-type-policy` 将按 `Strict` 要求所有 Pod 声明 `InstanceType`）：
+为存量 Namespace 按需开启安全护栏时，建议显式成对打标：
 
 ```bash
 kubectl label ns team-alpha \

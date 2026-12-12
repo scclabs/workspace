@@ -99,8 +99,7 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 		return false, wctx.topRDMA, nil
 	}
 	topLabels := wctx.env.Metadata.Labels
-	topAnns := wctx.env.Metadata.Annotations
-	itName := instanceTypeFromMeta(topLabels, topAnns)
+	itName := instanceTypeFromLabels(topLabels)
 	if itName == "" {
 		itName = wctx.defaultIT
 	}
@@ -117,11 +116,11 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 		}
 	}
 	if !wctx.trusted {
-		if dErr := validateDevBoxWorkload(ctx, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, topAnns, wctx.defaultIT, wctx.optionalIT, wctx.valOpts, wctx.cfg); dErr != nil {
+		if dErr := validateDevBoxWorkload(ctx, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, wctx.defaultIT, wctx.optionalIT, wctx.valOpts, wctx.cfg); dErr != nil {
 			return false, false, dErr
 		}
 	}
-	if wctx.defaultIT != "" && instanceTypeFromMeta(topLabels, topAnns) == "" {
+	if wctx.defaultIT != "" && instanceTypeFromLabels(topLabels) == "" {
 		if wctx.env.Metadata.Labels == nil {
 			wctx.env.Metadata.Labels = map[string]string{}
 		}
@@ -215,7 +214,7 @@ func validateDevBoxWorkload(
 	catReader, apiReader client.Reader,
 	namespace string,
 	specRaw json.RawMessage,
-	topLabels, topAnns map[string]string,
+	topLabels map[string]string,
 	defaultIT string,
 	optionalIT bool,
 	valOpts tenantPodValidateOpts,
@@ -265,7 +264,7 @@ func validateDevBoxWorkload(
 	if err := rejectOptionalUnauthorizedDevices(ps, configuredRDMA); err != nil {
 		return err
 	}
-	itName := instanceTypeFromMeta(topLabels, topAnns)
+	itName := instanceTypeFromLabels(topLabels)
 	if itName == "" {
 		itName = defaultIT
 	}

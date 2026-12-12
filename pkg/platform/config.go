@@ -129,7 +129,7 @@ type OptionalInstanceTypeGuardrails struct {
 // deriving InstanceType flavors from compute nodes.
 type InstanceTypes struct {
 	// DefaultPolicy sets the cluster-wide fallback InstanceTypePolicy ("Strict" or "Optional")
-	// when a Workspace omits spec.compute.instanceTypePolicy. Defaults to "Strict".
+	// when a Workspace omits spec.compute.instanceTypePolicy. Defaults to "Optional".
 	DefaultPolicy string `json:"defaultPolicy,omitempty"`
 	// Reserved is kept back on every node for the system before slicing.
 	Reserved struct {
@@ -933,7 +933,7 @@ func applyIngressAndGatewayDefaults(ing *Ingress, gw *Gateway) error {
 func applyInstanceTypesDefaults(it *InstanceTypes) error {
 	it.DefaultPolicy = strings.TrimSpace(it.DefaultPolicy)
 	if it.DefaultPolicy == "" {
-		it.DefaultPolicy = "Strict"
+		it.DefaultPolicy = "Optional"
 	}
 	if it.DefaultPolicy != "Strict" && it.DefaultPolicy != "Optional" {
 		return fmt.Errorf(
