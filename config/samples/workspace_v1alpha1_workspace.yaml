@@ -16,7 +16,7 @@ spec:
     defaultQueue: ondemand
     cohort: dept-llm
     fairSharingWeight: 2
-    maxExecutionTime: 72h
+    defaultJobTTLSecondsAfterFinished: 86400
     reserved:
       quotas:
       - gpuModel: h800

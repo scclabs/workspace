@@ -153,7 +153,7 @@ spec:
       maxExecutionTime: 72h
       borrowLimitByFamily:          # Key 为硬件族名（kubectl ws capacity / kubectl get resourceflavors 查看）
         h800-rdma: 16
-    spot:                           # 后付费抢占式队列（nominalQuota=0，缺省 kp-spot-opportunistic）
+    spot:                           # 后付费抢占式队列（nominalQuota=0，缺省 ws-spot）
       enabled: true
       maxExecutionTime: 12h
       borrowLimitByFamily:
@@ -233,13 +233,13 @@ spec:
         defaultRequestMemory: 1Gi
     compute:
       defaultQueue: ondemand
-      instanceTypePolicy: Strict
-      maxExecutionTime: 72h
+      instanceTypePolicy: Optional
       defaultJobTTLSecondsAfterFinished: 86400
       ondemand:
         enabled: true
       spot:
         enabled: true
+        maxExecutionTime: 12h
     storagePools: [shared-vast-cs]
     resourcePools: [h800-rdma, 5090-rdma]
     deletionProtection: true

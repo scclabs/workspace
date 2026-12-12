@@ -24,7 +24,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -688,29 +687,21 @@ func TestHardwareProbeResourcePoolWatchScoping(t *testing.T) {
 	}
 }
 
-func TestPlatformPriorityClassesGateDevBox(t *testing.T) {
+func TestPlatformPriorityClassesEnsureAllGeneric(t *testing.T) {
 	s := newControllerTestScheme(t)
 
-	// DevBox disabled (default): kp-devbox must NOT be created.
-	cOff := fake.NewClientBuilder().WithScheme(s).Build()
-	if err := ensurePlatformPriorityClasses(context.Background(), cOff, false); err != nil {
+	c := fake.NewClientBuilder().WithScheme(s).Build()
+	if err := ensurePlatformPriorityClasses(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{naming.PriorityInferHigh, naming.PriorityTrain, naming.PrioritySpotOpportunistic} {
-		if err := cOff.Get(context.Background(), client.ObjectKey{Name: want}, &schedulingv1.PriorityClass{}); err != nil {
+	for _, want := range []string{
+		naming.PriorityServing,
+		naming.PriorityInteractive,
+		naming.PriorityBatch,
+		naming.PrioritySpot,
+	} {
+		if err := c.Get(context.Background(), client.ObjectKey{Name: want}, &schedulingv1.PriorityClass{}); err != nil {
 			t.Fatalf("expected PriorityClass %s: %v", want, err)
 		}
-	}
-	if err := cOff.Get(context.Background(), client.ObjectKey{Name: naming.PriorityDevBox}, &schedulingv1.PriorityClass{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected kp-devbox omitted when integrations.devBox=false, got err=%v", err)
-	}
-
-	// DevBox enabled: kp-devbox IS created.
-	cOn := fake.NewClientBuilder().WithScheme(s).Build()
-	if err := ensurePlatformPriorityClasses(context.Background(), cOn, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := cOn.Get(context.Background(), client.ObjectKey{Name: naming.PriorityDevBox}, &schedulingv1.PriorityClass{}); err != nil {
-		t.Fatalf("expected kp-devbox created when integrations.devBox=true: %v", err)
 	}
 }

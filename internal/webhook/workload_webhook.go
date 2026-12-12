@@ -51,11 +51,10 @@ var (
 	}
 	allowedPriorityClasses = []string{
 		"",
-		naming.PriorityInferHigh,
-		naming.PriorityDevBox,
-		naming.PriorityTrain,
-		naming.PriorityTidalBatch,
-		naming.PrioritySpotOpportunistic,
+		naming.PriorityServing,
+		naming.PriorityInteractive,
+		naming.PriorityBatch,
+		naming.PrioritySpot,
 	}
 	forbiddenTolerationKeys = []string{
 		"node-role.kubernetes.io/control-plane",
@@ -274,7 +273,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 	hasParent := hasParentWorkloadOwner(env.Metadata.OwnerReferences)
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
 	effectiveQueue, injectQueueDefaults, qErr := m.prepareTopLevelQueue(
-		req, &env, oldEnv, cronMeta, oldCronMeta, nsInfo, hasParent, trusted, isKueueCaller, cfg,
+		req, &env, oldEnv, templates, cronMeta, oldCronMeta, nsInfo, hasParent, trusted, isKueueCaller, cfg,
 	)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonMaxExecTime)
@@ -444,27 +443,26 @@ func findProtectedWorkloadMarker(
 	if oldEnv == nil {
 		return ""
 	}
-	devBoxEnabled := cfg != nil && cfg.Integrations.DevBox
 	if oldEnv.Metadata.Annotations[naming.AnnotationTrustedWorkload] == valueTrue {
 		return naming.AnnotationTrustedWorkload
 	}
-	if devBoxEnabled && oldEnv.Metadata.Labels[labelWorkloadRole] == workloadRoleHelper {
-		return labelWorkloadRole + "=" + workloadRoleHelper
+	if helperKey, ok := helperRoleLabelKey(oldEnv.Metadata.Labels, cfg); ok {
+		return helperKey + "=" + workloadRoleHelper
 	}
 	if oldCronMeta != nil {
 		if oldCronMeta.annotations[naming.AnnotationTrustedWorkload] == valueTrue {
 			return naming.AnnotationTrustedWorkload
 		}
-		if devBoxEnabled && oldCronMeta.labels[labelWorkloadRole] == workloadRoleHelper {
-			return labelWorkloadRole + "=" + workloadRoleHelper
+		if helperKey, ok := helperRoleLabelKey(oldCronMeta.labels, cfg); ok {
+			return helperKey + "=" + workloadRoleHelper
 		}
 	}
 	for i := range oldTemplates {
 		if oldTemplates[i].annotations[naming.AnnotationTrustedWorkload] == valueTrue {
 			return naming.AnnotationTrustedWorkload
 		}
-		if devBoxEnabled && oldTemplates[i].labels[labelWorkloadRole] == workloadRoleHelper {
-			return labelWorkloadRole + "=" + workloadRoleHelper
+		if helperKey, ok := helperRoleLabelKey(oldTemplates[i].labels, cfg); ok {
+			return helperKey + "=" + workloadRoleHelper
 		}
 	}
 	return ""
@@ -510,12 +508,15 @@ func (m *WorkloadMutator) buildWorkloadValidateOpts(
 func (m *WorkloadMutator) prepareTopLevelQueue(
 	req admission.Request,
 	env, oldEnv *workloadEnvelope,
+	templates []extractedTemplate,
 	cronMeta, oldCronMeta *cronJobMetaState,
 	nsInfo *admissionNamespaceInfo,
 	hasParent, trusted, isKueueCaller bool,
 	cfg *platform.Config,
 ) (string, bool, error) {
-	m.maybeInjectTopLevelQueue(env, cronMeta, nsInfo.defaultQueue, hasParent, trusted, cfg)
+	if err := m.maybeInjectTopLevelQueue(env, templates, cronMeta, nsInfo.defaultQueue, hasParent, trusted, cfg); err != nil {
+		return "", false, err
+	}
 	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
 		return "", false, nil
 	}
@@ -557,17 +558,27 @@ func (m *WorkloadMutator) applyWorkloadMaxExecTime(
 	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
 		return nil
 	}
-	isHelper := cfg != nil && cfg.Integrations.DevBox && env.Metadata.Labels[labelWorkloadRole] == workloadRoleHelper
+	_, isHelper := helperRoleLabelKey(env.Metadata.Labels, cfg)
 	if trusted && (isHelper || isServingWorkloadKind(env.Kind)) {
 		return nil
 	}
 	ceilingSecs, ceilingStr := nsInfo.maxExecTimeForQueue(effectiveQueue)
 	enforceTenant := !trusted && !isKueueCaller
+	skipDefault := isServingWorkloadKind(env.Kind) && effectiveQueue != naming.SpotQueueName
 	if req.Operation == admissionv1.Update {
 		if !enforceTenant {
 			return nil
 		}
+		if skipDefault {
+			if topVal, hasTop := env.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds]; hasTop {
+				return validateMaxExecTimeValue(topVal, ceilingSecs)
+			}
+			return nil
+		}
 		return applyUpdateWorkloadMaxExecTimeEnv(env, oldEnv, cronMeta, oldCronMeta, effectiveQueue, ceilingSecs, ceilingStr)
+	}
+	if skipDefault {
+		ceilingStr = ""
 	}
 	return applyCreateWorkloadMaxExecTimeEnv(env, cronMeta, ceilingSecs, ceilingStr, enforceTenant)
 }
@@ -756,17 +767,43 @@ func applyUpdateCronJobMaxExecTimeEnv(
 
 func (m *WorkloadMutator) maybeInjectTopLevelQueue(
 	env *workloadEnvelope,
+	templates []extractedTemplate,
 	cronMeta *cronJobMetaState,
 	defaultQueue string,
 	hasParent, trusted bool,
 	cfg *platform.Config,
-) {
+) error {
 	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
-		return
+		return nil
 	}
-	isHelper := cfg != nil && cfg.Integrations.DevBox && env.Metadata.Labels[labelWorkloadRole] == workloadRoleHelper
+	_, isHelper := helperRoleLabelKey(env.Metadata.Labels, cfg)
 	if trusted && (isHelper || isServingWorkloadKind(env.Kind)) {
-		return
+		return nil
+	}
+	if isServingWorkloadKind(env.Kind) && len(templates) > 0 {
+		topQ := env.Metadata.Labels[labelKueueQueueName]
+		tmplQ := templates[0].labels[labelKueueQueueName]
+		if topQ != "" && tmplQ != "" && topQ != tmplQ {
+			return denyErr(
+				reasonQueuePolicy,
+				"conflicting %s label between workload metadata (%q) and pod template (%q)",
+				labelKueueQueueName, topQ, tmplQ,
+			)
+		}
+		chosen := tmplQ
+		if chosen == "" {
+			chosen = topQ
+		}
+		if chosen == "" {
+			chosen = defaultQueue
+		}
+		if chosen != "" && env.Metadata.Labels[labelKueueQueueName] != chosen {
+			if env.Metadata.Labels == nil {
+				env.Metadata.Labels = map[string]string{}
+			}
+			env.Metadata.Labels[labelKueueQueueName] = chosen
+		}
+		return nil
 	}
 	if env.Kind == kindCronJob && cronMeta != nil {
 		chosen := cronMeta.labels[labelKueueQueueName]
@@ -788,15 +825,16 @@ func (m *WorkloadMutator) maybeInjectTopLevelQueue(
 			}
 			cronMeta.labels[labelKueueQueueName] = chosen
 		}
-		return
+		return nil
 	}
 	if env.Metadata.Labels[labelKueueQueueName] != "" {
-		return
+		return nil
 	}
 	if env.Metadata.Labels == nil {
 		env.Metadata.Labels = map[string]string{}
 	}
 	env.Metadata.Labels[labelKueueQueueName] = defaultQueue
+	return nil
 }
 
 func workloadEffectiveQueueEnv(env *workloadEnvelope, cronMeta *cronJobMetaState) string {
@@ -1065,6 +1103,9 @@ func isProtectedMetadataPrefix(key string, cfg *platform.Config) bool {
 			return true
 		}
 	}
+	if key == naming.LabelWorkloadRole {
+		return true
+	}
 	if isGatewayProtectedKey(key, cfg) {
 		return true
 	}
@@ -1091,11 +1132,9 @@ func isProtectedKey(kind, key string, cfg *platform.Config) bool {
 func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *workloadMutationContext) (bool, bool, error) {
 	topLabels := wctx.env.Metadata.Labels
 	topAnns := wctx.env.Metadata.Annotations
-	devBoxEnabled := wctx.cfg != nil && wctx.cfg.Integrations.DevBox
-
-	if devBoxEnabled && topLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, "", "labels", labelWorkloadRole, workloadRoleHelper) {
-			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
+	if helperKey, ok := helperRoleLabelKey(topLabels, wctx.cfg); ok {
+		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, "", "labels", helperKey, workloadRoleHelper) {
+			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", helperKey, workloadRoleHelper)
 		}
 		if wctx.trusted {
 			return false, false, nil
@@ -1219,10 +1258,9 @@ func (m *WorkloadMutator) validatePodTemplateMetadata(
 	tmplLabels, tmplAnns map[string]string,
 	wctx *workloadMutationContext,
 ) (exempt bool, err error) {
-	devBoxEnabled := wctx.cfg != nil && wctx.cfg.Integrations.DevBox
-	if devBoxEnabled && tmplLabels[labelWorkloadRole] == workloadRoleHelper {
-		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, tmplScope, "labels", labelWorkloadRole, workloadRoleHelper) {
-			return false, fmt.Errorf("label %s=%s is reserved for platform controllers", labelWorkloadRole, workloadRoleHelper)
+	if helperKey, ok := helperRoleLabelKey(tmplLabels, wctx.cfg); ok {
+		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, tmplScope, "labels", helperKey, workloadRoleHelper) {
+			return false, fmt.Errorf("label %s=%s is reserved for platform controllers", helperKey, workloadRoleHelper)
 		}
 		if wctx.trusted {
 			return true, nil
@@ -1335,6 +1373,12 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	)
 	if qErr != nil {
 		return false, false, qErr
+	}
+	if !wctx.trusted && isServingWorkloadKind(wctx.env.Kind) && wctx.effectiveQueue != "" && tmplLabels[labelKueueQueueName] == "" {
+		ensureLabelsWritable()
+		ensureSpecSnap()
+		tmplLabels[labelKueueQueueName] = wctx.effectiveQueue
+		queueAligned = true
 	}
 
 	itName := resolveTemplateInstanceType(tmplLabels, topLabels, wctx.defaultIT)

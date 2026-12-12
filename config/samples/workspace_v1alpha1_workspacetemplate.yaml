@@ -20,8 +20,8 @@ spec:
         maxMemory: 512Gi
     compute:
       defaultQueue: ondemand
-      instanceTypePolicy: Strict
-      maxExecutionTime: 72h
+      instanceTypePolicy: Optional
+      defaultJobTTLSecondsAfterFinished: 86400
       ondemand:
         enabled: true
       spot:

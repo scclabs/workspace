@@ -14,7 +14,11 @@
    - **可选 `overlay-nri` `/dev/shm` 回填**：当开启 `integrations.overlayNRI.enabled=true` 时，Pod 路径按容器名读取 `overlay.nri.scclabs.dev/shm-size-percent.<container>`，在 `/dev/shm` `emptyDir{medium: Memory}` 的 `sizeLimit` 为空时按注入后的 memory limit 百分比自动回填；
    - **可选 CSI 配置掩码**：当开启 `integrations.juicefsMask.enabled=true` 或配置 `platform.config.storage.csiConfigMasks` 时，`PodMutator` 自动向挂载对应 CSI PVC/临时卷的容器（含 `ephemeralContainers`）注入只读空文件掩码并禁止 `subPathExpr` 绕过。
 3. **RDMA**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与白名单 Multus/Spiderpool CNI 注解并签发 `security.workspace.scclabs.dev/cni-granted: "true"`；全面禁止 `spec.hostNetwork: true` 与手写 CNI/Spiderpool 注解，单副本或非 RDMA 规格声明 `rdma=true` 会被拒绝。
-4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `kp-*` PriorityClass；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生 `Deployment`/`Job` 与按需开启集成的 `PyTorchJob`/`MPIJob`/`RayJob`/`JobSet`/`LeaderWorkerSet`/vLLM 手写 `resources`（受 `optionalGuardrails` 校验，建议配合 `Workspace.spec.quota` 与 `quota.limitRange` 限制资源；若存量 `Workspace` 已落库 `Strict`，切换时需在 CR 上显式改为 `Optional`）。
+4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`）；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生 `Deployment`/`Job` 与按需开启集成的 `PyTorchJob`/`MPIJob`/`RayJob`/`JobSet`/`LeaderWorkerSet`/vLLM 手写 `resources`（受 `optionalGuardrails` 校验，建议配合 `Workspace.spec.quota` 与 `quota.limitRange` 限制资源；若存量 `Workspace` 已落库 `Strict`，切换时需在 CR 上显式改为 `Optional`）。
+5. **辅助服务与镜像构建双模式**：
+   - **平台辅助服务（如托管 `fileserver`）**：由 `trustedServiceAccountPrefixes` 白名单内的控制器部署，`Deployment`/`StatefulSet` 自动签发 `security.workspace.scclabs.dev/trusted-workload: "true"` 免队列运行；一次性辅助 Job/Pod 可打标 `workspace.scclabs.dev/workload-role: helper` 免队列运行（非授信租户伪造会被拒绝）；
+   - **租户自建辅助服务**：`Deployment`/`StatefulSet` 默认走 `ondemand` 队列（Webhook 自动将 `queue-name` 下沉同步至 `PodTemplate`，且 `reserved`/`ondemand` 不对常驻服务注入默认 `max-exec-time-seconds`）；
+   - **镜像构建**：推荐通过 `scclabs/imgbuild` 聚合 RBAC 在业务 `<ns>` 提交并查看构建 CR、底层构建 Pod 隔离在 `<ns>-build` 执行；无 `imgbuild` 时持有 `runner`/`admin` 角色的租户也可在业务 `<ns>` 提交无特权 rootless 构建 `Job`（走 `ondemand` 队列）。
 
 ```yaml
 apiVersion: batch/v1
@@ -30,7 +34,7 @@ spec:
         workspace.scclabs.dev/instance-type: gpu-h800-8x
         workspace.scclabs.dev/rdma: "true"
     spec:
-      priorityClassName: kp-train
+      priorityClassName: ws-batch
       restartPolicy: Never
       containers:
         - name: trainer
@@ -38,7 +42,7 @@ spec:
           command: ["torchrun", "train.py"]
 ```
 
-**Webhook 与 VAP 豁免**：伴生构建命名空间 `<ns>-build`（携带 `workspace.scclabs.dev/build-for: <ws>` 标签，由 `namespaceSelector` 与 `not-build-namespace` 双层排除）以及开启 `integrations.devbox.enabled=true` 时受信任控制器创建的 `devbox.scclabs.dev/workload-role=helper` 辅助 Pod 不在租户规格注入范围内。
+**Webhook 与 VAP 豁免**：伴生构建命名空间 `<ns>-build`（携带 `workspace.scclabs.dev/build-for: <ws>` 标签，由 `namespaceSelector` 与 `not-build-namespace` 双层排除）以及受信任控制器创建的 `workspace.scclabs.dev/workload-role=helper`（或开启 `integrations.devbox.enabled=true` 时 `devbox.scclabs.dev/workload-role=helper`）辅助 Pod 不在租户规格与队列注入范围内。
 
 ---
 
@@ -98,7 +102,7 @@ kubectl label ns team-alpha \
   - `<fullname>-platform-rb-scope-policy`：限制 Tier 1 仅能在租户 `Workspace` 托管的 Namespace 内（**明确排除 `endsWith('-build')` 及携带 `workspace.scclabs.dev/build-for` 的构建命名空间**）绑定身份命名空间 SA 到白名单 ClusterRole，并将 `UPDATE`/`DELETE` 严格限制在 Tier 1 自身管理的 RoleBinding（禁止修改或删除 `workspace-platform-managers` 或集群管理员创建的 RoleBinding）。
   - `<fullname>-adopt-scope-policy`：禁止 Tier 1 设置 `spec.adoptExistingNamespace=true`；同时保护 `spec.deletionProtection` 不可被 Tier 1 关闭/移除、以及 `UPDATE` 阶段不得变更 `spec.templateRef`（`name`/`syncPolicy`）。
   - `<fullname>-httproute-policy`（启用 `integrations.gatewayAPI` 且配置网关与域名时渲染）：要求租户 `HTTPRoute` / `GRPCRoute` 的 `spec.hostnames` 至少一项且必须位于 `*.<ns>.<ingress.domain>` 之下，`parentRefs` 必须指向平台 Gateway；所有插值参数经 `workspace.celStringList` 严格净化后以单引号 CEL 字面量拼接，渲染期拒绝引号/反斜杠/空白/控制字符，杜绝 CEL 模板注入。
-  - `spot` 队列优先级双保险：`PodMutator`/`WorkloadMutator` 与 `tenant-policy`/`workload-queue-policy` VAP 均禁止在 `spot` 队列声明高优先级（`kp-infer-high`/`kp-devbox`/`kp-train`），缺省自动对齐 `kp-spot-opportunistic`。
+  - `spot` 队列优先级双保险：`PodMutator`/`WorkloadMutator` 与 `tenant-policy`/`workload-queue-policy` VAP 均禁止在 `spot` 队列声明高优先级（`ws-serving`/`ws-interactive`/`ws-batch`），缺省自动对齐 `ws-spot`。
 
 ---
 

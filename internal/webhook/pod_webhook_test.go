@@ -1646,7 +1646,7 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 			(p.Path == "/metadata/labels" && strings.Contains(fmt.Sprint(p.Value), "kueue.x-k8s.io/priority-class:"+naming.WorkloadPrioritySpot)) {
 			sawSpotWPC = true
 		}
-		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
+		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpot {
 			sawSpotPrio = true
 		}
 	}
@@ -1656,7 +1656,7 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 
 	// 2. Submitting high-priority class to spot queue is denied.
 	highPrioSpotPod := spotPod.DeepCopy()
-	highPrioSpotPod.Spec.PriorityClassName = naming.PriorityTrain
+	highPrioSpotPod.Spec.PriorityClassName = naming.PriorityBatch
 	if r := admit("tidal-ns", highPrioSpotPod); r.Allowed {
 		t.Fatal("expected kp-train in spot queue to be denied")
 	}
@@ -1672,7 +1672,7 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 	}
 	var sawTrainPrio bool
 	for _, p := range respOD.Patches {
-		if p.Path == "/spec/priorityClassName" && p.Value == naming.PriorityTrain {
+		if p.Path == "/spec/priorityClassName" && p.Value == naming.PriorityBatch {
 			sawTrainPrio = true
 		}
 	}
@@ -1691,7 +1691,7 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 	}
 	var sawFBSpotPrio bool
 	for _, p := range respFB.Patches {
-		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
+		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpot {
 			sawFBSpotPrio = true
 		}
 	}
@@ -1739,7 +1739,7 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 		if strings.Contains(p.Path, "queue-name") && !strings.Contains(p.Path, "local-queue-name") {
 			childInjectedQueueName = true
 		}
-		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
+		if p.Path == "/spec/priorityClassName" && p.Value == naming.PrioritySpot {
 			childSpotPrio = true
 		}
 	}
@@ -1749,7 +1749,7 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 	}
 
 	childHighPrio := childSpotPod.DeepCopy()
-	childHighPrio.Spec.PriorityClassName = naming.PriorityInferHigh
+	childHighPrio.Spec.PriorityClassName = naming.PriorityServing
 	rawChildHigh, _ := json.Marshal(childHighPrio)
 	if r := mWithJob.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{

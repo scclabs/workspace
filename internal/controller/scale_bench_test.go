@@ -483,7 +483,7 @@ func BenchmarkPodTransform_100kPods(b *testing.B) {
 			},
 			Spec: corev1.PodSpec{
 				NodeName:          fmt.Sprintf("gpu-node-%04d", i%2000),
-				PriorityClassName: naming.PrioritySpotOpportunistic,
+				PriorityClassName: naming.PrioritySpot,
 				Volumes:           []corev1.Volume{{Name: "data"}},
 				Containers: []corev1.Container{{
 					Name:    "trainer",

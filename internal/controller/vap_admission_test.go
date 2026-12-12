@@ -432,14 +432,14 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 
 		baseLabels := map[string]string{
 			"kueue.x-k8s.io/queue-name":     "ondemand",
-			"kueue.x-k8s.io/priority-class": "kp-devbox",
+			"kueue.x-k8s.io/priority-class": "ws-ondemand",
 			naming.LabelInstanceType:        "cpu-4c16g",
 		}
 
 		// Valid DevBox passes (including kueue.x-k8s.io/max-exec-time-seconds).
 		okLabels := map[string]string{
 			"kueue.x-k8s.io/queue-name":            "ondemand",
-			"kueue.x-k8s.io/priority-class":        "kp-devbox",
+			"kueue.x-k8s.io/priority-class":        "ws-ondemand",
 			"kueue.x-k8s.io/max-exec-time-seconds": "3600",
 			naming.LabelInstanceType:               "cpu-4c16g",
 		}
@@ -815,7 +815,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				},
 			},
 			Spec: corev1.PodSpec{
-				PriorityClassName: naming.PriorityInferHigh,
+				PriorityClassName: naming.PriorityServing,
 				SchedulingGates:   []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
 				Containers:        []corev1.Container{{Name: "app", Image: "ubuntu"}},
 			},
@@ -835,7 +835,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				Template: corev1.PodTemplateSpec{
 					Spec: corev1.PodSpec{
 						RestartPolicy:     corev1.RestartPolicyNever,
-						PriorityClassName: naming.PriorityTrain,
+						PriorityClassName: naming.PriorityBatch,
 						Containers:        []corev1.Container{{Name: "app", Image: "ubuntu"}},
 					},
 				},

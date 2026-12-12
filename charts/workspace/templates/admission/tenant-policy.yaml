@@ -68,15 +68,16 @@ spec:
     expression: "!has(object.metadata.deletionTimestamp)"
   - name: not-build-namespace
     expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
-  {{- if $devbox }}
   - name: not-helper-pod
     expression: >-
       !(request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
         has(object.metadata.labels) &&
-        object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper' &&
+        (object.metadata.labels[?'workspace.scclabs.dev/workload-role'].orValue('') == 'helper'
+        {{- if $devbox }} ||
+         object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper'
+        {{- end }}) &&
         has(object.metadata.ownerReferences) &&
         object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job'))
-  {{- end }}
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
@@ -111,7 +112,8 @@ spec:
   - name: isProtectedPod
     expression: >-
       !variables.isCreate && (
-        oldObject.metadata.?annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true'
+        oldObject.metadata.?annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true' ||
+        oldObject.metadata.?labels[?'workspace.scclabs.dev/workload-role'].orValue('') == 'helper'
         {{- if $devbox }} ||
         oldObject.metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper'
         {{- end }}
@@ -403,11 +405,11 @@ spec:
         {{- if $kueueEnabled }}
         (!has(object.spec.priorityClassName) ||
           (variables.nsKueueManaged
-            ? (object.spec.priorityClassName in ['', 'kp-infer-high', 'kp-devbox', 'kp-train', 'kp-tidal-batch', 'kp-spot-opportunistic'] &&
+            ? (object.spec.priorityClassName in ['', 'ws-serving', 'ws-interactive', 'ws-batch', 'ws-spot'] &&
                (!(has(object.metadata.labels) &&
                   (object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') == 'spot' ||
                    object.metadata.labels[?'kueue.x-k8s.io/local-queue-name'].orValue('') == 'spot')) ||
-                object.spec.priorityClassName in ['', 'kp-spot-opportunistic', 'kp-tidal-batch']))
+                object.spec.priorityClassName in ['', 'ws-spot']))
             : !object.spec.priorityClassName.startsWith('system-')))
         {{- else }}
         (!has(object.spec.priorityClassName) || !object.spec.priorityClassName.startsWith('system-'))
@@ -426,7 +428,7 @@ spec:
            ) &&
            !(has(object.metadata.annotations) && (('ipam.spidernet.io/ip' in object.metadata.annotations) || ('ipam.spidernet.io/ips' in object.metadata.annotations))) &&
            (variables.isVerifiedPlatformPod || (
-             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('gateway.scclabs.dev/'))) &&
+             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role')) &&
              !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('gateway.scclabs.dev/'))))) &&
            (!(variables.hasCNIAnnotation || variables.hasRDMADeviceResource)
              {{- if eq (include "workspace.webhookEnabled" .) "true" }}
@@ -442,10 +444,10 @@ spec:
              !(k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') || k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/') || k.startsWith('gateway.scclabs.dev/')) ||
              (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
            (!has(object.metadata.labels) || object.metadata.labels.all(k,
-             !k.startsWith('gateway.scclabs.dev/') ||
+             !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
              (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
            (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-             !k.startsWith('gateway.scclabs.dev/') ||
+             !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
              (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k])))))
     message: "Multus/Spiderpool CNI/IPAM annotations, security.workspace.scclabs.dev/* and gateway.scclabs.dev/* metadata, ungranted MIG resources, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload or MIG via a curated MIG InstanceType"
     reason: Forbidden

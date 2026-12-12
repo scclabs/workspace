@@ -93,10 +93,12 @@ Manager 在启用 `resourcepool` 控制器时于启动阶段创建（只创建�
 
 | PriorityClass | 值 | 抢占策略 | 用途 |
 | --- | ---: | --- | --- |
-| `kp-infer-high` | `10000` | `PreemptLowerPriority` | 在线推理 |
-| `kp-devbox` | `5000` | `PreemptLowerPriority` | 交互式开发环境 |
-| `kp-train` | `1000` | `PreemptLowerPriority` | 保底训练与批处理 |
-| `kp-spot-opportunistic` | `-1000` | `Never` | 机会主义 Spot（`spot` 队列缺省注入；`kp-tidal-batch` 为仅在队列准入白名单中保留的兼容旧名称） |
+| `ws-serving` | `10000` | `PreemptLowerPriority` | 在线推理与高优常驻服务 |
+| `ws-interactive` | `5000` | `PreemptLowerPriority` | 交互式开发、Notebook 与调试环境 |
+| `ws-batch` | `1000` | `PreemptLowerPriority` | `reserved` / `ondemand` 队列默认注入的通用训练与批处理 |
+| `ws-spot` | `-1000` | `Never` | 机会主义 Spot（`spot` 队列强制且缺省注入，不抢占常规负载） |
+
+同时，Kueue 队列级 `WorkloadPriorityClass`（`ws-reserved`: `10000`、`ws-ondemand`: `1000`、`ws-spot`: `-1000`）与 Pod `PriorityClass` 解耦：`ondemand` 的跨租户借用抢占阈值为 `-100`，确保按量借用仅抢占 `ws-spot (-1000)` 而绝不跨租户互抢 `ws-ondemand (1000)`。
 
 ### Kueue 三层正交队列、分级 Cohort 与 Fair Sharing
 
@@ -106,15 +108,15 @@ Manager 在启用 `resourcepool` 控制器时于启动阶段创建（只创建�
 | --- | --- | --- | --- |
 | 预付费保底 | `reserved` | `<ns>-reserved` | `nominalQuota = reserved.quotas[].gpus`，`borrowingLimit = 0`（绝不超支），支持 `lendingLimitGPUs` 控制空闲出借 |
 | 后付费按量 | `ondemand` | `<ns>-ondemand` | `nominalQuota = 0`，从 Cohort 借用弹性算力，可通过 `borrowLimitByFamily` 按硬件族封顶 |
-| 后付费抢占 | `spot` | `<ns>-spot` | `nominalQuota = 0`，机会主义借用，缺省注入 `kp-spot-opportunistic`，准入层禁止混入高优先级 |
+| 后付费抢占 | `spot` | `<ns>-spot` | `nominalQuota = 0`，机会主义借用，缺省注入 `ws-spot`，准入层禁止混入高优先级 |
 
 Flavor 统一按硬件族命名为 `<family>`（`naming.HardwareFamilyKey(gpuModel, rdma)`，如 `h800-rdma`、`5090-rdma`、`mi300x`，纯 CPU 为 `cpu`），并覆盖集群发现的全部多厂商 GPU 与 RDMA 扩展资源。
 
 - **分级部门 Cohort（`cohort`）**：未配置时 `ClusterQueue` 直接挂在根 Cohort `root-gpu-pool` 下；配置 `cohort: <dept>` 时，`CohortProjectionReconciler` 自动创建并维护中间部门 Cohort（`parentName: root-gpu-pool`），使同部门工作空间优先在部门内互相借用，空闲时再向上跨部门共享。
 - **Fair Sharing（`fairSharingWeight`）**：在 `Workspace.spec.compute.fairSharingWeight`（范围 `1..10000`）配置，或通过平台配置 `compute.enableFairSharing: true` 全局启用默认权重。
 - **暂停与排空（`suspend` / `suspendPolicy`）**：`suspend: true`（或 `Workspace.spec.expiresAt` 到期触发自动暂停）时，将所有托管 `ClusterQueue` 的 `stopPolicy` 设为 `Hold`（默认，仅拦截新任务入队）或 `HoldAndDrain`（同时驱逐运行中工作负载）。
-- **最大执行时长默认值与上限（`maxExecutionTime`）**：队列级 `reserved.maxExecutionTime` / `ondemand.maxExecutionTime` / `spot.maxExecutionTime`（缺省回退 `compute.maxExecutionTime`）投影到目标 Namespace 标签。Webhook 自动补齐默认值并在 `CREATE`/`UPDATE` 阶段强制执行上限约束；`tenant-policy` 在 Pod `UPDATE` 阶段锁定该标签不可变。
-- **潮汐 GPU 集群（纯 Spot）**：在 `workspace-platform` 或单租户 `Workspace.spec.compute` 设置 `ondemand.enabled: false` 与 `defaultQueue: spot`，即可仅开放 `spot` 队列并让缺省提交自动落入 `spot`。
+- **最大执行时长默认值与上限（`maxExecutionTime`）**：队列级 `reserved.maxExecutionTime` / `ondemand.maxExecutionTime` / `spot.maxExecutionTime`（缺省回退 `compute.maxExecutionTime`）投影到目标 Namespace 标签。Webhook 对 `spot` 队列全量负载以及 `reserved`/`ondemand` 中的批处理与独立 Pod 自动补齐默认值并在 `CREATE`/`UPDATE` 阶段强制执行上限约束，同时对 `reserved`/`ondemand` 中的常驻服务（`Deployment`/`StatefulSet` 及其子 Pod）跳过默认超时注入以避免定时误杀；`tenant-policy` 在 Pod `UPDATE` 阶段锁定该标签不可变。
+- **潮汐 GPU 集群（纯 Spot）与辅助服务队列**：在 `workspace-platform` 或单租户 `Workspace.spec.compute` 设置 `ondemand.enabled: false` 与 `defaultQueue: spot`，即可仅开放 `spot` 队列并让缺省提交自动落入 `spot`。若租户在潮汐集群仍需自建常驻纯 CPU 辅助服务（如 `fileserver`），可保持 `ondemand.enabled: true` 并将各 GPU 硬件族的 `ondemand.borrowLimitByFamily` 设为 `0`（禁借 GPU、仅放行稳定 CPU 辅助负载）；平台托管的常驻辅助服务则由授信 SA 直通（自动签发 `trusted-workload=true`）或一次性辅助任务打标 `workspace.scclabs.dev/workload-role=helper` 免队列运行。
 
 ### 拓扑感知调度（Kueue TAS）
 

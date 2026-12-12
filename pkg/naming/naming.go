@@ -38,6 +38,11 @@ const (
 	LabelNetworkRDMA = "workspace.scclabs.dev/rdma"
 	// LabelRDMAMode optionally overrides the synthesized RDMA mode ("Multus" | "IB") per Node.
 	LabelRDMAMode = "workspace.scclabs.dev/rdma-mode"
+	// LabelWorkloadRole marks platform-managed auxiliary helper workloads ("helper")
+	// created by trusted controllers so they bypass tenant Kueue queueing and
+	// InstanceType gating without requiring any third-party integration toggle.
+	LabelWorkloadRole  = "workspace.scclabs.dev/workload-role"
+	WorkloadRoleHelper = "helper"
 	// LabelQueueClass distinguishes logical workspace queues ("Reserved" | "OnDemand" | "Spot").
 	LabelQueueClass = "workspace.scclabs.dev/queue-class"
 	// QueueClassReserved marks pre-paid guaranteed queue workloads.
@@ -154,21 +159,20 @@ const (
 	LegacyLabelProvisioning = "workspace.scclabs.dev/provisioning"
 )
 
-// Platform Kubernetes PriorityClass names managed by NodeHardwareProbeReconciler.
+// Platform Kubernetes PriorityClass names managed by PriorityClassInstaller.
 const (
-	PriorityInferHigh         = "kp-infer-high"
-	PriorityDevBox            = "kp-devbox"
-	PriorityTrain             = "kp-train"
-	PriorityTidalBatch        = "kp-tidal-batch"
-	PrioritySpotOpportunistic = "kp-spot-opportunistic"
+	PriorityServing     = "ws-serving"
+	PriorityInteractive = "ws-interactive"
+	PriorityBatch       = "ws-batch"
+	PrioritySpot        = "ws-spot"
 )
 
 // Platform Kueue WorkloadPriorityClass names decoupling Kueue queueing/preemption
 // priority from Kubernetes Pod scheduling PriorityClasses.
 const (
-	WorkloadPriorityReserved = "kwp-reserved"
-	WorkloadPriorityOnDemand = "kwp-ondemand"
-	WorkloadPrioritySpot     = "kwp-spot"
+	WorkloadPriorityReserved = "ws-reserved"
+	WorkloadPriorityOnDemand = "ws-ondemand"
+	WorkloadPrioritySpot     = "ws-spot"
 
 	WorkloadPriorityReservedValue int32 = 10000
 	WorkloadPriorityOnDemandValue int32 = 1000

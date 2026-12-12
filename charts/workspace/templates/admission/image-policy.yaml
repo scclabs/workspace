@@ -41,15 +41,16 @@ spec:
     expression: "!has(object.metadata.deletionTimestamp)"
   - name: not-build-namespace
     expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
-  {{- if $devbox }}
   - name: not-helper-pod
     expression: >-
       !(request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
         has(object.metadata.labels) &&
-        object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper' &&
+        (object.metadata.labels[?'workspace.scclabs.dev/workload-role'].orValue('') == 'helper'
+        {{- if $devbox }} ||
+         object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper'
+        {{- end }}) &&
         has(object.metadata.ownerReferences) &&
         object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job'))
-  {{- end }}
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
