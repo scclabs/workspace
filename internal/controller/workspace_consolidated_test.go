@@ -28,7 +28,6 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -139,14 +138,6 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 					MaxExecutionTime: &metav1.Duration{Duration: 12 * time.Hour},
 				},
 			},
-			Storage: &v1.WorkspaceStorageSpec{
-				Volumes: []v1.StorageVolumeSpec{{
-					Name:             "scratch",
-					StorageClassName: "fast-nvme",
-					Size:             resource.MustParse("100Gi"),
-					ReclaimPolicy:    v1.DeletionDelete,
-				}},
-			},
 		},
 	}
 
@@ -225,15 +216,12 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 		t.Fatalf("unexpected queue labels on namespace: %+v", ns.Labels)
 	}
 
-	// Verify NetworkPolicy, ResourceQuota, PVC, and 3 LocalQueues exist.
+	// Verify NetworkPolicy, ResourceQuota, and 3 LocalQueues exist.
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: naming.NamespaceNetworkPolicyName}, &networkingv1.NetworkPolicy{}); err != nil {
 		t.Fatalf("expected NetworkPolicy: %v", err)
 	}
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: naming.NamespaceResourceQuotaName}, &corev1.ResourceQuota{}); err != nil {
 		t.Fatalf("expected ResourceQuota: %v", err)
-	}
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: "scratch"}, &corev1.PersistentVolumeClaim{}); err != nil {
-		t.Fatalf("expected PVC scratch: %v", err)
 	}
 	for _, qName := range []string{naming.ReservedQueueName, naming.OndemandQueueName, naming.SpotQueueName} {
 		lq := &unstructured.Unstructured{}
@@ -243,10 +231,9 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 		}
 	}
 
-	// Setting Network, Quota, and Storage to nil cleans up projected resources cleanly!
+	// Setting Network and Quota to nil cleans up projected resources cleanly!
 	gotWS.Spec.Network = nil
 	gotWS.Spec.Quota = nil
-	gotWS.Spec.Storage = nil
 	gotWS.Generation++
 	if err := cl.Update(context.Background(), gotWS); err != nil {
 		t.Fatal(err)
@@ -259,9 +246,6 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 	}
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: naming.NamespaceResourceQuotaName}, &corev1.ResourceQuota{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ResourceQuota cleaned up, got err=%v", err)
-	}
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: "scratch"}, &corev1.PersistentVolumeClaim{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected Delete-policy PVC cleaned up, got err=%v", err)
 	}
 }
 

@@ -81,7 +81,6 @@ const (
 	reasonRetentionExpired = "RetentionExpired"
 	reasonTemplateNotFound = "TemplateNotFound"
 	reasonTemplateApplied  = "TemplateApplied"
-	reasonStorageDisabled  = "StorageControllerDisabled"
 )
 
 type workspaceSyncState struct {
@@ -97,8 +96,8 @@ type workspaceSyncState struct {
 // WorkspaceReconciler manages the Workspace Namespace lifecycle, security
 // baseline, platform manager RoleBinding, shared platform ConfigMaps/Secrets,
 // and in-process stateless projection stages for network isolation,
-// ResourceQuota/LimitRange, three-tier Kueue queues, persistent storage, and
-// managed RoleBinding TTL/expiry lifecycle.
+// ResourceQuota/LimitRange, three-tier Kueue queues, and managed RoleBinding
+// TTL/expiry lifecycle.
 type WorkspaceReconciler struct {
 	client.Client
 	// APIReader reads objects outside the label-filtered cache.
@@ -119,8 +118,6 @@ type WorkspaceReconciler struct {
 	QuotaDisabled bool
 	// QueueDisabled is true when the queue stage is disabled via --controllers.
 	QueueDisabled bool
-	// StorageDisabled is true when the storage stage is disabled via --controllers.
-	StorageDisabled bool
 	// SyncDisabled is true when the NamespaceSync controller is disabled via --controllers.
 	SyncDisabled bool
 	// PlatformClientSA optionally names the legacy static platform ServiceAccount
@@ -151,9 +148,9 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspacetemplates;resourcepools,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps;resourcequotas;limitranges;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps;resourcequotas;limitranges,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups="",resources=nodes;pods;persistentvolumes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes;pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cilium.io,resources=ciliumnetworkpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -364,7 +361,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	} else {
 		reason := "StageNotReady"
 		msg := "one or more workspace stages are not ready"
-		for _, ct := range []string{v1.ConditionNetwork, v1.ConditionQuota, v1.ConditionQueues, v1.ConditionStorage} {
+		for _, ct := range []string{v1.ConditionNetwork, v1.ConditionQuota, v1.ConditionQueues} {
 			if c := meta.FindStatusCondition(ws.Status.Conditions, ct); c != nil && c.Status == metav1.ConditionFalse {
 				reason = c.Reason
 				msg = c.Message

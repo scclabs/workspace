@@ -110,7 +110,7 @@ type WorkspaceQuota struct {
 }
 
 // SuspendPolicy controls the Kueue ClusterQueue stopPolicy applied when a Workspace
-// or NamespaceQueue is suspended.
+// is suspended.
 // +kubebuilder:validation:Enum=Hold;HoldAndDrain
 type SuspendPolicy string
 
@@ -345,8 +345,8 @@ type NamespaceMetadataSpec struct {
 // expiry-time access freeze and a post-expiry retention grace period.
 // +kubebuilder:validation:XValidation:rule="!has(self.gracePeriodAfterExpiry) || duration(self.gracePeriodAfterExpiry) >= duration('1h')",message="lifecycle.gracePeriodAfterExpiry must be a duration of at least 1h"
 type WorkspaceLifecycleSpec struct {
-	// freezeAccessOnExpiry suspends every Tier 2 subject of the managed NamespaceAccess
-	// (revoking RoleBindings and therefore external kubeconfig access) once spec.expiresAt
+	// freezeAccessOnExpiry suspends every managed Tier 2 RoleBinding
+	// (revoking external kubeconfig access) once spec.expiresAt
 	// passes, in addition to suspending the queues. Defaults to false.
 	// +optional
 	FreezeAccessOnExpiry *bool `json:"freezeAccessOnExpiry,omitempty"`
@@ -355,125 +355,6 @@ type WorkspaceLifecycleSpec struct {
 	// deleted automatically.
 	// +optional
 	GracePeriodAfterExpiry *metav1.Duration `json:"gracePeriodAfterExpiry,omitempty"`
-}
-
-// PersistentVolumeAccessMode is a PVC access mode supported by Workspace storage.
-// +kubebuilder:validation:Enum=ReadWriteOnce;ReadWriteMany;ReadOnlyMany;ReadWriteOncePod
-type PersistentVolumeAccessMode string
-
-const (
-	// AccessModeReadWriteOnce allows a single node to mount the volume read-write.
-	AccessModeReadWriteOnce PersistentVolumeAccessMode = "ReadWriteOnce"
-	// AccessModeReadWriteMany allows many nodes to mount the volume read-write.
-	AccessModeReadWriteMany PersistentVolumeAccessMode = "ReadWriteMany"
-	// AccessModeReadOnlyMany allows many nodes to mount the volume read-only.
-	AccessModeReadOnlyMany PersistentVolumeAccessMode = "ReadOnlyMany"
-	// AccessModeReadWriteOncePod allows a single pod to mount the volume read-write.
-	AccessModeReadWriteOncePod PersistentVolumeAccessMode = "ReadWriteOncePod"
-)
-
-// StorageVolumeSpec declares one persistent data volume provisioned into the
-// workspace namespace as a PersistentVolumeClaim.
-// +kubebuilder:validation:XValidation:rule="!has(self.storageClassName) || (size(self.storageClassName) > 0 && self.storageClassName.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))",message="volumes[].storageClassName must be a non-empty StorageClass name"
-// +kubebuilder:validation:XValidation:rule="!has(self.accessMode) || size(self.accessMode) == 0 || self.accessMode != 'ReadOnlyMany'",message="volumes[].accessMode must be writable; read-only data belongs in sharedDatasets"
-type StorageVolumeSpec struct {
-	// name is the PVC name created inside the target namespace (DNS-1123 label).
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-	Name string `json:"name"`
-	// storageClassName is the StorageClass backing this volume and must match the
-	// allowed storagePools of the workspace (or an existing StorageClass when unset).
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	StorageClassName string `json:"storageClassName"`
-	// size is the requested capacity (e.g. "500Gi"); values <= 0 are rejected by the controller.
-	// +required
-	Size resource.Quantity `json:"size"`
-	// accessMode is the PVC access mode (defaults to ReadWriteMany for shared team volumes).
-	// +kubebuilder:default=ReadWriteMany
-	// +optional
-	AccessMode PersistentVolumeAccessMode `json:"accessMode,omitempty"`
-	// reclaimPolicy decides what happens to this volume when removed: Retain (default)
-	// detaches and keeps the PVC, Delete removes the PVC.
-	// +kubebuilder:validation:Enum=Retain;Delete
-	// +kubebuilder:default=Retain
-	// +optional
-	ReclaimPolicy DeletionPolicy `json:"reclaimPolicy,omitempty"`
-}
-
-// SharedDatasetSpec projects one platform-curated read-only dataset into the workspace
-// namespace as a ReadOnlyMany PersistentVolumeClaim.
-// +kubebuilder:validation:XValidation:rule="!has(self.storageClassName) || (size(self.storageClassName) > 0 && self.storageClassName.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))",message="sharedDatasets[].storageClassName must be a non-empty StorageClass name"
-// +kubebuilder:validation:XValidation:rule="has(self.volumeName) || has(self.storageClassName)",message="sharedDatasets[] must set volumeName (static PV binding) or storageClassName (dynamic provisioning)"
-type SharedDatasetSpec struct {
-	// name is the platform dataset catalog name (DNS-1123 label).
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-	Name string `json:"name"`
-	// pvcName overrides the projected PVC name; it defaults to "dataset-<name>".
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
-	// +optional
-	PVCName string `json:"pvcName,omitempty"`
-	// volumeName binds the projected PVC to a specific pre-provisioned ReadOnlyMany PV.
-	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
-	// +optional
-	VolumeName string `json:"volumeName,omitempty"`
-	// storageClassName optionally selects the StorageClass for dynamic projection.
-	// +kubebuilder:validation:MaxLength=253
-	// +optional
-	StorageClassName string `json:"storageClassName,omitempty"`
-	// size is the requested capacity; when empty and volumeName is set the bound PV
-	// capacity is used, and non-positive values are rejected by the controller.
-	// +optional
-	Size *resource.Quantity `json:"size,omitempty"`
-}
-
-// WorkspaceStorageSpec declares optional persistent volumes and read-only shared datasets
-// projected directly into a Workspace namespace.
-// +kubebuilder:validation:XValidation:rule="!(has(self.volumes) && has(self.sharedDatasets)) || !self.volumes.exists(v, self.sharedDatasets.exists(s, (has(s.pvcName) && size(s.pvcName) > 0 ? s.pvcName : 'dataset-' + s.name) == v.name))",message="volumes[].name must not collide with a projected shared dataset PVC name"
-type WorkspaceStorageSpec struct {
-	// storagePools lists StorageClass names allowed for this workspace's volumes.
-	// Empty inherits spec.storagePools (Workspace StorageClass allowlist).
-	// +kubebuilder:validation:MaxItems=64
-	// +optional
-	StoragePools []string `json:"storagePools,omitempty"`
-	// volumes declares read-write persistent data volumes for the namespace.
-	// +kubebuilder:validation:MaxItems=16
-	// +listType=map
-	// +listMapKey=name
-	// +optional
-	Volumes []StorageVolumeSpec `json:"volumes,omitempty"`
-	// sharedDatasets projects platform-curated read-only datasets as ReadOnlyMany PVCs.
-	// +kubebuilder:validation:MaxItems=16
-	// +listType=map
-	// +listMapKey=name
-	// +optional
-	SharedDatasets []SharedDatasetSpec `json:"sharedDatasets,omitempty"`
-}
-
-// StorageVolumeStatus reports the reconciled state of one projected volume or dataset.
-type StorageVolumeStatus struct {
-	// name is the spec entry name (volume name or dataset name).
-	Name string `json:"name"`
-	// kind is "volume" or "sharedDataset".
-	// +optional
-	Kind string `json:"kind,omitempty"`
-	// pvcName is the projected PersistentVolumeClaim name inside the namespace.
-	// +optional
-	PVCName string `json:"pvcName,omitempty"`
-	// accessMode is the effective PVC access mode.
-	// +optional
-	AccessMode string `json:"accessMode,omitempty"`
-	// phase is Bound, Pending, Missing, or Invalid.
-	// +optional
-	Phase string `json:"phase,omitempty"`
 }
 
 // WorkspaceAppliedTemplateStatus records the WorkspaceTemplate merged into a Workspace.
@@ -577,10 +458,6 @@ type WorkspaceSpec struct {
 	// lifecycle configures expiry-time access freeze and post-expiry retention grace period.
 	// +optional
 	Lifecycle *WorkspaceLifecycleSpec `json:"lifecycle,omitempty"`
-	// storage optionally projects persistent volumes and read-only shared datasets
-	// through a Workspace-owned NamespaceStorage.
-	// +optional
-	Storage *WorkspaceStorageSpec `json:"storage,omitempty"`
 }
 
 // QueueStatus reports one Kueue LocalQueue available inside the workspace namespace.
@@ -621,11 +498,6 @@ type WorkspaceStatus struct {
 	// allocatedGPUs tracks active GPU allocations per hardware family key.
 	// +optional
 	AllocatedGPUs map[string]int32 `json:"allocatedGPUs,omitempty"`
-	// volumes reports each projected persistent volume and shared dataset.
-	// +listType=map
-	// +listMapKey=name
-	// +optional
-	Volumes []StorageVolumeStatus `json:"volumes,omitempty"`
 	// appliedTemplate records the WorkspaceTemplate merged into this Workspace.
 	// +optional
 	AppliedTemplate *WorkspaceAppliedTemplateStatus `json:"appliedTemplate,omitempty"`
@@ -642,7 +514,6 @@ const (
 	ConditionQuota     = "QuotaReady"
 	ConditionNetwork   = "NetworkIsolationReady"
 	ConditionQueues    = "QueuesProjected"
-	ConditionStorage   = "StorageReady"
 	ConditionExpired   = "Expired"
 )
 

@@ -10,7 +10,6 @@
 {{- $actions := $imgPol.actions | default (list "Deny") }}
 {{- $failurePolicy := $adm.failurePolicy | default "Fail" }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
-{{- $isBasic := eq (include "workspace.isBasicProfile" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "image-policy" "context" $) }}
 {{- $workloadPolicyName := include "workspace.resourceName" (dict "suffix" "workload-image-policy" "context" $) }}
@@ -60,9 +59,6 @@ spec:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
   - name: isVerifiedPlatformPod
-    {{- if $isBasic }}
-    expression: "false"
-    {{- else }}
     expression: >-
       request.userInfo.username in [
         'system:serviceaccount:kube-system:replicaset-controller',
@@ -75,7 +71,6 @@ spec:
       object.metadata.ownerReferences.exists(o,
         has(o.controller) && o.controller &&
         o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet'])
-    {{- end }}
   - name: images
     expression: >-
       object.spec.containers.map(c, has(c.image) ? c.image : '') +

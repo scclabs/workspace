@@ -580,34 +580,19 @@ const (
 	KeyStatus     = "status"
 )
 
-// WorkspaceTemplate, soft-deletion, storage, and billing metadata constants.
+// WorkspaceTemplate, soft-deletion, and lifecycle metadata constants.
 const (
-	// LabelManagedDataset marks a read-only shared dataset PVC projected by NamespaceStorage.
-	LabelManagedDataset = "workspace.scclabs.dev/managed-dataset"
-	// LabelDatasetName records the platform shared dataset name on a projected PVC.
-	LabelDatasetName = "workspace.scclabs.dev/dataset"
-	// LabelStorageVolumeKind distinguishes NamespaceStorage-managed PVC kinds ("volume" | "sharedDataset").
-	LabelStorageVolumeKind = "workspace.scclabs.dev/storage-volume-kind"
 	// LabelDeletionProtected mirrors Workspace.spec.deletionProtection=true onto the managed Namespace
 	// so deletion-guard admission policies can deny Namespace DELETE without a CRD lookup.
 	LabelDeletionProtected = "workspace.scclabs.dev/deletion-protected"
 
-	// AnnotationReclaimPolicy records the effective reclaim policy on NamespaceStorage-managed PVCs.
-	AnnotationReclaimPolicy = "workspace.scclabs.dev/reclaim-policy"
-	// AnnotationAccessFrozen marks a NamespaceAccess projected into the expired-access freeze state.
+	// AnnotationAccessFrozen marks a Workspace Namespace projected into the expired-access freeze state.
 	AnnotationAccessFrozen = "workspace.scclabs.dev/access-frozen"
-	// AnnotationTemplateName records the WorkspaceTemplate merged into a Workspace child CR.
+	// AnnotationTemplateName records the WorkspaceTemplate merged into a Workspace.
 	AnnotationTemplateName = "workspace.scclabs.dev/template-name"
-	// AnnotationTemplateGeneration records the WorkspaceTemplate generation merged into a child CR.
+	// AnnotationTemplateGeneration records the WorkspaceTemplate generation merged into a Workspace.
 	AnnotationTemplateGeneration = "workspace.scclabs.dev/template-generation"
 
-	// OwnerKindNamespaceStorage is the NamespaceStorage CRD kind owning PVCs.
-	OwnerKindNamespaceStorage = "NamespaceStorage"
-	// FinalizerNamespaceStorage protects NamespaceStorage teardown until PVCs are deleted or detached.
-	FinalizerNamespaceStorage = "workspace.scclabs.dev/namespacestorage"
-
-	// ConditionStorage reports NamespaceStorage projection readiness on a Workspace.
-	ConditionStorage = "StorageReady"
 	// ConditionTemplateResolved reports WorkspaceTemplate resolution state on a Workspace.
 	ConditionTemplateResolved = "TemplateResolved"
 	// ConditionRetentionExpired reports that an expired Workspace exceeded its post-expiry grace period.
@@ -615,12 +600,3 @@ const (
 	// ConditionBudgetWarning reports that a Workspace approached or exceeded its GPU-hour budget.
 	ConditionBudgetWarning = "BudgetWarning"
 )
-
-// Storage volume kinds recorded on LabelStorageVolumeKind.
-const (
-	StorageVolumeKindVolume        = "volume"
-	StorageVolumeKindSharedDataset = "sharedDataset"
-)
-
-// DatasetPVCName returns the default projected PVC name for a platform shared dataset.
-func DatasetPVCName(name string) string { return BoundedName("dataset-" + SanitizeName(name)) }

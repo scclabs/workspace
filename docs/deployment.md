@@ -16,7 +16,7 @@
 Chart 位于 `charts/workspace`，发布到 `oci://ghcr.io/scclabs/charts`：
 
 ```bash
-# 核心多租户 GPU/AI 模式（默认 profile=ai，所有外部/兄弟项目 integrations.* 默认关闭、零耦合）
+# 核心多租户 GPU/AI 部署（所有外部/兄弟项目 integrations.* 默认关闭、零耦合）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --namespace workspace-system --create-namespace \
   --set webhook.enabled=true --set certManager.enabled=true \
@@ -32,10 +32,11 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --set integrations.devbox.enabled=true \
   --set integrations.overlayNRI.enabled=true
 
-# 通用 K8s 模式（profile=basic：关闭 Kueue/ResourcePool 控制器并强制关闭所有可选/AI 集成）
+# 通用 K8s 模式（关闭 Kueue/ResourcePool 控制器）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --namespace workspace-system --create-namespace \
-  --set profile=basic --set webhook.enabled=true --set certManager.enabled=true
+  --set kueue.enabled=false --set resourcePool.enabled=false \
+  --set webhook.enabled=true --set certManager.enabled=true
 
 # 可选开启租户镜像仓库白名单（灰度可先设 actions={Warn,Audit}）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
@@ -44,16 +45,16 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --set 'admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,nvcr.io/}' \
   --set admissionPolicy.imagePolicy.forbidLatestTag=true
 
-# 最小裁剪示例：仅部署存量 Namespace 网络隔离控制器（自动裁剪为最小 RBAC 且不渲染 Webhook）
+# 最小裁剪示例：仅部署网络隔离阶段（自动裁剪为最小 RBAC 且不渲染 Webhook）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --namespace workspace-system --create-namespace \
-  --set profile=basic --set controllers.workspace=false --set controllers.resourcePool=false \
-  --set controllers.quota=false --set controllers.queue=false --set controllers.access=false \
-  --set controllers.storage=false --set controllers.sync=false \
-  --set controllers.network=true
+  --set kueue.enabled=false --set resourcePool.enabled=false \
+  --set controllers.workspace=false --set controllers.resourcePool=false \
+  --set controllers.quota=false --set controllers.queue=false \
+  --set controllers.sync=false --set controllers.network=true
 ```
 
-默认安装内容：9 个 CRD（含 `WorkspaceTemplate` 与 `NamespaceStorage`，`crd.enabled=true`，卸载保留）、Deployment（1 副本，`--leader-elect`）、ServiceAccount、按模块最小裁剪的 ClusterRole/ClusterRoleBinding、`workspace-platform` ConfigMap（与 Helm `integrations.*` / `security` 保持同步）、metrics Service（`:8443`，TLS + 鉴权）、身份基础设施及 `ValidatingAdmissionPolicy`。
+默认安装内容：4 个 CRD（`InstanceType`、`ResourcePool`、`Workspace`、`WorkspaceTemplate`，`crd.enabled=true`，卸载保留）、Deployment（1 副本，`--leader-elect`）、ServiceAccount、按模块最小裁剪的 ClusterRole/ClusterRoleBinding、`workspace-platform` ConfigMap（与 Helm `integrations.*` / `security` 保持同步）、metrics Service（`:8443`，TLS + 鉴权）、身份基础设施及 `ValidatingAdmissionPolicy`。
 
 **必须是 linux/amd64 镜像**（或与节点一致的多架构镜像）；Apple Silicon 上 `docker build` 默认产出 arm64，Pod 会以 `exec format error` 崩溃：
 
@@ -67,7 +68,6 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `profile` | `ai` | 部署模式：`ai`（全功能多租户 GPU/AI 算子，默认开启 ResourcePool/Kueue、`Strict` 规格策略）或 `basic`（通用 K8s 模式：关闭 ResourcePool 与 Kueue 控制器，强制关闭所有 `integrations.*`，默认 `instanceTypes.defaultPolicy: Optional`） |
 | `integrations.devbox.enabled` | `false` | 按需启用 DevBox 集成：渲染 `devbox-policy`/`devbox-hardening-policy`/`devbox-image-policy`、DevBox 聚合 RBAC、向受信任 SA/控制器命名空间加入 `devbox-system`、同步 `platform.config.integrations.devbox: true` |
 | `integrations.overlayNRI.enabled` | `false` | 按需启用节点 `overlay-nri` 集成：激活 VAP 中的 `overlay.nri.scclabs.dev/*` 保护规则，同步 `platform.config.integrations.overlayNRI: true` |
 | `integrations.juicefsMask.enabled` | `false` | 按需启用 JuiceFS CSI `.config` 掩码集成：在 `secret-policy` 中保护 `workspace-jfs-mask` ConfigMap、为 Webhook 授予 `persistentvolumeclaims`/`storageclasses` 只读 RBAC、自动填充 `platform.config.storage.csiConfigMasks` 默认 JuiceFS 规则 |
@@ -210,7 +210,7 @@ gpu:
   resourceNames: []               # 可选：额外识别的多厂商 GPU 扩展资源名，如 ["amd.com/gpu", "huawei.com/Ascend910"]
   allowMIGInstanceTypes: false    # 可选：允许 Webhook 依据管理员预置 MIG InstanceType 注入 nvidia.com/mig-* 并签发 mig-granted 印章
 instanceTypes:
-  defaultPolicy: Strict           # Strict（默认）| Optional（profile=basic 时自动默认为 Optional）
+  defaultPolicy: Strict           # Strict（默认）| Optional
   reserved:
     cpu: "2"                      # 自动切片时每节点预留
     memory: 16Gi
@@ -247,7 +247,7 @@ network:
   podCIDRs: []                    # 可选：从原生 NetworkPolicy 0.0.0.0/0（及 ::/0）放行中排除的 Pod CIDR
   serviceCIDRs: []                # 可选：从原生 NetworkPolicy 0.0.0.0/0（及 ::/0）放行中排除的 Service CIDR
   rocePolicyFor: []               # 可选：MultiNetworkPolicy 绑定的跨 NS 限定 NAD 列表（如 [spiderpool/hca]）；空时自动从 instanceTypes.rdma.annotations 推导
-defaultQuota:                     # 可选：仅合并到 Workspace ResourceQuota 的全局默认对象计数（不应用于独立 NamespaceQuota）
+defaultQuota:                     # 可选：合并到非纳管 Workspace ResourceQuota 的全局默认对象计数
   # 注意：留空（省略字段）表示不限制；显式填 0 会完全禁止租户创建对应类型的任何对象！
   # persistentVolumeClaims: 64
   # services: 32

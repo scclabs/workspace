@@ -60,9 +60,6 @@ type WorkspaceTemplateDefaults struct {
 	// compute presets Kueue three-tier queue, InstanceType policy, and execution time defaults.
 	// +optional
 	Compute *WorkspaceComputeSpec `json:"compute,omitempty"`
-	// storage presets persistent volumes and shared datasets defaults.
-	// +optional
-	Storage *WorkspaceStorageSpec `json:"storage,omitempty"`
 	// storagePools presets the StorageClass allowlist for the workspace namespace.
 	// +kubebuilder:validation:MaxItems=64
 	// +optional

@@ -41,7 +41,6 @@ const (
 	NameNetwork      = "network"
 	NameQuota        = "quota"
 	NameQueue        = "queue"
-	NameStorage      = "storage"
 	NameSync         = "sync"
 
 	// MetricsCardinalityFull exports all per-family workspace/queue gauges.
@@ -56,7 +55,6 @@ var allControllerNames = []string{
 	NameNetwork,
 	NameQuota,
 	NameQueue,
-	NameStorage,
 	NameSync,
 }
 
@@ -157,10 +155,6 @@ func BuildManagerCacheOptions(
 	}
 	if enabledControllers[NameWorkspace] {
 		byObject[&rbacv1.RoleBinding{}] = managed
-	}
-	if enabledControllers[NameStorage] || enabledControllers[NameWorkspace] {
-		// Only operator-projected claims are watched; tenant claims stay out of the cache.
-		byObject[&corev1.PersistentVolumeClaim{}] = managed
 	}
 	if enabledControllers[NameWorkspace] || enabledControllers[NameSync] {
 		// Keep Secret .Data untouched for platform sharedResources mirroring;

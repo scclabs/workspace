@@ -3,7 +3,6 @@
 {{- $net := eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true" }}
 {{- $quota := eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true" }}
 {{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" }}
-{{- $storage := eq (include "workspace.controllerEnabled" (dict "name" "storage" "context" .)) "true" }}
 {{- $sync := eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
@@ -426,37 +425,6 @@ rules:
   - workspace.scclabs.dev
   resources:
   - workspacetemplates
-  verbs:
-  - get
-  - list
-  - watch
-{{- end }}
-{{- if $storage }}
-# Workspace storage stage manages tenant PVCs and reads PVs / StorageClasses.
-- apiGroups:
-  - ""
-  resources:
-  - persistentvolumeclaims
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - ""
-  resources:
-  - persistentvolumes
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - storage.k8s.io
-  resources:
-  - storageclasses
   verbs:
   - get
   - list

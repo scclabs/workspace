@@ -120,7 +120,6 @@ func (s *Service) statusOne(ctx context.Context, name, format string) error {
 	s.renderWorkspaceQueues(ws.Status.Queues)
 	rq, subjects := s.fetchWorkspaceQuotaAndAccess(ctx, ws)
 	s.renderWorkspaceQuota(ws, rq)
-	s.renderWorkspaceVolumes(ws.Status.Volumes)
 	s.renderWorkspaceAccess(subjects)
 	s.renderWorkspaceConditions(ws.Status.Conditions)
 	return nil
@@ -183,26 +182,6 @@ func (s *Service) renderWorkspaceQuota(ws *v1.Workspace, rq *corev1.ResourceQuot
 		return
 	}
 	renderConfiguredQuotaSpec(out, quotaSpec)
-}
-
-func (s *Service) renderWorkspaceVolumes(volumes []v1.StorageVolumeStatus) {
-	if len(volumes) == 0 {
-		return
-	}
-	out := s.out()
-	_, _ = fmt.Fprintln(out, "\nStorage:")
-	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "  VOLUME\tKIND\tPVC\tACCESS_MODE\tPHASE")
-	for _, v := range volumes {
-		_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n",
-			v.Name,
-			valueOrDash(v.Kind),
-			valueOrDash(v.PVCName),
-			valueOrDash(v.AccessMode),
-			valueOrDash(v.Phase),
-		)
-	}
-	_ = tw.Flush()
 }
 
 func hasConfiguredQuotaSpec(q v1.WorkspaceQuota) bool {

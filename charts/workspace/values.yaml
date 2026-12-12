@@ -1,12 +1,5 @@
-## Deployment profile:
-## - "ai" (default): Full multi-tenant GPU/AI operator (ResourcePool, Kueue, Strict InstanceType default).
-## - "basic": Generic Kubernetes mode. Disables ResourcePool/Kueue controllers and forces all
-##   optional/AI integrations off, defaulting instanceTypePolicy to Optional.
-profile: ai
-
 ## Opt-in integrations with sibling and third-party Kubernetes projects.
 ## All toggles default to false so workspace has zero hard coupling out of the box.
-## Setting profile=basic forces all optional/AI integrations off.
 integrations:
   ## DevBox CR integration (devbox-policy, devbox-image-policy, DevBox RBAC aggregation,
   ## devbox-system trusted SA/controller namespace, platform.config.integrations.devbox).
@@ -46,25 +39,23 @@ integrations:
   gatewayAPI:
     enabled: false
 
-## Kueue queue/cohort/flavor projection (null inherits profile: true for ai, false for basic).
+## Kueue queue/cohort/flavor projection (default true; automatically skipped at runtime when Kueue v1beta2 is absent).
 kueue:
-  enabled: null
+  enabled: true
 
-## Physical ResourcePool, NodeHardwareProbe, CohortProjection, and PriorityClass controllers
-## (null inherits profile: true for ai, false for basic).
+## Physical ResourcePool, NodeHardwareProbe, CohortProjection, and PriorityClass controllers (default true).
 resourcePool:
-  enabled: null
+  enabled: true
 
 ## Modular controller switches (single source of truth for manager --controllers
 ## and minimal RBAC rules in manager-role). Disable unused modules for minimal deployments.
 controllers:
   workspace: true
-  # null inherits resourcePool.enabled / profile.
+  # null inherits resourcePool.enabled.
   resourcePool: null
   network: true
   quota: true
   queue: true
-  storage: true
   # null inherits controllers.workspace.
   sync: null
 
@@ -342,7 +333,7 @@ admissionPolicy:
   enforceTenantSecurityPolicy: true
   # Require standalone Pods to be admitted by Kueue (kueue.x-k8s.io/managed=true or schedulingGates)
   # so bare Pod creation cannot bypass ClusterQueue quotas if Kueue pod integration is disabled.
-  # Defaults to kueue.enabled (true for profile=ai, false for basic) when null.
+  # Defaults to kueue.enabled when null.
   requireKueueOnStandalonePods: null
   # Validation actions for tenant-policy, job-helper-policy, config-env-policy,
   # workload-queue-policy, and service-policy

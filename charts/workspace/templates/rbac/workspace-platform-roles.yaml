@@ -250,25 +250,6 @@ spec:
       !(has(object.spec.adoptExistingNamespace) && object.spec.adoptExistingNamespace == true)
     message: "spec.adoptExistingNamespace may only be set by a cluster administrator"
     reason: Forbidden
-  # Budget guardrails (spec.billing) are a cluster-administrator decision: Tier 1 must
-  # not create a Workspace with a budget, raise/remove limitGPUHours, relax the
-  # warning threshold, or downgrade exceededAction to bypass the budget circuit breaker.
-  - expression: >-
-      request.operation == 'CREATE' ? !has(object.spec.billing) : (
-        (!has(object.spec.billing) && !has(oldObject.spec.billing)) ||
-        (has(object.spec.billing) && has(oldObject.spec.billing) &&
-         object.spec.billing.costCenter == oldObject.spec.billing.costCenter &&
-         object.spec.billing.owner == oldObject.spec.billing.owner &&
-         has(object.spec.billing.budget) == has(oldObject.spec.billing.budget) &&
-         (!has(object.spec.billing.budget) ||
-           (object.spec.billing.budget.limitGPUHours == oldObject.spec.billing.budget.limitGPUHours &&
-            object.spec.billing.budget.period == oldObject.spec.billing.budget.period &&
-            object.spec.billing.budget.exceededAction == oldObject.spec.billing.budget.exceededAction &&
-            has(object.spec.billing.budget.warningThresholdPercent) == has(oldObject.spec.billing.budget.warningThresholdPercent) &&
-            (!has(object.spec.billing.budget.warningThresholdPercent) ||
-              object.spec.billing.budget.warningThresholdPercent == oldObject.spec.billing.budget.warningThresholdPercent)))))
-    message: "Workspace spec.billing (chargeback metadata and GPU-hour budget) may only be set or changed by a cluster administrator"
-    reason: Forbidden
   # Deletion protection may be enabled by Tier 1 but never disabled or removed, so the
   # workspace-deletion-guard policy cannot be bypassed.
   - expression: >-

@@ -458,11 +458,6 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 					return false, err
 				}
 			}
-			if !r.StorageDisabled {
-				if err := r.cleanupStorageStage(ctx, ns); err != nil {
-					return false, err
-				}
-			}
 		}
 	}
 
@@ -580,10 +575,6 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, err
 	}
-	storageReady, err := r.reconcileStorageStage(ctx, ws, cfg, ns)
-	if err != nil {
-		return false, effectiveSuspend, ttlRequeue, err
-	}
 
 	rbRequeue, err := r.reconcileRoleBindingLifecycle(ctx, ws, ns, accessFrozen)
 	if err != nil {
@@ -605,7 +596,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, requeueAfter, fmt.Errorf("patch namespace %s stage labels: %w", ns, err)
 	}
 
-	allReady := netReady && quotaReady && queueReady && storageReady
+	allReady := netReady && quotaReady && queueReady
 	metrics.ObserveWorkspace(ws.Name, allReady, workspaceReservedByFamily(ws))
 	return allReady, effectiveSuspend, requeueAfter, nil
 }

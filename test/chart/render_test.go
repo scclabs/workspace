@@ -545,38 +545,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		}
 	})
 
-	t.Run("basic-profile-forces-all-integrations-off", func(t *testing.T) {
-		objs, raw := renderChart(t, "workspace-system",
-			"--set", "crd.enabled=false",
-			"--set", "profile=basic",
-			"--set", "webhook.enabled=true",
-			"--set", "certManager.enabled=true",
-			"--set", "admissionPolicy.imagePolicy.enabled=true",
-			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
-			"--set", "integrations.devbox.enabled=true",
-			"--set", "integrations.overlayNRI.enabled=true",
-			"--set", "integrations.juicefsMask.enabled=true",
-			"--set", "integrations.metricsTenant.enabled=true",
-			"--set", "integrations.kubeflow.enabled=true",
-			"--set", "integrations.ray.enabled=true",
-			"--set", "integrations.jobset.enabled=true",
-			"--set", "integrations.lws.enabled=true",
-			"--set", "integrations.agents.enabled=true",
-		)
-		assertUniqueResources(t, objs)
-
-		for _, forbidden := range forbiddenThirdParty {
-			if strings.Contains(raw, forbidden) {
-				t.Errorf("profile=basic must force all integrations off, leaked %q", forbidden)
-			}
-		}
-		for _, u := range objs {
-			if u.GetKind() == "ClusterRole" && strings.HasPrefix(u.GetName(), "workspace-integration-") {
-				t.Errorf("profile=basic must not render integration ClusterRole %s", u.GetName())
-			}
-		}
-	})
-
 	t.Run("opt-in-all-integrations-render-cleanly", func(t *testing.T) {
 		objs, raw := renderChart(t, "workspace-system",
 			"--set", "crd.enabled=false",
@@ -727,7 +695,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system",
 			"--set", "controllers.workspace=false",
 			"--set", "controllers.quota=false",
-			"--set", "controllers.storage=false",
 			"--set", "controllers.queue=true",
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
@@ -818,11 +785,7 @@ func TestChartSecurityInvariants(t *testing.T) {
 	adoptStr := string(adoptRaw)
 	for _, want := range []string{
 		"object.spec.adoptExistingNamespace",
-		// S3: Tier 1 may not tamper with budget guardrails, deletion protection, or template presets.
-		"object.spec.billing.budget.limitGPUHours",
-		"object.spec.billing.costCenter",
-		"object.spec.billing.budget.warningThresholdPercent",
-		"object.spec.billing.budget.exceededAction",
+		// S3: Tier 1 may not tamper with deletion protection or template presets.
 		"oldObject.spec.deletionProtection == true",
 		"object.spec.deletionProtection == true",
 		"object.spec.templateRef.name == oldObject.spec.templateRef.name",
@@ -832,10 +795,9 @@ func TestChartSecurityInvariants(t *testing.T) {
 			t.Errorf("adopt-scope-policy missing %q", want)
 		}
 	}
-	if !strings.Contains(adoptStr, "Workspace spec.billing") ||
-		!strings.Contains(adoptStr, "Workspace spec.deletionProtection") ||
+	if !strings.Contains(adoptStr, "Workspace spec.deletionProtection") ||
 		!strings.Contains(adoptStr, "Workspace spec.templateRef") {
-		t.Errorf("adopt-scope-policy missing billing/deletionProtection/templateRef denial messages: %s", adoptStr)
+		t.Errorf("adopt-scope-policy missing deletionProtection/templateRef denial messages: %s", adoptStr)
 	}
 
 	// 4. modular-scope-policy was removed along with standalone Namespace* CRDs.
@@ -1106,8 +1068,11 @@ func TestChartManagerRuntimeTuningAndReuseValuesNullSafety(t *testing.T) {
 }
 
 func TestChartDualProfileRendering(t *testing.T) {
-	t.Run("basic-profile-defaults", func(t *testing.T) {
-		objs, _ := renderChart(t, "workspace-system", "--set", "profile=basic")
+	t.Run("kueue-and-resourcepool-disabled-defaults", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "kueue.enabled=false",
+			"--set", "resourcePool.enabled=false",
+		)
 		assertUniqueResources(t, objs)
 
 		args := managerContainerArgs(t, objs)
@@ -1118,62 +1083,55 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--managers-namespace=workspace-managers",
 		} {
 			if !containsArg(args, want) {
-				t.Errorf("basic profile missing manager arg %q; got %v", want, args)
+				t.Errorf("kueue/resourcePool disabled missing manager arg %q; got %v", want, args)
 			}
 		}
 
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-policy") != nil {
-			t.Error("basic profile must not render devbox-policy")
+			t.Error("default install must not render devbox-policy")
 		}
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy") != nil {
-			t.Error("basic profile must not render devbox-hardening-policy")
+			t.Error("default install must not render devbox-hardening-policy")
 		}
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy") != nil {
-			t.Error("basic profile must not render workload-queue-policy when kueue is disabled")
+			t.Error("kueue.enabled=false must not render workload-queue-policy")
 		}
 		if podHardening := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-pod-hardening-policy"); podHardening == nil {
-			t.Error("basic profile must render pod-hardening-policy")
+			t.Error("must render pod-hardening-policy")
 		} else {
 			raw, _ := podHardening.MarshalJSON()
 			s := string(raw)
 			if !strings.Contains(s, "gateway.scclabs.dev/") {
-				t.Error("basic profile pod-hardening-policy missing gateway.scclabs.dev/ guard")
+				t.Error("pod-hardening-policy missing gateway.scclabs.dev/ guard")
 			}
 			if strings.Contains(s, "overlay.nri.scclabs.dev/") || strings.Contains(s, "devbox.scclabs.dev") {
-				t.Error("basic profile pod-hardening-policy must not reference overlay.nri.scclabs.dev or devbox.scclabs.dev")
+				t.Error("pod-hardening-policy must not reference overlay.nri.scclabs.dev or devbox.scclabs.dev")
 			}
 		}
 		if secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy"); secVAP == nil {
-			t.Error("basic profile must render secret-policy")
+			t.Error("must render secret-policy")
 		} else {
 			raw, _ := secVAP.MarshalJSON()
 			s := string(raw)
 			if !strings.Contains(s, "'workspace'") || strings.Contains(s, "'devbox'") {
-				t.Errorf("basic profile secret-policy should guard only 'workspace' managed-by, got %s", s)
+				t.Errorf("secret-policy should guard only 'workspace' managed-by, got %s", s)
 			}
 		}
 
 		cm := findObject(objs, "ConfigMap", "workspace-system", "workspace-platform")
 		if cm == nil {
-			t.Fatal("basic profile must render ConfigMap/workspace-platform")
-		}
-		cfgYAML, _, _ := unstructured.NestedString(cm.Object, "data", "config.yaml")
-		if !strings.Contains(cfgYAML, "defaultPolicy: Optional") {
-			t.Errorf("basic profile platform ConfigMap missing defaultPolicy: Optional:\n%s", cfgYAML)
-		}
-		if !strings.Contains(cfgYAML, `sandboxNamespace: ""`) {
-			t.Errorf("basic profile platform ConfigMap missing empty sandboxNamespace:\n%s", cfgYAML)
+			t.Fatal("must render ConfigMap/workspace-platform")
 		}
 
 		tenantVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")
 		if tenantVAP == nil {
-			t.Fatal("basic profile must still render tenant-policy")
+			t.Fatal("must render tenant-policy")
 		}
 		tenantRaw, _ := tenantVAP.MarshalJSON()
 		tenantStr := string(tenantRaw)
 		for _, forbidden := range []string{"kueue.x-k8s.io/queue-name", "devbox-system", "kubeport-system", "not-helper-pod"} {
 			if strings.Contains(tenantStr, forbidden) {
-				t.Errorf("basic profile tenant-policy must not contain %q", forbidden)
+				t.Errorf("kueue.enabled=false tenant-policy must not contain %q", forbidden)
 			}
 		}
 		for _, required := range []string{
@@ -1182,7 +1140,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"!has(request.subResource) || request.subResource != 'resize'",
 		} {
 			if !strings.Contains(tenantStr, required) {
-				t.Errorf("basic profile tenant-policy missing %q", required)
+				t.Errorf("tenant-policy missing %q", required)
 			}
 		}
 
@@ -1194,33 +1152,33 @@ func TestChartDualProfileRendering(t *testing.T) {
 		} {
 			cr := findObject(objs, "ClusterRole", "", roleName)
 			if cr == nil {
-				t.Fatalf("expected ClusterRole/%s in basic profile", roleName)
+				t.Fatalf("expected ClusterRole/%s", roleName)
 			}
 			crRaw, _ := cr.MarshalJSON()
 			for _, forbidden := range []string{"devbox.scclabs.dev", "agents.x-k8s.io", "kueue.x-k8s.io"} {
 				if strings.Contains(string(crRaw), forbidden) {
-					t.Errorf("basic profile ClusterRole/%s must not include %q", roleName, forbidden)
+					t.Errorf("ClusterRole/%s must not include %q", roleName, forbidden)
 				}
 			}
 		}
 	})
 
-	t.Run("basic-profile-with-webhook-explicit-empty-trusted-prefixes", func(t *testing.T) {
+	t.Run("webhook-explicit-empty-trusted-prefixes", func(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system",
-			"--set", "profile=basic",
+			"--set", "kueue.enabled=false",
+			"--set", "resourcePool.enabled=false",
 			"--set", "webhook.enabled=true",
 			"--set", "webhook.caBundle=dGVzdA==",
 		)
 		assertUniqueResources(t, objs)
 		args := managerContainerArgs(t, objs)
 		if !containsArg(args, "--trusted-sa-prefixes=") {
-			t.Errorf("basic profile with webhook must pass explicit empty --trusted-sa-prefixes=; got %v", args)
+			t.Errorf("webhook must pass explicit empty --trusted-sa-prefixes=; got %v", args)
 		}
 	})
 
-	t.Run("basic-profile-kueue-enabled-custom-identity-namespaces", func(t *testing.T) {
+	t.Run("kueue-enabled-custom-identity-namespaces", func(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system",
-			"--set", "profile=basic",
 			"--set", "kueue.enabled=true",
 			"--set", "identity.accountsNamespace=tenant-ids",
 			"--set", "identity.managersNamespace=platform-ids",
@@ -1390,7 +1348,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "controllers.resourcePool=false",
 			"--set", "controllers.quota=false",
 			"--set", "controllers.queue=false",
-			"--set", "controllers.storage=false",
 			"--set", "controllers.network=true",
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
@@ -1465,7 +1422,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "controllers.queue=true",
 			"--set", "controllers.network=false",
 			"--set", "controllers.quota=false",
-			"--set", "controllers.storage=false",
 			"--set", "kueue.enabled=true",
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
@@ -1588,10 +1544,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid-profile-rejected", func(t *testing.T) {
-		renderChartExpectFail(t, "workspace-system", "--set", "profile=invalid")
-	})
-
 	t.Run("roce-multinetworkpolicy-rbac-and-cni-status-sa-allowlist", func(t *testing.T) {
 		objs, raw := renderChart(t, "workspace-system",
 			"--set", "admissionPolicy.cniStatusServiceAccounts={system:serviceaccount:spiderpool:custom-multus}",
@@ -1660,7 +1612,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "controllers.workspace=false",
 			"--set", "controllers.quota=false",
 			"--set", "controllers.registry=false",
-			"--set", "controllers.storage=false",
 			"--set", "controllers.queue=true",
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
