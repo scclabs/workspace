@@ -178,8 +178,7 @@ func IsReclaimableSpotPod(p *corev1.Pod) bool {
 	if p == nil {
 		return false
 	}
-	if p.Spec.PriorityClassName == naming.PrioritySpotOpportunistic ||
-		p.Spec.PriorityClassName == naming.PriorityTidalBatch {
+	if p.Spec.PriorityClassName == naming.PrioritySpot {
 		return true
 	}
 	if p.Labels["kueue.x-k8s.io/queue-name"] == naming.SpotQueueName ||

@@ -1371,7 +1371,7 @@ func TestWorkloadMutatorDevBoxHardeningOverlayNRIAndCapabilities(t *testing.T) {
 			"namespace": "team-a",
 			"labels": map[string]any{
 				"kueue.x-k8s.io/queue-name":     "ondemand",
-				"kueue.x-k8s.io/priority-class": "kp-devbox",
+				"kueue.x-k8s.io/priority-class": "ws-ondemand",
 			},
 			"annotations": map[string]any{
 				"devbox.scclabs.dev/last-active": "2026-12-05T00:00:00Z",
@@ -1680,7 +1680,7 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 		if p.Path == "/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/priority-class:"+naming.WorkloadPrioritySpot) {
 			sawSpotWPC = true
 		}
-		if p.Path == "/spec/template/spec/priorityClassName" && p.Value == naming.PrioritySpotOpportunistic {
+		if p.Path == "/spec/template/spec/priorityClassName" && p.Value == naming.PrioritySpot {
 			sawSpotPrio = true
 		}
 	}
@@ -1689,7 +1689,7 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 	}
 
 	// 2. Spot Job with explicit kp-train is denied.
-	if r := admitCreate("tidal-team", makeJob("tidal-team", naming.PriorityTrain)); r.Allowed {
+	if r := admitCreate("tidal-team", makeJob("tidal-team", naming.PriorityBatch)); r.Allowed {
 		t.Fatal("expected spot Job with kp-train priorityClassName to be denied")
 	}
 
@@ -1726,7 +1726,7 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 	}
 	var sawTrainPrio bool
 	for _, p := range respOD.Patches {
-		if p.Path == "/spec/template/spec/priorityClassName" && p.Value == naming.PriorityTrain {
+		if p.Path == "/spec/template/spec/priorityClassName" && p.Value == naming.PriorityBatch {
 			sawTrainPrio = true
 		}
 	}
@@ -1734,7 +1734,7 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 		t.Fatalf("expected ondemand Job default kp-train, got %+v", respOD.Patches)
 	}
 
-	respInfer := admitCreate("prod-team", makeJob("prod-team", naming.PriorityInferHigh))
+	respInfer := admitCreate("prod-team", makeJob("prod-team", naming.PriorityServing))
 	if !respInfer.Allowed {
 		t.Fatalf("expected ondemand Job with kp-infer-high allowed, got %+v", respInfer.Result)
 	}
@@ -1776,7 +1776,7 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 		"spec": map[string]any{
 			"runtimeRef": map[string]any{"name": "torch-distributed"},
 			"podTemplateOverrides": []any{map[string]any{
-				"spec": map[string]any{"priorityClassName": naming.PriorityInferHigh},
+				"spec": map[string]any{"priorityClassName": naming.PriorityServing},
 			}},
 		},
 	}
@@ -1794,7 +1794,7 @@ func TestWorkloadMutatorSpotQueueGuardrailsAndOnDemandDefault(t *testing.T) {
 				"manager": "user",
 				"trainingRuntimeSpec": map[string]any{
 					"template": map[string]any{
-						"spec": map[string]any{"priorityClassName": naming.PriorityTrain},
+						"spec": map[string]any{"priorityClassName": naming.PriorityBatch},
 					},
 				},
 			}},
@@ -2154,5 +2154,237 @@ func TestIsVerifiedTrustedReplicaSet_CacheCoalescing(t *testing.T) {
 	}
 	if gets != 1 {
 		t.Fatalf("expected rsCache to coalesce 10 calls into 1 GET, got %d", gets)
+	}
+}
+
+func TestWorkloadMutator_ServingQueuePropagationAndMaxExecTime(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-aux",
+			Labels: map[string]string{
+				naming.LabelWorkspace:                  "team-aux",
+				naming.LabelInstanceTypePolicy:         "Optional",
+				naming.LabelDefaultQueue:               naming.OndemandQueueName,
+				naming.LabelDefaultMaxExecTimeOnDemand: "86400",
+				naming.LabelDefaultMaxExecTimeSpot:     "14400",
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
+	m := &WorkloadMutator{Client: c, KueueEnabled: true}
+
+	makeDep := func(topLabels, tmplLabels map[string]string) admission.Response {
+		obj := map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      "fileserver",
+				"namespace": "team-aux",
+				"labels":    topLabels,
+			},
+			"spec": map[string]any{
+				"replicas": 1,
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"labels": tmplLabels,
+					},
+					"spec": map[string]any{
+						"containers": []map[string]any{{
+							"name":  "app",
+							"image": "nginx:1.27",
+						}},
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: "team-aux",
+				Object:    runtime.RawExtension{Raw: raw},
+				UserInfo:  authnv1.UserInfo{Username: "tenant-user"},
+			},
+		})
+	}
+
+	// 1. Top-level ondemand queue propagates to spec.template.metadata.labels, sets ws-batch,
+	//    and skips default max-exec-time-seconds for long-running serving workloads.
+	resp := makeDep(map[string]string{labelKueueQueueName: naming.OndemandQueueName}, nil)
+	if !resp.Allowed {
+		t.Fatalf("expected ondemand Deployment allowed, got %+v", resp.Result)
+	}
+	var sawTmplQueue, sawBatchPrio, sawMaxExec bool
+	for _, p := range resp.Patches {
+		v := fmt.Sprint(p.Value)
+		if (p.Path == "/spec/template/metadata/labels/kueue.x-k8s.io~1queue-name" && v == naming.OndemandQueueName) ||
+			(p.Path == "/spec/template/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/queue-name:ondemand")) {
+			sawTmplQueue = true
+		}
+		if p.Path == "/spec/template/spec/priorityClassName" && v == naming.PriorityBatch {
+			sawBatchPrio = true
+		}
+		if strings.Contains(p.Path, "max-exec-time-seconds") || strings.Contains(v, "max-exec-time-seconds") {
+			sawMaxExec = true
+		}
+	}
+	if !sawTmplQueue || !sawBatchPrio || sawMaxExec {
+		t.Fatalf("ondemand Deployment mismatch: sawTmplQueue=%v sawBatchPrio=%v sawMaxExec=%v patches=%+v",
+			sawTmplQueue, sawBatchPrio, sawMaxExec, resp.Patches)
+	}
+
+	// 2. Template-level reserved queue propagates to top-level metadata.labels without conflict.
+	respTmpl := makeDep(nil, map[string]string{labelKueueQueueName: naming.ReservedQueueName})
+	if !respTmpl.Allowed {
+		t.Fatalf("expected template-level reserved Deployment allowed, got %+v", respTmpl.Result)
+	}
+	var sawTopReserved bool
+	for _, p := range respTmpl.Patches {
+		v := fmt.Sprint(p.Value)
+		if (p.Path == "/metadata/labels/kueue.x-k8s.io~1queue-name" && v == naming.ReservedQueueName) ||
+			(p.Path == "/metadata/labels" && strings.Contains(v, "kueue.x-k8s.io/queue-name:reserved")) {
+			sawTopReserved = true
+		}
+	}
+	if !sawTopReserved {
+		t.Fatalf("expected top-level queue-name=reserved patch, got %+v", respTmpl.Patches)
+	}
+
+	// 3. Conflicting top-level and template queue-name labels are denied.
+	respConflict := makeDep(
+		map[string]string{labelKueueQueueName: naming.OndemandQueueName},
+		map[string]string{labelKueueQueueName: naming.ReservedQueueName},
+	)
+	if respConflict.Allowed {
+		t.Fatal("expected conflicting top-level and template queue-name labels to be denied")
+	}
+
+	// 4. Spot Deployment DOES receive spot max-exec-time-seconds and ws-spot priorityClassName.
+	respSpot := makeDep(map[string]string{labelKueueQueueName: naming.SpotQueueName}, nil)
+	if !respSpot.Allowed {
+		t.Fatalf("expected spot Deployment allowed, got %+v", respSpot.Result)
+	}
+	if v, ok := patchValueByPath(respSpot, "/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds"); !ok || v != "14400" {
+		t.Fatalf("expected spot Deployment max-exec-time-seconds=14400, got %+v", respSpot.Patches)
+	}
+	if v, ok := patchValueByPath(respSpot, "/spec/template/spec/priorityClassName"); !ok || v != naming.PrioritySpot {
+		t.Fatalf("expected spot Deployment priorityClassName=ws-spot, got %+v", respSpot.Patches)
+	}
+}
+
+func TestMutators_GenericWorkspaceHelperRoleWithoutDevBox(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-helper",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-helper",
+				naming.LabelInstanceTypePolicy: "Strict",
+				naming.LabelDefaultQueue:       naming.OndemandQueueName,
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
+	trustedPrefix := []string{"system:serviceaccount:platform-helper:"}
+	wm := &WorkloadMutator{Client: c, KueueEnabled: true, TrustedSAPrefixes: trustedPrefix}
+	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true, TrustedSAPrefixes: trustedPrefix}
+
+	helperJobRaw, err := json.Marshal(map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata": map[string]any{
+			"name":      "fs-init",
+			"namespace": "team-helper",
+			"labels":    map[string]string{naming.LabelWorkloadRole: naming.WorkloadRoleHelper},
+		},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"labels": map[string]string{naming.LabelWorkloadRole: naming.WorkloadRoleHelper},
+				},
+				"spec": map[string]any{
+					"restartPolicy": "Never",
+					"containers": []map[string]any{{
+						"name":  "init",
+						"image": "busybox:1.36",
+					}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Trusted controller creating generic helper Job succeeds without queue or InstanceType.
+	respTrusted := wm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-helper",
+			Object:    runtime.RawExtension{Raw: helperJobRaw},
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:platform-helper:fileserver-ctrl"},
+		},
+	})
+	if !respTrusted.Allowed {
+		t.Fatalf("expected trusted generic helper Job allowed, got %+v", respTrusted.Result)
+	}
+	if len(respTrusted.Patches) != 0 {
+		t.Fatalf("expected trusted generic helper Job to bypass queue/IT mutation, got patches=%+v", respTrusted.Patches)
+	}
+
+	// 2. Untrusted tenant spoofing workspace.scclabs.dev/workload-role=helper Job is denied.
+	respTenant := wm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-helper",
+			Object:    runtime.RawExtension{Raw: helperJobRaw},
+			UserInfo:  authnv1.UserInfo{Username: "tenant-user"},
+		},
+	})
+	if respTenant.Allowed {
+		t.Fatal("expected untrusted tenant spoofing workspace.scclabs.dev/workload-role=helper Job to be denied")
+	}
+
+	// 3. PodMutator exempts trusted helper Pod and denies tenant spoofing.
+	helperPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "fs-init-pod",
+			Namespace: "team-helper",
+			Labels:    map[string]string{naming.LabelWorkloadRole: naming.WorkloadRoleHelper},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "init", Image: "busybox:1.36"}},
+		},
+	}
+	podRaw, err := json.Marshal(helperPod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respPodTrusted := pm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-helper",
+			Object:    runtime.RawExtension{Raw: podRaw},
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:platform-helper:fileserver-ctrl"},
+		},
+	})
+	if !respPodTrusted.Allowed || len(respPodTrusted.Patches) != 0 {
+		t.Fatalf("expected trusted helper Pod allowed with no patches, got allowed=%v patches=%+v result=%+v",
+			respPodTrusted.Allowed, respPodTrusted.Patches, respPodTrusted.Result)
+	}
+	respPodTenant := pm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-helper",
+			Object:    runtime.RawExtension{Raw: podRaw},
+			UserInfo:  authnv1.UserInfo{Username: "tenant-user"},
+		},
+	})
+	if respPodTenant.Allowed {
+		t.Fatal("expected untrusted tenant spoofing helper Pod to be denied")
 	}
 }

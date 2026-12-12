@@ -25,7 +25,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -148,8 +147,7 @@ type NodeHardwareProbeReconciler struct {
 	// Set negative to run without debounce.
 	InstanceTypeSyncDebounce time.Duration
 
-	itTrigger             *coalescedSingletonTrigger
-	devBoxPriorityEnsured atomic.Bool
+	itTrigger *coalescedSingletonTrigger
 }
 
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;update;patch
@@ -322,16 +320,7 @@ func (r *NodeHardwareProbeReconciler) reconcileClusterInstanceTypes(ctx context.
 	if err != nil {
 		return err
 	}
-	var errs []error
-	if cfg.Integrations.DevBox && !r.devBoxPriorityEnsured.Load() {
-		if pErr := ensureDevBoxPriorityClass(ctx, r.Client); pErr != nil {
-			errs = append(errs, pErr)
-		} else {
-			r.devBoxPriorityEnsured.Store(true)
-		}
-	}
-	errs = append(errs, reconcileHardwareInstanceTypes(ctx, r.Client, cfg.InstanceTypes, cfg.GPU))
-	return errors.Join(errs...)
+	return reconcileHardwareInstanceTypes(ctx, r.Client, cfg.InstanceTypes, cfg.GPU)
 }
 
 // Reconcile probes one Node, merges normalized hardware + auto-pool labels in
@@ -378,16 +367,7 @@ func (PriorityClassInstaller) NeedLeaderElection() bool { return true }
 func (p PriorityClassInstaller) Start(ctx context.Context) error {
 	log := logf.FromContext(ctx).WithName("priorityclass-installer")
 	return wait.PollUntilContextCancel(ctx, 10*time.Second, true, func(ctx context.Context) (bool, error) {
-		includeDevBox := false
-		if p.Config != nil {
-			cfg, err := p.Config.Get(ctx)
-			if err != nil {
-				log.Error(err, "Failed to load platform ConfigMap for PriorityClasses, retrying")
-				return false, nil
-			}
-			includeDevBox = cfg.Integrations.DevBox
-		}
-		if err := ensurePlatformPriorityClasses(ctx, p.Client, includeDevBox); err != nil {
+		if err := ensurePlatformPriorityClasses(ctx, p.Client); err != nil {
 			log.Error(err, "Failed to ensure platform PriorityClasses, retrying")
 			return false, nil
 		}
@@ -395,49 +375,34 @@ func (p PriorityClassInstaller) Start(ctx context.Context) error {
 	})
 }
 
-func devBoxPriorityClass() schedulingv1.PriorityClass {
-	lower := corev1.PreemptLowerPriority
-	return schedulingv1.PriorityClass{
-		ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityDevBox},
-		Value:            5000,
-		PreemptionPolicy: &lower,
-		Description:      "Standard priority for interactive development sandboxes.",
-	}
-}
-
-func ensureDevBoxPriorityClass(ctx context.Context, c client.Client) error {
-	pc := devBoxPriorityClass()
-	if err := c.Create(ctx, &pc); err != nil && !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("create priorityclass %s: %w", pc.Name, err)
-	}
-	return nil
-}
-
-func ensurePlatformPriorityClasses(ctx context.Context, c client.Client, includeDevBox bool) error {
+func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
 	never := corev1.PreemptNever
 	lower := corev1.PreemptLowerPriority
 	classes := []schedulingv1.PriorityClass{
 		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityInferHigh},
+			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityServing},
 			Value:            10000,
 			PreemptionPolicy: &lower,
-			Description:      "High priority for online inference serving workloads.",
+			Description:      "High priority for online inference and serving workloads.",
 		},
 		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityTrain},
+			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityInteractive},
+			Value:            5000,
+			PreemptionPolicy: &lower,
+			Description:      "Standard priority for interactive development and notebook workloads.",
+		},
+		{
+			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityBatch},
 			Value:            1000,
 			PreemptionPolicy: &lower,
 			Description:      "Standard priority for guaranteed training and batch jobs.",
 		},
 		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PrioritySpotOpportunistic},
+			ObjectMeta:       metav1.ObjectMeta{Name: naming.PrioritySpot},
 			Value:            -1000,
 			PreemptionPolicy: &never,
 			Description:      "Opportunistic preemptible priority for Spot workloads; yields to all regular workloads.",
 		},
-	}
-	if includeDevBox {
-		classes = append(classes, devBoxPriorityClass())
 	}
 	var errs []error
 	log := logf.FromContext(ctx)

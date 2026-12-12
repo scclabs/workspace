@@ -1129,7 +1129,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		tenantRaw, _ := tenantVAP.MarshalJSON()
 		tenantStr := string(tenantRaw)
-		for _, forbidden := range []string{"kueue.x-k8s.io/queue-name", "devbox-system", "kubeport-system", "not-helper-pod"} {
+		for _, forbidden := range []string{"kueue.x-k8s.io/queue-name", "devbox-system", "kubeport-system", "devbox.scclabs.dev/workload-role"} {
 			if strings.Contains(tenantStr, forbidden) {
 				t.Errorf("kueue.enabled=false tenant-policy must not contain %q", forbidden)
 			}
@@ -1137,6 +1137,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 		for _, required := range []string{
 			"system:serviceaccount:workspace-accounts:",
 			"system:serviceaccount:workspace-managers:",
+			"workspace.scclabs.dev/workload-role",
 			"!has(request.subResource) || request.subResource != 'resize'",
 		} {
 			if !strings.Contains(tenantStr, required) {

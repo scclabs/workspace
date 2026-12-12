@@ -238,11 +238,11 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return m.handleEphemeralContainersUpdate(ctx, req, pod, nsName, nsInfo, trusted, cfg)
 	}
 
-	if cfg != nil && cfg.Integrations.DevBox && pod.Labels[labelWorkloadRole] == workloadRoleHelper {
+	if helperKey, ok := helperRoleLabelKey(pod.Labels, cfg); ok {
 		if !isJobOwnedHelperPod(pod.OwnerReferences, req.UserInfo.Username) && !trusted {
 			return admission.Denied(fmt.Sprintf(
 				"label %s=%s is reserved for platform controllers",
-				labelWorkloadRole, workloadRoleHelper,
+				helperKey, workloadRoleHelper,
 			)), reasonSecurityGuard
 		}
 		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
@@ -542,6 +542,9 @@ func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEn
 		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
 	}
 	for k := range pod.Labels {
+		if k == naming.LabelWorkloadRole {
+			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
+		}
 		if isGatewayProtectedKey(k, cfg) {
 			return fmt.Sprintf("label %q is reserved for platform gateway controllers", k), reasonSecurityGuard
 		}
@@ -2036,7 +2039,8 @@ func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1
 		}
 	}
 	if !hasSuspendedParent && effectiveQueue != "" {
-		tChanged, tErr := applyPodMaxExecTime(mutated, nsInfo, effectiveQueue, trusted)
+		skipDefaultMaxExec := isPlatformServingControllerPod(mutated.OwnerReferences) && effectiveQueue != naming.SpotQueueName
+		tChanged, tErr := applyPodMaxExecTime(mutated, nsInfo, effectiveQueue, trusted, skipDefaultMaxExec)
 		if tErr != nil {
 			return false, tErr
 		}
@@ -2047,11 +2051,22 @@ func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1
 	return changed, nil
 }
 
+func helperRoleLabelKey(labels map[string]string, cfg *platform.Config) (string, bool) {
+	if labels[naming.LabelWorkloadRole] == naming.WorkloadRoleHelper {
+		return naming.LabelWorkloadRole, true
+	}
+	if cfg != nil && cfg.Integrations.DevBox && labels[labelWorkloadRole] == workloadRoleHelper {
+		return labelWorkloadRole, true
+	}
+	return "", false
+}
+
 func applyPodMaxExecTime(
 	mutated *corev1.Pod,
 	nsInfo *admissionNamespaceInfo,
 	effectiveQueue string,
 	trusted bool,
+	skipDefault bool,
 ) (bool, error) {
 	ceilingSecs, ceilingStr := nsInfo.maxExecTimeForQueue(effectiveQueue)
 	if raw, exists := mutated.Labels[naming.LabelKueueMaxExecTimeSeconds]; exists {
@@ -2062,7 +2077,7 @@ func applyPodMaxExecTime(
 		}
 		return false, nil
 	}
-	if trusted || ceilingStr == "" {
+	if trusted || skipDefault || ceilingStr == "" {
 		return false, nil
 	}
 	if mutated.Labels == nil {
@@ -2073,9 +2088,9 @@ func applyPodMaxExecTime(
 }
 
 // alignQueuePriorityAndLabels ensures workloads routed to the spot queue carry
-// workspace.scclabs.dev/queue-class=Spot and a low-priority PriorityClassName
-// (defaulting to kp-spot-opportunistic, rejecting high-priority classes), and
-// defaults empty priorityClassName on tenant ondemand workloads to kp-train.
+// a low-priority PriorityClassName (defaulting to ws-spot, rejecting high-priority
+// classes), and defaults empty priorityClassName on tenant reserved/ondemand
+// workloads to ws-batch.
 func defaultWorkloadPriorityClassForQueue(queueName string) string {
 	switch queueName {
 	case naming.ReservedQueueName:
@@ -2102,16 +2117,14 @@ func alignQueuePriorityAndLabels(
 		if podSpec != nil {
 			if podSpec.PriorityClassName == "" {
 				if injectDefaults {
-					podSpec.PriorityClassName = naming.PrioritySpotOpportunistic
+					podSpec.PriorityClassName = naming.PrioritySpot
 					changed = true
 				}
-			} else if !trusted &&
-				podSpec.PriorityClassName != naming.PrioritySpotOpportunistic &&
-				podSpec.PriorityClassName != naming.PriorityTidalBatch {
+			} else if !trusted && podSpec.PriorityClassName != naming.PrioritySpot {
 				return false, denyErr(
 					reasonQueuePolicy,
 					"workloads in the %s queue must use %s priorityClassName (got %q)",
-					naming.SpotQueueName, naming.PrioritySpotOpportunistic, podSpec.PriorityClassName,
+					naming.SpotQueueName, naming.PrioritySpot, podSpec.PriorityClassName,
 				)
 			}
 		}
@@ -2119,12 +2132,10 @@ func alignQueuePriorityAndLabels(
 		if podSpec != nil {
 			if podSpec.PriorityClassName == "" {
 				if injectDefaults && !trusted {
-					podSpec.PriorityClassName = naming.PriorityTrain
+					podSpec.PriorityClassName = naming.PriorityBatch
 					changed = true
 				}
-			} else if !trusted &&
-				(podSpec.PriorityClassName == naming.PrioritySpotOpportunistic ||
-					podSpec.PriorityClassName == naming.PriorityTidalBatch) {
+			} else if !trusted && podSpec.PriorityClassName == naming.PrioritySpot {
 				return false, denyErr(
 					reasonQueuePolicy,
 					"workloads in the %s queue must not use spot priorityClassName %q",

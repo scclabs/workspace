@@ -61,7 +61,9 @@ spec:
     expression: >-
       variables.isUpdate && (
         oldObject.metadata.?annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true' ||
-        oldObject.spec.?template.?metadata.?annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true'
+        oldObject.spec.?template.?metadata.?annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true' ||
+        oldObject.metadata.?labels[?'workspace.scclabs.dev/workload-role'].orValue('') == 'helper' ||
+        oldObject.spec.?template.?metadata.?labels[?'workspace.scclabs.dev/workload-role'].orValue('') == 'helper'
         {{- if $devbox }} ||
         oldObject.metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper' ||
         oldObject.spec.?template.?metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper'
@@ -84,10 +86,10 @@ spec:
         !(k.startsWith('security.workspace.scclabs.dev/') || k.startsWith('gateway.scclabs.dev/')) ||
         object.metadata.?annotations[?k].orValue('\x00') == oldObject.metadata.annotations[k])) &&
       (!has(object.metadata.labels) || object.metadata.labels.all(k,
-        !k.startsWith('gateway.scclabs.dev/') ||
+        !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
         (variables.isUpdate && oldObject.metadata.?labels[?k].orValue('\x00') == object.metadata.labels[k]))) &&
       (!variables.isUpdate || !has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-        !k.startsWith('gateway.scclabs.dev/') ||
+        !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
         object.metadata.?labels[?k].orValue('\x00') == oldObject.metadata.labels[k])) &&
       (!(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations)) ||
         object.spec.template.metadata.annotations.all(k,
@@ -99,13 +101,13 @@ spec:
           object.spec.?template.?metadata.?annotations[?k].orValue('\x00') == oldObject.spec.template.metadata.annotations[k])) &&
       (!(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.labels)) ||
         object.spec.template.metadata.labels.all(k,
-          !k.startsWith('gateway.scclabs.dev/') ||
+          !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
           (variables.isUpdate && oldObject.spec.?template.?metadata.?labels[?k].orValue('\x00') == object.spec.template.metadata.labels[k]))) &&
       (!variables.isUpdate || !(has(oldObject.spec.template) && has(oldObject.spec.template.metadata) && has(oldObject.spec.template.metadata.labels)) ||
         oldObject.spec.template.metadata.labels.all(k,
-          !k.startsWith('gateway.scclabs.dev/') ||
+          !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
           object.spec.?template.?metadata.?labels[?k].orValue('\x00') == oldObject.spec.template.metadata.labels[k]))
-    message: "{{- if $devbox }}devbox.scclabs.dev/workload-role=helper, {{ end }}security.workspace.scclabs.dev/*, and gateway.scclabs.dev/* metadata are reserved for platform controllers"
+    message: "workspace.scclabs.dev/workload-role, {{- if $devbox }} devbox.scclabs.dev/workload-role=helper,{{ end }} security.workspace.scclabs.dev/*, and gateway.scclabs.dev/* metadata are reserved for platform controllers"
     reason: Forbidden
   - expression: >-
       !variables.isProtectedWorkload ||

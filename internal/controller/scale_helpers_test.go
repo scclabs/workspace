@@ -77,7 +77,7 @@ func TestCacheTransformsPreserveAccountingAndShrinkPayload(t *testing.T) {
 		},
 		Spec: corev1.PodSpec{
 			NodeName:          "gpu-node-1",
-			PriorityClassName: naming.PrioritySpotOpportunistic,
+			PriorityClassName: naming.PrioritySpot,
 			Priority:          &prio,
 			Containers: []corev1.Container{{
 				Name:    "trainer",
@@ -434,7 +434,7 @@ func TestTightenedCacheTransforms(t *testing.T) {
 		},
 		Spec: corev1.PodSpec{
 			NodeName:          "node-1",
-			PriorityClassName: naming.PrioritySpotOpportunistic,
+			PriorityClassName: naming.PrioritySpot,
 			Overhead:          corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
 			Resources: &corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
@@ -826,7 +826,7 @@ func TestNodeAccountingStoreLifecycleAndConcurrency(t *testing.T) {
 		},
 		Spec: corev1.PodSpec{
 			NodeName:          "node-1",
-			PriorityClassName: naming.PrioritySpotOpportunistic,
+			PriorityClassName: naming.PrioritySpot,
 			Containers: []corev1.Container{{
 				Name: "batch",
 				Resources: corev1.ResourceRequirements{
@@ -983,7 +983,7 @@ func TestPodCacheTransformRetainsSchedulingFieldsAndStripsHeavyPayload(t *testin
 		},
 		Spec: corev1.PodSpec{
 			NodeName:          "node-1",
-			PriorityClassName: naming.PrioritySpotOpportunistic,
+			PriorityClassName: naming.PrioritySpot,
 			Priority:          &prio,
 			Volumes:           []corev1.Volume{{Name: "data"}},
 			Containers: []corev1.Container{{
@@ -1028,7 +1028,7 @@ func TestPodCacheTransformRetainsSchedulingFieldsAndStripsHeavyPayload(t *testin
 	}
 
 	// Scheduling / quota / GPU accounting fields must survive.
-	if got.Spec.NodeName != "node-1" || got.Spec.PriorityClassName != naming.PrioritySpotOpportunistic ||
+	if got.Spec.NodeName != "node-1" || got.Spec.PriorityClassName != naming.PrioritySpot ||
 		got.Status.Phase != corev1.PodRunning || got.DeletionTimestamp == nil {
 		t.Fatalf("expected scheduling fields retained, got %+v", got)
 	}

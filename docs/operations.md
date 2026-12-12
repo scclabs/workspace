@@ -88,7 +88,7 @@ kubectl ws audit                            # 导出集群级合规台账：隔�
 kubectl -n workspace-system get deploy,pod
 kubectl get crd | grep workspace.scclabs.dev
 kubectl get it,rp,ws,wst
-kubectl get priorityclass | grep kp-
+kubectl get priorityclass | grep ws-
 kubectl get topologies.kueue.x-k8s.io,resourceflavors.kueue.x-k8s.io,cohorts.kueue.x-k8s.io
 kubectl get clusterqueue,localqueue -A
 kubectl get ws team-llm -o jsonpath='{.status}' | jq .

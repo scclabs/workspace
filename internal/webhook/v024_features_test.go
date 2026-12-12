@@ -245,7 +245,7 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 			},
 		},
 		Spec: corev1.PodSpec{
-			PriorityClassName: naming.PriorityTrain,
+			PriorityClassName: naming.PriorityBatch,
 			SecurityContext: &corev1.PodSecurityContext{
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
@@ -874,7 +874,9 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 		t.Fatalf("job-owned child pod must not get max-exec-time-seconds injected: %+v", resp.Patches)
 	}
 
-	// Leaf-queued ReplicaSet child Pod DOES get max-exec-time-seconds injected.
+	// Leaf-queued ReplicaSet child Pod in ondemand skips default max-exec-time-seconds
+	// so long-running serving workloads (e.g. fileserver, vLLM) are not periodically evicted,
+	// whereas a spot ReplicaSet child Pod DOES receive spot max-exec-time-seconds.
 	rsChildPod := podOnDemand.DeepCopy()
 	rsChildPod.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: "apps/v1", Kind: kindReplicaSet, Name: "web-rs", Controller: &isCtrl,
@@ -883,8 +885,20 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 	if !resp.Allowed {
 		t.Fatalf("expected ReplicaSet child pod allowed, got %+v", resp.Result)
 	}
-	if v, ok := patchValueByPath(resp, "/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds"); !ok || v != "86400" {
-		t.Fatalf("expected leaf-queued ReplicaSet pod max-exec-time-seconds=86400, got %+v", resp.Patches)
+	if _, injected := patchValueByPath(resp, "/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds"); injected {
+		t.Fatalf("ondemand ReplicaSet child pod must not get default max-exec-time-seconds injected: %+v", resp.Patches)
+	}
+
+	rsSpotChildPod := podSpot.DeepCopy()
+	rsSpotChildPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1", Kind: kindReplicaSet, Name: "web-rs", Controller: &isCtrl,
+	}}
+	resp = admitPod(saRSController, rsSpotChildPod)
+	if !resp.Allowed {
+		t.Fatalf("expected spot ReplicaSet child pod allowed, got %+v", resp.Result)
+	}
+	if v, ok := patchValueByPath(resp, "/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds"); !ok || v != "14400" {
+		t.Fatalf("expected spot ReplicaSet child pod max-exec-time-seconds=14400, got %+v", resp.Patches)
 	}
 
 	// DevBox accepts shorter explicit max-exec-time-seconds and rejects > limit.
@@ -1681,7 +1695,7 @@ func TestPodMutatorSyncsIntegerPriorityOnDefaultPriorityClass(t *testing.T) {
 		},
 	}
 	pcTrain := &schedulingv1.PriorityClass{
-		ObjectMeta: metav1.ObjectMeta{Name: naming.PriorityTrain},
+		ObjectMeta: metav1.ObjectMeta{Name: naming.PriorityBatch},
 		Value:      1000,
 	}
 
