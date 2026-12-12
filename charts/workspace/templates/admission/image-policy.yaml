@@ -50,11 +50,9 @@ spec:
         has(object.metadata.ownerReferences) &&
         object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job'))
   {{- end }}
-  - name: not-kubelet
-    expression: "!request.userInfo.username.startsWith('system:node:')"
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
@@ -141,7 +139,7 @@ spec:
         object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Deployment'))
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
@@ -214,7 +212,7 @@ spec:
     expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"

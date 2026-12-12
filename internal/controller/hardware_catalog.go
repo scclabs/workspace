@@ -18,19 +18,30 @@ package controller
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 // HardwareCatalogSnapshot is an immutable, compact (<2 KB) cluster hardware
@@ -241,4 +252,87 @@ func computeCatalogHash(
 		writePart(name, poolFamilies[name])
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// HardwareCatalogSyncReconciler is a read-only reconciler used on non-zero shards
+// where CohortProjectionReconciler does not run. It keeps ClusterHardwareCatalog
+// populated from Nodes, ResourcePools, and platform ConfigMap without writing any
+// cluster-global Kueue objects.
+type HardwareCatalogSyncReconciler struct {
+	client.Client
+	Config  *platform.Loader
+	Catalog *ClusterHardwareCatalog
+}
+
+func (r *HardwareCatalogSyncReconciler) platformNamespace() string {
+	if r.Config != nil && strings.TrimSpace(r.Config.Namespace) != "" {
+		return strings.TrimSpace(r.Config.Namespace)
+	}
+	return platform.Namespace()
+}
+
+// SetupWithManager registers read-only watches to keep Catalog fresh on non-zero shards.
+func (r *HardwareCatalogSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	mapToCatalog := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
+		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}}
+	})
+	configChanged := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
+		if r.Config != nil {
+			r.Config.Invalidate()
+		}
+		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}}
+	})
+	isPlatformConfig := predicate.NewPredicateFuncs(func(o client.Object) bool {
+		return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
+	})
+	return ctrl.NewControllerManagedBy(mgr).
+		Watches(&corev1.Node{}, mapToCatalog, builder.WithPredicates(nodeHardwareChangedPredicate())).
+		Watches(&v1.ResourcePool{}, mapToCatalog, builder.WithPredicates(specOrDeletionPredicate)).
+		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
+		Named("hardware-catalog-sync").
+		Complete(r)
+}
+
+// Reconcile refreshes the in-memory ClusterHardwareCatalog without modifying cluster state.
+func (r *HardwareCatalogSyncReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
+	if r.Catalog == nil {
+		return ctrl.Result{}, nil
+	}
+	var (
+		defaultHotSpare int32
+		rdmaCfg         platform.InstanceTypeRDMA
+		computeCfg      platform.ComputeConfig
+		gpuCfg          platform.GPUConfig
+	)
+	if r.Config != nil {
+		cfg, err := r.Config.Get(ctx)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		defaultHotSpare = cfg.DefaultHotSpareNodes
+		rdmaCfg = cfg.InstanceTypes.RDMA
+		computeCfg = cfg.Compute
+		gpuCfg = cfg.GPU
+	}
+
+	var (
+		nodes corev1.NodeList
+		pools v1.ResourcePoolList
+	)
+	if err := r.List(ctx, &nodes); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
+	}
+	if err := r.List(ctx, &pools); err != nil {
+		return ctrl.Result{}, fmt.Errorf("list resourcepools: %w", err)
+	}
+	opts := capacity.ClusterCapacityOptions{
+		DefaultHotSpareNodes: defaultHotSpare,
+		ComputeConfig:        computeCfg,
+		GPUResources:         gpuCfg.ResourceNames,
+	}
+	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, nil)
+	gpuResources := instancetype.ClusterGPUResourceNames(nodes.Items, gpuCfg.ResourceNames)
+	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, rdmaCfg)
+	r.Catalog.Update(res, pools.Items, gpuResources, extraResources)
+	return ctrl.Result{}, nil
 }

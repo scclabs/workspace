@@ -290,10 +290,7 @@ func (r *WorkspaceReconciler) accrueWorkspaceGPUSeconds(wsName string, alloc map
 	usage := make(map[metrics.GPUUsageKey]int32, len(alloc))
 	for k, v := range alloc {
 		if v > 0 {
-			usage[metrics.GPUUsageKey{
-				Family:     k.Family,
-				QueueClass: k.QueueClass,
-			}] = v
+			usage[metrics.GPUUsageKey(k)] = v
 		}
 	}
 	r.stateMu.Lock()
@@ -358,14 +355,23 @@ func (r *WorkspaceReconciler) pruneStaleWorkspaceQueues(
 
 	cqList := &unstructured.UnstructuredList{}
 	cqList.SetGroupVersionKind(kf.KueueGroupVersion.WithKind("ClusterQueueList"))
-	if err := r.List(ctx, cqList, client.MatchingLabels{
-		naming.LabelManagedBy:      naming.ManagedBy,
-		naming.LabelQueueNamespace: ns,
-	}); err != nil && !meta.IsNoMatchError(err) {
-		return fmt.Errorf("list ClusterQueues for %s: %w", ns, err)
+	if err := r.List(ctx, cqList, client.MatchingFields{IndexQueueNamespace: ns}); err != nil {
+		if isMissingIndexError(err) {
+			if lErr := r.List(ctx, cqList, client.MatchingLabels{
+				naming.LabelManagedBy:      naming.ManagedBy,
+				naming.LabelQueueNamespace: ns,
+			}); lErr != nil && !meta.IsNoMatchError(lErr) {
+				return fmt.Errorf("list ClusterQueues for %s: %w", ns, lErr)
+			}
+		} else if !meta.IsNoMatchError(err) {
+			return fmt.Errorf("list ClusterQueues for %s: %w", ns, err)
+		}
 	}
 	for i := range cqList.Items {
 		cq := &cqList.Items[i]
+		if cq.GetLabels()[naming.LabelManagedBy] != naming.ManagedBy {
+			continue
+		}
 		if wantCQs[cq.GetName()] || !cq.GetDeletionTimestamp().IsZero() {
 			continue
 		}

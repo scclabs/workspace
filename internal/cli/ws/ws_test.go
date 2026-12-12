@@ -465,7 +465,6 @@ func TestAccessLifecycleSetRoleExecAndAdoptLegacy(t *testing.T) {
 			Labels: map[string]string{
 				naming.LabelManagedBy:       naming.ManagedBy,
 				naming.LabelIdentityTier:    naming.IdentityTierTenant,
-				naming.LabelOwnerKind:       naming.OwnerKindNamespaceAccess,
 				naming.LabelAccessNamespace: "standalone-team",
 				naming.LabelAccessRole:      naming.AccessRoleRunner,
 			},

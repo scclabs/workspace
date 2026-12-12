@@ -101,10 +101,11 @@ type WorkspaceReader interface {
 
 // Clients bundles Kubernetes clients and selected cluster endpoint metadata.
 type Clients struct {
-	Kube     kubernetes.Interface
-	WS       WorkspaceReader
-	Ctrl     ctrlclient.Client
-	Endpoint ClusterEndpoint
+	Kube        kubernetes.Interface
+	WS          WorkspaceReader
+	Ctrl        ctrlclient.Client
+	Endpoint    ClusterEndpoint
+	EndpointErr error
 }
 
 // NewClientScheme returns a runtime.Scheme with corev1 and workspace.scclabs.dev/v1alpha1 registered.
@@ -236,13 +237,14 @@ func LoadClients(flags *KubeFlags) (*Clients, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load kubeconfig: %w", err)
 	}
-	rawCfg, err := clientCfg.RawConfig()
-	if err != nil {
-		return nil, fmt.Errorf("read raw kubeconfig: %w", err)
-	}
-	endpoint, err := ExtractClusterEndpoint(&rawCfg, overrides.CurrentContext)
-	if err != nil {
-		return nil, err
+	var (
+		endpoint    ClusterEndpoint
+		endpointErr error
+	)
+	if rawCfg, rawErr := clientCfg.RawConfig(); rawErr != nil {
+		endpointErr = fmt.Errorf("read raw kubeconfig: %w", rawErr)
+	} else {
+		endpoint, endpointErr = ExtractClusterEndpoint(&rawCfg, overrides.CurrentContext)
 	}
 
 	kubeClient, err := kubernetes.NewForConfig(restCfg)
@@ -262,10 +264,11 @@ func LoadClients(flags *KubeFlags) (*Clients, error) {
 		return nil, fmt.Errorf("build controller-runtime client: %w", err)
 	}
 	return &Clients{
-		Kube:     kubeClient,
-		WS:       wsReader,
-		Ctrl:     ctrlClient,
-		Endpoint: endpoint,
+		Kube:        kubeClient,
+		WS:          wsReader,
+		Ctrl:        ctrlClient,
+		Endpoint:    endpoint,
+		EndpointErr: endpointErr,
 	}, nil
 }
 

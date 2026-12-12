@@ -20,12 +20,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -45,6 +50,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -91,6 +97,7 @@ type workspaceSyncState struct {
 	suspended  bool
 	frozen     bool
 	generation int64
+	namespace  string
 }
 
 // WorkspaceReconciler manages the Workspace Namespace lifecycle, security
@@ -130,18 +137,20 @@ type WorkspaceReconciler struct {
 	ManagersNamespace string
 	// MaxConcurrentReconciles optionally overrides worker concurrency.
 	MaxConcurrentReconciles int
+	// ShardID and ShardCount partition Workspace ownership across horizontal shards.
+	ShardID    int
+	ShardCount int
 	// SharedSecretCache optionally supplies a namespace+shareable-label-scoped cache
 	// for watching platform sharedResources source Secrets without widening the main Secret cache.
 	SharedSecretCache cache.Cache
 	// Now overrides time.Now in tests.
 	Now func() time.Time
 
-	configGen        atomic.Uint64
-	stateMu          sync.Mutex
-	syncState        map[string]workspaceSyncState
-	gpuAccrual       map[string]gpuAccrualSample
-	sharedCMKeys     map[types.NamespacedName]struct{}
-	sharedSecretKeys map[types.NamespacedName]struct{}
+	configGen       atomic.Uint64
+	stateMu         sync.Mutex
+	syncState       map[string]workspaceSyncState
+	gpuAccrual      map[string]gpuAccrualSample
+	sharedWatchSets sharedSourceWatchSets
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
@@ -246,11 +255,13 @@ func (r *WorkspaceReconciler) markAllNeedsFull() {
 	r.stateMu.Unlock()
 }
 
-func (r *WorkspaceReconciler) clearWorkspaceState(wsName string) {
+func (r *WorkspaceReconciler) clearWorkspaceState(wsName string) string {
 	r.stateMu.Lock()
+	ns := r.syncState[wsName].namespace
 	delete(r.syncState, wsName)
 	delete(r.gpuAccrual, wsName)
 	r.stateMu.Unlock()
+	return ns
 }
 
 func (r *WorkspaceReconciler) recordFullSync(ws *v1.Workspace, cfgGen uint64, suspended, frozen bool) {
@@ -269,6 +280,7 @@ func (r *WorkspaceReconciler) recordFullSync(ws *v1.Workspace, cfgGen uint64, su
 		suspended:  suspended,
 		frozen:     frozen,
 		generation: ws.Generation,
+		namespace:  ws.Status.Namespace,
 	}
 	r.stateMu.Unlock()
 }
@@ -285,8 +297,11 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	ws := &v1.Workspace{}
 	if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.clearWorkspaceState(req.Name)
-			deleteWorkspaceMetrics(req.Name)
+			ns := r.clearWorkspaceState(req.Name)
+			if ns == "" {
+				ns = req.Name
+			}
+			deleteWorkspaceMetrics(req.Name, ns)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -300,20 +315,22 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if !ws.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
 			r.clearWorkspaceState(ws.Name)
-			deleteWorkspaceMetrics(ws.Name)
+			deleteWorkspaceMetrics(ws.Name, ns)
 			return ctrl.Result{}, nil
 		}
-		done, err := r.finalize(ctx, ws, cfg, ns)
-		if err != nil || !done {
-			return ctrl.Result{RequeueAfter: time.Second}, err
+		if err := r.finalize(ctx, ws, cfg, ns); err != nil {
+			return ctrl.Result{}, err
 		}
 		r.clearWorkspaceState(ws.Name)
-		deleteWorkspaceMetrics(ws.Name)
+		deleteWorkspaceMetrics(ws.Name, ns)
+		base := ws.DeepCopy()
 		controllerutil.RemoveFinalizer(ws, naming.FinalizerWorkspace)
-		return ctrl.Result{}, r.Update(ctx, ws)
+		return ctrl.Result{}, r.Patch(ctx, ws, client.MergeFrom(base))
 	}
-	if controllerutil.AddFinalizer(ws, naming.FinalizerWorkspace) {
-		if err := r.Update(ctx, ws); err != nil {
+	if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
+		base := ws.DeepCopy()
+		controllerutil.AddFinalizer(ws, naming.FinalizerWorkspace)
+		if err := r.Patch(ctx, ws, client.MergeFrom(base)); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -443,10 +460,13 @@ func apply(ctx context.Context, c client.Client, obj client.Object) error {
 	return c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), fieldOwner, client.ForceOwnership)
 }
 
-func deleteWorkspaceMetrics(name string) {
+func deleteWorkspaceMetrics(name, ns string) {
 	metrics.DeleteWorkspace(name)
 	metrics.DeleteExpired(name)
 	metrics.DeleteComputeGPUSeconds(name)
+	if ns != "" {
+		metrics.DeleteNamespaceQueue(ns)
+	}
 }
 
 // applyIfChangedWithReader compares desired obj against the object read via reader
@@ -477,6 +497,175 @@ func applyIfChangedWithReader(ctx context.Context, c client.Client, reader clien
 	return apply(ctx, c, obj)
 }
 
+func isManagedByWorkspace(o client.Object) bool {
+	return o != nil && o.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+}
+
+func workspaceNameForObject(ctx context.Context, c client.Reader, o client.Object) string {
+	if o == nil {
+		return ""
+	}
+	if w := o.GetLabels()[naming.LabelWorkspace]; w != "" {
+		return w
+	}
+	for _, ref := range o.GetOwnerReferences() {
+		if ref.Kind == naming.OwnerKindWorkspace && ref.Name != "" {
+			return ref.Name
+		}
+	}
+	nsName := o.GetNamespace()
+	if nsName == "" {
+		nsName = o.GetLabels()[naming.LabelQueueNamespace]
+	}
+	if nsName != "" && c != nil {
+		ns := &corev1.Namespace{}
+		if err := c.Get(ctx, types.NamespacedName{Name: nsName}, ns); err == nil {
+			return ns.Labels[naming.LabelWorkspace]
+		}
+	}
+	return ""
+}
+
+func roleBindingWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return isManagedByWorkspace(e.Object) && e.Object.GetName() != naming.PlatformManagersRoleBindingName
+		},
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldRB, ok1 := e.ObjectOld.(*rbacv1.RoleBinding)
+			newRB, ok2 := e.ObjectNew.(*rbacv1.RoleBinding)
+			if !ok1 || !ok2 {
+				return false
+			}
+			if !isManagedByWorkspace(oldRB) && !isManagedByWorkspace(newRB) {
+				return false
+			}
+			return oldRB.DeletionTimestamp.IsZero() != newRB.DeletionTimestamp.IsZero() ||
+				oldRB.Annotations[naming.AnnotationExpiresAt] != newRB.Annotations[naming.AnnotationExpiresAt] ||
+				!maps.Equal(oldRB.Labels, newRB.Labels) ||
+				oldRB.RoleRef != newRB.RoleRef ||
+				!equality.Semantic.DeepEqual(oldRB.Subjects, newRB.Subjects)
+		},
+	}
+}
+
+func networkPolicyWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNP, ok1 := e.ObjectOld.(*networkingv1.NetworkPolicy)
+			newNP, ok2 := e.ObjectNew.(*networkingv1.NetworkPolicy)
+			if !ok1 || !ok2 {
+				return false
+			}
+			if !isManagedByWorkspace(oldNP) && !isManagedByWorkspace(newNP) {
+				return false
+			}
+			return oldNP.DeletionTimestamp.IsZero() != newNP.DeletionTimestamp.IsZero() ||
+				!maps.Equal(oldNP.Labels, newNP.Labels) ||
+				!equality.Semantic.DeepEqual(oldNP.Spec, newNP.Spec)
+		},
+	}
+}
+
+func resourceQuotaWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldRQ, ok1 := e.ObjectOld.(*corev1.ResourceQuota)
+			newRQ, ok2 := e.ObjectNew.(*corev1.ResourceQuota)
+			if !ok1 || !ok2 {
+				return false
+			}
+			if !isManagedByWorkspace(oldRQ) && !isManagedByWorkspace(newRQ) {
+				return false
+			}
+			// Ignore status-only ResourceQuota updates (Pod create/delete churn).
+			return oldRQ.DeletionTimestamp.IsZero() != newRQ.DeletionTimestamp.IsZero() ||
+				!maps.Equal(oldRQ.Labels, newRQ.Labels) ||
+				!equality.Semantic.DeepEqual(oldRQ.Spec, newRQ.Spec)
+		},
+	}
+}
+
+func limitRangeWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldLR, ok1 := e.ObjectOld.(*corev1.LimitRange)
+			newLR, ok2 := e.ObjectNew.(*corev1.LimitRange)
+			if !ok1 || !ok2 {
+				return false
+			}
+			if !isManagedByWorkspace(oldLR) && !isManagedByWorkspace(newLR) {
+				return false
+			}
+			return oldLR.DeletionTimestamp.IsZero() != newLR.DeletionTimestamp.IsZero() ||
+				!maps.Equal(oldLR.Labels, newLR.Labels) ||
+				!equality.Semantic.DeepEqual(oldLR.Spec, newLR.Spec)
+		},
+	}
+}
+
+func clusterQueueWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldCQ, ok1 := e.ObjectOld.(*unstructured.Unstructured)
+			newCQ, ok2 := e.ObjectNew.(*unstructured.Unstructured)
+			if !ok1 || !ok2 {
+				return false
+			}
+			if !isManagedByWorkspace(oldCQ) && !isManagedByWorkspace(newCQ) {
+				return false
+			}
+			if oldCQ.GetGeneration() != newCQ.GetGeneration() ||
+				oldCQ.GetDeletionTimestamp().IsZero() != newCQ.GetDeletionTimestamp().IsZero() ||
+				!maps.Equal(oldCQ.GetLabels(), newCQ.GetLabels()) {
+				return true
+			}
+			// StripClusterQueueCacheTransform retains only flavorsUsage and flavorsReservation in status.
+			oldUsage, _, _ := unstructured.NestedFieldNoCopy(oldCQ.Object, naming.KeyStatus, "flavorsUsage")
+			newUsage, _, _ := unstructured.NestedFieldNoCopy(newCQ.Object, naming.KeyStatus, "flavorsUsage")
+			if !equality.Semantic.DeepEqual(oldUsage, newUsage) {
+				return true
+			}
+			oldRes, _, _ := unstructured.NestedFieldNoCopy(oldCQ.Object, naming.KeyStatus, "flavorsReservation")
+			newRes, _, _ := unstructured.NestedFieldNoCopy(newCQ.Object, naming.KeyStatus, "flavorsReservation")
+			return !equality.Semantic.DeepEqual(oldRes, newRes)
+		},
+	}
+}
+
+func localQueueWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			if !isManagedByWorkspace(e.ObjectOld) && !isManagedByWorkspace(e.ObjectNew) {
+				return false
+			}
+			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() ||
+				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+		},
+	}
+}
+
 func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.RESTMapper == nil {
 		r.RESTMapper = mgr.GetRESTMapper()
@@ -487,8 +676,9 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.updateSharedSourceWatchSets(initCfg)
 	}
 
-	byWorkspaceLabel := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-		if w := o.GetLabels()[naming.LabelWorkspace]; w != "" {
+	byWorkspaceChild := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		w := workspaceNameForObject(ctx, mgr.GetClient(), o)
+		if w != "" && ShardFor(w, r.ShardID, r.ShardCount) {
 			r.markNeedsFull(w)
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: w}}}
 		}
@@ -504,7 +694,11 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		out := make([]reconcile.Request, 0, len(list.Items))
 		for i := range list.Items {
-			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: list.Items[i].Name}})
+			name := list.Items[i].Name
+			if !ShardFor(name, r.ShardID, r.ShardCount) {
+				continue
+			}
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: name}})
 		}
 		return out
 	}
@@ -527,10 +721,22 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	})
 
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.Workspace{}, builder.WithPredicates(specOrDeletionPredicate)).
-		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).
+		For(&v1.Workspace{}, builder.WithPredicates(ShardPredicate(r.ShardID, r.ShardCount), specOrDeletionPredicate)).
+		Watches(&corev1.Namespace{}, byWorkspaceChild, managed).
 		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
-		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS)))
+		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS))).
+		Watches(&rbacv1.RoleBinding{}, byWorkspaceChild, builder.WithPredicates(roleBindingWatchPredicate()))
+	if !r.NetworkDisabled {
+		b = b.Watches(&networkingv1.NetworkPolicy{}, byWorkspaceChild, builder.WithPredicates(networkPolicyWatchPredicate()))
+	}
+	if !r.QuotaDisabled {
+		b = b.Watches(&corev1.ResourceQuota{}, byWorkspaceChild, builder.WithPredicates(resourceQuotaWatchPredicate())).
+			Watches(&corev1.LimitRange{}, byWorkspaceChild, builder.WithPredicates(limitRangeWatchPredicate()))
+	}
+	if r.Kueue && !r.QueueDisabled {
+		b = b.Watches(unstructuredCacheKey(kf.ClusterQueueGVK), byWorkspaceChild, builder.WithPredicates(clusterQueueWatchPredicate())).
+			Watches(unstructuredCacheKey(kf.LocalQueueGVK), byWorkspaceChild, builder.WithPredicates(localQueueWatchPredicate()))
+	}
 	if r.Catalog != nil && !r.QueueDisabled {
 		b = b.WatchesRawSource(source.Channel(r.Catalog.Subscribe(), allWorkspacesFull))
 	}

@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	authnv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -31,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -1894,4 +1896,192 @@ func TestPodMutator_SecurityRegressions(t *testing.T) {
 	}); resp.Allowed {
 		t.Fatal("expected secondary container hugepages-* request in Strict mode to be denied")
 	}
+}
+
+func TestHandleEphemeralContainersUpdate_DropNetRawProxyEnvAndHostPort(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-eph",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-eph",
+				naming.LabelWebhookMutate:      "true",
+				naming.LabelEgressProxyProfile: "corp",
+			},
+		},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data: map[string]string{
+			platform.ConfigKey: `
+network:
+  egressProfiles:
+    corp:
+      httpProxy: "http://proxy.internal:3128"
+      noProxy: ".svc,.cluster.local"
+`,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, cm).Build()
+	m := &PodMutator{
+		Client:  c,
+		Decoder: admission.NewDecoder(s),
+		Config:  &platform.Loader{Reader: c, Namespace: platform.DefaultNamespace},
+	}
+
+	oldPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "team-eph"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}},
+		},
+	}
+	newPod := oldPod.DeepCopy()
+	newPod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+		EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+			Name:  "dbg",
+			Image: "busybox",
+		},
+	}}
+	oldRaw, _ := json.Marshal(oldPod)
+	newRaw, _ := json.Marshal(newPod)
+
+	resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation:   admissionv1.Update,
+			SubResource: "ephemeralcontainers",
+			Namespace:   "team-eph",
+			UserInfo:    authnv1.UserInfo{Username: "alice"},
+			OldObject:   runtime.RawExtension{Raw: oldRaw},
+			Object:      runtime.RawExtension{Raw: newRaw},
+		},
+	})
+	if !resp.Allowed {
+		t.Fatalf("expected valid ephemeral container update to be allowed, got %+v", resp.Result)
+	}
+	var gotDropNetRaw, gotHTTPProxy bool
+	for _, op := range resp.Patches {
+		b, _ := json.Marshal(op)
+		if strings.Contains(op.Path, "/spec/ephemeralContainers/0/securityContext") && strings.Contains(string(b), "NET_RAW") {
+			gotDropNetRaw = true
+		}
+		if strings.Contains(op.Path, "/spec/ephemeralContainers/0/env") && strings.Contains(string(b), "http://proxy.internal:3128") {
+			gotHTTPProxy = true
+		}
+	}
+	if !gotDropNetRaw {
+		t.Fatalf("expected NET_RAW drop patch on new ephemeral container, patches=%+v", resp.Patches)
+	}
+	if !gotHTTPProxy {
+		t.Fatalf("expected egress proxy env patch on new ephemeral container, patches=%+v", resp.Patches)
+	}
+
+	// Ephemeral container with hostPort must be rejected (S9).
+	badPod := oldPod.DeepCopy()
+	badPod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+		EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+			Name:  "dbg-hostport",
+			Image: "busybox",
+			Ports: []corev1.ContainerPort{{ContainerPort: 8080, HostPort: 8080}},
+		},
+	}}
+	badRaw, _ := json.Marshal(badPod)
+	badResp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation:   admissionv1.Update,
+			SubResource: "ephemeralcontainers",
+			Namespace:   "team-eph",
+			UserInfo:    authnv1.UserInfo{Username: "alice"},
+			OldObject:   runtime.RawExtension{Raw: oldRaw},
+			Object:      runtime.RawExtension{Raw: badRaw},
+		},
+	})
+	if badResp.Allowed {
+		t.Fatal("expected ephemeral container with hostPort to be denied")
+	}
+}
+
+func TestBuildPodPatches_PreservesPodResourceClaims(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "team-a"},
+		Spec: corev1.PodSpec{
+			Resources: &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				Claims:   []corev1.ResourceClaim{{Name: "gpu-claim"}},
+			},
+			Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}},
+		},
+	}
+	snap := snapshotPod(pod)
+	pod.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("2")
+	ops := buildPodPatches(&snap, pod)
+	for _, op := range ops {
+		if op.Path == "/spec/resources" {
+			t.Fatalf("must not replace whole /spec/resources when claims are present (would drop claims): %+v", ops)
+		}
+	}
+}
+
+func TestVerifyPodControllerOwner_CacheCoalescing(t *testing.T) {
+	s := testScheme(t)
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "web-rs",
+			Namespace: "team-a",
+			UID:       "rs-uid-1",
+		},
+	}
+	base := fake.NewClientBuilder().WithScheme(s).WithObjects(rs).Build()
+	var gets int
+	counting := &countingGetReader{Reader: base, onGet: func() { gets++ }}
+	m := &PodMutator{Client: counting}
+	refs := []metav1.OwnerReference{{
+		APIVersion: "apps/v1",
+		Kind:       "ReplicaSet",
+		Name:       "web-rs",
+		UID:        "rs-uid-1",
+		Controller: new(true),
+	}}
+	for range 10 {
+		if err := m.verifyPodControllerOwner(context.Background(), "team-a", saRSController, refs, nil); err != nil {
+			t.Fatalf("verifyPodControllerOwner: %v", err)
+		}
+	}
+	if gets != 1 {
+		t.Fatalf("expected ownerVerifyCache to coalesce 10 calls into 1 GET, got %d", gets)
+	}
+}
+
+type countingGetReader struct {
+	client.Reader
+	onGet func()
+}
+
+func (r *countingGetReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if r.onGet != nil {
+		r.onGet()
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func FuzzBuildPodJSONPatch(f *testing.F) {
+	f.Add([]byte(`{"metadata":{"name":"p1","labels":{"a":"1"}},"spec":{"containers":[{"name":"c","image":"busybox"}]}}`),
+		[]byte(`{"metadata":{"name":"p1","labels":{"a":"2","b":"3"}},"spec":{"containers":[{"name":"c","image":"busybox","env":[{"name":"K","value":"V"}]}]}}`))
+	f.Add([]byte(`{"spec":{"containers":[{"name":"c"}]}}`),
+		[]byte(`{"spec":{"runtimeClassName":"nvidia","containers":[{"name":"c","securityContext":{"capabilities":{"drop":["NET_RAW"]}}}]}}`))
+	f.Fuzz(func(t *testing.T, origJSON, mutJSON []byte) {
+		var origPod, mutPod corev1.Pod
+		if err := json.Unmarshal(origJSON, &origPod); err != nil {
+			return
+		}
+		if err := json.Unmarshal(mutJSON, &mutPod); err != nil {
+			return
+		}
+		snap := snapshotPod(&origPod)
+		ops := buildPodPatches(&snap, &mutPod)
+		for _, op := range ops {
+			if op.Path == "" || op.Operation == "" {
+				t.Fatalf("invalid JSON patch op emitted: %+v", op)
+			}
+		}
+	})
 }

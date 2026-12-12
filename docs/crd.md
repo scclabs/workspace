@@ -14,8 +14,8 @@
 集群级静态目录对象，无控制器、无 `status`；仅 Tier 0 集群管理员可写（Tier 1 `workspace-platform-client` 为只读 `get`/`list`/`watch`）。规格由 CEL 规则在准入时校验：
 
 - `cpu`/`memory` 必须大于 0；
-- `gpuModel` 与 `gpu` 必须成对出现；
-- **多厂商 GPU 防护**：`gpuModel` 含 `/` 时作为多厂商扩展资源名（如 `amd.com/gpu`、`huawei.com/Ascend910`、`nvidia.com/mig-1g.5gb`），禁止与基础计算资源或保留前缀冲突；`rdma.resources` 必须至少包含一个正的扩展资源，且不能覆盖 `cpu`/`memory`/`ephemeral-storage`/`nvidia.com/gpu` 或多厂商 GPU 扩展资源；
+- `gpuModel` 与 `gpu > 0` 必须成对出现（`gpu > 0` 时必填 `gpuModel`，填写 `gpuModel` 时必须 `gpu > 0`）；
+- **多厂商 GPU 与 RDMA 资源校验**：`gpuModel` 可为型号短名（如 `h800`）或含 `/` 的多厂商/受控 MIG 扩展资源名（如 `amd.com/gpu`、`huawei.com/Ascend910`、`nvidia.com/mig-1g.5gb`）；`rdma.resources` 必须至少包含一个正的扩展资源，且 CEL 禁止覆盖 `cpu`/`memory`/`ephemeral-storage`/`nvidia.com/gpu`/`amd.com/gpu`/`huawei.com/Ascend*` 或 `nvidia.com/mig-*`；
 - **RDMA 注解白名单**：`rdma.annotations` 仅在 `mode: Multus` 时允许且必填，且仅放行精确键 `k8s.v1.cni.cncf.io/networks` 及非静态 IP 的 `ipam.spidernet.io/*`（禁止 `ipam.spidernet.io/ip` 与 `ipam.spidernet.io/ips`）。
 
 ```yaml
@@ -74,6 +74,17 @@ spec:
   topologyLevels:                 # 可选；按从粗到细排列的节点拓扑标签键（最多 8 项），投影 Kueue Topology 用于 TAS
     - nvidia.com/superpod-su
     - kubernetes.io/hostname
+  taints:                         # 可选；由控制器施加到成员节点并同步至 Kueue ResourceFlavor 的污点列表
+    - key: workspace.scclabs.dev/pool
+      value: h800-rdma
+      effect: NoSchedule          # NoSchedule（默认）| PreferNoSchedule | NoExecute
+  healthCheck:                    # 可选；识别硬件降级节点并从可售容量中剔除
+    unhealthyNodeConditions:
+      - type: GpuXidError
+        status: "True"
+    unhealthyNodeLabels:
+      node.kubernetes.io/hardware-unhealthy: "true"
+    autoTaintUnhealthy: false     # true 时自动打上 workspace.scclabs.dev/hardware-unhealthy:NoSchedule 污点
 ```
 
 `status` 字段：
@@ -83,6 +94,7 @@ spec:
 | `status.phase` | `Pending` / `Running` / `Degraded` |
 | `status.totalGPU` / `allocatedGPU` / `freeGPU` | 池内总卡、已分配卡、未请求卡 |
 | `status.healthyNodes` / `totalNodes` | Ready 节点数与匹配节点数 |
+| `status.unhealthyNodes` / `unhealthyNodeNames` | 被 `healthCheck` 判定为硬件不健康的节点数与节点名列表 |
 | `status.schedulableNodes` / `schedulableGPU` | 排除 Cordon、不健康节点与 `workspace.scclabs.dev/node-warming` 预热污点后的动态可用容量 |
 | `status.hotSpareGPU` | 预留的 N+1 热备卡数 |
 | `status.reclaimableSpotGPU` | 被低优 `spot` Pod 占用、可随时回收的卡数 |

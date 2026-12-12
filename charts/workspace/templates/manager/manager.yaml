@@ -12,6 +12,8 @@
 {{- if and (hasKey $metrics "secure") (not (kindIs "invalid" $metrics.secure)) }}
 {{-   $metricsSecure = $metrics.secure }}
 {{- end }}
+{{- $cm := .Values.certManager | default dict }}
+{{- $metricsCertEnabled := and $cm.enabled $metricsEnabled }}
 {{- $healthProbe := $mgr.healthProbe | default dict }}
 {{- $healthPort := $healthProbe.port | default 8081 }}
 {{- $wh := .Values.webhook | default dict }}
@@ -145,6 +147,9 @@ spec:
         {{- if not $metricsSecure }}
         - --metrics-secure=false
         {{- end }}
+        {{- if $metricsCertEnabled }}
+        - --metrics-cert-path=/tmp/k8s-metrics-server/metrics-certs
+        {{- end }}
         {{- else }}
         # Bind to :0 to disable the controller-runtime managed metrics server
         - --metrics-bind-address=0
@@ -152,6 +157,8 @@ spec:
         - --health-probe-bind-address=:{{ $healthPort }}
         - --accounts-namespace={{ include "workspace.accountsNamespace" . }}
         - --managers-namespace={{ include "workspace.managersNamespace" . }}
+        - --manager-sa-name={{ include "workspace.serviceAccountName" . }}
+        - --mode={{ $mgr.mode | default "all" }}
         - --controllers={{ include "workspace.controllersCSV" . }}
         - --kube-api-qps={{ $kubeAPIQPS }}
         - --kube-api-burst={{ $kubeAPIBurst }}
@@ -206,6 +213,11 @@ spec:
         - containerPort: {{ $healthPort }}
           name: health
           protocol: TCP
+        {{- if $metricsEnabled }}
+        - containerPort: {{ $metrics.port | default 8443 }}
+          name: metrics
+          protocol: TCP
+        {{- end }}
         {{- if $webhookEnabled }}
         - containerPort: {{ $wh.port | default 9443 }}
           name: webhook-server
@@ -235,9 +247,14 @@ spec:
             name: cert
             readOnly: true
           {{- end }}
+          {{- if $metricsCertEnabled }}
+          - mountPath: /tmp/k8s-metrics-server/metrics-certs
+            name: metrics-certs
+            readOnly: true
+          {{- end }}
           {{- if $mgr.extraVolumeMounts }}
           {{- toYaml $mgr.extraVolumeMounts | nindent 10 }}
-          {{- else if not $webhookEnabled }}
+          {{- else if not (or $webhookEnabled $metricsCertEnabled) }}
           []
           {{- end }}
       securityContext:
@@ -257,9 +274,15 @@ spec:
             defaultMode: 420
             secretName: {{ include "workspace.webhookCertSecretName" . }}
         {{- end }}
+        {{- if $metricsCertEnabled }}
+        - name: metrics-certs
+          secret:
+            defaultMode: 420
+            secretName: metrics-server-cert
+        {{- end }}
         {{- if $mgr.extraVolumes }}
         {{- toYaml $mgr.extraVolumes | nindent 8 }}
-        {{- else if not $webhookEnabled }}
+        {{- else if not (or $webhookEnabled $metricsCertEnabled) }}
         []
         {{- end }}
 {{- end }}

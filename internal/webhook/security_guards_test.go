@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	authnv1 "k8s.io/api/authentication/v1"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -297,6 +299,18 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 	}
 }
 
+//nolint:unparam // test helper mirrors maskCSIConfigMountsWithKey signature
+func maskCSIConfigMounts(
+	ctx context.Context,
+	pvcReader, scReader client.Reader,
+	namespace string,
+	pod *corev1.Pod,
+	rules []platform.CSIConfigMaskRule,
+	cache *pvcMaskCache,
+) (bool, error) {
+	return maskCSIConfigMountsWithKey(ctx, pvcReader, scReader, namespace, pod, rules, "", cache)
+}
+
 func TestMaskCSIConfigMounts(t *testing.T) {
 	s := testScheme(t)
 	rules := testJuiceFSMaskRules()
@@ -494,8 +508,24 @@ func TestIsTrustedCallerWithPrefixes_EmptySliceFailsClosed(t *testing.T) {
 	if isTrustedCallerWithPrefixes("system:serviceaccount:devbox-system:controller", []string{}) {
 		t.Fatal("expected devbox-system to fail closed when customPrefixes is []string{}")
 	}
-	if !isTrustedCallerWithPrefixes("system:node:worker-1", []string{}) {
-		t.Fatal("expected kubelet node identity to remain trusted")
+	if isTrustedCallerWithPrefixes("system:node:worker-1", []string{}) {
+		t.Fatal("expected system:node:* NOT to be unconditionally trusted")
+	}
+	if isTrustedCallerWithPrefixes("system:node:worker-1", nil) {
+		t.Fatal("expected system:node:* NOT to be trusted with default prefixes")
+	}
+	// Exact SA entry (no trailing ':') matches only that exact username, not prefixes.
+	exactOnly := []string{"system:serviceaccount:ops:controller"}
+	if !isTrustedCallerWithPrefixes("system:serviceaccount:ops:controller", exactOnly) {
+		t.Fatal("expected exact SA entry to match identical username")
+	}
+	if isTrustedCallerWithPrefixes("system:serviceaccount:ops:controller-evil", exactOnly) {
+		t.Fatal("expected exact SA entry NOT to prefix-match longer username")
+	}
+	// Prefix entry (trailing ':') matches any SA in that namespace.
+	prefixOnly := []string{"system:serviceaccount:ops:"}
+	if !isTrustedCallerWithPrefixes("system:serviceaccount:ops:any-sa", prefixOnly) {
+		t.Fatal("expected trailing-colon prefix entry to match SA in namespace")
 	}
 	// With Integrations.DevBox enabled, devbox-system is trusted unless customPrefixes is explicit empty.
 	devBoxCfg := &platform.Config{Integrations: platform.IntegrationsConfig{DevBox: true}}
@@ -574,5 +604,73 @@ func TestMaskCSIConfigMounts_EphemeralAndDefaultStorageClass(t *testing.T) {
 	}}
 	if _, err := maskCSIConfigMounts(context.Background(), c, c, "modelbest", bypass, rules, nil); err == nil {
 		t.Fatal("expected subPath=.config on ephemeral default-SC CSI volume to be denied")
+	}
+}
+
+func TestPVCMaskCacheTTLAndLRU(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	cache := pvcMaskCache{
+		maxEntries: cacheShardCount * 2, // 2 per shard
+		now:        func() time.Time { return now },
+	}
+	negKey := pvcMaskCacheKey{namespace: "ns", claimName: "neg-pvc", rulesKey: "r1"}
+	posKey := pvcMaskCacheKey{namespace: "ns", claimName: "pos-pvc", rulesKey: "r1"}
+	cache.set(negKey, pvcMaskCacheEntry{matched: false})
+	cache.set(posKey, pvcMaskCacheEntry{matched: true})
+
+	if _, ok := cache.get(negKey); !ok {
+		t.Fatal("expected negative entry to hit immediately")
+	}
+	if _, ok := cache.get(posKey); !ok {
+		t.Fatal("expected positive entry to hit immediately")
+	}
+
+	// After 6s (> 5s negative TTL, < 60s positive TTL), negative entry expires (S3), positive remains.
+	now = now.Add(6 * time.Second)
+	if _, ok := cache.get(negKey); ok {
+		t.Fatal("expected negative entry to expire after short TTL (5s)")
+	}
+	if _, ok := cache.get(posKey); !ok {
+		t.Fatal("expected positive entry to remain cached at 6s")
+	}
+
+	// After 61s, positive entry also expires.
+	now = now.Add(56 * time.Second)
+	if _, ok := cache.get(posKey); ok {
+		t.Fatal("expected positive entry to expire after 60s TTL")
+	}
+}
+
+func TestForbiddenNVIDIAEnvFromPrefixSplitBypass(t *testing.T) {
+	for _, prefix := range []string{"N", "NV", "NVI", "NVIDIA_", "NVIDIA_VISIBLE_", "NVIDIA_MOUNT_", "NVIDIA_CUSTOM"} {
+		if !isForbiddenNVIDIAEnvPrefix(prefix) {
+			t.Errorf("expected envFrom prefix %q to be forbidden", prefix)
+		}
+	}
+	for _, okPrefix := range []string{"", "APP_", "MY_NVIDIA_"} {
+		if isForbiddenNVIDIAEnvPrefix(okPrefix) {
+			t.Errorf("expected envFrom prefix %q to be allowed", okPrefix)
+		}
+	}
+
+	s := testScheme(t)
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "sneaky-cm", Namespace: "team-a"},
+		Data:       map[string]string{"VIDIA_VISIBLE_DEVICES": "all"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(cm).Build()
+	ps := &corev1.PodSpec{
+		Containers: []corev1.Container{{
+			Name: "app",
+			EnvFrom: []corev1.EnvFromSource{{
+				Prefix: "N",
+				ConfigMapRef: &corev1.ConfigMapEnvSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "sneaky-cm"},
+				},
+			}},
+		}},
+	}
+	if err := validatePodSecretAndEnvRefs(context.Background(), c, c, "team-a", ps); err == nil {
+		t.Fatal("expected envFrom prefix \"N\" + ConfigMap key VIDIA_VISIBLE_DEVICES to be blocked")
 	}
 }

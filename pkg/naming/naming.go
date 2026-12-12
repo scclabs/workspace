@@ -133,7 +133,6 @@ const (
 	OwnerKindNamespaceNetwork = "NamespaceNetwork"
 	OwnerKindNamespaceQuota   = "NamespaceQuota"
 	OwnerKindNamespaceQueue   = "NamespaceQueue"
-	OwnerKindNamespaceAccess  = "NamespaceAccess"
 )
 
 // Kueue cohort and priority threshold constants.
@@ -206,12 +205,6 @@ const (
 	AnnotationFrozenRole = "workspace.scclabs.dev/frozen-role"
 	// AnnotationAdopted marks an existing Namespace explicitly adopted by a Workspace.
 	AnnotationAdopted = "workspace.scclabs.dev/adopted"
-	// AnnotationPreExistingChild marks a standalone Namespace* CR that existed prior to Workspace adoption
-	// so Workspace teardown detaches ownership instead of deleting the user's pre-existing CR.
-	AnnotationPreExistingChild = "workspace.scclabs.dev/pre-existing"
-	// AnnotationQueueManagedITPolicy marks a Namespace whose instance-type-policy label
-	// was defaulted by standalone NamespaceQueue.
-	AnnotationQueueManagedITPolicy = "workspace.scclabs.dev/queue-managed-it-policy"
 	// AnnotationHasSharedResources records on a Workspace Namespace that shared platform
 	// ConfigMaps or Secrets have been synced so stale copies are pruned when removed.
 	AnnotationHasSharedResources = "workspace.scclabs.dev/has-shared-resources"
@@ -220,14 +213,6 @@ const (
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
 	// FinalizerResourcePool protects ResourcePool teardown until managed node taints/cordons are cleaned up.
 	FinalizerResourcePool = "workspace.scclabs.dev/resourcepool"
-	// FinalizerNamespaceNetwork protects NamespaceNetwork teardown until network policies and label are cleaned up.
-	FinalizerNamespaceNetwork = "workspace.scclabs.dev/namespacenetwork"
-	// FinalizerNamespaceQuota protects NamespaceQuota teardown until the managed ResourceQuota is deleted.
-	FinalizerNamespaceQuota = "workspace.scclabs.dev/namespacequota"
-	// FinalizerNamespaceQueue protects NamespaceQueue teardown until managed queues and labels are deleted.
-	FinalizerNamespaceQueue = "workspace.scclabs.dev/namespacequeue"
-	// FinalizerNamespaceAccess protects NamespaceAccess teardown until managed accounts and bindings are deleted.
-	FinalizerNamespaceAccess = "workspace.scclabs.dev/namespaceaccess"
 )
 
 // Fixed names inside a workspace namespace or cluster.
@@ -467,15 +452,6 @@ func NamespaceAccountName(namespace, subject string) string {
 	return BoundedName("wsn-" + n + "-" + s)
 }
 
-// NamespaceIssuerRoleName returns the Role/RoleBinding name in accountsNamespace for delegateIssuance.
-func NamespaceIssuerRoleName(namespace string) string {
-	n := SanitizeName(namespace)
-	if n == "" {
-		return ""
-	}
-	return BoundedName("wsn-" + n + "-issuer")
-}
-
 // PlatformClusterRoleBindingName returns the ClusterRoleBinding name for a Tier 1 SA.
 func PlatformClusterRoleBindingName(saName string) string {
 	return BoundedName(saName + "-platform")
@@ -570,14 +546,12 @@ func IsReservedNamespace(ns, platformNS, accountsNS, managersNS string, extra ..
 
 // Keys of unstructured object maps.
 const (
-	KeyAPIVersion = "apiVersion"
-	KeyKind       = "kind"
-	KeyMetadata   = "metadata"
-	KeyName       = "name"
-	KeyNamespace  = "namespace"
-	KeyLabels     = "labels"
-	KeySpec       = "spec"
-	KeyStatus     = "status"
+	KeyMetadata  = "metadata"
+	KeyName      = "name"
+	KeyNamespace = "namespace"
+	KeyLabels    = "labels"
+	KeySpec      = "spec"
+	KeyStatus    = "status"
 )
 
 // WorkspaceTemplate, soft-deletion, and lifecycle metadata constants.

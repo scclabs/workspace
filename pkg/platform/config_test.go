@@ -840,13 +840,25 @@ network:
     pypi:
       httpProxy: "not-a-url"
 `,
-		"duplicate proxy profiles": `
+		"proxy url with userinfo": `
 network:
   egressProfiles:
-    a:
-      httpProxy: "http://proxy-a:3128"
-    b:
-      httpProxy: "http://proxy-b:3128"
+    pypi:
+      httpProxy: "http://user:pass@proxy.internal:3128"
+`,
+		"noProxy with newline": `
+network:
+  egressProfiles:
+    pypi:
+      httpProxy: "http://proxy.internal:3128"
+      noProxy: ".svc\n.cluster.local"
+`,
+		"noProxy with space": `
+network:
+  egressProfiles:
+    pypi:
+      httpProxy: "http://proxy.internal:3128"
+      noProxy: ".svc .cluster.local"
 `,
 		"empty domain": `
 network:
@@ -859,6 +871,23 @@ network:
 		if _, err := Parse([]byte(data)); err == nil {
 			t.Errorf("%s: expected validation error", name)
 		}
+	}
+
+	// Multiple global egress profiles may define httpProxy (B16).
+	multiProxy, err := Parse([]byte(`
+network:
+  egressProfiles:
+    proxy-a:
+      httpProxy: "http://proxy-a:3128"
+    proxy-b:
+      httpProxy: "http://proxy-b:3128"
+`))
+	if err != nil {
+		t.Fatalf("multiple global httpProxy profiles should be allowed: %v", err)
+	}
+	if multiProxy.Network.EgressProfiles["proxy-a"].HTTPProxy != "http://proxy-a:3128" ||
+		multiProxy.Network.EgressProfiles["proxy-b"].HTTPProxy != "http://proxy-b:3128" {
+		t.Fatalf("unexpected multiProxy profiles: %+v", multiProxy.Network.EgressProfiles)
 	}
 }
 
@@ -915,4 +944,23 @@ resourcePool:
 			t.Errorf("%s: expected validation error", name)
 		}
 	}
+}
+
+func FuzzPlatformConfigParse(f *testing.F) {
+	f.Add([]byte(""))
+	f.Add([]byte("namespacePrefix: ws-\n"))
+	f.Add([]byte("network:\n  egressProfiles:\n    p1:\n      httpProxy: http://proxy:3128\n      noProxy: .svc,.cluster.local\n"))
+	f.Add([]byte("storage:\n  csiConfigMasks:\n    - provisioner: csi.juicefs.com\n      configMapName: mask\n      mountSubPath: .jfs\n      maskFileName: mask\n"))
+	f.Add([]byte(":::invalid-yaml:::"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		cfg, err := Parse(data)
+		if err != nil {
+			return
+		}
+		if cfg == nil {
+			t.Fatalf("Parse returned nil config without error")
+		}
+		_ = cfg.CSIRulesFingerprint()
+		_ = cfg.EffectiveRoCEPolicyFor()
+	})
 }

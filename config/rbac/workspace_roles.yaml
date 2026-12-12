@@ -1,16 +1,13 @@
-# Roles bound by the operator for Project members. Members can be
-# ServiceAccounts in project-members or external OIDC Users/Groups; "admin",
-# "edit" or "view" is bound in the project namespace. The operator also creates
-# project:project:<name>, granting members read access to their Project, its
-# ClusterQueues, authorized ResourcePools, InstanceTypes and
-# ClusterTrainingRuntimes.
+# Roles bound in Workspace namespaces for tenant users and external runners.
+# Users can be ServiceAccounts in workspace-accounts or external OIDC Users/Groups.
 #
-# workspace-admin, workspace-edit and workspace-view aggregate every ClusterRole
-# labelled workspace.scclabs.dev/aggregate-to-member=<role>. The rules here cover
-# the third-party APIs the platform workloads use; a platform adds the rules for
-# its own kinds with its own labelled ClusterRoles.
+# workspace-admin, workspace-edit, workspace-view, workspace-external-runner, and
+# workspace-catalog-viewer aggregate ClusterRoles labelled with the corresponding
+# workspace.scclabs.dev/aggregate-to-* labels. Third-party workload CRDs (Kubeflow,
+# Ray, JobSet, LeaderWorkerSet, DevBox, Agent Sandbox, Gateway API) are added via
+# opt-in aggregated ClusterRoles rather than hardcoded here.
 #
-# Members cannot change quotas, network policies, RBAC or namespaces.
+# Workspace members cannot change quotas, network policies, RBAC, or namespaces.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -21,6 +18,10 @@ aggregationRule:
       workspace.scclabs.dev/aggregate-to-member: admin
   - matchLabels:
       workspace.scclabs.dev/aggregate-to-member: edit
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-admin: "true"
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-edit: "true"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -28,9 +29,8 @@ metadata:
   name: project-member-admin
   labels:
     workspace.scclabs.dev/aggregate-to-member: admin
+    workspace.scclabs.dev/aggregate-to-admin: "true"
 rules:
-# Project maintainers can manage project-scoped workloads, configs, and user secrets,
-# without mutating platform-enforced quotas, network policies, or RBAC bindings.
 - apiGroups: [""]
   resources: [configmaps, secrets, services]
   verbs: [get, list, watch, create, update, patch, delete]
@@ -43,18 +43,6 @@ rules:
 - apiGroups: [batch]
   resources: [jobs, cronjobs]
   verbs: [create, update, patch, delete]
-- apiGroups: [jobset.x-k8s.io]
-  resources: [jobsets]
-  verbs: [create, update, patch, delete]
-- apiGroups: [leaderworkerset.x-k8s.io]
-  resources: [leaderworkersets]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [kubeflow.org]
-  resources: [mpijobs, pytorchjobs, tfjobs, paddlejobs, xgboostjobs, jaxjobs]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [ray.io]
-  resources: [rayjobs, rayclusters]
-  verbs: [get, list, watch, create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -64,6 +52,8 @@ aggregationRule:
   clusterRoleSelectors:
   - matchLabels:
       workspace.scclabs.dev/aggregate-to-member: edit
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-edit: "true"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -71,6 +61,7 @@ metadata:
   name: project-member-edit
   labels:
     workspace.scclabs.dev/aggregate-to-member: edit
+    workspace.scclabs.dev/aggregate-to-edit: "true"
 rules:
 - apiGroups: [""]
   resources: [persistentvolumeclaims]
@@ -81,7 +72,6 @@ rules:
 - apiGroups: [""]
   resources: [pods/log, events, resourcequotas, limitranges, serviceaccounts, configmaps]
   verbs: [get, list, watch]
-# Shells and port-forwarding in tenant workloads and sandboxes (view members get none).
 - apiGroups: [""]
   resources: [pods/exec, pods/attach, pods/portforward]
   verbs: [get, create]
@@ -91,31 +81,9 @@ rules:
 - apiGroups: [batch]
   resources: [jobs, cronjobs]
   verbs: [get, list, watch]
-- apiGroups: [devbox.scclabs.dev]
-  resources: [devboxes]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [trainer.kubeflow.org]
-  resources: [trainjobs, trainingruntimes]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [jobset.x-k8s.io]
-  resources: [jobsets]
-  verbs: [get, list, watch]
 - apiGroups: [kueue.x-k8s.io]
   resources: [localqueues, workloads]
   verbs: [get, list, watch]
-# Agent sandboxes (SIG Apps agent-sandbox): members run their own sandboxes.
-- apiGroups: [agents.x-k8s.io]
-  resources: [sandboxes]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [agents.x-k8s.io]
-  resources: [sandboxes/status]
-  verbs: [get]
-- apiGroups: [extensions.agents.x-k8s.io]
-  resources: [sandboxtemplates]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [extensions.agents.x-k8s.io]
-  resources: [sandboxclaims, sandboxwarmpools]
-  verbs: [get, list, watch, create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -125,6 +93,8 @@ aggregationRule:
   clusterRoleSelectors:
   - matchLabels:
       workspace.scclabs.dev/aggregate-to-member: view
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-view: "true"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -132,41 +102,39 @@ metadata:
   name: project-member-view
   labels:
     workspace.scclabs.dev/aggregate-to-member: view
+    workspace.scclabs.dev/aggregate-to-view: "true"
 rules:
 - apiGroups: [""]
-  resources: [persistentvolumeclaims, pods, pods/log, events, resourcequotas, limitranges]
+  resources: [persistentvolumeclaims, pods, pods/log, events, resourcequotas, limitranges, services, configmaps]
   verbs: [get, list, watch]
-# The copy of the platform config the GUI reads; the operator writes it into each project.
-- apiGroups: [""]
-  resources: [configmaps]
-  resourceNames: [workspace-platform]
-  verbs: [get]
 - apiGroups: [events.k8s.io]
   resources: [events]
+  verbs: [get, list, watch]
+- apiGroups: [apps]
+  resources: [deployments, statefulsets, replicasets]
   verbs: [get, list, watch]
 - apiGroups: [batch]
   resources: [jobs, cronjobs]
   verbs: [get, list, watch]
-- apiGroups: [devbox.scclabs.dev]
-  resources: [devboxes]
-  verbs: [get, list, watch]
-- apiGroups: [trainer.kubeflow.org]
-  resources: [trainjobs, trainingruntimes]
-  verbs: [get, list, watch]
 - apiGroups: [kueue.x-k8s.io]
   resources: [localqueues, workloads]
-  verbs: [get, list, watch]
-- apiGroups: [agents.x-k8s.io]
-  resources: [sandboxes]
-  verbs: [get, list, watch]
-- apiGroups: [extensions.agents.x-k8s.io]
-  resources: [sandboxtemplates, sandboxclaims, sandboxwarmpools]
   verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: workspace-external-runner
+aggregationRule:
+  clusterRoleSelectors:
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-external-runner: "true"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-external-runner-core
+  labels:
+    workspace.scclabs.dev/aggregate-to-external-runner: "true"
 rules:
 - apiGroups: [""]
   resources: [persistentvolumeclaims, configmaps, services, pods]
@@ -186,33 +154,6 @@ rules:
 - apiGroups: [batch]
   resources: [jobs, cronjobs]
   verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [jobset.x-k8s.io]
-  resources: [jobsets]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [kubeflow.org]
-  resources: [mpijobs, pytorchjobs, tfjobs, paddlejobs, xgboostjobs, jaxjobs]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [ray.io]
-  resources: [rayjobs, rayclusters]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [leaderworkerset.x-k8s.io]
-  resources: [leaderworkersets]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [trainer.kubeflow.org]
-  resources: [trainjobs, trainingruntimes]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [agents.x-k8s.io]
-  resources: [sandboxes]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [extensions.agents.x-k8s.io]
-  resources: [sandboxtemplates, sandboxclaims, sandboxwarmpools]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [devbox.scclabs.dev]
-  resources: [devboxes, devboxcommits, devboxoperations]
-  verbs: [get, list, watch, create, update, patch, delete]
-- apiGroups: [devbox.scclabs.dev]
-  resources: [devboxes/status, devboxcommits/status, devboxoperations/status]
-  verbs: [get]
 - apiGroups: [kueue.x-k8s.io]
   resources: [localqueues, workloads]
   verbs: [get, list, watch]
@@ -221,6 +162,17 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: workspace-catalog-viewer
+aggregationRule:
+  clusterRoleSelectors:
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-catalog-viewer-core
+  labels:
+    workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"
 rules:
 - apiGroups: [workspace.scclabs.dev]
   resources: [instancetypes]
@@ -230,7 +182,4 @@ rules:
   verbs: [get, list, watch]
 - apiGroups: [storage.k8s.io]
   resources: [storageclasses]
-  verbs: [get, list, watch]
-- apiGroups: [trainer.kubeflow.org]
-  resources: [clustertrainingruntimes]
   verbs: [get, list, watch]

@@ -79,15 +79,19 @@ func BuildTrustedSAPrefixes(operatorNamespace, csv string, explicit bool) []stri
 }
 
 func isTrustedCallerWithPrefixes(username string, customPrefixes []string) bool {
-	if strings.HasPrefix(username, "system:node:") {
-		return true
-	}
 	prefixes := customPrefixes
 	if prefixes == nil {
 		prefixes = defaultTrustedSAPrefixes
 	}
 	for _, p := range prefixes {
-		if strings.HasPrefix(username, p) {
+		if p == "" {
+			continue
+		}
+		if strings.HasSuffix(p, ":") {
+			if strings.HasPrefix(username, p) {
+				return true
+			}
+		} else if username == p {
 			return true
 		}
 	}
@@ -667,6 +671,7 @@ func findCSIMaskedVolumes(
 	namespace string,
 	volumes []corev1.Volume,
 	rules []platform.CSIConfigMaskRule,
+	rulesKey string,
 	cache *pvcMaskCache,
 ) (map[string]platform.CSIConfigMaskRule, error) {
 	resolver := csiVolumeResolver{
@@ -674,6 +679,7 @@ func findCSIMaskedVolumes(
 		scReader:  scReader,
 		namespace: namespace,
 		rules:     rules,
+		rulesKey:  rulesKey,
 		cache:     cache,
 	}
 	var matched map[string]platform.CSIConfigMaskRule
@@ -817,16 +823,17 @@ func ensureCSIMaskVolumes(pod *corev1.Pod, usedRules map[string]platform.CSIConf
 	return nil
 }
 
-// maskCSIConfigMounts masks sensitive CSI driver config paths inside every
+// maskCSIConfigMountsWithKey masks sensitive CSI driver config paths inside every
 // container, initContainer, and ephemeralContainer that mounts a PVC or
 // ephemeral volume matching cfg.Storage.CSIConfigMasks. When rules is empty,
 // this is an O(1) no-op making zero API calls.
-func maskCSIConfigMounts(
+func maskCSIConfigMountsWithKey(
 	ctx context.Context,
 	pvcReader, scReader client.Reader,
 	namespace string,
 	pod *corev1.Pod,
 	rules []platform.CSIConfigMaskRule,
+	rulesKey string,
 	cache *pvcMaskCache,
 ) (bool, error) {
 	if len(rules) == 0 || pvcReader == nil || namespace == "" || pod == nil || len(pod.Spec.Volumes) == 0 {
@@ -835,7 +842,7 @@ func maskCSIConfigMounts(
 	if scReader == nil {
 		scReader = pvcReader
 	}
-	maskedVols, err := findCSIMaskedVolumes(ctx, pvcReader, scReader, namespace, pod.Spec.Volumes, rules, cache)
+	maskedVols, err := findCSIMaskedVolumes(ctx, pvcReader, scReader, namespace, pod.Spec.Volumes, rules, rulesKey, cache)
 	if err != nil || len(maskedVols) == 0 {
 		return false, err
 	}
@@ -872,17 +879,18 @@ func maskCSIConfigMounts(
 	return true, nil
 }
 
-// maskEphemeralContainersCSIMounts validates and masks CSI volume mounts on
+// maskEphemeralContainersCSIMountsWithKey validates and masks CSI volume mounts on
 // newly added ephemeralContainers during pods/ephemeralcontainers UPDATE.
 // Because Kubernetes forbids mutating spec.volumes on this subresource, if a
 // required mask volume is not already present on the Pod, it fails closed.
-func maskEphemeralContainersCSIMounts(
+func maskEphemeralContainersCSIMountsWithKey(
 	ctx context.Context,
 	pvcReader, scReader client.Reader,
 	namespace string,
 	pod *corev1.Pod,
 	indices []int,
 	rules []platform.CSIConfigMaskRule,
+	rulesKey string,
 	cache *pvcMaskCache,
 ) (bool, error) {
 	if len(rules) == 0 || len(indices) == 0 || pvcReader == nil || namespace == "" || pod == nil || len(pod.Spec.Volumes) == 0 {
@@ -891,7 +899,7 @@ func maskEphemeralContainersCSIMounts(
 	if scReader == nil {
 		scReader = pvcReader
 	}
-	maskedVols, err := findCSIMaskedVolumes(ctx, pvcReader, scReader, namespace, pod.Spec.Volumes, rules, cache)
+	maskedVols, err := findCSIMaskedVolumes(ctx, pvcReader, scReader, namespace, pod.Spec.Volumes, rules, rulesKey, cache)
 	if err != nil || len(maskedVols) == 0 {
 		return false, err
 	}

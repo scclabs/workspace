@@ -71,7 +71,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `integrations.devbox.enabled` | `false` | 按需启用 DevBox 集成：渲染 `devbox-policy`/`devbox-hardening-policy`/`devbox-image-policy`、DevBox 聚合 RBAC、向受信任 SA/控制器命名空间加入 `devbox-system`、同步 `platform.config.integrations.devbox: true` |
 | `integrations.overlayNRI.enabled` | `false` | 按需启用节点 `overlay-nri` 集成：激活 VAP 中的 `overlay.nri.scclabs.dev/*` 保护规则，同步 `platform.config.integrations.overlayNRI: true` |
 | `integrations.juicefsMask.enabled` | `false` | 按需启用 JuiceFS CSI `.config` 掩码集成：在 `secret-policy` 中保护 `workspace-jfs-mask` ConfigMap、为 Webhook 授予 `persistentvolumeclaims`/`storageclasses` 只读 RBAC、自动填充 `platform.config.storage.csiConfigMasks` 默认 JuiceFS 规则 |
-| `integrations.gatewayAPI.enabled` | `false` | 按需启用 Gateway API 租户隔离：渲染 `httproute-policy` 并同步 `platform.config.integrations.gatewayAPI: true` |
+| `integrations.gatewayAPI.enabled` | `false` | 按需启用 Gateway API 租户隔离：渲染 `httproute-policy`（覆盖 `HTTPRoute` 与 `GRPCRoute`）并同步 `platform.config.integrations.gatewayAPI: true` |
 | `integrations.kubeflow.enabled` | `false` | 按需启用 Kubeflow Training Operator（`kubeflow.org`）与 Trainer（`trainer.kubeflow.org`）集成：渲染聚合 RBAC（含 `clustertrainingruntimes` 目录只读）、Webhook 规则、`workload-queue-policy` 与 `manager-role` Webhook 只读权限，并将 `kubeflow`/`kubeflow-system` 加入默认 `trustedControllerNamespaces` |
 | `integrations.ray.enabled` | `false` | 按需启用 KubeRay（`ray.io`: `RayJob`/`RayCluster`）集成：聚合 RBAC、Webhook、`workload-queue-policy`、`manager-role` 与 `ray-system`/`kuberay-system` 控制器白名单 |
 | `integrations.jobset.enabled` | `false` | 按需启用 JobSet（`jobset.x-k8s.io`）集成：聚合 RBAC、Webhook、`workload-queue-policy`、`manager-role` 与 `jobset-system` 控制器白名单 |
@@ -82,11 +82,14 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `controllers.*` | 全 `true`（`resourcePool: null`、`sync: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`access`、`storage`、`sync`）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration`；`manager-role` 自动按模块及 `integrations.*` 裁剪最小权限（PVC/StorageClass Webhook 权限仅在启用 `juicefsMask` 或配置 `storage.csiConfigMasks` 时授予） |
-| `kueue.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；同时联动 `tenant-policy` 队列门控、`workload-queue-policy` 与 Kueue RBAC（含 `topologies`） |
-| `resourcePool.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；关闭后不运行节点池/硬件探测/Cohort 控制器 |
+| `controllers.*` | 全 `true`（`resourcePool: null`、`sync: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`sync` 共 6 个模块）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration`；`manager-role` 自动按模块及 `integrations.*` 裁剪最小权限（PVC/StorageClass Webhook 权限仅在启用 `juicefsMask` 或配置 `storage.csiConfigMasks` 时授予） |
+| `kueue.enabled` | `true` | 是否启用 Kueue 队列/Cohort/Flavor 投影（集群缺失 Kueue `v1beta2` 时运行时自动跳过）；同时联动 `tenant-policy` 队列门控、`workload-queue-policy` 与 Kueue RBAC（含 `topologies`） |
+| `resourcePool.enabled` | `true` | 是否启用物理 `ResourcePool`、`NodeHardwareProbe`、`CohortProjection` 与 `PriorityClass` 控制器；关闭后不运行节点池/硬件探测/Cohort 控制器 |
 | `manager.enabled` | `true` | 为 `false` 时只装 CRD 与 RBAC |
+| `manager.mode` | `all` | 运行模式：`all`（控制器 + Webhook）、`controllers`（仅控制器）或 `webhook`（仅 Webhook），透传给 `--mode` |
 | `manager.replicas` | `1` | 多副本需保持 `--leader-elect` |
+| `manager.pdb.enabled` / `minAvailable` / `maxUnavailable` | `false` / `1` / 空 | 可选 `PodDisruptionBudget`，高可用多副本部署时建议开启 |
+| `manager.extraVolumes` / `extraVolumeMounts` | `[]` / `[]` | 追加到 manager Pod / 容器的额外卷与挂载点 |
 | `manager.image.repository` / `tag` | `ghcr.io/scclabs/workspace` / Chart `appVersion` | |
 | `manager.kubeAPIQPS` / `kubeAPIBurst` | `100` / `200` | 控制客户端访问 API Server 的 QPS 与 Burst（100x 规模默认调优） |
 | `manager.maxConcurrentReconciles` | `8` | 按 Namespace 维度控制器的最大并发协调 worker 数 |
@@ -119,7 +122,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `admissionPolicy.forbidDevBoxExplicitResources` | `true` | `integrations.devbox.enabled=true` 且 `Strict` 模式下拒绝新建 DevBox 手填 `spec.resources` |
 | `admissionPolicy.enforceTenantSecurityPolicy` | `true` | 启用租户零信任安全策略（`tenant-policy`、`job-helper-policy`、`config-env-policy`、`pod-hardening-policy`、`workload-hardening-policy`、`secret-policy`、`service-policy`）；`kueue.enabled=true` 时同步启用 `workload-queue-policy` |
 | `admissionPolicy.requireKueueOnStandalonePods` | `null`（跟随 `kueue.enabled`） | 要求独立 Pod 创建时携带 Kueue `managed` 与 `schedulingGates` |
-| `admissionPolicy.trustedServiceAccountPrefixes` | `null`（默认仅含 release 命名空间 `system:serviceaccount:<release-ns>:`；`integrations.devbox.enabled=true` 时额外加入 `system:serviceaccount:devbox-system:`） | 豁免租户策略的受信任平台控制器 ServiceAccount 前缀；**每项必须为完整格式 `system:serviceaccount:<namespace>:`**（如 `["system:serviceaccount:my-platform-system:"]`），Helm 渲染时严格校验格式并拒绝空串/引号/反斜杠/空白；显式设为 `[]` 可清空额外前缀 |
+| `admissionPolicy.trustedServiceAccountPrefixes` | `null`（默认仅含 controller-manager 精确 SA `system:serviceaccount:<release-ns>:<sa-name>`；`integrations.devbox.enabled=true` 时额外加入 `system:serviceaccount:devbox-system:`） | 豁免租户策略的受信任平台控制器 ServiceAccount 前缀；**每项必须为完整格式 `system:serviceaccount:<namespace>:`**（如 `["system:serviceaccount:my-platform-system:"]`），Helm 渲染时严格校验格式并拒绝空串/引号/反斜杠/空白；显式设为 `[]` 可清空额外前缀 |
 | `admissionPolicy.trustedControllerNamespaces` | `null`（默认 `["kube-system", "kueue-system"]` + 已启用集成的控制器命名空间） | `tenant-policy` 与 `workload-queue-policy` 中显式认可的系统工作负载控制器命名空间白名单（取代旧版负向黑名单），并自动同步至 `workspace-platform` 的 `security.trustedControllerNamespaces` |
 | `admissionPolicy.tenantPolicyActions` | `[Deny]` | 核心租户策略动作（`tenant-policy`、`job-helper-policy`、`config-env-policy`、`workload-queue-policy`、`service-policy`） |
 | `admissionPolicy.hardeningPolicyActions` | `null`（默认 `[Deny]`，兼容旧键 `admissionPolicy.devboxHardeningActions`） | 加固策略动作（`pod-hardening-policy`、`workload-hardening-policy`、`devbox-hardening-policy`、`secret-policy`）；灰度期可设为 `[Warn, Audit]` |
@@ -160,7 +163,9 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `--zap-devel` | `false` | `false` 输出结构化 JSON 生产日志，`true` 切换开发格式 |
 | `--enable-kueue` | `true` | 关闭后不维护任何 Kueue 对象 |
 | `--enable-resourcepool-controller` | `true` | 同时控制 `ResourcePool` / `CohortProjection` / `NodeHardwareProbe` |
-| `--controllers` | 全部 8 个模块 | 逗号分隔启用的控制器列表：`workspace,resourcepool,network,quota,queue,access,storage,sync` |
+| `--mode` | `all` | 运行模式：`all`（控制器 + Webhook）、`controllers`（仅控制器）或 `webhook`（仅 Webhook） |
+| `--controllers` | 全部 6 个模块 | 逗号分隔启用的控制器列表：`workspace,resourcepool,network,quota,queue,sync` |
+| `--manager-sa-name` | `""`（Chart 自动注入） | controller-manager 的精确 ServiceAccount 名称，用于收紧准入豁免边界 |
 | `--enable-webhook` / `--webhook-port` | `false` / `9443` | Pod 与 Workload 准入突变 |
 | `--webhook-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
 | `--metrics-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
@@ -193,7 +198,9 @@ security:
   blockedSharedSecretNames: []    # Chart 自动追加 webhook 证书 Secret 名
 compute:
   defaultHotSpareNodes: 1         # 有保底承诺时默认预留的 N+1 热备节点数（纯 spot 无保底时自动为 0）
+  reservedEnabled: true           # 是否默认为带保底配额的 Workspace 创建 reserved 队列（纯弹性/潮汐集群可设 false）
   ondemandEnabled: true           # 潮汐 GPU 集群可全局设为 false（仅开放 spot 队列）
+  spotEnabled: true               # 是否默认创建抢占式 spot 队列
   defaultQueue: ondemand          # 潮汐 GPU 集群可全局设为 spot（用户缺省提交落入 spot）
   enableFairSharing: false        # 可选：为 Cohort 全局启用默认 Fair Sharing 权重
   defaultTopologyLevels: []       # 可选（最多 8 个唯一节点标签键，从粗到细），如 ["nvidia.com/superpod-su", "kubernetes.io/hostname"]
@@ -203,6 +210,7 @@ ingress:
   namespace: ""                   # 可选：Ingress 控制器所在命名空间
   cidrs: []                       # 可选：Ingress 控制器出口放行 CIDR 列表
 gateway:
+  name: ""                        # 可选：平台 Gateway API Gateway 名称（非空即启用）
   namespace: ""                   # 空表示未使用 Gateway API
   dedicatedWorkspaceLabel: ""     # Dedicated 模式下匹配目标 Workspace 网关 Pod 的标签键
   dedicatedNamespaceLabel: ""     # Dedicated 模式下限制仅允许对应命名空间网关访问的标签键
@@ -230,7 +238,7 @@ instanceTypes:
 network:
   dnsNamespace: kube-system
   sandboxNamespace: ""            # 默认 ""（空表示关闭；启用 Agent Sandbox 时可设如 agent-sandbox-system）
-  reservedNamespaces: []          # 可选：额外禁止 Workspace / Namespace* 操作的保留命名空间列表
+  reservedNamespaces: []          # 可选：额外禁止 Workspace 操作的保留命名空间列表
   systemNamespaces: []            # 默认 []；按需配置始终允许入站访问租户 Pod 的系统命名空间（如 [ingress-nginx]）
   allowedEgressNamespaces: []     # 默认 []；按需配置出口受限时仍放行的平台命名空间（如 [harbor]）
   allowedEgressCIDRs: []          # 默认 []；按需配置出口受限时放行的内部 CIDR（支持 IPv4 与 IPv6）
@@ -241,12 +249,20 @@ network:
     - "fd00:ec2::254/128"
     - "fe80::/10"
   intranetCIDRs: []               # 可选：全局封禁的私网 CIDR（{cidr, except}，支持 IPv4/IPv6）
+  clusterCIDRs: []                # 可选：从原生 NetworkPolicy 放行中排除的集群 Pod/Cluster CIDR
   nodeCIDRs: []                   # 可选：集群节点 CIDR，配合 deniedNodePorts 封禁管理端口（支持 IPv4/IPv6）
   nodeIPs: []                     # 可选：原生 NetworkPolicy 兜底放行的节点 IP（API/Ingress 端口）
   deniedNodePorts: []             # 空且配置 nodeCIDRs 时默认封禁 22,8080,2379,2380,9100,10250,10255,10257,10259,30000-32767
   podCIDRs: []                    # 可选：从原生 NetworkPolicy 0.0.0.0/0（及 ::/0）放行中排除的 Pod CIDR
   serviceCIDRs: []                # 可选：从原生 NetworkPolicy 0.0.0.0/0（及 ::/0）放行中排除的 Service CIDR
   rocePolicyFor: []               # 可选：MultiNetworkPolicy 绑定的跨 NS 限定 NAD 列表（如 [spiderpool/hca]）；空时自动从 instanceTypes.rdma.annotations 推导
+  egressProfiles: {}              # 可选：Tier 0 预置的具名出口白名单配置（domains/cidrs/ports/httpProxy/noProxy），供 Workspace.spec.network.egressProfiles 引用
+resourcePool:                     # 可选：全局节点硬件健康检测默认值
+  unhealthyNodeConditions: []     # 如 [{type: GpuXidError, status: "True"}]
+  unhealthyNodeLabels: {}         # 如 {node.kubernetes.io/hardware-unhealthy: "true"}
+  autoTaintUnhealthy: false       # true 时自动对硬件不健康节点添加 NoSchedule 污点
+lifecycle:                        # 可选：租户生命周期全局默认值
+  defaultDeletionProtection: false # 未显式声明 spec.deletionProtection 时的默认防删保护开关
 defaultQuota:                     # 可选：合并到非纳管 Workspace ResourceQuota 的全局默认对象计数
   # 注意：留空（省略字段）表示不限制；显式填 0 会完全禁止租户创建对应类型的任何对象！
   # persistentVolumeClaims: 64
@@ -285,11 +301,10 @@ podSecurity:
 
 多租户监控（`MetricsTenant`）与镜像仓库/伴生 `<ns>-build` 构建命名空间编排由独立仓库 `scclabs/observability` 与 `scclabs/imgbuild` 承接。协同部署时，可在 `workspace` 的 Helm Values 中将对应控制器命名空间加入 `admissionPolicy.trustedServiceAccountPrefixes`（如 `["system:serviceaccount:observability-system:", "system:serviceaccount:imgbuild-system:"]`），其写入租户命名空间的凭据默认已受 `admissionPolicy.protectedManagedBy` 与 `admissionPolicy.reservedSecretNames` 保护，`*-build` 命名空间默认豁免租户 VAP。
 
-## 模板、分片与闲置回收
+## 模板与分片
 
-- **`WorkspaceTemplate`（Tier 0 模板）**：集群管理员预置 `defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`，租户在 `Workspace.spec.templateRef` 引用（`syncPolicy: Once|Continuous`）；Tier 1 `adopt-scope-policy` 禁止在 `UPDATE` 阶段改指向。
+- **`WorkspaceTemplate`（Tier 0 模板）**：集群管理员预置 `defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`，租户在 `Workspace.spec.templateRef` 引用（`syncPolicy: Once`）；Tier 1 `adopt-scope-policy` 禁止在 `UPDATE` 阶段改指向。
 - **`manager.sharding`**：`shardCount=1`（默认）行为与单副本完全一致；扩容时按分片数部署多个 Manager 副本（每分片一个 leader）并设置互不相同的 `shardID`。分片仅覆盖租户级控制器。
-- **闲置回收**：`--enable-idle-reaper` 依据 `compute.idlePolicy`（`idleTimeoutMinutes` 与 `action`）暂停/排空闲置租户负载，指标 `workspace_idle_reaper_actions_total` 可按租户观测。
 - **一致性门禁**：`make helm-lint`、`go test ./test/chart/...` 与 `./hack/verify-consistency.sh`（或 `make verify-consistency`）共同校验 Chart/CRD/指标/文档一致性。
 
 ## 本地开发部署
@@ -297,7 +312,6 @@ podSecurity:
 ```bash
 make install          # 安装 CRD
 make run              # 本机运行 manager（读 ~/.kube/config）
-make deploy IMG=...   # kustomize 部署到集群
 make helm-deploy IMG=ghcr.io/scclabs/workspace:dev
-make undeploy && make uninstall
+make helm-uninstall && make uninstall
 ```

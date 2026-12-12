@@ -127,6 +127,34 @@ func (s *NodeAccountingStore) SetExtraGPUResources(extra []string) {
 	s.extraGPUs.Store(&cp)
 }
 
+// ResyncPods rebuilds the incremental per-node accounting tables from pods using
+// the store's current extra GPU resource list. Call this after SetExtraGPUResources
+// changes so already-cached Pods are re-summarized under the updated GPU names.
+func (s *NodeAccountingStore) ResyncPods(pods []corev1.Pod) {
+	if s == nil {
+		return
+	}
+	extra := s.loadExtraGPUs()
+	byUID := make(map[types.UID]podSummary, len(pods))
+	byNode := make(map[string]NodeAccounting)
+	for i := range pods {
+		p := &pods[i]
+		sum := summarizePod(p, extra)
+		if !sum.active {
+			continue
+		}
+		uid := podKey(p)
+		byUID[uid] = sum
+		acc := byNode[sum.nodeName]
+		applySummaryDelta(&acc, sum, +1)
+		byNode[sum.nodeName] = acc
+	}
+	s.mu.Lock()
+	s.byUID = byUID
+	s.byNode = byNode
+	s.mu.Unlock()
+}
+
 func (s *NodeAccountingStore) loadExtraGPUs() []string {
 	if p := s.extraGPUs.Load(); p != nil {
 		return *p

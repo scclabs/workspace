@@ -1,6 +1,6 @@
 apiVersion: v2
 name: workspace
-description: 多租户 Workspace、算力池（ResourcePool）与 GPU 实例规格（InstanceType）Kubernetes 算子，提供命名空间配额、网络隔离、可选 Kueue 队列与共享存储编排
+description: 多租户 Workspace、算力池（ResourcePool）与 GPU 实例规格（InstanceType）Kubernetes 算子，提供命名空间配额、网络隔离与可选 Kueue 队列编排
 home: https://github.com/scclabs/workspace
 sources:
   - https://github.com/scclabs/workspace

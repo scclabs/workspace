@@ -1,14 +1,14 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
-{{- if $adm.enforceTenantSecurityPolicy }}
+{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
+{{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
+{{- if and $adm.enforceTenantSecurityPolicy (or $overlayNRI $devbox) }}
 {{- $podHardeningName := include "workspace.resourceName" (dict "suffix" "pod-hardening-policy" "context" $) }}
 {{- $workloadHardeningName := include "workspace.resourceName" (dict "suffix" "workload-hardening-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
-{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
-{{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
 {{- $hardeningActions := (include "workspace.hardeningPolicyActionsData" . | fromJson).items }}
 {{- /*
-Core Pod hardening policy (always enabled when enforceTenantSecurityPolicy=true).
-Protects gateway.scclabs.dev/* metadata unconditionally; additionally guards
+Integration Pod hardening policy (gateway.scclabs.dev/* metadata protection is
+enforced unconditionally by tenant-policy and job-helper-policy). Guards
 overlay.nri.scclabs.dev/* when integrations.overlayNRI.enabled=true and locks
 devbox.scclabs.dev/* metadata on UPDATE when integrations.devbox.enabled=true.
 Uses admissionPolicy.hardeningPolicyActions so canary rollout never weakens
@@ -36,47 +36,13 @@ spec:
     expression: "!has(object.metadata.deletionTimestamp)"
   - name: not-build-namespace
     expression: {{ include "workspace.notBuildNamespaceCEL" . | quote }}
-  - name: not-kubelet
-    expression: "!request.userInfo.username.startsWith('system:node:')"
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
-  - name: isVerifiedPlatformPod
-    expression: >-
-      request.userInfo.username in [
-        'system:serviceaccount:kube-system:replicaset-controller',
-        'system:serviceaccount:kube-system:statefulset-controller',
-        'system:serviceaccount:kube-system:daemonset-controller'
-      ] &&
-      has(object.metadata.annotations) &&
-      object.metadata.annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true' &&
-      has(object.metadata.ownerReferences) &&
-      object.metadata.ownerReferences.exists(o,
-        has(o.controller) && o.controller &&
-        o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet'])
   validations:
-  - expression: >-
-      variables.isCreate
-        ? (variables.isVerifiedPlatformPod || (
-            !(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('gateway.scclabs.dev/'))) &&
-            !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('gateway.scclabs.dev/')))))
-        : ((!has(object.metadata.labels) || object.metadata.labels.all(k,
-             !k.startsWith('gateway.scclabs.dev/') ||
-             (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
-           (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-             !k.startsWith('gateway.scclabs.dev/') ||
-             (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))) &&
-           (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-             !k.startsWith('gateway.scclabs.dev/') ||
-             (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
-           (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
-             !k.startsWith('gateway.scclabs.dev/') ||
-             (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
-    message: "gateway.scclabs.dev/* Pod labels and annotations are platform-managed and immutable for tenant callers"
-    reason: Forbidden
   {{- if $overlayNRI }}
   - expression: >-
       variables.isCreate
@@ -110,11 +76,11 @@ spec:
   {{- end }}
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $podHardeningName "bindingSuffix" "pod-hardening-policy-binding" "legacySuffix" "pod-hardening-policy-legacy-binding" "actions" $hardeningActions) }}
+{{- if $overlayNRI }}
 ---
 {{- /*
-Core Workload hardening policy (always enabled when enforceTenantSecurityPolicy=true).
-Protects gateway.scclabs.dev/* metadata on Jobs and apps/v1 controllers (and their
-PodTemplates) unconditionally; additionally guards overlay.nri.scclabs.dev/* when
+Integration Workload hardening policy. Guards overlay.nri.scclabs.dev/*
+annotations on Jobs and apps/v1 controllers (and their PodTemplates) when
 integrations.overlayNRI.enabled=true.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
@@ -151,57 +117,13 @@ spec:
         object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Deployment'))
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   variables:
   - name: isUpdate
     expression: "request.operation == 'UPDATE'"
   validations:
-  # On UPDATE only new, modified, or removed keys are rejected so non-trusted
-  # controllers (e.g. Kueue unsuspending) can update objects created by platform controllers.
-  - expression: >-
-      (!has(object.metadata.labels) || object.metadata.labels.all(k,
-        !k.startsWith('gateway.scclabs.dev/') ||
-        (variables.isUpdate && has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) &&
-         oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
-      (!variables.isUpdate || !has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-        !k.startsWith('gateway.scclabs.dev/') ||
-        (has(object.metadata.labels) && (k in object.metadata.labels) &&
-         object.metadata.labels[k] == oldObject.metadata.labels[k]))) &&
-      (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-        !k.startsWith('gateway.scclabs.dev/') ||
-        (variables.isUpdate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
-         oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
-      (!variables.isUpdate || !has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
-        !k.startsWith('gateway.scclabs.dev/') ||
-        (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
-         object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
-      (!(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.labels)) ||
-        object.spec.template.metadata.labels.all(k,
-          !k.startsWith('gateway.scclabs.dev/') ||
-          (variables.isUpdate && has(oldObject.spec.template) && has(oldObject.spec.template.metadata) &&
-           has(oldObject.spec.template.metadata.labels) && (k in oldObject.spec.template.metadata.labels) &&
-           oldObject.spec.template.metadata.labels[k] == object.spec.template.metadata.labels[k]))) &&
-      (!variables.isUpdate || !(has(oldObject.spec.template) && has(oldObject.spec.template.metadata) && has(oldObject.spec.template.metadata.labels)) ||
-        oldObject.spec.template.metadata.labels.all(k,
-          !k.startsWith('gateway.scclabs.dev/') ||
-          (has(object.spec.template) && has(object.spec.template.metadata) &&
-           has(object.spec.template.metadata.labels) && (k in object.spec.template.metadata.labels) &&
-           object.spec.template.metadata.labels[k] == oldObject.spec.template.metadata.labels[k]))) &&
-      (!(has(object.spec.template) && has(object.spec.template.metadata) && has(object.spec.template.metadata.annotations)) ||
-        object.spec.template.metadata.annotations.all(k,
-          !k.startsWith('gateway.scclabs.dev/') ||
-          (variables.isUpdate && has(oldObject.spec.template) && has(oldObject.spec.template.metadata) &&
-           has(oldObject.spec.template.metadata.annotations) && (k in oldObject.spec.template.metadata.annotations) &&
-           oldObject.spec.template.metadata.annotations[k] == object.spec.template.metadata.annotations[k]))) &&
-      (!variables.isUpdate || !(has(oldObject.spec.template) && has(oldObject.spec.template.metadata) && has(oldObject.spec.template.metadata.annotations)) ||
-        oldObject.spec.template.metadata.annotations.all(k,
-          !k.startsWith('gateway.scclabs.dev/') ||
-          (has(object.spec.template) && has(object.spec.template.metadata) &&
-           has(object.spec.template.metadata.annotations) && (k in object.spec.template.metadata.annotations) &&
-           object.spec.template.metadata.annotations[k] == oldObject.spec.template.metadata.annotations[k])))
-    message: "gateway.scclabs.dev/* labels and annotations are reserved for platform controllers"
-    reason: Forbidden
-  {{- if $overlayNRI }}
+  # On UPDATE only new or modified keys are rejected so non-trusted controllers
+  # (e.g. Kueue unsuspending) can update objects created by platform controllers.
   - expression: >-
       (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
         !k.startsWith('overlay.nri.scclabs.dev/') ||
@@ -215,7 +137,7 @@ spec:
            oldObject.spec.template.metadata.annotations[k] == object.spec.template.metadata.annotations[k])))
     message: "overlay.nri.scclabs.dev/* annotations are reserved for platform controllers"
     reason: Forbidden
-  {{- end }}
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $workloadHardeningName "bindingSuffix" "workload-hardening-policy-binding" "legacySuffix" "workload-hardening-legacy-binding" "actions" $hardeningActions) }}
+{{- end }}
 {{- end }}

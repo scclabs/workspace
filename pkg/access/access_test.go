@@ -23,12 +23,15 @@ import (
 	"testing"
 	"time"
 
+	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 
 	"github.com/scclabs/workspace/pkg/naming"
 )
@@ -50,6 +53,17 @@ func TestGrantListAndDeleteSubjects(t *testing.T) {
 			},
 		},
 	)
+	kube.PrependReactor("create", "serviceaccounts", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "token" {
+			return false, nil, nil
+		}
+		return true, &authv1.TokenRequest{
+			Status: authv1.TokenRequestStatus{
+				Token:               "fake-jwt-token",
+				ExpirationTimestamp: metav1.NewTime(now.Add(time.Hour)),
+			},
+		}, nil
+	})
 	c := NewClient(kube)
 	c.Now = func() time.Time { return now }
 
@@ -223,5 +237,181 @@ func TestRotateServiceAccountUID(t *testing.T) {
 	}
 	if created.Annotations[naming.AnnotationRevocationGeneration] != "3" {
 		t.Fatalf("rev-gen = %q, want 3", created.Annotations[naming.AnnotationRevocationGeneration])
+	}
+}
+
+func TestAccessSecurityGuardrails(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	future := now.Add(2 * time.Hour)
+
+	// ParseExpiration rejects past timestamps.
+	if _, err := ParseExpiration(past.Format(time.RFC3339), 0, now); err == nil {
+		t.Fatal("expected ParseExpiration to reject past timestamp")
+	}
+	if got, err := ParseExpiration(future.Format(time.RFC3339), 0, now); err != nil || got == nil || !got.Equal(future) {
+		t.Fatalf("ParseExpiration future = (%v, %v), want %v", got, err, future)
+	}
+
+	kube := fake.NewSimpleClientset(
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   naming.AccountsNamespace,
+				Labels: map[string]string{naming.LabelIdentity: naming.IdentityAccounts},
+			},
+		},
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "ns-a",
+				Labels: map[string]string{naming.LabelAccessEnabled: "true"},
+			},
+		},
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "ns-b",
+				Labels: map[string]string{naming.LabelAccessEnabled: "true"},
+			},
+		},
+		&corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "unlabeled-ns",
+			},
+		},
+		&corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sa-suspended",
+				Namespace: naming.AccountsNamespace,
+				Annotations: map[string]string{
+					naming.AnnotationSuspended: "true",
+				},
+			},
+		},
+		&corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sa-expired",
+				Namespace: naming.AccountsNamespace,
+				Annotations: map[string]string{
+					naming.AnnotationExpiresAt: past.Format(time.RFC3339),
+				},
+			},
+		},
+		&corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sa-active",
+				Namespace: naming.AccountsNamespace,
+				Annotations: map[string]string{
+					naming.AnnotationExpiresAt: future.Format(time.RFC3339),
+				},
+			},
+		},
+	)
+	kube.PrependReactor("create", "serviceaccounts", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "token" {
+			return false, nil, nil
+		}
+		return true, &authv1.TokenRequest{
+			Status: authv1.TokenRequestStatus{
+				Token:               "fake-jwt-token",
+				ExpirationTimestamp: metav1.NewTime(now.Add(time.Hour)),
+			},
+		}, nil
+	})
+	c := NewClient(kube)
+	c.Now = func() time.Time { return now }
+
+	// Grant rejects unlabeled namespace.
+	if _, err := c.Grant(t.Context(), GrantOptions{
+		Namespace: "unlabeled-ns",
+		Kind:      KindServiceAccount,
+		Subject:   "alice",
+		Role:      naming.AccessRoleRunner,
+	}); err == nil {
+		t.Fatal("expected Grant on unlabeled namespace to fail")
+	}
+
+	// Cross-namespace SA hijacking via ExplicitSA is rejected.
+	if _, err := c.Grant(t.Context(), GrantOptions{
+		Namespace:  "ns-a",
+		Kind:       KindServiceAccount,
+		Subject:    "alice",
+		ExplicitSA: "shared-sa",
+		Role:       naming.AccessRoleRunner,
+	}); err != nil {
+		t.Fatalf("Grant ns-a: %v", err)
+	}
+	if _, err := c.Grant(t.Context(), GrantOptions{
+		Namespace:  "ns-b",
+		Kind:       KindServiceAccount,
+		Subject:    "alice",
+		ExplicitSA: "shared-sa",
+		Role:       naming.AccessRoleRunner,
+	}); err == nil {
+		t.Fatal("expected cross-namespace SA hijack to be rejected")
+	}
+
+	// CreateToken rejects TTL > DefaultMaxTokenTTL, suspended SA, and expired SA.
+	if _, _, err := c.CreateToken(t.Context(), "sa-active", DefaultMaxTokenTTL+time.Hour); err == nil {
+		t.Fatal("expected CreateToken to reject duration exceeding max TTL")
+	}
+	if _, _, err := c.CreateToken(t.Context(), "sa-suspended", time.Hour); err == nil {
+		t.Fatal("expected CreateToken to reject suspended ServiceAccount")
+	}
+	if _, _, err := c.CreateToken(t.Context(), "sa-expired", time.Hour); err == nil {
+		t.Fatal("expected CreateToken to reject expired ServiceAccount")
+	}
+	if _, _, err := c.CreateToken(t.Context(), "sa-active", time.Hour); err != nil {
+		t.Fatalf("expected CreateToken on active SA to succeed, got %v", err)
+	}
+}
+
+type concurrentRotateStore struct {
+	sa        *corev1.ServiceAccount
+	deleted   int
+	recreated bool
+}
+
+func (s *concurrentRotateStore) Get(_ context.Context, _, name string) (*corev1.ServiceAccount, error) {
+	if s.sa == nil {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "serviceaccounts"}, name)
+	}
+	return s.sa.DeepCopy(), nil
+}
+
+func (s *concurrentRotateStore) Create(_ context.Context, sa *corev1.ServiceAccount) (*corev1.ServiceAccount, error) {
+	return nil, apierrors.NewAlreadyExists(schema.GroupResource{Resource: "serviceaccounts"}, sa.Name)
+}
+
+func (s *concurrentRotateStore) Delete(_ context.Context, _, _ string, _ types.UID) error {
+	s.deleted++
+	if !s.recreated {
+		// Simulate another caller concurrently recreating the SA with a brand-new UID.
+		s.recreated = true
+		s.sa.UID = "uid-concurrent-new"
+	}
+	return nil
+}
+
+func TestRotateServiceAccountUIDConcurrentConflict(t *testing.T) {
+	store := &concurrentRotateStore{
+		sa: &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "wsa-team-bob",
+				Namespace: naming.AccountsNamespace,
+				UID:       "uid-orig",
+			},
+		},
+	}
+	_, _, err := RotateServiceAccountUID(t.Context(), store, naming.AccountsNamespace, "wsa-team-bob", RotateOptions{
+		PollInterval: time.Millisecond,
+		Timeout:      100 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrRotationConflict) {
+		t.Fatalf("expected ErrRotationConflict, got %v", err)
+	}
+	if store.deleted != 1 {
+		t.Fatalf("expected exactly 1 delete (must not delete concurrently recreated SA), got %d", store.deleted)
+	}
+	if store.sa.UID != "uid-concurrent-new" {
+		t.Fatalf("concurrently rotated SA UID was unexpectedly modified: %q", store.sa.UID)
 	}
 }

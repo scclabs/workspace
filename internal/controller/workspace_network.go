@@ -199,15 +199,18 @@ func (r *WorkspaceReconciler) setNetworkStageCondition(
 }
 
 func (r *WorkspaceReconciler) reconcileReferenceGrant(ctx context.Context, ns string, cfg *platform.Config, labels map[string]string) error {
-	if !gatewayReferenceGrantEnabled(cfg) {
-		return nil
-	}
 	if !kf.GatewayAPIInstalled(r.restMapper()) {
 		return nil
 	}
+	if !gatewayReferenceGrantEnabled(cfg) {
+		if cfg == nil || !cfg.Integrations.GatewayAPI {
+			return deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true)
+		}
+		return deleteReferenceGrant(ctx, r.Client, r.Client, ns, false)
+	}
 	rg := desiredReferenceGrant(ns, cfg, labels)
 	if rg == nil {
-		return deleteReferenceGrant(ctx, r.Client, ns)
+		return deleteReferenceGrant(ctx, r.Client, r.Client, ns, false)
 	}
 	_, err := applyIfChanged(ctx, r.Client, rg)
 	return err
@@ -238,8 +241,12 @@ func (r *WorkspaceReconciler) cleanupNetworkStage(ctx context.Context, cfg *plat
 	if err := r.deleteNetworkPolicies(ctx, ns, ciliumAvailable, mnpAvailable); err != nil {
 		return err
 	}
-	if gatewayReferenceGrantEnabled(cfg) && kf.GatewayAPIInstalled(r.restMapper()) {
-		if err := deleteReferenceGrant(ctx, r.Client, ns); err != nil {
+	if kf.GatewayAPIInstalled(r.restMapper()) {
+		if cfg == nil || !cfg.Integrations.GatewayAPI {
+			if err := deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true); err != nil {
+				return err
+			}
+		} else if err := deleteReferenceGrant(ctx, r.Client, r.Client, ns, false); err != nil {
 			return err
 		}
 	}

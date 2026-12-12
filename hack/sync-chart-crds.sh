@@ -3,6 +3,9 @@
 # while wrapping each manifest with crd.enabled and crd.keep Helm guards.
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
 rm -f charts/workspace/templates/crd/*.workspace.scclabs.dev.yaml
 
 for src in config/crd/bases/workspace.scclabs.dev_*.yaml; do
@@ -11,7 +14,8 @@ for src in config/crd/bases/workspace.scclabs.dev_*.yaml; do
   plural="${plural%.yaml}"
   dst="charts/workspace/templates/crd/${plural}.workspace.scclabs.dev.yaml"
   awk '
-    NR == 1 && $0 == "---" { print "{{- if .Values.crd.enabled }}"; next }
+    BEGIN { print "{{- if .Values.crd.enabled }}" }
+    NR == 1 && $0 == "---" { next }
     /^  annotations:$/ && !done {
       print
       print "    {{- if .Values.crd.keep }}"

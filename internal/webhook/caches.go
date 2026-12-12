@@ -17,7 +17,6 @@ limitations under the License.
 package webhook
 
 import (
-	"strings"
 	"sync"
 	"time"
 
@@ -29,10 +28,13 @@ import (
 const (
 	defaultWebhookCacheMaxEntries = 4096
 	defaultRDMAOwnerCacheTTL      = 2 * time.Second
+	defaultOwnerVerifyCacheTTL    = 30 * time.Second
+	defaultPVCMaskPositiveTTL     = 60 * time.Second
+	defaultPVCMaskNegativeTTL     = 5 * time.Second
 
-	// cacheShardCount spreads both webhook caches across independent RWMutex shards.
-	// Admission traffic is dominated by concurrent reads on a small hot key set, so
-	// sharding removes the single-lock convoy that formed under Burst fan-out.
+	// cacheShardCount spreads webhook caches across independent Mutex shards.
+	// Admission traffic is dominated by concurrent accesses on hot key sets, so
+	// sharding avoids a single-lock convoy under burst fan-out.
 	cacheShardCount = 16
 )
 
@@ -57,6 +59,134 @@ func (h webhookShardHasher) shard() int {
 	return int(uint32(h) % cacheShardCount)
 }
 
+type shardKey interface {
+	comparable
+	shard() int
+}
+
+type lruNode[K shardKey, V any] struct {
+	key       K
+	val       V
+	expiresAt time.Time
+	prev      *lruNode[K, V]
+	next      *lruNode[K, V]
+}
+
+type lruShard[K shardKey, V any] struct {
+	mu      sync.Mutex
+	entries map[K]*lruNode[K, V]
+	head    *lruNode[K, V] // most recently used
+	tail    *lruNode[K, V] // least recently used
+}
+
+func (s *lruShard[K, V]) moveToFront(n *lruNode[K, V]) {
+	if s.head == n {
+		return
+	}
+	s.unlink(n)
+	s.pushFront(n)
+}
+
+func (s *lruShard[K, V]) pushFront(n *lruNode[K, V]) {
+	n.prev = nil
+	n.next = s.head
+	if s.head != nil {
+		s.head.prev = n
+	} else {
+		s.tail = n
+	}
+	s.head = n
+}
+
+func (s *lruShard[K, V]) unlink(n *lruNode[K, V]) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		s.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		s.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+// shardedLRUCache is a zero-value-usable bounded Sharded LRU cache with per-entry TTL.
+type shardedLRUCache[K shardKey, V any] struct {
+	shards [cacheShardCount]lruShard[K, V]
+}
+
+func shardLimitFor(maxEntries int) int {
+	if maxEntries <= 0 {
+		maxEntries = defaultWebhookCacheMaxEntries
+	}
+	return (maxEntries + cacheShardCount - 1) / cacheShardCount
+}
+
+func (c *shardedLRUCache[K, V]) get(key K, now time.Time) (V, bool) {
+	var zero V
+	shard := &c.shards[key.shard()]
+	shard.mu.Lock()
+	n, ok := shard.entries[key]
+	if !ok {
+		shard.mu.Unlock()
+		return zero, false
+	}
+	if !now.Before(n.expiresAt) {
+		shard.unlink(n)
+		delete(shard.entries, key)
+		shard.mu.Unlock()
+		return zero, false
+	}
+	shard.moveToFront(n)
+	val := n.val
+	shard.mu.Unlock()
+	return val, true
+}
+
+func (c *shardedLRUCache[K, V]) set(key K, val V, now time.Time, ttl time.Duration, maxEntries int) {
+	limit := shardLimitFor(maxEntries)
+	exp := now.Add(ttl)
+	shard := &c.shards[key.shard()]
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[K]*lruNode[K, V], 16)
+	}
+	if n, exists := shard.entries[key]; exists {
+		n.val = val
+		n.expiresAt = exp
+		shard.moveToFront(n)
+		shard.mu.Unlock()
+		return
+	}
+	// Evict least-recently-used tail entries until below limit.
+	for len(shard.entries) >= limit && shard.tail != nil {
+		victim := shard.tail
+		shard.unlink(victim)
+		delete(shard.entries, victim.key)
+	}
+	n := &lruNode[K, V]{
+		key:       key,
+		val:       val,
+		expiresAt: exp,
+	}
+	shard.pushFront(n)
+	shard.entries[key] = n
+	shard.mu.Unlock()
+}
+
+func (c *shardedLRUCache[K, V]) entryCount() int {
+	var n int
+	for i := range c.shards {
+		c.shards[i].mu.Lock()
+		n += len(c.shards[i].entries)
+		c.shards[i].mu.Unlock()
+	}
+	return n
+}
+
 type pvcMaskCacheKey struct {
 	namespace string
 	claimName string
@@ -76,86 +206,53 @@ type pvcMaskCacheEntry struct {
 	rule    platform.CSIConfigMaskRule
 }
 
-type pvcMaskCacheShard struct {
-	mu      sync.RWMutex
-	entries map[pvcMaskCacheKey]pvcMaskCacheEntry
-}
-
-// pvcMaskCache is a bounded, concurrency-safe cache mapping immutable bound PVCs
-// to their matched CSI config masking rule (or negative match). Reads take a
-// per-shard RLock and return value copies, so hot gets never contend with other
-// shards or allocate.
+// pvcMaskCache is a bounded, TTL-aware Sharded LRU cache mapping bound PVCs
+// to their matched CSI config masking rule (or negative match). Negative entries
+// use a short TTL (default 5s) so PVC delete+recreate cannot bypass CSI masking
+// indefinitely, while positive entries use a longer TTL (default 60s).
 type pvcMaskCache struct {
-	maxEntries int
-	shards     [cacheShardCount]pvcMaskCacheShard
+	maxEntries  int
+	positiveTTL time.Duration
+	negativeTTL time.Duration
+	now         func() time.Time
+	lru         shardedLRUCache[pvcMaskCacheKey, pvcMaskCacheEntry]
 }
 
-func (c *pvcMaskCache) capLimit() int {
-	if c.maxEntries > 0 {
-		return c.maxEntries
+func (c *pvcMaskCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
 	}
-	return defaultWebhookCacheMaxEntries
+	return time.Now()
 }
 
-func (c *pvcMaskCache) shardLimit() int {
-	limit := c.capLimit()
-	return (limit + cacheShardCount - 1) / cacheShardCount
+func (c *pvcMaskCache) entryTTL(matched bool) time.Duration {
+	if matched {
+		if c.positiveTTL > 0 {
+			return c.positiveTTL
+		}
+		return defaultPVCMaskPositiveTTL
+	}
+	if c.negativeTTL > 0 {
+		return c.negativeTTL
+	}
+	return defaultPVCMaskNegativeTTL
 }
 
 func (c *pvcMaskCache) get(key pvcMaskCacheKey) (pvcMaskCacheEntry, bool) {
-	shard := &c.shards[key.shard()]
-	shard.mu.RLock()
-	entry, ok := shard.entries[key]
-	shard.mu.RUnlock()
-	return entry, ok
+	return c.lru.get(key, c.currentTime())
 }
 
 func (c *pvcMaskCache) set(key pvcMaskCacheKey, entry pvcMaskCacheEntry) {
-	shard := &c.shards[key.shard()]
-	limit := c.shardLimit()
-	shard.mu.Lock()
-	if shard.entries == nil {
-		shard.entries = make(map[pvcMaskCacheKey]pvcMaskCacheEntry, 16)
-	}
-	if _, exists := shard.entries[key]; !exists && len(shard.entries) >= limit {
-		clear(shard.entries)
-	}
-	shard.entries[key] = entry
-	shard.mu.Unlock()
+	c.lru.set(key, entry, c.currentTime(), c.entryTTL(entry.matched), c.maxEntries)
 }
 
 // entryCount reports the bounded number of cached entries across all shards.
 func (c *pvcMaskCache) entryCount() int {
-	var n int
-	for i := range c.shards {
-		c.shards[i].mu.RLock()
-		n += len(c.shards[i].entries)
-		c.shards[i].mu.RUnlock()
-	}
-	return n
+	return c.lru.entryCount()
 }
 
 func csiRulesFingerprint(rules []platform.CSIConfigMaskRule) string {
-	if len(rules) == 1 {
-		r := rules[0]
-		return r.Provisioner + "\x00" + r.StorageClassPrefix + "\x00" + r.ConfigMapName + "\x00" + r.MountSubPath + "\x00" + r.MaskFileName
-	}
-	var b strings.Builder
-	for i, r := range rules {
-		if i > 0 {
-			b.WriteByte('\x01')
-		}
-		b.WriteString(r.Provisioner)
-		b.WriteByte('\x00')
-		b.WriteString(r.StorageClassPrefix)
-		b.WriteByte('\x00')
-		b.WriteString(r.ConfigMapName)
-		b.WriteByte('\x00')
-		b.WriteString(r.MountSubPath)
-		b.WriteByte('\x00')
-		b.WriteString(r.MaskFileName)
-	}
-	return b.String()
+	return platform.CSIRulesFingerprint(rules)
 }
 
 type rdmaOwnerCacheKey struct {
@@ -176,31 +273,14 @@ func (k rdmaOwnerCacheKey) shard() int {
 	return h.shard()
 }
 
-type rdmaOwnerCacheShard struct {
-	mu      sync.RWMutex
-	entries map[rdmaOwnerCacheKey]time.Time
-}
-
-// rdmaOwnerCache is a bounded, short-TTL concurrency-safe cache of verified
+// rdmaOwnerCache is a bounded, short-TTL Sharded LRU cache of verified
 // multi-node RDMA controller owner chains so large JobSet/LWS fan-outs avoid
 // repeating synchronous owner-chain API GETs for every Pod.
 type rdmaOwnerCache struct {
 	maxEntries int
 	ttl        time.Duration
 	now        func() time.Time
-	shards     [cacheShardCount]rdmaOwnerCacheShard
-}
-
-func (c *rdmaOwnerCache) capLimit() int {
-	if c.maxEntries > 0 {
-		return c.maxEntries
-	}
-	return defaultWebhookCacheMaxEntries
-}
-
-func (c *rdmaOwnerCache) shardLimit() int {
-	limit := c.capLimit()
-	return (limit + cacheShardCount - 1) / cacheShardCount
+	lru        shardedLRUCache[rdmaOwnerCacheKey, struct{}]
 }
 
 func (c *rdmaOwnerCache) entryTTL() time.Duration {
@@ -218,44 +298,48 @@ func (c *rdmaOwnerCache) currentTime() time.Time {
 }
 
 func (c *rdmaOwnerCache) hasVerified(key rdmaOwnerCacheKey) bool {
-	now := c.currentTime()
-	shard := &c.shards[key.shard()]
-	shard.mu.RLock()
-	exp, ok := shard.entries[key]
-	shard.mu.RUnlock()
-	return ok && now.Before(exp)
+	_, ok := c.lru.get(key, c.currentTime())
+	return ok
 }
 
 func (c *rdmaOwnerCache) markVerified(key rdmaOwnerCacheKey) {
-	now := c.currentTime()
-	limit := c.shardLimit()
-	exp := now.Add(c.entryTTL())
-	shard := &c.shards[key.shard()]
-	shard.mu.Lock()
-	if shard.entries == nil {
-		shard.entries = make(map[rdmaOwnerCacheKey]time.Time, 16)
-	}
-	if _, exists := shard.entries[key]; !exists && len(shard.entries) >= limit {
-		for k, v := range shard.entries {
-			if !now.Before(v) {
-				delete(shard.entries, k)
-			}
-		}
-		if len(shard.entries) >= limit {
-			clear(shard.entries)
-		}
-	}
-	shard.entries[key] = exp
-	shard.mu.Unlock()
+	c.lru.set(key, struct{}{}, c.currentTime(), c.entryTTL(), c.maxEntries)
 }
 
 // entryCount reports the bounded number of cached entries across all shards.
 func (c *rdmaOwnerCache) entryCount() int {
-	var n int
-	for i := range c.shards {
-		c.shards[i].mu.RLock()
-		n += len(c.shards[i].entries)
-		c.shards[i].mu.RUnlock()
+	return c.lru.entryCount()
+}
+
+// ownerVerifyCache is a bounded, short-TTL (default 30s) Sharded LRU cache for
+// verified Pod controller owners and trusted ReplicaSet parent Deployments,
+// avoiding 1000 synchronous APIServer GETs during large rollouts.
+type ownerVerifyCache struct {
+	maxEntries int
+	ttl        time.Duration
+	now        func() time.Time
+	lru        shardedLRUCache[rdmaOwnerCacheKey, struct{}]
+}
+
+func (c *ownerVerifyCache) entryTTL() time.Duration {
+	if c.ttl > 0 {
+		return c.ttl
 	}
-	return n
+	return defaultOwnerVerifyCacheTTL
+}
+
+func (c *ownerVerifyCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *ownerVerifyCache) hasVerified(key rdmaOwnerCacheKey) bool {
+	_, ok := c.lru.get(key, c.currentTime())
+	return ok
+}
+
+func (c *ownerVerifyCache) markVerified(key rdmaOwnerCacheKey) {
+	c.lru.set(key, struct{}{}, c.currentTime(), c.entryTTL(), c.maxEntries)
 }

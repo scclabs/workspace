@@ -1,6 +1,7 @@
 package kf
 
 import (
+	"math"
 	"slices"
 	"testing"
 
@@ -315,6 +316,28 @@ func BenchmarkExtractClusterQueueFlavorUsage(b *testing.B) {
 		got := ExtractClusterQueueFlavorUsage(liveCQ)
 		if got["h800-rdma"] != 8 {
 			b.Fatalf("unexpected usage: %v", got)
+		}
+	}
+}
+
+func TestParseUnstructuredGPUQtyClampsOverflow(t *testing.T) {
+	cases := []struct {
+		raw  any
+		want int32
+	}{
+		{int64(-5), 0},
+		{int64(8), 8},
+		{int64(math.MaxInt32) + 100, math.MaxInt32},
+		{float64(-1.5), 0},
+		{math.NaN(), 0},
+		{float64(math.MaxInt32) * 2, math.MaxInt32},
+		{"-10", 0},
+		{"9999999999999", math.MaxInt32},
+		{"4", 4},
+	}
+	for _, tc := range cases {
+		if got := parseUnstructuredGPUQty(tc.raw); got != tc.want {
+			t.Errorf("parseUnstructuredGPUQty(%v) = %d, want %d", tc.raw, got, tc.want)
 		}
 	}
 }

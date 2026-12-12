@@ -165,8 +165,9 @@ type PodMutator struct {
 	// SecretCacheEnabled indicates CatalogReader has RBAC and informer caching for managed Secrets.
 	SecretCacheEnabled bool
 
-	pvcCache  pvcMaskCache
-	rdmaCache rdmaOwnerCache
+	pvcCache   pvcMaskCache
+	rdmaCache  rdmaOwnerCache
+	ownerCache ownerVerifyCache
 }
 
 func (m *PodMutator) catalogReader() client.Reader {
@@ -233,7 +234,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		isVerifiedPlatformServingPod(pod, req.UserInfo.Username)
 
 	if req.Operation == admissionv1.Update && req.SubResource == "ephemeralcontainers" {
-		return m.handleEphemeralContainersUpdate(ctx, req, pod, nsName, trusted, cfg)
+		return m.handleEphemeralContainersUpdate(ctx, req, pod, nsName, nsInfo, trusted, cfg)
 	}
 
 	if cfg != nil && cfg.Integrations.DevBox && pod.Labels[labelWorkloadRole] == workloadRoleHelper {
@@ -264,7 +265,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		changed = true
 	}
 	if len(cfg.Storage.CSIConfigMasks) > 0 {
-		csiChanged, csiErr := maskCSIConfigMounts(ctx, m.Client, catReader, nsName, pod, cfg.Storage.CSIConfigMasks, &m.pvcCache)
+		csiChanged, csiErr := maskCSIConfigMountsWithKey(ctx, m.Client, catReader, nsName, pod, cfg.Storage.CSIConfigMasks, cfg.CSIRulesFingerprint(), &m.pvcCache)
 		if csiErr != nil {
 			return admission.Denied(csiErr.Error()), reasonSecurityGuard
 		}
@@ -343,6 +344,7 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 	req admission.Request,
 	pod *corev1.Pod,
 	nsName string,
+	nsInfo *admissionNamespaceInfo,
 	trusted bool,
 	cfg *platform.Config,
 ) (admission.Response, string) {
@@ -394,29 +396,128 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, m.secretReader(), m.Client, nsName, newECs); err != nil {
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
-	if len(cfg.Storage.CSIConfigMasks) == 0 {
+
+	snaps := make([]ecPatchSnapshot, len(newIndices))
+	var proxyDefaults []corev1.EnvVar
+	if nsInfo != nil {
+		proxyDefaults = egressProxyEnvVars(nsInfo.egressProxyProfile, cfg)
+	}
+	changed := false
+	for j, idx := range newIndices {
+		ec := &pod.Spec.EphemeralContainers[idx]
+		snaps[j] = snapshotEphemeralContainer(ec)
+		if ensureSecurityContextDropNetRaw(&ec.SecurityContext) {
+			changed = true
+		}
+		if len(proxyDefaults) > 0 && injectDefaultEnvVarsSlice(&ec.Env, proxyDefaults) {
+			changed = true
+		}
+	}
+
+	if len(cfg.Storage.CSIConfigMasks) > 0 {
+		csiChanged, err := maskEphemeralContainersCSIMountsWithKey(
+			ctx, m.Client, catReader, nsName, pod, newIndices, cfg.Storage.CSIConfigMasks, cfg.CSIRulesFingerprint(), &m.pvcCache,
+		)
+		if err != nil {
+			return admission.Denied(err.Error()), reasonSecurityGuard
+		}
+		if csiChanged {
+			changed = true
+		}
+	}
+	if !changed {
 		return admission.Allowed("ephemeral containers validated"), reasonOK
 	}
 
-	origMountLens := make([]int, len(newIndices))
-	for j, idx := range newIndices {
-		origMountLens[j] = len(pod.Spec.EphemeralContainers[idx].VolumeMounts)
+	return patchedResponse(buildEphemeralContainersPatch(pod.Spec.EphemeralContainers, newIndices, snaps)), reasonOK
+}
+
+type ecPatchSnapshot struct {
+	origEnv   []corev1.EnvVar
+	hadSecCtx bool
+	hadCaps   bool
+	dropLen   int
+	mountsLen int
+}
+
+func snapshotEphemeralContainer(ec *corev1.EphemeralContainer) ecPatchSnapshot {
+	s := ecPatchSnapshot{
+		origEnv:   slices.Clone(ec.Env),
+		hadSecCtx: ec.SecurityContext != nil,
+		mountsLen: len(ec.VolumeMounts),
 	}
-	csiChanged, err := maskEphemeralContainersCSIMounts(ctx, m.Client, catReader, nsName, pod, newIndices, cfg.Storage.CSIConfigMasks, &m.pvcCache)
-	if err != nil {
-		return admission.Denied(err.Error()), reasonSecurityGuard
+	if ec.SecurityContext != nil && ec.SecurityContext.Capabilities != nil {
+		s.hadCaps = true
+		s.dropLen = len(ec.SecurityContext.Capabilities.Drop)
 	}
-	if !csiChanged {
-		return admission.Allowed("ephemeral containers validated"), reasonOK
-	}
+	return s
+}
+
+func buildEphemeralContainersPatch(
+	ecs []corev1.EphemeralContainer,
+	newIndices []int,
+	snaps []ecPatchSnapshot,
+) []jsonpatch.JsonPatchOperation {
 	var ops []jsonpatch.JsonPatchOperation
 	for j, idx := range newIndices {
-		mounts := pod.Spec.EphemeralContainers[idx].VolumeMounts
-		if len(mounts) > origMountLens[j] {
-			appendVolumeMountPatches(&ops, "/spec/ephemeralContainers/"+strconv.Itoa(idx)+"/volumeMounts", origMountLens[j], mounts)
+		ec := &ecs[idx]
+		o := &snaps[j]
+		cBase := "/spec/ephemeralContainers/" + strconv.Itoa(idx)
+		diffEnvVars(&ops, cBase+"/env", o.origEnv, ec.Env)
+		appendEphemeralSecCtxPatch(&ops, cBase, o, ec.SecurityContext)
+		if len(ec.VolumeMounts) > o.mountsLen {
+			appendVolumeMountPatches(&ops, cBase+"/volumeMounts", o.mountsLen, ec.VolumeMounts)
 		}
 	}
-	return patchedResponse(ops), reasonOK
+	return ops
+}
+
+func appendEphemeralSecCtxPatch(
+	ops *[]jsonpatch.JsonPatchOperation,
+	cBase string,
+	o *ecPatchSnapshot,
+	sc *corev1.SecurityContext,
+) {
+	if sc == nil {
+		return
+	}
+	if !o.hadSecCtx {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpAdd,
+			Path:      cBase + "/securityContext",
+			Value:     sc,
+		})
+		return
+	}
+	if sc.Capabilities == nil {
+		return
+	}
+	if !o.hadCaps {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpAdd,
+			Path:      cBase + "/securityContext/capabilities",
+			Value:     sc.Capabilities,
+		})
+		return
+	}
+	if len(sc.Capabilities.Drop) <= o.dropLen {
+		return
+	}
+	if o.dropLen == 0 {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpAdd,
+			Path:      cBase + "/securityContext/capabilities/drop",
+			Value:     sc.Capabilities.Drop,
+		})
+		return
+	}
+	for k := o.dropLen; k < len(sc.Capabilities.Drop); k++ {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpAdd,
+			Path:      cBase + "/securityContext/capabilities/drop/-",
+			Value:     sc.Capabilities.Drop[k],
+		})
+	}
 }
 
 func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
@@ -655,18 +756,22 @@ func ensurePodSecurityDefaults(pod *corev1.Pod) bool {
 }
 
 func ensureContainerDropNetRaw(c *corev1.Container) bool {
-	if c.SecurityContext == nil {
-		c.SecurityContext = &corev1.SecurityContext{}
+	return ensureSecurityContextDropNetRaw(&c.SecurityContext)
+}
+
+func ensureSecurityContextDropNetRaw(sc **corev1.SecurityContext) bool {
+	if *sc == nil {
+		*sc = &corev1.SecurityContext{}
 	}
-	if c.SecurityContext.Capabilities == nil {
-		c.SecurityContext.Capabilities = &corev1.Capabilities{}
+	if (*sc).Capabilities == nil {
+		(*sc).Capabilities = &corev1.Capabilities{}
 	}
-	for _, capName := range c.SecurityContext.Capabilities.Drop {
+	for _, capName := range (*sc).Capabilities.Drop {
 		if capName == "ALL" || capName == "NET_RAW" {
 			return false
 		}
 	}
-	c.SecurityContext.Capabilities.Drop = append(c.SecurityContext.Capabilities.Drop, "NET_RAW")
+	(*sc).Capabilities.Drop = append((*sc).Capabilities.Drop, "NET_RAW")
 	return true
 }
 
@@ -807,6 +912,16 @@ func (m *PodMutator) verifyPodControllerOwner(
 	}
 	isKueueParent := hasKueueSuspendedParent(refs)
 	if isKueueParent || isServingOwnerKind(ref.Kind) {
+		cacheKey := rdmaOwnerCacheKey{
+			namespace:  namespace,
+			apiVersion: ref.APIVersion,
+			kind:       ref.Kind,
+			name:       ref.Name,
+			uid:        ref.UID,
+		}
+		if ref.UID != "" && m.ownerCache.hasVerified(cacheKey) {
+			return nil
+		}
 		owner, err := fetchOwnerObject(ctx, m.Client, namespace, ref)
 		if err != nil {
 			return fmt.Errorf("verify parent %s/%s: %w", ref.Kind, ref.Name, err)
@@ -816,6 +931,9 @@ func (m *PodMutator) verifyPodControllerOwner(
 		}
 		if isKueueParent && isParentWorkloadSuspended(owner) {
 			return fmt.Errorf("cannot create child Pod while parent %s/%s is suspended", ref.Kind, ref.Name)
+		}
+		if ref.UID != "" {
+			m.ownerCache.markVerified(cacheKey)
 		}
 	}
 	return nil
@@ -1789,8 +1907,12 @@ func injectDefaultEnvVars(c *corev1.Container, defaults []corev1.EnvVar) bool {
 	if c == nil {
 		return false
 	}
-	declared := make(map[string]struct{}, len(c.Env))
-	for _, e := range c.Env {
+	return injectDefaultEnvVarsSlice(&c.Env, defaults)
+}
+
+func injectDefaultEnvVarsSlice(env *[]corev1.EnvVar, defaults []corev1.EnvVar) bool {
+	declared := make(map[string]struct{}, len(*env))
+	for _, e := range *env {
 		declared[strings.ToUpper(e.Name)] = struct{}{}
 	}
 	changed := false
@@ -1798,7 +1920,7 @@ func injectDefaultEnvVars(c *corev1.Container, defaults []corev1.EnvVar) bool {
 		if _, exists := declared[strings.ToUpper(d.Name)]; exists {
 			continue
 		}
-		c.Env = append(c.Env, d)
+		*env = append(*env, d)
 		changed = true
 	}
 	return changed

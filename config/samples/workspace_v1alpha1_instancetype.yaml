@@ -1,0 +1,29 @@
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: InstanceType
+metadata:
+  name: cpu-small
+spec:
+  displayName: 4C / 16Gi CPU
+  cpu: "4"
+  memory: 16Gi
+  ephemeralStorage: 50Gi
+---
+apiVersion: workspace.scclabs.dev/v1alpha1
+kind: InstanceType
+metadata:
+  name: gpu-h800-8x-rdma
+spec:
+  displayName: 8xH800 (112C / 960Gi / RDMA)
+  cpu: "112"
+  memory: 960Gi
+  gpu: 8
+  gpuModel: h800
+  ephemeralStorage: 2Ti
+  rdma:
+    mode: Multus
+    resources:
+      rdma/hca: "8"
+    annotations:
+      k8s.v1.cni.cncf.io/networks: kube-system/roce-net
+  nodeSelector:
+    workspace.scclabs.dev/gpu-model: h800

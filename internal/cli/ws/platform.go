@@ -188,7 +188,7 @@ func (s *Service) ensurePlatformBindings(ctx context.Context, saName string) err
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: rbacv1.GroupName,
-			Kind:     "ClusterRole",
+			Kind:     kindClusterRole,
 			Name:     naming.ClusterRolePlatformClient,
 		},
 		Subjects: subject,

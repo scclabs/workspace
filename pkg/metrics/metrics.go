@@ -24,10 +24,7 @@ const (
 	labelWebhook    = "webhook"
 	labelResult     = "result"
 	labelReason     = "reason"
-	labelKind       = "kind"
-	labelName       = "name"
 	labelStage      = "stage"
-	labelCostCenter = "cost_center"
 )
 
 var (
@@ -40,7 +37,7 @@ var (
 	queueAllocLabels = []string{labelNamespace, labelFamily, labelQueueClass}
 	webhookLabels    = []string{labelWebhook, labelResult, labelReason}
 	expiredLabels    = []string{labelWorkspace, labelStage}
-	gpuSecondsLabels = []string{labelWorkspace, labelFamily, labelQueueClass, labelCostCenter}
+	gpuSecondsLabels = []string{labelWorkspace, labelFamily, labelQueueClass}
 
 	cohortPhases = []string{"Ready", "Degraded", "Oversubscribed"}
 )
@@ -276,18 +273,15 @@ func DeletePool(name string) {
 	poolUnhealthyNodes.DeleteLabelValues(name)
 }
 
-// GPUUsageKey identifies one (hardware family, queue class, cost center)
-// allocation bucket for GPU-second showback accounting. CostCenter is the
-// Workspace.spec.billing.costCenter value; an empty value is emitted as an
-// empty label so pre-billing callers keep working unchanged.
+// GPUUsageKey identifies one (hardware family, queue class)
+// allocation bucket for GPU-second showback accounting.
 type GPUUsageKey struct {
 	Family     string
 	QueueClass string
-	CostCenter string
 }
 
 // AddComputeGPUSeconds accumulates seconds of GPU occupancy for workspace. In compact
-// cardinality mode the family, queue-class, and cost-center labels collapse to empty
+// cardinality mode the family and queue-class labels collapse to empty
 // strings so the series count stays bounded by the number of Workspaces.
 func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds float64) {
 	if workspace == "" || seconds <= 0 {
@@ -298,11 +292,11 @@ func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds
 		if gpus <= 0 {
 			continue
 		}
-		family, queueClass, costCenter := key.Family, key.QueueClass, key.CostCenter
+		family, queueClass := key.Family, key.QueueClass
 		if compact {
-			family, queueClass, costCenter = "", "", ""
+			family, queueClass = "", ""
 		}
-		computeGPUSecondsTotal.WithLabelValues(workspace, family, queueClass, costCenter).
+		computeGPUSecondsTotal.WithLabelValues(workspace, family, queueClass).
 			Add(float64(gpus) * seconds)
 	}
 }

@@ -217,6 +217,69 @@ func TestLoaderInvalidateDuringInFlightRefresh(t *testing.T) {
 	}
 }
 
+func TestLoaderLastKnownGoodFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// Cold start with invalid YAML must return an error (no prior LKG).
+	badCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},
+		Data:       map[string]string{ConfigKey: "ingress:\n  port: 99999\n"},
+	}
+	coldLoader := &Loader{Reader: fake.NewClientBuilder().WithObjects(badCM).Build(), Namespace: "workspace-system"}
+	if _, err := coldLoader.Get(ctx); err == nil {
+		t.Fatal("expected cold-start invalid config to return error")
+	}
+
+	// Warm loader with valid config, then corrupt the ConfigMap and reload.
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},
+		Data:       map[string]string{ConfigKey: "namespacePrefix: lkg-\n"},
+	}
+	c := fake.NewClientBuilder().WithObjects(cm).Build()
+	l := &Loader{Reader: c, Namespace: "workspace-system", TTL: time.Millisecond}
+
+	good, err := l.Get(ctx)
+	if err != nil {
+		t.Fatalf("initial Get: %v", err)
+	}
+	if good.NamespacePrefix != "lkg-" {
+		t.Fatalf("initial prefix = %q, want lkg-", good.NamespacePrefix)
+	}
+
+	// Corrupt the ConfigMap and force reload via TTL expiry.
+	update(t, c, "ingress:\n  port: 99999\n")
+	time.Sleep(5 * time.Millisecond)
+
+	fallback, err := l.Get(ctx)
+	if err != nil {
+		t.Fatalf("expected LKG fallback without error on reload, got %v", err)
+	}
+	if fallback != good || fallback.NamespacePrefix != "lkg-" {
+		t.Fatalf("expected LKG config pointer, got %+v", fallback)
+	}
+
+	// Even after Invalidate, LKG fallback still protects against invalid YAML.
+	l.Invalidate()
+	fallbackAfterInv, err := l.Get(ctx)
+	if err != nil {
+		t.Fatalf("expected LKG fallback after Invalidate, got %v", err)
+	}
+	if fallbackAfterInv != good {
+		t.Fatalf("expected LKG config after Invalidate")
+	}
+
+	// Once fixed, the next reload picks up the new valid config.
+	update(t, c, "namespacePrefix: recovered-\n")
+	l.Invalidate()
+	recovered, err := l.Get(ctx)
+	if err != nil {
+		t.Fatalf("recovered Get: %v", err)
+	}
+	if recovered.NamespacePrefix != "recovered-" {
+		t.Fatalf("recovered prefix = %q, want recovered-", recovered.NamespacePrefix)
+	}
+}
+
 func BenchmarkLoaderGetParallel(b *testing.B) {
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "workspace-system", Name: ConfigMapName},

@@ -546,7 +546,49 @@ type Config struct {
 	ResourcePool    ResourcePoolConfig    `json:"resourcePool,omitzero"`
 	Lifecycle       LifecycleConfig       `json:"lifecycle,omitzero"`
 
-	netCache *parsedNetworkCache
+	netCache   *parsedNetworkCache
+	csiRulesFP string
+}
+
+// CSIRulesFingerprint computes a deterministic cache key string for a slice of
+// CSI config mask rules.
+func CSIRulesFingerprint(rules []CSIConfigMaskRule) string {
+	if len(rules) == 0 {
+		return ""
+	}
+	if len(rules) == 1 {
+		r := rules[0]
+		return r.Provisioner + "\x00" + r.StorageClassPrefix + "\x00" +
+			r.ConfigMapName + "\x00" + r.MountSubPath + "\x00" + r.MaskFileName
+	}
+	var b strings.Builder
+	for i, r := range rules {
+		if i > 0 {
+			b.WriteByte('\x01')
+		}
+		b.WriteString(r.Provisioner)
+		b.WriteByte('\x00')
+		b.WriteString(r.StorageClassPrefix)
+		b.WriteByte('\x00')
+		b.WriteString(r.ConfigMapName)
+		b.WriteByte('\x00')
+		b.WriteString(r.MountSubPath)
+		b.WriteByte('\x00')
+		b.WriteString(r.MaskFileName)
+	}
+	return b.String()
+}
+
+// CSIRulesFingerprint returns the precomputed fingerprint for Storage.CSIConfigMasks,
+// or computes it on the fly for manually constructed Config literals.
+func (c *Config) CSIRulesFingerprint() string {
+	if c == nil || len(c.Storage.CSIConfigMasks) == 0 {
+		return ""
+	}
+	if c.csiRulesFP != "" {
+		return c.csiRulesFP
+	}
+	return CSIRulesFingerprint(c.Storage.CSIConfigMasks)
 }
 
 // networkCache returns the pre-parsed immutable network cache built during Parse,
@@ -826,6 +868,7 @@ func Parse(data []byte) (*Config, error) {
 		return nil, err
 	}
 	c.netCache = buildParsedNetworkCache(&c.Network, &c.Ingress)
+	c.csiRulesFP = CSIRulesFingerprint(c.Storage.CSIConfigMasks)
 	return c, nil
 }
 

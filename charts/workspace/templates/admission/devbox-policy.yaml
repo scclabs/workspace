@@ -35,7 +35,7 @@ spec:
     expression: "request.operation == 'CREATE'"
   - name: isTrustedController
     expression: >-
-      [{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      [{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   - name: instanceTypeOptional
     expression: >-
       has(namespaceObject.metadata.labels) &&
@@ -79,7 +79,10 @@ spec:
       variables.isTrustedController || (
         !(has(object.metadata.labels) && (
           object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper' ||
-          object.metadata.labels.exists(k, k.startsWith('gateway.scclabs.dev/')))) &&
+          object.metadata.labels.exists(k,
+            k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') ||
+            k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/') ||
+            k.startsWith('gateway.scclabs.dev/')))) &&
         !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
           k.startsWith('k8s.v1.cni.cncf.io/') || k.startsWith('v1.multus-cni.io/') ||
           k.startsWith('ipam.spidernet.io/') || k.startsWith('security.workspace.scclabs.dev/') ||
@@ -124,7 +127,7 @@ spec:
     expression: "!has(object.metadata.deletionTimestamp)"
   - name: not-trusted-controller
     expression: >-
-      ![{{ $trustedCEL }}].exists(p, request.userInfo.username.startsWith(p))
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"

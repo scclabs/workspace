@@ -69,6 +69,8 @@ func decodeTrainJobResourcesPerNodeRaw(specRaw json.RawMessage) (res corev1.Reso
 	return res, true, true, true, nil
 }
 
+const fieldResourcesPerNode = "resourcesPerNode"
+
 func appendTrainJobResourcesPatches(
 	ops *[]jsonpatch.JsonPatchOperation,
 	hasSpec, hasTrainer bool,
@@ -80,7 +82,7 @@ func appendTrainJobResourcesPatches(
 			Path:      "/spec",
 			Value: map[string]any{
 				"trainer": map[string]any{
-					"resourcesPerNode": corev1.ResourceRequirements{
+					fieldResourcesPerNode: corev1.ResourceRequirements{
 						Requests: newReq.DeepCopy(),
 						Limits:   newLim.DeepCopy(),
 					},
@@ -94,7 +96,7 @@ func appendTrainJobResourcesPatches(
 			Operation: patchOpAdd,
 			Path:      "/spec/trainer",
 			Value: map[string]any{
-				"resourcesPerNode": corev1.ResourceRequirements{
+				fieldResourcesPerNode: corev1.ResourceRequirements{
 					Requests: newReq.DeepCopy(),
 					Limits:   newLim.DeepCopy(),
 				},
@@ -280,6 +282,13 @@ func validateTrainJobOverridesAndPatches(
 		if err := validateTenantPodTemplateSpec(&ps, valOpts); err != nil {
 			return err
 		}
+		var configuredRDMA corev1.ResourceList
+		if cfg != nil {
+			configuredRDMA = cfg.InstanceTypes.RDMA.Resources
+		}
+		if err := rejectOptionalUnauthorizedDevices(&ps, configuredRDMA); err != nil {
+			return err
+		}
 		if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &ps, false, false); err != nil {
 			return err
 		}
@@ -343,7 +352,7 @@ func validateRuntimePatchMap(
 	if err := validateRuntimePatchMetaMaps(m, curPath, valOpts.preservedProtected, cfg); err != nil {
 		return err
 	}
-	return validateRuntimePatchNestedFields(ctx, secVal, m, curPath, valOpts)
+	return validateRuntimePatchNestedFields(ctx, secVal, m, curPath, valOpts, cfg)
 }
 
 func validateRuntimePatchScalarFields(m map[string]any, curPath, effectiveQueue string, kueueEnabled bool) error {
@@ -462,7 +471,22 @@ func validateRuntimePatchNestedFields(
 	m map[string]any,
 	curPath string,
 	valOpts tenantPodValidateOpts,
+	cfg *platform.Config,
 ) error {
+	var configuredRDMA corev1.ResourceList
+	if cfg != nil {
+		configuredRDMA = cfg.InstanceTypes.RDMA.Resources
+	}
+	for _, resKey := range []string{"resources", fieldResourcesPerNode} {
+		if res, found, err := decodeNestedPatchField[corev1.ResourceRequirements](m, resKey, curPath); err != nil {
+			return err
+		} else if found {
+			ps := &corev1.PodSpec{Containers: []corev1.Container{{Name: curPath + "." + resKey, Resources: res}}}
+			if err := rejectOptionalUnauthorizedDevices(ps, configuredRDMA); err != nil {
+				return err
+			}
+		}
+	}
 	if tols, found, err := decodeNestedPatchField[[]corev1.Toleration](m, "tolerations", curPath); err != nil {
 		return err
 	} else if found {
