@@ -75,9 +75,6 @@ func TestGPUSlugFromResourceName(t *testing.T) {
 }
 
 func TestConstantsAndReservedNamespaces(t *testing.T) {
-	if LabelBuildFor != "workspace.scclabs.dev/build-for" {
-		t.Errorf("LabelBuildFor = %q", LabelBuildFor)
-	}
 	if PrefixGateway != "gateway.scclabs.dev/" {
 		t.Errorf("PrefixGateway = %q", PrefixGateway)
 	}

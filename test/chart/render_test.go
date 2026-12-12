@@ -582,16 +582,12 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"--set", "crd.enabled=false",
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
-			"--set", "harbor.url=https://harbor.example.com",
-			"--set", "harbor.existingSecret=my-harbor-secret",
-			"--set", "harbor.allowInsecureHTTP=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/}",
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.juicefsMask.enabled=true",
-			"--set", "integrations.metricsTenant.enabled=true",
 			"--set", "integrations.kubeflow.enabled=true",
 			"--set", "integrations.ray.enabled=true",
 			"--set", "integrations.jobset.enabled=true",
@@ -657,7 +653,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy"); secVAP != nil {
 			b, _ := secVAP.MarshalJSON()
 			s := string(b)
-			for _, want := range []string{"'workspace', 'devbox'", "'workspace-jfs-mask'"} {
+			for _, want := range []string{"'workspace', 'imgbuild', 'observability', 'devbox'", "'workspace-jfs-mask'"} {
 				if !strings.Contains(s, want) {
 					t.Errorf("secret-policy with devbox+juicefsMask missing %q", want)
 				}
@@ -679,11 +675,10 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			}
 		}
 
-		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system: and --harbor-insecure.
+		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system:.
 		args := managerContainerArgs(t, objs)
 		for _, want := range []string{
 			"--trusted-sa-prefixes=system:serviceaccount:devbox-system:",
-			"--harbor-insecure",
 		} {
 			if !containsArg(args, want) {
 				t.Errorf("manager args missing %q; got %v", want, args)
@@ -714,7 +709,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"mountSubPath: .config",
 			"maskFileName: empty",
 			"configMapName: workspace-jfs-mask",
-			"- my-harbor-secret",
 			"- testrel-workspace-webhook-server-cert",
 			"- devbox-system",
 			"- kubeflow-system",
@@ -812,7 +806,7 @@ func TestChartSecurityInvariants(t *testing.T) {
 		}
 	}
 
-	// 3. adopt-scope-policy blocks spec.registry.allowAdopt, spec.registry.project, and system:*/kubeadm:* access subjects.
+	// 3. adopt-scope-policy blocks spec.adoptExistingNamespace, billing, deletionProtection, templateRef, and system:*/kubeadm:* access subjects.
 	adoptScope := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-adopt-scope-policy")
 	if adoptScope == nil {
 		t.Fatal("expected testrel-workspace-adopt-scope-policy")
@@ -820,8 +814,7 @@ func TestChartSecurityInvariants(t *testing.T) {
 	adoptRaw, _ := adoptScope.MarshalJSON()
 	adoptStr := string(adoptRaw)
 	for _, want := range []string{
-		"object.spec.registry.allowAdopt",
-		"object.spec.registry.project",
+		"object.spec.adoptExistingNamespace",
 		"s.name.startsWith('system:')",
 		"s.name.startsWith('kubeadm:')",
 		// S3: Tier 1 may not tamper with budget guardrails, deletion protection, or template presets.
@@ -922,7 +915,7 @@ func TestChartSecurityInvariants(t *testing.T) {
 		}
 	}
 
-	// 7. secret-policy protects reserved registry Secret names even when unmanaged.
+	// 7. secret-policy protects sibling-operator managedBy labels and reserved platform Secret names even when unmanaged.
 	secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy")
 	if secVAP == nil {
 		t.Fatal("expected secret-policy")
@@ -930,14 +923,13 @@ func TestChartSecurityInvariants(t *testing.T) {
 	secRaw, _ := secVAP.MarshalJSON()
 	secStr := string(secRaw)
 	for _, want := range []string{
-		"'workspace-registry-pull'",
-		"'workspace-registry-push'",
-		"'workspace-registry'",
-		"'namespace-registry-pull'",
-		"'namespace-registry-push'",
+		"'workspace', 'imgbuild', 'observability'",
+		"'imgbuild-registry-pull'",
+		"'observability-credentials'",
+		"'observability-grafana-login'",
 	} {
 		if !strings.Contains(secStr, want) {
-			t.Errorf("secret-policy missing reserved registry secret %s", want)
+			t.Errorf("secret-policy missing protected label or reserved secret %s", want)
 		}
 	}
 
@@ -1604,18 +1596,12 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 	})
 
-	t.Run("selfservice-aggregated-roles-and-legacy-binding-toggle", func(t *testing.T) {
+	t.Run("platform-client-roles-and-legacy-binding-toggle", func(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system",
 			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=false",
 		)
 		assertUniqueResources(t, objs)
 
-		if findObject(objs, "ClusterRole", "", "workspace-namespace-selfservice-admin") == nil {
-			t.Error("expected workspace-namespace-selfservice-admin ClusterRole")
-		}
-		if findObject(objs, "ClusterRole", "", "workspace-namespace-selfservice-view") == nil {
-			t.Error("expected workspace-namespace-selfservice-view ClusterRole")
-		}
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-namespace-label-guard") == nil {
 			t.Error("expected namespace-label-guard ValidatingAdmissionPolicy")
 		}
@@ -1818,7 +1804,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "prometheus.rules.enabled=true",
 			"--set", "prometheus.rules.labels.release=kube-prometheus",
 			"--set", "prometheus.rules.annotations.team=platform",
-			"--set", "prometheus.rules.robotExpiryWarningSeconds=86400",
 		)
 		assertUniqueResources(t, objs)
 
@@ -1844,11 +1829,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"workspace_ready == 0",
 			"WorkspaceModularResourceNotReady",
 			"workspace_modular_ready == 0",
-			"WorkspaceHarborRobotExpiringSoon",
-			"(workspace_registry_robot_expiry_timestamp_seconds - time()) < 86400",
-			"{{ $labels.namespace }}/{{ $labels.secret }}",
-			"WorkspaceHarborRotationFailures",
-			"increase(workspace_registry_rotation_failures_total[15m]) > 0",
 			"WorkspaceWebhookDenialSpike",
 			`rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1`,
 			"{{ $labels.workspace }}",

@@ -27,7 +27,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -70,11 +69,11 @@ func (s *Service) statusAll(ctx context.Context, format string) error {
 	}
 
 	tw := tabwriter.NewWriter(s.out(), 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tNAMESPACE\tPHASE\tREADY\tSUSPENDED\tQUEUES\tALLOC_GPU\tREGISTRY\tEXPIRES")
+	_, _ = fmt.Fprintln(tw, "NAME\tNAMESPACE\tPHASE\tREADY\tSUSPENDED\tQUEUES\tALLOC_GPU\tEXPIRES")
 	now := s.now()
 	for i := range list.Items {
 		ws := &list.Items[i]
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			ws.Name,
 			valueOrDash(ws.Status.Namespace),
 			valueOrDash(ws.Status.Phase),
@@ -82,7 +81,6 @@ func (s *Service) statusAll(ctx context.Context, format string) error {
 			workspaceSuspendedSummary(ws),
 			formatQueuesSummary(ws.Status.Queues),
 			formatAllocatedGPUs(ws.Status.AllocatedGPUs),
-			workspaceRegistrySummary(ws.Status.Registry),
 			formatExpiresAt(ws.Spec.ExpiresAt, ws.Status.Conditions, now),
 		)
 	}
@@ -123,8 +121,6 @@ func (s *Service) statusOne(ctx context.Context, name, format string) error {
 	nqt, rq, na := s.fetchWorkspaceQuotaAndAccess(ctx, ws)
 	s.renderWorkspaceQuota(ws, nqt, rq)
 	s.renderWorkspaceAccess(ws, na, now)
-	s.renderWorkspaceRegistry(ws.Status.Registry)
-	s.renderWorkspaceObservability(ws.Status.Observability)
 	s.renderWorkspaceConditions(ws.Status.Conditions)
 	return nil
 }
@@ -371,63 +367,6 @@ func (s *Service) renderWorkspaceQueues(queues []v1.QueueStatus) {
 	_ = tw.Flush()
 }
 
-func (s *Service) renderWorkspaceRegistry(reg *v1.WorkspaceRegistryStatus) {
-	out := s.out()
-	_, _ = fmt.Fprintln(out, "\nHarbor Registry:")
-	if reg == nil {
-		_, _ = fmt.Fprintln(out, "  (not configured)")
-		return
-	}
-	_, _ = fmt.Fprintf(out, "  Phase:         %s\n", valueOrDash(reg.Phase))
-	if reg.Project != "" {
-		_, _ = fmt.Fprintf(out, "  Project:       %s\n", reg.Project)
-	}
-	if reg.OCIPrefix != "" {
-		_, _ = fmt.Fprintf(out, "  OCI Prefix:    %s\n", reg.OCIPrefix)
-	}
-	if reg.PublicOCIPrefix != "" {
-		_, _ = fmt.Fprintf(out, "  Public OCI:    %s\n", reg.PublicOCIPrefix)
-	}
-	if reg.StorageQuotaBytes != nil {
-		_, _ = fmt.Fprintf(out, "  Storage Quota: %s\n", formatStorageQuotaBytes(reg.StorageQuotaBytes))
-	}
-	if reg.PullSecret != "" {
-		_, _ = fmt.Fprintf(out, "  Pull Secret:   %s\n", reg.PullSecret)
-	}
-	if reg.PushSecret != "" {
-		_, _ = fmt.Fprintf(out, "  Push Secret:   %s\n", reg.PushSecret)
-	}
-	if reg.ConsoleURL != "" {
-		_, _ = fmt.Fprintf(out, "  Console URL:   %s\n", reg.ConsoleURL)
-	}
-	if reg.Message != "" {
-		_, _ = fmt.Fprintf(out, "  Message:       %s\n", reg.Message)
-	}
-}
-
-func (s *Service) renderWorkspaceObservability(obs *v1.WorkspaceObservabilityStatus) {
-	out := s.out()
-	_, _ = fmt.Fprintln(out, "\nObservability:")
-	if obs == nil || (obs.MetricsURL == "" && obs.GrafanaURL == "" && obs.LogsURL == "" &&
-		obs.CredentialsSecret == "" && obs.GrafanaLoginSecret == "") {
-		_, _ = fmt.Fprintln(out, "  (not configured)")
-		return
-	}
-	_, _ = fmt.Fprintf(out, "  Metrics URL:   %s\n", valueOrDash(obs.MetricsURL))
-	if obs.GrafanaURL != "" && obs.GrafanaOrgID > 0 {
-		_, _ = fmt.Fprintf(out, "  Grafana URL:   %s (orgId=%d)\n", obs.GrafanaURL, obs.GrafanaOrgID)
-	} else {
-		_, _ = fmt.Fprintf(out, "  Grafana URL:   %s\n", valueOrDash(obs.GrafanaURL))
-	}
-	_, _ = fmt.Fprintf(out, "  Logs URL:      %s\n", valueOrDash(obs.LogsURL))
-	if obs.CredentialsSecret != "" {
-		_, _ = fmt.Fprintf(out, "  Creds Secret:  %s\n", obs.CredentialsSecret)
-	}
-	if obs.GrafanaLoginSecret != "" {
-		_, _ = fmt.Fprintf(out, "  Grafana Creds: %s\n", obs.GrafanaLoginSecret)
-	}
-}
-
 func (s *Service) renderWorkspaceConditions(conditions []metav1.Condition) {
 	out := s.out()
 	_, _ = fmt.Fprintln(out, "\nConditions:")
@@ -530,13 +469,6 @@ func formatAllocatedGPUs(alloc map[string]int32) string {
 	return strings.Join(parts, ",")
 }
 
-func workspaceRegistrySummary(reg *v1.WorkspaceRegistryStatus) string {
-	if reg == nil || strings.TrimSpace(reg.Phase) == "" {
-		return "-"
-	}
-	return reg.Phase
-}
-
 func formatExpiresAt(exp *metav1.Time, conditions []metav1.Condition, now time.Time) string {
 	if exp == nil || exp.IsZero() {
 		if meta.IsStatusConditionTrue(conditions, v1.ConditionExpired) {
@@ -549,14 +481,4 @@ func formatExpiresAt(exp *metav1.Time, conditions []metav1.Condition, now time.T
 		return ts + " (expired)"
 	}
 	return ts
-}
-
-func formatStorageQuotaBytes(b *int64) string {
-	if b == nil {
-		return "-"
-	}
-	if *b < 0 {
-		return "unlimited"
-	}
-	return resource.NewQuantity(*b, resource.BinarySI).String()
 }

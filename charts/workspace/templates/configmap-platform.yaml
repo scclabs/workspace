@@ -5,7 +5,6 @@
 {{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
 {{- $platform := .Values.platform | default dict }}
 {{- $userCfg := $platform.config | default dict }}
-{{- $harbor := .Values.harbor | default dict }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $trustedCtrlNS := (include "workspace.trustedControllerNamespacesData" . | fromJson).items }}
 {{- $defaults := dict
@@ -27,9 +26,6 @@
 {{- end }}
 {{- $effectiveCfg := mergeOverwrite (deepCopy $defaults) (deepCopy $userCfg) }}
 {{- $autoBlocked := list }}
-{{- if $harbor.existingSecret }}
-{{-   $autoBlocked = append $autoBlocked $harbor.existingSecret }}
-{{- end }}
 {{- if $webhookEnabled }}
 {{-   $autoBlocked = append $autoBlocked (include "workspace.webhookCertSecretName" .) }}
 {{- end }}

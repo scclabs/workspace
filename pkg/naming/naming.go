@@ -16,9 +16,6 @@ const (
 	// LabelWorkspace is set on workspace namespaces and every object the operator
 	// creates for a Workspace (value = Workspace name).
 	LabelWorkspace = "workspace.scclabs.dev/name"
-	// LabelBuildFor links a companion <ns>-build namespace to its owning Workspace
-	// without tagging it as a primary Workspace tenant namespace.
-	LabelBuildFor = "workspace.scclabs.dev/build-for"
 	// PrefixGateway is the protected metadata key prefix reserved for gateway integration.
 	PrefixGateway = "gateway.scclabs.dev/"
 	// LabelInstanceType selects or records an InstanceType on a Pod.
@@ -110,8 +107,6 @@ const (
 	SecurityPolicyEnforce = "enforce"
 	// LabelKueueManaged enables Kueue queue enforcement on a Namespace ("true").
 	LabelKueueManaged = "workspace.scclabs.dev/kueue-managed"
-	// LabelObservabilityEnabled opts a Namespace into scclabs/observability MetricsTenant provisioning ("true").
-	LabelObservabilityEnabled = "obs.scclabs.dev/enabled"
 	// LabelAccessEnabled marks a standalone Namespace opted in for NamespaceAccess management ("true").
 	LabelAccessEnabled = "workspace.scclabs.dev/access-enabled"
 	// LabelSyncShared opts a Namespace into platform sharedResources and CSI config mask mirroring ("true").
@@ -121,12 +116,11 @@ const (
 	// LabelAccessNamespace records the target Namespace of a NamespaceAccess-managed SA/RoleBinding.
 	LabelAccessNamespace = "workspace.scclabs.dev/access-namespace"
 
-	OwnerKindWorkspace         = "Workspace"
-	OwnerKindNamespaceNetwork  = "NamespaceNetwork"
-	OwnerKindNamespaceQuota    = "NamespaceQuota"
-	OwnerKindNamespaceQueue    = "NamespaceQueue"
-	OwnerKindNamespaceAccess   = "NamespaceAccess"
-	OwnerKindNamespaceRegistry = "NamespaceRegistry"
+	OwnerKindWorkspace        = "Workspace"
+	OwnerKindNamespaceNetwork = "NamespaceNetwork"
+	OwnerKindNamespaceQuota   = "NamespaceQuota"
+	OwnerKindNamespaceQueue   = "NamespaceQueue"
+	OwnerKindNamespaceAccess  = "NamespaceAccess"
 )
 
 // Kueue cohort and priority threshold constants.
@@ -185,13 +179,6 @@ const (
 	// by trusted platform controllers so kube-system ReplicaSet/StatefulSet/DaemonSet
 	// controllers can instantiate them without tenant InstanceType/Kueue gating.
 	AnnotationTrustedWorkload = "security.workspace.scclabs.dev/trusted-workload"
-	// Harbor robot dual-slot rotation metadata annotations on managed registry Secrets.
-	AnnotationRobotSlot         = "workspace.scclabs.dev/robot-slot"
-	AnnotationRobotName         = "workspace.scclabs.dev/robot-name"
-	AnnotationRobotID           = "workspace.scclabs.dev/robot-id"
-	AnnotationRobotExpiresAt    = "workspace.scclabs.dev/robot-expires-at"
-	AnnotationRobotPrevID       = "workspace.scclabs.dev/robot-prev-id"
-	AnnotationRobotPrevRetireAt = "workspace.scclabs.dev/robot-prev-retire-at"
 	// Identity lifecycle and audit metadata annotations on managed ServiceAccounts.
 	AnnotationSubject              = "workspace.scclabs.dev/subject"
 	AnnotationDescription          = "workspace.scclabs.dev/description"
@@ -224,8 +211,6 @@ const (
 	FinalizerNamespaceQueue = "workspace.scclabs.dev/namespacequeue"
 	// FinalizerNamespaceAccess protects NamespaceAccess teardown until managed accounts and bindings are deleted.
 	FinalizerNamespaceAccess = "workspace.scclabs.dev/namespaceaccess"
-	// FinalizerNamespaceRegistry protects NamespaceRegistry teardown until robots and Secrets are cleaned up.
-	FinalizerNamespaceRegistry = "workspace.scclabs.dev/namespaceregistry"
 )
 
 // Fixed names inside a workspace namespace or cluster.
@@ -243,11 +228,7 @@ const (
 	NamespaceRoCENetworkPolicyName   = "namespace-roce-isolation"
 	NamespaceResourceQuotaName       = "namespace-quota"
 	JuiceFSMaskConfigMapName         = "workspace-jfs-mask"
-	NamespaceRegistryPullSecretName  = "namespace-registry-pull"
-	NamespaceRegistryPushSecretName  = "namespace-registry-push"
 	BuildNamespaceSuffix             = "-build"
-	RegistryPullSecretName           = "workspace-registry-pull"
-	RegistryPushSecretName           = "workspace-registry"
 	AccountsNamespace                = "workspace-accounts"
 	ManagersNamespace                = "workspace-managers"
 	PlatformManagersRoleBindingName  = "workspace-platform-managers"

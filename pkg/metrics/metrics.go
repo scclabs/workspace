@@ -1,12 +1,11 @@
 // Package metrics registers Prometheus gauges and counters for ResourcePool
-// capacity, Cohort invariants, Workspace/NamespaceQueue showback, registry
-// robot health, webhook admissions, and modular CR readiness.
+// capacity, Cohort invariants, Workspace/NamespaceQueue showback, webhook
+// admissions, and modular CR readiness.
 package metrics
 
 import (
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -22,14 +21,12 @@ const (
 	labelFlavor     = "flavor"
 	labelNamespace  = "namespace"
 	labelQueueClass = "queue_class"
-	labelSecret     = "secret"
 	labelWebhook    = "webhook"
 	labelResult     = "result"
 	labelReason     = "reason"
 	labelKind       = "kind"
 	labelName       = "name"
 	labelStage      = "stage"
-	labelAction     = "action"
 	labelCostCenter = "cost_center"
 )
 
@@ -41,7 +38,6 @@ var (
 	flavorLabels       = []string{labelFlavor}
 	namespaceLabels    = []string{labelNamespace}
 	queueAllocLabels   = []string{labelNamespace, labelFamily, labelQueueClass}
-	robotLabels        = []string{labelNamespace, labelSecret}
 	webhookLabels      = []string{labelWebhook, labelResult, labelReason}
 	modularReadyLabels = []string{labelKind, labelName}
 	expiredLabels      = []string{labelWorkspace, labelStage}
@@ -178,21 +174,6 @@ var (
 		Help: "Whether a NamespaceQueue is suspended (1) or active (0).",
 	}, namespaceLabels)
 
-	registryRobotExpirySeconds = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "workspace_registry_robot_expiry_seconds",
-		Help: "Seconds remaining until the active registry robot credential expires.",
-	}, robotLabels)
-
-	registryRobotExpiryTimestampSeconds = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "workspace_registry_robot_expiry_timestamp_seconds",
-		Help: "Unix timestamp in seconds when the active registry robot credential expires.",
-	}, robotLabels)
-
-	registryRotationFailuresTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "workspace_registry_rotation_failures_total",
-		Help: "Total number of registry robot credential rotation failures.",
-	}, robotLabels)
-
 	webhookAdmissionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "workspace_webhook_admissions_total",
 		Help: "Total admission webhook decisions by webhook, result, and reason.",
@@ -237,9 +218,6 @@ func init() {
 		queueAllocatedGPUs,
 		queueReady,
 		queueSuspended,
-		registryRobotExpirySeconds,
-		registryRobotExpiryTimestampSeconds,
-		registryRotationFailuresTotal,
 		webhookAdmissionsTotal,
 		modularReady,
 	)
@@ -507,36 +485,6 @@ func DeleteNamespaceQueue(namespace string) {
 	}
 	delete(queueAllocKeys, namespace)
 	queueMu.Unlock()
-}
-
-// ObserveRegistryRobotExpiry records remaining seconds until a managed registry robot
-// expires and derives the corresponding Unix expiry timestamp gauge from time.Now().
-// Prefer ObserveRegistryRobotExpiryAt when the exact expiration time.Time is available.
-func ObserveRegistryRobotExpiry(namespace, secret string, secondsRemaining float64) {
-	registryRobotExpirySeconds.WithLabelValues(namespace, secret).Set(secondsRemaining)
-	registryRobotExpiryTimestampSeconds.WithLabelValues(namespace, secret).Set(
-		float64(time.Now().Unix()) + secondsRemaining,
-	)
-}
-
-// ObserveRegistryRobotExpiryAt records both the exact Unix expiration timestamp
-// (workspace_registry_robot_expiry_timestamp_seconds) and remaining seconds
-// (workspace_registry_robot_expiry_seconds) for a managed registry robot credential.
-func ObserveRegistryRobotExpiryAt(namespace, secret string, expiry time.Time) {
-	registryRobotExpiryTimestampSeconds.WithLabelValues(namespace, secret).Set(float64(expiry.Unix()))
-	registryRobotExpirySeconds.WithLabelValues(namespace, secret).Set(time.Until(expiry).Seconds())
-}
-
-// DeleteRegistryRobotMetrics removes robot expiry and rotation failure series for a Secret in O(1).
-func DeleteRegistryRobotMetrics(namespace, secret string) {
-	registryRobotExpirySeconds.DeleteLabelValues(namespace, secret)
-	registryRobotExpiryTimestampSeconds.DeleteLabelValues(namespace, secret)
-	registryRotationFailuresTotal.DeleteLabelValues(namespace, secret)
-}
-
-// IncRegistryRotationFailure increments the rotation failure counter for a managed registry Secret.
-func IncRegistryRotationFailure(namespace, secret string) {
-	registryRotationFailuresTotal.WithLabelValues(namespace, secret).Inc()
 }
 
 // ObserveWebhookAdmission increments the webhook admission decision counter.

@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/url"
 	"slices"
 	"time"
 
@@ -43,51 +42,6 @@ import (
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
-
-func (r *WorkspaceReconciler) prepareNamespacedChildAnnotations(
-	ctx context.Context,
-	ws *v1.Workspace,
-	ns, name string,
-	adopted bool,
-	kind string,
-	probe client.Object,
-) (map[string]string, error) {
-	err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, probe)
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	ctrlRef := metav1.GetControllerOf(probe)
-	if ctrlRef != nil && (ctrlRef.Kind != naming.OwnerKindWorkspace || ctrlRef.Name != ws.Name) {
-		return nil, &childConflictError{
-			msg: fmt.Sprintf("%s %s/%s is already controlled by %s/%s", kind, ns, name, ctrlRef.Kind, ctrlRef.Name),
-		}
-	}
-	if ctrlRef == nil {
-		if !adopted {
-			return nil, &childConflictError{
-				msg: fmt.Sprintf("standalone %s %s/%s already exists; set adoptExistingNamespace=true or delete it first", kind, ns, name),
-			}
-		}
-		return map[string]string{naming.AnnotationPreExistingChild: valueTrue}, nil
-	}
-	if probe.GetAnnotations()[naming.AnnotationPreExistingChild] == valueTrue {
-		return map[string]string{naming.AnnotationPreExistingChild: valueTrue}, nil
-	}
-	return nil, nil
-}
-
-func workspaceNamespacedChildObjectMeta(ws *v1.Workspace, ns, name string, anns map[string]string) metav1.ObjectMeta {
-	return metav1.ObjectMeta{
-		Name:            name,
-		Namespace:       ns,
-		Labels:          workspaceLabels(ws),
-		Annotations:     anns,
-		OwnerReferences: []metav1.OwnerReference{workspaceOwnerRef(ws)},
-	}
-}
 
 func (r *WorkspaceReconciler) prepareChildAnnotations(
 	ctx context.Context,
@@ -162,12 +116,11 @@ func projectChildReady(
 	return cond.Status == metav1.ConditionTrue
 }
 
-// reconcileChildStatusOnly aggregates child CR conditions, queue status, and
-// observability projection directly from the local cache without re-applying
-// Namespace/SA/ConfigMap/RB/child CRs or making Harbor HTTP calls.
+// reconcileChildStatusOnly aggregates child CR conditions and queue status
+// directly from the local cache without re-applying Namespace/SA/ConfigMap/RB/child CRs.
 // Returns (allReady, handled, err); handled==false requests a fallback to full reconcile.
 func (r *WorkspaceReconciler) reconcileChildStatusOnly(
-	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+	ctx context.Context, ws *v1.Workspace, ns string,
 ) (bool, bool, error) {
 	liveQuota := &v1.NamespaceQuota{}
 	if err := r.Get(ctx, types.NamespacedName{Name: ns}, liveQuota); err != nil {
@@ -206,7 +159,7 @@ func (r *WorkspaceReconciler) reconcileChildStatusOnly(
 		return false, true, err
 	}
 
-	optReady, handled, err := r.reconcileOptionalChildStatusOnly(ctx, ws, cfg, ns)
+	optReady, handled, err := r.reconcileOptionalChildStatusOnly(ctx, ws, ns)
 	if err != nil || !handled {
 		return false, handled, err
 	}
@@ -217,7 +170,7 @@ func (r *WorkspaceReconciler) reconcileChildStatusOnly(
 }
 
 func (r *WorkspaceReconciler) reconcileOptionalChildStatusOnly(
-	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+	ctx context.Context, ws *v1.Workspace, ns string,
 ) (bool, bool, error) {
 	accessReady := true
 	if ws.Spec.Access == nil {
@@ -255,18 +208,6 @@ func (r *WorkspaceReconciler) reconcileOptionalChildStatusOnly(
 		storageReady = r.aggregateStorageStatus(ws, liveStorage)
 	}
 
-	ws.Status.Observability = observabilityStatus(cfg, ns)
-
-	if !r.RegistryDisabled && r.RegistryEnabled {
-		liveReg := &v1.NamespaceRegistry{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: singletonCRName}, liveReg); err != nil {
-			if apierrors.IsNotFound(err) {
-				return false, false, nil
-			}
-			return false, true, err
-		}
-		r.aggregateRegistryStatus(ws, liveReg)
-	}
 	return accessReady && storageReady, true, nil
 }
 
@@ -353,12 +294,6 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, 0, err
 	}
 
-	r.reconcileChildObservability(ws, cfg, ns)
-
-	// Registry runs last so a Harbor outage never blocks queue projection.
-	if err := r.reconcileChildRegistry(ctx, ws, ns, adopted); err != nil {
-		return false, effectiveSuspend, 0, err
-	}
 	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue)
 
 	allReady := quotaReady && netReady && queueReady && accessReady && storageReady
@@ -661,102 +596,6 @@ func (r *WorkspaceReconciler) aggregateStorageStatus(ws *v1.Workspace, live *v1.
 		live.Generation, live.Status.ObservedGeneration, live.Status.Conditions)
 }
 
-// observabilityStatus derives the workspace monitoring endpoints from the
-// platform config; nil when the platform publishes none.
-func observabilityStatus(cfg *platform.Config, ns string) *v1.WorkspaceObservabilityStatus {
-	if cfg == nil {
-		return nil
-	}
-	o := cfg.Observability
-	if o.MetricsGatewayURL == "" && o.LogsGatewayURL == "" && o.GrafanaURL == "" {
-		return nil
-	}
-	st := &v1.WorkspaceObservabilityStatus{GrafanaURL: o.GrafanaURL}
-	if o.MetricsGatewayURL != "" {
-		st.MetricsURL = o.MetricsGatewayURL + "/ns/" + url.PathEscape(ns) + "/prometheus"
-	}
-	if o.LogsGatewayURL != "" {
-		st.LogsURL = o.LogsGatewayURL + "/ns/" + url.PathEscape(ns) + "/logs"
-	}
-	return st
-}
-
-func (r *WorkspaceReconciler) reconcileChildObservability(
-	ws *v1.Workspace, cfg *platform.Config, ns string,
-) {
-	meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionObservability)
-	ws.Status.Observability = observabilityStatus(cfg, ns)
-}
-
-func (r *WorkspaceReconciler) aggregateRegistryStatus(ws *v1.Workspace, live *v1.NamespaceRegistry) {
-	if live == nil {
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "Reconciling",
-			"waiting for NamespaceRegistry to reconcile")
-		return
-	}
-	if live.Status.ObservedGeneration == live.Generation && live.Status.Phase != "" {
-		st := live.Status.WorkspaceRegistryStatus
-		ws.Status.Registry = &st
-		if cond := meta.FindStatusCondition(live.Status.Conditions, v1.ConditionReady); cond != nil {
-			setCondition(ws, v1.ConditionRegistry, cond.Status, cond.Reason, cond.Message)
-		}
-		return
-	}
-	setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "Reconciling",
-		"waiting for NamespaceRegistry to reconcile")
-}
-
-func (r *WorkspaceReconciler) reconcileChildRegistry(
-	ctx context.Context, ws *v1.Workspace, ns string, adopted bool,
-) error {
-	if !r.RegistryEnabled || r.RegistryDisabled {
-		return nil
-	}
-	anns, err := r.prepareNamespacedChildAnnotations(
-		ctx, ws, ns, singletonCRName, adopted, naming.OwnerKindNamespaceRegistry, &v1.NamespaceRegistry{},
-	)
-	if err != nil {
-		return err
-	}
-	t := true
-	spec := v1.NamespaceRegistrySpec{
-		AttachToDefaultSA: &t,
-		PushSecret:        v1.PushSecretCompanionBuildNamespace,
-		DeletionPolicy:    v1.DeletionRetain,
-	}
-	if ws.Spec.Registry != nil {
-		spec.Enabled = ws.Spec.Registry.Enabled
-		spec.Project = ws.Spec.Registry.Project
-		if ws.Spec.Registry.StorageQuota != nil {
-			q := ws.Spec.Registry.StorageQuota.DeepCopy()
-			spec.StorageQuota = &q
-		}
-		spec.AllowAdopt = ws.Spec.Registry.AllowAdopt
-		spec.OIDCAdminGroup = ws.Spec.Registry.OIDCAdminGroup
-		if ws.Spec.Registry.DeletionPolicy != "" {
-			spec.DeletionPolicy = ws.Spec.Registry.DeletionPolicy
-		}
-	}
-	desired := &v1.NamespaceRegistry{
-		TypeMeta:   metav1.TypeMeta{APIVersion: v1.GroupVersion.String(), Kind: naming.OwnerKindNamespaceRegistry},
-		ObjectMeta: workspaceNamespacedChildObjectMeta(ws, ns, singletonCRName, anns),
-		Spec:       spec,
-	}
-	if _, err := applyIfChanged(ctx, r.Client, desired); err != nil {
-		return fmt.Errorf("apply NamespaceRegistry %s/%s: %w", ns, singletonCRName, err)
-	}
-	live := &v1.NamespaceRegistry{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: singletonCRName}, live); err != nil {
-		if apierrors.IsNotFound(err) {
-			r.aggregateRegistryStatus(ws, nil)
-			return nil
-		}
-		return err
-	}
-	r.aggregateRegistryStatus(ws, live)
-	return nil
-}
-
 func (r *WorkspaceReconciler) detachOwnedChild(ctx context.Context, wsName string, obj client.Object) error {
 	err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
@@ -891,11 +730,6 @@ func childStatusChanged(oldObj, newObj client.Object) bool {
 			findConditionTuple(o.Status.Conditions, v1.ConditionQueues) != findConditionTuple(n.Status.Conditions, v1.ConditionQueues) ||
 			!equality.Semantic.DeepEqual(o.Status.Queues, n.Status.Queues) ||
 			!equality.Semantic.DeepEqual(o.Status.AllocatedGPUs, n.Status.AllocatedGPUs)
-	case *v1.NamespaceRegistry:
-		n, ok := newObj.(*v1.NamespaceRegistry)
-		return !ok || o.Status.ObservedGeneration != n.Status.ObservedGeneration ||
-			findConditionTuple(o.Status.Conditions, v1.ConditionReady) != findConditionTuple(n.Status.Conditions, v1.ConditionReady) ||
-			!equality.Semantic.DeepEqual(o.Status.WorkspaceRegistryStatus, n.Status.WorkspaceRegistryStatus)
 	default:
 		return true
 	}

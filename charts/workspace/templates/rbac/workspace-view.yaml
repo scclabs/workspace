@@ -62,15 +62,6 @@ rules:
   - get
   - list
   - watch
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
-  - namespaceregistries
-  - namespaceregistries/status
-  verbs:
-  - get
-  - list
-  - watch
 {{- if eq (include "workspace.kueueEnabled" .) "true" }}
 - apiGroups:
   - kueue.x-k8s.io

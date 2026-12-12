@@ -180,43 +180,6 @@ instanceTypes:
 	}
 }
 
-func TestObservabilityParsing(t *testing.T) {
-	cfg, err := Parse([]byte(`
-observability:
-  metricsGatewayURL: "https://metrics.example.com/"
-  grafanaURL: https://grafana.example.com
-`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Observability.MetricsGatewayURL != "https://metrics.example.com" {
-		t.Fatalf("metricsGatewayURL = %q, want trailing slash trimmed", cfg.Observability.MetricsGatewayURL)
-	}
-	if cfg.Observability.GrafanaURL != "https://grafana.example.com" {
-		t.Fatalf("grafanaURL = %q", cfg.Observability.GrafanaURL)
-	}
-
-	cfg, err = Parse(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Observability != (Observability{}) {
-		t.Fatalf("default observability = %+v, want empty", cfg.Observability)
-	}
-
-	for _, bad := range []string{
-		"metrics.example.com",
-		"ftp://metrics.example.com",
-		"https://metrics.example.com?ns=a",
-		"https://user:pw@metrics.example.com",
-		"https:///no-host",
-	} {
-		if _, err := Parse([]byte("observability:\n  metricsGatewayURL: \"" + bad + "\"\n")); err == nil {
-			t.Fatalf("metricsGatewayURL %q must be rejected", bad)
-		}
-	}
-}
-
 func TestBasicProfileConfigOptions(t *testing.T) {
 	cfg, err := Parse([]byte(`
 instanceTypes:
@@ -428,10 +391,6 @@ network:
 
 func TestV024PlatformConfigParsing(t *testing.T) {
 	cfg, err := Parse([]byte(`
-observability:
-  metricsGatewayURL: "https://metrics.example.com/"
-  logsGatewayURL: "https://logs.example.com/"
-  grafanaURL: "https://grafana.example.com/"
 compute:
   defaultTopologyLevels:
     - nvidia.com/superpod-su
@@ -458,9 +417,6 @@ gpu:
 `))
 	if err != nil {
 		t.Fatalf("Parse valid v0.24 config failed: %v", err)
-	}
-	if cfg.Observability.LogsGatewayURL != "https://logs.example.com" {
-		t.Fatalf("logsGatewayURL = %q, want trimmed URL", cfg.Observability.LogsGatewayURL)
 	}
 	if len(cfg.Compute.DefaultTopologyLevels) != 2 ||
 		cfg.Compute.DefaultTopologyLevels[0] != "nvidia.com/superpod-su" ||
@@ -491,8 +447,6 @@ gpu:
 	}
 
 	for _, bad := range []string{
-		"observability:\n  logsGatewayURL: \"ftp://logs.example.com\"\n",
-		"observability:\n  logsGatewayURL: \"https://logs.example.com?q=1\"\n",
 		"compute:\n  defaultTopologyLevels: [\"bad label\"]\n",
 		"compute:\n  defaultTopologyLevels: [kubernetes.io/hostname, kubernetes.io/hostname]\n",
 		"compute:\n  defaultTopologyLevels: [a, b, c, d, e, f, g, h, i]\n",
@@ -502,9 +456,9 @@ gpu:
 		"sharedResources:\n  configMaps:\n    - name: ok\n      targetName: workspace-jfs-mask\n",
 		"sharedResources:\n  configMaps:\n    - name: ok\n      attachImagePullSecret: true\n",
 		"sharedResources:\n  configMaps:\n    - name: a\n      targetName: same\n    - name: b\n      targetName: same\n",
-		"sharedResources:\n  secrets:\n    - name: workspace-registry-pull\n",
-		"sharedResources:\n  secrets:\n    - name: custom\n      targetName: workspace-registry\n",
-		"sharedResources:\n  secrets:\n    - name: custom\n      targetName: namespace-registry-pull\n",
+		"sharedResources:\n  secrets:\n    - name: imgbuild-registry-pull\n",
+		"sharedResources:\n  secrets:\n    - name: custom\n      targetName: observability-credentials\n",
+		"sharedResources:\n  secrets:\n    - name: custom\n      targetName: observability-grafana-login\n",
 		"sharedResources:\n  secrets:\n    - name: default-token-abcde\n",
 		"gpu:\n  resourceNames: [cpu]\n",
 		"gpu:\n  resourceNames: [memory]\n",
@@ -577,9 +531,9 @@ func TestValidateSharedSecretSource(t *testing.T) {
 			},
 		},
 		{
-			name: "workspace-harbor",
+			name: "imgbuild-registry-pull",
 			sec: &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: "workspace-harbor", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
+				ObjectMeta: metav1.ObjectMeta{Name: "imgbuild-registry-pull", Namespace: platformNS, Labels: map[string]string{naming.LabelShareable: "true"}},
 				Type:       corev1.SecretTypeOpaque,
 			},
 		},
@@ -714,8 +668,6 @@ network:
   nodeCIDRs: [192.168.10.0/24]
   nodeIPs: [192.168.10.11, fd00:beef::1]
   serviceCIDRs: [10.96.0.0/12]
-registry:
-  reservedProjects: [platform, infra]
 integrations:
   devBox: true
   overlayNRI: true
@@ -774,9 +726,6 @@ security:
 	if !full.HasIPv6CIDRs() {
 		t.Fatal("expected HasIPv6CIDRs=true")
 	}
-	if !slices.Equal(full.Registry.ReservedProjects, []string{"platform", "infra"}) {
-		t.Fatalf("unexpected registry config: %+v", full.Registry)
-	}
 	if !full.Integrations.DevBox || !full.Integrations.OverlayNRI {
 		t.Fatalf("unexpected integrations: %+v", full.Integrations)
 	}
@@ -823,7 +772,6 @@ security:
 		"ingress:\n  namespace: INVALID_NS\n",
 		"ingress:\n  port: 70000\n",
 		"gateway:\n  dedicatedWorkspaceLabel: \"bad label key\"\n",
-		"registry:\n  reservedProjects: [\"\"]\n",
 		"storage:\n  csiConfigMasks:\n    - configMapName: mask\n      mountSubPath: .config\n      maskFileName: empty\n",
 		"storage:\n  csiConfigMasks:\n    - provisioner: csi.juicefs.com\n      configMapName: mask\n      mountSubPath: ../escape\n      maskFileName: empty\n",
 		"storage:\n  csiConfigMasks:\n    - provisioner: csi.juicefs.com\n      configMapName: mask\n      mountSubPath: .config\n      maskFileName: sub/file\n",

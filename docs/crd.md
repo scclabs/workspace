@@ -4,13 +4,11 @@
 | --- | --- | --- | --- | --- |
 | `InstanceType` | `it` | Cluster | 无（静态目录，CEL 准入校验） | 可选算力切片：CPU、内存、多厂商 GPU / 受控 MIG、RDMA（受限 CNI 注解白名单）、nodeSelector、容忍度（Tier 0 可写） |
 | `ResourcePool` | `rp` | Cluster | 有 | 物理硬件池归组、污点权属、N+1 热备、Kueue TAS 拓扑声明、动态容量与 `freeGPUBuckets`/有界 `nodeSlots` 统计（Tier 0 可写） |
-| `Workspace` | `ws` | Cluster | 有（Composite） | 全家桶租户边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`、隔离 `<ns>-build`）+ 编排 `NamespaceNetwork`/`NamespaceQuota`/`NamespaceQueue`/`NamespaceAccess` + 共享资源同步 + Harbor 项目 |
+| `Workspace` | `ws` | Cluster | 有（Composite） | 全家桶租户边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 编排 `NamespaceNetwork`/`NamespaceQuota`/`NamespaceQueue`/`NamespaceAccess`/`NamespaceStorage` + 共享资源同步 |
 | `NamespaceNetwork` | `nsnet` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立网络隔离、双栈 IPv6、Dedicated 网关隔离与入/出站白名单 |
 | `NamespaceQuota` | `nsquota` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立 `ResourceQuota`（全空时省略内部 `ResourceQuota`）、`LimitRange` 与存储池白名单 |
 | `NamespaceQueue` | `nsqueue` | Cluster | 有 | 面向 Namespace（同名 1:1）的独立 Kueue 队列树（嵌入 `WorkspaceComputeSpec`、同步 `instanceTypePolicy`）、分级 Cohort、Fair Sharing、`suspendPolicy`、`maxExecutionTime` 与纯 `spot` 潮汐配置 |
 | `NamespaceAccess` | `nsacc` | Cluster | 有 | 面向已开放 Namespace（`access-enabled=true` 或 Workspace NS）的声明式 Tier 2 授权（SA / OIDC `User` / `Group`，禁止 `system:*` 与 `kubeadm:*`、`expiresAt` TTL 与吊销） |
-| `NamespaceRegistry` | `nsreg` | Namespaced | 有 | 每 Namespace 单例（`name: default`，拒绝保留/系统命名空间），租户自助开通同名 Harbor 项目与拉取凭据 |
-| `NamespaceObservability` | `nsobs` | Namespaced | 有 | 每 Namespace 单例（`name: default`，拒绝保留/系统命名空间），发布本 Namespace 专属端点，并在开启 `integrations.metricsTenant` 时投影 `MetricsTenant` |
 | `NamespaceStorage` | `nsstorage` | Cluster | 有 | 面向 Namespace（同名 1:1）的存储：`storagePools` 白名单、`volumes[]` PVC 与 `sharedDatasets[]` 只读共享数据集 |
 | `WorkspaceTemplate` | `wst` | Cluster | 无（Tier 0 模板目录，CEL 准入校验） | Tier 0 预置模板：`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`，供 `Workspace.spec.templateRef` 以 `Once`/`Continuous` 合并（Tier 1 只读） |
 
@@ -237,9 +235,6 @@ spec:
         role: view
         # expiresAt: "2027-01-01T00:00:00Z"
 
-  registry:
-    storageQuota: 200Gi           # spec.registry.project 与 spec.registry.allowAdopt 仅集群管理员可设置
-
   templateRef:                    # 可选；引用 WorkspaceTemplate 合并默认值（UPDATE 时不可变）
     name: tier-llm
     syncPolicy: Continuous        # Once（仅创建时合并）| Continuous（模板变更时持续回填）
@@ -273,13 +268,11 @@ spec:
   deletionPolicy: Retain          # Retain（默认）| Delete
 ```
 
-**`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady`、`AccessReady`、`TemplateReady`、`StorageReady`、`Expired`。
+**`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`AccessReady`、`TemplateResolved`、`StorageReady`、`Expired`。
 
-**`Workspace.spec.namespaceMetadata` 校验**：CEL 与控制器严格禁止键包含保留前缀或域名（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`gateway.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 与 `obs.scclabs.dev/*`）。
+**`Workspace.spec.namespaceMetadata` 校验**：CEL 与控制器严格禁止键包含保留前缀或域名（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`gateway.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*`、`obs.scclabs.dev/*` 与 `imgbuild.scclabs.dev/*`）。
 
 **`maxExecutionTime` 上限约束**：除在省略 `kueue.x-k8s.io/max-exec-time-seconds` 时由 Webhook 自动补齐默认值外，显式指定超过目标队列上限（或格式非法/`<= 0`）的值会在 `CREATE`/`UPDATE` 时被拒绝；工作负载切换队列时按目标队列上限重新校验，无法借切换队列绕过上限；在 `tenant-policy` 保护下，独立 Pod 上的 `kueue.x-k8s.io/max-exec-time-seconds` 在 `UPDATE` 时不可变（仅 `kueue-system` 与受信任控制器可修改）。
-
-**`Workspace.status.observability`**：除 `metricsURL`、`credentialsSecret`、`grafanaURL`、`grafanaOrgID`、`grafanaLoginSecret` 外，平台配置 `observability.logsGatewayURL` 后自动补充 `logsURL`。
 
 ---
 
@@ -483,34 +476,4 @@ spec:
 
 `status` 字段：`observedGeneration`、`volumes[]`（`name`、`kind`、`pvcName`、`accessMode`、`phase`）与 `conditions`（`Ready`）。
 
-### NamespaceRegistry（`nsreg`，Namespaced 单例）
-
-
-每 Namespace 单例，CEL 强制 `metadata.name == "default"`，并对目标 `metadata.namespace` 执行保留/系统命名空间校验（拒绝 `default`、`kube-*`、`*-build` 与平台/身份命名空间）。控制器按 `metadata.namespace` 自动计算项目名（`<harborProjectPrefix><namespace>`）和归属标签（`<clusterName>/<namespaceUID>`），仅在本 Namespace 内写 Secret（`namespace-registry-pull` / `namespace-registry-push`，从不写入 `<ns>-build`）。
-
-### NamespaceObservability（`nsobs`，Namespaced 单例）
-
-每 Namespace 单例，CEL 强制 `metadata.name == "default"`，并执行保留/系统命名空间校验（命中置 `Ready=False (ReservedNamespace)`）。从平台配置读取 `observability.metricsGatewayURL`、`logsGatewayURL` 与 `grafanaURL` 返回本 Namespace 专属端点；**仅当开启 `integrations.metricsTenant.enabled=true`（即 `platform.config.integrations.metricsTenant: true`）且集群安装了 `obs.scclabs.dev/v1alpha1` `MetricsTenant` CRD 时**，才同步在目标 Namespace 投影 `MetricsTenant`（并结合 `obs.scclabs.dev/enabled=true` 标签）以签发监控凭据与独立 Grafana Organization；未开启时仅发布平台 URL 端点，不要求 `obs.scclabs.dev` RBAC 或 CRD。
-
-```yaml
-apiVersion: workspace.scclabs.dev/v1alpha1
-kind: NamespaceObservability
-metadata:
-  name: default
-  namespace: team-alpha
-spec:
-  grafanaRole: Viewer               # 可选：Viewer | Editor，转发至 MetricsTenant（开启 integrations.metricsTenant 时生效）
-  rotateID: "2026-q4"               # 可选（≤128 字符）；变更时触发底层 MetricsTenant 凭据轮换
-```
-
-`status` 字段：
-
-| 字段 | 说明 |
-| --- | --- |
-| `status.phase` | `Ready` 或 `Disabled` |
-| `status.metricsURL` | 本 Namespace 专属 Prometheus 查询地址（`<metricsGatewayURL>/ns/<ns>/prometheus`） |
-| `status.logsURL` | 本 Namespace 专属日志查询地址（平台配置 `observability.logsGatewayURL` 时发布） |
-| `status.credentialsSecret` | 监控操作员在本 Namespace 签发的 Basic Auth / Bearer 凭据 Secret 名（开启 `metricsTenant` 集成时填充） |
-| `status.grafanaURL` | 共享 Grafana 控制台地址（已配置独立 Org 时自动带 `?orgId=`） |
-| `status.grafanaOrgID` | 本 Namespace 专属 Grafana Organization ID |
-| `status.grafanaLoginSecret` | 启用本地 Grafana 用户时签发的登录凭据 Secret 名 |
+> **说明**：多租户监控（`MetricsTenant`）与镜像仓库/伴生 `<ns>-build` 编排已分别移至独立仓库 `scclabs/observability` 与 `scclabs/imgbuild`。

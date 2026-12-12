@@ -38,7 +38,6 @@ import (
 
 const (
 	nodeLocalDNSCIDR                = "169.254.25.10/32"
-	buildNetworkPolicyName          = "workspace-build-isolation"
 	annotationMultiNetworkPolicyFor = "k8s.v1.cni.cncf.io/policy-for"
 	ciliumPodNamespaceKey           = "k8s:io.kubernetes.pod.namespace"
 )
@@ -318,70 +317,6 @@ func buildNetworkPolicy(
 	np.Spec.PolicyTypes = append(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
 	np.Spec.Egress = buildNetworkPolicyEgress(net, cfg, ns, mode, denyPrefixes, isolateEastWest)
 	return np
-}
-
-// buildBuildNamespaceNetworkPolicy constructs a strict default-deny NetworkPolicy
-// for a companion <ns>-build namespace: all ingress is denied, cross-tenant east-west
-// egress is denied, and outbound traffic is limited to scoped DNS, platform-allowed
-// registry/system targets, and external registries (excluding intranet/cluster/node/IMDS CIDRs).
-func buildBuildNamespaceNetworkPolicy(cfg *platform.Config, bns, wsName string) *networkingv1.NetworkPolicy {
-	if cfg == nil {
-		cfg = &platform.Config{}
-	}
-	denyPrefixes := cfg.DefaultEgressDenyPrefixes()
-	var egressTo []networkingv1.NetworkPolicyPeer
-	seenNS := map[string]struct{}{}
-	for _, raw := range platformAllowedNamespaces(cfg) {
-		n := strings.TrimSpace(raw)
-		if n == "" {
-			continue
-		}
-		if _, dup := seenNS[n]; dup {
-			continue
-		}
-		seenNS[n] = struct{}{}
-		egressTo = append(egressTo, nsPeer(n))
-	}
-	for _, prefix := range cfg.AllowedEgressPrefixes() {
-		if blk, ok := allowPrefixWithDenies(prefix, denyPrefixes); ok {
-			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
-		}
-	}
-	emptyNet := v1.WorkspaceNetworkSpec{}
-	egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
-		IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: networkPolicyAllowAllExcept(false, emptyNet, cfg)},
-	})
-	if cfg.HasIPv6CIDRs() {
-		egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{
-			IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: networkPolicyAllowAllExcept(true, emptyNet, cfg)},
-		})
-	}
-	egressRules := []networkingv1.NetworkPolicyEgressRule{
-		{To: egressTo},
-		buildNetworkPolicyDNSRule(cfg),
-	}
-	if nodeRule := networkPolicyNodeAccessRule(cfg); nodeRule != nil {
-		egressRules = append(egressRules, *nodeRule)
-	}
-	return &networkingv1.NetworkPolicy{
-		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      buildNetworkPolicyName,
-			Namespace: bns,
-			Labels: map[string]string{
-				naming.LabelManagedBy: naming.ManagedBy,
-				naming.LabelBuildFor:  wsName,
-			},
-		},
-		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{},
-			PolicyTypes: []networkingv1.PolicyType{
-				networkingv1.PolicyTypeIngress,
-				networkingv1.PolicyTypeEgress,
-			},
-			Egress: egressRules,
-		},
-	}
 }
 
 func dnsToPorts(interceptDNS bool) []any {

@@ -34,15 +34,16 @@ import (
 )
 
 const (
-	managedByDevBox       = "devbox"
-	devBoxSystemSAPrefix  = "system:serviceaccount:devbox-system:"
-	serviceAccountPrefix  = "system:serviceaccount:"
-	annBetaStorageProv    = "volume.beta.kubernetes.io/storage-provisioner"
-	annStorageProvisioner = "volume.kubernetes.io/storage-provisioner"
-	annDefaultSC          = "storageclass.kubernetes.io/is-default-class"
-	annBetaDefaultSC      = "storageclass.beta.kubernetes.io/is-default-class"
-	csiMaskDefaultMode    = int32(0444)
-	secretNameRegPush     = "workspace-registry-push"
+	managedByDevBox        = "devbox"
+	managedByImgBuild      = "imgbuild"
+	managedByObservability = "observability"
+	devBoxSystemSAPrefix   = "system:serviceaccount:devbox-system:"
+	serviceAccountPrefix   = "system:serviceaccount:"
+	annBetaStorageProv     = "volume.beta.kubernetes.io/storage-provisioner"
+	annStorageProvisioner  = "volume.kubernetes.io/storage-provisioner"
+	annDefaultSC           = "storageclass.kubernetes.io/is-default-class"
+	annBetaDefaultSC       = "storageclass.beta.kubernetes.io/is-default-class"
+	csiMaskDefaultMode     = int32(0444)
 )
 
 var defaultTrustedSAPrefixes = []string{
@@ -156,11 +157,9 @@ func isAllowedControllerCaller(
 
 func isReservedPlatformSecretName(name string) bool {
 	switch name {
-	case naming.RegistryPullSecretName,
-		secretNameRegPush,
-		naming.RegistryPushSecretName,
-		naming.NamespaceRegistryPullSecretName,
-		naming.NamespaceRegistryPushSecretName:
+	case "imgbuild-registry-pull",
+		"observability-credentials",
+		"observability-grafana-login":
 		return true
 	}
 	return strings.HasSuffix(name, "-hostkey") || strings.HasSuffix(name, "-credentials")
@@ -179,7 +178,7 @@ func isPlatformManagedSecret(sec *corev1.Secret) bool {
 			return false
 		}
 		return true
-	case managedByDevBox:
+	case managedByDevBox, managedByImgBuild, managedByObservability:
 		return true
 	}
 	return false

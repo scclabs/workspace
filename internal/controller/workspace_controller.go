@@ -96,11 +96,11 @@ type workspaceSyncState struct {
 }
 
 // WorkspaceReconciler is a composite controller: it manages the Workspace
-// Namespace lifecycle, security baseline, platform manager RoleBinding,
-// shared platform ConfigMaps/Secrets, and Harbor project/build-namespace
-// credentials, while delegating network isolation, ResourceQuota/LimitRange,
-// Kueue queues, and optional tenant access to owned NamespaceNetwork,
-// NamespaceQuota, NamespaceQueue, and NamespaceAccess CRs.
+// Namespace lifecycle, security baseline, platform manager RoleBinding, and
+// shared platform ConfigMaps/Secrets, while delegating network isolation,
+// ResourceQuota/LimitRange, Kueue queues, persistent storage, and optional
+// tenant access to owned NamespaceNetwork, NamespaceQuota, NamespaceQueue,
+// NamespaceStorage, and NamespaceAccess CRs.
 type WorkspaceReconciler struct {
 	client.Client
 	// APIReader reads objects outside the label-filtered cache.
@@ -117,10 +117,6 @@ type WorkspaceReconciler struct {
 	AccessDisabled bool
 	// StorageDisabled is true when the NamespaceStorage controller is disabled via --controllers.
 	StorageDisabled bool
-	// RegistryDisabled is true when the NamespaceRegistry controller is disabled via --controllers.
-	RegistryDisabled bool
-	// RegistryEnabled is true when Harbor integration is configured on the operator.
-	RegistryEnabled bool
 	// SyncDisabled is true when the NamespaceSync controller is disabled via --controllers.
 	SyncDisabled bool
 	// PlatformClientSA optionally names the legacy static platform ServiceAccount
@@ -149,7 +145,7 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
-// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses;namespacestorages;namespaceregistries,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=namespacenetworks;namespacequotas;namespacequeues;namespaceaccesses;namespacestorages,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspacetemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
@@ -287,12 +283,6 @@ func (r *WorkspaceReconciler) consumeStatusOnly(ws *v1.Workspace, effectiveSuspe
 		!meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNamespace) {
 		return false
 	}
-	if r.RegistryEnabled && !r.RegistryDisabled {
-		if ws.Status.Registry == nil ||
-			(ws.Status.Registry.Phase != registryPhaseReady && ws.Status.Registry.Phase != registryPhaseDisabled) {
-			return false
-		}
-	}
 	curCfgGen := r.configGen.Load()
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
@@ -372,7 +362,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	var requeueAfter time.Duration
 	if r.consumeStatusOnly(orig, effectiveSuspend, accessFrozen) {
 		var ok bool
-		allChildrenReady, ok, err = r.reconcileChildStatusOnly(ctx, ws, cfg, ns)
+		allChildrenReady, ok, err = r.reconcileChildStatusOnly(ctx, ws, ns)
 		if err != nil {
 			metrics.ObserveWorkspace(ws.Name, false, nil)
 			return r.handleReconcileError(ctx, ws, orig, err)
@@ -650,9 +640,6 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if !r.StorageDisabled {
 		b = b.Watches(&v1.NamespaceStorage{}, childHandler, childPred)
-	}
-	if !r.RegistryDisabled {
-		b = b.Watches(&v1.NamespaceRegistry{}, childHandler, childPred)
 	}
 	b = b.
 		Watches(&corev1.Namespace{}, byWorkspaceLabel, managed).

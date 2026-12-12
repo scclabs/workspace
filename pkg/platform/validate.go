@@ -82,17 +82,6 @@ func validateStorageConfig(s *StorageConfig) error {
 	return nil
 }
 
-func validateRegistryConfig(r *RegistryConfig) error {
-	for i, raw := range r.ReservedProjects {
-		v := strings.TrimSpace(raw)
-		if v == "" {
-			return fmt.Errorf("registry.reservedProjects[%d]: must not be empty", i)
-		}
-		r.ReservedProjects[i] = v
-	}
-	return nil
-}
-
 func validateSecurityConfig(s *SecurityConfig) error {
 	if err := validateDNSLabelSlice("security.trustedControllerNamespaces", s.TrustedControllerNamespaces); err != nil {
 		return err
@@ -142,10 +131,9 @@ const secretTypeHelmReleaseV1 corev1.SecretType = "helm.sh/release.v1"
 
 func isReservedSharedSecretName(name string) bool {
 	switch name {
-	case naming.RegistryPullSecretName,
-		naming.RegistryPushSecretName,
-		naming.NamespaceRegistryPullSecretName,
-		naming.NamespaceRegistryPushSecretName,
+	case "imgbuild-registry-pull",
+		"observability-credentials",
+		"observability-grafana-login",
 		ConfigMapName:
 		return true
 	}
@@ -153,7 +141,7 @@ func isReservedSharedSecretName(name string) bool {
 }
 
 func isBlockedSharedSourceSecretName(name string) bool {
-	if name == "workspace-harbor" || isReservedSharedSecretName(name) {
+	if isReservedSharedSecretName(name) {
 		return true
 	}
 	return strings.HasSuffix(name, "-webhook-server-cert") ||
@@ -667,32 +655,6 @@ func validateDefaultQuota(q DefaultQuota) error {
 		if f.val != nil && *f.val < 0 {
 			return fmt.Errorf("%s must be >= 0, got %d", f.name, *f.val)
 		}
-	}
-	return nil
-}
-
-// normalize trims trailing slashes and rejects anything but absolute http(s) URLs,
-// so a typo never lands in every workspace status.
-func (o *Observability) normalize() error {
-	for _, f := range []struct {
-		name string
-		val  *string
-	}{
-		{"observability.metricsGatewayURL", &o.MetricsGatewayURL},
-		{"observability.logsGatewayURL", &o.LogsGatewayURL},
-		{"observability.grafanaURL", &o.GrafanaURL},
-	} {
-		v := strings.TrimRight(strings.TrimSpace(*f.val), "/")
-		if v == "" {
-			*f.val = ""
-			continue
-		}
-		u, err := url.Parse(v)
-		if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" ||
-			u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-			return fmt.Errorf("%s must be an absolute http(s) URL without query, fragment or userinfo, got %q", f.name, *f.val)
-		}
-		*f.val = v
 	}
 	return nil
 }

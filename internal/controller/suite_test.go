@@ -157,13 +157,6 @@ var _ = BeforeSuite(func() {
 			Config:            loader,
 			PlatformNamespace: configNamespace,
 		},
-		&NamespaceRegistryReconciler{
-			Client:            mgr.GetClient(),
-			APIReader:         mgr.GetAPIReader(),
-			Config:            loader,
-			WorkspaceEnabled:  true,
-			PlatformNamespace: configNamespace,
-		},
 		&NamespaceStorageReconciler{
 			Client:            mgr.GetClient(),
 			APIReader:         mgr.GetAPIReader(),

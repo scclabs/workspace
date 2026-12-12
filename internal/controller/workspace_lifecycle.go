@@ -205,6 +205,7 @@ func isForbiddenNamespaceMetadataKey(key string) bool {
 		strings.Contains(k, ".k8s.io/") ||
 		strings.HasPrefix(k, "kueue.x-k8s.io/") ||
 		strings.HasPrefix(k, "obs.scclabs.dev/") ||
+		strings.HasPrefix(k, "imgbuild.scclabs.dev/") ||
 		strings.HasPrefix(k, naming.PrefixGateway)
 }
 
@@ -228,7 +229,6 @@ func effectiveInstanceTypePolicy(ws *v1.Workspace, cfg *platform.Config) v1.Inst
 var workspaceConditionalNamespaceLabels = []string{
 	naming.LabelNetworkIsolated,
 	naming.LabelKueueManaged,
-	naming.LabelObservabilityEnabled,
 }
 
 func workspaceNamespaceNeedsApply(desired, cur *corev1.Namespace, ws, orig *v1.Workspace) bool {
@@ -473,7 +473,6 @@ func workspaceChildObjects(ns string) []client.Object {
 		&v1.NamespaceNetwork{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceAccess{ObjectMeta: metav1.ObjectMeta{Name: ns}},
 		&v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}},
-		&v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}},
 	}
 }
 
@@ -494,9 +493,6 @@ func (r *WorkspaceReconciler) deleteFinalizeChildren(
 	}
 	if !r.StorageDisabled && !retainPolicy {
 		children = append(children, &v1.NamespaceStorage{ObjectMeta: metav1.ObjectMeta{Name: ns}})
-	}
-	if !r.RegistryDisabled && r.RegistryEnabled {
-		children = append(children, &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: ns}})
 	}
 	allGone := true
 	for _, child := range children {
@@ -525,7 +521,7 @@ func (r *WorkspaceReconciler) finalizeDeletedWorkspace(
 			return err
 		}
 	}
-	return r.deleteOwnedBuildNamespace(ctx, ws, ns)
+	return nil
 }
 
 func (r *WorkspaceReconciler) finalizeAdoptedWorkspace(
@@ -542,7 +538,7 @@ func (r *WorkspaceReconciler) finalizeAdoptedWorkspace(
 			return err
 		}
 	}
-	return r.deleteOwnedBuildNamespace(ctx, ws, ns)
+	return nil
 }
 
 func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
@@ -581,24 +577,6 @@ func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
 			return err
 		}
 	}
-	return r.deleteOwnedBuildNamespace(ctx, ws, ns)
-}
-
-func (r *WorkspaceReconciler) deleteOwnedBuildNamespace(ctx context.Context, ws *v1.Workspace, ns string) error {
-	bns := naming.BuildNamespace(ns)
-	buildNS := &corev1.Namespace{}
-	if err := r.Get(ctx, types.NamespacedName{Name: bns}, buildNS); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if buildNS.Labels[naming.LabelBuildFor] != ws.Name && buildNS.Labels[naming.LabelWorkspace] != ws.Name {
-		return nil
-	}
-	if buildNS.DeletionTimestamp.IsZero() {
-		logf.FromContext(ctx).Info("Deleting Workspace build Namespace", "workspace", ws.Name, "namespace", bns)
-		if err := r.Delete(ctx, buildNS); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -622,7 +600,6 @@ func (r *WorkspaceReconciler) cleanupRetainedNamespace(
 		naming.LabelDefaultInstanceType,
 		naming.LabelDefaultMaxExecTimeOnDemand,
 		naming.LabelDefaultMaxExecTimeSpot,
-		naming.LabelObservabilityEnabled,
 		naming.LabelSyncShared,
 	} {
 		delete(cur.Labels, k)

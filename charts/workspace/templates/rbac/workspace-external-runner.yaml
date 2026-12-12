@@ -118,13 +118,4 @@ rules:
   - list
   - watch
 {{- end }}
-- apiGroups:
-  - workspace.scclabs.dev
-  resources:
-  - namespaceregistries
-  - namespaceregistries/status
-  verbs:
-  - get
-  - list
-  - watch
 {{- end }}

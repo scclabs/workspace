@@ -65,7 +65,6 @@ controllers:
   quota: true
   queue: true
   access: true
-  registry: true
   storage: true
   # null inherits controllers.workspace.
   sync: null
@@ -402,6 +401,17 @@ admissionPolicy:
     - system:serviceaccount:spiderpool:multus
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
   failurePolicy: Fail
+  # app.kubernetes.io/managed-by values protected by secret-policy against tenant tampering.
+  # "devbox" is appended automatically when integrations.devbox.enabled=true.
+  protectedManagedBy:
+    - workspace
+    - imgbuild
+    - observability
+  # Reserved Secret names in tenant namespaces protected by secret-policy even before creation.
+  reservedSecretNames:
+    - imgbuild-registry-pull
+    - observability-credentials
+    - observability-grafana-login
   # Optional tenant container image allowlist and tag hygiene policy (opt-in so
   # existing clusters are not unexpectedly blocked on upgrade).
   imagePolicy:
@@ -437,8 +447,6 @@ prometheus:
     enabled: false
     labels: {}
     annotations: {}
-    # Warn when a Harbor robot credential has fewer than this many seconds remaining (default 48h).
-    robotExpiryWarningSeconds: 172800
 
 ## Network policies for controlling traffic flow.
 ## Enable to restrict ingress to the controller manager.
@@ -452,28 +460,3 @@ platform:
   ## Merged with chart-derived integration/security/storage defaults into
   ## ConfigMap "workspace-platform" (data["config.yaml"]).
   config: {}
-
-## Optional Harbor integration for workspace project and dual-slot robot credentials.
-##
-harbor:
-  ## Base URL of Harbor (empty disables Harbor integration).
-  url: ""
-  ## Allow insecure HTTP or skip TLS verification when connecting to Harbor (--harbor-insecure).
-  allowInsecureHTTP: false
-  ## Deprecated alias for allowInsecureHTTP (kept for backward compatibility).
-  insecure: false
-  ## Cluster identifier written into Harbor project owner labels and robot names.
-  ## Set a distinct value per cluster when several clusters share one Harbor.
-  clusterName: ""
-  ## Optional Harbor project prefix. Empty maps each workspace namespace 1:1 to a
-  ## project of the same name; set "ws-" to keep pre-0.14 project names.
-  projectPrefix: ""
-  publicProject: "public"
-  storageQuotaBytes: -1
-  robotTTL: "720h"
-  rotationGracePeriod: "10m"
-  ## Existing Secret (keys: username, password) with Harbor credentials. A system
-  ## robot is recommended over admin; see docs/deployment.md for the permissions.
-  existingSecret: ""
-  usernameKey: "username"
-  passwordKey: "password"

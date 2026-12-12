@@ -317,7 +317,7 @@ func newAuditCmd(newSvc func() (*Service, error)) *cobra.Command {
 		Use:   "audit",
 		Short: "Export the cluster-wide compliance ledger for Workspaces and standalone Namespace* CRs",
 		Long: "Report isolation, Pod Security Admission level, guaranteed/Spot quota, expiry,\n" +
-			"NamespaceAccess subjects and TTLs, Harbor robot credential expiry, and abnormal conditions.",
+			"NamespaceAccess subjects and TTLs, and abnormal conditions.",
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			svc, err := newSvc()

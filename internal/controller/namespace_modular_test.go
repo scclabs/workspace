@@ -18,7 +18,6 @@ package controller
 
 import (
 	"fmt"
-	"slices"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -523,25 +522,6 @@ var _ = Describe("Modular Namespace Controllers", func() {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nsName}, detachedNN)).To(Succeed())
 			g.Expect(detachedNN.OwnerReferences).To(BeEmpty())
 		}, timeout, interval).Should(Succeed())
-	})
-
-	It("projects NamespaceRegistry Disabled state (AC-5)", func() {
-		const nsName = "mod-obs-ns"
-		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}})).To(Succeed())
-
-		reg := &v1.NamespaceRegistry{ObjectMeta: metav1.ObjectMeta{Name: singletonCRName, Namespace: nsName}}
-		Expect(k8sClient.Create(ctx, reg)).To(Succeed())
-		DeferCleanup(func() {
-			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, reg))
-		})
-
-		Eventually(func(g Gomega) {
-			curReg := &v1.NamespaceRegistry{}
-			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: nsName, Name: singletonCRName}, curReg)).To(Succeed())
-			g.Expect(curReg.Status.Phase).To(Equal(registryPhaseDisabled))
-		}, timeout, interval).Should(Succeed())
-
-		_ = slices.Contains([]string{nsName}, nsName)
 	})
 
 	It("projects and cleans up RoCE MultiNetworkPolicy with security-policy guard warning", func() {

@@ -4,7 +4,6 @@
 {{- $quota := eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true" }}
 {{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" }}
 {{- $acc := eq (include "workspace.controllerEnabled" (dict "name" "access" "context" .)) "true" }}
-{{- $reg := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
 {{- $storage := eq (include "workspace.controllerEnabled" (dict "name" "storage" "context" .)) "true" }}
 {{- $sync := eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true" }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
@@ -37,10 +36,10 @@ rules:
   - get
   - list
   - watch
-  {{- if or $ws $net $queue $sync $reg }}
+  {{- if or $ws $net $queue $sync }}
   - patch
   {{- end }}
-  {{- if or $ws $reg }}
+  {{- if $ws }}
   - create
   - update
   - delete
@@ -126,7 +125,7 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if or $ws $reg $sync }}
+{{- if or $ws $sync }}
 - apiGroups:
   - ""
   resources:
@@ -162,7 +161,7 @@ rules:
   - update
   {{- end }}
 {{- end }}
-{{- if or $ws $reg $sync }}
+{{- if or $ws $sync }}
 - apiGroups:
   - ""
   resources:
@@ -264,7 +263,7 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if or $ws $net $reg }}
+{{- if or $ws $net }}
 - apiGroups:
   - networking.k8s.io
   resources:
@@ -385,11 +384,6 @@ rules:
 {{- if $acc }}
 {{- $crdFin = append $crdFin "namespaceaccesses/finalizers" }}
 {{- $crdStatus = append $crdStatus "namespaceaccesses/status" }}
-{{- end }}
-{{- if $reg }}
-{{- $crdRW = append $crdRW "namespaceregistries" }}
-{{- $crdFin = append $crdFin "namespaceregistries/finalizers" }}
-{{- $crdStatus = append $crdStatus "namespaceregistries/status" }}
 {{- end }}
 {{- if or $ws $storage }}
 {{- $crdRW = append $crdRW "namespacestorages" }}
