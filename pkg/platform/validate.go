@@ -109,6 +109,24 @@ func validateComputeConfig(c *ComputeConfig) error {
 	if c.DefaultQueue == queueNameSpot && !c.EffectiveSpotEnabled() {
 		return fmt.Errorf("compute.defaultQueue cannot be spot when compute.spotEnabled is false")
 	}
+	for _, field := range []struct {
+		name string
+		val  *string
+	}{
+		{"compute.reservedQueueingStrategy", &c.ReservedQueueingStrategy},
+		{"compute.ondemandQueueingStrategy", &c.OnDemandQueueingStrategy},
+		{"compute.spotQueueingStrategy", &c.SpotQueueingStrategy},
+	} {
+		*field.val = strings.TrimSpace(*field.val)
+		switch *field.val {
+		case "", naming.QueueingStrategyBestEffortFIFO, naming.QueueingStrategyStrictFIFO:
+		default:
+			return fmt.Errorf(
+				"invalid %s %q: must be %s or %s",
+				field.name, *field.val, naming.QueueingStrategyBestEffortFIFO, naming.QueueingStrategyStrictFIFO,
+			)
+		}
+	}
 	if len(c.DefaultTopologyLevels) > maxTopologyLevels {
 		return fmt.Errorf(
 			"compute.defaultTopologyLevels has %d entries; max is %d",

@@ -149,7 +149,6 @@ type WorkspaceReconciler struct {
 	configGen       atomic.Uint64
 	stateMu         sync.Mutex
 	syncState       map[string]workspaceSyncState
-	gpuAccrual      map[string]gpuAccrualSample
 	sharedWatchSets sharedSourceWatchSets
 }
 
@@ -259,7 +258,6 @@ func (r *WorkspaceReconciler) clearWorkspaceState(wsName string) string {
 	r.stateMu.Lock()
 	ns := r.syncState[wsName].namespace
 	delete(r.syncState, wsName)
-	delete(r.gpuAccrual, wsName)
 	r.stateMu.Unlock()
 	return ns
 }

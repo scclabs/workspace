@@ -522,20 +522,19 @@ func (m *WorkloadMutator) prepareTopLevelQueue(
 	effectiveQueue := workloadEffectiveQueueEnv(env, cronMeta)
 	injectQueueDefaults := effectiveQueue != "" && req.Operation != admissionv1.Update
 	if injectQueueDefaults {
-		var qc string
-		switch effectiveQueue {
-		case naming.ReservedQueueName:
-			qc = naming.QueueClassReserved
-		case naming.OndemandQueueName:
-			qc = naming.QueueClassOnDemand
-		case naming.SpotQueueName:
-			qc = naming.QueueClassSpot
-		}
-		if qc != "" && env.Metadata.Labels[naming.LabelQueueClass] != qc {
-			if env.Metadata.Labels == nil {
-				env.Metadata.Labels = map[string]string{}
+		if wpc := defaultWorkloadPriorityClassForQueue(effectiveQueue); wpc != "" {
+			if env.Metadata.Labels[naming.LabelKueuePriorityClass] == "" {
+				if env.Metadata.Labels == nil {
+					env.Metadata.Labels = map[string]string{}
+				}
+				env.Metadata.Labels[naming.LabelKueuePriorityClass] = wpc
 			}
-			env.Metadata.Labels[naming.LabelQueueClass] = qc
+			if env.Kind == kindCronJob && cronMeta != nil && cronMeta.labels[naming.LabelKueuePriorityClass] == "" {
+				if cronMeta.labels == nil {
+					cronMeta.labels = map[string]string{}
+				}
+				cronMeta.labels[naming.LabelKueuePriorityClass] = env.Metadata.Labels[naming.LabelKueuePriorityClass]
+			}
 		}
 	}
 	if err := m.applyWorkloadMaxExecTime(

@@ -917,12 +917,6 @@ func checkKueueGovernanceLabels(targetNS string, labels map[string]string, repor
 			fmt.Sprintf("Set %s to %q, %q, or %q", naming.LabelDefaultQueue, naming.ReservedQueueName, naming.OndemandQueueName, naming.SpotQueueName))
 		issues++
 	}
-	if kueueManaged == valueTrue && defaultQueue == "" {
-		report.add("governance-labels:kueue-default-queue", SeverityWarn,
-			fmt.Sprintf("%s=true is set without %s on namespace %q", naming.LabelKueueManaged, naming.LabelDefaultQueue, targetNS),
-			"Reconcile Workspace or set workspace.scclabs.dev/default-queue so workloads get a default LocalQueue")
-		issues++
-	}
 	if kueueManaged == valueTrue && webhookMutate != valueTrue {
 		report.add("governance-labels:kueue-webhook", SeverityWarn,
 			fmt.Sprintf("%s=true is set without %s=true on namespace %q", naming.LabelKueueManaged, naming.LabelWebhookMutate, targetNS),

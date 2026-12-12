@@ -166,6 +166,12 @@ type WorkspaceReservedQueueSpec struct {
 	// execution time for the reserved queue.
 	// +optional
 	MaxExecutionTime *metav1.Duration `json:"maxExecutionTime,omitempty"`
+	// queueingStrategy selects the Kueue ClusterQueue queueing strategy for the reserved queue
+	// ("BestEffortFIFO" or "StrictFIFO"). Empty inherits platform compute.reservedQueueingStrategy
+	// (default "BestEffortFIFO"). Set "StrictFIFO" to prevent multi-node gang jobs from starvation.
+	// +kubebuilder:validation:Enum=BestEffortFIFO;StrictFIFO
+	// +optional
+	QueueingStrategy string `json:"queueingStrategy,omitempty"`
 	// quotas declares per-accelerator pre-paid guaranteed GPUs and optional lending limits.
 	// Entries are keyed by (gpuModel, rdma); keep them unique.
 	// +optional
@@ -179,7 +185,8 @@ type WorkspaceReservedQueueSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.maxExecutionTime) || duration(self.maxExecutionTime) >= duration('1s')",message="elastic queue maxExecutionTime must be a positive duration of at least 1s"
 type WorkspaceElasticQueueSpec struct {
 	// enabled controls whether the namespace receives this managed elastic queue.
-	// When nil, inherits platform compute defaults (default true).
+	// When nil, inherits platform compute defaults (ondemand defaults to true; spot defaults to false
+	// unless ondemand is disabled on a tidal cluster or compute.spotEnabled is true).
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 	// borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
@@ -190,6 +197,17 @@ type WorkspaceElasticQueueSpec struct {
 	// execution time for this elastic queue.
 	// +optional
 	MaxExecutionTime *metav1.Duration `json:"maxExecutionTime,omitempty"`
+	// queueingStrategy selects the Kueue ClusterQueue queueing strategy for this elastic queue
+	// ("BestEffortFIFO" or "StrictFIFO"). Empty inherits platform defaults ("BestEffortFIFO").
+	// +kubebuilder:validation:Enum=BestEffortFIFO;StrictFIFO
+	// +optional
+	QueueingStrategy string `json:"queueingStrategy,omitempty"`
+	// fairSharingWeight optionally overrides the Kueue FairSharing weight for this elastic queue
+	// independently from spec.compute.fairSharingWeight.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10000
+	// +optional
+	FairSharingWeight *int32 `json:"fairSharingWeight,omitempty"`
 }
 
 // WorkspaceComputeSpec groups all three orthogonal Kueue compute-queue tiers of a Workspace:

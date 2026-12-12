@@ -888,7 +888,7 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 	}
 	for _, want := range []string{
 		"[FAIL] governance-labels:instance-type-policy",
-		"[WARN] governance-labels:kueue-default-queue",
+		"[WARN] governance-labels:kueue-webhook",
 		"[FAIL] kueue-queues",
 	} {
 		if !strings.Contains(outMis.String(), want) {

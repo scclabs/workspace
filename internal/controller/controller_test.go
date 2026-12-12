@@ -105,7 +105,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 
 		odCQ := &unstructured.Unstructured{}
 		odCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
-		Expect(get(odCQ, "", naming.QueueClusterQueue(ns, naming.OndemandQueueName))()).To(Succeed())
+		Expect(get(odCQ, "", naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName))()).To(Succeed())
 		cohortName, _, _ := unstructured.NestedString(odCQ.Object, "spec", "cohortName")
 		Expect(cohortName).To(Equal(naming.RootCohort))
 		thresh, found, _ := unstructured.NestedInt64(odCQ.Object, "spec", "preemption", "borrowWithinCohort", "maxPriorityThreshold")
@@ -117,7 +117,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(get(odLQ, ns, naming.OndemandQueueName)()).To(Succeed())
 		spotLQ := &unstructured.Unstructured{}
 		spotLQ.SetGroupVersionKind(kf.LocalQueueGVK)
-		Expect(get(spotLQ, ns, naming.SpotQueueName)()).To(Succeed())
+		Expect(get(spotLQ, ns, naming.SpotQueueName)()).NotTo(Succeed())
 	})
 
 	It("projects three-tier reserved/ondemand/spot queues and Suspend freeze", func() {

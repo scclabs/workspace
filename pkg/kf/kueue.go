@@ -54,6 +54,11 @@ type FlavorQuota struct {
 	NominalGPU     int32
 	BorrowLimitPtr *int32
 	LendingLimit   *int32
+	// Optional real CPU/memory quota overrides (when empty, defaults to uncapped sentinel).
+	NominalCPU     string
+	NominalMemory  string
+	BorrowCPULimit *string
+	BorrowMemLimit *string
 }
 
 func (fq FlavorQuota) effectiveGPUResource() string {
@@ -63,12 +68,16 @@ func (fq FlavorQuota) effectiveGPUResource() string {
 	return string(instancetype.ResourceGPU)
 }
 
-// ClusterQueueOptions configures Kueue ClusterQueue projection for one NamespaceQueue lane.
+// ClusterQueueOptions configures Kueue ClusterQueue projection for one NamespaceQueue lane
+// or a cohort-shared elastic ClusterQueue.
 type ClusterQueueOptions struct {
+	Name                       string
 	Namespace                  string
 	QueueName                  string
 	Cohort                     string
 	QueueClass                 string
+	Shared                     bool
+	QueueingStrategy           string
 	Flavors                    []FlavorQuota
 	Suspend                    bool
 	StopPolicy                 string
@@ -217,10 +226,27 @@ func buildFlavorObjects(flavors []FlavorQuota, layout resourceLayout, includeLim
 			resources = append(resources, otherQuota)
 		}
 		for _, u := range layout.uncapped {
-			resources = append(resources, map[string]any{
+			resObj := map[string]any{
 				naming.KeyName:  u.name,
 				keyNominalQuota: u.quota,
-			})
+			}
+			switch u.name {
+			case "cpu":
+				if fq.NominalCPU != "" {
+					resObj[keyNominalQuota] = fq.NominalCPU
+				}
+				if includeLimits && fq.BorrowCPULimit != nil {
+					resObj[keyBorrowingLimit] = *fq.BorrowCPULimit
+				}
+			case "memory":
+				if fq.NominalMemory != "" {
+					resObj[keyNominalQuota] = fq.NominalMemory
+				}
+				if includeLimits && fq.BorrowMemLimit != nil {
+					resObj[keyBorrowingLimit] = *fq.BorrowMemLimit
+				}
+			}
+			resources = append(resources, resObj)
 		}
 		out = append(out, map[string]any{
 			naming.KeyName: fq.Name,
@@ -392,7 +418,25 @@ func DepartmentCohort(name, parentName string, fairSharingWeight *int32) *unstru
 	return u
 }
 
-// ClusterQueue builds a Kueue ClusterQueue targeting Namespace via kubernetes.io/metadata.name.
+// WorkloadPriorityClass builds a Kueue v1beta2 WorkloadPriorityClass decoupling
+// Kueue queueing/preemption priority from Kubernetes Pod PriorityClasses.
+func WorkloadPriorityClass(name, description string, value int32) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName: name,
+			naming.KeyLabels: map[string]any{
+				naming.LabelManagedBy: naming.ManagedBy,
+			},
+		},
+		"value":       int64(value),
+		"description": description,
+	}}
+	u.SetGroupVersionKind(WorkloadPriorityClassGVK)
+	return u
+}
+
+// ClusterQueue builds a Kueue ClusterQueue targeting Namespace via kubernetes.io/metadata.name
+// (or all kueue-managed namespaces when opts.Shared is true).
 func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 	withinCQ := opts.WithinClusterQueue
 	if withinCQ == "" {
@@ -413,16 +457,25 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 		borrowObj["maxPriorityThreshold"] = int64(*opts.BorrowMaxPriorityThreshold)
 	}
 
+	cqName := strings.TrimSpace(opts.Name)
+	if cqName == "" {
+		cqName = naming.QueueClusterQueue(opts.Namespace, opts.QueueName)
+	}
+
 	labels := map[string]any{
-		naming.LabelManagedBy:      naming.ManagedBy,
-		naming.LabelOwnerKind:      naming.OwnerKindNamespaceQueue,
-		naming.LabelQueueNamespace: opts.Namespace,
+		naming.LabelManagedBy: naming.ManagedBy,
+		naming.LabelOwnerKind: naming.OwnerKindNamespaceQueue,
+	}
+	if opts.Shared {
+		labels[naming.LabelSharedQueue] = valueTrue
+	} else {
+		labels[naming.LabelQueueNamespace] = opts.Namespace
 	}
 	if opts.QueueClass != "" {
 		labels[naming.LabelQueueClass] = opts.QueueClass
 	}
 	metaObj := map[string]any{
-		naming.KeyName:   naming.QueueClusterQueue(opts.Namespace, opts.QueueName),
+		naming.KeyName:   cqName,
 		naming.KeyLabels: labels,
 	}
 	if opts.QueueName != "" {
@@ -432,16 +485,28 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 		metaObj["ownerReferences"] = opts.OwnerReferences
 	}
 
+	queueingStrategy := strings.TrimSpace(opts.QueueingStrategy)
+	if queueingStrategy == "" {
+		queueingStrategy = naming.QueueingStrategyBestEffortFIFO
+	}
+
+	nsSelector := map[string]any{
+		keyMatchLabels: map[string]any{corev1.LabelMetadataName: opts.Namespace},
+	}
+	if opts.Shared {
+		nsSelector = map[string]any{
+			keyMatchLabels: map[string]any{naming.LabelKueueManaged: valueTrue},
+		}
+	}
+
 	layout := resolveResourceLayout(opts.Flavors, opts.GPUResources, opts.ExtraResources)
 	spec := map[string]any{
-		keyNamespaceSelector: map[string]any{
-			keyMatchLabels: map[string]any{corev1.LabelMetadataName: opts.Namespace},
-		},
+		keyNamespaceSelector: nsSelector,
 		keyResourceGroups: []any{map[string]any{
 			keyCoveredResources: coveredResourcesList(layout),
 			keyFlavors:          buildFlavorObjects(opts.Flavors, layout, true),
 		}},
-		keyQueueingStrategy: "BestEffortFIFO",
+		keyQueueingStrategy: queueingStrategy,
 		keyPreemption: map[string]any{
 			keyWithinClusterQueue:  withinCQ,
 			keyReclaimWithinCohort: reclaim,
@@ -477,6 +542,14 @@ func LocalQueue(
 	namespace, name string,
 	ownerRefs []any,
 ) *unstructured.Unstructured {
+	return LocalQueueForClusterQueue(namespace, name, naming.QueueClusterQueue(namespace, name), ownerRefs)
+}
+
+// LocalQueueForClusterQueue builds a namespace-scoped Kueue LocalQueue pointing at clusterQueue.
+func LocalQueueForClusterQueue(
+	namespace, name, clusterQueue string,
+	ownerRefs []any,
+) *unstructured.Unstructured {
 	metaObj := map[string]any{
 		naming.KeyName:      name,
 		naming.KeyNamespace: namespace,
@@ -492,7 +565,7 @@ func LocalQueue(
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: metaObj,
 		naming.KeySpec: map[string]any{
-			keyClusterQueue: naming.QueueClusterQueue(namespace, name),
+			keyClusterQueue: clusterQueue,
 		},
 	}}
 	u.SetGroupVersionKind(LocalQueueGVK)

@@ -277,14 +277,17 @@ rules:
 - apiGroups:
   - kueue.x-k8s.io
   resources:
-  {{- if $queue }}
+  {{- if or $queue $rp }}
   - clusterqueues
+  {{- end }}
+  {{- if $queue }}
   - localqueues
   {{- end }}
   {{- if $rp }}
   - cohorts
   - resourceflavors
   - topologies
+  - workloadpriorityclasses
   {{- end }}
   verbs:
   - create
@@ -294,6 +297,16 @@ rules:
   - patch
   - update
   - watch
+{{- if $rp }}
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - workloads
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
 {{- end }}
 {{- if $ws }}
 - apiGroups:

@@ -141,6 +141,15 @@ const (
 	// above -100 from cross-tenant borrowing preemption.
 	DefaultBorrowMaxPriorityThreshold int32 = -100
 
+	// LabelSharedQueue marks a ClusterQueue shared by multiple workspaces in a cohort.
+	LabelSharedQueue = "workspace.scclabs.dev/shared-queue"
+	// LabelKueuePriorityClass is the Kueue WorkloadPriorityClass label on workloads.
+	LabelKueuePriorityClass = "kueue.x-k8s.io/priority-class"
+
+	// QueueingStrategyBestEffortFIFO and QueueingStrategyStrictFIFO are Kueue ClusterQueue queueing strategies.
+	QueueingStrategyBestEffortFIFO = "BestEffortFIFO"
+	QueueingStrategyStrictFIFO     = "StrictFIFO"
+
 	// LegacyLabelProvisioning is the deprecated node label removed in v0.22.0.
 	LegacyLabelProvisioning = "workspace.scclabs.dev/provisioning"
 )
@@ -152,6 +161,18 @@ const (
 	PriorityTrain             = "kp-train"
 	PriorityTidalBatch        = "kp-tidal-batch"
 	PrioritySpotOpportunistic = "kp-spot-opportunistic"
+)
+
+// Platform Kueue WorkloadPriorityClass names decoupling Kueue queueing/preemption
+// priority from Kubernetes Pod scheduling PriorityClasses.
+const (
+	WorkloadPriorityReserved = "kwp-reserved"
+	WorkloadPriorityOnDemand = "kwp-ondemand"
+	WorkloadPrioritySpot     = "kwp-spot"
+
+	WorkloadPriorityReservedValue int32 = 10000
+	WorkloadPriorityOnDemandValue int32 = 1000
+	WorkloadPrioritySpotValue     int32 = -1000
 )
 
 // Taints, annotations, and finalizers managed by the operator.
@@ -253,6 +274,17 @@ func BuildNamespace(namespace string) string { return namespace + BuildNamespace
 // QueueClusterQueue is the ClusterQueue backing a named LocalQueue inside namespace.
 func QueueClusterQueue(namespace, queue string) string {
 	return namespace + "-" + queue
+}
+
+// SharedClusterQueue is the cohort-shared ClusterQueue backing standard elastic
+// LocalQueues (ondemand/spot) when a Workspace has no per-tenant queue overrides.
+func SharedClusterQueue(cohort, queue string) string {
+	c := SanitizeName(cohort)
+	if c == "" {
+		c = RootCohort
+	}
+	q := SanitizeName(queue)
+	return BoundedName("shared-" + c + "-" + q)
 }
 
 // SanitizeName lowercases s into a DNS-1123 label fragment, collapsing runs of

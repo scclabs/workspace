@@ -22,8 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -54,18 +52,7 @@ const (
 )
 
 type queueStageLabels struct {
-	kueueManaged        bool
-	defaultQueue        string
-	defaultInstanceType string
-	defaultJobTTL       string
-	maxExecReserved     string
-	maxExecOnDemand     string
-	maxExecSpot         string
-}
-
-type gpuAccrualSample struct {
-	at    time.Time
-	usage map[metrics.GPUUsageKey]int32
+	kueueManaged bool
 }
 
 // reconcileQueueStage projects (or cleans up when spec.compute is nil) the three-tier
@@ -93,10 +80,7 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 		return false, queueStageLabels{}, nil
 	}
 
-	ql := queueStageLabels{
-		defaultInstanceType: ws.Spec.Compute.DefaultInstanceType,
-		defaultJobTTL:       workspaceDefaultJobTTLLabel(ws),
-	}
+	ql := queueStageLabels{}
 
 	if !r.Kueue && !r.ResourcePoolEnabled {
 		if len(ws.Spec.ResourcePools) > 0 {
@@ -146,13 +130,17 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 
 	defLQ := capacity.EffectiveDefaultQueue(ws, desired, cfg.Compute)
 	defCQ := naming.QueueClusterQueue(ns, defLQ)
+	for i := range desired {
+		if desired[i].Name == defLQ {
+			defCQ = laneClusterQueueName(ns, &desired[i], effectiveSuspend)
+			break
+		}
+	}
 	ws.Status.LocalQueue = defLQ
 	ws.Status.ClusterQueue = defCQ
 
 	if r.Kueue {
 		ql.kueueManaged = true
-		ql.defaultQueue = defLQ
-		ql.maxExecReserved, ql.maxExecOnDemand, ql.maxExecSpot = workspaceMaxExecTimeLabels(ws)
 	}
 
 	if !r.Kueue {
@@ -162,12 +150,19 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 		return true, ql, nil
 	}
 
-	if err := r.projectKueueQueues(ctx, ws, cfg, ns, desired, effectiveSuspend, gpuResources, extraResources); err != nil {
+	if err := r.projectKueueQueues(ctx, ws, cfg, ns, desired, &capRes, pools, effectiveSuspend, gpuResources, extraResources); err != nil {
 		return false, ql, err
 	}
 	setCondition(ws, v1.ConditionQueues, metav1.ConditionTrue, reasonApplied,
 		fmt.Sprintf("projected %d Kueue queue(s)", len(ws.Status.Queues)))
 	return true, ql, nil
+}
+
+func laneClusterQueueName(ns string, dq *capacity.WorkspaceQueueLane, effectiveSuspend bool) string {
+	if dq.SharedClusterQueue && !effectiveSuspend {
+		return naming.SharedClusterQueue(dq.Cohort, dq.Name)
+	}
+	return naming.QueueClusterQueue(ns, dq.Name)
 }
 
 func recordLogicalQueues(ws *v1.Workspace, ns string, desired []capacity.WorkspaceQueueLane, effectiveSuspend bool) {
@@ -181,7 +176,7 @@ func recordLogicalQueues(ws *v1.Workspace, ns string, desired []capacity.Workspa
 		statuses = append(statuses, v1.QueueStatus{
 			Name:         dq.Name,
 			QueueClass:   dq.QueueClass,
-			ClusterQueue: naming.QueueClusterQueue(ns, dq.Name),
+			ClusterQueue: laneClusterQueueName(ns, dq, effectiveSuspend),
 			State:        state,
 		})
 	}
@@ -196,6 +191,8 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 	cfg *platform.Config,
 	ns string,
 	desired []capacity.WorkspaceQueueLane,
+	capRes *capacity.ClusterCapacityResult,
+	pools []v1.ResourcePool,
 	effectiveSuspend bool,
 	gpuResources, extraResources []string,
 ) error {
@@ -211,31 +208,58 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 
 	for i := range desired {
 		dq := &desired[i]
-		cqName := naming.QueueClusterQueue(ns, dq.Name)
-		cq := kf.ClusterQueue(kf.ClusterQueueOptions{
-			Namespace:                  ns,
-			QueueName:                  dq.Name,
-			Cohort:                     dq.Cohort,
-			QueueClass:                 dq.QueueClass,
-			Flavors:                    dq.Flavors,
-			Suspend:                    effectiveSuspend,
-			StopPolicy:                 dq.StopPolicy,
-			FairSharingWeight:          dq.FairSharingWeight,
-			WithinClusterQueue:         dq.WithinClusterQueue,
-			ReclaimWithinCohort:        dq.ReclaimWithinCohort,
-			BorrowWithinCohortPolicy:   dq.BorrowWithinCohortPolicy,
-			BorrowMaxPriorityThreshold: dq.BorrowMaxPriorityThreshold,
-			ExtraResources:             extraResources,
-			GPUResources:               gpuResources,
-			OwnerReferences:            ownerRefs,
-		})
-		if _, err := applyIfChanged(ctx, r.Client, cq); err != nil {
-			return fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
+		useShared := dq.SharedClusterQueue && !effectiveSuspend
+		cqName := laneClusterQueueName(ns, dq, effectiveSuspend)
+		var cq *unstructured.Unstructured
+		if useShared {
+			// Ensure the cohort-shared ClusterQueue exists before binding the LocalQueue.
+			sharedLane := capacity.BuildSharedElasticClusterQueue(dq.Cohort, dq.Name, capRes, pools, cfg.Compute)
+			cq = kf.ClusterQueue(kf.ClusterQueueOptions{
+				Name:                       cqName,
+				QueueName:                  sharedLane.Name,
+				Cohort:                     sharedLane.Cohort,
+				QueueClass:                 sharedLane.QueueClass,
+				Shared:                     true,
+				QueueingStrategy:           sharedLane.QueueingStrategy,
+				Flavors:                    sharedLane.Flavors,
+				FairSharingWeight:          sharedLane.FairSharingWeight,
+				WithinClusterQueue:         sharedLane.WithinClusterQueue,
+				ReclaimWithinCohort:        sharedLane.ReclaimWithinCohort,
+				BorrowWithinCohortPolicy:   sharedLane.BorrowWithinCohortPolicy,
+				BorrowMaxPriorityThreshold: sharedLane.BorrowMaxPriorityThreshold,
+				ExtraResources:             extraResources,
+				GPUResources:               gpuResources,
+			})
+			if _, err := applyIfChanged(ctx, r.Client, cq); err != nil {
+				return fmt.Errorf("apply shared ClusterQueue %s: %w", cqName, err)
+			}
+		} else {
+			cq = kf.ClusterQueue(kf.ClusterQueueOptions{
+				Namespace:                  ns,
+				QueueName:                  dq.Name,
+				Cohort:                     dq.Cohort,
+				QueueClass:                 dq.QueueClass,
+				QueueingStrategy:           dq.QueueingStrategy,
+				Flavors:                    dq.Flavors,
+				Suspend:                    effectiveSuspend,
+				StopPolicy:                 dq.StopPolicy,
+				FairSharingWeight:          dq.FairSharingWeight,
+				WithinClusterQueue:         dq.WithinClusterQueue,
+				ReclaimWithinCohort:        dq.ReclaimWithinCohort,
+				BorrowWithinCohortPolicy:   dq.BorrowWithinCohortPolicy,
+				BorrowMaxPriorityThreshold: dq.BorrowMaxPriorityThreshold,
+				ExtraResources:             extraResources,
+				GPUResources:               gpuResources,
+				OwnerReferences:            ownerRefs,
+			})
+			if _, err := applyIfChanged(ctx, r.Client, cq); err != nil {
+				return fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
+			}
+			wantCQs[cqName] = true
 		}
-		wantCQs[cqName] = true
 
-		lq := kf.LocalQueue(ns, dq.Name, ownerRefs)
-		if _, err := applyIfChanged(ctx, r.Client, lq); err != nil {
+		lq := kf.LocalQueueForClusterQueue(ns, dq.Name, cqName, ownerRefs)
+		if err := applyLocalQueue(ctx, r.Client, lq); err != nil {
 			return fmt.Errorf("apply LocalQueue %s/%s: %w", ns, dq.Name, err)
 		}
 		wantLQs[dq.Name] = true
@@ -243,15 +267,33 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 		var liveCQ unstructured.Unstructured
 		liveCQ.SetGroupVersionKind(kf.ClusterQueueGVK)
 		stopPolicy, _, _ := unstructured.NestedString(cq.Object, naming.KeySpec, keyStopPolicy)
-		if err := r.Get(ctx, client.ObjectKey{Name: cqName}, &liveCQ); err == nil {
-			usage := kf.ExtractClusterQueueFlavorUsageWithGPU(&liveCQ, cfg.GPU.ResourceNames...)
-			for fam, count := range allocatedGPUsFromUsage(usage) {
-				allocByFamilyQueue[metrics.QueueAllocKey{
-					Family:     fam,
-					QueueClass: dq.QueueClass,
-				}] += count
-				if dq.QueueClass != naming.QueueClassSpot {
-					nonSpotUsage[fam] += count
+		if !useShared {
+			if err := r.Get(ctx, client.ObjectKey{Name: cqName}, &liveCQ); err == nil {
+				usage := kf.ExtractClusterQueueFlavorUsageWithGPU(&liveCQ, cfg.GPU.ResourceNames...)
+				for fam, count := range allocatedGPUsFromUsage(usage) {
+					allocByFamilyQueue[metrics.QueueAllocKey{
+						Family:     fam,
+						QueueClass: dq.QueueClass,
+					}] += count
+					if dq.QueueClass != naming.QueueClassSpot {
+						nonSpotUsage[fam] += count
+					}
+				}
+			}
+		} else {
+			// For shared ClusterQueues, read per-namespace usage from LocalQueue.status.flavorsUsage.
+			var liveLQ unstructured.Unstructured
+			liveLQ.SetGroupVersionKind(kf.LocalQueueGVK)
+			if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: dq.Name}, &liveLQ); err == nil {
+				usage := kf.ExtractClusterQueueFlavorUsageWithGPU(&liveLQ, cfg.GPU.ResourceNames...)
+				for fam, count := range allocatedGPUsFromUsage(usage) {
+					allocByFamilyQueue[metrics.QueueAllocKey{
+						Family:     fam,
+						QueueClass: dq.QueueClass,
+					}] += count
+					if dq.QueueClass != naming.QueueClassSpot {
+						nonSpotUsage[fam] += count
+					}
 				}
 			}
 		}
@@ -281,31 +323,31 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 	}
 
 	metrics.ObserveNamespaceQueue(ns, true, effectiveSuspend, allocByFamilyQueue)
-	r.accrueWorkspaceGPUSeconds(ws.Name, allocByFamilyQueue)
 	return nil
 }
 
-func (r *WorkspaceReconciler) accrueWorkspaceGPUSeconds(wsName string, alloc map[metrics.QueueAllocKey]int32) {
-	now := r.now()
-	usage := make(map[metrics.GPUUsageKey]int32, len(alloc))
-	for k, v := range alloc {
-		if v > 0 {
-			usage[metrics.GPUUsageKey(k)] = v
+// applyLocalQueue creates or updates a LocalQueue, recreating it when spec.clusterQueue
+// changes because Kueue v1beta2 marks LocalQueue.spec.clusterQueue immutable.
+func applyLocalQueue(ctx context.Context, c client.Client, desired *unstructured.Unstructured) error {
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(kf.LocalQueueGVK)
+	err := c.Get(ctx, client.ObjectKey{Namespace: desired.GetNamespace(), Name: desired.GetName()}, existing)
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return err
 		}
+		return c.Create(ctx, desired)
 	}
-	r.stateMu.Lock()
-	if r.gpuAccrual == nil {
-		r.gpuAccrual = map[string]gpuAccrualSample{}
-	}
-	prev, hadPrev := r.gpuAccrual[wsName]
-	r.gpuAccrual[wsName] = gpuAccrualSample{at: now, usage: usage}
-	r.stateMu.Unlock()
-
-	if hadPrev && len(prev.usage) > 0 {
-		if elapsed := now.Sub(prev.at); elapsed > 0 {
-			metrics.AddComputeGPUSeconds(wsName, prev.usage, elapsed.Seconds())
+	oldCQ, _, _ := unstructured.NestedString(existing.Object, naming.KeySpec, "clusterQueue")
+	newCQ, _, _ := unstructured.NestedString(desired.Object, naming.KeySpec, "clusterQueue")
+	if oldCQ != newCQ {
+		if err := c.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
+			return err
 		}
+		return c.Create(ctx, desired)
 	}
+	_, err = applyIfChanged(ctx, c, desired)
+	return err
 }
 
 func (r *WorkspaceReconciler) loadQueueHardwareContext(
@@ -425,44 +467,6 @@ func allocatedGPUsFromUsage(usage map[string]int32) map[string]int32 {
 		return nil
 	}
 	return out
-}
-
-func workspaceDefaultJobTTLLabel(ws *v1.Workspace) string {
-	if ws == nil || ws.Spec.Compute == nil || ws.Spec.Compute.DefaultJobTTLSecondsAfterFinished == nil {
-		return ""
-	}
-	v := *ws.Spec.Compute.DefaultJobTTLSecondsAfterFinished
-	if v <= 0 {
-		return ""
-	}
-	return strconv.FormatInt(int64(v), 10)
-}
-
-func maxExecTimeSecondsLabel(d *metav1.Duration) string {
-	if d == nil || d.Duration < time.Second {
-		return ""
-	}
-	return strconv.FormatInt(int64(d.Duration/time.Second), 10)
-}
-
-func workspaceMaxExecTimeLabels(ws *v1.Workspace) (reserved, onDemand, spot string) {
-	if ws == nil || ws.Spec.Compute == nil {
-		return "", "", ""
-	}
-	fallback := maxExecTimeSecondsLabel(ws.Spec.Compute.MaxExecutionTime)
-	reserved = fallback
-	onDemand = fallback
-	spot = fallback
-	if ws.Spec.Compute.Reserved != nil && ws.Spec.Compute.Reserved.MaxExecutionTime != nil {
-		reserved = maxExecTimeSecondsLabel(ws.Spec.Compute.Reserved.MaxExecutionTime)
-	}
-	if ws.Spec.Compute.OnDemand != nil && ws.Spec.Compute.OnDemand.MaxExecutionTime != nil {
-		onDemand = maxExecTimeSecondsLabel(ws.Spec.Compute.OnDemand.MaxExecutionTime)
-	}
-	if ws.Spec.Compute.Spot != nil && ws.Spec.Compute.Spot.MaxExecutionTime != nil {
-		spot = maxExecTimeSecondsLabel(ws.Spec.Compute.Spot.MaxExecutionTime)
-	}
-	return reserved, onDemand, spot
 }
 
 func workspaceOwnerRefMap(ws *v1.Workspace) map[string]any {

@@ -403,6 +403,12 @@ func main() {
 					Recorder: mgr.GetEventRecorder("workspace-cohort"),
 					Catalog:  hardwareCatalog,
 				}
+				if kf.WorkloadInstalled(mgr.GetRESTMapper()) {
+					reconcilers["workload-accounting"] = &controller.WorkloadAccountingReconciler{
+						Client: mgr.GetClient(),
+						Config: cfg,
+					}
+				}
 			}
 			reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
 				Client:                  mgr.GetClient(),

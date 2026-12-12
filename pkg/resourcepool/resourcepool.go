@@ -178,11 +178,16 @@ func IsReclaimableSpotPod(p *corev1.Pod) bool {
 	if p == nil {
 		return false
 	}
-	if qc := p.Labels[naming.LabelQueueClass]; qc == "Spot" || strings.EqualFold(qc, "Spot") {
-		return true
-	}
 	if p.Spec.PriorityClassName == naming.PrioritySpotOpportunistic ||
 		p.Spec.PriorityClassName == naming.PriorityTidalBatch {
+		return true
+	}
+	if p.Labels["kueue.x-k8s.io/queue-name"] == naming.SpotQueueName ||
+		p.Labels["kueue.x-k8s.io/local-queue-name"] == naming.SpotQueueName ||
+		p.Labels[naming.LabelKueuePriorityClass] == naming.WorkloadPrioritySpot {
+		return true
+	}
+	if qc := p.Labels[naming.LabelQueueClass]; qc == "Spot" || strings.EqualFold(qc, "Spot") {
 		return true
 	}
 	if p.Spec.Priority != nil && *p.Spec.Priority <= naming.DefaultBorrowMaxPriorityThreshold {
