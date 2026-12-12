@@ -338,34 +338,6 @@ func TestResourceQuotaStoragePoolsAllowlist(t *testing.T) {
 	}
 }
 
-func TestObservabilityStatus(t *testing.T) {
-	if got := observabilityStatus(&platform.Config{}, "team-a"); got != nil {
-		t.Fatalf("unconfigured observability = %+v, want nil", got)
-	}
-
-	cfg := &platform.Config{}
-	cfg.Observability.MetricsGatewayURL = "https://metrics.example.com"
-	cfg.Observability.GrafanaURL = "https://grafana.example.com"
-	got := observabilityStatus(cfg, "team-a")
-	if got == nil {
-		t.Fatal("observability status is nil")
-	}
-	if want := "https://metrics.example.com/ns/team-a/prometheus"; got.MetricsURL != want {
-		t.Fatalf("metricsURL = %q, want %q", got.MetricsURL, want)
-	}
-	if got.GrafanaURL != "https://grafana.example.com" {
-		t.Fatalf("grafanaURL = %q", got.GrafanaURL)
-	}
-
-	// Grafana alone still publishes a status block.
-	cfg2 := &platform.Config{}
-	cfg2.Observability.GrafanaURL = "https://grafana.example.com"
-	got2 := observabilityStatus(cfg2, "team-a")
-	if got2 == nil || got2.MetricsURL != "" || got2.GrafanaURL == "" {
-		t.Fatalf("grafana-only status = %+v", got2)
-	}
-}
-
 func TestEffectiveDefaultQueue(t *testing.T) {
 	desiredBoth := []capacity.NamespaceQueueLane{
 		{Name: naming.OndemandQueueName},
@@ -827,16 +799,6 @@ func controllerUnitScheme(t *testing.T) *runtime.Scheme {
 		t.Fatalf("add workspace scheme: %v", err)
 	}
 	return s
-}
-
-func TestObservabilityLogsURLAndMetrics(t *testing.T) {
-	// LogsGatewayURL alone produces non-nil status.
-	cfgLogsOnly := &platform.Config{}
-	cfgLogsOnly.Observability.LogsGatewayURL = "https://logs.example.com"
-	got := observabilityStatus(cfgLogsOnly, "team-logs")
-	if got == nil || got.LogsURL != "https://logs.example.com/ns/team-logs/logs" || got.MetricsURL != "" || got.GrafanaURL != "" {
-		t.Fatalf("logs-only observabilityStatus = %+v", got)
-	}
 }
 
 func TestNetworkEgressAllowNamespacesAndDualStackIPv6(t *testing.T) {
@@ -1350,7 +1312,7 @@ func TestWorkspaceTTLMetadataAccessAndFieldForwarding(t *testing.T) {
 	if gotNS.Labels[naming.LabelWorkspace] != "ttl-ws" || gotNS.Labels[naming.LabelManagedBy] != naming.ManagedBy {
 		t.Fatalf("platform governance labels overwritten: %v", gotNS.Labels)
 	}
-	for _, forbidden := range []string{"k8s.io/spoof", "kueue.x-k8s.io/queue-name", "obs.scclabs.dev/enabled"} {
+	for _, forbidden := range []string{"k8s.io/spoof", "kueue.x-k8s.io/queue-name", "obs.scclabs.dev/enabled", "imgbuild.scclabs.dev/enabled"} {
 		if _, exists := gotNS.Labels[forbidden]; exists {
 			t.Fatalf("forbidden label %q must not be propagated to Namespace", forbidden)
 		}
@@ -1647,7 +1609,7 @@ sharedResources:
 	}
 	existingSA := &corev1.ServiceAccount{
 		ObjectMeta:       metav1.ObjectMeta{Name: "default", Namespace: "shared-ws"},
-		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "tenant-pull"}, {Name: naming.RegistryPullSecretName}},
+		ImagePullSecrets: []corev1.LocalObjectReference{{Name: "tenant-pull"}, {Name: "imgbuild-registry-pull"}},
 	}
 	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "shared-ws", UID: "uid-shared", Generation: 1}}
 
@@ -1710,7 +1672,7 @@ sharedResources:
 	for _, ref := range gotSA.ImagePullSecrets {
 		pullNames = append(pullNames, ref.Name)
 	}
-	for _, want := range []string{"tenant-pull", naming.RegistryPullSecretName, "shared-pull-cred"} {
+	for _, want := range []string{"tenant-pull", "imgbuild-registry-pull", "shared-pull-cred"} {
 		if !strings.Contains(strings.Join(pullNames, ","), want) {
 			t.Fatalf("default SA imagePullSecrets = %v, missing %q", pullNames, want)
 		}
@@ -1761,8 +1723,8 @@ sharedResources:
 		t.Fatalf("unmanaged ConfigMap must not be pruned: %v", err)
 	}
 	_ = c.Get(t.Context(), types.NamespacedName{Namespace: "shared-ws", Name: "default"}, gotSA)
-	if len(gotSA.ImagePullSecrets) != 2 || gotSA.ImagePullSecrets[0].Name != "tenant-pull" || gotSA.ImagePullSecrets[1].Name != naming.RegistryPullSecretName {
-		t.Fatalf("expected pruned shared pull secret detached while preserving tenant/Harbor entries, got %+v", gotSA.ImagePullSecrets)
+	if len(gotSA.ImagePullSecrets) != 2 || gotSA.ImagePullSecrets[0].Name != "tenant-pull" || gotSA.ImagePullSecrets[1].Name != "imgbuild-registry-pull" {
+		t.Fatalf("expected pruned shared pull secret detached while preserving tenant/registry entries, got %+v", gotSA.ImagePullSecrets)
 	}
 	gotNS := &corev1.Namespace{}
 	_ = c.Get(t.Context(), types.NamespacedName{Name: "shared-ws"}, gotNS)
@@ -1785,7 +1747,6 @@ sharedResources:
     - name: ws-managed-secret
     - name: workspace-webhook-server-cert
     - name: workspace-metrics-server-cert
-    - name: workspace-harbor
     - name: unlabelled-tls
     - name: cross-ns-unlabelled
       namespace: external-ns
@@ -1834,11 +1795,6 @@ security:
 			ObjectMeta: metav1.ObjectMeta{Name: "workspace-metrics-server-cert", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
 			Type:       corev1.SecretTypeTLS,
 			Data:       map[string][]byte{"tls.key": []byte("key")},
-		},
-		&corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "workspace-harbor", Namespace: "workspace-system", Labels: map[string]string{naming.LabelShareable: valueTrue}},
-			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{"password": []byte("admin")},
 		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "unlabelled-tls", Namespace: "workspace-system"},
@@ -1906,7 +1862,7 @@ security:
 
 	for _, blockedName := range []string{
 		"sa-token-secret", "helm-rel-secret", "platform-locked-secret", "ws-managed-secret",
-		"workspace-webhook-server-cert", "workspace-metrics-server-cert", "workspace-harbor",
+		"workspace-webhook-server-cert", "workspace-metrics-server-cert",
 		"unlabelled-tls", "cross-ns-unlabelled", "platform-ns-unlabelled", "blocked-by-config",
 	} {
 		if err := c.Get(t.Context(), types.NamespacedName{Namespace: "safe-ws", Name: blockedName}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
@@ -1919,8 +1875,8 @@ security:
 		}
 	}
 	evs := strings.Join(drainEvents(rec), "\n")
-	if count := strings.Count(evs, reasonSharedResourceBlocked); count != 11 {
-		t.Fatalf("expected 11 SharedResourceBlocked events, got %d:\n%s", count, evs)
+	if count := strings.Count(evs, reasonSharedResourceBlocked); count != 10 {
+		t.Fatalf("expected 10 SharedResourceBlocked events, got %d:\n%s", count, evs)
 	}
 
 	// Removing shareable=true from cross-ns-shareable immediately prunes the previously mirrored copy.
@@ -1998,7 +1954,6 @@ func TestCleanupAdoptedNamespaceStripsAllManagedLabels(t *testing.T) {
 				naming.LabelDefaultInstanceType:        "cpu-4c8g",
 				naming.LabelDefaultMaxExecTimeOnDemand: "86400",
 				naming.LabelDefaultMaxExecTimeSpot:     "14400",
-				naming.LabelObservabilityEnabled:       valueTrue,
 				"user.example.com/keep":                "yes",
 			},
 			Annotations: map[string]string{
@@ -2031,7 +1986,6 @@ func TestCleanupAdoptedNamespaceStripsAllManagedLabels(t *testing.T) {
 		naming.LabelDefaultInstanceType,
 		naming.LabelDefaultMaxExecTimeOnDemand,
 		naming.LabelDefaultMaxExecTimeSpot,
-		naming.LabelObservabilityEnabled,
 	} {
 		if _, exists := got.Labels[stripped]; exists {
 			t.Fatalf("expected managed label %q stripped from adopted namespace, got labels=%v", stripped, got.Labels)
@@ -2181,100 +2135,6 @@ func TestNamespaceNetworkDenyAllRoCEIngressDoesNotLeakToEgress(t *testing.T) {
 	}
 }
 
-// Security C-1: <ns>-build uses workspace.scclabs.dev/build-for (stripping stale
-// workspace.scclabs.dev/name on upgrade), disables default SA token automount,
-// enforces workspace-build-isolation NetworkPolicy, and is deleted on DeletionDelete.
-func TestSecurityC1BuildNamespaceUpgradeHardeningAndDeleteCleanup(t *testing.T) {
-	s := controllerUnitScheme(t)
-	ctx := t.Context()
-	const wsName = "team-c1"
-	const bns = wsName + naming.BuildNamespaceSuffix
-
-	ws := &v1.Workspace{
-		ObjectMeta: metav1.ObjectMeta{Name: wsName, UID: "uid-c1"},
-		Spec:       v1.WorkspaceSpec{DeletionPolicy: v1.DeletionDelete},
-	}
-	primaryNS := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: wsName, Labels: workspaceLabels(ws)},
-	}
-	// Pre-hardening <ns>-build carried stale workspace.scclabs.dev/name.
-	staleBuildNS := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   bns,
-			Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelWorkspace: wsName},
-		},
-	}
-	foreignBuildNS := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "other-ws-build",
-			Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelBuildFor: "other-ws"},
-		},
-	}
-	fc := fake.NewClientBuilder().WithScheme(s).
-		WithTypeConverters(managedfields.NewDeducedTypeConverter()).
-		WithObjects(ws, primaryNS, staleBuildNS, foreignBuildNS).Build()
-	r := &WorkspaceReconciler{Client: fc, APIReader: fc, Scheme: s}
-
-	cfg, err := platform.Parse([]byte("network:\n  dnsNamespace: kube-system\n  allowedEgressNamespaces: [harbor]\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ensureBuildNamespaceForRegistry(ctx, fc, fc, cfg, bns, wsName); err != nil {
-		t.Fatalf("ensureBuildNamespaceForRegistry: %v", err)
-	}
-
-	gotBNS := &corev1.Namespace{}
-	if err := fc.Get(ctx, types.NamespacedName{Name: bns}, gotBNS); err != nil {
-		t.Fatalf("get build NS: %v", err)
-	}
-	if gotBNS.Labels[naming.LabelBuildFor] != wsName {
-		t.Fatalf("expected %s=%s, got %q", naming.LabelBuildFor, wsName, gotBNS.Labels[naming.LabelBuildFor])
-	}
-	if _, hasWS := gotBNS.Labels[naming.LabelWorkspace]; hasWS {
-		t.Fatalf("stale %s must be stripped from build namespace", naming.LabelWorkspace)
-	}
-
-	gotSA := &corev1.ServiceAccount{}
-	if err := fc.Get(ctx, types.NamespacedName{Namespace: bns, Name: defaultServiceAccount}, gotSA); err != nil {
-		t.Fatalf("get build default SA: %v", err)
-	}
-	if gotSA.AutomountServiceAccountToken == nil || *gotSA.AutomountServiceAccountToken {
-		t.Fatalf("expected build default SA automountServiceAccountToken=false, got %v", gotSA.AutomountServiceAccountToken)
-	}
-
-	gotNP := &networkingv1.NetworkPolicy{}
-	if err := fc.Get(ctx, types.NamespacedName{Namespace: bns, Name: buildNetworkPolicyName}, gotNP); err != nil {
-		t.Fatalf("get build isolation NetworkPolicy: %v", err)
-	}
-	if len(gotNP.Spec.Ingress) != 0 {
-		t.Fatalf("build NetworkPolicy must deny all ingress, got %+v", gotNP.Spec.Ingress)
-	}
-	if !slices.Contains(gotNP.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) ||
-		!slices.Contains(gotNP.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) {
-		t.Fatalf("build NetworkPolicy must enforce both Ingress and Egress, got %+v", gotNP.Spec.PolicyTypes)
-	}
-
-	// Finalize with DeletionDelete deletes both primary NS and <ns>-build.
-	done, err := r.finalize(ctx, ws, cfg, wsName)
-	if err != nil || !done {
-		t.Fatalf("finalize DeletionDelete: done=%v err=%v", done, err)
-	}
-	if err := fc.Get(ctx, types.NamespacedName{Name: wsName}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected primary NS deleted, got %v", err)
-	}
-	if err := fc.Get(ctx, types.NamespacedName{Name: bns}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected <ns>-build deleted on DeletionDelete, got %v", err)
-	}
-
-	// Foreign <ns>-build must NEVER be deleted by another Workspace.
-	if err := r.deleteOwnedBuildNamespace(ctx, ws, "other-ws"); err != nil {
-		t.Fatalf("deleteOwnedBuildNamespace foreign: %v", err)
-	}
-	if err := fc.Get(ctx, types.NamespacedName{Name: "other-ws-build"}, &corev1.Namespace{}); err != nil {
-		t.Fatalf("foreign build namespace must remain intact: %v", err)
-	}
-}
-
 // Security C-2 & H-3: Dedicated gateway pins NamespaceSelector to cfg.Gateway.Namespace
 // (omitted when empty), nil cfg never panics, NodeCIDRs are included in native NetworkPolicy
 // Except, isolateEastWest always emits PolicyTypeEgress even with empty defaultEgressDenyCIDRs,
@@ -2283,7 +2143,6 @@ func TestSecurityC2AndH3NetworkPolicyHardeningAndNilSafety(t *testing.T) {
 	// Nil config safety across all network builders (#10 Bug #5).
 	_ = buildNetworkPolicy(v1.WorkspaceNetworkSpec{}, nil, "nil-ns", "np", nil, "nil-ws", false)
 	_ = buildCiliumNetworkPolicy(v1.WorkspaceNetworkSpec{}, nil, "nil-ns", "cnp", nil)
-	_ = buildBuildNamespaceNetworkPolicy(nil, "nil-ns-build", "nil-ws")
 
 	// C-2: Dedicated mode with configured gateway namespace + custom dedicated label keys.
 	cfgGW := &platform.Config{}
@@ -2344,19 +2203,16 @@ func TestSecurityC2AndH3NetworkPolicyHardeningAndNilSafety(t *testing.T) {
 	}
 }
 
-// Deliverable 2 & Bug #8: CSI mask ConfigMaps are opt-in only, MetricsTenant &
-// obs.scclabs.dev/enabled are gated behind cfg.Integrations.MetricsTenant + RESTMapper,
-// GrafanaLoginSecret-only status is never dropped, and NamespaceObservability enforces
-// reserved/system namespaces + sets obs.scclabs.dev/enabled=true without 2s polling.
-func TestCSIConfigMasksAndObservabilityGating(t *testing.T) {
+// Deliverable 2: CSI mask ConfigMaps are opt-in only.
+func TestCSIConfigMasksOptIn(t *testing.T) {
 	s := controllerUnitScheme(t)
 	ctx := t.Context()
 
-	// 1. Unconfigured CSIConfigMasks creates NO workspace-jfs-mask ConfigMap; MetricsTenant=false omits obs label.
+	// 1. Unconfigured CSIConfigMasks creates NO workspace-jfs-mask ConfigMap.
 	ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-clean", UID: "uid-clean", Generation: 1}}
 	cfgCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: "workspace-system"},
-		Data:       map[string]string{platform.ConfigKey: "observability:\n  grafanaURL: https://grafana.example.com\n"},
+		Data:       map[string]string{platform.ConfigKey: "{}\n"},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(
 		ws, &v1.NamespaceQuota{}, &v1.NamespaceNetwork{}, &v1.NamespaceQueue{},
@@ -2372,13 +2228,6 @@ func TestCSIConfigMasksAndObservabilityGating(t *testing.T) {
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: "team-clean", Name: naming.JuiceFSMaskConfigMapName}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected NO workspace-jfs-mask when storage.csiConfigMasks is empty, got err=%v", err)
-	}
-	gotNS := &corev1.Namespace{}
-	if err := c.Get(ctx, types.NamespacedName{Name: "team-clean"}, gotNS); err != nil {
-		t.Fatal(err)
-	}
-	if got := gotNS.Labels[naming.LabelObservabilityEnabled]; got != "" {
-		t.Fatalf("obs.scclabs.dev/enabled must NOT be set when integrations.metricsTenant=false, got %q", got)
 	}
 
 	// 2. Configured storage.csiConfigMasks creates the configured immutable mask ConfigMap.
@@ -2415,15 +2264,14 @@ func TestWorkspaceDeletionRetainGovernanceConsistencyBug3(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: wsName,
 			Labels: map[string]string{
-				"custom-user-label":              "preserve-me",
-				naming.LabelManagedBy:            naming.ManagedBy,
-				naming.LabelWorkspace:            wsName,
-				naming.LabelKueueManaged:         valueTrue,
-				naming.LabelWebhookMutate:        valueTrue,
-				naming.LabelSecurityPolicy:       naming.SecurityPolicyEnforce,
-				naming.LabelInstanceTypePolicy:   string(v1.InstanceTypePolicyStrict),
-				naming.LabelNetworkIsolated:      valueTrue,
-				naming.LabelObservabilityEnabled: valueTrue,
+				"custom-user-label":            "preserve-me",
+				naming.LabelManagedBy:          naming.ManagedBy,
+				naming.LabelWorkspace:          wsName,
+				naming.LabelKueueManaged:       valueTrue,
+				naming.LabelWebhookMutate:      valueTrue,
+				naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyStrict),
+				naming.LabelNetworkIsolated:    valueTrue,
 			},
 			Annotations: map[string]string{
 				naming.AnnotationTrashRetention: "72h",
@@ -2473,7 +2321,7 @@ func TestWorkspaceDeletionRetainGovernanceConsistencyBug3(t *testing.T) {
 	}
 	for _, stripped := range []string{
 		naming.LabelWorkspace, naming.LabelKueueManaged, naming.LabelWebhookMutate,
-		naming.LabelInstanceTypePolicy, naming.LabelSecurityPolicy, naming.LabelObservabilityEnabled,
+		naming.LabelInstanceTypePolicy, naming.LabelSecurityPolicy,
 	} {
 		if _, exists := gotNS.Labels[stripped]; exists {
 			t.Fatalf("expected governance label %s stripped on DeletionRetain, got %+v", stripped, gotNS.Labels)

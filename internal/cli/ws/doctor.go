@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -55,10 +54,7 @@ const (
 	reasonDegradedNoCilium            = "DegradedNoCilium"
 	reasonDegradedUnprotectedPodNetns = "DegradedUnprotectedPodNetns"
 	reasonChildConflict               = "ChildConflict"
-	reasonRegistryConflict            = "RegistryConflict"
-	registrySingletonName             = "default"
 	workspaceAppLabelSelector         = "app.kubernetes.io/name=workspace"
-	robotExpiryWarnWindow             = 72 * time.Hour
 )
 
 var expectedWorkspaceCRDs = []string{
@@ -70,7 +66,6 @@ var expectedWorkspaceCRDs = []string{
 	"namespacequotas",
 	"namespacenetworks",
 	"namespaceaccesses",
-	"namespaceregistries",
 	"namespacestorages",
 }
 
@@ -691,7 +686,6 @@ type targetResources struct {
 	nq    *v1.NamespaceQueue
 	nqt   *v1.NamespaceQuota
 	na    *v1.NamespaceAccess
-	nr    *v1.NamespaceRegistry
 }
 
 func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *DoctorReport {
@@ -736,7 +730,6 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 	}
 	s.checkTargetCRConditions(targetNS, res, report)
 	s.checkTargetKueueQueues(ctx, targetNS, res, report)
-	s.checkTargetHarborPullSecret(ctx, targetNS, res, report)
 	return report
 }
 
@@ -785,10 +778,6 @@ func (s *Service) fetchTargetCRs(ctx context.Context, targetNS string, res *targ
 	na := &v1.NamespaceAccess{}
 	if err := ctrlClient.Get(ctx, types.NamespacedName{Name: targetNS}, na); err == nil {
 		res.na = na
-	}
-	nr := &v1.NamespaceRegistry{}
-	if err := ctrlClient.Get(ctx, types.NamespacedName{Namespace: targetNS, Name: registrySingletonName}, nr); err == nil {
-		res.nr = nr
 	}
 }
 
@@ -949,9 +938,6 @@ func (s *Service) checkTargetCRConditions(targetNS string, res *targetResources,
 				fmt.Sprintf("Update expiresAt or remove expired subjects via `kubectl ws access delete <subject> -n %s`", targetNS))
 		}
 	}
-	if res.nr != nil {
-		inspectCRConditions("namespaceregistry/"+targetNS+"/"+res.nr.Name, res.nr.Status.Conditions, report)
-	}
 }
 
 func inspectCRConditions(checkPrefix string, conditions []metav1.Condition, report *DoctorReport) {
@@ -986,11 +972,6 @@ func inspectCRConditions(checkPrefix string, conditions []metav1.Condition, repo
 			report.add(checkPrefix+":conflict", SeverityFail,
 				fmt.Sprintf("%s: %s", c.Reason, valueOrDash(c.Message)),
 				"Delete the conflicting standalone Namespace* CR or recreate the Workspace with spec.adoptExistingNamespace=true")
-			findings++
-		case reasonRegistryConflict:
-			report.add(checkPrefix+":conflict", SeverityFail,
-				fmt.Sprintf("%s: %s", c.Reason, valueOrDash(c.Message)),
-				"Resolve Harbor project ownership conflict or set spec.registry.allowAdopt=true")
 			findings++
 		default:
 			if c.Type == v1.ConditionReady && c.Status != metav1.ConditionTrue {
@@ -1103,90 +1084,6 @@ func expectedQueuesForTarget(targetNS string, res *targetResources) []v1.QueueSt
 		}}
 	}
 	return nil
-}
-
-func (s *Service) checkTargetHarborPullSecret(ctx context.Context, targetNS string, res *targetResources, report *DoctorReport) {
-	secretName, required := expectedPullSecretForTarget(res)
-	if secretName == "" {
-		// Opportunistically inspect standard Harbor pull secrets if present on the namespace.
-		for _, candidate := range []string{naming.RegistryPullSecretName, naming.NamespaceRegistryPullSecretName} {
-			sec, err := s.Clients.Kube.CoreV1().Secrets(targetNS).Get(ctx, candidate, metav1.GetOptions{})
-			if err == nil {
-				s.inspectPullSecretExpiry(targetNS, sec, report)
-				return
-			}
-		}
-		return
-	}
-	sec, err := s.Clients.Kube.CoreV1().Secrets(targetNS).Get(ctx, secretName, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			if required {
-				report.add("harbor-pull-secret", SeverityFail,
-					fmt.Sprintf("expected Harbor pull Secret %s/%s not found", targetNS, secretName),
-					"Check Workspace/NamespaceRegistry status and operator Harbor credentials")
-			}
-			return
-		}
-		report.add("harbor-pull-secret", SeverityFail,
-			fmt.Sprintf("failed to read Secret %s/%s: %v", targetNS, secretName, err), "")
-		return
-	}
-	s.inspectPullSecretExpiry(targetNS, sec, report)
-}
-
-func expectedPullSecretForTarget(res *targetResources) (name string, required bool) {
-	if res.ws != nil && res.ws.Status.Registry != nil &&
-		res.ws.Status.Registry.Phase != "" && res.ws.Status.Registry.Phase != statusDisabled {
-		name = res.ws.Status.Registry.PullSecret
-		if name == "" {
-			name = naming.RegistryPullSecretName
-		}
-		return name, true
-	}
-	if res.nr != nil && res.nr.Status.Phase != "" && res.nr.Status.Phase != statusDisabled {
-		name = res.nr.Status.PullSecret
-		if name == "" {
-			name = naming.NamespaceRegistryPullSecretName
-		}
-		return name, true
-	}
-	return "", false
-}
-
-func (s *Service) inspectPullSecretExpiry(targetNS string, sec *corev1.Secret, report *DoctorReport) {
-	rawExp := strings.TrimSpace(sec.Annotations[naming.AnnotationRobotExpiresAt])
-	if rawExp == "" {
-		report.add("harbor-pull-secret", SeverityPass,
-			fmt.Sprintf("Harbor pull Secret %s/%s present", targetNS, sec.Name), "")
-		return
-	}
-	exp, err := time.Parse(time.RFC3339, rawExp)
-	if err != nil {
-		report.add("harbor-pull-secret", SeverityWarn,
-			fmt.Sprintf("Harbor pull Secret %s/%s has unparseable %s=%q",
-				targetNS, sec.Name, naming.AnnotationRobotExpiresAt, rawExp),
-			"Verify Harbor robot secret annotations and controller logs")
-		return
-	}
-	now := s.now()
-	if !exp.After(now) {
-		report.add("harbor-pull-secret", SeverityFail,
-			fmt.Sprintf("Harbor pull Secret %s/%s robot credential expired at %s",
-				targetNS, sec.Name, exp.UTC().Format(time.RFC3339)),
-			"Check operator Harbor connectivity and robot dual-slot rotation logs")
-		return
-	}
-	if exp.Before(now.Add(robotExpiryWarnWindow)) {
-		report.add("harbor-pull-secret", SeverityWarn,
-			fmt.Sprintf("Harbor pull Secret %s/%s robot credential expires soon (%s)",
-				targetNS, sec.Name, exp.UTC().Format(time.RFC3339)),
-			"Verify operator Harbor robot rotation is running cleanly")
-		return
-	}
-	report.add("harbor-pull-secret", SeverityPass,
-		fmt.Sprintf("Harbor pull Secret %s/%s present (expires %s)",
-			targetNS, sec.Name, exp.UTC().Format(time.RFC3339)), "")
 }
 
 // Compile-time guard verifying ctrlclient is used via service helpers.

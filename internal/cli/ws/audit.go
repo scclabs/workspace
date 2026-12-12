@@ -27,21 +27,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
-)
-
-const (
-	auditRobotOK       = "ok"
-	auditRobotExpiring = "expiring"
-	auditRobotExpired  = "expired"
-	auditRobotUnknown  = "unknown"
-	// auditRobotWarnWindow mirrors the doctor warning window for robot rotation.
-	auditRobotWarnWindow = 7 * 24 * time.Hour
 )
 
 // AuditOptions configures the compliance ledger export.
@@ -72,9 +62,6 @@ type AuditRow struct {
 	AccessSubjects       int              `json:"accessSubjects"`
 	AccessActive         int              `json:"accessActive"`
 	AccessEarliestExpiry string           `json:"accessEarliestExpiry,omitempty"`
-	Registry             string           `json:"registry,omitempty"`
-	RobotExpiresAt       string           `json:"robotExpiresAt,omitempty"`
-	RobotState           string           `json:"robotState,omitempty"`
 	Conditions           []string         `json:"conditions,omitempty"`
 }
 
@@ -112,7 +99,6 @@ type auditSnapshot struct {
 	namespaces map[string]*corev1.Namespace
 	queues     map[string]*v1.NamespaceQueue
 	accesses   map[string]*v1.NamespaceAccess
-	registries map[string]*v1.NamespaceRegistry
 }
 
 func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, error) {
@@ -140,10 +126,6 @@ func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, err
 	if err := ctrlClient.List(ctx, &accessList); err != nil && !meta.IsNoMatchError(err) {
 		return nil, fmt.Errorf("list NamespaceAccesses: %w", err)
 	}
-	var registryList v1.NamespaceRegistryList
-	if err := ctrlClient.List(ctx, &registryList); err != nil && !meta.IsNoMatchError(err) {
-		return nil, fmt.Errorf("list NamespaceRegistries: %w", err)
-	}
 	nsList, err := s.Clients.Kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list Namespaces: %w", err)
@@ -157,7 +139,6 @@ func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, err
 		namespaces: make(map[string]*corev1.Namespace, len(nsList.Items)),
 		queues:     make(map[string]*v1.NamespaceQueue, len(queueList.Items)),
 		accesses:   make(map[string]*v1.NamespaceAccess, len(accessList.Items)),
-		registries: make(map[string]*v1.NamespaceRegistry, len(registryList.Items)),
 	}
 	for i := range nsList.Items {
 		snap.namespaces[nsList.Items[i].Name] = &nsList.Items[i]
@@ -167,9 +148,6 @@ func (s *Service) collectAuditSnapshot(ctx context.Context) (*auditSnapshot, err
 	}
 	for i := range accessList.Items {
 		snap.accesses[accessList.Items[i].Name] = &accessList.Items[i]
-	}
-	for i := range registryList.Items {
-		snap.registries[registryList.Items[i].Namespace] = &registryList.Items[i]
 	}
 	return snap, nil
 }
@@ -184,7 +162,6 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	namespaces := snap.namespaces
 	queues := snap.queues
 	accesses := snap.accesses
-	registries := snap.registries
 
 	now := s.now()
 	rows := make([]AuditRow, 0, len(snap.workspaces)+len(queues))
@@ -217,7 +194,6 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 		if a := accesses[ns]; a != nil {
 			row.AccessSubjects, row.AccessActive, row.AccessEarliestExpiry = auditAccess(a, now)
 		}
-		s.auditRegistry(ctx, ns, ws.Status.Registry, registries[ns], now, &row)
 		rows = append(rows, row)
 	}
 
@@ -240,7 +216,6 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 		if a := accesses[q.Name]; a != nil {
 			row.AccessSubjects, row.AccessActive, row.AccessEarliestExpiry = auditAccess(a, now)
 		}
-		s.auditRegistry(ctx, q.Name, nil, registries[q.Name], now, &row)
 		rows = append(rows, row)
 	}
 	for i := range snap.quotaList {
@@ -309,56 +284,6 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 		}
 	}
 	return report, nil
-}
-
-// auditRegistry fills registry phase and Harbor robot expiry for one namespace.
-func (s *Service) auditRegistry(
-	ctx context.Context,
-	ns string,
-	wsReg *v1.WorkspaceRegistryStatus,
-	nr *v1.NamespaceRegistry,
-	now time.Time,
-	row *AuditRow,
-) {
-	secretName := ""
-	if wsReg != nil && wsReg.Phase != "" && wsReg.Phase != statusDisabled {
-		row.Registry = wsReg.Phase
-		secretName = wsReg.PullSecret
-	} else if nr != nil && nr.Status.Phase != "" && nr.Status.Phase != statusDisabled {
-		row.Registry = nr.Status.Phase
-		secretName = nr.Status.PullSecret
-	}
-	if ns == "" || row.Registry == "" {
-		return
-	}
-	if secretName == "" {
-		secretName = naming.RegistryPullSecretName
-	}
-	sec, err := s.Clients.Kube.CoreV1().Secrets(ns).Get(ctx, secretName, metav1.GetOptions{})
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			row.Conditions = append(row.Conditions, fmt.Sprintf("Registry: pull Secret read failed (%v)", err))
-		}
-		return
-	}
-	rawExp := strings.TrimSpace(sec.Annotations[naming.AnnotationRobotExpiresAt])
-	if rawExp == "" {
-		return
-	}
-	exp, err := time.Parse(time.RFC3339, rawExp)
-	if err != nil {
-		row.Conditions = append(row.Conditions, fmt.Sprintf("Registry: unparseable robot expiry %q", rawExp))
-		return
-	}
-	row.RobotExpiresAt = exp.UTC().Format(time.RFC3339)
-	switch {
-	case !exp.After(now):
-		row.RobotState = auditRobotExpired
-	case exp.Before(now.Add(auditRobotWarnWindow)):
-		row.RobotState = auditRobotExpiring
-	default:
-		row.RobotState = auditRobotOK
-	}
 }
 
 // auditIsolation resolves east-west isolation from the Workspace spec or the
@@ -482,17 +407,13 @@ func formatAuditTime(t *metav1.Time) string {
 
 // auditRowAnomalous reports whether a row needs operator attention.
 func auditRowAnomalous(row *AuditRow) bool {
-	switch row.RobotState {
-	case auditRobotExpired, auditRobotExpiring:
-		return true
-	}
 	return len(row.Conditions) > 0
 }
 
 // auditHeaders is the shared table/CSV header.
 var auditHeaders = []string{
 	"KIND", "NAME", "NAMESPACE", "SUSPENDED", "ISOLATION", "PSA", "GUARANTEED",
-	"SPOT_BORROW", "EXPIRES", "ACCESS", "ROBOT_EXPIRES", "CONDITIONS",
+	"SPOT_BORROW", "EXPIRES", "ACCESS", "CONDITIONS",
 }
 
 // auditCells flattens one row into the shared column order.
@@ -507,10 +428,6 @@ func auditCells(row *AuditRow) []string {
 		if row.AccessEarliestExpiry != "" {
 			access += " until " + row.AccessEarliestExpiry
 		}
-	}
-	robot := row.RobotExpiresAt
-	if row.RobotState != "" && robot != "" {
-		robot = fmt.Sprintf("%s (%s)", robot, row.RobotState)
 	}
 	conditions := "-"
 	if len(row.Conditions) > 0 {
@@ -527,7 +444,6 @@ func auditCells(row *AuditRow) []string {
 		valueOrDash(row.SpotBorrow),
 		valueOrDash(row.ExpiresAt),
 		access,
-		valueOrDash(robot),
 		conditions,
 	}
 }

@@ -159,7 +159,6 @@ rules:
   - namespacenetworks
   - namespacequeues
   - namespacequotas
-  - namespaceregistries
   - namespacestorages
   - resourcepools
   - workspaces
@@ -178,7 +177,6 @@ rules:
   - namespacenetworks/finalizers
   - namespacequeues/finalizers
   - namespacequotas/finalizers
-  - namespaceregistries/finalizers
   - namespacestorages/finalizers
   - resourcepools/finalizers
   - workspaces/finalizers
@@ -191,7 +189,6 @@ rules:
   - namespacenetworks/status
   - namespacequeues/status
   - namespacequotas/status
-  - namespaceregistries/status
   - namespacestorages/status
   - resourcepools/status
   - workspaces/status

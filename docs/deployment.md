@@ -9,7 +9,6 @@
 | Cilium | 可选，安装 `CiliumNetworkPolicy` CRD | 只渲染双栈 L3/L4 `NetworkPolicy`；`egressAllowDomains` 不生效，条件降级为 `DegradedNoCilium` |
 | MultiNetworkPolicy | 可选，安装 `k8s.cni.cncf.io/v1beta1` `MultiNetworkPolicy` CRD 与 `multi-networkpolicy-nftables` | 跳过 RoCE 辅网卡软隔离投影，仅生效主网卡隔离 |
 | cert-manager | 可选，`webhook.enabled=true` 时需要（或自备 `webhook.caBundle`） | Chart 渲染失败并给出提示 |
-| Harbor | 可选，`harbor.url` 非空时启用 | 不做镜像仓库项目编排 |
 | Prometheus Operator | 可选，`prometheus.enabled=true` 或 `prometheus.rules.enabled=true` 时需要 | 跳过 `ServiceMonitor` / `PrometheusRule` |
 
 ## Helm 安装
@@ -20,9 +19,6 @@ Chart 位于 `charts/workspace`，发布到 `oci://ghcr.io/scclabs/charts`：
 # 核心多租户 GPU/AI 模式（默认 profile=ai，所有外部/兄弟项目 integrations.* 默认关闭、零耦合）
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --namespace workspace-system --create-namespace \
-  --set harbor.url=https://harbor.example.com \
-  --set harbor.clusterName=bz1-dev1 \
-  --set harbor.existingSecret=workspace-harbor \
   --set webhook.enabled=true --set certManager.enabled=true \
   --set prometheus.enabled=true --set prometheus.rules.enabled=true
 
@@ -53,11 +49,11 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --namespace workspace-system --create-namespace \
   --set profile=basic --set controllers.workspace=false --set controllers.resourcePool=false \
   --set controllers.quota=false --set controllers.queue=false --set controllers.access=false \
-  --set controllers.registry=false --set controllers.observability=false \
+  --set controllers.storage=false --set controllers.sync=false \
   --set controllers.network=true
 ```
 
-默认安装内容：11 个 CRD（含 `WorkspaceTemplate` 与 `NamespaceStorage`，`crd.enabled=true`，卸载保留）、Deployment（1 副本，`--leader-elect`）、ServiceAccount、按模块最小裁剪的 ClusterRole/ClusterRoleBinding、`workspace-platform` ConfigMap（与 Helm `integrations.*` / `security` 保持同步）、metrics Service（`:8443`，TLS + 鉴权）、身份基础设施及 `ValidatingAdmissionPolicy`。
+默认安装内容：9 个 CRD（含 `WorkspaceTemplate` 与 `NamespaceStorage`，`crd.enabled=true`，卸载保留）、Deployment（1 副本，`--leader-elect`）、ServiceAccount、按模块最小裁剪的 ClusterRole/ClusterRoleBinding、`workspace-platform` ConfigMap（与 Helm `integrations.*` / `security` 保持同步）、metrics Service（`:8443`，TLS + 鉴权）、身份基础设施及 `ValidatingAdmissionPolicy`。
 
 **必须是 linux/amd64 镜像**（或与节点一致的多架构镜像）；Apple Silicon 上 `docker build` 默认产出 arm64，Pod 会以 `exec format error` 崩溃：
 
@@ -75,7 +71,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `integrations.devbox.enabled` | `false` | 按需启用 DevBox 集成：渲染 `devbox-policy`/`devbox-hardening-policy`/`devbox-image-policy`、DevBox 聚合 RBAC、向受信任 SA/控制器命名空间加入 `devbox-system`、同步 `platform.config.integrations.devbox: true` |
 | `integrations.overlayNRI.enabled` | `false` | 按需启用节点 `overlay-nri` 集成：激活 VAP 中的 `overlay.nri.scclabs.dev/*` 保护规则，同步 `platform.config.integrations.overlayNRI: true` |
 | `integrations.juicefsMask.enabled` | `false` | 按需启用 JuiceFS CSI `.config` 掩码集成：在 `secret-policy` 中保护 `workspace-jfs-mask` ConfigMap、为 Webhook 授予 `persistentvolumeclaims`/`storageclasses` 只读 RBAC、自动填充 `platform.config.storage.csiConfigMasks` 默认 JuiceFS 规则 |
-| `integrations.metricsTenant.enabled` | `false` | 按需启用 `obs.scclabs.dev` `MetricsTenant` 集成：在 `controllers.observability=true` 时为 `manager-role` 授予 `metricstenants` RBAC，并同步 `platform.config.integrations.metricsTenant: true` |
+| `integrations.gatewayAPI.enabled` | `false` | 按需启用 Gateway API 租户隔离：渲染 `httproute-policy` 并同步 `platform.config.integrations.gatewayAPI: true` |
 | `integrations.kubeflow.enabled` | `false` | 按需启用 Kubeflow Training Operator（`kubeflow.org`）与 Trainer（`trainer.kubeflow.org`）集成：渲染聚合 RBAC（含 `clustertrainingruntimes` 目录只读）、Webhook 规则、`workload-queue-policy` 与 `manager-role` Webhook 只读权限，并将 `kubeflow`/`kubeflow-system` 加入默认 `trustedControllerNamespaces` |
 | `integrations.ray.enabled` | `false` | 按需启用 KubeRay（`ray.io`: `RayJob`/`RayCluster`）集成：聚合 RBAC、Webhook、`workload-queue-policy`、`manager-role` 与 `ray-system`/`kuberay-system` 控制器白名单 |
 | `integrations.jobset.enabled` | `false` | 按需启用 JobSet（`jobset.x-k8s.io`）集成：聚合 RBAC、Webhook、`workload-queue-policy`、`manager-role` 与 `jobset-system` 控制器白名单 |
@@ -86,7 +82,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `controllers.*` | 全 `true`（`resourcePool: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`access`、`registry`、`observability`、`storage`）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration`；`manager-role` 自动按模块及 `integrations.*` 裁剪最小权限（PVC/StorageClass Webhook 权限仅在启用 `juicefsMask` 或配置 `storage.csiConfigMasks` 时授予；`metricstenants` 仅在同时开启 `integrations.metricsTenant.enabled` 与 `controllers.observability` 时授予） |
+| `controllers.*` | 全 `true`（`resourcePool: null`、`sync: null`） | 模块化控制器与最小 RBAC 开关（`workspace`、`resourcePool`、`network`、`quota`、`queue`、`access`、`storage`、`sync`）；同时关闭 `workspace` 与 `queue` 时不渲染 `MutatingWebhookConfiguration`；`manager-role` 自动按模块及 `integrations.*` 裁剪最小权限（PVC/StorageClass Webhook 权限仅在启用 `juicefsMask` 或配置 `storage.csiConfigMasks` 时授予） |
 | `kueue.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；同时联动 `tenant-policy` 队列门控、`workload-queue-policy` 与 Kueue RBAC（含 `topologies`） |
 | `resourcePool.enabled` | `null`（跟随 `profile`） | `ai` 默认 `true`，`basic` 默认 `false`；关闭后不运行节点池/硬件探测/Cohort 控制器 |
 | `manager.enabled` | `true` | 为 `false` 时只装 CRD 与 RBAC |
@@ -128,20 +124,17 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `admissionPolicy.tenantPolicyActions` | `[Deny]` | 核心租户策略动作（`tenant-policy`、`job-helper-policy`、`config-env-policy`、`workload-queue-policy`、`service-policy`） |
 | `admissionPolicy.hardeningPolicyActions` | `null`（默认 `[Deny]`，兼容旧键 `admissionPolicy.devboxHardeningActions`） | 加固策略动作（`pod-hardening-policy`、`workload-hardening-policy`、`devbox-hardening-policy`、`secret-policy`）；灰度期可设为 `[Warn, Audit]` |
 | `admissionPolicy.failurePolicy` | `Fail` | VAP 失败策略 |
+| `admissionPolicy.protectedManagedBy` | `["workspace", "imgbuild", "observability"]` | `secret-policy` 保护的 `app.kubernetes.io/managed-by` 标签值列表（开启 `integrations.devbox.enabled=true` 时自动追加 `"devbox"`） |
+| `admissionPolicy.reservedSecretNames` | `["imgbuild-registry-pull", "observability-credentials", "observability-grafana-login"]` | `secret-policy` 按名称无条件保护的保留 Secret 名称列表（防止租户抢注、篡改或删除兄弟组件凭据） |
 | `admissionPolicy.imagePolicy.enabled` | `false` | 可选开启租户镜像白名单与标签规范 VAP（`image-policy` + `workload-image-policy`，`integrations.devbox.enabled=true` 时同步渲染 `devbox-image-policy`）；启用时要求 `allowedRegistries` 非空或 `forbidLatestTag=true`，否则 `helm template` 快速失败 |
 | `admissionPolicy.imagePolicy.allowedRegistries` | `[]` | 允许的镜像仓库/前缀列表（推荐带尾斜杠，如 `["harbor.example.com/", "nvcr.io/"]`；严格校验禁止空串、单引号、反斜杠与空白字符）；非空时所有容器、`initContainers`、`ephemeralContainers` 及（启用 DevBox 集成时）非空 `DevBox.spec.image` 必须命中 |
 | `admissionPolicy.imagePolicy.forbidLatestTag` | `false` | 为 `true` 时拒绝 `:latest`、无显式 tag 且无合法 `@sha256:[0-9a-f]{64}` 摘要的镜像（含畸形 `@sha256:bad`） |
 | `admissionPolicy.imagePolicy.actions` | `[Deny]` | `image-policy`、`workload-image-policy` 与 `devbox-image-policy` 的校验动作，灰度可设为 `[Warn, Audit]` |
 | `prometheus.enabled` | `false` | 渲染 `ServiceMonitor`（需 prometheus-operator） |
-| `prometheus.rules.enabled` | `false` | 渲染 `monitoring.coreos.com/v1` `PrometheusRule` 内置告警规则（共 10 条，独立于 `prometheus.enabled`） |
+| `prometheus.rules.enabled` | `false` | 渲染 `monitoring.coreos.com/v1` `PrometheusRule` 内置告警规则（独立于 `prometheus.enabled`） |
 | `prometheus.rules.labels` / `annotations` | `{}` / `{}` | 附加到 `PrometheusRule` 的自定义标签与注解（如 `release: kube-prometheus`） |
-| `prometheus.rules.robotExpiryWarningSeconds` | `172800`（48h） | `WorkspaceHarborRobotExpiringSoon` 告警的剩余有效期阈值（秒），基于 `(workspace_registry_robot_expiry_timestamp_seconds - time())` |
 | `networkPolicy.enabled` | `false` | 限制访问 manager 的入站流量 |
 | `platform.config` | `{}` | 与 Chart 推导出的 `integrations` / `security` / `storage` 默认项合并后渲染到 `workspace-platform` ConfigMap |
-| `harbor.url` / `allowInsecureHTTP` / `clusterName` | `""` / `false` / `""` | Harbor 地址、允许不安全 HTTP/跳过 TLS 校验（传递 `--harbor-insecure`，兼容旧键 `harbor.insecure`）、多集群唯一标识 |
-| `harbor.projectPrefix` / `publicProject` / `storageQuotaBytes` | `""` / `public` / `-1` | 项目前缀（空为 1:1）、公共项目名、默认存储配额 |
-| `harbor.robotTTL` / `rotationGracePeriod` | `720h` / `10m` | robot 有效期与旧槽位退役宽限期 |
-| `harbor.existingSecret` / `usernameKey` / `passwordKey` | `""` / `username` / `password` | 控制器 Harbor 凭据 Secret（配置后自动加入 `workspace-platform` `security.blockedSharedSecretNames` 防止被镜像同步） |
 
 ### 内置聚合角色与扩展机制
 
@@ -149,7 +142,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 
 | 聚合目标 `ClusterRole` | 基础核心角色 | 聚合标签（任一匹配） | 说明 |
 | --- | --- | --- | --- |
-| `workspace-admin` | `project-member-admin` + `project-member-edit` | `workspace.scclabs.dev/aggregate-to-admin: "true"`、`aggregate-to-edit: "true"`（兼容旧标签 `aggregate-to-member: admin/edit`） | 项目维护者（含 `configmaps`/`secrets`/`services`/`deployments`/`statefulsets`/`replicasets`/`jobs`/`cronjobs` 读写与 `namespaceregistries`/`namespaceobservabilities` 写权限） |
+| `workspace-admin` | `project-member-admin` + `project-member-edit` | `workspace.scclabs.dev/aggregate-to-admin: "true"`、`aggregate-to-edit: "true"`（兼容旧标签 `aggregate-to-member: admin/edit`） | 项目维护者（含 `configmaps`/`secrets`/`services`/`deployments`/`statefulsets`/`replicasets`/`jobs`/`cronjobs` 读写权限） |
 | `workspace-edit` | `project-member-edit` | `workspace.scclabs.dev/aggregate-to-edit: "true"`（兼容 `aggregate-to-member: edit`） | 项目开发者（`pods`/`pvcs` 读写、可选 `pods/exec`/`attach`、`pods/portforward` 及常规资源只读） |
 | `workspace-view` | `project-member-view` | `workspace.scclabs.dev/aggregate-to-view: "true"`（兼容 `aggregate-to-member: view`） | 只读排障视角（含 `pods`/`pods/log`/`pvcs`/`services`/`configmaps`/`deployments`/`statefulsets`/`replicasets`/`jobs`/`cronjobs`/`events`/`resourcequotas`/`limitranges` 只读，不含 `secrets`） |
 | `workspace-external-runner` | `workspace-external-runner-core` | `workspace.scclabs.dev/aggregate-to-external-runner: "true"` | 外部 kubeconfig 运行角色（默认不含 `secrets` 读写；按 `integrations.*` 聚合第三方 AI / DevBox CRD 权限） |
@@ -167,13 +160,10 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `--zap-devel` | `false` | `false` 输出结构化 JSON 生产日志，`true` 切换开发格式 |
 | `--enable-kueue` | `true` | 关闭后不维护任何 Kueue 对象 |
 | `--enable-resourcepool-controller` | `true` | 同时控制 `ResourcePool` / `CohortProjection` / `NodeHardwareProbe` |
-| `--controllers` | 全部 8 个模块 | 逗号分隔启用的控制器列表：`workspace,resourcepool,network,quota,queue,access,registry,observability` |
+| `--controllers` | 全部 8 个模块 | 逗号分隔启用的控制器列表：`workspace,resourcepool,network,quota,queue,access,storage,sync` |
 | `--enable-webhook` / `--webhook-port` | `false` / `9443` | Pod 与 Workload 准入突变 |
 | `--webhook-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
 | `--metrics-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
-| `--harbor-url` / `--harbor-username` / `--harbor-password` / `--harbor-cluster-name` | 环境变量 `HARBOR_URL` / `HARBOR_USERNAME` / `HARBOR_PASSWORD` / `HARBOR_CLUSTER_NAME` | |
-| `--harbor-insecure` / `--harbor-project-prefix` / `--harbor-public-project` | `false` / `""` / `public` | |
-| `--harbor-storage-quota-bytes` / `--harbor-robot-ttl` / `--harbor-rotation-grace-period` | `-1` / `720h` / `10m` | |
 | `--trusted-sa-prefixes` | `""` | 额外豁免租户准入的 SA 前缀（逗号分隔，每项须为 `system:serviceaccount:<ns>:`） |
 | `--platform-client-sa` | `""` | 可选内部平台客户端 SA 名 |
 | `--accounts-namespace` / `--managers-namespace` | `workspace-accounts` / `workspace-managers` | 身份命名空间；同时用于准入排除与 Workspace 清理/聚合绑定 |
@@ -181,8 +171,6 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `--kube-api-burst` | `200` | 控制器客户端访问 Kubernetes API Server 的突发请求上限 |
 | `--max-concurrent-reconciles` | `8` | 按 Namespace 维度控制器的最大并发协调数 |
 | `--metrics-cardinality` | `full` | Prometheus 指标基数模式（`full` / `compact`） |
-| `--registry-provider` | `harbor` | 镜像仓库提供方（当前支持 `harbor`；设为 `none` 关闭仓库编排） |
-| `--enable-idle-reaper` | `false` | 启用闲置工作负载回收器（读取 `Workspace.spec.compute.idlePolicy`） |
 | `--shard-id` | `0` | 当前 Manager 分片序号（租户级控制器按 Namespace 哈希取模）；需配合 `--shard-count` |
 | `--shard-count` | `1` | 分片总数；`1` 表示不分片（等价于单副本语义），要求 `0 <= shard-id < shard-count` |
 
@@ -197,12 +185,12 @@ namespacePrefix: ""               # Workspace 与 Namespace 名前缀，空表�
 integrations:                     # 由 Chart 顶层 integrations.* 自动同步，保持 Go 与 Helm 一致
   devbox: false
   overlayNRI: false
-  metricsTenant: false
+  gatewayAPI: false
 security:
   trustedControllerNamespaces:    # 默认 ["kube-system", "kueue-system"] + 已启用集成的控制器命名空间
     - kube-system
     - kueue-system
-  blockedSharedSecretNames: []    # Chart 自动追加 harbor.existingSecret 与 webhook 证书 Secret 名
+  blockedSharedSecretNames: []    # Chart 自动追加 webhook 证书 Secret 名
 compute:
   defaultHotSpareNodes: 1         # 有保底承诺时默认预留的 N+1 热备节点数（纯 spot 无保底时自动为 0）
   ondemandEnabled: true           # 潮汐 GPU 集群可全局设为 false（仅开放 spot 队列）
@@ -218,8 +206,6 @@ gateway:
   namespace: ""                   # 空表示未使用 Gateway API
   dedicatedWorkspaceLabel: ""     # Dedicated 模式下匹配目标 Workspace 网关 Pod 的标签键
   dedicatedNamespaceLabel: ""     # Dedicated 模式下限制仅允许对应命名空间网关访问的标签键
-registry:
-  reservedProjects: []            # 可选：额外禁止租户创建的 Harbor 保留项目名列表
 gpu:
   resourceNames: []               # 可选：额外识别的多厂商 GPU 扩展资源名，如 ["amd.com/gpu", "huawei.com/Ascend910"]
   allowMIGInstanceTypes: false    # 可选：允许 Webhook 依据管理员预置 MIG InstanceType 注入 nvidia.com/mig-* 并签发 mig-granted 印章
@@ -285,10 +271,6 @@ podSecurity:
   enforce: baseline               # 默认 baseline；RDMA 节点需在 containerd base_runtime_spec 配置 RLIMIT_MEMLOCK=-1
   audit: baseline
   warn: baseline
-observability:
-  metricsGatewayURL: ""           # 非空时写入 status.observability.metricsURL
-  logsGatewayURL: ""              # 非空时写入 status.observability.logsURL 与 NamespaceObservability.status.logsURL
-  grafanaURL: ""
 ```
 
 **平台配置补充说明**：
@@ -297,31 +279,11 @@ observability:
 - **双栈原生 `NetworkPolicy` IPv6 兜底激活**：默认 `defaultEgressDenyCIDRs` 已包含 IPv6 IMDS/link-local 地址（`fd00:ec2::254/128`、`fe80::/10`）；纯 IPv4 集群若不需要 IPv6 规则，可按需覆盖 `defaultEgressDenyCIDRs` 仅保留 IPv4 条目。在双栈集群上建议同时配置 IPv6 `network.podCIDRs` / `network.serviceCIDRs`。
 - **`sharedResources.secrets` 源 Secret 安全校验**：
   - **所有通过 `sharedResources.secrets` 镜像同步的源 Secret**（无论是否同命名空间、无论类型）均必须显式携带 opt-in 标签 `workspace.scclabs.dev/shareable: "true"`，防止误将控制器所在命名空间的业务或基础设施 Secret 暴露给租户；
-  - 敏感类型（`kubernetes.io/service-account-token`、`helm.sh/release.v1`、`bootstrap.kubernetes.io/token`）、带 `workspace.scclabs.dev/platform-secret=true` 或 `app.kubernetes.io/managed-by=workspace` 标签的平台密钥，以及位于 `security.blockedSharedSecretNames` 中的名称（Chart 自动纳入 `harbor.existingSecret` 与 Webhook 服务端证书 Secret）**始终禁止被镜像同步**。
+  - 敏感类型（`kubernetes.io/service-account-token`、`helm.sh/release.v1`、`bootstrap.kubernetes.io/token`）、带 `workspace.scclabs.dev/platform-secret=true` 或 `app.kubernetes.io/managed-by=workspace` 标签的平台密钥，以及位于 `security.blockedSharedSecretNames` 中的名称（Chart 自动纳入 Webhook 服务端证书 Secret）**始终禁止被镜像同步**。
 
-## Harbor 集成
+## 兄弟仓库协同（`scclabs/observability` 与 `scclabs/imgbuild`）
 
-配置 `harbor.url`（或 `--harbor-url`）后，控制器为启用的 `Workspace`（及 `NamespaceRegistry`）编排 Harbor 私有项目：
-
-| 行为 | 说明 |
-| --- | --- |
-| 项目命名 | `Workspace` 默认取 `status.namespace`（`harbor.projectPrefix` 仅用于兼容旧集群）；`NamespaceRegistry` 固定 `<projectPrefix><namespace>` |
-| 项目覆盖 | `Workspace.spec.registry.project` 仅集群管理员可在创建时指定，之后不可变；`library`、`default`、`kube-*`、公共项目名以及 `platform.config.registry.reservedProjects` 中的名称为保留名，命中进入 `Conflict` |
-| 所有权 | 项目标签 `scclabs.dev/owner=<clusterName>/<UID>`；同名项目标签不符时拒绝接管（`RegistryConflict` / `Conflict`） |
-| 接管 | 集群管理员可在 `Workspace` 设置 `spec.registry.allowAdopt: true` 认领无标签项目（Tier 1 平台管理员被 `adopt-scope-policy` 禁止设置 `allowAdopt` 或 `project`）；`NamespaceRegistry` 始终不允许接管 |
-| 凭据 | 双槽位 robot `<project>-<cluster>-{pull,push}-{a,b}` 自动轮换；`Workspace` 将拉取凭据写入 `<ns>/workspace-registry-pull` 挂到 `default` SA，推送凭据写入 `<ns>-build/workspace-registry`；`NamespaceRegistry` 只写本 Namespace（`namespace-registry-pull` / `namespace-registry-push`） |
-| 关闭 | `Workspace.spec.registry.enabled: false` 吊销 robot 并删除 Secret |
-| 配额 | `Workspace` 取 `spec.registry.storageQuota` 或 `harbor.storageQuotaBytes`；`NamespaceRegistry` 固定使用全局默认值 |
-| 删除 | `deletionPolicy: Delete` 只删除本归属的空项目，非空或共享项目一律保留 |
-
-**控制器凭据最小权限**：`harbor.existingSecret` 建议使用 system 级 robot（`robot$<name>`）：
-
-| 范围 | 权限 |
-| --- | --- |
-| system（`namespace: /`） | `project:create,list`；`robot:create,delete,list,read`；`quota:read,update,list`；`label:create,read` |
-| 全部 project（`namespace: *`） | `project:read,update,delete`；`label:create,list,read`；`robot:create,delete,list,read`；`repository:pull,push,list,read`；`member:create`（仅 OIDC 组绑定需要）；`quota:read` |
-
-多集群共用一个 Harbor 时，`harbor.clusterName` 必须唯一，否则各集群会互相轮换对方的 robot。
+多租户监控（`MetricsTenant`）与镜像仓库/伴生 `<ns>-build` 构建命名空间编排由独立仓库 `scclabs/observability` 与 `scclabs/imgbuild` 承接。协同部署时，可在 `workspace` 的 Helm Values 中将对应控制器命名空间加入 `admissionPolicy.trustedServiceAccountPrefixes`（如 `["system:serviceaccount:observability-system:", "system:serviceaccount:imgbuild-system:"]`），其写入租户命名空间的凭据默认已受 `admissionPolicy.protectedManagedBy` 与 `admissionPolicy.reservedSecretNames` 保护，`*-build` 命名空间默认豁免租户 VAP。
 
 ## 模板、分片与闲置回收
 

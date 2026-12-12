@@ -520,11 +520,10 @@ func auditFixture() ([]runtime.Object, []ctrlclient.Object) {
 		},
 		Status: v1.WorkspaceStatus{
 			Namespace: "team-llm",
-			Registry:  &v1.WorkspaceRegistryStatus{Phase: phaseReady, PullSecret: naming.RegistryPullSecretName},
 			Conditions: []metav1.Condition{{
 				Type:   v1.ConditionReady,
 				Status: metav1.ConditionFalse,
-				Reason: "HarborUnavailable",
+				Reason: "QueueDegraded",
 			}},
 		},
 	}
@@ -550,15 +549,7 @@ func auditFixture() ([]runtime.Object, []ctrlclient.Object) {
 			},
 		},
 	}
-	robotExp := fixedNow.Add(2 * time.Hour).UTC().Format(time.RFC3339)
-	pullSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        naming.RegistryPullSecretName,
-			Namespace:   "team-llm",
-			Annotations: map[string]string{naming.AnnotationRobotExpiresAt: robotExp},
-		},
-	}
-	kubeObjs := []runtime.Object{teamNS, pullSecret}
+	kubeObjs := []runtime.Object{teamNS}
 	ctrlObjs := []ctrlclient.Object{ws, queue, access, quota}
 	return kubeObjs, ctrlObjs
 }
@@ -601,14 +592,11 @@ func TestAuditFormats(t *testing.T) {
 	if auditWS.AccessEarliestExpiry != fixedNow.Add(24*time.Hour).UTC().Format(time.RFC3339) {
 		t.Fatalf("earliest access expiry = %q", auditWS.AccessEarliestExpiry)
 	}
-	if auditWS.RobotState != auditRobotExpiring {
-		t.Fatalf("robot state = %q, want expiring", auditWS.RobotState)
-	}
-	if !slices.Contains(auditWS.Conditions, "Workspace/Ready: HarborUnavailable") {
+	if !slices.Contains(auditWS.Conditions, "Workspace/Ready: QueueDegraded") {
 		t.Fatalf("conditions = %v", auditWS.Conditions)
 	}
 	if report.Anomalies == 0 {
-		t.Fatal("expected anomalies for expiring robot and abnormal condition")
+		t.Fatal("expected anomalies for abnormal condition")
 	}
 
 	handles.out.Reset()
@@ -616,7 +604,7 @@ func TestAuditFormats(t *testing.T) {
 		t.Fatalf("Audit table: %v", err)
 	}
 	table := handles.out.String()
-	for _, want := range []string{"KIND", "GUARANTEED", "ROBOT_EXPIRES", "Workspace", "team-llm", "h800-rdma:8", "NamespaceQuota", "data-ns", "restricted"} {
+	for _, want := range []string{"KIND", "GUARANTEED", "CONDITIONS", "Workspace", "team-llm", "h800-rdma:8", "NamespaceQuota", "data-ns", "restricted"} {
 		if !strings.Contains(table, want) {
 			t.Fatalf("audit table missing %q:\n%s", want, table)
 		}

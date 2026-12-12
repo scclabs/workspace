@@ -2,9 +2,7 @@ package metrics
 
 import (
 	"fmt"
-	"math"
 	"testing"
-	"time"
 
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -210,41 +208,7 @@ func TestObserveAndDeleteNamespaceQueue(t *testing.T) {
 	}
 }
 
-func TestRegistryWebhookAndModularMetrics(t *testing.T) {
-	ObserveRegistryRobotExpiry("team-b", "workspace-registry-pull", 86400)
-	assertMetric(t, "workspace_registry_robot_expiry_seconds", map[string]string{
-		"namespace": "team-b", "secret": "workspace-registry-pull",
-	}, 86400)
-	ts, ok := gatherMetricValue(t, "workspace_registry_robot_expiry_timestamp_seconds", map[string]string{
-		"namespace": "team-b", "secret": "workspace-registry-pull",
-	})
-	if !ok || math.Abs(ts-(float64(time.Now().Unix())+86400)) > 5 {
-		t.Fatalf("workspace_registry_robot_expiry_timestamp_seconds = (%v, %v), want ~now+86400", ts, ok)
-	}
-
-	exactExpiry := time.Date(2030, time.January, 15, 12, 0, 0, 0, time.UTC)
-	ObserveRegistryRobotExpiryAt("team-b", "workspace-registry-pull", exactExpiry)
-	assertMetric(t, "workspace_registry_robot_expiry_timestamp_seconds", map[string]string{
-		"namespace": "team-b", "secret": "workspace-registry-pull",
-	}, float64(exactExpiry.Unix()))
-
-	IncRegistryRotationFailure("team-b", "workspace-registry-pull")
-	IncRegistryRotationFailure("team-b", "workspace-registry-pull")
-	assertMetric(t, "workspace_registry_rotation_failures_total", map[string]string{
-		"namespace": "team-b", "secret": "workspace-registry-pull",
-	}, 2)
-
-	DeleteRegistryRobotMetrics("team-b", "workspace-registry-pull")
-	if got := gatherSeriesCount(t, "workspace_registry_robot_expiry_seconds"); got != 0 {
-		t.Fatalf("workspace_registry_robot_expiry_seconds not deleted: count = %d", got)
-	}
-	if got := gatherSeriesCount(t, "workspace_registry_robot_expiry_timestamp_seconds"); got != 0 {
-		t.Fatalf("workspace_registry_robot_expiry_timestamp_seconds not deleted: count = %d", got)
-	}
-	if got := gatherSeriesCount(t, "workspace_registry_rotation_failures_total"); got != 0 {
-		t.Fatalf("workspace_registry_rotation_failures_total not deleted: count = %d", got)
-	}
-
+func TestWebhookAndModularMetrics(t *testing.T) {
 	ObserveWebhookAdmission("pod-mutator", "allowed", "instance-type-injected")
 	ObserveWebhookAdmission("pod-mutator", "denied", "missing-instance-type")
 	assertMetric(t, "workspace_webhook_admissions_total", map[string]string{

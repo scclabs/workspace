@@ -349,13 +349,6 @@ type SharedDatasetConfig struct {
 // Storage is an alias for StorageConfig preserved for caller compatibility.
 type Storage = StorageConfig
 
-// RegistryConfig configures container registry policy defaults.
-type RegistryConfig struct {
-	// ReservedProjects lists extra registry project names that Workspaces
-	// and NamespaceRegistries must never claim or create.
-	ReservedProjects []string `json:"reservedProjects,omitempty"`
-}
-
 // IntegrationsConfig toggles optional ecosystem integrations managed by the operator.
 type IntegrationsConfig struct {
 	// DevBox enables DevBox workload integration.
@@ -415,22 +408,6 @@ type PodSecurityConfig struct {
 	Audit string `json:"audit,omitempty"`
 	// Warn sets pod-security.kubernetes.io/warn (defaults to "baseline").
 	Warn string `json:"warn,omitempty"`
-}
-
-// Observability publishes where a workspace reads its monitoring data. The
-// operator only reports URLs; credentials are issued separately so the status
-// never carries a secret.
-type Observability struct {
-	// MetricsGatewayURL is the base URL of the namespace-scoped VictoriaMetrics
-	// gateway (e.g. https://metrics.example.com). Each workspace reads
-	// "<metricsGatewayURL>/ns/<namespace>/prometheus" with a scoped API key or
-	// an STS token. Empty disables the status block.
-	MetricsGatewayURL string `json:"metricsGatewayURL,omitempty"`
-	// LogsGatewayURL is the base URL of the namespace-scoped log query gateway
-	// (e.g. https://logs.example.com). Empty leaves logsURL out of status.
-	LogsGatewayURL string `json:"logsGatewayURL,omitempty"`
-	// GrafanaURL is the shared Grafana console users sign in to. Empty leaves it out.
-	GrafanaURL string `json:"grafanaURL,omitempty"`
 }
 
 // ComputeConfig configures cluster-wide Kueue queue defaults (e.g. spot-only tidal clusters)
@@ -562,12 +539,10 @@ type Config struct {
 	InstanceTypes   InstanceTypes         `json:"instanceTypes"`
 	Network         Network               `json:"network"`
 	Storage         StorageConfig         `json:"storage"`
-	Registry        RegistryConfig        `json:"registry,omitzero"`
 	Integrations    IntegrationsConfig    `json:"integrations,omitzero"`
 	Security        SecurityConfig        `json:"security,omitzero"`
 	DefaultQuota    DefaultQuota          `json:"defaultQuota,omitzero"`
 	PodSecurity     PodSecurityConfig     `json:"podSecurity"`
-	Observability   Observability         `json:"observability,omitzero"`
 	SharedResources SharedResourcesConfig `json:"sharedResources,omitzero"`
 	GPU             GPUConfig             `json:"gpu,omitzero"`
 	ResourcePool    ResourcePoolConfig    `json:"resourcePool,omitzero"`
@@ -972,16 +947,10 @@ func applyBaseDefaults(c *Config) {
 }
 
 func validateAllConfigSections(c *Config) error {
-	if err := c.Observability.normalize(); err != nil {
-		return err
-	}
 	if err := validateNetworkConfig(&c.Network); err != nil {
 		return err
 	}
 	if err := validateStorageConfig(&c.Storage); err != nil {
-		return err
-	}
-	if err := validateRegistryConfig(&c.Registry); err != nil {
 		return err
 	}
 	if err := validateSecurityConfig(&c.Security); err != nil {

@@ -8,11 +8,11 @@
 | 物理供给 | `ResourcePool` | 节点归属、污点权属同步、N+1 热备、Kueue TAS 拓扑声明（`topologyLevels`/`topologyName`）、动态可调度容量、桶化空闲槽位（`freeGPUBuckets`）与截断保护（`nodeSlotsTruncated`）；仅 Tier 0 可写 |
 | 逻辑调度 | Kueue（`Topology` / `ResourceFlavor` / `Cohort` / `ClusterQueue`） | CPU / 内存 / 多厂商 GPU 配额、分级部门 Cohort、Fair Sharing、保底与借用夺回、拓扑感知调度（TAS）、`Hold`/`HoldAndDrain` 与机会主义 Spot 借用 |
 | 租户预设 | `WorkspaceTemplate` | Tier 0 集群管理员维护的模板目录（`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`），由 `Workspace.spec.templateRef` 以 `Once`/`Continuous` 合并到租户 CR，保证同类租户默认一致（仅 Tier 0 可写） |
-| 租户边界 | `Workspace`（Composite）/ `Namespace*` | `Workspace` 全家桶编排 Namespace（含伴生 `<ns>-build` 隔离、自定义元数据、`expiresAt` 生命周期与平台共享资源同步）与子 CR；8 个 `Namespace*` 原子控制器分别负责网络、配额（含 `LimitRange`）、队列、授权、Harbor、监控发现与存储声明 |
+| 租户边界 | `Workspace`（Composite）/ `Namespace*` | `Workspace` 全家桶编排 Namespace（自定义元数据、`expiresAt` 生命周期与平台共享资源同步）与子 CR；5 个 `Namespace*` 原子控制器分别负责网络、配额（含 `LimitRange`）、队列、授权与存储声明（监控与镜像仓库/构建命名空间分别由 `scclabs/observability` 与 `scclabs/imgbuild` 承接） |
 
 设计原则：
 
-- **核心零耦合、外部与兄弟集成全按需（`integrations.*`）**。默认安装仅覆盖核心 Kubernetes 资源与 `workspace.scclabs.dev` CRD，不硬编码任何兄弟项目（`devbox`、`overlay-nri`、`metricsTenant`、`juicefsMask`）或第三方 AI 算子（`kubeflow`、`ray`、`jobset`、`lws`、`agents`）。启用任意 `integrations.*` 后，Helm Chart 自动通过 Kubernetes `ClusterRole` `aggregationRule`、`workspace-platform` ConfigMap、Webhook 规则与 VAP 统一联动；`profile=basic` 强制关闭所有可选/AI 集成。
+- **核心零耦合、外部与兄弟集成全按需（`integrations.*`）**。默认安装仅覆盖核心 Kubernetes 资源与 `workspace.scclabs.dev` CRD，不硬编码任何兄弟项目（`devbox`、`overlay-nri`、`juicefsMask`、`gatewayAPI`）或第三方 AI 算子（`kubeflow`、`ray`、`jobset`、`lws`、`agents`）。启用任意 `integrations.*` 后，Helm Chart 自动通过 Kubernetes `ClusterRole` `aggregationRule`、`workspace-platform` ConfigMap、Webhook 规则与 VAP 统一联动；`profile=basic` 强制关闭所有可选/AI 集成。多租户监控（`scclabs/observability`）与镜像仓库/伴生 `<ns>-build` 构建命名空间（`scclabs/imgbuild`）作为独立仓库解耦部署。
 - **计算配额只由 Kueue 管**（`profile=ai`）。Operator 默认不创建 `LimitRange`（仅当 `quota.limitRange` 显式配置时投影 `LimitRange/namespace-limits`），默认 `ResourceQuota` 中不出现 `cpu` / `memory` / `nvidia.com/gpu`（在 `profile=basic` 或 `Optional` 模式下可通过 `quota.maxCPU` / `maxMemory` / `maxGPUs` 显式限制）。
 - **节点上下线归外部，动态容量自动收敛**。外部潮汐控制器直接执行节点 `cordon`/`drain`/上下线或打 `workspace.scclabs.dev/node-warming` 污点；`ResourcePool` 与 `CohortProjectionReconciler` 只统计 Ready 且未 Cordon/未预热的节点，自动更新根 Cohort `root-gpu-pool` 的弹性容量。
 - **租户策略不依赖 Webhook，且 Webhook 零 CRD 查询**。`suspend`、`resourcePools`、`storagePools` 全部由 `ResourceQuota` 与 Kueue 对象强制执行；`PodMutator`（拦截 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`）与 `WorkloadMutator` 仅读取目标 Namespace 标签完成注入，并通过 K8s 1.30+ CEL `matchConditions`（`not-deleting`、`skip-noop-update`）过滤删除与无变化更新；安全底线由 `ValidatingAdmissionPolicy`（VAP）兜底。
@@ -33,8 +33,8 @@ NamespaceQueue ─────────────────────�
 
 WorkspaceTemplate (Tier 0) ──► Workspace.spec.templateRef (Once|Continuous) ──► 合并 defaults 到 Workspace
 Workspace (Composite) ──► WorkspaceReconciler
-                            ├─► Namespace (+ 独立隔离的 <ns>-build [build-for=<ws>]) / namespaceMetadata / expiresAt / PSA / 平台 RBAC
-                            ├─► SharedResources 同步 (ConfigMap / 带 shareable=true 的 Secret) + Harbor Project
+                            ├─► Namespace / namespaceMetadata / expiresAt / PSA / 平台 RBAC
+                            ├─► SharedResources 同步 (ConfigMap / 带 shareable=true 的 Secret，委托 NamespaceSync)
                             ├─► NamespaceNetwork (OwnerRef=Workspace) ──► NamespaceNetworkReconciler ──► NetworkPolicy(+Cilium+MNP) + egressProfiles/injectProxy
                             ├─► NamespaceQuota   (OwnerRef=Workspace, 始终创建) ──► NamespaceQuotaReconciler ──► 可选 ResourceQuota (+LimitRange)
                             ├─► NamespaceQueue   (OwnerRef=Workspace) ──► NamespaceQueueReconciler   ──► LocalQueue + ClusterQueue + schedules
@@ -46,8 +46,6 @@ Workspace (Composite) ──► WorkspaceReconciler
   NamespaceQuota         ──► ResourceQuota（空上限时省略/清理内部 ResourceQuota）+ 可选 LimitRange/namespace-limits
   NamespaceQueue         ──► LocalQueue + ClusterQueue（嵌入 WorkspaceComputeSpec，同步 instanceTypePolicy）+ NS 标签
   NamespaceAccess        ──► workspace-accounts/wsn-* SA 或 OIDC User/Group RoleBinding（支持 expiresAt 自动过期）
-  NamespaceRegistry      ──► 本 NS Harbor pull/push Secret + default SA 挂载
-  NamespaceObservability ──► 端点发现 +（仅当 integrations.metricsTenant=true 且 CRD 存在时）投影 MetricsTenant
   NamespaceStorage       ──► 存储池白名单 + volumes[] PVC + sharedDatasets[] 只读共享数据集
 ```
 
@@ -60,13 +58,11 @@ Workspace (Composite) ──► WorkspaceReconciler
 | `NodeHardwareProbeReconciler` | 识别 NVIDIA（`nvidia.com/gpu`）、平台 `gpu.resourceNames` 配置项及通用 `*/gpu` / `huawei.com/Ascend*` 加速卡；写入归一化标签（`gpu-model`、`rdma`）；为未显式归池节点合成 `elastic-<family>` 池；扣除系统预留后生成切片 `InstanceType`；Leader 启动时创建 4 个平台 `PriorityClass` |
 | `ResourcePoolReconciler` | 按 `spec.nodeSelector` 匹配节点；通过节点注解 `workspace.scclabs.dev/managed-pool-taints` 与 Finalizer 管理污点权属；统计 `freeGPUBuckets`、有界 `nodeSlots`（超限时置 `nodeSlotsTruncated: true`）、`hotSpareGPU`、`reclaimableSpotGPU` 并上报 Prometheus 指标与事件 |
 | `CohortProjectionReconciler` | 聚合节点、池与所有 `NamespaceQueue` 的保底，校验 N+1 不变量，投影单层 `ResourceFlavor`（`<family>`，关联可选 TAS `Topology`）、唯一根 Cohort `root-gpu-pool` 以及受管部门中间 Cohort（`workspace.scclabs.dev/cohort-managed`） |
-| `WorkspaceReconciler` | Composite 全家桶控制器：维护租户 Namespace 与隔离的 `<ns>-build`（标记 `workspace.scclabs.dev/build-for=<ws>` 而非 `workspace.scclabs.dev/name`）、同步平台 `sharedResources`（所有 Secret 须带 `shareable=true`）、始终下发并聚合 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue`（及可选 `NamespaceAccess`）子 CR、编排 Harbor 项目与凭据 |
+| `WorkspaceReconciler` | Composite 全家桶控制器：维护租户 Namespace、同步平台 `sharedResources`（所有 Secret 须带 `shareable=true`），并下发/聚合 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue`（及可选 `NamespaceAccess` / `NamespaceStorage`）子 CR |
 | `NamespaceNetworkReconciler` | 为同名 Namespace 渲染双栈 IPv4/IPv6 `NetworkPolicy`（`namespace-network`，`Dedicated` 模式通过 `gateway.dedicatedWorkspaceLabel` / `dedicatedNamespaceLabel` 实施严格 `NamespaceSelector` 隔离）、`CiliumNetworkPolicy`（`namespace-network-egress`）与可选 `MultiNetworkPolicy`（`namespace-roce-isolation`），维护 `network-isolated=true` 标签 |
 | `NamespaceQuotaReconciler` | 为同名 Namespace 渲染 `ResourceQuota`（`namespace-quota`，全部配额与 `suspend`/`storagePools`/`defaultQuota` 均为空时省略或清理内部 `ResourceQuota`）与可选 `LimitRange`（`namespace-limits`） |
 | `NamespaceQueueReconciler` | 为同名 Namespace 投影 Kueue `LocalQueue` / `ClusterQueue`（嵌入 `WorkspaceComputeSpec`，含多厂商 GPU 配额、`cohort`、`fairSharingWeight`、`suspendPolicy`），同步 `webhook-mutate`、`kueue-managed`、`default-queue`、`default-instance-type`、`max-exec-time-ondemand`/`spot` 与 `instance-type-policy` 标签 |
 | `NamespaceAccessReconciler` | 为已开放授权（`access-enabled=true` 或 Workspace 托管）的 Namespace 管理 `wsn-<ns>-<subject>` Tier 2 账号及 OIDC `User`/`Group` `RoleBinding`（禁止 `system:*` 与 `kubeadm:*` 主体），支持 `expiresAt` TTL 到期自动撤销与 `revokeNonce` UID 轮换吊销 |
-| `NamespaceRegistryReconciler` | 在非保留租户 Namespace 内以单例 `default` 自助开通同名 Harbor 项目与拉取凭据（仅写本 Namespace），上报 robot 过期时间戳与轮换失败指标 |
-| `NamespaceObservabilityReconciler` | 在非保留租户 Namespace 内以单例 `default` 发布本 Namespace 专属 Prometheus / Logs / Grafana URL；仅当 `integrations.metricsTenant` 开启且集群安装 `obs.scclabs.dev/v1alpha1` `MetricsTenant` CRD 时投影 `MetricsTenant` |
 | `NamespaceStorageReconciler` | 为同名 Namespace 渲染 `storagePools` 白名单、`volumes[]` PVC 与 `sharedDatasets[]` 只读共享数据集；拒绝保留/系统 Namespace，观测容量与绑定状态 |
 | `IdleReaper`（可选，`--enable-idle-reaper`） | 周期性扫描租户工作空间，按 `compute.idlePolicy.gracePeriod` 判定闲置并暂停/削减队列，记录 `workspace_idle_reaper_actions_total` 指标与事件 |
 | `PodMutator` / `WorkloadMutator`（可选） | `--enable-webhook` 且启用 `workspace` 或 `queue` 控制器时注册 `/mutate--v1-pod`（拦截 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`）与 `/mutate-workload`（带 `not-deleting`/`skip-noop-update` CEL 过滤）：基于目标 Namespace 标签完成默认队列、规格资源、最大执行时长、受控 MIG、可选 CSI 掩码与 RDMA 注入 |
@@ -75,31 +71,32 @@ Workspace (Composite) ──► WorkspaceReconciler
 
 ### 存量 Namespace 模块化与全控制器保留命名空间防护
 
-API 组 `workspace.scclabs.dev/v1alpha1` 提供 7 个模块化 `Namespace*` CRD（`NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue`、`NamespaceAccess`、`NamespaceRegistry`、`NamespaceObservability`、`NamespaceStorage`），既可独立挂载到已有业务 Namespace，也可作为 `Workspace` 的底层执行单元：
+API 组 `workspace.scclabs.dev/v1alpha1` 提供 5 个模块化 `Namespace*` CRD（`NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue`、`NamespaceAccess`、`NamespaceStorage`），既可独立挂载到已有业务 Namespace，也可作为 `Workspace` 的底层执行单元：
 
 - **非侵入默认**：不修改 `default` SA、不修改 PSA 标签；独立 `NamespaceQueue` 在目标 Namespace 未显式配置 `instance-type-policy` 时默认写入 `Optional`，避免拦截存量原生负载。
-- **全控制器一致的保留/系统 Namespace 防护**（覆盖全部 7 个控制器：`NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue`、`NamespaceAccess`、`NamespaceRegistry`、`NamespaceObservability`、`NamespaceStorage`）：
-  1. **1:1 同名映射 / 单例校验**：4 个集群级 `Namespace*` CRD 的 `metadata.name` 即目标 Namespace 名；2 个命名空间级单例（`NamespaceRegistry`、`NamespaceObservability`）强制 `metadata.name == "default"` 并校验其所在 `metadata.namespace`。
-  2. **保留/系统 Namespace 统一拒绝**：所有 7 个控制器均拒绝操作 `default`、`kube-*`、`*-build` 伴生命名空间、平台/身份 Namespace、`cert-manager`、`cilium-secrets`、已启用的受信任控制器命名空间（如 `kueue-system` 及启用对应集成时的 `devbox-system` 等），以及 `workspace-platform` 中配置的 `network.reservedNamespaces` / `dnsNamespace` / `sandboxNamespace` / `systemNamespaces` / `allowedEgressNamespaces` / `gateway.namespace`，命中后置 `Ready=False (ReservedNamespace)`；同时 `modular-scope-policy` VAP 在准入层拦截 Tier 1 越权创建。
+- **全控制器一致的保留/系统 Namespace 防护**（覆盖全部 5 个控制器：`NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue`、`NamespaceAccess`、`NamespaceStorage`）：
+  1. **1:1 同名映射**：5 个集群级 `Namespace*` CRD 的 `metadata.name` 即目标 Namespace 名。
+  2. **保留/系统 Namespace 统一拒绝**：所有 5 个控制器均拒绝操作 `default`、`kube-*`、`*-build` 伴生命名空间、平台/身份 Namespace、`cert-manager`、`cilium-secrets`、已启用的受信任控制器命名空间（如 `kueue-system` 及启用对应集成时的 `devbox-system` 等），以及 `workspace-platform` 中配置的 `network.reservedNamespaces` / `dnsNamespace` / `sandboxNamespace` / `systemNamespaces` / `allowedEgressNamespaces` / `gateway.namespace`，命中后置 `Ready=False (ReservedNamespace)`；同时 `modular-scope-policy` VAP 在准入层拦截 Tier 1 越权创建。
   3. **不接管 Namespace 生命周期**：目标 Namespace 不存在或 `Terminating` 时置 `Ready=False (NamespaceNotFound)`；从不创建或删除 Namespace。
-  4. **Composite 所有权与无损解绑**：`Workspace` 始终下发 `NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue`（以及配置 `spec.access` 时的 `NamespaceAccess`）子 CR 并携带 `Controller: true` 的 `OwnerReference`；未开启 `adoptExistingNamespace` 时遇到同名独立子 CR 进入 `Ready=False (ChildConflict)`；开启 `adoptExistingNamespace: true` 纳管时标记 `workspace.scclabs.dev/pre-existing: "true"`，删除 `Workspace` 时仅摘除 `OwnerReference` 无损交还独立管理。
+  4. **Composite 所有权与无损解绑**：`Workspace` 始终下发 `NamespaceNetwork`、`NamespaceQuota`、`NamespaceQueue`（以及配置 `spec.access`/`spec.storage` 时的 `NamespaceAccess`/`NamespaceStorage`）子 CR 并携带 `Controller: true` 的 `OwnerReference`；未开启 `adoptExistingNamespace` 时遇到同名独立子 CR 进入 `Ready=False (ChildConflict)`；开启 `adoptExistingNamespace: true` 纳管时标记 `workspace.scclabs.dev/pre-existing: "true"`，删除 `Workspace` 时仅摘除 `OwnerReference` 无损交还独立管理。
 
-### `<ns>-build` 伴生构建命名空间隔离
+### `<ns>-build` 伴生构建命名空间豁免与兄弟仓库边界
 
-`Workspace` 为镜像构建流程创建的伴生 `<ns>-build` 命名空间与租户运行命名空间严格隔离：
+镜像仓库项目与伴生 `<ns>-build` 构建命名空间的生命周期由 `scclabs/imgbuild` 管理，多租户监控凭据由 `scclabs/observability` 管理。`workspace` 在准入与命名层保留清晰边界：
 
-- `<ns>-build` 携带专属归属标签 `workspace.scclabs.dev/build-for: <ws>`，**不再携带** `workspace.scclabs.dev/name`（避免误落入面向租户 Namespace 的 legacy VAP / Webhook 选择器）；
-- 所有租户 VAP 的 `not-build-namespace` 条件同时排除携带 `workspace.scclabs.dev/build-for` 的命名空间与遗留 `*-build` 命名空间；
-- Tier 1 `platform-rb-scope-policy` 明确禁止在 `endsWith('-build')` 或带 `workspace.scclabs.dev/build-for` 标签的命名空间内创建/修改/删除 `RoleBinding`，防止 Tier 1 越权读取 `<ns>-build` 中的 Harbor 推送凭据。
+- `Workspace` 名称与 `spec.namespace` 禁止以 `-build` 结尾，保留/系统 Namespace 校验统一拒绝 `*-build`；
+- 所有租户 VAP 的 `not-build-namespace` 条件统一跳过 `endsWith('-build')` 命名空间，避免误拦截 `imgbuild` 的构建负载；
+- Tier 1 `platform-rb-scope-policy` 明确禁止在 `endsWith('-build')` 命名空间内创建/修改/删除 `RoleBinding`；
+- `secret-policy` 通过 `admissionPolicy.protectedManagedBy`（默认 `["workspace", "imgbuild", "observability"]`）与 `admissionPolicy.reservedSecretNames`（默认 `["imgbuild-registry-pull", "observability-credentials", "observability-grafana-login"]`）保护兄弟组件凭据，并通过 `trustedServiceAccountPrefixes` 放行对应系统控制器。
 
 ### 解耦集成架构（`integrations.*`）
 
-- **默认零耦合**：核心 Chart 默认将全部 9 个 `integrations.*` 开关设为 `false`，仅安装核心 Kubernetes 工作负载规则、核心租户安全 VAP 与最小 RBAC，无任何第三方 CRD 依赖或兄弟项目硬编码；
+- **默认零耦合**：核心 Chart 默认将全部 `integrations.*` 开关设为 `false`，仅安装核心 Kubernetes 工作负载规则、核心租户安全 VAP 与最小 RBAC，无任何第三方 CRD 依赖或兄弟项目硬编码；
 - **声明式按需开启**：每个集成开关同时联动 4 层：
   1. **聚合 RBAC**：安装带 `workspace.scclabs.dev/aggregate-to-{admin,edit,view,external-runner,catalog-viewer}: "true"` 标签的独立 `ClusterRole`；
   2. **Webhook 与 `manager-role`**：仅在对应开关开启时为第三方 CRD 添加 Webhook 规则与只读 `get` 权限；
   3. **VAP 规则**：按需启用 `devbox-policy` / `devbox-image-policy`、`overlay.nri.scclabs.dev/*`、`workspace-jfs-mask` 及第三方工作负载队列规则，并自动将对应控制器命名空间加入 `trustedControllerNamespaces`；
-  4. **`workspace-platform` ConfigMap**：同步写入 `integrations.{devbox,overlayNRI,metricsTenant}`、`storage.csiConfigMasks` 与 `security.trustedControllerNamespaces`，确保控制器/Webhook 运行时与 Helm 清单一致。
+  4. **`workspace-platform` ConfigMap**：同步写入 `integrations.{devbox,overlayNRI,gatewayAPI}`、`storage.csiConfigMasks` 与 `security.trustedControllerNamespaces`，确保控制器/Webhook 运行时与 Helm 清单一致。
 
 ## 横向分片、模板合并与健康探测
 

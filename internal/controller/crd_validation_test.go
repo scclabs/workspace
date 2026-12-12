@@ -216,74 +216,6 @@ var _ = Describe("ResourcePool CRD validation", func() {
 	})
 })
 
-var _ = Describe("Workspace registry CRD validation", func() {
-	workspaceObject := func(name string, registry map[string]any) *unstructured.Unstructured {
-		spec := map[string]any{}
-		if registry != nil {
-			spec["registry"] = registry
-		}
-		return &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "Workspace",
-			"metadata":   map[string]any{"name": name},
-			"spec":       spec,
-		}}
-	}
-
-	It("rejects the reserved project name library", func() {
-		err := k8sClient.Create(ctx, workspaceObject("cel-reg-library", map[string]any{"project": "library"}))
-		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "got %v", err)
-	})
-
-	It("keeps spec.registry.project immutable, including set-after-create and removal", func() {
-		updateUnstructured := func(name string, mutate func(u *unstructured.Unstructured)) error {
-			var err error
-			for range 10 {
-				cur := &unstructured.Unstructured{}
-				cur.SetAPIVersion("workspace.scclabs.dev/v1alpha1")
-				cur.SetKind("Workspace")
-				if gErr := k8sClient.Get(ctx, types.NamespacedName{Name: name}, cur); gErr != nil {
-					return gErr
-				}
-				mutate(cur)
-				err = k8sClient.Update(ctx, cur)
-				if !apierrors.IsConflict(err) {
-					return err
-				}
-			}
-			return err
-		}
-
-		ws := workspaceObject("cel-reg-immutable", nil)
-		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ws) })
-
-		err := updateUnstructured("cel-reg-immutable", func(u *unstructured.Unstructured) {
-			Expect(unstructured.SetNestedField(u.Object, "late-project", "spec", "registry", "project")).To(Succeed())
-		})
-		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "setting project after create: %v", err)
-
-		pinned := workspaceObject("cel-reg-pinned", map[string]any{"project": "pinned-project"})
-		Expect(k8sClient.Create(ctx, pinned)).To(Succeed())
-		DeferCleanup(func() { _ = k8sClient.Delete(ctx, pinned) })
-
-		err = updateUnstructured("cel-reg-pinned", func(u *unstructured.Unstructured) {
-			Expect(unstructured.SetNestedField(u.Object, "other-project", "spec", "registry", "project")).To(Succeed())
-		})
-		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "mutating project: %v", err)
-
-		err = updateUnstructured("cel-reg-pinned", func(u *unstructured.Unstructured) {
-			unstructured.RemoveNestedField(u.Object, "spec", "registry")
-		})
-		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "removing registry: %v", err)
-
-		err = updateUnstructured("cel-reg-pinned", func(u *unstructured.Unstructured) {
-			Expect(unstructured.SetNestedField(u.Object, true, "spec", "registry", "allowAdopt")).To(Succeed())
-		})
-		Expect(err).NotTo(HaveOccurred())
-	})
-})
-
 var _ = Describe("Modular Namespace CRD CEL validation", func() {
 	It("validates NamespaceNetwork gatewayAccessMode and DenyAll rules", func() {
 		ded := &unstructured.Unstructured{Object: map[string]any{
@@ -363,15 +295,6 @@ var _ = Describe("Modular Namespace CRD CEL validation", func() {
 			g.Expect(apierrors.IsConflict(err)).To(BeFalse())
 			g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected CEL Invalid error, got %v", err)
 		}).Should(Succeed())
-	})
-
-	It("enforces singleton name 'default' on NamespaceRegistry", func() {
-		badReg := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "workspace.scclabs.dev/v1alpha1",
-			"kind":       "NamespaceRegistry",
-			"metadata":   map[string]any{"name": "not-default", "namespace": configNamespace},
-		}}
-		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, badReg))).To(BeTrue())
 	})
 
 	It("keeps Workspace spec.adoptExistingNamespace immutable", func() {

@@ -138,7 +138,7 @@ Opt-in integration toggle helper (null-safe under --reuse-values).
 profile=basic forces all optional/AI integrations off cleanly.
 Input dict:
   - name: integration key under .Values.integrations (e.g. "devbox", "overlayNRI", "juicefsMask",
-          "metricsTenant", "kubeflow", "ray", "jobset", "lws", "agents")
+          "gatewayAPI", "kubeflow", "ray", "jobset", "lws", "agents")
   - context: root template context
 */}}
 {{- define "workspace.integrationEnabled" -}}
@@ -392,7 +392,7 @@ true
 
 {{- define "workspace.controllersCSV" -}}
 {{- $enabled := list -}}
-{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "access" "registry" "storage" "sync" -}}
+{{- range $name := list "workspace" "resourcepool" "network" "quota" "queue" "access" "storage" "sync" -}}
 {{-   if eq (include "workspace.controllerEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}
@@ -451,6 +451,27 @@ true
 {{- $imgPol := (.Values.admissionPolicy | default dict).imagePolicy | default dict -}}
 {{- $regs := $imgPol.allowedRegistries | default list -}}
 {{- include "workspace.celStringList" (dict "items" $regs "field" "admissionPolicy.imagePolicy.allowedRegistries") -}}
+{{- end }}
+
+{{- define "workspace.protectedManagedByCEL" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $items := list "workspace" "imgbuild" "observability" -}}
+{{- if and (hasKey $adm "protectedManagedBy") (not (kindIs "invalid" $adm.protectedManagedBy)) -}}
+{{-   $items = $adm.protectedManagedBy -}}
+{{- end -}}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
+{{-   $items = append $items "devbox" -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.protectedManagedBy") -}}
+{{- end }}
+
+{{- define "workspace.reservedSecretNamesCEL" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $items := list "imgbuild-registry-pull" "observability-credentials" "observability-grafana-login" -}}
+{{- if and (hasKey $adm "reservedSecretNames") (not (kindIs "invalid" $adm.reservedSecretNames)) -}}
+{{-   $items = $adm.reservedSecretNames -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.reservedSecretNames") -}}
 {{- end }}
 
 {{/*

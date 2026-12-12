@@ -42,7 +42,6 @@ const (
 	NameQuota        = "quota"
 	NameQueue        = "queue"
 	NameAccess       = "access"
-	NameRegistry     = "registry"
 	NameStorage      = "storage"
 	NameSync         = "sync"
 
@@ -59,7 +58,6 @@ var allControllerNames = []string{
 	NameQuota,
 	NameQueue,
 	NameAccess,
-	NameRegistry,
 	NameStorage,
 	NameSync,
 }
@@ -136,7 +134,7 @@ func unstructuredCacheKey(gvk schema.GroupVersionKind) *unstructured.Unstructure
 // BuildManagerCacheOptions constructs the controller-runtime cache options with
 // apiserver-side label/field selectors and memory-shrinking object transforms for
 // all enabled controllers. Secret .Data is intentionally never stripped so
-// managed registry credentials and platform sharedResources remain intact.
+// platform sharedResources remain intact.
 func BuildManagerCacheOptions(
 	enabledControllers map[string]bool,
 	enableKueue bool,
@@ -174,8 +172,8 @@ func BuildManagerCacheOptions(
 		// Only operator-projected claims are watched; tenant claims stay out of the cache.
 		byObject[&corev1.PersistentVolumeClaim{}] = managed
 	}
-	if enabledControllers[NameRegistry] || enabledControllers[NameWorkspace] || enabledControllers[NameSync] {
-		// Keep Secret .Data untouched for managed registry credentials and mirroring;
+	if enabledControllers[NameWorkspace] || enabledControllers[NameSync] {
+		// Keep Secret .Data untouched for platform sharedResources mirroring;
 		// platformNamespace source secrets are read via APIReader or platform cache without stripping.
 		byObject[&corev1.Secret{}] = managed
 	}

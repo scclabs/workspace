@@ -6,7 +6,7 @@ metadata:
     {{- if .Values.crd.keep }}
     "helm.sh/resource-policy": keep
     {{- end }}
-    controller-gen.kubebuilder.io/version: v0.19.0
+    controller-gen.kubebuilder.io/version: v0.22.0
   name: workspaces.workspace.scclabs.dev
 spec:
   group: workspace.scclabs.dev
@@ -394,18 +394,18 @@ spec:
                 x-kubernetes-validations:
                 - message: namespaceMetadata.labels must not use reserved workspace,
                     pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev,
-                    or gateway.scclabs.dev keys
+                    imgbuild.scclabs.dev, or gateway.scclabs.dev keys
                   rule: '!has(self.labels) || self.labels.all(k, !k.startsWith(''workspace.scclabs.dev/'')
                     && !k.contains(''.workspace.scclabs.dev/'') && !k.contains(''kubernetes.io/'')
                     && !k.contains(''k8s.io/'') && !k.startsWith(''obs.scclabs.dev/'')
-                    && !k.startsWith(''gateway.scclabs.dev/''))'
+                    && !k.startsWith(''imgbuild.scclabs.dev/'') && !k.startsWith(''gateway.scclabs.dev/''))'
                 - message: namespaceMetadata.annotations must not use reserved workspace,
                     pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev,
-                    or gateway.scclabs.dev keys
+                    imgbuild.scclabs.dev, or gateway.scclabs.dev keys
                   rule: '!has(self.annotations) || self.annotations.all(k, !k.startsWith(''workspace.scclabs.dev/'')
                     && !k.contains(''.workspace.scclabs.dev/'') && !k.contains(''kubernetes.io/'')
                     && !k.contains(''k8s.io/'') && !k.startsWith(''obs.scclabs.dev/'')
-                    && !k.startsWith(''gateway.scclabs.dev/''))'
+                    && !k.startsWith(''imgbuild.scclabs.dev/'') && !k.startsWith(''gateway.scclabs.dev/''))'
               network:
                 description: network configures isolation, egress, and gateway access.
                 properties:
@@ -659,61 +659,6 @@ spec:
                   rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
                 - message: quota.maxMemory must be greater than zero
                   rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
-              registry:
-                description: registry configures Harbor project provisioning, storage
-                  quota, and ownership policy.
-                properties:
-                  allowAdopt:
-                    description: |-
-                      allowAdopt permits binding to an existing Harbor project that does not carry
-                      this workspace's ownership label. An unlabelled project is claimed; a project
-                      owned by another workspace/cluster is shared without relabelling (its owner
-                      keeps control of quota and deletion).
-                    type: boolean
-                  deletionPolicy:
-                    default: Retain
-                    description: |-
-                      deletionPolicy controls whether deleting the Workspace also deletes the
-                      Harbor project. Delete only removes an empty project owned by this
-                      workspace; a non-empty or shared project is always retained. Defaults to Retain.
-                    enum:
-                    - Retain
-                    - Delete
-                    type: string
-                  enabled:
-                    description: |-
-                      enabled toggles Harbor project and credential provisioning for this workspace.
-                      Defaults to true when the operator is configured with --harbor-url.
-                    type: boolean
-                  oidcAdminGroup:
-                    description: |-
-                      oidcAdminGroup optionally names a Harbor OIDC user group to grant ProjectAdmin
-                      access on this workspace's Harbor project.
-                    maxLength: 255
-                    type: string
-                  project:
-                    description: |-
-                      project explicitly overrides the Harbor project name.
-                      Empty defaults to the operator projectPrefix + status.namespace (1:1 namespace name by default).
-                      Immutable once set or left empty.
-                    maxLength: 255
-                    minLength: 2
-                    pattern: ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$
-                    type: string
-                    x-kubernetes-validations:
-                    - message: spec.registry.project must not use the reserved name
-                        library
-                      rule: self != 'library'
-                  storageQuota:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    description: |-
-                      storageQuota caps Harbor project storage usage (e.g. "200Gi").
-                      Empty uses the operator default (--harbor-storage-quota-bytes).
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                type: object
               resourcePools:
                 description: |-
                   resourcePools lists physical ResourcePool names this workspace may explicitly target
@@ -817,18 +762,14 @@ spec:
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                           type: string
                         reclaimPolicy:
-                          allOf:
-                          - enum:
-                            - Retain
-                            - Delete
-                          - enum:
-                            - Retain
-                            - Delete
                           default: Retain
                           description: |-
                             reclaimPolicy decides what happens to this volume when the volume entry or the
                             NamespaceStorage is removed: Retain (default) detaches and keeps the PVC,
                             Delete removes the PVC.
+                          enum:
+                          - Retain
+                          - Delete
                           type: string
                         size:
                           anyOf:
@@ -921,10 +862,6 @@ spec:
             - message: spec.namespace is immutable
               rule: has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__)
                 || oldSelf.__namespace__ == self.__namespace__)
-            - message: spec.registry.project is immutable
-              rule: (!has(oldSelf.registry) || !has(oldSelf.registry.project)) ==
-                (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry)
-                || !has(self.registry.project) || oldSelf.registry.project == self.registry.project)
             - message: spec.adoptExistingNamespace is immutable
               rule: '(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace)
                 == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)'
@@ -1030,41 +967,6 @@ spec:
               namespace:
                 description: namespace backing the workspace.
                 type: string
-              observability:
-                description: |-
-                  observability reports the workspace's monitoring endpoints when the
-                  platform config publishes them.
-                properties:
-                  credentialsSecret:
-                    description: |-
-                      credentialsSecret is the Secret name in the workspace namespace holding
-                      Basic Auth and Bearer credentials issued by the observability operator.
-                    type: string
-                  grafanaLoginSecret:
-                    description: |-
-                      grafanaLoginSecret is the Secret name holding local Grafana login credentials
-                      when local-user provisioning is enabled on the observability operator.
-                    type: string
-                  grafanaOrgID:
-                    description: grafanaOrgID is the dedicated Grafana Organization
-                      ID for this namespace.
-                    format: int64
-                    type: integer
-                  grafanaURL:
-                    description: grafanaURL is the shared Grafana console (with ?orgId=
-                      when provisioned).
-                    type: string
-                  logsURL:
-                    description: |-
-                      logsURL is the namespace-scoped log query endpoint published when
-                      platform observability.logsGatewayURL is configured.
-                    type: string
-                  metricsURL:
-                    description: |-
-                      metricsURL is the Prometheus-compatible query endpoint scoped to this
-                      workspace namespace; add it to Grafana as a Prometheus data source.
-                    type: string
-                type: object
               observedGeneration:
                 format: int64
                 type: integer
@@ -1101,53 +1003,6 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
-              registry:
-                description: registry reports non-sensitive Harbor project connection
-                  details and state.
-                properties:
-                  apiURL:
-                    description: apiURL is the Harbor v2 REST API base URL for this
-                      project.
-                    type: string
-                  consoleURL:
-                    description: consoleURL is the direct Harbor Web UI URL for this
-                      project.
-                    type: string
-                  message:
-                    description: message explains conflict or error states.
-                    type: string
-                  ociPrefix:
-                    description: ociPrefix is the full OCI image prefix for this workspace
-                      (e.g. "registry.example.com/team-a").
-                    type: string
-                  phase:
-                    description: phase is Ready | Conflict | Error | Disabled.
-                    type: string
-                  project:
-                    description: project is the Harbor project name backing this workspace.
-                    type: string
-                  projectID:
-                    description: projectID is Harbor's numeric project identifier.
-                    format: int64
-                    type: integer
-                  publicOciPrefix:
-                    description: publicOciPrefix is the OCI image prefix for shared
-                      platform public images (e.g. "registry.example.com/library").
-                    type: string
-                  pullSecret:
-                    description: pullSecret is the Secret name injected into the workspace
-                      namespace and default ServiceAccount.
-                    type: string
-                  pushSecret:
-                    description: pushSecret is the Secret name provisioned in the
-                      companion build namespace (<ns>-build).
-                    type: string
-                  storageQuotaBytes:
-                    description: storageQuotaBytes is the effective Harbor storage
-                      quota in bytes (-1 means unlimited).
-                    format: int64
-                    type: integer
-                type: object
             type: object
         required:
         - spec

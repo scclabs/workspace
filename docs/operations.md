@@ -28,15 +28,12 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `workspace_queue_allocated_gpus` | Gauge | `namespace`, `family`, `queue_class` | 各 Namespace 按硬件族与队列等级（`OnDemand`/`Spot`）统计的活跃 GPU 占用（Showback） |
 | `workspace_queue_ready` | Gauge | `namespace` | `NamespaceQueue` 就绪状态（`1` / `0`） |
 | `workspace_queue_suspended` | Gauge | `namespace` | `NamespaceQueue` 暂停状态（`1` 暂停 / `0` 活跃） |
-| `workspace_registry_robot_expiry_seconds` | Gauge | `namespace`, `secret` | Harbor 托管 robot 凭据的剩余有效秒数（按最近一次协调计算，适合直接展示） |
-| `workspace_registry_robot_expiry_timestamp_seconds` | Gauge | `namespace`, `secret` | Harbor 托管 robot 凭据的过期 Unix 时间戳（秒），避免未重协调期间剩余时间指标失真 |
-| `workspace_registry_rotation_failures_total` | Counter | `namespace`, `secret` | Harbor 托管 robot 凭据轮换失败累计次数 |
 | `workspace_webhook_admissions_total` | Counter | `webhook`, `result`, `reason` | 准入 Webhook 决策累计计数（按 webhook、结果与原因分类） |
 | `workspace_modular_ready` | Gauge | `kind`, `name` | 模块化 `Namespace*` CR 就绪状态（`1` / `0`） |
 
 ## 内置 `PrometheusRule` 告警
 
-启用 `prometheus.rules.enabled=true`（需安装 Prometheus Operator `monitoring.coreos.com/v1` CRD）会渲染 `<fullname>-alerts` `PrometheusRule`，包含以下 10 条内置告警：
+启用 `prometheus.rules.enabled=true`（需安装 Prometheus Operator `monitoring.coreos.com/v1` CRD）会渲染 `<fullname>-alerts` `PrometheusRule`，包含以下内置告警：
 
 | 告警名 | 表达式 | 持续时长 | 级别 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -44,12 +41,9 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `WorkspaceCohortDegraded` | `workspace_cohort_phase{phase="Degraded"} == 1` | `10m` | `warning` | 根 Cohort 可调度 GPU 低于保底 + N+1 热备 |
 | `WorkspaceNotReady` | `workspace_ready == 0` | `15m` | `warning` | 某 `Workspace` 持续未就绪 |
 | `WorkspaceModularResourceNotReady` | `workspace_modular_ready == 0` | `15m` | `warning` | 某模块化 `Namespace*` CR 持续未就绪 |
-| `WorkspaceHarborRobotExpiringSoon` | `(workspace_registry_robot_expiry_timestamp_seconds - time()) < <robotExpiryWarningSeconds>` | `15m` | `warning` | Harbor robot 距离过期剩余时间低于阈值（默认 `172800` 秒 / 48h，按 `namespace`/`secret` 标签标识） |
-| `WorkspaceHarborRotationFailures` | `increase(workspace_registry_rotation_failures_total[15m]) > 0` | 立即 | `warning` | 15 分钟内出现 Harbor robot 轮换失败 |
 | `WorkspaceWebhookDenialSpike` | `rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1` | `5m` | `warning` | 准入 Webhook 拒绝速率持续超过 1 req/s |
 | `WorkspaceExpiredRetentionElapsed` | `workspace_expired{stage="retention_expired"} == 1` | `15m` | `warning` | Workspace 已过到期后的保留宽限期（`spec.lifecycle.gracePeriodAfterExpiry`），数据可安排复核或清理 |
 | `WorkspaceResourcePoolUnhealthyNodes` | `workspace_resourcepool_unhealthy_nodes > 0` | `10m` | `warning` | ResourcePool 内存在硬件不健康节点，已从可调度容量中排除 |
-| `WorkspaceBudgetExceeded` | `workspace_budget_utilization_ratio >= 1` | `5m` | `warning` | Workspace 已达或超过 `spec.billing.budget.limitGPUHours` 预算 |
 
 ## 大规模集群性能与运行时调优
 
@@ -74,7 +68,7 @@ Chart 默认配置已面向千节点 / 数百租户规模完成调优：
 
 - `Workspace` / `NamespaceQueue`：队列投影、暂停/恢复（`Hold` / `HoldAndDrain`）、到期自动暂停（`Expired`）、子 CR 冲突（`ChildConflict`）与共享资源同步异常。
 - `ResourcePool` / Cohort：节点容量变化、热备不足降级（`Degraded`）与保底超卖（`Oversubscribed`）。
-- `NamespaceAccess` / `NamespaceRegistry`：主体过期撤销（`Expired`）、UID 轮换吊销、Harbor 项目冲突与 robot 轮换成功/失败。
+- `NamespaceAccess`：主体过期撤销（`Expired`）、UID 轮换吊销。
 
 ```bash
 kubectl describe ws team-llm
@@ -85,9 +79,9 @@ kubectl get events --field-selector involvedObject.kind=Workspace --sort-by='.la
 
 ```bash
 kubectl ws doctor                           # 集群只读健康诊断（Manager/CRD/API/平台配置/Cohort/WS/RP）
-kubectl ws doctor team-llm                  # 单个 Workspace 诊断（NS/治理标签/子 CR/队列/Harbor 拉取凭据）
+kubectl ws doctor team-llm                  # 单个 Workspace 诊断（NS/治理标签/子 CR/队列）
 kubectl ws capacity                         # 集群各 ResourcePool 与硬件族 GPU 容量汇总
-kubectl ws status                           # 汇总列出全部 Workspace 阶段、队列、GPU、Harbor 与到期状态
+kubectl ws status                           # 汇总列出全部 Workspace 阶段、队列、GPU 与到期状态
 kubectl ws status team-llm                  # 查看单个 Workspace 详细状态与 Conditions
 kubectl ws simulate --workspace team-llm --gpu-model 5090 --guaranteed 16
                                             # 只读 What-If：快照 ResourcePool 与 NamespaceQueue，对比调整保底前后的
@@ -96,12 +90,11 @@ kubectl ws dry-run -f job.yaml -n team-llm  # 以 Server-Side DryRun 走完准�
                                             # （queue-name、InstanceType 资源、runtimeClassName、max-exec-time、RDMA）
                                             # 或 VAP/Webhook 拒绝原因与修复建议（零持久化）
 kubectl ws audit                            # 导出集群级合规台账：隔离模式、PSA、保底/Spot 配额、到期、
-                                            # NamespaceAccess 主体与 TTL、Harbor robot 到期与异常 Conditions（table/json/csv）
+                                            # NamespaceAccess 主体与 TTL 及异常 Conditions（table/json/csv）
 kubectl -n workspace-system get deploy,pod
 kubectl get crd | grep workspace.scclabs.dev
 kubectl get it,rp,ws
-kubectl get nsnet,nsquota,nsqueue,nsacc
-kubectl get nsreg,nsobs -A
+kubectl get nsnet,nsquota,nsqueue,nsacc,nsstorage,wst
 kubectl get priorityclass | grep kp-
 kubectl get topologies.kueue.x-k8s.io,resourceflavors.kueue.x-k8s.io,cohorts.kueue.x-k8s.io
 kubectl get clusterqueue,localqueue -A
@@ -138,9 +131,9 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 | 现象 | 检查 |
 | --- | --- |
 | `Ready=False (NamespaceConflict)` | 目标 Namespace 已存在且 `workspace.scclabs.dev/name` 不是该 Workspace；如需无损纳管存量 NS，创建时需由集群管理员设置 `spec.adoptExistingNamespace: true` |
-| `Ready=False (ReservedNamespace)` | `Workspace` 或 6 个模块化 `Namespace*` CR 指向了 `default`、`kube-*`、`*-build` 或平台/身份/`network.reservedNamespaces` 保留 Namespace |
+| `Ready=False (ReservedNamespace)` | `Workspace` 或 5 个模块化 `Namespace*` CR 指向了 `default`、`kube-*`、`*-build` 或平台/身份/`network.reservedNamespaces` 保留 Namespace |
 | `Ready=False (AccessNotEnabled)` | `NamespaceAccess` 目标存量 NS 缺少 `workspace.scclabs.dev/access-enabled=true` 标签 |
-| `Ready=False (ManagedByWorkspace)` | 目标 NS 已由 `Workspace` 全量托管，与独立 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue` / `NamespaceRegistry`（以及配置了 `Workspace.spec.access` 时的 `NamespaceAccess`）互斥 |
+| `Ready=False (ManagedByWorkspace)` | 目标 NS 已由 `Workspace` 全量托管，与独立 `NamespaceNetwork` / `NamespaceQuota` / `NamespaceQueue`（以及配置了 `Workspace.spec.access`/`spec.storage` 时的 `NamespaceAccess`/`NamespaceStorage`）互斥 |
 | `Ready=False (ChildConflict)` | `Workspace`（未设 `adoptExistingNamespace=true`）遇到同名独立子 CR，拒绝覆盖 |
 | `Expired=True` 且 `Phase=Suspended` | `Workspace.spec.expiresAt` 已到期触发自动暂停；延长或清空 `spec.expiresAt` 后恢复 |
 | `NamespaceAccess` 某主体 `state=Expired` | 该主体的 `expiresAt` 已到期，RoleBinding 已自动撤销；更新或清除 `expiresAt` 即可重新激活 |
@@ -157,5 +150,4 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 | MIG Pod 被 `tenant-policy` 拒绝 | 未开启 `webhook.enabled=true` + `gpu.allowMIGInstanceTypes: true`、目标 Namespace 缺少 `workspace.scclabs.dev/webhook-mutate=true`（或 `workspace.scclabs.dev/name`），或租户直接手写 `nvidia.com/mig-*` 而未通过管理员预置的 MIG `InstanceType` |
 | 非 NVIDIA GPU Pod 申请 `runtimeClassName: nvidia` 被拒 | `runtimeClassName: nvidia` 严格绑定 NVIDIA（`nvidia.com/gpu` 或获印章的 `nvidia.com/mig-*`）；AMD/昇腾等非 NVIDIA 负载应保持默认空 `runtimeClassName` |
 | Pod 被 Webhook 拒绝 | `InstanceType` 不存在，或在非 RDMA 规格上声明 `rdma=true`，或 `kueue.x-k8s.io/max-exec-time-seconds` 超出目标队列上限/非法，或违反 `Optional` 护栏 |
-| `RegistryConflict` / `Conflict` | Harbor 同名项目归属其他 Workspace/集群；由集群管理员按 [部署指南](./deployment.md) 接管或改名 |
 | Pod 因 `exec format error` 崩溃 | 镜像架构不对，需 `linux/amd64`（或对应节点架构） |

@@ -312,115 +312,10 @@ const (
 	DeletionDelete DeletionPolicy = "Delete"
 )
 
-// WorkspaceRegistrySpec configures Harbor project provisioning for a Workspace.
-// Immutability of project is enforced on WorkspaceSpec so adding or removing
-// the whole registry block is covered too.
-type WorkspaceRegistrySpec struct {
-	// enabled toggles Harbor project and credential provisioning for this workspace.
-	// Defaults to true when the operator is configured with --harbor-url.
-	// +optional
-	Enabled *bool `json:"enabled,omitempty"`
-	// project explicitly overrides the Harbor project name.
-	// Empty defaults to the operator projectPrefix + status.namespace (1:1 namespace name by default).
-	// Immutable once set or left empty.
-	// +optional
-	// +kubebuilder:validation:MinLength=2
-	// +kubebuilder:validation:MaxLength=255
-	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$"
-	// +kubebuilder:validation:XValidation:rule="self != 'library'",message="spec.registry.project must not use the reserved name library"
-	Project string `json:"project,omitempty"`
-	// storageQuota caps Harbor project storage usage (e.g. "200Gi").
-	// Empty uses the operator default (--harbor-storage-quota-bytes).
-	// +optional
-	StorageQuota *resource.Quantity `json:"storageQuota,omitempty"`
-	// deletionPolicy controls whether deleting the Workspace also deletes the
-	// Harbor project. Delete only removes an empty project owned by this
-	// workspace; a non-empty or shared project is always retained. Defaults to Retain.
-	// +optional
-	// +kubebuilder:default=Retain
-	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
-	// allowAdopt permits binding to an existing Harbor project that does not carry
-	// this workspace's ownership label. An unlabelled project is claimed; a project
-	// owned by another workspace/cluster is shared without relabelling (its owner
-	// keeps control of quota and deletion).
-	// +optional
-	AllowAdopt bool `json:"allowAdopt,omitempty"`
-	// oidcAdminGroup optionally names a Harbor OIDC user group to grant ProjectAdmin
-	// access on this workspace's Harbor project.
-	// +optional
-	// +kubebuilder:validation:MaxLength=255
-	OIDCAdminGroup string `json:"oidcAdminGroup,omitempty"`
-}
-
-// WorkspaceRegistryStatus reports non-sensitive Harbor project connection details
-// and provisioning state for a Workspace. Credentials are never exposed here.
-type WorkspaceRegistryStatus struct {
-	// phase is Ready | Conflict | Error | Disabled.
-	// +optional
-	Phase string `json:"phase,omitempty"`
-	// project is the Harbor project name backing this workspace.
-	// +optional
-	Project string `json:"project,omitempty"`
-	// projectID is Harbor's numeric project identifier.
-	// +optional
-	ProjectID int64 `json:"projectID,omitempty"`
-	// ociPrefix is the full OCI image prefix for this workspace (e.g. "registry.example.com/team-a").
-	// +optional
-	OCIPrefix string `json:"ociPrefix,omitempty"`
-	// publicOciPrefix is the OCI image prefix for shared platform public images (e.g. "registry.example.com/library").
-	// +optional
-	PublicOCIPrefix string `json:"publicOciPrefix,omitempty"`
-	// consoleURL is the direct Harbor Web UI URL for this project.
-	// +optional
-	ConsoleURL string `json:"consoleURL,omitempty"`
-	// apiURL is the Harbor v2 REST API base URL for this project.
-	// +optional
-	APIURL string `json:"apiURL,omitempty"`
-	// pullSecret is the Secret name injected into the workspace namespace and default ServiceAccount.
-	// +optional
-	PullSecret string `json:"pullSecret,omitempty"`
-	// pushSecret is the Secret name provisioned in the companion build namespace (<ns>-build).
-	// +optional
-	PushSecret string `json:"pushSecret,omitempty"`
-	// storageQuotaBytes is the effective Harbor storage quota in bytes (-1 means unlimited).
-	// +optional
-	StorageQuotaBytes *int64 `json:"storageQuotaBytes,omitempty"`
-	// message explains conflict or error states.
-	// +optional
-	Message string `json:"message,omitempty"`
-}
-
-// WorkspaceObservabilityStatus reports where a workspace reads its monitoring
-// data and the non-sensitive Secret names issued by the observability operator.
-type WorkspaceObservabilityStatus struct {
-	// metricsURL is the Prometheus-compatible query endpoint scoped to this
-	// workspace namespace; add it to Grafana as a Prometheus data source.
-	// +optional
-	MetricsURL string `json:"metricsURL,omitempty"`
-	// logsURL is the namespace-scoped log query endpoint published when
-	// platform observability.logsGatewayURL is configured.
-	// +optional
-	LogsURL string `json:"logsURL,omitempty"`
-	// credentialsSecret is the Secret name in the workspace namespace holding
-	// Basic Auth and Bearer credentials issued by the observability operator.
-	// +optional
-	CredentialsSecret string `json:"credentialsSecret,omitempty"`
-	// grafanaURL is the shared Grafana console (with ?orgId= when provisioned).
-	// +optional
-	GrafanaURL string `json:"grafanaURL,omitempty"`
-	// grafanaOrgID is the dedicated Grafana Organization ID for this namespace.
-	// +optional
-	GrafanaOrgID int64 `json:"grafanaOrgID,omitempty"`
-	// grafanaLoginSecret is the Secret name holding local Grafana login credentials
-	// when local-user provisioning is enabled on the observability operator.
-	// +optional
-	GrafanaLoginSecret string `json:"grafanaLoginSecret,omitempty"`
-}
-
 // NamespaceMetadataSpec declares custom labels and annotations propagated to the
 // Workspace's managed Kubernetes Namespace.
-// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/') && !k.startsWith('gateway.scclabs.dev/'))",message="namespaceMetadata.labels must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev, or gateway.scclabs.dev keys"
-// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/') && !k.startsWith('gateway.scclabs.dev/'))",message="namespaceMetadata.annotations must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev, or gateway.scclabs.dev keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/') && !k.startsWith('imgbuild.scclabs.dev/') && !k.startsWith('gateway.scclabs.dev/'))",message="namespaceMetadata.labels must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev, imgbuild.scclabs.dev, or gateway.scclabs.dev keys"
+// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && !k.startsWith('obs.scclabs.dev/') && !k.startsWith('imgbuild.scclabs.dev/') && !k.startsWith('gateway.scclabs.dev/'))",message="namespaceMetadata.annotations must not use reserved workspace, pod-security, kubernetes.io, k8s.io, kueue.x-k8s.io, obs.scclabs.dev, imgbuild.scclabs.dev, or gateway.scclabs.dev keys"
 type NamespaceMetadataSpec struct {
 	// labels are custom labels merged onto the Workspace's managed Namespace.
 	// +optional
@@ -487,7 +382,6 @@ type WorkspaceAppliedTemplateStatus struct {
 
 // WorkspaceSpec defines the desired state of Workspace.
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__) || oldSelf.__namespace__ == self.__namespace__)",message="spec.namespace is immutable"
-// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !has(oldSelf.registry.project)) == (!has(self.registry) || !has(self.registry.project)) && (!has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project)",message="spec.registry.project is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace) == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)",message="spec.adoptExistingNamespace is immutable"
 type WorkspaceSpec struct {
 	// displayName is shown in the UI.
@@ -546,9 +440,6 @@ type WorkspaceSpec struct {
 	// and Groups) and delegated token issuance projected to a Workspace-owned NamespaceAccess.
 	// +optional
 	Access *NamespaceAccessSpec `json:"access,omitempty"`
-	// registry configures Harbor project provisioning, storage quota, and ownership policy.
-	// +optional
-	Registry *WorkspaceRegistrySpec `json:"registry,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
 	// purged, unless a volume sets its own expiry. Defaults to the platform setting.
 	// +optional
@@ -612,13 +503,6 @@ type WorkspaceStatus struct {
 	// allocatedGPUs tracks active non-Spot GPU allocations per hardware family key.
 	// +optional
 	AllocatedGPUs map[string]int32 `json:"allocatedGPUs,omitempty"`
-	// registry reports non-sensitive Harbor project connection details and state.
-	// +optional
-	Registry *WorkspaceRegistryStatus `json:"registry,omitempty"`
-	// observability reports the workspace's monitoring endpoints when the
-	// platform config publishes them.
-	// +optional
-	Observability *WorkspaceObservabilityStatus `json:"observability,omitempty"`
 	// appliedTemplate records the WorkspaceTemplate merged into this Workspace.
 	// +optional
 	AppliedTemplate *WorkspaceAppliedTemplateStatus `json:"appliedTemplate,omitempty"`
@@ -630,15 +514,13 @@ type WorkspaceStatus struct {
 
 // Condition types of a Workspace.
 const (
-	ConditionReady         = "Ready"
-	ConditionNamespace     = "NamespaceReady"
-	ConditionQuota         = "QuotaReady"
-	ConditionNetwork       = "NetworkIsolationReady"
-	ConditionQueues        = "QueuesProjected"
-	ConditionRegistry      = "RegistryReady"
-	ConditionObservability = "ObservabilityReady"
-	ConditionAccess        = "AccessReady"
-	ConditionExpired       = "Expired"
+	ConditionReady     = "Ready"
+	ConditionNamespace = "NamespaceReady"
+	ConditionQuota     = "QuotaReady"
+	ConditionNetwork   = "NetworkIsolationReady"
+	ConditionQueues    = "QueuesProjected"
+	ConditionAccess    = "AccessReady"
+	ConditionExpired   = "Expired"
 )
 
 // +kubebuilder:object:root=true

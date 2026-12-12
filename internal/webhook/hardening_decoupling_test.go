@@ -520,10 +520,9 @@ storage:
 
 	// (a) Reserved platform secret names rejected even when NotFound!
 	for _, secretName := range []string{
-		"workspace-registry-pull",
-		"workspace-registry-push",
-		"namespace-registry-pull",
-		"namespace-registry-push",
+		"imgbuild-registry-pull",
+		"observability-credentials",
+		"observability-grafana-login",
 		"devbox-hostkey",
 		"harbor-credentials",
 	} {
@@ -602,7 +601,7 @@ storage:
 			Name:  "debug",
 			Image: "busybox",
 			EnvFrom: []corev1.EnvFromSource{{
-				SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "workspace-registry-push"}},
+				SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "imgbuild-registry-pull"}},
 			}},
 		},
 	}}
@@ -1123,7 +1122,7 @@ func TestTrainJobRuntimePatchesAndDevBoxHardening_M3(t *testing.T) {
 		{"privileged", map[string]any{"training": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "t", "securityContext": map[string]any{"privileged": true}}}}}}},
 		{"hostPath-volume", map[string]any{"training": map[string]any{"spec": map[string]any{"volumes": []any{map[string]any{"name": "h", "hostPath": map[string]any{"path": "/"}}}}}}},
 		{"unbounded-mem-emptydir", map[string]any{"training": map[string]any{"spec": map[string]any{"volumes": []any{map[string]any{"name": "shm", "emptyDir": map[string]any{"medium": "Memory"}}}}}}},
-		{"reserved-secret-volume", map[string]any{"training": map[string]any{"spec": map[string]any{"volumes": []any{map[string]any{"name": "sec", "secret": map[string]any{"secretName": "workspace-registry-pull"}}}}}}},
+		{"reserved-secret-volume", map[string]any{"training": map[string]any{"spec": map[string]any{"volumes": []any{map[string]any{"name": "sec", "secret": map[string]any{"secretName": "imgbuild-registry-pull"}}}}}}},
 		{"wildcard-toleration", map[string]any{"training": map[string]any{"spec": map[string]any{"tolerations": []any{map[string]any{"operator": "Exists"}}}}}},
 		{"securityContext-unconfined", map[string]any{"training": map[string]any{"spec": map[string]any{"securityContext": map[string]any{"seccompProfile": map[string]any{"type": "Unconfined"}}}}}},
 		{"runtimeClassName", map[string]any{"training": map[string]any{"spec": map[string]any{"runtimeClassName": "nvidia"}}}},
@@ -1154,7 +1153,7 @@ func TestTrainJobRuntimePatchesAndDevBoxHardening_M3(t *testing.T) {
 	}{
 		{"nvidia-visible-devices", map[string]any{"env": []any{map[string]any{"name": "NVIDIA_VISIBLE_DEVICES", "value": "all"}}}},
 		{"nvidia-mount-devices", map[string]any{"env": []any{map[string]any{"name": "NVIDIA_MOUNT_DEVICES", "value": "all"}}}},
-		{"envFrom-reserved-secret", map[string]any{"envFrom": []any{map[string]any{"secretRef": map[string]any{"name": "workspace-registry-push"}}}}},
+		{"envFrom-reserved-secret", map[string]any{"envFrom": []any{map[string]any{"secretRef": map[string]any{"name": "observability-grafana-login"}}}}},
 		{"hostPath-volume", map[string]any{"volumes": []any{map[string]any{"name": "v", "hostPath": map[string]any{"path": "/etc"}}}}},
 		{"nested-extraVolumes-hostPath", map[string]any{"extraVolumes": []any{map[string]any{"name": "v", "hostPath": map[string]any{"path": "/"}}}}},
 		{"privileged", map[string]any{"privileged": true}},
@@ -2066,8 +2065,8 @@ func TestDevBoxPortAuthSecretRefValidation_WSDevBox2(t *testing.T) {
 	}
 
 	for _, forbidden := range []string{
-		naming.RegistryPullSecretName,
-		naming.RegistryPushSecretName,
+		"imgbuild-registry-pull",
+		"observability-grafana-login",
 		"custom-platform-cred",
 	} {
 		if resp := admitDevBox(forbidden); resp.Allowed {

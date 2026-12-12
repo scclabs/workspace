@@ -21,8 +21,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strings"
-	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -46,12 +44,10 @@ import (
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/controller"
 	wswebhook "github.com/scclabs/workspace/internal/webhook"
-	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/kf"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/registry"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -82,11 +78,6 @@ func main() {
 	var enableWebhook bool
 	var enableResourcePoolController bool
 	var controllersCSV string
-	var harborURL, harborUsername, harborPassword string
-	var harborInsecure bool
-	var harborClusterName, harborProjectPrefix, harborPublicProject string
-	var harborStorageQuotaBytes int64
-	var harborRobotTTL, harborRotationGrace time.Duration
 	var trustedSAPrefixesCSV string
 	var platformClientSA string
 	var accountsNamespace, managersNamespace string
@@ -128,26 +119,6 @@ func main() {
 		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
 	flag.StringVar(&controllersCSV, "controllers", controller.DefaultControllersCSV(),
 		"Comma-separated list of controllers to enable ("+controller.DefaultControllersCSV()+").")
-	flag.StringVar(&harborURL, "harbor-url", os.Getenv("HARBOR_URL"),
-		"Base URL of Harbor for workspace project and robot credential provisioning (empty disables Harbor integration).")
-	flag.StringVar(&harborUsername, "harbor-username", os.Getenv("HARBOR_USERNAME"),
-		"Harbor admin or system robot username.")
-	flag.StringVar(&harborPassword, "harbor-password", os.Getenv("HARBOR_PASSWORD"),
-		"Harbor admin or system robot password/secret.")
-	flag.BoolVar(&harborInsecure, "harbor-insecure", false,
-		"Skip TLS verification and permit plain HTTP when connecting to Harbor.")
-	flag.StringVar(&harborClusterName, "harbor-cluster-name", os.Getenv("HARBOR_CLUSTER_NAME"),
-		"Cluster identifier recorded in Harbor project ownership labels and robot names.")
-	flag.StringVar(&harborProjectPrefix, "harbor-project-prefix", harbor.DefaultProjectPrefix,
-		"Optional prefix for Harbor projects provisioned per workspace (empty uses 1:1 namespace name).")
-	flag.StringVar(&harborPublicProject, "harbor-public-project", harbor.DefaultPublicProject,
-		"Public Harbor project included in workspace pull robot permissions.")
-	flag.Int64Var(&harborStorageQuotaBytes, "harbor-storage-quota-bytes", -1,
-		"Default Harbor project storage quota in bytes (-1 for unlimited).")
-	flag.DurationVar(&harborRobotTTL, "harbor-robot-ttl", harbor.DefaultRobotTTL,
-		"Lifetime of Harbor robot accounts provisioned for workspaces.")
-	flag.DurationVar(&harborRotationGrace, "harbor-rotation-grace-period", harbor.DefaultRotationGracePeriod,
-		"Grace period before retiring the previous robot slot after Secret update.")
 	flag.StringVar(&trustedSAPrefixesCSV, "trusted-sa-prefixes", "",
 		"Comma-separated ServiceAccount username prefixes exempted from tenant admission restrictions.")
 	flag.StringVar(&platformClientSA, "platform-client-sa", "",
@@ -300,36 +271,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	needHarbor := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameRegistry]
-	var regProvider registry.Provider
-	if strings.TrimSpace(harborURL) != "" && needHarbor {
-		prov, hErr := harbor.NewClient(harbor.Config{
-			URL:                 harborURL,
-			Username:            harborUsername,
-			Password:            harborPassword,
-			Insecure:            harborInsecure,
-			AllowInsecureHTTP:   harborInsecure,
-			ClusterName:         harborClusterName,
-			ProjectPrefix:       harborProjectPrefix,
-			PublicProject:       harborPublicProject,
-			StorageQuotaBytes:   harborStorageQuotaBytes,
-			RobotTTL:            harborRobotTTL,
-			RotationGracePeriod: harborRotationGrace,
-		})
-		if hErr != nil {
-			setupLog.Error(hErr, "Failed to initialize Harbor client")
-			os.Exit(1)
-		}
-		regProvider = prov
-		setupLog.Info("Harbor registry integration enabled",
-			"url", harborURL, "clusterName", harborClusterName,
-			"projectPrefix", harborProjectPrefix, "publicProject", harborPublicProject)
-		if strings.TrimSpace(harborClusterName) == "" {
-			setupLog.Info("WARNING: --harbor-cluster-name is empty; robot names are not cluster-scoped, " +
-				"so clusters sharing this Harbor without distinct names will rotate each other's robots")
-		}
-	}
-
 	var hardwareCatalog *controller.ClusterHardwareCatalog
 	if enabledControllers[controller.NameResourcePool] && kueue {
 		hardwareCatalog = controller.NewClusterHardwareCatalog()
@@ -382,8 +323,6 @@ func main() {
 			ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
 			AccessDisabled:          !enabledControllers[controller.NameAccess],
 			StorageDisabled:         !enabledControllers[controller.NameStorage],
-			RegistryDisabled:        !enabledControllers[controller.NameRegistry],
-			RegistryEnabled:         regProvider != nil,
 			SyncDisabled:            !enabledControllers[controller.NameSync],
 			PlatformClientSA:        platformClientSA,
 			PlatformClientNamespace: platform.Namespace(),
@@ -492,20 +431,6 @@ func main() {
 			MaxConcurrentReconciles: maxConcurrentReconciles,
 		}
 	}
-	if enabledControllers[controller.NameRegistry] {
-		reconcilers[controller.NameRegistry] = &controller.NamespaceRegistryReconciler{
-			Client:                  mgr.GetClient(),
-			APIReader:               mgr.GetAPIReader(),
-			Config:                  cfg,
-			Harbor:                  regProvider,
-			Recorder:                mgr.GetEventRecorder("workspace-registry"),
-			WorkspaceEnabled:        enabledControllers[controller.NameWorkspace],
-			PlatformNamespace:       platform.Namespace(),
-			AccountsNamespace:       accountsNamespace,
-			ManagersNamespace:       managersNamespace,
-			MaxConcurrentReconciles: maxConcurrentReconciles,
-		}
-	}
 	if enabledControllers[controller.NameStorage] {
 		reconcilers[controller.NameStorage] = &controller.NamespaceStorageReconciler{
 			Client:                  mgr.GetClient(),
@@ -528,7 +453,7 @@ func main() {
 		trustedPrefixes := wswebhook.BuildTrustedSAPrefixes(platform.Namespace(), trustedSAPrefixesCSV, trustedSAPrefixesSet)
 		identityNamespaces := []string{accountsNamespace, managersNamespace}
 		quotaCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota]
-		secretCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameRegistry]
+		secretCacheEnabled := enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameSync]
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		ws := mgr.GetWebhookServer()
 		ws.Register("/mutate--v1-pod", &admission.Webhook{

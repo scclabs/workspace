@@ -1,10 +1,6 @@
 {{- $prom := .Values.prometheus | default dict }}
 {{- $rules := $prom.rules | default dict }}
 {{- if $rules.enabled }}
-{{- $warningSeconds := 172800 }}
-{{- if and (hasKey $rules "robotExpiryWarningSeconds") (not (kindIs "invalid" $rules.robotExpiryWarningSeconds)) }}
-{{- $warningSeconds = $rules.robotExpiryWarningSeconds }}
-{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -60,21 +56,6 @@ spec:
       annotations:
         summary: "{{ "{{ $labels.kind }}" }}/{{ "{{ $labels.name }}" }} is not Ready"
         description: "Modular workspace resource {{ "{{ $labels.kind }}" }}/{{ "{{ $labels.name }}" }} has been unready for more than 15 minutes."
-    - alert: WorkspaceHarborRobotExpiringSoon
-      expr: (workspace_registry_robot_expiry_timestamp_seconds - time()) < {{ $warningSeconds }}
-      for: 15m
-      labels:
-        severity: warning
-      annotations:
-        summary: "Harbor robot credential {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.secret }}" }} expiring soon"
-        description: "Managed registry robot secret {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.secret }}" }} expires in less than {{ $warningSeconds }} seconds (current: {{ "{{ $value | humanizeDuration }}" }})."
-    - alert: WorkspaceHarborRotationFailures
-      expr: increase(workspace_registry_rotation_failures_total[15m]) > 0
-      labels:
-        severity: warning
-      annotations:
-        summary: "Harbor robot rotation failures for {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.secret }}" }}"
-        description: "Registry controller recorded robot credential rotation failures for {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.secret }}" }} in the last 15 minutes."
     - alert: WorkspaceWebhookDenialSpike
       expr: rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1
       for: 5m

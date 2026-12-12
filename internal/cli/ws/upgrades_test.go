@@ -427,7 +427,6 @@ func TestCapacityDashboardReadyDegradedOversubscribed(t *testing.T) {
 
 func TestStatusSummaryAndDetail(t *testing.T) {
 	ctx := context.Background()
-	quotaBytes := int64(200) << 30 // 200Gi
 	futureExp := metav1.NewTime(fixedNow.Add(48 * time.Hour))
 	pastExp := metav1.NewTime(fixedNow.Add(-2 * time.Hour))
 
@@ -450,22 +449,6 @@ func TestStatusSummaryAndDetail(t *testing.T) {
 				{Name: "spot", QueueClass: "Spot", ClusterQueue: "team-llm-spot", State: "Open"},
 			},
 			AllocatedGPUs: map[string]int32{"h800-rdma": 8},
-			Registry: &v1.WorkspaceRegistryStatus{
-				Phase:             phaseReady,
-				Project:           "team-llm",
-				OCIPrefix:         "registry.example.com/team-llm",
-				StorageQuotaBytes: &quotaBytes,
-				PullSecret:        naming.RegistryPullSecretName,
-				PushSecret:        naming.RegistryPushSecretName,
-				ConsoleURL:        "https://registry.example.com/harbor/projects/1",
-			},
-			Observability: &v1.WorkspaceObservabilityStatus{
-				MetricsURL:        "https://metrics.example.com/ns/team-llm/prometheus",
-				GrafanaURL:        "https://grafana.example.com/?orgId=7",
-				GrafanaOrgID:      7,
-				LogsURL:           "https://logs.example.com/ns/team-llm",
-				CredentialsSecret: "metrics-credentials",
-			},
 			Conditions: []metav1.Condition{
 				{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: phaseReady},
 				{Type: v1.ConditionNamespace, Status: metav1.ConditionTrue, Reason: "Active"},
@@ -513,8 +496,8 @@ func TestStatusSummaryAndDetail(t *testing.T) {
 	}
 	summary := outBuf.String()
 	for _, want := range []string{
-		"NAME", "NAMESPACE", "PHASE", "READY", "SUSPENDED", "QUEUES", "ALLOC_GPU", "REGISTRY", "EXPIRES",
-		"team-llm", "Running", "ondemand(Open),spot(Open)", "h800-rdma=8", "Ready",
+		"NAME", "NAMESPACE", "PHASE", "READY", "SUSPENDED", "QUEUES", "ALLOC_GPU", "EXPIRES",
+		"team-llm", "Running", "ondemand(Open),spot(Open)", "h800-rdma=8",
 		"team-exp", "Suspended", "true (HoldAndDrain)", "(expired)",
 		"team-ttl-only",
 	} {
@@ -551,11 +534,6 @@ func TestStatusSummaryAndDetail(t *testing.T) {
 		"Cohort:         dept-ai",
 		"h800-rdma=8",
 		"team-llm-ondemand",
-		"registry.example.com/team-llm",
-		"200Gi",
-		"https://metrics.example.com/ns/team-llm/prometheus",
-		"https://grafana.example.com/?orgId=7 (orgId=7)",
-		"https://logs.example.com/ns/team-llm",
 		"NamespaceReady",
 	} {
 		if !strings.Contains(detail, want) {
@@ -572,7 +550,7 @@ func TestStatusSummaryAndDetail(t *testing.T) {
 	if err := json.Unmarshal(outBuf.Bytes(), &decoded); err != nil {
 		t.Fatalf("unmarshal workspace json: %v", err)
 	}
-	if decoded.Name != "team-llm" || decoded.Status.Observability.LogsURL != "https://logs.example.com/ns/team-llm" {
+	if decoded.Name != "team-llm" || decoded.Status.LocalQueue != "ondemand" {
 		t.Fatalf("unexpected decoded workspace: %+v", decoded)
 	}
 }
@@ -884,25 +862,12 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 			},
 		},
 	}
-	healthySecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.RegistryPullSecretName,
-			Namespace: "team-ok",
-			Annotations: map[string]string{
-				naming.AnnotationRobotExpiresAt: fixedNow.Add(30 * 24 * time.Hour).Format(time.RFC3339),
-			},
-		},
-	}
 	healthyWS := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-ok"},
 		Status: v1.WorkspaceStatus{
 			Phase:     phaseRunning,
 			Namespace: "team-ok",
 			Queues:    []v1.QueueStatus{{Name: "ondemand", ClusterQueue: "team-ok-ondemand", State: "Open"}},
-			Registry: &v1.WorkspaceRegistryStatus{
-				Phase:      phaseReady,
-				PullSecret: naming.RegistryPullSecretName,
-			},
 			Conditions: []metav1.Condition{
 				{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: phaseReady},
 			},
@@ -924,7 +889,7 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 	}
 
 	svcOK, _, _, outOK, _ := newFullTestService(t,
-		[]runtime.Object{healthyNS, healthySecret},
+		[]runtime.Object{healthyNS},
 		[]ctrlclient.Object{healthyWS, healthyLQ, healthyCQ},
 	)
 	if err := svcOK.Doctor(ctx, DoctorOptions{Workspace: "team-ok"}); err != nil {
@@ -977,7 +942,7 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 		}
 	}
 
-	// 3. Degraded network conditions, conflicts, expired workspace, and expired Harbor secret
+	// 3. Degraded network conditions, conflicts, and expired workspace
 	conflictNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-bad",
@@ -989,24 +954,13 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 			},
 		},
 	}
-	expiredSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.RegistryPullSecretName,
-			Namespace: "team-bad",
-			Annotations: map[string]string{
-				naming.AnnotationRobotExpiresAt: fixedNow.Add(-1 * time.Hour).Format(time.RFC3339),
-			},
-		},
-	}
 	conflictWS := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-bad"},
 		Status: v1.WorkspaceStatus{
 			Phase:     "Failed",
 			Namespace: "team-bad",
-			Registry:  &v1.WorkspaceRegistryStatus{Phase: "Conflict", PullSecret: naming.RegistryPullSecretName},
 			Conditions: []metav1.Condition{
 				{Type: v1.ConditionReady, Status: metav1.ConditionFalse, Reason: reasonChildConflict, Message: "child owned elsewhere"},
-				{Type: v1.ConditionRegistry, Status: metav1.ConditionFalse, Reason: reasonRegistryConflict, Message: "harbor conflict"},
 				{Type: v1.ConditionExpired, Status: metav1.ConditionTrue, Reason: statusExpired, Message: "expired"},
 			},
 		},
@@ -1021,7 +975,7 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 		},
 	}
 	svcBad, _, _, outBad, _ := newFullTestService(t,
-		[]runtime.Object{conflictNS, expiredSecret},
+		[]runtime.Object{conflictNS},
 		[]ctrlclient.Object{conflictWS, degradedNN},
 	)
 	err = svcBad.Doctor(ctx, DoctorOptions{Workspace: "team-bad"})
@@ -1035,8 +989,6 @@ func TestDoctorTargetHealthyMislabeledDegradedAndConflicts(t *testing.T) {
 		reasonDegradedNoCilium,
 		reasonDegradedUnprotectedPodNetns,
 		reasonChildConflict,
-		reasonRegistryConflict,
-		"[FAIL] harbor-pull-secret",
 	} {
 		if !strings.Contains(outBad.String(), want) {
 			t.Fatalf("conflict doctor output missing %q:\n%s", want, outBad.String())
@@ -1293,7 +1245,7 @@ func TestDeclarativeNamespaceAccessCRUDAndOIDC(t *testing.T) {
 	}
 }
 
-func TestCLIWiringAndNamespaceRegistryDoctorChecks(t *testing.T) {
+func TestCLIWiring(t *testing.T) {
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-cli"},
 		Status: v1.WorkspaceStatus{
@@ -1302,32 +1254,10 @@ func TestCLIWiringAndNamespaceRegistryDoctorChecks(t *testing.T) {
 			Conditions: []metav1.Condition{{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: phaseReady}},
 		},
 	}
-	nsRegNS := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "ns-reg"},
-	}
-	nsReg := &v1.NamespaceRegistry{
-		ObjectMeta: metav1.ObjectMeta{Name: registrySingletonName, Namespace: "ns-reg"},
-		Status: v1.NamespaceRegistryStatus{
-			WorkspaceRegistryStatus: v1.WorkspaceRegistryStatus{
-				Phase:      phaseReady,
-				PullSecret: naming.NamespaceRegistryPullSecretName,
-			},
-			Conditions: []metav1.Condition{{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: phaseReady}},
-		},
-	}
-	soonSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.NamespaceRegistryPullSecretName,
-			Namespace: "ns-reg",
-			Annotations: map[string]string{
-				naming.AnnotationRobotExpiresAt: fixedNow.Add(24 * time.Hour).Format(time.RFC3339),
-			},
-		},
-	}
 
-	svc, kube, ctrlCl, _, _ := newFullTestService(t,
-		[]runtime.Object{nsRegNS, soonSecret},
-		[]ctrlclient.Object{ws, nsReg},
+	svc, _, ctrlCl, _, _ := newFullTestService(t,
+		nil,
+		[]ctrlclient.Object{ws},
 	)
 	runCLI := func(args ...string) (string, error) {
 		var out, errOut bytes.Buffer
@@ -1355,25 +1285,6 @@ func TestCLIWiringAndNamespaceRegistryDoctorChecks(t *testing.T) {
 	}
 	if _, err := runCLI("resume", "team-cli"); err != nil {
 		t.Fatalf("CLI resume failed: %v", err)
-	}
-
-	// Doctor on ns-reg catches expiring-soon Harbor pull secret as WARN (exit 0)
-	if err := svc.Doctor(context.Background(), DoctorOptions{Namespace: "ns-reg"}); err != nil {
-		t.Fatalf("expected expiring-soon secret to warn (exit 0), got %v", err)
-	}
-	if !strings.Contains(svc.Out.(*bytes.Buffer).String(), "[WARN] harbor-pull-secret") {
-		t.Fatalf("expected [WARN] harbor-pull-secret, got:\n%s", svc.Out.(*bytes.Buffer).String())
-	}
-
-	// Deleting expected Harbor pull secret causes doctor FAIL (exit 1)
-	_ = kube.CoreV1().Secrets("ns-reg").Delete(context.Background(), naming.NamespaceRegistryPullSecretName, metav1.DeleteOptions{})
-	svc.Out.(*bytes.Buffer).Reset()
-	err := svc.Doctor(context.Background(), DoctorOptions{Namespace: "ns-reg"})
-	if exitErr, ok := errors.AsType[*ExitCodeError](err); !ok || exitErr.Code != 1 {
-		t.Fatalf("expected missing Harbor pull secret to exit 1, got %v", err)
-	}
-	if !strings.Contains(svc.Out.(*bytes.Buffer).String(), "[FAIL] harbor-pull-secret") {
-		t.Fatalf("expected [FAIL] harbor-pull-secret, got:\n%s", svc.Out.(*bytes.Buffer).String())
 	}
 }
 

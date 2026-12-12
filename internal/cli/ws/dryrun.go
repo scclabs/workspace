@@ -267,7 +267,7 @@ func dryRunHints(text string) []string {
 	add("security-policy", "The security ValidatingAdmissionPolicy rejected this Pod: run as non-root with no privilege escalation and drop capabilities")
 	add("pod-security", "Pod Security Admission rejected this Pod: match the namespace pod-security.kubernetes.io/enforce level")
 	add("resourcequota", "The namespace ResourceQuota would be exceeded: check `kubectl ws status <workspace>` quota usage")
-	add("expired", "The Workspace or its credentials expired: extend spec.expiresAt, or rotate the Harbor robot via `kubectl ws status <workspace>`")
+	add("expired", "The Workspace or its credentials expired: extend spec.expiresAt or re-issue credentials via `kubectl ws status <workspace>`")
 	if len(hints) == 0 {
 		hints = append(hints, "Inspect the full admission chain with `kubectl ws doctor <workspace>` and the webhook logs in the platform namespace")
 	}

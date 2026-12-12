@@ -3,9 +3,6 @@
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $wsEnabled := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
 {{- $rpEnabled := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
-{{- $regEnabled := eq (include "workspace.controllerEnabled" (dict "name" "registry" "context" .)) "true" }}
-{{- $harbor := .Values.harbor | default dict }}
-{{- $harborActive := and $harbor.url (or $wsEnabled $regEnabled) }}
 {{- $metrics := .Values.metrics | default dict }}
 {{- $metricsEnabled := true }}
 {{- if and (hasKey $metrics "enabled") (not (kindIs "invalid" $metrics.enabled)) }}
@@ -181,34 +178,6 @@ spec:
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
         {{- end }}
-        {{- if $harborActive }}
-        - --harbor-url={{ $harbor.url }}
-        {{- if or $harbor.allowInsecureHTTP $harbor.insecure }}
-        - --harbor-insecure
-        {{- end }}
-        {{- with $harbor.clusterName }}
-        - --harbor-cluster-name={{ . }}
-        {{- end }}
-        {{- with $harbor.projectPrefix }}
-        - --harbor-project-prefix={{ . }}
-        {{- end }}
-        {{- with $harbor.publicProject }}
-        - --harbor-public-project={{ . }}
-        {{- end }}
-        {{- $quotaBytes := -1 }}
-        {{- if and (hasKey $harbor "storageQuotaBytes") (not (kindIs "invalid" $harbor.storageQuotaBytes)) }}
-        {{-   $quotaBytes = $harbor.storageQuotaBytes | int64 }}
-        {{- end }}
-        {{- if ne $quotaBytes -1 }}
-        - --harbor-storage-quota-bytes={{ $quotaBytes }}
-        {{- end }}
-        {{- with $harbor.robotTTL }}
-        - --harbor-robot-ttl={{ . }}
-        {{- end }}
-        {{- with $harbor.rotationGracePeriod }}
-        - --harbor-rotation-grace-period={{ . }}
-        {{- end }}
-        {{- end }}
         {{- range ($mgr.args | default list) }}
         - {{ tpl . $ }}
         {{- end }}
@@ -221,18 +190,6 @@ spec:
         {{- if ne $gomemlimit "" }}
         - name: GOMEMLIMIT
           value: {{ $gomemlimit | quote }}
-        {{- end }}
-        {{- if and $harborActive $harbor.existingSecret }}
-        - name: HARBOR_USERNAME
-          valueFrom:
-            secretKeyRef:
-              name: {{ $harbor.existingSecret }}
-              key: {{ $harbor.usernameKey | default "username" }}
-        - name: HARBOR_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: {{ $harbor.existingSecret }}
-              key: {{ $harbor.passwordKey | default "password" }}
         {{- end }}
         image: "{{ $img.repository | default "controller" }}{{- if not (contains "@" ($img.repository | default "controller")) }}:{{ $img.tag | default .Chart.AppVersion }}{{- end }}"
         {{- with $img.pullPolicy }}

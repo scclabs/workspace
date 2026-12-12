@@ -578,17 +578,15 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(tenantCli.Create(ctx, spoofPlatformSec)).To(Satisfy(apierrors.IsForbidden))
 
-		// Tenant cannot pre-create reserved Harbor registry Secret names even without managed-by labels.
+		// Tenant cannot pre-create reserved sibling-operator Secret names even without managed-by labels.
 		for _, reservedSec := range []string{
-			naming.RegistryPullSecretName,
-			naming.RegistryPushSecretName,
-			naming.NamespaceRegistryPullSecretName,
-			naming.NamespaceRegistryPushSecretName,
+			"imgbuild-registry-pull",
+			"observability-credentials",
+			"observability-grafana-login",
 		} {
 			forged := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: reservedSec, Namespace: testWS,
-					Annotations: map[string]string{naming.AnnotationRobotID: "9999"},
 				},
 			}
 			Expect(tenantCli.Create(ctx, forged)).To(Satisfy(apierrors.IsForbidden))

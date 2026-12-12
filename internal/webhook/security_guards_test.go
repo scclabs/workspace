@@ -72,9 +72,9 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 	}
 	registrySec := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.RegistryPullSecretName,
+			Name:      "imgbuild-registry-pull",
 			Namespace: "modelbest",
-			Labels:    map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+			Labels:    map[string]string{naming.LabelManagedBy: managedByImgBuild},
 		},
 	}
 	platformFlagSec := &corev1.Secret{
@@ -184,20 +184,20 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 		t.Fatalf("expected explicitly trusted controller mounting hostkey to be allowed, got: %+v", resp.Result)
 	}
 
-	// 3. Projected volume referencing workspace-registry-pull -> DENIED.
+	// 3. Projected volume referencing imgbuild-registry-pull -> DENIED.
 	pProj := basePod()
 	pProj.Spec.Volumes = []corev1.Volume{{
 		Name: "proj",
 		VolumeSource: corev1.VolumeSource{
 			Projected: &corev1.ProjectedVolumeSource{
 				Sources: []corev1.VolumeProjection{{
-					Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: naming.RegistryPullSecretName}},
+					Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "imgbuild-registry-pull"}},
 				}},
 			},
 		},
 	}}
 	if resp := runPod(pProj, "alice@example.com"); resp.Allowed {
-		t.Fatal("expected tenant mounting workspace-registry-pull via projected volume to be denied")
+		t.Fatal("expected tenant mounting imgbuild-registry-pull via projected volume to be denied")
 	}
 
 	// 4. Env secretKeyRef referencing platform-secret label -> DENIED.
@@ -228,9 +228,9 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 		t.Fatal("expected tenant reading jupyter-dev-hostkey via initContainer envFrom to be denied")
 	}
 
-	// 6. Tenant mounting its own Secret + using workspace-registry-pull in imagePullSecrets -> ALLOWED.
+	// 6. Tenant mounting its own Secret + using imgbuild-registry-pull in imagePullSecrets -> ALLOWED.
 	pTenant := basePod()
-	pTenant.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: naming.RegistryPullSecretName}}
+	pTenant.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "imgbuild-registry-pull"}}
 	pTenant.Spec.Volumes = []corev1.Volume{{
 		Name:         "app",
 		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "my-app-secret"}},
@@ -280,10 +280,9 @@ func TestValidateForbiddenPlatformSecrets(t *testing.T) {
 
 	// 10. H-1 TOCTOU: Reserved platform Secret names/patterns must be DENIED even when NotFound!
 	for _, reservedName := range []string{
-		"workspace-registry-pull",
-		"workspace-registry-push",
-		"namespace-registry-pull",
-		"namespace-registry-push",
+		"imgbuild-registry-pull",
+		"observability-credentials",
+		"observability-grafana-login",
 		"future-box-hostkey",
 		"metrics-credentials",
 	} {

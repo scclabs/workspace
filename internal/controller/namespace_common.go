@@ -48,7 +48,6 @@ import (
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/registry"
 )
 
 const (
@@ -65,7 +64,6 @@ const (
 	reasonTokenRevoked                = "TokenRevoked"
 	reasonWorkspaceExpired            = "WorkspaceExpired"
 	reasonResumed                     = "Resumed"
-	reasonRegistryConflict            = "RegistryConflict"
 	reasonSharedResourceMissing       = "SharedResourceMissing"
 	reasonSharedResourceConflict      = "SharedResourceConflict"
 	reasonSharedResourceBlocked       = "SharedResourceBlocked"
@@ -77,6 +75,8 @@ const (
 	reasonUnknownEgressProfile        = "UnknownEgressProfile"
 	reasonDegradedUnprotectedPodNetns = "DegradedUnprotectedPodNetns"
 	singletonCRName                   = "default"
+	defaultServiceAccount             = "default"
+	saPullSecretFieldOwner            = client.FieldOwner("workspace-controller-sa-pullsecret")
 )
 
 // namespaceReconcilerBase holds shared dependencies and helpers for modular
@@ -166,10 +166,6 @@ func conditionReason(conds []metav1.Condition, condType string) string {
 		return c.Reason
 	}
 	return ""
-}
-
-func isNilRegistryProvider(p registry.Provider) bool {
-	return registry.IsNil(p)
 }
 
 func setReadyCondition(conds *[]metav1.Condition, gen int64, status metav1.ConditionStatus, reason, msg string) {
@@ -609,8 +605,6 @@ func newEmptyObjectLike(obj client.Object) client.Object {
 		return &v1alpha1.NamespaceAccess{}
 	case *v1alpha1.NamespaceStorage:
 		return &v1alpha1.NamespaceStorage{}
-	case *v1alpha1.NamespaceRegistry:
-		return &v1alpha1.NamespaceRegistry{}
 	default:
 		return nil
 	}
@@ -619,7 +613,6 @@ func newEmptyObjectLike(obj client.Object) client.Object {
 func isOperatorOwnedMetaKey(k string) bool {
 	return k == naming.LabelManagedBy ||
 		strings.HasPrefix(k, "workspace.scclabs.dev/") ||
-		strings.HasPrefix(k, "obs.scclabs.dev/") ||
 		k == "k8s.v1.cni.cncf.io/policy-for"
 }
 
@@ -799,9 +792,6 @@ func managedWorkspacePayloadMatches(desired, existing client.Object) bool {
 		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
 	case *v1alpha1.NamespaceStorage:
 		e, ok := existing.(*v1alpha1.NamespaceStorage)
-		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
-	case *v1alpha1.NamespaceRegistry:
-		e, ok := existing.(*v1alpha1.NamespaceRegistry)
 		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec)
 	default:
 		return false
@@ -1017,4 +1007,62 @@ func quantitiesEqual(a, b string) bool {
 		return false
 	}
 	return qa.Cmp(qb) == 0
+}
+
+func minPositiveDuration(ds ...time.Duration) time.Duration {
+	var best time.Duration
+	for _, d := range ds {
+		if d <= 0 {
+			continue
+		}
+		if best == 0 || d < best {
+			best = d
+		}
+	}
+	return best
+}
+
+func ensureDefaultSAPullSecret(ctx context.Context, c client.Client, reader client.Reader, ns, secretName string) (time.Duration, error) {
+	if reader == nil {
+		reader = c
+	}
+	sa := &corev1.ServiceAccount{}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: defaultServiceAccount}, sa); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 2 * time.Second, nil
+		}
+		return 0, err
+	}
+	for _, ref := range sa.ImagePullSecrets {
+		if ref.Name == secretName {
+			return 0, nil
+		}
+	}
+	orig := sa.DeepCopy()
+	sa.ImagePullSecrets = append(sa.ImagePullSecrets, corev1.LocalObjectReference{Name: secretName})
+	// ServiceAccount.imagePullSecrets has no merge key, so any patch replaces
+	// the whole list; the optimistic lock keeps concurrent writers' entries.
+	return 0, c.Patch(ctx, sa, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}), saPullSecretFieldOwner)
+}
+
+func removeDefaultSAPullSecret(ctx context.Context, c client.Client, reader client.Reader, ns, secretName string) error {
+	if reader == nil {
+		reader = c
+	}
+	sa := &corev1.ServiceAccount{}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: defaultServiceAccount}, sa); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	orig := sa.DeepCopy()
+	kept := sa.ImagePullSecrets[:0]
+	for _, ref := range sa.ImagePullSecrets {
+		if ref.Name != secretName {
+			kept = append(kept, ref)
+		}
+	}
+	if len(kept) == len(orig.ImagePullSecrets) {
+		return nil
+	}
+	sa.ImagePullSecrets = kept
+	return c.Patch(ctx, sa, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}), saPullSecretFieldOwner)
 }

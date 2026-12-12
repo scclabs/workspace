@@ -6,7 +6,7 @@ metadata:
     {{- if .Values.crd.keep }}
     "helm.sh/resource-policy": keep
     {{- end }}
-    controller-gen.kubebuilder.io/version: v0.19.0
+    controller-gen.kubebuilder.io/version: v0.22.0
   name: namespacestorages.workspace.scclabs.dev
 spec:
   group: workspace.scclabs.dev
@@ -154,18 +154,14 @@ spec:
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     reclaimPolicy:
-                      allOf:
-                      - enum:
-                        - Retain
-                        - Delete
-                      - enum:
-                        - Retain
-                        - Delete
                       default: Retain
                       description: |-
                         reclaimPolicy decides what happens to this volume when the volume entry or the
                         NamespaceStorage is removed: Retain (default) detaches and keeps the PVC,
                         Delete removes the PVC.
+                      enum:
+                      - Retain
+                      - Delete
                       type: string
                     size:
                       anyOf:
