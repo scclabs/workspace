@@ -204,6 +204,19 @@ true
 {{- end }}
 
 {{/*
+Whether optional Harbor registry project & pull-Secret orchestration is enabled.
+Defaults to false so the chart grants zero cluster-wide Secret write RBAC out of the box.
+*/}}
+{{- define "workspace.registryEnabled" -}}
+{{- $reg := .Values.registry | default dict -}}
+{{- if and (kindIs "map" $reg) (hasKey $reg "enabled") (not (kindIs "invalid" $reg.enabled)) $reg.enabled -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end }}
+
+{{/*
 Whether cross-namespace shared Secret syncing (and cluster-wide Secret write RBAC) is enabled.
 Defaults to false unless sync.secrets.enabled=true or platform.config.sharedResources.secrets is non-empty.
 */}}
@@ -655,6 +668,9 @@ false
 {{- if and (hasKey $adm "reservedSecretNames") (not (kindIs "invalid" $adm.reservedSecretNames)) -}}
 {{-   $items = $adm.reservedSecretNames -}}
 {{- end -}}
+{{- if eq (include "workspace.registryEnabled" .) "true" -}}
+{{-   $items = append $items "imgbuild-registry-pull" -}}
+{{- end -}}
 {{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.reservedSecretNames") -}}
 {{- dict "items" ($items | uniq) | toJson -}}
 {{- end }}
@@ -664,8 +680,34 @@ false
 {{- include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.reservedSecretNames") -}}
 {{- end }}
 
+{{- define "workspace.reservedSecretPrefixesData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $items := list -}}
+{{- if and (hasKey $adm "reservedSecretPrefixes") (not (kindIs "invalid" $adm.reservedSecretPrefixes)) -}}
+{{-   $items = $adm.reservedSecretPrefixes -}}
+{{- end -}}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
+{{-   $items = append $items "devbox-commit-" -}}
+{{- end -}}
+{{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.reservedSecretPrefixes") -}}
+{{- dict "items" ($items | uniq) | toJson -}}
+{{- end }}
+
+{{- define "workspace.reservedSecretPrefixesCEL" -}}
+{{- $items := (include "workspace.reservedSecretPrefixesData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.reservedSecretPrefixes") -}}
+{{- end }}
+
 {{/*
-Secret names forbidden from being mounted or referenced via env/envFrom/imagePullSecrets
+Built-in platform and TLS certificate Secret names forbidden even in imagePullSecrets.
+*/}}
+{{- define "workspace.platformCertSecretNamesCEL" -}}
+{{- $base := list "workspace-platform" "metrics-server-cert" "webhook-server-cert" "workspace-metrics-server-cert" "workspace-webhook-server-cert" (include "workspace.metricsCertSecretName" .) (include "workspace.webhookCertSecretName" .) | uniq -}}
+{{- include "workspace.celStringList" (dict "items" $base "field" "platform certificate secrets") -}}
+{{- end }}
+
+{{/*
+Secret names forbidden from being mounted or referenced via volume/env/envFrom
 by tenant Pods in Workspace namespaces (S3 defense-in-depth).
 */}}
 {{- define "workspace.blockedPodSecretNamesCEL" -}}

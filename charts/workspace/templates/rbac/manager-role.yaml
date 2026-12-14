@@ -7,6 +7,7 @@
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $syncSecrets := eq (include "workspace.syncSecretsEnabled" .) "true" }}
+{{- $registry := eq (include "workspace.registryEnabled" .) "true" }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
 {{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
@@ -123,8 +124,9 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if and $syncSecrets (or $ws $sync) }}
-# Cross-namespace shared Secret mirroring is explicitly enabled (sync.secrets.enabled or sharedResources.secrets).
+{{- if or (and $syncSecrets (or $ws $sync)) (and $registry $ws) }}
+# Cluster-wide Secret CRUD is granted only when cross-namespace shared Secret mirroring
+# or Harbor registry pull-Secret orchestration (registry.enabled=true) is enabled.
 - apiGroups:
   - ""
   resources:
@@ -472,7 +474,7 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if and (not $syncSecrets) (or $ws $sync) }}
+{{- if and (not $syncSecrets) (not (and $registry $ws)) (or $ws $sync) }}
 ---
 # Namespace-scoped Role in the release namespace for reading platform source Secrets
 # without granting cluster-wide Secret CRUD when sync.secrets.enabled=false (S16).

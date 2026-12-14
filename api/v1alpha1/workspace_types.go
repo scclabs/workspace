@@ -394,9 +394,118 @@ type WorkspaceAppliedTemplateStatus struct {
 	AppliedAt *metav1.Time `json:"appliedAt,omitempty"`
 }
 
+// WorkspaceTagRetentionPolicy declares Harbor project tag retention cleanup rules.
+type WorkspaceTagRetentionPolicy struct {
+	// keepLastCount retains the most recently pushed N tags per repository.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000
+	KeepLastCount *int32 `json:"keepLastCount,omitempty"`
+	// keepDays retains tags pushed within the last N days.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3650
+	KeepDays *int32 `json:"keepDays,omitempty"`
+	// excludeTagPattern protects matching tags (e.g. "v*") from retention deletion.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	ExcludeTagPattern string `json:"excludeTagPattern,omitempty"`
+	// schedule is the Harbor retention cron schedule (defaults to "0 0 2 * * *").
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	Schedule string `json:"schedule,omitempty"`
+}
+
+// WorkspaceRegistrySpec configures optional Harbor project lifecycle and
+// namespace read-only pull credential provisioning for a Workspace.
+// workspace strictly manages only the Harbor project, the tenant namespace
+// read-only pull Secret (imgbuild-registry-pull), and optional attachment to
+// ServiceAccount/default; it never creates build namespaces or push Secrets.
+type WorkspaceRegistrySpec struct {
+	// enabled toggles Harbor project and pull Secret provisioning for this workspace.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// project optionally overrides the Harbor project name (defaults to projectPrefix + namespace).
+	// Immutable once provisioned.
+	// +optional
+	// +kubebuilder:validation:MinLength=2
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$"
+	// +kubebuilder:validation:XValidation:rule="!(self in ['library', 'default', 'kube-system', 'kube-public', 'kube-node-lease'])",message="spec.registry.project must not use a reserved Harbor project name"
+	Project string `json:"project,omitempty"`
+	// storageQuota optionally caps Harbor project storage usage (e.g. "200Gi").
+	// Empty uses the operator default (--harbor-storage-quota-bytes).
+	// +optional
+	StorageQuota *resource.Quantity `json:"storageQuota,omitempty"`
+	// allowAdopt permits binding to an existing unlabeled Harbor project.
+	// Projects owned by another tenant or cluster are never adopted.
+	// +optional
+	AllowAdopt bool `json:"allowAdopt,omitempty"`
+	// attachToDefaultSA attaches the managed pull Secret to ServiceAccount/default (defaults to true).
+	// +optional
+	AttachToDefaultSA *bool `json:"attachToDefaultSA,omitempty"`
+	// deletionPolicy controls Harbor project behavior on Workspace deletion: Retain (default) | Delete.
+	// Delete only removes an empty project owned by this Workspace namespace.
+	// Intentionally carries no OpenAPI default so WorkspaceTemplate defaults are not
+	// overwritten before template merging; unset values default to Retain in the controller.
+	// +optional
+	// +kubebuilder:validation:Enum=Retain;Delete
+	DeletionPolicy string `json:"deletionPolicy,omitempty"`
+	// tagRetention optionally configures Harbor project tag retention cleanup rules.
+	// +optional
+	TagRetention *WorkspaceTagRetentionPolicy `json:"tagRetention,omitempty"`
+	// immutableTagPatterns optionally configures Harbor immutable tag patterns (e.g. "v*").
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	ImmutableTagPatterns []string `json:"immutableTagPatterns,omitempty"`
+	// autoScan optionally toggles automatic Harbor vulnerability scanning on image push.
+	// +optional
+	AutoScan *bool `json:"autoScan,omitempty"`
+}
+
+// WorkspaceRegistryStatus reports observed non-sensitive Harbor project connection
+// info and provisioning state for a Workspace. Credentials are never exposed here.
+type WorkspaceRegistryStatus struct {
+	// phase is Ready | Conflict | Error | Disabled.
+	// +optional
+	// +kubebuilder:validation:Enum=Ready;Conflict;Error;Disabled
+	Phase string `json:"phase,omitempty"`
+	// project is the Harbor project name backing this workspace.
+	// +optional
+	Project string `json:"project,omitempty"`
+	// projectID is Harbor's numeric project identifier.
+	// +optional
+	ProjectID int64 `json:"projectID,omitempty"`
+	// ociPrefix is the full OCI image prefix for this workspace (e.g. "harbor.example.com/team-a").
+	// +optional
+	OCIPrefix string `json:"ociPrefix,omitempty"`
+	// publicOciPrefix is the OCI image prefix for shared platform public images (e.g. "harbor.example.com/public").
+	// +optional
+	PublicOCIPrefix string `json:"publicOciPrefix,omitempty"`
+	// consoleURL is the direct Harbor Web UI URL for this project.
+	// +optional
+	ConsoleURL string `json:"consoleURL,omitempty"`
+	// pullSecret is the read-only pull Secret name provisioned in the workspace namespace.
+	// +optional
+	PullSecret string `json:"pullSecret,omitempty"`
+	// storageQuotaBytes is the effective Harbor storage quota in bytes (-1 means unlimited).
+	// +optional
+	StorageQuotaBytes *int64 `json:"storageQuotaBytes,omitempty"`
+	// storageUsedBytes is the observed Harbor project storage usage in bytes, when reported by Harbor.
+	// +optional
+	StorageUsedBytes *int64 `json:"storageUsedBytes,omitempty"`
+	// message explains conflict, disabled, or error states.
+	// +optional
+	Message string `json:"message,omitempty"`
+	// lastRotatedNonce records the most recently honored workspace.scclabs.dev/rotate-registry-at annotation value.
+	// +optional
+	LastRotatedNonce string `json:"lastRotatedNonce,omitempty"`
+}
+
 // WorkspaceSpec defines the desired state of Workspace.
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__) || oldSelf.__namespace__ == self.__namespace__)",message="spec.namespace is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace) == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)",message="spec.adoptExistingNamespace is immutable"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) && oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project) || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project) : (!has(self.registry) || (has(oldSelf.registry.project) == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project == self.registry.project)))",message="spec.registry.project is immutable once provisioned"
 // +kubebuilder:validation:XValidation:rule="has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue) || self.compute.defaultQueue != 'reserved' || (has(self.compute.reserved) && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas) && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))",message="defaultQueue 'reserved' requires an enabled reserved queue (or a templateRef providing one)"
 type WorkspaceSpec struct {
 	// displayName is shown in the UI.
@@ -453,6 +562,10 @@ type WorkspaceSpec struct {
 	// Nil disables network policy projection for this workspace.
 	// +optional
 	Network *WorkspaceNetworkSpec `json:"network,omitempty"`
+	// registry optionally configures Harbor project lifecycle, policies, and
+	// tenant namespace read-only pull credential provisioning.
+	// +optional
+	Registry *WorkspaceRegistrySpec `json:"registry,omitempty"`
 	// syncSharedResources controls whether platform sharedResources are mirrored into
 	// this namespace. Nil defaults to true for managed workspaces and false for adopted namespaces.
 	// +optional
@@ -525,6 +638,9 @@ type WorkspaceStatus struct {
 	// appliedTemplate records the WorkspaceTemplate merged into this Workspace.
 	// +optional
 	AppliedTemplate *WorkspaceAppliedTemplateStatus `json:"appliedTemplate,omitempty"`
+	// registry reports non-sensitive Harbor project connection details and state.
+	// +optional
+	Registry *WorkspaceRegistryStatus `json:"registry,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -538,6 +654,7 @@ const (
 	ConditionQuota     = "QuotaReady"
 	ConditionNetwork   = "NetworkIsolationReady"
 	ConditionQueues    = "QueuesProjected"
+	ConditionRegistry  = "RegistryReady"
 	ConditionExpired   = "Expired"
 )
 

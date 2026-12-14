@@ -111,6 +111,13 @@ func validateSecurityConfig(s *SecurityConfig) error {
 		}
 		s.ReservedSecretNames[i] = v
 	}
+	for i, raw := range s.ReservedSecretPrefixes {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return fmt.Errorf("security.reservedSecretPrefixes[%d]: must not be empty", i)
+		}
+		s.ReservedSecretPrefixes[i] = v
+	}
 	for i, raw := range s.ExemptNamespaceSuffixes {
 		v := strings.TrimSpace(raw)
 		if v == "" || strings.ContainsAny(v, " \t\r\n/") {
@@ -193,9 +200,14 @@ func isReservedSharedSecretName(name string, extraReserved []string) bool {
 	return false
 }
 
-func isBlockedSharedSourceSecretName(name string, extraReserved []string) bool {
+func isBlockedSharedSourceSecretName(name string, extraReserved, reservedPrefixes []string) bool {
 	if isReservedSharedSecretName(name, extraReserved) {
 		return true
+	}
+	for _, raw := range reservedPrefixes {
+		if p := strings.TrimSpace(raw); p != "" && strings.HasPrefix(name, p) {
+			return true
+		}
 	}
 	return strings.HasSuffix(name, "-webhook-server-cert") ||
 		strings.HasSuffix(name, "-metrics-server-cert")
@@ -226,7 +238,7 @@ func ValidateSharedSecretSource(src *corev1.Secret, platformNS string, blockedNa
 	if src.Labels[naming.LabelManagedBy] == naming.ManagedBy {
 		return fmt.Errorf("secret is managed by %s and cannot be re-mirrored", naming.ManagedBy)
 	}
-	if isBlockedSharedSourceSecretName(src.Name, blockedNames) {
+	if isBlockedSharedSourceSecretName(src.Name, blockedNames, nil) {
 		return fmt.Errorf("secret name %q is reserved and cannot be mirrored", src.Name)
 	}
 	if src.Labels[naming.LabelShareable] != "true" {
@@ -254,7 +266,11 @@ func isReservedSharedConfigMapName(name string, masks []CSIConfigMaskRule) bool 
 }
 
 func validateSharedObjectRefs(
-	kind string, refs []SharedObjectRef, isSecret bool, reservedSecrets []string, masks []CSIConfigMaskRule,
+	kind string,
+	refs []SharedObjectRef,
+	isSecret bool,
+	reservedSecrets, reservedPrefixes []string,
+	masks []CSIConfigMaskRule,
 ) error {
 	seenTargets := make(map[string]struct{}, len(refs))
 	for i := range refs {
@@ -284,7 +300,7 @@ func validateSharedObjectRefs(
 		}
 		seenTargets[target] = struct{}{}
 		if isSecret {
-			if isBlockedSharedSourceSecretName(target, reservedSecrets) {
+			if isBlockedSharedSourceSecretName(target, reservedSecrets, reservedPrefixes) {
 				return fmt.Errorf("sharedResources.%s[%d]: targetName %q is reserved by the platform", kind, i, target)
 			}
 		} else {
@@ -299,11 +315,18 @@ func validateSharedObjectRefs(
 	return nil
 }
 
-func validateSharedResources(sr *SharedResourcesConfig, reservedSecrets []string, masks []CSIConfigMaskRule) error {
-	if err := validateSharedObjectRefs("configMaps", sr.ConfigMaps, false, reservedSecrets, masks); err != nil {
+func validateSharedResources(
+	sr *SharedResourcesConfig,
+	reservedSecrets, reservedPrefixes []string,
+	masks []CSIConfigMaskRule,
+) error {
+	err := validateSharedObjectRefs(
+		"configMaps", sr.ConfigMaps, false, reservedSecrets, reservedPrefixes, masks,
+	)
+	if err != nil {
 		return err
 	}
-	return validateSharedObjectRefs("secrets", sr.Secrets, true, reservedSecrets, masks)
+	return validateSharedObjectRefs("secrets", sr.Secrets, true, reservedSecrets, reservedPrefixes, masks)
 }
 
 func validateGPUConfig(g *GPUConfig) error {

@@ -284,16 +284,16 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) ||
 		m.isVerifiedTrustedReplicaSet(ctx, nsName, req.UserInfo.Username, &env)
+	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
 
 	protectedExistingMarker, denyMsg, reason := m.validateIncomingWorkload(
-		req, nsName, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, cfg,
+		req, nsName, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, isKueueCaller, cfg,
 	)
 	if denyMsg != "" {
 		return admission.Denied(denyMsg), reason
 	}
 
 	hasParent := hasParentWorkloadOwner(env.Metadata.OwnerReferences)
-	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
 	effectiveQueue, injectQueueDefaults, qErr := m.prepareTopLevelQueue(
 		req, &env, oldEnv, templates, cronMeta, oldCronMeta, nsInfo, hasParent, trusted, isKueueCaller, cfg,
 	)
@@ -465,7 +465,7 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 	env, oldEnv *workloadEnvelope,
 	templates, oldTemplates []extractedTemplate,
 	cronMeta, oldCronMeta *cronJobMetaState,
-	trusted bool,
+	trusted, isKueueCaller bool,
 	cfg *platform.Config,
 ) (protectedExistingMarker bool, denyMsg string, reason string) {
 	if trusted {
@@ -488,7 +488,9 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 		}
 	}
 	if req.Operation == admissionv1.Update && oldEnv != nil {
-		markerFound, err := validateProtectedTrustedOrHelperUpdate(env, oldEnv, oldTemplates, oldCronMeta, cfg, m.EnabledIntegrations)
+		markerFound, err := validateProtectedTrustedOrHelperUpdate(
+			env, oldEnv, oldTemplates, oldCronMeta, isKueueCaller, cfg, m.EnabledIntegrations,
+		)
 		if err != nil {
 			return false, err.Error(), reasonSecurityGuard
 		}
@@ -514,6 +516,7 @@ func validateProtectedTrustedOrHelperUpdate(
 	env, oldEnv *workloadEnvelope,
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
+	isKueueCaller bool,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) (bool, error) {
@@ -535,8 +538,8 @@ func validateProtectedTrustedOrHelperUpdate(
 			return true, fmt.Errorf("cannot verify spec immutability for workload carrying %s: %w", marker, err)
 		}
 	}
-	stripAllowedProtectedUpdateSpecFields(env.Kind, oldSpecMap)
-	stripAllowedProtectedUpdateSpecFields(env.Kind, newSpecMap)
+	stripAllowedProtectedUpdateSpecFields(env.Kind, oldSpecMap, isKueueCaller)
+	stripAllowedProtectedUpdateSpecFields(env.Kind, newSpecMap, isKueueCaller)
 	if !equality.Semantic.DeepEqual(oldSpecMap, newSpecMap) {
 		return true, fmt.Errorf("cannot modify spec of workload carrying %s as a non-trusted caller", marker)
 	}
@@ -578,7 +581,7 @@ func findProtectedWorkloadMarker(
 	return ""
 }
 
-func stripAllowedProtectedUpdateSpecFields(kind string, specMap map[string]any) {
+func stripAllowedProtectedUpdateSpecFields(kind string, specMap map[string]any, isKueueCaller bool) {
 	if len(specMap) == 0 {
 		return
 	}
@@ -591,6 +594,34 @@ func stripAllowedProtectedUpdateSpecFields(kind string, specMap map[string]any) 
 		if len(rp) == 0 {
 			delete(specMap, "runPolicy")
 		}
+	}
+	// Kueue controllers inject scheduling placement fields (nodeSelector,
+	// tolerations, schedulingGates, priorityClassName, affinity, and pod
+	// template labels/annotations) when unsuspending admitted helper Jobs while
+	// leaving containers, volumes, and security contexts completely unchanged.
+	if isKueueCaller {
+		stripKueueSchedulingFields(specMap["template"])
+	}
+}
+
+func stripKueueSchedulingFields(tmplRaw any) {
+	tmpl, ok := tmplRaw.(map[string]any)
+	if !ok {
+		return
+	}
+	if meta, ok := tmpl["metadata"].(map[string]any); ok {
+		delete(meta, "labels")
+		delete(meta, "annotations")
+		if len(meta) == 0 {
+			delete(tmpl, "metadata")
+		}
+	}
+	if podSpec, ok := tmpl["spec"].(map[string]any); ok {
+		delete(podSpec, "nodeSelector")
+		delete(podSpec, "tolerations")
+		delete(podSpec, "schedulingGates")
+		delete(podSpec, "priorityClassName")
+		delete(podSpec, "affinity")
 	}
 }
 

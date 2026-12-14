@@ -30,6 +30,7 @@ func Merge(spec v1.WorkspaceSpec, defaults *v1.WorkspaceTemplateDefaults) v1.Wor
 	}
 	out.DeletionProtection = boolOr(out.DeletionProtection, def.DeletionProtection)
 	out.Lifecycle = mergeLifecycle(out.Lifecycle, def.Lifecycle)
+	out.Registry = mergeRegistry(out.Registry, def.Registry)
 	return out
 }
 
@@ -182,6 +183,50 @@ func mergeLifecycle(dst, def *v1.WorkspaceLifecycleSpec) *v1.WorkspaceLifecycleS
 	}
 	dst.FreezeAccessOnExpiry = boolOr(dst.FreezeAccessOnExpiry, def.FreezeAccessOnExpiry)
 	dst.GracePeriodAfterExpiry = durationOr(dst.GracePeriodAfterExpiry, def.GracePeriodAfterExpiry)
+	return dst
+}
+
+func mergeRegistry(dst, def *v1.WorkspaceRegistrySpec) *v1.WorkspaceRegistrySpec {
+	if def == nil {
+		return dst
+	}
+	if dst == nil {
+		return def
+	}
+	if dst.Project == "" {
+		dst.Project = def.Project
+	}
+	dst.StorageQuota = quantityOr(dst.StorageQuota, def.StorageQuota)
+	if !dst.AllowAdopt {
+		dst.AllowAdopt = def.AllowAdopt
+	}
+	dst.AttachToDefaultSA = boolOr(dst.AttachToDefaultSA, def.AttachToDefaultSA)
+	if dst.DeletionPolicy == "" {
+		dst.DeletionPolicy = def.DeletionPolicy
+	}
+	dst.TagRetention = mergeTagRetention(dst.TagRetention, def.TagRetention)
+	if len(dst.ImmutableTagPatterns) == 0 && len(def.ImmutableTagPatterns) > 0 {
+		dst.ImmutableTagPatterns = def.ImmutableTagPatterns
+	}
+	dst.AutoScan = boolOr(dst.AutoScan, def.AutoScan)
+	return dst
+}
+
+func mergeTagRetention(dst, def *v1.WorkspaceTagRetentionPolicy) *v1.WorkspaceTagRetentionPolicy {
+	if def == nil {
+		return dst
+	}
+	if dst == nil {
+		return def
+	}
+	dst.KeepLastCount = int32Or(dst.KeepLastCount, def.KeepLastCount)
+	dst.KeepDays = int32Or(dst.KeepDays, def.KeepDays)
+	if dst.ExcludeTagPattern == "" {
+		dst.ExcludeTagPattern = def.ExcludeTagPattern
+	}
+	if dst.Schedule == "" {
+		dst.Schedule = def.Schedule
+	}
 	return dst
 }
 

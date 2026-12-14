@@ -1604,6 +1604,25 @@ func TestWorkloadMutatorKueueUpdatePreservesPlatformMetadata(t *testing.T) {
 	if r := admit(newJob(false, nil), newJob(true, nil)); !r.Allowed {
 		t.Fatalf("expected Kueue unsuspend of platform-created Job allowed, got %+v", r.Result)
 	}
+	// Kueue unsuspending and injecting ResourceFlavor nodeSelector/tolerations on helper Job: allowed.
+	kueueScheduled := newJob(false, nil)
+	kueuePodSpec := kueueScheduled["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	kueuePodSpec["nodeSelector"] = map[string]any{"workspace.scclabs.dev/pool": "cpu-ondemand"}
+	kueuePodSpec["tolerations"] = []any{map[string]any{
+		"key":      "workspace.scclabs.dev/pool",
+		"operator": "Equal",
+		"value":    "cpu-ondemand",
+		"effect":   "NoSchedule",
+	}}
+	if r := admit(kueueScheduled, newJob(true, nil)); !r.Allowed {
+		t.Fatalf("expected Kueue unsuspend + scheduling placement on helper Job allowed, got %+v", r.Result)
+	}
+	// Kueue mutating container image on helper Job: denied.
+	kueueTamper := newJob(false, nil)
+	kueueTamper["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["image"] = "evil:latest"
+	if r := admit(kueueTamper, newJob(true, nil)); r.Allowed {
+		t.Fatal("expected Kueue UPDATE mutating helper Job container image to be denied")
+	}
 	// Changing a protected value or adding a new protected key on UPDATE: denied.
 	if r := admit(newJob(false, map[string]any{"devbox.scclabs.dev/devbox": "other"}), newJob(true, nil)); r.Allowed {
 		t.Fatal("expected UPDATE changing devbox.scclabs.dev/devbox to be denied")

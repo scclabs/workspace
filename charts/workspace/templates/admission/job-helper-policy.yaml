@@ -55,6 +55,10 @@ spec:
   variables:
   - name: isUpdate
     expression: "request.operation == 'UPDATE'"
+  {{- if $kueueEnabled }}
+  - name: isKueueController
+    expression: "request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
+  {{- end }}
   - name: podTemplate
     expression: >-
       object.kind == 'CronJob'
@@ -140,6 +144,27 @@ spec:
       object.spec == oldObject.spec ||
       (variables.isSystemController &&
        variables.podTemplate == variables.oldPodTemplate)
+      {{- if $kueueEnabled }} ||
+      (variables.isKueueController &&
+       has(variables.podTemplate.spec) && has(variables.oldPodTemplate.spec) &&
+       has(variables.podTemplate.spec.containers) && has(variables.oldPodTemplate.spec.containers) &&
+       variables.podTemplate.spec.containers == variables.oldPodTemplate.spec.containers &&
+       ((!has(variables.podTemplate.spec.initContainers) && !has(variables.oldPodTemplate.spec.initContainers)) ||
+        (has(variables.podTemplate.spec.initContainers) && has(variables.oldPodTemplate.spec.initContainers) &&
+         variables.podTemplate.spec.initContainers == variables.oldPodTemplate.spec.initContainers)) &&
+       ((!has(variables.podTemplate.spec.ephemeralContainers) && !has(variables.oldPodTemplate.spec.ephemeralContainers)) ||
+        (has(variables.podTemplate.spec.ephemeralContainers) && has(variables.oldPodTemplate.spec.ephemeralContainers) &&
+         variables.podTemplate.spec.ephemeralContainers == variables.oldPodTemplate.spec.ephemeralContainers)) &&
+       ((!has(variables.podTemplate.spec.volumes) && !has(variables.oldPodTemplate.spec.volumes)) ||
+        (has(variables.podTemplate.spec.volumes) && has(variables.oldPodTemplate.spec.volumes) &&
+         variables.podTemplate.spec.volumes == variables.oldPodTemplate.spec.volumes)) &&
+       ((!has(variables.podTemplate.spec.securityContext) && !has(variables.oldPodTemplate.spec.securityContext)) ||
+        (has(variables.podTemplate.spec.securityContext) && has(variables.oldPodTemplate.spec.securityContext) &&
+         variables.podTemplate.spec.securityContext == variables.oldPodTemplate.spec.securityContext)) &&
+       ((!has(variables.podTemplate.spec.serviceAccountName) && !has(variables.oldPodTemplate.spec.serviceAccountName)) ||
+        (has(variables.podTemplate.spec.serviceAccountName) && has(variables.oldPodTemplate.spec.serviceAccountName) &&
+         variables.podTemplate.spec.serviceAccountName == variables.oldPodTemplate.spec.serviceAccountName)))
+      {{- end }}
     message: "Protected trusted-workload or helper workload spec/podTemplate cannot be mutated on UPDATE by non-trusted callers"
     reason: Forbidden
   - expression: >-

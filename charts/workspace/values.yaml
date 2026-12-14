@@ -440,8 +440,14 @@ admissionPolicy:
   protectedManagedBy:
     - workspace
   # Reserved Secret names in tenant namespaces protected by secret-policy and blocked from
-  # tenant Pod mount/env/envFrom/imagePullSecrets references even before creation.
+  # tenant Pod volume/env/envFrom references even before creation (imagePullSecrets references
+  # remain permitted so managed pull Secrets attached to ServiceAccount/default work).
+  # "imgbuild-registry-pull" is appended automatically when registry.enabled=true.
   reservedSecretNames: []
+  # Reserved Secret name prefixes in tenant namespaces protected by secret-policy and blocked from
+  # tenant Pod volume/env/envFrom/imagePullSecrets references even before creation.
+  # "devbox-commit-" is appended automatically when integrations.devbox.enabled=true.
+  reservedSecretPrefixes: []
   # Optional tenant container image allowlist and tag hygiene policy (opt-in so
   # existing clusters are not unexpectedly blocked on upgrade).
   imagePolicy:
@@ -490,3 +496,40 @@ platform:
   ## Merged with chart-derived integration/security/storage defaults into
   ## ConfigMap "workspace-platform" (data["config.yaml"]).
   config: {}
+
+## Optional Harbor registry integration for per-Workspace Harbor projects,
+## governance policies, and dual-slot rotating read-only pull Secrets in tenant namespaces.
+## Disabled by default so the chart grants zero cluster-wide Secret write RBAC
+## and carries zero Harbor dependency out of the box.
+registry:
+  enabled: false
+  harbor:
+    # Base HTTPS URL of Harbor v2 (required when registry.enabled=true).
+    url: ""
+    # Existing Secret in the release namespace holding Harbor credentials (required when registry.enabled=true).
+    existingSecret: ""
+    # Secret key holding the Harbor username (injected as HARBOR_USERNAME).
+    usernameKey: "username"
+    # Secret key holding the Harbor password (injected as HARBOR_PASSWORD).
+    passwordKey: "password"
+    # Optional ConfigMap in the release namespace containing a custom Harbor root CA PEM bundle.
+    caConfigMap: ""
+    # Key inside caConfigMap holding the PEM certificate bundle.
+    caConfigMapKey: "ca.crt"
+    # Skip TLS certificate verification when connecting to Harbor (--harbor-insecure).
+    insecure: false
+    # Distinct cluster identifier stamped into Harbor project owner labels and robot names
+    # when multiple clusters share one Harbor instance.
+    clusterName: ""
+    # Optional Harbor project name prefix (empty maps 1:1 with the Kubernetes namespace name).
+    projectPrefix: ""
+    # Shared platform public Harbor project granted read-only pull access (empty disables).
+    publicProject: "public"
+    # Default Harbor project storage quota in bytes (-1 means unlimited).
+    storageQuotaBytes: -1
+    # Lifetime of provisioned pull robot accounts.
+    robotTTL: "720h"
+    # Overlap grace period before retiring the previous robot slot after Secret rotation.
+    rotationGracePeriod: "10m"
+    # Remaining TTL fraction triggering proactive dual-slot rotation (0 < threshold < 1).
+    rotationThreshold: 0.2

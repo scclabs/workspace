@@ -79,6 +79,20 @@ func fullDefaults(t *testing.T) *v1.WorkspaceTemplateDefaults {
 			FreezeAccessOnExpiry:   new(true),
 			GracePeriodAfterExpiry: ptrDuration(7 * 24 * time.Hour),
 		},
+		Registry: &v1.WorkspaceRegistrySpec{
+			Enabled:           true,
+			StorageQuota:      mustQuantity(t, "100Gi"),
+			AttachToDefaultSA: new(true),
+			DeletionPolicy:    "Retain",
+			TagRetention: &v1.WorkspaceTagRetentionPolicy{
+				KeepLastCount:     new(int32(20)),
+				KeepDays:          new(int32(30)),
+				ExcludeTagPattern: "v*,release-*",
+				Schedule:          "0 0 2 * * *",
+			},
+			ImmutableTagPatterns: []string{"v*"},
+			AutoScan:             new(true),
+		},
 	}
 }
 
@@ -144,6 +158,27 @@ func TestMergeInheritsUnsetWorkspaceFields(t *testing.T) {
 		got.Lifecycle.GracePeriodAfterExpiry.Duration != 7*24*time.Hour {
 		t.Errorf("Lifecycle = %+v", got.Lifecycle)
 	}
+	if got.Registry == nil || !got.Registry.Enabled {
+		t.Fatalf("Registry = %+v, want inherited enabled registry", got.Registry)
+	}
+	if got.Registry.StorageQuota == nil || got.Registry.StorageQuota.Cmp(resource.MustParse("100Gi")) != 0 {
+		t.Errorf("Registry.StorageQuota = %v, want 100Gi", got.Registry.StorageQuota)
+	}
+	if got.Registry.AttachToDefaultSA == nil || !*got.Registry.AttachToDefaultSA {
+		t.Errorf("Registry.AttachToDefaultSA = %v, want true", got.Registry.AttachToDefaultSA)
+	}
+	if got.Registry.DeletionPolicy != "Retain" {
+		t.Errorf("Registry.DeletionPolicy = %q, want Retain", got.Registry.DeletionPolicy)
+	}
+	if got.Registry.TagRetention == nil || got.Registry.TagRetention.KeepLastCount == nil || *got.Registry.TagRetention.KeepLastCount != 20 {
+		t.Errorf("Registry.TagRetention = %+v, want KeepLastCount=20", got.Registry.TagRetention)
+	}
+	if !equality.Semantic.DeepEqual(got.Registry.ImmutableTagPatterns, []string{"v*"}) {
+		t.Errorf("Registry.ImmutableTagPatterns = %v", got.Registry.ImmutableTagPatterns)
+	}
+	if got.Registry.AutoScan == nil || !*got.Registry.AutoScan {
+		t.Errorf("Registry.AutoScan = %v, want true", got.Registry.AutoScan)
+	}
 }
 
 func TestMergeWorkspaceFieldsWin(t *testing.T) {
@@ -169,6 +204,16 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 		DeletionProtection: new(false),
 		Lifecycle: &v1.WorkspaceLifecycleSpec{
 			FreezeAccessOnExpiry: new(false),
+		},
+		Registry: &v1.WorkspaceRegistrySpec{
+			Enabled:           true,
+			Project:           "custom-proj",
+			StorageQuota:      mustQuantity(t, "500Gi"),
+			AttachToDefaultSA: new(false),
+			TagRetention: &v1.WorkspaceTagRetentionPolicy{
+				KeepLastCount: new(int32(5)),
+			},
+			AutoScan: new(false),
 		},
 	}
 	got := Merge(spec, def)
@@ -216,6 +261,33 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 	if got.Lifecycle.GracePeriodAfterExpiry == nil {
 		t.Errorf("Lifecycle.GracePeriodAfterExpiry not inherited")
 	}
+	if got.Registry == nil || !got.Registry.Enabled || got.Registry.Project != "custom-proj" {
+		t.Fatalf("Registry = %+v, want enabled custom-proj", got.Registry)
+	}
+	if got.Registry.StorageQuota == nil || got.Registry.StorageQuota.Cmp(resource.MustParse("500Gi")) != 0 {
+		t.Errorf("Registry.StorageQuota = %v, want 500Gi", got.Registry.StorageQuota)
+	}
+	if got.Registry.AttachToDefaultSA == nil || *got.Registry.AttachToDefaultSA {
+		t.Errorf("Registry.AttachToDefaultSA = %v, want explicit false", got.Registry.AttachToDefaultSA)
+	}
+	if got.Registry.DeletionPolicy != "Retain" {
+		t.Errorf("Registry.DeletionPolicy = %q, want inherited Retain", got.Registry.DeletionPolicy)
+	}
+	if got.Registry.TagRetention == nil || *got.Registry.TagRetention.KeepLastCount != 5 || *got.Registry.TagRetention.KeepDays != 30 {
+		t.Errorf("Registry.TagRetention = %+v, want explicit KeepLastCount=5 and inherited KeepDays=30", got.Registry.TagRetention)
+	}
+	if !equality.Semantic.DeepEqual(got.Registry.ImmutableTagPatterns, []string{"v*"}) {
+		t.Errorf("Registry.ImmutableTagPatterns = %v, want inherited [v*]", got.Registry.ImmutableTagPatterns)
+	}
+	if got.Registry.AutoScan == nil || *got.Registry.AutoScan {
+		t.Errorf("Registry.AutoScan = %v, want explicit false", got.Registry.AutoScan)
+	}
+
+	// Explicit registry: {enabled: false} opts out of a template with registry.enabled=true.
+	optOut := Merge(v1.WorkspaceSpec{Registry: &v1.WorkspaceRegistrySpec{Enabled: false}}, def)
+	if optOut.Registry == nil || optOut.Registry.Enabled {
+		t.Errorf("expected explicit registry.enabled=false to stay false, got %+v", optOut.Registry)
+	}
 }
 
 func TestMergeDoesNotMutateInputs(t *testing.T) {
@@ -240,6 +312,9 @@ func TestMergeDoesNotMutateInputs(t *testing.T) {
 	*got.Quota.LimitRange.DefaultCPU = resource.MustParse("7")
 	got.StoragePools[0] = "mutated"
 	got.Lifecycle.GracePeriodAfterExpiry.Duration = 0
+	*got.Registry.StorageQuota = resource.MustParse("1Gi")
+	got.Registry.ImmutableTagPatterns[0] = "mutated"
+	*got.Registry.TagRetention.KeepLastCount = 999
 	if def.Quota.LimitRange.DefaultCPU.Cmp(resource.MustParse("500m")) != 0 {
 		t.Errorf("result aliases template LimitRange")
 	}
@@ -248,6 +323,15 @@ func TestMergeDoesNotMutateInputs(t *testing.T) {
 	}
 	if def.Lifecycle.GracePeriodAfterExpiry.Duration != 7*24*time.Hour {
 		t.Errorf("result aliases template Lifecycle")
+	}
+	if def.Registry.StorageQuota.Cmp(resource.MustParse("100Gi")) != 0 {
+		t.Errorf("result aliases template Registry.StorageQuota")
+	}
+	if def.Registry.ImmutableTagPatterns[0] != "v*" {
+		t.Errorf("result aliases template Registry.ImmutableTagPatterns")
+	}
+	if *def.Registry.TagRetention.KeepLastCount != 20 {
+		t.Errorf("result aliases template Registry.TagRetention")
 	}
 	if got.Network.EgressAllowDomains[0] != "corp.example.com" {
 		t.Errorf("explicit EgressAllowDomains lost: %v", got.Network.EgressAllowDomains)

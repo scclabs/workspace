@@ -64,6 +64,34 @@
 {{- if and (hasKey $mgr "gomemlimit") (not (kindIs "invalid" $mgr.gomemlimit)) }}
 {{-   $gomemlimit = toString $mgr.gomemlimit }}
 {{- end }}
+{{- $registryEnabled := eq (include "workspace.registryEnabled" .) "true" }}
+{{- $registryActive := and $registryEnabled (ne $effectiveMode "webhook") }}
+{{- $harbor := (.Values.registry | default dict).harbor | default dict }}
+{{- $harborURL := trim (toString ($harbor.url | default "")) }}
+{{- $harborSecret := trim (toString ($harbor.existingSecret | default "")) }}
+{{- $harborCA := trim (toString ($harbor.caConfigMap | default "")) }}
+{{- $harborCAKey := trim (toString ($harbor.caConfigMapKey | default "ca.crt")) }}
+{{- $harborCAEnabled := and $registryActive (ne $harborCA "") }}
+{{- $harborPublicProject := "public" }}
+{{- if and (hasKey $harbor "publicProject") (not (kindIs "invalid" $harbor.publicProject)) }}
+{{-   $harborPublicProject = toString $harbor.publicProject }}
+{{- end }}
+{{- $harborStorageQuota := -1 }}
+{{- if and (hasKey $harbor "storageQuotaBytes") (not (kindIs "invalid" $harbor.storageQuotaBytes)) (ne (toString $harbor.storageQuotaBytes) "") }}
+{{-   $harborStorageQuota = $harbor.storageQuotaBytes | int64 }}
+{{- end }}
+{{- $harborRotationThreshold := 0.2 }}
+{{- if and (hasKey $harbor "rotationThreshold") (not (kindIs "invalid" $harbor.rotationThreshold)) (ne (toString $harbor.rotationThreshold) "") }}
+{{-   $harborRotationThreshold = $harbor.rotationThreshold }}
+{{- end }}
+{{- if $registryActive }}
+{{-   if eq $harborURL "" }}
+{{-     fail "registry.harbor.url is required when registry.enabled=true" }}
+{{-   end }}
+{{-   if eq $harborSecret "" }}
+{{-     fail "registry.harbor.existingSecret is required when registry.enabled=true" }}
+{{-   end }}
+{{- end }}
 {{- if $useStatefulSet }}
 apiVersion: v1
 kind: Service
@@ -218,6 +246,26 @@ spec:
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
         {{- end }}
+        {{- if $registryActive }}
+        - --harbor-url={{ $harborURL }}
+        {{- if $harborCAEnabled }}
+        - --harbor-ca-file=/etc/workspace/harbor-ca/{{ $harborCAKey }}
+        {{- end }}
+        {{- if $harbor.insecure }}
+        - --harbor-insecure=true
+        {{- end }}
+        {{- if $harbor.clusterName }}
+        - --harbor-cluster-name={{ $harbor.clusterName }}
+        {{- end }}
+        {{- if $harbor.projectPrefix }}
+        - --harbor-project-prefix={{ $harbor.projectPrefix }}
+        {{- end }}
+        - --harbor-public-project={{ $harborPublicProject }}
+        - --harbor-storage-quota-bytes={{ $harborStorageQuota }}
+        - --harbor-robot-ttl={{ $harbor.robotTTL | default "720h" }}
+        - --harbor-rotation-grace-period={{ $harbor.rotationGracePeriod | default "10m" }}
+        - --harbor-rotation-threshold={{ $harborRotationThreshold }}
+        {{- end }}
         {{- range ($mgr.args | default list) }}
         - {{ tpl . $ }}
         {{- end }}
@@ -236,6 +284,18 @@ spec:
         {{- if ne $gomemlimit "" }}
         - name: GOMEMLIMIT
           value: {{ $gomemlimit | quote }}
+        {{- end }}
+        {{- if $registryActive }}
+        - name: HARBOR_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: {{ $harborSecret }}
+              key: {{ $harbor.usernameKey | default "username" }}
+        - name: HARBOR_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $harborSecret }}
+              key: {{ $harbor.passwordKey | default "password" }}
         {{- end }}
         image: "{{ $img.repository | default "controller" }}{{- if not (contains "@" ($img.repository | default "controller")) }}:{{ $img.tag | default .Chart.AppVersion }}{{- end }}"
         {{- with $img.pullPolicy }}
@@ -291,9 +351,14 @@ spec:
             name: metrics-certs
             readOnly: true
           {{- end }}
+          {{- if $harborCAEnabled }}
+          - mountPath: /etc/workspace/harbor-ca
+            name: harbor-ca
+            readOnly: true
+          {{- end }}
           {{- if $mgr.extraVolumeMounts }}
           {{- toYaml $mgr.extraVolumeMounts | nindent 10 }}
-          {{- else if not (or $managerRunsWebhook $metricsCertEnabled) }}
+          {{- else if not (or $managerRunsWebhook $metricsCertEnabled $harborCAEnabled) }}
           []
           {{- end }}
       securityContext:
@@ -319,9 +384,14 @@ spec:
             defaultMode: 420
             secretName: {{ include "workspace.metricsCertSecretName" . }}
         {{- end }}
+        {{- if $harborCAEnabled }}
+        - name: harbor-ca
+          configMap:
+            name: {{ $harborCA }}
+        {{- end }}
         {{- if $mgr.extraVolumes }}
         {{- toYaml $mgr.extraVolumes | nindent 8 }}
-        {{- else if not (or $managerRunsWebhook $metricsCertEnabled) }}
+        {{- else if not (or $managerRunsWebhook $metricsCertEnabled $harborCAEnabled) }}
         []
         {{- end }}
 {{- end }}

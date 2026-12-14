@@ -673,6 +673,97 @@ spec:
                   rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
                 - message: quota.maxMemory must be greater than zero
                   rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
+              registry:
+                description: |-
+                  registry optionally configures Harbor project lifecycle, policies, and
+                  tenant namespace read-only pull credential provisioning.
+                properties:
+                  allowAdopt:
+                    description: |-
+                      allowAdopt permits binding to an existing unlabeled Harbor project.
+                      Projects owned by another tenant or cluster are never adopted.
+                    type: boolean
+                  attachToDefaultSA:
+                    description: attachToDefaultSA attaches the managed pull Secret
+                      to ServiceAccount/default (defaults to true).
+                    type: boolean
+                  autoScan:
+                    description: autoScan optionally toggles automatic Harbor vulnerability
+                      scanning on image push.
+                    type: boolean
+                  deletionPolicy:
+                    description: |-
+                      deletionPolicy controls Harbor project behavior on Workspace deletion: Retain (default) | Delete.
+                      Delete only removes an empty project owned by this Workspace namespace.
+                      Intentionally carries no OpenAPI default so WorkspaceTemplate defaults are not
+                      overwritten before template merging; unset values default to Retain in the controller.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                  enabled:
+                    description: enabled toggles Harbor project and pull Secret provisioning
+                      for this workspace.
+                    type: boolean
+                  immutableTagPatterns:
+                    description: immutableTagPatterns optionally configures Harbor
+                      immutable tag patterns (e.g. "v*").
+                    items:
+                      type: string
+                    maxItems: 16
+                    type: array
+                  project:
+                    description: |-
+                      project optionally overrides the Harbor project name (defaults to projectPrefix + namespace).
+                      Immutable once provisioned.
+                    maxLength: 255
+                    minLength: 2
+                    pattern: ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: spec.registry.project must not use a reserved Harbor
+                        project name
+                      rule: '!(self in [''library'', ''default'', ''kube-system'',
+                        ''kube-public'', ''kube-node-lease''])'
+                  storageQuota:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      storageQuota optionally caps Harbor project storage usage (e.g. "200Gi").
+                      Empty uses the operator default (--harbor-storage-quota-bytes).
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  tagRetention:
+                    description: tagRetention optionally configures Harbor project
+                      tag retention cleanup rules.
+                    properties:
+                      excludeTagPattern:
+                        description: excludeTagPattern protects matching tags (e.g.
+                          "v*") from retention deletion.
+                        maxLength: 128
+                        type: string
+                      keepDays:
+                        description: keepDays retains tags pushed within the last
+                          N days.
+                        format: int32
+                        maximum: 3650
+                        minimum: 1
+                        type: integer
+                      keepLastCount:
+                        description: keepLastCount retains the most recently pushed
+                          N tags per repository.
+                        format: int32
+                        maximum: 1000
+                        minimum: 1
+                        type: integer
+                      schedule:
+                        description: schedule is the Harbor retention cron schedule
+                          (defaults to "0 0 2 * * *").
+                        maxLength: 64
+                        type: string
+                    type: object
+                type: object
               resourcePools:
                 description: |-
                   resourcePools lists physical ResourcePool names this workspace may explicitly target
@@ -741,6 +832,13 @@ spec:
             - message: spec.adoptExistingNamespace is immutable
               rule: '(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace)
                 == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)'
+            - message: spec.registry.project is immutable once provisioned
+              rule: '(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) &&
+                oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project)
+                || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project
+                == self.registry.project) : (!has(self.registry) || (has(oldSelf.registry.project)
+                == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project
+                == self.registry.project)))'
             - message: defaultQueue 'reserved' requires an enabled reserved queue
                 (or a templateRef providing one)
               rule: 'has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue)
@@ -886,6 +984,59 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              registry:
+                description: registry reports non-sensitive Harbor project connection
+                  details and state.
+                properties:
+                  consoleURL:
+                    description: consoleURL is the direct Harbor Web UI URL for this
+                      project.
+                    type: string
+                  lastRotatedNonce:
+                    description: lastRotatedNonce records the most recently honored
+                      workspace.scclabs.dev/rotate-registry-at annotation value.
+                    type: string
+                  message:
+                    description: message explains conflict, disabled, or error states.
+                    type: string
+                  ociPrefix:
+                    description: ociPrefix is the full OCI image prefix for this workspace
+                      (e.g. "harbor.example.com/team-a").
+                    type: string
+                  phase:
+                    description: phase is Ready | Conflict | Error | Disabled.
+                    enum:
+                    - Ready
+                    - Conflict
+                    - Error
+                    - Disabled
+                    type: string
+                  project:
+                    description: project is the Harbor project name backing this workspace.
+                    type: string
+                  projectID:
+                    description: projectID is Harbor's numeric project identifier.
+                    format: int64
+                    type: integer
+                  publicOciPrefix:
+                    description: publicOciPrefix is the OCI image prefix for shared
+                      platform public images (e.g. "harbor.example.com/public").
+                    type: string
+                  pullSecret:
+                    description: pullSecret is the read-only pull Secret name provisioned
+                      in the workspace namespace.
+                    type: string
+                  storageQuotaBytes:
+                    description: storageQuotaBytes is the effective Harbor storage
+                      quota in bytes (-1 means unlimited).
+                    format: int64
+                    type: integer
+                  storageUsedBytes:
+                    description: storageUsedBytes is the observed Harbor project storage
+                      usage in bytes, when reported by Harbor.
+                    format: int64
+                    type: integer
+                type: object
             type: object
         required:
         - spec

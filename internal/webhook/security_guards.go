@@ -261,7 +261,19 @@ func isReservedPlatformSecretName(name string, cfg *platform.Config) bool {
 			}
 		}
 	}
-	return false
+	return isReservedSecretPrefix(name, cfg)
+}
+
+func isReservedSecretPrefix(name string, cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, raw := range cfg.Security.ReservedSecretPrefixes {
+		if p := strings.TrimSpace(raw); p != "" && strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return cfg.Integrations.DevBox && strings.HasPrefix(name, "devbox-commit-")
 }
 
 func isPlatformManagedSecretLabels(labels map[string]string, cfg *platform.Config) bool {
@@ -848,6 +860,11 @@ func validatePodSecretAndEnvRefs(
 	v := newSecretEnvValidator(metaReader, catReader, apiReader, namespace, cfg)
 	if err := v.checkVolumes(ctx, ps.Volumes); err != nil {
 		return err
+	}
+	for i := range ps.ImagePullSecrets {
+		if name := ps.ImagePullSecrets[i].Name; isReservedSecretPrefix(name, cfg) {
+			return fmt.Errorf("imagePullSecrets: referencing reserved platform Secret %q is forbidden in Workspace namespaces", name)
+		}
 	}
 	for i := range ps.Containers {
 		c := &ps.Containers[i]
