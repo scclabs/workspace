@@ -354,7 +354,8 @@ security:
 		t.Fatal("expected non-trusted UPDATE adding protected metadata on trusted-workload Deployment to be denied")
 	}
 
-	// Non-trusted HPA updating spec.replicas + benign metadata MUST be ALLOWED.
+	// SEC-17: Non-trusted tenant scaling spec.replicas on trusted-workload Deployment MUST be DENIED,
+	// while benign metadata-only UPDATE without spec changes remains ALLOWED.
 	scaledDep := map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
@@ -368,8 +369,21 @@ security:
 			"template": oldTrustedDep["spec"].(map[string]any)["template"],
 		},
 	}
-	if resp := admitUpdate("alice", oldTrustedDep, scaledDep); !resp.Allowed {
-		t.Fatalf("expected non-trusted replicas scaling on trusted-workload Deployment to be allowed, got %+v", resp.Result)
+	if resp := admitUpdate("alice", oldTrustedDep, scaledDep); resp.Allowed {
+		t.Fatal("expected non-trusted replicas scaling on trusted-workload Deployment to be denied (SEC-17)")
+	}
+	benignMetaDep := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":      "platform-svc",
+			"namespace": "team-c3",
+			"labels":    map[string]string{"app": "benign"},
+		},
+		"spec": oldTrustedDep["spec"],
+	}
+	if resp := admitUpdate("alice", oldTrustedDep, benignMetaDep); !resp.Allowed {
+		t.Fatalf("expected benign metadata update on trusted-workload Deployment to be allowed, got %+v", resp.Result)
 	}
 
 	// 2. Existing Job carrying trusted-workload=true: parallelism/completions mutation MUST be DENIED; suspend toggle ALLOWED.
@@ -479,8 +493,8 @@ security:
 			"template": oldHelperDep["spec"].(map[string]any)["template"],
 		},
 	}
-	if resp := admitUpdate("alice", oldHelperDep, scaledHelperDep); !resp.Allowed {
-		t.Fatalf("expected non-trusted replicas update on devbox helper Deployment to be allowed, got %+v", resp.Result)
+	if resp := admitUpdate("alice", oldHelperDep, scaledHelperDep); resp.Allowed {
+		t.Fatal("expected non-trusted replicas update on devbox helper Deployment to be denied (SEC-17)")
 	}
 }
 
@@ -1533,8 +1547,8 @@ storage:
 	if apiCounter.rsGets.Load() != 1 || apiCounter.depGets.Load() != 1 {
 		t.Fatalf("expected rdmaOwnerCache to coalesce 5 calls into 1 RS + 1 Deployment GET, got rs=%d dep=%d", apiCounter.rsGets.Load(), apiCounter.depGets.Load())
 	}
-	// Advance past 2s TTL -> must re-verify!
-	now = now.Add(3 * time.Second)
+	// Advance past TTL -> must re-verify!
+	now = now.Add(defaultRDMAOwnerCacheTTL + time.Second)
 	if err := pm.verifyPodMultiNodeOwner(context.Background(), "team-perf", rdmaRefs); err != nil {
 		t.Fatalf("expected valid multi-node RDMA pod after TTL refresh, got %v", err)
 	}

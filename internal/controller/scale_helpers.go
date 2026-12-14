@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"maps"
 	"slices"
 	"strconv"
@@ -37,8 +38,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/internal/integration/kueue"
-	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 )
@@ -157,24 +158,35 @@ func StripManagerObjectTransform() toolscache.TransformFunc {
 	}
 }
 
+// podAccountingLabelKeys is the exact 4-key label allowlist retained by
+// StripPodCacheTransform for NodeAccountingStore spot/queue accounting.
+var podAccountingLabelKeys = [...]string{
+	"kueue.x-k8s.io/queue-name",
+	"kueue.x-k8s.io/local-queue-name",
+	"kueue.x-k8s.io/priority-class",
+	naming.LabelQueueClass,
+}
+
 // StripPodCacheTransform discards heavy unused Pod fields (envs, envFrom, args,
-// mounts, volumes, probes, statuses, managedFields, last-applied-configuration)
-// while retaining the exact subset required by NodeAccountingStore, queue/quota
-// accounting, and Pod effective request accounting: ObjectMeta labels/annotations,
-// deletion timestamp, spec.nodeName, spec.priorityClassName, and per-container
-// resource requests.
+// mounts, volumes, probes, statuses, managedFields, all Annotations, and
+// non-accounting Labels) while retaining the exact subset required by
+// NodeAccountingStore: the 4 accounting labels, deletion timestamp, spec.nodeName,
+// spec.priorityClassName, spec.priority, overhead, and per-container resource requests.
 func StripPodCacheTransform() toolscache.TransformFunc {
 	return func(obj any) (any, error) {
 		pod, ok := obj.(*corev1.Pod)
 		if !ok {
 			return obj, nil
 		}
-		keptLabels := maps.Clone(pod.Labels)
-		keptAnns := maps.Clone(pod.Annotations)
-		if _, exists := keptAnns[annotationLastAppliedConfig]; exists {
-			delete(keptAnns, annotationLastAppliedConfig)
-			if len(keptAnns) == 0 {
-				keptAnns = nil
+		var keptLabels map[string]string
+		if len(pod.Labels) > 0 {
+			for _, k := range podAccountingLabelKeys {
+				if v, exists := pod.Labels[k]; exists {
+					if keptLabels == nil {
+						keptLabels = make(map[string]string, len(podAccountingLabelKeys))
+					}
+					keptLabels[k] = v
+				}
 			}
 		}
 		keepContainers := func(src []corev1.Container, keepRestartPolicy bool) []corev1.Container {
@@ -214,7 +226,7 @@ func StripPodCacheTransform() toolscache.TransformFunc {
 				ResourceVersion:   pod.ResourceVersion,
 				DeletionTimestamp: pod.DeletionTimestamp,
 				Labels:            keptLabels,
-				Annotations:       keptAnns,
+				Annotations:       nil,
 			},
 			Spec: corev1.PodSpec{
 				NodeName:          pod.Spec.NodeName,
@@ -230,6 +242,84 @@ func StripPodCacheTransform() toolscache.TransformFunc {
 			},
 		}
 		return pod, nil
+	}
+}
+
+// StripNamespaceCacheTransform strips ManagedFields and non-workspace annotations
+// from cached Namespaces, keeping Name, UID, ResourceVersion, DeletionTimestamp,
+// Labels, Finalizers, Status.Phase, and workspace.scclabs.dev/* annotations.
+func StripNamespaceCacheTransform() toolscache.TransformFunc {
+	return func(obj any) (any, error) {
+		ns, ok := obj.(*corev1.Namespace)
+		if !ok {
+			return obj, nil
+		}
+		var keptAnns map[string]string
+		for k, v := range ns.Annotations {
+			if strings.HasPrefix(k, "workspace.scclabs.dev/") {
+				if keptAnns == nil {
+					keptAnns = make(map[string]string, 4)
+				}
+				keptAnns[k] = v
+			}
+		}
+		*ns = corev1.Namespace{
+			TypeMeta: ns.TypeMeta,
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              ns.Name,
+				UID:               ns.UID,
+				ResourceVersion:   ns.ResourceVersion,
+				DeletionTimestamp: ns.DeletionTimestamp,
+				Labels:            ns.Labels,
+				Annotations:       keptAnns,
+				Finalizers:        ns.Finalizers,
+			},
+			Spec:   ns.Spec,
+			Status: corev1.NamespaceStatus{Phase: ns.Status.Phase},
+		}
+		return ns, nil
+	}
+}
+
+// StripPVCCacheTransform retains only the minimal PersistentVolumeClaim fields
+// needed by webhook CSI config-mask matching (UID, storageClassName, volumeName,
+// phase, and storage-provisioner annotations).
+func StripPVCCacheTransform() toolscache.TransformFunc {
+	return func(obj any) (any, error) {
+		pvc, ok := obj.(*corev1.PersistentVolumeClaim)
+		if !ok {
+			return obj, nil
+		}
+		var keptAnns map[string]string
+		for _, k := range []string{
+			"volume.beta.kubernetes.io/storage-provisioner",
+			"volume.kubernetes.io/storage-provisioner",
+		} {
+			if v, exists := pvc.Annotations[k]; exists {
+				if keptAnns == nil {
+					keptAnns = make(map[string]string, 2)
+				}
+				keptAnns[k] = v
+			}
+		}
+		*pvc = corev1.PersistentVolumeClaim{
+			TypeMeta: pvc.TypeMeta,
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            pvc.Name,
+				Namespace:       pvc.Namespace,
+				UID:             pvc.UID,
+				ResourceVersion: pvc.ResourceVersion,
+				Annotations:     keptAnns,
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: pvc.Spec.StorageClassName,
+				VolumeName:       pvc.Spec.VolumeName,
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Phase: pvc.Status.Phase,
+			},
+		}
+		return pvc, nil
 	}
 }
 
@@ -343,12 +433,6 @@ func StripQueueCacheTransform() toolscache.TransformFunc {
 		}
 		return u, nil
 	}
-}
-
-// StripClusterQueueCacheTransform is an alias for StripQueueCacheTransform retained
-// for backwards compatibility with existing callers and tests.
-func StripClusterQueueCacheTransform() toolscache.TransformFunc {
-	return StripQueueCacheTransform()
 }
 
 // StripKueueWorkloadTransform strips heavy spec.podSets templates, ManagedFields,
@@ -467,19 +551,12 @@ func StripKueueWorkloadTransform() toolscache.TransformFunc {
 // shard ids remain representable in a single byte for CLI flags.
 const MaxShardCount = 1024
 
-// fnv32a computes the FNV-1a 32-bit hash used for stable, dependency-free sharding
-// and snapshot bucket placement. Distribution is uniform for Kubernetes object names.
+// fnv32a computes the FNV-1a 32-bit hash via standard library hash/fnv for stable
+// sharding and bucket placement.
 func fnv32a(s string) uint32 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= prime32
-	}
-	return h
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum32()
 }
 
 // ValidateShardConfig rejects out-of-range shard flags. shardCount defaults to 1
@@ -742,9 +819,9 @@ func nodeConditionsChanged(a, b *corev1.Node) bool {
 }
 
 func workspaceReservationPredicate() predicate.Predicate {
-	inactiveChanged := predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return false },
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldWS, okOld := e.ObjectOld.(*v1.Workspace)
@@ -752,10 +829,15 @@ func workspaceReservationPredicate() predicate.Predicate {
 			if !okOld || !okNew {
 				return true
 			}
-			return capacity.IsInactiveWorkspaceForReservations(oldWS) != capacity.IsInactiveWorkspaceForReservations(newWS)
+			return oldWS.DeletionTimestamp.IsZero() != newWS.DeletionTimestamp.IsZero() ||
+				oldWS.Spec.Suspend != newWS.Spec.Suspend ||
+				oldWS.Spec.SuspendPolicy != newWS.Spec.SuspendPolicy ||
+				!slices.Equal(oldWS.Spec.ResourcePools, newWS.Spec.ResourcePools) ||
+				!equality.Semantic.DeepEqual(oldWS.Spec.Compute, newWS.Spec.Compute) ||
+				!equality.Semantic.DeepEqual(oldWS.Spec.TemplateRef, newWS.Spec.TemplateRef) ||
+				capacity.IsInactiveWorkspaceForReservations(oldWS) != capacity.IsInactiveWorkspaceForReservations(newWS)
 		},
 	}
-	return predicate.Or(specOrDeletionPredicate, inactiveChanged)
 }
 
 var childSpecOrOwnershipPredicate = predicate.Or(

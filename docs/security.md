@@ -79,18 +79,18 @@ kubectl label ns team-alpha \
 - **PSA 基线（`baseline`）**：租户 Namespace 的 `pod-security.kubernetes.io/{enforce,audit,warn}` 默认均为 `baseline`。RDMA 节点须在 containerd `base_runtime_spec` 配置 `RLIMIT_MEMLOCK=-1` 取代 `CAP_IPC_LOCK`。
 - **Tier 0 / Tier 1 / Tier 2 严格权限分离**：
   - `InstanceType`、`ResourcePool` 与 `WorkspaceTemplate` 为 Tier 0（集群管理员）独占可写目录，`ClusterRole/workspace-platform-client`（Tier 1）仅授予 `get`/`list`/`watch` 只读权限；
-  - `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 受 `rbac.allowRunnerPodExec`（默认继承 `rbac.allowMemberPodExec`）约束；
-  - `manager-role` 默认关闭跨命名空间 `secrets` 写权限（`sync.secrets.enabled` 未配置且无 `sharedResources.secrets` 时零集群级写动词）；`leader-election-role` 已移除多余的 `configmaps` 权限。
-- **Helm 全标量 + 列表严格 CEL 净化（S9）**：`_helpers.tpl` 通过 `workspace.celQuote`、`workspace.validateDNS1123Label`/`Subdomain` 与 `workspace.celStringList`，对所有插入 CEL 的列表参数及标量参数（含 `serviceAccount.name`、`rbac.platformClient.name`、`identity.accountsNamespace`、`identity.managersNamespace`、`platform.config.gateway.{name,namespace}`、`platform.config.ingress.domain`）执行渲染期白名单校验，杜绝 CEL 模板注入。
-- **VAP 纵深防御保留/证书 Secret 保护（S3）**：即便 `webhook.enabled=false`，`tenant-policy`（及启用 DevBox 时的 `devbox-hardening-policy`）在 VAP 层直接阻断租户 Pod 通过 `volumes[].secret`、`volumes[].projected`、`env[].valueFrom.secretKeyRef`、`envFrom[].secretRef` 与 `imagePullSecrets` 引用 `admissionPolicy.reservedSecretNames`、`workspace-platform` 及 `*-{webhook,metrics}-server-cert` 证书 Secret。
-- **防删锁与 GC 级联绕过封堵（S5）**：`<fullname>-workspace-deletion-guard` 移除对 `generic-garbage-collector` 的豁免，且 `<fullname>-adopt-scope-policy` 严禁非集群管理员在 `Workspace` 上设置或修改 `metadata.ownerReferences`。
-- **Tier 1 RoleBinding 对称边界（S11）**：`<fullname>-platform-rb-scope-policy` 统一使用标签 `workspace.scclabs.dev/granted-by-tier: platform`（CREATE 强制携带，UPDATE/DELETE 严格校验），禁止使用保留名称 `workspace-platform-managers` 或携带 `ownerReferences`，并令 CREATE 与 UPDATE/DELETE 主体范围严格对称（仅允许 `accountsNamespace` SA 或非系统 OIDC `User`/`Group`），彻底保护 Tier 0 管理员手工创建的绑定。
+  - `workspace-edit` 与 `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` 分别受 `rbac.allowMemberPodExec` 与 `rbac.allowRunnerPodExec`（默认继承 `rbac.allowMemberPodExec`）统一管控；
+  - `manager-role` 默认关闭跨命名空间 `secrets` 写权限，按需裁剪 `cilium.io` 与 `k8s.cni.cncf.io` RBAC；独立 Webhook Deployment 使用专属只读 `ServiceAccount`（`<fullname>-webhook`）与零写动词 `ClusterRole`，绝不复用控制器高权 SA。
+- **Helm 全标量 + 列表严格 CEL 净化（S9）**：`_helpers.tpl` 通过 `workspace.celQuote`、`workspace.validateDNS1123Label`/`Subdomain` 与 `workspace.celStringList`，对所有插入 CEL 的列表参数及标量参数执行渲染期白名单校验，杜绝 CEL 模板注入。
+- **VAP 纵深防御保留/证书 Secret 保护（S3）**：即便 `webhook.enabled=false`，`tenant-policy`（及启用 DevBox 时的 `devbox-hardening-policy`）在 VAP 层直接阻断租户 Pod 通过 `volumes[].secret`、`volumes[].projected`、`env[].valueFrom.secretKeyRef` 与 `envFrom[].secretRef` 引用 `admissionPolicy.reservedSecretNames`（托管拉取密钥仍允许通过 `imagePullSecrets` 使用），并全路径（含 `imagePullSecrets`）拦截 `workspace-platform`、`reservedSecretPrefixes`、Harbor 管理员 Secret 以及 `*-{webhook-server-cert,metrics-server-cert,hostkey,credentials}` 后缀 Secret。
+- **删除中对象 Finalizer 绕过封堵（SEC-01）**：全部 VAP 与 `MutatingWebhookConfiguration` 严禁无条件跳过 `has(object.metadata.deletionTimestamp)`，仅对主资源上 `spec`/`data`/`labels`/`annotations` 100% 未变更的纯 Finalizer 清理 UPDATE 豁免（`pods/ephemeralcontainers` 与 `pods/resize` 永不跳过）。
+- **防删锁、安全策略与模板防篡改（S5 / SEC-03 / SEC-06 / SEC-08 / SEC-11）**：`<fullname>-workspace-deletion-guard` 禁止含 GC 在内的非 Manager 删除；`<fullname>-platform-rb-scope-policy` 与 `<fullname>-adopt-scope-policy` 拦截除 `managerSA`、`clusterAdminGroups` 与 `clusterAdminUsers` 外的一切非 Tier 0 调用方，禁止设置 `spec.adoptExistingNamespace=true`、`spec.enforceSecurityPolicy=false`、`spec.registry.allowAdopt=true`、`spec.registry.deletionPolicy=Delete`、篡改 `metadata.ownerReferences` / `template-applied` / 冻结注解或削弱 `deletionProtection`。
 - **零信任 VAP 总览（均按 `workspace.resourceName` 命名，支持多 Release 安装）**：
-  - `tenant-policy` / `job-helper-policy`（含 `cronjobs`） / `config-env-policy` / `pod-hardening-policy` / `workload-hardening-policy`（含 `cronjobs`） / `service-policy`：覆盖 PSS Baseline、无条件 `hostNetwork` 禁用、全部 `capabilities.add` 禁用、`pods/resize` 禁用、`ephemeralContainers` `hostPort` 禁用、保留/证书 Secret 引用拦截、参数化 RDMA 扩展资源保护、0 卡/非 NVIDIA `runtimeClassName: nvidia` 禁用、受控 MIG/RDMA 印章、`gateway.scclabs.dev/*` 与 `trusted-workload` 锁定、`ConfigMap`/`Secret` `NVIDIA_*` 键拦截、Multus `network-status` 精确 SA 白名单、`Service` 禁 `externalIPs`/仅 `ClusterIP`，以及按需启用的 `overlay.nri.scclabs.dev/*` 与 `devbox.scclabs.dev/*`。
+  - `tenant-policy` / `job-helper-policy`（含 `cronjobs` `spec.jobTemplate.metadata`） / `crd-workload-policy`（启用 AI CRD 时拦截 VIP 池污点容忍度与受保护元数据） / `config-env-policy`（封禁 NVIDIA/AMD/昇腾加速卡设备环境变量） / `pod-hardening-policy` / `workload-hardening-policy` / `service-policy`：覆盖 PSS Baseline、无条件 `hostNetwork` 禁用、`runtimeClassName: nvidia` 下 0-GPU 容器强制 `NVIDIA_VISIBLE_DEVICES=void`、动态 `gpu.vendorRules` 映射、保留/证书 Secret 拦截、`pods/resize` 禁用、`ephemeralContainers` `hostPort` 禁用与受控 MIG/RDMA 印章。
   - `workload-queue-policy`：覆盖 `Job`/`CronJob` 及所有已启用集成（含全部 6 种 Kubeflow Job：`PyTorchJob`/`MPIJob`/`TFJob`/`PaddleJob`/`XGBoostJob`/`JAXJob`）的队列标签与 `spot -> ws-spot` 优先级校验。
-  - `devbox-policy` / `devbox-hardening-policy`（仅 `integrations.devbox.enabled=true` 时渲染）：校验 `instance-type`/`queue-name`、保护敏感标签与 `extraVolumes`（禁止 `hostPath` 及保留/证书 Secret）。
+  - `devbox-policy` / `devbox-hardening-policy`（仅 `integrations.devbox.enabled=true` 时渲染）：校验 `instance-type`/`queue-name`、保护敏感标签及 `extraVolumes`/`volumes`/`imagePullSecrets`/`env`/`envFrom`/`hostNetwork`/`hostPID`/`hostIPC`/`nodeName`/`securityContext`/`ports`。
   - `image-policy` / `workload-image-policy` / `devbox-image-policy`（可选）：无尾斜杠仓库主机名强制 `/` 边界防止端口拼接绕过，强制合法非 `:latest` 标签（拒绝空仓库名 `:v1`）或严格 `@sha256:[0-9a-f]{64}` 摘要。
-  - `<fullname>-httproute-policy`（`integrations.gatewayAPI.enabled=true` 时必填网关与域名，否则渲染 `fail`）：校验 `spec.hostnames` 严格匹配 `*.<ns>.<domain>` 或单级合法 DNS 标签 `<label>.<ns>.<domain>`（禁止多级子域与非法字符），并限定 `parentRefs` 指向平台 Gateway。
+  - `<fullname>-httproute-policy`（`integrations.gatewayAPI.enabled=true` 时必填网关与域名，覆盖全部 `apiVersions: ["*"]` 并支持可选 `httprouteSectionNames` 白名单）：校验 `spec.hostnames` 严格匹配 `*.<ns>.<domain>` 或单级合法 DNS 标签 `<label>.<ns>.<domain>` 并限定 `parentRefs` 指向平台 Gateway。
   - `namespace-label-guard`：限制仅 Manager SA、`clusterAdminGroups` 与 `clusterAdminUsers` 可变更 Namespace 上的 `workspace.scclabs.dev/*` 标签。
 
 ---
@@ -123,7 +123,7 @@ kubectl ws access create alice@example.com -w team-llm --kind User --role admin 
 kubectl ws access kubeconfig alice -w team-llm --duration 24h -o alice.kubeconfig
 kubectl ws access list -w team-llm
 kubectl ws access set-role alice -w team-llm --role view
-kubectl ws access exec alice -w team-llm -- kubectl get pods   # 15m 短期免落盘会话
+kubectl ws access exec alice -w team-llm -- kubectl get pods   # 15m 短期免落盘会话（上限 4h）
 kubectl ws access revoke alice -w team-llm                     # 吊销 Token
 kubectl ws access suspend alice -w team-llm                    # 移除 RoleBinding（冻结 ≠ 吊销）
 kubectl ws access resume alice -w team-llm

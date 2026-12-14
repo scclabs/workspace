@@ -82,8 +82,8 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 		return false, "", nil
 	}
 
-	ciliumAvailable := cilium.Installed(r.restMapper())
-	mnpAvailable := multus.Installed(r.restMapper())
+	ciliumAvailable := r.integrationEnabled("cilium") && cilium.Installed(r.restMapper())
+	mnpAvailable := r.integrationEnabled("multus") && multus.Installed(r.restMapper())
 	applyNative, applyCilium, missingCilium := resolveNetworkEngine(cfg, ciliumAvailable)
 	netIn := *ws.Spec.Network
 	isolateEastWest := netIn.IsolateCrossWorkspace == nil || *netIn.IsolateCrossWorkspace
@@ -171,7 +171,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 			}
 		} else {
 			if mode == v1.EgressModeAllowlist {
-				applyProfilePortRulesToNetworkPolicy(np, portScoped, effectiveDenyPrefixes(netSpec, cfg))
+				applyProfilePortRulesToNetworkPolicy(np, portScoped, effectiveAllowlistDenyPrefixes(netSpec, cfg))
 			}
 			if _, err := applyIfChanged(ctx, r.Client, np); err != nil {
 				return false, fmt.Errorf("apply NetworkPolicy: %w", err)
@@ -256,12 +256,12 @@ func (r *WorkspaceReconciler) setNetworkStageCondition(
 }
 
 func (r *WorkspaceReconciler) reconcileReferenceGrant(ctx context.Context, ns string, cfg *platform.Config, labels map[string]string) error {
-	if !gateway.Installed(r.restMapper()) {
+	if !r.integrationEnabled("gatewayapi") || !gateway.Installed(r.restMapper()) {
 		return nil
 	}
 	if !gatewayReferenceGrantEnabled(cfg) {
 		if cfg == nil || !cfg.Integrations.GatewayAPI {
-			return deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true)
+			return deleteReferenceGrant(ctx, r.Client, r.Client, ns, true)
 		}
 		return deleteReferenceGrant(ctx, r.Client, r.Client, ns, false)
 	}
@@ -293,14 +293,14 @@ func (r *WorkspaceReconciler) deleteNetworkPolicies(ctx context.Context, ns stri
 }
 
 func (r *WorkspaceReconciler) cleanupNetworkStage(ctx context.Context, cfg *platform.Config, ns string) error {
-	ciliumAvailable := cilium.Installed(r.restMapper())
-	mnpAvailable := multus.Installed(r.restMapper())
+	ciliumAvailable := r.integrationEnabled("cilium") && cilium.Installed(r.restMapper())
+	mnpAvailable := r.integrationEnabled("multus") && multus.Installed(r.restMapper())
 	if err := r.deleteNetworkPolicies(ctx, ns, ciliumAvailable, mnpAvailable); err != nil {
 		return err
 	}
-	if gateway.Installed(r.restMapper()) {
+	if r.integrationEnabled("gatewayapi") && gateway.Installed(r.restMapper()) {
 		if cfg == nil || !cfg.Integrations.GatewayAPI {
-			if err := deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true); err != nil {
+			if err := deleteReferenceGrant(ctx, r.Client, r.Client, ns, true); err != nil {
 				return err
 			}
 		} else if err := deleteReferenceGrant(ctx, r.Client, r.Client, ns, false); err != nil {

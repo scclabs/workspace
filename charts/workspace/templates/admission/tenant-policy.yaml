@@ -10,6 +10,10 @@
 {{- $blockedSecretsCEL := include "workspace.blockedPodSecretNamesCEL" . }}
 {{- $platformCertSecretsCEL := include "workspace.platformCertSecretNamesCEL" . }}
 {{- $reservedSecretPrefixesCEL := include "workspace.reservedSecretPrefixesCEL" . }}
+{{- $reservedSecretSuffixesCEL := include "workspace.reservedSecretSuffixesCEL" . }}
+{{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
+{{- $allowedRuntimeClassesCEL := include "workspace.allowedRuntimeClassesCEL" . }}
+{{- $gpuVendorRules := ((((.Values.platform | default dict).config | default dict).gpu | default dict).vendorRules | default list) }}
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $kueueEnabled := eq (include "workspace.kueueEnabled" .) "true" }}
@@ -72,7 +76,8 @@ spec:
       resources: ["pods", "pods/ephemeralcontainers", "pods/resize"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -283,31 +288,43 @@ spec:
   - name: hasForbiddenNVIDIAEnv
     expression: >-
       object.spec.containers.exists(c,
-        (has(c.env) && c.env.exists(e, e.name == 'NVIDIA_MOUNT_DEVICES' || (e.name == 'NVIDIA_VISIBLE_DEVICES' && !(has(e.value) && e.value == 'void' && !has(e.valueFrom))))) ||
-        (has(c.envFrom) && c.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' && ('NVIDIA_VISIBLE_DEVICES'.startsWith(ef.prefix) || 'NVIDIA_MOUNT_DEVICES'.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA'))))) ||
+        (has(c.env) && c.env.exists(e,
+          e.name in ['NVIDIA_MOUNT_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL', 'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'] ||
+          (e.name == 'NVIDIA_VISIBLE_DEVICES' && !(has(e.value) && e.value == 'void' && !has(e.valueFrom))))) ||
+        (has(c.envFrom) && c.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' &&
+          ['NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL', 'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'].exists(k,
+            k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND'))))) ||
       (has(object.spec.initContainers) && object.spec.initContainers.exists(ic,
-        (has(ic.env) && ic.env.exists(e, e.name == 'NVIDIA_MOUNT_DEVICES' || (e.name == 'NVIDIA_VISIBLE_DEVICES' && !(has(e.value) && e.value == 'void' && !has(e.valueFrom))))) ||
-        (has(ic.envFrom) && ic.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' && ('NVIDIA_VISIBLE_DEVICES'.startsWith(ef.prefix) || 'NVIDIA_MOUNT_DEVICES'.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA')))))) ||
+        (has(ic.env) && ic.env.exists(e,
+          e.name in ['NVIDIA_MOUNT_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL', 'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'] ||
+          (e.name == 'NVIDIA_VISIBLE_DEVICES' && !(has(e.value) && e.value == 'void' && !has(e.valueFrom))))) ||
+        (has(ic.envFrom) && ic.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' &&
+          ['NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL', 'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'].exists(k,
+            k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND')))))) ||
       (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(ec,
-        (has(ec.env) && ec.env.exists(e, e.name == 'NVIDIA_MOUNT_DEVICES' || (e.name == 'NVIDIA_VISIBLE_DEVICES' && !(has(e.value) && e.value == 'void' && !has(e.valueFrom))))) ||
-        (has(ec.envFrom) && ec.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' && ('NVIDIA_VISIBLE_DEVICES'.startsWith(ef.prefix) || 'NVIDIA_MOUNT_DEVICES'.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA'))))))
+        (has(ec.env) && ec.env.exists(e,
+          e.name in ['NVIDIA_MOUNT_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL', 'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'] ||
+          (e.name == 'NVIDIA_VISIBLE_DEVICES' && !(has(e.value) && e.value == 'void' && !has(e.valueFrom))))) ||
+        (has(ec.envFrom) && ec.envFrom.exists(ef, has(ef.prefix) && ef.prefix != '' &&
+          ['NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL', 'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'].exists(k,
+            k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND'))))))
   - name: hasBlockedSecretRef
     expression: >-
       (has(object.spec.volumes) && object.spec.volumes.exists(v,
-        (has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || v.secret.secretName.endsWith('-webhook-server-cert') || v.secret.secretName.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) ||
+        (has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, v.secret.secretName.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) ||
         (has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
-          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || s.secret.name.endsWith('-webhook-server-cert') || s.secret.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) ||
+          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, s.secret.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) ||
       (has(object.spec.imagePullSecrets) && object.spec.imagePullSecrets.exists(ips,
-        has(ips.name) && (ips.name in [{{ $platformCertSecretsCEL }}] || ips.name.endsWith('-webhook-server-cert') || ips.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ips.name.startsWith(p)){{- end }}))) ||
+        has(ips.name) && (ips.name in [{{ $platformCertSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, ips.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ips.name.startsWith(p)){{- end }}))) ||
       object.spec.containers.exists(c,
-        (has(c.env) && c.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
-        (has(c.envFrom) && c.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})))) ||
+        (has(c.env) && c.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, e.valueFrom.secretKeyRef.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
+        (has(c.envFrom) && c.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, ef.secretRef.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})))) ||
       (has(object.spec.initContainers) && object.spec.initContainers.exists(ic,
-        (has(ic.env) && ic.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
-        (has(ic.envFrom) && ic.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }}))))) ||
+        (has(ic.env) && ic.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, e.valueFrom.secretKeyRef.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
+        (has(ic.envFrom) && ic.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, ef.secretRef.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }}))))) ||
       (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(ec,
-        (has(ec.env) && ec.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
-        (has(ec.envFrom) && ec.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})))))
+        (has(ec.env) && ec.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, e.valueFrom.secretKeyRef.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
+        (has(ec.envFrom) && ec.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, ef.secretRef.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})))))
   validations:
   - expression: "!has(request.subResource) || request.subResource != 'resize'"
     message: "In-place Pod vertical resize (pods/resize) is forbidden in Workspace namespaces; recreate the workload with the desired InstanceType or resource requests"
@@ -430,8 +447,17 @@ spec:
          (!variables.isCreate && has(oldObject.spec.tolerations) && oldObject.spec.tolerations.exists(ot, ot == t))))) &&
       (!variables.isCreate || (
         (!has(object.spec.nodeName) || object.spec.nodeName == '') &&
-        (!has(object.spec.runtimeClassName) || object.spec.runtimeClassName in ['', 'nvidia', 'gvisor', 'kata']) &&
+        (!has(object.spec.runtimeClassName) || object.spec.runtimeClassName in ['', {{ $allowedRuntimeClassesCEL }}]) &&
         (!has(object.spec.runtimeClassName) || object.spec.runtimeClassName != 'nvidia' || variables.hasGPURequest) &&
+        {{- range $vr := $gpuVendorRules }}
+        {{-   if and (kindIs "map" $vr) $vr.runtimeClassName $vr.resourceName (ne (toString $vr.runtimeClassName) "nvidia") }}
+        {{-     $vrRC := include "workspace.celQuote" (dict "value" (trim (toString $vr.runtimeClassName)) "field" "platform.config.gpu.vendorRules[].runtimeClassName") }}
+        {{-     $vrRes := include "workspace.celQuote" (dict "value" (trim (toString $vr.resourceName)) "field" "platform.config.gpu.vendorRules[].resourceName") }}
+        (!has(object.spec.runtimeClassName) || object.spec.runtimeClassName != {{ $vrRC }} ||
+          object.spec.containers.exists(c, has(c.resources) && ((has(dyn(c.resources).requests) && {{ $vrRes }} in dyn(c.resources).requests && quantity(string(dyn(c.resources).requests[{{ $vrRes }}])).isGreaterThan(quantity('0'))) || (has(dyn(c.resources).limits) && {{ $vrRes }} in dyn(c.resources).limits && quantity(string(dyn(c.resources).limits[{{ $vrRes }}])).isGreaterThan(quantity('0'))))) ||
+          (has(object.spec.initContainers) && object.spec.initContainers.exists(ic, has(ic.resources) && ((has(dyn(ic.resources).requests) && {{ $vrRes }} in dyn(ic.resources).requests && quantity(string(dyn(ic.resources).requests[{{ $vrRes }}])).isGreaterThan(quantity('0'))) || (has(dyn(ic.resources).limits) && {{ $vrRes }} in dyn(ic.resources).limits && quantity(string(dyn(ic.resources).limits[{{ $vrRes }}])).isGreaterThan(quantity('0'))))))) &&
+        {{-   end }}
+        {{- end }}
         {{- if $kueueEnabled }}
         (!has(object.spec.priorityClassName) ||
           (variables.nsKueueManaged
@@ -444,10 +470,23 @@ spec:
         {{- else }}
         (!has(object.spec.priorityClassName) || !object.spec.priorityClassName.startsWith('system-'))
         {{- end }}))
-    message: "Direct spec.nodeName, disallowed runtimeClassName/priorityClassName, runtimeClassName 'nvidia' without nvidia.com/gpu or granted MIG, wildcard Exists toleration, control-plane tolerations, and workspace.scclabs.dev/* pool tolerations are forbidden in Workspace namespaces"
+    message: "Direct spec.nodeName, disallowed runtimeClassName/priorityClassName, GPU runtimeClassName without matching accelerator request, wildcard Exists toleration, control-plane tolerations, and workspace.scclabs.dev/* pool tolerations are forbidden in Workspace namespaces"
     reason: Forbidden
-  - expression: "!variables.hasForbiddenNVIDIAEnv"
-    message: "NVIDIA_VISIBLE_DEVICES (other than explicit 'void') and NVIDIA_MOUNT_DEVICES env/envFrom overrides are forbidden in Workspace namespaces"
+  - expression: >-
+      !variables.hasForbiddenNVIDIAEnv &&
+      (variables.isVerifiedPlatformPod || !variables.isCreate ||
+       !has(object.spec.runtimeClassName) || object.spec.runtimeClassName != 'nvidia' || (
+         object.spec.containers.all(c,
+           (has(c.resources) && (
+             (has(dyn(c.resources).requests) && (('nvidia.com/gpu' in dyn(c.resources).requests && quantity(string(dyn(c.resources).requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if eq (include "workspace.webhookEnabled" .) "true" }} || (variables.hasMIGGranted && dyn(c.resources).requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(c.resources).requests[r])).isGreaterThan(quantity('0')))){{- end }})) ||
+             (has(dyn(c.resources).limits) && (('nvidia.com/gpu' in dyn(c.resources).limits && quantity(string(dyn(c.resources).limits['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if eq (include "workspace.webhookEnabled" .) "true" }} || (variables.hasMIGGranted && dyn(c.resources).limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(c.resources).limits[r])).isGreaterThan(quantity('0')))){{- end }})))) ||
+           (has(c.env) && c.env.exists(e, e.name == 'NVIDIA_VISIBLE_DEVICES' && has(e.value) && e.value == 'void' && !has(e.valueFrom)))) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(ic,
+           (has(ic.resources) && (
+             (has(dyn(ic.resources).requests) && (('nvidia.com/gpu' in dyn(ic.resources).requests && quantity(string(dyn(ic.resources).requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if eq (include "workspace.webhookEnabled" .) "true" }} || (variables.hasMIGGranted && dyn(ic.resources).requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(ic.resources).requests[r])).isGreaterThan(quantity('0')))){{- end }})) ||
+             (has(dyn(ic.resources).limits) && (('nvidia.com/gpu' in dyn(ic.resources).limits && quantity(string(dyn(ic.resources).limits['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if eq (include "workspace.webhookEnabled" .) "true" }} || (variables.hasMIGGranted && dyn(ic.resources).limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(ic.resources).limits[r])).isGreaterThan(quantity('0')))){{- end }})))) ||
+           (has(ic.env) && ic.env.exists(e, e.name == 'NVIDIA_VISIBLE_DEVICES' && has(e.value) && e.value == 'void' && !has(e.valueFrom)))))))
+    message: "Accelerator device visibility env/envFrom overrides are forbidden, and 0-GPU containers in runtimeClassName 'nvidia' Pods must explicitly set NVIDIA_VISIBLE_DEVICES=void"
     reason: Forbidden
   - expression: >-
       (variables.isCreate
@@ -460,8 +499,10 @@ spec:
            !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k in [{{ $forbiddenCNICEL }}])) &&
            {{- end }}
            (variables.isVerifiedPlatformPod || (
-             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role')) &&
-             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('gateway.scclabs.dev/'))))) &&
+             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
+             {{- if $protectedMetaPrefixesCEL }} &&
+             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p))))
+             {{- end }})) &&
            (!(variables.hasCNIAnnotation || variables.hasRDMADeviceResource)
              {{- if eq (include "workspace.webhookEnabled" .) "true" }}
              || (variables.rdmaRequested && variables.hasParentWorkloadOwner && variables.hasCNIGranted)
@@ -469,19 +510,19 @@ spec:
            ))
         : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
              (variables.isMultusController && k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) ||
-             !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/') || k.startsWith('gateway.scclabs.dev/')) ||
+             !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
            (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
              (variables.isMultusController && k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) ||
-             !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/') || k.startsWith('gateway.scclabs.dev/')) ||
+             !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
            (!has(object.metadata.labels) || object.metadata.labels.all(k,
-             !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
+             !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
            (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-             !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
+             !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k])))))
-    message: "Multus/CNI/IPAM annotations, security.workspace.scclabs.dev/* and gateway.scclabs.dev/* metadata, ungranted MIG resources, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload or MIG via a curated MIG InstanceType"
+    message: "Multus/CNI/IPAM annotations, security.workspace.scclabs.dev/* and protected platform metadata, ungranted MIG resources, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload or MIG via a curated MIG InstanceType"
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "tenant-policy-binding" "legacySuffix" "tenant-policy-legacy-binding" "actions" $tenantActions) }}

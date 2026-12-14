@@ -118,11 +118,48 @@ func (s *Service) statusOne(ctx context.Context, name, format string) error {
 	_, _ = fmt.Fprintf(out, "Age:            %s\n", formatAge(ws.CreationTimestamp.Time, now))
 
 	s.renderWorkspaceQueues(ws.Status.Queues)
+	s.renderWorkspaceRegistry(ws)
 	rq, subjects := s.fetchWorkspaceQuotaAndAccess(ctx, ws)
 	s.renderWorkspaceQuota(ws, rq)
 	s.renderWorkspaceAccess(subjects)
 	s.renderWorkspaceConditions(ws.Status.Conditions)
 	return nil
+}
+
+func (s *Service) renderWorkspaceRegistry(ws *v1.Workspace) {
+	if ws == nil || (!ws.Spec.Registry.IsEnabled() && ws.Status.Registry == nil) {
+		return
+	}
+	out := s.out()
+	_, _ = fmt.Fprintln(out, "\nRegistry:")
+	reg := ws.Status.Registry
+	if reg == nil {
+		_, _ = fmt.Fprintln(out, "  Phase:        Pending")
+		return
+	}
+	_, _ = fmt.Fprintf(out, "  Phase:        %s\n", valueOrDash(reg.Phase))
+	_, _ = fmt.Fprintf(out, "  Project:      %s\n", valueOrDash(reg.Project))
+	_, _ = fmt.Fprintf(out, "  PullSecret:   %s\n", valueOrDash(reg.PullSecret))
+	if reg.ActiveRobotName != "" {
+		_, _ = fmt.Fprintf(out, "  ActiveRobot:  %s (slot=%s)\n", reg.ActiveRobotName, valueOrDash(reg.ActiveRobotSlot))
+	}
+	if reg.ActiveRobotExpiresAt != nil && !reg.ActiveRobotExpiresAt.IsZero() {
+		_, _ = fmt.Fprintf(out, "  RobotExpires: %s\n", reg.ActiveRobotExpiresAt.UTC().Format(time.RFC3339))
+	}
+	if reg.StorageUsedBytes != nil || reg.StorageQuotaBytes != nil {
+		used := "-"
+		if reg.StorageUsedBytes != nil {
+			used = fmt.Sprintf("%dB", *reg.StorageUsedBytes)
+		}
+		quota := "unlimited"
+		if reg.StorageQuotaBytes != nil && *reg.StorageQuotaBytes > 0 {
+			quota = fmt.Sprintf("%dB", *reg.StorageQuotaBytes)
+		}
+		_, _ = fmt.Fprintf(out, "  Storage:      %s / %s\n", used, quota)
+	}
+	if reg.ConsoleURL != "" {
+		_, _ = fmt.Fprintf(out, "  ConsoleURL:   %s\n", reg.ConsoleURL)
+	}
 }
 
 func (s *Service) fetchWorkspaceQuotaAndAccess(
@@ -317,7 +354,7 @@ func workspaceReadyLabel(ws *v1.Workspace) string {
 func workspaceReadyDetail(ws *v1.Workspace) string {
 	cond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionReady)
 	if cond == nil {
-		return "Unknown"
+		return statusUnknown
 	}
 	if cond.Status == metav1.ConditionTrue {
 		return string(cond.Status)

@@ -2,12 +2,15 @@
 {{- $wh := .Values.webhook | default dict }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $dedicated := eq (include "workspace.webhookDedicated" .) "true" }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
+{{- $metricsPort := $metrics.port | default 8443 }}
 {{- $healthPort := ((.Values.manager | default dict).healthProbe | default dict).port | default 8081 }}
 {{- $allowedCIDRs := $wh.allowedClientCIDRs | default list }}
 {{- if and $np.enabled $webhookEnabled }}
 # Allows the Kubernetes API server to reach the admission webhook port (and
-# kubelet health probes when running a dedicated webhook Deployment). Restrict
-# source CIDRs via webhook.allowedClientCIDRs where API server IPs are known.
+# kubelet health probes + Prometheus metrics scrapes when running a dedicated webhook Deployment).
+# Restrict source CIDRs via webhook.allowedClientCIDRs where API server IPs are known.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -35,6 +38,15 @@ spec:
     - ports:
         - port: {{ $healthPort }}
           protocol: TCP
+    {{- if $metricsEnabled }}
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            metrics: enabled
+      ports:
+        - port: {{ $metricsPort }}
+          protocol: TCP
+    {{- end }}
     {{- end }}
     - {{- if gt (len $allowedCIDRs) 0 }}
       from:

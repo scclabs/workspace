@@ -231,6 +231,8 @@ const (
 
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
+	// FinalizerWorkspaceRegistry protects async Harbor registry teardown (robots, pull secret, optional project deletion).
+	FinalizerWorkspaceRegistry = "workspace.scclabs.dev/registry"
 	// FinalizerResourcePool protects ResourcePool teardown until managed node taints/cordons are cleaned up.
 	FinalizerResourcePool = "workspace.scclabs.dev/resourcepool"
 )
@@ -242,14 +244,12 @@ const (
 	ReservedQueueName                = "reserved"
 	OndemandQueueName                = "ondemand"
 	SpotQueueName                    = "spot"
-	NetworkPolicyName                = "workspace-isolation"
-	CiliumNetworkPolicyName          = "workspace-cilium-isolation"
-	ResourceQuotaName                = "workspace-quota"
 	LimitRangeName                   = "namespace-limits"
 	NamespaceNetworkPolicyName       = "namespace-network"
 	NamespaceCiliumNetworkPolicyName = "namespace-network-egress"
 	NamespaceRoCENetworkPolicyName   = "namespace-roce-isolation"
 	NamespaceResourceQuotaName       = "namespace-quota"
+	HardwareCatalogConfigMapName     = "workspace-hardware-catalog"
 	AccountsNamespace                = "workspace-accounts"
 	ManagersNamespace                = "workspace-managers"
 	PlatformManagersRoleBindingName  = "workspace-platform-managers"
@@ -259,7 +259,8 @@ const (
 	ClusterRoleWorkspaceView         = "workspace-view"
 	ClusterRolePlatformClient        = "workspace-platform-client"
 	RoleAccountsIssuer               = "workspace-accounts-issuer"
-	DefaultRegistryPullSecretName    = "imgbuild-registry-pull"
+	DefaultRegistryPullSecretName    = "workspace-registry-pull"
+	LegacyImgbuildPullSecretName     = "imgbuild-registry-pull"
 )
 
 // Namespace is the target namespace of a Workspace.
@@ -465,7 +466,8 @@ func TenantServiceAccountName(workspace, subject string) string {
 	return BoundedName("wsa-" + w + "-" + s)
 }
 
-// NamespaceAccountName returns the canonical Tier 2 ServiceAccount name for NamespaceAccess (wsn-<ns>-<subject>).
+// NamespaceAccountName returns the canonical Tier 2 ServiceAccount name for a
+// standalone access-enabled Namespace (wsn-<ns>-<subject>).
 func NamespaceAccountName(namespace, subject string) string {
 	n := SanitizeName(namespace)
 	s := SanitizeName(subject)

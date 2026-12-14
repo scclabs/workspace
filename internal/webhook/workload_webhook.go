@@ -244,7 +244,17 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
 	}
 	if env.Metadata.DeletionTimestamp != nil {
-		return admission.Allowed("deleting workload is exempt"), reasonExempt
+		// SEC-01: Only exempt deleting workloads when UPDATE is a finalizer-only cleanup
+		// with unchanged spec, labels, and annotations.
+		if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
+			var oldEnvCheck workloadEnvelope
+			if err := json.Unmarshal(req.OldObject.Raw, &oldEnvCheck); err == nil &&
+				bytes.Equal(bytes.TrimSpace(oldEnvCheck.Spec), bytes.TrimSpace(env.Spec)) &&
+				maps.Equal(oldEnvCheck.Metadata.Labels, env.Metadata.Labels) &&
+				maps.Equal(oldEnvCheck.Metadata.Annotations, env.Metadata.Annotations) {
+				return admission.Allowed("finalizer-only update on deleting workload is exempt"), reasonExempt
+			}
+		}
 	}
 
 	nsName := req.Namespace
@@ -581,14 +591,13 @@ func findProtectedWorkloadMarker(
 	return ""
 }
 
-func stripAllowedProtectedUpdateSpecFields(kind string, specMap map[string]any, isKueueCaller bool) {
+func stripAllowedProtectedUpdateSpecFields(_ string, specMap map[string]any, isKueueCaller bool) {
 	if len(specMap) == 0 {
 		return
 	}
 	delete(specMap, "suspend")
-	if kind != kindJob {
-		delete(specMap, "replicas")
-	}
+	// SEC-17: Never strip spec.replicas for non-trusted tenant callers on trusted-workload objects,
+	// preventing unbounded scaling outside Kueue quotas.
 	if rp, ok := specMap["runPolicy"].(map[string]any); ok {
 		delete(rp, "suspend")
 		if len(rp) == 0 {
@@ -1010,21 +1019,35 @@ func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
 		name:       ref.Name,
 		uid:        ref.UID,
 	}
-	if ref.UID != "" && m.rsCache.hasVerified(cacheKey) {
-		return true
+	if ref.UID != "" {
+		if trusted, hit := m.rsCache.get(cacheKey); hit {
+			return trusted
+		}
 	}
-	dep, err := fetchOwnerObject(ctx, m.Client, namespace, ref)
-	if err != nil || (ref.UID != "" && dep.GetUID() != ref.UID) {
+	v, err, _ := m.rsCache.flight.Do(cacheKey.flightKey(), func() (any, error) {
+		if ref.UID != "" {
+			if trusted, hit := m.rsCache.get(cacheKey); hit {
+				return trusted, nil
+			}
+		}
+		dep, fetchErr := fetchOwnerObject(ctx, m.Client, namespace, ref)
+		if fetchErr != nil || (ref.UID != "" && dep.GetUID() != ref.UID) {
+			return false, fetchErr
+		}
+		anns := stringMapAt(dep.Object, "spec", "template", "metadata", "annotations")
+		isTrusted := anns[naming.AnnotationTrustedWorkload] == valueTrue
+		if ref.UID != "" {
+			// PERF-05: Cache BOTH positive and negative results for immutable Deployment UIDs
+			// so tenant ReplicaSets stop incurring 100% uncached Deployment GETs.
+			m.rsCache.set(cacheKey, isTrusted)
+		}
+		return isTrusted, nil
+	})
+	if err != nil {
 		return false
 	}
-	anns := stringMapAt(dep.Object, "spec", "template", "metadata", "annotations")
-	if anns[naming.AnnotationTrustedWorkload] == valueTrue {
-		if ref.UID != "" {
-			m.rsCache.markVerified(cacheKey)
-		}
-		return true
-	}
-	return false
+	trusted, _ := v.(bool)
+	return trusted
 }
 
 func addedOrModifiedControllerOwnerRef(oldRefs, newRefs []metav1.OwnerReference) *metav1.OwnerReference {
@@ -1440,6 +1463,25 @@ func (m *WorkloadMutator) mutatePodTemplate(
 
 	topLabels := wctx.env.Metadata.Labels
 	topAnns := wctx.env.Metadata.Annotations
+	// BUG-17: Include CronJob.spec.jobTemplate.metadata alongside top-level CronJob metadata.
+	if wctx.env.Kind == kindCronJob && wctx.cronMeta != nil {
+		if len(wctx.cronMeta.labels) > 0 {
+			merged := maps.Clone(topLabels)
+			if merged == nil {
+				merged = make(map[string]string, len(wctx.cronMeta.labels))
+			}
+			maps.Copy(merged, wctx.cronMeta.labels)
+			topLabels = merged
+		}
+		if len(wctx.cronMeta.annotations) > 0 {
+			merged := maps.Clone(topAnns)
+			if merged == nil {
+				merged = make(map[string]string, len(wctx.cronMeta.annotations))
+			}
+			maps.Copy(merged, wctx.cronMeta.annotations)
+			topAnns = merged
+		}
+	}
 	rdmaRequested, err := resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns)
 	if err != nil {
 		return false, false, err

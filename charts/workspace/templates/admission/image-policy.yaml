@@ -39,7 +39,8 @@ spec:
       resources: ["pods", "pods/ephemeralcontainers"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -132,7 +133,8 @@ spec:
       resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -213,7 +215,8 @@ spec:
       resources: ["devboxes"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}

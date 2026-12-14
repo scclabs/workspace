@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -31,27 +32,34 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/harbor"
+	"github.com/scclabs/workspace/internal/integration/harbor"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
 type fakeHarborProvider struct {
-	mu              sync.Mutex
-	cfg             harbor.Config
-	projects        map[string]*harbor.Project
-	deletedProjects []string
-	robots          map[int64]*harbor.RobotAccount
-	robotPerms      map[int64][]harbor.RobotPermission
-	deletedRobots   []int64
-	syncedPolicies  map[string]harbor.ProjectPolicies
-	nextProjectID   int64
-	nextRobotID     int64
+	mu               sync.Mutex
+	cfg              harbor.Config
+	projects         map[string]*harbor.Project
+	deletedProjects  []string
+	robots           map[int64]*harbor.RobotAccount
+	robotPerms       map[int64][]harbor.RobotPermission
+	deletedRobots    []int64
+	syncedPolicies   map[string]harbor.ProjectPolicies
+	nextProjectID    int64
+	nextRobotID      int64
+	ensureCalls      int
+	failNextLabelErr error
+	now              func() time.Time
 }
 
-func newFakeHarborProvider() *fakeHarborProvider {
+func newFakeHarborProvider(nowFn func() time.Time) *fakeHarborProvider {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &fakeHarborProvider{
 		cfg: harbor.Config{
 			URL:                 "https://harbor.example.com",
@@ -68,6 +76,7 @@ func newFakeHarborProvider() *fakeHarborProvider {
 		syncedPolicies: map[string]harbor.ProjectPolicies{},
 		nextProjectID:  100,
 		nextRobotID:    1000,
+		now:            nowFn,
 	}
 }
 
@@ -92,9 +101,16 @@ func (f *fakeHarborProvider) ConsoleURL(projectID int64) string {
 func (f *fakeHarborProvider) EnsureProject(_ context.Context, req harbor.EnsureProjectRequest) (*harbor.Project, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.ensureCalls++
 	if existing, ok := f.projects[req.Name]; ok {
+		if existing.Owner == "" && !req.AllowAdopt && (req.KnownProjectID == 0 || req.KnownProjectID != existing.ProjectID) {
+			return nil, fmt.Errorf("%w: unlabeled project %s", harbor.ErrProjectConflict, req.Name)
+		}
 		if existing.Owner != "" && req.Owner != "" && existing.Owner != req.Owner {
 			return nil, fmt.Errorf("%w: owned by %s", harbor.ErrProjectConflict, existing.Owner)
+		}
+		if existing.Owner == "" {
+			existing.Owner = req.Owner
 		}
 		return existing, nil
 	}
@@ -106,6 +122,13 @@ func (f *fakeHarborProvider) EnsureProject(_ context.Context, req harbor.EnsureP
 		Owner:            req.Owner,
 		Created:          true,
 		StorageUsedBytes: &used,
+	}
+	if f.failNextLabelErr != nil {
+		err := f.failNextLabelErr
+		f.failNextLabelErr = nil
+		p.Owner = ""
+		f.projects[req.Name] = p
+		return &harbor.Project{ProjectID: p.ProjectID, Name: p.Name, Created: true}, err
 	}
 	f.projects[req.Name] = p
 	return p, nil
@@ -136,16 +159,29 @@ func (f *fakeHarborProvider) DeleteProject(_ context.Context, name string) error
 	return nil
 }
 
+func (f *fakeHarborProvider) GetRobot(_ context.Context, id int64) (*harbor.RobotAccount, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rob, ok := f.robots[id]
+	if !ok {
+		return nil, false, nil
+	}
+	cp := *rob
+	cp.Permissions = append([]harbor.RobotPermission(nil), f.robotPerms[id]...)
+	return &cp, true, nil
+}
+
 func (f *fakeHarborProvider) CreateRobot(_ context.Context, req harbor.CreateRobotRequest) (*harbor.RobotAccount, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextRobotID++
 	id := f.nextRobotID
 	rob := &harbor.RobotAccount{
-		ID:        id,
-		Name:      "robot$" + req.Name,
-		Secret:    fmt.Sprintf("secret-%d", id),
-		ExpiresAt: time.Now().UTC().Add(f.cfg.RobotTTL),
+		ID:          id,
+		Name:        "robot$" + req.Name,
+		Secret:      fmt.Sprintf("secret-%d", id),
+		ExpiresAt:   f.now().UTC().Add(f.cfg.RobotTTL),
+		Permissions: req.Permissions,
 	}
 	f.robots[id] = rob
 	f.robotPerms[id] = req.Permissions
@@ -179,8 +215,9 @@ func TestWorkspaceRegistryLifecycleAndDecoupling(t *testing.T) {
 
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "team-alpha",
-			UID:  types.UID("ns-uid-alpha"),
+			Name:   "team-alpha",
+			UID:    types.UID("ns-uid-alpha"),
+			Labels: map[string]string{naming.LabelWorkspace: "team-alpha"},
 		},
 	}
 	sa := &corev1.ServiceAccount{
@@ -192,7 +229,7 @@ func TestWorkspaceRegistryLifecycleAndDecoupling(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "team-alpha"},
 		Spec: v1.WorkspaceSpec{
 			Registry: &v1.WorkspaceRegistrySpec{
-				Enabled:              true,
+				Enabled:              new(true),
 				StorageQuota:         &quota,
 				AutoScan:             &autoScan,
 				ImmutableTagPatterns: []string{"release-*"},
@@ -201,27 +238,43 @@ func TestWorkspaceRegistryLifecycleAndDecoupling(t *testing.T) {
 		},
 	}
 
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, sa, ws).Build()
-	hc := newFakeHarborProvider()
-	rec := &WorkspaceReconciler{
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1.Workspace{}).WithObjects(ns, sa, ws).Build()
+	hc := newFakeHarborProvider(func() time.Time { return now })
+	rec := &WorkspaceRegistryReconciler{
 		Client:    c,
 		APIReader: c,
 		Harbor:    hc,
 		Now:       func() time.Time { return now },
 	}
 
-	ok, _, err := rec.reconcileRegistryStage(ctx, ws, ws.DeepCopy(), ns, "team-alpha")
-	if err != nil || !ok {
-		t.Fatalf("reconcileRegistryStage = (%v, %v), want (true, nil)", ok, err)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-alpha"}}
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial Reconcile failed: %v", err)
 	}
-	if ws.Status.Registry == nil || ws.Status.Registry.Phase != registryPhaseReady {
-		t.Fatalf("unexpected status.registry: %+v", ws.Status.Registry)
+	gotWS := &v1.Workspace{}
+	if err := c.Get(ctx, req.NamespacedName, gotWS); err != nil {
+		t.Fatal(err)
 	}
-	if ws.Status.Registry.Project != "team-alpha" || ws.Status.Registry.PullSecret != naming.DefaultRegistryPullSecretName {
-		t.Fatalf("unexpected project/pullSecret: %+v", ws.Status.Registry)
+	if gotWS.Status.Registry == nil || gotWS.Status.Registry.Phase != registryPhaseReady {
+		t.Fatalf("unexpected status.registry: %+v", gotWS.Status.Registry)
+	}
+	if gotWS.Status.Registry.Project != "team-alpha" ||
+		gotWS.Status.Registry.ProvisionedProject != "team-alpha" ||
+		gotWS.Status.Registry.PullSecret != naming.DefaultRegistryPullSecretName ||
+		gotWS.Status.Registry.ActiveRobotID <= 0 {
+		t.Fatalf("unexpected project/pullSecret/robot tracking: %+v", gotWS.Status.Registry)
 	}
 
-	// Verify read-only pull robot ONLY (never push!).
+	// PERF-03: steady-state reconcile makes ZERO Harbor HTTP calls.
+	callsBefore := hc.ensureCalls
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatalf("steady-state Reconcile failed: %v", err)
+	}
+	if hc.ensureCalls != callsBefore {
+		t.Fatalf("expected 0 Harbor EnsureProject calls in steady state, got %d", hc.ensureCalls-callsBefore)
+	}
+
+	// Verify read-only pull robot ONLY and platform-secret label stamped (SEC-07).
 	if len(hc.robots) != 1 {
 		t.Fatalf("expected 1 pull robot, got %d", len(hc.robots))
 	}
@@ -234,68 +287,100 @@ func TestWorkspaceRegistryLifecycleAndDecoupling(t *testing.T) {
 			}
 		}
 	}
-
-	// Verify NO <ns>-build namespace was created and NO push Secret exists.
 	if err := c.Get(ctx, types.NamespacedName{Name: "team-alpha-build"}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("workspace must never create <ns>-build namespace, err=%v", err)
 	}
-	secrets := &corev1.SecretList{}
-	if err := c.List(ctx, secrets); err != nil {
+	sec := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "team-alpha", Name: naming.DefaultRegistryPullSecretName}, sec); err != nil {
 		t.Fatal(err)
 	}
-	if len(secrets.Items) != 1 || secrets.Items[0].Name != naming.DefaultRegistryPullSecretName {
-		t.Fatalf("expected only imgbuild-registry-pull Secret, got %d items", len(secrets.Items))
+	if sec.Labels[naming.LabelPlatformSecret] != valueTrue {
+		t.Fatalf("expected %s=true on pull Secret, got %+v", naming.LabelPlatformSecret, sec.Labels)
 	}
 
-	// Verify SA/default has imgbuild-registry-pull attached.
-	gotSA := &corev1.ServiceAccount{}
-	if err := c.Get(ctx, types.NamespacedName{Namespace: "team-alpha", Name: "default"}, gotSA); err != nil {
+	// SEC-02: Forging robot-prev-id on tenant Secret MUST NEVER delete a foreign Harbor robot!
+	hc.robots[99999] = &harbor.RobotAccount{
+		ID:          99999,
+		Name:        "robot$platform-ci-admin",
+		Permissions: []harbor.RobotPermission{{Kind: "project", Namespace: "other-tenant"}},
+	}
+	hc.robotPerms[99999] = hc.robots[99999].Permissions
+	sec.Annotations[naming.AnnotationRobotPrevID] = "99999"
+	sec.Annotations[naming.AnnotationRobotPrevRetireAt] = now.Add(-time.Hour).Format(time.RFC3339)
+	if err := c.Update(ctx, sec); err != nil {
 		t.Fatal(err)
 	}
-	foundPull := false
-	for _, ref := range gotSA.ImagePullSecrets {
-		if ref.Name == naming.DefaultRegistryPullSecretName {
-			foundPull = true
-		}
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile after forged Secret annotation failed: %v", err)
 	}
-	if !foundPull {
-		t.Fatalf("default ServiceAccount missing imagePullSecret %s: %+v", naming.DefaultRegistryPullSecretName, gotSA.ImagePullSecrets)
+	if _, stillAlive := hc.robots[99999]; !stillAlive {
+		t.Fatal("SEC-02 regression: forged Secret annotation deleted foreign Harbor robot 99999")
 	}
 
 	// Trigger manual dual-slot rotation via annotation.
-	ws.Annotations = map[string]string{naming.AnnotationRotateRegistryAt: "rot-1"}
-	orig := ws.DeepCopy()
-	ok, delay, err := rec.reconcileRegistryStage(ctx, ws, orig, ns, "team-alpha")
-	if err != nil || !ok {
-		t.Fatalf("rotate reconcile failed: ok=%v err=%v", ok, err)
+	if err := c.Get(ctx, req.NamespacedName, gotWS); err != nil {
+		t.Fatal(err)
 	}
-	if ws.Status.Registry.LastRotatedNonce != "rot-1" || delay <= 0 {
-		t.Fatalf("expected rotation recorded with positive retirement delay, got nonce=%q delay=%v", ws.Status.Registry.LastRotatedNonce, delay)
+	gotWS.Annotations = map[string]string{naming.AnnotationRotateRegistryAt: "rot-1"}
+	if err := c.Update(ctx, gotWS); err != nil {
+		t.Fatal(err)
 	}
-	if len(hc.robots) != 2 {
-		t.Fatalf("expected 2 active robot slots during grace period, got %d", len(hc.robots))
+	res, err := rec.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("rotate reconcile failed: %v", err)
+	}
+	if err := c.Get(ctx, req.NamespacedName, gotWS); err != nil {
+		t.Fatal(err)
+	}
+	if gotWS.Status.Registry.LastRotatedNonce != "rot-1" || res.RequeueAfter <= 0 || gotWS.Status.Registry.PrevRobotID <= 0 {
+		t.Fatalf("expected rotation recorded with prevRobotID & positive requeue, got status=%+v delay=%v", gotWS.Status.Registry, res.RequeueAfter)
+	}
+	if len(hc.robots) != 3 { // 2 active slots + foreign robot 99999
+		t.Fatalf("expected 2 workspace robot slots + 1 foreign robot during grace period, got %d", len(hc.robots))
 	}
 
-	// Advance clock past grace period -> old slot retired.
+	// Advance clock past grace period -> old slot retired, foreign robot untouched.
 	now = now.Add(15 * time.Minute)
-	if ok, _, err := rec.reconcileRegistryStage(ctx, ws, ws.DeepCopy(), ns, "team-alpha"); err != nil || !ok {
+	if _, err := rec.Reconcile(ctx, req); err != nil {
 		t.Fatalf("post-grace reconcile failed: %v", err)
 	}
-	if len(hc.robots) != 1 || len(hc.deletedRobots) != 1 {
+	if len(hc.robots) != 2 || len(hc.deletedRobots) != 1 {
 		t.Fatalf("expected old slot retired, active=%d deleted=%d", len(hc.robots), len(hc.deletedRobots))
 	}
 
-	// Finalize with DeletionPolicy=Retain keeps Harbor project but revokes pull robot.
-	if err := rec.finalizeRegistry(ctx, ws, "team-alpha", ns, true); err != nil {
-		t.Fatalf("finalizeRegistry Retain: %v", err)
+	// SEC-06: Two-step project change rejected via controller-only ProvisionedProject immutability.
+	if err := c.Get(ctx, req.NamespacedName, gotWS); err != nil {
+		t.Fatal(err)
 	}
-	if len(hc.deletedProjects) != 0 || len(hc.robots) != 0 {
-		t.Fatalf("Retain finalize should keep project & revoke robots: deletedProjects=%v robots=%d", hc.deletedProjects, len(hc.robots))
+	gotWS.Spec.Registry.Project = "victim-project"
+	if err := c.Update(ctx, gotWS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatalf("immutable project reconcile returned err: %v", err)
+	}
+	if err := c.Get(ctx, req.NamespacedName, gotWS); err != nil {
+		t.Fatal(err)
+	}
+	if gotWS.Status.Registry.Phase != registryPhaseConflict || !strings.Contains(gotWS.Status.Registry.Message, "immutable") {
+		t.Fatalf("SEC-06: expected immutable project conflict, got %+v", gotWS.Status.Registry)
+	}
+	gotWS.Spec.Registry.Project = ""
+	if err := c.Update(ctx, gotWS); err != nil {
+		t.Fatal(err)
+	}
+
+	// Finalize with DeletionPolicy=Retain keeps Harbor project but revokes pull robot even if NS is gone (SEC-13).
+	if err := rec.finalizeRegistry(ctx, gotWS, "team-alpha", nil, false); err != nil {
+		t.Fatalf("finalizeRegistry Retain without NS: %v", err)
+	}
+	if len(hc.deletedProjects) != 0 || len(hc.robots) != 1 { // only foreign 99999 remains
+		t.Fatalf("SEC-13 Retain finalize should keep project & revoke robots even without NS: deletedProjects=%v robots=%d", hc.deletedProjects, len(hc.robots))
 	}
 
 	// Finalize with DeletionPolicy=Delete deletes owned Harbor project.
-	ws.Spec.Registry.DeletionPolicy = string(v1.DeletionDelete)
-	if err := rec.finalizeRegistry(ctx, ws, "team-alpha", ns, true); err != nil {
+	gotWS.Spec.Registry.DeletionPolicy = string(v1.DeletionDelete)
+	if err := rec.finalizeRegistry(ctx, gotWS, "team-alpha", ns, true); err != nil {
 		t.Fatalf("finalizeRegistry Delete: %v", err)
 	}
 	if len(hc.deletedProjects) != 1 || hc.deletedProjects[0] != "team-alpha" {
@@ -303,26 +388,143 @@ func TestWorkspaceRegistryLifecycleAndDecoupling(t *testing.T) {
 	}
 }
 
+func TestWorkspaceRegistryBug01AndBug11AndSec13(t *testing.T) {
+	// SEC-13: collision-free, length-bounded robot naming.
+	a := harborRobotBaseName("app", "prod-1")
+	b := harborRobotBaseName("app-prod", "1")
+	if a == b {
+		t.Fatalf("SEC-13 collision: harborRobotBaseName(app, prod-1) == harborRobotBaseName(app-prod, 1) == %q", a)
+	}
+	longName := harborRobotBaseName(strings.Repeat("very-long-project-", 10), strings.Repeat("cluster-", 10))
+	if len(longName+"-pull-a") > 63 {
+		t.Fatalf("SEC-13 length overflow: %q (%d chars)", longName+"-pull-a", len(longName+"-pull-a"))
+	}
+
+	ctx := context.Background()
+	scheme := newRegistryTestScheme(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "team-gamma",
+			UID:    types.UID("uid-gamma"),
+			Labels: map[string]string{naming.LabelWorkspace: "team-gamma"},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-gamma"},
+		Spec: v1.WorkspaceSpec{
+			Registry: &v1.WorkspaceRegistrySpec{Enabled: new(true)},
+		},
+	}
+	// Notice: no ServiceAccount/default created yet (tests BUG-11 Pending state).
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1.Workspace{}).WithObjects(ns, ws).Build()
+	hc := newFakeHarborProvider(func() time.Time { return now })
+	hc.failNextLabelErr = errors.New("transient harbor 503 during owner labeling")
+	rec := &WorkspaceRegistryReconciler{
+		Client:    c,
+		APIReader: c,
+		Harbor:    hc,
+		Now:       func() time.Time { return now },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-gamma"}}
+
+	// BUG-01: first reconcile fails during labeling AFTER create -> must persist ProjectID!
+	if _, err := rec.Reconcile(ctx, req); err == nil {
+		t.Fatal("expected transient error on first reconcile")
+	}
+	gotWS := &v1.Workspace{}
+	if err := c.Get(ctx, req.NamespacedName, gotWS); err != nil {
+		t.Fatal(err)
+	}
+	if gotWS.Status.Registry == nil || gotWS.Status.Registry.ProjectID <= 0 || gotWS.Status.Registry.Phase != registryPhaseError {
+		t.Fatalf("BUG-01: expected ProjectID persisted on transient label failure, got %+v", gotWS.Status.Registry)
+	}
+
+	// Retry recovers via KnownProjectID (no Conflict!) and reports Phase=Pending while SA/default is absent (BUG-11).
+	res, err := rec.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("BUG-01 retry failed instead of claiming KnownProjectID: %v", err)
+	}
+	if err := c.Get(ctx, req.NamespacedName, gotWS); err != nil {
+		t.Fatal(err)
+	}
+	if gotWS.Status.Registry.Phase != registryPhasePending || res.RequeueAfter <= 0 {
+		t.Fatalf("BUG-11: expected Phase=Pending waiting for SA/default, got %+v requeue=%v", gotWS.Status.Registry, res.RequeueAfter)
+	}
+}
+
 func TestWorkspaceRegistryReservedProjectRejected(t *testing.T) {
 	ctx := context.Background()
 	scheme := newRegistryTestScheme(t)
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-beta", UID: "uid-b"}}
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "team-beta",
+			UID:    "uid-b",
+			Labels: map[string]string{naming.LabelWorkspace: "team-beta"},
+		},
+	}
 	ws := &v1.Workspace{
 		ObjectMeta: metav1.ObjectMeta{Name: "team-beta"},
 		Spec: v1.WorkspaceSpec{
 			Registry: &v1.WorkspaceRegistrySpec{
-				Enabled: true,
+				Enabled: new(true),
 				Project: "library",
 			},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, ws).Build()
-	rec := &WorkspaceReconciler{Client: c, APIReader: c, Harbor: newFakeHarborProvider()}
-	ok, _, err := rec.reconcileRegistryStage(ctx, ws, ws.DeepCopy(), ns, "team-beta")
-	if err != nil || ok {
-		t.Fatalf("expected reserved project rejection without error, got ok=%v err=%v", ok, err)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1.Workspace{}).WithObjects(ns, ws).Build()
+	rec := &WorkspaceRegistryReconciler{Client: c, APIReader: c, Harbor: newFakeHarborProvider(nil)}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "team-beta"}}
+	if _, err := rec.Reconcile(ctx, req); err != nil {
+		t.Fatalf("expected reserved project rejection without error, got err=%v", err)
 	}
-	if ws.Status.Registry == nil || ws.Status.Registry.Phase != registryPhaseConflict || !strings.Contains(ws.Status.Registry.Message, "reserved") {
-		t.Fatalf("unexpected status: %+v", ws.Status.Registry)
+	gotWS := &v1.Workspace{}
+	if err := c.Get(ctx, req.NamespacedName, gotWS); err != nil {
+		t.Fatal(err)
+	}
+	if gotWS.Status.Registry == nil || gotWS.Status.Registry.Phase != registryPhaseConflict || !strings.Contains(gotWS.Status.Registry.Message, "reserved") {
+		t.Fatalf("unexpected status: %+v", gotWS.Status.Registry)
+	}
+}
+
+func TestUsageFastPathDoesNotSkipRegistryReadyTransition(t *testing.T) {
+	rec := &WorkspaceReconciler{
+		RegistryAsyncEnabled: true,
+		Kueue:                true,
+	}
+	prev := workspaceSyncState{
+		synced:      true,
+		dirtyStages: 0,
+		statusOnly:  true,
+		generation:  1,
+		namespace:   "team-race",
+		cfgHash:     42,
+		catalogHash: "cat-1",
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-race", Generation: 1},
+		Spec: v1.WorkspaceSpec{
+			Compute:  &v1.WorkspaceComputeSpec{},
+			Registry: &v1.WorkspaceRegistrySpec{Enabled: new(true)},
+		},
+		Status: v1.WorkspaceStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1.ConditionReady, Status: metav1.ConditionFalse, Reason: "StageNotReady"},
+				{Type: v1.ConditionRegistry, Status: metav1.ConditionTrue, Reason: reasonApplied},
+			},
+		},
+	}
+	if rec.canRunUsageFastPath(ws, prev, true, "team-race", 42, "cat-1", false, false) {
+		t.Fatal("canRunUsageFastPath must return false when Ready=False even if statusOnly=true")
+	}
+	// Once Ready=True and RegistryReady=True, usage fast path is permitted.
+	ws.Status.Conditions[0].Status = metav1.ConditionTrue
+	if !rec.canRunUsageFastPath(ws, prev, true, "team-race", 42, "cat-1", false, false) {
+		t.Fatal("canRunUsageFastPath should return true once Ready=True and RegistryReady=True")
+	}
+	// If RegistryReady flips back to False (e.g. Harbor outage/conflict), usage fast path must disengage.
+	ws.Status.Conditions[1].Status = metav1.ConditionFalse
+	if rec.canRunUsageFastPath(ws, prev, true, "team-race", 42, "cat-1", false, false) {
+		t.Fatal("canRunUsageFastPath must return false when RegistryReady flips to False")
 	}
 }

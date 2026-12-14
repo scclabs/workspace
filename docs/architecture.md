@@ -50,13 +50,15 @@ Workspace ──────────────────► WorkspaceRec
 | 组件 | 行为 |
 | --- | --- |
 | `NodeHardwareProbeReconciler` | 识别 NVIDIA（`nvidia.com/gpu`）、平台 `gpu.resourceNames` 配置项及通用 `*/gpu` / `huawei.com/Ascend*` 加速卡；写入归一化标签（`gpu-model`、`rdma`）；为未显式归池节点合成 `elastic-<family>` 池；扣除系统预留后确定性生成切片 `InstanceType`；幂等自愈 4 个平台 `PriorityClass` |
-| `HardwareCatalogSyncReconciler` | 监听 `Node` / `ResourcePool` 变更并启动时同步预热，在内存中维护不可变的集群硬件族目录快照，供 `WorkspaceReconciler` 与分片实例零分配共享 |
-| `ResourcePoolReconciler` | 按 `spec.nodeSelector` 匹配节点；通过乐观锁与节点注解 `workspace.scclabs.dev/managed-pool-taints` 管理污点权属；自动剔除硬件不健康节点；统计 `freeGPUBuckets`、有界 `nodeSlots`（超限时置 `nodeSlotsTruncated: true`）、`hotSpareGPU`、`reclaimableSpotGPU` 并上报 Prometheus 指标与事件 |
-| `CohortProjectionReconciler` | 聚合节点、池与所有物化后 `Workspace` 的 `reserved` 保底配额，校验 N+1 不变量，唯一权威投影 `ResourceFlavor`（专有污点池按池隔离风味，共享无污点同族池自动聚合，关联可选 TAS `Topology`）、唯一根 Cohort `root-gpu-pool`、部门中间 Cohort（`workspace.scclabs.dev/cohort-managed`）与共享弹性 `ClusterQueue`（`ws-shared-<cohort>-{ondemand,spot}`） |
-| `WorkloadAccountingReconciler` | 使用裁剪后的轻量 Kueue `Workload` 投影缓存监听作业完成/抢占事件，通过 O(1) 24 小时环形时间桶去重累加 `workspace_compute_gpu_seconds_total` |
-| `WorkspaceReconciler` | 唯一租户控制器：维护新建或纳管（`adoptExistingNamespace: true`）的 Namespace、兜底物化 `WorkspaceTemplate` 默认值，按需执行进程内 Network / Quota / Queue 投影阶段与受管 RoleBinding TTL/冻结无损恢复，并采用分阶段输入指纹短路消除稳态冗余写入 |
-| `NamespaceSyncReconciler` | 与 `WorkspaceReconciler` 共用共享同步引擎，将平台 `sharedResources`（ConfigMap 与带 `workspace.scclabs.dev/shareable=true` 标签的 Secret）以及 CSI 掩码 ConfigMap 镜像同步到租户或 `sync-shared=true` Namespace |
-| `WorkspaceMutator` / `PodMutator` / `WorkloadMutator`（可选） | 启用 Webhook 时注册 `/mutate-workspace-scclabs-dev-v1alpha1-workspace`（`Workspace` CREATE 模板物化与分片打标）、`/mutate--v1-pod`（`pods` CREATE 与 `pods/ephemeralcontainers` UPDATE，全 0-GPU 容器注入 `NVIDIA_VISIBLE_DEVICES=void`）与 `/mutate-workload`（含 `deployments/scale`、`replicasets/scale`、`statefulsets/scale`、`leaderworkersets/scale`）：100% 命中本地投影缓存读取物化后的 `Workspace` 与 `InstanceType` 完成默认队列、规格资源、最大执行时长、Job TTL、受控 MIG、CSI 掩码与 RDMA 注入 |
+| `HardwareCatalogSyncReconciler` | `global` 进程监听 `Node`/`ResourcePool` 变更维护不可变硬件目录快照并发布至 `ConfigMap/workspace-hardware-catalog`，`workspace-shard` 进程直接读取该 ConfigMap 实现零 `Node` Watch |
+| `ResourcePoolReconciler` | 依托零 DeepCopy `ClusterTopologyIndex` 与 64 桶分片锁 `NodePodAccountingIndex`，O(1) 路由 Pod/Node 事件、乐观锁同步污点、自动剔除硬件不健康节点并上报容量指标 |
+| `CohortProjectionReconciler` | 聚合节点、池与所有物化后 `Workspace` 的 `reserved` 保底配额，校验 N+1 不变量，O(1) 推导共享弹性 `ClusterQueue`（`ws-shared-<cohort>-{ondemand,spot}`）、`ResourceFlavor` 与分级 Cohort |
+| `WorkloadAccountingReconciler` | 使用裁剪后的轻量 Kueue `Workload` 投影缓存监听作业完成/抢占事件，通过 24h TTL + 有界 FIFO `dedupRing` 去重累加 `workspace_compute_gpu_seconds_total`，并监听 `Workspace` 删除实时回收指标 |
+| `WorkspaceReconciler` | 唯一租户核心控制器：基于 `dirtyStages` 位掩码与输入摘要短路分阶段执行 Namespace / Network / Quota / Queue / RBAC 投影与到期冻结/吊销，零同步外部 HTTP 调用 |
+| `WorkspaceRegistryReconciler`（可选） | 独立异步 Harbor 控制器（专属队列、4 并发、15s 超时、令牌桶限流与 5 次失败/30s 熔断）：通过控制器只读 `Workspace.Status.Registry` 管理项目、策略、双槽拉取 Robot 抖动轮换与删除清理，与主协调热路径完全解耦 |
+| `ShardRebalancer` | 在 `global`（或 Shard 0）启动期一次性扫描并批量修正因变更 `--shard-count` 产生的过期 `workspace.scclabs.dev/shard` 标签 |
+| `NamespaceSyncReconciler` | 与 `WorkspaceReconciler` 共用共享同步引擎，镜像 `sharedResources` 与 CSI 掩码 ConfigMap，并定时巡检独立 `access-enabled=true` Namespace 过期 RoleBinding 与 SA 吊销 |
+| `WorkspaceMutator` / `PodMutator` / `WorkloadMutator`（可选） | 启用 Webhook 时注册 `/mutate-workspace-scclabs-dev-v1alpha1-workspace`、`/mutate--v1-pod` 与 `/mutate-workload`，基于 SIEVE 缓存、`singleflight` 合并与纯本地投影缓存实现微秒级零 APIServer GET 准入 |
 
 ## 存量 Namespace 纳管、可配置豁免与解耦集成
 
@@ -79,7 +81,7 @@ Workspace ──────────────────► WorkspaceRec
 
 ### 解耦集成架构（`integrations.*`）
 
-- **默认零耦合**：核心 Chart 默认将全部 9 个 `integrations.*` 开关设为 `false`，仅安装核心 Kubernetes 工作负载规则、核心租户安全 VAP 与最小 RBAC，无任何第三方 CRD 依赖；
+- **默认零耦合**：核心 Chart 默认将全部 11 个 `integrations.*` 开关设为 `false`（含 `cilium` 与 `multus`），仅安装核心 Kubernetes 工作负载规则、核心租户安全 VAP 与最小 RBAC，无任何第三方 CRD 依赖；
 - **声明式按需开启**：每个集成开关同时联动 5 层：
   1. **聚合 RBAC**：通过 `workspace.resourceName` 安装带 `workspace.scclabs.dev/aggregate-to-{edit,view,external-runner,catalog-viewer}: "true"` 标签的独立 `ClusterRole`（`workspace-admin` 自动聚合 `edit`）；
   2. **Webhook 与 `manager-role`**：仅在对应开关开启时为第三方 CRD 添加 Webhook 规则与只读 `get`/`list`/`watch` 权限；
@@ -89,7 +91,7 @@ Workspace ──────────────────► WorkspaceRec
 
 ## 横向分片、Webhook 弹性分离与模板物化
 
-- **StatefulSet 原生水平分片（`manager.sharding`）**：默认关闭（`shardCount=1`，渲染标准 `Deployment` 保持存量集群平滑升级）。当 `manager.sharding.enabled=true` 且 `1 < shardCount <= 64` 时，Chart 自动将 Controller 渲染为 `podManagementPolicy: Parallel` 的 **`StatefulSet`**（`replicas: shardCount`）+ Headless Service，通过 Kubernetes Downward API 注入 `POD_INDEX`（来自 `metadata.labels['apps.kubernetes.io/pod-index']`）并自动传参 `--shard-id=$(POD_INDEX) --shard-count=<N>`；所有租户分片统一以 `Workspace.Name` 哈希计算，并配合服务端 `workspace.scclabs.dev/shard=<id>` `LabelSelector` 切分 Informer 缓存；集群级控制器（`ResourcePool`、`CohortProjection`、`NodeHardwareProbe`、`WorkloadAccounting`）唯一运行在 Shard 0，彻底消除跨分片覆写风暴。
+- **三分控制面与原生水平分片（`topology.splitControlPlane` / `manager.sharding`）**：支持将控制面解耦为高可用 `global-controller` Deployment（`--mode=global --leader-elect`）、同构 `workspace-shard` StatefulSet（`--mode=workspace-shard`，1/S 全量服务端分片过滤且零 `Node`/`Pod` Watch，启动期由 `ShardRebalancer` 修正历史分片标签）与独立无状态只读 Webhook Deployment（`--mode=webhook`，专属最小权限 SA `<fullname>-webhook` + HPA）。开启多分片与 Webhook 时 Chart 渲染期强制要求 `webhook.deployment.dedicated=true`。
 - **Webhook 独立无状态 Deployment + HPA（`webhook.deployment.dedicated`）**：开启 `webhook.deployment.dedicated=true` 后，Chart 将控制面拆分为 Controller（`--mode=controller`，零 `:9443` 暴露）与独立无状态 Webhook Deployment（`--mode=webhook`，挂载证书、Service、可选 `HorizontalPodAutoscaler` 与独立 `PodDisruptionBudget`），独立应对大规模并发提交洪峰。
 - **`WorkspaceTemplate` 创建期物化**：`WorkspaceMutator` 在 `Workspace` CREATE 时直接将 `WorkspaceTemplate.spec.defaults` 合并写入 `Workspace.spec` 并记录 `workspace.scclabs.dev/template-applied` 注解（无 Webhook 模式下由 `WorkspaceReconciler` 兜底补写回 `Workspace.spec` 并监听 `WorkspaceTemplate` 事件重试），保证 Webhook、Cohort、ResourcePool、VAP 与 `kubectl-ws` 始终读取同一份权威 `Workspace.spec`。
 - **不健康节点自动剔除**：通过平台配置 `resourcePool.unhealthyNodeConditions`（支持可选 `reason` 匹配）/ `unhealthyNodeLabels` 匹配硬件故障节点，`ResourcePoolReconciler` 将其从 `schedulableGPU` 剔除，并可触发 `WorkspaceResourcePoolUnhealthyNodes` 告警。

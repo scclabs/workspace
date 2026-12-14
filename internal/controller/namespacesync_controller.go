@@ -18,9 +18,12 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -29,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -40,7 +44,9 @@ import (
 
 // NamespaceSyncReconciler mirrors platform sharedResources (ConfigMaps and
 // shareable Secrets) and CSI config mask ConfigMaps into every non-reserved
-// Namespace opted in via label workspace.scclabs.dev/sync-shared=true.
+// Namespace opted in via label workspace.scclabs.dev/sync-shared=true, and
+// sweeps expired RoleBindings + Tier 2 ServiceAccounts in standalone
+// workspace.scclabs.dev/access-enabled=true Namespaces (SEC-12).
 type NamespaceSyncReconciler struct {
 	client.Client
 	APIReader               client.Reader
@@ -53,12 +59,15 @@ type NamespaceSyncReconciler struct {
 	MaxConcurrentReconciles int
 	ShardID                 int
 	ShardCount              int
+	Now                     func() time.Time
 
 	sharedWatchSets sharedSourceWatchSets
+	sharedNegCache  sharedSourceNegativeCache
 }
 
 // +kubebuilder:rbac:groups="",resources=namespaces;configmaps;secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
@@ -70,6 +79,7 @@ func (r *NamespaceSyncReconciler) base() namespaceReconcilerBase {
 		PlatformNamespace: r.PlatformNamespace,
 		AccountsNamespace: r.AccountsNamespace,
 		ManagersNamespace: r.ManagersNamespace,
+		Now:               r.Now,
 	}
 }
 
@@ -78,9 +88,59 @@ func (r *NamespaceSyncReconciler) sharedSyncer(b *namespaceReconcilerBase) share
 		client:            r.Client,
 		apiReader:         r.APIReader,
 		sharedSecretCache: r.SharedSecretCache,
+		negCache:          &r.sharedNegCache,
 		recorder:          r.Recorder,
 		platformNamespace: b.platformNamespace(),
 	}
+}
+
+func (r *NamespaceSyncReconciler) sweepStandaloneExpiredAccess(
+	ctx context.Context, b *namespaceReconcilerBase, ns *corev1.Namespace,
+) (time.Duration, error) {
+	if ns == nil || ns.Labels[naming.LabelWorkspace] != "" || ns.Labels[naming.LabelAccessEnabled] != valueTrue {
+		return 0, nil
+	}
+	rbList := &rbacv1.RoleBindingList{}
+	if err := r.List(ctx, rbList,
+		client.InNamespace(ns.Name),
+		client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy},
+	); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	now := b.now()
+	var nextRequeue time.Duration
+	accountsNS := b.accountsNamespace()
+	for i := range rbList.Items {
+		rb := &rbList.Items[i]
+		if rb.Name == naming.PlatformManagersRoleBindingName || !rb.DeletionTimestamp.IsZero() {
+			continue
+		}
+		expRaw := strings.TrimSpace(rb.Annotations[naming.AnnotationExpiresAt])
+		if expRaw == "" {
+			continue
+		}
+		expTime, err := time.Parse(time.RFC3339, expRaw)
+		if err != nil {
+			continue
+		}
+		if !now.Before(expTime) {
+			if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+				return 0, err
+			}
+			revokeExpiredTier2ServiceAccounts(ctx, r.Client, b.apiReader(), accountsNS, rb.Subjects)
+			recordEventf(r.Recorder, ns, corev1.EventTypeNormal, "AccessExpired", "Expire",
+				"Removed expired tenant RoleBinding %s/%s (expired at %s)", ns.Name, rb.Name, expRaw)
+			continue
+		}
+		rem := expTime.Sub(now)
+		if nextRequeue == 0 || rem < nextRequeue {
+			nextRequeue = rem
+		}
+	}
+	return nextRequeue, nil
 }
 
 func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -102,6 +162,11 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	accessRequeue, err := r.sweepStandaloneExpiredAccess(ctx, &b, ns)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	syncEnabled := ns.Labels[naming.LabelSyncShared] == valueTrue
 	hadShared := ns.Annotations[naming.AnnotationHasSharedResources] == valueTrue
 	wsName := ns.Labels[naming.LabelWorkspace]
@@ -118,7 +183,7 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				return ctrl.Result{}, err
 			}
 		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: accessRequeue}, nil
 	}
 
 	shardLabel := ShardLabelValue(NamespaceShardKey(ns), r.ShardCount)
@@ -129,7 +194,7 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	hasConfiguredCM := len(cfg.SharedResources.ConfigMaps) > 0
 	hasConfiguredSec := len(cfg.SharedResources.Secrets) > 0
 	if !hasConfiguredCM && !hasConfiguredSec && !hadShared {
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: accessRequeue}, nil
 	}
 
 	if (hasConfiguredCM || hasConfiguredSec) && !hadShared {
@@ -169,7 +234,7 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: requeue}, nil
+	return ctrl.Result{RequeueAfter: minPositiveDuration(requeue, accessRequeue)}, nil
 }
 
 func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -181,7 +246,9 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	nsPredicate := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
-			return e.Object.GetLabels()[naming.LabelSyncShared] == valueTrue
+			l := e.Object.GetLabels()
+			return l[naming.LabelSyncShared] == valueTrue ||
+				(l[naming.LabelAccessEnabled] == valueTrue && l[naming.LabelWorkspace] == "")
 		},
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
@@ -191,12 +258,14 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			oldA := e.ObjectOld.GetAnnotations()
 			newA := e.ObjectNew.GetAnnotations()
 			return oldL[naming.LabelSyncShared] != newL[naming.LabelSyncShared] ||
+				oldL[naming.LabelAccessEnabled] != newL[naming.LabelAccessEnabled] ||
 				oldL[naming.LabelWorkspace] != newL[naming.LabelWorkspace] ||
 				oldA[naming.AnnotationHasSharedResources] != newA[naming.AnnotationHasSharedResources]
 		},
 	}
 
 	enqueueAllSyncedNamespaces := func(ctx context.Context) []reconcile.Request {
+		r.sharedNegCache.invalidateAll()
 		list := &corev1.NamespaceList{}
 		if err := r.List(ctx, list, client.MatchingLabels{naming.LabelSyncShared: valueTrue}); err != nil {
 			return nil
@@ -224,9 +293,28 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return enqueueAllSyncedNamespaces(ctx)
 	})
 
+	standaloneRBExpiryChanged := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return isManagedByWorkspace(e.Object) && e.Object.GetAnnotations()[naming.AnnotationExpiresAt] != ""
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return isManagedByWorkspace(e.ObjectNew) &&
+				e.ObjectOld.GetAnnotations()[naming.AnnotationExpiresAt] != e.ObjectNew.GetAnnotations()[naming.AnnotationExpiresAt]
+		},
+	}
+	rbToNS := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+		if o == nil || o.GetNamespace() == "" || !ShardFor(o.GetNamespace(), r.ShardID, r.ShardCount) {
+			return nil
+		}
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: o.GetNamespace()}}}
+	})
+
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Namespace{}, builder.WithPredicates(NamespaceShardPredicate(r.ShardID, r.ShardCount), nsPredicate)).
 		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.sharedWatchSets.platformOrSharedConfigMapPredicate(platformNS))).
+		Watches(&rbacv1.RoleBinding{}, rbToNS, builder.WithPredicates(standaloneRBExpiryChanged)).
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles))
 
 	if r.SharedSecretCache != nil {
@@ -238,6 +326,43 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}),
 			r.sharedWatchSets.sharedSourceSecretTypedPredicate(platformNS),
 		))
+	} else {
+		b = b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+			return enqueueAllSyncedNamespaces(ctx)
+		}), builder.WithPredicates(r.sharedWatchSets.sharedSourceSecretPredicate(platformNS)))
 	}
 	return b.Named("namespacesync").Complete(r)
+}
+
+// revokeExpiredTier2ServiceAccounts deletes managed Tier 2 ServiceAccounts in
+// accountsNS referenced by an expired RoleBinding so their bound JWTs can no
+// longer enumerate cluster catalogs (SEC-12). Forbidden deletes are logged cleanly.
+func revokeExpiredTier2ServiceAccounts(
+	ctx context.Context, c client.Client, reader client.Reader, accountsNS string, subjects []rbacv1.Subject,
+) {
+	if c == nil || accountsNS == "" || len(subjects) == 0 {
+		return
+	}
+	if reader == nil {
+		reader = c
+	}
+	for _, sub := range subjects {
+		if sub.Kind != rbacv1.ServiceAccountKind || sub.Namespace != accountsNS || sub.Name == "" {
+			continue
+		}
+		sa := &corev1.ServiceAccount{}
+		if err := reader.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: sub.Name}, sa); err != nil {
+			continue
+		}
+		if sa.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
+			sa.Labels[naming.LabelIdentityTier] != naming.IdentityTierTenant {
+			continue
+		}
+		if err := c.Delete(ctx, sa); err != nil && !apierrors.IsNotFound(err) {
+			if apierrors.IsForbidden(err) {
+				logf.FromContext(ctx).Info("Skipping expired tenant ServiceAccount revocation without delete permission",
+					"serviceAccount", accountsNS+"/"+sub.Name)
+			}
+		}
+	}
 }

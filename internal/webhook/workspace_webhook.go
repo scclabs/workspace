@@ -20,10 +20,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"gomodules.xyz/jsonpatch/v2"
 	admissionv1 "k8s.io/api/admission/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -33,13 +35,16 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/platformloader"
+	"github.com/scclabs/workspace/internal/template"
 	"github.com/scclabs/workspace/pkg/naming"
-	"github.com/scclabs/workspace/pkg/template"
 )
 
+const legacyAppliedTemplateDefaultsAnn = "workspace.scclabs.dev/applied-template-defaults"
+
 // WorkspaceMutator materializes WorkspaceTemplate defaults directly into
-// Workspace.spec on CREATE, applies platform lifecycle.defaultDeletionProtection,
-// and stamps the deterministic shard label when sharding is enabled.
+// Workspace.spec on CREATE, strips spoofed controller-internal template annotations (SEC-08),
+// applies platform lifecycle.defaultDeletionProtection, and stamps the deterministic
+// shard label when sharding is enabled.
 type WorkspaceMutator struct {
 	Client     client.Client
 	Config     *platformloader.Loader
@@ -68,10 +73,23 @@ func (m *WorkspaceMutator) handle(ctx context.Context, req admission.Request) (a
 		return admission.Errored(http.StatusInternalServerError, err), reasonInternalError
 	}
 
-	mutated := false
+	// SEC-08: Strip user-supplied controller-internal template annotations on CREATE so
+	// callers cannot bypass WorkspaceTemplate materialization or defaultDeletionProtection.
+	strippedInternalAnn := false
+	if ws.Annotations != nil {
+		if _, ok := ws.Annotations[naming.AnnotationTemplateApplied]; ok {
+			delete(ws.Annotations, naming.AnnotationTemplateApplied)
+			strippedInternalAnn = true
+		}
+		if _, ok := ws.Annotations[legacyAppliedTemplateDefaultsAnn]; ok {
+			delete(ws.Annotations, legacyAppliedTemplateDefaultsAnn)
+			strippedInternalAnn = true
+		}
+	}
+
+	mergedTemplate := false
 	if ws.Spec.TemplateRef != nil &&
 		strings.TrimSpace(ws.Spec.TemplateRef.Name) != "" &&
-		ws.Annotations[naming.AnnotationTemplateApplied] == "" &&
 		m.Client != nil {
 		tplName := strings.TrimSpace(ws.Spec.TemplateRef.Name)
 		tpl := &v1.WorkspaceTemplate{}
@@ -93,29 +111,41 @@ func (m *WorkspaceMutator) handle(ctx context.Context, req admission.Request) (a
 				ws.Annotations = map[string]string{}
 			}
 			ws.Annotations[naming.AnnotationTemplateApplied] = fmt.Sprintf("%s@%d", tpl.Name, tpl.Generation)
-			mutated = true
+			mergedTemplate = true
 		}
 	}
 
+	setDelProt := false
 	if ws.Spec.DeletionProtection == nil && cfg != nil && cfg.Lifecycle.DefaultDeletionProtection {
 		ws.Spec.DeletionProtection = new(true)
-		mutated = true
+		setDelProt = true
 	}
 
+	wantShard := ""
+	setShard := false
 	if m.ShardCount > 1 && ws.Name != "" {
 		shardID := workspaceShardFNV32a(ws.Name) % uint32(m.ShardCount)
-		shardStr := strconv.Itoa(int(shardID))
-		if ws.Labels[naming.LabelShard] != shardStr {
-			if ws.Labels == nil {
-				ws.Labels = map[string]string{}
-			}
-			ws.Labels[naming.LabelShard] = shardStr
-			mutated = true
+		wantShard = strconv.Itoa(int(shardID))
+		if ws.Labels[naming.LabelShard] != wantShard {
+			setShard = true
 		}
 	}
 
-	if !mutated {
+	if !strippedInternalAnn && !mergedTemplate && !setDelProt && !setShard {
 		return admission.Allowed("workspace requires no mutation"), reasonOK
+	}
+
+	// PERF-05: Fast direct JSONPatch when only setting shard label / deletionProtection.
+	if !mergedTemplate && !strippedInternalAnn {
+		ops := buildWorkspaceFastPatchOps(ws.Labels, setDelProt, setShard, wantShard)
+		return admission.Patched("workspace mutated", ops...), reasonOK
+	}
+
+	if setShard {
+		if ws.Labels == nil {
+			ws.Labels = map[string]string{}
+		}
+		ws.Labels[naming.LabelShard] = wantShard
 	}
 	marshaled, err := json.Marshal(ws)
 	if err != nil {
@@ -124,17 +154,27 @@ func (m *WorkspaceMutator) handle(ctx context.Context, req admission.Request) (a
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaled), reasonOK
 }
 
-// workspaceShardFNV32a matches internal/controller fnv32a bit-for-bit so
-// admission shard stamping agrees with controller shard predicates.
+// workspaceShardFNV32a uses stdlib FNV-1a 32-bit matching internal/controller shard partitioning.
 func workspaceShardFNV32a(s string) uint32 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= prime32
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum32()
+}
+
+func buildWorkspaceFastPatchOps(existingLabels map[string]string, setDelProt, setShard bool, wantShard string) []jsonpatch.Operation {
+	var ops []jsonpatch.Operation
+	if setDelProt {
+		ops = append(ops, jsonpatch.NewOperation("add", "/spec/deletionProtection", true))
 	}
-	return h
+	if setShard {
+		if existingLabels == nil {
+			ops = append(ops, jsonpatch.NewOperation("add", "/metadata/labels", map[string]string{
+				naming.LabelShard: wantShard,
+			}))
+		} else {
+			escaped := strings.ReplaceAll(strings.ReplaceAll(naming.LabelShard, "~", "~0"), "/", "~1")
+			ops = append(ops, jsonpatch.NewOperation("add", "/metadata/labels/"+escaped, wantShard))
+		}
+	}
+	return ops
 }

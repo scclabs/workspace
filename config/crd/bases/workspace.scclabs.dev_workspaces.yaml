@@ -764,6 +764,9 @@ spec:
                         type: string
                     type: object
                 type: object
+                x-kubernetes-validations:
+                - message: spec.registry.storageQuota must be greater than zero
+                  rule: '!has(self.storageQuota) || quantity(string(self.storageQuota)).isGreaterThan(quantity(''0''))'
               resourcePools:
                 description: |-
                   resourcePools lists physical ResourcePool names this workspace may explicitly target
@@ -988,6 +991,24 @@ spec:
                 description: registry reports non-sensitive Harbor project connection
                   details and state.
                 properties:
+                  activeRobotExpiresAt:
+                    description: activeRobotExpiresAt is the expiration timestamp
+                      of the active pull robot.
+                    format: date-time
+                    type: string
+                  activeRobotID:
+                    description: activeRobotID is the authoritative Harbor ID of the
+                      currently active pull robot (controller-only).
+                    format: int64
+                    type: integer
+                  activeRobotName:
+                    description: activeRobotName is the Harbor name of the currently
+                      active pull robot (controller-only).
+                    type: string
+                  activeRobotSlot:
+                    description: activeRobotSlot is the active rotation slot ("a"
+                      or "b").
+                    type: string
                   consoleURL:
                     description: consoleURL is the direct Harbor Web UI URL for this
                       project.
@@ -997,19 +1018,39 @@ spec:
                       workspace.scclabs.dev/rotate-registry-at annotation value.
                     type: string
                   message:
-                    description: message explains conflict, disabled, or error states.
+                    description: message explains conflict, disabled, pending, or
+                      error states.
                     type: string
                   ociPrefix:
                     description: ociPrefix is the full OCI image prefix for this workspace
                       (e.g. "harbor.example.com/team-a").
                     type: string
                   phase:
-                    description: phase is Ready | Conflict | Error | Disabled.
+                    description: phase is Pending | Ready | Conflict | Error | Disabled.
                     enum:
+                    - Pending
                     - Ready
                     - Conflict
                     - Error
                     - Disabled
+                    type: string
+                  policySpecHash:
+                    description: policySpecHash fingerprints the last successfully
+                      reconciled Harbor project policy spec.
+                    type: string
+                  prevRobotID:
+                    description: prevRobotID is the Harbor ID of the previous pull
+                      robot awaiting retirement after grace period.
+                    format: int64
+                    type: integer
+                  prevRobotName:
+                    description: prevRobotName is the Harbor name of the previous
+                      pull robot awaiting retirement.
+                    type: string
+                  prevRobotRetireAt:
+                    description: prevRobotRetireAt is when the previous pull robot
+                      becomes eligible for deletion.
+                    format: date-time
                     type: string
                   project:
                     description: project is the Harbor project name backing this workspace.
@@ -1018,6 +1059,11 @@ spec:
                     description: projectID is Harbor's numeric project identifier.
                     format: int64
                     type: integer
+                  provisionedProject:
+                    description: |-
+                      provisionedProject records the immutable Harbor project name once provisioned,
+                      preventing two-step rebinding if spec.registry is temporarily cleared or disabled.
+                    type: string
                   publicOciPrefix:
                     description: publicOciPrefix is the OCI image prefix for shared
                       platform public images (e.g. "harbor.example.com/public").

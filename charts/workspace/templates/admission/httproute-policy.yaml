@@ -23,6 +23,7 @@ the value already rendered as a single-quoted CEL string literal.
 {{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
 {{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
+{{- $sectionNamesCEL := include "workspace.httprouteSectionNamesCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
 Prevents cross-tenant HTTPRoute/GRPCRoute hostname hijacking and Gateway
@@ -46,12 +47,13 @@ spec:
   matchConstraints:
     resourceRules:
     - apiGroups: ["gateway.networking.k8s.io"]
-      apiVersions: ["v1", "v1beta1"]
+      apiVersions: ["*"]
       operations: ["CREATE", "UPDATE"]
       resources: ["httproutes", "grpcroutes"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -94,8 +96,11 @@ spec:
         (!has(p.group) || p.group == 'gateway.networking.k8s.io') &&
         (!has(p.kind) || p.kind == 'Gateway') &&
         has(p.name) && p.name == {{ $gwNameCEL }} &&
-        has(p.namespace) && p.namespace == {{ $gwNSCEL }})
-    message: "HTTPRoute spec.parentRefs must reference the platform Gateway {{ $gwNS }}/{{ $gwName }} by name and namespace"
+        has(p.namespace) && p.namespace == {{ $gwNSCEL }}
+        {{- if $sectionNamesCEL }} &&
+        has(p.sectionName) && p.sectionName in [{{ $sectionNamesCEL }}]
+        {{- end }})
+    message: "HTTPRoute spec.parentRefs must reference the platform Gateway {{ $gwNS }}/{{ $gwName }} by name and namespace{{- if $sectionNamesCEL }} with an allowlisted sectionName{{- end }}"
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "httproute-policy-binding" "legacySuffix" "httproute-policy-legacy-binding" "actions" $tenantActions) }}

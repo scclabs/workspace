@@ -29,10 +29,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/time/rate"
 )
 
 // Compile-time check that *Client implements Provider.
@@ -56,6 +60,10 @@ const (
 	OwnerLabelName = "scclabs.dev/owner"
 	// DefaultMaxResponseBytes caps buffered Harbor API response bodies at 1 MiB.
 	DefaultMaxResponseBytes int64 = 1 << 20
+	// DefaultRateLimitQPS is the default client-side Harbor API QPS limit.
+	DefaultRateLimitQPS float64 = 20
+	// DefaultRateLimitBurst is the default client-side Harbor API burst capacity.
+	DefaultRateLimitBurst = 40
 
 	maxErrorBodyBytes     = 512
 	robotListPageSize     = 100
@@ -69,6 +77,9 @@ const (
 	defaultHeaderTimeout  = 10 * time.Second
 	defaultIdleTimeout    = 90 * time.Second
 	projectsAPIPathPrefix = "/api/v2.0/projects/"
+
+	circuitFailureThreshold = 5
+	circuitOpenDuration     = 30 * time.Second
 )
 
 // Options configures optional Harbor client behaviors beyond Config.
@@ -77,12 +88,55 @@ type Options struct {
 	AllowInsecureHTTP bool
 }
 
+type circuitBreaker struct {
+	mu                  sync.Mutex
+	consecutiveFailures int
+	openUntil           time.Time
+	halfOpenInFlight    bool
+}
+
+func (cb *circuitBreaker) allow(now time.Time) bool {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.openUntil.IsZero() {
+		return true
+	}
+	if now.Before(cb.openUntil) {
+		return false
+	}
+	if cb.halfOpenInFlight {
+		return false
+	}
+	cb.halfOpenInFlight = true
+	return true
+}
+
+func (cb *circuitBreaker) recordSuccess() {
+	cb.mu.Lock()
+	cb.consecutiveFailures = 0
+	cb.openUntil = time.Time{}
+	cb.halfOpenInFlight = false
+	cb.mu.Unlock()
+}
+
+func (cb *circuitBreaker) recordFailure(now time.Time) {
+	cb.mu.Lock()
+	cb.halfOpenInFlight = false
+	cb.consecutiveFailures++
+	if cb.consecutiveFailures >= circuitFailureThreshold {
+		cb.openUntil = now.Add(circuitOpenDuration)
+	}
+	cb.mu.Unlock()
+}
+
 // Client talks to Harbor's /api/v2.0 endpoints.
 type Client struct {
 	cfg          Config
 	baseURL      string
 	registryHost string
 	httpClient   *http.Client
+	limiter      *rate.Limiter
+	cb           *circuitBreaker
 }
 
 func refuseRedirect(*http.Request, []*http.Request) error {
@@ -172,6 +226,9 @@ func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("invalid harbor URL %q", base)
 	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("harbor URL must not contain embedded userinfo, query parameters, or fragments")
+	}
 	allowHTTP := opts.AllowInsecureHTTP || cfg.AllowInsecureHTTP
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -205,11 +262,21 @@ func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 		}
 		hc = newHardenedHTTPClient(cfg.Insecure, rootCAs)
 	}
+	var limiter *rate.Limiter
+	if cfg.RateLimitQPS > 0 {
+		burst := cfg.RateLimitBurst
+		if burst <= 0 {
+			burst = max(int(cfg.RateLimitQPS*2), 1)
+		}
+		limiter = rate.NewLimiter(rate.Limit(cfg.RateLimitQPS), burst)
+	}
 	return &Client{
 		cfg:          cfg,
 		baseURL:      base,
 		registryHost: u.Host,
 		httpClient:   hc,
+		limiter:      limiter,
+		cb:           &circuitBreaker{},
 	}, nil
 }
 
@@ -249,8 +316,32 @@ func (c *Client) ConsoleURL(projectID int64) string {
 }
 
 type harborProject struct {
-	ProjectID int64  `json:"project_id"`
-	Name      string `json:"name"`
+	ProjectID int64             `json:"project_id"`
+	Name      string            `json:"name"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+}
+
+func projectFromHarbor(p *harborProject, owner string, created bool, used *int64) *Project {
+	out := &Project{
+		ProjectID:        p.ProjectID,
+		Name:             p.Name,
+		Owner:            owner,
+		Created:          created,
+		StorageUsedBytes: used,
+	}
+	if p.Metadata != nil {
+		out.HasMetadata = true
+		if raw, ok := p.Metadata["auto_scan"]; ok {
+			b := strings.EqualFold(strings.TrimSpace(raw), "true")
+			out.AutoScan = &b
+		}
+		if raw := strings.TrimSpace(p.Metadata["retention_id"]); raw != "" {
+			if id, err := strconv.ParseInt(raw, 10, 64); err == nil && id > 0 {
+				out.RetentionID = id
+			}
+		}
+	}
+	return out
 }
 
 type createProjectRequest struct {
@@ -299,20 +390,25 @@ func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*
 		}
 	}
 
-	owner, err := c.getProjectOwnerLabel(ctx, p.ProjectID)
+	owner, labelExists, err := c.getProjectOwnerLabel(ctx, p.ProjectID)
 	if err != nil {
 		return nil, err
 	}
-	if req.Owner != "" && owner != req.Owner {
-		// Only unlabeled projects may be claimed (by KnownProjectID or explicit AllowAdopt).
-		// Projects owned by another tenant/cluster must NEVER be adopted via tenant spec.
-		claim := owner == "" && (req.ClaimUnlabeled ||
+	if req.Owner != "" && (!labelExists || owner != req.Owner) {
+		// Only projects with NO owner label at all may be claimed (by KnownProjectID or explicit AllowAdopt).
+		// Projects carrying an owner label (even with an empty description) or owned by another
+		// tenant/cluster must NEVER be adopted via tenant spec (SEC-06).
+		claim := !labelExists && (req.ClaimUnlabeled ||
 			(req.KnownProjectID > 0 && req.KnownProjectID == p.ProjectID) ||
 			req.AllowAdopt)
 		if !claim {
 			holder := owner
 			if holder == "" {
-				holder = "unmanaged"
+				if labelExists {
+					holder = "labeled-empty"
+				} else {
+					holder = "unmanaged"
+				}
 			}
 			return nil, fmt.Errorf(
 				"%w: harbor project %q is owned by %s (expected %s)",
@@ -331,12 +427,7 @@ func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*
 			return nil, err
 		}
 	}
-	return &Project{
-		ProjectID:        p.ProjectID,
-		Name:             p.Name,
-		Owner:            owner,
-		StorageUsedBytes: usedBytes,
-	}, nil
+	return projectFromHarbor(p, owner, false, usedBytes), nil
 }
 
 func (c *Client) finishCreatedProject(ctx context.Context, req EnsureProjectRequest) (*Project, error) {
@@ -353,17 +444,27 @@ func (c *Client) finishCreatedProject(ctx context.Context, req EnsureProjectRequ
 			if labelErr = c.setProjectOwnerLabel(ctx, p.ProjectID, req.Owner); labelErr == nil {
 				break
 			}
+			if errors.Is(labelErr, ErrProjectConflict) {
+				return nil, labelErr
+			}
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				// Return partial Project with ProjectID so caller persists KnownProjectID (BUG-01).
+				return projectFromHarbor(p, "", true, nil), ctx.Err()
 			case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
 			}
 		}
 		if labelErr != nil {
-			return nil, labelErr
+			// Return partial Project with ProjectID so caller persists KnownProjectID and
+			// avoids permanent ErrProjectConflict deadlock on retry (BUG-01).
+			return projectFromHarbor(p, "", true, nil), labelErr
 		}
 	}
-	return &Project{ProjectID: p.ProjectID, Name: p.Name, Owner: req.Owner, Created: true}, nil
+	var usedBytes *int64
+	if req.StorageQuotaBytes != 0 {
+		usedBytes, _ = c.syncProjectQuota(ctx, p.ProjectID, req.StorageQuotaBytes)
+	}
+	return projectFromHarbor(p, req.Owner, true, usedBytes), nil
 }
 
 // createProject POSTs a private project; it reports false when the project
@@ -397,38 +498,38 @@ func (c *Client) ProjectOwner(ctx context.Context, name string) (string, bool, e
 	if err != nil || !found {
 		return "", found, err
 	}
-	owner, err := c.getProjectOwnerLabel(ctx, p.ProjectID)
+	owner, _, err := c.getProjectOwnerLabel(ctx, p.ProjectID)
 	return owner, true, err
 }
 
-func (c *Client) getProjectOwnerLabel(ctx context.Context, projectID int64) (string, error) {
+func (c *Client) getProjectOwnerLabel(ctx context.Context, projectID int64) (string, bool, error) {
 	path := fmt.Sprintf(
 		"/api/v2.0/labels?scope=p&project_id=%d&page_size=100&name=%s",
 		projectID, url.QueryEscape(OwnerLabelName),
 	)
 	status, body, err := c.doJSON(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if status == http.StatusNotFound {
-		return "", nil
+		return "", false, nil
 	}
 	if status != http.StatusOK {
-		return "", fmt.Errorf(
+		return "", false, fmt.Errorf(
 			"list harbor project %d labels: status %d: %s",
 			projectID, status, sanitizeErrorBody(body),
 		)
 	}
 	var labels []harborLabel
 	if err := json.Unmarshal(body, &labels); err != nil {
-		return "", fmt.Errorf("decode harbor project %d labels: %w", projectID, err)
+		return "", false, fmt.Errorf("decode harbor project %d labels: %w", projectID, err)
 	}
 	for _, l := range labels {
 		if l.Name == OwnerLabelName {
-			return strings.TrimSpace(l.Description), nil
+			return strings.TrimSpace(l.Description), true, nil
 		}
 	}
-	return "", nil
+	return "", false, nil
 }
 
 func (c *Client) setProjectOwnerLabel(ctx context.Context, projectID int64, owner string) error {
@@ -442,8 +543,26 @@ func (c *Client) setProjectOwnerLabel(ctx context.Context, projectID int64, owne
 	if err != nil {
 		return err
 	}
-	if status == http.StatusCreated || status == http.StatusOK || status == http.StatusConflict {
+	if status == http.StatusCreated || status == http.StatusOK {
 		return nil
+	}
+	if status == http.StatusConflict {
+		// Re-read the label to verify whether we actually own it or lost a race (SEC-06).
+		actualOwner, exists, rerr := c.getProjectOwnerLabel(ctx, projectID)
+		if rerr != nil {
+			return fmt.Errorf("verify harbor owner label on project %d after conflict: %w", projectID, rerr)
+		}
+		if exists && actualOwner == owner {
+			return nil
+		}
+		holder := actualOwner
+		if holder == "" {
+			holder = "labeled-empty"
+		}
+		return fmt.Errorf(
+			"%w: harbor project %d owner label conflict (actual %s, expected %s)",
+			ErrProjectConflict, projectID, holder, owner,
+		)
 	}
 	return fmt.Errorf(
 		"create harbor owner label on project %d: status %d: %s",
@@ -556,11 +675,45 @@ func (c *Client) projectExists(ctx context.Context, name string) (bool, error) {
 }
 
 type rawRobot struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Level     string `json:"level,omitempty"`
-	Secret    string `json:"secret,omitempty"`
-	ExpiresAt int64  `json:"expires_at"`
+	ID          int64             `json:"id"`
+	Name        string            `json:"name"`
+	Level       string            `json:"level,omitempty"`
+	Secret      string            `json:"secret,omitempty"`
+	ExpiresAt   int64             `json:"expires_at"`
+	Permissions []RobotPermission `json:"permissions,omitempty"`
+}
+
+// GetRobot fetches a Harbor robot by ID so callers can verify robot ownership
+// and scope before deletion (SEC-02). Missing robots return (nil, false, nil).
+func (c *Client) GetRobot(ctx context.Context, id int64) (*RobotAccount, bool, error) {
+	if id <= 0 {
+		return nil, false, nil
+	}
+	status, body, err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/api/v2.0/robots/%d", id), nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if status == http.StatusNotFound {
+		return nil, false, nil
+	}
+	if status != http.StatusOK {
+		return nil, false, fmt.Errorf("get harbor robot %d: status %d: %s", id, status, sanitizeErrorBody(body))
+	}
+	var rr rawRobot
+	if err := json.Unmarshal(body, &rr); err != nil {
+		return nil, false, fmt.Errorf("decode harbor robot %d: %w", id, err)
+	}
+	var exp time.Time
+	if rr.ExpiresAt > 0 {
+		exp = time.Unix(rr.ExpiresAt, 0).UTC()
+	}
+	return &RobotAccount{
+		ID:          rr.ID,
+		Name:        rr.Name,
+		Level:       rr.Level,
+		ExpiresAt:   exp,
+		Permissions: rr.Permissions,
+	}, true, nil
 }
 
 // CreateRobot creates a Harbor system-level robot account. If a robot with the
@@ -607,6 +760,12 @@ func (c *Client) CreateRobot(ctx context.Context, req CreateRobotRequest) (*Robo
 	}, nil
 }
 
+// MatchesExactRobotName reports whether a Harbor full robot name (e.g. "robot$foo")
+// matches the given short name.
+func MatchesExactRobotName(fullName, shortName string) bool {
+	return matchesExactRobotName(fullName, shortName)
+}
+
 func matchesExactRobotName(fullName, shortName string) bool {
 	if shortName == "" {
 		return false
@@ -621,39 +780,51 @@ func matchesExactRobotName(fullName, shortName string) bool {
 }
 
 func (c *Client) deleteRobotByName(ctx context.Context, shortName, level string) error {
-	q := url.QueryEscape("name=~" + shortName)
-	for page := 1; page <= maxRobotListPages; page++ {
+	// Fast path: try exact name query first to avoid Harbor ILIKE full-table scans (PERF-03).
+	if found, err := c.deleteRobotByQuery(ctx, "name="+shortName, shortName, level, 1); err != nil || found {
+		return err
+	}
+	_, err := c.deleteRobotByQuery(ctx, "name=~"+shortName, shortName, level, maxRobotListPages)
+	return err
+}
+
+func (c *Client) deleteRobotByQuery(ctx context.Context, rawQuery, shortName, level string, maxPages int) (bool, error) {
+	q := url.QueryEscape(rawQuery)
+	for page := 1; page <= maxPages; page++ {
 		path := fmt.Sprintf("/api/v2.0/robots?page=%d&page_size=%d&q=%s", page, robotListPageSize, q)
 		status, body, err := c.doJSON(ctx, http.MethodGet, path, nil)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if status != http.StatusOK {
-			return fmt.Errorf(
+			return false, fmt.Errorf(
 				"list harbor robots for %q: status %d: %s",
 				shortName, status, sanitizeErrorBody(body),
 			)
 		}
 		var list []rawRobot
 		if err := json.Unmarshal(body, &list); err != nil {
-			return fmt.Errorf("decode harbor robot list: %w", err)
+			return false, fmt.Errorf("decode harbor robot list: %w", err)
 		}
 		if len(list) == 0 {
-			return nil
+			return false, nil
 		}
 		for _, r := range list {
 			if level != "" && r.Level != "" && r.Level != level {
 				continue
 			}
 			if matchesExactRobotName(r.Name, shortName) {
-				return c.DeleteRobot(ctx, r.ID)
+				return true, c.DeleteRobot(ctx, r.ID)
 			}
 		}
 		if len(list) < robotListPageSize {
-			return nil
+			return false, nil
 		}
 	}
-	return fmt.Errorf("harbor robot %q not found within %d pages", shortName, maxRobotListPages)
+	if maxPages == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("harbor robot %q not found within %d pages", shortName, maxPages)
 }
 
 // DeleteRobot deletes a Harbor robot by ID. Missing robots (404) are ignored.
@@ -672,6 +843,14 @@ func (c *Client) DeleteRobot(ctx context.Context, id int64) error {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (int, []byte, error) {
+	if c.cb != nil && !c.cb.allow(time.Now()) {
+		return 0, nil, ErrCircuitOpen
+	}
+	if c.limiter != nil {
+		if err := c.limiter.Wait(ctx); err != nil {
+			return 0, nil, err
+		}
+	}
 	var bodyReader io.Reader
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -693,6 +872,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if c.cb != nil && !errors.Is(err, context.Canceled) {
+			c.cb.recordFailure(time.Now())
+		}
 		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -700,6 +882,13 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (
 	if err != nil {
 		// Reject oversized bodies instead of buffering partial JSON payloads.
 		return resp.StatusCode, nil, fmt.Errorf("read harbor response: %w", err)
+	}
+	if c.cb != nil {
+		if resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode == http.StatusTooManyRequests {
+			c.cb.recordFailure(time.Now())
+		} else {
+			c.cb.recordSuccess()
+		}
 	}
 	return resp.StatusCode, data, nil
 }

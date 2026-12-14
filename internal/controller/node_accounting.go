@@ -29,9 +29,9 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/resourcepool"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
-	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 const (
@@ -91,27 +91,50 @@ type NodeAccounting struct {
 	PodCount        int32
 }
 
-// NodeAccountingStore maintains incremental O(1) per-node Pod CPU, memory, and
-// GPU totals via Kubernetes Pod informer event handlers, avoiding O(Pods) cache
-// scans and PodRequests map allocations inside ResourcePoolReconciler.
-type NodeAccountingStore struct {
-	extraGPUs atomic.Pointer[[]string]
+const accountingShardCount = 64
 
+type uidAccountingBucket struct {
+	mu    sync.Mutex
+	byUID map[types.UID]podSummary
+}
+
+type nodeAccountingBucket struct {
 	mu     sync.RWMutex
-	byUID  map[types.UID]podSummary
 	byNode map[string]NodeAccounting
 }
 
-// NewNodeAccountingStore creates an empty incremental Pod accounting store.
+// NodeAccountingStore maintains incremental O(1) per-node Pod CPU, memory, and
+// GPU totals via Kubernetes Pod informer event handlers across 64 sharded lock
+// buckets, avoiding global lock contention and O(Pods) cache scans inside
+// ResourcePoolReconciler.
+type NodeAccountingStore struct {
+	extraGPUs atomic.Pointer[[]string]
+	podCount  atomic.Int64
+
+	resyncMu    sync.RWMutex
+	uidBuckets  [accountingShardCount]uidAccountingBucket
+	nodeBuckets [accountingShardCount]nodeAccountingBucket
+}
+
+// NewNodeAccountingStore creates an empty sharded incremental Pod accounting store.
 func NewNodeAccountingStore(extraGPUResources ...string) *NodeAccountingStore {
-	s := &NodeAccountingStore{
-		byUID:  make(map[types.UID]podSummary),
-		byNode: make(map[string]NodeAccounting),
+	s := &NodeAccountingStore{}
+	for i := range accountingShardCount {
+		s.uidBuckets[i].byUID = make(map[types.UID]podSummary)
+		s.nodeBuckets[i].byNode = make(map[string]NodeAccounting)
 	}
 	if len(extraGPUResources) > 0 {
 		s.SetExtraGPUResources(extraGPUResources)
 	}
 	return s
+}
+
+func uidBucketIdx(uid types.UID) int {
+	return int(fnv32a(string(uid)) & (accountingShardCount - 1))
+}
+
+func nodeBucketIdx(nodeName string) int {
+	return int(fnv32a(nodeName) & (accountingShardCount - 1))
 }
 
 // SetExtraGPUResources updates the optional custom GPU extended resource names
@@ -132,8 +155,13 @@ func (s *NodeAccountingStore) ResyncPods(pods []corev1.Pod) {
 		return
 	}
 	extra := s.loadExtraGPUs()
-	byUID := make(map[types.UID]podSummary, len(pods))
-	byNode := make(map[string]NodeAccounting)
+	var nextUID [accountingShardCount]map[types.UID]podSummary
+	var nextNode [accountingShardCount]map[string]NodeAccounting
+	for i := range accountingShardCount {
+		nextUID[i] = make(map[types.UID]podSummary)
+		nextNode[i] = make(map[string]NodeAccounting)
+	}
+	var total int64
 	for i := range pods {
 		p := &pods[i]
 		sum := summarizePod(p, extra)
@@ -141,15 +169,21 @@ func (s *NodeAccountingStore) ResyncPods(pods []corev1.Pod) {
 			continue
 		}
 		uid := podKey(p)
-		byUID[uid] = sum
-		acc := byNode[sum.nodeName]
+		uIdx := uidBucketIdx(uid)
+		nextUID[uIdx][uid] = sum
+		nIdx := nodeBucketIdx(sum.nodeName)
+		acc := nextNode[nIdx][sum.nodeName]
 		applySummaryDelta(&acc, sum, +1)
-		byNode[sum.nodeName] = acc
+		nextNode[nIdx][sum.nodeName] = acc
+		total++
 	}
-	s.mu.Lock()
-	s.byUID = byUID
-	s.byNode = byNode
-	s.mu.Unlock()
+	s.resyncMu.Lock()
+	for i := range accountingShardCount {
+		s.uidBuckets[i].byUID = nextUID[i]
+		s.nodeBuckets[i].byNode = nextNode[i]
+	}
+	s.podCount.Store(total)
+	s.resyncMu.Unlock()
 }
 
 func (s *NodeAccountingStore) loadExtraGPUs() []string {
@@ -182,10 +216,18 @@ func (s *NodeAccountingStore) OnAdd(obj any, _ bool) {
 }
 
 // OnUpdate implements cache.ResourceEventHandler.
-func (s *NodeAccountingStore) OnUpdate(_, newObj any) {
-	if pod := extractPodFromEvent(newObj); pod != nil {
-		s.UpsertPod(pod)
+func (s *NodeAccountingStore) OnUpdate(oldObj, newObj any) {
+	newPod := extractPodFromEvent(newObj)
+	if newPod == nil {
+		return
 	}
+	if oldPod := extractPodFromEvent(oldObj); oldPod != nil {
+		extra := s.loadExtraGPUs()
+		if summarizePod(oldPod, extra) == summarizePod(newPod, extra) {
+			return
+		}
+	}
+	s.UpsertPod(newPod)
 }
 
 // OnDelete implements cache.ResourceEventHandler.
@@ -250,7 +292,7 @@ func applySummaryDelta(cur *NodeAccounting, sum podSummary, sign int64) {
 	}
 }
 
-// UpsertPod applies an O(1) incremental delta for pod into the store.
+// UpsertPod applies an O(1) incremental delta for pod into the sharded store.
 func (s *NodeAccountingStore) UpsertPod(pod *corev1.Pod) {
 	if s == nil || pod == nil {
 		return
@@ -258,18 +300,23 @@ func (s *NodeAccountingStore) UpsertPod(pod *corev1.Pod) {
 	uid := podKey(pod)
 	next := summarizePod(pod, s.loadExtraGPUs())
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.resyncMu.RLock()
+	defer s.resyncMu.RUnlock()
 
-	prev, existed := s.byUID[uid]
+	ub := &s.uidBuckets[uidBucketIdx(uid)]
+	ub.mu.Lock()
+	defer ub.mu.Unlock()
+
+	prev, existed := ub.byUID[uid]
 	if !next.active {
 		if !existed {
 			return
 		}
 		if prev.active {
-			s.subtractLocked(prev)
+			s.subtractNode(prev)
 		}
-		delete(s.byUID, uid)
+		delete(ub.byUID, uid)
+		s.podCount.Add(-1)
 		return
 	}
 	if existed && prev == next {
@@ -277,19 +324,33 @@ func (s *NodeAccountingStore) UpsertPod(pod *corev1.Pod) {
 	}
 	if existed && prev.active {
 		if prev.nodeName == next.nodeName {
-			acc := s.byNode[next.nodeName]
+			nb := &s.nodeBuckets[nodeBucketIdx(next.nodeName)]
+			nb.mu.Lock()
+			acc := nb.byNode[next.nodeName]
 			applySummaryDelta(&acc, prev, -1)
 			applySummaryDelta(&acc, next, +1)
-			s.byNode[next.nodeName] = acc
-			s.byUID[uid] = next
+			nb.byNode[next.nodeName] = acc
+			nb.mu.Unlock()
+			ub.byUID[uid] = next
 			return
 		}
-		s.subtractLocked(prev)
+		s.subtractNode(prev)
+	} else {
+		s.podCount.Add(1)
 	}
-	acc := s.byNode[next.nodeName]
+	nb := &s.nodeBuckets[nodeBucketIdx(next.nodeName)]
+	nb.mu.Lock()
+	if nb.byNode == nil {
+		nb.byNode = make(map[string]NodeAccounting)
+	}
+	acc := nb.byNode[next.nodeName]
 	applySummaryDelta(&acc, next, +1)
-	s.byNode[next.nodeName] = acc
-	s.byUID[uid] = next
+	nb.byNode[next.nodeName] = acc
+	nb.mu.Unlock()
+	if ub.byUID == nil {
+		ub.byUID = make(map[types.UID]podSummary)
+	}
+	ub.byUID[uid] = next
 }
 
 // DeletePod removes a Pod's contribution in O(1).
@@ -297,42 +358,45 @@ func (s *NodeAccountingStore) DeletePod(uid types.UID) {
 	if s == nil || uid == "" {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.resyncMu.RLock()
+	defer s.resyncMu.RUnlock()
 
-	prev, existed := s.byUID[uid]
+	ub := &s.uidBuckets[uidBucketIdx(uid)]
+	ub.mu.Lock()
+	defer ub.mu.Unlock()
+
+	prev, existed := ub.byUID[uid]
 	if !existed {
 		return
 	}
 	if prev.active {
-		s.subtractLocked(prev)
+		s.subtractNode(prev)
 	}
-	delete(s.byUID, uid)
+	delete(ub.byUID, uid)
+	s.podCount.Add(-1)
 }
 
-func (s *NodeAccountingStore) subtractLocked(prev podSummary) {
-	acc, ok := s.byNode[prev.nodeName]
+func (s *NodeAccountingStore) subtractNode(prev podSummary) {
+	nb := &s.nodeBuckets[nodeBucketIdx(prev.nodeName)]
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	acc, ok := nb.byNode[prev.nodeName]
 	if !ok {
 		return
 	}
 	applySummaryDelta(&acc, prev, -1)
 	if acc.PodCount <= 0 {
-		delete(s.byNode, prev.nodeName)
+		delete(nb.byNode, prev.nodeName)
 		return
 	}
-	s.byNode[prev.nodeName] = acc
+	nb.byNode[prev.nodeName] = acc
 }
 
 // NodeTotals returns aggregated active Pod usage for nodeName in O(1).
 func (s *NodeAccountingStore) NodeTotals(
 	nodeName string,
 ) (usedMilliCPU, usedMemBytes, usedGPUs, reclaimableGPUs int64, podCount int32) {
-	if s == nil || nodeName == "" {
-		return 0, 0, 0, 0, 0
-	}
-	s.mu.RLock()
-	acc := s.byNode[nodeName]
-	s.mu.RUnlock()
+	acc := s.SnapshotNode(nodeName)
 	return acc.UsedMilliCPU, acc.UsedMemBytes, acc.UsedGPUs, acc.ReclaimableGPUs, acc.PodCount
 }
 
@@ -341,9 +405,12 @@ func (s *NodeAccountingStore) SnapshotNode(nodeName string) NodeAccounting {
 	if s == nil || nodeName == "" {
 		return NodeAccounting{}
 	}
-	s.mu.RLock()
-	acc := s.byNode[nodeName]
-	s.mu.RUnlock()
+	s.resyncMu.RLock()
+	nb := &s.nodeBuckets[nodeBucketIdx(nodeName)]
+	nb.mu.RLock()
+	acc := nb.byNode[nodeName]
+	nb.mu.RUnlock()
+	s.resyncMu.RUnlock()
 	return acc
 }
 
@@ -352,10 +419,7 @@ func (s *NodeAccountingStore) PodCount() int {
 	if s == nil {
 		return 0
 	}
-	s.mu.RLock()
-	n := len(s.byUID)
-	s.mu.RUnlock()
-	return n
+	return int(s.podCount.Load())
 }
 
 // SummarizeNode builds NodeAllocationStats and ResourcePoolNodeSlot for node in O(1)

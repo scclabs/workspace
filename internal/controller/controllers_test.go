@@ -79,14 +79,17 @@ func TestParseControllers(t *testing.T) {
 func TestParseMetricsCardinality(t *testing.T) {
 	for _, tc := range []struct {
 		in      string
-		compact bool
+		want    string
 		wantErr bool
 	}{
-		{in: "", compact: false},
-		{in: "full", compact: false},
-		{in: "FULL", compact: false},
-		{in: "compact", compact: true},
-		{in: " COMPACT ", compact: true},
+		{in: "", want: MetricsCardinalityFull},
+		{in: "full", want: MetricsCardinalityFull},
+		{in: "FULL", want: MetricsCardinalityFull},
+		{in: "compact", want: MetricsCardinalityCompact},
+		{in: " COMPACT ", want: MetricsCardinalityCompact},
+		{in: "summary", want: MetricsCardinalitySummary},
+		{in: "SUMMARY", want: MetricsCardinalitySummary},
+		{in: "low", wantErr: true},
 		{in: "minimal", wantErr: true},
 	} {
 		got, err := ParseMetricsCardinality(tc.in)
@@ -94,8 +97,8 @@ func TestParseMetricsCardinality(t *testing.T) {
 			t.Errorf("ParseMetricsCardinality(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
 			continue
 		}
-		if got != tc.compact {
-			t.Errorf("ParseMetricsCardinality(%q) = %v, want %v", tc.in, got, tc.compact)
+		if got != tc.want {
+			t.Errorf("ParseMetricsCardinality(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

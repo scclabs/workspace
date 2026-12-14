@@ -38,11 +38,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/metrics"
 	"github.com/scclabs/workspace/internal/platformloader"
-	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -62,6 +62,10 @@ type CohortProjectionReconciler struct {
 	Config   *platformloader.Loader
 	Recorder events.EventRecorder
 	Catalog  *ClusterHardwareCatalog
+	// PublishCatalogConfigMap publishes the compact HardwareCatalogSnapshot to
+	// ConfigMap/workspace-hardware-catalog in platformNamespace so shard workers
+	// eliminate cluster-wide Node informers (RES-01).
+	PublishCatalogConfigMap bool
 
 	// DebounceInterval optionally overrides DefaultCohortDebounce (250ms) when
 	// managed via SetupWithManager. Set negative to disable debouncing.
@@ -78,7 +82,8 @@ type CohortProjectionReconciler struct {
 	topologyConflicts map[string]bool
 }
 
-// +kubebuilder:rbac:groups="",resources=nodes;configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools;workspaces,verbs=get;list;watch
@@ -135,7 +140,7 @@ func (r *CohortProjectionReconciler) platformNamespace() string {
 	if r.Config != nil && r.Config.Namespace != "" {
 		return r.Config.Namespace
 	}
-	return platform.DefaultNamespace
+	return platform.Namespace()
 }
 
 // SetupWithManager registers the cohort projection reconciler.
@@ -176,13 +181,39 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
 		},
 	}
+	managedSharedCQSelfHeal := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil &&
+				e.Object.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy &&
+				e.Object.GetLabels()[naming.LabelSharedQueue] == valueTrue
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			isShared := func(o client.Object) bool {
+				return o.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy &&
+					o.GetLabels()[naming.LabelSharedQueue] == valueTrue
+			}
+			oldShared, newShared := isShared(e.ObjectOld), isShared(e.ObjectNew)
+			if !oldShared && !newShared {
+				return false
+			}
+			return oldShared != newShared ||
+				e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
+		},
+	}
 	b := ctrl.NewControllerManagedBy(mgr).
 		Watches(&corev1.Node{}, mapToRoot, builder.WithPredicates(nodeHardwareChangedPredicate())).
 		Watches(&v1.ResourcePool{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
 		Watches(&v1.Workspace{}, mapToRoot, builder.WithPredicates(workspaceReservationPredicate())).
 		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
 		Watches(unstructuredCacheKey(kueue.CohortGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
-		Watches(unstructuredCacheKey(kueue.ResourceFlavorGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
+		Watches(unstructuredCacheKey(kueue.ResourceFlavorGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
+		Watches(unstructuredCacheKey(kueue.ClusterQueueGVK), mapToRoot, builder.WithPredicates(managedSharedCQSelfHeal))
 	if kueue.TopologyInstalled(mgr.GetRESTMapper()) {
 		b = b.Watches(unstructuredCacheKey(kueue.TopologyGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
 	}
@@ -310,6 +341,11 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	}
 	if r.Catalog != nil {
 		r.Catalog.Update(res, pools.Items, gpuResources, extraResources)
+		if r.PublishCatalogConfigMap {
+			if err := publishHardwareCatalogConfigMap(ctx, r.Client, r.platformNamespace(), r.Catalog.Load()); err != nil {
+				return ctrl.Result{}, fmt.Errorf("publish hardware catalog ConfigMap: %w", err)
+			}
+		}
 	}
 	r.recordReconciled()
 	return ctrl.Result{}, nil
@@ -570,19 +606,17 @@ func (r *CohortProjectionReconciler) reconcileSharedElasticClusterQueues(
 	if computeCfg.EffectiveSharedElasticClusterQueue() {
 		for i := range workspaces {
 			ws := &workspaces[i]
-			if ws.Spec.Compute == nil || !ws.DeletionTimestamp.IsZero() {
+			if capacity.IsInactiveWorkspaceForReservations(ws) {
 				continue
 			}
-			lanes, err := capacity.BuildWorkspaceQueues(ws, capRes, pools, computeCfg)
-			if err != nil {
-				continue
+			cohort, wantOnDemand, wantSpot := capacity.ActiveSharedElasticQueues(ws, computeCfg)
+			if wantOnDemand {
+				cqName := naming.SharedClusterQueue(cohort, naming.OndemandQueueName)
+				desired[cqName] = sharedCQKey{cohort: cohort, queueName: naming.OndemandQueueName}
 			}
-			for j := range lanes {
-				if !lanes[j].SharedClusterQueue {
-					continue
-				}
-				cqName := naming.SharedClusterQueue(lanes[j].Cohort, lanes[j].Name)
-				desired[cqName] = sharedCQKey{cohort: lanes[j].Cohort, queueName: lanes[j].Name}
+			if wantSpot {
+				cqName := naming.SharedClusterQueue(cohort, naming.SpotQueueName)
+				desired[cqName] = sharedCQKey{cohort: cohort, queueName: naming.SpotQueueName}
 			}
 		}
 	}

@@ -61,6 +61,7 @@ type AuditRow struct {
 	AccessSubjects       int              `json:"accessSubjects"`
 	AccessActive         int              `json:"accessActive"`
 	AccessEarliestExpiry string           `json:"accessEarliestExpiry,omitempty"`
+	RegistryPhase        string           `json:"registryPhase,omitempty"`
 	Conditions           []string         `json:"conditions,omitempty"`
 }
 
@@ -243,6 +244,13 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 			PodSecurity: auditPodSecurity(namespaces[ns]),
 			ExpiresAt:   formatAuditTime(ws.Spec.ExpiresAt),
 			Conditions:  auditAbnormalConditions("Workspace", ws.Status.Conditions),
+		}
+		if ws.Status.Registry != nil {
+			row.RegistryPhase = ws.Status.Registry.Phase
+		}
+		if ws.Spec.AdoptExistingNamespace && namespaces[ns] != nil && namespaces[ns].Labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
+			row.Conditions = append(row.Conditions, "Workspace/SecurityPolicy: AdoptedWithoutSecurityPolicy")
+			slices.Sort(row.Conditions)
 		}
 		if ws.Spec.Compute != nil {
 			if ws.Spec.Compute.Reserved != nil {

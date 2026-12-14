@@ -66,17 +66,11 @@ rules:
   resources:
   - pods/exec
   - pods/attach
-  verbs:
-  - get
-  - create
-{{- end }}
-- apiGroups:
-  - ""
-  resources:
   - pods/portforward
   verbs:
   - get
   - create
+{{- end }}
 - apiGroups:
   - events.k8s.io
   resources:

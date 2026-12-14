@@ -1,567 +1,88 @@
 {{- $rbac := .Values.rbac | default dict }}
 {{- $extEnabled := ($rbac.externalAccessRoles | default dict).enabled | default false }}
-{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
-{{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
-{{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
-{{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
-{{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
-{{- $agents := eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" }}
-{{- if $devbox }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-devbox-edit" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-rules:
-- apiGroups:
-  - devbox.scclabs.dev
-  resources:
-  - devboxes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-devbox-view" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-view: "true"
-rules:
-- apiGroups:
-  - devbox.scclabs.dev
-  resources:
-  - devboxes
-  verbs:
-  - get
-  - list
-  - watch
+{{- $rwVerbs := list "get" "list" "watch" "create" "update" "patch" "delete" }}
+{{- $roVerbs := list "get" "list" "watch" }}
+{{- $specs := list
+  (dict
+    "name" "devbox"
+    "editRules" (list (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes") "verbs" $rwVerbs))
+    "viewRules" (list (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes") "verbs" $roVerbs))
+    "runnerRules" (list
+      (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes" "devboxcommits" "devboxoperations") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes/status" "devboxcommits/status" "devboxoperations/status") "verbs" (list "get")))
+  )
+  (dict
+    "name" "kubeflow"
+    "editRules" (list
+      (dict "apiGroups" (list "kubeflow.org") "resources" (list "mpijobs" "pytorchjobs" "tfjobs" "paddlejobs" "xgboostjobs" "jaxjobs") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainjobs" "trainingruntimes") "verbs" $rwVerbs))
+    "viewRules" (list
+      (dict "apiGroups" (list "kubeflow.org") "resources" (list "mpijobs" "pytorchjobs" "tfjobs" "paddlejobs" "xgboostjobs" "jaxjobs") "verbs" $roVerbs)
+      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainjobs" "trainingruntimes") "verbs" $roVerbs))
+    "runnerRules" (list
+      (dict "apiGroups" (list "kubeflow.org") "resources" (list "mpijobs" "pytorchjobs" "tfjobs" "paddlejobs" "xgboostjobs" "jaxjobs") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainjobs" "trainingruntimes") "verbs" $rwVerbs))
+    "catalogRules" (list
+      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "clustertrainingruntimes") "verbs" $roVerbs))
+  )
+  (dict
+    "name" "ray"
+    "editRules" (list (dict "apiGroups" (list "ray.io") "resources" (list "rayjobs" "rayclusters") "verbs" $rwVerbs))
+    "viewRules" (list (dict "apiGroups" (list "ray.io") "resources" (list "rayjobs" "rayclusters") "verbs" $roVerbs))
+    "runnerRules" (list (dict "apiGroups" (list "ray.io") "resources" (list "rayjobs" "rayclusters") "verbs" $rwVerbs))
+  )
+  (dict
+    "name" "jobset"
+    "editRules" (list (dict "apiGroups" (list "jobset.x-k8s.io") "resources" (list "jobsets") "verbs" $rwVerbs))
+    "viewRules" (list (dict "apiGroups" (list "jobset.x-k8s.io") "resources" (list "jobsets") "verbs" $roVerbs))
+    "runnerRules" (list (dict "apiGroups" (list "jobset.x-k8s.io") "resources" (list "jobsets") "verbs" $rwVerbs))
+  )
+  (dict
+    "name" "lws"
+    "editRules" (list (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $rwVerbs))
+    "viewRules" (list (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $roVerbs))
+    "runnerRules" (list (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $rwVerbs))
+  )
+  (dict
+    "name" "agents"
+    "editRules" (list
+      (dict "apiGroups" (list "agents.x-k8s.io") "resources" (list "sandboxes") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "agents.x-k8s.io") "resources" (list "sandboxes/status") "verbs" (list "get"))
+      (dict "apiGroups" (list "extensions.agents.x-k8s.io") "resources" (list "sandboxtemplates" "sandboxclaims" "sandboxwarmpools") "verbs" $rwVerbs))
+    "viewRules" (list
+      (dict "apiGroups" (list "agents.x-k8s.io") "resources" (list "sandboxes") "verbs" $roVerbs)
+      (dict "apiGroups" (list "extensions.agents.x-k8s.io") "resources" (list "sandboxtemplates" "sandboxclaims" "sandboxwarmpools") "verbs" $roVerbs))
+    "runnerRules" (list
+      (dict "apiGroups" (list "agents.x-k8s.io") "resources" (list "sandboxes") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "extensions.agents.x-k8s.io") "resources" (list "sandboxtemplates" "sandboxclaims" "sandboxwarmpools") "verbs" $rwVerbs))
+  )
+}}
+{{- range $spec := $specs }}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" $spec.name "context" $)) "true" }}
+{{- $roles := list
+  (dict "suffix" (printf "integration-%s-edit" $spec.name) "aggLabel" "workspace.scclabs.dev/aggregate-to-edit" "rules" $spec.editRules)
+  (dict "suffix" (printf "integration-%s-view" $spec.name) "aggLabel" "workspace.scclabs.dev/aggregate-to-view" "rules" $spec.viewRules)
+}}
 {{- if $extEnabled }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-devbox-runner" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-external-runner: "true"
-rules:
-- apiGroups:
-  - devbox.scclabs.dev
-  resources:
-  - devboxes
-  - devboxcommits
-  - devboxoperations
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - devbox.scclabs.dev
-  resources:
-  - devboxes/status
-  - devboxcommits/status
-  - devboxoperations/status
-  verbs:
-  - get
+{{-   $roles = append $roles (dict "suffix" (printf "integration-%s-runner" $spec.name) "aggLabel" "workspace.scclabs.dev/aggregate-to-external-runner" "rules" $spec.runnerRules) }}
+{{-   if hasKey $spec "catalogRules" }}
+{{-     $roles = append $roles (dict "suffix" (printf "integration-%s-catalog" $spec.name) "aggLabel" "workspace.scclabs.dev/aggregate-to-catalog-viewer" "rules" $spec.catalogRules) }}
+{{-   end }}
 {{- end }}
+{{- range $role := $roles }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" $role.suffix "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" $ }}
+    helm.sh/chart: {{ $.Chart.Name }}-{{ $.Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    {{ $role.aggLabel }}: "true"
+rules:
+{{- toYaml $role.rules | nindent 0 }}
 {{- end }}
-{{- if $kubeflow }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-kubeflow-edit" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-rules:
-- apiGroups:
-  - kubeflow.org
-  resources:
-  - mpijobs
-  - pytorchjobs
-  - tfjobs
-  - paddlejobs
-  - xgboostjobs
-  - jaxjobs
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainjobs
-  - trainingruntimes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-kubeflow-view" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-view: "true"
-rules:
-- apiGroups:
-  - kubeflow.org
-  resources:
-  - mpijobs
-  - pytorchjobs
-  - tfjobs
-  - paddlejobs
-  - xgboostjobs
-  - jaxjobs
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainjobs
-  - trainingruntimes
-  verbs:
-  - get
-  - list
-  - watch
-{{- if $extEnabled }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-kubeflow-runner" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-external-runner: "true"
-rules:
-- apiGroups:
-  - kubeflow.org
-  resources:
-  - mpijobs
-  - pytorchjobs
-  - tfjobs
-  - paddlejobs
-  - xgboostjobs
-  - jaxjobs
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - trainjobs
-  - trainingruntimes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-kubeflow-catalog" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"
-rules:
-- apiGroups:
-  - trainer.kubeflow.org
-  resources:
-  - clustertrainingruntimes
-  verbs:
-  - get
-  - list
-  - watch
-{{- end }}
-{{- end }}
-{{- if $ray }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-ray-edit" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-rules:
-- apiGroups:
-  - ray.io
-  resources:
-  - rayjobs
-  - rayclusters
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-ray-view" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-view: "true"
-rules:
-- apiGroups:
-  - ray.io
-  resources:
-  - rayjobs
-  - rayclusters
-  verbs:
-  - get
-  - list
-  - watch
-{{- if $extEnabled }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-ray-runner" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-external-runner: "true"
-rules:
-- apiGroups:
-  - ray.io
-  resources:
-  - rayjobs
-  - rayclusters
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-{{- end }}
-{{- end }}
-{{- if $jobset }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-jobset-edit" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-rules:
-- apiGroups:
-  - jobset.x-k8s.io
-  resources:
-  - jobsets
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-jobset-view" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-view: "true"
-rules:
-- apiGroups:
-  - jobset.x-k8s.io
-  resources:
-  - jobsets
-  verbs:
-  - get
-  - list
-  - watch
-{{- if $extEnabled }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-jobset-runner" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-external-runner: "true"
-rules:
-- apiGroups:
-  - jobset.x-k8s.io
-  resources:
-  - jobsets
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-{{- end }}
-{{- end }}
-{{- if $lws }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-lws-edit" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-rules:
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-lws-view" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-view: "true"
-rules:
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets
-  verbs:
-  - get
-  - list
-  - watch
-{{- if $extEnabled }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-lws-runner" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-external-runner: "true"
-rules:
-- apiGroups:
-  - leaderworkerset.x-k8s.io
-  resources:
-  - leaderworkersets
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-{{- end }}
-{{- end }}
-{{- if $agents }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-agents-edit" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-rules:
-- apiGroups:
-  - agents.x-k8s.io
-  resources:
-  - sandboxes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - agents.x-k8s.io
-  resources:
-  - sandboxes/status
-  verbs:
-  - get
-- apiGroups:
-  - extensions.agents.x-k8s.io
-  resources:
-  - sandboxtemplates
-  - sandboxclaims
-  - sandboxwarmpools
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-agents-view" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-view: "true"
-rules:
-- apiGroups:
-  - agents.x-k8s.io
-  resources:
-  - sandboxes
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - extensions.agents.x-k8s.io
-  resources:
-  - sandboxtemplates
-  - sandboxclaims
-  - sandboxwarmpools
-  verbs:
-  - get
-  - list
-  - watch
-{{- if $extEnabled }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" "integration-agents-runner" "context" $) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" . }}
-    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    workspace.scclabs.dev/aggregate-to-external-runner: "true"
-rules:
-- apiGroups:
-  - agents.x-k8s.io
-  resources:
-  - sandboxes
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - extensions.agents.x-k8s.io
-  resources:
-  - sandboxtemplates
-  - sandboxclaims
-  - sandboxwarmpools
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
 {{- end }}
 {{- end }}

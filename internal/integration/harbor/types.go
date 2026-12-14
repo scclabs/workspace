@@ -55,6 +55,9 @@ var (
 	// ErrResponseTooLarge is returned when an upstream Harbor response exceeds
 	// the bounded maximum response size.
 	ErrResponseTooLarge = errors.New("harbor response body exceeds limit")
+	// ErrCircuitOpen is returned when the Harbor circuit breaker is open after
+	// consecutive upstream failures.
+	ErrCircuitOpen = errors.New("harbor circuit breaker open")
 )
 
 // Config configures Harbor project and pull-robot orchestration.
@@ -68,10 +71,15 @@ type Config struct {
 	ClusterName         string
 	ProjectPrefix       string
 	PublicProject       string
+	PullSecretName      string
+	AdoptLegacySecret   bool
 	StorageQuotaBytes   int64
 	RobotTTL            time.Duration
 	RotationGracePeriod time.Duration
 	RotationThreshold   float64
+	RateLimitQPS        float64
+	RateLimitBurst      int
+	OperationTimeout    time.Duration
 	HTTPClient          *http.Client
 }
 
@@ -106,14 +114,19 @@ type Project struct {
 	Owner            string
 	Created          bool
 	StorageUsedBytes *int64
+	AutoScan         *bool
+	RetentionID      int64
+	HasMetadata      bool
 }
 
 // RobotAccount represents a provisioned Harbor robot credential.
 type RobotAccount struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	Secret    string    `json:"secret,omitempty"`
-	ExpiresAt time.Time `json:"-"`
+	ID          int64             `json:"id"`
+	Name        string            `json:"name"`
+	Level       string            `json:"level,omitempty"`
+	Secret      string            `json:"secret,omitempty"`
+	ExpiresAt   time.Time         `json:"-"`
+	Permissions []RobotPermission `json:"permissions,omitempty"`
 }
 
 // String renders RobotAccount for logs with the Secret redacted.
@@ -178,9 +191,15 @@ type ProjectPolicies struct {
 	AutoScan             *bool
 	ImmutableTagPatterns []string
 	TagRetention         *TagRetentionPolicy
+	// ClearTagRetention removes an existing Harbor retention policy when TagRetention is nil.
+	ClearTagRetention bool
+	// CurrentAutoScan and CurrentRetentionID optionally carry metadata already fetched
+	// by EnsureProject so SyncProjectPolicies avoids redundant GET /projects/{name} calls.
+	CurrentAutoScan    *bool
+	CurrentRetentionID *int64
 }
 
-// Provider is the minimal Harbor registry interface consumed by WorkspaceReconciler.
+// Provider is the minimal Harbor registry interface consumed by WorkspaceRegistryReconciler.
 type Provider interface {
 	Config() Config
 	RegistryHost() string
@@ -192,6 +211,7 @@ type Provider interface {
 	ProjectOwner(ctx context.Context, name string) (owner string, found bool, err error)
 	SyncProjectPolicies(ctx context.Context, projectID int64, projectName string, policies ProjectPolicies) error
 	DeleteProject(ctx context.Context, name string) error
+	GetRobot(ctx context.Context, id int64) (*RobotAccount, bool, error)
 	CreateRobot(ctx context.Context, req CreateRobotRequest) (*RobotAccount, error)
 	DeleteRobot(ctx context.Context, id int64) error
 }

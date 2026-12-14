@@ -1,6 +1,9 @@
 {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+{{- include "workspace.validateShardingWebhook" . }}
 {{- $cm := .Values.certManager | default dict }}
 {{- $wh := .Values.webhook | default dict }}
+{{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" . | fromJson).items }}
+{{- $notDeletingSpecCEL := include "workspace.notDeletingSpecCEL" . }}
 {{- if not (or $cm.enabled $wh.caBundle) }}
 {{- fail "webhook.enabled requires certManager.enabled=true or webhook.caBundle; without a CA the API server cannot call the admission webhooks and workloads in Workspace namespaces would be rejected" }}
 {{- end }}
@@ -75,7 +78,8 @@ webhooks:
   failurePolicy: {{ $wh.failurePolicy | default "Fail" }}
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ $notDeletingSpecCEL }}
   - name: skip-noop-update
     expression: >-
       request.operation != 'UPDATE' ||
@@ -92,14 +96,14 @@ webhooks:
       operator: Exists
     - key: workspace.scclabs.dev/webhook-mutate
       operator: DoesNotExist
-    - key: workspace.scclabs.dev/build-for
-      operator: DoesNotExist
     {{- else }}
     - key: workspace.scclabs.dev/webhook-mutate
       operator: In
       values:
       - "true"
-    - key: workspace.scclabs.dev/build-for
+    {{- end }}
+    {{- range $k := $exemptLabelKeys }}
+    - key: {{ $k }}
       operator: DoesNotExist
     {{- end }}
   reinvocationPolicy: IfNeeded
@@ -248,7 +252,8 @@ webhooks:
   failurePolicy: {{ $wh.failurePolicy | default "Fail" }}
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ $notDeletingSpecCEL }}
   - name: skip-noop-update
     expression: >-
       request.operation != 'UPDATE' ||
@@ -265,14 +270,14 @@ webhooks:
       operator: Exists
     - key: workspace.scclabs.dev/webhook-mutate
       operator: DoesNotExist
-    - key: workspace.scclabs.dev/build-for
-      operator: DoesNotExist
     {{- else }}
     - key: workspace.scclabs.dev/webhook-mutate
       operator: In
       values:
       - "true"
-    - key: workspace.scclabs.dev/build-for
+    {{- end }}
+    {{- range $k := $exemptLabelKeys }}
+    - key: {{ $k }}
       operator: DoesNotExist
     {{- end }}
   reinvocationPolicy: IfNeeded

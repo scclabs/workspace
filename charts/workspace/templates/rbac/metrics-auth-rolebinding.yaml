@@ -11,4 +11,9 @@ subjects:
 - kind: ServiceAccount
   name: {{ include "workspace.serviceAccountName" . }}
   namespace: {{ .Release.Namespace }}
+{{- if and (eq (include "workspace.webhookDedicated" .) "true") (eq (include "workspace.webhookEnabled" .) "true") }}
+- kind: ServiceAccount
+  name: {{ include "workspace.webhookServiceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

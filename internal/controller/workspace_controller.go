@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -54,9 +55,8 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/metrics"
 	"github.com/scclabs/workspace/internal/platformloader"
-	"github.com/scclabs/workspace/pkg/harbor"
-	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -92,35 +92,49 @@ const (
 	reasonRetentionExpired = "RetentionExpired"
 	reasonTemplateNotFound = "TemplateNotFound"
 	reasonTemplateApplied  = "TemplateApplied"
+
+	// DefaultQueueUsageStatusDebounce coalesces high-frequency status-only
+	// Kueue usage updates into at most one Workspace/status etcd patch per window (PERF-02).
+	DefaultQueueUsageStatusDebounce = 5 * time.Second
+)
+
+const (
+	stageNamespace uint8 = 1 << iota
+	stageNetwork
+	stageQuota
+	stageQueue
+	stageShared
+	stageIdentity
+	stageAll uint8 = stageNamespace | stageNetwork | stageQuota | stageQueue | stageShared | stageIdentity
 )
 
 type workspaceStageDigests struct {
-	network  uint64
-	quota    uint64
-	queue    uint64
-	shared   uint64
-	registry uint64
+	namespace uint64
+	network   uint64
+	quota     uint64
+	queue     uint64
+	shared    uint64
+	identity  uint64
 }
 
 type workspaceSyncState struct {
-	synced            bool
-	needsFull         bool
-	statusOnly        bool
-	configGen         uint64
-	cfgHash           uint64
-	catalogHash       string
-	suspended         bool
-	frozen            bool
-	generation        int64
-	namespace         string
-	rotateNonce       string
-	nextRegistryAt    time.Time
-	digests           workspaceStageDigests
-	lastProxyProf     string
-	lastNetReady      bool
-	lastQuotaReady    bool
-	lastQueueReady    bool
-	lastRegistryReady bool
+	synced           bool
+	dirtyStages      uint8
+	statusOnly       bool
+	configGen        uint64
+	cfgHash          uint64
+	catalogHash      string
+	suspended        bool
+	frozen           bool
+	generation       int64
+	namespace        string
+	lastUsagePatchAt time.Time
+	digests          workspaceStageDigests
+	lastProxyProf    string
+	lastNetReady     bool
+	lastQuotaReady   bool
+	lastQueueReady   bool
+	lastSharedReady  bool
 }
 
 // WorkspaceReconciler manages the Workspace Namespace lifecycle, security
@@ -138,8 +152,12 @@ type WorkspaceReconciler struct {
 	Recorder   events.EventRecorder
 	// Catalog optionally supplies the lock-free hardware snapshot published by CohortProjectionReconciler.
 	Catalog *ClusterHardwareCatalog
-	// Harbor optionally supplies the Harbor v2 client when --harbor-url is configured.
-	Harbor harbor.Provider
+	// RegistryAsyncEnabled is true when WorkspaceRegistryReconciler runs independently
+	// to provision Harbor projects/robots without blocking WorkspaceReconciler (PERF-03).
+	RegistryAsyncEnabled bool
+	// EnabledIntegrations holds lowercase integration names enabled via --enabled-integrations
+	// (e.g. cilium, multus, gatewayapi). When nil (unit tests), all installed CRDs are eligible.
+	EnabledIntegrations map[string]bool
 	// Kueue is false when the cluster serves no Kueue v1beta2 API or --enable-kueue=false.
 	Kueue bool
 	// ResourcePoolEnabled mirrors --enable-resourcepool-controller.
@@ -162,11 +180,14 @@ type WorkspaceReconciler struct {
 	ShardID    int
 	ShardCount int
 	// SharedSecretCache optionally supplies a namespace+shareable-label-scoped cache
-	// for watching platform sharedResources source Secrets without widening the main Secret cache.
+	// (retained for test injection; production collapses shareable Secrets into the main cache).
 	SharedSecretCache cache.Cache
 	// EnableStageShortCircuit forces per-stage digest short-circuiting even when
 	// SetupWithManager was not invoked (for unit tests and benchmarks).
 	EnableStageShortCircuit bool
+	// UsageStatusDebounce optionally overrides DefaultQueueUsageStatusDebounce (5s)
+	// when watch-enabled. Set negative to disable debouncing.
+	UsageStatusDebounce time.Duration
 	// Now overrides time.Now in tests.
 	Now func() time.Time
 
@@ -175,6 +196,7 @@ type WorkspaceReconciler struct {
 	stateMu         sync.Mutex
 	syncState       map[string]workspaceSyncState
 	sharedWatchSets sharedSourceWatchSets
+	sharedNegCache  sharedSourceNegativeCache
 }
 
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch;create;update;patch;delete
@@ -191,9 +213,23 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=referencegrants,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=workspace-admin;workspace-edit;workspace-view;workspace-external-runner,verbs=bind
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+
+func (r *WorkspaceReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *WorkspaceReconciler) integrationEnabled(name string) bool {
+	if r.EnabledIntegrations == nil {
+		return true
+	}
+	return r.EnabledIntegrations[strings.ToLower(name)]
+}
 
 func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
 	if r.RESTMapper != nil {
@@ -203,13 +239,6 @@ func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
 		return r.Client.RESTMapper()
 	}
 	return nil
-}
-
-func (r *WorkspaceReconciler) apiReader() client.Reader {
-	if r.APIReader != nil {
-		return r.APIReader
-	}
-	return r.Client
 }
 
 func (r *WorkspaceReconciler) accountsNamespace() string {
@@ -266,6 +295,19 @@ func (r *WorkspaceReconciler) loadSyncState(wsName string) (workspaceSyncState, 
 	return st, ok
 }
 
+func (r *WorkspaceReconciler) usageStatusDebounce() time.Duration {
+	if r.UsageStatusDebounce < 0 {
+		return 0
+	}
+	if r.UsageStatusDebounce > 0 {
+		return r.UsageStatusDebounce
+	}
+	if r.watchEnabled.Load() {
+		return DefaultQueueUsageStatusDebounce
+	}
+	return 0
+}
+
 func (r *WorkspaceReconciler) markStatusOnly(wsName string) {
 	if wsName == "" {
 		return
@@ -275,15 +317,15 @@ func (r *WorkspaceReconciler) markStatusOnly(wsName string) {
 		r.syncState = map[string]workspaceSyncState{}
 	}
 	st := r.syncState[wsName]
-	if st.synced && !st.needsFull {
+	if st.synced && st.dirtyStages == 0 {
 		st.statusOnly = true
 		r.syncState[wsName] = st
 	}
 	r.stateMu.Unlock()
 }
 
-func (r *WorkspaceReconciler) markNeedsFull(wsName string) {
-	if wsName == "" {
+func (r *WorkspaceReconciler) markStagesDirty(wsName string, mask uint8) {
+	if wsName == "" || mask == 0 {
 		return
 	}
 	r.stateMu.Lock()
@@ -291,16 +333,19 @@ func (r *WorkspaceReconciler) markNeedsFull(wsName string) {
 		r.syncState = map[string]workspaceSyncState{}
 	}
 	st := r.syncState[wsName]
-	st.needsFull = true
+	st.dirtyStages |= mask
 	st.statusOnly = false
 	r.syncState[wsName] = st
 	r.stateMu.Unlock()
 }
 
-func (r *WorkspaceReconciler) markAllNeedsFull() {
+func (r *WorkspaceReconciler) markAllStagesDirty(mask uint8) {
+	if mask == 0 {
+		return
+	}
 	r.stateMu.Lock()
 	for name, st := range r.syncState {
-		st.needsFull = true
+		st.dirtyStages |= mask
 		st.statusOnly = false
 		r.syncState[name] = st
 	}
@@ -330,33 +375,34 @@ func (r *WorkspaceReconciler) recordFullSync(
 	if r.syncState == nil {
 		r.syncState = map[string]workspaceSyncState{}
 	}
+	prev := r.syncState[ws.Name]
 	r.syncState[ws.Name] = workspaceSyncState{
-		synced:            true,
-		needsFull:         false,
-		statusOnly:        false,
-		configGen:         cfgGen,
-		cfgHash:           cfgHash,
-		catalogHash:       catHash,
-		suspended:         suspended,
-		frozen:            frozen,
-		generation:        ws.Generation,
-		namespace:         ws.Status.Namespace,
-		rotateNonce:       strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt]),
-		nextRegistryAt:    stageRes.nextRegistryAt,
-		digests:           digests,
-		lastProxyProf:     stageRes.proxyProfile,
-		lastNetReady:      stageRes.netReady,
-		lastQuotaReady:    stageRes.quotaReady,
-		lastQueueReady:    stageRes.queueReady,
-		lastRegistryReady: stageRes.registryReady,
+		synced:           true,
+		dirtyStages:      0,
+		statusOnly:       false,
+		configGen:        cfgGen,
+		cfgHash:          cfgHash,
+		catalogHash:      catHash,
+		suspended:        suspended,
+		frozen:           frozen,
+		generation:       ws.Generation,
+		namespace:        ws.Status.Namespace,
+		lastUsagePatchAt: prev.lastUsagePatchAt,
+		digests:          digests,
+		lastProxyProf:    stageRes.proxyProfile,
+		lastNetReady:     stageRes.netReady,
+		lastQuotaReady:   stageRes.quotaReady,
+		lastQueueReady:   stageRes.queueReady,
+		lastSharedReady:  stageRes.sharedReady,
 	}
 	r.stateMu.Unlock()
 }
 
-func (r *WorkspaceReconciler) clearStatusOnlyFlag(wsName string) {
+func (r *WorkspaceReconciler) recordUsagePatched(wsName string, at time.Time) {
 	r.stateMu.Lock()
 	if st, ok := r.syncState[wsName]; ok {
 		st.statusOnly = false
+		st.lastUsagePatchAt = at
 		r.syncState[wsName] = st
 	}
 	r.stateMu.Unlock()
@@ -369,16 +415,84 @@ func hashStageInput(v any) uint64 {
 	return h.Sum64()
 }
 
-func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHash string, effectiveSuspend, harborEnabled bool) workspaceStageDigests {
-	var netHash, sharedHash, quotaDefaultHash uint64
+func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHash string, effectiveSuspend bool) workspaceStageDigests {
+	var netHash, sharedHash, quotaDefaultHash, computeHash uint64
 	var gpuRes []string
+	var psCfg platform.PodSecurityConfig
+	var defaultITPolicy, defaultTrash string
+	var hasCSIMasks, hasShared bool
 	if cfg != nil {
 		netHash = cfg.NetworkHash()
 		sharedHash = cfg.SharedResourcesHash()
-		quotaDefaultHash = hashStageInput(cfg.DefaultQuota)
+		quotaDefaultHash = cfg.DefaultQuotaHash()
+		computeHash = cfg.ComputeHash()
 		gpuRes = cfg.GPU.ResourceNames
+		psCfg = cfg.PodSecurity
+		defaultITPolicy = cfg.InstanceTypes.DefaultPolicy
+		defaultTrash = cfg.Storage.DefaultTrashRetention
+		hasCSIMasks = len(cfg.Storage.CSIConfigMasks) > 0
+		hasShared = len(cfg.SharedResources.ConfigMaps) > 0 || len(cfg.SharedResources.Secrets) > 0
 	}
 	return workspaceStageDigests{
+		namespace: hashStageInput(struct {
+			Meta        *v1.NamespaceMetadataSpec
+			Adopt       bool
+			EnforceSec  *bool
+			SyncShared  *bool
+			RegEnabled  bool
+			HasCompute  bool
+			ITPolicy    v1.InstanceTypePolicy
+			Trash       *metav1.Duration
+			IsolateNet  *bool
+			HasNet      bool
+			InjectProxy *bool
+			Profiles    []string
+			NetHash     uint64
+			PodSec      platform.PodSecurityConfig
+			DefITPolicy string
+			DefTrash    string
+			HasCSIMasks bool
+			HasShared   bool
+		}{
+			Meta:       ws.Spec.NamespaceMetadata,
+			Adopt:      ws.Spec.AdoptExistingNamespace,
+			EnforceSec: ws.Spec.EnforceSecurityPolicy,
+			SyncShared: ws.Spec.SyncSharedResources,
+			RegEnabled: ws.Spec.Registry.IsEnabled(),
+			HasCompute: ws.Spec.Compute != nil,
+			ITPolicy: func() v1.InstanceTypePolicy {
+				if ws.Spec.Compute != nil {
+					return ws.Spec.Compute.InstanceTypePolicy
+				}
+				return ""
+			}(),
+			Trash: ws.Spec.TrashRetention,
+			IsolateNet: func() *bool {
+				if ws.Spec.Network != nil {
+					return ws.Spec.Network.IsolateCrossWorkspace
+				}
+				return nil
+			}(),
+			HasNet: ws.Spec.Network != nil,
+			InjectProxy: func() *bool {
+				if ws.Spec.Network != nil {
+					return ws.Spec.Network.InjectProxy
+				}
+				return nil
+			}(),
+			Profiles: func() []string {
+				if ws.Spec.Network != nil {
+					return ws.Spec.Network.EgressProfiles
+				}
+				return nil
+			}(),
+			NetHash:     netHash,
+			PodSec:      psCfg,
+			DefITPolicy: defaultITPolicy,
+			DefTrash:    defaultTrash,
+			HasCSIMasks: hasCSIMasks,
+			HasShared:   hasShared,
+		}),
 		network: hashStageInput(struct {
 			Net     *v1.WorkspaceNetworkSpec
 			Adopt   bool
@@ -399,17 +513,15 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			Policy   v1.SuspendPolicy
 			CatHash  string
 			CompHash uint64
-		}{ws.Spec.Compute, ws.Spec.ResourcePools, effectiveSuspend, ws.Spec.SuspendPolicy, catHash, hashStageInput(cfg.Compute)}),
+		}{ws.Spec.Compute, ws.Spec.ResourcePools, effectiveSuspend, ws.Spec.SuspendPolicy, catHash, computeHash}),
 		shared: hashStageInput(struct {
 			SyncShared *bool
 			Adopt      bool
 			SharedHash uint64
 		}{ws.Spec.SyncSharedResources, ws.Spec.AdoptExistingNamespace, sharedHash}),
-		registry: hashStageInput(struct {
-			Reg           *v1.WorkspaceRegistrySpec
-			RotateNonce   string
-			HarborEnabled bool
-		}{ws.Spec.Registry, strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt]), harborEnabled}),
+		identity: hashStageInput(struct {
+			Adopt bool
+		}{ws.Spec.AdoptExistingNamespace}),
 	}
 }
 
@@ -457,24 +569,22 @@ func (r *WorkspaceReconciler) handleDeletion(
 	}
 	r.clearWorkspaceState(ws.Name)
 	deleteWorkspaceMetrics(ws.Name, ns, statusNS)
-	base := ws.DeepCopy()
-	controllerutil.RemoveFinalizer(ws, naming.FinalizerWorkspace)
-	return ctrl.Result{}, r.Patch(ctx, ws, client.MergeFrom(base))
+	return ctrl.Result{}, mutateWorkspaceFinalizer(ctx, r.Client, r.apiReader(), ws.Name, naming.FinalizerWorkspace, false)
 }
 
 func (r *WorkspaceReconciler) canRunUsageFastPath(
 	ws *v1.Workspace, prev workspaceSyncState, hasPrev bool,
 	ns string, cfgHash uint64, catHash string, effectiveSuspend, accessFrozen bool,
 ) bool {
-	return hasPrev && prev.synced && !prev.needsFull && prev.statusOnly &&
+	return hasPrev && prev.synced && prev.dirtyStages == 0 && prev.statusOnly &&
 		prev.generation == ws.Generation &&
 		prev.namespace == ns &&
 		prev.cfgHash == cfgHash &&
 		prev.catalogHash == catHash &&
 		prev.suspended == effectiveSuspend &&
 		prev.frozen == accessFrozen &&
-		prev.rotateNonce == strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt]) &&
-		(prev.nextRegistryAt.IsZero() || r.now().Before(prev.nextRegistryAt)) &&
+		meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionReady) &&
+		r.evaluateRegistryReadiness(ws) &&
 		r.Kueue && !r.QueueDisabled && ws.Spec.Compute != nil
 }
 
@@ -543,10 +653,11 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return r.handleDeletion(ctx, ws, cfg, ns)
 	}
 	if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
-		base := ws.DeepCopy()
-		controllerutil.AddFinalizer(ws, naming.FinalizerWorkspace)
-		if err := r.Patch(ctx, ws, client.MergeFrom(base)); err != nil {
+		if err := mutateWorkspaceFinalizer(ctx, r.Client, r.apiReader(), ws.Name, naming.FinalizerWorkspace, true); err != nil {
 			return ctrl.Result{}, err
+		}
+		if err := r.apiReader().Get(ctx, req.NamespacedName, ws); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 	}
 
@@ -568,23 +679,38 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	catHash := r.catalogHash()
 
 	prevState, hasPrev := r.loadSyncState(ws.Name)
+	ws, orig, ttlRequeue, effectiveSuspend, accessFrozen, err = r.refreshIfStaleCache(
+		ctx, req.NamespacedName, ws, orig, cfg, ns, prevState, hasPrev, ttlRequeue, effectiveSuspend, accessFrozen)
+	if err != nil {
+		metrics.ObserveWorkspace(ws.Name, false, nil)
+		return r.handleReconcileError(ctx, ws, orig, err)
+	}
+
 	if r.canRunUsageFastPath(ws, prevState, hasPrev, ns, cfgHash, catHash, effectiveSuspend, accessFrozen) {
 		r.refreshWorkspaceQueueUsage(ctx, ws, cfg, ns, effectiveSuspend)
-		r.clearStatusOnlyFlag(ws.Name)
+		now := r.now()
+		debounce := r.usageStatusDebounce()
+		if debounce > 0 && !prevState.lastUsagePatchAt.IsZero() {
+			if elapsed := now.Sub(prevState.lastUsagePatchAt); elapsed < debounce {
+				return ctrl.Result{RequeueAfter: minPositiveDuration(ttlRequeue, debounce-elapsed)}, nil
+			}
+		}
+		r.recordUsagePatched(ws.Name, now)
 		ws.Status.ObservedGeneration = ws.Generation
-		if err := patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status); err != nil {
+		if err := r.patchCoreStatus(ctx, ws, orig, ns, effectiveSuspend); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: ttlRequeue}, nil
 	}
 
-	digests := computeWorkspaceStageDigests(ws, cfg, catHash, effectiveSuspend, !harbor.IsNil(r.Harbor))
+	digests := computeWorkspaceStageDigests(ws, cfg, catHash, effectiveSuspend)
 	var prevPtr *workspaceSyncState
-	if r.stageShortCircuitEnabled() && hasPrev && prevState.synced && !prevState.needsFull &&
-		prevState.generation == ws.Generation &&
+	if r.stageShortCircuitEnabled() && hasPrev && prevState.synced &&
 		prevState.namespace == ns &&
 		prevState.suspended == effectiveSuspend &&
-		prevState.frozen == accessFrozen {
+		prevState.frozen == accessFrozen &&
+		ws.Status.ObservedGeneration == ws.Generation &&
+		meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNamespace) {
 		prevPtr = &prevState
 	}
 
@@ -596,13 +722,150 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	ws.Status.ObservedGeneration = ws.Generation
-	r.recordFullSync(ws, cfgGen, cfgHash, catHash, effectiveSuspend, accessFrozen, digests, stageRes)
-
 	r.finalizeWorkspaceStatus(ws, orig, ns, allReady, effectiveSuspend)
-	if err := patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status); err != nil {
+	if err := r.patchCoreStatus(ctx, ws, orig, ns, effectiveSuspend); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.recordFullSync(ws, cfgGen, cfgHash, catHash, effectiveSuspend, accessFrozen, digests, stageRes)
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// refreshIfStaleCache guards against stale informer cache snapshots immediately
+// after our own status write: if in-memory syncState already recorded this
+// generation as synced, but the cached Workspace is behind (missing
+// ObservedGeneration or NamespaceReady), refresh via apiReader so stage
+// short-circuits and status merges never clobber persisted conditions.
+func (r *WorkspaceReconciler) refreshIfStaleCache(
+	ctx context.Context,
+	key types.NamespacedName,
+	ws, orig *v1.Workspace,
+	cfg *platform.Config,
+	ns string,
+	prevState workspaceSyncState,
+	hasPrev bool,
+	ttlRequeue time.Duration,
+	effectiveSuspend, accessFrozen bool,
+) (*v1.Workspace, *v1.Workspace, time.Duration, bool, bool, error) {
+	if !hasPrev || !prevState.synced ||
+		(ws.Status.ObservedGeneration >= prevState.generation &&
+			meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNamespace)) {
+		return ws, orig, ttlRequeue, effectiveSuspend, accessFrozen, nil
+	}
+	fresh := &v1.Workspace{}
+	if getErr := r.apiReader().Get(ctx, key, fresh); getErr != nil {
+		return ws, orig, ttlRequeue, effectiveSuspend, accessFrozen, nil
+	}
+	ws = fresh
+	orig = ws.DeepCopy()
+	ws.Status.Namespace = ns
+	if err := r.resolveTemplateDefaults(ctx, ws, cfg); err != nil {
+		return ws, orig, ttlRequeue, effectiveSuspend, accessFrozen, err
+	}
+	orig.ResourceVersion = ws.ResourceVersion
+	expired, nextTTL := r.evaluateWorkspaceTTL(ws, orig)
+	effectiveSuspend = ws.Spec.Suspend || expired
+	accessFrozen = accessFreezeActive(ws, expired)
+	return ws, orig, nextTTL, effectiveSuspend, accessFrozen, nil
+}
+
+// mutateWorkspaceFinalizer atomically adds or removes a single finalizer on a
+// Workspace using optimistic locking and retry-on-conflict against a fresh read,
+// preventing concurrent WorkspaceReconciler and WorkspaceRegistryReconciler
+// finalizer patches from clobbering or re-adding each other's finalizers.
+func mutateWorkspaceFinalizer(
+	ctx context.Context,
+	c client.Client,
+	reader client.Reader,
+	wsName, finalizer string,
+	add bool,
+) error {
+	if reader == nil {
+		reader = c
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &v1.Workspace{}
+		if err := reader.Get(ctx, types.NamespacedName{Name: wsName}, latest); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if add {
+			if !latest.DeletionTimestamp.IsZero() || controllerutil.ContainsFinalizer(latest, finalizer) {
+				return nil
+			}
+		} else if !controllerutil.ContainsFinalizer(latest, finalizer) {
+			return nil
+		}
+		base := latest.DeepCopy()
+		if add {
+			controllerutil.AddFinalizer(latest, finalizer)
+		} else {
+			controllerutil.RemoveFinalizer(latest, finalizer)
+		}
+		err := c.Patch(ctx, latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+		if !add && apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	})
+}
+
+// patchCoreStatus commits WorkspaceReconciler's status fields and retries once
+// on optimistic-lock conflicts while preserving WorkspaceRegistryReconciler's
+// authoritative Status.Registry and ConditionRegistry when async registry mode is active.
+func (r *WorkspaceReconciler) patchCoreStatus(
+	ctx context.Context,
+	ws, orig *v1.Workspace,
+	ns string,
+	effectiveSuspend bool,
+) error {
+	err := patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
+	if err == nil || !apierrors.IsConflict(err) || !r.RegistryAsyncEnabled {
+		return err
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &v1.Workspace{}
+		if getErr := r.apiReader().Get(ctx, types.NamespacedName{Name: ws.Name}, latest); getErr != nil {
+			return client.IgnoreNotFound(getErr)
+		}
+		latestOrig := latest.DeepCopy()
+		latestReg := latest.Status.Registry.DeepCopy()
+		latestRegCond := meta.FindStatusCondition(latest.Status.Conditions, v1.ConditionRegistry)
+		existingConds := append([]metav1.Condition(nil), latest.Status.Conditions...)
+		latest.Status = *ws.Status.DeepCopy()
+		latest.Status.Registry = latestReg
+		// Merge conditions onto latest's already-persisted condition set so a
+		// concurrent status update can never drop NamespaceReady/Network/Quota/Queues.
+		mergedConds := existingConds
+		for _, c := range ws.Status.Conditions {
+			if c.Type == v1.ConditionRegistry {
+				continue
+			}
+			meta.SetStatusCondition(&mergedConds, c)
+		}
+		if latestRegCond != nil {
+			meta.SetStatusCondition(&mergedConds, *latestRegCond)
+		} else {
+			meta.RemoveStatusCondition(&mergedConds, v1.ConditionRegistry)
+		}
+		latest.Status.Conditions = mergedConds
+		allReady := meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionReady)
+		if !allReady && r.evaluateRegistryReadiness(latest) {
+			// Re-evaluate Ready when the concurrent update just turned RegistryReady=True.
+			allReady = !hasFalseStageCondition(latest.Status.Conditions)
+		} else if allReady && !r.evaluateRegistryReadiness(latest) {
+			allReady = false
+		}
+		r.finalizeWorkspaceStatus(latest, latestOrig, ns, allReady, effectiveSuspend)
+		return patchStatusIfChanged(ctx, r, latest, latestOrig, &latest.Status, &latestOrig.Status)
+	})
+}
+
+func hasFalseStageCondition(conds []metav1.Condition) bool {
+	for _, ct := range []string{v1.ConditionNetwork, v1.ConditionQuota, v1.ConditionQueues, v1.ConditionRegistry} {
+		if c := meta.FindStatusCondition(conds, ct); c != nil && c.Status == metav1.ConditionFalse {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *WorkspaceReconciler) handleReconcileError(
@@ -687,6 +950,7 @@ func deleteWorkspaceMetrics(name string, namespaces ...string) {
 	metrics.DeleteWorkspace(name)
 	metrics.DeleteExpired(name)
 	metrics.DeleteComputeGPUSeconds(name)
+	metrics.DeleteRegistry(name)
 	seen := make(map[string]struct{}, len(namespaces))
 	for _, ns := range namespaces {
 		if ns == "" {
@@ -840,40 +1104,45 @@ func queueSpecOrMetaChanged(oldObj, newObj client.Object) bool {
 		!maps.Equal(oldObj.GetLabels(), newObj.GetLabels())
 }
 
-func clusterQueueWatchPredicate() predicate.Predicate {
+func queueWatchPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
 		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldCQ, ok1 := e.ObjectOld.(*unstructured.Unstructured)
-			newCQ, ok2 := e.ObjectNew.(*unstructured.Unstructured)
+			oldQ, ok1 := e.ObjectOld.(*unstructured.Unstructured)
+			newQ, ok2 := e.ObjectNew.(*unstructured.Unstructured)
 			if !ok1 || !ok2 {
 				return false
 			}
-			if !isManagedByWorkspace(oldCQ) && !isManagedByWorkspace(newCQ) {
+			if !isManagedByWorkspace(oldQ) && !isManagedByWorkspace(newQ) {
 				return false
 			}
-			return queueSpecOrMetaChanged(oldCQ, newCQ) || queueUsageFieldsChanged(oldCQ, newCQ)
+			return queueSpecOrMetaChanged(oldQ, newQ) || queueUsageFieldsChanged(oldQ, newQ)
 		},
 	}
 }
 
-func localQueueWatchPredicate() predicate.Predicate {
+func registryConditionChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
-		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldLQ, ok1 := e.ObjectOld.(*unstructured.Unstructured)
-			newLQ, ok2 := e.ObjectNew.(*unstructured.Unstructured)
+			oldWS, ok1 := e.ObjectOld.(*v1.Workspace)
+			newWS, ok2 := e.ObjectNew.(*v1.Workspace)
 			if !ok1 || !ok2 {
 				return false
 			}
-			if !isManagedByWorkspace(oldLQ) && !isManagedByWorkspace(newLQ) {
+			oldCond := meta.FindStatusCondition(oldWS.Status.Conditions, v1.ConditionRegistry)
+			newCond := meta.FindStatusCondition(newWS.Status.Conditions, v1.ConditionRegistry)
+			if (oldCond == nil) != (newCond == nil) {
+				return true
+			}
+			if oldCond == nil {
 				return false
 			}
-			return queueSpecOrMetaChanged(oldLQ, newLQ) || queueUsageFieldsChanged(oldLQ, newLQ)
+			return oldCond.Status != newCond.Status || oldCond.Reason != newCond.Reason
 		},
 	}
 }
@@ -887,7 +1156,7 @@ func (r *WorkspaceReconciler) queueWatchHandler(c client.Reader) handler.EventHa
 		if statusOnly {
 			r.markStatusOnly(w)
 		} else {
-			r.markNeedsFull(w)
+			r.markStagesDirty(w, stageQueue)
 		}
 		q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Name: w}})
 	}
@@ -945,11 +1214,11 @@ func (r *WorkspaceReconciler) templateCreatedRequests(ctx context.Context, c cli
 	for i := range list.Items {
 		ws := &list.Items[i]
 		if ws.Spec.TemplateRef == nil || ws.Spec.TemplateRef.Name != tplName ||
-			ws.Annotations[naming.AnnotationTemplateApplied] != "" ||
+			ws.Status.AppliedTemplate != nil ||
 			!ShardFor(ws.Name, r.ShardID, r.ShardCount) {
 			continue
 		}
-		r.markNeedsFull(ws.Name)
+		r.markStagesDirty(ws.Name, stageAll)
 		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: ws.Name}})
 	}
 	return out
@@ -966,7 +1235,7 @@ func (r *WorkspaceReconciler) storageClassChangedRequests(ctx context.Context, c
 		if len(ws.Spec.StoragePools) == 0 || !ShardFor(ws.Name, r.ShardID, r.ShardCount) {
 			continue
 		}
-		r.markNeedsFull(ws.Name)
+		r.markStagesDirty(ws.Name, stageQuota)
 		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: ws.Name}})
 	}
 	return out
@@ -983,21 +1252,27 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.updateSharedSourceWatchSets(initCfg)
 	}
 
-	byWorkspaceChild := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-		w := workspaceNameForObject(ctx, mgr.GetClient(), o)
-		if w != "" && ShardFor(w, r.ShardID, r.ShardCount) {
-			r.markNeedsFull(w)
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: w}}}
-		}
-		return nil
-	})
+	byWorkspaceChildStage := func(stageMask uint8) handler.EventHandler {
+		return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+			w := workspaceNameForObject(ctx, mgr.GetClient(), o)
+			if w != "" && ShardFor(w, r.ShardID, r.ShardCount) {
+				r.markStagesDirty(w, stageMask)
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: w}}}
+			}
+			return nil
+		})
+	}
 	managed := builder.WithPredicates(namespaceRelevantPredicate, predicate.NewPredicateFuncs(func(o client.Object) bool {
 		return o.GetLabels()[naming.LabelWorkspace] != ""
 	}))
-	allWorkspacesFull := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-		r.markAllNeedsFull()
-		return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
-	})
+	allWorkspacesStage := func(stageMask uint8) handler.EventHandler {
+		return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+			if stageMask != 0 {
+				r.markAllStagesDirty(stageMask)
+			}
+			return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
+		})
+	}
 	platformOrSharedCMChanged := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 		if o != nil && o.GetNamespace() == platformNS && o.GetName() == platform.ConfigMapName {
 			if r.Config != nil {
@@ -1006,9 +1281,15 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 					r.updateSharedSourceWatchSets(updatedCfg)
 				}
 			}
+			r.sharedNegCache.invalidateAll()
 			r.configGen.Add(1)
+			// Do NOT dirty all stages on platform ConfigMap update: per-stage digests
+			// compare precomputed NetworkHash/DefaultQuotaHash/ComputeHash/SharedResourcesHash
+			// so only stages whose config section actually changed re-run (PERF-01).
+			return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
 		}
-		r.markAllNeedsFull()
+		r.sharedNegCache.invalidateAll()
+		r.markAllStagesDirty(stageShared)
 		return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
 	})
 	templateCreated := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
@@ -1030,39 +1311,39 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 
+	wsPreds := predicate.Or(specOrDeletionPredicate, registryConditionChangedPredicate())
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.Workspace{}, builder.WithPredicates(
 			workspaceShardPredicate(r.ShardID, r.ShardCount),
-			predicate.Or(specOrDeletionPredicate, rotateRegistryAnnotationChangedPredicate()),
+			wsPreds,
 		)).
-		Watches(&corev1.Namespace{}, byWorkspaceChild, managed).
+		Watches(&corev1.Namespace{}, byWorkspaceChildStage(stageNamespace), managed).
 		Watches(&v1.WorkspaceTemplate{}, templateCreated, builder.WithPredicates(templateCreateOnly)).
-		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
+		Watches(&corev1.ServiceAccount{}, allWorkspacesStage(stageIdentity), builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
 		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS))).
-		Watches(&rbacv1.RoleBinding{}, byWorkspaceChild, builder.WithPredicates(roleBindingWatchPredicate()))
-	if !harbor.IsNil(r.Harbor) {
-		b = b.Watches(&corev1.Secret{}, byWorkspaceChild, builder.WithPredicates(registryPullSecretWatchPredicate()))
-	}
+		Watches(&rbacv1.RoleBinding{}, byWorkspaceChildStage(stageIdentity), builder.WithPredicates(roleBindingWatchPredicate()))
 	if !r.NetworkDisabled {
-		b = b.Watches(&networkingv1.NetworkPolicy{}, byWorkspaceChild, builder.WithPredicates(networkPolicyWatchPredicate()))
+		b = b.Watches(&networkingv1.NetworkPolicy{}, byWorkspaceChildStage(stageNetwork), builder.WithPredicates(networkPolicyWatchPredicate()))
 	}
 	if !r.QuotaDisabled {
-		b = b.Watches(&corev1.ResourceQuota{}, byWorkspaceChild, builder.WithPredicates(resourceQuotaWatchPredicate())).
-			Watches(&corev1.LimitRange{}, byWorkspaceChild, builder.WithPredicates(limitRangeWatchPredicate())).
+		b = b.Watches(&corev1.ResourceQuota{}, byWorkspaceChildStage(stageQuota), builder.WithPredicates(resourceQuotaWatchPredicate())).
+			Watches(&corev1.LimitRange{}, byWorkspaceChildStage(stageQuota), builder.WithPredicates(limitRangeWatchPredicate())).
 			Watches(storageClassPartialMetadata(), storageClassChanged, builder.WithPredicates(createOrDeleteOnly), builder.OnlyMetadata)
 	}
 	if r.Kueue && !r.QueueDisabled {
 		qHandler := r.queueWatchHandler(mgr.GetClient())
-		b = b.Watches(unstructuredCacheKey(kueue.ClusterQueueGVK), qHandler, builder.WithPredicates(clusterQueueWatchPredicate())).
-			Watches(unstructuredCacheKey(kueue.LocalQueueGVK), qHandler, builder.WithPredicates(localQueueWatchPredicate()))
+		qPred := queueWatchPredicate()
+		b = b.Watches(unstructuredCacheKey(kueue.ClusterQueueGVK), qHandler, builder.WithPredicates(qPred)).
+			Watches(unstructuredCacheKey(kueue.LocalQueueGVK), qHandler, builder.WithPredicates(qPred))
 	}
 	if r.Catalog != nil && !r.QueueDisabled {
-		b = b.WatchesRawSource(source.Channel(r.Catalog.Subscribe(), allWorkspacesFull))
+		b = b.WatchesRawSource(source.Channel(r.Catalog.Subscribe(), allWorkspacesStage(stageQueue)))
 	}
 	if r.SyncDisabled {
 		if r.SharedSecretCache != nil {
 			allWorkspacesForSecret := handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, _ *corev1.Secret) []reconcile.Request {
-				r.markAllNeedsFull()
+				r.sharedNegCache.invalidateAll()
+				r.markAllStagesDirty(stageShared)
 				return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
 			})
 			b = b.WatchesRawSource(source.Kind(
@@ -1072,7 +1353,11 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				r.sharedSourceSecretTypedPredicate(platformNS),
 			))
 		} else {
-			b = b.Watches(&corev1.Secret{}, allWorkspacesFull, builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
+			b = b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+				r.sharedNegCache.invalidateAll()
+				r.markAllStagesDirty(stageShared)
+				return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
+			}), builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
 		}
 	}
 

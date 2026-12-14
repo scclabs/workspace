@@ -34,7 +34,8 @@ spec:
       resources: ["pods"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -109,7 +110,8 @@ spec:
       resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -141,6 +143,16 @@ spec:
              ? dyn(oldObject).spec.jobTemplate.spec.template
              : dyn({}))
           : (has(dyn(oldObject).spec.template) ? dyn(oldObject).spec.template : dyn({})))
+  - name: jobTemplateMeta
+    expression: >-
+      object.kind == 'CronJob' && has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.metadata)
+        ? dyn(object).spec.jobTemplate.metadata
+        : dyn({})
+  - name: oldJobTemplateMeta
+    expression: >-
+      variables.isUpdate && oldObject.kind == 'CronJob' && has(dyn(oldObject).spec.jobTemplate) && has(dyn(oldObject).spec.jobTemplate.metadata)
+        ? dyn(oldObject).spec.jobTemplate.metadata
+        : dyn({})
   validations:
   # On UPDATE only new or modified keys are rejected so non-trusted controllers
   # (e.g. Kueue unsuspending) can update objects created by platform controllers.
@@ -149,6 +161,11 @@ spec:
         !k.startsWith('overlay.nri.scclabs.dev/') ||
         (variables.isUpdate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
          oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+      (!has(variables.jobTemplateMeta.annotations) ||
+        variables.jobTemplateMeta.annotations.all(k,
+          !k.startsWith('overlay.nri.scclabs.dev/') ||
+          (variables.isUpdate && has(variables.oldJobTemplateMeta.annotations) && (k in variables.oldJobTemplateMeta.annotations) &&
+           variables.oldJobTemplateMeta.annotations[k] == variables.jobTemplateMeta.annotations[k]))) &&
       (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations)) ||
         variables.podTemplate.metadata.annotations.all(k,
           !k.startsWith('overlay.nri.scclabs.dev/') ||

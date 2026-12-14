@@ -704,11 +704,20 @@ func TestWorkspaceReservationPredicate(t *testing.T) {
 		}
 	}
 
-	// Generation change -> true.
-	genChanged := base.DeepCopy()
-	genChanged.Generation = 2
-	if !pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: genChanged}) {
-		t.Fatal("expected generation change to trigger reconcile")
+	// Non-reservation spec edits (e.g. network/quota/registry) must NOT wake Cohort/ResourcePool (PERF-04).
+	netChanged := base.DeepCopy()
+	netChanged.Generation = 2
+	netChanged.Spec.Network = &v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll}
+	if pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: netChanged}) {
+		t.Fatal("PERF-04: expected non-reservation spec edit to be ignored")
+	}
+
+	// Reservation/compute spec change -> true.
+	computeChanged := base.DeepCopy()
+	computeChanged.Generation = 3
+	computeChanged.Spec.Suspend = true
+	if !pred.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: computeChanged}) {
+		t.Fatal("expected compute/suspend spec change to trigger reconcile")
 	}
 
 	// Deletion timestamp transition -> true.

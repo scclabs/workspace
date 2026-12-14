@@ -767,10 +767,10 @@ func TestB12AndP3WorkloadAccountingPreemptionAndTransform(t *testing.T) {
 		t.Fatalf("expected 2 distinct recorded preemption sessions, got %d", r.recorded.count())
 	}
 
-	// Verify O(1) ring buffer evicts entries older than 24h.
-	r.recorded.advance(t4.Add(25 * time.Hour))
+	// Verify O(1) TTL FIFO dedup cache evicts entries older than 24h.
+	r.recorded.prune(t4.Add(25 * time.Hour))
 	if r.recorded.count() != 0 {
-		t.Fatalf("expected dedupRing empty after >24h advance, got %d", r.recorded.count())
+		t.Fatalf("expected dedupRing empty after >24h prune, got %d", r.recorded.count())
 	}
 }
 

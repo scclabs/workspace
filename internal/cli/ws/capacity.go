@@ -29,7 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -102,7 +102,7 @@ func (s *Service) Capacity(ctx context.Context, opts CapacityOptions) error {
 	}
 }
 
-// ComputeCapacityReport gathers Nodes, ResourcePools, NamespaceQueues, and platform config
+// ComputeCapacityReport gathers Nodes, ResourcePools, Workspaces, and platform config
 // to build a deterministic cluster capacity snapshot.
 func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, error) {
 	if _, err := s.requireCoreClient(); err != nil {

@@ -1,13 +1,17 @@
 {{- $mgr := .Values.manager | default dict }}
 {{- if eq (include "workspace.managerEnabled" .) "true" }}
+{{- include "workspace.validateShardingWebhook" . }}
 {{- $mode := include "workspace.managerMode" . }}
+{{- $splitControlPlane := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
 {{- $dedicatedWebhook := eq (include "workspace.webhookDedicated" .) "true" }}
 {{- $effectiveMode := $mode }}
-{{- if $dedicatedWebhook }}
+{{- if $splitControlPlane }}
+{{-   $effectiveMode = "workspace-shard" }}
+{{- else if $dedicatedWebhook }}
 {{-   $effectiveMode = "controller" }}
 {{- end }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
-{{- $managerRunsWebhook := and $webhookEnabled (not $dedicatedWebhook) }}
+{{- $managerRunsWebhook := and $webhookEnabled (not $dedicatedWebhook) (not $splitControlPlane) }}
 {{- $rpEnabled := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
 {{- $enabledIntegrations := include "workspace.enabledIntegrationsCSV" . }}
 {{- $metrics := .Values.metrics | default dict }}
@@ -27,6 +31,14 @@
 {{- if and (hasKey $mgr "kubeAPIBurst") (not (kindIs "invalid" $mgr.kubeAPIBurst)) }}
 {{-   $kubeAPIBurst = $mgr.kubeAPIBurst }}
 {{- end }}
+{{- $webhookQPS := 1000 }}
+{{- if and (hasKey $mgr "webhookKubeAPIQPS") (not (kindIs "invalid" $mgr.webhookKubeAPIQPS)) }}
+{{-   $webhookQPS = $mgr.webhookKubeAPIQPS }}
+{{- end }}
+{{- $webhookBurst := 2000 }}
+{{- if and (hasKey $mgr "webhookKubeAPIBurst") (not (kindIs "invalid" $mgr.webhookKubeAPIBurst)) }}
+{{-   $webhookBurst = $mgr.webhookKubeAPIBurst }}
+{{- end }}
 {{- $maxConcurrentReconciles := 8 }}
 {{- if and (hasKey $mgr "maxConcurrentReconciles") (not (kindIs "invalid" $mgr.maxConcurrentReconciles)) }}
 {{-   $maxConcurrentReconciles = $mgr.maxConcurrentReconciles }}
@@ -34,6 +46,10 @@
 {{- $metricsCardinality := "compact" }}
 {{- if and (hasKey $mgr "metricsCardinality") (not (kindIs "invalid" $mgr.metricsCardinality)) (ne (toString $mgr.metricsCardinality) "") }}
 {{-   $metricsCardinality = $mgr.metricsCardinality }}
+{{- end }}
+{{- $omitNodeSlots := false }}
+{{- if and (hasKey $mgr "omitNodeSlotsInStatus") (not (kindIs "invalid" $mgr.omitNodeSlotsInStatus)) $mgr.omitNodeSlotsInStatus }}
+{{-   $omitNodeSlots = true }}
 {{- end }}
 {{- $enableHTTP2 := true }}
 {{- if and (hasKey $mgr "enableHTTP2") (not (kindIs "invalid" $mgr.enableHTTP2)) }}
@@ -49,23 +65,33 @@
 {{-   $shardID = $sharding.shardID | int }}
 {{- end }}
 {{- $shardCount := 1 }}
-{{- if and (hasKey $sharding "shardCount") (not (kindIs "invalid" $sharding.shardCount)) (ne (toString $sharding.shardCount) "") }}
+{{- if $splitControlPlane }}
+{{-   $shardCount = include "workspace.effectiveShardCount" . | int }}
+{{-   $shardingEnabled = true }}
+{{- else if and (hasKey $sharding "shardCount") (not (kindIs "invalid" $sharding.shardCount)) (ne (toString $sharding.shardCount) "") }}
 {{-   $shardCount = $sharding.shardCount | int }}
 {{- end }}
-{{- if and $shardingEnabled (or (lt $shardCount 1) (gt $shardCount 64) (lt $shardID 0) (ge $shardID $shardCount)) }}
+{{- if and $shardingEnabled (not $splitControlPlane) (or (lt $shardCount 1) (gt $shardCount 64) (lt $shardID 0) (ge $shardID $shardCount)) }}
 {{-   fail (printf "manager.sharding requires 1 <= shardCount <= 64 and 0 <= shardID < shardCount (got shardID=%d shardCount=%d)" $shardID $shardCount) }}
 {{- end }}
-{{- $useStatefulSet := and $shardingEnabled (gt $shardCount 1) (ne $effectiveMode "webhook") }}
+{{- $useStatefulSet := or $splitControlPlane (and $shardingEnabled (gt $shardCount 1) (ne $effectiveMode "webhook")) }}
 {{- $zapDevelopment := false }}
 {{- if and (hasKey $mgr "zapDevelopment") (not (kindIs "invalid" $mgr.zapDevelopment)) }}
 {{-   $zapDevelopment = $mgr.zapDevelopment }}
 {{- end }}
+{{- $shardsCfg := (((.Values.topology | default dict).splitControlPlane | default dict).shards | default dict) }}
 {{- $gomemlimit := "440MiB" }}
-{{- if and (hasKey $mgr "gomemlimit") (not (kindIs "invalid" $mgr.gomemlimit)) }}
+{{- if and $splitControlPlane (hasKey $shardsCfg "gomemlimit") (not (kindIs "invalid" $shardsCfg.gomemlimit)) }}
+{{-   $gomemlimit = toString $shardsCfg.gomemlimit }}
+{{- else if and (hasKey $mgr "gomemlimit") (not (kindIs "invalid" $mgr.gomemlimit)) }}
 {{-   $gomemlimit = toString $mgr.gomemlimit }}
 {{- end }}
+{{- $effectiveResources := $mgr.resources }}
+{{- if and $splitControlPlane $shardsCfg.resources }}
+{{-   $effectiveResources = $shardsCfg.resources }}
+{{- end }}
 {{- $registryEnabled := eq (include "workspace.registryEnabled" .) "true" }}
-{{- $registryActive := and $registryEnabled (ne $effectiveMode "webhook") }}
+{{- $registryActive := and $registryEnabled (ne $effectiveMode "webhook") (ne $effectiveMode "global") }}
 {{- $harbor := (.Values.registry | default dict).harbor | default dict }}
 {{- $harborURL := trim (toString ($harbor.url | default "")) }}
 {{- $harborSecret := trim (toString ($harbor.existingSecret | default "")) }}
@@ -84,6 +110,16 @@
 {{- if and (hasKey $harbor "rotationThreshold") (not (kindIs "invalid" $harbor.rotationThreshold)) (ne (toString $harbor.rotationThreshold) "") }}
 {{-   $harborRotationThreshold = $harbor.rotationThreshold }}
 {{- end }}
+{{- $harborQPS := 20 }}
+{{- if and (hasKey $harbor "qps") (not (kindIs "invalid" $harbor.qps)) (ne (toString $harbor.qps) "") }}
+{{-   $harborQPS = $harbor.qps }}
+{{- end }}
+{{- $harborBurst := 40 }}
+{{- if and (hasKey $harbor "burst") (not (kindIs "invalid" $harbor.burst)) (ne (toString $harbor.burst) "") }}
+{{-   $harborBurst = $harbor.burst }}
+{{- end }}
+{{- $harborPullSecretName := include "workspace.registryPullSecretName" . }}
+{{- $harborAdoptLegacy := eq (include "workspace.registryAdoptLegacySecret" .) "true" }}
 {{- if $registryActive }}
 {{-   if eq $harborURL "" }}
 {{-     fail "registry.harbor.url is required when registry.enabled=true" }}
@@ -224,9 +260,7 @@ spec:
         - --metrics-cardinality={{ $metricsCardinality }}
         - --enable-http2={{ $enableHTTP2 }}
         - --zap-devel={{ $zapDevelopment }}
-        {{- if ne $enabledIntegrations "" }}
         - --enabled-integrations={{ $enabledIntegrations }}
-        {{- end }}
         {{- if $useStatefulSet }}
         - --shard-id=$(POD_INDEX)
         - --shard-count={{ $shardCount }}
@@ -240,10 +274,15 @@ spec:
         {{- if not $rpEnabled }}
         - --enable-resourcepool-controller=false
         {{- end }}
+        {{- if $omitNodeSlots }}
+        - --omit-node-slots-in-status=true
+        {{- end }}
         {{- if $managerRunsWebhook }}
         - --enable-webhook
         - --webhook-port={{ $wh.port | default 9443 }}
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
+        - --webhook-kube-api-qps={{ $webhookQPS }}
+        - --webhook-kube-api-burst={{ $webhookBurst }}
         - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
         {{- end }}
         {{- if $registryActive }}
@@ -265,9 +304,18 @@ spec:
         - --harbor-robot-ttl={{ $harbor.robotTTL | default "720h" }}
         - --harbor-rotation-grace-period={{ $harbor.rotationGracePeriod | default "10m" }}
         - --harbor-rotation-threshold={{ $harborRotationThreshold }}
+        - --harbor-pull-secret-name={{ $harborPullSecretName }}
+        {{- if $harborAdoptLegacy }}
+        - --harbor-adopt-legacy-secret=true
+        {{- end }}
+        - --harbor-qps={{ $harborQPS }}
+        - --harbor-burst={{ $harborBurst }}
         {{- end }}
         {{- range ($mgr.args | default list) }}
-        - {{ tpl . $ }}
+        {{-   $rendered := tpl . $ }}
+        {{-   if not (and $splitControlPlane (or (eq $rendered "--leader-elect") (eq $rendered "--leader-elect=true"))) }}
+        - {{ $rendered }}
+        {{-   end }}
         {{- end }}
         # No command: the image's ENTRYPOINT runs the operator. Release images are
         # built by ko (/ko-app/cmd); the Dockerfile image uses /manager.
@@ -329,8 +377,8 @@ spec:
           initialDelaySeconds: 5
           periodSeconds: 10
         resources:
-          {{- if $mgr.resources }}
-          {{- toYaml $mgr.resources | nindent 10 }}
+          {{- if $effectiveResources }}
+          {{- toYaml $effectiveResources | nindent 10 }}
           {{- else }}
           {}
           {{- end }}

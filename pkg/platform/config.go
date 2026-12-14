@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -31,8 +32,10 @@ const (
 	ConfigKey     = "config.yaml"
 	// DefaultNamespace is where the operator and its config live.
 	DefaultNamespace = "workspace-system"
-	// PodSecurityBaseline is the default Pod Security Admission level enforced on workspace namespaces.
-	PodSecurityBaseline = "baseline"
+	// PodSecurityPrivileged, PodSecurityBaseline, and PodSecurityRestricted are valid PSA levels.
+	PodSecurityPrivileged = "privileged"
+	PodSecurityBaseline   = "baseline"
+	PodSecurityRestricted = "restricted"
 	// DefaultGatewayPrefix is the default metadata key prefix for optional gateway integration.
 	DefaultGatewayPrefix = "gateway.scclabs.dev/"
 	// DefaultDedicatedWorkspaceLabel is the default Pod label key identifying dedicated gateway Pods for a Workspace.
@@ -381,9 +384,6 @@ type StorageConfig struct {
 	DefaultTrashRetention string              `json:"defaultTrashRetention,omitempty"`
 	CSIConfigMasks        []CSIConfigMaskRule `json:"csiConfigMasks,omitempty"`
 }
-
-// Storage is an alias for StorageConfig preserved for caller compatibility.
-type Storage = StorageConfig
 
 // IntegrationsConfig toggles optional ecosystem integrations managed by the operator.
 type IntegrationsConfig struct {
@@ -749,12 +749,14 @@ type Config struct {
 	ResourcePool    ResourcePoolConfig    `json:"resourcePool,omitzero"`
 	Lifecycle       LifecycleConfig       `json:"lifecycle,omitzero"`
 
-	netCache      *parsedNetworkCache
-	csiRulesFP    string
-	configHash    uint64
-	hardwareHash  uint64
-	networkHash   uint64
-	sharedResHash uint64
+	netCache         *parsedNetworkCache
+	csiRulesFP       string
+	configHash       uint64
+	hardwareHash     uint64
+	networkHash      uint64
+	sharedResHash    uint64
+	defaultQuotaHash uint64
+	computeHash      uint64
 }
 
 // ConfigHash returns a deterministic 64-bit hash of the full platform configuration.
@@ -774,12 +776,29 @@ func (c *Config) HardwareProbeHash() uint64 {
 	return c.hardwareHash
 }
 
-// NetworkHash returns a deterministic 64-bit hash covering Network, Ingress, and Gateway settings.
+// NetworkHash returns a deterministic 64-bit hash covering Network, Ingress,
+// Gateway, and GatewayAPI integration settings.
 func (c *Config) NetworkHash() uint64 {
 	if c == nil {
 		return 0
 	}
 	return c.networkHash
+}
+
+// DefaultQuotaHash returns a deterministic 64-bit hash covering DefaultQuota and GPU resource names.
+func (c *Config) DefaultQuotaHash() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.defaultQuotaHash
+}
+
+// ComputeHash returns a deterministic 64-bit hash covering platform Compute settings.
+func (c *Config) ComputeHash() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.computeHash
 }
 
 // SharedResourcesHash returns a deterministic 64-bit hash covering SharedResources and CSI masks.
@@ -1190,14 +1209,20 @@ func computeConfigHashes(c *Config, rawData []byte) {
 		ResourcePool  ResourcePoolConfig
 	}{c.GPU, c.InstanceTypes, c.ResourcePool})
 	c.networkHash = hashMarshaled(struct {
-		Network Network
-		Ingress Ingress
-		Gateway Gateway
-	}{c.Network, c.Ingress, c.Gateway})
+		Network    Network
+		Ingress    Ingress
+		Gateway    Gateway
+		GatewayAPI bool
+	}{c.Network, c.Ingress, c.Gateway, c.Integrations.GatewayAPI})
 	c.sharedResHash = hashMarshaled(struct {
 		SharedResources SharedResourcesConfig
 		CSIConfigMasks  []CSIConfigMaskRule
 	}{c.SharedResources, c.Storage.CSIConfigMasks})
+	c.defaultQuotaHash = hashMarshaled(struct {
+		DefaultQuota DefaultQuota
+		GPUResources []string
+	}{c.DefaultQuota, c.GPU.ResourceNames})
+	c.computeHash = hashMarshaled(c.Compute)
 }
 
 func applyHotSpareDefault(c *Config, computeVal, topLevelVal *int32) error {
@@ -1316,6 +1341,9 @@ func applyBaseDefaults(c *Config) {
 }
 
 func validateAllConfigSections(c *Config) error {
+	if err := validateBaseConfigFields(c); err != nil {
+		return err
+	}
 	if err := validateNetworkConfig(&c.Network); err != nil {
 		return err
 	}
@@ -1337,4 +1365,53 @@ func validateAllConfigSections(c *Config) error {
 		return err
 	}
 	return validateResourcePoolConfig(&c.ResourcePool)
+}
+
+func validateBaseConfigFields(c *Config) error {
+	c.NamespacePrefix = strings.TrimSpace(c.NamespacePrefix)
+	if c.NamespacePrefix != "" {
+		// Ensure prefix + "a" produces a valid DNS-1123 label (at most 23 chars so 40-char workspace fits 63).
+		if len(c.NamespacePrefix) > 23 {
+			return fmt.Errorf("namespacePrefix %q exceeds 23 characters", c.NamespacePrefix)
+		}
+		if errs := validation.IsDNS1123Label(c.NamespacePrefix + "a"); len(errs) > 0 {
+			return fmt.Errorf("namespacePrefix %q is not a valid DNS label prefix: %s", c.NamespacePrefix, errs[0])
+		}
+	}
+	if c.Gateway.Namespace != "" {
+		if errs := validation.IsDNS1123Label(strings.TrimSpace(c.Gateway.Namespace)); len(errs) > 0 {
+			return fmt.Errorf("gateway.namespace %q: %s", c.Gateway.Namespace, errs[0])
+		}
+	}
+	for _, level := range []struct {
+		field string
+		val   string
+	}{
+		{"podSecurity.enforce", c.PodSecurity.Enforce},
+		{"podSecurity.audit", c.PodSecurity.Audit},
+		{"podSecurity.warn", c.PodSecurity.Warn},
+	} {
+		switch level.val {
+		case PodSecurityPrivileged, PodSecurityBaseline, PodSecurityRestricted:
+		default:
+			return fmt.Errorf("%s %q must be privileged, baseline, or restricted", level.field, level.val)
+		}
+	}
+	if d := strings.TrimSpace(c.Storage.DefaultTrashRetention); d != "" {
+		parsed, err := time.ParseDuration(d)
+		if err != nil || parsed <= 0 {
+			return fmt.Errorf("storage.defaultTrashRetention %q must be a positive duration", d)
+		}
+	}
+	for i, vr := range c.GPU.VendorRules {
+		if strings.TrimSpace(vr.ResourcePrefix) == "" {
+			return fmt.Errorf("gpu.vendorRules[%d].resourcePrefix is required", i)
+		}
+		if rc := strings.TrimSpace(vr.RuntimeClassName); rc != "" {
+			if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
+				return fmt.Errorf("gpu.vendorRules[%d].runtimeClassName %q: %s", i, rc, errs[0])
+			}
+		}
+	}
+	return nil
 }

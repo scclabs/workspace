@@ -23,8 +23,10 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,13 +44,18 @@ import (
 )
 
 type sharedSourceWatchSets struct {
-	mu         sync.Mutex
-	cmKeys     map[types.NamespacedName]struct{}
-	secretKeys map[types.NamespacedName]struct{}
+	lastCfgHash atomic.Uint64
+	mu          sync.RWMutex
+	cmKeys      map[types.NamespacedName]struct{}
+	secretKeys  map[types.NamespacedName]struct{}
 }
 
 func (w *sharedSourceWatchSets) update(cfg *platform.Config, platformNS string) {
 	if cfg == nil {
+		return
+	}
+	h := cfg.ConfigHash()
+	if h != 0 && w.lastCfgHash.Load() == h {
 		return
 	}
 	cmKeys := make(map[types.NamespacedName]struct{}, len(cfg.SharedResources.ConfigMaps))
@@ -66,20 +73,21 @@ func (w *sharedSourceWatchSets) update(cfg *platform.Config, platformNS string) 
 	w.mu.Lock()
 	w.cmKeys = cmKeys
 	w.secretKeys = secKeys
+	w.lastCfgHash.Store(h)
 	w.mu.Unlock()
 }
 
 func (w *sharedSourceWatchSets) hasConfigMap(ns, name string) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
 	_, ok := w.cmKeys[types.NamespacedName{Namespace: ns, Name: name}]
+	w.mu.RUnlock()
 	return ok
 }
 
 func (w *sharedSourceWatchSets) hasSecret(ns, name string) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
 	_, ok := w.secretKeys[types.NamespacedName{Namespace: ns, Name: name}]
+	w.mu.RUnlock()
 	return ok
 }
 
@@ -264,14 +272,65 @@ func effectiveSecretType(t corev1.SecretType) corev1.SecretType {
 	return t
 }
 
+const sharedSourceNegCacheTTL = 30 * time.Second
+
+type sharedSourceNegEntry struct {
+	err       error
+	expiresAt time.Time
+}
+
+type sharedSourceNegativeCache struct {
+	mu      sync.RWMutex
+	entries map[string]sharedSourceNegEntry
+	sf      singleflight.Group
+}
+
+func (c *sharedSourceNegativeCache) lookup(key string, now time.Time) (error, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.RLock()
+	e, ok := c.entries[key]
+	c.mu.RUnlock()
+	if !ok || !now.Before(e.expiresAt) {
+		return nil, false
+	}
+	return e.err, true
+}
+
+func (c *sharedSourceNegativeCache) store(key string, err error, now time.Time) {
+	if c == nil || err == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]sharedSourceNegEntry, 16)
+	}
+	if len(c.entries) >= 1024 {
+		clear(c.entries)
+	}
+	c.entries[key] = sharedSourceNegEntry{err: err, expiresAt: now.Add(sharedSourceNegCacheTTL)}
+	c.mu.Unlock()
+}
+
+func (c *sharedSourceNegativeCache) invalidateAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
 // sharedResourceSyncer mirrors platform ConfigMaps and shareable Secrets into a
 // target namespace, using cached reads for objects already present in the manager
-// or shared-secret caches (platform ConfigMaps, shareable Secrets, and managed
-// destination Secrets) to avoid uncached API server reads on every reconcile.
+// cache (platform ConfigMaps, shareable Secrets, and managed destination objects)
+// plus singleflight + 30s negative caching for missing external sources (PERF-02).
 type sharedResourceSyncer struct {
 	client            client.Client
 	apiReader         client.Reader
 	sharedSecretCache cache.Cache
+	negCache          *sharedSourceNegativeCache
 	recorder          events.EventRecorder
 	platformNamespace string
 }
@@ -283,26 +342,74 @@ func (s *sharedResourceSyncer) uncachedReader() client.Reader {
 	return s.client
 }
 
-func (s *sharedResourceSyncer) sourceConfigMapReader(srcNS string) client.Reader {
+func (s *sharedResourceSyncer) getSourceConfigMap(
+	ctx context.Context, srcNS, name string, dst *corev1.ConfigMap,
+) error {
+	key := types.NamespacedName{Namespace: srcNS, Name: name}
 	if srcNS == s.platformNamespace {
-		return s.client
+		return s.client.Get(ctx, key, dst)
 	}
-	return s.uncachedReader()
+	negKey := "cm:" + srcNS + "/" + name
+	if err, hit := s.negCache.lookup(negKey, time.Now()); hit {
+		return err
+	}
+	err := s.uncachedReader().Get(ctx, key, dst)
+	if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+		s.negCache.store(negKey, err, time.Now())
+	}
+	return err
 }
 
 func (s *sharedResourceSyncer) getSourceSecret(
 	ctx context.Context, srcNS, name string, dst *corev1.Secret,
 ) error {
 	key := types.NamespacedName{Namespace: srcNS, Name: name}
-	if srcNS == s.platformNamespace && s.sharedSecretCache != nil {
-		err := s.sharedSecretCache.Get(ctx, key, dst)
-		if err == nil || !apierrors.IsNotFound(err) {
+	if srcNS == s.platformNamespace {
+		var cachedErr error
+		if s.sharedSecretCache != nil {
+			cachedErr = s.sharedSecretCache.Get(ctx, key, dst)
+		} else {
+			cachedErr = s.client.Get(ctx, key, dst)
+		}
+		if cachedErr == nil || !apierrors.IsNotFound(cachedErr) {
+			return cachedErr
+		}
+		// Fall through on NotFound (with 30s singleflight negative cache) so
+		// unshared/blocked secrets still emit a clear diagnostic without storming apiserver.
+	}
+	negKey := "sec:" + srcNS + "/" + name
+	now := time.Now()
+	if err, hit := s.negCache.lookup(negKey, now); hit {
+		return err
+	}
+	fetch := func() (*corev1.Secret, error) {
+		fetched := &corev1.Secret{}
+		if err := s.uncachedReader().Get(ctx, key, fetched); err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				s.negCache.store(negKey, err, time.Now())
+			}
+			return nil, err
+		}
+		return fetched, nil
+	}
+	var fetched *corev1.Secret
+	var err error
+	if s.negCache != nil {
+		v, sfErr, _ := s.negCache.sf.Do(negKey, func() (any, error) {
+			return fetch()
+		})
+		if sfErr != nil {
+			return sfErr
+		}
+		fetched = v.(*corev1.Secret)
+	} else {
+		fetched, err = fetch()
+		if err != nil {
 			return err
 		}
-		// Fall through on NotFound so non-shareable secrets still surface a
-		// clear blocked-secret diagnostic instead of looking missing.
 	}
-	return s.uncachedReader().Get(ctx, key, dst)
+	fetched.DeepCopyInto(dst)
+	return nil
 }
 
 func (s *sharedResourceSyncer) syncConfigMaps(
@@ -319,7 +426,7 @@ func (s *sharedResourceSyncer) syncConfigMaps(
 		desired[targetName] = struct{}{}
 		srcNS := ref.EffectiveNamespace(s.platformNamespace)
 		src := &corev1.ConfigMap{}
-		if err := s.sourceConfigMapReader(srcNS).Get(ctx, types.NamespacedName{Namespace: srcNS, Name: ref.Name}, src); err != nil {
+		if err := s.getSourceConfigMap(ctx, srcNS, ref.Name, src); err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 				log.Info("Skipping unavailable shared ConfigMap", "namespace", nsName, "source", srcNS+"/"+ref.Name)
 				recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceMissing, "SyncSharedResource",
@@ -381,11 +488,12 @@ func (s *sharedResourceSyncer) syncSecrets(
 ) (map[string]struct{}, time.Duration, error) {
 	log := logf.FromContext(ctx)
 	desired := make(map[string]struct{}, len(refs))
-	var blockedNames []string
+	var blockedNames, reservedPrefixes []string
 	if cfg != nil {
 		blockedNames = cfg.Security.BlockedSharedSecretNames
+		reservedPrefixes = cfg.Security.ReservedSecretPrefixes
 	}
-	var requeue time.Duration
+	var addPullSecrets, removePullSecrets []string
 
 	for _, ref := range refs {
 		targetName := ref.EffectiveTargetName()
@@ -402,9 +510,9 @@ func (s *sharedResourceSyncer) syncSecrets(
 					"Source Secret %s/%s is unavailable", srcNS, ref.Name)
 				continue
 			}
-			return desired, requeue, fmt.Errorf("get shared Secret %s/%s: %w", srcNS, ref.Name, err)
+			return desired, 0, fmt.Errorf("get shared Secret %s/%s: %w", srcNS, ref.Name, err)
 		}
-		if blockErr := platform.ValidateSharedSecretSource(src, s.platformNamespace, blockedNames...); blockErr != nil {
+		if blockErr := platform.ValidateSharedSecretSourceWithPrefixes(src, s.platformNamespace, blockedNames, reservedPrefixes); blockErr != nil {
 			delete(desired, targetName)
 			log.Info("Blocked unsafe shared Secret",
 				"namespace", nsName, "source", srcNS+"/"+ref.Name, "reason", blockErr.Error())
@@ -433,7 +541,6 @@ func (s *sharedResourceSyncer) syncSecrets(
 				Data:       data,
 			})
 			if apierrors.IsAlreadyExists(createErr) {
-				// An unmanaged Secret with the same name exists outside the managed-by cache.
 				log.Info("Skipping shared Secret conflict with unmanaged object",
 					"namespace", nsName, "secret", targetName)
 				recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceConflict, "SyncSharedResource",
@@ -441,10 +548,10 @@ func (s *sharedResourceSyncer) syncSecrets(
 				continue
 			}
 			if createErr != nil {
-				return desired, requeue, fmt.Errorf("create shared Secret %s/%s: %w", nsName, targetName, createErr)
+				return desired, 0, fmt.Errorf("create shared Secret %s/%s: %w", nsName, targetName, createErr)
 			}
 		case err != nil:
-			return desired, requeue, err
+			return desired, 0, err
 		case !isSyncManagedSharedResource(existing.Labels, wsName):
 			log.Info("Skipping shared Secret conflict with unmanaged object",
 				"namespace", nsName, "secret", targetName)
@@ -455,36 +562,34 @@ func (s *sharedResourceSyncer) syncSecrets(
 			wasAttached = existing.Annotations[annotationSharedAttachPullSecret] == valueTrue
 			if effectiveSecretType(existing.Type) != secType {
 				if delErr := client.IgnoreNotFound(s.client.Delete(ctx, existing)); delErr != nil {
-					return desired, requeue, delErr
+					return desired, 0, delErr
 				}
 				if createErr := s.client.Create(ctx, &corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: targetName, Namespace: nsName, Labels: lbls, Annotations: anns},
 					Type:       secType,
 					Data:       data,
 				}); createErr != nil {
-					return desired, requeue, fmt.Errorf("recreate shared Secret %s/%s: %w", nsName, targetName, createErr)
+					return desired, 0, fmt.Errorf("recreate shared Secret %s/%s: %w", nsName, targetName, createErr)
 				}
 			} else if !maps.Equal(existing.Labels, lbls) || !maps.Equal(existing.Annotations, anns) || !byteMapEqual(existing.Data, data) {
 				existing.Labels = lbls
 				existing.Annotations = anns
 				existing.Data = data
 				if updErr := s.client.Update(ctx, existing); updErr != nil {
-					return desired, requeue, fmt.Errorf("update shared Secret %s/%s: %w", nsName, targetName, updErr)
+					return desired, 0, fmt.Errorf("update shared Secret %s/%s: %w", nsName, targetName, updErr)
 				}
 			}
 		}
 
 		if ref.AttachImagePullSecret {
-			saReq, saErr := ensureDefaultSAPullSecret(ctx, s.client, s.client, nsName, targetName)
-			if saErr != nil {
-				return desired, requeue, fmt.Errorf("attach shared imagePullSecret %s/%s: %w", nsName, targetName, saErr)
-			}
-			requeue = minPositiveDuration(requeue, saReq)
+			addPullSecrets = append(addPullSecrets, targetName)
 		} else if wasAttached {
-			if rmErr := removeDefaultSAPullSecret(ctx, s.client, s.client, nsName, targetName); rmErr != nil {
-				return desired, requeue, fmt.Errorf("detach shared imagePullSecret %s/%s: %w", nsName, targetName, rmErr)
-			}
+			removePullSecrets = append(removePullSecrets, targetName)
 		}
+	}
+	requeue, saErr := syncDefaultSAPullSecrets(ctx, s.client, s.uncachedReader(), nsName, addPullSecrets, removePullSecrets)
+	if saErr != nil {
+		return desired, 0, fmt.Errorf("sync shared imagePullSecrets on default ServiceAccount in %s: %w", nsName, saErr)
 	}
 	return desired, requeue, nil
 }
@@ -534,6 +639,8 @@ func (s *sharedResourceSyncer) pruneSecrets(
 	if err := s.client.List(ctx, secList, client.InNamespace(nsName), match); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
+	var toDetach []string
+	var toDelete []*corev1.Secret
 	for i := range secList.Items {
 		sec := &secList.Items[i]
 		if !isSyncManagedSharedResource(sec.Labels, wsName) {
@@ -543,10 +650,16 @@ func (s *sharedResourceSyncer) pruneSecrets(
 			continue
 		}
 		if sec.Annotations[annotationSharedAttachPullSecret] == valueTrue {
-			if err := removeDefaultSAPullSecret(ctx, s.client, s.client, nsName, sec.Name); err != nil {
-				return err
-			}
+			toDetach = append(toDetach, sec.Name)
 		}
+		toDelete = append(toDelete, sec)
+	}
+	if len(toDetach) > 0 {
+		if _, err := syncDefaultSAPullSecrets(ctx, s.client, s.uncachedReader(), nsName, nil, toDetach); err != nil {
+			return err
+		}
+	}
+	for _, sec := range toDelete {
 		if err := client.IgnoreNotFound(s.client.Delete(ctx, sec)); err != nil {
 			return err
 		}
@@ -566,6 +679,7 @@ func (r *WorkspaceReconciler) sharedSyncer() sharedResourceSyncer {
 		client:            r.Client,
 		apiReader:         r.APIReader,
 		sharedSecretCache: r.SharedSecretCache,
+		negCache:          &r.sharedNegCache,
 		recorder:          r.Recorder,
 		platformNamespace: r.platformNamespace(),
 	}

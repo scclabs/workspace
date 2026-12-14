@@ -229,7 +229,14 @@ func (s *Service) ComputeDryRun(ctx context.Context, opts DryRunOptions) (*DryRu
 		return dryRunFallbackClusterScopedKinds[gvk.Kind]
 	}
 
-	docs, err := readManifestDocumentsWithScope(path, opts.Namespace, isClusterScoped)
+	defaultNS := strings.TrimSpace(opts.Namespace)
+	if defaultNS == "" && s.Clients != nil {
+		defaultNS = strings.TrimSpace(s.Clients.DefaultNamespace)
+	}
+	if defaultNS == "" {
+		defaultNS = metav1.NamespaceDefault
+	}
+	docs, err := readManifestDocumentsWithScope(path, defaultNS, isClusterScoped)
 	if err != nil {
 		return nil, err
 	}

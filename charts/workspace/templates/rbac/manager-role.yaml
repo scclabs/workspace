@@ -1,14 +1,20 @@
-{{- $ws := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
-{{- $rp := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
-{{- $net := eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true" }}
-{{- $quota := eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true" }}
-{{- $queue := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" }}
-{{- $sync := eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true" }}
+{{- $mode := include "workspace.managerMode" . }}
+{{- $webhookOnly := eq $mode "webhook" }}
+{{- $ws := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") }}
+{{- $rp := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true") }}
+{{- $net := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true") }}
+{{- $quota := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true") }}
+{{- $queue := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true") }}
+{{- $sync := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true") }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $dedicatedWebhook := eq (include "workspace.webhookDedicated" .) "true" }}
+{{- $managerNeedsWebhook := and $webhook (not $dedicatedWebhook) }}
 {{- $syncSecrets := eq (include "workspace.syncSecretsEnabled" .) "true" }}
 {{- $registry := eq (include "workspace.registryEnabled" .) "true" }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
+{{- $cilium := eq (include "workspace.ciliumRBACEnabled" .) "true" }}
+{{- $multus := eq (include "workspace.multusRBACEnabled" .) "true" }}
 {{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
@@ -55,7 +61,7 @@ rules:
   verbs:
   - create
   - patch
-{{- if or $ws $rp $net $quota $queue $sync $webhook }}
+{{- if or $ws $rp $net $quota $queue $sync $managerNeedsWebhook }}
 - apiGroups:
   - ""
   resources:
@@ -65,16 +71,17 @@ rules:
   - list
   - watch
 {{- end }}
-{{- if or $ws $rp $queue (and $webhook $csiMasks) }}
+{{- if or $ws $rp $queue (and $managerNeedsWebhook $csiMasks) }}
 - apiGroups:
   - ""
   resources:
   {{- if or $ws $rp $queue }}
   - pods
   {{- end }}
-  {{- if and $webhook $csiMasks }}
-  # Pod/workload webhooks resolve PVC-backed volumes when CSI config masks are configured.
+  {{- if and $managerNeedsWebhook $csiMasks }}
+  # Pod/workload webhooks resolve PVC/PV-backed volumes when CSI config masks are configured.
   - persistentvolumeclaims
+  - persistentvolumes
   {{- end }}
   verbs:
   - get
@@ -99,7 +106,7 @@ rules:
   - patch
   - update
   - watch
-{{- else if $webhook }}
+{{- else if $managerNeedsWebhook }}
 # Admission webhooks inspect namespace compute ResourceQuotas for Optional guardrails.
 - apiGroups:
   - ""
@@ -139,7 +146,7 @@ rules:
   - patch
   - update
   - watch
-{{- else if $webhook }}
+{{- else if $managerNeedsWebhook }}
 # Admission webhooks watch Secret metadata (PartialObjectMetadata) for platform-secret guards; zero write verbs.
 - apiGroups:
   - ""
@@ -179,7 +186,7 @@ rules:
   - update
   {{- end }}
 {{- end }}
-{{- if $webhook }}
+{{- if $managerNeedsWebhook }}
 - apiGroups:
   - apps
   resources:
@@ -255,6 +262,7 @@ rules:
 {{- end }}
 {{- end }}
 {{- if $net }}
+{{- if $cilium }}
 - apiGroups:
   - cilium.io
   resources:
@@ -267,6 +275,8 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
+{{- if $multus }}
 - apiGroups:
   - k8s.cni.cncf.io
   resources:
@@ -279,6 +289,7 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
 - apiGroups:
   - networking.k8s.io
   resources:
@@ -352,7 +363,7 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if or $rp $queue $webhook }}
+{{- if or $rp $queue $managerNeedsWebhook }}
 - apiGroups:
   - scheduling.k8s.io
   resources:
@@ -361,10 +372,12 @@ rules:
   - get
   - list
   - watch
+  {{- if or $rp $queue }}
   - create
   - patch
+  {{- end }}
 {{- end }}
-{{- if or $ws $quota $webhook }}
+{{- if or $ws $quota $managerNeedsWebhook }}
 - apiGroups:
   - storage.k8s.io
   resources:
@@ -387,7 +400,7 @@ rules:
 {{- $crdFin = append $crdFin "resourcepools/finalizers" }}
 {{- $crdStatus = append $crdStatus "resourcepools/status" }}
 {{- end }}
-{{- if and (or $rp $webhook) (not $ws) }}
+{{- if and (or $rp $managerNeedsWebhook) (not $ws) }}
 # ResourcePool / Cohort projection and admission webhooks watch Workspaces read-only.
 - apiGroups:
   - workspace.scclabs.dev
@@ -398,7 +411,7 @@ rules:
   - list
   - watch
 {{- end }}
-{{- if and (or $ws $queue $webhook) (not $rp) }}
+{{- if and (or $ws $queue $managerNeedsWebhook) (not $rp) }}
 # Webhook / queue reconciler reads InstanceTypes and ResourcePools.
 - apiGroups:
   - workspace.scclabs.dev
@@ -448,7 +461,7 @@ rules:
   - patch
   - update
 {{- end }}
-{{- if or $ws $webhook }}
+{{- if or $ws $managerNeedsWebhook }}
 # WorkspaceReconciler and WorkspaceMutatingWebhook read WorkspaceTemplate catalog definitions.
 - apiGroups:
   - workspace.scclabs.dev
@@ -473,6 +486,57 @@ rules:
   - patch
   - update
   - watch
+{{- end }}
+{{- if and $rp (not $ws) }}
+---
+# Namespace-scoped Role allowing global/ResourcePool controller to publish the
+# workspace-hardware-catalog ConfigMap in the release namespace without cluster-wide ConfigMap writes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "hardware-catalog-publisher" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  resourceNames:
+  - workspace-hardware-catalog
+  verbs:
+  - get
+  - update
+  - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "hardware-catalog-publisher" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "workspace.resourceName" (dict "suffix" "hardware-catalog-publisher" "context" $) }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "workspace.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
 {{- end }}
 {{- if and (not $syncSecrets) (not (and $registry $ws)) (or $ws $sync) }}
 ---

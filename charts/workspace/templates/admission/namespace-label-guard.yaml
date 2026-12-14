@@ -30,7 +30,8 @@ spec:
       resources: ["namespaces"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingNamespaceCEL" . }}
   - name: not-manager-sa
     expression: "request.userInfo.username != {{ $managerSACEL }}"
   - name: not-cluster-admin-group

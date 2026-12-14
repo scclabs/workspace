@@ -5,7 +5,10 @@
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- $cniPrefixesCEL := include "workspace.cniAnnotationPrefixesCEL" . }}
 {{- $blockedSecretsCEL := include "workspace.blockedPodSecretNamesCEL" . }}
+{{- $platformCertSecretsCEL := include "workspace.platformCertSecretNamesCEL" . }}
 {{- $reservedSecretPrefixesCEL := include "workspace.reservedSecretPrefixesCEL" . }}
+{{- $reservedSecretSuffixesCEL := include "workspace.reservedSecretSuffixesCEL" . }}
+{{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
@@ -36,7 +39,8 @@ spec:
       resources: ["devboxes"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -91,13 +95,17 @@ spec:
           object.metadata.labels[?'workspace.scclabs.dev/workload-role'].orValue('') == 'helper' ||
           object.metadata.labels.exists(k,
             [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) ||
-            k.startsWith('security.workspace.scclabs.dev/') ||
-            k.startsWith('gateway.scclabs.dev/')))) &&
+            k.startsWith('security.workspace.scclabs.dev/')
+            {{- if $protectedMetaPrefixesCEL }} ||
+            [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p))
+            {{- end }}))) &&
         !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
           [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) ||
-          k.startsWith('security.workspace.scclabs.dev/') ||
-          k.startsWith('gateway.scclabs.dev/'))))
-    message: "helper workload-role and CNI/security.workspace.scclabs.dev/*/gateway.scclabs.dev/* metadata cannot be set on DevBoxes by tenant callers"
+          k.startsWith('security.workspace.scclabs.dev/')
+          {{- if $protectedMetaPrefixesCEL }} ||
+          [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p))
+          {{- end }})))
+    message: "helper workload-role and CNI/security.workspace.scclabs.dev/* protected platform metadata cannot be set on DevBoxes by tenant callers"
     reason: Forbidden
   {{- if ne $adm.forbidDevBoxExplicitResources false }}
   - expression: "variables.instanceTypeOptional || !variables.hasResources || (!variables.isCreate && variables.hadResources)"
@@ -135,7 +143,8 @@ spec:
       resources: ["devboxes"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -187,17 +196,59 @@ spec:
     message: "DevBox spec.resources cannot request MIG or RDMA extended device resources"
     reason: Forbidden
   - expression: >-
-      !has(dyn(object.spec).extraVolumes) || dyn(object.spec).extraVolumes.all(v,
+      (!has(dyn(object.spec).extraVolumes) || dyn(object.spec).extraVolumes.all(v,
         !has(v.hostPath) &&
-        !(has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || v.secret.secretName.endsWith('-webhook-server-cert') || v.secret.secretName.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) &&
+        !(has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, v.secret.secretName.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) &&
         !(has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
-          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || s.secret.name.endsWith('-webhook-server-cert') || s.secret.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))
-    message: "DevBox spec.extraVolumes cannot use hostPath or reference reserved/platform certificate Secrets"
+          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, s.secret.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) &&
+      (!has(dyn(object.spec).volumes) || dyn(object.spec).volumes.all(v,
+        !has(v.hostPath) &&
+        !(has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, v.secret.secretName.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) &&
+        !(has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
+          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, s.secret.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) &&
+      (!has(dyn(object.spec).imagePullSecrets) || dyn(object.spec).imagePullSecrets.all(ips,
+        !(has(ips.name) && (ips.name in [{{ $platformCertSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, ips.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ips.name.startsWith(p)){{- end }}))))
+    message: "DevBox spec.extraVolumes, spec.volumes, and spec.imagePullSecrets cannot use hostPath or reference reserved/platform certificate Secrets"
+    reason: Forbidden
+  # SEC-09: Block confused-deputy Pod hardening bypass fields on DevBox CRs.
+  - expression: >-
+      !(has(dyn(object.spec).hostNetwork) && dyn(object.spec).hostNetwork == true) &&
+      !(has(dyn(object.spec).hostPID) && dyn(object.spec).hostPID == true) &&
+      !(has(dyn(object.spec).hostIPC) && dyn(object.spec).hostIPC == true) &&
+      (!has(dyn(object.spec).nodeName) || dyn(object.spec).nodeName == '') &&
+      !(has(dyn(object.spec).securityContext) && has(dyn(object.spec).securityContext.privileged) && dyn(object.spec).securityContext.privileged == true) &&
+      !(has(dyn(object.spec).securityContext) && has(dyn(object.spec).securityContext.allowPrivilegeEscalation) && dyn(object.spec).securityContext.allowPrivilegeEscalation == true) &&
+      (!has(dyn(object.spec).ports) || dyn(object.spec).ports.all(p, !(has(p.hostPort) && p.hostPort != 0))) &&
+      (!has(dyn(object.spec).env) || dyn(object.spec).env.all(e,
+        !(has(e.name) && e.name in [
+          'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
+          'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
+          'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
+        ]) &&
+        !(has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) &&
+          (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, e.valueFrom.secretKeyRef.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }})))) &&
+      (!has(dyn(object.spec).envFrom) || dyn(object.spec).envFrom.all(ef,
+        !(has(ef.secretRef) && has(ef.secretRef.name) &&
+          (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, ef.secretRef.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})) &&
+        !(has(ef.prefix) && ef.prefix != '' && [
+          'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
+          'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
+          'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
+        ].exists(k, k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND')))))
+    message: "DevBox spec cannot set hostNetwork/hostPID/hostIPC, nodeName, privileged/allowPrivilegeEscalation, hostPort, forbidden accelerator env vars, or reserved Secret env refs"
     reason: Forbidden
   {{- if $overlayNRI }}
+  # BUG-17: On UPDATE allow unchanged overlay.nri.scclabs.dev/* annotations already present on oldObject.
   - expression: >-
-      !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/')))
-    message: "overlay.nri.scclabs.dev/* annotations cannot be set on DevBoxes by tenant callers"
+      (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        !k.startsWith('overlay.nri.scclabs.dev/') ||
+        (!variables.isCreate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
+         oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+      (variables.isCreate || !has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+        !k.startsWith('overlay.nri.scclabs.dev/') ||
+        (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
+         object.metadata.annotations[k] == oldObject.metadata.annotations[k])))
+    message: "overlay.nri.scclabs.dev/* annotations cannot be added, modified, or removed on DevBoxes by tenant callers"
     reason: Forbidden
   {{- end }}
 ---

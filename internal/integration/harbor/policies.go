@@ -92,8 +92,10 @@ func (c *Client) SyncProjectPolicies(
 	policies ProjectPolicies,
 ) error {
 	if policies.AutoScan != nil {
-		if err := c.syncAutoScan(ctx, projectName, *policies.AutoScan); err != nil {
-			return err
+		if policies.CurrentAutoScan == nil || *policies.CurrentAutoScan != *policies.AutoScan {
+			if err := c.syncAutoScan(ctx, projectName, *policies.AutoScan); err != nil {
+				return err
+			}
 		}
 	}
 	if policies.ImmutableTagPatterns != nil {
@@ -101,8 +103,8 @@ func (c *Client) SyncProjectPolicies(
 			return err
 		}
 	}
-	if policies.TagRetention != nil {
-		if err := c.syncTagRetention(ctx, projectID, projectName, policies.TagRetention); err != nil {
+	if policies.TagRetention != nil || policies.ClearTagRetention {
+		if err := c.syncTagRetention(ctx, projectID, projectName, policies.TagRetention, policies.CurrentRetentionID); err != nil {
 			return err
 		}
 	}
@@ -150,10 +152,39 @@ func (c *Client) listImmutableTagRules(ctx context.Context, basePath, projectNam
 		}
 		existing = append(existing, pageItems...)
 		if len(pageItems) < robotListPageSize {
-			break
+			return existing, nil
 		}
 	}
-	return existing, nil
+	return nil, fmt.Errorf("harbor immutable tag rules for %s exceeded %d pages", projectName, maxRobotListPages)
+}
+
+const (
+	decorationMatches     = "matches"
+	decorationRepoMatches = "repoMatches"
+)
+
+func isManagedImmutableTagRule(r immutableTagRule) bool {
+	if r.Disabled || len(r.TagSelectors) != 1 {
+		return false
+	}
+	if r.Action != "" && r.Action != "immutable" {
+		return false
+	}
+	if r.Template != "" && r.Template != "immutable_template" {
+		return false
+	}
+	ts := r.TagSelectors[0]
+	if ts.Decoration != "" && ts.Decoration != decorationMatches {
+		return false
+	}
+	if len(r.ScopeSelectors) > 0 {
+		repos, ok := r.ScopeSelectors["repository"]
+		if !ok || len(repos) != 1 || repos[0].Pattern != "**" ||
+			(repos[0].Decoration != "" && repos[0].Decoration != decorationRepoMatches) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) syncImmutableTags(ctx context.Context, projectName string, patterns []string) error {
@@ -173,7 +204,7 @@ func (c *Client) syncImmutableTags(ctx context.Context, projectName string, patt
 	}
 	have := make(map[string]bool, len(existing))
 	for _, r := range existing {
-		if r.Disabled || len(r.TagSelectors) != 1 {
+		if !isManagedImmutableTagRule(r) {
 			continue
 		}
 		pat := r.TagSelectors[0].Pattern
@@ -202,13 +233,13 @@ func (c *Client) syncImmutableTags(ctx context.Context, projectName string, patt
 			Template: "immutable_template",
 			TagSelectors: []immutableSelector{{
 				Kind:       harborSelectorKind,
-				Decoration: "matches",
+				Decoration: decorationMatches,
 				Pattern:    pat,
 			}},
 			ScopeSelectors: map[string][]immutableSelector{
 				"repository": {{
 					Kind:       harborSelectorKind,
-					Decoration: "repoMatches",
+					Decoration: decorationRepoMatches,
 					Pattern:    "**",
 				}},
 			},
@@ -232,47 +263,64 @@ func (c *Client) syncTagRetention(
 	projectID int64,
 	projectName string,
 	pol *TagRetentionPolicy,
+	knownRetentionID *int64,
 ) error {
 	var rules []retentionRule
-	tagSelector := immutableSelector{
-		Kind:       harborSelectorKind,
-		Decoration: "matches",
-		Pattern:    "**",
-	}
-	if excl := strings.TrimSpace(pol.ExcludeTagPattern); excl != "" {
-		tagSelector = immutableSelector{
+	if pol != nil {
+		tagSelector := immutableSelector{
 			Kind:       harborSelectorKind,
-			Decoration: "excludes",
-			Pattern:    excl,
+			Decoration: "matches",
+			Pattern:    "**",
+		}
+		if excl := strings.TrimSpace(pol.ExcludeTagPattern); excl != "" {
+			tagSelector = immutableSelector{
+				Kind:       harborSelectorKind,
+				Decoration: "excludes",
+				Pattern:    excl,
+			}
+		}
+		repoScope := map[string][]immutableSelector{
+			"repository": {{
+				Kind:       harborSelectorKind,
+				Decoration: "repoMatches",
+				Pattern:    "**",
+			}},
+		}
+		if pol.KeepLastCount != nil && *pol.KeepLastCount > 0 {
+			rules = append(rules, retentionRule{
+				Action:         "retain",
+				Template:       "latestPushedK",
+				Params:         map[string]any{"latestPushedK": *pol.KeepLastCount},
+				TagSelectors:   []immutableSelector{tagSelector},
+				ScopeSelectors: repoScope,
+			})
+		}
+		if pol.KeepDays != nil && *pol.KeepDays > 0 {
+			rules = append(rules, retentionRule{
+				Action:         "retain",
+				Template:       "nDaysSinceLastPush",
+				Params:         map[string]any{"nDaysSinceLastPush": *pol.KeepDays},
+				TagSelectors:   []immutableSelector{tagSelector},
+				ScopeSelectors: repoScope,
+			})
 		}
 	}
-	repoScope := map[string][]immutableSelector{
-		"repository": {{
-			Kind:       harborSelectorKind,
-			Decoration: "repoMatches",
-			Pattern:    "**",
-		}},
-	}
-	if pol.KeepLastCount != nil && *pol.KeepLastCount > 0 {
-		rules = append(rules, retentionRule{
-			Action:         "retain",
-			Template:       "latestPushedK",
-			Params:         map[string]any{"latestPushedK": *pol.KeepLastCount},
-			TagSelectors:   []immutableSelector{tagSelector},
-			ScopeSelectors: repoScope,
-		})
-	}
-	if pol.KeepDays != nil && *pol.KeepDays > 0 {
-		rules = append(rules, retentionRule{
-			Action:         "retain",
-			Template:       "nDaysSinceLastPush",
-			Params:         map[string]any{"nDaysSinceLastPush": *pol.KeepDays},
-			TagSelectors:   []immutableSelector{tagSelector},
-			ScopeSelectors: repoScope,
-		})
+
+	var retentionID int64
+	var err error
+	if knownRetentionID != nil {
+		retentionID = *knownRetentionID
+	} else {
+		retentionID, err = c.projectRetentionID(ctx, projectName)
+		if err != nil {
+			return err
+		}
 	}
 	if len(rules) == 0 {
-		return nil
+		if retentionID <= 0 {
+			return nil
+		}
+		return c.deleteRetentionPolicy(ctx, retentionID, projectName)
 	}
 	schedule := strings.TrimSpace(pol.Schedule)
 	if schedule == "" {
@@ -291,13 +339,12 @@ func (c *Client) syncTagRetention(
 		},
 	}
 
-	retentionID, err := c.projectRetentionID(ctx, projectName)
-	if err != nil {
-		return err
-	}
 	if retentionID > 0 {
 		payload.ID = retentionID
 		path := fmt.Sprintf("/api/v2.0/retentions/%d", retentionID)
+		if existing, ok, gerr := c.getRetentionPolicy(ctx, path); gerr == nil && ok && retentionPolicyEqual(existing, payload) {
+			return nil
+		}
 		st, body, perr := c.doJSON(ctx, http.MethodPut, path, payload)
 		if perr != nil {
 			return fmt.Errorf("update harbor retention policy %d for %s: %w", retentionID, projectName, perr)
@@ -321,6 +368,52 @@ func (c *Client) syncTagRetention(
 		)
 	}
 	return nil
+}
+
+func (c *Client) deleteRetentionPolicy(ctx context.Context, retentionID int64, projectName string) error {
+	path := fmt.Sprintf("/api/v2.0/retentions/%d", retentionID)
+	st, body, err := c.doJSON(ctx, http.MethodDelete, path, nil)
+	if err != nil {
+		return fmt.Errorf("delete harbor retention policy %d for %s: %w", retentionID, projectName, err)
+	}
+	if st != http.StatusOK && st != http.StatusNoContent && st != http.StatusNotFound {
+		return fmt.Errorf(
+			"delete harbor retention policy %d for %s: status %d: %s",
+			retentionID, projectName, st, sanitizeErrorBody(body),
+		)
+	}
+	return nil
+}
+
+func (c *Client) getRetentionPolicy(ctx context.Context, path string) (retentionPolicy, bool, error) {
+	st, body, err := c.doJSON(ctx, http.MethodGet, path, nil)
+	if err != nil || st != http.StatusOK {
+		return retentionPolicy{}, false, err
+	}
+	var cur retentionPolicy
+	if err := json.Unmarshal(body, &cur); err != nil {
+		return retentionPolicy{}, false, err
+	}
+	return cur, true, nil
+}
+
+func retentionPolicyEqual(a, b retentionPolicy) bool {
+	if a.Algorithm != b.Algorithm || a.Trigger.Kind != b.Trigger.Kind ||
+		a.Trigger.Settings["cron"] != b.Trigger.Settings["cron"] || len(a.Rules) != len(b.Rules) {
+		return false
+	}
+	for i := range a.Rules {
+		ra, rb := a.Rules[i], b.Rules[i]
+		if ra.Disabled != rb.Disabled || ra.Action != rb.Action || ra.Template != rb.Template {
+			return false
+		}
+		if fmt.Sprint(ra.Params) != fmt.Sprint(rb.Params) ||
+			fmt.Sprint(ra.TagSelectors) != fmt.Sprint(rb.TagSelectors) ||
+			fmt.Sprint(ra.ScopeSelectors) != fmt.Sprint(rb.ScopeSelectors) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) projectRetentionID(ctx context.Context, projectName string) (int64, error) {

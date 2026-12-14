@@ -1,22 +1,12 @@
 #!/usr/bin/env bash
-# Cross-artifact consistency gate.
+# Cross-artifact consistency gate (14 CI-blocking gates).
 #
-# Verifies that the Helm chart, generated CRD manifests, Prometheus metrics,
-# Go dependencies, samples, and user-facing docs have not drifted apart.
-# Designed to run in CI and locally:
+# Verifies that the Helm chart, generated CRD/RBAC manifests, Prometheus metrics,
+# Go package boundaries, CLI flags, platform Config schema, samples, and docs
+# have not drifted apart.
 #
+# Usage:
 #   ./hack/verify-consistency.sh
-#
-# Checks:
-#   1. CRD parity (config/crd/bases <-> charts/workspace/templates/crd).
-#   2. Chart version == appVersion == internal/cli/ws/version.go default Version.
-#   3. Bidirectional Prometheus metric parity (pkg/metrics/metrics.go <->
-#      docs/operations.md <-> charts/workspace/templates/prometheus/prometheus-rules.yaml).
-#   4. Zero forbidden legacy terms in README.md, docs/, charts/, config/.
-#   5. Zero Go stdlib "sort" imports (use "slices").
-#   6. Zero controller-runtime dependency in ./cmd/kubectl-ws and ./pkg/access.
-#   7. config/samples/kustomization.yaml includes all 4 CRD samples.
-#   8. Zero sibling/third-party hardcoding in default helm template render.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -128,9 +118,9 @@ else
 fi
 
 # 3. Metric documentation & alert rules parity --------------------------------
-section "3. Prometheus metrics (pkg/metrics/metrics.go <-> docs/operations.md <-> prometheus-rules.yaml)"
+section "3. Prometheus metrics (internal/metrics/metrics.go <-> docs/operations.md <-> prometheus-rules.yaml)"
 
-metrics_file="pkg/metrics/metrics.go"
+metrics_file="internal/metrics/metrics.go"
 operations_doc="docs/operations.md"
 prom_rules="charts/workspace/templates/prometheus/prometheus-rules.yaml"
 if [ ! -f "$metrics_file" ]; then
@@ -196,7 +186,7 @@ fi
 # 4. Forbidden legacy terms ---------------------------------------------------
 section "4. Forbidden legacy terms in README.md, docs/, charts/, config/"
 
-legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|adopt-legacy|tidal-draining'
+legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|harbor-allow-insecure-http|adopt-legacy-namespace|tidal-draining|globalEgressAllowNamespaces'
 if grep -rnE "$legacy_pattern" README.md docs/ charts/ config/ \
   --exclude='implementation-plan.md' >"$tmp_dir/legacy-terms.txt" 2>/dev/null; then
   fail "forbidden legacy term(s) found:"
@@ -265,7 +255,7 @@ section "8. Zero sibling/third-party hardcoding in default helm template render"
 
 if command -v helm >/dev/null 2>&1; then
   helm template workspace charts/workspace --namespace workspace-system --set crd.enabled=false >"$tmp_dir/default-render.yaml"
-  coupling_pattern='imgbuild|observability|obs\.scclabs\.dev|devbox|spiderpool|ipam\.spidernet\.io'
+  coupling_pattern='imgbuild|observability|obs\.scclabs\.dev|devbox|spiderpool|ipam\.spidernet\.io|ciliumnetworkpolicies|multi-networkpolicies|workspace\.scclabs\.dev/build-for|gateway\.scclabs\.dev/'
   if grep -niE "$coupling_pattern" "$tmp_dir/default-render.yaml" >"$tmp_dir/coupling-leaks.txt"; then
     fail "default helm template render leaked sibling/third-party hardcoding:"
     head -n 30 "$tmp_dir/coupling-leaks.txt" | sed 's/^/        /' >&2
@@ -276,10 +266,176 @@ else
   fail "helm binary not found in PATH"
 fi
 
+# 9. Go source legacy scan & pkg/ -> internal/ import boundary ----------------
+section "9. Go source legacy scan and pkg/ -> internal/ boundary"
+
+if grep -rnE '\b(NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper)s?\b' \
+  --include='*.go' --exclude='*_test.go' api/ cmd/ internal/ pkg/ >"$tmp_dir/go-legacy.txt" 2>/dev/null; then
+  fail "legacy CRD/reconciler identifier found in production Go source:"
+  sed 's/^/        /' "$tmp_dir/go-legacy.txt" >&2
+else
+  pass "no legacy CRD/reconciler identifiers in production Go source"
+fi
+
+if command -v go >/dev/null 2>&1; then
+  if go list -f '{{.ImportPath}} -> {{.Imports}}' ./pkg/... 2>"$tmp_dir/pkg-imports.err" | grep -E 'github\.com/scclabs/workspace/internal/' >"$tmp_dir/pkg-internal.txt"; then
+    fail "public ./pkg/... package imports ./internal/...:"
+    sed 's/^/        /' "$tmp_dir/pkg-internal.txt" >&2
+  elif [ -s "$tmp_dir/pkg-imports.err" ]; then
+    fail "go list ./pkg/... failed:"
+    sed 's/^/        /' "$tmp_dir/pkg-imports.err" >&2
+  else
+    pass "zero ./pkg/... imports of ./internal/..."
+  fi
+fi
+
+# 10. Manager CLI flags parity (cmd/main.go -> docs/deployment.md) ------------
+section "10. Manager CLI flags parity (cmd/main.go -> docs/deployment.md)"
+
+if [ ! -f "cmd/main.go" ] || [ ! -f "docs/deployment.md" ]; then
+  fail "missing cmd/main.go or docs/deployment.md"
+else
+  grep -oE 'flag\.[A-Za-z0-9]+Var\([^,]+,[[:space:]]*"[a-z0-9-]+"' cmd/main.go \
+    | sed -E 's/.*"([a-z0-9-]+)"/\1/' \
+    | sort -u >"$tmp_dir/main-flags.txt" || true
+  missing_flags=0
+  while IFS= read -r fl; do
+    [ -n "$fl" ] || continue
+    # Skip grouped short cert suffix flags documented concisely as --webhook-cert-path / -name / -key
+    case "$fl" in
+      webhook-cert-name|webhook-cert-key|metrics-cert-name|metrics-cert-key) continue ;;
+    esac
+    if ! grep -Fq -- "--${fl}" docs/deployment.md; then
+      fail "manager flag --${fl} in cmd/main.go is missing from docs/deployment.md"
+      missing_flags=$((missing_flags + 1))
+    fi
+  done <"$tmp_dir/main-flags.txt"
+  if [ "$missing_flags" -eq 0 ]; then
+    pass "all manager flags in cmd/main.go are documented in docs/deployment.md"
+  fi
+fi
+
+# 11. platform.Config schema keys <-> docs/deployment.md ----------------------
+section "11. platform.Config schema keys <-> docs/deployment.md"
+
+if [ ! -f "pkg/platform/config.go" ] || [ ! -f "docs/deployment.md" ]; then
+  fail "missing pkg/platform/config.go or docs/deployment.md"
+else
+  missing_keys=0
+  for key in \
+    namespacePrefix \
+    globalIngressAllowNamespaces \
+    reservedSecretNames \
+    reservedSecretPrefixes \
+    exemptNamespaceSuffixes \
+    blockedSharedSecretNames \
+    vendorRules \
+    allowedAnnotationPrefixes \
+    forbiddenAnnotationKeys \
+    csiConfigMasks \
+    defaultHotSpareNodes \
+    sharedElasticClusterQueue; do
+    if ! grep -Fq "$key" pkg/platform/config.go; then
+      fail "expected key $key missing from pkg/platform/config.go"
+      missing_keys=$((missing_keys + 1))
+    elif ! grep -Fq "$key" docs/deployment.md; then
+      fail "platform.Config key $key missing from docs/deployment.md"
+      missing_keys=$((missing_keys + 1))
+    fi
+  done
+  if [ "$missing_keys" -eq 0 ]; then
+    pass "critical platform.Config keys verified in both code and docs/deployment.md"
+  fi
+fi
+
+# 12. Workspace Condition constants <-> docs/crd.md ---------------------------
+section "12. Workspace Condition constants (api/v1alpha1/workspace_types.go <-> docs/crd.md)"
+
+if [ ! -f "api/v1alpha1/workspace_types.go" ] || [ ! -f "docs/crd.md" ]; then
+  fail "missing api/v1alpha1/workspace_types.go or docs/crd.md"
+else
+  grep -oE 'Condition[A-Za-z]+[[:space:]]*=[[:space:]]*"[A-Za-z]+"' api/v1alpha1/workspace_types.go \
+    | sed -E 's/.*"([A-Za-z]+)"/\1/' \
+    | sort -u >"$tmp_dir/ws-conditions.txt" || true
+  missing_conds=0
+  while IFS= read -r cond; do
+    [ -n "$cond" ] || continue
+    if ! grep -Fq "$cond" docs/crd.md; then
+      fail "Workspace condition $cond in api/v1alpha1/workspace_types.go missing from docs/crd.md"
+      missing_conds=$((missing_conds + 1))
+    fi
+  done <"$tmp_dir/ws-conditions.txt"
+  if [ "$missing_conds" -eq 0 ]; then
+    pass "all Workspace Condition constants documented in docs/crd.md"
+  fi
+fi
+
+# 13. RBAC least-privilege & parity invariants --------------------------------
+section "13. RBAC least-privilege and kustomize/Helm parity"
+
+if [ ! -f "config/rbac/role.yaml" ]; then
+  fail "missing config/rbac/role.yaml"
+elif ! grep -B 6 -A 2 'clusterroles' config/rbac/role.yaml | grep -Fq 'workspace-admin'; then
+  fail "config/rbac/role.yaml clusterroles bind rule is missing resourceNames restriction (SEC-11)"
+else
+  pass "config/rbac/role.yaml restricts clusterroles:bind via resourceNames"
+fi
+
+if command -v helm >/dev/null 2>&1; then
+  helm template workspace charts/workspace --namespace workspace-system --set crd.enabled=false -s templates/rbac/manager-role.yaml >"$tmp_dir/default-role.yaml"
+  if grep -A 10 'resources:' "$tmp_dir/default-role.yaml" | grep -B 1 -A 8 ' - secrets$' | grep -qE 'create|update|patch|delete'; then
+    fail "default Helm manager-role grants cluster-wide Secret write verbs"
+  else
+    pass "default Helm manager-role has zero cluster-wide Secret write verbs"
+  fi
+
+  helm template workspace charts/workspace --namespace workspace-system --set crd.enabled=false --set webhook.enabled=true --set webhook.deployment.dedicated=true --set certManager.enabled=true -s templates/rbac/webhook-rbac.yaml >"$tmp_dir/webhook-role.yaml"
+  if grep -E '^[[:space:]]*-[[:space:]]*(create|update|patch|delete|bind)[[:space:]]*$' "$tmp_dir/webhook-role.yaml" >"$tmp_dir/wh-writes.txt"; then
+    fail "dedicated webhook-role grants forbidden write verbs:"
+    sed 's/^/        /' "$tmp_dir/wh-writes.txt" >&2
+  else
+    pass "dedicated webhook-role is strictly read-only (zero write verbs)"
+  fi
+fi
+
+# 14. 14-combination Helm render matrix closure -------------------------------
+section "14. Helm render matrix closure (14 deployment profiles)"
+
+if command -v helm >/dev/null 2>&1; then
+  matrix_failures=0
+  run_matrix_case() {
+    local label="$1"
+    shift
+    if ! helm template workspace charts/workspace --namespace workspace-system "$@" >/dev/null 2>"$tmp_dir/matrix.err"; then
+      fail "helm matrix case [$label] failed: $(head -n 3 "$tmp_dir/matrix.err")"
+      matrix_failures=$((matrix_failures + 1))
+    fi
+  }
+
+  run_matrix_case "01-default"
+  run_matrix_case "02-minimal-no-kueue-no-rp" --set kueue.enabled=false --set resourcePool.enabled=false
+  run_matrix_case "03-ecosystem-preset" -f charts/workspace/presets/scclabs-ecosystem-values.yaml --set webhook.enabled=true --set certManager.enabled=true
+  run_matrix_case "04-dedicated-webhook-hpa-pdb-prom-netpol" --set webhook.enabled=true --set webhook.deployment.dedicated=true --set webhook.hpa.enabled=true --set webhook.deployment.pdb.enabled=true --set certManager.enabled=true --set prometheus.enabled=true --set prometheus.rules.enabled=true --set networkPolicy.enabled=true
+  run_matrix_case "05-sharding-4-dedicated-webhook" --set manager.sharding.enabled=true --set manager.sharding.shardCount=4 --set webhook.enabled=true --set webhook.deployment.dedicated=true --set certManager.enabled=true
+  run_matrix_case "06-split-control-plane" --set topology.splitControlPlane.enabled=true --set topology.splitControlPlane.shards.count=4 --set webhook.enabled=true --set webhook.deployment.dedicated=true --set certManager.enabled=true --set prometheus.enabled=true --set networkPolicy.enabled=true
+  run_matrix_case "07-mode-controller" --set manager.mode=controller
+  run_matrix_case "08-mode-webhook" --set manager.mode=webhook --set certManager.enabled=true
+  run_matrix_case "09-mode-global" --set manager.mode=global
+  run_matrix_case "10-mode-workspace-shard" --set manager.mode=workspace-shard --set manager.sharding.enabled=true --set manager.sharding.shardCount=2
+  run_matrix_case "11-registry-harbor" --set registry.enabled=true --set registry.harbor.url=https://harbor.example.com --set registry.harbor.existingSecret=harbor-creds
+  run_matrix_case "12-gateway-api" --set integrations.gatewayAPI.enabled=true --set platform.config.gateway.name=gw --set platform.config.gateway.namespace=gw-ns --set platform.config.ingress.domain=apps.example.com --set 'admissionPolicy.httprouteSectionNames={https}'
+  run_matrix_case "13-image-policy" --set admissionPolicy.imagePolicy.enabled=true --set 'admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/}' --set admissionPolicy.imagePolicy.forbidLatestTag=true
+  run_matrix_case "14-summary-metrics-omit-nodeslots" --set manager.metricsCardinality=summary --set manager.omitNodeSlotsInStatus=true --set prometheus.enabled=true --set prometheus.tlsConfig.caSecretName=custom-metrics-ca
+
+  if [ "$matrix_failures" -eq 0 ]; then
+    pass "all 14 Helm deployment profiles rendered cleanly"
+  fi
+fi
+
 # Summary ---------------------------------------------------------------------
 section "Summary"
 if [ "$errors" -ne 0 ]; then
   printf 'consistency check failed with %d error(s)\n' "$errors" >&2
   exit 1
 fi
-printf 'all consistency checks passed\n'
+printf 'all 14 consistency gates passed\n'

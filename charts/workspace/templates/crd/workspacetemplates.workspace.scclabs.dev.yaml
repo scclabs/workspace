@@ -698,6 +698,9 @@ spec:
                             type: string
                         type: object
                     type: object
+                    x-kubernetes-validations:
+                    - message: spec.registry.storageQuota must be greater than zero
+                      rule: '!has(self.storageQuota) || quantity(string(self.storageQuota)).isGreaterThan(quantity(''0''))'
                   resourcePools:
                     description: resourcePools presets the ResourcePool allowlist
                       for the workspace namespace.

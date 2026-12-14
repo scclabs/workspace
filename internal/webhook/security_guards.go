@@ -244,6 +244,7 @@ func isAllowedControllerCaller(
 func isReservedPlatformSecretName(name string, cfg *platform.Config) bool {
 	switch name {
 	case platform.ConfigMapName,
+		naming.DefaultRegistryPullSecretName,
 		"webhook-server-cert",
 		"metrics-server-cert":
 		return true
@@ -273,7 +274,7 @@ func isReservedSecretPrefix(name string, cfg *platform.Config) bool {
 			return true
 		}
 	}
-	return cfg.Integrations.DevBox && strings.HasPrefix(name, "devbox-commit-")
+	return false
 }
 
 func isPlatformManagedSecretLabels(labels map[string]string, cfg *platform.Config) bool {
@@ -619,7 +620,9 @@ func (v *secretEnvValidator) getSecret(ctx context.Context, scopeKind, scopeName
 		return cachedSecretCheck{notFound: true}, nil
 	}
 
-	// Zero-RTT PartialObjectMetadata fast path when MetadataReader is configured.
+	// Zero-RTT PartialObjectMetadata fast path when MetadataReader is configured and
+	// actually serves Secret informers; safely fall through if ReaderFailOnMissingInformer
+	// rejects an uncached GVK (PERF-05).
 	if v.metaReader != nil {
 		meta := &metav1.PartialObjectMetadata{}
 		meta.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
@@ -641,7 +644,11 @@ func (v *secretEnvValidator) getSecret(ctx context.Context, scopeKind, scopeName
 				return entry, nil
 			}
 		} else if !apierrors.IsNotFound(err) {
-			return cachedSecretCheck{}, fmt.Errorf("%s %q: read Secret metadata %q: %w", scopeKind, scopeName, name, err)
+			// When MetadataReader has ReaderFailOnMissingInformer enabled (dedicated webhook),
+			// fall through to catReader/apiReader instead of failing admission.
+			if v.catReader == nil && v.apiReader == nil {
+				return cachedSecretCheck{}, fmt.Errorf("%s %q: read Secret metadata %q: %w", scopeKind, scopeName, name, err)
+			}
 		} else if v.catReader == nil && v.apiReader == nil {
 			if v.secrets == nil {
 				v.secrets = make(map[string]cachedSecretCheck, 4)
@@ -1017,19 +1024,51 @@ func (r *csiVolumeResolver) matchStorageClass(ctx context.Context, scNamePtr *st
 	return rule, matched, nil
 }
 
+func (r *csiVolumeResolver) matchBoundStaticPV(ctx context.Context, volName, claimName, pvName string) (platform.CSIConfigMaskRule, bool, error) {
+	if pvName == "" {
+		return platform.CSIConfigMaskRule{}, false, nil
+	}
+	reader := r.pvcReader
+	if reader == nil {
+		reader = r.scReader
+	}
+	if reader == nil {
+		return platform.CSIConfigMaskRule{}, false, fmt.Errorf(
+			"volume %q: PVC %q is bound to static PV %q with no StorageClass; cannot verify CSI config masking policy",
+			volName, claimName, pvName,
+		)
+	}
+	pv := &corev1.PersistentVolume{}
+	if err := reader.Get(ctx, types.NamespacedName{Name: pvName}, pv); err != nil {
+		return platform.CSIConfigMaskRule{}, false, fmt.Errorf(
+			"volume %q: inspect static PV %q for PVC %q CSI config masking: %w",
+			volName, pvName, claimName, err,
+		)
+	}
+	if pv.Spec.CSI != nil {
+		if rule, ok := r.matchByProvisioner(pv.Spec.CSI.Driver); ok {
+			return rule, true, nil
+		}
+	}
+	return platform.CSIConfigMaskRule{}, false, nil
+}
+
 func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName string) (platform.CSIConfigMaskRule, bool, error) {
 	var boundKey pvcMaskCacheKey
 	if r.cache != nil {
 		if r.rulesKey == "" {
-			r.rulesKey = csiRulesFingerprint(r.rules)
+			r.rulesKey = platform.CSIRulesFingerprint(r.rules)
 		}
 		boundKey = pvcMaskCacheKey{
 			namespace: r.namespace,
 			claimName: claimName,
 			rulesKey:  r.rulesKey,
 		}
-		if entry, ok := r.cache.get(boundKey); ok {
-			return entry.rule, entry.matched, nil
+		// SEC-05: Only positive bound-PVC mask hits may bypass PVC lookup (fail-safe).
+		// Negative (unmasked) verdicts are NEVER cached without pvc.UID to prevent
+		// 5-second delete+recreate negative-cache poisoning.
+		if entry, ok := r.cache.get(boundKey); ok && entry.matched {
+			return entry.rule, true, nil
 		}
 	}
 
@@ -1046,7 +1085,7 @@ func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName str
 
 	isBound := pvc.Status.Phase == corev1.ClaimBound || pvc.Spec.VolumeName != ""
 	var uidKey pvcMaskCacheKey
-	if r.cache != nil && !isBound && pvc.UID != "" {
+	if r.cache != nil && pvc.UID != "" {
 		uidKey = pvcMaskCacheKey{
 			namespace: r.namespace,
 			claimName: claimName,
@@ -1070,6 +1109,19 @@ func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName str
 		if err != nil {
 			return platform.CSIConfigMaskRule{}, false, err
 		}
+		// SEC-05: For statically bound PVCs (storageClassName == "") or deleted StorageClasses
+		// that carry no provisioner annotation, inspect PV.Spec.CSI.Driver (fail-closed if unreadable).
+		if !matched && pvc.Spec.VolumeName != "" {
+			scEmpty := pvc.Spec.StorageClassName != nil && strings.TrimSpace(*pvc.Spec.StorageClassName) == ""
+			scMissing := pvc.Spec.StorageClassName != nil && strings.TrimSpace(*pvc.Spec.StorageClassName) != "" &&
+				r.scProv != nil && r.scProv[strings.TrimSpace(*pvc.Spec.StorageClassName)] == ""
+			if scEmpty || scMissing {
+				matchedRule, matched, err = r.matchBoundStaticPV(ctx, volName, claimName, pvc.Spec.VolumeName)
+				if err != nil {
+					return platform.CSIConfigMaskRule{}, false, err
+				}
+			}
+		}
 	}
 
 	if r.cache != nil {
@@ -1077,11 +1129,10 @@ func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName str
 			matched: matched,
 			rule:    matchedRule,
 		}
-		if isBound {
+		if isBound && matched {
 			r.cache.set(boundKey, entry)
-		} else if pvc.UID != "" {
-			// Cache WaitForFirstConsumer Pending PVCs keyed by (ns, name, pvc.UID)
-			// so StorageClassName -> Provisioner is resolved at most once per PVC UID.
+		}
+		if pvc.UID != "" {
 			r.cache.set(uidKey, entry)
 		}
 	}

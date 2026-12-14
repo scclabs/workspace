@@ -696,6 +696,7 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			Conditions: []metav1.Condition{{Type: v1.ConditionReady, Status: metav1.ConditionTrue, Reason: phaseReady}},
 		},
 	}
+	wsPath := "/mutate-workspace-scclabs-dev-v1alpha1-workspace"
 	wlPath := "/mutate-workload"
 	podPath := "/mutate--v1-pod"
 	healthyWebhook := &admissionregistrationv1.MutatingWebhookConfiguration{
@@ -704,6 +705,13 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
 		},
 		Webhooks: []admissionregistrationv1.MutatingWebhook{
+			{
+				Name: "00-mworkspace.workspace.scclabs.dev",
+				ClientConfig: admissionregistrationv1.WebhookClientConfig{
+					CABundle: []byte("fake-ca-cert"),
+					Service:  &admissionregistrationv1.ServiceReference{Namespace: platform.DefaultNamespace, Name: "workspace-webhook-service", Path: &wsPath},
+				},
+			},
 			{
 				Name: "00-mworkload.workspace.scclabs.dev",
 				ClientConfig: admissionregistrationv1.WebhookClientConfig{

@@ -334,6 +334,12 @@ func validateExistingTenantSA(
 		return fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
 			accNS, saName, existingNS, targetNS)
 	}
+	if existing.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return fmt.Errorf(
+			"ServiceAccount %s/%s is frozen due to Workspace expiry; extend Workspace.spec.expiresAt to restore access",
+			accNS, saName,
+		)
+	}
 	if existingRole := existing.Labels[naming.LabelAccessRole]; existingRole != "" && existingRole != role {
 		return fmt.Errorf("account %s/%s already exists with role %q (requested %q); use set-role to change role",
 			accNS, saName, existingRole, role)
@@ -391,6 +397,12 @@ func (c *Client) ensureRoleBinding(ctx context.Context, desired *rbacv1.RoleBind
 			desired.Namespace, desired.Name, naming.ManagedBy, naming.LabelManagedBy, naming.ManagedBy,
 		)
 	}
+	if existing.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return fmt.Errorf(
+			"RoleBinding %s/%s is frozen due to Workspace expiry; extend Workspace.spec.expiresAt to restore access",
+			desired.Namespace, desired.Name,
+		)
+	}
 	// RoleBinding.RoleRef is immutable in Kubernetes; recreate when it changes.
 	if existing.RoleRef != desired.RoleRef {
 		delOpts := metav1.DeleteOptions{}
@@ -441,18 +453,18 @@ func (c *Client) ResolveServiceAccount(
 				sa.Namespace, sa.Name, naming.ManagedBy,
 			)
 		}
-		if workspace != "" && sa.Labels[naming.LabelWorkspace] == workspace {
-			return nil
-		}
-		if targetNS != "" && sa.Labels[naming.LabelAccessNamespace] == targetNS {
-			return nil
-		}
-		if workspace != "" {
+		if workspace != "" && sa.Labels[naming.LabelWorkspace] != workspace {
 			return fmt.Errorf("ServiceAccount %s/%s belongs to Workspace %q, not %q",
 				sa.Namespace, sa.Name, sa.Labels[naming.LabelWorkspace], workspace)
 		}
-		return fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
-			sa.Namespace, sa.Name, sa.Labels[naming.LabelAccessNamespace], targetNS)
+		if targetNS != "" && sa.Labels[naming.LabelAccessNamespace] != targetNS {
+			return fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
+				sa.Namespace, sa.Name, sa.Labels[naming.LabelAccessNamespace], targetNS)
+		}
+		if workspace != "" || targetNS != "" {
+			return nil
+		}
+		return fmt.Errorf("ServiceAccount %s/%s has no matching workspace or namespace scope", sa.Namespace, sa.Name)
 	}
 
 	if explicitName != "" {

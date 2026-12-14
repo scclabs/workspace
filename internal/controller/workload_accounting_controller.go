@@ -27,83 +27,107 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/metrics"
 	"github.com/scclabs/workspace/internal/platformloader"
-	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
 const (
-	dedupRingBuckets         = 24
-	maxDedupEntriesPerBucket = 8192
+	dedupRetentionWindow = 24 * time.Hour
+	maxDedupTotalEntries = 131072
 )
 
-// dedupRing is an O(1) 24-bucket hourly ring buffer for Workload completion
-// deduplication, replacing O(N^2) map scans under lock (P3).
-type dedupRing struct {
-	headHour int64
-	headIdx  int
-	buckets  [dedupRingBuckets]map[string]struct{}
+type dedupQueueEntry struct {
+	key       string
+	expiresAt int64
 }
 
-func (d *dedupRing) advance(now time.Time) {
-	h := now.Unix() / 3600
-	if d.headHour == 0 {
-		d.headHour = h
-		d.headIdx = 0
+// dedupRing is an O(1) TTL + bounded FIFO deduplication cache for Workload
+// completion accounting (BUG-06). Unlike fixed hour-bucket wipeouts, bursts above
+// capacity evict only the oldest single entry instead of discarding recent records.
+type dedupRing struct {
+	seen  map[string]int64
+	queue []dedupQueueEntry
+	head  int
+}
+
+func (d *dedupRing) prune(now time.Time) {
+	if len(d.seen) == 0 {
 		return
 	}
-	delta := h - d.headHour
-	if delta <= 0 {
+	nowUnix := now.Unix()
+	for d.head < len(d.queue) {
+		e := d.queue[d.head]
+		if e.expiresAt > nowUnix {
+			break
+		}
+		if curExp, ok := d.seen[e.key]; ok && curExp == e.expiresAt {
+			delete(d.seen, e.key)
+		}
+		d.queue[d.head] = dedupQueueEntry{}
+		d.head++
+	}
+	d.compactQueue()
+}
+
+func (d *dedupRing) compactQueue() {
+	if d.head == 0 {
 		return
 	}
-	if delta >= dedupRingBuckets {
-		d.buckets = [dedupRingBuckets]map[string]struct{}{}
-		d.headHour = h
-		d.headIdx = 0
+	if d.head >= len(d.queue) {
+		d.queue = d.queue[:0]
+		d.head = 0
 		return
 	}
-	for range delta {
-		d.headIdx = (d.headIdx + 1) % dedupRingBuckets
-		d.buckets[d.headIdx] = nil
-		d.headHour++
+	if d.head >= 1024 && d.head*2 >= len(d.queue) {
+		n := copy(d.queue, d.queue[d.head:])
+		clear(d.queue[n:])
+		d.queue = d.queue[:n]
+		d.head = 0
 	}
 }
 
 func (d *dedupRing) contains(key string, now time.Time) bool {
-	d.advance(now)
-	for i := range dedupRingBuckets {
-		if b := d.buckets[i]; b != nil {
-			if _, ok := b[key]; ok {
-				return true
-			}
-		}
-	}
-	return false
+	d.prune(now)
+	exp, ok := d.seen[key]
+	return ok && exp > now.Unix()
 }
 
 func (d *dedupRing) add(key string, now time.Time) {
-	d.advance(now)
-	b := d.buckets[d.headIdx]
-	if b == nil || len(b) >= maxDedupEntriesPerBucket {
-		b = make(map[string]struct{}, 64)
-		d.buckets[d.headIdx] = b
+	d.prune(now)
+	if d.seen == nil {
+		d.seen = make(map[string]int64, 64)
 	}
-	b[key] = struct{}{}
+	exp := now.Add(dedupRetentionWindow).Unix()
+	if curExp, exists := d.seen[key]; exists && curExp >= exp {
+		return
+	}
+	for len(d.seen) >= maxDedupTotalEntries && d.head < len(d.queue) {
+		oldest := d.queue[d.head]
+		d.queue[d.head] = dedupQueueEntry{}
+		d.head++
+		if curExp, ok := d.seen[oldest.key]; ok && curExp == oldest.expiresAt {
+			delete(d.seen, oldest.key)
+		}
+	}
+	d.seen[key] = exp
+	d.queue = append(d.queue, dedupQueueEntry{key: key, expiresAt: exp})
+	d.compactQueue()
 }
 
 func (d *dedupRing) count() int {
-	total := 0
-	for i := range dedupRingBuckets {
-		total += len(d.buckets[i])
-	}
-	return total
+	return len(d.seen)
 }
 
 type activeWorkloadSession struct {
@@ -118,8 +142,9 @@ type activeWorkloadSession struct {
 // workspace, hardware family, and queue class instead of reconcile-interval sampling.
 type WorkloadAccountingReconciler struct {
 	client.Client
-	Config *platformloader.Loader
-	Now    func() time.Time
+	Config                  *platformloader.Loader
+	MaxConcurrentReconciles int
+	Now                     func() time.Time
 
 	mu       sync.Mutex
 	active   map[string]activeWorkloadSession
@@ -397,14 +422,45 @@ func asString(v any) string {
 	}
 }
 
-// SetupWithManager registers the Kueue Workload lifecycle accounting watch.
+func workloadConditionTrue(wl *unstructured.Unstructured, condType string) bool {
+	conds, found, err := unstructured.NestedSlice(wl.Object, "status", "conditions")
+	if err != nil || !found {
+		return false
+	}
+	for _, raw := range conds {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, _ := m["type"].(string); t != condType {
+			continue
+		}
+		status, _ := m["status"].(string)
+		return status == "True"
+	}
+	return false
+}
+
+// SetupWithManager registers the Kueue Workload lifecycle accounting watch and
+// Workspace deletion cleanup so per-workspace GPU-second series never leak (BUG-06).
 func (r *WorkloadAccountingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	wl := &unstructured.Unstructured{}
 	wl.SetGroupVersionKind(kueue.WorkloadGVK)
+	wsDeleteCleanup := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+		if o != nil && o.GetName() != "" {
+			metrics.DeleteComputeGPUSeconds(o.GetName())
+		}
+		return nil
+	})
+	wsDeleteOnly := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("kueue-workload-accounting").
-		For(wl).
-		WithEventFilter(predicate.Funcs{
+		For(wl, builder.WithPredicates(predicate.Funcs{
 			CreateFunc: func(e event.CreateEvent) bool { return true },
 			UpdateFunc: func(e event.UpdateEvent) bool {
 				oldObj, okOld := e.ObjectOld.(*unstructured.Unstructured)
@@ -412,16 +468,14 @@ func (r *WorkloadAccountingReconciler) SetupWithManager(mgr ctrl.Manager) error 
 				if !okOld || !okNew {
 					return true
 				}
-				oldAdm, _ := workloadConditionTime(oldObj, "Admitted")
-				newAdm, _ := workloadConditionTime(newObj, "Admitted")
-				oldFin, _ := workloadConditionTime(oldObj, "Finished")
-				newFin, _ := workloadConditionTime(newObj, "Finished")
-				oldEv, _ := workloadConditionTime(oldObj, "Evicted")
-				newEv, _ := workloadConditionTime(newObj, "Evicted")
-				return oldAdm != newAdm || oldFin != newFin || oldEv != newEv ||
+				return workloadConditionTrue(oldObj, "Admitted") != workloadConditionTrue(newObj, "Admitted") ||
+					workloadConditionTrue(oldObj, "Finished") != workloadConditionTrue(newObj, "Finished") ||
+					workloadConditionTrue(oldObj, "Evicted") != workloadConditionTrue(newObj, "Evicted") ||
 					oldObj.GetDeletionTimestamp().IsZero() != newObj.GetDeletionTimestamp().IsZero()
 			},
 			DeleteFunc: func(e event.DeleteEvent) bool { return true },
-		}).
+		})).
+		Watches(&v1.Workspace{}, wsDeleteCleanup, builder.WithPredicates(wsDeleteOnly)).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Complete(r)
 }

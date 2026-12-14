@@ -49,6 +49,10 @@ spec:
 {{- if $metricsCertEnabled }}
 ---
 {{- $metricsSvcName := include "workspace.resourceName" (dict "suffix" "controller-manager-metrics-service" "context" $) }}
+{{- $whMetricsSvcName := include "workspace.resourceName" (dict "suffix" "webhook-metrics-service" "context" $) }}
+{{- $globalMetricsSvcName := include "workspace.resourceName" (dict "suffix" "global-metrics-service" "context" $) }}
+{{- $dedicatedWebhook := and (eq (include "workspace.webhookDedicated" .) "true") $webhookEnabled }}
+{{- $splitControlPlane := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -63,6 +67,14 @@ spec:
   dnsNames:
   - {{ $metricsSvcName }}.{{ .Release.Namespace }}.svc
   - {{ $metricsSvcName }}.{{ .Release.Namespace }}.svc.cluster.local
+  {{- if $dedicatedWebhook }}
+  - {{ $whMetricsSvcName }}.{{ .Release.Namespace }}.svc
+  - {{ $whMetricsSvcName }}.{{ .Release.Namespace }}.svc.cluster.local
+  {{- end }}
+  {{- if $splitControlPlane }}
+  - {{ $globalMetricsSvcName }}.{{ .Release.Namespace }}.svc
+  - {{ $globalMetricsSvcName }}.{{ .Release.Namespace }}.svc.cluster.local
+  {{- end }}
   issuerRef:
     kind: {{ $issuerKind }}
     name: {{ $issuerName }}
