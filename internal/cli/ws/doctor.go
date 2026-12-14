@@ -31,11 +31,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/internal/integration/cilium"
 	"github.com/scclabs/workspace/internal/integration/gateway"
 	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/internal/integration/multus"
-	"github.com/scclabs/workspace/pkg/capacity"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -292,6 +292,7 @@ func (s *Service) runClusterDoctor(ctx context.Context) *DoctorReport {
 	s.checkCertManagerAPI(caps, report)
 	s.checkClusterCapacity(cfg, snap, report)
 	s.checkClusterWorkspaces(snap, report)
+	s.checkClusterRegistry(snap, report)
 	s.checkClusterResourcePools(snap, report)
 	return report
 }
@@ -330,7 +331,7 @@ func (s *Service) checkMutatingWebhooks(ctx context.Context, caps *clusterCapabi
 
 	var missingCA []string
 	var totalHooks int
-	var hasWorkloadHook, hasPodHook bool
+	var hasWorkspaceHook, hasWorkloadHook, hasPodHook bool
 	for i := range configs {
 		cfg := &configs[i]
 		if caps != nil && strings.TrimSpace(cfg.Annotations[certManagerInjectCAAnnotation]) != "" {
@@ -344,6 +345,8 @@ func (s *Service) checkMutatingWebhooks(ctx context.Context, caps *clusterCapabi
 			}
 			if w.ClientConfig.Service != nil && w.ClientConfig.Service.Path != nil {
 				switch *w.ClientConfig.Service.Path {
+				case "/mutate-workspace-scclabs-dev-v1alpha1-workspace":
+					hasWorkspaceHook = true
 				case "/mutate-workload":
 					hasWorkloadHook = true
 				case "/mutate--v1-pod":
@@ -366,6 +369,9 @@ func (s *Service) checkMutatingWebhooks(ctx context.Context, caps *clusterCapabi
 		return
 	}
 	var missingPaths []string
+	if !hasWorkspaceHook {
+		missingPaths = append(missingPaths, "/mutate-workspace-scclabs-dev-v1alpha1-workspace")
+	}
 	if !hasWorkloadHook {
 		missingPaths = append(missingPaths, "/mutate-workload")
 	}
@@ -870,7 +876,7 @@ func (s *Service) checkClusterWorkspaces(snap *clusterDoctorSnapshot, report *Do
 		ws := &items[i]
 		readyCond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionReady)
 		if readyCond == nil || readyCond.Status != metav1.ConditionTrue {
-			reason := "Unknown"
+			reason := statusUnknown
 			if readyCond != nil && readyCond.Reason != "" {
 				reason = readyCond.Reason
 			}
@@ -893,6 +899,41 @@ func (s *Service) checkClusterWorkspaces(snap *clusterDoctorSnapshot, report *Do
 			fmt.Sprintf("%d Workspace(s) Expired: %s", len(expired), strings.Join(expired, ", ")),
 			"Extend or clear spec.expiresAt and run `kubectl ws resume <workspace>` if still needed")
 	}
+}
+
+func (s *Service) checkClusterRegistry(snap *clusterDoctorSnapshot, report *DoctorReport) {
+	if snap.coreErr != nil || snap.wsErr != nil {
+		return
+	}
+	var enabledCount int
+	var notReady []string
+	for i := range snap.workspaces {
+		ws := &snap.workspaces[i]
+		if !ws.Spec.Registry.IsEnabled() && ws.Status.Registry == nil {
+			continue
+		}
+		enabledCount++
+		cond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionRegistry)
+		if ws.Spec.Registry.IsEnabled() && (cond == nil || cond.Status != metav1.ConditionTrue) {
+			reason := statusUnknown
+			if cond != nil && cond.Reason != "" {
+				reason = cond.Reason
+			}
+			notReady = append(notReady, fmt.Sprintf("%s(%s)", ws.Name, reason))
+		}
+	}
+	if enabledCount == 0 {
+		return
+	}
+	slices.Sort(notReady)
+	if len(notReady) > 0 {
+		report.add("registry", SeverityWarn,
+			fmt.Sprintf("%d/%d registry-enabled Workspace(s) not Ready: %s", len(notReady), enabledCount, strings.Join(notReady, ", ")),
+			"Run `kubectl ws status <workspace>` and check controller-manager Harbor logs")
+		return
+	}
+	report.add("registry", SeverityPass,
+		fmt.Sprintf("all %d registry-enabled Workspace(s) have RegistryReady=True", enabledCount), "")
 }
 
 func (s *Service) checkClusterResourcePools(snap *clusterDoctorSnapshot, report *DoctorReport) {
@@ -962,13 +1003,11 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 			return report
 		}
 		res.ws = ws
-		targetNS = ws.Status.Namespace
-		if targetNS == "" {
-			targetNS = ws.Spec.Namespace
+		prefix := ""
+		if cfg, cfgErr := s.loadPlatformConfig(ctx); cfgErr == nil && cfg != nil {
+			prefix = cfg.NamespacePrefix
 		}
-		if targetNS == "" {
-			targetNS = ws.Name
-		}
+		targetNS = workspaceTargetNamespaceWithPrefix(ws, prefix)
 	}
 
 	s.checkTargetNamespace(ctx, targetNS, res, report)
@@ -984,6 +1023,7 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 		s.checkGovernanceLabels(targetNS, res, report)
 	}
 	s.checkTargetCRConditions(res, report)
+	s.checkTargetRegistry(res, report)
 	s.checkTargetKueueQueues(ctx, targetNS, res, report)
 	return report
 }
@@ -1029,6 +1069,13 @@ func workspaceDefaultQueue(ws *v1.Workspace) string {
 func (s *Service) checkGovernanceLabels(targetNS string, res *targetResources, report *DoctorReport) {
 	labels := res.nsObj.Labels
 	issues := checkSecurityGovernanceLabels(targetNS, labels, report)
+	if res.ws != nil && res.ws.Spec.AdoptExistingNamespace && labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
+		report.add("governance-labels:adopted-security-policy", SeverityWarn,
+			fmt.Sprintf("adopted Workspace %q namespace %q does not enforce tenant security policy (%s=%s absent)",
+				res.ws.Name, targetNS, naming.LabelSecurityPolicy, naming.SecurityPolicyEnforce),
+			"Set spec.enforceSecurityPolicy=true on the Workspace once existing workloads are compatible with tenant VAPs")
+		issues++
+	}
 	issues += checkKueueGovernanceLabels(targetNS, labels, res, report)
 	issues += checkNetworkAndAccessLabels(targetNS, labels, res, report)
 
@@ -1142,6 +1189,42 @@ func checkNetworkAndAccessLabels(targetNS string, labels map[string]string, res 
 func (s *Service) checkTargetCRConditions(res *targetResources, report *DoctorReport) {
 	if res.ws != nil {
 		inspectCRConditions("workspace/"+res.ws.Name, res.ws.Status.Conditions, report)
+	}
+}
+
+func (s *Service) checkTargetRegistry(res *targetResources, report *DoctorReport) {
+	if res.ws == nil {
+		return
+	}
+	if !res.ws.Spec.Registry.IsEnabled() && res.ws.Status.Registry == nil {
+		return
+	}
+	reg := res.ws.Status.Registry
+	cond := meta.FindStatusCondition(res.ws.Status.Conditions, v1.ConditionRegistry)
+	if res.ws.Spec.Registry.IsEnabled() {
+		if cond != nil && cond.Status == metav1.ConditionTrue && reg != nil {
+			report.add("registry", SeverityPass,
+				fmt.Sprintf("RegistryReady=True (project=%s, pullSecret=%s, phase=%s)",
+					valueOrDash(reg.Project), valueOrDash(reg.PullSecret), valueOrDash(reg.Phase)), "")
+			return
+		}
+		reason := "Pending"
+		msg := "registry reconciliation pending"
+		if cond != nil {
+			if cond.Reason != "" {
+				reason = cond.Reason
+			}
+			if cond.Message != "" {
+				msg = cond.Message
+			}
+		}
+		sev := SeverityWarn
+		if reg != nil && (reg.Phase == "Conflict" || reg.Phase == "Error") {
+			sev = SeverityFail
+		}
+		report.add("registry", sev,
+			fmt.Sprintf("RegistryReady=False (%s): %s", reason, msg),
+			"Check Harbor connectivity, credentials, and controller-manager logs")
 	}
 }
 

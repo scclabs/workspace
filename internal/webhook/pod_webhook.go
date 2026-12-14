@@ -35,7 +35,6 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -46,11 +45,21 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/platformloader"
+	"github.com/scclabs/workspace/internal/template"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/template"
 )
+
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;persistentvolumes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=daemonsets;deployments;replicasets;statefulsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kubeflow.org,resources=jaxjobs;mpijobs;paddlejobs;pytorchjobs;tfjobs;xgboostjobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=ray.io,resources=rayclusters;rayjobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get;list;watch
 
 const (
 	labelKueueQueueName  = "kueue.x-k8s.io/queue-name"
@@ -69,7 +78,6 @@ const (
 	kindTFJob                = "TFJob"
 	kindPaddleJob            = "PaddleJob"
 	kindXGBoostJob           = "XGBoostJob"
-	kindMXJob                = "MXJob"
 	kindJAXJob               = "JAXJob"
 	kindDeployment           = "Deployment"
 	kindReplicaSet           = "ReplicaSet"
@@ -808,11 +816,17 @@ func (m *PodMutator) verifyPodMultiNodeOwner(
 	if m.rdmaCache.hasVerified(cacheKey) {
 		return nil
 	}
-	if err := verifyPodMultiNodeOwnerChain(ctx, m.Client, namespace, refs, ref); err != nil {
-		return err
-	}
-	m.rdmaCache.markVerified(cacheKey)
-	return nil
+	_, err, _ := m.rdmaCache.flight.Do(cacheKey.flightKey(), func() (any, error) {
+		if m.rdmaCache.hasVerified(cacheKey) {
+			return nil, nil
+		}
+		if chainErr := verifyPodMultiNodeOwnerChain(ctx, m.Client, namespace, refs, ref); chainErr != nil {
+			return nil, chainErr
+		}
+		m.rdmaCache.markVerified(cacheKey)
+		return nil, nil
+	})
+	return err
 }
 
 func verifyPodMultiNodeOwnerChain(
@@ -901,7 +915,7 @@ func fetchOwnerObject(
 func isMultiNodeCapableKind(kind string) bool {
 	switch kind {
 	case kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
-		kindPaddleJob, kindXGBoostJob, kindMXJob, kindJAXJob, kindDeployment, kindReplicaSet,
+		kindPaddleJob, kindXGBoostJob, kindJAXJob, kindDeployment, kindReplicaSet,
 		kindStatefulSet, kindLeaderWorkerSet, kindRayCluster, kindRayJob:
 		return true
 	}
@@ -948,28 +962,35 @@ func (m *PodMutator) verifyPodControllerOwner(
 		if ref.UID != "" && m.ownerCache.hasVerified(cacheKey) {
 			return nil
 		}
-		// Zero-RTT PartialObjectMetadata UID check for serving owners when MetadataReader is configured.
-		if !isKueueParent && m.MetadataReader != nil {
-			_, metaErr := fetchOwnerMetadata(ctx, m.MetadataReader, namespace, ref)
-			if metaErr == nil {
-				if ref.UID != "" {
-					m.ownerCache.markVerified(cacheKey)
+		_, err, _ := m.ownerCache.flight.Do(cacheKey.flightKey(), func() (any, error) {
+			if ref.UID != "" && m.ownerCache.hasVerified(cacheKey) {
+				return nil, nil
+			}
+			// Zero-RTT PartialObjectMetadata UID check for serving owners when MetadataReader
+			// serves the GVK; safely fall through if ReaderFailOnMissingInformer rejects it (PERF-05).
+			if !isKueueParent && m.MetadataReader != nil {
+				_, metaErr := fetchOwnerMetadata(ctx, m.MetadataReader, namespace, ref)
+				if metaErr == nil {
+					if ref.UID != "" {
+						m.ownerCache.markVerified(cacheKey)
+					}
+					return nil, nil
 				}
-				return nil
 			}
-			if !apierrors.IsNotFound(metaErr) {
-				return fmt.Errorf("verify parent %s/%s: %w", ref.Kind, ref.Name, metaErr)
+			owner, fetchErr := fetchOwnerObject(ctx, m.Client, namespace, ref)
+			if fetchErr != nil {
+				return nil, fmt.Errorf("verify parent %s/%s: %w", ref.Kind, ref.Name, fetchErr)
 			}
-		}
-		owner, err := fetchOwnerObject(ctx, m.Client, namespace, ref)
+			if isKueueParent && isParentWorkloadSuspended(owner) {
+				return nil, fmt.Errorf("cannot create child Pod while parent %s/%s is suspended", ref.Kind, ref.Name)
+			}
+			if ref.UID != "" {
+				m.ownerCache.markVerified(cacheKey)
+			}
+			return nil, nil
+		})
 		if err != nil {
-			return fmt.Errorf("verify parent %s/%s: %w", ref.Kind, ref.Name, err)
-		}
-		if isKueueParent && isParentWorkloadSuspended(owner) {
-			return fmt.Errorf("cannot create child Pod while parent %s/%s is suspended", ref.Kind, ref.Name)
-		}
-		if ref.UID != "" {
-			m.ownerCache.markVerified(cacheKey)
+			return err
 		}
 	}
 	return nil
@@ -995,7 +1016,7 @@ func hasParentWorkloadOwner(refs []metav1.OwnerReference) bool {
 	}
 	switch ref.Kind {
 	case kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
-		kindPaddleJob, kindXGBoostJob, kindMXJob, kindJAXJob, kindRayCluster, kindRayJob,
+		kindPaddleJob, kindXGBoostJob, kindJAXJob, kindRayCluster, kindRayJob,
 		kindDeployment, kindReplicaSet, kindStatefulSet, kindDaemonSet, kindLeaderWorkerSet:
 		return true
 	}
@@ -1012,7 +1033,7 @@ func hasKueueSuspendedParent(refs []metav1.OwnerReference) bool {
 	}
 	switch ref.Kind {
 	case kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
-		kindPaddleJob, kindXGBoostJob, kindMXJob, kindJAXJob, kindRayCluster, kindRayJob:
+		kindPaddleJob, kindXGBoostJob, kindJAXJob, kindRayCluster, kindRayJob:
 		return true
 	}
 	return false
@@ -1387,6 +1408,16 @@ func applyInstanceTypeGPUAndEnv(
 func itSpecHasGPU(it *v1.InstanceType) bool {
 	return it != nil && it.Spec.GPU > 0
 }
+
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;persistentvolumes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=daemonsets;deployments;replicasets;statefulsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kubeflow.org,resources=jaxjobs;mpijobs;paddlejobs;pytorchjobs;tfjobs;xgboostjobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=ray.io,resources=rayclusters;rayjobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get;list;watch
 
 const (
 	envNVIDIAVisibleDevices = "NVIDIA_VISIBLE_DEVICES"

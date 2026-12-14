@@ -29,7 +29,7 @@ import (
 type RDMAMode string
 
 const (
-	// RDMAModeMultus is the default RoCE secondary-CNI mode (e.g. Multus + Spiderpool):
+	// RDMAModeMultus is the RoCE secondary-CNI mode:
 	// injects RDMA extended resources and Pod CNI/IPAM annotations.
 	RDMAModeMultus RDMAMode = "Multus"
 	// RDMAModeIB is the InfiniBand mode: injects RDMA extended resources only.
@@ -41,7 +41,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="size(self.resources) > 0 && self.resources.all(k, !(k in ['cpu', 'memory', 'ephemeral-storage', 'nvidia.com/gpu', 'amd.com/gpu']) && !k.startsWith('huawei.com/Ascend') && !k.startsWith('nvidia.com/mig-') && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))",message="rdma.resources must declare at least one positive RDMA extended resource"
 // +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'IB' || !has(self.annotations) || size(self.annotations) == 0",message="rdma.annotations is only allowed when mode is Multus"
 // +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'Multus' || (has(self.annotations) && size(self.annotations) > 0)",message="rdma.annotations is required when mode is Multus"
-// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, k == 'k8s.v1.cni.cncf.io/networks' || (!k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/') && k != 'ipam.spidernet.io/ip' && k != 'ipam.spidernet.io/ips'))",message="rdma.annotations must only use k8s.v1.cni.cncf.io/networks or non-reserved, non-static-IP CNI/IPAM annotations"
+// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, k == 'k8s.v1.cni.cncf.io/networks' || (!k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/')))",message="rdma.annotations must only use k8s.v1.cni.cncf.io/networks or non-reserved CNI/IPAM annotations"
 type InstanceTypeRDMASpec struct {
 	// mode selects Multus (secondary CNI annotations + extended resources) or IB (extended resources only).
 	// When omitted, defaults to Multus if annotations are set, otherwise IB.

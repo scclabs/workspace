@@ -107,22 +107,21 @@ type ResourceClient[T any, L any] interface {
 	Delete(ctx context.Context, name string) error
 }
 
-// CoreClient exposes typed pure client-go access to the 4 Core workspace CRDs.
+// CoreClient exposes typed pure client-go access to the workspace CRDs used by kubectl-ws.
 type CoreClient interface {
 	Workspaces() ResourceClient[v1.Workspace, v1.WorkspaceList]
 	ResourcePools() ResourceClient[v1.ResourcePool, v1.ResourcePoolList]
-	InstanceTypes() ResourceClient[v1.InstanceType, v1.InstanceTypeList]
-	WorkspaceTemplates() ResourceClient[v1.WorkspaceTemplate, v1.WorkspaceTemplateList]
 }
 
 // Clients bundles pure client-go Kubernetes clients and selected cluster endpoint metadata.
 type Clients struct {
-	Kube        kubernetes.Interface
-	Dynamic     dynamic.Interface
-	Mapper      meta.RESTMapper
-	Core        CoreClient
-	Endpoint    ClusterEndpoint
-	EndpointErr error
+	Kube             kubernetes.Interface
+	Dynamic          dynamic.Interface
+	Mapper           meta.RESTMapper
+	Core             CoreClient
+	Endpoint         ClusterEndpoint
+	EndpointErr      error
+	DefaultNamespace string
 }
 
 // NewClientScheme returns a runtime.Scheme with corev1 and workspace.scclabs.dev/v1alpha1 registered.
@@ -168,14 +167,6 @@ func (c *restCoreClient) Workspaces() ResourceClient[v1.Workspace, v1.WorkspaceL
 
 func (c *restCoreClient) ResourcePools() ResourceClient[v1.ResourcePool, v1.ResourcePoolList] {
 	return restResourceClient[v1.ResourcePool, v1.ResourcePoolList]{restClient: c.restClient, resource: "resourcepools"}
-}
-
-func (c *restCoreClient) InstanceTypes() ResourceClient[v1.InstanceType, v1.InstanceTypeList] {
-	return restResourceClient[v1.InstanceType, v1.InstanceTypeList]{restClient: c.restClient, resource: "instancetypes"}
-}
-
-func (c *restCoreClient) WorkspaceTemplates() ResourceClient[v1.WorkspaceTemplate, v1.WorkspaceTemplateList] {
-	return restResourceClient[v1.WorkspaceTemplate, v1.WorkspaceTemplateList]{restClient: c.restClient, resource: "workspacetemplates"}
 }
 
 type restResourceClient[T any, L any] struct {
@@ -304,13 +295,18 @@ func LoadClients(flags *KubeFlags) (*Clients, error) {
 		return nil, fmt.Errorf("build workspace core client: %w", err)
 	}
 	mapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(kubeClient.Discovery()))
+	defaultNS, _, _ := clientCfg.Namespace()
+	if strings.TrimSpace(defaultNS) == "" {
+		defaultNS = metav1.NamespaceDefault
+	}
 	return &Clients{
-		Kube:        kubeClient,
-		Dynamic:     dynClient,
-		Mapper:      mapper,
-		Core:        coreClient,
-		Endpoint:    endpoint,
-		EndpointErr: endpointErr,
+		Kube:             kubeClient,
+		Dynamic:          dynClient,
+		Mapper:           mapper,
+		Core:             coreClient,
+		Endpoint:         endpoint,
+		EndpointErr:      endpointErr,
+		DefaultNamespace: defaultNS,
 	}, nil
 }
 

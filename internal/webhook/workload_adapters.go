@@ -173,11 +173,6 @@ var workloadAdapters = map[string]*workloadAdapter{
 		extractTemplatesLite: replicaSpecsTemplateExtractor[litePodSpec]("paddleReplicaSpecs"),
 		countRDMAPods:        replicaSpecsRDMACounter("paddleReplicaSpecs"),
 	},
-	kindMXJob: {
-		extractTemplates:     replicaSpecsTemplateExtractor[corev1.PodSpec]("mxReplicaSpecs"),
-		extractTemplatesLite: replicaSpecsTemplateExtractor[litePodSpec]("mxReplicaSpecs"),
-		countRDMAPods:        replicaSpecsRDMACounter("mxReplicaSpecs"),
-	},
 	kindJAXJob: {
 		extractTemplates:     replicaSpecsTemplateExtractor[corev1.PodSpec]("jaxReplicaSpecs"),
 		extractTemplatesLite: replicaSpecsTemplateExtractor[litePodSpec]("jaxReplicaSpecs"),
@@ -721,6 +716,10 @@ func rayClusterRDMAPods(root map[string]any, topLabels, topAnns map[string]strin
 	for _, item := range workers {
 		wg, ok := item.(map[string]any)
 		if !ok {
+			continue
+		}
+		// SEC-17: Suspended worker groups do not schedule Pods and must not count toward multi-node RDMA.
+		if suspended, found, _ := unstructured.NestedBool(wg, "suspend"); found && suspended {
 			continue
 		}
 		tmpl, _, _ := unstructured.NestedMap(wg, "template")

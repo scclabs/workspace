@@ -80,7 +80,7 @@ func fullDefaults(t *testing.T) *v1.WorkspaceTemplateDefaults {
 			GracePeriodAfterExpiry: ptrDuration(7 * 24 * time.Hour),
 		},
 		Registry: &v1.WorkspaceRegistrySpec{
-			Enabled:           true,
+			Enabled:           new(true),
 			StorageQuota:      mustQuantity(t, "100Gi"),
 			AttachToDefaultSA: new(true),
 			DeletionPolicy:    "Retain",
@@ -158,7 +158,7 @@ func TestMergeInheritsUnsetWorkspaceFields(t *testing.T) {
 		got.Lifecycle.GracePeriodAfterExpiry.Duration != 7*24*time.Hour {
 		t.Errorf("Lifecycle = %+v", got.Lifecycle)
 	}
-	if got.Registry == nil || !got.Registry.Enabled {
+	if got.Registry == nil || !got.Registry.IsEnabled() {
 		t.Fatalf("Registry = %+v, want inherited enabled registry", got.Registry)
 	}
 	if got.Registry.StorageQuota == nil || got.Registry.StorageQuota.Cmp(resource.MustParse("100Gi")) != 0 {
@@ -206,7 +206,7 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 			FreezeAccessOnExpiry: new(false),
 		},
 		Registry: &v1.WorkspaceRegistrySpec{
-			Enabled:           true,
+			Enabled:           new(true),
 			Project:           "custom-proj",
 			StorageQuota:      mustQuantity(t, "500Gi"),
 			AttachToDefaultSA: new(false),
@@ -261,7 +261,7 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 	if got.Lifecycle.GracePeriodAfterExpiry == nil {
 		t.Errorf("Lifecycle.GracePeriodAfterExpiry not inherited")
 	}
-	if got.Registry == nil || !got.Registry.Enabled || got.Registry.Project != "custom-proj" {
+	if got.Registry == nil || !got.Registry.IsEnabled() || got.Registry.Project != "custom-proj" {
 		t.Fatalf("Registry = %+v, want enabled custom-proj", got.Registry)
 	}
 	if got.Registry.StorageQuota == nil || got.Registry.StorageQuota.Cmp(resource.MustParse("500Gi")) != 0 {
@@ -284,9 +284,21 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 	}
 
 	// Explicit registry: {enabled: false} opts out of a template with registry.enabled=true.
-	optOut := Merge(v1.WorkspaceSpec{Registry: &v1.WorkspaceRegistrySpec{Enabled: false}}, def)
-	if optOut.Registry == nil || optOut.Registry.Enabled {
+	optOut := Merge(v1.WorkspaceSpec{Registry: &v1.WorkspaceRegistrySpec{Enabled: new(false)}}, def)
+	if optOut.Registry == nil || optOut.Registry.IsEnabled() {
 		t.Errorf("expected explicit registry.enabled=false to stay false, got %+v", optOut.Registry)
+	}
+	// Omitting enabled while overriding storageQuota inherits template enabled=true (BUG-07).
+	inherited := Merge(v1.WorkspaceSpec{Registry: &v1.WorkspaceRegistrySpec{StorageQuota: mustQuantity(t, "250Gi")}}, def)
+	if inherited.Registry == nil || !inherited.Registry.IsEnabled() {
+		t.Errorf("expected omitted registry.enabled to inherit template true, got %+v", inherited.Registry)
+	}
+	// Explicit allowAdopt=false overrides template allowAdopt=true.
+	defAdopt := def.DeepCopy()
+	defAdopt.Registry.AllowAdopt = new(true)
+	overrideAdopt := Merge(v1.WorkspaceSpec{Registry: &v1.WorkspaceRegistrySpec{AllowAdopt: new(false)}}, defAdopt)
+	if overrideAdopt.Registry == nil || overrideAdopt.Registry.IsAllowAdopt() {
+		t.Errorf("expected explicit registry.allowAdopt=false to override template true, got %+v", overrideAdopt.Registry)
 	}
 }
 

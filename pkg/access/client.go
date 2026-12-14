@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -65,13 +66,20 @@ type Client struct {
 	Now         func() time.Time
 }
 
+func defaultPlatformNamespace() string {
+	if ns := strings.TrimSpace(os.Getenv("WORKSPACE_NAMESPACE")); ns != "" {
+		return ns
+	}
+	return "workspace-system"
+}
+
 // NewClient constructs an access Client with default platform identity namespaces.
 func NewClient(kube kubernetes.Interface) *Client {
 	return &Client{
 		Kube:       kube,
 		AccountsNS: naming.AccountsNamespace,
 		ManagersNS: naming.ManagersNamespace,
-		PlatformNS: "workspace-system",
+		PlatformNS: defaultPlatformNamespace(),
 	}
 }
 
@@ -93,7 +101,7 @@ func (c *Client) platformNS() string {
 	if strings.TrimSpace(c.PlatformNS) != "" {
 		return c.PlatformNS
 	}
-	return "workspace-system"
+	return defaultPlatformNamespace()
 }
 
 func (c *Client) maxTokenTTL() time.Duration {

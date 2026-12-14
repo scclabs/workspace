@@ -35,6 +35,14 @@ integrations:
   ## <fullname>-httproute-policy VAP always guards tenant HTTPRoute/GRPCRoute CRs.
   gatewayAPI:
     enabled: false
+  ## Cilium CiliumNetworkPolicy RBAC opt-in (auto-enabled when platform.config.network.engine
+  ## is "cilium" or "dual"). Defaults to false so stock K8s clusters grant zero cilium.io RBAC.
+  cilium:
+    enabled: false
+  ## Multus MultiNetworkPolicy RBAC opt-in (auto-enabled when platform.config.network.rocePolicyFor
+  ## is non-empty). Defaults to false so stock K8s clusters grant zero k8s.cni.cncf.io RBAC.
+  multus:
+    enabled: false
 
 ## Kueue queue/cohort/flavor projection (default true; automatically skipped at runtime when Kueue v1beta2 is absent).
 kueue:
@@ -96,13 +104,21 @@ manager:
     pullPolicy: IfNotPresent
 
   ## Scale and runtime tuning flags passed to the controller-manager.
-  ## Execution mode: "all" (default, controllers + optional webhook), "controller" (controllers only), or "webhook" (webhooks only).
+  ## Execution mode: "all" (default, controllers + optional webhook), "controller" (controllers only),
+  ## "global" (cluster-scoped controllers only), "workspace-shard" (sharded tenant controllers only),
+  ## or "webhook" (stateless admission webhooks only).
   mode: all
   kubeAPIQPS: 100
   kubeAPIBurst: 200
+  webhookKubeAPIQPS: 1000
+  webhookKubeAPIBurst: 2000
   maxConcurrentReconciles: 8
-  ## Prometheus metrics cardinality mode ("compact" or "full"). Defaults to "compact" to prevent high-cardinality time series explosion at scale.
+  ## Prometheus metrics cardinality mode ("compact", "summary", or "full").
+  ## Defaults to "compact" to prevent high-cardinality time series explosion at scale;
+  ## "summary" omits per-workspace labels entirely for 10,000+ tenant clusters.
   metricsCardinality: compact
+  ## Omit per-node status.nodes entries on ResourcePool to shrink etcd objects at 10k-node scale.
+  omitNodeSlotsInStatus: false
   ## Enable HTTP/2 for webhook and metrics servers.
   enableHTTP2: true
   ## Enable zap development-mode logging (false = structured JSON production logging).
@@ -221,6 +237,26 @@ manager:
   extraVolumes: []
   extraVolumeMounts: []
 
+## Optional split control-plane topology for large clusters (10,000+ Workspaces / 10,000 Nodes).
+## Separates cluster-global controllers (ResourcePool, CohortProjection, NodeHardwareProbe,
+## WorkloadAccounting, ShardRebalancer) into an HA Deployment (--mode=global --leader-elect)
+## and tenant controllers into a homogeneous sharded StatefulSet (--mode=workspace-shard).
+topology:
+  splitControlPlane:
+    enabled: false
+    global:
+      replicas: 2
+      resources: {}
+      gomemlimit: "440MiB"
+      pdb:
+        enabled: false
+        minAvailable: 1
+        # maxUnavailable: ""
+    shards:
+      count: 4
+      resources: {}
+      gomemlimit: "440MiB"
+
 ## RBAC configuration
 ##
 rbac:
@@ -231,9 +267,9 @@ rbac:
     ##
     enabled: false
 
-  ## Allow project-member-edit (workspace-edit) to open interactive pods/exec and
-  ## pods/attach sessions (pods/portforward stays allowed). Set false in shared
-  ## multi-user namespaces where interactive shell access should go through SSH.
+  ## Allow project-member-edit (workspace-edit) to open interactive pods/exec,
+  ## pods/attach, and pods/portforward sessions. Set false in shared multi-user
+  ## namespaces where interactive shell/tunnel access should go through SSH.
   allowMemberPodExec: true
 
   ## Allow workspace-external-runner to open interactive pods/exec, pods/attach,
@@ -388,8 +424,6 @@ admissionPolicy:
   # Defaults to ["Deny"] when null. Use ["Warn", "Audit"] during canary rollout
   # without weakening tenantPolicyActions.
   hardeningPolicyActions: null
-  # Deprecated alias for hardeningPolicyActions (kept for backward compatibility).
-  devboxHardeningActions: null
   # ServiceAccount username prefixes exempted from tenant-policy (each entry must use full
   # "system:serviceaccount:<namespace>:" format; the controller-manager ServiceAccount
   # "system:serviceaccount:<release-ns>:<sa-name>" is always included automatically).
@@ -398,6 +432,12 @@ admissionPolicy:
   trustedServiceAccountPrefixes: null
   # Namespace suffixes exempted from tenant admission VAPs (e.g. ["-build"] in ecosystem presets).
   exemptNamespaceSuffixes: []
+  # Namespace label keys exempted from tenant admission VAPs & MutatingWebhookConfiguration
+  # (e.g. ["workspace.scclabs.dev/build-for"] in ecosystem presets). Defaults to [] for zero coupling.
+  exemptNamespaceLabelKeys: []
+  # Optional allowlist of Gateway listener sectionNames permitted in tenant HTTPRoute/GRPCRoute
+  # parentRefs when integrations.gatewayAPI.enabled=true. Empty allows any sectionName on the platform Gateway.
+  httprouteSectionNames: []
   # Explicit allowlist of controller namespaces whose ServiceAccounts are recognized
   # as system workload controllers in tenant-policy and workload-queue-policy.
   # When null, defaults to ["kube-system", "kueue-system"] plus enabled integration
@@ -442,7 +482,7 @@ admissionPolicy:
   # Reserved Secret names in tenant namespaces protected by secret-policy and blocked from
   # tenant Pod volume/env/envFrom references even before creation (imagePullSecrets references
   # remain permitted so managed pull Secrets attached to ServiceAccount/default work).
-  # "imgbuild-registry-pull" is appended automatically when registry.enabled=true.
+  # registry.harbor.pullSecretName (default "workspace-registry-pull") is appended automatically when registry.enabled=true.
   reservedSecretNames: []
   # Reserved Secret name prefixes in tenant namespaces protected by secret-policy and blocked from
   # tenant Pod volume/env/envFrom/imagePullSecrets references even before creation.
@@ -476,6 +516,12 @@ prometheus:
   ## Custom ServiceMonitor annotations
   ##
   # annotations: {}
+
+  ## Optional custom CA Secret for ServiceMonitor TLS verification when certManager.enabled=false.
+  ## Avoids insecureSkipVerify: true when sending bearer tokens over HTTPS.
+  tlsConfig:
+    caSecretName: ""
+    caSecretKey: "ca.crt"
 
   ## Optional PrometheusRule alerting rules (monitoring.coreos.com/v1).
   ## Requires prometheus-operator CRDs in the cluster.
@@ -533,3 +579,10 @@ registry:
     rotationGracePeriod: "10m"
     # Remaining TTL fraction triggering proactive dual-slot rotation (0 < threshold < 1).
     rotationThreshold: 0.2
+    # Name of the managed Docker registry pull Secret reconciled into tenant namespaces.
+    pullSecretName: "workspace-registry-pull"
+    # Opt-in adoption of legacy imgbuild-managed pull Secrets (also adds "imgbuild" to protectedManagedBy).
+    adoptLegacySecret: false
+    # Token-bucket rate limit for outbound Harbor API requests.
+    qps: 20
+    burst: 40

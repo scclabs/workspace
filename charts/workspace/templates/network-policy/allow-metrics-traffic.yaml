@@ -1,5 +1,6 @@
 {{- $np := .Values.networkPolicy | default dict }}
 {{- $mgrEnabled := eq (include "workspace.managerEnabled" .) "true" }}
+{{- $splitControlPlane := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
 {{- $metrics := .Values.metrics | default dict }}
 {{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
 {{- $metricsPort := $metrics.port | default 8443 }}
@@ -36,4 +37,38 @@ spec:
         - port: {{ $metricsPort }}
           protocol: TCP
     {{- end }}
+{{- if $splitControlPlane }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ include "workspace.resourceName" (dict "suffix" "allow-global-metrics-traffic" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      control-plane: global-controller
+      app.kubernetes.io/name: {{ include "workspace.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: {{ $healthPort }}
+          protocol: TCP
+    {{- if $metricsEnabled }}
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            metrics: enabled
+      ports:
+        - port: {{ $metricsPort }}
+          protocol: TCP
+    {{- end }}
+{{- end }}
 {{- end }}

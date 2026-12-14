@@ -84,7 +84,13 @@ func (s *Service) resolveAccessTarget(ctx context.Context, workspace, namespace 
 	if validateErr != nil {
 		return "", "", false, validateErr
 	}
-	return ns, ownerWS, false, nil
+	suspended := false
+	if ownerWS != "" && s.Clients != nil && s.Clients.Core != nil {
+		if wsObj, getErr := s.getWorkspace(ctx, ownerWS); getErr == nil {
+			suspended = isWorkspaceEffectivelySuspended(wsObj)
+		}
+	}
+	return ns, ownerWS, suspended, nil
 }
 
 func (s *Service) resolveAccessTargetAndSA(
@@ -337,6 +343,9 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 	if err != nil {
 		return err
 	}
+	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return fmt.Errorf("account %s/%s is frozen by Workspace suspension/expiry; resume the Workspace before changing role", s.AccountsNS, sa.Name)
+	}
 
 	updated := sa.DeepCopy()
 	if updated.Labels == nil {
@@ -378,6 +387,9 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 	}
 	if _, err := ValidateDuration(duration); err != nil {
 		return 1, err
+	}
+	if duration > MaxExecDuration {
+		return 1, fmt.Errorf("ephemeral exec duration %s exceeds maximum allowed %s", duration, MaxExecDuration)
 	}
 	// Delegate token issuance to pkg/access.Client.CreateToken so expired/suspended/frozen
 	// and TTL-clamping guardrails are enforced identically to kubeconfig issuance.
@@ -607,6 +619,9 @@ func (s *Service) DeleteAccess(ctx context.Context, workspace, namespace, kindRa
 	sa, err := s.accessClient().ResolveServiceAccount(ctx, wsName, targetNS, subjectOrName, explicitName)
 	if err != nil {
 		return err
+	}
+	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return fmt.Errorf("account %s/%s is frozen by Workspace suspension/expiry; resume the Workspace before changing role", s.AccountsNS, sa.Name)
 	}
 	if targetErr == nil && targetNS != "" {
 		rbName := naming.TenantRoleBindingName(sa.Name)

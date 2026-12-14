@@ -157,7 +157,7 @@ type NodeHardwareProbeReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=create;get;list;watch
+// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=create;get;list;patch;watch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch
 
@@ -207,13 +207,7 @@ func (r *NodeHardwareProbeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return r.handlePlatformConfigEvent(ctx)
 	})
 	isPlatformConfig := predicate.NewPredicateFuncs(func(o client.Object) bool {
-		if o.GetName() != platform.ConfigMapName {
-			return false
-		}
-		if r.Config != nil && r.Config.Namespace != "" {
-			return o.GetNamespace() == r.Config.Namespace
-		}
-		return true
+		return o != nil && o.GetNamespace() == platformNS && o.GetName() == platform.ConfigMapName
 	})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Node{}, builder.WithPredicates(nodeChangedPredicate())).
@@ -383,7 +377,6 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 // is no need to revisit them on every Node event.
 type PriorityClassInstaller struct {
 	Client client.Client
-	Config *platformloader.Loader
 }
 
 // NeedLeaderElection makes only the leader create the PriorityClasses.

@@ -1,0 +1,225 @@
+{{- if eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
+{{- $mgr := .Values.manager | default dict }}
+{{- $globalCfg := (((.Values.topology | default dict).splitControlPlane | default dict).global | default dict) }}
+{{- $globalPDB := $globalCfg.pdb | default dict }}
+{{- $img := $mgr.image | default dict }}
+{{- $healthPort := ($mgr.healthProbe | default dict).port | default 8081 }}
+{{- $metrics := .Values.metrics | default dict }}
+{{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
+{{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
+{{- $cm := .Values.certManager | default dict }}
+{{- $metricsCertEnabled := and $cm.enabled $metricsEnabled $metricsSecure }}
+{{- $enabledIntegrations := include "workspace.enabledIntegrationsCSV" . }}
+{{- $rpEnabled := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
+{{- $shardCount := include "workspace.effectiveShardCount" . | int }}
+{{- $kubeAPIQPS := $mgr.kubeAPIQPS | default 100 }}
+{{- $kubeAPIBurst := $mgr.kubeAPIBurst | default 200 }}
+{{- $maxConcurrentReconciles := $mgr.maxConcurrentReconciles | default 8 }}
+{{- $metricsCardinality := $mgr.metricsCardinality | default "compact" }}
+{{- $omitNodeSlots := false }}
+{{- if and (hasKey $mgr "omitNodeSlotsInStatus") (not (kindIs "invalid" $mgr.omitNodeSlotsInStatus)) $mgr.omitNodeSlotsInStatus }}
+{{-   $omitNodeSlots = true }}
+{{- end }}
+{{- $enableHTTP2 := true }}
+{{- if and (hasKey $mgr "enableHTTP2") (not (kindIs "invalid" $mgr.enableHTTP2)) }}
+{{-   $enableHTTP2 = $mgr.enableHTTP2 }}
+{{- end }}
+{{- $zapDevelopment := false }}
+{{- if and (hasKey $mgr "zapDevelopment") (not (kindIs "invalid" $mgr.zapDevelopment)) }}
+{{-   $zapDevelopment = $mgr.zapDevelopment }}
+{{- end }}
+{{- $gomemlimit := "440MiB" }}
+{{- if and (hasKey $globalCfg "gomemlimit") (not (kindIs "invalid" $globalCfg.gomemlimit)) }}
+{{-   $gomemlimit = toString $globalCfg.gomemlimit }}
+{{- else if and (hasKey $mgr "gomemlimit") (not (kindIs "invalid" $mgr.gomemlimit)) }}
+{{-   $gomemlimit = toString $mgr.gomemlimit }}
+{{- end }}
+{{- $resources := $globalCfg.resources | default $mgr.resources }}
+# RES-02: HA cluster-global controller Deployment (--mode=global --leader-elect)
+# owning ResourcePool, CohortProjection, NodeHardwareProbe, WorkloadAccounting,
+# PriorityClassInstaller, and startup ShardRebalancer independently from workspace shards.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "global-controller" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: global-controller
+spec:
+  replicas: {{ $globalCfg.replicas | default 2 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "workspace.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      control-plane: global-controller
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/default-container: manager
+      labels:
+        app.kubernetes.io/name: {{ include "workspace.name" . }}
+        helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
+        control-plane: global-controller
+    spec:
+      {{- with $mgr.topologySpreadConstraints }}
+      topologySpreadConstraints: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mgr.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with $mgr.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mgr.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mgr.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $mgr.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+      - name: manager
+        args:
+        {{- if $metricsEnabled }}
+        - --metrics-bind-address=:{{ $metrics.port | default 8443 }}
+        {{- if not $metricsSecure }}
+        - --metrics-secure=false
+        {{- end }}
+        {{- if $metricsCertEnabled }}
+        - --metrics-cert-path=/tmp/k8s-metrics-server/metrics-certs
+        {{- end }}
+        {{- else }}
+        - --metrics-bind-address=0
+        {{- end }}
+        - --health-probe-bind-address=:{{ $healthPort }}
+        - --accounts-namespace={{ include "workspace.accountsNamespace" . }}
+        - --managers-namespace={{ include "workspace.managersNamespace" . }}
+        - --manager-sa-name={{ include "workspace.serviceAccountName" . }}
+        - --mode=global
+        - --leader-elect
+        - --controllers={{ include "workspace.controllersCSV" . }}
+        - --kube-api-qps={{ $kubeAPIQPS }}
+        - --kube-api-burst={{ $kubeAPIBurst }}
+        - --max-concurrent-reconciles={{ $maxConcurrentReconciles }}
+        - --metrics-cardinality={{ $metricsCardinality }}
+        - --enable-http2={{ $enableHTTP2 }}
+        - --zap-devel={{ $zapDevelopment }}
+        - --shard-count={{ $shardCount }}
+        {{- if ne $enabledIntegrations "" }}
+        - --enabled-integrations={{ $enabledIntegrations }}
+        {{- end }}
+        {{- if eq (include "workspace.kueueEnabled" .) "false" }}
+        - --enable-kueue=false
+        {{- end }}
+        {{- if not $rpEnabled }}
+        - --enable-resourcepool-controller=false
+        {{- end }}
+        {{- if $omitNodeSlots }}
+        - --omit-node-slots-in-status=true
+        {{- end }}
+        env:
+        - name: WORKSPACE_NAMESPACE
+          value: {{ .Release.Namespace }}
+        {{- if ne $gomemlimit "" }}
+        - name: GOMEMLIMIT
+          value: {{ $gomemlimit | quote }}
+        {{- end }}
+        image: "{{ $img.repository | default "controller" }}{{- if not (contains "@" ($img.repository | default "controller")) }}:{{ $img.tag | default .Chart.AppVersion }}{{- end }}"
+        {{- with $img.pullPolicy }}
+        imagePullPolicy: {{ . }}
+        {{- end }}
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: {{ $healthPort }}
+          initialDelaySeconds: 15
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: {{ $healthPort }}
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        ports:
+        - containerPort: {{ $healthPort }}
+          name: health
+          protocol: TCP
+        {{- if $metricsEnabled }}
+        - containerPort: {{ $metrics.port | default 8443 }}
+          name: metrics
+          protocol: TCP
+        {{- end }}
+        resources:
+          {{- if $resources }}
+          {{- toYaml $resources | nindent 10 }}
+          {{- else }}
+          {}
+          {{- end }}
+        securityContext:
+          {{- if $mgr.securityContext }}
+          {{- toYaml $mgr.securityContext | nindent 10 }}
+          {{- else }}
+          {}
+          {{- end }}
+        volumeMounts:
+          {{- if $metricsCertEnabled }}
+          - mountPath: /tmp/k8s-metrics-server/metrics-certs
+            name: metrics-certs
+            readOnly: true
+          {{- else }}
+          []
+          {{- end }}
+      securityContext:
+        {{- if $mgr.podSecurityContext }}
+        {{- toYaml $mgr.podSecurityContext | nindent 8 }}
+        {{- else }}
+        {}
+        {{- end }}
+      serviceAccountName: {{ include "workspace.serviceAccountName" . }}
+      {{- if and (hasKey $mgr "terminationGracePeriodSeconds") (not (kindIs "invalid" $mgr.terminationGracePeriodSeconds)) }}
+      terminationGracePeriodSeconds: {{ $mgr.terminationGracePeriodSeconds }}
+      {{- end }}
+      volumes:
+        {{- if $metricsCertEnabled }}
+        - name: metrics-certs
+          secret:
+            defaultMode: 420
+            secretName: {{ include "workspace.metricsCertSecretName" . }}
+        {{- else }}
+        []
+        {{- end }}
+{{- if $globalPDB.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "global-controller" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: global-controller
+spec:
+  {{- if and (hasKey $globalPDB "maxUnavailable") (not (kindIs "invalid" $globalPDB.maxUnavailable)) (ne (toString $globalPDB.maxUnavailable) "") }}
+  maxUnavailable: {{ $globalPDB.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ $globalPDB.minAvailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "workspace.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      control-plane: global-controller
+{{- end }}
+{{- end }}

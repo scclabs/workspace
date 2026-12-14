@@ -4,8 +4,8 @@
 | --- | --- | --- | --- | --- |
 | `InstanceType` | `it` | Cluster | 无（静态目录，CEL 准入校验） | 可选算力切片：CPU、内存、多厂商 GPU / 受控 MIG、RDMA（受限 CNI 注解白名单）、nodeSelector、容忍度（Tier 0 可写） |
 | `ResourcePool` | `rp` | Cluster | 有 | 物理硬件池归组、污点权属、N+1 热备、Kueue TAS 拓扑声明、动态容量与 `freeGPUBuckets`/有界 `nodeSlots` 统计（Tier 0 可写） |
-| `Workspace` | `ws` | Cluster | 有 | 唯一租户治理边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 按需进程内投影 `network` / `quota` / `compute`（`reserved`/`ondemand`/`spot` 三层队列） / `storagePools` 白名单 + 共享资源同步 + 托管 RoleBinding 过期清理与无损冻结/恢复 |
-| `WorkspaceTemplate` | `wst` | Cluster | 无（Tier 0 模板目录，CEL 准入校验） | Tier 0 预置模板：`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`，在 `Workspace` 创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
+| `Workspace` | `ws` | Cluster | 有 | 唯一租户治理边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 按需进程内投影 `network` / `quota` / `compute`（`reserved`/`ondemand`/`spot` 三层队列） / `storagePools` 白名单 + 可选异步 Harbor 镜像仓 `registry` + 共享资源同步 + 托管 RoleBinding 过期清理与无损冻结/恢复 |
+| `WorkspaceTemplate` | `wst` | Cluster | 无（Tier 0 模板目录，CEL 准入校验） | Tier 0 预置模板：`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,deletionProtection,lifecycle}`，在 `Workspace` 创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
 
 ---
 
@@ -195,8 +195,21 @@ spec:
     injectProxy: false
     gatewayAccessMode: Shared       # Shared（默认，合并模板后在控制器侧取默认）| Dedicated
 
+  registry:                         # 可选（需 Helm 开启 registry.enabled=true）；由独立异步 WorkspaceRegistryReconciler 编排
+    enabled: true                   # *bool：支持 WorkspaceTemplate 精确继承与租户显式开关
+    # project: ""                   # 可选覆盖 Harbor 项目名（默认 <projectPrefix><namespace>；配好后不可变）
+    # allowAdopt: false             # *bool：允许纳管已有 Harbor 项目（仅集群管理员可设为 true）
+    storageQuota: 50Gi              # 可选（CEL 要求 > 0）；留空继承平台默认 --harbor-storage-quota-bytes
+    autoScan: true                  # 推送镜像自动漏洞扫描
+    public: false                   # 是否公开只读
+    deletionPolicy: Retain          # Retain（默认，仅吊销拉取 Robot）| Delete（删除项目，仅集群管理员可设置）
+    # tagRetention:                 # 可选 Harbor 标签保留策略（清空后自动删除受管规则）
+    #   keepLastPushed: 20
+    #   schedule: Weekly            # Daily | Weekly
+    # immutableTags: []             # 可选不可变标签模式（最多 16 条）
+
   # syncSharedResources: true       # 默认新建 NS=true，纳管 NS=false
-  # enforceSecurityPolicy: true     # 默认新建 NS=true，纳管 NS=false
+  # enforceSecurityPolicy: true     # 默认新建 NS=true，纳管 NS=false（非集群管理员不可设为 false）
 
   templateRef:                      # 可选；创建期一次性物化 WorkspaceTemplate 默认值到 Workspace.spec（UPDATE 时不可变）
     name: tier-llm
@@ -210,7 +223,9 @@ spec:
   deletionPolicy: Retain            # Retain（默认）| Delete
 ```
 
-**`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`TemplateResolved`、`Expired`、`RetentionExpired`。
+**`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady`、`TemplateResolved`、`Expired`、`RetentionExpired`。
+
+**`Workspace.status.registry` 字段**（控制器只读权威状态）：`phase`（`Ready` / `Pending` / `Conflict` / `Disabled` / `Error`）、`project`、`provisionedProject`、`projectID`、`consoleURL`、`pullSecret`、`storageQuotaBytes`、`storageUsedBytes`、`activeRobotID`、`activeRobotName`、`activeRobotSlot`、`activeRobotExpiresAt`、`prevRobotID`、`prevRobotName`、`prevRobotRetireAt`、`policySpecHash`、`lastRotatedNonce`、`message`。手动触发密钥轮换可向 `Workspace` 写入注解 `workspace.scclabs.dev/rotate-registry-at: "<timestamp>"`。
 
 **`Workspace.spec.namespaceMetadata` 校验**：CRD CEL 内置禁止 `workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 等核心保留前缀；控制器同时叠加校验 `workspace-platform` 中可配置的 `security.protectedMetadataPrefixes`（如内部生态预设中的 `gateway.scclabs.dev/`、`imgbuild.scclabs.dev/`、`obs.scclabs.dev/`）。
 

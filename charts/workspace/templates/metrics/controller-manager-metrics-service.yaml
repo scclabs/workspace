@@ -2,6 +2,8 @@
 {{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
 {{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
 {{- $metricsPort := $metrics.port | default 8443 }}
+{{- $dedicatedWebhook := and (eq (include "workspace.webhookDedicated" .) "true") (eq (include "workspace.webhookEnabled" .) "true") }}
+{{- $splitControlPlane := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
 {{- if $metricsEnabled }}
 apiVersion: v1
 kind: Service
@@ -23,4 +25,52 @@ spec:
   selector:
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     control-plane: controller-manager
+{{- if $dedicatedWebhook }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+  name: {{ include "workspace.resourceName" (dict "suffix" "webhook-metrics-service" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  ports:
+  - name: {{ if $metricsSecure }}https{{ else }}http{{ end }}
+    port: {{ $metricsPort }}
+    protocol: TCP
+    targetPort: {{ $metricsPort }}
+  selector:
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+{{- end }}
+{{- if $splitControlPlane }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: global-controller
+  name: {{ include "workspace.resourceName" (dict "suffix" "global-metrics-service" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  ports:
+  - name: {{ if $metricsSecure }}https{{ else }}http{{ end }}
+    port: {{ $metricsPort }}
+    protocol: TCP
+    targetPort: {{ $metricsPort }}
+  selector:
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: global-controller
+{{- end }}
 {{- end }}

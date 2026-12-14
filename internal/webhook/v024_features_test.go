@@ -426,13 +426,22 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 	assertWebhookMetricInc(t, webhookNameWorkload, metricResultErrored, reasonInvalidRequest, b)
 
 	b = webhookMetricCount(t, webhookNameWorkload, metricResultAllowed, reasonExempt)
-	resp = runWorkload("metrics-strict", "alice", map[string]any{
+	deletingJobRaw, _ := json.Marshal(map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
 		"metadata":   map[string]any{"name": "deleting-job", "namespace": "metrics-strict", "deletionTimestamp": "2026-12-07T00:00:00Z"},
 	})
+	resp = wm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Namespace: "metrics-strict",
+			UserInfo:  authnv1.UserInfo{Username: "alice"},
+			Object:    runtime.RawExtension{Raw: deletingJobRaw},
+			OldObject: runtime.RawExtension{Raw: deletingJobRaw},
+		},
+	})
 	if !resp.Allowed {
-		t.Fatalf("expected deleting job allowed, got %+v", resp.Result)
+		t.Fatalf("expected finalizer-only deleting job update allowed, got %+v", resp.Result)
 	}
 	assertWebhookMetricInc(t, webhookNameWorkload, metricResultAllowed, reasonExempt, b)
 

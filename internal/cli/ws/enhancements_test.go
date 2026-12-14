@@ -443,7 +443,7 @@ func TestDryRunAdmissionRejection(t *testing.T) {
 		t.Fatalf("DryRun error = %v, want rejection summary", err)
 	}
 	out := handles.out.String()
-	for _, want := range []string{"Pod/trainer: REJECTED", "Service/trainer-svc: ACCEPTED", "HTTP 422", "hints:", "RDMA resources need an RDMA-capable ResourcePool"} {
+	for _, want := range []string{"Pod/default/trainer: REJECTED", "Service/default/trainer-svc: ACCEPTED", "HTTP 422", "hints:", "RDMA resources need an RDMA-capable ResourcePool"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("rejection output missing %q:\n%s", want, out)
 		}

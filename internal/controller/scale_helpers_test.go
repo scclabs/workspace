@@ -41,11 +41,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/internal/integration/kueue"
-	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/internal/resourcepool"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 func TestCacheTransformsPreserveAccountingAndShrinkPayload(t *testing.T) {
@@ -603,8 +603,8 @@ func TestQueueAndResourceQuotaWatchPredicates(t *testing.T) {
 
 	// ClusterQueue and LocalQueue watch predicates filter admittedWorkloads-only churn,
 	// and pass flavorsUsage deltas (B2).
-	cqPred := clusterQueueWatchPredicate()
-	lqPred := localQueueWatchPredicate()
+	cqPred := queueWatchPredicate()
+	lqPred := queueWatchPredicate()
 	cqOld := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{
 			"name":       "team-a-ondemand",
@@ -1042,14 +1042,14 @@ func TestPodCacheTransformRetainsSchedulingFieldsAndStripsHeavyPayload(t *testin
 		got.Spec.Containers[0].Resources.Requests.Name(corev1.ResourceName("nvidia.com/gpu"), resource.DecimalSI).String() != "1" {
 		t.Fatalf("expected container requests retained, got %+v", got.Spec.Containers)
 	}
-	if got.Labels[naming.LabelQueueClass] != "Spot" || got.Labels["app"] != "train" {
-		t.Fatalf("expected labels retained, got %v", got.Labels)
+	if got.Labels[naming.LabelQueueClass] != "Spot" {
+		t.Fatalf("expected accounting label retained, got %v", got.Labels)
 	}
-	if got.Annotations["security.workspace.scclabs.dev/x"] != "keep" {
-		t.Fatalf("expected non-kubectl annotations retained, got %v", got.Annotations)
+	if _, exists := got.Labels["app"]; exists {
+		t.Fatalf("RES-01: expected non-accounting label stripped, got %v", got.Labels)
 	}
-	if _, exists := got.Annotations[annotationLastAppliedConfig]; exists {
-		t.Fatalf("expected last-applied-configuration stripped, got %v", got.Annotations)
+	if got.Annotations != nil {
+		t.Fatalf("RES-01: expected all pod annotations stripped, got %v", got.Annotations)
 	}
 
 	// Heavy payload must be gone.

@@ -261,7 +261,7 @@ func newSimulateCmd(newSvc func() (*Service, error)) *cobra.Command {
 				return err
 			}
 			format := output
-			if jsonOut {
+			if strings.TrimSpace(format) == "" && jsonOut {
 				format = outputFormatJSON
 			}
 			return svc.Simulate(c.Context(), SimulateOptions{
@@ -707,7 +707,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	execCmd.Flags().StringVarP(&execWS, "workspace", "w", "", "Target Workspace name (mutually exclusive with --namespace)")
 	execCmd.Flags().StringVarP(&execNS, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
 	execCmd.Flags().StringVar(&execName, "name", "", "Explicit ServiceAccount name override")
-	execCmd.Flags().DurationVar(&execDuration, "duration", DefaultExecDuration, "Requested ephemeral token lifetime (>= 10m)")
+	execCmd.Flags().DurationVar(&execDuration, "duration", DefaultExecDuration, "Requested ephemeral token lifetime (10m..4h)")
 
 	var (
 		revokeWS   string

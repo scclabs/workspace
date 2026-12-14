@@ -47,13 +47,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
+	"github.com/scclabs/workspace/internal/metrics"
 	"github.com/scclabs/workspace/internal/platformloader"
-	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/internal/resourcepool"
 	"github.com/scclabs/workspace/pkg/instancetype"
-	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 const (
@@ -67,7 +67,7 @@ const (
 	DefaultMaxNodeSlotsInStatus = 256
 	// DefaultPodStatusDebounce coalesces high-frequency Pod scheduling/termination
 	// churn into at most one ResourcePool status refresh per interval per pool.
-	DefaultPodStatusDebounce = 2 * time.Second
+	DefaultPodStatusDebounce = 5 * time.Second
 )
 
 // ResourcePoolReconciler manages physical node pool taints, node warming clearance,
@@ -77,11 +77,15 @@ type ResourcePoolReconciler struct {
 	Config                  *platformloader.Loader
 	Recorder                events.EventRecorder
 	Accounting              *NodeAccountingStore
+	Topology                *ClusterTopologyIndex
 	MaxConcurrentReconciles int
 
 	// MaxNodeSlotsInStatus optionally overrides DefaultMaxNodeSlotsInStatus (256).
 	MaxNodeSlotsInStatus int
-	// PodStatusDebounceInterval optionally overrides DefaultPodStatusDebounce (2s).
+	// OmitNodeSlotsInStatus omits pool.Status.NodeSlots entirely (keeping compact
+	// FreeGPUBuckets) to minimize etcd write amplification on large pools (RES-01).
+	OmitNodeSlotsInStatus bool
+	// PodStatusDebounceInterval optionally overrides DefaultPodStatusDebounce (5s).
 	// Set negative to disable Pod-churn debouncing.
 	PodStatusDebounceInterval time.Duration
 	// Now optionally overrides time.Now in tests.
@@ -90,6 +94,7 @@ type ResourcePoolReconciler struct {
 	debounceMu     sync.Mutex
 	lastStatusSync map[string]time.Time
 	podDriven      map[string]bool
+	urgent         map[string]bool
 	lastExtraGPUs  []string
 }
 
@@ -130,6 +135,10 @@ func (r *ResourcePoolReconciler) markPoolUrgent(name string) {
 		return
 	}
 	r.debounceMu.Lock()
+	if r.urgent == nil {
+		r.urgent = map[string]bool{}
+	}
+	r.urgent[name] = true
 	delete(r.podDriven, name)
 	r.debounceMu.Unlock()
 }
@@ -139,10 +148,13 @@ func (r *ResourcePoolReconciler) markPoolPodDriven(name string) {
 		return
 	}
 	r.debounceMu.Lock()
+	if r.urgent[name] {
+		r.debounceMu.Unlock()
+		return
+	}
 	if r.podDriven == nil {
 		r.podDriven = map[string]bool{}
 	}
-	// Only mark pod-driven when no urgent sync is already pending.
 	if _, exists := r.lastStatusSync[name]; exists {
 		r.podDriven[name] = true
 	}
@@ -155,11 +167,19 @@ func (r *ResourcePoolReconciler) checkAndConsumeDebounce(pool *v1.ResourcePool) 
 	}
 	window := r.podStatusDebounce()
 	if window <= 0 || pool.Generation != pool.Status.ObservedGeneration {
-		r.markPoolUrgent(pool.Name)
+		r.debounceMu.Lock()
+		delete(r.urgent, pool.Name)
+		delete(r.podDriven, pool.Name)
+		r.debounceMu.Unlock()
 		return 0
 	}
 	r.debounceMu.Lock()
 	defer r.debounceMu.Unlock()
+	if r.urgent[pool.Name] {
+		delete(r.urgent, pool.Name)
+		delete(r.podDriven, pool.Name)
+		return 0
+	}
 	if !r.podDriven[pool.Name] {
 		return 0
 	}
@@ -182,6 +202,7 @@ func (r *ResourcePoolReconciler) recordStatusSynced(name string) {
 	}
 	r.lastStatusSync[name] = r.now()
 	delete(r.podDriven, name)
+	delete(r.urgent, name)
 	r.debounceMu.Unlock()
 }
 
@@ -189,6 +210,7 @@ func (r *ResourcePoolReconciler) clearPoolDebounceState(name string) {
 	r.debounceMu.Lock()
 	delete(r.lastStatusSync, name)
 	delete(r.podDriven, name)
+	delete(r.urgent, name)
 	r.debounceMu.Unlock()
 }
 
@@ -223,6 +245,11 @@ func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(ctx context.Context, ex
 
 // SetupWithManager registers the ResourcePool controller and Pod accounting.
 func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Topology != nil {
+		if err := r.Topology.AttachToManager(context.Background(), mgr); err != nil {
+			return err
+		}
+	}
 	if r.Accounting != nil {
 		if initCfg, err := platformloader.Load(context.Background(), mgr.GetAPIReader(), r.platformNamespace()); err == nil && initCfg != nil {
 			r.debounceMu.Lock()
@@ -368,6 +395,17 @@ func (r *ResourcePoolReconciler) poolsForPod(ctx context.Context, obj client.Obj
 	if !ok || pod.Spec.NodeName == "" {
 		return nil
 	}
+	if r.Topology != nil {
+		poolNames := r.Topology.PoolsForNode(pod.Spec.NodeName)
+		if len(poolNames) == 0 {
+			return nil
+		}
+		out := make([]reconcile.Request, len(poolNames))
+		for i, pn := range poolNames {
+			out[i] = reconcile.Request{NamespacedName: client.ObjectKey{Name: pn}}
+		}
+		return out
+	}
 	var node corev1.Node
 	if err := r.Get(ctx, client.ObjectKey{Name: pod.Spec.NodeName}, &node); err != nil {
 		return nil
@@ -435,11 +473,29 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	sel := labels.SelectorFromSet(pool.Spec.NodeSelector)
 
-	var nodes corev1.NodeList
-	if err := r.List(ctx, &nodes); err != nil {
-		return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
+	var (
+		matchedNodes  []*corev1.Node
+		relevantViews []*ImmutableNodeView
+		allNodes      []corev1.Node
+	)
+	if r.Topology != nil && r.Topology.HasPool(pool.Name) {
+		relevantViews = r.Topology.RelevantNodesForPool(pool.Name)
+		matchedNodes = make([]*corev1.Node, 0, len(relevantViews))
+		if !sel.Empty() {
+			for _, nv := range relevantViews {
+				if sel.Matches(labels.Set(nv.Node.Labels)) {
+					matchedNodes = append(matchedNodes, nv.Node)
+				}
+			}
+		}
+	} else {
+		var nodes corev1.NodeList
+		if err := r.List(ctx, &nodes); err != nil {
+			return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
+		}
+		allNodes = nodes.Items
+		matchedNodes = matchPoolNodes(allNodes, sel)
 	}
-	matchedNodes := matchPoolNodes(nodes.Items, sel)
 
 	if err := r.clearReadyWarmingTaints(ctx, &pool, matchedNodes, cfg.GPU.ResourceNames); err != nil {
 		return ctrl.Result{}, err
@@ -457,8 +513,19 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if len(pool.Spec.NodeSelector) > 0 {
-		if err := r.syncNodeTaintsAndLabels(ctx, &pool, wantTaints, effectiveHC, sel, nodes.Items); err != nil {
+		var updatedByName map[string]*corev1.Node
+		if relevantViews != nil {
+			updatedByName, err = r.syncNodeTaintsAndLabelsFromViews(ctx, &pool, wantTaints, effectiveHC, sel, relevantViews)
+		} else {
+			updatedByName, err = r.syncNodeTaintsAndLabels(ctx, &pool, wantTaints, effectiveHC, sel, allNodes)
+		}
+		if err != nil {
 			return ctrl.Result{}, err
+		}
+		for i, n := range matchedNodes {
+			if mod, ok := updatedByName[n.Name]; ok {
+				matchedNodes[i] = mod
+			}
 		}
 	} else if controllerutil.ContainsFinalizer(&pool, naming.FinalizerResourcePool) {
 		if err := r.cleanupPoolTaints(ctx, pool.Name); err != nil {
@@ -630,7 +697,9 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 				freeGPUBuckets = map[string]int32{}
 			}
 			freeGPUBuckets[strconv.Itoa(int(freeOnNode))]++
-			if !truncated {
+			if r.OmitNodeSlotsInStatus {
+				truncated = true
+			} else if !truncated {
 				if len(nodeSlots) < maxSlots {
 					nodeSlots = append(nodeSlots, slot)
 				} else {
@@ -735,6 +804,9 @@ func (r *ResourcePoolReconciler) familyHasGuaranteedGPUsWithConfig(
 		}
 	}
 	poolFam := naming.HardwareFamilyKey(gpuModel, pool.Spec.RDMA)
+	if r.Topology != nil && computeCfg.EffectiveReservedEnabled() {
+		return r.Topology.FamilyHasGuaranteedGPUs(poolFam), nil
+	}
 	var workspaces v1.WorkspaceList
 	err := r.List(ctx, &workspaces, client.MatchingFields{IndexQueueGuaranteeFamily: poolFam})
 	if err == nil {
@@ -825,6 +897,94 @@ func (r *ResourcePoolReconciler) cleanupPoolTaints(ctx context.Context, poolName
 	return nil
 }
 
+func (r *ResourcePoolReconciler) syncNodeTaintsAndLabelsFromViews(
+	ctx context.Context,
+	pool *v1.ResourcePool,
+	wantTaints []v1.ResourcePoolTaint,
+	healthCheck *v1.ResourcePoolHealthCheck,
+	sel labels.Selector,
+	views []*ImmutableNodeView,
+) (map[string]*corev1.Node, error) {
+	isAutoPool := pool.Annotations[naming.AnnotationAutoManaged] == valueTrue
+	autoTaint := healthAutoTaintEnabled(healthCheck)
+	var updated map[string]*corev1.Node
+	for _, nv := range views {
+		node := nv.Node
+		matched := sel.Matches(labels.Set(node.Labels))
+		prev, hadManaged := nv.ManagedPoolTaints[pool.Name]
+		if !matched && !hadManaged {
+			continue
+		}
+		mod, err := r.syncSingleNodeTaintsAndLabels(ctx, pool, node, nv.ManagedPoolTaints, prev, hadManaged, matched, isAutoPool, autoTaint, wantTaints, healthCheck)
+		if err != nil {
+			return updated, err
+		}
+		if mod != nil {
+			if updated == nil {
+				updated = map[string]*corev1.Node{}
+			}
+			updated[mod.Name] = mod
+			if r.Topology != nil {
+				r.Topology.UpsertNode(mod)
+			}
+		}
+	}
+	return updated, nil
+}
+
+func (r *ResourcePoolReconciler) syncSingleNodeTaintsAndLabels(
+	ctx context.Context,
+	pool *v1.ResourcePool,
+	node *corev1.Node,
+	parsedManaged map[string][]v1.ResourcePoolTaint,
+	prev []v1.ResourcePoolTaint,
+	hadManaged, matched, isAutoPool, autoTaint bool,
+	wantTaints []v1.ResourcePoolTaint,
+	healthCheck *v1.ResourcePoolHealthCheck,
+) (*corev1.Node, error) {
+	dropAutoPool := matched && !isAutoPool && node.Labels[naming.LabelAutoPool] != ""
+	var targetTaints []v1.ResourcePoolTaint
+	if matched {
+		targetTaints = wantTaints
+		if autoTaint && resourcepool.NodeHardwareUnhealthy(node, healthCheck) {
+			targetTaints = appendHardwareUnhealthyTaint(targetTaints)
+		}
+	}
+	needTaintSync := len(targetTaints) > 0 || hadManaged
+	var nextTaints []corev1.Taint
+	var managed map[string][]v1.ResourcePoolTaint
+	taintsChanged := false
+	managedChanged := false
+	if needTaintSync {
+		managed = make(map[string][]v1.ResourcePoolTaint, len(parsedManaged)+1)
+		maps.Copy(managed, parsedManaged)
+		delete(managed, pool.Name)
+		nextTaints = resourcepool.ReconcileNodeTaints(node.Spec.Taints, prev, targetTaints, managed)
+		taintsChanged = !taintsEqual(node.Spec.Taints, nextTaints)
+		managedChanged = hadManaged != (len(targetTaints) > 0) || !poolTaintsEqual(prev, targetTaints)
+	}
+	if !dropAutoPool && !taintsChanged && !managedChanged {
+		return nil, nil
+	}
+
+	orig := node.DeepCopy()
+	mod := node.DeepCopy()
+	if dropAutoPool {
+		delete(mod.Labels, naming.LabelAutoPool)
+	}
+	if needTaintSync {
+		mod.Spec.Taints = nextTaints
+		if len(targetTaints) > 0 {
+			managed[pool.Name] = append([]v1.ResourcePoolTaint(nil), targetTaints...)
+		}
+		resourcepool.SetManagedPoolTaints(mod, managed)
+	}
+	if err := patchNodePoolMetadata(ctx, r.Client, orig, mod); err != nil {
+		return nil, fmt.Errorf("sync node %s for pool %s: %w", node.Name, pool.Name, err)
+	}
+	return mod, nil
+}
+
 func (r *ResourcePoolReconciler) syncNodeTaintsAndLabels(
 	ctx context.Context,
 	pool *v1.ResourcePool,
@@ -832,9 +992,10 @@ func (r *ResourcePoolReconciler) syncNodeTaintsAndLabels(
 	healthCheck *v1.ResourcePoolHealthCheck,
 	sel labels.Selector,
 	nodes []corev1.Node,
-) error {
+) (map[string]*corev1.Node, error) {
 	isAutoPool := pool.Annotations[naming.AnnotationAutoManaged] == valueTrue
 	autoTaint := healthAutoTaintEnabled(healthCheck)
+	var updated map[string]*corev1.Node
 	for i := range nodes {
 		node := &nodes[i]
 		matched := sel.Matches(labels.Set(node.Labels))
@@ -843,48 +1004,18 @@ func (r *ResourcePoolReconciler) syncNodeTaintsAndLabels(
 		if !matched && !hadManaged {
 			continue
 		}
-
-		dropAutoPool := matched && !isAutoPool && node.Labels[naming.LabelAutoPool] != ""
-		var targetTaints []v1.ResourcePoolTaint
-		if matched {
-			targetTaints = wantTaints
-			if autoTaint && resourcepool.NodeHardwareUnhealthy(node, healthCheck) {
-				targetTaints = appendHardwareUnhealthyTaint(targetTaints)
+		mod, err := r.syncSingleNodeTaintsAndLabels(ctx, pool, node, managed, prev, hadManaged, matched, isAutoPool, autoTaint, wantTaints, healthCheck)
+		if err != nil {
+			return updated, err
+		}
+		if mod != nil {
+			if updated == nil {
+				updated = map[string]*corev1.Node{}
 			}
-		}
-		needTaintSync := len(targetTaints) > 0 || hadManaged
-		var nextTaints []corev1.Taint
-		taintsChanged := false
-		managedChanged := false
-		if needTaintSync {
-			if managed == nil {
-				managed = map[string][]v1.ResourcePoolTaint{}
-			}
-			delete(managed, pool.Name)
-			nextTaints = resourcepool.ReconcileNodeTaints(node.Spec.Taints, prev, targetTaints, managed)
-			taintsChanged = !taintsEqual(node.Spec.Taints, nextTaints)
-			managedChanged = hadManaged != (len(targetTaints) > 0) || !poolTaintsEqual(prev, targetTaints)
-		}
-		if !dropAutoPool && !taintsChanged && !managedChanged {
-			continue
-		}
-
-		orig := node.DeepCopy()
-		if dropAutoPool {
-			delete(node.Labels, naming.LabelAutoPool)
-		}
-		if needTaintSync {
-			node.Spec.Taints = nextTaints
-			if len(targetTaints) > 0 {
-				managed[pool.Name] = append([]v1.ResourcePoolTaint(nil), targetTaints...)
-			}
-			resourcepool.SetManagedPoolTaints(node, managed)
-		}
-		if err := patchNodePoolMetadata(ctx, r.Client, orig, node); err != nil {
-			return fmt.Errorf("sync node %s for pool %s: %w", node.Name, pool.Name, err)
+			updated[mod.Name] = mod
 		}
 	}
-	return nil
+	return updated, nil
 }
 
 // patchNodePoolMetadata patches pool-managed labels, taints, and the single

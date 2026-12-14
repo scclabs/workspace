@@ -1,0 +1,169 @@
+{{- if and (eq (include "workspace.webhookDedicated" .) "true") (eq (include "workspace.webhookEnabled" .) "true") }}
+{{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
+{{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
+{{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
+{{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
+{{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
+{{- $webhookSA := include "workspace.webhookServiceAccountName" . }}
+{{- $webhookRole := include "workspace.resourceName" (dict "suffix" "webhook-role" "context" $) }}
+# SEC-07: Dedicated least-privilege read-only ServiceAccount & ClusterRole for
+# the standalone admission webhook Deployment. Grants ZERO write permissions to
+# Namespaces, Secrets, RoleBindings, Nodes, or Workspaces.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $webhookSA }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $webhookRole }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  - configmaps
+  - resourcequotas
+  - secrets
+  {{- if $csiMasks }}
+  - persistentvolumeclaims
+  - persistentvolumes
+  {{- end }}
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - daemonsets
+  - deployments
+  - replicasets
+  - statefulsets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - get
+  - list
+  - watch
+{{- if $jobset }}
+- apiGroups:
+  - jobset.x-k8s.io
+  resources:
+  - jobsets
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if $kubeflow }}
+- apiGroups:
+  - kubeflow.org
+  resources:
+  - jaxjobs
+  - mpijobs
+  - paddlejobs
+  - pytorchjobs
+  - tfjobs
+  - xgboostjobs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - trainer.kubeflow.org
+  resources:
+  - trainjobs
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if $lws }}
+- apiGroups:
+  - leaderworkerset.x-k8s.io
+  resources:
+  - leaderworkersets
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if $ray }}
+- apiGroups:
+  - ray.io
+  resources:
+  - rayclusters
+  - rayjobs
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+- apiGroups:
+  - scheduling.k8s.io
+  resources:
+  - priorityclasses
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - storageclasses
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - instancetypes
+  - resourcepools
+  - workspaces
+  - workspacetemplates
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "webhook-rolebinding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $webhookRole }}
+subjects:
+- kind: ServiceAccount
+  name: {{ $webhookSA }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}

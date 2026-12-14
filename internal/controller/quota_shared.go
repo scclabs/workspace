@@ -34,10 +34,9 @@ import (
 )
 
 // buildResourceQuota constructs a namespace ResourceQuota covering platform
-// default object counts (defaults, nil for standalone NamespaceQuota), pods/freeze,
-// optional CPU/memory/GPU caps, storage limits, and the storagePools allowlist
-// (which zeroes PVC count on every StorageClass outside storagePools).
-// Returns nil when no caps are configured.
+// default object counts, pods/freeze, optional CPU/memory/GPU caps, storage
+// limits, and the storagePools allowlist (which zeroes PVC count on every
+// StorageClass outside storagePools). Returns nil when no caps are configured.
 func buildResourceQuota(
 	q v1.WorkspaceQuota,
 	suspend bool,

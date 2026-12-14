@@ -72,4 +72,12 @@ spec:
       annotations:
         summary: "ResourcePool {{ "{{ $labels.pool }}" }} has hardware-unhealthy nodes"
         description: "ResourcePool {{ "{{ $labels.pool }}" }} currently excludes {{ "{{ $value }}" }} node(s) due to unhealthy hardware conditions or labels."
+    - alert: WorkspaceRegistryNotReady
+      expr: workspace_registry_ready == 0
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: "Workspace {{ "{{ $labels.workspace }}" }} registry is not Ready"
+        description: "Workspace {{ "{{ $labels.workspace }}" }} Harbor registry provisioning or credential rotation has been unready for more than 15 minutes."
 {{- end }}

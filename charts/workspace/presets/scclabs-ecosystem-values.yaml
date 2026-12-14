@@ -24,10 +24,16 @@ integrations:
     enabled: true
   agents:
     enabled: true
+  cilium:
+    enabled: true
+  multus:
+    enabled: true
 
 admissionPolicy:
   exemptNamespaceSuffixes:
     - "-build"
+  exemptNamespaceLabelKeys:
+    - "workspace.scclabs.dev/build-for"
   protectedManagedBy:
     - workspace
     - imgbuild
@@ -74,3 +80,10 @@ platform:
         - observability-grafana-login
       reservedSecretPrefixes:
         - devbox-commit-
+      exemptNamespaceSuffixes:
+        - "-build"
+
+registry:
+  harbor:
+    pullSecretName: "imgbuild-registry-pull"
+    adoptLegacySecret: true

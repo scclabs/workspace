@@ -2,7 +2,7 @@
 
 ## Prometheus 指标
 
-metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启用 `prometheus.enabled=true` 自动创建 `ServiceMonitor`（仅配置服务端 CA 校验证书，绝不向 Prometheus 暴露服务端私钥）。默认启用 `manager.metricsCardinality=compact`（`--metrics-cardinality=compact`）压缩高基数按硬件族维度序列；需要细粒度逐风味 Showback 序列时可显式设为 `full`：
+metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启用 `prometheus.enabled=true` 自动创建 `ServiceMonitor`（含独立 Webhook 与三分控制面 `global-controller` Endpoint；仅配置服务端 CA 校验证书，支持 `prometheus.tlsConfig.caSecretName` 自定义 CA）。默认启用 `manager.metricsCardinality=compact`（`--metrics-cardinality=compact`）；万级租户场景可设为 `summary` 省去逐 Workspace 标签；需要逐风味 Showback 序列时可显式设为 `full`：
 
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
@@ -16,6 +16,7 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `workspace_compute_guaranteed_gpus` | Gauge | `workspace`, `family` | Workspace 按硬件族声明的保底 GPU 数 |
 | `workspace_expired` | Gauge | `workspace`, `stage` | Workspace 是否进入指定到期阶段（`suspended`：到期暂停；`retention_expired`：保留宽限期已过），`1` / `0`（仅对配置了 `spec.expiresAt` 的 Workspace 输出） |
 | `workspace_ready` | Gauge | `workspace` | Workspace 就绪状态（`1` 就绪 / `0` 未就绪） |
+| `workspace_registry_ready` | Gauge | `workspace` | Workspace Harbor 镜像仓编排就绪状态（`1` 就绪 / `0` 未就绪；仅对启用 `spec.registry` 的 Workspace 输出） |
 | `workspace_cohort_invariant_held` | Gauge | 无 | 共享 Cohort 容量不变量是否满足（`1` 正常 / `0` 超卖违约） |
 | `workspace_cohort_phase` | Gauge | `phase` | 共享 Cohort 当前阶段指标（`Ready` / `Degraded` / `Oversubscribed`） |
 | `workspace_cohort_flavor_schedulable_gpus` | Gauge | `flavor` | Cohort 内按硬件 Flavor 统计的可调度 GPU 数 |
@@ -41,6 +42,7 @@ metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启
 | `WorkspaceWebhookDenialSpike` | `rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1` | `5m` | `warning` | 准入 Webhook 拒绝速率持续超过 1 req/s |
 | `WorkspaceExpiredRetentionElapsed` | `workspace_expired{stage="retention_expired"} == 1` | `15m` | `warning` | Workspace 已过到期后的保留宽限期（`spec.lifecycle.gracePeriodAfterExpiry`），数据可安排复核或清理 |
 | `WorkspaceResourcePoolUnhealthyNodes` | `workspace_resourcepool_unhealthy_nodes > 0` | `10m` | `warning` | ResourcePool 内存在硬件不健康节点，已从可调度容量中排除 |
+| `WorkspaceRegistryNotReady` | `workspace_registry_ready == 0` | `15m` | `warning` | 某启用 Harbor 镜像仓的 `Workspace` 持续未就绪 |
 
 ## 大规模集群性能与运行时调优
 
@@ -53,11 +55,12 @@ Chart 默认配置已面向万级 Workspace / 千节点规模完成调优：
 | `manager.enableHTTP2` | `true` | Webhook 与 Metrics 端点启用 HTTP/2 多路复用，降低高并发准入延迟 |
 | `manager.zapDevelopment` | `false` | 生产环境使用低开销结构化 JSON 日志 |
 | `manager.gomemlimit` / `resources` | `"440MiB"` / `100m..1000m`, `128Mi..512Mi` | 配合 `512Mi` 内存上限与缓存结构体裁剪（含轻量 `Workload` 与 `PartialObjectMetadata` 投影），防止高峰期 OOMKill |
-| `manager.metricsCardinality` | `compact`（需要逐风味 Showback 时可设 `full`） | 默认采用紧凑指标基数避免大规模集群 Prometheus 时序爆炸 |
-| Webhook CEL `matchConditions` | `not-deleting` + `skip-noop-update` | 在 API Server 侧直接跳过删除中对象与 `spec`/`labels`/`annotations` 未变更的 UPDATE，显著降低 Webhook 流量 |
+| `manager.metricsCardinality` | `compact`（支持 `compact` / `summary` / `full`） | 默认采用紧凑指标基数避免大规模集群 Prometheus 时序爆炸；万级租户可选 `summary` |
+| `manager.omitNodeSlotsInStatus` | `false` | 万节点集群设为 `true` 可完全省略 `ResourcePool.status.nodeSlots` 减小 etcd 对象 |
+| Webhook CEL `matchConditions` | 安全 `not-deleting`（仅放行纯 Finalizer 清理无变更 UPDATE）+ `skip-noop-update` | 在 API Server 侧过滤无变化更新的同时彻底杜绝删除中对象篡改绕过（`pods/ephemeralcontainers` 与 `pods/resize` 永不跳过） |
 | `ResourcePool.status.freeGPUBuckets` / `nodeSlotsTruncated` | 自动启用 | 超大节点池自动截断逐节点 `nodeSlots` 防 etcd 膨胀，同时保留精确的空闲卡数分桶统计 |
-| `manager.sharding.enabled` / `shardCount` | `false` / `1`（开启分片最大 `64`） | `shardCount > 1` 时渲染 `Parallel` `StatefulSet` 并通过 Downward API 注入 `POD_INDEX` 自动绑定 `--shard-id=$(POD_INDEX)`，服务端按 `workspace.scclabs.dev/shard` 切分 Informer 缓存 |
-| `webhook.deployment.dedicated` / `webhook.hpa.*` | `false` / `min 2 .. max 16` | 独立无状态 Webhook Deployment（`--mode=webhook`）+ HPA 弹性扩缩容，与 Controller（`--mode=controller`）解耦部署 |
+| `manager.sharding.enabled` / `topology.splitControlPlane.enabled` | `false` / `false`（最大 `64` 分片） | 原生 `Parallel` `StatefulSet` 水平分片；支持三分控制面拓扑（`--mode=global` HA Deployment + `--mode=workspace-shard` 无选主分片 + `--mode=webhook` 独立只读 Webhook），服务端按 `workspace.scclabs.dev/shard` 1/S 全量切分 Informer 缓存并通过 `ShardRebalancer` 启动期自动修复重分片标签 |
+| `webhook.deployment.dedicated` / `webhook.hpa.*` | `false` / `min 2 .. max 16` | 独立无状态 Webhook Deployment（`--mode=webhook`，专属只读 SA + 专用 Metrics Service/ServiceMonitor/NetworkPolicy + 1000 QPS）+ HPA 弹性扩缩容 |
 
 ## Kubernetes Events
 
@@ -127,12 +130,12 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 | `Expired=True` 且 `Phase=Suspended` | `Workspace.spec.expiresAt` 已到期触发自动暂停；延长或清空 `spec.expiresAt` 后自动恢复队列与冻结的 RoleBinding |
 | Tier 1 无法修改 `InstanceType` / `ResourcePool` 或删除平台 `RoleBinding` | 硬件目录写入仅限 Tier 0 集群管理员；Tier 1 仅能在受管租户 NS 内管理携带 `workspace.scclabs.dev/granted-by-tier=platform` 的 RoleBinding |
 | `sharedResources.secrets` 同步被拒（`SharedResourceBlocked`） | 确认源 Secret 已打标 `workspace.scclabs.dev/shareable=true`、不在 `security.blockedSharedSecretNames` 黑名单中，且已开启 `sync.secrets.enabled=true`（配置了 `sharedResources.secrets` 时自动开启） |
-| `ConfigMap` / `Secret` 创建或更新被 `config-env-policy` 拒绝 | 租户 ConfigMap/Secret 禁止包含 `NVIDIA_VISIBLE_DEVICES` 或 `NVIDIA_MOUNT_DEVICES` 键 |
-| Pod 因挂载/引用保留或证书 Secret 被 `tenant-policy` 拒绝 | 租户 Pod 禁止在 `volumes`/`projected`/`env`/`envFrom`/`imagePullSecrets` 中引用 `reservedSecretNames`、`workspace-platform` 或 `*-{webhook,metrics}-server-cert` |
-| Pod / 工作负载被 `tenant-policy` 或 `job-helper-policy` 拒绝 | 检查是否设置了 `gateway.scclabs.dev/*`、`security.workspace.scclabs.dev/*`、尝试修改受保护 `trusted-workload`/`helper` 对象的 `spec`/模板、在 `ephemeralContainers` 声明 `hostPort`，或调用方 SA 所在命名空间未列入 `admissionPolicy.trustedControllerNamespaces` |
+| `ConfigMap` / `Secret` 创建或更新被 `config-env-policy` 拒绝 | 租户 ConfigMap/Secret 禁止包含 NVIDIA/AMD/昇腾加速卡设备可见性环境变量键（`NVIDIA_VISIBLE_DEVICES`、`NVIDIA_MOUNT_DEVICES`、`ROCR_VISIBLE_DEVICES`、`HIP_VISIBLE_DEVICES`、`GPU_DEVICE_ORDINAL`、`ASCEND_RT_VISIBLE_DEVICES`、`ASCEND_VISIBLE_DEVICES`） |
+| Pod 因挂载/引用保留或证书 Secret 被 `tenant-policy` 拒绝 | 租户 Pod 禁止在 `volumes`/`projected`/`env`/`envFrom` 中引用 `reservedSecretNames`（托管拉取 Secret 可通过 `imagePullSecrets` 使用），且禁止在全部位置（含 `imagePullSecrets`）引用 `workspace-platform`、`reservedSecretPrefixes`、Harbor 管理员 Secret 或 `*-{webhook-server-cert,metrics-server-cert,hostkey,credentials}` |
+| Pod / 工作负载被 `tenant-policy` 或 `job-helper-policy` 拒绝 | 检查是否设置了受保护平台前缀（`security.workspace.scclabs.dev/*`、`gateway.scclabs.dev/*` 等）、尝试修改受保护 `trusted-workload`/`helper` 对象的 `spec`/模板、在 `ephemeralContainers` 声明 `hostPort`，或调用方 SA 所在命名空间未列入 `admissionPolicy.trustedControllerNamespaces` |
 | 第三方 AI CRD（PyTorchJob / RayJob / JobSet / LWS / DevBox）缺少 RBAC 或未被 Webhook 注入 | 确认已在 Helm 中按需开启对应的 `integrations.<name>.enabled=true` |
 | `Ready=False` 且提示 `resource pool ... does not exist` | `spec.resourcePools` 引用了不存在的池 |
-| `QueuesProjected=False (KueueNotInstalled` / `Disabled)` | 集群缺少 Kueue `v1beta2`，或关闭了 Kueue（如 `kueue.enabled=false` 或 `--enable-kueue=false`） |
+| `QueuesProjected=True (KueueNotInstalled` / `Disabled)` | 集群缺少 Kueue `v1beta2`，或关闭了 Kueue（如 `kueue.enabled=false` 或 `--enable-kueue=false`），队列投影已自动跳过 |
 | `NetworkIsolationReady` 为 `DegradedNoCilium` | 配置了 `egressAllowDomains` 但集群未安装 Cilium CRD |
 | Pod / 工作负载 / DevBox 被 `image-policy` 拒绝 | 镜像未命中 `allowedRegistries` 前缀（无尾斜杠主机名严格要求 `/` 边界，禁止端口拼接绕过），或开启 `forbidLatestTag=true` 时使用了 `:latest`/无 tag/空仓库名 `:v1`/非 64 位小写 hex `@sha256:` 摘要 |
 | MIG Pod 被 `tenant-policy` 拒绝 | 未开启 `webhook.enabled=true` + `gpu.allowMIGInstanceTypes: true`、目标 Namespace 缺少 `workspace.scclabs.dev/webhook-mutate=true`，或租户直接手写 `nvidia.com/mig-*` 而未通过管理员预置的 MIG `InstanceType` |

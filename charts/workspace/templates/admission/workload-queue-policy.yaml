@@ -74,7 +74,8 @@ spec:
     {{- end }}
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -172,12 +173,12 @@ spec:
                                   !has(dyn(object).spec.paddleReplicaSpecs[r].template.spec.priorityClassName) ||
                                   dyn(object).spec.paddleReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
                              : (object.kind == 'XGBoostJob'
-                                ? (!has(dyn(object).spec.xgbReplicaSpecs) ||
-                                   dyn(object).spec.xgbReplicaSpecs.all(r,
-                                     !has(dyn(object).spec.xgbReplicaSpecs[r].template) ||
-                                     !has(dyn(object).spec.xgbReplicaSpecs[r].template.spec) ||
-                                     !has(dyn(object).spec.xgbReplicaSpecs[r].template.spec.priorityClassName) ||
-                                     dyn(object).spec.xgbReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
+                                ? (!has(dyn(object).spec.xgboostReplicaSpecs) ||
+                                   dyn(object).spec.xgboostReplicaSpecs.all(r,
+                                     !has(dyn(object).spec.xgboostReplicaSpecs[r].template) ||
+                                     !has(dyn(object).spec.xgboostReplicaSpecs[r].template.spec) ||
+                                     !has(dyn(object).spec.xgboostReplicaSpecs[r].template.spec.priorityClassName) ||
+                                     dyn(object).spec.xgboostReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
                                 : (object.kind == 'JAXJob'
                                    ? (!has(dyn(object).spec.jaxReplicaSpecs) ||
                                       dyn(object).spec.jaxReplicaSpecs.all(r,

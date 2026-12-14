@@ -419,12 +419,13 @@ type WorkspaceTagRetentionPolicy struct {
 // WorkspaceRegistrySpec configures optional Harbor project lifecycle and
 // namespace read-only pull credential provisioning for a Workspace.
 // workspace strictly manages only the Harbor project, the tenant namespace
-// read-only pull Secret (imgbuild-registry-pull), and optional attachment to
-// ServiceAccount/default; it never creates build namespaces or push Secrets.
+// read-only pull Secret, and optional attachment to ServiceAccount/default;
+// it never creates build namespaces or push Secrets.
+// +kubebuilder:validation:XValidation:rule="!has(self.storageQuota) || quantity(string(self.storageQuota)).isGreaterThan(quantity('0'))",message="spec.registry.storageQuota must be greater than zero"
 type WorkspaceRegistrySpec struct {
 	// enabled toggles Harbor project and pull Secret provisioning for this workspace.
 	// +optional
-	Enabled bool `json:"enabled,omitempty"`
+	Enabled *bool `json:"enabled,omitempty"`
 	// project optionally overrides the Harbor project name (defaults to projectPrefix + namespace).
 	// Immutable once provisioned.
 	// +optional
@@ -440,7 +441,7 @@ type WorkspaceRegistrySpec struct {
 	// allowAdopt permits binding to an existing unlabeled Harbor project.
 	// Projects owned by another tenant or cluster are never adopted.
 	// +optional
-	AllowAdopt bool `json:"allowAdopt,omitempty"`
+	AllowAdopt *bool `json:"allowAdopt,omitempty"`
 	// attachToDefaultSA attaches the managed pull Secret to ServiceAccount/default (defaults to true).
 	// +optional
 	AttachToDefaultSA *bool `json:"attachToDefaultSA,omitempty"`
@@ -463,16 +464,30 @@ type WorkspaceRegistrySpec struct {
 	AutoScan *bool `json:"autoScan,omitempty"`
 }
 
+// IsEnabled reports whether registry provisioning is enabled on this spec.
+func (r *WorkspaceRegistrySpec) IsEnabled() bool {
+	return r != nil && r.Enabled != nil && *r.Enabled
+}
+
+// IsAllowAdopt reports whether adopting an unlabeled Harbor project is enabled.
+func (r *WorkspaceRegistrySpec) IsAllowAdopt() bool {
+	return r != nil && r.AllowAdopt != nil && *r.AllowAdopt
+}
+
 // WorkspaceRegistryStatus reports observed non-sensitive Harbor project connection
 // info and provisioning state for a Workspace. Credentials are never exposed here.
 type WorkspaceRegistryStatus struct {
-	// phase is Ready | Conflict | Error | Disabled.
+	// phase is Pending | Ready | Conflict | Error | Disabled.
 	// +optional
-	// +kubebuilder:validation:Enum=Ready;Conflict;Error;Disabled
+	// +kubebuilder:validation:Enum=Pending;Ready;Conflict;Error;Disabled
 	Phase string `json:"phase,omitempty"`
 	// project is the Harbor project name backing this workspace.
 	// +optional
 	Project string `json:"project,omitempty"`
+	// provisionedProject records the immutable Harbor project name once provisioned,
+	// preventing two-step rebinding if spec.registry is temporarily cleared or disabled.
+	// +optional
+	ProvisionedProject string `json:"provisionedProject,omitempty"`
 	// projectID is Harbor's numeric project identifier.
 	// +optional
 	ProjectID int64 `json:"projectID,omitempty"`
@@ -494,12 +509,36 @@ type WorkspaceRegistryStatus struct {
 	// storageUsedBytes is the observed Harbor project storage usage in bytes, when reported by Harbor.
 	// +optional
 	StorageUsedBytes *int64 `json:"storageUsedBytes,omitempty"`
-	// message explains conflict, disabled, or error states.
+	// message explains conflict, disabled, pending, or error states.
 	// +optional
 	Message string `json:"message,omitempty"`
 	// lastRotatedNonce records the most recently honored workspace.scclabs.dev/rotate-registry-at annotation value.
 	// +optional
 	LastRotatedNonce string `json:"lastRotatedNonce,omitempty"`
+	// activeRobotID is the authoritative Harbor ID of the currently active pull robot (controller-only).
+	// +optional
+	ActiveRobotID int64 `json:"activeRobotID,omitempty"`
+	// activeRobotName is the Harbor name of the currently active pull robot (controller-only).
+	// +optional
+	ActiveRobotName string `json:"activeRobotName,omitempty"`
+	// activeRobotSlot is the active rotation slot ("a" or "b").
+	// +optional
+	ActiveRobotSlot string `json:"activeRobotSlot,omitempty"`
+	// activeRobotExpiresAt is the expiration timestamp of the active pull robot.
+	// +optional
+	ActiveRobotExpiresAt *metav1.Time `json:"activeRobotExpiresAt,omitempty"`
+	// prevRobotID is the Harbor ID of the previous pull robot awaiting retirement after grace period.
+	// +optional
+	PrevRobotID int64 `json:"prevRobotID,omitempty"`
+	// prevRobotName is the Harbor name of the previous pull robot awaiting retirement.
+	// +optional
+	PrevRobotName string `json:"prevRobotName,omitempty"`
+	// prevRobotRetireAt is when the previous pull robot becomes eligible for deletion.
+	// +optional
+	PrevRobotRetireAt *metav1.Time `json:"prevRobotRetireAt,omitempty"`
+	// policySpecHash fingerprints the last successfully reconciled Harbor project policy spec.
+	// +optional
+	PolicySpecHash string `json:"policySpecHash,omitempty"`
 }
 
 // WorkspaceSpec defines the desired state of Workspace.

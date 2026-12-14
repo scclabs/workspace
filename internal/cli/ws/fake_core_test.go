@@ -35,8 +35,6 @@ import (
 type fakeCoreClient struct {
 	workspaces *fakeResourceStore[v1.Workspace, v1.WorkspaceList]
 	pools      *fakeResourceStore[v1.ResourcePool, v1.ResourcePoolList]
-	instTypes  *fakeResourceStore[v1.InstanceType, v1.InstanceTypeList]
-	templates  *fakeResourceStore[v1.WorkspaceTemplate, v1.WorkspaceTemplateList]
 }
 
 func newFakeCoreClient(objs ...runtime.Object) *fakeCoreClient {
@@ -49,14 +47,6 @@ func newFakeCoreClient(objs ...runtime.Object) *fakeCoreClient {
 			"resourcepools",
 			func(l *v1.ResourcePoolList, items []v1.ResourcePool) { l.Items = items },
 		),
-		instTypes: newFakeResourceStore[v1.InstanceType, v1.InstanceTypeList](
-			"instancetypes",
-			func(l *v1.InstanceTypeList, items []v1.InstanceType) { l.Items = items },
-		),
-		templates: newFakeResourceStore[v1.WorkspaceTemplate, v1.WorkspaceTemplateList](
-			"workspacetemplates",
-			func(l *v1.WorkspaceTemplateList, items []v1.WorkspaceTemplate) { l.Items = items },
-		),
 	}
 	for _, obj := range objs {
 		switch o := obj.(type) {
@@ -64,10 +54,6 @@ func newFakeCoreClient(objs ...runtime.Object) *fakeCoreClient {
 			c.workspaces.put(o.Name, o)
 		case *v1.ResourcePool:
 			c.pools.put(o.Name, o)
-		case *v1.InstanceType:
-			c.instTypes.put(o.Name, o)
-		case *v1.WorkspaceTemplate:
-			c.templates.put(o.Name, o)
 		}
 	}
 	return c
@@ -79,14 +65,6 @@ func (c *fakeCoreClient) Workspaces() ResourceClient[v1.Workspace, v1.WorkspaceL
 
 func (c *fakeCoreClient) ResourcePools() ResourceClient[v1.ResourcePool, v1.ResourcePoolList] {
 	return c.pools
-}
-
-func (c *fakeCoreClient) InstanceTypes() ResourceClient[v1.InstanceType, v1.InstanceTypeList] {
-	return c.instTypes
-}
-
-func (c *fakeCoreClient) WorkspaceTemplates() ResourceClient[v1.WorkspaceTemplate, v1.WorkspaceTemplateList] {
-	return c.templates
 }
 
 type fakeResourceStore[T any, L any] struct {

@@ -152,6 +152,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=true",
+			"--set", "platform.config.security.protectedMetadataPrefixes={gateway.scclabs.dev/}",
 		)
 		Expect(vaps).NotTo(BeEmpty())
 
@@ -406,6 +407,14 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(tenantCli.Create(ctx, helperJob.DeepCopy())).To(Satisfy(apierrors.IsForbidden))
 		Expect(devboxCli.Create(ctx, helperJob)).To(Succeed())
+
+		// Tenants cannot mutate helper Job scheduling or spec at all (tested while suspended so
+		// ValidateJobUpdate passes and job-helper-policy enforces Forbidden).
+		tenantTamper := &batchv1.Job{}
+		Expect(tenantCli.Get(ctx, client.ObjectKeyFromObject(helperJob), tenantTamper)).To(Succeed())
+		tenantTamper.Spec.Template.Spec.NodeSelector = map[string]string{"workspace.scclabs.dev/pool": "other"}
+		Expect(tenantCli.Update(ctx, tenantTamper)).To(Satisfy(apierrors.IsForbidden))
+
 		unsuspend := &batchv1.Job{}
 		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperJob), unsuspend)).To(Succeed())
 		unsuspend.Spec.Suspend = new(false)
@@ -418,17 +427,32 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}}
 		Expect(kueueCli.Update(ctx, unsuspend)).To(Succeed())
 
-		// Even Kueue cannot mutate containers/volumes on a protected helper Job.
-		kueueTamper := &batchv1.Job{}
-		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperJob), kueueTamper)).To(Succeed())
+		// Even Kueue cannot mutate containers/volumes on a protected helper workload
+		// (tested via a protected helper Deployment whose containers are mutable in ValidateDeploymentUpdate).
+		helperDeploy := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "commit-helper-deploy",
+				Namespace: testWS,
+				Labels:    map[string]string{"devbox.scclabs.dev/workload-role": "helper"},
+			},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "commit-helper"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+						"app":                              "commit-helper",
+						"devbox.scclabs.dev/workload-role": "helper",
+					}},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "build", Image: "ubuntu"}},
+					},
+				},
+			},
+		}
+		Expect(devboxCli.Create(ctx, helperDeploy)).To(Succeed())
+		kueueTamper := &appsv1.Deployment{}
+		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperDeploy), kueueTamper)).To(Succeed())
 		kueueTamper.Spec.Template.Spec.Containers[0].Image = "evil:latest"
 		Expect(kueueCli.Update(ctx, kueueTamper)).To(Satisfy(apierrors.IsForbidden))
-
-		// Tenants cannot mutate helper Job scheduling or spec at all.
-		tenantTamper := &batchv1.Job{}
-		Expect(tenantCli.Get(ctx, client.ObjectKeyFromObject(helperJob), tenantTamper)).To(Succeed())
-		tenantTamper.Spec.Template.Spec.NodeSelector = map[string]string{"workspace.scclabs.dev/pool": "other"}
-		Expect(tenantCli.Update(ctx, tenantTamper)).To(Satisfy(apierrors.IsForbidden))
 
 		// Helper Pod spawned by job-controller mounting reserved commit/pull Secrets
 		// can be ungated by Kueue TAS while tenants cannot create or tamper with it.
@@ -955,6 +979,202 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 
 		delete(cur.Annotations, "k8s.v1.cni.cncf.io/network-status")
 		Expect(tenantCli.Update(ctx, cur)).To(Satisfy(apierrors.IsForbidden))
+	})
+
+	It("enforces SEC-01/03/06/08/09/11/12/14 hardening guardrails live", func() {
+		// SEC-01: Terminating ConfigMap and Service reject malicious data/spec UPDATE
+		// while permitting pure finalizer removal.
+		termCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "sec01-term-cm",
+				Namespace:  testWS,
+				Finalizers: []string{"test.example.com/hold"},
+			},
+			Data: map[string]string{"APP_ENV": "prod"},
+		}
+		Expect(tenantCli.Create(ctx, termCM)).To(Succeed())
+		Expect(tenantCli.Delete(ctx, termCM)).To(Succeed())
+		curCM := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(termCM), curCM)).To(Succeed())
+		Expect(curCM.DeletionTimestamp.IsZero()).To(BeFalse())
+		curCM.Data["NVIDIA_VISIBLE_DEVICES"] = "all"
+		Expect(tenantCli.Update(ctx, curCM)).To(Satisfy(apierrors.IsForbidden))
+		// Pure finalizer removal succeeds.
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(termCM), curCM)).To(Succeed())
+		curCM.Finalizers = nil
+		Expect(tenantCli.Update(ctx, curCM)).To(Succeed())
+
+		termSvc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "sec01-term-svc",
+				Namespace:  testWS,
+				Finalizers: []string{"test.example.com/hold"},
+			},
+			Spec: corev1.ServiceSpec{
+				Type:  corev1.ServiceTypeClusterIP,
+				Ports: []corev1.ServicePort{{Port: 80}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, termSvc)).To(Succeed())
+		Expect(tenantCli.Delete(ctx, termSvc)).To(Succeed())
+		curSvc := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(termSvc), curSvc)).To(Succeed())
+		curSvc.Spec.ExternalIPs = []string{"1.2.3.4"}
+		Expect(tenantCli.Update(ctx, curSvc)).To(Satisfy(apierrors.IsForbidden))
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(termSvc), curSvc)).To(Succeed())
+		curSvc.Finalizers = nil
+		Expect(tenantCli.Update(ctx, curSvc)).To(Succeed())
+
+		// SEC-09: AMD/Ascend visibility env keys are blocked in ConfigMaps.
+		for _, envKey := range []string{"ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES"} {
+			badCM := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "sec09-" + strings.ToLower(strings.ReplaceAll(envKey, "_", "-")), Namespace: testWS},
+				Data:       map[string]string{envKey: "0"},
+			}
+			Expect(tenantCli.Create(ctx, badCM)).To(Satisfy(apierrors.IsForbidden))
+		}
+
+		// SEC-09: 0-GPU sidecar container in a runtimeClassName=nvidia GPU Pod without
+		// NVIDIA_VISIBLE_DEVICES=void is denied, while setting NVIDIA_VISIBLE_DEVICES=void is permitted.
+		rc := &nodev1.RuntimeClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "nvidia"},
+			Handler:    "nvidia",
+		}
+		if err := k8sClient.Create(ctx, rc); err != nil && !apierrors.IsAlreadyExists(err) {
+			Expect(err).NotTo(HaveOccurred())
+		} else if err == nil {
+			DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, rc)) })
+		}
+		nvidiaRC := "nvidia"
+		gpuEscapePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sec09-nvidia-0gpu-escape",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name": "ondemand",
+					"kueue.x-k8s.io/managed":    "true",
+					naming.LabelInstanceType:    "gpu-1x",
+				},
+			},
+			Spec: corev1.PodSpec{
+				RuntimeClassName: &nvidiaRC,
+				SchedulingGates:  []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers: []corev1.Container{
+					{
+						Name:  "trainer",
+						Image: "ubuntu",
+						Resources: corev1.ResourceRequirements{
+							Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+						},
+					},
+					{
+						Name:  "sidecar",
+						Image: "ubuntu",
+					},
+				},
+			},
+		}
+		gpuEscapeErr := tenantCli.Create(ctx, gpuEscapePod)
+		Expect(gpuEscapeErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(gpuEscapeErr.Error()).To(ContainSubstring("NVIDIA_VISIBLE_DEVICES=void"))
+
+		safeNvidiaPod := gpuEscapePod.DeepCopy()
+		safeNvidiaPod.Name = "sec09-nvidia-0gpu-void-ok"
+		safeNvidiaPod.Spec.Containers[1].Env = []corev1.EnvVar{{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}}
+		Expect(tenantCli.Create(ctx, safeNvidiaPod)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, safeNvidiaPod)) })
+
+		// SEC-14: Release-agnostic reserved Secret suffixes block tenant Secret creation.
+		suffixSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "custom-release-webhook-server-cert", Namespace: testWS},
+		}
+		Expect(tenantCli.Create(ctx, suffixSec)).To(Satisfy(apierrors.IsForbidden))
+
+		// Grant test group RBAC on Workspaces & RoleBindings (NOT system:masters) so VAPs execute live.
+		secTestRole := &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-sec-hardening-writers"},
+			Rules: []rbacv1.PolicyRule{
+				{APIGroups: []string{"workspace.scclabs.dev"}, Resources: []string{"workspaces"}, Verbs: []string{"get", "create", "update"}},
+				{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"rolebindings"}, Verbs: []string{"get", "create", "update"}},
+				{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"clusterroles"}, ResourceNames: []string{"workspace-view"}, Verbs: []string{"bind"}},
+			},
+		}
+		secTestCRB := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-sec-hardening-writers"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: secTestRole.Name},
+			Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: "Group", Name: "vap-sec-hardening-writers"}},
+		}
+		Expect(k8sClient.Create(ctx, secTestRole)).To(Succeed())
+		Expect(k8sClient.Create(ctx, secTestCRB)).To(Succeed())
+		DeferCleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, secTestCRB))
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, secTestRole))
+		})
+
+		// SEC-03 / SEC-06 / SEC-08 / SEC-12: Tier 1 manager SA cannot bypass security policy,
+		// set registry allowAdopt / DeletionDelete, forge template-applied, or mutate frozen annotation.
+		pmCli := clientAsUserWithGroups("system:serviceaccount:workspace-managers:pm-alice",
+			[]string{"vap-sec-hardening-writers", "system:authenticated"})
+		sec03WS := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: "sec03-bypass"},
+			Spec:       v1.WorkspaceSpec{EnforceSecurityPolicy: new(false)},
+		}
+		Expect(pmCli.Create(ctx, sec03WS)).To(Satisfy(apierrors.IsForbidden))
+
+		sec06AdoptWS := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: "sec06-adopt"},
+			Spec: v1.WorkspaceSpec{
+				Registry: &v1.WorkspaceRegistrySpec{Enabled: new(true), AllowAdopt: new(true)},
+			},
+		}
+		Expect(pmCli.Create(ctx, sec06AdoptWS)).To(Satisfy(apierrors.IsForbidden))
+
+		sec06DelWS := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: "sec06-del"},
+			Spec: v1.WorkspaceSpec{
+				Registry: &v1.WorkspaceRegistrySpec{Enabled: new(true), DeletionPolicy: string(v1.DeletionDelete)},
+			},
+		}
+		Expect(pmCli.Create(ctx, sec06DelWS)).To(Satisfy(apierrors.IsForbidden))
+
+		sec08WS := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "sec08-forged-tpl",
+				Annotations: map[string]string{naming.AnnotationTemplateApplied: "fake@1"},
+			},
+		}
+		Expect(pmCli.Create(ctx, sec08WS)).To(Satisfy(apierrors.IsForbidden))
+
+		// SEC-12: Tier 1 manager SA cannot tamper with frozen-role-ref / access-frozen annotations on RoleBindings.
+		sec12RB := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "sec12-frozen-rb",
+				Namespace:   testWS,
+				Annotations: map[string]string{naming.AnnotationFrozenRoleRef: "workspace-edit"},
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     "workspace-view",
+			},
+			Subjects: []rbacv1.Subject{{
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      "wsa-alice",
+				Namespace: naming.AccountsNamespace,
+			}},
+		}
+		Expect(pmCli.Create(ctx, sec12RB)).To(Satisfy(apierrors.IsForbidden))
+
+		// SEC-11: Rogue OIDC user (not a serviceaccount, not system:masters) is blocked by
+		// inverted matchConditions on adopt-scope-policy and platform-rb-scope-policy.
+		oidcCli := clientAsUserWithGroups("oidc:rogue-user",
+			[]string{"vap-sec-hardening-writers", "system:authenticated"})
+		rogueWS := &v1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: "sec11-oidc-bypass"},
+			Spec:       v1.WorkspaceSpec{EnforceSecurityPolicy: new(false)},
+		}
+		Expect(oidcCli.Create(ctx, rogueWS)).To(Satisfy(apierrors.IsForbidden))
+		Expect(oidcCli.Create(ctx, sec12RB.DeepCopy())).To(Satisfy(apierrors.IsForbidden))
 	})
 
 	It("forbids MIG unconditionally when webhook is disabled while allowing non-NVIDIA GPUs without nvidia RuntimeClass", func() {

@@ -141,13 +141,12 @@ func (r *WorkspaceReconciler) setTier2ServiceAccountsFrozen(
 	ctx context.Context, subjects []rbacv1.Subject, frozen bool,
 ) {
 	accountsNS := r.accountsNamespace()
-	reader := r.apiReader()
 	for _, sub := range subjects {
 		if sub.Kind != rbacv1.ServiceAccountKind || sub.Namespace != accountsNS || sub.Name == "" {
 			continue
 		}
 		sa := &corev1.ServiceAccount{}
-		if err := reader.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: sub.Name}, sa); err != nil {
+		if err := r.Get(ctx, types.NamespacedName{Namespace: accountsNS, Name: sub.Name}, sa); err != nil {
 			continue
 		}
 		if sa.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
@@ -258,6 +257,9 @@ func (r *WorkspaceReconciler) reconcileRoleBindingLifecycle(
 			if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
 				return 0, err
 			}
+			// SEC-12: immediately revoke expired Tier 2 ServiceAccounts so their JWTs
+			// lose catalog-viewer cluster access too.
+			revokeExpiredTier2ServiceAccounts(ctx, r.Client, r.Client, r.accountsNamespace(), rb.Subjects)
 			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessExpired", "Expire",
 				"Removed expired tenant RoleBinding %s/%s (expired at %s)", ns, rb.Name, expRaw)
 			continue
@@ -274,11 +276,10 @@ func (r *WorkspaceReconciler) reconcileRoleBindingLifecycle(
 // and removes Workspace-owned RoleBindings from ns (when ns is genuinely owned by ws)
 // so both Delete and Retain deletion policies immediately revoke external access.
 func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Workspace, ns string) error {
-	reader := r.apiReader()
 	accountsNS := r.accountsNamespace()
 
 	saList := &corev1.ServiceAccountList{}
-	if err := reader.List(ctx, saList,
+	if err := r.List(ctx, saList,
 		client.InNamespace(accountsNS),
 		client.MatchingLabels{naming.LabelWorkspace: ws.Name},
 	); err != nil && !apierrors.IsNotFound(err) {
@@ -311,7 +312,7 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 		return nil
 	}
 	curNS := &corev1.Namespace{}
-	if err := reader.Get(ctx, types.NamespacedName{Name: ns}, curNS); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, curNS); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
@@ -327,7 +328,7 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 	}
 
 	rbList := &rbacv1.RoleBindingList{}
-	if err := reader.List(ctx, rbList,
+	if err := r.List(ctx, rbList,
 		client.InNamespace(ns),
 		client.MatchingLabels{naming.LabelWorkspace: ws.Name},
 	); err != nil && !apierrors.IsNotFound(err) {

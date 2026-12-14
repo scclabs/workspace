@@ -106,6 +106,18 @@ When disabled, serviceAccount.name must be a valid DNS-1123 subdomain; use "defa
 {{- end }}
 
 {{/*
+ServiceAccount name to use for the dedicated webhook Deployment (least-privilege read-only).
+When webhook.deployment.dedicated=false, falls back to workspace.serviceAccountName.
+*/}}
+{{- define "workspace.webhookServiceAccountName" -}}
+{{- if eq (include "workspace.webhookDedicated" .) "true" -}}
+{{-   include "workspace.resourceName" (dict "suffix" "webhook" "context" .) -}}
+{{- else -}}
+{{-   include "workspace.serviceAccountName" . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Validated static platform client ServiceAccount name (rbac.platformClient.name).
 */}}
 {{- define "workspace.platformClientSAName" -}}
@@ -151,7 +163,7 @@ true
 {{- end }}
 
 {{/*
-Validated manager.mode helper: "all" | "controller" | "webhook".
+Validated manager.mode helper: "all" | "controller" | "global" | "workspace-shard" | "webhook".
 */}}
 {{- define "workspace.managerMode" -}}
 {{- $mgr := .Values.manager | default dict -}}
@@ -159,10 +171,57 @@ Validated manager.mode helper: "all" | "controller" | "webhook".
 {{- if and (hasKey $mgr "mode") (not (kindIs "invalid" $mgr.mode)) (ne (toString $mgr.mode) "") -}}
 {{-   $raw = lower (trim (toString $mgr.mode)) -}}
 {{- end -}}
-{{- if not (has $raw (list "all" "controller" "webhook")) -}}
-{{-   fail (printf "manager.mode (%q) must be one of: all, controller, webhook" $raw) -}}
+{{- if not (has $raw (list "all" "controller" "global" "workspace-shard" "webhook")) -}}
+{{-   fail (printf "manager.mode (%q) must be one of: all, controller, global, workspace-shard, webhook" $raw) -}}
 {{- end -}}
 {{- $raw -}}
+{{- end }}
+
+{{/*
+Whether split control-plane topology (HA global Deployment + sharded workspace-shard StatefulSet) is enabled.
+*/}}
+{{- define "workspace.splitControlPlaneEnabled" -}}
+{{- $mgrEnabled := eq (include "workspace.managerEnabled" .) "true" -}}
+{{- $topo := .Values.topology | default dict -}}
+{{- $split := $topo.splitControlPlane | default dict -}}
+{{- if and $mgrEnabled (kindIs "map" $split) (hasKey $split "enabled") (not (kindIs "invalid" $split.enabled)) $split.enabled -}}
+{{-   $mode := include "workspace.managerMode" . -}}
+{{-   if eq $mode "webhook" -}}
+{{-     fail "topology.splitControlPlane.enabled=true cannot be combined with manager.mode=webhook" -}}
+{{-   end -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end }}
+
+{{/*
+Effective shard count across manager.sharding and topology.splitControlPlane.
+*/}}
+{{- define "workspace.effectiveShardCount" -}}
+{{- if eq (include "workspace.splitControlPlaneEnabled" .) "true" -}}
+{{-   $shards := ((.Values.topology | default dict).splitControlPlane | default dict).shards | default dict -}}
+{{-   $cnt := 4 -}}
+{{-   if and (hasKey $shards "count") (not (kindIs "invalid" $shards.count)) (ne (toString $shards.count) "") -}}
+{{-     $cnt = $shards.count | int -}}
+{{-   end -}}
+{{-   if or (lt $cnt 1) (gt $cnt 64) -}}
+{{-     fail (printf "topology.splitControlPlane.shards.count must be between 1 and 64 (got %d)" $cnt) -}}
+{{-   end -}}
+{{-   printf "%d" $cnt -}}
+{{- else -}}
+{{-   $sharding := (.Values.manager | default dict).sharding | default dict -}}
+{{-   $enabled := and (kindIs "map" $sharding) (hasKey $sharding "enabled") (not (kindIs "invalid" $sharding.enabled)) $sharding.enabled -}}
+{{-   if $enabled -}}
+{{-     $cnt := 1 -}}
+{{-     if and (hasKey $sharding "shardCount") (not (kindIs "invalid" $sharding.shardCount)) (ne (toString $sharding.shardCount) "") -}}
+{{-       $cnt = $sharding.shardCount | int -}}
+{{-     end -}}
+{{-     printf "%d" $cnt -}}
+{{-   else -}}
+1
+{{-   end -}}
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -178,6 +237,23 @@ Whether a dedicated webhook Deployment is enabled (splits --mode=controller and 
 true
 {{- else -}}
 false
+{{- end -}}
+{{- end }}
+
+{{/*
+Validate sharding + webhook topology invariants (BUG-03):
+sharded controllers (shardCount > 1 or splitControlPlane) with webhook.enabled=true
+MUST use webhook.deployment.dedicated=true so admission never reads a partial shard cache.
+*/}}
+{{- define "workspace.validateShardingWebhook" -}}
+{{- $mgrEnabled := eq (include "workspace.managerEnabled" .) "true" -}}
+{{- $wh := .Values.webhook | default dict -}}
+{{- $whRawEnabled := and (kindIs "map" $wh) (hasKey $wh "enabled") (not (kindIs "invalid" $wh.enabled)) $wh.enabled -}}
+{{- $dedicated := eq (include "workspace.webhookDedicated" .) "true" -}}
+{{- $split := eq (include "workspace.splitControlPlaneEnabled" .) "true" -}}
+{{- $shardCount := include "workspace.effectiveShardCount" . | int -}}
+{{- if and $mgrEnabled $whRawEnabled (not $dedicated) (or $split (gt $shardCount 1)) -}}
+{{-   fail "webhook.deployment.dedicated=true is required when webhook.enabled=true is combined with sharding (shardCount > 1) or topology.splitControlPlane.enabled=true" -}}
 {{- end -}}
 {{- end }}
 
@@ -213,6 +289,56 @@ Defaults to false so the chart grants zero cluster-wide Secret write RBAC out of
 true
 {{- else -}}
 false
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.registryPullSecretName" -}}
+{{- $harbor := (.Values.registry | default dict).harbor | default dict -}}
+{{- $name := trim (toString ($harbor.pullSecretName | default "workspace-registry-pull")) -}}
+{{- if eq $name "" -}}
+{{-   $name = "workspace-registry-pull" -}}
+{{- end -}}
+{{- include "workspace.validateDNS1123Subdomain" (dict "value" $name "field" "registry.harbor.pullSecretName") -}}
+{{- end }}
+
+{{- define "workspace.registryAdoptLegacySecret" -}}
+{{- $harbor := (.Values.registry | default dict).harbor | default dict -}}
+{{- if and (kindIs "map" $harbor) (hasKey $harbor "adoptLegacySecret") (not (kindIs "invalid" $harbor.adoptLegacySecret)) $harbor.adoptLegacySecret -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end }}
+
+{{- define "workspace.registryExistingSecretName" -}}
+{{- $harbor := (.Values.registry | default dict).harbor | default dict -}}
+{{- trim (toString ($harbor.existingSecret | default "")) -}}
+{{- end }}
+
+{{/*
+Whether CiliumNetworkPolicy RBAC should be granted in manager-role.
+Enabled via integrations.cilium.enabled=true OR platform.config.network.engine in [cilium, dual].
+*/}}
+{{- define "workspace.ciliumRBACEnabled" -}}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "cilium" "context" .)) "true" -}}
+true
+{{- else -}}
+{{-   $net := (((.Values.platform | default dict).config | default dict).network | default dict) -}}
+{{-   $eng := lower (trim (toString ($net.engine | default ""))) -}}
+{{-   if has $eng (list "cilium" "dual") -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Whether Multus MultiNetworkPolicy RBAC should be granted in manager-role.
+Enabled via integrations.multus.enabled=true OR non-empty platform.config.network.rocePolicyFor.
+*/}}
+{{- define "workspace.multusRBACEnabled" -}}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "multus" "context" .)) "true" -}}
+true
+{{- else -}}
+{{-   $net := (((.Values.platform | default dict).config | default dict).network | default dict) -}}
+{{-   if ne (trim (toString ($net.rocePolicyFor | default ""))) "" -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 {{- end }}
 
@@ -311,7 +437,7 @@ Comma-separated list of enabled integrations passed to the manager --enabled-int
 */}}
 {{- define "workspace.enabledIntegrationsCSV" -}}
 {{- $enabled := list -}}
-{{- range $name := list "devbox" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
+{{- range $name := list "cilium" "multus" "devbox" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}
@@ -490,7 +616,7 @@ webhook RBAC in manager-role. Returns JSON {"items": [...]}.
 {{- if kindIs "slice" $masks -}}
 {{-   range $m := $masks -}}
 {{-     if kindIs "map" $m -}}
-{{-       $cmName := default "workspace-jfs-mask" $m.configMapName -}}
+{{-       $cmName := default "workspace-csi-mask" $m.configMapName -}}
 {{-       $names = append $names $cmName -}}
 {{-     end -}}
 {{-   end -}}
@@ -659,6 +785,9 @@ false
 {{- if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
 {{-   $items = append $items "devbox" -}}
 {{- end -}}
+{{- if and (eq (include "workspace.registryEnabled" .) "true") (eq (include "workspace.registryAdoptLegacySecret" .) "true") -}}
+{{-   $items = append $items "imgbuild" -}}
+{{- end -}}
 {{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.protectedManagedBy") -}}
 {{- end }}
 
@@ -669,7 +798,10 @@ false
 {{-   $items = $adm.reservedSecretNames -}}
 {{- end -}}
 {{- if eq (include "workspace.registryEnabled" .) "true" -}}
-{{-   $items = append $items "imgbuild-registry-pull" -}}
+{{-   $items = append $items (include "workspace.registryPullSecretName" .) -}}
+{{-   if eq (include "workspace.registryAdoptLegacySecret" .) "true" -}}
+{{-     $items = append $items "imgbuild-registry-pull" -}}
+{{-   end -}}
 {{- end -}}
 {{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.reservedSecretNames") -}}
 {{- dict "items" ($items | uniq) | toJson -}}
@@ -700,10 +832,17 @@ false
 
 {{/*
 Built-in platform and TLS certificate Secret names forbidden even in imagePullSecrets.
+Includes registry.harbor.existingSecret when registry.enabled=true (SEC-07).
 */}}
 {{- define "workspace.platformCertSecretNamesCEL" -}}
-{{- $base := list "workspace-platform" "metrics-server-cert" "webhook-server-cert" "workspace-metrics-server-cert" "workspace-webhook-server-cert" (include "workspace.metricsCertSecretName" .) (include "workspace.webhookCertSecretName" .) | uniq -}}
-{{- include "workspace.celStringList" (dict "items" $base "field" "platform certificate secrets") -}}
+{{- $base := list "workspace-platform" "metrics-server-cert" "webhook-server-cert" "workspace-metrics-server-cert" "workspace-webhook-server-cert" (include "workspace.metricsCertSecretName" .) (include "workspace.webhookCertSecretName" .) -}}
+{{- if eq (include "workspace.registryEnabled" .) "true" -}}
+{{-   $regSec := include "workspace.registryExistingSecretName" . -}}
+{{-   if ne $regSec "" -}}
+{{-     $base = append $base $regSec -}}
+{{-   end -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" ($base | uniq) "field" "platform certificate secrets") -}}
 {{- end }}
 
 {{/*
@@ -713,8 +852,141 @@ by tenant Pods in Workspace namespaces (S3 defense-in-depth).
 {{- define "workspace.blockedPodSecretNamesCEL" -}}
 {{- $reserved := (include "workspace.reservedSecretNamesData" . | fromJson).items -}}
 {{- $base := list "workspace-platform" "metrics-server-cert" "webhook-server-cert" "workspace-metrics-server-cert" "workspace-webhook-server-cert" (include "workspace.metricsCertSecretName" .) (include "workspace.webhookCertSecretName" .) -}}
+{{- if eq (include "workspace.registryEnabled" .) "true" -}}
+{{-   $regSec := include "workspace.registryExistingSecretName" . -}}
+{{-   if ne $regSec "" -}}
+{{-     $base = append $base $regSec -}}
+{{-   end -}}
+{{- end -}}
 {{- $all := concat $base $reserved | uniq -}}
 {{- include "workspace.celStringList" (dict "items" $all "field" "admissionPolicy.reservedSecretNames") -}}
+{{- end }}
+
+{{/*
+Unified reserved Secret name suffixes protected across secret-policy, tenant-policy,
+devbox-policy, and webhook security guards (SEC-14).
+*/}}
+{{- define "workspace.reservedSecretSuffixesCEL" -}}
+{{- $items := list "-webhook-server-cert" "-metrics-server-cert" "-hostkey" "-credentials" -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "reservedSecretSuffixes") -}}
+{{- end }}
+
+{{/*
+Protected metadata prefixes guarded on tenant Pods/Workloads.
+Only includes "gateway.scclabs.dev/" when integrations.gatewayAPI.enabled=true
+(plus any explicitly configured platform.config.security.protectedMetadataPrefixes).
+*/}}
+{{- define "workspace.protectedMetadataPrefixesData" -}}
+{{- $items := list -}}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" -}}
+{{-   $items = append $items "gateway.scclabs.dev/" -}}
+{{- end -}}
+{{- $sec := (((.Values.platform | default dict).config | default dict).security | default dict) -}}
+{{- $user := $sec.protectedMetadataPrefixes | default list -}}
+{{- if kindIs "slice" $user -}}
+{{-   $items = concat $items $user -}}
+{{- end -}}
+{{- $items = $items | uniq -}}
+{{- if gt (len $items) 0 -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $items "field" "platform.config.security.protectedMetadataPrefixes") -}}
+{{- end -}}
+{{- dict "items" $items | toJson -}}
+{{- end }}
+
+{{- define "workspace.protectedMetadataPrefixesCEL" -}}
+{{- $items := (include "workspace.protectedMetadataPrefixesData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "platform.config.security.protectedMetadataPrefixes") -}}
+{{- end }}
+
+{{/*
+Dynamic GPU vendor RuntimeClass and resource names derived from platform.config.gpu.vendorRules (BUG-18).
+*/}}
+{{- define "workspace.allowedRuntimeClassesCEL" -}}
+{{- $items := list "nvidia" "gvisor" "kata" -}}
+{{- $gpu := (((.Values.platform | default dict).config | default dict).gpu | default dict) -}}
+{{- $rules := $gpu.vendorRules | default list -}}
+{{- if kindIs "slice" $rules -}}
+{{-   range $r := $rules -}}
+{{-     if and (kindIs "map" $r) $r.runtimeClassName -}}
+{{-       $rc := trim (toString $r.runtimeClassName) -}}
+{{-       if ne $rc "" -}}
+{{-         $items = append $items $rc -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "platform.config.gpu.vendorRules[].runtimeClassName") -}}
+{{- end }}
+
+{{- define "workspace.gpuVendorResourceNamesCEL" -}}
+{{- $items := list "nvidia.com/gpu" -}}
+{{- $gpu := (((.Values.platform | default dict).config | default dict).gpu | default dict) -}}
+{{- $rules := $gpu.vendorRules | default list -}}
+{{- if kindIs "slice" $rules -}}
+{{-   range $r := $rules -}}
+{{-     if and (kindIs "map" $r) $r.resourceName -}}
+{{-       $rn := trim (toString $r.resourceName) -}}
+{{-       if ne $rn "" -}}
+{{-         $items = append $items $rn -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "platform.config.gpu.vendorRules[].resourceName") -}}
+{{- end }}
+
+{{/*
+Optional HTTPRoute/GRPCRoute allowed parentRef sectionNames (SEC-17).
+*/}}
+{{- define "workspace.httprouteSectionNamesCEL" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $items := list -}}
+{{- if and (hasKey $adm "httprouteSectionNames") (not (kindIs "invalid" $adm.httprouteSectionNames)) -}}
+{{-   $items = $adm.httprouteSectionNames -}}
+{{- end -}}
+{{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.httprouteSectionNames") -}}
+{{- end }}
+
+{{/*
+SEC-01: Safe deletion-timestamp matchConditions.
+Never blindly skip policies when metadata.deletionTimestamp is set: a tenant can attach a
+custom finalizer, DELETE the object (leaving it alive), and UPDATE spec/data/labels/annotations
+or pods/ephemeralcontainers & pods/resize. Only pure finalizer-only no-op UPDATEs on the main
+resource are exempted while terminating.
+*/}}
+{{- define "workspace.notDeletingSpecCEL" -}}
+!has(object.metadata.deletionTimestamp) || request.operation != 'UPDATE' || (has(request.subResource) && request.subResource != '') || (!has(object.spec) != !has(oldObject.spec)) || (has(object.spec) && object.spec != oldObject.spec) || object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({}) || object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({})
+{{- end }}
+
+{{- define "workspace.notDeletingConfigMapSecretCEL" -}}
+!has(object.metadata.deletionTimestamp) || request.operation != 'UPDATE' || (has(dyn(object).data) != has(dyn(oldObject).data)) || (has(dyn(object).data) && dyn(object).data != dyn(oldObject).data) || (has(dyn(object).binaryData) != has(dyn(oldObject).binaryData)) || (has(dyn(object).binaryData) && dyn(object).binaryData != dyn(oldObject).binaryData) || (has(dyn(object).stringData) != has(dyn(oldObject).stringData)) || (has(dyn(object).stringData) && dyn(object).stringData != dyn(oldObject).stringData) || object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({}) || object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({})
+{{- end }}
+
+{{- define "workspace.notDeletingNamespaceCEL" -}}
+!has(object.metadata.deletionTimestamp) || request.operation != 'UPDATE' || object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({})
+{{- end }}
+
+{{/*
+Namespace label keys exempted from tenant admission VAPs & MutatingWebhookConfiguration.
+Defaults to [] for zero sibling-project coupling (e.g. ["workspace.scclabs.dev/build-for"] in presets).
+Returns JSON {"items": [...]}.
+*/}}
+{{- define "workspace.exemptNamespaceLabelKeysData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $items := list -}}
+{{- if and (hasKey $adm "exemptNamespaceLabelKeys") (not (kindIs "invalid" $adm.exemptNamespaceLabelKeys)) -}}
+{{-   $items = $adm.exemptNamespaceLabelKeys -}}
+{{- end -}}
+{{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.exemptNamespaceLabelKeys") -}}
+{{- dict "items" ($items | uniq) | toJson -}}
+{{- end }}
+
+{{- define "workspace.exemptNamespaceLabelsObjectConditionCEL" -}}
+{{- $items := (include "workspace.exemptNamespaceLabelKeysData" . | fromJson).items -}}
+{{- if gt (len $items) 0 -}}
+{{-   $listCEL := include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.exemptNamespaceLabelKeys") -}}
+![{{ $listCEL }}].exists(k, k in namespaceObject.metadata.labels)
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -785,6 +1057,7 @@ Input dict:
 {{- $labelKey := .labelKey | default "workspace.scclabs.dev/security-policy" -}}
 {{- $labelValue := .labelValue | default "enforce" -}}
 {{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" $ctx) "true" -}}
+{{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" $ctx | fromJson).items -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
@@ -806,8 +1079,10 @@ spec:
       - key: {{ $labelKey }}
         operator: In
         values: [{{ $labelValue | quote }}]
-      - key: workspace.scclabs.dev/build-for
+      {{- range $k := $exemptLabelKeys }}
+      - key: {{ $k }}
         operator: DoesNotExist
+      {{- end }}
 {{- if $legacyBinding }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -832,7 +1107,9 @@ spec:
         operator: Exists
       - key: {{ $labelKey }}
         operator: DoesNotExist
-      - key: workspace.scclabs.dev/build-for
+      {{- range $k := $exemptLabelKeys }}
+      - key: {{ $k }}
         operator: DoesNotExist
+      {{- end }}
 {{- end }}
 {{- end }}

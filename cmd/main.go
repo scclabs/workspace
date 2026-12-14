@@ -17,20 +17,21 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -40,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -47,11 +49,11 @@ import (
 
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/controller"
+	"github.com/scclabs/workspace/internal/integration/harbor"
 	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/metrics"
 	"github.com/scclabs/workspace/internal/platformloader"
 	wswebhook "github.com/scclabs/workspace/internal/webhook"
-	"github.com/scclabs/workspace/pkg/harbor"
-	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 	// +kubebuilder:scaffold:imports
@@ -95,16 +97,19 @@ func main() {
 	var webhookKubeAPIBurst int
 	var maxConcurrentReconciles int
 	var shardID, shardCount int
+	var omitNodeSlotsInStatus bool
 	var harborURL, harborCAFile, harborClusterName, harborProjectPrefix, harborPublicProject string
-	var harborInsecure, harborAllowInsecureHTTP bool
+	var harborPullSecretName string
+	var harborInsecure, harborAdoptLegacySecret bool
 	var harborStorageQuotaBytes int64
 	var harborRobotTTL, harborRotationGracePeriod time.Duration
-	var harborRotationThreshold float64
+	var harborRotationThreshold, harborQPS float64
+	var harborBurst int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
 	flag.StringVar(&metricsCardinality, "metrics-cardinality", controller.MetricsCardinalityCompact,
-		"Prometheus metrics cardinality mode (compact or full).")
+		"Prometheus metrics cardinality mode (full, compact, or summary).")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081",
 		"The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
@@ -137,8 +142,8 @@ func main() {
 		"Comma-separated list of controllers to enable ("+controller.DefaultControllersCSV()+").")
 	flag.StringVar(&enabledIntegrationsCSV, "enabled-integrations", "",
 		"Comma-separated list of optional third-party integrations enabled for admission webhooks.")
-	flag.StringVar(&mode, "mode", "all",
-		"Operating mode: all (controllers + optional webhook), controller (controllers only), or webhook (webhooks only).")
+	flag.StringVar(&mode, "mode", controller.ModeAll,
+		"Operating mode: all, controller, global, workspace-shard, or webhook.")
 	flag.StringVar(&trustedSAPrefixesCSV, "trusted-sa-prefixes", "",
 		"Comma-separated ServiceAccount username prefixes exempted from tenant admission restrictions.")
 	flag.StringVar(&managerSAName, "manager-sa-name", "workspace-controller-manager",
@@ -162,20 +167,24 @@ func main() {
 			"(auto-resolved from POD_INDEX env var if unset).")
 	flag.IntVar(&shardCount, "shard-count", 1,
 		"Total number of shards; tenants are partitioned by fnv32a(workspace) %% shardCount.")
+	flag.BoolVar(&omitNodeSlotsInStatus, "omit-node-slots-in-status", false,
+		"Omit per-node ResourcePool.status.nodeSlots (retaining FreeGPUBuckets) to minimize etcd writes on large clusters.")
 	flag.StringVar(&harborURL, "harbor-url", "",
 		"Base HTTPS URL of Harbor v2 (empty disables Harbor project and pull-credential provisioning).")
 	flag.StringVar(&harborCAFile, "harbor-ca-file", "",
 		"Optional PEM root CA bundle file appended to system roots when connecting to Harbor.")
 	flag.BoolVar(&harborInsecure, "harbor-insecure", false,
 		"Skip TLS certificate verification when connecting to Harbor.")
-	flag.BoolVar(&harborAllowInsecureHTTP, "harbor-allow-insecure-http", false,
-		"Allow plain http:// Harbor URLs (intended for local development/tests only).")
 	flag.StringVar(&harborClusterName, "harbor-cluster-name", "",
 		"Distinct cluster identifier written into Harbor project owner labels and pull robot names.")
 	flag.StringVar(&harborProjectPrefix, "harbor-project-prefix", harbor.DefaultProjectPrefix,
 		"Optional Harbor project name prefix (empty maps 1:1 with the Kubernetes namespace name).")
 	flag.StringVar(&harborPublicProject, "harbor-public-project", harbor.DefaultPublicProject,
 		"Shared platform public Harbor project granted read-only pull access to tenant pull robots (empty disables).")
+	flag.StringVar(&harborPullSecretName, "harbor-pull-secret-name", naming.DefaultRegistryPullSecretName,
+		"Kubernetes Secret name provisioned in each Workspace namespace for Harbor pull credentials.")
+	flag.BoolVar(&harborAdoptLegacySecret, "harbor-adopt-legacy-secret", false,
+		"Opt in to adopting legacy imgbuild-managed pull Secrets in existing Workspace namespaces.")
 	flag.Int64Var(&harborStorageQuotaBytes, "harbor-storage-quota-bytes", harbor.DefaultStorageQuotaBytes,
 		"Default Harbor project storage quota in bytes (-1 means unlimited).")
 	flag.DurationVar(&harborRobotTTL, "harbor-robot-ttl", harbor.DefaultRobotTTL,
@@ -184,6 +193,10 @@ func main() {
 		"Grace period before retiring a previous Harbor pull robot slot after Secret rotation.")
 	flag.Float64Var(&harborRotationThreshold, "harbor-rotation-threshold", harbor.DefaultRotationThreshold,
 		"Remaining TTL fraction (0 < threshold < 1) triggering proactive dual-slot pull robot rotation.")
+	flag.Float64Var(&harborQPS, "harbor-qps", harbor.DefaultRateLimitQPS,
+		"Client-side Harbor API rate limit (requests per second per controller process).")
+	flag.IntVar(&harborBurst, "harbor-burst", harbor.DefaultRateLimitBurst,
+		"Client-side Harbor API burst capacity.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -192,12 +205,15 @@ func main() {
 
 	controllersSet := false
 	shardIDSet := false
+	enabledIntegrationsSet := false
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "controllers":
 			controllersSet = true
 		case "shard-id":
 			shardIDSet = true
+		case "enabled-integrations":
+			enabledIntegrationsSet = true
 		}
 	})
 
@@ -217,18 +233,32 @@ func main() {
 
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	runControllers := true
+	runGlobalControllers := false
+	runTenantControllers := false
 	switch mode {
-	case "", "all":
-		mode = "all"
-	case "controller", "controllers":
-		mode = "controller"
+	case "", controller.ModeAll:
+		mode = controller.ModeAll
+		runGlobalControllers = true
+		runTenantControllers = true
+	case controller.ModeController, "controllers":
+		mode = controller.ModeController
 		enableWebhook = false
-	case "webhook":
+		runGlobalControllers = true
+		runTenantControllers = true
+	case controller.ModeGlobal:
+		enableWebhook = false
+		runGlobalControllers = true
+		runTenantControllers = false
+	case controller.ModeWorkspaceShard:
+		enableWebhook = false
+		runGlobalControllers = false
+		runTenantControllers = true
+	case controller.ModeWebhook:
 		runControllers = false
 		enableWebhook = true
 		enableLeaderElection = false
 	default:
-		setupLog.Error(fmt.Errorf("unknown mode %q (valid: all, controller, webhook)", mode),
+		setupLog.Error(fmt.Errorf("unknown mode %q (valid: all, controller, global, workspace-shard, webhook)", mode),
 			"Invalid --mode flag")
 		os.Exit(1)
 	}
@@ -239,15 +269,19 @@ func main() {
 	}
 
 	if shardCount > 1 {
-		setupLog.Info("Sharding enabled", "shardID", shardID, "shardCount", shardCount)
+		setupLog.Info("Sharding enabled", "mode", mode, "shardID", shardID, "shardCount", shardCount)
 	}
 
-	compactMetrics, err := controller.ParseMetricsCardinality(metricsCardinality)
+	cardinalityMode, err := controller.ParseMetricsCardinality(metricsCardinality)
 	if err != nil {
 		setupLog.Error(err, "Invalid --metrics-cardinality flag")
 		os.Exit(1)
 	}
-	if compactMetrics {
+	switch cardinalityMode {
+	case controller.MetricsCardinalitySummary:
+		metrics.SetSummaryCardinalityMode(true)
+		setupLog.Info("Enabled summary Prometheus metrics cardinality mode")
+	case controller.MetricsCardinalityCompact:
 		metrics.SetCardinalityMode(true)
 		setupLog.Info("Enabled compact Prometheus metrics cardinality mode")
 	}
@@ -258,6 +292,9 @@ func main() {
 		os.Exit(1)
 	}
 	enabledIntegrations := parseCSVSet(enabledIntegrationsCSV)
+	if enabledIntegrationsSet && enabledIntegrations == nil {
+		enabledIntegrations = map[string]bool{}
+	}
 	if runControllers && enableWebhook &&
 		!enabledControllers[controller.NameWorkspace] && !enabledControllers[controller.NameQueue] {
 		setupLog.Info("Disabling admission webhooks because neither workspace nor queue controller is enabled")
@@ -311,14 +348,16 @@ func main() {
 
 	var cacheOpts cache.Options
 	if runControllers {
-		cacheOpts = controller.BuildManagerCacheOptions(
-			enabledControllers,
-			enableKueue,
-			platform.Namespace(),
-			managersNamespace,
-			shardID,
-			shardCount,
-		)
+		cacheOpts = controller.BuildManagerCacheOptionsForMode(controller.ManagerCacheOptionsInput{
+			Mode:               mode,
+			EnabledControllers: enabledControllers,
+			EnableKueue:        enableKueue,
+			PlatformNamespace:  platform.Namespace(),
+			ManagersNamespace:  managersNamespace,
+			AccountsNamespace:  accountsNamespace,
+			ShardID:            shardID,
+			ShardCount:         shardCount,
+		})
 	} else {
 		cacheOpts = controller.BuildWebhookCacheOptions(platform.Namespace())
 	}
@@ -343,7 +382,9 @@ func main() {
 	}
 
 	leaderElectionID := "workspace.scclabs.dev"
-	if shardCount > 1 {
+	if mode == controller.ModeGlobal {
+		leaderElectionID += "-global"
+	} else if shardCount > 1 {
 		leaderElectionID = fmt.Sprintf("%s-shard-%d", leaderElectionID, shardID)
 	}
 	mgr, err := ctrl.NewManager(mgrRestCfg, ctrl.Options{
@@ -371,7 +412,14 @@ func main() {
 		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
 	}
 	if runControllers {
-		if err := controller.SetupManagerFieldIndexes(mgr, enabledControllers, kueueActive); err != nil {
+		indexControllers := enabledControllers
+		if mode == controller.ModeGlobal {
+			indexControllers = map[string]bool{
+				controller.NameResourcePool: enabledControllers[controller.NameResourcePool],
+				controller.NameQueue:        enabledControllers[controller.NameQueue],
+			}
+		}
+		if err := controller.SetupManagerFieldIndexes(mgr, indexControllers, kueueActive); err != nil {
 			setupLog.Error(err, "Failed to register cache field indexes")
 			os.Exit(1)
 		}
@@ -380,57 +428,40 @@ func main() {
 		if enabledControllers[controller.NameResourcePool] && kueueActive {
 			hardwareCatalog = controller.NewClusterHardwareCatalog()
 		}
+		// Cluster-global controllers run exclusively in --mode=global, or on Shard 0
+		// in combined (--mode=all / --mode=controller) deployments.
+		clusterGlobal := runGlobalControllers && (mode == controller.ModeGlobal || shardID == 0)
 		var nodeAccounting *controller.NodeAccountingStore
-		// Cluster-global controllers must run on exactly one shard so that
-		// ResourcePool accounting, cohort projection and node hardware probing do not
-		// race across replicas.
-		clusterGlobal := shardID == 0
+		var topologyIndex *controller.ClusterTopologyIndex
 		if enabledControllers[controller.NameResourcePool] && clusterGlobal {
 			nodeAccounting = controller.NewNodeAccountingStore()
+			topologyIndex = controller.NewClusterTopologyIndex()
 		}
 
 		reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
-		var sharedSecretCache cache.Cache
-		if enabledControllers[controller.NameSync] || enabledControllers[controller.NameWorkspace] {
-			var cacheErr error
-			sharedSecretCache, cacheErr = cache.New(mgr.GetConfig(), cache.Options{
-				Scheme: mgr.GetScheme(),
-				Mapper: mgr.GetRESTMapper(),
-				ByObject: map[client.Object]cache.ByObject{
-					&corev1.Secret{}: {
-						Namespaces: map[string]cache.Config{
-							platform.Namespace(): {
-								LabelSelector: labels.SelectorFromSet(labels.Set{naming.LabelShareable: "true"}),
-							},
-						},
-					},
-				},
-			})
-			if cacheErr != nil {
-				setupLog.Error(cacheErr, "Failed to create shared Secret watch cache")
-				os.Exit(1)
-			}
-			if addErr := mgr.Add(sharedSecretCache); addErr != nil {
-				setupLog.Error(addErr, "Failed to register shared Secret watch cache")
-				os.Exit(1)
-			}
-		}
 		var harborClient harbor.Provider
-		if strings.TrimSpace(harborURL) != "" {
+		if runTenantControllers && strings.TrimSpace(harborURL) != "" {
+			effectiveQPS := harborQPS
+			if shardCount > 1 && effectiveQPS > 1 {
+				effectiveQPS = max(1, effectiveQPS/float64(shardCount))
+			}
 			hc, hErr := harbor.NewClient(harbor.Config{
 				URL:                 harborURL,
 				Username:            os.Getenv("HARBOR_USERNAME"),
 				Password:            os.Getenv("HARBOR_PASSWORD"),
 				CAFile:              harborCAFile,
 				Insecure:            harborInsecure,
-				AllowInsecureHTTP:   harborAllowInsecureHTTP,
 				ClusterName:         harborClusterName,
 				ProjectPrefix:       harborProjectPrefix,
 				PublicProject:       harborPublicProject,
+				PullSecretName:      harborPullSecretName,
+				AdoptLegacySecret:   harborAdoptLegacySecret,
 				StorageQuotaBytes:   harborStorageQuotaBytes,
 				RobotTTL:            harborRobotTTL,
 				RotationGracePeriod: harborRotationGracePeriod,
 				RotationThreshold:   harborRotationThreshold,
+				RateLimitQPS:        effectiveQPS,
+				RateLimitBurst:      harborBurst,
 			})
 			if hErr != nil {
 				setupLog.Error(hErr, "Failed to initialize Harbor registry client")
@@ -441,19 +472,20 @@ func main() {
 				"url", hc.BaseURL(),
 				"clusterName", harborClusterName,
 				"projectPrefix", harborProjectPrefix,
-				"publicProject", hc.Config().PublicProject)
+				"publicProject", hc.Config().PublicProject,
+				"pullSecretName", harborPullSecretName)
 		}
-		if enabledControllers[controller.NameWorkspace] {
+		if runTenantControllers && enabledControllers[controller.NameWorkspace] {
 			reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
 				Client:                  mgr.GetClient(),
 				APIReader:               mgr.GetAPIReader(),
-				SharedSecretCache:       sharedSecretCache,
 				Scheme:                  mgr.GetScheme(),
 				RESTMapper:              mgr.GetRESTMapper(),
 				Config:                  cfg,
 				Recorder:                mgr.GetEventRecorder("workspace-controller"),
 				Catalog:                 hardwareCatalog,
-				Harbor:                  harborClient,
+				RegistryAsyncEnabled:    harborClient != nil,
+				EnabledIntegrations:     enabledIntegrations,
 				Kueue:                   kueueActive,
 				ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
 				NetworkDisabled:         !enabledControllers[controller.NameNetwork],
@@ -466,14 +498,26 @@ func main() {
 				ShardID:                 shardID,
 				ShardCount:              shardCount,
 			}
+			if harborClient != nil {
+				reconcilers["workspace-registry"] = &controller.WorkspaceRegistryReconciler{
+					Client:            mgr.GetClient(),
+					APIReader:         mgr.GetAPIReader(),
+					Config:            cfg,
+					Recorder:          mgr.GetEventRecorder("workspace-registry"),
+					Harbor:            harborClient,
+					PullSecretName:    harborPullSecretName,
+					AdoptLegacySecret: harborAdoptLegacySecret,
+					ShardID:           shardID,
+					ShardCount:        shardCount,
+				}
+			}
 		}
-		if enabledControllers[controller.NameSync] {
+		if runTenantControllers && enabledControllers[controller.NameSync] {
 			reconcilers[controller.NameSync] = &controller.NamespaceSyncReconciler{
 				Client:                  mgr.GetClient(),
 				APIReader:               mgr.GetAPIReader(),
 				Config:                  cfg,
 				Recorder:                mgr.GetEventRecorder("workspace-sync"),
-				SharedSecretCache:       sharedSecretCache,
 				PlatformNamespace:       platform.Namespace(),
 				AccountsNamespace:       accountsNamespace,
 				ManagersNamespace:       managersNamespace,
@@ -482,15 +526,15 @@ func main() {
 				ShardCount:              shardCount,
 			}
 		}
-		if enabledControllers[controller.NameResourcePool] && !clusterGlobal {
-			setupLog.Info("Skipping cluster-global controllers on non-zero shard",
-				"shardID", shardID, "shardCount", shardCount,
-				"controllers", "resourcepool,cohort,hardware-probe,PriorityClassInstaller")
+		if runTenantControllers && enabledControllers[controller.NameResourcePool] && !clusterGlobal {
+			setupLog.Info("Using ConfigMap hardware catalog on non-global shard",
+				"mode", mode, "shardID", shardID, "shardCount", shardCount)
 			if hardwareCatalog != nil {
 				reconcilers["hardware-catalog-sync"] = &controller.HardwareCatalogSyncReconciler{
-					Client:  mgr.GetClient(),
-					Config:  cfg,
-					Catalog: hardwareCatalog,
+					Client:            mgr.GetClient(),
+					Config:            cfg,
+					Catalog:           hardwareCatalog,
+					ReadFromConfigMap: true,
 				}
 			}
 		}
@@ -500,19 +544,23 @@ func main() {
 				Config:                  cfg,
 				Recorder:                mgr.GetEventRecorder("workspace-resourcepool"),
 				Accounting:              nodeAccounting,
+				Topology:                topologyIndex,
+				OmitNodeSlotsInStatus:   omitNodeSlotsInStatus,
 				MaxConcurrentReconciles: maxConcurrentReconciles,
 			}
 			if kueueActive {
 				reconcilers["cohort"] = &controller.CohortProjectionReconciler{
-					Client:   mgr.GetClient(),
-					Config:   cfg,
-					Recorder: mgr.GetEventRecorder("workspace-cohort"),
-					Catalog:  hardwareCatalog,
+					Client:                  mgr.GetClient(),
+					Config:                  cfg,
+					Recorder:                mgr.GetEventRecorder("workspace-cohort"),
+					Catalog:                 hardwareCatalog,
+					PublishCatalogConfigMap: true,
 				}
 				if kueue.WorkloadInstalled(mgr.GetRESTMapper()) {
 					reconcilers["workload-accounting"] = &controller.WorkloadAccountingReconciler{
-						Client: mgr.GetClient(),
-						Config: cfg,
+						Client:                  mgr.GetClient(),
+						Config:                  cfg,
+						MaxConcurrentReconciles: maxConcurrentReconciles,
 					}
 				}
 			}
@@ -523,8 +571,16 @@ func main() {
 				MaxConcurrentReconciles: maxConcurrentReconciles,
 			}
 		}
-		// B8: install platform PriorityClasses whenever kueue, webhook, queue, or
-		// resourcepool is active on Shard 0 so disabling resourcepool never breaks admission.
+		if clusterGlobal && shardCount > 1 {
+			if err := mgr.Add(controller.ShardRebalancer{
+				Client:     mgr.GetClient(),
+				APIReader:  mgr.GetAPIReader(),
+				ShardCount: shardCount,
+			}); err != nil {
+				setupLog.Error(err, "Failed to add ShardRebalancer")
+				os.Exit(1)
+			}
+		}
 		installPriorityClasses := kueueActive ||
 			enableWebhook ||
 			enabledControllers[controller.NameResourcePool] ||
@@ -532,7 +588,6 @@ func main() {
 		if clusterGlobal && installPriorityClasses {
 			if err := mgr.Add(controller.PriorityClassInstaller{
 				Client: mgr.GetClient(),
-				Config: cfg,
 			}); err != nil {
 				setupLog.Error(err, "Failed to add PriorityClass installer")
 				os.Exit(1)
@@ -573,8 +628,11 @@ func main() {
 			splitCSVList(trustedSAPrefixesCSV),
 		)
 		identityNamespaces := []string{accountsNamespace, managersNamespace}
-		quotaCacheEnabled := runControllers &&
-			(enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota])
+		// PERF-05: dedicated --mode=webhook explicitly caches managed ResourceQuotas
+		// so QuotaCacheEnabled is true, while SecretCacheEnabled is false (bounded
+		// secretSummaryCache + ReaderFailOnMissingInformer prevents Secret informer OOM).
+		quotaCacheEnabled := !runControllers ||
+			enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota]
 		secretCacheEnabled := runControllers &&
 			(enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameSync])
 		decoder := admission.NewDecoder(mgr.GetScheme())
@@ -618,11 +676,25 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
+	var cacheSynced atomic.Bool
+	if err := mgr.Add(cacheSyncTracker{
+		cache:  mgr.GetCache(),
+		synced: &cacheSynced,
+	}); err != nil {
+		setupLog.Error(err, "Failed to add cache sync readiness tracker")
+		os.Exit(1)
+	}
+
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := mgr.AddReadyzCheck("readyz", func(_ *http.Request) error {
+		if !cacheSynced.Load() {
+			return fmt.Errorf("manager informer cache not yet synced")
+		}
+		return nil
+	}); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}
@@ -657,4 +729,25 @@ func parseCSVSet(csv string) map[string]bool {
 		out[strings.ToLower(s)] = true
 	}
 	return out
+}
+
+// cacheSyncTracker marks the manager's /readyz probe healthy as soon as its
+// informer cache has synced, without waiting for leader election so HA standby
+// replicas and RollingUpdate replacement pods can serve webhooks and become
+// Ready before the old leader terminates.
+type cacheSyncTracker struct {
+	cache  cache.Cache
+	synced *atomic.Bool
+}
+
+var _ manager.LeaderElectionRunnable = cacheSyncTracker{}
+
+func (c cacheSyncTracker) NeedLeaderElection() bool { return false }
+
+func (c cacheSyncTracker) Start(ctx context.Context) error {
+	if c.cache.WaitForCacheSync(ctx) {
+		c.synced.Store(true)
+	}
+	<-ctx.Done()
+	return nil
 }

@@ -27,7 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/capacity"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
@@ -125,7 +125,7 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	if err != nil {
 		return nil, err
 	}
-	namespace := workspaceTargetNamespace(ws)
+	namespace := workspaceTargetNamespaceWithPrefix(ws, cfg.NamespacePrefix)
 
 	nodeList, err := s.Clients.Kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -206,6 +206,13 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 // workspaceTargetNamespace resolves the Workspace's managed namespace without
 // requiring a fully reconciled status.
 func workspaceTargetNamespace(ws *v1.Workspace) string {
+	return workspaceTargetNamespaceWithPrefix(ws, "")
+}
+
+// workspaceTargetNamespaceWithPrefix resolves the Workspace's managed namespace,
+// applying platform.config.namespacePrefix when neither status.namespace nor
+// spec.namespace is populated yet (BUG-20).
+func workspaceTargetNamespaceWithPrefix(ws *v1.Workspace, prefix string) string {
 	if ws == nil {
 		return ""
 	}
@@ -215,11 +222,15 @@ func workspaceTargetNamespace(ws *v1.Workspace) string {
 	if ns := strings.TrimSpace(ws.Spec.Namespace); ns != "" {
 		return ns
 	}
+	if p := strings.TrimSpace(prefix); p != "" {
+		return p + ws.Name
+	}
 	return ws.Name
 }
 
 // resolveSimulatedGPUModel picks the simulated family from flags, the existing
-// reserved quotas, or the first GPU ResourcePool.
+// reserved quotas, or the first GPU ResourcePool (skipping CPU-only pools unless
+// no GPU pool exists, BUG-20).
 func resolveSimulatedGPUModel(opts SimulateOptions, ws *v1.Workspace, pools []v1.ResourcePool) (string, error) {
 	if raw := strings.TrimSpace(opts.GPUModel); raw != "" {
 		if strings.EqualFold(raw, naming.GPUModelCPU) {
@@ -234,10 +245,28 @@ func resolveSimulatedGPUModel(opts SimulateOptions, ws *v1.Workspace, pools []v1
 			}
 		}
 	}
+	// First pass: prefer a GPU pool matching opts.RDMA.
 	for i := range pools {
-		model := normalizeSimulatedGPUModel(pools[i].Spec.GPUModel)
-		if model != "" {
-			return model, nil
+		rawModel := strings.TrimSpace(pools[i].Spec.GPUModel)
+		if rawModel == "" || strings.EqualFold(rawModel, naming.GPUModelCPU) {
+			continue
+		}
+		if pools[i].Spec.RDMA == opts.RDMA {
+			return naming.GPUSlug(rawModel), nil
+		}
+	}
+	// Second pass: any GPU pool.
+	for i := range pools {
+		rawModel := strings.TrimSpace(pools[i].Spec.GPUModel)
+		if rawModel == "" || strings.EqualFold(rawModel, naming.GPUModelCPU) {
+			continue
+		}
+		return naming.GPUSlug(rawModel), nil
+	}
+	// Third pass: explicit CPU-only pool fallback when no GPU pool exists.
+	for i := range pools {
+		if strings.EqualFold(strings.TrimSpace(pools[i].Spec.GPUModel), naming.GPUModelCPU) {
+			return naming.GPUModelCPU, nil
 		}
 	}
 	return "", fmt.Errorf("cannot infer the GPU family: pass --gpu-model (no ResourcePool or reserved quota declares one)")

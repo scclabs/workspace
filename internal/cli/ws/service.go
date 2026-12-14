@@ -47,12 +47,15 @@ const (
 	DefaultTokenDuration = 24 * time.Hour
 	// DefaultExecDuration is the default short-lived token lifetime for access exec.
 	DefaultExecDuration = 15 * time.Minute
+	// MaxExecDuration caps ephemeral access exec token lifetimes (SEC-17).
+	MaxExecDuration = 4 * time.Hour
 
 	valueTrue        = "true"
 	statusActive     = "Active"
 	statusSuspended  = "Suspended"
 	statusExpired    = "Expired"
 	statusDisabled   = "Disabled"
+	statusUnknown    = "Unknown"
 	phaseReady       = "Ready"
 	phaseRunning     = "Running"
 	phaseDegraded    = "Degraded"
@@ -336,9 +339,17 @@ func (s *Service) resolveCallerIdentity(ctx context.Context) string {
 
 var parseGeneration = access.ParseGeneration
 
-func accountStatus(sa *corev1.ServiceAccount) string {
+func accountStatusAt(sa *corev1.ServiceAccount, now time.Time) string {
 	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
 		return statusSuspended
+	}
+	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return access.StatusFrozen
+	}
+	if exp := strings.TrimSpace(sa.Annotations[naming.AnnotationExpiresAt]); exp != "" {
+		if t, err := time.Parse(time.RFC3339, exp); err == nil && !now.Before(t) {
+			return statusExpired
+		}
 	}
 	return statusActive
 }

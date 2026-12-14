@@ -79,44 +79,34 @@ func validateStorageConfig(s *StorageConfig) error {
 	return nil
 }
 
+func trimNonEmptyStrings(field string, items []string) error {
+	for i, raw := range items {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return fmt.Errorf("%s[%d]: must not be empty", field, i)
+		}
+		items[i] = v
+	}
+	return nil
+}
+
 func validateSecurityConfig(s *SecurityConfig) error {
 	if err := validateDNSLabelSlice("security.trustedControllerNamespaces", s.TrustedControllerNamespaces); err != nil {
 		return err
 	}
-	for i, raw := range s.BlockedSharedSecretNames {
-		v := strings.TrimSpace(raw)
-		if v == "" {
-			return fmt.Errorf("security.blockedSharedSecretNames[%d]: must not be empty", i)
+	for _, check := range []struct {
+		field string
+		items []string
+	}{
+		{"security.blockedSharedSecretNames", s.BlockedSharedSecretNames},
+		{"security.protectedMetadataPrefixes", s.ProtectedMetadataPrefixes},
+		{"security.protectedManagedBy", s.ProtectedManagedBy},
+		{"security.reservedSecretNames", s.ReservedSecretNames},
+		{"security.reservedSecretPrefixes", s.ReservedSecretPrefixes},
+	} {
+		if err := trimNonEmptyStrings(check.field, check.items); err != nil {
+			return err
 		}
-		s.BlockedSharedSecretNames[i] = v
-	}
-	for i, raw := range s.ProtectedMetadataPrefixes {
-		v := strings.TrimSpace(raw)
-		if v == "" {
-			return fmt.Errorf("security.protectedMetadataPrefixes[%d]: must not be empty", i)
-		}
-		s.ProtectedMetadataPrefixes[i] = v
-	}
-	for i, raw := range s.ProtectedManagedBy {
-		v := strings.TrimSpace(raw)
-		if v == "" {
-			return fmt.Errorf("security.protectedManagedBy[%d]: must not be empty", i)
-		}
-		s.ProtectedManagedBy[i] = v
-	}
-	for i, raw := range s.ReservedSecretNames {
-		v := strings.TrimSpace(raw)
-		if v == "" {
-			return fmt.Errorf("security.reservedSecretNames[%d]: must not be empty", i)
-		}
-		s.ReservedSecretNames[i] = v
-	}
-	for i, raw := range s.ReservedSecretPrefixes {
-		v := strings.TrimSpace(raw)
-		if v == "" {
-			return fmt.Errorf("security.reservedSecretPrefixes[%d]: must not be empty", i)
-		}
-		s.ReservedSecretPrefixes[i] = v
 	}
 	for i, raw := range s.ExemptNamespaceSuffixes {
 		v := strings.TrimSpace(raw)
@@ -220,6 +210,14 @@ func isBlockedSharedSourceSecretName(name string, extraReserved, reservedPrefixe
 // (e.g. cfg.Security.BlockedSharedSecretNames...) are rejected in addition to
 // the built-in reserved Secret names.
 func ValidateSharedSecretSource(src *corev1.Secret, platformNS string, blockedNames ...string) error {
+	return ValidateSharedSecretSourceWithPrefixes(src, platformNS, blockedNames, nil)
+}
+
+// ValidateSharedSecretSourceWithPrefixes enforces the same rules as ValidateSharedSecretSource
+// while also blocking source Secret names matching any configured reservedPrefixes (SEC-16).
+func ValidateSharedSecretSourceWithPrefixes(
+	src *corev1.Secret, platformNS string, blockedNames, reservedPrefixes []string,
+) error {
 	if src == nil {
 		return fmt.Errorf("source Secret is nil")
 	}
@@ -238,7 +236,7 @@ func ValidateSharedSecretSource(src *corev1.Secret, platformNS string, blockedNa
 	if src.Labels[naming.LabelManagedBy] == naming.ManagedBy {
 		return fmt.Errorf("secret is managed by %s and cannot be re-mirrored", naming.ManagedBy)
 	}
-	if isBlockedSharedSourceSecretName(src.Name, blockedNames, nil) {
+	if isBlockedSharedSourceSecretName(src.Name, blockedNames, reservedPrefixes) {
 		return fmt.Errorf("secret name %q is reserved and cannot be mirrored", src.Name)
 	}
 	if src.Labels[naming.LabelShareable] != "true" {

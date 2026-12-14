@@ -24,6 +24,19 @@
 {{- if and (hasKey $mgr "gomemlimit") (not (kindIs "invalid" $mgr.gomemlimit)) }}
 {{-   $gomemlimit = toString $mgr.gomemlimit }}
 {{- end }}
+{{- $webhookQPS := 1000 }}
+{{- if and (hasKey $mgr "webhookKubeAPIQPS") (not (kindIs "invalid" $mgr.webhookKubeAPIQPS)) }}
+{{-   $webhookQPS = $mgr.webhookKubeAPIQPS }}
+{{- end }}
+{{- $webhookBurst := 2000 }}
+{{- if and (hasKey $mgr "webhookKubeAPIBurst") (not (kindIs "invalid" $mgr.webhookKubeAPIBurst)) }}
+{{-   $webhookBurst = $mgr.webhookKubeAPIBurst }}
+{{- end }}
+{{- $metricsCardinality := "compact" }}
+{{- if and (hasKey $mgr "metricsCardinality") (not (kindIs "invalid" $mgr.metricsCardinality)) (ne (toString $mgr.metricsCardinality) "") }}
+{{-   $metricsCardinality = $mgr.metricsCardinality }}
+{{- end }}
+{{- $shardCount := include "workspace.effectiveShardCount" . | int }}
 {{- $resources := $whDep.resources | default $mgr.resources }}
 apiVersion: apps/v1
 kind: Deployment
@@ -97,12 +110,16 @@ spec:
         - --enable-webhook
         - --webhook-port={{ $wh.port | default 9443 }}
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
+        - --webhook-kube-api-qps={{ $webhookQPS }}
+        - --webhook-kube-api-burst={{ $webhookBurst }}
+        - --metrics-cardinality={{ $metricsCardinality }}
+        {{- if gt $shardCount 1 }}
+        - --shard-count={{ $shardCount }}
+        {{- end }}
         - {{ printf "--trusted-sa-prefixes=%s" (include "workspace.trustedSAPrefixesCSV" .) | quote }}
         - --enable-http2={{ $enableHTTP2 }}
         - --zap-devel={{ $zapDevelopment }}
-        {{- if ne $enabledIntegrations "" }}
         - --enabled-integrations={{ $enabledIntegrations }}
-        {{- end }}
         {{- if eq (include "workspace.kueueEnabled" .) "false" }}
         - --enable-kueue=false
         {{- end }}
@@ -168,7 +185,7 @@ spec:
         {{- else }}
         {}
         {{- end }}
-      serviceAccountName: {{ include "workspace.serviceAccountName" . }}
+      serviceAccountName: {{ include "workspace.webhookServiceAccountName" . }}
       {{- if and (hasKey $mgr "terminationGracePeriodSeconds") (not (kindIs "invalid" $mgr.terminationGracePeriodSeconds)) }}
       terminationGracePeriodSeconds: {{ $mgr.terminationGracePeriodSeconds }}
       {{- end }}

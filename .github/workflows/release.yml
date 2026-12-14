@@ -28,8 +28,35 @@ defaults:
     shell: bash
 
 jobs:
+  verify:
+    name: Release Quality Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run lint, tests, Helm lint, and 14-gate consistency check
+        run: |
+          make lint
+          make setup-envtest
+          KUBEBUILDER_ASSETS="$(./bin/setup-envtest use "$(go list -m -f '{{.Version}}' k8s.io/api | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')" --bin-dir "$(pwd)/bin" -p path)" \
+            go test -race -count=1 $(go list ./... | grep -v /e2e)
+          make helm-lint
+          make verify-consistency
+
   image:
     name: Publish the controller image
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

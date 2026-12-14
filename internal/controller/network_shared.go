@@ -122,6 +122,35 @@ func effectiveDenyPrefixes(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []
 	return out
 }
 
+// effectiveAllowlistDenyPrefixes extends effectiveDenyPrefixes with all
+// platform AllowAllExceptCIDRs (intranet, pod, cluster, service) and NodeCIDRs
+// so native NetworkPolicy Allowlist & profile port rules can never punch holes
+// into cluster/host/private networks (SEC-10).
+func effectiveAllowlistDenyPrefixes(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []netip.Prefix {
+	base := effectiveDenyPrefixes(net, cfg)
+	if cfg == nil {
+		return base
+	}
+	extraLists := [][]string{
+		cfg.AllowAllExceptCIDRsV4(),
+		cfg.AllowAllExceptCIDRsV6(),
+		cfg.NodeCIDRsV4(),
+		cfg.NodeCIDRsV6(),
+	}
+	out := make([]netip.Prefix, len(base), len(base)+16)
+	copy(out, base)
+	for _, list := range extraLists {
+		for _, raw := range list {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+				if !slices.Contains(out, p) {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func hasIPv6CIDRs(net v1.WorkspaceNetworkSpec, cfg *platform.Config) bool {
 	if cfg != nil && cfg.HasIPv6CIDRs() {
 		return true
@@ -272,17 +301,24 @@ func buildNetworkPolicyEgress(
 		seenNS[n] = struct{}{}
 		egressTo = append(egressTo, nsPeer(n))
 	}
-	for _, allowedNS := range platformAllowedNamespaces(cfg) {
-		addEgressNS(allowedNS)
-	}
-	for _, prefix := range cfg.AllowedEgressPrefixes() {
-		if blk, ok := allowPrefixWithDenies(prefix, denyPrefixes); ok {
-			egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
+	// SEC-10: DenyAll forbids all non-DNS external/platform egress; Allowlist and
+	// AllowAll only permit explicitly configured AllowedEgressNamespaces (never
+	// ingress-only monitoring/gateway/system namespaces) and subtract private/node
+	// CIDRs from allowlist IPBlocks.
+	if mode != v1.EgressModeDenyAll {
+		for _, allowedNS := range platformEgressAllowedNamespaces(cfg) {
+			addEgressNS(allowedNS)
+		}
+		for _, prefix := range cfg.AllowedEgressPrefixes() {
+			if blk, ok := allowPrefixWithDenies(prefix, denyPrefixes); ok {
+				egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
+			}
 		}
 	}
 
 	switch mode {
 	case v1.EgressModeAllowlist:
+		allowlistDenies := effectiveAllowlistDenyPrefixes(net, cfg)
 		for _, n := range net.EgressAllowNamespaces {
 			if trimmed := strings.TrimSpace(n); trimmed != "" && !isReservedTenantPeerNS(trimmed, cfg) {
 				addEgressNS(trimmed)
@@ -290,7 +326,7 @@ func buildNetworkPolicyEgress(
 		}
 		for _, cidr := range net.EgressAllowCIDRs {
 			if strings.TrimSpace(cidr) != "" {
-				if blk, ok := allowCIDRWithDenies(cidr, denyPrefixes); ok {
+				if blk, ok := allowCIDRWithDenies(cidr, allowlistDenies); ok {
 					egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
 				}
 			}
@@ -385,28 +421,18 @@ func dnsToPorts(interceptDNS bool) []any {
 	return []any{entry}
 }
 
-func platformAllowedNamespaces(cfg *platform.Config) []string {
+// platformEgressAllowedNamespaces returns ONLY namespaces explicitly configured
+// for tenant egress (never mixing ingress-only monitoring/gateway/system namespaces
+// into egress policies, SEC-10).
+func platformEgressAllowedNamespaces(cfg *platform.Config) []string {
 	if cfg == nil {
 		return nil
 	}
 	var out []string
-	add := func(ns string) {
-		ns = strings.TrimSpace(ns)
-		if ns != "" && !slices.Contains(out, ns) {
+	for _, raw := range cfg.Network.AllowedEgressNamespaces {
+		if ns := strings.TrimSpace(raw); ns != "" && !slices.Contains(out, ns) {
 			out = append(out, ns)
 		}
-	}
-	for _, n := range cfg.Network.EffectiveGlobalIngressNamespaces() {
-		add(n)
-	}
-	for _, n := range cfg.Network.SystemNamespaces {
-		add(n)
-	}
-	for _, n := range cfg.Network.AllowedEgressNamespaces {
-		add(n)
-	}
-	if cfg.Gateway.Enabled() {
-		add(cfg.Gateway.Namespace)
 	}
 	return out
 }
@@ -552,36 +578,36 @@ func buildCiliumNetworkPolicy(
 		})
 	}
 
-	allowedNS := platformAllowedNamespaces(cfg)
-	if mode == v1.EgressModeAllowlist || mode == v1.EgressModeAllowAll {
+	if mode != v1.EgressModeDenyAll {
+		allowedNS := platformEgressAllowedNamespaces(cfg)
 		for _, raw := range net.EgressAllowNamespaces {
 			n := strings.TrimSpace(raw)
 			if n != "" && n != ns && !isReservedTenantPeerNS(n, cfg) && !slices.Contains(allowedNS, n) {
 				allowedNS = append(allowedNS, n)
 			}
 		}
-	}
-	if len(allowedNS) > 0 {
-		peers := make([]any, 0, len(allowedNS))
-		for _, n := range allowedNS {
-			peers = append(peers, map[string]any{
-				keyMatchLabels: map[string]any{ciliumPodNamespaceKey: n},
-			})
+		if len(allowedNS) > 0 {
+			peers := make([]any, 0, len(allowedNS))
+			for _, n := range allowedNS {
+				peers = append(peers, map[string]any{
+					keyMatchLabels: map[string]any{ciliumPodNamespaceKey: n},
+				})
+			}
+			egress = append(egress, map[string]any{keyToEndpoints: peers})
 		}
-		egress = append(egress, map[string]any{keyToEndpoints: peers})
-	}
-	allowedV4, allowedV6 := cfg.AllowedEgressCIDRsV4(), cfg.AllowedEgressCIDRsV6()
-	if len(allowedV4)+len(allowedV6) > 0 {
-		allowedCIDRs := make([]any, 0, len(allowedV4)+len(allowedV6))
-		for _, c := range allowedV4 {
-			allowedCIDRs = append(allowedCIDRs, c)
+		allowedV4, allowedV6 := cfg.AllowedEgressCIDRsV4(), cfg.AllowedEgressCIDRsV6()
+		if len(allowedV4)+len(allowedV6) > 0 {
+			allowedCIDRs := make([]any, 0, len(allowedV4)+len(allowedV6))
+			for _, c := range allowedV4 {
+				allowedCIDRs = append(allowedCIDRs, c)
+			}
+			for _, c := range allowedV6 {
+				allowedCIDRs = append(allowedCIDRs, c)
+			}
+			egress = append(egress, map[string]any{keyToCIDR: allowedCIDRs})
 		}
-		for _, c := range allowedV6 {
-			allowedCIDRs = append(allowedCIDRs, c)
-		}
-		egress = append(egress, map[string]any{keyToCIDR: allowedCIDRs})
+		egress = append(egress, buildCiliumIngressEgressRules(cfg)...)
 	}
-	egress = append(egress, buildCiliumIngressEgressRules(cfg)...)
 
 	egressDeny := buildCiliumEgressDeny(net, cfg)
 
@@ -754,17 +780,19 @@ func toCIDRRule(cidr string, except []string) map[string]any {
 	return r
 }
 
-func ciliumTCPPorts(ranges []platform.PortRange) []any {
-	out := make([]any, 0, len(ranges))
+func ciliumDeniedNodePorts(ranges []platform.PortRange) []any {
+	out := make([]any, 0, len(ranges)*2)
 	for _, pr := range ranges {
-		p := map[string]any{
-			keyPort:     strconv.Itoa(pr.Start),
-			keyProtocol: protoTCP,
+		for _, proto := range []string{protoTCP, "UDP"} {
+			p := map[string]any{
+				keyPort:     strconv.Itoa(pr.Start),
+				keyProtocol: proto,
+			}
+			if pr.End > pr.Start {
+				p[keyEndPort] = int64(pr.End)
+			}
+			out = append(out, p)
 		}
-		if pr.End > pr.Start {
-			p[keyEndPort] = int64(pr.End)
-		}
-		out = append(out, p)
 	}
 	return out
 }
@@ -808,7 +836,7 @@ func buildCiliumEgressDeny(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []
 	for _, c := range net.EgressDenyCIDRs {
 		addDenyCIDR(c)
 	}
-	if denyPorts := ciliumTCPPorts(cfg.ParsedDeniedNodePorts()); len(denyPorts) > 0 {
+	if denyPorts := ciliumDeniedNodePorts(cfg.ParsedDeniedNodePorts()); len(denyPorts) > 0 {
 		// Cilium matches local/remote cluster nodes by reserved entity identity
 		// rather than CIDR, so deny node management ports by entity as well as CIDR.
 		out = append(out, map[string]any{
@@ -838,7 +866,7 @@ type profilePortCIDR struct {
 	Ports []int32
 }
 
-// egressProfileResolution is the expansion of NamespaceNetwork.spec.egressProfiles
+// egressProfileResolution is the expansion of Workspace.spec.network.egressProfiles
 // against the platform egress profile catalog.
 type egressProfileResolution struct {
 	// Network is a copy of the spec with profile domains and portless CIDRs merged in.
@@ -847,15 +875,12 @@ type egressProfileResolution struct {
 	PortScoped []profilePortCIDR
 	// ProxyProfile names the profile supplying the injected httpProxy ("" when none).
 	ProxyProfile string
-	// HTTPProxy and NoProxy are the resolved proxy environment values.
-	HTTPProxy string
-	NoProxy   string
 	// Unknown lists referenced profile names absent from the platform catalog.
 	Unknown []string
 }
 
 // resolveEgressProfiles expands the referenced platform egress profiles into the
-// NamespaceNetwork spec. Domains and portless CIDRs are merged with the tenant's
+// Workspace network spec. Domains and portless CIDRs are merged with the tenant's
 // explicit egressAllowDomains/egressAllowCIDRs and deduplicated. Referenced names
 // missing from the catalog are reported in Unknown instead of silently relaxing
 // the network policy.
@@ -917,8 +942,6 @@ func resolveEgressProfiles(
 		}
 		if profile.HTTPProxy != "" && res.ProxyProfile == "" {
 			res.ProxyProfile = name
-			res.HTTPProxy = profile.HTTPProxy
-			res.NoProxy = profile.NoProxy
 		}
 	}
 	slices.Sort(domains)
@@ -934,9 +957,7 @@ func resolveEgressProfiles(
 func applyProfilePortRulesToNetworkPolicy(
 	np *networkingv1.NetworkPolicy, portScoped []profilePortCIDR, denyPrefixes []netip.Prefix,
 ) {
-	if np == nil || len(portScoped) == 0 || effectiveEgressMode(v1.WorkspaceNetworkSpec{
-		EgressMode: v1.EgressModeAllowlist,
-	}) != v1.EgressModeAllowlist {
+	if np == nil || len(portScoped) == 0 {
 		return
 	}
 	for _, entry := range portScoped {

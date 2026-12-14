@@ -156,11 +156,10 @@ spec:
                   rule: '!has(self.mode) || self.mode != ''Multus'' || (has(self.annotations)
                     && size(self.annotations) > 0)'
                 - message: rdma.annotations must only use k8s.v1.cni.cncf.io/networks
-                    or non-reserved, non-static-IP CNI/IPAM annotations
+                    or non-reserved CNI/IPAM annotations
                   rule: '!has(self.annotations) || self.annotations.all(k, k == ''k8s.v1.cni.cncf.io/networks''
                     || (!k.startsWith(''workspace.scclabs.dev/'') && !k.contains(''.workspace.scclabs.dev/'')
-                    && !k.contains(''kubernetes.io/'') && !k.contains(''k8s.io/'')
-                    && k != ''ipam.spidernet.io/ip'' && k != ''ipam.spidernet.io/ips''))'
+                    && !k.contains(''kubernetes.io/'') && !k.contains(''k8s.io/'')))'
               tolerations:
                 description: tolerations carry the pool/bare-metal tolerations this
                   flavor requires.

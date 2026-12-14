@@ -6,6 +6,11 @@
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $kueueEnabled := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
+{{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
+{{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
+{{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
+{{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
+{{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
 Prevents non-trusted callers from creating or updating Jobs, CronJobs, or
@@ -38,7 +43,8 @@ spec:
       resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -74,6 +80,16 @@ spec:
              ? dyn(oldObject).spec.jobTemplate.spec.template
              : dyn({}))
           : (has(dyn(oldObject).spec.template) ? dyn(oldObject).spec.template : dyn({})))
+  - name: jobTemplateMeta
+    expression: >-
+      object.kind == 'CronJob' && has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.metadata)
+        ? dyn(object).spec.jobTemplate.metadata
+        : dyn({})
+  - name: oldJobTemplateMeta
+    expression: >-
+      variables.isUpdate && oldObject.kind == 'CronJob' && has(dyn(oldObject).spec.jobTemplate) && has(dyn(oldObject).spec.jobTemplate.metadata)
+        ? dyn(oldObject).spec.jobTemplate.metadata
+        : dyn({})
   - name: isSystemController
     expression: >-
       [{{ $trustedCtrlNSCEL }}].exists(ns, request.userInfo.username.startsWith('system:serviceaccount:' + ns + ':')) &&
@@ -98,46 +114,69 @@ spec:
   validations:
   # On UPDATE, protected metadata already present on oldObject (e.g. platform-created
   # helper Jobs being unsuspended by Kueue) is allowed only if completely unchanged.
+  # Covers object.metadata, CronJob spec.jobTemplate.metadata (BUG-17), and PodTemplate metadata.
   - expression: >-
       {{- if $devbox }}
       (object.metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') != 'helper' ||
         (variables.isUpdate && oldObject.metadata.?labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')) &&
+      (!(has(variables.jobTemplateMeta.labels) && variables.jobTemplateMeta.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') ||
+        (variables.isUpdate && has(variables.oldJobTemplateMeta.labels) && variables.oldJobTemplateMeta.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')) &&
       (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.labels) && variables.podTemplate.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') ||
         (variables.isUpdate && has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.labels) && variables.oldPodTemplate.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')) &&
       {{- end }}
       (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-        !(k.startsWith('security.workspace.scclabs.dev/') || k.startsWith('gateway.scclabs.dev/')) ||
+        !(k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         (variables.isUpdate && oldObject.metadata.?annotations[?k].orValue('\x00') == object.metadata.annotations[k]))) &&
       (!variables.isUpdate || !has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
-        !(k.startsWith('security.workspace.scclabs.dev/') || k.startsWith('gateway.scclabs.dev/')) ||
+        !(k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         object.metadata.?annotations[?k].orValue('\x00') == oldObject.metadata.annotations[k])) &&
       (!has(object.metadata.labels) || object.metadata.labels.all(k,
-        !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
+        !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         (variables.isUpdate && oldObject.metadata.?labels[?k].orValue('\x00') == object.metadata.labels[k]))) &&
       (!variables.isUpdate || !has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-        !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
+        !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         object.metadata.?labels[?k].orValue('\x00') == oldObject.metadata.labels[k])) &&
+      (!has(variables.jobTemplateMeta.annotations) ||
+        variables.jobTemplateMeta.annotations.all(k,
+          !(k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          (variables.isUpdate && has(variables.oldJobTemplateMeta.annotations) && (k in variables.oldJobTemplateMeta.annotations) &&
+           variables.oldJobTemplateMeta.annotations[k] == variables.jobTemplateMeta.annotations[k]))) &&
+      (!variables.isUpdate || !has(variables.oldJobTemplateMeta.annotations) ||
+        variables.oldJobTemplateMeta.annotations.all(k,
+          !(k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          (has(variables.jobTemplateMeta.annotations) && (k in variables.jobTemplateMeta.annotations) &&
+           variables.jobTemplateMeta.annotations[k] == variables.oldJobTemplateMeta.annotations[k]))) &&
+      (!has(variables.jobTemplateMeta.labels) ||
+        variables.jobTemplateMeta.labels.all(k,
+          !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          (variables.isUpdate && has(variables.oldJobTemplateMeta.labels) && (k in variables.oldJobTemplateMeta.labels) &&
+           variables.oldJobTemplateMeta.labels[k] == variables.jobTemplateMeta.labels[k]))) &&
+      (!variables.isUpdate || !has(variables.oldJobTemplateMeta.labels) ||
+        variables.oldJobTemplateMeta.labels.all(k,
+          !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          (has(variables.jobTemplateMeta.labels) && (k in variables.jobTemplateMeta.labels) &&
+           variables.jobTemplateMeta.labels[k] == variables.oldJobTemplateMeta.labels[k]))) &&
       (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations)) ||
         variables.podTemplate.metadata.annotations.all(k,
-          !(k.startsWith('security.workspace.scclabs.dev/') || k.startsWith('gateway.scclabs.dev/')) ||
+          !(k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (variables.isUpdate && has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.annotations) &&
            (k in variables.oldPodTemplate.metadata.annotations) && variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k]))) &&
       (!variables.isUpdate || !(has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.annotations)) ||
         variables.oldPodTemplate.metadata.annotations.all(k,
-          !(k.startsWith('security.workspace.scclabs.dev/') || k.startsWith('gateway.scclabs.dev/')) ||
+          !(k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations) &&
            (k in variables.podTemplate.metadata.annotations) && variables.podTemplate.metadata.annotations[k] == variables.oldPodTemplate.metadata.annotations[k]))) &&
       (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.labels)) ||
         variables.podTemplate.metadata.labels.all(k,
-          !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
+          !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (variables.isUpdate && has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.labels) &&
            (k in variables.oldPodTemplate.metadata.labels) && variables.oldPodTemplate.metadata.labels[k] == variables.podTemplate.metadata.labels[k]))) &&
       (!variables.isUpdate || !(has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.labels)) ||
         variables.oldPodTemplate.metadata.labels.all(k,
-          !(k.startsWith('gateway.scclabs.dev/') || k == 'workspace.scclabs.dev/workload-role') ||
+          !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.labels) &&
            (k in variables.podTemplate.metadata.labels) && variables.podTemplate.metadata.labels[k] == variables.oldPodTemplate.metadata.labels[k])))
-    message: "workspace.scclabs.dev/workload-role, {{- if $devbox }} devbox.scclabs.dev/workload-role=helper,{{ end }} security.workspace.scclabs.dev/*, and gateway.scclabs.dev/* metadata are reserved for platform controllers"
+    message: "workspace.scclabs.dev/workload-role, {{- if $devbox }} devbox.scclabs.dev/workload-role=helper,{{ end }} security.workspace.scclabs.dev/*, and protected platform metadata are reserved for platform controllers"
     reason: Forbidden
   - expression: >-
       !variables.isProtectedWorkload ||
@@ -184,4 +223,148 @@ spec:
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $helperPolicyName "bindingSuffix" "job-helper-policy-binding" "legacySuffix" "job-helper-policy-legacy-binding" "actions" $tenantActions) }}
+{{- if or $jobset $kubeflow $ray $lws }}
+{{- $crdPolicyName := include "workspace.resourceName" (dict "suffix" "crd-workload-policy" "context" $) }}
+---
+{{- /*
+SEC-09: Guards enabled third-party AI workload CRDs (JobSet, Kubeflow Training/Trainer,
+KubeRay, LeaderWorkerSet) against tenant-injected workspace.scclabs.dev/* VIP pool
+tolerations and protected platform metadata spoofing even when webhook.enabled=false.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $crdPolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    {{- if $jobset }}
+    - apiGroups: ["jobset.x-k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobsets"]
+    {{- end }}
+    {{- if $kubeflow }}
+    - apiGroups: ["kubeflow.org"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["mpijobs", "pytorchjobs", "tfjobs", "paddlejobs", "xgboostjobs", "jaxjobs"]
+    - apiGroups: ["trainer.kubeflow.org"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["trainjobs"]
+    {{- end }}
+    {{- if $ray }}
+    - apiGroups: ["ray.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["rayjobs", "rayclusters"]
+    {{- end }}
+    {{- if $lws }}
+    - apiGroups: ["leaderworkerset.x-k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["leaderworkersets"]
+    {{- end }}
+  matchConditions:
+  - name: not-deleting
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
+  {{- if $kueueEnabled }}
+  - name: not-kueue-controller
+    expression: "!request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
+  {{- end }}
+  variables:
+  - name: isUpdate
+    expression: "request.operation == 'UPDATE'"
+  - name: podTemplates
+    expression: >-
+      {{- if $jobset }}
+      (object.kind == 'JobSet' && has(dyn(object).spec.replicatedJobs)
+        ? dyn(object).spec.replicatedJobs.map(rj,
+            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({}))
+        : []) +
+      {{- end }}
+      {{- if $kubeflow }}
+      (object.kind == 'TrainJob' && has(dyn(object).spec.podTemplateOverrides) ? dyn(object).spec.podTemplateOverrides : []) +
+      (object.kind == 'PyTorchJob' && has(dyn(object).spec.pytorchReplicaSpecs)
+        ? dyn(object).spec.pytorchReplicaSpecs.map(r, has(dyn(object).spec.pytorchReplicaSpecs[r].template) ? dyn(object).spec.pytorchReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (object.kind == 'MPIJob' && has(dyn(object).spec.mpiReplicaSpecs)
+        ? dyn(object).spec.mpiReplicaSpecs.map(r, has(dyn(object).spec.mpiReplicaSpecs[r].template) ? dyn(object).spec.mpiReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (object.kind == 'TFJob' && has(dyn(object).spec.tfReplicaSpecs)
+        ? dyn(object).spec.tfReplicaSpecs.map(r, has(dyn(object).spec.tfReplicaSpecs[r].template) ? dyn(object).spec.tfReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (object.kind == 'PaddleJob' && has(dyn(object).spec.paddleReplicaSpecs)
+        ? dyn(object).spec.paddleReplicaSpecs.map(r, has(dyn(object).spec.paddleReplicaSpecs[r].template) ? dyn(object).spec.paddleReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (object.kind == 'XGBoostJob' && has(dyn(object).spec.xgboostReplicaSpecs)
+        ? dyn(object).spec.xgboostReplicaSpecs.map(r, has(dyn(object).spec.xgboostReplicaSpecs[r].template) ? dyn(object).spec.xgboostReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (object.kind == 'JAXJob' && has(dyn(object).spec.jaxReplicaSpecs)
+        ? dyn(object).spec.jaxReplicaSpecs.map(r, has(dyn(object).spec.jaxReplicaSpecs[r].template) ? dyn(object).spec.jaxReplicaSpecs[r].template : dyn({}))
+        : []) +
+      {{- end }}
+      {{- if $ray }}
+      (object.kind == 'RayCluster'
+        ? ((has(dyn(object).spec.headGroupSpec) && has(dyn(object).spec.headGroupSpec.template) ? [dyn(object).spec.headGroupSpec.template] : []) +
+           (has(dyn(object).spec.workerGroupSpecs) ? dyn(object).spec.workerGroupSpecs.map(wg, has(wg.template) ? wg.template : dyn({})) : []))
+        : []) +
+      (object.kind == 'RayJob'
+        ? ((has(dyn(object).spec.submitterPodTemplate) ? [dyn(object).spec.submitterPodTemplate] : []) +
+           (has(dyn(object).spec.rayClusterSpec) && has(dyn(object).spec.rayClusterSpec.headGroupSpec) && has(dyn(object).spec.rayClusterSpec.headGroupSpec.template)
+              ? [dyn(object).spec.rayClusterSpec.headGroupSpec.template] : []) +
+           (has(dyn(object).spec.rayClusterSpec) && has(dyn(object).spec.rayClusterSpec.workerGroupSpecs)
+              ? dyn(object).spec.rayClusterSpec.workerGroupSpecs.map(wg, has(wg.template) ? wg.template : dyn({})) : []))
+        : []) +
+      {{- end }}
+      {{- if $lws }}
+      (object.kind == 'LeaderWorkerSet' && has(dyn(object).spec.leaderWorkerTemplate)
+        ? ((has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate) ? [dyn(object).spec.leaderWorkerTemplate.leaderTemplate] : []) +
+           (has(dyn(object).spec.leaderWorkerTemplate.workerTemplate) ? [dyn(object).spec.leaderWorkerTemplate.workerTemplate] : []))
+        : []) +
+      {{- end }}
+      []
+  validations:
+  - expression: >-
+      (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        !(k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+        (variables.isUpdate && oldObject.metadata.?annotations[?k].orValue('\x00') == object.metadata.annotations[k]))) &&
+      (!has(object.metadata.labels) || object.metadata.labels.all(k,
+        !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+        (variables.isUpdate && oldObject.metadata.?labels[?k].orValue('\x00') == object.metadata.labels[k]))) &&
+      variables.podTemplates.all(pt,
+        (!(has(pt.metadata) && has(pt.metadata.annotations)) ||
+          pt.metadata.annotations.all(k, !(k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
+        (!(has(pt.metadata) && has(pt.metadata.labels)) ||
+          pt.metadata.labels.all(k, !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))))
+    message: "Protected platform metadata (security.workspace.scclabs.dev/*, workspace.scclabs.dev/workload-role) cannot be set on AI workload CRDs by tenant callers"
+    reason: Forbidden
+  - expression: >-
+      (variables.isUpdate && (!has(dyn(object).spec) || !has(dyn(oldObject).spec) || dyn(object).spec == dyn(oldObject).spec)) ||
+      variables.podTemplates.all(pt,
+        !has(pt.spec) || !has(pt.spec.tolerations) ||
+        pt.spec.tolerations.all(t,
+          !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') &&
+          !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/node-warming']) &&
+          !(has(t.key) && t.key.startsWith('workspace.scclabs.dev/'))))
+    message: "Wildcard Exists, control-plane, and workspace.scclabs.dev/* pool tolerations are platform-managed and forbidden in AI workload CRD templates"
+    reason: Forbidden
+---
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $crdPolicyName "bindingSuffix" "crd-workload-policy-binding" "legacySuffix" "crd-workload-policy-legacy-binding" "actions" $tenantActions) }}
+{{- end }}
 {{- end }}

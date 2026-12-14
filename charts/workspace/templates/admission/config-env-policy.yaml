@@ -27,7 +27,8 @@ spec:
       resources: ["configmaps", "secrets"]
   matchConditions:
   - name: not-deleting
-    expression: "!has(object.metadata.deletionTimestamp)"
+    expression: >-
+      {{ include "workspace.notDeletingConfigMapSecretCEL" . }}
   {{- if $exemptNS }}
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
@@ -37,10 +38,22 @@ spec:
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   validations:
   - expression: >-
-      !(has(dyn(object).data) && (('NVIDIA_VISIBLE_DEVICES' in dyn(object).data) || ('NVIDIA_MOUNT_DEVICES' in dyn(object).data))) &&
-      !(has(dyn(object).stringData) && (('NVIDIA_VISIBLE_DEVICES' in dyn(object).stringData) || ('NVIDIA_MOUNT_DEVICES' in dyn(object).stringData))) &&
-      !(has(dyn(object).binaryData) && (('NVIDIA_VISIBLE_DEVICES' in dyn(object).binaryData) || ('NVIDIA_MOUNT_DEVICES' in dyn(object).binaryData)))
-    message: "NVIDIA_VISIBLE_DEVICES and NVIDIA_MOUNT_DEVICES keys are forbidden in tenant ConfigMaps and Secrets"
+      !(has(dyn(object).data) && [
+        'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
+        'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
+        'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
+      ].exists(k, k in dyn(object).data)) &&
+      !(has(dyn(object).stringData) && [
+        'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
+        'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
+        'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
+      ].exists(k, k in dyn(object).stringData)) &&
+      !(has(dyn(object).binaryData) && [
+        'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
+        'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
+        'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
+      ].exists(k, k in dyn(object).binaryData))
+    message: "Accelerator device visibility env keys (NVIDIA_VISIBLE_DEVICES, NVIDIA_MOUNT_DEVICES, ROCR_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES, GPU_DEVICE_ORDINAL, ASCEND_RT_VISIBLE_DEVICES, ASCEND_VISIBLE_DEVICES) are forbidden in tenant ConfigMaps and Secrets"
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $configEnvPolicyName "bindingSuffix" "config-env-policy-binding" "legacySuffix" "config-env-policy-legacy-binding" "actions" $tenantActions) }}

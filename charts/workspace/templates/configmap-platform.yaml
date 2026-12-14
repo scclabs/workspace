@@ -33,6 +33,7 @@
 {{- $registryEnabled := eq (include "workspace.registryEnabled" .) "true" }}
 {{- $reservedSecNames := (include "workspace.reservedSecretNamesData" . | fromJson).items }}
 {{- $reservedSecPrefixes := (include "workspace.reservedSecretPrefixesData" . | fromJson).items }}
+{{- $exemptSuffixes := (include "workspace.exemptNamespaceSuffixesData" . | fromJson).items }}
 {{- $autoBlocked := list }}
 {{- if $webhookEnabled }}
 {{-   $autoBlocked = append $autoBlocked (include "workspace.webhookCertSecretName" .) }}
@@ -41,7 +42,14 @@
 {{-   $autoBlocked = append $autoBlocked (include "workspace.metricsCertSecretName" .) }}
 {{- end }}
 {{- if $registryEnabled }}
-{{-   $autoBlocked = append $autoBlocked "imgbuild-registry-pull" }}
+{{-   $autoBlocked = append $autoBlocked (include "workspace.registryPullSecretName" .) }}
+{{-   $regExistingSecret := include "workspace.registryExistingSecretName" . }}
+{{-   if ne $regExistingSecret "" }}
+{{-     $autoBlocked = append $autoBlocked $regExistingSecret }}
+{{-   end }}
+{{-   if eq (include "workspace.registryAdoptLegacySecret" .) "true" }}
+{{-     $autoBlocked = append $autoBlocked "imgbuild-registry-pull" }}
+{{-   end }}
 {{- end }}
 {{- $sec := $effectiveCfg.security | default dict }}
 {{- $userBlocked := $sec.blockedSharedSecretNames | default list }}
@@ -60,6 +68,12 @@
 {{- $mergedReservedPrefixes := concat $reservedSecPrefixes $userReservedPrefixes | uniq }}
 {{- if gt (len $mergedReservedPrefixes) 0 }}
 {{-   $_ := set $sec "reservedSecretPrefixes" $mergedReservedPrefixes }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
+{{- $userExemptSuffixes := $sec.exemptNamespaceSuffixes | default list }}
+{{- $mergedExemptSuffixes := concat $exemptSuffixes $userExemptSuffixes | uniq }}
+{{- if gt (len $mergedExemptSuffixes) 0 }}
+{{-   $_ := set $sec "exemptNamespaceSuffixes" $mergedExemptSuffixes }}
 {{-   $_ := set $effectiveCfg "security" $sec }}
 {{- end }}
 apiVersion: v1

@@ -267,8 +267,8 @@ func TestChartRenderMatrixAndUniqueness(t *testing.T) {
 				t.Fatalf("expected ValidatingAdmissionPolicy/testrel-workspace-platform-rb-scope-policy")
 			}
 			validations, found, err := unstructured.NestedSlice(vap.Object, "spec", "validations")
-			if err != nil || !found || len(validations) != 4 {
-				t.Fatalf("expected 4 validations on platform-rb-scope-policy, got len=%d err=%v", len(validations), err)
+			if err != nil || !found || len(validations) != 5 {
+				t.Fatalf("expected 5 validations on platform-rb-scope-policy, got len=%d err=%v", len(validations), err)
 			}
 			binding := findObject(objs, "ValidatingAdmissionPolicyBinding", "", "testrel-workspace-platform-rb-scope-policy-binding")
 			if binding == nil {
@@ -524,8 +524,8 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 				t.Fatalf("expected unconditional %s", name)
 			}
 			b, _ := vap.MarshalJSON()
-			if !strings.Contains(string(b), "gateway.scclabs.dev/") {
-				t.Errorf("%s must protect gateway.scclabs.dev/ unconditionally", name)
+			if strings.Contains(string(b), "gateway.scclabs.dev/") {
+				t.Errorf("%s must not hardcode gateway.scclabs.dev/ when integrations.gatewayAPI.enabled=false", name)
 			}
 		}
 
@@ -768,8 +768,9 @@ func TestChartSecurityInvariants(t *testing.T) {
 	rbRaw, _ := rbScope.MarshalJSON()
 	rbStr := string(rbRaw)
 	for _, want := range []string{
-		"!('workspace.scclabs.dev/build-for' in namespaceObject.metadata.labels)",
 		"workspace.scclabs.dev/access-enabled",
+		"workspace.scclabs.dev/access-frozen",
+		"workspace.scclabs.dev/frozen-roleref",
 		"s.kind in ['User', 'Group']",
 		"!s.name.startsWith('system:')",
 		"!s.name.startsWith('kubeadm:')",
@@ -819,11 +820,12 @@ func TestChartSecurityInvariants(t *testing.T) {
 	tenantRaw, _ := tenantVAP.MarshalJSON()
 	tenantStr := string(tenantRaw)
 	for _, want := range []string{
-		"gateway.scclabs.dev/",
 		"isProtectedPod",
 		"['kube-system', 'kueue-system'].exists(ns",
 		"workspace.scclabs.dev/queue-managed",
 		"hasBlockedSecretRef",
+		"ROCR_VISIBLE_DEVICES",
+		"ASCEND_RT_VISIBLE_DEVICES",
 	} {
 		if !strings.Contains(tenantStr, want) {
 			t.Errorf("tenant-policy missing %q", want)
@@ -833,8 +835,8 @@ func TestChartSecurityInvariants(t *testing.T) {
 	if tenantBinding == nil {
 		t.Fatal("expected tenant-policy-binding")
 	}
-	if tbRaw, _ := tenantBinding.MarshalJSON(); !strings.Contains(string(tbRaw), "workspace.scclabs.dev/build-for") {
-		t.Error("tenant-policy-binding namespaceSelector must exclude workspace.scclabs.dev/build-for")
+	if tbRaw, _ := tenantBinding.MarshalJSON(); strings.Contains(string(tbRaw), "workspace.scclabs.dev/build-for") {
+		t.Error("default tenant-policy-binding must not hardcode workspace.scclabs.dev/build-for")
 	}
 
 	helperVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-job-helper-policy")
@@ -844,11 +846,11 @@ func TestChartSecurityInvariants(t *testing.T) {
 	helperRaw, _ := helperVAP.MarshalJSON()
 	helperStr := string(helperRaw)
 	for _, want := range []string{
-		"gateway.scclabs.dev/",
 		"isProtectedWorkload",
 		"variables.podTemplate == variables.oldPodTemplate",
 		"object.spec == oldObject.spec",
 		`"cronjobs"`,
+		"jobTemplateMeta",
 		"['kube-system', 'kueue-system'].exists(ns",
 	} {
 		if !strings.Contains(helperStr, want) {
@@ -1331,11 +1333,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 				}
 				editRaw, _ := editCR.MarshalJSON()
 				editStr := string(editRaw)
-				if strings.Contains(editStr, "pods/exec") || strings.Contains(editStr, "pods/attach") {
-					t.Error("allowMemberPodExec=false must omit pods/exec and pods/attach from project-member-edit")
-				}
-				if !strings.Contains(editStr, "pods/portforward") {
-					t.Error("allowMemberPodExec=false must keep pods/portforward in project-member-edit")
+				if strings.Contains(editStr, "pods/exec") || strings.Contains(editStr, "pods/attach") || strings.Contains(editStr, "pods/portforward") {
+					t.Error("allowMemberPodExec=false must omit pods/exec, pods/attach, and pods/portforward from project-member-edit (SEC-15)")
 				}
 			})
 		}
@@ -1377,12 +1376,10 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		crRaw, _ := cr.MarshalJSON()
 		crStr := string(crRaw)
-		for _, want := range []string{`"networkpolicies"`, `"ciliumnetworkpolicies"`} {
-			if !strings.Contains(crStr, want) {
-				t.Errorf("expected %s in minimal network manager-role", want)
-			}
+		if !strings.Contains(crStr, `"networkpolicies"`) {
+			t.Errorf("expected networkpolicies in minimal network manager-role")
 		}
-		for _, forbid := range []string{`"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"workspaces"`, `"namespacequeues"`, `"namespacenetworks"`, `"volumeattachments"`} {
+		for _, forbid := range []string{`"ciliumnetworkpolicies"`, `"multi-networkpolicies"`, `"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"workspaces"`, `"namespacequeues"`, `"namespacenetworks"`, `"volumeattachments"`} {
 			if strings.Contains(crStr, forbid) {
 				t.Errorf("minimal network manager-role must not contain %s: %s", forbid, crStr)
 			}
@@ -1545,6 +1542,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 
 	t.Run("roce-multinetworkpolicy-rbac-and-cni-status-sa-allowlist", func(t *testing.T) {
 		objs, raw := renderChart(t, "workspace-system",
+			"--set", "integrations.multus.enabled=true",
 			"--set", "admissionPolicy.cniStatusServiceAccounts={system:serviceaccount:spiderpool:custom-multus}",
 		)
 		assertUniqueResources(t, objs)
@@ -1555,7 +1553,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 		mgrRaw, _ := mgrRole.MarshalJSON()
 		if !strings.Contains(string(mgrRaw), `"multi-networkpolicies"`) {
-			t.Errorf("expected multi-networkpolicies RBAC when network/workspace controller is enabled: %s", string(mgrRaw))
+			t.Errorf("expected multi-networkpolicies RBAC when integrations.multus.enabled=true: %s", string(mgrRaw))
 		}
 		if !strings.Contains(raw, "isMultusController") || !strings.Contains(raw, "'system:serviceaccount:spiderpool:custom-multus'") {
 			t.Error("expected custom cniStatusServiceAccounts rendered in tenant-policy isMultusController")
@@ -2080,6 +2078,10 @@ func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
 			"ray.io",
 			"jobset",
 			"leaderworkerset",
+			"ciliumnetworkpolicies",
+			"multi-networkpolicies",
+			"workspace.scclabs.dev/build-for",
+			"gateway.scclabs.dev/",
 		} {
 			if strings.Contains(lower, forbid) {
 				t.Errorf("default render leaked sibling/third-party string %q", forbid)
@@ -2196,7 +2198,7 @@ func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
 			"mpiReplicaSpecs",
 			"tfReplicaSpecs",
 			"paddleReplicaSpecs",
-			"xgbReplicaSpecs",
+			"xgboostReplicaSpecs",
 			"jaxReplicaSpecs",
 		} {
 			if !strings.Contains(wqps, want) {
@@ -2493,6 +2495,195 @@ func TestChartModesAndDedicatedWebhookDeployment(t *testing.T) {
 		}
 		if sb, _ := whSvc.MarshalJSON(); !strings.Contains(string(sb), `"control-plane":"webhook-server"`) {
 			t.Errorf("webhook Service must target control-plane=webhook-server in dedicated mode: %s", string(sb))
+		}
+	})
+}
+
+func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
+	t.Run("sec01-not-deleting-forbids-spec-and-subresource-mutations", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+			"--set", "integrations.devbox.enabled=true",
+			"--set", "integrations.overlayNRI.enabled=true",
+			"--set", "integrations.gatewayAPI.enabled=true",
+			"--set", "platform.config.gateway.name=gw",
+			"--set", "platform.config.gateway.namespace=gw-ns",
+			"--set", "platform.config.ingress.domain=apps.example.com",
+			"--set", "admissionPolicy.imagePolicy.enabled=true",
+			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
+		)
+		for _, u := range objs {
+			if u.GetKind() != "ValidatingAdmissionPolicy" {
+				continue
+			}
+			mcs, _, _ := unstructured.NestedSlice(u.Object, "spec", "matchConditions")
+			for _, rawMC := range mcs {
+				mc, _ := rawMC.(map[string]any)
+				if mc["name"] == "not-deleting" {
+					expr, _ := mc["expression"].(string)
+					if strings.TrimSpace(expr) == "!has(object.metadata.deletionTimestamp)" {
+						t.Errorf("VAP %s still uses unsafe blanket not-deleting matchCondition", u.GetName())
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("sec03-06-08-11-adopt-and-rb-scope-inverted-match-conditions", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
+		adopt := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-adopt-scope-policy")
+		if adopt == nil {
+			t.Fatal("expected adopt-scope-policy")
+		}
+		ab, _ := adopt.MarshalJSON()
+		as := string(ab)
+		for _, want := range []string{
+			"not-cluster-admin-group",
+			"enforceSecurityPolicy",
+			"allowAdopt",
+			"deletionPolicy",
+			"template-applied",
+		} {
+			if !strings.Contains(as, want) {
+				t.Errorf("adopt-scope-policy missing %q", want)
+			}
+		}
+	})
+
+	t.Run("sec04-07-registry-and-exempt-suffixes-platform-config", func(t *testing.T) {
+		objs, raw := renderChart(t, "workspace-system",
+			"--set", "registry.enabled=true",
+			"--set", "registry.harbor.url=https://harbor.example.com",
+			"--set", "registry.harbor.existingSecret=harbor-admin-creds",
+			"--set", "admissionPolicy.exemptNamespaceSuffixes={-build}",
+		)
+		assertUniqueResources(t, objs)
+		cm := findObject(objs, "ConfigMap", "workspace-system", "workspace-platform")
+		if cm == nil {
+			t.Fatal("expected ConfigMap/workspace-platform")
+		}
+		cfgYAML, _, _ := unstructured.NestedString(cm.Object, "data", "config.yaml")
+		for _, want := range []string{
+			"workspace-registry-pull",
+			"harbor-admin-creds",
+			"exemptNamespaceSuffixes",
+			"-build",
+		} {
+			if !strings.Contains(cfgYAML, want) {
+				t.Errorf("workspace-platform config missing %q:\n%s", want, cfgYAML)
+			}
+		}
+		if strings.Contains(strings.ToLower(raw), "imgbuild") {
+			t.Error("registry.enabled=true with adoptLegacySecret=false must not leak imgbuild")
+		}
+	})
+
+	t.Run("bug03-sharding-with-inprocess-webhook-fails-render", func(t *testing.T) {
+		out := renderChartExpectFail(t, "workspace-system",
+			"--set", "manager.sharding.enabled=true",
+			"--set", "manager.sharding.shardCount=4",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+		)
+		if !strings.Contains(out, "webhook.deployment.dedicated=true") {
+			t.Errorf("expected dedicated webhook requirement error, got:\n%s", out)
+		}
+	})
+
+	t.Run("sec07-bug04-bug18-res02-split-control-plane-and-dedicated-webhook", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "topology.splitControlPlane.enabled=true",
+			"--set", "topology.splitControlPlane.shards.count=4",
+			"--set", "webhook.enabled=true",
+			"--set", "webhook.deployment.dedicated=true",
+			"--set", "certManager.enabled=true",
+			"--set", "prometheus.enabled=true",
+			"--set", "networkPolicy.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+
+		// Dedicated webhook SA + read-only ClusterRole (zero write verbs).
+		whSA := findObject(objs, "ServiceAccount", "workspace-system", "testrel-workspace-webhook")
+		if whSA == nil {
+			t.Fatal("expected dedicated webhook ServiceAccount")
+		}
+		whRole := findObject(objs, "ClusterRole", "", "testrel-workspace-webhook-role")
+		if whRole == nil {
+			t.Fatal("expected dedicated webhook ClusterRole")
+		}
+		whRoleRaw, _ := whRole.MarshalJSON()
+		for _, forbid := range []string{`"create"`, `"update"`, `"patch"`, `"delete"`, `"bind"`} {
+			if strings.Contains(string(whRoleRaw), forbid) {
+				t.Errorf("dedicated webhook ClusterRole must be read-only, found %s", forbid)
+			}
+		}
+		whDep := findObject(objs, "Deployment", "workspace-system", "testrel-workspace-webhook")
+		if whDep == nil {
+			t.Fatal("expected dedicated webhook Deployment")
+		}
+		whDepRaw, _ := whDep.MarshalJSON()
+		for _, want := range []string{
+			`"serviceAccountName":"testrel-workspace-webhook"`,
+			`"--shard-count=4"`,
+			`"--webhook-kube-api-qps=1000"`,
+			`"--metrics-cardinality=compact"`,
+		} {
+			if !strings.Contains(string(whDepRaw), want) {
+				t.Errorf("dedicated webhook Deployment missing %s", want)
+			}
+		}
+
+		// Global HA Deployment + workspace-shard StatefulSet (no --leader-elect on shards).
+		globalDep := findObject(objs, "Deployment", "workspace-system", "testrel-workspace-global-controller")
+		if globalDep == nil {
+			t.Fatal("expected global-controller Deployment")
+		}
+		globalRaw, _ := globalDep.MarshalJSON()
+		for _, want := range []string{`"--mode=global"`, `"--leader-elect"`, `"--shard-count=4"`} {
+			if !strings.Contains(string(globalRaw), want) {
+				t.Errorf("global-controller Deployment missing %s", want)
+			}
+		}
+		shardSTS := findObject(objs, "StatefulSet", "workspace-system", "testrel-workspace-controller-manager")
+		if shardSTS == nil {
+			t.Fatal("expected sharded workspace-shard StatefulSet")
+		}
+		shardRaw, _ := shardSTS.MarshalJSON()
+		if !strings.Contains(string(shardRaw), `"--mode=workspace-shard"`) {
+			t.Error("sharded StatefulSet must run --mode=workspace-shard")
+		}
+		if strings.Contains(string(shardRaw), `"--leader-elect"`) {
+			t.Error("splitControlPlane workspace-shard StatefulSet must omit --leader-elect")
+		}
+
+		// Dedicated metrics Services, ServiceMonitors, and NetworkPolicies.
+		for _, check := range []struct{ kind, name string }{
+			{"Service", "testrel-workspace-webhook-metrics-service"},
+			{"Service", "testrel-workspace-global-metrics-service"},
+			{"ServiceMonitor", "testrel-workspace-webhook-metrics-monitor"},
+			{"ServiceMonitor", "testrel-workspace-global-metrics-monitor"},
+			{"NetworkPolicy", "testrel-workspace-allow-global-metrics-traffic"},
+		} {
+			if findObject(objs, check.kind, "workspace-system", check.name) == nil {
+				t.Errorf("expected %s/%s in split+dedicated topology", check.kind, check.name)
+			}
+		}
+
+		// BUG-18: manager.mode=webhook renders strictly read-only manager-role.
+		whModeObjs, _ := renderChart(t, "workspace-system",
+			"--set", "manager.mode=webhook",
+			"--set", "certManager.enabled=true",
+		)
+		mgrRole := findObject(whModeObjs, "ClusterRole", "", "testrel-workspace-manager-role")
+		if mgrRole == nil {
+			t.Fatal("expected manager-role in mode=webhook")
+		}
+		if got := roleVerbsForResource(t, mgrRole, "", "namespaces"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("mode=webhook namespaces verbs = %v, want read-only [get list watch]", got)
+		}
+		if got := roleVerbsForResource(t, mgrRole, "", "secrets"); !slices.Equal(got, []string{"get", "list", "watch"}) {
+			t.Errorf("mode=webhook secrets verbs = %v, want read-only [get list watch]", got)
 		}
 	})
 }

@@ -33,6 +33,8 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - persistentvolumeclaims
+  - persistentvolumes
   - pods
   verbs:
   - get
@@ -58,6 +60,25 @@ rules:
   - create
   - patch
 - apiGroups:
+  - apps
+  resources:
+  - daemonsets
+  - deployments
+  - replicasets
+  - statefulsets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - cilium.io
   resources:
   - ciliumnetworkpolicies
@@ -82,6 +103,14 @@ rules:
   - update
   - watch
 - apiGroups:
+  - jobset.x-k8s.io
+  resources:
+  - jobsets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - k8s.cni.cncf.io
   resources:
   - multi-networkpolicies
@@ -92,6 +121,19 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - kubeflow.org
+  resources:
+  - jaxjobs
+  - mpijobs
+  - paddlejobs
+  - pytorchjobs
+  - tfjobs
+  - xgboostjobs
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - kueue.x-k8s.io
@@ -119,6 +161,14 @@ rules:
   - list
   - watch
 - apiGroups:
+  - leaderworkerset.x-k8s.io
+  resources:
+  - leaderworkersets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - networking.k8s.io
   resources:
   - networkpolicies
@@ -131,7 +181,21 @@ rules:
   - update
   - watch
 - apiGroups:
+  - ray.io
+  resources:
+  - rayclusters
+  - rayjobs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - rbac.authorization.k8s.io
+  resourceNames:
+  - workspace-admin
+  - workspace-edit
+  - workspace-external-runner
+  - workspace-view
   resources:
   - clusterroles
   verbs:
@@ -156,11 +220,20 @@ rules:
   - create
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - storage.k8s.io
   resources:
   - storageclasses
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - trainer.kubeflow.org
+  resources:
+  - trainjobs
   verbs:
   - get
   - list

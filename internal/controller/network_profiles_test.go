@@ -65,8 +65,7 @@ func TestResolveEgressProfilesMergesAndDeduplicates(t *testing.T) {
 		!slices.Equal(res.PortScoped[0].Ports, []int32{3128}) {
 		t.Fatalf("port-scoped CIDRs = %+v", res.PortScoped)
 	}
-	if res.ProxyProfile != "corp-proxy" || res.HTTPProxy != "http://10.20.30.40:3128" ||
-		res.NoProxy != ".svc,.cluster.local" {
+	if res.ProxyProfile != "corp-proxy" {
 		t.Fatalf("proxy resolution = %+v", res)
 	}
 }

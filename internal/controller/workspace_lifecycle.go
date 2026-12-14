@@ -18,14 +18,13 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
-	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,10 +33,10 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/metrics"
+	"github.com/scclabs/workspace/internal/metrics"
+	"github.com/scclabs/workspace/internal/template"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/template"
 )
 
 func (r *WorkspaceReconciler) now() time.Time {
@@ -125,37 +124,16 @@ func accessFreezeActive(ws *v1.Workspace, expired bool) bool {
 		ws.Spec.Lifecycle.FreezeAccessOnExpiry != nil && *ws.Spec.Lifecycle.FreezeAccessOnExpiry
 }
 
-// annotationAppliedTemplateDefaults is the legacy pre-v0.26 private template
-// snapshot annotation migrated once into materialized Workspace.spec + AnnotationTemplateApplied.
-const annotationAppliedTemplateDefaults = "workspace.scclabs.dev/applied-template-defaults"
-
-func parseTemplateAppliedAnnotation(raw string) (name string, gen int64) {
-	n, gStr, ok := strings.Cut(strings.TrimSpace(raw), "@")
-	if !ok {
-		return strings.TrimSpace(raw), 0
-	}
-	g, _ := strconv.ParseInt(gStr, 10, 64)
-	return strings.TrimSpace(n), g
-}
-
 func (r *WorkspaceReconciler) resolveUntemplatedDefaults(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config,
 ) error {
 	ws.Status.AppliedTemplate = nil
 	meta.RemoveStatusCondition(&ws.Status.Conditions, naming.ConditionTemplateResolved)
-	needsPatch := false
-	base := ws.DeepCopy()
 	if ws.Spec.DeletionProtection == nil && ws.Status.ObservedGeneration == 0 &&
 		cfg != nil && cfg.Lifecycle.DefaultDeletionProtection {
+		base := ws.DeepCopy()
 		v := true
 		ws.Spec.DeletionProtection = &v
-		needsPatch = true
-	}
-	if ws.Annotations != nil && ws.Annotations[annotationAppliedTemplateDefaults] != "" {
-		delete(ws.Annotations, annotationAppliedTemplateDefaults)
-		needsPatch = true
-	}
-	if needsPatch {
 		if err := r.Patch(ctx, ws, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
@@ -167,19 +145,22 @@ func (r *WorkspaceReconciler) materializeTemplateSpec(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config,
 	tplName string, tplGen int64, policy v1.TemplateSyncPolicy, defaults *v1.WorkspaceTemplateDefaults, emitEvent bool,
 ) error {
-	base := ws.DeepCopy()
-	ws.Spec = template.Merge(ws.Spec, defaults)
-	if ws.Spec.DeletionProtection == nil && cfg != nil && cfg.Lifecycle.DefaultDeletionProtection {
+	mergedSpec := template.Merge(ws.Spec, defaults)
+	if mergedSpec.DeletionProtection == nil && cfg != nil && cfg.Lifecycle.DefaultDeletionProtection {
 		v := true
-		ws.Spec.DeletionProtection = &v
+		mergedSpec.DeletionProtection = &v
 	}
-	if ws.Annotations == nil {
-		ws.Annotations = map[string]string{}
-	}
-	ws.Annotations[naming.AnnotationTemplateApplied] = fmt.Sprintf("%s@%d", tplName, tplGen)
-	delete(ws.Annotations, annotationAppliedTemplateDefaults)
-	if err := r.Patch(ctx, ws, client.MergeFrom(base)); err != nil {
-		return err
+	wantAnn := fmt.Sprintf("%s@%d", tplName, tplGen)
+	if !equality.Semantic.DeepEqual(ws.Spec, mergedSpec) || ws.Annotations[naming.AnnotationTemplateApplied] != wantAnn {
+		base := ws.DeepCopy()
+		ws.Spec = mergedSpec
+		if ws.Annotations == nil {
+			ws.Annotations = map[string]string{}
+		}
+		ws.Annotations[naming.AnnotationTemplateApplied] = wantAnn
+		if err := r.Patch(ctx, ws, client.MergeFrom(base)); err != nil {
+			return err
+		}
 	}
 	applied := ws.Status.AppliedTemplate
 	appliedAt := metav1.NewTime(r.now())
@@ -203,8 +184,8 @@ func (r *WorkspaceReconciler) materializeTemplateSpec(
 
 // resolveTemplateDefaults materializes WorkspaceTemplate defaults (and platform
 // lifecycle.defaultDeletionProtection) directly onto the persisted Workspace.spec
-// once so Cohort, ResourcePool, Admission Webhooks, VAPs, and CLI all observe
-// the exact same authoritative spec (B1).
+// once, keyed solely off controller-only ws.Status.AppliedTemplate so forged
+// user-writable annotations can never bypass template enforcement (SEC-08).
 func (r *WorkspaceReconciler) resolveTemplateDefaults(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config,
 ) error {
@@ -216,33 +197,10 @@ func (r *WorkspaceReconciler) resolveTemplateDefaults(
 	if policy == "" {
 		policy = v1.TemplateSyncOnce
 	}
-	if appliedAnn := strings.TrimSpace(ws.Annotations[naming.AnnotationTemplateApplied]); appliedAnn != "" {
-		tplName, tplGen := parseTemplateAppliedAnnotation(appliedAnn)
-		if tplName == "" {
-			tplName = ref.Name
-		}
-		if ws.Status.AppliedTemplate == nil || ws.Status.AppliedTemplate.Name != tplName {
-			appliedAt := metav1.NewTime(r.now())
-			ws.Status.AppliedTemplate = &v1.WorkspaceAppliedTemplateStatus{
-				Name:       tplName,
-				Generation: tplGen,
-				SyncPolicy: string(policy),
-				AppliedAt:  &appliedAt,
-			}
-		}
+	if ws.Status.AppliedTemplate != nil && ws.Status.AppliedTemplate.Name == ref.Name {
 		setCondition(ws, naming.ConditionTemplateResolved, metav1.ConditionTrue, reasonTemplateApplied,
 			fmt.Sprintf("applied WorkspaceTemplate %s generation %d", ws.Status.AppliedTemplate.Name, ws.Status.AppliedTemplate.Generation))
 		return nil
-	}
-	if raw := ws.Annotations[annotationAppliedTemplateDefaults]; raw != "" {
-		var snap v1.WorkspaceTemplateDefaults
-		if err := json.Unmarshal([]byte(raw), &snap); err == nil {
-			tplGen := int64(1)
-			if ws.Status.AppliedTemplate != nil && ws.Status.AppliedTemplate.Generation > 0 {
-				tplGen = ws.Status.AppliedTemplate.Generation
-			}
-			return r.materializeTemplateSpec(ctx, ws, cfg, ref.Name, tplGen, policy, &snap, false)
-		}
 	}
 	tpl := &v1.WorkspaceTemplate{}
 	if err := r.Get(ctx, types.NamespacedName{Name: ref.Name}, tpl); err != nil {
@@ -351,6 +309,11 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 	}
 	cur := &corev1.Namespace{}
 	err := r.Get(ctx, types.NamespacedName{Name: ns}, cur)
+	if apierrors.IsNotFound(err) && ws.Spec.AdoptExistingNamespace && r.APIReader != nil {
+		// On sharded Namespace caches filtered by LabelShard, an unadopted existing
+		// Namespace is not yet in the shard cache; check APIReader before adopting.
+		err = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, cur)
+	}
 	var adopted, hadShared bool
 	var existing *corev1.Namespace
 	switch {
@@ -495,7 +458,7 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 		labels[naming.LabelEgressProxyProfile] = egressProxyProfile
 	}
 	hasCSIMasks := cfg != nil && len(cfg.Storage.CSIConfigMasks) > 0
-	if enforceSec || ws.Spec.Compute != nil || egressProxyProfile != "" || hasCSIMasks {
+	if enforceSec || ws.Spec.Compute != nil || egressProxyProfile != "" || hasCSIMasks || ws.Spec.Registry.IsEnabled() {
 		labels[naming.LabelWebhookMutate] = valueTrue
 	}
 	if boolOrDefault(ws.Spec.SyncSharedResources, !adopted) {
@@ -558,10 +521,6 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		return err
 	}
 
-	if err := r.finalizeRegistry(ctx, ws, ns, cur, nsOwned); err != nil {
-		return err
-	}
-
 	if adopted {
 		if err := r.finalizeAdoptedWorkspace(ctx, ws, ns, cur); err != nil {
 			return err
@@ -616,28 +575,32 @@ func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
 }
 
 type reconcileStageResult struct {
-	proxyProfile   string
-	netReady       bool
-	quotaReady     bool
-	queueReady     bool
-	registryReady  bool
-	nextRegistryAt time.Time
+	proxyProfile string
+	netReady     bool
+	quotaReady   bool
+	queueReady   bool
+	sharedReady  bool
 }
 
 func (r *WorkspaceReconciler) reconcileSharedStageIfNeeded(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 	adopted, hadShared bool, prev *workspaceSyncState, digests workspaceStageDigests,
-) (time.Duration, error) {
+) (bool, time.Duration, error) {
 	if !r.SyncDisabled || !boolOrDefault(ws.Spec.SyncSharedResources, !adopted) {
-		return 0, nil
+		return true, 0, nil
 	}
-	if prev != nil && prev.digests.shared == digests.shared {
-		return 0, nil
+	if prev != nil && (prev.dirtyStages&stageShared) == 0 && prev.lastSharedReady && prev.digests.shared == digests.shared {
+		return true, 0, nil
 	}
 	if err := ensureCSIMaskConfigMapsForNS(ctx, r.Client, cfg, ns, ws.Name, ShardLabelValue(ws.Name, r.ShardCount)); err != nil {
-		return 0, err
+		return false, 0, err
 	}
-	return r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared)
+	requeue, err := r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared)
+	if err != nil {
+		return false, 0, err
+	}
+	// BUG-10: do not mark sharedReady=true while waiting on ServiceAccount/default attachment.
+	return requeue == 0, requeue, nil
 }
 
 func (r *WorkspaceReconciler) reconcileCoreStages(
@@ -646,7 +609,8 @@ func (r *WorkspaceReconciler) reconcileCoreStages(
 ) (reconcileStageResult, time.Duration, error) {
 	var stageRes reconcileStageResult
 	var err error
-	if prev != nil && prev.lastNetReady && prev.digests.network == digests.network {
+	if prev != nil && (prev.dirtyStages&stageNetwork) == 0 && prev.lastNetReady && prev.digests.network == digests.network &&
+		(ws.Spec.Network == nil || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNetwork)) {
 		stageRes.netReady = prev.lastNetReady
 		stageRes.proxyProfile = prev.lastProxyProf
 	} else {
@@ -656,7 +620,8 @@ func (r *WorkspaceReconciler) reconcileCoreStages(
 		}
 	}
 
-	if prev != nil && prev.lastQuotaReady && prev.digests.quota == digests.quota {
+	if prev != nil && (prev.dirtyStages&stageQuota) == 0 && prev.lastQuotaReady && prev.digests.quota == digests.quota &&
+		(ws.Spec.Quota == nil || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionQuota)) {
 		stageRes.quotaReady = prev.lastQuotaReady
 	} else {
 		stageRes.quotaReady, err = r.reconcileQuotaStage(ctx, ws, cfg, ns, effectiveSuspend)
@@ -666,7 +631,8 @@ func (r *WorkspaceReconciler) reconcileCoreStages(
 	}
 
 	var queueRequeue time.Duration
-	if prev != nil && prev.lastQueueReady && prev.digests.queue == digests.queue {
+	if prev != nil && (prev.dirtyStages&stageQueue) == 0 && prev.lastQueueReady && prev.digests.queue == digests.queue &&
+		(!r.Kueue || ws.Spec.Compute == nil || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionQueues)) {
 		stageRes.queueReady = prev.lastQueueReady
 		if r.Kueue && !r.QueueDisabled && ws.Spec.Compute != nil {
 			r.refreshWorkspaceQueueUsage(ctx, ws, cfg, ns, effectiveSuspend)
@@ -680,6 +646,34 @@ func (r *WorkspaceReconciler) reconcileCoreStages(
 	return stageRes, queueRequeue, nil
 }
 
+func (r *WorkspaceReconciler) evaluateRegistryReadiness(ws *v1.Workspace) bool {
+	if r.RegistryAsyncEnabled {
+		if ws.Spec.Registry == nil {
+			return true
+		}
+		if !ws.Spec.Registry.IsEnabled() {
+			return true
+		}
+		return meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionRegistry)
+	}
+	// When Harbor async reconciler is disabled on this operator, maintain Disabled status inline.
+	if ws.Spec.Registry == nil {
+		ws.Status.Registry = nil
+		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionRegistry)
+		return true
+	}
+	msg := "harbor integration is not enabled on this operator"
+	if !ws.Spec.Registry.IsEnabled() {
+		msg = "registry integration disabled via spec.registry.enabled"
+	}
+	ws.Status.Registry = &v1.WorkspaceRegistryStatus{
+		Phase:   registryPhaseDisabled,
+		Message: msg,
+	}
+	setCondition(ws, v1.ConditionRegistry, metav1.ConditionTrue, reasonDisabled, msg)
+	return true
+}
+
 func (r *WorkspaceReconciler) reconcileWorkspace(
 	ctx context.Context,
 	ws, orig *v1.Workspace,
@@ -691,25 +685,44 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	digests workspaceStageDigests,
 ) (bool, bool, time.Duration, reconcileStageResult, error) {
 	var stageRes reconcileStageResult
-	curNS, adopted, hadShared, err := r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
-	if err != nil {
-		return false, effectiveSuspend, ttlRequeue, stageRes, err
-	}
-	setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
-		fmt.Sprintf("namespace %s ready", ns))
+	var curNS *corev1.Namespace
+	var adopted, hadShared bool
+	var err error
 
-	if !adopted && prev == nil {
-		if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
-			return false, effectiveSuspend, ttlRequeue, stageRes, err
+	nsShortCircuit := prev != nil && (prev.dirtyStages&stageNamespace) == 0 && prev.digests.namespace == digests.namespace
+	if nsShortCircuit {
+		existing := &corev1.Namespace{}
+		if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr == nil &&
+			existing.Labels[naming.LabelWorkspace] == ws.Name {
+			curNS = existing
+			adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
+			hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
+		} else {
+			nsShortCircuit = false
 		}
 	}
-	if prev == nil {
+	if !nsShortCircuit {
+		curNS, adopted, hadShared, err = r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
+		if err != nil {
+			return false, effectiveSuspend, ttlRequeue, stageRes, err
+		}
+		setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
+			fmt.Sprintf("namespace %s ready", ns))
+		if !adopted {
+			if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
+				return false, effectiveSuspend, ttlRequeue, stageRes, err
+			}
+		}
+	}
+
+	identityDirty := prev == nil || (prev.dirtyStages&stageIdentity) != 0 || prev.digests.identity != digests.identity
+	if identityDirty {
 		if err := r.ensurePlatformClientRoleBinding(ctx, ws, ns); err != nil {
 			return false, effectiveSuspend, ttlRequeue, stageRes, err
 		}
 	}
 
-	sharedRequeue, err := r.reconcileSharedStageIfNeeded(ctx, ws, cfg, ns, adopted, hadShared, prev, digests)
+	sharedReady, sharedRequeue, err := r.reconcileSharedStageIfNeeded(ctx, ws, cfg, ns, adopted, hadShared, prev, digests)
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, stageRes, err
 	}
@@ -718,30 +731,15 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, stageRes, err
 	}
+	stageRes.sharedReady = sharedReady
 
-	var regRequeue time.Duration
-	if prev != nil && prev.lastRegistryReady && prev.digests.registry == digests.registry &&
-		(prev.nextRegistryAt.IsZero() || r.now().Before(prev.nextRegistryAt)) {
-		stageRes.registryReady = prev.lastRegistryReady
-		stageRes.nextRegistryAt = prev.nextRegistryAt
-		if !prev.nextRegistryAt.IsZero() {
-			regRequeue = prev.nextRegistryAt.Sub(r.now())
-		}
-	} else {
-		stageRes.registryReady, regRequeue, err = r.reconcileRegistryStage(ctx, ws, orig, curNS, ns)
-		if err != nil {
-			return false, effectiveSuspend, ttlRequeue, stageRes, err
-		}
-		if regRequeue > 0 {
-			stageRes.nextRegistryAt = r.now().Add(regRequeue)
-		}
-	}
+	registryReady := r.evaluateRegistryReadiness(ws)
 
 	rbRequeue, err := r.reconcileRoleBindingLifecycle(ctx, ws, ns, accessFrozen)
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, stageRes, err
 	}
-	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, queueRequeue, regRequeue, rbRequeue)
+	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, queueRequeue, rbRequeue)
 
 	if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, map[string]string{
 		naming.LabelEgressProxyProfile: stageRes.proxyProfile,
@@ -749,7 +747,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, requeueAfter, stageRes, fmt.Errorf("patch namespace %s stage labels: %w", ns, err)
 	}
 
-	allReady := stageRes.netReady && stageRes.quotaReady && stageRes.queueReady && stageRes.registryReady
+	allReady := stageRes.netReady && stageRes.quotaReady && stageRes.queueReady && registryReady
 	metrics.ObserveWorkspace(ws.Name, allReady, workspaceReservedByFamily(ws))
 	return allReady, effectiveSuspend, requeueAfter, stageRes, nil
 }

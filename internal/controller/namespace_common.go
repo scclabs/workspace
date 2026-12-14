@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/scclabs/workspace/internal/integration/kueue"
@@ -49,13 +50,6 @@ const (
 	reasonReservedNamespace           = "ReservedNamespace"
 	reasonNamespaceNotFound           = "NamespaceNotFound"
 	reasonNamespaceConflict           = "NamespaceConflict"
-	reasonManagedByWorkspace          = "ManagedByWorkspace"
-	reasonChildConflict               = "ChildConflict"
-	reasonAccessNotEnabled            = "AccessNotEnabled"
-	reasonAccessControllerDisabled    = "AccessControllerDisabled"
-	reasonAccountConflict             = "AccountConflict"
-	reasonSubjectExpired              = "SubjectExpired"
-	reasonTokenRevoked                = "TokenRevoked"
 	reasonWorkspaceExpired            = "WorkspaceExpired"
 	reasonResumed                     = "Resumed"
 	reasonSharedResourceMissing       = "SharedResourceMissing"
@@ -73,10 +67,9 @@ const (
 	saPullSecretFieldOwner            = client.FieldOwner("workspace-controller-sa-pullsecret")
 )
 
-// namespaceReconcilerBase holds shared dependencies and helpers for modular
-// Namespace* reconcilers: cached Namespace reads, platform config loading,
-// identity namespace resolution, UTC clock injection, and reserved/system
-// namespace protection.
+// namespaceReconcilerBase holds shared dependencies and helpers for namespace-level
+// reconcilers: cached Namespace reads, platform config loading, identity namespace
+// resolution, and reserved/system namespace protection.
 type namespaceReconcilerBase struct {
 	Client            client.Client
 	APIReader         client.Reader
@@ -160,33 +153,42 @@ func patchNamespaceLabelsAndAnnotations(
 	if cur == nil || (len(labelUpdates) == 0 && len(annUpdates) == 0) {
 		return nil
 	}
-	changed := false
+	mapNeedsUpdate := func(curMap, updates map[string]string) bool {
+		for key, val := range updates {
+			if val == "" {
+				if curMap != nil {
+					if _, exists := curMap[key]; exists {
+						return true
+					}
+				}
+				continue
+			}
+			if curMap[key] != val {
+				return true
+			}
+		}
+		return false
+	}
+	if !mapNeedsUpdate(cur.Labels, labelUpdates) && !mapNeedsUpdate(cur.Annotations, annUpdates) {
+		return nil
+	}
 	orig := cur.DeepCopy()
 	applyMap := func(dst *map[string]string, updates map[string]string) {
 		for key, val := range updates {
 			if val == "" {
 				if *dst != nil {
-					if _, exists := (*dst)[key]; exists {
-						delete(*dst, key)
-						changed = true
-					}
+					delete(*dst, key)
 				}
 				continue
 			}
-			if (*dst)[key] != val {
-				if *dst == nil {
-					*dst = map[string]string{}
-				}
-				(*dst)[key] = val
-				changed = true
+			if *dst == nil {
+				*dst = map[string]string{}
 			}
+			(*dst)[key] = val
 		}
 	}
 	applyMap(&cur.Labels, labelUpdates)
 	applyMap(&cur.Annotations, annUpdates)
-	if !changed {
-		return nil
-	}
 	return client.IgnoreNotFound(c.Patch(ctx, cur, client.MergeFrom(orig)))
 }
 
@@ -229,8 +231,7 @@ func isReservedOrSystemNamespace(ns, platformNS, accountsNS, managersNS string, 
 
 // patchStatusIfChanged patches obj's status only when it differs from orig.
 // Optimistic-lock conflicts (409) are replayed with a freshly read
-// ResourceVersion, so metadata-only races—for example a Namespace* controller
-// reacting to a Workspace that was just created—no longer surface as errors.
+// ResourceVersion, so metadata-only races no longer surface as errors.
 // Replaying is skipped when the generation or status moved underneath us: that
 // reconcile's view is stale, and overwriting a newer status would leave the
 // object permanently behind. The conflict is returned instead so the workqueue
@@ -354,8 +355,6 @@ func newEmptyObjectLike(obj client.Object) client.Object {
 		return &corev1.LimitRange{}
 	case *networkingv1.NetworkPolicy:
 		return &networkingv1.NetworkPolicy{}
-	case *rbacv1.Role:
-		return &rbacv1.Role{}
 	case *rbacv1.RoleBinding:
 		return &rbacv1.RoleBinding{}
 	case *corev1.Secret:
@@ -442,10 +441,8 @@ func managedPayloadMatches(desired, existing client.Object) bool {
 		e, ok := existing.(*unstructured.Unstructured)
 		return ok && unstructuredSpecMatches(d, e)
 	}
-	if matched, handled := managedCorePayloadMatches(desired, existing); handled {
-		return matched
-	}
-	return managedWorkspacePayloadMatches(desired, existing)
+	matched, handled := managedCorePayloadMatches(desired, existing)
+	return handled && matched
 }
 
 func managedCorePayloadMatches(desired, existing client.Object) (matched, handled bool) {
@@ -459,9 +456,6 @@ func managedCorePayloadMatches(desired, existing client.Object) (matched, handle
 	case *networkingv1.NetworkPolicy:
 		e, ok := existing.(*networkingv1.NetworkPolicy)
 		return ok && equality.Semantic.DeepEqual(d.Spec, e.Spec), true
-	case *rbacv1.Role:
-		e, ok := existing.(*rbacv1.Role)
-		return ok && equality.Semantic.DeepEqual(d.Rules, e.Rules), true
 	case *rbacv1.RoleBinding:
 		e, ok := existing.(*rbacv1.RoleBinding)
 		return ok && equality.Semantic.DeepEqual(d.RoleRef, e.RoleRef) &&
@@ -504,10 +498,6 @@ func serviceAccountPayloadMatches(d, e *corev1.ServiceAccount) bool {
 		return false
 	}
 	return true
-}
-
-func managedWorkspacePayloadMatches(_, _ client.Object) bool {
-	return false
 }
 
 func secretDataEqual(desired, existing *corev1.Secret) bool {
@@ -736,47 +726,95 @@ func minPositiveDuration(ds ...time.Duration) time.Duration {
 	return best
 }
 
+// syncDefaultSAPullSecrets coalesces all imagePullSecrets additions and removals
+// for a Namespace's default ServiceAccount into a single optimistic-locked Patch
+// with conflict retries, eliminating 409 storms when multiple shared/registry
+// pull Secrets are synced together (BUG-05, PERF-02).
+func syncDefaultSAPullSecrets(
+	ctx context.Context, c client.Client, retryReader client.Reader, ns string, addNames, removeNames []string,
+) (time.Duration, error) {
+	if len(addNames) == 0 && len(removeNames) == 0 {
+		return 0, nil
+	}
+	var addSet, rmSet map[string]struct{}
+	if len(addNames) > 0 {
+		addSet = make(map[string]struct{}, len(addNames))
+		for _, n := range addNames {
+			if n != "" {
+				addSet[n] = struct{}{}
+			}
+		}
+	}
+	if len(removeNames) > 0 {
+		rmSet = make(map[string]struct{}, len(removeNames))
+		for _, n := range removeNames {
+			if n != "" {
+				if _, adding := addSet[n]; !adding {
+					rmSet[n] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(addSet) == 0 && len(rmSet) == 0 {
+		return 0, nil
+	}
+	key := types.NamespacedName{Namespace: ns, Name: defaultServiceAccount}
+	var requeue time.Duration
+	attempt := 0
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		reader := client.Reader(c)
+		if attempt > 0 && retryReader != nil {
+			reader = retryReader
+		}
+		attempt++
+		sa := &corev1.ServiceAccount{}
+		if err := reader.Get(ctx, key, sa); err != nil {
+			if apierrors.IsNotFound(err) {
+				if len(addSet) > 0 {
+					requeue = 2 * time.Second
+				}
+				return nil
+			}
+			return err
+		}
+		changed := false
+		kept := make([]corev1.LocalObjectReference, 0, len(sa.ImagePullSecrets)+len(addSet))
+		present := make(map[string]struct{}, len(sa.ImagePullSecrets))
+		for _, ref := range sa.ImagePullSecrets {
+			if _, drop := rmSet[ref.Name]; drop {
+				changed = true
+				continue
+			}
+			present[ref.Name] = struct{}{}
+			kept = append(kept, ref)
+		}
+		for _, name := range addNames {
+			if name == "" {
+				continue
+			}
+			if _, exists := present[name]; !exists {
+				present[name] = struct{}{}
+				kept = append(kept, corev1.LocalObjectReference{Name: name})
+				changed = true
+			}
+		}
+		if !changed {
+			return nil
+		}
+		orig := sa.DeepCopy()
+		sa.ImagePullSecrets = kept
+		// ServiceAccount.imagePullSecrets has no merge key, so optimistic lock +
+		// RetryOnConflict preserves concurrent writers' entries.
+		return c.Patch(ctx, sa, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}), saPullSecretFieldOwner)
+	})
+	return requeue, err
+}
+
 func ensureDefaultSAPullSecret(ctx context.Context, c client.Client, reader client.Reader, ns, secretName string) (time.Duration, error) {
-	if reader == nil {
-		reader = c
-	}
-	sa := &corev1.ServiceAccount{}
-	if err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: defaultServiceAccount}, sa); err != nil {
-		if apierrors.IsNotFound(err) {
-			return 2 * time.Second, nil
-		}
-		return 0, err
-	}
-	for _, ref := range sa.ImagePullSecrets {
-		if ref.Name == secretName {
-			return 0, nil
-		}
-	}
-	orig := sa.DeepCopy()
-	sa.ImagePullSecrets = append(sa.ImagePullSecrets, corev1.LocalObjectReference{Name: secretName})
-	// ServiceAccount.imagePullSecrets has no merge key, so any patch replaces
-	// the whole list; the optimistic lock keeps concurrent writers' entries.
-	return 0, c.Patch(ctx, sa, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}), saPullSecretFieldOwner)
+	return syncDefaultSAPullSecrets(ctx, c, reader, ns, []string{secretName}, nil)
 }
 
 func removeDefaultSAPullSecret(ctx context.Context, c client.Client, reader client.Reader, ns, secretName string) error {
-	if reader == nil {
-		reader = c
-	}
-	sa := &corev1.ServiceAccount{}
-	if err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: defaultServiceAccount}, sa); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	orig := sa.DeepCopy()
-	kept := sa.ImagePullSecrets[:0]
-	for _, ref := range sa.ImagePullSecrets {
-		if ref.Name != secretName {
-			kept = append(kept, ref)
-		}
-	}
-	if len(kept) == len(orig.ImagePullSecrets) {
-		return nil
-	}
-	sa.ImagePullSecrets = kept
-	return c.Patch(ctx, sa, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{}), saPullSecretFieldOwner)
+	_, err := syncDefaultSAPullSecrets(ctx, c, reader, ns, nil, []string{secretName})
+	return err
 }

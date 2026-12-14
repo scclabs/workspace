@@ -17,10 +17,10 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/resourcepool"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
-	"github.com/scclabs/workspace/pkg/resourcepool"
 )
 
 func saturatingAddInt32(a, b int32) int32 {
@@ -280,12 +280,27 @@ func ComputeClusterCapacity(
 	}
 
 	pIdx := compilePoolIndex(pools)
-	isolatedPools := detectIsolatedTaintedPools(pIdx, nodes, opts.GPUResources)
-	indexPools(pIdx, nodes, opts.GPUResources, isolatedPools, getFam)
+	poolFams := resolvePoolFamilies(pIdx, nodes, opts.GPUResources)
+	isolatedPools := detectIsolatedTaintedPools(pIdx, poolFams)
+	indexPools(pIdx, poolFams, isolatedPools, getFam)
 	scanHealthyNodes(nodes, pIdx, opts.GPUResources, opts.ResourcePoolConfig, isolatedPools, getFam)
 	aggregateWorkspaceReservations(workspaces, opts.ComputeConfig, getFam)
 
 	return buildClusterCapacityResult(opts, byFam)
+}
+
+func resolvePoolFamilies(
+	pIdx poolIndex,
+	nodes []corev1.Node,
+	gpuResources []string,
+) map[string]familyKey {
+	out := make(map[string]familyKey, len(pIdx.matchers))
+	for _, m := range pIdx.matchers {
+		if k, ok := poolFamilyKeyWithMatcher(m, nodes, gpuResources); ok {
+			out[m.pool.Name] = k
+		}
+	}
+	return out
 }
 
 func taintSignature(taints []v1.ResourcePoolTaint) string {
@@ -309,8 +324,7 @@ func taintSignature(taints []v1.ResourcePoolTaint) string {
 // taints are isolated into pool-scoped ResourceFlavors instead of bleeding into shared pools.
 func detectIsolatedTaintedPools(
 	pIdx poolIndex,
-	nodes []corev1.Node,
-	gpuResources []string,
+	poolFams map[string]familyKey,
 ) map[string]bool {
 	type baseFam struct {
 		gpuModel string
@@ -322,7 +336,7 @@ func detectIsolatedTaintedPools(
 	}
 	byBase := make(map[baseFam][]poolInfo, len(pIdx.matchers))
 	for _, m := range pIdx.matchers {
-		k, ok := poolFamilyKeyWithMatcher(m, nodes, gpuResources)
+		k, ok := poolFams[m.pool.Name]
 		if !ok {
 			continue
 		}
@@ -387,14 +401,13 @@ func effectiveHealthCheck(
 
 func indexPools(
 	pIdx poolIndex,
-	nodes []corev1.Node,
-	gpuResources []string,
+	poolFams map[string]familyKey,
 	isolatedPools map[string]bool,
 	getFam func(familyKey) *familyAcc,
 ) {
 	for _, m := range pIdx.matchers {
 		p := m.pool
-		k, ok := poolFamilyKeyWithMatcher(m, nodes, gpuResources)
+		k, ok := poolFams[p.Name]
 		if !ok {
 			continue
 		}
@@ -435,6 +448,8 @@ func scanHealthyNodes(
 	isolatedPools map[string]bool,
 	getFam func(familyKey) *familyAcc,
 ) {
+	// Hoist platform default health-check conversion out of the N-node loop (PERF-04).
+	defaultHC := effectiveHealthCheck(nil, rpCfg)
 	for i := range nodes {
 		n := &nodes[i]
 		if !isHealthySchedulableNode(n) {
@@ -445,11 +460,11 @@ func scanHealthyNodes(
 			(n.Labels[naming.LabelPool] != "" || instancetype.NodeHasTaintKey(n, naming.TaintDedicatedPool)) {
 			continue
 		}
-		var poolHC *v1.ResourcePoolHealthCheck
-		if matchedPool != nil {
-			poolHC = matchedPool.Spec.HealthCheck
+		hc := defaultHC
+		if matchedPool != nil && matchedPool.Spec.HealthCheck != nil {
+			hc = matchedPool.Spec.HealthCheck
 		}
-		if resourcepool.NodeExcludedFromSchedulable(n, effectiveHealthCheck(poolHC, rpCfg)) {
+		if resourcepool.NodeExcludedFromSchedulable(n, hc) {
 			continue
 		}
 		gpuRes, gpus := instancetype.NodeGPUInfo(n, gpuResources...)
@@ -756,6 +771,27 @@ func canUseSharedElasticCQ(
 		}
 	}
 	return true
+}
+
+// ActiveSharedElasticQueues reports in O(1) with zero heap allocations which
+// cohort-shared elastic ClusterQueues (ondemand / spot) ws requires.
+func ActiveSharedElasticQueues(ws *v1.Workspace, computeCfg platform.ComputeConfig) (cohort string, onDemand, spot bool) {
+	if IsInactiveWorkspaceForReservations(ws) {
+		return "", false, false
+	}
+	cohort = strings.TrimSpace(ws.Spec.Compute.Cohort)
+	if cohort == "" {
+		cohort = naming.RootCohort
+	}
+	if EffectiveOnDemandEnabled(ws, computeCfg) &&
+		canUseSharedElasticCQ(ws, ws.Spec.Compute.OnDemand, naming.OndemandQueueName, computeCfg) {
+		onDemand = true
+	}
+	if EffectiveSpotEnabled(ws, computeCfg) &&
+		canUseSharedElasticCQ(ws, ws.Spec.Compute.Spot, naming.SpotQueueName, computeCfg) {
+		spot = true
+	}
+	return cohort, onDemand, spot
 }
 
 // BuildSharedElasticClusterQueue constructs the cohort-shared elastic ClusterQueue lane
@@ -1220,12 +1256,13 @@ func appendElasticFlavors(
 	borrowByFlavor map[string]int32,
 	cpuQuota, memoryQuota string,
 ) []kueue.FlavorQuota {
+	normLimits := normalizeBorrowLimits(borrowByFlavor)
 	for _, rf := range families {
 		entry := kueue.FlavorQuota{
 			Name:           rf.flavorName,
 			GPUResource:    rf.gpuResource,
 			NominalGPU:     0,
-			BorrowLimitPtr: lookupFamilyLimit(borrowByFlavor, rf),
+			BorrowLimitPtr: lookupFamilyLimit(borrowByFlavor, normLimits, rf),
 		}
 		if rf.key.gpuModel == naming.GPUModelCPU {
 			if cpuQuota != "" {
@@ -1253,7 +1290,23 @@ func appendElasticFlavors(
 	return dst
 }
 
-func lookupFamilyLimit(byFlavor map[string]int32, rf resolvedFamily) *int32 {
+func normalizeBorrowLimits(raw map[string]int32) map[familyKey]int32 {
+	if len(raw) == 0 {
+		return nil
+	}
+	norm := make(map[familyKey]int32, len(raw))
+	for k, v := range raw {
+		if fk, ok := parseFamilyKey(k); ok {
+			base := familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}
+			if existing, dup := norm[base]; !dup || v < existing {
+				norm[base] = v
+			}
+		}
+	}
+	return norm
+}
+
+func lookupFamilyLimit(byFlavor map[string]int32, normLimits map[familyKey]int32, rf resolvedFamily) *int32 {
 	if len(byFlavor) == 0 {
 		return nil
 	}
@@ -1261,7 +1314,8 @@ func lookupFamilyLimit(byFlavor map[string]int32, rf resolvedFamily) *int32 {
 		v := lim
 		return &v
 	}
-	if lim, ok := byFlavor[rf.key.gpuModel]; ok {
+	baseKey := familyKey{gpuModel: rf.key.gpuModel, rdma: rf.key.rdma}
+	if lim, ok := normLimits[baseKey]; ok {
 		v := lim
 		return &v
 	}

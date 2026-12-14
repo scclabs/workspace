@@ -338,13 +338,17 @@ func (s *Service) ListPlatforms(ctx context.Context) error {
 	now := s.now()
 	for i := range list.Items {
 		sa := &list.Items[i]
+		exp := sa.Annotations[naming.AnnotationExpiresAt]
+		if exp == "" {
+			exp = sa.Annotations[naming.AnnotationLastExpiresAt]
+		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
 			sa.Name,
 			valueOrDash(sa.Annotations[naming.AnnotationSubject]),
-			accountStatus(sa),
+			accountStatusAt(sa, now),
 			parseGeneration(sa.Annotations[naming.AnnotationRevocationGeneration]),
 			valueOrDash(sa.Annotations[naming.AnnotationLastIssuedAt]),
-			valueOrDash(sa.Annotations[naming.AnnotationLastExpiresAt]),
+			valueOrDash(exp),
 			formatAge(sa.CreationTimestamp.Time, now),
 		)
 	}

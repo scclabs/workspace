@@ -19,6 +19,9 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -31,19 +34,35 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
-	"github.com/scclabs/workspace/pkg/harbor"
+	"github.com/scclabs/workspace/internal/integration/harbor"
+	"github.com/scclabs/workspace/internal/metrics"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 const (
-	minRobotRotateRequeue = time.Minute
-	registryConflictRetry = 5 * time.Minute
+	minRobotRotateRequeue      = time.Minute
+	registryConflictRetry      = 5 * time.Minute
+	registryCircuitOpenRetry   = 30 * time.Second
+	registryDriftSyncBase      = 24 * time.Hour
+	defaultRegistryOpTimeout   = 15 * time.Second
+	defaultRegistryConcurrency = 4
+	maxRobotBaseNameLen        = 50
+	maxRotationJitter          = time.Hour
 
 	robotSlotA       = "a"
 	robotSlotB       = "b"
@@ -52,13 +71,17 @@ const (
 	harborActionPull = "pull"
 
 	registryPhaseReady    = "Ready"
+	registryPhasePending  = "Pending"
 	registryPhaseConflict = "Conflict"
 	registryPhaseError    = "Error"
 	registryPhaseDisabled = "Disabled"
 
 	reasonReservedProjectName = "ReservedProjectName"
 	reasonProjectConflict     = "ProjectConflict"
+	reasonProjectImmutable    = "ProjectImmutable"
 	reasonRegistryError       = "RegistryError"
+	reasonWaitingForDefaultSA = "WaitingForDefaultSA"
+	reasonWaitingForNamespace = "WaitingForNamespace"
 )
 
 var reservedHarborProjects = map[string]struct{}{
@@ -69,84 +92,392 @@ var reservedHarborProjects = map[string]struct{}{
 	"kube-node-lease":     {},
 }
 
-func (r *WorkspaceReconciler) reconcileRegistryStage(
-	ctx context.Context,
-	ws, orig *v1.Workspace,
-	curNS *corev1.Namespace,
-	ns string,
-) (bool, time.Duration, error) {
-	if ws.Spec.Registry == nil {
-		if !harbor.IsNil(r.Harbor) && orig.Status.Registry != nil && orig.Status.Registry.Phase != registryPhaseDisabled {
-			if err := r.cleanupRegistryPullSecret(ctx, ws.Name, ns); err != nil {
-				return false, 0, fmt.Errorf("revoke registry pull secret: %w", err)
-			}
-		}
-		ws.Status.Registry = nil
-		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionRegistry)
-		return true, 0, nil
-	}
-
-	if !ws.Spec.Registry.Enabled {
-		if !harbor.IsNil(r.Harbor) && (orig.Status.Registry == nil || orig.Status.Registry.Phase != registryPhaseDisabled) {
-			if err := r.cleanupRegistryPullSecret(ctx, ws.Name, ns); err != nil {
-				setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "RevokeFailed", err.Error())
-				return false, 0, fmt.Errorf("revoke registry pull secret: %w", err)
-			}
-		}
-		msg := "registry integration disabled via spec.registry.enabled"
-		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-			Phase:   registryPhaseDisabled,
-			Message: msg,
-		}
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionTrue, reasonDisabled, msg)
-		return true, 0, nil
-	}
-
-	if harbor.IsNil(r.Harbor) {
-		msg := "harbor integration is not enabled on this operator"
-		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-			Phase:   registryPhaseDisabled,
-			Message: msg,
-		}
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionTrue, reasonDisabled, msg)
-		return true, 0, nil
-	}
-
-	return r.reconcileHarborRegistry(ctx, ws, orig, curNS, ns)
+var legacyRobotAnnotationKeys = []string{
+	naming.LegacyAnnotationRobotSlot,
+	naming.LegacyAnnotationRobotName,
+	naming.LegacyAnnotationRobotID,
+	naming.LegacyAnnotationRobotExpiresAt,
+	naming.LegacyAnnotationRobotPrevID,
+	naming.LegacyAnnotationRobotPrevRetireAt,
 }
 
-func (r *WorkspaceReconciler) reconcileHarborRegistry(
+// WorkspaceRegistryReconciler is an independent, asynchronous controller that
+// provisions Harbor v2 projects, governance policies, and dual-slot rotating
+// pull robot Secrets for Workspaces. Running on its own workqueue with bounded
+// concurrency, rate limiting, and circuit breaking ensures Harbor latency or
+// outages never block core WorkspaceReconciler stages (PERF-03).
+type WorkspaceRegistryReconciler struct {
+	client.Client
+	APIReader               client.Reader
+	Config                  *platformloader.Loader
+	Recorder                events.EventRecorder
+	Harbor                  harbor.Provider
+	PullSecretName          string
+	AdoptLegacySecret       bool
+	MaxConcurrentReconciles int
+	OperationTimeout        time.Duration
+	ShardID                 int
+	ShardCount              int
+	Now                     func() time.Time
+}
+
+func (r *WorkspaceRegistryReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (r *WorkspaceRegistryReconciler) pullSecretName() string {
+	if s := strings.TrimSpace(r.PullSecretName); s != "" {
+		return s
+	}
+	if !harbor.IsNil(r.Harbor) {
+		if s := strings.TrimSpace(r.Harbor.Config().PullSecretName); s != "" {
+			return s
+		}
+	}
+	return naming.DefaultRegistryPullSecretName
+}
+
+func (r *WorkspaceRegistryReconciler) adoptLegacySecret() bool {
+	if r.AdoptLegacySecret {
+		return true
+	}
+	if !harbor.IsNil(r.Harbor) {
+		return r.Harbor.Config().AdoptLegacySecret
+	}
+	return false
+}
+
+func (r *WorkspaceRegistryReconciler) operationTimeout() time.Duration {
+	if r.OperationTimeout > 0 {
+		return r.OperationTimeout
+	}
+	if !harbor.IsNil(r.Harbor) && r.Harbor.Config().OperationTimeout > 0 {
+		return r.Harbor.Config().OperationTimeout
+	}
+	return defaultRegistryOpTimeout
+}
+
+func (r *WorkspaceRegistryReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *WorkspaceRegistryReconciler) workspaceLabels(ws *v1.Workspace) map[string]string {
+	lbls := map[string]string{
+		naming.LabelManagedBy:      naming.ManagedBy,
+		naming.LabelWorkspace:      ws.Name,
+		naming.LabelPlatformSecret: valueTrue,
+	}
+	if shardVal := ShardLabelValue(ws.Name, r.ShardCount); shardVal != "" {
+		lbls[naming.LabelShard] = shardVal
+	}
+	return lbls
+}
+
+func (r *WorkspaceRegistryReconciler) platformConfig(ctx context.Context) (*platform.Config, error) {
+	if r.Config != nil {
+		return r.Config.Get(ctx)
+	}
+	return platform.Parse(nil)
+}
+
+// Reconcile asynchronously synchronizes Harbor project, policies, pull robot
+// credentials, and ServiceAccount attachment for one Workspace.
+func (r *WorkspaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if harbor.IsNil(r.Harbor) {
+		return ctrl.Result{}, nil
+	}
+	ws := &v1.Workspace{}
+	if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
+		if apierrors.IsNotFound(err) {
+			metrics.DeleteRegistry(req.Name)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if r.ShardCount > 1 && !ShardFor(ws.Name, r.ShardID, r.ShardCount) {
+		return ctrl.Result{}, nil
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, r.operationTimeout())
+	defer cancel()
+
+	cfg, err := r.platformConfig(opCtx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	ns := targetNamespace(ws, cfg)
+
+	if !ws.DeletionTimestamp.IsZero() {
+		return r.handleDeletion(opCtx, ws, ns)
+	}
+
+	orig := ws.DeepCopy()
+	if ws.Spec.Registry == nil {
+		if err := r.cleanupRegistryResources(opCtx, ws, ns); err != nil {
+			return r.handleErrorResult(err)
+		}
+		metrics.DeleteRegistry(ws.Name)
+		if err := r.patchRegistryStatus(opCtx, ws.Name, nil, nil); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.removeRegistryFinalizer(opCtx, ws); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
+	if !ws.Spec.Registry.IsEnabled() {
+		if err := r.cleanupRegistryResources(opCtx, ws, ns); err != nil {
+			cond := metav1.Condition{
+				Type:               v1.ConditionRegistry,
+				Status:             metav1.ConditionFalse,
+				Reason:             "RevokeFailed",
+				Message:            err.Error(),
+				ObservedGeneration: ws.Generation,
+			}
+			_ = r.patchRegistryStatus(opCtx, ws.Name, orig.Status.Registry, &cond)
+			metrics.ObserveRegistry(ws.Name, false)
+			return r.handleErrorResult(fmt.Errorf("revoke registry pull secret: %w", err))
+		}
+		msg := "registry integration disabled via spec.registry.enabled"
+		st := &v1.WorkspaceRegistryStatus{
+			Phase:              registryPhaseDisabled,
+			ProvisionedProject: preservedProvisionedProject(orig.Status.Registry),
+			Message:            msg,
+		}
+		cond := metav1.Condition{
+			Type:               v1.ConditionRegistry,
+			Status:             metav1.ConditionTrue,
+			Reason:             reasonDisabled,
+			Message:            msg,
+			ObservedGeneration: ws.Generation,
+		}
+		metrics.DeleteRegistry(ws.Name)
+		if err := r.patchRegistryStatus(opCtx, ws.Name, st, &cond); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.removeRegistryFinalizer(opCtx, ws); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
+	if err := r.ensureRegistryFinalizer(opCtx, ws); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	curNS := &corev1.Namespace{}
+	if err := r.Get(opCtx, types.NamespacedName{Name: ns}, curNS); err != nil {
+		if apierrors.IsNotFound(err) {
+			st := preserveRegistryTracking(orig.Status.Registry)
+			st.Phase = registryPhasePending
+			st.Message = fmt.Sprintf("waiting for Workspace Namespace %s to be created", ns)
+			cond := metav1.Condition{
+				Type:               v1.ConditionRegistry,
+				Status:             metav1.ConditionFalse,
+				Reason:             reasonWaitingForNamespace,
+				Message:            st.Message,
+				ObservedGeneration: ws.Generation,
+			}
+			metrics.ObserveRegistry(ws.Name, false)
+			_ = r.patchRegistryStatus(opCtx, ws.Name, st, &cond)
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if curNS.Labels[naming.LabelWorkspace] != ws.Name {
+		st := preserveRegistryTracking(orig.Status.Registry)
+		st.Phase = registryPhasePending
+		st.Message = fmt.Sprintf("waiting for Namespace %s ownership by Workspace %s", ns, ws.Name)
+		cond := metav1.Condition{
+			Type:               v1.ConditionRegistry,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonWaitingForNamespace,
+			Message:            st.Message,
+			ObservedGeneration: ws.Generation,
+		}
+		metrics.ObserveRegistry(ws.Name, false)
+		_ = r.patchRegistryStatus(opCtx, ws.Name, st, &cond)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
+	ready, requeue, nextStatus, cond, recErr := r.reconcileHarborRegistry(opCtx, ws, orig, curNS, ns)
+	if nextStatus != nil || cond != nil {
+		if pErr := r.patchRegistryStatus(opCtx, ws.Name, nextStatus, cond); pErr != nil {
+			return ctrl.Result{}, pErr
+		}
+	}
+	metrics.ObserveRegistry(ws.Name, ready)
+	if recErr != nil {
+		return r.handleErrorResult(recErr)
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+func (r *WorkspaceRegistryReconciler) handleErrorResult(err error) (ctrl.Result, error) {
+	if errors.Is(err, harbor.ErrCircuitOpen) {
+		return ctrl.Result{RequeueAfter: registryCircuitOpenRetry}, nil
+	}
+	return ctrl.Result{}, err
+}
+
+func (r *WorkspaceRegistryReconciler) ensureRegistryFinalizer(ctx context.Context, ws *v1.Workspace) error {
+	if controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspaceRegistry) {
+		return nil
+	}
+	return mutateWorkspaceFinalizer(ctx, r.Client, r.apiReader(), ws.Name, naming.FinalizerWorkspaceRegistry, true)
+}
+
+func (r *WorkspaceRegistryReconciler) removeRegistryFinalizer(ctx context.Context, ws *v1.Workspace) error {
+	if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspaceRegistry) {
+		return nil
+	}
+	return mutateWorkspaceFinalizer(ctx, r.Client, r.apiReader(), ws.Name, naming.FinalizerWorkspaceRegistry, false)
+}
+
+func (r *WorkspaceRegistryReconciler) handleDeletion(ctx context.Context, ws *v1.Workspace, ns string) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspaceRegistry) {
+		metrics.DeleteRegistry(ws.Name)
+		return ctrl.Result{}, nil
+	}
+	curNS := &corev1.Namespace{}
+	nsErr := r.Get(ctx, types.NamespacedName{Name: ns}, curNS)
+	if nsErr != nil && !apierrors.IsNotFound(nsErr) {
+		return ctrl.Result{}, nsErr
+	}
+	nsOwned := nsErr == nil && curNS.Labels[naming.LabelWorkspace] == ws.Name
+	if err := r.finalizeRegistry(ctx, ws, ns, curNS, nsOwned); err != nil {
+		return r.handleErrorResult(err)
+	}
+	metrics.DeleteRegistry(ws.Name)
+	if err := r.removeRegistryFinalizer(ctx, ws); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+// patchRegistryStatus atomically updates ONLY status.registry and ConditionRegistry
+// with conflict retries so WorkspaceReconciler and WorkspaceRegistryReconciler
+// never overwrite each other's status fields.
+func (r *WorkspaceRegistryReconciler) patchRegistryStatus(
+	ctx context.Context,
+	wsName string,
+	regStatus *v1.WorkspaceRegistryStatus,
+	cond *metav1.Condition,
+) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &v1.Workspace{}
+		if err := r.apiReader().Get(ctx, types.NamespacedName{Name: wsName}, latest); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		orig := latest.DeepCopy()
+		latest.Status.Registry = regStatus.DeepCopy()
+		if cond != nil {
+			c := *cond
+			c.ObservedGeneration = latest.Generation
+			meta.SetStatusCondition(&latest.Status.Conditions, c)
+		} else {
+			meta.RemoveStatusCondition(&latest.Status.Conditions, v1.ConditionRegistry)
+		}
+		return patchStatusIfChanged(ctx, r, latest, orig, &latest.Status, &orig.Status)
+	})
+}
+
+func preservedProvisionedProject(st *v1.WorkspaceRegistryStatus) string {
+	if st == nil {
+		return ""
+	}
+	if st.ProvisionedProject != "" {
+		return st.ProvisionedProject
+	}
+	if st.ProjectID > 0 {
+		return st.Project
+	}
+	return ""
+}
+
+func preserveRegistryTracking(orig *v1.WorkspaceRegistryStatus) *v1.WorkspaceRegistryStatus {
+	out := &v1.WorkspaceRegistryStatus{}
+	if orig == nil {
+		return out
+	}
+	out.Project = orig.Project
+	out.ProjectID = orig.ProjectID
+	out.ProvisionedProject = preservedProvisionedProject(orig)
+	out.LastRotatedNonce = orig.LastRotatedNonce
+	out.ActiveRobotID = orig.ActiveRobotID
+	out.ActiveRobotName = orig.ActiveRobotName
+	out.ActiveRobotSlot = orig.ActiveRobotSlot
+	out.ActiveRobotExpiresAt = orig.ActiveRobotExpiresAt.DeepCopy()
+	out.PrevRobotID = orig.PrevRobotID
+	out.PrevRobotName = orig.PrevRobotName
+	out.PrevRobotRetireAt = orig.PrevRobotRetireAt.DeepCopy()
+	out.PolicySpecHash = orig.PolicySpecHash
+	return out
+}
+
+func computeRegistryPolicyHash(reg *v1.WorkspaceRegistrySpec) string {
+	if reg == nil {
+		return ""
+	}
+	payload := struct {
+		AutoScan             *bool                           `json:"autoScan,omitempty"`
+		ImmutableTagPatterns []string                        `json:"immutableTagPatterns,omitempty"`
+		TagRetention         *v1.WorkspaceTagRetentionPolicy `json:"tagRetention,omitempty"`
+	}{
+		AutoScan:             reg.AutoScan,
+		ImmutableTagPatterns: reg.ImmutableTagPatterns,
+		TagRetention:         reg.TagRetention,
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+func workspaceJitter(wsName string, maxJitter time.Duration) time.Duration {
+	if maxJitter <= 0 || wsName == "" {
+		return 0
+	}
+	return time.Duration(uint64(fnv32a(wsName)) % uint64(maxJitter))
+}
+
+func (r *WorkspaceRegistryReconciler) reconcileHarborRegistry(
 	ctx context.Context,
 	ws, orig *v1.Workspace,
 	curNS *corev1.Namespace,
 	ns string,
-) (bool, time.Duration, error) {
+) (bool, time.Duration, *v1.WorkspaceRegistryStatus, *metav1.Condition, error) {
 	reg := ws.Spec.Registry
-	prevConflict := orig.Status.Registry != nil && orig.Status.Registry.Phase == registryPhaseConflict
+	prevStatus := orig.Status.Registry
+	prevConflict := prevStatus != nil && prevStatus.Phase == registryPhaseConflict
 	cfg := r.Harbor.Config()
+	secretName := r.pullSecretName()
 
 	projectName := r.Harbor.ProjectName(ns)
 	if p := strings.TrimSpace(reg.Project); p != "" {
 		projectName = strings.ToLower(p)
 	}
 	if reason, msg := validateHarborProjectName(projectName, cfg.PublicProject); reason != "" {
-		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-			Phase:   registryPhaseConflict,
-			Project: projectName,
-			Message: msg,
-		}
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, reason, msg)
-		if !prevConflict {
-			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonProjectConflict, "ProvisionRegistry",
-				"Registry project %q rejected: %s", projectName, msg)
-		}
-		return false, registryConflictRetry, nil
+		return r.rejectRegistryConflict(ws, prevStatus, prevConflict, projectName, reason, reasonProjectConflict, msg)
+	}
+
+	// SEC-06: enforce Harbor project immutability via controller-only ProvisionedProject
+	// so two-step nil->newProject edits can never hijack another project.
+	if pinned := preservedProvisionedProject(prevStatus); pinned != "" && pinned != projectName {
+		msg := fmt.Sprintf("harbor project %q is immutable once provisioned as %q", projectName, pinned)
+		return r.rejectRegistryConflict(ws, prevStatus, prevConflict, "", reasonProjectImmutable, reasonProjectImmutable, msg)
 	}
 
 	if curNS == nil || curNS.UID == "" {
 		freshNS := &corev1.Namespace{}
-		if err := r.apiReader().Get(ctx, types.NamespacedName{Name: ns}, freshNS); err != nil {
-			return false, 0, fmt.Errorf("read Namespace %s for Harbor project ownership: %w", ns, err)
+		if err := r.Get(ctx, types.NamespacedName{Name: ns}, freshNS); err != nil {
+			return false, 0, nil, nil, fmt.Errorf("read Namespace %s for Harbor project ownership: %w", ns, err)
 		}
 		curNS = freshNS
 	}
@@ -158,11 +489,33 @@ func (r *WorkspaceReconciler) reconcileHarborRegistry(
 
 	var knownID int64
 	var prevNonce string
-	if orig.Status.Registry != nil {
-		if orig.Status.Registry.Project == projectName {
-			knownID = orig.Status.Registry.ProjectID
+	if prevStatus != nil {
+		if prevStatus.Project == projectName || prevStatus.ProvisionedProject == projectName {
+			knownID = prevStatus.ProjectID
 		}
-		prevNonce = orig.Status.Registry.LastRotatedNonce
+		prevNonce = prevStatus.LastRotatedNonce
+	}
+
+	rotateNonce := strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt])
+	forceRotate := rotateNonce != "" && rotateNonce != prevNonce
+	policyHash := computeRegistryPolicyHash(reg)
+	robotPrefix := harborRobotBaseName(projectName, cfg.ClusterName) + "-pull"
+	pullLabels := r.workspaceLabels(ws)
+	attachDefault := reg.AttachToDefaultSA == nil || *reg.AttachToDefaultSA
+
+	// PERF-03: zero-HTTP steady-state check. When project, quota, policies, pull
+	// Secret, and ServiceAccount attachment are already healthy and no rotation or
+	// retirement is due, skip all Harbor HTTP calls.
+	if nextDelay, ok := r.trySteadyStateFastPath(
+		ctx, ws, prevStatus, ns, projectName, secretName, robotPrefix,
+		quotaBytes, policyHash, pullLabels, attachDefault, forceRotate,
+	); ok {
+		cond := &metav1.Condition{
+			Type: v1.ConditionRegistry, Status: metav1.ConditionTrue,
+			Reason: reasonApplied, Message: fmt.Sprintf("harbor project %s is ready", projectName),
+			ObservedGeneration: ws.Generation,
+		}
+		return true, nextDelay, prevStatus, cond, nil
 	}
 
 	owner := formatRegistryOwner(cfg.ClusterName, string(curNS.UID))
@@ -170,87 +523,52 @@ func (r *WorkspaceReconciler) reconcileHarborRegistry(
 		Name:              projectName,
 		StorageQuotaBytes: quotaBytes,
 		Owner:             owner,
-		AllowAdopt:        reg.AllowAdopt,
+		AllowAdopt:        reg.IsAllowAdopt(),
 		KnownProjectID:    knownID,
 		ClaimUnlabeled:    false,
 	})
 	if err != nil {
-		if errors.Is(err, harbor.ErrProjectConflict) {
-			ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-				Phase:            registryPhaseConflict,
-				Project:          projectName,
-				Message:          err.Error(),
-				LastRotatedNonce: prevNonce,
-			}
-			setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, reasonProjectConflict, err.Error())
-			if !prevConflict {
-				recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonProjectConflict, "ProvisionRegistry",
-					"Registry project %q conflict: %s", projectName, err.Error())
-			}
-			return false, registryConflictRetry, nil
-		}
-		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-			Phase:            registryPhaseError,
-			Project:          projectName,
-			Message:          err.Error(),
-			LastRotatedNonce: prevNonce,
-		}
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, reasonRegistryError, err.Error())
-		return false, 0, fmt.Errorf("ensure harbor project %s: %w", projectName, err)
+		return r.handleEnsureProjectError(ws, prevStatus, prevConflict, projectName, proj, err)
 	}
 
+	appliedPolicyHash := ""
+	if prevStatus != nil {
+		appliedPolicyHash = prevStatus.PolicySpecHash
+	}
 	if owner == "" || proj.Owner == owner {
-		if err := r.syncHarborProjectPolicies(ctx, ws, proj); err != nil {
-			ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-				Phase:            registryPhaseError,
-				Project:          proj.Name,
-				ProjectID:        proj.ProjectID,
-				Message:          err.Error(),
-				LastRotatedNonce: prevNonce,
+		if err := r.syncHarborProjectPolicies(ctx, ws, proj, policyHash, appliedPolicyHash); err != nil {
+			st := preserveRegistryTracking(prevStatus)
+			st.Phase = registryPhaseError
+			st.Project = proj.Name
+			st.ProjectID = proj.ProjectID
+			st.ProvisionedProject = proj.Name
+			st.Message = err.Error()
+			cond := &metav1.Condition{
+				Type: v1.ConditionRegistry, Status: metav1.ConditionFalse,
+				Reason: "PolicySyncFailed", Message: err.Error(), ObservedGeneration: ws.Generation,
 			}
-			return false, 0, err
+			return false, 0, st, cond, err
 		}
+		appliedPolicyHash = policyHash
 	}
 
-	rotateNonce := strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt])
-	forceRotate := rotateNonce != "" && rotateNonce != prevNonce
-
-	robotBase := harborRobotBaseName(proj.Name, cfg.ClusterName)
-	pullLabels := r.workspaceLabels(ws)
-	pullRequeue, err := reconcileHarborPullSecret(
-		ctx, r.Client, r.apiReader(), r.Harbor, r.now(), ws.Name,
-		ns, naming.DefaultRegistryPullSecretName, robotBase+"-pull", pullLabels,
+	pullRes, err := r.reconcilePullSecretAndRobots(
+		ctx, ws, prevStatus, ns, proj.Name, secretName, robotPrefix, pullLabels,
 		harborPullPermissions(proj.Name, cfg.PublicProject), forceRotate,
 	)
 	if err != nil {
-		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-			Phase:            registryPhaseError,
-			Project:          proj.Name,
-			ProjectID:        proj.ProjectID,
-			Message:          err.Error(),
-			LastRotatedNonce: prevNonce,
+		st := preserveRegistryTracking(prevStatus)
+		st.Phase = registryPhaseError
+		st.Project = proj.Name
+		st.ProjectID = proj.ProjectID
+		st.ProvisionedProject = proj.Name
+		st.PolicySpecHash = appliedPolicyHash
+		st.Message = err.Error()
+		cond := &metav1.Condition{
+			Type: v1.ConditionRegistry, Status: metav1.ConditionFalse,
+			Reason: "PullSecretFailed", Message: err.Error(), ObservedGeneration: ws.Generation,
 		}
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "PullSecretFailed", err.Error())
-		return false, 0, fmt.Errorf("reconcile pull robot Secret %s/%s: %w", ns, naming.DefaultRegistryPullSecretName, err)
-	}
-
-	var saRequeue time.Duration
-	attachDefault := reg.AttachToDefaultSA == nil || *reg.AttachToDefaultSA
-	if attachDefault {
-		saRequeue, err = ensureDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, naming.DefaultRegistryPullSecretName)
-	} else {
-		err = removeDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, naming.DefaultRegistryPullSecretName)
-	}
-	if err != nil {
-		ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-			Phase:            registryPhaseError,
-			Project:          proj.Name,
-			ProjectID:        proj.ProjectID,
-			Message:          err.Error(),
-			LastRotatedNonce: prevNonce,
-		}
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "ServiceAccountPatchFailed", err.Error())
-		return false, 0, fmt.Errorf("sync default ServiceAccount imagePullSecrets in %s: %w", ns, err)
+		return false, 0, st, cond, fmt.Errorf("reconcile pull robot Secret %s/%s: %w", ns, secretName, err)
 	}
 
 	lastRotated := prevNonce
@@ -258,31 +576,249 @@ func (r *WorkspaceReconciler) reconcileHarborRegistry(
 		lastRotated = rotateNonce
 	}
 	quotaCopy := quotaBytes
-	ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-		Phase:             registryPhaseReady,
-		Project:           proj.Name,
-		ProjectID:         proj.ProjectID,
-		OCIPrefix:         r.Harbor.OCIPrefix(proj.Name),
-		PublicOCIPrefix:   r.Harbor.PublicOCIPrefix(),
-		ConsoleURL:        r.Harbor.ConsoleURL(proj.ProjectID),
-		PullSecret:        naming.DefaultRegistryPullSecretName,
-		StorageQuotaBytes: &quotaCopy,
-		StorageUsedBytes:  proj.StorageUsedBytes,
-		Message:           "",
-		LastRotatedNonce:  lastRotated,
+	nextStatus := &v1.WorkspaceRegistryStatus{
+		Phase:                registryPhaseReady,
+		Project:              proj.Name,
+		ProvisionedProject:   proj.Name,
+		ProjectID:            proj.ProjectID,
+		OCIPrefix:            r.Harbor.OCIPrefix(proj.Name),
+		PublicOCIPrefix:      r.Harbor.PublicOCIPrefix(),
+		ConsoleURL:           r.Harbor.ConsoleURL(proj.ProjectID),
+		PullSecret:           secretName,
+		StorageQuotaBytes:    &quotaCopy,
+		StorageUsedBytes:     proj.StorageUsedBytes,
+		Message:              "",
+		LastRotatedNonce:     lastRotated,
+		ActiveRobotID:        pullRes.activeID,
+		ActiveRobotName:      pullRes.activeName,
+		ActiveRobotSlot:      pullRes.activeSlot,
+		ActiveRobotExpiresAt: timePtrToMeta(pullRes.activeExpiresAt),
+		PrevRobotID:          pullRes.prevID,
+		PrevRobotName:        pullRes.prevName,
+		PrevRobotRetireAt:    timePtrToMeta(pullRes.prevRetireAt),
+		PolicySpecHash:       appliedPolicyHash,
 	}
-	setCondition(ws, v1.ConditionRegistry, metav1.ConditionTrue, reasonApplied,
-		fmt.Sprintf("harbor project %s is ready", proj.Name))
-	return true, minPositiveDuration(pullRequeue, saRequeue), nil
+
+	// BUG-08: commit the new ActiveRobot/PrevRobot/LastRotatedNonce state to
+	// controller-only Status BEFORE retiring any superseded older robot or
+	// patching ServiceAccount/default so retries never double-rotate or drop active credentials.
+	if pullRes.supersededPrevID > 0 || pullRes.rotated {
+		pendingCond := &metav1.Condition{
+			Type: v1.ConditionRegistry, Status: metav1.ConditionTrue,
+			Reason: reasonApplied, Message: fmt.Sprintf("harbor project %s is ready", proj.Name),
+			ObservedGeneration: ws.Generation,
+		}
+		if err := r.patchRegistryStatus(ctx, ws.Name, nextStatus, pendingCond); err != nil {
+			return false, 0, nil, nil, err
+		}
+		if pullRes.supersededPrevID > 0 {
+			if err := r.verifiedDeleteRobot(ctx, ws.Name, proj.Name, robotPrefix, pullRes.supersededPrevID, pullRes.supersededPrevName); err != nil {
+				logf.FromContext(ctx).Error(err, "Failed to retire superseded previous Harbor robot",
+					"workspace", ws.Name, "namespace", ns, "secret", secretName, "robotID", pullRes.supersededPrevID)
+			}
+		}
+	}
+
+	return r.finalizeDefaultSAPullSecret(ctx, ws, ns, proj.Name, secretName, attachDefault, pullRes.requeue, nextStatus)
 }
 
-func (r *WorkspaceReconciler) syncHarborProjectPolicies(
+func (r *WorkspaceRegistryReconciler) finalizeDefaultSAPullSecret(
+	ctx context.Context,
+	ws *v1.Workspace,
+	ns, projectName, secretName string,
+	attachDefault bool,
+	pullRequeue time.Duration,
+	nextStatus *v1.WorkspaceRegistryStatus,
+) (bool, time.Duration, *v1.WorkspaceRegistryStatus, *metav1.Condition, error) {
+	var saRequeue time.Duration
+	var err error
+	if attachDefault {
+		saRequeue, err = ensureDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, secretName)
+	} else {
+		err = removeDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, secretName)
+	}
+	if err != nil {
+		nextStatus.Phase = registryPhaseError
+		nextStatus.Message = err.Error()
+		cond := &metav1.Condition{
+			Type: v1.ConditionRegistry, Status: metav1.ConditionFalse,
+			Reason: "ServiceAccountPatchFailed", Message: err.Error(), ObservedGeneration: ws.Generation,
+		}
+		return false, 0, nextStatus, cond, fmt.Errorf("sync default ServiceAccount imagePullSecrets in %s: %w", ns, err)
+	}
+
+	// BUG-11: do not claim RegistryReady=True while default ServiceAccount does not exist yet.
+	if saRequeue > 0 {
+		nextStatus.Phase = registryPhasePending
+		nextStatus.Message = fmt.Sprintf("waiting for default ServiceAccount in Namespace %s to attach pull Secret %s", ns, secretName)
+		cond := &metav1.Condition{
+			Type: v1.ConditionRegistry, Status: metav1.ConditionFalse,
+			Reason: reasonWaitingForDefaultSA, Message: nextStatus.Message, ObservedGeneration: ws.Generation,
+		}
+		return false, minPositiveDuration(pullRequeue, saRequeue), nextStatus, cond, nil
+	}
+
+	cond := &metav1.Condition{
+		Type: v1.ConditionRegistry, Status: metav1.ConditionTrue,
+		Reason: reasonApplied, Message: fmt.Sprintf("harbor project %s is ready", projectName),
+		ObservedGeneration: ws.Generation,
+	}
+	requeue := minPositiveDuration(pullRequeue, registryDriftSyncBase+workspaceJitter(ws.Name, maxRotationJitter))
+	return true, requeue, nextStatus, cond, nil
+}
+
+func (r *WorkspaceRegistryReconciler) rejectRegistryConflict(
+	ws *v1.Workspace,
+	prevStatus *v1.WorkspaceRegistryStatus,
+	prevConflict bool,
+	projectName, reason, eventReason, msg string,
+) (bool, time.Duration, *v1.WorkspaceRegistryStatus, *metav1.Condition, error) {
+	st := preserveRegistryTracking(prevStatus)
+	st.Phase = registryPhaseConflict
+	if projectName != "" {
+		st.Project = projectName
+	}
+	st.Message = msg
+	if !prevConflict && r.Recorder != nil {
+		r.Recorder.Eventf(ws, nil, corev1.EventTypeWarning, eventReason, "Reconcile", "%s", msg)
+	}
+	cond := &metav1.Condition{
+		Type:               v1.ConditionRegistry,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            msg,
+		ObservedGeneration: ws.Generation,
+	}
+	return false, registryConflictRetry, st, cond, nil
+}
+
+func (r *WorkspaceRegistryReconciler) handleEnsureProjectError(
+	ws *v1.Workspace,
+	prevStatus *v1.WorkspaceRegistryStatus,
+	prevConflict bool,
+	projectName string,
+	proj *harbor.Project,
+	err error,
+) (bool, time.Duration, *v1.WorkspaceRegistryStatus, *metav1.Condition, error) {
+	st := preserveRegistryTracking(prevStatus)
+	// BUG-01: persist ProjectID immediately if EnsureProject created the project
+	// before a subsequent labeling/quota step failed transiently.
+	if proj != nil && proj.ProjectID > 0 {
+		st.Project = proj.Name
+		st.ProjectID = proj.ProjectID
+		st.ProvisionedProject = proj.Name
+	}
+	if errors.Is(err, harbor.ErrProjectConflict) {
+		st.Phase = registryPhaseConflict
+		st.Project = projectName
+		st.Message = err.Error()
+		if !prevConflict && r.Recorder != nil {
+			r.Recorder.Eventf(ws, nil, corev1.EventTypeWarning, reasonProjectConflict, "Reconcile", "%s", err.Error())
+		}
+		cond := &metav1.Condition{
+			Type:               v1.ConditionRegistry,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonProjectConflict,
+			Message:            err.Error(),
+			ObservedGeneration: ws.Generation,
+		}
+		return false, registryConflictRetry, st, cond, nil
+	}
+	st.Phase = registryPhaseError
+	if st.Project == "" {
+		st.Project = projectName
+	}
+	st.Message = err.Error()
+	cond := &metav1.Condition{
+		Type:               v1.ConditionRegistry,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonRegistryError,
+		Message:            err.Error(),
+		ObservedGeneration: ws.Generation,
+	}
+	return false, 0, st, cond, fmt.Errorf("ensure harbor project %s: %w", projectName, err)
+}
+
+func (r *WorkspaceRegistryReconciler) trySteadyStateFastPath(
+	ctx context.Context,
+	ws *v1.Workspace,
+	prev *v1.WorkspaceRegistryStatus,
+	ns, projectName, secretName, robotPrefix string,
+	quotaBytes int64,
+	policyHash string,
+	wantLabels map[string]string,
+	attachDefault, forceRotate bool,
+) (time.Duration, bool) {
+	if prev == nil || prev.Phase != registryPhaseReady || forceRotate ||
+		prev.Project != projectName || prev.ProjectID <= 0 ||
+		prev.PullSecret != secretName || prev.PolicySpecHash != policyHash ||
+		prev.StorageQuotaBytes == nil || *prev.StorageQuotaBytes != quotaBytes ||
+		prev.ActiveRobotID <= 0 || prev.ActiveRobotExpiresAt == nil {
+		return 0, false
+	}
+	now := r.now()
+	cfg := r.Harbor.Config()
+	if prev.PrevRobotID > 0 {
+		if prev.PrevRobotRetireAt == nil || !now.Before(prev.PrevRobotRetireAt.Time) {
+			return 0, false
+		}
+	}
+	if !matchesRobotPrefixSlot(prev.ActiveRobotName, robotPrefix, prev.ActiveRobotSlot) {
+		return 0, false
+	}
+	rotateWindow := effectiveRotateWindow(now, prev.ActiveRobotExpiresAt.Time, cfg, ws.Name)
+	if prev.ActiveRobotExpiresAt.Sub(now) <= rotateWindow {
+		return 0, false
+	}
+	sec := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: secretName}, sec); err != nil {
+		return 0, false
+	}
+	if !isManagedRegistryPullSecret(sec, ws.Name, secretName, r.adoptLegacySecret()) ||
+		sec.Type != corev1.SecretTypeDockerConfigJson ||
+		len(sec.Data[corev1.DockerConfigJsonKey]) == 0 ||
+		needsLegacyPullSecretMigration(sec, wantLabels) {
+		return 0, false
+	}
+	sa := &corev1.ServiceAccount{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: defaultServiceAccount}, sa); err != nil {
+		return 0, false
+	}
+	attached := false
+	for _, ref := range sa.ImagePullSecrets {
+		if ref.Name == secretName {
+			attached = true
+			break
+		}
+	}
+	if attached != attachDefault {
+		return 0, false
+	}
+	var retireDelay time.Duration
+	if prev.PrevRobotID > 0 && prev.PrevRobotRetireAt != nil {
+		retireDelay = prev.PrevRobotRetireAt.Sub(now)
+	}
+	rotateDelay := nextRobotRotateDelayWithJitter(now, prev.ActiveRobotExpiresAt.Time, cfg, ws.Name)
+	driftDelay := registryDriftSyncBase + workspaceJitter(ws.Name, maxRotationJitter)
+	return minPositiveDuration(retireDelay, rotateDelay, driftDelay), true
+}
+
+func (r *WorkspaceRegistryReconciler) syncHarborProjectPolicies(
 	ctx context.Context,
 	ws *v1.Workspace,
 	proj *harbor.Project,
+	policyHash, prevPolicyHash string,
 ) error {
 	reg := ws.Spec.Registry
-	if reg == nil || (reg.AutoScan == nil && reg.ImmutableTagPatterns == nil && reg.TagRetention == nil) {
+	if reg == nil {
+		return nil
+	}
+	hasPolicies := reg.AutoScan != nil || reg.ImmutableTagPatterns != nil || reg.TagRetention != nil
+	clearRetention := reg.TagRetention == nil && prevPolicyHash != "" && prevPolicyHash != policyHash
+	if !hasPolicies && !clearRetention {
+		return nil
+	}
+	if prevPolicyHash != "" && prevPolicyHash == policyHash {
 		return nil
 	}
 	var ret *harbor.TagRetentionPolicy
@@ -294,28 +830,373 @@ func (r *WorkspaceReconciler) syncHarborProjectPolicies(
 			Schedule:          reg.TagRetention.Schedule,
 		}
 	}
-	if err := r.Harbor.SyncProjectPolicies(ctx, proj.ProjectID, proj.Name, harbor.ProjectPolicies{
+	policies := harbor.ProjectPolicies{
 		AutoScan:             reg.AutoScan,
 		ImmutableTagPatterns: reg.ImmutableTagPatterns,
 		TagRetention:         ret,
-	}); err != nil {
-		setCondition(ws, v1.ConditionRegistry, metav1.ConditionFalse, "PolicySyncFailed", err.Error())
+		ClearTagRetention:    clearRetention,
+	}
+	if proj != nil && proj.HasMetadata {
+		policies.CurrentAutoScan = proj.AutoScan
+		retID := proj.RetentionID
+		policies.CurrentRetentionID = &retID
+	}
+	if err := r.Harbor.SyncProjectPolicies(ctx, proj.ProjectID, proj.Name, policies); err != nil {
 		return fmt.Errorf("sync harbor project policies for %s: %w", proj.Name, err)
 	}
 	return nil
 }
 
-func (r *WorkspaceReconciler) cleanupRegistryPullSecret(ctx context.Context, wsName, ns string) error {
-	if err := revokeHarborPullSecret(
-		ctx, r.Client, r.apiReader(), r.Harbor, wsName,
-		types.NamespacedName{Namespace: ns, Name: naming.DefaultRegistryPullSecretName},
-	); err != nil {
-		return err
-	}
-	return removeDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, naming.DefaultRegistryPullSecretName)
+type pullSecretSyncResult struct {
+	activeID           int64
+	activeName         string
+	activeSlot         string
+	activeExpiresAt    time.Time
+	prevID             int64
+	prevName           string
+	prevRetireAt       time.Time
+	supersededPrevID   int64
+	supersededPrevName string
+	rotated            bool
+	requeue            time.Duration
 }
 
-func (r *WorkspaceReconciler) finalizeRegistry(
+func (r *WorkspaceRegistryReconciler) reconcilePullSecretAndRobots(
+	ctx context.Context,
+	ws *v1.Workspace,
+	prev *v1.WorkspaceRegistryStatus,
+	ns, projectName, secretName, robotPrefix string,
+	labels map[string]string,
+	perms []harbor.RobotPermission,
+	forceRotate bool,
+) (pullSecretSyncResult, error) {
+	log := logf.FromContext(ctx)
+	cfg := r.Harbor.Config()
+	now := r.now()
+
+	var res pullSecretSyncResult
+	if prev != nil {
+		res.activeID = prev.ActiveRobotID
+		res.activeName = prev.ActiveRobotName
+		res.activeSlot = prev.ActiveRobotSlot
+		if prev.ActiveRobotExpiresAt != nil {
+			res.activeExpiresAt = prev.ActiveRobotExpiresAt.Time
+		}
+		res.prevID = prev.PrevRobotID
+		res.prevName = prev.PrevRobotName
+		if prev.PrevRobotRetireAt != nil {
+			res.prevRetireAt = prev.PrevRobotRetireAt.Time
+		}
+	}
+
+	key := types.NamespacedName{Namespace: ns, Name: secretName}
+	cur := &corev1.Secret{}
+	err := r.Get(ctx, key, cur)
+	exists := true
+	if apierrors.IsNotFound(err) {
+		exists = false
+		cur = nil
+	} else if err != nil {
+		return res, err
+	}
+	if exists && !isManagedRegistryPullSecret(cur, ws.Name, secretName, r.adoptLegacySecret()) {
+		return res, fmt.Errorf("registry Secret %s/%s already exists and is not managed by Workspace %s", ns, secretName, ws.Name)
+	}
+
+	// SEC-02: Retire previous robot ONLY using controller-only Status.Registry IDs,
+	// verified via GetRobot ownership/permission check before deletion.
+	if err := r.retireDuePreviousRobot(ctx, ws.Name, projectName, secretName, robotPrefix, now, exists, cur, &res); err != nil {
+		return res, err
+	}
+
+	// Opt-in legacy migration: if Status.Registry has no tracked robot yet and
+	// AdoptLegacySecret is enabled on an existing valid Secret, verify its robot
+	// in Harbor via GetRobot before adopting its ID into Status.Registry (SEC-02).
+	if res.activeID == 0 && exists && r.adoptLegacySecret() && len(cur.Data[corev1.DockerConfigJsonKey]) > 0 {
+		r.tryAdoptVerifiedLegacyRobot(ctx, cur, projectName, robotPrefix, &res)
+	}
+
+	if !needsPullSecretProvision(exists, cur, forceRotate, res, robotPrefix, now, cfg, ws.Name) {
+		if needsLegacyPullSecretMigration(cur, labels) {
+			adoptedAnns := robotDisplayAnnotations(res.activeSlot, res.activeName, res.activeExpiresAt)
+			if err := syncManagedPullSecret(ctx, r.Client, ws.Name, ns, secretName, r.adoptLegacySecret(), labels, adoptedAnns, cur.Data[corev1.DockerConfigJsonKey]); err != nil {
+				return res, err
+			}
+			log.Info("Adopted existing Harbor pull Secret for Workspace",
+				"workspace", ws.Name, "namespace", ns, "secret", secretName, "robot", res.activeName)
+		}
+		res.requeue = minPositiveDuration(res.requeue, nextRobotRotateDelayWithJitter(now, res.activeExpiresAt, cfg, ws.Name))
+		return res, nil
+	}
+
+	return r.provisionNextRobotSlot(ctx, ws, ns, projectName, secretName, robotPrefix, labels, perms, now, cfg, res)
+}
+
+func (r *WorkspaceRegistryReconciler) retireDuePreviousRobot(
+	ctx context.Context,
+	wsName, projectName, secretName, robotPrefix string,
+	now time.Time,
+	exists bool,
+	cur *corev1.Secret,
+	res *pullSecretSyncResult,
+) error {
+	if res.prevID <= 0 {
+		return nil
+	}
+	if !res.prevRetireAt.IsZero() && now.Before(res.prevRetireAt) {
+		res.requeue = minPositiveDuration(res.requeue, res.prevRetireAt.Sub(now))
+		return nil
+	}
+	if err := r.verifiedDeleteRobot(ctx, wsName, projectName, robotPrefix, res.prevID, res.prevName); err != nil {
+		return fmt.Errorf("retire previous harbor robot %d for %s: %w", res.prevID, secretName, err)
+	}
+	logf.FromContext(ctx).Info("Retired previous Harbor pull robot",
+		"workspace", wsName, "secret", secretName, "robotID", res.prevID)
+	res.prevID = 0
+	res.prevName = ""
+	res.prevRetireAt = time.Time{}
+	if exists && cur != nil {
+		_ = clearSecretRetirementAnnotations(ctx, r.Client, cur)
+	}
+	return nil
+}
+
+func needsPullSecretProvision(
+	exists bool,
+	cur *corev1.Secret,
+	forceRotate bool,
+	res pullSecretSyncResult,
+	robotPrefix string,
+	now time.Time,
+	cfg harbor.Config,
+	wsName string,
+) bool {
+	if !exists || cur == nil || cur.Type != corev1.SecretTypeDockerConfigJson ||
+		len(cur.Data[corev1.DockerConfigJsonKey]) == 0 {
+		return true
+	}
+	if forceRotate || res.activeID <= 0 || res.activeExpiresAt.IsZero() {
+		return true
+	}
+	if !matchesRobotPrefixSlot(res.activeName, robotPrefix, res.activeSlot) {
+		return true
+	}
+	return res.activeExpiresAt.Sub(now) <= effectiveRotateWindow(now, res.activeExpiresAt, cfg, wsName)
+}
+
+func (r *WorkspaceRegistryReconciler) provisionNextRobotSlot(
+	ctx context.Context,
+	ws *v1.Workspace,
+	ns, projectName, secretName, robotPrefix string,
+	labels map[string]string,
+	perms []harbor.RobotPermission,
+	now time.Time,
+	cfg harbor.Config,
+	res pullSecretSyncResult,
+) (pullSecretSyncResult, error) {
+	nextSlot := robotSlotA
+	if res.activeSlot == robotSlotA {
+		nextSlot = robotSlotB
+	}
+	durationDays := int64(cfg.RobotTTL / (24 * time.Hour))
+	if durationDays <= 0 {
+		durationDays = 30
+	}
+	created, err := r.Harbor.CreateRobot(ctx, harbor.CreateRobotRequest{
+		Name:        robotPrefix + "-" + nextSlot,
+		Description: fmt.Sprintf("workspace %s pull robot (%s)", ws.Name, nextSlot),
+		Level:       "system",
+		Duration:    durationDays,
+		Permissions: perms,
+	})
+	if err != nil {
+		return res, fmt.Errorf("create harbor pull robot %s-%s: %w", robotPrefix, nextSlot, err)
+	}
+	dockerCfg, err := harbor.DockerConfigJSON(r.Harbor.RegistryHost(), created.Name, created.Secret)
+	if err != nil {
+		_ = r.Harbor.DeleteRobot(ctx, created.ID)
+		return res, fmt.Errorf("encode dockerconfigjson for robot %s: %w", created.Name, err)
+	}
+	expiresAt := created.ExpiresAt
+	if expiresAt.IsZero() {
+		expiresAt = now.Add(cfg.RobotTTL)
+	}
+	anns := robotDisplayAnnotations(nextSlot, created.Name, expiresAt)
+	if err := syncManagedPullSecret(ctx, r.Client, ws.Name, ns, secretName, r.adoptLegacySecret(), labels, anns, dockerCfg); err != nil {
+		_ = r.Harbor.DeleteRobot(ctx, created.ID)
+		return res, err
+	}
+
+	if res.activeID > 0 && res.activeID != created.ID {
+		if res.prevID > 0 && res.prevID != res.activeID && res.prevID != created.ID {
+			res.supersededPrevID = res.prevID
+			res.supersededPrevName = res.prevName
+		}
+		res.prevID = res.activeID
+		res.prevName = res.activeName
+		grace := cfg.RotationGracePeriod
+		if grace <= 0 {
+			grace = 10 * time.Minute
+		}
+		res.prevRetireAt = now.Add(grace)
+		res.requeue = minPositiveDuration(res.requeue, grace)
+	}
+	res.activeID = created.ID
+	res.activeName = created.Name
+	res.activeSlot = nextSlot
+	res.activeExpiresAt = expiresAt
+	res.rotated = true
+	res.requeue = minPositiveDuration(res.requeue, nextRobotRotateDelayWithJitter(now, expiresAt, cfg, ws.Name))
+
+	logf.FromContext(ctx).Info("Provisioned Harbor pull robot for Workspace",
+		"workspace", ws.Name, "namespace", ns, "secret", secretName, "project", projectName,
+		"slot", nextSlot, "robot", created.Name, "robotID", created.ID)
+	return res, nil
+}
+
+func (r *WorkspaceRegistryReconciler) tryAdoptVerifiedLegacyRobot(
+	ctx context.Context,
+	cur *corev1.Secret,
+	projectName, robotPrefix string,
+	res *pullSecretSyncResult,
+) {
+	rawID := robotAnnotation(cur.Annotations, naming.AnnotationRobotID, naming.LegacyAnnotationRobotID)
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 {
+		return
+	}
+	slot := robotAnnotation(cur.Annotations, naming.AnnotationRobotSlot, naming.LegacyAnnotationRobotSlot)
+	rawExp := robotAnnotation(cur.Annotations, naming.AnnotationRobotExpiresAt, naming.LegacyAnnotationRobotExpiresAt)
+	exp, err := time.Parse(time.RFC3339, rawExp)
+	if err != nil {
+		return
+	}
+	robot, found, err := r.Harbor.GetRobot(ctx, id)
+	if err != nil || !found || robot == nil {
+		return
+	}
+	if !matchesRobotPrefixSlot(robot.Name, robotPrefix, slot) ||
+		!robotPermissionsScopedTo(robot.Permissions, projectName, r.Harbor.Config().PublicProject) {
+		return
+	}
+	res.activeID = robot.ID
+	res.activeName = robot.Name
+	res.activeSlot = slot
+	if !robot.ExpiresAt.IsZero() {
+		res.activeExpiresAt = robot.ExpiresAt
+	} else {
+		res.activeExpiresAt = exp
+	}
+}
+
+// verifiedDeleteRobot fetches robotID from Harbor and verifies both its exact
+// Workspace-scoped name and its project-scoped pull permissions before invoking
+// DeleteRobot, preventing any forged or stale ID from deleting foreign robots (SEC-02).
+func (r *WorkspaceRegistryReconciler) verifiedDeleteRobot(
+	ctx context.Context,
+	wsName, projectName, robotPrefix string,
+	robotID int64,
+	expectedName string,
+) error {
+	if robotID <= 0 || harbor.IsNil(r.Harbor) {
+		return nil
+	}
+	robot, found, err := r.Harbor.GetRobot(ctx, robotID)
+	if err != nil {
+		return err
+	}
+	if !found || robot == nil {
+		return nil
+	}
+	nameOK := harbor.MatchesExactRobotName(robot.Name, robotPrefix+"-"+robotSlotA) ||
+		harbor.MatchesExactRobotName(robot.Name, robotPrefix+"-"+robotSlotB) ||
+		(expectedName != "" && robot.Name == expectedName && strings.Contains(expectedName, robotPrefix))
+	permsOK := projectName == "" || robotPermissionsScopedTo(robot.Permissions, projectName, r.Harbor.Config().PublicProject)
+	if !nameOK || !permsOK {
+		logf.FromContext(ctx).Info("Refused to delete Harbor robot failing ownership verification",
+			"workspace", wsName, "robotID", robotID, "robotName", robot.Name, "expectedPrefix", robotPrefix)
+		return nil
+	}
+	return r.Harbor.DeleteRobot(ctx, robotID)
+}
+
+func robotPermissionsScopedTo(perms []harbor.RobotPermission, projectName, publicProject string) bool {
+	if len(perms) == 0 {
+		return false
+	}
+	for _, p := range perms {
+		if p.Kind != harborKindProj {
+			return false
+		}
+		if p.Namespace != projectName && (publicProject == "" || p.Namespace != publicProject) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *WorkspaceRegistryReconciler) cleanupRegistryResources(ctx context.Context, ws *v1.Workspace, ns string) error {
+	secretName := r.pullSecretName()
+	// SEC-13: revoke robots tracked in Status.Registry even if the Namespace or Secret is already gone.
+	if err := r.revokeTrackedRobots(ctx, ws, ns); err != nil {
+		return err
+	}
+	if ns != "" {
+		sec := &corev1.Secret{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: secretName}, sec)
+		if err == nil {
+			if isManagedRegistryPullSecret(sec, ws.Name, secretName, r.adoptLegacySecret()) {
+				if delErr := client.IgnoreNotFound(r.Delete(ctx, sec)); delErr != nil {
+					return delErr
+				}
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err := removeDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, secretName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *WorkspaceRegistryReconciler) revokeTrackedRobots(ctx context.Context, ws *v1.Workspace, ns string) error {
+	if ws == nil || ws.Status.Registry == nil || harbor.IsNil(r.Harbor) {
+		return nil
+	}
+	st := ws.Status.Registry
+	projectName := preservedProvisionedProject(st)
+	if projectName == "" {
+		projectName = st.Project
+	}
+	if projectName == "" && ns != "" {
+		projectName = r.Harbor.ProjectName(ns)
+	}
+	robotPrefix := harborRobotBaseName(projectName, r.Harbor.Config().ClusterName) + "-pull"
+	seen := map[int64]struct{}{}
+	for _, pair := range []struct {
+		id   int64
+		name string
+	}{
+		{st.ActiveRobotID, st.ActiveRobotName},
+		{st.PrevRobotID, st.PrevRobotName},
+	} {
+		if pair.id <= 0 {
+			continue
+		}
+		if _, dup := seen[pair.id]; dup {
+			continue
+		}
+		seen[pair.id] = struct{}{}
+		if err := r.verifiedDeleteRobot(ctx, ws.Name, projectName, robotPrefix, pair.id, pair.name); err != nil {
+			return fmt.Errorf("revoke harbor robot %d for Workspace %s: %w", pair.id, ws.Name, err)
+		}
+		logf.FromContext(ctx).Info("Revoked Harbor pull robot", "workspace", ws.Name, "robotID", pair.id)
+	}
+	return nil
+}
+
+func (r *WorkspaceRegistryReconciler) finalizeRegistry(
 	ctx context.Context,
 	ws *v1.Workspace,
 	ns string,
@@ -326,17 +1207,38 @@ func (r *WorkspaceReconciler) finalizeRegistry(
 		return nil
 	}
 	log := logf.FromContext(ctx)
+	// SEC-13: always revoke tracked robots from Status.Registry even if Namespace was already deleted.
+	if err := r.revokeTrackedRobots(ctx, ws, ns); err != nil {
+		return err
+	}
 	if nsOwned {
-		if err := r.cleanupRegistryPullSecret(ctx, ws.Name, ns); err != nil {
+		secretName := r.pullSecretName()
+		sec := &corev1.Secret{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: secretName}, sec); err == nil {
+			if isManagedRegistryPullSecret(sec, ws.Name, secretName, r.adoptLegacySecret()) {
+				if delErr := client.IgnoreNotFound(r.Delete(ctx, sec)); delErr != nil {
+					return delErr
+				}
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err := removeDefaultSAPullSecret(ctx, r.Client, r.apiReader(), ns, secretName); err != nil {
 			return err
 		}
 	}
 	if !nsOwned || ws.Spec.Registry == nil ||
 		ws.Spec.Registry.DeletionPolicy != string(v1.DeletionDelete) ||
-		ws.Status.Registry == nil || ws.Status.Registry.Project == "" {
+		ws.Status.Registry == nil {
 		return nil
 	}
-	project := ws.Status.Registry.Project
+	project := preservedProvisionedProject(ws.Status.Registry)
+	if project == "" {
+		project = ws.Status.Registry.Project
+	}
+	if project == "" {
+		return nil
+	}
 	owner, found, err := r.Harbor.ProjectOwner(ctx, project)
 	if err != nil {
 		return fmt.Errorf("check harbor project %s owner: %w", project, err)
@@ -376,12 +1278,37 @@ func validateHarborProjectName(projectName, publicProject string) (reason, msg s
 	return "", ""
 }
 
+// harborRobotBaseName builds a deterministic, collision-proof, length-bounded
+// robot base name (<trunc-proj>-<trunc-cluster>-<hash8>) so ("app","prod-1")
+// and ("app-prod","1") never collide and long names stay <= 63 chars (SEC-13).
 func harborRobotBaseName(projectName, clusterName string) string {
-	slug := naming.SanitizeName(strings.TrimSpace(clusterName))
-	if slug == "" {
-		return projectName
+	projSlug := naming.SanitizeName(strings.TrimSpace(projectName))
+	clusterSlug := naming.SanitizeName(strings.TrimSpace(clusterName))
+	h := sha256.Sum256([]byte(projSlug + "\x00" + clusterSlug))
+	hash8 := hex.EncodeToString(h[:4])
+
+	var prefix string
+	if clusterSlug == "" {
+		prefix = projSlug
+	} else {
+		pPart := projSlug
+		cPart := clusterSlug
+		if len(pPart) > 24 {
+			pPart = strings.TrimRight(pPart[:24], "-")
+		}
+		if len(cPart) > 16 {
+			cPart = strings.TrimRight(cPart[:16], "-")
+		}
+		prefix = pPart + "-" + cPart
 	}
-	return projectName + "-" + slug
+	maxPrefix := maxRobotBaseNameLen - len(hash8) - 1
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+	}
+	if prefix == "" {
+		return "ws-" + hash8
+	}
+	return prefix + "-" + hash8
 }
 
 func formatRegistryOwner(clusterName, id string) string {
@@ -414,10 +1341,7 @@ func harborPullPermissions(projectName, publicProject string) []harbor.RobotPerm
 	return perms
 }
 
-// isManagedRegistryPullSecret accepts Secrets managed by workspace (matching
-// wsName when labeled) as well as legacy imgbuild-managed pull Secrets for
-// zero-downtime migration takeover.
-func isManagedRegistryPullSecret(sec *corev1.Secret, wsName string) bool {
+func isManagedRegistryPullSecret(sec *corev1.Secret, wsName, pullSecretName string, adoptLegacy bool) bool {
 	if sec == nil {
 		return false
 	}
@@ -426,7 +1350,7 @@ func isManagedRegistryPullSecret(sec *corev1.Secret, wsName string) bool {
 		owner := sec.Labels[naming.LabelWorkspace]
 		return owner == "" || wsName == "" || owner == wsName
 	case naming.LegacyManagedByImgbuild:
-		return sec.Name == naming.DefaultRegistryPullSecretName
+		return adoptLegacy && (sec.Name == pullSecretName || sec.Name == naming.LegacyImgbuildPullSecretName)
 	default:
 		return false
 	}
@@ -451,37 +1375,28 @@ func hasLegacyRobotAnnotations(ann map[string]string) bool {
 	return false
 }
 
-var legacyRobotAnnotationKeys = []string{
-	naming.LegacyAnnotationRobotSlot,
-	naming.LegacyAnnotationRobotName,
-	naming.LegacyAnnotationRobotID,
-	naming.LegacyAnnotationRobotExpiresAt,
-	naming.LegacyAnnotationRobotPrevID,
-	naming.LegacyAnnotationRobotPrevRetireAt,
+// effectiveRotateWindow computes the proactive rotation window bounded against
+// both the configured RobotTTL and Harbor's actual server-enforced TTL cap (BUG-11),
+// plus deterministic per-Workspace jitter to spread 10k-tenant rotations (PERF-03).
+func effectiveRotateWindow(now, exp time.Time, cfg harbor.Config, wsName string) time.Duration {
+	baseWindow := time.Duration(float64(cfg.RobotTTL) * cfg.RotationThreshold)
+	if !exp.IsZero() {
+		if remaining := exp.Sub(now); remaining > 0 && remaining < cfg.RobotTTL {
+			// Cap window relative to configured TTL; jitter never exceeds 25% of baseWindow.
+			if maxW := time.Duration(float64(cfg.RobotTTL) * 0.5); baseWindow > maxW {
+				baseWindow = maxW
+			}
+		}
+	}
+	jitterCap := min(maxRotationJitter, baseWindow/4)
+	return baseWindow + workspaceJitter(wsName, jitterCap)
 }
 
-func parsePendingRetirement(ann map[string]string) (int64, time.Time) {
-	if len(ann) == 0 {
-		return 0, time.Time{}
-	}
-	rawID := robotAnnotation(ann, naming.AnnotationRobotPrevID, naming.LegacyAnnotationRobotPrevID)
-	id, err := strconv.ParseInt(rawID, 10, 64)
-	if err != nil || id <= 0 {
-		return 0, time.Time{}
-	}
-	rawAt := robotAnnotation(ann, naming.AnnotationRobotPrevRetireAt, naming.LegacyAnnotationRobotPrevRetireAt)
-	t, err := time.Parse(time.RFC3339, rawAt)
-	if err != nil {
-		return id, time.Time{}
-	}
-	return id, t
-}
-
-func nextRobotRotateDelay(now, exp time.Time, cfg harbor.Config) time.Duration {
+func nextRobotRotateDelayWithJitter(now, exp time.Time, cfg harbor.Config, wsName string) time.Duration {
 	if exp.IsZero() {
 		return 0
 	}
-	rotateWindow := time.Duration(float64(cfg.RobotTTL) * cfg.RotationThreshold)
+	rotateWindow := effectiveRotateWindow(now, exp, cfg, wsName)
 	delay := exp.Sub(now) - rotateWindow
 	if delay < minRobotRotateRequeue {
 		return minRobotRotateRequeue
@@ -489,149 +1404,11 @@ func nextRobotRotateDelay(now, exp time.Time, cfg harbor.Config) time.Duration {
 	return delay
 }
 
-func reconcileHarborPullSecret(
-	ctx context.Context,
-	c client.Client,
-	reader client.Reader,
-	hc harbor.Provider,
-	now time.Time,
-	wsName, ns, secretName, robotPrefix string,
-	labels map[string]string,
-	perms []harbor.RobotPermission,
-	forceRotate bool,
-) (time.Duration, error) {
-	log := logf.FromContext(ctx)
-	cfg := hc.Config()
-	if reader == nil {
-		reader = c
-	}
-
-	key := types.NamespacedName{Namespace: ns, Name: secretName}
-	cur := &corev1.Secret{}
-	err := reader.Get(ctx, key, cur)
-	exists := true
-	if apierrors.IsNotFound(err) {
-		exists = false
-		cur = nil
-	} else if err != nil {
-		return 0, err
-	}
-
-	if exists && !isManagedRegistryPullSecret(cur, wsName) {
-		return 0, fmt.Errorf("registry Secret %s/%s already exists and is not managed by Workspace %s", ns, secretName, wsName)
-	}
-
-	var requeue time.Duration
-	if exists {
-		prevID, retireAt := parsePendingRetirement(cur.Annotations)
-		if prevID > 0 {
-			if !now.Before(retireAt) {
-				if err := hc.DeleteRobot(ctx, prevID); err != nil {
-					return 0, fmt.Errorf("retire previous harbor robot %d: %w", prevID, err)
-				}
-				log.Info("Retired previous Harbor pull robot slot",
-					"workspace", wsName, "secret", secretName, "robotID", prevID)
-				if err := clearSecretRetirementAnnotations(ctx, c, cur); err != nil {
-					return 0, err
-				}
-			} else {
-				requeue = retireAt.Sub(now)
-			}
-		}
-	}
-
-	needsProvision := !exists || len(cur.Data[corev1.DockerConfigJsonKey]) == 0 || forceRotate
-	var curSlot string
-	var curID int64
-	var curExp time.Time
-	var curRobotName string
-	if exists && len(cur.Data[corev1.DockerConfigJsonKey]) > 0 {
-		curSlot = robotAnnotation(cur.Annotations, naming.AnnotationRobotSlot, naming.LegacyAnnotationRobotSlot)
-		rawID := robotAnnotation(cur.Annotations, naming.AnnotationRobotID, naming.LegacyAnnotationRobotID)
-		curID, _ = strconv.ParseInt(rawID, 10, 64)
-		curRobotName = robotAnnotation(cur.Annotations, naming.AnnotationRobotName, naming.LegacyAnnotationRobotName)
-		rawExp := robotAnnotation(cur.Annotations, naming.AnnotationRobotExpiresAt, naming.LegacyAnnotationRobotExpiresAt)
-		exp, parseErr := time.Parse(time.RFC3339, rawExp)
-		if parseErr != nil {
-			needsProvision = true
-		} else if !matchesRobotPrefixSlot(curRobotName, robotPrefix, curSlot) {
-			needsProvision = true
-		} else {
-			curExp = exp
-			rotateWindow := time.Duration(float64(cfg.RobotTTL) * cfg.RotationThreshold)
-			if exp.Sub(now) <= rotateWindow {
-				needsProvision = true
-			}
-		}
-	}
-	if !needsProvision {
-		// Seamlessly migrate legacy imgbuild labels/annotations without rotating active credentials.
-		if needsLegacyPullSecretMigration(cur, labels) {
-			adoptedAnns := adoptedRobotAnnotations(cur.Annotations, curSlot, curRobotName, curID, curExp)
-			if err := syncManagedPullSecret(ctx, c, reader, wsName, ns, secretName, labels, adoptedAnns, cur.Data[corev1.DockerConfigJsonKey]); err != nil {
-				return 0, err
-			}
-			log.Info("Adopted existing Harbor pull Secret for Workspace",
-				"workspace", wsName, "namespace", ns, "secret", secretName, "robot", curRobotName)
-		}
-		return minPositiveDuration(requeue, nextRobotRotateDelay(now, curExp, cfg)), nil
-	}
-
-	nextSlot := robotSlotA
-	if curSlot == robotSlotA {
-		nextSlot = robotSlotB
-	}
-	shortName := robotPrefix + "-" + nextSlot
-	robot, err := hc.CreateRobot(ctx, harbor.CreateRobotRequest{
-		Name:        shortName,
-		Description: fmt.Sprintf("Managed by workspace operator for %s (slot %s)", wsName, nextSlot),
-		Level:       "system",
-		Permissions: perms,
-	})
-	if err != nil {
-		return 0, err
-	}
-
-	dockerCfg, err := harbor.DockerConfigJSON(hc.RegistryHost(), robot.Name, robot.Secret)
-	if err != nil {
-		rollbackProvisionedRobot(ctx, hc, robot.ID, wsName, ns, secretName)
-		return 0, err
-	}
-
-	annotations := map[string]string{
-		naming.AnnotationRobotSlot:      nextSlot,
-		naming.AnnotationRobotName:      robot.Name,
-		naming.AnnotationRobotID:        strconv.FormatInt(robot.ID, 10),
-		naming.AnnotationRobotExpiresAt: robot.ExpiresAt.UTC().Format(time.RFC3339),
-	}
-	if curID > 0 && curID != robot.ID {
-		retireAt := now.Add(cfg.RotationGracePeriod)
-		annotations[naming.AnnotationRobotPrevID] = strconv.FormatInt(curID, 10)
-		annotations[naming.AnnotationRobotPrevRetireAt] = retireAt.UTC().Format(time.RFC3339)
-		requeue = minPositiveDuration(requeue, cfg.RotationGracePeriod)
-	}
-
-	if exists {
-		retireSupersededPreviousRobot(ctx, hc, cur, curID, robot.ID, wsName, ns, secretName)
-	}
-
-	if err := syncManagedPullSecret(ctx, c, reader, wsName, ns, secretName, labels, annotations, dockerCfg); err != nil {
-		rollbackProvisionedRobot(ctx, hc, robot.ID, wsName, ns, secretName)
-		return 0, err
-	}
-	log.Info("Provisioned Harbor pull robot Secret",
-		"workspace", wsName, "namespace", ns, "secret", secretName, "slot", nextSlot, "robot", robot.Name)
-	return minPositiveDuration(requeue, nextRobotRotateDelay(now, robot.ExpiresAt, cfg)), nil
-}
-
 func matchesRobotPrefixSlot(robotName, robotPrefix, slot string) bool {
 	if slot == "" || robotName == "" {
 		return false
 	}
-	want := robotPrefix + "-" + slot
-	return robotName == want ||
-		strings.HasSuffix(robotName, "$"+want) ||
-		strings.HasSuffix(robotName, "+"+want)
+	return harbor.MatchesExactRobotName(robotName, robotPrefix+"-"+slot)
 }
 
 func needsLegacyPullSecretMigration(sec *corev1.Secret, wantLabels map[string]string) bool {
@@ -646,18 +1423,15 @@ func needsLegacyPullSecretMigration(sec *corev1.Secret, wantLabels map[string]st
 	return hasLegacyRobotAnnotations(sec.Annotations)
 }
 
-func adoptedRobotAnnotations(curAnn map[string]string, slot, name string, id int64, exp time.Time) map[string]string {
+// robotDisplayAnnotations returns informational non-authoritative metadata stamped
+// on the pull Secret (authoritative IDs live strictly in Workspace.Status.Registry).
+func robotDisplayAnnotations(slot, name string, exp time.Time) map[string]string {
 	ann := map[string]string{
-		naming.AnnotationRobotSlot:      slot,
-		naming.AnnotationRobotName:      name,
-		naming.AnnotationRobotID:        strconv.FormatInt(id, 10),
-		naming.AnnotationRobotExpiresAt: exp.UTC().Format(time.RFC3339),
+		naming.AnnotationRobotSlot: slot,
+		naming.AnnotationRobotName: name,
 	}
-	if prevID, retireAt := parsePendingRetirement(curAnn); prevID > 0 {
-		ann[naming.AnnotationRobotPrevID] = strconv.FormatInt(prevID, 10)
-		if !retireAt.IsZero() {
-			ann[naming.AnnotationRobotPrevRetireAt] = retireAt.UTC().Format(time.RFC3339)
-		}
+	if !exp.IsZero() {
+		ann[naming.AnnotationRobotExpiresAt] = exp.UTC().Format(time.RFC3339)
 	}
 	return ann
 }
@@ -665,16 +1439,13 @@ func adoptedRobotAnnotations(curAnn map[string]string, slot, name string, id int
 func syncManagedPullSecret(
 	ctx context.Context,
 	c client.Client,
-	reader client.Reader,
 	wsName, ns, name string,
+	adoptLegacy bool,
 	labels, annotations map[string]string,
 	dockerCfg []byte,
 ) error {
-	if reader == nil {
-		reader = c
-	}
 	existing := &corev1.Secret{}
-	err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, existing)
+	err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, existing)
 	switch {
 	case apierrors.IsNotFound(err):
 		sec := &corev1.Secret{
@@ -691,7 +1462,7 @@ func syncManagedPullSecret(
 	case err != nil:
 		return err
 	}
-	if !isManagedRegistryPullSecret(existing, wsName) {
+	if !isManagedRegistryPullSecret(existing, wsName, name, adoptLegacy) {
 		return fmt.Errorf("registry Secret %s/%s already exists and is not managed by Workspace %s", ns, name, wsName)
 	}
 	labelsMatch := true
@@ -709,12 +1480,10 @@ func syncManagedPullSecret(
 				break
 			}
 		}
-		for _, k := range []string{naming.AnnotationRobotPrevID, naming.AnnotationRobotPrevRetireAt} {
-			if _, keep := annotations[k]; !keep {
-				if _, exists := existing.Annotations[k]; exists {
-					annMatch = false
-					break
-				}
+		for _, k := range []string{naming.AnnotationRobotID, naming.AnnotationRobotPrevID, naming.AnnotationRobotPrevRetireAt} {
+			if _, exists := existing.Annotations[k]; exists {
+				annMatch = false
+				break
 			}
 		}
 	}
@@ -734,11 +1503,9 @@ func syncManagedPullSecret(
 		for _, k := range legacyRobotAnnotationKeys {
 			delete(updated.Annotations, k)
 		}
-		for _, k := range []string{naming.AnnotationRobotPrevID, naming.AnnotationRobotPrevRetireAt} {
-			if _, keep := annotations[k]; !keep {
-				delete(updated.Annotations, k)
-			}
-		}
+		delete(updated.Annotations, naming.AnnotationRobotID)
+		delete(updated.Annotations, naming.AnnotationRobotPrevID)
+		delete(updated.Annotations, naming.AnnotationRobotPrevRetireAt)
 		maps.Copy(updated.Annotations, annotations)
 	}
 	updated.Type = corev1.SecretTypeDockerConfigJson
@@ -749,91 +1516,39 @@ func syncManagedPullSecret(
 	return c.Update(ctx, updated)
 }
 
-func retireSupersededPreviousRobot(
-	ctx context.Context,
-	hc harbor.Provider,
-	cur *corev1.Secret,
-	curID, newID int64,
-	wsName, ns, secretName string,
-) {
-	prevID, _ := parsePendingRetirement(cur.Annotations)
-	if prevID <= 0 || prevID == curID || prevID == newID {
-		return
-	}
-	if derr := hc.DeleteRobot(ctx, prevID); derr != nil {
-		logf.FromContext(ctx).Error(derr, "Failed to retire superseded previous Harbor robot",
-			"workspace", wsName, "namespace", ns, "secret", secretName, "robotID", prevID)
-	}
-}
-
-func rollbackProvisionedRobot(
-	ctx context.Context,
-	hc harbor.Provider,
-	robotID int64,
-	wsName, ns, secretName string,
-) {
-	if derr := hc.DeleteRobot(ctx, robotID); derr != nil {
-		logf.FromContext(ctx).Error(derr, "Failed to roll back Harbor robot after Secret sync error",
-			"workspace", wsName, "namespace", ns, "secret", secretName, "robotID", robotID)
-	}
-}
-
 func clearSecretRetirementAnnotations(ctx context.Context, c client.Client, cur *corev1.Secret) error {
+	if cur == nil || len(cur.Annotations) == 0 {
+		return nil
+	}
+	hasAny := false
+	for _, k := range []string{
+		naming.AnnotationRobotPrevID,
+		naming.AnnotationRobotPrevRetireAt,
+		naming.LegacyAnnotationRobotPrevID,
+		naming.LegacyAnnotationRobotPrevRetireAt,
+	} {
+		if _, ok := cur.Annotations[k]; ok {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return nil
+	}
 	orig := cur.DeepCopy()
 	delete(cur.Annotations, naming.AnnotationRobotPrevID)
 	delete(cur.Annotations, naming.AnnotationRobotPrevRetireAt)
 	delete(cur.Annotations, naming.LegacyAnnotationRobotPrevID)
 	delete(cur.Annotations, naming.LegacyAnnotationRobotPrevRetireAt)
-	return c.Patch(ctx, cur, client.MergeFrom(orig))
+	return client.IgnoreNotFound(c.Patch(ctx, cur, client.MergeFrom(orig)))
 }
 
-func revokeHarborPullSecret(
-	ctx context.Context,
-	c client.Client,
-	reader client.Reader,
-	hc harbor.Provider,
-	wsName string,
-	target types.NamespacedName,
-) error {
-	log := logf.FromContext(ctx)
-	if reader == nil {
-		reader = c
-	}
-	sec := &corev1.Secret{}
-	err := reader.Get(ctx, target, sec)
-	if apierrors.IsNotFound(err) {
+func timePtrToMeta(t time.Time) *metav1.Time {
+	if t.IsZero() {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	if !isManagedRegistryPullSecret(sec, wsName) {
-		log.Info("Skipping unmanaged Secret during Harbor pull robot revocation",
-			"workspace", wsName, "namespace", target.Namespace, "secret", target.Name)
-		return nil
-	}
-	if !harbor.IsNil(hc) {
-		seen := map[int64]struct{}{}
-		for _, pair := range [][2]string{
-			{naming.AnnotationRobotID, naming.LegacyAnnotationRobotID},
-			{naming.AnnotationRobotPrevID, naming.LegacyAnnotationRobotPrevID},
-		} {
-			rawID := robotAnnotation(sec.Annotations, pair[0], pair[1])
-			id, _ := strconv.ParseInt(rawID, 10, 64)
-			if id <= 0 {
-				continue
-			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			if err := hc.DeleteRobot(ctx, id); err != nil {
-				return fmt.Errorf("revoke harbor robot %d for %s: %w", id, target, err)
-			}
-			log.Info("Revoked Harbor pull robot", "workspace", wsName, "robotID", id)
-		}
-	}
-	return client.IgnoreNotFound(c.Delete(ctx, sec))
+	mt := metav1.NewTime(t.UTC())
+	return &mt
 }
 
 func rotateRegistryAnnotationChangedPredicate() predicate.Predicate {
@@ -848,9 +1563,14 @@ func rotateRegistryAnnotationChangedPredicate() predicate.Predicate {
 	}
 }
 
-func registryPullSecretWatchPredicate() predicate.Predicate {
+// registryPullSecretWatchPredicate detects deletion, label/type/annotation/data
+// tampering on the managed registry pull Secret (BUG-13).
+func registryPullSecretWatchPredicate(pullSecretName string) predicate.Predicate {
+	if pullSecretName == "" {
+		pullSecretName = naming.DefaultRegistryPullSecretName
+	}
 	matches := func(o client.Object) bool {
-		return o != nil && o.GetName() == naming.DefaultRegistryPullSecretName && isManagedByWorkspace(o)
+		return o != nil && o.GetName() == pullSecretName && isManagedByWorkspace(o)
 	}
 	return predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
@@ -866,8 +1586,78 @@ func registryPullSecretWatchPredicate() predicate.Predicate {
 				return false
 			}
 			return oldSec.DeletionTimestamp.IsZero() != newSec.DeletionTimestamp.IsZero() ||
+				oldSec.Type != newSec.Type ||
 				!maps.Equal(oldSec.Labels, newSec.Labels) ||
+				!maps.Equal(oldSec.Annotations, newSec.Annotations) ||
 				!byteMapEqual(oldSec.Data, newSec.Data)
 		},
 	}
+}
+
+// defaultSAPullSecretWatchPredicate watches ServiceAccount/default in tenant
+// namespaces so manual removal of the pull Secret self-heals immediately (BUG-13).
+func defaultSAPullSecretWatchPredicate(pullSecretName string) predicate.Predicate {
+	if pullSecretName == "" {
+		pullSecretName = naming.DefaultRegistryPullSecretName
+	}
+	hasRef := func(sa *corev1.ServiceAccount) bool {
+		for _, ref := range sa.ImagePullSecrets {
+			if ref.Name == pullSecretName {
+				return true
+			}
+		}
+		return false
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return e.Object != nil && e.Object.GetName() == defaultServiceAccount },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldSA, ok1 := e.ObjectOld.(*corev1.ServiceAccount)
+			newSA, ok2 := e.ObjectNew.(*corev1.ServiceAccount)
+			if !ok1 || !ok2 || newSA.Name != defaultServiceAccount {
+				return false
+			}
+			return hasRef(oldSA) != hasRef(newSA)
+		},
+	}
+}
+
+// SetupWithManager registers WorkspaceRegistryReconciler on its own isolated
+// controller workqueue (PERF-03).
+func (r *WorkspaceRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	secretName := r.pullSecretName()
+	byChild := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		w := workspaceNameForObject(ctx, mgr.GetClient(), o)
+		if w != "" && ShardFor(w, r.ShardID, r.ShardCount) {
+			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: w}}}
+		}
+		return nil
+	})
+	nsReadyPred := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return e.Object != nil && e.Object.GetLabels()[naming.LabelWorkspace] != ""
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectOld != nil && e.ObjectNew != nil &&
+				e.ObjectOld.GetLabels()[naming.LabelWorkspace] != e.ObjectNew.GetLabels()[naming.LabelWorkspace]
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+	concurrency := r.MaxConcurrentReconciles
+	if concurrency <= 0 {
+		concurrency = defaultRegistryConcurrency
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1.Workspace{}, builder.WithPredicates(
+			workspaceShardPredicate(r.ShardID, r.ShardCount),
+			predicate.Or(specOrDeletionPredicate, rotateRegistryAnnotationChangedPredicate()),
+		)).
+		Watches(&corev1.Namespace{}, byChild, builder.WithPredicates(nsReadyPred)).
+		Watches(&corev1.Secret{}, byChild, builder.WithPredicates(registryPullSecretWatchPredicate(secretName))).
+		Watches(&corev1.ServiceAccount{}, byChild, builder.WithPredicates(defaultSAPullSecretWatchPredicate(secretName))).
+		WithOptions(controllerOptions(concurrency)).
+		Named("workspace-registry").
+		Complete(r)
 }

@@ -152,25 +152,26 @@ type devBoxPortAuthPayload struct {
 }
 
 type devBoxSpecPayload struct {
-	HostNetwork        bool                         `json:"hostNetwork,omitempty"`
-	HostPID            bool                         `json:"hostPID,omitempty"`
-	HostIPC            bool                         `json:"hostIPC,omitempty"`
-	HostUsers          *bool                        `json:"hostUsers,omitempty"`
-	Privileged         *bool                        `json:"privileged,omitempty"`
-	NodeName           string                       `json:"nodeName,omitempty"`
-	RuntimeClassName   string                       `json:"runtimeClassName,omitempty"`
-	PriorityClassName  string                       `json:"priorityClassName,omitempty"`
-	SecurityContext    json.RawMessage              `json:"securityContext,omitempty"`
-	PodSecurityContext *corev1.PodSecurityContext   `json:"podSecurityContext,omitempty"`
-	Tolerations        []corev1.Toleration          `json:"tolerations,omitempty"`
-	Resources          *corev1.ResourceRequirements `json:"resources,omitempty"`
-	Env                []corev1.EnvVar              `json:"env,omitempty"`
-	EnvFrom            []corev1.EnvFromSource       `json:"envFrom,omitempty"`
-	Volumes            []corev1.Volume              `json:"volumes,omitempty"`
-	ExtraVolumes       []corev1.Volume              `json:"extraVolumes,omitempty"`
-	Ports              []corev1.ContainerPort       `json:"ports,omitempty"`
-	ExtraPorts         []corev1.ContainerPort       `json:"extraPorts,omitempty"`
-	Access             *devBoxAccessPayload         `json:"access,omitempty"`
+	HostNetwork        bool                          `json:"hostNetwork,omitempty"`
+	HostPID            bool                          `json:"hostPID,omitempty"`
+	HostIPC            bool                          `json:"hostIPC,omitempty"`
+	HostUsers          *bool                         `json:"hostUsers,omitempty"`
+	Privileged         *bool                         `json:"privileged,omitempty"`
+	NodeName           string                        `json:"nodeName,omitempty"`
+	RuntimeClassName   string                        `json:"runtimeClassName,omitempty"`
+	PriorityClassName  string                        `json:"priorityClassName,omitempty"`
+	SecurityContext    json.RawMessage               `json:"securityContext,omitempty"`
+	PodSecurityContext *corev1.PodSecurityContext    `json:"podSecurityContext,omitempty"`
+	Tolerations        []corev1.Toleration           `json:"tolerations,omitempty"`
+	Resources          *corev1.ResourceRequirements  `json:"resources,omitempty"`
+	Env                []corev1.EnvVar               `json:"env,omitempty"`
+	EnvFrom            []corev1.EnvFromSource        `json:"envFrom,omitempty"`
+	Volumes            []corev1.Volume               `json:"volumes,omitempty"`
+	ExtraVolumes       []corev1.Volume               `json:"extraVolumes,omitempty"`
+	ImagePullSecrets   []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+	Ports              []corev1.ContainerPort        `json:"ports,omitempty"`
+	ExtraPorts         []corev1.ContainerPort        `json:"extraPorts,omitempty"`
+	Access             *devBoxAccessPayload          `json:"access,omitempty"`
 }
 
 func validateDevBoxHostPorts(spec *devBoxSpecPayload) error {
@@ -289,13 +290,14 @@ func validateDevBoxWorkload(
 			return fmt.Errorf("DevBox spec.envFrom prefix %q is forbidden in Workspace namespaces", spec.EnvFrom[i].Prefix)
 		}
 	}
-	if len(spec.Volumes) > 0 || len(spec.ExtraVolumes) > 0 || len(spec.Env) > 0 || len(spec.EnvFrom) > 0 {
+	if len(spec.Volumes) > 0 || len(spec.ExtraVolumes) > 0 || len(spec.Env) > 0 || len(spec.EnvFrom) > 0 || len(spec.ImagePullSecrets) > 0 {
 		allVolumes := make([]corev1.Volume, 0, len(spec.Volumes)+len(spec.ExtraVolumes))
 		allVolumes = append(allVolumes, spec.Volumes...)
 		allVolumes = append(allVolumes, spec.ExtraVolumes...)
 		ps := &corev1.PodSpec{
-			Volumes:    allVolumes,
-			Containers: []corev1.Container{{Name: "devbox", Env: spec.Env, EnvFrom: spec.EnvFrom}},
+			Volumes:          allVolumes,
+			ImagePullSecrets: spec.ImagePullSecrets,
+			Containers:       []corev1.Container{{Name: "devbox", Env: spec.Env, EnvFrom: spec.EnvFrom}},
 		}
 		if err := validatePodSecretAndEnvRefs(ctx, metaReader, catReader, apiReader, namespace, ps, cfg); err != nil {
 			return err
