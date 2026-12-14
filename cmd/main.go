@@ -23,6 +23,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -49,6 +50,7 @@ import (
 	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/internal/platformloader"
 	wswebhook "github.com/scclabs/workspace/internal/webhook"
+	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -93,6 +95,11 @@ func main() {
 	var webhookKubeAPIBurst int
 	var maxConcurrentReconciles int
 	var shardID, shardCount int
+	var harborURL, harborCAFile, harborClusterName, harborProjectPrefix, harborPublicProject string
+	var harborInsecure, harborAllowInsecureHTTP bool
+	var harborStorageQuotaBytes int64
+	var harborRobotTTL, harborRotationGracePeriod time.Duration
+	var harborRotationThreshold float64
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to (e.g. :8443 for HTTPS, :8080 for HTTP, 0 to disable).")
@@ -155,6 +162,28 @@ func main() {
 			"(auto-resolved from POD_INDEX env var if unset).")
 	flag.IntVar(&shardCount, "shard-count", 1,
 		"Total number of shards; tenants are partitioned by fnv32a(workspace) %% shardCount.")
+	flag.StringVar(&harborURL, "harbor-url", "",
+		"Base HTTPS URL of Harbor v2 (empty disables Harbor project and pull-credential provisioning).")
+	flag.StringVar(&harborCAFile, "harbor-ca-file", "",
+		"Optional PEM root CA bundle file appended to system roots when connecting to Harbor.")
+	flag.BoolVar(&harborInsecure, "harbor-insecure", false,
+		"Skip TLS certificate verification when connecting to Harbor.")
+	flag.BoolVar(&harborAllowInsecureHTTP, "harbor-allow-insecure-http", false,
+		"Allow plain http:// Harbor URLs (intended for local development/tests only).")
+	flag.StringVar(&harborClusterName, "harbor-cluster-name", "",
+		"Distinct cluster identifier written into Harbor project owner labels and pull robot names.")
+	flag.StringVar(&harborProjectPrefix, "harbor-project-prefix", harbor.DefaultProjectPrefix,
+		"Optional Harbor project name prefix (empty maps 1:1 with the Kubernetes namespace name).")
+	flag.StringVar(&harborPublicProject, "harbor-public-project", harbor.DefaultPublicProject,
+		"Shared platform public Harbor project granted read-only pull access to tenant pull robots (empty disables).")
+	flag.Int64Var(&harborStorageQuotaBytes, "harbor-storage-quota-bytes", harbor.DefaultStorageQuotaBytes,
+		"Default Harbor project storage quota in bytes (-1 means unlimited).")
+	flag.DurationVar(&harborRobotTTL, "harbor-robot-ttl", harbor.DefaultRobotTTL,
+		"Lifetime of provisioned Harbor pull robot accounts.")
+	flag.DurationVar(&harborRotationGracePeriod, "harbor-rotation-grace-period", harbor.DefaultRotationGracePeriod,
+		"Grace period before retiring a previous Harbor pull robot slot after Secret rotation.")
+	flag.Float64Var(&harborRotationThreshold, "harbor-rotation-threshold", harbor.DefaultRotationThreshold,
+		"Remaining TTL fraction (0 < threshold < 1) triggering proactive dual-slot pull robot rotation.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -386,6 +415,34 @@ func main() {
 				os.Exit(1)
 			}
 		}
+		var harborClient harbor.Provider
+		if strings.TrimSpace(harborURL) != "" {
+			hc, hErr := harbor.NewClient(harbor.Config{
+				URL:                 harborURL,
+				Username:            os.Getenv("HARBOR_USERNAME"),
+				Password:            os.Getenv("HARBOR_PASSWORD"),
+				CAFile:              harborCAFile,
+				Insecure:            harborInsecure,
+				AllowInsecureHTTP:   harborAllowInsecureHTTP,
+				ClusterName:         harborClusterName,
+				ProjectPrefix:       harborProjectPrefix,
+				PublicProject:       harborPublicProject,
+				StorageQuotaBytes:   harborStorageQuotaBytes,
+				RobotTTL:            harborRobotTTL,
+				RotationGracePeriod: harborRotationGracePeriod,
+				RotationThreshold:   harborRotationThreshold,
+			})
+			if hErr != nil {
+				setupLog.Error(hErr, "Failed to initialize Harbor registry client")
+				os.Exit(1)
+			}
+			harborClient = hc
+			setupLog.Info("Initialized Harbor registry client",
+				"url", hc.BaseURL(),
+				"clusterName", harborClusterName,
+				"projectPrefix", harborProjectPrefix,
+				"publicProject", hc.Config().PublicProject)
+		}
 		if enabledControllers[controller.NameWorkspace] {
 			reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
 				Client:                  mgr.GetClient(),
@@ -396,6 +453,7 @@ func main() {
 				Config:                  cfg,
 				Recorder:                mgr.GetEventRecorder("workspace-controller"),
 				Catalog:                 hardwareCatalog,
+				Harbor:                  harborClient,
 				Kueue:                   kueueActive,
 				ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
 				NetworkDisabled:         !enabledControllers[controller.NameNetwork],

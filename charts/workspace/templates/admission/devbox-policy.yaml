@@ -5,6 +5,7 @@
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- $cniPrefixesCEL := include "workspace.cniAnnotationPrefixesCEL" . }}
 {{- $blockedSecretsCEL := include "workspace.blockedPodSecretNamesCEL" . }}
+{{- $reservedSecretPrefixesCEL := include "workspace.reservedSecretPrefixesCEL" . }}
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
@@ -188,9 +189,9 @@ spec:
   - expression: >-
       !has(dyn(object.spec).extraVolumes) || dyn(object.spec).extraVolumes.all(v,
         !has(v.hostPath) &&
-        !(has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || v.secret.secretName.endsWith('-webhook-server-cert') || v.secret.secretName.endsWith('-metrics-server-cert'))) &&
+        !(has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || v.secret.secretName.endsWith('-webhook-server-cert') || v.secret.secretName.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) &&
         !(has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
-          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || s.secret.name.endsWith('-webhook-server-cert') || s.secret.name.endsWith('-metrics-server-cert')))))
+          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || s.secret.name.endsWith('-webhook-server-cert') || s.secret.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))
     message: "DevBox spec.extraVolumes cannot use hostPath or reference reserved/platform certificate Secrets"
     reason: Forbidden
   {{- if $overlayNRI }}

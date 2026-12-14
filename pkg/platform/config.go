@@ -443,6 +443,9 @@ type SecurityConfig struct {
 	// ReservedSecretNames lists exact Secret names protected from tenant Pod mounting/env access
 	// and forbidden as sharedResources.secrets targets (defaults to empty in zero-coupling Core mode).
 	ReservedSecretNames []string `json:"reservedSecretNames,omitempty"`
+	// ReservedSecretPrefixes lists Secret name prefixes (e.g. "devbox-commit-") protected from
+	// tenant Secret mutations, Pod mounting/env/imagePullSecrets access, and sharedResources.secrets targets.
+	ReservedSecretPrefixes []string `json:"reservedSecretPrefixes,omitempty"`
 	// ExemptNamespaceSuffixes lists optional companion namespace suffixes (e.g. "-build")
 	// reserved from Workspace claiming and exempted from tenant workload mutation.
 	ExemptNamespaceSuffixes []string `json:"exemptNamespaceSuffixes,omitempty"`
@@ -1329,7 +1332,7 @@ func validateAllConfigSections(c *Config) error {
 		return err
 	}
 	if err := validateSharedResources(
-		&c.SharedResources, c.Security.ReservedSecretNames, c.Storage.CSIConfigMasks,
+		&c.SharedResources, c.Security.ReservedSecretNames, c.Security.ReservedSecretPrefixes, c.Storage.CSIConfigMasks,
 	); err != nil {
 		return err
 	}

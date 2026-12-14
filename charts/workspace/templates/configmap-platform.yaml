@@ -30,6 +30,9 @@
 {{-   $_ := set $defaults "storage" (dict "csiConfigMasks" (list (dict "provisioner" "csi.juicefs.com" "storageClassPrefix" "shared-juice" "configMapName" "workspace-jfs-mask" "mountSubPath" ".config" "maskFileName" "empty"))) }}
 {{- end }}
 {{- $effectiveCfg := mergeOverwrite (deepCopy $defaults) (deepCopy $userCfg) }}
+{{- $registryEnabled := eq (include "workspace.registryEnabled" .) "true" }}
+{{- $reservedSecNames := (include "workspace.reservedSecretNamesData" . | fromJson).items }}
+{{- $reservedSecPrefixes := (include "workspace.reservedSecretPrefixesData" . | fromJson).items }}
 {{- $autoBlocked := list }}
 {{- if $webhookEnabled }}
 {{-   $autoBlocked = append $autoBlocked (include "workspace.webhookCertSecretName" .) }}
@@ -37,11 +40,26 @@
 {{- if $metricsCertEnabled }}
 {{-   $autoBlocked = append $autoBlocked (include "workspace.metricsCertSecretName" .) }}
 {{- end }}
+{{- if $registryEnabled }}
+{{-   $autoBlocked = append $autoBlocked "imgbuild-registry-pull" }}
+{{- end }}
 {{- $sec := $effectiveCfg.security | default dict }}
 {{- $userBlocked := $sec.blockedSharedSecretNames | default list }}
 {{- $mergedBlocked := concat $autoBlocked $userBlocked | uniq }}
 {{- if gt (len $mergedBlocked) 0 }}
 {{-   $_ := set $sec "blockedSharedSecretNames" $mergedBlocked }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
+{{- $userReservedNames := $sec.reservedSecretNames | default list }}
+{{- $mergedReservedNames := concat $reservedSecNames $userReservedNames | uniq }}
+{{- if gt (len $mergedReservedNames) 0 }}
+{{-   $_ := set $sec "reservedSecretNames" $mergedReservedNames }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
+{{- $userReservedPrefixes := $sec.reservedSecretPrefixes | default list }}
+{{- $mergedReservedPrefixes := concat $reservedSecPrefixes $userReservedPrefixes | uniq }}
+{{- if gt (len $mergedReservedPrefixes) 0 }}
+{{-   $_ := set $sec "reservedSecretPrefixes" $mergedReservedPrefixes }}
 {{-   $_ := set $effectiveCfg "security" $sec }}
 {{- end }}
 apiVersion: v1

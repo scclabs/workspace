@@ -409,7 +409,62 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		unsuspend := &batchv1.Job{}
 		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperJob), unsuspend)).To(Succeed())
 		unsuspend.Spec.Suspend = new(false)
+		unsuspend.Spec.Template.Spec.NodeSelector = map[string]string{"workspace.scclabs.dev/pool": "cpu-ondemand"}
+		unsuspend.Spec.Template.Spec.Tolerations = []corev1.Toleration{{
+			Key:      "workspace.scclabs.dev/pool",
+			Operator: corev1.TolerationOpEqual,
+			Value:    "cpu-ondemand",
+			Effect:   corev1.TaintEffectNoSchedule,
+		}}
 		Expect(kueueCli.Update(ctx, unsuspend)).To(Succeed())
+
+		// Even Kueue cannot mutate containers/volumes on a protected helper Job.
+		kueueTamper := &batchv1.Job{}
+		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperJob), kueueTamper)).To(Succeed())
+		kueueTamper.Spec.Template.Spec.Containers[0].Image = "evil:latest"
+		Expect(kueueCli.Update(ctx, kueueTamper)).To(Satisfy(apierrors.IsForbidden))
+
+		// Tenants cannot mutate helper Job scheduling or spec at all.
+		tenantTamper := &batchv1.Job{}
+		Expect(tenantCli.Get(ctx, client.ObjectKeyFromObject(helperJob), tenantTamper)).To(Succeed())
+		tenantTamper.Spec.Template.Spec.NodeSelector = map[string]string{"workspace.scclabs.dev/pool": "other"}
+		Expect(tenantCli.Update(ctx, tenantTamper)).To(Satisfy(apierrors.IsForbidden))
+
+		// Helper Pod spawned by job-controller mounting reserved commit/pull Secrets
+		// can be ungated by Kueue TAS while tenants cannot create or tamper with it.
+		jobCtrlCli := clientAsUser("system:serviceaccount:kube-system:job-controller")
+		helperPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "commit-build-pod",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"devbox.scclabs.dev/workload-role": "helper",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1",
+					Kind:       "Job",
+					Name:       helperJob.Name,
+					UID:        helperJob.UID,
+					Controller: new(true),
+				}},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy:   corev1.RestartPolicyNever,
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:      []corev1.Container{{Name: "commit", Image: "ubuntu"}},
+				Volumes: []corev1.Volume{
+					{Name: "registry", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "devbox-commit-deadbeef-auth"}}},
+					{Name: "pull-registry", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "imgbuild-registry-pull"}}},
+				},
+			},
+		}
+		Expect(tenantCli.Create(ctx, helperPod.DeepCopy())).To(Satisfy(apierrors.IsForbidden))
+		Expect(jobCtrlCli.Create(ctx, helperPod)).To(Succeed())
+
+		ungatePod := &corev1.Pod{}
+		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperPod), ungatePod)).To(Succeed())
+		ungatePod.Spec.SchedulingGates = nil
+		Expect(kueueCli.Update(ctx, ungatePod)).To(Succeed())
 	})
 
 	It("hardens DevBox CR admission via devbox-hardening-policy", func() {

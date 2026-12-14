@@ -36,6 +36,8 @@ admissionPolicy:
     - imgbuild-registry-pull
     - observability-credentials
     - observability-grafana-login
+  reservedSecretPrefixes:
+    - devbox-commit-
   trustedServiceAccountPrefixes:
     - "system:serviceaccount:devbox-system:"
     - "system:serviceaccount:imgbuild-system:"
@@ -70,3 +72,5 @@ platform:
         - imgbuild-registry-pull
         - observability-credentials
         - observability-grafana-login
+      reservedSecretPrefixes:
+        - devbox-commit-

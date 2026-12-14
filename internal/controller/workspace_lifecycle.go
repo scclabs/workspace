@@ -558,6 +558,10 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		return err
 	}
 
+	if err := r.finalizeRegistry(ctx, ws, ns, cur, nsOwned); err != nil {
+		return err
+	}
+
 	if adopted {
 		if err := r.finalizeAdoptedWorkspace(ctx, ws, ns, cur); err != nil {
 			return err
@@ -612,10 +616,12 @@ func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
 }
 
 type reconcileStageResult struct {
-	proxyProfile string
-	netReady     bool
-	quotaReady   bool
-	queueReady   bool
+	proxyProfile   string
+	netReady       bool
+	quotaReady     bool
+	queueReady     bool
+	registryReady  bool
+	nextRegistryAt time.Time
 }
 
 func (r *WorkspaceReconciler) reconcileSharedStageIfNeeded(
@@ -713,11 +719,29 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, ttlRequeue, stageRes, err
 	}
 
+	var regRequeue time.Duration
+	if prev != nil && prev.lastRegistryReady && prev.digests.registry == digests.registry &&
+		(prev.nextRegistryAt.IsZero() || r.now().Before(prev.nextRegistryAt)) {
+		stageRes.registryReady = prev.lastRegistryReady
+		stageRes.nextRegistryAt = prev.nextRegistryAt
+		if !prev.nextRegistryAt.IsZero() {
+			regRequeue = prev.nextRegistryAt.Sub(r.now())
+		}
+	} else {
+		stageRes.registryReady, regRequeue, err = r.reconcileRegistryStage(ctx, ws, orig, curNS, ns)
+		if err != nil {
+			return false, effectiveSuspend, ttlRequeue, stageRes, err
+		}
+		if regRequeue > 0 {
+			stageRes.nextRegistryAt = r.now().Add(regRequeue)
+		}
+	}
+
 	rbRequeue, err := r.reconcileRoleBindingLifecycle(ctx, ws, ns, accessFrozen)
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, stageRes, err
 	}
-	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, queueRequeue, rbRequeue)
+	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, queueRequeue, regRequeue, rbRequeue)
 
 	if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, map[string]string{
 		naming.LabelEgressProxyProfile: stageRes.proxyProfile,
@@ -725,7 +749,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, requeueAfter, stageRes, fmt.Errorf("patch namespace %s stage labels: %w", ns, err)
 	}
 
-	allReady := stageRes.netReady && stageRes.quotaReady && stageRes.queueReady
+	allReady := stageRes.netReady && stageRes.quotaReady && stageRes.queueReady && stageRes.registryReady
 	metrics.ObserveWorkspace(ws.Name, allReady, workspaceReservedByFamily(ws))
 	return allReady, effectiveSuspend, requeueAfter, stageRes, nil
 }

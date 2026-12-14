@@ -55,6 +55,7 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/internal/platformloader"
+	"github.com/scclabs/workspace/pkg/harbor"
 	"github.com/scclabs/workspace/pkg/metrics"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -94,28 +95,32 @@ const (
 )
 
 type workspaceStageDigests struct {
-	network uint64
-	quota   uint64
-	queue   uint64
-	shared  uint64
+	network  uint64
+	quota    uint64
+	queue    uint64
+	shared   uint64
+	registry uint64
 }
 
 type workspaceSyncState struct {
-	synced         bool
-	needsFull      bool
-	statusOnly     bool
-	configGen      uint64
-	cfgHash        uint64
-	catalogHash    string
-	suspended      bool
-	frozen         bool
-	generation     int64
-	namespace      string
-	digests        workspaceStageDigests
-	lastProxyProf  string
-	lastNetReady   bool
-	lastQuotaReady bool
-	lastQueueReady bool
+	synced            bool
+	needsFull         bool
+	statusOnly        bool
+	configGen         uint64
+	cfgHash           uint64
+	catalogHash       string
+	suspended         bool
+	frozen            bool
+	generation        int64
+	namespace         string
+	rotateNonce       string
+	nextRegistryAt    time.Time
+	digests           workspaceStageDigests
+	lastProxyProf     string
+	lastNetReady      bool
+	lastQuotaReady    bool
+	lastQueueReady    bool
+	lastRegistryReady bool
 }
 
 // WorkspaceReconciler manages the Workspace Namespace lifecycle, security
@@ -133,6 +138,8 @@ type WorkspaceReconciler struct {
 	Recorder   events.EventRecorder
 	// Catalog optionally supplies the lock-free hardware snapshot published by CohortProjectionReconciler.
 	Catalog *ClusterHardwareCatalog
+	// Harbor optionally supplies the Harbor v2 client when --harbor-url is configured.
+	Harbor harbor.Provider
 	// Kueue is false when the cluster serves no Kueue v1beta2 API or --enable-kueue=false.
 	Kueue bool
 	// ResourcePoolEnabled mirrors --enable-resourcepool-controller.
@@ -314,8 +321,7 @@ func (r *WorkspaceReconciler) recordFullSync(
 	catHash string,
 	suspended, frozen bool,
 	digests workspaceStageDigests,
-	proxyProfile string,
-	netReady, quotaReady, queueReady bool,
+	stageRes reconcileStageResult,
 ) {
 	if ws == nil {
 		return
@@ -325,21 +331,24 @@ func (r *WorkspaceReconciler) recordFullSync(
 		r.syncState = map[string]workspaceSyncState{}
 	}
 	r.syncState[ws.Name] = workspaceSyncState{
-		synced:         true,
-		needsFull:      false,
-		statusOnly:     false,
-		configGen:      cfgGen,
-		cfgHash:        cfgHash,
-		catalogHash:    catHash,
-		suspended:      suspended,
-		frozen:         frozen,
-		generation:     ws.Generation,
-		namespace:      ws.Status.Namespace,
-		digests:        digests,
-		lastProxyProf:  proxyProfile,
-		lastNetReady:   netReady,
-		lastQuotaReady: quotaReady,
-		lastQueueReady: queueReady,
+		synced:            true,
+		needsFull:         false,
+		statusOnly:        false,
+		configGen:         cfgGen,
+		cfgHash:           cfgHash,
+		catalogHash:       catHash,
+		suspended:         suspended,
+		frozen:            frozen,
+		generation:        ws.Generation,
+		namespace:         ws.Status.Namespace,
+		rotateNonce:       strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt]),
+		nextRegistryAt:    stageRes.nextRegistryAt,
+		digests:           digests,
+		lastProxyProf:     stageRes.proxyProfile,
+		lastNetReady:      stageRes.netReady,
+		lastQuotaReady:    stageRes.quotaReady,
+		lastQueueReady:    stageRes.queueReady,
+		lastRegistryReady: stageRes.registryReady,
 	}
 	r.stateMu.Unlock()
 }
@@ -360,7 +369,7 @@ func hashStageInput(v any) uint64 {
 	return h.Sum64()
 }
 
-func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHash string, effectiveSuspend bool) workspaceStageDigests {
+func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHash string, effectiveSuspend, harborEnabled bool) workspaceStageDigests {
 	var netHash, sharedHash, quotaDefaultHash uint64
 	var gpuRes []string
 	if cfg != nil {
@@ -396,6 +405,11 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			Adopt      bool
 			SharedHash uint64
 		}{ws.Spec.SyncSharedResources, ws.Spec.AdoptExistingNamespace, sharedHash}),
+		registry: hashStageInput(struct {
+			Reg           *v1.WorkspaceRegistrySpec
+			RotateNonce   string
+			HarborEnabled bool
+		}{ws.Spec.Registry, strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt]), harborEnabled}),
 	}
 }
 
@@ -459,6 +473,8 @@ func (r *WorkspaceReconciler) canRunUsageFastPath(
 		prev.catalogHash == catHash &&
 		prev.suspended == effectiveSuspend &&
 		prev.frozen == accessFrozen &&
+		prev.rotateNonce == strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt]) &&
+		(prev.nextRegistryAt.IsZero() || r.now().Before(prev.nextRegistryAt)) &&
 		r.Kueue && !r.QueueDisabled && ws.Spec.Compute != nil
 }
 
@@ -487,7 +503,7 @@ func (r *WorkspaceReconciler) finalizeWorkspaceStatus(
 	}
 	reason := "StageNotReady"
 	msg := "one or more workspace stages are not ready"
-	for _, ct := range []string{v1.ConditionNetwork, v1.ConditionQuota, v1.ConditionQueues} {
+	for _, ct := range []string{v1.ConditionNetwork, v1.ConditionQuota, v1.ConditionQueues, v1.ConditionRegistry} {
 		if c := meta.FindStatusCondition(ws.Status.Conditions, ct); c != nil && c.Status == metav1.ConditionFalse {
 			reason = c.Reason
 			msg = c.Message
@@ -562,7 +578,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{RequeueAfter: ttlRequeue}, nil
 	}
 
-	digests := computeWorkspaceStageDigests(ws, cfg, catHash, effectiveSuspend)
+	digests := computeWorkspaceStageDigests(ws, cfg, catHash, effectiveSuspend, !harbor.IsNil(r.Harbor))
 	var prevPtr *workspaceSyncState
 	if r.stageShortCircuitEnabled() && hasPrev && prevState.synced && !prevState.needsFull &&
 		prevState.generation == ws.Generation &&
@@ -580,10 +596,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	ws.Status.ObservedGeneration = ws.Generation
-	r.recordFullSync(
-		ws, cfgGen, cfgHash, catHash, effectiveSuspend, accessFrozen,
-		digests, stageRes.proxyProfile, stageRes.netReady, stageRes.quotaReady, stageRes.queueReady,
-	)
+	r.recordFullSync(ws, cfgGen, cfgHash, catHash, effectiveSuspend, accessFrozen, digests, stageRes)
 
 	r.finalizeWorkspaceStatus(ws, orig, ns, allReady, effectiveSuspend)
 	if err := patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status); err != nil {
@@ -1018,12 +1031,18 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&v1.Workspace{}, builder.WithPredicates(workspaceShardPredicate(r.ShardID, r.ShardCount), specOrDeletionPredicate)).
+		For(&v1.Workspace{}, builder.WithPredicates(
+			workspaceShardPredicate(r.ShardID, r.ShardCount),
+			predicate.Or(specOrDeletionPredicate, rotateRegistryAnnotationChangedPredicate()),
+		)).
 		Watches(&corev1.Namespace{}, byWorkspaceChild, managed).
 		Watches(&v1.WorkspaceTemplate{}, templateCreated, builder.WithPredicates(templateCreateOnly)).
 		Watches(&corev1.ServiceAccount{}, allWorkspacesFull, builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
 		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS))).
 		Watches(&rbacv1.RoleBinding{}, byWorkspaceChild, builder.WithPredicates(roleBindingWatchPredicate()))
+	if !harbor.IsNil(r.Harbor) {
+		b = b.Watches(&corev1.Secret{}, byWorkspaceChild, builder.WithPredicates(registryPullSecretWatchPredicate()))
+	}
 	if !r.NetworkDisabled {
 		b = b.Watches(&networkingv1.NetworkPolicy{}, byWorkspaceChild, builder.WithPredicates(networkPolicyWatchPredicate()))
 	}

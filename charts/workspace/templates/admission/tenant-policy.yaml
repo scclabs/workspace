@@ -8,6 +8,8 @@
 {{- $cniPrefixesCEL := include "workspace.cniAnnotationPrefixesCEL" . }}
 {{- $forbiddenCNICEL := include "workspace.forbiddenCNIAnnotationsCEL" . }}
 {{- $blockedSecretsCEL := include "workspace.blockedPodSecretNamesCEL" . }}
+{{- $platformCertSecretsCEL := include "workspace.platformCertSecretNamesCEL" . }}
+{{- $reservedSecretPrefixesCEL := include "workspace.reservedSecretPrefixesCEL" . }}
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $kueueEnabled := eq (include "workspace.kueueEnabled" .) "true" }}
@@ -292,20 +294,20 @@ spec:
   - name: hasBlockedSecretRef
     expression: >-
       (has(object.spec.volumes) && object.spec.volumes.exists(v,
-        (has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || v.secret.secretName.endsWith('-webhook-server-cert') || v.secret.secretName.endsWith('-metrics-server-cert'))) ||
+        (has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || v.secret.secretName.endsWith('-webhook-server-cert') || v.secret.secretName.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) ||
         (has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
-          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || s.secret.name.endsWith('-webhook-server-cert') || s.secret.name.endsWith('-metrics-server-cert')))))) ||
+          has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || s.secret.name.endsWith('-webhook-server-cert') || s.secret.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) ||
       (has(object.spec.imagePullSecrets) && object.spec.imagePullSecrets.exists(ips,
-        has(ips.name) && (ips.name in [{{ $blockedSecretsCEL }}] || ips.name.endsWith('-webhook-server-cert') || ips.name.endsWith('-metrics-server-cert')))) ||
+        has(ips.name) && (ips.name in [{{ $platformCertSecretsCEL }}] || ips.name.endsWith('-webhook-server-cert') || ips.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ips.name.startsWith(p)){{- end }}))) ||
       object.spec.containers.exists(c,
-        (has(c.env) && c.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert')))) ||
-        (has(c.envFrom) && c.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert'))))) ||
+        (has(c.env) && c.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
+        (has(c.envFrom) && c.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})))) ||
       (has(object.spec.initContainers) && object.spec.initContainers.exists(ic,
-        (has(ic.env) && ic.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert')))) ||
-        (has(ic.envFrom) && ic.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert')))))) ||
+        (has(ic.env) && ic.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
+        (has(ic.envFrom) && ic.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }}))))) ||
       (has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.exists(ec,
-        (has(ec.env) && ec.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert')))) ||
-        (has(ec.envFrom) && ec.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert'))))))
+        (has(ec.env) && ec.env.exists(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) && (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || e.valueFrom.secretKeyRef.name.endsWith('-webhook-server-cert') || e.valueFrom.secretKeyRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }}))) ||
+        (has(ec.envFrom) && ec.envFrom.exists(ef, has(ef.secretRef) && has(ef.secretRef.name) && (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || ef.secretRef.name.endsWith('-webhook-server-cert') || ef.secretRef.name.endsWith('-metrics-server-cert'){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})))))
   validations:
   - expression: "!has(request.subResource) || request.subResource != 'resize'"
     message: "In-place Pod vertical resize (pods/resize) is forbidden in Workspace namespaces; recreate the workload with the desired InstanceType or resource requests"
@@ -328,7 +330,7 @@ spec:
   - expression: "!variables.isCreate || variables.instanceTypeOptional || !has(object.spec.resources)"
     message: "Pod-level spec.resources is forbidden in Strict InstanceType Workspaces; resources are managed via workspace.scclabs.dev/instance-type"
     reason: Forbidden
-  - expression: "variables.isVerifiedPlatformPod || !variables.hasBlockedSecretRef"
+  - expression: "variables.isVerifiedPlatformPod || variables.isProtectedPod || !variables.hasBlockedSecretRef"
     message: "Tenant Pods may not mount or reference reserved or platform certificate Secrets"
     reason: Forbidden
   {{- if $kueueEnabled }}

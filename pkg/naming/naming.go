@@ -208,6 +208,26 @@ const (
 	// AnnotationHasSharedResources records on a Workspace Namespace that shared platform
 	// ConfigMaps or Secrets have been synced so stale copies are pruned when removed.
 	AnnotationHasSharedResources = "workspace.scclabs.dev/has-shared-resources"
+	// AnnotationRotateRegistryAt on a Workspace triggers an immediate dual-slot rotation
+	// of the managed Harbor pull robot credential whenever its value changes.
+	AnnotationRotateRegistryAt = "workspace.scclabs.dev/rotate-registry-at"
+
+	// Harbor robot dual-slot rotation metadata annotations on the managed pull Secret.
+	AnnotationRobotSlot         = "workspace.scclabs.dev/robot-slot"
+	AnnotationRobotName         = "workspace.scclabs.dev/robot-name"
+	AnnotationRobotID           = "workspace.scclabs.dev/robot-id"
+	AnnotationRobotExpiresAt    = "workspace.scclabs.dev/robot-expires-at"
+	AnnotationRobotPrevID       = "workspace.scclabs.dev/robot-prev-id"
+	AnnotationRobotPrevRetireAt = "workspace.scclabs.dev/robot-prev-retire-at"
+
+	// Legacy imgbuild robot annotations read during zero-downtime pull Secret takeover.
+	LegacyManagedByImgbuild           = "imgbuild"
+	LegacyAnnotationRobotSlot         = "imgbuild.scclabs.dev/robot-slot"
+	LegacyAnnotationRobotName         = "imgbuild.scclabs.dev/robot-name"
+	LegacyAnnotationRobotID           = "imgbuild.scclabs.dev/robot-id"
+	LegacyAnnotationRobotExpiresAt    = "imgbuild.scclabs.dev/robot-expires-at"
+	LegacyAnnotationRobotPrevID       = "imgbuild.scclabs.dev/robot-prev-id"
+	LegacyAnnotationRobotPrevRetireAt = "imgbuild.scclabs.dev/robot-prev-retire-at"
 
 	// FinalizerWorkspace protects Workspace teardown until owned ClusterQueues and namespaces are deleted.
 	FinalizerWorkspace = "workspace.scclabs.dev/workspace"
@@ -239,6 +259,7 @@ const (
 	ClusterRoleWorkspaceView         = "workspace-view"
 	ClusterRolePlatformClient        = "workspace-platform-client"
 	RoleAccountsIssuer               = "workspace-accounts-issuer"
+	DefaultRegistryPullSecretName    = "imgbuild-registry-pull"
 )
 
 // Namespace is the target namespace of a Workspace.

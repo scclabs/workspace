@@ -73,6 +73,9 @@ type WorkspaceTemplateDefaults struct {
 	// lifecycle presets expiry freeze and grace-period defaults.
 	// +optional
 	Lifecycle *WorkspaceLifecycleSpec `json:"lifecycle,omitempty"`
+	// registry presets optional Harbor project and read-only pull Secret defaults.
+	// +optional
+	Registry *WorkspaceRegistrySpec `json:"registry,omitempty"`
 }
 
 // WorkspaceTemplateSpec defines the desired state of WorkspaceTemplate.
