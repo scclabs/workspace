@@ -44,7 +44,7 @@ jobs:
       - name: Run unit, envtest, VAP CEL, and chart tests with -race
         run: |
           make setup-envtest
-          KUBEBUILDER_ASSETS="$(./bin/setup-envtest use "$(go list -m -f '{{.Version}}' k8s.io/api | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')" --bin-dir ./bin -p path)" \
+          KUBEBUILDER_ASSETS="$(./bin/setup-envtest use "$(go list -m -f '{{.Version}}' k8s.io/api | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')" --bin-dir "$(pwd)/bin" -p path)" \
             go test -race -count=1 $(go list ./... | grep -v /e2e)
 
       - name: Run Helm lint and 14-gate consistency verification
