@@ -135,7 +135,7 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 	}
 
 	roceApplied, err := r.applyNetworkPolicies(
-		ctx, ws, cfg, ns, netSpec, mode, profiles.PortScoped,
+		ctx, ws, cfg, ns, netSpec, mode, profiles.PortScoped, profiles.ProfileCIDRs,
 		isolateEastWest, rocePolicyFor, applyNative, applyCilium, ciliumAvailable, mnpAvailable,
 	)
 	if err != nil {
@@ -154,6 +154,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 	netSpec v1.WorkspaceNetworkSpec,
 	mode v1.EgressMode,
 	portScoped []profilePortCIDR,
+	profileCIDRs []string,
 	isolateEastWest bool,
 	rocePolicyFor string,
 	applyNative, applyCilium, ciliumAvailable, mnpAvailable bool,
@@ -162,7 +163,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 	tightenOnly := ws.Spec.AdoptExistingNamespace
 
 	if applyNative {
-		np := buildNetworkPolicy(netSpec, cfg, ns, naming.NamespaceNetworkPolicyName, labels, ws.Name, tightenOnly)
+		np := buildNetworkPolicy(netSpec, cfg, ns, labels, ws.Name, tightenOnly, profileCIDRs...)
 		if np == nil {
 			if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
 				ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceNetworkPolicyName, Namespace: ns},
@@ -171,7 +172,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 			}
 		} else {
 			if mode == v1.EgressModeAllowlist {
-				applyProfilePortRulesToNetworkPolicy(np, portScoped, effectiveAllowlistDenyPrefixes(netSpec, cfg))
+				applyProfilePortRulesToNetworkPolicy(np, portScoped, effectiveProfileDenyPrefixes(netSpec, cfg))
 			}
 			if _, err := applyIfChanged(ctx, r.Client, np); err != nil {
 				return false, fmt.Errorf("apply NetworkPolicy: %w", err)
@@ -188,7 +189,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 	}
 
 	if applyCilium {
-		cnp := buildCiliumNetworkPolicy(netSpec, cfg, ns, naming.NamespaceCiliumNetworkPolicyName, labels, ws.Name)
+		cnp := buildCiliumNetworkPolicy(netSpec, cfg, ns, labels, ws.Name, profileCIDRs...)
 		if mode == v1.EgressModeAllowlist {
 			applyProfilePortRulesToCilium(cnp, portScoped)
 		}

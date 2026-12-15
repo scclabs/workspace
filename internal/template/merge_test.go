@@ -43,6 +43,7 @@ func fullDefaults(t *testing.T) *v1.WorkspaceTemplateDefaults {
 			IsolateCrossWorkspace: new(true),
 			EgressMode:            v1.EgressModeAllowlist,
 			EgressAllowDomains:    []string{"pypi.org", "huggingface.co"},
+			AllowKubeAPIServer:    new(true),
 			GatewayAccessMode:     "Shared",
 		},
 		Quota: &v1.WorkspaceQuota{
@@ -188,6 +189,7 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 			IsolateCrossWorkspace: new(false),
 			EgressMode:            v1.EgressModeDenyAll,
 			EgressAllowCIDRs:      []string{"10.0.0.0/8"},
+			AllowKubeAPIServer:    new(false),
 		},
 		Quota: &v1.WorkspaceQuota{
 			MaxPods: 10,
@@ -220,6 +222,9 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 
 	if *got.Network.IsolateCrossWorkspace {
 		t.Errorf("IsolateCrossWorkspace = true, want explicit false")
+	}
+	if got.Network.AllowKubeAPIServer == nil || *got.Network.AllowKubeAPIServer {
+		t.Errorf("AllowKubeAPIServer = %v, want explicit false", got.Network.AllowKubeAPIServer)
 	}
 	if got.Network.EgressMode != v1.EgressModeDenyAll {
 		t.Errorf("EgressMode = %q, want DenyAll", got.Network.EgressMode)

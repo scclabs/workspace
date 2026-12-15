@@ -279,7 +279,14 @@ network:
     - "100.100.100.200/32"
     - "fd00:ec2::254/128"
     - "fe80::/10"
-  intranetCIDRs: []               # 可选：全局封禁的私网 CIDR（{cidr, except}，支持 IPv4/IPv6）
+  intranetCIDRs:                  # 缺省封禁 RFC1918 + fc00::/7 全端口，以及 100.64.0.0/10 高危端口（仅 Cilium 支持按端口拒绝）；显式设 [] 可关闭
+    - cidr: "10.0.0.0/8"          # 平台级 allowedEgressCIDRs、ingress.cidrs 与已引用 egressProfiles 的子网会自动并入 except
+    - cidr: "172.16.0.0/12"
+    - cidr: "192.168.0.0/16"
+    - cidr: "fc00::/7"
+    - cidr: "100.64.0.0/10"
+      ports: ["22", "23", "10250", "10255"]
+  defaultAllowKubeAPIServer: false # 默认 false（最小权限）；设为 true 时非 DenyAll 模式默认放行 kube-apiserver TCP 443/6443
   clusterCIDRs: []                # 可选：从原生 NetworkPolicy 放行中排除的集群 Pod/Cluster CIDR
   nodeCIDRs: []                   # 可选：集群节点 CIDR，配合 deniedNodePorts 封禁管理端口
   nodeIPs: []                     # 可选：原生 NetworkPolicy 兜底放行的节点 IP（API/Ingress 端口）

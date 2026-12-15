@@ -636,7 +636,7 @@ func isCiliumEnabledInConfig(cfg *platform.Config) bool {
 	case platform.NetworkEngineCilium, platform.NetworkEngineDual:
 		return true
 	}
-	if len(cfg.Network.IntranetCIDRs) > 0 {
+	if cfg.HasExplicitIntranetCIDRs() {
 		return true
 	}
 	for _, p := range cfg.Network.EgressProfiles {

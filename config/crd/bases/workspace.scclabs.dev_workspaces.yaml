@@ -411,6 +411,12 @@ spec:
                   network optionally configures isolation, egress, and gateway access.
                   Nil disables network policy projection for this workspace.
                 properties:
+                  allowKubeAPIServer:
+                    description: |-
+                      allowKubeAPIServer permits workspace pods to reach the cluster Kubernetes API
+                      server (kube-apiserver entity on TCP 443 and 6443) when egressMode is not DenyAll.
+                      Defaults to platform network.defaultAllowKubeAPIServer (false) when omitted.
+                    type: boolean
                   egressAllowCIDRs:
                     description: egressAllowCIDRs lists outbound IP/CIDR allowlist
                       entries (applied when egressMode is Allowlist).
@@ -495,6 +501,10 @@ spec:
                     ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) ==
                     0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains)
                     == 0))
+                - message: allowKubeAPIServer must not be true when egressMode is
+                    DenyAll
+                  rule: (!has(self.egressMode) || self.egressMode != 'DenyAll') ||
+                    !has(self.allowKubeAPIServer) || !self.allowKubeAPIServer
                 - message: egressAllowNamespaces must not include reserved system
                     namespaces
                   rule: '!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns,
