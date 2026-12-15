@@ -36,7 +36,12 @@ jobs:
       - name: Verify generated manifests and formatting are clean
         run: |
           make manifests generate fmt vet
-          git diff --exit-code
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Working tree has uncommitted/untracked changes after make manifests generate fmt vet:" >&2
+            git status --short >&2
+            git diff >&2
+            exit 1
+          fi
 
       - name: Run golangci-lint
         run: make lint
@@ -47,7 +52,7 @@ jobs:
           KUBEBUILDER_ASSETS="$(./bin/setup-envtest use "$(go list -m -f '{{.Version}}' k8s.io/api | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')" --bin-dir "$(pwd)/bin" -p path)" \
             go test -race -count=1 $(go list ./... | grep -v /e2e)
 
-      - name: Run Helm lint and 14-gate consistency verification
+      - name: Run Helm lint and 20-gate consistency verification
         run: |
           make helm-lint
           make verify-consistency

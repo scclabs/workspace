@@ -246,9 +246,13 @@ func (s *Service) ComputeDryRun(ctx context.Context, opts DryRunOptions) (*DryRu
 	createOpts := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
 	report := &DryRunReport{File: path, DryRun: true, Resources: make([]DryRunResourceResult, 0, len(docs))}
 	for _, submitted := range docs {
+		displayName := submitted.GetName()
+		if displayName == "" && submitted.GetGenerateName() != "" {
+			displayName = submitted.GetGenerateName() + "<generated>"
+		}
 		result := DryRunResourceResult{
 			Kind:      submitted.GetKind(),
-			Name:      submitted.GetName(),
+			Name:      displayName,
 			Namespace: submitted.GetNamespace(),
 		}
 		gvr, clusterScoped, mapErr := s.resolveDryRunMapping(mapper, submitted.GroupVersionKind())
@@ -275,16 +279,14 @@ func (s *Service) ComputeDryRun(ctx context.Context, opts DryRunOptions) (*DryRu
 			continue
 		}
 		result.Accepted = true
+		if mutated != nil && mutated.GetName() != "" {
+			result.Name = mutated.GetName()
+		}
 		result.Changes = diffObjects(original, mutated)
 		report.Accepted++
 		report.Resources = append(report.Resources, result)
 	}
 	return report, nil
-}
-
-// readManifestDocuments parses a multi-document YAML/JSON stream using the offline scope fallback.
-func readManifestDocuments(path, namespace string) ([]*unstructured.Unstructured, error) {
-	return readManifestDocumentsWithScope(path, namespace, nil)
 }
 
 func readManifestDocumentsWithScope(
@@ -393,7 +395,7 @@ func dryRunHints(text string) []string {
 	add("security-policy", "The security ValidatingAdmissionPolicy rejected this Pod: run as non-root with no privilege escalation and drop capabilities")
 	add("pod-security", "Pod Security Admission rejected this Pod: match the namespace pod-security.kubernetes.io/enforce level")
 	add("resourcequota", "The namespace ResourceQuota would be exceeded: check `kubectl ws status <workspace>` quota usage")
-	add("expired", "The Workspace or its credentials expired: extend spec.expiresAt or re-issue credentials via `kubectl ws status <workspace>`")
+	add("expired", "The Workspace or its credentials expired: extend spec.expiresAt or re-issue credentials via `kubectl ws access kubeconfig`")
 	if len(hints) == 0 {
 		hints = append(hints, "Inspect the full admission chain with `kubectl ws doctor <workspace>` and the webhook logs in the platform namespace")
 	}

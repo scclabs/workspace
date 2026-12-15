@@ -151,9 +151,13 @@ func (s *Service) renderWorkspaceRegistry(ws *v1.Workspace) {
 		if reg.StorageUsedBytes != nil {
 			used = fmt.Sprintf("%dB", *reg.StorageUsedBytes)
 		}
-		quota := "unlimited"
-		if reg.StorageQuotaBytes != nil && *reg.StorageQuotaBytes > 0 {
-			quota = fmt.Sprintf("%dB", *reg.StorageQuotaBytes)
+		quota := "-"
+		if reg.StorageQuotaBytes != nil {
+			if *reg.StorageQuotaBytes < 0 {
+				quota = "unlimited"
+			} else {
+				quota = fmt.Sprintf("%dB", *reg.StorageQuotaBytes)
+			}
 		}
 		_, _ = fmt.Fprintf(out, "  Storage:      %s / %s\n", used, quota)
 	}
@@ -166,7 +170,11 @@ func (s *Service) fetchWorkspaceQuotaAndAccess(
 	ctx context.Context,
 	ws *v1.Workspace,
 ) (*corev1.ResourceQuota, []access.SubjectRecord) {
-	targetNS := workspaceTargetNamespace(ws)
+	prefix := ""
+	if cfg, cfgErr := s.loadPlatformConfig(ctx); cfgErr == nil && cfg != nil {
+		prefix = cfg.NamespacePrefix
+	}
+	targetNS := workspaceTargetNamespaceWithPrefix(ws, prefix)
 
 	var rq *corev1.ResourceQuota
 	if s.Clients != nil && s.Clients.Kube != nil && targetNS != "" {
@@ -194,12 +202,13 @@ func (s *Service) renderWorkspaceQuota(ws *v1.Workspace, rq *corev1.ResourceQuot
 		quotaSpec = *ws.Spec.Quota
 	}
 
-	hasConfigured := hasConfiguredQuotaSpec(quotaSpec) || len(storagePools) > 0 || ws.Spec.Suspend
+	suspended := isWorkspaceEffectivelySuspended(ws)
+	hasConfigured := hasConfiguredQuotaSpec(quotaSpec) || len(storagePools) > 0 || suspended
 	if rq == nil && !hasConfigured {
 		_, _ = fmt.Fprintln(out, "  (not configured)")
 		return
 	}
-	if ws.Spec.Suspend {
+	if suspended {
 		_, _ = fmt.Fprintln(out, "  Suspended:     true")
 	}
 	if len(storagePools) > 0 {
@@ -219,7 +228,8 @@ func (s *Service) renderWorkspaceQuota(ws *v1.Workspace, rq *corev1.ResourceQuot
 
 func hasConfiguredQuotaSpec(q v1.WorkspaceQuota) bool {
 	return q.MaxPods > 0 || q.MaxCPU != nil || q.MaxMemory != nil ||
-		q.MaxGPUs != nil || q.MaxStorage != nil || len(q.StorageClasses) > 0
+		q.MaxGPUs != nil || q.MaxStorage != nil || len(q.StorageClasses) > 0 ||
+		q.LimitRange != nil
 }
 
 func renderResourceQuotaTable(out io.Writer, hard, used corev1.ResourceList) {

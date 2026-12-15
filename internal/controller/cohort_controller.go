@@ -59,9 +59,10 @@ const DefaultCohortDebounce = 250 * time.Millisecond
 // and the cluster root Cohort ("root-gpu-pool").
 type CohortProjectionReconciler struct {
 	client.Client
-	Config   *platformloader.Loader
-	Recorder events.EventRecorder
-	Catalog  *ClusterHardwareCatalog
+	APIReader client.Reader
+	Config    *platformloader.Loader
+	Recorder  events.EventRecorder
+	Catalog   *ClusterHardwareCatalog
 	// PublishCatalogConfigMap publishes the compact HardwareCatalogSnapshot to
 	// ConfigMap/workspace-hardware-catalog in platformNamespace so shard workers
 	// eliminate cluster-wide Node informers (RES-01).
@@ -245,7 +246,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		defaultHotSpare = cfg.DefaultHotSpareNodes
+		defaultHotSpare = cfg.Compute.DefaultHotSpareNodes
 		rdmaCfg = cfg.InstanceTypes.RDMA
 		computeCfg = cfg.Compute
 		rpCfg = cfg.ResourcePool
@@ -447,10 +448,12 @@ func isManagedTopology(topo *unstructured.Unstructured) bool {
 }
 
 func (r *CohortProjectionReconciler) markConflictOnce(conflicts *map[string]bool, active map[string]bool, name string) bool {
-	if active[name] {
-		return false
+	if active != nil {
+		if active[name] {
+			return false
+		}
+		active[name] = true
 	}
-	active[name] = true
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	return *conflicts == nil || !(*conflicts)[name]
@@ -462,6 +465,20 @@ func (r *CohortProjectionReconciler) setActiveConflicts(dst *map[string]bool, ac
 	r.stateMu.Unlock()
 }
 
+func (r *CohortProjectionReconciler) getForConflictCheck(
+	ctx context.Context, key client.ObjectKey, dst client.Object,
+) error {
+	err := r.Get(ctx, key, dst)
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		// SEC-10: The manager cache filters Kueue objects by managed-by=workspace,
+		// so a pre-existing unmanaged Topology/Cohort/WPC returns 404 from cache.
+		// Re-check via uncached APIReader before creating/applying so unmanaged
+		// admin objects are never hijacked or subsequently pruned.
+		return r.APIReader.Get(ctx, key, dst)
+	}
+	return err
+}
+
 func (r *CohortProjectionReconciler) ensureManagedTopology(
 	ctx context.Context,
 	topologyName string,
@@ -470,7 +487,7 @@ func (r *CohortProjectionReconciler) ensureManagedTopology(
 ) (bool, error) {
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(kueue.TopologyGVK)
-	err := r.Get(ctx, client.ObjectKey{Name: topologyName}, existing)
+	err := r.getForConflictCheck(ctx, client.ObjectKey{Name: topologyName}, existing)
 	foundExisting := false
 	switch {
 	case meta.IsNoMatchError(err):
@@ -536,7 +553,7 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 		}
 		existing := &unstructured.Unstructured{}
 		existing.SetGroupVersionKind(kueue.CohortGVK)
-		err := r.Get(ctx, client.ObjectKey{Name: dept}, existing)
+		err := r.getForConflictCheck(ctx, client.ObjectKey{Name: dept}, existing)
 		foundExisting := false
 		switch {
 		case meta.IsNoMatchError(err):
@@ -582,6 +599,18 @@ func (r *CohortProjectionReconciler) reconcileWorkloadPriorityClasses(ctx contex
 		{naming.WorkloadPrioritySpot, "Kueue workload priority for preemptible spot queue", naming.WorkloadPrioritySpotValue},
 	}
 	for _, s := range specs {
+		existing := &unstructured.Unstructured{}
+		existing.SetGroupVersionKind(kueue.WorkloadPriorityClassGVK)
+		if getErr := r.getForConflictCheck(ctx, client.ObjectKey{Name: s.name}, existing); getErr == nil {
+			if existing.GetLabels()[naming.LabelManagedBy] != naming.ManagedBy {
+				logf.FromContext(ctx).Info("Skipping unmanaged WorkloadPriorityClass conflict", "workloadPriorityClass", s.name)
+				continue
+			}
+		} else if meta.IsNoMatchError(getErr) {
+			return nil
+		} else if !apierrors.IsNotFound(getErr) {
+			return fmt.Errorf("get WorkloadPriorityClass %s: %w", s.name, getErr)
+		}
 		wpc := kueue.WorkloadPriorityClass(s.name, s.desc, s.value)
 		if _, err := applyIfChanged(ctx, r.Client, wpc); err != nil {
 			if meta.IsNoMatchError(err) {

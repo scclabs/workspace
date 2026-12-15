@@ -135,7 +135,7 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 	}
 
 	roceApplied, err := r.applyNetworkPolicies(
-		ctx, ws, cfg, ns, netSpec, mode, profiles.PortScoped, profiles.ProfileCIDRs,
+		ctx, ws, cfg, ns, netSpec, mode, profiles.PortScoped, profiles.PortlessProfileCIDRs,
 		isolateEastWest, rocePolicyFor, applyNative, applyCilium, ciliumAvailable, mnpAvailable,
 	)
 	if err != nil {
@@ -189,7 +189,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 	}
 
 	if applyCilium {
-		cnp := buildCiliumNetworkPolicy(netSpec, cfg, ns, labels, ws.Name, profileCIDRs...)
+		cnp := buildCiliumNetworkPolicyWithProfiles(netSpec, cfg, ns, labels, ws.Name, profileCIDRs, portScoped)
 		if mode == v1.EgressModeAllowlist {
 			applyProfilePortRulesToCilium(cnp, portScoped)
 		}
@@ -262,7 +262,9 @@ func (r *WorkspaceReconciler) reconcileReferenceGrant(ctx context.Context, ns st
 	}
 	if !gatewayReferenceGrantEnabled(cfg) {
 		if cfg == nil || !cfg.Integrations.GatewayAPI {
-			return deleteReferenceGrant(ctx, r.Client, r.Client, ns, true)
+			// BUG-20: Use uncached apiReader when GatewayAPI integration is disabled so
+			// no ReferenceGrant informer is lazily started against forbidden RBAC.
+			return deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true)
 		}
 		return deleteReferenceGrant(ctx, r.Client, r.Client, ns, false)
 	}
@@ -301,7 +303,7 @@ func (r *WorkspaceReconciler) cleanupNetworkStage(ctx context.Context, cfg *plat
 	}
 	if r.integrationEnabled("gatewayapi") && gateway.Installed(r.restMapper()) {
 		if cfg == nil || !cfg.Integrations.GatewayAPI {
-			if err := deleteReferenceGrant(ctx, r.Client, r.Client, ns, true); err != nil {
+			if err := deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true); err != nil {
 				return err
 			}
 		} else if err := deleteReferenceGrant(ctx, r.Client, r.Client, ns, false); err != nil {

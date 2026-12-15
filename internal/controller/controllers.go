@@ -84,10 +84,10 @@ func DefaultControllersCSV() string {
 // returns the canonical cardinality mode (full, compact, or summary).
 func ParseMetricsCardinality(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", MetricsCardinalityFull:
-		return MetricsCardinalityFull, nil
-	case MetricsCardinalityCompact:
+	case "", MetricsCardinalityCompact:
 		return MetricsCardinalityCompact, nil
+	case MetricsCardinalityFull:
+		return MetricsCardinalityFull, nil
 	case MetricsCardinalitySummary:
 		return MetricsCardinalitySummary, nil
 	default:
@@ -150,38 +150,15 @@ type ManagerCacheOptionsInput struct {
 	Mode               string
 	EnabledControllers map[string]bool
 	EnableKueue        bool
+	// ClusterSecretCache enables the cluster-wide Secret informer (AllNamespaces with
+	// managed-by/shard label selector). Disabled on default/HA installs without shared
+	// Secret sync, Harbor registry, or in-process webhook so minimal RBAC never hits 403 (BUG-01).
+	ClusterSecretCache bool
 	PlatformNamespace  string
 	ManagersNamespace  string
 	AccountsNamespace  string
 	ShardID            int
 	ShardCount         int
-}
-
-// BuildManagerCacheOptions constructs the controller-runtime cache options with
-// apiserver-side label/field selectors, shard-scoped tenant filtering, and
-// memory-shrinking object transforms for all enabled controllers.
-//
-// Optional shard arguments are (shardID, shardCount).
-func BuildManagerCacheOptions(
-	enabledControllers map[string]bool,
-	enableKueue bool,
-	platformNamespace, managersNamespace string,
-	shard ...int,
-) cache.Options {
-	shardID, shardCount := 0, 1
-	if len(shard) >= 2 {
-		shardID, shardCount = shard[0], shard[1]
-	}
-	return BuildManagerCacheOptionsForMode(ManagerCacheOptionsInput{
-		Mode:               ModeAll,
-		EnabledControllers: enabledControllers,
-		EnableKueue:        enableKueue,
-		PlatformNamespace:  platformNamespace,
-		ManagersNamespace:  managersNamespace,
-		AccountsNamespace:  naming.AccountsNamespace,
-		ShardID:            shardID,
-		ShardCount:         shardCount,
-	})
 }
 
 // BuildManagerCacheOptionsForMode builds tailored controller-runtime cache options
@@ -265,17 +242,22 @@ func BuildManagerCacheOptionsForMode(in ManagerCacheOptionsInput) cache.Options 
 		byObject[&rbacv1.RoleBinding{}] = cache.ByObject{Label: managedSelector}
 	}
 	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameSync] {
-		// Collapse platform shareable source Secrets and shard-filtered managed tenant
-		// Secrets into one multi-namespace informer (eliminates separate SharedSecretCache).
-		secNamespaces := map[string]cache.Config{
-			cache.AllNamespaces: {LabelSelector: tenantManagedSelector},
+		// BUG-01: Only register the cluster-wide (AllNamespaces) Secret informer when
+		// ClusterSecretCache is true (shared Secret sync, Harbor registry, or in-process
+		// webhook); otherwise restrict Secret caching strictly to platformNamespace so
+		// default/HA minimal RBAC (source-secrets-reader Role) never hits cluster 403.
+		secNamespaces := map[string]cache.Config{}
+		if in.ClusterSecretCache {
+			secNamespaces[cache.AllNamespaces] = cache.Config{LabelSelector: tenantManagedSelector}
 		}
 		if in.PlatformNamespace != "" {
 			secNamespaces[in.PlatformNamespace] = cache.Config{
 				LabelSelector: labels.SelectorFromSet(labels.Set{naming.LabelShareable: valueTrue}),
 			}
 		}
-		byObject[&corev1.Secret{}] = cache.ByObject{Namespaces: secNamespaces}
+		if len(secNamespaces) > 0 {
+			byObject[&corev1.Secret{}] = cache.ByObject{Namespaces: secNamespaces}
+		}
 	}
 
 	// Cache platform-manager ServiceAccounts, managed tenant ServiceAccounts in

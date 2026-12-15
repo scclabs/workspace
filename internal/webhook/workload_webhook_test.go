@@ -958,7 +958,11 @@ func TestWorkloadMutatorSecurityHardening(t *testing.T) {
 			},
 		},
 	}
-	cCron := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itRDMA).Build()
+	wsCron := ws.DeepCopy()
+	wsCron.Spec.Compute = &v1.WorkspaceComputeSpec{
+		Spot: &v1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+	}
+	cCron := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, wsCron, itRDMA).Build()
 	mCron := &WorkloadMutator{Client: cCron, KueueEnabled: true}
 	cronJob := map[string]any{
 		"apiVersion": "batch/v1",

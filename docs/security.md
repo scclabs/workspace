@@ -5,10 +5,10 @@
 在租户 Namespace 内提交 `Pod` / `Job` / `Deployment` / `StatefulSet`（以及按需启用的第三方 AI / DevBox 工作负载）：
 
 1. **队列、优先级绑定与最大执行时长**：加标签 `kueue.x-k8s.io/queue-name: reserved | ondemand | spot`。启用 Webhook（`webhook.enabled=true`）时，Webhook 直接从**本地内存投影缓存**读取物化后的 `Workspace.spec.compute`（零 APIServer GET 网络查询）：
-   - 未声明队列的根工作负载与独立 `Pod` 自动注入有效默认队列（显式 `defaultQueue`，否则按 `reserved -> ondemand -> spot` 自动回退至首个已启用队列）；若关闭 Webhook（仅启用 VAP），则不会自动注入缺省队列，租户必须显式标注 `kueue.x-k8s.io/queue-name`；
-   - 自动注入并**强制校验** `kueue.x-k8s.io/priority-class` 与队列严格绑定（`reserved -> ws-reserved`、`ondemand -> ws-ondemand`、`spot -> ws-spot`），Webhook 与 VAP（`tenant-policy` / `workload-queue-policy` / `devbox-hardening-policy`）在 `CREATE`/`UPDATE` 双层拒绝跨队列冒用与篡改，且对 `Deployment`/`StatefulSet`/`DaemonSet` 同步写入 PodTemplate；
+   - 未声明队列的根工作负载与独立 `Pod` 自动注入有效默认队列（显式 `defaultQueue`，否则按 `reserved -> ondemand -> spot` 自动回退至首个已启用队列）；显式指定本 Workspace 未启用的 `kueue.x-k8s.io/queue-name`（含 `TrainJob.spec.podTemplateOverrides` 与模板级标签）将在 Webhook 准入阶段立即被拒绝；若关闭 Webhook（仅启用 VAP），则不会自动注入缺省队列，租户必须显式标注 `kueue.x-k8s.io/queue-name`；
+   - 自动注入并**强制校验** `kueue.x-k8s.io/priority-class` 与队列严格绑定（`reserved -> ws-reserved`、`ondemand -> ws-ondemand`、`spot -> ws-spot`），Webhook 与 VAP（`tenant-policy` / `workload-queue-policy` / `devbox-hardening-policy`）在 `CREATE`/`UPDATE` 双层拒绝跨队列冒用、篡改及改队列时清空该标签，且对 `Deployment`/`StatefulSet`/`DaemonSet` 同步写入 PodTemplate；
    - 按 `Workspace.spec.compute.{reserved,ondemand,spot}.maxExecutionTime`（回退 `compute.maxExecutionTime`）在省略 `kueue.x-k8s.io/max-exec-time-seconds` 时自动补齐默认值，并在 `CREATE`/`UPDATE` 时强制校验上限（禁止超出队列上限或非法值）；`tenant-policy` 在 Pod `UPDATE` 阶段锁定该标签与 `kueue.x-k8s.io/priority-class` 不可变；
-   - `kueue.enabled=true` 时，`workload-queue-policy` 在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate` 及已启用集成的全部 6 种 Kubeflow Job、`TrainJob`、`RayJob`/`RayCluster`、`JobSet`、`LeaderWorkerSet`）的队列标签、`kueue.x-k8s.io/priority-class` 匹配性与 `spot -> ws-spot` 优先级约束。
+   - `kueue.enabled=true` 时，`workload-queue-policy`（同时绑定 `queue-managed=true` 与 `kueue-managed=true`）在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate` 及已启用集成的全部 6 种 Kubeflow Job、`TrainJob` 含 `spec.runtimePatches`、`RayJob`/`RayCluster`、`JobSet`、`LeaderWorkerSet`、`Sandbox`）的队列标签、`kueue.x-k8s.io/priority-class` 匹配性、`spot -> ws-spot` 与非 `spot` 队列禁用 `ws-spot`/`system-*` 优先级约束（`TrainingRuntime` 对租户保持只读目录权限）。
 2. **规格、多厂商 GPU、0-GPU 容器隔离与受控 MIG**：加标签 `workspace.scclabs.dev/instance-type: <it-name>`（仅支持 label；若物化后的 `Workspace.spec.compute.defaultInstanceType` 非空则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workspace-scclabs-dev-v1alpha1-workspace`、`/mutate-workload`（含 `deployments/scale`、`replicasets/scale`、`statefulsets/scale` 与 `leaderworkersets/scale`）与 `/mutate--v1-pod`（覆盖 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`））会自动：
    - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/GPU 扩展资源/`ephemeral-storage`），为非 sidecar InitContainer 补齐 CPU/内存，权威覆写 `nodeSelector` 冲突键并去重合并 `tolerations`；
    - **全容器 0-GPU 宿主机 GPU 逃逸隔离（S1）**：在所有模式（Strict / Optional / Adapter）下，对 Pod 内任意未声明正向 GPU 或受控 MIG 的 `Containers`、`InitContainers` 与 `EphemeralContainers` 无条件强制注入 `NVIDIA_VISIBLE_DEVICES=void`（并按多厂商加速卡表同步覆盖对应可见性变量），彻底杜绝副容器/临时容器读取镜像默认 `NVIDIA_VISIBLE_DEVICES=all` 窃取宿主机全卡；`tenant-policy` 允许显式 `NVIDIA_VISIBLE_DEVICES=void` 并封禁一切其他值与 `NVIDIA_MOUNT_DEVICES`；
@@ -17,7 +17,7 @@
    - **可选 `overlay-nri` `/dev/shm` 回填**：仅在 `integrations.overlayNRI.enabled=true` 时介入；
    - **可选 CSI 配置掩码（S4 加固）**：当开启 `integrations.juicefsMask.enabled=true` 或配置 `storage.csiConfigMasks` 时，`PodMutator` 剔除用户在掩码目标路径上的非平台卷挂载，并强制将只读掩码 `VolumeMount` 追加至 CSI PVC 挂载之后，防止挂载顺序覆盖绕过。
 3. **RDMA（S7 加固）**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与白名单 CNI 注解并签发 `security.workspace.scclabs.dev/cni-granted: "true"`；全面禁止 `spec.hostNetwork: true` 与手写 CNI 注解；`WorkloadMutator` 同步拦截 `deployments/scale`、`replicasets/scale`、`statefulsets/scale`（及 `leaderworkersets/scale`）防止准入后缩容至 1 副本绕过策略，属主链回溯每跳强制校验 `ownerRef.UID == obj.UID`。
-4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`，由 Helm 静态渲染），并可通过 `Workspace.spec.compute.allowedPriorityClasses` 按需收窄单个 Workspace 允许选用的 `PriorityClass` 子集；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生工作负载手写 `resources`（受 `optionalGuardrails` 与 `Workspace.spec.quota` 约束）。
+4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`，由 Helm 静态渲染），并可通过 `Workspace.spec.compute.allowedPriorityClasses` 按需收窄单个 Workspace 允许选用的 `PriorityClass` 子集（由 Webhook 实时强制执行，需开启 `webhook.enabled=true`）；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生工作负载手写 `resources`（受 `optionalGuardrails` 与 `Workspace.spec.quota` 约束）。
 5. **辅助服务与 `trusted-workload` 保护（S6）**：仅在 `CREATE` 且调用方位于 `trustedServiceAccountPrefixes` 时自动签发 `security.workspace.scclabs.dev/trusted-workload: "true"`，`UPDATE` 阶段严禁对存量租户工作负载隐式提权。
 
 ```yaml
@@ -85,10 +85,10 @@ kubectl label ns team-alpha \
 - **Helm 全标量 + 列表严格 CEL 净化（S9）**：`_helpers.tpl` 通过 `workspace.celQuote`、`workspace.validateDNS1123Label`/`Subdomain` 与 `workspace.celStringList`，对所有插入 CEL 的列表参数及标量参数执行渲染期白名单校验，杜绝 CEL 模板注入。
 - **VAP 纵深防御保留/证书 Secret 保护（S3）**：即便 `webhook.enabled=false`，`tenant-policy`（及启用 DevBox 时的 `devbox-hardening-policy`）在 VAP 层直接阻断租户 Pod 通过 `volumes[].secret`、`volumes[].projected`、`env[].valueFrom.secretKeyRef` 与 `envFrom[].secretRef` 引用 `admissionPolicy.reservedSecretNames`（托管拉取密钥仍允许通过 `imagePullSecrets` 使用），并全路径（含 `imagePullSecrets`）拦截 `workspace-platform`、`reservedSecretPrefixes`、Harbor 管理员 Secret 以及 `*-{webhook-server-cert,metrics-server-cert,hostkey,credentials}` 后缀 Secret。
 - **删除中对象 Finalizer 绕过封堵（SEC-01）**：全部 VAP 与 `MutatingWebhookConfiguration` 严禁无条件跳过 `has(object.metadata.deletionTimestamp)`，仅对主资源上 `spec`/`data`/`labels`/`annotations` 100% 未变更的纯 Finalizer 清理 UPDATE 豁免（`pods/ephemeralcontainers` 与 `pods/resize` 永不跳过）。
-- **防删锁、安全策略与模板防篡改（S5 / SEC-03 / SEC-06 / SEC-08 / SEC-11）**：`<fullname>-workspace-deletion-guard` 禁止含 GC 在内的非 Manager 删除；`<fullname>-platform-rb-scope-policy` 与 `<fullname>-adopt-scope-policy` 拦截除 `managerSA`、`clusterAdminGroups` 与 `clusterAdminUsers` 外的一切非 Tier 0 调用方，禁止设置 `spec.adoptExistingNamespace=true`、`spec.enforceSecurityPolicy=false`、`spec.registry.allowAdopt=true`、`spec.registry.deletionPolicy=Delete`、篡改 `metadata.ownerReferences` / `template-applied` / 冻结注解或削弱 `deletionProtection`。
+- **防删锁、安全策略与模板防篡改（S5 / SEC-01 / SEC-03 / SEC-06 / SEC-08 / SEC-11 / SEC-17）**：`<fullname>-workspace-deletion-guard` 禁止含 GC 在内的非 Manager 删除；`<fullname>-platform-rb-scope-policy` 与 `<fullname>-adopt-scope-policy` 拦截除 `managerSA`、`clusterAdminGroups` 与 `clusterAdminUsers` 外的一切非 Tier 0 调用方，禁止设置 `spec.adoptExistingNamespace=true`、`spec.enforceSecurityPolicy=false`、`spec.registry.allowAdopt=true`、`spec.registry.deletionPolicy=Delete`、篡改 `metadata.ownerReferences` / `workspace.scclabs.dev/shard` / `template-applied` / `frozen-role-ref` / `workspace.scclabs.dev/name` 归属标签或削弱 `deletionProtection`。
 - **零信任 VAP 总览（均按 `workspace.resourceName` 命名，支持多 Release 安装）**：
-  - `tenant-policy` / `job-helper-policy`（含 `cronjobs` `spec.jobTemplate.metadata`） / `crd-workload-policy`（启用 AI CRD 时拦截 VIP 池污点容忍度与受保护元数据） / `config-env-policy`（封禁 NVIDIA/AMD/昇腾加速卡设备环境变量） / `pod-hardening-policy` / `workload-hardening-policy` / `service-policy`：覆盖 PSS Baseline、无条件 `hostNetwork` 禁用、`runtimeClassName: nvidia` 下 0-GPU 容器强制 `NVIDIA_VISIBLE_DEVICES=void`、动态 `gpu.vendorRules` 映射、保留/证书 Secret 拦截、`pods/resize` 禁用、`ephemeralContainers` `hostPort` 禁用与受控 MIG/RDMA 印章。
-  - `workload-queue-policy`：覆盖 `Job`/`CronJob` 及所有已启用集成（含全部 6 种 Kubeflow Job：`PyTorchJob`/`MPIJob`/`TFJob`/`PaddleJob`/`XGBoostJob`/`JAXJob`）的队列标签与 `spot -> ws-spot` 优先级校验。
+  - `tenant-policy` / `job-helper-policy`（含 `cronjobs` `spec.jobTemplate.metadata` 与 CNI 前缀拦截） / `crd-workload-policy`（覆盖 `TrainJob.spec.runtimePatches`、`Sandbox`/`SandboxTemplate` 等已启用 AI CRD，拦截 VIP 池污点容忍度、CNI 前缀与受保护元数据） / `config-env-policy`（按多厂商规则动态封禁 NVIDIA/AMD/昇腾加速卡设备环境变量） / `pod-hardening-policy` / `workload-hardening-policy` / `service-policy`：覆盖 PSS Baseline、无条件 `hostNetwork` 禁用、`runtimeClassName: nvidia` 下全容器（含 `ephemeralContainers`）0-GPU 强制隔离、动态 `gpu.vendorRules`（`resourcePrefix`/`voidIsolationEnvs`）映射、保留/证书 Secret 拦截、`pods/resize` 禁用、`ephemeralContainers` `hostPort` 禁用与受控 MIG/RDMA 印章。
+  - `workload-queue-policy`：覆盖 `Job`/`CronJob` 及所有已启用集成（含全部 6 种 Kubeflow Job、`TrainJob` 含 `spec.runtimePatches`、`RayJob`/`RayCluster`、`JobSet`、`LeaderWorkerSet`、`Sandbox`）的队列标签、`kueue.x-k8s.io/priority-class` 与 `PriorityClass` 约束。
   - `devbox-policy` / `devbox-hardening-policy`（仅 `integrations.devbox.enabled=true` 时渲染）：校验 `instance-type`/`queue-name`、保护敏感标签及 `extraVolumes`/`volumes`/`imagePullSecrets`/`env`/`envFrom`/`hostNetwork`/`hostPID`/`hostIPC`/`nodeName`/`securityContext`/`ports`，并同步拦截租户伪造 `docker.nri.scclabs.dev/*` 与 `resview.nri.scclabs.dev/*` NRI 注解（联动 `pod-hardening-policy` / `workload-hardening-policy` 与 Webhook）。
   - `image-policy` / `workload-image-policy` / `devbox-image-policy`（可选）：无尾斜杠仓库主机名强制 `/` 边界防止端口拼接绕过，强制合法非 `:latest` 标签（拒绝空仓库名 `:v1`）或严格 `@sha256:[0-9a-f]{64}` 摘要。
   - `<fullname>-httproute-policy`（`integrations.gatewayAPI.enabled=true` 时必填网关与域名，覆盖全部 `apiVersions: ["*"]` 并支持可选 `httprouteSectionNames` 白名单）：校验租户 `spec.hostnames` 严格匹配 `*.<ns>.<domain>` 或单级合法 DNS 标签 `<label>.<ns>.<domain>` 并限定 `parentRefs` 指向平台 Gateway；豁免 `admissionPolicy.trustedServiceAccountPrefixes` 中的受信任控制器（如 `devbox-system`）以允许控制器托管发布独立域名路由。
@@ -105,6 +105,7 @@ SA 位于 `workspace-managers`（`wsm-<subject>`，标签 `workspace.scclabs.dev
 ```bash
 # CLI 方式（纯 client-go，零 controller-runtime 依赖）
 kubectl ws platform create platform-ops --issue --duration 720h -o platform.kubeconfig
+kubectl ws platform kubeconfig platform-ops --duration 24h -o platform.kubeconfig
 kubectl ws platform list
 kubectl ws platform revoke platform-ops    # 吊销旧 Token
 kubectl ws platform suspend platform-ops   # 移除 RBAC 绑定（立即 403，不使 JWT 失效）
@@ -135,14 +136,15 @@ kubectl ws access delete alice -w team-llm
 
 ```bash
 kubectl ws capacity                              # 查看集群各 ResourcePool 与硬件族 GPU 总量/已分配/空闲/热备/可回收 Spot
-kubectl ws status [team-llm]                     # 查看单个 Workspace 的阶段、暂停/过期、Cohort、队列、已分配 GPU 与 Conditions
+kubectl ws status                                # 汇总列出全部 Workspace 阶段、队列、GPU 与到期状态
+kubectl ws status team-llm                       # 查看单个 Workspace 的阶段、暂停/过期、Cohort、队列、已分配 GPU 与 Conditions
 kubectl ws doctor [team-llm | -n <ns>]           # 按需能力感知的只读诊断（未启用组件显示 SKIP）
 kubectl ws simulate --workspace team-llm --gpu-model 5090 --guaranteed 16
                                                  # 只读 What-If 容量模拟（零写入）
 kubectl ws dry-run -f job.yaml -n team-llm       # Server-Side DryRun 走完 Webhook + VAP，打印归一化注入 diff 或拒绝原因
-kubectl ws audit [--format table|json|csv]       # 导出合规台账（权限不足/API 错误显式返回非零退出码）
-kubectl ws suspend team-llm                      # 暂停 Workspace（Hold）；追加 --drain 使用 HoldAndDrain
-kubectl ws resume team-llm                       # 恢复已暂停的 Workspace
+kubectl ws audit [--format table|json|yaml|csv]  # 导出合规台账（权限不足/API 错误显式返回非零退出码）
+kubectl ws suspend [team-llm | -n <ns>]          # 暂停 Workspace（Hold）；追加 --drain 使用 HoldAndDrain
+kubectl ws resume [team-llm | -n <ns>]           # 恢复已暂停的 Workspace
 kubectl ws version                               # 打印 kubectl-ws 版本与构建信息
 kubectl ws completion zsh                        # 生成 bash / zsh / fish / powershell 自动补全脚本
 ```

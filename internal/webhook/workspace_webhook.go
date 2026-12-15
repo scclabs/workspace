@@ -106,11 +106,12 @@ func (m *WorkspaceMutator) handle(ctx context.Context, req admission.Request) (a
 				return admission.Errored(http.StatusInternalServerError, fmt.Errorf("read WorkspaceTemplate %q: %w", tplName, getErr)), reasonInternalError
 			}
 		} else {
+			// BUG-02: Materialize template defaults directly into spec without stamping
+			// workspace.scclabs.dev/template-applied at admission time; adopt-scope-policy
+			// runs after MutatingWebhooks and forbids template-applied on non-admin CREATE,
+			// while WorkspaceReconciler records controller-only Status.AppliedTemplate
+			// (and AnnotationTemplateApplied as manager SA) on first reconcile.
 			ws.Spec = template.Merge(ws.Spec, &tpl.Spec.Defaults)
-			if ws.Annotations == nil {
-				ws.Annotations = map[string]string{}
-			}
-			ws.Annotations[naming.AnnotationTemplateApplied] = fmt.Sprintf("%s@%d", tpl.Name, tpl.Generation)
 			mergedTemplate = true
 		}
 	}
@@ -136,8 +137,13 @@ func (m *WorkspaceMutator) handle(ctx context.Context, req admission.Request) (a
 	}
 
 	// PERF-05: Fast direct JSONPatch when only setting shard label / deletionProtection.
+	// BUG-16: Verify raw JSON contains a top-level "spec" object before emitting
+	// /spec/deletionProtection so a spec-less Workspace never triggers a 500 JSONPatch error.
 	if !mergedTemplate && !strippedInternalAnn {
-		ops := buildWorkspaceFastPatchOps(ws.Labels, setDelProt, setShard, wantShard)
+		ops := buildWorkspaceFastPatchOps(req.Object.Raw, ws.Labels, setDelProt, setShard, wantShard)
+		if len(ops) == 0 {
+			return admission.Allowed("workspace requires no mutation"), reasonOK
+		}
 		return admission.Patched("workspace mutated", ops...), reasonOK
 	}
 
@@ -161,10 +167,17 @@ func workspaceShardFNV32a(s string) uint32 {
 	return h.Sum32()
 }
 
-func buildWorkspaceFastPatchOps(existingLabels map[string]string, setDelProt, setShard bool, wantShard string) []jsonpatch.Operation {
+func buildWorkspaceFastPatchOps(rawObj []byte, existingLabels map[string]string, setDelProt, setShard bool, wantShard string) []jsonpatch.Operation {
 	var ops []jsonpatch.Operation
 	if setDelProt {
-		ops = append(ops, jsonpatch.NewOperation("add", "/spec/deletionProtection", true))
+		var top map[string]json.RawMessage
+		if json.Unmarshal(rawObj, &top) == nil {
+			if rawSpec, ok := top["spec"]; ok && len(rawSpec) > 0 && string(rawSpec) != "null" {
+				ops = append(ops, jsonpatch.NewOperation("add", "/spec/deletionProtection", true))
+			} else {
+				ops = append(ops, jsonpatch.NewOperation("add", "/spec", map[string]any{"deletionProtection": true}))
+			}
+		}
 	}
 	if setShard {
 		if existingLabels == nil {

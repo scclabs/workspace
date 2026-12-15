@@ -21,13 +21,15 @@
     "name" "kubeflow"
     "editRules" (list
       (dict "apiGroups" (list "kubeflow.org") "resources" (list "mpijobs" "pytorchjobs" "tfjobs" "paddlejobs" "xgboostjobs" "jaxjobs") "verbs" $rwVerbs)
-      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainjobs" "trainingruntimes") "verbs" $rwVerbs))
+      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainjobs") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainingruntimes") "verbs" $roVerbs))
     "viewRules" (list
       (dict "apiGroups" (list "kubeflow.org") "resources" (list "mpijobs" "pytorchjobs" "tfjobs" "paddlejobs" "xgboostjobs" "jaxjobs") "verbs" $roVerbs)
       (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainjobs" "trainingruntimes") "verbs" $roVerbs))
     "runnerRules" (list
       (dict "apiGroups" (list "kubeflow.org") "resources" (list "mpijobs" "pytorchjobs" "tfjobs" "paddlejobs" "xgboostjobs" "jaxjobs") "verbs" $rwVerbs)
-      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainjobs" "trainingruntimes") "verbs" $rwVerbs))
+      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainjobs") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "trainingruntimes") "verbs" $roVerbs))
     "catalogRules" (list
       (dict "apiGroups" (list "trainer.kubeflow.org") "resources" (list "clustertrainingruntimes") "verbs" $roVerbs))
   )

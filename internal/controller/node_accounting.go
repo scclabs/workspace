@@ -392,14 +392,6 @@ func (s *NodeAccountingStore) subtractNode(prev podSummary) {
 	nb.byNode[prev.nodeName] = acc
 }
 
-// NodeTotals returns aggregated active Pod usage for nodeName in O(1).
-func (s *NodeAccountingStore) NodeTotals(
-	nodeName string,
-) (usedMilliCPU, usedMemBytes, usedGPUs, reclaimableGPUs int64, podCount int32) {
-	acc := s.SnapshotNode(nodeName)
-	return acc.UsedMilliCPU, acc.UsedMemBytes, acc.UsedGPUs, acc.ReclaimableGPUs, acc.PodCount
-}
-
 // SnapshotNode returns a value copy of the aggregated NodeAccounting for nodeName in O(1).
 func (s *NodeAccountingStore) SnapshotNode(nodeName string) NodeAccounting {
 	if s == nil || nodeName == "" {
@@ -412,14 +404,6 @@ func (s *NodeAccountingStore) SnapshotNode(nodeName string) NodeAccounting {
 	nb.mu.RUnlock()
 	s.resyncMu.RUnlock()
 	return acc
-}
-
-// PodCount returns the total number of active Pods currently tracked across all nodes.
-func (s *NodeAccountingStore) PodCount() int {
-	if s == nil {
-		return 0
-	}
-	return int(s.podCount.Load())
 }
 
 // SummarizeNode builds NodeAllocationStats and ResourcePoolNodeSlot for node in O(1)

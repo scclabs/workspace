@@ -61,11 +61,10 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 .PHONY: test
-test: manifests generate fmt vet setup-envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+test: manifests generate fmt vet setup-envtest ## Run tests with race detector.
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race -count=1 $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
-# TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
-# The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
+# E2E tests live under test/e2e/ and default to an isolated Kind cluster.
 # kubectl kuberc is disabled by default for test isolation; enable with:
 # - KUBECTL_KUBERC=true
 # CertManager is installed by default; skip with:
@@ -111,7 +110,7 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 
 .PHONY: build
 build: manifests generate fmt vet ## Build manager binary.
-	go build -o bin/manager cmd/main.go
+	go build -trimpath -o bin/manager ./cmd
 
 CHART_VER ?= $(shell awk '$$1 == "version:" { gsub(/"/, "", $$2); print $$2; exit }' $(HELM_CHART_DIR)/Chart.yaml)
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
@@ -125,7 +124,7 @@ build-cli: fmt vet ## Build kubectl-ws CLI plugin binary.
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	go run ./cmd
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
@@ -146,16 +145,13 @@ docker-push: ## Push docker image with the manager.
 # - have enabled BuildKit. More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 # - be able to push the image to your registry (i.e. if you do not set a valid value via IMG=<myregistry/image:<tag>> then the export will fail)
 # To adequately provide solutions that are compatible with multiple platforms, you should consider using this option.
-PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
+PLATFORMS ?= linux/arm64,linux/amd64
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	awk '!done && /^FROM / { if ($$0 !~ /^FROM --platform=/) sub(/^FROM /, "FROM --platform=$${BUILDPLATFORM} "); done=1 } { print }' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name workspace-builder
 	$(CONTAINER_TOOL) buildx use workspace-builder
-	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} .
 	- $(CONTAINER_TOOL) buildx rm workspace-builder
-	rm Dockerfile.cross
 
 ##@ Deployment
 
@@ -206,8 +202,10 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
 GOLANGCI_LINT_VERSION ?= v2.13.1
 
 .PHONY: controller-gen
-controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
-$(CONTROLLER_GEN): $(LOCALBIN)
+GOLANGCI_LINT_CUSTOM_STAMP = $(LOCALBIN)/.golangci-lint-$(GOLANGCI_LINT_VERSION).stamp
+
+.PHONY: controller-gen
+controller-gen: ## Download controller-gen locally if necessary.
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 
 .PHONY: setup-envtest
@@ -219,26 +217,30 @@ setup-envtest: envtest ## Download the binaries required for ENVTEST in the loca
 	}
 
 .PHONY: envtest
-envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.
-$(ENVTEST): $(LOCALBIN)
+envtest: ## Download setup-envtest locally if necessary.
 	$(call go-install-tool,$(ENVTEST),sigs.k8s.io/controller-runtime/tools/setup-envtest,$(ENVTEST_VERSION))
 
 .PHONY: golangci-lint
-golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
-$(GOLANGCI_LINT): $(LOCALBIN)
+golangci-lint: ## Download and build custom golangci-lint locally if necessary.
 	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
-	@test -f .custom-gcl.yml && { \
-		echo "Building custom golangci-lint with plugins..." && \
-		$(GOLANGCI_LINT) custom --destination $(LOCALBIN) --name golangci-lint-custom && \
-		mv -f $(LOCALBIN)/golangci-lint-custom $(GOLANGCI_LINT); \
-	} || true
+	@if [ -f .custom-gcl.yml ]; then \
+		want_hash="$$( (command -v sha256sum >/dev/null 2>&1 && sha256sum .custom-gcl.yml || shasum -a 256 .custom-gcl.yml) | awk '{print $$1}')-$(GOLANGCI_LINT_VERSION)"; \
+		cur_hash="$$(cat "$(GOLANGCI_LINT_CUSTOM_STAMP)" 2>/dev/null || true)"; \
+		if [ "$$cur_hash" != "$$want_hash" ] || [ ! -x "$(LOCALBIN)/golangci-lint-custom-$(GOLANGCI_LINT_VERSION)" ]; then \
+			echo "Building custom golangci-lint with plugins..."; \
+			"$(GOLANGCI_LINT)-$(GOLANGCI_LINT_VERSION)" custom --destination "$(LOCALBIN)" --name "golangci-lint-custom-$(GOLANGCI_LINT_VERSION)"; \
+			printf '%s\n' "$$want_hash" > "$(GOLANGCI_LINT_CUSTOM_STAMP)"; \
+		fi; \
+		ln -sf "$$(realpath "$(LOCALBIN)/golangci-lint-custom-$(GOLANGCI_LINT_VERSION)")" "$(GOLANGCI_LINT)"; \
+	fi
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary
 # $2 - package url which can be installed
 # $3 - specific version of package
 define go-install-tool
-@[ -f "$(1)-$(3)" ] && [ "$$(readlink -- "$(1)" 2>/dev/null)" = "$(1)-$(3)" ] || { \
+@mkdir -p "$(LOCALBIN)"; \
+[ -f "$(1)-$(3)" ] || { \
 set -e; \
 package=$(2)@$(3) ;\
 echo "Downloading $${package}" ;\
@@ -277,7 +279,10 @@ install-helm: ## Verify Helm is installed.
 helm-deploy: install-helm ## Deploy manager to the K8s cluster via Helm. Specify an image with IMG.
 	IMG="$(IMG)"; \
 	LAST_SEGMENT="$${IMG##*/}"; \
-	if [[ "$$LAST_SEGMENT" == *:* ]]; then \
+	if [[ "$$IMG" == *@sha256:* ]]; then \
+		IMG_REPO="$$IMG"; \
+		IMG_TAG=""; \
+	elif [[ "$$LAST_SEGMENT" == *:* ]]; then \
 		IMG_REPO="$${IMG%:*}"; \
 		IMG_TAG="$${IMG##*:}"; \
 	else \

@@ -870,15 +870,15 @@ func TestNodeAccountingStoreLifecycleAndConcurrency(t *testing.T) {
 	doneSpot := podSpot.DeepCopy()
 	doneSpot.Status.Phase = corev1.PodSucceeded
 	store.OnUpdate(podSpot, doneSpot)
-	_, _, usedGPUs, reclaimGPUs, podCount := store.NodeTotals("node-1")
-	if usedGPUs != 2 || reclaimGPUs != 0 || podCount != 1 {
-		t.Fatalf("after PodSucceeded: usedGPUs=%d reclaimGPUs=%d podCount=%d", usedGPUs, reclaimGPUs, podCount)
+	snap := store.SnapshotNode("node-1")
+	if snap.UsedGPUs != 2 || snap.ReclaimableGPUs != 0 || snap.PodCount != 1 {
+		t.Fatalf("after PodSucceeded: usedGPUs=%d reclaimGPUs=%d podCount=%d", snap.UsedGPUs, snap.ReclaimableGPUs, snap.PodCount)
 	}
 
 	// Delete via DeletedFinalStateUnknown tombstone -> node removed cleanly.
 	store.OnDelete(toolscache.DeletedFinalStateUnknown{Key: "team-a/od-1", Obj: podOD})
-	if store.PodCount() != 0 {
-		t.Fatalf("expected 0 tracked pods after tombstone delete, got %d", store.PodCount())
+	if store.podCount.Load() != 0 {
+		t.Fatalf("expected 0 tracked pods after tombstone delete, got %d", store.podCount.Load())
 	}
 
 	// Concurrent reads and writes under -race.
@@ -892,7 +892,6 @@ func TestNodeAccountingStoreLifecycleAndConcurrency(t *testing.T) {
 				p.UID = types.UID(fmt.Sprintf("w%d-p%d", worker, i%20))
 				p.Spec.NodeName = fmt.Sprintf("node-%d", i%5)
 				store.OnAdd(p, false)
-				_, _, _, _, _ = store.NodeTotals(p.Spec.NodeName)
 				_ = store.SnapshotNode(p.Spec.NodeName)
 				if i%3 == 0 {
 					store.OnDelete(p)

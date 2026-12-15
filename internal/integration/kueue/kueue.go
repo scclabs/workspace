@@ -19,8 +19,6 @@ import (
 const (
 	policyNever            = "Never"
 	policyLowerPriority    = "LowerPriority"
-	queueStateOpen         = "Open"
-	queueStateSuspended    = "Suspended"
 	valueTrue              = "true"
 	keyClusterQueue        = "clusterQueue"
 	keyCoveredResources    = "coveredResources"
@@ -257,15 +255,6 @@ func buildFlavorObjects(flavors []FlavorQuota, layout resourceLayout, includeLim
 	return out
 }
 
-// ResourceFlavorWithTaints builds a Kueue ResourceFlavor with nodeLabels and matching nodeTaints/tolerations.
-func ResourceFlavorWithTaints(
-	flavorName, poolName string,
-	nodeLabels map[string]string,
-	taints []v1.ResourcePoolTaint,
-) *unstructured.Unstructured {
-	return ResourceFlavorWithTopology(flavorName, poolName, nodeLabels, taints, "")
-}
-
 // ResourceFlavorWithTopology builds a Kueue ResourceFlavor with nodeLabels, matching
 // nodeTaints/tolerations, and an optional Topology-Aware Scheduling topologyName.
 func ResourceFlavorWithTopology(
@@ -356,11 +345,6 @@ func Topology(name string, levels []string) *unstructured.Unstructured {
 	}}
 	u.SetGroupVersionKind(TopologyGVK)
 	return u
-}
-
-// RootCohort builds the cluster-wide Kueue Cohort carrying elastic capacity.
-func RootCohort(name string, flavors []FlavorQuota, extraResources ...string) *unstructured.Unstructured {
-	return RootCohortWithResources(name, flavors, nil, extraResources)
 }
 
 // RootCohortWithResources builds the cluster-wide Kueue Cohort carrying elastic capacity
@@ -555,33 +539,6 @@ type LocalQueueOptions struct {
 	OwnerReferences []any
 }
 
-// LocalQueue builds a namespace-scoped Kueue LocalQueue pointing at the queue's ClusterQueue.
-func LocalQueue(
-	namespace, name string,
-	ownerRefs []any,
-) *unstructured.Unstructured {
-	return LocalQueueForClusterQueue(namespace, name, naming.QueueClusterQueue(namespace, name), ownerRefs)
-}
-
-// LocalQueueForClusterQueue builds a namespace-scoped Kueue LocalQueue pointing at clusterQueue.
-func LocalQueueForClusterQueue(
-	namespace, name, clusterQueue string,
-	ownerRefs []any,
-	shardLabel ...string,
-) *unstructured.Unstructured {
-	shard := ""
-	if len(shardLabel) > 0 {
-		shard = shardLabel[0]
-	}
-	return LocalQueueWithOptions(LocalQueueOptions{
-		Namespace:       namespace,
-		Name:            name,
-		ClusterQueue:    clusterQueue,
-		ShardLabel:      shard,
-		OwnerReferences: ownerRefs,
-	})
-}
-
 // LocalQueueWithOptions builds a namespace-scoped Kueue LocalQueue with explicit
 // stopPolicy support.
 func LocalQueueWithOptions(opts LocalQueueOptions) *unstructured.Unstructured {
@@ -617,14 +574,6 @@ func LocalQueueWithOptions(opts LocalQueueOptions) *unstructured.Unstructured {
 	}}
 	u.SetGroupVersionKind(LocalQueueGVK)
 	return u
-}
-
-// QueueState projects a ClusterQueue stopPolicy onto QueueStatus.State.
-func QueueState(stopPolicy string) string {
-	if stopPolicy == string(v1.SuspendPolicyHold) || stopPolicy == string(v1.SuspendPolicyHoldAndDrain) {
-		return queueStateSuspended
-	}
-	return queueStateOpen
 }
 
 func asTrimmedString(raw any) string {
@@ -672,12 +621,6 @@ func parseUnstructuredGPUQty(raw any) int32 {
 		}
 	}
 	return 0
-}
-
-// ExtractClusterQueueFlavorUsage returns active GPU allocations or reservations keyed
-// by Kueue ResourceFlavor name from a live ClusterQueue unstructured status map.
-func ExtractClusterQueueFlavorUsage(cq *unstructured.Unstructured) map[string]int32 {
-	return ExtractClusterQueueFlavorUsageWithGPU(cq)
 }
 
 func saturatingAddInt32(a, b int32) int32 {

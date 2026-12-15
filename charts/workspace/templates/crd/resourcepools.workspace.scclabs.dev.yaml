@@ -197,10 +197,10 @@ spec:
                 type: array
                 x-kubernetes-list-type: atomic
                 x-kubernetes-validations:
-                - message: topologyLevels entries must be unique non-whitespace node
-                    label keys
-                  rule: self.all(l, !l.contains(' ')) && self.all(l, self.filter(x,
-                    x == l).size() == 1)
+                - message: topologyLevels entries must be unique valid Kubernetes
+                    node label keys
+                  rule: self.all(l, l.matches('^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$'))
+                    && self.all(l, self.filter(x, x == l).size() == 1)
               topologyName:
                 description: |-
                   topologyName optionally references an existing Kueue Topology, or overrides the

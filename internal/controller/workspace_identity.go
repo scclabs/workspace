@@ -187,89 +187,165 @@ func (r *WorkspaceReconciler) reconcileRoleBindingLifecycle(
 		return 0, err
 	}
 	now := r.now()
+	accountsNS := r.accountsNamespace()
 	var nextRequeue time.Duration
 	for i := range rbList.Items {
 		rb := &rbList.Items[i]
 		if rb.Name == naming.PlatformManagersRoleBindingName || !rb.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if accessFrozen {
-			if rb.Annotations[naming.AnnotationAccessFrozen] == valueTrue && len(rb.Subjects) == 0 {
-				continue
-			}
-			orig := rb.DeepCopy()
-			if rb.Annotations == nil {
-				rb.Annotations = map[string]string{}
-			}
-			origSubjects := rb.Subjects
-			if rb.Annotations[naming.AnnotationFrozenRoleRef] == "" {
-				snap := frozenRoleBindingSnapshot{
-					RoleRef:  rb.RoleRef,
-					Subjects: rb.Subjects,
-				}
-				raw, err := json.Marshal(snap)
-				if err != nil {
-					return 0, err
-				}
-				rb.Annotations[naming.AnnotationFrozenRoleRef] = string(raw)
-			}
-			rb.Annotations[naming.AnnotationAccessFrozen] = valueTrue
-			rb.Subjects = nil
-			if err := r.Patch(ctx, rb, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
-				return 0, err
-			}
-			r.setTier2ServiceAccountsFrozen(ctx, origSubjects, true)
-			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessFrozen", "Freeze",
-				"Froze tenant RoleBinding %s/%s due to Workspace expiry", ns, rb.Name)
-			continue
-		}
-
-		// Restore RoleBinding if it was previously frozen by Workspace expiry and expiresAt was extended.
-		if rb.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
-			orig := rb.DeepCopy()
-			var restoredSubjects []rbacv1.Subject
-			if raw := rb.Annotations[naming.AnnotationFrozenRoleRef]; raw != "" {
-				var snap frozenRoleBindingSnapshot
-				if err := json.Unmarshal([]byte(raw), &snap); err == nil {
-					restoredSubjects = snap.Subjects
-					rb.Subjects = snap.Subjects
-				}
-			}
-			delete(rb.Annotations, naming.AnnotationAccessFrozen)
-			delete(rb.Annotations, naming.AnnotationFrozenRoleRef)
-			if err := r.Patch(ctx, rb, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
-				return 0, err
-			}
-			r.setTier2ServiceAccountsFrozen(ctx, restoredSubjects, false)
-			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessRestored", "Unfreeze",
-				"Restored tenant RoleBinding %s/%s after Workspace expiry cleared", ns, rb.Name)
-		}
-
-		expRaw := strings.TrimSpace(rb.Annotations[naming.AnnotationExpiresAt])
-		if expRaw == "" {
-			continue
-		}
-		expTime, err := time.Parse(time.RFC3339, expRaw)
+		// SEC-19: Enforce RoleBinding TTL expiry BEFORE freeze handling so expired
+		// credentials and Tier 2 SAs are revoked even while the Workspace is frozen
+		// and are never transiently restored on unfreeze.
+		expired, rem, err := r.handleRoleBindingExpiry(ctx, ws, ns, accountsNS, rb, now)
 		if err != nil {
+			return 0, err
+		}
+		if expired {
 			continue
 		}
-		if !now.Before(expTime) {
-			if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+		if rem > 0 && (nextRequeue == 0 || rem < nextRequeue) {
+			nextRequeue = rem
+		}
+
+		if accessFrozen {
+			if err := r.freezeRoleBinding(ctx, ws, ns, rb); err != nil {
 				return 0, err
 			}
-			// SEC-12: immediately revoke expired Tier 2 ServiceAccounts so their JWTs
-			// lose catalog-viewer cluster access too.
-			revokeExpiredTier2ServiceAccounts(ctx, r.Client, r.Client, r.accountsNamespace(), rb.Subjects)
-			recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessExpired", "Expire",
-				"Removed expired tenant RoleBinding %s/%s (expired at %s)", ns, rb.Name, expRaw)
 			continue
 		}
-		rem := expTime.Sub(now)
-		if nextRequeue == 0 || rem < nextRequeue {
-			nextRequeue = rem
+		if err := r.unfreezeRoleBinding(ctx, ws, ns, accountsNS, rb); err != nil {
+			return 0, err
 		}
 	}
 	return nextRequeue, nil
+}
+
+func (r *WorkspaceReconciler) handleRoleBindingExpiry(
+	ctx context.Context, ws *v1.Workspace, ns, accountsNS string, rb *rbacv1.RoleBinding, now time.Time,
+) (bool, time.Duration, error) {
+	expRaw := strings.TrimSpace(rb.Annotations[naming.AnnotationExpiresAt])
+	if expRaw == "" {
+		return false, 0, nil
+	}
+	expTime, err := time.Parse(time.RFC3339, expRaw)
+	if err != nil {
+		return false, 0, nil
+	}
+	if now.Before(expTime) {
+		return false, expTime.Sub(now), nil
+	}
+	subjectsToRevoke := rb.Subjects
+	if len(subjectsToRevoke) == 0 && rb.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		if raw := rb.Annotations[naming.AnnotationFrozenRoleRef]; raw != "" {
+			var snap frozenRoleBindingSnapshot
+			if json.Unmarshal([]byte(raw), &snap) == nil {
+				subjectsToRevoke = filterAllowedRestoredSubjects(snap.Subjects, accountsNS)
+			}
+		}
+	}
+	if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+		return false, 0, err
+	}
+	// SEC-12: immediately revoke expired Tier 2 ServiceAccounts so their JWTs
+	// lose catalog-viewer cluster access too.
+	revokeExpiredTier2ServiceAccounts(ctx, r.Client, r.Client, accountsNS, subjectsToRevoke)
+	recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessExpired", "Expire",
+		"Removed expired tenant RoleBinding %s/%s (expired at %s)", ns, rb.Name, expRaw)
+	return true, 0, nil
+}
+
+func (r *WorkspaceReconciler) freezeRoleBinding(
+	ctx context.Context, ws *v1.Workspace, ns string, rb *rbacv1.RoleBinding,
+) error {
+	if rb.Annotations[naming.AnnotationAccessFrozen] == valueTrue && len(rb.Subjects) == 0 {
+		return nil
+	}
+	orig := rb.DeepCopy()
+	if rb.Annotations == nil {
+		rb.Annotations = map[string]string{}
+	}
+	origSubjects := rb.Subjects
+	// SEC-01: Only reuse an existing frozen snapshot when the RoleBinding is
+	// already in the frozen state; never trust a pre-seeded annotation on an
+	// unfrozen RoleBinding.
+	if rb.Annotations[naming.AnnotationAccessFrozen] != valueTrue ||
+		rb.Annotations[naming.AnnotationFrozenRoleRef] == "" {
+		snap := frozenRoleBindingSnapshot{
+			RoleRef:  rb.RoleRef,
+			Subjects: rb.Subjects,
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			return err
+		}
+		rb.Annotations[naming.AnnotationFrozenRoleRef] = string(raw)
+	}
+	rb.Annotations[naming.AnnotationAccessFrozen] = valueTrue
+	rb.Subjects = nil
+	if err := r.Patch(ctx, rb, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	r.setTier2ServiceAccountsFrozen(ctx, origSubjects, true)
+	recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessFrozen", "Freeze",
+		"Froze tenant RoleBinding %s/%s due to Workspace expiry", ns, rb.Name)
+	return nil
+}
+
+func (r *WorkspaceReconciler) unfreezeRoleBinding(
+	ctx context.Context, ws *v1.Workspace, ns, accountsNS string, rb *rbacv1.RoleBinding,
+) error {
+	if rb.Annotations[naming.AnnotationAccessFrozen] != valueTrue {
+		return nil
+	}
+	orig := rb.DeepCopy()
+	var restoredSubjects []rbacv1.Subject
+	droppedDisallowed := false
+	if raw := rb.Annotations[naming.AnnotationFrozenRoleRef]; raw != "" {
+		var snap frozenRoleBindingSnapshot
+		if err := json.Unmarshal([]byte(raw), &snap); err == nil {
+			filtered := filterAllowedRestoredSubjects(snap.Subjects, accountsNS)
+			droppedDisallowed = len(filtered) != len(snap.Subjects)
+			restoredSubjects = filtered
+			rb.Subjects = filtered
+		}
+	}
+	delete(rb.Annotations, naming.AnnotationAccessFrozen)
+	delete(rb.Annotations, naming.AnnotationFrozenRoleRef)
+	if err := r.Patch(ctx, rb, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if droppedDisallowed {
+		recordEventf(r.Recorder, ws, corev1.EventTypeWarning, "DisallowedFrozenSubjectDropped", "Unfreeze",
+			"Dropped disallowed subjects from frozen snapshot while restoring RoleBinding %s/%s", ns, rb.Name)
+	}
+	r.setTier2ServiceAccountsFrozen(ctx, restoredSubjects, false)
+	recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessRestored", "Unfreeze",
+		"Restored tenant RoleBinding %s/%s after Workspace expiry cleared", ns, rb.Name)
+	return nil
+}
+
+// filterAllowedRestoredSubjects enforces the same subject boundary as
+// platform-rb-scope-policy so a tampered frozen snapshot can never be used
+// to escalate RBAC subjects via controller-manager on unfreeze (SEC-01).
+func filterAllowedRestoredSubjects(subjects []rbacv1.Subject, accountsNS string) []rbacv1.Subject {
+	if len(subjects) == 0 {
+		return nil
+	}
+	out := make([]rbacv1.Subject, 0, len(subjects))
+	for _, s := range subjects {
+		switch s.Kind {
+		case rbacv1.ServiceAccountKind:
+			if s.Namespace == accountsNS && s.Name != "" {
+				out = append(out, s)
+			}
+		case rbacv1.UserKind, rbacv1.GroupKind:
+			if s.Name != "" && !strings.HasPrefix(s.Name, "system:") && !strings.HasPrefix(s.Name, "kubeadm:") {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 // finalizeIdentity deletes all tenant ServiceAccounts scoped to ws in accountsNamespace
@@ -301,9 +377,35 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 			return err
 		}
 	}
+	seenSA := map[string]struct{}{}
 	for i := range saList.Items {
-		if err := deleteSA(&saList.Items[i]); err != nil {
+		sa := &saList.Items[i]
+		seenSA[sa.Name] = struct{}{}
+		if err := deleteSA(sa); err != nil {
 			return err
+		}
+	}
+	// SEC-12: Also revoke managed Tier 2 ServiceAccounts scoped to ns via
+	// LabelAccessNamespace so a mismatched workspace label can never survive deletion.
+	if ns != "" {
+		nsSAList := &corev1.ServiceAccountList{}
+		if err := r.List(ctx, nsSAList,
+			client.InNamespace(accountsNS),
+			client.MatchingLabels{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelAccessNamespace: ns,
+			},
+		); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		for i := range nsSAList.Items {
+			sa := &nsSAList.Items[i]
+			if _, ok := seenSA[sa.Name]; ok {
+				continue
+			}
+			if err := deleteSA(sa); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -330,12 +432,17 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 	rbList := &rbacv1.RoleBindingList{}
 	if err := r.List(ctx, rbList,
 		client.InNamespace(ns),
-		client.MatchingLabels{naming.LabelWorkspace: ws.Name},
+		client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy},
 	); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	for i := range rbList.Items {
-		if err := r.Delete(ctx, &rbList.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+		rb := &rbList.Items[i]
+		if rb.Labels[naming.LabelWorkspace] != "" && rb.Labels[naming.LabelWorkspace] != ws.Name &&
+			rb.Labels[naming.LabelAccessNamespace] != ns {
+			continue
+		}
+		if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
 	}

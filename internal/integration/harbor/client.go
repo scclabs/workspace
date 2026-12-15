@@ -82,12 +82,6 @@ const (
 	circuitOpenDuration     = 30 * time.Second
 )
 
-// Options configures optional Harbor client behaviors beyond Config.
-type Options struct {
-	// AllowInsecureHTTP permits plain http:// Harbor URLs (intended for local tests only).
-	AllowInsecureHTTP bool
-}
-
 type circuitBreaker struct {
 	mu                  sync.Mutex
 	consecutiveFailures int
@@ -213,11 +207,6 @@ func readLimited(r io.Reader, limit int64) ([]byte, error) {
 // NewClient creates a Harbor v2 client with defaults applied.
 // Plain http:// URLs are rejected unless cfg.AllowInsecureHTTP is true.
 func NewClient(cfg Config) (*Client, error) {
-	return NewClientWithOptions(cfg, Options{AllowInsecureHTTP: cfg.AllowInsecureHTTP})
-}
-
-// NewClientWithOptions creates a Harbor v2 client with explicit Options.
-func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	if base == "" {
 		return nil, errors.New("harbor URL is required")
@@ -229,17 +218,15 @@ func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("harbor URL must not contain embedded userinfo, query parameters, or fragments")
 	}
-	allowHTTP := opts.AllowInsecureHTTP || cfg.AllowInsecureHTTP
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 	case "http":
-		if !allowHTTP {
+		if !cfg.AllowInsecureHTTP {
 			return nil, fmt.Errorf("harbor URL %q uses insecure http:// scheme (requires https://)", base)
 		}
 	default:
 		return nil, fmt.Errorf("harbor URL %q must use https:// scheme", base)
 	}
-	cfg.AllowInsecureHTTP = allowHTTP
 	cfg.PublicProject = strings.TrimSpace(cfg.PublicProject)
 	if cfg.RobotTTL <= 0 {
 		cfg.RobotTTL = DefaultRobotTTL
@@ -733,7 +720,7 @@ func (c *Client) CreateRobot(ctx context.Context, req CreateRobotRequest) (*Robo
 		return nil, err
 	}
 	if status == http.StatusConflict {
-		if err := c.deleteRobotByName(ctx, req.Name, req.Level); err != nil {
+		if err := c.deleteRobotByName(ctx, req.Name, req.Level, req.Permissions); err != nil {
 			return nil, err
 		}
 		status, body, err = c.doJSON(ctx, http.MethodPost, "/api/v2.0/robots", req)
@@ -779,16 +766,47 @@ func matchesExactRobotName(fullName, shortName string) bool {
 	return false
 }
 
-func (c *Client) deleteRobotByName(ctx context.Context, shortName, level string) error {
+func (c *Client) deleteRobotByName(ctx context.Context, shortName, level string, expectedPerms []RobotPermission) error {
 	// Fast path: try exact name query first to avoid Harbor ILIKE full-table scans (PERF-03).
-	if found, err := c.deleteRobotByQuery(ctx, "name="+shortName, shortName, level, 1); err != nil || found {
+	if found, err := c.deleteRobotByQuery(ctx, "name="+shortName, shortName, level, expectedPerms, 1); err != nil || found {
 		return err
 	}
-	_, err := c.deleteRobotByQuery(ctx, "name=~"+shortName, shortName, level, maxRobotListPages)
+	_, err := c.deleteRobotByQuery(ctx, "name=~"+shortName, shortName, level, expectedPerms, maxRobotListPages)
 	return err
 }
 
-func (c *Client) deleteRobotByQuery(ctx context.Context, rawQuery, shortName, level string, maxPages int) (bool, error) {
+// robotPermissionsMatchScope verifies that an existing Harbor robot's permission
+// namespaces are a subset of the caller's expected project scope so a 409 name
+// collision can never delete another Workspace's or platform CI robot (SEC-05).
+func robotPermissionsMatchScope(existing, expected []RobotPermission) bool {
+	if len(expected) == 0 {
+		return true
+	}
+	if len(existing) == 0 {
+		return false
+	}
+	allowedNS := make(map[string]bool, len(expected))
+	for _, p := range expected {
+		if p.Kind == harborScopeProject && p.Namespace != "" {
+			allowedNS[p.Namespace] = true
+		}
+	}
+	for _, p := range existing {
+		if p.Kind != harborScopeProject || !allowedNS[p.Namespace] {
+			return false
+		}
+		for _, a := range p.Access {
+			if a.Action != "pull" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (c *Client) deleteRobotByQuery(
+	ctx context.Context, rawQuery, shortName, level string, expectedPerms []RobotPermission, maxPages int,
+) (bool, error) {
 	q := url.QueryEscape(rawQuery)
 	for page := 1; page <= maxPages; page++ {
 		path := fmt.Sprintf("/api/v2.0/robots?page=%d&page_size=%d&q=%s", page, robotListPageSize, q)
@@ -814,6 +832,12 @@ func (c *Client) deleteRobotByQuery(ctx context.Context, rawQuery, shortName, le
 				continue
 			}
 			if matchesExactRobotName(r.Name, shortName) {
+				if !robotPermissionsMatchScope(r.Permissions, expectedPerms) {
+					return true, fmt.Errorf(
+						"harbor robot %q (id=%d) belongs to a different project/permission scope; refusing to delete on 409 conflict: %w",
+						r.Name, r.ID, ErrProjectConflict,
+					)
+				}
 				return true, c.DeleteRobot(ctx, r.ID)
 			}
 		}

@@ -43,7 +43,6 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -78,6 +77,7 @@ const (
 	keyKind                          = "kind"
 	keyNamespace                     = "namespace"
 	protoTCP                         = "TCP"
+	protoUDP                         = "UDP"
 	entityHost                       = "host"
 	entityCluster                    = "cluster"
 	entityKubeAPIServer              = "kube-apiserver"
@@ -168,8 +168,9 @@ type WorkspaceReconciler struct {
 	QuotaDisabled bool
 	// QueueDisabled is true when the queue stage is disabled via --controllers.
 	QueueDisabled bool
-	// SyncDisabled is true when the NamespaceSync controller is disabled via --controllers.
-	SyncDisabled bool
+	// SharedSecretSyncDisabled disables cross-namespace shared Secret mirroring when
+	// --enable-shared-secret-sync=false so minimal RBAC never touches cluster Secrets (BUG-01).
+	SharedSecretSyncDisabled bool
 	// AccountsNamespace holds Tier 2 per-Workspace tenant ServiceAccounts.
 	AccountsNamespace string
 	// ManagersNamespace holds Tier 1 global platform/workspace manager ServiceAccounts.
@@ -179,9 +180,6 @@ type WorkspaceReconciler struct {
 	// ShardID and ShardCount partition Workspace ownership across horizontal shards.
 	ShardID    int
 	ShardCount int
-	// SharedSecretCache optionally supplies a namespace+shareable-label-scoped cache
-	// (retained for test injection; production collapses shareable Secrets into the main cache).
-	SharedSecretCache cache.Cache
 	// EnableStageShortCircuit forces per-stage digest short-circuiting even when
 	// SetupWithManager was not invoked (for unit tests and benchmarks).
 	EnableStageShortCircuit bool
@@ -204,7 +202,7 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces/finalizers,verbs=update
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspacetemplates;resourcepools,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces;secrets;configmaps;resourcequotas;limitranges,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=nodes;pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -508,12 +506,13 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 		}{ws.Spec.Quota, ws.Spec.StoragePools, ws.Spec.AdoptExistingNamespace, effectiveSuspend, quotaDefaultHash, gpuRes}),
 		queue: hashStageInput(struct {
 			Compute  *v1.WorkspaceComputeSpec
+			Quota    *v1.WorkspaceQuota
 			Pools    []string
 			Suspend  bool
 			Policy   v1.SuspendPolicy
 			CatHash  string
 			CompHash uint64
-		}{ws.Spec.Compute, ws.Spec.ResourcePools, effectiveSuspend, ws.Spec.SuspendPolicy, catHash, computeHash}),
+		}{ws.Spec.Compute, ws.Spec.Quota, ws.Spec.ResourcePools, effectiveSuspend, ws.Spec.SuspendPolicy, catHash, computeHash}),
 		shared: hashStageInput(struct {
 			SyncShared *bool
 			Adopt      bool
@@ -563,6 +562,12 @@ func (r *WorkspaceReconciler) handleDeletion(
 		r.clearWorkspaceState(ws.Name)
 		deleteWorkspaceMetrics(ws.Name, ns, statusNS)
 		return ctrl.Result{}, nil
+	}
+	// BUG-08: Wait for WorkspaceRegistryReconciler to finish revoking Harbor robots,
+	// deleting the pull Secret, and optionally deleting the Harbor project while the
+	// Namespace still carries workspace.scclabs.dev/name=<ws> and its UID.
+	if controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspaceRegistry) {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	if err := r.finalize(ctx, ws, cfg, ns); err != nil {
 		return ctrl.Result{}, err
@@ -705,11 +710,13 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	digests := computeWorkspaceStageDigests(ws, cfg, catHash, effectiveSuspend)
 	var prevPtr *workspaceSyncState
+	// BUG-20: Do not gate per-stage digest short-circuiting on ObservedGeneration == Generation;
+	// every stage's input digest (including namespace/network/quota/queue/shared/identity)
+	// independently tracks its own spec/config dependencies.
 	if r.stageShortCircuitEnabled() && hasPrev && prevState.synced &&
 		prevState.namespace == ns &&
 		prevState.suspended == effectiveSuspend &&
 		prevState.frozen == accessFrozen &&
-		ws.Status.ObservedGeneration == ws.Generation &&
 		meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNamespace) {
 		prevPtr = &prevState
 	}
@@ -829,22 +836,21 @@ func (r *WorkspaceReconciler) patchCoreStatus(
 		latestOrig := latest.DeepCopy()
 		latestReg := latest.Status.Registry.DeepCopy()
 		latestRegCond := meta.FindStatusCondition(latest.Status.Conditions, v1.ConditionRegistry)
-		existingConds := append([]metav1.Condition(nil), latest.Status.Conditions...)
 		latest.Status = *ws.Status.DeepCopy()
 		latest.Status.Registry = latestReg
-		// Merge conditions onto latest's already-persisted condition set so a
-		// concurrent status update can never drop NamespaceReady/Network/Quota/Queues.
-		mergedConds := existingConds
+		// BUG-20: Authoritatively replace core-owned conditions from this reconcile
+		// (so intentionally removed conditions such as cleared Network/Quota/Queues/Expired
+		// are never resurrected as zombies on 409 retry), while preserving only
+		// ConditionRegistry owned by WorkspaceRegistryReconciler.
+		mergedConds := make([]metav1.Condition, 0, len(ws.Status.Conditions)+1)
 		for _, c := range ws.Status.Conditions {
 			if c.Type == v1.ConditionRegistry {
 				continue
 			}
-			meta.SetStatusCondition(&mergedConds, c)
+			mergedConds = append(mergedConds, c)
 		}
 		if latestRegCond != nil {
 			meta.SetStatusCondition(&mergedConds, *latestRegCond)
-		} else {
-			meta.RemoveStatusCondition(&mergedConds, v1.ConditionRegistry)
 		}
 		latest.Status.Conditions = mergedConds
 		allReady := meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionReady)
@@ -1339,26 +1345,12 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Catalog != nil && !r.QueueDisabled {
 		b = b.WatchesRawSource(source.Channel(r.Catalog.Subscribe(), allWorkspacesStage(stageQueue)))
 	}
-	if r.SyncDisabled {
-		if r.SharedSecretCache != nil {
-			allWorkspacesForSecret := handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, _ *corev1.Secret) []reconcile.Request {
-				r.sharedNegCache.invalidateAll()
-				r.markAllStagesDirty(stageShared)
-				return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
-			})
-			b = b.WatchesRawSource(source.Kind(
-				r.SharedSecretCache,
-				&corev1.Secret{},
-				allWorkspacesForSecret,
-				r.sharedSourceSecretTypedPredicate(platformNS),
-			))
-		} else {
-			b = b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-				r.sharedNegCache.invalidateAll()
-				r.markAllStagesDirty(stageShared)
-				return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
-			}), builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
-		}
+	if !r.SharedSecretSyncDisabled {
+		b = b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+			r.sharedNegCache.invalidateAll()
+			r.markAllStagesDirty(stageShared)
+			return r.listShardedWorkspaceRequests(ctx, mgr.GetClient())
+		}), builder.WithPredicates(r.sharedSourceSecretPredicate(platformNS)))
 	}
 
 	return b.

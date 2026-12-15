@@ -282,7 +282,6 @@ func SharedClusterQueue(cohort, queue string) string {
 	return BoundedName("shared-" + c + "-" + q)
 }
 
-// SanitizeName lowercases s into a DNS-1123 label fragment, collapsing runs of
 var gpuSlugTable = []struct{ match, slug string }{
 	{"B300", "b300"},
 	{"B200", "b200"},
@@ -328,6 +327,7 @@ func isCanonicalSanitized(s string) bool {
 	return true
 }
 
+// SanitizeName lowercases s into a DNS-1123 label fragment, collapsing runs of
 // disallowed characters to a single dash.
 func SanitizeName(s string) string {
 	if isCanonicalSanitized(s) {

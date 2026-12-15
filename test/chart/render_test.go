@@ -770,7 +770,7 @@ func TestChartSecurityInvariants(t *testing.T) {
 	for _, want := range []string{
 		"workspace.scclabs.dev/access-enabled",
 		"workspace.scclabs.dev/access-frozen",
-		"workspace.scclabs.dev/frozen-roleref",
+		"workspace.scclabs.dev/frozen-role-ref",
 		"s.kind in ['User', 'Group']",
 		"!s.name.startsWith('system:')",
 		"!s.name.startsWith('kubeadm:')",
@@ -1049,7 +1049,6 @@ func TestChartManagerRuntimeTuningAndReuseValuesNullSafety(t *testing.T) {
 			"--set", "manager.zapDevelopment=null",
 			"--set", "manager.gomemlimit=null",
 			"--set", "admissionPolicy.hardeningPolicyActions=null",
-			"--set", "admissionPolicy.devboxHardeningActions=null",
 			"--set", "admissionPolicy.trustedControllerNamespaces=null",
 			"--set", "admissionPolicy.imagePolicy=null",
 			"--set", "prometheus.rules=null",
@@ -1269,13 +1268,12 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 	})
 
-	t.Run("hardening-canary-actions-and-backward-compat-fallback", func(t *testing.T) {
+	t.Run("hardening-canary-actions", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			flag string
 		}{
-			{name: "new-hardeningPolicyActions", flag: "admissionPolicy.hardeningPolicyActions={Warn,Audit}"},
-			{name: "legacy-devboxHardeningActions", flag: "admissionPolicy.devboxHardeningActions={Warn,Audit}"},
+			{name: "hardeningPolicyActions", flag: "admissionPolicy.hardeningPolicyActions={Warn,Audit}"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				objs, _ := renderChart(t, "workspace-system",
@@ -1460,8 +1458,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if !strings.Contains(crStr, `"workspaces"`) || !strings.Contains(crStr, `"clusterqueues"`) {
 			t.Errorf("expected workspaces (read-only) and clusterqueues in queue+resourcepool manager-role: %s", crStr)
 		}
-		if got := roleVerbsForResource(t, cr, "", "secrets"); !slices.Equal(got, []string{"get", "list", "watch"}) {
-			t.Errorf("queue+webhook without workspace must grant read-only [get list watch] on secrets, got %v", got)
+		if got := roleVerbsForResource(t, cr, "", "secrets"); !slices.Equal(got, []string{"get"}) {
+			t.Errorf("queue+webhook without workspace must grant single-object [get] on secrets (SEC-15), got %v", got)
 		}
 		if got := roleVerbsForResource(t, cr, "", "resourcequotas"); !slices.Equal(got, []string{"get", "list", "watch"}) {
 			t.Errorf("queue+webhook without workspace/quota must grant read-only [get list watch] on resourcequotas, got %v", got)
@@ -1624,8 +1622,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if got := roleVerbsForResource(t, qWHRole, "", "persistentvolumeclaims"); !slices.Equal(got, []string{"get", "list", "watch"}) {
 			t.Errorf("expected read-only persistentvolumeclaims get/list/watch for queue+webhook+juicefsMask, got %v", got)
 		}
-		if got := roleVerbsForResource(t, qWHRole, "", "secrets"); !slices.Equal(got, []string{"get", "list", "watch"}) {
-			t.Errorf("expected read-only secrets [get list watch] for queue+webhook without workspace, got %v", got)
+		if got := roleVerbsForResource(t, qWHRole, "", "secrets"); !slices.Equal(got, []string{"get"}) {
+			t.Errorf("expected single-object secrets [get] for queue+webhook without workspace (SEC-15), got %v", got)
 		}
 		if got := roleVerbsForResource(t, qWHRole, "", "resourcequotas"); !slices.Equal(got, []string{"get", "list", "watch"}) {
 			t.Errorf("expected read-only resourcequotas [get list watch] for queue+webhook without workspace/quota, got %v", got)
@@ -2682,8 +2680,20 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 		if got := roleVerbsForResource(t, mgrRole, "", "namespaces"); !slices.Equal(got, []string{"get", "list", "watch"}) {
 			t.Errorf("mode=webhook namespaces verbs = %v, want read-only [get list watch]", got)
 		}
-		if got := roleVerbsForResource(t, mgrRole, "", "secrets"); !slices.Equal(got, []string{"get", "list", "watch"}) {
-			t.Errorf("mode=webhook secrets verbs = %v, want read-only [get list watch]", got)
+		if got := roleVerbsForResource(t, mgrRole, "", "secrets"); !slices.Equal(got, []string{"get"}) {
+			t.Errorf("mode=webhook secrets verbs = %v, want single-object [get] (SEC-15)", got)
+		}
+		if got := roleVerbsForResource(t, mgrRole, "", "pods"); !slices.Equal(got, []string{"get"}) {
+			t.Errorf("mode=webhook pods verbs = %v, want single-object [get] (BUG-17)", got)
+		}
+		if got := roleVerbsForResource(t, mgrRole, "", "events"); len(got) != 0 {
+			t.Errorf("mode=webhook must not grant events write verbs (SEC-15), got %v", got)
+		}
+		if findObject(whModeObjs, "Role", "workspace-system", "testrel-workspace-leader-election-role") != nil {
+			t.Error("mode=webhook must not render leader-election-role (SEC-15)")
+		}
+		if findObject(whModeObjs, "Role", "workspace-accounts", "testrel-workspace-accounts-cleaner") != nil {
+			t.Error("mode=webhook must not render accounts-cleaner Role (SEC-15)")
 		}
 	})
 

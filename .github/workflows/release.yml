@@ -45,8 +45,28 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run lint, tests, Helm lint, and 14-gate consistency check
+      - name: Verify generated manifests, tag version, lint, tests, and 20-gate consistency check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
+          make manifests generate fmt vet
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Working tree has uncommitted/untracked changes after make manifests generate fmt vet:" >&2
+            git status --short >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            rel_ver="$INPUT_VERSION"
+          else
+            rel_ver="${REF_NAME#v}"
+          fi
+          chart_ver="$(awk '$1 == "version:" { gsub(/"/, "", $2); print $2; exit }' charts/workspace/Chart.yaml)"
+          if [[ "$rel_ver" != "$chart_ver" ]]; then
+            echo "Release version ($rel_ver) does not match charts/workspace/Chart.yaml version ($chart_ver)" >&2
+            exit 1
+          fi
           make lint
           make setup-envtest
           KUBEBUILDER_ASSETS="$(./bin/setup-envtest use "$(go list -m -f '{{.Version}}' k8s.io/api | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')" --bin-dir "$(pwd)/bin" -p path)" \
@@ -99,14 +119,14 @@ jobs:
       - name: Install ko
         env:
           KO_VERSION: 0.19.1
+          KO_SHA256: 635ac6ea3fd376c935fee597fbb29ab2c2449f49ef1655085fe3aa9c25fed7a5
         run: |
           dir="$(mktemp -d)"
           cd "$dir"
           base="https://github.com/ko-build/ko/releases/download/v${KO_VERSION}"
           archive="ko_${KO_VERSION}_Linux_x86_64.tar.gz"
           curl -fsSLO "$base/$archive"
-          curl -fsSLO "$base/checksums.txt"
-          grep " $archive\$" checksums.txt | sha256sum -c -
+          printf '%s  %s\n' "$KO_SHA256" "$archive" | sha256sum -c -
           tar -xzf "$archive" ko
           sudo install -m 0755 ko /usr/local/bin/ko
           ko version
@@ -122,7 +142,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           KO_DOCKER_REPO: ghcr.io/scclabs/workspace
-        run: ko build --bare --sbom=none --platform=linux/amd64,linux/arm64 --tags "$VERSION" --image-label "org.opencontainers.image.source=https://github.com/scclabs/workspace" ./cmd
+        run: ko build --bare --sbom=spdx --platform=linux/amd64,linux/arm64 --tags "$VERSION" --image-label "org.opencontainers.image.source=https://github.com/scclabs/workspace" ./cmd
 
   chart:
     name: Publish the Helm chart
@@ -157,17 +177,6 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Verify cross-artifact consistency and chart tests
-        run: |
-          make helm-lint
-          make verify-consistency
-          go test -race -count=1 ./test/chart/...
 
       - name: Package the chart
         env:

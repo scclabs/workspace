@@ -34,7 +34,7 @@ func TestBuildCiliumNetworkPolicyDefaultsBlockRFC1918CGNATPortsAndKubeAPIServer(
 		t.Fatalf("Parse(nil): %v", err)
 	}
 	net := v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeAllowAll}
-	cnp := buildCiliumNetworkPolicy(net, cfg, "team-a", nil, "team-a")
+	cnp := buildCiliumNetworkPolicyWithProfiles(net, cfg, "team-a", nil, "team-a", nil, nil)
 
 	egress, _, _ := unstructured.NestedSlice(cnp.Object, "spec", "egress")
 	rawEgress, _ := json.Marshal(egress)
@@ -159,7 +159,7 @@ func TestBuildCiliumNetworkPolicyAllowKubeAPIServerToggle(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cnp := buildCiliumNetworkPolicy(tc.net, tc.cfg, "team-a", nil, "team-a")
+			cnp := buildCiliumNetworkPolicyWithProfiles(tc.net, tc.cfg, "team-a", nil, "team-a", nil, nil)
 			if got := hasKubeAPIServerEgress(cnp); got != tc.want {
 				t.Fatalf("hasKubeAPIServerEgress = %v, want %v", got, tc.want)
 			}
@@ -199,8 +199,8 @@ network:
 		EgressAllowCIDRs: []string{"10.99.0.0/16", "198.51.100.0/24"},
 	}
 	profiles := resolveEgressProfiles(inSpec, cfg.Network.EgressProfiles)
-	cnp := buildCiliumNetworkPolicy(
-		profiles.Network, cfg, "team-a", nil, "team-a", profiles.ProfileCIDRs...,
+	cnp := buildCiliumNetworkPolicyWithProfiles(
+		profiles.Network, cfg, "team-a", nil, "team-a", profiles.PortlessProfileCIDRs, profiles.PortScoped,
 	)
 	applyProfilePortRulesToCilium(cnp, profiles.PortScoped)
 
@@ -246,10 +246,27 @@ network:
 		t.Fatalf("port-scoped 100.64.0.0/10 should not receive auto-excepts, got %v", exceptCGNAT)
 	}
 
+	// SEC-02: Port-scoped targets carved out of intranetCIDRs (corp-proxy:3128 and
+	// ingress.cidrs:7443) must have complementary egressDeny rules blocking all non-allowed
+	// TCP ports and all UDP ports so neither AllowAll nor Allowlist can reach arbitrary ports.
+	rawCNP, _ := json.Marshal(cnp.Object)
+	for _, want := range []string{
+		`"cidr":"10.30.40.50/32"`,
+		`"endPort":3127,"port":"1","protocol":"TCP"`,
+		`"endPort":65535,"port":"3129","protocol":"TCP"`,
+		`"cidr":"10.243.147.246/32"`,
+		`"endPort":7442,"port":"1","protocol":"TCP"`,
+		`"endPort":65535,"port":"7444","protocol":"TCP"`,
+	} {
+		if !strings.Contains(string(rawCNP), want) {
+			t.Fatalf("Cilium egressDeny missing SEC-02 port-complement rule %s; got %s", want, rawCNP)
+		}
+	}
+
 	// DenyAll must NOT auto-except any platform CIDRs.
-	denyCNP := buildCiliumNetworkPolicy(
+	denyCNP := buildCiliumNetworkPolicyWithProfiles(
 		v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll},
-		cfg, "team-a", nil, "team-a", profiles.ProfileCIDRs...,
+		cfg, "team-a", nil, "team-a", profiles.PortlessProfileCIDRs, profiles.PortScoped,
 	)
 	if exceptDeny := findIntranetExcepts(denyCNP, "10.0.0.0/8"); len(exceptDeny) != 0 {
 		t.Fatalf("DenyAll must not auto-except platform CIDRs, got %v", exceptDeny)
@@ -302,7 +319,7 @@ network:
 	}
 	profiles := resolveEgressProfiles(inSpec, cfg.Network.EgressProfiles)
 	npAllow := buildNetworkPolicy(
-		profiles.Network, cfg, "team-a", nil, "team-a", false, profiles.ProfileCIDRs...,
+		profiles.Network, cfg, "team-a", nil, "team-a", false, profiles.PortlessProfileCIDRs...,
 	)
 	applyProfilePortRulesToNetworkPolicy(npAllow, profiles.PortScoped, effectiveProfileDenyPrefixes(profiles.Network, cfg))
 	rawAllow, _ := json.Marshal(npAllow.Spec.Egress)
@@ -333,7 +350,9 @@ network:
 	// 1. DenyAll must deny IPv4/IPv6 via /1 halves (never /0, which collapses to
 	//    reserved:world in IPv4-only Cilium), preserving NodeLocalDNS, kube-apiserver
 	//    443/6443 deny, and cross-namespace NotIn deny outside [kube-system, team-a].
-	denyCNP := buildCiliumNetworkPolicy(v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll}, cfg, "team-a", nil, "team-a")
+	denyCNP := buildCiliumNetworkPolicyWithProfiles(
+		v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll}, cfg, "team-a", nil, "team-a", nil, nil,
+	)
 	denyRules, _, _ := unstructured.NestedSlice(denyCNP.Object, "spec", "egressDeny")
 	rawDeny, _ := json.Marshal(denyRules)
 	for _, want := range []string{
@@ -365,7 +384,7 @@ network:
 		EgressAllowNamespaces: []string{"peer-ns"},
 	}
 	profiles := resolveEgressProfiles(inAllow, cfg.Network.EgressProfiles)
-	allowCNP := buildCiliumNetworkPolicy(profiles.Network, cfg, "team-a", nil, "team-a", profiles.ProfileCIDRs...)
+	allowCNP := buildCiliumNetworkPolicyWithProfiles(profiles.Network, cfg, "team-a", nil, "team-a", profiles.PortlessProfileCIDRs, profiles.PortScoped)
 	allowDeny, _, _ := unstructured.NestedSlice(allowCNP.Object, "spec", "egressDeny")
 	rawAllowDeny, _ := json.Marshal(allowDeny)
 	for _, want := range []string{
@@ -387,10 +406,10 @@ network:
 
 	// 3. FQDN Allowlist must enforce cross-namespace NotIn deny without emitting /1 or /0 deny
 	//    (which would override toFQDNs in Cilium).
-	fqdnCNP := buildCiliumNetworkPolicy(v1.WorkspaceNetworkSpec{
+	fqdnCNP := buildCiliumNetworkPolicyWithProfiles(v1.WorkspaceNetworkSpec{
 		EgressMode:         v1.EgressModeAllowlist,
 		EgressAllowDomains: []string{"pypi.org"},
-	}, cfg, "team-a", nil, "team-a")
+	}, cfg, "team-a", nil, "team-a", nil, nil)
 	fqdnDeny, _, _ := unstructured.NestedSlice(fqdnCNP.Object, "spec", "egressDeny")
 	rawFQDNDeny, _ := json.Marshal(fqdnDeny)
 	for _, forbidden := range []string{`"cidr":"0.0.0.0/0"`, `"cidr":"0.0.0.0/1"`, `"cidr":"128.0.0.0/1"`} {

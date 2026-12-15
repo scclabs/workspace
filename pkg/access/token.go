@@ -37,6 +37,11 @@ func (c *Client) CreateToken(
 	if duration <= 0 {
 		return "", time.Time{}, fmt.Errorf("token duration must be positive, got %s", duration)
 	}
+	if duration < 10*time.Minute {
+		return "", time.Time{}, fmt.Errorf(
+			"token duration %s is below minimum Kubernetes TokenRequest lifetime of 10m", duration,
+		)
+	}
 	maxTTL := c.maxTokenTTL()
 	if duration > maxTTL {
 		return "", time.Time{}, fmt.Errorf("token duration %s exceeds maximum allowed %s", duration, maxTTL)

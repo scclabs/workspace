@@ -41,9 +41,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/internal/integration/cilium"
 	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/internal/platformloader"
+	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -365,9 +367,18 @@ func TestB3AndR2HorizontalSharding(t *testing.T) {
 		t.Fatalf("standalone NamespaceShardKey = %q, want standalone-sync", got)
 	}
 
-	// 2. BuildManagerCacheOptions attaches server-side shard selector on non-zero shards only.
+	// 2. BuildManagerCacheOptionsForMode attaches server-side shard selector on non-zero shards only.
 	all, _ := ParseControllers(DefaultControllersCSV(), false, true)
-	optsShard1 := BuildManagerCacheOptions(all, true, "workspace-system", "workspace-managers", 1, 4)
+	optsShard1 := BuildManagerCacheOptionsForMode(ManagerCacheOptionsInput{
+		Mode:               ModeAll,
+		EnabledControllers: all,
+		EnableKueue:        true,
+		PlatformNamespace:  "workspace-system",
+		ManagersNamespace:  "workspace-managers",
+		AccountsNamespace:  naming.AccountsNamespace,
+		ShardID:            1,
+		ShardCount:         4,
+	})
 	foundWSOpt := false
 	for obj, bo := range optsShard1.ByObject {
 		if _, ok := obj.(*v1.Workspace); ok {
@@ -380,7 +391,16 @@ func TestB3AndR2HorizontalSharding(t *testing.T) {
 	if !foundWSOpt {
 		t.Fatal("expected Workspace ByObject entry on non-zero shard")
 	}
-	optsShard0 := BuildManagerCacheOptions(all, true, "workspace-system", "workspace-managers", 0, 4)
+	optsShard0 := BuildManagerCacheOptionsForMode(ManagerCacheOptionsInput{
+		Mode:               ModeAll,
+		EnabledControllers: all,
+		EnableKueue:        true,
+		PlatformNamespace:  "workspace-system",
+		ManagersNamespace:  "workspace-managers",
+		AccountsNamespace:  naming.AccountsNamespace,
+		ShardID:            0,
+		ShardCount:         4,
+	})
 	for obj := range optsShard0.ByObject {
 		if _, ok := obj.(*v1.Workspace); ok {
 			t.Fatal("Shard 0 must watch all Workspaces without shard selector")
@@ -440,15 +460,20 @@ func TestB3AndR2HorizontalSharding(t *testing.T) {
 		t.Fatalf("Workspace shard label = %q, want %q", gotWS.Labels[naming.LabelShard], wantShard)
 	}
 
-	// 4. HardwareCatalogSyncReconciler cold-start Start populates Catalog even on empty cluster.
+	// 4. HardwareCatalogSyncReconciler populates Catalog from ConfigMap/workspace-hardware-catalog.
 	cat := NewClusterHardwareCatalog()
-	emptyClient := fake.NewClientBuilder().WithScheme(s).Build()
-	syncR := &HardwareCatalogSyncReconciler{Client: emptyClient, Catalog: cat}
-	if err := syncR.Start(ctx); err != nil {
-		t.Fatalf("HardwareCatalogSyncReconciler.Start: %v", err)
+	pubClient := fake.NewClientBuilder().WithScheme(s).Build()
+	srcCat := NewClusterHardwareCatalog()
+	srcCat.Update(capacity.ClusterCapacityResult{Phase: "Ready", InvariantHeld: true}, nil, nil, nil)
+	if err := publishHardwareCatalogConfigMap(ctx, pubClient, platform.Namespace(), srcCat.Load()); err != nil {
+		t.Fatalf("publishHardwareCatalogConfigMap: %v", err)
+	}
+	syncR := &HardwareCatalogSyncReconciler{Client: pubClient, Catalog: cat}
+	if _, err := syncR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}); err != nil {
+		t.Fatalf("HardwareCatalogSyncReconciler.Reconcile: %v", err)
 	}
 	if cat.Load() == nil {
-		t.Fatal("expected Catalog.Load() non-nil after cold-start warmup")
+		t.Fatal("expected Catalog.Load() non-nil after ConfigMap warmup")
 	}
 }
 
@@ -458,12 +483,20 @@ func TestB8ApplyLocalQueueAsyncFinalizerRequeue(t *testing.T) {
 	s := newControllerTestScheme(t)
 	ctx := context.Background()
 	now := metav1.Now()
-	existing := kueue.LocalQueueForClusterQueue("team-a", naming.OndemandQueueName, "old-cq", nil)
+	existing := kueue.LocalQueueWithOptions(kueue.LocalQueueOptions{
+		Namespace:    "team-a",
+		Name:         naming.OndemandQueueName,
+		ClusterQueue: "old-cq",
+	})
 	existing.SetFinalizers([]string{"kueue.x-k8s.io/resource-in-use"})
 	existing.SetDeletionTimestamp(&now)
 
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(existing).Build()
-	desired := kueue.LocalQueueForClusterQueue("team-a", naming.OndemandQueueName, "new-cq", nil)
+	desired := kueue.LocalQueueWithOptions(kueue.LocalQueueOptions{
+		Namespace:    "team-a",
+		Name:         naming.OndemandQueueName,
+		ClusterQueue: "new-cq",
+	})
 	requeue, err := applyLocalQueue(ctx, cl, desired)
 	if err != nil {
 		t.Fatalf("expected nil error during async LocalQueue deletion, got %v", err)
@@ -517,11 +550,15 @@ func TestB9NodeTaintPatchOptimisticLock(t *testing.T) {
 		t.Fatal("expected resourceVersion optimistic lock in raw node taint patch")
 	}
 
-	// 2. stripTaintKeyFromNode path.
+	// 2. stripTaintKeyFromNode path (must not mutate caller's shared cache Node in place).
 	sawResourceVersion = false
 	rp := &ResourcePoolReconciler{Client: cl}
-	if err := rp.stripTaintKeyFromNode(ctx, node.DeepCopy(), "dedicated"); err != nil {
+	nodeSnap := node.DeepCopy()
+	if _, err := rp.stripTaintKeyFromNode(ctx, nodeSnap, "dedicated"); err != nil {
 		t.Fatalf("stripTaintKeyFromNode: %v", err)
+	}
+	if !instancetype.NodeHasTaintKey(nodeSnap, "dedicated") {
+		t.Fatal("stripTaintKeyFromNode must not mutate the input shared informer cache Node in place (BUG-05)")
 	}
 	if !sawResourceVersion {
 		t.Fatal("expected resourceVersion optimistic lock in stripTaintKeyFromNode patch")

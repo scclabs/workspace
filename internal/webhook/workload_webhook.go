@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"gomodules.xyz/jsonpatch/v2"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -379,9 +380,6 @@ func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admiss
 	if err := json.Unmarshal(req.Object.Raw, &scale); err != nil {
 		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
 	}
-	if scale.Spec.Replicas == 0 || scale.Spec.Replicas >= 2 {
-		return admission.Allowed("scale replicas allowed"), reasonOK
-	}
 	nsName := req.Namespace
 	if nsName == "" {
 		nsName = scale.Metadata.Namespace
@@ -416,6 +414,26 @@ func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admiss
 			return admission.Allowed("scale target not found"), reasonOK
 		}
 		return admission.Errored(http.StatusInternalServerError, err), reasonInternalError
+	}
+	// SEC-07: Enforce protected workload immutability on */scale BEFORE allowing
+	// replicas==0 or replicas>=2 so non-trusted tenants cannot DoS or bypass Kueue
+	// quotas on platform-owned trusted-workload or helper controllers.
+	if parent.GetAnnotations()[naming.AnnotationTrustedWorkload] == valueTrue {
+		return admission.Denied("cannot scale protected trusted-workload via /scale subresource"), reasonSecurityGuard
+	}
+	if helperKey, isHelper := helperRoleLabelKey(parent.GetLabels(), cfg, m.EnabledIntegrations); isHelper {
+		return admission.Denied(fmt.Sprintf("cannot scale protected %s=helper workload via /scale subresource", helperKey)), reasonSecurityGuard
+	}
+	tmplMetaAnns := stringMapAt(parent.Object, "spec", "template", "metadata", "annotations")
+	tmplMetaLabels := stringMapAt(parent.Object, "spec", "template", "metadata", metaKeyLabels)
+	if tmplMetaAnns[naming.AnnotationTrustedWorkload] == valueTrue {
+		return admission.Denied("cannot scale protected trusted-workload via /scale subresource"), reasonSecurityGuard
+	}
+	if helperKey, isHelper := helperRoleLabelKey(tmplMetaLabels, cfg, m.EnabledIntegrations); isHelper {
+		return admission.Denied(fmt.Sprintf("cannot scale protected %s=helper workload via /scale subresource", helperKey)), reasonSecurityGuard
+	}
+	if scale.Spec.Replicas == 0 || scale.Spec.Replicas >= 2 {
+		return admission.Allowed("scale replicas allowed"), reasonOK
 	}
 	// Only enforce multi-node RDMA check if the workload actually uses RDMA.
 	if countWorkloadRDMAPods(parent, parent.GetLabels(), parent.GetAnnotations()) == 0 {
@@ -551,8 +569,8 @@ func validateProtectedTrustedOrHelperUpdate(
 			return true, fmt.Errorf("cannot verify spec immutability for workload carrying %s: %w", marker, err)
 		}
 	}
-	stripAllowedProtectedUpdateSpecFields(env.Kind, oldSpecMap, isKueueCaller)
-	stripAllowedProtectedUpdateSpecFields(env.Kind, newSpecMap, isKueueCaller)
+	stripAllowedProtectedUpdateSpecFields(oldSpecMap, isKueueCaller)
+	stripAllowedProtectedUpdateSpecFields(newSpecMap, isKueueCaller)
 	if !equality.Semantic.DeepEqual(oldSpecMap, newSpecMap) {
 		return true, fmt.Errorf("cannot modify spec of workload carrying %s as a non-trusted caller", marker)
 	}
@@ -594,7 +612,7 @@ func findProtectedWorkloadMarker(
 	return ""
 }
 
-func stripAllowedProtectedUpdateSpecFields(_ string, specMap map[string]any, isKueueCaller bool) {
+func stripAllowedProtectedUpdateSpecFields(specMap map[string]any, isKueueCaller bool) {
 	if len(specMap) == 0 {
 		return
 	}
@@ -622,7 +640,7 @@ func stripKueueSchedulingFields(tmplRaw any) {
 		return
 	}
 	if meta, ok := tmpl["metadata"].(map[string]any); ok {
-		delete(meta, "labels")
+		delete(meta, metaKeyLabels)
 		delete(meta, "annotations")
 		if len(meta) == 0 {
 			delete(tmpl, "metadata")
@@ -694,7 +712,9 @@ func (m *WorkloadMutator) prepareTopLevelQueue(
 			}
 		}
 	}
-	injectQueueDefaults := effectiveQueue != "" && req.Operation != admissionv1.Update
+	// BUG-26: Re-inject queue priority defaults when cleared to "" on non-trusted
+	// UPDATE for mutable workload kinds (never mutate immutable Job spec.template).
+	injectQueueDefaults := effectiveQueue != "" && (req.Operation != admissionv1.Update || (!trusted && !isKueueCaller && env.Kind != kindJob))
 	if err := m.applyWorkloadPriorityClass(
 		req, env, cronMeta, effectiveQueue, trusted, isKueueCaller, cfg,
 	); err != nil {
@@ -1089,7 +1109,11 @@ func (m *WorkloadMutator) isVerifiedTrustedReplicaSet(
 				return trusted, nil
 			}
 		}
-		dep, fetchErr := fetchOwnerObject(ctx, m.Client, namespace, ref)
+		// BUG-16: Detach singleflight lookup from caller ctx cancellation so one
+		// canceled request never fails coalesced sibling admission waiters.
+		sfCtx, sfCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer sfCancel()
+		dep, fetchErr := fetchOwnerObject(sfCtx, m.Client, namespace, ref)
 		if fetchErr != nil || (ref.UID != "" && dep.GetUID() != ref.UID) {
 			return false, fetchErr
 		}
@@ -1129,11 +1153,9 @@ func addedOrModifiedControllerOwnerRef(oldRefs, newRefs []metav1.OwnerReference)
 	return nil
 }
 
-// describeScopedKey renders a "label:key" / "annotation:key" entry as `label "key"`.
 // injectDefaultJobTTL injects the Namespace default spec.ttlSecondsAfterFinished
 // onto batch/v1 Jobs that do not set it explicitly. It runs only on CREATE and
-// reads the workspace.scclabs.dev/default-job-ttl label, so no CRD lookup is
-// performed on the admission hot path.
+// reads the cached Workspace.spec.compute defaultJobTTLSecondsAfterFinished.
 func injectDefaultJobTTL(env *workloadEnvelope, nsInfo *admissionNamespaceInfo) []jsonpatch.JsonPatchOperation {
 	if env == nil || env.Kind != kindJob || nsInfo == nil || nsInfo.defaultJobTTL <= 0 {
 		return nil
@@ -1310,12 +1332,41 @@ func collectPreservedProtectedMetadataEnv(
 			PodTemplateOverrides []struct {
 				Metadata rawTemplateMeta `json:"metadata,omitempty"`
 			} `json:"podTemplateOverrides,omitempty"`
+			RuntimePatches []any `json:"runtimePatches,omitempty"`
 		}
 		if err := json.Unmarshal(oldEnv.Spec, &spec); err == nil {
 			for i := range spec.PodTemplateOverrides {
 				scope := "spec.podTemplateOverrides[" + strconv.Itoa(i) + "]"
-				recordMap(scope, "labels", spec.PodTemplateOverrides[i].Metadata.Labels)
-				recordMap(scope, "annotations", spec.PodTemplateOverrides[i].Metadata.Annotations)
+				recordMap(scope, metaKeyLabels, spec.PodTemplateOverrides[i].Metadata.Labels)
+				recordMap(scope, metaKeyAnnotations, spec.PodTemplateOverrides[i].Metadata.Annotations)
+			}
+			if len(spec.RuntimePatches) > 0 {
+				var walkMeta func(v any, curPath string)
+				walkMeta = func(v any, curPath string) {
+					switch t := v.(type) {
+					case map[string]any:
+						scope := strings.TrimSuffix(curPath, ".metadata")
+						for _, metaField := range []string{metaKeyLabels, metaKeyAnnotations} {
+							if kv, ok := t[metaField].(map[string]any); ok {
+								strMap := make(map[string]string, len(kv))
+								for k, val := range kv {
+									if sv, ok := val.(string); ok {
+										strMap[k] = sv
+									}
+								}
+								recordMap(scope, metaField, strMap)
+							}
+						}
+						for k, child := range t {
+							walkMeta(child, curPath+"."+k)
+						}
+					case []any:
+						for i, child := range t {
+							walkMeta(child, curPath+"["+strconv.Itoa(i)+"]")
+						}
+					}
+				}
+				walkMeta(spec.RuntimePatches, "spec.runtimePatches")
 			}
 		}
 	}
@@ -1396,7 +1447,7 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *w
 	}
 
 	if len(wctx.templates) == 0 {
-		if wctx.protectedExistingMarker {
+		if wctx.protectedExistingMarker || isTemplateOnlyKind(wctx.env.Kind) {
 			return false, topRDMA, nil
 		}
 		if wctx.defaultIT != "" && instanceTypeFromLabels(topLabels) == "" {
@@ -1490,6 +1541,11 @@ func (m *WorkloadMutator) validatePodTemplateMetadata(
 	if m.KueueEnabled && !wctx.isKueueCaller {
 		queue := wctx.effectiveQueue
 		if q := tmplLabels[labelKueueQueueName]; q != "" {
+			if wctx.nsInfo != nil && wctx.nsInfo.queueManaged {
+				if err := validateEnabledQueueName(q, wctx.nsInfo.enabledQueues); err != nil {
+					return false, err
+				}
+			}
 			queue = q
 		}
 		if queue == "" && wctx.nsInfo != nil && wctx.nsInfo.queueManaged {
@@ -1606,7 +1662,7 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		ensureSpecSnap()
 	}
 	queueAligned, qErr := alignQueuePriorityAndLabelsWithAllowed(
-		wctx.effectiveQueue, &tmplLabels, podSpec, wctx.injectQueueDefaults, wctx.trusted || wctx.isKueueCaller, naming.PriorityBatch, wctx.valOpts.allowedPriorityClasses,
+		wctx.effectiveQueue, podSpec, wctx.injectQueueDefaults, wctx.trusted || wctx.isKueueCaller, naming.PriorityBatch, wctx.valOpts.allowedPriorityClasses,
 	)
 	if qErr != nil {
 		return false, false, qErr
@@ -1636,7 +1692,7 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		)
 	}
 	return m.mutatePodTemplateWithInstanceType(
-		ctx, wctx, entry, podSpec, itName, &origSpec, ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable,
+		ctx, wctx, entry, podSpec, itName, topLabels, topAnns, &origSpec, ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable,
 		origLabels, &tmplLabels, origAnns, &tmplAnns, queueAligned,
 	)
 }
@@ -1647,6 +1703,8 @@ func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
 	entry *extractedTemplate,
 	podSpec *corev1.PodSpec,
 	itName string,
+	topLabels map[string]string,
+	topAnns map[string]string,
 	origSpec *podSpecPatchSnapshot,
 	ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable func(),
 	origLabels map[string]string,
@@ -1655,8 +1713,6 @@ func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
 	tmplAnns *map[string]string,
 	queueAligned bool,
 ) (bool, bool, error) {
-	topLabels := wctx.env.Metadata.Labels
-	topAnns := wctx.env.Metadata.Annotations
 	it, rdmaRequested, err := m.resolveAndValidateInstanceType(ctx, itName, *tmplLabels, *tmplAnns, topLabels, topAnns, wctx.cfg)
 	if err != nil {
 		return false, false, err
@@ -1696,7 +1752,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
 		specChanged = true
 	}
 	if !wctx.trusted {
-		if err := validateFinalRuntimeClass(podSpec, isMIGInstanceType(it), extraGPUs...); err != nil {
+		if err := validateFinalRuntimeClass(podSpec, isMIGInstanceType(it), wctx.cfg, extraGPUs...); err != nil {
 			return false, false, err
 		}
 	}
@@ -1782,7 +1838,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithoutInstanceType(
 		optChanged = true
 	}
 	if !wctx.trusted {
-		if err := validateFinalRuntimeClass(podSpec, false, gpuExtraResources(wctx.cfg)...); err != nil {
+		if err := validateFinalRuntimeClass(podSpec, false, wctx.cfg, gpuExtraResources(wctx.cfg)...); err != nil {
 			return false, false, err
 		}
 	}
@@ -1815,7 +1871,7 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	if ps.NodeName != "" {
 		return fmt.Errorf("spec.nodeName cannot be set directly in Workspace namespaces")
 	}
-	if ps.RuntimeClassName != nil && !slices.Contains(allowedRuntimeClasses, *ps.RuntimeClassName) {
+	if ps.RuntimeClassName != nil && !isAllowedRuntimeClass(*ps.RuntimeClassName, cfg) {
 		return fmt.Errorf("runtimeClassName %q is not allowed in Workspace namespaces", *ps.RuntimeClassName)
 	}
 	if err := validateTenantPriorityClassWithAllowed(ps.PriorityClassName, opts.kueueEnabled, opts.allowedPriorityClasses); err != nil {
@@ -1915,10 +1971,35 @@ func collectExistingPoolTolerationsEnv(oldEnv *workloadEnvelope, oldTemplates []
 			PodTemplateOverrides []struct {
 				Spec json.RawMessage `json:"spec,omitempty"`
 			} `json:"podTemplateOverrides,omitempty"`
+			RuntimePatches []any `json:"runtimePatches,omitempty"`
 		}
 		if err := json.Unmarshal(oldEnv.Spec, &spec); err == nil {
 			for i := range spec.PodTemplateOverrides {
 				decodeSpecTols(spec.PodTemplateOverrides[i].Spec)
+			}
+			if len(spec.RuntimePatches) > 0 {
+				var walkTols func(v any)
+				walkTols = func(v any) {
+					switch t := v.(type) {
+					case map[string]any:
+						if rawTols, ok := t["tolerations"]; ok && rawTols != nil {
+							if b, mErr := json.Marshal(rawTols); mErr == nil {
+								var tols []corev1.Toleration
+								if uErr := json.Unmarshal(b, &tols); uErr == nil {
+									appendTols(tols)
+								}
+							}
+						}
+						for _, child := range t {
+							walkTols(child)
+						}
+					case []any:
+						for _, child := range t {
+							walkTols(child)
+						}
+					}
+				}
+				walkTols(spec.RuntimePatches)
 			}
 		}
 	case kindDevBox:

@@ -31,7 +31,7 @@ import (
 const (
 	defaultWebhookCacheMaxEntries = 65536
 	defaultRDMAOwnerCacheTTL      = 15 * time.Second
-	defaultOwnerVerifyCacheTTL    = 5 * time.Second
+	defaultOwnerVerifyCacheTTL    = 1 * time.Second
 	defaultPVCMaskPositiveTTL     = 60 * time.Second
 	defaultPVCMaskNegativeTTL     = 5 * time.Second
 

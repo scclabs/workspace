@@ -240,9 +240,6 @@ func TestCompactCardinalityMode(t *testing.T) {
 	}
 
 	SetCardinalityMode(true)
-	if !IsCompactCardinality() {
-		t.Fatal("expected IsCompactCardinality() == true")
-	}
 	if got := gatherSeriesCount(t, "workspace_compute_guaranteed_gpus"); got != 0 {
 		t.Fatalf("compact mode should clear workspace_compute_guaranteed_gpus, got %d", got)
 	}

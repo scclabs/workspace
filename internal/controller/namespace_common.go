@@ -465,7 +465,12 @@ func managedCorePayloadMatches(desired, existing client.Object) (matched, handle
 		return ok && secretPayloadMatches(d, e), true
 	case *corev1.ConfigMap:
 		e, ok := existing.(*corev1.ConfigMap)
-		return ok && maps.Equal(d.Data, e.Data) && byteMapEqual(d.BinaryData, e.BinaryData), true
+		if !ok {
+			return false, true
+		}
+		dImm := d.Immutable != nil && *d.Immutable
+		eImm := e.Immutable != nil && *e.Immutable
+		return dImm == eImm && maps.Equal(d.Data, e.Data) && byteMapEqual(d.BinaryData, e.BinaryData), true
 	case *corev1.ServiceAccount:
 		e, ok := existing.(*corev1.ServiceAccount)
 		return ok && serviceAccountPayloadMatches(d, e), true

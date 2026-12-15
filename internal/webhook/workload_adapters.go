@@ -208,6 +208,10 @@ var workloadAdapters = map[string]*workloadAdapter{
 		extractTemplatesLite: extractLWSTemplates[litePodSpec],
 		countRDMAPods:        lwsRDMAPodsPerGroup,
 	},
+	kindSandbox: {
+		extractTemplates:     extractSandboxTemplates[corev1.PodSpec],
+		extractTemplatesLite: extractSandboxTemplates[litePodSpec],
+	},
 	kindSandboxTemplate: {
 		templateOnly:         true,
 		extractTemplates:     extractSandboxTemplates[corev1.PodSpec],
@@ -517,8 +521,6 @@ func extractTemplatesGenericFallback(specMap map[string]any) ([]extractedTemplat
 	}
 	return out, nil
 }
-
-// ---- DevBox adapter (gated behind cfg.Integrations.DevBox) ----
 
 func validateMultinodeRDMAWorkload(obj *unstructured.Unstructured) error {
 	topLabels := obj.GetLabels()

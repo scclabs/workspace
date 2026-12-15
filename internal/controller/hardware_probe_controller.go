@@ -29,13 +29,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -52,6 +50,7 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/platformloader"
+	"github.com/scclabs/workspace/internal/resourcepool"
 	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
@@ -157,7 +156,6 @@ type NodeHardwareProbeReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=create;get;list;patch;watch
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=instancetypes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=resourcepools,verbs=get;list;watch;create;update;patch
 
@@ -372,73 +370,6 @@ func (r *NodeHardwareProbeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return ctrl.Result{}, nil
 }
 
-// PriorityClassInstaller creates the platform PriorityClasses once the manager
-// starts, retrying until they exist. They are cluster-wide constants, so there
-// is no need to revisit them on every Node event.
-type PriorityClassInstaller struct {
-	Client client.Client
-}
-
-// NeedLeaderElection makes only the leader create the PriorityClasses.
-func (PriorityClassInstaller) NeedLeaderElection() bool { return true }
-
-// Start creates the PriorityClasses and returns once they exist or ctx ends.
-func (p PriorityClassInstaller) Start(ctx context.Context) error {
-	log := logf.FromContext(ctx).WithName("priorityclass-installer")
-	return wait.PollUntilContextCancel(ctx, 10*time.Second, true, func(ctx context.Context) (bool, error) {
-		if err := ensurePlatformPriorityClasses(ctx, p.Client); err != nil {
-			log.Error(err, "Failed to ensure platform PriorityClasses, retrying")
-			return false, nil
-		}
-		return true, nil
-	})
-}
-
-func ensurePlatformPriorityClasses(ctx context.Context, c client.Client) error {
-	never := corev1.PreemptNever
-	lower := corev1.PreemptLowerPriority
-	classes := []schedulingv1.PriorityClass{
-		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityServing},
-			Value:            10000,
-			PreemptionPolicy: &lower,
-			Description:      "High priority for online inference and serving workloads.",
-		},
-		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityInteractive},
-			Value:            5000,
-			PreemptionPolicy: &lower,
-			Description:      "Standard priority for interactive development and notebook workloads.",
-		},
-		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PriorityBatch},
-			Value:            1000,
-			PreemptionPolicy: &lower,
-			Description:      "Standard priority for guaranteed training and batch jobs.",
-		},
-		{
-			ObjectMeta:       metav1.ObjectMeta{Name: naming.PrioritySpot},
-			Value:            -1000,
-			PreemptionPolicy: &never,
-			Description:      "Opportunistic preemptible priority for Spot workloads; yields to all regular workloads.",
-		},
-	}
-	var errs []error
-	log := logf.FromContext(ctx)
-	for i := range classes {
-		err := c.Create(ctx, &classes[i])
-		if apierrors.IsAlreadyExists(err) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("create priorityclass %s: %w", classes[i].Name, err))
-			continue
-		}
-		log.Info("Created PriorityClass", "name", classes[i].Name, "value", classes[i].Value)
-	}
-	return errors.Join(errs...)
-}
-
 // reconcileNodeHardwareAndAutoPool merges canonical hardware flavor labels
 // (gpu-model, rdma, removing legacy provisioning) and LabelAutoPool into a
 // single Node patch, then ensures the node's auto-managed elastic ResourcePool.
@@ -599,12 +530,34 @@ func isNodeEligibleForAutoPoolWithLabels(
 	if nodeLabels[naming.LabelPool] != "" {
 		return false
 	}
+	// BUG-06: Exempt platform-managed hardware-unhealthy, node-warming, and
+	// pool-owned taints recorded in AnnotationManagedPoolTaints so auto-managed
+	// pools never enter an add/strip oscillation loop with ResourcePoolReconciler
+	// or permanently strand warming nodes.
+	managedPoolTaints := resourcepool.ParseManagedPoolTaints(node.Annotations[naming.AnnotationManagedPoolTaints])
+	isManagedPoolTaint := func(t corev1.Taint) bool {
+		for _, poolTaints := range managedPoolTaints {
+			for _, mt := range poolTaints {
+				eff := corev1.TaintEffect(mt.Effect)
+				if eff == "" {
+					eff = corev1.TaintEffectNoSchedule
+				}
+				if mt.Key == t.Key && mt.Value == t.Value && eff == t.Effect {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	for _, t := range node.Spec.Taints {
 		if t.Effect != corev1.TaintEffectNoSchedule && t.Effect != corev1.TaintEffectNoExecute {
 			continue
 		}
 		if instancetype.IsGPUResourceNameWithExtra(corev1.ResourceName(t.Key), extraGPUs) ||
-			strings.HasPrefix(t.Key, "node.kubernetes.io/") {
+			strings.HasPrefix(t.Key, "node.kubernetes.io/") ||
+			t.Key == naming.TaintHardwareUnhealthy ||
+			t.Key == naming.TaintNodeWarming ||
+			isManagedPoolTaint(t) {
 			continue
 		}
 		return false
@@ -739,6 +692,8 @@ func reconcileHardwareInstanceTypes(
 		desired[it.Name] = true
 		existing, found := existingByName[it.Name]
 		if found {
+			// Preserve existing Spec.RDMA during transient RDMA node drains (do not
+			// wipe Spec.RDMA when only non-RDMA nodes remain temporarily).
 			if existing.Annotations[naming.AnnotationAutoManaged] != valueTrue ||
 				it.Spec.RDMA == nil ||
 				equality.Semantic.DeepEqual(existing.Spec.RDMA, it.Spec.RDMA) {
@@ -750,7 +705,7 @@ func reconcileHardwareInstanceTypes(
 				errs = append(errs, fmt.Errorf("sync instancetype %s rdma: %w", it.Name, err))
 				continue
 			}
-			log.Info("Synced auto-managed InstanceType RDMA", "instancetype", it.Name, "mode", it.Spec.RDMA.Mode)
+			log.Info("Synced auto-managed InstanceType RDMA", "instancetype", it.Name, "mode", existing.Spec.RDMA.Mode)
 			continue
 		}
 		if err := c.Create(ctx, it); err != nil && !apierrors.IsAlreadyExists(err) {

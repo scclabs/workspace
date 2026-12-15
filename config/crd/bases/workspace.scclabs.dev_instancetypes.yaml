@@ -147,8 +147,8 @@ spec:
                     extended resource
                   rule: size(self.resources) > 0 && self.resources.all(k, !(k in ['cpu',
                     'memory', 'ephemeral-storage', 'nvidia.com/gpu', 'amd.com/gpu'])
-                    && !k.startsWith('huawei.com/Ascend') && !k.startsWith('nvidia.com/mig-')
-                    && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))
+                    && !k.startsWith('hugepages-') && !k.endsWith('/gpu') && !k.startsWith('huawei.com/Ascend')
+                    && !k.startsWith('nvidia.com/mig-') && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))
                 - message: rdma.annotations is only allowed when mode is Multus
                   rule: '!has(self.mode) || self.mode != ''IB'' || !has(self.annotations)
                     || size(self.annotations) == 0'

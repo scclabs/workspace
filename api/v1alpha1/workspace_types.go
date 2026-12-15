@@ -89,9 +89,10 @@ type WorkspaceQuota struct {
 	// Recommended when spec.compute.instanceTypePolicy is Optional or Kueue is disabled.
 	// +optional
 	MaxMemory *resource.Quantity `json:"maxMemory,omitempty"`
-	// maxGPUs optionally caps total GPU requests (requests.nvidia.com/gpu) across
-	// the workspace namespace via native ResourceQuota. Leave nil when Kueue manages
-	// GPU quotas; set 0 to forbid GPU requests or a positive integer to cap them.
+	// maxGPUs optionally caps total GPU requests across all configured accelerator
+	// resources (platform config gpu.resourceNames, defaulting to nvidia.com/gpu)
+	// via native ResourceQuota. Leave nil when Kueue manages GPU quotas; set 0 to
+	// forbid GPU requests or a positive integer to cap them.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxGPUs *int32 `json:"maxGPUs,omitempty"`
@@ -193,6 +194,7 @@ type WorkspaceElasticQueueSpec struct {
 	Enabled *bool `json:"enabled,omitempty"`
 	// borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
 	// Omitted families default to unlimited borrowing up to cohort capacity; 0 forbids borrowing.
+	// +kubebuilder:validation:XValidation:rule="self.all(k, self[k] >= 0)",message="borrowLimitByFamily values must be non-negative"
 	// +optional
 	BorrowLimitByFamily map[string]int32 `json:"borrowLimitByFamily,omitempty"`
 	// maxExecutionTime optionally sets the default and upper-bound maximum workload
@@ -292,10 +294,10 @@ const (
 )
 
 // WorkspaceNetworkSpec configures network isolation, outbound egress, and gateway access mode.
-// +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0))",message="egressAllowCIDRs and egressAllowDomains must be empty when egressMode is DenyAll"
+// +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0) && (!has(self.egressProfiles) || size(self.egressProfiles) == 0))",message="egressAllowCIDRs, egressAllowDomains, and egressProfiles must be empty when egressMode is DenyAll"
 // +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || !has(self.allowKubeAPIServer) || !self.allowKubeAPIServer",message="allowKubeAPIServer must not be true when egressMode is DenyAll"
-// +kubebuilder:validation:XValidation:rule="!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns, !(ns in ['kube-system', 'kube-public', 'kube-node-lease', 'workspace-system']))",message="egressAllowNamespaces must not include reserved system namespaces"
-// +kubebuilder:validation:XValidation:rule="!has(self.ingressAllowNamespaces) || self.ingressAllowNamespaces.all(ns, !(ns in ['kube-system', 'kube-public', 'kube-node-lease', 'workspace-system']))",message="ingressAllowNamespaces must not include reserved system namespaces"
+// +kubebuilder:validation:XValidation:rule="!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns, !(ns in ['default', 'kube-system', 'kube-public', 'kube-node-lease', 'workspace-system', 'workspace-accounts', 'workspace-managers', 'kueue-system', 'cert-manager', 'cilium-secrets']) && !ns.startsWith('kube-'))",message="egressAllowNamespaces must not include reserved system namespaces"
+// +kubebuilder:validation:XValidation:rule="!has(self.ingressAllowNamespaces) || self.ingressAllowNamespaces.all(ns, !(ns in ['default', 'kube-system', 'kube-public', 'kube-node-lease', 'workspace-system', 'workspace-accounts', 'workspace-managers', 'kueue-system', 'cert-manager', 'cilium-secrets']) && !ns.startsWith('kube-'))",message="ingressAllowNamespaces must not include reserved system namespaces"
 type WorkspaceNetworkSpec struct {
 	// isolateCrossWorkspace blocks east-west traffic between distinct Workspaces (defaults to true when nil).
 	// +optional
@@ -410,6 +412,8 @@ type WorkspaceAppliedTemplateStatus struct {
 }
 
 // WorkspaceTagRetentionPolicy declares Harbor project tag retention cleanup rules.
+// +kubebuilder:validation:XValidation:rule="has(self.keepLastCount) || has(self.keepDays)",message="tagRetention must specify at least one of keepLastCount or keepDays"
+// +kubebuilder:validation:XValidation:rule="!has(self.schedule) || size(self.schedule) == 0 || self.schedule.matches('^[0-9A-Za-z*/?,-]+([ ][0-9A-Za-z*/?,-]+){5}$')",message="tagRetention.schedule must be a 6-field Harbor cron expression (e.g. '0 0 2 * * *')"
 type WorkspaceTagRetentionPolicy struct {
 	// keepLastCount retains the most recently pushed N tags per repository.
 	// +optional
@@ -559,8 +563,9 @@ type WorkspaceRegistryStatus struct {
 // WorkspaceSpec defines the desired state of Workspace.
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__) || oldSelf.__namespace__ == self.__namespace__)",message="spec.namespace is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace) == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)",message="spec.adoptExistingNamespace is immutable"
-// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) && oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project) || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project) : (!has(self.registry) || (has(oldSelf.registry.project) == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project == self.registry.project)))",message="spec.registry.project is immutable once provisioned"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) && oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project) || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project) : (has(self.registry) && has(oldSelf.registry.project) == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project == self.registry.project))",message="spec.registry cannot be removed and spec.registry.project is immutable once enabled (set enabled=false to disable)"
 // +kubebuilder:validation:XValidation:rule="has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue) || self.compute.defaultQueue != 'reserved' || (has(self.compute.reserved) && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas) && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))",message="defaultQueue 'reserved' requires an enabled reserved queue (or a templateRef providing one)"
+// +kubebuilder:validation:XValidation:rule="has(self.templateRef) || !has(self.compute) || !((!has(self.compute.reserved) || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas) == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled) && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled) && !self.compute.spot.enabled)",message="at least one of reserved, ondemand, or spot queue must be enabled"
 type WorkspaceSpec struct {
 	// displayName is shown in the UI.
 	// +optional
@@ -580,10 +585,10 @@ type WorkspaceSpec struct {
 	// +optional
 	AdoptExistingNamespace bool `json:"adoptExistingNamespace,omitempty"`
 	// suspend freezes workloads in the workspace (pods=0 in ResourceQuota and stopPolicy
-	// on Kueue ClusterQueues) without deleting persistent storage.
+	// on dedicated ClusterQueues or shared-queue LocalQueues) without deleting persistent storage.
 	// +optional
 	Suspend bool `json:"suspend,omitempty"`
-	// suspendPolicy selects the Kueue ClusterQueue stopPolicy when suspend is true:
+	// suspendPolicy selects the Kueue ClusterQueue/LocalQueue stopPolicy when suspend is true:
 	// Hold (default, blocks new admissions) or HoldAndDrain (also evicts running workloads).
 	// +kubebuilder:default=Hold
 	// +optional
@@ -596,13 +601,16 @@ type WorkspaceSpec struct {
 	// Workspace's managed Kubernetes Namespace.
 	// +optional
 	NamespaceMetadata *NamespaceMetadataSpec `json:"namespaceMetadata,omitempty"`
-	// resourcePools lists physical ResourcePool names this workspace may explicitly target
-	// (empty allows all pools).
+	// resourcePools lists physical ResourcePool names this workspace may explicitly target.
+	// When empty, the workspace may access all untainted shared pools (tainted isolated pools
+	// always require explicit listing here).
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	ResourcePools []string `json:"resourcePools,omitempty"`
 	// storagePools lists Kubernetes StorageClassNames this workspace is allowed to use
 	// (empty allows all StorageClasses).
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	StoragePools []string `json:"storagePools,omitempty"`
 	// quota optionally caps non-Kueue namespace resources (pods, storage, PVC count, LimitRange).
 	// Nil disables quota projection (unless suspend or storagePools requires a ResourceQuota).
@@ -675,10 +683,11 @@ type WorkspaceStatus struct {
 	// namespace backing the workspace.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
-	// clusterQueue is the default Kueue ClusterQueue ("<ns>-ondemand").
+	// clusterQueue is the backing Kueue ClusterQueue for the workspace's default queue
+	// (e.g. "shared-<cohort>-ondemand" in shared elastic mode, or "<ns>-reserved"/"<ns>-ondemand").
 	// +optional
 	ClusterQueue string `json:"clusterQueue,omitempty"`
-	// localQueue is the default queue ("ondemand") jobs in the namespace submit to.
+	// localQueue is the workspace's default LocalQueue name ("reserved", "ondemand", or "spot").
 	// +optional
 	LocalQueue string `json:"localQueue,omitempty"`
 	// queues lists all Kueue LocalQueues provisioned for this workspace.

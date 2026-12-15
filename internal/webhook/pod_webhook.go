@@ -55,8 +55,11 @@ import (
 )
 
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;persistentvolumes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=daemonsets;deployments;replicasets;statefulsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
+// +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxtemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubeflow.org,resources=jaxjobs;mpijobs;paddlejobs;pytorchjobs;tfjobs;xgboostjobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get;list;watch
@@ -89,6 +92,7 @@ const (
 	kindLeaderWorkerSet      = "LeaderWorkerSet"
 	kindRayCluster           = "RayCluster"
 	kindRayJob               = "RayJob"
+	kindSandbox              = "Sandbox"
 	kindSandboxTemplate      = "SandboxTemplate"
 	kindTrainingRuntime      = "TrainingRuntime"
 	kindDevBox               = "DevBox"
@@ -102,7 +106,6 @@ const (
 	labelKueueWorkload       = "kueue.x-k8s.io/workload"
 	labelKueueLocalQueueName = "kueue.x-k8s.io/local-queue-name"
 	valueTrue                = "true"
-	queueClassSpot           = "Spot"
 	// runtimeClassNVIDIA is the RuntimeClass that exposes NVIDIA GPUs to a container.
 	runtimeClassNVIDIA = "nvidia"
 	// overlayNRIAnnotationPrefix namespaces Pod annotations consumed by the host overlay-nri plugin.
@@ -368,12 +371,12 @@ func (m *PodMutator) handlePodWithInstanceType(
 	if enforceAcceleratorDeviceIsolation(&pod.Spec, cfg) {
 		changed = true
 	}
-	if cfg != nil && (cfg.Integrations.OverlayNRI || isDevBoxEnabled(cfg, m.EnabledIntegrations)) && backfillOverlayShmSizeLimits(pod) {
+	if cfg != nil && cfg.Integrations.OverlayNRI && backfillOverlayShmSizeLimits(pod) {
 		changed = true
 	}
 	if !trusted {
 		allowMIG := pod.Annotations[naming.AnnotationMIGGranted] == valueTrue
-		if err := validateFinalRuntimeClass(&pod.Spec, allowMIG, extraGPUs...); err != nil {
+		if err := validateFinalRuntimeClass(&pod.Spec, allowMIG, cfg, extraGPUs...); err != nil {
 			return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
 		}
 	}
@@ -598,6 +601,9 @@ func validateIncomingPod(
 		if k == naming.LabelWorkloadRole {
 			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
 		}
+		if strings.HasPrefix(k, devBoxMetadataPrefix) {
+			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
+		}
 		if isGatewayProtectedKey(k, cfg) {
 			return fmt.Sprintf("label %q is reserved for platform gateway controllers", k), reasonSecurityGuard
 		}
@@ -606,6 +612,9 @@ func validateIncomingPod(
 		}
 	}
 	for k, v := range pod.Annotations {
+		if strings.HasPrefix(k, devBoxMetadataPrefix) {
+			return fmt.Sprintf("annotation %q is reserved for platform controllers", k), reasonSecurityGuard
+		}
 		if isGatewayProtectedKey(k, cfg) {
 			return fmt.Sprintf("annotation %q is reserved for platform gateway controllers", k), reasonSecurityGuard
 		}
@@ -709,8 +718,11 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	if enforceAcceleratorDeviceIsolation(&pod.Spec, cfg) {
 		optChanged = true
 	}
+	if cfg != nil && cfg.Integrations.OverlayNRI && backfillOverlayShmSizeLimits(pod) {
+		optChanged = true
+	}
 	if !trusted {
-		if err := validateFinalRuntimeClass(&pod.Spec, false, extraGPUs...); err != nil {
+		if err := validateFinalRuntimeClass(&pod.Spec, false, cfg, extraGPUs...); err != nil {
 			return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
 		}
 	}
@@ -825,7 +837,7 @@ func isJobOwnedHelperPod(refs []metav1.OwnerReference, username string) bool {
 // multi-hop chains such as LWS -> Leader StatefulSet -> Leader Pod -> Worker
 // StatefulSet -> Worker Pod) to ensure a Pod requesting RDMA belongs to a
 // workload with at least 2 RDMA replicas. Verified chains are cached for a
-// short TTL (2s) so large multi-node fan-outs avoid redundant API GET storms.
+// short TTL (defaultRDMAOwnerCacheTTL) so large multi-node fan-outs avoid redundant API GET storms.
 func (m *PodMutator) verifyPodMultiNodeOwner(
 	ctx context.Context,
 	namespace string,
@@ -849,7 +861,11 @@ func (m *PodMutator) verifyPodMultiNodeOwner(
 		if m.rdmaCache.hasVerified(cacheKey) {
 			return nil, nil
 		}
-		if chainErr := verifyPodMultiNodeOwnerChain(ctx, m.Client, namespace, refs, ref); chainErr != nil {
+		// BUG-16: Detach singleflight lookup from caller ctx cancellation so one
+		// canceled request never fails coalesced sibling admission waiters.
+		sfCtx, sfCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer sfCancel()
+		if chainErr := verifyPodMultiNodeOwnerChain(sfCtx, m.Client, namespace, refs, ref); chainErr != nil {
 			return nil, chainErr
 		}
 		m.rdmaCache.markVerified(cacheKey)
@@ -995,10 +1011,13 @@ func (m *PodMutator) verifyPodControllerOwner(
 			if ref.UID != "" && m.ownerCache.hasVerified(cacheKey) {
 				return nil, nil
 			}
+			// BUG-16: Detach singleflight lookup from caller ctx cancellation.
+			sfCtx, sfCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer sfCancel()
 			// Zero-RTT PartialObjectMetadata UID check for serving owners when MetadataReader
 			// serves the GVK; safely fall through if ReaderFailOnMissingInformer rejects it (PERF-05).
 			if !isKueueParent && m.MetadataReader != nil {
-				_, metaErr := fetchOwnerMetadata(ctx, m.MetadataReader, namespace, ref)
+				_, metaErr := fetchOwnerMetadata(sfCtx, m.MetadataReader, namespace, ref)
 				if metaErr == nil {
 					if ref.UID != "" {
 						m.ownerCache.markVerified(cacheKey)
@@ -1006,7 +1025,7 @@ func (m *PodMutator) verifyPodControllerOwner(
 					return nil, nil
 				}
 			}
-			owner, fetchErr := fetchOwnerObject(ctx, m.Client, namespace, ref)
+			owner, fetchErr := fetchOwnerObject(sfCtx, m.Client, namespace, ref)
 			if fetchErr != nil {
 				return nil, fmt.Errorf("verify parent %s/%s: %w", ref.Kind, ref.Name, fetchErr)
 			}
@@ -1046,7 +1065,8 @@ func hasParentWorkloadOwner(refs []metav1.OwnerReference) bool {
 	switch ref.Kind {
 	case kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
 		kindPaddleJob, kindXGBoostJob, kindJAXJob, kindRayCluster, kindRayJob,
-		kindDeployment, kindReplicaSet, kindStatefulSet, kindDaemonSet, kindLeaderWorkerSet:
+		kindDeployment, kindReplicaSet, kindStatefulSet, kindDaemonSet, kindLeaderWorkerSet,
+		kindSandbox:
 		return true
 	}
 	return false
@@ -1437,16 +1457,6 @@ func applyInstanceTypeGPUAndEnv(
 func itSpecHasGPU(it *v1.InstanceType) bool {
 	return it != nil && it.Spec.GPU > 0
 }
-
-// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims;persistentvolumes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=apps,resources=daemonsets;deployments;replicasets;statefulsets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
-// +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=kubeflow.org,resources=jaxjobs;mpijobs;paddlejobs;pytorchjobs;tfjobs;xgboostjobs,verbs=get;list;watch
-// +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get;list;watch
-// +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=ray.io,resources=rayclusters;rayjobs,verbs=get;list;watch
-// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get;list;watch
 
 const (
 	envNVIDIAVisibleDevices = "NVIDIA_VISIBLE_DEVICES"
@@ -1897,7 +1907,7 @@ func lookupNamespaceAdmission(
 	if ns.Labels[naming.LabelWebhookMutate] != valueTrue && ns.Labels[naming.LabelWorkspace] == "" {
 		return nil, true, nil
 	}
-	if isExemptNamespaceSuffix(nsName, cfg) && ns.Labels[naming.LabelInstanceTypePolicy] == "" {
+	if isExemptNamespaceSuffix(nsName, cfg) {
 		return nil, true, nil
 	}
 	info := &admissionNamespaceInfo{
@@ -1910,11 +1920,18 @@ func lookupNamespaceAdmission(
 	if wsName == "" {
 		wsName = nsName
 	}
+	var computeCfg platform.ComputeConfig
+	if cfg != nil {
+		computeCfg = cfg.Compute
+	}
 	ws := &v1.Workspace{}
-	if wsErr := c.Get(ctx, types.NamespacedName{Name: wsName}, ws); wsErr == nil {
+	wsErr := c.Get(ctx, types.NamespacedName{Name: wsName}, ws)
+	switch {
+	case wsErr == nil:
 		effectiveSpec := ws.Spec
 		if effectiveSpec.TemplateRef != nil &&
 			strings.TrimSpace(effectiveSpec.TemplateRef.Name) != "" &&
+			ws.Status.AppliedTemplate == nil &&
 			ws.Annotations[naming.AnnotationTemplateApplied] == "" {
 			tpl := &v1.WorkspaceTemplate{}
 			if tplErr := c.Get(ctx, types.NamespacedName{Name: strings.TrimSpace(effectiveSpec.TemplateRef.Name)}, tpl); tplErr == nil {
@@ -1923,24 +1940,32 @@ func lookupNamespaceAdmission(
 		}
 		if effectiveSpec.Compute != nil {
 			info.queueManaged = true
-			var computeCfg platform.ComputeConfig
-			if cfg != nil {
-				computeCfg = cfg.Compute
-			}
 			applyWorkspaceAdmissionConfig(info, effectiveSpec.Compute, ws.Status.LocalQueue, computeCfg)
-		} else if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
-			info.queueManaged = true
-			info.defaultQueue = q
-		} else if ns.Labels[naming.LabelQueueManaged] == valueTrue || ns.Labels[naming.LabelKueueManaged] == valueTrue {
-			info.queueManaged = true
+		} else {
+			if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
+				info.queueManaged = true
+				info.defaultQueue = q
+			} else if ns.Labels[naming.LabelQueueManaged] == valueTrue || ns.Labels[naming.LabelKueueManaged] == valueTrue {
+				info.queueManaged = true
+			}
+			if info.queueManaged {
+				populateDefaultEnabledQueues(info, computeCfg)
+				if info.defaultQueue != "" && !slices.Contains(info.enabledQueues, info.defaultQueue) {
+					info.enabledQueues = append(info.enabledQueues, info.defaultQueue)
+				}
+			}
 		}
-	} else {
+	case apierrors.IsNotFound(wsErr):
 		// When no Workspace CR is present (e.g. standalone webhook-mutate namespaces
 		// or minimal unit tests), honor explicit queue/kueue labels on standalone
 		// namespaces and keep queue injection active for Workspace-labeled ones.
 		info.queueManaged = ns.Labels[naming.LabelWorkspace] != "" ||
 			ns.Labels[naming.LabelQueueManaged] == valueTrue ||
 			ns.Labels[naming.LabelKueueManaged] == valueTrue
+	default:
+		// BUG-16: Fail closed on transient/RBAC Workspace read errors rather than
+		// falling through with an empty enabledQueues list.
+		return nil, false, wsErr
 	}
 
 	if info.queueManaged && info.defaultQueue == "" {
@@ -1951,6 +1976,19 @@ func lookupNamespaceAdmission(
 		}
 	}
 	return info, false, nil
+}
+
+func populateDefaultEnabledQueues(info *admissionNamespaceInfo, computeCfg platform.ComputeConfig) {
+	effWS := &v1.Workspace{}
+	if capacity.EffectiveReservedEnabled(effWS, computeCfg) {
+		info.enabledQueues = append(info.enabledQueues, naming.ReservedQueueName)
+	}
+	if capacity.EffectiveOnDemandEnabled(effWS, computeCfg) {
+		info.enabledQueues = append(info.enabledQueues, naming.OndemandQueueName)
+	}
+	if capacity.EffectiveSpotEnabled(effWS, computeCfg) {
+		info.enabledQueues = append(info.enabledQueues, naming.SpotQueueName)
+	}
 }
 
 func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, compute *v1.WorkspaceComputeSpec, statusLocalQueue string, computeCfg platform.ComputeConfig) {
@@ -1964,7 +2002,7 @@ func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, compute *v1.Wor
 	if capacity.EffectiveSpotEnabled(effWS, computeCfg) {
 		info.enabledQueues = append(info.enabledQueues, naming.SpotQueueName)
 	}
-	if info.instanceTypePolicy == "" && compute.InstanceTypePolicy != "" {
+	if compute.InstanceTypePolicy != "" {
 		info.instanceTypePolicy = string(compute.InstanceTypePolicy)
 	}
 	if q := strings.TrimSpace(statusLocalQueue); q != "" {
@@ -2212,9 +2250,6 @@ func resolveAndValidatePodQueue(
 	if effectiveQueue == "" {
 		effectiveQueue = mutated.Labels[labelKueueLocalQueueName]
 	}
-	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
-		effectiveQueue = naming.SpotQueueName
-	}
 	if !hasSuspendedParent && queueGoverned && !isKueueCaller {
 		if err := validateEnabledQueueName(effectiveQueue, nsInfo.enabledQueues); err != nil {
 			return "", false, err
@@ -2262,7 +2297,6 @@ func (m *PodMutator) applyPodQueueAlignment(
 	}
 	qChanged, err := alignQueuePriorityAndLabelsWithAllowed(
 		effectiveQueue,
-		&mutated.Labels,
 		&mutated.Spec,
 		true,
 		!queueGoverned,
@@ -2445,7 +2479,6 @@ func effectiveDefaultNonSpotPriority(preferred string, allowed []string) string 
 
 func alignQueuePriorityAndLabelsWithAllowed(
 	queueName string,
-	_ *map[string]string,
 	podSpec *corev1.PodSpec,
 	injectDefaults bool,
 	trusted bool,

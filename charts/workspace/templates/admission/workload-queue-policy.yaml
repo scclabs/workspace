@@ -9,6 +9,7 @@
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
+{{- $agents := eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" }}
 {{- $childOwnerKinds := list }}
 {{- if $jobset }}
 {{-   $childOwnerKinds = append $childOwnerKinds "'JobSet'" }}
@@ -18,6 +19,9 @@
 {{- end }}
 {{- if $ray }}
 {{-   $childOwnerKinds = concat $childOwnerKinds (list "'RayJob'" "'RayCluster'") }}
+{{- end }}
+{{- if $agents }}
+{{-   $childOwnerKinds = append $childOwnerKinds "'Sandbox'" }}
 {{- end }}
 {{- /*
 Enforces kueue.x-k8s.io/queue-name on root batch (and enabled third-party AI)
@@ -71,6 +75,12 @@ spec:
       apiVersions: ["*"]
       operations: ["CREATE", "UPDATE"]
       resources: ["leaderworkersets"]
+    {{- end }}
+    {{- if $agents }}
+    - apiGroups: ["agents.x-k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["sandboxes"]
     {{- end }}
   matchConditions:
   - name: not-deleting
@@ -138,6 +148,98 @@ spec:
           : (has(oldObject.metadata.labels) ? oldObject.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('') : ''))
   - name: topWpc
     expression: "has(object.metadata.labels) ? object.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('') : ''"
+  - name: priorityClasses
+    expression: >-
+      (object.kind == 'Job' && has(dyn(object).spec.template) && has(dyn(object).spec.template.spec) && has(dyn(object).spec.template.spec.priorityClassName)
+        ? [string(dyn(object).spec.template.spec.priorityClassName)] : []) +
+      (object.kind == 'CronJob' && has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.spec) && has(dyn(object).spec.jobTemplate.spec.template) && has(dyn(object).spec.jobTemplate.spec.template.spec) && has(dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName)
+        ? [string(dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName)] : []) +
+      {{- if $jobset }}
+      (object.kind == 'JobSet' && has(dyn(object).spec.replicatedJobs)
+        ? dyn(object).spec.replicatedJobs.map(rj,
+            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) &&
+            has(rj.template.spec.template.spec) && has(rj.template.spec.template.spec.priorityClassName)
+              ? string(rj.template.spec.template.spec.priorityClassName) : '') : []) +
+      {{- end }}
+      {{- if $kubeflow }}
+      (object.kind == 'TrainJob' && has(dyn(object).spec.podTemplateOverrides)
+        ? dyn(object).spec.podTemplateOverrides.map(o,
+            has(o.spec) && has(o.spec.priorityClassName) ? string(o.spec.priorityClassName) : '') : []) +
+      (object.kind == 'PyTorchJob' && has(dyn(object).spec.pytorchReplicaSpecs)
+        ? dyn(object).spec.pytorchReplicaSpecs.map(r,
+            has(dyn(object).spec.pytorchReplicaSpecs[r].template) && has(dyn(object).spec.pytorchReplicaSpecs[r].template.spec) &&
+            has(dyn(object).spec.pytorchReplicaSpecs[r].template.spec.priorityClassName)
+              ? string(dyn(object).spec.pytorchReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
+      (object.kind == 'MPIJob' && has(dyn(object).spec.mpiReplicaSpecs)
+        ? dyn(object).spec.mpiReplicaSpecs.map(r,
+            has(dyn(object).spec.mpiReplicaSpecs[r].template) && has(dyn(object).spec.mpiReplicaSpecs[r].template.spec) &&
+            has(dyn(object).spec.mpiReplicaSpecs[r].template.spec.priorityClassName)
+              ? string(dyn(object).spec.mpiReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
+      (object.kind == 'TFJob' && has(dyn(object).spec.tfReplicaSpecs)
+        ? dyn(object).spec.tfReplicaSpecs.map(r,
+            has(dyn(object).spec.tfReplicaSpecs[r].template) && has(dyn(object).spec.tfReplicaSpecs[r].template.spec) &&
+            has(dyn(object).spec.tfReplicaSpecs[r].template.spec.priorityClassName)
+              ? string(dyn(object).spec.tfReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
+      (object.kind == 'PaddleJob' && has(dyn(object).spec.paddleReplicaSpecs)
+        ? dyn(object).spec.paddleReplicaSpecs.map(r,
+            has(dyn(object).spec.paddleReplicaSpecs[r].template) && has(dyn(object).spec.paddleReplicaSpecs[r].template.spec) &&
+            has(dyn(object).spec.paddleReplicaSpecs[r].template.spec.priorityClassName)
+              ? string(dyn(object).spec.paddleReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
+      (object.kind == 'XGBoostJob' && has(dyn(object).spec.xgboostReplicaSpecs)
+        ? dyn(object).spec.xgboostReplicaSpecs.map(r,
+            has(dyn(object).spec.xgboostReplicaSpecs[r].template) && has(dyn(object).spec.xgboostReplicaSpecs[r].template.spec) &&
+            has(dyn(object).spec.xgboostReplicaSpecs[r].template.spec.priorityClassName)
+              ? string(dyn(object).spec.xgboostReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
+      (object.kind == 'JAXJob' && has(dyn(object).spec.jaxReplicaSpecs)
+        ? dyn(object).spec.jaxReplicaSpecs.map(r,
+            has(dyn(object).spec.jaxReplicaSpecs[r].template) && has(dyn(object).spec.jaxReplicaSpecs[r].template.spec) &&
+            has(dyn(object).spec.jaxReplicaSpecs[r].template.spec.priorityClassName)
+              ? string(dyn(object).spec.jaxReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
+      {{- end }}
+      {{- if $ray }}
+      (object.kind == 'RayCluster'
+        ? ((has(dyn(object).spec.headGroupSpec) && has(dyn(object).spec.headGroupSpec.template) && has(dyn(object).spec.headGroupSpec.template.spec) && has(dyn(object).spec.headGroupSpec.template.spec.priorityClassName)
+              ? [string(dyn(object).spec.headGroupSpec.template.spec.priorityClassName)] : []) +
+           (has(dyn(object).spec.workerGroupSpecs)
+              ? dyn(object).spec.workerGroupSpecs.map(wg,
+                  has(wg.template) && has(wg.template.spec) && has(wg.template.spec.priorityClassName)
+                    ? string(wg.template.spec.priorityClassName) : '') : [])) : []) +
+      (object.kind == 'RayJob'
+        ? ((has(dyn(object).spec.submitterPodTemplate) && has(dyn(object).spec.submitterPodTemplate.spec) && has(dyn(object).spec.submitterPodTemplate.spec.priorityClassName)
+              ? [string(dyn(object).spec.submitterPodTemplate.spec.priorityClassName)] : []) +
+           (has(dyn(object).spec.rayClusterSpec) && has(dyn(object).spec.rayClusterSpec.headGroupSpec) && has(dyn(object).spec.rayClusterSpec.headGroupSpec.template) &&
+            has(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec) && has(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec.priorityClassName)
+              ? [string(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec.priorityClassName)] : []) +
+           (has(dyn(object).spec.rayClusterSpec) && has(dyn(object).spec.rayClusterSpec.workerGroupSpecs)
+              ? dyn(object).spec.rayClusterSpec.workerGroupSpecs.map(wg,
+                  has(wg.template) && has(wg.template.spec) && has(wg.template.spec.priorityClassName)
+                    ? string(wg.template.spec.priorityClassName) : '') : [])) : []) +
+      {{- end }}
+      {{- if $lws }}
+      (object.kind == 'LeaderWorkerSet' && has(dyn(object).spec.leaderWorkerTemplate)
+        ? ((has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate) && has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec) && has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName)
+              ? [string(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName)] : []) +
+           (has(dyn(object).spec.leaderWorkerTemplate.workerTemplate) && has(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec) && has(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName)
+              ? [string(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName)] : [])) : []) +
+      {{- end }}
+      {{- if $agents }}
+      (object.kind == 'Sandbox' && has(dyn(object).spec.podTemplate) && has(dyn(object).spec.podTemplate.spec) && has(dyn(object).spec.podTemplate.spec.priorityClassName)
+        ? [string(dyn(object).spec.podTemplate.spec.priorityClassName)] : []) +
+      {{- end }}
+      []
+  {{- if $kubeflow }}
+  - name: runtimePatchPriorityGroups
+    expression: >-
+      (object.kind == 'TrainJob' && has(dyn(object).spec.runtimePatches)
+        ? dyn(object).spec.runtimePatches.map(rp,
+            has(rp.trainingRuntimeSpec) && has(rp.trainingRuntimeSpec.template) && has(rp.trainingRuntimeSpec.template.spec) &&
+            has(rp.trainingRuntimeSpec.template.spec.replicatedJobs)
+              ? rp.trainingRuntimeSpec.template.spec.replicatedJobs.map(rj,
+                  has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) &&
+                  has(rj.template.spec.template.spec) && has(rj.template.spec.template.spec.priorityClassName)
+                    ? string(rj.template.spec.template.spec.priorityClassName) : '')
+              : []) : [])
+  {{- end }}
   validations:
   - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
     message: "Root workload in a Workspace namespace must specify kueue.x-k8s.io/queue-name label (on spec.jobTemplate.metadata.labels for CronJob)"
@@ -153,111 +255,55 @@ spec:
         (variables.queueName == 'ondemand' && variables.topWpc == 'ws-ondemand') ||
         (variables.queueName == 'spot' && variables.topWpc == 'ws-spot') ||
         (!(variables.queueName in ['reserved', 'ondemand', 'spot']) && !(variables.topWpc in ['ws-reserved', 'ws-ondemand']))) &&
-      (variables.isCreate || variables.oldWpc == '' || variables.queueName != variables.oldQueueName || variables.wpc == variables.oldWpc)
+      (variables.isCreate || variables.oldWpc == '' ||
+        (variables.queueName == variables.oldQueueName ? variables.wpc == variables.oldWpc : variables.wpc != ''))
     message: "kueue.x-k8s.io/priority-class must match kueue.x-k8s.io/queue-name (reserved->ws-reserved, ondemand->ws-ondemand, spot->ws-spot) and cannot be stripped on UPDATE"
     reason: Forbidden
   - expression: >-
-      variables.queueName != 'spot' ||
-      (object.kind == 'Job'
-        ? (!has(dyn(object).spec.template.spec.priorityClassName) ||
-           dyn(object).spec.template.spec.priorityClassName in ['', 'ws-spot'])
-        : (object.kind == 'CronJob'
-           ? (!has(dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName) ||
-              dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName in ['', 'ws-spot'])
-           {{- if $jobset }}
-           : (object.kind == 'JobSet'
-              ? (!has(dyn(object).spec.replicatedJobs) ||
-                 dyn(object).spec.replicatedJobs.all(rj,
-                   !has(rj.template) || !has(rj.template.spec) || !has(rj.template.spec.template) ||
-                   !has(rj.template.spec.template.spec) || !has(rj.template.spec.template.spec.priorityClassName) ||
-                   rj.template.spec.template.spec.priorityClassName in ['', 'ws-spot']))
-           {{- end }}
-           {{- if $kubeflow }}
-              : (object.kind == 'TrainJob'
-                 ? (!has(dyn(object).spec.podTemplateOverrides) ||
-                    dyn(object).spec.podTemplateOverrides.all(o,
-                      !has(o.spec) || !has(o.spec.priorityClassName) ||
-                      o.spec.priorityClassName in ['', 'ws-spot']))
-                 : (object.kind == 'PyTorchJob'
-                    ? (!has(dyn(object).spec.pytorchReplicaSpecs) ||
-                       dyn(object).spec.pytorchReplicaSpecs.all(r,
-                         !has(dyn(object).spec.pytorchReplicaSpecs[r].template) ||
-                         !has(dyn(object).spec.pytorchReplicaSpecs[r].template.spec) ||
-                         !has(dyn(object).spec.pytorchReplicaSpecs[r].template.spec.priorityClassName) ||
-                         dyn(object).spec.pytorchReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
-                    : (object.kind == 'MPIJob'
-                       ? (!has(dyn(object).spec.mpiReplicaSpecs) ||
-                          dyn(object).spec.mpiReplicaSpecs.all(r,
-                            !has(dyn(object).spec.mpiReplicaSpecs[r].template) ||
-                            !has(dyn(object).spec.mpiReplicaSpecs[r].template.spec) ||
-                            !has(dyn(object).spec.mpiReplicaSpecs[r].template.spec.priorityClassName) ||
-                            dyn(object).spec.mpiReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
-                       : (object.kind == 'TFJob'
-                          ? (!has(dyn(object).spec.tfReplicaSpecs) ||
-                             dyn(object).spec.tfReplicaSpecs.all(r,
-                               !has(dyn(object).spec.tfReplicaSpecs[r].template) ||
-                               !has(dyn(object).spec.tfReplicaSpecs[r].template.spec) ||
-                               !has(dyn(object).spec.tfReplicaSpecs[r].template.spec.priorityClassName) ||
-                               dyn(object).spec.tfReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
-                          : (object.kind == 'PaddleJob'
-                             ? (!has(dyn(object).spec.paddleReplicaSpecs) ||
-                                dyn(object).spec.paddleReplicaSpecs.all(r,
-                                  !has(dyn(object).spec.paddleReplicaSpecs[r].template) ||
-                                  !has(dyn(object).spec.paddleReplicaSpecs[r].template.spec) ||
-                                  !has(dyn(object).spec.paddleReplicaSpecs[r].template.spec.priorityClassName) ||
-                                  dyn(object).spec.paddleReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
-                             : (object.kind == 'XGBoostJob'
-                                ? (!has(dyn(object).spec.xgboostReplicaSpecs) ||
-                                   dyn(object).spec.xgboostReplicaSpecs.all(r,
-                                     !has(dyn(object).spec.xgboostReplicaSpecs[r].template) ||
-                                     !has(dyn(object).spec.xgboostReplicaSpecs[r].template.spec) ||
-                                     !has(dyn(object).spec.xgboostReplicaSpecs[r].template.spec.priorityClassName) ||
-                                     dyn(object).spec.xgboostReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
-                                : (object.kind == 'JAXJob'
-                                   ? (!has(dyn(object).spec.jaxReplicaSpecs) ||
-                                      dyn(object).spec.jaxReplicaSpecs.all(r,
-                                        !has(dyn(object).spec.jaxReplicaSpecs[r].template) ||
-                                        !has(dyn(object).spec.jaxReplicaSpecs[r].template.spec) ||
-                                        !has(dyn(object).spec.jaxReplicaSpecs[r].template.spec.priorityClassName) ||
-                                        dyn(object).spec.jaxReplicaSpecs[r].template.spec.priorityClassName in ['', 'ws-spot']))
-           {{- end }}
-           {{- if $ray }}
-                                   : (object.kind == 'RayCluster'
-                                      ? ((!has(dyn(object).spec.headGroupSpec) || !has(dyn(object).spec.headGroupSpec.template) ||
-                                          !has(dyn(object).spec.headGroupSpec.template.spec) || !has(dyn(object).spec.headGroupSpec.template.spec.priorityClassName) ||
-                                          dyn(object).spec.headGroupSpec.template.spec.priorityClassName in ['', 'ws-spot']) &&
-                                         (!has(dyn(object).spec.workerGroupSpecs) ||
-                                          dyn(object).spec.workerGroupSpecs.all(wg,
-                                            !has(wg.template) || !has(wg.template.spec) || !has(wg.template.spec.priorityClassName) ||
-                                            wg.template.spec.priorityClassName in ['', 'ws-spot'])))
-                                      : (object.kind == 'RayJob'
-                                         ? ((!has(dyn(object).spec.submitterPodTemplate) || !has(dyn(object).spec.submitterPodTemplate.spec) ||
-                                             !has(dyn(object).spec.submitterPodTemplate.spec.priorityClassName) ||
-                                             dyn(object).spec.submitterPodTemplate.spec.priorityClassName in ['', 'ws-spot']) &&
-                                            (!has(dyn(object).spec.rayClusterSpec) || (
-                                              (!has(dyn(object).spec.rayClusterSpec.headGroupSpec) || !has(dyn(object).spec.rayClusterSpec.headGroupSpec.template) ||
-                                               !has(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec) || !has(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec.priorityClassName) ||
-                                               dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec.priorityClassName in ['', 'ws-spot']) &&
-                                              (!has(dyn(object).spec.rayClusterSpec.workerGroupSpecs) ||
-                                               dyn(object).spec.rayClusterSpec.workerGroupSpecs.all(wg,
-                                                 !has(wg.template) || !has(wg.template.spec) || !has(wg.template.spec.priorityClassName) ||
-                                                 wg.template.spec.priorityClassName in ['', 'ws-spot'])))))
-           {{- end }}
-           {{- if $lws }}
-                                         : (object.kind == 'LeaderWorkerSet'
-                                            ? (!has(dyn(object).spec.leaderWorkerTemplate) || (
-                                                (!has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate) ||
-                                                 !has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec) ||
-                                                 !has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName) ||
-                                                 dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName in ['', 'ws-spot']) &&
-                                                (!has(dyn(object).spec.leaderWorkerTemplate.workerTemplate) ||
-                                                 !has(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec) ||
-                                                 !has(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName) ||
-                                                 dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName in ['', 'ws-spot'])))
-           {{- end }}
-                                            : true{{- if $lws }}){{- end }}{{- if $ray }})){{- end }}{{- if $kubeflow }}))))))){{- end }}{{- if $jobset }}){{- end }}))
-    message: "Workloads in the spot queue must use ws-spot priorityClassName"
+      variables.priorityClasses.all(pc,
+        pc == '' ||
+        (!pc.startsWith('system-') &&
+          (variables.queueName == 'spot'
+            ? pc == 'ws-spot'
+            : (!(variables.queueName in ['reserved', 'ondemand']) || pc != 'ws-spot')))){{- if $kubeflow }} &&
+      variables.runtimePatchPriorityGroups.all(grp, grp.all(pc,
+        pc == '' ||
+        (!pc.startsWith('system-') &&
+          (variables.queueName == 'spot'
+            ? pc == 'ws-spot'
+            : (!(variables.queueName in ['reserved', 'ondemand']) || pc != 'ws-spot')))))
+      {{- end }}
+    message: "Workload priorityClassName must match its Kueue queue (ws-spot required on spot, forbidden on reserved/ondemand; system-* forbidden)"
     reason: Invalid
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "workload-queue-policy-binding" "legacySuffix" "workload-queue-legacy-binding" "actions" $tenantActions "labelKey" "workspace.scclabs.dev/kueue-managed" "labelValue" "true") }}
+---
+{{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" $ | fromJson).items }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "workload-queue-policy-qm-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" $ }}
+    helm.sh/chart: {{ $.Chart.Name }}-{{ $.Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  {{- range $tenantActions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/queue-managed
+        operator: In
+        values: ["true"]
+      - key: workspace.scclabs.dev/kueue-managed
+        operator: DoesNotExist
+      {{- range $k := $exemptLabelKeys }}
+      - key: {{ $k }}
+        operator: DoesNotExist
+      {{- end }}
 {{- end }}

@@ -9,8 +9,7 @@
 {{- $metrics := .Values.metrics | default dict }}
 {{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
 {{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
-{{- $cm := .Values.certManager | default dict }}
-{{- $metricsCertEnabled := and $cm.enabled $metricsEnabled $metricsSecure }}
+{{- $metricsCertEnabled := eq (include "workspace.metricsCertEnabled" .) "true" }}
 {{- $enabledIntegrations := include "workspace.enabledIntegrationsCSV" . }}
 {{- $enableHTTP2 := true }}
 {{- if and (hasKey $mgr "enableHTTP2") (not (kindIs "invalid" $mgr.enableHTTP2)) }}
@@ -49,9 +48,22 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
     control-plane: webhook-server
+    {{- with $mgr.labels }}
+    {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "control-plane" }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+  {{- if $mgr.annotations }}
+  annotations:
+    {{- toYaml $mgr.annotations | nindent 4 }}
+  {{- end }}
 spec:
   {{- if not ($whHPA.enabled | default false) }}
-  replicas: {{ $whDep.replicas | default 2 }}
+  {{- if and (hasKey $whDep "replicas") (not (kindIs "invalid" $whDep.replicas)) (ne (toString $whDep.replicas) "") }}
+  replicas: {{ $whDep.replicas }}
+  {{- else }}
+  replicas: 2
+  {{- end }}
   {{- end }}
   selector:
     matchLabels:
@@ -62,12 +74,26 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: webhook
+        {{- with $mgr.pod }}
+        {{- with .annotations }}
+        {{- with omit . "kubectl.kubernetes.io/default-container" }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
       labels:
         app.kubernetes.io/name: {{ include "workspace.name" . }}
         helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/managed-by: {{ .Release.Service }}
         control-plane: webhook-server
+        {{- with $mgr.pod }}
+        {{- with .labels }}
+        {{- with omit . "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "app.kubernetes.io/managed-by" "control-plane" }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
     spec:
       {{- with $mgr.topologySpreadConstraints }}
       topologySpreadConstraints: {{ toYaml . | nindent 8 }}
@@ -122,6 +148,12 @@ spec:
         - --enabled-integrations={{ $enabledIntegrations }}
         {{- if eq (include "workspace.kueueEnabled" .) "false" }}
         - --enable-kueue=false
+        {{- end }}
+        {{- range ($mgr.args | default list) }}
+        {{-   $rendered := tpl . $ }}
+        {{-   if not (or (eq $rendered "--leader-elect") (eq $rendered "--leader-elect=true") (eq $rendered "--leader-elect=false")) }}
+        - {{ $rendered }}
+        {{-   end }}
         {{- end }}
         env:
         - name: WORKSPACE_NAMESPACE
@@ -179,6 +211,9 @@ spec:
           name: metrics-certs
           readOnly: true
         {{- end }}
+        {{- if $mgr.extraVolumeMounts }}
+        {{- toYaml $mgr.extraVolumeMounts | nindent 8 }}
+        {{- end }}
       securityContext:
         {{- if $mgr.podSecurityContext }}
         {{- toYaml $mgr.podSecurityContext | nindent 8 }}
@@ -199,6 +234,9 @@ spec:
         secret:
           defaultMode: 420
           secretName: {{ include "workspace.metricsCertSecretName" . }}
+      {{- end }}
+      {{- if $mgr.extraVolumes }}
+      {{- toYaml $mgr.extraVolumes | nindent 6 }}
       {{- end }}
 {{- if $whHPA.enabled }}
 ---
@@ -244,8 +282,10 @@ metadata:
 spec:
   {{- if and (hasKey $whPDB "maxUnavailable") (not (kindIs "invalid" $whPDB.maxUnavailable)) (ne (toString $whPDB.maxUnavailable) "") }}
   maxUnavailable: {{ $whPDB.maxUnavailable }}
+  {{- else if and (hasKey $whPDB "minAvailable") (not (kindIs "invalid" $whPDB.minAvailable)) (ne (toString $whPDB.minAvailable) "") }}
+  minAvailable: {{ $whPDB.minAvailable }}
   {{- else }}
-  minAvailable: {{ $whPDB.minAvailable | default 1 }}
+  minAvailable: 1
   {{- end }}
   selector:
     matchLabels:

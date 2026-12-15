@@ -89,7 +89,7 @@ func TestParseMetricsCardinality(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{in: "", want: MetricsCardinalityFull},
+		{in: "", want: MetricsCardinalityCompact},
 		{in: "full", want: MetricsCardinalityFull},
 		{in: "FULL", want: MetricsCardinalityFull},
 		{in: "compact", want: MetricsCardinalityCompact},
@@ -115,7 +115,15 @@ func TestBuildManagerCacheOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := BuildManagerCacheOptions(all, true, "workspace-system", "workspace-managers")
+	opts := BuildManagerCacheOptionsForMode(ManagerCacheOptionsInput{
+		Mode:               ModeAll,
+		EnabledControllers: all,
+		EnableKueue:        true,
+		ClusterSecretCache: true,
+		PlatformNamespace:  "workspace-system",
+		ManagersNamespace:  "workspace-managers",
+		AccountsNamespace:  naming.AccountsNamespace,
+	})
 	if opts.DefaultTransform == nil {
 		t.Fatal("expected DefaultTransform to be set")
 	}

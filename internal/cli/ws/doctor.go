@@ -487,24 +487,39 @@ func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *
 
 func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) []corev1.Pod {
 	ns := s.platformNS()
-	podList, err := s.Clients.Kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+	// BUG-18: Inspect all workspace control-plane pods (controller-manager,
+	// global-controller, webhook-server) across splitControlPlane and dedicated
+	// webhook topologies, merging legacy control-plane=controller-manager pods.
+	appList, appErr := s.Clients.Kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+		LabelSelector: workspaceAppLabelSelector,
+	})
+	mgrList, mgrErr := s.Clients.Kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
 		LabelSelector: managerPodSelector,
 	})
-	if err != nil {
+	if appErr != nil && mgrErr != nil {
 		report.add("manager-pods", SeverityFail,
-			fmt.Sprintf("failed to list controller-manager pods in %s: %v", ns, err),
+			fmt.Sprintf("failed to list workspace pods in %s: %v", ns, mgrErr),
 			fmt.Sprintf("Verify RBAC and namespace %q (override with --platform-namespace or WORKSPACE_NAMESPACE)", ns))
 		return nil
 	}
-	if len(podList.Items) == 0 {
-		altList, altErr := s.Clients.Kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
-			LabelSelector: workspaceAppLabelSelector,
-		})
-		if altErr == nil && len(altList.Items) > 0 {
-			podList = altList
+	seen := make(map[string]struct{})
+	var pods []corev1.Pod
+	addPods := func(list *corev1.PodList) {
+		if list == nil {
+			return
+		}
+		for i := range list.Items {
+			p := list.Items[i]
+			if _, ok := seen[p.Name]; ok {
+				continue
+			}
+			seen[p.Name] = struct{}{}
+			pods = append(pods, p)
 		}
 	}
-	total := len(podList.Items)
+	addPods(appList)
+	addPods(mgrList)
+	total := len(pods)
 	if total == 0 {
 		report.add("manager-pods", SeverityFail,
 			fmt.Sprintf("no controller-manager pods found in namespace %q", ns),
@@ -512,25 +527,29 @@ func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) []
 		return nil
 	}
 	ready := 0
-	for i := range podList.Items {
-		if isPodReady(&podList.Items[i]) {
+	var unreadyNames []string
+	for i := range pods {
+		if isPodReady(&pods[i]) {
 			ready++
+		} else {
+			unreadyNames = append(unreadyNames, pods[i].Name)
 		}
 	}
+	slices.Sort(unreadyNames)
 	switch {
 	case ready == 0:
 		report.add("manager-pods", SeverityFail,
-			fmt.Sprintf("0/%d controller-manager pod(s) ready in %s", total, ns),
-			fmt.Sprintf("Inspect pods with: kubectl -n %s describe pods -l control-plane=controller-manager", ns))
+			fmt.Sprintf("0/%d workspace control-plane pod(s) ready in %s (%s)", total, ns, strings.Join(unreadyNames, ", ")),
+			fmt.Sprintf("Inspect pods with: kubectl -n %s describe pods -l %s", ns, workspaceAppLabelSelector))
 	case ready < total:
 		report.add("manager-pods", SeverityWarn,
-			fmt.Sprintf("%d/%d controller-manager pod(s) ready in %s", ready, total, ns),
-			fmt.Sprintf("Inspect unready replicas with: kubectl -n %s get pods -l control-plane=controller-manager", ns))
+			fmt.Sprintf("%d/%d workspace control-plane pod(s) ready in %s (unready: %s)", ready, total, ns, strings.Join(unreadyNames, ", ")),
+			fmt.Sprintf("Inspect unready replicas with: kubectl -n %s get pods -l %s", ns, workspaceAppLabelSelector))
 	default:
 		report.add("manager-pods", SeverityPass,
-			fmt.Sprintf("%d/%d controller-manager pod(s) ready in %s", ready, total, ns), "")
+			fmt.Sprintf("%d/%d workspace control-plane pod(s) ready in %s", ready, total, ns), "")
 	}
-	return podList.Items
+	return pods
 }
 
 func isPodReady(pod *corev1.Pod) bool {
@@ -634,6 +653,8 @@ func isCiliumEnabledInConfig(cfg *platform.Config) bool {
 		return false
 	}
 	switch cfg.Network.EffectiveEngine() {
+	case platform.NetworkEngineKubernetes:
+		return false
 	case platform.NetworkEngineCilium, platform.NetworkEngineDual:
 		return true
 	}
@@ -711,7 +732,8 @@ func (s *Service) checkKueueAPI(ctx context.Context, cfg *platform.Config, caps 
 	}
 	report.add("kueue-v1beta2", SeverityPass, msg, "")
 
-	if kinds["WorkloadPriorityClass"] || names["workloadpriorityclasses"] {
+	if (kinds["WorkloadPriorityClass"] || names["workloadpriorityclasses"]) &&
+		(caps.kueueFlag == nil || *caps.kueueFlag) {
 		s.checkKueueWorkloadPriorityClasses(ctx, report)
 	}
 }
@@ -870,9 +892,30 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 	}
 	report.add("platform-config", SeverityPass,
 		fmt.Sprintf("ConfigMap %s/%s valid (defaultPolicy=%s, hotSpareNodes=%d, defaultQueue=%s)",
-			ns, platform.ConfigMapName, cfg.InstanceTypes.DefaultPolicy, cfg.DefaultHotSpareNodes, cfg.Compute.EffectiveDefaultQueue()),
+			ns, platform.ConfigMapName, cfg.InstanceTypes.DefaultPolicy, cfg.Compute.DefaultHotSpareNodes, cfg.Compute.EffectiveDefaultQueue()),
 		"")
+	rawCfg := cm.Data[platform.ConfigKey]
+	if hasTopLevelYAMLKey(rawCfg, "defaultHotSpareNodes") {
+		report.add("platform-config:deprecated", SeverityWarn,
+			"top-level platform config key defaultHotSpareNodes is deprecated (scheduled for removal in v0.27)",
+			"Migrate to compute.defaultHotSpareNodes in ConfigMap "+ns+"/"+platform.ConfigMapName)
+	}
+	if strings.TrimSpace(cfg.Network.SandboxNamespace) != "" {
+		report.add("platform-config:deprecated-sandbox", SeverityWarn,
+			"platform config key network.sandboxNamespace is deprecated (scheduled for removal in v0.27)",
+			"Migrate to network.globalIngressAllowNamespaces in ConfigMap "+ns+"/"+platform.ConfigMapName)
+	}
 	return cfg
+}
+
+func hasTopLevelYAMLKey(raw, key string) bool {
+	prefix := key + ":"
+	for line := range strings.SplitSeq(raw, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) checkClusterCapacity(cfg *platform.Config, snap *clusterDoctorSnapshot, report *DoctorReport) {
@@ -895,7 +938,7 @@ func (s *Service) checkClusterCapacity(cfg *platform.Config, snap *clusterDoctor
 
 	capOpts := capacity.ClusterCapacityOptions{}
 	if cfg != nil {
-		capOpts.DefaultHotSpareNodes = cfg.DefaultHotSpareNodes
+		capOpts.DefaultHotSpareNodes = cfg.Compute.DefaultHotSpareNodes
 		capOpts.ComputeConfig = cfg.Compute
 		capOpts.ResourcePoolConfig = cfg.ResourcePool
 		capOpts.GPUResources = cfg.GPU.ResourceNames
@@ -975,12 +1018,12 @@ func (s *Service) checkClusterRegistry(snap *clusterDoctorSnapshot, report *Doct
 	var notReady []string
 	for i := range snap.workspaces {
 		ws := &snap.workspaces[i]
-		if !ws.Spec.Registry.IsEnabled() && ws.Status.Registry == nil {
+		if !ws.Spec.Registry.IsEnabled() {
 			continue
 		}
 		enabledCount++
 		cond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionRegistry)
-		if ws.Spec.Registry.IsEnabled() && (cond == nil || cond.Status != metav1.ConditionTrue) {
+		if cond == nil || cond.Status != metav1.ConditionTrue {
 			reason := statusUnknown
 			if cond != nil && cond.Reason != "" {
 				reason = cond.Reason
@@ -1311,6 +1354,15 @@ func inspectCRConditions(checkPrefix string, conditions []metav1.Condition, repo
 			}
 			continue
 		}
+		if c.Type == naming.ConditionRetentionExpired {
+			if c.Status == metav1.ConditionTrue {
+				report.add(checkPrefix+":retention-expired", SeverityWarn,
+					fmt.Sprintf("RetentionExpired: %s", valueOrDash(c.Message)),
+					"Workspace exceeded its post-expiry retention grace period; archive data or extend spec.expiresAt")
+				findings++
+			}
+			continue
+		}
 		switch c.Reason {
 		case reasonDegradedNoCilium:
 			report.add(checkPrefix+":degraded", SeverityWarn,
@@ -1364,7 +1416,14 @@ func isAPIGroupNotInstalledErr(err error) bool {
 }
 
 func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, res *targetResources, report *DoctorReport) {
-	expected := expectedQueuesForTarget(targetNS, res)
+	if res.ws != nil {
+		if qCond := meta.FindStatusCondition(res.ws.Status.Conditions, v1.ConditionQueues); qCond != nil &&
+			(qCond.Reason == "KueueDisabled" || qCond.Reason == statusDisabled) {
+			return
+		}
+	}
+	cfg, _ := s.loadPlatformConfig(ctx)
+	expected := expectedQueuesForTarget(targetNS, res, cfg)
 	if len(expected) == 0 {
 		return
 	}
@@ -1429,22 +1488,39 @@ func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, r
 		fmt.Sprintf("all expected Kueue LocalQueue/ClusterQueue pairs exist (%s)", strings.Join(names, ", ")), "")
 }
 
-func expectedQueuesForTarget(targetNS string, res *targetResources) []v1.QueueStatus {
+func expectedQueuesForTarget(targetNS string, res *targetResources, cfg *platform.Config) []v1.QueueStatus {
 	if res.ws != nil && len(res.ws.Status.Queues) > 0 {
 		return res.ws.Status.Queues
+	}
+	sharedElastic := true
+	if cfg != nil {
+		sharedElastic = cfg.Compute.EffectiveSharedElasticClusterQueue()
+	}
+	cohort := naming.RootCohort
+	if res.ws != nil && res.ws.Spec.Compute != nil && strings.TrimSpace(res.ws.Spec.Compute.Cohort) != "" {
+		cohort = naming.DepartmentCohortName(res.ws.Spec.Compute.Cohort)
+	}
+	defaultCQ := func(qName string) string {
+		if sharedElastic && (qName == naming.OndemandQueueName || qName == naming.SpotQueueName) {
+			return naming.SharedClusterQueue(cohort, qName)
+		}
+		return naming.QueueClusterQueue(targetNS, qName)
 	}
 	if qName := workspaceDefaultQueue(res.ws); qName != "" {
 		return []v1.QueueStatus{{
 			Name:         qName,
-			ClusterQueue: naming.QueueClusterQueue(targetNS, qName),
+			ClusterQueue: defaultCQ(qName),
 		}}
 	}
 	if res.nsObj != nil &&
 		(res.nsObj.Labels[naming.LabelKueueManaged] == valueTrue || res.nsObj.Labels[naming.LabelQueueManaged] == valueTrue) {
 		qName := naming.OndemandQueueName
+		if cfg != nil {
+			qName = cfg.Compute.EffectiveDefaultQueue()
+		}
 		return []v1.QueueStatus{{
 			Name:         qName,
-			ClusterQueue: naming.QueueClusterQueue(targetNS, qName),
+			ClusterQueue: defaultCQ(qName),
 		}}
 	}
 	return nil

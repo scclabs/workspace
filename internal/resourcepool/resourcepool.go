@@ -135,13 +135,13 @@ func ReconcileNodeTaints(
 ) []corev1.Taint {
 	taintOwnedElsewhere := func(t corev1.Taint) bool {
 		for _, pt := range want {
-			if SameTaint(t, pt) {
+			if sameTaint(t, pt) {
 				return true
 			}
 		}
 		for _, list := range otherManaged {
 			for _, pt := range list {
-				if SameTaint(t, pt) {
+				if sameTaint(t, pt) {
 					return true
 				}
 			}
@@ -150,7 +150,7 @@ func ReconcileNodeTaints(
 	}
 	wasPrev := func(t corev1.Taint) bool {
 		for _, pt := range prev {
-			if SameTaint(t, pt) {
+			if sameTaint(t, pt) {
 				return true
 			}
 		}
@@ -165,18 +165,21 @@ func ReconcileNodeTaints(
 		out = append(out, t)
 	}
 	for _, pt := range want {
+		eff := corev1.TaintEffect(pt.Effect)
+		if eff == "" {
+			eff = corev1.TaintEffectNoSchedule
+		}
+		// BUG-21: Deduplicate by Kubernetes taint primary key (Key, Effect) and
+		// update Value in place so Node API never rejects duplicate (Key, Effect) with 422.
 		found := false
-		for _, t := range out {
-			if SameTaint(t, pt) {
+		for i := range out {
+			if out[i].Key == pt.Key && out[i].Effect == eff {
+				out[i].Value = pt.Value
 				found = true
 				break
 			}
 		}
 		if !found {
-			eff := corev1.TaintEffect(pt.Effect)
-			if eff == "" {
-				eff = corev1.TaintEffectNoSchedule
-			}
 			out = append(out, corev1.Taint{
 				Key:    pt.Key,
 				Value:  pt.Value,
@@ -187,8 +190,7 @@ func ReconcileNodeTaints(
 	return out
 }
 
-// SameTaint reports whether a corev1.Taint matches a ResourcePoolTaint.
-func SameTaint(a corev1.Taint, b v1.ResourcePoolTaint) bool {
+func sameTaint(a corev1.Taint, b v1.ResourcePoolTaint) bool {
 	eff := b.Effect
 	if eff == "" {
 		eff = string(corev1.TaintEffectNoSchedule)
@@ -210,7 +212,7 @@ func IsReclaimableSpotPod(p *corev1.Pod) bool {
 		p.Labels[naming.LabelKueuePriorityClass] == naming.WorkloadPrioritySpot {
 		return true
 	}
-	if qc := p.Labels[naming.LabelQueueClass]; qc == "Spot" || strings.EqualFold(qc, "Spot") {
+	if strings.EqualFold(p.Labels[naming.LabelQueueClass], "Spot") {
 		return true
 	}
 	if p.Spec.Priority != nil && *p.Spec.Priority <= naming.DefaultBorrowMaxPriorityThreshold {
@@ -247,14 +249,15 @@ func SummarizeNodeFromTotals(
 	if usedMilliCPU > 0 {
 		stats.UsedCPU = clampInt32((usedMilliCPU + milliCore - 1) / milliCore)
 	}
+	// BUG-21: Floor reclaimable Spot CPU/memory so Free + ReclaimableSpot never exceeds Total.
 	if reclaimMilliCPU > 0 {
-		stats.ReclaimCPU = clampInt32((reclaimMilliCPU + milliCore - 1) / milliCore)
+		stats.ReclaimCPU = min(clampInt32(reclaimMilliCPU/milliCore), stats.UsedCPU)
 	}
 	if usedMemBytes > 0 {
 		stats.UsedMemGiB = clampInt32((usedMemBytes + gib - 1) >> 30)
 	}
 	if reclaimMemBytes > 0 {
-		stats.ReclaimMemGiB = clampInt32((reclaimMemBytes + gib - 1) >> 30)
+		stats.ReclaimMemGiB = min(clampInt32(reclaimMemBytes>>30), stats.UsedMemGiB)
 	}
 
 	totalGPU := instancetype.NodeGPUCountWithExtra(node, extraGPUResources...)
@@ -267,15 +270,15 @@ func SummarizeNodeFromTotals(
 		TotalCPU:           totalCPU,
 		TotalMemoryGiB:     totalMemGiB,
 		FreeGPU:            availGPU,
-		ReclaimableSpotGPU: stats.ReclaimGPU,
+		ReclaimableSpotGPU: min(stats.ReclaimGPU, totalGPU-availGPU),
 	}
 	if totalCPU > 0 {
 		slot.FreeCPU = max(totalCPU-stats.UsedCPU, 0)
-		slot.ReclaimableSpotCPU = stats.ReclaimCPU
+		slot.ReclaimableSpotCPU = min(stats.ReclaimCPU, totalCPU-slot.FreeCPU)
 	}
 	if totalMemGiB > 0 {
 		slot.FreeMemoryGiB = max(totalMemGiB-stats.UsedMemGiB, 0)
-		slot.ReclaimableSpotMemoryGiB = stats.ReclaimMemGiB
+		slot.ReclaimableSpotMemoryGiB = min(stats.ReclaimMemGiB, totalMemGiB-slot.FreeMemoryGiB)
 	}
 	return stats, slot
 }

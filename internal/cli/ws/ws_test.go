@@ -409,7 +409,7 @@ func TestAccessLifecycleSetRoleAndExec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create standalone namespace: %v", err)
 	}
-	wsnName := naming.NamespaceAccountName("standalone-team", "alice")
+	wsnName := naming.TenantServiceAccountName("standalone-team", "alice")
 	_, err = kube.CoreV1().ServiceAccounts("workspace-accounts").Create(ctx, &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      wsnName,

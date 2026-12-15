@@ -16,7 +16,7 @@
 - `cpu`/`memory` 必须大于 0；
 - `gpuModel` 与 `gpu > 0` 必须成对出现（`gpu > 0` 时必填 `gpuModel`，填写 `gpuModel` 时必须 `gpu > 0`）；
 - **多厂商 GPU 与 RDMA 资源校验**：`gpuModel` 可为型号短名（如 `h800`）或含 `/` 的多厂商/受控 MIG 扩展资源名（如 `amd.com/gpu`、`huawei.com/Ascend910`、`nvidia.com/mig-1g.5gb`）；`rdma.resources` 必须至少包含一个正的扩展资源，且 CEL 与平台校验禁止覆盖 `cpu`/`memory`/`ephemeral-storage` 或任何加速卡资源名；
-- **RDMA 模式与注解**：`rdma.mode` 默认为 `IB`；当使用 `mode: Multus` 时 `rdma.annotations` 必填且必须遵守平台允许的 CNI/IPAM 注解前缀与静态 IP 禁用清单。
+- **RDMA 模式与注解**：`rdma.mode` 默认为 `IB`（若 `rdma.annotations` 非空则自动切换为 `Multus`）；当使用 `mode: Multus` 时 `rdma.annotations` 必填且必须遵守平台允许的 CNI/IPAM 注解前缀与静态 IP 禁用清单。`rdma.resources` 同时禁止 `hugepages-*` 与非内置 `*/gpu`。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -121,7 +121,7 @@ spec:
   displayName: "LLM 研发团队"
   # namespace: custom-ns            # 不可变（CEL 强制）；默认 <namespacePrefix><name>
   # adoptExistingNamespace: false   # 不可变；true 时无损纳管已有非保留 Namespace（仅集群管理员可设置）
-  suspend: false                    # true：ResourceQuota (pods=0) + Kueue ClusterQueue stopPolicy
+  suspend: false                    # true：ResourceQuota (pods=0) + 共享弹性队列就地更新 LocalQueue.spec.stopPolicy（专属队列更新 ClusterQueue.spec.stopPolicy）
   suspendPolicy: Hold               # Hold（默认，仅拦截新任务）| HoldAndDrain（同时驱逐运行中工作负载）
   # expiresAt: "2027-01-01T00:00:00Z" # 可选到期时间；到期后自动暂停并置 Condition Expired=True
   namespaceMetadata:                # 可选；向托管 Namespace 合并自定义标签/注解（各最多 32 项，CEL 禁止保留前缀）
@@ -130,8 +130,8 @@ spec:
     annotations:
       owner: llm-team
 
-  resourcePools: []                 # 空表示不限；非空时队列只包含这些池提供的 Flavor（含专有污点池隔离）
-  storagePools: [shared-vast-cs]    # 空表示不限；非空时其余 StorageClass 的 PVC 配额置 0（新增 StorageClass 自动刷新）
+  resourcePools: []                 # 空表示允许所有共享（无自定义污点）池；非空时队列仅包含所列池（含带污点隔离池，最多 64 项）
+  storagePools: [shared-vast-cs]    # 空表示不限；非空时其余 StorageClass 的 PVC 配额置 0（最多 64 项，新增 StorageClass 自动刷新）
 
   compute:
     defaultQueue: ondemand          # 可选默认注入队列：reserved | ondemand | spot（省略时按 reserved -> ondemand -> spot 自动回退；自动注入需启用 webhook.enabled=true）
@@ -171,7 +171,7 @@ spec:
     maxStorage: 4Ti
     # maxCPU: "64"                  # 可选；无 Kueue 或 Optional 模式下在 ResourceQuota 中强制限制 CPU 总量
     # maxMemory: 512Gi              # 可选；无 Kueue 或 Optional 模式下在 ResourceQuota 中强制限制内存总量
-    # maxGPUs: 8                    # 可选；无 Kueue 或 Optional 模式下在 ResourceQuota 中强制限制 GPU 总量
+    # maxGPUs: 8                    # 可选；无 Kueue 或 Optional 模式下在 ResourceQuota 中强制限制全部配置 gpu.resourceNames 的 GPU 总量
     storageClasses:
       - storageClassName: shared-vast-cs
         storage: 2Ti
@@ -186,29 +186,31 @@ spec:
 
   network:
     isolateCrossWorkspace: true     # 默认 true
-    ingressAllowNamespaces: [monitoring]
-    egressAllowNamespaces: [shared-datasets] # 系统保留命名空间（如 kube-system/workspace-system）禁止填入
+    ingressAllowNamespaces: [monitoring] # 系统保留命名空间（如 default/kube-*/workspace-system/workspace-accounts/workspace-managers/kueue-system）禁止填入
+    egressAllowNamespaces: [shared-datasets] # 同样禁止填入系统保留命名空间
     egressMode: Allowlist           # AllowAll（默认）| Allowlist | DenyAll
     egressAllowDomains: ["*.huggingface.co", "pypi.org"]
     egressAllowCIDRs: ["198.51.100.0/24", "2001:db8:10::/48"]
     egressDenyCIDRs: []
     allowKubeAPIServer: false       # 可选 *bool；默认继承平台 network.defaultAllowKubeAPIServer（false），DenyAll 模式下禁止为 true
-    egressProfiles: [pypi]          # 引用 workspace-platform 中定义的具名出口配置
+    egressProfiles: [pypi]          # 引用 workspace-platform 中定义的具名出口配置（DenyAll 模式下禁止设置）
     injectProxy: false
     gatewayAccessMode: Shared       # Shared（默认，合并模板后在控制器侧取默认）| Dedicated
 
-  registry:                         # 可选（需 Helm 开启 registry.enabled=true）；由独立异步 WorkspaceRegistryReconciler 编排
+  registry:                         # 可选（需 Helm 开启 registry.enabled=true）；由独立异步 WorkspaceRegistryReconciler 编排；启用后禁止置 nil（停用须设 enabled: false）
     enabled: true                   # *bool：支持 WorkspaceTemplate 精确继承与租户显式开关
     # project: ""                   # 可选覆盖 Harbor 项目名（默认 <projectPrefix><namespace>；配好后不可变）
     # allowAdopt: false             # *bool：允许纳管已有 Harbor 项目（仅集群管理员可设为 true）
     storageQuota: 50Gi              # 可选（CEL 要求 > 0）；留空继承平台默认 --harbor-storage-quota-bytes
     autoScan: true                  # 推送镜像自动漏洞扫描
-    public: false                   # 是否公开只读
+    attachToDefaultSA: false        # 可选：是否将拉取 Secret 绑定到命名空间 default ServiceAccount
     deletionPolicy: Retain          # Retain（默认，仅吊销拉取 Robot）| Delete（删除项目，仅集群管理员可设置）
-    # tagRetention:                 # 可选 Harbor 标签保留策略（清空后自动删除受管规则）
-    #   keepLastPushed: 20
-    #   schedule: Weekly            # Daily | Weekly
-    # immutableTags: []             # 可选不可变标签模式（最多 16 条）
+    # tagRetention:                 # 可选 Harbor 标签保留策略（至少配置 keepLastCount 或 keepDays 之一；清空后自动删除受管规则）
+    #   keepLastCount: 20           # 保留每个仓库最近推送的 N 个标签（1..1000）
+    #   keepDays: 90                # 保留最近 N 天内推送的标签（1..3650）
+    #   excludeTagPattern: "v*"     # 永久保留（always-retain）受保护发布标签匹配模式
+    #   schedule: "0 0 2 * * 0"     # Harbor 6 段 cron（秒 分 时 日 月 周）
+    # immutableTagPatterns: []      # 可选不可变标签模式（最多 16 条，清空后自动删除受管规则）
 
   # syncSharedResources: true       # 默认新建 NS=true，纳管 NS=false
   # enforceSecurityPolicy: true     # 默认新建 NS=true，纳管 NS=false（非集群管理员不可设为 false）
@@ -221,13 +223,14 @@ spec:
     gracePeriodAfterExpiry: 24h     # 到期后宽限期（≥1h）
 
   deletionProtection: true          # 可选；防删锁，Tier 1 可开启但不可关闭/移除
-  trashRetention: 168h              # Deprecated：建议改用 namespaceMetadata.annotations；v1alpha1 周期内保留透传兼容
   deletionPolicy: Retain            # Retain（默认）| Delete
 ```
 
+> **已废弃字段说明**：`spec.trashRetention` 已废弃（建议改用 `namespaceMetadata.annotations`，计划于 `v1alpha2` 移除），`v1alpha1` 周期内仍保留解析与透传兼容。
+
 **`Workspace` Condition 类型**：`Ready`、`NamespaceReady`、`QuotaReady`、`NetworkIsolationReady`、`QueuesProjected`、`RegistryReady`、`TemplateResolved`、`Expired`、`RetentionExpired`。
 
-**`Workspace.status.registry` 字段**（控制器只读权威状态）：`phase`（`Ready` / `Pending` / `Conflict` / `Disabled` / `Error`）、`project`、`provisionedProject`、`projectID`、`consoleURL`、`pullSecret`、`storageQuotaBytes`、`storageUsedBytes`、`activeRobotID`、`activeRobotName`、`activeRobotSlot`、`activeRobotExpiresAt`、`prevRobotID`、`prevRobotName`、`prevRobotRetireAt`、`policySpecHash`、`lastRotatedNonce`、`message`。手动触发密钥轮换可向 `Workspace` 写入注解 `workspace.scclabs.dev/rotate-registry-at: "<timestamp>"`。
+**`Workspace.status.registry` 字段**（控制器只读权威状态）：`phase`（`Ready` / `Pending` / `Conflict` / `Disabled` / `Error`）、`project`、`provisionedProject`、`projectID`、`ociPrefix`、`publicOciPrefix`、`consoleURL`、`pullSecret`、`storageQuotaBytes`、`storageUsedBytes`、`activeRobotID`、`activeRobotName`、`activeRobotSlot`、`activeRobotExpiresAt`、`prevRobotID`、`prevRobotName`、`prevRobotRetireAt`、`policySpecHash`、`lastRotatedNonce`、`message`。手动触发密钥轮换可向 `Workspace` 写入注解 `workspace.scclabs.dev/rotate-registry-at: "<timestamp>"`。
 
 **`Workspace.spec.namespaceMetadata` 校验**：CRD CEL 内置禁止 `workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*` 等核心保留前缀；控制器同时叠加校验 `workspace-platform` 中可配置的 `security.protectedMetadataPrefixes`（如内部生态预设中的 `gateway.scclabs.dev/`、`imgbuild.scclabs.dev/`、`obs.scclabs.dev/`）。
 
@@ -268,12 +271,16 @@ spec:
         maxExecutionTime: 12h
     storagePools: [shared-vast-cs]
     resourcePools: [h800-rdma, 5090-rdma]
+    registry:                       # 可选：为基于模板创建的 Workspace 提供默认 Harbor 镜像仓配置
+      enabled: true
+      storageQuota: 50Gi
+      autoScan: true
     deletionProtection: true
     lifecycle:
       freezeAccessOnExpiry: true
       gracePeriodAfterExpiry: 24h
 ```
 
-**物化合并语义**：创建携带 `spec.templateRef` 的 `Workspace` 时，`WorkspaceMutator`（及无 Webhook 时的 `WorkspaceReconciler` 兜底）将模板 `defaults` 一次性物化写回 `Workspace.spec` 并标记 `workspace.scclabs.dev/template-applied`，从不覆盖租户已显式设置的字段，保证 Webhook、Cohort、ResourcePool、防删 VAP 与 `kubectl-ws` 始终读取同一份完整 `Workspace.spec`。`spec.templateRef` 在 `UPDATE` 阶段受 `adopt-scope-policy` 保护（Tier 1 不可改指向）。
+**物化合并语义**：创建携带 `spec.templateRef` 的 `Workspace` 时，`WorkspaceMutator` 仅将模板 `defaults` 一次性物化合并至 `Workspace.spec`（不写入租户可控注解），随后由 `WorkspaceReconciler`（在无 Webhook 时亦负责兜底合并）在只读子资源 `Workspace.status.appliedTemplate` 中持久化已物化模板名与代际。合并逻辑始终保证不覆盖租户已显式设置的字段、并规避跨字段冲突（如 `DenyAll` 不继承允许列表、`reserved.enabled=false` 不继承配额），保证 Webhook、Cohort、ResourcePool、防删 VAP 与 `kubectl-ws` 始终读取同一份完整 `Workspace.spec`。`spec.templateRef` 与 `workspace.scclabs.dev/shard` 标签均受 `adopt-scope-policy` 保护（Tier 1 不可篡改）。
 
 > **说明**：多租户访问控制采用纯 `client-go` 零 CRD 原生方案（`pkg/access` + `kubectl ws access`），监控、镜像构建与数据资产管理分别由独立项目承接。

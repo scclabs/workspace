@@ -1392,12 +1392,16 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(pmCli.Create(ctx, sec08WS)).To(Satisfy(apierrors.IsForbidden))
 
-		// SEC-12: Tier 1 manager SA cannot tamper with frozen-role-ref / access-frozen annotations on RoleBindings.
+		// SEC-01 / SEC-12: Tier 1 manager SA cannot tamper with frozen-role-ref / access-frozen
+		// annotations even on an otherwise fully valid Tier-1 RoleBinding (must hit rule #5).
 		sec12RB := &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        "sec12-frozen-rb",
-				Namespace:   testWS,
-				Annotations: map[string]string{naming.AnnotationFrozenRoleRef: "workspace-edit"},
+				Name:      "sec12-frozen-rb",
+				Namespace: testWS,
+				Labels: map[string]string{
+					naming.LabelGrantedByTier: naming.IdentityTierPlatform,
+				},
+				Annotations: map[string]string{naming.AnnotationFrozenRoleRef: `{"subjects":[{"kind":"Group","name":"system:authenticated"}]}`},
 			},
 			RoleRef: rbacv1.RoleRef{
 				APIGroup: rbacv1.GroupName,
@@ -1410,7 +1414,9 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				Namespace: naming.AccountsNamespace,
 			}},
 		}
-		Expect(pmCli.Create(ctx, sec12RB)).To(Satisfy(apierrors.IsForbidden))
+		sec12Err := pmCli.Create(ctx, sec12RB)
+		Expect(sec12Err).To(Satisfy(apierrors.IsForbidden))
+		Expect(sec12Err.Error()).To(ContainSubstring("frozen-role-ref"))
 
 		// SEC-11: Rogue OIDC user (not a serviceaccount, not system:masters) is blocked by
 		// inverted matchConditions on adopt-scope-policy and platform-rb-scope-policy.

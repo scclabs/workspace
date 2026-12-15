@@ -17,8 +17,7 @@
 {{- $metrics := .Values.metrics | default dict }}
 {{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
 {{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
-{{- $cm := .Values.certManager | default dict }}
-{{- $metricsCertEnabled := and $cm.enabled $metricsEnabled $metricsSecure }}
+{{- $metricsCertEnabled := eq (include "workspace.metricsCertEnabled" .) "true" }}
 {{- $healthProbe := $mgr.healthProbe | default dict }}
 {{- $healthPort := $healthProbe.port | default 8081 }}
 {{- $wh := .Values.webhook | default dict }}
@@ -181,7 +180,11 @@ spec:
   {{- with $mgr.strategy }}
   strategy: {{ toYaml . | nindent 6 }}
   {{- end }}
-  replicas: {{ $mgr.replicas | default 1 }}
+  {{- if and (hasKey $mgr "replicas") (not (kindIs "invalid" $mgr.replicas)) (ne (toString $mgr.replicas) "") }}
+  replicas: {{ $mgr.replicas }}
+  {{- else }}
+  replicas: 1
+  {{- end }}
   {{- end }}
   selector:
     matchLabels:
@@ -276,6 +279,9 @@ spec:
         {{- end }}
         {{- if $omitNodeSlots }}
         - --omit-node-slots-in-status=true
+        {{- end }}
+        {{- if eq (include "workspace.syncSecretsEnabled" .) "true" }}
+        - --enable-shared-secret-sync=true
         {{- end }}
         {{- if $managerRunsWebhook }}
         - --enable-webhook

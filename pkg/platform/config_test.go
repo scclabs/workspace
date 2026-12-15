@@ -603,7 +603,7 @@ func TestValidateSharedSecretSource(t *testing.T) {
 		},
 	}
 	for _, tc := range blocked {
-		if err := ValidateSharedSecretSource(tc.sec, platformNS); err == nil {
+		if err := ValidateSharedSecretSourceWithPrefixes(tc.sec, platformNS, nil, nil); err == nil {
 			t.Fatalf("expected %s to be blocked, got nil", tc.name)
 		}
 	}
@@ -617,7 +617,7 @@ func TestValidateSharedSecretSource(t *testing.T) {
 		},
 		Type: corev1.SecretTypeOpaque,
 	}
-	if err := ValidateSharedSecretSource(customBlocked, platformNS, "oidc-client-secret"); err == nil {
+	if err := ValidateSharedSecretSourceWithPrefixes(customBlocked, platformNS, []string{"oidc-client-secret"}, nil); err == nil {
 		t.Fatal("expected secret in blockedSharedSecretNames to be blocked")
 	}
 
@@ -652,7 +652,7 @@ func TestValidateSharedSecretSource(t *testing.T) {
 		},
 	}
 	for _, tc := range allowed {
-		if err := ValidateSharedSecretSource(tc.sec, platformNS, "other-blocked"); err != nil {
+		if err := ValidateSharedSecretSourceWithPrefixes(tc.sec, platformNS, []string{"other-blocked"}, nil); err != nil {
 			t.Fatalf("expected %s to be allowed, got %v", tc.name, err)
 		}
 	}

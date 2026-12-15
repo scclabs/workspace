@@ -2,7 +2,7 @@
 
 ## Prometheus 指标
 
-metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启用 `prometheus.enabled=true` 自动创建 `ServiceMonitor`（含独立 Webhook 与三分控制面 `global-controller` Endpoint；仅配置服务端 CA 校验证书，支持 `prometheus.tlsConfig.caSecretName` 自定义 CA）。默认启用 `manager.metricsCardinality=compact`（`--metrics-cardinality=compact`）；万级租户场景可设为 `summary` 省去逐 Workspace 标签；需要逐风味 Showback 序列时可显式设为 `full`：
+metrics 服务默认 `:8443` HTTPS 并要求鉴权（`--metrics-secure`），启用 `prometheus.enabled=true` 自动创建 `ServiceMonitor`（含独立 Webhook 与三分控制面 `global-controller` Endpoint；支持 cert-manager 注入 CA 或 `prometheus.tlsConfig.caSecretName` 自定义 CA，未提供 CA 时需显式 `prometheus.tlsConfig.insecureSkipVerify: true` 方可跳过 TLS 校验）。默认启用 `manager.metricsCardinality=compact`（`--metrics-cardinality=compact`）；万级租户场景可设为 `summary`（常态健康活跃租户输出 0 条 per-workspace 序列、仅对异常/过期/暂停租户保留点名告警序列，GPU 秒数聚合至集群/队列维）；需要逐风味 Showback 序列时可显式设为 `full`：
 
 | 指标 | 类型 | 标签 | 说明 |
 | --- | --- | --- | --- |
@@ -89,7 +89,7 @@ kubectl ws dry-run -f job.yaml -n team-llm  # 以 Server-Side DryRun 走完准�
                                             # （queue-name、InstanceType 资源、runtimeClassName、max-exec-time、RDMA）
                                             # 或 VAP/Webhook 拒绝原因与修复建议（零持久化）
 kubectl ws audit                            # 导出集群级合规台账：隔离模式、PSA、保底/Spot 配额、到期、
-                                            # 托管 Tier 2 主体与 TTL 及异常 Conditions（table/json/csv）
+                                            # 托管 Tier 2 主体与 TTL 及异常 Conditions（table/json/yaml/csv）
 kubectl -n workspace-system get deploy,sts,pod
 kubectl get crd | grep workspace.scclabs.dev
 kubectl get it,rp,ws,wst
@@ -109,7 +109,8 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 
 - **核心零外部耦合与内部预设文件**：默认安装已彻底剥离所有兄弟项目与第三方 CNI 硬编码（`protectedManagedBy: ["workspace"]`、`reservedSecretNames: []`、`exemptNamespaceSuffixes: []`、无 `spiderpool` SA）。使用完整 SCCLabs 生态栈的集群请在 `helm upgrade` 时追加 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml`。
 - **最小权限 RBAC 收窄**：
-  - `sync.secrets.enabled` 默认在未配置 `platform.config.sharedResources.secrets` 时为 `false`，不再向控制器授予集群级 `secrets` 写权限（源 Secret 读取收敛至 release 命名空间局部 `Role`）；
+  - `sync.secrets.enabled` 默认在未配置 `platform.config.sharedResources.secrets` 且 `registry.enabled=false` 时为 `false`，不再向控制器授予集群级 `secrets` 写权限（源 Secret 读取收敛至 release 命名空间局部 `Role`；开启 `registry.enabled=true` 时亦会开启集群级 `secrets` 写权限以维护租户拉取密钥）；
+  - `ServiceMonitor` 在 `metrics.secure=true` 且未启用 `certManager.enabled` 与 `prometheus.tlsConfig.caSecretName` 时，不再静默启用 `insecureSkipVerify: true` 发送 Prometheus SA BearerToken；请开启 `certManager.enabled=true`、配置 `metrics.tlsSecretName` + `prometheus.tlsConfig.caSecretName`，或显式设置 `prometheus.tlsConfig.insecureSkipVerify=true`；
   - `leader-election-role` 已移除多余的 `configmaps` 权限；
   - `metrics-server-cert` Secret 现统一加前缀 `<fullname>-metrics-server-cert` 且 `ServiceMonitor` 已移除服务端私钥挂载；
   - `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` 受 `rbac.allowRunnerPodExec`（默认继承 `rbac.allowMemberPodExec`）控制。

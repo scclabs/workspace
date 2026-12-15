@@ -26,11 +26,11 @@ spec:
     matchLabels:
       {{- if $dedicated }}
       control-plane: webhook-server
-      app.kubernetes.io/instance: {{ .Release.Name }}
       {{- else }}
       control-plane: controller-manager
       {{- end }}
       app.kubernetes.io/name: {{ include "workspace.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
   policyTypes:
     - Ingress
   ingress:

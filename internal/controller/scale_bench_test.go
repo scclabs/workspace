@@ -159,7 +159,7 @@ func benchmarkFamilyHasGuaranteedGPUs(b *testing.B, n int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		has, err := r.familyHasGuaranteedGPUs(ctx, pool, nil)
+		has, err := r.familyHasGuaranteedGPUsWithConfig(ctx, pool, nil, platform.ComputeConfig{})
 		if err != nil || has {
 			b.Fatalf("unexpected has=%v err=%v", has, err)
 		}
@@ -355,7 +355,7 @@ func BenchmarkNodeAccountingStore_100kPods_Delta(b *testing.B) {
 	for b.Loop() {
 		probePod.Spec.NodeName = nodeNames[i%totalNodes]
 		store.UpsertPod(probePod)
-		_, _, _, _, _ = store.NodeTotals(probePod.Spec.NodeName)
+		_ = store.SnapshotNode(probePod.Spec.NodeName)
 		i++
 	}
 }

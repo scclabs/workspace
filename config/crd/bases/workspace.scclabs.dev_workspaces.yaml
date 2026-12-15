@@ -162,6 +162,9 @@ spec:
                           borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
                           Omitted families default to unlimited borrowing up to cohort capacity; 0 forbids borrowing.
                         type: object
+                        x-kubernetes-validations:
+                        - message: borrowLimitByFamily values must be non-negative
+                          rule: self.all(k, self[k] >= 0)
                       enabled:
                         description: |-
                           enabled controls whether the namespace receives this managed elastic queue.
@@ -284,6 +287,9 @@ spec:
                           borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
                           Omitted families default to unlimited borrowing up to cohort capacity; 0 forbids borrowing.
                         type: object
+                        x-kubernetes-validations:
+                        - message: borrowLimitByFamily values must be non-negative
+                          rule: self.all(k, self[k] >= 0)
                       enabled:
                         description: |-
                           enabled controls whether the namespace receives this managed elastic queue.
@@ -511,11 +517,12 @@ spec:
                     type: boolean
                 type: object
                 x-kubernetes-validations:
-                - message: egressAllowCIDRs and egressAllowDomains must be empty when
-                    egressMode is DenyAll
+                - message: egressAllowCIDRs, egressAllowDomains, and egressProfiles
+                    must be empty when egressMode is DenyAll
                   rule: (!has(self.egressMode) || self.egressMode != 'DenyAll') ||
                     ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) ==
                     0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains)
+                    == 0) && (!has(self.egressProfiles) || size(self.egressProfiles)
                     == 0))
                 - message: allowKubeAPIServer must not be true when egressMode is
                     DenyAll
@@ -524,13 +531,15 @@ spec:
                 - message: egressAllowNamespaces must not include reserved system
                     namespaces
                   rule: '!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns,
-                    !(ns in [''kube-system'', ''kube-public'', ''kube-node-lease'',
-                    ''workspace-system'']))'
+                    !(ns in [''default'', ''kube-system'', ''kube-public'', ''kube-node-lease'',
+                    ''workspace-system'', ''workspace-accounts'', ''workspace-managers'',
+                    ''kueue-system'', ''cert-manager'', ''cilium-secrets'']) && !ns.startsWith(''kube-''))'
                 - message: ingressAllowNamespaces must not include reserved system
                     namespaces
                   rule: '!has(self.ingressAllowNamespaces) || self.ingressAllowNamespaces.all(ns,
-                    !(ns in [''kube-system'', ''kube-public'', ''kube-node-lease'',
-                    ''workspace-system'']))'
+                    !(ns in [''default'', ''kube-system'', ''kube-public'', ''kube-node-lease'',
+                    ''workspace-system'', ''workspace-accounts'', ''workspace-managers'',
+                    ''kueue-system'', ''cert-manager'', ''cilium-secrets'']) && !ns.startsWith(''kube-''))'
               quota:
                 description: |-
                   quota optionally caps non-Kueue namespace resources (pods, storage, PVC count, LimitRange).
@@ -631,9 +640,10 @@ spec:
                     x-kubernetes-int-or-string: true
                   maxGPUs:
                     description: |-
-                      maxGPUs optionally caps total GPU requests (requests.nvidia.com/gpu) across
-                      the workspace namespace via native ResourceQuota. Leave nil when Kueue manages
-                      GPU quotas; set 0 to forbid GPU requests or a positive integer to cap them.
+                      maxGPUs optionally caps total GPU requests across all configured accelerator
+                      resources (platform config gpu.resourceNames, defaulting to nvidia.com/gpu)
+                      via native ResourceQuota. Leave nil when Kueue manages GPU quotas; set 0 to
+                      forbid GPU requests or a positive integer to cap them.
                     format: int32
                     minimum: 0
                     type: integer
@@ -789,16 +799,26 @@ spec:
                         maxLength: 64
                         type: string
                     type: object
+                    x-kubernetes-validations:
+                    - message: tagRetention must specify at least one of keepLastCount
+                        or keepDays
+                      rule: has(self.keepLastCount) || has(self.keepDays)
+                    - message: tagRetention.schedule must be a 6-field Harbor cron
+                        expression (e.g. '0 0 2 * * *')
+                      rule: '!has(self.schedule) || size(self.schedule) == 0 || self.schedule.matches(''^[0-9A-Za-z*/?,-]+([
+                        ][0-9A-Za-z*/?,-]+){5}$'')'
                 type: object
                 x-kubernetes-validations:
                 - message: spec.registry.storageQuota must be greater than zero
                   rule: '!has(self.storageQuota) || quantity(string(self.storageQuota)).isGreaterThan(quantity(''0''))'
               resourcePools:
                 description: |-
-                  resourcePools lists physical ResourcePool names this workspace may explicitly target
-                  (empty allows all pools).
+                  resourcePools lists physical ResourcePool names this workspace may explicitly target.
+                  When empty, the workspace may access all untainted shared pools (tainted isolated pools
+                  always require explicit listing here).
                 items:
                   type: string
+                maxItems: 64
                 type: array
               storagePools:
                 description: |-
@@ -806,16 +826,17 @@ spec:
                   (empty allows all StorageClasses).
                 items:
                   type: string
+                maxItems: 64
                 type: array
               suspend:
                 description: |-
                   suspend freezes workloads in the workspace (pods=0 in ResourceQuota and stopPolicy
-                  on Kueue ClusterQueues) without deleting persistent storage.
+                  on dedicated ClusterQueues or shared-queue LocalQueues) without deleting persistent storage.
                 type: boolean
               suspendPolicy:
                 default: Hold
                 description: |-
-                  suspendPolicy selects the Kueue ClusterQueue stopPolicy when suspend is true:
+                  suspendPolicy selects the Kueue ClusterQueue/LocalQueue stopPolicy when suspend is true:
                   Hold (default, blocks new admissions) or HoldAndDrain (also evicts running workloads).
                 enum:
                 - Hold
@@ -861,19 +882,27 @@ spec:
             - message: spec.adoptExistingNamespace is immutable
               rule: '(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace)
                 == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)'
-            - message: spec.registry.project is immutable once provisioned
+            - message: spec.registry cannot be removed and spec.registry.project is
+                immutable once enabled (set enabled=false to disable)
               rule: '(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) &&
                 oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project)
                 || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project
-                == self.registry.project) : (!has(self.registry) || (has(oldSelf.registry.project)
+                == self.registry.project) : (has(self.registry) && has(oldSelf.registry.project)
                 == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project
-                == self.registry.project)))'
+                == self.registry.project))'
             - message: defaultQueue 'reserved' requires an enabled reserved queue
                 (or a templateRef providing one)
               rule: 'has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue)
                 || self.compute.defaultQueue != ''reserved'' || (has(self.compute.reserved)
                 && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas)
                 && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))'
+            - message: at least one of reserved, ondemand, or spot queue must be enabled
+              rule: 'has(self.templateRef) || !has(self.compute) || !((!has(self.compute.reserved)
+                || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled
+                : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas)
+                == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled)
+                && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled)
+                && !self.compute.spot.enabled)'
           status:
             description: status defines the observed state of Workspace
             properties:
@@ -908,7 +937,9 @@ spec:
                 - name
                 type: object
               clusterQueue:
-                description: clusterQueue is the default Kueue ClusterQueue ("<ns>-ondemand").
+                description: |-
+                  clusterQueue is the backing Kueue ClusterQueue for the workspace's default queue
+                  (e.g. "shared-<cohort>-ondemand" in shared elastic mode, or "<ns>-reserved"/"<ns>-ondemand").
                 type: string
               conditions:
                 items:
@@ -970,8 +1001,8 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               localQueue:
-                description: localQueue is the default queue ("ondemand") jobs in
-                  the namespace submit to.
+                description: localQueue is the workspace's default LocalQueue name
+                  ("reserved", "ondemand", or "spot").
                 type: string
               namespace:
                 description: namespace backing the workspace.

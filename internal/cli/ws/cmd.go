@@ -680,7 +680,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(c *cobra.Command, args []string) error {
 			dashIdx := c.ArgsLenAtDash()
-			if dashIdx < 1 || dashIdx >= len(args) {
+			if dashIdx != 1 || dashIdx >= len(args) {
 				return errors.New("usage: kubectl ws access exec <subject> (-w <ws> | -n <ns>) -- <command...>")
 			}
 			svc, err := newSvc()

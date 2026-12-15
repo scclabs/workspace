@@ -472,29 +472,9 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	r.syncAccountingExtraGPUs(ctx, cfg.GPU.ResourceNames)
 
 	sel := labels.SelectorFromSet(pool.Spec.NodeSelector)
-
-	var (
-		matchedNodes  []*corev1.Node
-		relevantViews []*ImmutableNodeView
-		allNodes      []corev1.Node
-	)
-	if r.Topology != nil && r.Topology.HasPool(pool.Name) {
-		relevantViews = r.Topology.RelevantNodesForPool(pool.Name)
-		matchedNodes = make([]*corev1.Node, 0, len(relevantViews))
-		if !sel.Empty() {
-			for _, nv := range relevantViews {
-				if sel.Matches(labels.Set(nv.Node.Labels)) {
-					matchedNodes = append(matchedNodes, nv.Node)
-				}
-			}
-		}
-	} else {
-		var nodes corev1.NodeList
-		if err := r.List(ctx, &nodes); err != nil {
-			return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
-		}
-		allNodes = nodes.Items
-		matchedNodes = matchPoolNodes(allNodes, sel)
+	matchedNodes, relevantViews, allNodes, err := r.resolvePoolNodes(ctx, &pool, sel)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if err := r.clearReadyWarmingTaints(ctx, &pool, matchedNodes, cfg.GPU.ResourceNames); err != nil {
@@ -552,6 +532,34 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *ResourcePoolReconciler) resolvePoolNodes(
+	ctx context.Context, pool *v1.ResourcePool, sel labels.Selector,
+) (matchedNodes []*corev1.Node, relevantViews []*ImmutableNodeView, allNodes []corev1.Node, err error) {
+	if r.Topology != nil {
+		// BUG-13: Synchronously upsert the freshly fetched pool before querying
+		// RelevantNodesForPool so a concurrent spec.nodeSelector edit never reads
+		// stale membership from an asynchronous informer callback.
+		r.Topology.UpsertPool(pool)
+	}
+	if r.Topology != nil && r.Topology.HasPool(pool.Name) {
+		relevantViews = r.Topology.RelevantNodesForPool(pool.Name)
+		matchedNodes = make([]*corev1.Node, 0, len(relevantViews))
+		if !sel.Empty() {
+			for _, nv := range relevantViews {
+				if sel.Matches(labels.Set(nv.Node.Labels)) {
+					matchedNodes = append(matchedNodes, nv.Node)
+				}
+			}
+		}
+		return matchedNodes, relevantViews, nil, nil
+	}
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes); err != nil {
+		return nil, nil, nil, fmt.Errorf("list nodes: %w", err)
+	}
+	return matchPoolNodes(nodes.Items, sel), nil, nodes.Items, nil
 }
 
 func (r *ResourcePoolReconciler) emitPoolPhaseEvent(prevPhase string, pool *v1.ResourcePool) {
@@ -622,11 +630,18 @@ func (r *ResourcePoolReconciler) clearReadyWarmingTaints(
 	matchedNodes []*corev1.Node,
 	extraGPUs []string,
 ) error {
-	for _, node := range matchedNodes {
+	for i, node := range matchedNodes {
 		if instancetype.NodeHasTaintKey(node, naming.TaintNodeWarming) &&
 			instancetype.NodeWarmingReadyWithGPU(node, pool, extraGPUs...) {
-			if err := r.stripTaintKeyFromNode(ctx, node, naming.TaintNodeWarming); err != nil {
+			updated, err := r.stripTaintKeyFromNode(ctx, node, naming.TaintNodeWarming)
+			if err != nil {
 				return err
+			}
+			if updated != nil {
+				matchedNodes[i] = updated
+				if r.Topology != nil {
+					r.Topology.UpsertNode(updated)
+				}
 			}
 			if r.Recorder != nil {
 				r.Recorder.Eventf(pool, node, corev1.EventTypeNormal, "NodeWarmingCleared", "ClearTaint",
@@ -726,7 +741,7 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 				return rErr
 			}
 			if hasReserved {
-				hotSpareNodes = cfg.DefaultHotSpareNodes
+				hotSpareNodes = cfg.Compute.DefaultHotSpareNodes
 			}
 		}
 		hotSpareGPUs = hotSpareNodes * maxGPUPerNode
@@ -765,14 +780,6 @@ func (r *ResourcePoolReconciler) computePoolStatus(
 		ObservedGeneration: pool.Generation,
 	})
 	return nil
-}
-
-func (r *ResourcePoolReconciler) familyHasGuaranteedGPUs(
-	ctx context.Context,
-	pool *v1.ResourcePool,
-	matchedNodes []*corev1.Node,
-) (bool, error) {
-	return r.familyHasGuaranteedGPUsWithConfig(ctx, pool, matchedNodes, platform.ComputeConfig{})
 }
 
 func (r *ResourcePoolReconciler) familyHasGuaranteedGPUsWithConfig(
@@ -1094,25 +1101,27 @@ func poolTaintsEqual(a, b []v1.ResourcePoolTaint) bool {
 	return true
 }
 
-func (r *ResourcePoolReconciler) stripTaintKeyFromNode(ctx context.Context, node *corev1.Node, key string) error {
+func (r *ResourcePoolReconciler) stripTaintKeyFromNode(ctx context.Context, node *corev1.Node, key string) (*corev1.Node, error) {
 	if !instancetype.NodeHasTaintKey(node, key) {
-		return nil
+		return nil, nil
 	}
 	orig := node.DeepCopy()
-	kept := make([]corev1.Taint, 0, len(node.Spec.Taints))
-	for _, t := range node.Spec.Taints {
+	mod := node.DeepCopy()
+	kept := make([]corev1.Taint, 0, len(mod.Spec.Taints))
+	for _, t := range mod.Spec.Taints {
 		if t.Key == key {
 			continue
 		}
 		kept = append(kept, t)
 	}
-	node.Spec.Taints = kept
-	if !taintsEqual(orig.Spec.Taints, node.Spec.Taints) {
-		if err := r.Patch(ctx, node, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
-			return fmt.Errorf("strip taint %s from node %s: %w", key, node.Name, err)
+	mod.Spec.Taints = kept
+	if !taintsEqual(orig.Spec.Taints, mod.Spec.Taints) {
+		if err := r.Patch(ctx, mod, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+			return nil, fmt.Errorf("strip taint %s from node %s: %w", key, node.Name, err)
 		}
+		return mod, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func setStatusCondition(conditions *[]metav1.Condition, cond metav1.Condition) {

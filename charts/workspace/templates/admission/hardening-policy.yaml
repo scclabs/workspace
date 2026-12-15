@@ -41,6 +41,16 @@ spec:
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
   {{- end }}
+  - name: not-helper-pod
+    expression: >-
+      !(request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
+        has(object.metadata.labels) &&
+        (object.metadata.labels[?'workspace.scclabs.dev/workload-role'].orValue('') == 'helper'
+        {{- if $devbox }} ||
+         object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper'
+        {{- end }}) &&
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job'))
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
@@ -62,21 +72,25 @@ spec:
     reason: Forbidden
   {{- end }}
   {{- if $devbox }}
+  # SEC-16: Reject devbox.scclabs.dev/* metadata on Pod CREATE by non-trusted callers
+  # (and keep existing values immutable on UPDATE).
   - expression: >-
-      variables.isCreate || (
-        (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-          !k.startsWith('devbox.scclabs.dev/') ||
-          (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
-        (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
-          !k.startsWith('devbox.scclabs.dev/') ||
-          (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
-        (!has(object.metadata.labels) || object.metadata.labels.all(k,
-          !k.startsWith('devbox.scclabs.dev/') ||
-          (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
-        (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-          !k.startsWith('devbox.scclabs.dev/') ||
-          (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))))
-    message: "devbox.scclabs.dev/* Pod labels and annotations are platform-managed and immutable on UPDATE"
+      variables.isCreate
+        ? (!(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('devbox.scclabs.dev/'))) &&
+           !(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('devbox.scclabs.dev/'))))
+        : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+             !k.startsWith('devbox.scclabs.dev/') ||
+             (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+           (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+             !k.startsWith('devbox.scclabs.dev/') ||
+             (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
+           (!has(object.metadata.labels) || object.metadata.labels.all(k,
+             !k.startsWith('devbox.scclabs.dev/') ||
+             (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
+           (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
+             !k.startsWith('devbox.scclabs.dev/') ||
+             (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))))
+    message: "devbox.scclabs.dev/* Pod labels and annotations are platform-managed and forbidden/immutable for tenant callers"
     reason: Forbidden
   - expression: >-
       variables.isCreate
@@ -93,7 +107,6 @@ spec:
   {{- end }}
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $podHardeningName "bindingSuffix" "pod-hardening-policy-binding" "legacySuffix" "pod-hardening-policy-legacy-binding" "actions" $hardeningActions) }}
-{{- if or $overlayNRI $devbox }}
 ---
 {{- /*
 Integration Workload hardening policy. Guards overlay.nri.scclabs.dev/* (when
@@ -212,5 +225,4 @@ spec:
   {{- end }}
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $workloadHardeningName "bindingSuffix" "workload-hardening-policy-binding" "legacySuffix" "workload-hardening-legacy-binding" "actions" $hardeningActions) }}
-{{- end }}
 {{- end }}

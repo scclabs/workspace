@@ -14,7 +14,7 @@ repo: github.com/scclabs/workspace
 resources:
 - api:
     crdVersion: v1
-  controller: true
+  controller: false
   domain: scclabs.dev
   group: workspace
   kind: InstanceType
@@ -30,7 +30,7 @@ resources:
   version: v1alpha1
 - api:
     crdVersion: v1
-  controller: true
+  controller: false
   domain: scclabs.dev
   group: workspace
   kind: WorkspaceTemplate

@@ -110,6 +110,7 @@ type ClusterCapacityResult struct {
 	Message       string
 	Flavors       []FlavorStatus
 	Projections   []FlavorProjection
+	poolFamilies  map[string]familyKey
 }
 
 // WorkspaceQueueLane describes one Kueue ClusterQueue + LocalQueue pair projected for a Workspace.
@@ -137,17 +138,18 @@ type familyKey struct {
 }
 
 type familyAcc struct {
-	healthyNodes   int32
-	schedGPUs      int32
-	maxGPUPerNode  int32
-	reservedGPUs   int32
-	hotSpareNodes  int32
-	hasHotSpare    bool
-	gpuResource    string
-	taints         []v1.ResourcePoolTaint
-	topologyName   string
-	topologyLevels []string
-	owningPool     *v1.ResourcePool
+	healthyNodes           int32
+	schedGPUs              int32
+	maxGPUPerNode          int32
+	reservedGPUs           int32
+	hotSpareNodes          int32
+	hasHotSpare            bool
+	hasDefaultHotSparePool bool
+	gpuResource            string
+	taints                 []v1.ResourcePoolTaint
+	topologyName           string
+	topologyLevels         []string
+	owningPool             *v1.ResourcePool
 }
 
 type poolIndex struct {
@@ -284,9 +286,11 @@ func ComputeClusterCapacity(
 	isolatedPools := detectIsolatedTaintedPools(pIdx, poolFams)
 	indexPools(pIdx, poolFams, isolatedPools, getFam)
 	scanHealthyNodes(nodes, pIdx, opts.GPUResources, opts.ResourcePoolConfig, isolatedPools, getFam)
-	aggregateWorkspaceReservations(workspaces, opts.ComputeConfig, getFam)
+	aggregateWorkspaceReservations(workspaces, opts.ComputeConfig, pIdx, poolFams, isolatedPools, getFam)
 
-	return buildClusterCapacityResult(opts, byFam)
+	res := buildClusterCapacityResult(opts, byFam)
+	res.poolFamilies = poolFams
+	return res
 }
 
 func resolvePoolFamilies(
@@ -423,6 +427,10 @@ func indexPools(
 				acc.hotSpareNodes = *p.Spec.HotSpareNodes
 				acc.hasHotSpare = true
 			}
+		} else {
+			// BUG-15: Track sibling pools that omit hotSpareNodes so another pool's
+			// explicit 0 does not silence the cluster default for this pool.
+			acc.hasDefaultHotSparePool = true
 		}
 		if len(p.Spec.Taints) > 0 {
 			acc.taints = mergePoolTaints(acc.taints, p.Spec.Taints)
@@ -504,6 +512,9 @@ func IsInactiveWorkspaceForReservations(ws *v1.Workspace) bool {
 func aggregateWorkspaceReservations(
 	workspaces []v1.Workspace,
 	computeCfg platform.ComputeConfig,
+	pIdx poolIndex,
+	poolFams map[string]familyKey,
+	isolatedPools map[string]bool,
 	getFam func(familyKey) *familyAcc,
 ) {
 	for i := range workspaces {
@@ -511,11 +522,34 @@ func aggregateWorkspaceReservations(
 		if IsInactiveWorkspaceForReservations(ws) || !EffectiveReservedEnabled(ws, computeCfg) {
 			continue
 		}
+		// BUG-15: When a Workspace explicitly targets isolated tainted ResourcePools
+		// (and no untainted shared pool of that family), attribute its reserved GPUs
+		// to that isolated pool's familyKey instead of the shared base family.
+		isolatedTargetForBase := func(base familyKey) string {
+			if len(ws.Spec.ResourcePools) == 0 {
+				return ""
+			}
+			var matchedIso string
+			for _, rpName := range ws.Spec.ResourcePools {
+				pf, ok := poolFams[rpName]
+				if !ok || pf.gpuModel != base.gpuModel || pf.rdma != base.rdma {
+					continue
+				}
+				if p, exists := pIdx.byName[rpName]; exists && len(p.Spec.Taints) == 0 {
+					return ""
+				}
+				if isolatedPools[rpName] && matchedIso == "" {
+					matchedIso = rpName
+				}
+			}
+			return matchedIso
+		}
 		// Deduplicate duplicate (gpuModel, rdma) entries per Workspace (last-wins, matching lookupReservedQuota).
 		quotas := ws.Spec.Compute.Reserved.Quotas
 		if len(quotas) <= 1 {
 			for _, rq := range quotas {
 				k := familyKey{gpuModel: normalizeGPUModel(rq.GPUModel), rdma: rq.RDMA}
+				k.pool = isolatedTargetForBase(k)
 				acc := getFam(k)
 				acc.reservedGPUs = saturatingAddInt32(acc.reservedGPUs, rq.GPUs)
 			}
@@ -524,6 +558,7 @@ func aggregateWorkspaceReservations(
 		dedup := make(map[familyKey]int32, len(quotas))
 		for _, rq := range quotas {
 			k := familyKey{gpuModel: normalizeGPUModel(rq.GPUModel), rdma: rq.RDMA}
+			k.pool = isolatedTargetForBase(k)
 			dedup[k] = rq.GPUs
 		}
 		for k, gpus := range dedup {
@@ -557,9 +592,6 @@ func buildClusterCapacityResult(
 
 		hotSpareNodes := resolveHotSpareNodes(opts, acc, k)
 		hotSpareGPUs := saturatingMulInt32(hotSpareNodes, acc.maxGPUPerNode)
-		if acc.maxGPUPerNode == 0 && k.gpuModel != naming.GPUModelCPU && acc.reservedGPUs > 0 {
-			hotSpareGPUs = 0
-		}
 		usable := max(acc.schedGPUs-hotSpareGPUs, 0)
 
 		var effectiveCohort, sellableGuarantee, shortfall int32
@@ -779,7 +811,8 @@ func ActiveSharedElasticQueues(ws *v1.Workspace, computeCfg platform.ComputeConf
 	if IsInactiveWorkspaceForReservations(ws) {
 		return "", false, false
 	}
-	cohort = strings.TrimSpace(ws.Spec.Compute.Cohort)
+	// BUG-15: Normalize department cohort name identically to resolveQueueLaneConfig.
+	cohort = naming.DepartmentCohortName(ws.Spec.Compute.Cohort)
 	if cohort == "" {
 		cohort = naming.RootCohort
 	}
@@ -979,7 +1012,7 @@ func (a *poolAccess) allows(fk familyKey) bool {
 	return a == nil || a.families[familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}]
 }
 
-func namespacePoolAccess(resourcePools []string, pools []v1.ResourcePool) *poolAccess {
+func namespacePoolAccess(resourcePools []string, pools []v1.ResourcePool, capRes *ClusterCapacityResult) *poolAccess {
 	if len(resourcePools) == 0 {
 		return nil
 	}
@@ -997,8 +1030,18 @@ func namespacePoolAccess(resourcePools []string, pools []v1.ResourcePool) *poolA
 		if _, ok := want[p.Name]; !ok {
 			continue
 		}
-		if fk, ok := poolFamilyKey(p); ok {
-			access.families[familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}] = true
+		// SEC-20: Tainted isolated pools grant access ONLY to their pool-isolated
+		// flavor (access.pools[p.Name]), NEVER to the shared untainted family flavor.
+		if len(p.Spec.Taints) == 0 {
+			if fk, ok := poolFamilyKey(p); ok {
+				access.families[familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}] = true
+			} else if capRes != nil {
+				// BUG-15: Fall back to node-resolved family from ComputeClusterCapacity
+				// for manual pools that omit spec.gpuModel.
+				if fk, ok := capRes.poolFamilies[p.Name]; ok {
+					access.families[familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}] = true
+				}
+			}
 		}
 		delete(want, p.Name)
 		if len(want) == 0 {
@@ -1126,7 +1169,7 @@ func collectQueueFamilies(
 
 	// Enforce pool isolation: pool-isolated tainted flavors require explicit opt-in via
 	// spec.resourcePools, and spec.resourcePools narrows eligible flavors to allowed pools.
-	access := namespacePoolAccess(ws.Spec.ResourcePools, pools)
+	access := namespacePoolAccess(ws.Spec.ResourcePools, pools, capRes)
 	kept := resolved[:0]
 	for _, rf := range resolved {
 		if _, guaranteed := lookupReservedQuota(rf.key, quotas, wsQuotaByFam); guaranteed || access.allows(rf.key) {
@@ -1296,6 +1339,9 @@ func normalizeBorrowLimits(raw map[string]int32) map[familyKey]int32 {
 	}
 	norm := make(map[familyKey]int32, len(raw))
 	for k, v := range raw {
+		// SEC-14: Defense-in-depth clamp negative limits to 0 so invalid values
+		// never drop borrowingLimit into unlimited borrowing.
+		v = max(v, 0)
 		if fk, ok := parseFamilyKey(k); ok {
 			base := familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}
 			if existing, dup := norm[base]; !dup || v < existing {
@@ -1311,12 +1357,12 @@ func lookupFamilyLimit(byFlavor map[string]int32, normLimits map[familyKey]int32
 		return nil
 	}
 	if lim, ok := byFlavor[rf.flavorName]; ok {
-		v := lim
+		v := max(lim, 0)
 		return &v
 	}
 	baseKey := familyKey{gpuModel: rf.key.gpuModel, rdma: rf.key.rdma}
 	if lim, ok := normLimits[baseKey]; ok {
-		v := lim
+		v := max(lim, 0)
 		return &v
 	}
 	return nil
@@ -1326,13 +1372,16 @@ func resolveHotSpareNodes(opts ClusterCapacityOptions, acc *familyAcc, k familyK
 	if k.gpuModel == naming.GPUModelCPU {
 		return 0
 	}
+	var spare int32
 	if acc.hasHotSpare {
-		return acc.hotSpareNodes
+		spare = acc.hotSpareNodes
 	}
-	if acc.reservedGPUs == 0 {
-		return 0
+	if (!acc.hasHotSpare || acc.hasDefaultHotSparePool) && acc.reservedGPUs > 0 {
+		if opts.DefaultHotSpareNodes > spare {
+			spare = opts.DefaultHotSpareNodes
+		}
 	}
-	return opts.DefaultHotSpareNodes
+	return spare
 }
 
 func isHealthySchedulableNode(n *corev1.Node) bool {
@@ -1496,11 +1545,21 @@ func parseFamilyKey(s string) (familyKey, bool) {
 	return familyKey{gpuModel: normalizeGPUModel(s), rdma: false}, true
 }
 
-// FlavorFamilyKey converts a Kueue ResourceFlavor name (e.g. "h800-rdma")
-// into its normalized hardware family key (e.g. "h800-rdma").
+// FlavorFamilyKey converts a Kueue ResourceFlavor name (e.g. "h800-rdma" or
+// pool-isolated "h800-rdma-pool-vip") into its normalized hardware family key
+// (e.g. "h800-rdma") (BUG-15).
 func FlavorFamilyKey(flavorName string) (string, bool) {
-	trimmed := strings.TrimSpace(flavorName)
-	if fk, ok := parseFamilyKey(trimmed); ok {
+	s := naming.SanitizeName(strings.TrimSpace(flavorName))
+	if s == "" {
+		return "", false
+	}
+	if base, ok := strings.CutSuffix(s, "-rdma"); ok && base != "" {
+		return naming.HardwareFamilyKey(normalizeGPUModel(base), true), true
+	}
+	if before, _, hasRDMA := strings.Cut(s, "-rdma-"); hasRDMA && before != "" {
+		return naming.HardwareFamilyKey(normalizeGPUModel(before), true), true
+	}
+	if fk, ok := parseFamilyKey(s); ok {
 		return naming.HardwareFamilyKey(fk.gpuModel, fk.rdma), true
 	}
 	return "", false
