@@ -107,7 +107,10 @@ const (
 	// overlayNRIAnnotationPrefix namespaces Pod annotations consumed by the host overlay-nri plugin.
 	overlayNRIAnnotationPrefix       = "overlay.nri.scclabs.dev/"
 	overlayShmSizePercentAnnotPrefix = overlayNRIAnnotationPrefix + "shm-size-percent."
-	shmMountPath                     = "/dev/shm"
+	// dockerNRIAnnotationPrefix and resviewNRIAnnotationPrefix namespace DevBox NRI plugin annotations.
+	dockerNRIAnnotationPrefix  = "docker.nri.scclabs.dev/"
+	resviewNRIAnnotationPrefix = "resview.nri.scclabs.dev/"
+	shmMountPath               = "/dev/shm"
 
 	primaryMinCPUMilli = int64(100)
 	primaryMinMemBytes = int64(64 << 20)
@@ -290,7 +293,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 	}
 
 	origSnap := snapshotPod(pod)
-	changed := applyTenantPodBaseline(pod, trusted, cfg)
+	changed := applyTenantPodBaseline(pod, trusted, cfg, m.EnabledIntegrations)
 	if applyEgressProxyEnv(pod, nsInfo.egressProxyProfile, cfg) {
 		changed = true
 	}
@@ -624,14 +627,19 @@ func hasKueueSchedulingGate(gates []corev1.PodSchedulingGate) bool {
 	return false
 }
 
-func applyTenantPodBaseline(pod *corev1.Pod, trusted bool, cfg *platform.Config) bool {
+func applyTenantPodBaseline(pod *corev1.Pod, trusted bool, cfg *platform.Config, enabledIntegrations map[string]bool) bool {
 	if trusted {
 		return false
 	}
 	cniChanged := stripProtectedCNIAnnotations(pod.Annotations)
 	platformChanged := false
 	if cfg != nil && cfg.Integrations.OverlayNRI {
-		platformChanged = stripOverlayNRIAnnotations(pod.Annotations)
+		platformChanged = stripAnnotationPrefixes(pod.Annotations, overlayNRIAnnotationPrefix)
+	}
+	if isDevBoxEnabled(cfg, enabledIntegrations) {
+		if stripAnnotationPrefixes(pod.Annotations, dockerNRIAnnotationPrefix, resviewNRIAnnotationPrefix) {
+			platformChanged = true
+		}
 	}
 	secChanged := ensurePodSecurityDefaults(pod)
 	return cniChanged || platformChanged || secChanged
@@ -734,15 +742,18 @@ func stripProtectedCNIAnnotations(annotations map[string]string) bool {
 	return changed
 }
 
-func stripOverlayNRIAnnotations(annotations map[string]string) bool {
-	if len(annotations) == 0 {
+func stripAnnotationPrefixes(annotations map[string]string, prefixes ...string) bool {
+	if len(annotations) == 0 || len(prefixes) == 0 {
 		return false
 	}
 	changed := false
 	for k := range annotations {
-		if strings.HasPrefix(k, overlayNRIAnnotationPrefix) {
-			delete(annotations, k)
-			changed = true
+		for _, p := range prefixes {
+			if strings.HasPrefix(k, p) {
+				delete(annotations, k)
+				changed = true
+				break
+			}
 		}
 	}
 	return changed

@@ -1452,6 +1452,40 @@ func TestWorkloadMutatorDevBoxHardeningOverlayNRIAndCapabilities(t *testing.T) {
 		t.Fatal("expected DevBox with overlay.nri.scclabs.dev/* annotation to be denied")
 	}
 
+	// DevBox with docker.nri.scclabs.dev/* or resview.nri.scclabs.dev/* annotation is denied on CREATE,
+	// allowed when unchanged on UPDATE, and denied if altered on UPDATE.
+	for _, annKey := range []string{"docker.nri.scclabs.dev/enabled", "resview.nri.scclabs.dev/enabled"} {
+		devboxNRI := map[string]any{
+			"apiVersion": "devbox.scclabs.dev/v1alpha1",
+			"kind":       "DevBox",
+			"metadata": map[string]any{
+				"name":        "devbox-nri-guard",
+				"namespace":   "team-a",
+				"annotations": map[string]any{annKey: "true"},
+			},
+			"spec": map[string]any{"image": "ubuntu:24.04"},
+		}
+		if r := admit(admissionv1.Create, "team-a", "alice@example.com", devboxNRI, nil); r.Allowed {
+			t.Fatalf("expected DevBox with %s annotation to be denied on CREATE", annKey)
+		}
+		if r := admit(admissionv1.Update, "team-a", "alice@example.com", devboxNRI, devboxNRI); !r.Allowed {
+			t.Fatalf("expected DevBox preserving existing %s annotation on UPDATE allowed, got %+v", annKey, r.Result)
+		}
+		devboxNRITampered := map[string]any{
+			"apiVersion": "devbox.scclabs.dev/v1alpha1",
+			"kind":       "DevBox",
+			"metadata": map[string]any{
+				"name":        "devbox-nri-guard",
+				"namespace":   "team-a",
+				"annotations": map[string]any{annKey: "false"},
+			},
+			"spec": map[string]any{"image": "ubuntu:24.04"},
+		}
+		if r := admit(admissionv1.Update, "team-a", "alice@example.com", devboxNRITampered, devboxNRI); r.Allowed {
+			t.Fatalf("expected DevBox mutating %s annotation on UPDATE to be denied", annKey)
+		}
+	}
+
 	// DevBox with forbidden pool/system tolerations is denied for tenant, allowed on preserved UPDATE.
 	poolTolDevBox := map[string]any{
 		"apiVersion": "devbox.scclabs.dev/v1alpha1",

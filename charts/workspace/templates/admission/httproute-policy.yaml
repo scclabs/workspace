@@ -19,7 +19,7 @@ the value already rendered as a single-quoted CEL string literal.
 {{- $gwNSCEL := include "workspace.celStringList" (dict "items" (list $gwNS) "field" "platform.config.gateway.namespace") }}
 {{- $domainCEL := include "workspace.celStringList" (dict "items" (list $domain) "field" "platform.config.ingress.domain") }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "httproute-policy" "context" $) }}
-{{- $managerSACEL := include "workspace.managerSACEL" . }}
+{{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
 {{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
@@ -29,9 +29,11 @@ the value already rendered as a single-quoted CEL string literal.
 Prevents cross-tenant HTTPRoute/GRPCRoute hostname hijacking and Gateway
 attachment: tenant routes must use hostnames matching *.<namespace>.<ingress.domain>
 or <single-dns-label>.<namespace>.<ingress.domain> and may only parentRef the
-platform Gateway. Gated by integrations.gatewayAPI.enabled and fails rendering
-if platform.config.gateway.{name,namespace} or platform.config.ingress.domain
-are omitted (S10).
+platform Gateway. Trusted platform controllers (manager SA and enabled integration
+SAs in admissionPolicy.trustedServiceAccountPrefixes, e.g. devbox-system) remain
+exempt so controller-managed routes can publish their own naming scheme. Gated by
+integrations.gatewayAPI.enabled and fails rendering if platform.config.gateway.{name,namespace}
+or platform.config.ingress.domain are omitted (S10).
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -58,8 +60,9 @@ spec:
   - name: not-exempt-namespace
     expression: {{ $exemptNS | quote }}
   {{- end }}
-  - name: not-manager-sa
-    expression: "request.userInfo.username != {{ $managerSACEL }}"
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   - name: not-cluster-admin-group
     expression: "!(has(request.userInfo.groups) && request.userInfo.groups.exists(g, g in [{{ $adminGroupsCEL }}]))"
   {{- if $adminUsersCEL }}

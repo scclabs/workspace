@@ -2518,6 +2518,91 @@ func TestPodMutatorEphemeralContainerBlocksReservedSecretVolumeMount(t *testing.
 	}
 }
 
+func TestPodMutatorStripsDevBoxNRIAnnotations(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-nri",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-nri",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	devboxCfg := newPlatformLoaderForTest(t, s, "integrations:\n  devbox: true\n")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns).Build()
+	m := &PodMutator{
+		Client:              c,
+		Decoder:             admission.NewDecoder(s),
+		Config:              devboxCfg,
+		EnabledIntegrations: map[string]bool{"devbox": true},
+	}
+
+	makePod := func(name string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "team-nri",
+				Annotations: map[string]string{
+					"docker.nri.scclabs.dev/enabled":  "true",
+					"resview.nri.scclabs.dev/enabled": "true",
+					"app.example.com/keep":            "yes",
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+			},
+		}
+	}
+
+	// Non-trusted Pod has docker.nri and resview.nri annotations stripped.
+	tenantRaw, _ := json.Marshal(makePod("tenant-nri"))
+	respTenant := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-nri",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			Object:    runtime.RawExtension{Raw: tenantRaw},
+		},
+	})
+	if !respTenant.Allowed {
+		t.Fatalf("expected non-trusted Pod with stripped DevBox NRI annotations allowed, got %+v", respTenant.Result)
+	}
+	removed := map[string]bool{}
+	for _, p := range respTenant.Patches {
+		if p.Operation == "remove" {
+			removed[p.Path] = true
+		}
+	}
+	for _, want := range []string{
+		"/metadata/annotations/docker.nri.scclabs.dev~1enabled",
+		"/metadata/annotations/resview.nri.scclabs.dev~1enabled",
+	} {
+		if !removed[want] {
+			t.Errorf("expected patch removing %s, got patches %+v", want, respTenant.Patches)
+		}
+	}
+
+	// Trusted devbox-system controller preserves docker.nri and resview.nri annotations.
+	devboxRaw, _ := json.Marshal(makePod("devbox-nri"))
+	respTrusted := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-nri",
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:devbox-system:devbox-controller-manager"},
+			Object:    runtime.RawExtension{Raw: devboxRaw},
+		},
+	})
+	if !respTrusted.Allowed {
+		t.Fatalf("expected trusted devbox-system Pod allowed, got %+v", respTrusted.Result)
+	}
+	for _, p := range respTrusted.Patches {
+		if strings.Contains(p.Path, "docker.nri") || strings.Contains(p.Path, "resview.nri") {
+			t.Errorf("trusted devbox-system NRI annotations must not be stripped, got patch %+v", p)
+		}
+	}
+}
+
 func FuzzBuildPodJSONPatch(f *testing.F) {
 	f.Add([]byte(`{"metadata":{"name":"p1","labels":{"a":"1"}},"spec":{"containers":[{"name":"c","image":"busybox"}]}}`),
 		[]byte(`{"metadata":{"name":"p1","labels":{"a":"2","b":"3"}},"spec":{"containers":[{"name":"c","image":"busybox","env":[{"name":"K","value":"V"}]}]}}`))

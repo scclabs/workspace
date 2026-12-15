@@ -2740,4 +2740,59 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			t.Errorf("webhook-role verbs on devboxes = %v, want [get list watch]", verbs)
 		}
 	})
+
+	t.Run("httproute-policy-exempts-trusted-controllers-and-devbox-nri-guards", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "crd.enabled=false",
+			"--set", "integrations.devbox.enabled=true",
+			"--set", "integrations.gatewayAPI.enabled=true",
+			"--set", "platform.config.gateway.name=shared",
+			"--set", "platform.config.gateway.namespace=gateway-system",
+			"--set", "platform.config.ingress.domain=dev.example.com",
+		)
+		assertUniqueResources(t, objs)
+
+		httpVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-httproute-policy")
+		if httpVAP == nil {
+			t.Fatal("expected testrel-workspace-httproute-policy")
+		}
+		hb, _ := httpVAP.MarshalJSON()
+		hs := string(hb)
+		if !strings.Contains(hs, "not-trusted-controller") || !strings.Contains(hs, "system:serviceaccount:devbox-system:") {
+			t.Errorf("httproute-policy must exempt trusted devbox-system controllers when integrations.devbox.enabled=true: %s", hs)
+		}
+
+		for _, name := range []string{
+			"testrel-workspace-devbox-hardening-policy",
+			"testrel-workspace-pod-hardening-policy",
+			"testrel-workspace-workload-hardening-policy",
+		} {
+			vap := findObject(objs, "ValidatingAdmissionPolicy", "", name)
+			if vap == nil {
+				t.Fatalf("expected %s when integrations.devbox.enabled=true", name)
+			}
+			vb, _ := vap.MarshalJSON()
+			vs := string(vb)
+			if !strings.Contains(vs, "docker.nri.scclabs.dev/") || !strings.Contains(vs, "resview.nri.scclabs.dev/") {
+				t.Errorf("%s must guard docker.nri.scclabs.dev/ and resview.nri.scclabs.dev/: %s", name, vs)
+			}
+		}
+
+		// When integrations.devbox.enabled=false, httproute-policy must NOT include devbox-system.
+		objsNoDevBox, _ := renderChart(t, "workspace-system",
+			"--set", "crd.enabled=false",
+			"--set", "integrations.gatewayAPI.enabled=true",
+			"--set", "platform.config.gateway.name=shared",
+			"--set", "platform.config.gateway.namespace=gateway-system",
+			"--set", "platform.config.ingress.domain=dev.example.com",
+		)
+		httpNoDevBox := findObject(objsNoDevBox, "ValidatingAdmissionPolicy", "", "testrel-workspace-httproute-policy")
+		if httpNoDevBox == nil {
+			t.Fatal("expected testrel-workspace-httproute-policy without devbox")
+		}
+		hnb, _ := httpNoDevBox.MarshalJSON()
+		if strings.Contains(string(hnb), "devbox-system") {
+			t.Errorf("httproute-policy must not reference devbox-system when integrations.devbox.enabled=false: %s", string(hnb))
+		}
+	})
 }
