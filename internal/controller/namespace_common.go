@@ -543,6 +543,9 @@ func unstructuredSpecMatches(desired, existing *unstructured.Unstructured) bool 
 			unstructuredKeysEqual(dSpec, eSpec, "nodeLabels", "nodeTaints", "tolerations")
 	case kueue.TopologyGVK:
 		return unstructuredKeysEqual(dSpec, eSpec, "levels")
+	case kueue.WorkloadPriorityClassGVK:
+		return unstructuredValueEqual(desired.Object["value"], existing.Object["value"]) &&
+			unstructuredString(desired.Object["description"]) == unstructuredString(existing.Object["description"])
 	default:
 		return unstructuredValueEqual(dSpec, eSpec)
 	}

@@ -334,6 +334,10 @@ func addKueueAndNodeCacheOptions(
 				Label:     managedSelector,
 				Transform: stripStatus,
 			}
+			byObject[unstructuredCacheKey(kueue.WorkloadPriorityClassGVK)] = cache.ByObject{
+				Label:     managedSelector,
+				Transform: stripStatus,
+			}
 			byObject[unstructuredCacheKey(kueue.WorkloadGVK)] = cache.ByObject{
 				Transform: StripKueueWorkloadTransform(),
 			}
@@ -392,6 +396,10 @@ func buildGlobalManagerCacheOptions(
 			Transform: stripStatus,
 		}
 		byObject[unstructuredCacheKey(kueue.TopologyGVK)] = cache.ByObject{
+			Label:     managedSelector,
+			Transform: stripStatus,
+		}
+		byObject[unstructuredCacheKey(kueue.WorkloadPriorityClassGVK)] = cache.ByObject{
 			Label:     managedSelector,
 			Transform: stripStatus,
 		}

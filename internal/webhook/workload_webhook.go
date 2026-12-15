@@ -129,6 +129,9 @@ type tenantPodValidateOpts struct {
 	kueueEnabled         bool
 	allowPoolTolerations bool
 	existingPoolTols     []corev1.Toleration
+	// allowedPriorityClasses optionally restricts tenant Pod PriorityClasses to a
+	// Workspace-configured subset of the four platform PriorityClasses.
+	allowedPriorityClasses []string
 	// devBoxResourcesUnchanged is true on DevBox UPDATE when spec.resources is
 	// identical to oldObject so pre-existing objects remain editable.
 	devBoxResourcesUnchanged bool
@@ -311,7 +314,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonMaxExecTime)
 	}
 
-	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, isKueueCaller, cfg)
+	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, nsInfo, isKueueCaller, cfg)
 	wctx := &workloadMutationContext{
 		operation:               req.Operation,
 		namespace:               nsName,
@@ -638,12 +641,16 @@ func (m *WorkloadMutator) buildWorkloadValidateOpts(
 	env, oldEnv *workloadEnvelope,
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
+	nsInfo *admissionNamespaceInfo,
 	isKueueCaller bool,
 	cfg *platform.Config,
 ) tenantPodValidateOpts {
 	valOpts := tenantPodValidateOpts{
 		kueueEnabled:         m.KueueEnabled,
 		allowPoolTolerations: m.KueueEnabled && isKueueCaller,
+	}
+	if nsInfo != nil && len(nsInfo.allowedPriorityClasses) > 0 {
+		valOpts.allowedPriorityClasses = nsInfo.allowedPriorityClasses
 	}
 	if oldEnv != nil {
 		valOpts.existingPoolTols = collectExistingPoolTolerationsEnv(oldEnv, oldTemplates)
@@ -672,21 +679,10 @@ func (m *WorkloadMutator) prepareTopLevelQueue(
 	}
 	effectiveQueue := workloadEffectiveQueueEnv(env, cronMeta)
 	injectQueueDefaults := effectiveQueue != "" && req.Operation != admissionv1.Update
-	if injectQueueDefaults {
-		if wpc := defaultWorkloadPriorityClassForQueue(effectiveQueue); wpc != "" {
-			if env.Metadata.Labels[naming.LabelKueuePriorityClass] == "" {
-				if env.Metadata.Labels == nil {
-					env.Metadata.Labels = map[string]string{}
-				}
-				env.Metadata.Labels[naming.LabelKueuePriorityClass] = wpc
-			}
-			if env.Kind == kindCronJob && cronMeta != nil && cronMeta.labels[naming.LabelKueuePriorityClass] == "" {
-				if cronMeta.labels == nil {
-					cronMeta.labels = map[string]string{}
-				}
-				cronMeta.labels[naming.LabelKueuePriorityClass] = env.Metadata.Labels[naming.LabelKueuePriorityClass]
-			}
-		}
+	if err := m.applyWorkloadPriorityClass(
+		req, env, cronMeta, effectiveQueue, trusted, isKueueCaller, cfg,
+	); err != nil {
+		return "", false, err
 	}
 	if err := m.applyWorkloadMaxExecTime(
 		req, env, oldEnv, cronMeta, oldCronMeta, nsInfo, effectiveQueue, hasParent, trusted, isKueueCaller, cfg,
@@ -694,6 +690,53 @@ func (m *WorkloadMutator) prepareTopLevelQueue(
 		return "", false, err
 	}
 	return effectiveQueue, injectQueueDefaults, nil
+}
+
+func (m *WorkloadMutator) applyWorkloadPriorityClass(
+	req admission.Request,
+	env *workloadEnvelope,
+	cronMeta *cronJobMetaState,
+	effectiveQueue string,
+	trusted, isKueueCaller bool,
+	cfg *platform.Config,
+) error {
+	_, isHelper := helperRoleLabelKey(env.Metadata.Labels, cfg, m.EnabledIntegrations)
+	if trusted && (isHelper || isServingWorkloadKind(env.Kind)) {
+		return nil
+	}
+	enforceTenant := !trusted && !isKueueCaller
+	if enforceTenant {
+		if topWPC := env.Metadata.Labels[naming.LabelKueuePriorityClass]; topWPC != "" {
+			if err := validateWorkloadPriorityClassForQueue(effectiveQueue, topWPC); err != nil {
+				return err
+			}
+		}
+		if env.Kind == kindCronJob && cronMeta != nil {
+			if jobWPC := cronMeta.labels[naming.LabelKueuePriorityClass]; jobWPC != "" {
+				if err := validateWorkloadPriorityClassForQueue(effectiveQueue, jobWPC); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	wantWPC := defaultWorkloadPriorityClassForQueue(effectiveQueue)
+	if wantWPC == "" {
+		return nil
+	}
+	if env.Metadata.Labels[naming.LabelKueuePriorityClass] == "" && (req.Operation != admissionv1.Update || enforceTenant) {
+		if env.Metadata.Labels == nil {
+			env.Metadata.Labels = map[string]string{}
+		}
+		env.Metadata.Labels[naming.LabelKueuePriorityClass] = wantWPC
+	}
+	if env.Kind == kindCronJob && cronMeta != nil && cronMeta.labels[naming.LabelKueuePriorityClass] == "" &&
+		(req.Operation != admissionv1.Update || enforceTenant) {
+		if cronMeta.labels == nil {
+			cronMeta.labels = map[string]string{}
+		}
+		cronMeta.labels[naming.LabelKueuePriorityClass] = wantWPC
+	}
+	return nil
 }
 
 func (m *WorkloadMutator) applyWorkloadMaxExecTime(
@@ -1429,14 +1472,19 @@ func (m *WorkloadMutator) validatePodTemplateMetadata(
 		return false, err
 	}
 	if m.KueueEnabled && !wctx.isKueueCaller {
+		queue := wctx.effectiveQueue
+		if q := tmplLabels[labelKueueQueueName]; q != "" {
+			queue = q
+		}
+		if queue == "" && wctx.nsInfo != nil && wctx.nsInfo.queueManaged {
+			queue = wctx.nsInfo.defaultQueue
+		}
+		if rawWPC := tmplLabels[naming.LabelKueuePriorityClass]; rawWPC != "" {
+			if err := validateWorkloadPriorityClassForQueue(queue, rawWPC); err != nil {
+				return false, err
+			}
+		}
 		if raw, exists := tmplLabels[naming.LabelKueueMaxExecTimeSeconds]; exists {
-			queue := wctx.effectiveQueue
-			if q := tmplLabels[labelKueueQueueName]; q != "" {
-				queue = q
-			}
-			if queue == "" && wctx.nsInfo != nil {
-				queue = wctx.nsInfo.defaultQueue
-			}
 			ceilingSecs, _ := wctx.nsInfo.maxExecTimeForQueue(queue)
 			if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
 				return false, err
@@ -1541,17 +1589,27 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		ensureLabelsWritable()
 		ensureSpecSnap()
 	}
-	queueAligned, qErr := alignQueuePriorityAndLabels(
-		wctx.effectiveQueue, &tmplLabels, podSpec, wctx.injectQueueDefaults, wctx.trusted || wctx.isKueueCaller,
+	queueAligned, qErr := alignQueuePriorityAndLabelsWithAllowed(
+		wctx.effectiveQueue, &tmplLabels, podSpec, wctx.injectQueueDefaults, wctx.trusted || wctx.isKueueCaller, naming.PriorityBatch, wctx.valOpts.allowedPriorityClasses,
 	)
 	if qErr != nil {
 		return false, false, qErr
 	}
-	if !wctx.trusted && isServingWorkloadKind(wctx.env.Kind) && wctx.effectiveQueue != "" && tmplLabels[labelKueueQueueName] == "" {
-		ensureLabelsWritable()
-		ensureSpecSnap()
-		tmplLabels[labelKueueQueueName] = wctx.effectiveQueue
-		queueAligned = true
+	if !wctx.trusted && isServingWorkloadKind(wctx.env.Kind) && wctx.effectiveQueue != "" {
+		if tmplLabels[labelKueueQueueName] == "" {
+			ensureLabelsWritable()
+			ensureSpecSnap()
+			tmplLabels[labelKueueQueueName] = wctx.effectiveQueue
+			queueAligned = true
+		}
+		if !wctx.isKueueCaller {
+			if wpc := defaultWorkloadPriorityClassForQueue(wctx.effectiveQueue); wpc != "" && tmplLabels[naming.LabelKueuePriorityClass] == "" {
+				ensureLabelsWritable()
+				ensureSpecSnap()
+				tmplLabels[naming.LabelKueuePriorityClass] = wpc
+				queueAligned = true
+			}
+		}
 	}
 
 	itName := resolveTemplateInstanceType(tmplLabels, topLabels, wctx.defaultIT)
@@ -1744,7 +1802,7 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	if ps.RuntimeClassName != nil && !slices.Contains(allowedRuntimeClasses, *ps.RuntimeClassName) {
 		return fmt.Errorf("runtimeClassName %q is not allowed in Workspace namespaces", *ps.RuntimeClassName)
 	}
-	if err := validateTenantPriorityClass(ps.PriorityClassName, opts.kueueEnabled); err != nil {
+	if err := validateTenantPriorityClassWithAllowed(ps.PriorityClassName, opts.kueueEnabled, opts.allowedPriorityClasses); err != nil {
 		return err
 	}
 	if err := validateTenantTolerations(ps.Tolerations, opts); err != nil {
@@ -1769,10 +1827,13 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	return validateTenantEphemeralContainers(ps.EphemeralContainers, cfg)
 }
 
-func validateTenantPriorityClass(name string, kueueEnabled bool) error {
+func validateTenantPriorityClassWithAllowed(name string, kueueEnabled bool, workspaceAllowed []string) error {
 	if kueueEnabled {
 		if !slices.Contains(allowedPriorityClasses, name) {
 			return fmt.Errorf("priorityClassName %q is not allowed in Workspace namespaces", name)
+		}
+		if name != "" && len(workspaceAllowed) > 0 && !slices.Contains(workspaceAllowed, name) {
+			return fmt.Errorf("priorityClassName %q is not allowed by Workspace allowedPriorityClasses (%s)", name, strings.Join(workspaceAllowed, ", "))
 		}
 		return nil
 	}

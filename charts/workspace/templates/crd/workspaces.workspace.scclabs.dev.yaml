@@ -77,6 +77,22 @@ spec:
                   compute optionally configures Kueue three-tier queues: reserved, ondemand, and spot.
                   Nil disables Kueue queue projection for this workspace.
                 properties:
+                  allowedPriorityClasses:
+                    description: |-
+                      allowedPriorityClasses optionally restricts which Kubernetes Pod PriorityClasses
+                      workloads in this workspace may select (subset of ws-serving, ws-interactive,
+                      ws-batch, ws-spot). Empty (default) allows all four platform PriorityClasses
+                      subject to queue rules (spot always requires ws-spot).
+                    items:
+                      enum:
+                      - ws-serving
+                      - ws-interactive
+                      - ws-batch
+                      - ws-spot
+                      type: string
+                    maxItems: 4
+                    type: array
+                    x-kubernetes-list-type: set
                   cohort:
                     description: |-
                       cohort optionally assigns this workspace's ClusterQueues to an intermediate department

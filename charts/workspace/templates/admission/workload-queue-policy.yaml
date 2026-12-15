@@ -111,17 +111,51 @@ spec:
         : (has(object.metadata.labels) ? object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') : '')
   - name: hasQueue
     expression: "variables.queueName != ''"
-  - name: hadQueue
+  - name: oldQueueName
     expression: >-
-      !variables.isCreate && (
+      variables.isCreate ? '' : (
         variables.isCronJob
-          ? (has(oldObject.spec.jobTemplate.metadata) && has(oldObject.spec.jobTemplate.metadata.labels) &&
-             oldObject.spec.jobTemplate.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != '')
-          : (has(oldObject.metadata.labels) && oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''))
+          ? ((has(oldObject.spec.jobTemplate.metadata) && has(oldObject.spec.jobTemplate.metadata.labels))
+             ? oldObject.spec.jobTemplate.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('')
+             : '')
+          : (has(oldObject.metadata.labels) ? oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') : ''))
+  - name: hadQueue
+    expression: "!variables.isCreate && variables.oldQueueName != ''"
+  - name: wpc
+    expression: >-
+      variables.isCronJob
+        ? ((has(object.spec.jobTemplate.metadata) && has(object.spec.jobTemplate.metadata.labels))
+           ? object.spec.jobTemplate.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('')
+           : '')
+        : (has(object.metadata.labels) ? object.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('') : '')
+  - name: oldWpc
+    expression: >-
+      variables.isCreate ? '' : (
+        variables.isCronJob
+          ? ((has(oldObject.spec.jobTemplate.metadata) && has(oldObject.spec.jobTemplate.metadata.labels))
+             ? oldObject.spec.jobTemplate.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('')
+             : '')
+          : (has(oldObject.metadata.labels) ? oldObject.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('') : ''))
+  - name: topWpc
+    expression: "has(object.metadata.labels) ? object.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('') : ''"
   validations:
   - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
     message: "Root workload in a Workspace namespace must specify kueue.x-k8s.io/queue-name label (on spec.jobTemplate.metadata.labels for CronJob)"
     reason: Invalid
+  - expression: >-
+      (variables.wpc == '' ||
+        (variables.queueName == 'reserved' && variables.wpc == 'ws-reserved') ||
+        (variables.queueName == 'ondemand' && variables.wpc == 'ws-ondemand') ||
+        (variables.queueName == 'spot' && variables.wpc == 'ws-spot') ||
+        (!(variables.queueName in ['reserved', 'ondemand', 'spot']) && !(variables.wpc in ['ws-reserved', 'ws-ondemand']))) &&
+      (!variables.isCronJob || variables.topWpc == '' ||
+        (variables.queueName == 'reserved' && variables.topWpc == 'ws-reserved') ||
+        (variables.queueName == 'ondemand' && variables.topWpc == 'ws-ondemand') ||
+        (variables.queueName == 'spot' && variables.topWpc == 'ws-spot') ||
+        (!(variables.queueName in ['reserved', 'ondemand', 'spot']) && !(variables.topWpc in ['ws-reserved', 'ws-ondemand']))) &&
+      (variables.isCreate || variables.oldWpc == '' || variables.queueName != variables.oldQueueName || variables.wpc == variables.oldWpc)
+    message: "kueue.x-k8s.io/priority-class must match kueue.x-k8s.io/queue-name (reserved->ws-reserved, ondemand->ws-ondemand, spot->ws-spot) and cannot be stripped on UPDATE"
+    reason: Forbidden
   - expression: >-
       variables.queueName != 'spot' ||
       (object.kind == 'Job'

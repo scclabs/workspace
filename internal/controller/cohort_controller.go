@@ -206,6 +206,7 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
 		},
 	}
+	managedWPCSelfHeal := managedWPCSelfHealPredicate()
 	b := ctrl.NewControllerManagedBy(mgr).
 		Watches(&corev1.Node{}, mapToRoot, builder.WithPredicates(nodeHardwareChangedPredicate())).
 		Watches(&v1.ResourcePool{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
@@ -216,6 +217,9 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(unstructuredCacheKey(kueue.ClusterQueueGVK), mapToRoot, builder.WithPredicates(managedSharedCQSelfHeal))
 	if kueue.TopologyInstalled(mgr.GetRESTMapper()) {
 		b = b.Watches(unstructuredCacheKey(kueue.TopologyGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
+	}
+	if kueue.WorkloadPriorityClassInstalled(mgr.GetRESTMapper()) {
+		b = b.Watches(unstructuredCacheKey(kueue.WorkloadPriorityClassGVK), mapToRoot, builder.WithPredicates(managedWPCSelfHeal))
 	}
 	return b.Named("cohort-projection").Complete(r)
 }
@@ -729,4 +733,35 @@ func (r *CohortProjectionReconciler) pruneStaleTopologies(ctx context.Context, d
 		}
 	}
 	return nil
+}
+
+func managedWPCSelfHealPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && e.Object.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			oldManaged := e.ObjectOld.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+			newManaged := e.ObjectNew.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+			if !oldManaged && !newManaged {
+				return false
+			}
+			if oldManaged != newManaged ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				return true
+			}
+			oldU, okOld := e.ObjectOld.(*unstructured.Unstructured)
+			newU, okNew := e.ObjectNew.(*unstructured.Unstructured)
+			if !okOld || !okNew {
+				return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration()
+			}
+			return !unstructuredValueEqual(oldU.Object["value"], newU.Object["value"]) ||
+				unstructuredString(oldU.Object["description"]) != unstructuredString(newU.Object["description"])
+		},
+	}
 }

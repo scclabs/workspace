@@ -61,18 +61,22 @@ func rejectDevBoxDisallowedKueueMetadataEnv(req admission.Request, env, oldEnv *
 
 func collectDevBoxDisallowedKueueMetaFromMaps(labels, annotations map[string]string) map[string]string {
 	var out map[string]string
-	record := func(scope string, m map[string]string) {
-		for k, v := range m {
-			if strings.HasPrefix(k, labelKueuePrefix) && !slices.Contains(allowedDevBoxKueueKeys, k) {
-				if out == nil {
-					out = make(map[string]string, 2)
-				}
-				out[scope+":"+k] = v
+	for k, v := range labels {
+		if strings.HasPrefix(k, labelKueuePrefix) && !slices.Contains(allowedDevBoxKueueKeys, k) {
+			if out == nil {
+				out = make(map[string]string, 2)
 			}
+			out["label:"+k] = v
 		}
 	}
-	record("label", labels)
-	record("annotation", annotations)
+	for k, v := range annotations {
+		if strings.HasPrefix(k, labelKueuePrefix) {
+			if out == nil {
+				out = make(map[string]string, 2)
+			}
+			out["annotation:"+k] = v
+		}
+	}
 	return out
 }
 
@@ -215,10 +219,10 @@ func validateDevBoxSecurityFields(
 		return fmt.Errorf("DevBox spec.runtimeClassName cannot be set directly in Workspace namespaces")
 	}
 	if prio := strings.TrimSpace(spec.PriorityClassName); prio != "" {
-		if err := validateTenantPriorityClass(prio, valOpts.kueueEnabled); err != nil {
+		if err := validateTenantPriorityClassWithAllowed(prio, valOpts.kueueEnabled, valOpts.allowedPriorityClasses); err != nil {
 			return err
 		}
-		if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &corev1.PodSpec{PriorityClassName: prio}, false, false); err != nil {
+		if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, nil, &corev1.PodSpec{PriorityClassName: prio}, false, false, naming.PriorityInteractive, valOpts.allowedPriorityClasses); err != nil {
 			return err
 		}
 	}

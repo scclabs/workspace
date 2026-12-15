@@ -174,6 +174,15 @@ spec:
     expression: "has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''"
   - name: hadQueue
     expression: "!variables.isCreate && has(oldObject.metadata.labels) && oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''"
+  - name: effectiveQueue
+    expression: >-
+      has(object.metadata.labels)
+        ? (object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''
+           ? object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('')
+           : object.metadata.labels[?'kueue.x-k8s.io/local-queue-name'].orValue(''))
+        : ''
+  - name: wpc
+    expression: "has(object.metadata.labels) ? object.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('') : ''"
   - name: hasKueueManaged
     expression: >-
       has(object.metadata.labels) &&
@@ -371,12 +380,25 @@ spec:
       !variables.nsKueueManaged ||
       variables.isCreate || variables.isKueueController || (
         object.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') &&
+        object.metadata.?labels[?'kueue.x-k8s.io/priority-class'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/priority-class'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/max-exec-time-seconds'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/max-exec-time-seconds'].orValue('') &&
         (!has(oldObject.spec.schedulingGates) ||
           oldObject.spec.schedulingGates.all(og,
             !og.name.startsWith('kueue.x-k8s.io/') ||
             (has(object.spec.schedulingGates) && object.spec.schedulingGates.exists(ng, ng.name == og.name)))))
-    message: "Kueue schedulingGates, kueue.x-k8s.io/managed, and kueue.x-k8s.io/max-exec-time-seconds labels may only be modified or cleared by kueue-system controllers"
+    message: "Kueue schedulingGates, kueue.x-k8s.io/managed, kueue.x-k8s.io/priority-class, and kueue.x-k8s.io/max-exec-time-seconds labels may only be modified or cleared by kueue-system controllers"
+    reason: Forbidden
+  - expression: >-
+      !variables.nsKueueManaged ||
+      !variables.isCreate ||
+      variables.isKueueController ||
+      variables.isVerifiedPlatformPod ||
+      variables.wpc == '' ||
+      (variables.effectiveQueue == 'reserved' && variables.wpc == 'ws-reserved') ||
+      (variables.effectiveQueue == 'ondemand' && variables.wpc == 'ws-ondemand') ||
+      (variables.effectiveQueue == 'spot' && variables.wpc == 'ws-spot') ||
+      (!(variables.effectiveQueue in ['reserved', 'ondemand', 'spot']) && !(variables.wpc in ['ws-reserved', 'ws-ondemand']))
+    message: "kueue.x-k8s.io/priority-class must match kueue.x-k8s.io/queue-name (reserved->ws-reserved, ondemand->ws-ondemand, spot->ws-spot)"
     reason: Forbidden
   {{- end }}
   - expression: >-

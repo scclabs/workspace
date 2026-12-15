@@ -280,7 +280,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
 	}
 
-	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, trusted, m.KueueEnabled, cfg); denyMsg != "" {
+	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, trusted, m.KueueEnabled, nsInfo.allowedPriorityClasses, cfg); denyMsg != "" {
 		return admission.Denied(denyMsg), reason
 	}
 	if !trusted {
@@ -313,7 +313,8 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		changed = true
 	}
 
-	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, trusted, devBoxOwned)
+	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
+	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, trusted, isKueueCaller, devBoxOwned)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonQueuePolicy)
 	}
@@ -575,7 +576,14 @@ func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
 	}
 }
 
-func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEnabled bool, cfg *platform.Config) (string, string) {
+func validateIncomingPod(
+	pod *corev1.Pod,
+	username string,
+	trusted bool,
+	kueueEnabled bool,
+	allowedPrios []string,
+	cfg *platform.Config,
+) (string, string) {
 	if trusted {
 		return "", ""
 	}
@@ -609,8 +617,9 @@ func validateIncomingPod(pod *corev1.Pod, username string, trusted bool, kueueEn
 		}
 	}
 	opts := tenantPodValidateOpts{
-		kueueEnabled:         kueueEnabled,
-		allowPoolTolerations: kueueEnabled && (isKueue || hasKueueSuspendedParent(pod.OwnerReferences)),
+		kueueEnabled:           kueueEnabled,
+		allowPoolTolerations:   kueueEnabled && (isKueue || hasKueueSuspendedParent(pod.OwnerReferences)),
+		allowedPriorityClasses: allowedPrios,
 	}
 	if err := validateTenantPodTemplateSpec(&pod.Spec, opts, cfg); err != nil {
 		return err.Error(), reasonSecurityGuard
@@ -1856,6 +1865,9 @@ type admissionNamespaceInfo struct {
 	// defaultJobTTL carries the Workspace default spec.ttlSecondsAfterFinished
 	// for batch/v1 Jobs.
 	defaultJobTTL int32
+	// allowedPriorityClasses optionally restricts Kubernetes Pod PriorityClasses
+	// selectable in this Workspace (empty allows all four platform PriorityClasses).
+	allowedPriorityClasses []string
 }
 
 // lookupNamespaceAdmission resolves admission defaults from the target Namespace
@@ -1949,6 +1961,9 @@ func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, compute *v1.Wor
 		if ttl := *compute.DefaultJobTTLSecondsAfterFinished; ttl >= minDefaultJobTTLSeconds {
 			info.defaultJobTTL = ttl
 		}
+	}
+	if len(compute.AllowedPriorityClasses) > 0 {
+		info.allowedPriorityClasses = slices.Clone(compute.AllowedPriorityClasses)
 	}
 	if fallback := durationToWholeSeconds(compute.MaxExecutionTime); fallback != "" {
 		info.maxExecTimeReserved = fallback
@@ -2135,14 +2150,42 @@ func (m *PodMutator) inheritDevBoxParentMetadata(
 	return changed
 }
 
+func alignPodWorkloadPriorityClass(
+	mutated *corev1.Pod,
+	effectiveQueue string,
+	hasSuspendedParent, queueGoverned, isKueueCaller bool,
+) (bool, error) {
+	if curWPC := mutated.Labels[naming.LabelKueuePriorityClass]; curWPC != "" {
+		if queueGoverned && !isKueueCaller {
+			if err := validateWorkloadPriorityClassForQueue(effectiveQueue, curWPC); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	}
+	if hasSuspendedParent || !queueGoverned || effectiveQueue == "" {
+		return false, nil
+	}
+	wpc := defaultWorkloadPriorityClassForQueue(effectiveQueue)
+	if wpc == "" {
+		return false, nil
+	}
+	if mutated.Labels == nil {
+		mutated.Labels = map[string]string{}
+	}
+	mutated.Labels[naming.LabelKueuePriorityClass] = wpc
+	return true, nil
+}
+
 // applyPodQueueAlignment defaults the Kueue queue and max execution time on
 // standalone/leaf-queued Pods (including DevBox workload Pods) and aligns
-// queue-class and priorityClassName.
+// queue-class, WorkloadPriorityClass, and priorityClassName.
 func (m *PodMutator) applyPodQueueAlignment(
 	ctx context.Context,
 	mutated *corev1.Pod,
 	nsInfo *admissionNamespaceInfo,
 	trusted bool,
+	isKueueCaller bool,
 	devBoxOwned bool,
 ) (bool, error) {
 	if !m.KueueEnabled || !nsInfo.queueManaged {
@@ -2165,27 +2208,31 @@ func (m *PodMutator) applyPodQueueAlignment(
 	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
 		effectiveQueue = naming.SpotQueueName
 	}
-	if !hasSuspendedParent && queueGoverned && effectiveQueue != "" && mutated.Labels[naming.LabelKueuePriorityClass] == "" {
-		if wpc := defaultWorkloadPriorityClassForQueue(effectiveQueue); wpc != "" {
-			if mutated.Labels == nil {
-				mutated.Labels = map[string]string{}
-			}
-			mutated.Labels[naming.LabelKueuePriorityClass] = wpc
-			changed = true
-		}
+	wpcChanged, err := alignPodWorkloadPriorityClass(mutated, effectiveQueue, hasSuspendedParent, queueGoverned, isKueueCaller)
+	if err != nil {
+		return false, err
+	}
+	if wpcChanged {
+		changed = true
 	}
 	origPriorityClass := mutated.Spec.PriorityClassName
+	if devBoxOwned && origPriorityClass != "" && !isKueueCaller {
+		if err := validateTenantPriorityClassWithAllowed(origPriorityClass, m.KueueEnabled, nsInfo.allowedPriorityClasses); err != nil {
+			return false, err
+		}
+	}
 	defaultNonSpotPriority := naming.PriorityBatch
 	if devBoxOwned {
 		defaultNonSpotPriority = naming.PriorityInteractive
 	}
-	qChanged, err := alignQueuePriorityAndLabelsWithDefault(
+	qChanged, err := alignQueuePriorityAndLabelsWithAllowed(
 		effectiveQueue,
 		&mutated.Labels,
 		&mutated.Spec,
 		true,
 		!queueGoverned,
 		defaultNonSpotPriority,
+		nsInfo.allowedPriorityClasses,
 	)
 	if err != nil {
 		return false, err
@@ -2218,18 +2265,31 @@ func (m *PodMutator) applyPodQueueAlignment(
 func (m *PodMutator) syncInjectedPodPriority(ctx context.Context, pod *corev1.Pod) bool {
 	pc := &schedulingv1.PriorityClass{}
 	if m.catalogReader() != nil && m.catalogReader().Get(ctx, types.NamespacedName{Name: pod.Spec.PriorityClassName}, pc) == nil {
+		changed := false
 		val := pc.Value
 		if pod.Spec.Priority == nil || *pod.Spec.Priority != val {
 			pod.Spec.Priority = &val
-			return true
+			changed = true
 		}
-		return false
+		if pc.PreemptionPolicy != nil {
+			pp := *pc.PreemptionPolicy
+			if pod.Spec.PreemptionPolicy == nil || *pod.Spec.PreemptionPolicy != pp {
+				pod.Spec.PreemptionPolicy = &pp
+				changed = true
+			}
+		}
+		return changed
 	}
+	changed := false
 	if pod.Spec.Priority != nil {
 		pod.Spec.Priority = nil
-		return true
+		changed = true
 	}
-	return false
+	if pod.Spec.PreemptionPolicy != nil {
+		pod.Spec.PreemptionPolicy = nil
+		changed = true
+	}
+	return changed
 }
 
 func helperRoleLabelKey(labels map[string]string, cfg *platform.Config, enabledIntegrations map[string]bool) (string, bool) {
@@ -2286,23 +2346,58 @@ func defaultWorkloadPriorityClassForQueue(queueName string) string {
 	}
 }
 
-func alignQueuePriorityAndLabels(
-	queueName string,
-	labels *map[string]string,
-	podSpec *corev1.PodSpec,
-	injectDefaults bool,
-	trusted bool,
-) (bool, error) {
-	return alignQueuePriorityAndLabelsWithDefault(queueName, labels, podSpec, injectDefaults, trusted, naming.PriorityBatch)
+// validateWorkloadPriorityClassForQueue rejects tenant kueue.x-k8s.io/priority-class
+// values that do not strictly match effectiveQueue, closing cross-queue priority
+// spoofing (e.g. ws-reserved on ondemand or ws-ondemand on spot).
+func validateWorkloadPriorityClassForQueue(effectiveQueue, wpc string) error {
+	wpc = strings.TrimSpace(wpc)
+	if wpc == "" {
+		return nil
+	}
+	want := defaultWorkloadPriorityClassForQueue(effectiveQueue)
+	if want != "" {
+		if wpc != want {
+			return denyErr(
+				reasonKueueTamper,
+				"label %s=%q does not match queue %q (expected %q)",
+				naming.LabelKueuePriorityClass, wpc, effectiveQueue, want,
+			)
+		}
+		return nil
+	}
+	if wpc == naming.WorkloadPriorityReserved || wpc == naming.WorkloadPriorityOnDemand {
+		return denyErr(
+			reasonKueueTamper,
+			"label %s=%q is reserved for platform queues",
+			naming.LabelKueuePriorityClass, wpc,
+		)
+	}
+	return nil
 }
 
-func alignQueuePriorityAndLabelsWithDefault(
+func effectiveDefaultNonSpotPriority(preferred string, allowed []string) string {
+	if len(allowed) == 0 {
+		return preferred
+	}
+	if preferred != "" && slices.Contains(allowed, preferred) {
+		return preferred
+	}
+	for _, candidate := range []string{naming.PriorityBatch, naming.PriorityInteractive, naming.PriorityServing} {
+		if slices.Contains(allowed, candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func alignQueuePriorityAndLabelsWithAllowed(
 	queueName string,
 	_ *map[string]string,
 	podSpec *corev1.PodSpec,
 	injectDefaults bool,
 	trusted bool,
 	defaultNonSpotPriority string,
+	allowed []string,
 ) (bool, error) {
 	changed := false
 	switch queueName {
@@ -2310,6 +2405,13 @@ func alignQueuePriorityAndLabelsWithDefault(
 		if podSpec != nil {
 			if podSpec.PriorityClassName == "" {
 				if injectDefaults {
+					if !trusted && len(allowed) > 0 && !slices.Contains(allowed, naming.PrioritySpot) {
+						return false, denyErr(
+							reasonQueuePolicy,
+							"priorityClassName %q required by the %s queue is not allowed by Workspace allowedPriorityClasses (%s)",
+							naming.PrioritySpot, naming.SpotQueueName, strings.Join(allowed, ", "),
+						)
+					}
 					podSpec.PriorityClassName = naming.PrioritySpot
 					changed = true
 				}
@@ -2325,7 +2427,15 @@ func alignQueuePriorityAndLabelsWithDefault(
 		if podSpec != nil {
 			if podSpec.PriorityClassName == "" {
 				if injectDefaults && !trusted {
-					podSpec.PriorityClassName = defaultNonSpotPriority
+					chosen := effectiveDefaultNonSpotPriority(defaultNonSpotPriority, allowed)
+					if chosen == "" {
+						return false, denyErr(
+							reasonQueuePolicy,
+							"no non-spot priorityClassName is permitted by Workspace allowedPriorityClasses (%s)",
+							strings.Join(allowed, ", "),
+						)
+					}
+					podSpec.PriorityClassName = chosen
 					changed = true
 				}
 			} else if !trusted && podSpec.PriorityClassName == naming.PrioritySpot {
