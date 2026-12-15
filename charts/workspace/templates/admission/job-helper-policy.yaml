@@ -14,6 +14,16 @@
 {{- $cniPrefixesCEL := include "workspace.cniAnnotationPrefixesCEL" . }}
 {{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
+{{- $kueueChildJobParentKinds := list }}
+{{- if $jobset }}
+{{-   $kueueChildJobParentKinds = append $kueueChildJobParentKinds "'JobSet'" }}
+{{- end }}
+{{- if $kubeflow }}
+{{-   $kueueChildJobParentKinds = concat $kueueChildJobParentKinds (list "'TrainJob'" "'MPIJob'" "'PyTorchJob'" "'TFJob'" "'PaddleJob'" "'XGBoostJob'" "'JAXJob'") }}
+{{- end }}
+{{- if $ray }}
+{{-   $kueueChildJobParentKinds = concat $kueueChildJobParentKinds (list "'RayJob'" "'RayCluster'") }}
+{{- end }}
 {{- /*
 Prevents non-trusted callers from creating or updating Jobs, CronJobs, or
 apps/v1 controllers carrying security.workspace.scclabs.dev/* or
@@ -228,6 +238,10 @@ spec:
         (!(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')) ||
          {{- if $kueueEnabled }}
          request.userInfo.username.startsWith('system:serviceaccount:kueue-system:') ||
+         {{-   if gt (len $kueueChildJobParentKinds) 0 }}
+         (object.kind == 'Job' && variables.isSystemController && has(object.metadata.ownerReferences) &&
+          object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind in [{{ join ", " $kueueChildJobParentKinds }}])) ||
+         {{-   end }}
          {{- end }}
          (variables.isUpdate &&
           has(variables.oldPodTemplate.spec) &&
@@ -272,7 +286,7 @@ spec:
     - apiGroups: ["trainer.kubeflow.org"]
       apiVersions: ["*"]
       operations: ["CREATE", "UPDATE"]
-      resources: ["trainjobs"]
+      resources: ["trainjobs", "trainingruntimes"]
     {{- end }}
     {{- if $ray }}
     - apiGroups: ["ray.io"]
@@ -314,6 +328,14 @@ spec:
   variables:
   - name: isUpdate
     expression: "request.operation == 'UPDATE'"
+  {{- if and $kueueEnabled $jobset $kubeflow }}
+  - name: isSystemController
+    expression: >-
+      [{{ $trustedCtrlNSCEL }}].exists(ns, request.userInfo.username.startsWith('system:serviceaccount:' + ns + ':')) &&
+      !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
+      !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.accountsNamespace" . }}:') &&
+      !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.managersNamespace" . }}:')
+  {{- end }}
   - name: podTemplates
     expression: >-
       {{- if $jobset }}
@@ -324,6 +346,10 @@ spec:
       {{- end }}
       {{- if $kubeflow }}
       (object.kind == 'TrainJob' && has(dyn(object).spec.podTemplateOverrides) ? dyn(object).spec.podTemplateOverrides : []) +
+      (object.kind == 'TrainingRuntime' && has(dyn(object).spec.template) && has(dyn(object).spec.template.spec) && has(dyn(object).spec.template.spec.replicatedJobs)
+        ? dyn(object).spec.template.spec.replicatedJobs.map(rj,
+            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({}))
+        : []) +
       (object.kind == 'PyTorchJob' && has(dyn(object).spec.pytorchReplicaSpecs)
         ? dyn(object).spec.pytorchReplicaSpecs.map(r, has(dyn(object).spec.pytorchReplicaSpecs[r].template) ? dyn(object).spec.pytorchReplicaSpecs[r].template : dyn({}))
         : []) +
@@ -406,13 +432,16 @@ spec:
         pt.spec.tolerations.all(t,
           !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') &&
           !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/node-warming']) &&
-          !(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')))){{- if $kubeflow }} &&
-       variables.runtimePatchGroups.all(grp, grp.all(pt,
+          (!(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')){{- if and $kueueEnabled $jobset $kubeflow }} ||
+            (object.kind == 'JobSet' && variables.isSystemController && has(object.metadata.ownerReferences) &&
+             object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'TrainJob')){{- end }}))){{- if $kubeflow }} &&
+       ((variables.isUpdate && has(dyn(object).spec.runtimePatches) && has(dyn(oldObject).spec.runtimePatches) && dyn(object).spec.runtimePatches == dyn(oldObject).spec.runtimePatches) ||
+        variables.runtimePatchGroups.all(grp, grp.all(pt,
         !has(pt.spec) || !has(pt.spec.tolerations) ||
         pt.spec.tolerations.all(t,
           !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') &&
           !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/node-warming']) &&
-          !(has(t.key) && t.key.startsWith('workspace.scclabs.dev/'))))){{- end }})
+          !(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')))))){{- end }})
     message: "Wildcard Exists, control-plane, and workspace.scclabs.dev/* pool tolerations are platform-managed and forbidden in AI workload CRD templates"
     reason: Forbidden
 ---

@@ -108,7 +108,7 @@ Workspace ──────────────────► WorkspaceRec
 | `ws-serving` | `10000` | `PreemptLowerPriority` | 在线推理与高优常驻服务 |
 | `ws-interactive` | `5000` | `PreemptLowerPriority` | 交互式开发、Notebook 与调试环境 |
 | `ws-batch` | `1000` | `PreemptLowerPriority` | `reserved` / `ondemand` 队列默认注入的通用训练与批处理 |
-| `ws-spot` | `-1000` | `Never` | 机会主义 Spot（`spot` 队列强制且缺省注入，不抢占常规负载） |
+| `ws-spot` | `0` | `Never` | 机会主义 Spot（`spot` 队列强制且缺省注入，不抢占常规负载；非负值以兼容 JobSet `jobset.sigs.k8s.io/priority` 标签校验） |
 
 同时，Kueue 队列级 `WorkloadPriorityClass`（`ws-reserved`: `10000`、`ws-ondemand`: `1000`、`ws-spot`: `-1000`）与 Pod `PriorityClass` 解耦：`ondemand` 的跨租户借用抢占阈值为 `-100`，确保按量借用仅抢占 `ws-spot (-1000)` 而绝不跨租户互抢 `ws-ondemand (1000)`。
 

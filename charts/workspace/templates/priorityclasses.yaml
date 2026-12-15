@@ -51,8 +51,8 @@ metadata:
     app.kubernetes.io/name: {{ include "workspace.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-value: -1000
+value: 0
 globalDefault: false
 preemptionPolicy: Never
-description: "Opportunistic preemptible priority for Spot workloads; yields to all regular workloads."
+description: "Opportunistic preemptible priority for Spot workloads (non-negative for Kubernetes label compatibility); yields to all regular workloads."
 {{- end }}

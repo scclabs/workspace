@@ -37,14 +37,15 @@ import (
 )
 
 const (
-	devBoxSystemSAPrefix  = "system:serviceaccount:devbox-system:"
-	serviceAccountPrefix  = "system:serviceaccount:"
-	annBetaStorageProv    = "volume.beta.kubernetes.io/storage-provisioner"
-	annStorageProvisioner = "volume.kubernetes.io/storage-provisioner"
-	annDefaultSC          = "storageclass.kubernetes.io/is-default-class"
-	annBetaDefaultSC      = "storageclass.beta.kubernetes.io/is-default-class"
-	csiMaskDefaultMode    = int32(0444)
-	integrationKeyDevBox  = "devbox"
+	devBoxSystemSAPrefix   = "system:serviceaccount:devbox-system:"
+	serviceAccountPrefix   = "system:serviceaccount:"
+	annBetaStorageProv     = "volume.beta.kubernetes.io/storage-provisioner"
+	annStorageProvisioner  = "volume.kubernetes.io/storage-provisioner"
+	annDefaultSC           = "storageclass.kubernetes.io/is-default-class"
+	annBetaDefaultSC       = "storageclass.beta.kubernetes.io/is-default-class"
+	csiMaskDefaultMode     = int32(0444)
+	integrationKeyDevBox   = "devbox"
+	integrationKeyTrainJob = "trainjob"
 )
 
 var defaultTrustedSAPrefixes = []string{
@@ -163,6 +164,16 @@ func isDevBoxEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) 
 		return false
 	}
 	if enabledIntegrations != nil && !enabledIntegrations[integrationKeyDevBox] {
+		return false
+	}
+	return true
+}
+
+func isTrainJobIntegrationEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
+	if cfg == nil || !cfg.Integrations.TrainJob {
+		return false
+	}
+	if enabledIntegrations != nil && !enabledIntegrations[integrationKeyTrainJob] {
 		return false
 	}
 	return true

@@ -10,6 +10,8 @@
 integrations:
   devbox:
     enabled: true
+  trainjob:
+    enabled: true
   overlayNRI:
     enabled: true
   juicefsMask:
@@ -102,6 +104,10 @@ platform:
     ##   defaults.instanceTypeLabel: ""
     ##   rbac.memberRoles: false
     ##   access.gateway.create: false
+    ##
+    ## Companion TrainJob Helm values (avoid overlapping 0.0.0.0/0 NetworkPolicy
+    ## unioning with Workspace CiliumNetworkPolicy):
+    ##   controller.enableTaskNetworkPolicy: false
 
 registry:
   harbor:

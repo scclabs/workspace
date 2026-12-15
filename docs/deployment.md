@@ -64,6 +64,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `integrations.devbox.enabled` | `false` | 按需启用 DevBox 集成：渲染 `devbox-policy`/`devbox-hardening-policy`/`devbox-image-policy`、Pod/Workload 加固中的 `docker.nri.scclabs.dev/*` 与 `resview.nri.scclabs.dev/*` 注解防伪造、DevBox 聚合 RBAC（含 `devboxcommits`/`devboxoperations`/`devboxtemplates`）、Webhook 对 `devboxes` 的只读权限、向受信任 SA/控制器命名空间加入 `devbox-system`、同步 `platform.config.integrations.devbox: true` 与 `--enabled-integrations`。协同部署建议由 Workspace 统一承担租户网络隔离（在 `platform.config.network.globalIngressAllowNamespaces` 放行 `devbox-system`/`sshgw-system`、`platform.config.gateway` 配置共享网关、`platform.config.ingress`/`allowedEgressNamespaces` 放行内网镜像仓库），并在 DevBox 侧关闭 `networkPolicy.tenant.enabled` 与 `networkPolicy.tenant.ciliumNodeLocalDNS.enabled`、保持 `defaults.allowedImageRegistries: []`、`defaults.instanceTypeLabel: ""`、`rbac.memberRoles: false`、`access.gateway.create: false`；若 DevBox 使用旧版全量拦截 `devbox-nri-annotations` VAP 且集群开启 Kueue，需更新 DevBox Chart（支持 `UPDATE` 放行未变更 NRI 注解）或在 `admissionPolicy.nri.exemptUsers` 中放行 `system:serviceaccount:kueue-system:kueue-controller-manager` |
+| `integrations.trainjob.enabled` | `false` | 按需启用 SCCLabs TrainJob（`trainjob.scclabs.dev`: `TrainTask`/`TrainTaskGroup`）集成：渲染聚合 RBAC（`edit`/`view`/`runner`）、向默认 `trustedControllerNamespaces` 加入 `trainjob-system`（保持不进入 `trustedServiceAccountPrefixes`，确保下游 `TrainJob`/`JobSet`/`Job`/`Pod` 仍受完整安全与镜像准入校验）、在 `TrainTask` 创建的 `TrainJob` 上自动将 `trainjob.scclabs.dev/instance-type` 归一化为 `workspace.scclabs.dev/instance-type`，并同步 `platform.config.integrations.trainjob: true` 与 `--enabled-integrations`。若由 Workspace 统一承担 Cilium 租户出站隔离，建议在 TrainJob 侧关闭 `controller.enableTaskNetworkPolicy: false` 以避免其 `0.0.0.0/0` 原生 `NetworkPolicy` 与 `CiliumNetworkPolicy` 取并集 |
 | `integrations.overlayNRI.enabled` | `false` | 按需启用节点 `overlay-nri` 集成：激活 VAP 中的 `overlay.nri.scclabs.dev/*` 保护规则，同步 `platform.config.integrations.overlayNRI: true` |
 | `integrations.juicefsMask.enabled` | `false` | 按需启用 JuiceFS CSI `.config` 掩码集成：在 `secret-policy` 中保护 `workspace-jfs-mask` ConfigMap、为 Webhook 授予 `persistentvolumeclaims`/`storageclasses` 只读 RBAC、自动填充 `platform.config.storage.csiConfigMasks` 默认 JuiceFS 规则 |
 | `integrations.gatewayAPI.enabled` | `false` | 按需启用 Gateway API 租户隔离：要求 `platform.config.gateway.{name,namespace}` 与 `platform.config.ingress.domain` 均非空（否则模板渲染直接 `fail`），渲染 `httproute-policy`（覆盖 `HTTPRoute` 与 `GRPCRoute`，豁免 `admissionPolicy.trustedServiceAccountPrefixes` 中的受信任控制器如 `devbox-system`）并同步 `platform.config.integrations.gatewayAPI: true` |
@@ -207,6 +208,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 namespacePrefix: ""               # Workspace 与 Namespace 名前缀，空表示 1:1
 integrations:                     # 由 Chart 按 integrations.* 自动同步
   devbox: false
+  trainjob: false
   overlayNRI: false
   gatewayAPI: false
 security:

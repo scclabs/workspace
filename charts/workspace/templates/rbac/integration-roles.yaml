@@ -18,6 +18,18 @@
       (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxtemplates") "verbs" $roVerbs))
   )
   (dict
+    "name" "trainjob"
+    "editRules" (list
+      (dict "apiGroups" (list "trainjob.scclabs.dev") "resources" (list "traintasks" "traintaskgroups") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "trainjob.scclabs.dev") "resources" (list "traintasks/status" "traintaskgroups/status") "verbs" (list "get")))
+    "viewRules" (list
+      (dict "apiGroups" (list "trainjob.scclabs.dev") "resources" (list "traintasks" "traintaskgroups") "verbs" $roVerbs)
+      (dict "apiGroups" (list "trainjob.scclabs.dev") "resources" (list "traintasks/status" "traintaskgroups/status") "verbs" (list "get")))
+    "runnerRules" (list
+      (dict "apiGroups" (list "trainjob.scclabs.dev") "resources" (list "traintasks" "traintaskgroups") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "trainjob.scclabs.dev") "resources" (list "traintasks/status" "traintaskgroups/status") "verbs" (list "get")))
+  )
+  (dict
     "name" "kubeflow"
     "editRules" (list
       (dict "apiGroups" (list "kubeflow.org") "resources" (list "mpijobs" "pytorchjobs" "tfjobs" "paddlejobs" "xgboostjobs" "jaxjobs") "verbs" $rwVerbs)
