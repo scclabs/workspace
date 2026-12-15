@@ -1278,7 +1278,10 @@ func isProtectedMetadataPrefix(key string, cfg *platform.Config, enabledIntegrat
 	if matchesConfiguredProtectedPrefixes(key, cfg) {
 		return true
 	}
-	if isDevBoxEnabled(cfg, enabledIntegrations) && strings.HasPrefix(key, devBoxMetadataPrefix) {
+	if isDevBoxEnabled(cfg, enabledIntegrations) &&
+		(strings.HasPrefix(key, devBoxMetadataPrefix) ||
+			strings.HasPrefix(key, dockerNRIAnnotationPrefix) ||
+			strings.HasPrefix(key, resviewNRIAnnotationPrefix)) {
 		return true
 	}
 	if cfg != nil && cfg.Integrations.OverlayNRI && strings.HasPrefix(key, overlayNRIAnnotationPrefix) {

@@ -88,9 +88,9 @@ kubectl label ns team-alpha \
 - **零信任 VAP 总览（均按 `workspace.resourceName` 命名，支持多 Release 安装）**：
   - `tenant-policy` / `job-helper-policy`（含 `cronjobs` `spec.jobTemplate.metadata`） / `crd-workload-policy`（启用 AI CRD 时拦截 VIP 池污点容忍度与受保护元数据） / `config-env-policy`（封禁 NVIDIA/AMD/昇腾加速卡设备环境变量） / `pod-hardening-policy` / `workload-hardening-policy` / `service-policy`：覆盖 PSS Baseline、无条件 `hostNetwork` 禁用、`runtimeClassName: nvidia` 下 0-GPU 容器强制 `NVIDIA_VISIBLE_DEVICES=void`、动态 `gpu.vendorRules` 映射、保留/证书 Secret 拦截、`pods/resize` 禁用、`ephemeralContainers` `hostPort` 禁用与受控 MIG/RDMA 印章。
   - `workload-queue-policy`：覆盖 `Job`/`CronJob` 及所有已启用集成（含全部 6 种 Kubeflow Job：`PyTorchJob`/`MPIJob`/`TFJob`/`PaddleJob`/`XGBoostJob`/`JAXJob`）的队列标签与 `spot -> ws-spot` 优先级校验。
-  - `devbox-policy` / `devbox-hardening-policy`（仅 `integrations.devbox.enabled=true` 时渲染）：校验 `instance-type`/`queue-name`、保护敏感标签及 `extraVolumes`/`volumes`/`imagePullSecrets`/`env`/`envFrom`/`hostNetwork`/`hostPID`/`hostIPC`/`nodeName`/`securityContext`/`ports`。
+  - `devbox-policy` / `devbox-hardening-policy`（仅 `integrations.devbox.enabled=true` 时渲染）：校验 `instance-type`/`queue-name`、保护敏感标签及 `extraVolumes`/`volumes`/`imagePullSecrets`/`env`/`envFrom`/`hostNetwork`/`hostPID`/`hostIPC`/`nodeName`/`securityContext`/`ports`，并同步拦截租户伪造 `docker.nri.scclabs.dev/*` 与 `resview.nri.scclabs.dev/*` NRI 注解（联动 `pod-hardening-policy` / `workload-hardening-policy` 与 Webhook）。
   - `image-policy` / `workload-image-policy` / `devbox-image-policy`（可选）：无尾斜杠仓库主机名强制 `/` 边界防止端口拼接绕过，强制合法非 `:latest` 标签（拒绝空仓库名 `:v1`）或严格 `@sha256:[0-9a-f]{64}` 摘要。
-  - `<fullname>-httproute-policy`（`integrations.gatewayAPI.enabled=true` 时必填网关与域名，覆盖全部 `apiVersions: ["*"]` 并支持可选 `httprouteSectionNames` 白名单）：校验 `spec.hostnames` 严格匹配 `*.<ns>.<domain>` 或单级合法 DNS 标签 `<label>.<ns>.<domain>` 并限定 `parentRefs` 指向平台 Gateway。
+  - `<fullname>-httproute-policy`（`integrations.gatewayAPI.enabled=true` 时必填网关与域名，覆盖全部 `apiVersions: ["*"]` 并支持可选 `httprouteSectionNames` 白名单）：校验租户 `spec.hostnames` 严格匹配 `*.<ns>.<domain>` 或单级合法 DNS 标签 `<label>.<ns>.<domain>` 并限定 `parentRefs` 指向平台 Gateway；豁免 `admissionPolicy.trustedServiceAccountPrefixes` 中的受信任控制器（如 `devbox-system`）以允许控制器托管发布独立域名路由。
   - `namespace-label-guard`：限制仅 Manager SA、`clusterAdminGroups` 与 `clusterAdminUsers` 可变更 Namespace 上的 `workspace.scclabs.dev/*` 标签。
 
 ---

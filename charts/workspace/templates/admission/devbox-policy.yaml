@@ -130,7 +130,8 @@ spec:
 Hardens DevBox CR admission against confused-deputy bypass through the trusted
 devbox-system controller: enforces kueue.x-k8s.io/* allowlist, blocks pool and
 system tolerations, rejects unauthorized RDMA/MIG device resources, blocks
-hostPath and reserved/platform Secret mounts in spec.extraVolumes, and (when
+hostPath and reserved/platform Secret mounts in spec.extraVolumes, blocks
+docker.nri.scclabs.dev/* and resview.nri.scclabs.dev/* annotations, and (when
 integrations.overlayNRI.enabled=true) blocks overlay.nri.scclabs.dev/* annotations.
 Bound separately with admissionPolicy.hardeningPolicyActions for canary rollout.
 */}}
@@ -247,8 +248,10 @@ spec:
         ].exists(k, k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND')))))
     message: "DevBox spec cannot set hostNetwork/hostPID/hostIPC, nodeName, privileged/allowPrivilegeEscalation, hostPort, forbidden accelerator env vars, or reserved Secret env refs"
     reason: Forbidden
+  # Guard DevBox NRI annotations (docker/resview always under devbox integration;
+  # overlay.nri.scclabs.dev/* when integrations.overlayNRI.enabled=true).
+  # BUG-17: On UPDATE allow unchanged existing NRI annotations already present on oldObject.
   {{- if $overlayNRI }}
-  # BUG-17: On UPDATE allow unchanged overlay.nri.scclabs.dev/* annotations already present on oldObject.
   - expression: >-
       (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
         !k.startsWith('overlay.nri.scclabs.dev/') ||
@@ -261,6 +264,17 @@ spec:
     message: "overlay.nri.scclabs.dev/* annotations cannot be added, modified, or removed on DevBoxes by tenant callers"
     reason: Forbidden
   {{- end }}
+  - expression: >-
+      (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+        (!variables.isCreate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
+         oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+      (variables.isCreate || !has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+        (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+        (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
+         object.metadata.annotations[k] == oldObject.metadata.annotations[k])))
+    message: "docker.nri.scclabs.dev/* and resview.nri.scclabs.dev/* annotations cannot be added, modified, or removed on DevBoxes by tenant callers"
+    reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $hardeningPolicyName "bindingSuffix" "devbox-hardening-policy-binding" "legacySuffix" "devbox-hardening-legacy-binding" "actions" $hardeningActions) }}
 {{- end }}

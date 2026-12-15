@@ -19,6 +19,7 @@ package controller
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -135,51 +136,105 @@ func minimalDevBoxCRD() *unstructured.Unstructured {
 	}
 }
 
+func minimalHTTPRouteCRD() *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "apiextensions.k8s.io/v1",
+			"kind":       "CustomResourceDefinition",
+			"metadata": map[string]any{
+				"name": "httproutes.gateway.networking.k8s.io",
+				"annotations": map[string]any{
+					"api-approved.kubernetes.io": "https://github.com/kubernetes-sigs/gateway-api/pull/3328",
+				},
+			},
+			"spec": map[string]any{
+				"group": "gateway.networking.k8s.io",
+				"names": map[string]any{
+					"kind":     "HTTPRoute",
+					"listKind": "HTTPRouteList",
+					"plural":   "httproutes",
+					"singular": "httproute",
+				},
+				"scope": "Namespaced",
+				"versions": []any{
+					map[string]any{
+						"name":    "v1",
+						"served":  true,
+						"storage": true,
+						"schema": map[string]any{
+							"openAPIV3Schema": map[string]any{
+								"type":                                 "object",
+								"x-kubernetes-preserve-unknown-fields": true,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, func() {
 	const testWS = "vap-sec-ws"
 
 	var (
-		createdObjs []*unstructured.Unstructured
-		devboxCRD   *unstructured.Unstructured
-		tenantCli   client.Client
-		devboxCli   client.Client
-		kueueCli    client.Client
-		gcCli       client.Client
+		createdObjs  []*unstructured.Unstructured
+		devboxCRD    *unstructured.Unstructured
+		httpRouteCRD *unstructured.Unstructured
+		tenantCli    client.Client
+		devboxCli    client.Client
+		kueueCli     client.Client
+		gcCli        client.Client
 	)
 
 	BeforeAll(func() {
 		vaps := renderChartVAPs(
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
+			"--set", "integrations.gatewayAPI.enabled=true",
+			"--set", "platform.config.gateway.name=shared",
+			"--set", "platform.config.gateway.namespace=gateway-system",
+			"--set", "platform.config.ingress.domain=apps.example.com",
 			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=true",
 			"--set", "platform.config.security.protectedMetadataPrefixes={gateway.scclabs.dev/}",
 		)
 		Expect(vaps).NotTo(BeEmpty())
 
-		// Install minimal DevBox CRD so devbox-policy and devbox-hardening-policy execute live.
+		// Install minimal DevBox and HTTPRoute CRDs so devbox-policy, devbox-hardening-policy,
+		// and httproute-policy execute live.
 		devboxCRD = minimalDevBoxCRD()
-		Eventually(func() error {
-			err := k8sClient.Create(ctx, devboxCRD.DeepCopy())
-			if apierrors.IsAlreadyExists(err) {
-				cur := &unstructured.Unstructured{}
-				cur.SetGroupVersionKind(devboxCRD.GroupVersionKind())
-				if getErr := k8sClient.Get(ctx, types.NamespacedName{Name: devboxCRD.GetName()}, cur); getErr == nil && cur.GetDeletionTimestamp().IsZero() {
-					return nil
+		httpRouteCRD = minimalHTTPRouteCRD()
+		for _, crd := range []*unstructured.Unstructured{devboxCRD, httpRouteCRD} {
+			Eventually(func() error {
+				err := k8sClient.Create(ctx, crd.DeepCopy())
+				if apierrors.IsAlreadyExists(err) {
+					cur := &unstructured.Unstructured{}
+					cur.SetGroupVersionKind(crd.GroupVersionKind())
+					if getErr := k8sClient.Get(ctx, types.NamespacedName{Name: crd.GetName()}, cur); getErr == nil && cur.GetDeletionTimestamp().IsZero() {
+						return nil
+					}
 				}
-			}
-			return err
-		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
+				return err
+			}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
+		}
 		DeferCleanup(func() {
-			if devboxCRD != nil {
-				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, devboxCRD))
+			for _, crd := range []*unstructured.Unstructured{httpRouteCRD, devboxCRD} {
+				if crd != nil {
+					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, crd))
+				}
 			}
 		})
 
-		// Wait until API server serves devbox.scclabs.dev/v1alpha1.
+		// Wait until API server serves devbox.scclabs.dev/v1alpha1 and gateway.networking.k8s.io/v1.
 		Eventually(func() error {
 			list := &unstructured.UnstructuredList{}
 			list.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBoxList"})
-			return k8sClient.List(ctx, list)
+			if err := k8sClient.List(ctx, list); err != nil {
+				return err
+			}
+			rtList := &unstructured.UnstructuredList{}
+			rtList.SetGroupVersionKind(schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRouteList"})
+			return k8sClient.List(ctx, rtList)
 		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
 
 		// Apply Policies first, then Bindings.
@@ -386,6 +441,84 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			},
 		}
 		Expect(tenantCli.Create(ctx, spoofNRIPod)).To(Satisfy(apierrors.IsForbidden))
+
+		// Tenant creating a Pod or DevBox with docker.nri.scclabs.dev/* or resview.nri.scclabs.dev/* is rejected.
+		for idx, annKey := range []string{"docker.nri.scclabs.dev/enabled", "resview.nri.scclabs.dev/enabled"} {
+			badPod := spoofNRIPod.DeepCopy()
+			badPod.Name = fmt.Sprintf("spoof-devbox-nri-%d", idx)
+			badPod.Annotations = map[string]string{annKey: "true"}
+			Expect(tenantCli.Create(ctx, badPod)).To(Satisfy(apierrors.IsForbidden))
+
+			badDevBox := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "devbox.scclabs.dev/v1alpha1",
+					"kind":       "DevBox",
+					"metadata": map[string]any{
+						"name":      fmt.Sprintf("spoof-nri-box-%d", idx),
+						"namespace": testWS,
+						"labels": map[string]any{
+							naming.LabelInstanceType:    "cpu-4c16g",
+							"kueue.x-k8s.io/queue-name": "ondemand",
+						},
+						"annotations": map[string]any{annKey: "true"},
+					},
+					"spec": map[string]any{"image": "ubuntu:24.04"},
+				},
+			}
+			Expect(tenantCli.Create(ctx, badDevBox)).To(Satisfy(apierrors.IsForbidden))
+		}
+
+		// httproute-policy exempts trusted devbox-system controller routes (without system:masters)
+		// while constraining non-admin tenant routes to <label>.<namespace>.<domain>.
+		routeRole := &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-test-route-editor", Namespace: testWS},
+			Rules: []rbacv1.PolicyRule{{
+				APIGroups: []string{"gateway.networking.k8s.io"},
+				Resources: []string{"httproutes"},
+				Verbs:     []string{"get", "list", "create", "update", "patch", "delete"},
+			}},
+		}
+		routeBinding := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "vap-test-route-editor", Namespace: testWS},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: routeRole.Name},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "vap-test-route-editors"}},
+		}
+		Expect(k8sClient.Create(ctx, routeRole)).To(Succeed())
+		Expect(k8sClient.Create(ctx, routeBinding)).To(Succeed())
+		DeferCleanup(func() {
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, routeBinding))
+			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, routeRole))
+		})
+		routeTenantCli := clientAsUserWithGroups("system:serviceaccount:workspace-accounts:wsa-vap-alice", []string{"vap-test-route-editors"})
+		routeDevBoxCli := clientAsUserWithGroups("system:serviceaccount:devbox-system:controller", []string{"vap-test-route-editors"})
+
+		devboxRoute := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1",
+				"kind":       "HTTPRoute",
+				"metadata": map[string]any{
+					"name":      "devbox-gpu-jupyter",
+					"namespace": testWS,
+				},
+				"spec": map[string]any{
+					"hostnames": []any{"jupyter-devbox-gpu-" + testWS + "-608a9879.apps.example.com"},
+					"parentRefs": []any{map[string]any{
+						"name":        "shared",
+						"namespace":   "gateway-system",
+						"sectionName": "https",
+					}},
+				},
+			},
+		}
+		Expect(routeTenantCli.Create(ctx, devboxRoute.DeepCopy())).To(Satisfy(apierrors.IsForbidden))
+		Expect(routeDevBoxCli.Create(ctx, devboxRoute.DeepCopy())).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, devboxRoute)) })
+
+		tenantValidRoute := devboxRoute.DeepCopy()
+		tenantValidRoute.SetName("tenant-valid-route")
+		_ = unstructured.SetNestedSlice(tenantValidRoute.Object, []any{"app." + testWS + ".apps.example.com"}, "spec", "hostnames")
+		Expect(routeTenantCli.Create(ctx, tenantValidRoute)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, tenantValidRoute)) })
 
 		// Tenant creating a Pod with IPC_LOCK is rejected.
 		ipcPod := &corev1.Pod{

@@ -11,7 +11,8 @@
 Integration Pod hardening policy (gateway.scclabs.dev/* metadata protection is
 enforced once in tenant-policy and job-helper-policy). Guards
 overlay.nri.scclabs.dev/* when integrations.overlayNRI.enabled=true and locks
-devbox.scclabs.dev/* metadata on UPDATE when integrations.devbox.enabled=true.
+devbox.scclabs.dev/* metadata plus docker.nri.scclabs.dev/* and
+resview.nri.scclabs.dev/* NRI annotations when integrations.devbox.enabled=true.
 Uses admissionPolicy.hardeningPolicyActions so canary rollout never weakens
 tenantPolicyActions.
 */}}
@@ -77,15 +78,28 @@ spec:
           (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))))
     message: "devbox.scclabs.dev/* Pod labels and annotations are platform-managed and immutable on UPDATE"
     reason: Forbidden
+  - expression: >-
+      variables.isCreate
+        ? !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
+            k.startsWith('docker.nri.scclabs.dev/') || k.startsWith('resview.nri.scclabs.dev/')))
+        : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+             (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+             (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+           (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+             (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+             (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
+    message: "docker.nri.scclabs.dev/* and resview.nri.scclabs.dev/* annotations are platform-managed and immutable for tenant callers"
+    reason: Forbidden
   {{- end }}
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $podHardeningName "bindingSuffix" "pod-hardening-policy-binding" "legacySuffix" "pod-hardening-policy-legacy-binding" "actions" $hardeningActions) }}
-{{- if $overlayNRI }}
+{{- if or $overlayNRI $devbox }}
 ---
 {{- /*
-Integration Workload hardening policy. Guards overlay.nri.scclabs.dev/*
-annotations on Jobs, CronJobs, and apps/v1 controllers (and their PodTemplates)
-when integrations.overlayNRI.enabled=true.
+Integration Workload hardening policy. Guards overlay.nri.scclabs.dev/* (when
+integrations.overlayNRI.enabled=true) and docker.nri.scclabs.dev/* /
+resview.nri.scclabs.dev/* (when integrations.devbox.enabled=true) annotations
+on Jobs, CronJobs, and apps/v1 controllers (and their PodTemplates).
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -156,6 +170,7 @@ spec:
   validations:
   # On UPDATE only new or modified keys are rejected so non-trusted controllers
   # (e.g. Kueue unsuspending) can update objects created by platform controllers.
+  {{- if $overlayNRI }}
   - expression: >-
       (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
         !k.startsWith('overlay.nri.scclabs.dev/') ||
@@ -174,6 +189,27 @@ spec:
            variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k])))
     message: "overlay.nri.scclabs.dev/* annotations are reserved for platform controllers"
     reason: Forbidden
+  {{- end }}
+  {{- if $devbox }}
+  - expression: >-
+      (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+        (variables.isUpdate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
+         oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+      (!has(variables.jobTemplateMeta.annotations) ||
+        variables.jobTemplateMeta.annotations.all(k,
+          (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+          (variables.isUpdate && has(variables.oldJobTemplateMeta.annotations) && (k in variables.oldJobTemplateMeta.annotations) &&
+           variables.oldJobTemplateMeta.annotations[k] == variables.jobTemplateMeta.annotations[k]))) &&
+      (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations)) ||
+        variables.podTemplate.metadata.annotations.all(k,
+          (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+          (variables.isUpdate && has(variables.oldPodTemplate.metadata) &&
+           has(variables.oldPodTemplate.metadata.annotations) && (k in variables.oldPodTemplate.metadata.annotations) &&
+           variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k])))
+    message: "docker.nri.scclabs.dev/* and resview.nri.scclabs.dev/* annotations are reserved for platform controllers"
+    reason: Forbidden
+  {{- end }}
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $workloadHardeningName "bindingSuffix" "workload-hardening-policy-binding" "legacySuffix" "workload-hardening-legacy-binding" "actions" $hardeningActions) }}
 {{- end }}
