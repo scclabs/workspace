@@ -41,6 +41,28 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("default pre-parsed deny CIDRs: v4=%v v6=%v hasV6=%v",
 			c.DefaultEgressDenyCIDRsV4(), c.DefaultEgressDenyCIDRsV6(), c.HasIPv6CIDRs())
 	}
+	if len(c.Network.IntranetCIDRs) != 5 || c.HasExplicitIntranetCIDRs() {
+		t.Errorf("default intranetCIDRs = %+v, explicit=%v", c.Network.IntranetCIDRs, c.HasExplicitIntranetCIDRs())
+	}
+	if c.Network.DefaultAllowKubeAPIServer {
+		t.Errorf("default defaultAllowKubeAPIServer = true, want false")
+	}
+	parsedIntra := c.ParsedIntranetCIDRs()
+	if len(parsedIntra) != 5 || parsedIntra[4].CIDR != "100.64.0.0/10" || len(parsedIntra[4].Ports) != len(DefaultIntranetDeniedPorts()) {
+		t.Errorf("unexpected default parsed intranetCIDRs: %+v", parsedIntra)
+	}
+	// Port-scoped 100.64.0.0/10 must not be excluded wholesale from native AllowAllExceptCIDRsV4.
+	if slices.Contains(c.AllowAllExceptCIDRsV4(), "100.64.0.0/10") {
+		t.Errorf("port-scoped 100.64.0.0/10 leaked into AllowAllExceptCIDRsV4: %v", c.AllowAllExceptCIDRsV4())
+	}
+	for _, wantPrivate := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		if !slices.Contains(c.AllowAllExceptCIDRsV4(), wantPrivate) {
+			t.Errorf("missing default private CIDR %s in AllowAllExceptCIDRsV4: %v", wantPrivate, c.AllowAllExceptCIDRsV4())
+		}
+	}
+	if !slices.Contains(c.AllowAllExceptCIDRsV6(), "fc00::/7") {
+		t.Errorf("missing fc00::/7 in AllowAllExceptCIDRsV6: %v", c.AllowAllExceptCIDRsV6())
+	}
 	if !slices.Equal(c.Security.TrustedControllerNamespaces, []string{"kube-system", "kueue-system"}) {
 		t.Errorf("default security.trustedControllerNamespaces = %v", c.Security.TrustedControllerNamespaces)
 	}
@@ -187,6 +209,8 @@ instanceTypes:
 network:
   sandboxNamespace: ""
   defaultEgressDenyCIDRs: []
+  intranetCIDRs: []
+  defaultAllowKubeAPIServer: true
 `))
 	if err != nil {
 		t.Fatalf("Parse basic profile config failed: %v", err)
@@ -199,6 +223,12 @@ network:
 	}
 	if len(cfg.Network.DefaultEgressDenyCIDRs) != 0 {
 		t.Fatalf("explicit empty defaultEgressDenyCIDRs = %v, want empty", cfg.Network.DefaultEgressDenyCIDRs)
+	}
+	if len(cfg.Network.IntranetCIDRs) != 0 || cfg.HasExplicitIntranetCIDRs() {
+		t.Fatalf("explicit empty intranetCIDRs = %+v (explicit=%v), want empty", cfg.Network.IntranetCIDRs, cfg.HasExplicitIntranetCIDRs())
+	}
+	if !cfg.Network.DefaultAllowKubeAPIServer {
+		t.Fatalf("defaultAllowKubeAPIServer = false, want true")
 	}
 
 	if _, err := Parse([]byte("instanceTypes:\n  defaultPolicy: Invalid\n")); err == nil {
@@ -214,6 +244,7 @@ network:
       except:
         - 10.243.144.51/32
     - cidr: 100.64.0.0/10
+      ports: ["22", "2379-2380"]
   nodeCIDRs:
     - 10.243.144.0/22
   nodeIPs:
@@ -237,8 +268,16 @@ defaultQuota:
 	if err != nil {
 		t.Fatalf("Parse valid network hardening & defaultQuota failed: %v", err)
 	}
-	if len(cfg.Network.IntranetCIDRs) != 2 || len(cfg.Network.IntranetCIDRs[0].Except) != 1 {
-		t.Fatalf("unexpected intranetCIDRs: %+v", cfg.Network.IntranetCIDRs)
+	if len(cfg.Network.IntranetCIDRs) != 2 || len(cfg.Network.IntranetCIDRs[0].Except) != 1 ||
+		len(cfg.Network.IntranetCIDRs[1].Ports) != 2 || !cfg.HasExplicitIntranetCIDRs() {
+		t.Fatalf("unexpected intranetCIDRs: %+v (explicit=%v)", cfg.Network.IntranetCIDRs, cfg.HasExplicitIntranetCIDRs())
+	}
+	if parsed := cfg.ParsedIntranetCIDRs(); len(parsed) != 2 ||
+		!slices.Equal(parsed[1].Ports, []PortRange{{Start: 22, End: 22}, {Start: 2379, End: 2380}}) {
+		t.Fatalf("unexpected parsed intranetCIDRs: %+v", parsed)
+	}
+	if slices.Contains(cfg.AllowAllExceptCIDRsV4(), "100.64.0.0/10") || !slices.Contains(cfg.AllowAllExceptCIDRsV4(), "10.243.144.0/22") {
+		t.Fatalf("unexpected AllowAllExceptCIDRsV4 for mixed full/port intranetCIDRs: %v", cfg.AllowAllExceptCIDRsV4())
 	}
 	if len(cfg.Network.NodeCIDRs) != 1 || len(cfg.Network.NodeIPs) != 1 || len(cfg.Network.DeniedNodePorts) != 3 {
 		t.Fatalf("unexpected node network config: %+v", cfg.Network)
@@ -251,6 +290,9 @@ defaultQuota:
 	for _, bad := range []string{
 		"network:\n  intranetCIDRs:\n    - cidr: not-a-cidr\n",
 		"network:\n  intranetCIDRs:\n    - cidr: 10.0.0.0/8\n      except: [bad]\n",
+		"network:\n  intranetCIDRs:\n    - cidr: 100.64.0.0/10\n      ports: [\"0\"]\n",
+		"network:\n  intranetCIDRs:\n    - cidr: 100.64.0.0/10\n      ports: [\"3000-2000\"]\n",
+		"network:\n  intranetCIDRs:\n    - cidr: 100.64.0.0/10\n      ports: [\"abc\"]\n",
 		"network:\n  nodeCIDRs: [not-a-cidr]\n",
 		"network:\n  nodeIPs: [10.0.0.1/32]\n",
 		"network:\n  deniedNodePorts: [\"32767-30000\"]\n",
@@ -712,8 +754,8 @@ security:
 		len(full.AllowedEgressPrefixes()) != 2 {
 		t.Fatalf("unexpected cached allowedEgress: v4=%v v6=%v", full.AllowedEgressCIDRsV4(), full.AllowedEgressCIDRsV6())
 	}
-	if !slices.Equal(full.AllowAllExceptCIDRsV4(), []string{"169.254.169.254/32", "10.244.0.0/16", "10.96.0.0/12"}) ||
-		!slices.Equal(full.AllowAllExceptCIDRsV6(), []string{"fd00:ec2::254/128", "fd00:244::/56"}) {
+	if !slices.Equal(full.AllowAllExceptCIDRsV4(), []string{"169.254.169.254/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "10.244.0.0/16", "10.96.0.0/12"}) ||
+		!slices.Equal(full.AllowAllExceptCIDRsV6(), []string{"fd00:ec2::254/128", "fc00::/7", "fd00:244::/56"}) {
 		t.Fatalf("unexpected cached allowAllExcept: v4=%v v6=%v", full.AllowAllExceptCIDRsV4(), full.AllowAllExceptCIDRsV6())
 	}
 	if !slices.Equal(full.NodeCIDRsV4(), []string{"192.168.10.0/24"}) ||

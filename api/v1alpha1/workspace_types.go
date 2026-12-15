@@ -284,6 +284,7 @@ const (
 
 // WorkspaceNetworkSpec configures network isolation, outbound egress, and gateway access mode.
 // +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs) == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains) == 0))",message="egressAllowCIDRs and egressAllowDomains must be empty when egressMode is DenyAll"
+// +kubebuilder:validation:XValidation:rule="(!has(self.egressMode) || self.egressMode != 'DenyAll') || !has(self.allowKubeAPIServer) || !self.allowKubeAPIServer",message="allowKubeAPIServer must not be true when egressMode is DenyAll"
 // +kubebuilder:validation:XValidation:rule="!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns, !(ns in ['kube-system', 'kube-public', 'kube-node-lease', 'workspace-system']))",message="egressAllowNamespaces must not include reserved system namespaces"
 // +kubebuilder:validation:XValidation:rule="!has(self.ingressAllowNamespaces) || self.ingressAllowNamespaces.all(ns, !(ns in ['kube-system', 'kube-public', 'kube-node-lease', 'workspace-system']))",message="ingressAllowNamespaces must not include reserved system namespaces"
 type WorkspaceNetworkSpec struct {
@@ -316,6 +317,11 @@ type WorkspaceNetworkSpec struct {
 	// egressDenyCIDRs lists outbound IP/CIDR blocklist entries (deny always overrides allow).
 	// +optional
 	EgressDenyCIDRs []string `json:"egressDenyCIDRs,omitempty"`
+	// allowKubeAPIServer permits workspace pods to reach the cluster Kubernetes API
+	// server (kube-apiserver entity on TCP 443 and 6443) when egressMode is not DenyAll.
+	// Defaults to platform network.defaultAllowKubeAPIServer (false) when omitted.
+	// +optional
+	AllowKubeAPIServer *bool `json:"allowKubeAPIServer,omitempty"`
 	// egressProfiles references platform-owned named egress allowlist groups defined
 	// in workspace-platform network.egressProfiles.
 	// +optional

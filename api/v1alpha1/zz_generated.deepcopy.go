@@ -704,6 +704,11 @@ func (in *WorkspaceNetworkSpec) DeepCopyInto(out *WorkspaceNetworkSpec) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.AllowKubeAPIServer != nil {
+		in, out := &in.AllowKubeAPIServer, &out.AllowKubeAPIServer
+		*out = new(bool)
+		**out = **in
+	}
 	if in.EgressProfiles != nil {
 		in, out := &in.EgressProfiles, &out.EgressProfiles
 		*out = make([]string, len(*in))

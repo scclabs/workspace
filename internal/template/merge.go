@@ -58,6 +58,7 @@ func mergeNetwork(dst, def *v1.WorkspaceNetworkSpec) *v1.WorkspaceNetworkSpec {
 	if len(dst.EgressDenyCIDRs) == 0 && len(def.EgressDenyCIDRs) > 0 {
 		dst.EgressDenyCIDRs = def.EgressDenyCIDRs
 	}
+	dst.AllowKubeAPIServer = ptrOr(dst.AllowKubeAPIServer, def.AllowKubeAPIServer)
 	if len(dst.EgressProfiles) == 0 && len(def.EgressProfiles) > 0 {
 		dst.EgressProfiles = def.EgressProfiles
 	}

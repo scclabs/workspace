@@ -189,8 +189,9 @@ spec:
     egressAllowNamespaces: [shared-datasets] # 系统保留命名空间（如 kube-system/workspace-system）禁止填入
     egressMode: Allowlist           # AllowAll（默认）| Allowlist | DenyAll
     egressAllowDomains: ["*.huggingface.co", "pypi.org"]
-    egressAllowCIDRs: ["10.20.0.0/16", "fd00:10::/48"]
+    egressAllowCIDRs: ["198.51.100.0/24", "2001:db8:10::/48"]
     egressDenyCIDRs: []
+    allowKubeAPIServer: false       # 可选 *bool；默认继承平台 network.defaultAllowKubeAPIServer（false），DenyAll 模式下禁止为 true
     egressProfiles: [pypi]          # 引用 workspace-platform 中定义的具名出口配置
     injectProxy: false
     gatewayAccessMode: Shared       # Shared（默认，合并模板后在控制器侧取默认）| Dedicated

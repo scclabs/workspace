@@ -168,13 +168,28 @@ type InstanceTypes struct {
 	OptionalGuardrails OptionalInstanceTypeGuardrails `json:"optionalGuardrails,omitzero"`
 }
 
-// CIDRRange represents an IP CIDR block with optional excluded sub-CIDRs.
+// CIDRRange represents an IP CIDR block with optional excluded sub-CIDRs and
+// optional port/range restrictions (enforced by Cilium egressDeny).
 type CIDRRange struct {
 	CIDR   string   `json:"cidr"`
 	Except []string `json:"except,omitempty"`
+	// Ports optionally scopes the deny rule to specific TCP/UDP ports or inclusive
+	// ranges (e.g. "22", "30000-32767"). Empty denies all ports and protocols.
+	// Port-scoped denies are enforced via CiliumNetworkPolicy egressDeny;
+	// native Kubernetes NetworkPolicy has no port-scoped deny primitive.
+	Ports []string `json:"ports,omitempty"`
 }
 
-// PortRange represents a validated inclusive TCP port range [Start, End].
+// ParsedCIDRRange holds a pre-parsed CIDRRange entry with validated prefix,
+// excluded sub-CIDRs, and optional parsed port ranges.
+type ParsedCIDRRange struct {
+	CIDR   string
+	Prefix netip.Prefix
+	Except []string
+	Ports  []PortRange
+}
+
+// PortRange represents a validated inclusive port range [Start, End].
 type PortRange struct {
 	Start int
 	End   int
@@ -189,6 +204,35 @@ func DefaultEgressDenyCIDRs() []string {
 		"100.100.100.200/32",
 		"fd00:ec2::254/128",
 		"fe80::/10",
+	}
+}
+
+// DefaultIntranetDeniedPorts returns the default minimal remote-login and kubelet
+// ports blocked on CGNAT/shared-service ranges (100.64.0.0/10) while avoiding
+// conflicts with managed data-plane services (RDS, etcd, caches, proxies, etc.).
+func DefaultIntranetDeniedPorts() []string {
+	return []string{
+		"22",
+		"23",
+		"10250",
+		"10255",
+	}
+}
+
+// DefaultIntranetCIDRs returns the default private and CGNAT CIDR deny rules
+// applied when network.intranetCIDRs is omitted in platform config:
+//   - RFC1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) and IPv6 ULA (fc00::/7): full-port deny.
+//   - RFC6598 CGNAT (100.64.0.0/10): deny high-risk management/control-plane ports only
+//     (cloud metadata 100.100.100.200/32 remains fully blocked via DefaultEgressDenyCIDRs).
+//
+// Set network.intranetCIDRs: [] explicitly to disable defaults.
+func DefaultIntranetCIDRs() []CIDRRange {
+	return []CIDRRange{
+		{CIDR: "10.0.0.0/8"},
+		{CIDR: "172.16.0.0/12"},
+		{CIDR: "192.168.0.0/16"},
+		{CIDR: "fc00::/7"},
+		{CIDR: "100.64.0.0/10", Ports: DefaultIntranetDeniedPorts()},
 	}
 }
 
@@ -296,8 +340,15 @@ type Network struct {
 	// cloud metadata services and IPv6 link-local). Set to [] explicitly to disable defaults.
 	DefaultEgressDenyCIDRs []string `json:"defaultEgressDenyCIDRs,omitempty"`
 	// IntranetCIDRs lists internal/private CIDR ranges denied on outbound workspace
-	// traffic (via Cilium toCIDRSet with optional except, and native NetworkPolicy IPBlock.Except).
+	// traffic (via Cilium toCIDRSet with optional except and optional port list, and
+	// native NetworkPolicy IPBlock.Except for full-port entries). When omitted, defaults
+	// to DefaultIntranetCIDRs() (full-port deny on RFC1918 + fc00::/7, high-risk port
+	// deny on 100.64.0.0/10). Set to [] explicitly to disable defaults.
 	IntranetCIDRs []CIDRRange `json:"intranetCIDRs,omitempty"`
+	// DefaultAllowKubeAPIServer controls whether workspaces in non-DenyAll egress modes
+	// may reach kube-apiserver (TCP 443/6443) when Workspace.spec.network.allowKubeAPIServer
+	// is omitted. Defaults to false (least privilege); set true for cluster-wide default access.
+	DefaultAllowKubeAPIServer bool `json:"defaultAllowKubeAPIServer,omitempty"`
 	// ClusterCIDRs lists cluster Pod/cluster CIDRs excluded from native NetworkPolicy allow-all.
 	ClusterCIDRs []string `json:"clusterCIDRs,omitempty"`
 	// NodeCIDRs lists cluster node network CIDRs whose management ports
@@ -722,6 +773,7 @@ type parsedNetworkCache struct {
 	ingressCIDRsV4 []string
 	ingressCIDRsV6 []string
 
+	intranetCIDRs   []ParsedCIDRRange
 	deniedNodePorts []PortRange
 	hasIPv6         bool
 }
@@ -749,14 +801,15 @@ type Config struct {
 	ResourcePool    ResourcePoolConfig    `json:"resourcePool,omitzero"`
 	Lifecycle       LifecycleConfig       `json:"lifecycle,omitzero"`
 
-	netCache         *parsedNetworkCache
-	csiRulesFP       string
-	configHash       uint64
-	hardwareHash     uint64
-	networkHash      uint64
-	sharedResHash    uint64
-	defaultQuotaHash uint64
-	computeHash      uint64
+	netCache              *parsedNetworkCache
+	intranetCIDRsExplicit bool
+	csiRulesFP            string
+	configHash            uint64
+	hardwareHash          uint64
+	networkHash           uint64
+	sharedResHash         uint64
+	defaultQuotaHash      uint64
+	computeHash           uint64
 }
 
 // ConfigHash returns a deterministic 64-bit hash of the full platform configuration.
@@ -981,14 +1034,35 @@ func (c *Config) IngressCIDRsV6() []string {
 	return nil
 }
 
-// ParsedDeniedNodePorts returns the pre-parsed denied TCP node port ranges
-// (falling back to DefaultDeniedNodePorts when NodeCIDRs is set and DeniedNodePorts is empty).
+// ParsedDeniedNodePorts returns the pre-parsed denied node port ranges
+// (falling back to DefaultDeniedNodePorts when DeniedNodePorts is empty).
 // Callers must treat the returned slice as read-only.
 func (c *Config) ParsedDeniedNodePorts() []PortRange {
 	if nc := c.networkCache(); nc != nil {
 		return nc.deniedNodePorts
 	}
 	return nil
+}
+
+// ParsedIntranetCIDRs returns pre-parsed IntranetCIDRs entries including any
+// optional port-scoped deny ranges. Callers must treat the returned slice as read-only.
+func (c *Config) ParsedIntranetCIDRs() []ParsedCIDRRange {
+	if nc := c.networkCache(); nc != nil {
+		return nc.intranetCIDRs
+	}
+	return nil
+}
+
+// HasExplicitIntranetCIDRs reports whether network.intranetCIDRs was explicitly
+// configured as non-empty in platform config (rather than populated from defaults).
+func (c *Config) HasExplicitIntranetCIDRs() bool {
+	if c == nil || len(c.Network.IntranetCIDRs) == 0 {
+		return false
+	}
+	if c.configHash == 0 {
+		return true
+	}
+	return c.intranetCIDRsExplicit
 }
 
 // HasIPv6CIDRs reports whether any configured platform network or ingress CIDR uses IPv6.
@@ -1177,6 +1251,7 @@ func parseYAML(data []byte, strict bool) (*Config, error) {
 	if err := applyInstanceTypesDefaults(&c.InstanceTypes, c.GPU.ResourceNames); err != nil {
 		return nil, err
 	}
+	c.intranetCIDRsExplicit = c.Network.IntranetCIDRs != nil
 	applyBaseDefaults(c)
 
 	if err := validateAllConfigSections(c); err != nil {
@@ -1322,6 +1397,9 @@ func applyBaseDefaults(c *Config) {
 	}
 	if c.Network.DefaultEgressDenyCIDRs == nil {
 		c.Network.DefaultEgressDenyCIDRs = DefaultEgressDenyCIDRs()
+	}
+	if c.Network.IntranetCIDRs == nil {
+		c.Network.IntranetCIDRs = DefaultIntranetCIDRs()
 	}
 	if c.Storage.DefaultTrashRetention == "" {
 		c.Storage.DefaultTrashRetention = "168h"

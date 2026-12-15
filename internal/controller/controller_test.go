@@ -203,7 +203,7 @@ var _ = Describe("workspace operator", Ordered, func() {
 		ws := &v1.Workspace{}
 		Expect(get(ws, "", workspaceName)()).To(Succeed())
 		ws.Spec.Network.EgressMode = v1.EgressModeAllowlist
-		ws.Spec.Network.EgressAllowCIDRs = []string{"10.20.0.0/16"}
+		ws.Spec.Network.EgressAllowCIDRs = []string{"198.51.100.0/24", "10.20.0.0/16"}
 		Expect(k8sClient.Update(ctx, ws)).To(Succeed())
 
 		Eventually(func() string {
@@ -212,7 +212,10 @@ var _ = Describe("workspace operator", Ordered, func() {
 				return ""
 			}
 			return fmt.Sprint(np.Spec.Egress)
-		}, timeout, interval).Should(ContainSubstring("10.20.0.0/16"))
+		}, timeout, interval).Should(And(
+			ContainSubstring("198.51.100.0/24"),
+			Not(ContainSubstring("10.20.0.0/16")),
+		))
 
 		Expect(get(ws, "", workspaceName)()).To(Succeed())
 		isoFalse := false
@@ -229,11 +232,11 @@ var _ = Describe("workspace operator", Ordered, func() {
 			return fmt.Sprint(np.Spec.Egress)
 		}, timeout, interval).Should(ContainSubstring("169.254.169.254/32"))
 
-		// Clearing platform defaultEgressDenyCIDRs removes the NetworkPolicy when fully unrestricted.
+		// Clearing platform defaultEgressDenyCIDRs and intranetCIDRs removes the NetworkPolicy when fully unrestricted.
 		cm := &corev1.ConfigMap{}
 		Expect(get(cm, configNamespace, platform.ConfigMapName)()).To(Succeed())
 		origConfig := cm.Data[platform.ConfigKey]
-		cm.Data[platform.ConfigKey] = origConfig + "  defaultEgressDenyCIDRs: []\n"
+		cm.Data[platform.ConfigKey] = origConfig + "  defaultEgressDenyCIDRs: []\n  intranetCIDRs: []\n"
 		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
 		DeferCleanup(func() {
 			curCM := &corev1.ConfigMap{}

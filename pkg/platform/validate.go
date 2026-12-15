@@ -482,6 +482,13 @@ func validateNetworkConfig(n *Network) error {
 		if err := validateCIDRSlice(fmt.Sprintf("network.intranetCIDRs[%d].except", i), r.Except); err != nil {
 			return err
 		}
+		for j, raw := range r.Ports {
+			v := strings.TrimSpace(raw)
+			if _, _, err := ParsePortRange(v); err != nil {
+				return fmt.Errorf("network.intranetCIDRs[%d].ports[%d]: %w", i, j, err)
+			}
+			r.Ports[j] = v
+		}
 	}
 	for _, list := range []struct {
 		name string
@@ -569,19 +576,52 @@ func buildParsedNetworkCache(n *Network, ing *Ingress) *parsedNetworkCache {
 	nc.allowAllExceptV4 = appendUniqueStrings(nc.allowAllExceptV4, nc.defaultEgressDenyV4)
 	nc.allowAllExceptV6 = appendUniqueStrings(nc.allowAllExceptV6, nc.defaultEgressDenyV6)
 	hasIntranetV6 := false
+	if len(n.IntranetCIDRs) > 0 {
+		nc.intranetCIDRs = make([]ParsedCIDRRange, 0, len(n.IntranetCIDRs))
+	}
 	for _, r := range n.IntranetCIDRs {
-		if p, err := netip.ParsePrefix(strings.TrimSpace(r.CIDR)); err == nil {
-			s := strings.TrimSpace(r.CIDR)
-			if p.Addr().Is6() {
+		s := strings.TrimSpace(r.CIDR)
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			continue
+		}
+		var ports []PortRange
+		if len(r.Ports) > 0 {
+			ports = make([]PortRange, 0, len(r.Ports))
+			for _, rawPort := range r.Ports {
+				if start, end, pErr := ParsePortRange(rawPort); pErr == nil {
+					ports = append(ports, PortRange{Start: start, End: end})
+				}
+			}
+		}
+		var excepts []string
+		for _, ex := range r.Except {
+			trimmed := strings.TrimSpace(ex)
+			if trimmed == "" {
+				continue
+			}
+			excepts = append(excepts, trimmed)
+			if ep, eErr := netip.ParsePrefix(trimmed); eErr == nil && ep.Addr().Is6() {
 				hasIntranetV6 = true
+			}
+		}
+		nc.intranetCIDRs = append(nc.intranetCIDRs, ParsedCIDRRange{
+			CIDR:   s,
+			Prefix: p,
+			Except: excepts,
+			Ports:  ports,
+		})
+		if p.Addr().Is6() {
+			hasIntranetV6 = true
+		}
+		// Only full-port intranet denies apply to native NetworkPolicy IPBlock.Except;
+		// port-scoped denies (e.g. CGNAT 100.64.0.0/10 high-risk ports) are Cilium-only
+		// because native NetworkPolicy has no port-scoped deny primitive.
+		if len(ports) == 0 {
+			if p.Addr().Is6() {
 				nc.allowAllExceptV6 = appendUniqueStrings(nc.allowAllExceptV6, []string{s})
 			} else {
 				nc.allowAllExceptV4 = appendUniqueStrings(nc.allowAllExceptV4, []string{s})
-			}
-		}
-		for _, ex := range r.Except {
-			if p, err := netip.ParsePrefix(strings.TrimSpace(ex)); err == nil && p.Addr().Is6() {
-				hasIntranetV6 = true
 			}
 		}
 	}

@@ -104,6 +104,46 @@ func effectiveEgressMode(net v1.WorkspaceNetworkSpec) v1.EgressMode {
 	return v1.EgressModeAllowAll
 }
 
+func effectiveAllowKubeAPIServer(net v1.WorkspaceNetworkSpec, cfg *platform.Config) bool {
+	if effectiveEgressMode(net) == v1.EgressModeDenyAll {
+		return false
+	}
+	if net.AllowKubeAPIServer != nil {
+		return *net.AllowKubeAPIServer
+	}
+	return cfg != nil && cfg.Network.DefaultAllowKubeAPIServer
+}
+
+// effectiveProfileDenyPrefixes extends effectiveDenyPrefixes with cluster Pod/Cluster/
+// Service/Node CIDRs (excluding IntranetCIDRs) so Tier-0 platform-owned egressProfiles
+// can legitimately reference internal corporate proxies/registries while never punching
+// holes into cluster pods, services, nodes, or metadata endpoints.
+func effectiveProfileDenyPrefixes(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []netip.Prefix {
+	base := effectiveDenyPrefixes(net, cfg)
+	if cfg == nil {
+		return base
+	}
+	extraLists := [][]string{
+		cfg.Network.ClusterCIDRs,
+		cfg.Network.PodCIDRs,
+		cfg.Network.ServiceCIDRs,
+		cfg.NodeCIDRsV4(),
+		cfg.NodeCIDRsV6(),
+	}
+	out := make([]netip.Prefix, len(base), len(base)+16)
+	copy(out, base)
+	for _, list := range extraLists {
+		for _, raw := range list {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+				if !slices.Contains(out, p) {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func effectiveDenyPrefixes(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []netip.Prefix {
 	if cfg == nil {
 		cfg = &platform.Config{}
@@ -283,6 +323,7 @@ func buildNetworkPolicyEgress(
 	mode v1.EgressMode,
 	denyPrefixes []netip.Prefix,
 	isolateEastWest bool,
+	profileCIDRs []string,
 ) []networkingv1.NetworkPolicyEgressRule {
 	if cfg == nil {
 		cfg = &platform.Config{}
@@ -319,16 +360,23 @@ func buildNetworkPolicyEgress(
 	switch mode {
 	case v1.EgressModeAllowlist:
 		allowlistDenies := effectiveAllowlistDenyPrefixes(net, cfg)
+		profileDenies := effectiveProfileDenyPrefixes(net, cfg)
 		for _, n := range net.EgressAllowNamespaces {
 			if trimmed := strings.TrimSpace(n); trimmed != "" && !isReservedTenantPeerNS(trimmed, cfg) {
 				addEgressNS(trimmed)
 			}
 		}
 		for _, cidr := range net.EgressAllowCIDRs {
-			if strings.TrimSpace(cidr) != "" {
-				if blk, ok := allowCIDRWithDenies(cidr, allowlistDenies); ok {
-					egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
-				}
+			trimmed := strings.TrimSpace(cidr)
+			if trimmed == "" {
+				continue
+			}
+			denies := allowlistDenies
+			if slices.Contains(profileCIDRs, trimmed) {
+				denies = profileDenies
+			}
+			if blk, ok := allowCIDRWithDenies(trimmed, denies); ok {
+				egressTo = append(egressTo, networkingv1.NetworkPolicyPeer{IPBlock: &blk})
 			}
 		}
 	case v1.EgressModeAllowAll:
@@ -357,8 +405,8 @@ func buildNetworkPolicyEgress(
 		{To: egressTo},
 		buildNetworkPolicyDNSRule(cfg),
 	}
-	if mode == v1.EgressModeAllowAll {
-		if nodeRule := networkPolicyNodeAccessRule(cfg); nodeRule != nil {
+	if mode != v1.EgressModeDenyAll {
+		if nodeRule := networkPolicyNodeAccessRule(cfg, effectiveAllowKubeAPIServer(net, cfg)); nodeRule != nil {
 			egressRules = append(egressRules, *nodeRule)
 		}
 	}
@@ -368,10 +416,11 @@ func buildNetworkPolicyEgress(
 func buildNetworkPolicy(
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,
-	ns, name string,
+	ns string,
 	labels map[string]string,
 	wsName string,
 	tightenOnly bool,
+	profileCIDRs ...string,
 ) *networkingv1.NetworkPolicy {
 	if cfg == nil {
 		cfg = &platform.Config{}
@@ -383,7 +432,7 @@ func buildNetworkPolicy(
 
 	np := &networkingv1.NetworkPolicy{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceNetworkPolicyName, Namespace: ns, Labels: labels},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{},
 			Ingress:     ingressRules,
@@ -401,7 +450,7 @@ func buildNetworkPolicy(
 
 	denyPrefixes := effectiveDenyPrefixes(net, cfg)
 	np.Spec.PolicyTypes = append(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
-	np.Spec.Egress = buildNetworkPolicyEgress(net, cfg, ns, mode, denyPrefixes, isolateEastWest)
+	np.Spec.Egress = buildNetworkPolicyEgress(net, cfg, ns, mode, denyPrefixes, isolateEastWest, profileCIDRs)
 	return np
 }
 
@@ -540,16 +589,13 @@ func buildCiliumIngressRules(
 func buildCiliumNetworkPolicy(
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,
-	ns, name string,
+	ns string,
 	labels map[string]string,
-	wsNameOpt ...string,
+	wsName string,
+	profileCIDRs ...string,
 ) *unstructured.Unstructured {
 	if cfg == nil {
 		cfg = &platform.Config{}
-	}
-	wsName := ""
-	if len(wsNameOpt) > 0 {
-		wsName = wsNameOpt[0]
 	}
 	mode := effectiveEgressMode(net)
 	allowFQDNs := nonEmptyStrings(net.EgressAllowDomains)
@@ -609,7 +655,7 @@ func buildCiliumNetworkPolicy(
 		egress = append(egress, buildCiliumIngressEgressRules(cfg)...)
 	}
 
-	egressDeny := buildCiliumEgressDeny(net, cfg)
+	egressDeny := buildCiliumEgressDeny(net, cfg, profileCIDRs)
 
 	switch mode {
 	case v1.EgressModeAllowlist:
@@ -629,25 +675,24 @@ func buildCiliumNetworkPolicy(
 			egress = append(egress, map[string]any{"toFQDNs": fqdns})
 		}
 	case v1.EgressModeAllowAll:
-		// Allow public egress (internal CIDRs are denied via egressDeny) and
-		// port-scoped Kubernetes API access, without opening arbitrary host/node
-		// ports or unauthorized cluster namespaces.
+		// Allow public egress (internal/private CIDRs are denied via egressDeny) without
+		// opening arbitrary host/node ports, kube-apiserver, or unauthorized cluster namespaces.
 		entities := []any{"world"}
 		if !isolateEastWest {
 			entities = append(entities, entityCluster)
 		}
-		egress = append(egress,
-			map[string]any{keyToEntities: entities},
-			map[string]any{
-				keyToEntities: []any{entityKubeAPIServer},
-				keyToPorts: []any{map[string]any{
-					keyPorts: []any{
-						map[string]any{keyPort: "6443", keyProtocol: protoTCP},
-						map[string]any{keyPort: "443", keyProtocol: protoTCP},
-					},
-				}},
-			},
-		)
+		egress = append(egress, map[string]any{keyToEntities: entities})
+	}
+	if effectiveAllowKubeAPIServer(net, cfg) {
+		egress = append(egress, map[string]any{
+			keyToEntities: []any{entityKubeAPIServer},
+			keyToPorts: []any{map[string]any{
+				keyPorts: []any{
+					map[string]any{keyPort: "6443", keyProtocol: protoTCP},
+					map[string]any{keyPort: "443", keyProtocol: protoTCP},
+				},
+			}},
+		})
 	}
 
 	spec := map[string]any{
@@ -663,7 +708,7 @@ func buildCiliumNetworkPolicy(
 
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: map[string]any{
-			naming.KeyName:      name,
+			naming.KeyName:      naming.NamespaceCiliumNetworkPolicyName,
 			naming.KeyNamespace: ns,
 		},
 		naming.KeySpec: spec,
@@ -690,7 +735,7 @@ func hasCiliumPlatformEgressRestrictions(net v1.WorkspaceNetworkSpec, cfg *platf
 	if hasNativePlatformEgressRestrictions(net, cfg) {
 		return true
 	}
-	return cfg != nil && len(cfg.ParsedDeniedNodePorts()) > 0
+	return cfg != nil && (len(cfg.ParsedDeniedNodePorts()) > 0 || len(cfg.ParsedIntranetCIDRs()) > 0)
 }
 
 func networkPolicyAllowAllExcept(ipv6 bool, net v1.WorkspaceNetworkSpec, cfg *platform.Config) []string {
@@ -736,7 +781,7 @@ func networkPolicyAllowAllExcept(ipv6 bool, net v1.WorkspaceNetworkSpec, cfg *pl
 	return except
 }
 
-func networkPolicyNodeAccessRule(cfg *platform.Config) *networkingv1.NetworkPolicyEgressRule {
+func networkPolicyNodeAccessRule(cfg *platform.Config, allowKubeAPIServer bool) *networkingv1.NetworkPolicyEgressRule {
 	if cfg == nil {
 		return nil
 	}
@@ -751,15 +796,22 @@ func networkPolicyNodeAccessRule(cfg *platform.Config) *networkingv1.NetworkPoli
 		})
 	}
 	tcp := corev1.ProtocolTCP
-	apiPort := intstr.FromInt32(6443)
-	httpsPort := intstr.FromInt32(443)
-	nodePorts := []networkingv1.NetworkPolicyPort{
-		{Protocol: &tcp, Port: &apiPort},
-		{Protocol: &tcp, Port: &httpsPort},
+	var nodePorts []networkingv1.NetworkPolicyPort
+	if allowKubeAPIServer {
+		apiPort := intstr.FromInt32(6443)
+		httpsPort := intstr.FromInt32(443)
+		nodePorts = append(nodePorts,
+			networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &apiPort},
+			networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &httpsPort},
+		)
 	}
-	if cfg.Ingress.Port > 0 && cfg.Ingress.Port != 443 && cfg.Ingress.Port != 6443 {
+	if cfg.Ingress.Domain != "" && cfg.Ingress.Port > 0 &&
+		(!allowKubeAPIServer || (cfg.Ingress.Port != 443 && cfg.Ingress.Port != 6443)) {
 		ingPort := intstr.FromInt32(int32(cfg.Ingress.Port))
 		nodePorts = append(nodePorts, networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &ingPort})
+	}
+	if len(nodePorts) == 0 {
+		return nil
 	}
 	return &networkingv1.NetworkPolicyEgressRule{To: nodePeers, Ports: nodePorts}
 }
@@ -797,23 +849,109 @@ func ciliumDeniedNodePorts(ranges []platform.PortRange) []any {
 	return out
 }
 
-func buildCiliumEgressDeny(net v1.WorkspaceNetworkSpec, cfg *platform.Config) []any {
+// platformAutoExceptPrefixes collects Tier-0 platform-owned allowlist CIDRs
+// (network.allowedEgressCIDRs, ingress.cidrs when ingress.domain is set, and
+// referenced network.egressProfiles CIDRs) that should be automatically carved
+// out of full-port intranetCIDRs egressDeny rules when egressMode != DenyAll.
+// Tenant-supplied egressAllowCIDRs are intentionally never included (SEC-10).
+func platformAutoExceptPrefixes(
+	net v1.WorkspaceNetworkSpec, cfg *platform.Config, profileCIDRs []string,
+) []netip.Prefix {
+	if cfg == nil || effectiveEgressMode(net) == v1.EgressModeDenyAll {
+		return nil
+	}
+	var out []netip.Prefix
+	addPrefix := func(p netip.Prefix) {
+		m := p.Masked()
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	addRaw := func(raw string) {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+			addPrefix(p)
+		}
+	}
+	for _, p := range cfg.AllowedEgressPrefixes() {
+		addPrefix(p)
+	}
+	if cfg.Ingress.Domain != "" {
+		for _, c := range cfg.IngressCIDRsV4() {
+			addRaw(c)
+		}
+		for _, c := range cfg.IngressCIDRsV6() {
+			addRaw(c)
+		}
+	}
+	for _, c := range profileCIDRs {
+		addRaw(c)
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int {
+		if a.Bits() != b.Bits() {
+			return a.Bits() - b.Bits()
+		}
+		return a.Addr().Compare(b.Addr())
+	})
+	return out
+}
+
+// mergeAutoExcepts appends strict sub-prefixes from candidates onto existing
+// except CIDRs for a full-port intranet deny prefix, skipping duplicates and
+// entries already covered by an existing broader except prefix.
+func mergeAutoExcepts(parent netip.Prefix, existing []string, candidates []netip.Prefix) []string {
+	var parsedExisting []netip.Prefix
+	var out []string
+	for _, raw := range existing {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		out = append(out, s)
+		if p, err := netip.ParsePrefix(s); err == nil {
+			parsedExisting = append(parsedExisting, p.Masked())
+		}
+	}
+	for _, cand := range candidates {
+		if parent.Addr().Is4() != cand.Addr().Is4() || !parent.Contains(cand.Addr()) || parent.Bits() >= cand.Bits() {
+			continue
+		}
+		covered := false
+		for _, ex := range parsedExisting {
+			if ex.Addr().Is4() == cand.Addr().Is4() && ex.Contains(cand.Addr()) && ex.Bits() <= cand.Bits() {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		parsedExisting = append(parsedExisting, cand)
+		out = append(out, cand.String())
+	}
+	return out
+}
+
+func buildCiliumEgressDeny(net v1.WorkspaceNetworkSpec, cfg *platform.Config, profileCIDRs []string) []any {
 	if cfg == nil {
 		cfg = &platform.Config{}
 	}
+	autoExcept := platformAutoExceptPrefixes(net, cfg, profileCIDRs)
 	var out []any
 	coveredWithoutExcept := map[string]bool{}
-	for _, r := range cfg.Network.IntranetCIDRs {
-		cidr := strings.TrimSpace(r.CIDR)
-		if cidr == "" {
-			continue
+	for _, r := range cfg.ParsedIntranetCIDRs() {
+		excepts := r.Except
+		if len(r.Ports) == 0 && len(autoExcept) > 0 {
+			excepts = mergeAutoExcepts(r.Prefix, r.Except, autoExcept)
 		}
-		out = append(out, map[string]any{
-			keyToCIDRSet: []any{toCIDRRule(cidr, r.Except)},
-		})
-		if len(r.Except) == 0 {
-			coveredWithoutExcept[cidr] = true
+		rule := map[string]any{
+			keyToCIDRSet: []any{toCIDRRule(r.CIDR, excepts)},
 		}
+		if len(r.Ports) > 0 {
+			rule[keyToPorts] = []any{map[string]any{keyPorts: ciliumDeniedNodePorts(r.Ports)}}
+		} else if len(excepts) == 0 {
+			coveredWithoutExcept[r.CIDR] = true
+		}
+		out = append(out, rule)
 	}
 	seenDeny := map[string]struct{}{}
 	addDenyCIDR := func(raw string) {
@@ -873,6 +1011,8 @@ type egressProfileResolution struct {
 	Network v1.WorkspaceNetworkSpec
 	// PortScoped lists profile CIDRs that must only be reachable on the given ports.
 	PortScoped []profilePortCIDR
+	// ProfileCIDRs lists all Tier-0 CIDRs contributed by referenced profiles (portless and port-scoped).
+	ProfileCIDRs []string
 	// ProxyProfile names the profile supplying the injected httpProxy ("" when none).
 	ProxyProfile string
 	// Unknown lists referenced profile names absent from the platform catalog.
@@ -927,6 +1067,7 @@ func resolveEgressProfiles(
 			if v == "" {
 				continue
 			}
+			res.ProfileCIDRs = append(res.ProfileCIDRs, v)
 			if len(profile.Ports) > 0 {
 				if _, dup := seenPortScoped[v]; dup {
 					continue
@@ -946,8 +1087,10 @@ func resolveEgressProfiles(
 	}
 	slices.Sort(domains)
 	slices.Sort(cidrs)
+	slices.Sort(res.ProfileCIDRs)
 	res.Network.EgressAllowDomains = slices.Compact(domains)
 	res.Network.EgressAllowCIDRs = slices.Compact(cidrs)
+	res.ProfileCIDRs = slices.Compact(res.ProfileCIDRs)
 	slices.Sort(res.Unknown)
 	return res
 }
