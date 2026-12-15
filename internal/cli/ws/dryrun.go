@@ -98,6 +98,8 @@ var dryRunSkippedKeys = map[string]bool{
 // dryRunInterestingFields mark values a workspace webhook/VAP is expected to set.
 var dryRunInterestingFields = []string{
 	"queue-name",
+	"priority-class",
+	"priorityclassname",
 	"instance-type",
 	"runtimeclassname",
 	"max-exec-time",

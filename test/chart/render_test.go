@@ -464,6 +464,8 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 	forbiddenThirdParty := []string{
 		"devbox.scclabs.dev",
 		"devbox-system",
+		"trainjob.scclabs.dev",
+		"trainjob-system",
 		"kubeport-system",
 		"overlay.nri.scclabs.dev",
 		"workspace-jfs-mask",
@@ -562,6 +564,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/}",
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
 			"--set", "integrations.devbox.enabled=true",
+			"--set", "integrations.trainjob.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.juicefsMask.enabled=true",
 			"--set", "integrations.kubeflow.enabled=true",
@@ -577,6 +580,9 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"testrel-workspace-integration-devbox-edit":      "workspace.scclabs.dev/aggregate-to-edit",
 			"testrel-workspace-integration-devbox-view":      "workspace.scclabs.dev/aggregate-to-view",
 			"testrel-workspace-integration-devbox-runner":    "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-trainjob-edit":    "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-trainjob-view":    "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-trainjob-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
 			"testrel-workspace-integration-kubeflow-edit":    "workspace.scclabs.dev/aggregate-to-edit",
 			"testrel-workspace-integration-kubeflow-view":    "workspace.scclabs.dev/aggregate-to-view",
 			"testrel-workspace-integration-kubeflow-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
@@ -633,9 +639,19 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 				}
 			}
 		}
+		if crdVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-crd-workload-policy"); crdVAP != nil {
+			b, _ := crdVAP.MarshalJSON()
+			s := string(b)
+			for _, want := range []string{"trainingruntimes", "object.kind == 'TrainingRuntime'"} {
+				if !strings.Contains(s, want) {
+					t.Errorf("crd-workload-policy with kubeflow enabled missing %q", want)
+				}
+			}
+		}
 		for _, want := range []string{
 			"overlay.nri.scclabs.dev/",
 			"system:serviceaccount:devbox-system:",
+			"trainjob.scclabs.dev",
 			"persistentvolumeclaims",
 			"kubeflow.org",
 			"trainer.kubeflow.org",
@@ -649,13 +665,21 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			}
 		}
 
-		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system:.
+		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system: (and never trainjob-system).
 		args := managerContainerArgs(t, objs)
 		for _, want := range []string{
 			"--trusted-sa-prefixes=system:serviceaccount:devbox-system:",
 		} {
 			if !containsArg(args, want) {
 				t.Errorf("manager args missing %q; got %v", want, args)
+			}
+		}
+		for _, a := range args {
+			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "trainjob-system") {
+				t.Errorf("trainjob-system must NOT be in --trusted-sa-prefixes (confused-deputy guard): %q", a)
+			}
+			if strings.HasPrefix(a, "--enabled-integrations=") && !strings.Contains(a, "trainjob") {
+				t.Errorf("manager --enabled-integrations missing trainjob: %q", a)
 			}
 		}
 
@@ -669,7 +693,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if parseErr != nil {
 			t.Fatalf("rendered workspace-platform ConfigMap failed platform.Parse: %v\n%s", parseErr, cfgYAML)
 		}
-		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.OverlayNRI {
+		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.TrainJob || !parsedCfg.Integrations.OverlayNRI {
 			t.Errorf("expected platform integrations true, got %+v", parsedCfg.Integrations)
 		}
 		if len(parsedCfg.Storage.CSIConfigMasks) != 1 || parsedCfg.Storage.CSIConfigMasks[0].MountSubPath != ".config" || parsedCfg.Storage.CSIConfigMasks[0].MaskFileName != "empty" {
@@ -677,6 +701,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		}
 		for _, want := range []string{
 			"devbox: true",
+			"trainjob: true",
 			"overlayNRI: true",
 			"provisioner: csi.juicefs.com",
 			"storageClassPrefix: shared-juice",
@@ -685,6 +710,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"configMapName: workspace-jfs-mask",
 			"- testrel-workspace-webhook-server-cert",
 			"- devbox-system",
+			"- trainjob-system",
 			"- kubeflow-system",
 			"- kuberay-system",
 			"- jobset-system",
@@ -2120,6 +2146,7 @@ func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
 			"--set", "integrations.kubeflow.enabled=true",
 			"--set", "integrations.lws.enabled=true",
 			"--set", "integrations.devbox.enabled=true",
+			"--set", "integrations.trainjob.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.corp}",
@@ -2300,9 +2327,33 @@ func TestChartRBACCertsNetPolAndPriorityClasses(t *testing.T) {
 	t.Run("b8-priorityclasses-rendered-statically", func(t *testing.T) {
 		objs, _ := renderChart(t, "workspace-system", "--set", "resourcePool.enabled=false")
 		assertUniqueResources(t, objs)
-		for _, name := range []string{"ws-serving", "ws-interactive", "ws-batch", "ws-spot"} {
-			if findObject(objs, "PriorityClass", "", name) == nil {
+		wantValues := map[string]int64{
+			"ws-serving":     10000,
+			"ws-interactive": 5000,
+			"ws-batch":       1000,
+			"ws-spot":        0,
+		}
+		for name, wantVal := range wantValues {
+			pc := findObject(objs, "PriorityClass", "", name)
+			if pc == nil {
 				t.Errorf("expected static PriorityClass/%s even when resourcePool.enabled=false", name)
+				continue
+			}
+			var gotVal int64
+			var found bool
+			switch v := pc.Object["value"].(type) {
+			case int64:
+				gotVal, found = v, true
+			case float64:
+				gotVal, found = int64(v), true
+			case int:
+				gotVal, found = int64(v), true
+			}
+			if !found || gotVal != wantVal {
+				t.Errorf("PriorityClass/%s value = %d (found=%v, raw=%T:%v), want %d", name, gotVal, found, pc.Object["value"], pc.Object["value"], wantVal)
+			}
+			if gotVal < 0 {
+				t.Errorf("PriorityClass/%s value=%d must be non-negative for JobSet jobset.sigs.k8s.io/priority label compatibility", name, gotVal)
 			}
 		}
 	})
@@ -2503,6 +2554,7 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
 			"--set", "integrations.devbox.enabled=true",
+			"--set", "integrations.trainjob.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.gatewayAPI.enabled=true",
 			"--set", "platform.config.gateway.name=gw",

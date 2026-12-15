@@ -1,15 +1,20 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
 	"gomodules.xyz/jsonpatch/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/scclabs/workspace/pkg/instancetype"
@@ -17,13 +22,141 @@ import (
 	"github.com/scclabs/workspace/pkg/platform"
 )
 
+const (
+	kindTrainTask             = "TrainTask"
+	trainJobMetadataPrefix    = "trainjob.scclabs.dev/"
+	labelTrainJobInstanceType = trainJobMetadataPrefix + "instance-type"
+	trainerAPIVersionPrefix   = "trainer.kubeflow.org/"
+)
+
+func isTrainTaskOwnedByController(refs []metav1.OwnerReference, allowedController bool) bool {
+	if !allowedController {
+		return false
+	}
+	ref := controllerOwnerRef(refs)
+	return ref != nil && ref.Kind == kindTrainTask && strings.HasPrefix(ref.APIVersion, trainJobMetadataPrefix)
+}
+
+func trainJobControllerOwnerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
+	ref := controllerOwnerRef(refs)
+	if ref == nil || ref.Kind != kindTrainJob || !strings.HasPrefix(ref.APIVersion, trainerAPIVersionPrefix) {
+		return nil
+	}
+	return ref
+}
+
+func (m *WorkloadMutator) fetchParentMetadata(
+	ctx context.Context,
+	nsName string,
+	ref *metav1.OwnerReference,
+) (labels, annotations map[string]string) {
+	if m.MetadataReader != nil {
+		if meta, err := fetchOwnerMetadata(ctx, m.MetadataReader, nsName, ref); err == nil {
+			return meta.Labels, meta.Annotations
+		}
+	}
+	if m.Client == nil {
+		return nil, nil
+	}
+	if meta, err := fetchOwnerMetadata(ctx, m.Client, nsName, ref); err == nil {
+		return meta.Labels, meta.Annotations
+	} else if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apimeta.IsNoMatchError(err) {
+		return nil, nil
+	}
+	if obj, objErr := fetchOwnerObject(ctx, m.Client, nsName, ref); objErr == nil {
+		return obj.GetLabels(), obj.GetAnnotations()
+	}
+	return nil, nil
+}
+
+// inheritTrainJobParentMetadata propagates workspace InstanceType and RDMA
+// labels from a controller-owning Kubeflow TrainJob onto its child JobSet
+// when the trainer controller omitted them, ensuring child JobSet/Job/Pod
+// templates receive authoritative InstanceType mutation and pass Strict VAPs.
+func (m *WorkloadMutator) inheritTrainJobParentMetadata(
+	ctx context.Context,
+	env *workloadEnvelope,
+	nsName string,
+	allowedController bool,
+) bool {
+	if !allowedController || env == nil || env.Kind != kindJobSet {
+		return false
+	}
+	ref := trainJobControllerOwnerRef(env.Metadata.OwnerReferences)
+	if ref == nil {
+		return false
+	}
+	needIT := instanceTypeFromLabels(env.Metadata.Labels) == ""
+	needRDMA := env.Metadata.Labels[naming.LabelNetworkRDMA] == "" && env.Metadata.Annotations[naming.LabelNetworkRDMA] == ""
+	if !needIT && !needRDMA {
+		return false
+	}
+	parentLabels, parentAnns := m.fetchParentMetadata(ctx, nsName, ref)
+	if len(parentLabels) == 0 && len(parentAnns) == 0 {
+		return false
+	}
+	changed := false
+	if needIT {
+		if it := strings.TrimSpace(parentLabels[naming.LabelInstanceType]); it != "" {
+			if env.Metadata.Labels == nil {
+				env.Metadata.Labels = map[string]string{}
+			}
+			env.Metadata.Labels[naming.LabelInstanceType] = it
+			changed = true
+		}
+	}
+	if needRDMA {
+		rdmaVal := strings.TrimSpace(parentLabels[naming.LabelNetworkRDMA])
+		if rdmaVal == "" {
+			rdmaVal = strings.TrimSpace(parentAnns[naming.LabelNetworkRDMA])
+		}
+		if rdmaVal == valueTrue {
+			if env.Metadata.Labels == nil {
+				env.Metadata.Labels = map[string]string{}
+			}
+			env.Metadata.Labels[naming.LabelNetworkRDMA] = valueTrue
+			changed = true
+		}
+	}
+	return changed
+}
+
+func applyTrainingRuntimeAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadMutationContext) (bool, bool, error) {
+	if wctx.trusted || wctx.protectedExistingMarker {
+		return false, wctx.topRDMA, nil
+	}
+	for i := range wctx.templates {
+		tmpl := &wctx.templates[i]
+		if err := rejectProtectedMetadata(
+			kindTrainingRuntime, tmpl.path, tmpl.labels, tmpl.annotations,
+			wctx.valOpts.preservedProtected, wctx.cfg, m.EnabledIntegrations,
+		); err != nil {
+			return false, false, err
+		}
+		if tmpl.podSpec == nil {
+			continue
+		}
+		if err := validateTenantPodTemplateSpec(tmpl.podSpec, wctx.valOpts, wctx.cfg); err != nil {
+			return false, false, err
+		}
+		if err := validatePodSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, tmpl.podSpec, wctx.cfg); err != nil {
+			return false, false, err
+		}
+	}
+	return false, wctx.topRDMA, nil
+}
+
 func applyTrainJobAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadMutationContext) (bool, bool, error) {
 	if wctx.protectedExistingMarker {
 		return false, wctx.topRDMA, nil
 	}
+	var oldSpecRaw json.RawMessage
+	if wctx.oldEnv != nil {
+		oldSpecRaw = wctx.oldEnv.Spec
+	}
 	if !wctx.trusted {
 		if err := validateTrainJobOverridesAndPatches(
-			ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec,
+			ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, oldSpecRaw,
 			wctx.nsInfo, wctx.effectiveQueue, wctx.isKueueCaller, wctx.valOpts, wctx.cfg, m.EnabledIntegrations,
 		); err != nil {
 			return false, false, err
@@ -115,6 +248,10 @@ func (m *WorkloadMutator) mutateTrainJob(ctx context.Context, wctx *workloadMuta
 		return false, false, err
 	}
 	itName := instanceTypeFromLabels(topLabels)
+	if itName == "" && isTrainJobIntegrationEnabled(wctx.cfg, m.EnabledIntegrations) &&
+		isTrainTaskOwnedByController(wctx.env.Metadata.OwnerReferences, wctx.allowedController) {
+		itName = strings.TrimSpace(topLabels[labelTrainJobInstanceType])
+	}
 	if itName == "" {
 		itName = wctx.defaultIT
 	}
@@ -215,11 +352,44 @@ func (m *WorkloadMutator) validateOptionalTrainJob(
 	return labelChanged, rdmaRequested, nil
 }
 
+func validateTrainJobRuntimePatchesRaw(
+	ctx context.Context,
+	metaReader, catReader, apiReader client.Reader,
+	namespace string,
+	runtimePatchesRaw, oldSpecRaw json.RawMessage,
+	effectiveQueue string,
+	isKueueCaller bool,
+	valOpts tenantPodValidateOpts,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) error {
+	if !isNonNullJSON(runtimePatchesRaw) {
+		if !isKueueCaller {
+			if oldKueue := collectTrainJobRuntimePatchKueueMeta(oldSpecRaw); len(oldKueue) > 0 {
+				return denyRemovedTrainJobRuntimePatchKueueMeta(oldKueue, nil)
+			}
+		}
+		return nil
+	}
+	var patches []any
+	if err := json.Unmarshal(runtimePatchesRaw, &patches); err != nil {
+		return fmt.Errorf("read spec.runtimePatches: %w", err)
+	}
+	var preservedKueue map[protectedMetaKey]string
+	if !isKueueCaller {
+		preservedKueue = collectTrainJobRuntimePatchKueueMeta(oldSpecRaw)
+	}
+	return validateTrainJobRuntimePatchesSlice(
+		ctx, metaReader, catReader, apiReader, namespace, patches, effectiveQueue,
+		isKueueCaller, preservedKueue, valOpts, cfg, enabledIntegrations,
+	)
+}
+
 func validateTrainJobOverridesAndPatches(
 	ctx context.Context,
 	metaReader, catReader, apiReader client.Reader,
 	namespace string,
-	specRaw json.RawMessage,
+	specRaw, oldSpecRaw json.RawMessage,
 	nsInfo *admissionNamespaceInfo,
 	effectiveQueue string,
 	isKueueCaller bool,
@@ -240,14 +410,11 @@ func validateTrainJobOverridesAndPatches(
 	if err := json.Unmarshal(specRaw, &spec); err != nil {
 		return fmt.Errorf("read TrainJob overrides: %w", err)
 	}
-	if isNonNullJSON(spec.RuntimePatches) {
-		var patches []any
-		if err := json.Unmarshal(spec.RuntimePatches, &patches); err != nil {
-			return fmt.Errorf("read spec.runtimePatches: %w", err)
-		}
-		if err := validateTrainJobRuntimePatchesSlice(ctx, metaReader, catReader, apiReader, namespace, patches, effectiveQueue, valOpts, cfg, enabledIntegrations); err != nil {
-			return err
-		}
+	if err := validateTrainJobRuntimePatchesRaw(
+		ctx, metaReader, catReader, apiReader, namespace, spec.RuntimePatches, oldSpecRaw,
+		effectiveQueue, isKueueCaller, valOpts, cfg, enabledIntegrations,
+	); err != nil {
+		return err
 	}
 	for idx := range spec.PodTemplateOverrides {
 		ov := &spec.PodTemplateOverrides[idx]
@@ -310,22 +477,91 @@ func validateTrainJobOverridesAndPatches(
 	return nil
 }
 
+func collectTrainJobRuntimePatchKueueMeta(specRaw json.RawMessage) map[protectedMetaKey]string {
+	if !isNonNullJSON(specRaw) || !bytes.Contains(specRaw, []byte(labelKueuePrefix)) {
+		return nil
+	}
+	var spec struct {
+		RuntimePatches []any `json:"runtimePatches,omitempty"`
+	}
+	if err := json.Unmarshal(specRaw, &spec); err != nil || len(spec.RuntimePatches) == 0 {
+		return nil
+	}
+	var out map[protectedMetaKey]string
+	var walk func(v any, curPath string)
+	walk = func(v any, curPath string) {
+		switch t := v.(type) {
+		case map[string]any:
+			for _, metaField := range []string{metaKeyLabels, metaKeyAnnotations} {
+				kv, ok := t[metaField].(map[string]any)
+				if !ok {
+					continue
+				}
+				for k, val := range kv {
+					if !strings.HasPrefix(k, labelKueuePrefix) {
+						continue
+					}
+					if sv, isStr := val.(string); isStr {
+						if out == nil {
+							out = make(map[protectedMetaKey]string, 4)
+						}
+						out[protectedMetaKey{scope: curPath, metaKind: metaField, key: k}] = sv
+					}
+				}
+			}
+			for k, child := range t {
+				nextPath := k
+				if curPath != "" {
+					nextPath = curPath + "." + k
+				}
+				walk(child, nextPath)
+			}
+		case []any:
+			for i, child := range t {
+				walk(child, curPath+"["+strconv.Itoa(i)+"]")
+			}
+		}
+	}
+	walk(spec.RuntimePatches, "spec.runtimePatches")
+	return out
+}
+
+func denyRemovedTrainJobRuntimePatchKueueMeta(oldKueue, seenKueue map[protectedMetaKey]string) error {
+	var missing []string
+	for k := range oldKueue {
+		if _, ok := seenKueue[k]; !ok {
+			missing = append(missing, fmt.Sprintf("%s.%s[%q]", k.scope, k.metaKind, k.key))
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	slices.Sort(missing)
+	return denyErr(reasonKueueTamper, "%s may only be modified by Kueue controllers", missing[0])
+}
+
 func validateTrainJobRuntimePatchesSlice(
 	ctx context.Context,
 	metaReader, catReader, apiReader client.Reader,
 	namespace string,
 	patches []any,
 	effectiveQueue string,
+	isKueueCaller bool,
+	preservedKueue map[protectedMetaKey]string,
 	valOpts tenantPodValidateOpts,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) error {
 	secVal := newSecretEnvValidator(metaReader, catReader, apiReader, namespace, cfg)
+	var seenKueue map[protectedMetaKey]string
+	if !isKueueCaller && len(preservedKueue) > 0 {
+		seenKueue = make(map[protectedMetaKey]string, len(preservedKueue))
+	}
 	var walk func(v any, curPath string) error
 	walk = func(v any, curPath string) error {
 		switch t := v.(type) {
 		case map[string]any:
-			if err := validateRuntimePatchMap(ctx, secVal, t, curPath, effectiveQueue, valOpts, cfg, enabledIntegrations); err != nil {
+			if err := validateRuntimePatchMap(ctx, secVal, t, curPath, effectiveQueue, isKueueCaller, preservedKueue, seenKueue, valOpts, cfg, enabledIntegrations); err != nil {
 				return err
 			}
 			for k, child := range t {
@@ -346,7 +582,13 @@ func validateTrainJobRuntimePatchesSlice(
 		}
 		return nil
 	}
-	return walk(patches, "spec.runtimePatches")
+	if err := walk(patches, "spec.runtimePatches"); err != nil {
+		return err
+	}
+	if !isKueueCaller && len(preservedKueue) > 0 {
+		return denyRemovedTrainJobRuntimePatchKueueMeta(preservedKueue, seenKueue)
+	}
+	return nil
 }
 
 func validateRuntimePatchMap(
@@ -355,6 +597,9 @@ func validateRuntimePatchMap(
 	m map[string]any,
 	curPath string,
 	effectiveQueue string,
+	isKueueCaller bool,
+	preservedKueue map[protectedMetaKey]string,
+	seenKueue map[protectedMetaKey]string,
 	valOpts tenantPodValidateOpts,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
@@ -362,7 +607,7 @@ func validateRuntimePatchMap(
 	if err := validateRuntimePatchScalarFields(m, curPath, effectiveQueue, valOpts); err != nil {
 		return err
 	}
-	if err := validateRuntimePatchMetaMaps(m, curPath, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
+	if err := validateRuntimePatchMetaMaps(m, curPath, isKueueCaller, preservedKueue, seenKueue, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
 		return err
 	}
 	return validateRuntimePatchNestedFields(ctx, secVal, m, curPath, valOpts, cfg)
@@ -430,7 +675,16 @@ const (
 	metaKeyAnnotations = "annotations"
 )
 
-func validateRuntimePatchMetaMaps(m map[string]any, curPath string, preserved map[protectedMetaKey]string, cfg *platform.Config, enabledIntegrations map[string]bool) error {
+func validateRuntimePatchMetaMaps(
+	m map[string]any,
+	curPath string,
+	isKueueCaller bool,
+	preservedKueue map[protectedMetaKey]string,
+	seenKueue map[protectedMetaKey]string,
+	preserved map[protectedMetaKey]string,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) error {
 	for _, metaField := range []string{metaKeyLabels, metaKeyAnnotations} {
 		raw, ok := m[metaField]
 		if !ok || raw == nil {
@@ -443,6 +697,15 @@ func validateRuntimePatchMetaMaps(m map[string]any, curPath string, preserved ma
 		strMap := make(map[string]string, len(kv))
 		for k, v := range kv {
 			if strings.HasPrefix(k, labelKueuePrefix) {
+				if isKueueCaller {
+					continue
+				}
+				if sv, isStr := v.(string); isStr && isPreservedProtected(preservedKueue, curPath, metaField, k, sv) {
+					if seenKueue != nil {
+						seenKueue[protectedMetaKey{scope: curPath, metaKind: metaField, key: k}] = sv
+					}
+					continue
+				}
 				return denyErr(reasonKueueTamper, "%s.%s[%q] is forbidden in TrainJob runtimePatches", curPath, metaField, k)
 			}
 			if k == naming.LabelNetworkRDMA {

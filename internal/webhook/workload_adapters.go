@@ -219,8 +219,9 @@ var workloadAdapters = map[string]*workloadAdapter{
 	},
 	kindTrainingRuntime: {
 		templateOnly:         true,
-		extractTemplates:     extractNoTemplates,
-		extractTemplatesLite: extractNoTemplates,
+		extractTemplates:     extractTrainingRuntimeTemplates[corev1.PodSpec],
+		extractTemplatesLite: extractTrainingRuntimeTemplates[litePodSpec],
+		applyCustom:          applyTrainingRuntimeAdapter,
 	},
 	kindDevBox: {
 		enabled:              isDevBoxEnabled,
@@ -421,6 +422,44 @@ func extractJobSetTemplates[S any](specRaw json.RawMessage) ([]extractedTemplate
 			"spec.replicatedJobs["+idx+"].template.spec.template",
 			"/spec/replicatedJobs/"+idx+"/template/spec/template",
 			spec.ReplicatedJobs[i].Template.Spec.Template,
+		); ok {
+			out = append(out, entry)
+		}
+	}
+	return out, nil
+}
+
+func extractTrainingRuntimeTemplates[S any](specRaw json.RawMessage) ([]extractedTemplate, error) {
+	if !isNonNullJSON(specRaw) {
+		return nil, nil
+	}
+	var spec struct {
+		Template struct {
+			Spec struct {
+				ReplicatedJobs []struct {
+					Template struct {
+						Spec struct {
+							Template genericPodTemplate[S] `json:"template"`
+						} `json:"spec"`
+					} `json:"template"`
+				} `json:"replicatedJobs"`
+			} `json:"spec"`
+		} `json:"template"`
+	}
+	if err := json.Unmarshal(specRaw, &spec); err != nil {
+		return nil, fmt.Errorf("decode TrainingRuntime spec: %w", err)
+	}
+	rjs := spec.Template.Spec.ReplicatedJobs
+	if len(rjs) == 0 {
+		return nil, nil
+	}
+	out := make([]extractedTemplate, 0, len(rjs))
+	for i := range rjs {
+		idx := strconv.Itoa(i)
+		if entry, ok := buildExtractedTemplate(
+			"spec.template.spec.replicatedJobs["+idx+"].template.spec.template",
+			"/spec/template/spec/replicatedJobs/"+idx+"/template/spec/template",
+			rjs[i].Template.Spec.Template,
 		); ok {
 			out = append(out, entry)
 		}

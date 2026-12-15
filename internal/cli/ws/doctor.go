@@ -287,6 +287,7 @@ func (s *Service) runClusterDoctor(ctx context.Context) *DoctorReport {
 	cfg := s.checkPlatformConfig(ctx, report)
 	snap := s.collectClusterDoctorSnapshot(ctx)
 	s.checkKueueAPI(ctx, cfg, caps, snap, report)
+	s.checkPodPriorityClasses(ctx, report)
 	s.checkCiliumAPI(cfg, report)
 	s.checkMultiNetworkPolicyAPI(cfg, report)
 	s.checkGatewayAPI(cfg, report)
@@ -783,6 +784,25 @@ func (s *Service) checkKueueWorkloadPriorityClasses(ctx context.Context, report 
 			naming.WorkloadPriorityReserved, naming.WorkloadPriorityReservedValue,
 			naming.WorkloadPriorityOnDemand, naming.WorkloadPriorityOnDemandValue,
 			naming.WorkloadPrioritySpot, naming.WorkloadPrioritySpotValue), "")
+}
+
+func (s *Service) checkPodPriorityClasses(ctx context.Context, report *DoctorReport) {
+	if s.Clients == nil || s.Clients.Kube == nil {
+		return
+	}
+	pc, err := s.Clients.Kube.SchedulingV1().PriorityClasses().Get(ctx, naming.PrioritySpot, metav1.GetOptions{})
+	if err != nil {
+		return
+	}
+	if pc.Value < 0 {
+		report.add("pod-priority-classes", SeverityWarn,
+			fmt.Sprintf("PriorityClass/%s has negative value (%d), incompatible with JobSet/TrainJob Pod label jobset.sigs.k8s.io/priority",
+				naming.PrioritySpot, pc.Value),
+			"Recreate ws-spot with value=0 (zero downtime for running Pods): kubectl delete priorityclass ws-spot && helm upgrade ...")
+		return
+	}
+	report.add("pod-priority-classes", SeverityPass,
+		fmt.Sprintf("PriorityClass/%s value=%d (non-negative, JobSet-compatible)", naming.PrioritySpot, pc.Value), "")
 }
 
 func (s *Service) checkCiliumAPI(cfg *platform.Config, report *DoctorReport) {

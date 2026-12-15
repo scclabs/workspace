@@ -31,6 +31,7 @@ import (
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1559,6 +1560,29 @@ func TestDoctorKueueWorkloadPriorityClassesCheck(t *testing.T) {
 	} {
 		if !strings.Contains(outDrift.String(), want) {
 			t.Fatalf("expected %q in drift output:\n%s", want, outDrift.String())
+		}
+	}
+
+	// 3. Pod PriorityClass/ws-spot: value=0 -> PASS; negative value (-1000) -> WARN.
+	pcZero := &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: naming.PrioritySpot}, Value: 0}
+	svcPCPass, kubePCPass, _, _, outPCPass, _ := newFullTestService(t, []runtime.Object{readyPod, pcZero}, nil)
+	kubePCPass.Discovery().(*fakediscovery.FakeDiscovery).Resources = resourcesWithOpt
+	if err := svcPCPass.Doctor(ctx, DoctorOptions{}); err != nil {
+		t.Fatalf("unexpected doctor error: %v\n%s", err, outPCPass.String())
+	}
+	if !strings.Contains(outPCPass.String(), "[PASS] pod-priority-classes") {
+		t.Fatalf("expected [PASS] pod-priority-classes in output:\n%s", outPCPass.String())
+	}
+
+	pcNeg := &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: naming.PrioritySpot}, Value: -1000}
+	svcPCWarn, kubePCWarn, _, _, outPCWarn, _ := newFullTestService(t, []runtime.Object{readyPod, pcNeg}, nil)
+	kubePCWarn.Discovery().(*fakediscovery.FakeDiscovery).Resources = resourcesWithOpt
+	if err := svcPCWarn.Doctor(ctx, DoctorOptions{}); err != nil {
+		t.Fatalf("unexpected doctor error: %v\n%s", err, outPCWarn.String())
+	}
+	for _, want := range []string{"[WARN] pod-priority-classes", "negative value (-1000)", "kubectl delete priorityclass ws-spot"} {
+		if !strings.Contains(outPCWarn.String(), want) {
+			t.Fatalf("expected %q in output:\n%s", want, outPCWarn.String())
 		}
 	}
 }

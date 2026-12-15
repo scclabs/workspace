@@ -1,4 +1,5 @@
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
+{{- $trainjob := eq (include "workspace.integrationEnabled" (dict "name" "trainjob" "context" .)) "true" }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
 {{- $juicefsMask := eq (include "workspace.integrationEnabled" (dict "name" "juicefsMask" "context" .)) "true" }}
 {{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
@@ -11,6 +12,9 @@
 {{- $intDefaults := dict }}
 {{- if $devbox }}
 {{-   $_ := set $intDefaults "devbox" true }}
+{{- end }}
+{{- if $trainjob }}
+{{-   $_ := set $intDefaults "trainjob" true }}
 {{- end }}
 {{- if $overlayNRI }}
 {{-   $_ := set $intDefaults "overlayNRI" true }}

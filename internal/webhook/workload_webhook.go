@@ -108,6 +108,7 @@ type workloadMutationContext struct {
 	cronMeta                *cronJobMetaState
 	nsInfo                  *admissionNamespaceInfo
 	trusted                 bool
+	allowedController       bool
 	isKueueCaller           bool
 	protectedExistingMarker bool
 	defaultIT               string
@@ -298,10 +299,11 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) ||
 		m.isVerifiedTrustedReplicaSet(ctx, nsName, req.UserInfo.Username, &env)
+	allowedController := isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg)
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
 
 	protectedExistingMarker, denyMsg, reason := m.validateIncomingWorkload(
-		req, nsName, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, isKueueCaller, cfg,
+		req, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, allowedController, isKueueCaller, cfg,
 	)
 	if denyMsg != "" {
 		return admission.Denied(denyMsg), reason
@@ -315,7 +317,9 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonMaxExecTime)
 	}
 
-	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, nsInfo, isKueueCaller, cfg)
+	m.inheritTrainJobParentMetadata(ctx, &env, nsName, allowedController)
+
+	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, nsInfo, allowedController, isKueueCaller, cfg)
 	wctx := &workloadMutationContext{
 		operation:               req.Operation,
 		namespace:               nsName,
@@ -326,6 +330,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		cronMeta:                cronMeta,
 		nsInfo:                  nsInfo,
 		trusted:                 trusted,
+		allowedController:       allowedController,
 		isKueueCaller:           isKueueCaller,
 		protectedExistingMarker: protectedExistingMarker,
 		defaultIT:               nsInfo.defaultInstanceType,
@@ -492,19 +497,17 @@ func extractCronJobMeta(specRaw json.RawMessage) *cronJobMetaState {
 
 func (m *WorkloadMutator) validateIncomingWorkload(
 	req admission.Request,
-	nsName string,
 	env, oldEnv *workloadEnvelope,
 	templates, oldTemplates []extractedTemplate,
 	cronMeta, oldCronMeta *cronJobMetaState,
-	trusted, isKueueCaller bool,
+	trusted, allowedController, isKueueCaller bool,
 	cfg *platform.Config,
 ) (protectedExistingMarker bool, denyMsg string, reason string) {
 	if trusted {
 		return false, "", ""
 	}
 	if req.Operation == admissionv1.Create {
-		if ref := controllerOwnerRef(env.Metadata.OwnerReferences); ref != nil &&
-			!isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg) {
+		if ref := controllerOwnerRef(env.Metadata.OwnerReferences); ref != nil && !allowedController {
 			return false, fmt.Sprintf("controller ownerReference %s/%s cannot be set on workloads by tenant callers", ref.Kind, ref.Name), reasonSecurityGuard
 		}
 	}
@@ -513,8 +516,7 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 		if oldEnv != nil {
 			oldRefs = oldEnv.Metadata.OwnerReferences
 		}
-		if ref := addedOrModifiedControllerOwnerRef(oldRefs, env.Metadata.OwnerReferences); ref != nil &&
-			!isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg) {
+		if ref := addedOrModifiedControllerOwnerRef(oldRefs, env.Metadata.OwnerReferences); ref != nil && !allowedController {
 			return false, fmt.Sprintf("controller ownerReference %s/%s cannot be added or modified on workloads by tenant callers", ref.Kind, ref.Name), reasonSecurityGuard
 		}
 	}
@@ -527,8 +529,10 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 		}
 		protectedExistingMarker = markerFound
 	}
-	if kErr := rejectKueueManagedTamperEnv(req, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, req.UserInfo.Username); kErr != nil {
-		return false, kErr.Error(), reasonKueueTamper
+	if !allowedController || !hasKueueSuspendedParent(env.Metadata.OwnerReferences) {
+		if kErr := rejectKueueManagedTamperEnv(req, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, req.UserInfo.Username); kErr != nil {
+			return false, kErr.Error(), reasonKueueTamper
+		}
 	}
 	if a := lookupWorkloadAdapter(env.Kind, cfg, m.EnabledIntegrations); a != nil && a.validateIncoming != nil {
 		if aErr := a.validateIncoming(req, env, oldEnv, req.UserInfo.Username); aErr != nil {
@@ -660,12 +664,12 @@ func (m *WorkloadMutator) buildWorkloadValidateOpts(
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
 	nsInfo *admissionNamespaceInfo,
-	isKueueCaller bool,
+	allowedController, isKueueCaller bool,
 	cfg *platform.Config,
 ) tenantPodValidateOpts {
 	valOpts := tenantPodValidateOpts{
 		kueueEnabled:         m.KueueEnabled,
-		allowPoolTolerations: m.KueueEnabled && isKueueCaller,
+		allowPoolTolerations: m.KueueEnabled && (isKueueCaller || (allowedController && hasKueueSuspendedParent(env.Metadata.OwnerReferences))),
 	}
 	if nsInfo != nil && len(nsInfo.allowedPriorityClasses) > 0 {
 		valOpts.allowedPriorityClasses = nsInfo.allowedPriorityClasses
