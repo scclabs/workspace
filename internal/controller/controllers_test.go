@@ -17,14 +17,20 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 
+	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/integration/cilium"
 	"github.com/scclabs/workspace/internal/integration/gateway"
 	"github.com/scclabs/workspace/internal/integration/kueue"
@@ -189,5 +195,54 @@ func TestBuildManagerCacheOptions(t *testing.T) {
 	}
 	if bo, ok := gvkOpts[kueue.WorkloadGVK]; !ok || bo.Transform == nil {
 		t.Fatalf("expected WorkloadGVK with StripKueueWorkloadTransform, got %+v", bo)
+	}
+}
+
+func TestBuildWebhookCacheOptionsAndPrewarm(t *testing.T) {
+	opts := BuildWebhookCacheOptions("workspace-system")
+	if !opts.ReaderFailOnMissingInformer {
+		t.Fatal("expected BuildWebhookCacheOptions to set ReaderFailOnMissingInformer=true")
+	}
+
+	configuredTypes := make(map[reflect.Type]struct{}, len(opts.ByObject))
+	for obj := range opts.ByObject {
+		configuredTypes[reflect.TypeOf(obj)] = struct{}{}
+	}
+
+	prewarm := WebhookPrewarmObjects("workspace-system")
+	if len(prewarm) != 8 {
+		t.Fatalf("expected 8 webhook prewarm objects (with ConfigMap), got %d", len(prewarm))
+	}
+	for _, obj := range prewarm {
+		rt := reflect.TypeOf(obj)
+		if _, ok := configuredTypes[rt]; !ok {
+			t.Errorf("WebhookPrewarmObjects contains %T which is missing from BuildWebhookCacheOptions.ByObject", obj)
+		}
+		if _, isPVC := obj.(*corev1.PersistentVolumeClaim); isPVC {
+			t.Error("WebhookPrewarmObjects must not prewarm PersistentVolumeClaim because PVC RBAC is opt-in")
+		}
+	}
+
+	if noCM := WebhookPrewarmObjects(""); len(noCM) != 7 {
+		t.Fatalf("expected 7 webhook prewarm objects without platformNamespace, got %d", len(noCM))
+	}
+
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	fakeCache := &informertest.FakeInformers{Scheme: s}
+	if err := PrewarmWebhookCache(context.Background(), fakeCache, "workspace-system"); err != nil {
+		t.Fatalf("PrewarmWebhookCache returned error: %v", err)
+	}
+	if got := len(fakeCache.InformersByGVK); got != 8 {
+		t.Fatalf("expected 8 registered informers in fake cache, got %d (%+v)", got, fakeCache.InformersByGVK)
+	}
+	cmGVK := corev1.SchemeGroupVersion.WithKind("ConfigMap")
+	if _, ok := fakeCache.InformersByGVK[cmGVK]; !ok {
+		t.Fatalf("expected ConfigMap informer to be pre-registered in webhook cache")
 	}
 }

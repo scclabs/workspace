@@ -2640,7 +2640,7 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			t.Fatal("expected global-controller Deployment")
 		}
 		globalRaw, _ := globalDep.MarshalJSON()
-		for _, want := range []string{`"--mode=global"`, `"--leader-elect"`, `"--shard-count=4"`} {
+		for _, want := range []string{`"--mode=global"`, `"--leader-elect"`, `"--shard-count=4"`, `"--enabled-integrations="`} {
 			if !strings.Contains(string(globalRaw), want) {
 				t.Errorf("global-controller Deployment missing %s", want)
 			}

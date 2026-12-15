@@ -402,6 +402,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	if !runControllers && enableWebhook {
+		if err := controller.PrewarmWebhookCache(context.Background(), mgr.GetCache(), platform.Namespace()); err != nil {
+			setupLog.Error(err, "Failed to prewarm webhook informer cache")
+			os.Exit(1)
+		}
+	}
+
 	cfg := &platformloader.Loader{
 		Reader:           mgr.GetClient(),
 		Namespace:        platform.Namespace(),
@@ -573,9 +580,11 @@ func main() {
 		}
 		if clusterGlobal && shardCount > 1 {
 			if err := mgr.Add(controller.ShardRebalancer{
-				Client:     mgr.GetClient(),
-				APIReader:  mgr.GetAPIReader(),
-				ShardCount: shardCount,
+				Client:              mgr.GetClient(),
+				APIReader:           mgr.GetAPIReader(),
+				ShardCount:          shardCount,
+				EnabledIntegrations: enabledIntegrations,
+				KueueDisabled:       !kueueActive,
 			}); err != nil {
 				setupLog.Error(err, "Failed to add ShardRebalancer")
 				os.Exit(1)
