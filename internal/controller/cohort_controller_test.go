@@ -811,3 +811,41 @@ func TestCohortProjectionDebounceCatalogAndZeroSteadyStateApplies(t *testing.T) 
 	default:
 	}
 }
+
+func TestManagedWPCSelfHealPredicate(t *testing.T) {
+	pred := managedWPCSelfHealPredicate()
+	managed := kueue.WorkloadPriorityClass(naming.WorkloadPriorityOnDemand, "desc", naming.WorkloadPriorityOnDemandValue)
+	unmanaged := managed.DeepCopy()
+	unmanaged.SetLabels(nil)
+
+	if pred.Create(event.CreateEvent{Object: managed}) {
+		t.Fatal("Create must not trigger WPC self-heal")
+	}
+	if !pred.Delete(event.DeleteEvent{Object: managed}) {
+		t.Fatal("Delete of managed WPC must trigger self-heal")
+	}
+	if pred.Delete(event.DeleteEvent{Object: unmanaged}) {
+		t.Fatal("Delete of unmanaged WPC must not trigger self-heal")
+	}
+	if pred.Update(event.UpdateEvent{ObjectOld: managed, ObjectNew: managed.DeepCopy()}) {
+		t.Fatal("no-op Update of managed WPC must not trigger self-heal")
+	}
+	driftedVal := managed.DeepCopy()
+	driftedVal.Object["value"] = int64(99999)
+	if !pred.Update(event.UpdateEvent{ObjectOld: managed, ObjectNew: driftedVal}) {
+		t.Fatal("value mutation on managed WPC must trigger self-heal")
+	}
+	strippedLabel := managed.DeepCopy()
+	strippedLabel.SetLabels(nil)
+	if !pred.Update(event.UpdateEvent{ObjectOld: managed, ObjectNew: strippedLabel}) {
+		t.Fatal("removing managed-by label on WPC must trigger self-heal")
+	}
+
+	// Verify managedObjectMatches compares top-level value/description for WorkloadPriorityClass.
+	if !managedObjectMatches(managed, managed.DeepCopy()) {
+		t.Fatal("identical WorkloadPriorityClass should match")
+	}
+	if managedObjectMatches(managed, driftedVal) {
+		t.Fatal("drifted WorkloadPriorityClass.value must not match so applyIfChanged self-heals it")
+	}
+}

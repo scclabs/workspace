@@ -132,6 +132,9 @@ func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
 	dst.Spot = mergeElastic(dst.Spot, def.Spot)
 	dst.DefaultJobTTLSecondsAfterFinished = ptrOr(
 		dst.DefaultJobTTLSecondsAfterFinished, def.DefaultJobTTLSecondsAfterFinished)
+	if len(dst.AllowedPriorityClasses) == 0 && len(def.AllowedPriorityClasses) > 0 {
+		dst.AllowedPriorityClasses = def.AllowedPriorityClasses
+	}
 	return dst
 }
 

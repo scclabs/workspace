@@ -134,8 +134,9 @@ spec:
   storagePools: [shared-vast-cs]    # 空表示不限；非空时其余 StorageClass 的 PVC 配额置 0（新增 StorageClass 自动刷新）
 
   compute:
-    defaultQueue: ondemand          # 可选默认注入队列：reserved | ondemand | spot（省略时按 reserved -> ondemand -> spot 自动回退）
+    defaultQueue: ondemand          # 可选默认注入队列：reserved | ondemand | spot（省略时按 reserved -> ondemand -> spot 自动回退；自动注入需启用 webhook.enabled=true）
     # defaultInstanceType: ""       # 可选兜底规格；由 Webhook 直接从本地缓存中的物化 Workspace 读取
+    # allowedPriorityClasses: []    # 可选；限定租户可选 Pod PriorityClass 子集（ws-serving/ws-interactive/ws-batch/ws-spot），空表示允许全部 4 档
     instanceTypePolicy: Optional    # Optional（默认）| Strict
     cohort: dept-llm                # 可选；挂入部门中间 Kueue Cohort（父级为 root-gpu-pool）
     fairSharingWeight: 2            # 可选（1..10000）；Kueue Cohort 内 Workspace 级 Fair Sharing 权重

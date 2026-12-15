@@ -168,12 +168,27 @@ spec:
     expression: "request.operation == 'CREATE'"
   - name: isKueueController
     expression: "request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
+  {{- if $kueueEnabled }}
+  - name: nsKueueManaged
+    expression: >-
+      has(namespaceObject.metadata.labels) && (
+        namespaceObject.metadata.labels[?'workspace.scclabs.dev/queue-managed'].orValue('') == 'true' ||
+        namespaceObject.metadata.labels[?'workspace.scclabs.dev/kueue-managed'].orValue('') == 'true')
+  - name: queueName
+    expression: "has(object.metadata.labels) ? object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') : ''"
+  - name: oldQueueName
+    expression: "!variables.isCreate && has(oldObject.metadata.labels) ? oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') : ''"
+  - name: wpc
+    expression: "has(object.metadata.labels) ? object.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('') : ''"
+  - name: oldWpc
+    expression: "!variables.isCreate && has(oldObject.metadata.labels) ? oldObject.metadata.labels[?'kueue.x-k8s.io/priority-class'].orValue('') : ''"
+  {{- end }}
   validations:
   - expression: >-
       variables.isKueueController || (
         variables.isCreate
           ? (!(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('kueue.x-k8s.io/') && !(k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']))) &&
-             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('kueue.x-k8s.io/') && !(k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']))))
+             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('kueue.x-k8s.io/'))))
           : ((!has(object.metadata.labels) || object.metadata.labels.all(k,
                !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']) ||
                (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
@@ -181,12 +196,38 @@ spec:
                !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']) ||
                (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))) &&
              (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']) ||
+               !k.startsWith('kueue.x-k8s.io/') ||
                (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
              (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
-               !k.startsWith('kueue.x-k8s.io/') || (k in ['kueue.x-k8s.io/queue-name', 'kueue.x-k8s.io/priority-class', 'kueue.x-k8s.io/max-exec-time-seconds']) ||
+               !k.startsWith('kueue.x-k8s.io/') ||
                (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))))
-    message: "Only kueue.x-k8s.io/queue-name, kueue.x-k8s.io/priority-class, and kueue.x-k8s.io/max-exec-time-seconds may be set by tenant callers on DevBox; other kueue.x-k8s.io/* metadata is reserved for Kueue controllers"
+    message: "Only kueue.x-k8s.io/queue-name, kueue.x-k8s.io/priority-class, and kueue.x-k8s.io/max-exec-time-seconds labels may be set by tenant callers on DevBox; all other kueue.x-k8s.io/* metadata is reserved for Kueue controllers"
+    reason: Forbidden
+  {{- if $kueueEnabled }}
+  - expression: >-
+      variables.isKueueController || !variables.nsKueueManaged || (
+        (variables.wpc == '' ||
+          (variables.queueName == 'reserved' && variables.wpc == 'ws-reserved') ||
+          (variables.queueName == 'ondemand' && variables.wpc == 'ws-ondemand') ||
+          (variables.queueName == 'spot' && variables.wpc == 'ws-spot') ||
+          (!(variables.queueName in ['reserved', 'ondemand', 'spot']) && !(variables.wpc in ['ws-reserved', 'ws-ondemand']))) &&
+        (variables.isCreate || variables.oldWpc == '' || variables.queueName != variables.oldQueueName || variables.wpc == variables.oldWpc))
+    message: "DevBox kueue.x-k8s.io/priority-class must match kueue.x-k8s.io/queue-name (reserved->ws-reserved, ondemand->ws-ondemand, spot->ws-spot) and cannot be stripped on UPDATE"
+    reason: Forbidden
+  {{- end }}
+  - expression: >-
+      !has(dyn(object.spec).priorityClassName) || dyn(object.spec).priorityClassName == '' || (
+        {{- if $kueueEnabled }}
+        variables.nsKueueManaged
+          ? (dyn(object.spec).priorityClassName in ['ws-serving', 'ws-interactive', 'ws-batch', 'ws-spot'] &&
+             (variables.queueName != 'spot' || dyn(object.spec).priorityClassName == 'ws-spot') &&
+             (!(variables.queueName in ['reserved', 'ondemand']) || dyn(object.spec).priorityClassName != 'ws-spot'))
+          : !string(dyn(object.spec).priorityClassName).startsWith('system-')
+        {{- else }}
+        !string(dyn(object.spec).priorityClassName).startsWith('system-')
+        {{- end }}
+      )
+    message: "DevBox spec.priorityClassName must use an allowed platform PriorityClass matching its Kueue queue (ws-spot on spot queue; system-* forbidden)"
     reason: Forbidden
   - expression: >-
       !has(object.spec.tolerations) || object.spec.tolerations.all(t,

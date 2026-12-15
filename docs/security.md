@@ -4,10 +4,11 @@
 
 在租户 Namespace 内提交 `Pod` / `Job` / `Deployment` / `StatefulSet`（以及按需启用的第三方 AI / DevBox 工作负载）：
 
-1. **队列与最大执行时长**：加标签 `kueue.x-k8s.io/queue-name: reserved | ondemand | spot`。启用 Webhook 时，Webhook 直接从**本地内存投影缓存**读取物化后的 `Workspace.spec.compute`（零 APIServer GET 网络查询）：
-   - 未声明队列的根工作负载与独立 `Pod` 自动注入有效默认队列（显式 `defaultQueue`，否则按 `reserved -> ondemand -> spot` 自动回退至首个已启用队列）；
-   - 按 `Workspace.spec.compute.{reserved,ondemand,spot}.maxExecutionTime`（回退 `compute.maxExecutionTime`）在省略 `kueue.x-k8s.io/max-exec-time-seconds` 时自动补齐默认值，并在 `CREATE`/`UPDATE` 时强制校验上限（禁止超出队列上限或非法值）；`tenant-policy` 在 Pod `UPDATE` 阶段锁定该标签不可变；
-   - `kueue.enabled=true` 时，`workload-queue-policy` 在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate` 及已启用集成的全部 6 种 Kubeflow Job、`TrainJob`、`RayJob`/`RayCluster`、`JobSet`、`LeaderWorkerSet`）的队列标签与 `spot -> ws-spot` 优先级约束。
+1. **队列、优先级绑定与最大执行时长**：加标签 `kueue.x-k8s.io/queue-name: reserved | ondemand | spot`。启用 Webhook（`webhook.enabled=true`）时，Webhook 直接从**本地内存投影缓存**读取物化后的 `Workspace.spec.compute`（零 APIServer GET 网络查询）：
+   - 未声明队列的根工作负载与独立 `Pod` 自动注入有效默认队列（显式 `defaultQueue`，否则按 `reserved -> ondemand -> spot` 自动回退至首个已启用队列）；若关闭 Webhook（仅启用 VAP），则不会自动注入缺省队列，租户必须显式标注 `kueue.x-k8s.io/queue-name`；
+   - 自动注入并**强制校验** `kueue.x-k8s.io/priority-class` 与队列严格绑定（`reserved -> ws-reserved`、`ondemand -> ws-ondemand`、`spot -> ws-spot`），Webhook 与 VAP（`tenant-policy` / `workload-queue-policy` / `devbox-hardening-policy`）在 `CREATE`/`UPDATE` 双层拒绝跨队列冒用与篡改，且对 `Deployment`/`StatefulSet`/`DaemonSet` 同步写入 PodTemplate；
+   - 按 `Workspace.spec.compute.{reserved,ondemand,spot}.maxExecutionTime`（回退 `compute.maxExecutionTime`）在省略 `kueue.x-k8s.io/max-exec-time-seconds` 时自动补齐默认值，并在 `CREATE`/`UPDATE` 时强制校验上限（禁止超出队列上限或非法值）；`tenant-policy` 在 Pod `UPDATE` 阶段锁定该标签与 `kueue.x-k8s.io/priority-class` 不可变；
+   - `kueue.enabled=true` 时，`workload-queue-policy` 在无 Webhook 时兜底校验根工作负载（含 `CronJob.spec.jobTemplate` 及已启用集成的全部 6 种 Kubeflow Job、`TrainJob`、`RayJob`/`RayCluster`、`JobSet`、`LeaderWorkerSet`）的队列标签、`kueue.x-k8s.io/priority-class` 匹配性与 `spot -> ws-spot` 优先级约束。
 2. **规格、多厂商 GPU、0-GPU 容器隔离与受控 MIG**：加标签 `workspace.scclabs.dev/instance-type: <it-name>`（仅支持 label；若物化后的 `Workspace.spec.compute.defaultInstanceType` 非空则可省略，否则 `Strict` 模式下必须显式指定）。Webhook（`/mutate-workspace-scclabs-dev-v1alpha1-workspace`、`/mutate-workload`（含 `deployments/scale`、`replicasets/scale`、`statefulsets/scale` 与 `leaderworkersets/scale`）与 `/mutate--v1-pod`（覆盖 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`））会自动：
    - **权威覆写**首个容器的 `requests`/`limits`（含 `cpu`/`memory`/GPU 扩展资源/`ephemeral-storage`），为非 sidecar InitContainer 补齐 CPU/内存，权威覆写 `nodeSelector` 冲突键并去重合并 `tolerations`；
    - **全容器 0-GPU 宿主机 GPU 逃逸隔离（S1）**：在所有模式（Strict / Optional / Adapter）下，对 Pod 内任意未声明正向 GPU 或受控 MIG 的 `Containers`、`InitContainers` 与 `EphemeralContainers` 无条件强制注入 `NVIDIA_VISIBLE_DEVICES=void`（并按多厂商加速卡表同步覆盖对应可见性变量），彻底杜绝副容器/临时容器读取镜像默认 `NVIDIA_VISIBLE_DEVICES=all` 窃取宿主机全卡；`tenant-policy` 允许显式 `NVIDIA_VISIBLE_DEVICES=void` 并封禁一切其他值与 `NVIDIA_MOUNT_DEVICES`；
@@ -16,7 +17,7 @@
    - **可选 `overlay-nri` `/dev/shm` 回填**：仅在 `integrations.overlayNRI.enabled=true` 时介入；
    - **可选 CSI 配置掩码（S4 加固）**：当开启 `integrations.juicefsMask.enabled=true` 或配置 `storage.csiConfigMasks` 时，`PodMutator` 剔除用户在掩码目标路径上的非平台卷挂载，并强制将只读掩码 `VolumeMount` 追加至 CSI PVC 挂载之后，防止挂载顺序覆盖绕过。
 3. **RDMA（S7 加固）**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与白名单 CNI 注解并签发 `security.workspace.scclabs.dev/cni-granted: "true"`；全面禁止 `spec.hostNetwork: true` 与手写 CNI 注解；`WorkloadMutator` 同步拦截 `deployments/scale`、`replicasets/scale`、`statefulsets/scale`（及 `leaderworkersets/scale`）防止准入后缩容至 1 副本绕过策略，属主链回溯每跳强制校验 `ownerRef.UID == obj.UID`。
-4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`，由 Helm 静态渲染）；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生工作负载手写 `resources`（受 `optionalGuardrails` 与 `Workspace.spec.quota` 约束）。
+4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`，由 Helm 静态渲染），并可通过 `Workspace.spec.compute.allowedPriorityClasses` 按需收窄单个 Workspace 允许选用的 `PriorityClass` 子集；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生工作负载手写 `resources`（受 `optionalGuardrails` 与 `Workspace.spec.quota` 约束）。
 5. **辅助服务与 `trusted-workload` 保护（S6）**：仅在 `CREATE` 且调用方位于 `trustedServiceAccountPrefixes` 时自动签发 `security.workspace.scclabs.dev/trusted-workload: "true"`，`UPDATE` 阶段严禁对存量租户工作负载隐式提权。
 
 ```yaml

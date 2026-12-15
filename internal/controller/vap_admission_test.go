@@ -761,6 +761,64 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		})
 		Expect(tenantCli.Create(ctx, poolTolBox)).To(Satisfy(apierrors.IsForbidden))
 
+		// Cross-queue kueue.x-k8s.io/priority-class spoofing rejected on DevBox.
+		spoofWPCBox := newDevBox("spoof-wpc-box", map[string]string{
+			"kueue.x-k8s.io/queue-name":     "ondemand",
+			"kueue.x-k8s.io/priority-class": "ws-reserved",
+			naming.LabelInstanceType:        "cpu-4c16g",
+		}, nil, map[string]any{"image": "ubuntu:24.04"})
+		Expect(tenantCli.Create(ctx, spoofWPCBox)).To(Satisfy(apierrors.IsForbidden))
+
+		spotSpoofWPCBox := newDevBox("spot-spoof-wpc-box", map[string]string{
+			"kueue.x-k8s.io/queue-name":     "spot",
+			"kueue.x-k8s.io/priority-class": "ws-ondemand",
+			naming.LabelInstanceType:        "cpu-4c16g",
+		}, nil, map[string]any{"image": "ubuntu:24.04"})
+		Expect(tenantCli.Create(ctx, spotSpoofWPCBox)).To(Satisfy(apierrors.IsForbidden))
+
+		// kueue.x-k8s.io/* in DevBox annotations is rejected.
+		kueueAnnBox := newDevBox("kueue-ann-box", baseLabels, map[string]string{
+			"kueue.x-k8s.io/priority-class": "ws-ondemand",
+		}, map[string]any{"image": "ubuntu:24.04"})
+		Expect(tenantCli.Create(ctx, kueueAnnBox)).To(Satisfy(apierrors.IsForbidden))
+
+		// Stripping kueue.x-k8s.io/priority-class on DevBox UPDATE without queue change is rejected.
+		stripWPCBox := okBox.DeepCopy()
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(okBox), stripWPCBox)).To(Succeed())
+		stripLabels := stripWPCBox.GetLabels()
+		delete(stripLabels, "kueue.x-k8s.io/priority-class")
+		stripWPCBox.SetLabels(stripLabels)
+		Expect(tenantCli.Update(ctx, stripWPCBox)).To(Satisfy(apierrors.IsForbidden))
+
+		// Disallowed DevBox spec.priorityClassName (system-* and queue-mismatched ws-*) rejected by VAP.
+		sysPrioBox := newDevBox("sys-prio-box", baseLabels, nil, map[string]any{
+			"image":             "ubuntu:24.04",
+			"priorityClassName": "system-cluster-critical",
+		})
+		Expect(tenantCli.Create(ctx, sysPrioBox)).To(Satisfy(apierrors.IsForbidden))
+
+		spotServingBox := newDevBox("spot-serving-box", map[string]string{
+			"kueue.x-k8s.io/queue-name":     "spot",
+			"kueue.x-k8s.io/priority-class": "ws-spot",
+			naming.LabelInstanceType:        "cpu-4c16g",
+		}, nil, map[string]any{
+			"image":             "ubuntu:24.04",
+			"priorityClassName": "ws-serving",
+		})
+		Expect(tenantCli.Create(ctx, spotServingBox)).To(Satisfy(apierrors.IsForbidden))
+
+		odSpotPrioBox := newDevBox("od-spot-prio-box", baseLabels, nil, map[string]any{
+			"image":             "ubuntu:24.04",
+			"priorityClassName": "ws-spot",
+		})
+		Expect(tenantCli.Create(ctx, odSpotPrioBox)).To(Satisfy(apierrors.IsForbidden))
+
+		okInteractiveBox := newDevBox("ok-interactive-box", baseLabels, nil, map[string]any{
+			"image":             "ubuntu:24.04",
+			"priorityClassName": "ws-interactive",
+		})
+		Expect(tenantCli.Create(ctx, okInteractiveBox)).To(Succeed())
+
 		// MIG/RDMA device resources in spec.resources rejected with Forbidden by devbox-hardening-policy.
 		optNS := &corev1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1516,6 +1574,88 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		addErr := tenantCli.Update(ctx, addLbl)
 		Expect(addErr).To(Satisfy(apierrors.IsForbidden))
 		Expect(addErr.Error()).To(ContainSubstring("tenant-policy"))
+	})
+
+	It("enforces kueue.x-k8s.io/priority-class queue binding and immutability on Pods and root Jobs via VAP", func() {
+		// 1. Pod CREATE spoofing ws-reserved on ondemand -> Forbidden by tenant-policy.
+		spoofPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-wpc-spoof-pod",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name":    "ondemand",
+					"kueue.x-k8s.io/managed":       "true",
+					naming.LabelKueuePriorityClass: naming.WorkloadPriorityReserved,
+					naming.LabelInstanceType:       "cpu-4c16g",
+				},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+			},
+		}
+		spoofErr := tenantCli.Create(ctx, spoofPod)
+		Expect(spoofErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(spoofErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// 2. Matching Pod CREATE succeeds; tenant UPDATE mutating/deleting priority-class is denied; kueue-system UPDATE succeeds.
+		okPod := spoofPod.DeepCopy()
+		okPod.Name = "vap-wpc-ok-pod"
+		okPod.Labels[naming.LabelKueuePriorityClass] = naming.WorkloadPriorityOnDemand
+		Expect(tenantCli.Create(ctx, okPod)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, okPod)) })
+
+		curPod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(okPod), curPod)).To(Succeed())
+		raiseWPC := curPod.DeepCopy()
+		raiseWPC.Labels[naming.LabelKueuePriorityClass] = naming.WorkloadPriorityReserved
+		Expect(tenantCli.Update(ctx, raiseWPC)).To(Satisfy(apierrors.IsForbidden))
+
+		stripWPC := curPod.DeepCopy()
+		delete(stripWPC.Labels, naming.LabelKueuePriorityClass)
+		Expect(tenantCli.Update(ctx, stripWPC)).To(Satisfy(apierrors.IsForbidden))
+
+		kueueUpdPod := curPod.DeepCopy()
+		kueueUpdPod.Spec.SchedulingGates = nil
+		Expect(kueueCli.Update(ctx, kueueUpdPod)).To(Succeed())
+
+		// 3. Root Job spoofing ws-reserved on ondemand -> Forbidden by workload-queue-policy.
+		spoofJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "vap-wpc-spoof-job",
+				Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name":    "ondemand",
+					naming.LabelKueuePriorityClass: naming.WorkloadPriorityReserved,
+				},
+			},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyNever,
+						Containers:    []corev1.Container{{Name: "c", Image: "ubuntu:24.04"}},
+					},
+				},
+			},
+		}
+		jobErr := tenantCli.Create(ctx, spoofJob)
+		Expect(jobErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(jobErr.Error()).To(ContainSubstring("workload-queue-policy"))
+
+		// 4. Valid Job CREATE succeeds; tenant UPDATE stripping kueue.x-k8s.io/priority-class is denied.
+		okJob := spoofJob.DeepCopy()
+		okJob.Name = "vap-wpc-ok-job"
+		okJob.Labels[naming.LabelKueuePriorityClass] = naming.WorkloadPriorityOnDemand
+		Expect(tenantCli.Create(ctx, okJob)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, okJob)) })
+
+		curJob := &batchv1.Job{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(okJob), curJob)).To(Succeed())
+		stripJob := curJob.DeepCopy()
+		delete(stripJob.Labels, naming.LabelKueuePriorityClass)
+		stripJobErr := tenantCli.Update(ctx, stripJob)
+		Expect(stripJobErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(stripJobErr.Error()).To(ContainSubstring("workload-queue-policy"))
 	})
 })
 

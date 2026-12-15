@@ -319,25 +319,27 @@ type containerPatchSnapshot struct {
 }
 
 type podSpecPatchSnapshot struct {
-	nodeSelector       map[string]string
-	hadPodResources    bool
-	hadPodClaims       bool
-	podResReq          corev1.ResourceList
-	podResLim          corev1.ResourceList
-	hadSecCtx          bool
-	hadSeccomp         bool
-	hadRuntimeClass    bool
-	origRuntimeClass   string
-	origPriorityClass  string
-	hadPriority        bool
-	origPriority       int32
-	tolLen             int
-	volLen             int
-	volHadSizeLimit    []bool
-	containers         []containerPatchSnapshot
-	initContainers     []containerPatchSnapshot
-	ephemeralMountsLen []int
-	ephemeralEnv       [][]corev1.EnvVar
+	nodeSelector         map[string]string
+	hadPodResources      bool
+	hadPodClaims         bool
+	podResReq            corev1.ResourceList
+	podResLim            corev1.ResourceList
+	hadSecCtx            bool
+	hadSeccomp           bool
+	hadRuntimeClass      bool
+	origRuntimeClass     string
+	origPriorityClass    string
+	hadPriority          bool
+	origPriority         int32
+	hadPreemptionPolicy  bool
+	origPreemptionPolicy corev1.PreemptionPolicy
+	tolLen               int
+	volLen               int
+	volHadSizeLimit      []bool
+	containers           []containerPatchSnapshot
+	initContainers       []containerPatchSnapshot
+	ephemeralMountsLen   []int
+	ephemeralEnv         [][]corev1.EnvVar
 }
 
 type podPatchSnapshot struct {
@@ -376,6 +378,10 @@ func snapshotPodSpec(ps *corev1.PodSpec) podSpecPatchSnapshot {
 	if ps.Priority != nil {
 		snap.hadPriority = true
 		snap.origPriority = *ps.Priority
+	}
+	if ps.PreemptionPolicy != nil {
+		snap.hadPreemptionPolicy = true
+		snap.origPreemptionPolicy = *ps.PreemptionPolicy
 	}
 	if len(ps.Volumes) > 0 {
 		snap.volHadSizeLimit = make([]bool, len(ps.Volumes))
@@ -475,6 +481,24 @@ func appendPodSpecScalarPatches(ops *[]jsonpatch.JsonPatchOperation, basePath st
 		})
 	}
 
+	appendPodSpecPriorityPatches(ops, basePath, orig, ps)
+
+	if !orig.hadSecCtx && ps.SecurityContext != nil {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpAdd,
+			Path:      basePath + "/securityContext",
+			Value:     ps.SecurityContext,
+		})
+	} else if orig.hadSecCtx && !orig.hadSeccomp && ps.SecurityContext != nil && ps.SecurityContext.SeccompProfile != nil {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpAdd,
+			Path:      basePath + "/securityContext/seccompProfile",
+			Value:     ps.SecurityContext.SeccompProfile,
+		})
+	}
+}
+
+func appendPodSpecPriorityPatches(ops *[]jsonpatch.JsonPatchOperation, basePath string, orig *podSpecPatchSnapshot, ps *corev1.PodSpec) {
 	if ps.PriorityClassName != orig.origPriorityClass {
 		op := patchOpAdd
 		if orig.origPriorityClass != "" {
@@ -504,17 +528,20 @@ func appendPodSpecScalarPatches(ops *[]jsonpatch.JsonPatchOperation, basePath st
 		})
 	}
 
-	if !orig.hadSecCtx && ps.SecurityContext != nil {
+	if orig.hadPreemptionPolicy && ps.PreemptionPolicy == nil {
 		*ops = append(*ops, jsonpatch.JsonPatchOperation{
-			Operation: patchOpAdd,
-			Path:      basePath + "/securityContext",
-			Value:     ps.SecurityContext,
+			Operation: patchOpRemove,
+			Path:      basePath + "/preemptionPolicy",
 		})
-	} else if orig.hadSecCtx && !orig.hadSeccomp && ps.SecurityContext != nil && ps.SecurityContext.SeccompProfile != nil {
+	} else if ps.PreemptionPolicy != nil && (!orig.hadPreemptionPolicy || *ps.PreemptionPolicy != orig.origPreemptionPolicy) {
+		op := patchOpAdd
+		if orig.hadPreemptionPolicy {
+			op = patchOpReplace
+		}
 		*ops = append(*ops, jsonpatch.JsonPatchOperation{
-			Operation: patchOpAdd,
-			Path:      basePath + "/securityContext/seccompProfile",
-			Value:     ps.SecurityContext.SeccompProfile,
+			Operation: op,
+			Path:      basePath + "/preemptionPolicy",
+			Value:     string(*ps.PreemptionPolicy),
 		})
 	}
 }

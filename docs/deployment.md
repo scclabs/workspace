@@ -5,7 +5,7 @@
 | 依赖 | 要求 | 缺失时 |
 | --- | --- | --- |
 | Kubernetes | 1.30+（`ValidatingAdmissionPolicy`、`MutatingWebhookConfiguration` CEL `matchConditions`、`apps.kubernetes.io/pod-index`） | VAP / Webhook 过滤或 StatefulSet 自动分片无法使用 |
-| Kueue | `v1beta2` API（支持 `Topology`、`Cohort`、Fair Sharing、`max-exec-time-seconds`） | 跳过队列/Flavor/Cohort/Topology，`QueuesProjected=True (KueueNotInstalled)` |
+| Kueue | v0.15+（推荐 v0.16+，验证基线 v0.18.1，仅支持 `kueue.x-k8s.io/v1beta2` API，支持 `Topology`、`Cohort`、Fair Sharing、`WorkloadPriorityClass`、`max-exec-time-seconds`） | 跳过队列/Flavor/Cohort/Topology，`QueuesProjected=True (KueueNotInstalled)` |
 | Cilium | 可选，安装 `CiliumNetworkPolicy` CRD | 只渲染双栈 L3/L4 `NetworkPolicy`；`egressAllowDomains` 不生效，条件降级为 `DegradedNoCilium` |
 | MultiNetworkPolicy | 可选，安装 `k8s.cni.cncf.io/v1beta1` `MultiNetworkPolicy` CRD 与 `multi-networkpolicy-nftables` | 跳过 RoCE 辅网卡软隔离投影，仅生效主网卡隔离 |
 | cert-manager | 可选，`webhook.enabled=true` 时需要（或自备 `webhook.caBundle`） | Chart 渲染失败并给出提示 |

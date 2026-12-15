@@ -270,6 +270,15 @@ type WorkspaceComputeSpec struct {
 	// +kubebuilder:validation:Maximum=2592000
 	// +optional
 	DefaultJobTTLSecondsAfterFinished *int32 `json:"defaultJobTTLSecondsAfterFinished,omitempty"`
+	// allowedPriorityClasses optionally restricts which Kubernetes Pod PriorityClasses
+	// workloads in this workspace may select (subset of ws-serving, ws-interactive,
+	// ws-batch, ws-spot). Empty (default) allows all four platform PriorityClasses
+	// subject to queue rules (spot always requires ws-spot).
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:items:Enum=ws-serving;ws-interactive;ws-batch;ws-spot
+	// +optional
+	AllowedPriorityClasses []string `json:"allowedPriorityClasses,omitempty"`
 }
 
 // EgressMode controls outbound traffic from workspace pods.

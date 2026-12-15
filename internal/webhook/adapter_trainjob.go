@@ -256,14 +256,19 @@ func validateTrainJobOverridesAndPatches(
 			return err
 		}
 		if valOpts.kueueEnabled && !isKueueCaller {
+			queue := effectiveQueue
+			if q := ov.Metadata.Labels[labelKueueQueueName]; q != "" {
+				queue = q
+			}
+			if queue == "" && nsInfo != nil && nsInfo.queueManaged {
+				queue = nsInfo.defaultQueue
+			}
+			if rawWPC := ov.Metadata.Labels[naming.LabelKueuePriorityClass]; rawWPC != "" {
+				if err := validateWorkloadPriorityClassForQueue(queue, rawWPC); err != nil {
+					return err
+				}
+			}
 			if raw, exists := ov.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds]; exists {
-				queue := effectiveQueue
-				if q := ov.Metadata.Labels[labelKueueQueueName]; q != "" {
-					queue = q
-				}
-				if queue == "" && nsInfo != nil {
-					queue = nsInfo.defaultQueue
-				}
 				ceilingSecs, _ := nsInfo.maxExecTimeForQueue(queue)
 				if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
 					return err
@@ -290,7 +295,7 @@ func validateTrainJobOverridesAndPatches(
 		if err := rejectOptionalUnauthorizedDevices(&ps, configuredRDMA); err != nil {
 			return err
 		}
-		if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &ps, false, false); err != nil {
+		if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, nil, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
 			return err
 		}
 		if err := validatePodSecretAndEnvRefs(ctx, metaReader, catReader, apiReader, namespace, &ps, cfg); err != nil {
@@ -349,7 +354,7 @@ func validateRuntimePatchMap(
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) error {
-	if err := validateRuntimePatchScalarFields(m, curPath, effectiveQueue, valOpts.kueueEnabled); err != nil {
+	if err := validateRuntimePatchScalarFields(m, curPath, effectiveQueue, valOpts); err != nil {
 		return err
 	}
 	if err := validateRuntimePatchMetaMaps(m, curPath, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
@@ -358,7 +363,7 @@ func validateRuntimePatchMap(
 	return validateRuntimePatchNestedFields(ctx, secVal, m, curPath, valOpts, cfg)
 }
 
-func validateRuntimePatchScalarFields(m map[string]any, curPath, effectiveQueue string, kueueEnabled bool) error {
+func validateRuntimePatchScalarFields(m map[string]any, curPath, effectiveQueue string, valOpts tenantPodValidateOpts) error {
 	if err := validateRuntimePatchBoolAndStringScalars(m, curPath); err != nil {
 		return err
 	}
@@ -375,11 +380,11 @@ func validateRuntimePatchScalarFields(m map[string]any, curPath, effectiveQueue 
 	}
 	if rawPrio, ok := m["priorityClassName"]; ok {
 		if prio, isStr := rawPrio.(string); isStr && prio != "" {
-			if err := validateTenantPriorityClass(prio, kueueEnabled); err != nil {
+			if err := validateTenantPriorityClassWithAllowed(prio, valOpts.kueueEnabled, valOpts.allowedPriorityClasses); err != nil {
 				return err
 			}
 			ps := corev1.PodSpec{PriorityClassName: prio}
-			if _, err := alignQueuePriorityAndLabels(effectiveQueue, nil, &ps, false, false); err != nil {
+			if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, nil, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
 				return err
 			}
 		}

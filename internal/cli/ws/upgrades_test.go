@@ -53,13 +53,14 @@ import (
 var fixedNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
 var testDynamicListKinds = map[schema.GroupVersionResource]string{
-	kueue.GroupVersion.WithResource("localqueues"):         "LocalQueueList",
-	kueue.GroupVersion.WithResource("clusterqueues"):       "ClusterQueueList",
-	{Group: "", Version: "v1", Resource: "pods"}:           "PodList",
-	{Group: "", Version: "v1", Resource: "services"}:       "ServiceList",
-	{Group: "", Version: "v1", Resource: "configmaps"}:     "ConfigMapList",
-	{Group: "example.io", Version: "v1", Resource: "foos"}: "FooList",
-	v1.GroupVersion.WithResource("workspaces"):             "WorkspaceList",
+	kueue.GroupVersion.WithResource("localqueues"):             "LocalQueueList",
+	kueue.GroupVersion.WithResource("clusterqueues"):           "ClusterQueueList",
+	kueue.GroupVersion.WithResource("workloadpriorityclasses"): "WorkloadPriorityClassList",
+	{Group: "", Version: "v1", Resource: "pods"}:               "PodList",
+	{Group: "", Version: "v1", Resource: "services"}:           "ServiceList",
+	{Group: "", Version: "v1", Resource: "configmaps"}:         "ConfigMapList",
+	{Group: "example.io", Version: "v1", Resource: "foos"}:     "FooList",
+	v1.GroupVersion.WithResource("workspaces"):                 "WorkspaceList",
 }
 
 func newFullTestService(
@@ -1477,6 +1478,87 @@ func TestDoctorOptionalIntegrationsSkipAndWarn(t *testing.T) {
 	for _, want := range []string{"[WARN] kueue-v1beta2", "[WARN] cilium-cni", "[WARN] multus-multinetworkpolicy"} {
 		if !strings.Contains(outWarn.String(), want) {
 			t.Fatalf("expected %q in output:\n%s", want, outWarn.String())
+		}
+	}
+	if !strings.Contains(outWarn.String(), "Kueue v0.15+") {
+		t.Fatalf("expected Kueue v0.15+ guidance in doctor output:\n%s", outWarn.String())
+	}
+}
+
+func TestDoctorKueueWorkloadPriorityClassesCheck(t *testing.T) {
+	ctx := context.Background()
+	readyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "workspace-controller-manager-0",
+			Namespace: platform.DefaultNamespace,
+			Labels:    map[string]string{"control-plane": "controller-manager"},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	makeWPC := func(name string, val int64) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": kueue.GroupVersion.String(),
+			"kind":       "WorkloadPriorityClass",
+			"metadata":   map[string]any{"name": name},
+			"value":      val,
+		}}
+	}
+	resourcesWithOpt := fullDiscoveryResources()
+	for i := range resourcesWithOpt {
+		if resourcesWithOpt[i].GroupVersion == kueue.GroupVersion.String() {
+			resourcesWithOpt[i].APIResources = append(resourcesWithOpt[i].APIResources,
+				metav1.APIResource{Name: "topologies", Kind: "Topology"},
+				metav1.APIResource{Name: "workloads", Kind: "Workload"},
+				metav1.APIResource{Name: "workloadpriorityclasses", Kind: "WorkloadPriorityClass"},
+			)
+		}
+	}
+
+	// 1. All 3 platform WorkloadPriorityClasses present with expected values -> PASS.
+	svcPass, kubePass, _, _, outPass, _ := newFullTestService(t,
+		[]runtime.Object{readyPod},
+		[]runtime.Object{
+			makeWPC(naming.WorkloadPriorityReserved, int64(naming.WorkloadPriorityReservedValue)),
+			makeWPC(naming.WorkloadPriorityOnDemand, int64(naming.WorkloadPriorityOnDemandValue)),
+			makeWPC(naming.WorkloadPrioritySpot, int64(naming.WorkloadPrioritySpotValue)),
+		},
+	)
+	kubePass.Discovery().(*fakediscovery.FakeDiscovery).Resources = resourcesWithOpt
+	if err := svcPass.Doctor(ctx, DoctorOptions{}); err != nil {
+		t.Fatalf("unexpected doctor error: %v\n%s", err, outPass.String())
+	}
+	for _, want := range []string{
+		"[PASS] kueue-v1beta2",
+		"optional: Topology, Workload, WorkloadPriorityClass",
+		"[PASS] kueue-workload-priority-classes",
+	} {
+		if !strings.Contains(outPass.String(), want) {
+			t.Fatalf("expected %q in output:\n%s", want, outPass.String())
+		}
+	}
+
+	// 2. Drifted value + missing ws-spot -> WARN with exact details.
+	svcDrift, kubeDrift, _, _, outDrift, _ := newFullTestService(t,
+		[]runtime.Object{readyPod},
+		[]runtime.Object{
+			makeWPC(naming.WorkloadPriorityReserved, 999),
+			makeWPC(naming.WorkloadPriorityOnDemand, int64(naming.WorkloadPriorityOnDemandValue)),
+		},
+	)
+	kubeDrift.Discovery().(*fakediscovery.FakeDiscovery).Resources = resourcesWithOpt
+	if err := svcDrift.Doctor(ctx, DoctorOptions{}); err != nil {
+		t.Fatalf("unexpected doctor error: %v\n%s", err, outDrift.String())
+	}
+	for _, want := range []string{
+		"[WARN] kueue-workload-priority-classes",
+		"ws-reserved value=999 (want 10000)",
+		"ws-spot missing",
+	} {
+		if !strings.Contains(outDrift.String(), want) {
+			t.Fatalf("expected %q in drift output:\n%s", want, outDrift.String())
 		}
 	}
 }

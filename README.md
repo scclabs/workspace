@@ -23,7 +23,7 @@
 
 ## 快速开始
 
-前置条件：Kubernetes 1.30+；启用队列调度需 Kueue `v1beta2`（缺失时自动跳过队列投影），启用 Webhook 需 `cert-manager` 或提供 `webhook.caBundle`，可选 Cilium 与 Prometheus Operator。
+前置条件：Kubernetes 1.30+；启用队列调度需 Kueue v0.15+（推荐 v0.16+，验证基线 v0.18.1，仅支持 `kueue.x-k8s.io/v1beta2`，缺失时自动跳过队列投影），启用 Webhook 需 `cert-manager` 或提供 `webhook.caBundle`，可选 Cilium 与 Prometheus Operator。
 
 ```bash
 # 核心多租户 GPU/AI 部署（外部/兄弟集成全部默认关闭，零外部耦合）

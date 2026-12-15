@@ -55,9 +55,10 @@ func fullDefaults(t *testing.T) *v1.WorkspaceTemplateDefaults {
 			},
 		},
 		Compute: &v1.WorkspaceComputeSpec{
-			DefaultQueue:       "reserved",
-			InstanceTypePolicy: v1.InstanceTypePolicyStrict,
-			MaxExecutionTime:   ptrDuration(72 * time.Hour),
+			DefaultQueue:           "reserved",
+			InstanceTypePolicy:     v1.InstanceTypePolicyStrict,
+			MaxExecutionTime:       ptrDuration(72 * time.Hour),
+			AllowedPriorityClasses: []string{"ws-batch", "ws-spot"},
 			Reserved: &v1.WorkspaceReservedQueueSpec{
 				Enabled: new(true),
 				Quotas: []v1.WorkspaceReservedQuota{
@@ -118,6 +119,9 @@ func TestMergeInheritsUnsetWorkspaceFields(t *testing.T) {
 
 	if got.Network.EgressMode != v1.EgressModeAllowlist {
 		t.Errorf("EgressMode = %q, want Allowlist", got.Network.EgressMode)
+	}
+	if len(got.Compute.AllowedPriorityClasses) != 2 || got.Compute.AllowedPriorityClasses[0] != "ws-batch" || got.Compute.AllowedPriorityClasses[1] != "ws-spot" {
+		t.Errorf("AllowedPriorityClasses = %v, want [ws-batch ws-spot]", got.Compute.AllowedPriorityClasses)
 	}
 	if !equality.Semantic.DeepEqual(got.Network.EgressAllowDomains, []string{"pypi.org", "huggingface.co"}) {
 		t.Errorf("EgressAllowDomains = %v", got.Network.EgressAllowDomains)

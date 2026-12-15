@@ -182,6 +182,7 @@ func TestBuildManagerCacheOptions(t *testing.T) {
 		kueue.CohortGVK,
 		kueue.ResourceFlavorGVK,
 		kueue.TopologyGVK,
+		kueue.WorkloadPriorityClassGVK,
 	} {
 		bo, ok := gvkOpts[gvk]
 		if !ok {

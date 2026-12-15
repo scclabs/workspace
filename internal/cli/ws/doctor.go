@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/capacity"
@@ -285,7 +286,7 @@ func (s *Service) runClusterDoctor(ctx context.Context) *DoctorReport {
 	s.checkValidatingAdmissionPolicies(ctx, report)
 	cfg := s.checkPlatformConfig(ctx, report)
 	snap := s.collectClusterDoctorSnapshot(ctx)
-	s.checkKueueAPI(cfg, caps, snap, report)
+	s.checkKueueAPI(ctx, cfg, caps, snap, report)
 	s.checkCiliumAPI(cfg, report)
 	s.checkMultiNetworkPolicyAPI(cfg, report)
 	s.checkGatewayAPI(cfg, report)
@@ -661,7 +662,7 @@ func isGatewayEnabledInConfig(cfg *platform.Config) bool {
 	return cfg.Integrations.GatewayAPI || cfg.Gateway.Enabled()
 }
 
-func (s *Service) checkKueueAPI(cfg *platform.Config, caps clusterCapabilities, snap *clusterDoctorSnapshot, report *DoctorReport) {
+func (s *Service) checkKueueAPI(ctx context.Context, cfg *platform.Config, caps clusterCapabilities, snap *clusterDoctorSnapshot, report *DoctorReport) {
 	gv := kueue.GroupVersion.String()
 	names, kinds, err := s.discoverResources(gv)
 	if err != nil {
@@ -672,7 +673,7 @@ func (s *Service) checkKueueAPI(cfg *platform.Config, caps clusterCapabilities, 
 		}
 		report.add("kueue-v1beta2", SeverityWarn,
 			fmt.Sprintf("Kueue %s APIs not available", gv),
-			"Install Kueue v0.11+ (v1beta2) for GPU queue scheduling, or disable Kueue with --enable-kueue=false")
+			"Install Kueue v0.15+ (v0.16+ recommended, serving kueue.x-k8s.io/v1beta2) for GPU queue scheduling, or disable Kueue with --enable-kueue=false")
 		return
 	}
 	required := []struct{ kind, plural string }{
@@ -690,11 +691,76 @@ func (s *Service) checkKueueAPI(cfg *platform.Config, caps clusterCapabilities, 
 	if len(missing) > 0 {
 		report.add("kueue-v1beta2", SeverityWarn,
 			fmt.Sprintf("Kueue %s missing resource(s): %s", gv, strings.Join(missing, ", ")),
-			"Ensure Kueue v1beta2 CRDs are fully installed and served")
+			"Ensure Kueue v0.15+ (v1beta2) CRDs are fully installed and served")
 		return
 	}
-	report.add("kueue-v1beta2", SeverityPass,
-		fmt.Sprintf("Kueue %s APIs available (ResourceFlavor, ClusterQueue, LocalQueue, Cohort)", gv), "")
+	optional := []struct{ kind, plural string }{
+		{"Topology", "topologies"},
+		{"Workload", "workloads"},
+		{"WorkloadPriorityClass", "workloadpriorityclasses"},
+	}
+	var optAvailable []string
+	for _, o := range optional {
+		if kinds[o.kind] || names[o.plural] {
+			optAvailable = append(optAvailable, o.kind)
+		}
+	}
+	msg := fmt.Sprintf("Kueue %s APIs available (ResourceFlavor, ClusterQueue, LocalQueue, Cohort)", gv)
+	if len(optAvailable) > 0 {
+		msg += fmt.Sprintf("; optional: %s", strings.Join(optAvailable, ", "))
+	}
+	report.add("kueue-v1beta2", SeverityPass, msg, "")
+
+	if kinds["WorkloadPriorityClass"] || names["workloadpriorityclasses"] {
+		s.checkKueueWorkloadPriorityClasses(ctx, report)
+	}
+}
+
+func (s *Service) checkKueueWorkloadPriorityClasses(ctx context.Context, report *DoctorReport) {
+	if s.Clients == nil || s.Clients.Dynamic == nil {
+		return
+	}
+	expected := []struct {
+		name  string
+		value int64
+	}{
+		{naming.WorkloadPriorityReserved, int64(naming.WorkloadPriorityReservedValue)},
+		{naming.WorkloadPriorityOnDemand, int64(naming.WorkloadPriorityOnDemandValue)},
+		{naming.WorkloadPrioritySpot, int64(naming.WorkloadPrioritySpotValue)},
+	}
+	wpcGVR := kueue.GroupVersion.WithResource("workloadpriorityclasses")
+	var problems []string
+	for _, want := range expected {
+		obj, err := s.Clients.Dynamic.Resource(wpcGVR).Get(ctx, want.name, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsForbidden(err) {
+				report.add("kueue-workload-priority-classes", SeveritySkip,
+					"cannot inspect Kueue WorkloadPriorityClasses (RBAC forbidden)", "")
+				return
+			}
+			if apierrors.IsNotFound(err) {
+				problems = append(problems, fmt.Sprintf("%s missing", want.name))
+				continue
+			}
+			problems = append(problems, fmt.Sprintf("%s error: %v", want.name, err))
+			continue
+		}
+		gotVal, found, _ := unstructured.NestedInt64(obj.Object, "value")
+		if !found || gotVal != want.value {
+			problems = append(problems, fmt.Sprintf("%s value=%d (want %d)", want.name, gotVal, want.value))
+		}
+	}
+	if len(problems) > 0 {
+		report.add("kueue-workload-priority-classes", SeverityWarn,
+			fmt.Sprintf("Kueue platform WorkloadPriorityClass drift: %s", strings.Join(problems, "; ")),
+			"Ensure global/shard-0 CohortProjectionReconciler is running with Kueue v1beta2 enabled")
+		return
+	}
+	report.add("kueue-workload-priority-classes", SeverityPass,
+		fmt.Sprintf("Kueue platform WorkloadPriorityClasses ready (%s=%d, %s=%d, %s=%d)",
+			naming.WorkloadPriorityReserved, naming.WorkloadPriorityReservedValue,
+			naming.WorkloadPriorityOnDemand, naming.WorkloadPriorityOnDemandValue,
+			naming.WorkloadPrioritySpot, naming.WorkloadPrioritySpotValue), "")
 }
 
 func (s *Service) checkCiliumAPI(cfg *platform.Config, report *DoctorReport) {
