@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/internal/template"
 	"github.com/scclabs/workspace/pkg/instancetype"
@@ -1868,6 +1869,9 @@ type admissionNamespaceInfo struct {
 	// allowedPriorityClasses optionally restricts Kubernetes Pod PriorityClasses
 	// selectable in this Workspace (empty allows all four platform PriorityClasses).
 	allowedPriorityClasses []string
+	// enabledQueues lists the Kueue LocalQueue names enabled on this Workspace
+	// (subset of reserved, ondemand, spot). Empty when no Workspace CR is present.
+	enabledQueues []string
 }
 
 // lookupNamespaceAdmission resolves admission defaults from the target Namespace
@@ -1919,7 +1923,11 @@ func lookupNamespaceAdmission(
 		}
 		if effectiveSpec.Compute != nil {
 			info.queueManaged = true
-			applyWorkspaceAdmissionConfig(info, effectiveSpec.Compute, ws.Status.LocalQueue)
+			var computeCfg platform.ComputeConfig
+			if cfg != nil {
+				computeCfg = cfg.Compute
+			}
+			applyWorkspaceAdmissionConfig(info, effectiveSpec.Compute, ws.Status.LocalQueue, computeCfg)
 		} else if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
 			info.queueManaged = true
 			info.defaultQueue = q
@@ -1945,7 +1953,17 @@ func lookupNamespaceAdmission(
 	return info, false, nil
 }
 
-func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, compute *v1.WorkspaceComputeSpec, statusLocalQueue string) {
+func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, compute *v1.WorkspaceComputeSpec, statusLocalQueue string, computeCfg platform.ComputeConfig) {
+	effWS := &v1.Workspace{Spec: v1.WorkspaceSpec{Compute: compute}}
+	if capacity.EffectiveReservedEnabled(effWS, computeCfg) {
+		info.enabledQueues = append(info.enabledQueues, naming.ReservedQueueName)
+	}
+	if capacity.EffectiveOnDemandEnabled(effWS, computeCfg) {
+		info.enabledQueues = append(info.enabledQueues, naming.OndemandQueueName)
+	}
+	if capacity.EffectiveSpotEnabled(effWS, computeCfg) {
+		info.enabledQueues = append(info.enabledQueues, naming.SpotQueueName)
+	}
 	if info.instanceTypePolicy == "" && compute.InstanceTypePolicy != "" {
 		info.instanceTypePolicy = string(compute.InstanceTypePolicy)
 	}
@@ -2177,6 +2195,34 @@ func alignPodWorkloadPriorityClass(
 	return true, nil
 }
 
+func resolveAndValidatePodQueue(
+	mutated *corev1.Pod,
+	nsInfo *admissionNamespaceInfo,
+	hasSuspendedParent, queueGoverned, isKueueCaller bool,
+) (string, bool, error) {
+	changed := false
+	if !hasSuspendedParent && queueGoverned && mutated.Labels[labelKueueQueueName] == "" {
+		if mutated.Labels == nil {
+			mutated.Labels = map[string]string{}
+		}
+		mutated.Labels[labelKueueQueueName] = nsInfo.defaultQueue
+		changed = true
+	}
+	effectiveQueue := mutated.Labels[labelKueueQueueName]
+	if effectiveQueue == "" {
+		effectiveQueue = mutated.Labels[labelKueueLocalQueueName]
+	}
+	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
+		effectiveQueue = naming.SpotQueueName
+	}
+	if !hasSuspendedParent && queueGoverned && !isKueueCaller {
+		if err := validateEnabledQueueName(effectiveQueue, nsInfo.enabledQueues); err != nil {
+			return "", false, err
+		}
+	}
+	return effectiveQueue, changed, nil
+}
+
 // applyPodQueueAlignment defaults the Kueue queue and max execution time on
 // standalone/leaf-queued Pods (including DevBox workload Pods) and aligns
 // queue-class, WorkloadPriorityClass, and priorityClassName.
@@ -2191,22 +2237,11 @@ func (m *PodMutator) applyPodQueueAlignment(
 	if !m.KueueEnabled || !nsInfo.queueManaged {
 		return false, nil
 	}
-	changed := false
 	hasSuspendedParent := hasKueueSuspendedParent(mutated.OwnerReferences)
 	queueGoverned := !trusted || devBoxOwned
-	if !hasSuspendedParent && queueGoverned && mutated.Labels[labelKueueQueueName] == "" {
-		if mutated.Labels == nil {
-			mutated.Labels = map[string]string{}
-		}
-		mutated.Labels[labelKueueQueueName] = nsInfo.defaultQueue
-		changed = true
-	}
-	effectiveQueue := mutated.Labels[labelKueueQueueName]
-	if effectiveQueue == "" {
-		effectiveQueue = mutated.Labels[labelKueueLocalQueueName]
-	}
-	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
-		effectiveQueue = naming.SpotQueueName
+	effectiveQueue, changed, err := resolveAndValidatePodQueue(mutated, nsInfo, hasSuspendedParent, queueGoverned, isKueueCaller)
+	if err != nil {
+		return false, err
 	}
 	wpcChanged, err := alignPodWorkloadPriorityClass(mutated, effectiveQueue, hasSuspendedParent, queueGoverned, isKueueCaller)
 	if err != nil {
@@ -2344,6 +2379,24 @@ func defaultWorkloadPriorityClassForQueue(queueName string) string {
 	default:
 		return ""
 	}
+}
+
+// validateEnabledQueueName rejects explicit kueue.x-k8s.io/queue-name values that
+// are not enabled on the target Workspace, giving immediate admission feedback
+// instead of leaving Pods permanently SchedulingGated in Kueue.
+func validateEnabledQueueName(queueName string, enabledQueues []string) error {
+	queueName = strings.TrimSpace(queueName)
+	if queueName == "" || len(enabledQueues) == 0 {
+		return nil
+	}
+	if slices.Contains(enabledQueues, queueName) {
+		return nil
+	}
+	return denyErr(
+		reasonQueuePolicy,
+		"queue %q is not enabled in this Workspace (enabled queues: %s)",
+		queueName, strings.Join(enabledQueues, ", "),
+	)
 }
 
 // validateWorkloadPriorityClassForQueue rejects tenant kueue.x-k8s.io/priority-class

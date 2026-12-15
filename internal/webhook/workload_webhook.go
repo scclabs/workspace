@@ -678,6 +678,22 @@ func (m *WorkloadMutator) prepareTopLevelQueue(
 		return "", false, err
 	}
 	effectiveQueue := workloadEffectiveQueueEnv(env, cronMeta)
+	if !trusted && !isKueueCaller && len(nsInfo.enabledQueues) > 0 {
+		queueUnchanged := req.Operation == admissionv1.Update && oldEnv != nil &&
+			workloadEffectiveQueueEnv(oldEnv, oldCronMeta) == effectiveQueue
+		if !queueUnchanged {
+			if err := validateEnabledQueueName(effectiveQueue, nsInfo.enabledQueues); err != nil {
+				return "", false, err
+			}
+		}
+		if env.Kind == kindCronJob && cronMeta != nil {
+			if topQ := strings.TrimSpace(env.Metadata.Labels[labelKueueQueueName]); topQ != "" && topQ != effectiveQueue {
+				if err := validateEnabledQueueName(topQ, nsInfo.enabledQueues); err != nil {
+					return "", false, err
+				}
+			}
+		}
+	}
 	injectQueueDefaults := effectiveQueue != "" && req.Operation != admissionv1.Update
 	if err := m.applyWorkloadPriorityClass(
 		req, env, cronMeta, effectiveQueue, trusted, isKueueCaller, cfg,

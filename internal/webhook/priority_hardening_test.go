@@ -616,3 +616,111 @@ func TestWorkspaceAllowedPriorityClassesEnforcement(t *testing.T) {
 		t.Fatal("expected spot Pod denied when ws-spot is excluded from Workspace allowedPriorityClasses")
 	}
 }
+
+func TestEnabledQueueNameEnforcement(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-queues",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-queues",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+				naming.LabelQueueManaged:       "true",
+			},
+		},
+	}
+	// Workspace enables ondemand + spot only; reserved is explicitly disabled.
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-queues"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				InstanceTypePolicy: v1.InstanceTypePolicyOptional,
+				DefaultQueue:       naming.OndemandQueueName,
+				Reserved:           &v1.WorkspaceReservedQueueSpec{Enabled: new(false)},
+				OnDemand:           &v1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+				Spot:               &v1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws).Build()
+	cfg := newPlatformLoaderForTest(t, s, "integrations:\n  devbox: true\n")
+	podMut := &PodMutator{
+		Client:              c,
+		CatalogReader:       c,
+		Decoder:             admission.NewDecoder(s),
+		Config:              cfg,
+		KueueEnabled:        true,
+		EnabledIntegrations: map[string]bool{"devbox": true},
+	}
+	wlMut := &WorkloadMutator{
+		Client:              c,
+		CatalogReader:       c,
+		Config:              cfg,
+		KueueEnabled:        true,
+		EnabledIntegrations: map[string]bool{"devbox": true},
+	}
+
+	makeDevBox := func(queue string) map[string]any {
+		return map[string]any{
+			"apiVersion": "devbox.scclabs.dev/v1alpha1",
+			"kind":       "DevBox",
+			"metadata": map[string]any{
+				"name":      "db-q",
+				"namespace": "team-queues",
+				"labels":    map[string]any{labelKueueQueueName: queue},
+			},
+			"spec": map[string]any{"image": "ubuntu:24.04"},
+		}
+	}
+
+	// 1. Disabled queue ("reserved") and nonexistent queue ("bogus") on DevBox CREATE -> denied.
+	for _, badQ := range []string{naming.ReservedQueueName, "nonexistent-q"} {
+		resp := admitWorkloadReq(t, wlMut, admissionv1.Create, "alice", makeDevBox(badQ), nil)
+		if resp.Allowed {
+			t.Fatalf("expected DevBox targeting %q to be denied", badQ)
+		}
+		if resp.Result == nil || !strings.Contains(resp.Result.Message, "is not enabled in this Workspace") {
+			t.Fatalf("unexpected denial message for %q: %+v", badQ, resp.Result)
+		}
+	}
+
+	// 2. Enabled queues ("ondemand", "spot") on DevBox CREATE -> allowed.
+	for _, goodQ := range []string{naming.OndemandQueueName, naming.SpotQueueName} {
+		resp := admitWorkloadReq(t, wlMut, admissionv1.Create, "alice", makeDevBox(goodQ), nil)
+		if !resp.Allowed {
+			t.Fatalf("expected DevBox targeting enabled queue %q to be allowed, got %+v", goodQ, resp.Result)
+		}
+	}
+
+	// 3. Existing DevBox with unchanged disabled queue on UPDATE remains editable (e.g. stop).
+	existingReserved := makeDevBox(naming.ReservedQueueName)
+	if resp := admitWorkloadReq(t, wlMut, admissionv1.Update, "alice", existingReserved, existingReserved); !resp.Allowed {
+		t.Fatalf("expected UPDATE keeping existing disabled queue to be allowed, got %+v", resp.Result)
+	}
+
+	// 4. Standalone Pod targeting disabled or nonexistent queue -> denied; enabled queue -> allowed.
+	for _, badQ := range []string{naming.ReservedQueueName, "nonexistent-q"} {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "p-badq",
+				Namespace: "team-queues",
+				Labels:    map[string]string{labelKueueQueueName: badQ},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}}},
+		}
+		if resp := admitPodCreate(t, podMut, "alice", p); resp.Allowed {
+			t.Fatalf("expected standalone Pod targeting %q to be denied", badQ)
+		}
+	}
+	goodPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "p-goodq",
+			Namespace: "team-queues",
+			Labels:    map[string]string{labelKueueQueueName: naming.SpotQueueName},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}}},
+	}
+	if resp := admitPodCreate(t, podMut, "alice", goodPod); !resp.Allowed {
+		t.Fatalf("expected standalone Pod targeting enabled spot queue to be allowed, got %+v", resp.Result)
+	}
+}
