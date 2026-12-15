@@ -2272,6 +2272,7 @@ func TestWorkloadMutator_ServingQueuePropagationAndMaxExecTime(t *testing.T) {
 			Compute: &v1.WorkspaceComputeSpec{
 				InstanceTypePolicy: v1.InstanceTypePolicyOptional,
 				DefaultQueue:       naming.OndemandQueueName,
+				Reserved:           &v1.WorkspaceReservedQueueSpec{Enabled: new(true)},
 				OnDemand: &v1.WorkspaceElasticQueueSpec{
 					MaxExecutionTime: &metav1.Duration{Duration: 86400 * time.Second},
 				},

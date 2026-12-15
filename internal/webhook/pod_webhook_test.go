@@ -1619,6 +1619,7 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 			Compute: &v1.WorkspaceComputeSpec{
 				DefaultQueue:        naming.OndemandQueueName,
 				DefaultInstanceType: "cpu-4c16g",
+				OnDemand:            &v1.WorkspaceElasticQueueSpec{Enabled: new(true)},
 			},
 		},
 	}
@@ -2217,6 +2218,7 @@ func TestPodMutatorDevBoxQueueInheritanceAndNonComputeBypass(t *testing.T) {
 		Spec: v1.WorkspaceSpec{
 			Compute: &v1.WorkspaceComputeSpec{
 				DefaultQueue: naming.OndemandQueueName,
+				Reserved:     &v1.WorkspaceReservedQueueSpec{Enabled: new(true)},
 				Spot: &v1.WorkspaceElasticQueueSpec{
 					Enabled:          new(true),
 					MaxExecutionTime: &metav1.Duration{Duration: 3600_000_000_000},

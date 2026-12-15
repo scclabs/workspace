@@ -1018,10 +1018,11 @@ func buildCiliumEgressDeny(
 	dnsNS := strings.TrimSpace(cfg.Network.DNSNamespace)
 	switch effectiveEgressMode(net) {
 	case v1.EgressModeDenyAll:
-		out = append(out,
-			map[string]any{keyToCIDRSet: []any{toCIDRRule("0.0.0.0/0", []string{nodeLocalDNSCIDR})}},
-			map[string]any{keyToCIDRSet: []any{toCIDRRule("::/0", nil)}},
-		)
+		// Split /0 into /1 halves per IP family rather than emitting 0.0.0.0/0 or ::/0:
+		// on IPv4-only Cilium clusters, toCIDRSet: [{cidr: "::/0"}] compiles to an
+		// unconditional reserved:world selector that shadows IPv4 except rules.
+		out = appendCiliumFamilyDeny(out, ciliumIPv4Halves, []netip.Prefix{netip.MustParsePrefix(nodeLocalDNSCIDR)})
+		out = appendCiliumFamilyDeny(out, ciliumIPv6Halves, nil)
 		out = appendCiliumCrossNamespaceDeny(out, []string{ns, dnsNS})
 	case v1.EgressModeAllowlist:
 		if isolateEastWest {
@@ -1075,6 +1076,44 @@ func appendCiliumCrossNamespaceDeny(out []any, keepNamespaces []string) []any {
 	})
 }
 
+var (
+	ciliumIPv4Halves = [2]netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/1"),
+		netip.MustParsePrefix("128.0.0.0/1"),
+	}
+	ciliumIPv6Halves = [2]netip.Prefix{
+		netip.MustParsePrefix("::/1"),
+		netip.MustParsePrefix("8000::/1"),
+	}
+)
+
+// appendCiliumFamilyDeny emits family-scoped /1 deny rules (0.0.0.0/1 + 128.0.0.0/1
+// or ::/1 + 8000::/1) minus any allowed sub-prefixes. Using /1 halves instead of /0
+// prevents Cilium from collapsing "::/0" (or "0.0.0.0/0") to the family-agnostic
+// reserved:world selector, which otherwise overrides every except entry in the other
+// address family on IPv4-only (or single-stack) Cilium clusters.
+func appendCiliumFamilyDeny(out []any, halves [2]netip.Prefix, allowed []netip.Prefix) []any {
+	var rules []any
+	for _, half := range halves {
+		covered := false
+		for _, p := range allowed {
+			if p.Addr().Is4() == half.Addr().Is4() && p.Bits() <= half.Bits() && p.Contains(half.Addr()) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		excepts := mergeAutoExcepts(half, nil, allowed)
+		rules = append(rules, toCIDRRule(half.String(), excepts))
+	}
+	if len(rules) == 0 {
+		return out
+	}
+	return append(out, map[string]any{keyToCIDRSet: rules})
+}
+
 func appendCiliumAllowlistCIDRDeny(
 	out []any,
 	net v1.WorkspaceNetworkSpec,
@@ -1125,17 +1164,11 @@ func appendCiliumAllowlistCIDRDeny(
 	}
 	if !allowAllV4 {
 		sortPrefixes(v4Allowed)
-		exceptV4 := mergeAutoExcepts(netip.MustParsePrefix("0.0.0.0/0"), nil, v4Allowed)
-		out = append(out, map[string]any{
-			keyToCIDRSet: []any{toCIDRRule("0.0.0.0/0", exceptV4)},
-		})
+		out = appendCiliumFamilyDeny(out, ciliumIPv4Halves, v4Allowed)
 	}
 	if !allowAllV6 {
 		sortPrefixes(v6Allowed)
-		exceptV6 := mergeAutoExcepts(netip.MustParsePrefix("::/0"), nil, v6Allowed)
-		out = append(out, map[string]any{
-			keyToCIDRSet: []any{toCIDRRule("::/0", exceptV6)},
-		})
+		out = appendCiliumFamilyDeny(out, ciliumIPv6Halves, v6Allowed)
 	}
 	return out
 }
