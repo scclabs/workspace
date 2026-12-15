@@ -63,7 +63,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `integrations.devbox.enabled` | `false` | 按需启用 DevBox 集成：渲染 `devbox-policy`/`devbox-hardening-policy`/`devbox-image-policy`、DevBox 聚合 RBAC、向受信任 SA/控制器命名空间加入 `devbox-system`、同步 `platform.config.integrations.devbox: true` 与 `--enabled-integrations` |
+| `integrations.devbox.enabled` | `false` | 按需启用 DevBox 集成：渲染 `devbox-policy`/`devbox-hardening-policy`/`devbox-image-policy`、DevBox 聚合 RBAC（含 `devboxcommits`/`devboxoperations`/`devboxtemplates`）、Webhook 对 `devboxes` 的只读权限、向受信任 SA/控制器命名空间加入 `devbox-system`、同步 `platform.config.integrations.devbox: true` 与 `--enabled-integrations`（若 DevBox 启用 `admissionPolicy.nri.enabled=true` 且集群开启 Kueue，需在 DevBox Chart `admissionPolicy.nri.exemptUsers` 中放行 `system:serviceaccount:kueue-system:kueue-controller-manager` 以便 Kueue 清除 DevBox Pod 的 `schedulingGates`） |
 | `integrations.overlayNRI.enabled` | `false` | 按需启用节点 `overlay-nri` 集成：激活 VAP 中的 `overlay.nri.scclabs.dev/*` 保护规则，同步 `platform.config.integrations.overlayNRI: true` |
 | `integrations.juicefsMask.enabled` | `false` | 按需启用 JuiceFS CSI `.config` 掩码集成：在 `secret-policy` 中保护 `workspace-jfs-mask` ConfigMap、为 Webhook 授予 `persistentvolumeclaims`/`storageclasses` 只读 RBAC、自动填充 `platform.config.storage.csiConfigMasks` 默认 JuiceFS 规则 |
 | `integrations.gatewayAPI.enabled` | `false` | 按需启用 Gateway API 租户隔离：要求 `platform.config.gateway.{name,namespace}` 与 `platform.config.ingress.domain` 均非空（否则模板渲染直接 `fail`），渲染 `httproute-policy`（覆盖 `HTTPRoute` 与 `GRPCRoute`）并同步 `platform.config.integrations.gatewayAPI: true` |

@@ -485,3 +485,57 @@ func TestRotateServiceAccountUIDConcurrentConflict(t *testing.T) {
 		t.Fatalf("concurrently rotated SA UID was unexpectedly modified: %q", store.sa.UID)
 	}
 }
+
+func TestGrantPropagatesNamespaceShardLabel(t *testing.T) {
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-sharded",
+			Labels: map[string]string{
+				naming.LabelWorkspace: "team-sharded",
+				naming.LabelShard:     "3",
+			},
+		},
+	}
+	accNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   naming.AccountsNamespace,
+			Labels: map[string]string{naming.LabelIdentity: naming.IdentityAccounts},
+		},
+	}
+	kube := fake.NewClientset(ns, accNS)
+	cli := NewClient(kube)
+
+	rec, err := cli.Grant(t.Context(), GrantOptions{
+		Namespace: "team-sharded",
+		Kind:      KindServiceAccount,
+		Subject:   "alice",
+		Role:      naming.AccessRoleRunner,
+	})
+	if err != nil {
+		t.Fatalf("Grant SA: %v", err)
+	}
+	rb, err := kube.RbacV1().RoleBindings("team-sharded").Get(t.Context(), rec.RoleBinding, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get SA RoleBinding: %v", err)
+	}
+	if rb.Labels[naming.LabelShard] != "3" {
+		t.Fatalf("SA RoleBinding shard label = %q, want 3", rb.Labels[naming.LabelShard])
+	}
+
+	extRec, err := cli.Grant(t.Context(), GrantOptions{
+		Namespace: "team-sharded",
+		Kind:      KindUser,
+		Subject:   "bob@example.com",
+		Role:      naming.AccessRoleView,
+	})
+	if err != nil {
+		t.Fatalf("Grant User: %v", err)
+	}
+	extRB, err := kube.RbacV1().RoleBindings("team-sharded").Get(t.Context(), extRec.RoleBinding, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get User RoleBinding: %v", err)
+	}
+	if extRB.Labels[naming.LabelShard] != "3" {
+		t.Fatalf("User RoleBinding shard label = %q, want 3", extRB.Labels[naming.LabelShard])
+	}
+}

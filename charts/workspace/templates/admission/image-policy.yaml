@@ -194,7 +194,9 @@ spec:
 {{- /*
 Prevents confused-deputy bypass of image-policy via DevBox CRs whose Pods are
 reconciled by the trusted devbox-system controller when integrations.devbox.enabled=true.
-Rejects empty spec.image so callers cannot bypass registry/tag rules via defaults.
+Allows empty spec.image only when referencing a cluster-scoped DevBoxTemplate via
+spec.templateRef.name; explicit spec.image values are always validated against
+registry/tag rules.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -231,23 +233,27 @@ spec:
     expression: "(has(object.spec) && has(object.spec.image) && type(object.spec.image) == string) ? string(object.spec.image) : ''"
   - name: oldImage
     expression: "(!variables.isCreate && has(oldObject.spec) && has(oldObject.spec.image) && type(oldObject.spec.image) == string) ? string(oldObject.spec.image) : ''"
+  - name: hasTemplateRef
+    expression: "has(object.spec) && has(object.spec.templateRef) && dyn(object.spec).templateRef != null && has(object.spec.templateRef.name) && type(object.spec.templateRef.name) == string && string(object.spec.templateRef.name).trim() != ''"
   validations:
   {{- if gt (len $registries) 0 }}
   - expression: >-
-      variables.image != '' && (
+      (variables.image == '' && variables.hasTemplateRef) ||
+      (variables.image != '' && (
         (!variables.isCreate && variables.image == variables.oldImage) ||
         [{{ $registriesCEL }}].exists(p,
-          p.endsWith('/') ? variables.image.startsWith(p) : (variables.image == p || variables.image.startsWith(p + '/') || (p.contains('/') && (variables.image.startsWith(p + ':') || variables.image.startsWith(p + '@'))))))
-    message: "DevBox spec.image must be non-empty and come from an allowed registry prefix ({{ join ", " $registries }})"
+          p.endsWith('/') ? variables.image.startsWith(p) : (variables.image == p || variables.image.startsWith(p + '/') || (p.contains('/') && (variables.image.startsWith(p + ':') || variables.image.startsWith(p + '@')))))))
+    message: "DevBox spec.image must be non-empty (or reference a cluster DevBoxTemplate via spec.templateRef.name) and come from an allowed registry prefix ({{ join ", " $registries }})"
     reason: Forbidden
   {{- end }}
   {{- if $forbidLatest }}
   - expression: >-
-      variables.image != '' && (
+      (variables.image == '' && variables.hasTemplateRef) ||
+      (variables.image != '' && (
         (!variables.isCreate && variables.image == variables.oldImage) ||
         variables.image.matches('^.+@sha256:[0-9a-f]{64}$') ||
-        (!variables.image.contains('@') && !variables.image.endsWith(':latest') && !variables.image.endsWith(':') && variables.image.lastIndexOf(':') > 0 && variables.image.lastIndexOf(':') > variables.image.lastIndexOf('/') + 1))
-    message: "DevBox spec.image must be non-empty and specify a valid immutable digest (@sha256:<64-hex>) or an explicit non-latest tag"
+        (!variables.image.contains('@') && !variables.image.endsWith(':latest') && !variables.image.endsWith(':') && variables.image.lastIndexOf(':') > 0 && variables.image.lastIndexOf(':') > variables.image.lastIndexOf('/') + 1)))
+    message: "DevBox spec.image must be non-empty (or reference a cluster DevBoxTemplate via spec.templateRef.name) and specify a valid immutable digest (@sha256:<64-hex>) or an explicit non-latest tag"
     reason: Forbidden
   {{- end }}
 ---

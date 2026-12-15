@@ -82,6 +82,8 @@ const (
 	nodeLocalDNSCIDR                = "169.254.25.10/32"
 	annotationMultiNetworkPolicyFor = "k8s.v1.cni.cncf.io/policy-for"
 	ciliumPodNamespaceKey           = "k8s:io.kubernetes.pod.namespace"
+	keySelectorKey                  = "key"
+	keySelectorOperator             = "operator"
 )
 
 func ownerLabels(kind string) map[string]string {
@@ -624,8 +626,9 @@ func buildCiliumNetworkPolicy(
 		})
 	}
 
+	var allowedNS []string
 	if mode != v1.EgressModeDenyAll {
-		allowedNS := platformEgressAllowedNamespaces(cfg)
+		allowedNS = platformEgressAllowedNamespaces(cfg)
 		for _, raw := range net.EgressAllowNamespaces {
 			n := strings.TrimSpace(raw)
 			if n != "" && n != ns && !isReservedTenantPeerNS(n, cfg) && !slices.Contains(allowedNS, n) {
@@ -655,7 +658,7 @@ func buildCiliumNetworkPolicy(
 		egress = append(egress, buildCiliumIngressEgressRules(cfg)...)
 	}
 
-	egressDeny := buildCiliumEgressDeny(net, cfg, profileCIDRs)
+	egressDeny := buildCiliumEgressDeny(net, cfg, ns, isolateEastWest, allowedNS, allowFQDNs, profileCIDRs)
 
 	switch mode {
 	case v1.EgressModeAllowlist:
@@ -931,7 +934,15 @@ func mergeAutoExcepts(parent netip.Prefix, existing []string, candidates []netip
 	return out
 }
 
-func buildCiliumEgressDeny(net v1.WorkspaceNetworkSpec, cfg *platform.Config, profileCIDRs []string) []any {
+func buildCiliumEgressDeny(
+	net v1.WorkspaceNetworkSpec,
+	cfg *platform.Config,
+	ns string,
+	isolateEastWest bool,
+	allowedNS []string,
+	allowFQDNs []any,
+	profileCIDRs []string,
+) []any {
 	if cfg == nil {
 		cfg = &platform.Config{}
 	}
@@ -989,6 +1000,142 @@ func buildCiliumEgressDeny(net v1.WorkspaceNetworkSpec, cfg *platform.Config, pr
 				})
 			}
 		}
+	}
+	// Explicitly enforce DenyAll, CIDR-only Allowlist, kube-apiserver, and cross-namespace
+	// isolation via egressDeny so additive foreign NetworkPolicies in the same namespace
+	// (e.g. workload controller NetworkPolicies) can never widen Workspace egress policy.
+	if !effectiveAllowKubeAPIServer(net, cfg) {
+		out = append(out, map[string]any{
+			keyToEntities: []any{entityKubeAPIServer},
+			keyToPorts: []any{map[string]any{
+				keyPorts: []any{
+					map[string]any{keyPort: "443", keyProtocol: protoTCP},
+					map[string]any{keyPort: "6443", keyProtocol: protoTCP},
+				},
+			}},
+		})
+	}
+	dnsNS := strings.TrimSpace(cfg.Network.DNSNamespace)
+	switch effectiveEgressMode(net) {
+	case v1.EgressModeDenyAll:
+		out = append(out,
+			map[string]any{keyToCIDRSet: []any{toCIDRRule("0.0.0.0/0", []string{nodeLocalDNSCIDR})}},
+			map[string]any{keyToCIDRSet: []any{toCIDRRule("::/0", nil)}},
+		)
+		out = appendCiliumCrossNamespaceDeny(out, []string{ns, dnsNS})
+	case v1.EgressModeAllowlist:
+		if isolateEastWest {
+			keep := make([]string, 0, len(allowedNS)+3)
+			keep = append(keep, ns, dnsNS)
+			keep = append(keep, allowedNS...)
+			if cfg.Ingress.Domain != "" {
+				keep = append(keep, cfg.Ingress.Namespace)
+			}
+			out = appendCiliumCrossNamespaceDeny(out, keep)
+		}
+		if len(allowFQDNs) == 0 {
+			out = appendCiliumAllowlistCIDRDeny(out, net, cfg, profileCIDRs)
+		}
+	}
+	return out
+}
+
+func appendCiliumCrossNamespaceDeny(out []any, keepNamespaces []string) []any {
+	keep := make([]string, 0, len(keepNamespaces))
+	for _, raw := range keepNamespaces {
+		if n := strings.TrimSpace(raw); n != "" && !slices.Contains(keep, n) {
+			keep = append(keep, n)
+		}
+	}
+	if len(keep) == 0 {
+		return out
+	}
+	slices.Sort(keep)
+	vals := make([]any, len(keep))
+	for i, n := range keep {
+		vals[i] = n
+	}
+	return append(out, map[string]any{
+		keyToEndpoints: []any{map[string]any{
+			// Require Exists alongside NotIn so Cilium only denies Kubernetes Pod endpoints
+			// in other namespaces and never matches non-pod identities (reserved:host,
+			// NodeLocalDNS 169.254.25.10/32, or reserved:world / toFQDNs).
+			"matchExpressions": []any{
+				map[string]any{
+					keySelectorKey:      ciliumPodNamespaceKey,
+					keySelectorOperator: string(metav1.LabelSelectorOpExists),
+				},
+				map[string]any{
+					keySelectorKey:      ciliumPodNamespaceKey,
+					keySelectorOperator: string(metav1.LabelSelectorOpNotIn),
+					"values":            vals,
+				},
+			},
+		}},
+	})
+}
+
+func appendCiliumAllowlistCIDRDeny(
+	out []any,
+	net v1.WorkspaceNetworkSpec,
+	cfg *platform.Config,
+	profileCIDRs []string,
+) []any {
+	allowlistDenies := effectiveAllowlistDenyPrefixes(net, cfg)
+	var v4Allowed, v6Allowed []netip.Prefix
+	var allowAllV4, allowAllV6 bool
+	addAllowed := func(p netip.Prefix) {
+		m := p.Masked()
+		if m.Addr().Is4() {
+			if m.Bits() == 0 {
+				allowAllV4 = true
+				return
+			}
+			if !slices.Contains(v4Allowed, m) {
+				v4Allowed = append(v4Allowed, m)
+			}
+			return
+		}
+		if m.Bits() == 0 {
+			allowAllV6 = true
+			return
+		}
+		if !slices.Contains(v6Allowed, m) {
+			v6Allowed = append(v6Allowed, m)
+		}
+	}
+	addAllowed(netip.MustParsePrefix(nodeLocalDNSCIDR))
+	for _, p := range platformAutoExceptPrefixes(net, cfg, profileCIDRs) {
+		addAllowed(p)
+	}
+	for _, raw := range net.EgressAllowCIDRs {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
+			if _, ok := allowPrefixWithDenies(p, allowlistDenies); ok {
+				addAllowed(p)
+			}
+		}
+	}
+	sortPrefixes := func(ps []netip.Prefix) {
+		slices.SortFunc(ps, func(a, b netip.Prefix) int {
+			if a.Bits() != b.Bits() {
+				return a.Bits() - b.Bits()
+			}
+			return a.Addr().Compare(b.Addr())
+		})
+	}
+	if !allowAllV4 {
+		sortPrefixes(v4Allowed)
+		exceptV4 := mergeAutoExcepts(netip.MustParsePrefix("0.0.0.0/0"), nil, v4Allowed)
+		out = append(out, map[string]any{
+			keyToCIDRSet: []any{toCIDRRule("0.0.0.0/0", exceptV4)},
+		})
+	}
+	if !allowAllV6 {
+		sortPrefixes(v6Allowed)
+		exceptV6 := mergeAutoExcepts(netip.MustParsePrefix("::/0"), nil, v6Allowed)
+		out = append(out, map[string]any{
+			keyToCIDRSet: []any{toCIDRRule("::/0", exceptV6)},
+		})
 	}
 	return out
 }
@@ -1250,9 +1397,9 @@ func buildMultiNetworkPolicy(
 			"namespaceSelector": map[string]any{
 				"matchExpressions": []any{
 					map[string]any{
-						"key":      corev1.LabelMetadataName,
-						"operator": string(metav1.LabelSelectorOpIn),
-						"values":   vals,
+						keySelectorKey:      corev1.LabelMetadataName,
+						keySelectorOperator: string(metav1.LabelSelectorOpIn),
+						"values":            vals,
 					},
 				},
 			},

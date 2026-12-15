@@ -532,7 +532,9 @@ func unstructuredSpecMatches(desired, existing *unstructured.Unstructured) bool 
 	case kueue.ClusterQueueGVK:
 		return clusterQueueSpecEqual(dSpec, eSpec)
 	case kueue.LocalQueueGVK:
-		return unstructuredString(dSpec["clusterQueue"]) == unstructuredString(eSpec["clusterQueue"])
+		return unstructuredString(dSpec["clusterQueue"]) == unstructuredString(eSpec["clusterQueue"]) &&
+			normalizeClusterQueueStopPolicy(dSpec["stopPolicy"]) ==
+				normalizeClusterQueueStopPolicy(eSpec["stopPolicy"])
 	case kueue.CohortGVK:
 		return unstructuredString(dSpec["parentName"]) == unstructuredString(eSpec["parentName"]) &&
 			unstructuredKeysEqual(dSpec, eSpec, "resourceGroups", "fairSharing")

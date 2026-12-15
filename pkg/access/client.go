@@ -207,25 +207,33 @@ func ParseExpiration(expiresAtRaw string, ttl time.Duration, now time.Time) (*ti
 // ValidateTargetNamespace verifies that ns exists, is not terminating, is not reserved,
 // and is opted in via either Workspace ownership or workspace.scclabs.dev/access-enabled=true.
 func (c *Client) ValidateTargetNamespace(ctx context.Context, ns string) (workspaceName string, err error) {
+	wsName, _, err := c.validateTargetNamespaceMeta(ctx, ns)
+	return wsName, err
+}
+
+func (c *Client) validateTargetNamespaceMeta(ctx context.Context, ns string) (workspaceName, shard string, err error) {
 	ns = strings.TrimSpace(ns)
 	if ns == "" {
-		return "", errors.New("target namespace is required")
+		return "", "", errors.New("target namespace is required")
 	}
 	if naming.IsReservedNamespace(ns, c.platformNS(), c.accountsNS(), c.managersNS()) {
-		return "", fmt.Errorf("namespace %q is reserved by the platform", ns)
+		return "", "", fmt.Errorf("namespace %q is reserved by the platform", ns)
 	}
 	nsObj, err := c.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
 	if err != nil {
-		return "", fmt.Errorf("verify target namespace %q: %w", ns, err)
+		return "", "", fmt.Errorf("verify target namespace %q: %w", ns, err)
 	}
 	if !nsObj.DeletionTimestamp.IsZero() {
-		return "", fmt.Errorf("namespace %q is terminating", ns)
+		return "", "", fmt.Errorf("namespace %q is terminating", ns)
 	}
 	wsName := nsObj.Labels[naming.LabelWorkspace]
 	if wsName == "" && nsObj.Labels[naming.LabelAccessEnabled] != valueTrue {
-		return "", fmt.Errorf("namespace %q is neither Workspace-managed nor labeled %s=true", ns, naming.LabelAccessEnabled)
+		return "", "", fmt.Errorf(
+			"namespace %q is neither Workspace-managed nor labeled %s=true",
+			ns, naming.LabelAccessEnabled,
+		)
 	}
-	return wsName, nil
+	return wsName, strings.TrimSpace(nsObj.Labels[naming.LabelShard]), nil
 }
 
 // ValidateAccountsNamespace ensures the configured accounts namespace exists and carries identity=accounts.

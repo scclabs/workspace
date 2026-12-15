@@ -246,3 +246,97 @@ func TestWorkloadAccountingReconcilerLifecycle(t *testing.T) {
 		t.Fatalf("expected deduplicated recorded ring size 1, got %d", r.recorded.count())
 	}
 }
+
+func TestSharedClusterQueueSuspendUsesLocalQueueStopPolicyInPlace(t *testing.T) {
+	s := runtime.NewScheme()
+	_ = corev1.AddToScheme(s)
+	_ = v1.AddToScheme(s)
+	c := fake.NewClientBuilder().WithScheme(s).Build()
+	ctx := context.Background()
+
+	r := &WorkspaceReconciler{Client: c, Kueue: true}
+	cfg, err := platform.Parse(nil)
+	if err != nil {
+		t.Fatalf("platform.Parse: %v", err)
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-shared", UID: "uid-shared"},
+		Spec: v1.WorkspaceSpec{
+			SuspendPolicy: v1.SuspendPolicyHoldAndDrain,
+			Compute:       &v1.WorkspaceComputeSpec{},
+		},
+	}
+	lanes, err := capacity.BuildWorkspaceQueues(ws, nil, nil, cfg.Compute)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceQueues: %v", err)
+	}
+	if len(lanes) != 1 || !lanes[0].SharedClusterQueue {
+		t.Fatalf("expected single shared elastic lane, got %+v", lanes)
+	}
+	sharedCQ := naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName)
+
+	// 1. Active: LocalQueue binds to shared ClusterQueue with stopPolicy=None, zero dedicated CQs created.
+	if prog, err := r.projectKueueQueues(ctx, ws, cfg, "team-shared", lanes, false, nil, nil); err != nil || prog {
+		t.Fatalf("active projectKueueQueues: prog=%v err=%v", prog, err)
+	}
+	lq := &unstructured.Unstructured{}
+	lq.SetGroupVersionKind(kueue.LocalQueueGVK)
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "team-shared", Name: naming.OndemandQueueName}, lq); err != nil {
+		t.Fatalf("get active LocalQueue: %v", err)
+	}
+	if gotCQ, _, _ := unstructured.NestedString(lq.Object, "spec", "clusterQueue"); gotCQ != sharedCQ {
+		t.Fatalf("active LocalQueue clusterQueue = %q, want %q", gotCQ, sharedCQ)
+	}
+	if gotSP, _, _ := unstructured.NestedString(lq.Object, "spec", "stopPolicy"); gotSP != "None" {
+		t.Fatalf("active LocalQueue stopPolicy = %q, want None", gotSP)
+	}
+
+	// 2. Suspended with HoldAndDrain: BuildWorkspaceQueues keeps SharedClusterQueue=true,
+	//    LocalQueue keeps shared ClusterQueue in-place with stopPolicy=HoldAndDrain,
+	//    and zero throwaway dedicated ClusterQueues are created.
+	ws.Spec.Suspend = true
+	suspendedLanes, err := capacity.BuildWorkspaceQueues(ws, nil, nil, cfg.Compute)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceQueues(suspended): %v", err)
+	}
+	if len(suspendedLanes) != 1 || !suspendedLanes[0].SharedClusterQueue {
+		t.Fatalf("expected suspended shared elastic lane to remain SharedClusterQueue=true, got %+v", suspendedLanes)
+	}
+	if prog, err := r.projectKueueQueues(ctx, ws, cfg, "team-shared", suspendedLanes, true, nil, nil); err != nil || prog {
+		t.Fatalf("suspended projectKueueQueues: prog=%v err=%v", prog, err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "team-shared", Name: naming.OndemandQueueName}, lq); err != nil {
+		t.Fatalf("get suspended LocalQueue: %v", err)
+	}
+	if gotCQ, _, _ := unstructured.NestedString(lq.Object, "spec", "clusterQueue"); gotCQ != sharedCQ {
+		t.Fatalf("suspended LocalQueue clusterQueue changed to %q, want %q", gotCQ, sharedCQ)
+	}
+	if gotSP, _, _ := unstructured.NestedString(lq.Object, "spec", "stopPolicy"); gotSP != "HoldAndDrain" {
+		t.Fatalf("suspended LocalQueue stopPolicy = %q, want HoldAndDrain", gotSP)
+	}
+	if len(ws.Status.Queues) != 1 || ws.Status.Queues[0].State != queueStateSuspended {
+		t.Fatalf("expected Suspended queue status, got %+v", ws.Status.Queues)
+	}
+	cqList := &unstructured.UnstructuredList{}
+	cqList.SetGroupVersionKind(kueue.GroupVersion.WithKind("ClusterQueueList"))
+	if err := c.List(ctx, cqList); err != nil {
+		t.Fatalf("list ClusterQueues: %v", err)
+	}
+	if len(cqList.Items) != 0 {
+		t.Fatalf("expected zero throwaway dedicated ClusterQueues on shared CQ suspend, got %d", len(cqList.Items))
+	}
+
+	// 3. Resumed: stopPolicy reverts in-place to None and status returns to Open.
+	if prog, err := r.projectKueueQueues(ctx, ws, cfg, "team-shared", lanes, false, nil, nil); err != nil || prog {
+		t.Fatalf("resumed projectKueueQueues: prog=%v err=%v", prog, err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "team-shared", Name: naming.OndemandQueueName}, lq); err != nil {
+		t.Fatalf("get resumed LocalQueue: %v", err)
+	}
+	if gotSP, _, _ := unstructured.NestedString(lq.Object, "spec", "stopPolicy"); gotSP != "None" {
+		t.Fatalf("resumed LocalQueue stopPolicy = %q, want None", gotSP)
+	}
+	if len(ws.Status.Queues) != 1 || ws.Status.Queues[0].State != queueStateOpen {
+		t.Fatalf("expected Open queue status after resume, got %+v", ws.Status.Queues)
+	}
+}

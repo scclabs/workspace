@@ -131,7 +131,7 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 	defCQ := naming.QueueClusterQueue(ns, defLQ)
 	for i := range desired {
 		if desired[i].Name == defLQ {
-			defCQ = laneClusterQueueName(ns, &desired[i], effectiveSuspend)
+			defCQ = laneClusterQueueName(ns, &desired[i])
 			break
 		}
 	}
@@ -159,8 +159,8 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 	return true, 0, nil
 }
 
-func laneClusterQueueName(ns string, dq *capacity.WorkspaceQueueLane, effectiveSuspend bool) string {
-	if dq.SharedClusterQueue && !effectiveSuspend {
+func laneClusterQueueName(ns string, dq *capacity.WorkspaceQueueLane) string {
+	if dq.SharedClusterQueue {
 		return naming.SharedClusterQueue(dq.Cohort, dq.Name)
 	}
 	return naming.QueueClusterQueue(ns, dq.Name)
@@ -177,7 +177,7 @@ func recordLogicalQueues(ws *v1.Workspace, ns string, desired []capacity.Workspa
 		statuses = append(statuses, v1.QueueStatus{
 			Name:         dq.Name,
 			QueueClass:   dq.QueueClass,
-			ClusterQueue: laneClusterQueueName(ns, dq, effectiveSuspend),
+			ClusterQueue: laneClusterQueueName(ns, dq),
 			State:        state,
 		})
 	}
@@ -209,9 +209,8 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 
 	for i := range desired {
 		dq := &desired[i]
-		useShared := dq.SharedClusterQueue && !effectiveSuspend
-		cqName := laneClusterQueueName(ns, dq, effectiveSuspend)
-		var stopPolicy string
+		useShared := dq.SharedClusterQueue
+		cqName := laneClusterQueueName(ns, dq)
 		if !useShared {
 			// Global cohort-shared ClusterQueues (ws-shared-<cohort>-*) are exclusively
 			// reconciled by Shard 0 CohortProjectionReconciler (B3) to prevent cross-shard
@@ -239,10 +238,17 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 				return false, fmt.Errorf("apply ClusterQueue %s: %w", cqName, err)
 			}
 			wantCQs[cqName] = true
-			stopPolicy, _, _ = unstructured.NestedString(cq.Object, naming.KeySpec, keyStopPolicy)
 		}
 
-		lq := kueue.LocalQueueForClusterQueue(ns, dq.Name, cqName, ownerRefs, shardLabel)
+		lq := kueue.LocalQueueWithOptions(kueue.LocalQueueOptions{
+			Namespace:       ns,
+			Name:            dq.Name,
+			ClusterQueue:    cqName,
+			ShardLabel:      shardLabel,
+			Suspend:         effectiveSuspend,
+			StopPolicy:      dq.StopPolicy,
+			OwnerReferences: ownerRefs,
+		})
 		lqRequeue, err := applyLocalQueue(ctx, r.Client, lq)
 		if err != nil {
 			return false, fmt.Errorf("apply LocalQueue %s/%s: %w", ns, dq.Name, err)
@@ -251,6 +257,7 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 			progressing = true
 		}
 		wantLQs[dq.Name] = true
+		stopPolicy, _, _ := unstructured.NestedString(lq.Object, naming.KeySpec, keyStopPolicy)
 
 		r.accumulateQueueLaneUsage(ctx, cfg, ns, dq.Name, dq.QueueClass, cqName, useShared, allocByFamilyQueue, nonSpotUsage)
 

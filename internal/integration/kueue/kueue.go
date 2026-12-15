@@ -541,6 +541,20 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 	return u
 }
 
+// LocalQueueOptions configures namespace-scoped Kueue LocalQueue projection,
+// including in-place stopPolicy enforcement (None / Hold / HoldAndDrain) so
+// Workspaces bound to shared ClusterQueues suspend cleanly without recreating
+// their LocalQueue or churning throwaway ClusterQueues.
+type LocalQueueOptions struct {
+	Namespace       string
+	Name            string
+	ClusterQueue    string
+	ShardLabel      string
+	Suspend         bool
+	StopPolicy      string
+	OwnerReferences []any
+}
+
 // LocalQueue builds a namespace-scoped Kueue LocalQueue pointing at the queue's ClusterQueue.
 func LocalQueue(
 	namespace, name string,
@@ -555,26 +569,50 @@ func LocalQueueForClusterQueue(
 	ownerRefs []any,
 	shardLabel ...string,
 ) *unstructured.Unstructured {
+	shard := ""
+	if len(shardLabel) > 0 {
+		shard = shardLabel[0]
+	}
+	return LocalQueueWithOptions(LocalQueueOptions{
+		Namespace:       namespace,
+		Name:            name,
+		ClusterQueue:    clusterQueue,
+		ShardLabel:      shard,
+		OwnerReferences: ownerRefs,
+	})
+}
+
+// LocalQueueWithOptions builds a namespace-scoped Kueue LocalQueue with explicit
+// stopPolicy support.
+func LocalQueueWithOptions(opts LocalQueueOptions) *unstructured.Unstructured {
 	labels := map[string]any{
 		naming.LabelManagedBy:      naming.ManagedBy,
 		naming.LabelOwnerKind:      naming.OwnerKindWorkspace,
-		naming.LabelQueueNamespace: namespace,
+		naming.LabelQueueNamespace: opts.Namespace,
 	}
-	if len(shardLabel) > 0 && shardLabel[0] != "" {
-		labels[naming.LabelShard] = shardLabel[0]
+	if opts.ShardLabel != "" {
+		labels[naming.LabelShard] = opts.ShardLabel
 	}
 	metaObj := map[string]any{
-		naming.KeyName:      name,
-		naming.KeyNamespace: namespace,
+		naming.KeyName:      opts.Name,
+		naming.KeyNamespace: opts.Namespace,
 		naming.KeyLabels:    labels,
 	}
-	if len(ownerRefs) > 0 {
-		metaObj["ownerReferences"] = ownerRefs
+	if len(opts.OwnerReferences) > 0 {
+		metaObj["ownerReferences"] = opts.OwnerReferences
+	}
+	stopPolicy := "None"
+	if opts.Suspend {
+		stopPolicy = string(v1.SuspendPolicyHold)
+		if opts.StopPolicy == string(v1.SuspendPolicyHoldAndDrain) {
+			stopPolicy = string(v1.SuspendPolicyHoldAndDrain)
+		}
 	}
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: metaObj,
 		naming.KeySpec: map[string]any{
-			keyClusterQueue: clusterQueue,
+			keyClusterQueue: opts.ClusterQueue,
+			keyStopPolicy:   stopPolicy,
 		},
 	}}
 	u.SetGroupVersionKind(LocalQueueGVK)

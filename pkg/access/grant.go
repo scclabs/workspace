@@ -79,7 +79,7 @@ func (c *Client) tenantSALabels(scope, workspace, targetNS, role string) map[str
 	return lbls
 }
 
-func (c *Client) tenantRBLabels(workspace, targetNS, kind, role string) map[string]string {
+func (c *Client) tenantRBLabels(workspace, targetNS, kind, role, shard string) map[string]string {
 	lbls := map[string]string{
 		naming.LabelManagedBy:       naming.ManagedBy,
 		naming.LabelIdentityTier:    naming.IdentityTierTenant,
@@ -90,6 +90,9 @@ func (c *Client) tenantRBLabels(workspace, targetNS, kind, role string) map[stri
 	}
 	if workspace != "" {
 		lbls[naming.LabelWorkspace] = workspace
+	}
+	if shard != "" {
+		lbls[naming.LabelShard] = shard
 	}
 	return lbls
 }
@@ -121,7 +124,7 @@ func (c *Client) Grant(ctx context.Context, opts GrantOptions) (*SubjectRecord, 
 		return nil, fmt.Errorf("invalid role %q: must be one of runner, edit, admin, view", role)
 	}
 	targetNS := strings.TrimSpace(opts.Namespace)
-	validatedWS, err := c.ValidateTargetNamespace(ctx, targetNS)
+	validatedWS, shard, err := c.validateTargetNamespaceMeta(ctx, targetNS)
 	if err != nil {
 		return nil, err
 	}
@@ -131,17 +134,17 @@ func (c *Client) Grant(ctx context.Context, opts GrantOptions) (*SubjectRecord, 
 		wsName = validatedWS
 	}
 	if kind != KindServiceAccount {
-		return c.grantExternalSubject(ctx, targetNS, wsName, kind, subject, role, clusterRole, opts.ExpiresAt)
+		return c.grantExternalSubject(ctx, targetNS, wsName, shard, kind, subject, role, clusterRole, opts.ExpiresAt)
 	}
 	return c.grantServiceAccount(
-		ctx, targetNS, wsName, subject, strings.TrimSpace(opts.ExplicitSA),
+		ctx, targetNS, wsName, shard, subject, strings.TrimSpace(opts.ExplicitSA),
 		role, clusterRole, opts.Description, opts.ExpiresAt,
 	)
 }
 
 func (c *Client) grantExternalSubject(
 	ctx context.Context,
-	targetNS, wsName, kind, subject, role, clusterRole string,
+	targetNS, wsName, shard, kind, subject, role, clusterRole string,
 	expiresAt *time.Time,
 ) (*SubjectRecord, error) {
 	rbName := naming.ExternalSubjectRoleBindingName(kind, subject)
@@ -157,7 +160,7 @@ func (c *Client) grantExternalSubject(
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        rbName,
 			Namespace:   targetNS,
-			Labels:      c.tenantRBLabels(wsName, targetNS, kind, role),
+			Labels:      c.tenantRBLabels(wsName, targetNS, kind, role, shard),
 			Annotations: anns,
 		},
 		RoleRef: rbacv1.RoleRef{
@@ -189,7 +192,7 @@ func (c *Client) grantExternalSubject(
 
 func (c *Client) grantServiceAccount(
 	ctx context.Context,
-	targetNS, wsName, subject, explicitSA, role, clusterRole, description string,
+	targetNS, wsName, shard, subject, explicitSA, role, clusterRole, description string,
 	expiresAt *time.Time,
 ) (*SubjectRecord, error) {
 	scope := wsName
@@ -230,7 +233,7 @@ func (c *Client) grantServiceAccount(
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        rbName,
 			Namespace:   targetNS,
-			Labels:      c.tenantRBLabels(wsName, targetNS, KindServiceAccount, role),
+			Labels:      c.tenantRBLabels(wsName, targetNS, KindServiceAccount, role, shard),
 			Annotations: rbAnns,
 		},
 		RoleRef: rbacv1.RoleRef{

@@ -35,6 +35,8 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -302,7 +304,13 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		}
 	}
 
-	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, trusted)
+	devBoxRef := devBoxControllerOwnerRef(pod.OwnerReferences, cfg, m.EnabledIntegrations)
+	devBoxOwned := devBoxRef != nil
+	if devBoxOwned && m.inheritDevBoxParentMetadata(ctx, pod, nsName, devBoxRef, nsInfo.queueManaged) {
+		changed = true
+	}
+
+	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, trusted, devBoxOwned)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonQueuePolicy)
 	}
@@ -424,7 +432,7 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 	catReader := m.catalogReader()
-	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, newECs, cfg); err != nil {
+	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, pod.Spec.Volumes, newECs, cfg); err != nil {
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 
@@ -1825,6 +1833,7 @@ func hasToleration(tols []corev1.Toleration, key string) bool {
 type admissionNamespaceInfo struct {
 	ns                  *corev1.Namespace
 	instanceTypePolicy  string
+	queueManaged        bool
 	defaultQueue        string
 	defaultInstanceType string
 	maxExecTimeReserved string
@@ -1886,11 +1895,24 @@ func lookupNamespaceAdmission(
 			}
 		}
 		if effectiveSpec.Compute != nil {
+			info.queueManaged = true
 			applyWorkspaceAdmissionConfig(info, effectiveSpec.Compute, ws.Status.LocalQueue)
+		} else if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
+			info.queueManaged = true
+			info.defaultQueue = q
+		} else if ns.Labels[naming.LabelQueueManaged] == valueTrue || ns.Labels[naming.LabelKueueManaged] == valueTrue {
+			info.queueManaged = true
 		}
+	} else {
+		// When no Workspace CR is present (e.g. standalone webhook-mutate namespaces
+		// or minimal unit tests), honor explicit queue/kueue labels on standalone
+		// namespaces and keep queue injection active for Workspace-labeled ones.
+		info.queueManaged = ns.Labels[naming.LabelWorkspace] != "" ||
+			ns.Labels[naming.LabelQueueManaged] == valueTrue ||
+			ns.Labels[naming.LabelKueueManaged] == valueTrue
 	}
 
-	if info.defaultQueue == "" {
+	if info.queueManaged && info.defaultQueue == "" {
 		if cfg != nil {
 			info.defaultQueue = cfg.Compute.EffectiveDefaultQueue()
 		} else {
@@ -2014,15 +2036,111 @@ func injectDefaultEnvVarsSlice(env *[]corev1.EnvVar, defaults []corev1.EnvVar) b
 	return changed
 }
 
+func devBoxControllerOwnerRef(
+	refs []metav1.OwnerReference,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) *metav1.OwnerReference {
+	if !isDevBoxEnabled(cfg, enabledIntegrations) {
+		return nil
+	}
+	ref := controllerOwnerRef(refs)
+	if ref == nil || ref.Kind != kindDevBox || !strings.HasPrefix(ref.APIVersion, devBoxMetadataPrefix) {
+		return nil
+	}
+	return ref
+}
+
+func (m *PodMutator) fetchDevBoxParentLabels(
+	ctx context.Context,
+	nsName string,
+	ref *metav1.OwnerReference,
+) map[string]string {
+	if m.MetadataReader != nil {
+		if meta, err := fetchOwnerMetadata(ctx, m.MetadataReader, nsName, ref); err == nil {
+			return meta.Labels
+		}
+	}
+	if m.Client == nil {
+		return nil
+	}
+	meta, err := fetchOwnerMetadata(ctx, m.Client, nsName, ref)
+	if err == nil {
+		return meta.Labels
+	}
+	if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apimeta.IsNoMatchError(err) {
+		return nil
+	}
+	if obj, objErr := fetchOwnerObject(ctx, m.Client, nsName, ref); objErr == nil {
+		return obj.GetLabels()
+	}
+	return nil
+}
+
+// inheritDevBoxParentMetadata propagates Kueue queue/priority/max-exec-time and
+// InstanceType labels from the controller-owning DevBox CR onto its child Pod
+// when the DevBox controller omitted them, ensuring DevBox Pods enter Kueue.
+func (m *PodMutator) inheritDevBoxParentMetadata(
+	ctx context.Context,
+	pod *corev1.Pod,
+	nsName string,
+	ref *metav1.OwnerReference,
+	queueManaged bool,
+) bool {
+	if ref == nil || pod == nil {
+		return false
+	}
+	wantQueue := m.KueueEnabled && queueManaged
+	needInherit := instanceTypeFromLabels(pod.Labels) == "" ||
+		(wantQueue && (pod.Labels[labelKueueQueueName] == "" ||
+			pod.Labels[naming.LabelKueuePriorityClass] == "" ||
+			pod.Labels[naming.LabelKueueMaxExecTimeSeconds] == ""))
+	if !needInherit {
+		return false
+	}
+	parentLabels := m.fetchDevBoxParentLabels(ctx, nsName, ref)
+	if len(parentLabels) == 0 {
+		return false
+	}
+	changed := false
+	copyIfMissing := func(key string) {
+		if pod.Labels[key] != "" {
+			return
+		}
+		if v := strings.TrimSpace(parentLabels[key]); v != "" {
+			if pod.Labels == nil {
+				pod.Labels = map[string]string{}
+			}
+			pod.Labels[key] = v
+			changed = true
+		}
+	}
+	copyIfMissing(naming.LabelInstanceType)
+	if wantQueue {
+		copyIfMissing(labelKueueQueueName)
+		copyIfMissing(naming.LabelKueuePriorityClass)
+		copyIfMissing(naming.LabelKueueMaxExecTimeSeconds)
+	}
+	return changed
+}
+
 // applyPodQueueAlignment defaults the Kueue queue and max execution time on
-// standalone/leaf-queued Pods and aligns queue-class and priorityClassName.
-func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1.Pod, nsInfo *admissionNamespaceInfo, trusted bool) (bool, error) {
-	if !m.KueueEnabled {
+// standalone/leaf-queued Pods (including DevBox workload Pods) and aligns
+// queue-class and priorityClassName.
+func (m *PodMutator) applyPodQueueAlignment(
+	ctx context.Context,
+	mutated *corev1.Pod,
+	nsInfo *admissionNamespaceInfo,
+	trusted bool,
+	devBoxOwned bool,
+) (bool, error) {
+	if !m.KueueEnabled || !nsInfo.queueManaged {
 		return false, nil
 	}
 	changed := false
 	hasSuspendedParent := hasKueueSuspendedParent(mutated.OwnerReferences)
-	if !hasSuspendedParent && !trusted && mutated.Labels[labelKueueQueueName] == "" {
+	queueGoverned := !trusted || devBoxOwned
+	if !hasSuspendedParent && queueGoverned && mutated.Labels[labelKueueQueueName] == "" {
 		if mutated.Labels == nil {
 			mutated.Labels = map[string]string{}
 		}
@@ -2036,7 +2154,7 @@ func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1
 	if effectiveQueue == "" && mutated.Labels[naming.LabelQueueClass] == queueClassSpot {
 		effectiveQueue = naming.SpotQueueName
 	}
-	if !hasSuspendedParent && !trusted && effectiveQueue != "" && mutated.Labels[naming.LabelKueuePriorityClass] == "" {
+	if !hasSuspendedParent && queueGoverned && effectiveQueue != "" && mutated.Labels[naming.LabelKueuePriorityClass] == "" {
 		if wpc := defaultWorkloadPriorityClassForQueue(effectiveQueue); wpc != "" {
 			if mutated.Labels == nil {
 				mutated.Labels = map[string]string{}
@@ -2046,12 +2164,17 @@ func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1
 		}
 	}
 	origPriorityClass := mutated.Spec.PriorityClassName
-	qChanged, err := alignQueuePriorityAndLabels(
+	defaultNonSpotPriority := naming.PriorityBatch
+	if devBoxOwned {
+		defaultNonSpotPriority = naming.PriorityInteractive
+	}
+	qChanged, err := alignQueuePriorityAndLabelsWithDefault(
 		effectiveQueue,
 		&mutated.Labels,
 		&mutated.Spec,
 		true,
-		trusted,
+		!queueGoverned,
+		defaultNonSpotPriority,
 	)
 	if err != nil {
 		return false, err
@@ -2064,21 +2187,13 @@ func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1
 	// with the injected PriorityClass value (or clear it if lookup is unavailable) so
 	// Priority validation accepts the mutated Pod with the real integer priority.
 	if origPriorityClass == "" && mutated.Spec.PriorityClassName != "" {
-		pc := &schedulingv1.PriorityClass{}
-		if m.catalogReader() != nil && m.catalogReader().Get(ctx, types.NamespacedName{Name: mutated.Spec.PriorityClassName}, pc) == nil {
-			val := pc.Value
-			if mutated.Spec.Priority == nil || *mutated.Spec.Priority != val {
-				mutated.Spec.Priority = &val
-				changed = true
-			}
-		} else if mutated.Spec.Priority != nil {
-			mutated.Spec.Priority = nil
+		if m.syncInjectedPodPriority(ctx, mutated) {
 			changed = true
 		}
 	}
 	if !hasSuspendedParent && effectiveQueue != "" {
 		skipDefaultMaxExec := isPlatformServingControllerPod(mutated.OwnerReferences) && effectiveQueue != naming.SpotQueueName
-		tChanged, tErr := applyPodMaxExecTime(mutated, nsInfo, effectiveQueue, trusted, skipDefaultMaxExec)
+		tChanged, tErr := applyPodMaxExecTime(mutated, nsInfo, effectiveQueue, trusted, queueGoverned, skipDefaultMaxExec)
 		if tErr != nil {
 			return false, tErr
 		}
@@ -2087,6 +2202,23 @@ func (m *PodMutator) applyPodQueueAlignment(ctx context.Context, mutated *corev1
 		}
 	}
 	return changed, nil
+}
+
+func (m *PodMutator) syncInjectedPodPriority(ctx context.Context, pod *corev1.Pod) bool {
+	pc := &schedulingv1.PriorityClass{}
+	if m.catalogReader() != nil && m.catalogReader().Get(ctx, types.NamespacedName{Name: pod.Spec.PriorityClassName}, pc) == nil {
+		val := pc.Value
+		if pod.Spec.Priority == nil || *pod.Spec.Priority != val {
+			pod.Spec.Priority = &val
+			return true
+		}
+		return false
+	}
+	if pod.Spec.Priority != nil {
+		pod.Spec.Priority = nil
+		return true
+	}
+	return false
 }
 
 func helperRoleLabelKey(labels map[string]string, cfg *platform.Config, enabledIntegrations map[string]bool) (string, bool) {
@@ -2104,6 +2236,7 @@ func applyPodMaxExecTime(
 	nsInfo *admissionNamespaceInfo,
 	effectiveQueue string,
 	trusted bool,
+	injectDefault bool,
 	skipDefault bool,
 ) (bool, error) {
 	ceilingSecs, ceilingStr := nsInfo.maxExecTimeForQueue(effectiveQueue)
@@ -2115,7 +2248,7 @@ func applyPodMaxExecTime(
 		}
 		return false, nil
 	}
-	if trusted || skipDefault || ceilingStr == "" {
+	if !injectDefault || skipDefault || ceilingStr == "" {
 		return false, nil
 	}
 	if mutated.Labels == nil {
@@ -2144,10 +2277,21 @@ func defaultWorkloadPriorityClassForQueue(queueName string) string {
 
 func alignQueuePriorityAndLabels(
 	queueName string,
+	labels *map[string]string,
+	podSpec *corev1.PodSpec,
+	injectDefaults bool,
+	trusted bool,
+) (bool, error) {
+	return alignQueuePriorityAndLabelsWithDefault(queueName, labels, podSpec, injectDefaults, trusted, naming.PriorityBatch)
+}
+
+func alignQueuePriorityAndLabelsWithDefault(
+	queueName string,
 	_ *map[string]string,
 	podSpec *corev1.PodSpec,
 	injectDefaults bool,
 	trusted bool,
+	defaultNonSpotPriority string,
 ) (bool, error) {
 	changed := false
 	switch queueName {
@@ -2170,7 +2314,7 @@ func alignQueuePriorityAndLabels(
 		if podSpec != nil {
 			if podSpec.PriorityClassName == "" {
 				if injectDefaults && !trusted {
-					podSpec.PriorityClassName = naming.PriorityBatch
+					podSpec.PriorityClassName = defaultNonSpotPriority
 					changed = true
 				}
 			} else if !trusted && podSpec.PriorityClassName == naming.PrioritySpot {

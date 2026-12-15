@@ -28,9 +28,13 @@ import (
 	authnv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -2194,6 +2198,323 @@ func TestPodMutatorDefaultsToOptionalAndIgnoresInstanceTypeAnnotation(t *testing
 		if strings.HasPrefix(p.Path, "/spec/containers/0/resources") {
 			t.Fatalf("expected annotation instance-type to be ignored and native resources untouched, got patch %+v", p)
 		}
+	}
+}
+
+func TestPodMutatorDevBoxQueueInheritanceAndNonComputeBypass(t *testing.T) {
+	s := testScheme(t)
+	nsCompute := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-devbox",
+			Labels: map[string]string{
+				naming.LabelWorkspace:    "team-devbox",
+				naming.LabelQueueManaged: "true",
+			},
+		},
+	}
+	wsCompute := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-devbox"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue: naming.OndemandQueueName,
+				Spot: &v1.WorkspaceElasticQueueSpec{
+					Enabled:          new(true),
+					MaxExecutionTime: &metav1.Duration{Duration: 3600_000_000_000},
+				},
+			},
+		},
+		Status: v1.WorkspaceStatus{Namespace: "team-devbox", LocalQueue: naming.OndemandQueueName},
+	}
+	nsNoCompute := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-nocompute",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-nocompute",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	wsNoCompute := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-nocompute"},
+		Spec:       v1.WorkspaceSpec{},
+		Status:     v1.WorkspaceStatus{Namespace: "team-nocompute"},
+	}
+	itCPU := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-2c4g"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:    resource.MustParse("2"),
+			Memory: resource.MustParse("4Gi"),
+		},
+	}
+	pcInteractive := &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.PriorityInteractive},
+		Value:      1000,
+	}
+	pcSpot := &schedulingv1.PriorityClass{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.PrioritySpot},
+		Value:      -1000,
+	}
+	devboxReserved := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "devbox.scclabs.dev/v1alpha1",
+			"kind":       "DevBox",
+			"metadata": map[string]any{
+				"name":      "box-reserved",
+				"namespace": "team-devbox",
+				"uid":       "uid-box-reserved",
+				"labels": map[string]any{
+					labelKueueQueueName:                 naming.ReservedQueueName,
+					naming.LabelKueuePriorityClass:      naming.WorkloadPriorityReserved,
+					naming.LabelKueueMaxExecTimeSeconds: "7200",
+					naming.LabelInstanceType:            "cpu-2c4g",
+				},
+			},
+		},
+	}
+	devboxReserved.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBox"})
+
+	devboxSpot := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "devbox.scclabs.dev/v1alpha1",
+			"kind":       "DevBox",
+			"metadata": map[string]any{
+				"name":      "box-spot",
+				"namespace": "team-devbox",
+				"uid":       "uid-box-spot",
+				"labels": map[string]any{
+					labelKueueQueueName:      naming.SpotQueueName,
+					naming.LabelInstanceType: "cpu-2c4g",
+				},
+			},
+		},
+	}
+	devboxSpot.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBox"})
+
+	cfg := newPlatformLoaderForTest(t, s, "integrations:\n  devbox: true\n")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		nsCompute, wsCompute, nsNoCompute, wsNoCompute, itCPU, pcInteractive, pcSpot, devboxReserved, devboxSpot,
+	).Build()
+	m := &PodMutator{
+		Client:              c,
+		CatalogReader:       c,
+		Decoder:             admission.NewDecoder(s),
+		Config:              cfg,
+		KueueEnabled:        true,
+		EnabledIntegrations: map[string]bool{"devbox": true},
+	}
+
+	admitPod := func(ns, user string, pod *corev1.Pod) admission.Response {
+		raw, _ := json.Marshal(pod)
+		return m.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: ns,
+				UserInfo:  authnv1.UserInfo{Username: user},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+	hasPatch := func(resp admission.Response, path, wantVal string) bool {
+		for _, p := range resp.Patches {
+			if p.Path == path && fmt.Sprint(p.Value) == wantVal {
+				return true
+			}
+			if p.Path == "/metadata/labels" && strings.Contains(fmt.Sprint(p.Value), strings.TrimPrefix(strings.ReplaceAll(path, "~1", "/"), "/metadata/labels/")+":"+wantVal) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. DevBox Pod owned by box-reserved inherits queue=reserved, priority-class=ws-reserved,
+	//    max-exec-time-seconds=7200, instance-type=cpu-2c4g, and gets priorityClassName=ws-interactive + priority=1000.
+	zeroPrio := int32(0)
+	resPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "box-reserved",
+			Namespace: "team-devbox",
+			Labels:    map[string]string{naming.LabelManagedBy: "devbox"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "devbox.scclabs.dev/v1alpha1",
+				Kind:       "DevBox",
+				Name:       "box-reserved",
+				UID:        types.UID("uid-box-reserved"),
+				Controller: new(true),
+			}},
+		},
+		Spec: corev1.PodSpec{
+			Priority:   &zeroPrio,
+			Containers: []corev1.Container{{Name: "devbox", Image: "ubuntu:24.04"}},
+		},
+	}
+	respRes := admitPod("team-devbox", "system:serviceaccount:devbox-system:devbox-controller-manager", resPod)
+	if !respRes.Allowed {
+		t.Fatalf("expected reserved DevBox Pod allowed, got %+v", respRes.Result)
+	}
+	for _, want := range [][2]string{
+		{"/metadata/labels/kueue.x-k8s.io~1queue-name", naming.ReservedQueueName},
+		{"/metadata/labels/kueue.x-k8s.io~1priority-class", naming.WorkloadPriorityReserved},
+		{"/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds", "7200"},
+		{"/metadata/labels/workspace.scclabs.dev~1instance-type", "cpu-2c4g"},
+		{"/spec/priorityClassName", naming.PriorityInteractive},
+		{"/spec/priority", "1000"},
+	} {
+		if !hasPatch(respRes, want[0], want[1]) {
+			t.Fatalf("reserved DevBox Pod missing patch %s=%s; patches=%+v", want[0], want[1], respRes.Patches)
+		}
+	}
+
+	// 2. DevBox Pod owned by box-spot inherits queue=spot, defaults priority-class=ws-spot,
+	//    priorityClassName=ws-spot, priority=-1000, and Workspace spot max-exec-time-seconds=3600.
+	spotPod := resPod.DeepCopy()
+	spotPod.Name = "box-spot"
+	spotPod.OwnerReferences[0].Name = "box-spot"
+	spotPod.OwnerReferences[0].UID = types.UID("uid-box-spot")
+	respSpot := admitPod("team-devbox", "system:serviceaccount:devbox-system:devbox-controller-manager", spotPod)
+	if !respSpot.Allowed {
+		t.Fatalf("expected spot DevBox Pod allowed, got %+v", respSpot.Result)
+	}
+	for _, want := range [][2]string{
+		{"/metadata/labels/kueue.x-k8s.io~1queue-name", naming.SpotQueueName},
+		{"/metadata/labels/kueue.x-k8s.io~1priority-class", naming.WorkloadPrioritySpot},
+		{"/metadata/labels/kueue.x-k8s.io~1max-exec-time-seconds", "3600"},
+		{"/spec/priorityClassName", naming.PrioritySpot},
+		{"/spec/priority", "-1000"},
+	} {
+		if !hasPatch(respSpot, want[0], want[1]) {
+			t.Fatalf("spot DevBox Pod missing patch %s=%s; patches=%+v", want[0], want[1], respSpot.Patches)
+		}
+	}
+
+	// 3. Non-compute Workspace (spec.compute == nil): neither standalone Pods nor DevBox Pods receive Kueue queue injection.
+	noCompPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "plain-pod", Namespace: "team-nocompute"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}}},
+	}
+	respNoComp := admitPod("team-nocompute", "alice@example.com", noCompPod)
+	if !respNoComp.Allowed {
+		t.Fatalf("expected pod in non-compute Workspace allowed, got %+v", respNoComp.Result)
+	}
+	for _, p := range respNoComp.Patches {
+		if strings.Contains(p.Path, "queue-name") || strings.Contains(fmt.Sprint(p.Value), labelKueueQueueName) {
+			t.Fatalf("non-compute Workspace must not inject kueue queue-name, got patch %+v", p)
+		}
+	}
+
+	// Also verify WorkloadMutator skips queue injection on DevBox CRs in non-compute Workspaces.
+	wm := &WorkloadMutator{
+		Client:              c,
+		CatalogReader:       c,
+		Config:              cfg,
+		KueueEnabled:        true,
+		EnabledIntegrations: map[string]bool{"devbox": true},
+	}
+	devboxCR := map[string]any{
+		"apiVersion": "devbox.scclabs.dev/v1alpha1",
+		"kind":       "DevBox",
+		"metadata":   map[string]any{"name": "nc-box", "namespace": "team-nocompute"},
+		"spec":       map[string]any{"image": "ubuntu:24.04"},
+	}
+	rawDB, _ := json.Marshal(devboxCR)
+	respWM := wm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-nocompute",
+			UserInfo:  authnv1.UserInfo{Username: "alice@example.com"},
+			Object:    runtime.RawExtension{Raw: rawDB},
+		},
+	})
+	if !respWM.Allowed {
+		t.Fatalf("expected DevBox CR in non-compute Workspace allowed, got %+v", respWM.Result)
+	}
+	for _, p := range respWM.Patches {
+		if strings.Contains(p.Path, "queue-name") || strings.Contains(fmt.Sprint(p.Value), labelKueueQueueName) {
+			t.Fatalf("non-compute Workspace DevBox CR must not receive queue-name, got patch %+v", p)
+		}
+	}
+}
+
+func TestPodMutatorEphemeralContainerBlocksReservedSecretVolumeMount(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-eph-vol",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-eph-vol",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	hostkeySec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "devbox-gpu-hostkey",
+			Namespace: "team-eph-vol",
+			Labels:    map[string]string{naming.LabelManagedBy: "devbox"},
+		},
+		Data: map[string][]byte{"id_ed25519": []byte("secret")},
+	}
+	cfg := newPlatformLoaderForTest(t, s, "security:\n  protectedManagedBy:\n    - workspace\n    - devbox\n")
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, hostkeySec).Build()
+	m := &PodMutator{
+		Client:  c,
+		Decoder: admission.NewDecoder(s),
+		Config:  cfg,
+	}
+
+	basePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "devbox-gpu", Namespace: "team-eph-vol"},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name:         "ssh-hostkey",
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "devbox-gpu-hostkey"}},
+			}},
+			Containers: []corev1.Container{{Name: "devbox", Image: "ubuntu:24.04"}},
+		},
+	}
+	oldRaw, _ := json.Marshal(basePod)
+
+	// 1. Clean ephemeralContainer (no mount of ssh-hostkey) is allowed.
+	okPod := basePod.DeepCopy()
+	okPod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+		EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "dbg-ok", Image: "busybox:1.36"},
+	}}
+	okRaw, _ := json.Marshal(okPod)
+	respOK := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation:   admissionv1.Update,
+			SubResource: "ephemeralcontainers",
+			Namespace:   "team-eph-vol",
+			UserInfo:    authnv1.UserInfo{Username: "alice@example.com"},
+			Object:      runtime.RawExtension{Raw: okRaw},
+			OldObject:   runtime.RawExtension{Raw: oldRaw},
+		},
+	})
+	if !respOK.Allowed {
+		t.Fatalf("expected clean ephemeralContainer allowed on DevBox Pod, got %+v", respOK.Result)
+	}
+
+	// 2. EphemeralContainer attempting to mount protected volume ssh-hostkey is denied.
+	badPod := basePod.DeepCopy()
+	badPod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+		EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+			Name:         "dbg-leak",
+			Image:        "busybox:1.36",
+			VolumeMounts: []corev1.VolumeMount{{Name: "ssh-hostkey", MountPath: "/tmp/leak"}},
+		},
+	}}
+	badRaw, _ := json.Marshal(badPod)
+	respBad := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation:   admissionv1.Update,
+			SubResource: "ephemeralcontainers",
+			Namespace:   "team-eph-vol",
+			UserInfo:    authnv1.UserInfo{Username: "alice@example.com"},
+			Object:      runtime.RawExtension{Raw: badRaw},
+			OldObject:   runtime.RawExtension{Raw: oldRaw},
+		},
+	})
+	if respBad.Allowed {
+		t.Fatal("expected ephemeralContainer mounting managed-by=devbox Secret volume to be denied")
 	}
 }
 

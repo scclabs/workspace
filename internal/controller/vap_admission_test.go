@@ -311,6 +311,62 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		tamperDevBoxLabel.Labels["devbox.scclabs.dev/devbox"] = "other"
 		Expect(tenantCli.Update(ctx, tamperDevBoxLabel)).To(Satisfy(apierrors.IsForbidden))
 
+		// EphemeralContainer debugging on a DevBox Pod carrying a reserved Secret volume is allowed
+		// when the debug container does not mount the reserved Secret volume, and denied if it does.
+		devboxSecPod := devboxPod.DeepCopy()
+		devboxSecPod.Name = "devbox-eph-secret-ok"
+		devboxSecPod.ResourceVersion = ""
+		devboxSecPod.UID = ""
+		devboxSecPod.Spec.Volumes = []corev1.Volume{{
+			Name: "ssh-hostkey",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{SecretName: "devbox-webhook-server-cert"},
+			},
+		}}
+		Expect(devboxCli.Create(ctx, devboxSecPod)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, devboxSecPod)) })
+
+		ephBad := devboxSecPod.DeepCopy()
+		ephBad.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:         "dbg-leak",
+				Image:        "ubuntu:24.04",
+				VolumeMounts: []corev1.VolumeMount{{Name: "ssh-hostkey", MountPath: "/tmp/leak"}},
+			},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephBad)).To(Satisfy(apierrors.IsForbidden))
+
+		ephOK := devboxSecPod.DeepCopy()
+		ephOK.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:  "dbg-clean",
+				Image: "ubuntu:24.04",
+			},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephOK)).To(Succeed())
+
+		// Non-compute Workspace (no queue-managed / kueue-managed label) allows DevBox CR without queue-name.
+		ncNS := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "vap-nocompute-devbox",
+				Labels: map[string]string{
+					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
+					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, ncNS)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ncNS)) })
+		ncDevBox := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "devbox.scclabs.dev/v1alpha1",
+				"kind":       "DevBox",
+				"metadata":   map[string]any{"name": "nc-box", "namespace": ncNS.Name},
+				"spec":       map[string]any{"image": "ubuntu:24.04"},
+			},
+		}
+		Expect(tenantCli.Create(ctx, ncDevBox)).To(Succeed())
+
 		// Tenant creating a Pod with overlay.nri.scclabs.dev/* is rejected.
 		spoofNRIPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1625,7 +1681,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			}
 		}
 
-		// 1. Whitelisted tagged, port-qualified tagged, and immutable digest DevBoxes are allowed.
+		// 1. Whitelisted tagged, port-qualified tagged, immutable digest, and cluster DevBoxTemplate-backed DevBoxes are allowed.
 		okBoxes := []struct {
 			name string
 			spec map[string]any
@@ -1633,19 +1689,23 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			{"db-ok-tag", map[string]any{"image": "harbor.example.com/team/devbox:v1.0"}},
 			{"db-ok-port-tag", map[string]any{"image": "harbor.example.com:5000/team/devbox:v1.0"}},
 			{"db-ok-digest", map[string]any{"image": "nvcr.io/nvidia/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
+			{"db-ok-template-ref", map[string]any{"templateRef": map[string]any{"name": "gpu-jupyter-docker"}}},
 		}
 		for _, tc := range okBoxes {
 			box := newDevBox(tc.name, tc.spec)
 			Expect(tenantCli.Create(ctx, box)).To(Succeed(), "expected allow for %s", tc.name)
 		}
 
-		// 1b. Empty/missing spec.image is denied (hardened against image-policy bypass).
+		// 1b. Empty/missing spec.image without a valid templateRef.name is denied, and explicit
+		//     disallowed spec.image alongside templateRef.name is still denied.
 		for _, tc := range []struct {
 			name string
 			spec map[string]any
 		}{
 			{"missing-image", map[string]any{}},
 			{"empty-image", map[string]any{"image": ""}},
+			{"empty-template-ref", map[string]any{"templateRef": map[string]any{"name": "  "}}},
+			{"template-ref-bad-image", map[string]any{"templateRef": map[string]any{"name": "gpu-jupyter-docker"}, "image": "docker.io/library/ubuntu:latest"}},
 		} {
 			bad := newDevBox("db-bad-"+tc.name, tc.spec)
 			err := tenantCli.Create(ctx, bad)

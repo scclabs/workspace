@@ -341,3 +341,41 @@ func TestParseUnstructuredGPUQtyClampsOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalQueueWithOptionsStopPolicy(t *testing.T) {
+	openLQ := LocalQueueWithOptions(LocalQueueOptions{
+		Namespace:    "team-a",
+		Name:         "ondemand",
+		ClusterQueue: "ws-shared-root-gpu-pool-ondemand",
+		ShardLabel:   "2",
+		Suspend:      false,
+		StopPolicy:   string(v1.SuspendPolicyHoldAndDrain),
+	})
+	if sp, _, _ := unstructured.NestedString(openLQ.Object, "spec", "stopPolicy"); sp != "None" {
+		t.Fatalf("open LocalQueue stopPolicy = %q, want None", sp)
+	}
+	if cq, _, _ := unstructured.NestedString(openLQ.Object, "spec", "clusterQueue"); cq != "ws-shared-root-gpu-pool-ondemand" {
+		t.Fatalf("open LocalQueue clusterQueue = %q", cq)
+	}
+
+	holdLQ := LocalQueueWithOptions(LocalQueueOptions{
+		Namespace:    "team-a",
+		Name:         "ondemand",
+		ClusterQueue: "ws-shared-root-gpu-pool-ondemand",
+		Suspend:      true,
+	})
+	if sp, _, _ := unstructured.NestedString(holdLQ.Object, "spec", "stopPolicy"); sp != "Hold" {
+		t.Fatalf("default suspended LocalQueue stopPolicy = %q, want Hold", sp)
+	}
+
+	drainLQ := LocalQueueWithOptions(LocalQueueOptions{
+		Namespace:    "team-a",
+		Name:         "ondemand",
+		ClusterQueue: "ws-shared-root-gpu-pool-ondemand",
+		Suspend:      true,
+		StopPolicy:   string(v1.SuspendPolicyHoldAndDrain),
+	})
+	if sp, _, _ := unstructured.NestedString(drainLQ.Object, "spec", "stopPolicy"); sp != "HoldAndDrain" {
+		t.Fatalf("drain suspended LocalQueue stopPolicy = %q, want HoldAndDrain", sp)
+	}
+}
