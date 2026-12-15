@@ -19,8 +19,8 @@ spec:
     targetPort: {{ $wh.port | default 9443 }}
   selector:
     app.kubernetes.io/name: {{ include "workspace.name" . }}
-    {{- if $dedicated }}
     app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- if $dedicated }}
     control-plane: webhook-server
     {{- else }}
     control-plane: controller-manager

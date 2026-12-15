@@ -945,8 +945,11 @@ func TestB1_WorkspaceMutatorMaterializationDeletionProtectionAndSharding(t *test
 	if err := json.Unmarshal(applyAdmissionPatches(t, rawWS, resp), &outWS); err != nil {
 		t.Fatalf("unmarshal patched Workspace: %v", err)
 	}
-	if outWS.Annotations[naming.AnnotationTemplateApplied] != "gpu-standard@3" {
-		t.Fatalf("template-applied = %q, want gpu-standard@3", outWS.Annotations[naming.AnnotationTemplateApplied])
+	// BUG-02: WorkspaceMutator merges defaults without stamping template-applied so
+	// adopt-scope-policy never rejects Tier 1 CREATE; WorkspaceReconciler persists
+	// Status.AppliedTemplate on first reconcile.
+	if outWS.Annotations[naming.AnnotationTemplateApplied] != "" {
+		t.Fatalf("template-applied = %q, want empty at admission time (BUG-02)", outWS.Annotations[naming.AnnotationTemplateApplied])
 	}
 	if outWS.Spec.Compute == nil ||
 		outWS.Spec.Compute.DefaultQueue != naming.OndemandQueueName ||

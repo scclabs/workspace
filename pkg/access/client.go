@@ -182,8 +182,12 @@ func ParseExpiration(expiresAtRaw string, ttl time.Duration, now time.Time) (*ti
 	if ttl < 0 {
 		return nil, fmt.Errorf("ttl must be positive, got %s", ttl)
 	}
+	refNow := now.UTC()
+	if refNow.IsZero() {
+		refNow = time.Now().UTC()
+	}
 	if ttl > 0 {
-		t := now.UTC().Add(ttl)
+		t := refNow.Add(ttl)
 		return &t, nil
 	}
 	if raw == "" {
@@ -194,10 +198,6 @@ func ParseExpiration(expiresAtRaw string, ttl time.Duration, now time.Time) (*ti
 		return nil, fmt.Errorf("invalid expiresAt %q (must be RFC3339, e.g. 2027-01-01T00:00:00Z): %w", raw, err)
 	}
 	t := parsed.UTC()
-	refNow := now.UTC()
-	if refNow.IsZero() {
-		refNow = time.Now().UTC()
-	}
 	if t.Before(refNow) {
 		return nil, fmt.Errorf("expiresAt %q must not be in the past", raw)
 	}

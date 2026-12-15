@@ -586,7 +586,15 @@ func (r *WorkspaceReconciler) reconcileSharedStageIfNeeded(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 	adopted, hadShared bool, prev *workspaceSyncState, digests workspaceStageDigests,
 ) (bool, time.Duration, error) {
-	if !r.SyncDisabled || !boolOrDefault(ws.Spec.SyncSharedResources, !adopted) {
+	// LEG-03: WorkspaceReconciler exclusively owns shared resources and CSI mask ConfigMaps
+	// for Workspace-backed namespaces. When syncSharedResources is disabled (or toggled off),
+	// clean up any previously mirrored resources instead of racing with NamespaceSyncReconciler.
+	if !boolOrDefault(ws.Spec.SyncSharedResources, !adopted) {
+		if hadShared {
+			if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
+				return false, 0, err
+			}
+		}
 		return true, 0, nil
 	}
 	if prev != nil && (prev.dirtyStages&stageShared) == 0 && prev.lastSharedReady && prev.digests.shared == digests.shared {
@@ -657,8 +665,17 @@ func (r *WorkspaceReconciler) evaluateRegistryReadiness(ws *v1.Workspace) bool {
 		return meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionRegistry)
 	}
 	// When Harbor async reconciler is disabled on this operator, maintain Disabled status inline.
+	prevProj := preservedProvisionedProject(ws.Status.Registry)
 	if ws.Spec.Registry == nil {
-		ws.Status.Registry = nil
+		if prevProj != "" {
+			ws.Status.Registry = &v1.WorkspaceRegistryStatus{
+				Phase:              registryPhaseDisabled,
+				ProvisionedProject: prevProj,
+				Message:            "registry integration disabled via spec.registry removal",
+			}
+		} else {
+			ws.Status.Registry = nil
+		}
 		meta.RemoveStatusCondition(&ws.Status.Conditions, v1.ConditionRegistry)
 		return true
 	}
@@ -667,8 +684,9 @@ func (r *WorkspaceReconciler) evaluateRegistryReadiness(ws *v1.Workspace) bool {
 		msg = "registry integration disabled via spec.registry.enabled"
 	}
 	ws.Status.Registry = &v1.WorkspaceRegistryStatus{
-		Phase:   registryPhaseDisabled,
-		Message: msg,
+		Phase:              registryPhaseDisabled,
+		ProvisionedProject: prevProj,
+		Message:            msg,
 	}
 	setCondition(ws, v1.ConditionRegistry, metav1.ConditionTrue, reasonDisabled, msg)
 	return true

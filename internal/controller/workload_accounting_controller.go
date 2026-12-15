@@ -133,6 +133,7 @@ func (d *dedupRing) count() int {
 type activeWorkloadSession struct {
 	uid        string
 	workspace  string
+	namespace  string
 	admittedAt time.Time
 	usage      map[metrics.GPUUsageKey]int32
 }
@@ -146,13 +147,60 @@ type WorkloadAccountingReconciler struct {
 	MaxConcurrentReconciles int
 	Now                     func() time.Time
 
-	mu       sync.Mutex
-	active   map[string]activeWorkloadSession
-	recorded dedupRing
+	mu                sync.Mutex
+	active            map[string]activeWorkloadSession
+	recorded          dedupRing
+	deletedWorkspaces map[string]time.Time
 }
 
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch
-// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloadpriorityclasses,verbs=get;list;watch;create;update;patch;delete
+
+const deletedWorkspaceTombstoneTTL = 10 * time.Minute
+
+func (r *WorkloadAccountingReconciler) markWorkspaceDeleted(wsName string) {
+	if wsName == "" {
+		return
+	}
+	now := r.now()
+	r.mu.Lock()
+	if r.deletedWorkspaces == nil {
+		r.deletedWorkspaces = map[string]time.Time{}
+	}
+	r.deletedWorkspaces[wsName] = now
+	for k, sess := range r.active {
+		if sess.workspace == wsName {
+			delete(r.active, k)
+		}
+	}
+	for name, ts := range r.deletedWorkspaces {
+		if now.Sub(ts) > deletedWorkspaceTombstoneTTL {
+			delete(r.deletedWorkspaces, name)
+		}
+	}
+	r.mu.Unlock()
+	metrics.DeleteComputeGPUSeconds(wsName)
+}
+
+func (r *WorkloadAccountingReconciler) clearWorkspaceDeleted(wsName string) {
+	if wsName == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.deletedWorkspaces, wsName)
+	r.mu.Unlock()
+}
+
+func (r *WorkloadAccountingReconciler) isWorkspaceDeletedLocked(wsName string, now time.Time) bool {
+	ts, ok := r.deletedWorkspaces[wsName]
+	if !ok {
+		return false
+	}
+	if now.Sub(ts) > deletedWorkspaceTombstoneTTL {
+		delete(r.deletedWorkspaces, wsName)
+		return false
+	}
+	return true
+}
 
 func (r *WorkloadAccountingReconciler) now() time.Time {
 	if r.Now != nil {
@@ -169,7 +217,7 @@ func (r *WorkloadAccountingReconciler) Reconcile(ctx context.Context, req ctrl.R
 	wl.SetGroupVersionKind(kueue.WorkloadGVK)
 	if err := r.Get(ctx, req.NamespacedName, wl); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.finishSession(key, r.now())
+			r.finishSession(ctx, key, r.now())
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -189,6 +237,10 @@ func (r *WorkloadAccountingReconciler) Reconcile(ctx context.Context, req ctrl.R
 			return ctrl.Result{}, nil
 		}
 		r.mu.Lock()
+		if r.isWorkspaceDeletedLocked(wsName, r.now()) {
+			r.mu.Unlock()
+			return ctrl.Result{}, nil
+		}
 		if r.active == nil {
 			r.active = map[string]activeWorkloadSession{}
 		}
@@ -202,6 +254,7 @@ func (r *WorkloadAccountingReconciler) Reconcile(ctx context.Context, req ctrl.R
 		r.active[key] = activeWorkloadSession{
 			uid:        string(wl.GetUID()),
 			workspace:  wsName,
+			namespace:  wl.GetNamespace(),
 			admittedAt: admittedAt,
 			usage:      usage,
 		}
@@ -221,12 +274,16 @@ func (r *WorkloadAccountingReconciler) Reconcile(ctx context.Context, req ctrl.R
 	return ctrl.Result{}, nil
 }
 
-func (r *WorkloadAccountingReconciler) finishSession(key string, endAt time.Time) {
+func (r *WorkloadAccountingReconciler) finishSession(ctx context.Context, key string, endAt time.Time) {
 	now := r.now()
 	r.mu.Lock()
 	sess, ok := r.active[key]
 	if ok {
 		delete(r.active, key)
+	}
+	if ok && r.isWorkspaceDeletedLocked(sess.workspace, now) {
+		r.mu.Unlock()
+		return
 	}
 	var dedupKey string
 	if ok && sess.uid != "" && !sess.admittedAt.IsZero() {
@@ -238,6 +295,9 @@ func (r *WorkloadAccountingReconciler) finishSession(key string, endAt time.Time
 	}
 	r.mu.Unlock()
 	if !ok || len(sess.usage) == 0 {
+		return
+	}
+	if sess.namespace != "" && r.resolveWorkspaceName(ctx, sess.namespace) != sess.workspace {
 		return
 	}
 	if elapsed := endAt.Sub(sess.admittedAt); elapsed > 0 {
@@ -296,11 +356,21 @@ func (r *WorkloadAccountingReconciler) recordWorkloadCompletion(
 		sess = activeWorkloadSession{
 			uid:        uid,
 			workspace:  wsName,
+			namespace:  wl.GetNamespace(),
 			admittedAt: effectiveAdmittedAt,
 			usage:      usage,
 		}
 	}
 
+	r.mu.Lock()
+	deleted := r.isWorkspaceDeletedLocked(sess.workspace, now)
+	r.mu.Unlock()
+	if deleted {
+		return
+	}
+	if sess.namespace != "" && r.resolveWorkspaceName(ctx, sess.namespace) != sess.workspace {
+		return
+	}
 	if elapsed := endAt.Sub(sess.admittedAt); elapsed > 0 {
 		metrics.AddComputeGPUSeconds(sess.workspace, sess.usage, elapsed.Seconds())
 		if dedupKey != "" {
@@ -446,17 +516,41 @@ func workloadConditionTrue(wl *unstructured.Unstructured, condType string) bool 
 func (r *WorkloadAccountingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	wl := &unstructured.Unstructured{}
 	wl.SetGroupVersionKind(kueue.WorkloadGVK)
-	wsDeleteCleanup := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+	wsLifecycle := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		if o != nil && o.GetName() != "" {
-			metrics.DeleteComputeGPUSeconds(o.GetName())
+			if !o.GetDeletionTimestamp().IsZero() {
+				r.markWorkspaceDeleted(o.GetName())
+			} else {
+				var cur v1.Workspace
+				if err := r.Get(context.Background(), client.ObjectKey{Name: o.GetName()}, &cur); apierrors.IsNotFound(err) {
+					r.markWorkspaceDeleted(o.GetName())
+				} else if err == nil {
+					r.clearWorkspaceDeleted(o.GetName())
+				}
+			}
 		}
 		return nil
 	})
-	wsDeleteOnly := predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return false },
-		UpdateFunc:  func(event.UpdateEvent) bool { return false },
+	wsDeleteOrCreate := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			if e.Object != nil && e.Object.GetName() != "" {
+				r.clearWorkspaceDeleted(e.Object.GetName())
+			}
+			return false
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectNew != nil && !e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				r.markWorkspaceDeleted(e.ObjectNew.GetName())
+			}
+			return false
+		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
-		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if e.Object != nil && e.Object.GetName() != "" {
+				r.markWorkspaceDeleted(e.Object.GetName())
+			}
+			return false
+		},
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("kueue-workload-accounting").
@@ -475,7 +569,7 @@ func (r *WorkloadAccountingReconciler) SetupWithManager(mgr ctrl.Manager) error 
 			},
 			DeleteFunc: func(e event.DeleteEvent) bool { return true },
 		})).
-		Watches(&v1.Workspace{}, wsDeleteCleanup, builder.WithPredicates(wsDeleteOnly)).
+		Watches(&v1.Workspace{}, wsLifecycle, builder.WithPredicates(wsDeleteOrCreate)).
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Complete(r)
 }

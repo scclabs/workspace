@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Cross-artifact consistency gate (14 CI-blocking gates).
+# Cross-artifact consistency gate (20 CI-blocking gates).
 #
-# Verifies that the Helm chart, generated CRD/RBAC manifests, Prometheus metrics,
-# Go package boundaries, CLI flags, platform Config schema, samples, and docs
-# have not drifted apart.
+# Verifies that the Helm chart, generated CRD/RBAC manifests, VAP annotations &
+# CEL expressions, Webhook -> VAP chains, Prometheus metrics, Go package
+# boundaries, CLI flags/subcommands, platform Config schema, samples, supply
+# chain pins, and docs have not drifted apart.
 #
 # Usage:
 #   ./hack/verify-consistency.sh
@@ -186,7 +187,7 @@ fi
 # 4. Forbidden legacy terms ---------------------------------------------------
 section "4. Forbidden legacy terms in README.md, docs/, charts/, config/"
 
-legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|harbor-allow-insecure-http|adopt-legacy-namespace|tidal-draining|globalEgressAllowNamespaces'
+legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|harbor-allow-insecure-http|adopt-legacy-namespace|tidal-draining|globalEgressAllowNamespaces|ws-shared-|frozen-roleref'
 if grep -rnE "$legacy_pattern" README.md docs/ charts/ config/ \
   --exclude='implementation-plan.md' >"$tmp_dir/legacy-terms.txt" 2>/dev/null; then
   fail "forbidden legacy term(s) found:"
@@ -289,8 +290,8 @@ if command -v go >/dev/null 2>&1; then
   fi
 fi
 
-# 10. Manager CLI flags parity (cmd/main.go -> docs/deployment.md) ------------
-section "10. Manager CLI flags parity (cmd/main.go -> docs/deployment.md)"
+# 10. Manager CLI flags 3-way parity ------------------------------------------
+section "10. Manager CLI flags 3-way parity (cmd/main.go <-> charts/templates <-> docs/deployment.md)"
 
 if [ ! -f "cmd/main.go" ] || [ ! -f "docs/deployment.md" ]; then
   fail "missing cmd/main.go or docs/deployment.md"
@@ -298,10 +299,10 @@ else
   grep -oE 'flag\.[A-Za-z0-9]+Var\([^,]+,[[:space:]]*"[a-z0-9-]+"' cmd/main.go \
     | sed -E 's/.*"([a-z0-9-]+)"/\1/' \
     | sort -u >"$tmp_dir/main-flags.txt" || true
+
   missing_flags=0
   while IFS= read -r fl; do
     [ -n "$fl" ] || continue
-    # Skip grouped short cert suffix flags documented concisely as --webhook-cert-path / -name / -key
     case "$fl" in
       webhook-cert-name|webhook-cert-key|metrics-cert-name|metrics-cert-key) continue ;;
     esac
@@ -313,10 +314,31 @@ else
   if [ "$missing_flags" -eq 0 ]; then
     pass "all manager flags in cmd/main.go are documented in docs/deployment.md"
   fi
+
+  # Verify every --flag passed in manager / global / webhook Helm templates exists in cmd/main.go (or zap).
+  grep -hoE -- '--[a-z][a-z0-9-]+' \
+    charts/workspace/templates/manager/manager.yaml \
+    charts/workspace/templates/manager/global-deployment.yaml \
+    charts/workspace/templates/webhook/deployment.yaml \
+    | sed 's/^--//' | sort -u >"$tmp_dir/chart-flags.txt" || true
+  unknown_chart_flags=0
+  while IFS= read -r cfl; do
+    [ -n "$cfl" ] || continue
+    case "$cfl" in
+      zap-*) continue ;;
+    esac
+    if ! grep -Fxq "$cfl" "$tmp_dir/main-flags.txt"; then
+      fail "Helm deployment template passes unknown manager flag --${cfl} (not in cmd/main.go)"
+      unknown_chart_flags=$((unknown_chart_flags + 1))
+    fi
+  done <"$tmp_dir/chart-flags.txt"
+  if [ "$unknown_chart_flags" -eq 0 ]; then
+    pass "all Helm manager/global/webhook flags match cmd/main.go"
+  fi
 fi
 
-# 11. platform.Config schema keys <-> docs/deployment.md ----------------------
-section "11. platform.Config schema keys <-> docs/deployment.md"
+# 11. platform.Config schema & ParseStrict (docs + rendered ConfigMaps) -------
+section "11. platform.Config schema & ParseStrict (docs/deployment.md + configmap-platform.yaml)"
 
 if [ ! -f "pkg/platform/config.go" ] || [ ! -f "docs/deployment.md" ]; then
   fail "missing pkg/platform/config.go or docs/deployment.md"
@@ -330,6 +352,7 @@ else
     exemptNamespaceSuffixes \
     blockedSharedSecretNames \
     vendorRules \
+    resourcePrefix \
     allowedAnnotationPrefixes \
     forbiddenAnnotationKeys \
     csiConfigMasks \
@@ -346,32 +369,49 @@ else
   if [ "$missing_keys" -eq 0 ]; then
     pass "critical platform.Config keys verified in both code and docs/deployment.md"
   fi
+
+  if command -v go >/dev/null 2>&1 && command -v helm >/dev/null 2>&1; then
+    if go test -count=1 -run '^TestConsistencyDocsAndChartPlatformConfigParseStrict$' ./test/chart/... >"$tmp_dir/gate11.out" 2>&1; then
+      pass "docs/deployment.md YAML and rendered configmap-platform.yaml passed platform.ParseStrict"
+    else
+      fail "platform.ParseStrict gate failed:"
+      sed 's/^/        /' "$tmp_dir/gate11.out" >&2
+    fi
+  fi
 fi
 
-# 12. Workspace Condition constants <-> docs/crd.md ---------------------------
-section "12. Workspace Condition constants (api/v1alpha1/workspace_types.go <-> docs/crd.md)"
+# 12. Workspace Condition & CRD field parity ----------------------------------
+section "12. CRD Conditions & spec.registry field parity (api/v1alpha1 + pkg/naming <-> docs/crd.md)"
 
 if [ ! -f "api/v1alpha1/workspace_types.go" ] || [ ! -f "docs/crd.md" ]; then
   fail "missing api/v1alpha1/workspace_types.go or docs/crd.md"
 else
-  grep -oE 'Condition[A-Za-z]+[[:space:]]*=[[:space:]]*"[A-Za-z]+"' api/v1alpha1/workspace_types.go \
-    | sed -E 's/.*"([A-Za-z]+)"/\1/' \
-    | sort -u >"$tmp_dir/ws-conditions.txt" || true
+  {
+    grep -oE 'Condition[A-Za-z]+[[:space:]]*=[[:space:]]*"[A-Za-z]+"' api/v1alpha1/workspace_types.go || true
+    grep -oE 'Condition[A-Za-z]+[[:space:]]*=[[:space:]]*"[A-Za-z]+"' pkg/naming/naming.go || true
+  } | sed -E 's/.*"([A-Za-z]+)"/\1/' | sort -u >"$tmp_dir/ws-conditions.txt"
   missing_conds=0
   while IFS= read -r cond; do
     [ -n "$cond" ] || continue
     if ! grep -Fq "$cond" docs/crd.md; then
-      fail "Workspace condition $cond in api/v1alpha1/workspace_types.go missing from docs/crd.md"
+      fail "Workspace condition $cond missing from docs/crd.md"
       missing_conds=$((missing_conds + 1))
     fi
   done <"$tmp_dir/ws-conditions.txt"
   if [ "$missing_conds" -eq 0 ]; then
     pass "all Workspace Condition constants documented in docs/crd.md"
   fi
+
+  if grep -nE 'keepLastPushed|immutableTags|schedule:[[:space:]]*Weekly|public:[[:space:]]*false' docs/crd.md >"$tmp_dir/fictional-crd.txt" 2>/dev/null; then
+    fail "fictional spec.registry field(s) found in docs/crd.md:"
+    sed 's/^/        /' "$tmp_dir/fictional-crd.txt" >&2
+  else
+    pass "zero fictional spec.registry fields in docs/crd.md"
+  fi
 fi
 
-# 13. RBAC least-privilege & parity invariants --------------------------------
-section "13. RBAC least-privilege and kustomize/Helm parity"
+# 13. RBAC dual-source diff & least-privilege invariants ----------------------
+section "13. RBAC dual-source parity (config/rbac/role.yaml <-> Helm) & least-privilege modes"
 
 if [ ! -f "config/rbac/role.yaml" ]; then
   fail "missing config/rbac/role.yaml"
@@ -389,17 +429,18 @@ if command -v helm >/dev/null 2>&1; then
     pass "default Helm manager-role has zero cluster-wide Secret write verbs"
   fi
 
-  helm template workspace charts/workspace --namespace workspace-system --set crd.enabled=false --set webhook.enabled=true --set webhook.deployment.dedicated=true --set certManager.enabled=true -s templates/rbac/webhook-rbac.yaml >"$tmp_dir/webhook-role.yaml"
-  if grep -E '^[[:space:]]*-[[:space:]]*(create|update|patch|delete|bind)[[:space:]]*$' "$tmp_dir/webhook-role.yaml" >"$tmp_dir/wh-writes.txt"; then
-    fail "dedicated webhook-role grants forbidden write verbs:"
-    sed 's/^/        /' "$tmp_dir/wh-writes.txt" >&2
-  else
-    pass "dedicated webhook-role is strictly read-only (zero write verbs)"
+  if command -v go >/dev/null 2>&1; then
+    if go test -count=1 -run '^TestConsistencyRBACRoleParity$' ./test/chart/... >"$tmp_dir/gate13.out" 2>&1; then
+      pass "config/rbac/role.yaml parity + mode=webhook + webhook-rbac + mode=global least-privilege passed"
+    else
+      fail "RBAC parity / least-privilege gate failed:"
+      sed 's/^/        /' "$tmp_dir/gate13.out" >&2
+    fi
   fi
 fi
 
-# 14. 14-combination Helm render matrix closure -------------------------------
-section "14. Helm render matrix closure (14 deployment profiles)"
+# 14. Helm render matrix + null blocks + invalid topology fail ----------------
+section "14. Helm render matrix closure (14 profiles + null blocks + negative topology fail)"
 
 if command -v helm >/dev/null 2>&1; then
   matrix_failures=0
@@ -419,7 +460,7 @@ if command -v helm >/dev/null 2>&1; then
   run_matrix_case "05-sharding-4-dedicated-webhook" --set manager.sharding.enabled=true --set manager.sharding.shardCount=4 --set webhook.enabled=true --set webhook.deployment.dedicated=true --set certManager.enabled=true
   run_matrix_case "06-split-control-plane" --set topology.splitControlPlane.enabled=true --set topology.splitControlPlane.shards.count=4 --set webhook.enabled=true --set webhook.deployment.dedicated=true --set certManager.enabled=true --set prometheus.enabled=true --set networkPolicy.enabled=true
   run_matrix_case "07-mode-controller" --set manager.mode=controller
-  run_matrix_case "08-mode-webhook" --set manager.mode=webhook --set certManager.enabled=true
+  run_matrix_case "08-mode-webhook" --set manager.mode=webhook --set webhook.enabled=true --set certManager.enabled=true
   run_matrix_case "09-mode-global" --set manager.mode=global
   run_matrix_case "10-mode-workspace-shard" --set manager.mode=workspace-shard --set manager.sharding.enabled=true --set manager.sharding.shardCount=2
   run_matrix_case "11-registry-harbor" --set registry.enabled=true --set registry.harbor.url=https://harbor.example.com --set registry.harbor.existingSecret=harbor-creds
@@ -430,6 +471,176 @@ if command -v helm >/dev/null 2>&1; then
   if [ "$matrix_failures" -eq 0 ]; then
     pass "all 14 Helm deployment profiles rendered cleanly"
   fi
+
+  if command -v go >/dev/null 2>&1; then
+    if go test -count=1 -run '^TestConsistencyHelmNullAndInvalidTopologyFail$' ./test/chart/... >"$tmp_dir/gate14.out" 2>&1; then
+      pass "Helm null value blocks & invalid topology fail guards passed"
+    else
+      fail "Helm null / invalid topology guard failed:"
+      sed 's/^/        /' "$tmp_dir/gate14.out" >&2
+    fi
+  fi
+fi
+
+# 15. VAP annotation/label literal alignment vs pkg/naming/naming.go ----------
+section "15. VAP annotation/label literals <-> pkg/naming/naming.go"
+
+grep -hoE '(security\.)?workspace\.scclabs\.dev/[a-z0-9-]+' \
+  charts/workspace/templates/admission/*.yaml \
+  charts/workspace/templates/rbac/*.yaml \
+  charts/workspace/templates/webhook/*.yaml \
+  | sort -u >"$tmp_dir/vap-keys.txt" || true
+
+unknown_vap_keys=0
+while IFS= read -r key; do
+  [ -n "$key" ] || continue
+  # Explicitly allow legacy/RBAC-aggregation keys that are intentionally not in pkg/naming/naming.go.
+  case "$key" in
+    workspace.scclabs.dev/aggregate-to-admin|\
+    workspace.scclabs.dev/aggregate-to-catalog-viewer|\
+    workspace.scclabs.dev/aggregate-to-edit|\
+    workspace.scclabs.dev/aggregate-to-external-runner|\
+    workspace.scclabs.dev/aggregate-to-member|\
+    workspace.scclabs.dev/aggregate-to-view|\
+    workspace.scclabs.dev/applied-template-defaults)
+      continue ;;
+  esac
+  if ! grep -Fq "\"${key}\"" pkg/naming/naming.go; then
+    fail "VAP/RBAC/Webhook literal ${key} is not declared in pkg/naming/naming.go (prevents typos like frozen-roleref)"
+    unknown_vap_keys=$((unknown_vap_keys + 1))
+  fi
+done <"$tmp_dir/vap-keys.txt"
+if [ "$unknown_vap_keys" -eq 0 ]; then
+  pass "all $(wc -l <"$tmp_dir/vap-keys.txt" | tr -d ' ') VAP/RBAC/Webhook workspace.scclabs.dev/* literals verified against pkg/naming/naming.go"
+fi
+
+# 16. Full rendered VAP & Webhook CEL compilation -----------------------------
+section "16. Rendered VAP & MutatingWebhookConfiguration CEL compilation (4 profiles)"
+
+if command -v go >/dev/null 2>&1 && command -v helm >/dev/null 2>&1; then
+  if go test -count=1 -run '^TestConsistencyRenderedVAPsCompileCEL$' ./test/chart/... >"$tmp_dir/gate16.out" 2>&1; then
+    pass "all rendered ValidatingAdmissionPolicy & MutatingWebhookConfiguration CEL expressions compiled cleanly"
+  else
+    fail "VAP / Webhook CEL compilation failed:"
+    sed 's/^/        /' "$tmp_dir/gate16.out" >&2
+  fi
+fi
+
+# 17. Webhook -> VAP chained consistency gate ---------------------------------
+section "17. Webhook -> VAP chained admission consistency (BUG-02, BUG-03, SEC-12, SEC-17)"
+
+envtest_assets="${KUBEBUILDER_ASSETS:-}"
+if [ -z "$envtest_assets" ] && [ -x "./bin/setup-envtest" ]; then
+  envtest_assets="$(./bin/setup-envtest use --bin-dir "$ROOT_DIR/bin/k8s" -p path 2>/dev/null || true)"
+fi
+if [ -n "$envtest_assets" ] && command -v go >/dev/null 2>&1 && command -v helm >/dev/null 2>&1; then
+  if KUBEBUILDER_ASSETS="$envtest_assets" go test -count=1 -run '^TestControllers$' ./internal/controller/... -- -ginkgo.focus="Gate 17" >"$tmp_dir/gate17.out" 2>&1; then
+    pass "live envtest Webhook -> VAP chained admission specs passed"
+  else
+    fail "Webhook -> VAP chained admission gate failed:"
+    sed 's/^/        /' "$tmp_dir/gate17.out" >&2
+  fi
+else
+  # Offline fallback: verify the chained test package compiles cleanly.
+  if go test -c -o /dev/null ./internal/controller/... >"$tmp_dir/gate17.out" 2>&1; then
+    pass "Webhook -> VAP chained tests compile (envtest assets absent in offline environment)"
+  else
+    fail "Webhook -> VAP chained test compilation failed:"
+    sed 's/^/        /' "$tmp_dir/gate17.out" >&2
+  fi
+fi
+
+# 18. CLI subcommands & --format doc parity -----------------------------------
+section "18. CLI subcommands & --format parity (internal/cli/ws/cmd.go <-> docs/{security,operations}.md)"
+
+if [ ! -f "internal/cli/ws/cmd.go" ]; then
+  fail "missing internal/cli/ws/cmd.go"
+else
+  missing_cmds=0
+  for subcmd in capacity status suspend resume doctor simulate dry-run audit platform access version completion; do
+    if ! grep -Fq "kubectl ws ${subcmd}" docs/security.md && ! grep -Fq "kubectl ws ${subcmd}" docs/operations.md; then
+      fail "CLI subcommand 'kubectl ws ${subcmd}' missing from docs/security.md and docs/operations.md"
+      missing_cmds=$((missing_cmds + 1))
+    fi
+  done
+  for psub in create list kubeconfig revoke suspend resume delete; do
+    if ! grep -Fq "kubectl ws platform ${psub}" docs/security.md; then
+      fail "CLI subcommand 'kubectl ws platform ${psub}' missing from docs/security.md"
+      missing_cmds=$((missing_cmds + 1))
+    fi
+  done
+  for asub in create list kubeconfig set-role exec revoke suspend resume delete; do
+    if ! grep -Fq "kubectl ws access ${asub}" docs/security.md; then
+      fail "CLI subcommand 'kubectl ws access ${asub}' missing from docs/security.md"
+      missing_cmds=$((missing_cmds + 1))
+    fi
+  done
+  for fmt in table json yaml csv; do
+    if ! grep -qE "audit.*${fmt}" docs/security.md || ! grep -qE "${fmt}" docs/operations.md; then
+      fail "CLI audit --format ${fmt} missing from docs/security.md or docs/operations.md"
+      missing_cmds=$((missing_cmds + 1))
+    fi
+  done
+  if [ "$missing_cmds" -eq 0 ]; then
+    pass "all CLI subcommands and audit formats documented consistently"
+  fi
+fi
+
+# 19. Dead code & deprecated symbol regression guard --------------------------
+section "19. Dead code & deprecated symbol regression guard"
+
+dead_pattern='SharedSecretCache|ws-shared-|frozen-roleref|\$vr\.resourceName|devboxHardeningActions|func UncommentCode'
+if grep -rnE "$dead_pattern" \
+  --exclude-dir=.git --exclude-dir=bin --exclude-dir=vendor \
+  --exclude='implementation-plan.md' --exclude='verify-consistency.sh' \
+  api/ cmd/ internal/ pkg/ charts/ config/ test/ docs/ README.md >"$tmp_dir/dead-symbols.txt" 2>/dev/null; then
+  fail "forbidden dead/deprecated symbol re-introduced:"
+  sed 's/^/        /' "$tmp_dir/dead-symbols.txt" >&2
+else
+  pass "zero forbidden dead/deprecated symbols in codebase"
+fi
+
+if grep -rn 'trashRetention' config/samples/ >"$tmp_dir/sample-trash.txt" 2>/dev/null; then
+  fail "deprecated trashRetention must not appear in config/samples/:"
+  sed 's/^/        /' "$tmp_dir/sample-trash.txt" >&2
+else
+  pass "config/samples/ free of deprecated trashRetention"
+fi
+
+# 20. Supply-chain locks & Kustomize RBAC hygiene -----------------------------
+section "20. Supply-chain locks & config/rbac hygiene"
+
+if grep -nE 'version:[[:space:]]*latest' .custom-gcl.yml >"$tmp_dir/gcl-latest.txt" 2>/dev/null; then
+  fail ".custom-gcl.yml must pin explicit module version (found version: latest):"
+  sed 's/^/        /' "$tmp_dir/gcl-latest.txt" >&2
+else
+  pass ".custom-gcl.yml pins explicit plugin version"
+fi
+
+if ! grep -qE '^(ARG[[:space:]]+BASE_IMAGE=|FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?)golang:.*@sha256:[0-9a-f]{64}' Dockerfile || \
+   ! grep -qE '^FROM[[:space:]]+gcr\.io/distroless/static:nonroot@sha256:[0-9a-f]{64}' Dockerfile; then
+  fail "Dockerfile base images must be pinned by @sha256 digest"
+else
+  pass "Dockerfile base images pinned by @sha256 digest"
+fi
+
+if ! grep -qE '^defaultBaseImage:[[:space:]]*gcr\.io/distroless/static:nonroot@sha256:[0-9a-f]{64}' .ko.yaml; then
+  fail ".ko.yaml defaultBaseImage must be pinned by @sha256 digest"
+else
+  pass ".ko.yaml defaultBaseImage pinned by @sha256 digest"
+fi
+
+if ! grep -Fq 'KO_SHA256' .github/workflows/release.yml || ! grep -Fq -- '--sbom=spdx' .github/workflows/release.yml; then
+  fail ".github/workflows/release.yml must pin ko SHA256 checksum and enable --sbom=spdx"
+else
+  pass ".github/workflows/release.yml pins ko checksum and enables SPDX SBOM"
+fi
+
+extra_rbac="$(ls config/rbac/ 2>/dev/null | grep -v '^role\.yaml$' || true)"
+if [ -n "$extra_rbac" ]; then
+  fail "drifted legacy Kustomize files found in config/rbac/ (only generated role.yaml is permitted): $extra_rbac"
+else
+  pass "config/rbac/ contains only controller-gen role.yaml"
 fi
 
 # Summary ---------------------------------------------------------------------
@@ -438,4 +649,4 @@ if [ "$errors" -ne 0 ]; then
   printf 'consistency check failed with %d error(s)\n' "$errors" >&2
   exit 1
 fi
-printf 'all 14 consistency gates passed\n'
+printf 'all 20 consistency gates passed\n'

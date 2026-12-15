@@ -1,6 +1,8 @@
 {{- $prom := .Values.prometheus | default dict }}
 {{- $rules := $prom.rules | default dict }}
 {{- if $rules.enabled }}
+{{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
+{{- $rp := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -24,6 +26,7 @@ spec:
   groups:
   - name: workspace.rules
     rules:
+    {{- if and $kueue $rp }}
     - alert: WorkspaceCohortOversubscribed
       expr: workspace_cohort_invariant_held == 0
       for: 5m
@@ -40,6 +43,7 @@ spec:
       annotations:
         summary: "Shared compute cohort is in Degraded phase"
         description: "Schedulable GPU capacity in root-gpu-pool is below guaranteed reservations plus N+1 hot-spare reserve for more than 10 minutes."
+    {{- end }}
     - alert: WorkspaceNotReady
       expr: workspace_ready == 0
       for: 15m

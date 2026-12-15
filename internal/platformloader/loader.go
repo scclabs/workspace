@@ -22,6 +22,9 @@ const defaultCacheTTL = 15 * time.Second
 // Load reads the platform ConfigMap via a controller-runtime Reader, returning
 // default Parse(nil) config if the ConfigMap is absent.
 func Load(ctx context.Context, c client.Reader, namespace string) (*platform.Config, error) {
+	if c == nil {
+		return nil, errors.New("platform config reader is nil")
+	}
 	cm := &corev1.ConfigMap{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: platform.ConfigMapName}, cm); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -123,17 +126,25 @@ func (l *Loader) refresh(ctx context.Context) (*platform.Config, error) {
 		l.inFlight = call
 		l.refreshMu.Unlock()
 
-		nextSnap, err := l.fetch(ctx, prevSnap)
+		res, err := l.fetch(ctx, prevSnap)
 		if err == nil {
-			call.cfg = nextSnap.cfg
+			call.cfg = res.snap.cfg
 		} else {
 			call.err = err
 		}
 
 		l.refreshMu.Lock()
 		stale := l.gen != startGen
-		if err == nil && !stale {
-			l.cache.Store(nextSnap)
+		if !stale {
+			if err == nil && res.snap != nil {
+				l.cache.Store(res.snap)
+			}
+			if res.lkgCfg != nil {
+				l.lkg.Store(res.lkgCfg)
+			}
+			if res.hasValidity {
+				l.notifyValidity(res.valid)
+			}
 		}
 		if l.inFlight == call {
 			l.inFlight = nil
@@ -147,38 +158,56 @@ func (l *Loader) refresh(ctx context.Context) (*platform.Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		return nextSnap.cfg, nil
+		return res.snap.cfg, nil
 	}
 }
 
-func (l *Loader) fetch(ctx context.Context, prev *cachedConfig) (*cachedConfig, error) {
+type fetchResult struct {
+	snap        *cachedConfig
+	lkgCfg      *platform.Config
+	hasValidity bool
+	valid       bool
+}
+
+func (l *Loader) fetch(ctx context.Context, prev *cachedConfig) (fetchResult, error) {
+	if l.Reader == nil {
+		return fetchResult{}, errors.New("platformloader.Loader.Reader is nil")
+	}
 	cm := &corev1.ConfigMap{}
 	err := l.Reader.Get(ctx, types.NamespacedName{Namespace: l.Namespace, Name: platform.ConfigMapName}, cm)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			l.notifyValidity(true)
 			if prev != nil && prev.notFound && prev.cfg != nil {
-				return &cachedConfig{cfg: prev.cfg, notFound: true, fetchedAt: time.Now()}, nil
+				return fetchResult{
+					snap:        &cachedConfig{cfg: prev.cfg, notFound: true, fetchedAt: time.Now()},
+					hasValidity: true,
+					valid:       true,
+				}, nil
 			}
 			cfg, parseErr := platform.Parse(nil)
 			if parseErr != nil {
-				return nil, parseErr
+				return fetchResult{}, parseErr
 			}
-			return &cachedConfig{cfg: cfg, notFound: true, fetchedAt: time.Now()}, nil
+			return fetchResult{
+				snap:        &cachedConfig{cfg: cfg, notFound: true, fetchedAt: time.Now()},
+				hasValidity: true,
+				valid:       true,
+			}, nil
 		}
-		return nil, fmt.Errorf("get platform config %s/%s: %w", l.Namespace, platform.ConfigMapName, err)
+		return fetchResult{}, fmt.Errorf("get platform config %s/%s: %w", l.Namespace, platform.ConfigMapName, err)
 	}
 	if prev != nil && !prev.notFound && prev.cfg != nil &&
 		cm.ResourceVersion != "" && cm.ResourceVersion == prev.resourceVersion {
-		return &cachedConfig{
-			cfg:             prev.cfg,
-			resourceVersion: cm.ResourceVersion,
-			fetchedAt:       time.Now(),
+		return fetchResult{
+			snap: &cachedConfig{
+				cfg:             prev.cfg,
+				resourceVersion: cm.ResourceVersion,
+				fetchedAt:       time.Now(),
+			},
 		}, nil
 	}
 	cfg, err := platform.Parse([]byte(cm.Data[platform.ConfigKey]))
 	if err != nil {
-		l.notifyValidity(false)
 		var fallback *platform.Config
 		if prev != nil && prev.cfg != nil {
 			fallback = prev.cfg
@@ -192,19 +221,26 @@ func (l *Loader) fetch(ctx context.Context, prev *cachedConfig) (*cachedConfig, 
 				"namespace", l.Namespace,
 				"configMap", platform.ConfigMapName,
 			)
-			return &cachedConfig{
-				cfg:       fallback,
-				fetchedAt: time.Now(),
+			return fetchResult{
+				snap: &cachedConfig{
+					cfg:       fallback,
+					fetchedAt: time.Now(),
+				},
+				hasValidity: true,
+				valid:       false,
 			}, nil
 		}
-		return nil, err
+		return fetchResult{hasValidity: true, valid: false}, err
 	}
-	l.notifyValidity(true)
-	l.lkg.Store(cfg)
-	return &cachedConfig{
-		cfg:             cfg,
-		resourceVersion: cm.ResourceVersion,
-		fetchedAt:       time.Now(),
+	return fetchResult{
+		snap: &cachedConfig{
+			cfg:             cfg,
+			resourceVersion: cm.ResourceVersion,
+			fetchedAt:       time.Now(),
+		},
+		lkgCfg:      cfg,
+		hasValidity: true,
+		valid:       true,
 	}, nil
 }
 

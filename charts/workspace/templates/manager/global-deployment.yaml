@@ -7,8 +7,7 @@
 {{- $metrics := .Values.metrics | default dict }}
 {{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
 {{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
-{{- $cm := .Values.certManager | default dict }}
-{{- $metricsCertEnabled := and $cm.enabled $metricsEnabled $metricsSecure }}
+{{- $metricsCertEnabled := eq (include "workspace.metricsCertEnabled" .) "true" }}
 {{- $enabledIntegrations := include "workspace.enabledIntegrationsCSV" . }}
 {{- $rpEnabled := eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true" }}
 {{- $shardCount := include "workspace.effectiveShardCount" . | int }}
@@ -49,8 +48,21 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
     control-plane: global-controller
+    {{- with $mgr.labels }}
+    {{- with omit . "app.kubernetes.io/managed-by" "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "control-plane" }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- end }}
+  {{- if $mgr.annotations }}
+  annotations:
+    {{- toYaml $mgr.annotations | nindent 4 }}
+  {{- end }}
 spec:
-  replicas: {{ $globalCfg.replicas | default 2 }}
+  {{- if and (hasKey $globalCfg "replicas") (not (kindIs "invalid" $globalCfg.replicas)) (ne (toString $globalCfg.replicas) "") }}
+  replicas: {{ $globalCfg.replicas }}
+  {{- else }}
+  replicas: 2
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "workspace.name" . }}
@@ -60,12 +72,26 @@ spec:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
+        {{- with $mgr.pod }}
+        {{- with .annotations }}
+        {{- with omit . "kubectl.kubernetes.io/default-container" }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
       labels:
         app.kubernetes.io/name: {{ include "workspace.name" . }}
         helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/managed-by: {{ .Release.Service }}
         control-plane: global-controller
+        {{- with $mgr.pod }}
+        {{- with .labels }}
+        {{- with omit . "app.kubernetes.io/name" "helm.sh/chart" "app.kubernetes.io/instance" "app.kubernetes.io/managed-by" "control-plane" }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
     spec:
       {{- with $mgr.topologySpreadConstraints }}
       topologySpreadConstraints: {{ toYaml . | nindent 8 }}
@@ -124,6 +150,12 @@ spec:
         {{- if $omitNodeSlots }}
         - --omit-node-slots-in-status=true
         {{- end }}
+        {{- range ($mgr.args | default list) }}
+        {{-   $rendered := tpl . $ }}
+        {{-   if not (or (eq $rendered "--leader-elect") (eq $rendered "--leader-elect=true") (eq $rendered "--leader-elect=false")) }}
+        - {{ $rendered }}
+        {{-   end }}
+        {{- end }}
         env:
         - name: WORKSPACE_NAMESPACE
           value: {{ .Release.Namespace }}
@@ -173,7 +205,10 @@ spec:
           - mountPath: /tmp/k8s-metrics-server/metrics-certs
             name: metrics-certs
             readOnly: true
-          {{- else }}
+          {{- end }}
+          {{- if $mgr.extraVolumeMounts }}
+          {{- toYaml $mgr.extraVolumeMounts | nindent 10 }}
+          {{- else if not $metricsCertEnabled }}
           []
           {{- end }}
       securityContext:
@@ -192,7 +227,10 @@ spec:
           secret:
             defaultMode: 420
             secretName: {{ include "workspace.metricsCertSecretName" . }}
-        {{- else }}
+        {{- end }}
+        {{- if $mgr.extraVolumes }}
+        {{- toYaml $mgr.extraVolumes | nindent 8 }}
+        {{- else if not $metricsCertEnabled }}
         []
         {{- end }}
 {{- if $globalPDB.enabled }}
@@ -211,8 +249,10 @@ metadata:
 spec:
   {{- if and (hasKey $globalPDB "maxUnavailable") (not (kindIs "invalid" $globalPDB.maxUnavailable)) (ne (toString $globalPDB.maxUnavailable) "") }}
   maxUnavailable: {{ $globalPDB.maxUnavailable }}
+  {{- else if and (hasKey $globalPDB "minAvailable") (not (kindIs "invalid" $globalPDB.minAvailable)) (ne (toString $globalPDB.minAvailable) "") }}
+  minAvailable: {{ $globalPDB.minAvailable }}
   {{- else }}
-  minAvailable: {{ $globalPDB.minAvailable | default 1 }}
+  minAvailable: 1
   {{- end }}
   selector:
     matchLabels:

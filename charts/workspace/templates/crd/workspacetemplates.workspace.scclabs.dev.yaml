@@ -152,6 +152,9 @@ spec:
                               borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
                               Omitted families default to unlimited borrowing up to cohort capacity; 0 forbids borrowing.
                             type: object
+                            x-kubernetes-validations:
+                            - message: borrowLimitByFamily values must be non-negative
+                              rule: self.all(k, self[k] >= 0)
                           enabled:
                             description: |-
                               enabled controls whether the namespace receives this managed elastic queue.
@@ -276,6 +279,9 @@ spec:
                               borrowLimitByFamily caps simultaneous borrowed GPUs per hardware family key (e.g. "h800-rdma": 16).
                               Omitted families default to unlimited borrowing up to cohort capacity; 0 forbids borrowing.
                             type: object
+                            x-kubernetes-validations:
+                            - message: borrowLimitByFamily values must be non-negative
+                              rule: self.all(k, self[k] >= 0)
                           enabled:
                             description: |-
                               enabled controls whether the namespace receives this managed elastic queue.
@@ -443,11 +449,12 @@ spec:
                         type: boolean
                     type: object
                     x-kubernetes-validations:
-                    - message: egressAllowCIDRs and egressAllowDomains must be empty
-                        when egressMode is DenyAll
+                    - message: egressAllowCIDRs, egressAllowDomains, and egressProfiles
+                        must be empty when egressMode is DenyAll
                       rule: (!has(self.egressMode) || self.egressMode != 'DenyAll')
                         || ((!has(self.egressAllowCIDRs) || size(self.egressAllowCIDRs)
                         == 0) && (!has(self.egressAllowDomains) || size(self.egressAllowDomains)
+                        == 0) && (!has(self.egressProfiles) || size(self.egressProfiles)
                         == 0))
                     - message: allowKubeAPIServer must not be true when egressMode
                         is DenyAll
@@ -456,13 +463,17 @@ spec:
                     - message: egressAllowNamespaces must not include reserved system
                         namespaces
                       rule: '!has(self.egressAllowNamespaces) || self.egressAllowNamespaces.all(ns,
-                        !(ns in [''kube-system'', ''kube-public'', ''kube-node-lease'',
-                        ''workspace-system'']))'
+                        !(ns in [''default'', ''kube-system'', ''kube-public'', ''kube-node-lease'',
+                        ''workspace-system'', ''workspace-accounts'', ''workspace-managers'',
+                        ''kueue-system'', ''cert-manager'', ''cilium-secrets'']) &&
+                        !ns.startsWith(''kube-''))'
                     - message: ingressAllowNamespaces must not include reserved system
                         namespaces
                       rule: '!has(self.ingressAllowNamespaces) || self.ingressAllowNamespaces.all(ns,
-                        !(ns in [''kube-system'', ''kube-public'', ''kube-node-lease'',
-                        ''workspace-system'']))'
+                        !(ns in [''default'', ''kube-system'', ''kube-public'', ''kube-node-lease'',
+                        ''workspace-system'', ''workspace-accounts'', ''workspace-managers'',
+                        ''kueue-system'', ''cert-manager'', ''cilium-secrets'']) &&
+                        !ns.startsWith(''kube-''))'
                   quota:
                     description: quota presets ResourceQuota, StorageClass, and LimitRange
                       defaults.
@@ -566,9 +577,10 @@ spec:
                         x-kubernetes-int-or-string: true
                       maxGPUs:
                         description: |-
-                          maxGPUs optionally caps total GPU requests (requests.nvidia.com/gpu) across
-                          the workspace namespace via native ResourceQuota. Leave nil when Kueue manages
-                          GPU quotas; set 0 to forbid GPU requests or a positive integer to cap them.
+                          maxGPUs optionally caps total GPU requests across all configured accelerator
+                          resources (platform config gpu.resourceNames, defaulting to nvidia.com/gpu)
+                          via native ResourceQuota. Leave nil when Kueue manages GPU quotas; set 0 to
+                          forbid GPU requests or a positive integer to cap them.
                         format: int32
                         minimum: 0
                         type: integer
@@ -723,6 +735,14 @@ spec:
                             maxLength: 64
                             type: string
                         type: object
+                        x-kubernetes-validations:
+                        - message: tagRetention must specify at least one of keepLastCount
+                            or keepDays
+                          rule: has(self.keepLastCount) || has(self.keepDays)
+                        - message: tagRetention.schedule must be a 6-field Harbor
+                            cron expression (e.g. '0 0 2 * * *')
+                          rule: '!has(self.schedule) || size(self.schedule) == 0 ||
+                            self.schedule.matches(''^[0-9A-Za-z*/?,-]+([ ][0-9A-Za-z*/?,-]+){5}$'')'
                     type: object
                     x-kubernetes-validations:
                     - message: spec.registry.storageQuota must be greater than zero

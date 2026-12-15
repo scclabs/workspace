@@ -32,7 +32,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -140,28 +139,6 @@ func (w *sharedSourceWatchSets) sharedSourceSecretPredicate(platformNS string) p
 	}
 }
 
-func (w *sharedSourceWatchSets) sharedSourceSecretTypedPredicate(platformNS string) predicate.TypedPredicate[*corev1.Secret] {
-	matches := func(s *corev1.Secret) bool {
-		return s != nil && s.Namespace == platformNS && w.hasSecret(s.Namespace, s.Name)
-	}
-	return predicate.TypedFuncs[*corev1.Secret]{
-		CreateFunc:  func(e event.TypedCreateEvent[*corev1.Secret]) bool { return matches(e.Object) },
-		DeleteFunc:  func(e event.TypedDeleteEvent[*corev1.Secret]) bool { return matches(e.Object) },
-		GenericFunc: func(event.TypedGenericEvent[*corev1.Secret]) bool { return false },
-		UpdateFunc: func(e event.TypedUpdateEvent[*corev1.Secret]) bool {
-			if !matches(e.ObjectNew) && !matches(e.ObjectOld) {
-				return false
-			}
-			if e.ObjectOld == nil || e.ObjectNew == nil {
-				return true
-			}
-			return e.ObjectOld.Type != e.ObjectNew.Type ||
-				e.ObjectOld.Labels[naming.LabelShareable] != e.ObjectNew.Labels[naming.LabelShareable] ||
-				!byteMapEqual(e.ObjectOld.Data, e.ObjectNew.Data)
-		},
-	}
-}
-
 func syncSharedLabels(wsName, shardLabel string) map[string]string {
 	lbls := map[string]string{
 		naming.LabelManagedBy:      naming.ManagedBy,
@@ -241,6 +218,20 @@ func ensureCSIMaskConfigMapsForNS(
 			},
 			Immutable: &immutable,
 			Data:      byName[cmName],
+		}
+		// BUG-20: Updating Data on an existing Immutable ConfigMap via SSA fails with
+		// 422 Forbidden ("field is immutable"). Delete and recreate cleanly when data drifts.
+		existing := &corev1.ConfigMap{}
+		if getErr := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: cmName}, existing); getErr == nil {
+			if existing.Immutable != nil && *existing.Immutable && !maps.Equal(existing.Data, cm.Data) {
+				if delErr := client.IgnoreNotFound(c.Delete(ctx, existing)); delErr != nil {
+					return fmt.Errorf("delete stale immutable CSI mask ConfigMap %s/%s: %w", ns, cmName, delErr)
+				}
+				if createErr := c.Create(ctx, cm); createErr != nil && !apierrors.IsAlreadyExists(createErr) {
+					return fmt.Errorf("recreate CSI mask ConfigMap %s/%s: %w", ns, cmName, createErr)
+				}
+				continue
+			}
 		}
 		if _, err := applyIfChanged(ctx, c, cm); err != nil {
 			return fmt.Errorf("apply CSI mask ConfigMap %s/%s: %w", ns, cmName, err)
@@ -327,12 +318,12 @@ func (c *sharedSourceNegativeCache) invalidateAll() {
 // cache (platform ConfigMaps, shareable Secrets, and managed destination objects)
 // plus singleflight + 30s negative caching for missing external sources (PERF-02).
 type sharedResourceSyncer struct {
-	client            client.Client
-	apiReader         client.Reader
-	sharedSecretCache cache.Cache
-	negCache          *sharedSourceNegativeCache
-	recorder          events.EventRecorder
-	platformNamespace string
+	client             client.Client
+	apiReader          client.Reader
+	negCache           *sharedSourceNegativeCache
+	recorder           events.EventRecorder
+	platformNamespace  string
+	secretSyncDisabled bool
 }
 
 func (s *sharedResourceSyncer) uncachedReader() client.Reader {
@@ -365,12 +356,7 @@ func (s *sharedResourceSyncer) getSourceSecret(
 ) error {
 	key := types.NamespacedName{Namespace: srcNS, Name: name}
 	if srcNS == s.platformNamespace {
-		var cachedErr error
-		if s.sharedSecretCache != nil {
-			cachedErr = s.sharedSecretCache.Get(ctx, key, dst)
-		} else {
-			cachedErr = s.client.Get(ctx, key, dst)
-		}
+		cachedErr := s.client.Get(ctx, key, dst)
 		if cachedErr == nil || !apierrors.IsNotFound(cachedErr) {
 			return cachedErr
 		}
@@ -428,6 +414,9 @@ func (s *sharedResourceSyncer) syncConfigMaps(
 		src := &corev1.ConfigMap{}
 		if err := s.getSourceConfigMap(ctx, srcNS, ref.Name, src); err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				// SEC-18: Remove from desired so deleted/revoked source ConfigMaps
+				// are pruned from tenant namespaces rather than retained indefinitely.
+				delete(desired, targetName)
 				log.Info("Skipping unavailable shared ConfigMap", "namespace", nsName, "source", srcNS+"/"+ref.Name)
 				recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceMissing, "SyncSharedResource",
 					"Source ConfigMap %s/%s is unavailable", srcNS, ref.Name)
@@ -488,6 +477,15 @@ func (s *sharedResourceSyncer) syncSecrets(
 ) (map[string]struct{}, time.Duration, error) {
 	log := logf.FromContext(ctx)
 	desired := make(map[string]struct{}, len(refs))
+	if s.secretSyncDisabled {
+		if len(refs) > 0 {
+			log.Info("Skipping shared Secret mirroring because --enable-shared-secret-sync is disabled",
+				"namespace", nsName, "configuredSecrets", len(refs))
+			recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceBlocked, "SyncSharedResource",
+				"Shared Secret sync is disabled (--enable-shared-secret-sync=false); enable sync.secrets.enabled=true to mirror %d Secret(s)", len(refs))
+		}
+		return desired, 0, nil
+	}
 	var blockedNames, reservedPrefixes []string
 	if cfg != nil {
 		blockedNames = cfg.Security.BlockedSharedSecretNames
@@ -505,6 +503,9 @@ func (s *sharedResourceSyncer) syncSecrets(
 		src := &corev1.Secret{}
 		if err := s.getSourceSecret(ctx, srcNS, ref.Name, src); err != nil {
 			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+				// SEC-18: Remove from desired so deleted or revoked source Secrets are
+				// pruned from tenant namespaces instead of lingering indefinitely.
+				delete(desired, targetName)
 				log.Info("Skipping unavailable shared Secret", "namespace", nsName, "source", srcNS+"/"+ref.Name)
 				recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceMissing, "SyncSharedResource",
 					"Source Secret %s/%s is unavailable", srcNS, ref.Name)
@@ -627,6 +628,9 @@ func (s *sharedResourceSyncer) pruneConfigMaps(
 func (s *sharedResourceSyncer) pruneSecrets(
 	ctx context.Context, nsName, wsName string, desired map[string]struct{},
 ) error {
+	if s.secretSyncDisabled {
+		return nil
+	}
 	match := client.MatchingLabels{
 		naming.LabelManagedBy:      naming.ManagedBy,
 		naming.LabelSharedResource: valueTrue,
@@ -676,12 +680,12 @@ func (s *sharedResourceSyncer) cleanup(ctx context.Context, nsName, wsName strin
 
 func (r *WorkspaceReconciler) sharedSyncer() sharedResourceSyncer {
 	return sharedResourceSyncer{
-		client:            r.Client,
-		apiReader:         r.APIReader,
-		sharedSecretCache: r.SharedSecretCache,
-		negCache:          &r.sharedNegCache,
-		recorder:          r.Recorder,
-		platformNamespace: r.platformNamespace(),
+		client:             r.Client,
+		apiReader:          r.APIReader,
+		negCache:           &r.sharedNegCache,
+		recorder:           r.Recorder,
+		platformNamespace:  r.platformNamespace(),
+		secretSyncDisabled: r.SharedSecretSyncDisabled,
 	}
 }
 
@@ -746,8 +750,4 @@ func (r *WorkspaceReconciler) platformOrSharedConfigMapPredicate(platformNS stri
 
 func (r *WorkspaceReconciler) sharedSourceSecretPredicate(platformNS string) predicate.Predicate {
 	return r.sharedWatchSets.sharedSourceSecretPredicate(platformNS)
-}
-
-func (r *WorkspaceReconciler) sharedSourceSecretTypedPredicate(platformNS string) predicate.TypedPredicate[*corev1.Secret] {
-	return r.sharedWatchSets.sharedSourceSecretTypedPredicate(platformNS)
 }

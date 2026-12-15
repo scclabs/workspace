@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -44,7 +45,6 @@ import (
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/internal/platformloader"
-	"github.com/scclabs/workspace/pkg/instancetype"
 	"github.com/scclabs/workspace/pkg/naming"
 	"github.com/scclabs/workspace/pkg/platform"
 )
@@ -152,8 +152,10 @@ func (c *ClusterHardwareCatalog) Update(
 		poolStubs = append(poolStubs, v1.ResourcePool{
 			ObjectMeta: metav1.ObjectMeta{Name: p.Name},
 			Spec: v1.ResourcePoolSpec{
-				GPUModel: p.Spec.GPUModel,
-				RDMA:     p.Spec.RDMA,
+				GPUModel:     p.Spec.GPUModel,
+				RDMA:         p.Spec.RDMA,
+				NodeSelector: maps.Clone(p.Spec.NodeSelector),
+				Taints:       append([]v1.ResourcePoolTaint(nil), p.Spec.Taints...),
 			},
 		})
 	}
@@ -254,7 +256,11 @@ func computeCatalogHash(
 	writePart("pools")
 	for i := range poolStubs {
 		name := poolStubs[i].Name
-		writePart(name, poolFamilies[name])
+		taintFlag := valueFalse
+		if len(poolStubs[i].Spec.Taints) > 0 {
+			taintFlag = valueTrue
+		}
+		writePart(name, poolFamilies[name], poolStubs[i].Spec.NodeSelector[naming.LabelGPUModel], taintFlag)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -262,9 +268,11 @@ func computeCatalogHash(
 const hardwareCatalogConfigMapKey = "catalog.json"
 
 type hardwareCatalogWirePool struct {
-	Name     string `json:"name"`
-	GPUModel string `json:"gpuModel,omitempty"`
-	RDMA     bool   `json:"rdma,omitempty"`
+	Name         string                 `json:"name"`
+	GPUModel     string                 `json:"gpuModel,omitempty"`
+	RDMA         bool                   `json:"rdma,omitempty"`
+	NodeSelector map[string]string      `json:"nodeSelector,omitempty"`
+	Taints       []v1.ResourcePoolTaint `json:"taints,omitempty"`
 }
 
 type hardwareCatalogWire struct {
@@ -296,9 +304,11 @@ func publishHardwareCatalogConfigMap(
 	}
 	for i := range snap.Pools {
 		wire.Pools = append(wire.Pools, hardwareCatalogWirePool{
-			Name:     snap.Pools[i].Name,
-			GPUModel: snap.Pools[i].Spec.GPUModel,
-			RDMA:     snap.Pools[i].Spec.RDMA,
+			Name:         snap.Pools[i].Name,
+			GPUModel:     snap.Pools[i].Spec.GPUModel,
+			RDMA:         snap.Pools[i].Spec.RDMA,
+			NodeSelector: maps.Clone(snap.Pools[i].Spec.NodeSelector),
+			Taints:       append([]v1.ResourcePoolTaint(nil), snap.Pools[i].Spec.Taints...),
 		})
 	}
 	raw, err := json.Marshal(wire)
@@ -337,8 +347,10 @@ func (c *ClusterHardwareCatalog) UpdateFromConfigMap(cm *corev1.ConfigMap) (bool
 		pools = append(pools, v1.ResourcePool{
 			ObjectMeta: metav1.ObjectMeta{Name: p.Name},
 			Spec: v1.ResourcePoolSpec{
-				GPUModel: p.GPUModel,
-				RDMA:     p.RDMA,
+				GPUModel:     p.GPUModel,
+				RDMA:         p.RDMA,
+				NodeSelector: maps.Clone(p.NodeSelector),
+				Taints:       append([]v1.ResourcePoolTaint(nil), p.Taints...),
 			},
 		})
 	}
@@ -353,14 +365,12 @@ func (c *ClusterHardwareCatalog) UpdateFromConfigMap(cm *corev1.ConfigMap) (bool
 }
 
 // HardwareCatalogSyncReconciler is a read-only reconciler used on non-global shards
-// where CohortProjectionReconciler does not run. When ReadFromConfigMap is true
-// (default for sharded/split deployments), it watches only the compact
-// ConfigMap/workspace-hardware-catalog in platformNamespace with ZERO Node watches (RES-01).
+// where CohortProjectionReconciler does not run. It watches only the compact
+// ConfigMap/workspace-hardware-catalog in platformNamespace with ZERO Node watches (RES-01, LEG-05).
 type HardwareCatalogSyncReconciler struct {
 	client.Client
-	Config            *platformloader.Loader
-	Catalog           *ClusterHardwareCatalog
-	ReadFromConfigMap bool
+	Config  *platformloader.Loader
+	Catalog *ClusterHardwareCatalog
 }
 
 type catalogWarmupRunnable struct {
@@ -384,8 +394,8 @@ func (r *HardwareCatalogSyncReconciler) platformNamespace() string {
 	return platform.Namespace()
 }
 
-// SetupWithManager registers read-only watches and a cold-start warmup runnable
-// so Catalog.Load() is populated immediately on non-zero shards even on an empty cluster (B3).
+// SetupWithManager registers a ConfigMap-only watch and a cold-start warmup runnable
+// so Catalog.Load() is populated immediately on non-global shards with zero Node informers.
 func (r *HardwareCatalogSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.Add(catalogWarmupRunnable{
 		cache: mgr.GetCache(),
@@ -399,99 +409,34 @@ func (r *HardwareCatalogSyncReconciler) SetupWithManager(mgr ctrl.Manager) error
 	mapToCatalog := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}}
 	})
-	if r.ReadFromConfigMap {
-		platformNS := r.platformNamespace()
-		isCatalogCM := predicate.NewPredicateFuncs(func(o client.Object) bool {
-			return o != nil && o.GetNamespace() == platformNS && o.GetName() == naming.HardwareCatalogConfigMapName
-		})
-		return ctrl.NewControllerManagedBy(mgr).
-			Watches(&corev1.ConfigMap{}, mapToCatalog, builder.WithPredicates(isCatalogCM)).
-			Named("hardware-catalog-sync").
-			Complete(r)
-	}
-	configChanged := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
-		if r.Config != nil {
-			r.Config.Invalidate()
-		}
-		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}}
-	})
-	isPlatformConfig := predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
+	platformNS := r.platformNamespace()
+	isCatalogCM := predicate.NewPredicateFuncs(func(o client.Object) bool {
+		return o != nil && o.GetNamespace() == platformNS && o.GetName() == naming.HardwareCatalogConfigMapName
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		Watches(&corev1.Node{}, mapToCatalog, builder.WithPredicates(nodeHardwareChangedPredicate())).
-		Watches(&v1.ResourcePool{}, mapToCatalog, builder.WithPredicates(specOrDeletionPredicate)).
-		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
+		Watches(&corev1.ConfigMap{}, mapToCatalog, builder.WithPredicates(isCatalogCM)).
 		Named("hardware-catalog-sync").
 		Complete(r)
 }
 
-// Start satisfies manager.Runnable so callers can also run an initial cold-start sync directly.
-func (r *HardwareCatalogSyncReconciler) Start(ctx context.Context) error {
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}})
-	return err
-}
-
-// Reconcile refreshes the in-memory ClusterHardwareCatalog without modifying cluster state.
+// Reconcile refreshes the in-memory ClusterHardwareCatalog from ConfigMap/workspace-hardware-catalog.
 func (r *HardwareCatalogSyncReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
 	if r.Catalog == nil {
 		return ctrl.Result{}, nil
 	}
-	if r.ReadFromConfigMap {
-		cm := &corev1.ConfigMap{}
-		err := r.Get(ctx, types.NamespacedName{
-			Namespace: r.platformNamespace(),
-			Name:      naming.HardwareCatalogConfigMapName,
-		}, cm)
-		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("get hardware catalog ConfigMap: %w", err)
-		}
-		if _, err := r.Catalog.UpdateFromConfigMap(cm); err != nil {
-			return ctrl.Result{}, err
-		}
+	cm := &corev1.ConfigMap{}
+	err := r.Get(ctx, types.NamespacedName{
+		Namespace: r.platformNamespace(),
+		Name:      naming.HardwareCatalogConfigMapName,
+	}, cm)
+	if apierrors.IsNotFound(err) {
 		return ctrl.Result{}, nil
 	}
-	var (
-		defaultHotSpare int32
-		rdmaCfg         platform.InstanceTypeRDMA
-		computeCfg      platform.ComputeConfig
-		rpCfg           platform.ResourcePoolConfig
-		gpuCfg          platform.GPUConfig
-	)
-	if r.Config != nil {
-		cfg, err := r.Config.Get(ctx)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		defaultHotSpare = cfg.DefaultHotSpareNodes
-		rdmaCfg = cfg.InstanceTypes.RDMA
-		computeCfg = cfg.Compute
-		rpCfg = cfg.ResourcePool
-		gpuCfg = cfg.GPU
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("get hardware catalog ConfigMap: %w", err)
 	}
-
-	var (
-		nodes corev1.NodeList
-		pools v1.ResourcePoolList
-	)
-	if err := r.List(ctx, &nodes); err != nil {
-		return ctrl.Result{}, fmt.Errorf("list nodes: %w", err)
+	if _, err := r.Catalog.UpdateFromConfigMap(cm); err != nil {
+		return ctrl.Result{}, err
 	}
-	if err := r.List(ctx, &pools); err != nil {
-		return ctrl.Result{}, fmt.Errorf("list resourcepools: %w", err)
-	}
-	opts := capacity.ClusterCapacityOptions{
-		DefaultHotSpareNodes: defaultHotSpare,
-		ComputeConfig:        computeCfg,
-		ResourcePoolConfig:   rpCfg,
-		GPUResources:         gpuCfg.ResourceNames,
-	}
-	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, nil)
-	gpuResources := instancetype.ClusterGPUResourceNames(nodes.Items, gpuCfg.ResourceNames)
-	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, rdmaCfg)
-	r.Catalog.Update(res, pools.Items, gpuResources, extraResources)
 	return ctrl.Result{}, nil
 }

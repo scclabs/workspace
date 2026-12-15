@@ -12,6 +12,7 @@ rules:
   - namespaces
   - resourcequotas
   - secrets
+  - serviceaccounts
   verbs:
   - create
   - delete
@@ -42,23 +43,20 @@ rules:
   - watch
 - apiGroups:
   - ""
-  resources:
-  - serviceaccounts
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - ""
   - events.k8s.io
   resources:
   - events
   verbs:
   - create
   - patch
+- apiGroups:
+  - agents.x-k8s.io
+  resources:
+  - sandboxes
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - apps
   resources:
@@ -89,6 +87,22 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - extensions.agents.x-k8s.io
+  resources:
+  - sandboxtemplates
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - gateway.networking.k8s.io
@@ -217,10 +231,8 @@ rules:
   resources:
   - priorityclasses
   verbs:
-  - create
   - get
   - list
-  - patch
   - watch
 - apiGroups:
   - storage.k8s.io

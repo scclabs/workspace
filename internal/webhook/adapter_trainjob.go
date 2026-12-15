@@ -255,21 +255,26 @@ func validateTrainJobOverridesAndPatches(
 		if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, ov.Metadata.Labels, ov.Metadata.Annotations, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
 			return err
 		}
+		overrideQueue := effectiveQueue
 		if valOpts.kueueEnabled && !isKueueCaller {
-			queue := effectiveQueue
 			if q := ov.Metadata.Labels[labelKueueQueueName]; q != "" {
-				queue = q
+				if nsInfo != nil && nsInfo.queueManaged {
+					if err := validateEnabledQueueName(q, nsInfo.enabledQueues); err != nil {
+						return err
+					}
+				}
+				overrideQueue = q
 			}
-			if queue == "" && nsInfo != nil && nsInfo.queueManaged {
-				queue = nsInfo.defaultQueue
+			if overrideQueue == "" && nsInfo != nil && nsInfo.queueManaged {
+				overrideQueue = nsInfo.defaultQueue
 			}
 			if rawWPC := ov.Metadata.Labels[naming.LabelKueuePriorityClass]; rawWPC != "" {
-				if err := validateWorkloadPriorityClassForQueue(queue, rawWPC); err != nil {
+				if err := validateWorkloadPriorityClassForQueue(overrideQueue, rawWPC); err != nil {
 					return err
 				}
 			}
 			if raw, exists := ov.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds]; exists {
-				ceilingSecs, _ := nsInfo.maxExecTimeForQueue(queue)
+				ceilingSecs, _ := nsInfo.maxExecTimeForQueue(overrideQueue)
 				if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
 					return err
 				}
@@ -295,7 +300,7 @@ func validateTrainJobOverridesAndPatches(
 		if err := rejectOptionalUnauthorizedDevices(&ps, configuredRDMA); err != nil {
 			return err
 		}
-		if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, nil, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
+		if _, err := alignQueuePriorityAndLabelsWithAllowed(overrideQueue, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
 			return err
 		}
 		if err := validatePodSecretAndEnvRefs(ctx, metaReader, catReader, apiReader, namespace, &ps, cfg); err != nil {
@@ -384,7 +389,7 @@ func validateRuntimePatchScalarFields(m map[string]any, curPath, effectiveQueue 
 				return err
 			}
 			ps := corev1.PodSpec{PriorityClassName: prio}
-			if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, nil, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
+			if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
 				return err
 			}
 		}
@@ -420,8 +425,13 @@ func validateRuntimePatchBoolAndStringScalars(m map[string]any, curPath string) 
 	return nil
 }
 
+const (
+	metaKeyLabels      = "labels"
+	metaKeyAnnotations = "annotations"
+)
+
 func validateRuntimePatchMetaMaps(m map[string]any, curPath string, preserved map[protectedMetaKey]string, cfg *platform.Config, enabledIntegrations map[string]bool) error {
-	for _, metaField := range []string{"labels", "annotations"} {
+	for _, metaField := range []string{metaKeyLabels, metaKeyAnnotations} {
 		raw, ok := m[metaField]
 		if !ok || raw == nil {
 			continue
@@ -512,6 +522,13 @@ func validateRuntimePatchNestedFields(
 			return err
 		}
 	}
+	if pullSecrets, found, err := decodeNestedPatchField[[]corev1.LocalObjectReference](m, "imagePullSecrets", curPath); err != nil {
+		return err
+	} else if found {
+		if err := secVal.checkImagePullSecrets(pullSecrets); err != nil {
+			return err
+		}
+	}
 	if err := validateRuntimePatchSecuritySubfields(m, curPath, cfg); err != nil {
 		return err
 	}
@@ -573,5 +590,3 @@ func validateRuntimePatchEnvFields(
 	}
 	return nil
 }
-
-// ---- Multi-node RDMA replica counters ----

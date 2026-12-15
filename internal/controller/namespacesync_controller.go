@@ -28,14 +28,12 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
@@ -43,30 +41,31 @@ import (
 )
 
 // NamespaceSyncReconciler mirrors platform sharedResources (ConfigMaps and
-// shareable Secrets) and CSI config mask ConfigMaps into every non-reserved
-// Namespace opted in via label workspace.scclabs.dev/sync-shared=true, and
+// shareable Secrets) and CSI config mask ConfigMaps into standalone (non-Workspace)
+// Namespaces opted in via label workspace.scclabs.dev/sync-shared=true, and
 // sweeps expired RoleBindings + Tier 2 ServiceAccounts in standalone
-// workspace.scclabs.dev/access-enabled=true Namespaces (SEC-12).
+// workspace.scclabs.dev/access-enabled=true Namespaces (SEC-12, LEG-03).
+// Workspace-backed Namespaces are managed solely by WorkspaceReconciler.
 type NamespaceSyncReconciler struct {
 	client.Client
-	APIReader               client.Reader
-	Config                  *platformloader.Loader
-	Recorder                events.EventRecorder
-	SharedSecretCache       cache.Cache
-	PlatformNamespace       string
-	AccountsNamespace       string
-	ManagersNamespace       string
-	MaxConcurrentReconciles int
-	ShardID                 int
-	ShardCount              int
-	Now                     func() time.Time
+	APIReader                client.Reader
+	Config                   *platformloader.Loader
+	Recorder                 events.EventRecorder
+	PlatformNamespace        string
+	AccountsNamespace        string
+	ManagersNamespace        string
+	SharedSecretSyncDisabled bool
+	MaxConcurrentReconciles  int
+	ShardID                  int
+	ShardCount               int
+	Now                      func() time.Time
 
 	sharedWatchSets sharedSourceWatchSets
 	sharedNegCache  sharedSourceNegativeCache
 }
 
 // +kubebuilder:rbac:groups="",resources=namespaces;configmaps;secrets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -85,12 +84,12 @@ func (r *NamespaceSyncReconciler) base() namespaceReconcilerBase {
 
 func (r *NamespaceSyncReconciler) sharedSyncer(b *namespaceReconcilerBase) sharedResourceSyncer {
 	return sharedResourceSyncer{
-		client:            r.Client,
-		apiReader:         r.APIReader,
-		sharedSecretCache: r.SharedSecretCache,
-		negCache:          &r.sharedNegCache,
-		recorder:          r.Recorder,
-		platformNamespace: b.platformNamespace(),
+		client:             r.Client,
+		apiReader:          r.APIReader,
+		negCache:           &r.sharedNegCache,
+		recorder:           r.Recorder,
+		platformNamespace:  b.platformNamespace(),
+		secretSyncDisabled: r.SharedSecretSyncDisabled,
 	}
 }
 
@@ -161,69 +160,86 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if b.isReservedOrSystemNamespace(ns.Name, cfg) {
 		return ctrl.Result{}, nil
 	}
+	// LEG-03: Workspace-backed Namespaces are owned exclusively by WorkspaceReconciler
+	// so two controllers never race on AnnotationHasSharedResources or shared objects.
+	if ns.Labels[naming.LabelWorkspace] != "" {
+		return ctrl.Result{}, nil
+	}
 
 	accessRequeue, err := r.sweepStandaloneExpiredAccess(ctx, &b, ns)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
+	syncRequeue, err := r.reconcileSharedResources(ctx, &b, cfg, ns)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: minPositiveDuration(syncRequeue, accessRequeue)}, nil
+}
+
+func (r *NamespaceSyncReconciler) reconcileSharedResources(
+	ctx context.Context, b *namespaceReconcilerBase, cfg *platform.Config, ns *corev1.Namespace,
+) (time.Duration, error) {
 	syncEnabled := ns.Labels[naming.LabelSyncShared] == valueTrue
 	hadShared := ns.Annotations[naming.AnnotationHasSharedResources] == valueTrue
 	wsName := ns.Labels[naming.LabelWorkspace]
-	syncer := r.sharedSyncer(&b)
+	syncer := r.sharedSyncer(b)
 
 	if !syncEnabled {
 		if hadShared {
 			if err := syncer.cleanup(ctx, ns.Name, wsName); err != nil {
-				return ctrl.Result{}, err
+				return 0, err
 			}
 			if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, ns, nil, map[string]string{
 				naming.AnnotationHasSharedResources: "",
 			}); err != nil {
-				return ctrl.Result{}, err
+				return 0, err
 			}
 		}
-		return ctrl.Result{RequeueAfter: accessRequeue}, nil
+		return 0, nil
 	}
 
 	shardLabel := ShardLabelValue(NamespaceShardKey(ns), r.ShardCount)
 	if err := ensureCSIMaskConfigMapsForNS(ctx, r.Client, cfg, ns.Name, wsName, shardLabel); err != nil {
-		return ctrl.Result{}, err
+		return 0, err
 	}
 
 	hasConfiguredCM := len(cfg.SharedResources.ConfigMaps) > 0
 	hasConfiguredSec := len(cfg.SharedResources.Secrets) > 0
 	if !hasConfiguredCM && !hasConfiguredSec && !hadShared {
-		return ctrl.Result{RequeueAfter: accessRequeue}, nil
+		return 0, nil
 	}
 
 	if (hasConfiguredCM || hasConfiguredSec) && !hadShared {
 		if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, ns, nil, map[string]string{
 			naming.AnnotationHasSharedResources: valueTrue,
 		}); err != nil {
-			return ctrl.Result{}, err
+			return 0, err
 		}
 	}
 
 	if hasConfiguredCM || hadShared {
 		desiredCMs, err := syncer.syncConfigMaps(ctx, ns, ns.Name, wsName, shardLabel, cfg.SharedResources.ConfigMaps)
 		if err != nil {
-			return ctrl.Result{}, err
+			return 0, err
 		}
 		if err := syncer.pruneConfigMaps(ctx, ns.Name, wsName, desiredCMs); err != nil {
-			return ctrl.Result{}, err
+			return 0, err
 		}
 	}
 
 	var requeue time.Duration
 	if hasConfiguredSec || hadShared {
-		desiredSecrets, secRequeue, err := syncer.syncSecrets(ctx, ns, ns.Name, wsName, shardLabel, cfg, cfg.SharedResources.Secrets)
+		desiredSecrets, secRequeue, err := syncer.syncSecrets(
+			ctx, ns, ns.Name, wsName, shardLabel, cfg, cfg.SharedResources.Secrets,
+		)
 		if err != nil {
-			return ctrl.Result{}, err
+			return 0, err
 		}
 		requeue = secRequeue
 		if err := syncer.pruneSecrets(ctx, ns.Name, wsName, desiredSecrets); err != nil {
-			return ctrl.Result{}, err
+			return 0, err
 		}
 	}
 
@@ -231,10 +247,10 @@ func (r *NamespaceSyncReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, ns, nil, map[string]string{
 			naming.AnnotationHasSharedResources: "",
 		}); err != nil {
-			return ctrl.Result{}, err
+			return 0, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: minPositiveDuration(requeue, accessRequeue)}, nil
+	return requeue, nil
 }
 
 func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -317,16 +333,7 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&rbacv1.RoleBinding{}, rbToNS, builder.WithPredicates(standaloneRBExpiryChanged)).
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles))
 
-	if r.SharedSecretCache != nil {
-		b = b.WatchesRawSource(source.Kind(
-			r.SharedSecretCache,
-			&corev1.Secret{},
-			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, _ *corev1.Secret) []reconcile.Request {
-				return enqueueAllSyncedNamespaces(ctx)
-			}),
-			r.sharedWatchSets.sharedSourceSecretTypedPredicate(platformNS),
-		))
-	} else {
+	if !r.SharedSecretSyncDisabled {
 		b = b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 			return enqueueAllSyncedNamespaces(ctx)
 		}), builder.WithPredicates(r.sharedWatchSets.sharedSourceSecretPredicate(platformNS)))

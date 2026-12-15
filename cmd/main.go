@@ -85,6 +85,7 @@ func main() {
 	var enableKueue bool
 	var enableWebhook bool
 	var enableResourcePoolController bool
+	var enableSharedSecretSync bool
 	var controllersCSV string
 	var enabledIntegrationsCSV string
 	var mode string
@@ -138,6 +139,9 @@ func main() {
 		"Maintain Kueue ClusterQueues, LocalQueues, Cohorts and ResourceFlavors when Kueue is installed.")
 	flag.BoolVar(&enableResourcePoolController, "enable-resourcepool-controller", true,
 		"Run the ResourcePool, CohortProjection, and NodeHardwareProbe controllers.")
+	flag.BoolVar(&enableSharedSecretSync, "enable-shared-secret-sync", false,
+		"Enable cross-namespace mirroring of shareable platform Secrets into tenant namespaces "+
+			"(requires cluster-wide Secret RBAC).")
 	flag.StringVar(&controllersCSV, "controllers", controller.DefaultControllersCSV(),
 		"Comma-separated list of controllers to enable ("+controller.DefaultControllersCSV()+").")
 	flag.StringVar(&enabledIntegrationsCSV, "enabled-integrations", "",
@@ -240,7 +244,7 @@ func main() {
 		mode = controller.ModeAll
 		runGlobalControllers = true
 		runTenantControllers = true
-	case controller.ModeController, "controllers":
+	case controller.ModeController:
 		mode = controller.ModeController
 		enableWebhook = false
 		runGlobalControllers = true
@@ -265,6 +269,17 @@ func main() {
 
 	if err := controller.ValidateShardConfig(shardID, shardCount); err != nil {
 		setupLog.Error(err, "Invalid --shard-id/--shard-count flags")
+		os.Exit(1)
+	}
+	// SEC-13: Never allow in-process admission webhooks on a sharded controller
+	// process; a shard-filtered Namespace/Workspace informer silently skips (N-1)/N
+	// tenant namespaces during admission.
+	if enableWebhook && shardCount > 1 && mode != controller.ModeWebhook {
+		setupLog.Error(
+			fmt.Errorf("--enable-webhook cannot be combined with --shard-count=%d in --mode=%s; "+
+				"run a dedicated --mode=webhook deployment", shardCount, mode),
+			"Invalid sharding and webhook flag combination",
+		)
 		os.Exit(1)
 	}
 
@@ -346,12 +361,14 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
+	clusterSecretCache := enableSharedSecretSync || strings.TrimSpace(harborURL) != "" || enableWebhook
 	var cacheOpts cache.Options
 	if runControllers {
 		cacheOpts = controller.BuildManagerCacheOptionsForMode(controller.ManagerCacheOptionsInput{
 			Mode:               mode,
 			EnabledControllers: enabledControllers,
 			EnableKueue:        enableKueue,
+			ClusterSecretCache: clusterSecretCache,
 			PlatformNamespace:  platform.Namespace(),
 			ManagersNamespace:  managersNamespace,
 			AccountsNamespace:  accountsNamespace,
@@ -447,7 +464,7 @@ func main() {
 
 		reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
 		var harborClient harbor.Provider
-		if runTenantControllers && strings.TrimSpace(harborURL) != "" {
+		if runTenantControllers && enabledControllers[controller.NameWorkspace] && strings.TrimSpace(harborURL) != "" {
 			effectiveQPS := harborQPS
 			if shardCount > 1 && effectiveQPS > 1 {
 				effectiveQPS = max(1, effectiveQPS/float64(shardCount))
@@ -484,26 +501,26 @@ func main() {
 		}
 		if runTenantControllers && enabledControllers[controller.NameWorkspace] {
 			reconcilers[controller.NameWorkspace] = &controller.WorkspaceReconciler{
-				Client:                  mgr.GetClient(),
-				APIReader:               mgr.GetAPIReader(),
-				Scheme:                  mgr.GetScheme(),
-				RESTMapper:              mgr.GetRESTMapper(),
-				Config:                  cfg,
-				Recorder:                mgr.GetEventRecorder("workspace-controller"),
-				Catalog:                 hardwareCatalog,
-				RegistryAsyncEnabled:    harborClient != nil,
-				EnabledIntegrations:     enabledIntegrations,
-				Kueue:                   kueueActive,
-				ResourcePoolEnabled:     enabledControllers[controller.NameResourcePool],
-				NetworkDisabled:         !enabledControllers[controller.NameNetwork],
-				QuotaDisabled:           !enabledControllers[controller.NameQuota],
-				QueueDisabled:           !enabledControllers[controller.NameQueue],
-				SyncDisabled:            !enabledControllers[controller.NameSync],
-				AccountsNamespace:       accountsNamespace,
-				ManagersNamespace:       managersNamespace,
-				MaxConcurrentReconciles: maxConcurrentReconciles,
-				ShardID:                 shardID,
-				ShardCount:              shardCount,
+				Client:                   mgr.GetClient(),
+				APIReader:                mgr.GetAPIReader(),
+				Scheme:                   mgr.GetScheme(),
+				RESTMapper:               mgr.GetRESTMapper(),
+				Config:                   cfg,
+				Recorder:                 mgr.GetEventRecorder("workspace-controller"),
+				Catalog:                  hardwareCatalog,
+				RegistryAsyncEnabled:     harborClient != nil,
+				EnabledIntegrations:      enabledIntegrations,
+				Kueue:                    kueueActive,
+				ResourcePoolEnabled:      enabledControllers[controller.NameResourcePool],
+				NetworkDisabled:          !enabledControllers[controller.NameNetwork],
+				QuotaDisabled:            !enabledControllers[controller.NameQuota],
+				QueueDisabled:            !enabledControllers[controller.NameQueue],
+				SharedSecretSyncDisabled: !enableSharedSecretSync,
+				AccountsNamespace:        accountsNamespace,
+				ManagersNamespace:        managersNamespace,
+				MaxConcurrentReconciles:  maxConcurrentReconciles,
+				ShardID:                  shardID,
+				ShardCount:               shardCount,
 			}
 			if harborClient != nil {
 				reconcilers["workspace-registry"] = &controller.WorkspaceRegistryReconciler{
@@ -521,27 +538,30 @@ func main() {
 		}
 		if runTenantControllers && enabledControllers[controller.NameSync] {
 			reconcilers[controller.NameSync] = &controller.NamespaceSyncReconciler{
-				Client:                  mgr.GetClient(),
-				APIReader:               mgr.GetAPIReader(),
-				Config:                  cfg,
-				Recorder:                mgr.GetEventRecorder("workspace-sync"),
-				PlatformNamespace:       platform.Namespace(),
-				AccountsNamespace:       accountsNamespace,
-				ManagersNamespace:       managersNamespace,
-				MaxConcurrentReconciles: maxConcurrentReconciles,
-				ShardID:                 shardID,
-				ShardCount:              shardCount,
+				Client:                   mgr.GetClient(),
+				APIReader:                mgr.GetAPIReader(),
+				Config:                   cfg,
+				Recorder:                 mgr.GetEventRecorder("workspace-sync"),
+				PlatformNamespace:        platform.Namespace(),
+				AccountsNamespace:        accountsNamespace,
+				ManagersNamespace:        managersNamespace,
+				SharedSecretSyncDisabled: !enableSharedSecretSync,
+				MaxConcurrentReconciles:  maxConcurrentReconciles,
+				ShardID:                  shardID,
+				ShardCount:               shardCount,
 			}
 		}
-		if runTenantControllers && enabledControllers[controller.NameResourcePool] && !clusterGlobal {
+		needsCatalogSync := enabledControllers[controller.NameResourcePool] ||
+			enabledControllers[controller.NameQueue] ||
+			enabledControllers[controller.NameWorkspace]
+		if runTenantControllers && !clusterGlobal && needsCatalogSync {
 			setupLog.Info("Using ConfigMap hardware catalog on non-global shard",
 				"mode", mode, "shardID", shardID, "shardCount", shardCount)
 			if hardwareCatalog != nil {
 				reconcilers["hardware-catalog-sync"] = &controller.HardwareCatalogSyncReconciler{
-					Client:            mgr.GetClient(),
-					Config:            cfg,
-					Catalog:           hardwareCatalog,
-					ReadFromConfigMap: true,
+					Client:  mgr.GetClient(),
+					Config:  cfg,
+					Catalog: hardwareCatalog,
 				}
 			}
 		}
@@ -558,6 +578,7 @@ func main() {
 			if kueueActive {
 				reconcilers["cohort"] = &controller.CohortProjectionReconciler{
 					Client:                  mgr.GetClient(),
+					APIReader:               mgr.GetAPIReader(),
 					Config:                  cfg,
 					Recorder:                mgr.GetEventRecorder("workspace-cohort"),
 					Catalog:                 hardwareCatalog,
@@ -582,6 +603,7 @@ func main() {
 			if err := mgr.Add(controller.ShardRebalancer{
 				Client:              mgr.GetClient(),
 				APIReader:           mgr.GetAPIReader(),
+				Config:              cfg,
 				ShardCount:          shardCount,
 				EnabledIntegrations: enabledIntegrations,
 				KueueDisabled:       !kueueActive,
@@ -589,17 +611,9 @@ func main() {
 				setupLog.Error(err, "Failed to add ShardRebalancer")
 				os.Exit(1)
 			}
-		}
-		installPriorityClasses := kueueActive ||
-			enableWebhook ||
-			enabledControllers[controller.NameResourcePool] ||
-			enabledControllers[controller.NameQueue]
-		if clusterGlobal && installPriorityClasses {
-			if err := mgr.Add(controller.PriorityClassInstaller{
-				Client: mgr.GetClient(),
-			}); err != nil {
-				setupLog.Error(err, "Failed to add PriorityClass installer")
-				os.Exit(1)
+			reconcilers["standalone-namespace-shard"] = &controller.StandaloneNamespaceShardReconciler{
+				Client:     mgr.GetClient(),
+				ShardCount: shardCount,
 			}
 		}
 		for name, r := range reconcilers {
@@ -642,7 +656,7 @@ func main() {
 		// secretSummaryCache + ReaderFailOnMissingInformer prevents Secret informer OOM).
 		quotaCacheEnabled := !runControllers ||
 			enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameQuota]
-		secretCacheEnabled := runControllers &&
+		secretCacheEnabled := runControllers && clusterSecretCache &&
 			(enabledControllers[controller.NameWorkspace] || enabledControllers[controller.NameSync])
 		decoder := admission.NewDecoder(mgr.GetScheme())
 		ws := mgr.GetWebhookServer()
@@ -754,9 +768,13 @@ var _ manager.LeaderElectionRunnable = cacheSyncTracker{}
 func (c cacheSyncTracker) NeedLeaderElection() bool { return false }
 
 func (c cacheSyncTracker) Start(ctx context.Context) error {
-	if c.cache.WaitForCacheSync(ctx) {
-		c.synced.Store(true)
+	if !c.cache.WaitForCacheSync(ctx) {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("informer cache failed to sync before manager shutdown")
 	}
+	c.synced.Store(true)
 	<-ctx.Done()
 	return nil
 }

@@ -1,543 +1,356 @@
-# `workspace` 极致解耦、架构简化、10,000x 性能规模化与安全零缺陷实施方案（v2）
+# `workspace` 历史旧设计清理、接口与文档一致性治理、零安全漏洞与零 Bug 实施方案（v3）
 
-> **审计基线**：`v0.25.0` 主干最新提交 `5ef5696`（全仓 74,024 行 Go 源码 [含 39,917 行非测试非生成代码] + 12,966 行 Helm/YAML 清单 + 全套文档逐行交叉审计）  
-> **演进说明**：上一版基线 `ba2aa00` 的计划已通过 `#67`（`151fa9d`）落地大部，随后 `#68`（`5ef5696`）引入 4,681 行 Harbor 镜像仓编排代码。本文档基于 `5ef5696` 真实源码与实测基准，针对**剩余未闭环缺口、新增代码引入的新漏洞/新耦合/新性能瓶颈以及跨产物漂移**，给出完整可落地的下一代工程实施方案。  
-> **覆盖范围**：`api/v1alpha1/`、`cmd/`、`internal/controller/`、`internal/webhook/`、`internal/cli/ws/`、`internal/integration/`、`internal/platformloader/`、`pkg/`、`charts/workspace/`、`config/`、`docs/`、`hack/`、`test/`、`Makefile`、`Dockerfile`、`.github/workflows/`
+> **审计基线**：`v0.25.0-18-g49afcd9`（主干最新提交 `49afcd9`，2026-12-15）  
+> **全仓代码规模**：44,820 行非测试非生成 Go 源码 + 32,944 行 Go 测试源码 + 14,320 行 Helm/YAML 清单 + 全套文档与 CI 脚本  
+> **演进说明**：上一版基线 `5ef5696` 的 v2 方案已通过 `#69`（`b84c349`）及后续修复 `#70`–`#75`（`49afcd9`）大部落地。本文档**完全取代过期 v2 文档**，基于 `49afcd9` 全仓 100% 源码逐行交叉审计与实测，针对**当前主干仍存在的真实安全漏洞、权限泄露、致命 Bug、并发竞态、历史旧设计残留以及实现/接口/Chart/CLI/文档漂移**，提供可直接逐波落地的工程实施方案。  
+> **覆盖范围**：`api/v1alpha1/`、`cmd/`、`pkg/`、`internal/{controller,webhook,cli/ws,capacity,resourcepool,template,platformloader,metrics,integration}/`、`charts/workspace/`、`config/`、`docs/`、`hack/`、`test/`、`Makefile`、`Dockerfile`、`.ko.yaml`、`.custom-gcl.yml`、`.golangci.yml`、`.github/workflows/`  
+> **实施状态**：Wave 0 – Wave 5 全部实施落地并通过全量单测（`-race`）、`golangci-lint`（0 issues）、`helm lint`、20 项 `hack/verify-consistency.sh` 强一致门禁及 `bz1-dev1`（Kubernetes `v1.32.5`）现网升级与核心功能实测验收（2026-12-15）。
 
 ---
 
 ## 目录
 
-1. [总体目标、实测基线与 10,000x 工程边界](#1-总体目标实测基线与-10000x-工程边界)
-2. [零安全漏洞与零权限泄露实施方案（SEC-01 ~ SEC-17）](#2-零安全漏洞与零权限泄露实施方案sec-01--sec-17)
-3. [程序零缺陷与并发竞态修复方案（BUG-01 ~ BUG-20）](#3-程序零缺陷与并发竞态修复方案bug-01--bug-20)
-4. [极致外部解耦实施方案（尽可能不耦合其他项目）](#4-极致外部解耦实施方案尽可能不耦合其他项目)
-5. [项目设计与实现简化及历史旧设计大清理](#5-项目设计与实现简化及历史旧设计大清理)
-6. [10,000x 性能、资源消耗与支撑规模深度重构方案](#6-10000x-性能资源消耗与支撑规模深度重构方案)
-7. [实现、接口、Helm Chart、CLI 与文档强一致性方案](#7-实现接口helm-chartcli-与文档强一致性方案)
-8. [零 Bug 质量保障工程体系与 CI 门禁补齐](#8-零-bug-质量保障工程体系与-ci-门禁补齐)
-9. [分阶段实施路线图（Wave 0 – Wave 5）与量化验收总表](#9-分阶段实施路线图wave-0--wave-5与量化验收总表)
-10. [平滑升级、兼容性与风险回滚策略](#10-平滑升级兼容性与风险回滚策略)
+1. [审计基线、盲区归因与四大治理目标](#1-审计基线盲区归因与四大治理目标)
+2. [零安全漏洞与零权限泄露实施方案（SEC-01 ~ SEC-22）](#2-零安全漏洞与零权限泄露实施方案sec-01--sec-22)
+3. [程序零 Bug 与并发竞态修复方案（BUG-01 ~ BUG-28）](#3-程序零-bug-与并发竞态修复方案bug-01--bug-28)
+4. [历史旧设计与死代码彻底清理方案（LEG-01 ~ LEG-14）](#4-历史旧设计与死代码彻底清理方案leg-01--leg-14)
+5. [实现、接口、Helm Chart、CLI 与文档强一致性方案（CON-01 ~ CON-18）](#5-实现接口helm-chartcli-与文档强一致性方案con-01--con-18)
+6. [分阶段实施路线图（Wave 0 – Wave 5）与量化验收标准](#6-分阶段实施路线图wave-0--wave-5与量化验收标准)
+7. [平滑升级、兼容性窗口与风险回滚策略](#7-平滑升级兼容性窗口与风险回滚策略)
 
 ---
 
-## 1. 总体目标、实测基线与 10,000x 工程边界
+## 1. 审计基线、盲区归因与四大治理目标
 
-### 1.1 七大工程目标矩阵
+### 1.1 `49afcd9` 实测基线与“全绿门禁下仍潜伏高危问题”的根因分析
 
-| 维度 | 核心目标 | 量化验收口径 |
+在 `49afcd9` 上执行现有校验命令全部通过：`go vet ./...` 通过、`golangci-lint` 0 issues、`make helm-lint` 通过、`hack/verify-consistency.sh` 14/14 门禁通过、全量 `go test -race -count=1 ./...`（含 `internal/controller` envtest 与 `test/chart`）通过。但深层源码逐行审计仍定位出 **22 项安全/权限问题、28 项程序/模板/CLI 缺陷、14 类历史旧设计残留及 18 项跨产物一致性漂移**，其中包括多处可导致**默认安装崩溃循环、Tier 1 模板创建 100% 死锁、Harbor 误删发布镜像标签、Tier 1 混淆代理人提权至 `system:authenticated`** 的 Critical 级隐患。
+
+现有防线漏检的 5 个系统性盲区（必须在本次实施中同步堵死）：
+
+1. **假绿单测掩盖拼写错误**：`internal/controller/vap_admission_test.go:1395-1413` 构造的 SEC-12 测试用例漏写了标签 `workspace.scclabs.dev/granted-by-tier: platform`，请求被更早的校验规则 #2 拦截而返回绿灯，完全没触发校验规则 #5，掩盖了 `frozen-roleref` 少连字符的严重提权漏洞；`test/chart/render_test.go:773` 反而把拼错的字符串写进了断言。
+2. **Webhook 与 VAP 从未串联评估**：单测分别测试了 `WorkspaceMutator` 和 `adopt-scope-policy`，以及 `PodMutator` 和 `tenant-policy`，未按 Kubernetes 真实准入顺序（`MutatingWebhook -> ValidatingAdmissionPolicy`）串联执行，漏掉了「`WorkspaceMutator` 写入 `template-applied` 被 `adopt-scope-policy` 100% 拒绝」和「`PodMutator` 注入 AMD/昇腾空串被 `tenant-policy` 100% 拒绝」两处致命死锁。
+3. **控制器单测未挂载生产缓存与真实 RBAC**：`CohortProjectionReconciler`、`NamespaceSyncReconciler`、`WorkspaceRegistryReconciler` 单测未挂载 `BuildManagerCacheOptionsForMode` 的服务端标签过滤器，未联动 `NodeHardwareProbeReconciler` 与 `ResourcePoolReconciler`，导致默认 Helm 无集群 Secret RBAC 触发 403 启动崩溃、未纳管 `Topology`/`Cohort` 被覆盖、`adoptLegacySecret` 失效与自动池污点无限震荡全部漏测。
+4. **Helm 模板字段名与 Go Struct JSON Tag 缺乏跨层校验**：`hack/verify-consistency.sh` 门禁 11 仅用 `grep -Fq` 检查 12 个硬编码键、门禁 12 不检查 CRD Spec/Status 字段、门禁 13 不对比 `config/rbac/role.yaml` 与 `manager-role.yaml` 且不测 `manager.mode=webhook`，导致 `gpu.vendorRules[].resourceName` vs `resourcePrefix` 错配、`docs/crd.md` 虚构 `spec.registry` 字段与多处 RBAC 漂移轻松过关。
+5. **E2E 套件名存实亡且未接入 CI**：`test/e2e/e2e_test.go` 停留在 kubebuilder 脚手架阶段（且因 CRD 归属冲突和 `HTTP/1.1` 断言在当前默认值下直接失败），未能拦截真实的 Helm 部署启动期 403 崩溃。
+
+### 1.2 四大治理目标与量化验收口径
+
+| 治理维度 | 核心目标 | 量化验收标准 |
 | :--- | :--- | :--- |
-| **1. 外部解耦** | 尽可能不耦合其他项目 | Core 微内核（CRD Schema、核心控制器、基础准入、默认 Helm 渲染）**0 硬编码**任何兄弟项目（`imgbuild`、`devbox`、`overlay-nri`、`juicefs-mask`、`gateway`、`observability`）与第三方组件（Harbor、Spiderpool、Multus、Cilium、Kubeflow、Ray、JobSet、LWS、Agents）；`pkg/` 仅保留纯 `client-go` 公共契约，**0 反向引用 `internal/`** |
-| **2. 设计简化** | 精简架构与实现 | 拆解 6,865 行 `WorkspaceReconciler` 与 2,155 行 `pod_webhook.go`；消除 15 处高重复代码/模板与 7 组重叠配置树；合并冗余 `NamespaceSyncReconciler`、单源码维护 `PriorityClass` 与 Helm 集成角色，**核心净减 ≥ 2,000 LOC**（叠加 Harbor/外部集成插件化抽离 **≥ 5,500 LOC**） |
-| **3. 历史清理** | 彻底清理历史旧设计 | 清零废弃字段/垫片/死代码（`trashRetention`、单值 `TemplateSyncPolicy`、`SandboxNamespace`、`legacyWorkspaceLabelBinding`、`imgbuild` 接管垫片、`annotationAppliedTemplateDefaults`、`project-member-*` 旧聚合标、13 项 0 引用死代码、18 项无生产调用包装器与残留 `Namespace*` 注释） |
-| **4. 一致性治理** | 实现、接口、Chart、CLI、文档 100% 一致 | 清零 `5ef5696` 审计发现的全部跨产物漂移（含 `docs/deployment.md:240` 错误配置键、`5ef5696` Harbor 零文档/零 CLI/零指标缺口、`config/rbac/role.yaml` 漂移、独立 Webhook 缺失 `--shard-count` 与失联指标）；`hack/verify-consistency.sh` 从 8 项扩充至 **14 项 CI 强阻断门禁** |
-| **5. 性能 / 资源 / 规模** | 性能提升 10,000x、资源消耗降低 10,000x、支撑规模提升 10,000x | 修复“表面启用但实际失效”的阶段短路、分片缓存过滤、Webhook `MetadataReader` 路由与 Pending PVC 缓存；剥离同步 Harbor HTTP 调用；构建零 DeepCopy `ClusterTopologyIndex` 与 `global / workspace-shard / webhook` 三分架构；单集群稳定承载 **10,000–50,000 Workspaces / 10,000 Nodes**，多 Cell 自治联邦线性扩展至 **1,000,000+ Workspaces** |
-| **6. 安全与权限** | 零安全漏洞、零权限泄露 | 清零本次深审新定位的 **5 Critical、7 High、5 Medium/Low** 安全与权限漏洞（系统性 `not-deleting` Finalizer 绕过、Harbor 任意系统 Robot 删除、Tier 1 关停安全策略、`*-build` VAP 逃逸、CSI 掩码负缓存投毒、Harbor 409 劫持、独立 Webhook 复用高权 SA 等） |
-| **7. 程序正确性** | 零程序 Bug、零并发竞态 | 清零 **6 Critical、4 High、10 Medium/Low** 缺陷（Harbor 新建永久冲突死锁、重分片孤儿、分片 `--mode=all` 静默丢配置、SA 必然 409 循环、`borrowLimitByFamily` 静默无限借用、计量 8,192 桶清空重复计费、`cfg==nil` Panic 等）；补齐 PR 级 `.github/workflows/ci.yml` 与 6 层质量门禁 |
-
-### 1.2 当前 `HEAD`（`5ef5696`）实测基准与生产退化诊断
-
-在 Apple M1 Pro（`darwin/arm64`，Go 1.26）对 `5ef5696` 实测微基准，并结合万级规模源码路径分析如下：
-
-| 实测基准 / 生产极端规模路径 | `5ef5696` 实测值 / 真实开销 | 深层瓶颈根因（已定位至源码行） |
-| :--- | :--- | :--- |
-| `BenchmarkApplyIfChanged_SteadyStateNoOp` | `70,588 ns/op`、`40,906 B/op`、`515 allocs/op` | `workspace_controller.go:584` 用 `prevState.generation == ws.Generation` 门控短路，任意 `spec` 字段编辑均清空全部 5 阶段短路；`markAllNeedsFull()`（`L300,998,1011,1065`）在任意平台 ConfigMap/Catalog/SA 变更时废除全部 10k 租户短路，强制重跑同步 Harbor HTTP！ |
-| `BenchmarkBuildNamespaceQueues_10000` | `6,548,902 ns/op`、`13.12 MB/op`、`20,000 allocs/op` | `cohort_controller.go:561-588` 每 250ms 防抖 Tick 对 10k–100k Workspaces 逐个调用完整 `BuildWorkspaceQueues` 仅为了提取 2 个布尔值（100k WS 下高达 **520 MB/s GC 洪峰**） |
-| `BenchmarkComputeClusterCapacity_1kNodes_50Pools_10kQueues` | `815,318 ns/op`、`17,356 B/op`、`54 allocs/op` | `capacity.go:310-452` 缺少 `ClusterTopologyIndex`：无 `gpuModel` 池双次全表扫 10k 节点（$O(P\times N)$），循环内 10k 次重复分配 `effectiveHealthCheck`；`resourcepool_controller.go:334-406` 在 Pod Informer 回调线程同步 `Get(Node)+List(Pools)+json.Unmarshal` |
-| `BenchmarkPodMutator_Handle_Create`（理想纯内存） | `26,878 ns/op`、`18,323 B/op`、`186 allocs/op`（CachedCatalog `10,985 ns/op`） | **真实集群劣化 $1,000\times \sim 1,000,000\times$**：1) `--mode=all` 下 `MetadataReader` 查用户 Secret 命中 `managed-by=workspace` 过滤器 100% miss 穿透至无缓存 `apiReader.Get`；`--mode=webhook` 缺 `ByObject[Secret]` 懒启动全集群无过滤 Secret 元数据 Informer 阻塞准入并 OOM；2) Pending PVC `boundKey` 100% miss 穿透；3) `rsCache` 不缓存负结果致 100% 租户 RS 穿透 `apiReader`；4) 1k-Pod RDMA 洪峰无 `singleflight` |
-| `BenchmarkWorkloadMutator_Handle_Update_JobSet` | `35,758 ns/op`、`27,064 B/op`、`161 allocs/op` | 单次请求反序列化 `env.Spec` 2–4 次；每次 `PodMutator` 无条件 `snapshotPod` 全克隆并 2–3 次 DeepCopy `Namespace`/`Workspace` |
-| `BenchmarkPodTransform_100kPods` / `NodeTransform_10kNodes` | Pod `3037 → 431 B`（`467.8 ns/op`）；Node `4307 → 857 B`（`253.5 ns/op`） | `StripPodCacheTransform`（`scale_helpers.go:172`）仍全量克隆所有 `Labels` 与 `Annotations`（实际仅需 4 个计费 Label、0 Annotation），200k–500k 业务 Pod 浪费 **200–1,000+ MiB** |
-| 分片开启 `--shard-count=64` 内存分布 | Shard 0 **`1.5–2.5 GiB`（512Mi 必 OOM）**；Shard 1..63 仍缓存 100% `Secret`/`ConfigMap`/`Namespace`/`default SA`/`Node` | `controllers.go:150-269` 的 `nonZeroShard` 让 Shard 0 完全无分片过滤且叠加全部集群级控制器；非 0 分片漏过滤 5 类高频对象，引发 $64\times 10\text{k}$ Node Watch 扇出 |
-| Harbor 同步调用与轮换风暴 | 单租户 5–100+ 串行 HTTP（每请求 30s 超时）阻塞 8 并发主工作池 | `workspace_registry.go:118-306` 内联在 `WorkspaceReconciler` 中，无总超时/熔断/限流；无抖动轮换致 10k 租户同秒触发 `100` 页全表 `ILIKE` 扫描压垮 Harbor PostgreSQL |
-
-### 1.3 关于「10,000 倍」目标的严谨物理边界与工程分解
-
-为了保证目标可度量、可基准验证而非口号，将三个「10,000x」严格分解到物理与算法可实现边界：
-
-1. **性能提升 10,000x（关键热路径延迟与峰值吞吐）**：
-   - **准入热路径（千 Pod 并发态）**：清零同步无缓存 `apiReader` 穿透（Secret / Pending PVC / 负结果 ReplicaSet / `envFrom`）+ `singleflight` 合并 + 零 DeepCopy `namespaceAdmissionIndex` + 惰性 JSONPatch。单 Pod 准入耗时从 **`5,000–20,000 ms`（缓存失效排队超时） / `5–20 ms`（多 RTT 穿透）→ `< 2–5 µs`（纯内存零锁读）**，真实延迟压降 **`10,000x ~ 1,000,000x`**；独立无状态 Webhook Deployment 弹性扩缩后峰值吞吐突破 **`50,000+ Pod/s`**。
-   - **控制器稳态与扇出热路径**：
-     - 真正激活 `dirtyStages` 位掩码 + 阶段摘要短路后，非目标阶段协调从 `70,588 ns` + 无缓存 RTT（`2–5 ms`）/ Harbor HTTP（`200–5,000 ms`）降至 **`~40 ns / 0 B / 0 allocs`**（提速 **`> 50,000x`**）；
-     - 10k 租户配置变更时，受控 Harbor 隔离与全缓存化使无缓存 APIServer 读与冗余 HTTP 写从 **`10,000–50,000+` 次降至 `0` 次**；
-     - `ResourcePool` Pod 事件处理从 Informer 线程内 $O(P)$ DeepCopy + `json.Unmarshal` 降至 **`O(1)` 内存哈希查找（`~50 ns`，提速 `> 10,000x`**）；
-     - `CohortProjection` 100k 租户共享队列推导从 `65 ms / 130 MB` 降至 **`< 100 µs / 0 B`（增量引用计数，提速 `> 650x ~ 10,000x`**）。
-2. **资源消耗降低 10,000x（单租户/单工作负载边际资源与稳态空转开销）**：
-   - Go 运行时进程常驻底噪为 ~25–35 MiB，工程优化聚焦**单对象边际内存、稳态空转 CPU/网络带宽、以及单分片承载密度**：
-     - **稳态空转开销**：无变更周期的 DeepCopy/SSA/Harbor 轮询从数百 KB–数 MB/周期降至 **`0 B/周期`**（削减 `> 99.99%`）；
-     - **单分片边际缓存内存**：拆出独立 `--mode=global` 控制面 + 非 0/0 分片全部严格 `1/S` 服务端过滤（补齐 `ConfigMap`/`Secret`/`Namespace` + 消除非全局副本的 `Node` Watch）+ `StripPodCacheTransform` 剥离全部 Annotations；在 64 分片下，单分片单租户边际驻留内存压缩 **`10^3x ~ 10^4x`**，彻底消除 `512Mi` OOM；
-     - **监控指标基数**：修复 Shard 0 98.4% 指标永久泄漏 + 精准 `O(1)` 删除 + 可选 `summary` 聚合模式，100k 租户场景 Prometheus 活跃序列从数百万条降至千级（降低 **`10^3x`**）。
-3. **支撑规模提升 10,000x（从脆弱单实例到百万级自治联邦）**：
-   - 当前 `5ef5696` 在开启 Harbor + 默认 `512Mi` + Shard 0 未切分状态下，单实例稳定承载上限约 **100–500 个高活跃 Workspace**（受限于 Shard 0 内存、8 并发 Harbor 阻塞与单 `100 QPS` 限流器）；
-   - **第一阶（单集群 `100x–500x`）**：落地 `global`（HA 2 副本）+ `workspace-shard`（1–64 同构 StatefulSet 分片）+ `webhook`（无状态 HPA 2–32 副本）+ 独立 `registry` 异步工作池，单 K8s 集群逼近 etcd 物理上限稳定承载 **10,000–50,000 Workspaces / 10,000 Nodes / 500,000 Pods**；
-   - **第二阶（无中心多 Cell 自治联邦 `10,000x`）**：零跨集群共享数据库，每个 K8s 集群作为完全自治的 Cell（10k–50k Workspaces），100–200 个 Cell 线性水平叠加支撑 **1,000,000+ Workspaces 与 1,000,000+ GPU**。
+| **1. 安全漏洞与权限泄露清零** | 清零 **2 Critical、13 High、7 Medium** 共 22 项安全与最小权限隐患 | 22 项攻防/越权回归用例（含 Webhook→VAP 串联评估、Cilium/NP 矩阵、Harbor 名称碰撞、RBAC 最小权限断言）100% 通过；默认模式与 `mode=webhook` 零多余写/读权限；`frozen-role-ref` 与 `gpu.vendorRules` 彻底闭环 |
+| **2. 程序零 Bug 与零竞态** | 清零 **7 Critical、13 High、8 Medium** 共 28 项控制器/Harbor/Webhook/Helm/CLI/指标/测试缺陷 | `go test -race -count=1 ./...` 100% 通过；修复 4 处生产级阻塞/数据丢失 Bug（默认安装 Secret 403、Tier 1 模板创建死锁、Harbor 保留策略误删标签、Node 缓存原地修改竞态）；真实 `bz1-dev1` 集群 E2E 全绿 |
+| **3. 历史旧设计彻底清理** | 清理 **14 类** 废弃字段/垫片/死代码/冗余双源机制/孤立 Kustomize 清单/过期脚手架 | 零死字段（`SharedSecretCache` 等）、零 0 调用 Helm 宏/Go 包装器、零双源冲突（`NamespaceSync` 重叠写、`PriorityClass` 双源）、零过时 Sample/注释；`v1alpha1` 兼容字段明确标注废弃窗口并停止扩散 |
+| **4. 实现-接口-文档 100% 一致** | 清零 **18 项** CRD/Go/Chart/CLI/文档漂移；`hack/verify-consistency.sh` 升级至 **20 项 CI 强阻断门禁** | `docs/crd.md`、`docs/deployment.md`、`docs/architecture.md`、`docs/security.md`、`docs/operations.md`、`docs/development.md`、`README.md` 与 `49afcd9+` 源码 100% 同步；文档内 YAML 示例通过 `platform.ParseStrict`；所有 VAP 注解常量与 `pkg/naming` 100% 机器核对 |
 
 ---
 
-## 2. 零安全漏洞与零权限泄露实施方案（SEC-01 ~ SEC-17）
+## 2. 零安全漏洞与零权限泄露实施方案（SEC-01 ~ SEC-22）
 
-以下 **17 项安全与权限漏洞**均在 `5ef5696` 源码中逐行核实（均未在上轮 `#67` 中修复或由 `#68` 新引入），必须在 **Wave 0** 全部清零并绑定原生 CEL + Go 攻防回归测试。
+### 2.1 Critical 安全漏洞与权限泄露（SEC-01 ~ SEC-02）
 
-### 2.1 Critical 漏洞清零（SEC-01 ~ SEC-05）
-
-#### SEC-01 [CRITICAL] 系统性 `not-deleting` Finalizer 准入绕过（10 个 VAP + 全部 MutatingWebhook）
+#### SEC-01 [CRITICAL] `platform-rb-scope-policy` 拼写错误 `frozen-roleref` 导致 Tier 1 混淆代理人 RBAC 提权
 - **精确位置**：
-  - VAP：`charts/workspace/templates/admission/{tenant,config-env,service,httproute,image,job-helper,hardening,devbox,workload-queue}-policy.yaml`、`namespace-label-guard.yaml`
-  - Webhook：`charts/workspace/templates/webhook/mutating-webhook-configuration.yaml:46-47,77-78,250-251`、`internal/webhook/workload_webhook.go:246-248`
-- **利用机理**：全部策略与 Webhook 在 `matchConditions` 中无条件跳过 `!has(object.metadata.deletionTimestamp)`。在 K8s 中，给资源挂一个自定义 `finalizer` 后执行 `DELETE` 仅写入 `deletionTimestamp`，对象**仍然存活且继续接受 `UPDATE`**：
-  1. **ConfigMap/Secret `envFrom` GPU 逃逸**：对带 Finalizer 的终止中 ConfigMap/Secret 执行 `UPDATE` 写入 `NVIDIA_VISIBLE_DEVICES: "all"`，`config-env-policy` 直接跳过，正在引用它的 Pod 获取宿主机全卡。
-  2. **Service `externalIPs`/`LoadBalancer` 流量劫持**：对终止中 `ClusterIP` Service 执行 `UPDATE` 注入 `spec.externalIPs`，`service-policy` 跳过，kube-proxy/Cilium 持续编程生效。
-  3. **跨租户 `HTTPRoute`/`GRPCRoute` 劫持**：对终止中路由 `UPDATE` `spec.hostnames`/`parentRefs` 绕过 `httproute-policy`。
-  4. **存活 Pod 全面绕过**：带 Finalizer + 长 `terminationGracePeriodSeconds` 的运行中 Pod 在 `DELETE` 后，`UPDATE` `pods/ephemeralcontainers`（未掩码 CSI PVC 挂载、特权/hostPort/NVIDIA 环境变量）、`pods/resize` 与受保护元数据标签全部绕过 `tenant-policy`、`image-policy`、`hardening-policy` 与 `PodMutator`！
+  - `charts/workspace/templates/rbac/workspace-platform-roles.yaml:232-242`（校验 `'workspace.scclabs.dev/frozen-roleref'`）
+  - `pkg/naming/naming.go:202`（实际常量 `AnnotationFrozenRoleRef = "workspace.scclabs.dev/frozen-role-ref"`）
+  - `internal/controller/workspace_identity.go:205-246`
+  - 假绿测试：`internal/controller/vap_admission_test.go:1395-1413`、`test/chart/render_test.go:773`
+- **攻击链路**：
+  1. Tier 1（`workspace-platform-client`，具备 `workspaces` 与 `rolebindings` 写权限）在租户命名空间创建合法 `RoleBinding`（带 `workspace.scclabs.dev/granted-by-tier: platform`、`roleRef: ClusterRole/workspace-admin`、合法租户主体），同时预埋注解 `workspace.scclabs.dev/frozen-role-ref: '{"subjects":[{"kind":"Group","name":"system:authenticated"}]}'`（或 `kube-system` SA / 其他租户被冻结 SA）。因 VAP 仅拦截少连字符的 `frozen-roleref`，请求直接放行。
+  2. Tier 1 将该 `Workspace` 设为 `spec.lifecycle.freezeAccessOnExpiry: true` 并短暂设置已过期的 `spec.expiresAt`。控制器执行冻结时（`workspace_identity.go:205`）判断 `if rb.Annotations[naming.AnnotationFrozenRoleRef] == ""` 为假，**保留攻击者预埋的 JSON** 并清空 `Subjects`。
+  3. Tier 1 清除/延长 `spec.expiresAt`。控制器以豁免 VAP 的 `workspace-controller-manager` SA 身份执行解冻（`workspace_identity.go:228-243`），反序列化伪造 JSON 并将 `system:authenticated` 写入 `workspace-admin` RoleBinding（同时顺带解冻任意指定 Tier 2 SA）。
 - **根治方案**：
-  1. **全面移除**无条件 `!has(object.metadata.deletionTimestamp)` 豁免；
-  2. 替换为精确的 **仅 Finalizer 清理豁免**：在 `UPDATE` 时仅当 `has(object.metadata.deletionTimestamp)` **且** `spec`（对 ConfigMap/Secret 为 `data`/`binaryData`/`stringData`）、`metadata.labels`、`metadata.annotations` 与 `oldObject` **100% 字节相等**时才跳过（`pods/ephemeralcontainers` 与 `pods/resize` 永不因 `deletionTimestamp` 跳过）；同步修正 `workload_webhook.go:246`。
+  1. **修复 VAP**：将 `workspace-platform-roles.yaml:238,240,241` 中全部 `workspace.scclabs.dev/frozen-roleref` 修正为 `workspace.scclabs.dev/frozen-role-ref`（同时封堵旧拼写以防残留）；
+  2. **控制器侧纵深防御**：
+     - 冻结时（`workspace_identity.go:205`）：仅当 `rb.Annotations[naming.AnnotationAccessFrozen] == "true"` 时才复用已有 `AnnotationFrozenRoleRef`，首次从未冻结态进入冻结态时**无条件用当前 `rb.Subjects` 覆盖生成快照**；
+     - 解冻恢复前（`workspace_identity.go:231`）：对 `snap.Subjects` 逐条做主体白名单校验（与 `platform-rb-scope-policy` 一致，拒绝 `system:*`、`kubeadm:*` 及非 `accountsNS` 的 ServiceAccount），若发现非法主体则拒绝恢复、记录 Warning Event 并清空伪造快照；
+  3. **修复假绿测试**：为 `vap_admission_test.go:1396-1413` 补齐 `granted-by-tier: platform`、合法 `roleRef` 与合法 `subjects`，确保校验真正命中规则 #5，并更新 `render_test.go:773`；同时在 `hack/verify-consistency.sh` 新增门禁自动比对所有 VAP 中的 `workspace.scclabs.dev/*` 注解字面量与 `pkg/naming/naming.go`。
 
-#### SEC-02 [CRITICAL] 借租户 Secret 注解删除 Harbor 任意系统 Robot（跨租户/平台级 Registry DoS）
+#### SEC-02 [CRITICAL] 端口限定 `egressProfiles` 与 `ingress.cidrs` 从 `intranetCIDRs` 无端口豁免，导致全端口内网穿透
 - **精确位置**：
-  - `internal/controller/workspace_registry.go:420-433,525-540,752-767,815-835`
-  - `pkg/harbor/client.go:660-672`
-  - `charts/workspace/templates/_helpers.tpl:653-663`
-- **利用机理**：
-  1. `reconcileHarborPullSecret`/`retireSupersededPreviousRobot`/`revokeHarborPullSecret` 直接从**租户命名空间内**的 Secret 注解读取整数 `robot-id` / `robot-prev-id`（及旧版 `imgbuild.scclabs.dev/*`），**不做任何归属校验**直接调用 `DELETE /api/v2.0/robots/<id>`；
-  2. `isManagedRegistryPullSecret` 接受携带 `app.kubernetes.io/managed-by: imgbuild` 的 Secret，但默认 `protectedManagedBy` 仅含 `["workspace"]`；
-  3. 在任何纳管命名空间（默认 `enforceSecurityPolicy=false`，`secret-policy` 未绑定）或灰度 `Warn/Audit` 模式下，拥有 Secret 写权限的租户只需向 `imgbuild-registry-pull` 写入任意整数 `robot-prev-id` 与过期时间戳，即可借控制器之手删光其他租户、CI 流水线乃至 Operator 自身的 Harbor Robot！
+  - `internal/controller/network_shared.go:377-382, 665-667, 860-899, 952-959, 1147, 1245-1263`
+  - `internal/controller/workspace_network.go:192`
+- **漏洞机理**：
+  1. `resolveEgressProfiles`（`network_shared.go:1245-1263`）将**所有** Profile CIDR（含带 `ports` 限制的代理/内部 API，如 `10.20.0.5/32:3128`）无差别放入 `res.ProfileCIDRs`。
+  2. `platformAutoExceptPrefixes`（`L860-899`）把 `cfg.IngressCIDRsV4()/V6()` 和全部 `profileCIDRs` 加入 `autoExcept`，并在 `buildCiliumEgressDeny`（`L954-958`）中将它们**无端口地**从全端口 `intranetCIDRs`（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）的 `egressDeny` 规则中挖空（`except`）。
+  3. **绕过路径 A（默认 `AllowAll` + Cilium）**：`workspace_network.go:192` 在 `AllowAll` 模式下依然传入 `profiles.ProfileCIDRs`。因 `AllowAll` 对 `world` 放行全端口，租户引用任意端口限定 Profile 即可访问该内网 IP 的**全部 TCP/UDP 端口**（SSH 22、etcd 2379、数据库、管理面端口）；同等绕过适用于 `cfg.Ingress.CIDRs` 上的非 `cfg.Ingress.Port` 端口。
+  4. **绕过路径 B（`Allowlist` + 原生 NetworkPolicy / Cilium）**：租户将端口限定 Profile 的 CIDR（如 `10.20.0.5/32`）或 `cfg.Ingress.CIDRs` 回填进自身可控的 `spec.network.egressAllowCIDRs`：原生 NP（`L379`）因 `slices.Contains(profileCIDRs, raw)` 切至不含 `IntranetCIDRs` 的 `profileDenies` 放行全端口；Cilium（`L665-667, 955, 1147`）同时从 `egress` 和 `egressDeny` 放行全端口！
 - **根治方案**：
-  1. **权威状态上移至 Controller-Only `Status`**：将当前与上一代 `robotID` 持久化在 `Workspace.Status.Registry`（租户不可写 `status` 子资源），**严禁信任租户 Namespace Secret 注解中的外部 ID**；
-  2. **删除前二次校验**：`DeleteRobot` 前必须 `GET /api/v2.0/robots/<id>` 校验 `robot.Name` 精确匹配本 Workspace 确定性命名（`<robotPrefix>-a|-b`）且权限仅限于本项目 + `publicProject`；
-  3. 旧版 `imgbuild` Secret 接管改为显式 opt-in 开关（开启时自动将 `"imgbuild"` 并入 `protectedManagedBy`）。
-
-#### SEC-03 [CRITICAL] Tier 1 平台管理员可通过 `spec.enforceSecurityPolicy: false` 一键解绑整套零信任安全防线
-- **精确位置**：
-  - `charts/workspace/templates/rbac/workspace-platform-roles.yaml:61-72,236-291`（`adopt-scope-policy`）
-  - `internal/controller/workspace_lifecycle.go:489-500`、`workspace_identity.go:118-174`
-- **利用机理**：`adopt-scope-policy` 限制了 Tier 1 修改 `adoptExistingNamespace`、`ownerReferences`、`deletionProtection` 和 `templateRef`，却**完全遗漏 `spec.enforceSecurityPolicy`**。Tier 1 可对任意新建/存量 Workspace 设置 `spec.enforceSecurityPolicy: false` -> `WorkspaceReconciler`（豁免于 `namespace-label-guard`）自动剥离 `security-policy=enforce`（及无 `compute` 时的 `webhook-mutate=true`）；同时控制器自动赋予 Tier 1 该 Namespace 的 `workspace-admin`，令 Tier 1 立即突破全部租户隔离（跨租户 `HTTPRoute`、`Service.externalIPs`、`NVIDIA_VISIBLE_DEVICES=all` 宿主机 GPU 逃逸、`nodeName`/VIP 池污点穿透、任意镜像与 CNI 注入）。
-- **根治方案**：在 `adopt-scope-policy` 中强制禁止非 Tier 0 调用者在 `CREATE`/`UPDATE` 时将 `spec.enforceSecurityPolicy` 设为 `false`（仅允许省略或 `true`；已纳管且原值本为 `false` 的允许保持不变或升级为 `true`）。
-
-#### SEC-04 [CRITICAL] `admissionPolicy.exemptNamespaceSuffixes` 未同步至平台 ConfigMap，致 `*-build` Workspace 全面绕过 VAP
-- **精确位置**：
-  - `charts/workspace/templates/configmap-platform.yaml:33-64`
-  - `charts/workspace/presets/scclabs-ecosystem-values.yaml:29-30,61-76`
-  - `internal/controller/namespace_common.go:205-213`、`network_shared.go:43-78`
-- **利用机理**：`configmap-platform.yaml` 自动合并了 `reservedSecretNames`/`reservedSecretPrefixes`，但**遗漏了 `exemptNamespaceSuffixes`**（`scclabs-ecosystem-values.yaml` 亦只在 `admissionPolicy` 下配了 `["-build"]`）。控制器侧 `isReservedOrSystemNamespace()` 与 `filterReservedPeerNamespaces()` 读到空列表，导致：
-  1. Tier 1 可直接创建名为 `foo-build` 的 `Workspace`，自动获得 `workspace-admin` 权限且**所有 10 个租户 VAP 全部因 `not-exempt-namespace` 跳过**；
-  2. 租户可在 `spec.network.egressAllowNamespaces` 填入 `<other>-build` 直接访问特权 BuildKit 构建命名空间。
-- **根治方案**：在 `configmap-platform.yaml` 中将 `workspace.exemptNamespaceSuffixesData` 强制合并至 `security.exemptNamespaceSuffixes`（并同步补全 `scclabs-ecosystem-values.yaml`），使控制器保留命名空间检查、网络对端过滤与 VAP 豁免 100% 单一真相源对齐。
-
-#### SEC-05 [CRITICAL] CSI 配置掩码（JuiceFS `.config`）双重绕过（Bound 负缓存投毒 + 静态 PV Fail-Open）
-- **精确位置**：`internal/webhook/security_guards.go:988-1009,1020-1034,1080-1081`、`internal/webhook/caches.go:33,190-249`、`internal/webhook/pod_webhook.go:288`
-- **利用机理**：
-  1. **5 秒确定性负缓存投毒**：`matchPVC` 在 `pvcReader.Get` **之前**先查不含 `pvc.UID` 的 `boundKey`（TTL 5s）。攻击者建非 CSI PVC `data` -> 提交 Pod（哪怕后续被拒，`maskCSIConfigMounts` 在 `pod_webhook.go:288` 先执行）写入 `boundKey -> matched:false` -> 立即删 `data` 并重建同名 JuiceFS PVC `data` -> 5 秒内再提交 Pod，命中毒缓存**零掩码放行**，直接读取 `.config` 中底层存储 AK/SK 与 Redis 密码！
-  2. **静态 PV / 已删 StorageClass Fail-Open**：PVC 使用 `storageClassName: ""` 静态绑定且无 provisioner 注解、或引用已删 StorageClass（`NotFound`）时，`matchStorageClass` 返回 `matched=false, err=nil` 直接放行。
-- **根治方案**：
-  1. **永远先从本地 Informer 缓存读取 PVC 并以 `(ns, name, pvc.UID, rulesKey)` 为唯一缓存键**，彻底废除无 `UID` 的 `boundKey`；
-  2. 静态绑定且无 `storageClassName` 或 StorageClass `NotFound` 时，检查关联 `PV.Spec.CSI.Driver`（无法确认时 **Fail-Closed** 拒绝准入）。
+  1. 将 `resolveEgressProfiles` 返回值严格拆分为 `PortlessProfileCIDRs []string`（仅 `len(profile.Ports) == 0` 的网段）与 `PortScopedProfileRules []resolvedPortCIDR`；
+  2. **原生 NetworkPolicy**（`L377-382`）：租户 `egressAllowCIDRs` 仅允许对 `PortlessProfileCIDRs` 跳过 `IntranetCIDRs` 扣除，端口限定 CIDR 与 `ingress.cidrs` 严禁通过租户 `egressAllowCIDRs` 升级为全端口；
+  3. **Cilium `egressDeny`**（`L860-966`）：
+     - `platformAutoExceptPrefixes` 仅纳入 `cfg.AllowedEgressPrefixes()` 与 `PortlessProfileCIDRs`（**移除 `cfg.IngressCIDRs` 与端口限定 Profile CIDR 的无端口挖空**）；
+     - 若 `cfg.IngressCIDRs` 或端口限定 Profile CIDR 落入 `intranetCIDRs` 内部，须在 Cilium `egressDeny` 中对**非允许端口补齐精确补集封禁**（或拆分为“非目标前缀全端口 `egressDeny` + 目标前缀仅封禁补集端口区间 `1..p-1` & `p+1..65535` + 非允许协议”），确保任何情况下都不开放目标 CIDR 的非授权端口！
 
 ---
 
-### 2.2 High 漏洞与权限泄露清零（SEC-06 ~ SEC-12）
+### 2.2 High 安全漏洞与权限泄露（SEC-03 ~ SEC-15）
 
 | 编号 | 精确位置 | 漏洞 / 权限泄露机理 | 根治方案 |
 | :--- | :--- | :--- | :--- |
-| **SEC-06** | `pkg/harbor/client.go:306-326,434-452`<br>`rbac/workspace-platform-roles.yaml:236-291`<br>`api/v1alpha1/workspace_types.go:508` | **Harbor 项目劫持三重缺口**：1) `setProjectOwnerLabel` 把 `409 Conflict` 当成功返回 `nil`，并发抢注/空 description 标签的败者静默宣称归属，读取并改写他人项目；2) `adopt-scope-policy` 未禁止 Tier 1 设 `spec.registry.allowAdopt: true` 与 `deletionPolicy: Delete`；3) `workspace_types.go:508` 允许两步清空 `spec.registry: nil` 再重建切换 `project` 绕过 CEL 不可变性 | 1) `409` 时必须重读 `getProjectOwnerLabel` 严格校验 `actualOwner == owner`（区分缺失与空值），不匹配立即返回 `ErrProjectConflict`；<br>2) `adopt-scope-policy` 禁止 Tier 1 设置 `spec.registry.allowAdopt == true` 或启用项目删除；<br>3) 控制器以 `ws.Status.Registry.Project` 为准校验不可变并加固 CEL 禁止已配置后换绑项目 |
-| **SEC-07** | `rbac/manager-role.yaml:127-141`<br>`webhook/deployment.yaml:171`<br>`configmap-platform.yaml:36-45`<br>`workspace_lifecycle.go:489-500`<br>`workspace_registry.go:219` | **RBAC 权限膨胀与高敏凭证暴露**：1) 开启 `registry.enabled=true` 时重开全集群 `secrets` CRUD，回退 S16 最小权限成果；2) 独立 Webhook Deployment 复用 controller-manager 的高权 SA，将全集群 `namespaces/delete`、`rolebindings`、`nodes/patch`、`secrets` CRUD 暴露给高并发对外准入面；3) `configmap-platform.yaml` 漏把 Harbor 管理员密钥 `registry.harbor.existingSecret` 加入 `blockedSharedSecretNames`；4) 纳管 NS 开 `spec.registry` 但无 `compute` 时漏打 `webhook-mutate=true` 且 Secret 缺 `platform-secret=true` 标 | 1) 为独立 Webhook 渲染**专属只读最小权限 `ServiceAccount` + `ClusterRole`**（零写动词、零 Secret 读正文权限）；<br>2) `registry.harbor.existingSecret` 强制自动注入 `blockedSharedSecretNames` 与 `platformCertSecretNamesCEL`；<br>3) 为拉取 Secret 补打 `workspace.scclabs.dev/platform-secret=true`；启用 `spec.registry` 时强制开启 `webhook-mutate=true` 并要求启用 `security-policy=enforce`；长远解耦 Harbor 后核心 `manager-role` 彻底零集群级 Secret 写权限 |
-| **SEC-08** | `internal/webhook/workspace_webhook.go:72-98`<br>`workspace_lifecycle.go:219-246`<br>`rbac/workspace-platform-roles.yaml:236-291` | **伪造注解绕过 `WorkspaceTemplate` 与防删锁**：Tier 1 创建 `Workspace` 时预填用户可写注解 `workspace.scclabs.dev/template-applied: "tier@1"` 或构造假 `applied-template-defaults` JSON，直接让 `WorkspaceMutator` 和 `WorkspaceReconciler` 跳过模板合并与 `defaultDeletionProtection`，且仍报告 `TemplateResolved=True` | `WorkspaceMutator` 与 `adopt-scope-policy` 在 `CREATE`/`UPDATE` 时严禁非控制器调用方写入/篡改 `workspace.scclabs.dev/template-applied`；控制器改以只读子资源 `ws.Status.AppliedTemplate` 作为是否已物化的唯一权威依据，并彻底移除 `applied-template-defaults` 旧迁移垫片 |
-| **SEC-09** | `admission/tenant-policy.yaml:138-152,283-293,425-451`<br>`admission/job-helper-policy.yaml:30-38`<br>`admission/devbox-policy.yaml:189-196`<br>`admission/workload-queue-policy.yaml:174-180`<br>`admission/config-env-policy.yaml:39-43` | **默认 `webhook.enabled=false` 下 VAP 纵深防御 4 项缺口**：1) `job-helper-policy` 漏覆盖 Kubeflow/Ray 等第三方 CRD，允许嵌入 VIP 池污点容忍度穿透 `tenant-policy`；2) `devbox-hardening-policy` 仅检查 `extraVolumes`，遗漏 `volumes`/`env`/`envFrom`/`hostNetwork`/`privileged`/`nodeName`/`ports` 等全字段（混淆代理人漏洞）；3) `workload-queue-policy:175` 将 `xgboostReplicaSpecs` 错拼为 **`xgbReplicaSpecs`**，致 `XGBoostJob` 绕过 Spot 优先级限制；4) `tenant-policy` 缺少 S1 0-GPU 容器 `NVIDIA_VISIBLE_DEVICES=='void'` 断言，且 `tenant-policy`/`config-env-policy` 漏拦截 AMD/昇腾环境变量（`ROCR_*`/`HIP_*`/`ASCEND_*`） | 1) 将 `job-helper-policy`/`workload-hardening-policy`/`workload-image-policy` 扩展覆盖全部已启用的第三方负载 CRD；<br>2) 补齐 `devbox-hardening-policy` 全字段校验并与 `adapter_devbox.go` 同步补齐 `imagePullSecrets` 检查；<br>3) 修正 `xgbReplicaSpecs` → `xgboostReplicaSpecs`；<br>4) 在 `tenant-policy` 补齐 0-GPU 容器 `void` 断言与多厂商加速卡禁写环境变量表 |
-| **SEC-10** | `internal/controller/network_shared.go:107-123,275-297,388-412,555-584,814-817,934-958` | **网络隔离 3 项绕过**：1) `platformAllowedNamespaces` 把监控/网关/Ingress/Sandbox 等**入站**命名空间塞进了**出站**规则，且在 `egressMode: DenyAll` 下依然放行全端口出站；2) 原生 `NetworkPolicy` 的 `Allowlist` 与 Profile 端口规则未扣除 `IntranetCIDRs`/`PodCIDRs`/`ClusterCIDRs`/`ServiceCIDRs`/`NodeCIDRs`，写 `egressAllowCIDRs: ["10.0.0.0/8"]` 直接打穿全集群东西向与宿主机管理端口；3) Cilium `egressDeny` 对宿主机高危端口仅封 TCP，漏封 UDP（`30000-32767` NodePort 等） | 1) 严格拆分 `ingressOnlyPlatformNamespaces` 与 `egressAllowedPlatformNamespaces`；`DenyAll` 模式下默认禁止主动访问平台/Ingress/CIDR 出站；<br>2) 原生 `NetworkPolicy` `Allowlist` 与 Profile 端口规则统一扣除 `AllowAllExceptCIDRs`（私网/Pod/Service/Node CIDR）；<br>3) Cilium 宿主机高危端口 `egressDeny` 同时覆盖 TCP 与 UDP |
-| **SEC-11** | `internal/controller/workspace_controller.go:194` (`config/rbac/role.yaml:133-150`)<br>`rbac/workspace-platform-roles.yaml:165-170,255-260` | **RBAC 提权与 Tier 1 范围 VAP 绕过**：1) Kustomize `config/rbac/role.yaml` 的 `clusterroles: bind` 缺少 `resourceNames`（理论上可绑定 `cluster-admin`）；2) `platform-rb-scope-policy` 与 `adopt-scope-policy` 仅匹配 `system:serviceaccount:<managersNS>:`，若管理员将 `workspace-platform-client` 绑给 OIDC User/Group 或 ArgoCD/CI SA，两条 VAP 直接失效，可在 `kube-system` 创建 `workspace-admin` 绑定！ | 1) 在 `workspace_controller.go:194` 注解补齐 `resourceNames=workspace-admin;workspace-edit;workspace-view;workspace-external-runner` 并重新生成 `config/rbac/role.yaml`；<br>2) 将 `platform-rb-scope-policy` 与 `adopt-scope-policy` 的 `matchConditions` 反转改为**拦截除 `managerSA`、`clusterAdminGroups`、`clusterAdminUsers` 外的所有调用方**（与 `namespace-label-guard` 对齐） |
-| **SEC-12** | `internal/controller/workspace_identity.go:190-271`<br>`pkg/access/grant.go:118-137,426`<br>`internal/cli/ws/access.go:349-356`<br>`rbac/workspace-catalog-viewer.yaml:59-75` | **过期凭据残余权限与冻结绕过**：1) 独立 `access-enabled=true` Namespace 上的 `--ttl`/`--expires-at` 授权无控制器巡检，**永不过期**；2) 过期清理仅删 RoleBinding 而保留 SA，因 `workspace-external-catalog` 绑定了整个 `system:serviceaccounts:workspace-accounts` 组，过期/挂起 SA 凭有效 JWT 仍可枚举全集群规格/资源池目录；3) `Grant`/`SetAccessRole` 未检查 `AnnotationAccessFrozen`，可在冻结期短暂重开权限 | 1) 增加轻量独立的身份过期巡检（覆盖 `access-enabled=true` NS），到期自动清理 RoleBinding **并轮换/删除过期 SA 立即吊销 JWT**；<br>2) `Grant` 与 `SetAccessRole` 严格校验并拒绝修改 `AnnotationAccessFrozen=="true"` 的冻结主体，并在 `platform-rb-scope-policy` 禁止 Tier 1 篡改冻结注解 |
-
-### 2.3 Medium / Low 安全加固清单（SEC-13 ~ SEC-17）
-
-| 编号 | 级别 | 位置 | 隐患详情 | 加固措施 |
-| :--- | :---: | :--- | :--- | :--- |
-| **SEC-13** | MED | `workspace_registry.go:379-385,584-590,78-87,329-333`<br>`pkg/harbor/client.go:171-184,582-657` | 1) `harborRobotBaseName` 未哈希分隔，`("app","prod-1")` 与 `("app-prod","1")` 碰撞且 `409` 会互删对方 Robot，且超 255 字符失败；<br>2) `--harbor-url` 未拒绝内嵌 `user:pass@`、`?query`、`#fragment`，会泄露进 `Status.ConsoleURL` 与日志；<br>3) Namespace 先于 Workspace 被删时跳过 Robot 吊销，凭据最长孤立存活 30 天 | 1) 采用 `<trunc-proj>-<trunc-cluster>-<hash8>-pull-<slot>` 确定性定长防碰撞命名；<br>2) `NewClient` 严格拒绝含 `User`/`RawQuery`/`Fragment` 的 URL；<br>3) `Workspace.Status.Registry` 记录受管 Robot ID，NS 已删时仍可精确吊销 |
-| **SEC-14** | MED | `admission/secret-policy.yaml:60-84`<br>`internal/webhook/security_guards.go:253-254`<br>`charts/workspace/templates/_helpers.tpl:671-673` | `secret-policy` 漏检查 `*-webhook-server-cert`/`*-metrics-server-cert` 后缀；Webhook 拦截 `*-hostkey`/`*-credentials` 但 VAP 未对齐；拆分部署时 `imgbuild-registry-pull` 可能漏保护 | 统一证书与敏感后缀列表到单一 Helm 辅助函数并同时渲染至 `secret-policy`、`tenant-policy` 与 `workspace-platform` |
-| **SEC-15** | MED | `rbac/workspace-external-runner.yaml:30-73`<br>`rbac/workspace-edit.yaml:31-80`<br>`rbac/workspace-platform-roles.yaml:24,54` | `runner`（CLI 默认角色）仍比 `edit` 权限高（全套工作负载/Service/ConfigMap CRUD vs `edit` 仅 Pod/PVC），且 `workspace-edit` 无视 `allowMemberPodExec=false` 开放 `pods/portforward`；多处静态无前缀 RBAC/ConfigMap 名在多 Release 并存时冲突 | 理顺 `view < edit <= runner < admin` 权限梯度；`pods/portforward` 受 `allowMemberPodExec` 统一管控；非契约型 RBAC 对象全面使用 `workspace.resourceName` |
-| **SEC-16** | MED | `workspace_lifecycle.go:481-518,701`<br>`workspace_shared.go:384-414`<br>`pkg/platform/validate.go:222-254` | 纳管 NS 默认零安全策略却报 `Ready=True`；`SharedSecretCache` 仅 Watch `platformNS`，跨 NS 共享源 Secret 撤销 `shareable=true` 永不触发回收；`ValidateSharedSecretSource` 传 `nil` 漏检 `reservedPrefixes` | `doctor`/`audit` 显式标黄无安全策略的纳管 NS；限制共享 Secret 源仅在 `platformNS`（或动态 Watch 配置的源 NS）并传入 `ReservedSecretPrefixes` |
-| **SEC-17** | MED/LOW | `workload_adapters.go:707-734`<br>`workload_webhook.go:584-605`<br>`pod_webhook.go:948-973`<br>`admission/httproute-policy.yaml:48-51`<br>`prometheus/controller-manager-metrics-monitor.yaml:43`<br>`internal/cli/ws/access.go:393-444` | `rayClusterRDMAPods` 忽略 `suspend:true` 的 workerGroup；`trusted-workload` 允许租户 `UPDATE` 改 `spec.replicas` 绕过 Kueue 扩容；`ownerCache` 30s TTL 存在挂起时间窗；`httproute-policy` 未限制 `sectionName`；`ServiceMonitor` 非 cert-manager 模式用 `insecureSkipVerify:true` 传 BearerToken；`access exec` 未限制临时 kubeconfig 上限 | 忽略已挂起 workerGroup；禁止非受信任调用方改 `trusted-workload` `replicas`；缩减或按 suspend 失效 `ownerCache`；支持 `httproute` 可选 `sectionName` 约束与自定义 Metrics CA；`access exec` 默认上限收紧至 `4h` |
+| **SEC-03** | `charts/workspace/templates/admission/tenant-policy.yaml:480-490, 507-518`<br>`_helpers.tpl:904-936`<br>`pkg/platform/config.go:518-530`<br>`internal/webhook/security_guards.go:391-406` | **自定义 GPU `vendorRules` RuntimeClass 守卫完全失效 + 多厂商隔离缺口**：1) `AcceleratorVendorRule` 字段名为 `resourcePrefix`，而 `tenant-policy.yaml:483`（及死宏 `_helpers.tpl:927`）读取不存在的 `$vr.resourceName`——导致 `_helpers.tpl:904` 将自定义 `runtimeClassName` 加入白名单后，对应的加速卡请求前置检查**完全不渲染**，0-GPU Pod 可绕过 VAP 挂载自定义 GPU 运行时；2) `tenant-policy.yaml:507-518` 对 `nvidia` 0-GPU 容器 `NVIDIA_VISIBLE_DEVICES=void` 检查漏检 `ephemeralContainers`；3) `security_guards.go:391-406` 在 AMD/昇腾集群若仅依赖默认规则而未重复写入 `gpu.vendorRules`，不对 0-GPU Pod 注入隔离环境变量 | 1) 修正 `tenant-policy.yaml:482-490` 改读 `$vr.resourcePrefix`（及可选 `$vr.migResourcePrefix`），使用前缀匹配 `r.startsWith(<prefix>)` 校验正数资源请求；同步清理死宏 `_helpers.tpl:921-936`；<br>2) `tenant-policy.yaml:507-518` 补齐 `ephemeralContainers` 检查（对 `pods/ephemeralcontainers` UPDATE 也生效）；<br>3) `security_guards.go:391-406` 根据集群探测/平台 `gpu.resourceNames` 激活对应内置多厂商隔离规则，同时在 `workload_webhook.go` 与 `pod_webhook.go` 同步扩展允许的 `runtimeClassName` 表 |
+| **SEC-04** | `api/v1alpha1/workspace_types.go:502-505, 562`<br>`internal/controller/workspace_registry.go:221-228, 380, 470-475` | **SEC-06 回归：两步 `spec.registry: nil` → 重新启用绕过 Harbor 项目不可变性**：CRD CEL（`L562`）允许先将 `spec.registry` 置 `nil`，而控制器（`L226`）在 `ws.Spec.Registry == nil` 时把 `Status.Registry` 整块清零（抹除 `ProvisionedProject`）。Tier 1 只需清空等待一次协调再重新填入新 `project`，即可绕过 CEL 和控制器校验（`L472`），随意换绑/探测/创建新 Harbor 项目并孤立旧项目 | 1) 控制器在 `ws.Spec.Registry == nil` 时若 `orig.Status.Registry` 含 `ProvisionedProject`，**保留精简 `Status.Registry{Phase: "Disabled", ProvisionedProject: prev}`**（与 `enabled: false` 分支 `L249-253` 对齐），严禁清空 `ProvisionedProject`；<br>2) 加固 CRD CEL（`L562`）：一旦 `oldSelf.registry.enabled == true`，禁止直接将 `spec.registry` 置 `nil`（必须通过 `enabled: false` 停用） |
+| **SEC-05** | `api/v1alpha1/workspace_types.go:449`<br>`internal/controller/workspace_registry.go:1284-1288`<br>`internal/integration/harbor/client.go:735-738, 782-828` | **Harbor Robot 命名碰撞致跨 Workspace 拉取凭据互删 DoS**：Harbor 区分 `team.a`、`team_a`、`team-a`，但 `harborRobotBaseName`（`L1285-1288`）**先** `naming.SanitizeName`（将 `.`、`_` 均转为 `-`）**再**算 SHA256，导致三者生成完全相同的 `robotPrefix`；且 `CreateRobot` 遇 `409` 时 `deleteRobotByName`（`client.go:782-828`）**不校验 Robot 归属项目/权限直接删除**，引发跨租户 `ImagePullBackOff` 互删死循环 | 1) `harborRobotBaseName` 改为对原始小写 `rawProject + "\x00" + rawCluster` 计算 SHA256 后再构造人类可读前缀；<br>2) `deleteRobotByName` 在 409 回收前强制校验 `robot.Permissions` 仅限本 `projectName`（+ 允许的 `publicProject`），若归属其他项目则返回 `ErrRobotConflict` 绝不误删 |
+| **SEC-06** | `charts/workspace/templates/admission/tenant-policy.yaml:162-166, 209-218, 522-543` | **`nsWebhookMutated` 过宽匹配导致 `mig-granted`/`cni-granted` 印章伪造**：在默认 `legacyWorkspaceLabelBinding=false` 下 Webhook 仅拦截 `webhook-mutate=true` 命名空间，但 `tenant-policy.yaml:165-166` 只要有 `workspace.scclabs.dev/name` 就把 `nsWebhookMutated` 判为 `true`。在未开 `webhook-mutate=true` 的纳管/降级命名空间中，租户可直接在 Pod `CREATE` 时伪造 `security.workspace.scclabs.dev/{mig-granted,cni-granted}: "true"` 绕过 MIG/Multus 管控；且 `webhook.enabled=false` 时 `CREATE` 漏拦截 `security.workspace.scclabs.dev/*`（如 `trusted-workload`） | 1) `nsWebhookMutated` 严格收窄为：`webhook-mutate == 'true'`（仅在显式开启 `legacyWorkspaceLabelBinding=true` 时才额外允许 `!(webhook-mutate in labels) && ('workspace.scclabs.dev/name' in labels)`）；<br>2) 当 `webhook.enabled=false` 时，在 `tenant-policy.yaml` 的 Pod `CREATE` 校验中无条件拒绝非受信任调用方写入任何 `security.workspace.scclabs.dev/*` 注解 |
+| **SEC-07** | `internal/webhook/workload_webhook.go:366-400`<br>`charts/workspace/templates/admission/job-helper-policy.yaml:36-43` | **SEC-17 绕过：通过 `*/scale` 子资源任意扩缩 `trusted-workload` / `helper` 控制器**：`handleScaleSubresource`（`L382-384`）在拉取目标对象检查 `trusted-workload` / `workload-role=helper` **之前**就对 `replicas == 0 || replicas >= 2` 直接返回 `Allowed`，租户可通过 `PATCH deployments/scale`（或 `statefulsets/scale`、`leaderworkersets/scale`）将平台受控控制器缩容为 `0`（DoS）或扩容至 `500`（绕过 Kueue 配额） | 1) 将 `scale.Spec.Replicas == 0 || scale.Spec.Replicas >= 2` 短路移至目标工作负载受保护检查**之后**：对 `trusted-workload` / `helper` 工作负载，非受信任调用方禁止任何 `*/scale` 变更（含 `0`、`1`、`>=2`）；<br>2) 在 `job-helper-policy.yaml` 或对应校验逻辑中同步补强子资源防线 |
+| **SEC-08** | `internal/webhook/security_guards.go:1080-1183, 1219-1228` | **CSI / JuiceFS `.config` 掩码 4 重绕过**：1) Pending 静态 PVC（`storageClassName: ""`, `VolumeName: ""`）跳过 `matchBoundStaticPV` 并写入 5s UID 负缓存，Pod 在绑盘前或绑盘后 5s 内提交可无掩码读取 `.config`；2) `storageClassName == nil` + 无默认 SC + `VolumeName != ""` 跳过静态 PV 检查；3) 泛型 `ephemeral` 卷不检查 `VolumeName` 且 `storageClassName == ""` Fail-Open；4) `isValidCSIMaskVolume` 未拒绝 `cm.Optional == true` | 1) 对 `storageClassName == ""`（或无默认 SC 且 `storageClassName == nil`）的 **Pending PVC 采取 Fail-Closed（拒绝或强制注入掩码），且严禁写入负缓存**；<br>2) `L1138-1142` 修复 `storageClassName == nil && defSC == nil && VolumeName != ""` 强制走 `matchBoundStaticPV`；<br>3) `matchVolume` 对 `ephemeral` 卷同样检查 `VolumeName` / 空 `StorageClassName` Fail-Closed；<br>4) `isValidCSIMaskVolume` 拒绝 `cm.Optional != nil && *cm.Optional` |
+| **SEC-09** | `internal/controller/network_shared.go:665-667, 958, 977, 1019-1040, 1095-1165` | **Cilium `egressDeny` 三项策略缺口（`#71/#72/#75` 遗留）**：1) 默认 `AllowAll` 模式在 `isolateEastWest=true` 时漏生成 `appendCiliumCrossNamespaceDeny`，遇额外第三方 NP 或 CGNAT PodCIDR 时无法阻断跨命名空间 Pod 互访；2) `Allowlist` 模式下租户填大网段（如 `0.0.0.0/0`、`0.0.0.0/1`、`100.64.0.0/10`）时，`L1152` 丢弃 `allowPrefixWithDenies` 返回的 `Except`，直接击穿 `NodeCIDRs`/`ServiceCIDRs`/`ClusterCIDRs`（尤其非 RFC1918/CGNAT 节点非高危端口）；3) `egressDenyCIDRs`/`DefaultEgressDenyCIDRs`/`IntranetCIDRs` 填入 `::/0` 或 `0.0.0.0/0` 绕过 `#75` 的 `/1` 拆分，重现 IPv4-only `reserved:world` 断网故障 | 1) 在 `AllowAll` + `isolateEastWest=true` 下补齐 `appendCiliumCrossNamespaceDeny`；<br>2) `Allowlist` 下 `buildCiliumNetworkPolicy` 与 `appendCiliumAllowlistCIDRDeny` 均采用 `toCIDRSet` 保留 `allowPrefixWithDenies` 计算出的 `Except`（并对被拒绝的 `NodeCIDRs`/`ServiceCIDRs`/`ClusterCIDRs` 显式保留不可豁免的 `egressDeny`）；<br>3) 提取公共 `splitZeroCIDR()` 辅助函数，统一对 `IntranetCIDRs`、`DefaultEgressDenyCIDRs`、`EgressDenyCIDRs` 及 `Allowlist` 中的 `0.0.0.0/0` 与 `::/0` 执行 `/1` 拆分 |
+| **SEC-10** | `internal/controller/controllers.go:325-336, 390-401`<br>`internal/controller/cohort_controller.go:465-504, 533-569` | **未纳管 Kueue `Topology` / 部门 `Cohort` 冲突保护被服务端缓存过滤器致盲**：`Cohort`/`Topology` Informer 按 `managed-by=workspace` 过滤，导致 `ensureManagedTopology` 和 `reconcileDepartmentCohorts` 查不到管理员手建的未纳管对象（返回 `404`），直接通过 `ForceOwnership` SSA 覆盖其 `spec.levels`/`parentName`/`fairSharing` 并打上受管标签，后续还在清理阶段**误删**管理员资源 | 为 `CohortProjectionReconciler` 注入无缓存 `APIReader`：在缓存 `Get` 返回 `NotFound` 且准备首次创建 `Topology` / 部门 `Cohort` / `WorkloadPriorityClass` 时，先用 `APIReader.Get` 核实集群中确实不存在同名未纳管对象，存在则记冲突事件并跳过覆盖 |
+| **SEC-11** | `internal/controller/controllers.go:234-237`<br>`internal/controller/shard_rebalancer.go:109-144`<br>`internal/controller/namespacesync_controller.go:97-238` | **SEC-12 回归：分片部署下独立 `access-enabled=true` 与 `sync-shared=true` 命名空间完全失明**：`--mode=workspace-shard`（全部包括 Shard 0）及 `--mode=all` 分片 `1..N-1` 按 `workspace.scclabs.dev/shard=<id>` 过滤 `Namespace` Informer，而独立命名空间没有该标签，导致 **TTL 授权 RoleBinding 和 Tier 2 SA 永不过期**、CSI 掩码 ConfigMap 永不同步 | 明确归属：1) 在 `--mode=global`（或 `splitControlPlane=false` 时的 Shard 0）运行独立命名空间巡检（或由 `NamespaceSyncReconciler` 在 `global` 侧专门服务无 `LabelWorkspace` 的 `access-enabled`/`sync-shared` NS，不按 `LabelShard` 过滤）；2) 若保持在分片执行，由 `ShardRebalancer` 同步为独立 `access-enabled`/`sync-shared` NS 打上确定性 `LabelShard` |
+| **SEC-12** | `pkg/access/grant.go:126-135, 218-220, 236, 532-554`<br>`pkg/access/client.go:214-221, 240-250`<br>`pkg/access/token.go:34-43, 83`<br>`charts/workspace/templates/rbac/workspace-platform-roles.yaml:183-211` | **`pkg/access` Workspace 标签伪造绕过删除吊销 + 4 项校验缺失**：1) `Grant()` 未校验 `opts.Workspace == validatedWS`，可为 SA 与 RoleBinding 打入伪造的 `workspace.scclabs.dev/name`，且 `platform-rb-scope-policy` 不校验该标签与目标 NS 一致——导致 Workspace 删除时 `finalizeIdentity` 按 `LabelWorkspace` 查不到它们，留下永久有效 RBAC 与可签发 JWT 的 SA；2) `Grant()` 从未调用 `ValidateAccountsNamespace`；3) `validateTargetNamespaceMeta` 未校验平台配置保留 NS/豁免后缀；4) `DeleteExternalSubject` 无目标 NS 及 `Kind!=ServiceAccount` 校验；5) `CreateToken` 将 `0 < duration < 10m` 静默拉长至 `600s` | 1) `Grant()` 强制校验若 `opts.Workspace != ""` 且 `validatedWS != ""` 必须相等，独立 NS 禁止传 `opts.Workspace`；`platform-rb-scope-policy` 校验 RoleBinding 若含 `workspace.scclabs.dev/name` 必须等于 `namespaceObject.metadata.labels['workspace.scclabs.dev/name']`；`finalizeIdentity` 改按 `targetNS` 清理而非仅按 `LabelWorkspace`；<br>2) `Grant()` 前置调用 `ValidateAccountsNamespace`；<br>3) `DeleteExternalSubject` 补齐 `validateTargetNamespaceMeta` 并拒绝 `ServiceAccount`/空 `Kind`；<br>4) `CreateToken` 显式拒绝 `< 10m` 的过短时长（不再静默拉长） |
+| **SEC-13** | `cmd/main.go:238-274, 350-361, 648-683`<br>`internal/webhook/pod_webhook.go:1891-1896` | **`cmd/main.go` 未阻止分片 `--mode=all` 开启 Webhook，导致 `(N-1)/N` 租户准入完全绕过**：Helm 侧虽做了阻断，但二进制直接以 `--mode=all --enable-webhook --shard-count=4 --shard-id=1` 启动时，`CatalogReader` 仅缓存 1/4 命名空间，其余 75% 命中 `NotFound` 静默 `skip=true, err=nil` 零安全放行 | 在 `cmd/main.go` 启动参数校验层强制 Fail-Fast：`if enableWebhook && shardCount > 1 && mode != ModeWebhook { exit(1) }`，与 Helm 门禁双重兜底 |
+| **SEC-14** | `api/v1alpha1/workspace_types.go:194-197`<br>`internal/integration/kueue/kueue.go:210-212` | **负数 `borrowLimitByFamily` 静默绕过借用上限变为无限借用**：`BorrowLimitByFamily` 缺少 `>= 0` 的 CEL 校验，而 `kueue.go:210` 仅在 `*ptr >= 0` 时写 `borrowingLimit`，填入 `{"h800-rdma": -1}` 会静默下发无借用上限的专用 ClusterQueue | 为 `WorkspaceElasticQueueSpec.BorrowLimitByFamily` 添加 CRD CEL：`self.all(k, self[k] >= 0)`，并在 `internal/capacity` 入口对负值显式报错或夹紧为 `0` |
+| **SEC-15** | `charts/workspace/templates/rbac/webhook-rbac.yaml:36-50, 151-160`<br>`manager-role.yaml:1-8, 51-64`<br>`manager-identity-roles.yaml:1-53`<br>`leader-election-role*.yaml`<br>`workspace-admin.yaml:29-42`<br>`config/rbac/role.yaml:14`<br>`prometheus/controller-manager-metrics-monitor.yaml:44-66` | **RBAC 与监控凭据最小权限 5 项泄露**：1) 独立 Webhook SA 被授予集群级 `secrets: [get, list, watch]`（虽 `SecretCacheEnabled=false` 从不 list/watch），一旦被攻破可单次 `LIST` 拖走全集群（含 `kube-system`、Harbor 管理员）明文密钥，且含无用的 `resourcepools`；2) `manager.mode=webhook` 仍授予 `events` 写权限、`Role/accounts-cleaner`（`workspace-accounts` SA 删除/修改权限！）和 `leases` CRUD；`manager.mode=global` 仍授予全套租户写权限；`manager.enabled=false` 仍渲染 `metrics-auth-role*`；3) `workspace-admin`（与开 `allowSecrets` 的 `runner`）拥有命名空间内 `secrets` `get/list/watch`，可直接 API 读取 `workspace-registry-pull` / `devbox-commit-*` 等平台 Secret 绕过 Pod 侧防护；4) Kustomize `config/rbac/role.yaml:14` 无条件授予全集群 `secrets` CRUD；5) `ServiceMonitor` 在 `certManager.enabled=false` 时带 `insecureSkipVerify: true` 发送 Prometheus SA BearerToken | 1) `webhook-rbac.yaml` 收窄为**仅 `secrets: [get]`**（取消 `list`/`watch`）并移除无用的 `resourcepools`、`configmaps` 集群级 `list`/`watch`（仅保留 `platformNS` Role `list/watch` + 集群 `get`）；<br>2) `manager-role.yaml`、`manager-identity-roles.yaml`、`leader-election-role*.yaml`、`metrics-auth-role*` 严格区分 `mode=webhook`（纯只读、零写动词、零 `accounts-cleaner`、零 `leases`）、`mode=global`（仅集群级资源权限，无租户 NS/RB/NetPol/Secret 写权）与 `manager.enabled=false`；<br>3) 文档化并推进 `workspace-admin` 可选 `allowSecrets` 开关（或在 Harbor/DevBox 场景通过独立凭据命名空间/Projected CSI 方案逐步隔离），并加固 `config/rbac/role.yaml` 同步移除默认全集群 `secrets` 写权；<br>4) `ServiceMonitor` 支持挂载自定义 Metrics 服务端证书 Secret（`metrics.tlsSecretName`），移除 `certManager.enabled=false` 时静默 `insecureSkipVerify: true` 传 Token 的危险默认组合（需显式 `prometheus.tlsConfig.insecureSkipVerify: true` 方可降级） |
 
 ---
 
-## 3. 程序零缺陷与并发竞态修复方案（BUG-01 ~ BUG-20）
+### 2.3 Medium 安全加固清单（SEC-16 ~ SEC-22）
 
-### 3.1 Critical & High 缺陷清零（BUG-01 ~ BUG-10）
-
-| 编号 | 级别 | 精确位置 | 缺陷根因 | 修复方案 |
-| :--- | :---: | :--- | :--- | :--- |
-| **BUG-01** | **CRITICAL** | `pkg/harbor/client.go:342-367,283-326`<br>`workspace_registry.go:169-200` | **Harbor 新建项目后永久 `ProjectConflict` 死锁**：`POST /projects` 201 成功后若 `setProjectOwnerLabel` 3 次短暂 5xx 失败，不写回 `Status.Registry.ProjectID` 直接报错；下次协调发现已存在无标项目且 `KnownProjectID==0 && !AllowAdopt` → 永久卡死 `Phase: Conflict` | 创建项目成功后若后续打标失败，仍返回已创建 `projectID` 并持久化写入 `ws.Status.Registry.ProjectID`（置 `Phase: Error`），重试时携带 `KnownProjectID` 幂等补标 |
-| **BUG-02** | **CRITICAL** | `workspace_controller.go:428-444,908-918`<br>`controllers.go:176-182` | **修改 `--shard-count` 重分片导致存量 Workspace 永久孤儿**：如 `2 → 4` 扩容时，旧标 `shard=1` 新哈希为 `3` 的 Workspace：Shard 0 谓词拒绝、Shard 1 谓词拒绝、Shard 3 服务端 Cache 看不到 → 全体分片永远遗弃 | 在独立 `--mode=global`（或 Shard 0）启动期增加一次性 `ShardRebalancer` 扫描无过滤 `Workspace` 元数据，批量修正过期的 `workspace.scclabs.dev/shard` 标签（及子资源标签） |
-| **BUG-03** | **CRITICAL** | `cmd/main.go:313-321,585,600`<br>`controllers.go:176-182`<br>`pod_webhook.go:1847-1860`<br>`charts/workspace/templates/webhook/service.yaml:20-27` | **分片 `--mode=all` 静默丢失 `(N-1)/N` 准入配置**：开启 `sharding.enabled=true` + `webhook.enabled=true` + `dedicated=false` 时，非 0 分片的 `CatalogReader` 按 `shard=<id>` 过滤了 `Workspace`，而 `PodMutator` 遇到 `NotFound` 静默忽略，导致大部分 Pod 丢失 `defaultQueue`/`defaultInstanceType`/`maxExecutionTime`/`defaultJobTTL` | **Helm 渲染期强制门禁**：`manager.sharding.enabled=true`（`shardCount > 1`）且 `webhook.enabled=true` 时，强制要求 `webhook.deployment.dedicated=true`（否则 `fail` 报错），从架构上彻底消除分片缓存与全量准入的冲突 |
-| **BUG-04** | **CRITICAL** | `charts/workspace/templates/webhook/deployment.yaml:57,80-108`<br>`metrics/controller-manager-metrics-service.yaml:23-25`<br>`prometheus/controller-manager-metrics-monitor.yaml:46-49`<br>`network-policy/allow-{metrics,webhook}-traffic.yaml` | **独立 Webhook 部署双重失能**：1) 漏传 `--shard-count`（`WorkspaceMutator` 恒见 `1` 永不打分片标）及 `--webhook-kube-api-qps/burst`/`--metrics-cardinality`；2) Webhook Pod 标签为 `control-plane: webhook-server`，指标 Service / `ServiceMonitor` / `allow-metrics-traffic` 只选 `controller-manager`，全部 `workspace_webhook_admissions_total` 指标与 `WorkspaceWebhookDenialSpike` 告警完全失明 | 在 `webhook/deployment.yaml` 补齐 `--shard-count`、`--webhook-kube-api-qps/burst`、`--metrics-cardinality`；为独立 Webhook 渲染专用 Metrics Service、`ServiceMonitor` Endpoint 与 `:8443` NetworkPolicy 放行规则 |
-| **BUG-05** | **CRITICAL** | `workspace_shared.go:478,484,546`<br>`namespace_common.go:739-782` | **`sharedResourceSyncer` 操作 `ServiceAccount/default` 必然 `409 Conflict` 循环**：使用 Informer 缓存 `s.client` 作为 reader 执行 `MergeFromWithOptimisticLock`，当 ≥2 个共享 Secret 需挂载 `imagePullSecrets` 时，第二次迭代读到旧 `ResourceVersion` 必然冲突，并与 Harbor 阶段并发冲突 | 将同一 Namespace 内需要增删的 `imagePullSecrets` 合并为**单次原子重试 Patch**（使用 `retry.RetryOnConflict` + 统一读源），彻底消除多 Secret 与多阶段互撞 |
-| **BUG-06** | **CRITICAL** | `workload_accounting_controller.go:44,94-97`<br>`pkg/metrics/metrics.go:344,365`<br>`workspace_controller.go:525` | **GPU 计量重复计费 + Shard-0 98.4% 永久指标泄漏**：单小时完成 >8,192 作业时 `dedupRing` 整桶清零引发重复累加；`DeleteComputeGPUSeconds` 在分片 `K` 调用而数据只在 Shard 0 内存，分片 `1..63` 删除的租户指标永久泄漏 | 换用 1 分钟粒度环形分桶（无整桶清零上限，超限仅按 FIFO 淘汰最老条目）；由运行 `WorkloadAccounting` 的 `global` 进程直接监听 `Workspace` Delete 事件回收 `computeGPUSecondsTotal` |
-| **BUG-07** | **HIGH** | `pkg/template/merge.go:189-213`<br>`api/v1alpha1/workspace_types.go:427` | **`WorkspaceTemplate` 合并静默关闭 `spec.registry.enabled`**：`Enabled` 与 `AllowAdopt` 均为 `bool` 而非 `*bool`，租户只覆盖 `storageQuota` 就会让 `dst.Enabled==false` 覆盖模板的 `true`，而 `allowAdopt:true` 则无法被覆盖为 `false` | 将 `Enabled`/`AllowAdopt` 改为 `*bool`（或在 `mergeRegistry` 保持明确三态语义并同步更新 CEL 与单测） |
-| **BUG-08** | **HIGH** | `workspace_registry.go:215-259,614-621` | **Harbor `forceRotate` 时 SA 冲突致提前销毁旧 Robot 中断拉取**：`retireSupersededPreviousRobot` 在 `syncManagedPullSecret` 与 `ensureDefaultSAPullSecret` 成功之前就删掉了旧 Robot；一旦后续步骤失败重试，`LastRotatedNonce` 未更新会再次触发轮换并立即击杀在用凭据 | 重排时序：1) 先写 Secret + 更新 `LastRotatedNonce` 落盘（或记录在 Secret 注解的 `rotated-nonce`）；2) 确认 Secret 提交成功后再按宽限期异步退役旧 Robot；3) 将 SA 挂载失败与 Robot 轮换解耦 |
-| **BUG-09** | **HIGH** | `pkg/capacity/capacity.go:987-996,1256-1269` | **`borrowLimitByFamily` 大小写/别称未归一化致静默无限借用**：`addElasticFamilies` 归一化键名，但 `lookupFamilyLimit` 做原始 map 精确查找，导致 `"H800-RDMA"`/`"NVIDIA-H800"` 查不到直接退化为 `nil`（无限借用）；且非 RDMA 的 `"h800": 4` 误回退限死 `h800-rdma` | 入口处先将 `BorrowLimitByFamily` 归一化为规范 `familyKey` map；查找仅做精确归一化 `familyKey` 匹配，不再拿纯非 RDMA 键去误匹配 RDMA 族 |
-| **BUG-10** | **HIGH** | `workspace_controller.go:372-403,599`<br>`workspace_lifecycle.go:627-641` | **Nil 解引用 Panic + 阶段短路永久丢失共享拉取密钥**：1) `computeWorkspaceStageDigests` 在 `L375` 判空 `cfg` 后却在 `L402` 无条件访问 `cfg.Compute`；2) `SyncDisabled=true` 且 `SA/default` 尚未就绪返回 `RequeueAfter: 2s` 后被 `recordFullSync` 标记已同步，2s 重试被短路直接跳过 | 1) 将 `cfg.Compute` 移入 `if cfg != nil` 块内；2) 在 `stageRes` 中增加 `sharedReady bool`（未完成 SA 挂载时置 `false`），`prev.lastSharedReady == false` 禁止短路 |
-
-### 3.2 Medium / Low 缺陷清零清单（BUG-11 ~ BUG-20）
-
-| 编号 | 位置 | 缺陷详情 | 修复方案 |
+| 编号 | 精确位置 | 隐患详情 | 加固措施 |
 | :--- | :--- | :--- | :--- |
-| **BUG-11** | `api/v1alpha1/workspace_types.go:439`<br>`workspace_registry.go:78-86,154-157,239-276,480-490,561-564` | `spec.registry.storageQuota` 缺 CEL 校验（`"0"` 静默跳过配额但状态谎报 `0`，`"-1"` 变无限）；`spec.registry: nil` 在未落盘状态前漏删已建 Secret/Robot；`SA/default` 不存在时提前置 `RegistryReady=True`；Harbor 服务端 TTL 上限低于 `RobotTTL*Threshold` 时每分钟无限轮换 | 加 CEL 要求 `storageQuota > 0`；无条件幂等清理 `spec.registry: nil`；`SA/default` 未挂载完保持 `RegistryReady=False (WaitingForDefaultSA)`；轮换窗口按 `min(configured, actualTTL*threshold)` 动态计算防止无限轮换 |
-| **BUG-12** | `pkg/harbor/policies.go:112-324`<br>`pkg/harbor/client.go:342-367` | 清空 `tagRetention` 永不删除已有 Harbor 保留策略；`syncImmutableTags` 忽略 `Decoration`/`ScopeSelectors` 易误删管理员规则；`listImmutableTagRules` 满 100 页静默截断；新建项目后首次 `StorageUsedBytes` 恒为 `nil` | `tagRetention==nil` 时调用 `DELETE` 清理受管保留策略；精确匹配受管规则标识；超页数显式返回错误；新建项目后读取一次配额回填 `StorageUsedBytes` |
-| **BUG-13** | `workspace_registry.go:851-873`<br>`workspace_controller.go:1040` | `registryPullSecretWatchPredicate` 忽略 `Annotations`/`Type` 篡改；未 Watch `SA/default`，手工移除 `imagePullSecrets` 不会自愈 | 谓词补齐 `Type` 与受管注解比对；在受管 Namespace 监听 `SA/default` 的 `imagePullSecrets` 漂移 |
-| **BUG-14** | `resourcepool_controller.go:128-150` | `markPoolPodDriven` 用 `lastStatusSync` 是否存在代替显式 `urgent` 标志，导致紧急节点健康/污点同步被并发 Pod 事件降级延迟 | 维护独立 `urgent map[string]bool` 集合，`markPoolPodDriven` 在 `urgent[name]==true` 时绝不降级 |
-| **BUG-15** | `cohort_controller.go:134-139,179-189,474,573`<br>`hardware_probe_controller.go:209-217` | 1) `CohortProjection` 未 Watch `ClusterQueue`，共享弹性 CQ 被删不自愈；2) `reconcileSharedElasticClusterQueues` 未用 `IsInactiveWorkspaceForReservations` 过滤冲突租户，生成指向已删部门 Cohort 的悬空 CQ；3) `cohort_controller:138` 错用 `DefaultNamespace` 忽略 `WORKSPACE_NAMESPACE`，`hardware_probe:209` 在 `Config==nil` 时匹配任意 NS ConfigMap | 补齐 `ClusterQueue` Watch；统一使用 `IsInactiveWorkspaceForReservations`；抽取公共 `resolvePlatformNamespace()` 统一读取 `platform.Namespace()` |
-| **BUG-16** | `pkg/platform/config.go:1192-1196`<br>`pkg/platform/validate.go:614-617`<br>`pkg/access/client.go:74,96` | `Config.NetworkHash()` 漏纳入 `Integrations.GatewayAPI`；`DeniedNodePorts` 注释与实现不一致；`validateAllConfigSections` 漏验 `NamespacePrefix`/`PodSecurity`/`DefaultTrashRetention`/`VendorRules`；`pkg/access` 硬编码 `"workspace-system"` | 将 `Integrations.GatewayAPI` 加入 `NetworkHash()`；补齐 `validateAllConfigSections` 校验与注释一致；`pkg/access` 默认读 `platform.Namespace()` |
-| **BUG-17** | `workload_webhook.go:1441-1446`<br>`admission/job-helper-policy.yaml:62-68`<br>`admission/hardening-policy.yaml:129-158`<br>`admission/devbox-policy.yaml:198-201` | `CronJob.spec.jobTemplate.metadata` 在 Webhook 和两条 VAP 中均被漏检；`devbox-hardening-policy` 阻断携带既有 `overlay.nri.scclabs.dev/*` 注解的正常 `UPDATE` | 补齐 `spec.jobTemplate.metadata` 校验；`devbox-hardening-policy` 在 `UPDATE` 时放行与 `oldObject` 一致的既有注解 |
-| **BUG-18** | `admission/tenant-policy.yaml:237-282,433-434`<br>`rbac/manager-role.yaml:1-16` | `tenant-policy` 硬编码 `runtimeClassName` 与 `nvidia.com/gpu`，拒绝 `gpu.vendorRules` 合法注入；`manager-role` 在 `manager.mode=webhook` 时仍授予全套控制器写权限 | 由 Helm 将 `gpu.vendorRules` 的 `runtimeClassName` 与资源前缀动态渲染至 `tenant-policy`；`manager-role` 感知 `mode=webhook` 严格收窄为只读 |
-| **BUG-19** | `pkg/metrics/metrics.go:340-345` | `DeleteComputeGPUSeconds` 释放 `gpuSecMu` 后在锁外调用 `DeletePartialMatch`，与并发 `AddComputeGPUSeconds` 存在竞态 | 保持持锁执行精准 `DeleteLabelValues` 后再解锁 |
-| **BUG-20** | `internal/cli/ws/{cmd,simulate,dryrun,platform,access,doctor,status,audit}.go` | 7 项 CLI Bug：`simulate --json` 覆盖 `-o`（与帮助文案相反）、`pools[0]` 为 CPU 时 `simulate` GPU 推断恒返回 `cpu`、`dry-run` 省 `-n` 对命名空间对象发集群 URL 报 405、`platform list` 忽略冻结/过期、`access -n` 漏 Workspace 暂停告警、`doctor`/`simulate` 回退 NS 漏 `namespacePrefix`、`doctor` 漏检 `WorkspaceMutator`；且 `status`/`doctor`/`audit` 完全缺少 Harbor Registry 视图 | 逐项修复 7 处 CLI 缺陷，并同步对齐 `status`/`doctor`/`audit` 展示项（若 Harbor 抽离为扩展则按探测结果按需展示） |
+| **SEC-16** | `internal/webhook/security_guards.go:174-192`<br>`pod_webhook.go:371, 597-619, 646`<br>`hardening-policy.yaml:65-79`<br>`httproute-policy.yaml:63-65`<br>`adapter_devbox.go:144-156` | **`devbox-system:*` 不可取消信任与 #73 NRI/HTTPRoute 缺口**：1) `len(customPrefixes) >= 1` 恒为真（含 `managerSA`），致 `admissionPolicy.trustedServiceAccountPrefixes: []` 无法撤销 Webhook 对 `devbox-system:*` 的信任；2) `devbox=true && overlayNRI=false` 时 `pod_webhook.go:371` 仍执行 `overlay.nri.scclabs.dev/*` `/dev/shm` 回填，但所有 NRI 校验均未启用；3) `hardening-policy.yaml:65-79` 与 `pod_webhook.go:597` 放行独立 Pod CREATE 写入非 `workload-role` 的 `devbox.scclabs.dev/*` 注解/标签；4) `httproute-policy` 豁免 `devbox-system:*` 但 `adapter_devbox`/`devbox-policy` 未限制 DevBox CR 任何自定义域名/路由字段 | 1) Webhook 受信任前缀完全显式由 `--trusted-sa-prefixes` 控制（不再在 `security_guards.go:186` 隐式追加 `devbox-system:`）；<br>2) `backfillOverlayShmSizeLimits` 严格仅在 `cfg.Integrations.OverlayNRI == true` 时运行；<br>3) Pod CREATE 阶段（Webhook + `hardening-policy`）统一拒绝非受信任调用方写入 `devbox.scclabs.dev/*`；<br>4) 核验并限制 DevBox CR 中能透传至 `HTTPRoute` 的域名/路径字段 |
+| **SEC-17** | `charts/workspace/templates/rbac/workspace-platform-roles.yaml:260-339` | **`adopt-scope-policy` 漏锁 `workspace.scclabs.dev/shard` 标签 UPDATE**：Tier 1 可在 `UPDATE` 时将 `workspace.scclabs.dev/shard` 改为 `"999"`，使分片控制器 Informer 丢失该 Workspace，彻底绕过到期冻结、配额与网络策略更新（`ShardRebalancer` 仅启动运行一次） | 在 `adopt-scope-policy` 增加校验：非管理员/控制器调用方禁止在 CREATE/UPDATE 时篡改 `metadata.labels['workspace.scclabs.dev/shard']`（允许 `CREATE` 省略由 `WorkspaceMutator` 填充） |
+| **SEC-18** | `internal/controller/workspace_shared.go:94-141, 421-437, 498-522`<br>`controllers.go:226-232, 270-278` | **共享源 Secret/ConfigMap 删除不清理租户副本 + 跨 NS 源对象无 Watch**：删除平台共享源 Secret（或吊销读取权限）后，`syncSecrets`（`L503-512`）未执行 `delete(desired, targetName)`，泄露的旧副本永久留在所有租户命名空间；且 `SharedObjectRef.Namespace != platformNS` 的源对象不被 Cache 和 Predicate 监听，变更/撤销永不触发回收 | 1) `getSourceSecret`/`getSourceConfigMap` 返回 `NotFound` 或 `Forbidden` 时显式执行 `delete(desired, targetName)`，由 `pruneSecrets`/`pruneConfigMaps` 立即清除租户副本；<br>2) 在 `pkg/platform/validate.go` 强制约束共享源命名空间仅允许 `platformNS`（或同步在 `BuildManagerCacheOptionsForMode` 与 Predicate 中注册所有配置的源命名空间） |
+| **SEC-19** | `internal/controller/workspace_identity.go:196-266`<br>`internal/cli/ws/access.go:180-216, 350-368, 560-590` | **冻结态跳过 TTL 过期回收 & CLI 绕过冻结/到期检查**：1) `reconcileAccessExpiryAndFreeze`（`L224`）在 `accessFrozen` 时直接 `continue` 跳过 `AnnotationExpiresAt`，到期 Tier 2 SA 不被删除，保留全集群 `workspace-catalog-viewer` 权限；解冻时先恢复 `Subjects` 再删 RB 留下短暂授权窗；2) CLI `access create`/`access resume` 忽略 `ConditionExpired` 与 `freezeAccessOnExpiry`，且 `ResumeAccess`/`SetAccessRole` 先改 SA 再调 `Grant()` 导致失败后状态撕裂 | 1) 控制器先检查 `AnnotationExpiresAt`（过期立即删 RB 并删 Tier 2 SA，无论是否冻结），再处理冻结/解冻；<br>2) CLI `ResolveWorkspaceNamespace` 同步返回过期/冻结状态并在 `create`/`resume` 显式阻断或校验，`ResumeAccess`/`SetAccessRole` 改为先校验冻结再原子更新 |
+| **SEC-20** | `internal/capacity/capacity.go:968-1009, 1129-1135` | **隔离 `ResourcePool` 仍错误放行同族共享 Flavor**：`namespacePoolAccess`（`L995-1007`）对 `spec.resourcePools: ["pool-vip"]`（带污点隔离池）同时置位 `access.pools[p.Name]=true` 和 `access.families[{gpuModel,rdma}]=true`，导致绑定隔离池的租户依然拿到共享 `h800-rdma` Flavor 调度到共享节点 | 仅当 `len(p.Spec.Taints) == 0`（非隔离池）时才将池的 GPU 族加入 `access.families`；对带污点隔离池仅开放 `access.pools[p.Name]=true`（仅允许该隔离池专属 Flavor） |
+| **SEC-21** | `charts/workspace/templates/_helpers.tpl:755-762`<br>`values.yaml:471-473`<br>`admission/job-helper-policy.yaml:127-180, 343-356`<br>`api/v1alpha1/instancetype_types.go:41-44`<br>`api/v1alpha1/workspace_types.go:297-298`<br>`pkg/platform/validate.go:371-484` | **VAP CNI 拦截表缺失与 CRD/Platform 校验缺口**：1) Helm `cniAnnotationPrefixes` 漏 `ipam.spidernet.io/`（与 `pod_webhook.go:128` 不一致），且 `job-helper-policy`/`crd-workload-policy` 完全未校验 `cniAnnotationPrefixes`；2) `PodMutator` 复制 `InstanceType.Spec.RDMA.Annotations` 前未用平台 `AllowedAnnotationPrefixes`/`ForbiddenAnnotationKeys` 复核，CRD CEL 也漏拦截非内置 `*/gpu` 与 `hugepages-*`；3) `WorkspaceNetworkSpec` CEL 保留 NS 仅硬编码 4 个（漏 `default`/`kube-*`/`workspace-accounts`/`workspace-managers`/`kueue-system`）；4) `validateSharedResources` 传 `ReservedSecretNames` 而非 `BlockedSharedSecretNames` 且仅验 `target` 未验 `src.Name`；`IntranetCIDRs[].Except` 未校验包含关系与 IP 族匹配；`EgressProfile.Domains`/`SystemNamespaces`/`VendorRules` 缺字符格式校验 | 1) 在 Helm/Webhook 单一来源统一 CNI 前缀表（补齐 `ipam.spidernet.io/` 策略或由 preset 显式对齐），并在 `job-helper-policy`/`crd-workload-policy` 补齐 CNI 注解拦截；<br>2) `PodMutator` 注入 `it.Spec.RDMA.Annotations` 前强制执行 `cfg.ValidateRDMAAnnotations`；CRD CEL 补齐 `hugepages-*` 与常见系统 NS 黑名单；<br>3) `pkg/platform/validate.go` 补全 `BlockedSharedSecretNames` + `src.Name` 双检、`Except` 子网归属/族匹配及 DNS/QualifiedName 格式校验 |
+| **SEC-22** | `.custom-gcl.yml:9`<br>`Dockerfile:3, 28`<br>`.ko.yaml:1`<br>`.github/workflows/release.yml:105-125`<br>`charts/workspace/templates/network-policy/allow-webhook-traffic.yaml:51-60`<br>`.devcontainer/` | **供应链与准入端口暴露加固**：1) `.custom-gcl.yml:9` 将 `sigs.k8s.io/logtools` 固定为浮动 `version: latest`；2) `Dockerfile`/`.ko.yaml` 基础镜像未锁 SHA256 Digest；3) `release.yml` 下载 `ko` 未在 workflow 中锁定 SHA256 且传 `--sbom=none` 关闭 SBOM；4) `allow-webhook-traffic.yaml` 默认 `allowedClientCIDRs: []` 时省略 `from:`，任意同集群 Pod 可直连 `:9443` 发送伪造 `AdmissionReview` 探测跨租户 Secret/PVC 存在性并放大 APIServer QPS | 1) `.custom-gcl.yml` 锁定 `logtools` 精确版本 tag/commit；<br>2) `Dockerfile`/`.ko.yaml` 锁定基础镜像 `@sha256:...`（并配合 Dependabot/Renovate 更新）；<br>3) `release.yml` 锁定 `ko` 校验和并启用 SBOM 生成；<br>4) `allow-webhook-traffic.yaml` 文档化并推荐配置 `allowedClientCIDRs` 或命名空间选择器，并为 Webhook 可选支持 `--webhook-client-ca-file` mTLS 鉴权 |
 
 ---
 
-## 4. 极致外部解耦实施方案（尽可能不耦合其他项目）
+## 3. 程序零 Bug 与并发竞态修复方案（BUG-01 ~ BUG-28）
 
-> **现状核查**：`charts/workspace/templates/NOTES.txt:17` 虽宣称“默认零外部耦合”，但实测 `5ef5696` 在 Core Go 代码与默认 Chart 渲染中仍**无条件硬编码**了 `imgbuild`（`imgbuild-registry-pull`、`workspace.scclabs.dev/build-for`）、`gateway.scclabs.dev/*`、`devbox-commit-`、`workspace-jfs-mask`、Spiderpool/Calico/Whereabouts/OVN 注解前缀与 `cilium.io`/`k8s.cni.cncf.io` RBAC，并新增了 ~2,500 行强绑定 Harbor v2 的编排逻辑。
+### 3.1 Critical 致命缺陷与数据损坏（BUG-01 ~ BUG-07）
 
-### 4.1 目标微内核与外围零耦合架构
+#### BUG-01 [CRITICAL] 默认及 HA 独立 Webhook 安装因集群级 Secret Informer 403 陷入启动崩溃循环
+- **精确位置**：
+  - `charts/workspace/templates/rbac/manager-role.yaml:135-160, 552-594`
+  - `internal/controller/controllers.go:267-279`
+  - `internal/controller/namespacesync_controller.go:320-333`、`internal/controller/workspace_controller.go:1343-1357`
+- **故障机理**：默认安装（`sync.secrets.enabled=null`、`registry.enabled=false`、`webhook.enabled=false`）以及生产 HA 独立 Webhook 拓扑（`webhook.deployment.dedicated=true`，`$managerNeedsWebhook=false`）下，`manager-role.yaml` **不授予任何集群级 `secrets` 权限**（仅授予 `.Release.Namespace` 的 `source-secrets-reader` Role）。但 `controllers.go:270-278` 无条件向 `byObject[&corev1.Secret{}]` 注入 `cache.AllNamespaces`（集群级 `LIST/WATCH /api/v1/secrets?labelSelector=managed-by=workspace`），且 `NamespaceSyncReconciler`（`L330`）因 `SharedSecretCache` 恒为 `nil` 无条件调用 `b.Watches(&corev1.Secret{}, ...)` 拉起该 Informer，直接命中 `403 Forbidden` 导致 `/readyz` 永不就绪并重启。
+- **修复方案**：
+  1. 在 `cmd/main.go` 与 `ManagerCacheInput` 显式引入 `ClusterSecretCacheEnabled bool`（仅当 `--enable-shared-secret-sync`、`--harbor-url != ""` 或同进程 `--enable-webhook` 时为 `true`，Helm `manager.yaml` 对应透传）；
+  2. 当 `ClusterSecretCacheEnabled == false` 时，`byObject[&corev1.Secret{}]` **仅注册 `in.PlatformNamespace` 单命名空间条目**（绝对不注册 `cache.AllNamespaces`），与 `source-secrets-reader` 命名空间级 Role 100% 匹配，且不触发集群级 Secret 403；
+  3. 当 `syncSecrets == false` 且 `registry == false` 时，控制器不执行租户命名空间 Secret 写入与清理（无共享 Secret 配置时直接短路）。
 
-```mermaid
-flowchart TB
-    subgraph Core["workspace 极简微内核 (零兄弟项目 / 零第三方 CRD 强依赖)"]
-        CRDs["4 个纯净 Core CRDs<br/>Workspace / WorkspaceTemplate / ResourcePool / InstanceType"]
-        CoreCtrl["核心控制器<br/>Global (Node/RP/Cohort) + WorkspaceShard (NS/NetPol/Quota/RBAC/Shared)"]
-        CoreAdm["核心准入<br/>原生 K8s 7 类负载 Mutator + 纯核心安全 VAP"]
-        SDK["纯 client-go SDK & CLI<br/>api/v1alpha1 + pkg/access + cmd/kubectl-ws"]
-    end
+#### BUG-02 [CRITICAL] `WorkspaceMutator` 与 `adopt-scope-policy` 死锁，100% 拒绝 Tier 1 带 `templateRef` 创建 Workspace
+- **精确位置**：`internal/webhook/workspace_webhook.go:90-116`、`charts/workspace/templates/rbac/workspace-platform-roles.yaml:304-312`
+- **故障机理**：Kubernetes 先执行 `MutatingAdmissionWebhook` 再执行 `ValidatingAdmissionPolicy`。当 Tier 1 平台管理员创建带 `spec.templateRef` 的 `Workspace` 时，`WorkspaceMutator` 合并模板后写入 `metadata.annotations["workspace.scclabs.dev/template-applied"] = "<tpl>@<gen>"`（`L113`）；随后 `adopt-scope-policy` 对同一 `CREATE` 请求校验 post-mutation 对象，命中规则 `'workspace.scclabs.dev/template-applied' in object.metadata.annotations` 直接返回 `403 Forbidden`。在 `identity.enabled=true && webhook.enabled=true` 时 Tier 1 完全无法使用 `WorkspaceTemplate`。
+- **修复方案**：
+  1. **架构根治（消除 `template-applied` 注解依赖）**：`WorkspaceMutator` 在 `CREATE` 时仅合并 `ws.Spec` 默认值，**不再向 `metadata.annotations` 写入 `workspace.scclabs.dev/template-applied`**；由 `WorkspaceReconciler` 首次协调后把物化记录写入租户不可写的只读子资源 `ws.Status.AppliedTemplate`（`workspace_lifecycle.go` 仅判断 `ws.Status.AppliedTemplate != nil` 决定是否跳过重复合并，并在检测到 Spec 已被 Webhook 合并时直接补齐 `Status.AppliedTemplate`）；
+  2. 彻底移除 `adopt-scope-policy` 与 `WorkspaceMutator` 之间的注解写入冲突，同时保留 `adopt-scope-policy` 对非管理员伪造任何遗留 `template-applied` / `applied-template-defaults` 注解的拒绝；
+  3. 新增 Webhook → VAP 串联集成测试，验证 Tier 1 创建带 `templateRef` 的 `Workspace` 成功合并默认值且防篡改规则全部生效。
 
-    subgraph Ports["声明式配置与窄接口端口 (internal/port/*)"]
-        P1["QueueProvider 端口"]
-        P2["NetworkEngine 端口"]
-        P3["WorkloadDescriptor 表驱动注册表"]
-        P4["AcceleratorVendorRule 加速卡表"]
-        P5["通用安全原语 (protectedPrefixes / reservedSecrets / exemptLabelSelector / csiMasks)"]
-    end
+#### BUG-03 [CRITICAL] `tenant-policy` 无条件拒绝 Webhook 注入的 AMD/昇腾 `VoidIsolationEnvs`
+- **精确位置**：`internal/webhook/security_guards.go:446-479`、`pkg/platform/config.go:548-568`、`charts/workspace/templates/admission/tenant-policy.yaml:297-320`
+- **故障机理**：AMD/昇腾集群中，`PodMutator`/`WorkloadMutator` 为 0-GPU 容器自动注入 `ROCR_VISIBLE_DEVICES=""`、`HIP_VISIBLE_DEVICES=""`、`ASCEND_RT_VISIBLE_DEVICES=""`。但 `tenant-policy.yaml:300-316` 仅豁免了 `NVIDIA_VISIBLE_DEVICES == 'void'`，对 AMD/昇腾环境变量**即使 `value == '' && !has(e.valueFrom)` 仍无条件拒绝**，导致 AMD/昇腾集群全部 0-GPU Pod 100% 准入失败！
+- **修复方案**：
+  1. 修改 `tenant-policy.yaml:297-320`（及 `config-env-policy.yaml` / `devbox-policy.yaml`）：对与 `DefaultAcceleratorVendorRules` 及 `platform.config.gpu.vendorRules[].voidIsolationEnvs` 精确匹配的字面量空值/隔离值（`has(e.value) && e.value == '<voidVal>' && !has(e.valueFrom)`）予以放行，拒绝任何非隔离值或 `valueFrom`；
+  2. 从 `platform.config.gpu.vendorRules` 动态渲染自定义厂商的 `forbiddenEnvKeys` 与 `voidIsolationEnvs` 到 `tenant-policy` 和 `config-env-policy`；
+  3. 增加 AMD/昇腾 Webhook → VAP 串联测试验证 0-GPU Pod 注入隔离环境变量后顺利通过 VAP，篡改值为 `"0"`/`"all"` 或用 `valueFrom` 则被拒绝。
 
-    subgraph Optional["外置/按需解耦集成 (默认零加载 / 零 RBAC / 零 VAP / 零代码泄露)"]
-        O1["Kueue v1beta2 (internal/integration/kueue)"]
-        O2["Cilium / Multus (按 engine/flag 按需授 RBAC)"]
-        O3["Gateway API (显式开关，默认零 gateway.scclabs.dev 耦合)"]
-        O4["第三方 AI 算子扩展包 (Kubeflow / Ray / JobSet / LWS / Agents)"]
-        O5["外部独立控制器/扩展 Chart (Harbor Registry / DevBox / OverlayNRI / JuiceFS Mask)"]
-    end
+#### BUG-04 [CRITICAL — 数据丢失] Harbor `tagRetention.excludeTagPattern` 语义反转，永久删除受保护发布标签
+- **精确位置**：`internal/integration/harbor/policies.go:269-307`、`api/v1alpha1/workspace_types.go:424`
+- **故障机理**：CRD 文档声明 `excludeTagPattern`（如 `"v*"`）用于**保护匹配标签不被清理**。但 `policies.go:275-306` 将 `{decoration: "excludes", pattern: excl}` 挂在唯一的 `action: "retain"` 规则（`latestPushedK` / `nDaysSinceLastPush`）上，且**没有任何 `always`-retain 规则匹配 `excl`**。Harbor v2 保留引擎（`algorithm: "or"`）仅保留命中至少一条 `retain` 规则的标签，导致所有匹配 `v*` 的发布镜像标签被排除在保留集外，在首次定时任务执行时**全部永久删除**！
+- **修复方案**：
+  1. `policies.go:269-307`：常规 `latestPushedK` / `nDaysSinceLastPush` 规则统一匹配 `pattern: "**"`；当 `excl := strings.TrimSpace(pol.ExcludeTagPattern); excl != ""` 时，额外追加一条显式规则：
+     ```go
+     retentionRule{
+         Action:         "retain",
+         Template:       "always",
+         TagSelectors:   []immutableSelector{{Kind: harborSelectorKind, Decoration: "matches", Pattern: excl}},
+         ScopeSelectors: repoScope,
+     }
+     ```
+  2. 更新 `internal/integration/harbor/policies_test.go` 模拟 Harbor `or`-retain 评估语义，确保配置 `excludeTagPattern: "v*"` 时 `v1.0.0` 永远命中 `always`-retain 而不会被删除。
 
-    Core --> Ports
-    Ports -.->|按需启用| Optional
-```
+#### BUG-05 [CRITICAL — 并发 Data Race & 缓存污染] `ResourcePoolReconciler.stripTaintKeyFromNode` 原地修改共享 Informer 缓存对象
+- **精确位置**：`internal/controller/resourcepool_controller.go:482-502, 625-630, 1097-1116`
+- **故障机理**：`stripTaintKeyFromNode` 直接对 `r.Topology.RelevantNodesForPool` 返回的共享 Informer `*corev1.Node` 执行 `node.Spec.Taints = kept`（`L1109`）后再调用 `r.Patch`。一方面与 8 并发 `ResourcePoolReconciler`、`CohortProjectionReconciler`、`NodeHardwareProbeReconciler` 产生 Go 数据竞争；另一方面一旦 `r.Patch` 返回 409/瞬断错误，内存缓存里的 `TaintNodeWarming` 已被清掉，后续协调见 `NodeHasTaintKey == false` 直接跳过，节点**永久卡在 `node-warming:NoSchedule` 不可调度状态**。
+- **修复方案**：改为在克隆对象 `mod := node.DeepCopy()` 上修改 `mod.Spec.Taints = kept` 并执行 `r.Patch(ctx, mod, client.MergeFromWithOptions(orig, ...))`（与 `syncSingleNodeTaintsAndLabels` `L970-985` 一致），仅在 `Patch` 成功后更新 `r.Topology.UpsertNode(mod)` 并回写 `matchedNodes[i] = mod`。
 
-### 4.2 六大彻底解耦工程措施
+#### BUG-06 [CRITICAL — 无限震荡 & 永久死锁] `NodeHardwareProbeReconciler` ↔ `ResourcePoolReconciler` 自动池污点互搏与 `node-warming` 死锁
+- **精确位置**：`internal/controller/hardware_probe_controller.go:213, 491-498, 602-611`、`resourcepool_controller.go:623-633, 945-985`
+- **故障机理**：`isNodeEligibleForAutoPoolWithLabels`（`L602-611`）拒绝携带任何非 GPU 且非 `node.kubernetes.io/*` `NoSchedule`/`NoExecute` 污点的节点：
+  1. **无限震荡**：`ResourcePoolReconciler` 给自动池不健康节点打上 `workspace.scclabs.dev/hardware-unhealthy:NoSchedule`（或池 `spec.taints`）→ `NodeHardwareProbeReconciler` 判定不合规，**剥离 `workspace.scclabs.dev/auto-pool` 标签** → `ResourcePoolReconciler` 见节点离池，**移除 `hardware-unhealthy` 污点** → `NodeHardwareProbeReconciler` 又判定合规，**重加 `auto-pool` 标签** → 死循环打爆 APIServer 并间歇性把坏卡节点暴露给 Pod 调度！
+  2. **热身死锁**：携带 `workspace.scclabs.dev/node-warming:NoSchedule` 启动的节点被拒绝打 `auto-pool` 标签，永远进不了自动池，`clearReadyWarmingTaints` 永远不触发，节点永久不可用。
+- **修复方案**：在 `isNodeEligibleForAutoPoolWithLabels` 中显式豁免 `naming.TaintHardwareUnhealthy`、`naming.TaintNodeWarming` 以及该节点 `naming.AnnotationManagedPoolTaints` 中声明属于本自动池管理的污点键；新增双控制器联合并发 envtest 回归测试。
 
-#### 1. Harbor 镜像仓与 `imgbuild` 彻底解耦（释放 ~2,500 LOC 并守住零 Secret 写 RBAC 红线）
-- **问题本质**：`workspace` 的定位是 Kubernetes 租户治理与算力调度边界，直接内置 Harbor v2 HTTP 客户端（`pkg/harbor/` 1,343 LOC）、11 个 `--harbor-*` 启动参数、873 行 `workspace_registry.go`、默认名 `"imgbuild-registry-pull"` 及 7 个 `imgbuild.scclabs.dev/*` 迁移常量，不仅破坏了“核心零外部系统耦合”原则，还迫使 `manager-role` 重开全集群 `secrets` 写权限，并将外部 Harbor 网络抖动直接耦合进核心控制器工作池。
-- **推荐演进架构（两步平滑解耦）**：
-  - **第一步（立即隔离解耦）**：
-    1. 将 `pkg/harbor` 迁入 `internal/integration/harbor`；将 `workspace_registry.go` 拆分为完全独立的异步 `WorkspaceRegistryReconciler`（仅当 `--harbor-url` 显式配置时注册，独立 worker 池/限流器/熔断器，不碰 `WorkspaceReconciler` 任何状态）；
-    2. 彻底去除 `"imgbuild-registry-pull"` 与 `imgbuild.scclabs.dev/*` 默认硬编码：通用默认拉取 Secret 名改为 `workspace-registry-pull`（仅通过 `registry.pullSecretName` 兼容自定义为 `imgbuild-registry-pull`），历史 `imgbuild` 接管代码收口到显式迁移开关 `--harbor-adopt-legacy-secret` 并在下个 minor 版本移除；
-    3. 当 `registry.enabled=false` 时，默认渲染产物与 `WorkspaceReconciler` **零 Harbor/imgbuild 引用、零集群级 Secret 写 RBAC**。
-  - **第二步（最终架构，v0.26+/v1alpha2）**：将 Harbor 编排抽离为独立仓库/二进制 `workspace-harbor-addon`（监听标准 `Workspace` CR + 独立最小权限 SA），Core `workspace` 彻底回归 100% 纯 K8s 控制面。
-
-#### 2. 清零全部兄弟项目硬编码（真正兑现 `NOTES.txt` 零耦合承诺）
-- **`imgbuild`**：
-  - 将写死在 10 个 VAP Binding、2 个 Webhook 与平台 RBAC 中的 `workspace.scclabs.dev/build-for DoesNotExist` 替换为**通用可配置排除标签** `admissionPolicy.exemptNamespaceLabelKeys: []`（默认空；生态预设 `scclabs-ecosystem-values.yaml` 中配 `["workspace.scclabs.dev/build-for"]`）。
-  - 从 `configmap-platform.yaml:44` 与 `_helpers.tpl:672` 中删除硬编码的 `"imgbuild-registry-pull"`。
-- **`devbox`（清理 224 处分散耦合）**：
-  - 删除 `internal/webhook/security_guards.go:276` 无条件硬编码的 `"devbox-commit-"` 前缀，完全改由 `cfg.Security.ReservedSecretPrefixes` 配置驱动；
-  - 将 `devbox.scclabs.dev/workload-role=helper` 统一收敛为通用 `workspace.scclabs.dev/workload-role=helper`；
-  - 将 `adapter_devbox.go`（400 LOC）、`devbox-policy.yaml`（205 LOC）与 `integration-roles.yaml` 中的 `devboxcommits`/`devboxoperations` 迁入独立扩展目录 `internal/integration/devbox` 与独立可选子 Chart / `integrations/devbox/`，**核心代码零 `devbox` 标识符**。
-- **`overlay-nri` & `juicefs-mask`**：
-  - `pod_webhook.go:1059-1133` 的 `overlay.nri.scclabs.dev/*` `/dev/shm` 回填迁出至 `internal/integration/overlaynri`（且不再依赖 `isDevBoxEnabled`）；
-  - `_helpers.tpl:493` 不再为通用 `csiConfigMasks` 强行默认 `configMapName: "workspace-jfs-mask"`（改为通用 `"workspace-csi-mask"` 或必填）；`security_guards.go:910-1413` 拆分为独立的 `internal/webhook/csi_mask.go`。
-- **`gateway.scclabs.dev/*`**：
-  - 仅在 `integrations.gatewayAPI.enabled=true` 时才渲染 `tenant-policy` / `job-helper-policy` 中的 `gateway.*` 保护规则与 Webhook 检查；默认关闭时核心模板与 Go 代码不硬编码 `gateway.scclabs.dev/*`（改由通用 `security.protectedMetadataPrefixes` 驱动）。
-
-#### 3. 第三方 CNI / IPAM 与网络后端按需解耦
-- **解除 Spiderpool / Calico / Whereabouts / OVN 硬编码**：
-  - `api/v1alpha1/instancetype_types.go:32,44` 的 CRD CEL 仅校验标准 K8s 注解语法与非空，移除写死的 `ipam.spidernet.io/ip(s)` 与特定 CNI 前缀，统一交由平台配置 `instanceTypes.rdma.{allowedAnnotationPrefixes,forbiddenAnnotationKeys}` 校验；
-  - `pkg/platform/config.go:1009-1027` 默认仅包含标准 `k8s.v1.cni.cncf.io/networks`，特定 IPAM 前缀迁至生态预设；
-  - `internal/webhook/workload_webhook.go:1571,1691` 错误提示移除 `"Spiderpool"` 字样。
-- **Cilium / Multus RBAC 按需授权**：
-  - `charts/workspace/templates/rbac/manager-role.yaml:258-281` 不再无条件授予 `cilium.io/ciliumnetworkpolicies` 与 `k8s.cni.cncf.io/multi-networkpolicies` 权限，改为分别受 `integrations.cilium.enabled`（或 `network.engine != kubernetes`）与 `integrations.multus.enabled` 控制；
-  - `pkg/naming/naming.go:250,556` 中硬编码的 `"cilium-secrets"` 迁至 `platform.config.network.reservedNamespaces` 默认可配置项。
-
-#### 4. 第三方 AI CRD（Kubeflow / Ray / JobSet / LWS / Agents）从核心解耦
-- **清除半成品 `MXJob` 漂移**：从 `workload_adapters.go:176` 与 `pod_webhook.go:71` 移除（或统一补全全链路，推荐移除因 Kubeflow Training Operator v1.9+ 已废弃 MXNet）；
-- **统一元数据描述符**：消除 `pod_webhook.go` 中 5 处重复的第三方 Kind `switch` 与 `workload_webhook.go` 中 `TrainJob`/`JobSet`/`LWS` 特判，全部由 `internal/integration/workloads` 注册表按 `--enabled-integrations` 动态装载（未启用时 **0 匹配、0 注册**）；
-- **`integration-roles.yaml` 数据驱动化**：从 567 行手写 YAML 收敛为 ~180 行表驱动渲染模板。
-
-#### 5. 收窄 `pkg/` 公共导出边界（修复非法公共依赖）
-当前 `pkg/` 占非测试 Go 代码 22.3%（8,885 LOC），其中 `pkg/capacity` 甚至**导出内部类型 `internal/integration/kueue.FlavorQuota`**（`pkg/capacity/capacity.go:19,130`），外部 Go 模块根本无法编译引用；`pkg/metrics` 通过 `init()` 污染全局 Prometheus Registry。
-
-| 当前包 | LOC | 重构目标位置 | 理由 |
-| :--- | ---: | :--- | :--- |
-| `pkg/capacity` | 1,501 | **`internal/capacity`** | 依赖 `internal/integration/kueue`，非对外 SDK |
-| `pkg/harbor` | 1,343 | **`internal/integration/harbor`**（后续可独立仓库） | 强耦合 SCCLabs 标签契约的内部客户端 |
-| `pkg/metrics` | 516 | **`internal/metrics`** | 带全局 `init()` 注册副作用，属内部观测实现 |
-| `pkg/template` | 259 | **`internal/template`** | 纯内部模板合并算法 |
-| `pkg/resourcepool` | 323 | **`internal/resourcepool`** | 仅内部控制器与 `capacity` 消费 |
-| `pkg/instancetype` | 992 | 核心校验留 `internal/instancetype` | 6 个导出函数 0 生产调用，属内部切片推导 |
-| `pkg/access` | 1,272 | **保留 `pkg/access`**（纯 `client-go` 零 `controller-runtime` SDK） | 对外公共访问控制 Go SDK |
-| `pkg/platform` / `pkg/naming` | 2,685 | 精简保留公共契约子集，内部默认值与兼容垫片下沉 `internal/` | 保持外部工具解析 `workspace-platform` 与标签常量能力 |
+#### BUG-07 [CRITICAL] `WorkspaceCohortOversubscribed` 告警在多副本/Webhook/分片/无 Kueue 永久误报 + `mode=global`/`workspace-shard` 渲染失效 `Fail` Webhook
+- **精确位置**：
+  - `charts/workspace/templates/prometheus/prometheus-rules.yaml:27-34`、`internal/metrics/metrics.go:123-126, 204-230`
+  - `charts/workspace/templates/_helpers.tpl:248-258, 689-714`、`charts/workspace/templates/manager/manager.yaml:7-14, 255`、`cmd/main.go:248-255`
+- **故障机理**：
+  1. `cohortInvariantHeld` 在 `init()` 中无条件初始化为 `0`，但只有运行 `CohortProjectionReconciler` 的 Active Leader 才会调用 `ObserveCohort`。因此所有 HA 备副本、独立 Webhook、分片 Pod 与无 Kueue/ResourcePool 集群全部持续上报 `workspace_cohort_invariant_held == 0`，永久触发 `severity: critical` 告警！
+  2. 设置 `manager.mode=global` 或 `manager.mode=workspace-shard`（`shardCount=1`）+ `webhook.enabled=true`（`dedicated=false`）可通过 Helm 校验并渲染 `failurePolicy: Fail` 的 `MutatingWebhookConfiguration`，但 `cmd/main.go:248-255` 强制令 `enableWebhook=false`，导致 9443 端口不监听、全集群 Pod/Workspace 准入失败！
+- **修复方案**：
+  1. 将 `cohortInvariantHeld` 改为延迟注册（仅在首次 `ObserveCohort` 时输出，或改为带 `cohort` 标签的 `GaugeVec`，未执行 `CohortProjectionReconciler` 的进程输出 0 条序列而非 `0`）；`prometheus-rules.yaml` 仅在 `and $kueue $rp` 时渲染 Cohort 告警；
+  2. 在 `_helpers.tpl:248-258` 将校验扩展为：凡 `$mode == "global"` 或 `$mode == "workspace-shard"`（不论 `shardCount` 是否为 1）且开启 `webhook.enabled=true` 但未设 `webhook.deployment.dedicated=true` 时，Helm 渲染期直接 `fail` 报错。
 
 ---
 
-## 5. 项目设计与实现简化及历史旧设计大清理
+### 3.2 High 功能缺陷、缓存一致性与并发竞态（BUG-08 ~ BUG-20）
 
-### 5.1 拆解 God-Reconciler 与超大单文件
-
-| 现状膨胀文件 | 当前行数 | 简化拆分方案 |
-| :--- | ---: | :--- |
-| `WorkspaceReconciler` (`workspace_*.go` + `network_shared` + `namespace_common` + `quota_shared`) | 6,865 | 1) Harbor 拆为独立 `WorkspaceRegistryReconciler`；2) 合并消除 `NamespaceSyncReconciler` 重复代码；3) 网络策略拆为 `network_k8s.go` + `internal/integration/{cilium,multus,gateway}` |
-| `internal/webhook/pod_webhook.go` | 2,155 | 按单一职责拆为 `pod_mutator.go`（主入口）、`pod_instancetype.go`（规格/GPU/MIG）、`pod_rdma.go`（RDMA/属主链）、`pod_admission_index.go`（零分配索引） |
-| `internal/webhook/workload_webhook.go` | 1,961 | 剥离第三方负载特判至 `internal/integration/workloads/`，核心文件压至 `< 800` 行 |
-| `internal/webhook/security_guards.go` | 1,413 | 将 L910–1413 独立为 `csi_mask.go`，核心安全守卫压至 `< 600` 行 |
-| `pkg/platform/config.go` + `validate.go` | 2,063 | 按域拆分 `core_config.go`、`network_config.go`、`compute_config.go`、`security_config.go` 并删除全部旧版双字段垫片 |
-| `internal/cli/ws/doctor.go` | 1,302 | 拆为 `doctor_cluster.go`、`doctor_workspace.go`、`doctor_render.go` |
-| `charts/workspace/templates/_helpers.tpl` | 838 | 按职责拆为 `_names.tpl`、`_cel.tpl`、`_security.tpl`、`_integrations.tpl` |
-
-### 5.2 15 项精确重复代码/模板合并与 7 组重叠配置收口
-
-**高收益去重清单（预计净减 ~2,000+ LOC）**：
-1. **消除双份共享资源同步器**（~280 LOC）：移除 `WorkspaceReconciler` 内 `if r.SyncDisabled` 重复分支或彻底将独立 `NamespaceSyncReconciler` 合并进单一同步入口（只服务非 Workspace 的 `sync-shared=true` NS，避免同一租户 NS 被两个控制器双写冲突）。
-2. **`integration-roles.yaml` 表驱动循环**（~360 LOC）：用单一 Helm `range` 模板生成全部集成的 `edit`/`view`/`runner` ClusterRole。
-3. **VAP 公共 CEL 片段提取**（~255 LOC）：`image-policy.yaml`（3 份重复校验）与 `tenant-policy.yaml`（`containers + initContainers + ephemeralContainers` 重复 3–8 次）抽取 Helm partial 宏。
-4. **控制面 Deployment PodSpec 复用**（~165 LOC）：合并 `manager.yaml`、`webhook/deployment.yaml`（及新增 `global-deployment.yaml`）公共探针/安全上下文/指标模板，合并 `mutating-webhook-configuration.yaml` 重复 `matchConditions`。
-5. **`PriorityClass` 单一真相源**（~75 LOC）：以 Helm 静态模板 `priorityclasses.yaml` 为唯一声明源，精简/移除 `PriorityClassInstaller` 及其未使用的 `Config` 字段（`hardware_probe_controller.go:386`、`cmd/main.go:535`）。
-6. **Watch Predicates 与公共辅助工厂化**（~220 LOC）：合并完全相同的 `clusterQueueWatchPredicate`/`localQueueWatchPredicate`、`networkPolicy`/`resourceQuota`/`limitRange` predicates、`sharedSourceSecret*Predicate`、`NamespaceShardPredicate`/`ShardPredicate`，以及 5 个控制器中重复的 `platformNamespace()`/`isPlatformConfig()`。
-7. **工具函数去重**（~200 LOC）：3 份手写 FNV-32a（`scale_helpers.go:472`、`workspace_webhook.go:129`、`caches.go:43`）统一用标准库 `hash/fnv`；`rdmaOwnerCache`/`ownerVerifyCache` 合并为统一 `boolTTLCache`；`pkg/template/merge.go:233-259` 4 个指针选择函数合并为 1 个泛型 `ptrOr[T]`；`pkg/platform/validate.go:86-120` 5 个切片校验合并；`capacity`/`kueue`/`instancetype`/`resourcepool` 重复的 `saturatingAddInt32`、`effectiveHealthCheck`、GPU 标签列表、`normalizeGPUModel`、`asString` 全部归口唯一实现。
-8. **CLI 薄壳化彻底委托 `pkg/access`**（~175 LOC）：`audit.go` 复用 `pkg/access` 主体提取，`platform.go` 复用 `pkg/access/token.go` 与通用绑定函数，`service.go` 复用 `pkg/access` DNS 校验，`cmd.go` 抽象 `newPlatformActionCmd`。
-9. **Webhook 内部去重**（~140 LOC）：合并 `coreProtectedMetadataPrefixes` 与 `cniAnnotationPrefixes`、`appendEphemeralSecCtxPatch` 与 `patch.go`、4 处空切片/追加 JSONPatch、以及 `isServingOwnerKind`/`isPlatformServingControllerPod`/`isMultiNodeCapableKind`。
-
-**7 组重叠配置与参数收口**：
-1. 废弃 `--enable-resourcepool-controller`（与 `--controllers` 重叠），统一通过 `--mode=global | workspace-shard | webhook | all` + 精简特性开关控制；
-2. `--controllers` 移除伪独立控制器名 `network,quota,queue`（改为 `WorkspaceReconciler` 明确的子功能开关 `--enable-network`/`--enable-quota`/`--enable-kueue`）；
-3. 合并双安全配置树（`admissionPolicy.*` vs `platform.config.security.*`），Helm 中只保留唯一真相源 `security.*` 并同时注入 VAP 与 `workspace-platform` ConfigMap；
-4. 移除顶层 `Config.DefaultHotSpareNodes` 镜像字段及 `rawComputeConfig` 反序列化垫片，统一读取 `Config.Compute.DefaultHotSpareNodes`；
-5. 统一 `workspace.scclabs.dev/kueue-managed` 与 `workspace.scclabs.dev/queue-managed` 双标签为唯一权威标签 `workspace.scclabs.dev/queue-managed`（消除双写与 `workload-queue-policy` 不对齐）；
-6. 删除与 `-o json` 重复且优先级反转的 `kubectl ws simulate --json`；
-7. 清理 `internal/cli/ws/kube.go:114-115,173-179` 零调用的 `InstanceTypes()`/`WorkspaceTemplates()` 及多余写方法。
-
-### 5.3 历史旧设计与死代码精确清理清单
-
-| 清理类别 | 精确位置（`5ef5696` 核实） | 清理动作 |
-| :--- | :--- | :--- |
-| **1. 废弃 CRD 字段与平台配置** | `api/v1alpha1/workspace_types.go:577-582`（`trashRetention`，含 `config/samples/workspace_v1alpha1_workspace.yaml:54`、`workspace_lifecycle.go:284-289,797`、`config.go:381`）；<br>`api/v1alpha1/workspacetemplate_types.go:24-32,43-46`（单值 `TemplateSyncPolicy=Once`）；<br>`pkg/platform/config.go:276-280,385-386,733-734`（`SandboxNamespace`、`type Storage = StorageConfig`、顶层 `DefaultHotSpareNodes`） | `v1alpha1` 周期内停止文档/Sample 推广并在 `v1alpha2` 移除 `trashRetention` 与 `TemplateSyncPolicy`；立即删除 0 引用的 `type Storage = StorageConfig`、弃用 `SandboxNamespace` 与双热备字段垫片 |
-| **2. 过期版本迁移垫片与旧别名** | `workspace_lifecycle.go:128-130,154-157,237-246`（`annotationAppliedTemplateDefaults`）；<br>`values.yaml:406-410` & `_helpers.tpl:593-600,811-837`（`legacyWorkspaceLabelBinding`）；<br>`values.yaml:391-392`（`devboxHardeningActions`）；<br>`values.yaml:257-258` & `workspace-platform-roles.yaml:9-10`（`rbac.platformClient.accountsNamespace` & `$legacySA`）；<br>`rbac/workspace-{admin,edit,view}.yaml`（旧 `project-member-*` 名称与 `aggregate-to-member` 标签）；<br>`cmd/main.go:223`（`controllers` 别名）、`controllers.go:77`（`low` 别名）；<br>`pkg/instancetype/instancetype.go:199` & `capacity.go:1408,1413`（旧 `gpu-type`/`elastic-` 回退）；<br>`pkg/naming/naming.go:223-230,468-469`（`imgbuild` 迁移注解、`NamespaceAccountName`） | 按版本窗口集中清理：立即删除无外部依赖的别名/垫片（`low`、`devboxHardeningActions`、`annotationAppliedTemplateDefaults`、`type Storage`），并在升级说明标注 `legacyWorkspaceLabelBinding`/`project-member-*`/`imgbuild` 迁移开关的废弃移除版本 |
-| **3. 13 处 100% 死代码（0 生产且 0 测试调用）** | `pkg/naming/naming.go:245-247`（`NetworkPolicyName`/`CiliumNetworkPolicyName`/`ResourceQuotaName`）；<br>`pkg/instancetype/instancetype.go:24`（`var GVK`）；<br>`scale_helpers.go:348-352,611`（`StripClusterQueueCacheTransform`、`ownerRefsChangedPredicate`）；<br>`internal/integration/kueue/kueue.go:545-550`（`LocalQueue`）；<br>`namespace_common.go:52-58,128-133,448,462-464,509-511`（7 个 `Namespace*` 旧 `reason*` 常量、`now()`、空存根 `managedWorkspacePayloadMatches`、死分支 `case *rbacv1.Role`）；<br>`network_shared.go:851-852,920-921,937-939`（永假重言式 + 写而不读的 `HTTPProxy`/`NoProxy` 字段）；<br>`pkg/access/grant.go:266`（无用 `_ string` 形参） | 全部立即删除 |
-| **4. 18 个零生产调用的测试遗留包装器 & 残留注释** | `kueue.go:261,362,585,641`（4 个包装器）；`instancetype.go:166,406,660,870,881,987`（6 个导出函数）；`resourcepool_controller.go:701`、`node_accounting.go:327`、`scale_helpers.go:761`、`network_shared.go:87`、`access/client.go:224`、`metrics.go:272`、`dryrun.go:279`、`kube.go:129`；<br>残留 `NamespaceNetwork`/`NamespaceQuota`/`NamespaceQueue` 注释：`network_shared.go:841,858`、`quota_shared.go:37`、`hardware_catalog.go:51,73,218`、`namespace_common.go:76-79,232`、`ws/capacity.go:105`、`metrics.go:455-511` | 将对应测试直接改调主函数后全部删除包装器，清理全部残留 `Namespace*` 注释与错位 doc comment |
+| 编号 | 精确位置 | 缺陷根因 | 修复方案 |
+| :--- | :--- | :--- | :--- |
+| **BUG-08** | `internal/controller/workspace_registry.go:221-260, 349-355, 509-519, 742-804, 894, 1214-1265, 1381-1393, 1448`<br>`internal/integration/harbor/policies.go:101`<br>`workspace_lifecycle.go:488-575, 779` | **Harbor 控制器 5 项严重缺陷**：1) 缓存按 `managed-by=workspace` 过滤租户 Secret，使 `--harbor-adopt-legacy-secret=true` 永远读不到 `imgbuild` Secret，且任何同名未托管 Secret 都触发无限 `CreateRobot → Secret 409 → DeleteRobot` 死循环；2) `WorkspaceReconciler.finalize` 不等待 `FinalizerWorkspaceRegistry`，抢先移除 `LabelWorkspace` 或删 Namespace，致 `handleDeletion` 跳过清理 Pull Secret 与 Harbor 项目删除；3) `effectiveRotateWindow`（`L1381-1393`）把 `0.2*TTL` 对比 `0.5*TTL` 永不生效（未对比 `remaining`），Harbor 服务端 TTL 上限低于 `0.2*TTL` 时每 60s 无限轮换；4) `trySteadyStateFastPath` 无上次对账时间戳，24h 漂移对账永远空操作，`StorageUsedBytes` 永久冻结；5) 清空 `spec.registry.immutableTagPatterns`（`nil`）时 `policies.go:101` 直接跳过，旧不可变规则永不删除 | 1) `reconcileHarborPullSecret` / `syncManagedPullSecret` 在缓存 `NotFound` 后回退 `r.apiReader().Get` 准确识别未托管或 `imgbuild` Secret，遇冲突置 `Phase: Conflict` 不创建 Robot；<br>2) `WorkspaceReconciler.finalize` 检测若存在 `FinalizerWorkspaceRegistry` 则先返回短时重试，确保 Registry 先完成清理与项目删除后再剥离标签/删 NS；<br>3) `effectiveRotateWindow` 改为对比 `actualTTL`（`min(configuredWindow, actualTTL*threshold)`）；<br>4) 在 `Status.Registry` 或内存记录 `lastHarborSyncAt`，超过 `driftInterval` 时绕过快速路径执行一次对账刷新 `StorageUsedBytes` 与策略；<br>5) 移除 `policies.go:101` 的 `!= nil` 短路，按空列表清理已删除的受管不可变规则 |
+| **BUG-09** | `internal/template/merge.go:49-68, 79-81, 93-107, 116-118, 148-156` | **`WorkspaceTemplate` 合并产生违反 CRD CEL 的非法 Spec，永久卡死模板物化**：1) 租户设 `egressMode: DenyAll` 但模板含 `egressAllowCIDRs`/`Domains`/`allowKubeAPIServer: true`；2) 租户设 `reserved.enabled: false` 但模板含 `reserved.quotas`；3) 租户禁用 `ondemand` 但模板设 `defaultQueue: ondemand`；4) 租户设 `maxCPU: 2` 但模板设 `defaultCPU: 4`；5) 非指针 `MaxPods: 0` 无法覆盖模板非零值 | 1) `mergeNetwork` 在目标 `egressMode == DenyAll` 时不继承模板 allowlist/`allowKubeAPIServer`；<br>2) `mergeReserved` 在目标 `enabled == false` 时不继承模板 `quotas`；<br>3) `mergeCompute` 仅当模板 `defaultQueue` 在合并结果中处于启用态时才继承；<br>4) `mergeLimitRange` 校验 `defaultCPU <= maxCPU` / `defaultMemory <= maxMemory`（不合法时按 `max` 截断或跳过继承）；<br>5) 在 `v1alpha2` 评估指针化 `MaxPods`，当前完善单测覆盖上述 4 组冲突组合 |
+| **BUG-10** | `internal/platformloader/loader.go:120-146, 154-209` | **`Loader.Invalidate()` 并发竞态污染 LKG 缓存与有效性指标**：`fetch()` 在释放 `refreshMu` 期间、检查 `stale := l.gen != startGen` **之前**就调用 `l.lkg.Store(cfg)` 和 `l.notifyValidity(...)`，慢读旧配置返回后会覆写最新 LKG 并把 `workspace_platform_config_valid` 翻回错误值；`l.Reader == nil` 时还会 Nil Panic | 将 `l.lkg.Store` 与 `l.notifyValidity` 移回 `refreshMu` 持锁区内、在 `if !stale` 判断通过后才提交副作用；对 `l.Reader == nil` 返回显式错误 |
+| **BUG-11** | `internal/controller/hardware_catalog.go:147-159, 264-268, 446`<br>`scale_helpers.go:349`<br>`workspace_queue.go:399-423` | **硬件目录、节点缓存裁剪与分片冷启动 3 项缓存缺陷**：1) `ClusterHardwareCatalog.Update` 丢弃 `ResourcePool.Spec.{NodeSelector, Taints}`，致无显式 `spec.gpuModel` 的池在分片 `namespacePoolAccess` 匹配不到任何 Flavor；2) `StripNodeCacheTransform`（`L349`）丢弃所有非 `NodeReady` 且 `Status: False` 的节点 Condition，致合法的 `unhealthyNodeConditions`（如 `GpuHealthy=False`）完全失效；3) 分片冷启动 `r.Catalog.Load() == nil` 时 `loadQueueHardwareContext`（`L406`）回退 `r.List(ctx, &nodes)`，在所有分片上懒拉起未裁剪的全集群 `Node` Informer 引发 OOM | 1) `hardwareCatalogWirePool` 保留 `ResolvedFamily`/`IsIsolated`（或 `NodeSelector`/`Taints`）供 `namespacePoolAccess` 直接消费；<br>2) `StripNodeCacheTransform` 保留全部 Condition 的 `{Type, Status, Reason}`（仅裁剪大段 `Message` 与冗余时间戳）；<br>3) `workspace-shard` 模式下 `r.Catalog.Load() == nil` 时返回 `RequeueAfter: 2s` 等待 `workspace-hardware-catalog` ConfigMap 就绪，**严禁在分片上回退 `r.List(Nodes)`** |
+| **BUG-12** | `internal/controller/workspace_controller.go:509-516`<br>`internal/controller/scale_helpers.go:821-841`<br>`internal/capacity/capacity.go:674-681, 762-764` | **修改 `spec.quota.{maxCPU, maxMemory}` 不触发队列更新与共享弹性 CQ 对账**：`BuildWorkspaceQueues` 与 `canUseSharedElasticCQ` 依赖 `ws.Spec.Quota.{MaxCPU, MaxMemory}`，但 `computeWorkspaceStageDigests`（`digests.queue`）与 `workspaceReservationPredicate` 均漏纳入 `ws.Spec.Quota`，导致修改 CPU/内存限额后 Kueue 队列永不更新，且切回共享模式时 `LocalQueue` 指向尚不存在的 `shared-<cohort>-ondemand` | 将 `ws.Spec.Quota`（至少 `MaxCPU`/`MaxMemory`）同时纳入 `digests.queue` 计算与 `workspaceReservationPredicate` 比较逻辑 |
+| **BUG-13** | `internal/controller/shard_rebalancer.go:114-143`<br>`internal/controller/resourcepool_controller.go:248-262, 308-316, 481-490` | **重分片卡死终止中 Workspace + 拓扑索引乱序竞态**：1) `ShardRebalancer` 跳过 `!ws.DeletionTimestamp.IsZero()`，重分片时正在删除的 Workspace 永久卡死在 `Terminating`（且 `Status.Namespace=="" && Spec.Namespace==""` 时漏算命名空间名）；2) `ResourcePoolReconciler` 依赖异步 EventHandler 写入 `ClusterTopologyIndex`，`spec.nodeSelector` 变更后 `Reconcile` 可能跑在 `UpsertPool` 之前，读取旧节点集并写下新 `ObservedGeneration` | 1) `ShardRebalancer` 移除跳过 `DeletionTimestamp` 的分支，确保终止中 Workspace 也被重新标记至新归属分片，并回退调用 `naming.WorkspaceNamespace`；<br>2) `ResourcePoolReconciler.Reconcile` 入口用刚读取的 `pool` 同步调用 `r.Topology.UpsertPool(pool)` 后再查询 `RelevantNodesForPool` |
+| **BUG-14** | `pkg/instancetype/instancetype.go:418-435, 572-625, 707-726, 791-796, 806-844, 908-944`<br>`pkg/platform/config.go:1372-1373` | **`pkg/instancetype` 5 项算法与边界 Bug**：1) `PodRequests` / `PodEffectiveRequestsScalar` 对先于 Native Sidecar 声明的普通 `initContainer` 重复累加（`max(containers, init) + sidecar` 而非 K8s 真实语义 `max(containers+sidecar, init)`）；2) `usableCPUAndMemoryGiB` 在 `raw <= reserved` 时跳过扣减产生非单调跳变（16Gi 节点可用 16Gi、17Gi 仅可用 1Gi），且未校验负值预留（负预留反而**加容量**）；3) 合成名称未调用 `naming.BoundedName` 可超 63 字符；4) `SynthesizeInstanceTypesFromNodesWithGPU` 先按 `rawGPUModel`/`gpuCount` 排序破坏“保守下界”契约；5) 非 NVIDIA 型号设 `Spec.GPUModel = string(sig.gpuRes)` 与 `optional_guardrails.go:695` `GPUSlug` 失配致 AMD RDMA Pod 被拒 | 1) 统一采用 `sum(containers + sidecars)` 与 `max(regularInit + runningSidecarsBeforeIt)` 分轨计算（对齐 `optional_guardrails.go:510-554`）；<br>2) `usableCPUAndMemoryGiB` 对 `raw <= reserved` 夹紧为最小安全值或 `0`，`platform.validate` 严禁负数 `reserved.{cpu,memory}`；<br>3) 所有合成名经 `naming.BoundedName` 截断哈希；<br>4) 按同一目标 `it.Name` 取所有匹配 SKU 的最小 CPU/Memory 下界；<br>5) 统一非 NVIDIA `Spec.GPUModel` 归一化与 `optional_guardrails` 匹配键 |
+| **BUG-15** | `internal/capacity/capacity.go:421-426, 504-534, 554, 782, 1000, 1493-1507` | **`internal/capacity` 4 项容量与 Flavor 缺陷**：1) `FlavorFamilyKey` 对池隔离 RDMA 名（如 `h800-rdma-pool-vip`）调用 `CutSuffix("-rdma")` 失败，静默丢弃 `-rdma` 污染 `Status.AllocatedGPUs` 与 GPU 秒数计量；2) 隔离池预留配额误计入共享基础族，致共享族误报 `Oversubscribed` 而隔离池显示 0；3) `namespacePoolAccess` 传 `nodes=nil` 致无 `spec.gpuModel` 的手动池匹配失败；4) `ActiveSharedElasticQueues`（`L782`）未调 `naming.DepartmentCohortName`；5) 某子池设 `hotSpareNodes: 0` 会错误覆盖同族未设该字段兄弟池的默认热备数 | 1) 升级 `FlavorFamilyKey` 识别 `<gpu>-rdma-<pool>` 与 `<gpu>-<pool>` 确定性格式（优先从 Flavor 标签读取 `gpu-model`/`rdma` 元数据）；<br>2) `aggregateWorkspaceReservations` 按隔离池 `familyKey{gpu, rdma, pool}` 独立记账；<br>3) `namespacePoolAccess` 复用 `indexPools` 已结合节点解析的 `poolFamily` 映射；<br>4) `ActiveSharedElasticQueues` 统一使用 `naming.DepartmentCohortName`；<br>5) 热备节点数按单池分别生效后汇总 |
+| **BUG-16** | `internal/webhook/pod_webhook.go:672-721, 848-857, 982-1020, 1913-1944`<br>`workload_webhook.go:1086-1104, 1531-1555, 1638-1660`<br>`workspace_webhook.go:166-168` | **Webhook 缓存、单飞、CronJob 与 JSONPatch 缺陷**：1) `rdmaCache`/`ownerCache`/`rsCache` 把首个请求 `ctx` 传入 `singleflight.Do`，请求 A 超时/取消连坐杀死全部并发等待准入请求；2) `ownerCache` 5s 正缓存存在 Kueue 重挂起窗口；3) `lookupNamespaceAdmission` 吞掉非 `NotFound` 错误并跳过 `Compute==nil` 时清空 `enabledQueues` 造成 Fail-Open；4) `CronJob` 设置 InstanceType 时 `mutatePodTemplateWithInstanceType` 丢弃 `spec.jobTemplate.metadata` RDMA 标记（BUG-17 回归）；5) `handlePodWithoutInstanceType` 漏调 `backfillOverlayShmSizeLimits`；6) `buildWorkspaceFastPatchOps` 在提交无 `/spec` 的 `Workspace` 时发 `add /spec/deletionProtection` 引发 500 崩溃 | 1) `singleflight.Do` 内改用 `context.WithoutCancel(ctx)` + 独立 5s 超时上下文；<br>2) 缩减 `ownerCache` TTL（或取消缓存直接走本地 Informer/单飞短缓存 ≤ 1s）；<br>3) `lookupNamespaceAdmission` 仅对 `NotFound` 静默忽略、其他错误 Fail-Closed，且 `Compute==nil` 时按平台默认启用队列填充 `enabledQueues`；<br>4) 向 `mutatePodTemplateWithInstanceType` 传入合并后的 `topLabels`/`topAnns`；<br>5) `handlePodWithoutInstanceType` 补齐 OverlayNRI `/dev/shm` 回填；<br>6) `buildWorkspaceFastPatchOps` 无 `/spec` 时跳过或构造 `/spec` 对象 |
+| **BUG-17** | `charts/workspace/templates/_helpers.tpl:230-241, 686-697`<br>`configmap-platform.yaml:29-32, 54-78`<br>`rbac/webhook-rbac.yaml:36-50`<br>`rbac/manager-role.yaml:75-91, 352-390`<br>`rbac/manager-identity-roles.yaml:7`<br>`rbac/{metrics-*,workspace-*-role,controller-manager}.yaml:1`<br>`manager/{global-deployment,pdb,manager}.yaml`、`webhook/deployment.yaml` | **Helm 模板与 RBAC 7 项缺陷**：1) `webhook.deployment.dedicated=true && webhook.enabled=false` 时错误把 `manager.mode` 改写为 `controller`；2) `workspace.webhookEnabled` 在 `mode=webhook && webhook.enabled=false` 时仍返回 `true`；3) 7 个 RBAC 模板遇到 `null` Values 块直接模板 Panic，`manager-identity-roles.yaml:7` 遇 `manager.enabled: null` 漏渲染；4) 独立 Webhook 与 `mode=webhook` 缺 `pods: get` RBAC，导致 RDMA `LeaderWorkerSet` Worker Pod 100% 准入 403；5) `PriorityClassInstaller` 在 `rp=false && queue=false && (kueue \|\| webhook)` 时缺 `priorityclasses: create` 持续 403；6) 单独 `--controllers=sync` 缺 `rolebindings` 与 `accounts-cleaner` 权限；7) `configmap-platform.yaml:29-32` 用 `mergeOverwrite` 覆写切片，导致同时开 `juicefsMask` 与自定义 `csiConfigMasks` 时静默丢失 JuiceFS 掩码规则；8) `global-deployment`/`webhook/deployment` 忽略 `manager.args`/`extraVolumes`/`labels`/`annotations` 且 `default 1`/`default 2` 吃掉显式 `0`；多处 Service/ServiceMonitor/PDB/NP 缺 `app.kubernetes.io/instance` 标签 | 逐项修复：1) `workspace.webhookDedicated` 前置判断 `workspace.webhookEnabled`；2) `workspace.webhookEnabled` 尊重显式 `webhook.enabled: false`；3) 7 个 RBAC 模板全部切换至带 `kindIs "invalid"` 护卫的 helper；4) `webhook-rbac.yaml` 与 `manager-role.yaml`（webhook）补齐 `pods: [get]`；5) `manager-role.yaml` 补齐 `priorityclasses` 条件（含 `$managerNeedsWebhook`）及 `$sync` 对 `rolebindings`/`accounts-cleaner` 的支持；6) `configmap-platform.yaml` 改为合并拼接 `csiConfigMasks` 而非 `mergeOverwrite` 覆盖，并同步合并 `protectedManagedBy` 与 `gateway.scclabs.dev/`；7) 抽取公共 PodTemplate/Selector 宏，使用 `hasKey` 处理 `0` 副本并补齐 `app.kubernetes.io/instance` |
+| **BUG-18** | `internal/cli/ws/{access,doctor,simulate,platform}.go`<br>`charts/workspace/templates/rbac/workspace-platform-client.yaml:17-47` | **`kubectl-ws` 6 项高影响缺陷**：1) `DeleteAccess`（`access.go:623-625`）粘贴 `SetAccessRole` 代码，禁止删除被冻结 SA；2) `doctor`（`doctor.go:1304-1343`）未特判 `ConditionRetentionExpired`，宽限期内 `False` 判失败、过期后 `True` 反判通过（完全颠倒）；3) `doctor` 只查 `control-plane=controller-manager`，对 `splitControlPlane` 的 `global-controller` 和独立 `webhook-server` 崩溃完全失明；4) `doctor` 无视 `SharedElasticClusterQueue` 默认值且在 Kueue 禁用时误报队列/WPC 漂移；5) `simulate`（`simulate.go:298-325`）未置 `Reserved.Enabled=new(true)`，致 `reserved.enabled=false` 时模拟配额静默输出 0 增量；6) Helm 渲染的 `workspace-platform-client` 给 CRB/RB 打 `managed-by: Helm` 且命名 `<sa>-accounts-issuer`，与 `kubectl ws platform`（查 `managed-by: workspace` 及 `<sa>-issuer`）完全不兼容 | 1) 移除 `DeleteAccess` 的冻结拦截，允许随时吊销/清理冻结或孤儿 SA；<br>2) `doctor` 正确区分 `ConditionRetentionExpired`（`False` 正常、`True` 告警/失败）；<br>3) `doctor` 巡检全部 `app.kubernetes.io/name=workspace` 组件（`controller-manager`、`global-controller`、`webhook-server`）；<br>4) `doctor` 读取平台 `SharedElasticClusterQueue` 与 `QueuesProjected` Reason 避免误报；<br>5) `simulate` 在 `guaranteed > 0` 时显式设 `Reserved.Enabled = new(true)`；<br>6) 统一 `workspace-platform-client.yaml` 命名规范（或 `kubectl ws platform` 显式识别并提示 Helm 托管主体不可由 CLI 篡改，避免半删除残留 `accounts-issuer`） |
+| **BUG-19** | `internal/metrics/metrics.go:236-241, 330-354, 399-423, 465-581`<br>`cmd/main.go:450, 485, 536-547, 756-761` | **指标基数/并发泄漏 + `cmd/main.go` 启动生命周期 Bug**：1) `AddComputeGPUSeconds` 忽略 `summaryCardinality`；2) `SetSummaryCardinalityMode(true)` 不清理已发布的健康租户序列；3) `DeleteRegistry`/`ObserveRegistry` 等无锁竞态可在删除后复活僵尸序列；4) `cmd/main.go:450` 在禁用 `workspace` 控制器时仍初始化 Harbor 客户端；5) `--mode=workspace-shard` 禁用 `resourcepool` 时 `hardwareCatalog == nil`；6) `cacheSyncTracker.Start`（`L756`）在 `WaitForCacheSync` 返回 `false` 时不返回错误，Pod 永久不就绪也不重启 | 1) `AddComputeGPUSeconds` 遵守 `summaryCardinality`（聚合至集群/队列维或仅记录异常）；`SetSummaryCardinalityMode(true)` 清理存量健康序列；为指标删除与观测引入轻量分片锁/删除代际校验；<br>2) `cmd/main.go:450` 增加 `&& enabledControllers[NameWorkspace]`；`workspace-shard` 无条件启动 `HardwareCatalogSyncReconciler`（仅需读 ConfigMap，与 `resourcepool` 开关解耦）；`cacheSyncTracker.Start` 同步失败立即返回 `error` 触发 Pod 重启恢复 |
+| **BUG-20** | `internal/controller/workspace_shared.go:226-248`<br>`namespace_common.go:466-468`<br>`workspace_network.go:265, 304`<br>`workspace_controller.go:708-715, 837-849` | **不可变 CSI ConfigMap 422 卡死 + `ReferenceGrant` 缓存 403 循环 + 阶段短路回归/僵尸 Condition**：1) CSI 掩码 ConfigMap 标记 `Immutable: true` 后若平台新增/修改 `MaskFileName`，`applyIfChanged` SSA 补丁必报 `422 Forbidden` 卡死；2) `workspace_network.go:265,304` 在 `GatewayAPI=false` 时传缓存 `r.Client` 调 `deleteReferenceGrant`，若集群装有 Gateway CRD 但未授 RBAC 会拉起 403 循环 Informer；3) `workspace_controller.go:712` 仍要求 `ObservedGeneration == Generation`，任意 Spec 改动均废除全部阶段短路（PERF-01 回归），且 `patchCoreStatus` 409 重试合并不会移除已撤销的旧 Condition | 1) `ensureCSIMaskConfigMapsForNS` 对不可变 ConfigMap 数据变更采用“删旧建新”原子重建（并在 `managedCorePayloadMatches` 比对 `Immutable` 标志）；<br>2) `workspace_network.go:265,304` 改为传入 `r.apiReader()`；<br>3) 移除 `L712` 对 `ObservedGeneration == Generation` 的硬门槛，改由完整阶段摘要（补齐 `namespaceDigest`/`identityDigest`）逐阶段精准短路；`patchCoreStatus` 409 重试仅保留 `WorkspaceRegistryReconciler` 负责的 `ConditionRegistry`，核心 Condition 集合以本次协调结果为准全量替换 |
 
 ---
 
-## 6. 10,000x 性能、资源消耗与支撑规模深度重构方案
+### 3.3 Medium 边界缺陷清单（BUG-21 ~ BUG-28）
 
-### 6.1 性能提升 10,000x（PERF-01 ~ PERF-05）
-
-#### PERF-01. 修复失效的分阶段摘要短路引擎（消灭 99.99% 稳态与跨阶段冗余协调）
-- **根因**：`workspace_controller.go:584` 的 `prevState.generation == ws.Generation` 使任何 `Spec` 字段改动都令全部 5 个阶段短路失效；`markAllNeedsFull()`（`L300,998,1011,1065`）与 `byWorkspaceChild`（`L986`）动辄把所有 10k 租户全阶段打脏；每次协调还做 2 次无条件 `DeepCopy`（`L553`、`workspace_lifecycle.go:147`）、7 次 `json.Marshal`（含反复序列化静态 `cfg.DefaultQuota`/`cfg.Compute`）和每次加锁重构 `sharedWatchSets`（`L247`）。
-- **重构设计**：
-  1. 用 **`dirtyStages uint8` 位掩码**（`stageNamespace | stageNetwork | stageQuota | stageQueue | stageShared | stageRegistry | stageIdentity`）替换 `needsFull bool`；
-  2. 移除 `prevState.generation == ws.Generation` 限制，增补 `namespaceDigest` 与 `identityDigest`，使修改 `spec.network` **仅执行 Network 阶段**（Quota/Queue/Shared/Registry/Identity 全部 `~40 ns / 0 allocs` 短路！）；
-  3. 废弃 `markAllNeedsFull()`：平台配置热更新时仅唤醒协调，由各阶段指纹对比预计算好的 `cfg.NetworkHash()`/`cfg.QuotaHash()`/`cfg.ComputeHash()`/`cfg.SharedResourcesHash()` 精准决定哪些阶段重跑（改一个网络 Profile 触发 **0 次 Harbor 调用、0 次 Quota 写入**）；
-  4. Watch Handler 精准置位：如 `NetworkPolicy` 漂移仅置 `stageNetwork`，`StorageClass` 增删仅置 `stageQuota`；
-  5. `updateSharedSourceWatchSets` 仅在 `cfg.ConfigHash()` 变化时更新；`resolveTemplateDefaults`、`patchNamespaceLabelsAndAnnotations` 与 `canRunUsageFastPath` 之前严禁无条件 `DeepCopy`。
-
-#### PERF-02. 清零控制器剩余 7 处无缓存 `APIReader` 穿透 + 合并 `SharedSecretCache` + 用量状态写防抖
-1. **7 处 `apiReader` 全量切缓存**：
-   - `network_shared.go:1026`（`deleteReferenceGrant`）、`workspace_registry.go:221,511,571,618,677,803`（受管 pull Secret）、`namespace_common.go:744,767`（`SA/default`）、`workspace_identity.go:277-330`（`Namespace`/`RoleBinding`）全部切为缓存 `r.Client`；
-   - `mergedAppliedNamespace` 直接保留 Server 返回的 `curNS.UID`，消除 `workspace_registry.go:148` 新建租户的额外 `Get(Namespace)`；
-   - `workspace_shared.go:290,305` 对缺失/未打标的共享源对象加 30s `singleflight` 负缓存，杜绝 1 个错配引发 10k 次穿透读；
-2. **撤销独立 `SharedSecretCache`（`cmd/main.go:393-417`）**：直接合并进 `ByObject[&corev1.Secret{}]` 多命名空间选择器（`platformNamespace: shareable=true`, `AllNamespaces: tenantManagedSelector`），少维护整套 Informer 管线并自动继承 `StripManagerObjectTransform`；
-3. **Queue 用量状态写防抖（`workspace_controller.go:823-835`）**：对 `statusOnly` 队列用量更新引入 `5s–15s` 合并窗口（实时精确用量仍走 Prometheus 指标秒级输出），将 1,000 Pod/s 下的 `Workspace/status` etcd 写风暴压降 **10x–50x**。
-
-#### PERF-03. Harbor 异步隔离、熔断限流与 O(1) 化（消灭主工作池饿死与 100 页全表扫描）
-1. **彻底解耦工作池**：将 Harbor 阶段独立为 `WorkspaceRegistryReconciler`（独立工作队列、`MaxConcurrentReconciles=4`），Harbor 宕机或慢查询 **0 阻塞** Network/Quota/Queue/Identity；
-2. **稳定性三件套**：为 `harbor.Client` 增加单次协调 `15s` 总 Deadline、按 `1/shardCount` 缩放的令牌桶限流（如集群总上限 `40 QPS`）、半开熔断器（连续 5xx/超时后快速失败并带抖动 `RequeueAfter: 30s`），以及基于 `fnv32a(ws.Name)` 的**确定性 Robot 轮换抖动**消除万租户同秒轮换惊群；
-3. **O(1) 化与零冗余写**：
-   - `EnsureProject` 将 `metadata.auto_scan` 与 `metadata.retention_id` 直接透传给 `SyncProjectPolicies`（消除重复 `GET /projects/{name}`）；
-   - `syncAutoScan`/`syncTagRetention` 改为读后对比 diff（稳态 **0 次 `PUT`**）；
-   - 将受管 `robotID` 落盘至 `Workspace.Status.Registry`，轮换/吊销直连 `DELETE /api/v2.0/robots/{id}`（**1 次 O(1) 请求替代 100 页 PostgreSQL `ILIKE` 扫描**），兜底查询改用精确匹配 `q=name=<exact>`；
-   - 记录 `policySpecHash`，重启或无变更时完全跳过 Harbor HTTP 探测（仅按 24h 带抖动低频对账）。
-
-#### PERF-04. 构建零 DeepCopy `ClusterTopologyIndex` 与 64 分片 `NodeAccountingStore`
-- **根因**：`ResourcePoolReconciler`（`podWatchHandler` Informer 线程同步 `Get(Node)+List(Pools)+json.Unmarshal`、`Reconcile` $O(P\times N)$ 全量 `List(NodeList)` + 百万次 `json.Unmarshal`）、`CohortProjectionReconciler`（每 250ms 对 10k–100k WS 全量 DeepCopy + `BuildWorkspaceQueues` 130 MB 分配）、`NodeHardwareProbeReconciler`（事件线程全量 `List(NodeList)`）和 `capacity.go`（双次 $O(P\times N)$ 扫节点 + 循环内分配 `effectiveHealthCheck`）构成严重 CPU/GC 瓶颈；且 `workspaceReservationPredicate` 含 `GenerationChangedPredicate`，改 `spec.network` 也会唤醒全部 ResourcePool 与 Cohort！
-- **架构重构**：
-  1. **事件驱动不可变内存索引 `ClusterTopologyIndex`**（仅驻留于 `global` 控制面）：
-     - 节点变更时增量解析一次（含预解析 `managedPoolTaints`、GPU/RDMA/健康状态与匹配池集合）存入不可变 `*ImmutableNodeView`；
-     - 预编译每个 `ResourcePool` 的 `labels.Selector` 并维护反向索引 `nodeToPools` / `poolToNodes`；
-     - 维护紧凑 `wsComputeSummary`（仅存 `cohort`、`reserved` map、`onDemand/spot/sharedElastic` 标志与活跃状态）及 `reservedCountByFamily` 引用计数；
-     - 效果：`podWatchHandler` 退化为 **O(1) 零分配查表（`~50 ns`）**；`ResourcePoolReconciler` 仅遍历本池节点（$O(N_{\text{pool}})$，零 `List(NodeList)`、零重复 `json.Unmarshal`）；`familyHasGuaranteedGPUs` 变为 **O(1) 整数判断**；`CohortProjection` 直接从内存不可变快照计算容量，并将 `reconcileSharedElasticClusterQueues` 替换为 O(1) 标志汇总（消除 `6.55 ms / 13.12 MB` → `< 50 µs / 0 B`）！
-  2. **精准谓词**：修正 `workspaceReservationPredicate` 仅对比 `Spec.Compute`、`Spec.ResourcePools`、`Spec.Suspend*`、`TemplateRef` 与不活跃状态，修改 `Network`/`Quota`/`Registry` 触发 **0 次 Pool/Cohort 协调**；
-  3. **64 分片 `NodeAccountingStore`**：按 `fnv32a(nodeName) & 63` 分桶锁，消除 100k–500k Pod 更新与 Pool 快照间的全局锁争用；Pod `OnUpdate` 仅在 `NodeName`/`Phase`/请求量/4 计费标签变化时入锁；
-  4. **优化 `capacity.go`**：将 `effectiveHealthCheck(nil, rpCfg)` 提到节点循环外，复用 `indexPools` 已解析的 `poolFamily` 消除双次 $O(P\times N)$ 扫描。
-
-#### PERF-05. 根治 Webhook `MetadataReader` 路由灾难与全热路径零 RTT / 零分配优化
-1. **彻底修复 `MetadataReader` Secret 缓存灾难与就绪门禁**：
-   - `BuildWebhookCacheOptions` 显式开启 **`ReaderFailOnMissingInformer: true`**，严禁在实时准入热路径上懒创建全集群无过滤 `Secret`/`ReplicaSet`/`StatefulSet` Informer；
-   - `/readyz` 注册真实 `mgr.GetCache().WaitForCacheSync` 探针，滚动发布零超时；
-   - `BuildWebhookCacheOptions` 显式配置并预热：`Namespace`、`Workspace`、`WorkspaceTemplate`、`InstanceType`、`PriorityClass`、`StorageClass`、`platformNamespace ConfigMap`、`managed ResourceQuota`（补齐 `QuotaCacheEnabled=true`）以及仅限租户命名空间的轻量 `PVC` 元数据缓存；
-2. **清零全部 6 类 Webhook `apiReader` 穿透与惊群**：
-   - 修正 `security_guards.go:1020-1059`：直接读本地缓存 PVC 并以 `(ns, name, pvc.UID, rulesKey)` 缓存结果（同时彻底消除 Pending PVC 100% 穿透与 SEC-05 毒缓存）；
-   - 修正 `workload_webhook.go:993-1028`：`rsCache` 同时缓存 `trusted=false` 负结果（按 `(ns, deployName, deployUID)` 缓存 5m），消除 100% 租户 RS 穿透；
-   - 对租户 `Secret` / `envFrom.configMapRef` 引入有界 LRU 摘要缓存（只存 `{managedBy, hasForbiddenKey bool}`，**0 字节业务明文**，30s 正缓存 / 5s 负缓存）+ **`singleflight.Group`**；
-   - `rdmaCache` / `ownerCache` 全部包裹 `singleflight.Group`（千 Pod LWS/JobSet 并发洪峰从 1,000 次并发 GET 合并为 **1 次**），`rdmaOwnerCacheTTL` 提至 `15s`；
-   - 缓存 `defaultStorageClass` 与 `rdmaInstanceTypes` 原子快照，消除每次回退 `List` DeepCopy；
-3. **无锁并发缓存与热路径零分配**：
-   - `caches.go` 将 `defaultWebhookCacheMaxEntries` 提升至 `65536`（可配置），`sync.Mutex` 换为 **`sync.RWMutex` + 原子访问位懒晋升（SIEVE/Clock）**，消除热键写锁串行；
-   - 新增事件驱动无锁 **`namespaceAdmissionIndex`**（`nsName -> *immutableNamespaceAdmission`），单 Pod 准入零 `Namespace`/`Workspace` DeepCopy；
-   - `PodMutator` 改为写时拷贝（COW）局部快照、`WorkloadMutator` 单次解析 `env.Spec`、`WorkspaceMutator` 改发直接 `jsonpatch.Operation`（替代全量 `json.Marshal` + diff）；`platform.Parse` 预排序 `voidEnvKeys`。
+| 编号 | 精确位置 | 缺陷详情 | 修复方案 |
+| :--- | :--- | :--- | :--- |
+| **BUG-21** | `internal/resourcepool/resourcepool.go:167-186, 250-258` | 1) `SummarizeNodeFromTotals` 对 `ReclaimCPU`/`ReclaimMemGiB` 向上取整（ceil），致 `FreeCPU + ReclaimableSpotCPU > TotalCPU`；2) `ReconcileNodeTaints` 仅比对全等 `(Key, Value, Effect)`，节点已有同 `(Key, Effect)` 不同 `Value` 污点时追加重复键导致 Node API 422 拒绝 | 1) 改用向下取整（floor）保证总量守恒；<br>2) `ReconcileNodeTaints` 按 `(Key, Effect)` 去重更新原污点 `Value` 而非追加重复项 |
+| **BUG-22** | `pkg/access/client.go:185-188`<br>`pkg/access/grant.go:504-513, 563-608`<br>`pkg/access/rotate.go:132-176, 211-213` | 1) `ParseExpiration` 的 `ttl > 0` 分支未对零值 `now` 兜底（返回公元 0001 年）；2) `List(ctx, workspace, targetNS)` 同传两参时对 SA 忽略 `targetNS` 且漏填 `SubjectRecord.RoleBinding`；3) `ResolveServiceAccount` 吞掉 403/500/超时错误谎报 `not found`；4) `RotateServiceAccountUID` 的 `NonBlocking: true` 删后重试触发 `NotFound` 丢失全部元数据，且 `IsAlreadyExists` 时会二次轮换吊销刚签发的新令牌 | 1) 统一在入口兜底 `if now.IsZero() { now = time.Now().UTC() }`；<br>2) `List` 同时叠加两个选择器并填充 `RoleBinding`；<br>3) 仅忽略 `apierrors.IsNotFound`，其余错误原样返回；<br>4) 移除坏损的 `NonBlocking` 模式，`IsAlreadyExists` 时核对 UID 变化返回 `ErrRotationConflict` |
+| **BUG-23** | `internal/controller/network_shared.go:1251-1261`<br>`hardware_probe_controller.go:742-745`<br>`workload_accounting_controller.go:244, 449-454` | 1) `resolveEgressProfiles` 的 `seenPortScoped` 仅按 CIDR 字符串去重，丢弃第二个 Profile 对同一 CIDR 配置的不同端口；2) `reconcileHardwareInstanceTypes` 在 `it.Spec.RDMA == nil` 时 `continue`，移除节点/配置 RDMA 后永不清除旧 `InstanceType.Spec.RDMA`；3) `WorkloadAccountingReconciler` 在 Workspace 删除后若有遗留活跃 Workload 结束，会重新创建永不回收的 `workspace_compute_gpu_seconds_total` 序列 | 1) 按 CIDR 聚合合并所有 Profile 的端口集合；<br>2) `existing.Spec.RDMA != nil && it.Spec.RDMA == nil` 时显式置 `nil` 并更新；<br>3) 维护已删 Workspace 短期墓碑或校验当前 Workspace 仍存在后再累加指标 |
+| **BUG-24** | `charts/workspace/templates/rbac/workspace-platform-roles.yaml:288, 299-300` | `adopt-scope-policy` 规则 1（`adoptExistingNamespace`）和规则 3（`registry.allowAdopt`/`deletionPolicy`）在 `UPDATE` 时未豁免与 `oldObject` 相同的既有值（不像规则 2 `L294`），导致管理员纳管或启用 `Delete` 后 Tier 1 被锁死无法修改 Workspace 任何其他无关字段 | 对规则 1 和规则 3 补齐 `UPDATE` 幂等保持豁免（允许保持 `oldObject` 原值，禁止由 `false/Retain` 改为 `true/Delete`） |
+| **BUG-25** | `internal/cli/ws/{audit,capacity,dryrun,platform,status,lifecycle,doctor,cmd}.go` | 其余 CLI 缺陷：`audit` 忽略 `NetworkIsolationReady=True` 的 `DegradedUnprotectedPodNetns`/`DegradedNoCilium`、`auditIsolation` 忽略实际 NS 标签漂移、`auditSpot` 忽略平台默认与 `defaultQueue: spot`、`audit`/`status` 漏传 `cfg.NamespacePrefix`；`capacity` 对无 `gpuModel` CPU 池误报 `ws-topo-default`；`dryrun` 漏填 `generateName` 对象名且报错文案指向错误命令；`platform kubeconfig` 用裸 `s.PlatformNS` 且 `--stdout` 与 `-o` 冲突未报错；`status` 忽略过期停机与 `LimitRange` 且将 `StorageQuotaBytes==0` 误打为 `"unlimited"`；`resume` 未提示过期仍处于挂起态；`doctor` 在 `engine: kubernetes` 仍警告缺 Cilium 且将已停用 `registry` 误计为就绪；`access exec` 允许 `--` 前多传多余参数 | 逐项按源文件精确修复并补充 CLI 单测覆盖每一边界分支 |
+| **BUG-26** | `internal/webhook/{adapter_trainjob,workload_webhook,workload_adapters}.go`<br>`admission/{tenant,workload-queue,devbox,job-helper}-policy.yaml` | **Webhook 与 VAP 队列/优先级/DevBox/TrainJob/CronJob 边缘缺陷**：1) `TrainJob` `podTemplateOverrides` 与模板级 `queue-name` 未调 `validateEnabledQueueName`，且 `priorityClassName` 校验误用顶层 `effectiveQueue`；`TrainJob.spec.runtimePatches` 漏检 `imagePullSecrets` 与受保护元数据/池容忍保留，且 `crd-workload-policy`/`workload-queue-policy` 未覆盖 `runtimePatches`；2) `workload_webhook.go:697,1608` UPDATE 清空 `priorityClassName: ""` 不重注；3) `devbox-policy.yaml:121` 允许 Strict 模式下 UPDATE 任意改写既有 DevBox `spec.resources`；4) `job-helper-policy.yaml:100-125` 漏检 CronJob `oldJobTemplateMeta` 且允许 UPDATE 剥离 `devbox.scclabs.dev/workload-role=helper`；5) `devbox-policy`/`workload-queue-policy` 允许 UPDATE 同时换队列并清空 `kueue.x-k8s.io/priority-class` | 全面补齐 Webhook 与 VAP 双侧校验并建立 Webhook/VAP 一致性对照矩阵测试（详细对齐项见 §5.2 CON-07 ~ CON-10） |
+| **BUG-27** | `test/e2e/e2e_test.go:72-77, 186, 228-237, 274, 281, 305` | **E2E 测试套件损坏与凭据泄露风险**：1) 先跑 `make install` 再跑 `make helm-deploy`（默认 `crd.enabled=true`）触发 Helm CRD 归属冲突；2) 断言字面 `< HTTP/1.1 200 OK` 与默认 `enableHTTP2=true` 冲突；3) `clusterrolebinding/workspace-metrics-binding` 和 `/tmp/...-token-request` 从不清理；4) 将 SA Token 拼进 Pod 命令行参数且镜像为 `curlimages/curl:latest`；5) 仍为脚手架 `TODO`，零业务场景覆盖 | 1) 传递 `--set crd.enabled=false` 或仅通过 Helm 安装 CRD；<br>2) 兼容 `HTTP/1.1 200` 与 `HTTP/2 200`（或显式 `--http1.1`），通过 Projected Volume 挂 Token 替代命令行明文并锁定 curl 镜像版本，在 `AfterAll` 清理 CRB 与临时文件；<br>3) 补齐真实 E2E 场景（默认安装健康检查、Workspace/Template 创建、Tier 1 VAP 攻防、Pod 准入与安全拦截）并在 `bz1-dev1` 验证 |
+| **BUG-28** | `Makefile:65, 114, 149-153, 192, 208-250, 277-286`<br>`.github/workflows/{ci,release}.yml` | **构建与 CI 脚本缺陷**：1) `Makefile:65` `make test` 未加 `-race`（与 CI 不一致）；2) `Makefile:114` `go build cmd/main.go` 仅编单文件；3) `Makefile:208-250` 工具目标无版本号文件名且 `mv -f` 破坏 symlink 缓存，升版本或改 `.custom-gcl.yml` 永不重建，且 `\|\| true` 静默吞掉自定义 linter 编译失败；4) `Makefile:277-286` `helm-deploy` 遇到 `@sha256:` Digest 镜像解析错误；5) `ci.yml:36-39` 仅检 `git diff --exit-code` 漏检未跟踪新生成物；`release.yml` 漏跑生成物洁净检查与 Tag/Chart 版本一致校验且重复执行 `chart` 验证 | 1) `make test` 默认启用 `-race`、`build` 改为 `go build -trimpath ./cmd`、`helm-deploy` 正确识别 `@sha256:` Digest；<br>2) 修复 `Makefile` 工具版本感知与移除 `\|\| true` 静默吞错；<br>3) `ci.yml` 改用 `git status --porcelain` 检查工作树洁净；`release.yml` `verify` 补齐生成物与 Tag==Chart 版本断言，移除 `chart` 冗余校验并文档化 `cli` job 触发条件 |
 
 ---
 
-### 6.2 资源消耗降低 10,000x（RES-01 ~ RES-03）
+## 4. 历史旧设计与死代码彻底清理方案（LEG-01 ~ LEG-14）
 
-#### RES-01. 彻底实现全量 1/S 内存分片与 Pod/Namespace 缓存极限裁剪
-- **现状破口**：非 0 分片漏过滤 `ConfigMap`、`Secret`、`Namespace`、`default SA`、`Node` 5 类高频对象；Shard 0 更是 100% 缓存全集群所有对象；`StripPodCacheTransform` 全量保留业务 Annotations/Labels。
-- **彻底瘦身方案**：
-  1. **补齐分片服务端过滤**：在 `BuildManagerCacheOptions` 中将 `ConfigMap`（`controllers.go:167`）、`Secret`（`L209`）切为 `tenantManagedSelector`；为 `Namespace` 增设 `StripNamespaceCacheTransform()`（只留 `Name`/`UID`/`DeletionTimestamp`/`Labels`/`Finalizers`/`Phase` 及 `workspace.scclabs.dev/*` 注解）并在分片上按 `LabelShard=<id>` 过滤；
-  2. **消灭 `(S-1) × 10k` Node Watch 扇出**：`global` 控制面将算好的紧凑 `ClusterHardwareCatalog`（`< 20 KB`）写入 `platformNamespace` 内的 `ConfigMap/workspace-hardware-catalog`，全部 `workspace-shard` 分片仅 Watch 该单 ConfigMap 即可 O(1) 热更新目录，**彻底拔掉所有租户分片的 `Node` Informer**（同时根治非 0 分片 `CatalogHash` 与 Shard 0 漂移 Bug）；
-  3. **极限精简 `StripPodCacheTransform`（`scale_helpers.go:172`）**：`Annotations` 直接置 `nil`，`Labels` 仅保留 4 个计费键，单 Pod 内存再降 **3–10×**（500k Pod 节省 **500 MiB–1.5 GiB**）；
-  4. **按需削减 `ResourcePool.status.nodeSlots` etcd 写入**：默认 `PodStatusDebounce` 调优至 `5s`（可配置），超大规模提供 `resourcePool.omitNodeSlotsInStatus: true` 开关（仅保留紧凑 `freeGPUBuckets` 分桶统计，单 Pool Status 从 ~40 KB 降至 **< 2 KB**，etcd 写入降 **20×**）。
+> **原则**：在不破坏 `v1alpha1` 存量集群平滑升级的前提下，**立即彻底删除**所有内部死代码、0 生产调用包装器、失效/冗余模板变量、冗余控制面分支与过期文档；对仍被外部 CRD/Helm Values 引用的历史兼容字段，明确标注废弃时间表、停止在文档/Samples/Preset 中推广，并为 `v0.27` / `v1alpha2` 正式移除做好结构解耦。
 
-#### RES-02. 控制面职责三分（彻底消除 Shard 0 OOM 悬崖与无效 Lease 写入）
-- 将控制面拆分为 **3 个独立可缩放角色**，各自享有独立内存配额与高可用策略：
-  1. **`workspace-global`（`--mode=global`，Deployment 2 副本 + `--leader-elect`）**：唯一运行集群级控制器（`ResourcePool`、`CohortProjection`、`NodeHardwareProbe`、`WorkloadAccounting`、`ShardRebalancer`），独立配置大内存（如 `2Gi`），缓存仅含 `Node`/`Pod`(极简)/`ResourcePool`/`InstanceType`/`Workload`(极简)/`Workspace`(计算摘要裁剪)/`Cohort`/`Flavor`/`Topology`；
-  2. **`workspace-shard`（`--mode=workspace-shard`，Parallel StatefulSet `1..64` 副本，**关闭无意义的单副本 `--leader-elect`** 消除 64 分片每秒 32 次 Lease 写，通过 `POD_INDEX` 自动绑定 `--shard-id`）**：100% 同构，**包括 Shard 0 在内的所有分片均严格只缓存 `1/S` 租户对象**，每分片仅需 `128–256 MiB` 即可轻松管理 1,000+ 租户；
-  3. **`workspace-webhook`（`--mode=webhook`，无状态 Deployment + HPA `2..32` 副本 + 专属只读 SA）**：独立吸收准入突发洪峰。
-  *(注：小规模默认安装仍保持单 Deployment `--mode=all` 零学习成本开箱即用，大规模一键开启 `topology.splitControlPlane=true`。)*
+### 4.1 历史旧设计与死代码精确清理总表
 
-#### RES-03. Prometheus 指标零泄漏、O(1) 清理与 100k 规模低基数模式
-1. **根治 Shard 0 指标永久泄漏**：`workspace-global` 监听 `Workspace` Delete 事件直接调用 `DeleteComputeGPUSeconds`；
-2. **O(M) → O(1) 删除**：`DeleteComputeGPUSeconds`（`metrics.go:344`）改用已维护的 `gpuSecKeys` 逐项 `DeleteLabelValues`（消除 50,000,000 次全表扫描）；`DeleteExpired`（`L365`）改为 2 次固定 `DeleteLabelValues`；
-3. **无锁快速返回**：`ObserveWorkspace`/`ObserveNamespaceQueue` 先原子读 `compactCardinality.Load()` 再决定是否加锁；
-4. **新增 `summary` 聚合基数模式（面向 50k–100k 租户）**：保留集群级 `workspace_count{phase}`、`workspace_expired_total{stage}` 与异常租户（`ready==0` / `expired==1`）精确点名，常态健康 100k 租户活跃时间序列压降至 **< 5,000 条**（较 `full` 模式 750k–7.5M 条压缩 **`150x–1,500x`**）。
+| 编号 | 清理类别 | 精确位置（`49afcd9` 逐行核实） | 清理动作与兼容策略 |
+| :--- | :--- | :--- | :--- |
+| **LEG-01** | **过期 `docs/implementation-plan.md`（543 行）** | `docs/implementation-plan.md`、`hack/verify-consistency.sh:191` | 用本文档（v3）完全替换旧 `5ef5696` 版本；在 Wave 5 全部实施完毕后，决定归档或清理该实施文档并移除 `verify-consistency.sh:191` 的排除豁免 |
+| **LEG-02** | **死字段 `SharedSecretCache` 与重复 Predicate** | `internal/controller/workspace_controller.go:184, 1343-1354`<br>`namespacesync_controller.go:55, 90, 320-328`<br>`workspace_shared.go:143-163, 332, 369-370, 681, 751-753` | `cmd/main.go` 已彻底不再装配该字段（多 NS Secret Informer 已取代独立 Cache）。**立即全量删除** `SharedSecretCache` 字段、所有 `if ... != nil` 分支与 `sharedSourceSecretTypedPredicate`（同步落地 BUG-01 安全缓存开关） |
+| **LEG-03** | **冗余重叠的共享资源同步（`WorkspaceReconciler` vs `NamespaceSyncReconciler`）** | `internal/controller/workspace_controller.go:172, 1342-1362`<br>`workspace_lifecycle.go:482-484, 585-604`<br>`namespacesync_controller.go:170-238` | 明确单一职责边界：**`WorkspaceReconciler` 唯一负责 Workspace 托管命名空间**的共享资源与 `AnnotationHasSharedResources`（不再让 `NamespaceSyncReconciler` 并发改写带 `LabelWorkspace` 的命名空间）；**`NamespaceSyncReconciler` 严格只服务非 Workspace 的独立 `sync-shared=true` / `access-enabled=true` 命名空间**（同步彻底解决并发双写冲突与 SEC-11） |
+| **LEG-04** | **双源 `PriorityClass` 管理（`PriorityClassInstaller` vs Helm）** | `internal/controller/hardware_probe_controller.go:160, 378-440`<br>`charts/workspace/templates/priorityclasses.yaml`<br>`cmd/main.go:593-604`、`config/rbac/role.yaml:216-224` | 明确 Helm `priorityclasses.yaml` 为声明式唯一真相源（若需集群内自愈，应仅在 `CohortProjectionReconciler` 统一与 `WorkloadPriorityClass` 并行按需自愈或通过显式开关启用，移除重复的 `PriorityClassInstaller` 轮询器与无用的 `patch` RBAC 注解，彻底根治 BUG-17 #5 的 403 日志风暴） |
+| **LEG-05** | **`HardwareCatalogSyncReconciler` 死分支与死 `Start()`** | `internal/controller/hardware_catalog.go:363, 412-433, 457-496`<br>`cmd/main.go:544` | `cmd/main.go:544` 始终设 `ReadFromConfigMap: true`。**立即删除**零生产调用的非 ConfigMap Node/Pool Watch 分支（`L412-427, 457-496`）和被 `catalogWarmupRunnable` 取代的 `Start(ctx)`（`L430-433`） |
+| **LEG-06** | **废弃 CRD / 平台配置字段与 Sample 清理** | `api/v1alpha1/workspace_types.go:631-636`（`trashRetention`）及 `config/samples/workspace_v1alpha1_workspace.yaml:54`<br>`api/v1alpha1/workspacetemplate_types.go:24-32, 43-46`（单值 `TemplateSyncPolicy`）<br>`pkg/platform/config.go:325-327, 785-786, 1303-1322`（`SandboxNamespace`、顶层 `DefaultHotSpareNodes`）<br>`internal/controller/{workspace_queue,cohort_controller,resourcepool_controller}.go`（仍直接读顶层 `DefaultHotSpareNodes`） | 1) 立即从 `config/samples/workspace_v1alpha1_workspace.yaml:54` 和所有文档主示例中移除 `trashRetention`；<br>2) 将控制器内全部 `cfg.DefaultHotSpareNodes` 调用点统一切换至 `cfg.Compute.DefaultHotSpareNodes`（保留反序列化兼容并在 `ParseStrict` 告警，规划 `v0.27` 移除）；<br>3) `SandboxNamespace` 补齐 DNS 校验并标注 `v0.27` 移除；`trashRetention` 与 `TemplateSyncPolicy` 列入 `v1alpha2` 移除清单 |
+| **LEG-07** | **历史迁移垫片与旧命名收敛** | `values.yaml:293-294, 446-450, 585`（`rbac.platformClient.accountsNamespace`、`legacyWorkspaceLabelBinding`、`adoptLegacySecret`）<br>`_helpers.tpl:370-371, 489-495`（`devboxHardeningActions`）<br>`pkg/naming/naming.go:223-230, 263, 471-478`（`imgbuild` 迁移常量、已废弃 `wsn-` `NamespaceAccountName`）<br>`charts/workspace/templates/rbac/workspace-{admin,edit,view}.yaml`（旧 `project-member-*` & `aggregate-to-member`）<br>`workspace_webhook.go:42`（`applied-template-defaults`）<br>`cmd/main.go:243`（未文档化 `--mode=controllers` 别名） | 1) 立即删除无外部契约依赖的 `devboxHardeningActions` 死回退、`--mode=controllers` 隐式别名、以及从未被写入的 `NamespaceAccountName`（`wsn-`）探针；<br>2) `rbac.platformClient.accountsNamespace`、`legacyWorkspaceLabelBinding`、`adoptLegacySecret`（修复 BUG-08 后）、`project-member-*` 统一登记在 `docs/deployment.md` 废弃时间表，在 Helm `NOTES.txt` 渲染期对启用废弃项输出显式 deprecation warning |
+| **LEG-08** | **核心代码残留兄弟项目硬编码清理** | `internal/webhook/pod_webhook.go:69-71, 109-113`（`devbox.scclabs.dev/`、`docker.nri.scclabs.dev/`、`resview.nri.scclabs.dev/`、`overlay.nri.scclabs.dev/`）<br>`security_guards.go:40, 47`（`devbox-system:`）<br>`_helpers.tpl:610, 789, 803` & `configmap-platform.yaml:30`（`imgbuild`/`workspace-jfs-mask`/`shared-juice`）<br>`presets/scclabs-ecosystem-values.yaml:33-85`（冗余重复配置块） | 1) 将 NRI/DevBox 前缀完全收口到对应 `integrations.{devbox,overlayNRI}` 配置分支，默认零耦合时不再由 Go 核心硬编码；<br>2) 清理 `presets/scclabs-ecosystem-values.yaml` 中与 `configmap-platform.yaml` 自动合并逻辑重复的 `reservedSecretNames`/`reservedSecretPrefixes`/`exemptNamespaceSuffixes` 块（在修复 `protectedManagedBy` 自动同步后一并去重） |
+| **LEG-09** | **孤立漂移的 Kustomize `config/rbac/` 清理与收口** | `config/rbac/*.yaml`（17 个文件，硬编码 `namespace: system`、`workspace_roles.yaml` 严重漂移、`workspace_admin_role.yaml` 与 `workspace_editor_role.yaml` 规则 100% 重复、`resourcepool_*_role.yaml` 无 Helm 对应） | 明确项目部署唯一真相源为 Helm Chart（`config/default`/`config/manager` 早已删除）：<br>1) `config/rbac/role.yaml` 仅作为 `controller-gen` RBAC 产物保留并与 Helm `manager-role.yaml` 纳入 CI 自动比对门禁；<br>2) 清理已失效且漂移的 `config/rbac/workspace_roles.yaml`、损坏的 `namespace: system` 绑定及重复的 `workspace_editor_role.yaml`（或在 Helm `rbac.helpers` 合并去重并同步对齐） |
+| **LEG-10** | **零生产调用 Go 导出符号与测试遗留包装器（18 处）** | `api/v1alpha1/workspace_types.go:361`（`DeletionRetain` 可改为控制器内使用或保留常量）<br>`pkg/platform/validate.go:212-214`（`ValidateSharedSecretSource`）<br>`pkg/access/rotate.go:66`（`NonBlocking`）、`pkg/access/grant.go:269`（无用 `_ string` 形参）<br>`pkg/instancetype/instancetype.go:24, 166, 406, 660, 870, 881, 987`（7 个旧导出函数/变量）<br>`internal/integration/kueue/kueue.go:261, 362, 559, 567, 623, 679`（6 个测试专用包装器）<br>`internal/integration/harbor/client.go:86-89, 220`（重复 `NewClientWithOptions`）<br>`internal/controller/controllers.go:165-185`（旧 `BuildManagerCacheOptions`）、`resourcepool_controller.go:770`、`node_accounting.go:396, 418`<br>`internal/metrics/metrics.go:289, 372`（`IsCompactCardinality`、重复 `ExpiredStage*`）<br>`internal/resourcepool/resourcepool.go:191`（`SameTaint`）<br>`internal/cli/ws/kube.go:104-107, 128-137, 201-257`、`dryrun.go:286-288`、`service.go:62`（`phasePending`） | 将对应单测迁移至主函数调用后，**全部删除**零生产调用的内部包装器与死代码（`pkg/` 公开导出的 7 个旧函数可先审慎评估外部 Go 调用方，无外部消费者则统一清理，有则标记 `// Deprecated:`） |
+| **LEG-11** | **Helm 死模板宏、死变量与冗余规则** | `charts/workspace/templates/_helpers.tpl:30-32`（`workspace.namespaceName`）、`810-813`（`workspace.reservedSecretNamesCEL`）、`921-936`（`workspace.gpuVendorResourceNamesCEL`）<br>`rbac/workspace-platform-roles.yaml:8-10`（`$managersPrefixCEL`、`$legacySA`、`$legacySACEL`）<br>`admission/hardening-policy.yaml:96`（冗余内层 `if`）<br>`admission/tenant-policy.yaml:209-218`（`webhook.enabled=false` 时无用编译的 `hasCNIGranted`/`hasMIGGranted`）<br>`rbac/manager-role.yaml:552-594`（与集群只读重复的 `source-secrets-reader` 条件）、`workspace-admin.yaml:43-48`（重复的 `pods: [delete]`） | 全部立即删除或加条件门控，消除模板死分支与无谓 CEL 编译开销 |
+| **LEG-12** | **Webhook 重复 RBAC 注解、死逻辑与错位注释** | `internal/webhook/pod_webhook.go:57-65` vs `1441-1449`（完全重复的 `+kubebuilder:rbac` 块，且均漏 `devbox.scclabs.dev/devboxes`）<br>`pod_webhook.go:2446`（无用参数 `_ *map[string]string`）、`2215-2217`（不可达分支）、`828`（过时 2s TTL 注释）<br>`workload_webhook.go:597`（无用参数 `_ string`）、`1132-1136`（错位 doc comment 与过时 `default-job-ttl` 标签描述）<br>`workload_adapters.go:521`、`adapter_devbox.go:406`、`adapter_trainjob.go:577`（拆分残留错位段落注释） | 删除重复块并补齐缺失的 `devboxes` RBAC 注解（重跑 `make manifests`）、删除无用参数与不可达分支、修正全部错位/过期注释 |
+| **LEG-13** | **代码内局部死检查与冗余语句** | `pkg/platform/validate.go:444-452`（遍历 Go `map` 时的死重复键检查）<br>`internal/capacity/capacity.go:560-562`（死零值分支）<br>`internal/resourcepool/resourcepool.go:213`（冗余 `qc == "Spot" \|\| EqualFold`）<br>`pkg/naming/naming.go:285-332`（被表格截断的 `SanitizeName` 注释）<br>`internal/controller/workload_accounting_controller.go:155`（错放的 `workloadpriorityclasses` RBAC 注解） | 全部立即清理并把 `workloadpriorityclasses` RBAC 注解归位至 `cohort_controller.go` |
+| **LEG-14** | **项目元信息、脚手架与构建工具残留** | `PROJECT:17, 33`（无控制器的 `InstanceType`/`WorkspaceTemplate` 错标 `controller: true`）<br>`Makefile:67, 149-153`（过期 `tests/e2e` TODO、`Dockerfile.cross` 多余 `awk` 改写、与 CI 不一致的 `s390x`/`ppc64le` 默认架构）<br>`test/utils/utils.go:178`（0 调用 kubebuilder 脚手架 `UncommentCode`） | 修正 `PROJECT` 标记、精简 `Makefile`、删除死脚手架函数 `UncommentCode` |
 
 ---
 
-### 6.3 支撑规模提升 10,000x：三分单集群（50k）+ 无中心 Cell 自治联邦（1,000,000+）
+## 5. 实现、接口、Helm Chart、CLI 与文档强一致性方案（CON-01 ~ CON-18）
+
+### 5.1 CRD 接口 Schema / CEL / Go 公共契约 ↔ 实现一致性（CON-01 ~ CON-06）
+
+| 编号 | 精确位置 | 当前矛盾 | 统一对齐动作 |
+| :--- | :--- | :--- | :--- |
+| **CON-01** | `api/v1alpha1/workspace_types.go:217` vs `internal/capacity/capacity.go` | `WorkspaceComputeSpec` CEL 仅在 3 个子结构全存在且均为 `enabled: false` 时拒绝；省略 `reserved` + 关闭 `ondemand`/`spot` 可过 CRD 准入并在协调期异步失败 `ErrNoQueuesEnabled` | 加强 `WorkspaceComputeSpec` CEL：精确校验至少一个队列有效启用（`reserved` 显式启用且非空配额，或 `ondemand` 未显式禁用，或 `spot` 显式启用），与 `capacity.BuildWorkspaceQueues` 语义一致 |
+| **CON-02** | `api/v1alpha1/workspace_types.go:413-432` vs `internal/integration/harbor/policies.go:268-328` | `WorkspaceTagRetentionPolicy` 允许 `keepLastCount` 与 `keepDays` 均为空且不验 `schedule` cron 格式；运行时会静默删除现有策略或被 Harbor HTTP 拒绝 | 增加 CEL 校验：`has(self.keepLastCount) || has(self.keepDays)` 且 `schedule` 符合 6 段 Harbor Cron 正则 |
+| **CON-03** | `api/v1alpha1/resourcepool_types.go:42-68, 127` vs `pkg/platform/config.go:464`、`validate.go:164` | 1) `UnhealthyNodeConditions` 使用单一 `+listMapKey=type`，无法为同一 `type` 配多个 `reason`/`status`（而 `pkg/platform` 允许）；2) `TopologyLevels` CEL 仅禁空格，未像 `platform.validate` 一样用 `IsQualifiedName` 禁 `\t`/`\n`/非法字符 | 1) 统一文档说明（或评估 `v1alpha2` 取消单键限制）；<br>2) 加固 `TopologyLevels` CEL 正则校验合法 Kubernetes 标签键格式 |
+| **CON-04** | `api/v1alpha1/workspace_types.go:598-630` vs `workspacetemplate_types.go:52-79` | `WorkspaceTemplateDefaults` 对 `StoragePools`/`ResourcePools` 限 `MaxItems=64` 而 `WorkspaceSpec` 未限；注释 `WorkspaceSpec.ResourcePools` 写“空允许所有池”（实则排除带污点隔离池）；`MaxGPUs` 注释仅提 `nvidia.com/gpu`（实则覆盖所有 `gpu.resourceNames`）；`Status.{ClusterQueue,LocalQueue}` 注释仍写旧 `<ns>-ondemand`；`Spec.Suspend` 注释仍写旧 ClusterQueue `stopPolicy`（#72 已改共享队列用 `LocalQueue.spec.stopPolicy`） | 同步补齐 `WorkspaceSpec` `MaxItems=64`（重新生成 CRD 并同步至 Chart），并逐条修正 `api/v1alpha1/*_types.go` Go Doc 注释与真实实现一致 |
+| **CON-05** | `pkg/platform/config.go:122-128, 361` vs `config.go:1101-1136`、`validate.go:652-655`、`_helpers.tpl:757` | 1) `InstanceTypeRDMA.AllowedAnnotationPrefixes` 注释称“空允许任意非保留 CNI/IPAM 注解”，实际只允许 4 个硬编码前缀且漏了 Helm 默认的 `v1.multus-cni.io/`；2) `Network.DeniedNodePorts` 注释称“仅在 `NodeCIDRs` 非空时默认”，实际 `validate.go:652` 无条件填默认值（使 `workspace_network.go:123` 永不可达）；3) `IntranetCIDRs[].Except` 与 `Ingress.{CIDRs,Namespace}` 在原生 NP 中被忽略仅在 Cilium 生效 | 1) 将 `v1.multus-cni.io/` 纳入 `defaultAllowedRDMAAnnotationPrefixes` 并使注释与实现精确一致；<br>2) 修复 `DeniedNodePorts` 与 `IntranetCIDRs[].Except` 的原生 NP 支持或明确注释与引擎行为一致 |
+| **CON-06** | `cmd/main.go:111` vs `internal/controller/controllers.go:87-88`；`pkg/access/grant.go:177, 346-427` | 1) `cmd/main.go` 默认 `--metrics-cardinality=compact`，但 `ParseMetricsCardinality("")` 返回 `full`（传空串会静默升级基数爆炸）；2) `pkg/access.Grant()` 拒绝修改已有 SA 角色却静默覆盖已有 User/Group 角色，语义不对称 | 1) `ParseMetricsCardinality("")` 改为返回 `MetricsCardinalityCompact` 与默认 flag 一致；<br>2) 统一 `pkg/access.Grant()` 对已存在 SA 与 User/Group 的角色变更行为（默认要求显式 `set-role` 或统一支持幂等覆盖并在文档明示） |
+
+---
+
+### 5.2 Webhook ↔ VAP ↔ `configmap-platform.yaml` ↔ RBAC 四方一致对齐（CON-07 ~ CON-12）
+
+| 编号 | 对齐领域 | 当前失配点 | 统一对齐方案 |
+| :--- | :--- | :--- | :--- |
+| **CON-07** | **队列与 PriorityClass（`#74`/`#75`）** | 1) `workload-queue-policy.yaml:262` 仅绑 `kueue-managed=true`（漏 `queue-managed=true`），与 `tenant-policy`/`devbox-policy`/`pod_webhook` 不一致；2) `tenant-policy.yaml:494-499` 未禁止 `reserved`/`ondemand` 队列使用 `ws-spot`，`workload-queue-policy.yaml:159-260` 仅检查 `spot` 队列（允许非 spot 队列填 `system-*` 或 `ws-spot`）；3) `Workspace.spec.compute.allowedPriorityClasses` 仅 Webhook 校验、VAP 完全不校验；4) `pod_webhook.go:1967-1969` 优先信可能过期的 NS 标签 `instance-type-policy` 而非刚查到的 `Workspace.spec.compute.instanceTypePolicy` | 1) `workload-queue-policy` 同步匹配 `queue-managed=true` 与 `kueue-managed=true`；<br>2) `tenant-policy` 与 `workload-queue-policy` 补齐：禁止 `reserved`/`ondemand` 使用 `ws-spot`，禁止所有队列使用 `system-*`，并封堵 `UPDATE` 同时改队列并清空 `kueue.x-k8s.io/priority-class`；<br>3) 在 Namespace 上同步渲染允许的 PriorityClass 注解（或在文档明确 `allowedPriorityClasses` 要求开启 Webhook 并由 `doctor` 提示）；<br>4) `lookupNamespaceAdmission` 优先采用 `Workspace.spec.compute.instanceTypePolicy` |
+| **CON-08** | **DevBox VAP ↔ `adapter_devbox.go`** | `devbox-policy.yaml:266-291` 相对 `adapter_devbox.go:181-368` 缺失 `hostUsers=false`、顶层 `privileged`、`runtimeClassName`、`extraPorts`/`access.ports` `hostPort`、`access.ports[].auth.secretRef`、`podSecurityContext`、`securityContext`（capabilities/procMount/seccomp/appArmor/seLinux）、卷类型白名单和 `emptyDir.Memory` `sizeLimit` 检查；且 `L121` 放行 Strict 模式 UPDATE 修改既有 `spec.resources` | 同步补齐 `devbox-policy.yaml` 全字段 CEL 规则与 `oldObject.spec.resources == object.spec.resources` 锁，确保关闭 Webhook 时 VAP 纵深防御等价 |
+| **CON-09** | **`TrainJob`、`TrainingRuntime`、`Sandbox` 覆盖闭环** | 1) `TrainJob.spec.runtimePatches` 在 `adapter_trainjob.go` 漏 `imagePullSecrets`、在 `workload_webhook.go` 漏池容忍/受保护元数据保留、在 `crd-workload-policy`/`workload-queue-policy` 漏覆盖；2) `integration-roles.yaml` 赋予租户 CRUD `TrainingRuntime` 与 `Sandbox`/`SandboxTemplate`，但 `TrainingRuntime` 在 `workload_adapters.go:216` 使用 `extractNoTemplates`（却被 `workload_webhook.go:1402` 打上 `defaultInstanceType` 标签），`Sandbox`/`SandboxTemplate` 缺失全套 VAP/Webhook/RBAC 覆盖 | 1) 补齐 `TrainJob.spec.runtimePatches` 在 Webhook 与 VAP 的全链路校验；<br>2) 若 `TrainingRuntime` 需开放给租户，补齐嵌入式 JobSet/PodTemplate 提取与 `crd-workload-policy`（否则将 `integration-roles.yaml` 对 `TrainingRuntime` 收窄为只读 catalog 角色）；<br>3) 补齐 `Sandbox`/`SandboxTemplate` 的 `crd-workload-policy`/`workload-queue-policy`/`$parentWorkloadKinds`/Webhook RBAC |
+| **CON-10** | **`configmap-platform.yaml` ↔ VAP 策略单一真相源** | `configmap-platform.yaml` 自动合并了 `reservedSecretNames`/`reservedSecretPrefixes`/`exemptNamespaceSuffixes`/`trustedControllerNamespaces`，却**漏同步 `security.protectedManagedBy`**（致 `devbox`/`imgbuild` Secret 在 Webhook 漏保护）和 **`gateway.scclabs.dev/`** 到 `protectedMetadataPrefixes`；且 `exemptNamespaceSuffixes` 在 VAP 无条件跳过、在 Webhook 仅在无 `instance-type-policy` 标签时跳过 | 在 `configmap-platform.yaml` 补齐 `security.protectedManagedBy` 与 `gateway.scclabs.dev/`（当 `integrations.gatewayAPI.enabled=true`）的自动合并；在 `MutatingWebhookConfiguration` 或 `pod_webhook.go:1900` 统一 `exemptNamespaceSuffixes` 豁免语义 |
+| **CON-11** | **`config/rbac/role.yaml` ↔ Helm `manager-role.yaml` ↔ 实际 API 调用** | `config/rbac/role.yaml` 缺 `devbox.scclabs.dev/devboxes` 和 `serviceaccounts: delete`，却多了默认全集群 `secrets` CRUD 和无用 `priorityclasses: patch`；`workload_accounting_controller.go:155` 错标 `workloadpriorityclasses` CRUD | 补全并纠偏所有 `+kubebuilder:rbac` markers，执行 `make manifests` 重新生成 `config/rbac/role.yaml`，使之与 Helm 全量启用模式权限集合 100% 一致 |
+| **CON-12** | **Network `egressProfiles` 在 `DenyAll` / `AllowAll` 语义对齐** | `DenyAll` 下配置 `egressProfiles` 仍被 `workspace_lifecycle.go:456` 打 `LabelEgressProxyProfile` 并由 `workspace_network.go:247` 报 `DegradedNoCilium`；CRD CEL 也未禁止 `DenyAll` 与 `egressProfiles` 并存 | 在 CRD CEL 明确禁止 `egressMode == 'DenyAll'` 时设置 `egressProfiles`（或控制器在 `DenyAll` 下忽略 `egressProfiles` 不打代理标签、不降级告警），使 CRD、控制器与文档三方一致 |
+
+---
+
+### 5.3 全套文档漂移拉齐清单（CON-13 ~ CON-18）
+
+| 编号 | 文档精确位置 | 当前错误 / 过时描述 | 修正内容（对齐 `49afcd9+` 实现） |
+| :--- | :--- | :--- | :--- |
+| **CON-13** | `docs/crd.md:19, 124, 190, 200-212, 230, 240-275`、`README.md:12`、`docs/architecture.md:10` | 1) `spec.registry` 虚构 `public: false`、`tagRetention.keepLastPushed`、`schedule: Weekly`、`immutableTags`（真实字段：`keepLastCount`/`keepDays`/`excludeTagPattern`/Harbor 6 段 cron `schedule`/`immutableTagPatterns`，漏 `attachToDefaultSA`）；2) `status.registry` 漏 `ociPrefix`/`publicOciPrefix`；3) `spec.suspend` 未说明 `#72` 共享弹性队列改为就地设置 `LocalQueue.spec.stopPolicy`；4) `rdma.mode` 漏说明 `annotations` 非空时自动切 `Multus`；5) `network` 保留 NS 禁令漏写 `ingressAllowNamespaces`；6) 漏文档化 `WorkspaceTemplate.spec.defaults.registry` | 逐字按 `api/v1alpha1/*_types.go` 重写 `docs/crd.md` 的 `Workspace.spec.registry`、`status.registry`、`spec.suspend`、`InstanceType.spec.rdma`、`WorkspaceNetworkSpec` 与 `WorkspaceTemplate` 章节，并同步更新 `README.md`/`docs/architecture.md` 摘要 |
+| **CON-14** | `docs/deployment.md:86, 88, 162, 228, 246, 269`、`README.md:20`、`docs/operations.md:112` | 1) `docs/deployment.md:246` 将 `gpu.vendorRules` 写成无效字段 `(resourceName/modelLabels/runtimeClassName)`（复制触发 `ParseStrict` 失败！真实为 `resourcePrefix`/`migResourcePrefix`/`runtimeClassName`/`voidIsolationEnvs`/`forbiddenEnvKeys`）；2) `docs/deployment.md:228` 错写共享队列名 `ws-shared-*`（实际 `shared-*`）；3) `docs/deployment.md:86`、`README.md:20`、`docs/operations.md:112` 漏提 `registry.enabled=true` 也会开启集群级 Secret 写权限；4) `docs/deployment.md:162` 漏提 `devboxtemplates` 聚合到 `workspace-catalog-viewer`；5) `docs/deployment.md:269` 漏 `network.engine: auto` 默认值 | 全部修正并确保 `docs/deployment.md` 中完整 `workspace-platform` YAML 示例直接通过 `platform.ParseStrict` 单测/门禁校验 |
+| **CON-15** | `docs/architecture.md:9, 27, 31-33, 46, 52-55, 112, 121-122`、`internal/controller/workspace_queue.go:215` | 1) 5 处错写共享队列前缀 `ws-shared-*`（实际 `shared-*`）；2) 将发布 `ConfigMap/workspace-hardware-catalog` 错归于 `HardwareCatalogSyncReconciler`（实际由 `CohortProjectionReconciler` 发布、`HardwareCatalogSyncReconciler` 仅在分片读取）；3) 将 PriorityClass 自愈错归于 `NodeHardwareProbeReconciler`；4) 漏写 `CohortProjectionReconciler` 在 `--mode=workspace-shard` 下即使 `shardID==0` 也不启动，且负责 `#74` `WorkloadPriorityClass` 自愈 | 全面校正 `docs/architecture.md` 的控制器职责分工表、架构图与共享队列命名，同步清理 `workspace_queue.go:215` 过时注释 |
+| **CON-16** | `docs/security.md:7-20, 58-59, 88-90, 105-146`、`docs/operations.md:5, 92, 131-143` | 1) 漏文档化 `#75` Webhook 对禁用 `kueue.x-k8s.io/queue-name` 的准入拒绝；2) `docs/operations.md:5` 与 `values.yaml:118` 声称 `summary` 模式移除全部 per-workspace 标签（修复 BUG-19 后如实说明：常态健康租户零 per-workspace 序列，异常/过期/暂停租户保留点名告警）；3) CLI 文档漏 `kubectl ws audit --format yaml`、`kubectl ws platform kubeconfig <name>`、`suspend/resume -n <ns>`、无参 `kubectl ws status` 列表能力；4) 同步说明 `allowedPriorityClasses` 对 Webhook 的依赖关系 | 完整补齐 `docs/security.md` 与 `docs/operations.md`，并纳入 CLI 命令/格式一致性门禁 |
+| **CON-17** | `charts/workspace/values.yaml:51, 118, 120, 410`、`docs/development.md:41-60` | 1) `values.yaml:120` 注释写 `status.nodes`（实际 `status.nodeSlots`）；2) `values.yaml:51` 注释仍把 PriorityClass 归给 `resourcePool.enabled`；3) `values.yaml:410` 注释称默认 VAP 保护 `gateway.scclabs.dev/*`（实际需开 `integrations.gatewayAPI.enabled=true`）；4) `docs/development.md` 同步更新 `make test` `-race` 与 `release.yml` 行为说明 | 修正全部过时注释与开发文档 |
+| **CON-18** | `hack/verify-consistency.sh`（当前 14 项 → 升级为 **20 项 CI 强阻断门禁**） | 现有 14 项门禁存在 §1.1 所述 6 大盲区 | 在保留原 14 项并加固门禁 10–14 基础上，新增 6 项机器强门禁（见 §5.4） |
+
+---
+
+### 5.4 升级 `hack/verify-consistency.sh` 至 20 项 CI 强阻断门禁
+
+在现有 14 项基础上，加固原 10–14 并新增 15–20：
+
+- **加固 Gate 10（Flags 双向三方对齐）**：同时核对 `cmd/main.go` ⇄ `charts/workspace/templates/{manager/manager,manager/global-deployment,webhook/deployment}.yaml` ⇄ `docs/deployment.md`，双向捕获文档残留旧 flag 与模板错传/漏传 flag。
+- **加固 Gate 11（`docs/deployment.md` 配置块真实 `ParseStrict`）**：通过 Go helper 提取 `docs/deployment.md` 内 `config.yaml` 代码块与全部渲染后 `configmap-platform.yaml`，全部喂给 **`platform.ParseStrict`**（彻底杜绝 `vendorRules[].resourceName` 或拼错键名再次进入文档或 Chart）。
+- **加固 Gate 12（CRD Spec/Status/Condition 全量覆盖）**：从 `api/v1alpha1/*_types.go` 及 `pkg/naming/naming.go` 提取全部 `Condition*` 常量及关键结构体 JSON 字段，核验 `docs/crd.md` 无虚构字段（彻底杜绝 `registry.public`/`keepLastPushed`/`immutableTags` 类漂移）。
+- **加固 Gate 13（RBAC 双源 Diff + 全模式最小权限断言）**：1) 机器比对 `config/rbac/role.yaml` 与 Helm 全量启用模式 `manager-role.yaml`；2) 校验 `manager.mode=webhook`（所有渲染的 Role/ClusterRole/RoleBinding，含 `accounts-cleaner` 与 `leader-election`）**零写动词**；3) 校验 `webhook-rbac.yaml` **零集群级 `secrets` `list`/`watch` 权限**；4) 校验 `manager.mode=global` 无租户写权限。
+- **加固 Gate 14（Helm 渲染矩阵校验）**：除 14 套正常 profile 外，叠加验证 **null Values 块不 Panic**、**`gpu.vendorRules` 渲染出有效 CEL**、以及 **非法组合必 `fail`**（含 `mode=global`/`workspace-shard` + `webhook.enabled=true` + `dedicated=false`）。
+- **【新增 Gate 15】VAP 注解/标签常量机器对齐**：正则提取 `charts/workspace/templates/{admission,rbac,webhook}/*.yaml` 中全部 `workspace.scclabs.dev/*` 与 `security.workspace.scclabs.dev/*` 字面量，强制校验每个键均在 `pkg/naming/naming.go` 或允许白名单中精确存在（直接永久杜绝 `frozen-roleref` 拼写类提权漏洞！）。
+- **【新增 Gate 16】Helm 渲染后全量 VAP CEL 编译校验**：调用 `k8s.io/apiserver/pkg/admission/plugin/policy/validating` 编译所有渲染后的 VAP（默认模式 + 全集成模式 + 自定义 `vendorRules` 模式），确保 0 CEL 语法/类型错误。
+- **【新增 Gate 17】Webhook → VAP 串联一致性门禁**：在 `test/chart` / `internal/controller` 中把典型 `WorkspaceMutator`（带 `templateRef`）与 `PodMutator`（NVIDIA/AMD/昇腾 0-GPU、RDMA、DevBox）的真实输出直接喂给渲染后 VAP，确保 0 死锁、0 互拒。
+- **【新增 Gate 18】CLI 子命令与参数文档对齐**：扫描 `internal/cli/ws/cmd.go` 注册的子命令与 `--format` 选项，与 `docs/security.md`/`docs/operations.md` 双向比对。
+- **【新增 Gate 19】Go 死代码 / 废弃项守护**：禁止 `SharedSecretCache`、`ws-shared-`、`frozen-roleref`、`vendorRules[].resourceName`、`trashRetention`（在 `config/samples/` 中）回流。
+- **【新增 Gate 20】工作树生成物与供应链锁校验**：校验 `make manifests generate` 后 `git status --porcelain` 为空；校验 `.custom-gcl.yml` 不含 `version: latest`；校验 `Dockerfile` / `.ko.yaml` 镜像规范。
+
+---
+
+## 6. 分阶段实施路线图（Wave 0 – Wave 5）与量化验收标准
 
 ```mermaid
 flowchart LR
-    subgraph Fed["无中心多 Cell 自治联邦 (100 ~ 200+ Cells · 1,000,000+ Workspaces)"]
-        Router["无状态租户路由 / GitOps 分发层<br/>(零跨集群共享数据库 · 零中心全局锁)"]
-    end
-
-    subgraph Cell["单个自治 K8s Cell (10,000 ~ 50,000 Workspaces / 10,000 Nodes / 500,000 Pods)"]
-        WH["workspace-webhook Deployment<br/>(--mode=webhook · 只读 SA · HPA 2~32)<br/>50,000+ Pod/s · <5µs 纯内存准入"]
-        GL["workspace-global Deployment<br/>(--mode=global · 2 副本 HA LeaderElect)<br/>ClusterTopologyIndex + 64分片 Accounting<br/>发布 <20KB HardwareCatalog CM"]
-        SH["workspace-shard StatefulSet<br/>(--mode=workspace-shard · 1~64 同构分片)<br/>每片严格 1/S 缓存 · 0 Node Watch · 无 Lease 抖动"]
-        REG["workspace-registry (可选异步工作池)<br/>限流 + 熔断 + 抖动轮换 · 0 阻塞核心协调"]
-        GL -.->|"<20KB Catalog CM"| SH
-    end
-
-    Router --> Cell
-```
-
-### 6.4 优化前后量化对比总表（以 `5ef5696` 实测值为基线）
-
-| 核心性能 / 资源 / 规模指标 | `5ef5696` 实测现状 | 优化后目标值 | 改善倍数 |
-| :--- | ---: | ---: | ---: |
-| **千 Pod 并发（含 Secret/Pending PVC/RDMA）准入 P99 延迟** | `5,000–20,000 ms`（`MetadataReader`/PVC/RS 穿透 + 锁竞争） | **`< 0.5 ms`**（本地核心 `< 5 µs`，`singleflight` 合并） | **`> 10,000x – 40,000x`** |
-| **峰值 Pod 准入吞吐量** | `~50–200 Pod/s`（受穿透 RTT 与单分片互斥锁制约） | **`50,000+ Pod/s`**（独立 Webhook HPA + 无锁读缓存） | **`> 250x – 1,000x`** |
-| **单 Workspace 稳态/单字段改动非目标阶段协调耗时** | `70.6 µs` + 无缓存 RTT（`2–5 ms`）/ Harbor（`200–5,000 ms`） | **`~40 ns`、`0 B`、`0 allocs`**（`dirtyStages` + 摘要短路） | **`> 14,000x – 50,000x`** |
-| **`ResourcePool` Pod 事件处理 & 10k 节点协调开销** | Informer 线程同步 `Get+List(P)+Unmarshal`；$O(P\times N)$ DeepCopy | **O(1) 内存查找 `~50 ns`**；$O(N_{\text{pool}})$ 零 DeepCopy | **`> 10,000x`** |
-| **`CohortProjection` 10k–100k 租户共享队列推导** | `6.55 ms / 13.12 MB`（10k）；`65 ms / 130 MB`（100k） | **`< 50 µs / 0 B`**（增量索引与引用计数） | **`> 130x – 1,300x`** |
-| **Harbor 409 Robot 查找与稳态策略同步开销** | 最多 `100` 页全表 `ILIKE` 扫描 + 每次 3 GET + 2 无条件 PUT | **`1` 次 O(1) ID 删除 + 稳态 `0` HTTP 请求** | **`> 100x – ∞`** |
-| **64 分片下 Shard 0 内存占用（50k WS / 10k Nodes / 200k Pods）** | `~1.5–2.5 GiB`（`512Mi` 必 OOM） | **`workspace-shard-0` `< 150 MiB`**（全同构 1/S + 0 Node Watch） | **单分片租户边际降 `> 1,000x`** |
-| **50k–100k 租户活跃 Prometheus 时间序列数** | `~200k–750k` 条 + Shard 0 永久泄漏 98.4% 已删序列 | **`< 5,000` 条（`summary`）/ `< 25,000`（`compact`）且 0 泄漏** | **`> 30x – 150x`（高基数降 `10^3x`）** |
-| **可靠支撑活跃 Workspace 规模** | 单实例 `~100–500`（受 Harbor 阻塞 & Shard 0 内存限制） | **单集群 `10,000–50,000`；多 Cell 联邦 `1,000,000+`** | **单集群 `100x`；体系 `10,000x`** |
-
----
-
-## 7. 实现、接口、Helm Chart、CLI 与文档强一致性方案
-
-### 7.1 `5ef5696` 全仓一致性漂移一次性拉齐表
-
-| # | 漂移领域 | 精确位置 | 当前矛盾 / 缺失事实 | 统一对齐动作 |
-| :---: | :--- | :--- | :--- | :--- |
-| 1 | **配置键错误（会导致 `ParseStrict` 失败）** | `docs/deployment.md:240` vs `pkg/platform/config.go:277` | 文档写 `network.globalEgressAllowNamespaces: []`，实际代码为 `network.globalIngressAllowNamespaces`，复制示例直接触发 `workspace_platform_config_valid=0`！ | 立即修正文档键名，并接入自动化 JSON 键对比门禁 |
-| 2 | **Harbor 集成全链路文档/Sample/CLI/指标空白** | `README.md`、`docs/{architecture,crd,deployment,operations,development}.md`、`config/samples/`、`internal/cli/ws/`、`pkg/metrics/` | `5ef5696` 新增的 `spec.registry`、`status.registry`、`ConditionRegistry (RegistryReady)`、11 个 `--harbor-*` 参数、`registry.*` Helm Values 在全部 7 篇文档、2 份 Sample、3 个 CLI 命令与 Prometheus 指标中完全空白，`docs/deployment.md:297` 仍声称镜像仓完全归 `imgbuild` | 随 Harbor 解耦方案同步补齐（或剥离后在独立扩展文档完整记录）所有 CRD 字段、Condition、Helm Values、Metrics/Alerts、Samples 与 `kubectl ws` 展示 |
-| 3 | **`--harbor-allow-insecure-http` 契约矛盾** | `cmd/main.go:171` vs `values.yaml:504-535` & `hack/verify-consistency.sh:199` | `cmd/main.go` 定义了该 flag，Helm 未暴露，一致性脚本却把 `harbor.allowInsecureHTTP` 列为禁止遗留词 | 移除生产二进制的 `--harbor-allow-insecure-http`（单测内部用 `NewClientWithOptions` 注入） |
-| 4 | **`config/rbac/role.yaml` 缺失 Webhook 权限** | `config/rbac/role.yaml:1-205` vs `charts/workspace/templates/rbac/manager-role.yaml:75-256,365` | 生成的 `role.yaml` 缺 `persistentvolumeclaims`、`apps/*`、`batch/jobs`、全部第三方 AI CRD 读权限及 `priorityclasses` `patch`，且 `clusterroles: bind` 缺 `resourceNames` | 补全 `internal/webhook/` 与 `workspace_controller.go` 的 `+kubebuilder:rbac` markers 后跑 `make manifests` 重新生成 |
-| 5 | **`QueuesProjected` Condition 状态写反** | `docs/deployment.md:8`、`docs/operations.md:135` vs `workspace_queue.go:94,143` | 文档写 `QueuesProjected=False (KueueNotInstalled/Disabled)`，代码实际置 `ConditionTrue` | 统一对齐文档与代码语义 |
-| 6 | **`reservedSecretNames` 与 `imagePullSecrets` 描述矛盾** | `docs/deployment.md:131`、`docs/security.md:85`、`docs/operations.md:131` vs `values.yaml:443-444`、`tenant-policy.yaml:300`、`security_guards.go:420` | 文档声称 `reservedSecretNames` 阻断 `imagePullSecrets`，代码刻意放行 `imagePullSecrets` 以支持拉取密钥 | 精确区分并文档化：`volumes`/`projected`/`env`/`envFrom` 禁止引用，而受控拉取密钥允许通过 `imagePullSecrets` 使用 |
-| 7 | **平台配置漏文档字段** | `docs/deployment.md:183-287` vs `pkg/platform/config.go` | 漏写 `security.{reservedSecretPrefixes,exemptNamespaceSuffixes}`、`gpu.vendorRules`、`instanceTypes.rdma.{allowedAnnotationPrefixes,forbiddenAnnotationKeys}`、`integrations.*` | 逐项补齐并由自动门禁长期锁定 |
-| 8 | **独立 Webhook 分片/指标配置缺失** | `charts/workspace/templates/webhook/deployment.yaml`、`docs/deployment.md:31-36` | 文档推荐的分片 + 独立 Webhook 拓扑缺少 `--shard-count`、`--webhook-kube-api-qps/burst`、Metrics Service 与 NetworkPolicy | 修复 Chart 模板并新增组合矩阵渲染单测 |
-| 9 | **`MXJob` 半成品残留 & `NOTES.txt` 虚假零耦合宣称** | `internal/webhook/{pod_webhook,workload_adapters}.go`、`charts/workspace/templates/NOTES.txt:17` | Go 中仍处理 `MXJob` 但 Chart 已全删；默认渲染仍含兄弟/第三方耦合项 | 移除 `MXJob`；完成 §4 彻底解耦后实至名归 |
-
-### 7.2 升级 `hack/verify-consistency.sh` 为 14 项 CI 强阻断门禁
-
-在现有 8 项检查基础上新增 **6 项深度一致性门禁**（共计 14 项）：
-
-1–8. 保留现有 8 项（CRD 镜像、Chart/CLI 版本、Prometheus 指标三方对齐、禁止遗留词、禁 `sort`、CLI/`pkg/access` 零 `controller-runtime`、4 份 Samples、默认渲染零耦合）；
-9. **【新增】Go 源码与 `pkg/` 边界门禁**：全仓 `*.go` 扫描禁止遗留 CRD 术语；强制校验 **`pkg/...` 任何公开包严禁 import `internal/...`**（杜绝 `pkg/capacity` 问题重演）；
-10. **【新增】Manager Flags ⇄ Chart Templates ⇄ `docs/deployment.md` 双向一致**：提取 `cmd/main.go` 全部 `flag.*` 校验 `manager.yaml`、`webhook/deployment.yaml`、`global.yaml` 与文档零漂移、零非法参数；
-11. **【新增】`workspace-platform` ConfigMap Schema ⇄ `docs/deployment.md` 100% 键对齐**：反射/AST 提取 `platform.Config` 全部 JSON/YAML 键，双向核对文档无错误键（直接捕获 `globalEgressAllowNamespaces` 这类致命拼写错！）且无漏写字段；
-12. **【新增】CRD Spec/Status/Condition ⇄ `docs/crd.md` 覆盖门禁**：从 `api/v1alpha1/*_types.go` 提取全部顶层字段与 `Condition*` 常量，确保 `docs/crd.md` 与 `config/samples/` 100% 同步；
-13. **【新增】RBAC 双源对齐门禁**：对比 `config/rbac/role.yaml` 与 Helm 全量模式 `manager-role.yaml` 的资源/动词/resourceNames 集合，同时断言默认模式与 `mode=webhook` 模式下**零集群级 `secrets` 写权限**；
-14. **【新增】极端部署矩阵 Helm 闭合校验**：自动渲染 14 种组合（默认零耦合、无 Kueue、`topology.splitControlPlane=true`（`global` + 4 分片 `StatefulSet` + 独立 `webhook` + HPA + Metrics + NetworkPolicy）、`registry.enabled=true`、`gatewayAPI` 缺域名必 `fail`、分片 + 非独立 Webhook 必 `fail` 等），验证所有 Service/Port/Secret/ServiceAccount/NetworkPolicy 引用 100% 闭合，且 `make manifests generate` 后 `git diff --exit-code` 洁净。
-
----
-
-## 8. 零 Bug 质量保障工程体系与 CI 门禁补齐
-
-> **关键发现**：当前仓库 `.github/workflows/` 仅有 `release.yml`，**缺失 PR 级 `ci.yml`**，且 `release.yml` 在发布容器镜像前既不运行 `go test -race` 也不运行 `golangci-lint`！
-
-### 8.1 新增 `.github/workflows/ci.yml` 与加固 `release.yml`
-- **`ci.yml`（PR & `main` 必过门禁）**：并行执行 `lint + verify-consistency + helm-lint`、`go test -race`（全量含 envtest 与 `test/chart`）、`fuzz-smoke`（每个 Fuzz 目标 15s）与 `bench-sanity`；
-- **加固 `release.yml`**：新增前置 `verify` job（跑完 `lint` + `go test -race` + `verify-consistency` + `helm-lint` + `test/chart`），`image`/`chart`/`cli` 全部 `needs: verify`，杜绝带 Bug 镜像提前发布。
-
-### 8.2 六层零缺陷防线
-
-| 防线层级 | 工具与测试矩阵 | 强制准出红线 |
-| :--- | :--- | :--- |
-| **L1 静态与一致性门禁** | `make manifests generate fmt vet lint helm-lint verify-consistency` | `golangci-lint`（`logcheck`、`depguard` 禁 `sort`、`errcheck`、`staticcheck`、`gosec`）**0 warning**；14 项一致性门禁全绿 |
-| **L2 并发竞态与边界单测** | `go test -race -count=1 ./...` | 100% 开启 `-race`；覆盖 Harbor 409/瞬断/轮换并发、SA 多 Secret 并发 Patch、`borrowLimitByFamily` 大小写、`cfg==nil`、`dedupRing` >10k/h 并发、`Metrics` 并发增删 |
-| **L3 生产同构 Cache / Sharding / Resharding envtest** | 在 envtest 挂载生产同款 `BuildManagerCacheOptions`、`BuildWebhookCacheOptions`（含 `ReaderFailOnMissingInformer: true`）、全部 Cache Transform 与多实例分片 | 回归验证：`2→4` 重分片零孤儿、分片 `ConfigMap`/`Secret`/`Namespace` 精确 1/S 隔离、`global` Catalog CM 同步、Webhook 零缓存缺失 Panic |
-| **L4 原生 CEL VAP & Webhook 攻防测试矩阵** | 使用 `k8s.io/apiserver/pkg/admission/plugin/policy/validating` 原生引擎评估全部渲染后 VAP | **SEC-01 ~ SEC-17 每项漏洞 100% 绑定攻防复现用例**（Finalizer+DELETE+UPDATE 绕过、伪造 `robot-prev-id`、Tier 1 关 `enforceSecurityPolicy`、`*-build` Workspace、5s PVC 负缓存投毒、伪造 `template-applied`、`XGBoostJob` Spot 提权、`DenyAll` 监控/网关探测、`OIDC` Tier 1 绕过等） |
-| **L5 Fuzz 模糊测试 + 零写/零 RTT 属性测试** | 1) Go Native Fuzzing：`FuzzJSONPatch`、`FuzzPlatformConfigParse`、`FuzzTemplateMerge`、`FuzzCSIMaskMountOrder`、`FuzzHarborRobotNaming`、`FuzzBorrowLimitLookup`；<br>2) Counting Client 拦截器验证二次稳态 `Reconcile` 与 Webhook 准入 | 1) 各 Fuzz 目标 ≥ $10^6$ 次变异 **0 panic**；<br>2) 二次稳态 `Reconcile` APIServer 写请求 **`== 0`**、无缓存 `apiReader` 读请求 **`== 0`**；常规 Pod 准入无缓存 `apiReader` 读请求 **`== 0`** |
-| **L6 10,000x 基准门禁与 `bz1-dev1` 集群 E2E** | 1) `benchstat` 对比（10k Nodes / 50k Workspaces / 200k Pods / 50k Workloads 模拟基准）；<br>2) 在开发集群 **`bz1-dev1`** 跑通全套 `make test-e2e`（含默认单实例、分片 + 独立 Webhook、Harbor 集成与升级回滚） | 阶段短路 `< 100 ns/op & 0 allocs`；Webhook 核心 `< 10 µs/op`；50k Workload 缓存 `< 25 MiB`；`bz1-dev1` E2E 100% 绿灯 |
-
----
-
-## 9. 分阶段实施路线图（Wave 0 – Wave 5）与量化验收总表
-
-```mermaid
-flowchart LR
-    W0["Wave 0<br/>安全漏洞清零<br/>SEC-01 ~ SEC-17"]
-    W1["Wave 1<br/>高危缺陷与竞态清零<br/>BUG-01 ~ BUG-20"]
-    W2["Wave 2<br/>极致外部解耦<br/>Harbor/兄弟/CNI/pkg收敛"]
-    W3["Wave 3<br/>架构简化 & 历史大清理<br/>净减 ≥2,000~5,500 LOC"]
-    W4["Wave 4<br/>10,000x 性能/资源/规模<br/>三分拓扑 + 零RTT + 增量索引"]
-    W5["Wave 5<br/>文档/Chart/CLI 全对齐<br/>14项门禁 + ci.yml + E2E"]
+    W0["Wave 0 · P0 止血<br/>Critical 安全与致命死锁/数据损坏<br/>SEC-01~02 · BUG-01~07"]
+    W1["Wave 1 · P1 核心安全<br/>High/Med 安全与 RBAC 最小权限<br/>SEC-03~22"]
+    W2["Wave 2 · P1 缺陷清零<br/>控制器/Harbor/Webhook/Helm/CLI Bug<br/>BUG-08~28"]
+    W3["Wave 3 · 历史清理<br/>旧设计/死代码/冗余双源大清理<br/>LEG-01~14"]
+    W4["Wave 4 · 强一致性<br/>API/VAP/文档对齐 + 20项门禁 + CI<br/>CON-01~18"]
+    W5["Wave 5 · 全量验收<br/>-race envtest + 串联攻防 + bz1-dev1 E2E"]
 
     W0 --> W1 --> W2 --> W3 --> W4 --> W5
 ```
 
-| 波次 | 核心交付内容 | 量化准出标准（Exit Criteria） |
-| :--- | :--- | :--- |
-| **Wave 0：安全与权限漏洞清零** | 修复 **SEC-01 ~ SEC-17** 全部漏洞：移除 10 个 VAP + 3 个 Webhook 的盲目 `not-deleting` 豁免改为仅 Finalizer 无变更豁免；Harbor Robot ID 上移 `Status` + 删除前 `GET` 归属核验 + 409 重读防劫持；`adopt-scope-policy` 锁死 `enforceSecurityPolicy`/`allowAdopt`/`template-applied` 且主体范围反转覆盖 OIDC/CI；`exemptNamespaceSuffixes` 透传 ConfigMap；废除 CSI 掩码无 UID `boundKey` + 静态 PV Fail-Closed；独立 Webhook 专属只读 SA；补齐 `XGBoostJob` 拼写/第三方负载/DevBox/S1/AMD+昇腾 VAP；修复 `DenyAll` 出站与原生 NetPol `Allowlist` 私网扣除；补齐 `config/rbac/role.yaml` `resourceNames` 与独立 NS 过期巡检 | 17 项攻防用例 + 原生 CEL 评估 100% 通过；独立 Webhook SA 零写权限；默认模式零集群级 Secret 写权限 |
-| **Wave 1：程序 Bug 与并发竞态清零** | 修复 **BUG-01 ~ BUG-20**：Harbor 新建打标失败落盘 `ProjectID`、轮换时序重排、`storageQuota` CEL、`tagRetention` 删除与精确匹配；`ShardRebalancer` 解决重分片孤儿；Helm 强制分片 Webhook 独立化并补齐 `--shard-count`/Metrics/NetworkPolicy；`SA/default` 合并单次原子重试 Patch；`WorkloadAccounting` 1 分钟分桶 + `global` 回收指标；`mergeRegistry` 三态修复；`borrowLimitByFamily` 归一化；修复 `cfg==nil` Panic、共享阶段短路、Pod 防抖、`Cohort` `ClusterQueue` Watch、`CronJob` `jobTemplate.metadata` 与 7 项 CLI Bug | `go test -race ./...` 100% 绿灯；6 个 Fuzz 目标各 $10^6$ 次 0 panic；`kubectl ws` 全部子命令单测通过 |
-| **Wave 2：极致外部解耦** | 抽离 Harbor 为独立异步 `WorkspaceRegistryReconciler`（去 `imgbuild-registry-pull` 默认硬编码、核心零 Secret 写权限）；清零 `build-for`/`devbox-commit-`/`workspace-jfs-mask`/`gateway.scclabs.dev/*`/Spiderpool CRD CEL 硬编码；Cilium/Multus RBAC 按需授权；移除 `MXJob` 并表驱动收敛第三方 AI 负载适配器；将 `pkg/{capacity,harbor,metrics,template,resourcepool}` 迁入 `internal/` | 默认 `helm template` 与核心 Go 源码 **0 兄弟项目与第三方字面量**；`pkg/...` **0 导入 `internal/...`**；`kubectl-ws`/`pkg/access` **0 `controller-runtime`** |
-| **Wave 3：设计简化与历史旧设计清理** | 拆解 `WorkspaceReconciler`/`pod_webhook`/`workload_webhook`/`security_guards`/`config`/`doctor`/`_helpers.tpl`；落地 §5.2 全部 15 项重复合并与 7 组重叠配置收口（单源 `PriorityClass`、合并 `NamespaceSync`、`integration-roles` 循环渲染、统一 `queue-managed`、CLI 100% 委托 `pkg/access`）；删除 §5.3 全部废弃字段/垫片/13 处死代码/18 处测试遗留包装器与陈旧 `Namespace*` 注释 | 核心净减冗余代码 **≥ 2,000 LOC**（含集成抽离 **≥ 5,500 LOC**）；`golangci-lint` 0 issues；全仓无残留死代码与旧术语 |
-| **Wave 4：10,000x 性能、资源与规模落地** | 落地 **PERF-01~05**（`dirtyStages` 位掩码与真短路、清零控制器 7 处 `apiReader` + 合并 `SharedSecretCache` + Status 写防抖、Harbor 限流熔断抖动 O(1)、`ClusterTopologyIndex` 零 DeepCopy + 64 分片 `NodeAccountingStore`、Webhook `ReaderFailOnMissingInformer` + `/readyz` 同步门禁 + `singleflight` + `RWMutex`/SIEVE 缓存 + 零分配 `namespaceAdmissionIndex`）；落地 **RES-01~03**（`global` + 同构 `workspace-shard` + `webhook` 三分拓扑、全量 1/S 过滤、`workspace-hardware-catalog` CM 消除 Node Watch、极简 Pod Transform、`summary` 低基数与 O(1) 指标回收） | 稳态短路 `< 100 ns/op & 0 allocs`；二次 Reconcile 0 写 0 `apiReader` 读；Webhook 本地 `< 10 µs`；同构分片内存 `< 200 MiB`；单集群仿真验证 **50k Workspaces / 10k Nodes** 稳定收敛 |
-| **Wave 5：强一致性文档、CI 与 E2E 闭环** | 修正 `docs/deployment.md:240` 错键等全部 §7.1 一致性漂移，补齐所有文档/Samples/CLI；升级 `hack/verify-consistency.sh` 至 **14 项强阻断门禁**；新增 `.github/workflows/ci.yml` 并加固 `release.yml`；在 **`bz1-dev1`** 集群完成端到端升级/全场景/回滚验收 | 14 项一致性门禁全绿；`ci.yml` 绿灯；`bz1-dev1` `make test-e2e`（含单实例、三分分片、安全攻防与回滚）100% 通过 |
+| 波次 | 覆盖编号 | 主要改动文件范围 | 量化准出标准（Exit Criteria） |
+| :--- | :--- | :--- | :--- |
+| **Wave 0：Critical 止血与数据保护** | `SEC-01 ~ SEC-02`<br>`BUG-01 ~ BUG-07` | `charts/workspace/templates/rbac/workspace-platform-roles.yaml`<br>`charts/workspace/templates/admission/tenant-policy.yaml`<br>`charts/workspace/templates/prometheus/prometheus-rules.yaml`<br>`charts/workspace/templates/_helpers.tpl`<br>`internal/controller/{controllers,namespacesync_controller,workspace_controller,workspace_identity,network_shared,workspace_network,resourcepool_controller,hardware_probe_controller}.go`<br>`internal/integration/harbor/policies.go`<br>`internal/webhook/workspace_webhook.go`<br>`internal/metrics/metrics.go`<br>`cmd/main.go` | 1) 默认 Helm 与 HA 独立 Webhook 安装零 Secret 403、`/readyz` 秒级就绪；<br>2) Tier 1 带 `templateRef` 创建 Workspace 经 Webhook→VAP 串联 100% 成功，伪造注解 100% 拒绝；<br>3) `frozen-role-ref` 攻防回归通过（修复 `vap_admission_test.go` 假绿）；<br>4) AMD/昇腾 0-GPU Pod 经 Webhook→VAP 串联 100% 放行；<br>5) Harbor `excludeTagPattern: "v*"` 保留语义单测通过；<br>6) `stripTaintKeyFromNode` 与自动池双控制器 `-race` 零竞态/零震荡；<br>7) 端口限定 `egressProfiles` & `ingress.cidrs` 无法在 `AllowAll`/`Allowlist` 下打穿全端口内网；<br>8) `WorkspaceCohortOversubscribed` 在 standby/webhook/shard 不误报 |
+| **Wave 1：High & Medium 安全与最小权限清零** | `SEC-03 ~ SEC-22` | `api/v1alpha1/{workspace,instancetype}_types.go`（+ `make manifests generate` + 同步 Chart CRD）<br>`charts/workspace/templates/rbac/{webhook-rbac,manager-role,manager-identity-roles,leader-election-role*,metrics-*}.yaml`<br>`charts/workspace/templates/admission/{tenant,config-env,devbox,job-helper,hardening,httproute}-policy.yaml`<br>`charts/workspace/templates/network-policy/allow-webhook-traffic.yaml`<br>`charts/workspace/templates/prometheus/controller-manager-metrics-monitor.yaml`<br>`internal/webhook/{security_guards,pod_webhook,workload_webhook,adapter_devbox}.go`<br>`internal/controller/{workspace_registry,cohort_controller,workspace_shared,workspace_identity,network_shared}.go`<br>`internal/integration/harbor/client.go`<br>`internal/capacity/capacity.go`<br>`pkg/{access,platform}/*.go`<br>`.custom-gcl.yml`、`Dockerfile`、`.ko.yaml`、`.github/workflows/release.yml` | 1) `SEC-03 ~ SEC-22` 全部绑定失败先行的攻防回归测试并 100% 转绿；<br>2) `webhook-rbac.yaml` 零集群级 `secrets` `list`/`watch`，`mode=webhook` 零写动词、`mode=global` 零租户写权；<br>3) `spec.registry: nil -> re-enable`、`team.a` vs `team-a` 碰撞、`*/scale` 绕过、CSI Pending 静态 PVC 绕过、Cilium `0.0.0.0/0` & `::/0` 绕过、未纳管 `Topology`/`Cohort` 劫持、分片独立 NS 过期全部归零；<br>4) 供应链文件零 `latest` 浮动依赖 |
+| **Wave 2：控制器 / Harbor / Webhook / Helm / CLI 缺陷清零** | `BUG-08 ~ BUG-28` | `internal/controller/{workspace_registry,workspace_controller,workspace_lifecycle,workspace_network,workspace_queue,workspace_shared,hardware_catalog,scale_helpers,shard_rebalancer,resourcepool_controller,hardware_probe_controller,workload_accounting_controller,namespace_common}.go`<br>`internal/template/merge.go`、`internal/platformloader/loader.go`<br>`pkg/instancetype/instancetype.go`、`internal/capacity/capacity.go`、`internal/resourcepool/resourcepool.go`<br>`pkg/access/*.go`、`internal/metrics/metrics.go`<br>`internal/webhook/{pod_webhook,workload_webhook,workspace_webhook,adapter_trainjob,workload_adapters,caches}.go`<br>`charts/workspace/templates/{_helpers.tpl,configmap-platform.yaml,manager/*,webhook/*,rbac/*,metrics/*,prometheus/*}`<br>`internal/cli/ws/*.go`、`test/e2e/e2e_test.go`、`Makefile`、`.github/workflows/{ci,release}.yml` | 1) `BUG-08 ~ BUG-28` 每项均配有精准回归用例并全量通过 `go test -race -count=1 ./...`；<br>2) `test/chart/render_test.go` 覆盖全部 `null` 块、`juicefsMask` + 自定义 `csiConfigMasks`、`gpu.vendorRules`、多 Release 标签隔离及非法拓扑 `fail`；<br>3) `kubectl ws` 修复 `access delete`、`doctor`、`simulate`、`audit`、`status`、`dryrun`、`platform` 全部缺陷；<br>4) `Makefile` 与 CI/Release 流水线修复完毕 |
+| **Wave 3：历史旧设计与死代码大清理** | `LEG-01 ~ LEG-14` | `internal/controller/*`、`internal/webhook/*`、`internal/integration/{kueue,harbor}/*`、`internal/cli/ws/*`、`internal/metrics/*`、`internal/resourcepool/*`、`internal/capacity/*`<br>`pkg/{naming,platform,access,instancetype}/*`<br>`charts/workspace/{values.yaml,presets/*,templates/**/*}`<br>`config/{rbac,samples}/*`、`PROJECT`、`Makefile`、`test/utils/utils.go` | 1) `SharedSecretCache`、`HardwareCatalogSyncReconciler` 死分支、死 Helm 宏/变量、18 处 0 生产调用包装器、重复 `+kubebuilder:rbac` 块、`UncommentCode` 全部清零；<br>2) `WorkspaceReconciler` 与 `NamespaceSyncReconciler` 零职责重叠；`PriorityClass` 单一真相源；<br>3) `config/samples/` 零废弃字段；`config/rbac/` 清理漂移并同步 `make manifests`；<br>4) `golangci-lint` 0 issues、`go vet` 0 warnings |
+| **Wave 4：API / VAP / 文档 100% 一致性与 20 项门禁** | `CON-01 ~ CON-18` | `api/v1alpha1/*_types.go`（+ 生成物同步）<br>`README.md`、`docs/{crd,deployment,architecture,security,operations,development}.md`<br>`charts/workspace/values.yaml`<br>`hack/verify-consistency.sh`、`test/chart/render_test.go`、`internal/controller/vap_admission_test.go` | 1) 全套文档逐项对齐 `49afcd9+` 实现，文档内 `config.yaml` 通过 `platform.ParseStrict`；<br>2) `hack/verify-consistency.sh` 20/20 项门禁全绿；<br>3) `make manifests generate fmt vet` 后 `git status --porcelain` 洁净 |
+| **Wave 5：全量自动化与 `bz1-dev1` 集群实测验收** | 全量闭环 | 全部校验命令 + `bz1-dev1` 集群实装与 E2E | 1) `make manifests generate fmt vet lint helm-lint`、`bash hack/verify-consistency.sh`、`go test -race -count=1 ./...` 100% 绿灯；<br>2) 在开发集群 **`bz1-dev1`** 实测部署默认配置 + 独立 Webhook + `splitControlPlane` 拓扑并跑通修复后的 `test/e2e`，确认零 403 日志、零误报 Critical 告警、Tier 1 模板创建与安全隔离真实生效 |
 
 ---
 
-## 10. 平滑升级、兼容性与风险回滚策略
+## 7. 平滑升级、兼容性窗口与风险回滚策略
 
-1. **CRD `v1alpha1` 存储向后兼容**：
-   - `Workspace`、`WorkspaceTemplate`、`ResourcePool`、`InstanceType` 均保持 `v1alpha1` 存储版本；`trashRetention` 与 `TemplateSyncPolicy` 在 `v1alpha1` 周期保留 Schema 反序列化兼容（停止在示例与文档中使用），避免存量 GitOps 清单 `kubectl apply` 失败。
-   - `spec.registry.enabled` 转为 `*bool` 在 JSON 序列化层与 `bool` 100% 线缆兼容（`true`/`false`/省略均无缝解析）。
-2. **`not-deleting` 安全修复零误伤过渡**：
-   - 仅放行 Finalizer-only（`spec`/`data`/`labels`/`annotations` 未变）的终止期 `UPDATE`，保证 Kubernetes GC、Helm Uninstall、ArgoCD/Flux 清理 Finalizer **100% 不受影响**，仅精准阻断恶意在终止期篡改负载/路由/配置的行为。
-3. **默认单实例 → 三分控制面平滑演进与回滚**：
-   - 默认 Helm 参数 `topology.splitControlPlane=false`、`manager.sharding.enabled=false` 保持单 `Deployment`（`--mode=all`），存量集群 `helm upgrade` 零中断；
-   - 扩容分片或修改 `--shard-count`（如 `1 → 4 → 16`）时，由 `ShardRebalancer` 自动重标存量 Workspace 及子资源，消除孤儿与人工介入；若需回滚，直接切回 `sharding.enabled=false` 即可秒级恢复单主模式（所有 `shard` 标签透明无害）。
-4. **Harbor 与内部生态平滑衔接**：
-   - 使用旧版 `"imgbuild-registry-pull"` 的存量集群可通过 Helm 显式保持 `registry.pullSecretName=imgbuild-registry-pull` 与 `--harbor-adopt-legacy-secret=true` 无感过渡；
-   - 内部全栈 SCCLabs 集群继续通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加全部兄弟集成、保护前缀、`exemptNamespaceLabelKeys: ["workspace.scclabs.dev/build-for"]` 与 `exemptNamespaceSuffixes: ["-build"]`，并由 `kubectl ws doctor` 自动检测并提示缺失项。
-5. **独立 Webhook 安全灰度与指标无损切换**：
-   - 新增独立只读 Webhook ServiceAccount 后，在 `workspace-platform` 与所有 VAP `trustedServiceAccountPrefixes` 中自动纳入 Webhook SA（如需要）；
-   - 开启 `webhook.deployment.dedicated=true` 时同步渲染独立 Webhook Metrics Service 与 `ServiceMonitor`，确保升级瞬间 `workspace_webhook_admissions_total` 与 `WorkspaceWebhookDenialSpike` 监控不断流。
+### 7.1 `v1alpha1` 兼容边界与分期退场表
+
+| 变更项 | 本次（`v0.26.0`）行为 | 未来移除窗口 | 升级影响与应对措施 |
+| :--- | :--- | :--- | :--- |
+| `Workspace.spec.trashRetention` / `WorkspaceTemplateRef.syncPolicy` | 保持 `v1alpha1` API 兼容可解析；从 `config/samples/` 与文档主示例中移除；`Workspace` 注释明确废弃 | `v1alpha2` / `v1beta1` | 零破坏性变更，存量 CR 无缝升级 |
+| `platform.config.defaultHotSpareNodes` / `network.sandboxNamespace` | 保留反序列化兼容；控制器全部改读规范路径 `compute.defaultHotSpareNodes` / `EffectiveGlobalIngressNamespaces()`；`doctor` 输出废弃提示 | `v0.27.0` | 存量 `workspace-platform` ConfigMap 平滑运行，升级后按 `doctor` 提示迁移 |
+| `rbac.platformClient.accountsNamespace` / `admissionPolicy.legacyWorkspaceLabelBinding` / `registry.harbor.adoptLegacySecret` / `project-member-*` | 保持 Helm 向后兼容（修复 `adoptLegacySecret` 缓存 Bug）；开启时在 `NOTES.txt` 打印废弃告警 | `v0.27.0`（`project-member-*` 随大版本或独立迁移脚本退场） | 不中断存量 Release 的 `helm upgrade` |
+| `WorkspaceMutator` 停写 `template-applied` 注解（BUG-02） | 控制器优先查 `ws.Status.AppliedTemplate`，兼容存量带 `template-applied` 注解的旧 Workspace 并在首次协调时回填 `Status.AppliedTemplate` | `v0.27.0` 移除旧注解兼容读 | 存量已物化 Workspace 不会重复合并模板；新建 Workspace 立即解除 Tier 1 403 死锁 |
+| `Harbor` `tagRetention.excludeTagPattern` 修复（BUG-04） | 升级后自动下发正确的 `always`-retain 规则并覆盖旧错误策略（通过提升策略哈希或刷新策略保证立即生效） | 无破坏性 | 强烈建议先于定时清理窗口执行升级，并在升级后用 `kubectl get ws -A` 核实 `RegistryReady=True` |
+| `SEC-01` `frozen-role-ref` 修复与存量排查 | 修复 VAP + 控制器强制覆盖快照 + 解冻前校验主体白名单 | 无破坏性 | 升级前运行 `kubectl get rb -A -o json` 巡检存量租户 RoleBinding 是否存在异常 `workspace.scclabs.dev/frozen-role-ref` 注解 |
+| `BUG-01` 默认安装关闭集群级 Secret Informer | 仅在开启 `sync.secrets.enabled` / `registry.enabled` / 同进程 `webhook` 时注册全集群 Secret Informer | 无破坏性 | 默认安装升级后立即消除 403 崩溃循环；已开启共享 Secret 或 Harbor 的集群行为不变 |
+| `SEC-15` `ServiceMonitor` `insecureSkipVerify` 收紧 | 若未开启 `certManager.enabled` 且未提供 `metrics.tlsSecretName`，需显式设 `prometheus.tlsConfig.insecureSkipVerify=true` 或切换 `certManager.enabled=true` | 立即生效（在 `NOTES.txt` 给出明确升级提示） | 避免升级后静默泄露 Prometheus SA Token |
+
+### 7.2 风险回滚预案
+
+1. **按 Wave 独立合入 PR**：Wave 0（Critical 止血）独立发版可单独回滚，不与 Wave 3 清理或 Wave 4 门禁强绑定；
+2. **CRD CEL 加固采用可回滚顺序**：`api/v1alpha1/*_types.go` 的新增 CEL 校验（`SEC-04`/`SEC-14`/`CON-01`/`CON-02`）上线前先用 `kubectl get ws,rp,it,wst -A` 扫描 `bz1-dev1` 与生产集群存量 CR 确认 0 违例，避免存量对象在更新其他字段时触发旧数据校验失败；
+3. **VAP 变更灰度验证**：VAP 规则更新（`SEC-01`/`SEC-03`/`SEC-06`/`BUG-02`/`BUG-03`/`CON-07`–`CON-09`）支持先在测试/预发环境通过 `admissionPolicy.validationActions: ["Audit", "Warn"]` 观察 24h 无误拦截后再切回 `["Deny"]`；
+4. **Helm 回滚安全**：所有模板修改严格保持 CRD `crd.keep: true` 且不修改不可变 Deployment/StatefulSet `spec.selector.matchLabels`（新增的 `app.kubernetes.io/instance` 标签先检查是否影响已有 Release 升级——对于已有 Deployment/StatefulSet 的不可变 `matchLabels` 保持不变，仅对 Service/ServiceMonitor/PDB/NetworkPolicy 安全补齐），确保 `helm rollback` 100% 成功。

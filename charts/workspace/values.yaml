@@ -48,7 +48,7 @@ integrations:
 kueue:
   enabled: true
 
-## Physical ResourcePool, NodeHardwareProbe, CohortProjection, and PriorityClass controllers (default true).
+## Physical ResourcePool, NodeHardwareProbe, CohortProjection, and WorkloadAccounting controllers (default true).
 resourcePool:
   enabled: true
 
@@ -115,9 +115,10 @@ manager:
   maxConcurrentReconciles: 8
   ## Prometheus metrics cardinality mode ("compact", "summary", or "full").
   ## Defaults to "compact" to prevent high-cardinality time series explosion at scale;
-  ## "summary" omits per-workspace labels entirely for 10,000+ tenant clusters.
+  ## "summary" omits per-workspace series for healthy active tenants (retaining abnormal/expired/suspended
+  ## alerts and cluster/queue GPU-second aggregates) for 10,000+ tenant clusters.
   metricsCardinality: compact
-  ## Omit per-node status.nodes entries on ResourcePool to shrink etcd objects at 10k-node scale.
+  ## Omit per-node status.nodeSlots entries on ResourcePool to shrink etcd objects at 10k-node scale.
   omitNodeSlotsInStatus: false
   ## Enable HTTP/2 for webhook and metrics servers.
   enableHTTP2: true
@@ -345,6 +346,8 @@ metrics:
   # Enable secure metrics: HTTPS with certs/auth (true) or HTTP (false).
   # Note: Metrics authn/authz needs ClusterRole access.
   secure: true
+  # Optional pre-existing TLS Secret name mounted for HTTPS metrics when certManager.enabled=false.
+  tlsSecretName: ""
 
 ## Cert-manager integration for TLS certificates.
 ## Required for webhook certificates and metrics endpoint certificates.
@@ -407,7 +410,8 @@ admissionPolicy:
   # Enforce multi-tenant Pod/Service/ConfigMap/Secret security (no hostNetwork/privileged/
   # hostPath/hostPID, PSS Baseline + volume/runtime/priority/toleration guards, 0-GPU nvidia
   # RuntimeClass and NVIDIA_VISIBLE_DEVICES blocking on Pods/ConfigMaps/Secrets,
-  # reserved Secret mount/env blocking, gateway.scclabs.dev/* metadata protection,
+  # reserved Secret mount/env blocking, optional gateway.scclabs.dev/* metadata protection
+  # (auto-enabled when integrations.gatewayAPI.enabled=true),
   # trusted-workload UPDATE lock, and Webhook-verified multi-node CNI/RDMA).
   enforceTenantSecurityPolicy: true
   # Require standalone Pods to be admitted by Kueue (kueue.x-k8s.io/managed=true or schedulingGates)
@@ -518,10 +522,12 @@ prometheus:
   # annotations: {}
 
   ## Optional custom CA Secret for ServiceMonitor TLS verification when certManager.enabled=false.
-  ## Avoids insecureSkipVerify: true when sending bearer tokens over HTTPS.
+  ## When metrics.secure=true and neither certManager.enabled nor caSecretName is set,
+  ## insecureSkipVerify must be explicitly set to true (never enabled silently).
   tlsConfig:
     caSecretName: ""
     caSecretKey: "ca.crt"
+    insecureSkipVerify: false
 
   ## Optional PrometheusRule alerting rules (monitoring.coreos.com/v1).
   ## Requires prometheus-operator CRDs in the cluster.

@@ -9,6 +9,8 @@
 {{- $reservedSecretPrefixesCEL := include "workspace.reservedSecretPrefixesCEL" . }}
 {{- $reservedSecretSuffixesCEL := include "workspace.reservedSecretSuffixesCEL" . }}
 {{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
+{{- $allowedRuntimeClassesCEL := include "workspace.allowedRuntimeClassesCEL" . }}
+{{- $forbiddenAccelEnvsCEL := include "workspace.forbiddenAcceleratorEnvKeysCEL" . }}
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
@@ -118,8 +120,8 @@ spec:
     message: "helper workload-role and CNI/security.workspace.scclabs.dev/* protected platform metadata cannot be set on DevBoxes by tenant callers"
     reason: Forbidden
   {{- if ne $adm.forbidDevBoxExplicitResources false }}
-  - expression: "variables.instanceTypeOptional || !variables.hasResources || (!variables.isCreate && variables.hadResources)"
-    message: "DevBox spec.resources must be omitted; resources come from workspace.scclabs.dev/instance-type"
+  - expression: "variables.instanceTypeOptional || !variables.hasResources || (!variables.isCreate && variables.hadResources && oldObject.spec.resources == object.spec.resources)"
+    message: "DevBox spec.resources must be omitted (and cannot be modified on UPDATE); resources come from workspace.scclabs.dev/instance-type"
     reason: Invalid
   {{- end }}
 ---
@@ -211,7 +213,8 @@ spec:
           (variables.queueName == 'ondemand' && variables.wpc == 'ws-ondemand') ||
           (variables.queueName == 'spot' && variables.wpc == 'ws-spot') ||
           (!(variables.queueName in ['reserved', 'ondemand', 'spot']) && !(variables.wpc in ['ws-reserved', 'ws-ondemand']))) &&
-        (variables.isCreate || variables.oldWpc == '' || variables.queueName != variables.oldQueueName || variables.wpc == variables.oldWpc))
+        (variables.isCreate || variables.oldWpc == '' ||
+          (variables.queueName == variables.oldQueueName ? variables.wpc == variables.oldWpc : variables.wpc != '')))
     message: "DevBox kueue.x-k8s.io/priority-class must match kueue.x-k8s.io/queue-name (reserved->ws-reserved, ondemand->ws-ondemand, spot->ws-spot) and cannot be stripped on UPDATE"
     reason: Forbidden
   {{- end }}
@@ -250,44 +253,81 @@ spec:
   - expression: >-
       (!has(dyn(object.spec).extraVolumes) || dyn(object.spec).extraVolumes.all(v,
         !has(v.hostPath) &&
+        !has(v.flexVolume) && !has(v.iscsi) && !has(v.fc) && !has(v.nfs) && !has(v.glusterfs) && !has(v.rbd) && !has(v.cephfs) && !has(v.csi) &&
+        !(has(v.emptyDir) && has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && (!has(v.emptyDir.sizeLimit) || string(v.emptyDir.sizeLimit) == '' || string(v.emptyDir.sizeLimit) == '0')) &&
         !(has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, v.secret.secretName.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) &&
         !(has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
           has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, s.secret.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) &&
       (!has(dyn(object.spec).volumes) || dyn(object.spec).volumes.all(v,
         !has(v.hostPath) &&
+        !has(v.flexVolume) && !has(v.iscsi) && !has(v.fc) && !has(v.nfs) && !has(v.glusterfs) && !has(v.rbd) && !has(v.cephfs) && !has(v.csi) &&
+        !(has(v.emptyDir) && has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && (!has(v.emptyDir.sizeLimit) || string(v.emptyDir.sizeLimit) == '' || string(v.emptyDir.sizeLimit) == '0')) &&
         !(has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, v.secret.secretName.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) &&
         !(has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
           has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, s.secret.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) &&
       (!has(dyn(object.spec).imagePullSecrets) || dyn(object.spec).imagePullSecrets.all(ips,
         !(has(ips.name) && (ips.name in [{{ $platformCertSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, ips.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ips.name.startsWith(p)){{- end }}))))
-    message: "DevBox spec.extraVolumes, spec.volumes, and spec.imagePullSecrets cannot use hostPath or reference reserved/platform certificate Secrets"
+    message: "DevBox spec.extraVolumes, spec.volumes, and spec.imagePullSecrets cannot use hostPath/disallowed volume types, unbounded Memory emptyDir, or reserved/platform Secrets"
     reason: Forbidden
-  # SEC-09: Block confused-deputy Pod hardening bypass fields on DevBox CRs.
+  # SEC-09 / CON-08: Block confused-deputy Pod hardening bypass fields on DevBox CRs.
   - expression: >-
       !(has(dyn(object.spec).hostNetwork) && dyn(object.spec).hostNetwork == true) &&
       !(has(dyn(object.spec).hostPID) && dyn(object.spec).hostPID == true) &&
       !(has(dyn(object.spec).hostIPC) && dyn(object.spec).hostIPC == true) &&
+      !(has(dyn(object.spec).hostUsers) && dyn(object.spec).hostUsers == false) &&
+      !(has(dyn(object.spec).privileged) && dyn(object.spec).privileged == true) &&
       (!has(dyn(object.spec).nodeName) || dyn(object.spec).nodeName == '') &&
-      !(has(dyn(object.spec).securityContext) && has(dyn(object.spec).securityContext.privileged) && dyn(object.spec).securityContext.privileged == true) &&
-      !(has(dyn(object.spec).securityContext) && has(dyn(object.spec).securityContext.allowPrivilegeEscalation) && dyn(object.spec).securityContext.allowPrivilegeEscalation == true) &&
+      (!has(dyn(object.spec).runtimeClassName) || dyn(object.spec).runtimeClassName == '' || dyn(object.spec).runtimeClassName in [{{ $allowedRuntimeClassesCEL }}]) &&
+      (!has(dyn(object.spec).securityContext) || (
+        !(has(dyn(object.spec).securityContext.privileged) && dyn(object.spec).securityContext.privileged == true) &&
+        !(has(dyn(object.spec).securityContext.allowPrivilegeEscalation) && dyn(object.spec).securityContext.allowPrivilegeEscalation == true) &&
+        (!has(dyn(object.spec).securityContext.procMount) || dyn(object.spec).securityContext.procMount in ['', 'Default']) &&
+        (!has(dyn(object.spec).securityContext.seccompProfile) || !has(dyn(object.spec).securityContext.seccompProfile.type) || dyn(object.spec).securityContext.seccompProfile.type in ['', 'RuntimeDefault', 'Localhost']) &&
+        (!has(dyn(object.spec).securityContext.appArmorProfile) || !has(dyn(object.spec).securityContext.appArmorProfile.type) || dyn(object.spec).securityContext.appArmorProfile.type in ['', 'RuntimeDefault', 'Localhost']) &&
+        (!has(dyn(object.spec).securityContext.seLinuxOptions) || (
+          (!has(dyn(object.spec).securityContext.seLinuxOptions.type) || dyn(object.spec).securityContext.seLinuxOptions.type in ['', 'container_t', 'container_init_t', 'container_kvm_t']) &&
+          (!has(dyn(object.spec).securityContext.seLinuxOptions.user) || dyn(object.spec).securityContext.seLinuxOptions.user == '') &&
+          (!has(dyn(object.spec).securityContext.seLinuxOptions.role) || dyn(object.spec).securityContext.seLinuxOptions.role == ''))) &&
+        (!has(dyn(object.spec).securityContext.capabilities) || !has(dyn(object.spec).securityContext.capabilities.add) ||
+          dyn(object.spec).securityContext.capabilities.add.all(c, c in ['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT'])))) &&
+      (!has(dyn(object.spec).podSecurityContext) || (
+        (!has(dyn(object.spec).podSecurityContext.seccompProfile) || !has(dyn(object.spec).podSecurityContext.seccompProfile.type) || dyn(object.spec).podSecurityContext.seccompProfile.type in ['', 'RuntimeDefault', 'Localhost']) &&
+        (!has(dyn(object.spec).podSecurityContext.appArmorProfile) || !has(dyn(object.spec).podSecurityContext.appArmorProfile.type) || dyn(object.spec).podSecurityContext.appArmorProfile.type in ['', 'RuntimeDefault', 'Localhost']) &&
+        (!has(dyn(object.spec).podSecurityContext.seLinuxOptions) || (
+          (!has(dyn(object.spec).podSecurityContext.seLinuxOptions.type) || dyn(object.spec).podSecurityContext.seLinuxOptions.type in ['', 'container_t', 'container_init_t', 'container_kvm_t']) &&
+          (!has(dyn(object.spec).podSecurityContext.seLinuxOptions.user) || dyn(object.spec).podSecurityContext.seLinuxOptions.user == '') &&
+          (!has(dyn(object.spec).podSecurityContext.seLinuxOptions.role) || dyn(object.spec).podSecurityContext.seLinuxOptions.role == ''))) &&
+        (!has(dyn(object.spec).podSecurityContext.sysctls) || dyn(object.spec).podSecurityContext.sysctls.all(s,
+          has(s.name) && s.name in ['kernel.shm_rmid_forced', 'net.ipv4.ip_local_port_range', 'net.ipv4.ip_unprivileged_port_start', 'net.ipv4.tcp_syncookies', 'net.ipv4.ping_group_range', 'net.ipv4.ip_local_reserved_ports', 'net.ipv4.tcp_keepalive_time', 'net.ipv4.tcp_fin_timeout', 'net.ipv4.tcp_keepalive_intvl', 'net.ipv4.tcp_keepalive_probes', 'net.ipv4.tcp_rmem', 'net.ipv4.tcp_wmem'])))) &&
       (!has(dyn(object.spec).ports) || dyn(object.spec).ports.all(p, !(has(p.hostPort) && p.hostPort != 0))) &&
+      (!has(dyn(object.spec).extraPorts) || dyn(object.spec).extraPorts.all(p, !(has(p.hostPort) && p.hostPort != 0))) &&
+      (!has(dyn(object.spec).domain) || dyn(object.spec).domain == '') &&
+      (!has(dyn(object.spec).customDomain) || dyn(object.spec).customDomain == '') &&
+      (!has(dyn(object.spec).hostnames) || size(dyn(object.spec).hostnames) == 0) &&
+      (!has(dyn(object.spec).access) || (
+        (!has(dyn(object.spec).access.domain) || dyn(object.spec).access.domain == '') &&
+        (!has(dyn(object.spec).access.customDomain) || dyn(object.spec).access.customDomain == '') &&
+        (!has(dyn(object.spec).access.host) || dyn(object.spec).access.host == '') &&
+        (!has(dyn(object.spec).access.hostnames) || size(dyn(object.spec).access.hostnames) == 0) &&
+        (!has(dyn(object.spec).access.ports) || dyn(object.spec).access.ports.all(p,
+          !(has(p.hostPort) && p.hostPort != 0) &&
+          (!has(p.domain) || p.domain == '') &&
+          (!has(p.customDomain) || p.customDomain == '') &&
+          (!has(p.host) || p.host == '') &&
+          (!has(p.hostname) || p.hostname == '') &&
+          (!has(p.hostnames) || size(p.hostnames) == 0) &&
+          (!has(p.name) || p.name == '' || string(p.name).matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')) &&
+          !(has(p.auth) && has(p.auth.secretRef) && has(p.auth.secretRef.name) &&
+            (p.auth.secretRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, p.auth.secretRef.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(pr, p.auth.secretRef.name.startsWith(pr)){{- end }})))))) &&
       (!has(dyn(object.spec).env) || dyn(object.spec).env.all(e,
-        !(has(e.name) && e.name in [
-          'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
-          'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
-          'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
-        ]) &&
+        !(has(e.name) && e.name in [{{ $forbiddenAccelEnvsCEL }}]) &&
         !(has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) &&
           (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, e.valueFrom.secretKeyRef.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }})))) &&
       (!has(dyn(object.spec).envFrom) || dyn(object.spec).envFrom.all(ef,
         !(has(ef.secretRef) && has(ef.secretRef.name) &&
           (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, ef.secretRef.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})) &&
-        !(has(ef.prefix) && ef.prefix != '' && [
-          'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
-          'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
-          'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
-        ].exists(k, k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND')))))
-    message: "DevBox spec cannot set hostNetwork/hostPID/hostIPC, nodeName, privileged/allowPrivilegeEscalation, hostPort, forbidden accelerator env vars, or reserved Secret env refs"
+        !(has(ef.prefix) && ef.prefix != '' && [{{ $forbiddenAccelEnvsCEL }}].exists(k, k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND')))))
+    message: "DevBox spec cannot set hostNetwork/hostPID/hostIPC/hostUsers=false, nodeName, unsafe runtimeClassName/securityContext/podSecurityContext, hostPort, forbidden accelerator env vars, or reserved Secret refs"
     reason: Forbidden
   # Guard DevBox NRI annotations (docker/resview always under devbox integration;
   # overlay.nri.scclabs.dev/* when integrations.overlayNRI.enabled=true).

@@ -140,7 +140,7 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 
 	capRes := capacity.ComputeClusterCapacity(
 		capacity.ClusterCapacityOptions{
-			DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
+			DefaultHotSpareNodes: cfg.Compute.DefaultHotSpareNodes,
 			ComputeConfig:        cfg.Compute,
 			ResourcePoolConfig:   cfg.ResourcePool,
 			GPUResources:         cfg.GPU.ResourceNames,
@@ -208,8 +208,9 @@ func effectivePoolTopology(p *v1.ResourcePool, cfg *platform.Config) string {
 	if len(p.Spec.TopologyLevels) > 0 {
 		return naming.PoolTopologyName(p.Name)
 	}
-	if cfg != nil && len(cfg.Compute.DefaultTopologyLevels) > 0 &&
-		!strings.EqualFold(strings.TrimSpace(p.Spec.GPUModel), naming.GPUModelCPU) {
+	gpuModel := strings.TrimSpace(p.Spec.GPUModel)
+	isCPUPool := strings.EqualFold(gpuModel, naming.GPUModelCPU) || (gpuModel == "" && p.Status.TotalGPU == 0)
+	if cfg != nil && len(cfg.Compute.DefaultTopologyLevels) > 0 && !isCPUPool {
 		return naming.DefaultClusterTopologyName
 	}
 	return ""

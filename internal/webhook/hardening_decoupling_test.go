@@ -1838,14 +1838,24 @@ func TestPodMutator_WSDevBox1_NVIDIAVisibleDevicesAndShmBackfill(t *testing.T) {
 			Memory: resource.MustParse("16Gi"),
 		},
 	}
-	// Only DevBox integration enabled (OverlayNRI=false) to verify WS-DEVBOX-2 shm backfill too.
+	// SEC-16: Verify DevBox=true && OverlayNRI=false strips NVIDIA_VISIBLE_DEVICES=void
+	// without executing OverlayNRI /dev/shm backfill, while OverlayNRI=true enables backfill.
 	loader := newPlatformLoaderForTest(t, s, "integrations:\n  devbox: true\n  overlayNRI: false\n")
+	overlayLoader := newPlatformLoaderForTest(t, s, "integrations:\n  devbox: true\n  overlayNRI: true\n")
 	cli := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itGPU, itAMD, itCPU).Build()
 	pm := &PodMutator{
-		Client:        cli,
-		CatalogReader: cli,
-		Decoder:       admission.NewDecoder(s),
-		Config:        loader,
+		Client:            cli,
+		CatalogReader:     cli,
+		Decoder:           admission.NewDecoder(s),
+		Config:            loader,
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", []string{"system:serviceaccount:devbox-system:"}),
+	}
+	pmOverlay := &PodMutator{
+		Client:            cli,
+		CatalogReader:     cli,
+		Decoder:           admission.NewDecoder(s),
+		Config:            overlayLoader,
+		TrustedSAPrefixes: BuildTrustedSAPrefixes("workspace-system", "", []string{"system:serviceaccount:devbox-system:"}),
 	}
 
 	admitAsDevBox := func(pod *corev1.Pod) admission.Response {
@@ -1919,8 +1929,32 @@ func TestPodMutator_WSDevBox1_NVIDIAVisibleDevicesAndShmBackfill(t *testing.T) {
 			if !foundEnvPatch {
 				t.Fatalf("expected JSON patch removing NVIDIA_VISIBLE_DEVICES=%q, patches=%+v", val, resp.Patches)
 			}
-			if !foundShmPatch {
-				t.Fatalf("expected /dev/shm sizeLimit backfill when Integrations.DevBox=true (OverlayNRI=false), patches=%+v", resp.Patches)
+			if foundShmPatch {
+				t.Fatalf("SEC-16: expected NO /dev/shm sizeLimit backfill when OverlayNRI=false (even with DevBox=true), patches=%+v", resp.Patches)
+			}
+			rawOverlay, err := json.Marshal(pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			respOverlay := pmOverlay.Handle(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Create,
+					Namespace: pod.Namespace,
+					UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:devbox-system:devbox-controller-manager"},
+					Object:    runtime.RawExtension{Raw: rawOverlay},
+				},
+			})
+			if !respOverlay.Allowed {
+				t.Fatalf("expected GPU DevBox pod allowed with OverlayNRI=true, got %+v", respOverlay.Result)
+			}
+			var foundOverlayShm bool
+			for _, op := range respOverlay.Patches {
+				if op.Path == "/spec/volumes/0/emptyDir/sizeLimit" && op.Value == "32Gi" {
+					foundOverlayShm = true
+				}
+			}
+			if !foundOverlayShm {
+				t.Fatalf("expected /dev/shm sizeLimit=32Gi backfill when OverlayNRI=true, patches=%+v", respOverlay.Patches)
 			}
 		})
 	}

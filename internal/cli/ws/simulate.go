@@ -170,7 +170,7 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	}
 
 	optsCap := capacity.ClusterCapacityOptions{
-		DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
+		DefaultHotSpareNodes: cfg.Compute.DefaultHotSpareNodes,
 		ComputeConfig:        cfg.Compute,
 		ResourcePoolConfig:   cfg.ResourcePool,
 		GPUResources:         cfg.GPU.ResourceNames,
@@ -201,12 +201,6 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	report.Changes = simulateChanges(report.Before.TargetFlavor, report.After.TargetFlavor)
 	report.Warnings = simulateWarnings(&changed, existingQueue, guaranteed, report)
 	return report, nil
-}
-
-// workspaceTargetNamespace resolves the Workspace's managed namespace without
-// requiring a fully reconciled status.
-func workspaceTargetNamespace(ws *v1.Workspace) string {
-	return workspaceTargetNamespaceWithPrefix(ws, "")
 }
 
 // workspaceTargetNamespaceWithPrefix resolves the Workspace's managed namespace,
@@ -302,6 +296,9 @@ func simulateWorkspace(ws *v1.Workspace, gpuModel string, rdma bool, guaranteed 
 	}
 	if out.Spec.Compute.Reserved == nil {
 		out.Spec.Compute.Reserved = &v1.WorkspaceReservedQueueSpec{}
+	}
+	if guaranteed > 0 {
+		out.Spec.Compute.Reserved.Enabled = new(true)
 	}
 	replaced := false
 	for i := range out.Spec.Compute.Reserved.Quotas {

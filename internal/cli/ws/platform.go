@@ -74,6 +74,13 @@ func isManagedPlatformSA(sa *corev1.ServiceAccount) bool {
 		sa.Labels[naming.LabelIdentityTier] == naming.IdentityTierPlatform
 }
 
+func isHelmManagedPlatformSA(sa *corev1.ServiceAccount) bool {
+	if sa == nil {
+		return false
+	}
+	return sa.Labels["helm.sh/chart"] != "" || sa.Annotations["meta.helm.sh/release-name"] != ""
+}
+
 func validateManagedPlatformSA(sa *corev1.ServiceAccount, ns, name string) error {
 	if !isManagedPlatformSA(sa) {
 		return fmt.Errorf(
@@ -414,13 +421,14 @@ func (s *Service) IssuePlatformKubeconfig(ctx context.Context, opts KubeconfigOp
 	if err != nil {
 		return fmt.Errorf("create TokenRequest for %s/%s: %w", s.ManagersNS, sa.Name, err)
 	}
-	data, err := s.renderTokenKubeconfig(sa.Name, s.PlatformNS, tr.Status.Token)
+	platNS := s.platformNS()
+	data, err := s.renderTokenKubeconfig(sa.Name, platNS, tr.Status.Token)
 	if err != nil {
 		return err
 	}
 	expiresAt := tr.Status.ExpirationTimestamp.Time
 	s.recordAuditBestEffort(ctx, s.ManagersNS, sa.Name, expiresAt)
-	return s.emitKubeconfig(data, opts.Output, opts.Stdout, fmt.Sprintf("%s/%s", s.ManagersNS, sa.Name), s.PlatformNS, expiresAt)
+	return s.emitKubeconfig(data, opts.Output, opts.Stdout, fmt.Sprintf("%s/%s", s.ManagersNS, sa.Name), platNS, expiresAt)
 }
 
 // RevokePlatform deletes and recreates the Tier 1 ServiceAccount to rotate its UID.
@@ -455,6 +463,9 @@ func (s *Service) SuspendPlatform(ctx context.Context, subjectOrName, explicitNa
 	if err != nil {
 		return err
 	}
+	if isHelmManagedPlatformSA(sa) {
+		return fmt.Errorf("platform account %s/%s is managed by Helm (rbac.platformClient.enabled=true); manage its lifecycle via Helm values rather than kubectl ws platform", s.ManagersNS, sa.Name)
+	}
 	// Step 1: mark suspended=true BEFORE deleting bindings so controller cannot re-add it.
 	if _, err := s.setSuspendedAnnotation(ctx, s.ManagersNS, sa.Name, true); err != nil {
 		return fmt.Errorf("mark %s/%s suspended: %w", s.ManagersNS, sa.Name, err)
@@ -485,6 +496,9 @@ func (s *Service) ResumePlatform(ctx context.Context, subjectOrName, explicitNam
 	if err != nil {
 		return err
 	}
+	if isHelmManagedPlatformSA(sa) {
+		return fmt.Errorf("platform account %s/%s is managed by Helm (rbac.platformClient.enabled=true); manage its lifecycle via Helm values rather than kubectl ws platform", s.ManagersNS, sa.Name)
+	}
 	if _, err := s.setSuspendedAnnotation(ctx, s.ManagersNS, sa.Name, false); err != nil {
 		return fmt.Errorf("clear suspended annotation on %s/%s: %w", s.ManagersNS, sa.Name, err)
 	}
@@ -506,6 +520,9 @@ func (s *Service) DeletePlatform(ctx context.Context, subjectOrName, explicitNam
 	sa, err := s.resolvePlatformSA(ctx, subjectOrName, explicitName)
 	if err != nil {
 		return err
+	}
+	if isHelmManagedPlatformSA(sa) {
+		return fmt.Errorf("platform account %s/%s is managed by Helm (rbac.platformClient.enabled=true); disable rbac.platformClient.enabled in Helm values instead of deleting via kubectl ws platform", s.ManagersNS, sa.Name)
 	}
 	if err := s.deletePlatformBindings(ctx, sa.Name); err != nil {
 		return err
@@ -602,6 +619,9 @@ func (s *Service) waitPlatformConvergence(ctx context.Context, saName string, ex
 }
 
 func (s *Service) emitKubeconfig(data []byte, output string, stdout bool, subject, namespace string, expiresAt time.Time) error {
+	if stdout && strings.TrimSpace(output) != "" {
+		return fmt.Errorf("--stdout and --output/-o are mutually exclusive")
+	}
 	expStr := "unknown"
 	if !expiresAt.IsZero() {
 		expStr = expiresAt.UTC().Format(time.RFC3339)

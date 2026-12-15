@@ -5,11 +5,14 @@
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
 {{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
+{{- $agents := eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" }}
 {{- $webhookSA := include "workspace.webhookServiceAccountName" . }}
 {{- $webhookRole := include "workspace.resourceName" (dict "suffix" "webhook-role" "context" $) }}
-# SEC-07: Dedicated least-privilege read-only ServiceAccount & ClusterRole for
-# the standalone admission webhook Deployment. Grants ZERO write permissions to
-# Namespaces, Secrets, RoleBindings, Nodes, or Workspaces.
+{{- $platformConfigRole := include "workspace.resourceName" (dict "suffix" "webhook-platform-config-reader" "context" $) }}
+# SEC-07 / SEC-15: Dedicated least-privilege read-only ServiceAccount & ClusterRole for
+# the standalone admission webhook Deployment. Grants ZERO write permissions and ZERO
+# cluster-wide Secret/ConfigMap list/watch permissions (only single-object GET for
+# on-demand lookups, plus a release-namespace Role for watching workspace-platform).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -37,9 +40,7 @@ rules:
   - ""
   resources:
   - namespaces
-  - configmaps
   - resourcequotas
-  - secrets
   {{- if $csiMasks }}
   - persistentvolumeclaims
   - persistentvolumes
@@ -48,6 +49,16 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  # SEC-15 / BUG-17: Only single-object GET (never cluster-wide list/watch) for
+  # on-demand Secret metadata guard, ConfigMap lookups, and LeaderWorkerSet leader Pod lookup.
+  - configmaps
+  - pods
+  - secrets
+  verbs:
+  - get
 - apiGroups:
   - apps
   resources:
@@ -131,6 +142,24 @@ rules:
   - list
   - watch
 {{- end }}
+{{- if $agents }}
+- apiGroups:
+  - agents.x-k8s.io
+  resources:
+  - sandboxes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - extensions.agents.x-k8s.io
+  resources:
+  - sandboxtemplates
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
 - apiGroups:
   - scheduling.k8s.io
   resources:
@@ -151,13 +180,53 @@ rules:
   - workspace.scclabs.dev
   resources:
   - instancetypes
-  - resourcepools
   - workspaces
   - workspacetemplates
   verbs:
   - get
   - list
   - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $platformConfigRole }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $platformConfigRole }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    control-plane: webhook-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $platformConfigRole }}
+subjects:
+- kind: ServiceAccount
+  name: {{ $webhookSA }}
+  namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

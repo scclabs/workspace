@@ -41,12 +41,6 @@ rules:
   - patch
   - delete
 - apiGroups:
-  - ""
-  resources:
-  - pods
-  verbs:
-  - delete
-- apiGroups:
   - apps
   resources:
   - deployments

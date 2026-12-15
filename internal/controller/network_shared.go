@@ -459,7 +459,7 @@ func buildNetworkPolicy(
 func dnsToPorts(interceptDNS bool) []any {
 	entry := map[string]any{
 		keyPorts: []any{
-			map[string]any{keyPort: "53", keyProtocol: "UDP"},
+			map[string]any{keyPort: "53", keyProtocol: protoUDP},
 			map[string]any{keyPort: "53", keyProtocol: protoTCP},
 		},
 	}
@@ -588,13 +588,14 @@ func buildCiliumIngressRules(
 	}
 }
 
-func buildCiliumNetworkPolicy(
+func buildCiliumNetworkPolicyWithProfiles(
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,
 	ns string,
 	labels map[string]string,
 	wsName string,
-	profileCIDRs ...string,
+	portlessProfileCIDRs []string,
+	portScoped []profilePortCIDR,
 ) *unstructured.Unstructured {
 	if cfg == nil {
 		cfg = &platform.Config{}
@@ -658,12 +659,28 @@ func buildCiliumNetworkPolicy(
 		egress = append(egress, buildCiliumIngressEgressRules(cfg)...)
 	}
 
-	egressDeny := buildCiliumEgressDeny(net, cfg, ns, isolateEastWest, allowedNS, allowFQDNs, profileCIDRs)
+	egressDeny := buildCiliumEgressDeny(net, cfg, ns, isolateEastWest, allowedNS, allowFQDNs, portlessProfileCIDRs, portScoped)
 
 	switch mode {
 	case v1.EgressModeAllowlist:
-		if cidrs := nonEmptyStrings(net.EgressAllowCIDRs); len(cidrs) > 0 {
-			egress = append(egress, map[string]any{keyToCIDR: cidrs})
+		allowlistDenies := effectiveAllowlistDenyPrefixes(net, cfg)
+		profileDenies := effectiveProfileDenyPrefixes(net, cfg)
+		var cids []any
+		for _, raw := range net.EgressAllowCIDRs {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			denies := allowlistDenies
+			if slices.Contains(portlessProfileCIDRs, trimmed) {
+				denies = profileDenies
+			}
+			if blk, ok := allowCIDRWithDenies(trimmed, denies); ok {
+				cids = append(cids, toCIDRRule(blk.CIDR, blk.Except))
+			}
+		}
+		if len(cids) > 0 {
+			egress = append(egress, map[string]any{keyToCIDRSet: cids})
 		}
 		if len(allowFQDNs) > 0 {
 			fqdns := make([]any, 0, len(allowFQDNs))
@@ -838,7 +855,7 @@ func toCIDRRule(cidr string, except []string) map[string]any {
 func ciliumDeniedNodePorts(ranges []platform.PortRange) []any {
 	out := make([]any, 0, len(ranges)*2)
 	for _, pr := range ranges {
-		for _, proto := range []string{protoTCP, "UDP"} {
+		for _, proto := range []string{protoTCP, protoUDP} {
 			p := map[string]any{
 				keyPort:     strconv.Itoa(pr.Start),
 				keyProtocol: proto,
@@ -852,13 +869,131 @@ func ciliumDeniedNodePorts(ranges []platform.PortRange) []any {
 	return out
 }
 
-// platformAutoExceptPrefixes collects Tier-0 platform-owned allowlist CIDRs
-// (network.allowedEgressCIDRs, ingress.cidrs when ingress.domain is set, and
-// referenced network.egressProfiles CIDRs) that should be automatically carved
-// out of full-port intranetCIDRs egressDeny rules when egressMode != DenyAll.
-// Tenant-supplied egressAllowCIDRs are intentionally never included (SEC-10).
+// ciliumComplementTCPAndAllUDPPorts returns Cilium toPorts entries blocking
+// every TCP port NOT in allowedTCPPorts plus all UDP ports (1-65535).
+// Combined with carving a port-scoped platform CIDR out of full-port intranetCIDRs,
+// this keeps authorized ports reachable while blocking full-port intranet escape (SEC-02).
+func ciliumComplementTCPAndAllUDPPorts(allowedTCPPorts []int32) []any {
+	allowed := make([]int32, 0, len(allowedTCPPorts))
+	for _, p := range allowedTCPPorts {
+		if p >= 1 && p <= 65535 {
+			allowed = append(allowed, p)
+		}
+	}
+	slices.Sort(allowed)
+	allowed = slices.Compact(allowed)
+
+	var out []any
+	addTCPRange := func(start, end int32) {
+		if start > end {
+			return
+		}
+		entry := map[string]any{
+			keyPort:     strconv.Itoa(int(start)),
+			keyProtocol: protoTCP,
+		}
+		if end > start {
+			entry[keyEndPort] = int64(end)
+		}
+		out = append(out, entry)
+	}
+	cur := int32(1)
+	for _, p := range allowed {
+		if p > cur {
+			addTCPRange(cur, p-1)
+		}
+		cur = p + 1
+	}
+	if cur <= 65535 {
+		addTCPRange(cur, 65535)
+	}
+	out = append(out, map[string]any{
+		keyPort:     "1",
+		keyEndPort:  int64(65535),
+		keyProtocol: protoUDP,
+	})
+	return out
+}
+
+type portScopedPrefixTarget struct {
+	Prefix netip.Prefix
+	Ports  []int32
+}
+
+// collectCiliumPortScopedTargets returns port-scoped platform targets (ingress.cidrs
+// on ingress.port and referenced port-scoped egressProfiles) not already covered by
+// full-port portlessExcept prefixes, merging allowed TCP ports per canonical prefix.
+func collectCiliumPortScopedTargets(
+	net v1.WorkspaceNetworkSpec,
+	cfg *platform.Config,
+	portScoped []profilePortCIDR,
+	portlessExcept []netip.Prefix,
+) []portScopedPrefixTarget {
+	if cfg == nil || effectiveEgressMode(net) == v1.EgressModeDenyAll {
+		return nil
+	}
+	isCoveredByPortless := func(p netip.Prefix) bool {
+		for _, ex := range portlessExcept {
+			if ex.Addr().Is4() == p.Addr().Is4() && ex.Bits() <= p.Bits() && ex.Contains(p.Addr()) {
+				return true
+			}
+		}
+		return false
+	}
+	byPrefix := map[netip.Prefix][]int32{}
+	addTarget := func(raw string, ports []int32) {
+		p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil {
+			return
+		}
+		m := p.Masked()
+		if isCoveredByPortless(m) {
+			return
+		}
+		byPrefix[m] = append(byPrefix[m], ports...)
+	}
+	if cfg.Ingress.Domain != "" {
+		ingPort := cfg.Ingress.Port
+		if ingPort <= 0 {
+			ingPort = 443
+		}
+		for _, c := range cfg.IngressCIDRsV4() {
+			addTarget(c, []int32{int32(ingPort)})
+		}
+		for _, c := range cfg.IngressCIDRsV6() {
+			addTarget(c, []int32{int32(ingPort)})
+		}
+	}
+	for _, entry := range portScoped {
+		if len(entry.Ports) > 0 {
+			addTarget(entry.CIDR, entry.Ports)
+		}
+	}
+	if len(byPrefix) == 0 {
+		return nil
+	}
+	out := make([]portScopedPrefixTarget, 0, len(byPrefix))
+	for p, ports := range byPrefix {
+		slices.Sort(ports)
+		ports = slices.Compact(ports)
+		out = append(out, portScopedPrefixTarget{Prefix: p, Ports: ports})
+	}
+	slices.SortFunc(out, func(a, b portScopedPrefixTarget) int {
+		if a.Prefix.Bits() != b.Prefix.Bits() {
+			return a.Prefix.Bits() - b.Prefix.Bits()
+		}
+		return a.Prefix.Addr().Compare(b.Prefix.Addr())
+	})
+	return out
+}
+
+// platformAutoExceptPrefixes collects full-port Tier-0 platform-owned allowlist CIDRs
+// (network.allowedEgressCIDRs and portless referenced network.egressProfiles CIDRs)
+// that may be carved portlessly out of intranetCIDRs egressDeny rules when
+// egressMode != DenyAll. Port-scoped targets (ingress.cidrs, port-scoped profiles)
+// and tenant egressAllowCIDRs are never carved portlessly (SEC-02, SEC-10).
 func platformAutoExceptPrefixes(
-	net v1.WorkspaceNetworkSpec, cfg *platform.Config, profileCIDRs []string,
+	net v1.WorkspaceNetworkSpec, cfg *platform.Config, portlessProfileCIDRs []string,
 ) []netip.Prefix {
 	if cfg == nil || effectiveEgressMode(net) == v1.EgressModeDenyAll {
 		return nil
@@ -878,15 +1013,7 @@ func platformAutoExceptPrefixes(
 	for _, p := range cfg.AllowedEgressPrefixes() {
 		addPrefix(p)
 	}
-	if cfg.Ingress.Domain != "" {
-		for _, c := range cfg.IngressCIDRsV4() {
-			addRaw(c)
-		}
-		for _, c := range cfg.IngressCIDRsV6() {
-			addRaw(c)
-		}
-	}
-	for _, c := range profileCIDRs {
+	for _, c := range portlessProfileCIDRs {
 		addRaw(c)
 	}
 	slices.SortFunc(out, func(a, b netip.Prefix) int {
@@ -941,18 +1068,71 @@ func buildCiliumEgressDeny(
 	isolateEastWest bool,
 	allowedNS []string,
 	allowFQDNs []any,
-	profileCIDRs []string,
+	portlessProfileCIDRs []string,
+	portScoped []profilePortCIDR,
 ) []any {
 	if cfg == nil {
 		cfg = &platform.Config{}
 	}
-	autoExcept := platformAutoExceptPrefixes(net, cfg, profileCIDRs)
+	portlessExcept := platformAutoExceptPrefixes(net, cfg, portlessProfileCIDRs)
+	portScopedTargets := collectCiliumPortScopedTargets(net, cfg, portScoped, portlessExcept)
+	allCarvedExcept := collectAllCarvedExcept(portlessExcept, portScopedTargets)
+
+	mode := effectiveEgressMode(net)
+	out, coveredWithoutExcept, fullPortIntranet := appendCiliumIntranetDenies(cfg, allCarvedExcept)
+	out = appendCiliumPortScopedComplements(out, mode, portScopedTargets, fullPortIntranet)
+	out = appendCiliumExplicitAndNodePortDenies(out, net, cfg, coveredWithoutExcept)
+	out = appendCiliumModeDenies(
+		out, net, cfg, ns, mode, isolateEastWest, allowedNS, allowFQDNs, allCarvedExcept, coveredWithoutExcept,
+	)
+	return out
+}
+
+func collectAllCarvedExcept(portlessExcept []netip.Prefix, portScopedTargets []portScopedPrefixTarget) []netip.Prefix {
+	allCarvedExcept := make([]netip.Prefix, 0, len(portlessExcept)+len(portScopedTargets))
+	allCarvedExcept = append(allCarvedExcept, portlessExcept...)
+	for _, pt := range portScopedTargets {
+		if !slices.Contains(allCarvedExcept, pt.Prefix) {
+			allCarvedExcept = append(allCarvedExcept, pt.Prefix)
+		}
+	}
+	slices.SortFunc(allCarvedExcept, func(a, b netip.Prefix) int {
+		if a.Bits() != b.Bits() {
+			return a.Bits() - b.Bits()
+		}
+		return a.Addr().Compare(b.Addr())
+	})
+	return allCarvedExcept
+}
+
+func appendCiliumIntranetDenies(
+	cfg *platform.Config, allCarvedExcept []netip.Prefix,
+) ([]any, map[string]bool, []netip.Prefix) {
 	var out []any
 	coveredWithoutExcept := map[string]bool{}
+	var fullPortIntranetPrefixes []netip.Prefix
 	for _, r := range cfg.ParsedIntranetCIDRs() {
+		if len(r.Ports) == 0 {
+			fullPortIntranetPrefixes = append(fullPortIntranetPrefixes, r.Prefix)
+		}
 		excepts := r.Except
-		if len(r.Ports) == 0 && len(autoExcept) > 0 {
-			excepts = mergeAutoExcepts(r.Prefix, r.Except, autoExcept)
+		if len(r.Ports) == 0 && len(allCarvedExcept) > 0 {
+			excepts = mergeAutoExcepts(r.Prefix, r.Except, allCarvedExcept)
+		}
+		// SEC-09: Split /0 intranet deny prefixes into /1 halves per IP family.
+		if len(r.Ports) == 0 && r.Prefix.Bits() == 0 {
+			var parsedEx []netip.Prefix
+			for _, rawEx := range excepts {
+				if exP, err := netip.ParsePrefix(strings.TrimSpace(rawEx)); err == nil {
+					parsedEx = append(parsedEx, exP.Masked())
+				}
+			}
+			if r.Prefix.Addr().Is4() {
+				out = appendCiliumFamilyDeny(out, ciliumIPv4Halves, parsedEx)
+			} else {
+				out = appendCiliumFamilyDeny(out, ciliumIPv6Halves, parsedEx)
+			}
+			continue
 		}
 		rule := map[string]any{
 			keyToCIDRSet: []any{toCIDRRule(r.CIDR, excepts)},
@@ -964,6 +1144,36 @@ func buildCiliumEgressDeny(
 		}
 		out = append(out, rule)
 	}
+	return out, coveredWithoutExcept, fullPortIntranetPrefixes
+}
+
+// appendCiliumPortScopedComplements emits complementary egressDeny rules blocking
+// all non-authorized TCP ports and all UDP for port-scoped targets carved out of
+// intranetCIDRs or in Allowlist mode (SEC-02).
+func appendCiliumPortScopedComplements(
+	out []any, mode v1.EgressMode, portScopedTargets []portScopedPrefixTarget, fullPortIntranetPrefixes []netip.Prefix,
+) []any {
+	for _, pt := range portScopedTargets {
+		insideIntranet := false
+		for _, intra := range fullPortIntranetPrefixes {
+			if intra.Addr().Is4() == pt.Prefix.Addr().Is4() && intra.Overlaps(pt.Prefix) {
+				insideIntranet = true
+				break
+			}
+		}
+		if insideIntranet || mode == v1.EgressModeAllowlist {
+			out = append(out, map[string]any{
+				keyToCIDRSet: []any{toCIDRRule(pt.Prefix.String(), nil)},
+				keyToPorts:   []any{map[string]any{keyPorts: ciliumComplementTCPAndAllUDPPorts(pt.Ports)}},
+			})
+		}
+	}
+	return out
+}
+
+func appendCiliumExplicitAndNodePortDenies(
+	out []any, net v1.WorkspaceNetworkSpec, cfg *platform.Config, coveredWithoutExcept map[string]bool,
+) []any {
 	seenDeny := map[string]struct{}{}
 	addDenyCIDR := func(raw string) {
 		c := strings.TrimSpace(raw)
@@ -974,6 +1184,15 @@ func buildCiliumEgressDeny(
 			return
 		}
 		seenDeny[c] = struct{}{}
+		// SEC-09: Never emit raw 0.0.0.0/0 or ::/0 in egressDeny (split into /1 halves).
+		if p, err := netip.ParsePrefix(c); err == nil && p.Bits() == 0 {
+			if p.Addr().Is4() {
+				out = appendCiliumFamilyDeny(out, ciliumIPv4Halves, nil)
+			} else {
+				out = appendCiliumFamilyDeny(out, ciliumIPv6Halves, nil)
+			}
+			return
+		}
 		out = append(out, map[string]any{keyToCIDR: []any{c}})
 	}
 	for _, c := range cfg.DefaultEgressDenyCIDRsV4() {
@@ -1001,6 +1220,21 @@ func buildCiliumEgressDeny(
 			}
 		}
 	}
+	return out
+}
+
+func appendCiliumModeDenies(
+	out []any,
+	net v1.WorkspaceNetworkSpec,
+	cfg *platform.Config,
+	ns string,
+	mode v1.EgressMode,
+	isolateEastWest bool,
+	allowedNS []string,
+	allowFQDNs []any,
+	allCarvedExcept []netip.Prefix,
+	coveredWithoutExcept map[string]bool,
+) []any {
 	// Explicitly enforce DenyAll, CIDR-only Allowlist, kube-apiserver, and cross-namespace
 	// isolation via egressDeny so additive foreign NetworkPolicies in the same namespace
 	// (e.g. workload controller NetworkPolicies) can never widen Workspace egress policy.
@@ -1016,7 +1250,7 @@ func buildCiliumEgressDeny(
 		})
 	}
 	dnsNS := strings.TrimSpace(cfg.Network.DNSNamespace)
-	switch effectiveEgressMode(net) {
+	switch mode {
 	case v1.EgressModeDenyAll:
 		// Split /0 into /1 halves per IP family rather than emitting 0.0.0.0/0 or ::/0:
 		// on IPv4-only Cilium clusters, toCIDRSet: [{cidr: "::/0"}] compiles to an
@@ -1026,19 +1260,30 @@ func buildCiliumEgressDeny(
 		out = appendCiliumCrossNamespaceDeny(out, []string{ns, dnsNS})
 	case v1.EgressModeAllowlist:
 		if isolateEastWest {
-			keep := make([]string, 0, len(allowedNS)+3)
-			keep = append(keep, ns, dnsNS)
-			keep = append(keep, allowedNS...)
-			if cfg.Ingress.Domain != "" {
-				keep = append(keep, cfg.Ingress.Namespace)
-			}
-			out = appendCiliumCrossNamespaceDeny(out, keep)
+			out = appendCiliumCrossNamespaceDeny(out, crossNSKeepList(ns, dnsNS, allowedNS, cfg))
 		}
 		if len(allowFQDNs) == 0 {
-			out = appendCiliumAllowlistCIDRDeny(out, net, cfg, profileCIDRs)
+			out = appendCiliumAllowlistCIDRDeny(out, net, cfg, allCarvedExcept, coveredWithoutExcept)
+		}
+	case v1.EgressModeAllowAll:
+		// SEC-09: Enforce cross-namespace Pod egress isolation via egressDeny in
+		// AllowAll too so additive foreign NetworkPolicies or CGNAT PodCIDRs never
+		// widen east-west Pod access across tenant namespaces.
+		if isolateEastWest {
+			out = appendCiliumCrossNamespaceDeny(out, crossNSKeepList(ns, dnsNS, allowedNS, cfg))
 		}
 	}
 	return out
+}
+
+func crossNSKeepList(ns, dnsNS string, allowedNS []string, cfg *platform.Config) []string {
+	keep := make([]string, 0, len(allowedNS)+3)
+	keep = append(keep, ns, dnsNS)
+	keep = append(keep, allowedNS...)
+	if cfg.Ingress.Domain != "" {
+		keep = append(keep, cfg.Ingress.Namespace)
+	}
+	return keep
 }
 
 func appendCiliumCrossNamespaceDeny(out []any, keepNamespaces []string) []any {
@@ -1118,7 +1363,8 @@ func appendCiliumAllowlistCIDRDeny(
 	out []any,
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,
-	profileCIDRs []string,
+	platformCarved []netip.Prefix,
+	coveredFullDeny map[string]bool,
 ) []any {
 	allowlistDenies := effectiveAllowlistDenyPrefixes(net, cfg)
 	var v4Allowed, v6Allowed []netip.Prefix
@@ -1143,14 +1389,36 @@ func appendCiliumAllowlistCIDRDeny(
 			v6Allowed = append(v6Allowed, m)
 		}
 	}
-	addAllowed(netip.MustParsePrefix(nodeLocalDNSCIDR))
-	for _, p := range platformAutoExceptPrefixes(net, cfg, profileCIDRs) {
+	nodeLocalDNS := netip.MustParsePrefix(nodeLocalDNSCIDR)
+	addAllowed(nodeLocalDNS)
+	for _, p := range platformCarved {
 		addAllowed(p)
 	}
+	platformExWithDNS := make([]netip.Prefix, 0, len(platformCarved)+1)
+	platformExWithDNS = append(platformExWithDNS, nodeLocalDNS)
+	platformExWithDNS = append(platformExWithDNS, platformCarved...)
+	emittedSubDeny := map[string]bool{}
 	for _, raw := range net.EgressAllowCIDRs {
 		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
-			if _, ok := allowPrefixWithDenies(p, allowlistDenies); ok {
+			if blk, ok := allowPrefixWithDenies(p, allowlistDenies); ok {
 				addAllowed(p)
+				// SEC-09: Re-enforce every subtracted deny range (Pod/Service/Cluster/Node/Intranet CIDRs)
+				// in egressDeny so broad tenant CIDRs (e.g. 0.0.0.0/0, 100.64.0.0/10) cannot bypass
+				// cluster/node isolation when allowlist /1 halves are opened.
+				for _, rawEx := range blk.Except {
+					if coveredFullDeny[rawEx] || emittedSubDeny[rawEx] {
+						continue
+					}
+					emittedSubDeny[rawEx] = true
+					exP, parseErr := netip.ParsePrefix(rawEx)
+					if parseErr != nil {
+						continue
+					}
+					exExcepts := mergeAutoExcepts(exP.Masked(), nil, platformExWithDNS)
+					out = append(out, map[string]any{
+						keyToCIDRSet: []any{toCIDRRule(exP.Masked().String(), exExcepts)},
+					})
+				}
 			}
 		}
 	}
@@ -1191,8 +1459,9 @@ type egressProfileResolution struct {
 	Network v1.WorkspaceNetworkSpec
 	// PortScoped lists profile CIDRs that must only be reachable on the given ports.
 	PortScoped []profilePortCIDR
-	// ProfileCIDRs lists all Tier-0 CIDRs contributed by referenced profiles (portless and port-scoped).
-	ProfileCIDRs []string
+	// PortlessProfileCIDRs lists only Tier-0 CIDRs contributed by portless referenced profiles.
+	// Port-scoped CIDRs are strictly excluded so they are never exempted portlessly (SEC-02).
+	PortlessProfileCIDRs []string
 	// ProxyProfile names the profile supplying the injected httpProxy ("" when none).
 	ProxyProfile string
 	// Unknown lists referenced profile names absent from the platform catalog.
@@ -1203,13 +1472,13 @@ type egressProfileResolution struct {
 // Workspace network spec. Domains and portless CIDRs are merged with the tenant's
 // explicit egressAllowDomains/egressAllowCIDRs and deduplicated. Referenced names
 // missing from the catalog are reported in Unknown instead of silently relaxing
-// the network policy.
+// the network policy. In DenyAll mode egressProfiles are not expanded (CON-12).
 func resolveEgressProfiles(
 	spec v1.WorkspaceNetworkSpec, profiles map[string]platform.EgressProfile,
 ) egressProfileResolution {
 	net := spec
 	res := egressProfileResolution{Network: net}
-	if len(spec.EgressProfiles) == 0 {
+	if len(spec.EgressProfiles) == 0 || effectiveEgressMode(spec) == v1.EgressModeDenyAll {
 		return res
 	}
 	domains := make([]string, 0, len(net.EgressAllowDomains))
@@ -1224,7 +1493,7 @@ func resolveEgressProfiles(
 			cidrs = append(cidrs, v)
 		}
 	}
-	seenPortScoped := make(map[string]struct{}, len(profiles))
+	portScopedIdx := make(map[string]int, len(profiles))
 	for _, raw := range spec.EgressProfiles {
 		name := strings.TrimSpace(raw)
 		if name == "" {
@@ -1247,18 +1516,25 @@ func resolveEgressProfiles(
 			if v == "" {
 				continue
 			}
-			res.ProfileCIDRs = append(res.ProfileCIDRs, v)
 			if len(profile.Ports) > 0 {
-				if _, dup := seenPortScoped[v]; dup {
+				// BUG-23: Merge ports when multiple referenced profiles target the same CIDR.
+				if idx, dup := portScopedIdx[v]; dup {
+					merged := append(res.PortScoped[idx].Ports, profile.Ports...)
+					slices.Sort(merged)
+					res.PortScoped[idx].Ports = slices.Compact(merged)
 					continue
 				}
-				seenPortScoped[v] = struct{}{}
+				ports := slices.Clone(profile.Ports)
+				slices.Sort(ports)
+				ports = slices.Compact(ports)
+				portScopedIdx[v] = len(res.PortScoped)
 				res.PortScoped = append(res.PortScoped, profilePortCIDR{
 					CIDR:  v,
-					Ports: slices.Clone(profile.Ports),
+					Ports: ports,
 				})
 				continue
 			}
+			res.PortlessProfileCIDRs = append(res.PortlessProfileCIDRs, v)
 			cidrs = append(cidrs, v)
 		}
 		if profile.HTTPProxy != "" && res.ProxyProfile == "" {
@@ -1267,10 +1543,10 @@ func resolveEgressProfiles(
 	}
 	slices.Sort(domains)
 	slices.Sort(cidrs)
-	slices.Sort(res.ProfileCIDRs)
+	slices.Sort(res.PortlessProfileCIDRs)
 	res.Network.EgressAllowDomains = slices.Compact(domains)
 	res.Network.EgressAllowCIDRs = slices.Compact(cidrs)
-	res.ProfileCIDRs = slices.Compact(res.ProfileCIDRs)
+	res.PortlessProfileCIDRs = slices.Compact(res.PortlessProfileCIDRs)
 	slices.Sort(res.Unknown)
 	return res
 }

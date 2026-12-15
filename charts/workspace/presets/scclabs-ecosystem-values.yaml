@@ -66,23 +66,13 @@ admissionPolicy:
 platform:
   config:
     security:
+      ## protectedManagedBy, reservedSecretNames, reservedSecretPrefixes, and
+      ## exemptNamespaceSuffixes are automatically synced from admissionPolicy.*
+      ## by configmap-platform.yaml (single source of truth).
       protectedMetadataPrefixes:
         - gateway.scclabs.dev/
         - imgbuild.scclabs.dev/
         - obs.scclabs.dev/
-      protectedManagedBy:
-        - workspace
-        - imgbuild
-        - observability
-        - devbox
-      reservedSecretNames:
-        - imgbuild-registry-pull
-        - observability-credentials
-        - observability-grafana-login
-      reservedSecretPrefixes:
-        - devbox-commit-
-      exemptNamespaceSuffixes:
-        - "-build"
     ## Recommended network boundary alignment when running DevBox inside Workspace namespaces
     ## (single source of truth in Workspace; disable devbox's overlapping tenant NetworkPolicy
     ## and devbox-cilium-nodelocaldns CCNP once the ingress/egress peers below are deployed):

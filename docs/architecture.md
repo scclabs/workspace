@@ -6,8 +6,8 @@
 | --- | --- | --- |
 | 硬件规格 | `InstanceType` | 定义可选算力切片（CPU、内存、多厂商 GPU / 受控 MIG、RDMA、节点选择器、容忍度），供 Webhook 注入与前端展示（仅 Tier 0 集群管理员可写） |
 | 物理供给 | `ResourcePool` | 节点归属、污点权属同步、N+1 热备、Kueue TAS 拓扑声明（`topologyLevels`/`topologyName`）、动态可调度容量、桶化空闲槽位（`freeGPUBuckets`）与截断保护（`nodeSlotsTruncated`）；仅 Tier 0 可写 |
-| 逻辑调度 | Kueue（`Topology` / `ResourceFlavor` / `Cohort` / `ClusterQueue` / `LocalQueue`） | CPU / 内存 / 多厂商 GPU 配额、三层正交队列（`reserved` / `ondemand` / `spot`）、默认共享弹性 `ClusterQueue`（`ws-shared-<cohort>-*`）、分级部门 Cohort、Fair Sharing、保底与借用夺回、拓扑感知调度（TAS）与 `Hold`/`HoldAndDrain` |
-| 租户预设 | `WorkspaceTemplate` | Tier 0 集群管理员维护的模板目录（`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`），在 `Workspace` 创建期一次性物化到 `Workspace.spec`（仅 Tier 0 可写） |
+| 逻辑调度 | Kueue（`Topology` / `ResourceFlavor` / `Cohort` / `ClusterQueue` / `LocalQueue`） | CPU / 内存 / 多厂商 GPU 配额、三层正交队列（`reserved` / `ondemand` / `spot`）、默认共享弹性 `ClusterQueue`（`shared-<cohort>-*`）、分级部门 Cohort、Fair Sharing、保底与借用夺回、拓扑感知调度（TAS）与 `Hold`/`HoldAndDrain` |
+| 租户预设 | `WorkspaceTemplate` | Tier 0 集群管理员维护的模板目录（`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,deletionProtection,lifecycle}`），在 `Workspace` 创建期一次性物化到 `Workspace.spec`（仅 Tier 0 可写） |
 | 租户边界 | `Workspace` | 唯一租户治理入口：管理托管或纳管的 Namespace（自定义元数据、`expiresAt` 生命周期、`deletionProtection` 防删锁、共享资源同步），并在进程内按需分阶段投影网络隔离、配额（含 `storagePools` 白名单与 `LimitRange`）、三层算力队列与托管 RoleBinding TTL/冻结；租户访问控制由纯 `client-go` 零 CRD 原生方案（`pkg/access` + `kubectl ws access`）直接编排标准 SA/`RoleBinding`/`TokenRequest` |
 
 设计原则：
@@ -24,13 +24,13 @@
 ```text
 Node ──► NodeHardwareProbeReconciler ──► 节点硬件标签(多厂商 GPU) / elastic-* ResourcePool / InstanceType
                                               │
-Node + ResourcePool ──────────────────► HardwareCatalogSyncReconciler ──► 内存集群硬件目录快照 (ClusterHardwareCatalog)
-                                              │
 ResourcePool ─────────────────────────► ResourcePoolReconciler ─────────► 节点污点同步、动态容量、freeGPUBuckets 与 nodeSlots
                                               │
-Workspace (compute) ──────────────────► CohortProjectionReconciler ─────► Kueue Topology + ResourceFlavor (<family>)
-                                              │                           + 根 Cohort (root-gpu-pool) + 部门中间 Cohort
-                                              │                           + 共享弹性 ClusterQueue (ws-shared-<cohort>-*)
+Workspace (compute) + Node + Pool ────► CohortProjectionReconciler ─────► Kueue Topology + ResourceFlavor (<family>)
+                                              │                           + WorkloadPriorityClass + 根/部门 Cohort
+                                              │                           + 共享弹性 ClusterQueue (shared-<cohort>-*)
+                                              │                           + 发布 ConfigMap/workspace-hardware-catalog
+                                              ├──► HardwareCatalogSyncReconciler（分片读取 ConfigMap，零 Node Watch）
 Kueue Workload ───────────────────────► WorkloadAccountingReconciler ───► workspace_compute_gpu_seconds_total 计量累加
                                               ▼
 WorkspaceTemplate (Tier 0) ──► WorkspaceMutator (CREATE 物化到 Workspace.spec)
@@ -40,24 +40,25 @@ Workspace ──────────────────► WorkspaceRec
                                 ├─► Quota 阶段   ──► ResourceQuota（含 storagePools 白名单）+ 可选 LimitRange
                                 ├─► Queue 阶段   ──► Kueue LocalQueue + 专属/共享 ClusterQueue + queue-managed 治理标签
                                 ├─► RBAC 生命周期 ──► 托管 Tier 2 RoleBinding TTL 到期清理与到期无损冻结/恢复
-                                └─► SharedResources 同步 ──► NamespaceSyncReconciler (ConfigMap / 带 shareable=true 的 Secret)
+                                └─► 共享资源阶段 ──► Workspace 托管 NS 的 ConfigMap / 带 shareable=true 的 Secret 与 CSI 掩码
+独立 sync-shared/access-enabled NS ───► NamespaceSyncReconciler（仅服务非 Workspace 独立命名空间）
 ```
 
-`CohortProjectionReconciler` 与 `WorkloadAccountingReconciler` 仅在启用 `resourcePool` 控制器且集群提供 Kueue `v1beta2` 时在 `shardID == 0` 上注册。
+`CohortProjectionReconciler` 与 `WorkloadAccountingReconciler` 仅在启用 `resourcePool` 控制器、集群提供 Kueue `v1beta2` 且运行在集群级全局模式（`--mode=global`，或非 `workspace-shard` 模式下 `shardID == 0`）时注册；`--mode=workspace-shard` 下即使 `shardID == 0` 也不运行任何集群级全局控制器。
 
 ### 组件职责
 
 | 组件 | 行为 |
 | --- | --- |
-| `NodeHardwareProbeReconciler` | 识别 NVIDIA（`nvidia.com/gpu`）、平台 `gpu.resourceNames` 配置项及通用 `*/gpu` / `huawei.com/Ascend*` 加速卡；写入归一化标签（`gpu-model`、`rdma`）；为未显式归池节点合成 `elastic-<family>` 池；扣除系统预留后确定性生成切片 `InstanceType`；幂等自愈 4 个平台 `PriorityClass` |
-| `HardwareCatalogSyncReconciler` | `global` 进程监听 `Node`/`ResourcePool` 变更维护不可变硬件目录快照并发布至 `ConfigMap/workspace-hardware-catalog`，`workspace-shard` 进程直接读取该 ConfigMap 实现零 `Node` Watch |
+| `NodeHardwareProbeReconciler` | 识别 NVIDIA（`nvidia.com/gpu`）、平台 `gpu.resourceNames` 配置项及通用 `*/gpu` / `huawei.com/Ascend*` 加速卡；写入归一化标签（`gpu-model`、`rdma`）；为未显式归池节点合成 `elastic-<family>` 池（豁免 `hardware-unhealthy`/`node-warming` 与池托管污点）；扣除系统预留后确定性生成切片 `InstanceType` |
+| `HardwareCatalogSyncReconciler` | 在 `workspace-shard` 与非 0 分片进程监听并读取 `ConfigMap/workspace-hardware-catalog` 维护内存不可变硬件目录快照，实现分片零 `Node` Watch |
 | `ResourcePoolReconciler` | 依托零 DeepCopy `ClusterTopologyIndex` 与 64 桶分片锁 `NodePodAccountingIndex`，O(1) 路由 Pod/Node 事件、乐观锁同步污点、自动剔除硬件不健康节点并上报容量指标 |
-| `CohortProjectionReconciler` | 聚合节点、池与所有物化后 `Workspace` 的 `reserved` 保底配额，校验 N+1 不变量，O(1) 推导共享弹性 `ClusterQueue`（`ws-shared-<cohort>-{ondemand,spot}`）、`ResourceFlavor` 与分级 Cohort |
-| `WorkloadAccountingReconciler` | 使用裁剪后的轻量 Kueue `Workload` 投影缓存监听作业完成/抢占事件，通过 24h TTL + 有界 FIFO `dedupRing` 去重累加 `workspace_compute_gpu_seconds_total`，并监听 `Workspace` 删除实时回收指标 |
-| `WorkspaceReconciler` | 唯一租户核心控制器：基于 `dirtyStages` 位掩码与输入摘要短路分阶段执行 Namespace / Network / Quota / Queue / RBAC 投影与到期冻结/吊销，零同步外部 HTTP 调用 |
+| `CohortProjectionReconciler` | 聚合节点、池与所有物化后 `Workspace` 的 `reserved` 保底配额，校验 N+1 不变量，O(1) 推导共享弹性 `ClusterQueue`（`shared-<cohort>-{ondemand,spot}`）、`ResourceFlavor`、`Topology`、分级 Cohort 与 `WorkloadPriorityClass`（`ws-reserved`/`ws-ondemand`/`ws-spot`），并发布 `ConfigMap/workspace-hardware-catalog` |
+| `WorkloadAccountingReconciler` | 使用裁剪后的轻量 Kueue `Workload` 投影缓存监听作业完成/抢占事件，通过 24h TTL + 有界 FIFO `dedupRing` 去重累加 `workspace_compute_gpu_seconds_total`，并监听 `Workspace` 删除实时回收与防复活 |
+| `WorkspaceReconciler` | 唯一租户核心控制器：基于 `dirtyStages` 位掩码与输入摘要短路分阶段执行 Namespace / Network / Quota / Queue / RBAC / 共享资源投影与到期冻结/吊销，零同步外部 HTTP 调用 |
 | `WorkspaceRegistryReconciler`（可选） | 独立异步 Harbor 控制器（专属队列、4 并发、15s 超时、令牌桶限流与 5 次失败/30s 熔断）：通过控制器只读 `Workspace.Status.Registry` 管理项目、策略、双槽拉取 Robot 抖动轮换与删除清理，与主协调热路径完全解耦 |
-| `ShardRebalancer` | 在 `global`（或 Shard 0）启动期一次性扫描并批量修正因变更 `--shard-count` 产生的过期 `workspace.scclabs.dev/shard` 标签 |
-| `NamespaceSyncReconciler` | 与 `WorkspaceReconciler` 共用共享同步引擎，镜像 `sharedResources` 与 CSI 掩码 ConfigMap，并定时巡检独立 `access-enabled=true` Namespace 过期 RoleBinding 与 SA 吊销 |
+| `ShardRebalancer` | 在 `global`（或 Shard 0）启动期一次性扫描并批量修正因变更 `--shard-count` 产生的过期 `workspace.scclabs.dev/shard` 标签（含终止中 Workspace 及独立 `access-enabled`/`sync-shared` Namespace） |
+| `NamespaceSyncReconciler` | 严格仅服务**非 Workspace 托管**的独立 `sync-shared=true` / `access-enabled=true` Namespace，镜像 `sharedResources` 与 CSI 掩码 ConfigMap，并定时巡检独立命名空间过期 RoleBinding 与 SA 吊销（与 `WorkspaceReconciler` 零职责重叠） |
 | `WorkspaceMutator` / `PodMutator` / `WorkloadMutator`（可选） | 启用 Webhook 时注册 `/mutate-workspace-scclabs-dev-v1alpha1-workspace`、`/mutate--v1-pod` 与 `/mutate-workload`，基于 SIEVE 缓存、`singleflight` 合并与纯本地投影缓存实现微秒级零 APIServer GET 准入 |
 
 ## 存量 Namespace 纳管、可配置豁免与解耦集成
@@ -93,14 +94,14 @@ Workspace ──────────────────► WorkspaceRec
 
 - **三分控制面与原生水平分片（`topology.splitControlPlane` / `manager.sharding`）**：支持将控制面解耦为高可用 `global-controller` Deployment（`--mode=global --leader-elect`）、同构 `workspace-shard` StatefulSet（`--mode=workspace-shard`，1/S 全量服务端分片过滤且零 `Node`/`Pod` Watch，启动期由 `ShardRebalancer` 修正历史分片标签）与独立无状态只读 Webhook Deployment（`--mode=webhook`，专属最小权限 SA `<fullname>-webhook` + HPA）。开启多分片与 Webhook 时 Chart 渲染期强制要求 `webhook.deployment.dedicated=true`。
 - **Webhook 独立无状态 Deployment + HPA（`webhook.deployment.dedicated`）**：开启 `webhook.deployment.dedicated=true` 后，Chart 将控制面拆分为 Controller（`--mode=controller`，零 `:9443` 暴露）与独立无状态 Webhook Deployment（`--mode=webhook`，挂载证书、Service、可选 `HorizontalPodAutoscaler` 与独立 `PodDisruptionBudget`），独立应对大规模并发提交洪峰。
-- **`WorkspaceTemplate` 创建期物化**：`WorkspaceMutator` 在 `Workspace` CREATE 时直接将 `WorkspaceTemplate.spec.defaults` 合并写入 `Workspace.spec` 并记录 `workspace.scclabs.dev/template-applied` 注解（无 Webhook 模式下由 `WorkspaceReconciler` 兜底补写回 `Workspace.spec` 并监听 `WorkspaceTemplate` 事件重试），保证 Webhook、Cohort、ResourcePool、VAP 与 `kubectl-ws` 始终读取同一份权威 `Workspace.spec`。
+- **`WorkspaceTemplate` 创建期物化**：`WorkspaceMutator` 在 `Workspace` CREATE 时直接将 `WorkspaceTemplate.spec.defaults` 合并写入 `Workspace.spec`（不写入易与 VAP 冲突的注解），由 `WorkspaceReconciler` 持久化至只读子资源 `Workspace.status.appliedTemplate`（无 Webhook 模式下由控制器兜底物化并监听 `WorkspaceTemplate` 事件重试），保证 Webhook、Cohort、ResourcePool、VAP 与 `kubectl-ws` 始终读取同一份权威 `Workspace.spec`。
 - **不健康节点自动剔除**：通过平台配置 `resourcePool.unhealthyNodeConditions`（支持可选 `reason` 匹配）/ `unhealthyNodeLabels` 匹配硬件故障节点，`ResourcePoolReconciler` 将其从 `schedulableGPU` 剔除，并可触发 `WorkspaceResourcePoolUnhealthyNodes` 告警。
 
 ## 调度机制
 
 ### PriorityClass
 
-4 个标准 `PriorityClass` 由 Helm Chart 静态模板直接渲染（`priorityClasses.enabled=true`，不依赖 `resourcePool.enabled`），同时控制器启动时执行幂等校验/自愈：
+4 个标准 `PriorityClass` 由 Helm Chart `priorityclasses.yaml` 作为唯一声明式真相源静态渲染（`priorityClasses.enabled=true`，不依赖 `resourcePool.enabled`）：
 
 | PriorityClass | 值 | 抢占策略 | 用途 |
 | --- | ---: | --- | --- |
@@ -118,8 +119,8 @@ Workspace ──────────────────► WorkspaceRec
 | 队列 | LocalQueue 名 | 默认 ClusterQueue 名 | 计费与配额语义 |
 | --- | --- | --- | --- |
 | 预付费保底 | `reserved` | `<ns>-reserved` | `nominalQuota = reserved.quotas[].gpus`，`borrowingLimit = 0`（绝不超支），支持 `lendingLimitGPUs` 与 `queueingStrategy` |
-| 后付费按量 | `ondemand` | `ws-shared-<cohort>-ondemand`（或专属 `<ns>-ondemand`） | `nominalQuota = 0`，从 Cohort 借用弹性算力，支持 `borrowLimitByFamily`、`queueingStrategy` 与 `fairSharingWeight` |
-| 后付费抢占 | `spot` | `ws-shared-<cohort>-spot`（或专属 `<ns>-spot`） | `nominalQuota = 0`（平台默认 `spotEnabled: false`，按需开启），机会主义借用，缺省注入 `ws-spot`，准入层禁止混入高优先级 |
+| 后付费按量 | `ondemand` | `shared-<cohort>-ondemand`（或专属 `<ns>-ondemand`） | `nominalQuota = 0`，从 Cohort 借用弹性算力，支持 `borrowLimitByFamily`、`queueingStrategy` 与 `fairSharingWeight` |
+| 后付费抢占 | `spot` | `shared-<cohort>-spot`（或专属 `<ns>-spot`） | `nominalQuota = 0`（平台默认 `spotEnabled: false`，按需开启），机会主义借用，缺省注入 `ws-spot`，准入层禁止混入高优先级 |
 
 当 `spec.compute.defaultQueue` 未显式指定时，有效默认队列按 **`reserved -> ondemand -> spot`** 顺序自动回退至首个已启用的队列。
 
@@ -128,7 +129,7 @@ Flavor 统一按硬件族命名为 `<family>`（`naming.HardwareFamilyKey(gpuMod
 - **分级部门 Cohort（`cohort`）**：未配置时 `ClusterQueue` 直接挂在根 Cohort `root-gpu-pool` 下；配置 `cohort: <dept>` 时，`CohortProjectionReconciler` 自动创建并维护中间部门 Cohort（`parentName: root-gpu-pool`），使同部门工作空间优先在部门内互相借用，空闲时再向上跨部门共享。
 - **Fair Sharing（`fairSharingWeight`）**：支持在 `Workspace.spec.compute.fairSharingWeight` 或各队列级 `ondemand.fairSharingWeight` / `spot.fairSharingWeight`（范围 `1..10000`）配置，或通过平台配置 `compute.enableFairSharing: true` 全局启用默认权重。
 - **排队策略（`queueingStrategy`）**：支持 `BestEffortFIFO`（默认）与 `StrictFIFO`，可在平台级（`compute.{reserved,ondemand,spot}QueueingStrategy`）或队列级（`spec.compute.{reserved,ondemand,spot}.queueingStrategy`）配置。
-- **暂停与排空（`suspend` / `suspendPolicy`）**：`suspend: true`（或 `Workspace.spec.expiresAt` 到期触发自动暂停）时，将所有托管队列切换为 `Hold`（默认，仅拦截新任务入队）或 `HoldAndDrain`（同时驱逐运行中工作负载）。
+- **暂停与排空（`suspend` / `suspendPolicy`）**：`suspend: true`（或 `Workspace.spec.expiresAt` 到期触发自动暂停）时，共享弹性队列就地更新 `LocalQueue.spec.stopPolicy`，专属队列更新 `ClusterQueue.spec.stopPolicy` 为 `Hold`（默认，仅拦截新任务入队）或 `HoldAndDrain`（同时驱逐运行中工作负载）。
 - **最大执行时长默认值与上限（`maxExecutionTime`）**：Webhook 直接从本地缓存中的物化 `Workspace.spec.compute` 读取队列级 `reserved.maxExecutionTime` / `ondemand.maxExecutionTime` / `spot.maxExecutionTime`（缺省回退 `compute.maxExecutionTime`），对 `spot` 队列全量负载以及 `reserved`/`ondemand` 中的批处理与独立 Pod 自动补齐默认值并在 `CREATE`/`UPDATE` 阶段强制校验上限，同时对 `reserved`/`ondemand` 中的常驻服务跳过默认超时注入；`tenant-policy` 在 Pod `UPDATE` 阶段锁定 `kueue.x-k8s.io/max-exec-time-seconds` 不可变。
 
 ### 拓扑感知调度（Kueue TAS）

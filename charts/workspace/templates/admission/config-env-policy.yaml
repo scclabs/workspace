@@ -4,9 +4,10 @@
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
+{{- $forbiddenAccelEnvsCEL := include "workspace.forbiddenAcceleratorEnvKeysCEL" . }}
 {{- /*
-Prevents envFrom TOCTOU GPU isolation escape by blocking NVIDIA_VISIBLE_DEVICES
-and NVIDIA_MOUNT_DEVICES keys inside tenant ConfigMaps and Secrets on CREATE and UPDATE.
+Prevents envFrom TOCTOU GPU isolation escape by blocking accelerator visibility
+env keys inside tenant ConfigMaps and Secrets on CREATE and UPDATE.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -38,22 +39,10 @@ spec:
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   validations:
   - expression: >-
-      !(has(dyn(object).data) && [
-        'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
-        'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
-        'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
-      ].exists(k, k in dyn(object).data)) &&
-      !(has(dyn(object).stringData) && [
-        'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
-        'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
-        'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
-      ].exists(k, k in dyn(object).stringData)) &&
-      !(has(dyn(object).binaryData) && [
-        'NVIDIA_VISIBLE_DEVICES', 'NVIDIA_MOUNT_DEVICES',
-        'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
-        'ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'
-      ].exists(k, k in dyn(object).binaryData))
-    message: "Accelerator device visibility env keys (NVIDIA_VISIBLE_DEVICES, NVIDIA_MOUNT_DEVICES, ROCR_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES, GPU_DEVICE_ORDINAL, ASCEND_RT_VISIBLE_DEVICES, ASCEND_VISIBLE_DEVICES) are forbidden in tenant ConfigMaps and Secrets"
+      !(has(dyn(object).data) && [{{ $forbiddenAccelEnvsCEL }}].exists(k, k in dyn(object).data)) &&
+      !(has(dyn(object).stringData) && [{{ $forbiddenAccelEnvsCEL }}].exists(k, k in dyn(object).stringData)) &&
+      !(has(dyn(object).binaryData) && [{{ $forbiddenAccelEnvsCEL }}].exists(k, k in dyn(object).binaryData))
+    message: "Accelerator device visibility env keys (NVIDIA_VISIBLE_DEVICES, NVIDIA_MOUNT_DEVICES, ROCR_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES, GPU_DEVICE_ORDINAL, ASCEND_RT_VISIBLE_DEVICES, ASCEND_VISIBLE_DEVICES, and configured vendorRules keys) are forbidden in tenant ConfigMaps and Secrets"
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $configEnvPolicyName "bindingSuffix" "config-env-policy-binding" "legacySuffix" "config-env-policy-legacy-binding" "actions" $tenantActions) }}

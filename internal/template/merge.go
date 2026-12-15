@@ -49,18 +49,22 @@ func mergeNetwork(dst, def *v1.WorkspaceNetworkSpec) *v1.WorkspaceNetworkSpec {
 	if dst.EgressMode == "" {
 		dst.EgressMode = def.EgressMode
 	}
-	if len(dst.EgressAllowCIDRs) == 0 && len(def.EgressAllowCIDRs) > 0 {
-		dst.EgressAllowCIDRs = def.EgressAllowCIDRs
-	}
-	if len(dst.EgressAllowDomains) == 0 && len(def.EgressAllowDomains) > 0 {
-		dst.EgressAllowDomains = def.EgressAllowDomains
+	// BUG-09: Never inherit allowlist/egressProfiles/allowKubeAPIServer into a DenyAll
+	// workspace, which would violate WorkspaceNetworkSpec CRD CEL rules.
+	if dst.EgressMode != v1.EgressModeDenyAll {
+		if len(dst.EgressAllowCIDRs) == 0 && len(def.EgressAllowCIDRs) > 0 {
+			dst.EgressAllowCIDRs = def.EgressAllowCIDRs
+		}
+		if len(dst.EgressAllowDomains) == 0 && len(def.EgressAllowDomains) > 0 {
+			dst.EgressAllowDomains = def.EgressAllowDomains
+		}
+		dst.AllowKubeAPIServer = ptrOr(dst.AllowKubeAPIServer, def.AllowKubeAPIServer)
+		if len(dst.EgressProfiles) == 0 && len(def.EgressProfiles) > 0 {
+			dst.EgressProfiles = def.EgressProfiles
+		}
 	}
 	if len(dst.EgressDenyCIDRs) == 0 && len(def.EgressDenyCIDRs) > 0 {
 		dst.EgressDenyCIDRs = def.EgressDenyCIDRs
-	}
-	dst.AllowKubeAPIServer = ptrOr(dst.AllowKubeAPIServer, def.AllowKubeAPIServer)
-	if len(dst.EgressProfiles) == 0 && len(def.EgressProfiles) > 0 {
-		dst.EgressProfiles = def.EgressProfiles
 	}
 	dst.InjectProxy = ptrOr(dst.InjectProxy, def.InjectProxy)
 	if dst.GatewayAccessMode == "" {
@@ -97,13 +101,68 @@ func mergeLimitRange(dst, def *v1.ContainerLimitRange) *v1.ContainerLimitRange {
 	if dst == nil {
 		return def
 	}
-	dst.DefaultCPU = ptrOr(dst.DefaultCPU, def.DefaultCPU)
-	dst.DefaultMemory = ptrOr(dst.DefaultMemory, def.DefaultMemory)
-	dst.DefaultRequestCPU = ptrOr(dst.DefaultRequestCPU, def.DefaultRequestCPU)
-	dst.DefaultRequestMemory = ptrOr(dst.DefaultRequestMemory, def.DefaultRequestMemory)
 	dst.MaxCPU = ptrOr(dst.MaxCPU, def.MaxCPU)
 	dst.MaxMemory = ptrOr(dst.MaxMemory, def.MaxMemory)
+	// BUG-09: Only inherit template defaults that satisfy ContainerLimitRange CEL
+	// ordering (defaultRequest <= default <= max) against explicit Workspace bounds.
+	if dst.DefaultCPU == nil && def.DefaultCPU != nil {
+		q := def.DefaultCPU.DeepCopy()
+		if dst.MaxCPU != nil && q.Cmp(*dst.MaxCPU) > 0 {
+			q = dst.MaxCPU.DeepCopy()
+		}
+		if dst.DefaultRequestCPU == nil || q.Cmp(*dst.DefaultRequestCPU) >= 0 {
+			dst.DefaultCPU = &q
+		}
+	}
+	if dst.DefaultMemory == nil && def.DefaultMemory != nil {
+		q := def.DefaultMemory.DeepCopy()
+		if dst.MaxMemory != nil && q.Cmp(*dst.MaxMemory) > 0 {
+			q = dst.MaxMemory.DeepCopy()
+		}
+		if dst.DefaultRequestMemory == nil || q.Cmp(*dst.DefaultRequestMemory) >= 0 {
+			dst.DefaultMemory = &q
+		}
+	}
+	if dst.DefaultRequestCPU == nil && def.DefaultRequestCPU != nil {
+		q := def.DefaultRequestCPU.DeepCopy()
+		if dst.DefaultCPU != nil && q.Cmp(*dst.DefaultCPU) > 0 {
+			q = dst.DefaultCPU.DeepCopy()
+		}
+		if dst.MaxCPU != nil && q.Cmp(*dst.MaxCPU) > 0 {
+			q = dst.MaxCPU.DeepCopy()
+		}
+		dst.DefaultRequestCPU = &q
+	}
+	if dst.DefaultRequestMemory == nil && def.DefaultRequestMemory != nil {
+		q := def.DefaultRequestMemory.DeepCopy()
+		if dst.DefaultMemory != nil && q.Cmp(*dst.DefaultMemory) > 0 {
+			q = dst.DefaultMemory.DeepCopy()
+		}
+		if dst.MaxMemory != nil && q.Cmp(*dst.MaxMemory) > 0 {
+			q = dst.MaxMemory.DeepCopy()
+		}
+		dst.DefaultRequestMemory = &q
+	}
 	return dst
+}
+
+func isMergedQueueEnabledForDefault(c *v1.WorkspaceComputeSpec, queue string) bool {
+	switch queue {
+	case "reserved":
+		if c.Reserved == nil {
+			return false
+		}
+		if c.Reserved.Enabled != nil {
+			return *c.Reserved.Enabled
+		}
+		return len(c.Reserved.Quotas) > 0
+	case "ondemand":
+		return c.OnDemand == nil || c.OnDemand.Enabled == nil || *c.OnDemand.Enabled
+	case "spot":
+		return c.Spot == nil || c.Spot.Enabled == nil || *c.Spot.Enabled
+	default:
+		return false
+	}
 }
 
 func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
@@ -113,7 +172,12 @@ func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
 	if dst == nil {
 		return def
 	}
-	if dst.DefaultQueue == "" {
+	dst.Reserved = mergeReserved(dst.Reserved, def.Reserved)
+	dst.OnDemand = mergeElastic(dst.OnDemand, def.OnDemand)
+	dst.Spot = mergeElastic(dst.Spot, def.Spot)
+	// BUG-09: Only inherit template defaultQueue when that queue is not explicitly
+	// disabled in the merged Workspace compute spec.
+	if dst.DefaultQueue == "" && def.DefaultQueue != "" && isMergedQueueEnabledForDefault(dst, def.DefaultQueue) {
 		dst.DefaultQueue = def.DefaultQueue
 	}
 	if dst.DefaultInstanceType == "" {
@@ -127,9 +191,6 @@ func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
 		dst.Cohort = def.Cohort
 	}
 	dst.MaxExecutionTime = ptrOr(dst.MaxExecutionTime, def.MaxExecutionTime)
-	dst.Reserved = mergeReserved(dst.Reserved, def.Reserved)
-	dst.OnDemand = mergeElastic(dst.OnDemand, def.OnDemand)
-	dst.Spot = mergeElastic(dst.Spot, def.Spot)
 	dst.DefaultJobTTLSecondsAfterFinished = ptrOr(
 		dst.DefaultJobTTLSecondsAfterFinished, def.DefaultJobTTLSecondsAfterFinished)
 	if len(dst.AllowedPriorityClasses) == 0 && len(def.AllowedPriorityClasses) > 0 {
@@ -150,7 +211,8 @@ func mergeReserved(dst, def *v1.WorkspaceReservedQueueSpec) *v1.WorkspaceReserve
 	if dst.QueueingStrategy == "" {
 		dst.QueueingStrategy = def.QueueingStrategy
 	}
-	if len(dst.Quotas) == 0 && len(def.Quotas) > 0 {
+	// BUG-09: Do not inherit template quotas when Workspace explicitly disabled reserved.
+	if (dst.Enabled == nil || *dst.Enabled) && len(dst.Quotas) == 0 && len(def.Quotas) > 0 {
 		dst.Quotas = def.Quotas
 	}
 	return dst

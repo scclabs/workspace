@@ -124,7 +124,7 @@ type ResourcePoolSpec struct {
 	// +kubebuilder:validation:MaxItems=8
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=317
-	// +kubebuilder:validation:XValidation:rule="self.all(l, !l.contains(' ')) && self.all(l, self.filter(x, x == l).size() == 1)",message="topologyLevels entries must be unique non-whitespace node label keys"
+	// +kubebuilder:validation:XValidation:rule="self.all(l, l.matches('^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$')) && self.all(l, self.filter(x, x == l).size() == 1)",message="topologyLevels entries must be unique valid Kubernetes node label keys"
 	TopologyLevels []string `json:"topologyLevels,omitempty"`
 	// healthCheck optionally excludes hardware-degraded member nodes (Xid/ECC errors,
 	// NVLink/RDMA link-down) from sellable capacity and optionally auto-taints them.

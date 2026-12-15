@@ -88,23 +88,40 @@ func isOptionalInstanceType(info *admissionNamespaceInfo, cfg *platform.Config) 
 	return true
 }
 
-// validateFinalRuntimeClass ensures runtimeClassName=nvidia is only used on Pods
-// requesting a positive nvidia.com/gpu quantity (or a webhook-granted nvidia.com/mig-*
-// resource when allowMIG is true), blocking 0-GPU and non-NVIDIA runtime smuggling.
-func validateFinalRuntimeClass(ps *corev1.PodSpec, allowMIG bool, extraGPUs ...string) error {
-	if ps == nil || ps.RuntimeClassName == nil || *ps.RuntimeClassName != runtimeClassNVIDIA {
+// validateFinalRuntimeClass ensures GPU/accelerator RuntimeClasses (nvidia or any
+// vendorRules[].runtimeClassName) are only used on Pods requesting a positive
+// matching accelerator resource (or webhook-granted MIG when allowMIG is true),
+// blocking 0-GPU runtime smuggling (SEC-03).
+func validateFinalRuntimeClass(ps *corev1.PodSpec, allowMIG bool, cfg *platform.Config, extraGPUs ...string) error {
+	if ps == nil || ps.RuntimeClassName == nil || *ps.RuntimeClassName == "" {
 		return nil
 	}
-	bounds, err := podUpperBoundResourcesWithExtra(ps, extraGPUs)
-	if err != nil {
-		return err
+	rc := *ps.RuntimeClassName
+	if rc == runtimeClassNVIDIA {
+		bounds, err := podUpperBoundResourcesWithExtra(ps, extraGPUs)
+		if err != nil {
+			return err
+		}
+		if bounds.nvidiaGPU <= 0 && (!allowMIG || bounds.migGPU <= 0) {
+			return denyErr(
+				reasonSecurityGuard,
+				"runtimeClassName %q requires a positive %s resource request in Workspace namespaces",
+				runtimeClassNVIDIA, instancetype.ResourceGPU,
+			)
+		}
+		return nil
 	}
-	if bounds.nvidiaGPU <= 0 && (!allowMIG || bounds.migGPU <= 0) {
-		return denyErr(
-			reasonSecurityGuard,
-			"runtimeClassName %q requires a positive %s resource request in Workspace namespaces",
-			runtimeClassNVIDIA, instancetype.ResourceGPU,
-		)
+	for _, r := range effectiveVendorRules(cfg) {
+		if r.RuntimeClassName != "" && r.RuntimeClassName == rc {
+			if !podSpecRequestsVendorResource(ps, r) {
+				return denyErr(
+					reasonSecurityGuard,
+					"runtimeClassName %q requires a positive %s resource request in Workspace namespaces",
+					rc, r.ResourcePrefix,
+				)
+			}
+			return nil
+		}
 	}
 	return nil
 }
@@ -692,7 +709,7 @@ func resolveOptionalRDMAInstanceType(
 		if it.Spec.RDMA == nil || it.Spec.GPU <= 0 || isMIGInstanceType(it) {
 			continue
 		}
-		if pinnedSlug != "" && naming.GPUSlug(it.Spec.GPUModel) != pinnedSlug {
+		if pinnedSlug != "" && !instanceTypeMatchesGPUSlug(it, pinnedSlug) {
 			continue
 		}
 		if it.Spec.GPU > maxRequiredGPU {
@@ -710,4 +727,20 @@ func resolveOptionalRDMAInstanceType(
 		)
 	}
 	return best, nil
+}
+
+func instanceTypeMatchesGPUSlug(it *v1.InstanceType, pinnedSlug string) bool {
+	if it == nil || pinnedSlug == "" {
+		return true
+	}
+	if naming.GPUSlug(it.Spec.GPUModel) == pinnedSlug {
+		return true
+	}
+	if strings.Contains(it.Spec.GPUModel, "/") && naming.GPUSlugFromResourceName(it.Spec.GPUModel) == pinnedSlug {
+		return true
+	}
+	if raw := it.Spec.NodeSelector[naming.LabelGPUModel]; raw != "" && naming.GPUSlug(raw) == pinnedSlug {
+		return true
+	}
+	return strings.HasPrefix(it.Name, "gpu-"+pinnedSlug+"-")
 }

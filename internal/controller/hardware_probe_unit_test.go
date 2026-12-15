@@ -23,7 +23,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -683,24 +682,5 @@ func TestHardwareProbeResourcePoolWatchScoping(t *testing.T) {
 	h.Update(context.Background(), event.UpdateEvent{ObjectOld: manualRP, ObjectNew: manualUpdated}, wq)
 	if got := drainQueue(wq); len(got) != 0 {
 		t.Fatalf("manual pool non-selector Update should enqueue 0 nodes, got %v", got)
-	}
-}
-
-func TestPlatformPriorityClassesEnsureAllGeneric(t *testing.T) {
-	s := newControllerTestScheme(t)
-
-	c := fake.NewClientBuilder().WithScheme(s).Build()
-	if err := ensurePlatformPriorityClasses(context.Background(), c); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		naming.PriorityServing,
-		naming.PriorityInteractive,
-		naming.PriorityBatch,
-		naming.PrioritySpot,
-	} {
-		if err := c.Get(context.Background(), client.ObjectKey{Name: want}, &schedulingv1.PriorityClass{}); err != nil {
-			t.Fatalf("expected PriorityClass %s: %v", want, err)
-		}
 	}
 }

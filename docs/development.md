@@ -18,7 +18,7 @@ pkg/access/                    纯 client-go 零 CRD 原生 Tier 1/2 ServiceAcco
 pkg/platform/                  纯解析层平台配置 Schema 与严格校验（integrations、security、storage.csiConfigMasks、sharedResources、gpu、dual-stack CIDR）
 pkg/naming/                    Workspace、队列、标签、污点、Topology、Cohort 与 Flavor 命名
 pkg/instancetype/              多厂商节点硬件识别、确定性切片推导与规格校验
-config/                        kustomize 清单（CRD、RBAC、samples）
+config/                        生成物参考与示例（CRD bases、controller-gen RBAC `role.yaml`、samples；部署以 Helm Chart 为唯一真相源）
 charts/workspace/              Helm Chart（templates/crd/ 为生成物副本；零耦合默认 + presets/scclabs-ecosystem-values.yaml、聚合 RBAC、StatefulSet 分片、独立 Webhook HPA、零信任 VAP 与 PrometheusRule）
 test/chart/                    Helm Chart 渲染矩阵、零外部耦合、CEL 净化、安全不变量、分片与 --reuse-values 空值保护单测
 test/e2e/                      基于 Helm 部署的集群端到端测试套件
@@ -38,9 +38,9 @@ test/e2e/                      基于 Helm 部署的集群端到端测试套件
 make manifests generate
 make fmt vet
 make lint
-make test                # envtest；离线时设置 KUBEBUILDER_ASSETS 或直接 go test -race ./...
+make test                # envtest + -race；离线时设置 KUBEBUILDER_ASSETS 或直接 go test -race ./...
 make helm-lint
-make verify-consistency  # 14 项跨产物一致性、RBAC 对齐、Helm 矩阵与零外部耦合 CI 门禁
+make verify-consistency  # 20 项跨产物一致性、RBAC 对齐、VAP 注解/CEL 编译、Helm 矩阵与供应链 CI 门禁
 go test -race -count=1 ./test/chart/...
 make build-cli           # 构建 bin/kubectl-ws（支持 version / completion / capacity / status / doctor / simulate / dry-run / audit / suspend / resume / access / platform）
 ```
@@ -51,12 +51,12 @@ make build-cli           # 构建 bin/kubectl-ws（支持 version / completion /
 
 ## CI 与发布流程
 
-每次 Pull Request 与推送 `main` 均触发 `.github/workflows/ci.yml` 执行 `make lint`、`make test`（`-race` 含 envtest 与 VAP CEL 校验）、`make helm-lint`、`make verify-consistency`（14 项门禁）与 `go test -race ./test/chart/...`。
+每次 Pull Request 与推送 `main` 均触发 `.github/workflows/ci.yml` 执行 `make lint`、`make test`（`-race` 含 envtest 与 VAP CEL 校验）、`make helm-lint`、`make verify-consistency`（20 项门禁）与 `go test -race ./test/chart/...`，并通过 `git status --porcelain` 强制工作树洁净。
 
-推送 `v*` 标签或手动触发 `.github/workflows/release.yml`（`workflow_dispatch` 仅限 `main` 分支）会先通过前置 `verify` 门禁，再执行：
+推送 `v*` 标签或手动触发 `.github/workflows/release.yml`（`workflow_dispatch` 仅限 `main` 分支）会先通过前置 `verify` 门禁（含生成物洁净检查与标签/Chart 版本一致性校验），再执行：
 
-1. 使用 `ko` 构建并推送多架构容器镜像 `ghcr.io/scclabs/workspace:<version>`（`linux/amd64`、`linux/arm64`）。
-2. 运行 `make helm-lint`、`make verify-consistency` 与 `go test -race -count=1 ./test/chart/...` 门禁，随后打包（同步 `--version` 与 `--app-version`）并推送 Helm Chart 至 `oci://ghcr.io/scclabs/charts/workspace:<version>`。
-3. 标签推送时注入完整 `Version` / `GitCommit` / `BuildDate` `-ldflags`，构建多平台 `kubectl-ws` 二进制（`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`）与 `checksums.txt` 并上传 GitHub Release。
+1. 使用校验和锁定的 `ko` 构建并推送多架构容器镜像 `ghcr.io/scclabs/workspace:<version>`（`linux/amd64`、`linux/arm64`，附带 SPDX SBOM）。
+2. 打包（同步 `--version` 与 `--app-version`）并推送 Helm Chart 至 `oci://ghcr.io/scclabs/charts/workspace:<version>`。
+3. 仅在标签推送（`refs/tags/v*`）时触发 `cli` 任务，注入完整 `Version` / `GitCommit` / `BuildDate` `-ldflags`，构建多平台 `kubectl-ws` 二进制（`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`）与 `checksums.txt` 并上传 GitHub Release。
 
 发布新版本前请同步更新 `charts/workspace/Chart.yaml` 中的 `version`、`appVersion` 以及 `internal/cli/ws/version.go` 中的默认 `Version`。

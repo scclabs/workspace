@@ -233,8 +233,19 @@ func TestMergeWorkspaceFieldsWin(t *testing.T) {
 	if got.Network.EgressMode != v1.EgressModeDenyAll {
 		t.Errorf("EgressMode = %q, want DenyAll", got.Network.EgressMode)
 	}
-	if !equality.Semantic.DeepEqual(got.Network.EgressAllowDomains, []string{"pypi.org", "huggingface.co"}) {
-		t.Errorf("EgressAllowDomains = %v, want inherited template domains", got.Network.EgressAllowDomains)
+	// BUG-09: DenyAll must not inherit template EgressAllowDomains / EgressProfiles / AllowKubeAPIServer.
+	if len(got.Network.EgressAllowDomains) != 0 {
+		t.Errorf("EgressAllowDomains = %v, want empty under DenyAll", got.Network.EgressAllowDomains)
+	}
+	// Non-DenyAll still inherits template domains when unset on the Workspace.
+	allowlistSpec := v1.WorkspaceSpec{
+		Network: &v1.WorkspaceNetworkSpec{
+			EgressMode:       v1.EgressModeAllowlist,
+			EgressAllowCIDRs: []string{"10.0.0.0/8"},
+		},
+	}
+	if gotAllow := Merge(allowlistSpec, def); !equality.Semantic.DeepEqual(gotAllow.Network.EgressAllowDomains, []string{"pypi.org", "huggingface.co"}) {
+		t.Errorf("Allowlist EgressAllowDomains = %v, want inherited template domains", gotAllow.Network.EgressAllowDomains)
 	}
 	if got.Quota.MaxPods != 10 {
 		t.Errorf("Quota.MaxPods = %d, want explicit 10", got.Quota.MaxPods)

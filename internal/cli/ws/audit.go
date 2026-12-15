@@ -31,8 +31,10 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/capacity"
 	"github.com/scclabs/workspace/pkg/access"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 // AuditOptions configures the compliance ledger export.
@@ -224,12 +226,21 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg, _ := s.loadPlatformConfig(ctx)
+	var (
+		nsPrefix   string
+		computeCfg platform.ComputeConfig
+	)
+	if cfg != nil {
+		nsPrefix = cfg.NamespacePrefix
+		computeCfg = cfg.Compute
+	}
 	namespaces := snap.namespaces
 
 	rows := make([]AuditRow, 0, len(snap.workspaces))
 	for i := range snap.workspaces {
 		ws := &snap.workspaces[i]
-		ns := workspaceTargetNamespace(ws)
+		ns := workspaceTargetNamespaceWithPrefix(ws, nsPrefix)
 		egressMode := ""
 		if ws.Spec.Network != nil {
 			egressMode = string(ws.Spec.Network.EgressMode)
@@ -252,12 +263,10 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 			row.Conditions = append(row.Conditions, "Workspace/SecurityPolicy: AdoptedWithoutSecurityPolicy")
 			slices.Sort(row.Conditions)
 		}
-		if ws.Spec.Compute != nil {
-			if ws.Spec.Compute.Reserved != nil {
-				row.Guarantees = auditGuarantees(ws.Spec.Compute.Reserved.Quotas)
-			}
-			row.SpotBorrow = auditSpot(ws.Spec.Compute.Spot)
+		if ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil {
+			row.Guarantees = auditGuarantees(ws.Spec.Compute.Reserved.Quotas)
 		}
+		row.SpotBorrow = auditSpot(ws, computeCfg)
 		recs := snap.saByWorkspace[ws.Name]
 		if ns != "" {
 			if rbs := snap.rbByNamespace[ns]; len(rbs) > 0 {
@@ -290,21 +299,20 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	return report, nil
 }
 
-// auditIsolation resolves east-west isolation from the Workspace spec or the
-// namespace label, which is what the network controller actually enforces.
+// auditIsolation resolves east-west isolation from the actual namespace label
+// first (what the network controller enforces), falling back to spec when the
+// namespace is absent.
 func auditIsolation(ws *v1.Workspace, ns *corev1.Namespace) string {
 	if ns != nil {
 		if ns.Labels[naming.LabelNetworkIsolated] == valueTrue {
 			return "Isolated"
 		}
+		return "Shared"
 	}
 	if ws != nil && ws.Spec.Network != nil && ws.Spec.Network.IsolateCrossWorkspace != nil {
 		if *ws.Spec.Network.IsolateCrossWorkspace {
 			return "Isolated"
 		}
-		return "Shared"
-	}
-	if ns != nil {
 		return "Shared"
 	}
 	return "-"
@@ -337,15 +345,22 @@ func auditGuarantees(cq []v1.WorkspaceReservedQuota) []AuditGuarantee {
 	return out
 }
 
-// auditSpot summarizes opportunistic Spot quota.
-func auditSpot(spot *v1.WorkspaceElasticQueueSpec) string {
-	if spot == nil {
+// auditSpot summarizes opportunistic Spot quota aligned with capacity.EffectiveSpotEnabled.
+func auditSpot(ws *v1.Workspace, computeCfg platform.ComputeConfig) string {
+	if ws == nil {
 		return ""
 	}
-	if spot.Enabled != nil && !*spot.Enabled {
-		return "disabled"
+	if !capacity.EffectiveSpotEnabled(ws, computeCfg) {
+		if ws.Spec.Compute != nil && ws.Spec.Compute.Spot != nil && ws.Spec.Compute.Spot.Enabled != nil && !*ws.Spec.Compute.Spot.Enabled {
+			return "disabled"
+		}
+		return ""
 	}
-	if len(spot.BorrowLimitByFamily) == 0 {
+	var spot *v1.WorkspaceElasticQueueSpec
+	if ws.Spec.Compute != nil {
+		spot = ws.Spec.Compute.Spot
+	}
+	if spot == nil || len(spot.BorrowLimitByFamily) == 0 {
 		return "enabled"
 	}
 	families := make([]string, 0, len(spot.BorrowLimitByFamily))
@@ -395,7 +410,9 @@ func auditAbnormalConditions(prefix string, conditions []metav1.Condition) []str
 				continue
 			}
 		default:
-			if cond.Status == metav1.ConditionTrue {
+			if cond.Status == metav1.ConditionTrue &&
+				cond.Reason != reasonDegradedNoCilium &&
+				cond.Reason != reasonDegradedUnprotectedPodNetns {
 				continue
 			}
 		}

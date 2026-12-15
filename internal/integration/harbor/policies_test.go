@@ -117,8 +117,18 @@ func TestClientSyncProjectPolicies(t *testing.T) {
 	if len(createdImmut) != 2 || createdImmut[0] != "v*" || createdImmut[1] != "release-*" {
 		t.Fatalf("unexpected created immutable rules: %v", createdImmut)
 	}
-	if len(lastRetention.Rules) != 2 || lastRetention.Trigger.Settings["cron"] != defaultRetentionSchedule {
-		t.Fatalf("unexpected retention policy: %+v", lastRetention)
+	// BUG-04: ExcludeTagPattern must emit a dedicated always-retain rule (plus the
+	// keepLastCount and keepDays retain rules matching "**") so Harbor's algorithm="or"
+	// retains matching release tags instead of deleting them.
+	if len(lastRetention.Rules) != 3 || lastRetention.Trigger.Settings["cron"] != defaultRetentionSchedule {
+		t.Fatalf("unexpected retention policy (want 3 rules incl. always-retain for prod-*): %+v", lastRetention)
+	}
+	if lastRetention.Rules[0].TagSelectors[0].Decoration != "matches" || lastRetention.Rules[0].TagSelectors[0].Pattern != "**" {
+		t.Fatalf("rule 0 should retain matching **, got %+v", lastRetention.Rules[0])
+	}
+	if lastRetention.Rules[2].Template != "always" || lastRetention.Rules[2].Action != "retain" ||
+		lastRetention.Rules[2].TagSelectors[0].Decoration != "matches" || lastRetention.Rules[2].TagSelectors[0].Pattern != "prod-*" {
+		t.Fatalf("rule 2 should be always-retain matches prod-*, got %+v", lastRetention.Rules[2])
 	}
 
 	// Second call updates existing retention policy via PUT /retentions/55.

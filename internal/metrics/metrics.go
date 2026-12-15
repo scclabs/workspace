@@ -188,14 +188,23 @@ var (
 	compactCardinality atomic.Bool
 	summaryCardinality atomic.Bool
 
-	cohortMu          sync.Mutex
-	lastCohortFlavors = map[string]struct{}{}
+	cohortMu               sync.Mutex
+	cohortInvariantRegOnce sync.Once
+	lastCohortFlavors      = map[string]struct{}{}
 
-	workspaceMu       sync.Mutex
-	workspaceFamilies = map[string]map[string]struct{}{}
+	workspaceMu         sync.Mutex
+	workspaceFamilies   = map[string]map[string]struct{}{}
+	workspaceReadyState = map[string]bool{}
+
+	expiredMu    sync.Mutex
+	expiredState = map[string]map[string]bool{}
+
+	registryMu         sync.Mutex
+	registryReadyState = map[string]bool{}
 
 	queueMu        sync.Mutex
 	queueAllocKeys = map[string]map[QueueAllocKey]struct{}{}
+	queueState     = map[string]struct{ ready, suspended bool }{}
 
 	gpuSecMu   sync.Mutex
 	gpuSecKeys = map[string]map[GPUUsageKey]struct{}{}
@@ -203,6 +212,11 @@ var (
 
 func init() {
 	platformConfigValid.Set(1)
+	// BUG-07: Do NOT register cohortInvariantHeld in init() with initial value 0;
+	// standby HA replicas, dedicated webhooks, shards, and non-Kueue deployments
+	// never run CohortProjectionReconciler and would falsely fire
+	// WorkspaceCohortOversubscribed (workspace_cohort_invariant_held == 0).
+	// Register it lazily on first ObserveCohort() call.
 	ctrlmetrics.Registry.MustRegister(
 		poolGPUTotal,
 		poolGPUAllocated,
@@ -214,7 +228,6 @@ func init() {
 		workspaceExpired,
 		workspaceGuaranteedGPUs,
 		workspaceReady,
-		cohortInvariantHeld,
 		cohortPhase,
 		cohortFlavorSchedulableGPUs,
 		cohortFlavorReservedGPUs,
@@ -232,12 +245,73 @@ func init() {
 
 // SetSummaryCardinalityMode enables ultra-low-cardinality summary mode for 50k-100k+
 // Workspaces: per-workspace healthy series are omitted while unhealthy/expired/suspended
-// Workspaces remain explicitly reported.
+// Workspaces remain explicitly reported, and GPU-seconds collapse to a single cluster bucket.
 func SetSummaryCardinalityMode(summary bool) {
 	if summary {
 		SetCardinalityMode(true)
 	}
 	summaryCardinality.Store(summary)
+	if !summary {
+		return
+	}
+	// BUG-19: Purge previously emitted healthy per-workspace gauges on transition to summary mode.
+	workspaceMu.Lock()
+	for ws, ready := range workspaceReadyState {
+		if ready {
+			workspaceReady.DeleteLabelValues(ws)
+			delete(workspaceReadyState, ws)
+		}
+	}
+	workspaceMu.Unlock()
+
+	expiredMu.Lock()
+	for ws, stages := range expiredState {
+		for st, exp := range stages {
+			if !exp {
+				workspaceExpired.DeleteLabelValues(ws, st)
+				delete(stages, st)
+			}
+		}
+		if len(stages) == 0 {
+			delete(expiredState, ws)
+		}
+	}
+	expiredMu.Unlock()
+
+	registryMu.Lock()
+	for ws, ready := range registryReadyState {
+		if ready {
+			registryReady.DeleteLabelValues(ws)
+			delete(registryReadyState, ws)
+		}
+	}
+	registryMu.Unlock()
+
+	queueMu.Lock()
+	for ns, st := range queueState {
+		if st.ready {
+			queueReady.DeleteLabelValues(ns)
+		}
+		if !st.suspended {
+			queueSuspended.DeleteLabelValues(ns)
+		}
+		if st.ready && !st.suspended {
+			delete(queueState, ns)
+		}
+	}
+	queueMu.Unlock()
+
+	gpuSecMu.Lock()
+	for ws, keys := range gpuSecKeys {
+		if ws == "_cluster" {
+			continue
+		}
+		for k := range keys {
+			computeGPUSecondsTotal.DeleteLabelValues(ws, k.Family, k.QueueClass)
+		}
+		delete(gpuSecKeys, ws)
+	}
+	gpuSecMu.Unlock()
 }
 
 // SetPlatformConfigValid records whether the latest workspace-platform ConfigMap parsed cleanly.
@@ -285,11 +359,6 @@ func SetCardinalityMode(compact bool) {
 	workspaceMu.Unlock()
 }
 
-// IsCompactCardinality reports whether compact metrics cardinality mode is enabled.
-func IsCompactCardinality() bool {
-	return compactCardinality.Load()
-}
-
 func boolGauge(b bool) float64 {
 	if b {
 		return 1.0
@@ -325,16 +394,21 @@ type GPUUsageKey struct {
 }
 
 // AddComputeGPUSeconds accumulates seconds of GPU occupancy for workspace. In compact
-// cardinality mode the family and queue-class labels collapse to empty
-// strings so the series count stays bounded by the number of Workspaces.
+// cardinality mode the family and queue-class labels collapse to empty strings; in
+// summary mode the workspace label collapses to "_cluster" to keep series O(1).
 func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds float64) {
 	if workspace == "" || seconds <= 0 {
 		return
 	}
 	gpuSecMu.Lock()
 	defer gpuSecMu.Unlock()
-	compact := compactCardinality.Load()
-	tracked := gpuSecKeys[workspace]
+	summary := summaryCardinality.Load()
+	compact := compactCardinality.Load() || summary
+	wsLabel := workspace
+	if summary {
+		wsLabel = "_cluster"
+	}
+	tracked := gpuSecKeys[wsLabel]
 	for key, gpus := range usage {
 		if gpus <= 0 {
 			continue
@@ -343,11 +417,11 @@ func AddComputeGPUSeconds(workspace string, usage map[GPUUsageKey]int32, seconds
 		if compact {
 			family, queueClass = "", ""
 		}
-		computeGPUSecondsTotal.WithLabelValues(workspace, family, queueClass).
+		computeGPUSecondsTotal.WithLabelValues(wsLabel, family, queueClass).
 			Add(float64(gpus) * seconds)
 		if tracked == nil {
 			tracked = map[GPUUsageKey]struct{}{}
-			gpuSecKeys[workspace] = tracked
+			gpuSecKeys[wsLabel] = tracked
 		}
 		tracked[GPUUsageKey{Family: family, QueueClass: queueClass}] = struct{}{}
 	}
@@ -373,11 +447,25 @@ func ObserveExpired(workspace, stage string, expired bool) {
 	if workspace == "" || stage == "" {
 		return
 	}
+	expiredMu.Lock()
+	defer expiredMu.Unlock()
 	if summaryCardinality.Load() && !expired {
 		workspaceExpired.DeleteLabelValues(workspace, stage)
+		if st := expiredState[workspace]; st != nil {
+			delete(st, stage)
+			if len(st) == 0 {
+				delete(expiredState, workspace)
+			}
+		}
 		return
 	}
 	workspaceExpired.WithLabelValues(workspace, stage).Set(boolGauge(expired))
+	st := expiredState[workspace]
+	if st == nil {
+		st = map[string]bool{}
+		expiredState[workspace] = st
+	}
+	st[stage] = expired
 }
 
 // ObserveExpiredState publishes every known expiry stage for a Workspace so a stage
@@ -390,9 +478,12 @@ func ObserveExpiredState(workspace string, stages map[string]bool) {
 
 // DeleteExpired removes all expiry-stage series for a deleted Workspace in O(1) (RES-03).
 func DeleteExpired(workspace string) {
+	expiredMu.Lock()
+	defer expiredMu.Unlock()
 	for _, stage := range expiredStages {
 		workspaceExpired.DeleteLabelValues(workspace, stage)
 	}
+	delete(expiredState, workspace)
 }
 
 // ObserveRegistry records readiness of a Workspace's Harbor registry integration.
@@ -400,33 +491,38 @@ func ObserveRegistry(workspace string, ready bool) {
 	if workspace == "" {
 		return
 	}
+	registryMu.Lock()
+	defer registryMu.Unlock()
 	if summaryCardinality.Load() && ready {
 		registryReady.DeleteLabelValues(workspace)
+		delete(registryReadyState, workspace)
 		return
 	}
 	registryReady.WithLabelValues(workspace).Set(boolGauge(ready))
+	registryReadyState[workspace] = ready
 }
 
 // DeleteRegistry removes registry readiness metrics for a Workspace in O(1).
 func DeleteRegistry(workspace string) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
 	registryReady.DeleteLabelValues(workspace)
+	delete(registryReadyState, workspace)
 }
 
 // ObserveWorkspace records readiness and guaranteed GPU quotas for one Workspace,
 // updating active families in place without scrape flicker and removing only
 // disappeared families in O(1).
 func ObserveWorkspace(workspace string, ready bool, guaranteedByFamily map[string]int32) {
-	if summaryCardinality.Load() && ready {
-		workspaceReady.DeleteLabelValues(workspace)
-	} else {
-		workspaceReady.WithLabelValues(workspace).Set(boolGauge(ready))
-	}
-	if compactCardinality.Load() {
-		return
-	}
-
 	workspaceMu.Lock()
 	defer workspaceMu.Unlock()
+	if summaryCardinality.Load() && ready {
+		workspaceReady.DeleteLabelValues(workspace)
+		delete(workspaceReadyState, workspace)
+	} else {
+		workspaceReady.WithLabelValues(workspace).Set(boolGauge(ready))
+		workspaceReadyState[workspace] = ready
+	}
 	if compactCardinality.Load() {
 		return
 	}
@@ -463,14 +559,15 @@ func ObserveWorkspace(workspace string, ready bool, guaranteedByFamily map[strin
 
 // DeleteWorkspace removes metrics for a deleted Workspace in O(1) per tracked family.
 func DeleteWorkspace(workspace string) {
-	workspaceReady.DeleteLabelValues(workspace)
 	workspaceMu.Lock()
+	defer workspaceMu.Unlock()
+	workspaceReady.DeleteLabelValues(workspace)
+	delete(workspaceReadyState, workspace)
 	prev := workspaceFamilies[workspace]
 	for fam := range prev {
 		workspaceGuaranteedGPUs.DeleteLabelValues(workspace, fam)
 	}
 	delete(workspaceFamilies, workspace)
-	workspaceMu.Unlock()
 }
 
 // ObserveCohort records the shared compute cohort capacity invariant, phase, and
@@ -479,6 +576,9 @@ func ObserveCohort(phase string, invariantHeld bool, flavors []CohortFlavorMetri
 	cohortMu.Lock()
 	defer cohortMu.Unlock()
 
+	cohortInvariantRegOnce.Do(func() {
+		_ = ctrlmetrics.Registry.Register(cohortInvariantHeld)
+	})
 	cohortInvariantHeld.Set(boolGauge(invariantHeld))
 	for _, p := range cohortPhases {
 		cohortPhase.WithLabelValues(p).Set(boolGauge(p == phase))
@@ -512,6 +612,8 @@ func ObserveCohort(phase string, invariantHeld bool, flavors []CohortFlavorMetri
 func ObserveNamespaceQueue(
 	namespace string, ready, suspended bool, allocByFamilyQueue map[QueueAllocKey]int32,
 ) {
+	queueMu.Lock()
+	defer queueMu.Unlock()
 	if summaryCardinality.Load() {
 		if ready {
 			queueReady.DeleteLabelValues(namespace)
@@ -523,16 +625,16 @@ func ObserveNamespaceQueue(
 		} else {
 			queueSuspended.WithLabelValues(namespace).Set(1)
 		}
+		if ready && !suspended {
+			delete(queueState, namespace)
+		} else {
+			queueState[namespace] = struct{ ready, suspended bool }{ready: ready, suspended: suspended}
+		}
 	} else {
 		queueReady.WithLabelValues(namespace).Set(boolGauge(ready))
 		queueSuspended.WithLabelValues(namespace).Set(boolGauge(suspended))
+		queueState[namespace] = struct{ ready, suspended bool }{ready: ready, suspended: suspended}
 	}
-	if compactCardinality.Load() {
-		return
-	}
-
-	queueMu.Lock()
-	defer queueMu.Unlock()
 	if compactCardinality.Load() {
 		return
 	}
@@ -569,15 +671,16 @@ func ObserveNamespaceQueue(
 
 // DeleteNamespaceQueue removes queue metrics for a deleted Workspace namespace in O(1) per tracked key.
 func DeleteNamespaceQueue(namespace string) {
+	queueMu.Lock()
+	defer queueMu.Unlock()
 	queueReady.DeleteLabelValues(namespace)
 	queueSuspended.DeleteLabelValues(namespace)
-	queueMu.Lock()
+	delete(queueState, namespace)
 	prev := queueAllocKeys[namespace]
 	for key := range prev {
 		queueAllocatedGPUs.DeleteLabelValues(namespace, key.Family, key.QueueClass)
 	}
 	delete(queueAllocKeys, namespace)
-	queueMu.Unlock()
 }
 
 // ObserveWebhookAdmission increments the webhook admission decision counter.

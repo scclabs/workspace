@@ -36,14 +36,15 @@ import (
 
 // GrantOptions configures creating or updating a Tier 2 tenant access grant.
 type GrantOptions struct {
-	Namespace   string
-	Workspace   string
-	Kind        string
-	Subject     string
-	ExplicitSA  string
-	Role        string
-	Description string
-	ExpiresAt   *time.Time
+	Namespace       string
+	Workspace       string
+	Kind            string
+	Subject         string
+	ExplicitSA      string
+	Role            string
+	Description     string
+	ExpiresAt       *time.Time
+	AllowRoleChange bool
 }
 
 // SubjectRecord describes one reconciled native Tier 2 access subject.
@@ -130,15 +131,32 @@ func (c *Client) Grant(ctx context.Context, opts GrantOptions) (*SubjectRecord, 
 	}
 
 	wsName := strings.TrimSpace(opts.Workspace)
-	if wsName == "" {
+	// SEC-12: Prevent callers from forging workspace.scclabs.dev/name on RoleBindings
+	// or ServiceAccounts (which would detach them from Workspace deletion cleanup).
+	if wsName != "" {
+		if validatedWS == "" {
+			return nil, fmt.Errorf(
+				"namespace %q is a standalone namespace and cannot be labeled with workspace %q",
+				targetNS, wsName,
+			)
+		}
+		if wsName != validatedWS {
+			return nil, fmt.Errorf("requested workspace %q does not match namespace %q owner %q", wsName, targetNS, validatedWS)
+		}
+	} else {
 		wsName = validatedWS
 	}
 	if kind != KindServiceAccount {
-		return c.grantExternalSubject(ctx, targetNS, wsName, shard, kind, subject, role, clusterRole, opts.ExpiresAt)
+		return c.grantExternalSubject(
+			ctx, targetNS, wsName, shard, kind, subject, role, clusterRole, opts.ExpiresAt, opts.AllowRoleChange,
+		)
+	}
+	if err := c.ValidateAccountsNamespace(ctx); err != nil {
+		return nil, err
 	}
 	return c.grantServiceAccount(
 		ctx, targetNS, wsName, shard, subject, strings.TrimSpace(opts.ExplicitSA),
-		role, clusterRole, opts.Description, opts.ExpiresAt,
+		role, clusterRole, opts.Description, opts.ExpiresAt, opts.AllowRoleChange,
 	)
 }
 
@@ -146,6 +164,7 @@ func (c *Client) grantExternalSubject(
 	ctx context.Context,
 	targetNS, wsName, shard, kind, subject, role, clusterRole string,
 	expiresAt *time.Time,
+	allowRoleChange bool,
 ) (*SubjectRecord, error) {
 	rbName := naming.ExternalSubjectRoleBindingName(kind, subject)
 	anns := map[string]string{
@@ -174,7 +193,7 @@ func (c *Client) grantExternalSubject(
 			Name:     subject,
 		}},
 	}
-	if err := c.ensureRoleBinding(ctx, rb); err != nil {
+	if err := c.ensureRoleBinding(ctx, rb, allowRoleChange); err != nil {
 		return nil, fmt.Errorf("ensure RoleBinding %s/%s: %w", targetNS, rbName, err)
 	}
 	return &SubjectRecord{
@@ -194,6 +213,7 @@ func (c *Client) grantServiceAccount(
 	ctx context.Context,
 	targetNS, wsName, shard, subject, explicitSA, role, clusterRole, description string,
 	expiresAt *time.Time,
+	allowRoleChange bool,
 ) (*SubjectRecord, error) {
 	scope := wsName
 	if scope == "" {
@@ -216,13 +236,13 @@ func (c *Client) grantServiceAccount(
 		expStr = expiresAt.UTC().Format(time.RFC3339)
 	}
 	sa, err := c.ensureTenantServiceAccount(
-		ctx, accNS, saName, scope, targetNS, wsName, subject, role, description, expStr,
+		ctx, accNS, saName, scope, targetNS, wsName, subject, role, description, expStr, allowRoleChange,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	rbName := roleBindingNameForSA(sa, scope)
+	rbName := naming.TenantRoleBindingName(sa.Name)
 	rbAnns := map[string]string{
 		naming.AnnotationSubject: subject,
 	}
@@ -247,7 +267,7 @@ func (c *Client) grantServiceAccount(
 			Namespace: accNS,
 		}},
 	}
-	if err := c.ensureRoleBinding(ctx, rb); err != nil {
+	if err := c.ensureRoleBinding(ctx, rb, allowRoleChange); err != nil {
 		return nil, fmt.Errorf("ensure RoleBinding %s/%s: %w", targetNS, rbName, err)
 	}
 	return &SubjectRecord{
@@ -266,13 +286,10 @@ func (c *Client) grantServiceAccount(
 	}, nil
 }
 
-func roleBindingNameForSA(sa *corev1.ServiceAccount, _ string) string {
-	return naming.TenantRoleBindingName(sa.Name)
-}
-
 func (c *Client) ensureTenantServiceAccount(
 	ctx context.Context,
 	accNS, saName, scope, targetNS, wsName, subject, role, description, expStr string,
+	allowRoleChange bool,
 ) (*corev1.ServiceAccount, error) {
 	saClient := c.Kube.CoreV1().ServiceAccounts(accNS)
 	existing, err := saClient.Get(ctx, saName, metav1.GetOptions{})
@@ -306,14 +323,17 @@ func (c *Client) ensureTenantServiceAccount(
 	if err != nil {
 		return nil, err
 	}
-	if err := validateExistingTenantSA(existing, accNS, saName, targetNS, wsName, subject, role); err != nil {
+	err = validateExistingTenantSA(
+		existing, accNS, saName, targetNS, wsName, subject, role, allowRoleChange,
+	)
+	if err != nil {
 		return nil, err
 	}
-	return c.syncExistingTenantSA(ctx, existing, accNS, targetNS, description, expStr)
+	return c.syncExistingTenantSA(ctx, existing, accNS, targetNS, role, description, expStr)
 }
 
 func validateExistingTenantSA(
-	existing *corev1.ServiceAccount, accNS, saName, targetNS, wsName, subject, role string,
+	existing *corev1.ServiceAccount, accNS, saName, targetNS, wsName, subject, role string, allowRoleChange bool,
 ) error {
 	if !isManagedTenantSA(existing) {
 		return fmt.Errorf(
@@ -343,7 +363,8 @@ func validateExistingTenantSA(
 			accNS, saName,
 		)
 	}
-	if existingRole := existing.Labels[naming.LabelAccessRole]; existingRole != "" && existingRole != role {
+	existingRole := existing.Labels[naming.LabelAccessRole]
+	if !allowRoleChange && existingRole != "" && existingRole != role {
 		return fmt.Errorf("account %s/%s already exists with role %q (requested %q); use set-role to change role",
 			accNS, saName, existingRole, role)
 	}
@@ -351,7 +372,7 @@ func validateExistingTenantSA(
 }
 
 func (c *Client) syncExistingTenantSA(
-	ctx context.Context, existing *corev1.ServiceAccount, accNS, targetNS, description, expStr string,
+	ctx context.Context, existing *corev1.ServiceAccount, accNS, targetNS, role, description, expStr string,
 ) (*corev1.ServiceAccount, error) {
 	needsUpdate := false
 	updated := existing.DeepCopy()
@@ -360,6 +381,10 @@ func (c *Client) syncExistingTenantSA(
 	}
 	if updated.Labels[naming.LabelAccessNamespace] != targetNS {
 		updated.Labels[naming.LabelAccessNamespace] = targetNS
+		needsUpdate = true
+	}
+	if role != "" && updated.Labels[naming.LabelAccessRole] != role {
+		updated.Labels[naming.LabelAccessRole] = role
 		needsUpdate = true
 	}
 	if updated.Annotations == nil {
@@ -384,7 +409,7 @@ func (c *Client) syncExistingTenantSA(
 	return c.Kube.CoreV1().ServiceAccounts(accNS).Update(ctx, updated, metav1.UpdateOptions{})
 }
 
-func (c *Client) ensureRoleBinding(ctx context.Context, desired *rbacv1.RoleBinding) error {
+func (c *Client) ensureRoleBinding(ctx context.Context, desired *rbacv1.RoleBinding, allowRoleChange bool) error {
 	rbClient := c.Kube.RbacV1().RoleBindings(desired.Namespace)
 	existing, err := rbClient.Get(ctx, desired.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -406,8 +431,21 @@ func (c *Client) ensureRoleBinding(ctx context.Context, desired *rbacv1.RoleBind
 			desired.Namespace, desired.Name,
 		)
 	}
-	// RoleBinding.RoleRef is immutable in Kubernetes; recreate when it changes.
+	// CON-06: Match SA role-change protection symmetrically for external subjects
+	// unless caller explicitly authorized role updates (e.g. set-role).
 	if existing.RoleRef != desired.RoleRef {
+		if !allowRoleChange {
+			existingRole := existing.Labels[naming.LabelAccessRole]
+			if existingRole == "" {
+				existingRole = existing.RoleRef.Name
+			}
+			desiredRole := desired.Labels[naming.LabelAccessRole]
+			if desiredRole == "" {
+				desiredRole = desired.RoleRef.Name
+			}
+			return fmt.Errorf("RoleBinding %s/%s already exists with role %q (requested %q); use set-role to change role",
+				desired.Namespace, desired.Name, existingRole, desiredRole)
+		}
 		delOpts := metav1.DeleteOptions{}
 		if existing.UID != "" {
 			uid := existing.UID
@@ -494,9 +532,6 @@ func (c *Client) ResolveServiceAccount(
 		if n := naming.TenantServiceAccountName(targetNS, subjectOrName); n != "" && !slices.Contains(candidates, n) {
 			candidates = append(candidates, n)
 		}
-		if n := naming.NamespaceAccountName(targetNS, subjectOrName); n != "" && !slices.Contains(candidates, n) {
-			candidates = append(candidates, n)
-		}
 	}
 	if dnsLabelRe.MatchString(subjectOrName) && len(subjectOrName) <= 63 && !slices.Contains(candidates, subjectOrName) {
 		candidates = append(candidates, subjectOrName)
@@ -508,6 +543,9 @@ func (c *Client) ResolveServiceAccount(
 				return nil, scopeErr
 			}
 			return sa, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("get ServiceAccount %s/%s: %w", accNS, name, err)
 		}
 	}
 	return nil, fmt.Errorf("tenant ServiceAccount for subject %q not found in %s", subjectOrName, accNS)
@@ -530,8 +568,20 @@ func (c *Client) Revoke(ctx context.Context, saName string) (*corev1.ServiceAcco
 
 // DeleteExternalSubject removes a managed OIDC User or Group RoleBinding from targetNS.
 func (c *Client) DeleteExternalSubject(ctx context.Context, targetNS, kind, subject string) error {
+	if strings.TrimSpace(kind) == "" {
+		return fmt.Errorf("subject kind is required (User or Group)")
+	}
 	k, err := NormalizeKind(kind)
 	if err != nil {
+		return err
+	}
+	if k == KindServiceAccount {
+		return fmt.Errorf("DeleteExternalSubject only supports User or Group subjects, got %q", k)
+	}
+	if err := ValidateSubject(k, strings.TrimSpace(subject)); err != nil {
+		return err
+	}
+	if _, _, err := c.validateTargetNamespaceMeta(ctx, targetNS); err != nil {
 		return err
 	}
 	rbName := naming.ExternalSubjectRoleBindingName(k, subject)
@@ -562,7 +612,8 @@ func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]Subjec
 	}
 	if workspace != "" {
 		selSet[naming.LabelWorkspace] = workspace
-	} else if targetNS != "" {
+	}
+	if targetNS != "" {
 		selSet[naming.LabelAccessNamespace] = targetNS
 	}
 	sel, err := labels.ValidatedSelectorFromSet(selSet)
@@ -600,6 +651,7 @@ func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]Subjec
 			Role:                 sa.Labels[naming.LabelAccessRole],
 			Status:               status,
 			ServiceAccount:       sa.Name,
+			RoleBinding:          naming.TenantRoleBindingName(sa.Name),
 			RevocationGeneration: ParseGeneration(sa.Annotations[naming.AnnotationRevocationGeneration]),
 			LastIssuedAt:         sa.Annotations[naming.AnnotationLastIssuedAt],
 			LastExpiresAt:        sa.Annotations[naming.AnnotationLastExpiresAt],

@@ -29,6 +29,8 @@ import (
 const (
 	defaultRetentionSchedule = "0 0 2 * * *"
 	harborSelectorKind       = "doublestar"
+	harborScopeProject       = "project"
+	harborActionRetain       = "retain"
 )
 
 type projectMetadataUpdate struct {
@@ -98,10 +100,8 @@ func (c *Client) SyncProjectPolicies(
 			}
 		}
 	}
-	if policies.ImmutableTagPatterns != nil {
-		if err := c.syncImmutableTags(ctx, projectName, policies.ImmutableTagPatterns); err != nil {
-			return err
-		}
+	if err := c.syncImmutableTags(ctx, projectName, policies.ImmutableTagPatterns); err != nil {
+		return err
 	}
 	if policies.TagRetention != nil || policies.ClearTagRetention {
 		if err := c.syncTagRetention(ctx, projectID, projectName, policies.TagRetention, policies.CurrentRetentionID); err != nil {
@@ -267,17 +267,10 @@ func (c *Client) syncTagRetention(
 ) error {
 	var rules []retentionRule
 	if pol != nil {
-		tagSelector := immutableSelector{
+		allTagsSelector := immutableSelector{
 			Kind:       harborSelectorKind,
 			Decoration: "matches",
 			Pattern:    "**",
-		}
-		if excl := strings.TrimSpace(pol.ExcludeTagPattern); excl != "" {
-			tagSelector = immutableSelector{
-				Kind:       harborSelectorKind,
-				Decoration: "excludes",
-				Pattern:    excl,
-			}
 		}
 		repoScope := map[string][]immutableSelector{
 			"repository": {{
@@ -288,19 +281,34 @@ func (c *Client) syncTagRetention(
 		}
 		if pol.KeepLastCount != nil && *pol.KeepLastCount > 0 {
 			rules = append(rules, retentionRule{
-				Action:         "retain",
+				Action:         harborActionRetain,
 				Template:       "latestPushedK",
 				Params:         map[string]any{"latestPushedK": *pol.KeepLastCount},
-				TagSelectors:   []immutableSelector{tagSelector},
+				TagSelectors:   []immutableSelector{allTagsSelector},
 				ScopeSelectors: repoScope,
 			})
 		}
 		if pol.KeepDays != nil && *pol.KeepDays > 0 {
 			rules = append(rules, retentionRule{
-				Action:         "retain",
+				Action:         harborActionRetain,
 				Template:       "nDaysSinceLastPush",
 				Params:         map[string]any{"nDaysSinceLastPush": *pol.KeepDays},
-				TagSelectors:   []immutableSelector{tagSelector},
+				TagSelectors:   []immutableSelector{allTagsSelector},
+				ScopeSelectors: repoScope,
+			})
+		}
+		// BUG-04: Harbor retention uses algorithm="or" over retain rules; tags not
+		// matched by any retain rule are deleted. Protect excludeTagPattern via an
+		// explicit always-retain rule rather than excluding it from the sole retain rules.
+		if excl := strings.TrimSpace(pol.ExcludeTagPattern); excl != "" && len(rules) > 0 {
+			rules = append(rules, retentionRule{
+				Action:   harborActionRetain,
+				Template: "always",
+				TagSelectors: []immutableSelector{{
+					Kind:       harborSelectorKind,
+					Decoration: "matches",
+					Pattern:    excl,
+				}},
 				ScopeSelectors: repoScope,
 			})
 		}
@@ -334,7 +342,7 @@ func (c *Client) syncTagRetention(
 			Settings: map[string]string{"cron": schedule},
 		},
 		Scope: retentionScope{
-			Level: "project",
+			Level: harborScopeProject,
 			Ref:   projectID,
 		},
 	}

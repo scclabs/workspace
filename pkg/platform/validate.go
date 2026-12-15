@@ -203,18 +203,11 @@ func isBlockedSharedSourceSecretName(name string, extraReserved, reservedPrefixe
 		strings.HasSuffix(name, "-metrics-server-cert")
 }
 
-// ValidateSharedSecretSource rejects sensitive, internal, or unapproved source
-// Secrets before the Workspace controller mirrors them into tenant namespaces.
-// Every mirrored Secret — including Secrets in platformNS — must explicitly
-// carry label workspace.scclabs.dev/shareable="true". Optional blockedNames
-// (e.g. cfg.Security.BlockedSharedSecretNames...) are rejected in addition to
-// the built-in reserved Secret names.
-func ValidateSharedSecretSource(src *corev1.Secret, platformNS string, blockedNames ...string) error {
-	return ValidateSharedSecretSourceWithPrefixes(src, platformNS, blockedNames, nil)
-}
-
-// ValidateSharedSecretSourceWithPrefixes enforces the same rules as ValidateSharedSecretSource
-// while also blocking source Secret names matching any configured reservedPrefixes (SEC-16).
+// ValidateSharedSecretSourceWithPrefixes rejects sensitive, internal, or unapproved
+// source Secrets before the Workspace controller mirrors them into tenant namespaces.
+// Every mirrored Secret — including Secrets in platformNS — must explicitly carry
+// label workspace.scclabs.dev/shareable="true". Optional blockedNames and
+// reservedPrefixes are rejected in addition to the built-in reserved Secret names (SEC-16).
 func ValidateSharedSecretSourceWithPrefixes(
 	src *corev1.Secret, platformNS string, blockedNames, reservedPrefixes []string,
 ) error {
@@ -298,12 +291,18 @@ func validateSharedObjectRefs(
 		}
 		seenTargets[target] = struct{}{}
 		if isSecret {
+			if isBlockedSharedSourceSecretName(ref.Name, reservedSecrets, reservedPrefixes) {
+				return fmt.Errorf("sharedResources.%s[%d]: source name %q is reserved by the platform", kind, i, ref.Name)
+			}
 			if isBlockedSharedSourceSecretName(target, reservedSecrets, reservedPrefixes) {
 				return fmt.Errorf("sharedResources.%s[%d]: targetName %q is reserved by the platform", kind, i, target)
 			}
 		} else {
 			if ref.AttachImagePullSecret {
 				return fmt.Errorf("sharedResources.%s[%d]: attachImagePullSecret is only valid for secrets", kind, i)
+			}
+			if isReservedSharedConfigMapName(ref.Name, masks) {
+				return fmt.Errorf("sharedResources.%s[%d]: source name %q is reserved by the platform", kind, i, ref.Name)
 			}
 			if isReservedSharedConfigMapName(target, masks) {
 				return fmt.Errorf("sharedResources.%s[%d]: targetName %q is reserved by the platform", kind, i, target)
@@ -373,7 +372,7 @@ func validateEgressProfiles(profiles map[string]EgressProfile) error {
 			if v == "" {
 				return fmt.Errorf("%s.domains[%d]: must not be empty", field, i)
 			}
-			if strings.ContainsAny(v, " \t\r\n/") {
+			if !isValidEgressDomainPattern(v) {
 				return fmt.Errorf("%s.domains[%d] %q: must be a DNS name or wildcard pattern", field, i, raw)
 			}
 			profile.Domains[i] = v
@@ -441,20 +440,32 @@ func validateResourcePoolConfig(rp *ResourcePoolConfig) error {
 			)
 		}
 	}
-	seen := make(map[string]struct{}, len(rp.UnhealthyNodeLabels))
 	for key, val := range rp.UnhealthyNodeLabels {
 		if errs := validation.IsQualifiedName(key); len(errs) > 0 {
 			return fmt.Errorf("resourcePool.unhealthyNodeLabels %q: %s", key, errs[0])
 		}
-		if _, dup := seen[key]; dup {
-			return fmt.Errorf("resourcePool.unhealthyNodeLabels %q: duplicate label key", key)
-		}
-		seen[key] = struct{}{}
 		if errs := validation.IsValidLabelValue(val); len(errs) > 0 {
 			return fmt.Errorf("resourcePool.unhealthyNodeLabels[%q] %q: %s", key, val, errs[0])
 		}
 	}
 	return nil
+}
+
+func isValidEgressDomainPattern(v string) bool {
+	if len(v) == 0 || len(v) > 253 || strings.HasPrefix(v, ".") || strings.HasSuffix(v, ".") || strings.Contains(v, "..") {
+		return false
+	}
+	for _, r := range v {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+		isAllowed := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '.' || r == '*'
+		if !isAllowed {
+			return false
+		}
+	}
+	return true
 }
 
 func validateNetworkConfig(n *Network) error {
@@ -464,10 +475,28 @@ func validateNetworkConfig(n *Network) error {
 	default:
 		return fmt.Errorf("invalid network.engine %q: must be auto, kubernetes, cilium, or dual", n.Engine)
 	}
+	if err := validateDNSLabelSlice("network.systemNamespaces", n.SystemNamespaces); err != nil {
+		return err
+	}
+	if n.DNSNamespace != "" {
+		n.DNSNamespace = strings.TrimSpace(n.DNSNamespace)
+		if errs := validation.IsDNS1123Label(n.DNSNamespace); len(errs) > 0 {
+			return fmt.Errorf("network.dnsNamespace %q: %s", n.DNSNamespace, errs[0])
+		}
+	}
+	if n.SandboxNamespace != "" {
+		n.SandboxNamespace = strings.TrimSpace(n.SandboxNamespace)
+		if errs := validation.IsDNS1123Label(n.SandboxNamespace); len(errs) > 0 {
+			return fmt.Errorf("network.sandboxNamespace %q: %s", n.SandboxNamespace, errs[0])
+		}
+	}
 	if err := validateDNSLabelSlice("network.globalIngressAllowNamespaces", n.GlobalIngressAllowNamespaces); err != nil {
 		return err
 	}
 	if err := validateDNSLabelSlice("network.reservedNamespaces", n.ReservedNamespaces); err != nil {
+		return err
+	}
+	if err := validateDNSLabelSlice("network.allowedEgressNamespaces", n.AllowedEgressNamespaces); err != nil {
 		return err
 	}
 	if err := validateEgressProfiles(n.EgressProfiles); err != nil {
@@ -476,11 +505,21 @@ func validateNetworkConfig(n *Network) error {
 	for i := range n.IntranetCIDRs {
 		r := &n.IntranetCIDRs[i]
 		r.CIDR = strings.TrimSpace(r.CIDR)
-		if _, err := netip.ParsePrefix(r.CIDR); err != nil {
+		parent, err := netip.ParsePrefix(r.CIDR)
+		if err != nil {
 			return fmt.Errorf("network.intranetCIDRs[%d].cidr %q: %w", i, r.CIDR, err)
 		}
 		if err := validateCIDRSlice(fmt.Sprintf("network.intranetCIDRs[%d].except", i), r.Except); err != nil {
 			return err
+		}
+		for j, ex := range r.Except {
+			ep, _ := netip.ParsePrefix(ex)
+			if ep.Addr().Is6() != parent.Addr().Is6() || !parent.Contains(ep.Addr()) || ep.Bits() < parent.Bits() {
+				return fmt.Errorf(
+					"network.intranetCIDRs[%d].except[%d] %q: must be a sub-prefix of %q with matching IP family",
+					i, j, ex, r.CIDR,
+				)
+			}
 		}
 		for j, raw := range r.Ports {
 			v := strings.TrimSpace(raw)

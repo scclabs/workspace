@@ -25,7 +25,7 @@ func TestKueueCoveredResourcesIncludeRDMAAndExtra(t *testing.T) {
 		Flavors:        flavors,
 		ExtraResources: extra,
 	})
-	cohort := RootCohort("root-gpu-pool", flavors, extra...)
+	cohort := RootCohortWithResources("root-gpu-pool", flavors, nil, extra)
 
 	want := []string{
 		"nvidia.com/gpu",
@@ -96,9 +96,9 @@ func TestTopologyInstalledAndBuilders(t *testing.T) {
 		t.Fatalf("ResourceFlavor topologyName = %q (found=%v, err=%v), want ws-topo-h800", gotTopo, found, err)
 	}
 
-	rfNoTopo := ResourceFlavorWithTaints("a100", "elastic-a100", nil, nil)
+	rfNoTopo := ResourceFlavorWithTopology("a100", "elastic-a100", nil, nil, "")
 	if _, found, _ := unstructured.NestedString(rfNoTopo.Object, "spec", "topologyName"); found {
-		t.Fatalf("expected ResourceFlavorWithTaints to omit topologyName")
+		t.Fatalf("expected ResourceFlavorWithTopology with empty topology to omit topologyName")
 	}
 }
 
@@ -147,10 +147,6 @@ func TestFairSharingStopPolicyAndDepartmentCohort(t *testing.T) {
 	})
 	if _, found, _ := unstructured.NestedString(cqOpen.Object, "spec", "stopPolicy"); found {
 		t.Fatalf("expected stopPolicy omitted when Suspend is false")
-	}
-
-	if QueueState("Hold") != "Suspended" || QueueState("HoldAndDrain") != "Suspended" || QueueState("") != "Open" {
-		t.Fatalf("unexpected QueueState mapping")
 	}
 
 	deptWeight := int32(2)
@@ -313,7 +309,7 @@ func BenchmarkExtractClusterQueueFlavorUsage(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		got := ExtractClusterQueueFlavorUsage(liveCQ)
+		got := ExtractClusterQueueFlavorUsageWithGPU(liveCQ)
 		if got["h800-rdma"] != 8 {
 			b.Fatalf("unexpected usage: %v", got)
 		}
@@ -346,7 +342,7 @@ func TestLocalQueueWithOptionsStopPolicy(t *testing.T) {
 	openLQ := LocalQueueWithOptions(LocalQueueOptions{
 		Namespace:    "team-a",
 		Name:         "ondemand",
-		ClusterQueue: "ws-shared-root-gpu-pool-ondemand",
+		ClusterQueue: "shared-root-gpu-pool-ondemand",
 		ShardLabel:   "2",
 		Suspend:      false,
 		StopPolicy:   string(v1.SuspendPolicyHoldAndDrain),
@@ -354,14 +350,14 @@ func TestLocalQueueWithOptionsStopPolicy(t *testing.T) {
 	if sp, _, _ := unstructured.NestedString(openLQ.Object, "spec", "stopPolicy"); sp != "None" {
 		t.Fatalf("open LocalQueue stopPolicy = %q, want None", sp)
 	}
-	if cq, _, _ := unstructured.NestedString(openLQ.Object, "spec", "clusterQueue"); cq != "ws-shared-root-gpu-pool-ondemand" {
+	if cq, _, _ := unstructured.NestedString(openLQ.Object, "spec", "clusterQueue"); cq != "shared-root-gpu-pool-ondemand" {
 		t.Fatalf("open LocalQueue clusterQueue = %q", cq)
 	}
 
 	holdLQ := LocalQueueWithOptions(LocalQueueOptions{
 		Namespace:    "team-a",
 		Name:         "ondemand",
-		ClusterQueue: "ws-shared-root-gpu-pool-ondemand",
+		ClusterQueue: "shared-root-gpu-pool-ondemand",
 		Suspend:      true,
 	})
 	if sp, _, _ := unstructured.NestedString(holdLQ.Object, "spec", "stopPolicy"); sp != "Hold" {
@@ -371,7 +367,7 @@ func TestLocalQueueWithOptionsStopPolicy(t *testing.T) {
 	drainLQ := LocalQueueWithOptions(LocalQueueOptions{
 		Namespace:    "team-a",
 		Name:         "ondemand",
-		ClusterQueue: "ws-shared-root-gpu-pool-ondemand",
+		ClusterQueue: "shared-root-gpu-pool-ondemand",
 		Suspend:      true,
 		StopPolicy:   string(v1.SuspendPolicyHoldAndDrain),
 	})

@@ -402,7 +402,7 @@ func NodeWarmingReadyWithGPU(n *corev1.Node, pool *v1.ResourcePool, extraGPUs ..
 }
 
 // PodRequests returns the effective requests of a pod as the scheduler sees
-// them: max(sum(containers)+sidecars, each init container) + overhead.
+// them: max(sum(containers)+sum(sidecars), max(each initContainer+preceding sidecars), pod.Spec.Resources) + overhead.
 func PodRequests(p *corev1.Pod) corev1.ResourceList {
 	reqs := corev1.ResourceList{}
 	if p == nil {
@@ -418,7 +418,11 @@ func PodRequests(p *corev1.Pod) corev1.ResourceList {
 	for _, c := range p.Spec.Containers {
 		add(reqs, c.Resources.Requests)
 	}
+	// BUG-14: Track running app+sidecars sum separately from regular initContainer
+	// peaks so a sidecar declared AFTER an initContainer is never added onto that
+	// earlier initContainer's peak.
 	sidecars := corev1.ResourceList{}
+	maxInit := corev1.ResourceList{}
 	for _, c := range p.Spec.InitContainers {
 		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
 			add(reqs, c.Resources.Requests)
@@ -428,9 +432,14 @@ func PodRequests(p *corev1.Pod) corev1.ResourceList {
 		need := sidecars.DeepCopy()
 		add(need, c.Resources.Requests)
 		for k, v := range need {
-			if cur, ok := reqs[k]; !ok || v.Cmp(cur) > 0 {
-				reqs[k] = v.DeepCopy()
+			if cur, ok := maxInit[k]; !ok || v.Cmp(cur) > 0 {
+				maxInit[k] = v.DeepCopy()
 			}
+		}
+	}
+	for k, v := range maxInit {
+		if cur, ok := reqs[k]; !ok || v.Cmp(cur) > 0 {
+			reqs[k] = v
 		}
 	}
 	if p.Spec.Resources != nil {
@@ -559,6 +568,22 @@ func listGPURequestScalar(list corev1.ResourceList, extra []string) (int64, stri
 	return total, primary
 }
 
+func extractResourceScalars(
+	reqs corev1.ResourceList, extraGPUResources []string,
+) (milliCPU, memBytes, gpuCount int64, gpuResource string) {
+	if len(reqs) == 0 {
+		return 0, 0, 0, ""
+	}
+	if q, ok := reqs[corev1.ResourceCPU]; ok {
+		milliCPU = q.MilliValue()
+	}
+	if q, ok := reqs[corev1.ResourceMemory]; ok {
+		memBytes = q.Value()
+	}
+	gpuCount, gpuResource = listGPURequestScalar(reqs, extraGPUResources)
+	return milliCPU, memBytes, gpuCount, gpuResource
+}
+
 // PodEffectiveRequestsScalar computes a Pod's effective CPU (millicores), memory (bytes),
 // GPU count, and primary GPU extended resource name matching exact PodRequests semantics
 // (max(sum(containers)+sidecars, each initContainer+preceding sidecars, pod.Spec.Resources)
@@ -570,37 +595,20 @@ func PodEffectiveRequestsScalar(
 		return 0, 0, 0, ""
 	}
 	for i := range pod.Spec.Containers {
-		reqs := pod.Spec.Containers[i].Resources.Requests
-		if len(reqs) == 0 {
-			continue
-		}
-		if q, ok := reqs[corev1.ResourceCPU]; ok {
-			milliCPU += q.MilliValue()
-		}
-		if q, ok := reqs[corev1.ResourceMemory]; ok {
-			memBytes += q.Value()
-		}
-		if g, res := listGPURequestScalar(reqs, extraGPUResources); g > 0 {
-			gpuCount += g
-			gpuResource = pickPrimaryGPUResource(gpuResource, res)
+		cCPU, cMem, cGPU, cRes := extractResourceScalars(pod.Spec.Containers[i].Resources.Requests, extraGPUResources)
+		milliCPU += cCPU
+		memBytes += cMem
+		if cGPU > 0 {
+			gpuCount += cGPU
+			gpuResource = pickPrimaryGPUResource(gpuResource, cRes)
 		}
 	}
 
 	var sidecarCPU, sidecarMem, sidecarGPU int64
+	var maxInitCPU, maxInitMem, maxInitGPU int64
 	for i := range pod.Spec.InitContainers {
 		ic := &pod.Spec.InitContainers[i]
-		reqs := ic.Resources.Requests
-		if len(reqs) == 0 {
-			continue
-		}
-		var cCPU, cMem int64
-		if q, ok := reqs[corev1.ResourceCPU]; ok {
-			cCPU = q.MilliValue()
-		}
-		if q, ok := reqs[corev1.ResourceMemory]; ok {
-			cMem = q.Value()
-		}
-		cGPU, cRes := listGPURequestScalar(reqs, extraGPUResources)
+		cCPU, cMem, cGPU, cRes := extractResourceScalars(ic.Resources.Requests, extraGPUResources)
 		if cGPU > 0 {
 			gpuResource = pickPrimaryGPUResource(gpuResource, cRes)
 		}
@@ -613,44 +621,30 @@ func PodEffectiveRequestsScalar(
 			sidecarGPU += cGPU
 			continue
 		}
-		if need := sidecarCPU + cCPU; need > milliCPU {
-			milliCPU = need
-		}
-		if need := sidecarMem + cMem; need > memBytes {
-			memBytes = need
-		}
-		if need := sidecarGPU + cGPU; need > gpuCount {
-			gpuCount = need
+		maxInitCPU = max(maxInitCPU, sidecarCPU+cCPU)
+		maxInitMem = max(maxInitMem, sidecarMem+cMem)
+		maxInitGPU = max(maxInitGPU, sidecarGPU+cGPU)
+	}
+	milliCPU = max(milliCPU, maxInitCPU)
+	memBytes = max(memBytes, maxInitMem)
+	gpuCount = max(gpuCount, maxInitGPU)
+
+	if pod.Spec.Resources != nil {
+		pCPU, pMem, pGPU, pRes := extractResourceScalars(pod.Spec.Resources.Requests, extraGPUResources)
+		milliCPU = max(milliCPU, pCPU)
+		memBytes = max(memBytes, pMem)
+		if pGPU > 0 {
+			gpuCount = max(gpuCount, pGPU)
+			gpuResource = pickPrimaryGPUResource(gpuResource, pRes)
 		}
 	}
 
-	if pod.Spec.Resources != nil && len(pod.Spec.Resources.Requests) > 0 {
-		reqs := pod.Spec.Resources.Requests
-		if q, ok := reqs[corev1.ResourceCPU]; ok && q.MilliValue() > milliCPU {
-			milliCPU = q.MilliValue()
-		}
-		if q, ok := reqs[corev1.ResourceMemory]; ok && q.Value() > memBytes {
-			memBytes = q.Value()
-		}
-		if g, res := listGPURequestScalar(reqs, extraGPUResources); g > 0 {
-			if g > gpuCount {
-				gpuCount = g
-			}
-			gpuResource = pickPrimaryGPUResource(gpuResource, res)
-		}
-	}
-
-	if len(pod.Spec.Overhead) > 0 {
-		if q, ok := pod.Spec.Overhead[corev1.ResourceCPU]; ok {
-			milliCPU += q.MilliValue()
-		}
-		if q, ok := pod.Spec.Overhead[corev1.ResourceMemory]; ok {
-			memBytes += q.Value()
-		}
-		if g, res := listGPURequestScalar(pod.Spec.Overhead, extraGPUResources); g > 0 {
-			gpuCount += g
-			gpuResource = pickPrimaryGPUResource(gpuResource, res)
-		}
+	oCPU, oMem, oGPU, oRes := extractResourceScalars(pod.Spec.Overhead, extraGPUResources)
+	milliCPU += oCPU
+	memBytes += oMem
+	if oGPU > 0 {
+		gpuCount += oGPU
+		gpuResource = pickPrimaryGPUResource(gpuResource, oRes)
 	}
 
 	return milliCPU, memBytes, gpuCount, gpuResource
@@ -712,16 +706,14 @@ func usableCPUAndMemoryGiB(n *corev1.Node, cfg platform.InstanceTypes) (cpuCores
 		rawMilli = NodeResource(n, corev1.ResourceCPU) * milliCore
 	}
 	rawMem := NodeResource(n, corev1.ResourceMemory)
-	resMilli := cfg.Reserved.CPU.MilliValue()
-	resMem := cfg.Reserved.Memory.Value()
-	if rawMilli > resMilli {
-		rawMilli -= resMilli
-	}
-	if rawMem > resMem {
-		rawMem -= resMem
-	}
-	cpuCores = max(int32(rawMilli/milliCore), 1)
-	memGiB = max(int32(rawMem/gib), 1)
+	// BUG-14: Clamp negative reservations to 0 and subtract monotonically without
+	// jumping upward when raw <= reserved.
+	resMilli := max(cfg.Reserved.CPU.MilliValue(), 0)
+	resMem := max(cfg.Reserved.Memory.Value(), 0)
+	usableMilli := max(rawMilli-resMilli, 0)
+	usableMem := max(rawMem-resMem, 0)
+	cpuCores = max(int32(usableMilli/milliCore), 1)
+	memGiB = max(int32(usableMem/gib), 1)
 	return cpuCores, memGiB
 }
 
@@ -803,7 +795,7 @@ func instanceTypesForSKU(sig nodeSKUSignature, cfg platform.InstanceTypes) []*v1
 			g := count
 			sliceCPU := max(sig.cpuCores*count/sig.gpuCount, 1)
 			sliceMem := max(sig.memGiB*count/sig.gpuCount, 1)
-			name := fmt.Sprintf("gpu-%s-%dx", slug, count)
+			name := naming.BoundedName(fmt.Sprintf("gpu-%s-%dx", slug, count))
 			display := fmt.Sprintf("%d×%s (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
 			var rdmaSpec *v1.InstanceTypeRDMASpec
 			if sig.hasRDMA && count == sig.gpuCount {
@@ -837,11 +829,11 @@ func instanceTypesForSKU(sig nodeSKUSignature, cfg platform.InstanceTypes) []*v1
 	out := make([]*v1.InstanceType, 0, len(cpuSlices))
 	for _, c := range cpuSlices {
 		sliceMem := max(sig.memGiB*c/sig.cpuCores, 1)
-		name := fmt.Sprintf("cpu-%dc%dg", c, sliceMem)
+		name := naming.BoundedName(fmt.Sprintf("cpu-%dc%dg", c, sliceMem))
 		display := fmt.Sprintf("CPU %dC / %dGi", c, sliceMem)
 		var selector map[string]string
 		if cpuSlug != "" {
-			name = fmt.Sprintf("cpu-%s-%dc%dg", cpuSlug, c, sliceMem)
+			name = naming.BoundedName(fmt.Sprintf("cpu-%s-%dc%dg", cpuSlug, c, sliceMem))
 			display = fmt.Sprintf("CPU %s %dC / %dGi", sig.cpuRawModel, c, sliceMem)
 			selector = map[string]string{sig.cpuLabelKey: sig.cpuRawModel}
 		}
@@ -933,13 +925,39 @@ func SynthesizeInstanceTypesFromNodesWithGPU(
 	byName := make(map[string]*v1.InstanceType, 32)
 	for _, sig := range skus {
 		for _, it := range instanceTypesForSKU(sig, cfg) {
-			if cur, exists := byName[it.Name]; !exists {
+			cur, exists := byName[it.Name]
+			if !exists {
 				byName[it.Name] = it
-			} else if cur.Spec.RDMA == nil && it.Spec.RDMA != nil {
-				merged := cur.DeepCopy()
-				merged.Spec.RDMA = it.Spec.RDMA.DeepCopy()
-				byName[it.Name] = merged
+				continue
 			}
+			// BUG-14: Always keep the conservative lower bound across every SKU
+			// mapping to the same InstanceType name, while preserving RDMA if any
+			// matching node provides RDMA.
+			merged := cur.DeepCopy()
+			changedBounds := false
+			if it.Spec.CPU.Cmp(merged.Spec.CPU) < 0 {
+				merged.Spec.CPU = it.Spec.CPU.DeepCopy()
+				changedBounds = true
+			}
+			if it.Spec.Memory.Cmp(merged.Spec.Memory) < 0 {
+				merged.Spec.Memory = it.Spec.Memory.DeepCopy()
+				changedBounds = true
+			}
+			if merged.Spec.RDMA == nil && it.Spec.RDMA != nil {
+				merged.Spec.RDMA = it.Spec.RDMA.DeepCopy()
+			}
+			if changedBounds && merged.Spec.GPU > 0 {
+				model := merged.Spec.GPUModel
+				if idx := strings.Index(merged.Spec.DisplayName, " ("); idx > 0 {
+					prefix := merged.Spec.DisplayName[:idx]
+					merged.Spec.DisplayName = fmt.Sprintf("%s (%dC / %dGi)",
+						prefix, merged.Spec.CPU.Value(), merged.Spec.Memory.Value()/gib)
+				} else if model != "" {
+					merged.Spec.DisplayName = fmt.Sprintf("%d×%s (%dC / %dGi)",
+						merged.Spec.GPU, model, merged.Spec.CPU.Value(), merged.Spec.Memory.Value()/gib)
+				}
+			}
+			byName[it.Name] = merged
 		}
 	}
 	out := make([]*v1.InstanceType, 0, len(byName))

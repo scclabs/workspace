@@ -129,12 +129,20 @@ func TestApplyLocalQueueRecreatesOnClusterQueueSwitch(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(s).Build()
 	ctx := context.Background()
 
-	lqShared := kueue.LocalQueueForClusterQueue("team-a", naming.OndemandQueueName, naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName), nil)
+	lqShared := kueue.LocalQueueWithOptions(kueue.LocalQueueOptions{
+		Namespace:    "team-a",
+		Name:         naming.OndemandQueueName,
+		ClusterQueue: naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName),
+	})
 	if requeue, err := applyLocalQueue(ctx, c, lqShared); err != nil || requeue {
 		t.Fatalf("initial applyLocalQueue: requeue=%v err=%v", requeue, err)
 	}
 
-	lqDedicated := kueue.LocalQueueForClusterQueue("team-a", naming.OndemandQueueName, naming.QueueClusterQueue("team-a", naming.OndemandQueueName), nil)
+	lqDedicated := kueue.LocalQueueWithOptions(kueue.LocalQueueOptions{
+		Namespace:    "team-a",
+		Name:         naming.OndemandQueueName,
+		ClusterQueue: naming.QueueClusterQueue("team-a", naming.OndemandQueueName),
+	})
 	if requeue, err := applyLocalQueue(ctx, c, lqDedicated); err != nil || requeue {
 		t.Fatalf("switch applyLocalQueue: requeue=%v err=%v", requeue, err)
 	}

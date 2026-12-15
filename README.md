@@ -9,7 +9,7 @@
 | `InstanceType` | `it` | Cluster | 静态算力规格目录（CPU、内存、多厂商 GPU / 受控 MIG、受限白名单 RDMA 注解、nodeSelector、容忍度；Tier 0 可写） |
 | `ResourcePool` | `rp` | Cluster | 物理硬件供给池、自定义污点权属、N+1 热备、Kueue TAS 拓扑声明（`topologyLevels`/`topologyName`）与动态容量/`freeGPUBuckets` 观测（Tier 0 可写） |
 | `Workspace` | `ws` | Cluster | 统一租户治理边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 按需模块 `network` / `quota` / `compute`（`reserved`/`ondemand`/`spot` 三层队列） / `storagePools` 白名单 + 共享资源同步 + 原生 Tier 2 RBAC 过期清理与冻结 |
-| `WorkspaceTemplate` | `wst` | Cluster | Tier 0 预置模板（`spec.defaults.{network,quota,compute,storagePools,resourcePools,deletionProtection,lifecycle}`），由 `WorkspaceMutator`（及控制器兜底）在创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
+| `WorkspaceTemplate` | `wst` | Cluster | Tier 0 预置模板（`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,deletionProtection,lifecycle}`），由 `WorkspaceMutator`（及控制器兜底）在创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
 
 设计原则：
 
@@ -17,7 +17,7 @@
 - **计算配额由 Kueue 托管**（`kueue.enabled=true`，集群缺失 Kueue `v1beta2` 时运行时自动跳过），支持共享弹性队列（默认 `sharedElasticClusterQueue: true`）、分级部门 Cohort、Fair Sharing、`Hold`/`HoldAndDrain` 暂停、工作负载最大执行时长与拓扑感知调度（TAS）；4 个标准 `PriorityClass`（`ws-serving`/`ws-interactive`/`ws-batch`/`ws-spot`）由 Helm 静态渲染（`priorityClasses.enabled=true`），不依赖 `resourcePool` 控制器开关；无 Kueue / 无 `ResourcePool` 的通用 Kubernetes 场景可直接设置 `kueue.enabled=false`、`resourcePool.enabled=false`。
 - **三层正交队列与潮汐集群零感知分层**：`Workspace.spec.compute` 提供 `reserved`（预付费包，`borrowingLimit=0` 绝不超支）、`ondemand`（后付费按量弹性，`nominalQuota=0`）与 `spot`（后付费抢占式，平台默认关闭按需开启）三层独立队列；`defaultQueue` 未显式指定时按 `reserved -> ondemand -> spot` 自动回退。
 - **纵深零信任准入与万级规模三分架构**：Webhook 基于本地投影缓存 + SIEVE/`singleflight` 实现微秒级零 APIServer GET 准入，全部 VAP 与 Webhook 均加固删除中对象保护（仅放行纯 Finalizer 无变更清理）；支持 `global` / `workspace-shard` / `webhook`（专属最小权限只读 SA + HPA）三分控制面、1/S 服务端分片缓存、`ClusterTopologyIndex` 零 DeepCopy 索引与 `compact`/`summary`/`full` 三档 Prometheus 指标基数。
-- **最小权限 RBAC**：默认关闭跨命名空间 Secret 同步（`sync.secrets.enabled` 未配置且无 `sharedResources.secrets` 时零集群级 `secrets` 写权限）；`leader-election-role` 仅保留 `coordination.k8s.io/leases` 与 `events`；`workspace-external-runner` 交互式 `pods/exec`/`attach`/`portforward` 受 `rbac.allowRunnerPodExec` 管控。
+- **最小权限 RBAC**：默认关闭跨命名空间 Secret 同步与 Harbor 镜像仓（`sync.secrets.enabled` 未配置、无 `sharedResources.secrets` 且 `registry.enabled=false` 时零集群级 `secrets` 写权限，独立 Webhook SA 仅获 `secrets: [get]` 且无 `list`/`watch`）；`leader-election-role` 仅保留 `coordination.k8s.io/leases` 与 `events`；`workspace-external-runner` 交互式 `pods/exec`/`attach`/`portforward` 受 `rbac.allowRunnerPodExec` 管控。
 - **多厂商加速卡与受控 MIG**：除 `nvidia.com/gpu` 外支持配置 `gpu.resourceNames`（如 `amd.com/gpu`、`huawei.com/Ascend910`），并支持通过 `gpu.allowMIGInstanceTypes` + Webhook 防伪印章安全放行管理员预置 MIG 规格。
 - **全链路可观测与一致门禁**：提供全量 Prometheus 指标（含 `workspace_compute_gpu_seconds_total` 与 `workspace_platform_config_valid`）、可选 `PrometheusRule` 告警、Kubernetes `Event` 与纯 `client-go` 的 `kubectl-ws`（`capacity`/`status`/`doctor`/`simulate`/`dry-run`/`audit`/`suspend`/`resume`/`access`/`platform`/`version`/`completion`）。
 

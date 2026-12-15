@@ -1,3 +1,4 @@
+{{- if and (eq (include "workspace.managerEnabled" .) "true") (ne (include "workspace.managerMode" .) "webhook") }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -28,3 +29,4 @@ rules:
   verbs:
   - create
   - patch
+{{- end }}

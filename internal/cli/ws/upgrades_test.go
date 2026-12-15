@@ -669,7 +669,7 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			Namespace: platform.DefaultNamespace,
 		},
 		Data: map[string]string{
-			platform.ConfigKey: "defaultHotSpareNodes: 1\ninstanceTypes:\n  defaultPolicy: Strict\n",
+			platform.ConfigKey: "compute:\n  defaultHotSpareNodes: 1\ninstanceTypes:\n  defaultPolicy: Strict\n",
 		},
 	}
 	healthyPool := &v1.ResourcePool{
@@ -1416,7 +1416,7 @@ spec: {}
 	if err := os.WriteFile(tmp, []byte(manifest), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
-	docs, err := readManifestDocuments(tmp, "team-alpha")
+	docs, err := readManifestDocumentsWithScope(tmp, "team-alpha", nil)
 	if err != nil {
 		t.Fatalf("readManifestDocuments: %v", err)
 	}

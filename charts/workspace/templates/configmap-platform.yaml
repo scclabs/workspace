@@ -6,7 +6,7 @@
 {{- $userCfg := $platform.config | default dict }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $cm := .Values.certManager | default dict }}
-{{- $metricsCertEnabled := and $cm.enabled (eq (include "workspace.metricsEnabled" .) "true") (eq (include "workspace.metricsSecure" .) "true") }}
+{{- $metricsCertEnabled := eq (include "workspace.metricsCertEnabled" .) "true" }}
 {{- $trustedCtrlNS := (include "workspace.trustedControllerNamespacesData" . | fromJson).items }}
 {{- $intDefaults := dict }}
 {{- if $devbox }}
@@ -26,14 +26,29 @@
 {{- if gt (len $intDefaults) 0 }}
 {{-   $_ := set $defaults "integrations" $intDefaults }}
 {{- end }}
-{{- if $juicefsMask }}
-{{-   $_ := set $defaults "storage" (dict "csiConfigMasks" (list (dict "provisioner" "csi.juicefs.com" "storageClassPrefix" "shared-juice" "configMapName" "workspace-jfs-mask" "mountSubPath" ".config" "maskFileName" "empty"))) }}
-{{- end }}
 {{- $effectiveCfg := mergeOverwrite (deepCopy $defaults) (deepCopy $userCfg) }}
+{{- /* BUG-17: Append default juicefsMask rule without overwriting user-supplied csiConfigMasks. */ -}}
+{{- if $juicefsMask }}
+{{-   $defaultJfs := dict "provisioner" "csi.juicefs.com" "storageClassPrefix" "shared-juice" "configMapName" "workspace-jfs-mask" "mountSubPath" ".config" "maskFileName" "empty" }}
+{{-   $st := $effectiveCfg.storage | default dict }}
+{{-   $userMasks := $st.csiConfigMasks | default list }}
+{{-   $hasJfs := false }}
+{{-   range $m := $userMasks }}
+{{-     if and (kindIs "map" $m) (or (eq ($m.provisioner | default "") "csi.juicefs.com") (eq ($m.configMapName | default "") "workspace-jfs-mask")) }}
+{{-       $hasJfs = true }}
+{{-     end }}
+{{-   end }}
+{{-   if not $hasJfs }}
+{{-     $userMasks = concat (list $defaultJfs) $userMasks }}
+{{-   end }}
+{{-   $_ := set $st "csiConfigMasks" $userMasks }}
+{{-   $_ := set $effectiveCfg "storage" $st }}
+{{- end }}
 {{- $registryEnabled := eq (include "workspace.registryEnabled" .) "true" }}
 {{- $reservedSecNames := (include "workspace.reservedSecretNamesData" . | fromJson).items }}
 {{- $reservedSecPrefixes := (include "workspace.reservedSecretPrefixesData" . | fromJson).items }}
 {{- $exemptSuffixes := (include "workspace.exemptNamespaceSuffixesData" . | fromJson).items }}
+{{- $protectedManagedBy := (include "workspace.protectedManagedByData" . | fromJson).items }}
 {{- $autoBlocked := list }}
 {{- if $webhookEnabled }}
 {{-   $autoBlocked = append $autoBlocked (include "workspace.webhookCertSecretName" .) }}
@@ -74,6 +89,19 @@
 {{- $mergedExemptSuffixes := concat $exemptSuffixes $userExemptSuffixes | uniq }}
 {{- if gt (len $mergedExemptSuffixes) 0 }}
 {{-   $_ := set $sec "exemptNamespaceSuffixes" $mergedExemptSuffixes }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
+{{- /* CON-10: Keep webhook security.protectedManagedBy and gateway.scclabs.dev/ prefix aligned with VAPs. */ -}}
+{{- $userProtectedManagedBy := $sec.protectedManagedBy | default list }}
+{{- $mergedProtectedManagedBy := concat $protectedManagedBy $userProtectedManagedBy | uniq }}
+{{- if gt (len $mergedProtectedManagedBy) 0 }}
+{{-   $_ := set $sec "protectedManagedBy" $mergedProtectedManagedBy }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
+{{- if $gatewayAPI }}
+{{-   $userProtectedPrefixes := $sec.protectedMetadataPrefixes | default list }}
+{{-   $mergedProtectedPrefixes := concat (list "gateway.scclabs.dev/") $userProtectedPrefixes | uniq }}
+{{-   $_ := set $sec "protectedMetadataPrefixes" $mergedProtectedPrefixes }}
 {{-   $_ := set $effectiveCfg "security" $sec }}
 {{- end }}
 apiVersion: v1

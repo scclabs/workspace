@@ -59,7 +59,6 @@ const (
 	phaseReady       = "Ready"
 	phaseRunning     = "Running"
 	phaseDegraded    = "Degraded"
-	phasePending     = "Pending"
 	phaseOversub     = "Oversubscribed"
 	revokeMaxRetries = 3
 )
@@ -212,31 +211,59 @@ func (s *Service) loadPlatformConfig(ctx context.Context) (*platform.Config, err
 
 // ResolveWorkspaceNamespace enforces the strict Workspace -> Namespace resolution invariant.
 func (s *Service) ResolveWorkspaceNamespace(ctx context.Context, wsName string) (string, bool, error) {
+	targetNS, suspended, _, _, err := s.ResolveWorkspaceState(ctx, wsName)
+	return targetNS, suspended, err
+}
+
+// ResolveWorkspaceState resolves a Workspace's verified Namespace together with
+// its effective suspension, expiry, and access-freeze state (SEC-19).
+func (s *Service) ResolveWorkspaceState(ctx context.Context, wsName string) (targetNS string, suspended, expired, accessFrozen bool, err error) {
 	if strings.TrimSpace(wsName) == "" {
-		return "", false, errors.New("workspace name is required")
+		return "", false, false, false, errors.New("workspace name is required")
 	}
 	ws, err := s.getWorkspace(ctx, wsName)
 	if err != nil {
-		return "", false, fmt.Errorf("get Workspace %q: %w", wsName, err)
+		return "", false, false, false, fmt.Errorf("get Workspace %q: %w", wsName, err)
 	}
 	if !ws.DeletionTimestamp.IsZero() {
-		return "", false, fmt.Errorf("workspace %q is terminating", wsName)
+		return "", false, false, false, fmt.Errorf("workspace %q is terminating", wsName)
 	}
 	if !meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNamespace) || strings.TrimSpace(ws.Status.Namespace) == "" {
-		return "", false, fmt.Errorf("workspace %q namespace is not ready (status.namespace=%q)", wsName, ws.Status.Namespace)
+		return "", false, false, false, fmt.Errorf("workspace %q namespace is not ready (status.namespace=%q)", wsName, ws.Status.Namespace)
 	}
-	targetNS := ws.Status.Namespace
+	targetNS = ws.Status.Namespace
 	if naming.IsReservedNamespace(targetNS, s.platformNS(), s.AccountsNS, s.ManagersNS) {
-		return "", false, fmt.Errorf("workspace %q points to reserved namespace %q", wsName, targetNS)
+		return "", false, false, false, fmt.Errorf("workspace %q points to reserved namespace %q", wsName, targetNS)
 	}
 	nsObj, err := s.Clients.Kube.CoreV1().Namespaces().Get(ctx, targetNS, metav1.GetOptions{})
 	if err != nil {
-		return "", false, fmt.Errorf("verify Workspace namespace %q: %w", targetNS, err)
+		return "", false, false, false, fmt.Errorf("verify Workspace namespace %q: %w", targetNS, err)
 	}
 	if got := nsObj.Labels[naming.LabelWorkspace]; got != ws.Name {
-		return "", false, fmt.Errorf("namespace %q label %s=%q does not match Workspace %q", targetNS, naming.LabelWorkspace, got, ws.Name)
+		return "", false, false, false, fmt.Errorf("namespace %q label %s=%q does not match Workspace %q", targetNS, naming.LabelWorkspace, got, ws.Name)
 	}
-	return targetNS, ws.Spec.Suspend, nil
+	expired = isWorkspaceExpired(ws, s.now())
+	suspended = isWorkspaceEffectivelySuspended(ws) || expired
+	accessFrozen = isWorkspaceAccessFrozen(ws, s.now())
+	return targetNS, suspended, expired, accessFrozen, nil
+}
+
+func isWorkspaceExpired(ws *v1.Workspace, now time.Time) bool {
+	if ws == nil {
+		return false
+	}
+	if meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionExpired) {
+		return true
+	}
+	return ws.Spec.ExpiresAt != nil && !ws.Spec.ExpiresAt.Time.IsZero() && !now.Before(ws.Spec.ExpiresAt.Time)
+}
+
+func isWorkspaceAccessFrozen(ws *v1.Workspace, now time.Time) bool {
+	if ws == nil {
+		return false
+	}
+	return isWorkspaceExpired(ws, now) && ws.Spec.Lifecycle != nil &&
+		ws.Spec.Lifecycle.FreezeAccessOnExpiry != nil && *ws.Spec.Lifecycle.FreezeAccessOnExpiry
 }
 
 func checkNameCollision(existing *corev1.ServiceAccount, requestedSubject string) error {

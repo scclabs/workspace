@@ -1,10 +1,14 @@
-{{- $ws := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
-{{- $mgr := .Values.manager | default dict }}
+{{- $mode := include "workspace.managerMode" . }}
+{{- $split := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
+{{- $webhookOnly := eq $mode "webhook" }}
+{{- $globalOnly := and (eq $mode "global") (not $split) }}
+{{- $ws := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") }}
+{{- $sync := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true") }}
 {{- $id := .Values.identity | default dict }}
 {{- $rbac := .Values.rbac | default dict }}
 {{- $ext := $rbac.externalAccessRoles | default dict }}
 {{- $pc := $rbac.platformClient | default dict }}
-{{- if and (or (not (hasKey $mgr "enabled")) $mgr.enabled) (and $ws (or $id.enabled $ext.enabled $pc.enabled)) }}
+{{- if and (eq (include "workspace.managerEnabled" .) "true") (or $ws $sync) (or $id.enabled $ext.enabled $pc.enabled) }}
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
 # Scoped Role in {{ $accountsNS }} allowing the controller-manager to clean up
 # and freeze/unfreeze Tier 2 tenant ServiceAccounts without granting cluster-wide

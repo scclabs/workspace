@@ -2,12 +2,16 @@
 {{- $promTLS := $prom.tlsConfig | default dict }}
 {{- $customCASecret := trim (toString ($promTLS.caSecretName | default "")) }}
 {{- $customCAKey := trim (toString ($promTLS.caSecretKey | default "ca.crt")) }}
+{{- $explicitInsecure := and (hasKey $promTLS "insecureSkipVerify") (not (kindIs "invalid" $promTLS.insecureSkipVerify)) $promTLS.insecureSkipVerify }}
 {{- $cm := .Values.certManager | default dict }}
 {{- $metricsEnabled := eq (include "workspace.metricsEnabled" .) "true" }}
 {{- $metricsSecure := eq (include "workspace.metricsSecure" .) "true" }}
 {{- $dedicatedWebhook := and (eq (include "workspace.webhookDedicated" .) "true") (eq (include "workspace.webhookEnabled" .) "true") }}
 {{- $splitControlPlane := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
 {{- if and $prom.enabled $metricsEnabled }}
+{{- if and $metricsSecure (not $cm.enabled) (eq $customCASecret "") (not $explicitInsecure) }}
+{{-   fail "prometheus.enabled=true with metrics.secure=true requires certManager.enabled=true, prometheus.tlsConfig.caSecretName, or explicit prometheus.tlsConfig.insecureSkipVerify=true (SEC-15)" }}
+{{- end }}
 {{- $monitors := list (dict "suffix" "controller-manager-metrics-monitor" "svcSuffix" "controller-manager-metrics-service" "controlPlane" "controller-manager") }}
 {{- if $dedicatedWebhook }}
 {{-   $monitors = append $monitors (dict "suffix" "webhook-metrics-monitor" "svcSuffix" "webhook-metrics-service" "controlPlane" "webhook-server") }}
@@ -50,23 +54,24 @@ spec:
     {{- if $metricsSecure }}
     tlsConfig:
       serverName: {{ include "workspace.resourceName" (dict "suffix" $m.svcSuffix "context" $) }}.{{ $.Release.Namespace }}.svc
-      {{- if $cm.enabled }}
-      ca:
-        secret:
-          name: {{ include "workspace.metricsCertSecretName" $ }}
-          key: ca.crt
-      {{- else if ne $customCASecret "" }}
+      {{- if ne $customCASecret "" }}
       ca:
         secret:
           name: {{ $customCASecret }}
           key: {{ $customCAKey }}
-      {{- else }}
+      {{- else if $cm.enabled }}
+      ca:
+        secret:
+          name: {{ include "workspace.metricsCertSecretName" $ }}
+          key: ca.crt
+      {{- else if $explicitInsecure }}
       insecureSkipVerify: true
       {{- end }}
     {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "workspace.name" $ }}
+      app.kubernetes.io/instance: {{ $.Release.Name }}
       control-plane: {{ $m.controlPlane }}
 {{- end }}
 {{- end }}

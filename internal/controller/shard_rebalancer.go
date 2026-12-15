@@ -31,23 +31,30 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/integration/cilium"
 	"github.com/scclabs/workspace/internal/integration/gateway"
 	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/internal/integration/multus"
+	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
 // ShardRebalancer is a startup leader-elected runnable that reconciles stale
 // workspace.scclabs.dev/shard labels across all Workspaces, owned Namespaces,
-// and managed tenant child objects whenever --shard-count changes (BUG-02).
+// standalone access-enabled/sync-shared Namespaces, and managed tenant child
+// objects whenever --shard-count changes (BUG-02, BUG-13, SEC-11).
 type ShardRebalancer struct {
 	Client     client.Client
 	APIReader  client.Reader
+	Config     *platformloader.Loader
 	ShardCount int
 	// EnabledIntegrations holds lowercase integration names enabled via
 	// --enabled-integrations (e.g. cilium, multus, gatewayapi). When nil,
@@ -110,12 +117,18 @@ func (s ShardRebalancer) RebalanceOnce(ctx context.Context) (int, error) {
 	if err := r.List(ctx, &list); err != nil {
 		return 0, fmt.Errorf("list workspaces for shard rebalance: %w", err)
 	}
+	var nsPrefix string
+	if s.Config != nil {
+		if cfg, cfgErr := s.Config.Get(ctx); cfgErr == nil && cfg != nil {
+			nsPrefix = cfg.NamespacePrefix
+		}
+	}
 	updated := 0
 	for i := range list.Items {
 		ws := &list.Items[i]
-		if !ws.DeletionTimestamp.IsZero() {
-			continue
-		}
+		// BUG-13: Do NOT skip terminating Workspaces; if --shard-count changed while
+		// a Workspace was terminating, re-stamping its shard label is required so its
+		// new owning shard runs finalization instead of deadlocking forever.
 		wantShard := ShardLabelValue(ws.Name, s.ShardCount)
 		if ws.Labels[naming.LabelShard] != wantShard {
 			base := ws.DeepCopy()
@@ -133,7 +146,7 @@ func (s ShardRebalancer) RebalanceOnce(ctx context.Context) (int, error) {
 			nsName = ws.Spec.Namespace
 		}
 		if nsName == "" {
-			continue
+			nsName = naming.Namespace(nsPrefix, ws.Name)
 		}
 		n, err := s.rebalanceNamespace(ctx, r, ws.Name, nsName, wantShard)
 		updated += n
@@ -141,7 +154,102 @@ func (s ShardRebalancer) RebalanceOnce(ctx context.Context) (int, error) {
 			return updated, err
 		}
 	}
+	// SEC-11: Also stamp shard labels onto standalone (non-Workspace) Namespaces
+	// carrying access-enabled=true or sync-shared=true so sharded NamespaceSyncReconciler
+	// always observes them for RoleBinding TTL expiry and shared resource sync.
+	nStandalone, err := s.rebalanceStandaloneNamespaces(ctx, r)
+	updated += nStandalone
+	return updated, err
+}
+
+func isStandaloneManagedNamespace(ns *corev1.Namespace) bool {
+	if ns == nil || !ns.DeletionTimestamp.IsZero() || ns.Labels[naming.LabelWorkspace] != "" {
+		return false
+	}
+	return ns.Labels[naming.LabelAccessEnabled] == valueTrue || ns.Labels[naming.LabelSyncShared] == valueTrue
+}
+
+func (s ShardRebalancer) rebalanceStandaloneNamespaces(ctx context.Context, r client.Reader) (int, error) {
+	var nsList corev1.NamespaceList
+	if err := r.List(ctx, &nsList); err != nil {
+		return 0, fmt.Errorf("list namespaces for standalone shard rebalance: %w", err)
+	}
+	updated := 0
+	for i := range nsList.Items {
+		ns := &nsList.Items[i]
+		if !isStandaloneManagedNamespace(ns) {
+			continue
+		}
+		wantShard := ShardLabelValue(ns.Name, s.ShardCount)
+		if ns.Labels[naming.LabelShard] != wantShard {
+			base := ns.DeepCopy()
+			if ns.Labels == nil {
+				ns.Labels = map[string]string{}
+			}
+			ns.Labels[naming.LabelShard] = wantShard
+			if err := s.Client.Patch(ctx, ns, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+				return updated, fmt.Errorf("patch standalone namespace %s shard label: %w", ns.Name, err)
+			}
+			updated++
+		}
+	}
 	return updated, nil
+}
+
+// StandaloneNamespaceShardReconciler watches standalone (non-Workspace) Namespaces
+// labeled workspace.scclabs.dev/access-enabled=true or workspace.scclabs.dev/sync-shared=true
+// on the global leader and ensures they carry the deterministic shard label (SEC-11).
+type StandaloneNamespaceShardReconciler struct {
+	client.Client
+	ShardCount int
+}
+
+func (r *StandaloneNamespaceShardReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.ShardCount <= 1 {
+		return ctrl.Result{}, nil
+	}
+	ns := &corev1.Namespace{}
+	if err := r.Get(ctx, req.NamespacedName, ns); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !isStandaloneManagedNamespace(ns) {
+		return ctrl.Result{}, nil
+	}
+	wantShard := ShardLabelValue(ns.Name, r.ShardCount)
+	if ns.Labels[naming.LabelShard] == wantShard {
+		return ctrl.Result{}, nil
+	}
+	base := ns.DeepCopy()
+	if ns.Labels == nil {
+		ns.Labels = map[string]string{}
+	}
+	ns.Labels[naming.LabelShard] = wantShard
+	if err := r.Patch(ctx, ns, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *StandaloneNamespaceShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	pred := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			ns, ok := e.Object.(*corev1.Namespace)
+			return ok && isStandaloneManagedNamespace(ns)
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			ns, ok := e.ObjectNew.(*corev1.Namespace)
+			if !ok || !isStandaloneManagedNamespace(ns) {
+				return false
+			}
+			return ns.Labels[naming.LabelShard] != ShardLabelValue(ns.Name, r.ShardCount)
+		},
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&corev1.Namespace{}, builder.WithPredicates(pred)).
+		Named("standalone-namespace-shard").
+		Complete(r)
 }
 
 func (s ShardRebalancer) rebalanceNamespace(

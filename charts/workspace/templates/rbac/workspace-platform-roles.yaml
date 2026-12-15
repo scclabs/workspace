@@ -5,9 +5,6 @@
 {{- $accountsNS := include "workspace.accountsNamespace" . }}
 {{- $managersNS := include "workspace.managersNamespace" . }}
 {{- $accountsNSCEL := include "workspace.celQuote" (dict "value" $accountsNS "field" "identity.accountsNamespace") }}
-{{- $managersPrefixCEL := include "workspace.celQuote" (dict "value" (printf "system:serviceaccount:%s:" $managersNS) "field" "identity.managersNamespace") }}
-{{- $legacySA := include "workspace.platformClientSAName" . }}
-{{- $legacySACEL := include "workspace.celQuote" (dict "value" (printf "system:serviceaccount:%s:%s" $managersNS $legacySA) "field" "rbac.platformClient.name") }}
 {{- $managerSACEL := include "workspace.managerSACEL" . }}
 {{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
 {{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
@@ -199,6 +196,9 @@ spec:
         !(has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) > 0) &&
         has(object.metadata.labels) &&
         object.metadata.labels[?'workspace.scclabs.dev/granted-by-tier'].orValue('') == 'platform' &&
+        (!('workspace.scclabs.dev/name' in object.metadata.labels) ||
+         object.metadata.labels['workspace.scclabs.dev/name'] == '' ||
+         object.metadata.labels['workspace.scclabs.dev/name'] == namespaceObject.metadata.?labels[?'workspace.scclabs.dev/name'].orValue('')) &&
         has(object.subjects) && size(object.subjects) > 0 && object.subjects.all(s,
           (s.kind == 'ServiceAccount' &&
            has(s.namespace) &&
@@ -229,16 +229,16 @@ spec:
           (s.kind in ['User', 'Group'] && has(s.name) && !s.name.startsWith('system:') && !s.name.startsWith('kubeadm:'))))
     message: "platform managers may only update or delete Tier-1-managed tenant RoleBindings labelled workspace.scclabs.dev/granted-by-tier=platform"
     reason: Forbidden
-  # SEC-12: Forbid non-cluster-admin callers from forging or clearing suspension freeze annotations.
+  # SEC-12 / SEC-01: Forbid non-cluster-admin callers from forging or clearing suspension freeze annotations.
   - expression: >-
       request.operation == 'DELETE' || (
         request.operation == 'CREATE'
           ? !(has(object.metadata.annotations) &&
               (('workspace.scclabs.dev/access-frozen' in object.metadata.annotations) ||
-               ('workspace.scclabs.dev/frozen-roleref' in object.metadata.annotations)))
+               ('workspace.scclabs.dev/frozen-role-ref' in object.metadata.annotations)))
           : (object.metadata.?annotations[?'workspace.scclabs.dev/access-frozen'].orValue('\x00') == oldObject.metadata.?annotations[?'workspace.scclabs.dev/access-frozen'].orValue('\x00') &&
-             object.metadata.?annotations[?'workspace.scclabs.dev/frozen-roleref'].orValue('\x00') == oldObject.metadata.?annotations[?'workspace.scclabs.dev/frozen-roleref'].orValue('\x00')))
-    message: "workspace.scclabs.dev/access-frozen and workspace.scclabs.dev/frozen-roleref annotations are controller-managed and immutable for non-cluster-admin callers"
+             object.metadata.?annotations[?'workspace.scclabs.dev/frozen-role-ref'].orValue('\x00') == oldObject.metadata.?annotations[?'workspace.scclabs.dev/frozen-role-ref'].orValue('\x00')))
+    message: "workspace.scclabs.dev/access-frozen and workspace.scclabs.dev/frozen-role-ref annotations are controller-managed and immutable for non-cluster-admin callers"
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -285,7 +285,8 @@ spec:
   {{- end }}
   validations:
   - expression: >-
-      !(has(object.spec.adoptExistingNamespace) && object.spec.adoptExistingNamespace == true)
+      !(has(object.spec.adoptExistingNamespace) && object.spec.adoptExistingNamespace == true) ||
+      (request.operation == 'UPDATE' && has(oldObject.spec.adoptExistingNamespace) && oldObject.spec.adoptExistingNamespace == true)
     message: "spec.adoptExistingNamespace may only be set by a cluster administrator"
     reason: Forbidden
   # SEC-03: Forbid non-cluster-admin callers from disabling zero-trust security policy enforcement.
@@ -294,21 +295,24 @@ spec:
       (request.operation == 'UPDATE' && has(oldObject.spec.enforceSecurityPolicy) && oldObject.spec.enforceSecurityPolicy == false)
     message: "spec.enforceSecurityPolicy=false may only be set by a cluster administrator"
     reason: Forbidden
-  # SEC-06: Forbid non-cluster-admin callers from adopting arbitrary Harbor projects or enabling destructive project deletion.
+  # SEC-06 / BUG-24: Forbid non-cluster-admin callers from enabling Harbor project adoption or destructive deletion (preserving existing cluster-admin settings on UPDATE).
   - expression: >-
-      !(has(object.spec.registry) && has(object.spec.registry.allowAdopt) && object.spec.registry.allowAdopt == true) &&
-      !(has(object.spec.registry) && has(object.spec.registry.deletionPolicy) && object.spec.registry.deletionPolicy == 'Delete')
+      (!(has(object.spec.registry) && has(object.spec.registry.allowAdopt) && object.spec.registry.allowAdopt == true) ||
+       (request.operation == 'UPDATE' && has(oldObject.spec.registry) && has(oldObject.spec.registry.allowAdopt) && oldObject.spec.registry.allowAdopt == true)) &&
+      (!(has(object.spec.registry) && has(object.spec.registry.deletionPolicy) && object.spec.registry.deletionPolicy == 'Delete') ||
+       (request.operation == 'UPDATE' && has(oldObject.spec.registry) && has(oldObject.spec.registry.deletionPolicy) && oldObject.spec.registry.deletionPolicy == 'Delete'))
     message: "spec.registry.allowAdopt=true and spec.registry.deletionPolicy=Delete may only be set by a cluster administrator"
     reason: Forbidden
-  # SEC-08: Forbid non-cluster-admin callers from forging or mutating template materialization annotations.
+  # SEC-08 / SEC-17: Forbid non-cluster-admin callers from forging/mutating template materialization annotations or altering shard assignment on UPDATE.
   - expression: >-
       request.operation == 'CREATE'
         ? !(has(object.metadata.annotations) &&
             (('workspace.scclabs.dev/template-applied' in object.metadata.annotations) ||
              ('workspace.scclabs.dev/applied-template-defaults' in object.metadata.annotations)))
         : (object.metadata.?annotations[?'workspace.scclabs.dev/template-applied'].orValue('\x00') == oldObject.metadata.?annotations[?'workspace.scclabs.dev/template-applied'].orValue('\x00') &&
-           object.metadata.?annotations[?'workspace.scclabs.dev/applied-template-defaults'].orValue('\x00') == oldObject.metadata.?annotations[?'workspace.scclabs.dev/applied-template-defaults'].orValue('\x00'))
-    message: "workspace.scclabs.dev/template-applied annotations are controller-managed and cannot be forged or modified"
+           object.metadata.?annotations[?'workspace.scclabs.dev/applied-template-defaults'].orValue('\x00') == oldObject.metadata.?annotations[?'workspace.scclabs.dev/applied-template-defaults'].orValue('\x00') &&
+           object.metadata.?labels[?'workspace.scclabs.dev/shard'].orValue('\x00') == oldObject.metadata.?labels[?'workspace.scclabs.dev/shard'].orValue('\x00'))
+    message: "workspace.scclabs.dev/template-applied annotations and workspace.scclabs.dev/shard label are controller-managed and cannot be forged or modified"
     reason: Forbidden
   # S5: Forbid non-cluster-admins from setting or mutating metadata.ownerReferences on Workspace
   # so Kubernetes GC cannot be weaponized to cascade-delete deletion-protected Workspaces.

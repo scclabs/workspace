@@ -1,3 +1,4 @@
+{{- if and (eq (include "workspace.managerEnabled" .) "true") (ne (include "workspace.managerMode" .) "webhook") }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -16,3 +17,4 @@ subjects:
 - kind: ServiceAccount
   name: {{ include "workspace.serviceAccountName" . }}
   namespace: {{ .Release.Namespace }}
+{{- end }}

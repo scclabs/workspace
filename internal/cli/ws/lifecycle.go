@@ -112,5 +112,8 @@ func (s *Service) setWorkspaceSuspend(ctx context.Context, wsName string, suspen
 		return nil
 	}
 	_, _ = fmt.Fprintf(s.out(), "Workspace %q resumed (suspend=false)\n", wsName)
+	if isWorkspaceExpired(ws, s.now()) {
+		_, _ = fmt.Fprintf(s.errOut(), "Note: Workspace %q is still expired (spec.expiresAt passed); workloads remain suspended until spec.expiresAt is extended or cleared\n", wsName)
+	}
 	return nil
 }

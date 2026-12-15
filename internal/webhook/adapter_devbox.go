@@ -142,13 +142,22 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 // and nodeName guardrails at the DevBox CR boundary so the trusted devbox-system
 // controller cannot be used as a confused deputy to bypass Pod-level security checks.
 type devBoxAccessPayload struct {
-	Ports []devBoxPortPayload `json:"ports,omitempty"`
+	Ports        []devBoxPortPayload `json:"ports,omitempty"`
+	Domain       string              `json:"domain,omitempty"`
+	CustomDomain string              `json:"customDomain,omitempty"`
+	Host         string              `json:"host,omitempty"`
+	Hostnames    []string            `json:"hostnames,omitempty"`
 }
 
 type devBoxPortPayload struct {
-	Name     string                 `json:"name,omitempty"`
-	HostPort int32                  `json:"hostPort,omitempty"`
-	Auth     *devBoxPortAuthPayload `json:"auth,omitempty"`
+	Name         string                 `json:"name,omitempty"`
+	HostPort     int32                  `json:"hostPort,omitempty"`
+	Domain       string                 `json:"domain,omitempty"`
+	CustomDomain string                 `json:"customDomain,omitempty"`
+	Host         string                 `json:"host,omitempty"`
+	Hostname     string                 `json:"hostname,omitempty"`
+	Hostnames    []string               `json:"hostnames,omitempty"`
+	Auth         *devBoxPortAuthPayload `json:"auth,omitempty"`
 }
 
 type devBoxPortAuthPayload struct {
@@ -176,6 +185,24 @@ type devBoxSpecPayload struct {
 	Ports              []corev1.ContainerPort        `json:"ports,omitempty"`
 	ExtraPorts         []corev1.ContainerPort        `json:"extraPorts,omitempty"`
 	Access             *devBoxAccessPayload          `json:"access,omitempty"`
+	Hostnames          []string                      `json:"hostnames,omitempty"`
+	Domain             string                        `json:"domain,omitempty"`
+	CustomDomain       string                        `json:"customDomain,omitempty"`
+}
+
+func isSingleDNSLabel(s string) bool {
+	if s == "" || len(s) > 63 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		isInnerHyphen := c == '-' && i > 0 && i < len(s)-1
+		if !isAlphaNum && !isInnerHyphen {
+			return false
+		}
+	}
+	return true
 }
 
 func validateDevBoxHostPorts(spec *devBoxSpecPayload) error {
@@ -189,10 +216,30 @@ func validateDevBoxHostPorts(spec *devBoxSpecPayload) error {
 			return fmt.Errorf("DevBox spec.extraPorts hostPort is forbidden in Workspace namespaces")
 		}
 	}
+	if strings.TrimSpace(spec.Domain) != "" || strings.TrimSpace(spec.CustomDomain) != "" || len(spec.Hostnames) > 0 {
+		return fmt.Errorf("DevBox custom domain/hostnames fields are forbidden in Workspace namespaces")
+	}
 	if spec.Access != nil {
+		if strings.TrimSpace(spec.Access.Domain) != "" ||
+			strings.TrimSpace(spec.Access.CustomDomain) != "" ||
+			strings.TrimSpace(spec.Access.Host) != "" ||
+			len(spec.Access.Hostnames) > 0 {
+			return fmt.Errorf("DevBox spec.access custom domain/hostnames fields are forbidden in Workspace namespaces")
+		}
 		for i := range spec.Access.Ports {
-			if spec.Access.Ports[i].HostPort != 0 {
+			p := &spec.Access.Ports[i]
+			if p.HostPort != 0 {
 				return fmt.Errorf("DevBox spec.access.ports hostPort is forbidden in Workspace namespaces")
+			}
+			if strings.TrimSpace(p.Domain) != "" ||
+				strings.TrimSpace(p.CustomDomain) != "" ||
+				strings.TrimSpace(p.Host) != "" ||
+				strings.TrimSpace(p.Hostname) != "" ||
+				len(p.Hostnames) > 0 {
+				return fmt.Errorf("DevBox spec.access.ports custom domain/hostname fields are forbidden in Workspace namespaces")
+			}
+			if p.Name != "" && !isSingleDNSLabel(p.Name) {
+				return fmt.Errorf("DevBox spec.access.ports[%d].name %q must be a single DNS-1123 label", i, p.Name)
 			}
 		}
 	}
@@ -222,7 +269,7 @@ func validateDevBoxSecurityFields(
 		if err := validateTenantPriorityClassWithAllowed(prio, valOpts.kueueEnabled, valOpts.allowedPriorityClasses); err != nil {
 			return err
 		}
-		if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, nil, &corev1.PodSpec{PriorityClassName: prio}, false, false, naming.PriorityInteractive, valOpts.allowedPriorityClasses); err != nil {
+		if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, &corev1.PodSpec{PriorityClassName: prio}, false, false, naming.PriorityInteractive, valOpts.allowedPriorityClasses); err != nil {
 			return err
 		}
 	}
@@ -402,5 +449,3 @@ func hasNonNilKeyRecursive(v any, target string) bool {
 	}
 	return false
 }
-
-// ---- TrainJob adapter (Kubeflow Trainer v2) ----

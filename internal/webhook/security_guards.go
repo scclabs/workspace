@@ -104,7 +104,24 @@ func fetchAndValidateInstanceType(
 			itName, it.Spec.RDMA.Mode,
 		)
 	}
+	if len(it.Spec.RDMA.Annotations) > 0 {
+		if err := cfg.ValidateRDMAAnnotations(it.Spec.RDMA.Annotations); err != nil {
+			return nil, denyErr(reasonRDMAPolicy, "%v", err)
+		}
+	}
 	return it, nil
+}
+
+func isAllowedRuntimeClass(rc string, cfg *platform.Config) bool {
+	if slices.Contains(allowedRuntimeClasses, rc) {
+		return true
+	}
+	for _, r := range effectiveVendorRules(cfg) {
+		if r.RuntimeClassName != "" && r.RuntimeClassName == rc {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildTrustedSAPrefixes constructs the deduplicated list of trusted controller
@@ -180,10 +197,10 @@ func isTrustedCallerForConfig(
 	if isTrustedCallerWithPrefixes(username, customPrefixes) {
 		return true
 	}
-	// S12: Gate devbox-system trust on explicit enabledIntegrations["devbox"]
-	// (when enabledIntegrations != nil) in addition to cfg.Integrations.DevBox,
-	// while honoring an explicit empty TrustedSAPrefixes slice (fail-closed).
-	if isDevBoxEnabled(cfg, enabledIntegrations) && (customPrefixes == nil || len(customPrefixes) > 0) {
+	// SEC-16: Only fall back to devbox-system trust when customPrefixes is nil (unit tests).
+	// In production cmd/main.go always supplies a non-nil slice from --trusted-sa-prefixes,
+	// so clearing admissionPolicy.trustedServiceAccountPrefixes=[] strictly revokes devbox-system trust.
+	if customPrefixes == nil && isDevBoxEnabled(cfg, enabledIntegrations) {
 		if strings.HasPrefix(username, devBoxSystemSAPrefix) {
 			return true
 		}
@@ -860,6 +877,29 @@ func (v *secretEnvValidator) checkVolumes(ctx context.Context, volumes []corev1.
 	return nil
 }
 
+func isReservedImagePullSecretName(name string, cfg *platform.Config) bool {
+	switch name {
+	case "webhook-server-cert", "metrics-server-cert":
+		return true
+	}
+	if strings.HasSuffix(name, "-webhook-server-cert") ||
+		strings.HasSuffix(name, "-metrics-server-cert") ||
+		strings.HasSuffix(name, "-hostkey") ||
+		strings.HasSuffix(name, "-credentials") {
+		return true
+	}
+	return isReservedSecretPrefix(name, cfg)
+}
+
+func (v *secretEnvValidator) checkImagePullSecrets(pullSecrets []corev1.LocalObjectReference) error {
+	for i := range pullSecrets {
+		if name := strings.TrimSpace(pullSecrets[i].Name); name != "" && isReservedImagePullSecretName(name, v.cfg) {
+			return fmt.Errorf("imagePullSecrets: referencing reserved platform Secret %q is forbidden in Workspace namespaces", name)
+		}
+	}
+	return nil
+}
+
 // validatePodSecretAndEnvRefs performs a single deduplicated pass over volumes,
 // containers, initContainers, and ephemeralContainers to reject reserved or
 // platform-managed Secrets and forbidden accelerator env vars injected via envFrom.
@@ -877,10 +917,8 @@ func validatePodSecretAndEnvRefs(
 	if err := v.checkVolumes(ctx, ps.Volumes); err != nil {
 		return err
 	}
-	for i := range ps.ImagePullSecrets {
-		if name := ps.ImagePullSecrets[i].Name; isReservedSecretPrefix(name, cfg) {
-			return fmt.Errorf("imagePullSecrets: referencing reserved platform Secret %q is forbidden in Workspace namespaces", name)
-		}
+	if err := v.checkImagePullSecrets(ps.ImagePullSecrets); err != nil {
+		return err
 	}
 	for i := range ps.Containers {
 		c := &ps.Containers[i]
@@ -1121,31 +1159,9 @@ func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName str
 		}
 	}
 
-	var matchedRule platform.CSIConfigMaskRule
-	var matched bool
-	if rule, ok := r.matchByProvisioner(pvc.Annotations[annStorageProvisioner]); ok {
-		matchedRule, matched = rule, true
-	} else if rule, ok := r.matchByProvisioner(pvc.Annotations[annBetaStorageProv]); ok {
-		matchedRule, matched = rule, true
-	} else {
-		var err error
-		matchedRule, matched, err = r.matchStorageClass(ctx, pvc.Spec.StorageClassName)
-		if err != nil {
-			return platform.CSIConfigMaskRule{}, false, err
-		}
-		// SEC-05: For statically bound PVCs (storageClassName == "") or deleted StorageClasses
-		// that carry no provisioner annotation, inspect PV.Spec.CSI.Driver (fail-closed if unreadable).
-		if !matched && pvc.Spec.VolumeName != "" {
-			scEmpty := pvc.Spec.StorageClassName != nil && strings.TrimSpace(*pvc.Spec.StorageClassName) == ""
-			scMissing := pvc.Spec.StorageClassName != nil && strings.TrimSpace(*pvc.Spec.StorageClassName) != "" &&
-				r.scProv != nil && r.scProv[strings.TrimSpace(*pvc.Spec.StorageClassName)] == ""
-			if scEmpty || scMissing {
-				matchedRule, matched, err = r.matchBoundStaticPV(ctx, volName, claimName, pvc.Spec.VolumeName)
-				if err != nil {
-					return platform.CSIConfigMaskRule{}, false, err
-				}
-			}
-		}
+	matchedRule, matched, err := r.resolvePVCMaskRule(ctx, volName, claimName, pvc)
+	if err != nil {
+		return platform.CSIConfigMaskRule{}, false, err
 	}
 
 	if r.cache != nil {
@@ -1156,11 +1172,50 @@ func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName str
 		if isBound && matched {
 			r.cache.set(boundKey, entry)
 		}
-		if pvc.UID != "" {
+		if pvc.UID != "" && (matched || isBound) {
 			r.cache.set(uidKey, entry)
 		}
 	}
 	return matchedRule, matched, nil
+}
+
+func (r *csiVolumeResolver) resolvePVCMaskRule(
+	ctx context.Context, volName, claimName string, pvc *corev1.PersistentVolumeClaim,
+) (platform.CSIConfigMaskRule, bool, error) {
+	if rule, ok := r.matchByProvisioner(pvc.Annotations[annStorageProvisioner]); ok {
+		return rule, true, nil
+	}
+	if rule, ok := r.matchByProvisioner(pvc.Annotations[annBetaStorageProv]); ok {
+		return rule, true, nil
+	}
+	matchedRule, matched, err := r.matchStorageClass(ctx, pvc.Spec.StorageClassName)
+	if err != nil || matched {
+		return matchedRule, matched, err
+	}
+	if !r.pvcNeedsStaticPVFallback(pvc.Spec.StorageClassName) {
+		return platform.CSIConfigMaskRule{}, false, nil
+	}
+	// SEC-08: Static/StorageClass-less PVCs cannot be verified until bound to a PV.
+	// Fail closed on Pending static PVCs (and never negative-cache them), and inspect
+	// PV.Spec.CSI.Driver on bound PVCs with empty, unset (no default SC), or deleted SC.
+	if pvc.Spec.VolumeName == "" {
+		return platform.CSIConfigMaskRule{}, false, fmt.Errorf(
+			"volume %q: Pending PVC %q has no verifiable StorageClass; wait until bound to a PV so CSI config masking can be verified",
+			volName, claimName,
+		)
+	}
+	return r.matchBoundStaticPV(ctx, volName, claimName, pvc.Spec.VolumeName)
+}
+
+func (r *csiVolumeResolver) pvcNeedsStaticPVFallback(scName *string) bool {
+	if scName == nil {
+		return r.defaultGot && r.defaultSC == nil
+	}
+	trimmed := strings.TrimSpace(*scName)
+	if trimmed == "" {
+		return true
+	}
+	return r.scProv != nil && r.scProv[trimmed] == ""
 }
 
 func (r *csiVolumeResolver) matchVolume(ctx context.Context, v *corev1.Volume) (platform.CSIConfigMaskRule, bool, error) {
@@ -1177,7 +1232,20 @@ func (r *csiVolumeResolver) matchVolume(ctx context.Context, v *corev1.Volume) (
 		if rule, ok := r.matchByProvisioner(tmpl.Annotations[annBetaStorageProv]); ok {
 			return rule, true, nil
 		}
-		return r.matchStorageClass(ctx, tmpl.Spec.StorageClassName)
+		rule, matched, err := r.matchStorageClass(ctx, tmpl.Spec.StorageClassName)
+		if err != nil || matched {
+			return rule, matched, err
+		}
+		if tmpl.Spec.VolumeName != "" {
+			return r.matchBoundStaticPV(ctx, v.Name, v.Name, tmpl.Spec.VolumeName)
+		}
+		if tmpl.Spec.StorageClassName != nil && strings.TrimSpace(*tmpl.Spec.StorageClassName) == "" {
+			return platform.CSIConfigMaskRule{}, false, fmt.Errorf(
+				"volume %q: generic ephemeral volume with empty storageClassName cannot be verified for CSI config masking",
+				v.Name,
+			)
+		}
+		return platform.CSIConfigMaskRule{}, false, nil
 	}
 	return platform.CSIConfigMaskRule{}, false, nil
 }
@@ -1222,6 +1290,10 @@ func isValidCSIMaskVolume(v *corev1.Volume, rule platform.CSIConfigMaskRule) boo
 	}
 	cm := v.Projected.Sources[0].ConfigMap
 	if cm == nil || cm.Name != rule.ConfigMapName || len(cm.Items) != 1 {
+		return false
+	}
+	// SEC-08: Reject optional:true on pre-existing mask volumes so kubelet cannot silently skip the mask.
+	if cm.Optional != nil && *cm.Optional {
 		return false
 	}
 	return cm.Items[0].Key == rule.MaskFileName && cm.Items[0].Path == rule.MaskFileName

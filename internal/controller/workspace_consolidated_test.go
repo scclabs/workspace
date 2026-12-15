@@ -395,12 +395,12 @@ func TestNodeAccountingResyncPodsOnExtraGPUChange(t *testing.T) {
 		},
 	}
 	store.UpsertPod(&pod)
-	if _, _, gpus, _, _ := store.NodeTotals("node-1"); gpus != 0 {
+	if gpus := store.SnapshotNode("node-1").UsedGPUs; gpus != 0 {
 		t.Fatalf("expected 0 GPUs before extra GPU resource configured, got %d", gpus)
 	}
 	store.SetExtraGPUResources([]string{"acme.example.com/xpu"})
 	store.ResyncPods([]corev1.Pod{pod})
-	if _, _, gpus, _, _ := store.NodeTotals("node-1"); gpus != 4 {
+	if gpus := store.SnapshotNode("node-1").UsedGPUs; gpus != 4 {
 		t.Fatalf("expected 4 GPUs after SetExtraGPUResources + ResyncPods, got %d", gpus)
 	}
 }

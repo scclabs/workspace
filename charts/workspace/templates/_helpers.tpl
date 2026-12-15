@@ -24,14 +24,6 @@ If release name contains chart name it will be used as a full name.
 {{- end }}
 
 {{/*
-Namespace for generated references.
-Always uses the Helm release namespace.
-*/}}
-{{- define "workspace.namespaceName" -}}
-{{- .Release.Namespace }}
-{{- end }}
-
-{{/*
 Resource name with proper truncation for Kubernetes 63-character limit.
 Takes a dict with:
   - .suffix: Resource name suffix (e.g., "metrics", "webhook")
@@ -144,10 +136,55 @@ Effective webhook TLS certificate Secret name.
 {{- end }}
 
 {{/*
-Effective metrics TLS certificate Secret name (prefixed per release so shared-secret guards catch it).
+Effective metrics TLS certificate Secret name (defaults to release-prefixed secret so shared-secret guards catch it).
+Supports custom metrics.tlsSecretName when certManager.enabled=false (SEC-15).
 */}}
 {{- define "workspace.metricsCertSecretName" -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- $custom := trim (toString ($metrics.tlsSecretName | default "")) -}}
+{{- if ne $custom "" -}}
+{{- include "workspace.validateDNS1123Subdomain" (dict "value" $custom "field" "metrics.tlsSecretName") -}}
+{{- else -}}
 {{- include "workspace.resourceName" (dict "suffix" "metrics-server-cert" "context" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Whether the controller/webhook pods should mount the metrics TLS certificate Secret.
+*/}}
+{{- define "workspace.metricsCertEnabled" -}}
+{{- $metrics := .Values.metrics | default dict -}}
+{{- $custom := trim (toString ($metrics.tlsSecretName | default "")) -}}
+{{- $cm := .Values.certManager | default dict -}}
+{{- if and (eq (include "workspace.metricsEnabled" .) "true") (eq (include "workspace.metricsSecure" .) "true") (or $cm.enabled (ne $custom "")) -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end }}
+
+{{/*
+Null-safe rbac.helpers.enabled helper (defaults to false).
+*/}}
+{{- define "workspace.rbacHelpersEnabled" -}}
+{{- $helpers := (.Values.rbac | default dict).helpers | default dict -}}
+{{- if and (kindIs "map" $helpers) (hasKey $helpers "enabled") (not (kindIs "invalid" $helpers.enabled)) $helpers.enabled -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end }}
+
+{{/*
+Null-safe serviceAccount.enabled helper (defaults to true).
+*/}}
+{{- define "workspace.serviceAccountEnabled" -}}
+{{- $sa := .Values.serviceAccount | default dict -}}
+{{- if and (kindIs "map" $sa) (hasKey $sa "enabled") (not (kindIs "invalid" $sa.enabled)) -}}
+{{- printf "%t" $sa.enabled -}}
+{{- else -}}
+true
+{{- end -}}
 {{- end }}
 
 {{/*
@@ -226,14 +263,16 @@ Effective shard count across manager.sharding and topology.splitControlPlane.
 
 {{/*
 Whether a dedicated webhook Deployment is enabled (splits --mode=controller and --mode=webhook).
+BUG-17: Only active when webhook.enabled=true so dedicated=true + enabled=false never rewrites manager.mode.
 */}}
 {{- define "workspace.webhookDedicated" -}}
 {{- $mgrEnabled := eq (include "workspace.managerEnabled" .) "true" -}}
 {{- $mode := include "workspace.managerMode" . -}}
 {{- $wh := .Values.webhook | default dict -}}
+{{- $whRawEnabled := and (kindIs "map" $wh) (hasKey $wh "enabled") (not (kindIs "invalid" $wh.enabled)) $wh.enabled -}}
 {{- $whDep := $wh.deployment | default dict -}}
 {{- $dedicated := and (kindIs "map" $whDep) (hasKey $whDep "dedicated") (not (kindIs "invalid" $whDep.dedicated)) $whDep.dedicated -}}
-{{- if and $mgrEnabled $dedicated (ne $mode "webhook") -}}
+{{- if and $mgrEnabled $whRawEnabled $dedicated (ne $mode "webhook") -}}
 true
 {{- else -}}
 false
@@ -241,19 +280,21 @@ false
 {{- end }}
 
 {{/*
-Validate sharding + webhook topology invariants (BUG-03):
-sharded controllers (shardCount > 1 or splitControlPlane) with webhook.enabled=true
-MUST use webhook.deployment.dedicated=true so admission never reads a partial shard cache.
+Validate sharding + webhook topology invariants (BUG-03, BUG-07):
+sharded controllers (shardCount > 1 or splitControlPlane) and controller-only modes
+(global / workspace-shard) with webhook.enabled=true MUST use webhook.deployment.dedicated=true
+so admission never reads a partial shard cache or points at a non-listening port.
 */}}
 {{- define "workspace.validateShardingWebhook" -}}
 {{- $mgrEnabled := eq (include "workspace.managerEnabled" .) "true" -}}
+{{- $mode := include "workspace.managerMode" . -}}
 {{- $wh := .Values.webhook | default dict -}}
 {{- $whRawEnabled := and (kindIs "map" $wh) (hasKey $wh "enabled") (not (kindIs "invalid" $wh.enabled)) $wh.enabled -}}
 {{- $dedicated := eq (include "workspace.webhookDedicated" .) "true" -}}
 {{- $split := eq (include "workspace.splitControlPlaneEnabled" .) "true" -}}
 {{- $shardCount := include "workspace.effectiveShardCount" . | int -}}
-{{- if and $mgrEnabled $whRawEnabled (not $dedicated) (or $split (gt $shardCount 1)) -}}
-{{-   fail "webhook.deployment.dedicated=true is required when webhook.enabled=true is combined with sharding (shardCount > 1) or topology.splitControlPlane.enabled=true" -}}
+{{- if and $mgrEnabled $whRawEnabled (not $dedicated) (or $split (gt $shardCount 1) (eq $mode "global") (eq $mode "workspace-shard")) -}}
+{{-   fail "webhook.deployment.dedicated=true is required when webhook.enabled=true is combined with sharding (shardCount > 1), topology.splitControlPlane.enabled=true, or manager.mode=global/workspace-shard" -}}
 {{- end -}}
 {{- end }}
 
@@ -486,13 +527,11 @@ true
 {{- end }}
 
 {{/*
-Hardening policy actions with backward-compatible fallback from deprecated
-admissionPolicy.devboxHardeningActions to admissionPolicy.hardeningPolicyActions.
-Returns JSON {"items": [...]}.
+Hardening policy actions. Returns JSON {"items": [...]}.
 */}}
 {{- define "workspace.hardeningPolicyActionsData" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
-{{- $actions := coalesce $adm.hardeningPolicyActions $adm.devboxHardeningActions (list "Deny") -}}
+{{- $actions := $adm.hardeningPolicyActions | default (list "Deny") -}}
 {{- dict "items" $actions | toJson -}}
 {{- end }}
 
@@ -683,7 +722,7 @@ true
 Effective webhook enablement respecting manager.enabled, manager.mode, and webhook.deployment.dedicated.
 - manager.enabled=false -> false
 - manager.mode=controller (without webhook.deployment.dedicated) -> false
-- manager.mode=webhook -> true unless webhook.enabled is explicitly false
+- manager.mode=webhook -> true (webhook-only mode always serves webhooks)
 - manager.mode=all (or dedicated webhook deployment) -> webhook.enabled && (workspace || queue || dedicated)
 */}}
 {{- define "workspace.webhookEnabled" -}}
@@ -776,7 +815,7 @@ false
 {{- include "workspace.celStringList" (dict "items" $regs "field" "admissionPolicy.imagePolicy.allowedRegistries") -}}
 {{- end }}
 
-{{- define "workspace.protectedManagedByCEL" -}}
+{{- define "workspace.protectedManagedByData" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
 {{- $items := list "workspace" -}}
 {{- if and (hasKey $adm "protectedManagedBy") (not (kindIs "invalid" $adm.protectedManagedBy)) -}}
@@ -788,7 +827,13 @@ false
 {{- if and (eq (include "workspace.registryEnabled" .) "true") (eq (include "workspace.registryAdoptLegacySecret" .) "true") -}}
 {{-   $items = append $items "imgbuild" -}}
 {{- end -}}
-{{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.protectedManagedBy") -}}
+{{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.protectedManagedBy") -}}
+{{- dict "items" ($items | uniq) | toJson -}}
+{{- end }}
+
+{{- define "workspace.protectedManagedByCEL" -}}
+{{- $items := (include "workspace.protectedManagedByData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.protectedManagedBy") -}}
 {{- end }}
 
 {{- define "workspace.reservedSecretNamesData" -}}
@@ -805,11 +850,6 @@ false
 {{- end -}}
 {{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.reservedSecretNames") -}}
 {{- dict "items" ($items | uniq) | toJson -}}
-{{- end }}
-
-{{- define "workspace.reservedSecretNamesCEL" -}}
-{{- $items := (include "workspace.reservedSecretNamesData" . | fromJson).items -}}
-{{- include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.reservedSecretNames") -}}
 {{- end }}
 
 {{- define "workspace.reservedSecretPrefixesData" -}}
@@ -918,21 +958,75 @@ Dynamic GPU vendor RuntimeClass and resource names derived from platform.config.
 {{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "platform.config.gpu.vendorRules[].runtimeClassName") -}}
 {{- end }}
 
-{{- define "workspace.gpuVendorResourceNamesCEL" -}}
-{{- $items := list "nvidia.com/gpu" -}}
+{{/*
+Forbidden accelerator device visibility env keys (built-in NVIDIA/AMD/Ascend + custom vendorRules).
+*/}}
+{{- define "workspace.forbiddenAcceleratorEnvKeysData" -}}
+{{- $items := list "NVIDIA_VISIBLE_DEVICES" "NVIDIA_MOUNT_DEVICES" "ROCR_VISIBLE_DEVICES" "HIP_VISIBLE_DEVICES" "GPU_DEVICE_ORDINAL" "ASCEND_RT_VISIBLE_DEVICES" "ASCEND_VISIBLE_DEVICES" -}}
 {{- $gpu := (((.Values.platform | default dict).config | default dict).gpu | default dict) -}}
 {{- $rules := $gpu.vendorRules | default list -}}
 {{- if kindIs "slice" $rules -}}
 {{-   range $r := $rules -}}
-{{-     if and (kindIs "map" $r) $r.resourceName -}}
-{{-       $rn := trim (toString $r.resourceName) -}}
-{{-       if ne $rn "" -}}
-{{-         $items = append $items $rn -}}
+{{-     if and (kindIs "map" $r) (kindIs "slice" $r.forbiddenEnvKeys) -}}
+{{-       range $k := $r.forbiddenEnvKeys -}}
+{{-         $tk := trim (toString $k) -}}
+{{-         if ne $tk "" -}}
+{{-           $items = append $items $tk -}}
+{{-         end -}}
+{{-       end -}}
+{{-     end -}}
+{{-     if and (kindIs "map" $r) (kindIs "map" $r.voidIsolationEnvs) -}}
+{{-       range $k, $_ := $r.voidIsolationEnvs -}}
+{{-         $tk := trim (toString $k) -}}
+{{-         if ne $tk "" -}}
+{{-           $items = append $items $tk -}}
+{{-         end -}}
 {{-       end -}}
 {{-     end -}}
 {{-   end -}}
 {{- end -}}
-{{- include "workspace.celStringList" (dict "items" ($items | uniq) "field" "platform.config.gpu.vendorRules[].resourceName") -}}
+{{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "platform.config.gpu.vendorRules[].forbiddenEnvKeys") -}}
+{{- dict "items" ($items | uniq) | toJson -}}
+{{- end }}
+
+{{- define "workspace.forbiddenAcceleratorEnvKeysCEL" -}}
+{{- $items := (include "workspace.forbiddenAcceleratorEnvKeysData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "platform.config.gpu.vendorRules[].forbiddenEnvKeys") -}}
+{{- end }}
+
+{{/*
+CEL predicate matching allowed literal void-isolation env vars injected by PodMutator/WorkloadMutator
+(BUG-03): NVIDIA_VISIBLE_DEVICES=void, ROCR/HIP/ASCEND_RT_VISIBLE_DEVICES="", plus custom vendorRules.voidIsolationEnvs.
+Input: {context: $} — expects CEL variable `e` in scope.
+*/}}
+{{- define "workspace.allowedVoidAcceleratorEnvCEL" -}}
+{{- $voids := dict "NVIDIA_VISIBLE_DEVICES" "void" "ROCR_VISIBLE_DEVICES" "" "HIP_VISIBLE_DEVICES" "" "ASCEND_RT_VISIBLE_DEVICES" "" -}}
+{{- $gpu := (((.Values.platform | default dict).config | default dict).gpu | default dict) -}}
+{{- $rules := $gpu.vendorRules | default list -}}
+{{- if kindIs "slice" $rules -}}
+{{-   range $r := $rules -}}
+{{-     if and (kindIs "map" $r) (kindIs "map" $r.voidIsolationEnvs) -}}
+{{-       range $k, $v := $r.voidIsolationEnvs -}}
+{{-         $tk := trim (toString $k) -}}
+{{-         if ne $tk "" -}}
+{{-           $_ := set $voids $tk (toString $v) -}}
+{{-         end -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- $clauses := list -}}
+{{- range $k := (keys $voids | sortAlpha) -}}
+{{-   $v := index $voids $k -}}
+{{-   $kq := include "workspace.celQuote" (dict "value" $k "field" "platform.config.gpu.vendorRules[].voidIsolationEnvs") -}}
+{{-   if eq $v "" -}}
+{{-     $clauses = append $clauses (printf "(e.name == %s && (!has(e.value) || e.value == '') && !has(e.valueFrom))" $kq) -}}
+{{-   else -}}
+{{-     $vq := include "workspace.celQuote" (dict "value" $v "field" "platform.config.gpu.vendorRules[].voidIsolationEnvs") -}}
+{{-     $clauses = append $clauses (printf "(e.name == %s && has(e.value) && e.value == %s && !has(e.valueFrom))" $kq $vq) -}}
+{{-   end -}}
+{{- end -}}
+{{- join " || " $clauses -}}
 {{- end }}
 
 {{/*

@@ -323,6 +323,21 @@ func StripPVCCacheTransform() toolscache.TransformFunc {
 	}
 }
 
+// isStandardHealthyFalseCondition reports whether t is a standard Kubernetes
+// pressure/network condition whose ConditionFalse status represents the normal
+// healthy state and can safely be dropped from the Node informer cache.
+func isStandardHealthyFalseCondition(t corev1.NodeConditionType) bool {
+	switch t {
+	case corev1.NodeMemoryPressure,
+		corev1.NodeDiskPressure,
+		corev1.NodePIDPressure,
+		corev1.NodeNetworkUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // StripNodeCacheTransform retains only the minimal Node metadata, scheduling,
 // capacity/allocatable, NodeReady, and non-False condition fields required by
 // hardware probing, ResourcePool health/accounting, and Cohort capacity projection.
@@ -346,18 +361,23 @@ func StripNodeCacheTransform() toolscache.TransformFunc {
 				})
 				continue
 			}
-			if c.Status != corev1.ConditionFalse {
-				msg := c.Message
-				if len(msg) > maxNodeConditionMessageBytes {
-					msg = msg[:maxNodeConditionMessageBytes]
-				}
-				keptConds = append(keptConds, corev1.NodeCondition{
-					Type:    c.Type,
-					Status:  c.Status,
-					Reason:  c.Reason,
-					Message: msg,
-				})
+			// BUG-11: Strip only standard Kubernetes pressure/network conditions when
+			// Status==False (their healthy state) while preserving ALL custom conditions
+			// regardless of Status (True/False/Unknown) so unhealthyNodeConditions matchers
+			// targeting Status=="False" (e.g. GpuHealthy=False) work accurately.
+			if c.Status == corev1.ConditionFalse && isStandardHealthyFalseCondition(c.Type) {
+				continue
 			}
+			msg := c.Message
+			if len(msg) > maxNodeConditionMessageBytes {
+				msg = msg[:maxNodeConditionMessageBytes]
+			}
+			keptConds = append(keptConds, corev1.NodeCondition{
+				Type:    c.Type,
+				Status:  c.Status,
+				Reason:  c.Reason,
+				Message: msg,
+			})
 		}
 		*node = corev1.Node{
 			TypeMeta: node.TypeMeta,
@@ -834,6 +854,7 @@ func workspaceReservationPredicate() predicate.Predicate {
 				oldWS.Spec.SuspendPolicy != newWS.Spec.SuspendPolicy ||
 				!slices.Equal(oldWS.Spec.ResourcePools, newWS.Spec.ResourcePools) ||
 				!equality.Semantic.DeepEqual(oldWS.Spec.Compute, newWS.Spec.Compute) ||
+				!equality.Semantic.DeepEqual(oldWS.Spec.Quota, newWS.Spec.Quota) ||
 				!equality.Semantic.DeepEqual(oldWS.Spec.TemplateRef, newWS.Spec.TemplateRef) ||
 				capacity.IsInactiveWorkspaceForReservations(oldWS) != capacity.IsInactiveWorkspaceForReservations(newWS)
 		},

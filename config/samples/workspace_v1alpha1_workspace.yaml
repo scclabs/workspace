@@ -51,5 +51,4 @@ spec:
     - monitoring
     egressAllowNamespaces:
     - shared-datasets
-  trashRetention: 168h
   deletionPolicy: Retain

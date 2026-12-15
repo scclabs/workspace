@@ -53,7 +53,10 @@ const (
 	keyStopPolicy       = "stopPolicy"
 
 	localQueueRecreationRequeue = 500 * time.Millisecond
+	catalogNotReadyRequeue      = 2 * time.Second
 )
+
+var errHardwareCatalogNotReady = errors.New("hardware catalog ConfigMap is not ready yet")
 
 // reconcileQueueStage projects (or cleans up when spec.compute is nil) the three-tier
 // Kueue queues (reserved, ondemand, spot) directly for a Workspace.
@@ -98,6 +101,11 @@ func (r *WorkspaceReconciler) reconcileQueueStage(
 
 	capRes, pools, hasPoolFn, gpuResources, extraResources, err := r.loadQueueHardwareContext(ctx, cfg)
 	if err != nil {
+		if errors.Is(err, errHardwareCatalogNotReady) {
+			setCondition(ws, v1.ConditionQueues, metav1.ConditionFalse, reasonQueueProgressing,
+				"waiting for global hardware catalog ConfigMap to sync")
+			return false, catalogNotReadyRequeue, nil
+		}
 		return false, 0, err
 	}
 
@@ -212,7 +220,7 @@ func (r *WorkspaceReconciler) projectKueueQueues(
 		useShared := dq.SharedClusterQueue
 		cqName := laneClusterQueueName(ns, dq)
 		if !useShared {
-			// Global cohort-shared ClusterQueues (ws-shared-<cohort>-*) are exclusively
+			// Global cohort-shared ClusterQueues (shared-<cohort>-*) are exclusively
 			// reconciled by Shard 0 CohortProjectionReconciler (B3) to prevent cross-shard
 			// SSA overwrite storms. WorkspaceReconciler only manages per-workspace CQs.
 			cq := kueue.ClusterQueue(kueue.ClusterQueueOptions{
@@ -402,6 +410,12 @@ func (r *WorkspaceReconciler) loadQueueHardwareContext(
 	if snap := r.Catalog.Load(); snap != nil {
 		return snap.CapacityResult, snap.Pools, snap.HasPool, snap.GPUResources, snap.RDMAResources, nil
 	}
+	// BUG-11: On sharded/split workers (ShardCount > 1 or Catalog explicitly wired),
+	// never fall back to r.List(&nodes) on the cached client — that would lazily start
+	// an unstripped cluster-wide Node informer on every shard (RES-01).
+	if r.ShardCount > 1 {
+		return capacity.ClusterCapacityResult{}, nil, nil, nil, nil, errHardwareCatalogNotReady
+	}
 	var nodes corev1.NodeList
 	if err := r.List(ctx, &nodes); err != nil {
 		return capacity.ClusterCapacityResult{}, nil, nil, nil, nil, fmt.Errorf("list nodes: %w", err)
@@ -411,7 +425,7 @@ func (r *WorkspaceReconciler) loadQueueHardwareContext(
 		return capacity.ClusterCapacityResult{}, nil, nil, nil, nil, fmt.Errorf("list resourcepools: %w", err)
 	}
 	opts := capacity.ClusterCapacityOptions{
-		DefaultHotSpareNodes: cfg.DefaultHotSpareNodes,
+		DefaultHotSpareNodes: cfg.Compute.DefaultHotSpareNodes,
 		ComputeConfig:        cfg.Compute,
 		ResourcePoolConfig:   cfg.ResourcePool,
 		GPUResources:         cfg.GPU.ResourceNames,

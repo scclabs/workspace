@@ -120,8 +120,9 @@ type InstanceTypeRDMA struct {
 	// Annotations declares Pod CNI annotations (e.g. Multus networks) injected when Mode is Multus.
 	Annotations map[string]string `json:"annotations,omitempty"`
 	// AllowedAnnotationPrefixes optionally restricts which CNI/IPAM annotation prefixes may
-	// appear in rdma.annotations (in addition to k8s.v1.cni.cncf.io/networks). Empty allows
-	// any non-reserved CNI/IPAM annotation except ForbiddenAnnotationKeys.
+	// appear in rdma.annotations (in addition to k8s.v1.cni.cncf.io/networks). When empty,
+	// defaults to v1.multus-cni.io/, ipam.spidernet.io/, cni.projectcalico.org/,
+	// whereabouts.cni.cncf.io/, and k8s.ovn.org/ (excluding ForbiddenAnnotationKeys).
 	AllowedAnnotationPrefixes []string `json:"allowedAnnotationPrefixes,omitempty"`
 	// ForbiddenAnnotationKeys lists exact CNI/IPAM annotation keys never allowed in rdma.annotations
 	// (defaults to static IP override keys such as ipam.spidernet.io/ip and ipam.spidernet.io/ips).
@@ -358,7 +359,8 @@ type Network struct {
 	// Ingress ports under native NetworkPolicy fallback.
 	NodeIPs []string `json:"nodeIPs,omitempty"`
 	// DeniedNodePorts lists TCP ports or inclusive ranges (e.g. "9100", "30000-32767")
-	// denied toward cluster nodes. Defaults to DefaultDeniedNodePorts() when NodeCIDRs is set.
+	// denied toward cluster nodes (when NodeCIDRs is set). Defaults to DefaultDeniedNodePorts()
+	// whenever omitted.
 	DeniedNodePorts []string `json:"deniedNodePorts,omitempty"`
 	// PodCIDRs lists cluster Pod CIDRs excluded from native NetworkPolicy 0.0.0.0/0 allow.
 	PodCIDRs []string `json:"podCIDRs,omitempty"`
@@ -1099,10 +1101,30 @@ func validateOptionalGuardrails(g OptionalInstanceTypeGuardrails) error {
 }
 
 var defaultAllowedRDMAAnnotationPrefixes = []string{
+	"v1.multus-cni.io/",
 	"ipam.spidernet.io/",
 	"cni.projectcalico.org/",
 	"whereabouts.cni.cncf.io/",
 	"k8s.ovn.org/",
+}
+
+// ValidateRDMAAnnotations checks that every key in an InstanceType's
+// spec.rdma.annotations complies with the platform's allowed CNI/IPAM prefix
+// list and forbidden key policy before Pod admission copies them onto Pods (SEC-21).
+func (c *Config) ValidateRDMAAnnotations(annotations map[string]string) error {
+	var rdma InstanceTypeRDMA
+	if c != nil {
+		rdma = c.InstanceTypes.RDMA
+	}
+	for k := range annotations {
+		if !isAllowedRDMAAnnotationKey(k, rdma) {
+			return fmt.Errorf(
+				"instanceType rdma.annotations[%q] is not allowed by platform RDMA annotation policy",
+				k,
+			)
+		}
+	}
+	return nil
 }
 
 func isAllowedRDMAAnnotationKey(k string, rdma InstanceTypeRDMA) bool {
@@ -1145,7 +1167,8 @@ func isForbiddenRDMAResource(name corev1.ResourceName, extraGPUs []string) bool 
 		return true
 	}
 	s := string(name)
-	if strings.HasPrefix(s, ascendResourcePrefix) || strings.HasPrefix(s, migResourcePrefix) {
+	if strings.HasPrefix(s, ascendResourcePrefix) || strings.HasPrefix(s, migResourcePrefix) ||
+		strings.HasPrefix(s, "hugepages-") || strings.HasSuffix(s, "/gpu") {
 		return true
 	}
 	for _, g := range extraGPUs {
@@ -1329,6 +1352,12 @@ func applyIngressAndGatewayDefaults(ing *Ingress, gw *Gateway) error {
 		return fmt.Errorf("ingress.port must be between 1 and 65535, got %d", ing.Port)
 	}
 	ing.Domain = strings.TrimSpace(ing.Domain)
+	if ing.Domain != "" {
+		trimmedDomain := strings.TrimPrefix(ing.Domain, "*.")
+		if strings.ContainsAny(ing.Domain, " \t\r\n/") || len(validation.IsDNS1123Subdomain(trimmedDomain)) > 0 {
+			return fmt.Errorf("ingress.domain %q: must be a valid DNS domain", ing.Domain)
+		}
+	}
 	ing.Namespace = strings.TrimSpace(ing.Namespace)
 	if ing.Namespace != "" {
 		if errs := validation.IsDNS1123Label(ing.Namespace); len(errs) > 0 {
@@ -1340,6 +1369,11 @@ func applyIngressAndGatewayDefaults(ing *Ingress, gw *Gateway) error {
 	}
 
 	gw.Name = strings.TrimSpace(gw.Name)
+	if gw.Name != "" {
+		if errs := validation.IsDNS1123Subdomain(gw.Name); len(errs) > 0 {
+			return fmt.Errorf("gateway.name %q: %s", gw.Name, errs[0])
+		}
+	}
 	gw.Namespace = strings.TrimSpace(gw.Namespace)
 	gw.DedicatedWorkspaceLabel = strings.TrimSpace(gw.DedicatedWorkspaceLabel)
 	if gw.DedicatedWorkspaceLabel == "" {
@@ -1368,6 +1402,12 @@ func applyInstanceTypesDefaults(it *InstanceTypes, extraGPUs []string) error {
 			"invalid instanceTypes.defaultPolicy %q: must be Strict or Optional",
 			it.DefaultPolicy,
 		)
+	}
+	if it.Reserved.CPU.Sign() < 0 {
+		return fmt.Errorf("instanceTypes.reserved.cpu must be non-negative, got %s", it.Reserved.CPU.String())
+	}
+	if it.Reserved.Memory.Sign() < 0 {
+		return fmt.Errorf("instanceTypes.reserved.memory must be non-negative, got %s", it.Reserved.Memory.String())
 	}
 	defaultQuantity(&it.Reserved.CPU, "2")
 	defaultQuantity(&it.Reserved.Memory, "16Gi")
@@ -1437,8 +1477,12 @@ func validateAllConfigSections(c *Config) error {
 	if err := validateComputeConfig(&c.Compute); err != nil {
 		return err
 	}
+	blockedSecrets := appendUniqueStrings(
+		appendUniqueStrings(nil, c.Security.ReservedSecretNames),
+		c.Security.BlockedSharedSecretNames,
+	)
 	if err := validateSharedResources(
-		&c.SharedResources, c.Security.ReservedSecretNames, c.Security.ReservedSecretPrefixes, c.Storage.CSIConfigMasks,
+		&c.SharedResources, blockedSecrets, c.Security.ReservedSecretPrefixes, c.Storage.CSIConfigMasks,
 	); err != nil {
 		return err
 	}
@@ -1481,13 +1525,46 @@ func validateBaseConfigFields(c *Config) error {
 			return fmt.Errorf("storage.defaultTrashRetention %q must be a positive duration", d)
 		}
 	}
-	for i, vr := range c.GPU.VendorRules {
-		if strings.TrimSpace(vr.ResourcePrefix) == "" {
-			return fmt.Errorf("gpu.vendorRules[%d].resourcePrefix is required", i)
+	for i := range c.GPU.VendorRules {
+		vr := &c.GPU.VendorRules[i]
+		vr.ResourcePrefix = strings.TrimSpace(vr.ResourcePrefix)
+		if vr.ResourcePrefix == "" || !strings.Contains(vr.ResourcePrefix, "/") ||
+			strings.ContainsAny(vr.ResourcePrefix, " \t\r\n") {
+			return fmt.Errorf(
+				"gpu.vendorRules[%d].resourcePrefix %q: must be a non-empty vendor resource prefix containing '/'",
+				i, vr.ResourcePrefix,
+			)
+		}
+		vr.MIGResourcePrefix = strings.TrimSpace(vr.MIGResourcePrefix)
+		if vr.MIGResourcePrefix != "" &&
+			(!strings.Contains(vr.MIGResourcePrefix, "/") || strings.ContainsAny(vr.MIGResourcePrefix, " \t\r\n")) {
+			return fmt.Errorf(
+				"gpu.vendorRules[%d].migResourcePrefix %q: must be a valid resource prefix containing '/'",
+				i, vr.MIGResourcePrefix,
+			)
 		}
 		if rc := strings.TrimSpace(vr.RuntimeClassName); rc != "" {
 			if errs := validation.IsDNS1123Subdomain(rc); len(errs) > 0 {
 				return fmt.Errorf("gpu.vendorRules[%d].runtimeClassName %q: %s", i, rc, errs[0])
+			}
+			vr.RuntimeClassName = rc
+		}
+		for j, envKey := range vr.ForbiddenEnvKeys {
+			k := strings.TrimSpace(envKey)
+			if k == "" || len(validation.IsEnvVarName(k)) > 0 {
+				return fmt.Errorf(
+					"gpu.vendorRules[%d].forbiddenEnvKeys[%d] %q: must be a valid environment variable name",
+					i, j, envKey,
+				)
+			}
+			vr.ForbiddenEnvKeys[j] = k
+		}
+		for envKey := range vr.VoidIsolationEnvs {
+			if strings.TrimSpace(envKey) == "" || len(validation.IsEnvVarName(envKey)) > 0 {
+				return fmt.Errorf(
+					"gpu.vendorRules[%d].voidIsolationEnvs[%q]: key must be a valid environment variable name",
+					i, envKey,
+				)
 			}
 		}
 	}

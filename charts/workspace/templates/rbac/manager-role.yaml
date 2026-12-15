@@ -1,15 +1,18 @@
+{{- if eq (include "workspace.managerEnabled" .) "true" }}
 {{- $mode := include "workspace.managerMode" . }}
+{{- $split := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
 {{- $webhookOnly := eq $mode "webhook" }}
-{{- $ws := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") }}
+{{- $globalOnly := and (eq $mode "global") (not $split) }}
+{{- $ws := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") }}
 {{- $rp := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true") }}
-{{- $net := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true") }}
-{{- $quota := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true") }}
-{{- $queue := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true") }}
-{{- $sync := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true") }}
+{{- $net := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true") }}
+{{- $quota := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true") }}
+{{- $queue := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true") }}
+{{- $sync := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true") }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $dedicatedWebhook := eq (include "workspace.webhookDedicated" .) "true" }}
-{{- $managerNeedsWebhook := and $webhook (not $dedicatedWebhook) }}
+{{- $managerNeedsWebhook := and $webhook (not $dedicatedWebhook) (not $globalOnly) }}
 {{- $syncSecrets := eq (include "workspace.syncSecretsEnabled" .) "true" }}
 {{- $registry := eq (include "workspace.registryEnabled" .) "true" }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
@@ -21,6 +24,7 @@
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
 {{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
+{{- $agents := eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -40,7 +44,7 @@ rules:
   - get
   - list
   - watch
-  {{- if or $ws $net $queue $sync }}
+  {{- if or $ws $net $queue $sync $globalOnly }}
   - patch
   {{- end }}
   {{- if $ws }}
@@ -48,6 +52,7 @@ rules:
   - update
   - delete
   {{- end }}
+{{- if not $webhookOnly }}
 - apiGroups:
   - ""
   resources:
@@ -62,7 +67,8 @@ rules:
   verbs:
   - create
   - patch
-{{- if or $ws $rp $net $quota $queue $sync $managerNeedsWebhook }}
+{{- end }}
+{{- if or $ws $rp $net $quota $queue $sync }}
 - apiGroups:
   - ""
   resources:
@@ -71,6 +77,13 @@ rules:
   - get
   - list
   - watch
+{{- else if $managerNeedsWebhook }}
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
 {{- end }}
 {{- if or $ws $rp $queue (and $managerNeedsWebhook $csiMasks) }}
 - apiGroups:
@@ -88,6 +101,15 @@ rules:
   - get
   - list
   - watch
+{{- end }}
+{{- if and $managerNeedsWebhook (not (or $ws $rp $queue)) }}
+# LeaderWorkerSet RDMA worker Pod admission reads its leader Pod via single-object GET (BUG-17).
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
 {{- end }}
 {{- if or $ws $quota }}
 - apiGroups:
@@ -148,15 +170,13 @@ rules:
   - update
   - watch
 {{- else if $managerNeedsWebhook }}
-# Admission webhooks watch Secret metadata (PartialObjectMetadata) for platform-secret guards; zero write verbs.
+# SEC-15: Admission webhooks perform single-object Secret metadata lookups only (never cluster-wide list/watch).
 - apiGroups:
   - ""
   resources:
   - secrets
   verbs:
   - get
-  - list
-  - watch
 {{- end }}
 {{- if or $rp (and $queue $kueue) }}
 - apiGroups:
@@ -271,6 +291,24 @@ rules:
   - list
   - watch
 {{- end }}
+{{- if $agents }}
+- apiGroups:
+  - agents.x-k8s.io
+  resources:
+  - sandboxes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - extensions.agents.x-k8s.io
+  resources:
+  - sandboxtemplates
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
 {{- end }}
 {{- if $net }}
 {{- if $cilium }}
@@ -349,7 +387,7 @@ rules:
   - watch
 {{- end }}
 {{- end }}
-{{- if $ws }}
+{{- if or $ws $sync }}
 - apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:
@@ -383,10 +421,6 @@ rules:
   - get
   - list
   - watch
-  {{- if or $rp $queue }}
-  - create
-  - patch
-  {{- end }}
 {{- end }}
 {{- if or $ws $quota $managerNeedsWebhook }}
 - apiGroups:
@@ -411,8 +445,8 @@ rules:
 {{- $crdFin = append $crdFin "resourcepools/finalizers" }}
 {{- $crdStatus = append $crdStatus "resourcepools/status" }}
 {{- end }}
-{{- if and (or $rp $managerNeedsWebhook) (not $ws) }}
-# ResourcePool / Cohort projection and admission webhooks watch Workspaces read-only.
+{{- if and (or $rp $managerNeedsWebhook $globalOnly) (not $ws) }}
+# ResourcePool / Cohort projection, ShardRebalancer, and admission webhooks watch Workspaces.
 - apiGroups:
   - workspace.scclabs.dev
   resources:
@@ -421,14 +455,19 @@ rules:
   - get
   - list
   - watch
+  {{- if $globalOnly }}
+  - patch
+  {{- end }}
 {{- end }}
 {{- if and (or $ws $queue $managerNeedsWebhook) (not $rp) }}
-# Webhook / queue reconciler reads InstanceTypes and ResourcePools.
+# Webhook / queue reconciler reads InstanceTypes (and ResourcePools when controllers run).
 - apiGroups:
   - workspace.scclabs.dev
   resources:
   - instancetypes
+  {{- if or $ws $queue }}
   - resourcepools
+  {{- end }}
   verbs:
   - get
   - list
@@ -549,6 +588,49 @@ subjects:
   name: {{ include "workspace.serviceAccountName" . }}
   namespace: {{ .Release.Namespace }}
 {{- end }}
+{{- if $webhookOnly }}
+---
+# Release-namespace Role allowing mode=webhook manager to watch workspace-platform ConfigMap
+# without cluster-wide ConfigMap list/watch permissions (SEC-15).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "platform-config-reader" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "platform-config-reader" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "workspace.resourceName" (dict "suffix" "platform-config-reader" "context" $) }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "workspace.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- if and (not $syncSecrets) (not (and $registry $ws)) (or $ws $sync) }}
 ---
 # Namespace-scoped Role in the release namespace for reading platform source Secrets
@@ -591,4 +673,5 @@ subjects:
 - kind: ServiceAccount
   name: {{ include "workspace.serviceAccountName" . }}
   namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

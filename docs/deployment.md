@@ -83,7 +83,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `kueue.enabled` | `true` | 是否启用 Kueue 队列/Cohort/Flavor 投影（集群缺失 Kueue `v1beta2` 时运行时自动跳过）；同时联动 `tenant-policy` 队列门控、`workload-queue-policy` 与 Kueue RBAC |
 | `resourcePool.enabled` | `true` | 是否启用 `ResourcePool`、`NodeHardwareProbe`、`HardwareCatalogSync`、`CohortProjection` 与 `WorkloadAccounting` 控制器 |
 | `priorityClasses.enabled` | `true` | 通过 Helm 静态渲染 4 个标准 `PriorityClass`（`ws-serving`/`ws-interactive`/`ws-batch`/`ws-spot`），即使 `resourcePool.enabled=false` 也不影响准入 |
-| `sync.secrets.enabled` | `null`（自动：`sharedResources.secrets` 非空时 `true`，否则 `false`） | 控制是否向 `manager-role` 授予集群级 `secrets` 写权限；为 `false` 时零集群级 `secrets` 写权限，仅在 release 命名空间授予源 Secret 只读 `Role` |
+| `sync.secrets.enabled` | `null`（自动：`sharedResources.secrets` 非空时 `true`，否则 `false`） | 控制是否向 `manager-role` 授予集群级 `secrets` 写权限（同步控制 `--enable-shared-secret-sync` 集群级 Secret Informer 开关）；当 `sync.secrets.enabled=false` 且 `registry.enabled=false` 时零集群级 `secrets` 写权限，仅在 release 命名空间授予源 Secret 只读 `Role` |
 | `manager.enabled` | `true` | 为 `false` 时跳过 Deployment/StatefulSet、Metrics Service、Webhook Service/Configuration、PDB、NetworkPolicy、ServiceMonitor 与 cert-manager 资源 |
 | `manager.mode` | `all` | 运行模式：`all`（控制器 + 可选 Webhook）、`controller`（仅控制器）、`global`（仅集群级全局控制器）、`workspace-shard`（仅分片租户控制器）或 `webhook`（仅 Webhook，严格只读 RBAC），透传给 `--mode`（非法值渲染失败） |
 | `manager.replicas` | `1` | 非分片 Deployment 副本数（多副本需保持 `--leader-elect`） |
@@ -113,7 +113,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `identity.accountsNamespace` / `managersNamespace` | `workspace-accounts` / `workspace-managers` | 租户与平台管理 SA 所在命名空间；两者必须互异且不得为保留/release 命名空间 |
 | `serviceAccount.enabled` / `name` | `true` / 生成名 | `enabled=false` 时必须提供合法 DNS-1123 子域 `name`（严格校验防 CEL 注入） |
 | `crd.enabled` / `keep` | `true` / `true` | `keep` 卸载时保留 CRD |
-| `metrics.enabled` / `port` / `secure` | `true` / `8443` / `true` | `secure=false` 走明文 HTTP；开启 `certManager.enabled` + `secure` 时证书 Secret 名为 `<fullname>-metrics-server-cert` |
+| `metrics.enabled` / `port` / `secure` / `tlsSecretName` | `true` / `8443` / `true` / `""` | `secure=false` 走明文 HTTP；开启 `certManager.enabled` + `secure` 时证书 Secret 名为 `<fullname>-metrics-server-cert`，未开 cert-manager 时可通过 `tlsSecretName` 挂载既有 TLS 证书 Secret |
 | `certManager.enabled` / `issuerRef` | `false` / `Issuer`/空 | 空名称时生成 chart 内自签 Issuer |
 | `webhook.enabled` / `port` / `secretName` / `caBundle` / `failurePolicy` | `false` / `9443` / 生成名 / 空 / `Fail` | `enabled=true` 时要求 cert-manager 或 `caBundle`；包含 `WorkspaceMutator`（CREATE 模板物化）、`PodMutator`（含 `pods/ephemeralcontainers`）与 `WorkloadMutator`（含 `*/scale`） |
 | `webhook.allowedClientCIDRs` | `[]` | 可选：`allow-webhook-traffic` NetworkPolicy 的允许访问 CIDR 白名单（如 `kube-apiserver` CIDR） |
@@ -138,7 +138,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `admissionPolicy.reservedSecretNames` | `[]` | 保留 Secret 名称列表：受 `secret-policy` 保护并禁止租户 Pod 在 `volumes`/`projected`/`env`/`envFrom` 中引用（托管拉取密钥仍可通过 `imagePullSecrets` 使用；证书 Secret 与 `reservedSecretPrefixes` 亦禁止 `imagePullSecrets`；启用 `registry.enabled=true` 时自动追加 `registry.harbor.pullSecretName`） |
 | `admissionPolicy.reservedSecretPrefixes` | `[]` | 保留 Secret 名称前缀列表：受 `secret-policy` 与 `tenant-policy` 全路径（含 `imagePullSecrets`）拦截保护（启用 `devbox` 时自动追加 `devbox-commit-`） |
 | `admissionPolicy.imagePolicy.{enabled,allowedRegistries,forbidLatestTag,actions}` | `false` / `[]` / `false` / `[Deny]` | 可选镜像仓库白名单与标签规范 VAP（无尾斜杠主机名强制 `/` 边界，拒绝 `:v1` 与非 64 位小写 hex 摘要） |
-| `prometheus.enabled` / `prometheus.rules.enabled` / `prometheus.tlsConfig.{caSecretName,caSecretKey}` | `false` / `false` / `""` / `"ca.crt"` | 渲染 `ServiceMonitor`（含独立 Webhook 与 `global-controller` Endpoint，支持非 cert-manager 自定义 CA Secret 验证）与 `PrometheusRule` 内置告警 |
+| `prometheus.enabled` / `prometheus.rules.enabled` / `prometheus.tlsConfig.{caSecretName,caSecretKey,insecureSkipVerify}` | `false` / `false` / `""` / `"ca.crt"` / `false` | 渲染 `ServiceMonitor`（含独立 Webhook 与 `global-controller` Endpoint）；`metrics.secure=true` 且未开 `certManager.enabled` 与 `caSecretName` 时必须显式设置 `insecureSkipVerify: true` 才会跳过 TLS 校验（不再静默降级） |
 | `networkPolicy.enabled` | `false` | 限制 manager、`global-controller` 与独立 webhook 入站流量，自动放行 `:8081` 健康探针与指标/Webhook 端口 |
 | `platform.config` | `{}` | 与 Chart 推导出的配置默认项合并后渲染到 `workspace-platform` ConfigMap |
 | `registry.enabled` | `false` | 可选 Harbor v2 镜像仓异步编排开关（默认关闭，零 Harbor 依赖、零集群级 Secret 写权限） |
@@ -159,7 +159,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `workspace-edit` | `project-member-edit` | `workspace.scclabs.dev/aggregate-to-edit: "true"` | 项目开发者（`pods`/`pvcs` 读写、可选 `pods/exec`/`attach`、`pods/portforward`、已启用集成读写及常规资源只读） |
 | `workspace-view` | `project-member-view` | `workspace.scclabs.dev/aggregate-to-view: "true"` | 只读排障视角（含常规负载与已启用集成只读，不含 `secrets`） |
 | `workspace-external-runner` | `workspace-external-runner-core` | `workspace.scclabs.dev/aggregate-to-external-runner: "true"` | 外部 kubeconfig 运行角色（默认不含 `secrets` 读写；交互式 exec/attach/portforward 受 `rbac.allowRunnerPodExec` 控制） |
-| `workspace-catalog-viewer` | `workspace-catalog-viewer-core` | `workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"` | 外部账号集群只读目录（`instancetypes`/`priorityclasses`/`storageclasses`，开启 `kubeflow` 时聚合 `clustertrainingruntimes`） |
+| `workspace-catalog-viewer` | `workspace-catalog-viewer-core` | `workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"` | 外部账号集群只读目录（`instancetypes`/`priorityclasses`/`storageclasses`，开启 `kubeflow` 时聚合 `clustertrainingruntimes`，开启 `devbox` 时聚合 `devboxtemplates`） |
 
 ## Manager 参数
 
@@ -173,6 +173,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `--zap-devel` | `false` | `false` 输出结构化 JSON 生产日志，`true` 切换开发格式 |
 | `--enable-kueue` | `true` | 关闭后不维护任何 Kueue 对象 |
 | `--enable-resourcepool-controller` | `true` | 控制 `ResourcePool` / `CohortProjection` / `NodeHardwareProbe` / `HardwareCatalogSync` / `WorkloadAccounting` |
+| `--enable-shared-secret-sync` | `false` | 显式开启跨命名空间集群级 Secret Informer（与 `--harbor-url` 或同进程 `--enable-webhook` 解耦，默认关闭防止最小 RBAC 403） |
 | `--mode` | `all` | 运行模式：`all`、`controller`、`global`、`workspace-shard` 或 `webhook` |
 | `--controllers` | 全部 6 个模块 | 逗号分隔启用的控制器列表：`workspace,resourcepool,network,quota,queue,sync` |
 | `--enabled-integrations` | `""` | 逗号分隔已启用的外部集成清单（由 Helm 自动注入，绑定 Webhook 控制器信任边界） |
@@ -225,7 +226,7 @@ compute:
   ondemandEnabled: true           # 潮汐 GPU 集群可全局设为 false（仅开放 spot 队列）
   spotEnabled: false              # 代码默认 false；按需全局设为 true 开启抢占式 spot 队列
   defaultQueue: ""                # 空时按 reserved -> ondemand -> spot 自动回退至首个已启用队列
-  sharedElasticClusterQueue: true # 代码默认 true；按 Cohort 共享 ws-shared-<cohort>-{ondemand,spot} 弹性 ClusterQueue
+  sharedElasticClusterQueue: true # 代码默认 true；按 Cohort 共享 shared-<cohort>-{ondemand,spot} 弹性 ClusterQueue
   reservedQueueingStrategy: BestEffortFIFO  # BestEffortFIFO（默认）| StrictFIFO
   ondemandQueueingStrategy: BestEffortFIFO  # BestEffortFIFO（默认）| StrictFIFO
   spotQueueingStrategy: BestEffortFIFO      # BestEffortFIFO（默认）| StrictFIFO
@@ -243,7 +244,7 @@ gateway:
   dedicatedNamespaceLabel: ""     # Dedicated 模式下限制仅允许对应命名空间网关访问的标签键
 gpu:
   resourceNames: []               # 可选：额外识别的多厂商 GPU 扩展资源名，如 ["amd.com/gpu", "huawei.com/Ascend910"]
-  vendorRules: []                 # 可选：多厂商加速卡探测与 RuntimeClass 映射规则（resourceName/modelLabels/runtimeClassName）
+  vendorRules: []                 # 可选：多厂商加速卡隔离与 RuntimeClass 映射规则（字段：resourcePrefix/migResourcePrefix/runtimeClassName/voidIsolationEnvs/forbiddenEnvKeys）
   allowMIGInstanceTypes: false    # 可选：允许 Webhook 依据管理员预置 MIG InstanceType 注入 nvidia.com/mig-* 并签发 mig-granted 印章
 instanceTypes:
   defaultPolicy: Optional         # Optional（默认）| Strict
@@ -266,7 +267,7 @@ instanceTypes:
     defaultCPU: 500m
     defaultMemory: 1Gi
 network:
-  engine: ""                      # 可选：kubernetes | cilium | dual（Cilium 存在时避免裸 0.0.0.0/0 抵消 world 隔离）
+  engine: auto                    # 可选：auto（默认）| kubernetes | cilium | dual（Cilium 存在时避免裸 0.0.0.0/0 抵消 world 隔离）
   dnsNamespace: kube-system
   globalIngressAllowNamespaces: [] # 可选：全局放行入站访问租户 Pod 的平台命名空间列表（不赋予租户出站权限）
   reservedNamespaces: []          # 可选：额外禁止 Workspace 操作的保留命名空间列表
@@ -280,7 +281,7 @@ network:
     - "fd00:ec2::254/128"
     - "fe80::/10"
   intranetCIDRs:                  # 缺省封禁 RFC1918 + fc00::/7 全端口，以及 100.64.0.0/10 高危端口（仅 Cilium 支持按端口拒绝）；显式设 [] 可关闭
-    - cidr: "10.0.0.0/8"          # 平台级 allowedEgressCIDRs、ingress.cidrs 与已引用 egressProfiles 的子网会自动并入 except
+    - cidr: "10.0.0.0/8"          # 平台级 allowedEgressCIDRs 与无端口 egressProfiles 自动并入 except；端口限定 egressProfiles 与 ingress.cidrs 在 Cilium 中精确补齐补集端口拒绝
     - cidr: "172.16.0.0/12"
     - cidr: "192.168.0.0/16"
     - cidr: "fc00::/7"
@@ -328,7 +329,11 @@ podSecurity:
 
 - **`defaultQuota` 零值警告**：省略字段表示不限制，显式设置为 `0` 会向 `ResourceQuota` 写入 `"0"` 从而阻止租户创建任何该类型资源。
 - **双栈原生 `NetworkPolicy` IPv6 兜底激活**：默认 `defaultEgressDenyCIDRs` 已包含 IPv6 IMDS/link-local 地址（`fd00:ec2::254/128`、`fe80::/10`）。
-- **`sharedResources.secrets` 源 Secret 安全校验**：所有镜像源 Secret 均须携带 `workspace.scclabs.dev/shareable: "true"`；敏感类型、平台标签 Secret 与 `security.blockedSharedSecretNames`（自动纳入 Webhook 与 Metrics 证书 Secret）始终禁止镜像。
+- **`sharedResources.secrets` 源 Secret 安全校验**：所有镜像源 Secret 均须携带 `workspace.scclabs.dev/shareable: "true"` 且位于平台命名空间；敏感类型、平台标签 Secret 与 `security.blockedSharedSecretNames`（自动纳入 Webhook 与 Metrics 证书 Secret）始终禁止镜像。
+- **废弃配置迁移时间表（`v0.27` / `v1alpha2`）**：
+  - 平台配置顶层 `defaultHotSpareNodes`（改用 `compute.defaultHotSpareNodes`）与 `network.sandboxNamespace`（改用 `network.globalIngressAllowNamespaces`）已废弃并计划于 `v0.27` 移除，`kubectl ws doctor` 会输出迁移提示；
+  - Helm 参数 `rbac.platformClient.accountsNamespace`（改用 `identity.accountsNamespace`）、`admissionPolicy.legacyWorkspaceLabelBinding`、`registry.harbor.adoptLegacySecret` 已废弃并在开启时于 `NOTES.txt` 输出告警；
+  - `Workspace.spec.trashRetention` 与 `WorkspaceTemplateRef.syncPolicy` 计划于 `v1alpha2` 移除。
 
 ## 内部生态协同（`presets/scclabs-ecosystem-values.yaml`）
 

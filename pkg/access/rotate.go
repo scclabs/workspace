@@ -43,10 +43,6 @@ const (
 	defaultConvergeTimeout  = 5 * time.Second
 )
 
-// ErrRotationPending indicates that the old ServiceAccount deletion has been issued
-// but has not yet completed; non-blocking callers should retry shortly.
-var ErrRotationPending = errors.New("serviceaccount deletion still in progress")
-
 // ErrRotationConflict indicates another caller already deleted and recreated the
 // ServiceAccount with a new UID while this rotation was waiting for deletion.
 var ErrRotationConflict = errors.New("serviceaccount was concurrently rotated")
@@ -63,7 +59,6 @@ type RotateOptions struct {
 	MaxRetries   int
 	PollInterval time.Duration
 	Timeout      time.Duration
-	NonBlocking  bool
 }
 
 // ParseGeneration parses a non-negative integer revocation generation annotation.
@@ -106,12 +101,6 @@ func RotateServiceAccountUID(
 			return nil, "", fmt.Errorf("ServiceAccount %s/%s is not managed by %s", ns, saName, naming.ManagedBy)
 		}
 		origUID := orig.UID
-		if opts.NonBlocking && !orig.DeletionTimestamp.IsZero() {
-			return nil, origUID, fmt.Errorf(
-				"%w: ServiceAccount %s/%s (UID %s) is terminating",
-				ErrRotationPending, ns, saName, origUID,
-			)
-		}
 
 		gen := ParseGeneration(orig.Annotations[naming.AnnotationRevocationGeneration]) + 1
 		newLabels := maps.Clone(orig.Labels)
@@ -140,7 +129,7 @@ func RotateServiceAccountUID(
 		}
 
 		if err := waitServiceAccountGone(
-			ctx, store, ns, saName, origUID, pollInterval, timeout, opts.NonBlocking,
+			ctx, store, ns, saName, origUID, pollInterval, timeout,
 		); err != nil {
 			return nil, origUID, err
 		}
@@ -158,14 +147,13 @@ func RotateServiceAccountUID(
 		created, err := store.Create(ctx, desired)
 		if err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				if opts.NonBlocking {
-					if cur, getErr := store.Get(ctx, ns, saName); getErr == nil &&
-						(cur.UID == origUID || !cur.DeletionTimestamp.IsZero()) {
-						return nil, origUID, fmt.Errorf(
-							"%w: ServiceAccount %s/%s (UID %s) still exists before recreate",
-							ErrRotationPending, ns, saName, origUID,
-						)
-					}
+				// BUG-22: If another caller already recreated the SA with a new UID,
+				// do NOT double-rotate and revoke their freshly minted tokens.
+				if cur, getErr := store.Get(ctx, ns, saName); getErr == nil && origUID != "" && cur.UID != origUID {
+					return nil, origUID, fmt.Errorf(
+						"%w: ServiceAccount %s/%s was recreated with UID %s (expected old UID %s)",
+						ErrRotationConflict, ns, saName, cur.UID, origUID,
+					)
 				}
 				lastErr = err
 				if attempt < maxRetries-1 {
@@ -191,7 +179,6 @@ func waitServiceAccountGone(
 	ns, saName string,
 	origUID types.UID,
 	pollInterval, timeout time.Duration,
-	nonBlocking bool,
 ) error {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -207,9 +194,6 @@ func waitServiceAccountGone(
 				"%w: ServiceAccount %s/%s now has UID %s (expected old UID %s)",
 				ErrRotationConflict, ns, saName, cur.UID, origUID,
 			)
-		}
-		if nonBlocking {
-			return fmt.Errorf("%w: ServiceAccount %s/%s (UID %s)", ErrRotationPending, ns, saName, origUID)
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out waiting for ServiceAccount %s/%s (UID %s) deletion", ns, saName, origUID)
