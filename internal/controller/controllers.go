@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -427,4 +428,41 @@ func BuildWebhookCacheOptions(platformNamespace string) cache.Options {
 		ByObject:                    byObject,
 		ReaderFailOnMissingInformer: true,
 	}
+}
+
+// WebhookPrewarmObjects returns the catalog and policy object types whose
+// informers must be registered up front in --mode=webhook before mgr.Start.
+// Because BuildWebhookCacheOptions enables ReaderFailOnMissingInformer=true and
+// dedicated webhook deployments register no controllers, failing to pre-register
+// these informers causes every admission read to fail with ErrResourceNotCached.
+//
+// Every object returned here has guaranteed read-only RBAC in webhook-rbac.yaml.
+// PersistentVolumeClaim is intentionally excluded because PVC RBAC is opt-in for
+// CSI config masks and PodMutator reads PVCs via its uncached API client + SIEVE cache.
+func WebhookPrewarmObjects(platformNamespace string) []client.Object {
+	objs := []client.Object{
+		&corev1.Namespace{},
+		&v1.Workspace{},
+		&v1.WorkspaceTemplate{},
+		&v1.InstanceType{},
+		&schedulingv1.PriorityClass{},
+		&storagev1.StorageClass{},
+		&corev1.ResourceQuota{},
+	}
+	if platformNamespace != "" {
+		objs = append(objs, &corev1.ConfigMap{})
+	}
+	return objs
+}
+
+// PrewarmWebhookCache registers the bounded catalog/policy informers required
+// by --mode=webhook without blocking on initial sync (cacheSyncTracker waits
+// for all registered informers to sync before marking /readyz healthy).
+func PrewarmWebhookCache(ctx context.Context, c cache.Cache, platformNamespace string) error {
+	for _, obj := range WebhookPrewarmObjects(platformNamespace) {
+		if _, err := c.GetInformer(ctx, obj, cache.BlockUntilSynced(false)); err != nil {
+			return fmt.Errorf("register webhook informer for %T: %w", obj, err)
+		}
+	}
+	return nil
 }

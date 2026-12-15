@@ -114,9 +114,7 @@ spec:
         - --enable-http2={{ $enableHTTP2 }}
         - --zap-devel={{ $zapDevelopment }}
         - --shard-count={{ $shardCount }}
-        {{- if ne $enabledIntegrations "" }}
         - --enabled-integrations={{ $enabledIntegrations }}
-        {{- end }}
         {{- if eq (include "workspace.kueueEnabled" .) "false" }}
         - --enable-kueue=false
         {{- end }}

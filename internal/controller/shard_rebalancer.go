@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,6 +49,24 @@ type ShardRebalancer struct {
 	Client     client.Client
 	APIReader  client.Reader
 	ShardCount int
+	// EnabledIntegrations holds lowercase integration names enabled via
+	// --enabled-integrations (e.g. cilium, multus, gatewayapi). When nil,
+	// all optional integrations are attempted and skipped if absent or forbidden.
+	EnabledIntegrations map[string]bool
+	// KueueDisabled skips Kueue LocalQueue and ClusterQueue rebalancing when
+	// Kueue is disabled or not installed.
+	KueueDisabled bool
+}
+
+func (s ShardRebalancer) integrationEnabled(name string) bool {
+	if s.EnabledIntegrations == nil {
+		return true
+	}
+	return s.EnabledIntegrations[strings.ToLower(name)]
+}
+
+func isOptionalRebalanceListSkipErr(err error) bool {
+	return meta.IsNoMatchError(err) || apierrors.IsNotFound(err) || apierrors.IsForbidden(err)
 }
 
 // NeedLeaderElection ensures only the active global leader rebalances shard labels.
@@ -176,19 +195,62 @@ func (s ShardRebalancer) rebalanceNamespace(
 	if err := s.rebalanceUnstructuredNamespaceChildren(ctx, r, nsName, matchManaged, patchIfMismatched); err != nil {
 		return updated, err
 	}
-	cqList := &unstructured.UnstructuredList{}
-	cqList.SetGroupVersionKind(kueue.GroupVersion.WithKind("ClusterQueueList"))
-	if err := r.List(ctx, cqList, client.MatchingLabels{
-		naming.LabelManagedBy:      naming.ManagedBy,
-		naming.LabelQueueNamespace: nsName,
-	}); err == nil {
-		for i := range cqList.Items {
-			if err := patchIfMismatched(&cqList.Items[i]); err != nil {
+	if !s.KueueDisabled {
+		cqList := &unstructured.UnstructuredList{}
+		cqList.SetGroupVersionKind(kueue.GroupVersion.WithKind("ClusterQueueList"))
+		if err := r.List(ctx, cqList, client.MatchingLabels{
+			naming.LabelManagedBy:      naming.ManagedBy,
+			naming.LabelQueueNamespace: nsName,
+		}); err != nil {
+			if !isOptionalRebalanceListSkipErr(err) {
 				return updated, err
+			}
+			if apierrors.IsForbidden(err) {
+				logf.FromContext(ctx).WithName("shard-rebalancer").V(1).Info(
+					"Skipping ClusterQueue shard rebalance without RBAC permission",
+					"namespace", nsName,
+				)
+			}
+		} else {
+			for i := range cqList.Items {
+				if err := patchIfMismatched(&cqList.Items[i]); err != nil {
+					return updated, err
+				}
 			}
 		}
 	}
 	return updated, nil
+}
+
+func rebalanceTypedList[L client.ObjectList, T any, P interface {
+	*T
+	client.Object
+}](
+	ctx context.Context,
+	r client.Reader,
+	nsName, kind string,
+	list L,
+	items func(L) []T,
+	opts []client.ListOption,
+	patchFn func(client.Object) error,
+) error {
+	if err := r.List(ctx, list, opts...); err != nil {
+		if apierrors.IsForbidden(err) {
+			logf.FromContext(ctx).WithName("shard-rebalancer").V(1).Info(
+				"Skipping optional child shard rebalance without RBAC permission",
+				"namespace", nsName, "kind", kind,
+			)
+			return nil
+		}
+		return err
+	}
+	slice := items(list)
+	for i := range slice {
+		if err := patchFn(P(&slice[i])); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s ShardRebalancer) rebalanceTypedNamespaceChildren(
@@ -198,68 +260,30 @@ func (s ShardRebalancer) rebalanceTypedNamespaceChildren(
 	matchManaged client.MatchingLabels,
 	patchFn func(client.Object) error,
 ) error {
-	inNS := client.InNamespace(nsName)
+	opts := []client.ListOption{client.InNamespace(nsName), matchManaged}
 
-	var nps networkingv1.NetworkPolicyList
-	if err := r.List(ctx, &nps, inNS, matchManaged); err != nil {
+	if err := rebalanceTypedList(ctx, r, nsName, "NetworkPolicy", &networkingv1.NetworkPolicyList{},
+		func(l *networkingv1.NetworkPolicyList) []networkingv1.NetworkPolicy { return l.Items }, opts, patchFn); err != nil {
 		return err
 	}
-	for i := range nps.Items {
-		if err := patchFn(&nps.Items[i]); err != nil {
-			return err
-		}
-	}
-
-	var rqs corev1.ResourceQuotaList
-	if err := r.List(ctx, &rqs, inNS, matchManaged); err != nil {
+	if err := rebalanceTypedList(ctx, r, nsName, "ResourceQuota", &corev1.ResourceQuotaList{},
+		func(l *corev1.ResourceQuotaList) []corev1.ResourceQuota { return l.Items }, opts, patchFn); err != nil {
 		return err
 	}
-	for i := range rqs.Items {
-		if err := patchFn(&rqs.Items[i]); err != nil {
-			return err
-		}
-	}
-
-	var lrs corev1.LimitRangeList
-	if err := r.List(ctx, &lrs, inNS, matchManaged); err != nil {
+	if err := rebalanceTypedList(ctx, r, nsName, "LimitRange", &corev1.LimitRangeList{},
+		func(l *corev1.LimitRangeList) []corev1.LimitRange { return l.Items }, opts, patchFn); err != nil {
 		return err
 	}
-	for i := range lrs.Items {
-		if err := patchFn(&lrs.Items[i]); err != nil {
-			return err
-		}
-	}
-
-	var rbs rbacv1.RoleBindingList
-	if err := r.List(ctx, &rbs, inNS, matchManaged); err != nil {
+	if err := rebalanceTypedList(ctx, r, nsName, "RoleBinding", &rbacv1.RoleBindingList{},
+		func(l *rbacv1.RoleBindingList) []rbacv1.RoleBinding { return l.Items }, opts, patchFn); err != nil {
 		return err
 	}
-	for i := range rbs.Items {
-		if err := patchFn(&rbs.Items[i]); err != nil {
-			return err
-		}
-	}
-
-	var cms corev1.ConfigMapList
-	if err := r.List(ctx, &cms, inNS, matchManaged); err != nil {
+	if err := rebalanceTypedList(ctx, r, nsName, "ConfigMap", &corev1.ConfigMapList{},
+		func(l *corev1.ConfigMapList) []corev1.ConfigMap { return l.Items }, opts, patchFn); err != nil {
 		return err
 	}
-	for i := range cms.Items {
-		if err := patchFn(&cms.Items[i]); err != nil {
-			return err
-		}
-	}
-
-	var secs corev1.SecretList
-	if err := r.List(ctx, &secs, inNS, matchManaged); err != nil {
-		return err
-	}
-	for i := range secs.Items {
-		if err := patchFn(&secs.Items[i]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return rebalanceTypedList(ctx, r, nsName, "Secret", &corev1.SecretList{},
+		func(l *corev1.SecretList) []corev1.Secret { return l.Items }, opts, patchFn)
 }
 
 func (s ShardRebalancer) rebalanceUnstructuredNamespaceChildren(
@@ -270,17 +294,29 @@ func (s ShardRebalancer) rebalanceUnstructuredNamespaceChildren(
 	patchFn func(client.Object) error,
 ) error {
 	inNS := client.InNamespace(nsName)
-	gvks := []schema.GroupVersionKind{
-		cilium.NetworkPolicyGVK,
-		multus.MultiNetworkPolicyGVK,
-		gateway.ReferenceGrantGVK,
-		kueue.LocalQueueGVK,
+	log := logf.FromContext(ctx).WithName("shard-rebalancer")
+	gvks := make([]schema.GroupVersionKind, 0, 4)
+	if s.integrationEnabled("cilium") {
+		gvks = append(gvks, cilium.NetworkPolicyGVK)
+	}
+	if s.integrationEnabled("multus") {
+		gvks = append(gvks, multus.MultiNetworkPolicyGVK)
+	}
+	if s.integrationEnabled("gatewayapi") {
+		gvks = append(gvks, gateway.ReferenceGrantGVK)
+	}
+	if !s.KueueDisabled {
+		gvks = append(gvks, kueue.LocalQueueGVK)
 	}
 	for _, gvk := range gvks {
 		ul := &unstructured.UnstructuredList{}
 		ul.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
 		if err := r.List(ctx, ul, inNS, matchManaged); err != nil {
-			if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
+			if isOptionalRebalanceListSkipErr(err) {
+				if apierrors.IsForbidden(err) {
+					log.V(1).Info("Skipping optional resource shard rebalance without RBAC permission",
+						"namespace", nsName, "kind", gvk.Kind, "group", gvk.Group)
+				}
 				continue
 			}
 			return err
