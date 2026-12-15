@@ -239,16 +239,19 @@ var _ = Describe("Chained Webhook to VAP Consistency (Gate 17)", Ordered, func()
 		Expect(tier1Cli.Create(ctx, &mutatedWS)).To(Succeed())
 
 		// SEC-17: Tier 1 UPDATE attempting to tamper workspace.scclabs.dev/shard MUST be rejected by adopt-scope-policy!
-		var live v1.Workspace
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: chainWSName}, &live)).To(Succeed())
-		tampered := live.DeepCopy()
-		if tampered.Labels == nil {
-			tampered.Labels = map[string]string{}
-		}
-		tampered.Labels[naming.LabelShard] = "999"
-		err = tier1Cli.Update(ctx, tampered)
-		Expect(err).To(Satisfy(apierrors.IsForbidden), "SEC-17: Tier 1 must be forbidden from mutating workspace.scclabs.dev/shard")
-		Expect(err.Error()).To(ContainSubstring("workspace.scclabs.dev/shard"))
+		// Retry on 409 Conflict while the background WorkspaceReconciler concurrently adds finalizers/status.
+		Eventually(func(g Gomega) {
+			var live v1.Workspace
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: chainWSName}, &live)).To(Succeed())
+			tampered := live.DeepCopy()
+			if tampered.Labels == nil {
+				tampered.Labels = map[string]string{}
+			}
+			tampered.Labels[naming.LabelShard] = "999"
+			updateErr := tier1Cli.Update(ctx, tampered)
+			g.Expect(updateErr).To(Satisfy(apierrors.IsForbidden), "SEC-17: Tier 1 must be forbidden from mutating workspace.scclabs.dev/shard")
+			g.Expect(updateErr.Error()).To(ContainSubstring("workspace.scclabs.dev/shard"))
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
 	})
 
 	It("BUG-03 + SEC-03: AMD/Ascend 0-GPU PodMutator output passes tenant-policy VAP while forged values are denied", func() {
