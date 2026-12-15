@@ -258,8 +258,11 @@ func BuildManagerCacheOptionsForMode(in ManagerCacheOptionsInput) cache.Options 
 			Transform: stripStatus,
 		}
 	}
-	if in.EnabledControllers[NameWorkspace] {
-		byObject[&rbacv1.RoleBinding{}] = tenantManaged
+	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameSync] {
+		// RoleBindings created by Tier 1 clients (pkg/access, kubectl-ws) or inside
+		// standalone access-enabled namespaces may not carry a shard label, so scope
+		// the RoleBinding informer by managed-by only (never by shard).
+		byObject[&rbacv1.RoleBinding{}] = cache.ByObject{Label: managedSelector}
 	}
 	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameSync] {
 		// Collapse platform shareable source Secrets and shard-filtered managed tenant

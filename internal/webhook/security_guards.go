@@ -830,22 +830,31 @@ func (v *secretEnvValidator) checkEnvAndEnvFrom(
 	return nil
 }
 
-func (v *secretEnvValidator) checkVolumes(ctx context.Context, volumes []corev1.Volume) error {
-	for i := range volumes {
-		vol := &volumes[i]
-		if vol.Secret != nil {
-			if _, err := v.getSecret(ctx, "volume", vol.Name, vol.Secret.SecretName, false); err != nil {
-				return err
-			}
+func (v *secretEnvValidator) checkVolume(ctx context.Context, scopeKind, scopeName string, vol *corev1.Volume) error {
+	if vol == nil {
+		return nil
+	}
+	if vol.Secret != nil {
+		if _, err := v.getSecret(ctx, scopeKind, scopeName, vol.Secret.SecretName, false); err != nil {
+			return err
 		}
-		if vol.Projected != nil {
-			for j := range vol.Projected.Sources {
-				if src := vol.Projected.Sources[j].Secret; src != nil {
-					if _, err := v.getSecret(ctx, "volume", vol.Name, src.Name, false); err != nil {
-						return err
-					}
+	}
+	if vol.Projected != nil {
+		for j := range vol.Projected.Sources {
+			if src := vol.Projected.Sources[j].Secret; src != nil {
+				if _, err := v.getSecret(ctx, scopeKind, scopeName, src.Name, false); err != nil {
+					return err
 				}
 			}
+		}
+	}
+	return nil
+}
+
+func (v *secretEnvValidator) checkVolumes(ctx context.Context, volumes []corev1.Volume) error {
+	for i := range volumes {
+		if err := v.checkVolume(ctx, "volume", volumes[i].Name, &volumes[i]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -898,6 +907,7 @@ func validateEphemeralContainersSecretAndEnvRefs(
 	ctx context.Context,
 	metaReader, catReader, apiReader client.Reader,
 	namespace string,
+	volumes []corev1.Volume,
 	ecs []corev1.EphemeralContainer,
 	cfg *platform.Config,
 ) error {
@@ -905,10 +915,24 @@ func validateEphemeralContainersSecretAndEnvRefs(
 		return nil
 	}
 	v := newSecretEnvValidator(metaReader, catReader, apiReader, namespace, cfg)
+	var volByName map[string]*corev1.Volume
+	if len(volumes) > 0 {
+		volByName = make(map[string]*corev1.Volume, len(volumes))
+		for i := range volumes {
+			volByName[volumes[i].Name] = &volumes[i]
+		}
+	}
 	for i := range ecs {
 		c := &ecs[i]
 		if err := v.checkEnvAndEnvFrom(ctx, "ephemeralContainer", c.Name, c.Env, c.EnvFrom); err != nil {
 			return err
+		}
+		for j := range c.VolumeMounts {
+			if vol := volByName[c.VolumeMounts[j].Name]; vol != nil {
+				if err := v.checkVolume(ctx, "ephemeralContainer", c.Name, vol); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

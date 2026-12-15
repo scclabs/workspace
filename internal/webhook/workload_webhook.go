@@ -664,11 +664,11 @@ func (m *WorkloadMutator) prepareTopLevelQueue(
 	hasParent, trusted, isKueueCaller bool,
 	cfg *platform.Config,
 ) (string, bool, error) {
+	if !m.KueueEnabled || nsInfo == nil || !nsInfo.queueManaged || hasParent || isTemplateOnlyKind(env.Kind) {
+		return "", false, nil
+	}
 	if err := m.maybeInjectTopLevelQueue(env, templates, cronMeta, nsInfo.defaultQueue, hasParent, trusted, cfg); err != nil {
 		return "", false, err
-	}
-	if !m.KueueEnabled || hasParent || isTemplateOnlyKind(env.Kind) {
-		return "", false, nil
 	}
 	effectiveQueue := workloadEffectiveQueueEnv(env, cronMeta)
 	injectQueueDefaults := effectiveQueue != "" && req.Operation != admissionv1.Update

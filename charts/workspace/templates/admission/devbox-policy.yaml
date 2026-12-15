@@ -12,6 +12,7 @@
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
+{{- $kueueEnabled := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $hardeningActions := (include "workspace.hardeningPolicyActionsData" . | fromJson).items }}
 {{- /*
 Requires every DevBox in a Strict Workspace namespace to carry an InstanceType
@@ -62,12 +63,19 @@ spec:
     expression: >-
       !variables.isCreate &&
       has(oldObject.metadata.labels) && oldObject.metadata.labels[?'workspace.scclabs.dev/instance-type'].orValue('') != ''
+  {{- if $kueueEnabled }}
+  - name: nsKueueManaged
+    expression: >-
+      has(namespaceObject.metadata.labels) && (
+        namespaceObject.metadata.labels[?'workspace.scclabs.dev/queue-managed'].orValue('') == 'true' ||
+        namespaceObject.metadata.labels[?'workspace.scclabs.dev/kueue-managed'].orValue('') == 'true')
   - name: hasQueue
     expression: >-
       has(object.metadata.labels) && object.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''
   - name: hadQueue
     expression: >-
       !variables.isCreate && has(oldObject.metadata.labels) && oldObject.metadata.labels[?'kueue.x-k8s.io/queue-name'].orValue('') != ''
+  {{- end }}
   {{- if ne $adm.forbidDevBoxExplicitResources false }}
   - name: hasResources
     expression: >-
@@ -80,9 +88,11 @@ spec:
   - expression: "variables.instanceTypeOptional || variables.hasInstanceType || !(variables.isCreate || variables.hadInstanceType)"
     message: "DevBox must specify workspace.scclabs.dev/instance-type in metadata.labels"
     reason: Invalid
-  - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
+  {{- if $kueueEnabled }}
+  - expression: "!variables.nsKueueManaged || variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
     message: "DevBox must specify kueue.x-k8s.io/queue-name in metadata.labels"
     reason: Invalid
+  {{- end }}
   - expression: >-
       !(has(object.metadata.labels) && object.metadata.labels[?'workspace.scclabs.dev/rdma'].orValue('') == 'true') &&
       !(has(object.metadata.annotations) && object.metadata.annotations[?'workspace.scclabs.dev/rdma'].orValue('') == 'true')

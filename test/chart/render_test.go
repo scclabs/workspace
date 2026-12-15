@@ -2686,4 +2686,58 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			t.Errorf("mode=webhook secrets verbs = %v, want read-only [get list watch]", got)
 		}
 	})
+
+	t.Run("devbox-integration-rbac-covers-commits-ops-templates-and-webhook-read", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "crd.enabled=false",
+			"--set", "integrations.devbox.enabled=true",
+			"--set", "rbac.externalAccessRoles.enabled=true",
+			"--set", "webhook.enabled=true",
+			"--set", "webhook.deployment.dedicated=true",
+			"--set", "certManager.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+
+		editRole := findObject(objs, "ClusterRole", "", "testrel-workspace-integration-devbox-edit")
+		if editRole == nil {
+			t.Fatal("expected ClusterRole/testrel-workspace-integration-devbox-edit")
+		}
+		for _, res := range []string{"devboxes", "devboxcommits", "devboxoperations"} {
+			if verbs := roleVerbsForResource(t, editRole, "devbox.scclabs.dev", res); !slices.Contains(verbs, "create") || !slices.Contains(verbs, "delete") {
+				t.Errorf("devbox edit role missing rw verbs on %s: %v", res, verbs)
+			}
+			if verbs := roleVerbsForResource(t, editRole, "devbox.scclabs.dev", res+"/status"); !slices.Contains(verbs, "get") {
+				t.Errorf("devbox edit role missing get verb on %s/status: %v", res, verbs)
+			}
+		}
+
+		viewRole := findObject(objs, "ClusterRole", "", "testrel-workspace-integration-devbox-view")
+		if viewRole == nil {
+			t.Fatal("expected ClusterRole/testrel-workspace-integration-devbox-view")
+		}
+		for _, res := range []string{"devboxes", "devboxcommits", "devboxoperations"} {
+			if verbs := roleVerbsForResource(t, viewRole, "devbox.scclabs.dev", res); !slices.Equal(verbs, []string{"get", "list", "watch"}) {
+				t.Errorf("devbox view role verbs on %s = %v, want [get list watch]", res, verbs)
+			}
+		}
+
+		catRole := findObject(objs, "ClusterRole", "", "testrel-workspace-integration-devbox-catalog")
+		if catRole == nil {
+			t.Fatal("expected ClusterRole/testrel-workspace-integration-devbox-catalog")
+		}
+		if catRole.GetLabels()["workspace.scclabs.dev/aggregate-to-catalog-viewer"] != "true" {
+			t.Errorf("devbox catalog role missing aggregate-to-catalog-viewer label: %v", catRole.GetLabels())
+		}
+		if verbs := roleVerbsForResource(t, catRole, "devbox.scclabs.dev", "devboxtemplates"); !slices.Equal(verbs, []string{"get", "list", "watch"}) {
+			t.Errorf("devbox catalog role verbs on devboxtemplates = %v, want [get list watch]", verbs)
+		}
+
+		whRole := findObject(objs, "ClusterRole", "", "testrel-workspace-webhook-role")
+		if whRole == nil {
+			t.Fatal("expected ClusterRole/testrel-workspace-webhook-role")
+		}
+		if verbs := roleVerbsForResource(t, whRole, "devbox.scclabs.dev", "devboxes"); !slices.Equal(verbs, []string{"get", "list", "watch"}) {
+			t.Errorf("webhook-role verbs on devboxes = %v, want [get list watch]", verbs)
+		}
+	})
 }

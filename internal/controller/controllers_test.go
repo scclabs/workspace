@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -244,5 +245,36 @@ func TestBuildWebhookCacheOptionsAndPrewarm(t *testing.T) {
 	cmGVK := corev1.SchemeGroupVersion.WithKind("ConfigMap")
 	if _, ok := fakeCache.InformersByGVK[cmGVK]; !ok {
 		t.Fatalf("expected ConfigMap informer to be pre-registered in webhook cache")
+	}
+}
+
+func TestShardedManagerCacheRoleBindingNotShardFiltered(t *testing.T) {
+	all, err := ParseControllers(DefaultControllersCSV(), false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := BuildManagerCacheOptionsForMode(ManagerCacheOptionsInput{
+		EnabledControllers: all,
+		EnableKueue:        true,
+		PlatformNamespace:  "workspace-system",
+		AccountsNamespace:  "workspace-accounts",
+		ManagersNamespace:  "workspace-managers",
+		Mode:               ModeWorkspaceShard,
+		ShardID:            1,
+		ShardCount:         4,
+	})
+	var rbOpt *cache.ByObject
+	for obj, bo := range opts.ByObject {
+		if _, ok := obj.(*rbacv1.RoleBinding); ok {
+			cp := bo
+			rbOpt = &cp
+		}
+	}
+	if rbOpt == nil || rbOpt.Label == nil {
+		t.Fatalf("expected RoleBinding cache ByObject with managed-by Label selector, got %+v", rbOpt)
+	}
+	if got := rbOpt.Label.String(); got != naming.LabelManagedBy+"="+naming.ManagedBy {
+		t.Fatalf("sharded RoleBinding cache selector = %q, want %q (must not filter by shard so Tier 2 RoleBindings remain visible)",
+			got, naming.LabelManagedBy+"="+naming.ManagedBy)
 	}
 }

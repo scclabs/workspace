@@ -5,11 +5,17 @@
 {{- $specs := list
   (dict
     "name" "devbox"
-    "editRules" (list (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes") "verbs" $rwVerbs))
-    "viewRules" (list (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes") "verbs" $roVerbs))
+    "editRules" (list
+      (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes" "devboxcommits" "devboxoperations") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes/status" "devboxcommits/status" "devboxoperations/status") "verbs" (list "get")))
+    "viewRules" (list
+      (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes" "devboxcommits" "devboxoperations") "verbs" $roVerbs)
+      (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes/status" "devboxcommits/status" "devboxoperations/status") "verbs" (list "get")))
     "runnerRules" (list
       (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes" "devboxcommits" "devboxoperations") "verbs" $rwVerbs)
       (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxes/status" "devboxcommits/status" "devboxoperations/status") "verbs" (list "get")))
+    "catalogRules" (list
+      (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxtemplates") "verbs" $roVerbs))
   )
   (dict
     "name" "kubeflow"

@@ -756,7 +756,7 @@ func canUseSharedElasticCQ(
 	if ws == nil || ws.Spec.Compute == nil || !computeCfg.EffectiveSharedElasticClusterQueue() {
 		return false
 	}
-	if ws.Spec.Suspend || len(ws.Spec.ResourcePools) > 0 || ws.Spec.Compute.FairSharingWeight != nil {
+	if len(ws.Spec.ResourcePools) > 0 || ws.Spec.Compute.FairSharingWeight != nil {
 		return false
 	}
 	if ws.Spec.Quota != nil && (ws.Spec.Quota.MaxCPU != nil || ws.Spec.Quota.MaxMemory != nil) {

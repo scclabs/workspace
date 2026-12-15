@@ -313,3 +313,80 @@ network:
 		t.Fatalf("native Allowlist failed to strip tenant RFC1918 CIDR 10.99.0.0/16: %s", rawAllow)
 	}
 }
+
+func TestBuildCiliumEgressDenyEnforcesDenyAllAndAllowlistOverrides(t *testing.T) {
+	cfg, err := platform.Parse([]byte(`
+network:
+  dnsNamespace: kube-system
+  allowedEgressNamespaces:
+    - shared-svc
+  egressProfiles:
+    corp-proxy:
+      cidrs:
+        - 10.20.30.40/32
+      ports: [3128]
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	// 1. DenyAll must deny 0.0.0.0/0 (except NodeLocalDNS), ::/0, kube-apiserver 443/6443,
+	//    and all cross-namespace endpoints outside [kube-system, team-a].
+	denyCNP := buildCiliumNetworkPolicy(v1.WorkspaceNetworkSpec{EgressMode: v1.EgressModeDenyAll}, cfg, "team-a", nil, "team-a")
+	denyRules, _, _ := unstructured.NestedSlice(denyCNP.Object, "spec", "egressDeny")
+	rawDeny, _ := json.Marshal(denyRules)
+	for _, want := range []string{
+		`"cidr":"0.0.0.0/0","except":["169.254.25.10/32"]`,
+		`"cidr":"::/0"`,
+		`"kube-apiserver"`,
+		`{"key":"k8s:io.kubernetes.pod.namespace","operator":"Exists"}`,
+		`"operator":"NotIn","values":["kube-system","team-a"]`,
+	} {
+		if !strings.Contains(string(rawDeny), want) {
+			t.Fatalf("DenyAll egressDeny missing %s; got %s", want, rawDeny)
+		}
+	}
+
+	// 2. CIDR-only Allowlist must deny 0.0.0.0/0 (except NodeLocalDNS, Tier-0 profile CIDR,
+	//    and public tenant CIDR — never tenant RFC1918), ::/0, and unauthorized namespaces.
+	inAllow := v1.WorkspaceNetworkSpec{
+		EgressMode:            v1.EgressModeAllowlist,
+		EgressProfiles:        []string{"corp-proxy"},
+		EgressAllowCIDRs:      []string{"10.99.0.0/16", "198.51.100.0/24"},
+		EgressAllowNamespaces: []string{"peer-ns"},
+	}
+	profiles := resolveEgressProfiles(inAllow, cfg.Network.EgressProfiles)
+	allowCNP := buildCiliumNetworkPolicy(profiles.Network, cfg, "team-a", nil, "team-a", profiles.ProfileCIDRs...)
+	allowDeny, _, _ := unstructured.NestedSlice(allowCNP.Object, "spec", "egressDeny")
+	rawAllowDeny, _ := json.Marshal(allowDeny)
+	for _, want := range []string{
+		`"cidr":"0.0.0.0/0"`,
+		`"169.254.25.10/32"`,
+		`"10.20.30.40/32"`,
+		`"198.51.100.0/24"`,
+		`"cidr":"::/0"`,
+		`"operator":"NotIn","values":["kube-system","peer-ns","shared-svc","team-a"]`,
+	} {
+		if !strings.Contains(string(rawAllowDeny), want) {
+			t.Fatalf("CIDR-only Allowlist egressDeny missing %s; got %s", want, rawAllowDeny)
+		}
+	}
+	if strings.Contains(string(rawAllowDeny), `"10.99.0.0/16"`) {
+		t.Fatalf("CIDR-only Allowlist egressDeny must not auto-except tenant RFC1918 CIDR: %s", rawAllowDeny)
+	}
+
+	// 3. FQDN Allowlist must enforce cross-namespace NotIn deny without emitting 0.0.0.0/0 deny
+	//    (which would override toFQDNs in Cilium).
+	fqdnCNP := buildCiliumNetworkPolicy(v1.WorkspaceNetworkSpec{
+		EgressMode:         v1.EgressModeAllowlist,
+		EgressAllowDomains: []string{"pypi.org"},
+	}, cfg, "team-a", nil, "team-a")
+	fqdnDeny, _, _ := unstructured.NestedSlice(fqdnCNP.Object, "spec", "egressDeny")
+	rawFQDNDeny, _ := json.Marshal(fqdnDeny)
+	if strings.Contains(string(rawFQDNDeny), `"cidr":"0.0.0.0/0"`) {
+		t.Fatalf("FQDN Allowlist must not emit 0.0.0.0/0 egressDeny (would block toFQDNs): %s", rawFQDNDeny)
+	}
+	if !strings.Contains(string(rawFQDNDeny), `"operator":"NotIn","values":["kube-system","shared-svc","team-a"]`) {
+		t.Fatalf("FQDN Allowlist missing cross-namespace NotIn egressDeny: %s", rawFQDNDeny)
+	}
+}

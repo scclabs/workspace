@@ -1,5 +1,6 @@
 {{- if and (eq (include "workspace.webhookDedicated" .) "true") (eq (include "workspace.webhookEnabled" .) "true") }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
+{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
@@ -66,6 +67,16 @@ rules:
   - get
   - list
   - watch
+{{- if $devbox }}
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxes
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
 {{- if $jobset }}
 - apiGroups:
   - jobset.x-k8s.io

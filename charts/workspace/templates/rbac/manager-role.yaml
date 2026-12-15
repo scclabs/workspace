@@ -16,6 +16,7 @@
 {{- $cilium := eq (include "workspace.ciliumRBACEnabled" .) "true" }}
 {{- $multus := eq (include "workspace.multusRBACEnabled" .) "true" }}
 {{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
+{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
@@ -206,6 +207,16 @@ rules:
   - get
   - list
   - watch
+{{- if $devbox }}
+- apiGroups:
+  - devbox.scclabs.dev
+  resources:
+  - devboxes
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
 {{- if $jobset }}
 - apiGroups:
   - jobset.x-k8s.io
