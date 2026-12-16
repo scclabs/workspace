@@ -10,7 +10,7 @@
 integrations:
   devbox:
     enabled: true
-  trainjob:
+  training:
     enabled: true
   overlayNRI:
     enabled: true
@@ -105,7 +105,7 @@ platform:
     ##   rbac.memberRoles: false
     ##   access.gateway.create: false
     ##
-    ## Companion TrainJob Helm values (avoid overlapping 0.0.0.0/0 NetworkPolicy
+    ## Companion Training Helm values (avoid overlapping 0.0.0.0/0 NetworkPolicy
     ## unioning with Workspace CiliumNetworkPolicy):
     ##   controller.enableTaskNetworkPolicy: false
 

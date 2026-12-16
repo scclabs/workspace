@@ -5,10 +5,10 @@ integrations:
   ## devbox-system trusted SA/controller namespace, platform.config.integrations.devbox).
   devbox:
     enabled: false
-  ## SCCLabs TrainJob CRDs (trainjob.scclabs.dev: TrainTask, TrainTaskGroup)
-  ## in aggregated RBAC, trainjob-system trustedControllerNamespaces, and
-  ## platform.config.integrations.trainjob.
-  trainjob:
+  ## SCCLabs Training CRDs (training.scclabs.dev: TrainTask, TrainTaskGroup)
+  ## in aggregated RBAC, training-system trustedControllerNamespaces, and
+  ## platform.config.integrations.training.
+  training:
     enabled: false
   ## Node overlay-nri integration (overlay.nri.scclabs.dev/* VAP guards and
   ## platform.config.integrations.overlayNRI).

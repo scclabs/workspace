@@ -317,7 +317,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonMaxExecTime)
 	}
 
-	m.inheritTrainJobParentMetadata(ctx, &env, nsName, allowedController)
+	m.inheritTrainJobParentMetadata(ctx, &env, nsName, allowedController, cfg)
 
 	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, nsInfo, allowedController, isKueueCaller, cfg)
 	wctx := &workloadMutationContext{

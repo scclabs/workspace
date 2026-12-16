@@ -45,7 +45,7 @@ const (
 	annBetaDefaultSC       = "storageclass.beta.kubernetes.io/is-default-class"
 	csiMaskDefaultMode     = int32(0444)
 	integrationKeyDevBox   = "devbox"
-	integrationKeyTrainJob = "trainjob"
+	integrationKeyTraining = "training"
 )
 
 var defaultTrustedSAPrefixes = []string{
@@ -169,11 +169,11 @@ func isDevBoxEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) 
 	return true
 }
 
-func isTrainJobIntegrationEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
-	if cfg == nil || !cfg.Integrations.TrainJob {
+func isTrainingIntegrationEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
+	if cfg == nil || !cfg.Integrations.Training {
 		return false
 	}
-	if enabledIntegrations != nil && !enabledIntegrations[integrationKeyTrainJob] {
+	if enabledIntegrations != nil && !enabledIntegrations[integrationKeyTraining] {
 		return false
 	}
 	return true

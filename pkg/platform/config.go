@@ -442,8 +442,8 @@ type StorageConfig struct {
 type IntegrationsConfig struct {
 	// DevBox enables DevBox workload integration.
 	DevBox bool `json:"devbox,omitempty"`
-	// TrainJob enables SCCLabs TrainJob (trainjob.scclabs.dev) workload integration.
-	TrainJob bool `json:"trainjob,omitempty"`
+	// Training enables SCCLabs Training (training.scclabs.dev) workload integration.
+	Training bool `json:"training,omitempty"`
 	// OverlayNRI enables overlay-NRI runtime integration.
 	OverlayNRI bool `json:"overlayNRI,omitempty"`
 	// GatewayAPI enables Gateway API tenant isolation (ReferenceGrant projection
