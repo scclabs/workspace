@@ -922,11 +922,21 @@ func (r *WorkspaceReconciler) handleReconcileError(
 	ws.Status.ObservedGeneration = orig.Status.ObservedGeneration
 	if _, ok := errors.AsType[*namespaceConflictError](err); ok {
 		ws.Status.Phase = "Failed"
+		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, reasonNamespaceConflict, err.Error())
 		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, reasonNamespaceConflict, err.Error())
 		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonNamespaceConflict {
 			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonNamespaceConflict, "EnsureNamespace", "%s", err.Error())
 		}
 		return ctrl.Result{}, patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
+	}
+	if _, ok := errors.AsType[*namespaceTerminatingError](err); ok {
+		ws.Status.Phase = phasePending
+		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "NamespaceTerminating", err.Error())
+		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "NamespaceTerminating", err.Error())
+		if patchErr := patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	if _, ok := errors.AsType[*templateNotFoundError](err); ok {
 		ws.Status.Phase = phasePending
@@ -950,6 +960,12 @@ type namespaceConflictError struct{ ns string }
 
 func (e *namespaceConflictError) Error() string {
 	return fmt.Sprintf("namespace %s exists and does not belong to this workspace", e.ns)
+}
+
+type namespaceTerminatingError struct{ ns string }
+
+func (e *namespaceTerminatingError) Error() string {
+	return fmt.Sprintf("namespace %s is terminating; waiting for deletion to complete", e.ns)
 }
 
 type templateNotFoundError struct{ name string }

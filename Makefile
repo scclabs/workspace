@@ -86,9 +86,13 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 	esac
 
 .PHONY: test-e2e
-test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
-	KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e ./test/e2e/ -v -ginkgo.v
+test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests in an isolated Kind cluster.
+	E2E_EXISTING_CLUSTER=false E2E_INSTALL_CHART=true KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) go test -tags=e2e -timeout=30m ./test/e2e/ -v -ginkgo.v
 	$(MAKE) cleanup-test-e2e
+
+.PHONY: test-e2e-live
+test-e2e-live: fmt vet ## Run the full automated e2e test suite against an existing cluster (e.g. bz1-dev1).
+	E2E_EXISTING_CLUSTER=true go test -tags=e2e -count=1 -timeout=30m ./test/e2e/ -v -ginkgo.v $(if $(E2E_FOCUS),-ginkgo.focus="$(E2E_FOCUS)")
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests

@@ -306,6 +306,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 
 	if !r.KueueDisabled {
 		topologySupported := r.isTopologyServed(r.RESTMapper())
+		desiredFlavors := map[string]bool{}
 		desiredTopologies := map[string]bool{}
 		appliedTopologies := map[string]bool{}
 		activeTopoConflicts := map[string]bool{}
@@ -338,6 +339,7 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 				topologyName = ""
 			}
 
+			desiredFlavors[proj.Name] = true
 			rf := kueue.ResourceFlavorWithTopology(proj.Name, poolName, proj.NodeLabels, proj.Taints, topologyName)
 			if _, err := applyIfChanged(ctx, r.Client, rf); err != nil {
 				return ctrl.Result{}, fmt.Errorf("apply ResourceFlavor %s: %w", proj.Name, err)
@@ -363,6 +365,9 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 			return ctrl.Result{}, err
 		}
 		if err := r.reconcileSharedElasticClusterQueues(ctx, workspaces.Items, &res, pools.Items, computeCfg, gpuResources, extraResources); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.pruneStaleResourceFlavors(ctx, desiredFlavors); err != nil {
 			return ctrl.Result{}, err
 		}
 		if topologySupported {
@@ -764,6 +769,32 @@ func (r *CohortProjectionReconciler) pruneStaleDepartmentCohorts(ctx context.Con
 		}
 		if err := r.Delete(ctx, cohort); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete stale department Cohort %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func isManagedResourceFlavor(rf *unstructured.Unstructured) bool {
+	return rf != nil && rf.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+}
+
+func (r *CohortProjectionReconciler) pruneStaleResourceFlavors(ctx context.Context, desired map[string]bool) error {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(kueue.GroupVersion.WithKind("ResourceFlavorList"))
+	if err := r.List(ctx, list, client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy}); err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("list managed ResourceFlavors: %w", err)
+	}
+	for i := range list.Items {
+		rf := &list.Items[i]
+		name := rf.GetName()
+		if !isManagedResourceFlavor(rf) || desired[name] || !rf.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		if err := r.Delete(ctx, rf); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete stale ResourceFlavor %s: %w", name, err)
 		}
 	}
 	return nil
