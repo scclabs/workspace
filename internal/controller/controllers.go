@@ -154,11 +154,16 @@ type ManagerCacheOptionsInput struct {
 	// managed-by/shard label selector). Disabled on default/HA installs without shared
 	// Secret sync, Harbor registry, or in-process webhook so minimal RBAC never hits 403 (BUG-01).
 	ClusterSecretCache bool
-	PlatformNamespace  string
-	ManagersNamespace  string
-	AccountsNamespace  string
-	ShardID            int
-	ShardCount         int
+	// OptionalAPIServed reports whether an optional integration kind (Cilium, Gateway API,
+	// Multus MultiNetworkPolicy, Kueue) is served by the API server. controller-runtime
+	// fails manager creation on a kind it cannot map, so kinds that are not served must not
+	// get an informer. nil means "assume served" (used by unit tests that inspect options).
+	OptionalAPIServed func(schema.GroupVersionKind) bool
+	PlatformNamespace string
+	ManagersNamespace string
+	AccountsNamespace string
+	ShardID           int
+	ShardCount        int
 }
 
 // BuildManagerCacheOptionsForMode builds tailored controller-runtime cache options
@@ -222,17 +227,25 @@ func BuildManagerCacheOptionsForMode(in ManagerCacheOptionsInput) cache.Options 
 	}
 	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameNetwork] {
 		byObject[&networkingv1.NetworkPolicy{}] = tenantManaged
-		byObject[unstructuredCacheKey(cilium.NetworkPolicyGVK)] = cache.ByObject{
-			Label:     tenantManagedSelector,
-			Transform: stripStatus,
+		// Optional integration CRDs get an informer only when served; otherwise
+		// manager creation fails with "no matches for kind" on clusters without them.
+		if in.optionalAPIServed(cilium.NetworkPolicyGVK) {
+			byObject[unstructuredCacheKey(cilium.NetworkPolicyGVK)] = cache.ByObject{
+				Label:     tenantManagedSelector,
+				Transform: stripStatus,
+			}
 		}
-		byObject[unstructuredCacheKey(multus.MultiNetworkPolicyGVK)] = cache.ByObject{
-			Label:     tenantManagedSelector,
-			Transform: stripStatus,
+		if in.optionalAPIServed(multus.MultiNetworkPolicyGVK) {
+			byObject[unstructuredCacheKey(multus.MultiNetworkPolicyGVK)] = cache.ByObject{
+				Label:     tenantManagedSelector,
+				Transform: stripStatus,
+			}
 		}
-		byObject[unstructuredCacheKey(gateway.ReferenceGrantGVK)] = cache.ByObject{
-			Label:     tenantManagedSelector,
-			Transform: stripStatus,
+		if in.optionalAPIServed(gateway.ReferenceGrantGVK) {
+			byObject[unstructuredCacheKey(gateway.ReferenceGrantGVK)] = cache.ByObject{
+				Label:     tenantManagedSelector,
+				Transform: stripStatus,
+			}
 		}
 	}
 	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameSync] {
@@ -293,7 +306,7 @@ func addKueueAndNodeCacheOptions(
 	stripStatus func(any) (any, error),
 	isWorkspaceShardMode, shardFilterAllTenants bool,
 ) {
-	if in.EnableKueue && (in.EnabledControllers[NameQueue] || in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameResourcePool]) {
+	if in.kueueEnabled() && (in.EnabledControllers[NameQueue] || in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameResourcePool]) {
 		queueTransform := StripQueueCacheTransform()
 		byObject[unstructuredCacheKey(kueue.LocalQueueGVK)] = cache.ByObject{
 			Label:     tenantManagedSelector,
@@ -363,7 +376,7 @@ func buildGlobalManagerCacheOptions(
 			Transform: StripPodCacheTransform(),
 		}
 	}
-	if in.EnableKueue {
+	if in.kueueEnabled() {
 		queueTransform := StripQueueCacheTransform()
 		byObject[unstructuredCacheKey(kueue.ClusterQueueGVK)] = cache.ByObject{
 			Label:     managedSelector,

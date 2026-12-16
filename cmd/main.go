@@ -50,7 +50,6 @@ import (
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/internal/controller"
 	"github.com/scclabs/workspace/internal/integration/harbor"
-	"github.com/scclabs/workspace/internal/integration/kueue"
 	"github.com/scclabs/workspace/internal/metrics"
 	"github.com/scclabs/workspace/internal/platformloader"
 	wswebhook "github.com/scclabs/workspace/internal/webhook"
@@ -362,13 +361,26 @@ func main() {
 	}
 
 	clusterSecretCache := enableSharedSecretSync || strings.TrimSpace(harborURL) != "" || enableWebhook
+	// Optional integration CRDs (Cilium, Gateway API, MultiNetworkPolicy, Kueue) are only
+	// informed when the API server serves them; controller-runtime fails manager creation
+	// on an unmapped kind, which would crash-loop default and generic-Kubernetes installs.
+	baseRestCfg := ctrl.GetConfigOrDie()
+	optionalAPIServed, err := controller.OptionalAPIDiscovery(baseRestCfg)
+	if err != nil {
+		setupLog.Error(err, "Unable to build optional API discovery")
+		os.Exit(1)
+	}
+	// Decided once from the memoized discovery predicate. The cache options and kueueActive
+	// below both use this value, so they cannot disagree.
+	kueueServed := enableKueue && controller.KueueServed(optionalAPIServed)
 	var cacheOpts cache.Options
 	if runControllers {
 		cacheOpts = controller.BuildManagerCacheOptionsForMode(controller.ManagerCacheOptionsInput{
 			Mode:               mode,
 			EnabledControllers: enabledControllers,
-			EnableKueue:        enableKueue,
+			EnableKueue:        kueueServed,
 			ClusterSecretCache: clusterSecretCache,
+			OptionalAPIServed:  optionalAPIServed,
 			PlatformNamespace:  platform.Namespace(),
 			ManagersNamespace:  managersNamespace,
 			AccountsNamespace:  accountsNamespace,
@@ -379,7 +391,6 @@ func main() {
 		cacheOpts = controller.BuildWebhookCacheOptions(platform.Namespace())
 	}
 
-	baseRestCfg := ctrl.GetConfigOrDie()
 	mgrRestCfg := rest.CopyConfig(baseRestCfg)
 	if runControllers {
 		if kubeAPIQPS > 0 {
@@ -431,9 +442,9 @@ func main() {
 		Namespace:        platform.Namespace(),
 		OnValidityChange: metrics.SetPlatformConfigValid,
 	}
-	kueueActive := enableKueue && kueue.Installed(mgr.GetRESTMapper())
+	kueueActive := kueueServed
 	if !kueueActive {
-		setupLog.Info("Kueue API not in use; queues, cohorts and flavors are skipped")
+		setupLog.Info("Kueue disabled or not fully served; queues, cohorts and flavors are skipped")
 	}
 	if runControllers {
 		indexControllers := enabledControllers
@@ -584,12 +595,10 @@ func main() {
 					Catalog:                 hardwareCatalog,
 					PublishCatalogConfigMap: true,
 				}
-				if kueue.WorkloadInstalled(mgr.GetRESTMapper()) {
-					reconcilers["workload-accounting"] = &controller.WorkloadAccountingReconciler{
-						Client:                  mgr.GetClient(),
-						Config:                  cfg,
-						MaxConcurrentReconciles: maxConcurrentReconciles,
-					}
+				reconcilers["workload-accounting"] = &controller.WorkloadAccountingReconciler{
+					Client:                  mgr.GetClient(),
+					Config:                  cfg,
+					MaxConcurrentReconciles: maxConcurrentReconciles,
 				}
 			}
 			reconcilers["hardware-probe"] = &controller.NodeHardwareProbeReconciler{
