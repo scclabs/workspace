@@ -306,7 +306,7 @@ func addKueueAndNodeCacheOptions(
 	stripStatus func(any) (any, error),
 	isWorkspaceShardMode, shardFilterAllTenants bool,
 ) {
-	if in.EnableKueue && (in.EnabledControllers[NameQueue] || in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameResourcePool]) {
+	if in.kueueEnabled() && (in.EnabledControllers[NameQueue] || in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameResourcePool]) {
 		queueTransform := StripQueueCacheTransform()
 		byObject[unstructuredCacheKey(kueue.LocalQueueGVK)] = cache.ByObject{
 			Label:     tenantManagedSelector,
@@ -376,7 +376,7 @@ func buildGlobalManagerCacheOptions(
 			Transform: StripPodCacheTransform(),
 		}
 	}
-	if in.EnableKueue {
+	if in.kueueEnabled() {
 		queueTransform := StripQueueCacheTransform()
 		byObject[unstructuredCacheKey(kueue.ClusterQueueGVK)] = cache.ByObject{
 			Label:     managedSelector,
