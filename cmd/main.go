@@ -78,6 +78,7 @@ func main() {
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
 	var webhookPort int
+	var webhookShutdownDelay time.Duration
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -125,6 +126,9 @@ func main() {
 		"The name of the webhook key file.")
 	flag.IntVar(&webhookPort, "webhook-port", 9443,
 		"Port the webhook server listens on when --enable-webhook is true.")
+	flag.DurationVar(&webhookShutdownDelay, "webhook-shutdown-delay", 5*time.Second,
+		"Graceful pre-shutdown drain window after SIGTERM/SIGINT while failing /readyz "+
+			"so EndpointSlice propagation completes before closing the webhook server.")
 	flag.BoolVar(&enableWebhook, "enable-webhook", false,
 		"Serve admission webhooks for Pods, workloads, and Workspaces.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
@@ -758,6 +762,7 @@ func main() {
 	// +kubebuilder:scaffold:builder
 
 	var cacheSynced atomic.Bool
+	var shuttingDown atomic.Bool
 	if err := mgr.Add(cacheSyncTracker{
 		cache:  mgr.GetCache(),
 		synced: &cacheSynced,
@@ -771,6 +776,9 @@ func main() {
 		os.Exit(1)
 	}
 	if err := mgr.AddReadyzCheck("readyz", func(_ *http.Request) error {
+		if shuttingDown.Load() {
+			return fmt.Errorf("manager is shutting down")
+		}
 		if !cacheSynced.Load() {
 			return fmt.Errorf("manager informer cache not yet synced")
 		}
@@ -780,11 +788,42 @@ func main() {
 		os.Exit(1)
 	}
 
+	drainDelay := time.Duration(0)
+	if enableWebhook && webhookShutdownDelay > 0 {
+		drainDelay = webhookShutdownDelay
+	}
+	runCtx, cancelRun := buildShutdownContext(ctrl.SetupSignalHandler(), drainDelay, &shuttingDown)
+	defer cancelRun()
+
 	setupLog.Info("Starting manager", "mode", mode)
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(runCtx); err != nil {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// buildShutdownContext marks the readiness probe unhealthy upon signalCtx cancellation
+// and waits drainDelay before cancelling the manager context so kube-proxy/Cilium
+// EndpointSlice removal completes before the webhook TLS listener closes.
+func buildShutdownContext(
+	signalCtx context.Context,
+	drainDelay time.Duration,
+	shuttingDown *atomic.Bool,
+) (context.Context, context.CancelFunc) {
+	runCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-signalCtx.Done()
+		if shuttingDown != nil {
+			shuttingDown.Store(true)
+		}
+		if drainDelay > 0 {
+			setupLog.Info("Draining webhook traffic before shutdown", "delay", drainDelay.String())
+			timer := time.NewTimer(drainDelay)
+			<-timer.C
+		}
+		cancel()
+	}()
+	return runCtx, cancel
 }
 
 func splitCSVList(csv string) []string {

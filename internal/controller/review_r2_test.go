@@ -365,3 +365,62 @@ network:
 	}
 	_ = time.Second
 }
+
+func TestWorkspaceReconcilerTerminatingNamespaceWaitsCleanly(t *testing.T) {
+	ctx := context.Background()
+	scheme := newControllerTestScheme(t)
+
+	now := metav1.Now()
+	terminatingNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "recreate-ws",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"kubernetes"},
+			Labels: map[string]string{
+				naming.LabelWorkspace: "recreate-ws",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "recreate-ws",
+			Finalizers: []string{naming.FinalizerWorkspace},
+		},
+		Spec: v1.WorkspaceSpec{
+			DeletionPolicy: v1.DeletionDelete,
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&v1.Workspace{}).
+		WithObjects(terminatingNS, ws).
+		Build()
+
+	r := &WorkspaceReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    scheme,
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: ws.Name}})
+	if err != nil {
+		t.Fatalf("expected nil error when waiting on terminating namespace, got %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected positive RequeueAfter while namespace is terminating, got %+v", res)
+	}
+
+	var got v1.Workspace
+	if err := c.Get(ctx, types.NamespacedName{Name: ws.Name}, &got); err != nil {
+		t.Fatalf("get workspace: %v", err)
+	}
+	if got.Status.Phase != phasePending {
+		t.Fatalf("Phase = %q, want %q", got.Status.Phase, phasePending)
+	}
+	if conditionReason(got.Status.Conditions, v1.ConditionNamespace) != "NamespaceTerminating" {
+		t.Fatalf("expected NamespaceReady reason=NamespaceTerminating, got conditions=%+v", got.Status.Conditions)
+	}
+	if conditionReason(got.Status.Conditions, v1.ConditionReady) != "NamespaceTerminating" {
+		t.Fatalf("expected Ready reason=NamespaceTerminating, got conditions=%+v", got.Status.Conditions)
+	}
+}

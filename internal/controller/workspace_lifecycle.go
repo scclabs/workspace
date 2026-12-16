@@ -333,6 +333,9 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 		default:
 			return nil, false, false, &namespaceConflictError{ns: ns}
 		}
+		if !cur.DeletionTimestamp.IsZero() {
+			return nil, adopted, hadShared, &namespaceTerminatingError{ns: ns}
+		}
 	case apierrors.IsNotFound(err):
 		adopted = false
 	default:
@@ -815,6 +818,9 @@ func (r *WorkspaceReconciler) resolveNamespaceForReconcile(
 				fmt.Sprintf("waiting for namespace %s to be bound to workspace %s while core workspace stage is disabled", ns, ws.Name))
 			return nil, false, false, 5 * time.Second, nil
 		}
+		if !existing.DeletionTimestamp.IsZero() {
+			return nil, false, false, 0, &namespaceTerminatingError{ns: ns}
+		}
 		adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
 		hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
@@ -825,7 +831,8 @@ func (r *WorkspaceReconciler) resolveNamespaceForReconcile(
 	if prev != nil && (prev.dirtyStages&stageNamespace) == 0 && prev.digests.namespace == digests.namespace {
 		existing := &corev1.Namespace{}
 		if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr == nil &&
-			existing.Labels[naming.LabelWorkspace] == ws.Name {
+			existing.Labels[naming.LabelWorkspace] == ws.Name &&
+			existing.DeletionTimestamp.IsZero() {
 			adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
 			hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
 			return existing, adopted, hadShared, 0, nil

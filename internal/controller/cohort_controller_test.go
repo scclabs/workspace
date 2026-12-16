@@ -849,3 +849,49 @@ func TestManagedWPCSelfHealPredicate(t *testing.T) {
 		t.Fatal("drifted WorkloadPriorityClass.value must not match so applyIfChanged self-heals it")
 	}
 }
+
+func TestCohortProjectionPrunesStaleManagedResourceFlavorsAndTopologies(t *testing.T) {
+	ctx := context.Background()
+	scheme := newControllerTestScheme(t)
+
+	managedStaleRF := kueue.ResourceFlavorWithTopology("stale-pool-flavor", "old-pool", map[string]string{
+		naming.LabelGPUModel:    "5090",
+		naming.LabelNetworkRDMA: "false",
+	}, nil, naming.PoolTopologyName("old-pool"))
+	unmanagedRF := kueue.ResourceFlavorWithTopology("admin-custom-flavor", "", map[string]string{
+		"custom": "true",
+	}, nil, "")
+	unmanagedRF.SetLabels(nil)
+	staleTopo := kueue.Topology(naming.PoolTopologyName("old-pool"), []string{"kubernetes.io/hostname"})
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(managedStaleRF, unmanagedRF, staleTopo).
+		Build()
+
+	r := &CohortProjectionReconciler{
+		Client:            fakeClient,
+		OptionalAPIServed: func(schema.GroupVersionKind) bool { return true },
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+
+	gotStaleRF := &unstructured.Unstructured{}
+	gotStaleRF.SetGroupVersionKind(kueue.ResourceFlavorGVK)
+	if err := fakeClient.Get(ctx, client.ObjectKey{Name: "stale-pool-flavor"}, gotStaleRF); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale managed ResourceFlavor to be pruned, got err=%v", err)
+	}
+
+	gotUnmanagedRF := &unstructured.Unstructured{}
+	gotUnmanagedRF.SetGroupVersionKind(kueue.ResourceFlavorGVK)
+	if err := fakeClient.Get(ctx, client.ObjectKey{Name: "admin-custom-flavor"}, gotUnmanagedRF); err != nil {
+		t.Fatalf("expected unmanaged ResourceFlavor to remain intact, got err=%v", err)
+	}
+
+	gotStaleTopo := &unstructured.Unstructured{}
+	gotStaleTopo.SetGroupVersionKind(kueue.TopologyGVK)
+	if err := fakeClient.Get(ctx, client.ObjectKey{Name: naming.PoolTopologyName("old-pool")}, gotStaleTopo); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stale managed Topology to be pruned, got err=%v", err)
+	}
+}

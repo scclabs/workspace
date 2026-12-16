@@ -180,6 +180,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `--enabled-integrations` | `""` | 逗号分隔已启用的外部集成清单（由 Helm 自动注入，绑定 Webhook 控制器信任边界） |
 | `--manager-sa-name` | `workspace-controller-manager` | controller-manager 的精确 ServiceAccount 名称，用于收紧准入豁免边界 |
 | `--enable-webhook` / `--webhook-port` | `false` / `9443` | Workspace / Pod / Workload 准入突变 |
+| `--webhook-shutdown-delay` | `5s` | 启用 Webhook 时收到 `SIGTERM`/`SIGINT` 后先将 `/readyz` 置为未就绪并延迟关闭监听的摘流窗口，保证 HA 零丢包切换 |
 | `--webhook-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
 | `--metrics-cert-path` / `-name` / `-key` | 空 / `tls.crt` / `tls.key` | |
 | `--trusted-sa-prefixes` | `""` | 额外豁免租户准入的 SA 前缀（逗号分隔，每项须为 `system:serviceaccount:<ns>:`） |

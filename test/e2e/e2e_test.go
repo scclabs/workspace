@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026.
@@ -20,300 +19,215 @@ limitations under the License.
 package e2e
 
 import (
-	"fmt"
+	"context"
+	"encoding/json"
+	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/scclabs/workspace/test/utils"
+	"github.com/scclabs/workspace/pkg/naming"
 )
 
-const (
-	namespace                 = "workspace-system"
-	serviceAccountName        = "workspace-controller-manager"
-	metricsServiceName        = "workspace-controller-manager-metrics-service"
-	metricsClusterRoleBinding = "workspace-e2e-metrics-binding"
-	curlMetricsPodName        = "curl-metrics"
-	curlImage                 = "curlimages/curl:8.12.1"
-	e2eTemplateName           = "e2e-default-tpl"
-	e2eWorkspaceName          = "e2e-smoke-ws"
-)
-
-// metricsReaderClusterRole is the ClusterRole granting /metrics scrape access.
 func metricsReaderClusterRole() string {
-	if v := os.Getenv("METRICS_READER_CLUSTER_ROLE"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("METRICS_READER_CLUSTER_ROLE")); v != "" {
 		return v
 	}
 	return "workspace-metrics-reader"
 }
 
-var _ = Describe("Manager", Ordered, func() {
-	var controllerPodName string
+var _ = Describe("Control Plane, Admission Plumbing & Metrics", func() {
+	It("runs all control-plane components cleanly without RBAC errors or panics", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
 
-	BeforeAll(func() {
-		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
+		pods := env.WaitAllControlPlanePodsReady(ctx)
+		Expect(pods).NotTo(BeEmpty())
 
-		By("labeling the namespace to enforce the restricted security policy")
-		cmd = exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
-			"pod-security.kubernetes.io/enforce=restricted")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to label namespace with restricted policy")
+		tailLines := int64(200)
+		for i := range pods {
+			p := &pods[i]
+			raw, err := env.Kube.CoreV1().Pods(env.Namespace).GetLogs(p.Name, &corev1.PodLogOptions{
+				TailLines: &tailLines,
+			}).DoRaw(ctx)
+			Expect(err).NotTo(HaveOccurred(), "fetch logs for pod %s", p.Name)
+			logs := string(raw)
+			Expect(logs).NotTo(ContainSubstring("is forbidden:"), "pod %s must not have 403 RBAC errors", p.Name)
+			Expect(logs).NotTo(ContainSubstring("Observed a panic"), "pod %s must not have controller panics", p.Name)
+		}
 
-		// BUG-27: Deploy via Helm only (chart installs CRDs directly without colliding with `make install`).
-		By("deploying the controller-manager and CRDs via Helm")
-		cmd = exec.Command("make", "helm-deploy",
-			fmt.Sprintf("IMG=%s", managerImage),
-			fmt.Sprintf("HELM_NAMESPACE=%s", namespace),
-		)
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
-	})
+		By("verifying core ValidatingAdmissionPolicies and MutatingWebhookConfiguration are active")
+		vaps, err := env.Kube.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		vapNames := make(map[string]bool, len(vaps.Items))
+		for i := range vaps.Items {
+			vapNames[vaps.Items[i].Name] = true
+		}
+		for _, required := range []string{
+			"workspace-adopt-scope-policy",
+			"workspace-namespace-label-guard",
+			"workspace-platform-rb-scope-policy",
+			"workspace-pod-hardening-policy",
+			"workspace-secret-policy",
+			"workspace-service-policy",
+			"workspace-tenant-policy",
+			"workspace-workspace-deletion-guard",
+		} {
+			Expect(vapNames[required]).To(BeTrue(), "expected active VAP %s", required)
+		}
 
-	AfterAll(func() {
-		By("cleaning up e2e Workspace and WorkspaceTemplate CRs")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "workspace", e2eWorkspaceName, "--ignore-not-found"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "workspacetemplate", e2eTemplateName, "--ignore-not-found"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", e2eWorkspaceName, "--ignore-not-found"))
-
-		By("cleaning up the curl pod and metrics ClusterRoleBinding")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", curlMetricsPodName, "-n", namespace, "--ignore-not-found"))
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "clusterrolebinding", metricsClusterRoleBinding, "--ignore-not-found"))
-
-		By("uninstalling the controller-manager Helm release")
-		_, _ = utils.Run(exec.Command("make", "helm-uninstall", fmt.Sprintf("HELM_NAMESPACE=%s", namespace)))
-
-		By("uninstalling CRDs")
-		_, _ = utils.Run(exec.Command("make", "uninstall"))
-
-		By("removing manager namespace")
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", namespace, "--ignore-not-found"))
-	})
-
-	AfterEach(func() {
-		specReport := CurrentSpecReport()
-		if specReport.Failed() {
-			if controllerPodName != "" {
-				By("Fetching controller manager pod logs")
-				if controllerLogs, err := utils.Run(exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)); err == nil {
-					_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
-				}
-				By("Fetching controller manager pod description")
-				if podDescription, err := utils.Run(exec.Command("kubectl", "describe", "pod", controllerPodName, "-n", namespace)); err == nil {
-					_, _ = fmt.Fprintf(GinkgoWriter, "Pod description:\n%s", podDescription)
-				}
+		mwcs, err := env.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		foundMWC := false
+		for i := range mwcs.Items {
+			if strings.Contains(mwcs.Items[i].Name, "workspace") {
+				foundMWC = true
+				Expect(mwcs.Items[i].Webhooks).NotTo(BeEmpty())
+				break
 			}
+		}
+		Expect(foundMWC).To(BeTrue(), "expected workspace MutatingWebhookConfiguration")
 
-			By("Fetching Kubernetes events")
-			if eventsOutput, err := utils.Run(exec.Command("kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")); err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
+		By("verifying hardware catalog ConfigMap is published with invariantHeld=true")
+		if env.Capabilities.HasKueue {
+			cm, err := env.Kube.CoreV1().ConfigMaps(env.Namespace).Get(ctx, naming.HardwareCatalogConfigMapName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "hardware catalog ConfigMap must exist")
+			var catalog struct {
+				Phase         string            `json:"phase"`
+				InvariantHeld bool              `json:"invariantHeld"`
+				Reason        string            `json:"reason"`
+				PoolFamilies  map[string]string `json:"poolFamilies"`
 			}
-
-			By("Fetching curl-metrics logs")
-			if metricsOutput, err := utils.Run(exec.Command("kubectl", "logs", curlMetricsPodName, "-n", namespace)); err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Metrics logs:\n%s", metricsOutput)
+			Expect(json.Unmarshal([]byte(cm.Data["catalog.json"]), &catalog)).To(Succeed())
+			Expect(catalog.Phase).To(Equal("Ready"))
+			Expect(catalog.InvariantHeld).To(BeTrue())
+			if env.Capabilities.AvailableGPUModel != "" {
+				Expect(catalog.PoolFamilies).NotTo(BeEmpty(), "hardware catalog should serialize poolFamilies")
 			}
 		}
 	})
 
-	SetDefaultEventuallyTimeout(2 * time.Minute)
-	SetDefaultEventuallyPollingInterval(time.Second)
+	It("enforces metrics authentication (401/403) and serves authenticated Prometheus metrics on every component", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
 
-	Context("Manager", func() {
-		It("should run cleanly and become Ready without RBAC errors", func() {
-			By("validating that the controller-manager pod is running and Ready")
-			verifyControllerUp := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get",
-					"pods", "-l", "control-plane=controller-manager",
-					"-o", "go-template={{ range .items }}"+
-						"{{ if not .metadata.deletionTimestamp }}"+
-						"{{ .metadata.name }}"+
-						"{{ \"\\n\" }}{{ end }}{{ end }}",
-					"-n", namespace,
-				)
-				podOutput, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve controller-manager pod information")
-				podNames := utils.GetNonEmptyLines(podOutput)
-				g.Expect(podNames).To(HaveLen(1), "expected 1 controller pod running")
-				controllerPodName = podNames[0]
-				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
+		pods := env.WaitAllControlPlanePodsReady(ctx)
 
-				phase, err := utils.Run(exec.Command("kubectl", "get", "pods", controllerPodName,
-					"-o", "jsonpath={.status.phase}", "-n", namespace))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(phase).To(Equal("Running"))
-
-				ready, err := utils.Run(exec.Command("kubectl", "get", "pod", controllerPodName, "-n", namespace,
-					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}"))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(ready).To(Equal("True"), "Controller pod must reach Ready=True (BUG-01)")
+		// Pick one pod per control-plane role; for global-controller, resolve the active leader
+		// from the leader-election Lease so reconciler metrics are deterministic regardless of spec order.
+		rolePods := map[string]string{}
+		for i := range pods {
+			role := pods[i].Labels["control-plane"]
+			if role == "" {
+				role = "controller-manager"
 			}
-			Eventually(verifyControllerUp, 3*time.Minute, time.Second).Should(Succeed())
-
-			By("verifying controller logs contain zero Forbidden RBAC errors")
-			logs, err := utils.Run(exec.Command("kubectl", "logs", controllerPodName, "-n", namespace))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(logs).NotTo(ContainSubstring("is forbidden:"), "Default installation must not trigger 403 RBAC errors")
-		})
-
-		It("should serve authenticated metrics via projected ServiceAccount token", func() {
-			By("creating a ClusterRoleBinding for metrics scraping")
-			_, err := utils.Run(exec.Command("kubectl", "create", "clusterrolebinding", metricsClusterRoleBinding,
-				fmt.Sprintf("--clusterrole=%s", metricsReaderClusterRole()),
-				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
-			))
-			Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
-
-			By("validating that the metrics service is available")
-			_, err = utils.Run(exec.Command("kubectl", "get", "service", metricsServiceName, "-n", namespace))
-			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
-
-			By("verifying that the controller manager is serving the metrics server")
-			Eventually(func(g Gomega) {
-				output, err := utils.Run(exec.Command("kubectl", "logs", controllerPodName, "-n", namespace))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring("Serving metrics server"))
-			}, 3*time.Minute, time.Second).Should(Succeed())
-
-			// BUG-27: Use a projected serviceAccountToken volume instead of passing a raw
-			// bearer token on the Pod command line, use a pinned curl image, and force HTTP/1.1
-			// or accept HTTP/2 200 status lines.
-			By("creating the curl-metrics pod with a projected ServiceAccount token volume")
-			podManifest := fmt.Sprintf(`{
-				"apiVersion": "v1",
-				"kind": "Pod",
-				"metadata": {"name": "%s", "namespace": "%s"},
-				"spec": {
-					"restartPolicy": "Never",
-					"serviceAccountName": "%s",
-					"volumes": [{
-						"name": "metrics-token",
-						"projected": {
-							"sources": [{
-								"serviceAccountToken": {
-									"path": "token",
-									"expirationSeconds": 600
-								}
-							}]
+			if _, exists := rolePods[role]; !exists {
+				rolePods[role] = pods[i].Name
+			}
+		}
+		if _, hasGlobal := rolePods["global-controller"]; hasGlobal {
+			if lease, leaseErr := env.Kube.CoordinationV1().Leases(env.Namespace).Get(
+				ctx, "workspace.scclabs.dev-global", metav1.GetOptions{},
+			); leaseErr == nil && lease.Spec.HolderIdentity != nil {
+				if leaderPod, _, _ := strings.Cut(*lease.Spec.HolderIdentity, "_"); leaderPod != "" {
+					for i := range pods {
+						if pods[i].Name == leaderPod {
+							rolePods["global-controller"] = leaderPod
+							break
 						}
-					}],
-					"containers": [{
-						"name": "curl",
-						"image": "%s",
-						"command": ["/bin/sh", "-c"],
-						"args": [
-							"TOKEN=$(cat /var/run/secrets/metrics/token); for i in $(seq 1 30); do curl -sS -i --http1.1 -k -H \"Authorization: Bearer ${TOKEN}\" https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
-						],
-						"volumeMounts": [{
-							"name": "metrics-token",
-							"mountPath": "/var/run/secrets/metrics",
-							"readOnly": true
-						}],
-						"securityContext": {
-							"readOnlyRootFilesystem": true,
-							"allowPrivilegeEscalation": false,
-							"capabilities": {"drop": ["ALL"]},
-							"runAsNonRoot": true,
-							"runAsUser": 1000,
-							"seccompProfile": {"type": "RuntimeDefault"}
-						}
-					}]
+					}
 				}
-			}`, curlMetricsPodName, namespace, serviceAccountName, curlImage, metricsServiceName, namespace)
-			cmd := exec.Command("kubectl", "apply", "-f", "-")
-			cmd.Stdin = strings.NewReader(podManifest)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
+			}
+		}
+		Expect(rolePods).NotTo(BeEmpty())
 
-			By("waiting for the curl-metrics pod to complete")
-			Eventually(func(g Gomega) {
-				output, err := utils.Run(exec.Command("kubectl", "get", "pods", curlMetricsPodName,
-					"-o", "jsonpath={.status.phase}", "-n", namespace))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Succeeded"))
-			}, 3*time.Minute, time.Second).Should(Succeed())
-
-			By("checking metrics response and confirming no false-positive cohort invariant alarm")
-			Eventually(func(g Gomega) {
-				metricsOutput, err := getMetricsOutput()
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-				g.Expect(metricsOutput).NotTo(BeEmpty())
-				g.Expect(metricsOutput).To(SatisfyAny(
-					ContainSubstring("HTTP/1.1 200 OK"),
-					ContainSubstring("HTTP/2 200"),
-				))
-				g.Expect(metricsOutput).To(ContainSubstring("controller_runtime_reconcile_total"))
-				g.Expect(metricsOutput).NotTo(ContainSubstring("workspace_cohort_invariant_held 0"),
-					"Cohort invariant gauge must not emit 0 when no CohortProjectionReconciler observation has run (BUG-07)")
-			}, 2*time.Minute, time.Second).Should(Succeed())
+		// Create an ephemeral unprivileged SA (for 403 check) and an authorized SA bound to workspace-metrics-reader (for 200 check).
+		unprivSA := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      env.Name("metrics-unpriv"),
+				Namespace: env.Namespace,
+				Labels:    env.RunLabels(),
+			},
+		}
+		Expect(env.Kube.CoreV1().ServiceAccounts(env.Namespace).Create(ctx, unprivSA, metav1.CreateOptions{})).Error().NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			_ = env.Kube.CoreV1().ServiceAccounts(env.Namespace).Delete(context.Background(), unprivSA.Name, metav1.DeleteOptions{})
 		})
 
-		It("should materialize WorkspaceTemplate and reconcile a Workspace to Ready=True", func() {
-			By("creating a WorkspaceTemplate and referencing Workspace")
-			manifests := fmt.Sprintf(`apiVersion: workspace.scclabs.dev/v1alpha1
-kind: WorkspaceTemplate
-metadata:
-  name: %s
-spec:
-  defaults:
-    quota:
-      maxPods: 16
-    network:
-      egressMode: AllowAll
----
-apiVersion: workspace.scclabs.dev/v1alpha1
-kind: Workspace
-metadata:
-  name: %s
-spec:
-  displayName: E2E Smoke Workspace
-  templateRef:
-    name: %s
-  deletionPolicy: Delete
-`, e2eTemplateName, e2eWorkspaceName, e2eTemplateName)
-			cmd := exec.Command("kubectl", "apply", "-f", "-")
-			cmd.Stdin = strings.NewReader(manifests)
-			_, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to apply WorkspaceTemplate and Workspace")
-
-			By("waiting for Workspace to materialize template defaults and reach Ready=True")
-			Eventually(func(g Gomega) {
-				ready, err := utils.Run(exec.Command("kubectl", "get", "workspace", e2eWorkspaceName,
-					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}"))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(ready).To(Equal("True"))
-
-				nsName, err := utils.Run(exec.Command("kubectl", "get", "workspace", e2eWorkspaceName,
-					"-o", "jsonpath={.status.namespace}"))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(nsName).To(Equal(e2eWorkspaceName))
-
-				appliedTpl, err := utils.Run(exec.Command("kubectl", "get", "workspace", e2eWorkspaceName,
-					"-o", "jsonpath={.status.appliedTemplate.name}"))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(appliedTpl).To(Equal(e2eTemplateName))
-
-				maxPods, err := utils.Run(exec.Command("kubectl", "get", "workspace", e2eWorkspaceName,
-					"-o", "jsonpath={.spec.quota.maxPods}"))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(maxPods).To(Equal("16"))
-			}, 2*time.Minute, time.Second).Should(Succeed())
-
-			By("verifying managed Namespace and ResourceQuota were created")
-			_, err = utils.Run(exec.Command("kubectl", "get", "resourcequota", "namespace-quota", "-n", e2eWorkspaceName))
-			Expect(err).NotTo(HaveOccurred(), "Expected namespace-quota ResourceQuota in Workspace namespace")
+		readerSA := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      env.Name("metrics-reader"),
+				Namespace: env.Namespace,
+				Labels:    env.RunLabels(),
+			},
+		}
+		Expect(env.Kube.CoreV1().ServiceAccounts(env.Namespace).Create(ctx, readerSA, metav1.CreateOptions{})).Error().NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			_ = env.Kube.CoreV1().ServiceAccounts(env.Namespace).Delete(context.Background(), readerSA.Name, metav1.DeleteOptions{})
 		})
+
+		crbName := env.Name("metrics-reader-crb")
+		crb := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   crbName,
+				Labels: env.RunLabels(),
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     metricsReaderClusterRole(),
+			},
+			Subjects: []rbacv1.Subject{{
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      readerSA.Name,
+				Namespace: env.Namespace,
+			}},
+		}
+		Expect(env.Kube.RbacV1().ClusterRoleBindings().Create(ctx, crb, metav1.CreateOptions{})).Error().NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			_ = env.Kube.RbacV1().ClusterRoleBindings().Delete(context.Background(), crbName, metav1.DeleteOptions{})
+		})
+
+		unprivToken, err := env.MintServiceAccountToken(ctx, env.Namespace, unprivSA.Name, 600)
+		Expect(err).NotTo(HaveOccurred())
+		readerToken, err := env.MintServiceAccountToken(ctx, env.Namespace, readerSA.Name, 600)
+		Expect(err).NotTo(HaveOccurred())
+
+		for role, podName := range rolePods {
+			By("verifying unauthenticated /metrics returns 401 on " + role + " (" + podName + ")")
+			status, _, err := env.PortForwardMetrics(ctx, podName, "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status).To(Equal(http.StatusUnauthorized), "unauthenticated /metrics must be rejected with 401 on %s", podName)
+
+			By("verifying unauthorized SA token returns 403 on " + role + " (" + podName + ")")
+			status, _, err = env.PortForwardMetrics(ctx, podName, unprivToken)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status).To(Equal(http.StatusForbidden), "unauthorized /metrics must be rejected with 403 on %s", podName)
+
+			By("verifying authorized metrics-reader token returns 200 OK and valid Prometheus output on " + role)
+			Eventually(func(g Gomega) {
+				code, body, reqErr := env.PortForwardMetrics(ctx, podName, readerToken)
+				g.Expect(reqErr).NotTo(HaveOccurred())
+				g.Expect(code).To(Equal(http.StatusOK))
+				g.Expect(body).To(ContainSubstring("go_goroutines"))
+				g.Expect(body).NotTo(ContainSubstring("workspace_cohort_invariant_held 0"),
+					"cohort invariant gauge must never emit false-positive 0")
+				switch role {
+				case "controller-manager":
+					g.Expect(body).To(ContainSubstring("controller_runtime_reconcile_total"))
+				case "global-controller":
+					g.Expect(body).To(ContainSubstring("controller_runtime_reconcile_total"))
+					g.Expect(body).To(ContainSubstring("workspace_platform_config_valid 1"))
+				case "webhook-server":
+					g.Expect(body).To(ContainSubstring("controller_runtime_webhook_requests_total"))
+				}
+			}, fastTimeout, time.Second).Should(Succeed())
+		}
 	})
 })
-
-func getMetricsOutput() (string, error) {
-	By("getting the curl-metrics logs")
-	cmd := exec.Command("kubectl", "logs", curlMetricsPodName, "-n", namespace)
-	return utils.Run(cmd)
-}

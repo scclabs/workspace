@@ -221,9 +221,13 @@ spec:
         {}
         {{- end }}
       serviceAccountName: {{ include "workspace.webhookServiceAccountName" . }}
-      {{- if and (hasKey $mgr "terminationGracePeriodSeconds") (not (kindIs "invalid" $mgr.terminationGracePeriodSeconds)) }}
-      terminationGracePeriodSeconds: {{ $mgr.terminationGracePeriodSeconds }}
+      {{- $webhookTermGrace := 20 }}
+      {{- if and (hasKey $whDep "terminationGracePeriodSeconds") (not (kindIs "invalid" $whDep.terminationGracePeriodSeconds)) }}
+      {{-   $webhookTermGrace = int $whDep.terminationGracePeriodSeconds }}
+      {{- else if and (hasKey $mgr "terminationGracePeriodSeconds") (not (kindIs "invalid" $mgr.terminationGracePeriodSeconds)) (gt (int $mgr.terminationGracePeriodSeconds) 20) }}
+      {{-   $webhookTermGrace = int $mgr.terminationGracePeriodSeconds }}
       {{- end }}
+      terminationGracePeriodSeconds: {{ $webhookTermGrace }}
       volumes:
       - name: cert
         secret:
