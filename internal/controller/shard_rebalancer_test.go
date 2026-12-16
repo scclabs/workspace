@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -281,4 +282,68 @@ func TestShardRebalancerPropagatesTransientErrors(t *testing.T) {
 	if _, err := reb.RebalanceOnce(context.Background()); err == nil {
 		t.Fatal("expected non-forbidden transient List error to be returned for retry")
 	}
+}
+
+func TestWorkspaceShardReconcilerAndForbiddenConfigMapPatch(t *testing.T) {
+	s := newShardRebalancerScheme(t)
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "ws-unlabeled"},
+		Status:     v1.WorkspaceStatus{Namespace: "ws-unlabeled"},
+	}
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "ws-unlabeled",
+			Labels: map[string]string{naming.LabelWorkspace: "ws-unlabeled"},
+		},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "shared-cm",
+			Namespace: "ws-unlabeled",
+			Labels: map[string]string{
+				naming.LabelManagedBy: naming.ManagedBy,
+				naming.LabelShard:     "99",
+			},
+		},
+	}
+	cl := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(ws, ns, cm).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, obj.GetName(), errors.New("global mode read-only configmaps"))
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	wsR := &WorkspaceShardReconciler{Client: cl, ShardCount: 4}
+	if _, err := wsR.Reconcile(context.Background(), reconcileRequest("ws-unlabeled")); err != nil {
+		t.Fatalf("WorkspaceShardReconciler.Reconcile: %v", err)
+	}
+	gotWS := &v1.Workspace{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: "ws-unlabeled"}, gotWS); err != nil {
+		t.Fatal(err)
+	}
+	wantShard := ShardLabelValue("ws-unlabeled", 4)
+	if gotWS.Labels[naming.LabelShard] != wantShard {
+		t.Fatalf("Workspace shard label = %q, want %q", gotWS.Labels[naming.LabelShard], wantShard)
+	}
+
+	reb := ShardRebalancer{
+		Client:              cl,
+		APIReader:           cl,
+		ShardCount:          4,
+		EnabledIntegrations: map[string]bool{},
+		KueueDisabled:       true,
+	}
+	if _, err := reb.RebalanceOnce(context.Background()); err != nil {
+		t.Fatalf("expected 403 Forbidden on tenant ConfigMap patch to be skipped cleanly, got: %v", err)
+	}
+}
+
+func reconcileRequest(name string) ctrl.Request {
+	return ctrl.Request{NamespacedName: types.NamespacedName{Name: name}}
 }

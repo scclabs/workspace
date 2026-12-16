@@ -477,9 +477,11 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	if err := r.clearReadyWarmingTaints(ctx, &pool, matchedNodes, cfg.GPU.ResourceNames); err != nil {
+	warmingUpdated, err := r.clearReadyWarmingTaints(ctx, &pool, matchedNodes, cfg.GPU.ResourceNames)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	relevantViews = r.refreshWarmingNodeViews(pool.Name, warmingUpdated, relevantViews, allNodes)
 
 	wantTaints := append([]v1.ResourcePoolTaint(nil), pool.Spec.Taints...)
 	effectiveHC := effectivePoolHealthCheck(pool.Spec.HealthCheck, cfg)
@@ -624,21 +626,46 @@ func matchPoolNodes(nodes []corev1.Node, sel labels.Selector) []*corev1.Node {
 	return matched
 }
 
+func (r *ResourcePoolReconciler) refreshWarmingNodeViews(
+	poolName string,
+	warmingUpdated map[string]*corev1.Node,
+	relevantViews []*ImmutableNodeView,
+	allNodes []corev1.Node,
+) []*ImmutableNodeView {
+	if len(warmingUpdated) == 0 {
+		return relevantViews
+	}
+	if r.Topology != nil && relevantViews != nil && r.Topology.HasPool(poolName) {
+		relevantViews = r.Topology.RelevantNodesForPool(poolName)
+	}
+	for i := range allNodes {
+		if mod, ok := warmingUpdated[allNodes[i].Name]; ok {
+			allNodes[i] = *mod
+		}
+	}
+	return relevantViews
+}
+
 func (r *ResourcePoolReconciler) clearReadyWarmingTaints(
 	ctx context.Context,
 	pool *v1.ResourcePool,
 	matchedNodes []*corev1.Node,
 	extraGPUs []string,
-) error {
+) (map[string]*corev1.Node, error) {
+	var modified map[string]*corev1.Node
 	for i, node := range matchedNodes {
 		if instancetype.NodeHasTaintKey(node, naming.TaintNodeWarming) &&
 			instancetype.NodeWarmingReadyWithGPU(node, pool, extraGPUs...) {
 			updated, err := r.stripTaintKeyFromNode(ctx, node, naming.TaintNodeWarming)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if updated != nil {
 				matchedNodes[i] = updated
+				if modified == nil {
+					modified = map[string]*corev1.Node{}
+				}
+				modified[updated.Name] = updated
 				if r.Topology != nil {
 					r.Topology.UpsertNode(updated)
 				}
@@ -649,7 +676,7 @@ func (r *ResourcePoolReconciler) clearReadyWarmingTaints(
 			}
 		}
 	}
-	return nil
+	return modified, nil
 }
 
 func (r *ResourcePoolReconciler) computePoolStatus(

@@ -196,6 +196,58 @@ func (s ShardRebalancer) rebalanceStandaloneNamespaces(ctx context.Context, r cl
 	return updated, nil
 }
 
+// WorkspaceShardReconciler watches Workspace CRs on the cluster-global controller
+// (where the Workspace informer is unfiltered) and stamps the deterministic
+// workspace.scclabs.dev/shard label whenever missing or mismatched, ensuring
+// splitControlPlane / workspace-shard topologies observe every Workspace even
+// when mutating webhooks are disabled or shard labels drift on UPDATE.
+type WorkspaceShardReconciler struct {
+	client.Client
+	ShardCount int
+}
+
+func (r *WorkspaceShardReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.ShardCount <= 1 {
+		return ctrl.Result{}, nil
+	}
+	ws := &v1.Workspace{}
+	if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	wantShard := ShardLabelValue(ws.Name, r.ShardCount)
+	if ws.Labels[naming.LabelShard] == wantShard {
+		return ctrl.Result{}, nil
+	}
+	base := ws.DeepCopy()
+	if ws.Labels == nil {
+		ws.Labels = map[string]string{}
+	}
+	ws.Labels[naming.LabelShard] = wantShard
+	if err := r.Patch(ctx, ws, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *WorkspaceShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	pred := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			ws, ok := e.Object.(*v1.Workspace)
+			return ok && ws.Labels[naming.LabelShard] != ShardLabelValue(ws.Name, r.ShardCount)
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			ws, ok := e.ObjectNew.(*v1.Workspace)
+			return ok && ws.Labels[naming.LabelShard] != ShardLabelValue(ws.Name, r.ShardCount)
+		},
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1.Workspace{}, builder.WithPredicates(pred)).
+		Named("workspace-shard-labeler").
+		Complete(r)
+}
+
 // StandaloneNamespaceShardReconciler watches standalone (non-Workspace) Namespaces
 // labeled workspace.scclabs.dev/access-enabled=true or workspace.scclabs.dev/sync-shared=true
 // on the global leader and ensures they carry the deterministic shard label (SEC-11).
@@ -291,6 +343,13 @@ func (s ShardRebalancer) rebalanceNamespace(
 		lbls[naming.LabelShard] = wantShard
 		obj.SetLabels(lbls)
 		if err := s.Client.Patch(ctx, obj, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+			if apierrors.IsForbidden(err) {
+				logf.FromContext(ctx).WithName("shard-rebalancer").V(1).Info(
+					"Skipping child shard label patch without RBAC permission",
+					"namespace", nsName, "name", obj.GetName(),
+				)
+				return nil
+			}
 			return err
 		}
 		updated++

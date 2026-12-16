@@ -303,12 +303,13 @@ spec:
        (request.operation == 'UPDATE' && has(oldObject.spec.registry) && has(oldObject.spec.registry.deletionPolicy) && oldObject.spec.registry.deletionPolicy == 'Delete'))
     message: "spec.registry.allowAdopt=true and spec.registry.deletionPolicy=Delete may only be set by a cluster administrator"
     reason: Forbidden
-  # SEC-08 / SEC-17: Forbid non-cluster-admin callers from forging/mutating template materialization annotations or altering shard assignment on UPDATE.
+  # SEC-08 / SEC-17: Forbid non-cluster-admin callers from forging/mutating template materialization annotations or forging/altering shard assignment.
   - expression: >-
       request.operation == 'CREATE'
-        ? !(has(object.metadata.annotations) &&
-            (('workspace.scclabs.dev/template-applied' in object.metadata.annotations) ||
-             ('workspace.scclabs.dev/applied-template-defaults' in object.metadata.annotations)))
+        ? (!(has(object.metadata.annotations) &&
+             (('workspace.scclabs.dev/template-applied' in object.metadata.annotations) ||
+              ('workspace.scclabs.dev/applied-template-defaults' in object.metadata.annotations))){{- if ne (include "workspace.webhookEnabled" .) "true" }} &&
+           !(has(object.metadata.labels) && ('workspace.scclabs.dev/shard' in object.metadata.labels)){{- end }})
         : (object.metadata.?annotations[?'workspace.scclabs.dev/template-applied'].orValue('\x00') == oldObject.metadata.?annotations[?'workspace.scclabs.dev/template-applied'].orValue('\x00') &&
            object.metadata.?annotations[?'workspace.scclabs.dev/applied-template-defaults'].orValue('\x00') == oldObject.metadata.?annotations[?'workspace.scclabs.dev/applied-template-defaults'].orValue('\x00') &&
            object.metadata.?labels[?'workspace.scclabs.dev/shard'].orValue('\x00') == oldObject.metadata.?labels[?'workspace.scclabs.dev/shard'].orValue('\x00'))

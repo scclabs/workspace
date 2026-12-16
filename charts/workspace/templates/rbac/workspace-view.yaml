@@ -54,6 +54,14 @@ rules:
   - list
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - deployments/scale
+  - statefulsets/scale
+  - replicasets/scale
+  verbs:
+  - get
+- apiGroups:
   - batch
   resources:
   - jobs

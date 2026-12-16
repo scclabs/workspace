@@ -2857,4 +2857,66 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			t.Errorf("httproute-policy must not reference devbox-system when integrations.devbox.enabled=false: %s", string(hnb))
 		}
 	})
+
+	t.Run("AutoEnabledCiliumMultusAndStandaloneGlobalModeAndScaleSubresources", func(t *testing.T) {
+		// 1. Auto-enabled cilium (network.engine=cilium) and multus (rocePolicyFor non-empty)
+		// must appear in --enabled-integrations, while rocePolicyFor=[] must NOT leak multus RBAC.
+		objsCilium, _ := renderChart(t, "workspace-system",
+			"--set", "crd.enabled=false",
+			"--set", "platform.config.network.engine=cilium",
+			"--set-json", `platform.config.network.rocePolicyFor=[]`,
+		)
+		argsCilium := managerContainerArgs(t, objsCilium)
+		if !containsArg(argsCilium, "--enabled-integrations=cilium") {
+			t.Errorf("expected --enabled-integrations=cilium for network.engine=cilium + rocePolicyFor=[]; got %v", argsCilium)
+		}
+		mrCilium := findObject(objsCilium, "ClusterRole", "", "testrel-workspace-manager-role")
+		if mrCilium == nil {
+			t.Fatal("expected manager-role")
+		}
+		mrBytes, _ := mrCilium.MarshalJSON()
+		if strings.Contains(string(mrBytes), "multi-networkpolicies") {
+			t.Errorf("empty rocePolicyFor=[] must not grant multi-networkpolicies RBAC: %s", string(mrBytes))
+		}
+
+		objsMultus, _ := renderChart(t, "workspace-system",
+			"--set", "crd.enabled=false",
+			"--set-json", `platform.config.network.rocePolicyFor=["kube-system/roce-net"]`,
+		)
+		argsMultus := managerContainerArgs(t, objsMultus)
+		if !containsArg(argsMultus, "--enabled-integrations=multus") {
+			t.Errorf("expected --enabled-integrations=multus for non-empty rocePolicyFor; got %v", argsMultus)
+		}
+
+		// 2. Standalone manager.mode=global with sharding renders a Deployment (not a StatefulSet)
+		// passing --shard-count without --shard-id=$(POD_INDEX).
+		objsGlobal, _ := renderChart(t, "workspace-system",
+			"--set", "crd.enabled=false",
+			"--set", "manager.mode=global",
+			"--set", "manager.replicas=2",
+			"--set", "manager.sharding.enabled=true",
+			"--set", "manager.sharding.shardCount=4",
+		)
+		if sts := findObject(objsGlobal, "StatefulSet", "workspace-system", "testrel-workspace-controller-manager"); sts != nil {
+			t.Fatal("standalone manager.mode=global must render a Deployment, not a StatefulSet")
+		}
+		depGlobal := findObject(objsGlobal, "Deployment", "workspace-system", "testrel-workspace-controller-manager")
+		if depGlobal == nil {
+			t.Fatal("expected Deployment for standalone manager.mode=global")
+		}
+		argsGlobal := managerContainerArgs(t, objsGlobal)
+		if !containsArg(argsGlobal, "--shard-count=4") || containsArg(argsGlobal, "--shard-id=$(POD_INDEX)") {
+			t.Errorf("unexpected standalone global args: %v", argsGlobal)
+		}
+
+		// 3. Tenant ClusterRoles include */scale subresource permissions.
+		adminCR := findObject(objsCilium, "ClusterRole", "", "project-member-admin")
+		if adminCR == nil {
+			t.Fatal("expected project-member-admin ClusterRole")
+		}
+		adminBytes, _ := adminCR.MarshalJSON()
+		if !strings.Contains(string(adminBytes), "deployments/scale") || !strings.Contains(string(adminBytes), "statefulsets/scale") {
+			t.Errorf("project-member-admin missing */scale permissions: %s", string(adminBytes))
+		}
+	})
 }

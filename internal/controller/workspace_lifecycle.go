@@ -189,6 +189,9 @@ func (r *WorkspaceReconciler) materializeTemplateSpec(
 func (r *WorkspaceReconciler) resolveTemplateDefaults(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config,
 ) error {
+	if r.CoreWorkspaceDisabled {
+		return nil
+	}
 	ref := ws.Spec.TemplateRef
 	if ref == nil {
 		return r.resolveUntemplatedDefaults(ctx, ws, cfg)
@@ -309,9 +312,10 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 	}
 	cur := &corev1.Namespace{}
 	err := r.Get(ctx, types.NamespacedName{Name: ns}, cur)
-	if apierrors.IsNotFound(err) && ws.Spec.AdoptExistingNamespace && r.APIReader != nil {
-		// On sharded Namespace caches filtered by LabelShard, an unadopted existing
-		// Namespace is not yet in the shard cache; check APIReader before adopting.
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		// On sharded Namespace caches filtered by LabelShard, an existing unowned or
+		// cross-shard Namespace is not in this shard's cache; always re-check via
+		// APIReader so NamespaceConflict is never bypassed into a force-apply hijack.
 		err = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, cur)
 	}
 	var adopted, hadShared bool
@@ -490,15 +494,20 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 
 	cur := &corev1.Namespace{}
 	nsErr := r.Get(ctx, types.NamespacedName{Name: ns}, cur)
+	if apierrors.IsNotFound(nsErr) && r.APIReader != nil {
+		nsErr = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, cur)
+	}
 	if nsErr != nil && !apierrors.IsNotFound(nsErr) {
 		return nsErr
 	}
 	nsOwned := nsErr == nil && cur.Labels[naming.LabelWorkspace] == ws.Name
+	nsNotFound := apierrors.IsNotFound(nsErr)
 	adopted := nsOwned && cur.Annotations[naming.AnnotationAdopted] == valueTrue
 	retainPolicy := !adopted && ws.Spec.DeletionPolicy != v1.DeletionDelete
 
-	// Clean up Kueue queues first on every deletion policy.
-	if r.Kueue && !r.QueueDisabled {
+	// Clean up Kueue queues only when ns belongs to this Workspace (or was already deleted),
+	// never when deleting a NamespaceConflict Workspace whose target ns belongs to another tenant.
+	if r.Kueue && !r.QueueDisabled && (nsOwned || nsNotFound) {
 		if err := r.cleanupQueueStage(ctx, ns); err != nil {
 			return err
 		}
@@ -517,8 +526,13 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		}
 	}
 
-	if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
-		return err
+	if !r.CoreWorkspaceDisabled {
+		if err := r.finalizeIdentity(ctx, ws, ns); err != nil {
+			return err
+		}
+	}
+	if r.CoreWorkspaceDisabled {
+		return nil
 	}
 
 	if adopted {
@@ -707,42 +721,66 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	var adopted, hadShared bool
 	var err error
 
-	nsShortCircuit := prev != nil && (prev.dirtyStages&stageNamespace) == 0 && prev.digests.namespace == digests.namespace
-	if nsShortCircuit {
+	if r.CoreWorkspaceDisabled {
 		existing := &corev1.Namespace{}
-		if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr == nil &&
-			existing.Labels[naming.LabelWorkspace] == ws.Name {
-			curNS = existing
-			adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
-			hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
-		} else {
-			nsShortCircuit = false
+		if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr != nil {
+			if apierrors.IsNotFound(getErr) && r.APIReader != nil {
+				getErr = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, existing)
+			}
+			if apierrors.IsNotFound(getErr) {
+				setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, phasePending,
+					fmt.Sprintf("waiting for namespace %s to exist while core workspace stage is disabled", ns))
+				return false, effectiveSuspend, 5 * time.Second, stageRes, nil
+			}
+			return false, effectiveSuspend, ttlRequeue, stageRes, getErr
 		}
-	}
-	if !nsShortCircuit {
-		curNS, adopted, hadShared, err = r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
-		if err != nil {
-			return false, effectiveSuspend, ttlRequeue, stageRes, err
-		}
+		curNS = existing
+		adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
+		hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
 			fmt.Sprintf("namespace %s ready", ns))
-		if !adopted {
-			if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
+	} else {
+		nsShortCircuit := prev != nil && (prev.dirtyStages&stageNamespace) == 0 && prev.digests.namespace == digests.namespace
+		if nsShortCircuit {
+			existing := &corev1.Namespace{}
+			if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr == nil &&
+				existing.Labels[naming.LabelWorkspace] == ws.Name {
+				curNS = existing
+				adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
+				hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
+			} else {
+				nsShortCircuit = false
+			}
+		}
+		if !nsShortCircuit {
+			curNS, adopted, hadShared, err = r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
+			if err != nil {
 				return false, effectiveSuspend, ttlRequeue, stageRes, err
+			}
+			setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
+				fmt.Sprintf("namespace %s ready", ns))
+			if !adopted {
+				if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
+					return false, effectiveSuspend, ttlRequeue, stageRes, err
+				}
 			}
 		}
 	}
 
-	identityDirty := prev == nil || (prev.dirtyStages&stageIdentity) != 0 || prev.digests.identity != digests.identity
+	identityDirty := !r.CoreWorkspaceDisabled && (prev == nil || (prev.dirtyStages&stageIdentity) != 0 || prev.digests.identity != digests.identity)
 	if identityDirty {
 		if err := r.ensurePlatformClientRoleBinding(ctx, ws, ns); err != nil {
 			return false, effectiveSuspend, ttlRequeue, stageRes, err
 		}
 	}
 
-	sharedReady, sharedRequeue, err := r.reconcileSharedStageIfNeeded(ctx, ws, cfg, ns, adopted, hadShared, prev, digests)
-	if err != nil {
-		return false, effectiveSuspend, ttlRequeue, stageRes, err
+	sharedReady := true
+	var sharedRequeue time.Duration
+	if !r.CoreWorkspaceDisabled {
+		sharedReady, sharedRequeue, err = r.reconcileSharedStageIfNeeded(ctx, ws, cfg, ns, adopted, hadShared, prev, digests)
+		if err != nil {
+			return false, effectiveSuspend, ttlRequeue, stageRes, err
+		}
 	}
 
 	stageRes, queueRequeue, err := r.reconcileCoreStages(ctx, ws, orig, curNS, cfg, ns, effectiveSuspend, prev, digests)
@@ -753,9 +791,12 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 
 	registryReady := r.evaluateRegistryReadiness(ws)
 
-	rbRequeue, err := r.reconcileRoleBindingLifecycle(ctx, ws, ns, accessFrozen)
-	if err != nil {
-		return false, effectiveSuspend, ttlRequeue, stageRes, err
+	var rbRequeue time.Duration
+	if !r.CoreWorkspaceDisabled {
+		rbRequeue, err = r.reconcileRoleBindingLifecycle(ctx, ws, ns, accessFrozen)
+		if err != nil {
+			return false, effectiveSuspend, ttlRequeue, stageRes, err
+		}
 	}
 	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, queueRequeue, rbRequeue)
 

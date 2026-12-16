@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -67,6 +68,13 @@ type CohortProjectionReconciler struct {
 	// ConfigMap/workspace-hardware-catalog in platformNamespace so shard workers
 	// eliminate cluster-wide Node informers (RES-01).
 	PublishCatalogConfigMap bool
+	// KueueDisabled skips Kueue ResourceFlavor/Cohort/ClusterQueue/Topology/WPC
+	// projection while still maintaining and publishing ClusterHardwareCatalog
+	// so sharded WorkspaceReconcilers never stall when Kueue is absent/disabled.
+	KueueDisabled bool
+	// OptionalAPIServed gates optional Kueue CRDs (Topology, WorkloadPriorityClass)
+	// consistently with BuildManagerCacheOptionsForMode. Nil falls back to RESTMapper.
+	OptionalAPIServed func(schema.GroupVersionKind) bool
 
 	// DebounceInterval optionally overrides DefaultCohortDebounce (250ms) when
 	// managed via SetupWithManager. Set negative to disable debouncing.
@@ -212,17 +220,33 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Node{}, mapToRoot, builder.WithPredicates(nodeHardwareChangedPredicate())).
 		Watches(&v1.ResourcePool{}, mapToRoot, builder.WithPredicates(specOrDeletionPredicate)).
 		Watches(&v1.Workspace{}, mapToRoot, builder.WithPredicates(workspaceReservationPredicate())).
-		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
-		Watches(unstructuredCacheKey(kueue.CohortGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
-		Watches(unstructuredCacheKey(kueue.ResourceFlavorGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
-		Watches(unstructuredCacheKey(kueue.ClusterQueueGVK), mapToRoot, builder.WithPredicates(managedSharedCQSelfHeal))
-	if kueue.TopologyInstalled(mgr.GetRESTMapper()) {
-		b = b.Watches(unstructuredCacheKey(kueue.TopologyGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
-	}
-	if kueue.WorkloadPriorityClassInstalled(mgr.GetRESTMapper()) {
-		b = b.Watches(unstructuredCacheKey(kueue.WorkloadPriorityClassGVK), mapToRoot, builder.WithPredicates(managedWPCSelfHeal))
+		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig))
+	if !r.KueueDisabled {
+		b = b.Watches(unstructuredCacheKey(kueue.CohortGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
+			Watches(unstructuredCacheKey(kueue.ResourceFlavorGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal)).
+			Watches(unstructuredCacheKey(kueue.ClusterQueueGVK), mapToRoot, builder.WithPredicates(managedSharedCQSelfHeal))
+		if r.isTopologyServed(mgr.GetRESTMapper()) {
+			b = b.Watches(unstructuredCacheKey(kueue.TopologyGVK), mapToRoot, builder.WithPredicates(managedKueueSelfHeal))
+		}
+		if r.isWPCServed(mgr.GetRESTMapper()) {
+			b = b.Watches(unstructuredCacheKey(kueue.WorkloadPriorityClassGVK), mapToRoot, builder.WithPredicates(managedWPCSelfHeal))
+		}
 	}
 	return b.Named("cohort-projection").Complete(r)
+}
+
+func (r *CohortProjectionReconciler) isTopologyServed(rm meta.RESTMapper) bool {
+	if r.OptionalAPIServed != nil {
+		return r.OptionalAPIServed(kueue.TopologyGVK)
+	}
+	return kueue.TopologyInstalled(rm)
+}
+
+func (r *CohortProjectionReconciler) isWPCServed(rm meta.RESTMapper) bool {
+	if r.OptionalAPIServed != nil {
+		return r.OptionalAPIServed(kueue.WorkloadPriorityClassGVK)
+	}
+	return kueue.WorkloadPriorityClassInstalled(rm)
 }
 
 // Reconcile recomputes cluster capacity, publishes the ClusterHardwareCatalog
@@ -277,71 +301,74 @@ func (r *CohortProjectionReconciler) Reconcile(ctx context.Context, _ ctrl.Reque
 	res := capacity.ComputeClusterCapacity(opts, nodes.Items, pools.Items, workspaces.Items)
 	observeCohortMetrics(res)
 
-	topologySupported := kueue.TopologyInstalled(r.RESTMapper())
-	desiredTopologies := map[string]bool{}
-	appliedTopologies := map[string]bool{}
-	activeTopoConflicts := map[string]bool{}
-	cohortFlavors := make([]kueue.FlavorQuota, 0, len(res.Projections))
-	for _, proj := range res.Projections {
-		poolName := ""
-		if proj.OwningPool != nil {
-			poolName = proj.OwningPool.Name
-		}
-		topologyName := proj.TopologyName
-		if len(proj.TopologyLevels) > 0 {
-			if topologySupported && topologyName != "" {
-				if !appliedTopologies[topologyName] {
-					supported, err := r.ensureManagedTopology(ctx, topologyName, proj.TopologyLevels, activeTopoConflicts)
-					if err != nil {
-						return ctrl.Result{}, err
-					}
-					if !supported {
-						topologySupported = false
-						topologyName = ""
-					} else {
-						appliedTopologies[topologyName] = true
-						desiredTopologies[topologyName] = true
-					}
-				}
-			} else {
-				topologyName = ""
-			}
-		} else if topologyName != "" && !topologySupported {
-			topologyName = ""
-		}
-
-		rf := kueue.ResourceFlavorWithTopology(proj.Name, poolName, proj.NodeLabels, proj.Taints, topologyName)
-		if _, err := applyIfChanged(ctx, r.Client, rf); err != nil {
-			return ctrl.Result{}, fmt.Errorf("apply ResourceFlavor %s: %w", proj.Name, err)
-		}
-		cohortFlavors = append(cohortFlavors, kueue.FlavorQuota{
-			Name:        proj.Name,
-			GPUResource: proj.GPUResource,
-			NominalGPU:  proj.EffectiveCohortGPUs,
-		})
-	}
-	r.setActiveConflicts(&r.topologyConflicts, activeTopoConflicts)
-
 	gpuResources := instancetype.ClusterGPUResourceNames(nodes.Items, gpuCfg.ResourceNames)
 	extraResources := instancetype.ClusterRDMAResourceNames(nodes.Items, rdmaCfg)
-	rootCohort := kueue.RootCohortWithResources(naming.RootCohort, cohortFlavors, gpuResources, extraResources)
-	if _, err := applyIfChanged(ctx, r.Client, rootCohort); err != nil {
-		return ctrl.Result{}, fmt.Errorf("apply Cohort %s: %w", naming.RootCohort, err)
-	}
-	r.observeCapacityTransition(ctx, rootCohort, res)
 
-	if err := r.reconcileDepartmentCohorts(ctx, workspaces.Items, computeCfg); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.reconcileWorkloadPriorityClasses(ctx); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.reconcileSharedElasticClusterQueues(ctx, workspaces.Items, &res, pools.Items, computeCfg, gpuResources, extraResources); err != nil {
-		return ctrl.Result{}, err
-	}
-	if topologySupported {
-		if err := r.pruneStaleTopologies(ctx, desiredTopologies); err != nil {
+	if !r.KueueDisabled {
+		topologySupported := r.isTopologyServed(r.RESTMapper())
+		desiredTopologies := map[string]bool{}
+		appliedTopologies := map[string]bool{}
+		activeTopoConflicts := map[string]bool{}
+		cohortFlavors := make([]kueue.FlavorQuota, 0, len(res.Projections))
+		for _, proj := range res.Projections {
+			poolName := ""
+			if proj.OwningPool != nil {
+				poolName = proj.OwningPool.Name
+			}
+			topologyName := proj.TopologyName
+			if len(proj.TopologyLevels) > 0 {
+				if topologySupported && topologyName != "" {
+					if !appliedTopologies[topologyName] {
+						supported, err := r.ensureManagedTopology(ctx, topologyName, proj.TopologyLevels, activeTopoConflicts)
+						if err != nil {
+							return ctrl.Result{}, err
+						}
+						if !supported {
+							topologySupported = false
+							topologyName = ""
+						} else {
+							appliedTopologies[topologyName] = true
+							desiredTopologies[topologyName] = true
+						}
+					}
+				} else {
+					topologyName = ""
+				}
+			} else if topologyName != "" && !topologySupported {
+				topologyName = ""
+			}
+
+			rf := kueue.ResourceFlavorWithTopology(proj.Name, poolName, proj.NodeLabels, proj.Taints, topologyName)
+			if _, err := applyIfChanged(ctx, r.Client, rf); err != nil {
+				return ctrl.Result{}, fmt.Errorf("apply ResourceFlavor %s: %w", proj.Name, err)
+			}
+			cohortFlavors = append(cohortFlavors, kueue.FlavorQuota{
+				Name:        proj.Name,
+				GPUResource: proj.GPUResource,
+				NominalGPU:  proj.EffectiveCohortGPUs,
+			})
+		}
+		r.setActiveConflicts(&r.topologyConflicts, activeTopoConflicts)
+
+		rootCohort := kueue.RootCohortWithResources(naming.RootCohort, cohortFlavors, gpuResources, extraResources)
+		if _, err := applyIfChanged(ctx, r.Client, rootCohort); err != nil {
+			return ctrl.Result{}, fmt.Errorf("apply Cohort %s: %w", naming.RootCohort, err)
+		}
+		r.observeCapacityTransition(ctx, rootCohort, res)
+
+		if err := r.reconcileDepartmentCohorts(ctx, workspaces.Items, computeCfg); err != nil {
 			return ctrl.Result{}, err
+		}
+		if err := r.reconcileWorkloadPriorityClasses(ctx); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.reconcileSharedElasticClusterQueues(ctx, workspaces.Items, &res, pools.Items, computeCfg, gpuResources, extraResources); err != nil {
+			return ctrl.Result{}, err
+		}
+		if topologySupported {
+			if err := r.pruneStaleTopologies(ctx, desiredTopologies); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 	if r.Catalog != nil {
@@ -586,7 +613,7 @@ func (r *CohortProjectionReconciler) reconcileDepartmentCohorts(
 }
 
 func (r *CohortProjectionReconciler) reconcileWorkloadPriorityClasses(ctx context.Context) error {
-	if r.RESTMapper() != nil && !kueue.WorkloadPriorityClassInstalled(r.RESTMapper()) {
+	if !r.isWPCServed(r.RESTMapper()) {
 		return nil
 	}
 	specs := []struct {

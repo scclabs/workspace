@@ -31,88 +31,110 @@ import (
 
 var optionalAPILog = logf.Log.WithName("optional-apis")
 
-// kueueCacheKinds is every Kueue kind the manager cache can register an informer for.
-var kueueCacheKinds = []schema.GroupVersionKind{
+// kueueCoreCacheKinds is the required Kueue v1beta2 API set needed to activate Kueue
+// queue/cohort/flavor reconciliation and webhook queue injection (matching `kubectl ws doctor`).
+// Optional Kueue CRDs (Topology, WorkloadPriorityClass, Workload) are gated individually so
+// clusters installing Kueue without optional/alpha CRDs still activate Kueue support.
+var kueueCoreCacheKinds = []schema.GroupVersionKind{
 	kueue.LocalQueueGVK,
 	kueue.ClusterQueueGVK,
 	kueue.CohortGVK,
 	kueue.ResourceFlavorGVK,
-	kueue.TopologyGVK,
-	kueue.WorkloadPriorityClassGVK,
-	kueue.WorkloadGVK,
 }
 
 // OptionalAPIDiscovery returns a predicate reporting whether gvk is served by the API server
-// behind cfg, determined by discovery.
+// behind cfg, determined by discovery, and validates startup connectivity on optional groups.
 //
 // The predicate memoizes its answer per kind: the first query for a kind decides it for the
-// lifetime of the predicate. Startup therefore sees one consistent answer per kind, even if
-// the API server blips afterwards, and the cache options and the Kueue wiring in cmd/main.go
-// cannot disagree.
+// lifetime of the predicate. Startup therefore sees one consistent answer per kind, and the
+// cache options, controller reconcilers, and Kueue wiring in cmd/main.go cannot disagree.
 //
 // Outcomes for a kind that is not served:
 //   - NotFound or no-match (the group or kind is not installed): false, silently.
-//   - Any other error (timeout, 5xx, 403, ...): false, logged once for that kind at error
-//     level. There is no retry, so the kind stays "not served" until the process restarts.
-//
-// "Not served" does not mean "uncached only". For a kind with no registered informer,
-// controller-runtime's informer cache with ReaderFailOnMissingInformer unset (the default;
-// BuildManagerCacheOptionsForMode does not set it) starts an informer on the first read. That
-// informer is unfiltered and cluster-wide, so the label selector and transform configured for
-// the kind are lost. This was checked in controller-runtime v0.25.0 (internal/informers.go,
-// Informers.Get). The predicate itself does not guard callers: a caller that uses an optional
-// kind must check availability on its own. That was not audited across all call sites.
+//   - Transport / 5xx / 429 / 403 errors during startup preflight: returned as an error by
+//     PreflightOptionalAPIDiscovery so the manager fails fast instead of permanently caching
+//     false across the pod lifetime.
 func OptionalAPIDiscovery(cfg *rest.Config) (func(schema.GroupVersionKind) bool, error) {
 	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
+	return newOptionalAPIDiscoveryFromClient(dc)
+}
+
+func newOptionalAPIDiscoveryFromClient(dc discovery.DiscoveryInterface) (func(schema.GroupVersionKind) bool, error) {
 	var (
 		mu      sync.Mutex
 		answers = map[schema.GroupVersionKind]bool{}
 	)
+	for _, gv := range []string{
+		"cilium.io/v2",
+		"k8s.cni.cncf.io/v1beta1",
+		"gateway.networking.k8s.io/v1beta1",
+		kueue.GroupVersion.String(),
+	} {
+		list, err := dc.ServerResourcesForGroupVersion(gv)
+		if err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				continue
+			}
+			return nil, err
+		}
+		if list == nil {
+			continue
+		}
+		parsedGV, parseErr := schema.ParseGroupVersion(gv)
+		if parseErr != nil {
+			continue
+		}
+		for _, r := range list.APIResources {
+			if r.Kind != "" {
+				answers[parsedGV.WithKind(r.Kind)] = true
+			}
+		}
+	}
 	return func(gvk schema.GroupVersionKind) bool {
 		mu.Lock()
 		defer mu.Unlock()
 		if served, ok := answers[gvk]; ok {
 			return served
 		}
-		served := discoverKindServed(dc, gvk)
+		served, _ := discoverKindServed(dc, gvk)
 		answers[gvk] = served
 		return served
 	}, nil
 }
 
-func discoverKindServed(dc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) bool {
+func discoverKindServed(dc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (bool, error) {
 	gv := gvk.GroupVersion().String()
 	list, err := dc.ServerResourcesForGroupVersion(gv)
 	if err != nil {
 		if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
 			optionalAPILog.Error(err, "Failed to discover optional API kind, treating it as not served until restart",
 				"kind", gvk.Kind, "groupVersion", gv)
+			return false, err
 		}
-		return false
+		return false, nil
 	}
 	if list == nil {
-		return false
+		return false, nil
 	}
 	for _, r := range list.APIResources {
 		if r.Kind == gvk.Kind {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-// KueueServed reports whether every Kueue kind the manager cache uses is served. Kueue is
-// all-or-nothing: the cache registers either the whole Kueue set or none of it, so a cluster
-// with a partial Kueue install runs without Kueue informers and without Kueue wiring. A nil
-// predicate reports true, matching optionalAPIServed.
+// KueueServed reports whether every core Kueue kind (LocalQueue, ClusterQueue, Cohort,
+// ResourceFlavor) is served. Optional Kueue CRDs (Topology, WorkloadPriorityClass, Workload)
+// are checked individually via served(gvk). A nil predicate reports true, matching optionalAPIServed.
 func KueueServed(served func(schema.GroupVersionKind) bool) bool {
 	if served == nil {
 		return true
 	}
-	for _, gvk := range kueueCacheKinds {
+	for _, gvk := range kueueCoreCacheKinds {
 		if !served(gvk) {
 			return false
 		}
@@ -129,8 +151,20 @@ func (in ManagerCacheOptionsInput) optionalAPIServed(gvk schema.GroupVersionKind
 	return in.OptionalAPIServed(gvk)
 }
 
+func (in ManagerCacheOptionsInput) integrationEnabled(name string) bool {
+	if in.EnabledIntegrations == nil {
+		return true
+	}
+	return in.EnabledIntegrations[name]
+}
+
+// KueueWorkloadGVK returns the Kueue v1beta2 Workload GroupVersionKind.
+func KueueWorkloadGVK() schema.GroupVersionKind {
+	return kueue.WorkloadGVK
+}
+
 // kueueEnabled reports whether Kueue informers are registered: the EnableKueue flag and the
-// full Kueue API set must both be present.
+// core Kueue API set must both be present.
 func (in ManagerCacheOptionsInput) kueueEnabled() bool {
 	return in.EnableKueue && KueueServed(in.OptionalAPIServed)
 }

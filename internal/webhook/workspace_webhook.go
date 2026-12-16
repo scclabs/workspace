@@ -87,33 +87,9 @@ func (m *WorkspaceMutator) handle(ctx context.Context, req admission.Request) (a
 		}
 	}
 
-	mergedTemplate := false
-	if ws.Spec.TemplateRef != nil &&
-		strings.TrimSpace(ws.Spec.TemplateRef.Name) != "" &&
-		m.Client != nil {
-		tplName := strings.TrimSpace(ws.Spec.TemplateRef.Name)
-		tpl := &v1.WorkspaceTemplate{}
-		if getErr := m.Client.Get(ctx, types.NamespacedName{Name: tplName}, tpl); getErr != nil {
-			if apierrors.IsNotFound(getErr) {
-				// Allow through without AnnotationTemplateApplied so GitOps out-of-order
-				// apply still succeeds and WorkspaceReconciler retries when the template lands.
-				log.FromContext(ctx).Info(
-					"WorkspaceTemplate not found during Workspace admission; deferring materialization to controller",
-					"workspace", ws.Name,
-					"workspaceTemplate", tplName,
-				)
-			} else {
-				return admission.Errored(http.StatusInternalServerError, fmt.Errorf("read WorkspaceTemplate %q: %w", tplName, getErr)), reasonInternalError
-			}
-		} else {
-			// BUG-02: Materialize template defaults directly into spec without stamping
-			// workspace.scclabs.dev/template-applied at admission time; adopt-scope-policy
-			// runs after MutatingWebhooks and forbids template-applied on non-admin CREATE,
-			// while WorkspaceReconciler records controller-only Status.AppliedTemplate
-			// (and AnnotationTemplateApplied as manager SA) on first reconcile.
-			ws.Spec = template.Merge(ws.Spec, &tpl.Spec.Defaults)
-			mergedTemplate = true
-		}
+	mergedTemplate, denyResp, denyReason := m.mergeWorkspaceTemplateOnCreate(ctx, ws)
+	if denyReason != "" {
+		return denyResp, denyReason
 	}
 
 	setDelProt := false
@@ -160,11 +136,87 @@ func (m *WorkspaceMutator) handle(ctx context.Context, req admission.Request) (a
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaled), reasonOK
 }
 
+func (m *WorkspaceMutator) mergeWorkspaceTemplateOnCreate(
+	ctx context.Context, ws *v1.Workspace,
+) (bool, admission.Response, string) {
+	if ws.Spec.TemplateRef == nil || strings.TrimSpace(ws.Spec.TemplateRef.Name) == "" || m.Client == nil {
+		return false, admission.Response{}, ""
+	}
+	tplName := strings.TrimSpace(ws.Spec.TemplateRef.Name)
+	tpl := &v1.WorkspaceTemplate{}
+	if getErr := m.Client.Get(ctx, types.NamespacedName{Name: tplName}, tpl); getErr != nil {
+		if apierrors.IsNotFound(getErr) {
+			// Allow through without AnnotationTemplateApplied so GitOps out-of-order
+			// apply still succeeds and WorkspaceReconciler retries when the template lands.
+			log.FromContext(ctx).Info(
+				"WorkspaceTemplate not found during Workspace admission; deferring materialization to controller",
+				"workspace", ws.Name,
+				"workspaceTemplate", tplName,
+			)
+			return false, admission.Response{}, ""
+		}
+		return false, admission.Errored(http.StatusInternalServerError, fmt.Errorf("read WorkspaceTemplate %q: %w", tplName, getErr)), reasonInternalError
+	}
+	// BUG-02: Materialize template defaults directly into spec without stamping
+	// workspace.scclabs.dev/template-applied at admission time; adopt-scope-policy
+	// runs after MutatingWebhooks and forbids template-applied, registry.allowAdopt=true,
+	// and registry.deletionPolicy=Delete on non-admin CREATE. Defer admin-only registry
+	// defaults to WorkspaceReconciler (running as manager SA on first reconcile) unless
+	// the caller already set them explicitly.
+	safeDefaults := sanitizeTemplateDefaultsForAdmission(ws.Spec.Registry, &tpl.Spec.Defaults)
+	ws.Spec = template.Merge(ws.Spec, &safeDefaults)
+	if err := validateMergedWorkspaceCompute(ws.Spec.Compute); err != nil {
+		return false, admission.Denied(err.Error()), reasonQueuePolicy
+	}
+	return true, admission.Response{}, ""
+}
+
+func sanitizeTemplateDefaultsForAdmission(
+	incoming *v1.WorkspaceRegistrySpec, defaults *v1.WorkspaceTemplateDefaults,
+) v1.WorkspaceTemplateDefaults {
+	safeDefaults := *defaults.DeepCopy()
+	if safeDefaults.Registry == nil {
+		return safeDefaults
+	}
+	hadAllowAdopt := incoming != nil && incoming.AllowAdopt != nil && *incoming.AllowAdopt
+	hadDelPolicy := incoming != nil && incoming.DeletionPolicy == "Delete"
+	if !hadAllowAdopt && safeDefaults.Registry.AllowAdopt != nil && *safeDefaults.Registry.AllowAdopt {
+		safeDefaults.Registry.AllowAdopt = nil
+	}
+	if !hadDelPolicy && safeDefaults.Registry.DeletionPolicy == "Delete" {
+		safeDefaults.Registry.DeletionPolicy = ""
+	}
+	return safeDefaults
+}
+
 // workspaceShardFNV32a uses stdlib FNV-1a 32-bit matching internal/controller shard partitioning.
 func workspaceShardFNV32a(s string) uint32 {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(s))
 	return h.Sum32()
+}
+
+func validateMergedWorkspaceCompute(c *v1.WorkspaceComputeSpec) error {
+	if c == nil {
+		return nil
+	}
+	reservedEnabled := false
+	if c.Reserved != nil {
+		if c.Reserved.Enabled != nil {
+			reservedEnabled = *c.Reserved.Enabled
+		} else {
+			reservedEnabled = len(c.Reserved.Quotas) > 0
+		}
+	}
+	if c.DefaultQueue == "reserved" && !reservedEnabled {
+		return fmt.Errorf("defaultQueue 'reserved' requires an enabled reserved queue")
+	}
+	ondemandDisabled := c.OnDemand != nil && c.OnDemand.Enabled != nil && !*c.OnDemand.Enabled
+	spotDisabled := c.Spot != nil && c.Spot.Enabled != nil && !*c.Spot.Enabled
+	if !reservedEnabled && ondemandDisabled && spotDisabled {
+		return fmt.Errorf("at least one of reserved, ondemand, or spot queue must be enabled")
+	}
+	return nil
 }
 
 func buildWorkspaceFastPatchOps(rawObj []byte, existingLabels map[string]string, setDelProt, setShard bool, wantShard string) []jsonpatch.Operation {

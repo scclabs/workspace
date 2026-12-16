@@ -385,42 +385,23 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 			return err
 		}
 	}
+	isReservedNS := naming.IsReservedNamespace(ns, r.platformNamespace(), accountsNS, r.managersNamespace())
+	nsOwned, nsNotFound, err := r.inspectFinalizeNamespaceOwnership(ctx, ws.Name, ns, isReservedNS)
+	if err != nil {
+		return err
+	}
+
 	// SEC-12: Also revoke managed Tier 2 ServiceAccounts scoped to ns via
-	// LabelAccessNamespace so a mismatched workspace label can never survive deletion.
-	if ns != "" {
-		nsSAList := &corev1.ServiceAccountList{}
-		if err := r.List(ctx, nsSAList,
-			client.InNamespace(accountsNS),
-			client.MatchingLabels{
-				naming.LabelManagedBy:       naming.ManagedBy,
-				naming.LabelAccessNamespace: ns,
-			},
-		); err != nil && !apierrors.IsNotFound(err) {
+	// LabelAccessNamespace ONLY when ns belongs to ws (or was already deleted),
+	// never when deleting a conflicting Workspace targeting another tenant's or standalone ns.
+	if ns != "" && !isReservedNS && (nsOwned || nsNotFound) {
+		if err := r.deleteNamespaceScopedTenantSAs(ctx, accountsNS, ns, seenSA, deleteSA); err != nil {
 			return err
-		}
-		for i := range nsSAList.Items {
-			sa := &nsSAList.Items[i]
-			if _, ok := seenSA[sa.Name]; ok {
-				continue
-			}
-			if err := deleteSA(sa); err != nil {
-				return err
-			}
 		}
 	}
 
 	// Never touch RoleBindings inside reserved namespaces or namespaces not owned by ws.
-	if naming.IsReservedNamespace(ns, r.platformNamespace(), accountsNS, r.managersNamespace()) {
-		return nil
-	}
-	curNS := &corev1.Namespace{}
-	if err := r.Get(ctx, types.NamespacedName{Name: ns}, curNS); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
-	if curNS.Labels[naming.LabelWorkspace] != ws.Name {
+	if isReservedNS || !nsOwned {
 		return nil
 	}
 
@@ -443,6 +424,54 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 			continue
 		}
 		if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *WorkspaceReconciler) inspectFinalizeNamespaceOwnership(
+	ctx context.Context, wsName, ns string, isReservedNS bool,
+) (owned, notFound bool, err error) {
+	if ns == "" || isReservedNS {
+		return false, false, nil
+	}
+	curNS := &corev1.Namespace{}
+	getErr := r.Get(ctx, types.NamespacedName{Name: ns}, curNS)
+	if apierrors.IsNotFound(getErr) && r.APIReader != nil {
+		getErr = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, curNS)
+	}
+	if getErr != nil {
+		if apierrors.IsNotFound(getErr) {
+			return false, true, nil
+		}
+		return false, false, getErr
+	}
+	return curNS.Labels[naming.LabelWorkspace] == wsName, false, nil
+}
+
+func (r *WorkspaceReconciler) deleteNamespaceScopedTenantSAs(
+	ctx context.Context,
+	accountsNS, ns string,
+	seenSA map[string]struct{},
+	deleteSA func(*corev1.ServiceAccount) error,
+) error {
+	nsSAList := &corev1.ServiceAccountList{}
+	if err := r.List(ctx, nsSAList,
+		client.InNamespace(accountsNS),
+		client.MatchingLabels{
+			naming.LabelManagedBy:       naming.ManagedBy,
+			naming.LabelAccessNamespace: ns,
+		},
+	); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	for i := range nsSAList.Items {
+		sa := &nsSAList.Items[i]
+		if _, ok := seenSA[sa.Name]; ok {
+			continue
+		}
+		if err := deleteSA(sa); err != nil {
 			return err
 		}
 	}

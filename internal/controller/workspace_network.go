@@ -82,8 +82,8 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 		return false, "", nil
 	}
 
-	ciliumAvailable := r.integrationEnabled("cilium") && cilium.Installed(r.restMapper())
-	mnpAvailable := r.integrationEnabled("multus") && multus.Installed(r.restMapper())
+	ciliumAvailable := r.optionalKindAvailable("cilium", cilium.NetworkPolicyGVK, cilium.Installed)
+	mnpAvailable := r.optionalKindAvailable("multus", multus.MultiNetworkPolicyGVK, multus.Installed)
 	applyNative, applyCilium, missingCilium := resolveNetworkEngine(cfg, ciliumAvailable)
 	netIn := *ws.Spec.Network
 	isolateEastWest := netIn.IsolateCrossWorkspace == nil || *netIn.IsolateCrossWorkspace
@@ -257,7 +257,7 @@ func (r *WorkspaceReconciler) setNetworkStageCondition(
 }
 
 func (r *WorkspaceReconciler) reconcileReferenceGrant(ctx context.Context, ns string, cfg *platform.Config, labels map[string]string) error {
-	if !r.integrationEnabled("gatewayapi") || !gateway.Installed(r.restMapper()) {
+	if !r.optionalKindAvailable("gatewayapi", gateway.ReferenceGrantGVK, gateway.Installed) {
 		return nil
 	}
 	if !gatewayReferenceGrantEnabled(cfg) {
@@ -296,12 +296,12 @@ func (r *WorkspaceReconciler) deleteNetworkPolicies(ctx context.Context, ns stri
 }
 
 func (r *WorkspaceReconciler) cleanupNetworkStage(ctx context.Context, cfg *platform.Config, ns string) error {
-	ciliumAvailable := r.integrationEnabled("cilium") && cilium.Installed(r.restMapper())
-	mnpAvailable := r.integrationEnabled("multus") && multus.Installed(r.restMapper())
+	ciliumAvailable := r.optionalKindAvailable("cilium", cilium.NetworkPolicyGVK, cilium.Installed)
+	mnpAvailable := r.optionalKindAvailable("multus", multus.MultiNetworkPolicyGVK, multus.Installed)
 	if err := r.deleteNetworkPolicies(ctx, ns, ciliumAvailable, mnpAvailable); err != nil {
 		return err
 	}
-	if r.integrationEnabled("gatewayapi") && gateway.Installed(r.restMapper()) {
+	if r.optionalKindAvailable("gatewayapi", gateway.ReferenceGrantGVK, gateway.Installed) {
 		if cfg == nil || !cfg.Integrations.GatewayAPI {
 			if err := deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true); err != nil {
 				return err

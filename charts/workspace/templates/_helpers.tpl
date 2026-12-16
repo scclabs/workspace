@@ -372,14 +372,29 @@ true
 
 {{/*
 Whether Multus MultiNetworkPolicy RBAC should be granted in manager-role.
-Enabled via integrations.multus.enabled=true OR non-empty platform.config.network.rocePolicyFor.
+Enabled via integrations.multus.enabled=true OR non-empty platform.config.network.rocePolicyFor
+OR non-empty platform.config.instanceTypes.rdma.annotations["k8s.v1.cni.cncf.io/networks"].
 */}}
 {{- define "workspace.multusRBACEnabled" -}}
 {{- if eq (include "workspace.integrationEnabled" (dict "name" "multus" "context" .)) "true" -}}
 true
 {{- else -}}
-{{-   $net := (((.Values.platform | default dict).config | default dict).network | default dict) -}}
-{{-   if ne (trim (toString ($net.rocePolicyFor | default ""))) "" -}}true{{- else -}}false{{- end -}}
+{{-   $cfg := ((.Values.platform | default dict).config | default dict) -}}
+{{-   $net := ($cfg.network | default dict) -}}
+{{-   $roce := $net.rocePolicyFor -}}
+{{-   $hasRoCE := false -}}
+{{-   if and (kindIs "slice" $roce) (gt (len $roce) 0) -}}
+{{-     $hasRoCE = true -}}
+{{-   else if and (kindIs "string" $roce) (ne (trim $roce) "") -}}
+{{-     $hasRoCE = true -}}
+{{-   end -}}
+{{-   $rdmaAnns := ((($cfg.instanceTypes | default dict).rdma | default dict).annotations | default dict) -}}
+{{-   if and (not $hasRoCE) (kindIs "map" $rdmaAnns) (hasKey $rdmaAnns "k8s.v1.cni.cncf.io/networks") -}}
+{{-     if ne (trim (toString (index $rdmaAnns "k8s.v1.cni.cncf.io/networks"))) "" -}}
+{{-       $hasRoCE = true -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if $hasRoCE -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 {{- end }}
 
@@ -475,10 +490,18 @@ false
 
 {{/*
 Comma-separated list of enabled integrations passed to the manager --enabled-integrations flag.
+Auto-enabled Cilium (network.engine=cilium|dual) and Multus (rocePolicyFor / RDMA networks)
+are included so controller and ShardRebalancer integration guards match granted RBAC.
 */}}
 {{- define "workspace.enabledIntegrationsCSV" -}}
 {{- $enabled := list -}}
-{{- range $name := list "cilium" "multus" "devbox" "training" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
+{{- if eq (include "workspace.ciliumRBACEnabled" $) "true" -}}
+{{-   $enabled = append $enabled "cilium" -}}
+{{- end -}}
+{{- if eq (include "workspace.multusRBACEnabled" $) "true" -}}
+{{-   $enabled = append $enabled "multus" -}}
+{{- end -}}
+{{- range $name := list "devbox" "training" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}

@@ -148,12 +148,15 @@ type WorkloadAccountingReconciler struct {
 	Now                     func() time.Time
 
 	mu                sync.Mutex
+	startedAt         time.Time
 	active            map[string]activeWorkloadSession
 	recorded          dedupRing
 	deletedWorkspaces map[string]time.Time
 }
 
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces;configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups=workspace.scclabs.dev,resources=workspaces,verbs=get;list;watch
 
 const deletedWorkspaceTombstoneTTL = 10 * time.Minute
 
@@ -345,6 +348,14 @@ func (r *WorkloadAccountingReconciler) recordWorkloadCompletion(
 		if effectiveAdmittedAt.IsZero() {
 			return
 		}
+		r.mu.Lock()
+		startedAt := r.startedAt
+		r.mu.Unlock()
+		if !startedAt.IsZero() && !endAt.IsZero() && endAt.Before(startedAt) {
+			// Skip already-completed historical Workloads replayed from informer list on
+			// startup or HA leader failover so monotonic GPU-second counters never spike.
+			return
+		}
 		usage := extractWorkloadGPUUsage(wl, r.extraGPUResources(ctx))
 		if len(usage) == 0 {
 			return
@@ -514,6 +525,11 @@ func workloadConditionTrue(wl *unstructured.Unstructured, condType string) bool 
 // SetupWithManager registers the Kueue Workload lifecycle accounting watch and
 // Workspace deletion cleanup so per-workspace GPU-second series never leak (BUG-06).
 func (r *WorkloadAccountingReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.mu.Lock()
+	if r.startedAt.IsZero() {
+		r.startedAt = r.now()
+	}
+	r.mu.Unlock()
 	wl := &unstructured.Unstructured{}
 	wl.SetGroupVersionKind(kueue.WorkloadGVK)
 	wsLifecycle := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
@@ -562,10 +578,12 @@ func (r *WorkloadAccountingReconciler) SetupWithManager(mgr ctrl.Manager) error 
 				if !okOld || !okNew {
 					return true
 				}
+				oldDone := workloadConditionTrue(oldObj, "Finished") || workloadConditionTrue(oldObj, "Evicted")
+				delChanged := !oldDone && (oldObj.GetDeletionTimestamp().IsZero() != newObj.GetDeletionTimestamp().IsZero())
 				return workloadConditionTrue(oldObj, "Admitted") != workloadConditionTrue(newObj, "Admitted") ||
 					workloadConditionTrue(oldObj, "Finished") != workloadConditionTrue(newObj, "Finished") ||
 					workloadConditionTrue(oldObj, "Evicted") != workloadConditionTrue(newObj, "Evicted") ||
-					oldObj.GetDeletionTimestamp().IsZero() != newObj.GetDeletionTimestamp().IsZero()
+					delChanged
 			},
 			DeleteFunc: func(e event.DeleteEvent) bool { return true },
 		})).

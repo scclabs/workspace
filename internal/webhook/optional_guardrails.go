@@ -198,6 +198,11 @@ func applyOptionalNativePodSpec(
 		if err != nil {
 			return false, err
 		}
+		if matchedIT.Spec.RDMA != nil {
+			if err := cfg.ValidateRDMAAnnotations(matchedIT.Spec.RDMA.Annotations); err != nil {
+				return false, fmt.Errorf("InstanceType %q: %w", matchedIT.Name, err)
+			}
+		}
 		if len(matchedIT.Spec.NodeSelector) > 0 {
 			if spec.NodeSelector == nil {
 				spec.NodeSelector = make(map[string]string, len(matchedIT.Spec.NodeSelector))

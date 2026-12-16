@@ -903,6 +903,20 @@ spec:
                 == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled)
                 && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled)
                 && !self.compute.spot.enabled)'
+            - message: defaultQueue 'reserved' requires an enabled reserved queue
+              rule: '(!has(oldSelf.compute) || (has(self.compute) && oldSelf.compute
+                == self.compute)) || !has(self.compute) || !has(self.compute.defaultQueue)
+                || self.compute.defaultQueue != ''reserved'' || (has(self.compute.reserved)
+                && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas)
+                && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))'
+            - message: at least one of reserved, ondemand, or spot queue must be enabled
+              rule: '(!has(oldSelf.compute) || (has(self.compute) && oldSelf.compute
+                == self.compute)) || !has(self.compute) || !((!has(self.compute.reserved)
+                || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled
+                : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas)
+                == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled)
+                && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled)
+                && !self.compute.spot.enabled)'
           status:
             description: status defines the observed state of Workspace
             properties:

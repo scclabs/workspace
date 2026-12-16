@@ -413,7 +413,7 @@ func (r *WorkspaceReconciler) loadQueueHardwareContext(
 	// BUG-11: On sharded/split workers (ShardCount > 1 or Catalog explicitly wired),
 	// never fall back to r.List(&nodes) on the cached client — that would lazily start
 	// an unstripped cluster-wide Node informer on every shard (RES-01).
-	if r.ShardCount > 1 {
+	if r.ShardCount > 1 || r.Catalog != nil {
 		return capacity.ClusterCapacityResult{}, nil, nil, nil, nil, errHardwareCatalogNotReady
 	}
 	var nodes corev1.NodeList

@@ -1309,15 +1309,31 @@ func computeConfigHashes(c *Config, rawData []byte) {
 		ResourcePool  ResourcePoolConfig
 	}{c.GPU, c.InstanceTypes, c.ResourcePool})
 	c.networkHash = hashMarshaled(struct {
-		Network    Network
-		Ingress    Ingress
-		Gateway    Gateway
-		GatewayAPI bool
-	}{c.Network, c.Ingress, c.Gateway, c.Integrations.GatewayAPI})
+		Network                 Network
+		Ingress                 Ingress
+		Gateway                 Gateway
+		GatewayAPI              bool
+		RoCEPolicyFor           string
+		ExemptNamespaceSuffixes []string
+	}{
+		c.Network,
+		c.Ingress,
+		c.Gateway,
+		c.Integrations.GatewayAPI,
+		c.EffectiveRoCEPolicyFor(),
+		c.Security.ExemptNamespaceSuffixes,
+	})
 	c.sharedResHash = hashMarshaled(struct {
-		SharedResources SharedResourcesConfig
-		CSIConfigMasks  []CSIConfigMaskRule
-	}{c.SharedResources, c.Storage.CSIConfigMasks})
+		SharedResources          SharedResourcesConfig
+		CSIConfigMasks           []CSIConfigMaskRule
+		BlockedSharedSecretNames []string
+		ReservedSecretPrefixes   []string
+	}{
+		c.SharedResources,
+		c.Storage.CSIConfigMasks,
+		c.Security.BlockedSharedSecretNames,
+		c.Security.ReservedSecretPrefixes,
+	})
 	c.defaultQuotaHash = hashMarshaled(struct {
 		DefaultQuota DefaultQuota
 		GPUResources []string

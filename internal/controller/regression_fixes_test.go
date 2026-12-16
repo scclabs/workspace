@@ -921,3 +921,122 @@ func TestTemplateNotFoundErrorType(t *testing.T) {
 		t.Fatal("unexpected zero quantity")
 	}
 }
+
+func TestCrossShardNamespaceConflictNotHijackedAndSafeFinalization(t *testing.T) {
+	s := newControllerTestScheme(t)
+	ctx := context.Background()
+
+	victimNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "payments-prod",
+			Labels: map[string]string{
+				naming.LabelWorkspace: "payments",
+				naming.LabelShard:     "0",
+			},
+		},
+	}
+	victimSA := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "wsa-payments-alice",
+			Namespace: naming.AccountsNamespace,
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelWorkspace:       "payments",
+				naming.LabelAccessNamespace: "payments-prod",
+			},
+		},
+	}
+	victimLQ := kueue.LocalQueueWithOptions(kueue.LocalQueueOptions{
+		Namespace:    "payments-prod",
+		Name:         naming.OndemandQueueName,
+		ClusterQueue: "shared-root-ondemand",
+	})
+	victimLQ.SetLabels(map[string]string{naming.LabelManagedBy: naming.ManagedBy})
+	attackerWS := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "attacker"},
+		Spec: v1.WorkspaceSpec{
+			Namespace:              "payments-prod",
+			AdoptExistingNamespace: false,
+		},
+	}
+
+	// Simulate shard-filtered cached client where Get(Namespace/payments-prod) returns NotFound
+	// while APIReader sees the real cluster Namespace.
+	fullClient := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.Workspace{}).
+		WithObjects(victimNS, victimSA, victimLQ, attackerWS).
+		Build()
+	shardedCacheClient := interceptor.NewClient(fullClient, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isNS := obj.(*corev1.Namespace); isNS && key.Name == "payments-prod" {
+				return apierrors.NewNotFound(corev1.Resource("namespaces"), key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	r := &WorkspaceReconciler{
+		Client:    shardedCacheClient,
+		APIReader: fullClient,
+		Scheme:    s,
+		Kueue:     true,
+	}
+	// First reconcile attaches FinalizerWorkspace and hits NamespaceConflict via APIReader.
+	_, _ = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "attacker"}})
+
+	gotNS := &corev1.Namespace{}
+	if err := fullClient.Get(ctx, types.NamespacedName{Name: "payments-prod"}, gotNS); err != nil {
+		t.Fatal(err)
+	}
+	if gotNS.Labels[naming.LabelWorkspace] != "payments" {
+		t.Fatalf("victim Namespace owner hijacked: got %q, want payments", gotNS.Labels[naming.LabelWorkspace])
+	}
+
+	// Now delete attacker Workspace: victim's LocalQueue and ServiceAccount MUST NOT be deleted!
+	if err := fullClient.Delete(ctx, attackerWS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "attacker"}}); err != nil {
+		t.Fatalf("reconcile attacker deletion: %v", err)
+	}
+	if err := fullClient.Get(ctx, types.NamespacedName{Namespace: naming.AccountsNamespace, Name: "wsa-payments-alice"}, &corev1.ServiceAccount{}); err != nil {
+		t.Fatalf("victim ServiceAccount was destroyed during conflicting Workspace deletion: %v", err)
+	}
+	checkLQ := &unstructured.Unstructured{}
+	checkLQ.SetGroupVersionKind(kueue.LocalQueueGVK)
+	if err := fullClient.Get(ctx, types.NamespacedName{Namespace: "payments-prod", Name: naming.OndemandQueueName}, checkLQ); err != nil {
+		t.Fatalf("victim LocalQueue was destroyed during conflicting Workspace deletion: %v", err)
+	}
+}
+
+func TestOrphanedRegistryFinalizerClearedWhenAsyncRegistryDisabled(t *testing.T) {
+	s := newControllerTestScheme(t)
+	ctx := context.Background()
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "ws-orphan-reg",
+			Finalizers: []string{naming.FinalizerWorkspace, naming.FinalizerWorkspaceRegistry},
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&v1.Workspace{}).WithObjects(ws).Build()
+	if err := cl.Delete(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	r := &WorkspaceReconciler{
+		Client:               cl,
+		APIReader:            cl,
+		Scheme:               s,
+		RegistryAsyncEnabled: false,
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "ws-orphan-reg"}})
+	if err != nil {
+		t.Fatalf("Reconcile deletion with orphaned registry finalizer: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("expected immediate finalization without requeue deadlock, got %+v", res)
+	}
+	if getErr := cl.Get(ctx, types.NamespacedName{Name: "ws-orphan-reg"}, &v1.Workspace{}); !apierrors.IsNotFound(getErr) {
+		t.Fatalf("expected Workspace to finish deletion, got err=%v", getErr)
+	}
+}

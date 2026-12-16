@@ -65,7 +65,7 @@ type SubjectRecord struct {
 	CreatedAt            time.Time
 }
 
-func (c *Client) tenantSALabels(scope, workspace, targetNS, role string) map[string]string {
+func (c *Client) tenantSALabels(_, workspace, targetNS, role string) map[string]string {
 	lbls := map[string]string{
 		naming.LabelManagedBy:       naming.ManagedBy,
 		naming.LabelIdentityTier:    naming.IdentityTierTenant,
@@ -74,8 +74,6 @@ func (c *Client) tenantSALabels(scope, workspace, targetNS, role string) map[str
 	}
 	if workspace != "" {
 		lbls[naming.LabelWorkspace] = workspace
-	} else if scope != "" {
-		lbls[naming.LabelWorkspace] = scope
 	}
 	return lbls
 }
