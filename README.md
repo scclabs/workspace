@@ -13,7 +13,7 @@
 
 设计原则：
 
-- **核心零外部耦合，外部与兄弟集成按需启用（`integrations.*`）**：默认 `helm template` 渲染 **0 硬编码**任何兄弟项目（`imgbuild`、`observability`、`devbox`、`overlayNRI`、`juicefsMask`、`gatewayAPI`）或第三方 AI 算子/CNI（`spiderpool`、`cilium`、`multus`、`kubeflow`、`ray`、`jobset`、`lws`、`agents`）；所有租户角色均采用 Kubernetes `ClusterRole` `aggregationRule` 架构；`pkg/` 公开契约层零反向导入 `internal/`。可选 Harbor 镜像仓采用独立异步 `WorkspaceRegistryReconciler`（默认关闭）。内部全栈生态部署可通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加完整保护前缀、保留 Secret 与集成开关。
+- **核心零外部耦合，外部与兄弟集成按需启用（`integrations.*`）**：默认 `helm template` 渲染 **0 硬编码**任何兄弟项目（`imgbuild`、`observability`、`devbox`、`training`、`overlayNRI`、`juicefsMask`、`gatewayAPI`）或第三方 AI 算子/CNI（`spiderpool`、`cilium`、`multus`、`kubeflow`、`ray`、`jobset`、`lws`、`agents`）；所有租户角色均采用 Kubernetes `ClusterRole` `aggregationRule` 架构；`pkg/` 公开契约层零反向导入 `internal/`。可选 Harbor 镜像仓采用独立异步 `WorkspaceRegistryReconciler`（默认关闭）。内部全栈生态部署可通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加完整保护前缀、保留 Secret 与集成开关。
 - **计算配额由 Kueue 托管**（`kueue.enabled=true`，集群缺失 Kueue `v1beta2` 时运行时自动跳过），支持共享弹性队列（默认 `sharedElasticClusterQueue: true`）、分级部门 Cohort、Fair Sharing、`Hold`/`HoldAndDrain` 暂停、工作负载最大执行时长与拓扑感知调度（TAS）；4 个标准 `PriorityClass`（`ws-serving`/`ws-interactive`/`ws-batch`/`ws-spot`）由 Helm 静态渲染（`priorityClasses.enabled=true`），不依赖 `resourcePool` 控制器开关；无 Kueue / 无 `ResourcePool` 的通用 Kubernetes 场景可直接设置 `kueue.enabled=false`、`resourcePool.enabled=false`。
 - **三层正交队列与潮汐集群零感知分层**：`Workspace.spec.compute` 提供 `reserved`（预付费包，`borrowingLimit=0` 绝不超支）、`ondemand`（后付费按量弹性，`nominalQuota=0`）与 `spot`（后付费抢占式，平台默认关闭按需开启）三层独立队列；`defaultQueue` 未显式指定时按 `reserved -> ondemand -> spot` 自动回退。
 - **纵深零信任准入与万级规模三分架构**：Webhook 基于本地投影缓存 + SIEVE/`singleflight` 实现微秒级零 APIServer GET 准入，全部 VAP 与 Webhook 均加固删除中对象保护（仅放行纯 Finalizer 无变更清理）；支持 `global` / `workspace-shard` / `webhook`（专属最小权限只读 SA + HPA）三分控制面、1/S 服务端分片缓存、`ClusterTopologyIndex` 零 DeepCopy 索引与 `compact`/`summary`/`full` 三档 Prometheus 指标基数。
@@ -31,7 +31,7 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --namespace workspace-system --create-namespace \
   --set webhook.enabled=true --set certManager.enabled=true
 
-# 内部 SCCLabs 全栈生态部署（叠加 sibling preset：imgbuild / observability / devbox / spiderpool）
+# 内部 SCCLabs 全栈生态部署（叠加 sibling preset：imgbuild / observability / devbox / training / spiderpool）
 helm upgrade --install workspace ./charts/workspace \
   --namespace workspace-system --create-namespace \
   -f charts/workspace/presets/scclabs-ecosystem-values.yaml \

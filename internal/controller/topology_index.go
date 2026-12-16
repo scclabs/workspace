@@ -56,6 +56,8 @@ type compiledPoolView struct {
 // the cluster-global control plane (PERF-04).
 type ClusterTopologyIndex struct {
 	mu                    sync.RWMutex
+	nodeSynced            func() bool
+	wsSynced              func() bool
 	nodes                 map[string]*ImmutableNodeView
 	pools                 map[string]*compiledPoolView
 	nodeToPools           map[string][]string
@@ -85,7 +87,7 @@ func (idx *ClusterTopologyIndex) AttachToManager(ctx context.Context, mgr ctrl.M
 	if err != nil {
 		return fmt.Errorf("get node informer for topology index: %w", err)
 	}
-	if _, err := nodeInf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+	nodeReg, err := nodeInf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if n := extractNodeFromEvent(obj); n != nil {
 				idx.UpsertNode(n)
@@ -101,9 +103,13 @@ func (idx *ClusterTopologyIndex) AttachToManager(ctx context.Context, mgr ctrl.M
 				idx.DeleteNode(n.Name)
 			}
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("register node topology handler: %w", err)
 	}
+	idx.mu.Lock()
+	idx.nodeSynced = nodeReg.HasSynced
+	idx.mu.Unlock()
 
 	poolInf, err := mgr.GetCache().GetInformer(ctx, &v1.ResourcePool{})
 	if err != nil {
@@ -133,7 +139,7 @@ func (idx *ClusterTopologyIndex) AttachToManager(ctx context.Context, mgr ctrl.M
 	if err != nil {
 		return fmt.Errorf("get workspace informer for topology index: %w", err)
 	}
-	if _, err := wsInf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+	wsReg, err := wsInf.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			if ws := extractWorkspaceFromEvent(obj); ws != nil {
 				idx.UpsertWorkspace(ws)
@@ -149,9 +155,13 @@ func (idx *ClusterTopologyIndex) AttachToManager(ctx context.Context, mgr ctrl.M
 				idx.DeleteWorkspace(ws.Name)
 			}
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("register workspace topology handler: %w", err)
 	}
+	idx.mu.Lock()
+	idx.wsSynced = wsReg.HasSynced
+	idx.mu.Unlock()
 	return nil
 }
 
@@ -434,15 +444,27 @@ func (idx *ClusterTopologyIndex) RelevantNodesForPool(poolName string) []*Immuta
 	return out
 }
 
-// HasPool reports whether poolName has been indexed yet.
+// HasPool reports whether poolName has been indexed and initial Node events have synced.
 func (idx *ClusterTopologyIndex) HasPool(poolName string) bool {
 	if idx == nil || poolName == "" {
 		return false
 	}
 	idx.mu.RLock()
+	synced := idx.nodeSynced == nil || idx.nodeSynced()
 	_, ok := idx.pools[poolName]
 	idx.mu.RUnlock()
-	return ok
+	return synced && ok
+}
+
+// HasSyncedWorkspaces reports whether initial Workspace events have synced into the index.
+func (idx *ClusterTopologyIndex) HasSyncedWorkspaces() bool {
+	if idx == nil {
+		return false
+	}
+	idx.mu.RLock()
+	synced := idx.wsSynced == nil || idx.wsSynced()
+	idx.mu.RUnlock()
+	return synced
 }
 
 // FamilyHasGuaranteedGPUs reports in O(1) whether at least one active Workspace

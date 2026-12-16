@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -148,6 +149,7 @@ type WorkloadAccountingReconciler struct {
 	Now                     func() time.Time
 
 	mu                sync.Mutex
+	leaderAware       bool
 	startedAt         time.Time
 	active            map[string]activeWorkloadSession
 	recorded          dedupRing
@@ -215,6 +217,7 @@ func (r *WorkloadAccountingReconciler) now() time.Time {
 // Reconcile tracks a Kueue Workload's admitted GPU allocation and records exact
 // GPU-seconds when the workload finishes, is evicted, or is deleted.
 func (r *WorkloadAccountingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	r.ensureLeaderStartedAt()
 	key := req.String()
 	wl := &unstructured.Unstructured{}
 	wl.SetGroupVersionKind(kueue.WorkloadGVK)
@@ -522,14 +525,28 @@ func workloadConditionTrue(wl *unstructured.Unstructured, condType string) bool 
 	return false
 }
 
+func (r *WorkloadAccountingReconciler) ensureLeaderStartedAt() {
+	r.mu.Lock()
+	if r.startedAt.IsZero() && r.leaderAware {
+		r.startedAt = r.now()
+	}
+	r.mu.Unlock()
+}
+
 // SetupWithManager registers the Kueue Workload lifecycle accounting watch and
 // Workspace deletion cleanup so per-workspace GPU-second series never leak (BUG-06).
 func (r *WorkloadAccountingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.mu.Lock()
-	if r.startedAt.IsZero() {
-		r.startedAt = r.now()
-	}
+	r.leaderAware = true
 	r.mu.Unlock()
+	// Record startedAt upon leader election (not SetupWithManager) so standby HA
+	// replicas promoted hours later skip historical already-finished Workloads.
+	if err := mgr.Add(manager.RunnableFunc(func(context.Context) error {
+		r.ensureLeaderStartedAt()
+		return nil
+	})); err != nil {
+		return err
+	}
 	wl := &unstructured.Unstructured{}
 	wl.SetGroupVersionKind(kueue.WorkloadGVK)
 	wsLifecycle := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {

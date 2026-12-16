@@ -54,32 +54,47 @@ var kueueCoreCacheKinds = []schema.GroupVersionKind{
 //   - Transport / 5xx / 429 / 403 errors during startup preflight: returned as an error by
 //     PreflightOptionalAPIDiscovery so the manager fails fast instead of permanently caching
 //     false across the pod lifetime.
+var defaultOptionalAPIGroupVersions = []string{
+	"cilium.io/v2",
+	"k8s.cni.cncf.io/v1beta1",
+	"gateway.networking.k8s.io/v1beta1",
+	kueue.GroupVersion.String(),
+}
+
 func OptionalAPIDiscovery(cfg *rest.Config) (func(schema.GroupVersionKind) bool, error) {
+	return OptionalAPIDiscoveryForGroupVersions(cfg, defaultOptionalAPIGroupVersions)
+}
+
+// OptionalAPIDiscoveryForGroupVersions probes only the supplied groupVersions
+// during startup preflight so webhook-only or modular controller processes avoid
+// unnecessary discovery round-trips on disabled optional API groups.
+func OptionalAPIDiscoveryForGroupVersions(cfg *rest.Config, groupVersions []string) (func(schema.GroupVersionKind) bool, error) {
 	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return newOptionalAPIDiscoveryFromClient(dc)
+	return newOptionalAPIDiscoveryFromClient(dc, groupVersions)
 }
 
-func newOptionalAPIDiscoveryFromClient(dc discovery.DiscoveryInterface) (func(schema.GroupVersionKind) bool, error) {
+func newOptionalAPIDiscoveryFromClient(dc discovery.DiscoveryInterface, groupVersions []string) (func(schema.GroupVersionKind) bool, error) {
 	var (
-		mu      sync.Mutex
-		answers = map[schema.GroupVersionKind]bool{}
+		mu        sync.Mutex
+		answers   = map[schema.GroupVersionKind]bool{}
+		probedGVs = make(map[string]bool, len(groupVersions))
 	)
-	for _, gv := range []string{
-		"cilium.io/v2",
-		"k8s.cni.cncf.io/v1beta1",
-		"gateway.networking.k8s.io/v1beta1",
-		kueue.GroupVersion.String(),
-	} {
+	for _, gv := range groupVersions {
+		if gv == "" || probedGVs[gv] {
+			continue
+		}
 		list, err := dc.ServerResourcesForGroupVersion(gv)
 		if err != nil {
 			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				probedGVs[gv] = true
 				continue
 			}
 			return nil, err
 		}
+		probedGVs[gv] = true
 		if list == nil {
 			continue
 		}
@@ -98,6 +113,10 @@ func newOptionalAPIDiscoveryFromClient(dc discovery.DiscoveryInterface) (func(sc
 		defer mu.Unlock()
 		if served, ok := answers[gvk]; ok {
 			return served
+		}
+		if probedGVs[gvk.GroupVersion().String()] {
+			answers[gvk] = false
+			return false
 		}
 		served, _ := discoverKindServed(dc, gvk)
 		answers[gvk] = served

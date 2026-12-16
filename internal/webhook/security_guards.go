@@ -1250,9 +1250,9 @@ func (r *csiVolumeResolver) matchVolume(ctx context.Context, v *corev1.Volume) (
 		if tmpl.Spec.VolumeName != "" {
 			return r.matchBoundStaticPV(ctx, v.Name, v.Name, tmpl.Spec.VolumeName)
 		}
-		if tmpl.Spec.StorageClassName != nil && strings.TrimSpace(*tmpl.Spec.StorageClassName) == "" {
+		if r.pvcNeedsStaticPVFallback(tmpl.Spec.StorageClassName) {
 			return platform.CSIConfigMaskRule{}, false, fmt.Errorf(
-				"volume %q: generic ephemeral volume with empty storageClassName cannot be verified for CSI config masking",
+				"volume %q: generic ephemeral volume has no verifiable StorageClass for CSI config masking",
 				v.Name,
 			)
 		}

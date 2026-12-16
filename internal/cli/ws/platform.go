@@ -178,6 +178,9 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 		if colErr := checkNameCollision(existing, opts.Subject); colErr != nil {
 			return colErr
 		}
+		if existing.Annotations[naming.AnnotationSuspended] == valueTrue {
+			return fmt.Errorf("platform account %s/%s is suspended; run 'kubectl ws platform resume' to restore access", s.ManagersNS, saName)
+		}
 		if opts.Description != "" && existing.Annotations[naming.AnnotationDescription] != opts.Description {
 			updated := existing.DeepCopy()
 			if updated.Annotations == nil {
@@ -266,6 +269,24 @@ func (s *Service) ensurePlatformBindings(ctx context.Context, saName string) err
 	}
 	if err := s.ensurePlatformIssuerRoleBinding(ctx, rb); err != nil {
 		return fmt.Errorf("ensure RoleBinding %s/%s: %w", rb.Namespace, rb.Name, err)
+	}
+	if platformNS := s.platformNS(); platformNS != "" {
+		cfgRB := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      naming.BoundedName(saName + "-config-reader"),
+				Namespace: platformNS,
+				Labels:    platformLabels(),
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "Role",
+				Name:     "workspace-platform-config-reader",
+			},
+			Subjects: subject,
+		}
+		if err := s.ensurePlatformIssuerRoleBinding(ctx, cfgRB); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("ensure RoleBinding %s/%s: %w", cfgRB.Namespace, cfgRB.Name, err)
+		}
 	}
 	return nil
 }
@@ -557,6 +578,18 @@ func (s *Service) deletePlatformBindings(ctx context.Context, saName string) err
 		}
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("get RoleBinding %s/%s: %w", s.AccountsNS, rbName, err)
+	}
+	if platformNS := s.platformNS(); platformNS != "" {
+		cfgRBName := naming.BoundedName(saName + "-config-reader")
+		if existing, err := s.Clients.Kube.RbacV1().RoleBindings(platformNS).Get(ctx, cfgRBName, metav1.GetOptions{}); err == nil {
+			if existing.Labels[naming.LabelManagedBy] == naming.ManagedBy {
+				if delErr := s.Clients.Kube.RbacV1().RoleBindings(platformNS).Delete(ctx, cfgRBName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+					return fmt.Errorf("delete RoleBinding %s/%s: %w", platformNS, cfgRBName, delErr)
+				}
+			}
+		} else if !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+			return fmt.Errorf("get RoleBinding %s/%s: %w", platformNS, cfgRBName, err)
+		}
 	}
 	return nil
 }

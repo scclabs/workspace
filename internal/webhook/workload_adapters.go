@@ -53,14 +53,17 @@ type genericPodTemplate[S any] struct {
 // either a pre-decoded PodSpec (single-pass known-kind extraction), lightweight
 // tolerations (oldObject UPDATE extraction), or raw JSON (unknown-kind fallback).
 type extractedTemplate struct {
-	path        string
-	jsonPtr     string
-	hasMetadata bool
-	labels      map[string]string
-	annotations map[string]string
-	specRaw     json.RawMessage
-	podSpec     *corev1.PodSpec
-	tolerations []corev1.Toleration
+	path              string
+	jsonPtr           string
+	hasMetadata       bool
+	labels            map[string]string
+	annotations       map[string]string
+	parentMetaPath    string
+	parentLabels      map[string]string
+	parentAnnotations map[string]string
+	specRaw           json.RawMessage
+	podSpec           *corev1.PodSpec
+	tolerations       []corev1.Toleration
 }
 
 func buildExtractedTemplate[S any](dotPath, jsonPtr string, t genericPodTemplate[S]) (extractedTemplate, bool) {
@@ -403,7 +406,8 @@ func extractJobSetTemplates[S any](specRaw json.RawMessage) ([]extractedTemplate
 	var spec struct {
 		ReplicatedJobs []struct {
 			Template struct {
-				Spec struct {
+				Metadata *rawTemplateMeta `json:"metadata,omitempty"`
+				Spec     struct {
 					Template genericPodTemplate[S] `json:"template"`
 				} `json:"spec"`
 			} `json:"template"`
@@ -418,11 +422,22 @@ func extractJobSetTemplates[S any](specRaw json.RawMessage) ([]extractedTemplate
 	out := make([]extractedTemplate, 0, len(spec.ReplicatedJobs))
 	for i := range spec.ReplicatedJobs {
 		idx := strconv.Itoa(i)
-		if entry, ok := buildExtractedTemplate(
-			"spec.replicatedJobs["+idx+"].template.spec.template",
+		jobMetaPath := "spec.replicatedJobs[" + idx + "].template"
+		entry, ok := buildExtractedTemplate(
+			jobMetaPath+".spec.template",
 			"/spec/replicatedJobs/"+idx+"/template/spec/template",
 			spec.ReplicatedJobs[i].Template.Spec.Template,
-		); ok {
+		)
+		if rjMeta := spec.ReplicatedJobs[i].Template.Metadata; rjMeta != nil {
+			if !ok {
+				entry = extractedTemplate{path: jobMetaPath + ".spec.template"}
+				ok = true
+			}
+			entry.parentMetaPath = jobMetaPath
+			entry.parentLabels = rjMeta.Labels
+			entry.parentAnnotations = rjMeta.Annotations
+		}
+		if ok {
 			out = append(out, entry)
 		}
 	}
@@ -438,7 +453,8 @@ func extractTrainingRuntimeTemplates[S any](specRaw json.RawMessage) ([]extracte
 			Spec struct {
 				ReplicatedJobs []struct {
 					Template struct {
-						Spec struct {
+						Metadata *rawTemplateMeta `json:"metadata,omitempty"`
+						Spec     struct {
 							Template genericPodTemplate[S] `json:"template"`
 						} `json:"spec"`
 					} `json:"template"`
@@ -456,11 +472,22 @@ func extractTrainingRuntimeTemplates[S any](specRaw json.RawMessage) ([]extracte
 	out := make([]extractedTemplate, 0, len(rjs))
 	for i := range rjs {
 		idx := strconv.Itoa(i)
-		if entry, ok := buildExtractedTemplate(
-			"spec.template.spec.replicatedJobs["+idx+"].template.spec.template",
+		jobMetaPath := "spec.template.spec.replicatedJobs[" + idx + "].template"
+		entry, ok := buildExtractedTemplate(
+			jobMetaPath+".spec.template",
 			"/spec/template/spec/replicatedJobs/"+idx+"/template/spec/template",
 			rjs[i].Template.Spec.Template,
-		); ok {
+		)
+		if rjMeta := rjs[i].Template.Metadata; rjMeta != nil {
+			if !ok {
+				entry = extractedTemplate{path: jobMetaPath + ".spec.template"}
+				ok = true
+			}
+			entry.parentMetaPath = jobMetaPath
+			entry.parentLabels = rjMeta.Labels
+			entry.parentAnnotations = rjMeta.Annotations
+		}
+		if ok {
 			out = append(out, entry)
 		}
 	}
@@ -587,7 +614,7 @@ func validateMultinodeRDMAFromEnvelope(env *workloadEnvelope, cfg *platform.Conf
 			return fmt.Errorf("decode %s spec for RDMA check: %w", env.Kind, err)
 		}
 	}
-	root := map[string]any{"spec": specMap}
+	root := map[string]any{metaKeySpec: specMap}
 	if a.countRDMAPods(root, env.Metadata.Labels, env.Metadata.Annotations) >= 2 {
 		return nil
 	}
@@ -615,7 +642,7 @@ func mapTemplateHasRDMA(tmpl map[string]any, topLabels, topAnns map[string]strin
 		return err == nil && on
 	}
 	on, err := resolveTemplateRDMA(
-		stringMapAt(tmpl, "metadata", "labels"),
+		stringMapAt(tmpl, metaKeyMetadata, metaKeyLabels),
 		stringMapAt(tmpl, "metadata", "annotations"),
 		topLabels, topAnns,
 	)
@@ -784,19 +811,33 @@ func jobSetRDMAPods(root map[string]any, topLabels, topAnns map[string]string) i
 		if !ok {
 			continue
 		}
-		tmpl, _, _ := unstructured.NestedMap(rj, "template", "spec", "template")
-		if !mapTemplateHasRDMA(tmpl, topLabels, topAnns) {
+		rjTopLabels := mergeStringMaps(topLabels, stringMapAt(rj, "template", metaKeyMetadata, metaKeyLabels))
+		rjTopAnns := mergeStringMaps(topAnns, stringMapAt(rj, "template", metaKeyMetadata, metaKeyAnnotations))
+		tmpl, _, _ := unstructured.NestedMap(rj, "template", metaKeySpec, "template")
+		if !mapTemplateHasRDMA(tmpl, rjTopLabels, rjTopAnns) {
 			continue
 		}
 		replicas, hasRep := nestedInt64(rj, "replicas")
-		par, hasPar := nestedInt64(rj, "template", "spec", "parallelism")
+		par, hasPar := nestedInt64(rj, "template", metaKeySpec, "parallelism")
 		effPar := defaultOneIfOmitted(par, hasPar)
-		if comp, hasComp := nestedInt64(rj, "template", "spec", "completions"); hasComp {
+		if comp, hasComp := nestedInt64(rj, "template", metaKeySpec, "completions"); hasComp {
 			effPar = min(effPar, max(comp, int64(0)))
 		}
 		total += defaultOneIfOmitted(replicas, hasRep) * effPar
 	}
 	return total
+}
+
+func mergeStringMaps(base, overlay map[string]string) map[string]string {
+	if len(overlay) == 0 {
+		return base
+	}
+	merged := maps.Clone(base)
+	if merged == nil {
+		merged = make(map[string]string, len(overlay))
+	}
+	maps.Copy(merged, overlay)
+	return merged
 }
 
 func replicaSpecRDMAPods(root map[string]any, topLabels, topAnns map[string]string, path ...string) int64 {

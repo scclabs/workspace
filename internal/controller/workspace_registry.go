@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -717,13 +718,13 @@ func (r *WorkspaceRegistryReconciler) reconcileHarborRegistry(
 	// BUG-08: commit the new ActiveRobot/PrevRobot/LastRotatedNonce state to
 	// controller-only Status BEFORE retiring any superseded older robot or
 	// patching ServiceAccount/default so retries never double-rotate or drop active credentials.
+	// Keep Phase=Pending during this checkpoint so ConditionRegistry=True/Ready is never
+	// published before ServiceAccount/default attachment succeeds.
 	if pullRes.supersededPrevID > 0 || pullRes.rotated {
-		pendingCond := &metav1.Condition{
-			Type: v1.ConditionRegistry, Status: metav1.ConditionTrue,
-			Reason: reasonApplied, Message: fmt.Sprintf("harbor project %s is ready", proj.Name),
-			ObservedGeneration: ws.Generation,
-		}
-		if err := r.patchRegistryStatus(ctx, ws.Name, nextStatus, pendingCond); err != nil {
+		checkpointStatus := nextStatus.DeepCopy()
+		checkpointStatus.Phase = registryPhasePending
+		checkpointStatus.Message = fmt.Sprintf("finalizing pull secret %s in Namespace %s", secretName, ns)
+		if err := r.patchRegistryStatus(ctx, ws.Name, checkpointStatus, nil); err != nil {
 			return false, 0, nil, nil, err
 		}
 		if pullRes.supersededPrevID > 0 {
@@ -875,15 +876,14 @@ func steadyStateStatusEligible(
 }
 
 func (r *WorkspaceRegistryReconciler) steadyStateSecretAndSAValid(
-	ctx context.Context, wsName, ns, secretName string, wantLabels map[string]string, attachDefault bool,
+	ctx context.Context, wsName, ns, secretName, activeRobotName string, wantLabels map[string]string, attachDefault bool,
 ) bool {
 	sec, exists, err := r.getPullSecret(ctx, types.NamespacedName{Namespace: ns, Name: secretName})
 	if err != nil || !exists {
 		return false
 	}
 	if !isManagedRegistryPullSecret(sec, wsName, secretName, r.adoptLegacySecret()) ||
-		sec.Type != corev1.SecretTypeDockerConfigJson ||
-		len(sec.Data[corev1.DockerConfigJsonKey]) == 0 ||
+		!pullSecretPayloadValid(sec, r.Harbor.RegistryHost(), activeRobotName) ||
 		needsLegacyPullSecretMigration(sec, wantLabels) {
 		return false
 	}
@@ -932,7 +932,7 @@ func (r *WorkspaceRegistryReconciler) trySteadyStateFastPath(
 	if prev.ActiveRobotExpiresAt.Sub(now) <= rotateWindow {
 		return 0, false
 	}
-	if !r.steadyStateSecretAndSAValid(ctx, ws.Name, ns, secretName, wantLabels, attachDefault) {
+	if !r.steadyStateSecretAndSAValid(ctx, ws.Name, ns, secretName, prev.ActiveRobotName, wantLabels, attachDefault) {
 		return 0, false
 	}
 	var retireDelay time.Duration
@@ -1054,7 +1054,7 @@ func (r *WorkspaceRegistryReconciler) reconcilePullSecretAndRobots(
 	}
 
 	actualTTL := r.getObservedRobotTTL(ws.Name, res.activeID)
-	if !needsPullSecretProvision(exists, cur, forceRotate, res, robotPrefix, now, actualTTL, cfg, ws.Name) {
+	if !needsPullSecretProvision(exists, cur, forceRotate, res, r.Harbor.RegistryHost(), robotPrefix, now, actualTTL, cfg, ws.Name) {
 		if needsLegacyPullSecretMigration(cur, labels) {
 			adoptedAnns := robotDisplayAnnotations(res.activeSlot, res.activeName, res.activeExpiresAt)
 			if err := syncManagedPullSecret(ctx, r.Client, r.apiReader(), ws.Name, ns, secretName, r.adoptLegacySecret(), labels, adoptedAnns, cur.Data[corev1.DockerConfigJsonKey]); err != nil {
@@ -1104,14 +1104,14 @@ func needsPullSecretProvision(
 	cur *corev1.Secret,
 	forceRotate bool,
 	res pullSecretSyncResult,
+	registryHost string,
 	robotPrefix string,
 	now time.Time,
 	actualTTL time.Duration,
 	cfg harbor.Config,
 	wsName string,
 ) bool {
-	if !exists || cur == nil || cur.Type != corev1.SecretTypeDockerConfigJson ||
-		len(cur.Data[corev1.DockerConfigJsonKey]) == 0 {
+	if !exists || cur == nil || !pullSecretPayloadValid(cur, registryHost, res.activeName) {
 		return true
 	}
 	if forceRotate || res.activeID <= 0 || res.activeExpiresAt.IsZero() {
@@ -1121,6 +1121,59 @@ func needsPullSecretProvision(
 		return true
 	}
 	return res.activeExpiresAt.Sub(now) <= effectiveRotateWindowWithTTL(now, res.activeExpiresAt, actualTTL, cfg, wsName)
+}
+
+func pullSecretPayloadValid(sec *corev1.Secret, registryHost, expectedRobotName string) bool {
+	if sec == nil || sec.Type != corev1.SecretTypeDockerConfigJson {
+		return false
+	}
+	raw := sec.Data[corev1.DockerConfigJsonKey]
+	if len(raw) == 0 {
+		return false
+	}
+	var parsed struct {
+		Auths map[string]struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Auth     string `json:"auth"`
+		} `json:"auths"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Auths) == 0 {
+		return false
+	}
+	entry, ok := parsed.Auths[registryHost]
+	if !ok {
+		return false
+	}
+	user := entry.Username
+	pass := entry.Password
+	if entry.Auth != "" {
+		decoded, err := base64.StdEncoding.DecodeString(entry.Auth)
+		if err != nil {
+			return false
+		}
+		authUser, authPass, hasColon := strings.Cut(string(decoded), ":")
+		if !hasColon || authUser == "" || authPass == "" {
+			return false
+		}
+		if user == "" {
+			user = authUser
+		} else if user != authUser {
+			return false
+		}
+		if pass == "" {
+			pass = authPass
+		} else if pass != authPass {
+			return false
+		}
+	}
+	if user == "" || pass == "" {
+		return false
+	}
+	if expectedRobotName != "" && user != expectedRobotName {
+		return false
+	}
+	return true
 }
 
 func (r *WorkspaceRegistryReconciler) provisionNextRobotSlot(
@@ -1276,6 +1329,24 @@ func robotPermissionsScopedTo(perms []harbor.RobotPermission, projectName, publi
 	return true
 }
 
+func (r *WorkspaceRegistryReconciler) namespaceOwnedByWorkspace(ctx context.Context, ns, wsName string) (bool, error) {
+	if ns == "" || wsName == "" {
+		return false, nil
+	}
+	curNS := &corev1.Namespace{}
+	err := r.Get(ctx, types.NamespacedName{Name: ns}, curNS)
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		err = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, curNS)
+	}
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return curNS.Labels[naming.LabelWorkspace] == wsName, nil
+}
+
 func (r *WorkspaceRegistryReconciler) cleanupRegistryResources(ctx context.Context, ws *v1.Workspace, ns string) error {
 	secretName := r.pullSecretName()
 	// SEC-13: revoke robots tracked in Status.Registry even if the Namespace or Secret is already gone.
@@ -1283,6 +1354,16 @@ func (r *WorkspaceRegistryReconciler) cleanupRegistryResources(ctx context.Conte
 		return err
 	}
 	if ns != "" {
+		// Verify Namespace ownership before mutating Secrets or ServiceAccount/default
+		// so a conflicting Workspace pointing at another tenant's Namespace can never
+		// strip or delete another tenant's pull Secret.
+		owned, ownErr := r.namespaceOwnedByWorkspace(ctx, ns, ws.Name)
+		if ownErr != nil {
+			return ownErr
+		}
+		if !owned {
+			return nil
+		}
 		sec, exists, err := r.getPullSecret(ctx, types.NamespacedName{Namespace: ns, Name: secretName})
 		if err != nil {
 			return err
@@ -1486,6 +1567,9 @@ func isManagedRegistryPullSecret(sec *corev1.Secret, wsName, pullSecretName stri
 	if sec == nil {
 		return false
 	}
+	if sec.Labels[naming.LabelSharedResource] == valueTrue {
+		return false
+	}
 	switch sec.Labels[naming.LabelManagedBy] {
 	case naming.ManagedBy:
 		owner := sec.Labels[naming.LabelWorkspace]
@@ -1645,6 +1729,24 @@ func syncManagedPullSecret(
 	if labelsMatch && annMatch && existing.Type == corev1.SecretTypeDockerConfigJson &&
 		bytes.Equal(existing.Data[corev1.DockerConfigJsonKey], dockerCfg) {
 		return nil
+	}
+	// Secret.type is immutable in Kubernetes; delete and recreate when type drifted
+	// (e.g. Opaque -> kubernetes.io/dockerconfigjson) instead of looping on 422.
+	if existing.Type != corev1.SecretTypeDockerConfigJson {
+		if delErr := client.IgnoreNotFound(c.Delete(ctx, existing)); delErr != nil {
+			return delErr
+		}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   ns,
+				Labels:      maps.Clone(labels),
+				Annotations: maps.Clone(annotations),
+			},
+			Type: corev1.SecretTypeDockerConfigJson,
+			Data: map[string][]byte{corev1.DockerConfigJsonKey: dockerCfg},
+		}
+		return c.Create(ctx, sec)
 	}
 	updated := existing.DeepCopy()
 	if updated.Labels == nil {

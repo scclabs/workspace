@@ -170,7 +170,8 @@ var _ = Describe("Chained Webhook to VAP Consistency (Gate 17)", Ordered, func()
 		tier1Cli = clientAsUserWithGroups(tier1SAUser, []string{"vap-chain-tier1-writers", "system:serviceaccounts", "system:authenticated"})
 		tenantCli = clientAsUserWithGroups(tenantUser, []string{"system:authenticated"})
 
-		// Wait until kube-apiserver has loaded the newly created VAPs (probe adopt-scope-policy VAP message, not RBAC).
+		// Wait until kube-apiserver has loaded chainvap's adopt-scope-policy AND unloaded
+		// any stale adopt-scope-policy from earlier Ordered Describe suites (e.g. vaptest).
 		Eventually(func() bool {
 			probe := &v1.Workspace{
 				ObjectMeta: metav1.ObjectMeta{
@@ -180,12 +181,17 @@ var _ = Describe("Chained Webhook to VAP Consistency (Gate 17)", Ordered, func()
 					},
 				},
 			}
-			err := tier1Cli.Create(ctx, probe)
-			if err == nil {
-				_ = k8sClient.Delete(ctx, probe)
+			err := tier1Cli.Create(ctx, probe, client.DryRunAll)
+			if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "chainvap-workspace-adopt-scope-policy") {
 				return false
 			}
-			return apierrors.IsForbidden(err) && strings.Contains(err.Error(), "template-applied")
+			shardProbe := &v1.Workspace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "vap-chain-shard-probe",
+					Labels: map[string]string{naming.LabelShard: "0"},
+				},
+			}
+			return tier1Cli.Create(ctx, shardProbe, client.DryRunAll) == nil
 		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
 	})
 

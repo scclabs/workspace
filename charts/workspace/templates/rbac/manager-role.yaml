@@ -3,6 +3,8 @@
 {{- $split := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
 {{- $webhookOnly := eq $mode "webhook" }}
 {{- $globalOnly := and (eq $mode "global") (not $split) }}
+{{- $shardCount := include "workspace.effectiveShardCount" . | int }}
+{{- $runsShardLabeler := and (not $webhookOnly) (or $globalOnly (gt $shardCount 1)) }}
 {{- $ws := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") }}
 {{- $rp := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true") }}
 {{- $net := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true") }}
@@ -44,7 +46,7 @@ rules:
   - get
   - list
   - watch
-  {{- if or $ws $net $queue $sync $globalOnly }}
+  {{- if or $ws $net $queue $sync $runsShardLabeler }}
   - patch
   {{- end }}
   {{- if $ws }}
@@ -445,7 +447,7 @@ rules:
 {{- $crdFin = append $crdFin "resourcepools/finalizers" }}
 {{- $crdStatus = append $crdStatus "resourcepools/status" }}
 {{- end }}
-{{- if and (or $rp $quota $queue $managerNeedsWebhook $globalOnly) (not $ws) }}
+{{- if and (or $rp $quota $queue $managerNeedsWebhook $runsShardLabeler) (not $ws) }}
 # ResourcePool / Cohort projection, modular quota/queue stages, ShardRebalancer, and admission webhooks watch Workspaces.
 - apiGroups:
   - workspace.scclabs.dev
@@ -455,7 +457,7 @@ rules:
   - get
   - list
   - watch
-  {{- if $globalOnly }}
+  {{- if $runsShardLabeler }}
   - patch
   {{- end }}
 {{- if or $quota $queue }}

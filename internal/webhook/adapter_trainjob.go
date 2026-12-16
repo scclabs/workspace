@@ -462,6 +462,9 @@ func validateTrainJobOverridesAndPatches(
 		if ov.Metadata.Labels[naming.LabelNetworkRDMA] != "" || ov.Metadata.Annotations[naming.LabelNetworkRDMA] != "" {
 			return denyErr(reasonRDMAPolicy, "%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelNetworkRDMA)
 		}
+		if ov.Metadata.Labels[naming.LabelInstanceType] != "" {
+			return denyErr(reasonSecurityGuard, "%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelInstanceType)
+		}
 		if !isNonNullJSON(ov.Spec) {
 			continue
 		}
@@ -683,6 +686,8 @@ func validateRuntimePatchBoolAndStringScalars(m map[string]any, curPath string) 
 }
 
 const (
+	metaKeyMetadata    = "metadata"
+	metaKeySpec        = "spec"
 	metaKeyLabels      = "labels"
 	metaKeyAnnotations = "annotations"
 )
@@ -722,6 +727,9 @@ func validateRuntimePatchMetaMaps(
 			}
 			if k == naming.LabelNetworkRDMA {
 				return denyErr(reasonRDMAPolicy, "%s on TrainJob must be set on top-level metadata, not spec.runtimePatches", naming.LabelNetworkRDMA)
+			}
+			if metaField == metaKeyLabels && k == naming.LabelInstanceType {
+				return denyErr(reasonSecurityGuard, "%s on TrainJob must be set on top-level metadata, not spec.runtimePatches", naming.LabelInstanceType)
 			}
 			if sv, ok := v.(string); ok {
 				strMap[k] = sv

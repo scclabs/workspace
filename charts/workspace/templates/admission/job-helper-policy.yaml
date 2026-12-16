@@ -336,19 +336,29 @@ spec:
       !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.accountsNamespace" . }}:') &&
       !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.managersNamespace" . }}:')
   {{- end }}
+  - name: specUnchanged
+    expression: >-
+      variables.isUpdate &&
+      ((!has(dyn(object).spec) && !has(dyn(oldObject).spec)) ||
+       (has(dyn(object).spec) && has(dyn(oldObject).spec) && dyn(object).spec == dyn(oldObject).spec))
   - name: podTemplates
     expression: >-
+      !has(dyn(object).spec) ? [] : (
       {{- if $jobset }}
       (object.kind == 'JobSet' && has(dyn(object).spec.replicatedJobs)
         ? dyn(object).spec.replicatedJobs.map(rj,
-            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({}))
+            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({})) +
+          dyn(object).spec.replicatedJobs.map(rj,
+            has(rj.template) ? rj.template : dyn({}))
         : []) +
       {{- end }}
       {{- if $kubeflow }}
       (object.kind == 'TrainJob' && has(dyn(object).spec.podTemplateOverrides) ? dyn(object).spec.podTemplateOverrides : []) +
       (object.kind == 'TrainingRuntime' && has(dyn(object).spec.template) && has(dyn(object).spec.template.spec) && has(dyn(object).spec.template.spec.replicatedJobs)
         ? dyn(object).spec.template.spec.replicatedJobs.map(rj,
-            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({}))
+            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({})) +
+          dyn(object).spec.template.spec.replicatedJobs.map(rj,
+            has(rj.template) ? rj.template : dyn({}))
         : []) +
       (object.kind == 'PyTorchJob' && has(dyn(object).spec.pytorchReplicaSpecs)
         ? dyn(object).spec.pytorchReplicaSpecs.map(r, has(dyn(object).spec.pytorchReplicaSpecs[r].template) ? dyn(object).spec.pytorchReplicaSpecs[r].template : dyn({}))
@@ -391,17 +401,77 @@ spec:
       {{- if $agents }}
       (object.kind in ['Sandbox', 'SandboxTemplate'] && has(dyn(object).spec.podTemplate) ? [dyn(object).spec.podTemplate] : []) +
       {{- end }}
-      []
+      [])
+  - name: oldPodTemplates
+    expression: >-
+      !variables.isUpdate || !has(dyn(oldObject).spec) ? [] : (
+      {{- if $jobset }}
+      (oldObject.kind == 'JobSet' && has(dyn(oldObject).spec.replicatedJobs)
+        ? dyn(oldObject).spec.replicatedJobs.map(rj,
+            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({}))
+        : []) +
+      {{- end }}
+      {{- if $kubeflow }}
+      (oldObject.kind == 'TrainJob' && has(dyn(oldObject).spec.podTemplateOverrides) ? dyn(oldObject).spec.podTemplateOverrides : []) +
+      (oldObject.kind == 'TrainingRuntime' && has(dyn(oldObject).spec.template) && has(dyn(oldObject).spec.template.spec) && has(dyn(oldObject).spec.template.spec.replicatedJobs)
+        ? dyn(oldObject).spec.template.spec.replicatedJobs.map(rj,
+            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({}))
+        : []) +
+      (oldObject.kind == 'PyTorchJob' && has(dyn(oldObject).spec.pytorchReplicaSpecs)
+        ? dyn(oldObject).spec.pytorchReplicaSpecs.map(r, has(dyn(oldObject).spec.pytorchReplicaSpecs[r].template) ? dyn(oldObject).spec.pytorchReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (oldObject.kind == 'MPIJob' && has(dyn(oldObject).spec.mpiReplicaSpecs)
+        ? dyn(oldObject).spec.mpiReplicaSpecs.map(r, has(dyn(oldObject).spec.mpiReplicaSpecs[r].template) ? dyn(oldObject).spec.mpiReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (oldObject.kind == 'TFJob' && has(dyn(oldObject).spec.tfReplicaSpecs)
+        ? dyn(oldObject).spec.tfReplicaSpecs.map(r, has(dyn(oldObject).spec.tfReplicaSpecs[r].template) ? dyn(oldObject).spec.tfReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (oldObject.kind == 'PaddleJob' && has(dyn(oldObject).spec.paddleReplicaSpecs)
+        ? dyn(oldObject).spec.paddleReplicaSpecs.map(r, has(dyn(oldObject).spec.paddleReplicaSpecs[r].template) ? dyn(oldObject).spec.paddleReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (oldObject.kind == 'XGBoostJob' && has(dyn(oldObject).spec.xgboostReplicaSpecs)
+        ? dyn(oldObject).spec.xgboostReplicaSpecs.map(r, has(dyn(oldObject).spec.xgboostReplicaSpecs[r].template) ? dyn(oldObject).spec.xgboostReplicaSpecs[r].template : dyn({}))
+        : []) +
+      (oldObject.kind == 'JAXJob' && has(dyn(oldObject).spec.jaxReplicaSpecs)
+        ? dyn(oldObject).spec.jaxReplicaSpecs.map(r, has(dyn(oldObject).spec.jaxReplicaSpecs[r].template) ? dyn(oldObject).spec.jaxReplicaSpecs[r].template : dyn({}))
+        : []) +
+      {{- end }}
+      {{- if $ray }}
+      (oldObject.kind == 'RayCluster'
+        ? ((has(dyn(oldObject).spec.headGroupSpec) && has(dyn(oldObject).spec.headGroupSpec.template) ? [dyn(oldObject).spec.headGroupSpec.template] : []) +
+           (has(dyn(oldObject).spec.workerGroupSpecs) ? dyn(oldObject).spec.workerGroupSpecs.map(wg, has(wg.template) ? wg.template : dyn({})) : []))
+        : []) +
+      (oldObject.kind == 'RayJob'
+        ? ((has(dyn(oldObject).spec.submitterPodTemplate) ? [dyn(oldObject).spec.submitterPodTemplate] : []) +
+           (has(dyn(oldObject).spec.rayClusterSpec) && has(dyn(oldObject).spec.rayClusterSpec.headGroupSpec) && has(dyn(oldObject).spec.rayClusterSpec.headGroupSpec.template)
+              ? [dyn(oldObject).spec.rayClusterSpec.headGroupSpec.template] : []) +
+           (has(dyn(oldObject).spec.rayClusterSpec) && has(dyn(oldObject).spec.rayClusterSpec.workerGroupSpecs)
+              ? dyn(oldObject).spec.rayClusterSpec.workerGroupSpecs.map(wg, has(wg.template) ? wg.template : dyn({})) : []))
+        : []) +
+      {{- end }}
+      {{- if $lws }}
+      (oldObject.kind == 'LeaderWorkerSet' && has(dyn(oldObject).spec.leaderWorkerTemplate)
+        ? ((has(dyn(oldObject).spec.leaderWorkerTemplate.leaderTemplate) ? [dyn(oldObject).spec.leaderWorkerTemplate.leaderTemplate] : []) +
+           (has(dyn(oldObject).spec.leaderWorkerTemplate.workerTemplate) ? [dyn(oldObject).spec.leaderWorkerTemplate.workerTemplate] : []))
+        : []) +
+      {{- end }}
+      {{- if $agents }}
+      (oldObject.kind in ['Sandbox', 'SandboxTemplate'] && has(dyn(oldObject).spec.podTemplate) ? [dyn(oldObject).spec.podTemplate] : []) +
+      {{- end }}
+      [])
   {{- if $kubeflow }}
   - name: runtimePatchGroups
     expression: >-
-      (object.kind == 'TrainJob' && has(dyn(object).spec.runtimePatches)
+      (object.kind == 'TrainJob' && has(dyn(object).spec) && has(dyn(object).spec.runtimePatches)
         ? dyn(object).spec.runtimePatches.map(rp,
-            has(rp.trainingRuntimeSpec) && has(rp.trainingRuntimeSpec.template) && has(rp.trainingRuntimeSpec.template.spec) &&
-            has(rp.trainingRuntimeSpec.template.spec.replicatedJobs)
+            (has(rp.trainingRuntimeSpec) && has(rp.trainingRuntimeSpec.template) ? [rp.trainingRuntimeSpec.template] : []) +
+            (has(rp.trainingRuntimeSpec) && has(rp.trainingRuntimeSpec.template) && has(rp.trainingRuntimeSpec.template.spec) &&
+             has(rp.trainingRuntimeSpec.template.spec.replicatedJobs)
               ? rp.trainingRuntimeSpec.template.spec.replicatedJobs.map(rj,
-                  has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({}))
-              : [])
+                  has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) ? rj.template.spec.template : dyn({})) +
+                rp.trainingRuntimeSpec.template.spec.replicatedJobs.map(rj,
+                  has(rj.template) ? rj.template : dyn({}))
+              : []))
         : [])
   {{- end }}
   validations:
@@ -412,7 +482,7 @@ spec:
       (!has(object.metadata.labels) || object.metadata.labels.all(k,
         !(k == 'workspace.scclabs.dev/workload-role' || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         (variables.isUpdate && oldObject.metadata.?labels[?k].orValue('\x00') == object.metadata.labels[k]))) &&
-      ((variables.isUpdate && (!has(dyn(object).spec) || !has(dyn(oldObject).spec) || dyn(object).spec == dyn(oldObject).spec)) ||
+      (variables.specUnchanged ||
        (variables.podTemplates.all(pt,
         (!(has(pt.metadata) && has(pt.metadata.annotations)) ||
           pt.metadata.annotations.all(k, !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
@@ -427,7 +497,7 @@ spec:
     message: "Protected platform metadata (security.workspace.scclabs.dev/*, workspace.scclabs.dev/workload-role, CNI annotations) cannot be set on AI workload CRDs by tenant callers"
     reason: Forbidden
   - expression: >-
-      (variables.isUpdate && (!has(dyn(object).spec) || !has(dyn(oldObject).spec) || dyn(object).spec == dyn(oldObject).spec)) ||
+      variables.specUnchanged ||
       (variables.podTemplates.all(pt,
         !has(pt.spec) || !has(pt.spec.tolerations) ||
         pt.spec.tolerations.all(t,
@@ -435,8 +505,12 @@ spec:
           !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/node-warming']) &&
           (!(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')){{- if and $kueueEnabled $jobset $kubeflow }} ||
             (object.kind == 'JobSet' && variables.isSystemController && has(object.metadata.ownerReferences) &&
-             object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'TrainJob')){{- end }}))){{- if $kubeflow }} &&
-       ((variables.isUpdate && has(dyn(object).spec.runtimePatches) && has(dyn(oldObject).spec.runtimePatches) && dyn(object).spec.runtimePatches == dyn(oldObject).spec.runtimePatches) ||
+             object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'TrainJob')){{- end }} ||
+            (variables.isUpdate && variables.oldPodTemplates.exists(opt,
+              has(opt.spec) && has(opt.spec.tolerations) && opt.spec.tolerations.exists(ot, ot == t)))))){{- if $kubeflow }} &&
+       ((variables.isUpdate && has(dyn(object).spec) && has(dyn(oldObject).spec) &&
+         has(dyn(object).spec.runtimePatches) && has(dyn(oldObject).spec.runtimePatches) &&
+         dyn(object).spec.runtimePatches == dyn(oldObject).spec.runtimePatches) ||
         variables.runtimePatchGroups.all(grp, grp.all(pt,
         !has(pt.spec) || !has(pt.spec.tolerations) ||
         pt.spec.tolerations.all(t,

@@ -4,6 +4,8 @@
 package template
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 )
 
@@ -46,7 +48,11 @@ func mergeNetwork(dst, def *v1.WorkspaceNetworkSpec) *v1.WorkspaceNetworkSpec {
 	if len(dst.EgressAllowNamespaces) == 0 && len(def.EgressAllowNamespaces) > 0 {
 		dst.EgressAllowNamespaces = def.EgressAllowNamespaces
 	}
-	if dst.EgressMode == "" {
+	dstHasAllowRules := len(dst.EgressAllowCIDRs) > 0 ||
+		len(dst.EgressAllowDomains) > 0 ||
+		len(dst.EgressProfiles) > 0 ||
+		(dst.AllowKubeAPIServer != nil && *dst.AllowKubeAPIServer)
+	if dst.EgressMode == "" && (def.EgressMode != v1.EgressModeDenyAll || !dstHasAllowRules) {
 		dst.EgressMode = def.EgressMode
 	}
 	// BUG-09: Never inherit allowlist/egressProfiles/allowKubeAPIServer into a DenyAll
@@ -101,49 +107,44 @@ func mergeLimitRange(dst, def *v1.ContainerLimitRange) *v1.ContainerLimitRange {
 	if dst == nil {
 		return def
 	}
-	dst.MaxCPU = ptrOr(dst.MaxCPU, def.MaxCPU)
-	dst.MaxMemory = ptrOr(dst.MaxMemory, def.MaxMemory)
-	// BUG-09: Only inherit template defaults that satisfy ContainerLimitRange CEL
-	// ordering (defaultRequest <= default <= max) against explicit Workspace bounds.
-	if dst.DefaultCPU == nil && def.DefaultCPU != nil {
-		q := def.DefaultCPU.DeepCopy()
-		if dst.MaxCPU != nil && q.Cmp(*dst.MaxCPU) > 0 {
-			q = dst.MaxCPU.DeepCopy()
-		}
-		if dst.DefaultRequestCPU == nil || q.Cmp(*dst.DefaultRequestCPU) >= 0 {
-			dst.DefaultCPU = &q
-		}
-	}
-	if dst.DefaultMemory == nil && def.DefaultMemory != nil {
-		q := def.DefaultMemory.DeepCopy()
-		if dst.MaxMemory != nil && q.Cmp(*dst.MaxMemory) > 0 {
-			q = dst.MaxMemory.DeepCopy()
-		}
-		if dst.DefaultRequestMemory == nil || q.Cmp(*dst.DefaultRequestMemory) >= 0 {
-			dst.DefaultMemory = &q
-		}
-	}
-	if dst.DefaultRequestCPU == nil && def.DefaultRequestCPU != nil {
-		q := def.DefaultRequestCPU.DeepCopy()
-		if dst.DefaultCPU != nil && q.Cmp(*dst.DefaultCPU) > 0 {
-			q = dst.DefaultCPU.DeepCopy()
-		}
-		if dst.MaxCPU != nil && q.Cmp(*dst.MaxCPU) > 0 {
-			q = dst.MaxCPU.DeepCopy()
-		}
-		dst.DefaultRequestCPU = &q
-	}
-	if dst.DefaultRequestMemory == nil && def.DefaultRequestMemory != nil {
-		q := def.DefaultRequestMemory.DeepCopy()
-		if dst.DefaultMemory != nil && q.Cmp(*dst.DefaultMemory) > 0 {
-			q = dst.DefaultMemory.DeepCopy()
-		}
-		if dst.MaxMemory != nil && q.Cmp(*dst.MaxMemory) > 0 {
-			q = dst.MaxMemory.DeepCopy()
-		}
-		dst.DefaultRequestMemory = &q
-	}
+	mergeLimitRangeBounds(&dst.MaxCPU, &dst.DefaultCPU, &dst.DefaultRequestCPU, def.MaxCPU, def.DefaultCPU, def.DefaultRequestCPU)
+	mergeLimitRangeBounds(&dst.MaxMemory, &dst.DefaultMemory, &dst.DefaultRequestMemory, def.MaxMemory, def.DefaultMemory, def.DefaultRequestMemory)
 	return dst
+}
+
+// mergeLimitRangeBounds merges one resource dimension (CPU or memory) while preserving
+// ContainerLimitRange CEL ordering (defaultRequest <= default <= max).
+func mergeLimitRangeBounds(
+	dstMax, dstDef, dstReq **resource.Quantity,
+	defMax, defDef, defReq *resource.Quantity,
+) {
+	if *dstMax == nil && defMax != nil {
+		fits := (*dstDef == nil || defMax.Cmp(**dstDef) >= 0) &&
+			(*dstReq == nil || defMax.Cmp(**dstReq) >= 0)
+		if fits {
+			q := defMax.DeepCopy()
+			*dstMax = &q
+		}
+	}
+	if *dstDef == nil && defDef != nil {
+		q := defDef.DeepCopy()
+		if *dstMax != nil && q.Cmp(**dstMax) > 0 {
+			q = (*dstMax).DeepCopy()
+		}
+		if *dstReq == nil || q.Cmp(**dstReq) >= 0 {
+			*dstDef = &q
+		}
+	}
+	if *dstReq == nil && defReq != nil {
+		q := defReq.DeepCopy()
+		if *dstDef != nil && q.Cmp(**dstDef) > 0 {
+			q = (*dstDef).DeepCopy()
+		}
+		if *dstMax != nil && q.Cmp(**dstMax) > 0 {
+			q = (*dstMax).DeepCopy()
+		}
+		*dstReq = &q
+	}
 }
 
 func isMergedQueueEnabledForDefault(c *v1.WorkspaceComputeSpec, queue string) bool {
@@ -172,9 +173,9 @@ func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
 	if dst == nil {
 		return def
 	}
-	dst.Reserved = mergeReserved(dst.Reserved, def.Reserved)
-	dst.OnDemand = mergeElastic(dst.OnDemand, def.OnDemand)
-	dst.Spot = mergeElastic(dst.Spot, def.Spot)
+	dst.Reserved = mergeReserved(dst.Reserved, def.Reserved, dst.DefaultQueue == "reserved")
+	dst.OnDemand = mergeElastic(dst.OnDemand, def.OnDemand, dst.DefaultQueue == "ondemand")
+	dst.Spot = mergeElastic(dst.Spot, def.Spot, dst.DefaultQueue == "spot")
 	// BUG-09: Only inherit template defaultQueue when that queue is not explicitly
 	// disabled in the merged Workspace compute spec.
 	if dst.DefaultQueue == "" && def.DefaultQueue != "" && isMergedQueueEnabledForDefault(dst, def.DefaultQueue) {
@@ -199,14 +200,21 @@ func mergeCompute(dst, def *v1.WorkspaceComputeSpec) *v1.WorkspaceComputeSpec {
 	return dst
 }
 
-func mergeReserved(dst, def *v1.WorkspaceReservedQueueSpec) *v1.WorkspaceReservedQueueSpec {
+func mergeReserved(dst, def *v1.WorkspaceReservedQueueSpec, skipInheritDisabled bool) *v1.WorkspaceReservedQueueSpec {
 	if def == nil {
 		return dst
 	}
 	if dst == nil {
+		if skipInheritDisabled && def.Enabled != nil && !*def.Enabled {
+			return nil
+		}
 		return def
 	}
-	dst.Enabled = ptrOr(dst.Enabled, def.Enabled)
+	if dst.Enabled == nil && def.Enabled != nil {
+		if *def.Enabled || (!skipInheritDisabled && len(dst.Quotas) == 0) {
+			dst.Enabled = def.Enabled
+		}
+	}
 	dst.MaxExecutionTime = ptrOr(dst.MaxExecutionTime, def.MaxExecutionTime)
 	if dst.QueueingStrategy == "" {
 		dst.QueueingStrategy = def.QueueingStrategy
@@ -218,14 +226,21 @@ func mergeReserved(dst, def *v1.WorkspaceReservedQueueSpec) *v1.WorkspaceReserve
 	return dst
 }
 
-func mergeElastic(dst, def *v1.WorkspaceElasticQueueSpec) *v1.WorkspaceElasticQueueSpec {
+func mergeElastic(dst, def *v1.WorkspaceElasticQueueSpec, skipInheritDisabled bool) *v1.WorkspaceElasticQueueSpec {
 	if def == nil {
 		return dst
 	}
 	if dst == nil {
+		if skipInheritDisabled && def.Enabled != nil && !*def.Enabled {
+			return nil
+		}
 		return def
 	}
-	dst.Enabled = ptrOr(dst.Enabled, def.Enabled)
+	if dst.Enabled == nil && def.Enabled != nil {
+		if *def.Enabled || !skipInheritDisabled {
+			dst.Enabled = def.Enabled
+		}
+	}
 	if len(dst.BorrowLimitByFamily) == 0 && len(def.BorrowLimitByFamily) > 0 {
 		dst.BorrowLimitByFamily = def.BorrowLimitByFamily
 	}

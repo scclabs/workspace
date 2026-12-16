@@ -89,20 +89,26 @@ type circuitBreaker struct {
 	halfOpenInFlight    bool
 }
 
-func (cb *circuitBreaker) allow(now time.Time) bool {
+func (cb *circuitBreaker) allow(now time.Time) (allowed, halfOpen bool) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 	if cb.openUntil.IsZero() {
-		return true
+		return true, false
 	}
 	if now.Before(cb.openUntil) {
-		return false
+		return false, false
 	}
 	if cb.halfOpenInFlight {
-		return false
+		return false, false
 	}
 	cb.halfOpenInFlight = true
-	return true
+	return true, true
+}
+
+func (cb *circuitBreaker) releaseHalfOpen() {
+	cb.mu.Lock()
+	cb.halfOpenInFlight = false
+	cb.mu.Unlock()
 }
 
 func (cb *circuitBreaker) recordSuccess() {
@@ -867,9 +873,20 @@ func (c *Client) DeleteRobot(ctx context.Context, id int64) error {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (int, []byte, error) {
-	if c.cb != nil && !c.cb.allow(time.Now()) {
-		return 0, nil, ErrCircuitOpen
+	var isHalfOpen bool
+	if c.cb != nil {
+		var ok bool
+		ok, isHalfOpen = c.cb.allow(time.Now())
+		if !ok {
+			return 0, nil, ErrCircuitOpen
+		}
 	}
+	settled := false
+	defer func() {
+		if isHalfOpen && !settled && c.cb != nil {
+			c.cb.releaseHalfOpen()
+		}
+	}()
 	if c.limiter != nil {
 		if err := c.limiter.Wait(ctx); err != nil {
 			return 0, nil, err
@@ -898,12 +915,17 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (
 	if err != nil {
 		if c.cb != nil && !errors.Is(err, context.Canceled) {
 			c.cb.recordFailure(time.Now())
+			settled = true
 		}
 		return 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := readLimited(resp.Body, DefaultMaxResponseBytes)
 	if err != nil {
+		if c.cb != nil && !errors.Is(err, context.Canceled) {
+			c.cb.recordFailure(time.Now())
+			settled = true
+		}
 		// Reject oversized bodies instead of buffering partial JSON payloads.
 		return resp.StatusCode, nil, fmt.Errorf("read harbor response: %w", err)
 	}
@@ -913,6 +935,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any) (
 		} else {
 			c.cb.recordSuccess()
 		}
+		settled = true
 	}
 	return resp.StatusCode, data, nil
 }

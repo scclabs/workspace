@@ -129,7 +129,7 @@ func (r *NamespaceSyncReconciler) sweepStandaloneExpiredAccess(
 			if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
 				return 0, err
 			}
-			revokeExpiredTier2ServiceAccounts(ctx, r.Client, b.apiReader(), accountsNS, rb.Subjects)
+			revokeExpiredTier2ServiceAccounts(ctx, r.Client, b.apiReader(), accountsNS, ns.Name, "", rb.Subjects)
 			recordEventf(r.Recorder, ns, corev1.EventTypeNormal, "AccessExpired", "Expire",
 				"Removed expired tenant RoleBinding %s/%s (expired at %s)", ns.Name, rb.Name, expRaw)
 			continue
@@ -263,8 +263,10 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	nsPredicate := predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			l := e.Object.GetLabels()
+			a := e.Object.GetAnnotations()
 			return l[naming.LabelSyncShared] == valueTrue ||
-				(l[naming.LabelAccessEnabled] == valueTrue && l[naming.LabelWorkspace] == "")
+				(l[naming.LabelAccessEnabled] == valueTrue && l[naming.LabelWorkspace] == "") ||
+				(a[naming.AnnotationHasSharedResources] == valueTrue && l[naming.LabelWorkspace] == "")
 		},
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
@@ -345,7 +347,7 @@ func (r *NamespaceSyncReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // accountsNS referenced by an expired RoleBinding so their bound JWTs can no
 // longer enumerate cluster catalogs (SEC-12). Forbidden deletes are logged cleanly.
 func revokeExpiredTier2ServiceAccounts(
-	ctx context.Context, c client.Client, reader client.Reader, accountsNS string, subjects []rbacv1.Subject,
+	ctx context.Context, c client.Client, reader client.Reader, accountsNS, targetNS, wsName string, subjects []rbacv1.Subject,
 ) {
 	if c == nil || accountsNS == "" || len(subjects) == 0 {
 		return
@@ -365,6 +367,9 @@ func revokeExpiredTier2ServiceAccounts(
 			sa.Labels[naming.LabelIdentityTier] != naming.IdentityTierTenant {
 			continue
 		}
+		if !tier2ServiceAccountMatchesScope(sa, targetNS, wsName) {
+			continue
+		}
 		if err := c.Delete(ctx, sa); err != nil && !apierrors.IsNotFound(err) {
 			if apierrors.IsForbidden(err) {
 				logf.FromContext(ctx).Info("Skipping expired tenant ServiceAccount revocation without delete permission",
@@ -372,4 +377,23 @@ func revokeExpiredTier2ServiceAccounts(
 			}
 		}
 	}
+}
+
+// tier2ServiceAccountMatchesScope prevents a RoleBinding in one namespace from
+// revoking or freezing a Tier 2 ServiceAccount owned by a different tenant.
+// Legacy Workspace SAs that predate LabelAccessNamespace still match when their
+// LabelWorkspace equals wsName.
+func tier2ServiceAccountMatchesScope(sa *corev1.ServiceAccount, targetNS, wsName string) bool {
+	saNS := sa.Labels[naming.LabelAccessNamespace]
+	saWS := sa.Labels[naming.LabelWorkspace]
+	if saNS != "" && targetNS != "" && saNS != targetNS {
+		return false
+	}
+	if wsName != "" && saWS != "" && saWS != wsName {
+		return false
+	}
+	if saNS != "" && targetNS != "" {
+		return true
+	}
+	return wsName != "" && saWS == wsName
 }

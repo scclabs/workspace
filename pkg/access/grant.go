@@ -36,15 +36,16 @@ import (
 
 // GrantOptions configures creating or updating a Tier 2 tenant access grant.
 type GrantOptions struct {
-	Namespace       string
-	Workspace       string
-	Kind            string
-	Subject         string
-	ExplicitSA      string
-	Role            string
-	Description     string
-	ExpiresAt       *time.Time
-	AllowRoleChange bool
+	Namespace            string
+	Workspace            string
+	Kind                 string
+	Subject              string
+	ExplicitSA           string
+	Role                 string
+	Description          string
+	ExpiresAt            *time.Time
+	AllowRoleChange      bool
+	AllowSuspendedResume bool
 }
 
 // SubjectRecord describes one reconciled native Tier 2 access subject.
@@ -154,7 +155,7 @@ func (c *Client) Grant(ctx context.Context, opts GrantOptions) (*SubjectRecord, 
 	}
 	return c.grantServiceAccount(
 		ctx, targetNS, wsName, shard, subject, strings.TrimSpace(opts.ExplicitSA),
-		role, clusterRole, opts.Description, opts.ExpiresAt, opts.AllowRoleChange,
+		role, clusterRole, opts.Description, opts.ExpiresAt, opts.AllowRoleChange, opts.AllowSuspendedResume,
 	)
 }
 
@@ -211,7 +212,7 @@ func (c *Client) grantServiceAccount(
 	ctx context.Context,
 	targetNS, wsName, shard, subject, explicitSA, role, clusterRole, description string,
 	expiresAt *time.Time,
-	allowRoleChange bool,
+	allowRoleChange, allowSuspendedResume bool,
 ) (*SubjectRecord, error) {
 	scope := wsName
 	if scope == "" {
@@ -233,8 +234,9 @@ func (c *Client) grantServiceAccount(
 	if expiresAt != nil {
 		expStr = expiresAt.UTC().Format(time.RFC3339)
 	}
-	sa, err := c.ensureTenantServiceAccount(
-		ctx, accNS, saName, scope, targetNS, wsName, subject, role, description, expStr, allowRoleChange,
+	sa, existingSA, err := c.prepareTenantServiceAccount(
+		ctx, accNS, saName, scope, targetNS, wsName, subject, role, description, expStr,
+		allowRoleChange, allowSuspendedResume,
 	)
 	if err != nil {
 		return nil, err
@@ -268,6 +270,14 @@ func (c *Client) grantServiceAccount(
 	if err := c.ensureRoleBinding(ctx, rb, allowRoleChange); err != nil {
 		return nil, fmt.Errorf("ensure RoleBinding %s/%s: %w", targetNS, rbName, err)
 	}
+	// Sync existing SA labels/annotations ONLY AFTER ensureRoleBinding succeeds so a
+	// failed RoleBinding update never leaves ServiceAccount access-role diverged.
+	if existingSA != nil {
+		sa, err = c.syncExistingTenantSA(ctx, existingSA, accNS, wsName, targetNS, role, description, expStr)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &SubjectRecord{
 		Name:                 sa.Name,
 		Kind:                 KindServiceAccount,
@@ -284,11 +294,11 @@ func (c *Client) grantServiceAccount(
 	}, nil
 }
 
-func (c *Client) ensureTenantServiceAccount(
+func (c *Client) prepareTenantServiceAccount(
 	ctx context.Context,
 	accNS, saName, scope, targetNS, wsName, subject, role, description, expStr string,
-	allowRoleChange bool,
-) (*corev1.ServiceAccount, error) {
+	allowRoleChange, allowSuspendedResume bool,
+) (*corev1.ServiceAccount, *corev1.ServiceAccount, error) {
 	saClient := c.Kube.CoreV1().ServiceAccounts(accNS)
 	existing, err := saClient.Get(ctx, saName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -314,24 +324,26 @@ func (c *Client) ensureTenantServiceAccount(
 		}
 		sa, createErr := saClient.Create(ctx, desired, metav1.CreateOptions{})
 		if createErr != nil {
-			return nil, fmt.Errorf("create tenant ServiceAccount %s/%s: %w", accNS, saName, createErr)
+			return nil, nil, fmt.Errorf("create tenant ServiceAccount %s/%s: %w", accNS, saName, createErr)
 		}
-		return sa, nil
+		return sa, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	err = validateExistingTenantSA(
-		existing, accNS, saName, targetNS, wsName, subject, role, allowRoleChange,
+		existing, accNS, saName, targetNS, wsName, subject, role, allowRoleChange, allowSuspendedResume,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return c.syncExistingTenantSA(ctx, existing, accNS, targetNS, role, description, expStr)
+	return existing, existing, nil
 }
 
 func validateExistingTenantSA(
-	existing *corev1.ServiceAccount, accNS, saName, targetNS, wsName, subject, role string, allowRoleChange bool,
+	existing *corev1.ServiceAccount,
+	accNS, saName, targetNS, wsName, subject, role string,
+	allowRoleChange, allowSuspendedResume bool,
 ) error {
 	if !isManagedTenantSA(existing) {
 		return fmt.Errorf(
@@ -355,6 +367,12 @@ func validateExistingTenantSA(
 		return fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
 			accNS, saName, existingNS, targetNS)
 	}
+	if !allowSuspendedResume && existing.Annotations[naming.AnnotationSuspended] == valueTrue {
+		return fmt.Errorf(
+			"ServiceAccount %s/%s is suspended; run 'kubectl ws access resume' to restore access",
+			accNS, saName,
+		)
+	}
 	if existing.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
 		return fmt.Errorf(
 			"ServiceAccount %s/%s is frozen due to Workspace expiry; extend Workspace.spec.expiresAt to restore access",
@@ -370,7 +388,7 @@ func validateExistingTenantSA(
 }
 
 func (c *Client) syncExistingTenantSA(
-	ctx context.Context, existing *corev1.ServiceAccount, accNS, targetNS, role, description, expStr string,
+	ctx context.Context, existing *corev1.ServiceAccount, accNS, wsName, targetNS, role, description, expStr string,
 ) (*corev1.ServiceAccount, error) {
 	needsUpdate := false
 	updated := existing.DeepCopy()
@@ -379,6 +397,10 @@ func (c *Client) syncExistingTenantSA(
 	}
 	if updated.Labels[naming.LabelAccessNamespace] != targetNS {
 		updated.Labels[naming.LabelAccessNamespace] = targetNS
+		needsUpdate = true
+	}
+	if wsName != "" && updated.Labels[naming.LabelWorkspace] == "" {
+		updated.Labels[naming.LabelWorkspace] = wsName
 		needsUpdate = true
 	}
 	if role != "" && updated.Labels[naming.LabelAccessRole] != role {
@@ -608,11 +630,12 @@ func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]Subjec
 		naming.LabelManagedBy:    naming.ManagedBy,
 		naming.LabelIdentityTier: naming.IdentityTierTenant,
 	}
-	if workspace != "" {
-		selSet[naming.LabelWorkspace] = workspace
-	}
 	if targetNS != "" {
+		// Match by access-namespace when known so pre-adoption standalone SAs (without
+		// workspace.scclabs.dev/name) in an adopted Workspace's namespace remain visible.
 		selSet[naming.LabelAccessNamespace] = targetNS
+	} else if workspace != "" {
+		selSet[naming.LabelWorkspace] = workspace
 	}
 	sel, err := labels.ValidatedSelectorFromSet(selSet)
 	if err != nil {

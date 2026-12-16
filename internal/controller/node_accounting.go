@@ -154,6 +154,29 @@ func (s *NodeAccountingStore) ResyncPods(pods []corev1.Pod) {
 	if s == nil {
 		return
 	}
+	s.resyncMu.Lock()
+	defer s.resyncMu.Unlock()
+	s.resyncPodsLocked(pods)
+}
+
+// ResyncFromFunc acquires the exclusive resync lock before listing Pods from the
+// informer cache so concurrent Pod Add/Update/Delete events cannot be lost between
+// snapshot listing and table replacement.
+func (s *NodeAccountingStore) ResyncFromFunc(listPods func() ([]corev1.Pod, error)) error {
+	if s == nil || listPods == nil {
+		return nil
+	}
+	s.resyncMu.Lock()
+	defer s.resyncMu.Unlock()
+	pods, err := listPods()
+	if err != nil {
+		return err
+	}
+	s.resyncPodsLocked(pods)
+	return nil
+}
+
+func (s *NodeAccountingStore) resyncPodsLocked(pods []corev1.Pod) {
 	extra := s.loadExtraGPUs()
 	var nextUID [accountingShardCount]map[types.UID]podSummary
 	var nextNode [accountingShardCount]map[string]NodeAccounting
@@ -177,13 +200,11 @@ func (s *NodeAccountingStore) ResyncPods(pods []corev1.Pod) {
 		nextNode[nIdx][sum.nodeName] = acc
 		total++
 	}
-	s.resyncMu.Lock()
 	for i := range accountingShardCount {
 		s.uidBuckets[i].byUID = nextUID[i]
 		s.nodeBuckets[i].byNode = nextNode[i]
 	}
 	s.podCount.Store(total)
-	s.resyncMu.Unlock()
 }
 
 func (s *NodeAccountingStore) loadExtraGPUs() []string {

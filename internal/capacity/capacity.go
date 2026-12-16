@@ -6,6 +6,7 @@ package capacity
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -110,7 +111,23 @@ type ClusterCapacityResult struct {
 	Message       string
 	Flavors       []FlavorStatus
 	Projections   []FlavorProjection
-	poolFamilies  map[string]familyKey
+	// PoolFamilies maps each ResourcePool name to its resolved hardware family key
+	// ("<gpuModel>" or "<gpuModel>-rdma") for cross-shard serialization (Catalog ConfigMap).
+	PoolFamilies map[string]string
+	poolFamilies map[string]familyKey
+}
+
+func (r *ClusterCapacityResult) lookupPoolFamily(poolName string) (familyKey, bool) {
+	if r == nil || poolName == "" {
+		return familyKey{}, false
+	}
+	if fk, ok := r.poolFamilies[poolName]; ok {
+		return fk, true
+	}
+	if raw := r.PoolFamilies[poolName]; raw != "" {
+		return parseFamilyKey(raw)
+	}
+	return familyKey{}, false
 }
 
 // WorkspaceQueueLane describes one Kueue ClusterQueue + LocalQueue pair projected for a Workspace.
@@ -290,6 +307,12 @@ func ComputeClusterCapacity(
 
 	res := buildClusterCapacityResult(opts, byFam)
 	res.poolFamilies = poolFams
+	if len(poolFams) > 0 {
+		res.PoolFamilies = make(map[string]string, len(poolFams))
+		for name, fk := range poolFams {
+			res.PoolFamilies[name] = naming.HardwareFamilyKey(fk.gpuModel, fk.rdma)
+		}
+	}
 	return res
 }
 
@@ -307,72 +330,23 @@ func resolvePoolFamilies(
 	return out
 }
 
-func taintSignature(taints []v1.ResourcePoolTaint) string {
-	if len(taints) == 0 {
-		return ""
-	}
-	parts := make([]string, len(taints))
-	for i, t := range taints {
-		eff := t.Effect
-		if eff == "" {
-			eff = string(corev1.TaintEffectNoSchedule)
-		}
-		parts[i] = t.Key + "=" + t.Value + ":" + eff
-	}
-	slices.Sort(parts)
-	return strings.Join(parts, ",")
-}
-
-// detectIsolatedTaintedPools returns the set of pool names that carry custom taints
-// differing from sibling pools in the same (gpuModel, rdma) hardware family, so their
-// taints are isolated into pool-scoped ResourceFlavors instead of bleeding into shared pools.
+// detectIsolatedTaintedPools returns every pool carrying custom spec.taints so its
+// taints are always isolated into a pool-scoped ResourceFlavor instead of bleeding
+// tolerations onto shared base-family flavors for Workspaces that did not opt in.
 func detectIsolatedTaintedPools(
 	pIdx poolIndex,
 	poolFams map[string]familyKey,
 ) map[string]bool {
-	type baseFam struct {
-		gpuModel string
-		rdma     bool
-	}
-	type poolInfo struct {
-		name string
-		sig  string
-	}
-	byBase := make(map[baseFam][]poolInfo, len(pIdx.matchers))
-	for _, m := range pIdx.matchers {
-		k, ok := poolFams[m.pool.Name]
-		if !ok {
-			continue
-		}
-		bf := baseFam{gpuModel: k.gpuModel, rdma: k.rdma}
-		byBase[bf] = append(byBase[bf], poolInfo{
-			name: m.pool.Name,
-			sig:  taintSignature(m.pool.Spec.Taints),
-		})
-	}
 	var isolated map[string]bool
-	for _, list := range byBase {
-		if len(list) < 2 {
+	for _, m := range pIdx.matchers {
+		if _, ok := poolFams[m.pool.Name]; !ok {
 			continue
 		}
-		firstSig := list[0].sig
-		heterogeneous := false
-		for _, item := range list[1:] {
-			if item.sig != firstSig {
-				heterogeneous = true
-				break
+		if len(m.pool.Spec.Taints) > 0 {
+			if isolated == nil {
+				isolated = map[string]bool{}
 			}
-		}
-		if !heterogeneous {
-			continue
-		}
-		for _, item := range list {
-			if item.sig != "" {
-				if isolated == nil {
-					isolated = map[string]bool{}
-				}
-				isolated[item.name] = true
-			}
+			isolated[m.pool.Name] = true
 		}
 	}
 	return isolated
@@ -587,7 +561,11 @@ func buildClusterCapacityResult(
 		nodeLabels := normalizedLabels(k.gpuModel, k.rdma)
 		if k.pool != "" {
 			flavorName = naming.BoundedName(flavorName + "-" + naming.SanitizeName(k.pool))
-			nodeLabels[naming.LabelPool] = k.pool
+			if acc.owningPool != nil && len(acc.owningPool.Spec.NodeSelector) > 0 {
+				maps.Copy(nodeLabels, acc.owningPool.Spec.NodeSelector)
+			} else {
+				nodeLabels[naming.LabelPool] = k.pool
+			}
 		}
 
 		hotSpareNodes := resolveHotSpareNodes(opts, acc, k)
@@ -1033,14 +1011,12 @@ func namespacePoolAccess(resourcePools []string, pools []v1.ResourcePool, capRes
 		// SEC-20: Tainted isolated pools grant access ONLY to their pool-isolated
 		// flavor (access.pools[p.Name]), NEVER to the shared untainted family flavor.
 		if len(p.Spec.Taints) == 0 {
-			if fk, ok := poolFamilyKey(p); ok {
+			// Prefer node-resolved family from ComputeClusterCapacity (or HardwareCatalog)
+			// before static poolFamilyKey so manual pools omitting spec.gpuModel keep RDMA accuracy.
+			if fk, ok := capRes.lookupPoolFamily(p.Name); ok {
 				access.families[familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}] = true
-			} else if capRes != nil {
-				// BUG-15: Fall back to node-resolved family from ComputeClusterCapacity
-				// for manual pools that omit spec.gpuModel.
-				if fk, ok := capRes.poolFamilies[p.Name]; ok {
-					access.families[familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}] = true
-				}
+			} else if fk, ok := poolFamilyKey(p); ok {
+				access.families[familyKey{gpuModel: fk.gpuModel, rdma: fk.rdma}] = true
 			}
 		}
 		delete(want, p.Name)
@@ -1132,6 +1108,9 @@ func collectQueueFamilies(
 		}
 		if flavor == "" {
 			flavor = naming.FlavorName(fk.gpuModel, fk.rdma)
+			if fk.pool != "" {
+				flavor = naming.BoundedName(flavor + "-" + naming.SanitizeName(fk.pool))
+			}
 		}
 		resolved = append(resolved, resolvedFamily{
 			key:         fk,
@@ -1148,6 +1127,9 @@ func collectQueueFamilies(
 	if len(capRes.Flavors) == 0 {
 		for i := range pools {
 			if fk, ok := poolFamilyKey(&pools[i]); ok {
+				if len(pools[i].Spec.Taints) > 0 {
+					fk.pool = pools[i].Name
+				}
 				addFamily(fk, "", "")
 			}
 		}
@@ -1155,6 +1137,7 @@ func collectQueueFamilies(
 
 	for _, rq := range reservedQuotas {
 		fk := familyKey{gpuModel: normalizeGPUModel(rq.GPUModel), rdma: rq.RDMA}
+		fk.pool = resolveReservedIsolatedPool(ws.Spec.ResourcePools, fk, pools, capRes)
 		addFamily(fk, "", "")
 		if wsQuotaByFam != nil {
 			wsQuotaByFam[fk] = rq
@@ -1179,6 +1162,45 @@ func collectQueueFamilies(
 	resolved = kept
 	sortResolvedFamilies(resolved)
 	return resolved, quotas, wsQuotaByFam
+}
+
+// resolveReservedIsolatedPool mirrors aggregateWorkspaceReservations so a Workspace
+// targeting only tainted pool(s) of a hardware family binds its reserved quota to that
+// isolated pool flavor instead of leaking a shared base-family flavor into its ClusterQueue.
+func resolveReservedIsolatedPool(
+	resourcePools []string,
+	base familyKey,
+	pools []v1.ResourcePool,
+	capRes *ClusterCapacityResult,
+) string {
+	if len(resourcePools) == 0 {
+		return ""
+	}
+	byName := make(map[string]*v1.ResourcePool, len(pools))
+	for i := range pools {
+		byName[pools[i].Name] = &pools[i]
+	}
+	var matchedIso string
+	for _, rpName := range resourcePools {
+		p := byName[rpName]
+		if p == nil {
+			continue
+		}
+		pf, ok := capRes.lookupPoolFamily(rpName)
+		if !ok {
+			pf, ok = poolFamilyKey(p)
+		}
+		if !ok || pf.gpuModel != base.gpuModel || pf.rdma != base.rdma {
+			continue
+		}
+		if len(p.Spec.Taints) == 0 {
+			return ""
+		}
+		if matchedIso == "" {
+			matchedIso = rpName
+		}
+	}
+	return matchedIso
 }
 
 func buildReservedQueueLane(

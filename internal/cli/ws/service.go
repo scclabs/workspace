@@ -209,6 +209,21 @@ func (s *Service) loadPlatformConfig(ctx context.Context) (*platform.Config, err
 	return platform.LoadFromKube(ctx, s.Clients.Kube, s.platformNS())
 }
 
+// loadPlatformConfigOrDefault degrades gracefully to default platform config when
+// a Tier 1 platform client lacks ConfigMap read permission in the platform namespace.
+func (s *Service) loadPlatformConfigOrDefault(ctx context.Context) (*platform.Config, error) {
+	cfg, err := s.loadPlatformConfig(ctx)
+	if err == nil {
+		return cfg, nil
+	}
+	if apierrors.IsForbidden(err) {
+		_, _ = fmt.Fprintf(s.errOut(), "Warning: unable to read %s/%s ConfigMap (%v); falling back to default platform config\n",
+			s.platformNS(), platform.ConfigMapName, err)
+		return platform.Parse(nil)
+	}
+	return nil, err
+}
+
 // ResolveWorkspaceNamespace enforces the strict Workspace -> Namespace resolution invariant.
 func (s *Service) ResolveWorkspaceNamespace(ctx context.Context, wsName string) (string, bool, error) {
 	targetNS, suspended, _, _, err := s.ResolveWorkspaceState(ctx, wsName)

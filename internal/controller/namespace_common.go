@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"reflect"
 	"slices"
@@ -153,43 +154,48 @@ func patchNamespaceLabelsAndAnnotations(
 	if cur == nil || (len(labelUpdates) == 0 && len(annUpdates) == 0) {
 		return nil
 	}
-	mapNeedsUpdate := func(curMap, updates map[string]string) bool {
+	buildMapPatch := func(curMap, updates map[string]string) map[string]any {
+		var patch map[string]any
 		for key, val := range updates {
 			if val == "" {
 				if curMap != nil {
 					if _, exists := curMap[key]; exists {
-						return true
+						if patch == nil {
+							patch = make(map[string]any, len(updates))
+						}
+						patch[key] = nil
 					}
 				}
 				continue
 			}
 			if curMap[key] != val {
-				return true
+				if patch == nil {
+					patch = make(map[string]any, len(updates))
+				}
+				patch[key] = val
 			}
 		}
-		return false
+		return patch
 	}
-	if !mapNeedsUpdate(cur.Labels, labelUpdates) && !mapNeedsUpdate(cur.Annotations, annUpdates) {
+	lblPatch := buildMapPatch(cur.Labels, labelUpdates)
+	annPatch := buildMapPatch(cur.Annotations, annUpdates)
+	if len(lblPatch) == 0 && len(annPatch) == 0 {
 		return nil
 	}
-	orig := cur.DeepCopy()
-	applyMap := func(dst *map[string]string, updates map[string]string) {
-		for key, val := range updates {
-			if val == "" {
-				if *dst != nil {
-					delete(*dst, key)
-				}
-				continue
-			}
-			if *dst == nil {
-				*dst = map[string]string{}
-			}
-			(*dst)[key] = val
-		}
+	metaPatch := map[string]any{}
+	if len(lblPatch) > 0 {
+		metaPatch["labels"] = lblPatch
 	}
-	applyMap(&cur.Labels, labelUpdates)
-	applyMap(&cur.Annotations, annUpdates)
-	return client.IgnoreNotFound(c.Patch(ctx, cur, client.MergeFrom(orig)))
+	if len(annPatch) > 0 {
+		metaPatch["annotations"] = annPatch
+	}
+	raw, err := json.Marshal(map[string]any{"metadata": metaPatch})
+	if err != nil {
+		return err
+	}
+	// Explicit key-level JSON merge patch avoids {"metadata":{"annotations":null}}
+	// wiping unrelated server-side annotations hidden by StripNamespaceCacheTransform.
+	return client.IgnoreNotFound(c.Patch(ctx, cur, client.RawPatch(types.MergePatchType, raw)))
 }
 
 func containsTrimmed(list []string, target string) bool {

@@ -96,7 +96,7 @@ func RegisterFieldIndexes(
 		}
 	}
 
-	if kueueEnabled && allow(NameQueue, NameWorkspace) {
+	if kueueEnabled && allow(NameQueue) {
 		cq := &unstructured.Unstructured{}
 		cq.SetGroupVersionKind(kueue.ClusterQueueGVK)
 		if err := indexer.IndexField(ctx, cq, IndexQueueNamespace, labelExtractor(naming.LabelQueueNamespace)); err != nil {
@@ -788,19 +788,9 @@ func nodeHardwareChangedPredicate() predicate.Predicate {
 			oldRes != newRes || oldCnt != newCnt ||
 			instancetype.NodeGPUModel(oldNode) != instancetype.NodeGPUModel(newNode) ||
 			instancetype.NodeHasRDMA(oldNode) != instancetype.NodeHasRDMA(newNode) ||
-			!nodeExtendedResourceQuantitiesEqual(oldNode, newNode) {
+			!nodeExtendedResourceQuantitiesEqual(oldNode, newNode) ||
+			!maps.Equal(oldNode.Labels, newNode.Labels) {
 			return true
-		}
-		for _, k := range []string{
-			naming.LabelGPUModel,
-			"gpu.nvidia.com/class",
-			naming.LabelNetworkRDMA,
-			naming.LabelPool,
-			naming.LabelAutoPool,
-		} {
-			if oldNode.Labels[k] != newNode.Labels[k] {
-				return true
-			}
 		}
 		return false
 	}
@@ -819,19 +809,23 @@ func nodeHardwareChangedPredicate() predicate.Predicate {
 	}
 }
 
-// nodeConditionsChanged reports whether any Node condition changed type or status,
-// ignoring heartbeat time churn so NPD/Xid condition flips always wake controllers
-// without reacting to every kubelet resync.
+// nodeConditionsChanged reports whether any Node condition changed type, status,
+// or reason, ignoring heartbeat time churn so NPD/Xid condition flips always wake
+// controllers without reacting to every kubelet resync.
 func nodeConditionsChanged(a, b *corev1.Node) bool {
 	if len(a.Status.Conditions) != len(b.Status.Conditions) {
 		return true
 	}
-	byType := make(map[corev1.NodeConditionType]corev1.ConditionStatus, len(a.Status.Conditions))
+	type condSig struct {
+		status corev1.ConditionStatus
+		reason string
+	}
+	byType := make(map[corev1.NodeConditionType]condSig, len(a.Status.Conditions))
 	for _, c := range a.Status.Conditions {
-		byType[c.Type] = c.Status
+		byType[c.Type] = condSig{status: c.Status, reason: c.Reason}
 	}
 	for _, c := range b.Status.Conditions {
-		if byType[c.Type] != c.Status {
+		if byType[c.Type] != (condSig{status: c.Status, reason: c.Reason}) {
 			return true
 		}
 	}
