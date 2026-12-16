@@ -362,13 +362,23 @@ func main() {
 	}
 
 	clusterSecretCache := enableSharedSecretSync || strings.TrimSpace(harborURL) != "" || enableWebhook
+	// Optional integration CRDs (Cilium, Gateway API, MultiNetworkPolicy, Kueue) are only
+	// informed when the API server serves them; controller-runtime fails manager creation
+	// on an unmapped kind, which would crash-loop default and generic-Kubernetes installs.
+	baseRestCfg := ctrl.GetConfigOrDie()
+	optionalAPIServed, err := controller.OptionalAPIDiscovery(baseRestCfg)
+	if err != nil {
+		setupLog.Error(err, "Unable to build optional API discovery")
+		os.Exit(1)
+	}
 	var cacheOpts cache.Options
 	if runControllers {
 		cacheOpts = controller.BuildManagerCacheOptionsForMode(controller.ManagerCacheOptionsInput{
 			Mode:               mode,
 			EnabledControllers: enabledControllers,
-			EnableKueue:        enableKueue,
+			EnableKueue:        enableKueue && optionalAPIServed(kueue.ClusterQueueGVK),
 			ClusterSecretCache: clusterSecretCache,
+			OptionalAPIServed:  optionalAPIServed,
 			PlatformNamespace:  platform.Namespace(),
 			ManagersNamespace:  managersNamespace,
 			AccountsNamespace:  accountsNamespace,
@@ -379,7 +389,6 @@ func main() {
 		cacheOpts = controller.BuildWebhookCacheOptions(platform.Namespace())
 	}
 
-	baseRestCfg := ctrl.GetConfigOrDie()
 	mgrRestCfg := rest.CopyConfig(baseRestCfg)
 	if runControllers {
 		if kubeAPIQPS > 0 {
