@@ -306,8 +306,8 @@ spec:
 			}, 2*time.Minute, time.Second).Should(Succeed())
 
 			By("verifying managed Namespace and ResourceQuota were created")
-			_, err = utils.Run(exec.Command("kubectl", "get", "resourcequota", "workspace-quota", "-n", e2eWorkspaceName))
-			Expect(err).NotTo(HaveOccurred(), "Expected workspace-quota ResourceQuota in Workspace namespace")
+			_, err = utils.Run(exec.Command("kubectl", "get", "resourcequota", "namespace-quota", "-n", e2eWorkspaceName))
+			Expect(err).NotTo(HaveOccurred(), "Expected namespace-quota ResourceQuota in Workspace namespace")
 		})
 	})
 })

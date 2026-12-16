@@ -105,6 +105,16 @@ rules:
   - patch
   - delete
 - apiGroups:
+  - apps
+  resources:
+  - deployments/scale
+  - statefulsets/scale
+  - replicasets/scale
+  verbs:
+  - get
+  - update
+  - patch
+- apiGroups:
   - batch
   resources:
   - jobs

@@ -68,7 +68,7 @@ rules:
   - create
   - patch
 {{- end }}
-{{- if or $ws $rp $net $quota $queue $sync }}
+{{- if or $ws $rp $net $quota $queue $sync $globalOnly }}
 - apiGroups:
   - ""
   resources:
@@ -178,7 +178,7 @@ rules:
   verbs:
   - get
 {{- end }}
-{{- if or $rp (and $queue $kueue) }}
+{{- if or $rp $globalOnly (and $queue $kueue) }}
 - apiGroups:
   - ""
   resources:
@@ -352,17 +352,17 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if and $kueue (or $queue $rp) }}
+{{- if and $kueue (or $queue $rp $globalOnly) }}
 - apiGroups:
   - kueue.x-k8s.io
   resources:
-  {{- if or $queue $rp }}
+  {{- if or $queue $rp $globalOnly }}
   - clusterqueues
   {{- end }}
   {{- if $queue }}
   - localqueues
   {{- end }}
-  {{- if $rp }}
+  {{- if or $rp $queue $globalOnly }}
   - cohorts
   - resourceflavors
   - topologies
@@ -445,8 +445,8 @@ rules:
 {{- $crdFin = append $crdFin "resourcepools/finalizers" }}
 {{- $crdStatus = append $crdStatus "resourcepools/status" }}
 {{- end }}
-{{- if and (or $rp $managerNeedsWebhook $globalOnly) (not $ws) }}
-# ResourcePool / Cohort projection, ShardRebalancer, and admission webhooks watch Workspaces.
+{{- if and (or $rp $quota $queue $managerNeedsWebhook $globalOnly) (not $ws) }}
+# ResourcePool / Cohort projection, modular quota/queue stages, ShardRebalancer, and admission webhooks watch Workspaces.
 - apiGroups:
   - workspace.scclabs.dev
   resources:
@@ -458,14 +458,32 @@ rules:
   {{- if $globalOnly }}
   - patch
   {{- end }}
-{{- end }}
-{{- if and (or $ws $queue $managerNeedsWebhook) (not $rp) }}
-# Webhook / queue reconciler reads InstanceTypes (and ResourcePools when controllers run).
+{{- if or $quota $queue }}
 - apiGroups:
   - workspace.scclabs.dev
   resources:
+  - workspaces/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  - workspaces/status
+  verbs:
+  - get
+  - patch
+  - update
+{{- end }}
+{{- end }}
+{{- if and (or $ws $queue $managerNeedsWebhook $globalOnly) (not $rp) }}
+# Webhook / queue reconciler / global cohort projection reads InstanceTypes and ResourcePools.
+- apiGroups:
+  - workspace.scclabs.dev
+  resources:
+  {{- if or $ws $queue $managerNeedsWebhook }}
   - instancetypes
-  {{- if or $ws $queue }}
+  {{- end }}
+  {{- if or $ws $queue $globalOnly }}
   - resourcepools
   {{- end }}
   verbs:
@@ -537,7 +555,7 @@ rules:
   - update
   - watch
 {{- end }}
-{{- if and $rp (not $ws) }}
+{{- if and (or $rp (and $kueue (or $queue $globalOnly))) (not $ws) }}
 ---
 # Namespace-scoped Role allowing global/ResourcePool controller to publish the
 # workspace-hardware-catalog ConfigMap in the release namespace without cluster-wide ConfigMap writes.

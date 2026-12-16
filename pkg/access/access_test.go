@@ -539,3 +539,40 @@ func TestGrantPropagatesNamespaceShardLabel(t *testing.T) {
 		t.Fatalf("User RoleBinding shard label = %q, want 3", extRB.Labels[naming.LabelShard])
 	}
 }
+
+func TestStandaloneNamespaceGrantOmitsWorkspaceLabelOnServiceAccount(t *testing.T) {
+	standaloneNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "standalone-team",
+			Labels: map[string]string{naming.LabelAccessEnabled: "true"},
+		},
+	}
+	accNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   naming.AccountsNamespace,
+			Labels: map[string]string{naming.LabelIdentity: naming.IdentityAccounts},
+		},
+	}
+	kube := fake.NewClientset(standaloneNS, accNS)
+	cli := NewClient(kube)
+
+	rec, err := cli.Grant(t.Context(), GrantOptions{
+		Namespace: "standalone-team",
+		Kind:      KindServiceAccount,
+		Subject:   "alice",
+		Role:      naming.AccessRoleEdit,
+	})
+	if err != nil {
+		t.Fatalf("Grant standalone SA: %v", err)
+	}
+	sa, err := kube.CoreV1().ServiceAccounts(naming.AccountsNamespace).Get(t.Context(), rec.ServiceAccount, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get standalone SA: %v", err)
+	}
+	if wsLbl, hasWS := sa.Labels[naming.LabelWorkspace]; hasWS {
+		t.Fatalf("standalone SA must not carry %s label (got %q)", naming.LabelWorkspace, wsLbl)
+	}
+	if gotNS := sa.Labels[naming.LabelAccessNamespace]; gotNS != "standalone-team" {
+		t.Fatalf("standalone SA access-namespace = %q, want standalone-team", gotNS)
+	}
+}

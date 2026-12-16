@@ -59,9 +59,15 @@
   )
   (dict
     "name" "lws"
-    "editRules" (list (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $rwVerbs))
-    "viewRules" (list (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $roVerbs))
-    "runnerRules" (list (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $rwVerbs))
+    "editRules" (list
+      (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets/scale") "verbs" (list "get" "update" "patch")))
+    "viewRules" (list
+      (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $roVerbs)
+      (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets/scale") "verbs" (list "get")))
+    "runnerRules" (list
+      (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "leaderworkerset.x-k8s.io") "resources" (list "leaderworkersets/scale") "verbs" (list "get" "update" "patch")))
   )
   (dict
     "name" "agents"

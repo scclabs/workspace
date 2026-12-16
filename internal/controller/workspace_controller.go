@@ -37,6 +37,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
@@ -53,7 +54,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
+	"github.com/scclabs/workspace/internal/integration/cilium"
+	"github.com/scclabs/workspace/internal/integration/gateway"
 	"github.com/scclabs/workspace/internal/integration/kueue"
+	"github.com/scclabs/workspace/internal/integration/multus"
 	"github.com/scclabs/workspace/internal/metrics"
 	"github.com/scclabs/workspace/internal/platformloader"
 	"github.com/scclabs/workspace/pkg/naming"
@@ -158,6 +162,10 @@ type WorkspaceReconciler struct {
 	// EnabledIntegrations holds lowercase integration names enabled via --enabled-integrations
 	// (e.g. cilium, multus, gatewayapi). When nil (unit tests), all installed CRDs are eligible.
 	EnabledIntegrations map[string]bool
+	// OptionalAPIServed holds the startup discovery predicate for optional CRDs so
+	// reconcilers never query uncached GVKs omitted from BuildManagerCacheOptionsForMode.
+	// Nil falls back to RESTMapper checks in standalone unit tests.
+	OptionalAPIServed func(schema.GroupVersionKind) bool
 	// Kueue is false when the cluster serves no Kueue v1beta2 API or --enable-kueue=false.
 	Kueue bool
 	// ResourcePoolEnabled mirrors --enable-resourcepool-controller.
@@ -168,6 +176,9 @@ type WorkspaceReconciler struct {
 	QuotaDisabled bool
 	// QueueDisabled is true when the queue stage is disabled via --controllers.
 	QueueDisabled bool
+	// CoreWorkspaceDisabled is true when --controllers omits "workspace" explicitly
+	// (stage-only mode where only enabled network/quota/queue stages run under minimal RBAC).
+	CoreWorkspaceDisabled bool
 	// SharedSecretSyncDisabled disables cross-namespace shared Secret mirroring when
 	// --enable-shared-secret-sync=false so minimal RBAC never touches cluster Secrets (BUG-01).
 	SharedSecretSyncDisabled bool
@@ -227,6 +238,16 @@ func (r *WorkspaceReconciler) integrationEnabled(name string) bool {
 		return true
 	}
 	return r.EnabledIntegrations[strings.ToLower(name)]
+}
+
+func (r *WorkspaceReconciler) optionalKindAvailable(integration string, gvk schema.GroupVersionKind, installed func(meta.RESTMapper) bool) bool {
+	if !r.integrationEnabled(integration) {
+		return false
+	}
+	if r.OptionalAPIServed != nil {
+		return r.OptionalAPIServed(gvk)
+	}
+	return installed(r.restMapper())
 }
 
 func (r *WorkspaceReconciler) restMapper() meta.RESTMapper {
@@ -415,7 +436,7 @@ func hashStageInput(v any) uint64 {
 
 func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHash string, effectiveSuspend bool) workspaceStageDigests {
 	var netHash, sharedHash, quotaDefaultHash, computeHash uint64
-	var gpuRes []string
+	var gpuRes, protectedMetaPrefixes []string
 	var psCfg platform.PodSecurityConfig
 	var defaultITPolicy, defaultTrash string
 	var hasCSIMasks, hasShared bool
@@ -425,6 +446,7 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 		quotaDefaultHash = cfg.DefaultQuotaHash()
 		computeHash = cfg.ComputeHash()
 		gpuRes = cfg.GPU.ResourceNames
+		protectedMetaPrefixes = cfg.Security.ProtectedMetadataPrefixes
 		psCfg = cfg.PodSecurity
 		defaultITPolicy = cfg.InstanceTypes.DefaultPolicy
 		defaultTrash = cfg.Storage.DefaultTrashRetention
@@ -433,24 +455,25 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 	}
 	return workspaceStageDigests{
 		namespace: hashStageInput(struct {
-			Meta        *v1.NamespaceMetadataSpec
-			Adopt       bool
-			EnforceSec  *bool
-			SyncShared  *bool
-			RegEnabled  bool
-			HasCompute  bool
-			ITPolicy    v1.InstanceTypePolicy
-			Trash       *metav1.Duration
-			IsolateNet  *bool
-			HasNet      bool
-			InjectProxy *bool
-			Profiles    []string
-			NetHash     uint64
-			PodSec      platform.PodSecurityConfig
-			DefITPolicy string
-			DefTrash    string
-			HasCSIMasks bool
-			HasShared   bool
+			Meta          *v1.NamespaceMetadataSpec
+			Adopt         bool
+			EnforceSec    *bool
+			SyncShared    *bool
+			RegEnabled    bool
+			HasCompute    bool
+			ITPolicy      v1.InstanceTypePolicy
+			Trash         *metav1.Duration
+			IsolateNet    *bool
+			HasNet        bool
+			InjectProxy   *bool
+			Profiles      []string
+			NetHash       uint64
+			PodSec        platform.PodSecurityConfig
+			DefITPolicy   string
+			DefTrash      string
+			HasCSIMasks   bool
+			HasShared     bool
+			ProtectedMeta []string
 		}{
 			Meta:       ws.Spec.NamespaceMetadata,
 			Adopt:      ws.Spec.AdoptExistingNamespace,
@@ -484,18 +507,20 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 				}
 				return nil
 			}(),
-			NetHash:     netHash,
-			PodSec:      psCfg,
-			DefITPolicy: defaultITPolicy,
-			DefTrash:    defaultTrash,
-			HasCSIMasks: hasCSIMasks,
-			HasShared:   hasShared,
+			NetHash:       netHash,
+			PodSec:        psCfg,
+			DefITPolicy:   defaultITPolicy,
+			DefTrash:      defaultTrash,
+			HasCSIMasks:   hasCSIMasks,
+			HasShared:     hasShared,
+			ProtectedMeta: protectedMetaPrefixes,
 		}),
 		network: hashStageInput(struct {
-			Net     *v1.WorkspaceNetworkSpec
-			Adopt   bool
-			CfgHash uint64
-		}{ws.Spec.Network, ws.Spec.AdoptExistingNamespace, netHash}),
+			Net        *v1.WorkspaceNetworkSpec
+			Adopt      bool
+			EnforceSec *bool
+			CfgHash    uint64
+		}{ws.Spec.Network, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, netHash}),
 		quota: hashStageInput(struct {
 			Quota        *v1.WorkspaceQuota
 			StoragePools []string
@@ -566,8 +591,15 @@ func (r *WorkspaceReconciler) handleDeletion(
 	// BUG-08: Wait for WorkspaceRegistryReconciler to finish revoking Harbor robots,
 	// deleting the pull Secret, and optionally deleting the Harbor project while the
 	// Namespace still carries workspace.scclabs.dev/name=<ws> and its UID.
+	// If Harbor async registry reconciliation was disabled after FinalizerWorkspaceRegistry
+	// was attached, clear the orphaned registry finalizer so deletion never deadlocks.
 	if controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspaceRegistry) {
-		return ctrl.Result{RequeueAfter: time.Second}, nil
+		if r.RegistryAsyncEnabled {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		if err := mutateWorkspaceFinalizer(ctx, r.Client, r.apiReader(), ws.Name, naming.FinalizerWorkspaceRegistry, false); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if err := r.finalize(ctx, ws, cfg, ns); err != nil {
 		return ctrl.Result{}, err
@@ -1026,6 +1058,51 @@ func roleBindingWatchPredicate() predicate.Predicate {
 	}
 }
 
+func unstructuredManagedChildWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isManagedByWorkspace(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			if !isManagedByWorkspace(e.ObjectOld) && !isManagedByWorkspace(e.ObjectNew) {
+				return false
+			}
+			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() ||
+				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+		},
+	}
+}
+
+func managedTenantConfigMapWatchPredicate(platformNS string) predicate.Predicate {
+	isTenantManagedCM := func(o client.Object) bool {
+		return o != nil && o.GetNamespace() != platformNS && isManagedByWorkspace(o) &&
+			o.GetLabels()[naming.LabelWorkspace] != ""
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isTenantManagedCM(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldCM, ok1 := e.ObjectOld.(*corev1.ConfigMap)
+			newCM, ok2 := e.ObjectNew.(*corev1.ConfigMap)
+			if !ok1 || !ok2 {
+				return false
+			}
+			if !isTenantManagedCM(oldCM) && !isTenantManagedCM(newCM) {
+				return false
+			}
+			return oldCM.DeletionTimestamp.IsZero() != newCM.DeletionTimestamp.IsZero() ||
+				!maps.Equal(oldCM.Labels, newCM.Labels) ||
+				!maps.Equal(oldCM.Data, newCM.Data) ||
+				!byteMapEqual(oldCM.BinaryData, newCM.BinaryData)
+		},
+	}
+}
+
 func networkPolicyWatchPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
@@ -1324,12 +1401,25 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			wsPreds,
 		)).
 		Watches(&corev1.Namespace{}, byWorkspaceChildStage(stageNamespace), managed).
-		Watches(&v1.WorkspaceTemplate{}, templateCreated, builder.WithPredicates(templateCreateOnly)).
-		Watches(&corev1.ServiceAccount{}, allWorkspacesStage(stageIdentity), builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
-		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS))).
-		Watches(&rbacv1.RoleBinding{}, byWorkspaceChildStage(stageIdentity), builder.WithPredicates(roleBindingWatchPredicate()))
+		Watches(&corev1.ConfigMap{}, platformOrSharedCMChanged, builder.WithPredicates(r.platformOrSharedConfigMapPredicate(platformNS)))
+	if !r.CoreWorkspaceDisabled {
+		b = b.Watches(&v1.WorkspaceTemplate{}, templateCreated, builder.WithPredicates(templateCreateOnly)).
+			Watches(&corev1.ServiceAccount{}, allWorkspacesStage(stageIdentity), builder.WithPredicates(platformSAPredicate(r.managersNamespace()))).
+			Watches(&corev1.ConfigMap{}, byWorkspaceChildStage(stageShared), builder.WithPredicates(managedTenantConfigMapWatchPredicate(platformNS))).
+			Watches(&rbacv1.RoleBinding{}, byWorkspaceChildStage(stageIdentity), builder.WithPredicates(roleBindingWatchPredicate()))
+	}
 	if !r.NetworkDisabled {
 		b = b.Watches(&networkingv1.NetworkPolicy{}, byWorkspaceChildStage(stageNetwork), builder.WithPredicates(networkPolicyWatchPredicate()))
+		unstrPred := unstructuredManagedChildWatchPredicate()
+		if r.optionalKindAvailable("cilium", cilium.NetworkPolicyGVK, cilium.Installed) {
+			b = b.Watches(unstructuredCacheKey(cilium.NetworkPolicyGVK), byWorkspaceChildStage(stageNetwork), builder.WithPredicates(unstrPred))
+		}
+		if r.optionalKindAvailable("multus", multus.MultiNetworkPolicyGVK, multus.Installed) {
+			b = b.Watches(unstructuredCacheKey(multus.MultiNetworkPolicyGVK), byWorkspaceChildStage(stageNetwork), builder.WithPredicates(unstrPred))
+		}
+		if r.optionalKindAvailable("gatewayapi", gateway.ReferenceGrantGVK, gateway.Installed) {
+			b = b.Watches(unstructuredCacheKey(gateway.ReferenceGrantGVK), byWorkspaceChildStage(stageNetwork), builder.WithPredicates(unstrPred))
+		}
 	}
 	if !r.QuotaDisabled {
 		b = b.Watches(&corev1.ResourceQuota{}, byWorkspaceChildStage(stageQuota), builder.WithPredicates(resourceQuotaWatchPredicate())).
@@ -1345,7 +1435,7 @@ func (r *WorkspaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Catalog != nil && !r.QueueDisabled {
 		b = b.WatchesRawSource(source.Channel(r.Catalog.Subscribe(), allWorkspacesStage(stageQueue)))
 	}
-	if !r.SharedSecretSyncDisabled {
+	if !r.SharedSecretSyncDisabled && !r.CoreWorkspaceDisabled {
 		b = b.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 			r.sharedNegCache.invalidateAll()
 			r.markAllStagesDirty(stageShared)

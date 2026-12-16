@@ -73,7 +73,7 @@
 {{- if and $shardingEnabled (not $splitControlPlane) (or (lt $shardCount 1) (gt $shardCount 64) (lt $shardID 0) (ge $shardID $shardCount)) }}
 {{-   fail (printf "manager.sharding requires 1 <= shardCount <= 64 and 0 <= shardID < shardCount (got shardID=%d shardCount=%d)" $shardID $shardCount) }}
 {{- end }}
-{{- $useStatefulSet := or $splitControlPlane (and $shardingEnabled (gt $shardCount 1) (ne $effectiveMode "webhook")) }}
+{{- $useStatefulSet := or $splitControlPlane (and $shardingEnabled (gt $shardCount 1) (ne $effectiveMode "webhook") (ne $effectiveMode "global")) }}
 {{- $zapDevelopment := false }}
 {{- if and (hasKey $mgr "zapDevelopment") (not (kindIs "invalid" $mgr.zapDevelopment)) }}
 {{-   $zapDevelopment = $mgr.zapDevelopment }}
@@ -266,6 +266,8 @@ spec:
         - --enabled-integrations={{ $enabledIntegrations }}
         {{- if $useStatefulSet }}
         - --shard-id=$(POD_INDEX)
+        - --shard-count={{ $shardCount }}
+        {{- else if and $shardingEnabled (eq $effectiveMode "global") }}
         - --shard-count={{ $shardCount }}
         {{- else if $shardingEnabled }}
         - --shard-id={{ $shardID }}

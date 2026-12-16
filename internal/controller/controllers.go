@@ -154,6 +154,9 @@ type ManagerCacheOptionsInput struct {
 	// managed-by/shard label selector). Disabled on default/HA installs without shared
 	// Secret sync, Harbor registry, or in-process webhook so minimal RBAC never hits 403 (BUG-01).
 	ClusterSecretCache bool
+	// EnabledIntegrations holds lowercase integration names enabled via --enabled-integrations
+	// (e.g. cilium, multus, gatewayapi). When nil (unit tests), all integrations are assumed enabled.
+	EnabledIntegrations map[string]bool
 	// OptionalAPIServed reports whether an optional integration kind (Cilium, Gateway API,
 	// Multus MultiNetworkPolicy, Kueue) is served by the API server. controller-runtime
 	// fails manager creation on a kind it cannot map, so kinds that are not served must not
@@ -226,27 +229,7 @@ func BuildManagerCacheOptionsForMode(in ManagerCacheOptionsInput) cache.Options 
 		byObject[&corev1.LimitRange{}] = tenantManaged
 	}
 	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameNetwork] {
-		byObject[&networkingv1.NetworkPolicy{}] = tenantManaged
-		// Optional integration CRDs get an informer only when served; otherwise
-		// manager creation fails with "no matches for kind" on clusters without them.
-		if in.optionalAPIServed(cilium.NetworkPolicyGVK) {
-			byObject[unstructuredCacheKey(cilium.NetworkPolicyGVK)] = cache.ByObject{
-				Label:     tenantManagedSelector,
-				Transform: stripStatus,
-			}
-		}
-		if in.optionalAPIServed(multus.MultiNetworkPolicyGVK) {
-			byObject[unstructuredCacheKey(multus.MultiNetworkPolicyGVK)] = cache.ByObject{
-				Label:     tenantManagedSelector,
-				Transform: stripStatus,
-			}
-		}
-		if in.optionalAPIServed(gateway.ReferenceGrantGVK) {
-			byObject[unstructuredCacheKey(gateway.ReferenceGrantGVK)] = cache.ByObject{
-				Label:     tenantManagedSelector,
-				Transform: stripStatus,
-			}
-		}
+		addNetworkCacheOptions(byObject, in, tenantManaged, tenantManagedSelector, stripStatus)
 	}
 	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameSync] {
 		// RoleBindings created by Tier 1 clients (pkg/access, kubectl-ws) or inside
@@ -299,6 +282,37 @@ func BuildManagerCacheOptionsForMode(in ManagerCacheOptionsInput) cache.Options 
 	}
 }
 
+func addNetworkCacheOptions(
+	byObject map[client.Object]cache.ByObject,
+	in ManagerCacheOptionsInput,
+	tenantManaged cache.ByObject,
+	tenantManagedSelector labels.Selector,
+	stripStatus func(any) (any, error),
+) {
+	byObject[&networkingv1.NetworkPolicy{}] = tenantManaged
+	// Optional integration CRDs get an informer only when both enabled in RBAC
+	// and served by the API server; otherwise manager creation fails with
+	// "no matches for kind" or cache sync fails with 403 Forbidden.
+	if in.integrationEnabled("cilium") && in.optionalAPIServed(cilium.NetworkPolicyGVK) {
+		byObject[unstructuredCacheKey(cilium.NetworkPolicyGVK)] = cache.ByObject{
+			Label:     tenantManagedSelector,
+			Transform: stripStatus,
+		}
+	}
+	if in.integrationEnabled("multus") && in.optionalAPIServed(multus.MultiNetworkPolicyGVK) {
+		byObject[unstructuredCacheKey(multus.MultiNetworkPolicyGVK)] = cache.ByObject{
+			Label:     tenantManagedSelector,
+			Transform: stripStatus,
+		}
+	}
+	if in.integrationEnabled("gatewayapi") && in.optionalAPIServed(gateway.ReferenceGrantGVK) {
+		byObject[unstructuredCacheKey(gateway.ReferenceGrantGVK)] = cache.ByObject{
+			Label:     tenantManagedSelector,
+			Transform: stripStatus,
+		}
+	}
+}
+
 func addKueueAndNodeCacheOptions(
 	byObject map[client.Object]cache.ByObject,
 	in ManagerCacheOptionsInput,
@@ -325,16 +339,22 @@ func addKueueAndNodeCacheOptions(
 				Label:     managedSelector,
 				Transform: stripStatus,
 			}
-			byObject[unstructuredCacheKey(kueue.TopologyGVK)] = cache.ByObject{
-				Label:     managedSelector,
-				Transform: stripStatus,
+			if in.optionalAPIServed(kueue.TopologyGVK) {
+				byObject[unstructuredCacheKey(kueue.TopologyGVK)] = cache.ByObject{
+					Label:     managedSelector,
+					Transform: stripStatus,
+				}
 			}
-			byObject[unstructuredCacheKey(kueue.WorkloadPriorityClassGVK)] = cache.ByObject{
-				Label:     managedSelector,
-				Transform: stripStatus,
+			if in.optionalAPIServed(kueue.WorkloadPriorityClassGVK) {
+				byObject[unstructuredCacheKey(kueue.WorkloadPriorityClassGVK)] = cache.ByObject{
+					Label:     managedSelector,
+					Transform: stripStatus,
+				}
 			}
-			byObject[unstructuredCacheKey(kueue.WorkloadGVK)] = cache.ByObject{
-				Transform: StripKueueWorkloadTransform(),
+			if in.optionalAPIServed(kueue.WorkloadGVK) {
+				byObject[unstructuredCacheKey(kueue.WorkloadGVK)] = cache.ByObject{
+					Transform: StripKueueWorkloadTransform(),
+				}
 			}
 		}
 	}
@@ -390,16 +410,22 @@ func buildGlobalManagerCacheOptions(
 			Label:     managedSelector,
 			Transform: stripStatus,
 		}
-		byObject[unstructuredCacheKey(kueue.TopologyGVK)] = cache.ByObject{
-			Label:     managedSelector,
-			Transform: stripStatus,
+		if in.optionalAPIServed(kueue.TopologyGVK) {
+			byObject[unstructuredCacheKey(kueue.TopologyGVK)] = cache.ByObject{
+				Label:     managedSelector,
+				Transform: stripStatus,
+			}
 		}
-		byObject[unstructuredCacheKey(kueue.WorkloadPriorityClassGVK)] = cache.ByObject{
-			Label:     managedSelector,
-			Transform: stripStatus,
+		if in.optionalAPIServed(kueue.WorkloadPriorityClassGVK) {
+			byObject[unstructuredCacheKey(kueue.WorkloadPriorityClassGVK)] = cache.ByObject{
+				Label:     managedSelector,
+				Transform: stripStatus,
+			}
 		}
-		byObject[unstructuredCacheKey(kueue.WorkloadGVK)] = cache.ByObject{
-			Transform: StripKueueWorkloadTransform(),
+		if in.optionalAPIServed(kueue.WorkloadGVK) {
+			byObject[unstructuredCacheKey(kueue.WorkloadGVK)] = cache.ByObject{
+				Transform: StripKueueWorkloadTransform(),
+			}
 		}
 	}
 	return cache.Options{

@@ -412,17 +412,18 @@ spec:
       (!has(object.metadata.labels) || object.metadata.labels.all(k,
         !(k == 'workspace.scclabs.dev/workload-role' || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         (variables.isUpdate && oldObject.metadata.?labels[?k].orValue('\x00') == object.metadata.labels[k]))) &&
-      variables.podTemplates.all(pt,
+      ((variables.isUpdate && (!has(dyn(object).spec) || !has(dyn(oldObject).spec) || dyn(object).spec == dyn(oldObject).spec)) ||
+       (variables.podTemplates.all(pt,
         (!(has(pt.metadata) && has(pt.metadata.annotations)) ||
           pt.metadata.annotations.all(k, !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
         (!(has(pt.metadata) && has(pt.metadata.labels)) ||
           pt.metadata.labels.all(k, !(k == 'workspace.scclabs.dev/workload-role' || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }})))){{- if $kubeflow }} &&
-      variables.runtimePatchGroups.all(grp, grp.all(pt,
+       variables.runtimePatchGroups.all(grp, grp.all(pt,
         (!(has(pt.metadata) && has(pt.metadata.annotations)) ||
           pt.metadata.annotations.all(k, !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
         (!(has(pt.metadata) && has(pt.metadata.labels)) ||
           pt.metadata.labels.all(k, !(k == 'workspace.scclabs.dev/workload-role' || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }})))))
-      {{- end }}
+       {{- end }}))
     message: "Protected platform metadata (security.workspace.scclabs.dev/*, workspace.scclabs.dev/workload-role, CNI annotations) cannot be set on AI workload CRDs by tenant callers"
     reason: Forbidden
   - expression: >-

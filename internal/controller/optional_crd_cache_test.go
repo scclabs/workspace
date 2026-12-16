@@ -79,7 +79,7 @@ var _ = Describe("Manager cache options without optional CRDs", func() {
 			Cache:   opts,
 		})
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("no matches for kind"))
+		Expect(err.Error()).To(ContainSubstring("no matches for"))
 	})
 
 	It("starts a manager when Cilium, Gateway API and MultiNetworkPolicy CRDs are absent", func() {
@@ -142,13 +142,50 @@ var _ = Describe("Manager cache options without optional CRDs", func() {
 		Expect(mgr).NotTo(BeNil())
 	})
 
-	// Unit-level companion to the partial-Kueue spec: no Kueue informer of any kind may be
-	// registered unless every Kueue kind the cache uses is served. Fake predicate, so the
-	// Workload Topology and WorkloadPriorityClass gaps are asserted directly.
-	It("registers no Kueue informer when Topology or WorkloadPriorityClass is not served", func() {
+	// Core Kueue present without optional Topology/WorkloadPriorityClass: core Kueue
+	// informers (LocalQueue, ClusterQueue, Cohort, ResourceFlavor) ARE registered while
+	// missing optional Kueue CRDs are skipped individually without disabling Kueue.
+	It("registers core Kueue informers while skipping unserved optional Topology and WorkloadPriorityClass", func() {
 		served := func(gvk schema.GroupVersionKind) bool {
 			return gvk != kueue.TopologyGVK && gvk != kueue.WorkloadPriorityClassGVK
 		}
+		Expect(KueueServed(served)).To(BeTrue())
+		opts := BuildManagerCacheOptionsForMode(ManagerCacheOptionsInput{
+			Mode: ModeAll,
+			EnabledControllers: map[string]bool{
+				NameWorkspace: true,
+				NameQueue:     true,
+			},
+			EnableKueue:       true,
+			OptionalAPIServed: served,
+			PlatformNamespace: configNamespace,
+			ManagersNamespace: "workspace-managers",
+			AccountsNamespace: naming.AccountsNamespace,
+		})
+		for _, gvk := range []schema.GroupVersionKind{
+			kueue.LocalQueueGVK,
+			kueue.ClusterQueueGVK,
+			kueue.CohortGVK,
+			kueue.ResourceFlavorGVK,
+			kueue.WorkloadGVK,
+		} {
+			Expect(opts.ByObject).To(HaveKey(unstructuredCacheKey(gvk)), "kind %s", gvk.Kind)
+		}
+		for _, gvk := range []schema.GroupVersionKind{
+			kueue.TopologyGVK,
+			kueue.WorkloadPriorityClassGVK,
+		} {
+			Expect(opts.ByObject).NotTo(HaveKey(unstructuredCacheKey(gvk)), "kind %s", gvk.Kind)
+		}
+	})
+
+	// Missing core Kueue CRD (e.g. ResourceFlavor or Cohort): no Kueue informer of any
+	// kind is registered.
+	It("registers no Kueue informer when any core Kueue kind is not served", func() {
+		served := func(gvk schema.GroupVersionKind) bool {
+			return gvk != kueue.ResourceFlavorGVK
+		}
+		Expect(KueueServed(served)).To(BeFalse())
 		opts := BuildManagerCacheOptionsForMode(ManagerCacheOptionsInput{
 			Mode: ModeAll,
 			EnabledControllers: map[string]bool{

@@ -446,6 +446,9 @@ func (r *WorkspaceRegistryReconciler) handleDeletion(ctx context.Context, ws *v1
 	}
 	curNS := &corev1.Namespace{}
 	nsErr := r.Get(ctx, types.NamespacedName{Name: ns}, curNS)
+	if apierrors.IsNotFound(nsErr) && r.APIReader != nil {
+		nsErr = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, curNS)
+	}
 	if nsErr != nil && !apierrors.IsNotFound(nsErr) {
 		return ctrl.Result{}, nsErr
 	}

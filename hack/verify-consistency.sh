@@ -531,10 +531,10 @@ section "17. Webhook -> VAP chained admission consistency (BUG-02, BUG-03, SEC-1
 
 envtest_assets="${KUBEBUILDER_ASSETS:-}"
 if [ -z "$envtest_assets" ] && [ -x "./bin/setup-envtest" ]; then
-  envtest_assets="$(./bin/setup-envtest use --bin-dir "$ROOT_DIR/bin/k8s" -p path 2>/dev/null || true)"
+  envtest_assets="$(./bin/setup-envtest use --bin-dir "$ROOT_DIR/bin" -p path 2>/dev/null || true)"
 fi
 if [ -n "$envtest_assets" ] && command -v go >/dev/null 2>&1 && command -v helm >/dev/null 2>&1; then
-  if KUBEBUILDER_ASSETS="$envtest_assets" go test -count=1 -run '^TestControllers$' ./internal/controller/... -- -ginkgo.focus="Gate 17" >"$tmp_dir/gate17.out" 2>&1; then
+  if KUBEBUILDER_ASSETS="$envtest_assets" go test -count=1 -run '^TestControllers$' ./internal/controller -ginkgo.focus="Gate 17" >"$tmp_dir/gate17.out" 2>&1; then
     pass "live envtest Webhook -> VAP chained admission specs passed"
   else
     fail "Webhook -> VAP chained admission gate failed:"

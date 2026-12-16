@@ -1011,3 +1011,152 @@ func TestB1_WorkspaceMutatorMaterializationDeletionProtectionAndSharding(t *test
 		t.Fatalf("safety-net template merge mismatch: %+v", nsInfo)
 	}
 }
+
+func TestWorkspaceMutatorDefersAdminRegistryDefaultsAndValidatesMergedQueues(t *testing.T) {
+	s := testScheme(t)
+	tpl := &v1.WorkspaceTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "admin-reg-tpl"},
+		Spec: v1.WorkspaceTemplateSpec{
+			Defaults: v1.WorkspaceTemplateDefaults{
+				Registry: &v1.WorkspaceRegistrySpec{
+					Enabled:        new(true),
+					AllowAdopt:     new(true),
+					DeletionPolicy: "Delete",
+				},
+				Compute: &v1.WorkspaceComputeSpec{
+					OnDemand: &v1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+				},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(tpl).Build()
+	m := &WorkspaceMutator{Client: c}
+
+	// 1. Tier 1 caller referencing template with admin-only registry defaults:
+	// allowAdopt=true and deletionPolicy=Delete are deferred to controller so VAP passes.
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-reg"},
+		Spec: v1.WorkspaceSpec{
+			TemplateRef: &v1.WorkspaceTemplateRef{Name: "admin-reg-tpl"},
+		},
+	}
+	raw, _ := json.Marshal(ws)
+	resp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if !resp.Allowed {
+		t.Fatalf("expected Workspace allowed, got %+v", resp.Result)
+	}
+	var out v1.Workspace
+	if err := json.Unmarshal(applyAdmissionPatches(t, raw, resp), &out); err != nil {
+		t.Fatalf("unmarshal patched Workspace: %v", err)
+	}
+	if out.Spec.Registry == nil || !out.Spec.Registry.IsEnabled() {
+		t.Fatalf("expected registry enabled from template, got %+v", out.Spec.Registry)
+	}
+	if out.Spec.Registry.AllowAdopt != nil && *out.Spec.Registry.AllowAdopt {
+		t.Fatalf("expected allowAdopt=true deferred at admission time, got %+v", out.Spec.Registry)
+	}
+	if out.Spec.Registry.DeletionPolicy == "Delete" {
+		t.Fatalf("expected deletionPolicy=Delete deferred at admission time, got %+v", out.Spec.Registry)
+	}
+
+	// 2. Invalid merged compute (defaultQueue=reserved without reserved queue in template or spec) is denied.
+	badWS := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-bad-q"},
+		Spec: v1.WorkspaceSpec{
+			TemplateRef: &v1.WorkspaceTemplateRef{Name: "admin-reg-tpl"},
+			Compute: &v1.WorkspaceComputeSpec{
+				DefaultQueue: naming.ReservedQueueName,
+			},
+		},
+	}
+	badRaw, _ := json.Marshal(badWS)
+	badResp := m.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Object:    runtime.RawExtension{Raw: badRaw},
+		},
+	})
+	if badResp.Allowed {
+		t.Fatal("expected invalid post-merge defaultQueue=reserved without reserved queue to be denied")
+	}
+}
+
+func TestOptionalModeRDMAValidatesDisallowedAnnotations(t *testing.T) {
+	s := testScheme(t)
+	nsOpt := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-opt-rdma",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-opt-rdma",
+				naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+			},
+		},
+	}
+	badIT := &v1.InstanceType{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-rdma-bad-ip"},
+		Spec: v1.InstanceTypeSpec{
+			CPU:      resource.MustParse("8"),
+			Memory:   resource.MustParse("64Gi"),
+			GPU:      1,
+			GPUModel: "h800",
+			RDMA: &v1.InstanceTypeRDMASpec{
+				Mode:      v1.RDMAModeMultus,
+				Resources: corev1.ResourceList{"rdma/hca": resource.MustParse("1")},
+				Annotations: map[string]string{
+					"ipam.spidernet.io/ip": "10.0.0.99",
+				},
+			},
+		},
+	}
+	cfg := newPlatformLoaderForTest(t, s, `
+instanceTypes:
+  rdma:
+    forbiddenAnnotationKeys:
+      - ipam.spidernet.io/ip
+`)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(nsOpt, badIT).Build()
+	pm := &PodMutator{Client: c, CatalogReader: c, Decoder: admission.NewDecoder(s), Config: cfg}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "opt-rdma-pod",
+			Namespace: "team-opt-rdma",
+			Labels:    map[string]string{naming.LabelNetworkRDMA: "true"},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "trainer",
+				Image: "nvcr.io/nvidia/pytorch:25.01",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("4"),
+						corev1.ResourceMemory: resource.MustParse("16Gi"),
+						"nvidia.com/gpu":      resource.MustParse("1"),
+					},
+					Limits: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("4"),
+						corev1.ResourceMemory: resource.MustParse("16Gi"),
+						"nvidia.com/gpu":      resource.MustParse("1"),
+					},
+				},
+			}},
+		},
+	}
+	raw, _ := json.Marshal(pod)
+	resp := pm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-opt-rdma",
+			UserInfo:  authnv1.UserInfo{Username: "alice"},
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if resp.Allowed {
+		t.Fatal("expected Optional-mode RDMA Pod matching InstanceType with forbidden static-IP annotation to be denied")
+	}
+}
