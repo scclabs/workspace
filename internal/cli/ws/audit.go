@@ -140,9 +140,18 @@ func (s *Service) collectAuditSnapshot(ctx context.Context, now time.Time) (*aud
 	if saErr != nil {
 		return nil, fmt.Errorf("list tenant ServiceAccounts in %s: %w", accNS, saErr)
 	}
+	nsToWorkspace := make(map[string]string, len(workspaces))
+	for i := range workspaces {
+		if targetNS := strings.TrimSpace(workspaces[i].Status.Namespace); targetNS != "" {
+			nsToWorkspace[targetNS] = workspaces[i].Name
+		}
+	}
 	for i := range saList.Items {
 		sa := &saList.Items[i]
 		wsName := sa.Labels[naming.LabelWorkspace]
+		if wsName == "" {
+			wsName = nsToWorkspace[sa.Labels[naming.LabelAccessNamespace]]
+		}
 		if wsName == "" {
 			continue
 		}

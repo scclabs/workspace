@@ -49,6 +49,26 @@ rules:
   - create
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: workspace-platform-config-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  resourceNames:
+  - workspace-platform
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: workspace-platform-client
@@ -223,10 +243,13 @@ spec:
         oldObject.metadata.labels[?'workspace.scclabs.dev/granted-by-tier'].orValue('') == 'platform' &&
         oldObject.roleRef.kind == 'ClusterRole' &&
         oldObject.roleRef.name in ['workspace-admin', 'workspace-edit', 'workspace-view', 'workspace-external-runner'] &&
-        has(oldObject.subjects) && size(oldObject.subjects) > 0 &&
-        oldObject.subjects.all(s,
-          (s.kind == 'ServiceAccount' && has(s.namespace) && s.namespace == {{ $accountsNSCEL }}) ||
-          (s.kind in ['User', 'Group'] && has(s.name) && !s.name.startsWith('system:') && !s.name.startsWith('kubeadm:'))))
+        ((request.operation == 'DELETE' &&
+          oldObject.metadata.?annotations[?'workspace.scclabs.dev/access-frozen'].orValue('') == 'true' &&
+          (!has(oldObject.subjects) || size(oldObject.subjects) == 0)) ||
+         (has(oldObject.subjects) && size(oldObject.subjects) > 0 &&
+          oldObject.subjects.all(s,
+            (s.kind == 'ServiceAccount' && has(s.namespace) && s.namespace == {{ $accountsNSCEL }}) ||
+            (s.kind in ['User', 'Group'] && has(s.name) && !s.name.startsWith('system:') && !s.name.startsWith('kubeadm:'))))))
     message: "platform managers may only update or delete Tier-1-managed tenant RoleBindings labelled workspace.scclabs.dev/granted-by-tier=platform"
     reason: Forbidden
   # SEC-12 / SEC-01: Forbid non-cluster-admin callers from forging or clearing suspension freeze annotations.

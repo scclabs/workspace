@@ -236,10 +236,13 @@ func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(ctx context.Context, ex
 	}
 	r.Accounting.SetExtraGPUResources(extra)
 	if r.Client != nil {
-		var pods corev1.PodList
-		if err := r.List(ctx, &pods); err == nil {
-			r.Accounting.ResyncPods(pods.Items)
-		}
+		_ = r.Accounting.ResyncFromFunc(func() ([]corev1.Pod, error) {
+			var pods corev1.PodList
+			if err := r.List(ctx, &pods); err != nil {
+				return nil, err
+			}
+			return pods.Items, nil
+		})
 	}
 }
 
@@ -256,9 +259,6 @@ func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.lastExtraGPUs = slices.Clone(initCfg.GPU.ResourceNames)
 			r.debounceMu.Unlock()
 			r.Accounting.SetExtraGPUResources(initCfg.GPU.ResourceNames)
-		}
-		if err := r.Accounting.AttachToManager(context.Background(), mgr); err != nil {
-			return err
 		}
 	} else {
 		if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Pod{}, "spec.nodeName", func(obj client.Object) []string {
@@ -305,12 +305,19 @@ func (r *ResourcePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	})
 
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.ResourcePool{}, builder.WithPredicates(specOrDeletionPredicate)).
 		Watches(&corev1.Node{}, r.nodeWatchHandler(), builder.WithPredicates(nodeChangedPredicate())).
-		Watches(&corev1.Pod{}, r.podWatchHandler(), builder.WithPredicates(podChanged)).
 		Watches(&v1.Workspace{}, allPools, builder.WithPredicates(workspaceReservationPredicate())).
-		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig)).
+		Watches(&corev1.ConfigMap{}, configChanged, builder.WithPredicates(isPlatformConfig))
+	if r.Accounting != nil {
+		// Single Pod informer handler updates NodeAccountingStore strictly BEFORE
+		// enqueueing ResourcePool reconciles (eliminating cross-listener races).
+		b = b.Watches(&corev1.Pod{}, r.podWatchHandler())
+	} else {
+		b = b.Watches(&corev1.Pod{}, r.podWatchHandler(), builder.WithPredicates(podChanged))
+	}
+	return b.
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Named("resourcepool").
 		Complete(r)
@@ -365,16 +372,42 @@ func (r *ResourcePoolReconciler) podWatchHandler() handler.EventHandler {
 			q.Add(req)
 		}
 	}
+	podTerminal := func(p *corev1.Pod) bool {
+		return p != nil && (p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed)
+	}
 	return handler.Funcs{
 		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueuePod(ctx, e.Object, q)
+			if r.Accounting != nil {
+				r.Accounting.OnAdd(e.Object, false)
+			}
+			if scheduledPod(e.Object) {
+				enqueuePod(ctx, e.Object, q)
+			}
 		},
 		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
-			enqueuePod(ctx, e.Object, q)
+			if r.Accounting != nil {
+				r.Accounting.OnDelete(e.Object)
+			}
+			if scheduledPod(e.Object) {
+				enqueuePod(ctx, e.Object, q)
+			}
 		},
 		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			oldPod, _ := e.ObjectOld.(*corev1.Pod)
 			newPod, _ := e.ObjectNew.(*corev1.Pod)
+			summaryChanged := false
+			if r.Accounting != nil {
+				extra := r.Accounting.loadExtraGPUs()
+				summaryChanged = summarizePod(oldPod, extra) != summarizePod(newPod, extra)
+				if summaryChanged {
+					r.Accounting.UpsertPod(newPod)
+				}
+			}
+			if !summaryChanged &&
+				(oldPod == nil || newPod == nil ||
+					(oldPod.Spec.NodeName == newPod.Spec.NodeName && podTerminal(oldPod) == podTerminal(newPod))) {
+				return
+			}
 			if newPod != nil && newPod.Spec.NodeName != "" {
 				enqueuePod(ctx, newPod, q)
 			}
@@ -816,6 +849,7 @@ func (r *ResourcePoolReconciler) familyHasGuaranteedGPUsWithConfig(
 	computeCfg platform.ComputeConfig,
 ) (bool, error) {
 	gpuModel := pool.Spec.GPUModel
+	rdma := pool.Spec.RDMA
 	if strings.TrimSpace(gpuModel) == "" && len(matchedNodes) > 0 {
 		// Sort defensively so callers passing an unsorted slice still resolve deterministically.
 		sorted := matchedNodes
@@ -833,12 +867,13 @@ func (r *ResourcePoolReconciler) familyHasGuaranteedGPUsWithConfig(
 				gpuModel = strings.TrimSpace(n.Labels[naming.LabelGPUModel])
 			}
 			if strings.TrimSpace(gpuModel) != "" {
+				rdma = instancetype.NodeHasRDMA(n)
 				break
 			}
 		}
 	}
-	poolFam := naming.HardwareFamilyKey(gpuModel, pool.Spec.RDMA)
-	if r.Topology != nil && computeCfg.EffectiveReservedEnabled() {
+	poolFam := naming.HardwareFamilyKey(gpuModel, rdma)
+	if r.Topology != nil && r.Topology.HasSyncedWorkspaces() && computeCfg.EffectiveReservedEnabled() {
 		return r.Topology.FamilyHasGuaranteedGPUs(poolFam), nil
 	}
 	var workspaces v1.WorkspaceList

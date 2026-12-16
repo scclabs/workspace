@@ -423,19 +423,8 @@ func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admiss
 	// SEC-07: Enforce protected workload immutability on */scale BEFORE allowing
 	// replicas==0 or replicas>=2 so non-trusted tenants cannot DoS or bypass Kueue
 	// quotas on platform-owned trusted-workload or helper controllers.
-	if parent.GetAnnotations()[naming.AnnotationTrustedWorkload] == valueTrue {
-		return admission.Denied("cannot scale protected trusted-workload via /scale subresource"), reasonSecurityGuard
-	}
-	if helperKey, isHelper := helperRoleLabelKey(parent.GetLabels(), cfg, m.EnabledIntegrations); isHelper {
-		return admission.Denied(fmt.Sprintf("cannot scale protected %s=helper workload via /scale subresource", helperKey)), reasonSecurityGuard
-	}
-	tmplMetaAnns := stringMapAt(parent.Object, "spec", "template", "metadata", "annotations")
-	tmplMetaLabels := stringMapAt(parent.Object, "spec", "template", "metadata", metaKeyLabels)
-	if tmplMetaAnns[naming.AnnotationTrustedWorkload] == valueTrue {
-		return admission.Denied("cannot scale protected trusted-workload via /scale subresource"), reasonSecurityGuard
-	}
-	if helperKey, isHelper := helperRoleLabelKey(tmplMetaLabels, cfg, m.EnabledIntegrations); isHelper {
-		return admission.Denied(fmt.Sprintf("cannot scale protected %s=helper workload via /scale subresource", helperKey)), reasonSecurityGuard
+	if denyMsg := m.checkScaleTargetProtected(parent, gvk.Kind, cfg); denyMsg != "" {
+		return admission.Denied(denyMsg), reasonSecurityGuard
 	}
 	if scale.Spec.Replicas == 0 || scale.Spec.Replicas >= 2 {
 		return admission.Allowed("scale replicas allowed"), reasonOK
@@ -451,6 +440,36 @@ func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admiss
 		return admission.Denied(err.Error()), reasonRDMAPolicy
 	}
 	return admission.Allowed("multi-node RDMA scale allowed"), reasonOK
+}
+
+func (m *WorkloadMutator) checkScaleTargetProtected(parent *unstructured.Unstructured, kind string, cfg *platform.Config) string {
+	checkMeta := func(labels, anns map[string]string) string {
+		if anns[naming.AnnotationTrustedWorkload] == valueTrue {
+			return "cannot scale protected trusted-workload via /scale subresource"
+		}
+		if helperKey, isHelper := helperRoleLabelKey(labels, cfg, m.EnabledIntegrations); isHelper {
+			return fmt.Sprintf("cannot scale protected %s=helper workload via /scale subresource", helperKey)
+		}
+		return ""
+	}
+	if msg := checkMeta(parent.GetLabels(), parent.GetAnnotations()); msg != "" {
+		return msg
+	}
+	metaPaths := [][]string{{metaKeySpec, "template", metaKeyMetadata}}
+	if kind == kindLeaderWorkerSet {
+		metaPaths = append(metaPaths,
+			[]string{metaKeySpec, "leaderWorkerTemplate", "leaderTemplate", metaKeyMetadata},
+			[]string{metaKeySpec, "leaderWorkerTemplate", "workerTemplate", metaKeyMetadata},
+		)
+	}
+	for _, p := range metaPaths {
+		labels := stringMapAt(parent.Object, append(slices.Clone(p), metaKeyLabels)...)
+		anns := stringMapAt(parent.Object, append(slices.Clone(p), metaKeyAnnotations)...)
+		if msg := checkMeta(labels, anns); msg != "" {
+			return msg
+		}
+	}
+	return ""
 }
 
 func scaleTargetGVK(res metav1.GroupVersionResource) (schema.GroupVersionKind, bool) {
@@ -606,6 +625,12 @@ func findProtectedWorkloadMarker(
 		}
 	}
 	for i := range oldTemplates {
+		if oldTemplates[i].parentAnnotations[naming.AnnotationTrustedWorkload] == valueTrue {
+			return naming.AnnotationTrustedWorkload
+		}
+		if helperKey, ok := helperRoleLabelKey(oldTemplates[i].parentLabels, cfg, enabledIntegrations); ok {
+			return helperKey + "=" + workloadRoleHelper
+		}
 		if oldTemplates[i].annotations[naming.AnnotationTrustedWorkload] == valueTrue {
 			return naming.AnnotationTrustedWorkload
 		}
@@ -1248,6 +1273,9 @@ func collectKueueProtectedLabelsEnv(
 		record("spec.jobTemplate", cronMeta.labels)
 	}
 	for i := range templates {
+		if templates[i].parentMetaPath != "" {
+			record(templates[i].parentMetaPath, templates[i].parentLabels)
+		}
 		record(templates[i].path, templates[i].labels)
 	}
 	if env.Kind == kindTrainJob && bytes.Contains(env.Spec, []byte(labelKueuePrefix)) {
@@ -1328,6 +1356,10 @@ func collectPreservedProtectedMetadataEnv(
 		recordMap("spec.jobTemplate", "annotations", oldCronMeta.annotations)
 	}
 	for i := range oldTemplates {
+		if oldTemplates[i].parentMetaPath != "" {
+			recordMap(oldTemplates[i].parentMetaPath, "labels", oldTemplates[i].parentLabels)
+			recordMap(oldTemplates[i].parentMetaPath, "annotations", oldTemplates[i].parentAnnotations)
+		}
 		recordMap(oldTemplates[i].path, "labels", oldTemplates[i].labels)
 		recordMap(oldTemplates[i].path, "annotations", oldTemplates[i].annotations)
 	}
@@ -1581,34 +1613,23 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	wctx *workloadMutationContext,
 	entry *extractedTemplate,
 ) (bool, bool, error) {
+	if entry.parentMetaPath != "" {
+		parentExempt, err := m.validatePodTemplateMetadata(entry.parentMetaPath, entry.parentLabels, entry.parentAnnotations, wctx)
+		if err != nil || parentExempt {
+			return false, false, err
+		}
+	}
 	tmplLabels := entry.labels
 	tmplAnns := entry.annotations
 	exempt, err := m.validatePodTemplateMetadata(entry.path, tmplLabels, tmplAnns, wctx)
 	if err != nil || exempt {
 		return false, false, err
 	}
-
-	topLabels := wctx.env.Metadata.Labels
-	topAnns := wctx.env.Metadata.Annotations
-	// BUG-17: Include CronJob.spec.jobTemplate.metadata alongside top-level CronJob metadata.
-	if wctx.env.Kind == kindCronJob && wctx.cronMeta != nil {
-		if len(wctx.cronMeta.labels) > 0 {
-			merged := maps.Clone(topLabels)
-			if merged == nil {
-				merged = make(map[string]string, len(wctx.cronMeta.labels))
-			}
-			maps.Copy(merged, wctx.cronMeta.labels)
-			topLabels = merged
-		}
-		if len(wctx.cronMeta.annotations) > 0 {
-			merged := maps.Clone(topAnns)
-			if merged == nil {
-				merged = make(map[string]string, len(wctx.cronMeta.annotations))
-			}
-			maps.Copy(merged, wctx.cronMeta.annotations)
-			topAnns = merged
-		}
+	if entry.podSpec == nil && !isNonNullJSON(entry.specRaw) {
+		return false, false, nil
 	}
+
+	topLabels, topAnns := effectiveTemplateTopMeta(wctx, entry)
 	rdmaRequested, err := resolveTemplateRDMA(tmplLabels, tmplAnns, topLabels, topAnns)
 	if err != nil {
 		return false, false, err
@@ -1671,21 +1692,8 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	if qErr != nil {
 		return false, false, qErr
 	}
-	if !wctx.trusted && isServingWorkloadKind(wctx.env.Kind) && wctx.effectiveQueue != "" {
-		if tmplLabels[labelKueueQueueName] == "" {
-			ensureLabelsWritable()
-			ensureSpecSnap()
-			tmplLabels[labelKueueQueueName] = wctx.effectiveQueue
-			queueAligned = true
-		}
-		if !wctx.isKueueCaller {
-			if wpc := defaultWorkloadPriorityClassForQueue(wctx.effectiveQueue); wpc != "" && tmplLabels[naming.LabelKueuePriorityClass] == "" {
-				ensureLabelsWritable()
-				ensureSpecSnap()
-				tmplLabels[naming.LabelKueuePriorityClass] = wpc
-				queueAligned = true
-			}
-		}
+	if applyServingQueueLabels(wctx, &tmplLabels, ensureLabelsWritable, ensureSpecSnap) {
+		queueAligned = true
 	}
 
 	itName := resolveTemplateInstanceType(tmplLabels, topLabels, wctx.defaultIT)
@@ -1699,6 +1707,49 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		ctx, wctx, entry, podSpec, itName, topLabels, topAnns, &origSpec, ensureSpecSnap, ensureLabelsWritable, ensureAnnsWritable,
 		origLabels, &tmplLabels, origAnns, &tmplAnns, queueAligned,
 	)
+}
+
+func effectiveTemplateTopMeta(wctx *workloadMutationContext, entry *extractedTemplate) (map[string]string, map[string]string) {
+	topLabels := wctx.env.Metadata.Labels
+	topAnns := wctx.env.Metadata.Annotations
+	// BUG-17: Include CronJob.spec.jobTemplate.metadata alongside top-level CronJob metadata.
+	if wctx.env.Kind == kindCronJob && wctx.cronMeta != nil {
+		topLabels = mergeStringMaps(topLabels, wctx.cronMeta.labels)
+		topAnns = mergeStringMaps(topAnns, wctx.cronMeta.annotations)
+	}
+	// Include JobSet/TrainingRuntime replicatedJobs[].template.metadata alongside top-level
+	// metadata so child Job instance-type / RDMA labels cannot bypass JobSet Kueue accounting.
+	if entry.parentMetaPath != "" {
+		topLabels = mergeStringMaps(topLabels, entry.parentLabels)
+		topAnns = mergeStringMaps(topAnns, entry.parentAnnotations)
+	}
+	return topLabels, topAnns
+}
+
+func applyServingQueueLabels(
+	wctx *workloadMutationContext,
+	tmplLabels *map[string]string,
+	ensureLabelsWritable, ensureSpecSnap func(),
+) bool {
+	if wctx.trusted || !isServingWorkloadKind(wctx.env.Kind) || wctx.effectiveQueue == "" {
+		return false
+	}
+	changed := false
+	if (*tmplLabels)[labelKueueQueueName] == "" {
+		ensureLabelsWritable()
+		ensureSpecSnap()
+		(*tmplLabels)[labelKueueQueueName] = wctx.effectiveQueue
+		changed = true
+	}
+	if !wctx.isKueueCaller {
+		if wpc := defaultWorkloadPriorityClassForQueue(wctx.effectiveQueue); wpc != "" && (*tmplLabels)[naming.LabelKueuePriorityClass] == "" {
+			ensureLabelsWritable()
+			ensureSpecSnap()
+			(*tmplLabels)[naming.LabelKueuePriorityClass] = wpc
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(

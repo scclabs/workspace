@@ -175,6 +175,7 @@ func (s ShardRebalancer) rebalanceStandaloneNamespaces(ctx context.Context, r cl
 		return 0, fmt.Errorf("list namespaces for standalone shard rebalance: %w", err)
 	}
 	updated := 0
+	matchManaged := client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy}
 	for i := range nsList.Items {
 		ns := &nsList.Items[i]
 		if !isStandaloneManagedNamespace(ns) {
@@ -192,6 +193,57 @@ func (s ShardRebalancer) rebalanceStandaloneNamespaces(ctx context.Context, r cl
 			}
 			updated++
 		}
+		nChildren, err := s.rebalanceStandaloneNamespaceChildren(ctx, r, ns.Name, wantShard, matchManaged)
+		updated += nChildren
+		if err != nil {
+			return updated, err
+		}
+	}
+	return updated, nil
+}
+
+func (s ShardRebalancer) rebalanceStandaloneNamespaceChildren(
+	ctx context.Context,
+	r client.Reader,
+	nsName, wantShard string,
+	matchManaged client.MatchingLabels,
+) (int, error) {
+	updated := 0
+	patchIfMismatched := func(obj client.Object) error {
+		if !obj.GetDeletionTimestamp().IsZero() {
+			return nil
+		}
+		lbls := obj.GetLabels()
+		if lbls[naming.LabelShard] == wantShard {
+			return nil
+		}
+		base := obj.DeepCopyObject().(client.Object)
+		if lbls == nil {
+			lbls = map[string]string{}
+		}
+		lbls[naming.LabelShard] = wantShard
+		obj.SetLabels(lbls)
+		if err := s.Client.Patch(ctx, obj, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+			if apierrors.IsForbidden(err) {
+				logf.FromContext(ctx).WithName("shard-rebalancer").V(1).Info(
+					"Skipping standalone child shard label patch without RBAC permission",
+					"namespace", nsName, "name", obj.GetName(),
+				)
+				return nil
+			}
+			return err
+		}
+		updated++
+		return nil
+	}
+	opts := []client.ListOption{client.InNamespace(nsName), matchManaged}
+	if err := rebalanceTypedList(ctx, r, nsName, "ConfigMap", &corev1.ConfigMapList{},
+		func(l *corev1.ConfigMapList) []corev1.ConfigMap { return l.Items }, opts, patchIfMismatched); err != nil {
+		return updated, err
+	}
+	if err := rebalanceTypedList(ctx, r, nsName, "Secret", &corev1.SecretList{},
+		func(l *corev1.SecretList) []corev1.Secret { return l.Items }, opts, patchIfMismatched); err != nil {
+		return updated, err
 	}
 	return updated, nil
 }

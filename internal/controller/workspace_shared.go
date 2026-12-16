@@ -158,7 +158,9 @@ func isSyncManagedSharedResource(labels map[string]string, wsName string) bool {
 		return false
 	}
 	if wsName != "" {
-		return labels[naming.LabelWorkspace] == wsName
+		// Allow adopting/pruning pre-existing standalone shared resources (LabelWorkspace=="")
+		// inside a Workspace-owned namespace without conflicting.
+		return labels[naming.LabelWorkspace] == wsName || labels[naming.LabelWorkspace] == ""
 	}
 	return labels[naming.LabelWorkspace] == ""
 }
@@ -438,19 +440,22 @@ func (s *sharedResourceSyncer) syncConfigMaps(
 				Data:       data,
 				BinaryData: binData,
 			})
-			if apierrors.IsAlreadyExists(createErr) {
-				log.Info("Skipping shared ConfigMap conflict with unmanaged object",
-					"namespace", nsName, "configMap", targetName)
-				recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceConflict, "SyncSharedResource",
-					"ConfigMap %s/%s already exists and is not managed as a shared resource", nsName, targetName)
+			if createErr == nil {
 				continue
 			}
-			if createErr != nil {
+			if !apierrors.IsAlreadyExists(createErr) {
 				return desired, fmt.Errorf("create shared ConfigMap %s/%s: %w", nsName, targetName, createErr)
 			}
-			continue
-		}
-		if err != nil {
+			// Re-read via uncached APIReader on AlreadyExists to repair stale LabelShard/LabelWorkspace
+			// on objects hidden from a shard-filtered cache instead of flagging false conflicts.
+			existing = &corev1.ConfigMap{}
+			if getErr := s.uncachedReader().Get(ctx, types.NamespacedName{Namespace: nsName, Name: targetName}, existing); getErr != nil {
+				if apierrors.IsNotFound(getErr) {
+					continue
+				}
+				return desired, getErr
+			}
+		} else if err != nil {
 			return desired, err
 		}
 		if !isSyncManagedSharedResource(existing.Labels, wsName) {
@@ -499,93 +504,18 @@ func (s *sharedResourceSyncer) syncSecrets(
 			continue
 		}
 		desired[targetName] = struct{}{}
-		srcNS := ref.EffectiveNamespace(s.platformNamespace)
-		src := &corev1.Secret{}
-		if err := s.getSourceSecret(ctx, srcNS, ref.Name, src); err != nil {
-			if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-				// SEC-18: Remove from desired so deleted or revoked source Secrets are
-				// pruned from tenant namespaces instead of lingering indefinitely.
-				delete(desired, targetName)
-				log.Info("Skipping unavailable shared Secret", "namespace", nsName, "source", srcNS+"/"+ref.Name)
-				recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceMissing, "SyncSharedResource",
-					"Source Secret %s/%s is unavailable", srcNS, ref.Name)
-				continue
-			}
-			return desired, 0, fmt.Errorf("get shared Secret %s/%s: %w", srcNS, ref.Name, err)
-		}
-		if blockErr := platform.ValidateSharedSecretSourceWithPrefixes(src, s.platformNamespace, blockedNames, reservedPrefixes); blockErr != nil {
-			delete(desired, targetName)
-			log.Info("Blocked unsafe shared Secret",
-				"namespace", nsName, "source", srcNS+"/"+ref.Name, "reason", blockErr.Error())
-			recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceBlocked, "SyncSharedResource",
-				"Blocked mirroring Secret %s/%s: %s", srcNS, ref.Name, blockErr.Error())
-			continue
-		}
-
-		lbls := syncSharedLabels(wsName, shardLabel)
-		var anns map[string]string
-		if ref.AttachImagePullSecret {
-			anns = map[string]string{annotationSharedAttachPullSecret: valueTrue}
-		}
-		data := secretPayloadData(src)
-		secType := effectiveSecretType(src.Type)
-
-		// Managed Secrets are in the manager cache, so check cache first.
-		existing := &corev1.Secret{}
-		err := s.client.Get(ctx, types.NamespacedName{Namespace: nsName, Name: targetName}, existing)
-		wasAttached := false
-		switch {
-		case apierrors.IsNotFound(err):
-			createErr := s.client.Create(ctx, &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: targetName, Namespace: nsName, Labels: lbls, Annotations: anns},
-				Type:       secType,
-				Data:       data,
-			})
-			if apierrors.IsAlreadyExists(createErr) {
-				log.Info("Skipping shared Secret conflict with unmanaged object",
-					"namespace", nsName, "secret", targetName)
-				recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceConflict, "SyncSharedResource",
-					"Secret %s/%s already exists and is not managed as a shared resource", nsName, targetName)
-				continue
-			}
-			if createErr != nil {
-				return desired, 0, fmt.Errorf("create shared Secret %s/%s: %w", nsName, targetName, createErr)
-			}
-		case err != nil:
+		keep, attach, err := s.syncSingleSecret(
+			ctx, eventObj, nsName, wsName, shardLabel, ref, targetName, blockedNames, reservedPrefixes,
+		)
+		if err != nil {
 			return desired, 0, err
-		case !isSyncManagedSharedResource(existing.Labels, wsName):
-			log.Info("Skipping shared Secret conflict with unmanaged object",
-				"namespace", nsName, "secret", targetName)
-			recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceConflict, "SyncSharedResource",
-				"Secret %s/%s already exists and is not managed as a shared resource", nsName, targetName)
-			continue
-		default:
-			wasAttached = existing.Annotations[annotationSharedAttachPullSecret] == valueTrue
-			if effectiveSecretType(existing.Type) != secType {
-				if delErr := client.IgnoreNotFound(s.client.Delete(ctx, existing)); delErr != nil {
-					return desired, 0, delErr
-				}
-				if createErr := s.client.Create(ctx, &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{Name: targetName, Namespace: nsName, Labels: lbls, Annotations: anns},
-					Type:       secType,
-					Data:       data,
-				}); createErr != nil {
-					return desired, 0, fmt.Errorf("recreate shared Secret %s/%s: %w", nsName, targetName, createErr)
-				}
-			} else if !maps.Equal(existing.Labels, lbls) || !maps.Equal(existing.Annotations, anns) || !byteMapEqual(existing.Data, data) {
-				existing.Labels = lbls
-				existing.Annotations = anns
-				existing.Data = data
-				if updErr := s.client.Update(ctx, existing); updErr != nil {
-					return desired, 0, fmt.Errorf("update shared Secret %s/%s: %w", nsName, targetName, updErr)
-				}
-			}
 		}
-
-		if ref.AttachImagePullSecret {
+		if !keep {
+			delete(desired, targetName)
+			continue
+		}
+		if attach {
 			addPullSecrets = append(addPullSecrets, targetName)
-		} else if wasAttached {
-			removePullSecrets = append(removePullSecrets, targetName)
 		}
 	}
 	requeue, saErr := syncDefaultSAPullSecrets(ctx, s.client, s.uncachedReader(), nsName, addPullSecrets, removePullSecrets)
@@ -595,15 +525,114 @@ func (s *sharedResourceSyncer) syncSecrets(
 	return desired, requeue, nil
 }
 
+func (s *sharedResourceSyncer) syncSingleSecret(
+	ctx context.Context,
+	eventObj client.Object,
+	nsName, wsName, shardLabel string,
+	ref platform.SharedObjectRef,
+	targetName string,
+	blockedNames, reservedPrefixes []string,
+) (keep bool, attachPullSecret bool, err error) {
+	log := logf.FromContext(ctx)
+	srcNS := ref.EffectiveNamespace(s.platformNamespace)
+	src := &corev1.Secret{}
+	if err := s.getSourceSecret(ctx, srcNS, ref.Name, src); err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			// SEC-18: Remove from desired so deleted or revoked source Secrets are
+			// pruned from tenant namespaces instead of lingering indefinitely.
+			log.Info("Skipping unavailable shared Secret", "namespace", nsName, "source", srcNS+"/"+ref.Name)
+			recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceMissing, "SyncSharedResource",
+				"Source Secret %s/%s is unavailable", srcNS, ref.Name)
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("get shared Secret %s/%s: %w", srcNS, ref.Name, err)
+	}
+	if blockErr := platform.ValidateSharedSecretSourceWithPrefixes(src, s.platformNamespace, blockedNames, reservedPrefixes); blockErr != nil {
+		log.Info("Blocked unsafe shared Secret",
+			"namespace", nsName, "source", srcNS+"/"+ref.Name, "reason", blockErr.Error())
+		recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceBlocked, "SyncSharedResource",
+			"Blocked mirroring Secret %s/%s: %s", srcNS, ref.Name, blockErr.Error())
+		return false, false, nil
+	}
+
+	lbls := syncSharedLabels(wsName, shardLabel)
+	var anns map[string]string
+	if ref.AttachImagePullSecret {
+		anns = map[string]string{annotationSharedAttachPullSecret: valueTrue}
+	}
+	data := secretPayloadData(src)
+	secType := effectiveSecretType(src.Type)
+
+	// Managed Secrets are in the manager cache, so check cache first.
+	existing := &corev1.Secret{}
+	getErr := s.client.Get(ctx, types.NamespacedName{Namespace: nsName, Name: targetName}, existing)
+	if apierrors.IsNotFound(getErr) {
+		createErr := s.client.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: targetName, Namespace: nsName, Labels: lbls, Annotations: anns},
+			Type:       secType,
+			Data:       data,
+		})
+		if createErr == nil {
+			return true, ref.AttachImagePullSecret, nil
+		}
+		if !apierrors.IsAlreadyExists(createErr) {
+			return true, false, fmt.Errorf("create shared Secret %s/%s: %w", nsName, targetName, createErr)
+		}
+		// Re-read via uncached APIReader on AlreadyExists to repair stale LabelShard/LabelWorkspace
+		// on objects hidden from a shard-filtered cache instead of flagging false conflicts.
+		existing = &corev1.Secret{}
+		if readErr := s.uncachedReader().Get(ctx, types.NamespacedName{Namespace: nsName, Name: targetName}, existing); readErr != nil {
+			if apierrors.IsNotFound(readErr) {
+				return true, false, nil
+			}
+			return true, false, readErr
+		}
+	} else if getErr != nil {
+		return true, false, getErr
+	}
+	if !isSyncManagedSharedResource(existing.Labels, wsName) {
+		log.Info("Skipping shared Secret conflict with unmanaged object",
+			"namespace", nsName, "secret", targetName)
+		recordEventf(s.recorder, eventObj, corev1.EventTypeWarning, reasonSharedResourceConflict, "SyncSharedResource",
+			"Secret %s/%s already exists and is not managed as a shared resource", nsName, targetName)
+		return true, false, nil
+	}
+	wasAttached := existing.Annotations[annotationSharedAttachPullSecret] == valueTrue
+	// Detach from ServiceAccount/default BEFORE clearing annotationSharedAttachPullSecret
+	// so a transient SA patch error never permanently orphans the pullSecret reference.
+	if wasAttached && !ref.AttachImagePullSecret {
+		if _, saErr := syncDefaultSAPullSecrets(ctx, s.client, s.uncachedReader(), nsName, nil, []string{targetName}); saErr != nil {
+			return true, false, fmt.Errorf("detach shared imagePullSecret %s from default ServiceAccount in %s: %w", targetName, nsName, saErr)
+		}
+	}
+	if effectiveSecretType(existing.Type) != secType {
+		if delErr := client.IgnoreNotFound(s.client.Delete(ctx, existing)); delErr != nil {
+			return true, false, delErr
+		}
+		if createErr := s.client.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: targetName, Namespace: nsName, Labels: lbls, Annotations: anns},
+			Type:       secType,
+			Data:       data,
+		}); createErr != nil {
+			return true, false, fmt.Errorf("recreate shared Secret %s/%s: %w", nsName, targetName, createErr)
+		}
+	} else if !maps.Equal(existing.Labels, lbls) || !maps.Equal(existing.Annotations, anns) || !byteMapEqual(existing.Data, data) {
+		existing.Labels = lbls
+		existing.Annotations = anns
+		existing.Data = data
+		if updErr := s.client.Update(ctx, existing); updErr != nil {
+			return true, false, fmt.Errorf("update shared Secret %s/%s: %w", nsName, targetName, updErr)
+		}
+	}
+	return true, ref.AttachImagePullSecret, nil
+}
+
 func (s *sharedResourceSyncer) pruneConfigMaps(
 	ctx context.Context, nsName, wsName string, desired map[string]struct{},
 ) error {
 	match := client.MatchingLabels{
 		naming.LabelManagedBy:      naming.ManagedBy,
 		naming.LabelSharedResource: valueTrue,
-	}
-	if wsName != "" {
-		match[naming.LabelWorkspace] = wsName
 	}
 	cmList := &corev1.ConfigMapList{}
 	// Managed ConfigMaps are cached by LabelManagedBy=workspace (P1).
@@ -634,9 +663,6 @@ func (s *sharedResourceSyncer) pruneSecrets(
 	match := client.MatchingLabels{
 		naming.LabelManagedBy:      naming.ManagedBy,
 		naming.LabelSharedResource: valueTrue,
-	}
-	if wsName != "" {
-		match[naming.LabelWorkspace] = wsName
 	}
 	secList := &corev1.SecretList{}
 	// Managed Secrets are cached by LabelManagedBy=workspace.

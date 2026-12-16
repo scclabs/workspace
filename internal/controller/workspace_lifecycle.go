@@ -457,15 +457,19 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 	if enforceSec {
 		labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
 	}
-	egressProxyProfile := resolveWorkspaceEgressProxyProfile(ws, cfg)
-	if egressProxyProfile != "" {
-		labels[naming.LabelEgressProxyProfile] = egressProxyProfile
+	egressProxyProfile := ""
+	if !r.NetworkDisabled {
+		egressProxyProfile = resolveWorkspaceEgressProxyProfile(ws, cfg)
+		if egressProxyProfile != "" {
+			labels[naming.LabelEgressProxyProfile] = egressProxyProfile
+		}
 	}
 	hasCSIMasks := cfg != nil && len(cfg.Storage.CSIConfigMasks) > 0
 	if enforceSec || ws.Spec.Compute != nil || egressProxyProfile != "" || hasCSIMasks || ws.Spec.Registry.IsEnabled() {
 		labels[naming.LabelWebhookMutate] = valueTrue
 	}
-	if boolOrDefault(ws.Spec.SyncSharedResources, !adopted) {
+	syncShared := boolOrDefault(ws.Spec.SyncSharedResources, !adopted)
+	if syncShared {
 		labels[naming.LabelSyncShared] = valueTrue
 	}
 	if ws.Spec.Compute != nil {
@@ -483,7 +487,7 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 	if adopted {
 		annotations[naming.AnnotationAdopted] = valueTrue
 	}
-	if len(cfg.SharedResources.ConfigMaps) > 0 || len(cfg.SharedResources.Secrets) > 0 || hadShared {
+	if syncShared && (len(cfg.SharedResources.ConfigMaps) > 0 || len(cfg.SharedResources.Secrets) > 0 || hadShared) {
 		annotations[naming.AnnotationHasSharedResources] = valueTrue
 	}
 	return labels, annotations
@@ -597,9 +601,17 @@ type reconcileStageResult struct {
 }
 
 func (r *WorkspaceReconciler) reconcileSharedStageIfNeeded(
-	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
+	ctx context.Context, ws *v1.Workspace, curNS *corev1.Namespace, cfg *platform.Config, ns string,
 	adopted, hadShared bool, prev *workspaceSyncState, digests workspaceStageDigests,
 ) (bool, time.Duration, error) {
+	if prev != nil && (prev.dirtyStages&stageShared) == 0 && prev.lastSharedReady && prev.digests.shared == digests.shared {
+		return true, 0, nil
+	}
+	// Always provision CSI mask ConfigMaps even when syncSharedResources=false (e.g. adopted
+	// Workspaces) because PodMutator enforces CSI config masking whenever csiConfigMasks are configured.
+	if err := ensureCSIMaskConfigMapsForNS(ctx, r.Client, cfg, ns, ws.Name, ShardLabelValue(ws.Name, r.ShardCount)); err != nil {
+		return false, 0, err
+	}
 	// LEG-03: WorkspaceReconciler exclusively owns shared resources and CSI mask ConfigMaps
 	// for Workspace-backed namespaces. When syncSharedResources is disabled (or toggled off),
 	// clean up any previously mirrored resources instead of racing with NamespaceSyncReconciler.
@@ -608,14 +620,13 @@ func (r *WorkspaceReconciler) reconcileSharedStageIfNeeded(
 			if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
 				return false, 0, err
 			}
+			if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, nil, map[string]string{
+				naming.AnnotationHasSharedResources: "",
+			}); err != nil {
+				return false, 0, err
+			}
 		}
 		return true, 0, nil
-	}
-	if prev != nil && (prev.dirtyStages&stageShared) == 0 && prev.lastSharedReady && prev.digests.shared == digests.shared {
-		return true, 0, nil
-	}
-	if err := ensureCSIMaskConfigMapsForNS(ctx, r.Client, cfg, ns, ws.Name, ShardLabelValue(ws.Name, r.ShardCount)); err != nil {
-		return false, 0, err
 	}
 	requeue, err := r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared)
 	if err != nil {
@@ -717,54 +728,12 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	digests workspaceStageDigests,
 ) (bool, bool, time.Duration, reconcileStageResult, error) {
 	var stageRes reconcileStageResult
-	var curNS *corev1.Namespace
-	var adopted, hadShared bool
-	var err error
-
-	if r.CoreWorkspaceDisabled {
-		existing := &corev1.Namespace{}
-		if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr != nil {
-			if apierrors.IsNotFound(getErr) && r.APIReader != nil {
-				getErr = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, existing)
-			}
-			if apierrors.IsNotFound(getErr) {
-				setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, phasePending,
-					fmt.Sprintf("waiting for namespace %s to exist while core workspace stage is disabled", ns))
-				return false, effectiveSuspend, 5 * time.Second, stageRes, nil
-			}
-			return false, effectiveSuspend, ttlRequeue, stageRes, getErr
-		}
-		curNS = existing
-		adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
-		hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
-		setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
-			fmt.Sprintf("namespace %s ready", ns))
-	} else {
-		nsShortCircuit := prev != nil && (prev.dirtyStages&stageNamespace) == 0 && prev.digests.namespace == digests.namespace
-		if nsShortCircuit {
-			existing := &corev1.Namespace{}
-			if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr == nil &&
-				existing.Labels[naming.LabelWorkspace] == ws.Name {
-				curNS = existing
-				adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
-				hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
-			} else {
-				nsShortCircuit = false
-			}
-		}
-		if !nsShortCircuit {
-			curNS, adopted, hadShared, err = r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
-			if err != nil {
-				return false, effectiveSuspend, ttlRequeue, stageRes, err
-			}
-			setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
-				fmt.Sprintf("namespace %s ready", ns))
-			if !adopted {
-				if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
-					return false, effectiveSuspend, ttlRequeue, stageRes, err
-				}
-			}
-		}
+	curNS, adopted, hadShared, waitRequeue, err := r.resolveNamespaceForReconcile(ctx, ws, orig, cfg, ns, prev, digests)
+	if err != nil {
+		return false, effectiveSuspend, ttlRequeue, stageRes, err
+	}
+	if waitRequeue > 0 {
+		return false, effectiveSuspend, waitRequeue, stageRes, nil
 	}
 
 	identityDirty := !r.CoreWorkspaceDisabled && (prev == nil || (prev.dirtyStages&stageIdentity) != 0 || prev.digests.identity != digests.identity)
@@ -777,7 +746,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	sharedReady := true
 	var sharedRequeue time.Duration
 	if !r.CoreWorkspaceDisabled {
-		sharedReady, sharedRequeue, err = r.reconcileSharedStageIfNeeded(ctx, ws, cfg, ns, adopted, hadShared, prev, digests)
+		sharedReady, sharedRequeue, err = r.reconcileSharedStageIfNeeded(ctx, ws, curNS, cfg, ns, adopted, hadShared, prev, digests)
 		if err != nil {
 			return false, effectiveSuspend, ttlRequeue, stageRes, err
 		}
@@ -800,15 +769,80 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	}
 	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, queueRequeue, rbRequeue)
 
-	if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, map[string]string{
-		naming.LabelEgressProxyProfile: stageRes.proxyProfile,
-	}, nil); err != nil {
-		return false, effectiveSuspend, requeueAfter, stageRes, fmt.Errorf("patch namespace %s stage labels: %w", ns, err)
+	if !r.NetworkDisabled {
+		if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, map[string]string{
+			naming.LabelEgressProxyProfile: stageRes.proxyProfile,
+		}, nil); err != nil {
+			return false, effectiveSuspend, requeueAfter, stageRes, fmt.Errorf("patch namespace %s stage labels: %w", ns, err)
+		}
 	}
 
 	allReady := stageRes.netReady && stageRes.quotaReady && stageRes.queueReady && registryReady
 	metrics.ObserveWorkspace(ws.Name, allReady, workspaceReservedByFamily(ws))
 	return allReady, effectiveSuspend, requeueAfter, stageRes, nil
+}
+
+func (r *WorkspaceReconciler) resolveNamespaceForReconcile(
+	ctx context.Context,
+	ws, orig *v1.Workspace,
+	cfg *platform.Config,
+	ns string,
+	prev *workspaceSyncState,
+	digests workspaceStageDigests,
+) (curNS *corev1.Namespace, adopted, hadShared bool, waitRequeue time.Duration, err error) {
+	if r.CoreWorkspaceDisabled {
+		if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
+			return nil, false, false, 0, &namespaceConflictError{ns: ns}
+		}
+		existing := &corev1.Namespace{}
+		if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr != nil {
+			if apierrors.IsNotFound(getErr) && r.APIReader != nil {
+				getErr = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, existing)
+			}
+			if apierrors.IsNotFound(getErr) {
+				setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, phasePending,
+					fmt.Sprintf("waiting for namespace %s to exist while core workspace stage is disabled", ns))
+				return nil, false, false, 5 * time.Second, nil
+			}
+			return nil, false, false, 0, getErr
+		}
+		owner := existing.Labels[naming.LabelWorkspace]
+		if owner != "" && owner != ws.Name {
+			return nil, false, false, 0, &namespaceConflictError{ns: ns}
+		}
+		if owner == "" {
+			setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, phasePending,
+				fmt.Sprintf("waiting for namespace %s to be bound to workspace %s while core workspace stage is disabled", ns, ws.Name))
+			return nil, false, false, 5 * time.Second, nil
+		}
+		adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
+		hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
+		setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
+			fmt.Sprintf("namespace %s ready", ns))
+		return existing, adopted, hadShared, 0, nil
+	}
+
+	if prev != nil && (prev.dirtyStages&stageNamespace) == 0 && prev.digests.namespace == digests.namespace {
+		existing := &corev1.Namespace{}
+		if getErr := r.Get(ctx, types.NamespacedName{Name: ns}, existing); getErr == nil &&
+			existing.Labels[naming.LabelWorkspace] == ws.Name {
+			adopted = existing.Annotations[naming.AnnotationAdopted] == valueTrue
+			hadShared = existing.Annotations[naming.AnnotationHasSharedResources] == valueTrue
+			return existing, adopted, hadShared, 0, nil
+		}
+	}
+	curNS, adopted, hadShared, err = r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
+	if err != nil {
+		return nil, false, false, 0, err
+	}
+	setCondition(ws, v1.ConditionNamespace, metav1.ConditionTrue, reasonApplied,
+		fmt.Sprintf("namespace %s ready", ns))
+	if !adopted {
+		if err := r.ensureDefaultServiceAccount(ctx, ns); err != nil {
+			return nil, false, false, 0, err
+		}
+	}
+	return curNS, adopted, hadShared, 0, nil
 }
 
 func workspaceReservedByFamily(ws *v1.Workspace) map[string]int32 {
@@ -831,34 +865,27 @@ func (r *WorkspaceReconciler) cleanupAdoptedNamespace(ctx context.Context, cur *
 func (r *WorkspaceReconciler) cleanupRetainedNamespace(
 	ctx context.Context, cur *corev1.Namespace, keepNetworkIsolated bool,
 ) error {
-	// Strip Workspace-managed labels and annotations while preserving user labels and the Namespace itself.
-	orig := cur.DeepCopy()
-	for _, k := range []string{
-		naming.LabelManagedBy,
-		naming.LabelWorkspace,
-		naming.LabelShard,
-		naming.LabelInstanceTypePolicy,
-		naming.LabelWebhookMutate,
-		naming.LabelQueueManaged,
-		naming.LabelSecurityPolicy,
-		naming.LabelKueueManaged,
-		naming.LabelEgressProxyProfile,
-		naming.LabelSyncShared,
-	} {
-		delete(cur.Labels, k)
+	// Strip Workspace-managed labels and annotations via explicit key-level merge
+	// patch while preserving user/system labels, annotations, and the Namespace itself.
+	labelDeletions := map[string]string{
+		naming.LabelManagedBy:          "",
+		naming.LabelWorkspace:          "",
+		naming.LabelShard:              "",
+		naming.LabelInstanceTypePolicy: "",
+		naming.LabelWebhookMutate:      "",
+		naming.LabelQueueManaged:       "",
+		naming.LabelSecurityPolicy:     "",
+		naming.LabelKueueManaged:       "",
+		naming.LabelEgressProxyProfile: "",
+		naming.LabelSyncShared:         "",
 	}
 	if !keepNetworkIsolated {
-		delete(cur.Labels, naming.LabelNetworkIsolated)
+		labelDeletions[naming.LabelNetworkIsolated] = ""
 	}
-	for _, k := range []string{
-		naming.AnnotationTrashRetention,
-		naming.AnnotationAdopted,
-		naming.AnnotationHasSharedResources,
-	} {
-		delete(cur.Annotations, k)
+	annDeletions := map[string]string{
+		naming.AnnotationTrashRetention:     "",
+		naming.AnnotationAdopted:            "",
+		naming.AnnotationHasSharedResources: "",
 	}
-	if maps.Equal(orig.Labels, cur.Labels) && maps.Equal(orig.Annotations, cur.Annotations) {
-		return nil
-	}
-	return client.IgnoreNotFound(r.Patch(ctx, cur, client.MergeFrom(orig)))
+	return patchNamespaceLabelsAndAnnotations(ctx, r.Client, cur, labelDeletions, annDeletions)
 }

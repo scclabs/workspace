@@ -1438,10 +1438,10 @@ func applyInstanceTypeGPUAndEnv(
 		rc := runtimeClassNVIDIA
 		spec.RuntimeClassName = &rc
 	}
-	if len(spec.Containers) > 0 && instancetype.IsNVIDIAGPUResource(gpuResName) {
-		if stripVoidNVIDIAVisibleDevices(&spec.Containers[0]) {
-			markChanged()
-		}
+	if len(spec.Containers) > 0 && instancetype.IsNVIDIAGPUResource(gpuResName) &&
+		slices.ContainsFunc(spec.Containers[0].Env, isVoidNVIDIAVisibleDevices) {
+		markChanged()
+		stripVoidNVIDIAVisibleDevices(&spec.Containers[0])
 	}
 	if len(spec.Containers) > 0 && stampTrustGrants && annotations != nil && instancetype.IsMIGResourceName(gpuResName) {
 		if (*annotations)[naming.AnnotationMIGGranted] != valueTrue {
@@ -1974,6 +1974,9 @@ func lookupNamespaceAdmission(
 		} else {
 			info.defaultQueue = naming.OndemandQueueName
 		}
+		if len(info.enabledQueues) > 0 && !slices.Contains(info.enabledQueues, info.defaultQueue) {
+			info.defaultQueue = info.enabledQueues[0]
+		}
 	}
 	return info, false, nil
 }
@@ -2005,9 +2008,10 @@ func applyWorkspaceAdmissionConfig(info *admissionNamespaceInfo, compute *v1.Wor
 	if compute.InstanceTypePolicy != "" {
 		info.instanceTypePolicy = string(compute.InstanceTypePolicy)
 	}
-	if q := strings.TrimSpace(statusLocalQueue); q != "" {
+	if q := strings.TrimSpace(compute.DefaultQueue); q != "" {
 		info.defaultQueue = q
-	} else if q := strings.TrimSpace(compute.DefaultQueue); q != "" {
+	} else if q := strings.TrimSpace(statusLocalQueue); q != "" &&
+		(len(info.enabledQueues) == 0 || slices.Contains(info.enabledQueues, q)) {
 		info.defaultQueue = q
 	}
 	if it := strings.TrimSpace(compute.DefaultInstanceType); it != "" {

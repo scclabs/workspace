@@ -56,4 +56,23 @@ subjects:
 - kind: ServiceAccount
   name: {{ $saName }}
   namespace: {{ $saNS }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $saName }}-config-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: workspace-platform-config-reader
+subjects:
+- kind: ServiceAccount
+  name: {{ $saName }}
+  namespace: {{ $saNS }}
 {{- end }}

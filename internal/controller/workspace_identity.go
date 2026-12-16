@@ -138,7 +138,7 @@ func (r *WorkspaceReconciler) activePlatformSubjects(ctx context.Context) ([]rba
 // setTier2ServiceAccountsFrozen marks or clears AnnotationAccessFrozen on managed
 // Tier 2 ServiceAccounts in accountsNamespace referenced by subjects (best-effort).
 func (r *WorkspaceReconciler) setTier2ServiceAccountsFrozen(
-	ctx context.Context, subjects []rbacv1.Subject, frozen bool,
+	ctx context.Context, targetNS, wsName string, subjects []rbacv1.Subject, frozen bool,
 ) {
 	accountsNS := r.accountsNamespace()
 	for _, sub := range subjects {
@@ -151,6 +151,9 @@ func (r *WorkspaceReconciler) setTier2ServiceAccountsFrozen(
 		}
 		if sa.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
 			sa.Labels[naming.LabelIdentityTier] != naming.IdentityTierTenant {
+			continue
+		}
+		if !tier2ServiceAccountMatchesScope(sa, targetNS, wsName) {
 			continue
 		}
 		currentlyFrozen := sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue
@@ -249,7 +252,7 @@ func (r *WorkspaceReconciler) handleRoleBindingExpiry(
 	}
 	// SEC-12: immediately revoke expired Tier 2 ServiceAccounts so their JWTs
 	// lose catalog-viewer cluster access too.
-	revokeExpiredTier2ServiceAccounts(ctx, r.Client, r.Client, accountsNS, subjectsToRevoke)
+	revokeExpiredTier2ServiceAccounts(ctx, r.Client, r.Client, accountsNS, ns, ws.Name, subjectsToRevoke)
 	recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessExpired", "Expire",
 		"Removed expired tenant RoleBinding %s/%s (expired at %s)", ns, rb.Name, expRaw)
 	return true, 0, nil
@@ -286,7 +289,7 @@ func (r *WorkspaceReconciler) freezeRoleBinding(
 	if err := r.Patch(ctx, rb, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	r.setTier2ServiceAccountsFrozen(ctx, origSubjects, true)
+	r.setTier2ServiceAccountsFrozen(ctx, ns, ws.Name, origSubjects, true)
 	recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessFrozen", "Freeze",
 		"Froze tenant RoleBinding %s/%s due to Workspace expiry", ns, rb.Name)
 	return nil
@@ -319,7 +322,7 @@ func (r *WorkspaceReconciler) unfreezeRoleBinding(
 		recordEventf(r.Recorder, ws, corev1.EventTypeWarning, "DisallowedFrozenSubjectDropped", "Unfreeze",
 			"Dropped disallowed subjects from frozen snapshot while restoring RoleBinding %s/%s", ns, rb.Name)
 	}
-	r.setTier2ServiceAccountsFrozen(ctx, restoredSubjects, false)
+	r.setTier2ServiceAccountsFrozen(ctx, ns, ws.Name, restoredSubjects, false)
 	recordEventf(r.Recorder, ws, corev1.EventTypeNormal, "AccessRestored", "Unfreeze",
 		"Restored tenant RoleBinding %s/%s after Workspace expiry cleared", ns, rb.Name)
 	return nil

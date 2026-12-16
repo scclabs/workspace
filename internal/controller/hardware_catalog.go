@@ -145,7 +145,10 @@ func (c *ClusterHardwareCatalog) Update(
 			continue
 		}
 		fam := ""
-		if strings.TrimSpace(p.Spec.GPUModel) != "" {
+		if res.PoolFamilies != nil {
+			fam = strings.TrimSpace(res.PoolFamilies[p.Name])
+		}
+		if fam == "" && strings.TrimSpace(p.Spec.GPUModel) != "" {
 			fam = naming.HardwareFamilyKey(p.Spec.GPUModel, p.Spec.RDMA)
 		}
 		poolFamilies[p.Name] = fam
@@ -170,6 +173,7 @@ func (c *ClusterHardwareCatalog) Update(
 		Reason:        res.Reason,
 		Message:       res.Message,
 		Flavors:       flavors,
+		PoolFamilies:  maps.Clone(poolFamilies),
 	}
 	next := &HardwareCatalogSnapshot{
 		Flavors:        flavors,
@@ -283,6 +287,7 @@ type hardwareCatalogWire struct {
 	Flavors       []capacity.FlavorStatus   `json:"flavors,omitempty"`
 	GPUResources  []string                  `json:"gpuResources,omitempty"`
 	RDMAResources []string                  `json:"rdmaResources,omitempty"`
+	PoolFamilies  map[string]string         `json:"poolFamilies,omitempty"`
 	Pools         []hardwareCatalogWirePool `json:"pools,omitempty"`
 }
 
@@ -300,6 +305,7 @@ func publishHardwareCatalogConfigMap(
 		Flavors:       snap.Flavors,
 		GPUResources:  snap.GPUResources,
 		RDMAResources: snap.RDMAResources,
+		PoolFamilies:  maps.Clone(snap.PoolFamilies),
 		Pools:         make([]hardwareCatalogWirePool, 0, len(snap.Pools)),
 	}
 	for i := range snap.Pools {
@@ -360,6 +366,7 @@ func (c *ClusterHardwareCatalog) UpdateFromConfigMap(cm *corev1.ConfigMap) (bool
 		Reason:        wire.Reason,
 		Message:       wire.Message,
 		Flavors:       wire.Flavors,
+		PoolFamilies:  maps.Clone(wire.PoolFamilies),
 	}
 	return c.Update(res, pools, wire.GPUResources, wire.RDMAResources), nil
 }

@@ -1394,7 +1394,7 @@ func inspectCRConditions(checkPrefix string, conditions []metav1.Condition, repo
 				fmt.Sprintf("%s: %s", c.Reason, valueOrDash(c.Message)),
 				"Add workspace.scclabs.dev/security-policy=enforce and PSA baseline on the namespace to prevent CAP_NET_ADMIN bypass")
 			findings++
-		case reasonChildConflict:
+		case reasonChildConflict, "NamespaceConflict":
 			report.add(checkPrefix+":conflict", SeverityFail,
 				fmt.Sprintf("%s: %s", c.Reason, valueOrDash(c.Message)),
 				"Resolve the conflicting resource or recreate the Workspace with spec.adoptExistingNamespace=true")
@@ -1438,7 +1438,10 @@ func isAPIGroupNotInstalledErr(err error) bool {
 func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, res *targetResources, report *DoctorReport) {
 	if res.ws != nil {
 		if qCond := meta.FindStatusCondition(res.ws.Status.Conditions, v1.ConditionQueues); qCond != nil &&
-			(qCond.Reason == "KueueDisabled" || qCond.Reason == statusDisabled) {
+			(qCond.Reason == "KueueDisabled" ||
+				qCond.Reason == "KueueNotInstalled" ||
+				qCond.Reason == "QueueControllerDisabled" ||
+				qCond.Reason == statusDisabled) {
 			return
 		}
 	}

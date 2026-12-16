@@ -368,11 +368,27 @@ func main() {
 	}
 
 	clusterSecretCache := enableSharedSecretSync || strings.TrimSpace(harborURL) != ""
+	hasClusterSecretCache := clusterSecretCache && !coreWorkspaceDisabled
 	// Optional integration CRDs (Cilium, Gateway API, MultiNetworkPolicy, Kueue) are only
 	// informed when the API server serves them; controller-runtime fails manager creation
 	// on an unmapped kind, which would crash-loop default and generic-Kubernetes installs.
 	baseRestCfg := ctrl.GetConfigOrDie()
-	optionalAPIServed, err := controller.OptionalAPIDiscovery(baseRestCfg)
+	var probeGVs []string
+	if runControllers && enabledControllers[controller.NameNetwork] {
+		if enabledIntegrations == nil || enabledIntegrations["cilium"] {
+			probeGVs = append(probeGVs, "cilium.io/v2")
+		}
+		if enabledIntegrations == nil || enabledIntegrations["multus"] {
+			probeGVs = append(probeGVs, "k8s.cni.cncf.io/v1beta1")
+		}
+		if enabledIntegrations == nil || enabledIntegrations["gatewayapi"] {
+			probeGVs = append(probeGVs, "gateway.networking.k8s.io/v1beta1")
+		}
+	}
+	if enableKueue {
+		probeGVs = append(probeGVs, controller.KueueWorkloadGVK().GroupVersion().String())
+	}
+	optionalAPIServed, err := controller.OptionalAPIDiscoveryForGroupVersions(baseRestCfg, probeGVs)
 	if err != nil {
 		setupLog.Error(err, "Unable to build optional API discovery")
 		os.Exit(1)
@@ -386,7 +402,7 @@ func main() {
 			Mode:                mode,
 			EnabledControllers:  cacheControllers,
 			EnableKueue:         kueueServed,
-			ClusterSecretCache:  clusterSecretCache && !coreWorkspaceDisabled,
+			ClusterSecretCache:  hasClusterSecretCache,
 			EnabledIntegrations: enabledIntegrations,
 			OptionalAPIServed:   optionalAPIServed,
 			PlatformNamespace:   platform.Namespace(),
@@ -455,7 +471,7 @@ func main() {
 		setupLog.Info("Kueue disabled or not fully served; queues, cohorts and flavors are skipped")
 	}
 	if runControllers {
-		indexControllers := enabledControllers
+		indexControllers := cacheControllers
 		if mode == controller.ModeGlobal {
 			indexControllers = map[string]bool{
 				controller.NameResourcePool: enabledControllers[controller.NameResourcePool],
@@ -468,7 +484,8 @@ func main() {
 		}
 
 		var hardwareCatalog *controller.ClusterHardwareCatalog
-		if enabledControllers[controller.NameResourcePool] || kueueActive {
+		if enabledControllers[controller.NameResourcePool] ||
+			(kueueActive && (enabledControllers[controller.NameQueue] || mode == controller.ModeGlobal)) {
 			hardwareCatalog = controller.NewClusterHardwareCatalog()
 		}
 		// Cluster-global controllers run exclusively in --mode=global, or on Shard 0
@@ -483,7 +500,8 @@ func main() {
 
 		reconcilers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{}
 		var harborClient harbor.Provider
-		if runTenantControllers && enabledControllers[controller.NameWorkspace] && strings.TrimSpace(harborURL) != "" {
+		if runTenantControllers && enabledControllers[controller.NameWorkspace] &&
+			!coreWorkspaceDisabled && strings.TrimSpace(harborURL) != "" {
 			effectiveQPS := harborQPS
 			if shardCount > 1 && effectiveQPS > 1 {
 				effectiveQPS = max(1, effectiveQPS/float64(shardCount))
@@ -573,8 +591,7 @@ func main() {
 			}
 		}
 		needsCatalogSync := enabledControllers[controller.NameResourcePool] ||
-			enabledControllers[controller.NameQueue] ||
-			enabledControllers[controller.NameWorkspace]
+			enabledControllers[controller.NameQueue]
 		if runTenantControllers && !clusterGlobal && needsCatalogSync {
 			setupLog.Info("Using ConfigMap hardware catalog on non-global shard",
 				"mode", mode, "shardID", shardID, "shardCount", shardCount)
@@ -619,14 +636,15 @@ func main() {
 				Recorder:                mgr.GetEventRecorder("workspace-hardware-probe"),
 				MaxConcurrentReconciles: maxConcurrentReconciles,
 			}
-		} else if kueueActive && clusterGlobal && hardwareCatalog != nil {
+		} else if kueueActive && clusterGlobal && hardwareCatalog != nil &&
+			(enabledControllers[controller.NameQueue] || mode == controller.ModeGlobal) {
 			reconcilers["cohort"] = &controller.CohortProjectionReconciler{
 				Client:                  mgr.GetClient(),
 				APIReader:               mgr.GetAPIReader(),
 				Config:                  cfg,
 				Recorder:                mgr.GetEventRecorder("workspace-cohort"),
 				Catalog:                 hardwareCatalog,
-				PublishCatalogConfigMap: shardCount > 1,
+				PublishCatalogConfigMap: mode == controller.ModeGlobal || shardCount > 1,
 				KueueDisabled:           false,
 				OptionalAPIServed:       optionalAPIServed,
 			}
@@ -692,7 +710,7 @@ func main() {
 		// secretSummaryCache + ReaderFailOnMissingInformer prevents Secret informer OOM).
 		quotaCacheEnabled := !runControllers ||
 			cacheControllers[controller.NameWorkspace] || cacheControllers[controller.NameQuota]
-		secretCacheEnabled := runControllers && clusterSecretCache &&
+		secretCacheEnabled := runControllers && hasClusterSecretCache &&
 			(cacheControllers[controller.NameWorkspace] || cacheControllers[controller.NameSync])
 		var webhookMetaReader client.Reader
 		if !runControllers {

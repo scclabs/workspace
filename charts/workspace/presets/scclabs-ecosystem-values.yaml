@@ -1,6 +1,6 @@
 ## Optional preset values overlay for internal SCCLabs full-stack deployments
-## running sibling projects (imgbuild, observability, devbox, overlay-nri,
-## juicefs-mask) and Spiderpool/Multus IPAM.
+## running sibling projects (imgbuild, observability, devbox, training,
+## overlay-nri, juicefs-mask) and Spiderpool/Multus IPAM.
 ##
 ## Usage:
 ##   helm upgrade --install workspace ./charts/workspace \

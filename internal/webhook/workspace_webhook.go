@@ -100,22 +100,26 @@ func (m *WorkspaceMutator) handle(ctx context.Context, req admission.Request) (a
 
 	wantShard := ""
 	setShard := false
+	stripShard := false
 	if m.ShardCount > 1 && ws.Name != "" {
 		shardID := workspaceShardFNV32a(ws.Name) % uint32(m.ShardCount)
 		wantShard = strconv.Itoa(int(shardID))
 		if ws.Labels[naming.LabelShard] != wantShard {
 			setShard = true
 		}
+	} else if _, hasShard := ws.Labels[naming.LabelShard]; hasShard {
+		delete(ws.Labels, naming.LabelShard)
+		stripShard = true
 	}
 
-	if !strippedInternalAnn && !mergedTemplate && !setDelProt && !setShard {
+	if !strippedInternalAnn && !mergedTemplate && !setDelProt && !setShard && !stripShard {
 		return admission.Allowed("workspace requires no mutation"), reasonOK
 	}
 
 	// PERF-05: Fast direct JSONPatch when only setting shard label / deletionProtection.
 	// BUG-16: Verify raw JSON contains a top-level "spec" object before emitting
 	// /spec/deletionProtection so a spec-less Workspace never triggers a 500 JSONPatch error.
-	if !mergedTemplate && !strippedInternalAnn {
+	if !mergedTemplate && !strippedInternalAnn && !stripShard {
 		ops := buildWorkspaceFastPatchOps(req.Object.Raw, ws.Labels, setDelProt, setShard, wantShard)
 		if len(ops) == 0 {
 			return admission.Allowed("workspace requires no mutation"), reasonOK

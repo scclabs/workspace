@@ -118,6 +118,12 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 		return false, proxyProfile, err
 	}
 
+	if missingCilium {
+		setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, reasonCiliumNotInstalled,
+			"network.engine=cilium requires CiliumNetworkPolicy CRD to be installed")
+		return false, proxyProfile, nil
+	}
+
 	hasPlatformRestrictions := (applyNative && hasNativePlatformEgressRestrictions(netSpec, cfg)) ||
 		(applyCilium && hasCiliumPlatformEgressRestrictions(netSpec, cfg))
 	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasPlatformRestrictions {
@@ -126,12 +132,6 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 		}
 		setCondition(ws, v1.ConditionNetwork, metav1.ConditionTrue, reasonDisabled, "network isolation disabled")
 		return true, proxyProfile, nil
-	}
-
-	if missingCilium {
-		setCondition(ws, v1.ConditionNetwork, metav1.ConditionFalse, reasonCiliumNotInstalled,
-			"network.engine=cilium requires CiliumNetworkPolicy CRD to be installed")
-		return false, proxyProfile, nil
 	}
 
 	roceApplied, err := r.applyNetworkPolicies(
@@ -171,7 +171,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 				return false, fmt.Errorf("delete empty NetworkPolicy: %w", err)
 			}
 		} else {
-			if mode == v1.EgressModeAllowlist {
+			if mode != v1.EgressModeDenyAll {
 				applyProfilePortRulesToNetworkPolicy(np, portScoped, effectiveProfileDenyPrefixes(netSpec, cfg))
 			}
 			if _, err := applyIfChanged(ctx, r.Client, np); err != nil {
@@ -191,7 +191,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 	if applyCilium {
 		cnp := buildCiliumNetworkPolicyWithProfiles(netSpec, cfg, ns, labels, ws.Name, profileCIDRs, portScoped)
 		if mode == v1.EgressModeAllowlist {
-			applyProfilePortRulesToCilium(cnp, portScoped)
+			applyProfilePortRulesToCilium(cnp, portScoped, effectiveProfileDenyPrefixes(netSpec, cfg)...)
 		}
 		if _, err := applyIfChanged(ctx, r.Client, cnp); err != nil {
 			return false, fmt.Errorf("apply CiliumNetworkPolicy: %w", err)

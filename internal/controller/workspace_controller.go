@@ -566,7 +566,7 @@ func (r *WorkspaceReconciler) ensureShardAndOwnership(ctx context.Context, ws *v
 		return true, nil
 	}
 	wantShard := ShardLabelValue(ws.Name, r.ShardCount)
-	if ws.Labels[naming.LabelShard] != wantShard && ws.DeletionTimestamp.IsZero() {
+	if !r.CoreWorkspaceDisabled && ws.Labels[naming.LabelShard] != wantShard && ws.DeletionTimestamp.IsZero() {
 		base := ws.DeepCopy()
 		if ws.Labels == nil {
 			ws.Labels = map[string]string{}
@@ -583,6 +583,14 @@ func (r *WorkspaceReconciler) handleDeletion(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) (ctrl.Result, error) {
 	statusNS := ws.Status.Namespace
+	if r.CoreWorkspaceDisabled {
+		if err := r.finalize(ctx, ws, cfg, ns); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.clearWorkspaceState(ws.Name)
+		deleteWorkspaceMetrics(ws.Name, ns, statusNS)
+		return ctrl.Result{}, nil
+	}
 	if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
 		r.clearWorkspaceState(ws.Name)
 		deleteWorkspaceMetrics(ws.Name, ns, statusNS)
@@ -689,7 +697,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if !ws.DeletionTimestamp.IsZero() {
 		return r.handleDeletion(ctx, ws, cfg, ns)
 	}
-	if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
+	if !r.CoreWorkspaceDisabled && !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
 		if err := mutateWorkspaceFinalizer(ctx, r.Client, r.apiReader(), ws.Name, naming.FinalizerWorkspace, true); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -699,13 +707,13 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	orig := ws.DeepCopy()
-	ws.Status.Namespace = ns
 	cfgGen := r.configGen.Load()
 
 	if err := r.resolveTemplateDefaults(ctx, ws, cfg); err != nil {
 		metrics.ObserveWorkspace(ws.Name, false, nil)
 		return r.handleReconcileError(ctx, ws, orig, err)
 	}
+	ws.Status.Namespace = ns
 	orig.ResourceVersion = ws.ResourceVersion
 
 	expired, ttlRequeue := r.evaluateWorkspaceTTL(ws, orig)
@@ -796,10 +804,10 @@ func (r *WorkspaceReconciler) refreshIfStaleCache(
 	}
 	ws = fresh
 	orig = ws.DeepCopy()
-	ws.Status.Namespace = ns
 	if err := r.resolveTemplateDefaults(ctx, ws, cfg); err != nil {
 		return ws, orig, ttlRequeue, effectiveSuspend, accessFrozen, err
 	}
+	ws.Status.Namespace = ns
 	orig.ResourceVersion = ws.ResourceVersion
 	expired, nextTTL := r.evaluateWorkspaceTTL(ws, orig)
 	effectiveSuspend = ws.Spec.Suspend || expired

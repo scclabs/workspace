@@ -216,11 +216,11 @@ func TestRegisterFieldIndexes_ModularControllers(t *testing.T) {
 			forbidKinds: []string{"ServiceAccount", "RoleBinding", "Workspace", "LocalQueue", "ClusterQueue"},
 		},
 		{
-			name:        "workspace-only registers ServiceAccount, Workspace, and ClusterQueue",
+			name:        "workspace-only registers ServiceAccount and Workspace without ClusterQueue",
 			controllers: map[string]bool{NameWorkspace: true},
 			kueue:       true,
-			wantKinds:   []string{"ServiceAccount", "Workspace", "ClusterQueue"},
-			forbidKinds: []string{"RoleBinding", "LocalQueue"},
+			wantKinds:   []string{"ServiceAccount", "Workspace"},
+			forbidKinds: []string{"RoleBinding", "LocalQueue", "ClusterQueue"},
 		},
 		{
 			name:        "resourcepool-only registers only Workspace index",

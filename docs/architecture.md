@@ -78,7 +78,7 @@ Workspace ──────────────────► WorkspaceRec
 - `admissionPolicy.reservedSecretNames` 默认 `[]`；
 - `admissionPolicy.exemptNamespaceSuffixes` 默认 `[]`（不再硬编码 `-build` 后缀）；
 - `admissionPolicy.cniStatusServiceAccounts` 默认仅包含标准 Multus SA（`kube-system/multus`、`kube-system/kube-multus-ds`），`admissionPolicy.cniAnnotationPrefixes` 默认仅包含 `k8s.v1.cni.cncf.io/` 与 `v1.multus-cni.io/`；
-- 当需要与 `scclabs/imgbuild`、`scclabs/observability`、`devbox`、`overlay-nri`、`juicefs-mask` 及 Spiderpool 协同部署时，通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加全部配置。
+- 当需要与 `scclabs/imgbuild`、`scclabs/observability`、`devbox`、`training`、`overlay-nri`、`juicefs-mask` 及 Spiderpool 协同部署时，通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加全部配置。
 
 ### 解耦集成架构（`integrations.*`）
 

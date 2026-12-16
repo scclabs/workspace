@@ -281,10 +281,12 @@ func (s *Service) ComputeDryRun(ctx context.Context, opts DryRunOptions) (*DryRu
 			continue
 		}
 		result.Accepted = true
-		if mutated != nil && mutated.GetName() != "" {
-			result.Name = mutated.GetName()
+		if mutated != nil {
+			if mutated.GetName() != "" {
+				result.Name = mutated.GetName()
+			}
+			result.Changes = diffObjects(original, mutated)
 		}
-		result.Changes = diffObjects(original, mutated)
 		report.Accepted++
 		report.Resources = append(report.Resources, result)
 	}
@@ -406,6 +408,9 @@ func dryRunHints(text string) []string {
 
 // diffObjects lists field-level differences, skipping server-side bookkeeping.
 func diffObjects(before, after *unstructured.Unstructured) []DryRunChange {
+	if before == nil || after == nil {
+		return nil
+	}
 	changes := make([]DryRunChange, 0, 8)
 	diffValues(before.Object, after.Object, "", &changes)
 	slices.SortFunc(changes, func(a, b DryRunChange) int { return strings.Compare(a.Path, b.Path) })

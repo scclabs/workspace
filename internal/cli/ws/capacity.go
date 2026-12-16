@@ -108,7 +108,7 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 	if _, err := s.requireCoreClient(); err != nil {
 		return nil, err
 	}
-	cfg, err := s.loadPlatformConfig(ctx)
+	cfg, err := s.loadPlatformConfigOrDefault(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("load platform config: %w", err)
 	}

@@ -103,35 +103,39 @@ func (s *Service) resolveAccessTargetWithState(
 
 func (s *Service) resolveAccessTargetAndSA(
 	ctx context.Context, workspace, namespace, subjectOrName, explicitName string,
-) (string, string, bool, *corev1.ServiceAccount, error) {
-	targetNS, wsName, wsSuspended, err := s.resolveAccessTarget(ctx, workspace, namespace)
+) (string, string, bool, bool, bool, *corev1.ServiceAccount, error) {
+	targetNS, wsName, wsSuspended, wsExpired, wsFrozen, err := s.resolveAccessTargetWithState(ctx, workspace, namespace)
 	if err != nil {
-		return "", "", false, nil, err
+		return "", "", false, false, false, nil, err
 	}
 	sa, err := s.accessClient().ResolveServiceAccount(ctx, wsName, targetNS, subjectOrName, explicitName)
 	if err != nil {
-		return "", "", false, nil, err
+		return "", "", false, false, false, nil, err
 	}
-	return targetNS, wsName, wsSuspended, sa, nil
+	return targetNS, wsName, wsSuspended, wsExpired, wsFrozen, sa, nil
 }
 
-func parseOptionalRFC3339(raw string) *time.Time {
+func parseOptionalRFC3339(raw string) (*time.Time, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil
+		return nil, nil
 	}
 	t, err := time.Parse(time.RFC3339, trimmed)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("invalid %s annotation %q: %w", naming.AnnotationExpiresAt, trimmed, err)
 	}
 	utc := t.UTC()
-	return &utc
+	return &utc, nil
 }
 
-func (s *Service) grantOptionsFromSA(targetNS, wsName string, sa *corev1.ServiceAccount, role string) access.GrantOptions {
+func (s *Service) grantOptionsFromSA(targetNS, wsName string, sa *corev1.ServiceAccount, role string) (access.GrantOptions, error) {
 	subject := strings.TrimSpace(sa.Annotations[naming.AnnotationSubject])
 	if subject == "" {
 		subject = sa.Name
+	}
+	expiresAt, err := parseOptionalRFC3339(sa.Annotations[naming.AnnotationExpiresAt])
+	if err != nil {
+		return access.GrantOptions{}, err
 	}
 	return access.GrantOptions{
 		Namespace:   targetNS,
@@ -141,8 +145,8 @@ func (s *Service) grantOptionsFromSA(targetNS, wsName string, sa *corev1.Service
 		ExplicitSA:  sa.Name,
 		Role:        role,
 		Description: sa.Annotations[naming.AnnotationDescription],
-		ExpiresAt:   parseOptionalRFC3339(sa.Annotations[naming.AnnotationExpiresAt]),
-	}
+		ExpiresAt:   expiresAt,
+	}, nil
 }
 
 func (s *Service) deleteManagedTenantRoleBinding(ctx context.Context, targetNS, rbName string) error {
@@ -246,9 +250,11 @@ func (s *Service) ListAccessFiltered(ctx context.Context, workspace, namespace s
 	}
 	targetNS := ns
 	if ws != "" {
-		if resolvedNS, _, err := s.ResolveWorkspaceNamespace(ctx, ws); err == nil {
-			targetNS = resolvedNS
+		resolvedNS, _, err := s.ResolveWorkspaceNamespace(ctx, ws)
+		if err != nil {
+			return err
 		}
+		targetNS = resolvedNS
 	}
 	records, err := s.accessClient().List(ctx, ws, targetNS)
 	if err != nil {
@@ -288,9 +294,15 @@ func (s *Service) IssueAccessKubeconfig(ctx context.Context, opts KubeconfigOpti
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
 	}
-	targetNS, wsName, wsSuspended, sa, err := s.resolveAccessTargetAndSA(ctx, opts.Workspace, opts.Namespace, opts.SubjectOrName, opts.Name)
+	targetNS, wsName, wsSuspended, wsExpired, wsFrozen, sa, err := s.resolveAccessTargetAndSA(ctx, opts.Workspace, opts.Namespace, opts.SubjectOrName, opts.Name)
 	if err != nil {
 		return err
+	}
+	if wsFrozen {
+		return fmt.Errorf("workspace %q access is frozen by suspension/expiry; resume or extend spec.expiresAt before issuing credentials", wsName)
+	}
+	if wsExpired {
+		return fmt.Errorf("workspace %q is expired; extend or clear spec.expiresAt before issuing credentials", wsName)
 	}
 	if wsSuspended {
 		_, _ = fmt.Fprintf(s.errOut(), "Warning: Workspace %q is currently suspended; workloads are held by ResourceQuota/Kueue\n", wsName)
@@ -341,6 +353,10 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 		if existing.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
 			return fmt.Errorf("RoleBinding %s/%s is frozen by Workspace suspension/expiry; resume the Workspace before changing role", targetNS, rbName)
 		}
+		expiresAt, parseErr := parseOptionalRFC3339(existing.Annotations[naming.AnnotationExpiresAt])
+		if parseErr != nil {
+			return parseErr
+		}
 		if _, grantErr := s.accessClient().Grant(ctx, access.GrantOptions{
 			Namespace:       targetNS,
 			Workspace:       wsName,
@@ -348,7 +364,7 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 			Subject:         subjectOrName,
 			Role:            role,
 			AllowRoleChange: true,
-			ExpiresAt:       parseOptionalRFC3339(existing.Annotations[naming.AnnotationExpiresAt]),
+			ExpiresAt:       expiresAt,
 		}); grantErr != nil {
 			return grantErr
 		}
@@ -382,7 +398,10 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 	}
 	// SEC-19 & CON-06: Validate RoleBinding update via Grant(AllowRoleChange=true) before
 	// leaving the SA label mutated so failures never tear SA and RoleBinding apart.
-	grantOpts := s.grantOptionsFromSA(targetNS, wsName, sa, role)
+	grantOpts, err := s.grantOptionsFromSA(targetNS, wsName, sa, role)
+	if err != nil {
+		return err
+	}
 	grantOpts.AllowRoleChange = true
 	if _, err := s.accessClient().Grant(ctx, grantOpts); err != nil {
 		return err
@@ -401,9 +420,18 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return 1, err
 	}
-	targetNS, _, _, sa, err := s.resolveAccessTargetAndSA(ctx, opts.Workspace, opts.Namespace, opts.SubjectOrName, opts.Name)
+	targetNS, wsName, wsSuspended, wsExpired, wsFrozen, sa, err := s.resolveAccessTargetAndSA(ctx, opts.Workspace, opts.Namespace, opts.SubjectOrName, opts.Name)
 	if err != nil {
 		return 1, err
+	}
+	if wsFrozen {
+		return 1, fmt.Errorf("workspace %q access is frozen by suspension/expiry; resume or extend spec.expiresAt before executing commands", wsName)
+	}
+	if wsExpired {
+		return 1, fmt.Errorf("workspace %q is expired; extend or clear spec.expiresAt before executing commands", wsName)
+	}
+	if wsSuspended {
+		_, _ = fmt.Fprintf(s.errOut(), "Warning: Workspace %q is currently suspended; workloads are held by ResourceQuota/Kueue\n", wsName)
 	}
 	duration := opts.Duration
 	if duration == 0 {
@@ -534,7 +562,7 @@ func (s *Service) RevokeAccess(ctx context.Context, workspace, namespace, subjec
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
 	}
-	_, _, _, sa, err := s.resolveAccessTargetAndSA(ctx, workspace, namespace, subjectOrName, explicitName)
+	_, _, _, _, _, sa, err := s.resolveAccessTargetAndSA(ctx, workspace, namespace, subjectOrName, explicitName)
 	if err != nil {
 		return err
 	}
@@ -563,7 +591,7 @@ func (s *Service) SuspendAccess(ctx context.Context, workspace, namespace, kindR
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
 	}
-	targetNS, _, _, sa, err := s.resolveAccessTargetAndSA(ctx, workspace, namespace, subjectOrName, explicitName)
+	targetNS, _, _, _, _, sa, err := s.resolveAccessTargetAndSA(ctx, workspace, namespace, subjectOrName, explicitName)
 	if err != nil {
 		return err
 	}
@@ -618,7 +646,12 @@ func (s *Service) ResumeAccess(ctx context.Context, workspace, namespace, kindRa
 	}
 	// SEC-19: Restore RoleBinding via Grant first (which validates target NS and frozen state),
 	// then clear the suspended annotation on the ServiceAccount only once Grant succeeds.
-	if _, err := s.accessClient().Grant(ctx, s.grantOptionsFromSA(targetNS, wsName, sa, role)); err != nil {
+	grantOpts, err := s.grantOptionsFromSA(targetNS, wsName, sa, role)
+	if err != nil {
+		return err
+	}
+	grantOpts.AllowSuspendedResume = true
+	if _, err := s.accessClient().Grant(ctx, grantOpts); err != nil {
 		return err
 	}
 	if sa, err = s.setSuspendedAnnotation(ctx, s.AccountsNS, sa.Name, false); err != nil {
