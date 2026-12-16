@@ -586,13 +586,13 @@ func TestTrainTaskIntegration_NormalizationAndControllerTrustBoundary(t *testing
 
 	cfgEnabled := newPlatformLoaderForTest(t, s, `
 integrations:
-  trainjob: true
+  training: true
 security:
   trustedControllerNamespaces:
     - kube-system
     - kueue-system
     - kubeflow-system
-    - trainjob-system
+    - training-system
   reservedSecretNames:
     - imgbuild-registry-pull
 `)
@@ -608,7 +608,7 @@ security:
 		Client:              c,
 		Config:              cfgEnabled,
 		KueueEnabled:        true,
-		EnabledIntegrations: map[string]bool{integrationKeyTrainJob: true},
+		EnabledIntegrations: map[string]bool{integrationKeyTraining: true},
 	}
 	wmDisabled := &WorkloadMutator{
 		Client:       c,
@@ -616,10 +616,10 @@ security:
 		KueueEnabled: true,
 	}
 
-	trainJobSA := "system:serviceaccount:trainjob-system:trainjob-manager"
+	trainingSA := "system:serviceaccount:training-system:training-manager"
 	trainTaskOwner := []any{
 		map[string]any{
-			"apiVersion": "trainjob.scclabs.dev/v1alpha1",
+			"apiVersion": "training.scclabs.dev/v1alpha1",
 			"kind":       "TrainTask",
 			"name":       "tt-gpu",
 			"uid":        "tt-uid-1",
@@ -627,7 +627,7 @@ security:
 		},
 	}
 
-	// 1. trainjob-manager creates TrainingRuntime owned by TrainTask:
+	// 1. training-manager creates TrainingRuntime owned by TrainTask:
 	//    denied when integration is disabled, allowed when enabled.
 	tr := map[string]any{
 		"apiVersion": "trainer.kubeflow.org/v1alpha1",
@@ -644,18 +644,18 @@ security:
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Operation: admissionv1.Create,
 			Namespace: "team-tt",
-			UserInfo:  authnv1.UserInfo{Username: trainJobSA},
+			UserInfo:  authnv1.UserInfo{Username: trainingSA},
 			Object:    runtime.RawExtension{Raw: rawTR},
 		},
 	}
 	if resp := wmDisabled.Handle(context.Background(), trReq); resp.Allowed {
-		t.Fatal("expected TrainingRuntime owned by TrainTask to be denied when trainjob integration is disabled")
+		t.Fatal("expected TrainingRuntime owned by TrainTask to be denied when training integration is disabled")
 	}
 	if resp := wmEnabled.Handle(context.Background(), trReq); !resp.Allowed {
-		t.Fatalf("expected TrainingRuntime owned by TrainTask to be allowed when trainjob integration is enabled, got: %+v", resp.Result)
+		t.Fatalf("expected TrainingRuntime owned by TrainTask to be allowed when training integration is enabled, got: %+v", resp.Result)
 	}
 
-	// 1b. TrainingRuntime security validation: trainjob-manager smuggling forbidden pool toleration,
+	// 1b. TrainingRuntime security validation: training-manager smuggling forbidden pool toleration,
 	//     reserved secret, hostNetwork, or NVIDIA_VISIBLE_DEVICES=all inside TrainingRuntime MUST be denied!
 	badTrainingRuntimes := []struct {
 		name    string
@@ -736,7 +736,7 @@ security:
 				AdmissionRequest: admissionv1.AdmissionRequest{
 					Operation: admissionv1.Create,
 					Namespace: "team-tt",
-					UserInfo:  authnv1.UserInfo{Username: trainJobSA},
+					UserInfo:  authnv1.UserInfo{Username: trainingSA},
 					Object:    runtime.RawExtension{Raw: rawBadTR},
 				},
 			})
@@ -746,7 +746,7 @@ security:
 		})
 	}
 
-	// 2. trainjob-manager creates TrainJob with ONLY trainjob.scclabs.dev/instance-type:
+	// 2. training-manager creates TrainJob with ONLY training.scclabs.dev/instance-type:
 	//    normalized to workspace.scclabs.dev/instance-type, gets queue + WPC + resourcesPerNode.
 	tjFromTask := map[string]any{
 		"apiVersion": "trainer.kubeflow.org/v1alpha1",
@@ -756,7 +756,7 @@ security:
 			"namespace":       "team-tt",
 			"ownerReferences": trainTaskOwner,
 			"labels": map[string]any{
-				labelTrainJobInstanceType: "gpu-5090-1x",
+				labelTrainingInstanceType: "gpu-5090-1x",
 			},
 		},
 		"spec": map[string]any{
@@ -768,12 +768,12 @@ security:
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Operation: admissionv1.Create,
 			Namespace: "team-tt",
-			UserInfo:  authnv1.UserInfo{Username: trainJobSA},
+			UserInfo:  authnv1.UserInfo{Username: trainingSA},
 			Object:    runtime.RawExtension{Raw: rawTJ},
 		},
 	})
 	if !respTJ.Allowed {
-		t.Fatalf("expected TrainTask-owned TrainJob with trainjob.scclabs.dev/instance-type to be allowed, got: %+v", respTJ.Result)
+		t.Fatalf("expected TrainTask-owned TrainJob with training.scclabs.dev/instance-type to be allowed, got: %+v", respTJ.Result)
 	}
 	patchedBytes := applyAdmissionPatches(t, rawTJ, respTJ)
 	var patchedTJ map[string]any
@@ -792,7 +792,59 @@ security:
 		t.Fatalf("expected spec.trainer.resourcesPerNode nvidia.com/gpu=1, got %q", reqGPU)
 	}
 
-	// 3. Confused-deputy protection: trainjob-manager is NOT in trustedSAPrefixes,
+	// 2b. training-manager creates native JobSet owned by TrainTask (--execution-backend=jobset)
+	//     with ONLY training.scclabs.dev/instance-type: normalized to workspace.scclabs.dev/instance-type.
+	jsFromTask := map[string]any{
+		"apiVersion": "jobset.x-k8s.io/v1alpha2",
+		"kind":       "JobSet",
+		"metadata": map[string]any{
+			"name":            "tt-gpu-js",
+			"namespace":       "team-tt",
+			"ownerReferences": trainTaskOwner,
+			"labels": map[string]any{
+				labelTrainingInstanceType: "gpu-5090-1x",
+			},
+		},
+		"spec": map[string]any{
+			"replicatedJobs": []any{
+				map[string]any{
+					"name": "node",
+					"template": map[string]any{
+						"spec": map[string]any{
+							"template": map[string]any{
+								"spec": map[string]any{
+									"containers": []any{map[string]any{"name": "node", "image": "docker.io/library/ubuntu:24.04"}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawJS, _ := json.Marshal(jsFromTask)
+	respJS := wmEnabled.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-tt",
+			UserInfo:  authnv1.UserInfo{Username: trainingSA},
+			Object:    runtime.RawExtension{Raw: rawJS},
+		},
+	})
+	if !respJS.Allowed {
+		t.Fatalf("expected TrainTask-owned JobSet with training.scclabs.dev/instance-type to be allowed, got: %+v", respJS.Result)
+	}
+	patchedJSBytes := applyAdmissionPatches(t, rawJS, respJS)
+	var patchedJS map[string]any
+	if err := json.Unmarshal(patchedJSBytes, &patchedJS); err != nil {
+		t.Fatalf("unmarshal patched JobSet: %v", err)
+	}
+	jsLabels, _, _ := unstructured.NestedStringMap(patchedJS, "metadata", "labels")
+	if jsLabels[naming.LabelInstanceType] != "gpu-5090-1x" {
+		t.Fatalf("expected normalized workspace.scclabs.dev/instance-type=gpu-5090-1x on JobSet, got %+v", jsLabels)
+	}
+
+	// 3. Confused-deputy protection: training-manager is NOT in trustedSAPrefixes,
 	//    so malicious overrides (hostNetwork / reserved secret) MUST STILL be denied!
 	maliciousTJ := map[string]any{
 		"apiVersion": "trainer.kubeflow.org/v1alpha1",
@@ -802,7 +854,7 @@ security:
 			"namespace":       "team-tt",
 			"ownerReferences": trainTaskOwner,
 			"labels": map[string]any{
-				labelTrainJobInstanceType: "gpu-5090-1x",
+				labelTrainingInstanceType: "gpu-5090-1x",
 			},
 		},
 		"spec": map[string]any{
@@ -820,14 +872,14 @@ security:
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Operation: admissionv1.Create,
 			Namespace: "team-tt",
-			UserInfo:  authnv1.UserInfo{Username: trainJobSA},
+			UserInfo:  authnv1.UserInfo{Username: trainingSA},
 			Object:    runtime.RawExtension{Raw: rawBad},
 		},
 	}); resp.Allowed {
-		t.Fatal("expected malicious TrainJob from trainjob-manager (hostNetwork=true) to be denied")
+		t.Fatal("expected malicious TrainJob from training-manager (hostNetwork=true) to be denied")
 	}
 
-	// 4. Direct tenant caller cannot use trainjob.scclabs.dev/instance-type as a substitute in Strict mode.
+	// 4. Direct tenant caller cannot use training.scclabs.dev/instance-type as a substitute in Strict mode.
 	tenantTJ := map[string]any{
 		"apiVersion": "trainer.kubeflow.org/v1alpha1",
 		"kind":       "TrainJob",
@@ -835,7 +887,7 @@ security:
 			"name":      "direct-tj",
 			"namespace": "team-tt",
 			"labels": map[string]any{
-				labelTrainJobInstanceType: "gpu-5090-1x",
+				labelTrainingInstanceType: "gpu-5090-1x",
 			},
 		},
 		"spec": map[string]any{},
@@ -849,6 +901,6 @@ security:
 			Object:    runtime.RawExtension{Raw: rawDirect},
 		},
 	}); resp.Allowed {
-		t.Fatal("expected direct tenant TrainJob with only trainjob.scclabs.dev/instance-type to be denied in Strict mode")
+		t.Fatal("expected direct tenant TrainJob with only training.scclabs.dev/instance-type to be denied in Strict mode")
 	}
 }

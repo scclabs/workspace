@@ -478,7 +478,7 @@ Comma-separated list of enabled integrations passed to the manager --enabled-int
 */}}
 {{- define "workspace.enabledIntegrationsCSV" -}}
 {{- $enabled := list -}}
-{{- range $name := list "cilium" "multus" "devbox" "trainjob" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
+{{- range $name := list "cilium" "multus" "devbox" "training" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}
@@ -614,8 +614,8 @@ Returns JSON {"items": [...]}.
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
 {{-     $list = append $list "devbox-system" -}}
 {{-   end -}}
-{{-   if eq (include "workspace.integrationEnabled" (dict "name" "trainjob" "context" .)) "true" -}}
-{{-     $list = append $list "trainjob-system" -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" "training" "context" .)) "true" -}}
+{{-     $list = append $list "training-system" -}}
 {{-   end -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" -}}
 {{-     $list = concat $list (list "kubeflow" "kubeflow-system") -}}

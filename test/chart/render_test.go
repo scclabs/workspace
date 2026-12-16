@@ -464,8 +464,8 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 	forbiddenThirdParty := []string{
 		"devbox.scclabs.dev",
 		"devbox-system",
-		"trainjob.scclabs.dev",
-		"trainjob-system",
+		"training.scclabs.dev",
+		"training-system",
 		"kubeport-system",
 		"overlay.nri.scclabs.dev",
 		"workspace-jfs-mask",
@@ -564,7 +564,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/}",
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
 			"--set", "integrations.devbox.enabled=true",
-			"--set", "integrations.trainjob.enabled=true",
+			"--set", "integrations.training.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.juicefsMask.enabled=true",
 			"--set", "integrations.kubeflow.enabled=true",
@@ -580,9 +580,9 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"testrel-workspace-integration-devbox-edit":      "workspace.scclabs.dev/aggregate-to-edit",
 			"testrel-workspace-integration-devbox-view":      "workspace.scclabs.dev/aggregate-to-view",
 			"testrel-workspace-integration-devbox-runner":    "workspace.scclabs.dev/aggregate-to-external-runner",
-			"testrel-workspace-integration-trainjob-edit":    "workspace.scclabs.dev/aggregate-to-edit",
-			"testrel-workspace-integration-trainjob-view":    "workspace.scclabs.dev/aggregate-to-view",
-			"testrel-workspace-integration-trainjob-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-training-edit":    "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-training-view":    "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-training-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
 			"testrel-workspace-integration-kubeflow-edit":    "workspace.scclabs.dev/aggregate-to-edit",
 			"testrel-workspace-integration-kubeflow-view":    "workspace.scclabs.dev/aggregate-to-view",
 			"testrel-workspace-integration-kubeflow-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
@@ -651,7 +651,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		for _, want := range []string{
 			"overlay.nri.scclabs.dev/",
 			"system:serviceaccount:devbox-system:",
-			"trainjob.scclabs.dev",
+			"training.scclabs.dev",
 			"persistentvolumeclaims",
 			"kubeflow.org",
 			"trainer.kubeflow.org",
@@ -665,7 +665,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			}
 		}
 
-		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system: (and never trainjob-system).
+		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system: (and never training-system).
 		args := managerContainerArgs(t, objs)
 		for _, want := range []string{
 			"--trusted-sa-prefixes=system:serviceaccount:devbox-system:",
@@ -675,11 +675,11 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			}
 		}
 		for _, a := range args {
-			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "trainjob-system") {
-				t.Errorf("trainjob-system must NOT be in --trusted-sa-prefixes (confused-deputy guard): %q", a)
+			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "training-system") {
+				t.Errorf("training-system must NOT be in --trusted-sa-prefixes (confused-deputy guard): %q", a)
 			}
-			if strings.HasPrefix(a, "--enabled-integrations=") && !strings.Contains(a, "trainjob") {
-				t.Errorf("manager --enabled-integrations missing trainjob: %q", a)
+			if strings.HasPrefix(a, "--enabled-integrations=") && !strings.Contains(a, "training") {
+				t.Errorf("manager --enabled-integrations missing training: %q", a)
 			}
 		}
 
@@ -693,7 +693,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if parseErr != nil {
 			t.Fatalf("rendered workspace-platform ConfigMap failed platform.Parse: %v\n%s", parseErr, cfgYAML)
 		}
-		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.TrainJob || !parsedCfg.Integrations.OverlayNRI {
+		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.Training || !parsedCfg.Integrations.OverlayNRI {
 			t.Errorf("expected platform integrations true, got %+v", parsedCfg.Integrations)
 		}
 		if len(parsedCfg.Storage.CSIConfigMasks) != 1 || parsedCfg.Storage.CSIConfigMasks[0].MountSubPath != ".config" || parsedCfg.Storage.CSIConfigMasks[0].MaskFileName != "empty" {
@@ -701,7 +701,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		}
 		for _, want := range []string{
 			"devbox: true",
-			"trainjob: true",
+			"training: true",
 			"overlayNRI: true",
 			"provisioner: csi.juicefs.com",
 			"storageClassPrefix: shared-juice",
@@ -710,7 +710,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"configMapName: workspace-jfs-mask",
 			"- testrel-workspace-webhook-server-cert",
 			"- devbox-system",
-			"- trainjob-system",
+			"- training-system",
 			"- kubeflow-system",
 			"- kuberay-system",
 			"- jobset-system",
@@ -2146,7 +2146,7 @@ func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
 			"--set", "integrations.kubeflow.enabled=true",
 			"--set", "integrations.lws.enabled=true",
 			"--set", "integrations.devbox.enabled=true",
-			"--set", "integrations.trainjob.enabled=true",
+			"--set", "integrations.training.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.corp}",
@@ -2554,7 +2554,7 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
 			"--set", "integrations.devbox.enabled=true",
-			"--set", "integrations.trainjob.enabled=true",
+			"--set", "integrations.training.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.gatewayAPI.enabled=true",
 			"--set", "platform.config.gateway.name=gw",
