@@ -1102,7 +1102,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{
 					Name:            "app",
-					Image:           "ubuntu",
+					Image:           "ubuntu:24.04",
 					SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
 				}},
 			},

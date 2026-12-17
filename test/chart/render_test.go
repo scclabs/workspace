@@ -1670,8 +1670,19 @@ func TestChartDualProfileRendering(t *testing.T) {
 					t.Errorf("%s missing tag-hygiene fragment %q", name, want)
 				}
 			}
+			// The registry rule is rendered only when the allowlist is non-empty; an
+			// empty list would turn its prefix match into a deny-every-image rule, so
+			// assert both the message and the rendered expression. `p.endsWith('/')`
+			// is the boundary rule that all three image policies share (the Pod and
+			// workload policies match `img`, the DevBox policy `variables.image`), and
+			// it is the expression, not the message, that decides whether the rule
+			// denies — cheap substring probes on `].exists(p,` or `startsWith(p)` both
+			// match unrelated text (a trusted-service-account variable).
 			if strings.Contains(body, "allowed registry prefix") {
 				t.Errorf("%s must not restrict registries by default: allowedRegistries is site-specific", name)
+			}
+			if strings.Contains(body, "p.endsWith('/')") {
+				t.Errorf("%s must not render the registry allowlist validation: allowedRegistries is empty by default", name)
 			}
 		}
 
