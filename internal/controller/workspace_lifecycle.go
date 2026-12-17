@@ -49,6 +49,13 @@ func (r *WorkspaceReconciler) now() time.Time {
 const (
 	expiredStageSuspended        = "suspended"
 	expiredStageRetentionExpired = "retention_expired"
+
+	// podSecurityLabelPrefix is the Pod Security Admission label namespace; the three keys below it
+	// are the levels the operator projects for managed Namespaces and fills in for adopted ones.
+	podSecurityLabelPrefix  = "pod-security.kubernetes.io/"
+	podSecurityLabelEnforce = podSecurityLabelPrefix + "enforce"
+	podSecurityLabelAudit   = podSecurityLabelPrefix + "audit"
+	podSecurityLabelWarn    = podSecurityLabelPrefix + "warn"
 )
 
 func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool, time.Duration) {
@@ -224,7 +231,7 @@ func isForbiddenNamespaceMetadataKey(key string, cfg *platform.Config) bool {
 	}
 	if strings.HasPrefix(k, "workspace.scclabs.dev/") ||
 		strings.Contains(k, ".workspace.scclabs.dev/") ||
-		strings.HasPrefix(k, "pod-security.kubernetes.io/") ||
+		strings.HasPrefix(k, podSecurityLabelPrefix) ||
 		strings.HasPrefix(k, "kubernetes.io/") ||
 		strings.Contains(k, ".kubernetes.io/") ||
 		strings.HasPrefix(k, "k8s.io/") ||
@@ -346,7 +353,7 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 		return nil, false, false, err
 	}
 
-	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared)
+	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared, existing)
 	desired := &corev1.Namespace{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: kindNamespace},
 		ObjectMeta: metav1.ObjectMeta{
@@ -410,15 +417,40 @@ func resolveWorkspaceEgressProxyProfile(ws *v1.Workspace, cfg *platform.Config) 
 	return res.ProxyProfile
 }
 
-func applyPodSecurityLabels(labels map[string]string, ps platform.PodSecurityConfig) {
+// podSecurityLabelValues is the set of Pod Security Admission levels the platform configures.
+// Only these keys declare a level; any other key under podSecurityLabelPrefix is unrelated.
+func podSecurityLabelValues(ps platform.PodSecurityConfig) map[string]string {
+	values := map[string]string{}
 	if ps.Enforce != "" {
-		labels["pod-security.kubernetes.io/enforce"] = ps.Enforce
+		values[podSecurityLabelEnforce] = ps.Enforce
 	}
 	if ps.Audit != "" {
-		labels["pod-security.kubernetes.io/audit"] = ps.Audit
+		values[podSecurityLabelAudit] = ps.Audit
 	}
 	if ps.Warn != "" {
-		labels["pod-security.kubernetes.io/warn"] = ps.Warn
+		values[podSecurityLabelWarn] = ps.Warn
+	}
+	return values
+}
+
+// applyPodSecurityLabels projects every configured level onto a Namespace the operator manages.
+func applyPodSecurityLabels(labels map[string]string, ps platform.PodSecurityConfig) {
+	maps.Copy(labels, podSecurityLabelValues(ps))
+}
+
+// projectPodSecurityLabels fills in the configured levels an adopted Namespace does not declare
+// itself, so that adoption can never leave it without an `enforce` level — a namespace that
+// declares only an advisory level, or an unrelated key under the same prefix, is not a namespace
+// that opted out of enforcement. A level the namespace does declare is left verbatim, even a looser
+// one: that declaration belongs to whoever created the Namespace, and adoption does not rewrite it.
+func projectPodSecurityLabels(labels map[string]string, ps platform.PodSecurityConfig, ns *corev1.Namespace) {
+	for key, value := range podSecurityLabelValues(ps) {
+		if ns != nil {
+			if _, declared := ns.Labels[key]; declared {
+				continue
+			}
+		}
+		labels[key] = value
 	}
 }
 
@@ -446,7 +478,7 @@ func boolOrDefault(p *bool, def bool) bool {
 }
 
 func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
-	ws *v1.Workspace, cfg *platform.Config, adopted, hadShared bool,
+	ws *v1.Workspace, cfg *platform.Config, adopted, hadShared bool, existing *corev1.Namespace,
 ) (map[string]string, map[string]string) {
 	labels := map[string]string{}
 	annotations := map[string]string{}
@@ -461,7 +493,12 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 	if r.networkIsolationDesired(ws, cfg) {
 		labels[naming.LabelNetworkIsolated] = valueTrue
 	}
-	enforceSec := boolOrDefault(ws.Spec.EnforceSecurityPolicy, !adopted)
+	// Adoption is not a relaxation: a pre-existing Namespace is projected onto the same tenant
+	// admission layers as a managed one, so adopting a "legacy" Namespace cannot silently drop
+	// the zero-trust VAPs bound by workspace.scclabs.dev/security-policy. The relaxation is
+	// opt-in per Workspace (spec.enforceSecurityPolicy=false, cluster-admin only) and the
+	// webhook-mutate label follows the same decision.
+	enforceSec := boolOrDefault(ws.Spec.EnforceSecurityPolicy, true)
 	if enforceSec {
 		labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
 	}
@@ -486,8 +523,15 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 			labels[naming.LabelKueueManaged] = valueTrue
 		}
 	}
-	if !adopted {
+	// Pod Security Admission follows the same rule as the VAP layer: a managed Namespace always
+	// carries the platform level, an adopted one gets every level it does not declare itself, and
+	// the explicit opt-out above projects none of them — an opt-out must not re-tighten a
+	// brownfield Namespace behind its owner's back.
+	switch {
+	case !adopted:
 		applyPodSecurityLabels(labels, cfg.PodSecurity)
+	case enforceSec:
+		projectPodSecurityLabels(labels, cfg.PodSecurity, existing)
 	}
 	if tr := trashRetentionValue(ws, cfg); tr != "" {
 		annotations[naming.AnnotationTrashRetention] = tr

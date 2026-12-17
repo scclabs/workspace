@@ -109,7 +109,7 @@ spec:
 唯一租户治理边界。名称必须是 DNS label 且不超过 40 字符。
 
 - **`spec.namespace` 不可变**：创建时可选指定目标 Namespace（默认 `<namespacePrefix><name>`），创建后固化并由 CEL 强制不可变。
-- **`spec.adoptExistingNamespace` 不可变**：设为 `true` 时非侵入式纳管存量 Namespace（保留既有 `default` SA 与 PSA 标签，删除 `Workspace` 时不删除 Namespace；仅集群管理员可设置）。
+- **`spec.adoptExistingNamespace` 不可变**：设为 `true` 时非侵入式纳管存量 Namespace（保留既有 `default` SA 与 Namespace 自身已声明的 PSA 级别，删除 `Workspace` 时不删除 Namespace；仅集群管理员可设置）。纳管不降低准入层：未显式声明 `spec.enforceSecurityPolicy` 时同样投影 `security-policy=enforce` 与 `webhook-mutate=true`；PSA 三层只补齐未声明的键（平台 `podSecurity` 默认 `baseline`），Namespace 自身已声明的键不改写，故纳管后 `enforce` 必然存在。
 - **按需模块化投影**：`spec.quota`、`spec.compute` 为 `nil` 时不投影对应资源（从非空改为 `nil` 时自动清理对应托管资源）。
   - **`spec.network` 缺省即平台默认隔离**：整个 `spec.network` 缺省时按空 `network{}` 处理——仍生成 NetworkPolicy/CiliumNetworkPolicy、打上 `network-isolated` 标签，并封禁平台 `network.defaultEgressDenyCIDRs`（含云主机 IMDS `169.254.169.254/32`、`fd00:ec2::254/128` 等）。**清空 `spec.network` 不会关闭隔离**，要关闭必须显式写 `isolateCrossWorkspace: false`（或 `egressMode: DenyAll` 等策略）——且该字段是平台管理员的单向棘轮：`adopt-scope-policy` VAP 拒绝非集群管理员把已有 Workspace 的隔离态改为非隔离态（`true`/缺省 → `false`，含缺省 `spec.network` → 显式 `false`）；创建时仍可选择退出（可见于 `network-isolated` 标签与 `kubectl-ws audit`）。
   - 仅当平台配置显式设置 `network.omitSpecPolicy: disabled`（遗留行为，不推荐）时，才退回“`spec.network` 缺省 → 不投影任何网络资源”。该开关对集群内所有 Workspace 生效，且会一并移除云主机 IMDS 封禁。
@@ -215,7 +215,7 @@ spec:
     # immutableTagPatterns: []      # 可选不可变标签模式（最多 16 条，清空后自动删除受管规则）
 
   # syncSharedResources: true       # 默认新建 NS=true，纳管 NS=false
-  # enforceSecurityPolicy: true     # 默认新建 NS=true，纳管 NS=false（非集群管理员不可设为 false）
+  # enforceSecurityPolicy: true     # 默认一律 true（新建/纳管亦然）；false 是棕地 Namespace 的显式退出（仅集群管理员可设为 false），同时不再向纳管 NS 投影平台 PSA 级别（托管 NS 始终投影）
 
   templateRef:                      # 可选；创建期一次性物化 WorkspaceTemplate 默认值到 Workspace.spec（UPDATE 时不可变）
     name: tier-llm

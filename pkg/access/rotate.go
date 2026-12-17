@@ -111,6 +111,12 @@ func RotateServiceAccountUID(
 			naming.AnnotationSuspended,
 			naming.AnnotationAccessFrozen,
 			naming.AnnotationExpiresAt,
+			// Audit trail of the credentials being revoked: which subject last received a
+			// token, when, from whom, and how long it was allowed to live. Revocation must not
+			// erase the evidence an operator uses to bound a leak.
+			naming.AnnotationLastIssuedAt,
+			naming.AnnotationLastIssuedBy,
+			naming.AnnotationLastExpiresAt,
 		} {
 			if v, ok := orig.Annotations[k]; ok {
 				newAnns[k] = v

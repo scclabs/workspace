@@ -1206,7 +1206,7 @@ func (s *Service) checkGovernanceLabels(targetNS string, res *targetResources, r
 		report.add("governance-labels:adopted-security-policy", SeverityWarn,
 			fmt.Sprintf("adopted Workspace %q namespace %q does not enforce tenant security policy (%s=%s absent)",
 				res.ws.Name, targetNS, naming.LabelSecurityPolicy, naming.SecurityPolicyEnforce),
-			"Set spec.enforceSecurityPolicy=true on the Workspace once existing workloads are compatible with tenant VAPs")
+			"Adoption does not exempt a namespace from tenant admission: expect this only under an explicit spec.enforceSecurityPolicy=false opt-out or before the first reconcile; drop the opt-out once existing workloads are compatible with tenant VAPs")
 		issues++
 	}
 	issues += checkKueueGovernanceLabels(targetNS, labels, res, report)
