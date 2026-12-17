@@ -437,9 +437,10 @@ func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *
 		return
 	}
 
-	checkImagePolicyPosture(policies.Items, report)
-
 	bindings, bErr := adm.ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{LabelSelector: workspaceAppLabelSelector})
+	if bErr == nil {
+		checkImagePolicyPosture(policies.Items, bindings, report)
+	}
 	if bErr != nil {
 		if apierrors.IsForbidden(bErr) {
 			report.add("validating-admission-policies", SeverityWarn,
@@ -498,36 +499,86 @@ const imagePolicyTagHygieneFragment = ":latest"
 // that turned it off — or that kept only the registry allowlist — accepts the
 // :latest and untagged images the chart's default rejects, and an operator must be
 // able to see that from the cluster rather than from the values file.
-func checkImagePolicyPosture(policies []admissionregistrationv1.ValidatingAdmissionPolicy, report *DoctorReport) {
-	var hygiene, allowlistOnly []string
+//
+// The posture is what the cluster enforces, not what a policy object contains: a
+// policy that carries the tag-hygiene rule but is bound with actions [Warn, Audit]
+// — the canary the CHANGELOG documents for migrating tenants — reports the image
+// but rejects nothing, and a policy whose binding is gone rejects nothing at all.
+func checkImagePolicyPosture(
+	policies []admissionregistrationv1.ValidatingAdmissionPolicy,
+	bindings *admissionregistrationv1.ValidatingAdmissionPolicyBindingList,
+	report *DoctorReport,
+) {
+	actionsByPolicy := imagePolicyBindingActions(bindings)
+
+	var enforced, advisory, unbound, withoutHygiene []string
 	for i := range policies {
 		p := &policies[i]
 		if !strings.HasSuffix(p.Name, "-image-policy") {
 			continue
 		}
-		if imagePolicyEnforcesTagHygiene(p) {
-			hygiene = append(hygiene, p.Name)
-			continue
+		actions, bound := actionsByPolicy[p.Name]
+		switch {
+		case !imagePolicyEnforcesTagHygiene(p):
+			withoutHygiene = append(withoutHygiene, p.Name)
+		case !bound:
+			unbound = append(unbound, p.Name)
+		case slices.Contains(actions, admissionregistrationv1.Deny):
+			enforced = append(enforced, p.Name)
+		default:
+			advisory = append(advisory, p.Name)
 		}
-		allowlistOnly = append(allowlistOnly, p.Name)
 	}
-	slices.Sort(hygiene)
-	slices.Sort(allowlistOnly)
+	for _, names := range [][]string{enforced, advisory, unbound, withoutHygiene} {
+		slices.Sort(names)
+	}
 
-	switch {
-	case len(hygiene) > 0 && len(allowlistOnly) == 0:
+	if len(enforced) > 0 && len(advisory) == 0 && len(unbound) == 0 && len(withoutHygiene) == 0 {
 		report.add("image-policy", SeverityPass,
-			fmt.Sprintf("container image tag hygiene enforced by %s", strings.Join(hygiene, ", ")), "")
-	case len(allowlistOnly) > 0:
-		report.add("image-policy", SeverityWarn,
-			fmt.Sprintf("image policy %s enforces an allowlist but accepts :latest and untagged images",
-				strings.Join(allowlistOnly, ", ")),
-			"Set admissionPolicy.imagePolicy.forbidLatestTag=true in Helm and re-apply the chart")
-	default:
-		report.add("image-policy", SeverityWarn,
-			"container image tag hygiene is not enforced (no workspace image policy found)",
-			"Enable admissionPolicy.imagePolicy.enabled=true in Helm (on by default) to reject :latest and untagged images; admissionPolicy.imagePolicy.actions can start at [Warn, Audit] while tenants migrate")
+			fmt.Sprintf("container image tag hygiene enforced by %s", strings.Join(enforced, ", ")), "")
+		return
 	}
+
+	var findings []string
+	if len(advisory) > 0 {
+		findings = append(findings, fmt.Sprintf(
+			"image policy %s is bound with advisory actions only, so :latest and untagged images are reported but not rejected",
+			strings.Join(advisory, ", ")))
+	}
+	if len(unbound) > 0 {
+		findings = append(findings, fmt.Sprintf(
+			"image policy %s has no binding and rejects nothing", strings.Join(unbound, ", ")))
+	}
+	if len(withoutHygiene) > 0 {
+		findings = append(findings, fmt.Sprintf(
+			"image policy %s does not reject :latest or untagged images", strings.Join(withoutHygiene, ", ")))
+	}
+	if len(findings) == 0 {
+		findings = append(findings, "no workspace image policy found, so :latest and untagged images are accepted")
+	}
+	report.add("image-policy", SeverityWarn, strings.Join(findings, "; "),
+		"Set admissionPolicy.imagePolicy.enabled=true, forbidLatestTag=true and actions=[Deny] in Helm — all three are the chart defaults — and re-apply the chart")
+}
+
+// imagePolicyBindingActions indexes the validation actions bound to each policy by
+// name. A policy absent from the map has no binding; one bound by several bindings
+// carries the union of their actions, since a single Deny among them rejects.
+func imagePolicyBindingActions(
+	bindings *admissionregistrationv1.ValidatingAdmissionPolicyBindingList,
+) map[string][]admissionregistrationv1.ValidationAction {
+	out := make(map[string][]admissionregistrationv1.ValidationAction, len(bindings.Items))
+	for i := range bindings.Items {
+		b := &bindings.Items[i]
+		if _, ok := out[b.Spec.PolicyName]; !ok {
+			out[b.Spec.PolicyName] = nil
+		}
+		for _, a := range b.Spec.ValidationActions {
+			if !slices.Contains(out[b.Spec.PolicyName], a) {
+				out[b.Spec.PolicyName] = append(out[b.Spec.PolicyName], a)
+			}
+		}
+	}
+	return out
 }
 
 func imagePolicyEnforcesTagHygiene(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {

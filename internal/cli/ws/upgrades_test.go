@@ -751,14 +751,17 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			},
 		}
 	}
-	imagePolicyBinding := func(policyName string) *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+	imagePolicyBinding := func(
+		policyName string, actions ...admissionregistrationv1.ValidationAction,
+	) *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
 		return &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   policyName + "-binding",
 				Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
 			},
 			Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
-				PolicyName: policyName,
+				PolicyName:        policyName,
+				ValidationActions: actions,
 			},
 		}
 	}
@@ -783,9 +786,9 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			healthyVAP,
 			healthyVAPBinding,
 			healthyImagePolicy,
-			imagePolicyBinding(healthyImagePolicy.Name),
+			imagePolicyBinding(healthyImagePolicy.Name, admissionregistrationv1.Deny),
 			healthyWorkloadImagePolicy,
-			imagePolicyBinding(healthyWorkloadImagePolicy.Name),
+			imagePolicyBinding(healthyWorkloadImagePolicy.Name, admissionregistrationv1.Deny),
 			makeComputeNode("gpu-1", "h800", true, 8, true),
 			makeComputeNode("gpu-2", "h800", true, 8, true),
 		},
@@ -1400,6 +1403,20 @@ func TestDoctorImagePolicyPosture(t *testing.T) {
 			},
 		}
 	}
+	binding := func(
+		policyName string, actions ...admissionregistrationv1.ValidationAction,
+	) *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+		return &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   policyName + "-binding",
+				Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+			},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+				PolicyName:        policyName,
+				ValidationActions: actions,
+			},
+		}
+	}
 	allowlistOnlyVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "workspace-image-policy",
@@ -1428,7 +1445,9 @@ func TestDoctorImagePolicyPosture(t *testing.T) {
 			name: "tag-hygiene-enforced",
 			objs: []runtime.Object{
 				tagHygieneVAP("workspace-image-policy"),
+				binding("workspace-image-policy", admissionregistrationv1.Deny),
 				tagHygieneVAP("workspace-workload-image-policy"),
+				binding("workspace-workload-image-policy", admissionregistrationv1.Deny),
 			},
 			severity: "PASS",
 			want: []string{
@@ -1437,12 +1456,42 @@ func TestDoctorImagePolicyPosture(t *testing.T) {
 			},
 		},
 		{
-			name:     "allowlist-only-warns",
-			objs:     []runtime.Object{allowlistOnlyVAP},
+			// The canary the CHANGELOG documents: the policy carries the tag rule
+			// but the binding only reports, so nothing is rejected.
+			name: "advisory-actions-warn",
+			objs: []runtime.Object{
+				tagHygieneVAP("workspace-image-policy"),
+				binding("workspace-image-policy", admissionregistrationv1.Warn, admissionregistrationv1.Audit),
+			},
 			severity: "WARN",
 			want: []string{
-				"enforces an allowlist but accepts :latest and untagged images",
-				"admissionPolicy.imagePolicy.forbidLatestTag=true",
+				"workspace-image-policy is bound with advisory actions only",
+				"reported but not rejected",
+				"actions=[Deny]",
+			},
+		},
+		{
+			// A rolled-back install can leave the policy without its binding; the
+			// other checks FAIL it, and the posture must not read as enforced.
+			name: "unbound-policy-warns",
+			objs: []runtime.Object{
+				tagHygieneVAP("workspace-image-policy"),
+			},
+			severity: "WARN",
+			want: []string{
+				"workspace-image-policy has no binding and rejects nothing",
+			},
+		},
+		{
+			name: "allowlist-only-warns",
+			objs: []runtime.Object{
+				allowlistOnlyVAP,
+				binding("workspace-image-policy", admissionregistrationv1.Deny),
+			},
+			severity: "WARN",
+			want: []string{
+				"workspace-image-policy does not reject :latest or untagged images",
+				"forbidLatestTag=true",
 			},
 		},
 		{
@@ -1450,7 +1499,7 @@ func TestDoctorImagePolicyPosture(t *testing.T) {
 			objs:     []runtime.Object{unrelatedVAP},
 			severity: "WARN",
 			want: []string{
-				"container image tag hygiene is not enforced",
+				"no workspace image policy found, so :latest and untagged images are accepted",
 				"admissionPolicy.imagePolicy.enabled=true",
 			},
 		},
