@@ -598,7 +598,8 @@ func (s *Service) RevokeAccess(ctx context.Context, workspace, namespace, subjec
 	return nil
 }
 
-// SuspendAccess marks suspended=true on a ServiceAccount and removes its RoleBinding.
+// SuspendAccess marks suspended=true on a ServiceAccount, removes its RoleBinding, and rotates
+// the ServiceAccount UID so tokens issued before the suspend stop authenticating.
 func (s *Service) SuspendAccess(ctx context.Context, workspace, namespace, kindRaw, subjectOrName, explicitName string) error {
 	kind, err := access.NormalizeKind(kindRaw)
 	if err != nil {
@@ -621,9 +622,18 @@ func (s *Service) SuspendAccess(ctx context.Context, workspace, namespace, kindR
 	if err := s.deleteManagedTenantRoleBinding(ctx, targetNS, rbName); err != nil {
 		return err
 	}
+	// Rotating last keeps the existing order intact — the suspended annotation must be in place
+	// before anything else changes, so the controller cannot re-grant while we work, and
+	// pkg/access carries that annotation across the rotation.
+	created, oldUID, err := s.rotateServiceAccountUID(ctx, s.AccountsNS, sa.Name)
+	if err != nil {
+		return fmt.Errorf(
+			"suspended %s/%s and removed RoleBinding %s/%s, but rotating the ServiceAccount UID failed, so tokens issued before this command may still authenticate; retry the revocation with `kubectl ws access revoke %s -n %s`: %w",
+			s.AccountsNS, sa.Name, targetNS, rbName, sa.Name, targetNS, err)
+	}
 	_, _ = fmt.Fprintf(s.errOut(),
-		"Suspended %s/%s (RoleBinding %s/%s removed; existing JWTs remain valid for authentication — run `kubectl ws access revoke` if tokens leaked)\n",
-		s.AccountsNS, sa.Name, targetNS, rbName)
+		"Suspended %s/%s (RoleBinding %s/%s removed; UID rotated %s -> %s, rev-gen=%s, so every token issued before this command is now rejected)\n",
+		s.AccountsNS, sa.Name, targetNS, rbName, oldUID, created.UID, created.Annotations[naming.AnnotationRevocationGeneration])
 	return nil
 }
 
@@ -676,7 +686,9 @@ func (s *Service) ResumeAccess(ctx context.Context, workspace, namespace, kindRa
 	if sa, err = s.setSuspendedAnnotation(ctx, s.AccountsNS, sa.Name, false); err != nil {
 		return fmt.Errorf("clear suspended annotation on %s/%s: %w", s.AccountsNS, sa.Name, err)
 	}
-	_, _ = fmt.Fprintf(s.errOut(), "Resumed %s/%s (role=%s in namespace %s)\n", s.AccountsNS, sa.Name, role, targetNS)
+	_, _ = fmt.Fprintf(s.errOut(),
+		"Resumed %s/%s (role=%s in namespace %s; tokens revoked when it was suspended stay invalid — issue fresh credentials with `kubectl ws access kubeconfig %s -n %s -o %s.kubeconfig`)\n",
+		s.AccountsNS, sa.Name, role, targetNS, sa.Name, targetNS, sa.Name)
 	return nil
 }
 

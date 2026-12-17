@@ -441,7 +441,7 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 	var suspendName string
 	suspendCmd := &cobra.Command{
 		Use:   "suspend <name>",
-		Short: "Temporarily remove RBAC bindings for a platform manager (does not revoke existing JWTs)",
+		Short: "Suspend a platform manager: drop its RBAC bindings and rotate the ServiceAccount UID (invalidates issued tokens)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -456,7 +456,7 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 	var resumeName string
 	resumeCmd := &cobra.Command{
 		Use:   "resume <name>",
-		Short: "Restore RBAC bindings for a suspended platform manager",
+		Short: "Restore RBAC bindings for a suspended platform manager (tokens revoked at suspend time stay invalid)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -752,7 +752,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	suspendCmd := newAccessSubjectActionCmd(
 		newSvc,
 		"suspend <subject>",
-		"Suspend a tenant ServiceAccount by removing its RoleBinding (-w <ws> or -n <ns>)",
+		"Suspend a tenant ServiceAccount: drop its RoleBinding and rotate its UID to invalidate issued tokens (-w <ws> or -n <ns>)",
 		func(svc *Service, ctx context.Context, ws, ns, kind, subject, saName string) error {
 			return svc.SuspendAccess(ctx, ws, ns, kind, subject, saName)
 		},
@@ -760,7 +760,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	resumeCmd := newAccessSubjectActionCmd(
 		newSvc,
 		"resume <subject>",
-		"Resume a suspended tenant ServiceAccount by restoring its RoleBinding (-w <ws> or -n <ns>)",
+		"Resume a suspended tenant ServiceAccount by restoring its RoleBinding; tokens revoked at suspend time stay invalid (-w <ws> or -n <ns>)",
 		func(svc *Service, ctx context.Context, ws, ns, kind, subject, saName string) error {
 			return svc.ResumeAccess(ctx, ws, ns, kind, subject, saName)
 		},
