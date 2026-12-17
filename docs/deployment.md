@@ -250,7 +250,7 @@ gpu:
   vendorRules: []                 # 可选：多厂商加速卡隔离与 RuntimeClass 映射规则（字段：resourcePrefix/migResourcePrefix/runtimeClassName/voidIsolationEnvs/forbiddenEnvKeys）
   allowMIGInstanceTypes: false    # 可选：允许 Webhook 依据管理员预置 MIG InstanceType 注入 nvidia.com/mig-* 并签发 mig-granted 印章
 instanceTypes:
-  defaultPolicy: Optional         # Optional（默认）| Strict
+  defaultPolicy: Strict           # Strict（默认，实例规格强制）| Optional（显式退出，允许原生 resources）
   reserved:
     cpu: "2"                      # 自动切片时每节点预留
     memory: 16Gi

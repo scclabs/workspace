@@ -73,6 +73,11 @@ func checkedAddInt64(a, b int64, resLabel string) (int64, error) {
 	return sum, nil
 }
 
+// isOptionalInstanceType reports whether the namespace runs native resources
+// instead of the InstanceType catalog. The workspace policy and namespace label
+// win; otherwise only an explicit platform-level Optional opts out. A missing or
+// unreadable platform config fails closed to Strict so the optional guardrails
+// cannot be skipped by simply omitting configuration.
 func isOptionalInstanceType(info *admissionNamespaceInfo, cfg *platform.Config) bool {
 	if info != nil {
 		if info.instanceTypePolicy != "" {
@@ -85,7 +90,7 @@ func isOptionalInstanceType(info *admissionNamespaceInfo, cfg *platform.Config) 
 	if cfg != nil && cfg.InstanceTypes.DefaultPolicy != "" {
 		return cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyOptional)
 	}
-	return true
+	return false
 }
 
 // validateFinalRuntimeClass ensures GPU/accelerator RuntimeClasses (nvidia or any
