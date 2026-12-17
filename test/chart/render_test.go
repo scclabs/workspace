@@ -1277,11 +1277,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 			t.Fatal("expected ClusterRole/project-member-edit")
 		} else {
 			raw, _ := editCR.MarshalJSON()
-			s := string(raw)
-			for _, want := range []string{"pods/exec", "pods/attach", "pods/portforward"} {
-				if !strings.Contains(s, want) {
-					t.Errorf("default project-member-edit missing %q", want)
-				}
+			if s := string(raw); strings.Contains(s, "pods/exec") || strings.Contains(s, "pods/attach") || strings.Contains(s, "pods/portforward") {
+				t.Errorf("default project-member-edit must not grant pods/exec, pods/attach, or pods/portforward (SEC-15), got %s", s)
 			}
 		}
 		qVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy")
@@ -2472,6 +2469,59 @@ func TestChartRBACCertsNetPolAndPriorityClasses(t *testing.T) {
 			}
 		}
 	})
+
+	// SEC-15 follow-up: interactive access must be denied unless the operator opts
+	// in. An unwritten (or explicitly null) value must not read as "allow", because
+	// that is exactly how a permissive default survives a hardened install.
+	t.Run("s19-interactive-pod-exec-defaults-to-deny", func(t *testing.T) {
+		interactive := []string{"pods/exec", "pods/attach", "pods/portforward"}
+
+		assertNoInteractive := func(t *testing.T, objs []*unstructured.Unstructured, role string) {
+			t.Helper()
+			cr := findObject(objs, "ClusterRole", "", role)
+			if cr == nil {
+				t.Fatalf("expected ClusterRole/%s", role)
+			}
+			for _, res := range interactive {
+				if got := roleVerbsForResource(t, cr, "", res); len(got) != 0 {
+					t.Errorf("%s must not grant %s by default, got verbs %v", role, res, got)
+				}
+			}
+		}
+
+		// Default install: fail closed for members and for the Tier 2 runner role.
+		defaultObjs, _ := renderChart(t, "workspace-system")
+		assertNoInteractive(t, defaultObjs, "project-member-edit")
+		assertNoInteractive(t, defaultObjs, "workspace-external-runner-core")
+
+		// Reuse-values / null-safety: an unwritten value must stay closed.
+		nullObjs, _ := renderChart(t, "workspace-system", "--set", "rbac.allowMemberPodExec=null")
+		assertNoInteractive(t, nullObjs, "project-member-edit")
+		assertNoInteractive(t, nullObjs, "workspace-external-runner-core")
+
+		// Explicit opt-in still grants interactive access, and the runner role
+		// inherits it until its own toggle closes it again.
+		optInObjs, _ := renderChart(t, "workspace-system", "--set", "rbac.allowMemberPodExec=true")
+		for _, role := range []string{"project-member-edit", "workspace-external-runner-core"} {
+			cr := findObject(optInObjs, "ClusterRole", "", role)
+			if cr == nil {
+				t.Fatalf("expected ClusterRole/%s", role)
+			}
+			for _, res := range interactive {
+				// roleVerbsForResource returns verbs sorted.
+				if got := roleVerbsForResource(t, cr, "", res); !slices.Equal(got, []string{"create", "get"}) {
+					t.Errorf("allowMemberPodExec=true must grant get/create on %s in %s, got %v", res, role, got)
+				}
+			}
+		}
+
+		runnerClosedObjs, _ := renderChart(t, "workspace-system",
+			"--set", "rbac.allowMemberPodExec=true",
+			"--set", "rbac.allowRunnerPodExec=false",
+		)
+		assertNoInteractive(t, runnerClosedObjs, "workspace-external-runner-core")
+	})
+
 }
 
 func TestChartModesAndDedicatedWebhookDeployment(t *testing.T) {

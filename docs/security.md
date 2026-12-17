@@ -75,6 +75,10 @@ kubectl label ns team-alpha \
 
 **已知限制（`Strict` 只挡「未声明规格」，不挡伪造规格）**：`tenant-policy` 的 Strict 分支只校验 `workspace.scclabs.dev/instance-type` 标签**存在且非空**，并禁止 Pod 级 `spec.resources`；标签**取值**是否真实存在于 `InstanceType` 目录，以及**容器级** GPU/加速卡资源是否与该规格一致，仅由 `webhook.enabled=true` 时的 `PodMutator` / `WorkloadMutator` 权威校验并覆写。因此默认 `webhook.enabled=false` 的部署下，租户仍可用任意标签值 + 容器级 `nvidia.com/gpu` 请求绕过目录与 GPU 计量。要求「目录是唯一入口」的部署必须开启 `webhook.enabled=true`，并保持 `admissionPolicy.enforcementTenantSecurityPolicy=true` 与 `failurePolicy=Fail`（否则准入可被绕过）。纳管既有 Namespace（`adoptExistingNamespace: true`）而未显式声明 `spec.compute.instanceTypePolicy` 时，控制器仍投影 `instance-type-policy=Optional`（棕地兼容），需要规格强制必须在 `Workspace` 上显式写 `Strict`。
 
+**已知限制（成员管理员仍可读到命名空间内的全部 Secret）**：`project-member-admin` 需要 `secrets` 全动词以管理租户自有凭据，而 Kubernetes RBAC 只能按**精确** `resourceNames` 白名单授权，无法表达「仅限本租户创建的 Secret」；VAP 的 `operations` 也不支持 `GET`/`LIST`，且无法过滤 `list` 响应内容。因此 `secret-policy` 只能阻断对平台 Secret 的**写入/删改**（`app.kubernetes.io/managed-by` 命中 `admissionPolicy.protectedManagedBy`、`workspace.scclabs.dev/platform-secret: "true"`、保留名/前缀/后缀），**读权限没有任何准入护栏**。在开启 `platform.config.sharedResources.secrets`（共享 Secret 镜像）或 `registry.enabled=true`（Harbor 拉取密钥）的部署中，命名空间内具备 `secrets` 读权的成员管理员——以及显式开启 `rbac.externalAccessRoles.allowSecrets=true` 时的 Tier 2 runner——可以读到平台下发到该命名空间的凭据。要求凭据不外泄的部署应避免向租户命名空间投放长期凭据（改为平台侧引用或外部密钥管理），或对成员角色剥离 `secrets` 读权并改用最小权限角色。
+
+**已知限制（交互式访问的粒度）**：`rbac.allowMemberPodExec` / `rbac.allowRunnerPodExec` 是命名空间级开关，开启后即可进入该命名空间内**任意** Pod（含平台注入的 sidecar、共享资源同步容器与其他租户的进程），无法按 Pod 或容器白名单收窄。默认值已为 `false`；只在单租户命名空间按需开启，共享多租户命名空间请改用 SSH 等受控通道。
+
 `Workspace.spec.namespaceMetadata` 支持向托管 Namespace 合并业务自定义标签/注解（各最多 32 项），CRD CEL 拒绝核心保留前缀（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*`），控制器并叠加校验 `workspace-platform` 中配置的 `security.protectedMetadataPrefixes`。
 
 ---
@@ -84,7 +88,7 @@ kubectl label ns team-alpha \
 - **PSA 基线（`baseline`）**：租户 Namespace 的 `pod-security.kubernetes.io/{enforce,audit,warn}` 默认均为 `baseline`。RDMA 节点须在 containerd `base_runtime_spec` 配置 `RLIMIT_MEMLOCK=-1` 取代 `CAP_IPC_LOCK`。
 - **Tier 0 / Tier 1 / Tier 2 严格权限分离**：
   - `InstanceType`、`ResourcePool` 与 `WorkspaceTemplate` 为 Tier 0（集群管理员）独占可写目录，`ClusterRole/workspace-platform-client`（Tier 1）仅授予 `get`/`list`/`watch` 只读权限；
-  - `workspace-edit` 与 `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` 分别受 `rbac.allowMemberPodExec` 与 `rbac.allowRunnerPodExec`（默认继承 `rbac.allowMemberPodExec`）统一管控；
+  - `workspace-edit` 与 `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` **默认全部关闭**（`rbac.allowMemberPodExec: false`，`rbac.allowRunnerPodExec` 缺省继承前者），需要交互式 shell/隧道时必须逐集群显式开启（`--set rbac.allowMemberPodExec=true` / `--set rbac.allowRunnerPodExec=true`）。原因是该权限可进入命名空间内**任一** Pod（含平台注入的 sidecar 与其他租户进程），不能作为默认值；
   - `manager-role` 默认关闭跨命名空间 `secrets` 写权限，按需裁剪 `cilium.io` 与 `k8s.cni.cncf.io` RBAC；独立 Webhook Deployment 使用专属只读 `ServiceAccount`（`<fullname>-webhook`）与零写动词 `ClusterRole`，绝不复用控制器高权 SA。
 - **Helm 全标量 + 列表严格 CEL 净化（S9）**：`_helpers.tpl` 通过 `workspace.celQuote`、`workspace.validateDNS1123Label`/`Subdomain` 与 `workspace.celStringList`，对所有插入 CEL 的列表参数及标量参数执行渲染期白名单校验，杜绝 CEL 模板注入。
 - **VAP 纵深防御保留/证书 Secret 保护（S3）**：即便 `webhook.enabled=false`，`tenant-policy`（及启用 DevBox 时的 `devbox-hardening-policy`）在 VAP 层直接阻断租户 Pod 通过 `volumes[].secret`、`volumes[].projected`、`env[].valueFrom.secretKeyRef` 与 `envFrom[].secretRef` 引用 `admissionPolicy.reservedSecretNames`（托管拉取密钥仍允许通过 `imagePullSecrets` 使用），并全路径（含 `imagePullSecrets`）拦截 `workspace-platform`、`reservedSecretPrefixes`、Harbor 管理员 Secret 以及 `*-{webhook-server-cert,metrics-server-cert,hostkey,credentials}` 后缀 Secret。
@@ -158,7 +162,7 @@ kubectl ws completion zsh                        # 生成 bash / zsh / fish / po
 
 **安全注意事项**：
 
-- `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 可通过 `rbac.allowRunnerPodExec` 独立收口。
+- `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 默认关闭，可通过 `rbac.allowRunnerPodExec` 独立收口。
 - `pkg/access.Client.CreateToken` 严格校验目标 SA 归属（拒绝 `default` 或非受管 SA），并将签发 TTL 自动钳位至 `min(requestedTTL, maxTokenTTL, accountExpiresAt - now)`，已过期或已冻结账户一律拒绝签发。
 - `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。
 - 卸载 Helm Release（或同时关闭 `identity.enabled`、`rbac.externalAccessRoles.enabled`、`rbac.platformClient.enabled`）会删除 Helm 托管的身份命名空间及其中的全部 SA；如需跨卸载保留，请预建命名空间并设置 `identity.createNamespaces=false`。

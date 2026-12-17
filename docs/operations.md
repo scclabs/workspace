@@ -107,13 +107,14 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 
 ## 升级说明
 
+- **交互式 Pod 访问默认关闭**：`rbac.allowMemberPodExec` 默认由 `true` 改为 `false`，`project-member-edit` 不再授予 `pods/exec`/`attach`/`portforward`；`rbac.allowRunnerPodExec` 缺省继承前者，因此 Tier 2 默认 `--role runner` kubeconfig 的交互式访问同步关闭（未写或写 `null` 均按关闭处理，不再 fail-open）。升级后 `kubectl exec`/`attach`/`portforward` 会返回 403；需要该能力的集群须显式 `--set rbac.allowMemberPodExec=true`（成员）与/或 `--set rbac.allowRunnerPodExec=true`（Tier 2 runner）。若确认使用，请勿在共享多租户命名空间开启——该权限可进入命名空间内任一 Pod。`rbac.externalAccessRoles.allowSecrets` 仍为 `false` 独立管控。
 - **核心零外部耦合与内部预设文件**：默认安装已彻底剥离所有兄弟项目与第三方 CNI 硬编码（`protectedManagedBy: ["workspace"]`、`reservedSecretNames: []`、`exemptNamespaceSuffixes: []`、无 `spiderpool` SA）。使用完整 SCCLabs 生态栈的集群请在 `helm upgrade` 时追加 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml`。
 - **最小权限 RBAC 收窄**：
   - `sync.secrets.enabled` 默认在未配置 `platform.config.sharedResources.secrets` 且 `registry.enabled=false` 时为 `false`，不再向控制器授予集群级 `secrets` 写权限（源 Secret 读取收敛至 release 命名空间局部 `Role`；开启 `registry.enabled=true` 时亦会开启集群级 `secrets` 写权限以维护租户拉取密钥）；
   - `ServiceMonitor` 在 `metrics.secure=true` 且未启用 `certManager.enabled` 与 `prometheus.tlsConfig.caSecretName` 时，不再静默启用 `insecureSkipVerify: true` 发送 Prometheus SA BearerToken；请开启 `certManager.enabled=true`、配置 `metrics.tlsSecretName` + `prometheus.tlsConfig.caSecretName`，或显式设置 `prometheus.tlsConfig.insecureSkipVerify=true`；
   - `leader-election-role` 已移除多余的 `configmaps` 权限；
   - `metrics-server-cert` Secret 现统一加前缀 `<fullname>-metrics-server-cert` 且 `ServiceMonitor` 已移除服务端私钥挂载；
-  - `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` 受 `rbac.allowRunnerPodExec`（默认继承 `rbac.allowMemberPodExec`）控制。
+  - `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` 默认关闭（受 `rbac.allowRunnerPodExec` 控制，缺省继承 `rbac.allowMemberPodExec`）；交互式访问需逐集群显式开启。
 - **默认指标基数切换为 `compact`**：核心告警与大盘聚合指标 100% 保持兼容；需要逐风味 Showback 序列时设置 `--set manager.metricsCardinality=full`。
 - **静态 `PriorityClass` 与 `WorkspaceTemplate` 物化**：`ws-serving`/`ws-interactive`/`ws-batch`/`ws-spot` 现由 Helm 静态渲染（`priorityClasses.enabled=true`）；其中 `ws-spot` 的 `value` 调整为非负 `0`（`preemptionPolicy: Never`）以兼容 JobSet/TrainJob Pod 标签 `jobset.sigs.k8s.io/priority`（Kueue 队列级 `WorkloadPriorityClass/ws-spot` 保持 `-1000` 不变）。因 Kubernetes `PriorityClass.value` 不可变，从旧版 `value: -1000` 升级前需先执行 `kubectl delete priorityclass ws-spot`（不影响存量运行中 Pod），再执行 `helm upgrade`（`kubectl ws doctor` 会自动检测负值并提示）；`WorkspaceTemplate` 改为创建期物化进 `Workspace.spec`，存量带 `templateRef` 的 `Workspace` 升级后自动无感补写物化。
 - **Tier 1 RoleBinding 标签与防删锁加固**：`platform-rb-scope-policy` 统一要求 Tier 1 管理的 `RoleBinding` 携带 `workspace.scclabs.dev/granted-by-tier: platform` 且主体范围对称收敛为 `accountsNamespace`；`workspace-deletion-guard` 移除 GC 豁免且 `adopt-scope-policy` 禁止 Tier 1 设置或修改 `Workspace.metadata.ownerReferences`。
