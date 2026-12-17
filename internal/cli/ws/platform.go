@@ -490,8 +490,9 @@ func (s *Service) RevokePlatform(ctx context.Context, subjectOrName, explicitNam
 	return nil
 }
 
-// SuspendPlatform annotates suspended=true first, then removes RBAC bindings and waits for
-// controller convergence on workspace-platform-managers RoleBindings.
+// SuspendPlatform annotates suspended=true first, then removes RBAC bindings, waits for
+// controller convergence on workspace-platform-managers RoleBindings, and finally rotates the
+// ServiceAccount UID so tokens issued before the suspend stop authenticating.
 func (s *Service) SuspendPlatform(ctx context.Context, subjectOrName, explicitName string) error {
 	if err := s.validateIdentityNamespace(ctx, s.ManagersNS, naming.IdentityManagers); err != nil {
 		return err
@@ -515,9 +516,18 @@ func (s *Service) SuspendPlatform(ctx context.Context, subjectOrName, explicitNa
 	if err := s.waitPlatformConvergence(ctx, sa.Name, false); err != nil {
 		_, _ = fmt.Fprintf(s.errOut(), "Warning: %v\n", err)
 	}
+	// Step 4: rotate last — the suspended annotation is already in place and survives rotation,
+	// so the recreated ServiceAccount is still refused issuance while its new UID is the only
+	// one the API server will accept.
+	created, oldUID, err := s.rotateServiceAccountUID(ctx, s.ManagersNS, sa.Name)
+	if err != nil {
+		return fmt.Errorf(
+			"suspended %s/%s and removed its RBAC bindings, but rotating the ServiceAccount UID failed, so tokens issued before this command may still authenticate; retry the revocation with `kubectl ws platform revoke %s`: %w",
+			s.ManagersNS, sa.Name, sa.Name, err)
+	}
 	_, _ = fmt.Fprintf(s.errOut(),
-		"Suspended %s/%s (RBAC bindings removed; existing JWTs remain valid for authentication — run `kubectl ws platform revoke` if tokens leaked)\n",
-		s.ManagersNS, sa.Name)
+		"Suspended %s/%s (RBAC bindings removed; UID rotated %s -> %s, rev-gen=%s, so every token issued before this command is now rejected)\n",
+		s.ManagersNS, sa.Name, oldUID, created.UID, created.Annotations[naming.AnnotationRevocationGeneration])
 	return nil
 }
 
@@ -545,7 +555,9 @@ func (s *Service) ResumePlatform(ctx context.Context, subjectOrName, explicitNam
 	if err := s.waitPlatformConvergence(ctx, sa.Name, true); err != nil {
 		_, _ = fmt.Fprintf(s.errOut(), "Warning: %v\n", err)
 	}
-	_, _ = fmt.Fprintf(s.errOut(), "Resumed %s/%s\n", s.ManagersNS, sa.Name)
+	_, _ = fmt.Fprintf(s.errOut(),
+		"Resumed %s/%s (RBAC bindings restored; tokens revoked when it was suspended stay invalid — issue fresh credentials with `kubectl ws platform kubeconfig %s -o %s.kubeconfig`)\n",
+		s.ManagersNS, sa.Name, sa.Name, sa.Name)
 	return nil
 }
 

@@ -43,8 +43,12 @@ import (
 const (
 	// MinTokenDuration is the minimum TokenRequest expiration allowed by kube-apiserver (600s).
 	MinTokenDuration = 10 * time.Minute
-	// DefaultTokenDuration is the default requested lifetime for issued kubeconfigs.
-	DefaultTokenDuration = 24 * time.Hour
+	// DefaultTokenDuration is the default requested lifetime for issued kubeconfigs. A JWT
+	// that has left the cluster can only be invalidated by rotating the ServiceAccount UID
+	// (see SuspendAccess/SuspendPlatform/RevokeAccess), so the TTL is the bound on how long a
+	// leaked credential stays usable when nobody notices the leak. 8h covers a working day,
+	// which is the longest span an operator can plausibly keep a session without re-issuing.
+	DefaultTokenDuration = 8 * time.Hour
 	// DefaultExecDuration is the default short-lived token lifetime for access exec.
 	DefaultExecDuration = 15 * time.Minute
 	// MaxExecDuration caps ephemeral access exec token lifetimes (SEC-17).
