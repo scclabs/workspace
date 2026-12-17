@@ -222,7 +222,7 @@ var _ = Describe("Workspace Lifecycle, Templates, Adoption & Shared Sync", func(
 		env.WaitNamespaceGone(ctx, wsName)
 	})
 
-	It("adopts an existing Namespace non-invasively and always retains it with unrelated annotations intact on deletion", func() {
+	It("adopts an existing Namespace non-invasively, hardens it, and always retains it with unrelated annotations intact on deletion", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
@@ -273,6 +273,17 @@ var _ = Describe("Workspace Lifecycle, Templates, Adoption & Shared Sync", func(
 		Expect(ns.Labels["pod-security.kubernetes.io/warn"]).To(Equal("restricted"))
 		Expect(ns.Labels["existing.example.com/environment"]).To(Equal("legacy"))
 		Expect(ns.Annotations["argocd.argoproj.io/sync-wave"]).To(Equal("1"))
+
+		By("verifying adoption does not exempt the Namespace from the tenant admission layers")
+		Expect(ns.Labels[naming.LabelSecurityPolicy]).To(Equal(naming.SecurityPolicyEnforce),
+			"adopted Namespace must bind the tenant admission policies like a managed one")
+		Expect(ns.Labels[naming.LabelWebhookMutate]).To(Equal("true"))
+		// The Namespace declares its own warn level, so that key must survive untouched; the
+		// levels it does not declare must be filled in with the platform baseline, `enforce` above
+		// all, which is what actually rejects Pods.
+		Expect(ns.Labels["pod-security.kubernetes.io/warn"]).To(Equal("restricted"))
+		Expect(ns.Labels["pod-security.kubernetes.io/enforce"]).To(Equal("baseline"))
+		Expect(ns.Labels["pod-security.kubernetes.io/audit"]).To(Equal("baseline"))
 		if env.Capabilities.HasJuiceFSMask {
 			Eventually(func() error {
 				_, getErr := env.Kube.CoreV1().ConfigMaps(nsName).Get(ctx, env.Capabilities.JuiceFSMaskCMName, metav1.GetOptions{})
