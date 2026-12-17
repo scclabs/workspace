@@ -346,6 +346,7 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 		duration    time.Duration
 		output      string
 		stdout      bool
+		insecureTLS bool
 	)
 
 	createCmd := &cobra.Command{
@@ -358,13 +359,14 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 				return err
 			}
 			return svc.CreatePlatform(c.Context(), PlatformCreateOptions{
-				Subject:     args[0],
-				Name:        name,
-				Description: description,
-				Issue:       issue,
-				Duration:    duration,
-				Output:      output,
-				Stdout:      stdout,
+				Subject:               args[0],
+				Name:                  name,
+				Description:           description,
+				Issue:                 issue,
+				Duration:              duration,
+				Output:                output,
+				Stdout:                stdout,
+				InsecureSkipTLSVerify: insecureTLS,
 			})
 		},
 	}
@@ -372,8 +374,9 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 	createCmd.Flags().StringVar(&description, "description", "", "Optional description recorded on the ServiceAccount")
 	createCmd.Flags().BoolVar(&issue, "issue", false, "Immediately issue a kubeconfig after creating the account")
 	createCmd.Flags().DurationVar(&duration, "duration", DefaultTokenDuration, "Requested token lifetime (>= 10m; server cap still applies)")
-	createCmd.Flags().StringVarP(&output, "output", "o", "", "Write kubeconfig to file (0600 permissions)")
-	createCmd.Flags().BoolVar(&stdout, "stdout", false, "Write kubeconfig to stdout")
+	createCmd.Flags().StringVarP(&output, "output", "o", "", "Write kubeconfig to file (0600 permissions); required unless --stdout is given")
+	createCmd.Flags().BoolVar(&stdout, "stdout", false, "Print kubeconfig to stdout (the bearer token reaches terminal scrollback, shell history and CI logs)")
+	createCmd.Flags().BoolVar(&insecureTLS, "insecure-skip-tls-verify", false, "Issue a kubeconfig that does not verify the API server certificate (only needed when the source kubeconfig disables verification)")
 
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -393,6 +396,7 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 		kcDuration time.Duration
 		kcOutput   string
 		kcStdout   bool
+		kcInsecure bool
 	)
 	kubeconfigCmd := &cobra.Command{
 		Use:   "kubeconfig <name>",
@@ -404,18 +408,20 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 				return err
 			}
 			return svc.IssuePlatformKubeconfig(c.Context(), KubeconfigOptions{
-				SubjectOrName: args[0],
-				Name:          kcName,
-				Duration:      kcDuration,
-				Output:        kcOutput,
-				Stdout:        kcStdout,
+				SubjectOrName:         args[0],
+				Name:                  kcName,
+				Duration:              kcDuration,
+				Output:                kcOutput,
+				Stdout:                kcStdout,
+				InsecureSkipTLSVerify: kcInsecure,
 			})
 		},
 	}
 	kubeconfigCmd.Flags().StringVar(&kcName, "name", "", "Explicit ServiceAccount name override")
 	kubeconfigCmd.Flags().DurationVar(&kcDuration, "duration", DefaultTokenDuration, "Requested token lifetime (>= 10m; server cap still applies)")
-	kubeconfigCmd.Flags().StringVarP(&kcOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions)")
-	kubeconfigCmd.Flags().BoolVar(&kcStdout, "stdout", false, "Write kubeconfig to stdout")
+	kubeconfigCmd.Flags().StringVarP(&kcOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions); required unless --stdout is given")
+	kubeconfigCmd.Flags().BoolVar(&kcStdout, "stdout", false, "Print kubeconfig to stdout (the bearer token reaches terminal scrollback, shell history and CI logs)")
+	kubeconfigCmd.Flags().BoolVar(&kcInsecure, "insecure-skip-tls-verify", false, "Issue a kubeconfig that does not verify the API server certificate (only needed when the source kubeconfig disables verification)")
 
 	var revokeName string
 	revokeCmd := &cobra.Command{
@@ -435,7 +441,7 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 	var suspendName string
 	suspendCmd := &cobra.Command{
 		Use:   "suspend <name>",
-		Short: "Temporarily remove RBAC bindings for a platform manager (does not revoke existing JWTs)",
+		Short: "Suspend a platform manager: drop its RBAC bindings and rotate the ServiceAccount UID (invalidates issued tokens)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -450,7 +456,7 @@ func newPlatformCmd(newSvc func() (*Service, error)) *cobra.Command {
 	var resumeName string
 	resumeCmd := &cobra.Command{
 		Use:   "resume <name>",
-		Short: "Restore RBAC bindings for a suspended platform manager",
+		Short: "Restore RBAC bindings for a suspended platform manager (tokens revoked at suspend time stay invalid)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			svc, err := newSvc()
@@ -544,6 +550,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		createDuration  time.Duration
 		createOutput    string
 		createStdout    bool
+		createInsecure  bool
 	)
 	createCmd := &cobra.Command{
 		Use:   "create <subject>",
@@ -555,19 +562,20 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 				return err
 			}
 			return svc.CreateAccess(c.Context(), AccessCreateOptions{
-				Subject:     args[0],
-				Name:        createName,
-				Workspace:   createWS,
-				Namespace:   createNS,
-				Kind:        createKind,
-				Role:        createRole,
-				Description: createDesc,
-				ExpiresAt:   createExpiresAt,
-				TTL:         createTTL,
-				Issue:       createIssue,
-				Duration:    createDuration,
-				Output:      createOutput,
-				Stdout:      createStdout,
+				Subject:               args[0],
+				Name:                  createName,
+				Workspace:             createWS,
+				Namespace:             createNS,
+				Kind:                  createKind,
+				Role:                  createRole,
+				Description:           createDesc,
+				ExpiresAt:             createExpiresAt,
+				TTL:                   createTTL,
+				Issue:                 createIssue,
+				Duration:              createDuration,
+				Output:                createOutput,
+				Stdout:                createStdout,
+				InsecureSkipTLSVerify: createInsecure,
 			})
 		},
 	}
@@ -581,8 +589,9 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	createCmd.Flags().DurationVar(&createTTL, "ttl", 0, "Optional relative expiration duration from now (mutually exclusive with --expires-at)")
 	createCmd.Flags().BoolVar(&createIssue, "issue", false, "Immediately issue a scoped kubeconfig after creating the ServiceAccount")
 	createCmd.Flags().DurationVar(&createDuration, "duration", DefaultTokenDuration, "Requested token lifetime (>= 10m; server cap still applies)")
-	createCmd.Flags().StringVarP(&createOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions)")
-	createCmd.Flags().BoolVar(&createStdout, "stdout", false, "Write kubeconfig to stdout")
+	createCmd.Flags().StringVarP(&createOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions); required unless --stdout is given")
+	createCmd.Flags().BoolVar(&createStdout, "stdout", false, "Print kubeconfig to stdout (the bearer token reaches terminal scrollback, shell history and CI logs)")
+	createCmd.Flags().BoolVar(&createInsecure, "insecure-skip-tls-verify", false, "Issue a kubeconfig that does not verify the API server certificate (only needed when the source kubeconfig disables verification)")
 
 	var (
 		listWS string
@@ -610,6 +619,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		kcDuration time.Duration
 		kcOutput   string
 		kcStdout   bool
+		kcInsecure bool
 	)
 	kubeconfigCmd := &cobra.Command{
 		Use:   "kubeconfig <subject>",
@@ -621,13 +631,14 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 				return err
 			}
 			return svc.IssueAccessKubeconfig(c.Context(), KubeconfigOptions{
-				SubjectOrName: args[0],
-				Name:          kcName,
-				Workspace:     kcWS,
-				Namespace:     kcNS,
-				Duration:      kcDuration,
-				Output:        kcOutput,
-				Stdout:        kcStdout,
+				SubjectOrName:         args[0],
+				Name:                  kcName,
+				Workspace:             kcWS,
+				Namespace:             kcNS,
+				Duration:              kcDuration,
+				Output:                kcOutput,
+				Stdout:                kcStdout,
+				InsecureSkipTLSVerify: kcInsecure,
 			})
 		},
 	}
@@ -635,8 +646,9 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	kubeconfigCmd.Flags().StringVarP(&kcNS, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
 	kubeconfigCmd.Flags().StringVar(&kcName, "name", "", "Explicit ServiceAccount name override")
 	kubeconfigCmd.Flags().DurationVar(&kcDuration, "duration", DefaultTokenDuration, "Requested token lifetime (>= 10m; server cap still applies)")
-	kubeconfigCmd.Flags().StringVarP(&kcOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions)")
-	kubeconfigCmd.Flags().BoolVar(&kcStdout, "stdout", false, "Write kubeconfig to stdout")
+	kubeconfigCmd.Flags().StringVarP(&kcOutput, "output", "o", "", "Write kubeconfig to file (0600 permissions); required unless --stdout is given")
+	kubeconfigCmd.Flags().BoolVar(&kcStdout, "stdout", false, "Print kubeconfig to stdout (the bearer token reaches terminal scrollback, shell history and CI logs)")
+	kubeconfigCmd.Flags().BoolVar(&kcInsecure, "insecure-skip-tls-verify", false, "Issue a kubeconfig that does not verify the API server certificate (only needed when the source kubeconfig disables verification)")
 
 	var (
 		setRoleWS   string
@@ -673,6 +685,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 		execNS       string
 		execName     string
 		execDuration time.Duration
+		execInsecure bool
 	)
 	execCmd := &cobra.Command{
 		Use:   "exec <subject> -- <command...>",
@@ -688,12 +701,13 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 				return err
 			}
 			code, err := svc.ExecAccess(c.Context(), AccessExecOptions{
-				SubjectOrName: args[0],
-				Name:          execName,
-				Workspace:     execWS,
-				Namespace:     execNS,
-				Duration:      execDuration,
-				Command:       args[dashIdx:],
+				SubjectOrName:         args[0],
+				Name:                  execName,
+				Workspace:             execWS,
+				Namespace:             execNS,
+				Duration:              execDuration,
+				Command:               args[dashIdx:],
+				InsecureSkipTLSVerify: execInsecure,
 			})
 			if err != nil {
 				return err
@@ -708,6 +722,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	execCmd.Flags().StringVarP(&execNS, "namespace", "n", "", "Target Namespace (mutually exclusive with --workspace)")
 	execCmd.Flags().StringVar(&execName, "name", "", "Explicit ServiceAccount name override")
 	execCmd.Flags().DurationVar(&execDuration, "duration", DefaultExecDuration, "Requested ephemeral token lifetime (10m..4h)")
+	execCmd.Flags().BoolVar(&execInsecure, "insecure-skip-tls-verify", false, "Run against the cluster without verifying its API server certificate (only needed when the source kubeconfig disables verification)")
 
 	var (
 		revokeWS   string
@@ -737,7 +752,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	suspendCmd := newAccessSubjectActionCmd(
 		newSvc,
 		"suspend <subject>",
-		"Suspend a tenant ServiceAccount by removing its RoleBinding (-w <ws> or -n <ns>)",
+		"Suspend a tenant ServiceAccount: drop its RoleBinding and rotate its UID to invalidate issued tokens (-w <ws> or -n <ns>)",
 		func(svc *Service, ctx context.Context, ws, ns, kind, subject, saName string) error {
 			return svc.SuspendAccess(ctx, ws, ns, kind, subject, saName)
 		},
@@ -745,7 +760,7 @@ func newAccessCmd(newSvc func() (*Service, error)) *cobra.Command {
 	resumeCmd := newAccessSubjectActionCmd(
 		newSvc,
 		"resume <subject>",
-		"Resume a suspended tenant ServiceAccount by restoring its RoleBinding (-w <ws> or -n <ns>)",
+		"Resume a suspended tenant ServiceAccount by restoring its RoleBinding; tokens revoked at suspend time stay invalid (-w <ws> or -n <ns>)",
 		func(svc *Service, ctx context.Context, ws, ns, kind, subject, saName string) error {
 			return svc.ResumeAccess(ctx, ws, ns, kind, subject, saName)
 		},

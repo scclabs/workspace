@@ -355,8 +355,43 @@ func ExtractClusterEndpoint(rawCfg *clientcmdapi.Config, contextOverride string)
 	}, nil
 }
 
+// resolveArtifactTLSVerification decides the TLS posture of an issued kubeconfig.
+//
+// A source kubeconfig may declare insecure-skip-tls-verify for reasons of its own; that
+// posture must never be inherited silently, because every kubeconfig issued from it then
+// carries a bearer token over a connection the client does not authenticate and can be
+// intercepted by an active network attacker. Callers therefore have to opt in explicitly,
+// and a source that verifies certificates always yields an artifact that verifies them.
+// A source without CA data that does not disable verification is legitimate (managed
+// clusters fronted by a publicly trusted CA), so it is passed through unchanged.
+func resolveArtifactTLSVerification(endpoint ClusterEndpoint, allowInsecure bool) (bool, error) {
+	if allowInsecure {
+		return true, nil
+	}
+	if endpoint.InsecureSkipTLSVerify {
+		return false, fmt.Errorf(
+			"the kubeconfig in use disables API server certificate verification for %s "+
+				"(insecure-skip-tls-verify): refusing to issue a token-bearing kubeconfig from it. "+
+				"Use a kubeconfig that carries the cluster CA, or pass --insecure-skip-tls-verify to "+
+				"accept an artifact that does not verify the server certificate",
+			endpointLabel(endpoint))
+	}
+	return false, nil
+}
+
+// endpointLabel names the cluster in operator-facing messages. A kubeconfig may key its cluster
+// by an empty name, which would otherwise render as a bare `cluster ""` in the very error that
+// tells the operator how to fix the problem.
+func endpointLabel(endpoint ClusterEndpoint) string {
+	if name := strings.TrimSpace(endpoint.ClusterName); name != "" {
+		return fmt.Sprintf("cluster %q", name)
+	}
+	return fmt.Sprintf("the cluster at %s", endpoint.Server)
+}
+
 // RenderKubeconfig builds a minimal, standalone kubeconfig locked to endpoint, namespace, and token.
-func RenderKubeconfig(endpoint ClusterEndpoint, userName, namespace, token string) ([]byte, error) {
+// insecureSkipVerify is written into the artifact only when the caller opted in explicitly.
+func RenderKubeconfig(endpoint ClusterEndpoint, userName, namespace, token string, insecureSkipVerify bool) ([]byte, error) {
 	if strings.TrimSpace(endpoint.Server) == "" {
 		return nil, errors.New("cluster endpoint server is empty")
 	}
@@ -371,7 +406,7 @@ func RenderKubeconfig(endpoint ClusterEndpoint, userName, namespace, token strin
 	cfg.Clusters[clusterName] = &clientcmdapi.Cluster{
 		Server:                   endpoint.Server,
 		CertificateAuthorityData: append([]byte(nil), endpoint.CAData...),
-		InsecureSkipTLSVerify:    endpoint.InsecureSkipTLSVerify,
+		InsecureSkipTLSVerify:    insecureSkipVerify,
 	}
 	cfg.AuthInfos[userName] = &clientcmdapi.AuthInfo{
 		Token: token,

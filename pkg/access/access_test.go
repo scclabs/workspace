@@ -19,6 +19,7 @@ package access
 import (
 	"context"
 	"errors"
+	"maps"
 	"strconv"
 	"testing"
 	"time"
@@ -237,6 +238,63 @@ func TestRotateServiceAccountUID(t *testing.T) {
 	}
 	if created.Annotations[naming.AnnotationRevocationGeneration] != "3" {
 		t.Fatalf("rev-gen = %q, want 3", created.Annotations[naming.AnnotationRevocationGeneration])
+	}
+}
+
+// TestRotateServiceAccountUIDPreservesAuditMetadata: rotation replaces the ServiceAccount
+// object, so anything the whitelist omits is silently lost. The last-issued annotations are
+// what an operator reads to bound a credential leak ("this token was minted at X by Y and ran
+// until Z"), and suspension now rotates too — losing them would erase the evidence at exactly
+// the moment it is needed.
+func TestRotateServiceAccountUIDPreservesAuditMetadata(t *testing.T) {
+	want := map[string]string{
+		naming.AnnotationSubject:              "alice",
+		naming.AnnotationSuspended:            "true",
+		naming.AnnotationAccessFrozen:         "true",
+		naming.AnnotationExpiresAt:            "2026-06-02T00:00:00Z",
+		naming.AnnotationLastIssuedAt:         "2026-06-01T12:00:00Z",
+		naming.AnnotationLastIssuedBy:         "ops@example.com",
+		naming.AnnotationLastExpiresAt:        "2026-06-01T20:00:00Z",
+		naming.AnnotationRevocationGeneration: "2",
+	}
+	store := &stubSAStore{
+		sa: &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "wsa-team-alice",
+				Namespace:   naming.AccountsNamespace,
+				UID:         "uid-orig",
+				Labels:      map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelWorkspace: "team"},
+				Annotations: maps.Clone(want),
+			},
+		},
+	}
+	created, origUID, err := RotateServiceAccountUID(t.Context(), store, naming.AccountsNamespace, "wsa-team-alice", RotateOptions{})
+	if err != nil {
+		t.Fatalf("RotateServiceAccountUID: %v", err)
+	}
+	if origUID != "uid-orig" || created.UID == origUID {
+		t.Fatalf("UID did not rotate: orig=%q new=%q", origUID, created.UID)
+	}
+	for _, k := range []string{
+		naming.AnnotationSubject,
+		naming.AnnotationSuspended,
+		naming.AnnotationAccessFrozen,
+		naming.AnnotationExpiresAt,
+		naming.AnnotationLastIssuedAt,
+		naming.AnnotationLastIssuedBy,
+		naming.AnnotationLastExpiresAt,
+	} {
+		if got := created.Annotations[k]; got != want[k] {
+			t.Fatalf("rotation dropped annotation %s: got %q, want %q", k, got, want[k])
+		}
+	}
+	if got := created.Annotations[naming.AnnotationRevocationGeneration]; got != "3" {
+		t.Fatalf("rev-gen = %q, want 3", got)
+	}
+	for k, v := range store.sa.Labels {
+		if created.Labels[k] != v {
+			t.Fatalf("rotation dropped label %s: got %q, want %q", k, created.Labels[k], v)
+		}
 	}
 }
 

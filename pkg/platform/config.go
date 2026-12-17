@@ -1438,7 +1438,11 @@ func applyIngressAndGatewayDefaults(ing *Ingress, gw *Gateway) error {
 func applyInstanceTypesDefaults(it *InstanceTypes, extraGPUs []string) error {
 	it.DefaultPolicy = strings.TrimSpace(it.DefaultPolicy)
 	if it.DefaultPolicy == "" {
-		it.DefaultPolicy = "Optional"
+		// An unset policy must not read as "native resources are fine": that
+		// silently disabled the InstanceType catalog on every default deployment,
+		// letting raw GPU requests bypass GPU/accelerator bookkeeping. Strict is
+		// the fail-closed default; Optional must be written out explicitly.
+		it.DefaultPolicy = "Strict"
 	}
 	if it.DefaultPolicy != "Strict" && it.DefaultPolicy != "Optional" {
 		return fmt.Errorf(

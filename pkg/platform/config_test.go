@@ -28,7 +28,7 @@ func TestDefaults(t *testing.T) {
 		c.Gateway.DedicatedNamespaceLabel != DefaultDedicatedNamespaceLabel {
 		t.Errorf("default gateway labels = %+v", c.Gateway)
 	}
-	if c.InstanceTypes.DefaultPolicy != "Optional" ||
+	if c.InstanceTypes.DefaultPolicy != "Strict" ||
 		c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
 		c.InstanceTypes.IncludeCPUModelInName || c.InstanceTypes.RDMA.Mode != "IB" {
 		t.Errorf("defaults: %+v", c.InstanceTypes)
@@ -233,6 +233,34 @@ network:
 
 	if _, err := Parse([]byte("instanceTypes:\n  defaultPolicy: Invalid\n")); err == nil {
 		t.Fatal("expected invalid defaultPolicy to fail Parse")
+	}
+}
+
+// An unset instanceTypes.defaultPolicy must not read as "native resources are
+// fine": that silently disabled the InstanceType catalog on every default
+// deployment. Strict is the safe default; Optional stays reachable by writing
+// the policy out explicitly.
+func TestDefaultInstanceTypePolicyIsStrictUnlessWrittenOut(t *testing.T) {
+	cfg, err := Parse(nil)
+	if err != nil {
+		t.Fatalf("Parse(nil) failed: %v", err)
+	}
+	if cfg.InstanceTypes.DefaultPolicy != "Strict" {
+		t.Fatalf(
+			"empty platform config defaultPolicy = %q, want Strict",
+			cfg.InstanceTypes.DefaultPolicy,
+		)
+	}
+
+	cfg, err = Parse([]byte("instanceTypes:\n  defaultPolicy: Optional\n"))
+	if err != nil {
+		t.Fatalf("Parse with explicit Optional failed: %v", err)
+	}
+	if cfg.InstanceTypes.DefaultPolicy != "Optional" {
+		t.Fatalf(
+			"explicit defaultPolicy = %q, want Optional (the explicit opt-out must keep working)",
+			cfg.InstanceTypes.DefaultPolicy,
+		)
 	}
 }
 

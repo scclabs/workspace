@@ -236,7 +236,7 @@ type WorkspaceComputeSpec struct {
 	DefaultInstanceType string `json:"defaultInstanceType,omitempty"`
 	// instanceTypePolicy controls whether workloads in this workspace must resolve an
 	// InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
-	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Optional").
+	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
 	// +optional
 	InstanceTypePolicy InstanceTypePolicy `json:"instanceTypePolicy,omitempty"`
 	// fairSharingWeight optionally sets the Kueue FairSharing weight for this workspace's
@@ -596,9 +596,13 @@ type WorkspaceSpec struct {
 	Namespace string `json:"namespace,omitempty"`
 	// adoptExistingNamespace explicitly permits adopting a pre-existing Namespace
 	// that does not carry workspace.scclabs.dev/name. Adopted namespaces preserve
-	// their existing default ServiceAccount and PodSecurity labels, and are always
-	// retained when the Workspace is deleted (regardless of deletionPolicy).
-	// Immutable once set.
+	// their existing default ServiceAccount and any PodSecurity level they already
+	// declare, and are always retained when the Workspace is deleted (regardless of
+	// deletionPolicy). Adoption is not a security exemption: unless
+	// spec.enforceSecurityPolicy=false is set, an adopted Namespace gets the
+	// workspace.scclabs.dev/security-policy=enforce label that binds the tenant
+	// admission policies, and every PodSecurity level it does not declare itself —
+	// so it cannot end up without an enforce level. Immutable once set.
 	// +optional
 	AdoptExistingNamespace bool `json:"adoptExistingNamespace,omitempty"`
 	// suspend freezes workloads in the workspace (pods=0 in ResourceQuota and stopPolicy
@@ -652,7 +656,12 @@ type WorkspaceSpec struct {
 	// +optional
 	SyncSharedResources *bool `json:"syncSharedResources,omitempty"`
 	// enforceSecurityPolicy controls whether workspace.scclabs.dev/security-policy=enforce
-	// is applied to this namespace. Nil defaults to true for managed workspaces and false for adopted namespaces.
+	// is applied to this namespace, which binds the tenant admission policies; it also
+	// gates projection of the platform PodSecurity levels onto an adopted namespace
+	// that does not declare them itself. Nil defaults to true, for managed
+	// and adopted namespaces alike; setting it to false is the explicit, cluster-admin
+	// only opt-out for a brownfield namespace that cannot yet meet the tenant admission
+	// policies.
 	// +optional
 	EnforceSecurityPolicy *bool `json:"enforceSecurityPolicy,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
