@@ -29,7 +29,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -127,7 +126,7 @@ var _ = Describe("Network isolation downgrade guard (F3)", Ordered, func() {
 		Expect(k8sClient.Create(ctx, &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: openWS},
 			Spec: v1.WorkspaceSpec{
-				Network: &v1.WorkspaceNetworkSpec{IsolateCrossWorkspace: ptr.To(false)},
+				Network: &v1.WorkspaceNetworkSpec{IsolateCrossWorkspace: new(false)},
 			},
 		})).To(Succeed())
 	})
@@ -137,7 +136,7 @@ var _ = Describe("Network isolation downgrade guard (F3)", Ordered, func() {
 			var live v1.Workspace
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: isolatedWS}, &live)).To(Succeed())
 			g.Expect(live.Spec.Network).NotTo(BeNil())
-			live.Spec.Network.IsolateCrossWorkspace = ptr.To(false)
+			live.Spec.Network.IsolateCrossWorkspace = new(false)
 			updateErr := tier1Cli.Update(ctx, &live)
 			g.Expect(updateErr).To(Satisfy(apierrors.IsForbidden),
 				"Tier 1 must be forbidden from lifting east-west isolation on an existing Workspace")
@@ -166,7 +165,7 @@ var _ = Describe("Network isolation downgrade guard (F3)", Ordered, func() {
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: omittedWS}, &live)).To(Succeed())
 			// An omitted spec.network projects the platform-default isolation, so writing an
 			// explicit opt-out is a downgrade, not a no-op.
-			live.Spec.Network = &v1.WorkspaceNetworkSpec{IsolateCrossWorkspace: ptr.To(false)}
+			live.Spec.Network = &v1.WorkspaceNetworkSpec{IsolateCrossWorkspace: new(false)}
 			updateErr := tier1Cli.Update(ctx, &live)
 			g.Expect(updateErr).To(Satisfy(apierrors.IsForbidden),
 				"an omitted spec.network must not be quietly converted into an explicit opt-out")
@@ -178,7 +177,7 @@ var _ = Describe("Network isolation downgrade guard (F3)", Ordered, func() {
 		Eventually(func(g Gomega) {
 			var live v1.Workspace
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: openWS}, &live)).To(Succeed())
-			live.Spec.Network.IsolateCrossWorkspace = ptr.To(true)
+			live.Spec.Network.IsolateCrossWorkspace = new(true)
 			g.Expect(tier1Cli.Update(ctx, &live)).To(Succeed(),
 				"tightening isolation must stay available to a Tier 1 manager")
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
@@ -213,7 +212,7 @@ var _ = Describe("Network isolation downgrade guard (F3)", Ordered, func() {
 		optOut := &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: "vapnet-ws-optout-new"},
 			Spec: v1.WorkspaceSpec{
-				Network: &v1.WorkspaceNetworkSpec{IsolateCrossWorkspace: ptr.To(false)},
+				Network: &v1.WorkspaceNetworkSpec{IsolateCrossWorkspace: new(false)},
 			},
 		}
 		Expect(tier1Cli.Create(ctx, optOut, client.DryRunAll)).To(Succeed(),
@@ -230,7 +229,7 @@ var _ = Describe("Network isolation downgrade guard (F3)", Ordered, func() {
 		Eventually(func(g Gomega) {
 			var live v1.Workspace
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: adminWS}, &live)).To(Succeed())
-			live.Spec.Network.IsolateCrossWorkspace = ptr.To(false)
+			live.Spec.Network.IsolateCrossWorkspace = new(false)
 			g.Expect(k8sClient.Update(ctx, &live)).To(Succeed(),
 				"a cluster administrator keeps the final say on isolation")
 		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())

@@ -309,6 +309,13 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	return report, nil
 }
 
+// isolationIsolated and isolationShared are the two east-west isolation values
+// shown in the audit report's isolation column.
+const (
+	isolationIsolated = "Isolated"
+	isolationShared   = "Shared"
+)
+
 // auditIsolation resolves east-west isolation from the actual namespace label
 // first (what the network controller enforces), falling back to spec when the
 // namespace is absent. An omitted spec.network projects the platform-default
@@ -317,20 +324,20 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 func auditIsolation(ws *v1.Workspace, ns *corev1.Namespace, omittedNetworkProjects bool) string {
 	if ns != nil {
 		if ns.Labels[naming.LabelNetworkIsolated] == valueTrue {
-			return "Isolated"
+			return isolationIsolated
 		}
-		return "Shared"
+		return isolationShared
 	}
 	if ws == nil {
 		return "-"
 	}
 	if ws.Spec.Network == nil && !omittedNetworkProjects {
-		return "Shared"
+		return isolationShared
 	}
 	if ws.EffectiveNetwork().IsolatesCrossWorkspace() {
-		return "Isolated"
+		return isolationIsolated
 	}
-	return "Shared"
+	return isolationShared
 }
 
 // auditPodSecurity reads the enforced Pod Security Admission level.
