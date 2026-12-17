@@ -501,16 +501,23 @@ admissionPolicy:
   # tenant Pod volume/env/envFrom/imagePullSecrets references even before creation.
   # "devbox-commit-" is appended automatically when integrations.devbox.enabled=true.
   reservedSecretPrefixes: []
-  # Optional tenant container image allowlist and tag hygiene policy (opt-in so
-  # existing clusters are not unexpectedly blocked on upgrade).
+  # Tenant container image allowlist and tag hygiene policy.
+  # Tag hygiene is on by default: it is the one control that needs no site-specific
+  # configuration, so a default install rejects a :latest or untagged image instead of
+  # accepting it. allowedRegistries stays empty — a registry allowlist can only be filled
+  # per site, and a placeholder would either block every tenant image or give false
+  # assurance. Set enabled=false to restore the pre-flip behavior (nothing is enforced).
   imagePolicy:
-    # Set true with non-empty allowedRegistries and/or forbidLatestTag=true.
-    enabled: false
+    enabled: true
     # Allowed registry or repository prefixes (e.g. ["harbor.example.com/", "nvcr.io/"]).
-    # When non-empty, every container, initContainer, and ephemeralContainer image must match.
+    # Empty by default: fill it per site to also restrict image registries. When non-empty,
+    # every container, initContainer, and ephemeralContainer image must match.
     allowedRegistries: []
-    # Reject images ending in :latest or carrying neither an explicit tag nor a valid @sha256:<64-hex> digest.
-    forbidLatestTag: false
+    # Reject images ending in :latest or carrying neither an explicit tag nor a valid
+    # @sha256:<64-hex> digest. An explicit null reads as false (the template defaults it),
+    # and enabled with neither this nor allowedRegistries set fails the render rather than
+    # emitting a policy that enforces nothing.
+    forbidLatestTag: true
     # Validation actions for image-policy, workload-image-policy, and (when integrations.devbox.enabled)
     # devbox-image-policy (use ["Warn", "Audit"] during canary rollout, ["Deny"] to enforce).
     actions:

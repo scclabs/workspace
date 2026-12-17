@@ -41,15 +41,18 @@ helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --set kueue.enabled=false --set resourcePool.enabled=false \
   --set webhook.enabled=true --set certManager.enabled=true
 
-# 可选开启租户镜像仓库白名单（灰度可先设 actions={Warn,Audit}）
+# 租户镜像标签规范默认开启（拒绝 :latest 与无 tag 镜像）；此处叠加站点仓库白名单
 helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
   --namespace workspace-system --create-namespace \
-  --set admissionPolicy.imagePolicy.enabled=true \
-  --set 'admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,nvcr.io/}' \
-  --set admissionPolicy.imagePolicy.forbidLatestTag=true
+  --set 'admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,nvcr.io/}'
+
+# 灰度期可先只告警不拒绝，待租户镜像改造完成后再收敛为 Deny
+helm upgrade --install workspace oci://ghcr.io/scclabs/charts/workspace \
+  --namespace workspace-system --create-namespace \
+  --set 'admissionPolicy.imagePolicy.actions={Warn,Audit}'
 ```
 
-默认安装内容：4 个 CRD（`InstanceType`、`ResourcePool`、`Workspace`、`WorkspaceTemplate`，`crd.enabled=true`，卸载保留）、4 个标准 `PriorityClass`（`ws-serving`/`ws-interactive`/`ws-batch`/`ws-spot`）、Deployment（1 副本，`--leader-elect`，开启多分片时自动切换为 `StatefulSet`）、ServiceAccount、按模块与 `sync.secrets.enabled` 最小裁剪的 ClusterRole/ClusterRoleBinding、`workspace-platform` ConfigMap、metrics Service（`:8443`，TLS + 鉴权）、身份基础设施及 `ValidatingAdmissionPolicy`。
+默认安装内容：4 个 CRD（`InstanceType`、`ResourcePool`、`Workspace`、`WorkspaceTemplate`，`crd.enabled=true`，卸载保留）、4 个标准 `PriorityClass`（`ws-serving`/`ws-interactive`/`ws-batch`/`ws-spot`）、Deployment（1 副本，`--leader-elect`，开启多分片时自动切换为 `StatefulSet`）、ServiceAccount、按模块与 `sync.secrets.enabled` 最小裁剪的 ClusterRole/ClusterRoleBinding、`workspace-platform` ConfigMap、metrics Service（`:8443`，TLS + 鉴权）、身份基础设施及 `ValidatingAdmissionPolicy`（含默认开启的 `<release>-workspace-image-policy` 与 `<release>-workspace-workload-image-policy`，即租户镜像标签规范）。
 
 **必须是 linux/amd64 镜像**（或与节点一致的多架构镜像）；Apple Silicon 上 `docker build` 默认产出 arm64，Pod 会以 `exec format error` 崩溃：
 
@@ -138,7 +141,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `admissionPolicy.protectedManagedBy` | `["workspace"]` | `secret-policy` 保护的 `app.kubernetes.io/managed-by` 标签值列表（默认零兄弟耦合；`devbox=true` 自动追加 `"devbox"`） |
 | `admissionPolicy.reservedSecretNames` | `[]` | 保留 Secret 名称列表：受 `secret-policy` 保护并禁止租户 Pod 在 `volumes`/`projected`/`env`/`envFrom` 中引用（托管拉取密钥仍可通过 `imagePullSecrets` 使用；证书 Secret 与 `reservedSecretPrefixes` 亦禁止 `imagePullSecrets`；启用 `registry.enabled=true` 时自动追加 `registry.harbor.pullSecretName`） |
 | `admissionPolicy.reservedSecretPrefixes` | `[]` | 保留 Secret 名称前缀列表：受 `secret-policy` 与 `tenant-policy` 全路径（含 `imagePullSecrets`）拦截保护（启用 `devbox` 时自动追加 `devbox-commit-`） |
-| `admissionPolicy.imagePolicy.{enabled,allowedRegistries,forbidLatestTag,actions}` | `false` / `[]` / `false` / `[Deny]` | 可选镜像仓库白名单与标签规范 VAP（无尾斜杠主机名强制 `/` 边界，拒绝 `:v1` 与非 64 位小写 hex 摘要） |
+| `admissionPolicy.imagePolicy.{enabled,allowedRegistries,forbidLatestTag,actions}` | `true` / `[]` / `true` / `[Deny]` | 镜像标签规范与可选仓库白名单 VAP（默认开启标签规范：拒绝 `:latest` 与无 tag 镜像；`allowedRegistries` 留空即不校验仓库来源，由站点按需填充，无尾斜杠主机名强制 `/` 边界，拒绝 `:v1` 与非 64 位小写 hex 摘要；`enabled=true` 时 `allowedRegistries` 为空且 `forbidLatestTag` 非 true 会渲染失败；`enabled=false` 完全不渲染） |
 | `prometheus.enabled` / `prometheus.rules.enabled` / `prometheus.tlsConfig.{caSecretName,caSecretKey,insecureSkipVerify}` | `false` / `false` / `""` / `"ca.crt"` / `false` | 渲染 `ServiceMonitor`（含独立 Webhook 与 `global-controller` Endpoint）；`metrics.secure=true` 且未开 `certManager.enabled` 与 `caSecretName` 时必须显式设置 `insecureSkipVerify: true` 才会跳过 TLS 校验（不再静默降级） |
 | `networkPolicy.enabled` | `false` | 限制 manager、`global-controller` 与独立 webhook 入站流量，自动放行 `:8081` 健康探针与指标/Webhook 端口 |
 | `platform.config` | `{}` | 与 Chart 推导出的配置默认项合并后渲染到 `workspace-platform` ConfigMap |

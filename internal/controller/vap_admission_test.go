@@ -474,7 +474,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			},
 			Spec: corev1.PodSpec{
 				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
-				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
 			},
 		}
 		Expect(tenantCli.Create(ctx, spoofNRIPod)).To(Satisfy(apierrors.IsForbidden))
@@ -571,7 +571,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
 				Containers: []corev1.Container{{
 					Name:  "app",
-					Image: "ubuntu",
+					Image: "ubuntu:24.04",
 					SecurityContext: &corev1.SecurityContext{
 						Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"IPC_LOCK"}},
 					},
@@ -591,7 +591,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 						Annotations: map[string]string{"overlay.nri.scclabs.dev/mount.app": "/mnt/pvc"},
 					},
 					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "app", Image: "ubuntu"}},
+						Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
 					},
 				},
 			},
@@ -626,7 +626,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"devbox.scclabs.dev/workload-role": "helper"}},
 					Spec: corev1.PodSpec{
 						RestartPolicy: corev1.RestartPolicyNever,
-						Containers:    []corev1.Container{{Name: "build", Image: "ubuntu"}},
+						Containers:    []corev1.Container{{Name: "build", Image: "ubuntu:24.04"}},
 					},
 				},
 			},
@@ -669,7 +669,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 						"devbox.scclabs.dev/workload-role": "helper",
 					}},
 					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "build", Image: "ubuntu"}},
+						Containers: []corev1.Container{{Name: "build", Image: "ubuntu:24.04"}},
 					},
 				},
 			},
@@ -701,7 +701,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			Spec: corev1.PodSpec{
 				RestartPolicy:   corev1.RestartPolicyNever,
 				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
-				Containers:      []corev1.Container{{Name: "commit", Image: "ubuntu"}},
+				Containers:      []corev1.Container{{Name: "commit", Image: "ubuntu:24.04"}},
 				Volumes: []corev1.Volume{
 					{Name: "registry", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "devbox-commit-deadbeef-auth"}}},
 					{Name: "pull-registry", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "imgbuild-registry-pull"}}},
@@ -1050,7 +1050,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			},
 			Spec: corev1.PodSpec{
 				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
-				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
 			},
 		}
 		Expect(tenantCli.Create(ctx, gwPod)).To(Satisfy(apierrors.IsForbidden))
@@ -1093,7 +1093,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 
 		plainPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "plain-ok", Namespace: standaloneNS},
-			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu"}}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}}},
 		}
 		Expect(tenantCli.Create(ctx, tenantHardenedPod(plainPod))).To(Succeed())
 
@@ -1237,7 +1237,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			Spec: corev1.PodSpec{
 				PriorityClassName: naming.PriorityServing,
 				SchedulingGates:   []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
-				Containers:        []corev1.Container{{Name: "app", Image: "ubuntu"}},
+				Containers:        []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
 			},
 		}
 		Expect(tenantCli.Create(ctx, badSpotPod)).To(Satisfy(apierrors.IsForbidden))
@@ -1256,7 +1256,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 					Spec: corev1.PodSpec{
 						RestartPolicy:     corev1.RestartPolicyNever,
 						PriorityClassName: naming.PriorityBatch,
-						Containers:        []corev1.Container{{Name: "app", Image: "ubuntu"}},
+						Containers:        []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
 					},
 				},
 			},
@@ -1284,7 +1284,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			},
 			Spec: corev1.PodSpec{
 				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
-				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu"}},
+				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
 			},
 		}
 		Expect(tenantCli.Create(ctx, spoofCreatePod)).To(Satisfy(apierrors.IsForbidden))
@@ -1403,14 +1403,14 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				Containers: []corev1.Container{
 					{
 						Name:  "trainer",
-						Image: "ubuntu",
+						Image: "ubuntu:24.04",
 						Resources: corev1.ResourceRequirements{
 							Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
 						},
 					},
 					{
 						Name:  "sidecar",
-						Image: "ubuntu",
+						Image: "ubuntu:24.04",
 					},
 				},
 			},

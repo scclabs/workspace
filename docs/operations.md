@@ -142,7 +142,8 @@ AUTOPOOL:.metadata.labels.workspace\\.scclabs\\.dev/auto-pool
 | `Ready=False` 且提示 `resource pool ... does not exist` | `spec.resourcePools` 引用了不存在的池 |
 | `QueuesProjected=True (KueueNotInstalled` / `Disabled)` | 集群缺少 Kueue `v1beta2`，或关闭了 Kueue（如 `kueue.enabled=false` 或 `--enable-kueue=false`），队列投影已自动跳过 |
 | `NetworkIsolationReady` 为 `DegradedNoCilium` | 配置了 `egressAllowDomains` 但集群未安装 Cilium CRD |
-| Pod / 工作负载 / DevBox 被 `image-policy` 拒绝 | 镜像未命中 `allowedRegistries` 前缀（无尾斜杠主机名严格要求 `/` 边界，禁止端口拼接绕过），或开启 `forbidLatestTag=true` 时使用了 `:latest`/无 tag/空仓库名 `:v1`/非 64 位小写 hex `@sha256:` 摘要 |
+| Pod / 工作负载 / DevBox 被 `image-policy` 拒绝 | 该策略默认开启：先看镜像是否使用了 `:latest`/无 tag/空仓库名 `:v1`/非 64 位小写 hex `@sha256:` 摘要（`admissionPolicy.imagePolicy.forbidLatestTag` 默认 `true`），再看是否未命中已配置的 `allowedRegistries` 前缀（无尾斜杠主机名严格要求 `/` 边界，禁止端口拼接绕过）；灰度期可设 `actions={Warn,Audit}` 只告警，`enabled=false` 可整体关闭，`kubectl-ws doctor` 会报告当前集群的镜像策略姿态 |
+| 升级后租户 Pod 突然被 `image-policy` 拒绝 | `admissionPolicy.imagePolicy.enabled` 默认已由 `false` 翻转为 `true`（标签规范默认生效）；按需将租户镜像固定到明确 tag 或 `@sha256:` 摘要、用 `allowedRegistries` 补仓库白名单，或以 `actions={Warn,Audit}` 灰度、`enabled=false` 回退 |
 | MIG Pod 被 `tenant-policy` 拒绝 | 未开启 `webhook.enabled=true` + `gpu.allowMIGInstanceTypes: true`、目标 Namespace 缺少 `workspace.scclabs.dev/webhook-mutate=true`，或租户直接手写 `nvidia.com/mig-*` 而未通过管理员预置的 MIG `InstanceType` |
 | 非 NVIDIA GPU Pod 申请 `runtimeClassName: nvidia` 被拒 | `runtimeClassName: nvidia` 严格绑定 NVIDIA（`nvidia.com/gpu` 或获印章的 `nvidia.com/mig-*`）；AMD/昇腾等非 NVIDIA 负载应保持默认空 `runtimeClassName` |
 | Pod 被 Webhook 拒绝 | `InstanceType` 不存在，或在非 RDMA 规格/单副本（含 `*/scale` 缩容）上声明 `rdma=true`，或 `kueue.x-k8s.io/max-exec-time-seconds` 超出目标队列上限/非法，或违反 `Optional` 护栏 |

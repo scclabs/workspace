@@ -15,10 +15,11 @@
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "image-policy" "context" $) }}
 {{- $workloadPolicyName := include "workspace.resourceName" (dict "suffix" "workload-image-policy" "context" $) }}
 {{- /*
-Optional tenant container image allowlist and tag hygiene policy for Pods
+Tenant container image allowlist and tag hygiene policy for Pods
 (including pods/ephemeralcontainers), top-level workload controllers, and (when
 integrations.devbox.enabled=true) DevBox CRs in Workspace-managed namespaces.
-Opt-in via admissionPolicy.imagePolicy.enabled.
+Tag hygiene (forbidLatestTag) is on by default; the registry allowlist stays empty
+unless a site fills it. Set admissionPolicy.imagePolicy.enabled=false to disable.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
