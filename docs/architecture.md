@@ -66,7 +66,8 @@ Workspace ──────────────────► WorkspaceRec
 ### 存量 Namespace 非侵入纳管（`adoptExistingNamespace: true`）
 
 - 将 `Workspace.spec.namespace` 指向已有业务 Namespace 并设置 `adoptExistingNamespace: true`（仅集群管理员可设置，且不可变）：
-- **非侵入默认**：保留既有 `default` ServiceAccount 与 PSA 标签，默认不开启 `syncSharedResources` 与 `enforceSecurityPolicy`（均可通过 `spec.syncSharedResources` / `spec.enforceSecurityPolicy` 按需显式开启），`instanceTypePolicy` 默认 `Optional` 以兼容存量原生负载；
+- **非侵入默认**：保留既有 `default` ServiceAccount 与 PSA 标签，默认不开启 `syncSharedResources` 与 `enforceSecurityPolicy`（均可通过 `spec.syncSharedResources` / `spec.enforceSecurityPolicy` 按需显式开启），`instanceTypePolicy` 缺省为 `Strict`（实例规格强制），只有平台配置 `instanceTypes.defaultPolicy`、Namespace 标签或 `Workspace.spec.compute.instanceTypePolicy` 三处之一显式声明 `Optional` 才退出规格强制 —— 缺省不再是「原生 resources 可用」，因为那会让默认部署整体绕过实例规格目录与 GPU 计量；
+- **纳管既有 Namespace 的例外**：`adoptExistingNamespace: true` 且未显式写 `spec.compute.instanceTypePolicy` 时，仍投影 `instance-type-policy=Optional`（棕地兼容的显式存量语义），安全准入与共享同步同理按 `!adopted` 缺省关闭；需要规格强制的棕地 Namespace 必须显式声明 `spec.compute.instanceTypePolicy: Strict`；
 - **保留/系统 Namespace 防护**：拒绝纳管 `default`、`kube-*`、平台/身份 Namespace、`cert-manager`、`cilium-secrets` 及受信任控制器命名空间；
 - **无损解绑**：删除已纳管的 `Workspace` 时仅剥离 `workspace.scclabs.dev/*` 标签与托管策略，绝不删除原有 Namespace。
 

@@ -249,14 +249,18 @@ func trashRetentionValue(ws *v1.Workspace, cfg *platform.Config) string {
 	return cfg.Storage.DefaultTrashRetention
 }
 
+// effectiveInstanceTypePolicy projects the InstanceType policy onto the workspace
+// namespace label the security VAPs read. Only an explicit platform-level
+// Optional opts out of the catalog; a missing platform config fails closed to
+// Strict rather than defaulting the isolation off.
 func effectiveInstanceTypePolicy(ws *v1.Workspace, cfg *platform.Config) v1.InstanceTypePolicy {
 	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.InstanceTypePolicy != "" {
 		return ws.Spec.Compute.InstanceTypePolicy
 	}
-	if cfg != nil && cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyStrict) {
-		return v1.InstanceTypePolicyStrict
+	if cfg != nil && cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyOptional) {
+		return v1.InstanceTypePolicyOptional
 	}
-	return v1.InstanceTypePolicyOptional
+	return v1.InstanceTypePolicyStrict
 }
 
 var workspaceConditionalNamespaceLabels = []string{

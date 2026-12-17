@@ -2142,7 +2142,7 @@ func (r *countingGetReader) Get(ctx context.Context, key client.ObjectKey, obj c
 	return r.Reader.Get(ctx, key, obj, opts...)
 }
 
-func TestPodMutatorDefaultsToOptionalAndIgnoresInstanceTypeAnnotation(t *testing.T) {
+func TestPodMutatorInstanceTypePolicyDefaultIsStrictAndAnnotationStaysIgnored(t *testing.T) {
 	s := testScheme(t)
 	ns := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2158,10 +2158,11 @@ func TestPodMutatorDefaultsToOptionalAndIgnoresInstanceTypeAnnotation(t *testing
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, itCPU).Build()
-	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
 
-	// Pod without instance-type label (only annotation) is allowed under default Optional policy
-	// and keeps its native resources instead of being overwritten by cpu-8c32g.
+	// Pod without an instance-type label that only carries the annotation. The
+	// annotation must never stand in for the label: with no policy written out
+	// anywhere the namespace is Strict, so the Pod is denied rather than being
+	// allowed to keep raw nvidia.com/gpu-style native resources.
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "native-ann-pod",
@@ -2186,14 +2187,37 @@ func TestPodMutatorDefaultsToOptionalAndIgnoresInstanceTypeAnnotation(t *testing
 		},
 	}
 	raw, _ := json.Marshal(pod)
-	resp := m.Handle(context.Background(), admission.Request{
+
+	// No platform config and no namespace label: Strict by default.
+	defaultMutator := &PodMutator{Client: c, Decoder: admission.NewDecoder(s)}
+	resp := defaultMutator.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Namespace: "team-default-opt",
+			Object:    runtime.RawExtension{Raw: raw},
+		},
+	})
+	if resp.Allowed {
+		t.Fatalf("expected pod without instance-type label in an unwritten policy namespace to be denied, got allowed with patches %+v", resp.Patches)
+	}
+	if msg := resp.Result.Message; !strings.Contains(msg, "must specify "+naming.LabelInstanceType) {
+		t.Fatalf("expected instance-type-required denial, got %q", msg)
+	}
+
+	// Writing the platform-level opt-out out explicitly restores the permissive
+	// path: the annotation is still ignored, but native resources are kept.
+	optMutator := &PodMutator{
+		Client:  c,
+		Decoder: admission.NewDecoder(s),
+		Config:  newPlatformLoaderForTest(t, s, "instanceTypes:\n  defaultPolicy: Optional\n"),
+	}
+	resp = optMutator.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "team-default-opt",
 			Object:    runtime.RawExtension{Raw: raw},
 		},
 	})
 	if !resp.Allowed {
-		t.Fatalf("expected pod in default Optional namespace to be allowed, got denied: %v", resp.Result)
+		t.Fatalf("expected pod in explicitly Optional namespace to be allowed, got denied: %v", resp.Result)
 	}
 	for _, p := range resp.Patches {
 		if strings.HasPrefix(p.Path, "/spec/containers/0/resources") {

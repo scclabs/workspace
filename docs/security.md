@@ -17,7 +17,7 @@
    - **可选 `overlay-nri` `/dev/shm` 回填**：仅在 `integrations.overlayNRI.enabled=true` 时介入；
    - **可选 CSI 配置掩码（S4 加固）**：当开启 `integrations.juicefsMask.enabled=true` 或配置 `storage.csiConfigMasks` 时，`PodMutator` 剔除用户在掩码目标路径上的非平台卷挂载，并强制将只读掩码 `VolumeMount` 追加至 CSI PVC 挂载之后，防止挂载顺序覆盖绕过。
 3. **RDMA（S7 加固）**：在带 `spec.rdma` 的满卡规格且副本数 `>= 2` 的跨节点分布式负载上显式加 `workspace.scclabs.dev/rdma: "true"`，Webhook 才权威覆写注入扩展资源、`nodeSelector` 与白名单 CNI 注解并签发 `security.workspace.scclabs.dev/cni-granted: "true"`；全面禁止 `spec.hostNetwork: true` 与手写 CNI 注解；`WorkloadMutator` 同步拦截 `deployments/scale`、`replicasets/scale`、`statefulsets/scale`（及 `leaderworkersets/scale`）防止准入后缩容至 1 副本绕过策略，属主链回溯每跳强制校验 `ownerRef.UID == obj.UID`。
-4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`，由 Helm 静态渲染），并可通过 `Workspace.spec.compute.allowedPriorityClasses` 按需收窄单个 Workspace 允许选用的 `PriorityClass` 子集（由 Webhook 实时强制执行，需开启 `webhook.enabled=true`）；关闭 Kueue 或 `instanceTypePolicy: Optional` 允许原生工作负载手写 `resources`（受 `optionalGuardrails` 与 `Workspace.spec.quota` 约束）。
+4. **优先级与开源原生接入**：开启 Kueue 下按业务等级选择 `ws-*` PriorityClass（`ws-serving` / `ws-interactive` / `ws-batch` / `ws-spot`，由 Helm 静态渲染），并可通过 `Workspace.spec.compute.allowedPriorityClasses` 按需收窄单个 Workspace 允许选用的 `PriorityClass` 子集（由 Webhook 实时强制执行，需开启 `webhook.enabled=true`）；仅当显式选择 `instanceTypePolicy: Optional`（平台 `instanceTypes.defaultPolicy`、Namespace 标签或 `Workspace.spec.compute.instanceTypePolicy` 三处显式声明之一）才允许原生工作负载手写 `resources`（受 `optionalGuardrails` 与 `Workspace.spec.quota` 约束）；缺省即 `Strict`，必须在 `Workspace.scclabs.dev/instance-type` 上选择目录中的实例规格。
 5. **辅助服务与 `trusted-workload` 保护（S6）**：仅在 `CREATE` 且调用方位于 `trustedServiceAccountPrefixes` 时自动签发 `security.workspace.scclabs.dev/trusted-workload: "true"`，`UPDATE` 阶段严禁对存量租户工作负载隐式提权。
 
 ```yaml
@@ -57,7 +57,7 @@ spec:
 | `workspace.scclabs.dev/security-policy` | `"enforce"` | 启用租户零信任 VAP（除 `workload-queue` 外的全部策略，含可选 `image-policy`） | `Workspace` 控制器 / 管理员 |
 | `workspace.scclabs.dev/queue-managed` | `"true"` | 标识该 Namespace 启用了 `spec.compute` 队列治理，`tenant-policy` 据此精确启用 `kueue.x-k8s.io/queue-name` 门控（解耦无 `compute` 租户安全准入） | `Workspace` 控制器 |
 | `workspace.scclabs.dev/kueue-managed` | `"true"` | 启用 `workload-queue-policy` VAP 与 Kueue 命名空间选择器 | `Workspace` 控制器 / 管理员 |
-| `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（缺省 `Optional`） | `Workspace` 控制器 / 管理员 |
+| `workspace.scclabs.dev/instance-type-policy` | `Strict` / `Optional` | 规格强制策略（缺省 `Strict`，只有显式写 `Optional` 才关闭规格强制） | `Workspace` 控制器 / 管理员 |
 | `workspace.scclabs.dev/sync-shared` | `"true"` | 为独立 Namespace 开启共享资源与 CSI 掩码镜像同步 | `Workspace` 控制器 / 管理员 |
 | `workspace.scclabs.dev/access-enabled` | `"true"` | 允许 Tier 1 对独立非 Workspace 命名空间管理原生 Tier 2 RoleBinding | 集群管理员 |
 
@@ -66,10 +66,14 @@ spec:
 ```bash
 kubectl label ns team-alpha \
   workspace.scclabs.dev/security-policy=enforce \
-  workspace.scclabs.dev/instance-type-policy=Optional
+  workspace.scclabs.dev/instance-type-policy=Strict
 ```
 
+`instance-type-policy` 缺省即为 `Strict`：仅当存量原生工作负载确实无法改用实例规格时，才显式写 `=Optional`（此时 `optionalGuardrails` 成为唯一资源护栏），并在发布记录中登记这一显式退出。
+
 需要 Webhook 注入或 Kueue 队列校验时，再分别追加 `workspace.scclabs.dev/webhook-mutate=true` 或 `workspace.scclabs.dev/queue-managed=true` / `workspace.scclabs.dev/kueue-managed=true`。
+
+**已知限制（`Strict` 只挡「未声明规格」，不挡伪造规格）**：`tenant-policy` 的 Strict 分支只校验 `workspace.scclabs.dev/instance-type` 标签**存在且非空**，并禁止 Pod 级 `spec.resources`；标签**取值**是否真实存在于 `InstanceType` 目录，以及**容器级** GPU/加速卡资源是否与该规格一致，仅由 `webhook.enabled=true` 时的 `PodMutator` / `WorkloadMutator` 权威校验并覆写。因此默认 `webhook.enabled=false` 的部署下，租户仍可用任意标签值 + 容器级 `nvidia.com/gpu` 请求绕过目录与 GPU 计量。要求「目录是唯一入口」的部署必须开启 `webhook.enabled=true`，并保持 `admissionPolicy.enforcementTenantSecurityPolicy=true` 与 `failurePolicy=Fail`（否则准入可被绕过）。纳管既有 Namespace（`adoptExistingNamespace: true`）而未显式声明 `spec.compute.instanceTypePolicy` 时，控制器仍投影 `instance-type-policy=Optional`（棕地兼容），需要规格强制必须在 `Workspace` 上显式写 `Strict`。
 
 `Workspace.spec.namespaceMetadata` 支持向托管 Namespace 合并业务自定义标签/注解（各最多 32 项），CRD CEL 拒绝核心保留前缀（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*`），控制器并叠加校验 `workspace-platform` 中配置的 `security.protectedMetadataPrefixes`。
 

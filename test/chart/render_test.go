@@ -2642,6 +2642,70 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 		}
 	})
 
+	t.Run("instancetype-policy-default-is-strict", func(t *testing.T) {
+		// The Optional branch is the only admission path that lets a caller write free-form
+		// container resources, so an unwritten platform default must render Strict; Optional
+		// has to be written out in platform.config.instanceTypes.defaultPolicy.
+		const wantStrict = `has(namespaceObject.metadata.labels) && ` +
+			`namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Strict') == 'Optional'`
+		const wantOptional = `has(namespaceObject.metadata.labels) && ` +
+			`namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Optional') == 'Optional'`
+
+		for _, tc := range []struct {
+			name   string
+			args   []string
+			want   string
+			policy string
+		}{
+			{
+				name:   "chart default renders Strict",
+				args:   nil,
+				want:   wantStrict,
+				policy: "testrel-workspace-tenant-policy",
+			},
+			{
+				name:   "devbox policy chart default renders Strict",
+				args:   []string{"--set", "integrations.devbox.enabled=true"},
+				want:   wantStrict,
+				policy: "testrel-workspace-devbox-policy",
+			},
+			{
+				name:   "explicit platform opt-out still renders Optional",
+				args:   []string{"--set", "platform.config.instanceTypes.defaultPolicy=Optional"},
+				want:   wantOptional,
+				policy: "testrel-workspace-tenant-policy",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				objs, _ := renderChart(t, "workspace-system", tc.args...)
+				vap := findObject(objs, "ValidatingAdmissionPolicy", "", tc.policy)
+				if vap == nil {
+					t.Fatalf("expected %s", tc.policy)
+				}
+				vars, _, err := unstructured.NestedSlice(vap.Object, "spec", "variables")
+				if err != nil {
+					t.Fatalf("read spec.variables: %v", err)
+				}
+				expr := ""
+				for _, raw := range vars {
+					v, _ := raw.(map[string]any)
+					if v["name"] != "instanceTypeOptional" {
+						continue
+					}
+					expr, _ = v["expression"].(string)
+				}
+				if expr == "" {
+					t.Fatalf("%s has no variables.instanceTypeOptional", tc.policy)
+				}
+				// Pin the whole expression: the fallback value is the platform default that
+				// decides whether every rule guarded by variables.instanceTypeOptional applies.
+				if got := strings.Join(strings.Fields(expr), " "); got != tc.want {
+					t.Errorf("instanceTypeOptional expression = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
 	t.Run("sec04-07-registry-and-exempt-suffixes-platform-config", func(t *testing.T) {
 		objs, raw := renderChart(t, "workspace-system",
 			"--set", "registry.enabled=true",

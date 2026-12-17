@@ -139,7 +139,7 @@ spec:
     defaultQueue: ondemand          # 可选默认注入队列：reserved | ondemand | spot（省略时按 reserved -> ondemand -> spot 自动回退；自动注入需启用 webhook.enabled=true）
     # defaultInstanceType: ""       # 可选兜底规格；由 Webhook 直接从本地缓存中的物化 Workspace 读取
     # allowedPriorityClasses: []    # 可选；限定租户可选 Pod PriorityClass 子集（ws-serving/ws-interactive/ws-batch/ws-spot），空表示允许全部 4 档
-    instanceTypePolicy: Optional    # Optional（默认）| Strict
+    instanceTypePolicy: Strict      # Strict（默认）| Optional（显式退出，允许原生负载）
     cohort: dept-llm                # 可选；挂入部门中间 Kueue Cohort（父级为 root-gpu-pool）
     fairSharingWeight: 2            # 可选（1..10000）；Kueue Cohort 内 Workspace 级 Fair Sharing 权重
     maxExecutionTime: 72h           # 可选（≥1s）；未单设队列上限时的兜底默认与上限最大执行时长
@@ -263,7 +263,7 @@ spec:
         defaultRequestMemory: 1Gi
     compute:
       defaultQueue: ondemand
-      instanceTypePolicy: Optional
+      instanceTypePolicy: Strict
       defaultJobTTLSecondsAfterFinished: 86400
       ondemand:
         enabled: true

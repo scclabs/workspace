@@ -1248,7 +1248,7 @@ func checkSecurityGovernanceLabels(targetNS string, labels map[string]string, re
 		report.add("governance-labels:instance-type-policy", SeverityFail,
 			fmt.Sprintf("%s=%s is set without %s on namespace %q",
 				naming.LabelSecurityPolicy, naming.SecurityPolicyEnforce, naming.LabelInstanceTypePolicy, targetNS),
-			fmt.Sprintf("Set %s=Strict or Optional on namespace %q (missing policy defaults to Optional in security VAPs)",
+			fmt.Sprintf("Set %s=Strict or Optional on namespace %q (missing policy defaults to Strict in security VAPs)",
 				naming.LabelInstanceTypePolicy, targetNS))
 		issues++
 	}

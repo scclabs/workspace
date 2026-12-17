@@ -127,7 +127,7 @@ spec:
                         description: |-
                           instanceTypePolicy controls whether workloads in this workspace must resolve an
                           InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
-                          Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Optional").
+                          Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
                         enum:
                         - Strict
                         - Optional

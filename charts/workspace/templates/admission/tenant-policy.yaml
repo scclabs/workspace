@@ -1,5 +1,5 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
-{{- $defaultITPolicy := (((.Values.platform | default dict).config | default dict).instanceTypes | default dict).defaultPolicy | default "Optional" }}
+{{- $defaultITPolicy := (((.Values.platform | default dict).config | default dict).instanceTypes | default dict).defaultPolicy | default "Strict" }}
 {{- if $adm.enforceTenantSecurityPolicy }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "tenant-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}

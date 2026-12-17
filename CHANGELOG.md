@@ -5,6 +5,11 @@ All notable changes to `workspace` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Breaking Changes
+- **InstanceType policy now defaults to `Strict`**: An omitted `instanceTypes.defaultPolicy`, an absent `Workspace.spec.compute.instanceTypePolicy`, and an unlabeled namespace all previously resolved to `Optional`, which silently switched InstanceType enforcement off — Pods kept native `resources` (including raw container-level GPU requests that bypass the catalog and GPU accounting) with `optionalGuardrails` as the only limit. All three now resolve to `Strict`; the permissive path remains but must be written out explicitly in one of three places: platform `platform.config.instanceTypes.defaultPolicy: Optional`, the `workspace.scclabs.dev/instance-type-policy=Optional` namespace label, or `Workspace.spec.compute.instanceTypePolicy: Optional`. Existing `Optional` tenants therefore need one explicit declaration after upgrade. Namespaces adopted via `adoptExistingNamespace: true` without an explicit policy keep projecting `Optional` (brownfield escape hatch, see `docs/security.md`).
+
 ## [0.27.0] - 2026-12-16
 
 ### Breaking Changes
