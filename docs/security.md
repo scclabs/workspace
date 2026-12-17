@@ -166,5 +166,8 @@ kubectl ws completion zsh                        # 生成 bash / zsh / fish / po
 
 - `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 默认关闭，可通过 `rbac.allowRunnerPodExec` 独立收口。
 - `pkg/access.Client.CreateToken` 严格校验目标 SA 归属（拒绝 `default` 或非受管 SA），并将签发 TTL 自动钳位至 `min(requestedTTL, maxTokenTTL, accountExpiresAt - now)`，已过期或已冻结账户一律拒绝签发。
-- `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。
+- `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。签发类命令（`platform create/kubeconfig`、`access create/kubeconfig`）不再默认把 kubeconfig 打到标准输出：必须显式给出 `--output/-o <path>`（`0600` 落盘）或显式 `--stdout`（打印并在 stderr 告警），否则在任何写入、打印、创建账户或签发 token 之前就以非零退出码拒绝。选择 `--stdout` 时会在 stderr 打印醒目告警——终端回滚、shell history、屏幕共享与 CI 日志都可能留存其中的 bearer token。
+- 签发的 kubeconfig 不继承源 kubeconfig 的 `insecure-skip-tls-verify`。若当前 `--kubeconfig` 声明了 `insecure-skip-tls-verify: true`，签发会被拒绝（错误提示给出两条出路），因为产物里的 bearer token 会经一条客户端不认证服务端的连接传输，可被网络中间人截获；确需如此时用显式开关 `--insecure-skip-tls-verify`（`platform create/kubeconfig`、`access create/kubeconfig`、`access exec` 均支持），产物才写入该字段，同时在 stderr 告警。源 kubeconfig 带 CA 数据（默认）时产物照常校验证书；源无 CA 但不关闭校验（托管集群前置公信 CA）时行为不变，仍视为可校验。
+- 上述拒绝都是前置校验：在创建账户与签发 `TokenRequest` 之前执行，因此被拒的那次调用不会留下 ServiceAccount、RoleBinding 或任何有效 token。除「两者都未给」外，`--stdout` 与 `--output/-o` 同时给出、以及 `-o` 指向已有目录或不可写路径，也在这一步就被拒绝——目标可行性会真去探测（父目录可否创建、临时文件可否落盘、目标是否为目录），以免 token 签发出去之后才发现产物写不出来。
+- 已知残余：**已经签发出去的** token 在本命令触及的路径上无法提前收回——签发时既不带 `BoundObjectRef` 也不带 `Audiences`，冻结（`access-frozen`）与暂停（`suspended`）只阻断后续签发、不轮换 ServiceAccount UID（只有显式 `revoke` 才轮换），因此在冻结前一刻签出的凭据会一直可用到自身 TTL 到期。把 token 绑定到目标对象、并在冻结/暂停时一并轮换吊销，属待办项（见 `pkg/access`）。
 - 卸载 Helm Release（或同时关闭 `identity.enabled`、`rbac.externalAccessRoles.enabled`、`rbac.platformClient.enabled`）会删除 Helm 托管的身份命名空间及其中的全部 SA；如需跨卸载保留，请预建命名空间并设置 `identity.createNamespaces=false`。

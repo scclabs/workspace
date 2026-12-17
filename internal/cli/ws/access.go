@@ -39,29 +39,31 @@ import (
 
 // AccessCreateOptions configures creation of a Tier 2 tenant access grant.
 type AccessCreateOptions struct {
-	Subject     string
-	Name        string
-	Workspace   string
-	Namespace   string
-	Kind        string
-	Role        string
-	Description string
-	ExpiresAt   string
-	TTL         time.Duration
-	Issue       bool
-	Duration    time.Duration
-	Output      string
-	Stdout      bool
+	Subject               string
+	Name                  string
+	Workspace             string
+	Namespace             string
+	Kind                  string
+	Role                  string
+	Description           string
+	ExpiresAt             string
+	TTL                   time.Duration
+	Issue                 bool
+	Duration              time.Duration
+	Output                string
+	Stdout                bool
+	InsecureSkipTLSVerify bool
 }
 
 // AccessExecOptions configures ephemeral kubeconfig execution for a Tier 2 account.
 type AccessExecOptions struct {
-	SubjectOrName string
-	Name          string
-	Workspace     string
-	Namespace     string
-	Duration      time.Duration
-	Command       []string
+	SubjectOrName         string
+	Name                  string
+	Workspace             string
+	Namespace             string
+	Duration              time.Duration
+	Command               []string
+	InsecureSkipTLSVerify bool
 }
 
 func (s *Service) resolveAccessTarget(ctx context.Context, workspace, namespace string) (targetNS, wsName string, wsSuspended bool, err error) {
@@ -180,6 +182,12 @@ func (s *Service) CreateAccess(ctx context.Context, opts AccessCreateOptions) er
 	if kind != access.KindServiceAccount && strings.TrimSpace(opts.Name) != "" {
 		return fmt.Errorf("--name is only supported for ServiceAccount subjects (got --kind=%s)", kind)
 	}
+	if opts.Issue {
+		// Refuse an undeliverable issuance before the grant (ServiceAccount + RoleBinding) exists.
+		if err := s.preflightKubeconfigIssuance(opts.Output, opts.Stdout, opts.InsecureSkipTLSVerify); err != nil {
+			return err
+		}
+	}
 	expiresAt, err := access.ParseExpiration(opts.ExpiresAt, opts.TTL, s.now())
 	if err != nil {
 		return err
@@ -222,13 +230,14 @@ func (s *Service) CreateAccess(ctx context.Context, opts AccessCreateOptions) er
 			s.AccountsNS, rec.ServiceAccount, targetNS, rec.Role)
 		if opts.Issue {
 			return s.IssueAccessKubeconfig(ctx, KubeconfigOptions{
-				SubjectOrName: opts.Subject,
-				Name:          rec.ServiceAccount,
-				Workspace:     opts.Workspace,
-				Namespace:     opts.Namespace,
-				Duration:      opts.Duration,
-				Output:        opts.Output,
-				Stdout:        opts.Stdout,
+				SubjectOrName:         opts.Subject,
+				Name:                  rec.ServiceAccount,
+				Workspace:             opts.Workspace,
+				Namespace:             opts.Namespace,
+				Duration:              opts.Duration,
+				Output:                opts.Output,
+				Stdout:                opts.Stdout,
+				InsecureSkipTLSVerify: opts.InsecureSkipTLSVerify,
 			})
 		}
 		return nil
@@ -291,6 +300,11 @@ func (s *Service) ListAccessFiltered(ctx context.Context, workspace, namespace s
 
 // IssueAccessKubeconfig mints a scoped kubeconfig locked to the target Namespace via pkg/access.Client.CreateToken.
 func (s *Service) IssueAccessKubeconfig(ctx context.Context, opts KubeconfigOptions) error {
+	// Refuse an undeliverable issuance before the TokenRequest is minted, so a refusal cannot
+	// leave a live token that the caller never receives.
+	if err := s.preflightKubeconfigIssuance(opts.Output, opts.Stdout, opts.InsecureSkipTLSVerify); err != nil {
+		return err
+	}
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
 	}
@@ -318,7 +332,7 @@ func (s *Service) IssueAccessKubeconfig(ctx context.Context, opts KubeconfigOpti
 	if err != nil {
 		return err
 	}
-	data, err := s.renderTokenKubeconfig(sa.Name, targetNS, token)
+	data, err := s.renderTokenKubeconfig(sa.Name, targetNS, token, opts.InsecureSkipTLSVerify)
 	if err != nil {
 		return err
 	}
@@ -445,11 +459,16 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 	}
 	// Delegate token issuance to pkg/access.Client.CreateToken so expired/suspended/frozen
 	// and TTL-clamping guardrails are enforced identically to kubeconfig issuance.
+	// Check the source kubeconfig's TLS posture first: exec has no --output/--stdout, so this
+	// refusal is the only pre-mint gate that keeps a refused exec from leaving a live token.
+	if err := s.preflightIssuanceTLS(opts.InsecureSkipTLSVerify); err != nil {
+		return 1, err
+	}
 	token, expiresAt, err := s.accessClient().CreateToken(ctx, sa.Name, duration)
 	if err != nil {
 		return 1, err
 	}
-	data, err := s.renderTokenKubeconfig(sa.Name, targetNS, token)
+	data, err := s.renderTokenKubeconfig(sa.Name, targetNS, token, opts.InsecureSkipTLSVerify)
 	if err != nil {
 		return 1, err
 	}

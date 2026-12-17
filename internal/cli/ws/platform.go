@@ -19,6 +19,8 @@ package ws
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -38,24 +40,26 @@ import (
 
 // PlatformCreateOptions configures creation of a Tier 1 platform/global workspace manager account.
 type PlatformCreateOptions struct {
-	Subject     string
-	Name        string
-	Description string
-	Issue       bool
-	Duration    time.Duration
-	Output      string
-	Stdout      bool
+	Subject               string
+	Name                  string
+	Description           string
+	Issue                 bool
+	Duration              time.Duration
+	Output                string
+	Stdout                bool
+	InsecureSkipTLSVerify bool
 }
 
 // KubeconfigOptions configures kubeconfig token issuance for an existing account.
 type KubeconfigOptions struct {
-	SubjectOrName string
-	Name          string
-	Workspace     string
-	Namespace     string
-	Duration      time.Duration
-	Output        string
-	Stdout        bool
+	SubjectOrName         string
+	Name                  string
+	Workspace             string
+	Namespace             string
+	Duration              time.Duration
+	Output                string
+	Stdout                bool
+	InsecureSkipTLSVerify bool
 }
 
 const defaultSAName = "default"
@@ -156,6 +160,12 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 	if _, err := s.Clients.Kube.RbacV1().Roles(s.AccountsNS).Get(ctx, naming.RoleAccountsIssuer, metav1.GetOptions{}); err != nil {
 		return fmt.Errorf("required Role %s/%s not found: %w", s.AccountsNS, naming.RoleAccountsIssuer, err)
 	}
+	if opts.Issue {
+		// Refuse an undeliverable issuance before the ServiceAccount and its bindings exist.
+		if err := s.preflightKubeconfigIssuance(opts.Output, opts.Stdout, opts.InsecureSkipTLSVerify); err != nil {
+			return err
+		}
+	}
 
 	saName := opts.Name
 	if saName == "" {
@@ -223,11 +233,12 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 
 	if opts.Issue {
 		return s.IssuePlatformKubeconfig(ctx, KubeconfigOptions{
-			SubjectOrName: opts.Subject,
-			Name:          saName,
-			Duration:      opts.Duration,
-			Output:        opts.Output,
-			Stdout:        opts.Stdout,
+			SubjectOrName:         opts.Subject,
+			Name:                  saName,
+			Duration:              opts.Duration,
+			Output:                opts.Output,
+			Stdout:                opts.Stdout,
+			InsecureSkipTLSVerify: opts.InsecureSkipTLSVerify,
 		})
 	}
 	return nil
@@ -385,6 +396,11 @@ func (s *Service) ListPlatforms(ctx context.Context) error {
 
 // IssuePlatformKubeconfig mints a TokenRequest for a managed Tier 1 platform account.
 func (s *Service) IssuePlatformKubeconfig(ctx context.Context, opts KubeconfigOptions) error {
+	// Refuse an undeliverable issuance before the TokenRequest is minted, so a refusal cannot
+	// leave a live token that the caller never receives.
+	if err := s.preflightKubeconfigIssuance(opts.Output, opts.Stdout, opts.InsecureSkipTLSVerify); err != nil {
+		return err
+	}
 	if err := s.validateIdentityNamespace(ctx, s.ManagersNS, naming.IdentityManagers); err != nil {
 		return err
 	}
@@ -443,7 +459,7 @@ func (s *Service) IssuePlatformKubeconfig(ctx context.Context, opts KubeconfigOp
 		return fmt.Errorf("create TokenRequest for %s/%s: %w", s.ManagersNS, sa.Name, err)
 	}
 	platNS := s.platformNS()
-	data, err := s.renderTokenKubeconfig(sa.Name, platNS, tr.Status.Token)
+	data, err := s.renderTokenKubeconfig(sa.Name, platNS, tr.Status.Token, opts.InsecureSkipTLSVerify)
 	if err != nil {
 		return err
 	}
@@ -651,15 +667,74 @@ func (s *Service) waitPlatformConvergence(ctx context.Context, saName string, ex
 	}
 }
 
-func (s *Service) emitKubeconfig(data []byte, output string, stdout bool, subject, namespace string, expiresAt time.Time) error {
+// validateKubeconfigDestination rejects an issuance that names no destination, or two. Both
+// --output/-o (a 0600 file) and --stdout are explicit choices on purpose: the removed fallback
+// printed a bearer token to stdout for any caller who forgot the flag, which put it into
+// terminal scrollback, shell history, pipes and CI logs. This check is pure; whether the named
+// file can actually be written is settled separately by probeKubeconfigDestinationWritable.
+func validateKubeconfigDestination(output string, stdout bool) error {
 	if stdout && strings.TrimSpace(output) != "" {
-		return fmt.Errorf("--stdout and --output/-o are mutually exclusive")
+		return fmt.Errorf("--stdout and --output/-o are mutually exclusive: " +
+			"pass --output/-o <path> to write the kubeconfig to a file with 0600 permissions, " +
+			"or --stdout alone to print it (the token then reaches terminal scrollback, shell " +
+			"history and CI logs)")
 	}
+	if stdout || strings.TrimSpace(output) != "" {
+		return nil
+	}
+	return fmt.Errorf("refusing to write a kubeconfig containing a bearer token to stdout: " +
+		"pass --output/-o <path> to write it to a file with 0600 permissions, or --stdout to " +
+		"print it explicitly (the token then reaches terminal scrollback, shell history and CI logs)")
+}
+
+// probeKubeconfigDestinationWritable proves the destination can actually receive the artifact.
+// Without it, an unwritable path or a directory target would surface only from the write that
+// runs after the token is minted, leaving a live credential that the caller has no way to fetch.
+func probeKubeconfigDestinationWritable(path string) error {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return fmt.Errorf("--output/-o %q is an existing directory; name the file to write instead", path)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("--output/-o %q cannot be created: %w", path, err)
+	}
+	probe, err := os.CreateTemp(dir, ".kubeconfig-preflight-*")
+	if err != nil {
+		return fmt.Errorf("--output/-o %q is not writable: %w", path, err)
+	}
+	probePath := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(probePath)
+	return nil
+}
+
+// preflightKubeconfigIssuance rejects an issuance that could not possibly be delivered before
+// anything exists: no destination or two of them, a destination that cannot be written, or a
+// source kubeconfig whose TLS posture forbids the artifact. Running it before the account is
+// created and before the TokenRequest is minted keeps a refused command from leaving an account,
+// a grant and a live token behind.
+func (s *Service) preflightKubeconfigIssuance(output string, stdout, allowInsecure bool) error {
+	if err := validateKubeconfigDestination(output, stdout); err != nil {
+		return err
+	}
+	if !stdout {
+		if err := probeKubeconfigDestinationWritable(output); err != nil {
+			return err
+		}
+	}
+	return s.preflightIssuanceTLS(allowInsecure)
+}
+
+func (s *Service) emitKubeconfig(data []byte, output string, stdout bool, subject, namespace string, expiresAt time.Time) error {
 	expStr := "unknown"
 	if !expiresAt.IsZero() {
 		expStr = expiresAt.UTC().Format(time.RFC3339)
 	}
-	if stdout || strings.TrimSpace(output) == "" {
+	if err := validateKubeconfigDestination(output, stdout); err != nil {
+		return err
+	}
+	if stdout {
+		_, _ = fmt.Fprintf(s.errOut(), "Warning: writing a kubeconfig containing a bearer token to stdout; terminal scrollback, shell history, screen sharing and CI logs can retain it — prefer --output/-o <path>\n")
 		_, err := s.out().Write(data)
 		if err != nil {
 			return err
