@@ -575,6 +575,44 @@ spec:
              (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k])))))
     message: "Multus/CNI/IPAM annotations, security.workspace.scclabs.dev/* and protected platform metadata, ungranted MIG resources, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload or MIG via a curated MIG InstanceType"
     reason: Forbidden
+  # Kept last on purpose: this baseline rule must not mask the more specific diagnostic
+  # messages above when a Pod violates several rules at once.
+  - expression: >-
+      variables.isVerifiedPlatformPod ||
+      (!variables.isCreate || (
+        object.spec.containers.all(c,
+          has(c.securityContext) &&
+          has(c.securityContext.capabilities) &&
+          has(c.securityContext.capabilities.drop) &&
+          c.securityContext.capabilities.drop.exists(d, d in ['NET_RAW', 'ALL']) &&
+          ((has(c.securityContext.seccompProfile) &&
+            has(c.securityContext.seccompProfile.type) &&
+            c.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']) ||
+           (has(object.spec.securityContext) &&
+            has(object.spec.securityContext.seccompProfile) &&
+            has(object.spec.securityContext.seccompProfile.type) &&
+            object.spec.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']))) &&
+        (!has(object.spec.initContainers) ||
+          object.spec.initContainers.all(ic,
+            has(ic.securityContext) &&
+            has(ic.securityContext.capabilities) &&
+            has(ic.securityContext.capabilities.drop) &&
+            ic.securityContext.capabilities.drop.exists(d, d in ['NET_RAW', 'ALL']) &&
+            ((has(ic.securityContext.seccompProfile) &&
+              has(ic.securityContext.seccompProfile.type) &&
+              ic.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']) ||
+             (has(object.spec.securityContext) &&
+              has(object.spec.securityContext.seccompProfile) &&
+              has(object.spec.securityContext.seccompProfile.type) &&
+              object.spec.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost'])))))) &&
+      (!has(object.spec.ephemeralContainers) ||
+        object.spec.ephemeralContainers.all(ec,
+          has(ec.securityContext) &&
+          has(ec.securityContext.capabilities) &&
+          has(ec.securityContext.capabilities.drop) &&
+          ec.securityContext.capabilities.drop.exists(d, d in ['NET_RAW', 'ALL'])))
+    message: "Pod hardening must not depend on the mutating webhook: every container, initContainer, and ephemeral container must explicitly drop NET_RAW (or ALL), and containers must run with a RuntimeDefault/Localhost seccompProfile (Pod-level seccompProfile is accepted)"
+    reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "tenant-policy-binding" "legacySuffix" "tenant-policy-legacy-binding" "actions" $tenantActions) }}
 {{- end }}

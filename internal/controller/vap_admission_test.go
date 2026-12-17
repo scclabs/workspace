@@ -101,6 +101,39 @@ func renderChartVAPsForRelease(releaseName string, extraArgs ...string) []*unstr
 	return vaps
 }
 
+// tenantHardened Pods carry the tenant baseline explicitly: drop NET_RAW (or ALL) plus a
+// RuntimeDefault seccompProfile on every container and initContainer, mirroring what the
+// mutating webhook applies in a real cluster. The chart rendered by this suite runs without
+// the webhook, so Pods that tenant-policy must admit cannot rely on mutation. Fixtures that
+// are expected to be rejected keep their raw, unhardened shape.
+func tenantHardenedPod(pod *corev1.Pod) *corev1.Pod {
+	hardened := pod.DeepCopy()
+	apply := func(sc *corev1.SecurityContext) *corev1.SecurityContext {
+		if sc == nil {
+			sc = &corev1.SecurityContext{}
+		}
+		if sc.Capabilities == nil {
+			sc.Capabilities = &corev1.Capabilities{}
+		}
+		if !slices.Contains(sc.Capabilities.Drop, corev1.Capability("NET_RAW")) &&
+			!slices.Contains(sc.Capabilities.Drop, corev1.Capability("ALL")) {
+			sc.Capabilities.Drop = append(sc.Capabilities.Drop, corev1.Capability("NET_RAW"))
+		}
+		if sc.SeccompProfile == nil &&
+			(hardened.Spec.SecurityContext == nil || hardened.Spec.SecurityContext.SeccompProfile == nil) {
+			sc.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+		}
+		return sc
+	}
+	for i := range hardened.Spec.Containers {
+		hardened.Spec.Containers[i].SecurityContext = apply(hardened.Spec.Containers[i].SecurityContext)
+	}
+	for i := range hardened.Spec.InitContainers {
+		hardened.Spec.InitContainers[i].SecurityContext = apply(hardened.Spec.InitContainers[i].SecurityContext)
+	}
+	return hardened
+}
+
 func minimalDevBoxCRD() *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]any{
@@ -396,6 +429,10 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
 				Name:  "dbg-clean",
 				Image: "ubuntu:24.04",
+				// Tenant-policy requires an explicit NET_RAW drop on ephemeral containers as well.
+				SecurityContext: &corev1.SecurityContext{
+					Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}},
+				},
 			},
 		}}
 		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephOK)).To(Succeed())
@@ -678,6 +715,63 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperPod), ungatePod)).To(Succeed())
 		ungatePod.Spec.SchedulingGates = nil
 		Expect(kueueCli.Update(ctx, ungatePod)).To(Succeed())
+	})
+
+	It("requires explicit NET_RAW drop and seccomp RuntimeDefault for tenant Pods when the mutating webhook is absent", func() {
+		newPod := func(name string, podSC *corev1.PodSecurityContext, containerSC *corev1.SecurityContext) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: name, Namespace: testWS,
+					Labels: map[string]string{
+						"kueue.x-k8s.io/queue-name": "ondemand",
+						"kueue.x-k8s.io/managed":    "true",
+						naming.LabelInstanceType:    "cpu-4c16g",
+					},
+				},
+				Spec: corev1.PodSpec{
+					SecurityContext: podSC,
+					SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+					Containers: []corev1.Container{{
+						Name: "main", Image: "ubuntu:24.04", SecurityContext: containerSC,
+					}},
+				},
+			}
+		}
+		runtimeDefault := &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+		dropNetRaw := &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}}
+		dropAll := &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}
+
+		// The rendered release carries no mutating webhook, so an unhardened Pod must not be admitted silently.
+		Expect(tenantCli.Create(ctx, newPod("vap-baseline-none", nil, nil))).To(Satisfy(apierrors.IsForbidden))
+		// Explicit NET_RAW drop without seccomp, and seccomp without the drop, are both incomplete.
+		Expect(tenantCli.Create(ctx, newPod("vap-baseline-no-seccomp", nil,
+			&corev1.SecurityContext{Capabilities: dropNetRaw}))).To(Satisfy(apierrors.IsForbidden))
+		Expect(tenantCli.Create(ctx, newPod("vap-baseline-no-netraw",
+			&corev1.PodSecurityContext{SeccompProfile: runtimeDefault}, &corev1.SecurityContext{}))).To(Satisfy(apierrors.IsForbidden))
+
+		// Container-level RuntimeDefault + drop ALL, and pod-level RuntimeDefault + explicit NET_RAW drop, are accepted.
+		hardened := newPod("vap-baseline-hardened", nil,
+			&corev1.SecurityContext{Capabilities: dropAll, SeccompProfile: runtimeDefault})
+		Expect(tenantCli.Create(ctx, hardened)).To(Succeed())
+		Expect(tenantCli.Create(ctx, newPod("vap-baseline-pod-level",
+			&corev1.PodSecurityContext{SeccompProfile: runtimeDefault},
+			&corev1.SecurityContext{Capabilities: dropNetRaw}))).To(Succeed())
+
+		// Ephemeral containers follow the same contract: NET_RAW must be dropped explicitly.
+		ephBad := hardened.DeepCopy()
+		ephBad.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "dbg-raw", Image: "ubuntu:24.04"},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephBad)).To(Satisfy(apierrors.IsForbidden))
+
+		ephOK := hardened.DeepCopy()
+		ephOK.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name: "dbg-hardened", Image: "ubuntu:24.04",
+				SecurityContext: &corev1.SecurityContext{Capabilities: dropNetRaw},
+			},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephOK)).To(Succeed())
 	})
 
 	It("hardens DevBox CR admission via devbox-hardening-policy", func() {
@@ -1001,7 +1095,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			ObjectMeta: metav1.ObjectMeta{Name: "plain-ok", Namespace: standaloneNS},
 			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu"}}},
 		}
-		Expect(tenantCli.Create(ctx, plainPod)).To(Succeed())
+		Expect(tenantCli.Create(ctx, tenantHardenedPod(plainPod))).To(Succeed())
 
 		badPrivPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "bad-priv", Namespace: standaloneNS},
@@ -1199,7 +1293,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		cleanPod := spoofCreatePod.DeepCopy()
 		cleanPod.Name = "vap-netstatus-update"
 		cleanPod.Annotations = nil
-		Expect(tenantCli.Create(ctx, cleanPod)).To(Succeed())
+		Expect(tenantCli.Create(ctx, tenantHardenedPod(cleanPod))).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, cleanPod)) })
 
 		// Tenant cannot inject network-status via UPDATE.
@@ -1328,7 +1422,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		safeNvidiaPod := gpuEscapePod.DeepCopy()
 		safeNvidiaPod.Name = "sec09-nvidia-0gpu-void-ok"
 		safeNvidiaPod.Spec.Containers[1].Env = []corev1.EnvVar{{Name: "NVIDIA_VISIBLE_DEVICES", Value: "void"}}
-		Expect(tenantCli.Create(ctx, safeNvidiaPod)).To(Succeed())
+		Expect(tenantCli.Create(ctx, tenantHardenedPod(safeNvidiaPod))).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, safeNvidiaPod)) })
 
 		// SEC-14: Release-agnostic reserved Secret suffixes block tenant Secret creation.
@@ -1494,7 +1588,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				}},
 			},
 		}
-		Expect(tenantCli.Create(ctx, amdPod)).To(Succeed())
+		Expect(tenantCli.Create(ctx, tenantHardenedPod(amdPod))).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, amdPod)) })
 
 		// ...but requesting runtimeClassName: nvidia for a non-NVIDIA GPU Pod is forbidden by tenant-policy.
@@ -1525,7 +1619,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
 			},
 		}
-		Expect(tenantCli.Create(ctx, pod)).To(Succeed())
+		Expect(tenantCli.Create(ctx, tenantHardenedPod(pod))).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, pod)) })
 
 		// Preserving kueue.x-k8s.io/max-exec-time-seconds while updating unrelated metadata succeeds.
@@ -1571,7 +1665,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				Containers:      []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
 			},
 		}
-		Expect(tenantCli.Create(ctx, unlabeledPod)).To(Succeed())
+		Expect(tenantCli.Create(ctx, tenantHardenedPod(unlabeledPod))).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, unlabeledPod)) })
 
 		addLbl := &corev1.Pod{}
@@ -1608,7 +1702,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		okPod := spoofPod.DeepCopy()
 		okPod.Name = "vap-wpc-ok-pod"
 		okPod.Labels[naming.LabelKueuePriorityClass] = naming.WorkloadPriorityOnDemand
-		Expect(tenantCli.Create(ctx, okPod)).To(Succeed())
+		Expect(tenantCli.Create(ctx, tenantHardenedPod(okPod))).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, okPod)) })
 
 		curPod := &corev1.Pod{}
@@ -2124,6 +2218,12 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 					Containers: []corev1.Container{{
 						Name:  "app",
 						Image: "ubuntu:24.04",
+						// DryRun objects are never mutated by the webhook, so the probe must
+						// carry the tenant baseline explicitly: only the MIG rule may deny it.
+						SecurityContext: &corev1.SecurityContext{
+							Capabilities:   &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}},
+							SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+						},
 						Resources: corev1.ResourceRequirements{
 							Limits: corev1.ResourceList{
 								corev1.ResourceName("nvidia.com/mig-1g.5gb"): resource.MustParse("1"),
@@ -2183,7 +2283,7 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 		grantedMIG := rawMIG.DeepCopy()
 		grantedMIG.Name = "granted-mig-ok"
 		grantedMIG.Annotations = map[string]string{naming.AnnotationMIGGranted: valueTrue}
-		Expect(tenantCli.Create(ctx, grantedMIG)).To(Succeed())
+		Expect(tenantCli.Create(ctx, tenantHardenedPod(grantedMIG))).To(Succeed())
 
 		// 3. mig-granted=true with zero GPU/MIG must still be denied when requesting runtimeClassName=nvidia.
 		zeroMIG := &corev1.Pod{
@@ -2221,7 +2321,7 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 					}},
 				},
 			}
-			Expect(tenantCli.Create(ctx, gpuPod)).To(Succeed())
+			Expect(tenantCli.Create(ctx, tenantHardenedPod(gpuPod))).To(Succeed())
 		}
 
 		// 5. Non-NVIDIA GPU Pod requesting runtimeClassName: nvidia is denied by tenant-policy.
@@ -2317,6 +2417,6 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 		Expect(forgedCNIErr.Error()).To(ContainSubstring("tenant-policy"))
 
 		// Contrast: the identical Pod in migNS (carrying webhook-mutate=true) is allowed.
-		Expect(jobCtrlCli.Create(ctx, newRDMAPod("granted-cni-ok", migNS))).To(Succeed())
+		Expect(jobCtrlCli.Create(ctx, tenantHardenedPod(newRDMAPod("granted-cni-ok", migNS)))).To(Succeed())
 	})
 })
