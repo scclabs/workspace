@@ -75,6 +75,12 @@ kubectl label ns team-alpha \
 
 **已知限制（`Strict` 只挡「未声明规格」，不挡伪造规格）**：`tenant-policy` 的 Strict 分支只校验 `workspace.scclabs.dev/instance-type` 标签**存在且非空**，并禁止 Pod 级 `spec.resources`；标签**取值**是否真实存在于 `InstanceType` 目录，以及**容器级** GPU/加速卡资源是否与该规格一致，仅由 `webhook.enabled=true` 时的 `PodMutator` / `WorkloadMutator` 权威校验并覆写。因此默认 `webhook.enabled=false` 的部署下，租户仍可用任意标签值 + 容器级 `nvidia.com/gpu` 请求绕过目录与 GPU 计量。要求「目录是唯一入口」的部署必须开启 `webhook.enabled=true`，并保持 `admissionPolicy.enforcementTenantSecurityPolicy=true` 与 `failurePolicy=Fail`（否则准入可被绕过）。纳管既有 Namespace（`adoptExistingNamespace: true`）而未显式声明 `spec.compute.instanceTypePolicy` 时，控制器仍投影 `instance-type-policy=Optional`（棕地兼容），需要规格强制必须在 `Workspace` 上显式写 `Strict`。
 
+**纳管既有 Namespace 的准入层（`adoptExistingNamespace: true`）**：纳管**不是**安全豁免。未显式声明 `spec.enforceSecurityPolicy` 时，纳管 Namespace 与托管 Namespace 一样投影 `workspace.scclabs.dev/security-policy=enforce`（据此绑定 `tenant-policy`、`config-env`、`job-helper`、`httproute`、`devbox` 等租户零信任策略族）与 `webhook-mutate=true`；PSA 三层按「**只补齐未声明的键**」投影（平台 `podSecurity` 默认 `enforce`/`audit`/`warn` 均为 `baseline`）——Namespace 自身已声明的键原样保留（含显式 `enforce: privileged`，这是 Namespace 创建方自己的宣告，纳管不改写），未声明的键一律补上，因此**纳管后 `enforce` 必然存在**（`enforce` 才是拒收开关，只有 `audit`/`warn` 这类纯提示级别不构成「已自行声明」，前缀下与三层无关的键同样既不算声明也不被改写）。纳管保留的例外只有两条：`instanceTypePolicy` 在未显式声明时投影 `Optional`（见上条已知限制），`syncSharedResources` 缺省关闭。棕地工作负载暂时无法满足租户准入门槛时，由集群管理员在该 `Workspace` 上显式写 `spec.enforceSecurityPolicy: false` 退出（`adopt-scope-policy` VAP 拦截非集群管理员设置为 `false`）；此时同时停止投影 PSA 三层——命名空间自身声明过的键原样保留，而当初只由控制器投影过的键会随字段所有权释放回到集群默认 PSA 级别（即纳管前状态，不会残留一个「谁都没在维护」的 `baseline` 标签）。**已知限制（PSA 所有权）**：能更新该 Namespace 的主体始终可以自行声明（或改写）PSA 级别，控制器的策略是「不改写已声明的键」，因此纳管 Namespace 的 PSA 级别最终由能写该 Namespace 的实体与控制器共同决定——平台若要无条件强制，应对该 Namespace 收回标签写权限，或改用集群级 PSA 配置等不依赖 Namespace 标签的强制手段。**升级影响**：投影标签在下一次完整 reconcile（升级重启控制器即触发，不依赖任何 spec 变更）时校正，因此存量纳管 `Workspace` 会在升级后首次 reconcile 即被收紧，无法满足准入的工作负载可能在下一次滚动/重启时被拒绝（`403`）。注意阶段短路（`stageShortCircuit`）开启时，若控制器未重启且 digest 未变，Namespace 阶段可能被跳过，此时仅标签被带外改动（例如有人手工删掉投影的 `enforce`）不会立刻被补回，需等下一次完整 reconcile。
+
+**已知限制（成员管理员仍可读到命名空间内的全部 Secret）**：`project-member-admin` 需要 `secrets` 全动词以管理租户自有凭据，而 Kubernetes RBAC 只能按**精确** `resourceNames` 白名单授权，无法表达「仅限本租户创建的 Secret」；VAP 的 `operations` 也不支持 `GET`/`LIST`，且无法过滤 `list` 响应内容。因此 `secret-policy` 只能阻断对平台 Secret 的**写入/删改**（`app.kubernetes.io/managed-by` 命中 `admissionPolicy.protectedManagedBy`、`workspace.scclabs.dev/platform-secret: "true"`、保留名/前缀/后缀），**读权限没有任何准入护栏**。在开启 `platform.config.sharedResources.secrets`（共享 Secret 镜像）或 `registry.enabled=true`（Harbor 拉取密钥）的部署中，命名空间内具备 `secrets` 读权的成员管理员——以及显式开启 `rbac.externalAccessRoles.allowSecrets=true` 时的 Tier 2 runner——可以读到平台下发到该命名空间的凭据。要求凭据不外泄的部署应避免向租户命名空间投放长期凭据（改为平台侧引用或外部密钥管理），或对成员角色剥离 `secrets` 读权并改用最小权限角色。
+
+**已知限制（交互式访问的粒度）**：`rbac.allowMemberPodExec` / `rbac.allowRunnerPodExec` 是命名空间级开关，开启后即可进入该命名空间内**任意** Pod（含平台注入的 sidecar、共享资源同步容器与其他租户的进程），无法按 Pod 或容器白名单收窄。默认值已为 `false`；只在单租户命名空间按需开启，共享多租户命名空间请改用 SSH 等受控通道。
+
 `Workspace.spec.namespaceMetadata` 支持向托管 Namespace 合并业务自定义标签/注解（各最多 32 项），CRD CEL 拒绝核心保留前缀（`workspace.scclabs.dev/*`、`*.workspace.scclabs.dev/*`、`pod-security.kubernetes.io/*`、`kubernetes.io/*`、`*.kubernetes.io/*`、`k8s.io/*`、`*.k8s.io/*`、`kueue.x-k8s.io/*`），控制器并叠加校验 `workspace-platform` 中配置的 `security.protectedMetadataPrefixes`。
 
 ---
@@ -84,7 +90,7 @@ kubectl label ns team-alpha \
 - **PSA 基线（`baseline`）**：租户 Namespace 的 `pod-security.kubernetes.io/{enforce,audit,warn}` 默认均为 `baseline`。RDMA 节点须在 containerd `base_runtime_spec` 配置 `RLIMIT_MEMLOCK=-1` 取代 `CAP_IPC_LOCK`。
 - **Tier 0 / Tier 1 / Tier 2 严格权限分离**：
   - `InstanceType`、`ResourcePool` 与 `WorkspaceTemplate` 为 Tier 0（集群管理员）独占可写目录，`ClusterRole/workspace-platform-client`（Tier 1）仅授予 `get`/`list`/`watch` 只读权限；
-  - `workspace-edit` 与 `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` 分别受 `rbac.allowMemberPodExec` 与 `rbac.allowRunnerPodExec`（默认继承 `rbac.allowMemberPodExec`）统一管控；
+  - `workspace-edit` 与 `workspace-external-runner` 的 `pods/exec`/`attach`/`portforward` **默认全部关闭**（`rbac.allowMemberPodExec: false`，`rbac.allowRunnerPodExec` 缺省继承前者），需要交互式 shell/隧道时必须逐集群显式开启（`--set rbac.allowMemberPodExec=true` / `--set rbac.allowRunnerPodExec=true`）。原因是该权限可进入命名空间内**任一** Pod（含平台注入的 sidecar 与其他租户进程），不能作为默认值；
   - `manager-role` 默认关闭跨命名空间 `secrets` 写权限，按需裁剪 `cilium.io` 与 `k8s.cni.cncf.io` RBAC；独立 Webhook Deployment 使用专属只读 `ServiceAccount`（`<fullname>-webhook`）与零写动词 `ClusterRole`，绝不复用控制器高权 SA。
 - **Helm 全标量 + 列表严格 CEL 净化（S9）**：`_helpers.tpl` 通过 `workspace.celQuote`、`workspace.validateDNS1123Label`/`Subdomain` 与 `workspace.celStringList`，对所有插入 CEL 的列表参数及标量参数执行渲染期白名单校验，杜绝 CEL 模板注入。
 - **VAP 纵深防御保留/证书 Secret 保护（S3）**：即便 `webhook.enabled=false`，`tenant-policy`（及启用 DevBox 时的 `devbox-hardening-policy`）在 VAP 层直接阻断租户 Pod 通过 `volumes[].secret`、`volumes[].projected`、`env[].valueFrom.secretKeyRef` 与 `envFrom[].secretRef` 引用 `admissionPolicy.reservedSecretNames`（托管拉取密钥仍允许通过 `imagePullSecrets` 使用），并全路径（含 `imagePullSecrets`）拦截 `workspace-platform`、`reservedSecretPrefixes`、Harbor 管理员 Secret 以及 `*-{webhook-server-cert,metrics-server-cert,hostkey,credentials}` 后缀 Secret。
@@ -114,9 +120,9 @@ SA 位于 `workspace-managers`（`wsm-<subject>`，标签 `workspace.scclabs.dev
 kubectl ws platform create platform-ops --issue --duration 720h -o platform.kubeconfig
 kubectl ws platform kubeconfig platform-ops --duration 24h -o platform.kubeconfig
 kubectl ws platform list
-kubectl ws platform revoke platform-ops    # 吊销旧 Token
-kubectl ws platform suspend platform-ops   # 移除 RBAC 绑定（立即 403，不使 JWT 失效）
-kubectl ws platform resume platform-ops
+kubectl ws platform revoke platform-ops    # 吊销旧 Token（轮换 UID，旧 JWT 立即失效）
+kubectl ws platform suspend platform-ops   # 暂停：移除 RBAC 绑定 + 轮换 UID（旧 JWT 立即失效）
+kubectl ws platform resume platform-ops    # 恢复绑定（不恢复已吊销的旧令牌）
 kubectl ws platform delete platform-ops
 ```
 
@@ -133,9 +139,9 @@ kubectl ws access kubeconfig alice -w team-llm --duration 24h -o alice.kubeconfi
 kubectl ws access list -w team-llm
 kubectl ws access set-role alice -w team-llm --role view
 kubectl ws access exec alice -w team-llm -- kubectl get pods   # 15m 短期免落盘会话（上限 4h）
-kubectl ws access revoke alice -w team-llm                     # 吊销 Token
-kubectl ws access suspend alice -w team-llm                    # 移除 RoleBinding（冻结 ≠ 吊销）
-kubectl ws access resume alice -w team-llm
+kubectl ws access revoke alice -w team-llm                     # 吊销 Token（轮换 UID，旧 JWT 立即失效）
+kubectl ws access suspend alice -w team-llm                    # 暂停：移除 RoleBinding + 轮换 UID（旧 JWT 立即失效）
+kubectl ws access resume alice -w team-llm                     # 恢复 RoleBinding（冻结状态仍为冻结；需重新签发凭据）
 kubectl ws access delete alice -w team-llm
 ```
 
@@ -158,7 +164,13 @@ kubectl ws completion zsh                        # 生成 bash / zsh / fish / po
 
 **安全注意事项**：
 
-- `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 可通过 `rbac.allowRunnerPodExec` 独立收口。
+- `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 默认关闭，可通过 `rbac.allowRunnerPodExec` 独立收口。
 - `pkg/access.Client.CreateToken` 严格校验目标 SA 归属（拒绝 `default` 或非受管 SA），并将签发 TTL 自动钳位至 `min(requestedTTL, maxTokenTTL, accountExpiresAt - now)`，已过期或已冻结账户一律拒绝签发。
-- `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。
+- `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。签发类命令（`platform create/kubeconfig`、`access create/kubeconfig`）不再默认把 kubeconfig 打到标准输出：必须显式给出 `--output/-o <path>`（`0600` 落盘）或显式 `--stdout`（打印并在 stderr 告警），否则在任何写入、打印、创建账户或签发 token 之前就以非零退出码拒绝。选择 `--stdout` 时会在 stderr 打印醒目告警——终端回滚、shell history、屏幕共享与 CI 日志都可能留存其中的 bearer token。
+- 签发的 kubeconfig 不继承源 kubeconfig 的 `insecure-skip-tls-verify`。若当前 `--kubeconfig` 声明了 `insecure-skip-tls-verify: true`，签发会被拒绝（错误提示给出两条出路），因为产物里的 bearer token 会经一条客户端不认证服务端的连接传输，可被网络中间人截获；确需如此时用显式开关 `--insecure-skip-tls-verify`（`platform create/kubeconfig`、`access create/kubeconfig`、`access exec` 均支持），产物才写入该字段，同时在 stderr 告警。源 kubeconfig 带 CA 数据（默认）时产物照常校验证书；源无 CA 但不关闭校验（托管集群前置公信 CA）时行为不变，仍视为可校验。
+- 上述拒绝都是前置校验：在创建账户与签发 `TokenRequest` 之前执行，因此被拒的那次调用不会留下 ServiceAccount、RoleBinding 或任何有效 token。除「两者都未给」外，`--stdout` 与 `--output/-o` 同时给出、以及 `-o` 指向已有目录或不可写路径，也在这一步就被拒绝——目标可行性会真去探测（父目录可否创建、临时文件可否落盘、目标是否为目录），以免 token 签发出去之后才发现产物写不出来。
+- 暂停即吊销：`kubectl ws access suspend` 与 `kubectl ws platform suspend` 在标记 `suspended=true` 并移除 RBAC 绑定之后，还会删除并重建该 ServiceAccount（轮换 UID）。TokenRequest 签发的 JWT 在 JWT 里携带被签发时的 SA UID，API server 校验时 UID 不匹配即拒绝，因此轮换就是即时吊销。代价是暂停变成不可逆的**凭据**操作：`resume` 会恢复 RBAC 绑定，但暂停期间被吊销的旧令牌不会复活，必须重新签发（`access kubeconfig` / `platform kubeconfig`）。轮换失败时命令以非零退出码结束，并明确说明「账户已暂停、绑定已移除，但旧令牌可能仍可认证」以及重试方式（`access revoke` / `platform revoke`）。
+- 签发默认寿命为 8h（`DefaultTokenDuration`），单次签发上限仍为 30d（`DefaultMaxTokenTTL`）。在「已签发的 JWT 只能靠轮换 UID 主动收回」的前提下，TTL 就是一次未被察觉的泄露的暴露时长上界，所以默认取一个工作日的长度；需要更长会话时显式传 `--duration`（并接受相应暴露窗口；`access create` 的 `--ttl` 是账户有效期，不是令牌寿命）。
+- 轮换会保留 `subject`、`description`、`suspended`、`access-frozen`、`expires-at` 与审计注解 `last-issued-at`/`last-issued-by`/`last-expires-at`：吊销不得抹掉「上一枚凭据何时、由谁签发、原本有效到何时」这条定损证据（`access list`/`platform list` 的 `LAST-ISSUED` 列在吊销后仍可见）。
+- 已知残余：撤销只覆盖上述路径。① **冻结**（Workspace 到期/暂停触发的 `access-frozen`）刻意不含轮换：冻结必须可逆（延长 `expiresAt` 即恢复原样），而轮换是破坏性的，两者语义冲突。冻结期间旧 token 仍能通过认证，但已无 RBAC 授权（RoleBinding 的 `subjects` 被清空），直到自身 TTL 到期——默认 8h 是该窗口的上界。② 签发时既不带 `BoundObjectRef` 也不带 `Audiences`：把 token 绑定到该 SA 自身与轮换 UID 等价（不增加任何能力），而写入 apiserver 未启用的 audience 会让认证直接失败，故不采用。③ 到期回收路径（`revokeExpiredTier2ServiceAccounts`）直接删除 ServiceAccount，UID 随之消失，等效即时吊销。④ 租户 SA 的事件不进平台 SA 事件过滤器（`platformSAPredicate` 仅匹配 `workspace-managers` 下的 platform SA），因此租户侧的暂停/恢复不触发控制器收敛，重授权一律由 `pkg/access` 在 `Grant`/`CreateToken` 处拒绝。
 - 卸载 Helm Release（或同时关闭 `identity.enabled`、`rbac.externalAccessRoles.enabled`、`rbac.platformClient.enabled`）会删除 Helm 托管的身份命名空间及其中的全部 SA；如需跨卸载保留，请预建命名空间并设置 `identity.createNamespaces=false`。

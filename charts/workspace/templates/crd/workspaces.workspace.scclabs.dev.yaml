@@ -68,9 +68,13 @@ spec:
                 description: |-
                   adoptExistingNamespace explicitly permits adopting a pre-existing Namespace
                   that does not carry workspace.scclabs.dev/name. Adopted namespaces preserve
-                  their existing default ServiceAccount and PodSecurity labels, and are always
-                  retained when the Workspace is deleted (regardless of deletionPolicy).
-                  Immutable once set.
+                  their existing default ServiceAccount and any PodSecurity level they already
+                  declare, and are always retained when the Workspace is deleted (regardless of
+                  deletionPolicy). Adoption is not a security exemption: unless
+                  spec.enforceSecurityPolicy=false is set, an adopted Namespace gets the
+                  workspace.scclabs.dev/security-policy=enforce label that binds the tenant
+                  admission policies, and every PodSecurity level it does not declare itself —
+                  so it cannot end up without an enforce level. Immutable once set.
                 type: boolean
               compute:
                 description: |-
@@ -362,7 +366,12 @@ spec:
               enforceSecurityPolicy:
                 description: |-
                   enforceSecurityPolicy controls whether workspace.scclabs.dev/security-policy=enforce
-                  is applied to this namespace. Nil defaults to true for managed workspaces and false for adopted namespaces.
+                  is applied to this namespace, which binds the tenant admission policies; it also
+                  gates projection of the platform PodSecurity levels onto an adopted namespace
+                  that does not declare them itself. Nil defaults to true, for managed
+                  and adopted namespaces alike; setting it to false is the explicit, cluster-admin
+                  only opt-out for a brownfield namespace that cannot yet meet the tenant admission
+                  policies.
                 type: boolean
               expiresAt:
                 description: |-

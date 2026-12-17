@@ -1,7 +1,10 @@
 {{- $rbac := .Values.rbac | default dict }}
 {{- $ext := $rbac.externalAccessRoles | default dict }}
 {{- if $ext.enabled }}
-{{- $allowMemberExec := true }}
+# Interactive access is denied unless explicitly enabled: the fallback below matches
+# the (closed) workspace-edit default, so an unwritten or null rbac.allowMemberPodExec
+# cannot re-open pods/exec for either role.
+{{- $allowMemberExec := false }}
 {{- if and (hasKey $rbac "allowMemberPodExec") (not (kindIs "invalid" $rbac.allowMemberPodExec)) }}
 {{-   $allowMemberExec = $rbac.allowMemberPodExec }}
 {{- end }}
@@ -28,7 +31,8 @@ aggregationRule:
 ---
 # Core Kubernetes and Workspace rules aggregated into workspace-external-runner.
 # Permits tenant workloads (and optionally interactive pods/exec, pods/attach,
-# pods/portforward when rbac.allowRunnerPodExec is true) while omitting DaemonSets,
+# pods/portforward when rbac.allowRunnerPodExec is true, which is off by default)
+# while omitting DaemonSets,
 # pods/binding, pods/ephemeralcontainers, Namespace/Quota/NetworkPolicy/Kueue
 # writes, and Multus/CNI/IPAM CRDs.
 apiVersion: rbac.authorization.k8s.io/v1

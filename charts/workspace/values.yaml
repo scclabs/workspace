@@ -274,12 +274,16 @@ rbac:
     enabled: false
 
   ## Allow project-member-edit (workspace-edit) to open interactive pods/exec,
-  ## pods/attach, and pods/portforward sessions. Set false in shared multi-user
-  ## namespaces where interactive shell/tunnel access should go through SSH.
-  allowMemberPodExec: true
+  ## pods/attach, and pods/portforward sessions. Defaults to false: interactive
+  ## access reaches every Pod in the namespace, including platform-injected sidecars
+  ## and other tenants' processes, so it must be an explicit per-cluster decision.
+  ## Set true in single-tenant namespaces where interactive shell/tunnel access is
+  ## intended; shared multi-user namespaces should route it through SSH instead.
+  allowMemberPodExec: false
 
   ## Allow workspace-external-runner to open interactive pods/exec, pods/attach,
-  ## and pods/portforward sessions. Defaults to rbac.allowMemberPodExec when null.
+  ## and pods/portforward sessions. Defaults to rbac.allowMemberPodExec when null,
+  ## so Tier 2 runner kubeconfigs inherit the (now closed) member default.
   allowRunnerPodExec: null
 
   ## Static ClusterRoles for external kubeconfig users (workspace-external-runner
