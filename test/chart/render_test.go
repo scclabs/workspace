@@ -2601,6 +2601,47 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 		}
 	})
 
+	t.Run("isolation-ratchet-expression-exact", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
+		adopt := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-adopt-scope-policy")
+		if adopt == nil {
+			t.Fatal("expected adopt-scope-policy")
+		}
+		validations, _, err := unstructured.NestedSlice(adopt.Object, "spec", "validations")
+		if err != nil {
+			t.Fatalf("read spec.validations: %v", err)
+		}
+		var expr, reason, message string
+		for _, raw := range validations {
+			v, _ := raw.(map[string]any)
+			msg, _ := v["message"].(string)
+			if !strings.Contains(msg, "spec.network.isolateCrossWorkspace") {
+				continue
+			}
+			expr, _ = v["expression"].(string)
+			reason, _ = v["reason"].(string)
+			message = msg
+		}
+		if expr == "" {
+			t.Fatal("adopt-scope-policy has no validation guarding spec.network.isolateCrossWorkspace")
+		}
+		// Pin the whole expression: presence-only substring checks survive the removal of the
+		// CREATE short-circuit or of either has() guard, which are exactly the regressions that
+		// would turn the ratchet back into a downgrade path.
+		const wantExpr = `request.operation == 'CREATE' || ` +
+			`!(has(object.spec.network) && has(object.spec.network.isolateCrossWorkspace) && object.spec.network.isolateCrossWorkspace == false) || ` +
+			`(has(oldObject.spec.network) && has(oldObject.spec.network.isolateCrossWorkspace) && oldObject.spec.network.isolateCrossWorkspace == false)`
+		if got := strings.Join(strings.Fields(expr), " "); got != wantExpr {
+			t.Errorf("isolation ratchet expression = %q, want %q", got, wantExpr)
+		}
+		if reason != "Forbidden" {
+			t.Errorf("isolation ratchet reason = %q, want Forbidden", reason)
+		}
+		if !strings.Contains(message, "cluster administrator") {
+			t.Errorf("isolation ratchet message should name the cluster-administrator escape, got %q", message)
+		}
+	})
+
 	t.Run("sec04-07-registry-and-exempt-suffixes-platform-config", func(t *testing.T) {
 		objs, raw := renderChart(t, "workspace-system",
 			"--set", "registry.enabled=true",
