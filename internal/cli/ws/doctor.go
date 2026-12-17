@@ -437,6 +437,8 @@ func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *
 		return
 	}
 
+	checkImagePolicyPosture(policies.Items, report)
+
 	bindings, bErr := adm.ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{LabelSelector: workspaceAppLabelSelector})
 	if bErr != nil {
 		if apierrors.IsForbidden(bErr) {
@@ -484,6 +486,57 @@ func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *
 	report.add("validating-admission-policies", SeverityPass,
 		fmt.Sprintf("%d workspace ValidatingAdmissionPolicy(ies) active and bound (%d binding(s))",
 			len(policies.Items), len(bindings.Items)), "")
+}
+
+// imagePolicyTagHygieneFragment is the only place the chart's validation
+// expressions name the tag they reject, so its presence distinguishes a policy
+// that enforces tag hygiene from one that carries only the registry allowlist.
+const imagePolicyTagHygieneFragment = ":latest"
+
+// checkImagePolicyPosture reports whether container image tag hygiene is enforced.
+// Tag hygiene is the one image-policy control that is on by default, so an install
+// that turned it off — or that kept only the registry allowlist — accepts the
+// :latest and untagged images the chart's default rejects, and an operator must be
+// able to see that from the cluster rather than from the values file.
+func checkImagePolicyPosture(policies []admissionregistrationv1.ValidatingAdmissionPolicy, report *DoctorReport) {
+	var hygiene, allowlistOnly []string
+	for i := range policies {
+		p := &policies[i]
+		if !strings.HasSuffix(p.Name, "-image-policy") {
+			continue
+		}
+		if imagePolicyEnforcesTagHygiene(p) {
+			hygiene = append(hygiene, p.Name)
+			continue
+		}
+		allowlistOnly = append(allowlistOnly, p.Name)
+	}
+	slices.Sort(hygiene)
+	slices.Sort(allowlistOnly)
+
+	switch {
+	case len(hygiene) > 0 && len(allowlistOnly) == 0:
+		report.add("image-policy", SeverityPass,
+			fmt.Sprintf("container image tag hygiene enforced by %s", strings.Join(hygiene, ", ")), "")
+	case len(allowlistOnly) > 0:
+		report.add("image-policy", SeverityWarn,
+			fmt.Sprintf("image policy %s enforces an allowlist but accepts :latest and untagged images",
+				strings.Join(allowlistOnly, ", ")),
+			"Set admissionPolicy.imagePolicy.forbidLatestTag=true in Helm and re-apply the chart")
+	default:
+		report.add("image-policy", SeverityWarn,
+			"container image tag hygiene is not enforced (no workspace image policy found)",
+			"Enable admissionPolicy.imagePolicy.enabled=true in Helm (on by default) to reject :latest and untagged images; admissionPolicy.imagePolicy.actions can start at [Warn, Audit] while tenants migrate")
+	}
+}
+
+func imagePolicyEnforcesTagHygiene(p *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+	for i := range p.Spec.Validations {
+		if strings.Contains(p.Spec.Validations[i].Expression, imagePolicyTagHygieneFragment) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) checkManagerPods(ctx context.Context, report *DoctorReport) []corev1.Pod {
