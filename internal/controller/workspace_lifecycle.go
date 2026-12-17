@@ -49,6 +49,13 @@ func (r *WorkspaceReconciler) now() time.Time {
 const (
 	expiredStageSuspended        = "suspended"
 	expiredStageRetentionExpired = "retention_expired"
+
+	// podSecurityLabelPrefix is the Pod Security Admission label namespace; the three keys below it
+	// are the levels the operator projects for managed Namespaces and fills in for adopted ones.
+	podSecurityLabelPrefix  = "pod-security.kubernetes.io/"
+	podSecurityLabelEnforce = podSecurityLabelPrefix + "enforce"
+	podSecurityLabelAudit   = podSecurityLabelPrefix + "audit"
+	podSecurityLabelWarn    = podSecurityLabelPrefix + "warn"
 )
 
 func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool, time.Duration) {
@@ -224,7 +231,7 @@ func isForbiddenNamespaceMetadataKey(key string, cfg *platform.Config) bool {
 	}
 	if strings.HasPrefix(k, "workspace.scclabs.dev/") ||
 		strings.Contains(k, ".workspace.scclabs.dev/") ||
-		strings.HasPrefix(k, "pod-security.kubernetes.io/") ||
+		strings.HasPrefix(k, podSecurityLabelPrefix) ||
 		strings.HasPrefix(k, "kubernetes.io/") ||
 		strings.Contains(k, ".kubernetes.io/") ||
 		strings.HasPrefix(k, "k8s.io/") ||
@@ -249,14 +256,18 @@ func trashRetentionValue(ws *v1.Workspace, cfg *platform.Config) string {
 	return cfg.Storage.DefaultTrashRetention
 }
 
+// effectiveInstanceTypePolicy projects the InstanceType policy onto the workspace
+// namespace label the security VAPs read. Only an explicit platform-level
+// Optional opts out of the catalog; a missing platform config fails closed to
+// Strict rather than defaulting the isolation off.
 func effectiveInstanceTypePolicy(ws *v1.Workspace, cfg *platform.Config) v1.InstanceTypePolicy {
 	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.InstanceTypePolicy != "" {
 		return ws.Spec.Compute.InstanceTypePolicy
 	}
-	if cfg != nil && cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyStrict) {
-		return v1.InstanceTypePolicyStrict
+	if cfg != nil && cfg.InstanceTypes.DefaultPolicy == string(v1.InstanceTypePolicyOptional) {
+		return v1.InstanceTypePolicyOptional
 	}
-	return v1.InstanceTypePolicyOptional
+	return v1.InstanceTypePolicyStrict
 }
 
 var workspaceConditionalNamespaceLabels = []string{
@@ -342,7 +353,7 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 		return nil, false, false, err
 	}
 
-	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared)
+	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared, existing)
 	desired := &corev1.Namespace{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: kindNamespace},
 		ObjectMeta: metav1.ObjectMeta{
@@ -391,29 +402,55 @@ func mergedAppliedNamespace(existing, desired *corev1.Namespace) *corev1.Namespa
 }
 
 func resolveWorkspaceEgressProxyProfile(ws *v1.Workspace, cfg *platform.Config) string {
-	if ws == nil || ws.Spec.Network == nil || ws.Spec.Network.InjectProxy == nil || !*ws.Spec.Network.InjectProxy {
+	netIn := ws.EffectiveNetwork()
+	if netIn.InjectProxy == nil || !*netIn.InjectProxy {
 		return ""
 	}
 	var profilesCatalog map[string]platform.EgressProfile
 	if cfg != nil {
 		profilesCatalog = cfg.Network.EgressProfiles
 	}
-	res := resolveEgressProfiles(*ws.Spec.Network, profilesCatalog)
+	res := resolveEgressProfiles(netIn, profilesCatalog)
 	if len(res.Unknown) > 0 {
 		return ""
 	}
 	return res.ProxyProfile
 }
 
-func applyPodSecurityLabels(labels map[string]string, ps platform.PodSecurityConfig) {
+// podSecurityLabelValues is the set of Pod Security Admission levels the platform configures.
+// Only these keys declare a level; any other key under podSecurityLabelPrefix is unrelated.
+func podSecurityLabelValues(ps platform.PodSecurityConfig) map[string]string {
+	values := map[string]string{}
 	if ps.Enforce != "" {
-		labels["pod-security.kubernetes.io/enforce"] = ps.Enforce
+		values[podSecurityLabelEnforce] = ps.Enforce
 	}
 	if ps.Audit != "" {
-		labels["pod-security.kubernetes.io/audit"] = ps.Audit
+		values[podSecurityLabelAudit] = ps.Audit
 	}
 	if ps.Warn != "" {
-		labels["pod-security.kubernetes.io/warn"] = ps.Warn
+		values[podSecurityLabelWarn] = ps.Warn
+	}
+	return values
+}
+
+// applyPodSecurityLabels projects every configured level onto a Namespace the operator manages.
+func applyPodSecurityLabels(labels map[string]string, ps platform.PodSecurityConfig) {
+	maps.Copy(labels, podSecurityLabelValues(ps))
+}
+
+// projectPodSecurityLabels fills in the configured levels an adopted Namespace does not declare
+// itself, so that adoption can never leave it without an `enforce` level — a namespace that
+// declares only an advisory level, or an unrelated key under the same prefix, is not a namespace
+// that opted out of enforcement. A level the namespace does declare is left verbatim, even a looser
+// one: that declaration belongs to whoever created the Namespace, and adoption does not rewrite it.
+func projectPodSecurityLabels(labels map[string]string, ps platform.PodSecurityConfig, ns *corev1.Namespace) {
+	for key, value := range podSecurityLabelValues(ps) {
+		if ns != nil {
+			if _, declared := ns.Labels[key]; declared {
+				continue
+			}
+		}
+		labels[key] = value
 	}
 }
 
@@ -441,7 +478,7 @@ func boolOrDefault(p *bool, def bool) bool {
 }
 
 func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
-	ws *v1.Workspace, cfg *platform.Config, adopted, hadShared bool,
+	ws *v1.Workspace, cfg *platform.Config, adopted, hadShared bool, existing *corev1.Namespace,
 ) (map[string]string, map[string]string) {
 	labels := map[string]string{}
 	annotations := map[string]string{}
@@ -453,10 +490,15 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 		instanceTypePolicy = v1.InstanceTypePolicyOptional
 	}
 	labels[naming.LabelInstanceTypePolicy] = string(instanceTypePolicy)
-	if ws.Spec.Network != nil && (ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace) {
+	if r.networkIsolationDesired(ws, cfg) {
 		labels[naming.LabelNetworkIsolated] = valueTrue
 	}
-	enforceSec := boolOrDefault(ws.Spec.EnforceSecurityPolicy, !adopted)
+	// Adoption is not a relaxation: a pre-existing Namespace is projected onto the same tenant
+	// admission layers as a managed one, so adopting a "legacy" Namespace cannot silently drop
+	// the zero-trust VAPs bound by workspace.scclabs.dev/security-policy. The relaxation is
+	// opt-in per Workspace (spec.enforceSecurityPolicy=false, cluster-admin only) and the
+	// webhook-mutate label follows the same decision.
+	enforceSec := boolOrDefault(ws.Spec.EnforceSecurityPolicy, true)
 	if enforceSec {
 		labels[naming.LabelSecurityPolicy] = naming.SecurityPolicyEnforce
 	}
@@ -481,8 +523,15 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 			labels[naming.LabelKueueManaged] = valueTrue
 		}
 	}
-	if !adopted {
+	// Pod Security Admission follows the same rule as the VAP layer: a managed Namespace always
+	// carries the platform level, an adopted one gets every level it does not declare itself, and
+	// the explicit opt-out above projects none of them — an opt-out must not re-tighten a
+	// brownfield Namespace behind its owner's back.
+	switch {
+	case !adopted:
 		applyPodSecurityLabels(labels, cfg.PodSecurity)
+	case enforceSec:
+		projectPodSecurityLabels(labels, cfg.PodSecurity, existing)
 	}
 	if tr := trashRetentionValue(ws, cfg); tr != "" {
 		annotations[naming.AnnotationTrashRetention] = tr
@@ -550,7 +599,7 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		return nil
 	}
 	if retainPolicy {
-		if err := r.finalizeRetainedWorkspace(ctx, ws, ns, cur, nsOwned); err != nil {
+		if err := r.finalizeRetainedWorkspace(ctx, ws, ns, cur, nsOwned, cfg); err != nil {
 			return err
 		}
 		log.Info("Retained Workspace Namespace with existing network and quota policies", "namespace", ns)
@@ -581,9 +630,11 @@ func (r *WorkspaceReconciler) finalizeAdoptedWorkspace(
 }
 
 func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
-	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool,
+	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool, cfg *platform.Config,
 ) error {
-	keepNetwork := ws.Spec.Network != nil
+	// The retained Namespace keeps its isolation label whenever isolation is in effect for ws,
+	// including the platform-default isolation projected for an omitted spec.network.
+	keepNetwork := r.networkIsolationDesired(ws, cfg)
 	if nsOwned {
 		if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
 			return err
@@ -646,7 +697,7 @@ func (r *WorkspaceReconciler) reconcileCoreStages(
 	var stageRes reconcileStageResult
 	var err error
 	if prev != nil && (prev.dirtyStages&stageNetwork) == 0 && prev.lastNetReady && prev.digests.network == digests.network &&
-		(ws.Spec.Network == nil || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNetwork)) {
+		(r.networkStageProjectsNothing(ws, cfg) || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNetwork)) {
 		stageRes.netReady = prev.lastNetReady
 		stageRes.proxyProfile = prev.lastProxyProf
 	} else {

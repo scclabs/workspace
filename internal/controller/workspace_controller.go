@@ -453,6 +453,12 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 		hasCSIMasks = len(cfg.Storage.CSIConfigMasks) > 0
 		hasShared = len(cfg.SharedResources.ConfigMaps) > 0 || len(cfg.SharedResources.Secrets) > 0
 	}
+	// An omitted spec.network is reconciled as the platform-default isolation, so the network spec
+	// is hashed in its normalized form (nil and {} yield the same network-stage input). HasNet is
+	// still encoded below because the namespace stage can legitimately distinguish the two: the
+	// platform-default isolation is not projected for an omitted spec when the platform restores
+	// legacy omission handling or when this operator's network stage is off.
+	netSpec := ws.EffectiveNetwork()
 	return workspaceStageDigests{
 		namespace: hashStageInput(struct {
 			Meta          *v1.NamespaceMetadataSpec
@@ -487,26 +493,11 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 				}
 				return ""
 			}(),
-			Trash: ws.Spec.TrashRetention,
-			IsolateNet: func() *bool {
-				if ws.Spec.Network != nil {
-					return ws.Spec.Network.IsolateCrossWorkspace
-				}
-				return nil
-			}(),
-			HasNet: ws.Spec.Network != nil,
-			InjectProxy: func() *bool {
-				if ws.Spec.Network != nil {
-					return ws.Spec.Network.InjectProxy
-				}
-				return nil
-			}(),
-			Profiles: func() []string {
-				if ws.Spec.Network != nil {
-					return ws.Spec.Network.EgressProfiles
-				}
-				return nil
-			}(),
+			Trash:         ws.Spec.TrashRetention,
+			IsolateNet:    netSpec.IsolateCrossWorkspace,
+			HasNet:        ws.Spec.Network != nil,
+			InjectProxy:   netSpec.InjectProxy,
+			Profiles:      netSpec.EgressProfiles,
 			NetHash:       netHash,
 			PodSec:        psCfg,
 			DefITPolicy:   defaultITPolicy,
@@ -516,11 +507,11 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			ProtectedMeta: protectedMetaPrefixes,
 		}),
 		network: hashStageInput(struct {
-			Net        *v1.WorkspaceNetworkSpec
+			Net        v1.WorkspaceNetworkSpec
 			Adopt      bool
 			EnforceSec *bool
 			CfgHash    uint64
-		}{ws.Spec.Network, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, netHash}),
+		}{netSpec, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, netHash}),
 		quota: hashStageInput(struct {
 			Quota        *v1.WorkspaceQuota
 			StoragePools []string

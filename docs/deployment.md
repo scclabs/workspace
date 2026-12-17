@@ -106,8 +106,8 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `manager.resources` | `100m`/`128Mi` 请求，`1000m`/`512Mi` 限制 | 面向大规模集群的默认资源配置 |
 | `manager.nodeSelector` / `tolerations` / `affinity` / `priorityClassName` / `topologySpreadConstraints` / `strategy` / `pod` / `labels` / `annotations` | 空 | 常规 Pod 调度与标签字段 |
 | `rbac.helpers.enabled` | `false` | 额外安装 CRD 的 admin/editor/viewer 便捷角色 |
-| `rbac.allowMemberPodExec` | `true` | 控制 `project-member-edit` 是否授予 `pods/exec`、`pods/attach` 与 `pods/portforward` |
-| `rbac.allowRunnerPodExec` | `null`（继承 `rbac.allowMemberPodExec`） | 控制 `workspace-external-runner` 是否授予 `pods/exec`、`pods/attach` 与 `pods/portforward` |
+| `rbac.allowMemberPodExec` | `false` | 控制 `project-member-edit` 是否授予 `pods/exec`、`pods/attach` 与 `pods/portforward`（默认关闭，交互式访问按集群显式开启；未写或写 `null` 均为关闭） |
+| `rbac.allowRunnerPodExec` | `null`（继承 `rbac.allowMemberPodExec`，即默认关闭） | 控制 `workspace-external-runner` 是否授予 `pods/exec`、`pods/attach` 与 `pods/portforward` |
 | `rbac.externalAccessRoles.enabled` / `allowSecrets` | `true` / `false` | 安装聚合型外部 kubeconfig 角色 `workspace-external-runner`（默认不含 `secrets` 读写）与只读目录角色 `workspace-catalog-viewer` |
 | `rbac.platformClient.enabled` / `name` | `false` / `workspace-platform-client` | 为内部平台预创建静态 ServiceAccount（自动打标 `workspace.scclabs.dev/identity-tier: platform` 与 `app.kubernetes.io/managed-by: workspace`）及绑定 |
 | `identity.enabled` / `createNamespaces` | `true` / `true` | 安装分层身份基础设施（`workspace-accounts` / `workspace-managers` 命名空间与 Deny-All NetworkPolicy、静态平台角色与平台范围 VAP）；需卸载保留命名空间时设 `createNamespaces=false` |
@@ -159,7 +159,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `workspace-admin` | `project-member-admin` + `project-member-edit` | `workspace.scclabs.dev/aggregate-to-admin: "true"`、`aggregate-to-edit: "true"` | 项目维护者（含业务 `configmaps`/`secrets`/`services`/工作负载读写及全部已启用集成读写） |
 | `workspace-edit` | `project-member-edit` | `workspace.scclabs.dev/aggregate-to-edit: "true"` | 项目开发者（`pods`/`pvcs` 读写、可选 `pods/exec`/`attach`、`pods/portforward`、已启用集成读写及常规资源只读） |
 | `workspace-view` | `project-member-view` | `workspace.scclabs.dev/aggregate-to-view: "true"` | 只读排障视角（含常规负载与已启用集成只读，不含 `secrets`） |
-| `workspace-external-runner` | `workspace-external-runner-core` | `workspace.scclabs.dev/aggregate-to-external-runner: "true"` | 外部 kubeconfig 运行角色（默认不含 `secrets` 读写；交互式 exec/attach/portforward 受 `rbac.allowRunnerPodExec` 控制） |
+| `workspace-external-runner` | `workspace-external-runner-core` | `workspace.scclabs.dev/aggregate-to-external-runner: "true"` | 外部 kubeconfig 运行角色（默认不含 `secrets` 读写；交互式 exec/attach/portforward 默认关闭，受 `rbac.allowRunnerPodExec` 控制） |
 | `workspace-catalog-viewer` | `workspace-catalog-viewer-core` | `workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"` | 外部账号集群只读目录（`instancetypes`/`priorityclasses`/`storageclasses`，开启 `kubeflow` 时聚合 `clustertrainingruntimes`，开启 `devbox` 时聚合 `devboxtemplates`） |
 
 ## Manager 参数
@@ -250,7 +250,7 @@ gpu:
   vendorRules: []                 # 可选：多厂商加速卡隔离与 RuntimeClass 映射规则（字段：resourcePrefix/migResourcePrefix/runtimeClassName/voidIsolationEnvs/forbiddenEnvKeys）
   allowMIGInstanceTypes: false    # 可选：允许 Webhook 依据管理员预置 MIG InstanceType 注入 nvidia.com/mig-* 并签发 mig-granted 印章
 instanceTypes:
-  defaultPolicy: Optional         # Optional（默认）| Strict
+  defaultPolicy: Strict           # Strict（默认，实例规格强制）| Optional（显式退出，允许原生 resources）
   reserved:
     cpu: "2"                      # 自动切片时每节点预留
     memory: 16Gi
@@ -271,6 +271,7 @@ instanceTypes:
     defaultMemory: 1Gi
 network:
   engine: auto                    # 可选：auto（默认）| kubernetes | cilium | dual（Cilium 存在时避免裸 0.0.0.0/0 抵消 world 隔离）
+  omitSpecPolicy: isolate         # 可选：isolate（默认）| disabled。spec.network 缺省时按空 network{} 处理（默认隔离 + 封禁 defaultEgressDenyCIDRs）；disabled 为遗留行为——缺省即不投影任何网络资源，会一并移除跨 Workspace 隔离与云主机 IMDS 封禁
   dnsNamespace: kube-system
   globalIngressAllowNamespaces: [] # 可选：全局放行入站访问租户 Pod 的平台命名空间列表（不赋予租户出站权限）
   reservedNamespaces: []          # 可选：额外禁止 Workspace 操作的保留命名空间列表

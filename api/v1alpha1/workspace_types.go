@@ -236,7 +236,7 @@ type WorkspaceComputeSpec struct {
 	DefaultInstanceType string `json:"defaultInstanceType,omitempty"`
 	// instanceTypePolicy controls whether workloads in this workspace must resolve an
 	// InstanceType ("Strict") or may declare native Kubernetes resources ("Optional").
-	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Optional").
+	// Empty inherits platform config instanceTypes.defaultPolicy (which defaults to "Strict").
 	// +optional
 	InstanceTypePolicy InstanceTypePolicy `json:"instanceTypePolicy,omitempty"`
 	// fairSharingWeight optionally sets the Kueue FairSharing weight for this workspace's
@@ -352,6 +352,21 @@ type WorkspaceNetworkSpec struct {
 	// +kubebuilder:validation:Enum=Shared;Dedicated
 	// +optional
 	GatewayAccessMode string `json:"gatewayAccessMode,omitempty"`
+}
+
+// EffectiveEgressMode returns the egress mode the reconcilers enforce: the declared mode, or
+// EgressModeAllowAll when omitted (see WorkspaceNetworkSpec.EgressMode).
+func (n WorkspaceNetworkSpec) EffectiveEgressMode() EgressMode {
+	if n.EgressMode != "" {
+		return n.EgressMode
+	}
+	return EgressModeAllowAll
+}
+
+// IsolatesCrossWorkspace reports whether east-west isolation is enabled, treating an omitted
+// isolateCrossWorkspace as true.
+func (n WorkspaceNetworkSpec) IsolatesCrossWorkspace() bool {
+	return n.IsolateCrossWorkspace == nil || *n.IsolateCrossWorkspace
 }
 
 // DeletionPolicy decides what happens to workspace data when the Workspace is deleted.
@@ -581,9 +596,13 @@ type WorkspaceSpec struct {
 	Namespace string `json:"namespace,omitempty"`
 	// adoptExistingNamespace explicitly permits adopting a pre-existing Namespace
 	// that does not carry workspace.scclabs.dev/name. Adopted namespaces preserve
-	// their existing default ServiceAccount and PodSecurity labels, and are always
-	// retained when the Workspace is deleted (regardless of deletionPolicy).
-	// Immutable once set.
+	// their existing default ServiceAccount and any PodSecurity level they already
+	// declare, and are always retained when the Workspace is deleted (regardless of
+	// deletionPolicy). Adoption is not a security exemption: unless
+	// spec.enforceSecurityPolicy=false is set, an adopted Namespace gets the
+	// workspace.scclabs.dev/security-policy=enforce label that binds the tenant
+	// admission policies, and every PodSecurity level it does not declare itself —
+	// so it cannot end up without an enforce level. Immutable once set.
 	// +optional
 	AdoptExistingNamespace bool `json:"adoptExistingNamespace,omitempty"`
 	// suspend freezes workloads in the workspace (pods=0 in ResourceQuota and stopPolicy
@@ -623,7 +642,9 @@ type WorkspaceSpec struct {
 	// +optional
 	Compute *WorkspaceComputeSpec `json:"compute,omitempty"`
 	// network optionally configures isolation, egress, and gateway access.
-	// Nil disables network policy projection for this workspace.
+	// Omitted projects the platform-default isolation (east-west isolation plus the platform
+	// egress deny CIDRs). Omission only projects no NetworkPolicy at all when platform config
+	// sets network.omitSpecPolicy=disabled (legacy behaviour).
 	// +optional
 	Network *WorkspaceNetworkSpec `json:"network,omitempty"`
 	// registry optionally configures Harbor project lifecycle, policies, and
@@ -635,7 +656,12 @@ type WorkspaceSpec struct {
 	// +optional
 	SyncSharedResources *bool `json:"syncSharedResources,omitempty"`
 	// enforceSecurityPolicy controls whether workspace.scclabs.dev/security-policy=enforce
-	// is applied to this namespace. Nil defaults to true for managed workspaces and false for adopted namespaces.
+	// is applied to this namespace, which binds the tenant admission policies; it also
+	// gates projection of the platform PodSecurity levels onto an adopted namespace
+	// that does not declare them itself. Nil defaults to true, for managed
+	// and adopted namespaces alike; setting it to false is the explicit, cluster-admin
+	// only opt-out for a brownfield namespace that cannot yet meet the tenant admission
+	// policies.
 	// +optional
 	EnforceSecurityPolicy *bool `json:"enforceSecurityPolicy,omitempty"`
 	// trashRetention is how long deleted volumes are kept before they are
@@ -749,6 +775,18 @@ type Workspace struct {
 	// status defines the observed state of Workspace
 	// +optional
 	Status WorkspaceStatus `json:"status,omitzero"`
+}
+
+// EffectiveNetwork returns the network spec this Workspace is reconciled with: an omitted
+// spec.network is normalized to the empty spec, meaning platform-default isolation (east-west
+// isolation on plus the platform egress deny CIDRs) rather than "no network policy at all".
+// Whether an omitted spec.network really projects nothing is a platform decision
+// (platform config network.omitSpecPolicy=disabled).
+func (w *Workspace) EffectiveNetwork() WorkspaceNetworkSpec {
+	if w == nil || w.Spec.Network == nil {
+		return WorkspaceNetworkSpec{}
+	}
+	return *w.Spec.Network
 }
 
 // +kubebuilder:object:root=true

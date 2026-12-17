@@ -60,7 +60,7 @@ rules:
   - get
   - list
   - watch
-{{- if ne $rbac.allowMemberPodExec false }}
+{{- if $rbac.allowMemberPodExec }}
 - apiGroups:
   - ""
   resources:

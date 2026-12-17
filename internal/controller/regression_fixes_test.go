@@ -123,6 +123,7 @@ lifecycle:
 		WithScheme(s).
 		WithStatusSubresource(&v1.Workspace{}).
 		WithObjects(cfgCM, ws).
+		WithInterceptorFuncs(newUpsertNetworkPolicyInterceptor()).
 		Build()
 
 	r := &WorkspaceReconciler{
@@ -200,6 +201,7 @@ func TestS2AndB7NamespaceLabelsAndObservedGeneration(t *testing.T) {
 		WithScheme(s).
 		WithStatusSubresource(&v1.Workspace{}).
 		WithObjects(cfgCM, ws).
+		WithInterceptorFuncs(newUpsertNetworkPolicyInterceptor()).
 		Build()
 
 	r := &WorkspaceReconciler{
@@ -427,6 +429,7 @@ func TestB3AndR2HorizontalSharding(t *testing.T) {
 		WithScheme(s).
 		WithStatusSubresource(&v1.Workspace{}).
 		WithObjects(cfgCM, node, ws).
+		WithInterceptorFuncs(newUpsertNetworkPolicyInterceptor()).
 		Build()
 
 	shardID := ShardOrdinal(ws.Name, 4)
@@ -635,6 +638,7 @@ func TestB11FreezeUnfreezeAndPinnedNamespace(t *testing.T) {
 		WithScheme(s).
 		WithStatusSubresource(&v1.Workspace{}).
 		WithObjects(cfgCM, ws, sa, rb).
+		WithInterceptorFuncs(newUpsertNetworkPolicyInterceptor()).
 		Build()
 
 	r := &WorkspaceReconciler{

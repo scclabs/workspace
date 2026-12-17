@@ -43,8 +43,12 @@ import (
 const (
 	// MinTokenDuration is the minimum TokenRequest expiration allowed by kube-apiserver (600s).
 	MinTokenDuration = 10 * time.Minute
-	// DefaultTokenDuration is the default requested lifetime for issued kubeconfigs.
-	DefaultTokenDuration = 24 * time.Hour
+	// DefaultTokenDuration is the default requested lifetime for issued kubeconfigs. A JWT
+	// that has left the cluster can only be invalidated by rotating the ServiceAccount UID
+	// (see SuspendAccess/SuspendPlatform/RevokeAccess), so the TTL is the bound on how long a
+	// leaked credential stays usable when nobody notices the leak. 8h covers a working day,
+	// which is the longest span an operator can plausibly keep a session without re-issuing.
+	DefaultTokenDuration = 8 * time.Hour
 	// DefaultExecDuration is the default short-lived token lifetime for access exec.
 	DefaultExecDuration = 15 * time.Minute
 	// MaxExecDuration caps ephemeral access exec token lifetimes (SEC-17).
@@ -329,18 +333,40 @@ func (s *Service) rotateServiceAccountUID(ctx context.Context, ns, saName string
 	})
 }
 
-func (s *Service) renderTokenKubeconfig(saName, contextNS, token string) ([]byte, error) {
+// preflightIssuanceTLS verifies that the source kubeconfig's TLS posture permits issuing an
+// artifact at all. Callers run it before minting a token so that a refused issuance never
+// leaves a live TokenRequest behind.
+func (s *Service) preflightIssuanceTLS(allowInsecure bool) error {
+	if s.Clients.EndpointErr != nil {
+		return s.Clients.EndpointErr
+	}
+	_, err := resolveArtifactTLSVerification(s.Clients.Endpoint, allowInsecure)
+	return err
+}
+
+// renderTokenKubeconfig is the single funnel for every issued kubeconfig, so the TLS
+// posture of the source kubeconfig is enforced identically for platform and tenant
+// issuance as well as for ephemeral exec.
+func (s *Service) renderTokenKubeconfig(saName, contextNS, token string, allowInsecure bool) ([]byte, error) {
 	if s.Clients.EndpointErr != nil {
 		return nil, s.Clients.EndpointErr
 	}
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("apiserver returned empty token for %s", saName)
 	}
+	insecure, err := resolveArtifactTLSVerification(s.Clients.Endpoint, allowInsecure)
+	if err != nil {
+		return nil, err
+	}
+	if insecure {
+		_, _ = fmt.Fprintf(s.errOut(), "Warning: --insecure-skip-tls-verify was given, so this kubeconfig does not verify the API server certificate of %s; a bearer token sent over it can be intercepted by anyone on the network path\n",
+			endpointLabel(s.Clients.Endpoint))
+	}
 	userName := saName
 	if s.Clients.Endpoint.ClusterName != "" {
 		userName = fmt.Sprintf("%s@%s", saName, s.Clients.Endpoint.ClusterName)
 	}
-	return RenderKubeconfig(s.Clients.Endpoint, userName, contextNS, token)
+	return RenderKubeconfig(s.Clients.Endpoint, userName, contextNS, token, insecure)
 }
 
 func (s *Service) recordAuditBestEffort(ctx context.Context, saNS, saName string, expiresAt time.Time) {

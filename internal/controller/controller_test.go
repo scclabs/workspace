@@ -276,4 +276,40 @@ var _ = Describe("workspace operator", Ordered, func() {
 		Expect(get(nsObj, "", ns)()).To(Succeed())
 		Expect(nsObj.DeletionTimestamp.IsZero()).To(BeFalse())
 	})
+
+	// F2: omitting spec.network must not silently leave the workspace namespace without any
+	// NetworkPolicy. An omitted field now behaves like `network: {}`: east-west isolation on,
+	// platform egress deny defaults (IMDS, intranet) applied.
+	It("projects platform default isolation when spec.network is omitted", func() {
+		ws := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "omitnet"}}
+		Expect(k8sClient.Create(ctx, ws)).To(Succeed())
+		DeferCleanup(func() {
+			cur := &v1.Workspace{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ws), cur); err == nil {
+				cur.Spec.DeletionPolicy = v1.DeletionDelete
+				_ = k8sClient.Update(ctx, cur)
+				_ = k8sClient.Delete(ctx, cur)
+			}
+		})
+
+		Eventually(func(g Gomega) {
+			np := &networkingv1.NetworkPolicy{}
+			g.Expect(get(np, "omitnet", naming.NamespaceNetworkPolicyName)()).To(Succeed())
+			g.Expect(np.Spec.PolicyTypes).To(ConsistOf(networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress))
+			// Platform default egress deny (cloud metadata) must be enforced, i.e. carried as an
+			// Except entry on a deny-everything peer and never as a reachable allow peer.
+			inExcept, allowPeer := imdsDenyShape(np)
+			g.Expect(inExcept).To(BeTrue(), "IMDS not denied via IPBlock.Except; egress=%+v", np.Spec.Egress)
+			g.Expect(allowPeer).To(BeFalse(), "IMDS projected as an allow peer; egress=%+v", np.Spec.Egress)
+			// East-west isolation: no allow-all ingress rule may be projected.
+			g.Expect(np.Spec.Ingress).NotTo(BeEmpty())
+			for _, rule := range np.Spec.Ingress {
+				g.Expect(rule.From).NotTo(BeEmpty())
+			}
+			// The namespace must advertise the isolation the operator now enforces.
+			nsObj := &corev1.Namespace{}
+			g.Expect(get(nsObj, "", "omitnet")()).To(Succeed())
+			g.Expect(nsObj.Labels[naming.LabelNetworkIsolated]).To(Equal(valueTrue))
+		}, timeout, interval).Should(Succeed())
+	})
 })

@@ -1277,11 +1277,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 			t.Fatal("expected ClusterRole/project-member-edit")
 		} else {
 			raw, _ := editCR.MarshalJSON()
-			s := string(raw)
-			for _, want := range []string{"pods/exec", "pods/attach", "pods/portforward"} {
-				if !strings.Contains(s, want) {
-					t.Errorf("default project-member-edit missing %q", want)
-				}
+			if s := string(raw); strings.Contains(s, "pods/exec") || strings.Contains(s, "pods/attach") || strings.Contains(s, "pods/portforward") {
+				t.Errorf("default project-member-edit must not grant pods/exec, pods/attach, or pods/portforward (SEC-15), got %s", s)
 			}
 		}
 		qVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy")
@@ -2472,6 +2469,59 @@ func TestChartRBACCertsNetPolAndPriorityClasses(t *testing.T) {
 			}
 		}
 	})
+
+	// SEC-15 follow-up: interactive access must be denied unless the operator opts
+	// in. An unwritten (or explicitly null) value must not read as "allow", because
+	// that is exactly how a permissive default survives a hardened install.
+	t.Run("s19-interactive-pod-exec-defaults-to-deny", func(t *testing.T) {
+		interactive := []string{"pods/exec", "pods/attach", "pods/portforward"}
+
+		assertNoInteractive := func(t *testing.T, objs []*unstructured.Unstructured, role string) {
+			t.Helper()
+			cr := findObject(objs, "ClusterRole", "", role)
+			if cr == nil {
+				t.Fatalf("expected ClusterRole/%s", role)
+			}
+			for _, res := range interactive {
+				if got := roleVerbsForResource(t, cr, "", res); len(got) != 0 {
+					t.Errorf("%s must not grant %s by default, got verbs %v", role, res, got)
+				}
+			}
+		}
+
+		// Default install: fail closed for members and for the Tier 2 runner role.
+		defaultObjs, _ := renderChart(t, "workspace-system")
+		assertNoInteractive(t, defaultObjs, "project-member-edit")
+		assertNoInteractive(t, defaultObjs, "workspace-external-runner-core")
+
+		// Reuse-values / null-safety: an unwritten value must stay closed.
+		nullObjs, _ := renderChart(t, "workspace-system", "--set", "rbac.allowMemberPodExec=null")
+		assertNoInteractive(t, nullObjs, "project-member-edit")
+		assertNoInteractive(t, nullObjs, "workspace-external-runner-core")
+
+		// Explicit opt-in still grants interactive access, and the runner role
+		// inherits it until its own toggle closes it again.
+		optInObjs, _ := renderChart(t, "workspace-system", "--set", "rbac.allowMemberPodExec=true")
+		for _, role := range []string{"project-member-edit", "workspace-external-runner-core"} {
+			cr := findObject(optInObjs, "ClusterRole", "", role)
+			if cr == nil {
+				t.Fatalf("expected ClusterRole/%s", role)
+			}
+			for _, res := range interactive {
+				// roleVerbsForResource returns verbs sorted.
+				if got := roleVerbsForResource(t, cr, "", res); !slices.Equal(got, []string{"create", "get"}) {
+					t.Errorf("allowMemberPodExec=true must grant get/create on %s in %s, got %v", res, role, got)
+				}
+			}
+		}
+
+		runnerClosedObjs, _ := renderChart(t, "workspace-system",
+			"--set", "rbac.allowMemberPodExec=true",
+			"--set", "rbac.allowRunnerPodExec=false",
+		)
+		assertNoInteractive(t, runnerClosedObjs, "workspace-external-runner-core")
+	})
+
 }
 
 func TestChartModesAndDedicatedWebhookDeployment(t *testing.T) {
@@ -2598,6 +2648,111 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			if !strings.Contains(as, want) {
 				t.Errorf("adopt-scope-policy missing %q", want)
 			}
+		}
+	})
+
+	t.Run("isolation-ratchet-expression-exact", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
+		adopt := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-adopt-scope-policy")
+		if adopt == nil {
+			t.Fatal("expected adopt-scope-policy")
+		}
+		validations, _, err := unstructured.NestedSlice(adopt.Object, "spec", "validations")
+		if err != nil {
+			t.Fatalf("read spec.validations: %v", err)
+		}
+		var expr, reason, message string
+		for _, raw := range validations {
+			v, _ := raw.(map[string]any)
+			msg, _ := v["message"].(string)
+			if !strings.Contains(msg, "spec.network.isolateCrossWorkspace") {
+				continue
+			}
+			expr, _ = v["expression"].(string)
+			reason, _ = v["reason"].(string)
+			message = msg
+		}
+		if expr == "" {
+			t.Fatal("adopt-scope-policy has no validation guarding spec.network.isolateCrossWorkspace")
+		}
+		// Pin the whole expression: presence-only substring checks survive the removal of the
+		// CREATE short-circuit or of either has() guard, which are exactly the regressions that
+		// would turn the ratchet back into a downgrade path.
+		const wantExpr = `request.operation == 'CREATE' || ` +
+			`!(has(object.spec.network) && has(object.spec.network.isolateCrossWorkspace) && object.spec.network.isolateCrossWorkspace == false) || ` +
+			`(has(oldObject.spec.network) && has(oldObject.spec.network.isolateCrossWorkspace) && oldObject.spec.network.isolateCrossWorkspace == false)`
+		if got := strings.Join(strings.Fields(expr), " "); got != wantExpr {
+			t.Errorf("isolation ratchet expression = %q, want %q", got, wantExpr)
+		}
+		if reason != "Forbidden" {
+			t.Errorf("isolation ratchet reason = %q, want Forbidden", reason)
+		}
+		if !strings.Contains(message, "cluster administrator") {
+			t.Errorf("isolation ratchet message should name the cluster-administrator escape, got %q", message)
+		}
+	})
+
+	t.Run("instancetype-policy-default-is-strict", func(t *testing.T) {
+		// The Optional branch is the only admission path that lets a caller write free-form
+		// container resources, so an unwritten platform default must render Strict; Optional
+		// has to be written out in platform.config.instanceTypes.defaultPolicy.
+		const wantStrict = `has(namespaceObject.metadata.labels) && ` +
+			`namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Strict') == 'Optional'`
+		const wantOptional = `has(namespaceObject.metadata.labels) && ` +
+			`namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('Optional') == 'Optional'`
+
+		for _, tc := range []struct {
+			name   string
+			args   []string
+			want   string
+			policy string
+		}{
+			{
+				name:   "chart default renders Strict",
+				args:   nil,
+				want:   wantStrict,
+				policy: "testrel-workspace-tenant-policy",
+			},
+			{
+				name:   "devbox policy chart default renders Strict",
+				args:   []string{"--set", "integrations.devbox.enabled=true"},
+				want:   wantStrict,
+				policy: "testrel-workspace-devbox-policy",
+			},
+			{
+				name:   "explicit platform opt-out still renders Optional",
+				args:   []string{"--set", "platform.config.instanceTypes.defaultPolicy=Optional"},
+				want:   wantOptional,
+				policy: "testrel-workspace-tenant-policy",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				objs, _ := renderChart(t, "workspace-system", tc.args...)
+				vap := findObject(objs, "ValidatingAdmissionPolicy", "", tc.policy)
+				if vap == nil {
+					t.Fatalf("expected %s", tc.policy)
+				}
+				vars, _, err := unstructured.NestedSlice(vap.Object, "spec", "variables")
+				if err != nil {
+					t.Fatalf("read spec.variables: %v", err)
+				}
+				expr := ""
+				for _, raw := range vars {
+					v, _ := raw.(map[string]any)
+					if v["name"] != "instanceTypeOptional" {
+						continue
+					}
+					expr, _ = v["expression"].(string)
+				}
+				if expr == "" {
+					t.Fatalf("%s has no variables.instanceTypeOptional", tc.policy)
+				}
+				// Pin the whole expression: the fallback value is the platform default that
+				// decides whether every rule guarded by variables.instanceTypeOptional applies.
+				if got := strings.Join(strings.Fields(expr), " "); got != tc.want {
+					t.Errorf("instanceTypeOptional expression = %q, want %q", got, tc.want)
+				}
+			})
 		}
 	})
 

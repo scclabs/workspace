@@ -61,13 +61,57 @@ func resolveNetworkEngine(cfg *platform.Config, ciliumAvailable bool) (applyNati
 	}
 }
 
-// reconcileNetworkStage projects (or cleans up when spec.network is nil) NetworkPolicy,
-// CiliumNetworkPolicy, MultiNetworkPolicy, and Gateway API ReferenceGrant for a Workspace.
+// projectsOmittedNetworkSpec reports whether a Workspace that omits spec.network still gets the
+// platform-default isolation projected. platform config network.omitSpecPolicy=disabled restores
+// the legacy behaviour where an omitted spec.network projects no NetworkPolicy at all.
+func projectsOmittedNetworkSpec(cfg *platform.Config) bool {
+	return cfg == nil || cfg.Network.EffectiveOmitSpecPolicy() != platform.NetworkOmitSpecDisabled
+}
+
+// isolatesCrossWorkspace reports whether east-west isolation applies to ws (omitted is on).
+func isolatesCrossWorkspace(ws *v1.Workspace) bool {
+	return ws.EffectiveNetwork().IsolatesCrossWorkspace()
+}
+
+// networkIsolationDesired reports whether ws must carry the network-isolated namespace label. The
+// label claims that east-west isolation is in effect for the namespace, so it needs both an
+// isolation-requesting spec and a network stage that projects it. For an omitted spec.network the
+// platform decides whether the default isolation is projected at all (network.omitSpecPolicy) and
+// whether this operator runs the network stage (--controllers); without it the namespace must not
+// claim isolation this operator does not enforce.
+func (r *WorkspaceReconciler) networkIsolationDesired(ws *v1.Workspace, cfg *platform.Config) bool {
+	if !isolatesCrossWorkspace(ws) {
+		return false
+	}
+	if ws.Spec.Network == nil {
+		return !r.networkStageProjectsNothing(ws, cfg)
+	}
+	// An explicit spec.network keeps its historical labelling even when the network stage is off.
+	// Only the omission semantics changed with F2.
+	return true
+}
+
+// networkStageProjectsNothing reports whether there is nothing for the network stage to project
+// or enforce for ws: spec.network is omitted and either the platform restored legacy omission
+// handling (network.omitSpecPolicy=disabled) or this operator's network stage is off entirely.
+func (r *WorkspaceReconciler) networkStageProjectsNothing(ws *v1.Workspace, cfg *platform.Config) bool {
+	return ws.Spec.Network == nil && (!projectsOmittedNetworkSpec(cfg) || r.NetworkDisabled)
+}
+
+// reconcileNetworkStage projects (or cleans up when network projection is disabled by
+// platform config) NetworkPolicy, CiliumNetworkPolicy, MultiNetworkPolicy, and Gateway API
+// ReferenceGrant for a Workspace. An omitted spec.network is projected as the platform
+// default isolation rather than leaving the namespace without any policy.
 // Returns (ready, egressProxyProfile, err).
 func (r *WorkspaceReconciler) reconcileNetworkStage(
 	ctx context.Context, ws, orig *v1.Workspace, curNS *corev1.Namespace, cfg *platform.Config, ns string,
 ) (bool, string, error) {
-	if ws.Spec.Network == nil {
+	// An omitted spec.network behaves like an empty object: east-west isolation on plus the
+	// platform egress deny defaults (cloud metadata, intranet), instead of silently leaving the
+	// namespace with no NetworkPolicy at all. The legacy "omission projects nothing" behaviour is
+	// kept only where the platform asks for it (network.omitSpecPolicy=disabled) or where this
+	// operator's network stage is disabled entirely.
+	if r.networkStageProjectsNothing(ws, cfg) {
 		if !r.NetworkDisabled {
 			if err := r.cleanupNetworkStage(ctx, cfg, ns); err != nil {
 				return false, "", err
@@ -81,13 +125,13 @@ func (r *WorkspaceReconciler) reconcileNetworkStage(
 			"network module is disabled on this operator")
 		return false, "", nil
 	}
+	netIn := ws.EffectiveNetwork()
 
 	ciliumAvailable := r.optionalKindAvailable("cilium", cilium.NetworkPolicyGVK, cilium.Installed)
 	mnpAvailable := r.optionalKindAvailable("multus", multus.MultiNetworkPolicyGVK, multus.Installed)
 	applyNative, applyCilium, missingCilium := resolveNetworkEngine(cfg, ciliumAvailable)
-	netIn := *ws.Spec.Network
-	isolateEastWest := netIn.IsolateCrossWorkspace == nil || *netIn.IsolateCrossWorkspace
-	mode := effectiveEgressMode(netIn)
+	isolateEastWest := isolatesCrossWorkspace(ws)
+	mode := netIn.EffectiveEgressMode()
 	rocePolicyFor := cfg.EffectiveRoCEPolicyFor()
 
 	var profilesCatalog map[string]platform.EgressProfile

@@ -28,7 +28,7 @@ func TestDefaults(t *testing.T) {
 		c.Gateway.DedicatedNamespaceLabel != DefaultDedicatedNamespaceLabel {
 		t.Errorf("default gateway labels = %+v", c.Gateway)
 	}
-	if c.InstanceTypes.DefaultPolicy != "Optional" ||
+	if c.InstanceTypes.DefaultPolicy != "Strict" ||
 		c.InstanceTypes.Reserved.CPU.String() != "2" || c.InstanceTypes.Reserved.Memory.String() != "16Gi" ||
 		c.InstanceTypes.IncludeCPUModelInName || c.InstanceTypes.RDMA.Mode != "IB" {
 		t.Errorf("defaults: %+v", c.InstanceTypes)
@@ -233,6 +233,34 @@ network:
 
 	if _, err := Parse([]byte("instanceTypes:\n  defaultPolicy: Invalid\n")); err == nil {
 		t.Fatal("expected invalid defaultPolicy to fail Parse")
+	}
+}
+
+// An unset instanceTypes.defaultPolicy must not read as "native resources are
+// fine": that silently disabled the InstanceType catalog on every default
+// deployment. Strict is the safe default; Optional stays reachable by writing
+// the policy out explicitly.
+func TestDefaultInstanceTypePolicyIsStrictUnlessWrittenOut(t *testing.T) {
+	cfg, err := Parse(nil)
+	if err != nil {
+		t.Fatalf("Parse(nil) failed: %v", err)
+	}
+	if cfg.InstanceTypes.DefaultPolicy != "Strict" {
+		t.Fatalf(
+			"empty platform config defaultPolicy = %q, want Strict",
+			cfg.InstanceTypes.DefaultPolicy,
+		)
+	}
+
+	cfg, err = Parse([]byte("instanceTypes:\n  defaultPolicy: Optional\n"))
+	if err != nil {
+		t.Fatalf("Parse with explicit Optional failed: %v", err)
+	}
+	if cfg.InstanceTypes.DefaultPolicy != "Optional" {
+		t.Fatalf(
+			"explicit defaultPolicy = %q, want Optional (the explicit opt-out must keep working)",
+			cfg.InstanceTypes.DefaultPolicy,
+		)
 	}
 }
 
@@ -1006,4 +1034,62 @@ func FuzzPlatformConfigParse(f *testing.F) {
 		_ = cfg.CSIRulesFingerprint()
 		_ = cfg.EffectiveRoCEPolicyFor()
 	})
+}
+
+// TestNetworkOmitSpecPolicyConfig pins the network.omitSpecPolicy knob that restores the legacy
+// "spec.network omitted projects nothing" behaviour; the default must keep projecting the
+// platform-default isolation.
+func TestNetworkOmitSpecPolicyConfig(t *testing.T) {
+	tests := []struct {
+		name     string
+		config   string
+		wantNorm string
+		wantEff  string
+	}{
+		{name: "absent defaults to isolate", wantEff: NetworkOmitSpecIsolate},
+		{
+			name:     "explicit isolate",
+			config:   "network:\n  omitSpecPolicy: isolate\n",
+			wantNorm: NetworkOmitSpecIsolate,
+			wantEff:  NetworkOmitSpecIsolate,
+		},
+		{
+			name:     "explicit disabled",
+			config:   "network:\n  omitSpecPolicy: disabled\n",
+			wantNorm: NetworkOmitSpecDisabled,
+			wantEff:  NetworkOmitSpecDisabled,
+		},
+		{
+			name:     "mixed case and padding normalize",
+			config:   "network:\n  omitSpecPolicy: \"  Disabled \"\n",
+			wantNorm: NetworkOmitSpecDisabled,
+			wantEff:  NetworkOmitSpecDisabled,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.config))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if got := cfg.Network.OmitSpecPolicy; got != tc.wantNorm {
+				t.Fatalf("network.omitSpecPolicy = %q, want %q", got, tc.wantNorm)
+			}
+			if got := cfg.Network.EffectiveOmitSpecPolicy(); got != tc.wantEff {
+				t.Fatalf("EffectiveOmitSpecPolicy = %q, want %q", got, tc.wantEff)
+			}
+			if got := (Network{}).EffectiveOmitSpecPolicy(); got != NetworkOmitSpecIsolate {
+				t.Fatalf("zero-value Network EffectiveOmitSpecPolicy = %q, want %q", got, NetworkOmitSpecIsolate)
+			}
+		})
+	}
+
+	for _, bad := range []string{
+		"network:\n  omitSpecPolicy: \"Off\"\n",
+		"network:\n  omitSpecPolicy: isolation\n",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Fatalf("expected invalid config to fail Parse:\n%s", bad)
+		}
+	}
 }

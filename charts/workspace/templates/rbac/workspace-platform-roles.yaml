@@ -318,6 +318,21 @@ spec:
       (request.operation == 'UPDATE' && has(oldObject.spec.enforceSecurityPolicy) && oldObject.spec.enforceSecurityPolicy == false)
     message: "spec.enforceSecurityPolicy=false may only be set by a cluster administrator"
     reason: Forbidden
+  # East-west isolation is a one-way ratchet for a platform manager: they may turn it on, never
+  # off. A Workspace isolates when spec.network is omitted (the reconcilers then project the
+  # platform-default isolation) or when isolateCrossWorkspace is true or unset, so writing an
+  # explicit isolateCrossWorkspace=false is a downgrade in every one of those cases.
+  # Scope: the rule reads the object only, so it deliberately assumes the platform-default reading
+  # of an omitted spec.network. A deployment that restores the legacy, discouraged
+  # network.omitSpecPolicy=disabled reading invalidates that assumption (there an omitted
+  # spec.network projects nothing, so dropping the whole block lowers isolation without ever
+  # writing false); docs/security.md records that residual gap.
+  - expression: >-
+      request.operation == 'CREATE' ||
+      !(has(object.spec.network) && has(object.spec.network.isolateCrossWorkspace) && object.spec.network.isolateCrossWorkspace == false) ||
+      (has(oldObject.spec.network) && has(oldObject.spec.network.isolateCrossWorkspace) && oldObject.spec.network.isolateCrossWorkspace == false)
+    message: "spec.network.isolateCrossWorkspace=false may only be set by a cluster administrator once a Workspace isolates cross-workspace traffic"
+    reason: Forbidden
   # SEC-06 / BUG-24: Forbid non-cluster-admin callers from enabling Harbor project adoption or destructive deletion (preserving existing cluster-admin settings on UPDATE).
   - expression: >-
       (!(has(object.spec.registry) && has(object.spec.registry.allowAdopt) && object.spec.registry.allowAdopt == true) ||

@@ -240,9 +240,13 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 		nsPrefix   string
 		computeCfg platform.ComputeConfig
 	)
+	// A Workspace that omits spec.network is reconciled as the platform-default isolation, unless
+	// the platform restored the legacy network.omitSpecPolicy=disabled behaviour.
+	omittedNetworkProjects := true
 	if cfg != nil {
 		nsPrefix = cfg.NamespacePrefix
 		computeCfg = cfg.Compute
+		omittedNetworkProjects = cfg.Network.EffectiveOmitSpecPolicy() != platform.NetworkOmitSpecDisabled
 	}
 	namespaces := snap.namespaces
 
@@ -250,16 +254,13 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	for i := range snap.workspaces {
 		ws := &snap.workspaces[i]
 		ns := workspaceTargetNamespaceWithPrefix(ws, nsPrefix)
-		egressMode := ""
-		if ws.Spec.Network != nil {
-			egressMode = string(ws.Spec.Network.EgressMode)
-		}
+		egressMode := string(ws.EffectiveNetwork().EffectiveEgressMode())
 		row := AuditRow{
 			Kind:        "Workspace",
 			Name:        ws.Name,
 			Namespace:   ns,
 			Suspended:   isWorkspaceEffectivelySuspended(ws),
-			Isolation:   auditIsolation(ws, namespaces[ns]),
+			Isolation:   auditIsolation(ws, namespaces[ns], omittedNetworkProjects),
 			EgressMode:  egressMode,
 			PodSecurity: auditPodSecurity(namespaces[ns]),
 			ExpiresAt:   formatAuditTime(ws.Spec.ExpiresAt),
@@ -308,23 +309,35 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	return report, nil
 }
 
+// isolationIsolated and isolationShared are the two east-west isolation values
+// shown in the audit report's isolation column.
+const (
+	isolationIsolated = "Isolated"
+	isolationShared   = "Shared"
+)
+
 // auditIsolation resolves east-west isolation from the actual namespace label
 // first (what the network controller enforces), falling back to spec when the
-// namespace is absent.
-func auditIsolation(ws *v1.Workspace, ns *corev1.Namespace) string {
+// namespace is absent. An omitted spec.network projects the platform-default
+// isolation, so it reports Isolated unless the platform restored the legacy
+// network.omitSpecPolicy=disabled behaviour (omittedNetworkProjects=false).
+func auditIsolation(ws *v1.Workspace, ns *corev1.Namespace, omittedNetworkProjects bool) string {
 	if ns != nil {
 		if ns.Labels[naming.LabelNetworkIsolated] == valueTrue {
-			return "Isolated"
+			return isolationIsolated
 		}
-		return "Shared"
+		return isolationShared
 	}
-	if ws != nil && ws.Spec.Network != nil && ws.Spec.Network.IsolateCrossWorkspace != nil {
-		if *ws.Spec.Network.IsolateCrossWorkspace {
-			return "Isolated"
-		}
-		return "Shared"
+	if ws == nil {
+		return "-"
 	}
-	return "-"
+	if ws.Spec.Network == nil && !omittedNetworkProjects {
+		return isolationShared
+	}
+	if ws.EffectiveNetwork().IsolatesCrossWorkspace() {
+		return isolationIsolated
+	}
+	return isolationShared
 }
 
 // auditPodSecurity reads the enforced Pod Security Admission level.

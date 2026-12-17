@@ -99,15 +99,8 @@ func nsPeer(name string) networkingv1.NetworkPolicyPeer {
 	}}
 }
 
-func effectiveEgressMode(net v1.WorkspaceNetworkSpec) v1.EgressMode {
-	if net.EgressMode != "" {
-		return net.EgressMode
-	}
-	return v1.EgressModeAllowAll
-}
-
 func effectiveAllowKubeAPIServer(net v1.WorkspaceNetworkSpec, cfg *platform.Config) bool {
-	if effectiveEgressMode(net) == v1.EgressModeDenyAll {
+	if net.EffectiveEgressMode() == v1.EgressModeDenyAll {
 		return false
 	}
 	if net.AllowKubeAPIServer != nil {
@@ -456,7 +449,7 @@ func buildNetworkPolicy(
 		},
 	}
 
-	mode := effectiveEgressMode(net)
+	mode := net.EffectiveEgressMode()
 	if !isolateEastWest && mode == v1.EgressModeAllowAll && !hasNativePlatformEgressRestrictions(net, cfg) {
 		if len(np.Spec.PolicyTypes) == 0 {
 			return nil
@@ -614,7 +607,7 @@ func buildCiliumNetworkPolicyWithProfiles(
 	if cfg == nil {
 		cfg = &platform.Config{}
 	}
-	mode := effectiveEgressMode(net)
+	mode := net.EffectiveEgressMode()
 	allowFQDNs := nonEmptyStrings(net.EgressAllowDomains)
 	interceptDNS := mode == v1.EgressModeAllowlist && len(allowFQDNs) > 0
 	isolateEastWest := net.IsolateCrossWorkspace == nil || *net.IsolateCrossWorkspace
@@ -995,7 +988,7 @@ func collectCiliumPortScopedTargets(
 	portScoped []profilePortCIDR,
 	portlessExcept []netip.Prefix,
 ) []portScopedPrefixTarget {
-	if cfg == nil || effectiveEgressMode(net) == v1.EgressModeDenyAll {
+	if cfg == nil || net.EffectiveEgressMode() == v1.EgressModeDenyAll {
 		return nil
 	}
 	isCoveredByPortless := func(p netip.Prefix) bool {
@@ -1057,7 +1050,7 @@ func collectCiliumPortScopedTargets(
 func platformAutoExceptPrefixes(
 	net v1.WorkspaceNetworkSpec, cfg *platform.Config, portlessProfileCIDRs []string,
 ) []netip.Prefix {
-	if cfg == nil || effectiveEgressMode(net) == v1.EgressModeDenyAll {
+	if cfg == nil || net.EffectiveEgressMode() == v1.EgressModeDenyAll {
 		return nil
 	}
 	var out []netip.Prefix
@@ -1144,7 +1137,7 @@ func buildCiliumEgressDeny(
 	portScopedTargets := collectCiliumPortScopedTargets(net, cfg, portScoped, portlessExcept)
 	allCarvedExcept := collectAllCarvedExcept(portlessExcept, portScopedTargets)
 
-	mode := effectiveEgressMode(net)
+	mode := net.EffectiveEgressMode()
 	out, coveredWithoutExcept, fullPortIntranet := appendCiliumIntranetDenies(cfg, allCarvedExcept)
 	out = appendCiliumPortScopedComplements(out, net, cfg, mode, portScopedTargets, portlessExcept, fullPortIntranet)
 	out = appendCiliumExplicitAndNodePortDenies(out, net, cfg, coveredWithoutExcept)
@@ -1603,7 +1596,7 @@ func resolveEgressProfiles(
 ) egressProfileResolution {
 	net := spec
 	res := egressProfileResolution{Network: net}
-	if len(spec.EgressProfiles) == 0 || effectiveEgressMode(spec) == v1.EgressModeDenyAll {
+	if len(spec.EgressProfiles) == 0 || spec.EffectiveEgressMode() == v1.EgressModeDenyAll {
 		return res
 	}
 	domains := make([]string, 0, len(net.EgressAllowDomains))
