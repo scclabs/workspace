@@ -120,9 +120,9 @@ SA 位于 `workspace-managers`（`wsm-<subject>`，标签 `workspace.scclabs.dev
 kubectl ws platform create platform-ops --issue --duration 720h -o platform.kubeconfig
 kubectl ws platform kubeconfig platform-ops --duration 24h -o platform.kubeconfig
 kubectl ws platform list
-kubectl ws platform revoke platform-ops    # 吊销旧 Token
-kubectl ws platform suspend platform-ops   # 移除 RBAC 绑定（立即 403，不使 JWT 失效）
-kubectl ws platform resume platform-ops
+kubectl ws platform revoke platform-ops    # 吊销旧 Token（轮换 UID，旧 JWT 立即失效）
+kubectl ws platform suspend platform-ops   # 暂停：移除 RBAC 绑定 + 轮换 UID（旧 JWT 立即失效）
+kubectl ws platform resume platform-ops    # 恢复绑定（不恢复已吊销的旧令牌）
 kubectl ws platform delete platform-ops
 ```
 
@@ -139,9 +139,9 @@ kubectl ws access kubeconfig alice -w team-llm --duration 24h -o alice.kubeconfi
 kubectl ws access list -w team-llm
 kubectl ws access set-role alice -w team-llm --role view
 kubectl ws access exec alice -w team-llm -- kubectl get pods   # 15m 短期免落盘会话（上限 4h）
-kubectl ws access revoke alice -w team-llm                     # 吊销 Token
-kubectl ws access suspend alice -w team-llm                    # 移除 RoleBinding（冻结 ≠ 吊销）
-kubectl ws access resume alice -w team-llm
+kubectl ws access revoke alice -w team-llm                     # 吊销 Token（轮换 UID，旧 JWT 立即失效）
+kubectl ws access suspend alice -w team-llm                    # 暂停：移除 RoleBinding + 轮换 UID（旧 JWT 立即失效）
+kubectl ws access resume alice -w team-llm                     # 恢复 RoleBinding（冻结状态仍为冻结；需重新签发凭据）
 kubectl ws access delete alice -w team-llm
 ```
 
@@ -166,5 +166,11 @@ kubectl ws completion zsh                        # 生成 bash / zsh / fish / po
 
 - `workspace-external-runner` 默认不含 `secrets` 读写（`rbac.externalAccessRoles.allowSecrets: false`），且其 `pods/exec`/`attach`/`portforward` 默认关闭，可通过 `rbac.allowRunnerPodExec` 独立收口。
 - `pkg/access.Client.CreateToken` 严格校验目标 SA 归属（拒绝 `default` 或非受管 SA），并将签发 TTL 自动钳位至 `min(requestedTTL, maxTokenTTL, accountExpiresAt - now)`，已过期或已冻结账户一律拒绝签发。
-- `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。
+- `kubectl-ws` 导出 kubeconfig 文件时通过同目录 `0600` 临时文件写入并原子替换目标路径，避免并发读写或残留明文凭据。签发类命令（`platform create/kubeconfig`、`access create/kubeconfig`）不再默认把 kubeconfig 打到标准输出：必须显式给出 `--output/-o <path>`（`0600` 落盘）或显式 `--stdout`（打印并在 stderr 告警），否则在任何写入、打印、创建账户或签发 token 之前就以非零退出码拒绝。选择 `--stdout` 时会在 stderr 打印醒目告警——终端回滚、shell history、屏幕共享与 CI 日志都可能留存其中的 bearer token。
+- 签发的 kubeconfig 不继承源 kubeconfig 的 `insecure-skip-tls-verify`。若当前 `--kubeconfig` 声明了 `insecure-skip-tls-verify: true`，签发会被拒绝（错误提示给出两条出路），因为产物里的 bearer token 会经一条客户端不认证服务端的连接传输，可被网络中间人截获；确需如此时用显式开关 `--insecure-skip-tls-verify`（`platform create/kubeconfig`、`access create/kubeconfig`、`access exec` 均支持），产物才写入该字段，同时在 stderr 告警。源 kubeconfig 带 CA 数据（默认）时产物照常校验证书；源无 CA 但不关闭校验（托管集群前置公信 CA）时行为不变，仍视为可校验。
+- 上述拒绝都是前置校验：在创建账户与签发 `TokenRequest` 之前执行，因此被拒的那次调用不会留下 ServiceAccount、RoleBinding 或任何有效 token。除「两者都未给」外，`--stdout` 与 `--output/-o` 同时给出、以及 `-o` 指向已有目录或不可写路径，也在这一步就被拒绝——目标可行性会真去探测（父目录可否创建、临时文件可否落盘、目标是否为目录），以免 token 签发出去之后才发现产物写不出来。
+- 暂停即吊销：`kubectl ws access suspend` 与 `kubectl ws platform suspend` 在标记 `suspended=true` 并移除 RBAC 绑定之后，还会删除并重建该 ServiceAccount（轮换 UID）。TokenRequest 签发的 JWT 在 JWT 里携带被签发时的 SA UID，API server 校验时 UID 不匹配即拒绝，因此轮换就是即时吊销。代价是暂停变成不可逆的**凭据**操作：`resume` 会恢复 RBAC 绑定，但暂停期间被吊销的旧令牌不会复活，必须重新签发（`access kubeconfig` / `platform kubeconfig`）。轮换失败时命令以非零退出码结束，并明确说明「账户已暂停、绑定已移除，但旧令牌可能仍可认证」以及重试方式（`access revoke` / `platform revoke`）。
+- 签发默认寿命为 8h（`DefaultTokenDuration`），单次签发上限仍为 30d（`DefaultMaxTokenTTL`）。在「已签发的 JWT 只能靠轮换 UID 主动收回」的前提下，TTL 就是一次未被察觉的泄露的暴露时长上界，所以默认取一个工作日的长度；需要更长会话时显式传 `--duration`（并接受相应暴露窗口；`access create` 的 `--ttl` 是账户有效期，不是令牌寿命）。
+- 轮换会保留 `subject`、`description`、`suspended`、`access-frozen`、`expires-at` 与审计注解 `last-issued-at`/`last-issued-by`/`last-expires-at`：吊销不得抹掉「上一枚凭据何时、由谁签发、原本有效到何时」这条定损证据（`access list`/`platform list` 的 `LAST-ISSUED` 列在吊销后仍可见）。
+- 已知残余：撤销只覆盖上述路径。① **冻结**（Workspace 到期/暂停触发的 `access-frozen`）刻意不含轮换：冻结必须可逆（延长 `expiresAt` 即恢复原样），而轮换是破坏性的，两者语义冲突。冻结期间旧 token 仍能通过认证，但已无 RBAC 授权（RoleBinding 的 `subjects` 被清空），直到自身 TTL 到期——默认 8h 是该窗口的上界。② 签发时既不带 `BoundObjectRef` 也不带 `Audiences`：把 token 绑定到该 SA 自身与轮换 UID 等价（不增加任何能力），而写入 apiserver 未启用的 audience 会让认证直接失败，故不采用。③ 到期回收路径（`revokeExpiredTier2ServiceAccounts`）直接删除 ServiceAccount，UID 随之消失，等效即时吊销。④ 租户 SA 的事件不进平台 SA 事件过滤器（`platformSAPredicate` 仅匹配 `workspace-managers` 下的 platform SA），因此租户侧的暂停/恢复不触发控制器收敛，重授权一律由 `pkg/access` 在 `Grant`/`CreateToken` 处拒绝。
 - 卸载 Helm Release（或同时关闭 `identity.enabled`、`rbac.externalAccessRoles.enabled`、`rbac.platformClient.enabled`）会删除 Helm 托管的身份命名空间及其中的全部 SA；如需跨卸载保留，请预建命名空间并设置 `identity.createNamespaces=false`。
