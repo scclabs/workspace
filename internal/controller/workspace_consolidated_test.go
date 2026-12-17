@@ -232,7 +232,8 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 		}
 	}
 
-	// Setting Network and Quota to nil cleans up projected resources cleanly!
+	// Clearing spec.network no longer removes isolation (omitted means platform default
+	// isolation), while clearing spec.quota still tears down the projected ResourceQuota.
 	gotWS.Spec.Network = nil
 	gotWS.Spec.Quota = nil
 	gotWS.Generation++
@@ -242,8 +243,23 @@ func TestWorkspaceConsolidatedOnDemandStagesAndThreeTierQueues(t *testing.T) {
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("Reconcile after clearing optional stages: %v", err)
 	}
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: naming.NamespaceNetworkPolicyName}, &networkingv1.NetworkPolicy{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected NetworkPolicy cleaned up, got err=%v", err)
+	np := &networkingv1.NetworkPolicy{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: naming.NamespaceNetworkPolicyName}, np); err != nil {
+		t.Fatalf("expected NetworkPolicy retained for omitted spec.network, got err=%v", err)
+	}
+	// IMDS must be denied via IPBlock.Except on a deny-everything peer, not merely mentioned.
+	inExcept, allowPeer := imdsDenyShape(np)
+	if !inExcept || allowPeer {
+		t.Fatalf("expected IMDS deny (inExcept=%v allowPeer=%v) in retained NetworkPolicy, got egress=%+v",
+			inExcept, allowPeer, np.Spec.Egress)
+	}
+	gotNS := &corev1.Namespace{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: "team-hybrid"}, gotNS); err != nil {
+		t.Fatal(err)
+	}
+	if gotNS.Labels[naming.LabelNetworkIsolated] != valueTrue {
+		t.Fatalf("expected %s=true retained after clearing spec.network, got labels=%v",
+			naming.LabelNetworkIsolated, gotNS.Labels)
 	}
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "team-hybrid", Name: naming.NamespaceResourceQuotaName}, &corev1.ResourceQuota{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ResourceQuota cleaned up, got err=%v", err)
@@ -282,6 +298,7 @@ func TestWorkspaceRoleBindingTTLExpiryAndFreeze(t *testing.T) {
 		WithScheme(s).
 		WithStatusSubresource(&v1.Workspace{}).
 		WithObjects(cfgCM, ws, expiredRB, activeRB).
+		WithInterceptorFuncs(newUpsertNetworkPolicyInterceptor()).
 		Build()
 
 	r := &WorkspaceReconciler{

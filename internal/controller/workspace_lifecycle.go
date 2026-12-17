@@ -391,14 +391,15 @@ func mergedAppliedNamespace(existing, desired *corev1.Namespace) *corev1.Namespa
 }
 
 func resolveWorkspaceEgressProxyProfile(ws *v1.Workspace, cfg *platform.Config) string {
-	if ws == nil || ws.Spec.Network == nil || ws.Spec.Network.InjectProxy == nil || !*ws.Spec.Network.InjectProxy {
+	netIn := ws.EffectiveNetwork()
+	if netIn.InjectProxy == nil || !*netIn.InjectProxy {
 		return ""
 	}
 	var profilesCatalog map[string]platform.EgressProfile
 	if cfg != nil {
 		profilesCatalog = cfg.Network.EgressProfiles
 	}
-	res := resolveEgressProfiles(*ws.Spec.Network, profilesCatalog)
+	res := resolveEgressProfiles(netIn, profilesCatalog)
 	if len(res.Unknown) > 0 {
 		return ""
 	}
@@ -453,7 +454,7 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 		instanceTypePolicy = v1.InstanceTypePolicyOptional
 	}
 	labels[naming.LabelInstanceTypePolicy] = string(instanceTypePolicy)
-	if ws.Spec.Network != nil && (ws.Spec.Network.IsolateCrossWorkspace == nil || *ws.Spec.Network.IsolateCrossWorkspace) {
+	if r.networkIsolationDesired(ws, cfg) {
 		labels[naming.LabelNetworkIsolated] = valueTrue
 	}
 	enforceSec := boolOrDefault(ws.Spec.EnforceSecurityPolicy, !adopted)
@@ -550,7 +551,7 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		return nil
 	}
 	if retainPolicy {
-		if err := r.finalizeRetainedWorkspace(ctx, ws, ns, cur, nsOwned); err != nil {
+		if err := r.finalizeRetainedWorkspace(ctx, ws, ns, cur, nsOwned, cfg); err != nil {
 			return err
 		}
 		log.Info("Retained Workspace Namespace with existing network and quota policies", "namespace", ns)
@@ -581,9 +582,11 @@ func (r *WorkspaceReconciler) finalizeAdoptedWorkspace(
 }
 
 func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
-	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool,
+	ctx context.Context, ws *v1.Workspace, ns string, cur *corev1.Namespace, nsOwned bool, cfg *platform.Config,
 ) error {
-	keepNetwork := ws.Spec.Network != nil
+	// The retained Namespace keeps its isolation label whenever isolation is in effect for ws,
+	// including the platform-default isolation projected for an omitted spec.network.
+	keepNetwork := r.networkIsolationDesired(ws, cfg)
 	if nsOwned {
 		if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
 			return err
@@ -646,7 +649,7 @@ func (r *WorkspaceReconciler) reconcileCoreStages(
 	var stageRes reconcileStageResult
 	var err error
 	if prev != nil && (prev.dirtyStages&stageNetwork) == 0 && prev.lastNetReady && prev.digests.network == digests.network &&
-		(ws.Spec.Network == nil || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNetwork)) {
+		(r.networkStageProjectsNothing(ws, cfg) || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionNetwork)) {
 		stageRes.netReady = prev.lastNetReady
 		stageRes.proxyProfile = prev.lastProxyProf
 	} else {

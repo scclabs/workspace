@@ -431,7 +431,9 @@ spec:
               network:
                 description: |-
                   network optionally configures isolation, egress, and gateway access.
-                  Nil disables network policy projection for this workspace.
+                  Omitted projects the platform-default isolation (east-west isolation plus the platform
+                  egress deny CIDRs). Omission only projects no NetworkPolicy at all when platform config
+                  sets network.omitSpecPolicy=disabled (legacy behaviour).
                 properties:
                   allowKubeAPIServer:
                     description: |-

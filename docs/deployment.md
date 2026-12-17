@@ -271,6 +271,7 @@ instanceTypes:
     defaultMemory: 1Gi
 network:
   engine: auto                    # 可选：auto（默认）| kubernetes | cilium | dual（Cilium 存在时避免裸 0.0.0.0/0 抵消 world 隔离）
+  omitSpecPolicy: isolate         # 可选：isolate（默认）| disabled。spec.network 缺省时按空 network{} 处理（默认隔离 + 封禁 defaultEgressDenyCIDRs）；disabled 为遗留行为——缺省即不投影任何网络资源，会一并移除跨 Workspace 隔离与云主机 IMDS 封禁
   dnsNamespace: kube-system
   globalIngressAllowNamespaces: [] # 可选：全局放行入站访问租户 Pod 的平台命名空间列表（不赋予租户出站权限）
   reservedNamespaces: []          # 可选：额外禁止 Workspace 操作的保留命名空间列表

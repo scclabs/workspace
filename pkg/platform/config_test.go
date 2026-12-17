@@ -1007,3 +1007,61 @@ func FuzzPlatformConfigParse(f *testing.F) {
 		_ = cfg.EffectiveRoCEPolicyFor()
 	})
 }
+
+// TestNetworkOmitSpecPolicyConfig pins the network.omitSpecPolicy knob that restores the legacy
+// "spec.network omitted projects nothing" behaviour; the default must keep projecting the
+// platform-default isolation.
+func TestNetworkOmitSpecPolicyConfig(t *testing.T) {
+	tests := []struct {
+		name     string
+		config   string
+		wantNorm string
+		wantEff  string
+	}{
+		{name: "absent defaults to isolate", wantEff: NetworkOmitSpecIsolate},
+		{
+			name:     "explicit isolate",
+			config:   "network:\n  omitSpecPolicy: isolate\n",
+			wantNorm: NetworkOmitSpecIsolate,
+			wantEff:  NetworkOmitSpecIsolate,
+		},
+		{
+			name:     "explicit disabled",
+			config:   "network:\n  omitSpecPolicy: disabled\n",
+			wantNorm: NetworkOmitSpecDisabled,
+			wantEff:  NetworkOmitSpecDisabled,
+		},
+		{
+			name:     "mixed case and padding normalize",
+			config:   "network:\n  omitSpecPolicy: \"  Disabled \"\n",
+			wantNorm: NetworkOmitSpecDisabled,
+			wantEff:  NetworkOmitSpecDisabled,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.config))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if got := cfg.Network.OmitSpecPolicy; got != tc.wantNorm {
+				t.Fatalf("network.omitSpecPolicy = %q, want %q", got, tc.wantNorm)
+			}
+			if got := cfg.Network.EffectiveOmitSpecPolicy(); got != tc.wantEff {
+				t.Fatalf("EffectiveOmitSpecPolicy = %q, want %q", got, tc.wantEff)
+			}
+			if got := (Network{}).EffectiveOmitSpecPolicy(); got != NetworkOmitSpecIsolate {
+				t.Fatalf("zero-value Network EffectiveOmitSpecPolicy = %q, want %q", got, NetworkOmitSpecIsolate)
+			}
+		})
+	}
+
+	for _, bad := range []string{
+		"network:\n  omitSpecPolicy: \"Off\"\n",
+		"network:\n  omitSpecPolicy: isolation\n",
+	} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Fatalf("expected invalid config to fail Parse:\n%s", bad)
+		}
+	}
+}

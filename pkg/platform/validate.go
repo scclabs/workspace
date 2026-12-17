@@ -475,6 +475,12 @@ func validateNetworkConfig(n *Network) error {
 	default:
 		return fmt.Errorf("invalid network.engine %q: must be auto, kubernetes, cilium, or dual", n.Engine)
 	}
+	n.OmitSpecPolicy = strings.ToLower(strings.TrimSpace(n.OmitSpecPolicy))
+	switch n.OmitSpecPolicy {
+	case "", NetworkOmitSpecIsolate, NetworkOmitSpecDisabled:
+	default:
+		return fmt.Errorf("invalid network.omitSpecPolicy %q: must be isolate or disabled", n.OmitSpecPolicy)
+	}
 	if err := validateDNSLabelSlice("network.systemNamespaces", n.SystemNamespaces); err != nil {
 		return err
 	}

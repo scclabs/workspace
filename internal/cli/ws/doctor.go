@@ -1112,6 +1112,9 @@ func (s *Service) checkClusterResourcePools(snap *clusterDoctorSnapshot, report 
 type targetResources struct {
 	nsObj *corev1.Namespace
 	ws    *v1.Workspace
+	// omittedNetworkProjects records whether the platform projects the default isolation for a
+	// Workspace that omits spec.network (false only for network.omitSpecPolicy=disabled).
+	omittedNetworkProjects bool
 }
 
 func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *DoctorReport {
@@ -1121,7 +1124,12 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 	}
 	report := &DoctorReport{Scope: scope}
 
-	res := &targetResources{}
+	res := &targetResources{omittedNetworkProjects: true}
+	prefix := ""
+	if cfg, cfgErr := s.loadPlatformConfig(ctx); cfgErr == nil && cfg != nil {
+		prefix = cfg.NamespacePrefix
+		res.omittedNetworkProjects = cfg.Network.EffectiveOmitSpecPolicy() != platform.NetworkOmitSpecDisabled
+	}
 	targetNS := nsName
 	if wsName != "" {
 		ws, err := s.getWorkspace(ctx, wsName)
@@ -1132,10 +1140,6 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 			return report
 		}
 		res.ws = ws
-		prefix := ""
-		if cfg, cfgErr := s.loadPlatformConfig(ctx); cfgErr == nil && cfg != nil {
-			prefix = cfg.NamespacePrefix
-		}
 		targetNS = workspaceTargetNamespaceWithPrefix(ws, prefix)
 	}
 
@@ -1289,6 +1293,19 @@ func checkKueueGovernanceLabels(targetNS string, labels map[string]string, res *
 	return issues
 }
 
+// networkIsolationExpected reports whether the Workspace expects its namespace to carry the
+// network-isolated label. An omitted spec.network projects the platform-default isolation, so it
+// is expected unless the platform restored the legacy network.omitSpecPolicy=disabled behaviour.
+func networkIsolationExpected(ws *v1.Workspace, omittedNetworkProjects bool) bool {
+	if ws == nil {
+		return false
+	}
+	if ws.Spec.Network == nil && !omittedNetworkProjects {
+		return false
+	}
+	return ws.EffectiveNetwork().IsolatesCrossWorkspace()
+}
+
 func checkNetworkAndAccessLabels(targetNS string, labels map[string]string, res *targetResources, report *DoctorReport) int {
 	netIsolated := labels[naming.LabelNetworkIsolated]
 	accessEnabled := labels[naming.LabelAccessEnabled]
@@ -1300,7 +1317,7 @@ func checkNetworkAndAccessLabels(targetNS string, labels map[string]string, res 
 			"Set workspace.scclabs.dev/network-isolated=true or remove the label")
 		issues++
 	}
-	if res.ws != nil && res.ws.Spec.Network != nil && (res.ws.Spec.Network.IsolateCrossWorkspace == nil || *res.ws.Spec.Network.IsolateCrossWorkspace) && netIsolated != valueTrue {
+	if res.ws != nil && networkIsolationExpected(res.ws, res.omittedNetworkProjects) && netIsolated != valueTrue {
 		report.add("governance-labels:network-isolated", SeverityWarn,
 			fmt.Sprintf("Workspace %q expects %s=true on namespace %q", res.ws.Name, naming.LabelNetworkIsolated, targetNS),
 			"Wait for Workspace controller to reconcile or check Workspace Network condition")

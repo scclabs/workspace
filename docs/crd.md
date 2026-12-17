@@ -110,8 +110,9 @@ spec:
 
 - **`spec.namespace` 不可变**：创建时可选指定目标 Namespace（默认 `<namespacePrefix><name>`），创建后固化并由 CEL 强制不可变。
 - **`spec.adoptExistingNamespace` 不可变**：设为 `true` 时非侵入式纳管存量 Namespace（保留既有 `default` SA 与 PSA 标签，删除 `Workspace` 时不删除 Namespace；仅集群管理员可设置）。
-- **按需模块化投影**：`spec.network`、`spec.quota`、`spec.compute` 为 `nil` 时不投影对应资源（从非空改为 `nil` 时自动清理对应托管资源）。
-  - **注意 `spec.network`**：整个 `spec.network` 缺省时，控制器不生成 NetworkPolicy/CiliumNetworkPolicy，也不打 `network-isolated` 标签，即**不做跨 Workspace 隔离**。`isolateCrossWorkspace` 的“默认 true”只在 `network` 块已存在、该字段未设置时生效。需要隔离时，请在 Workspace 或其模板的 `defaults.network` 中显式声明（模板合并会把 `defaults.network` 带入 Workspace）。
+- **按需模块化投影**：`spec.quota`、`spec.compute` 为 `nil` 时不投影对应资源（从非空改为 `nil` 时自动清理对应托管资源）。
+  - **`spec.network` 缺省即平台默认隔离**：整个 `spec.network` 缺省时按空 `network{}` 处理——仍生成 NetworkPolicy/CiliumNetworkPolicy、打上 `network-isolated` 标签，并封禁平台 `network.defaultEgressDenyCIDRs`（含云主机 IMDS `169.254.169.254/32`、`fd00:ec2::254/128` 等）。**清空 `spec.network` 不会关闭隔离**，要关闭必须显式写 `isolateCrossWorkspace: false`（或 `egressMode: DenyAll` 等策略）。
+  - 仅当平台配置显式设置 `network.omitSpecPolicy: disabled`（遗留行为，不推荐）时，才退回“`spec.network` 缺省 → 不投影任何网络资源”。该开关对集群内所有 Workspace 生效，且会一并移除云主机 IMDS 封禁。
 
 ```yaml
 apiVersion: workspace.scclabs.dev/v1alpha1
@@ -186,7 +187,7 @@ spec:
       maxMemory: 512Gi
 
   network:
-    isolateCrossWorkspace: true     # 字段缺省（nil）时视为 true；但整个 spec.network 缺省时不做任何网络投影（见下方说明）
+    isolateCrossWorkspace: true     # 字段缺省（nil）时视为 true；整个 spec.network 缺省时同样按 true 处理（除非平台设置 network.omitSpecPolicy=disabled）
     ingressAllowNamespaces: [monitoring] # 系统保留命名空间（如 default/kube-*/workspace-system/workspace-accounts/workspace-managers/kueue-system）禁止填入
     egressAllowNamespaces: [shared-datasets] # 同样禁止填入系统保留命名空间
     egressMode: Allowlist           # AllowAll（默认）| Allowlist | DenyAll

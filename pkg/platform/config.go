@@ -52,6 +52,15 @@ const (
 	NetworkEngineCilium     = "cilium"
 	NetworkEngineDual       = "dual"
 
+	// NetworkOmitSpecIsolate (default) projects the platform-default isolation for Workspaces that
+	// omit spec.network: east-west isolation on plus the platform egress deny defaults. A tenant
+	// therefore cannot opt out of isolation by simply leaving spec.network out.
+	NetworkOmitSpecIsolate = "isolate"
+	// NetworkOmitSpecDisabled restores the legacy behaviour where an omitted spec.network projects
+	// no NetworkPolicy at all, leaving the namespace without east-west isolation or egress denies.
+	// Legacy/compatibility only: it is unsafe for multi-tenant clusters.
+	NetworkOmitSpecDisabled = "disabled"
+
 	queueNameOnDemand        = "ondemand"
 	queueNameSpot            = "spot"
 	maxTopologyLevels        = 8
@@ -316,6 +325,13 @@ type Network struct {
 	// "kubernetes", "cilium", or "dual" (both policies; requires explicit pod/cluster CIDRs
 	// so native allow-all does not undermine Cilium entity isolation).
 	Engine string `json:"engine,omitempty"`
+	// OmitSpecPolicy controls what an omitted Workspace.spec.network means: "isolate" (default)
+	// projects the platform-default isolation (east-west isolation plus the default egress deny
+	// CIDRs) for Workspaces that leave the field out, so isolation cannot be skipped by omission;
+	// "disabled" restores the legacy behaviour where an omitted spec.network projects no
+	// NetworkPolicy at all. "disabled" removes east-west isolation and the cloud-metadata egress
+	// deny for every Workspace that omits the field, so only use it for compatibility.
+	OmitSpecPolicy string `json:"omitSpecPolicy,omitempty"`
 	// SystemNamespaces may always reach workspace pods (ingress controller, monitoring).
 	SystemNamespaces []string `json:"systemNamespaces,omitempty"`
 	// DNSNamespace runs the cluster DNS, allowed when egress is restricted.
@@ -390,6 +406,15 @@ func (n Network) EffectiveEngine() string {
 	default:
 		return NetworkEngineAuto
 	}
+}
+
+// EffectiveOmitSpecPolicy returns the normalized policy for an omitted Workspace.spec.network:
+// "isolate" (default) or "disabled".
+func (n Network) EffectiveOmitSpecPolicy() string {
+	if strings.EqualFold(strings.TrimSpace(n.OmitSpecPolicy), NetworkOmitSpecDisabled) {
+		return NetworkOmitSpecDisabled
+	}
+	return NetworkOmitSpecIsolate
 }
 
 // EffectiveGlobalIngressNamespaces merges GlobalIngressAllowNamespaces and legacy SandboxNamespace.

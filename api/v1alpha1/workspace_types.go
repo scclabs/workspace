@@ -354,6 +354,21 @@ type WorkspaceNetworkSpec struct {
 	GatewayAccessMode string `json:"gatewayAccessMode,omitempty"`
 }
 
+// EffectiveEgressMode returns the egress mode the reconcilers enforce: the declared mode, or
+// EgressModeAllowAll when omitted (see WorkspaceNetworkSpec.EgressMode).
+func (n WorkspaceNetworkSpec) EffectiveEgressMode() EgressMode {
+	if n.EgressMode != "" {
+		return n.EgressMode
+	}
+	return EgressModeAllowAll
+}
+
+// IsolatesCrossWorkspace reports whether east-west isolation is enabled, treating an omitted
+// isolateCrossWorkspace as true.
+func (n WorkspaceNetworkSpec) IsolatesCrossWorkspace() bool {
+	return n.IsolateCrossWorkspace == nil || *n.IsolateCrossWorkspace
+}
+
 // DeletionPolicy decides what happens to workspace data when the Workspace is deleted.
 // +kubebuilder:validation:Enum=Retain;Delete
 type DeletionPolicy string
@@ -623,7 +638,9 @@ type WorkspaceSpec struct {
 	// +optional
 	Compute *WorkspaceComputeSpec `json:"compute,omitempty"`
 	// network optionally configures isolation, egress, and gateway access.
-	// Nil disables network policy projection for this workspace.
+	// Omitted projects the platform-default isolation (east-west isolation plus the platform
+	// egress deny CIDRs). Omission only projects no NetworkPolicy at all when platform config
+	// sets network.omitSpecPolicy=disabled (legacy behaviour).
 	// +optional
 	Network *WorkspaceNetworkSpec `json:"network,omitempty"`
 	// registry optionally configures Harbor project lifecycle, policies, and
@@ -749,6 +766,18 @@ type Workspace struct {
 	// status defines the observed state of Workspace
 	// +optional
 	Status WorkspaceStatus `json:"status,omitzero"`
+}
+
+// EffectiveNetwork returns the network spec this Workspace is reconciled with: an omitted
+// spec.network is normalized to the empty spec, meaning platform-default isolation (east-west
+// isolation on plus the platform egress deny CIDRs) rather than "no network policy at all".
+// Whether an omitted spec.network really projects nothing is a platform decision
+// (platform config network.omitSpecPolicy=disabled).
+func (w *Workspace) EffectiveNetwork() WorkspaceNetworkSpec {
+	if w == nil || w.Spec.Network == nil {
+		return WorkspaceNetworkSpec{}
+	}
+	return *w.Spec.Network
 }
 
 // +kubebuilder:object:root=true
