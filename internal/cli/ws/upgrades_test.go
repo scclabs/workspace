@@ -736,6 +736,37 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
 		},
 	}
+	// The chart's image policies are on by default (admissionPolicy.imagePolicy.enabled),
+	// so a healthy install carries them alongside the tenant security policy.
+	imagePolicyVAP := func(name string) *admissionregistrationv1.ValidatingAdmissionPolicy {
+		return &admissionregistrationv1.ValidatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   name,
+				Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+			},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+				Validations: []admissionregistrationv1.Validation{{
+					Expression: "variables.images.all(img, (!variables.isCreate && img in variables.oldImages) || img.matches('^.+@sha256:[0-9a-f]{64}$') || (!img.contains('@') && !img.endsWith(':latest') && !img.endsWith(':') && img.lastIndexOf(':') > 0 && img.lastIndexOf(':') > img.lastIndexOf('/') + 1))",
+				}},
+			},
+		}
+	}
+	imagePolicyBinding := func(
+		policyName string, actions ...admissionregistrationv1.ValidationAction,
+	) *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+		return &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   policyName + "-binding",
+				Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+			},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+				PolicyName:        policyName,
+				ValidationActions: actions,
+			},
+		}
+	}
+	healthyImagePolicy := imagePolicyVAP("ws-workspace-image-policy")
+	healthyWorkloadImagePolicy := imagePolicyVAP("ws-workspace-workload-image-policy")
 	healthyVAPBinding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "workspace-tenant-policy-binding",
@@ -754,6 +785,10 @@ func TestDoctorClusterHealthyDegradedAndFailing(t *testing.T) {
 			healthyWebhook,
 			healthyVAP,
 			healthyVAPBinding,
+			healthyImagePolicy,
+			imagePolicyBinding(healthyImagePolicy.Name, admissionregistrationv1.Deny),
+			healthyWorkloadImagePolicy,
+			imagePolicyBinding(healthyWorkloadImagePolicy.Name, admissionregistrationv1.Deny),
 			makeComputeNode("gpu-1", "h800", true, 8, true),
 			makeComputeNode("gpu-2", "h800", true, 8, true),
 		},
@@ -1345,6 +1380,152 @@ func TestDoctorWebhooksAndVAP(t *testing.T) {
 		if !strings.Contains(outBad.String(), want) {
 			t.Fatalf("expected %q in cluster doctor output:\n%s", want, outBad.String())
 		}
+	}
+}
+
+// Tag hygiene (forbidLatestTag) is the one image-policy control a default install
+// enforces, so doctor must make its escape hatch visible: an install that turned
+// the policy off, or kept only the registry allowlist, accepts a :latest or
+// untagged workload that the chart's default now rejects.
+func TestDoctorImagePolicyPosture(t *testing.T) {
+	ctx := context.Background()
+
+	tagHygieneVAP := func(name string) *admissionregistrationv1.ValidatingAdmissionPolicy {
+		return &admissionregistrationv1.ValidatingAdmissionPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   name,
+				Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+			},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+				Validations: []admissionregistrationv1.Validation{{
+					Expression: "img.matches('^.+@sha256:[0-9a-f]{64}$') || !img.endsWith(':latest')",
+				}},
+			},
+		}
+	}
+	binding := func(
+		policyName string, actions ...admissionregistrationv1.ValidationAction,
+	) *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+		return &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   policyName + "-binding",
+				Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+			},
+			Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+				PolicyName:        policyName,
+				ValidationActions: actions,
+			},
+		}
+	}
+	allowlistOnlyVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "workspace-image-policy",
+			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+		},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: "[].exists(p, img.startsWith(p + '/'))",
+			}},
+		},
+	}
+	unrelatedVAP := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "workspace-tenant-policy",
+			Labels: map[string]string{"app.kubernetes.io/name": "workspace"},
+		},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		objs     []runtime.Object
+		severity string
+		want     []string
+	}{
+		{
+			name: "tag-hygiene-enforced",
+			objs: []runtime.Object{
+				tagHygieneVAP("workspace-image-policy"),
+				binding("workspace-image-policy", admissionregistrationv1.Deny),
+				tagHygieneVAP("workspace-workload-image-policy"),
+				binding("workspace-workload-image-policy", admissionregistrationv1.Deny),
+			},
+			severity: "PASS",
+			want: []string{
+				"container image tag hygiene enforced by",
+				"workspace-image-policy, workspace-workload-image-policy",
+			},
+		},
+		{
+			// The canary the CHANGELOG documents: the policy carries the tag rule
+			// but the binding only reports, so nothing is rejected.
+			name: "advisory-actions-warn",
+			objs: []runtime.Object{
+				tagHygieneVAP("workspace-image-policy"),
+				binding("workspace-image-policy", admissionregistrationv1.Warn, admissionregistrationv1.Audit),
+			},
+			severity: "WARN",
+			want: []string{
+				"workspace-image-policy is bound with advisory actions only",
+				"reported but not rejected",
+				"actions=[Deny]",
+			},
+		},
+		{
+			// A rolled-back install can leave the policy without its binding; the
+			// other checks FAIL it, and the posture must not read as enforced.
+			name: "unbound-policy-warns",
+			objs: []runtime.Object{
+				tagHygieneVAP("workspace-image-policy"),
+			},
+			severity: "WARN",
+			want: []string{
+				"workspace-image-policy has no binding and rejects nothing",
+			},
+		},
+		{
+			name: "allowlist-only-warns",
+			objs: []runtime.Object{
+				allowlistOnlyVAP,
+				binding("workspace-image-policy", admissionregistrationv1.Deny),
+			},
+			severity: "WARN",
+			want: []string{
+				"workspace-image-policy does not reject :latest or untagged images",
+				"forbidLatestTag=true",
+			},
+		},
+		{
+			name:     "policy-disabled-warns",
+			objs:     []runtime.Object{unrelatedVAP},
+			severity: "WARN",
+			want: []string{
+				"no workspace image policy found, so :latest and untagged images are accepted",
+				"admissionPolicy.imagePolicy.enabled=true",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, kube, _, _, out, _ := newFullTestService(t, tc.objs, nil)
+			kube.Discovery().(*fakediscovery.FakeDiscovery).Resources = fullDiscoveryResources()
+			_ = svc.Doctor(ctx, DoctorOptions{})
+			got := out.String()
+			if marker := "[" + tc.severity + "] image-policy"; !strings.Contains(got, marker) {
+				t.Fatalf("expected %q in doctor output:\n%s", marker, got)
+			}
+			for _, other := range []string{"PASS", "WARN", "FAIL"} {
+				if other == tc.severity {
+					continue
+				}
+				if strings.Contains(got, "["+other+"] image-policy") {
+					t.Fatalf("unexpected [%s] image-policy in doctor output:\n%s", other, got)
+				}
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("expected %q in doctor output:\n%s", want, got)
+				}
+			}
+		})
 	}
 }
 

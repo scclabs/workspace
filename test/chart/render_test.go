@@ -1654,13 +1654,57 @@ func TestChartDualProfileRendering(t *testing.T) {
 	})
 
 	t.Run("image-policy-defaults-enabled-and-misconfig", func(t *testing.T) {
+		// Tag hygiene is the one image-policy control that needs no site-specific
+		// configuration, so it is enforced by a default install; the registry
+		// allowlist stays empty because it can only be filled per site.
+		assertTagHygiene := func(t *testing.T, objs []*unstructured.Unstructured, name string) {
+			t.Helper()
+			vap := findObject(objs, "ValidatingAdmissionPolicy", "", name)
+			if vap == nil {
+				t.Fatalf("expected ValidatingAdmissionPolicy/%s", name)
+			}
+			raw, _ := vap.MarshalJSON()
+			body := string(raw)
+			for _, want := range []string{":latest", `^.+@sha256:[0-9a-f]{64}$`} {
+				if !strings.Contains(body, want) {
+					t.Errorf("%s missing tag-hygiene fragment %q", name, want)
+				}
+			}
+			// The registry rule is rendered only when the allowlist is non-empty; an
+			// empty list would turn its prefix match into a deny-every-image rule, so
+			// assert both the message and the rendered expression. `p.endsWith('/')`
+			// is the boundary rule that all three image policies share (the Pod and
+			// workload policies match `img`, the DevBox policy `variables.image`), and
+			// it is the expression, not the message, that decides whether the rule
+			// denies — cheap substring probes on `].exists(p,` or `startsWith(p)` both
+			// match unrelated text (a trusted-service-account variable).
+			if strings.Contains(body, "allowed registry prefix") {
+				t.Errorf("%s must not restrict registries by default: allowedRegistries is site-specific", name)
+			}
+			if strings.Contains(body, "p.endsWith('/')") {
+				t.Errorf("%s must not render the registry allowlist validation: allowedRegistries is empty by default", name)
+			}
+		}
+
 		defObjs, _ := renderChart(t, "workspace-system")
+		assertTagHygiene(t, defObjs, "testrel-workspace-image-policy")
+		assertTagHygiene(t, defObjs, "testrel-workspace-workload-image-policy")
+		if findObject(defObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-image-policy") != nil {
+			t.Error("testrel-workspace-devbox-image-policy must not render while integrations.devbox.enabled=false")
+		}
+
+		// The devbox policy follows the same default when the integration is on.
+		devboxObjs, _ := renderChart(t, "workspace-system", "--set", "integrations.devbox.enabled=true")
+		assertTagHygiene(t, devboxObjs, "testrel-workspace-devbox-image-policy")
+
+		// Escape hatch: an explicit false restores the pre-flip behavior.
+		offObjs, _ := renderChart(t, "workspace-system", "--set", "admissionPolicy.imagePolicy.enabled=false")
 		for _, name := range []string{
 			"testrel-workspace-image-policy",
 			"testrel-workspace-workload-image-policy",
 			"testrel-workspace-devbox-image-policy",
 		} {
-			if findObject(defObjs, "ValidatingAdmissionPolicy", "", name) != nil {
+			if findObject(offObjs, "ValidatingAdmissionPolicy", "", name) != nil {
 				t.Errorf("%s must not render when admissionPolicy.imagePolicy.enabled=false", name)
 			}
 		}
@@ -1717,8 +1761,16 @@ func TestChartDualProfileRendering(t *testing.T) {
 			}
 		}
 
-		// Misconfiguration: enabled=true with empty allowedRegistries and forbidLatestTag=false must fail.
-		renderChartExpectFail(t, "workspace-system", "--set", "admissionPolicy.imagePolicy.enabled=true")
+		// Misconfiguration: enabled=true with an empty allowedRegistries and
+		// forbidLatestTag turned off would enforce nothing, so the render must fail.
+		renderChartExpectFail(t, "workspace-system",
+			"--set", "admissionPolicy.imagePolicy.enabled=true",
+			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=false")
+
+		// Null-safety: an explicitly null tag-hygiene switch reads as off, and with an
+		// empty allowlist too that is the same "enforces nothing" configuration.
+		renderChartExpectFail(t, "workspace-system",
+			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=null")
 	})
 
 	t.Run("prometheus-rules-expiry-timestamp-alert", func(t *testing.T) {

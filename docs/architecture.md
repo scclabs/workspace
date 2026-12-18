@@ -78,6 +78,7 @@ Workspace ──────────────────► WorkspaceRec
 - `admissionPolicy.protectedManagedBy` 默认 `["workspace"]`；
 - `admissionPolicy.reservedSecretNames` 默认 `[]`；
 - `admissionPolicy.exemptNamespaceSuffixes` 默认 `[]`（不再硬编码 `-build` 后缀）；
+- `admissionPolicy.imagePolicy.enabled` / `forbidLatestTag` 默认 `true`（标签规范默认生效，拒绝 `:latest` 与无 tag 镜像），`allowedRegistries` 默认 `[]` —— 仓库白名单依赖站点信息，不作默认值填充；
 - `admissionPolicy.cniStatusServiceAccounts` 默认仅包含标准 Multus SA（`kube-system/multus`、`kube-system/kube-multus-ds`），`admissionPolicy.cniAnnotationPrefixes` 默认仅包含 `k8s.v1.cni.cncf.io/` 与 `v1.multus-cni.io/`；
 - 当需要与 `scclabs/imgbuild`、`scclabs/observability`、`devbox`、`training`、`overlay-nri`、`juicefs-mask` 及 Spiderpool 协同部署时，通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加全部配置。
 
