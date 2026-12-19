@@ -466,6 +466,8 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		"devbox-system",
 		"training.scclabs.dev",
 		"training-system",
+		"infer.scclabs.dev",
+		"infersvc-system",
 		"kubeport-system",
 		"overlay.nri.scclabs.dev",
 		"workspace-jfs-mask",
@@ -565,6 +567,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "integrations.training.enabled=true",
+			"--set", "integrations.infersvc.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.juicefsMask.enabled=true",
 			"--set", "integrations.kubeflow.enabled=true",
@@ -583,6 +586,9 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"testrel-workspace-integration-training-edit":    "workspace.scclabs.dev/aggregate-to-edit",
 			"testrel-workspace-integration-training-view":    "workspace.scclabs.dev/aggregate-to-view",
 			"testrel-workspace-integration-training-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
+			"testrel-workspace-integration-infersvc-edit":    "workspace.scclabs.dev/aggregate-to-edit",
+			"testrel-workspace-integration-infersvc-view":    "workspace.scclabs.dev/aggregate-to-view",
+			"testrel-workspace-integration-infersvc-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
 			"testrel-workspace-integration-kubeflow-edit":    "workspace.scclabs.dev/aggregate-to-edit",
 			"testrel-workspace-integration-kubeflow-view":    "workspace.scclabs.dev/aggregate-to-view",
 			"testrel-workspace-integration-kubeflow-runner":  "workspace.scclabs.dev/aggregate-to-external-runner",
@@ -652,6 +658,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"overlay.nri.scclabs.dev/",
 			"system:serviceaccount:devbox-system:",
 			"training.scclabs.dev",
+			"infer.scclabs.dev",
 			"persistentvolumeclaims",
 			"kubeflow.org",
 			"trainer.kubeflow.org",
@@ -665,7 +672,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			}
 		}
 
-		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system: (and never training-system).
+		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system: (and never training-system or infersvc-system).
 		args := managerContainerArgs(t, objs)
 		for _, want := range []string{
 			"--trusted-sa-prefixes=system:serviceaccount:devbox-system:",
@@ -678,8 +685,14 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "training-system") {
 				t.Errorf("training-system must NOT be in --trusted-sa-prefixes (confused-deputy guard): %q", a)
 			}
+			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "infersvc-system") {
+				t.Errorf("infersvc-system must NOT be in --trusted-sa-prefixes (confused-deputy guard): %q", a)
+			}
 			if strings.HasPrefix(a, "--enabled-integrations=") && !strings.Contains(a, "training") {
 				t.Errorf("manager --enabled-integrations missing training: %q", a)
+			}
+			if strings.HasPrefix(a, "--enabled-integrations=") && !strings.Contains(a, "infersvc") {
+				t.Errorf("manager --enabled-integrations missing infersvc: %q", a)
 			}
 		}
 
@@ -693,7 +706,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if parseErr != nil {
 			t.Fatalf("rendered workspace-platform ConfigMap failed platform.Parse: %v\n%s", parseErr, cfgYAML)
 		}
-		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.Training || !parsedCfg.Integrations.OverlayNRI {
+		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.Training || !parsedCfg.Integrations.InferSvc || !parsedCfg.Integrations.OverlayNRI {
 			t.Errorf("expected platform integrations true, got %+v", parsedCfg.Integrations)
 		}
 		if len(parsedCfg.Storage.CSIConfigMasks) != 1 || parsedCfg.Storage.CSIConfigMasks[0].MountSubPath != ".config" || parsedCfg.Storage.CSIConfigMasks[0].MaskFileName != "empty" {
@@ -702,6 +715,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		for _, want := range []string{
 			"devbox: true",
 			"training: true",
+			"infersvc: true",
 			"overlayNRI: true",
 			"provisioner: csi.juicefs.com",
 			"storageClassPrefix: shared-juice",
@@ -711,6 +725,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"- testrel-workspace-webhook-server-cert",
 			"- devbox-system",
 			"- training-system",
+			"- infersvc-system",
 			"- kubeflow-system",
 			"- kuberay-system",
 			"- jobset-system",
@@ -720,6 +735,89 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			if !strings.Contains(cfgYAML, want) {
 				t.Errorf("workspace-platform ConfigMap missing %q:\n%s", want, cfgYAML)
 			}
+		}
+	})
+
+	t.Run("infersvc-integration-standalone-toggle", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system",
+			"--set", "crd.enabled=false",
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+			"--set", "integrations.infersvc.enabled=true",
+		)
+		assertUniqueResources(t, objs)
+
+		inferResources := []string{"inferenceservices", "modelroutes", "lorabindings", "rolloutchannels"}
+		rwVerbs := []string{"create", "delete", "get", "list", "patch", "update", "watch"}
+		roVerbs := []string{"get", "list", "watch"}
+		statusVerbs := []string{"get"}
+
+		roleChecks := []struct {
+			name     string
+			aggLabel string
+			verbs    []string
+		}{
+			{"testrel-workspace-integration-infersvc-edit", "workspace.scclabs.dev/aggregate-to-edit", rwVerbs},
+			{"testrel-workspace-integration-infersvc-view", "workspace.scclabs.dev/aggregate-to-view", roVerbs},
+			{"testrel-workspace-integration-infersvc-runner", "workspace.scclabs.dev/aggregate-to-external-runner", rwVerbs},
+		}
+		for _, rc := range roleChecks {
+			cr := findObject(objs, "ClusterRole", "", rc.name)
+			if cr == nil {
+				t.Fatalf("expected ClusterRole/%s", rc.name)
+			}
+			if got := cr.GetLabels()[rc.aggLabel]; got != "true" {
+				t.Errorf("ClusterRole/%s missing %s=true, got %q", rc.name, rc.aggLabel, got)
+			}
+			for _, res := range inferResources {
+				if got := roleVerbsForResource(t, cr, "infer.scclabs.dev", res); !slices.Equal(got, rc.verbs) {
+					t.Errorf("ClusterRole/%s infer.scclabs.dev/%s verbs = %v, want %v", rc.name, res, got, rc.verbs)
+				}
+				if got := roleVerbsForResource(t, cr, "infer.scclabs.dev", res+"/status"); !slices.Equal(got, statusVerbs) {
+					t.Errorf("ClusterRole/%s infer.scclabs.dev/%s/status verbs = %v, want %v", rc.name, res, got, statusVerbs)
+				}
+			}
+		}
+
+		// Confused-deputy guard: infersvc-system must NEVER enter --trusted-sa-prefixes,
+		// while --enabled-integrations includes infersvc.
+		args := managerContainerArgs(t, objs)
+		if !containsArg(args, "--trusted-sa-prefixes=") {
+			t.Errorf("infersvc-only render must keep --trusted-sa-prefixes= empty; got %v", args)
+		}
+		if !containsArg(args, "--enabled-integrations=infersvc") {
+			t.Errorf("infersvc-only render must pass --enabled-integrations=infersvc; got %v", args)
+		}
+
+		// workspace-platform ConfigMap enables integrations.infersvc and adds infersvc-system to trustedControllerNamespaces.
+		cm := findObject(objs, "ConfigMap", "workspace-system", "workspace-platform")
+		if cm == nil {
+			t.Fatal("expected workspace-platform ConfigMap")
+		}
+		cfgYAML, _, _ := unstructured.NestedString(cm.Object, "data", "config.yaml")
+		parsedCfg, err := platform.ParseStrict([]byte(cfgYAML))
+		if err != nil {
+			t.Fatalf("rendered workspace-platform ConfigMap failed ParseStrict: %v\n%s", err, cfgYAML)
+		}
+		if !parsedCfg.Integrations.InferSvc {
+			t.Errorf("expected parsedCfg.Integrations.InferSvc=true, got %+v", parsedCfg.Integrations)
+		}
+		if !slices.Contains(parsedCfg.Security.TrustedControllerNamespaces, "infersvc-system") {
+			t.Errorf("expected infersvc-system in trustedControllerNamespaces, got %v", parsedCfg.Security.TrustedControllerNamespaces)
+		}
+
+		// tenant-policy includes infersvc-system in trustedControllerNamespaces (isSystemController)
+		// without exempting it from not-trusted-controller.
+		tenantVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")
+		if tenantVAP == nil {
+			t.Fatal("expected tenant-policy")
+		}
+		ts := vapExpressionsText(tenantVAP)
+		if !strings.Contains(ts, "'infersvc-system'") {
+			t.Errorf("tenant-policy missing 'infersvc-system' in trustedControllerNamespaces")
+		}
+		if strings.Contains(ts, "system:serviceaccount:infersvc-system:") {
+			t.Errorf("tenant-policy must NOT exempt system:serviceaccount:infersvc-system: as a trusted SA prefix")
 		}
 	})
 
@@ -2145,6 +2243,8 @@ func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
 			"observability",
 			"obs.scclabs.dev",
 			"devbox",
+			"infersvc",
+			"infer.scclabs.dev",
 			"spiderpool",
 			"ipam.spidernet.io",
 			"kubeflow",
@@ -2179,9 +2279,16 @@ func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
 			"system:serviceaccount:spiderpool:spiderpool-agent",
 			"ipam.spidernet.io/ip",
 			"'-build'",
+			"infer.scclabs.dev",
+			"infersvc-system",
 		} {
 			if !strings.Contains(raw, want) {
 				t.Errorf("ecosystem preset render missing %q", want)
+			}
+		}
+		for _, a := range managerContainerArgs(t, objs) {
+			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "infersvc-system") {
+				t.Errorf("ecosystem preset must NOT add infersvc-system to --trusted-sa-prefixes: %q", a)
 			}
 		}
 	})
@@ -2196,6 +2303,7 @@ func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
 			"--set", "integrations.lws.enabled=true",
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "integrations.training.enabled=true",
+			"--set", "integrations.infersvc.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.corp}",
@@ -2657,6 +2765,7 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			"--set", "certManager.enabled=true",
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "integrations.training.enabled=true",
+			"--set", "integrations.infersvc.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.gatewayAPI.enabled=true",
 			"--set", "platform.config.gateway.name=gw",

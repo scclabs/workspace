@@ -1,5 +1,6 @@
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $training := eq (include "workspace.integrationEnabled" (dict "name" "training" "context" .)) "true" }}
+{{- $infersvc := eq (include "workspace.integrationEnabled" (dict "name" "infersvc" "context" .)) "true" }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
 {{- $juicefsMask := eq (include "workspace.integrationEnabled" (dict "name" "juicefsMask" "context" .)) "true" }}
 {{- $gatewayAPI := eq (include "workspace.integrationEnabled" (dict "name" "gatewayAPI" "context" .)) "true" }}
@@ -15,6 +16,9 @@
 {{- end }}
 {{- if $training }}
 {{-   $_ := set $intDefaults "training" true }}
+{{- end }}
+{{- if $infersvc }}
+{{-   $_ := set $intDefaults "infersvc" true }}
 {{- end }}
 {{- if $overlayNRI }}
 {{-   $_ := set $intDefaults "overlayNRI" true }}

@@ -1,5 +1,5 @@
 ## Optional preset values overlay for internal SCCLabs full-stack deployments
-## running sibling projects (imgbuild, observability, devbox, training,
+## running sibling projects (imgbuild, observability, devbox, training, infersvc,
 ## overlay-nri, juicefs-mask) and Spiderpool/Multus IPAM.
 ##
 ## Usage:
@@ -11,6 +11,8 @@ integrations:
   devbox:
     enabled: true
   training:
+    enabled: true
+  infersvc:
     enabled: true
   overlayNRI:
     enabled: true
@@ -108,6 +110,9 @@ platform:
     ## Companion Training Helm values (avoid overlapping 0.0.0.0/0 NetworkPolicy
     ## unioning with Workspace CiliumNetworkPolicy):
     ##   controller.enableTaskNetworkPolicy: false
+    ##
+    ## Companion InferSvc Helm values (enable Workspace InstanceType resolution):
+    ##   integrations.workspace.enabled: true
 
 registry:
   harbor:

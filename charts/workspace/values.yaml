@@ -10,6 +10,11 @@ integrations:
   ## platform.config.integrations.training.
   training:
     enabled: false
+  ## SCCLabs InferSvc CRDs (infer.scclabs.dev: InferenceService, ModelRoute,
+  ## LoRABinding, RolloutChannel) in aggregated RBAC, infersvc-system
+  ## trustedControllerNamespaces, and platform.config.integrations.infersvc.
+  infersvc:
+    enabled: false
   ## Node overlay-nri integration (overlay.nri.scclabs.dev/* VAP guards and
   ## platform.config.integrations.overlayNRI).
   overlayNRI:
