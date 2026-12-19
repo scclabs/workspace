@@ -12,7 +12,7 @@
 
 设计原则：
 
-- **核心零外部耦合、外部与兄弟集成全按需（`integrations.*`）**。默认安装仅覆盖核心 Kubernetes 资源与 4 个 `workspace.scclabs.dev` CRD，默认渲染产物中 **0 硬编码**任何兄弟项目（`imgbuild`、`observability`、`devbox`、`training`、`overlayNRI`、`juicefsMask`、`gatewayAPI`）或第三方 AI 算子/CNI（`spiderpool`、`kubeflow`、`ray`、`jobset`、`lws`、`agents`）。启用任意 `integrations.*` 后，Helm Chart 自动通过 Kubernetes `ClusterRole` `aggregationRule`、`workspace-platform` ConfigMap、Webhook 规则、`--enabled-integrations` 参数与 VAP 统一联动；内部全栈部署可叠加 `charts/workspace/presets/scclabs-ecosystem-values.yaml`。
+- **核心零外部耦合、外部与兄弟集成全按需（`integrations.*`）**。默认安装仅覆盖核心 Kubernetes 资源与 4 个 `workspace.scclabs.dev` CRD，默认渲染产物中 **0 硬编码**任何兄弟项目（`imgbuild`、`observability`、`devbox`、`training`、`infersvc`、`overlayNRI`、`juicefsMask`、`gatewayAPI`）或第三方 AI 算子/CNI（`spiderpool`、`kubeflow`、`ray`、`jobset`、`lws`、`agents`）。启用任意 `integrations.*` 后，Helm Chart 自动通过 Kubernetes `ClusterRole` `aggregationRule`、`workspace-platform` ConfigMap、Webhook 规则、`--enabled-integrations` 参数与 VAP 统一联动；内部全栈部署可叠加 `charts/workspace/presets/scclabs-ecosystem-values.yaml`。
 - **计算配额由 Kueue 托管**。Operator 默认不创建 `LimitRange`（仅当 `quota.limitRange` 显式配置时投影 `LimitRange/namespace-limits`），默认 `ResourceQuota` 中不出现 `cpu` / `memory` / `nvidia.com/gpu`（在关闭 Kueue 或 `Optional` 模式下可通过 `quota.maxCPU` / `maxMemory` / `maxGPUs` 显式限制）。
 - **节点上下线归外部，动态容量自动收敛**。外部潮汐控制器直接执行节点 `cordon`/`drain`/上下线或打 `workspace.scclabs.dev/node-warming` 污点；`ResourcePool` 与 `CohortProjectionReconciler` 只统计 Ready 且未 Cordon/未预热/硬件健康的节点，自动更新根 Cohort `root-gpu-pool` 的弹性容量。
 - **Webhook 零 APIServer 网络查询（纯本地内存投影缓存）**。`suspend`、`resourcePools`、`storagePools` 全部由 `ResourceQuota` 与 Kueue 对象强制执行；`WorkspaceMutator` 在 `Workspace` 创建期将 `WorkspaceTemplate` 默认值直接物化至 `Workspace.spec`；`PodMutator`（拦截 `pods` `CREATE` 与 `pods/ephemeralcontainers` `UPDATE`）与 `WorkloadMutator`（含 `*/scale` 子资源）100% 命中本地内存投影缓存读取物化后的 `Workspace`、`InstanceType` 及 `Secret`/`ConfigMap`/属主 `PartialObjectMetadata` 摘要，消除热路径 APIServer GET RTT，并通过 K8s 1.30+ CEL `matchConditions`（`not-deleting`、`skip-noop-update`）过滤删除与无变化更新；安全底线由 `ValidatingAdmissionPolicy`（VAP）兜底。
@@ -80,11 +80,11 @@ Workspace ──────────────────► WorkspaceRec
 - `admissionPolicy.exemptNamespaceSuffixes` 默认 `[]`（不再硬编码 `-build` 后缀）；
 - `admissionPolicy.imagePolicy.enabled` / `forbidLatestTag` 默认 `true`（标签规范默认生效，拒绝 `:latest` 与无 tag 镜像），`allowedRegistries` 默认 `[]` —— 仓库白名单依赖站点信息，不作默认值填充；
 - `admissionPolicy.cniStatusServiceAccounts` 默认仅包含标准 Multus SA（`kube-system/multus`、`kube-system/kube-multus-ds`），`admissionPolicy.cniAnnotationPrefixes` 默认仅包含 `k8s.v1.cni.cncf.io/` 与 `v1.multus-cni.io/`；
-- 当需要与 `scclabs/imgbuild`、`scclabs/observability`、`devbox`、`training`、`overlay-nri`、`juicefs-mask` 及 Spiderpool 协同部署时，通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加全部配置。
+- 当需要与 `scclabs/imgbuild`、`scclabs/observability`、`devbox`、`training`、`infersvc`、`overlay-nri`、`juicefs-mask` 及 Spiderpool 协同部署时，通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加全部配置。
 
 ### 解耦集成架构（`integrations.*`）
 
-- **默认零耦合**：核心 Chart 默认将全部 12 个 `integrations.*` 开关设为 `false`（含 `cilium` 与 `multus`），仅安装核心 Kubernetes 工作负载规则、核心租户安全 VAP 与最小 RBAC，无任何第三方 CRD 依赖；
+- **默认零耦合**：核心 Chart 默认将全部 13 个 `integrations.*` 开关设为 `false`（含 `cilium` 与 `multus`），仅安装核心 Kubernetes 工作负载规则、核心租户安全 VAP 与最小 RBAC，无任何第三方 CRD 依赖；
 - **声明式按需开启**：每个集成开关同时联动 5 层：
   1. **聚合 RBAC**：通过 `workspace.resourceName` 安装带 `workspace.scclabs.dev/aggregate-to-{edit,view,external-runner,catalog-viewer}: "true"` 标签的独立 `ClusterRole`（`workspace-admin` 自动聚合 `edit`）；
   2. **Webhook 与 `manager-role`**：仅在对应开关开启时为第三方 CRD 添加 Webhook 规则与只读 `get`/`list`/`watch` 权限；

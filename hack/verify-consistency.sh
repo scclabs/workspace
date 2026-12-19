@@ -256,7 +256,7 @@ section "8. Zero sibling/third-party hardcoding in default helm template render"
 
 if command -v helm >/dev/null 2>&1; then
   helm template workspace charts/workspace --namespace workspace-system --set crd.enabled=false >"$tmp_dir/default-render.yaml"
-  coupling_pattern='imgbuild|observability|obs\.scclabs\.dev|devbox|spiderpool|ipam\.spidernet\.io|ciliumnetworkpolicies|multi-networkpolicies|workspace\.scclabs\.dev/build-for|gateway\.scclabs\.dev/|training\.scclabs\.dev|training-system'
+  coupling_pattern='imgbuild|observability|obs\.scclabs\.dev|devbox|spiderpool|ipam\.spidernet\.io|ciliumnetworkpolicies|multi-networkpolicies|workspace\.scclabs\.dev/build-for|gateway\.scclabs\.dev/|training\.scclabs\.dev|training-system|infer\.scclabs\.dev|infersvc-system|infersvc'
   if grep -niE "$coupling_pattern" "$tmp_dir/default-render.yaml" >"$tmp_dir/coupling-leaks.txt"; then
     fail "default helm template render leaked sibling/third-party hardcoding:"
     head -n 30 "$tmp_dir/coupling-leaks.txt" | sed 's/^/        /' >&2

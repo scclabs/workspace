@@ -741,6 +741,8 @@ network:
   serviceCIDRs: [10.96.0.0/12]
 integrations:
   devBox: true
+  training: true
+  infersvc: true
   overlayNRI: true
 storage:
   defaultTrashRetention: 24h
@@ -797,7 +799,7 @@ security:
 	if !full.HasIPv6CIDRs() {
 		t.Fatal("expected HasIPv6CIDRs=true")
 	}
-	if !full.Integrations.DevBox || !full.Integrations.OverlayNRI {
+	if !full.Integrations.DevBox || !full.Integrations.Training || !full.Integrations.InferSvc || !full.Integrations.OverlayNRI {
 		t.Fatalf("unexpected integrations: %+v", full.Integrations)
 	}
 	if len(full.Storage.CSIConfigMasks) != 1 || full.Storage.CSIConfigMasks[0].Provisioner != "csi.juicefs.com" {

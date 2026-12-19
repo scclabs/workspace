@@ -468,8 +468,8 @@ Validate identity namespaces: distinct, valid DNS-1123 labels, and not reserved 
 {{/*
 Opt-in integration toggle helper (null-safe under --reuse-values).
 Input dict:
-  - name: integration key under .Values.integrations (e.g. "devbox", "overlayNRI", "juicefsMask",
-          "gatewayAPI", "kubeflow", "ray", "jobset", "lws", "agents")
+  - name: integration key under .Values.integrations (e.g. "devbox", "training", "infersvc",
+          "overlayNRI", "juicefsMask", "gatewayAPI", "kubeflow", "ray", "jobset", "lws", "agents")
   - context: root template context
 */}}
 {{- define "workspace.integrationEnabled" -}}
@@ -501,7 +501,7 @@ are included so controller and ShardRebalancer integration guards match granted 
 {{- if eq (include "workspace.multusRBACEnabled" $) "true" -}}
 {{-   $enabled = append $enabled "multus" -}}
 {{- end -}}
-{{- range $name := list "devbox" "training" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
+{{- range $name := list "devbox" "training" "infersvc" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}
@@ -639,6 +639,9 @@ Returns JSON {"items": [...]}.
 {{-   end -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" "training" "context" .)) "true" -}}
 {{-     $list = append $list "training-system" -}}
+{{-   end -}}
+{{-   if eq (include "workspace.integrationEnabled" (dict "name" "infersvc" "context" .)) "true" -}}
+{{-     $list = append $list "infersvc-system" -}}
 {{-   end -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" -}}
 {{-     $list = concat $list (list "kubeflow" "kubeflow-system") -}}
