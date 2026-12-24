@@ -509,13 +509,14 @@ func ClusterQueue(opts ClusterQueueOptions) *unstructured.Unstructured {
 			keyWeight: strconv.Itoa(int(*opts.FairSharingWeight)),
 		}
 	}
+	stopPolicy := "None"
 	if opts.Suspend {
-		stopPolicy := string(v1.SuspendPolicyHold)
+		stopPolicy = string(v1.SuspendPolicyHold)
 		if opts.StopPolicy == string(v1.SuspendPolicyHoldAndDrain) {
 			stopPolicy = string(v1.SuspendPolicyHoldAndDrain)
 		}
-		spec[keyStopPolicy] = stopPolicy
 	}
+	spec[keyStopPolicy] = stopPolicy
 
 	u := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: metaObj,

@@ -558,7 +558,8 @@ func unstructuredSpecMatches(desired, existing *unstructured.Unstructured) bool 
 		return unstructuredValueEqual(desired.Object["value"], existing.Object["value"]) &&
 			unstructuredString(desired.Object["description"]) == unstructuredString(existing.Object["description"])
 	default:
-		return unstructuredValueEqual(dSpec, eSpec)
+		return unstructuredValueEqual(dSpec, eSpec) &&
+			unstructuredValueEqual(desired.Object["specs"], existing.Object["specs"])
 	}
 }
 

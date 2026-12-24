@@ -1,8 +1,17 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
 {{- $imgPol := $adm.imagePolicy | default dict }}
-{{- if $imgPol.enabled }}
+{{- $imgEnabled := true }}
+{{- if and (hasKey $imgPol "enabled") (eq (toString $imgPol.enabled) "false") }}
+{{-   $imgEnabled = false }}
+{{- end }}
+{{- if $imgEnabled }}
 {{- $registries := $imgPol.allowedRegistries | default list }}
-{{- $forbidLatest := $imgPol.forbidLatestTag | default false }}
+{{- $forbidLatest := false }}
+{{- if not (hasKey $adm "imagePolicy") }}
+{{-   $forbidLatest = true }}
+{{- else }}
+{{-   $forbidLatest = $imgPol.forbidLatestTag | default false }}
+{{- end }}
 {{- if and (eq (len $registries) 0) (not $forbidLatest) }}
 {{- fail "admissionPolicy.imagePolicy.enabled=true requires non-empty admissionPolicy.imagePolicy.allowedRegistries or admissionPolicy.imagePolicy.forbidLatestTag=true" }}
 {{- end }}

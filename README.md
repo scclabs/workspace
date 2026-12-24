@@ -9,7 +9,7 @@
 | `InstanceType` | `it` | Cluster | 静态算力规格目录（CPU、内存、多厂商 GPU / 受控 MIG、受限白名单 RDMA 注解、nodeSelector、容忍度；Tier 0 可写） |
 | `ResourcePool` | `rp` | Cluster | 物理硬件供给池、自定义污点权属、N+1 热备、Kueue TAS 拓扑声明（`topologyLevels`/`topologyName`）与动态容量/`freeGPUBuckets` 观测（Tier 0 可写） |
 | `Workspace` | `ws` | Cluster | 统一租户治理边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 按需模块 `network` / `quota` / `compute`（`reserved`/`ondemand`/`spot` 三层队列） / `storagePools` 白名单 + 共享资源同步 + 原生 Tier 2 RBAC 过期清理与冻结 |
-| `WorkspaceTemplate` | `wst` | Cluster | Tier 0 预置模板（`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,deletionProtection,lifecycle}`），由 `WorkspaceMutator`（及控制器兜底）在创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
+| `WorkspaceTemplate` | `wst` | Cluster | Tier 0 预置模板（`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,agentAccess,deletionProtection,lifecycle}`），由 `WorkspaceMutator`（及控制器兜底）在创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
 
 设计原则：
 

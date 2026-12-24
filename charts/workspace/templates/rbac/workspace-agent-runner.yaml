@@ -84,8 +84,6 @@ rules:
   - replicasets/scale
   verbs:
   - get
-  - update
-  - patch
 - apiGroups:
   - batch
   resources:

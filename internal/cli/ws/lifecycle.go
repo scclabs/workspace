@@ -95,8 +95,12 @@ func (s *Service) setWorkspaceSuspend(ctx context.Context, wsName string, suspen
 	specPatch := map[string]any{
 		"suspend": suspend,
 	}
-	if suspend && drain {
-		specPatch["suspendPolicy"] = v1.SuspendPolicyHoldAndDrain
+	if suspend {
+		if drain {
+			specPatch["suspendPolicy"] = v1.SuspendPolicyHoldAndDrain
+		} else {
+			specPatch["suspendPolicy"] = v1.SuspendPolicyHold
+		}
 	}
 	patchBytes, err := json.Marshal(map[string]any{"spec": specPatch})
 	if err != nil {

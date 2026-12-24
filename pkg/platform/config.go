@@ -1239,6 +1239,10 @@ func validateInstanceTypeRDMA(rdma InstanceTypeRDMA, extraGPUs []string) error {
 		return fmt.Errorf("instanceTypes.rdma.resources has %d entries; max is 8", len(rdma.Resources))
 	}
 	for name, qty := range rdma.Resources {
+		resStr := string(name)
+		if !strings.Contains(resStr, "/") || len(validation.IsQualifiedName(resStr)) > 0 {
+			return fmt.Errorf("instanceTypes.rdma.resources[%q] must be a valid extended resource name", name)
+		}
 		if isForbiddenRDMAResource(name, extraGPUs) {
 			return fmt.Errorf("instanceTypes.rdma.resources must not declare base/GPU/MIG resource %q", name)
 		}

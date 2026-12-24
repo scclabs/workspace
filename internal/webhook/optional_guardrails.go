@@ -199,11 +199,20 @@ func applyOptionalNativePodSpec(
 	}
 
 	if rdmaRequested {
-		matchedIT, err := resolveOptionalRDMAInstanceType(ctx, c, bounds.gpu, spec.NodeSelector)
+		matchedIT, err := resolveOptionalRDMAInstanceType(ctx, c, bounds, spec.NodeSelector)
 		if err != nil {
 			return false, err
 		}
 		if matchedIT.Spec.RDMA != nil {
+			if matchedIT.Spec.RDMA.Mode != "" &&
+				matchedIT.Spec.RDMA.Mode != v1.RDMAModeMultus &&
+				matchedIT.Spec.RDMA.Mode != v1.RDMAModeIB {
+				return false, denyErr(
+					reasonRDMAPolicy,
+					"InstanceType %q uses forbidden RDMA mode %q; only Multus or IB is allowed",
+					matchedIT.Name, matchedIT.Spec.RDMA.Mode,
+				)
+			}
 			if err := cfg.ValidateRDMAAnnotations(matchedIT.Spec.RDMA.Annotations); err != nil {
 				return false, fmt.Errorf("InstanceType %q: %w", matchedIT.Name, err)
 			}
@@ -278,6 +287,11 @@ func rejectOptionalUnauthorizedDevices(spec *corev1.PodSpec, configuredRDMA core
 			return err
 		}
 		if err := checkList("pod spec.resources", "", spec.Resources.Limits); err != nil {
+			return err
+		}
+	}
+	if len(spec.Overhead) > 0 {
+		if err := checkList("pod spec.overhead", "", spec.Overhead); err != nil {
 			return err
 		}
 	}
@@ -460,11 +474,19 @@ func maxGPUMap(dst *map[corev1.ResourceName]int64, src map[corev1.ResourceName]i
 }
 
 type podResourceUpperBounds struct {
-	gpu       int32
-	nvidiaGPU int32
-	migGPU    int32
-	milliCPU  int64
-	memBytes  int64
+	gpu           int32
+	nvidiaGPU     int32
+	migGPU        int32
+	milliCPU      int64
+	memBytes      int64
+	gpuByResource map[corev1.ResourceName]int32
+}
+
+func (b podResourceUpperBounds) gpuForResource(res corev1.ResourceName) int32 {
+	if res == instancetype.ResourceGPU {
+		return b.nvidiaGPU
+	}
+	return b.gpuByResource[res]
 }
 
 type resourceTuple struct {
@@ -506,20 +528,11 @@ func addOverheadToTuple(t *resourceTuple, overhead corev1.ResourceList, extraGPU
 			return err
 		}
 		var err error
-		switch {
-		case name == corev1.ResourceCPU:
+		switch name {
+		case corev1.ResourceCPU:
 			t.cpu, err = checkedAddInt64(t.cpu, q.MilliValue(), string(corev1.ResourceCPU))
-		case name == corev1.ResourceMemory:
+		case corev1.ResourceMemory:
 			t.mem, err = checkedAddInt64(t.mem, q.Value(), string(corev1.ResourceMemory))
-		case name == instancetype.ResourceGPU:
-			t.nv, err = checkedAddInt64(t.nv, q.Value(), string(instancetype.ResourceGPU))
-		case instancetype.IsMIGResourceName(name):
-			t.mig, err = checkedAddInt64(t.mig, q.Value(), "mig")
-		case instancetype.IsGPUResourceNameWithExtra(name, extraGPUs):
-			if t.extra == nil {
-				t.extra = make(map[corev1.ResourceName]int64, 1)
-			}
-			t.extra[name], err = checkedAddInt64(t.extra[name], q.Value(), string(name))
 		}
 		if err != nil {
 			return err
@@ -609,6 +622,14 @@ func podUpperBoundResourcesWithExtra(spec *corev1.PodSpec, extraGPUs []string) (
 		milliCPU: total.cpu,
 		memBytes: total.mem,
 	}
+	if len(total.extra) > 0 {
+		out.gpuByResource = make(map[corev1.ResourceName]int32, len(total.extra))
+		for k, v := range total.extra {
+			if v > 0 {
+				out.gpuByResource[k] = int32(min(v, maxSafeGPUCount))
+			}
+		}
+	}
 	if total.nv > 0 {
 		out.nvidiaGPU = int32(min(total.nv, maxSafeGPUCount))
 	}
@@ -693,10 +714,10 @@ func validateOptionalResourceGuardrails(
 func resolveOptionalRDMAInstanceType(
 	ctx context.Context,
 	c client.Reader,
-	gpu int32,
+	bounds podResourceUpperBounds,
 	nodeSelector map[string]string,
 ) (*v1.InstanceType, error) {
-	if gpu <= 0 {
+	if bounds.gpu <= 0 {
 		return nil, denyErr(
 			reasonRDMAPolicy,
 			"%s=true without an InstanceType requires a full-node GPU request (got 0 GPUs)",
@@ -707,6 +728,9 @@ func resolveOptionalRDMAInstanceType(
 	if err := c.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list instance types for RDMA validation: %w", err)
 	}
+	slices.SortFunc(list.Items, func(a, b v1.InstanceType) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 	pinnedSlug := ""
 	if raw := nodeSelector[naming.LabelGPUModel]; raw != "" {
 		pinnedSlug = naming.GPUSlug(raw)
@@ -722,18 +746,23 @@ func resolveOptionalRDMAInstanceType(
 		if pinnedSlug != "" && !instanceTypeMatchesGPUSlug(it, pinnedSlug) {
 			continue
 		}
+		itRes := instancetype.GPUResourceName(it.Spec.GPUModel)
+		vendorGPU := bounds.gpuForResource(itRes)
+		if vendorGPU <= 0 {
+			continue
+		}
 		if it.Spec.GPU > maxRequiredGPU {
 			maxRequiredGPU = it.Spec.GPU
 		}
-		if gpu >= it.Spec.GPU && (best == nil || it.Spec.GPU > best.Spec.GPU) {
+		if vendorGPU >= it.Spec.GPU && (best == nil || it.Spec.GPU > best.Spec.GPU) {
 			best = it
 		}
 	}
-	if best == nil || gpu < maxRequiredGPU {
+	if best == nil || bounds.gpuForResource(instancetype.GPUResourceName(best.Spec.GPUModel)) < maxRequiredGPU {
 		return nil, denyErr(
 			reasonRDMAPolicy,
 			"%s=true without an InstanceType requires a full-node GPU request matching an RDMA-capable InstanceType (requested %d GPU(s))",
-			naming.LabelNetworkRDMA, gpu,
+			naming.LabelNetworkRDMA, bounds.gpu,
 		)
 	}
 	return best, nil

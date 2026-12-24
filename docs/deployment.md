@@ -143,6 +143,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `admissionPolicy.reservedSecretNames` | `[]` | 保留 Secret 名称列表：受 `secret-policy` 保护并禁止租户 Pod 在 `volumes`/`projected`/`env`/`envFrom` 中引用（托管拉取密钥仍可通过 `imagePullSecrets` 使用；证书 Secret 与 `reservedSecretPrefixes` 亦禁止 `imagePullSecrets`；启用 `registry.enabled=true` 时自动追加 `registry.harbor.pullSecretName`） |
 | `admissionPolicy.reservedSecretPrefixes` | `[]` | 保留 Secret 名称前缀列表：受 `secret-policy` 与 `tenant-policy` 全路径（含 `imagePullSecrets`）拦截保护（启用 `devbox` 时自动追加 `devbox-commit-`） |
 | `admissionPolicy.imagePolicy.{enabled,allowedRegistries,forbidLatestTag,actions}` | `true` / `[]` / `true` / `[Deny]` | 镜像标签规范与可选仓库白名单 VAP（默认开启标签规范：拒绝 `:latest` 与无 tag 镜像；`allowedRegistries` 留空即不校验仓库来源，由站点按需填充，无尾斜杠主机名强制 `/` 边界，拒绝 `:v1` 与非 64 位小写 hex 摘要；`enabled=true` 时 `allowedRegistries` 为空且 `forbidLatestTag` 非 true 会渲染失败；`enabled=false` 完全不渲染） |
+| `admissionPolicy.agentAPF.{enabled,namespaces,matchingPrecedence,nominalConcurrencyShares,lendablePercent,queues,handSize,queueLengthLimit}` | `false` / `[]` / `5000` / `5` / `50` / `16` / `2` / `10` | 可选 `PriorityLevelConfiguration` + `FlowSchema`，为列出命名空间的 `ws-agent-view`/`ws-agent-runner` 施加专属 API Priority & Fairness 限流（`enabled=true` 时 `namespaces` 必填具体命名空间列表） |
 | `prometheus.enabled` / `prometheus.rules.enabled` / `prometheus.tlsConfig.{caSecretName,caSecretKey,insecureSkipVerify}` | `false` / `false` / `""` / `"ca.crt"` / `false` | 渲染 `ServiceMonitor`（含独立 Webhook 与 `global-controller` Endpoint）；`metrics.secure=true` 且未开 `certManager.enabled` 与 `caSecretName` 时必须显式设置 `insecureSkipVerify: true` 才会跳过 TLS 校验（不再静默降级） |
 | `networkPolicy.enabled` | `false` | 限制 manager、`global-controller` 与独立 webhook 入站流量，自动放行 `:8081` 健康探针与指标/Webhook 端口 |
 | `platform.config` | `{}` | 与 Chart 推导出的配置默认项合并后渲染到 `workspace-platform` ConfigMap |
@@ -164,6 +165,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `workspace-edit` | `project-member-edit` | `workspace.scclabs.dev/aggregate-to-edit: "true"` | 项目开发者（`pods`/`pvcs` 读写、可选 `pods/exec`/`attach`、`pods/portforward`、已启用集成读写及常规资源只读） |
 | `workspace-view` | `project-member-view` | `workspace.scclabs.dev/aggregate-to-view: "true"` | 只读排障视角（含常规负载与已启用集成只读，不含 `secrets`） |
 | `workspace-external-runner` | `workspace-external-runner-core` | `workspace.scclabs.dev/aggregate-to-external-runner: "true"` | 外部 kubeconfig 运行角色（默认不含 `secrets` 读写；交互式 exec/attach/portforward 默认关闭，受 `rbac.allowRunnerPodExec` 控制） |
+| `workspace-agent-runner` | `workspace-agent-runner-core` | `workspace.scclabs.dev/aggregate-to-agent-runner: "true"` | 命名空间内 Agent 运行角色（由 `Workspace.spec.agentAccess.mode=Runner` 绑定给 `ws-agent-runner`；零 `secrets`、零 `pods/exec`、零 PVC 写删、零 `*/scale` 写权、零 `deletecollection`，集成资源仅聚合只读） |
 | `workspace-catalog-viewer` | `workspace-catalog-viewer-core` | `workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"` | 外部账号集群只读目录（`instancetypes`/`priorityclasses`/`storageclasses`，开启 `kubeflow` 时聚合 `clustertrainingruntimes`，开启 `devbox` 时聚合 `devboxtemplates`） |
 
 ## Manager 参数
@@ -339,8 +341,8 @@ podSecurity:
 - **`defaultQuota` 零值警告**：省略字段表示不限制，显式设置为 `0` 会向 `ResourceQuota` 写入 `"0"` 从而阻止租户创建任何该类型资源。
 - **双栈原生 `NetworkPolicy` IPv6 兜底激活**：默认 `defaultEgressDenyCIDRs` 已包含 IPv6 IMDS/link-local 地址（`fd00:ec2::254/128`、`fe80::/10`）。
 - **`sharedResources.secrets` 源 Secret 安全校验**：所有镜像源 Secret 均须携带 `workspace.scclabs.dev/shareable: "true"` 且位于平台命名空间；敏感类型、平台标签 Secret 与 `security.blockedSharedSecretNames`（自动纳入 Webhook 与 Metrics 证书 Secret）始终禁止镜像。
-- **废弃配置迁移时间表（`v0.27` / `v1alpha2`）**：
-  - 平台配置顶层 `defaultHotSpareNodes`（改用 `compute.defaultHotSpareNodes`）与 `network.sandboxNamespace`（改用 `network.globalIngressAllowNamespaces`）已废弃并计划于 `v0.27` 移除，`kubectl ws doctor` 会输出迁移提示；
+- **废弃配置迁移时间表（`v0.28` / `v1alpha2`）**：
+  - 平台配置顶层 `defaultHotSpareNodes`（改用 `compute.defaultHotSpareNodes`）与 `network.sandboxNamespace`（改用 `network.globalIngressAllowNamespaces`）已废弃并计划于 `v0.28` 移除，`kubectl ws doctor` 会输出迁移提示；
   - Helm 参数 `rbac.platformClient.accountsNamespace`（改用 `identity.accountsNamespace`）、`admissionPolicy.legacyWorkspaceLabelBinding`、`registry.harbor.adoptLegacySecret` 已废弃并在开启时于 `NOTES.txt` 输出告警；
   - `Workspace.spec.trashRetention` 与 `WorkspaceTemplateRef.syncPolicy` 计划于 `v1alpha2` 移除。
 

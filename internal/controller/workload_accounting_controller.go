@@ -465,7 +465,9 @@ func extractWorkloadGPUUsage(wl *unstructured.Unstructured, extraGPUResources []
 		resMap, _ := a["resourceUsage"].(map[string]any)
 		flavMap, _ := a["flavors"].(map[string]any)
 		for resName, qtyRaw := range resMap {
-			if !extraSet[resName] && !instancetype.IsGPUResourceName(corev1.ResourceName(resName)) {
+			if !extraSet[resName] &&
+				!instancetype.IsGPUResourceName(corev1.ResourceName(resName)) &&
+				!instancetype.IsMIGResourceName(corev1.ResourceName(resName)) {
 				continue
 			}
 			qty, err := resource.ParseQuantity(asString(qtyRaw))

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -106,7 +107,7 @@ func (s *Service) statusOne(ctx context.Context, name, format string) error {
 	_, _ = fmt.Fprintf(out, "Namespace:      %s\n", valueOrDash(ws.Status.Namespace))
 	_, _ = fmt.Fprintf(out, "Phase:          %s\n", valueOrDash(ws.Status.Phase))
 	_, _ = fmt.Fprintf(out, "Ready:          %s\n", workspaceReadyDetail(ws))
-	_, _ = fmt.Fprintf(out, "Suspended:      %t (policy=%s)\n", isWorkspaceEffectivelySuspended(ws), effectiveSuspendPolicy(ws.Spec.SuspendPolicy))
+	_, _ = fmt.Fprintf(out, "Suspended:      %t (policy=%s)\n", isWorkspaceEffectivelySuspended(ws) || isWorkspaceExpired(ws, now), effectiveSuspendPolicy(ws.Spec.SuspendPolicy))
 	_, _ = fmt.Fprintf(out, "ExpiresAt:      %s\n", formatExpiresAt(ws.Spec.ExpiresAt, ws.Status.Conditions, now))
 	cohort := naming.RootCohort
 	if ws.Spec.Compute != nil && strings.TrimSpace(ws.Spec.Compute.Cohort) != "" {
@@ -178,15 +179,21 @@ func (s *Service) fetchWorkspaceQuotaAndAccess(
 
 	var rq *corev1.ResourceQuota
 	if s.Clients != nil && s.Clients.Kube != nil && targetNS != "" {
-		if gotRQ, err := s.Clients.Kube.CoreV1().ResourceQuotas(targetNS).Get(ctx, naming.NamespaceResourceQuotaName, metav1.GetOptions{}); err == nil {
+		gotRQ, err := s.Clients.Kube.CoreV1().ResourceQuotas(targetNS).Get(ctx, naming.NamespaceResourceQuotaName, metav1.GetOptions{})
+		if err == nil {
 			rq = gotRQ
+		} else if !apierrors.IsNotFound(err) {
+			_, _ = fmt.Fprintf(s.errOut(), "Warning: failed to read ResourceQuota %s/%s: %v\n", targetNS, naming.NamespaceResourceQuotaName, err)
 		}
 	}
 
 	var subjects []access.SubjectRecord
 	if s.Clients != nil && s.Clients.Kube != nil {
-		if recs, err := s.accessClient().List(ctx, ws.Name, targetNS); err == nil {
+		recs, err := s.accessClient().List(ctx, ws.Name, targetNS)
+		if err == nil {
 			subjects = recs
+		} else if !apierrors.IsNotFound(err) {
+			_, _ = fmt.Fprintf(s.errOut(), "Warning: failed to list tenant access subjects for %s: %v\n", ws.Name, err)
 		}
 	}
 	return rq, subjects

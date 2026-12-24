@@ -1077,8 +1077,17 @@ custom finalizer, DELETE the object (leaving it alive), and UPDATE spec/data/lab
 or pods/ephemeralcontainers & pods/resize. Only pure finalizer-only no-op UPDATEs on the main
 resource are exempted while terminating.
 */}}
+{{- define "workspace.enforceTenantSecurityPolicy" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- if and (hasKey $adm "enforceTenantSecurityPolicy") (eq (toString $adm.enforceTenantSecurityPolicy) "false") -}}
+false
+{{- else -}}
+true
+{{- end -}}
+{{- end }}
+
 {{- define "workspace.notDeletingSpecCEL" -}}
-!has(object.metadata.deletionTimestamp) || request.operation != 'UPDATE' || (has(request.subResource) && request.subResource != '') || (!has(object.spec) != !has(oldObject.spec)) || (has(object.spec) && object.spec != oldObject.spec) || object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({}) || object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({})
+!has(object.metadata.deletionTimestamp) || request.operation != 'UPDATE' || (has(request.subResource) && request.subResource != '') || (!has(object.spec) != !has(oldObject.spec)) || (has(object.spec) && object.spec != oldObject.spec) || object.metadata.?labels.orValue({}) != oldObject.metadata.?labels.orValue({}) || object.metadata.?annotations.orValue({}) != oldObject.metadata.?annotations.orValue({}) || object.metadata.?ownerReferences.orValue([]) != oldObject.metadata.?ownerReferences.orValue([])
 {{- end }}
 
 {{- define "workspace.notDeletingConfigMapSecretCEL" -}}
@@ -1179,6 +1188,7 @@ Input dict:
 {{- $actions := .actions | default (list "Deny") -}}
 {{- $labelKey := .labelKey | default "workspace.scclabs.dev/security-policy" -}}
 {{- $labelValue := .labelValue | default "enforce" -}}
+{{- $legacyExcludeKeys := .legacyExcludeKeys | default list -}}
 {{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" $ctx) "true" -}}
 {{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" $ctx | fromJson).items -}}
 apiVersion: admissionregistration.k8s.io/v1
@@ -1230,6 +1240,10 @@ spec:
         operator: Exists
       - key: {{ $labelKey }}
         operator: DoesNotExist
+      {{- range $ek := $legacyExcludeKeys }}
+      - key: {{ $ek }}
+        operator: DoesNotExist
+      {{- end }}
       {{- range $k := $exemptLabelKeys }}
       - key: {{ $k }}
         operator: DoesNotExist

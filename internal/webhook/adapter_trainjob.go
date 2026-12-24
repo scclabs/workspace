@@ -137,8 +137,37 @@ func applyTrainingRuntimeAdapter(ctx context.Context, m *WorkloadMutator, wctx *
 	if wctx.trusted || wctx.protectedExistingMarker {
 		return false, wctx.topRDMA, nil
 	}
+	var rootSpec struct {
+		Template struct {
+			Metadata struct {
+				Labels      map[string]string `json:"labels,omitempty"`
+				Annotations map[string]string `json:"annotations,omitempty"`
+			} `json:"metadata,omitempty"`
+		} `json:"template,omitempty"`
+	}
+	if err := json.Unmarshal(wctx.env.Spec, &rootSpec); err == nil {
+		if err := rejectProtectedMetadata(
+			kindTrainingRuntime, "spec.template", rootSpec.Template.Metadata.Labels, rootSpec.Template.Metadata.Annotations,
+			wctx.valOpts.preservedProtected, wctx.cfg, m.EnabledIntegrations,
+		); err != nil {
+			return false, false, err
+		}
+	}
+	var configuredRDMA corev1.ResourceList
+	if wctx.cfg != nil {
+		configuredRDMA = wctx.cfg.InstanceTypes.RDMA.Resources
+	}
+	extraGPUs := gpuExtraResources(wctx.cfg)
 	for i := range wctx.templates {
 		tmpl := &wctx.templates[i]
+		if tmpl.parentMetaPath != "" {
+			if err := rejectProtectedMetadata(
+				kindTrainingRuntime, tmpl.parentMetaPath, tmpl.parentLabels, tmpl.parentAnnotations,
+				wctx.valOpts.preservedProtected, wctx.cfg, m.EnabledIntegrations,
+			); err != nil {
+				return false, false, err
+			}
+		}
 		if err := rejectProtectedMetadata(
 			kindTrainingRuntime, tmpl.path, tmpl.labels, tmpl.annotations,
 			wctx.valOpts.preservedProtected, wctx.cfg, m.EnabledIntegrations,
@@ -149,6 +178,12 @@ func applyTrainingRuntimeAdapter(ctx context.Context, m *WorkloadMutator, wctx *
 			continue
 		}
 		if err := validateTenantPodTemplateSpec(tmpl.podSpec, wctx.valOpts, wctx.cfg); err != nil {
+			return false, false, err
+		}
+		if err := rejectOptionalUnauthorizedDevices(tmpl.podSpec, configuredRDMA); err != nil {
+			return false, false, err
+		}
+		if err := validateFinalRuntimeClass(tmpl.podSpec, false, wctx.cfg, extraGPUs...); err != nil {
 			return false, false, err
 		}
 		if err := validatePodSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, tmpl.podSpec, wctx.cfg); err != nil {
@@ -220,6 +255,7 @@ func appendTrainJobResourcesPatches(
 	ops *[]jsonpatch.JsonPatchOperation,
 	hasSpec, hasTrainer bool,
 	origReq, origLim, newReq, newLim corev1.ResourceList,
+	hasClaims bool,
 ) {
 	if !hasSpec {
 		*ops = append(*ops, jsonpatch.JsonPatchOperation{
@@ -249,7 +285,7 @@ func appendTrainJobResourcesPatches(
 		})
 		return
 	}
-	diffResourceRequirements(ops, "/spec/trainer/resourcesPerNode", origReq, origLim, newReq, newLim, false)
+	diffResourceRequirements(ops, "/spec/trainer/resourcesPerNode", origReq, origLim, newReq, newLim, hasClaims)
 }
 
 func (m *WorkloadMutator) mutateTrainJob(ctx context.Context, wctx *workloadMutationContext) (bool, bool, error) {
@@ -316,7 +352,7 @@ func (m *WorkloadMutator) mutateTrainJob(ctx context.Context, wctx *workloadMuta
 	}
 	if !resourceListEqual(res.Requests, expected) || !resourceListEqual(res.Limits, expected) {
 		overwriteFlavorResources(&res, expected, it.Spec.GPU > 0, gpuExtraResources(wctx.cfg)...)
-		appendTrainJobResourcesPatches(&wctx.ops, hasSpec, hasTrainer, origReq, origLim, res.Requests, res.Limits)
+		appendTrainJobResourcesPatches(&wctx.ops, hasSpec, hasTrainer, origReq, origLim, res.Requests, res.Limits, len(res.Claims) > 0)
 		changed = true
 	}
 	return changed, rdmaRequested, nil
@@ -358,7 +394,7 @@ func (m *WorkloadMutator) validateOptionalTrainJob(
 	}
 	if resChanged {
 		newRes := ps.Containers[0].Resources
-		appendTrainJobResourcesPatches(&wctx.ops, hasSpec, hasTrainer, origReq, origLim, newRes.Requests, newRes.Limits)
+		appendTrainJobResourcesPatches(&wctx.ops, hasSpec, hasTrainer, origReq, origLim, newRes.Requests, newRes.Limits, len(res.Claims) > 0)
 		return true, rdmaRequested, nil
 	}
 	return labelChanged, rdmaRequested, nil
@@ -430,66 +466,106 @@ func validateTrainJobOverridesAndPatches(
 	}
 	for idx := range spec.PodTemplateOverrides {
 		ov := &spec.PodTemplateOverrides[idx]
-		ovScope := "spec.podTemplateOverrides[" + strconv.Itoa(idx) + "]"
-		if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, ov.Metadata.Labels, ov.Metadata.Annotations, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
-			return err
-		}
-		overrideQueue := effectiveQueue
-		if valOpts.kueueEnabled && !isKueueCaller {
-			if q := ov.Metadata.Labels[labelKueueQueueName]; q != "" {
-				if nsInfo != nil && nsInfo.queueManaged {
-					if err := validateEnabledQueueName(q, nsInfo.enabledQueues); err != nil {
-						return err
-					}
-				}
-				overrideQueue = q
-			}
-			if overrideQueue == "" && nsInfo != nil && nsInfo.queueManaged {
-				overrideQueue = nsInfo.defaultQueue
-			}
-			if rawWPC := ov.Metadata.Labels[naming.LabelKueuePriorityClass]; rawWPC != "" {
-				if err := validateWorkloadPriorityClassForQueue(overrideQueue, rawWPC); err != nil {
-					return err
-				}
-			}
-			if raw, exists := ov.Metadata.Labels[naming.LabelKueueMaxExecTimeSeconds]; exists {
-				ceilingSecs, _ := nsInfo.maxExecTimeForQueue(overrideQueue)
-				if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
-					return err
-				}
-			}
-		}
-		if ov.Metadata.Labels[naming.LabelNetworkRDMA] != "" || ov.Metadata.Annotations[naming.LabelNetworkRDMA] != "" {
-			return denyErr(reasonRDMAPolicy, "%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelNetworkRDMA)
-		}
-		if ov.Metadata.Labels[naming.LabelInstanceType] != "" {
-			return denyErr(reasonSecurityGuard, "%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelInstanceType)
-		}
-		if !isNonNullJSON(ov.Spec) {
-			continue
-		}
-		var ps corev1.PodSpec
-		if err := json.Unmarshal(ov.Spec, &ps); err != nil {
-			return fmt.Errorf("unmarshal podTemplateOverrides spec: %w", err)
-		}
-		if err := validateTenantPodTemplateSpec(&ps, valOpts, cfg); err != nil {
-			return err
-		}
-		var configuredRDMA corev1.ResourceList
-		if cfg != nil {
-			configuredRDMA = cfg.InstanceTypes.RDMA.Resources
-		}
-		if err := rejectOptionalUnauthorizedDevices(&ps, configuredRDMA); err != nil {
-			return err
-		}
-		if _, err := alignQueuePriorityAndLabelsWithAllowed(overrideQueue, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
-			return err
-		}
-		if err := validatePodSecretAndEnvRefs(ctx, metaReader, catReader, apiReader, namespace, &ps, cfg); err != nil {
+		if err := validateTrainJobPodTemplateOverride(
+			ctx, metaReader, catReader, apiReader, namespace, idx,
+			ov.Metadata, ov.Spec, nsInfo, effectiveQueue, isKueueCaller, valOpts, cfg, enabledIntegrations,
+		); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func validateTrainJobPodTemplateOverride(
+	ctx context.Context,
+	metaReader, catReader, apiReader client.Reader,
+	namespace string,
+	idx int,
+	meta rawTemplateMeta,
+	specRaw json.RawMessage,
+	nsInfo *admissionNamespaceInfo,
+	effectiveQueue string,
+	isKueueCaller bool,
+	valOpts tenantPodValidateOpts,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) error {
+	ovScope := "spec.podTemplateOverrides[" + strconv.Itoa(idx) + "]"
+	if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, meta.Labels, meta.Annotations, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
+		return err
+	}
+	overrideQueue, err := validateTrainJobOverrideQueueLabels(ovScope, meta.Labels, nsInfo, effectiveQueue, isKueueCaller, valOpts.kueueEnabled)
+	if err != nil {
+		return err
+	}
+	if meta.Labels[naming.LabelNetworkRDMA] != "" || meta.Annotations[naming.LabelNetworkRDMA] != "" {
+		return denyErr(reasonRDMAPolicy, "%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelNetworkRDMA)
+	}
+	if meta.Labels[naming.LabelInstanceType] != "" {
+		return denyErr(reasonSecurityGuard, "%s on TrainJob must be set on top-level metadata, not spec.podTemplateOverrides", naming.LabelInstanceType)
+	}
+	if !isNonNullJSON(specRaw) {
+		return nil
+	}
+	var ps corev1.PodSpec
+	if err := json.Unmarshal(specRaw, &ps); err != nil {
+		return fmt.Errorf("unmarshal podTemplateOverrides spec: %w", err)
+	}
+	if err := validateTenantPodTemplateSpec(&ps, valOpts, cfg); err != nil {
+		return err
+	}
+	var configuredRDMA corev1.ResourceList
+	if cfg != nil {
+		configuredRDMA = cfg.InstanceTypes.RDMA.Resources
+	}
+	if err := rejectOptionalUnauthorizedDevices(&ps, configuredRDMA); err != nil {
+		return err
+	}
+	if _, err := alignQueuePriorityAndLabelsWithAllowed(overrideQueue, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
+		return err
+	}
+	return validatePodSecretAndEnvRefs(ctx, metaReader, catReader, apiReader, namespace, &ps, cfg)
+}
+
+func validateTrainJobOverrideQueueLabels(
+	ovScope string,
+	labels map[string]string,
+	nsInfo *admissionNamespaceInfo,
+	effectiveQueue string,
+	isKueueCaller, kueueEnabled bool,
+) (string, error) {
+	overrideQueue := effectiveQueue
+	if !kueueEnabled || isKueueCaller {
+		return overrideQueue, nil
+	}
+	if q := labels[labelKueueQueueName]; q != "" {
+		if effectiveQueue != "" && q != effectiveQueue {
+			return "", denyErr(reasonQueuePolicy,
+				"%s on TrainJob must match top-level queue %q, not %q in %s",
+				labelKueueQueueName, effectiveQueue, q, ovScope)
+		}
+		if nsInfo != nil && nsInfo.queueManaged {
+			if err := validateEnabledQueueName(q, nsInfo.enabledQueues); err != nil {
+				return "", err
+			}
+		}
+		overrideQueue = q
+	}
+	if overrideQueue == "" && nsInfo != nil && nsInfo.queueManaged {
+		overrideQueue = nsInfo.defaultQueue
+	}
+	if rawWPC := labels[naming.LabelKueuePriorityClass]; rawWPC != "" {
+		if err := validateWorkloadPriorityClassForQueue(overrideQueue, rawWPC); err != nil {
+			return "", err
+		}
+	}
+	if raw, exists := labels[naming.LabelKueueMaxExecTimeSeconds]; exists {
+		ceilingSecs, _ := nsInfo.maxExecTimeForQueue(overrideQueue)
+		if err := validateMaxExecTimeValue(raw, ceilingSecs); err != nil {
+			return "", err
+		}
+	}
+	return overrideQueue, nil
 }
 
 func collectTrainJobRuntimePatchKueueMeta(specRaw json.RawMessage) map[protectedMetaKey]string {
@@ -632,6 +708,9 @@ func validateRuntimePatchScalarFields(m map[string]any, curPath, effectiveQueue 
 	if err := validateRuntimePatchBoolAndStringScalars(m, curPath); err != nil {
 		return err
 	}
+	if err := validateRuntimePatchIdentityAndOverhead(m, curPath, valOpts.isAgentRunner); err != nil {
+		return err
+	}
 	if raw, ok := m["hostPath"]; ok && raw != nil {
 		return fmt.Errorf("%s.hostPath is forbidden in TrainJob runtimePatches", curPath)
 	}
@@ -652,6 +731,37 @@ func validateRuntimePatchScalarFields(m map[string]any, curPath, effectiveQueue 
 			if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, &ps, false, false, naming.PriorityBatch, valOpts.allowedPriorityClasses); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func validateRuntimePatchIdentityAndOverhead(m map[string]any, curPath string, isAgentRunner bool) error {
+	for _, saKey := range []string{"serviceAccountName", "serviceAccount"} {
+		if raw, ok := m[saKey]; ok && raw != nil {
+			saName, isStr := raw.(string)
+			if !isStr {
+				return fmt.Errorf("%s.%s must be a string in TrainJob runtimePatches", curPath, saKey)
+			}
+			saName = strings.TrimSpace(saName)
+			if naming.IsManagedAgentSAName(saName) {
+				return fmt.Errorf("%s.%s %q is reserved for trusted platform controllers", curPath, saKey, saName)
+			}
+			if isAgentRunner && saName != "" && saName != "default" {
+				return fmt.Errorf("%s.%s: ws-agent-runner workloads may only use the default ServiceAccount, not %q", curPath, saKey, saName)
+			}
+		}
+	}
+	if isAgentRunner {
+		if raw, ok := m["automountServiceAccountToken"]; ok && raw != nil {
+			if b, isBool := raw.(bool); !isBool || b {
+				return fmt.Errorf("%s.automountServiceAccountToken=true is forbidden for ws-agent-runner in TrainJob runtimePatches", curPath)
+			}
+		}
+	}
+	if raw, ok := m["overhead"]; ok && raw != nil {
+		if om, isMap := raw.(map[string]any); !isMap || len(om) > 0 {
+			return fmt.Errorf("%s.overhead is forbidden in TrainJob runtimePatches", curPath)
 		}
 	}
 	return nil
@@ -798,8 +908,15 @@ func validateRuntimePatchNestedFields(
 	if vols, found, err := decodeNestedPatchField[[]corev1.Volume](m, "volumes", curPath); err != nil {
 		return err
 	} else if found {
-		if err := validateTenantVolumes(vols); err != nil {
+		if err := validateTenantVolumesWithOpts(vols, valOpts.isAgentRunner); err != nil {
 			return err
+		}
+		if valOpts.isAgentRunner {
+			for i := range vols {
+				if err := validateAgentRunnerNoSecretVolume(&vols[i]); err != nil {
+					return err
+				}
+			}
 		}
 		if err := secVal.checkVolumes(ctx, vols); err != nil {
 			return err

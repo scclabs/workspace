@@ -207,7 +207,7 @@ func mergeReserved(dst, def *v1.WorkspaceReservedQueueSpec, skipInheritDisabled 
 	}
 	if dst == nil {
 		if skipInheritDisabled && def.Enabled != nil && !*def.Enabled {
-			return nil
+			def.Enabled = nil
 		}
 		return def
 	}
@@ -233,7 +233,7 @@ func mergeElastic(dst, def *v1.WorkspaceElasticQueueSpec, skipInheritDisabled bo
 	}
 	if dst == nil {
 		if skipInheritDisabled && def.Enabled != nil && !*def.Enabled {
-			return nil
+			def.Enabled = nil
 		}
 		return def
 	}

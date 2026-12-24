@@ -137,7 +137,8 @@ func TestFairSharingStopPolicyAndDepartmentCohort(t *testing.T) {
 		t.Fatalf("expected fairSharing omitted when FairSharingWeight is nil")
 	}
 
-	// Suspend=false omits stopPolicy even if StopPolicy is HoldAndDrain.
+	// Suspend=false explicitly sets stopPolicy=None so Server-Side Apply clears
+	// any externally applied Hold/HoldAndDrain stopPolicy.
 	cqOpen := ClusterQueue(ClusterQueueOptions{
 		Namespace:  "team-a",
 		QueueName:  "ondemand",
@@ -145,8 +146,8 @@ func TestFairSharingStopPolicyAndDepartmentCohort(t *testing.T) {
 		Suspend:    false,
 		StopPolicy: string(v1.SuspendPolicyHoldAndDrain),
 	})
-	if _, found, _ := unstructured.NestedString(cqOpen.Object, "spec", "stopPolicy"); found {
-		t.Fatalf("expected stopPolicy omitted when Suspend is false")
+	if sp, _, _ := unstructured.NestedString(cqOpen.Object, "spec", "stopPolicy"); sp != "None" {
+		t.Fatalf("open ClusterQueue stopPolicy = %q, want None", sp)
 	}
 
 	deptWeight := int32(2)

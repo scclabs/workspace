@@ -145,6 +145,9 @@ func (c *Client) Grant(ctx context.Context, opts GrantOptions) (*SubjectRecord, 
 	} else {
 		wsName = validatedWS
 	}
+	if opts.ExpiresAt != nil && !c.now().Before(*opts.ExpiresAt) {
+		return nil, fmt.Errorf("expiresAt %s must be in the future", opts.ExpiresAt.UTC().Format(time.RFC3339))
+	}
 	if kind != KindServiceAccount {
 		return c.grantExternalSubject(
 			ctx, targetNS, wsName, shard, kind, subject, role, clusterRole, opts.ExpiresAt, opts.AllowRoleChange,
@@ -225,7 +228,7 @@ func (c *Client) grantServiceAccount(
 	if err := ValidateDNSLabel(saName); err != nil {
 		return nil, err
 	}
-	if saName == defaultSAName {
+	if saName == defaultSAName || naming.IsManagedAgentSAName(saName) {
 		return nil, fmt.Errorf("ServiceAccount name %q is reserved and cannot be managed as a tenant account", saName)
 	}
 
@@ -507,26 +510,6 @@ func (c *Client) ResolveServiceAccount(
 ) (*corev1.ServiceAccount, error) {
 	accNS := c.accountsNS()
 	saClient := c.Kube.CoreV1().ServiceAccounts(accNS)
-	matchesScope := func(sa *corev1.ServiceAccount) error {
-		if !isManagedTenantSA(sa) {
-			return fmt.Errorf(
-				"ServiceAccount %s/%s is not managed by %s tenant identity",
-				sa.Namespace, sa.Name, naming.ManagedBy,
-			)
-		}
-		if workspace != "" && sa.Labels[naming.LabelWorkspace] != workspace {
-			return fmt.Errorf("ServiceAccount %s/%s belongs to Workspace %q, not %q",
-				sa.Namespace, sa.Name, sa.Labels[naming.LabelWorkspace], workspace)
-		}
-		if targetNS != "" && sa.Labels[naming.LabelAccessNamespace] != targetNS {
-			return fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
-				sa.Namespace, sa.Name, sa.Labels[naming.LabelAccessNamespace], targetNS)
-		}
-		if workspace != "" || targetNS != "" {
-			return nil
-		}
-		return fmt.Errorf("ServiceAccount %s/%s has no matching workspace or namespace scope", sa.Namespace, sa.Name)
-	}
 
 	if explicitName != "" {
 		if err := ValidateDNSLabel(explicitName); err != nil {
@@ -536,12 +519,60 @@ func (c *Client) ResolveServiceAccount(
 		if err != nil {
 			return nil, err
 		}
-		if err := matchesScope(sa); err != nil {
+		if err := validateTenantSAScope(sa, workspace, targetNS); err != nil {
 			return nil, err
 		}
 		return sa, nil
 	}
 
+	candidates := tenantSACandidates(workspace, targetNS, subjectOrName)
+	for _, name := range candidates {
+		sa, err := saClient.Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			if scopeErr := validateTenantSAScope(sa, workspace, targetNS); scopeErr != nil {
+				return nil, scopeErr
+			}
+			return sa, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("get ServiceAccount %s/%s: %w", accNS, name, err)
+		}
+	}
+	return nil, fmt.Errorf("tenant ServiceAccount for subject %q not found in %s", subjectOrName, accNS)
+}
+
+func validateTenantSAScope(sa *corev1.ServiceAccount, workspace, targetNS string) error {
+	if !isManagedTenantSA(sa) {
+		return fmt.Errorf(
+			"ServiceAccount %s/%s is not managed by %s tenant identity",
+			sa.Namespace, sa.Name, naming.ManagedBy,
+		)
+	}
+	saWS := sa.Labels[naming.LabelWorkspace]
+	saNS := sa.Labels[naming.LabelAccessNamespace]
+	if workspace != "" && saWS != "" && saWS != workspace {
+		return fmt.Errorf("ServiceAccount %s/%s belongs to Workspace %q, not %q",
+			sa.Namespace, sa.Name, saWS, workspace)
+	}
+	if targetNS != "" && saNS != "" && saNS != targetNS {
+		return fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
+			sa.Namespace, sa.Name, saNS, targetNS)
+	}
+	if (targetNS != "" && saNS == targetNS) || (workspace != "" && saWS == workspace) {
+		return nil
+	}
+	if workspace != "" && saWS == "" && targetNS == "" {
+		return fmt.Errorf("ServiceAccount %s/%s belongs to Workspace %q, not %q",
+			sa.Namespace, sa.Name, saWS, workspace)
+	}
+	if targetNS != "" && saNS == "" && workspace == "" {
+		return fmt.Errorf("ServiceAccount %s/%s belongs to namespace %q, not %q",
+			sa.Namespace, sa.Name, saNS, targetNS)
+	}
+	return fmt.Errorf("ServiceAccount %s/%s has no matching workspace or namespace scope", sa.Namespace, sa.Name)
+}
+
+func tenantSACandidates(workspace, targetNS, subjectOrName string) []string {
 	candidates := make([]string, 0, 4)
 	if workspace != "" {
 		if n := naming.TenantServiceAccountName(workspace, subjectOrName); n != "" {
@@ -556,19 +587,7 @@ func (c *Client) ResolveServiceAccount(
 	if dnsLabelRe.MatchString(subjectOrName) && len(subjectOrName) <= 63 && !slices.Contains(candidates, subjectOrName) {
 		candidates = append(candidates, subjectOrName)
 	}
-	for _, name := range candidates {
-		sa, err := saClient.Get(ctx, name, metav1.GetOptions{})
-		if err == nil {
-			if scopeErr := matchesScope(sa); scopeErr != nil {
-				return nil, scopeErr
-			}
-			return sa, nil
-		}
-		if !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("get ServiceAccount %s/%s: %w", accNS, name, err)
-		}
-	}
-	return nil, fmt.Errorf("tenant ServiceAccount for subject %q not found in %s", subjectOrName, accNS)
+	return candidates
 }
 
 // Revoke rotates the ServiceAccount UID to immediately invalidate all prior JWTs.
@@ -598,7 +617,9 @@ func (c *Client) DeleteExternalSubject(ctx context.Context, targetNS, kind, subj
 	if k == KindServiceAccount {
 		return fmt.Errorf("DeleteExternalSubject only supports User or Group subjects, got %q", k)
 	}
-	if err := ValidateSubject(k, strings.TrimSpace(subject)); err != nil {
+	subject = strings.TrimSpace(subject)
+	targetNS = strings.TrimSpace(targetNS)
+	if err := ValidateSubject(k, subject); err != nil {
 		return err
 	}
 	if _, _, err := c.validateTargetNamespaceMeta(ctx, targetNS); err != nil {
@@ -684,7 +705,7 @@ func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]Subjec
 	rbSelSet := labels.Set{
 		naming.LabelManagedBy: naming.ManagedBy,
 	}
-	if workspace != "" {
+	if targetNS == "" && workspace != "" {
 		rbSelSet[naming.LabelWorkspace] = workspace
 	}
 	rbSel, err := labels.ValidatedSelectorFromSet(rbSelSet)
@@ -699,6 +720,9 @@ func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]Subjec
 	}
 	for i := range rbList.Items {
 		rb := &rbList.Items[i]
+		if workspace != "" && rb.Labels[naming.LabelWorkspace] != "" && rb.Labels[naming.LabelWorkspace] != workspace {
+			continue
+		}
 		kind := rb.Labels[naming.LabelSubjectKind]
 		if kind != KindUser && kind != KindGroup {
 			continue

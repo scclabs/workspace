@@ -87,11 +87,16 @@ type CapacityReport struct {
 
 // Capacity computes and prints cluster physical & logical capacity dashboards.
 func (s *Service) Capacity(ctx context.Context, opts CapacityOptions) error {
+	format := strings.ToLower(strings.TrimSpace(opts.Output))
+	switch format {
+	case "", outputFormatTable, outputFormatText, outputFormatJSON, outputFormatYAML:
+	default:
+		return fmt.Errorf("unsupported output format %q: expected table, json, or yaml", opts.Output)
+	}
 	report, err := s.ComputeCapacityReport(ctx)
 	if err != nil {
 		return err
 	}
-	format := strings.ToLower(strings.TrimSpace(opts.Output))
 	switch format {
 	case "", outputFormatTable, outputFormatText:
 		return s.renderCapacityTables(report)
@@ -150,6 +155,13 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 		wsItems,
 	)
 
+	topoByFlavor := make(map[string]string, len(capRes.Projections))
+	for _, proj := range capRes.Projections {
+		if proj.TopologyName != "" {
+			topoByFlavor[proj.Name] = proj.TopologyName
+		}
+	}
+
 	pools := make([]PoolCapacitySummary, 0, len(poolItems))
 	for i := range poolItems {
 		p := &poolItems[i]
@@ -166,7 +178,7 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 			HotSpareGPU:        p.Status.HotSpareGPU,
 			FreeGPUBuckets:     maps.Clone(p.Status.FreeGPUBuckets),
 			NodeSlotsTruncated: p.Status.NodeSlotsTruncated,
-			Topology:           effectivePoolTopology(p, cfg),
+			Topology:           effectivePoolTopology(p, cfg, topoByFlavor),
 		})
 	}
 
@@ -198,7 +210,7 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 	}, nil
 }
 
-func effectivePoolTopology(p *v1.ResourcePool, cfg *platform.Config) string {
+func effectivePoolTopology(p *v1.ResourcePool, cfg *platform.Config, topoByFlavor map[string]string) string {
 	if p == nil {
 		return ""
 	}
@@ -209,6 +221,21 @@ func effectivePoolTopology(p *v1.ResourcePool, cfg *platform.Config) string {
 		return naming.PoolTopologyName(p.Name)
 	}
 	gpuModel := strings.TrimSpace(p.Spec.GPUModel)
+	if gpuModel == "" {
+		gpuModel = strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel])
+	}
+	rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
+	if gpuModel != "" && !strings.EqualFold(gpuModel, naming.GPUModelCPU) {
+		base := naming.FlavorName(naming.GPUSlug(gpuModel), rdma)
+		if len(p.Spec.Taints) > 0 {
+			if tn := topoByFlavor[naming.BoundedName(base+"-"+naming.SanitizeName(p.Name))]; tn != "" {
+				return tn
+			}
+		}
+		if tn := topoByFlavor[base]; tn != "" {
+			return tn
+		}
+	}
 	isCPUPool := strings.EqualFold(gpuModel, naming.GPUModelCPU) || (gpuModel == "" && p.Status.TotalGPU == 0)
 	if cfg != nil && len(cfg.Compute.DefaultTopologyLevels) > 0 && !isCPUPool {
 		return naming.DefaultClusterTopologyName

@@ -109,7 +109,8 @@ const (
 	stageQueue
 	stageShared
 	stageIdentity
-	stageAll uint8 = stageNamespace | stageNetwork | stageQuota | stageQueue | stageShared | stageIdentity
+	numWorkspaceStages       = 6
+	stageAll           uint8 = stageNamespace | stageNetwork | stageQuota | stageQueue | stageShared | stageIdentity
 )
 
 type workspaceStageDigests struct {
@@ -122,23 +123,27 @@ type workspaceStageDigests struct {
 }
 
 type workspaceSyncState struct {
-	synced           bool
-	dirtyStages      uint8
-	statusOnly       bool
-	configGen        uint64
-	cfgHash          uint64
-	catalogHash      string
-	suspended        bool
-	frozen           bool
-	generation       int64
-	namespace        string
-	lastUsagePatchAt time.Time
-	digests          workspaceStageDigests
-	lastProxyProf    string
-	lastNetReady     bool
-	lastQuotaReady   bool
-	lastQueueReady   bool
-	lastSharedReady  bool
+	synced              bool
+	dirtyStages         uint8
+	stageSeq            [numWorkspaceStages]uint64
+	statusOnly          bool
+	statusOnlySeq       uint64
+	configGen           uint64
+	cfgHash             uint64
+	catalogHash         string
+	suspended           bool
+	frozen              bool
+	generation          int64
+	namespace           string
+	lastUsagePatchAt    time.Time
+	nextRBExpiryAt      time.Time
+	digests             workspaceStageDigests
+	lastProxyProf       string
+	lastNetReady        bool
+	lastQuotaReady      bool
+	lastQueueReady      bool
+	lastSharedReady     bool
+	sharedRequeueActive bool
 }
 
 // WorkspaceReconciler manages the Workspace Namespace lifecycle, security
@@ -327,6 +332,14 @@ func (r *WorkspaceReconciler) usageStatusDebounce() time.Duration {
 	return 0
 }
 
+func bumpStageSeq(seq *[numWorkspaceStages]uint64, mask uint8) {
+	for i := range numWorkspaceStages {
+		if (mask & (1 << i)) != 0 {
+			seq[i]++
+		}
+	}
+}
+
 func (r *WorkspaceReconciler) markStatusOnly(wsName string) {
 	if wsName == "" {
 		return
@@ -338,6 +351,7 @@ func (r *WorkspaceReconciler) markStatusOnly(wsName string) {
 	st := r.syncState[wsName]
 	if st.synced && st.dirtyStages == 0 {
 		st.statusOnly = true
+		st.statusOnlySeq++
 		r.syncState[wsName] = st
 	}
 	r.stateMu.Unlock()
@@ -353,6 +367,7 @@ func (r *WorkspaceReconciler) markStagesDirty(wsName string, mask uint8) {
 	}
 	st := r.syncState[wsName]
 	st.dirtyStages |= mask
+	bumpStageSeq(&st.stageSeq, mask)
 	st.statusOnly = false
 	r.syncState[wsName] = st
 	r.stateMu.Unlock()
@@ -365,6 +380,7 @@ func (r *WorkspaceReconciler) markAllStagesDirty(mask uint8) {
 	r.stateMu.Lock()
 	for name, st := range r.syncState {
 		st.dirtyStages |= mask
+		bumpStageSeq(&st.stageSeq, mask)
 		st.statusOnly = false
 		r.syncState[name] = st
 	}
@@ -386,6 +402,9 @@ func (r *WorkspaceReconciler) recordFullSync(
 	suspended, frozen bool,
 	digests workspaceStageDigests,
 	stageRes reconcileStageResult,
+	nextRBExpiryAt time.Time,
+	snapStageSeq [numWorkspaceStages]uint64,
+	snapStatusOnlySeq uint64,
 ) {
 	if ws == nil {
 		return
@@ -395,32 +414,45 @@ func (r *WorkspaceReconciler) recordFullSync(
 		r.syncState = map[string]workspaceSyncState{}
 	}
 	prev := r.syncState[ws.Name]
+	var remainingDirty uint8
+	for i := range numWorkspaceStages {
+		if prev.stageSeq[i] != snapStageSeq[i] {
+			remainingDirty |= 1 << i
+		}
+	}
+	keepStatusOnly := prev.statusOnly && remainingDirty == 0 && prev.statusOnlySeq != snapStatusOnlySeq
 	r.syncState[ws.Name] = workspaceSyncState{
-		synced:           true,
-		dirtyStages:      0,
-		statusOnly:       false,
-		configGen:        cfgGen,
-		cfgHash:          cfgHash,
-		catalogHash:      catHash,
-		suspended:        suspended,
-		frozen:           frozen,
-		generation:       ws.Generation,
-		namespace:        ws.Status.Namespace,
-		lastUsagePatchAt: prev.lastUsagePatchAt,
-		digests:          digests,
-		lastProxyProf:    stageRes.proxyProfile,
-		lastNetReady:     stageRes.netReady,
-		lastQuotaReady:   stageRes.quotaReady,
-		lastQueueReady:   stageRes.queueReady,
-		lastSharedReady:  stageRes.sharedReady,
+		synced:              true,
+		dirtyStages:         remainingDirty,
+		stageSeq:            prev.stageSeq,
+		statusOnly:          keepStatusOnly,
+		statusOnlySeq:       prev.statusOnlySeq,
+		configGen:           cfgGen,
+		cfgHash:             cfgHash,
+		catalogHash:         catHash,
+		suspended:           suspended,
+		frozen:              frozen,
+		generation:          ws.Generation,
+		namespace:           ws.Status.Namespace,
+		lastUsagePatchAt:    prev.lastUsagePatchAt,
+		nextRBExpiryAt:      nextRBExpiryAt,
+		digests:             digests,
+		lastProxyProf:       stageRes.proxyProfile,
+		lastNetReady:        stageRes.netReady,
+		lastQuotaReady:      stageRes.quotaReady,
+		lastQueueReady:      stageRes.queueReady,
+		lastSharedReady:     stageRes.sharedReady,
+		sharedRequeueActive: !stageRes.sharedReady,
 	}
 	r.stateMu.Unlock()
 }
 
-func (r *WorkspaceReconciler) recordUsagePatched(wsName string, at time.Time) {
+func (r *WorkspaceReconciler) recordUsagePatched(wsName string, at time.Time, snapStatusOnlySeq uint64) {
 	r.stateMu.Lock()
 	if st, ok := r.syncState[wsName]; ok {
-		st.statusOnly = false
+		if st.statusOnlySeq == snapStatusOnlySeq {
+			st.statusOnly = false
+		}
 		st.lastUsagePatchAt = at
 		r.syncState[wsName] = st
 	}
@@ -479,6 +511,7 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			DefTrash      string
 			HasCSIMasks   bool
 			HasShared     bool
+			AgentAccess   v1.AgentAccessMode
 			ProtectedMeta []string
 		}{
 			Meta:       ws.Spec.NamespaceMetadata,
@@ -504,15 +537,17 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			DefTrash:      defaultTrash,
 			HasCSIMasks:   hasCSIMasks,
 			HasShared:     hasShared,
+			AgentAccess:   ws.EffectiveAgentAccessMode(),
 			ProtectedMeta: protectedMetaPrefixes,
 		}),
 		network: hashStageInput(struct {
 			Net         v1.WorkspaceNetworkSpec
+			HasNet      bool
 			Adopt       bool
 			EnforceSec  *bool
 			AgentAccess v1.AgentAccessMode
 			CfgHash     uint64
-		}{netSpec, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, ws.EffectiveAgentAccessMode(), netHash}),
+		}{netSpec, ws.Spec.Network != nil, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, ws.EffectiveAgentAccessMode(), netHash}),
 		quota: hashStageInput(struct {
 			Quota        *v1.WorkspaceQuota
 			StoragePools []string
@@ -614,6 +649,12 @@ func (r *WorkspaceReconciler) canRunUsageFastPath(
 	ws *v1.Workspace, prev workspaceSyncState, hasPrev bool,
 	ns string, cfgHash uint64, catHash string, effectiveSuspend, accessFrozen bool,
 ) bool {
+	if prev.sharedRequeueActive {
+		return false
+	}
+	if !prev.nextRBExpiryAt.IsZero() && !r.now().Before(prev.nextRBExpiryAt) {
+		return false
+	}
 	return hasPrev && prev.synced && prev.dirtyStages == 0 && prev.statusOnly &&
 		prev.generation == ws.Generation &&
 		prev.namespace == ns &&
@@ -725,20 +766,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 
 	if r.canRunUsageFastPath(ws, prevState, hasPrev, ns, cfgHash, catHash, effectiveSuspend, accessFrozen) {
-		r.refreshWorkspaceQueueUsage(ctx, ws, cfg, ns, effectiveSuspend)
-		now := r.now()
-		debounce := r.usageStatusDebounce()
-		if debounce > 0 && !prevState.lastUsagePatchAt.IsZero() {
-			if elapsed := now.Sub(prevState.lastUsagePatchAt); elapsed < debounce {
-				return ctrl.Result{RequeueAfter: minPositiveDuration(ttlRequeue, debounce-elapsed)}, nil
-			}
-		}
-		r.recordUsagePatched(ws.Name, now)
-		ws.Status.ObservedGeneration = ws.Generation
-		if err := r.patchCoreStatus(ctx, ws, orig, ns, effectiveSuspend); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: ttlRequeue}, nil
+		return r.runUsageFastPath(ctx, ws, orig, cfg, ns, effectiveSuspend, ttlRequeue, prevState)
 	}
 
 	digests := computeWorkspaceStageDigests(ws, cfg, catHash, effectiveSuspend)
@@ -766,8 +794,48 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err := r.patchCoreStatus(ctx, ws, orig, ns, effectiveSuspend); err != nil {
 		return ctrl.Result{}, err
 	}
-	r.recordFullSync(ws, cfgGen, cfgHash, catHash, effectiveSuspend, accessFrozen, digests, stageRes)
+	var nextRBExpiryAt time.Time
+	if stageRes.rbRequeue > 0 {
+		nextRBExpiryAt = r.now().Add(stageRes.rbRequeue)
+	}
+	r.recordFullSync(
+		ws, cfgGen, cfgHash, catHash, effectiveSuspend, accessFrozen,
+		digests, stageRes, nextRBExpiryAt, prevState.stageSeq, prevState.statusOnlySeq,
+	)
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+func (r *WorkspaceReconciler) runUsageFastPath(
+	ctx context.Context,
+	ws, orig *v1.Workspace,
+	cfg *platform.Config,
+	ns string,
+	effectiveSuspend bool,
+	ttlRequeue time.Duration,
+	prevState workspaceSyncState,
+) (ctrl.Result, error) {
+	r.refreshWorkspaceQueueUsage(ctx, ws, cfg, ns, effectiveSuspend)
+	now := r.now()
+	var rbRemaining time.Duration
+	if !prevState.nextRBExpiryAt.IsZero() {
+		if rem := prevState.nextRBExpiryAt.Sub(now); rem > 0 {
+			rbRemaining = rem
+		} else {
+			rbRemaining = time.Millisecond
+		}
+	}
+	debounce := r.usageStatusDebounce()
+	if debounce > 0 && !prevState.lastUsagePatchAt.IsZero() {
+		if elapsed := now.Sub(prevState.lastUsagePatchAt); elapsed < debounce {
+			return ctrl.Result{RequeueAfter: minPositiveDuration(ttlRequeue, rbRemaining, debounce-elapsed)}, nil
+		}
+	}
+	r.recordUsagePatched(ws.Name, now, prevState.statusOnlySeq)
+	ws.Status.ObservedGeneration = ws.Generation
+	if err := r.patchCoreStatus(ctx, ws, orig, ns, effectiveSuspend); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: minPositiveDuration(ttlRequeue, rbRemaining)}, nil
 }
 
 // refreshIfStaleCache guards against stale informer cache snapshots immediately
@@ -889,7 +957,8 @@ func (r *WorkspaceReconciler) patchCoreStatus(
 		allReady := meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionReady)
 		if !allReady && r.evaluateRegistryReadiness(latest) {
 			// Re-evaluate Ready when the concurrent update just turned RegistryReady=True.
-			allReady = !hasFalseStageCondition(latest.Status.Conditions)
+			allReady = meta.IsStatusConditionTrue(latest.Status.Conditions, v1.ConditionNamespace) &&
+				!hasFalseStageCondition(latest.Status.Conditions)
 		} else if allReady && !r.evaluateRegistryReadiness(latest) {
 			allReady = false
 		}

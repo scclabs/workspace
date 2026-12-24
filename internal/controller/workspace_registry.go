@@ -406,6 +406,22 @@ func (r *WorkspaceRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
+	if !curNS.DeletionTimestamp.IsZero() {
+		st := preserveRegistryTracking(orig.Status.Registry)
+		st.Phase = registryPhasePending
+		st.Message = fmt.Sprintf("waiting for terminating Namespace %s to finish deletion", ns)
+		cond := metav1.Condition{
+			Type:               v1.ConditionRegistry,
+			Status:             metav1.ConditionFalse,
+			Reason:             "NamespaceTerminating",
+			Message:            st.Message,
+			ObservedGeneration: ws.Generation,
+		}
+		metrics.ObserveRegistry(ws.Name, false)
+		_ = r.patchRegistryStatus(opCtx, ws.Name, st, &cond)
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
 	ready, requeue, nextStatus, cond, recErr := r.reconcileHarborRegistry(opCtx, ws, orig, curNS, ns)
 	if nextStatus != nil || cond != nil {
 		if pErr := r.patchRegistryStatus(opCtx, ws.Name, nextStatus, cond); pErr != nil {
@@ -474,6 +490,16 @@ func (r *WorkspaceRegistryReconciler) patchRegistryStatus(
 	regStatus *v1.WorkspaceRegistryStatus,
 	cond *metav1.Condition,
 ) error {
+	return r.patchRegistryStatusWithOptions(ctx, wsName, regStatus, cond, false)
+}
+
+func (r *WorkspaceRegistryReconciler) patchRegistryStatusWithOptions(
+	ctx context.Context,
+	wsName string,
+	regStatus *v1.WorkspaceRegistryStatus,
+	cond *metav1.Condition,
+	preserveCondition bool,
+) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		latest := &v1.Workspace{}
 		if err := r.apiReader().Get(ctx, types.NamespacedName{Name: wsName}, latest); err != nil {
@@ -485,7 +511,7 @@ func (r *WorkspaceRegistryReconciler) patchRegistryStatus(
 			c := *cond
 			c.ObservedGeneration = latest.Generation
 			meta.SetStatusCondition(&latest.Status.Conditions, c)
-		} else {
+		} else if !preserveCondition {
 			meta.RemoveStatusCondition(&latest.Status.Conditions, v1.ConditionRegistry)
 		}
 		return patchStatusIfChanged(ctx, r, latest, orig, &latest.Status, &orig.Status)
@@ -559,6 +585,55 @@ func workspaceJitter(wsName string, maxJitter time.Duration) time.Duration {
 	return time.Duration(uint64(fnv32a(wsName)) % uint64(maxJitter))
 }
 
+func (r *WorkspaceRegistryReconciler) ensureNamespaceForRegistry(
+	ctx context.Context,
+	curNS *corev1.Namespace,
+	ns string,
+) (*corev1.Namespace, error) {
+	if curNS != nil && curNS.UID != "" {
+		return curNS, nil
+	}
+	freshNS := &corev1.Namespace{}
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, freshNS); err != nil {
+		return nil, fmt.Errorf("read Namespace %s for Harbor project ownership: %w", ns, err)
+	}
+	return freshNS, nil
+}
+
+func previousRegistryTracking(prevStatus *v1.WorkspaceRegistryStatus, projectName string) (int64, string) {
+	if prevStatus == nil {
+		return 0, ""
+	}
+	var knownID int64
+	if prevStatus.Project == projectName || prevStatus.ProvisionedProject == projectName {
+		knownID = prevStatus.ProjectID
+	}
+	return knownID, prevStatus.LastRotatedNonce
+}
+
+func registryErrorResult(
+	ws *v1.Workspace,
+	prevStatus *v1.WorkspaceRegistryStatus,
+	proj *harbor.Project,
+	policyHash, reason string,
+	err error,
+) (*v1.WorkspaceRegistryStatus, *metav1.Condition) {
+	st := preserveRegistryTracking(prevStatus)
+	st.Phase = registryPhaseError
+	st.Project = proj.Name
+	st.ProjectID = proj.ProjectID
+	st.ProvisionedProject = proj.Name
+	if policyHash != "" {
+		st.PolicySpecHash = policyHash
+	}
+	st.Message = err.Error()
+	cond := &metav1.Condition{
+		Type: v1.ConditionRegistry, Status: metav1.ConditionFalse,
+		Reason: reason, Message: err.Error(), ObservedGeneration: ws.Generation,
+	}
+	return st, cond
+}
+
 func (r *WorkspaceRegistryReconciler) reconcileHarborRegistry(
 	ctx context.Context,
 	ws, orig *v1.Workspace,
@@ -586,12 +661,9 @@ func (r *WorkspaceRegistryReconciler) reconcileHarborRegistry(
 		return r.rejectRegistryConflict(ws, prevStatus, prevConflict, "", reasonProjectImmutable, reasonProjectImmutable, msg)
 	}
 
-	if curNS == nil || curNS.UID == "" {
-		freshNS := &corev1.Namespace{}
-		if err := r.Get(ctx, types.NamespacedName{Name: ns}, freshNS); err != nil {
-			return false, 0, nil, nil, fmt.Errorf("read Namespace %s for Harbor project ownership: %w", ns, err)
-		}
-		curNS = freshNS
+	curNS, err := r.ensureNamespaceForRegistry(ctx, curNS, ns)
+	if err != nil {
+		return false, 0, nil, nil, err
 	}
 
 	quotaBytes := cfg.StorageQuotaBytes
@@ -599,14 +671,7 @@ func (r *WorkspaceRegistryReconciler) reconcileHarborRegistry(
 		quotaBytes = reg.StorageQuota.Value()
 	}
 
-	var knownID int64
-	var prevNonce string
-	if prevStatus != nil {
-		if prevStatus.Project == projectName || prevStatus.ProvisionedProject == projectName {
-			knownID = prevStatus.ProjectID
-		}
-		prevNonce = prevStatus.LastRotatedNonce
-	}
+	knownID, prevNonce := previousRegistryTracking(prevStatus, projectName)
 
 	rotateNonce := strings.TrimSpace(ws.Annotations[naming.AnnotationRotateRegistryAt])
 	forceRotate := rotateNonce != "" && rotateNonce != prevNonce
@@ -618,10 +683,11 @@ func (r *WorkspaceRegistryReconciler) reconcileHarborRegistry(
 	// PERF-03: zero-HTTP steady-state check. When project, quota, policies, pull
 	// Secret, and ServiceAccount attachment are already healthy and no rotation or
 	// retirement is due, skip all Harbor HTTP calls.
-	if nextDelay, ok := r.trySteadyStateFastPath(
+	nextDelay, fastOK, driftDue := r.trySteadyStateFastPath(
 		ctx, ws, prevStatus, ns, projectName, secretName, robotPrefix,
 		quotaBytes, policyHash, pullLabels, attachDefault, forceRotate,
-	); ok {
+	)
+	if fastOK {
 		cond := &metav1.Condition{
 			Type: v1.ConditionRegistry, Status: metav1.ConditionTrue,
 			Reason: reasonApplied, Message: fmt.Sprintf("harbor project %s is ready", projectName),
@@ -648,17 +714,8 @@ func (r *WorkspaceRegistryReconciler) reconcileHarborRegistry(
 		appliedPolicyHash = prevStatus.PolicySpecHash
 	}
 	if owner == "" || proj.Owner == owner {
-		if err := r.syncHarborProjectPolicies(ctx, ws, proj, policyHash, appliedPolicyHash); err != nil {
-			st := preserveRegistryTracking(prevStatus)
-			st.Phase = registryPhaseError
-			st.Project = proj.Name
-			st.ProjectID = proj.ProjectID
-			st.ProvisionedProject = proj.Name
-			st.Message = err.Error()
-			cond := &metav1.Condition{
-				Type: v1.ConditionRegistry, Status: metav1.ConditionFalse,
-				Reason: "PolicySyncFailed", Message: err.Error(), ObservedGeneration: ws.Generation,
-			}
+		if err := r.syncHarborProjectPolicies(ctx, ws, proj, policyHash, appliedPolicyHash, driftDue); err != nil {
+			st, cond := registryErrorResult(ws, prevStatus, proj, "", "PolicySyncFailed", err)
 			return false, 0, st, cond, err
 		}
 		appliedPolicyHash = policyHash
@@ -722,9 +779,12 @@ func (r *WorkspaceRegistryReconciler) reconcileHarborRegistry(
 	// published before ServiceAccount/default attachment succeeds.
 	if pullRes.supersededPrevID > 0 || pullRes.rotated {
 		checkpointStatus := nextStatus.DeepCopy()
-		checkpointStatus.Phase = registryPhasePending
-		checkpointStatus.Message = fmt.Sprintf("finalizing pull secret %s in Namespace %s", secretName, ns)
-		if err := r.patchRegistryStatus(ctx, ws.Name, checkpointStatus, nil); err != nil {
+		preserveReadyCond := prevStatus != nil && prevStatus.Phase == registryPhaseReady
+		if !preserveReadyCond {
+			checkpointStatus.Phase = registryPhasePending
+			checkpointStatus.Message = fmt.Sprintf("finalizing pull secret %s in Namespace %s", secretName, ns)
+		}
+		if err := r.patchRegistryStatusWithOptions(ctx, ws.Name, checkpointStatus, nil, preserveReadyCond); err != nil {
 			return false, 0, nil, nil, err
 		}
 		if pullRes.supersededPrevID > 0 {
@@ -910,9 +970,9 @@ func (r *WorkspaceRegistryReconciler) trySteadyStateFastPath(
 	policyHash string,
 	wantLabels map[string]string,
 	attachDefault, forceRotate bool,
-) (time.Duration, bool) {
+) (time.Duration, bool, bool) {
 	if !steadyStateStatusEligible(prev, projectName, secretName, robotPrefix, policyHash, quotaBytes, forceRotate) {
-		return 0, false
+		return 0, false, false
 	}
 	now := r.now()
 	cfg := r.Harbor.Config()
@@ -922,18 +982,18 @@ func (r *WorkspaceRegistryReconciler) trySteadyStateFastPath(
 	// StorageUsedBytes and Harbor project/policy state.
 	lastSync, hasSync := r.getLastHarborSync(ws.Name)
 	if !hasSync || now.Sub(lastSync) >= driftInterval {
-		return 0, false
+		return 0, false, true
 	}
 	if prev.PrevRobotID > 0 && (prev.PrevRobotRetireAt == nil || !now.Before(prev.PrevRobotRetireAt.Time)) {
-		return 0, false
+		return 0, false, false
 	}
 	actualTTL := r.getObservedRobotTTL(ws.Name, prev.ActiveRobotID)
 	rotateWindow := effectiveRotateWindowWithTTL(now, prev.ActiveRobotExpiresAt.Time, actualTTL, cfg, ws.Name)
 	if prev.ActiveRobotExpiresAt.Sub(now) <= rotateWindow {
-		return 0, false
+		return 0, false, false
 	}
 	if !r.steadyStateSecretAndSAValid(ctx, ws.Name, ns, secretName, prev.ActiveRobotName, wantLabels, attachDefault) {
-		return 0, false
+		return 0, false, false
 	}
 	var retireDelay time.Duration
 	if prev.PrevRobotID > 0 && prev.PrevRobotRetireAt != nil {
@@ -941,7 +1001,7 @@ func (r *WorkspaceRegistryReconciler) trySteadyStateFastPath(
 	}
 	rotateDelay := nextRobotRotateDelayWithTTL(now, prev.ActiveRobotExpiresAt.Time, actualTTL, cfg, ws.Name)
 	remainingDrift := driftInterval - now.Sub(lastSync)
-	return minPositiveDuration(retireDelay, rotateDelay, remainingDrift), true
+	return minPositiveDuration(retireDelay, rotateDelay, remainingDrift), true, false
 }
 
 func (r *WorkspaceRegistryReconciler) syncHarborProjectPolicies(
@@ -949,6 +1009,7 @@ func (r *WorkspaceRegistryReconciler) syncHarborProjectPolicies(
 	ws *v1.Workspace,
 	proj *harbor.Project,
 	policyHash, prevPolicyHash string,
+	forceSync bool,
 ) error {
 	reg := ws.Spec.Registry
 	if reg == nil {
@@ -957,10 +1018,11 @@ func (r *WorkspaceRegistryReconciler) syncHarborProjectPolicies(
 	hasPolicies := reg.AutoScan != nil || reg.ImmutableTagPatterns != nil || reg.TagRetention != nil
 	policyChanged := prevPolicyHash != "" && prevPolicyHash != policyHash
 	clearRetention := reg.TagRetention == nil && policyChanged
+	clearImmutable := reg.ImmutableTagPatterns == nil && policyChanged
 	if !hasPolicies && !policyChanged {
 		return nil
 	}
-	if prevPolicyHash != "" && prevPolicyHash == policyHash {
+	if !forceSync && prevPolicyHash != "" && prevPolicyHash == policyHash {
 		return nil
 	}
 	var ret *harbor.TagRetentionPolicy
@@ -975,6 +1037,7 @@ func (r *WorkspaceRegistryReconciler) syncHarborProjectPolicies(
 	policies := harbor.ProjectPolicies{
 		AutoScan:             reg.AutoScan,
 		ImmutableTagPatterns: reg.ImmutableTagPatterns,
+		ClearImmutableTags:   clearImmutable,
 		TagRetention:         ret,
 		ClearTagRetention:    clearRetention,
 	}
@@ -1315,18 +1378,37 @@ func (r *WorkspaceRegistryReconciler) verifiedDeleteRobot(
 }
 
 func robotPermissionsScopedTo(perms []harbor.RobotPermission, projectName, publicProject string) bool {
-	if len(perms) == 0 {
+	if len(perms) == 0 || len(perms) > 2 {
 		return false
 	}
+	hasPrimary := false
+	extraPullProjects := 0
 	for _, p := range perms {
-		if p.Kind != harborKindProj {
+		if p.Kind != harborKindProj || p.Namespace == "" || p.Namespace == "*" {
 			return false
 		}
-		if p.Namespace != projectName && (publicProject == "" || p.Namespace != publicProject) {
+		if len(p.Access) > 0 {
+			for _, a := range p.Access {
+				if a.Action != "pull" {
+					return false
+				}
+			}
+		}
+		if p.Namespace == projectName {
+			hasPrimary = true
+			continue
+		}
+		if publicProject != "" && p.Namespace == publicProject {
+			continue
+		}
+		// Allow a single read-only extra project entry (from a previous --harbor-public-project
+		// setting) so reconfiguring publicProject never orphans or deadlocks pull robots.
+		extraPullProjects++
+		if extraPullProjects > 1 {
 			return false
 		}
 	}
-	return true
+	return hasPrimary
 }
 
 func (r *WorkspaceRegistryReconciler) namespaceOwnedByWorkspace(ctx context.Context, ns, wsName string) (bool, error) {

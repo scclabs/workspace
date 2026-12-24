@@ -983,12 +983,77 @@ func validatePodSecretAndEnvRefs(
 	return nil
 }
 
-func validateEphemeralContainersSecretAndEnvRefs(
+// validateAgentRunnerNoSecretRefs blocks ws-agent-runner Pods and workloads from
+// reading or mounting any Secret via volumes, projected sources, env, or envFrom
+// (preserving workspace-agent-runner's zero-Secret RBAC boundary against pods/log exfiltration).
+func validateAgentRunnerNoSecretRefs(ps *corev1.PodSpec) error {
+	if ps == nil {
+		return nil
+	}
+	for i := range ps.Volumes {
+		if err := validateAgentRunnerNoSecretVolume(&ps.Volumes[i]); err != nil {
+			return err
+		}
+	}
+	for i := range ps.Containers {
+		c := &ps.Containers[i]
+		if err := validateAgentRunnerNoSecretEnv("container", c.Name, c.Env, c.EnvFrom); err != nil {
+			return err
+		}
+	}
+	for i := range ps.InitContainers {
+		c := &ps.InitContainers[i]
+		if err := validateAgentRunnerNoSecretEnv("initContainer", c.Name, c.Env, c.EnvFrom); err != nil {
+			return err
+		}
+	}
+	for i := range ps.EphemeralContainers {
+		c := &ps.EphemeralContainers[i]
+		if err := validateAgentRunnerNoSecretEnv("ephemeralContainer", c.Name, c.Env, c.EnvFrom); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAgentRunnerNoSecretVolume(v *corev1.Volume) error {
+	if v == nil {
+		return nil
+	}
+	if v.Secret != nil {
+		return fmt.Errorf("volume %q: ws-agent-runner workloads cannot mount Secret volumes", v.Name)
+	}
+	if v.Projected != nil {
+		for j := range v.Projected.Sources {
+			if v.Projected.Sources[j].Secret != nil {
+				return fmt.Errorf("volume %q: ws-agent-runner workloads cannot mount projected Secret volumes", v.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func validateAgentRunnerNoSecretEnv(scopeKind, scopeName string, env []corev1.EnvVar, envFrom []corev1.EnvFromSource) error {
+	for i := range env {
+		if env[i].ValueFrom != nil && env[i].ValueFrom.SecretKeyRef != nil {
+			return fmt.Errorf("%s %q: ws-agent-runner workloads cannot reference Secrets via env.valueFrom.secretKeyRef", scopeKind, scopeName)
+		}
+	}
+	for i := range envFrom {
+		if envFrom[i].SecretRef != nil {
+			return fmt.Errorf("%s %q: ws-agent-runner workloads cannot reference Secrets via envFrom.secretRef", scopeKind, scopeName)
+		}
+	}
+	return nil
+}
+
+func validateEphemeralContainersSecretAndEnvRefsWithOpts(
 	ctx context.Context,
 	metaReader, catReader, apiReader client.Reader,
 	namespace string,
 	volumes []corev1.Volume,
 	ecs []corev1.EphemeralContainer,
+	isAgentRunner bool,
 	cfg *platform.Config,
 ) error {
 	if namespace == "" || len(ecs) == 0 {
@@ -1007,8 +1072,21 @@ func validateEphemeralContainersSecretAndEnvRefs(
 		if err := v.checkEnvAndEnvFrom(ctx, "ephemeralContainer", c.Name, c.Env, c.EnvFrom); err != nil {
 			return err
 		}
+		if isAgentRunner {
+			if err := validateAgentRunnerNoSecretEnv("ephemeralContainer", c.Name, c.Env, c.EnvFrom); err != nil {
+				return err
+			}
+		}
 		for j := range c.VolumeMounts {
 			if vol := volByName[c.VolumeMounts[j].Name]; vol != nil {
+				if err := validateTenantVolumesWithOpts([]corev1.Volume{*vol}, isAgentRunner); err != nil {
+					return err
+				}
+				if isAgentRunner {
+					if err := validateAgentRunnerNoSecretVolume(vol); err != nil {
+						return err
+					}
+				}
 				if err := v.checkVolume(ctx, "ephemeralContainer", c.Name, vol); err != nil {
 					return err
 				}
@@ -1159,18 +1237,19 @@ func (r *csiVolumeResolver) matchBoundStaticPV(ctx context.Context, volName, cla
 
 func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName string) (platform.CSIConfigMaskRule, bool, error) {
 	var boundKey pvcMaskCacheKey
-	if r.cache != nil {
-		if r.rulesKey == "" {
-			r.rulesKey = platform.CSIRulesFingerprint(r.rules)
-		}
+	// SEC-05: Only when a single CSI mask rule is configured is a UID-less positive
+	// bound-PVC hit fail-safe; with multiple rules, caching without pvc.UID could
+	// apply rule A to a recreated PVC bound to driver B and leave B's credentials unmasked.
+	useBoundKey := r.cache != nil && len(r.rules) == 1
+	if r.cache != nil && r.rulesKey == "" {
+		r.rulesKey = platform.CSIRulesFingerprint(r.rules)
+	}
+	if useBoundKey {
 		boundKey = pvcMaskCacheKey{
 			namespace: r.namespace,
 			claimName: claimName,
 			rulesKey:  r.rulesKey,
 		}
-		// SEC-05: Only positive bound-PVC mask hits may bypass PVC lookup (fail-safe).
-		// Negative (unmasked) verdicts are NEVER cached without pvc.UID to prevent
-		// 5-second delete+recreate negative-cache poisoning.
 		if entry, ok := r.cache.get(boundKey); ok && entry.matched {
 			return entry.rule, true, nil
 		}
@@ -1211,7 +1290,7 @@ func (r *csiVolumeResolver) matchPVC(ctx context.Context, volName, claimName str
 			matched: matched,
 			rule:    matchedRule,
 		}
-		if isBound && matched {
+		if useBoundKey && isBound && matched {
 			r.cache.set(boundKey, entry)
 		}
 		if pvc.UID != "" && (matched || isBound) {
@@ -1234,19 +1313,20 @@ func (r *csiVolumeResolver) resolvePVCMaskRule(
 	if err != nil || matched {
 		return matchedRule, matched, err
 	}
+	// Always verify bound PV's CSI driver even when StorageClass has a non-empty
+	// static provisioner (e.g. kubernetes.io/no-provisioner) or a non-matching default SC.
+	if pvc.Spec.VolumeName != "" {
+		return r.matchBoundStaticPV(ctx, volName, claimName, pvc.Spec.VolumeName)
+	}
 	if !r.pvcNeedsStaticPVFallback(pvc.Spec.StorageClassName) {
 		return platform.CSIConfigMaskRule{}, false, nil
 	}
 	// SEC-08: Static/StorageClass-less PVCs cannot be verified until bound to a PV.
-	// Fail closed on Pending static PVCs (and never negative-cache them), and inspect
-	// PV.Spec.CSI.Driver on bound PVCs with empty, unset (no default SC), or deleted SC.
-	if pvc.Spec.VolumeName == "" {
-		return platform.CSIConfigMaskRule{}, false, fmt.Errorf(
-			"volume %q: Pending PVC %q has no verifiable StorageClass; wait until bound to a PV so CSI config masking can be verified",
-			volName, claimName,
-		)
-	}
-	return r.matchBoundStaticPV(ctx, volName, claimName, pvc.Spec.VolumeName)
+	// Fail closed on Pending static PVCs (and never negative-cache them).
+	return platform.CSIConfigMaskRule{}, false, fmt.Errorf(
+		"volume %q: Pending PVC %q has no verifiable StorageClass; wait until bound to a PV so CSI config masking can be verified",
+		volName, claimName,
+	)
 }
 
 func (r *csiVolumeResolver) pvcNeedsStaticPVFallback(scName *string) bool {

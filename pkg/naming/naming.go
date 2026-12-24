@@ -57,6 +57,9 @@ const (
 	// LabelSharedResource marks a ConfigMap or Secret mirrored into Workspace namespaces
 	// from platform sharedResources.
 	LabelSharedResource = "workspace.scclabs.dev/shared-resource"
+	// LabelCSIConfigMask marks an immutable ConfigMap projected into tenant namespaces
+	// to mask sensitive CSI driver configuration files.
+	LabelCSIConfigMask = "workspace.scclabs.dev/csi-config-mask"
 	// LabelShareable opts a source TLS or cross-namespace Secret into platform sharedResources mirroring ("true").
 	LabelShareable = "workspace.scclabs.dev/shareable"
 	// LabelCohortManaged marks intermediate department Kueue Cohorts managed by the operator.
@@ -388,6 +391,26 @@ func GPUSlug(raw string) string {
 		return s
 	}
 	return "generic"
+}
+
+// GPUSlugPrefix matches a known canonical GPU slug at the start of a sanitized
+// flavor name (exact match or followed by "-"), preferring the longest matching
+// slug so "l40s-pool" resolves to "l40s" rather than "l40"/"l4" and "5090-team-h800"
+// resolves to "5090" rather than "h800".
+func GPUSlugPrefix(sanitized string) (string, bool) {
+	best := ""
+	for _, entry := range gpuSlugTable {
+		slug := entry.slug
+		if sanitized == slug || strings.HasPrefix(sanitized, slug+"-") {
+			if len(slug) > len(best) {
+				best = slug
+			}
+		}
+	}
+	if best != "" {
+		return best, true
+	}
+	return "", false
 }
 
 // GPUSlugFromResourceName derives a canonical GPU slug from a Kubernetes extended

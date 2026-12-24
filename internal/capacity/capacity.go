@@ -352,28 +352,52 @@ func detectIsolatedTaintedPools(
 	return isolated
 }
 
-func effectiveHealthCheck(
+// EffectiveHealthCheck resolves the effective hardware health check for a ResourcePool,
+// inheriting platform-level unhealthy conditions/labels when poolHC declares neither,
+// and inheriting platform autoTaintUnhealthy when poolHC.AutoTaintUnhealthy is nil.
+func EffectiveHealthCheck(
 	poolHC *v1.ResourcePoolHealthCheck, cfg platform.ResourcePoolConfig,
 ) *v1.ResourcePoolHealthCheck {
-	if poolHC != nil {
-		return poolHC
+	defaultConds := func() []v1.ResourcePoolNodeCondition {
+		if len(cfg.UnhealthyNodeConditions) == 0 {
+			return nil
+		}
+		conds := make([]v1.ResourcePoolNodeCondition, len(cfg.UnhealthyNodeConditions))
+		for i, c := range cfg.UnhealthyNodeConditions {
+			conds[i] = v1.ResourcePoolNodeCondition{
+				Type:   c.Type,
+				Status: c.Status,
+				Reason: c.Reason,
+			}
+		}
+		return conds
 	}
-	if len(cfg.UnhealthyNodeConditions) == 0 && len(cfg.UnhealthyNodeLabels) == 0 && !cfg.AutoTaintUnhealthy {
-		return nil
-	}
-	conds := make([]v1.ResourcePoolNodeCondition, len(cfg.UnhealthyNodeConditions))
-	for i, c := range cfg.UnhealthyNodeConditions {
-		conds[i] = v1.ResourcePoolNodeCondition{
-			Type:   c.Type,
-			Status: c.Status,
-			Reason: c.Reason,
+	if poolHC == nil {
+		if len(cfg.UnhealthyNodeConditions) == 0 && len(cfg.UnhealthyNodeLabels) == 0 && !cfg.AutoTaintUnhealthy {
+			return nil
+		}
+		autoTaint := cfg.AutoTaintUnhealthy
+		return &v1.ResourcePoolHealthCheck{
+			UnhealthyNodeConditions: defaultConds(),
+			UnhealthyNodeLabels:     cfg.UnhealthyNodeLabels,
+			AutoTaintUnhealthy:      &autoTaint,
 		}
 	}
-	autoTaint := cfg.AutoTaintUnhealthy
+	conds := poolHC.UnhealthyNodeConditions
+	lbls := poolHC.UnhealthyNodeLabels
+	if len(conds) == 0 && len(lbls) == 0 {
+		conds = defaultConds()
+		lbls = cfg.UnhealthyNodeLabels
+	}
+	autoTaint := poolHC.AutoTaintUnhealthy
+	if autoTaint == nil {
+		v := cfg.AutoTaintUnhealthy
+		autoTaint = &v
+	}
 	return &v1.ResourcePoolHealthCheck{
 		UnhealthyNodeConditions: conds,
-		UnhealthyNodeLabels:     cfg.UnhealthyNodeLabels,
-		AutoTaintUnhealthy:      &autoTaint,
+		UnhealthyNodeLabels:     lbls,
+		AutoTaintUnhealthy:      autoTaint,
 	}
 }
 
@@ -431,7 +455,7 @@ func scanHealthyNodes(
 	getFam func(familyKey) *familyAcc,
 ) {
 	// Hoist platform default health-check conversion out of the N-node loop (PERF-04).
-	defaultHC := effectiveHealthCheck(nil, rpCfg)
+	defaultHC := EffectiveHealthCheck(nil, rpCfg)
 	for i := range nodes {
 		n := &nodes[i]
 		if !isHealthySchedulableNode(n) {
@@ -444,7 +468,7 @@ func scanHealthyNodes(
 		}
 		hc := defaultHC
 		if matchedPool != nil && matchedPool.Spec.HealthCheck != nil {
-			hc = matchedPool.Spec.HealthCheck
+			hc = EffectiveHealthCheck(matchedPool.Spec.HealthCheck, rpCfg)
 		}
 		if resourcepool.NodeExcludedFromSchedulable(n, hc) {
 			continue
@@ -522,7 +546,7 @@ func aggregateWorkspaceReservations(
 		quotas := ws.Spec.Compute.Reserved.Quotas
 		if len(quotas) <= 1 {
 			for _, rq := range quotas {
-				k := familyKey{gpuModel: normalizeGPUModel(rq.GPUModel), rdma: rq.RDMA}
+				k := canonicalFamilyKey(rq.GPUModel, rq.RDMA)
 				k.pool = isolatedTargetForBase(k)
 				acc := getFam(k)
 				acc.reservedGPUs = saturatingAddInt32(acc.reservedGPUs, rq.GPUs)
@@ -531,7 +555,7 @@ func aggregateWorkspaceReservations(
 		}
 		dedup := make(map[familyKey]int32, len(quotas))
 		for _, rq := range quotas {
-			k := familyKey{gpuModel: normalizeGPUModel(rq.GPUModel), rdma: rq.RDMA}
+			k := canonicalFamilyKey(rq.GPUModel, rq.RDMA)
 			k.pool = isolatedTargetForBase(k)
 			dedup[k] = rq.GPUs
 		}
@@ -889,12 +913,22 @@ func BuildWorkspaceQueues(
 		flavorPool = flavorPool[n:n:cap(flavorPool)]
 		out = append(out, buildReservedQueueLane(resFlavors, laneCfg))
 	}
+	var elasticFamilies []resolvedFamily
+	if onDemandEnabled || spotEnabled {
+		access := namespacePoolAccess(ws.Spec.ResourcePools, pools, capRes)
+		elasticFamilies = make([]resolvedFamily, 0, len(families))
+		for _, rf := range families {
+			if access.allows(rf.key) {
+				elasticFamilies = append(elasticFamilies, rf)
+			}
+		}
+	}
 	if onDemandEnabled {
 		var borrowByFamily map[string]int32
 		if ws.Spec.Compute.OnDemand != nil {
 			borrowByFamily = ws.Spec.Compute.OnDemand.BorrowLimitByFamily
 		}
-		odFlavors := appendElasticFlavors(flavorPool, families, borrowByFamily, laneCfg.cpuQuota, laneCfg.memoryQuota)
+		odFlavors := appendElasticFlavors(flavorPool, elasticFamilies, borrowByFamily, laneCfg.cpuQuota, laneCfg.memoryQuota)
 		n := len(odFlavors)
 		odFlavors = odFlavors[:n:n]
 		flavorPool = flavorPool[n:n:cap(flavorPool)]
@@ -905,7 +939,7 @@ func BuildWorkspaceQueues(
 		if ws.Spec.Compute.Spot != nil {
 			borrowByFamily = ws.Spec.Compute.Spot.BorrowLimitByFamily
 		}
-		spotFlavors := appendElasticFlavors(flavorPool, families, borrowByFamily, laneCfg.cpuQuota, laneCfg.memoryQuota)
+		spotFlavors := appendElasticFlavors(flavorPool, elasticFamilies, borrowByFamily, laneCfg.cpuQuota, laneCfg.memoryQuota)
 		out = append(out, buildSpotQueueLane(spotFlavors, laneCfg))
 	}
 	return out, nil
@@ -1136,7 +1170,7 @@ func collectQueueFamilies(
 	}
 
 	for _, rq := range reservedQuotas {
-		fk := familyKey{gpuModel: normalizeGPUModel(rq.GPUModel), rdma: rq.RDMA}
+		fk := canonicalFamilyKey(rq.GPUModel, rq.RDMA)
 		fk.pool = resolveReservedIsolatedPool(ws.Spec.ResourcePools, fk, pools, capRes)
 		addFamily(fk, "", "")
 		if wsQuotaByFam != nil {
@@ -1155,7 +1189,7 @@ func collectQueueFamilies(
 	access := namespacePoolAccess(ws.Spec.ResourcePools, pools, capRes)
 	kept := resolved[:0]
 	for _, rf := range resolved {
-		if _, guaranteed := lookupReservedQuota(rf.key, quotas, wsQuotaByFam); guaranteed || access.allows(rf.key) {
+		if rq, guaranteed := lookupReservedQuota(rf.key, quotas, wsQuotaByFam); (guaranteed && rq.GPUs > 0) || access.allows(rf.key) {
 			kept = append(kept, rf)
 		}
 	}
@@ -1421,28 +1455,21 @@ func isHealthySchedulableNode(n *corev1.Node) bool {
 
 func matchingPoolForNode(n *corev1.Node, pIdx poolIndex) *v1.ResourcePool {
 	if pName := n.Labels[naming.LabelPool]; pName != "" {
-		if p, ok := pIdx.byName[pName]; ok {
-			return p
-		}
 		if p, ok := pIdx.byPoolLabel[pName]; ok {
 			return p
 		}
 	}
-	if apName := n.Labels[naming.LabelAutoPool]; apName != "" {
-		if p, ok := pIdx.byName[apName]; ok {
-			return p
+	if len(pIdx.customMatchers) > 0 {
+		nodeLabels := labels.Set(n.Labels)
+		for _, m := range pIdx.customMatchers {
+			if m.sel.Matches(nodeLabels) {
+				return m.pool
+			}
 		}
+	}
+	if apName := n.Labels[naming.LabelAutoPool]; apName != "" {
 		if p, ok := pIdx.byAutoLabel[apName]; ok {
 			return p
-		}
-	}
-	if len(pIdx.customMatchers) == 0 {
-		return nil
-	}
-	nodeLabels := labels.Set(n.Labels)
-	for _, m := range pIdx.customMatchers {
-		if m.sel.Matches(nodeLabels) {
-			return m.pool
 		}
 	}
 	return nil
@@ -1466,6 +1493,9 @@ func nodeIdentityFromGPUInfo(n *corev1.Node, gpuRes corev1.ResourceName, gpuCoun
 		}
 	} else {
 		gpuModel = normalizeGPUModel(gpuModel)
+	}
+	if gpuModel == naming.GPUModelCPU {
+		return naming.GPUModelCPU, false
 	}
 	switch n.Labels[naming.LabelNetworkRDMA] {
 	case valueTrue:
@@ -1500,11 +1530,11 @@ func poolFamilyKeyWithMatcher(
 		return familyKey{}, false
 	}
 	if model := strings.TrimSpace(p.Spec.GPUModel); model != "" {
-		return familyKey{gpuModel: normalizeGPUModel(model), rdma: p.Spec.RDMA}, true
+		return canonicalFamilyKey(model, p.Spec.RDMA), true
 	}
 	if model := strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel]); model != "" {
 		rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
-		return familyKey{gpuModel: normalizeGPUModel(model), rdma: rdma}, true
+		return canonicalFamilyKey(model, rdma), true
 	}
 	if len(nodes) > 0 {
 		if m.labelKey != "" {
@@ -1553,6 +1583,14 @@ func normalizeGPUModel(model string) string {
 	return naming.GPUSlug(s)
 }
 
+func canonicalFamilyKey(gpuModel string, rdma bool) familyKey {
+	m := normalizeGPUModel(gpuModel)
+	if m == naming.GPUModelCPU {
+		return familyKey{gpuModel: naming.GPUModelCPU, rdma: false}
+	}
+	return familyKey{gpuModel: m, rdma: rdma}
+}
+
 func parseFamilyKey(s string) (familyKey, bool) {
 	s = naming.SanitizeName(s)
 	if s == "" {
@@ -1562,9 +1600,9 @@ func parseFamilyKey(s string) (familyKey, bool) {
 		return familyKey{gpuModel: naming.GPUModelCPU, rdma: false}, true
 	}
 	if base, ok := strings.CutSuffix(s, "-rdma"); ok && base != "" {
-		return familyKey{gpuModel: normalizeGPUModel(base), rdma: true}, true
+		return canonicalFamilyKey(base, true), true
 	}
-	return familyKey{gpuModel: normalizeGPUModel(s), rdma: false}, true
+	return canonicalFamilyKey(s, false), true
 }
 
 // FlavorFamilyKey converts a Kueue ResourceFlavor name (e.g. "h800-rdma" or
@@ -1574,6 +1612,15 @@ func FlavorFamilyKey(flavorName string) (string, bool) {
 	s := naming.SanitizeName(strings.TrimSpace(flavorName))
 	if s == "" {
 		return "", false
+	}
+	if s == naming.GPUModelCPU || strings.HasPrefix(s, naming.GPUModelCPU+"-") {
+		return naming.GPUModelCPU, true
+	}
+	if slug, ok := naming.GPUSlugPrefix(s); ok {
+		if s == slug+"-rdma" || strings.HasPrefix(s, slug+"-rdma-") {
+			return naming.HardwareFamilyKey(slug, true), true
+		}
+		return naming.HardwareFamilyKey(slug, false), true
 	}
 	if base, ok := strings.CutSuffix(s, "-rdma"); ok && base != "" {
 		return naming.HardwareFamilyKey(normalizeGPUModel(base), true), true
@@ -1588,6 +1635,11 @@ func FlavorFamilyKey(flavorName string) (string, bool) {
 }
 
 func normalizedLabels(gpuModel string, rdma bool) map[string]string {
+	if gpuModel == naming.GPUModelCPU {
+		return map[string]string{
+			naming.LabelGPUModel: naming.GPUModelCPU,
+		}
+	}
 	rdmaStr := valueFalse
 	if rdma {
 		rdmaStr = valueTrue

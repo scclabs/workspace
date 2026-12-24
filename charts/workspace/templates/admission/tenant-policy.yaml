@@ -1,6 +1,6 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
 {{- $defaultITPolicy := (((.Values.platform | default dict).config | default dict).instanceTypes | default dict).defaultPolicy | default "Strict" }}
-{{- if $adm.enforceTenantSecurityPolicy }}
+{{- if eq (include "workspace.enforceTenantSecurityPolicy" .) "true" }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "tenant-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- $trustedCtrlNSCEL := include "workspace.trustedControllerNamespacesCEL" . }}
@@ -391,6 +391,8 @@ spec:
   - expression: >-
       !variables.nsKueueManaged ||
       variables.isCreate || variables.isKueueController || (
+        object.metadata.?labels[?'kueue.x-k8s.io/queue-name'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/queue-name'].orValue('') &&
+        object.metadata.?labels[?'kueue.x-k8s.io/local-queue-name'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/local-queue-name'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/priority-class'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/priority-class'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/max-exec-time-seconds'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/max-exec-time-seconds'].orValue('') &&
@@ -398,7 +400,7 @@ spec:
           oldObject.spec.schedulingGates.all(og,
             !og.name.startsWith('kueue.x-k8s.io/') ||
             (has(object.spec.schedulingGates) && object.spec.schedulingGates.exists(ng, ng.name == og.name)))))
-    message: "Kueue schedulingGates, kueue.x-k8s.io/managed, kueue.x-k8s.io/priority-class, and kueue.x-k8s.io/max-exec-time-seconds labels may only be modified or cleared by kueue-system controllers"
+    message: "Kueue schedulingGates and kueue.x-k8s.io/{queue-name,local-queue-name,managed,priority-class,max-exec-time-seconds} labels may only be modified or cleared by kueue-system controllers"
     reason: Forbidden
   - expression: >-
       !variables.nsKueueManaged ||
@@ -420,6 +422,11 @@ spec:
       !(variables.isCreate || variables.hadInstanceType)
     message: "Pod in a Workspace namespace must specify workspace.scclabs.dev/instance-type"
     reason: Invalid
+  - expression: >-
+      variables.isCreate ||
+      object.metadata.?labels[?'workspace.scclabs.dev/instance-type'].orValue('') == oldObject.metadata.?labels[?'workspace.scclabs.dev/instance-type'].orValue('')
+    message: "Pod workspace.scclabs.dev/instance-type label is immutable after creation"
+    reason: Forbidden
   - expression: >-
       (!variables.isCreate || (
         object.spec.containers.all(c,

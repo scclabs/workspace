@@ -434,6 +434,7 @@ func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *
 		report.add("validating-admission-policies", SeverityWarn,
 			"no workspace ValidatingAdmissionPolicy found",
 			"Enable admissionPolicy.enforceTenantSecurityPolicy=true in Helm for defense-in-depth admission enforcement")
+		checkImagePolicyPosture(nil, nil, report)
 		return
 	}
 
@@ -512,6 +513,8 @@ func checkImagePolicyPosture(
 	actionsByPolicy := imagePolicyBindingActions(bindings)
 
 	var enforced, advisory, unbound, withoutHygiene []string
+	hasPodEnforced := false
+	hasWorkloadEnforced := false
 	for i := range policies {
 		p := &policies[i]
 		if !strings.HasSuffix(p.Name, "-image-policy") {
@@ -525,6 +528,12 @@ func checkImagePolicyPosture(
 			unbound = append(unbound, p.Name)
 		case slices.Contains(actions, admissionregistrationv1.Deny):
 			enforced = append(enforced, p.Name)
+			switch {
+			case strings.HasSuffix(p.Name, "-workload-image-policy"):
+				hasWorkloadEnforced = true
+			case !strings.HasSuffix(p.Name, "-devbox-image-policy"):
+				hasPodEnforced = true
+			}
 		default:
 			advisory = append(advisory, p.Name)
 		}
@@ -533,7 +542,7 @@ func checkImagePolicyPosture(
 		slices.Sort(names)
 	}
 
-	if len(enforced) > 0 && len(advisory) == 0 && len(unbound) == 0 && len(withoutHygiene) == 0 {
+	if hasPodEnforced && hasWorkloadEnforced && len(advisory) == 0 && len(unbound) == 0 && len(withoutHygiene) == 0 {
 		report.add("image-policy", SeverityPass,
 			fmt.Sprintf("container image tag hygiene enforced by %s", strings.Join(enforced, ", ")), "")
 		return
@@ -553,6 +562,14 @@ func checkImagePolicyPosture(
 		findings = append(findings, fmt.Sprintf(
 			"image policy %s does not reject :latest or untagged images", strings.Join(withoutHygiene, ", ")))
 	}
+	if len(enforced) > 0 {
+		if !hasPodEnforced {
+			findings = append(findings, "Pod-level *-image-policy is missing or not enforcing Deny, so standalone Pods with :latest or untagged images are accepted")
+		}
+		if !hasWorkloadEnforced {
+			findings = append(findings, "workload-level *-workload-image-policy is missing or not enforcing Deny, so workload controllers with :latest or untagged images are accepted")
+		}
+	}
 	if len(findings) == 0 {
 		findings = append(findings, "no workspace image policy found, so :latest and untagged images are accepted")
 	}
@@ -566,6 +583,9 @@ func checkImagePolicyPosture(
 func imagePolicyBindingActions(
 	bindings *admissionregistrationv1.ValidatingAdmissionPolicyBindingList,
 ) map[string][]admissionregistrationv1.ValidationAction {
+	if bindings == nil {
+		return nil
+	}
 	out := make(map[string][]admissionregistrationv1.ValidationAction, len(bindings.Items))
 	for i := range bindings.Items {
 		b := &bindings.Items[i]
@@ -1021,12 +1041,12 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 	rawCfg := cm.Data[platform.ConfigKey]
 	if hasTopLevelYAMLKey(rawCfg, "defaultHotSpareNodes") {
 		report.add("platform-config:deprecated", SeverityWarn,
-			"top-level platform config key defaultHotSpareNodes is deprecated (scheduled for removal in v0.27)",
+			"top-level platform config key defaultHotSpareNodes is deprecated (scheduled for removal in v0.28)",
 			"Migrate to compute.defaultHotSpareNodes in ConfigMap "+ns+"/"+platform.ConfigMapName)
 	}
 	if strings.TrimSpace(cfg.Network.SandboxNamespace) != "" {
 		report.add("platform-config:deprecated-sandbox", SeverityWarn,
-			"platform config key network.sandboxNamespace is deprecated (scheduled for removal in v0.27)",
+			"platform config key network.sandboxNamespace is deprecated (scheduled for removal in v0.28)",
 			"Migrate to network.globalIngressAllowNamespaces in ConfigMap "+ns+"/"+platform.ConfigMapName)
 	}
 	return cfg
@@ -1306,12 +1326,26 @@ func workspaceDefaultQueue(ws *v1.Workspace) string {
 func (s *Service) checkGovernanceLabels(targetNS string, res *targetResources, report *DoctorReport) {
 	labels := res.nsObj.Labels
 	issues := checkSecurityGovernanceLabels(targetNS, labels, report)
-	if res.ws != nil && res.ws.Spec.AdoptExistingNamespace && labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
-		report.add("governance-labels:adopted-security-policy", SeverityWarn,
-			fmt.Sprintf("adopted Workspace %q namespace %q does not enforce tenant security policy (%s=%s absent)",
-				res.ws.Name, targetNS, naming.LabelSecurityPolicy, naming.SecurityPolicyEnforce),
-			"Adoption does not exempt a namespace from tenant admission: expect this only under an explicit spec.enforceSecurityPolicy=false opt-out or before the first reconcile; drop the opt-out once existing workloads are compatible with tenant VAPs")
-		issues++
+	if res.ws != nil && labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
+		if res.ws.EffectiveAgentAccessMode() == v1.AgentAccessModeRunner {
+			report.add("governance-labels:agent-security-policy", SeverityFail,
+				fmt.Sprintf("Workspace %q enables agentAccess.mode=Runner on namespace %q without %s=%s (agent-guard-policy VAP is inactive)",
+					res.ws.Name, targetNS, naming.LabelSecurityPolicy, naming.SecurityPolicyEnforce),
+				"Re-enable spec.enforceSecurityPolicy=true (or disable agentAccess.mode=Runner) so agent-guard-policy protects the namespace")
+			issues++
+		} else if res.ws.Spec.AdoptExistingNamespace {
+			report.add("governance-labels:adopted-security-policy", SeverityWarn,
+				fmt.Sprintf("adopted Workspace %q namespace %q does not enforce tenant security policy (%s=%s absent)",
+					res.ws.Name, targetNS, naming.LabelSecurityPolicy, naming.SecurityPolicyEnforce),
+				"Adoption does not exempt a namespace from tenant admission: expect this only under an explicit spec.enforceSecurityPolicy=false opt-out or before the first reconcile; drop the opt-out once existing workloads are compatible with tenant VAPs")
+			issues++
+		} else {
+			report.add("governance-labels:security-policy-missing", SeverityWarn,
+				fmt.Sprintf("Workspace %q namespace %q does not enforce tenant security policy (%s=%s absent)",
+					res.ws.Name, targetNS, naming.LabelSecurityPolicy, naming.SecurityPolicyEnforce),
+				"Remove spec.enforceSecurityPolicy=false or reconcile the Workspace so tenant security VAPs apply")
+			issues++
+		}
 	}
 	issues += checkKueueGovernanceLabels(targetNS, labels, res, report)
 	issues += checkNetworkAndAccessLabels(targetNS, labels, res, report)
@@ -1645,7 +1679,8 @@ func expectedQueuesForTarget(targetNS string, res *targetResources, cfg *platfor
 		cohort = naming.DepartmentCohortName(res.ws.Spec.Compute.Cohort)
 	}
 	defaultCQ := func(qName string) string {
-		if sharedElastic && (qName == naming.OndemandQueueName || qName == naming.SpotQueueName) {
+		if sharedElastic && (qName == naming.OndemandQueueName || qName == naming.SpotQueueName) &&
+			doctorWorkspaceUsesSharedElasticCQ(res.ws, qName) {
 			return naming.SharedClusterQueue(cohort, qName)
 		}
 		return naming.QueueClusterQueue(targetNS, qName)
@@ -1668,4 +1703,40 @@ func expectedQueuesForTarget(targetNS string, res *targetResources, cfg *platfor
 		}}
 	}
 	return nil
+}
+
+// doctorWorkspaceUsesSharedElasticCQ mirrors capacity.canUseSharedElasticCQ so
+// doctor does not flag dedicated ClusterQueues as missing shared ClusterQueues.
+func doctorWorkspaceUsesSharedElasticCQ(ws *v1.Workspace, qName string) bool {
+	if ws == nil || ws.Spec.Compute == nil {
+		return true
+	}
+	if len(ws.Spec.ResourcePools) > 0 {
+		return false
+	}
+	if ws.Spec.Quota != nil && (ws.Spec.Quota.MaxCPU != nil || ws.Spec.Quota.MaxMemory != nil) {
+		return false
+	}
+	var elastic *v1.WorkspaceElasticQueueSpec
+	switch qName {
+	case naming.OndemandQueueName:
+		elastic = ws.Spec.Compute.OnDemand
+	case naming.SpotQueueName:
+		elastic = ws.Spec.Compute.Spot
+	default:
+		return false
+	}
+	if elastic == nil {
+		return true
+	}
+	if len(elastic.BorrowLimitByFamily) > 0 {
+		return false
+	}
+	if elastic.FairSharingWeight != nil && *elastic.FairSharingWeight > 0 {
+		return false
+	}
+	if elastic.QueueingStrategy != "" && elastic.QueueingStrategy != naming.QueueingStrategyBestEffortFIFO {
+		return false
+	}
+	return true
 }

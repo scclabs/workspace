@@ -230,6 +230,10 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 				if _, err := applyIfChanged(ctx, r.Client, agentNP); err != nil {
 					return false, fmt.Errorf("apply agent kube-apiserver NetworkPolicy: %w", err)
 				}
+			} else if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceAgentKubeAPINPName, Namespace: ns},
+			}); err != nil {
+				return false, fmt.Errorf("delete empty agent kube-apiserver NetworkPolicy: %w", err)
 			}
 		} else {
 			if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{

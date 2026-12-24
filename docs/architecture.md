@@ -7,7 +7,7 @@
 | 硬件规格 | `InstanceType` | 定义可选算力切片（CPU、内存、多厂商 GPU / 受控 MIG、RDMA、节点选择器、容忍度），供 Webhook 注入与前端展示（仅 Tier 0 集群管理员可写） |
 | 物理供给 | `ResourcePool` | 节点归属、污点权属同步、N+1 热备、Kueue TAS 拓扑声明（`topologyLevels`/`topologyName`）、动态可调度容量、桶化空闲槽位（`freeGPUBuckets`）与截断保护（`nodeSlotsTruncated`）；仅 Tier 0 可写 |
 | 逻辑调度 | Kueue（`Topology` / `ResourceFlavor` / `Cohort` / `ClusterQueue` / `LocalQueue`） | CPU / 内存 / 多厂商 GPU 配额、三层正交队列（`reserved` / `ondemand` / `spot`）、默认共享弹性 `ClusterQueue`（`shared-<cohort>-*`）、分级部门 Cohort、Fair Sharing、保底与借用夺回、拓扑感知调度（TAS）与 `Hold`/`HoldAndDrain` |
-| 租户预设 | `WorkspaceTemplate` | Tier 0 集群管理员维护的模板目录（`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,deletionProtection,lifecycle}`），在 `Workspace` 创建期一次性物化到 `Workspace.spec`（仅 Tier 0 可写） |
+| 租户预设 | `WorkspaceTemplate` | Tier 0 集群管理员维护的模板目录（`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,agentAccess,deletionProtection,lifecycle}`），在 `Workspace` 创建期一次性物化到 `Workspace.spec`（仅 Tier 0 可写） |
 | 租户边界 | `Workspace` | 唯一租户治理入口：管理托管或纳管的 Namespace（自定义元数据、`expiresAt` 生命周期、`deletionProtection` 防删锁、共享资源同步），并在进程内按需分阶段投影网络隔离、配额（含 `storagePools` 白名单与 `LimitRange`）、三层算力队列与托管 RoleBinding TTL/冻结；租户访问控制由纯 `client-go` 零 CRD 原生方案（`pkg/access` + `kubectl ws access`）直接编排标准 SA/`RoleBinding`/`TokenRequest` |
 
 设计原则：
@@ -86,7 +86,7 @@ Workspace ──────────────────► WorkspaceRec
 
 - **默认零耦合**：核心 Chart 默认将全部 13 个 `integrations.*` 开关设为 `false`（含 `cilium` 与 `multus`），仅安装核心 Kubernetes 工作负载规则、核心租户安全 VAP 与最小 RBAC，无任何第三方 CRD 依赖；
 - **声明式按需开启**：每个集成开关同时联动 5 层：
-  1. **聚合 RBAC**：通过 `workspace.resourceName` 安装带 `workspace.scclabs.dev/aggregate-to-{edit,view,external-runner,catalog-viewer}: "true"` 标签的独立 `ClusterRole`（`workspace-admin` 自动聚合 `edit`）；
+  1. **聚合 RBAC**：通过 `workspace.resourceName` 安装带 `workspace.scclabs.dev/aggregate-to-{edit,view,external-runner,agent-runner,catalog-viewer}: "true"` 标签的独立 `ClusterRole`（`workspace-admin` 自动聚合 `edit`）；
   2. **Webhook 与 `manager-role`**：仅在对应开关开启时为第三方 CRD 添加 Webhook 规则与只读 `get`/`list`/`watch` 权限；
   3. **Manager 参数**：自动注入 `--enabled-integrations=<csv>`，确保控制器与 Webhook 的集成信任边界与 Helm 渲染强绑定；
   4. **VAP 规则**：按需启用 `devbox-policy` / `devbox-image-policy`、`overlay.nri.scclabs.dev/*`、`workspace-jfs-mask`、`httproute-policy` 及第三方工作负载队列规则，并自动将对应控制器命名空间加入 `trustedControllerNamespaces`；

@@ -94,11 +94,16 @@ func (s *Service) resolveAccessTargetWithState(
 		return "", "", false, false, false, validateErr
 	}
 	if ownerWS != "" && s.Clients != nil && s.Clients.Core != nil {
-		if wsObj, getErr := s.getWorkspace(ctx, ownerWS); getErr == nil {
-			wsExpired = isWorkspaceExpired(wsObj, s.now())
-			wsSuspended = isWorkspaceEffectivelySuspended(wsObj) || wsExpired
-			wsFrozen = isWorkspaceAccessFrozen(wsObj, s.now())
+		wsObj, getErr := s.getWorkspace(ctx, ownerWS)
+		if getErr != nil {
+			return "", "", false, false, false, fmt.Errorf("get Workspace %q: %w", ownerWS, getErr)
 		}
+		if !wsObj.DeletionTimestamp.IsZero() {
+			return "", "", false, false, false, fmt.Errorf("workspace %q is terminating", ownerWS)
+		}
+		wsExpired = isWorkspaceExpired(wsObj, s.now())
+		wsSuspended = isWorkspaceEffectivelySuspended(wsObj) || wsExpired
+		wsFrozen = isWorkspaceAccessFrozen(wsObj, s.now())
 	}
 	return ns, ownerWS, wsSuspended, wsExpired, wsFrozen, nil
 }
@@ -182,15 +187,26 @@ func (s *Service) CreateAccess(ctx context.Context, opts AccessCreateOptions) er
 	if kind != access.KindServiceAccount && strings.TrimSpace(opts.Name) != "" {
 		return fmt.Errorf("--name is only supported for ServiceAccount subjects (got --kind=%s)", kind)
 	}
+	expiresAt, err := access.ParseExpiration(opts.ExpiresAt, opts.TTL, s.now())
+	if err != nil {
+		return err
+	}
 	if opts.Issue {
 		// Refuse an undeliverable issuance before the grant (ServiceAccount + RoleBinding) exists.
 		if err := s.preflightKubeconfigIssuance(opts.Output, opts.Stdout, opts.InsecureSkipTLSVerify); err != nil {
 			return err
 		}
-	}
-	expiresAt, err := access.ParseExpiration(opts.ExpiresAt, opts.TTL, s.now())
-	if err != nil {
-		return err
+		dur := opts.Duration
+		if dur == 0 {
+			dur = DefaultTokenDuration
+		}
+		if err := validateTokenDurationBounds(dur, access.DefaultMaxTokenTTL); err != nil {
+			return err
+		}
+		if expiresAt != nil && expiresAt.Sub(s.now()) < minTokenRequestDuration {
+			return fmt.Errorf("remaining account TTL (%s) is below minimum TokenRequest lifetime (%s)",
+				expiresAt.Sub(s.now()).Round(time.Second), minTokenRequestDuration)
+		}
 	}
 	if kind == access.KindServiceAccount {
 		if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
@@ -350,12 +366,15 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 	if !ok {
 		return fmt.Errorf("invalid role %q: must be one of runner, edit, admin, view", role)
 	}
-	targetNS, wsName, _, _, wsFrozen, err := s.resolveAccessTargetWithState(ctx, workspace, namespace)
+	targetNS, wsName, _, wsExpired, wsFrozen, err := s.resolveAccessTargetWithState(ctx, workspace, namespace)
 	if err != nil {
 		return err
 	}
 	if wsFrozen {
 		return fmt.Errorf("workspace %q access is frozen by suspension/expiry; resume or extend the Workspace before changing role", wsName)
+	}
+	if wsExpired {
+		return fmt.Errorf("workspace %q is expired; extend or clear spec.expiresAt before changing role", wsName)
 	}
 
 	if kind != access.KindServiceAccount {
@@ -370,6 +389,10 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 		expiresAt, parseErr := parseOptionalRFC3339(existing.Annotations[naming.AnnotationExpiresAt])
 		if parseErr != nil {
 			return parseErr
+		}
+		if expiresAt != nil && !s.now().Before(*expiresAt) {
+			return fmt.Errorf("RoleBinding %s/%s expired at %s; recreate access instead of changing role",
+				targetNS, rbName, expiresAt.UTC().Format(time.RFC3339))
 		}
 		if _, grantErr := s.accessClient().Grant(ctx, access.GrantOptions{
 			Namespace:       targetNS,
@@ -396,6 +419,12 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 	}
 	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
 		return fmt.Errorf("account %s/%s is frozen by Workspace suspension/expiry; resume the Workspace before changing role", s.AccountsNS, sa.Name)
+	}
+	if saExp, parseErr := parseOptionalRFC3339(sa.Annotations[naming.AnnotationExpiresAt]); parseErr != nil {
+		return parseErr
+	} else if saExp != nil && !s.now().Before(*saExp) {
+		return fmt.Errorf("account %s/%s expired at %s; recreate access instead of changing role",
+			s.AccountsNS, sa.Name, saExp.UTC().Format(time.RFC3339))
 	}
 	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
 		updated := sa.DeepCopy()
@@ -473,6 +502,14 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 		return 1, err
 	}
 
+	// Emit audit before creating the temp kubeconfig and register signal handling
+	// before writing to disk so SIGINT/SIGTERM never leaves live credentials in /tmp.
+	s.emitExecAudit(ctx, targetNS, sa, expiresAt)
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
 	tmpDir, err := os.MkdirTemp("", "kubectl-ws-exec-*")
 	if err != nil {
 		return 1, fmt.Errorf("create temp dir: %w", err)
@@ -486,17 +523,11 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 		return 1, err
 	}
 
-	s.emitExecAudit(ctx, targetNS, sa, expiresAt)
-
 	cmd := exec.CommandContext(ctx, opts.Command[0], opts.Command[1:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = s.out()
 	cmd.Stderr = s.errOut()
 	cmd.Env = replaceEnv(os.Environ(), "KUBECONFIG", kubeconfigPath)
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 
 	if err := cmd.Start(); err != nil {
 		return 1, fmt.Errorf("start command %q: %w", opts.Command[0], err)
@@ -519,7 +550,14 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 
 	if waitErr != nil {
 		if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
-			return exitErr.ExitCode(), nil
+			code := exitErr.ExitCode()
+			if code < 0 {
+				if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					return 128 + int(ws.Signal()), nil
+				}
+				return 1, nil
+			}
+			return code, nil
 		}
 		return 1, waitErr
 	}
@@ -679,6 +717,10 @@ func (s *Service) ResumeAccess(ctx context.Context, workspace, namespace, kindRa
 	if err != nil {
 		return err
 	}
+	if grantOpts.ExpiresAt != nil && !s.now().Before(*grantOpts.ExpiresAt) {
+		return fmt.Errorf("account %s/%s expired at %s and cannot be resumed; recreate access instead",
+			s.AccountsNS, sa.Name, grantOpts.ExpiresAt.UTC().Format(time.RFC3339))
+	}
 	grantOpts.AllowSuspendedResume = true
 	if _, err := s.accessClient().Grant(ctx, grantOpts); err != nil {
 		return err
@@ -723,9 +765,16 @@ func (s *Service) DeleteAccess(ctx context.Context, workspace, namespace, kindRa
 	if err != nil {
 		return err
 	}
-	if targetErr == nil && targetNS != "" {
+	rbNS := targetNS
+	if targetErr != nil || rbNS == "" {
+		if cand := strings.TrimSpace(sa.Labels[naming.LabelAccessNamespace]); cand != "" &&
+			!naming.IsReservedNamespace(cand, s.platformNS(), s.AccountsNS, s.ManagersNS) {
+			rbNS = cand
+		}
+	}
+	if rbNS != "" {
 		rbName := naming.TenantRoleBindingName(sa.Name)
-		if delErr := s.deleteManagedTenantRoleBinding(ctx, targetNS, rbName); delErr != nil {
+		if delErr := s.deleteManagedTenantRoleBinding(ctx, rbNS, rbName); delErr != nil {
 			return delErr
 		}
 	}

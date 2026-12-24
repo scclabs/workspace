@@ -53,8 +53,10 @@ var dryRunFallbackClusterScopedKinds = map[string]bool{
 	"ClusterQueue":                     true,
 	kindClusterRole:                    true,
 	"ClusterRoleBinding":               true,
+	"ClusterTrainingRuntime":           true,
 	"Cohort":                           true,
 	"CustomResourceDefinition":         true,
+	"DevBoxTemplate":                   true,
 	"FlowSchema":                       true,
 	"GatewayClass":                     true,
 	"IngressClass":                     true,
@@ -74,6 +76,7 @@ var dryRunFallbackClusterScopedKinds = map[string]bool{
 	"ValidatingAdmissionPolicyBinding": true,
 	"ValidatingWebhookConfiguration":   true,
 	"VolumeAttachment":                 true,
+	"WorkloadPriorityClass":            true,
 	"Workspace":                        true,
 	"WorkspaceTemplate":                true,
 }
@@ -156,11 +159,16 @@ type DryRunReport struct {
 // DryRun submits every document with Server-Side DryRun so admission mutates
 // and validates it without persisting anything, then prints the injected diff.
 func (s *Service) DryRun(ctx context.Context, opts DryRunOptions) error {
+	format := strings.ToLower(strings.TrimSpace(opts.Output))
+	switch format {
+	case "", outputFormatTable, outputFormatText, outputFormatJSON, outputFormatYAML:
+	default:
+		return fmt.Errorf("unsupported output format %q: expected table, json, or yaml", opts.Output)
+	}
 	report, err := s.ComputeDryRun(ctx, opts)
 	if err != nil {
 		return err
 	}
-	format := strings.ToLower(strings.TrimSpace(opts.Output))
 	switch format {
 	case "", outputFormatTable, outputFormatText:
 		if err := s.renderDryRun(report); err != nil {
@@ -390,12 +398,17 @@ func dryRunHints(text string) []string {
 			hints = append(hints, hint)
 		}
 	}
-	add("instance-type", "InstanceType policy rejected the workload: pick an InstanceType allowed by Workspace spec.compute.instanceTypePolicy (see `kubectl ws status <workspace>`)")
+	add("instance-type", "InstanceType policy rejected the workload: pick a valid InstanceType from `kubectl get instancetype` or ask an admin to relax Workspace spec.compute.instanceTypePolicy to Optional")
 	add("instance-type-policy", "InstanceType policy rejected the workload: request an allowed InstanceType or ask an admin to relax instanceTypePolicy to Optional")
 	add("max-exec-time", "The workload exceeds the namespace max execution time: shorten the Job/Pod or raise compute.maxExecutionTime on the Workspace")
 	add("rdma", "RDMA resources need an RDMA-capable ResourcePool: confirm the family has rdma=true in `kubectl ws capacity` and request a multiple of the node GPU count")
 	add("queue-name", "Kueue queue label is required: run `kubectl ws doctor <workspace>` and check the namespace kueue-managed label plus LocalQueue names")
 	add("kueue", "Kueue rejected the queue reference: label workloads with kueue.x-k8s.io/queue-name=reserved|ondemand|spot and verify the ClusterQueue exists")
+	add(":latest", "Image tag hygiene policy rejected the container image: pin an explicit non-:latest tag or an immutable @sha256:<64-hex> digest")
+	add("image-policy", "Image policy rejected the container image: use an allowed registry prefix with an explicit non-:latest tag or @sha256 digest")
+	add("ws-agent-runner", "Agent guardrail policy rejected the request: ws-agent-runner workloads must set automountServiceAccountToken=false, carry agent-owner-pod, avoid Secrets/ephemeral PVCs, and stay within replica/Job caps")
+	add("agent-guard-policy", "Agent guardrail policy rejected the request: ws-agent-runner workloads must respect ownership, SA/Secret isolation, and replica/Job caps")
+	add("tenant-policy", "The tenant security ValidatingAdmissionPolicy rejected this workload: check PSS Baseline fields, volumes, Secrets, and platform labels")
 	add("security-policy", "The security ValidatingAdmissionPolicy rejected this Pod: run as non-root with no privilege escalation and drop capabilities")
 	add("pod-security", "Pod Security Admission rejected this Pod: match the namespace pod-security.kubernetes.io/enforce level")
 	add("resourcequota", "The namespace ResourceQuota would be exceeded: check `kubectl ws status <workspace>` quota usage")

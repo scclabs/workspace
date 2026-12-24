@@ -3,10 +3,11 @@
 {{- $split := eq (include "workspace.splitControlPlaneEnabled" .) "true" }}
 {{- $webhookOnly := eq $mode "webhook" }}
 {{- $globalOnly := and (eq $mode "global") (not $split) }}
+{{- $shardOnly := and (eq $mode "workspace-shard") (not $split) }}
 {{- $shardCount := include "workspace.effectiveShardCount" . | int }}
 {{- $runsShardLabeler := and (not $webhookOnly) (or $globalOnly (gt $shardCount 1)) }}
 {{- $ws := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") }}
-{{- $rp := and (not $webhookOnly) (eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true") }}
+{{- $rp := and (not $webhookOnly) (not $shardOnly) (eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true") }}
 {{- $net := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true") }}
 {{- $quota := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true") }}
 {{- $queue := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true") }}
@@ -448,8 +449,8 @@ rules:
 {{- $crdFin = append $crdFin "resourcepools/finalizers" }}
 {{- $crdStatus = append $crdStatus "resourcepools/status" }}
 {{- end }}
-{{- if and (or $rp $quota $queue $managerNeedsWebhook $runsShardLabeler) (not $ws) }}
-# ResourcePool / Cohort projection, modular quota/queue stages, ShardRebalancer, and admission webhooks watch Workspaces.
+{{- if and (or $rp $net $quota $queue $managerNeedsWebhook $runsShardLabeler) (not $ws) }}
+# ResourcePool / Cohort projection, modular network/quota/queue stages, ShardRebalancer, and admission webhooks watch Workspaces.
 - apiGroups:
   - workspace.scclabs.dev
   resources:
@@ -461,7 +462,7 @@ rules:
   {{- if $runsShardLabeler }}
   - patch
   {{- end }}
-{{- if or $quota $queue }}
+{{- if or $net $quota $queue }}
 - apiGroups:
   - workspace.scclabs.dev
   resources:
