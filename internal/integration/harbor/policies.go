@@ -100,8 +100,10 @@ func (c *Client) SyncProjectPolicies(
 			}
 		}
 	}
-	if err := c.syncImmutableTags(ctx, projectName, policies.ImmutableTagPatterns); err != nil {
-		return err
+	if policies.ImmutableTagPatterns != nil || policies.ClearImmutableTags {
+		if err := c.syncImmutableTags(ctx, projectName, policies.ImmutableTagPatterns); err != nil {
+			return err
+		}
 	}
 	if policies.TagRetention != nil || policies.ClearTagRetention {
 		if err := c.syncTagRetention(ctx, projectID, projectName, policies.TagRetention, policies.CurrentRetentionID); err != nil {

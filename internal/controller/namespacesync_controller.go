@@ -187,6 +187,9 @@ func (r *NamespaceSyncReconciler) reconcileSharedResources(
 	syncer := r.sharedSyncer(b)
 
 	if !syncEnabled {
+		if err := cleanupCSIMaskConfigMapsForNS(ctx, r.Client, ns.Name, wsName); err != nil {
+			return 0, err
+		}
 		if hadShared {
 			if err := syncer.cleanup(ctx, ns.Name, wsName); err != nil {
 				return 0, err

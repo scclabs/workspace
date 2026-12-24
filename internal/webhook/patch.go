@@ -326,6 +326,8 @@ type podSpecPatchSnapshot struct {
 	podResLim            corev1.ResourceList
 	hadSecCtx            bool
 	hadSeccomp           bool
+	hadAutomountSA       bool
+	origAutomountSA      bool
 	hadRuntimeClass      bool
 	origRuntimeClass     string
 	origPriorityClass    string
@@ -370,6 +372,10 @@ func snapshotPodSpec(ps *corev1.PodSpec) podSpecPatchSnapshot {
 		snap.hadPodClaims = len(ps.Resources.Claims) > 0
 		snap.podResReq = maps.Clone(ps.Resources.Requests)
 		snap.podResLim = maps.Clone(ps.Resources.Limits)
+	}
+	if ps.AutomountServiceAccountToken != nil {
+		snap.hadAutomountSA = true
+		snap.origAutomountSA = *ps.AutomountServiceAccountToken
 	}
 	if ps.RuntimeClassName != nil {
 		snap.hadRuntimeClass = true
@@ -462,6 +468,23 @@ func appendPodSpecScalarPatches(ops *[]jsonpatch.JsonPatchOperation, basePath st
 		})
 	} else if ps.Resources != nil {
 		diffResourceRequirements(ops, basePath+"/resources", orig.podResReq, orig.podResLim, ps.Resources.Requests, ps.Resources.Limits, orig.hadPodClaims || len(ps.Resources.Claims) > 0)
+	}
+
+	if orig.hadAutomountSA && ps.AutomountServiceAccountToken == nil {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpRemove,
+			Path:      basePath + "/automountServiceAccountToken",
+		})
+	} else if ps.AutomountServiceAccountToken != nil && (!orig.hadAutomountSA || *ps.AutomountServiceAccountToken != orig.origAutomountSA) {
+		op := patchOpAdd
+		if orig.hadAutomountSA {
+			op = patchOpReplace
+		}
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: op,
+			Path:      basePath + "/automountServiceAccountToken",
+			Value:     *ps.AutomountServiceAccountToken,
+		})
 	}
 
 	if orig.hadRuntimeClass && ps.RuntimeClassName == nil {

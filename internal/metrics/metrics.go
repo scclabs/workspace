@@ -523,7 +523,7 @@ func ObserveWorkspace(workspace string, ready bool, guaranteedByFamily map[strin
 		workspaceReady.WithLabelValues(workspace).Set(boolGauge(ready))
 		workspaceReadyState[workspace] = ready
 	}
-	if compactCardinality.Load() {
+	if compactCardinality.Load() || summaryCardinality.Load() {
 		return
 	}
 	prev := workspaceFamilies[workspace]
@@ -576,10 +576,10 @@ func ObserveCohort(phase string, invariantHeld bool, flavors []CohortFlavorMetri
 	cohortMu.Lock()
 	defer cohortMu.Unlock()
 
+	cohortInvariantHeld.Set(boolGauge(invariantHeld))
 	cohortInvariantRegOnce.Do(func() {
 		_ = ctrlmetrics.Registry.Register(cohortInvariantHeld)
 	})
-	cohortInvariantHeld.Set(boolGauge(invariantHeld))
 	for _, p := range cohortPhases {
 		cohortPhase.WithLabelValues(p).Set(boolGauge(p == phase))
 	}
@@ -635,7 +635,7 @@ func ObserveNamespaceQueue(
 		queueSuspended.WithLabelValues(namespace).Set(boolGauge(suspended))
 		queueState[namespace] = struct{ ready, suspended bool }{ready: ready, suspended: suspended}
 	}
-	if compactCardinality.Load() {
+	if compactCardinality.Load() || summaryCardinality.Load() {
 		return
 	}
 	prev := queueAllocKeys[namespace]

@@ -17,9 +17,12 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
@@ -44,8 +47,11 @@ func main() {
 		ws.BuildDate = BuildDate
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	cmd := ws.NewRootCmd(os.Stdout, os.Stderr, nil)
-	if err := cmd.Execute(); err != nil {
+	if err := cmd.ExecuteContext(ctx); err != nil {
 		if exitErr, ok := errors.AsType[*ws.ExitCodeError](err); ok {
 			os.Exit(exitErr.Code)
 		}

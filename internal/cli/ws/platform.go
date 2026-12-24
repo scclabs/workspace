@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/access"
@@ -118,22 +119,30 @@ func (s *Service) resolvePlatformSA(ctx context.Context, subjectOrName, explicit
 
 	canonical := naming.PlatformServiceAccountName(subjectOrName)
 	if canonical != "" {
-		if sa, err := saClient.Get(ctx, canonical, metav1.GetOptions{}); err == nil {
+		sa, err := saClient.Get(ctx, canonical, metav1.GetOptions{})
+		if err == nil {
 			if valErr := validateManagedPlatformSA(sa, s.ManagersNS, canonical); valErr != nil {
 				return nil, valErr
 			}
 			return sa, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("get ServiceAccount %s/%s: %w", s.ManagersNS, canonical, err)
 		}
 	}
 	if subjectOrName == defaultSAName {
 		return nil, fmt.Errorf("ServiceAccount %s/default is reserved and cannot be managed as a platform account", s.ManagersNS)
 	}
 	if dnsLabelRe.MatchString(subjectOrName) && len(subjectOrName) <= 63 {
-		if sa, err := saClient.Get(ctx, subjectOrName, metav1.GetOptions{}); err == nil {
+		sa, err := saClient.Get(ctx, subjectOrName, metav1.GetOptions{})
+		if err == nil {
 			if valErr := validateManagedPlatformSA(sa, s.ManagersNS, subjectOrName); valErr != nil {
 				return nil, valErr
 			}
 			return sa, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("get ServiceAccount %s/%s: %w", s.ManagersNS, subjectOrName, err)
 		}
 	}
 	if canonical == "" {
@@ -165,6 +174,13 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 		if err := s.preflightKubeconfigIssuance(opts.Output, opts.Stdout, opts.InsecureSkipTLSVerify); err != nil {
 			return err
 		}
+		dur := opts.Duration
+		if dur == 0 {
+			dur = DefaultTokenDuration
+		}
+		if err := validateTokenDurationBounds(dur, access.DefaultMaxTokenTTL); err != nil {
+			return err
+		}
 	}
 
 	saName := opts.Name
@@ -174,7 +190,7 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 	if err := validateDNSLabel(saName); err != nil {
 		return err
 	}
-	if saName == defaultSAName {
+	if saName == defaultSAName || naming.IsManagedAgentSAName(saName) {
 		return fmt.Errorf("ServiceAccount name %q is reserved and cannot be managed as a platform account", saName)
 	}
 
@@ -546,11 +562,27 @@ func (s *Service) ResumePlatform(ctx context.Context, subjectOrName, explicitNam
 	if isHelmManagedPlatformSA(sa) {
 		return fmt.Errorf("platform account %s/%s is managed by Helm (rbac.platformClient.enabled=true); manage its lifecycle via Helm values rather than kubectl ws platform", s.ManagersNS, sa.Name)
 	}
-	if _, err := s.setSuspendedAnnotation(ctx, s.ManagersNS, sa.Name, false); err != nil {
-		return fmt.Errorf("clear suspended annotation on %s/%s: %w", s.ManagersNS, sa.Name, err)
+	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return fmt.Errorf("platform account %s/%s is frozen and cannot be resumed", s.ManagersNS, sa.Name)
 	}
+	if expRaw := strings.TrimSpace(sa.Annotations[naming.AnnotationExpiresAt]); expRaw != "" {
+		expTime, parseErr := time.Parse(time.RFC3339, expRaw)
+		if parseErr != nil {
+			return fmt.Errorf("platform account %s/%s has invalid %s annotation %q: %w",
+				s.ManagersNS, sa.Name, naming.AnnotationExpiresAt, expRaw, parseErr)
+		}
+		if !s.now().Before(expTime) {
+			return fmt.Errorf("platform account %s/%s expired at %s and cannot be resumed",
+				s.ManagersNS, sa.Name, expTime.UTC().Format(time.RFC3339))
+		}
+	}
+	// Restore control-plane RBAC bindings BEFORE clearing suspended=true so a partial
+	// failure never causes WorkspaceReconciler to re-grant workspace-admin across all Workspaces.
 	if err := s.ensurePlatformBindings(ctx, sa.Name); err != nil {
 		return err
+	}
+	if _, err := s.setSuspendedAnnotation(ctx, s.ManagersNS, sa.Name, false); err != nil {
+		return fmt.Errorf("clear suspended annotation on %s/%s: %w", s.ManagersNS, sa.Name, err)
 	}
 	if err := s.waitPlatformConvergence(ctx, sa.Name, true); err != nil {
 		_, _ = fmt.Fprintf(s.errOut(), "Warning: %v\n", err)
@@ -644,25 +676,37 @@ func (s *Service) waitPlatformConvergence(ctx context.Context, saName string, ex
 	}
 
 	deadline := time.Now().Add(s.convergeTimeout())
+	fieldSel := fields.OneTermEqualSelector("metadata.name", naming.PlatformManagersRoleBindingName).String()
 	for {
-		converged := true
-		for _, ns := range namespaces {
-			rb, rbErr := s.Clients.Kube.RbacV1().RoleBindings(ns).Get(ctx, naming.PlatformManagersRoleBindingName, metav1.GetOptions{})
-			found := false
-			if rbErr == nil {
-				for _, sub := range rb.Subjects {
-					if sub.Kind == rbacv1.ServiceAccountKind && sub.Namespace == s.ManagersNS && sub.Name == saName {
-						found = true
-						break
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rbList, listErr := s.Clients.Kube.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+			FieldSelector: fieldSel,
+		})
+		converged := listErr == nil
+		if converged {
+			rbByNS := make(map[string]*rbacv1.RoleBinding, len(rbList.Items))
+			for i := range rbList.Items {
+				rb := &rbList.Items[i]
+				if rb.Name == naming.PlatformManagersRoleBindingName {
+					rbByNS[rb.Namespace] = rb
+				}
+			}
+			for _, ns := range namespaces {
+				found := false
+				if rb := rbByNS[ns]; rb != nil {
+					for _, sub := range rb.Subjects {
+						if sub.Kind == rbacv1.ServiceAccountKind && sub.Namespace == s.ManagersNS && sub.Name == saName {
+							found = true
+							break
+						}
 					}
 				}
-			} else if !apierrors.IsNotFound(rbErr) {
-				converged = false
-				break
-			}
-			if found != expectPresent {
-				converged = false
-				break
+				if found != expectPresent {
+					converged = false
+					break
+				}
 			}
 		}
 		if converged {
@@ -720,13 +764,30 @@ func probeKubeconfigDestinationWritable(path string) error {
 	return nil
 }
 
+const minTokenRequestDuration = 10 * time.Minute
+
+func validateTokenDurationBounds(duration, maxTTL time.Duration) error {
+	if duration <= 0 {
+		return fmt.Errorf("token duration must be positive, got %s", duration)
+	}
+	if duration < minTokenRequestDuration {
+		return fmt.Errorf("token duration %s is below minimum Kubernetes TokenRequest lifetime of %s", duration, minTokenRequestDuration)
+	}
+	if maxTTL > 0 && duration > maxTTL {
+		return fmt.Errorf("token duration %s exceeds maximum allowed %s", duration, maxTTL)
+	}
+	return nil
+}
+
 // preflightKubeconfigIssuance rejects an issuance that could not possibly be delivered before
-// anything exists: no destination or two of them, a destination that cannot be written, or a
-// source kubeconfig whose TLS posture forbids the artifact. Running it before the account is
-// created and before the TokenRequest is minted keeps a refused command from leaving an account,
-// a grant and a live token behind.
+// anything exists: no destination or two of them, a source kubeconfig whose TLS posture forbids
+// the artifact, or a destination that cannot be written. Running TLS validation before creating
+// parent directories ensures a refused command leaves neither credentials nor directories behind.
 func (s *Service) preflightKubeconfigIssuance(output string, stdout, allowInsecure bool) error {
 	if err := validateKubeconfigDestination(output, stdout); err != nil {
+		return err
+	}
+	if err := s.preflightIssuanceTLS(allowInsecure); err != nil {
 		return err
 	}
 	if !stdout {
@@ -734,7 +795,7 @@ func (s *Service) preflightKubeconfigIssuance(output string, stdout, allowInsecu
 			return err
 		}
 	}
-	return s.preflightIssuanceTLS(allowInsecure)
+	return nil
 }
 
 func (s *Service) emitKubeconfig(data []byte, output string, stdout bool, subject, namespace string, expiresAt time.Time) error {

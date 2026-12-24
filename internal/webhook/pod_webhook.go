@@ -397,6 +397,14 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 	if trusted {
 		return admission.Allowed("trusted caller ephemeral container update allowed"), reasonExempt
 	}
+	if pod.Annotations[naming.AnnotationTrustedWorkload] == valueTrue {
+		return admission.Denied("cannot attach ephemeral containers to protected trusted-workload Pod"), reasonSecurityGuard
+	}
+	if helperKey, ok := helperRoleLabelKey(pod.Labels, cfg, m.EnabledIntegrations); ok {
+		return admission.Denied(fmt.Sprintf(
+			"cannot attach ephemeral containers to protected %s=%s Pod", helperKey, workloadRoleHelper,
+		)), reasonSecurityGuard
+	}
 	if len(pod.Spec.EphemeralContainers) == 0 {
 		return admission.Allowed("no ephemeral containers to validate"), reasonOK
 	}
@@ -439,7 +447,8 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 	catReader := m.catalogReader()
-	if err := validateEphemeralContainersSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, pod.Spec.Volumes, newECs, cfg); err != nil {
+	isAgentRunner := isAgentRunnerCaller(req.UserInfo.Username, nsName)
+	if err := validateEphemeralContainersSecretAndEnvRefsWithOpts(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, pod.Spec.Volumes, newECs, isAgentRunner, cfg); err != nil {
 		return admission.Denied(err.Error()), reasonSecurityGuard
 	}
 
@@ -620,6 +629,11 @@ func applyPodAgentAccessLabels(
 				pod.Labels = map[string]string{}
 			}
 			pod.Labels[naming.LabelAgentOwnerPod] = callerPod
+			changed = true
+		}
+		if pod.Spec.AutomountServiceAccountToken == nil {
+			automount := false
+			pod.Spec.AutomountServiceAccountToken = &automount
 			changed = true
 		}
 	}
@@ -904,6 +918,9 @@ func (m *PodMutator) verifyPodMultiNodeOwner(
 	ref := controllerOwnerRef(refs)
 	if ref == nil {
 		return fmt.Errorf("%s=true is only permitted on multi-node distributed workloads, not standalone Pods", naming.LabelNetworkRDMA)
+	}
+	if ref.UID == "" {
+		return verifyPodMultiNodeOwnerChain(ctx, m.Client, namespace, refs, ref)
 	}
 	cacheKey := rdmaOwnerCacheKey{
 		namespace:  namespace,
@@ -2012,7 +2029,20 @@ func lookupNamespaceAdmission(
 	wsErr := c.Get(ctx, types.NamespacedName{Name: wsName}, ws)
 	switch {
 	case wsErr == nil:
-		applyWorkspaceRecordToAdmissionInfo(ctx, c, ns, ws, info, computeCfg)
+		wsTargetNS := ws.Spec.Namespace
+		if wsTargetNS == "" {
+			prefix := ""
+			if cfg != nil {
+				prefix = cfg.NamespacePrefix
+			}
+			wsTargetNS = naming.Namespace(prefix, ws.Name)
+		}
+		if ns.Labels[naming.LabelWorkspace] != "" || wsTargetNS == nsName {
+			applyWorkspaceRecordToAdmissionInfo(ctx, c, ns, ws, info, computeCfg)
+		} else {
+			info.queueManaged = ns.Labels[naming.LabelQueueManaged] == valueTrue ||
+				ns.Labels[naming.LabelKueueManaged] == valueTrue
+		}
 	case apierrors.IsNotFound(wsErr):
 		// When no Workspace CR is present (e.g. standalone webhook-mutate namespaces
 		// or minimal unit tests), honor explicit queue/kueue labels on standalone

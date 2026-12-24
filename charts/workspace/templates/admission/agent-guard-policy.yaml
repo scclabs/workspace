@@ -1,5 +1,5 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
-{{- if $adm.enforceTenantSecurityPolicy }}
+{{- if eq (include "workspace.enforceTenantSecurityPolicy" .) "true" }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "agent-guard-policy" "context" $) }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $managedByList := include "workspace.protectedManagedByCEL" . }}
@@ -68,6 +68,22 @@ spec:
       request.operation != 'DELETE' && has(object.metadata.labels)
         ? object.metadata.labels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('')
         : ''
+  - name: podTemplateLabels
+    expression: >-
+      request.operation == 'DELETE'
+        ? dyn({})
+        : (request.resource.resource == 'pods'
+            ? (has(object.metadata.labels) ? dyn(object.metadata.labels) : dyn({}))
+            : (request.resource.resource == 'cronjobs'
+                ? (has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.spec) &&
+                   has(dyn(object).spec.jobTemplate.spec.template) && has(dyn(object).spec.jobTemplate.spec.template.metadata) &&
+                   has(dyn(object).spec.jobTemplate.spec.template.metadata.labels)
+                    ? dyn(object).spec.jobTemplate.spec.template.metadata.labels
+                    : dyn({}))
+                : (has(dyn(object).spec.template) && has(dyn(object).spec.template.metadata) &&
+                   has(dyn(object).spec.template.metadata.labels)
+                    ? dyn(object).spec.template.metadata.labels
+                    : dyn({}))))
   - name: podSpec
     expression: >-
       request.operation == 'DELETE'
@@ -95,9 +111,17 @@ spec:
   - expression: >-
       !variables.isWorkload || variables.callerPod == '' || (
         request.operation == 'CREATE'
-          ? variables.newOwner == variables.callerPod
+          ? (variables.newOwner == variables.callerPod &&
+             (request.resource.resource != 'cronjobs' ||
+              (has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.metadata) &&
+               has(dyn(object).spec.jobTemplate.metadata.labels) &&
+               dyn(object).spec.jobTemplate.metadata.labels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('') == variables.callerPod)))
           : (request.operation == 'UPDATE'
-              ? (variables.oldOwner == variables.callerPod && variables.newOwner == variables.callerPod)
+              ? (variables.oldOwner == variables.callerPod && variables.newOwner == variables.callerPod &&
+                 (request.resource.resource != 'cronjobs' ||
+                  (has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.metadata) &&
+                   has(dyn(object).spec.jobTemplate.metadata.labels) &&
+                   dyn(object).spec.jobTemplate.metadata.labels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('') == variables.callerPod)))
               : variables.oldOwner == variables.callerPod))
     message: "ws-agent-runner workloads and Pods must carry immutable workspace.scclabs.dev/agent-owner-pod matching the caller Pod name"
     reason: Forbidden
@@ -112,12 +136,27 @@ spec:
   - expression: >-
       request.operation == 'DELETE' || !variables.isWorkload || (
         (!has(variables.podSpec.serviceAccountName) || variables.podSpec.serviceAccountName in ['', 'default']) &&
-        !(has(variables.podSpec.automountServiceAccountToken) && variables.podSpec.automountServiceAccountToken == true) &&
+        (!has(variables.podSpec.serviceAccount) || variables.podSpec.serviceAccount in ['', 'default']) &&
+        (has(variables.podSpec.automountServiceAccountToken) && variables.podSpec.automountServiceAccountToken == false) &&
         (!has(variables.podSpec.volumes) ||
          variables.podSpec.volumes.all(v,
-           !has(v.projected) || !has(v.projected.sources) ||
-           v.projected.sources.all(s, !has(s.serviceAccountToken)))))
-    message: "ws-agent-runner workloads may only use the default ServiceAccount without automountServiceAccountToken or projected serviceAccountToken volumes"
+           !has(v.secret) &&
+           !has(v.ephemeral) &&
+           (!has(v.projected) || !has(v.projected.sources) ||
+            v.projected.sources.all(s, !has(s.serviceAccountToken) && !has(s.secret))))) &&
+        (!has(variables.podSpec.containers) ||
+         variables.podSpec.containers.all(c,
+           (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) &&
+           (!has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))))) &&
+        (!has(variables.podSpec.initContainers) ||
+         variables.podSpec.initContainers.all(c,
+           (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) &&
+           (!has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))))) &&
+        (!has(variables.podSpec.ephemeralContainers) ||
+         variables.podSpec.ephemeralContainers.all(c,
+           (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) &&
+           (!has(c.envFrom) || c.envFrom.all(ef, !has(ef.secretRef))))))
+    message: "ws-agent-runner workloads must use default ServiceAccount with automountServiceAccountToken=false and cannot mount Secret, ephemeral PVC, or projected serviceAccountToken volumes or Secret env references"
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' ||
@@ -128,10 +167,14 @@ spec:
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' ||
-      request.resource.resource != 'jobs' || (
-        (!has(dyn(object).spec.parallelism) || int(dyn(object).spec.parallelism) <= 4) &&
-        (!has(dyn(object).spec.completions) || int(dyn(object).spec.completions) <= 10))
-    message: "ws-agent-runner Jobs may not exceed parallelism=4 or completions=10"
+      !(request.resource.resource in ['jobs', 'cronjobs']) || (
+        request.resource.resource == 'jobs'
+          ? ((!has(dyn(object).spec.parallelism) || int(dyn(object).spec.parallelism) <= 4) &&
+             (!has(dyn(object).spec.completions) || int(dyn(object).spec.completions) <= 10))
+          : (!has(dyn(object).spec.jobTemplate) || !has(dyn(object).spec.jobTemplate.spec) || (
+              (!has(dyn(object).spec.jobTemplate.spec.parallelism) || int(dyn(object).spec.jobTemplate.spec.parallelism) <= 4) &&
+              (!has(dyn(object).spec.jobTemplate.spec.completions) || int(dyn(object).spec.jobTemplate.spec.completions) <= 10))))
+    message: "ws-agent-runner Jobs and CronJobs may not exceed parallelism=4 or completions=10"
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "agent-guard-policy-binding" "legacySuffix" "agent-guard-policy-legacy-binding" "actions" $tenantActions) }}

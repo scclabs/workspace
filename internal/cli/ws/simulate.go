@@ -36,6 +36,7 @@ type SimulateOptions struct {
 	Workspace     string
 	GPUModel      string
 	RDMA          bool
+	RDMASet       bool
 	Guaranteed    int32
 	GuaranteedSet bool
 	// Output is "", "table", "json", or "yaml" (--json is shorthand for json).
@@ -90,15 +91,21 @@ type SimulateReport struct {
 // Simulate evaluates the capacity impact of a guaranteed-GPU change without
 // writing anything to the cluster.
 func (s *Service) Simulate(ctx context.Context, opts SimulateOptions) error {
+	format := strings.ToLower(strings.TrimSpace(opts.Output))
+	switch format {
+	case "", outputFormatTable, outputFormatText, outputFormatJSON, outputFormatYAML:
+	default:
+		return fmt.Errorf("unsupported output format %q: expected table, json, or yaml", opts.Output)
+	}
 	report, err := s.ComputeSimulation(ctx, opts)
 	if err != nil {
 		return err
 	}
-	switch strings.ToLower(strings.TrimSpace(opts.Output)) {
+	switch format {
 	case "", outputFormatTable, outputFormatText:
 		return s.renderSimulation(report)
 	case outputFormatJSON, outputFormatYAML:
-		return writeStructuredOutput(s.out(), strings.ToLower(strings.TrimSpace(opts.Output)), report)
+		return writeStructuredOutput(s.out(), format, report)
 	default:
 		return fmt.Errorf("unsupported output format %q: expected table, json, or yaml", opts.Output)
 	}
@@ -139,6 +146,9 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	if poolList != nil {
 		poolItems = poolList.Items
 	}
+	slices.SortFunc(poolItems, func(a, b v1.ResourcePool) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 	wsList, err := s.listWorkspaces(ctx)
 	if err != nil && !isResourceMissingErr(err) {
 		return nil, fmt.Errorf("list Workspaces: %w", err)
@@ -157,14 +167,14 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	}
 	existingQueue := ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil
 
-	gpuModel, err := resolveSimulatedGPUModel(opts, ws, poolItems)
+	gpuModel, effectiveRDMA, err := resolveSimulatedGPUModel(opts, ws, poolItems)
 	if err != nil {
 		return nil, err
 	}
 
 	guaranteed := opts.Guaranteed
 	if !opts.GuaranteedSet {
-		if g, ok := findWorkspaceReservedQuota(ws, gpuModel, opts.RDMA); ok {
+		if g, ok := findWorkspaceReservedQuota(ws, gpuModel, effectiveRDMA); ok {
 			guaranteed = g.GPUs
 		}
 	}
@@ -177,7 +187,7 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	}
 	before := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolItems, wsItems)
 
-	changed := simulateWorkspace(ws, gpuModel, opts.RDMA, guaranteed)
+	changed := simulateWorkspace(ws, gpuModel, effectiveRDMA, guaranteed)
 	afterWS := slices.Clone(wsItems)
 	if idx >= 0 {
 		afterWS[idx] = changed
@@ -186,14 +196,14 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	}
 	after := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolItems, afterWS)
 
-	flavorName := naming.FlavorName(gpuModel, opts.RDMA)
+	flavorName := resolveSimulatedFlavorName(ws, gpuModel, effectiveRDMA, poolItems)
 	report := &SimulateReport{
 		Workspace:      ws.Name,
 		Namespace:      namespace,
 		Queue:          naming.ReservedQueueName,
 		QueueExisting:  existingQueue,
 		GPUModel:       gpuModel,
-		RDMA:           opts.RDMA,
+		RDMA:           effectiveRDMA,
 		GuaranteedGPUs: guaranteed,
 		Before:         simulateSnapshot(before, flavorName),
 		After:          simulateSnapshot(after, flavorName),
@@ -222,21 +232,80 @@ func workspaceTargetNamespaceWithPrefix(ws *v1.Workspace, prefix string) string 
 	return ws.Name
 }
 
-// resolveSimulatedGPUModel picks the simulated family from flags, the existing
-// reserved quotas, or the first GPU ResourcePool (skipping CPU-only pools unless
-// no GPU pool exists, BUG-20).
-func resolveSimulatedGPUModel(opts SimulateOptions, ws *v1.Workspace, pools []v1.ResourcePool) (string, error) {
+// resolveSimulatedFlavorName mirrors capacity.aggregateWorkspaceReservations so a
+// Workspace pinned exclusively to tainted pool(s) for (gpuModel, rdma) targets the
+// pool-isolated flavor instead of the shared base flavor.
+func resolveSimulatedFlavorName(ws *v1.Workspace, gpuModel string, rdma bool, pools []v1.ResourcePool) string {
+	base := naming.FlavorName(gpuModel, rdma)
+	if ws == nil || len(ws.Spec.ResourcePools) == 0 {
+		return base
+	}
+	byName := make(map[string]*v1.ResourcePool, len(pools))
+	for i := range pools {
+		byName[pools[i].Name] = &pools[i]
+	}
+	var matchedIsolated string
+	for _, rpName := range ws.Spec.ResourcePools {
+		p, ok := byName[rpName]
+		if !ok {
+			continue
+		}
+		pModel := normalizeSimulatedGPUModel(p.Spec.GPUModel)
+		if pModel == "" || pModel == naming.GPUModelCPU {
+			if selModel := strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel]); selModel != "" {
+				pModel = normalizeSimulatedGPUModel(selModel)
+			}
+		}
+		pRDMA := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
+		if pModel == naming.GPUModelCPU {
+			pRDMA = false
+		}
+		if pModel != gpuModel || pRDMA != rdma {
+			continue
+		}
+		if len(p.Spec.Taints) == 0 {
+			return base
+		}
+		if matchedIsolated == "" {
+			matchedIsolated = rpName
+		}
+	}
+	if matchedIsolated != "" {
+		return naming.BoundedName(base + "-" + naming.SanitizeName(matchedIsolated))
+	}
+	return base
+}
+
+// resolveSimulatedGPUModel picks the simulated family (and RDMA flag when --rdma
+// was omitted) from flags, the existing reserved quotas, or sorted ResourcePools.
+func resolveSimulatedGPUModel(opts SimulateOptions, ws *v1.Workspace, pools []v1.ResourcePool) (string, bool, error) {
 	if raw := strings.TrimSpace(opts.GPUModel); raw != "" {
 		if strings.EqualFold(raw, naming.GPUModelCPU) {
-			return naming.GPUModelCPU, nil
+			return naming.GPUModelCPU, false, nil
 		}
-		return naming.GPUSlug(raw), nil
+		model := naming.GPUSlug(raw)
+		if opts.RDMASet || opts.RDMA {
+			return model, opts.RDMA, nil
+		}
+		if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil {
+			for _, g := range ws.Spec.Compute.Reserved.Quotas {
+				if normalizeSimulatedGPUModel(g.GPUModel) == model {
+					return model, g.RDMA, nil
+				}
+			}
+		}
+		return model, false, nil
 	}
 	if ws != nil && ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil {
 		for _, g := range ws.Spec.Compute.Reserved.Quotas {
 			if g.RDMA == opts.RDMA {
-				return normalizeSimulatedGPUModel(g.GPUModel), nil
+				return normalizeSimulatedGPUModel(g.GPUModel), g.RDMA, nil
 			}
+		}
+		if !opts.RDMASet && len(ws.Spec.Compute.Reserved.Quotas) > 0 {
+			g := ws.Spec.Compute.Reserved.Quotas[0]
+			m := normalizeSimulatedGPUModel(g.GPUModel)
+			return m, m != naming.GPUModelCPU && g.RDMA, nil
 		}
 	}
 	// First pass: prefer a GPU pool matching opts.RDMA.
@@ -246,24 +315,28 @@ func resolveSimulatedGPUModel(opts SimulateOptions, ws *v1.Workspace, pools []v1
 			continue
 		}
 		if pools[i].Spec.RDMA == opts.RDMA {
-			return naming.GPUSlug(rawModel), nil
+			return naming.GPUSlug(rawModel), pools[i].Spec.RDMA, nil
 		}
 	}
-	// Second pass: any GPU pool.
+	// Second pass: any GPU pool (inheriting its RDMA capability when --rdma was omitted).
 	for i := range pools {
 		rawModel := strings.TrimSpace(pools[i].Spec.GPUModel)
 		if rawModel == "" || strings.EqualFold(rawModel, naming.GPUModelCPU) {
 			continue
 		}
-		return naming.GPUSlug(rawModel), nil
+		rdma := opts.RDMA
+		if !opts.RDMASet {
+			rdma = pools[i].Spec.RDMA
+		}
+		return naming.GPUSlug(rawModel), rdma, nil
 	}
 	// Third pass: explicit CPU-only pool fallback when no GPU pool exists.
 	for i := range pools {
 		if strings.EqualFold(strings.TrimSpace(pools[i].Spec.GPUModel), naming.GPUModelCPU) {
-			return naming.GPUModelCPU, nil
+			return naming.GPUModelCPU, false, nil
 		}
 	}
-	return "", fmt.Errorf("cannot infer the GPU family: pass --gpu-model (no ResourcePool or reserved quota declares one)")
+	return "", false, fmt.Errorf("cannot infer the GPU family: pass --gpu-model (no ResourcePool or reserved quota declares one)")
 }
 
 // normalizeSimulatedGPUModel mirrors capacity's family normalization.

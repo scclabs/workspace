@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,6 +94,8 @@ type ClusterEndpoint struct {
 	ClusterName           string
 	Server                string
 	CAData                []byte
+	TLSServerName         string
+	ProxyURL              string
 	InsecureSkipTLSVerify bool
 }
 
@@ -281,6 +284,13 @@ func LoadClients(flags *KubeFlags) (*Clients, error) {
 	} else {
 		endpoint, endpointErr = ExtractClusterEndpoint(&rawCfg, overrides.CurrentContext)
 	}
+	if endpointErr != nil && strings.TrimSpace(restCfg.Host) != "" {
+		// Fallback for in-cluster configs where RawConfig() has no contexts.
+		if ep, fbErr := endpointFromRESTConfig(restCfg); fbErr == nil {
+			endpoint = ep
+			endpointErr = nil
+		}
+	}
 
 	kubeClient, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
@@ -351,7 +361,30 @@ func ExtractClusterEndpoint(rawCfg *clientcmdapi.Config, contextOverride string)
 		ClusterName:           clusterName,
 		Server:                cluster.Server,
 		CAData:                caData,
+		TLSServerName:         cluster.TLSServerName,
+		ProxyURL:              cluster.ProxyURL,
 		InsecureSkipTLSVerify: cluster.InsecureSkipTLSVerify,
+	}, nil
+}
+
+func endpointFromRESTConfig(restCfg *rest.Config) (ClusterEndpoint, error) {
+	if restCfg == nil || strings.TrimSpace(restCfg.Host) == "" {
+		return ClusterEndpoint{}, errors.New("rest config host is empty")
+	}
+	caData := append([]byte(nil), restCfg.CAData...)
+	if len(caData) == 0 && strings.TrimSpace(restCfg.CAFile) != "" {
+		b, err := os.ReadFile(restCfg.CAFile)
+		if err != nil {
+			return ClusterEndpoint{}, fmt.Errorf("read CAFile %q: %w", restCfg.CAFile, err)
+		}
+		caData = b
+	}
+	return ClusterEndpoint{
+		ClusterName:           "in-cluster",
+		Server:                restCfg.Host,
+		CAData:                caData,
+		TLSServerName:         restCfg.ServerName,
+		InsecureSkipTLSVerify: restCfg.Insecure,
 	}, nil
 }
 
@@ -365,18 +398,28 @@ func ExtractClusterEndpoint(rawCfg *clientcmdapi.Config, contextOverride string)
 // A source without CA data that does not disable verification is legitimate (managed
 // clusters fronted by a publicly trusted CA), so it is passed through unchanged.
 func resolveArtifactTLSVerification(endpoint ClusterEndpoint, allowInsecure bool) (bool, error) {
+	if u, err := url.Parse(strings.TrimSpace(endpoint.Server)); err == nil && u.Scheme != "" && !strings.EqualFold(u.Scheme, "https") {
+		if !allowInsecure {
+			return false, fmt.Errorf(
+				"the API server URL for %s uses non-HTTPS scheme %q: refusing to issue a token-bearing kubeconfig over plaintext HTTP. "+
+					"Use an https:// API server URL, or pass --insecure-skip-tls-verify to accept an unencrypted endpoint",
+				endpointLabel(endpoint), u.Scheme)
+		}
+		return true, nil
+	}
+	if !endpoint.InsecureSkipTLSVerify {
+		// A source that verifies certificates always yields an artifact that verifies them.
+		return false, nil
+	}
 	if allowInsecure {
 		return true, nil
 	}
-	if endpoint.InsecureSkipTLSVerify {
-		return false, fmt.Errorf(
-			"the kubeconfig in use disables API server certificate verification for %s "+
-				"(insecure-skip-tls-verify): refusing to issue a token-bearing kubeconfig from it. "+
-				"Use a kubeconfig that carries the cluster CA, or pass --insecure-skip-tls-verify to "+
-				"accept an artifact that does not verify the server certificate",
-			endpointLabel(endpoint))
-	}
-	return false, nil
+	return false, fmt.Errorf(
+		"the kubeconfig in use disables API server certificate verification for %s "+
+			"(insecure-skip-tls-verify): refusing to issue a token-bearing kubeconfig from it. "+
+			"Use a kubeconfig that carries the cluster CA, or pass --insecure-skip-tls-verify to "+
+			"accept an artifact that does not verify the server certificate",
+		endpointLabel(endpoint))
 }
 
 // endpointLabel names the cluster in operator-facing messages. A kubeconfig may key its cluster
@@ -403,9 +446,15 @@ func RenderKubeconfig(endpoint ClusterEndpoint, userName, namespace, token strin
 		clusterName = "workspace"
 	}
 	cfg := clientcmdapi.NewConfig()
+	var caData []byte
+	if !insecureSkipVerify && len(endpoint.CAData) > 0 {
+		caData = append([]byte(nil), endpoint.CAData...)
+	}
 	cfg.Clusters[clusterName] = &clientcmdapi.Cluster{
 		Server:                   endpoint.Server,
-		CertificateAuthorityData: append([]byte(nil), endpoint.CAData...),
+		CertificateAuthorityData: caData,
+		TLSServerName:            endpoint.TLSServerName,
+		ProxyURL:                 endpoint.ProxyURL,
 		InsecureSkipTLSVerify:    insecureSkipVerify,
 	}
 	cfg.AuthInfos[userName] = &clientcmdapi.AuthInfo{

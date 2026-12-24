@@ -23,10 +23,13 @@ import (
 )
 
 // StorageClassQuota limits storage capacity and PVC count for one StorageClass.
+// +kubebuilder:validation:XValidation:rule="!has(self.storage) || (type(self.storage) == int ? self.storage >= 0 : !self.storage.startsWith('-'))",message="storageClasses[].storage must be non-negative"
 type StorageClassQuota struct {
 	// storageClassName is the Kubernetes StorageClass name.
 	// +required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
 	StorageClassName string `json:"storageClassName"`
 	// storage is the total requested capacity for PVCs using this StorageClass.
 	// +optional
@@ -76,6 +79,7 @@ type ContainerLimitRange struct {
 // and optional native CPU/memory caps for Optional-InstanceType or non-Kueue tenants).
 // +kubebuilder:validation:XValidation:rule="!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity('0'))",message="quota.maxCPU must be greater than zero"
 // +kubebuilder:validation:XValidation:rule="!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity('0'))",message="quota.maxMemory must be greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.maxStorage) || quantity(string(self.maxStorage)).isGreaterThan(quantity('0'))",message="quota.maxStorage must be greater than zero"
 type WorkspaceQuota struct {
 	// maxPods caps simultaneously running pods in the workspace namespace (0 means unlimited).
 	// +kubebuilder:validation:Minimum=0
@@ -101,6 +105,7 @@ type WorkspaceQuota struct {
 	MaxStorage *resource.Quantity `json:"maxStorage,omitempty"`
 	// storageClasses limits capacity and PVC count per StorageClass.
 	// +optional
+	// +kubebuilder:validation:MaxItems=64
 	// +listType=map
 	// +listMapKey=storageClassName
 	StorageClasses []StorageClassQuota `json:"storageClasses,omitempty"`
@@ -605,8 +610,8 @@ type WorkspaceRegistryStatus struct {
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) && oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project) || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project) : (has(self.registry) && has(oldSelf.registry.project) == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project == self.registry.project))",message="spec.registry cannot be removed and spec.registry.project is immutable once enabled (set enabled=false to disable)"
 // +kubebuilder:validation:XValidation:rule="has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue) || self.compute.defaultQueue != 'reserved' || (has(self.compute.reserved) && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas) && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))",message="defaultQueue 'reserved' requires an enabled reserved queue (or a templateRef providing one)"
 // +kubebuilder:validation:XValidation:rule="has(self.templateRef) || !has(self.compute) || !((!has(self.compute.reserved) || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas) == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled) && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled) && !self.compute.spot.enabled)",message="at least one of reserved, ondemand, or spot queue must be enabled"
-// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.compute) || (has(self.compute) && oldSelf.compute == self.compute)) || !has(self.compute) || !has(self.compute.defaultQueue) || self.compute.defaultQueue != 'reserved' || (has(self.compute.reserved) && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas) && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))",message="defaultQueue 'reserved' requires an enabled reserved queue"
-// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.compute) || (has(self.compute) && oldSelf.compute == self.compute)) || !has(self.compute) || !((!has(self.compute.reserved) || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas) == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled) && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled) && !self.compute.spot.enabled)",message="at least one of reserved, ondemand, or spot queue must be enabled"
+// +kubebuilder:validation:XValidation:rule="(has(oldSelf.compute) && has(self.compute) && oldSelf.compute == self.compute) || !has(self.compute) || !has(self.compute.defaultQueue) || self.compute.defaultQueue != 'reserved' || (has(self.compute.reserved) && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas) && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))",message="defaultQueue 'reserved' requires an enabled reserved queue"
+// +kubebuilder:validation:XValidation:rule="(has(oldSelf.compute) && has(self.compute) && oldSelf.compute == self.compute) || !has(self.compute) || !((!has(self.compute.reserved) || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas) == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled) && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled) && !self.compute.spot.enabled)",message="at least one of reserved, ondemand, or spot queue must be enabled"
 type WorkspaceSpec struct {
 	// displayName is shown in the UI.
 	// +optional

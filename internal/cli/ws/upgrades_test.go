@@ -1022,9 +1022,9 @@ func TestNativeAccessCRUDAndOIDC(t *testing.T) {
 
 	runCLI := func(args ...string) (string, error) {
 		var out, eOut bytes.Buffer
-		root := NewRootCmd(&out, &eOut, func(*KubeFlags) (*Clients, error) {
+		root := newRootCmdWithNow(&out, &eOut, func(*KubeFlags) (*Clients, error) {
 			return svc.Clients, nil
-		})
+		}, func() time.Time { return fixedNow })
 		root.SetArgs(args)
 		err := root.Execute()
 		return out.String(), err

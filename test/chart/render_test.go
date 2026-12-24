@@ -1498,7 +1498,10 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if !strings.Contains(crStr, `"networkpolicies"`) {
 			t.Errorf("expected networkpolicies in minimal network manager-role")
 		}
-		for _, forbid := range []string{`"ciliumnetworkpolicies"`, `"multi-networkpolicies"`, `"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"workspaces"`, `"namespacequeues"`, `"namespacenetworks"`, `"volumeattachments"`} {
+		if !strings.Contains(crStr, `"workspaces"`) || !strings.Contains(crStr, `"workspaces/status"`) {
+			t.Errorf("expected workspaces + workspaces/status in modular network manager-role (WorkspaceReconciler runs network stage): %s", crStr)
+		}
+		for _, forbid := range []string{`"ciliumnetworkpolicies"`, `"multi-networkpolicies"`, `"secrets"`, `"serviceaccounts"`, `"serviceaccounts/token"`, `"resourcequotas"`, `"kueue.x-k8s.io"`, `"nodes"`, `"namespacequeues"`, `"namespacenetworks"`, `"volumeattachments"`} {
 			if strings.Contains(crStr, forbid) {
 				t.Errorf("minimal network manager-role must not contain %s: %s", forbid, crStr)
 			}

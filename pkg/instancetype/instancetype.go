@@ -395,7 +395,12 @@ func NodeWarmingReadyWithGPU(n *corev1.Node, pool *v1.ResourcePool, extraGPUs ..
 	if pool != nil && pool.Spec.RDMA && !NodeHasRDMA(n) {
 		return false
 	}
-	if (NodeGPUModel(n) != "" || n.Labels["gpu.nvidia.com/class"] != "") && NodeGPUCountWithExtra(n, extraGPUs...) <= 0 {
+	poolGPU := ""
+	if pool != nil {
+		poolGPU = strings.TrimSpace(pool.Spec.GPUModel)
+	}
+	expectsGPU := NodeHasGPUIdentity(n) || (poolGPU != "" && !strings.EqualFold(poolGPU, naming.GPUModelCPU))
+	if expectsGPU && NodeGPUCountWithExtra(n, extraGPUs...) <= 0 {
 		return false
 	}
 	return true
@@ -673,8 +678,8 @@ func GPUSliceCounts(maxGPU int32) []int32 {
 		return nil
 	}
 	out := make([]int32, 0, 4)
-	for n := int32(1); n < maxGPU; n *= 2 {
-		out = append(out, n)
+	for n := int64(1); n < int64(maxGPU); n *= 2 {
+		out = append(out, int32(n))
 	}
 	out = append(out, maxGPU)
 	return out
@@ -918,6 +923,15 @@ func SynthesizeInstanceTypesFromNodesWithGPU(
 				return -1
 			}
 			return 1
+		}
+		if c := cmp.Compare(a.rdmaModeOverride, b.rdmaModeOverride); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.rdmaRes, b.rdmaRes); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.cpuLabelKey, b.cpuLabelKey); c != 0 {
+			return c
 		}
 		return cmp.Compare(a.cpuRawModel, b.cpuRawModel)
 	})

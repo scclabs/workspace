@@ -1,5 +1,5 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
-{{- if and $adm.enforceTenantSecurityPolicy (eq (include "workspace.kueueEnabled" .) "true") }}
+{{- if and (eq (include "workspace.enforceTenantSecurityPolicy" .) "true") (eq (include "workspace.kueueEnabled" .) "true") }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "workload-queue-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- $trustedCtrlNSCEL := include "workspace.trustedControllerNamespacesCEL" . }}
@@ -276,7 +276,7 @@ spec:
     message: "Workload priorityClassName must match its Kueue queue (ws-spot required on spot, forbidden on reserved/ondemand; system-* forbidden)"
     reason: Invalid
 ---
-{{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "workload-queue-policy-binding" "legacySuffix" "workload-queue-legacy-binding" "actions" $tenantActions "labelKey" "workspace.scclabs.dev/kueue-managed" "labelValue" "true") }}
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "workload-queue-policy-binding" "legacySuffix" "workload-queue-legacy-binding" "actions" $tenantActions "labelKey" "workspace.scclabs.dev/kueue-managed" "labelValue" "true" "legacyExcludeKeys" (list "workspace.scclabs.dev/security-policy" "workspace.scclabs.dev/queue-managed")) }}
 ---
 {{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" $ | fromJson).items }}
 apiVersion: admissionregistration.k8s.io/v1

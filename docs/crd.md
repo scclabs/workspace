@@ -205,7 +205,7 @@ spec:
     # allowAdopt: false             # *bool：允许纳管已有 Harbor 项目（仅集群管理员可设为 true）
     storageQuota: 50Gi              # 可选（CEL 要求 > 0）；留空继承平台默认 --harbor-storage-quota-bytes
     autoScan: true                  # 推送镜像自动漏洞扫描
-    attachToDefaultSA: false        # 可选：是否将拉取 Secret 绑定到命名空间 default ServiceAccount
+    attachToDefaultSA: true         # 可选（默认 true）：是否将拉取 Secret 绑定到命名空间 default ServiceAccount
     deletionPolicy: Retain          # Retain（默认，仅吊销拉取 Robot）| Delete（删除项目，仅集群管理员可设置）
     # tagRetention:                 # 可选 Harbor 标签保留策略（至少配置 keepLastCount 或 keepDays 之一；清空后自动删除受管规则）
     #   keepLastCount: 20           # 保留每个仓库最近推送的 N 个标签（1..1000）
@@ -280,6 +280,8 @@ spec:
       enabled: true
       storageQuota: 50Gi
       autoScan: true
+    agentAccess:                    # 可选：为基于模板创建的 Workspace 提供默认 Agent 命名空间内访问模式
+      mode: ReadOnly
     deletionProtection: true
     lifecycle:
       freezeAccessOnExpiry: true

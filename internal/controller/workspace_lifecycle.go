@@ -510,7 +510,8 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 		}
 	}
 	hasCSIMasks := cfg != nil && len(cfg.Storage.CSIConfigMasks) > 0
-	if enforceSec || ws.Spec.Compute != nil || egressProxyProfile != "" || hasCSIMasks || ws.Spec.Registry.IsEnabled() {
+	if enforceSec || ws.Spec.Compute != nil || egressProxyProfile != "" || hasCSIMasks ||
+		ws.Spec.Registry.IsEnabled() || ws.EffectiveAgentAccessMode() != v1.AgentAccessModeDisabled {
 		labels[naming.LabelWebhookMutate] = valueTrue
 	}
 	syncShared := boolOrDefault(ws.Spec.SyncSharedResources, !adopted)
@@ -539,7 +540,7 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 	if adopted {
 		annotations[naming.AnnotationAdopted] = valueTrue
 	}
-	if syncShared && (len(cfg.SharedResources.ConfigMaps) > 0 || len(cfg.SharedResources.Secrets) > 0 || hadShared) {
+	if hadShared || (syncShared && (len(cfg.SharedResources.ConfigMaps) > 0 || len(cfg.SharedResources.Secrets) > 0)) {
 		annotations[naming.AnnotationHasSharedResources] = valueTrue
 	}
 	return labels, annotations
@@ -558,7 +559,7 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 	}
 	nsOwned := nsErr == nil && cur.Labels[naming.LabelWorkspace] == ws.Name
 	nsNotFound := apierrors.IsNotFound(nsErr)
-	adopted := nsOwned && cur.Annotations[naming.AnnotationAdopted] == valueTrue
+	adopted := nsOwned && (ws.Spec.AdoptExistingNamespace || cur.Annotations[naming.AnnotationAdopted] == valueTrue)
 	retainPolicy := !adopted && ws.Spec.DeletionPolicy != v1.DeletionDelete
 
 	// Clean up Kueue queues only when ns belongs to this Workspace (or was already deleted),
@@ -626,6 +627,9 @@ func (r *WorkspaceReconciler) finalizeAdoptedWorkspace(
 	if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
 		return err
 	}
+	if err := cleanupCSIMaskConfigMapsForNS(ctx, r.Client, ns, ws.Name); err != nil {
+		return err
+	}
 	return r.cleanupAdoptedNamespace(ctx, cur)
 }
 
@@ -637,6 +641,9 @@ func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
 	keepNetwork := r.networkIsolationDesired(ws, cfg)
 	if nsOwned {
 		if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
+			return err
+		}
+		if err := cleanupCSIMaskConfigMapsForNS(ctx, r.Client, ns, ws.Name); err != nil {
 			return err
 		}
 		if err := r.cleanupRetainedNamespace(ctx, cur, keepNetwork); err != nil {
@@ -652,6 +659,7 @@ type reconcileStageResult struct {
 	quotaReady   bool
 	queueReady   bool
 	sharedReady  bool
+	rbRequeue    time.Duration
 }
 
 func (r *WorkspaceReconciler) reconcileSharedStageIfNeeded(
@@ -824,6 +832,7 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 			return false, effectiveSuspend, ttlRequeue, stageRes, err
 		}
 	}
+	stageRes.rbRequeue = rbRequeue
 	requeueAfter := minPositiveDuration(ttlRequeue, sharedRequeue, queueRequeue, rbRequeue)
 
 	if !r.NetworkDisabled {

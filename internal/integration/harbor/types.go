@@ -190,7 +190,9 @@ type TagRetentionPolicy struct {
 type ProjectPolicies struct {
 	AutoScan             *bool
 	ImmutableTagPatterns []string
-	TagRetention         *TagRetentionPolicy
+	// ClearImmutableTags removes operator-managed immutable tag rules when ImmutableTagPatterns is nil.
+	ClearImmutableTags bool
+	TagRetention       *TagRetentionPolicy
 	// ClearTagRetention removes an existing Harbor retention policy when TagRetention is nil.
 	ClearTagRetention bool
 	// CurrentAutoScan and CurrentRetentionID optionally carry metadata already fetched

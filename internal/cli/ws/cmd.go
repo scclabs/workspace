@@ -42,6 +42,10 @@ func (e *ExitCodeError) Error() string {
 
 // NewRootCmd builds the kubectl-ws CLI command tree.
 func NewRootCmd(out, errOut io.Writer, loader func(*KubeFlags) (*Clients, error)) *cobra.Command {
+	return newRootCmdWithNow(out, errOut, loader, nil)
+}
+
+func newRootCmdWithNow(out, errOut io.Writer, loader func(*KubeFlags) (*Clients, error), now func() time.Time) *cobra.Command {
 	if out == nil {
 		out = os.Stdout
 	}
@@ -65,6 +69,7 @@ func NewRootCmd(out, errOut io.Writer, loader func(*KubeFlags) (*Clients, error)
 			PlatformNS: flags.EffectivePlatformNamespace(),
 			Out:        out,
 			Err:        errOut,
+			Now:        now,
 		}, nil
 	}
 
@@ -268,6 +273,7 @@ func newSimulateCmd(newSvc func() (*Service, error)) *cobra.Command {
 				Workspace:     workspace,
 				GPUModel:      gpuModel,
 				RDMA:          rdma,
+				RDMASet:       c.Flags().Changed("rdma"),
 				Guaranteed:    guaranteed,
 				GuaranteedSet: c.Flags().Changed("guaranteed"),
 				Output:        format,

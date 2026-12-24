@@ -126,30 +126,36 @@ func (l *Loader) refresh(ctx context.Context) (*platform.Config, error) {
 		l.inFlight = call
 		l.refreshMu.Unlock()
 
-		res, err := l.fetch(ctx, prevSnap)
-		if err == nil {
-			call.cfg = res.snap.cfg
-		} else {
-			call.err = err
-		}
+		res, err := func() (r fetchResult, fetchErr error) {
+			defer func() {
+				l.refreshMu.Lock()
+				stale := l.gen != startGen
+				if !stale && r.snap != nil && fetchErr == nil {
+					l.cache.Store(r.snap)
+				}
+				if !stale && r.lkgCfg != nil {
+					l.lkg.Store(r.lkgCfg)
+				}
+				if !stale && r.hasValidity {
+					l.notifyValidity(r.valid)
+				}
+				if l.inFlight == call {
+					l.inFlight = nil
+				}
+				close(call.done)
+				l.refreshMu.Unlock()
+			}()
+			r, fetchErr = l.fetch(ctx, prevSnap)
+			if fetchErr == nil && r.snap != nil {
+				call.cfg = r.snap.cfg
+			} else {
+				call.err = fetchErr
+			}
+			return r, fetchErr
+		}()
 
 		l.refreshMu.Lock()
 		stale := l.gen != startGen
-		if !stale {
-			if err == nil && res.snap != nil {
-				l.cache.Store(res.snap)
-			}
-			if res.lkgCfg != nil {
-				l.lkg.Store(res.lkgCfg)
-			}
-			if res.hasValidity {
-				l.notifyValidity(res.valid)
-			}
-		}
-		if l.inFlight == call {
-			l.inFlight = nil
-		}
-		close(call.done)
 		l.refreshMu.Unlock()
 
 		if stale {
@@ -180,6 +186,7 @@ func (l *Loader) fetch(ctx context.Context, prev *cachedConfig) (fetchResult, er
 			if prev != nil && prev.notFound && prev.cfg != nil {
 				return fetchResult{
 					snap:        &cachedConfig{cfg: prev.cfg, notFound: true, fetchedAt: time.Now()},
+					lkgCfg:      prev.cfg,
 					hasValidity: true,
 					valid:       true,
 				}, nil
@@ -190,6 +197,7 @@ func (l *Loader) fetch(ctx context.Context, prev *cachedConfig) (fetchResult, er
 			}
 			return fetchResult{
 				snap:        &cachedConfig{cfg: cfg, notFound: true, fetchedAt: time.Now()},
+				lkgCfg:      cfg,
 				hasValidity: true,
 				valid:       true,
 			}, nil

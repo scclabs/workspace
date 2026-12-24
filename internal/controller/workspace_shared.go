@@ -178,16 +178,18 @@ func cloneByteMap(src map[string][]byte) map[string][]byte {
 
 // ensureCSIMaskConfigMapsForNS provisions immutable empty-file ConfigMaps declared in
 // cfg.Storage.CSIConfigMasks (used by PodMutator to mask sensitive CSI driver
-// config files inside tenant containers). Uses cached ConfigMap reads via c.
+// config files inside tenant containers) and prunes stale CSI mask ConfigMaps no
+// longer referenced by cfg. Uses cached ConfigMap reads via c.
 func ensureCSIMaskConfigMapsForNS(
 	ctx context.Context, c client.Client, cfg *platform.Config, ns, wsName, shardLabel string,
 ) error {
-	if cfg == nil || len(cfg.Storage.CSIConfigMasks) == 0 {
-		return nil
+	var masks []platform.CSIConfigMaskRule
+	if cfg != nil {
+		masks = cfg.Storage.CSIConfigMasks
 	}
-	byName := make(map[string]map[string]string, len(cfg.Storage.CSIConfigMasks))
-	order := make([]string, 0, len(cfg.Storage.CSIConfigMasks))
-	for _, rule := range cfg.Storage.CSIConfigMasks {
+	byName := make(map[string]map[string]string, len(masks))
+	order := make([]string, 0, len(masks))
+	for _, rule := range masks {
 		cmName := strings.TrimSpace(rule.ConfigMapName)
 		if cmName == "" {
 			continue
@@ -203,7 +205,10 @@ func ensureCSIMaskConfigMapsForNS(
 		byName[cmName][maskFile] = ""
 	}
 	immutable := true
-	lbls := map[string]string{naming.LabelManagedBy: naming.ManagedBy}
+	lbls := map[string]string{
+		naming.LabelManagedBy:     naming.ManagedBy,
+		naming.LabelCSIConfigMask: valueTrue,
+	}
 	if wsName != "" {
 		lbls[naming.LabelWorkspace] = wsName
 	}
@@ -239,7 +244,40 @@ func ensureCSIMaskConfigMapsForNS(
 			return fmt.Errorf("apply CSI mask ConfigMap %s/%s: %w", ns, cmName, err)
 		}
 	}
+	return pruneCSIMaskConfigMapsForNS(ctx, c, ns, wsName, byName)
+}
+
+func pruneCSIMaskConfigMapsForNS(
+	ctx context.Context, c client.Client, ns, wsName string, desired map[string]map[string]string,
+) error {
+	cmList := &corev1.ConfigMapList{}
+	if err := c.List(ctx, cmList, client.InNamespace(ns), client.MatchingLabels{
+		naming.LabelManagedBy:     naming.ManagedBy,
+		naming.LabelCSIConfigMask: valueTrue,
+	}); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	for i := range cmList.Items {
+		cm := &cmList.Items[i]
+		if wsName != "" {
+			if cm.Labels[naming.LabelWorkspace] != wsName && cm.Labels[naming.LabelWorkspace] != "" {
+				continue
+			}
+		} else if cm.Labels[naming.LabelWorkspace] != "" {
+			continue
+		}
+		if _, keep := desired[cm.Name]; keep {
+			continue
+		}
+		if err := client.IgnoreNotFound(c.Delete(ctx, cm)); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func cleanupCSIMaskConfigMapsForNS(ctx context.Context, c client.Client, ns, wsName string) error {
+	return pruneCSIMaskConfigMapsForNS(ctx, c, ns, wsName, nil)
 }
 
 func secretPayloadData(src *corev1.Secret) map[string][]byte {

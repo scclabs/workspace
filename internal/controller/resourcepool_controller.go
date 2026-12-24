@@ -1199,37 +1199,21 @@ func healthAutoTaintEnabled(hc *v1.ResourcePoolHealthCheck) bool {
 	return hc != nil && hc.AutoTaintUnhealthy != nil && *hc.AutoTaintUnhealthy
 }
 
-// effectivePoolHealthCheck returns the pool's explicit healthCheck when set,
-// otherwise falling back to cluster-wide defaults from workspace-platform.
+// effectivePoolHealthCheck returns the pool's effective healthCheck merged with
+// cluster-wide defaults from workspace-platform.
 func effectivePoolHealthCheck(poolHC *v1.ResourcePoolHealthCheck, cfg *platform.Config) *v1.ResourcePoolHealthCheck {
-	if poolHC != nil {
-		return poolHC
+	var rpCfg platform.ResourcePoolConfig
+	if cfg != nil {
+		rpCfg = cfg.ResourcePool
 	}
-	if cfg == nil {
+	hc := capacity.EffectiveHealthCheck(poolHC, rpCfg)
+	if hc == nil {
 		return nil
 	}
-	rp := cfg.ResourcePool
-	if len(rp.UnhealthyNodeConditions) == 0 && len(rp.UnhealthyNodeLabels) == 0 && !rp.AutoTaintUnhealthy {
-		return nil
+	if len(hc.UnhealthyNodeLabels) > 0 {
+		hc.UnhealthyNodeLabels = maps.Clone(hc.UnhealthyNodeLabels)
 	}
-	out := &v1.ResourcePoolHealthCheck{
-		UnhealthyNodeLabels: maps.Clone(rp.UnhealthyNodeLabels),
-	}
-	if len(rp.UnhealthyNodeConditions) > 0 {
-		out.UnhealthyNodeConditions = make([]v1.ResourcePoolNodeCondition, len(rp.UnhealthyNodeConditions))
-		for i, c := range rp.UnhealthyNodeConditions {
-			out.UnhealthyNodeConditions[i] = v1.ResourcePoolNodeCondition{
-				Type:   c.Type,
-				Status: c.Status,
-				Reason: c.Reason,
-			}
-		}
-	}
-	if rp.AutoTaintUnhealthy {
-		v := true
-		out.AutoTaintUnhealthy = &v
-	}
-	return out
+	return hc
 }
 
 // appendHardwareUnhealthyTaint returns a copy of taints with the managed

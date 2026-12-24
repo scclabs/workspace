@@ -788,17 +788,23 @@ func robotPermissionsMatchScope(existing, expected []RobotPermission) bool {
 	if len(expected) == 0 {
 		return true
 	}
-	if len(existing) == 0 {
+	if len(existing) == 0 || len(existing) > max(len(expected), 2) {
 		return false
 	}
+	primaryNS := ""
 	allowedNS := make(map[string]bool, len(expected))
 	for _, p := range expected {
 		if p.Kind == harborScopeProject && p.Namespace != "" {
+			if primaryNS == "" {
+				primaryNS = p.Namespace
+			}
 			allowedNS[p.Namespace] = true
 		}
 	}
+	hasPrimary := primaryNS == ""
+	extraPullProjects := 0
 	for _, p := range existing {
-		if p.Kind != harborScopeProject || !allowedNS[p.Namespace] {
+		if p.Kind != harborScopeProject || p.Namespace == "" || p.Namespace == "*" || len(p.Access) == 0 {
 			return false
 		}
 		for _, a := range p.Access {
@@ -806,8 +812,17 @@ func robotPermissionsMatchScope(existing, expected []RobotPermission) bool {
 				return false
 			}
 		}
+		if p.Namespace == primaryNS {
+			hasPrimary = true
+		}
+		if !allowedNS[p.Namespace] {
+			extraPullProjects++
+			if extraPullProjects > 1 {
+				return false
+			}
+		}
 	}
-	return true
+	return hasPrimary
 }
 
 func (c *Client) deleteRobotByQuery(

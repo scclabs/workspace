@@ -307,6 +307,9 @@ func (r *NodeHardwareProbeReconciler) resourcePoolWatchHandler() handler.EventHa
 			oldAuto := oldRP.Annotations[naming.AnnotationAutoManaged] == valueTrue
 			newAuto := newRP.Annotations[naming.AnnotationAutoManaged] == valueTrue
 			if oldAuto && newAuto {
+				if oldRP.Spec.GPUModel != newRP.Spec.GPUModel || oldRP.Spec.RDMA != newRP.Spec.RDMA {
+					enqueueMatching(ctx, q, newRP.Name)
+				}
 				return
 			}
 			if oldAuto == newAuto && maps.Equal(oldRP.Spec.NodeSelector, newRP.Spec.NodeSelector) {

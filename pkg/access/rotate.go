@@ -117,6 +117,9 @@ func RotateServiceAccountUID(
 			naming.AnnotationLastIssuedAt,
 			naming.AnnotationLastIssuedBy,
 			naming.AnnotationLastExpiresAt,
+			// Preserve Helm ownership metadata when rotating Helm-managed SAs.
+			"meta.helm.sh/release-name",
+			"meta.helm.sh/release-namespace",
 		} {
 			if v, ok := orig.Annotations[k]; ok {
 				newAnns[k] = v
@@ -126,6 +129,12 @@ func RotateServiceAccountUID(
 
 		if err := store.Delete(ctx, ns, saName, origUID); err != nil {
 			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+				if cur, getErr := store.Get(ctx, ns, saName); getErr == nil && origUID != "" && cur.UID != origUID {
+					return nil, origUID, fmt.Errorf(
+						"ServiceAccount %s/%s was concurrently rotated (UID changed %s -> %s): %w",
+						ns, saName, origUID, cur.UID, ErrRotationConflict,
+					)
+				}
 				lastErr = err
 				if attempt < maxRetries-1 {
 					continue

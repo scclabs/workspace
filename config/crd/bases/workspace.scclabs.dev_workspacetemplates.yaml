@@ -636,7 +636,9 @@ spec:
                             storageClassName:
                               description: storageClassName is the Kubernetes StorageClass
                                 name.
+                              maxLength: 253
                               minLength: 1
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                               type: string
                             volumes:
                               description: volumes is the maximum number of PVCs using
@@ -647,6 +649,11 @@ spec:
                           required:
                           - storageClassName
                           type: object
+                          x-kubernetes-validations:
+                          - message: storageClasses[].storage must be non-negative
+                            rule: '!has(self.storage) || (type(self.storage) == int
+                              ? self.storage >= 0 : !self.storage.startsWith(''-''))'
+                        maxItems: 64
                         type: array
                         x-kubernetes-list-map-keys:
                         - storageClassName
@@ -657,6 +664,8 @@ spec:
                       rule: '!has(self.maxCPU) || quantity(string(self.maxCPU)).isGreaterThan(quantity(''0''))'
                     - message: quota.maxMemory must be greater than zero
                       rule: '!has(self.maxMemory) || quantity(string(self.maxMemory)).isGreaterThan(quantity(''0''))'
+                    - message: quota.maxStorage must be greater than zero
+                      rule: '!has(self.maxStorage) || quantity(string(self.maxStorage)).isGreaterThan(quantity(''0''))'
                   registry:
                     description: registry presets optional Harbor project and read-only
                       pull Secret defaults.

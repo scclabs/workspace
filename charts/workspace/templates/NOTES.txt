@@ -42,19 +42,19 @@ uninstalls, pre-create them and set identity.createNamespaces=false.
 {{- $platNet := $platCfg.network | default dict }}
 {{- $deprecations := list }}
 {{- if $pc.accountsNamespace }}
-{{-   $deprecations = append $deprecations "rbac.platformClient.accountsNamespace is deprecated; migrate to identity.accountsNamespace (scheduled for removal in v0.27)." }}
+{{-   $deprecations = append $deprecations "rbac.platformClient.accountsNamespace is deprecated; migrate to identity.accountsNamespace (scheduled for removal in v0.28)." }}
 {{- end }}
 {{- if $adm.legacyWorkspaceLabelBinding }}
-{{-   $deprecations = append $deprecations "admissionPolicy.legacyWorkspaceLabelBinding is deprecated; ensure all managed namespaces carry workspace.scclabs.dev/webhook-mutate=true and disable this flag (scheduled for removal in v0.27)." }}
+{{-   $deprecations = append $deprecations "admissionPolicy.legacyWorkspaceLabelBinding is deprecated; ensure all managed namespaces carry workspace.scclabs.dev/webhook-mutate=true and disable this flag (scheduled for removal in v0.28)." }}
 {{- end }}
 {{- if $regHarbor.adoptLegacySecret }}
-{{-   $deprecations = append $deprecations "registry.harbor.adoptLegacySecret is deprecated after legacy imgbuild Secrets are migrated (scheduled for removal in v0.27)." }}
+{{-   $deprecations = append $deprecations "registry.harbor.adoptLegacySecret is deprecated after legacy imgbuild Secrets are migrated (scheduled for removal in v0.28)." }}
 {{- end }}
 {{- if hasKey $platCfg "defaultHotSpareNodes" }}
-{{-   $deprecations = append $deprecations "platform.config.defaultHotSpareNodes is deprecated; migrate to platform.config.compute.defaultHotSpareNodes (scheduled for removal in v0.27)." }}
+{{-   $deprecations = append $deprecations "platform.config.defaultHotSpareNodes is deprecated; migrate to platform.config.compute.defaultHotSpareNodes (scheduled for removal in v0.28)." }}
 {{- end }}
 {{- if $platNet.sandboxNamespace }}
-{{-   $deprecations = append $deprecations "platform.config.network.sandboxNamespace is deprecated; migrate to platform.config.network.globalIngressAllowNamespaces (scheduled for removal in v0.27)." }}
+{{-   $deprecations = append $deprecations "platform.config.network.sandboxNamespace is deprecated; migrate to platform.config.network.globalIngressAllowNamespaces (scheduled for removal in v0.28)." }}
 {{- end }}
 {{- if gt (len $deprecations) 0 }}
 

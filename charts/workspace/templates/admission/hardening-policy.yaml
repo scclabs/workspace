@@ -1,7 +1,7 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
-{{- if and $adm.enforceTenantSecurityPolicy (or $overlayNRI $devbox) }}
+{{- if and (eq (include "workspace.enforceTenantSecurityPolicy" .) "true") (or $overlayNRI $devbox) }}
 {{- $podHardeningName := include "workspace.resourceName" (dict "suffix" "pod-hardening-policy" "context" $) }}
 {{- $workloadHardeningName := include "workspace.resourceName" (dict "suffix" "workload-hardening-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}

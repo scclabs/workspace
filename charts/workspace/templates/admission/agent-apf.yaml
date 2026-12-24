@@ -14,6 +14,30 @@ Kubernetes FlowSchema forbids wildcard serviceAccount.namespace; namespaces not
 listed here remain isolated per-user by the built-in service-accounts FlowSchema
 (workload-low, distinguisherMethod: ByUser).
 */}}
+{{- $nominalShares := 5 }}
+{{- if and (hasKey $apf "nominalConcurrencyShares") (not (kindIs "invalid" $apf.nominalConcurrencyShares)) }}
+{{-   $nominalShares = $apf.nominalConcurrencyShares }}
+{{- end }}
+{{- $lendablePercent := 50 }}
+{{- if and (hasKey $apf "lendablePercent") (not (kindIs "invalid" $apf.lendablePercent)) }}
+{{-   $lendablePercent = $apf.lendablePercent }}
+{{- end }}
+{{- $queues := 16 }}
+{{- if and (hasKey $apf "queues") (not (kindIs "invalid" $apf.queues)) }}
+{{-   $queues = $apf.queues }}
+{{- end }}
+{{- $handSize := 2 }}
+{{- if and (hasKey $apf "handSize") (not (kindIs "invalid" $apf.handSize)) }}
+{{-   $handSize = $apf.handSize }}
+{{- end }}
+{{- $queueLengthLimit := 10 }}
+{{- if and (hasKey $apf "queueLengthLimit") (not (kindIs "invalid" $apf.queueLengthLimit)) }}
+{{-   $queueLengthLimit = $apf.queueLengthLimit }}
+{{- end }}
+{{- $matchingPrecedence := 5000 }}
+{{- if and (hasKey $apf "matchingPrecedence") (not (kindIs "invalid" $apf.matchingPrecedence)) }}
+{{-   $matchingPrecedence = $apf.matchingPrecedence }}
+{{- end }}
 apiVersion: flowcontrol.apiserver.k8s.io/v1
 kind: PriorityLevelConfiguration
 metadata:
@@ -26,14 +50,14 @@ metadata:
 spec:
   type: Limited
   limited:
-    nominalConcurrencyShares: {{ $apf.nominalConcurrencyShares | default 5 }}
-    lendablePercent: {{ $apf.lendablePercent | default 50 }}
+    nominalConcurrencyShares: {{ $nominalShares }}
+    lendablePercent: {{ $lendablePercent }}
     limitResponse:
       type: Queue
       queuing:
-        queues: {{ $apf.queues | default 16 }}
-        handSize: {{ $apf.handSize | default 2 }}
-        queueLengthLimit: {{ $apf.queueLengthLimit | default 10 }}
+        queues: {{ $queues }}
+        handSize: {{ $handSize }}
+        queueLengthLimit: {{ $queueLengthLimit }}
 ---
 apiVersion: flowcontrol.apiserver.k8s.io/v1
 kind: FlowSchema
@@ -45,7 +69,7 @@ metadata:
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
-  matchingPrecedence: {{ $apf.matchingPrecedence | default 5000 }}
+  matchingPrecedence: {{ $matchingPrecedence }}
   priorityLevelConfiguration:
     name: {{ $plcName }}
   distinguisherMethod:

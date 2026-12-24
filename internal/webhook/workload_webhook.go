@@ -252,18 +252,8 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 	if err := json.Unmarshal(req.Object.Raw, &env); err != nil {
 		return admission.Errored(http.StatusBadRequest, err), reasonInvalidRequest
 	}
-	if env.Metadata.DeletionTimestamp != nil {
-		// SEC-01: Only exempt deleting workloads when UPDATE is a finalizer-only cleanup
-		// with unchanged spec, labels, and annotations.
-		if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
-			var oldEnvCheck workloadEnvelope
-			if err := json.Unmarshal(req.OldObject.Raw, &oldEnvCheck); err == nil &&
-				bytes.Equal(bytes.TrimSpace(oldEnvCheck.Spec), bytes.TrimSpace(env.Spec)) &&
-				maps.Equal(oldEnvCheck.Metadata.Labels, env.Metadata.Labels) &&
-				maps.Equal(oldEnvCheck.Metadata.Annotations, env.Metadata.Annotations) {
-				return admission.Allowed("finalizer-only update on deleting workload is exempt"), reasonExempt
-			}
-		}
+	if isDeletingFinalizerOnlyUpdate(req, &env) {
+		return admission.Allowed("finalizer-only update on deleting workload is exempt"), reasonExempt
 	}
 
 	nsName := req.Namespace
@@ -306,6 +296,11 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 	allowedController := isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg)
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
 	agentRunner, agentOwnerPod := stampWorkloadAgentOwner(req, &env, cronMeta, nsName, trusted)
+	if agentRunner {
+		if denyMsg := validateAgentRunnerWorkload(req, &env, oldEnv, templates, cronMeta, cfg); denyMsg != "" {
+			return admission.Denied(denyMsg), reasonSecurityGuard
+		}
+	}
 
 	protectedExistingMarker, denyMsg, reason := m.validateIncomingWorkload(
 		req, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, allowedController, isKueueCaller, cfg,
@@ -353,8 +348,11 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 	}
 
 	if (!hasParent || env.Kind == kindJobSet) && anyRDMA && !isTemplateOnlyKind(env.Kind) {
-		if err := validateMultinodeRDMAFromEnvelope(&env, cfg, m.EnabledIntegrations); err != nil {
-			return admission.Denied(err.Error()), reasonRDMAPolicy
+		skipZeroServingUpdate := req.Operation == admissionv1.Update && isServingWorkloadKind(env.Kind) && envReplicasZero(env.Spec)
+		if !skipZeroServingUpdate {
+			if err := validateMultinodeRDMAFromEnvelope(&env, cfg, m.EnabledIntegrations); err != nil {
+				return admission.Denied(err.Error()), reasonRDMAPolicy
+			}
 		}
 	}
 
@@ -371,6 +369,20 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Allowed("no workload mutation needed"), reasonOK
 	}
 	return patchedResponse(wctx.ops), reasonOK
+}
+
+func isDeletingFinalizerOnlyUpdate(req admission.Request, env *workloadEnvelope) bool {
+	if env.Metadata.DeletionTimestamp == nil || req.Operation != admissionv1.Update || len(req.OldObject.Raw) == 0 {
+		return false
+	}
+	var oldEnvCheck workloadEnvelope
+	if err := json.Unmarshal(req.OldObject.Raw, &oldEnvCheck); err != nil {
+		return false
+	}
+	return bytes.Equal(bytes.TrimSpace(oldEnvCheck.Spec), bytes.TrimSpace(env.Spec)) &&
+		maps.Equal(oldEnvCheck.Metadata.Labels, env.Metadata.Labels) &&
+		maps.Equal(oldEnvCheck.Metadata.Annotations, env.Metadata.Annotations) &&
+		equality.Semantic.DeepEqual(oldEnvCheck.Metadata.OwnerReferences, env.Metadata.OwnerReferences)
 }
 
 // handleScaleSubresource enforces S7 multi-node RDMA protection on */scale UPDATE
@@ -440,8 +452,9 @@ func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admiss
 	if scale.Spec.Replicas == 0 || scale.Spec.Replicas >= 2 {
 		return admission.Allowed("scale replicas allowed"), reasonOK
 	}
-	// Only enforce multi-node RDMA check if the workload actually uses RDMA.
-	if countWorkloadRDMAPods(parent, parent.GetLabels(), parent.GetAnnotations()) == 0 {
+	// Only enforce multi-node RDMA check if the workload actually declares RDMA
+	// (independent of its current spec.replicas so 2 -> 0 -> 1 scale cannot bypass).
+	if !workloadDeclaresRDMA(parent, parent.GetLabels(), parent.GetAnnotations()) {
 		return admission.Allowed("non-RDMA workload scale allowed"), reasonOK
 	}
 	if err := unstructured.SetNestedField(parent.Object, int64(scale.Spec.Replicas), "spec", "replicas"); err != nil {
@@ -656,20 +669,21 @@ func stripAllowedProtectedUpdateSpecFields(specMap map[string]any, isKueueCaller
 	if len(specMap) == 0 {
 		return
 	}
-	delete(specMap, "suspend")
 	// SEC-17: Never strip spec.replicas for non-trusted tenant callers on trusted-workload objects,
-	// preventing unbounded scaling outside Kueue quotas.
-	if rp, ok := specMap["runPolicy"].(map[string]any); ok {
-		delete(rp, "suspend")
-		if len(rp) == 0 {
-			delete(specMap, "runPolicy")
-		}
-	}
-	// Kueue controllers inject scheduling placement fields (nodeSelector,
-	// tolerations, schedulingGates, priorityClassName, affinity, and pod
-	// template labels/annotations) when unsuspending admitted helper Jobs while
-	// leaving containers, volumes, and security contexts completely unchanged.
+	// preventing unbounded scaling outside Kueue quotas. Restrict suspend toggles to Kueue controllers
+	// so tenants cannot DoS or unsuspend platform-owned helper/trusted workloads.
 	if isKueueCaller {
+		delete(specMap, "suspend")
+		if rp, ok := specMap["runPolicy"].(map[string]any); ok {
+			delete(rp, "suspend")
+			if len(rp) == 0 {
+				delete(specMap, "runPolicy")
+			}
+		}
+		// Kueue controllers inject scheduling placement fields (nodeSelector,
+		// tolerations, schedulingGates, priorityClassName, affinity, and pod
+		// template labels/annotations) when unsuspending admitted helper Jobs while
+		// leaving containers, volumes, and security contexts completely unchanged.
 		stripKueueSchedulingFields(specMap["template"])
 	}
 }
@@ -838,7 +852,7 @@ func (m *WorkloadMutator) applyWorkloadMaxExecTime(
 	}
 	ceilingSecs, ceilingStr := nsInfo.maxExecTimeForQueue(effectiveQueue)
 	enforceTenant := !trusted && !isKueueCaller
-	skipDefault := isServingWorkloadKind(env.Kind) && effectiveQueue != naming.SpotQueueName
+	skipDefault := (isServingWorkloadKind(env.Kind) || env.Kind == kindLeaderWorkerSet) && effectiveQueue != naming.SpotQueueName
 	if req.Operation == admissionv1.Update {
 		if !enforceTenant {
 			return nil
@@ -1593,6 +1607,11 @@ func (m *WorkloadMutator) validatePodTemplateMetadata(
 	if m.KueueEnabled && !wctx.isKueueCaller {
 		queue := wctx.effectiveQueue
 		if q := tmplLabels[labelKueueQueueName]; q != "" {
+			if wctx.effectiveQueue != "" && q != wctx.effectiveQueue {
+				return false, denyErr(reasonQueuePolicy,
+					"PodTemplate %s %s=%q conflicts with workload queue %q",
+					tmplScope, labelKueueQueueName, q, wctx.effectiveQueue)
+			}
 			if wctx.nsInfo != nil && wctx.nsInfo.queueManaged {
 				if err := validateEnabledQueueName(q, wctx.nsInfo.enabledQueues); err != nil {
 					return false, err
@@ -1717,6 +1736,12 @@ func (m *WorkloadMutator) mutatePodTemplate(
 		tmplLabels[naming.LabelAgentOwnerPod] = wctx.agentOwnerPod
 		queueAligned = true
 	}
+	if wctx.valOpts.isAgentRunner && podSpec.AutomountServiceAccountToken == nil {
+		ensureSpecSnap()
+		automount := false
+		podSpec.AutomountServiceAccountToken = &automount
+		queueAligned = true
+	}
 
 	itName := resolveTemplateInstanceType(tmplLabels, topLabels, wctx.defaultIT)
 	if itName == "" {
@@ -1753,7 +1778,7 @@ func applyServingQueueLabels(
 	tmplLabels *map[string]string,
 	ensureLabelsWritable, ensureSpecSnap func(),
 ) bool {
-	if wctx.trusted || !isServingWorkloadKind(wctx.env.Kind) || wctx.effectiveQueue == "" {
+	if wctx.trusted || (!isServingWorkloadKind(wctx.env.Kind) && wctx.env.Kind != kindSandbox) || wctx.effectiveQueue == "" {
 		return false
 	}
 	changed := false
@@ -1948,16 +1973,25 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	if ps.NodeName != "" {
 		return fmt.Errorf("spec.nodeName cannot be set directly in Workspace namespaces")
 	}
+	if len(ps.Overhead) > 0 {
+		return fmt.Errorf("spec.overhead cannot be set directly in Workspace namespaces")
+	}
 	saName := strings.TrimSpace(ps.ServiceAccountName)
-	if naming.IsManagedAgentSAName(saName) {
-		return fmt.Errorf("spec.serviceAccountName %q is reserved for trusted platform controllers", saName)
+	legacySA := strings.TrimSpace(ps.DeprecatedServiceAccount)
+	for _, candidateSA := range []string{saName, legacySA} {
+		if naming.IsManagedAgentSAName(candidateSA) {
+			return fmt.Errorf("spec.serviceAccountName %q is reserved for trusted platform controllers", candidateSA)
+		}
+		if opts.isAgentRunner && candidateSA != "" && candidateSA != "default" {
+			return fmt.Errorf("ws-agent-runner workloads may only use the default ServiceAccount, not %q", candidateSA)
+		}
 	}
 	if opts.isAgentRunner {
-		if saName != "" && saName != "default" {
-			return fmt.Errorf("ws-agent-runner workloads may only use the default ServiceAccount, not %q", saName)
-		}
 		if ps.AutomountServiceAccountToken != nil && *ps.AutomountServiceAccountToken {
 			return fmt.Errorf("ws-agent-runner workloads cannot set automountServiceAccountToken=true")
+		}
+		if err := validateAgentRunnerNoSecretRefs(ps); err != nil {
+			return err
 		}
 	}
 	if ps.RuntimeClassName != nil && !isAllowedRuntimeClass(*ps.RuntimeClassName, cfg) {
@@ -2000,6 +2034,9 @@ func validateTenantPriorityClassWithAllowed(name string, kueueEnabled bool, work
 	}
 	if strings.HasPrefix(name, "system-") {
 		return fmt.Errorf("priorityClassName %q is reserved for Kubernetes system components", name)
+	}
+	if name != "" && len(workspaceAllowed) > 0 && !slices.Contains(workspaceAllowed, name) {
+		return fmt.Errorf("priorityClassName %q is not allowed by Workspace allowedPriorityClasses (%s)", name, strings.Join(workspaceAllowed, ", "))
 	}
 	return nil
 }
@@ -2101,7 +2138,7 @@ func validateTenantVolumes(volumes []corev1.Volume) error {
 	return validateTenantVolumesWithOpts(volumes, false)
 }
 
-func validateTenantVolumesWithOpts(volumes []corev1.Volume, forbidSAToken bool) error {
+func validateTenantVolumesWithOpts(volumes []corev1.Volume, isAgentRunner bool) error {
 	for i := range volumes {
 		v := &volumes[i]
 		if !isAllowedVolume(v) {
@@ -2110,7 +2147,23 @@ func validateTenantVolumesWithOpts(volumes []corev1.Volume, forbidSAToken bool) 
 		if v.PersistentVolumeClaim != nil && isReservedTenantPVCName(strings.TrimSpace(v.PersistentVolumeClaim.ClaimName)) {
 			return fmt.Errorf("volume %q: mounting reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, v.PersistentVolumeClaim.ClaimName)
 		}
-		if forbidSAToken && v.Projected != nil {
+		if v.Ephemeral != nil {
+			if isAgentRunner {
+				return fmt.Errorf("volume %q: ws-agent-runner workloads cannot use generic ephemeral PVC volumes", v.Name)
+			}
+			if v.Ephemeral.VolumeClaimTemplate != nil {
+				spec := v.Ephemeral.VolumeClaimTemplate.Spec
+				if spec.DataSource != nil && spec.DataSource.Kind == "PersistentVolumeClaim" &&
+					isReservedTenantPVCName(strings.TrimSpace(spec.DataSource.Name)) {
+					return fmt.Errorf("volume %q: cloning reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, spec.DataSource.Name)
+				}
+				if spec.DataSourceRef != nil && spec.DataSourceRef.Kind == "PersistentVolumeClaim" &&
+					isReservedTenantPVCName(strings.TrimSpace(spec.DataSourceRef.Name)) {
+					return fmt.Errorf("volume %q: cloning reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, spec.DataSourceRef.Name)
+				}
+			}
+		}
+		if isAgentRunner && v.Projected != nil {
 			for j := range v.Projected.Sources {
 				if v.Projected.Sources[j].ServiceAccountToken != nil {
 					return fmt.Errorf("volume %q: ws-agent-runner workloads cannot mount projected serviceAccountToken volumes", v.Name)
@@ -2126,7 +2179,99 @@ func validateTenantVolumesWithOpts(volumes []corev1.Volume, forbidSAToken bool) 
 	return nil
 }
 
-const agentMaxReplicas int32 = 5
+const (
+	agentMaxReplicas       int32 = 5
+	agentMaxJobParallelism int32 = 4
+	agentMaxJobCompletions int32 = 10
+)
+
+func validateAgentRunnerWorkload(
+	req admission.Request,
+	env, oldEnv *workloadEnvelope,
+	templates []extractedTemplate,
+	cronMeta *cronJobMetaState,
+	cfg *platform.Config,
+) string {
+	callerPod := callerPodNameFromUserExtra(req.UserInfo.Extra)
+	if req.Operation == admissionv1.Update && oldEnv != nil {
+		if managedBy := oldEnv.Metadata.Labels[naming.LabelManagedBy]; managedBy != "" && isProtectedManagedBy(managedBy, cfg) {
+			return fmt.Sprintf("ws-agent-runner cannot update platform-managed workload (managed-by=%s)", managedBy)
+		}
+		if callerPod != "" {
+			if oldEnv.Metadata.Labels[naming.LabelAgentOwnerPod] != callerPod || env.Metadata.Labels[naming.LabelAgentOwnerPod] != callerPod {
+				return fmt.Sprintf("ws-agent-runner pod %q may only update workloads carrying immutable %s=%s", callerPod, naming.LabelAgentOwnerPod, callerPod)
+			}
+			if cronMeta != nil && cronMeta.labels[naming.LabelAgentOwnerPod] != callerPod {
+				return fmt.Sprintf("ws-agent-runner CronJob jobTemplate must carry %s=%s", naming.LabelAgentOwnerPod, callerPod)
+			}
+			for i := range templates {
+				if templates[i].labels[naming.LabelAgentOwnerPod] != callerPod {
+					return fmt.Sprintf("ws-agent-runner workload PodTemplate must carry %s=%s", naming.LabelAgentOwnerPod, callerPod)
+				}
+			}
+		}
+	}
+	switch env.Kind {
+	case kindDeployment, kindReplicaSet, kindStatefulSet:
+		var s struct {
+			Replicas *int32 `json:"replicas,omitempty"`
+		}
+		if err := json.Unmarshal(env.Spec, &s); err == nil && s.Replicas != nil && *s.Replicas > agentMaxReplicas {
+			return fmt.Sprintf("ws-agent-runner %s replicas %d exceeds maximum allowed (%d)", env.Kind, *s.Replicas, agentMaxReplicas)
+		}
+	case kindJob:
+		var s struct {
+			Parallelism *int32 `json:"parallelism,omitempty"`
+			Completions *int32 `json:"completions,omitempty"`
+		}
+		if err := json.Unmarshal(env.Spec, &s); err == nil {
+			if s.Parallelism != nil && *s.Parallelism > agentMaxJobParallelism {
+				return fmt.Sprintf("ws-agent-runner Job parallelism %d exceeds maximum allowed (%d)", *s.Parallelism, agentMaxJobParallelism)
+			}
+			if s.Completions != nil && *s.Completions > agentMaxJobCompletions {
+				return fmt.Sprintf("ws-agent-runner Job completions %d exceeds maximum allowed (%d)", *s.Completions, agentMaxJobCompletions)
+			}
+		}
+	case kindCronJob:
+		var s struct {
+			JobTemplate struct {
+				Spec struct {
+					Parallelism *int32 `json:"parallelism,omitempty"`
+					Completions *int32 `json:"completions,omitempty"`
+				} `json:"spec"`
+			} `json:"jobTemplate"`
+		}
+		if err := json.Unmarshal(env.Spec, &s); err == nil {
+			if s.JobTemplate.Spec.Parallelism != nil && *s.JobTemplate.Spec.Parallelism > agentMaxJobParallelism {
+				return fmt.Sprintf("ws-agent-runner CronJob jobTemplate parallelism %d exceeds maximum allowed (%d)", *s.JobTemplate.Spec.Parallelism, agentMaxJobParallelism)
+			}
+			if s.JobTemplate.Spec.Completions != nil && *s.JobTemplate.Spec.Completions > agentMaxJobCompletions {
+				return fmt.Sprintf("ws-agent-runner CronJob jobTemplate completions %d exceeds maximum allowed (%d)", *s.JobTemplate.Spec.Completions, agentMaxJobCompletions)
+			}
+		}
+	}
+	return ""
+}
+
+func envReplicasZero(specRaw json.RawMessage) bool {
+	var s struct {
+		Replicas *int32 `json:"replicas,omitempty"`
+	}
+	return json.Unmarshal(specRaw, &s) == nil && s.Replicas != nil && *s.Replicas == 0
+}
+
+func workloadDeclaresRDMA(obj *unstructured.Unstructured, topLabels, topAnns map[string]string) bool {
+	if obj == nil {
+		return false
+	}
+	if obj.GetKind() == kindLeaderWorkerSet {
+		leaderTmpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "leaderWorkerTemplate", "leaderTemplate")
+		workerTmpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "leaderWorkerTemplate", "workerTemplate")
+		return mapTemplateHasRDMA(leaderTmpl, topLabels, topAnns) || mapTemplateHasRDMA(workerTmpl, topLabels, topAnns)
+	}
+	tmpl, _, _ := unstructured.NestedMap(obj.Object, "spec", "template")
+	return mapTemplateHasRDMA(tmpl, topLabels, topAnns)
+}
 
 func stampWorkloadAgentOwner(
 	req admission.Request,
@@ -2221,13 +2366,25 @@ func validateTenantPodSecurityContext(psc *corev1.PodSecurityContext) error {
 }
 
 func isAllowedVolume(v *corev1.Volume) bool {
-	return v.EmptyDir != nil ||
+	hasAllowed := v.EmptyDir != nil ||
 		v.PersistentVolumeClaim != nil ||
 		v.ConfigMap != nil ||
 		v.Secret != nil ||
 		v.DownwardAPI != nil ||
 		v.Projected != nil ||
 		v.Ephemeral != nil
+	if !hasAllowed {
+		return false
+	}
+	return v.VolumeSource == corev1.VolumeSource{
+		EmptyDir:              v.EmptyDir,
+		PersistentVolumeClaim: v.PersistentVolumeClaim,
+		ConfigMap:             v.ConfigMap,
+		Secret:                v.Secret,
+		DownwardAPI:           v.DownwardAPI,
+		Projected:             v.Projected,
+		Ephemeral:             v.Ephemeral,
+	}
 }
 
 func validateTenantContainer(c *corev1.Container, cfg *platform.Config) error {

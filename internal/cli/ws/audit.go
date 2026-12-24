@@ -60,6 +60,7 @@ type AuditRow struct {
 	Guarantees           []AuditGuarantee `json:"guarantees,omitempty"`
 	SpotBorrow           string           `json:"spotBorrow,omitempty"`
 	ExpiresAt            string           `json:"expiresAt,omitempty"`
+	AgentAccess          string           `json:"agentAccess,omitempty"`
 	AccessSubjects       int              `json:"accessSubjects"`
 	AccessActive         int              `json:"accessActive"`
 	AccessEarliestExpiry string           `json:"accessEarliestExpiry,omitempty"`
@@ -76,15 +77,21 @@ type AuditReport struct {
 
 // Audit exports a cluster-wide compliance ledger.
 func (s *Service) Audit(ctx context.Context, opts AuditOptions) error {
+	format := strings.ToLower(strings.TrimSpace(opts.Format))
+	switch format {
+	case "", outputFormatTable, outputFormatText, outputFormatJSON, outputFormatYAML, "csv":
+	default:
+		return fmt.Errorf("unsupported format %q: expected table, json, yaml, or csv", opts.Format)
+	}
 	report, err := s.ComputeAudit(ctx)
 	if err != nil {
 		return err
 	}
-	switch strings.ToLower(strings.TrimSpace(opts.Format)) {
+	switch format {
 	case "", outputFormatTable, outputFormatText:
 		return s.renderAuditTable(report)
 	case outputFormatJSON, outputFormatYAML:
-		return writeStructuredOutput(s.out(), strings.ToLower(strings.TrimSpace(opts.Format)), report)
+		return writeStructuredOutput(s.out(), format, report)
 	case "csv":
 		return s.renderAuditCSV(report)
 	default:
@@ -235,7 +242,10 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg, _ := s.loadPlatformConfig(ctx)
+	cfg, cfgErr := s.loadPlatformConfigOrDefault(ctx)
+	if cfgErr != nil {
+		_, _ = fmt.Fprintf(s.errOut(), "Warning: failed to load platform config (%v); using defaults\n", cfgErr)
+	}
 	var (
 		nsPrefix   string
 		computeCfg platform.ComputeConfig
@@ -264,16 +274,24 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 			EgressMode:  egressMode,
 			PodSecurity: auditPodSecurity(namespaces[ns]),
 			ExpiresAt:   formatAuditTime(ws.Spec.ExpiresAt),
+			AgentAccess: string(ws.EffectiveAgentAccessMode()),
 			Conditions:  auditAbnormalConditions("Workspace", ws.Status.Conditions),
 		}
 		if ws.Status.Registry != nil {
 			row.RegistryPhase = ws.Status.Registry.Phase
 		}
-		if ws.Spec.AdoptExistingNamespace && namespaces[ns] != nil && namespaces[ns].Labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
-			row.Conditions = append(row.Conditions, "Workspace/SecurityPolicy: AdoptedWithoutSecurityPolicy")
+		if namespaces[ns] != nil && namespaces[ns].Labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
+			if ws.Spec.AdoptExistingNamespace {
+				row.Conditions = append(row.Conditions, "Workspace/SecurityPolicy: AdoptedWithoutSecurityPolicy")
+			} else {
+				row.Conditions = append(row.Conditions, "Workspace/SecurityPolicy: MissingSecurityPolicy")
+			}
+			if ws.EffectiveAgentAccessMode() == v1.AgentAccessModeRunner {
+				row.Conditions = append(row.Conditions, "Workspace/AgentAccess: AgentRunnerWithoutSecurityPolicy")
+			}
 			slices.Sort(row.Conditions)
 		}
-		if ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil {
+		if capacity.EffectiveReservedEnabled(ws, computeCfg) {
 			row.Guarantees = auditGuarantees(ws.Spec.Compute.Reserved.Quotas)
 		}
 		row.SpotBorrow = auditSpot(ws, computeCfg)
@@ -369,19 +387,16 @@ func auditGuarantees(cq []v1.WorkspaceReservedQuota) []AuditGuarantee {
 
 // auditSpot summarizes opportunistic Spot quota aligned with capacity.EffectiveSpotEnabled.
 func auditSpot(ws *v1.Workspace, computeCfg platform.ComputeConfig) string {
-	if ws == nil {
+	if ws == nil || ws.Spec.Compute == nil {
 		return ""
 	}
 	if !capacity.EffectiveSpotEnabled(ws, computeCfg) {
-		if ws.Spec.Compute != nil && ws.Spec.Compute.Spot != nil && ws.Spec.Compute.Spot.Enabled != nil && !*ws.Spec.Compute.Spot.Enabled {
+		if ws.Spec.Compute.Spot != nil && ws.Spec.Compute.Spot.Enabled != nil && !*ws.Spec.Compute.Spot.Enabled {
 			return "disabled"
 		}
 		return ""
 	}
-	var spot *v1.WorkspaceElasticQueueSpec
-	if ws.Spec.Compute != nil {
-		spot = ws.Spec.Compute.Spot
-	}
+	spot := ws.Spec.Compute.Spot
 	if spot == nil || len(spot.BorrowLimitByFamily) == 0 {
 		return "enabled"
 	}
@@ -392,7 +407,7 @@ func auditSpot(ws *v1.Workspace, computeCfg platform.ComputeConfig) string {
 	slices.Sort(families)
 	parts := make([]string, 0, len(families))
 	for _, family := range families {
-		parts = append(parts, fmt.Sprintf("%s:%d", family, spot.BorrowLimitByFamily[family]))
+		parts = append(parts, fmt.Sprintf("%s:%d", sanitizeTableCell(family), spot.BorrowLimitByFamily[family]))
 	}
 	return strings.Join(parts, ",")
 }
@@ -495,6 +510,33 @@ func auditCells(row *AuditRow) []string {
 	}
 }
 
+func sanitizeTableCell(s string) string {
+	if !strings.ContainsAny(s, "\t\r\n") {
+		return s
+	}
+	return strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace(s)
+}
+
+// sanitizeCSVCell neutralizes spreadsheet formula injection (CWE-1236) by prefixing
+// a leading apostrophe to cells starting with =, +, -, @, tab, or CR (preserving
+// the bare "-" placeholder).
+func sanitizeCSVCell(s string) string {
+	if s == "" || s == "-" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	if trimmed := strings.TrimLeft(s, " \t\r\n"); trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
+	}
+	return s
+}
+
 // renderAuditTable prints the human-readable compliance ledger.
 func (s *Service) renderAuditTable(report *AuditReport) error {
 	out := s.out()
@@ -506,7 +548,11 @@ func (s *Service) renderAuditTable(report *AuditReport) error {
 		return err
 	}
 	for i := range report.Rows {
-		if _, err := fmt.Fprintln(tw, strings.Join(auditCells(&report.Rows[i]), "\t")); err != nil {
+		cells := auditCells(&report.Rows[i])
+		for j := range cells {
+			cells[j] = sanitizeTableCell(cells[j])
+		}
+		if _, err := fmt.Fprintln(tw, strings.Join(cells, "\t")); err != nil {
 			return err
 		}
 	}
@@ -520,7 +566,11 @@ func (s *Service) renderAuditCSV(report *AuditReport) error {
 		return err
 	}
 	for i := range report.Rows {
-		if err := w.Write(auditCells(&report.Rows[i])); err != nil {
+		cells := auditCells(&report.Rows[i])
+		for j := range cells {
+			cells[j] = sanitizeCSVCell(cells[j])
+		}
+		if err := w.Write(cells); err != nil {
 			return err
 		}
 	}
