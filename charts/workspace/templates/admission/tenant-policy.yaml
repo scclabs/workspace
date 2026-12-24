@@ -473,9 +473,14 @@ spec:
         (!has(object.spec.volumes) || object.spec.volumes.all(v,
           (has(v.emptyDir) || has(v.persistentVolumeClaim) || has(v.configMap) ||
            has(v.secret) || has(v.downwardAPI) || has(v.projected) || has(v.ephemeral)) &&
+          (!has(v.persistentVolumeClaim) || !has(v.persistentVolumeClaim.claimName) ||
+           (!v.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !v.persistentVolumeClaim.claimName.endsWith('-docker'))) &&
           (!has(v.emptyDir) || !has(v.emptyDir.medium) || v.emptyDir.medium != 'Memory' ||
-           (has(dyn(v.emptyDir).sizeLimit) && quantity(string(dyn(v.emptyDir).sizeLimit)).isGreaterThan(quantity('0'))))))))
-    message: "hostNetwork, hostPID, hostIPC, hostUsers=false, Unconfined seccomp/AppArmor, SELinux, sysctls, non-allowlisted volume types, and emptyDir medium=Memory without a positive sizeLimit are forbidden in Workspace namespaces"
+           (has(dyn(v.emptyDir).sizeLimit) && quantity(string(dyn(v.emptyDir).sizeLimit)).isGreaterThan(quantity('0')))))))) &&
+      (!variables.isCreate ||
+        !has(object.spec.serviceAccountName) ||
+        !(object.spec.serviceAccountName in ['ws-agent-view', 'ws-agent-runner']))
+    message: "hostNetwork, hostPID, hostIPC, hostUsers=false, Unconfined seccomp/AppArmor, SELinux, sysctls, reserved managed PVCs/ServiceAccounts, non-allowlisted volume types, and emptyDir medium=Memory without a positive sizeLimit are forbidden in Workspace namespaces"
     reason: Forbidden
   - expression: >-
       (!has(object.spec.tolerations) || object.spec.tolerations.all(t,
@@ -550,7 +555,7 @@ spec:
            !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('security.workspace.scclabs.dev/'))) &&
            {{- end }}
            (variables.isVerifiedPlatformPod || (
-             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
+             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
              {{- if $protectedMetaPrefixesCEL }} &&
              !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p))))
              {{- end }})) &&
@@ -568,10 +573,10 @@ spec:
              !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
            (!has(object.metadata.labels) || object.metadata.labels.all(k,
-             !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+             !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
            (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-             !(k == 'workspace.scclabs.dev/workload-role'{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+             !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/'){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k])))))
     message: "Multus/CNI/IPAM annotations, security.workspace.scclabs.dev/* and protected platform metadata, ungranted MIG resources, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload or MIG via a curated MIG InstanceType"
     reason: Forbidden

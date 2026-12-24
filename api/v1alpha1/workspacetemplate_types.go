@@ -76,6 +76,9 @@ type WorkspaceTemplateDefaults struct {
 	// registry presets optional Harbor project and read-only pull Secret defaults.
 	// +optional
 	Registry *WorkspaceRegistrySpec `json:"registry,omitempty"`
+	// agentAccess presets optional in-namespace agent Kubernetes access defaults.
+	// +optional
+	AgentAccess *WorkspaceAgentAccessSpec `json:"agentAccess,omitempty"`
 }
 
 // WorkspaceTemplateSpec defines the desired state of WorkspaceTemplate.

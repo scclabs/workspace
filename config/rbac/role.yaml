@@ -207,6 +207,7 @@ rules:
   - rbac.authorization.k8s.io
   resourceNames:
   - workspace-admin
+  - workspace-agent-runner
   - workspace-edit
   - workspace-external-runner
   - workspace-view

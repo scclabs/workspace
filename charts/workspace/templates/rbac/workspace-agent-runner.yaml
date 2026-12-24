@@ -1,0 +1,112 @@
+# Scoped in-namespace agent runner ClusterRole bound to ws-agent-runner when
+# Workspace.spec.agentAccess.mode=Runner. Deliberately omits secrets,
+# pods/exec|attach|portforward, PVC writes/deletes, NetworkPolicy/RBAC/Quota
+# writes, and deletecollection to contain AI-agent blast radius inside the
+# Workspace namespace (further enforced by agent-guard-policy VAP).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-agent-runner
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+aggregationRule:
+  clusterRoleSelectors:
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-agent-runner: "true"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: workspace-agent-runner-core
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    workspace.scclabs.dev/aggregate-to-agent-runner: "true"
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - services
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumeclaims
+  - pods/log
+  - events
+  - resourcequotas
+  - limitranges
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  - statefulsets
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - apps
+  resources:
+  - deployments/scale
+  - statefulsets/scale
+  - replicasets/scale
+  verbs:
+  - get
+  - update
+  - patch
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  - cronjobs
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - patch
+  - delete
+{{- if eq (include "workspace.kueueEnabled" .) "true" }}
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - localqueues
+  - workloads
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}

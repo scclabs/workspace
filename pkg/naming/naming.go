@@ -119,6 +119,14 @@ const (
 	LabelOwnerKind = "workspace.scclabs.dev/owner-kind"
 	// LabelAccessNamespace records the target Namespace of a managed Tier 2 SA/RoleBinding.
 	LabelAccessNamespace = "workspace.scclabs.dev/access-namespace"
+	// LabelPodMountableSA marks a workspace-managed in-namespace ServiceAccount
+	// as safe and explicitly opted-in for workload controllers to mount via a
+	// Pod-bound projected token ("true").
+	LabelPodMountableSA = "workspace.scclabs.dev/pod-mountable-sa"
+	// LabelAgentOwnerPod records the originating Pod name (from Bound ServiceAccount
+	// Token extra claims) that created a workload or resource via ws-agent-runner,
+	// enforcing per-Pod ownership boundaries on UPDATE and DELETE.
+	LabelAgentOwnerPod = "workspace.scclabs.dev/agent-owner-pod"
 
 	OwnerKindWorkspace = "Workspace"
 )
@@ -187,6 +195,10 @@ const (
 	// by trusted platform controllers so kube-system ReplicaSet/StatefulSet/DaemonSet
 	// controllers can instantiate them without tenant InstanceType/Kueue gating.
 	AnnotationTrustedWorkload = "security.workspace.scclabs.dev/trusted-workload"
+	// LabelAgentKubeAPIAccess is stamped by PodMutator onto trusted-controller Pods
+	// mounting a workspace-managed agent ServiceAccount so per-Pod network policy
+	// opens kube-apiserver egress exclusively to those Pods.
+	LabelAgentKubeAPIAccess = "security.workspace.scclabs.dev/agent-kubeapi"
 	// Identity lifecycle and audit metadata annotations on managed ServiceAccounts.
 	AnnotationSubject              = "workspace.scclabs.dev/subject"
 	AnnotationDescription          = "workspace.scclabs.dev/description"
@@ -247,12 +259,19 @@ const (
 	LimitRangeName                   = "namespace-limits"
 	NamespaceNetworkPolicyName       = "namespace-network"
 	NamespaceCiliumNetworkPolicyName = "namespace-network-egress"
+	NamespaceAgentKubeAPICNPName     = "namespace-agent-kubeapi"
+	NamespaceAgentKubeAPINPName      = "namespace-agent-kubeapi"
 	NamespaceRoCENetworkPolicyName   = "namespace-roce-isolation"
 	NamespaceResourceQuotaName       = "namespace-quota"
 	HardwareCatalogConfigMapName     = "workspace-hardware-catalog"
 	AccountsNamespace                = "workspace-accounts"
 	ManagersNamespace                = "workspace-managers"
 	PlatformManagersRoleBindingName  = "workspace-platform-managers"
+	ServiceAccountAgentView          = "ws-agent-view"
+	ServiceAccountAgentRunner        = "ws-agent-runner"
+	RoleBindingAgentView             = "ws-agent-view"
+	RoleBindingAgentRunner           = "ws-agent-runner"
+	ClusterRoleAgentRunner           = "workspace-agent-runner"
 	ClusterRoleExternalRunner        = "workspace-external-runner"
 	ClusterRoleWorkspaceAdmin        = "workspace-admin"
 	ClusterRoleWorkspaceEdit         = "workspace-edit"
@@ -590,3 +609,30 @@ const (
 	// ConditionRetentionExpired reports that an expired Workspace exceeded its post-expiry grace period.
 	ConditionRetentionExpired = "RetentionExpired"
 )
+
+// IsManagedAgentSAName reports whether name is one of the operator-managed
+// in-namespace agent ServiceAccounts (ws-agent-view or ws-agent-runner).
+func IsManagedAgentSAName(name string) bool {
+	return name == ServiceAccountAgentView || name == ServiceAccountAgentRunner
+}
+
+// IsManagedAgentRoleBindingName reports whether name is one of the operator-managed
+// in-namespace agent RoleBindings (ws-agent-view or ws-agent-runner).
+func IsManagedAgentRoleBindingName(name string) bool {
+	return name == RoleBindingAgentView || name == RoleBindingAgentRunner
+}
+
+// AgentSAFromUsername extracts (namespace, saName, true) when username represents
+// one of the managed in-namespace agent ServiceAccounts (ws-agent-view or ws-agent-runner).
+func AgentSAFromUsername(username string) (namespace, saName string, ok bool) {
+	const prefix = "system:serviceaccount:"
+	if !strings.HasPrefix(username, prefix) {
+		return "", "", false
+	}
+	rest := username[len(prefix):]
+	ns, sa, found := strings.Cut(rest, ":")
+	if !found || ns == "" || !IsManagedAgentSAName(sa) {
+		return "", "", false
+	}
+	return ns, sa, true
+}

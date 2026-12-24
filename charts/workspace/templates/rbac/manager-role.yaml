@@ -397,6 +397,7 @@ rules:
   - workspace-edit
   - workspace-view
   - workspace-external-runner
+  - workspace-agent-runner
   resources:
   - clusterroles
   verbs:

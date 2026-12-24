@@ -795,6 +795,9 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		if err := r.ensurePlatformClientRoleBinding(ctx, ws, ns); err != nil {
 			return false, effectiveSuspend, ttlRequeue, stageRes, err
 		}
+		if err := r.reconcileAgentAccess(ctx, ws, ns, accessFrozen); err != nil {
+			return false, effectiveSuspend, ttlRequeue, stageRes, err
+		}
 	}
 
 	sharedReady := true

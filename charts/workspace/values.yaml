@@ -527,6 +527,19 @@ admissionPolicy:
     # devbox-image-policy (use ["Warn", "Audit"] during canary rollout, ["Deny"] to enforce).
     actions:
       - Deny
+  # Optional dedicated API Priority and Fairness (APF) throttling for in-namespace
+  # ws-agent-view and ws-agent-runner ServiceAccounts in explicitly listed namespaces.
+  # Kubernetes FlowSchema requires concrete RFC-1123 namespaces (no "*" wildcard);
+  # other namespaces remain isolated per-user by the built-in service-accounts FlowSchema.
+  agentAPF:
+    enabled: false
+    namespaces: []
+    matchingPrecedence: 5000
+    nominalConcurrencyShares: 5
+    lendablePercent: 50
+    queues: 16
+    handSize: 2
+    queueLengthLimit: 10
 
 ## Prometheus ServiceMonitor for metrics scraping.
 ## Requires prometheus-operator to be installed in the cluster.

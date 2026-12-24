@@ -205,6 +205,9 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 ) (bool, error) {
 	labels := r.workspaceLabels(ws)
 	tightenOnly := ws.Spec.AdoptExistingNamespace
+	agentScopedKubeAPI := ws.EffectiveAgentAccessMode() != v1.AgentAccessModeDisabled &&
+		mode != v1.EgressModeDenyAll &&
+		!effectiveAllowKubeAPIServer(netSpec, cfg)
 
 	if applyNative {
 		np := buildNetworkPolicy(netSpec, cfg, ns, labels, ws.Name, tightenOnly, profileCIDRs...)
@@ -222,6 +225,19 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 				return false, fmt.Errorf("apply NetworkPolicy: %w", err)
 			}
 		}
+		if agentScopedKubeAPI {
+			if agentNP := buildAgentKubeAPINetworkPolicy(cfg, ns, labels); agentNP != nil {
+				if _, err := applyIfChanged(ctx, r.Client, agentNP); err != nil {
+					return false, fmt.Errorf("apply agent kube-apiserver NetworkPolicy: %w", err)
+				}
+			}
+		} else {
+			if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceAgentKubeAPINPName, Namespace: ns},
+			}); err != nil {
+				return false, fmt.Errorf("delete agent kube-apiserver NetworkPolicy: %w", err)
+			}
+		}
 	} else {
 		// S8: remove legacy native NetworkPolicy when Cilium is the sole engine so
 		// native 0.0.0.0/0 allow rules never union with Cilium entity isolation.
@@ -230,19 +246,37 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 		}); err != nil {
 			return false, fmt.Errorf("delete native NetworkPolicy under Cilium engine: %w", err)
 		}
+		if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceAgentKubeAPINPName, Namespace: ns},
+		}); err != nil {
+			return false, fmt.Errorf("delete agent kube-apiserver NetworkPolicy under Cilium engine: %w", err)
+		}
 	}
 
 	if applyCilium {
-		cnp := buildCiliumNetworkPolicyWithProfiles(netSpec, cfg, ns, labels, ws.Name, profileCIDRs, portScoped)
+		cnp := buildCiliumNetworkPolicyWithProfiles(netSpec, cfg, ns, labels, ws.Name, profileCIDRs, portScoped, agentScopedKubeAPI)
 		if mode == v1.EgressModeAllowlist {
 			applyProfilePortRulesToCilium(cnp, portScoped, effectiveProfileDenyPrefixes(netSpec, cfg)...)
 		}
 		if _, err := applyIfChanged(ctx, r.Client, cnp); err != nil {
 			return false, fmt.Errorf("apply CiliumNetworkPolicy: %w", err)
 		}
+		if agentScopedKubeAPI {
+			agentCNP := buildAgentKubeAPICiliumPolicy(ns, labels)
+			if _, err := applyIfChanged(ctx, r.Client, agentCNP); err != nil {
+				return false, fmt.Errorf("apply agent kube-apiserver CiliumNetworkPolicy: %w", err)
+			}
+		} else {
+			if err := deleteCiliumPolicyNamed(ctx, r.Client, ns, naming.NamespaceAgentKubeAPICNPName); err != nil {
+				return false, fmt.Errorf("delete agent kube-apiserver CiliumNetworkPolicy: %w", err)
+			}
+		}
 	} else if ciliumAvailable {
 		if err := deleteCiliumPolicyNamed(ctx, r.Client, ns, naming.NamespaceCiliumNetworkPolicyName); err != nil {
 			return false, fmt.Errorf("delete CiliumNetworkPolicy under Kubernetes engine: %w", err)
+		}
+		if err := deleteCiliumPolicyNamed(ctx, r.Client, ns, naming.NamespaceAgentKubeAPICNPName); err != nil {
+			return false, fmt.Errorf("delete agent kube-apiserver CiliumNetworkPolicy under Kubernetes engine: %w", err)
 		}
 	}
 
@@ -326,8 +360,16 @@ func (r *WorkspaceReconciler) deleteNetworkPolicies(ctx context.Context, ns stri
 	}); err != nil {
 		return err
 	}
+	if _, err := deleteIfPresentInCache(ctx, r.Client, &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.NamespaceAgentKubeAPINPName, Namespace: ns},
+	}); err != nil {
+		return err
+	}
 	if ciliumAvailable {
 		if err := deleteCiliumPolicyNamed(ctx, r.Client, ns, naming.NamespaceCiliumNetworkPolicyName); err != nil {
+			return err
+		}
+		if err := deleteCiliumPolicyNamed(ctx, r.Client, ns, naming.NamespaceAgentKubeAPICNPName); err != nil {
 			return err
 		}
 	}

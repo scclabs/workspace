@@ -55,6 +55,128 @@ func (r *WorkspaceReconciler) ensureDefaultServiceAccount(ctx context.Context, n
 	return err
 }
 
+// reconcileAgentAccess provisions or revokes managed in-namespace agent ServiceAccounts
+// (ws-agent-view / ws-agent-runner) and their scoped RoleBindings according to
+// ws.Spec.AgentAccess and Workspace expiry access freeze state.
+func (r *WorkspaceReconciler) reconcileAgentAccess(
+	ctx context.Context, ws *v1.Workspace, ns string, accessFrozen bool,
+) error {
+	mode := ws.EffectiveAgentAccessMode()
+	wantView := mode == v1.AgentAccessModeReadOnly || mode == v1.AgentAccessModeRunner
+	wantRunner := mode == v1.AgentAccessModeRunner
+
+	if err := r.reconcileOneAgentIdentity(
+		ctx, ws, ns,
+		naming.ServiceAccountAgentView,
+		naming.RoleBindingAgentView,
+		naming.ClusterRoleWorkspaceView,
+		wantView, accessFrozen,
+	); err != nil {
+		return err
+	}
+	return r.reconcileOneAgentIdentity(
+		ctx, ws, ns,
+		naming.ServiceAccountAgentRunner,
+		naming.RoleBindingAgentRunner,
+		naming.ClusterRoleAgentRunner,
+		wantRunner, accessFrozen,
+	)
+}
+
+func (r *WorkspaceReconciler) reconcileOneAgentIdentity(
+	ctx context.Context,
+	ws *v1.Workspace,
+	ns, saName, rbName, clusterRoleName string,
+	enabled, accessFrozen bool,
+) error {
+	if !enabled {
+		if _, err := deleteIfPresentInCache(ctx, r.Client, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: rbName, Namespace: ns},
+		}); err != nil {
+			return err
+		}
+		return r.clearAgentSAMountableLabel(ctx, ns, saName)
+	}
+
+	automount := false
+	saLabels := r.workspaceLabels(ws)
+	if !accessFrozen {
+		saLabels[naming.LabelPodMountableSA] = valueTrue
+	}
+	wantSA := &corev1.ServiceAccount{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      saName,
+			Namespace: ns,
+			Labels:    saLabels,
+		},
+		AutomountServiceAccountToken: &automount,
+	}
+	existingSA := &corev1.ServiceAccount{}
+	saErr := r.apiReader().Get(ctx, types.NamespacedName{Namespace: ns, Name: saName}, existingSA)
+	if apierrors.IsNotFound(saErr) || (saErr == nil && !managedObjectMatches(wantSA, existingSA)) {
+		if err := apply(ctx, r.Client, wantSA); err != nil {
+			return err
+		}
+	} else if saErr != nil {
+		return saErr
+	}
+
+	if accessFrozen {
+		_, err := deleteIfPresentInCache(ctx, r.Client, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: rbName, Namespace: ns},
+		})
+		return err
+	}
+
+	rbLabels := r.workspaceLabels(ws)
+	rbLabels[naming.LabelAccessNamespace] = ns
+	_, err := applyIfChanged(ctx, r.Client, &rbacv1.RoleBinding{
+		TypeMeta: metav1.TypeMeta{APIVersion: rbacAPIVersion, Kind: kindRoleBinding},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rbName,
+			Namespace: ns,
+			Labels:    rbLabels,
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     clusterRoleName,
+		},
+		Subjects: []rbacv1.Subject{
+			{
+				Kind:      rbacv1.ServiceAccountKind,
+				Name:      saName,
+				Namespace: ns,
+			},
+		},
+	})
+	return err
+}
+
+func (r *WorkspaceReconciler) clearAgentSAMountableLabel(ctx context.Context, ns, saName string) error {
+	sa := &corev1.ServiceAccount{}
+	key := types.NamespacedName{Namespace: ns, Name: saName}
+	if err := r.apiReader().Get(ctx, key, sa); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if sa.Labels[naming.LabelManagedBy] != naming.ManagedBy {
+		return nil
+	}
+	if _, has := sa.Labels[naming.LabelPodMountableSA]; !has {
+		return nil
+	}
+	orig := sa.DeepCopy()
+	delete(sa.Labels, naming.LabelPodMountableSA)
+	if err := r.Patch(ctx, sa, client.MergeFrom(orig)); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
 func (r *WorkspaceReconciler) ensurePlatformClientRoleBinding(ctx context.Context, ws *v1.Workspace, ns string) error {
 	subjects, err := r.activePlatformSubjects(ctx)
 	if err != nil {
@@ -194,7 +316,9 @@ func (r *WorkspaceReconciler) reconcileRoleBindingLifecycle(
 	var nextRequeue time.Duration
 	for i := range rbList.Items {
 		rb := &rbList.Items[i]
-		if rb.Name == naming.PlatformManagersRoleBindingName || !rb.DeletionTimestamp.IsZero() {
+		if rb.Name == naming.PlatformManagersRoleBindingName ||
+			naming.IsManagedAgentRoleBindingName(rb.Name) ||
+			!rb.DeletionTimestamp.IsZero() {
 			continue
 		}
 		// SEC-19: Enforce RoleBinding TTL expiry BEFORE freeze handling so expired
@@ -427,6 +551,11 @@ func (r *WorkspaceReconciler) finalizeIdentity(ctx context.Context, ws *v1.Works
 			continue
 		}
 		if err := r.Delete(ctx, rb); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	for _, saName := range []string{naming.ServiceAccountAgentView, naming.ServiceAccountAgentRunner} {
+		if err := r.clearAgentSAMountableLabel(ctx, ns, saName); err != nil {
 			return err
 		}
 	}

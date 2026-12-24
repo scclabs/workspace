@@ -369,6 +369,30 @@ func (n WorkspaceNetworkSpec) IsolatesCrossWorkspace() bool {
 	return n.IsolateCrossWorkspace == nil || *n.IsolateCrossWorkspace
 }
 
+// AgentAccessMode controls in-cluster Kubernetes API access provisioned for
+// interactive development / AI-agent Pods inside a Workspace namespace.
+// +kubebuilder:validation:Enum=Disabled;ReadOnly;Runner
+type AgentAccessMode string
+
+const (
+	// AgentAccessModeDisabled disables in-namespace managed agent ServiceAccounts (default).
+	AgentAccessModeDisabled AgentAccessMode = "Disabled"
+	// AgentAccessModeReadOnly provisions ws-agent-view bound to workspace-view.
+	AgentAccessModeReadOnly AgentAccessMode = "ReadOnly"
+	// AgentAccessModeRunner provisions both ws-agent-view (workspace-view) and
+	// ws-agent-runner (workspace-agent-runner with anti-blast-radius guardrails).
+	AgentAccessModeRunner AgentAccessMode = "Runner"
+)
+
+// WorkspaceAgentAccessSpec configures optional in-namespace Kubernetes API access
+// for interactive agent workloads inside a Workspace.
+type WorkspaceAgentAccessSpec struct {
+	// mode selects the highest in-namespace agent access tier provisioned in this
+	// Workspace: Disabled (default), ReadOnly, or Runner.
+	// +optional
+	Mode AgentAccessMode `json:"mode,omitempty"`
+}
+
 // DeletionPolicy decides what happens to workspace data when the Workspace is deleted.
 // +kubebuilder:validation:Enum=Retain;Delete
 type DeletionPolicy string
@@ -685,6 +709,12 @@ type WorkspaceSpec struct {
 	// lifecycle configures expiry-time access freeze and post-expiry retention grace period.
 	// +optional
 	Lifecycle *WorkspaceLifecycleSpec `json:"lifecycle,omitempty"`
+	// agentAccess optionally provisions scoped in-namespace ServiceAccounts
+	// (ws-agent-view / ws-agent-runner), RoleBindings, and per-Pod kube-apiserver
+	// network access for interactive agent workloads inside this Workspace.
+	// Defaults to Disabled when omitted.
+	// +optional
+	AgentAccess *WorkspaceAgentAccessSpec `json:"agentAccess,omitempty"`
 }
 
 // QueueStatus reports one Kueue LocalQueue available inside the workspace namespace.
@@ -787,6 +817,15 @@ func (w *Workspace) EffectiveNetwork() WorkspaceNetworkSpec {
 		return WorkspaceNetworkSpec{}
 	}
 	return *w.Spec.Network
+}
+
+// EffectiveAgentAccessMode returns the normalized in-namespace agent access mode,
+// defaulting to AgentAccessModeDisabled when omitted.
+func (w *Workspace) EffectiveAgentAccessMode() AgentAccessMode {
+	if w == nil || w.Spec.AgentAccess == nil || w.Spec.AgentAccess.Mode == "" {
+		return AgentAccessModeDisabled
+	}
+	return w.Spec.AgentAccess.Mode
 }
 
 // +kubebuilder:object:root=true

@@ -60,6 +60,20 @@ spec:
                 description: defaults are merged into a Workspace that references
                   this template.
                 properties:
+                  agentAccess:
+                    description: agentAccess presets optional in-namespace agent Kubernetes
+                      access defaults.
+                    properties:
+                      mode:
+                        description: |-
+                          mode selects the highest in-namespace agent access tier provisioned in this
+                          Workspace: Disabled (default), ReadOnly, or Runner.
+                        enum:
+                        - Disabled
+                        - ReadOnly
+                        - Runner
+                        type: string
+                    type: object
                   compute:
                     description: compute presets Kueue three-tier queue, InstanceType
                       policy, and execution time defaults.

@@ -100,6 +100,7 @@
 {{- $roles := list
   (dict "suffix" (printf "integration-%s-edit" $spec.name) "aggLabel" "workspace.scclabs.dev/aggregate-to-edit" "rules" $spec.editRules)
   (dict "suffix" (printf "integration-%s-view" $spec.name) "aggLabel" "workspace.scclabs.dev/aggregate-to-view" "rules" $spec.viewRules)
+  (dict "suffix" (printf "integration-%s-agent-view" $spec.name) "aggLabel" "workspace.scclabs.dev/aggregate-to-agent-runner" "rules" $spec.viewRules)
 }}
 {{- if $extEnabled }}
 {{-   $roles = append $roles (dict "suffix" (printf "integration-%s-runner" $spec.name) "aggLabel" "workspace.scclabs.dev/aggregate-to-external-runner" "rules" $spec.runnerRules) }}

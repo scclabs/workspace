@@ -249,6 +249,16 @@ spec:
           variables.oldPodTemplate.spec.tolerations.exists(ot, ot == t))))
     message: "workspace.scclabs.dev/* pool tolerations are platform-managed and forbidden in Workspace namespaces"
     reason: Forbidden
+  - expression: >-
+      !has(variables.podTemplate.spec) || (
+        (!has(variables.podTemplate.spec.serviceAccountName) ||
+         !(variables.podTemplate.spec.serviceAccountName in ['ws-agent-view', 'ws-agent-runner'])) &&
+        (!has(variables.podTemplate.spec.volumes) ||
+         variables.podTemplate.spec.volumes.all(v,
+           !has(v.persistentVolumeClaim) || !has(v.persistentVolumeClaim.claimName) ||
+           (!v.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !v.persistentVolumeClaim.claimName.endsWith('-docker')))))
+    message: "Workload podTemplate cannot reference reserved agent ServiceAccounts (ws-agent-view, ws-agent-runner) or managed *-rootdisk/*-docker PVCs"
+    reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $helperPolicyName "bindingSuffix" "job-helper-policy-binding" "legacySuffix" "job-helper-policy-legacy-binding" "actions" $tenantActions) }}
 {{- if or $jobset $kubeflow $ray $lws $agents }}

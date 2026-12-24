@@ -84,6 +84,10 @@ const (
 	ciliumPodNamespaceKey           = "k8s:io.kubernetes.pod.namespace"
 	keySelectorKey                  = "key"
 	keySelectorOperator             = "operator"
+	keyEndpointSelector             = "endpointSelector"
+	keyEgress                       = "egress"
+	keyMatchExpressions             = "matchExpressions"
+	keyValues                       = "values"
 )
 
 func ownerLabels(kind string) map[string]string {
@@ -595,6 +599,10 @@ func buildCiliumIngressRules(
 	}
 }
 
+func boolArgOrFalse(args []bool) bool {
+	return len(args) > 0 && args[0]
+}
+
 func buildCiliumNetworkPolicyWithProfiles(
 	net v1.WorkspaceNetworkSpec,
 	cfg *platform.Config,
@@ -603,7 +611,9 @@ func buildCiliumNetworkPolicyWithProfiles(
 	wsName string,
 	portlessProfileCIDRs []string,
 	portScoped []profilePortCIDR,
+	deferKubeAPIDeny ...bool,
 ) *unstructured.Unstructured {
+	deferKubeAPIDenyToAgentPolicy := boolArgOrFalse(deferKubeAPIDeny)
 	if cfg == nil {
 		cfg = &platform.Config{}
 	}
@@ -666,7 +676,7 @@ func buildCiliumNetworkPolicyWithProfiles(
 		egress = append(egress, buildCiliumIngressEgressRules(cfg)...)
 	}
 
-	egressDeny := buildCiliumEgressDeny(net, cfg, ns, isolateEastWest, allowedNS, allowFQDNs, portlessProfileCIDRs, portScoped)
+	egressDeny := buildCiliumEgressDeny(net, cfg, ns, isolateEastWest, allowedNS, allowFQDNs, portlessProfileCIDRs, portScoped, deferKubeAPIDenyToAgentPolicy)
 
 	switch mode {
 	case v1.EgressModeAllowlist:
@@ -723,8 +733,8 @@ func buildCiliumNetworkPolicyWithProfiles(
 	}
 
 	spec := map[string]any{
-		"endpointSelector": map[string]any{},
-		"egress":           egress,
+		keyEndpointSelector: map[string]any{},
+		keyEgress:           egress,
 	}
 	if isolateEastWest {
 		spec["ingress"] = buildCiliumIngressRules(net, cfg, ns, wsName)
@@ -893,6 +903,105 @@ func networkPolicyNodeAccessRule(cfg *platform.Config, allowKubeAPIServer bool) 
 		return nil
 	}
 	return &networkingv1.NetworkPolicyEgressRule{To: nodePeers, Ports: nodePorts}
+}
+
+// buildAgentKubeAPICiliumPolicy constructs a companion CiliumNetworkPolicy with
+// two scoped specs: Pods stamped by PodMutator with security.workspace.scclabs.dev/agent-kubeapi=true
+// are permitted to reach kube-apiserver TCP 443/6443, while all other Pods in the
+// namespace remain explicitly egressDenied on kube-apiserver TCP 443/6443.
+func buildAgentKubeAPICiliumPolicy(ns string, labels map[string]string) *unstructured.Unstructured {
+	kubeAPIPorts := []any{map[string]any{
+		keyPorts: []any{
+			map[string]any{keyPort: "443", keyProtocol: protoTCP},
+			map[string]any{keyPort: "6443", keyProtocol: protoTCP},
+		},
+	}}
+	u := &unstructured.Unstructured{Object: map[string]any{
+		naming.KeyMetadata: map[string]any{
+			naming.KeyName:      naming.NamespaceAgentKubeAPICNPName,
+			naming.KeyNamespace: ns,
+		},
+		"specs": []any{
+			map[string]any{
+				keyEndpointSelector: map[string]any{
+					keyMatchLabels: map[string]any{
+						"k8s:" + naming.LabelAgentKubeAPIAccess: valueTrue,
+					},
+				},
+				keyEgress: []any{
+					map[string]any{
+						keyToEntities: []any{entityKubeAPIServer},
+						keyToPorts:    kubeAPIPorts,
+					},
+				},
+			},
+			map[string]any{
+				keyEndpointSelector: map[string]any{
+					keyMatchExpressions: []any{
+						map[string]any{
+							keySelectorKey:      "k8s:" + naming.LabelAgentKubeAPIAccess,
+							keySelectorOperator: string(metav1.LabelSelectorOpNotIn),
+							keyValues:           []any{valueTrue},
+						},
+					},
+				},
+				"egressDeny": []any{
+					map[string]any{
+						keyToEntities: []any{entityKubeAPIServer},
+						keyToPorts:    kubeAPIPorts,
+					},
+				},
+			},
+		},
+	}}
+	u.SetGroupVersionKind(cilium.NetworkPolicyGVK)
+	u.SetLabels(labels)
+	return u
+}
+
+// buildAgentKubeAPINetworkPolicy constructs a companion native NetworkPolicy opening
+// kube-apiserver TCP 443/6443 to NodeIPCIDRs strictly for Pods stamped with
+// security.workspace.scclabs.dev/agent-kubeapi=true on non-Cilium clusters.
+func buildAgentKubeAPINetworkPolicy(cfg *platform.Config, ns string, labels map[string]string) *networkingv1.NetworkPolicy {
+	if cfg == nil {
+		return nil
+	}
+	cidrs := cfg.NodeIPCIDRs()
+	if len(cidrs) == 0 {
+		return nil
+	}
+	peers := make([]networkingv1.NetworkPolicyPeer, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		peers = append(peers, networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
+		})
+	}
+	tcp := corev1.ProtocolTCP
+	apiPort := intstr.FromInt32(6443)
+	httpsPort := intstr.FromInt32(443)
+	return &networkingv1.NetworkPolicy{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      naming.NamespaceAgentKubeAPINPName,
+			Namespace: ns,
+			Labels:    labels,
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{
+				MatchLabels: map[string]string{naming.LabelAgentKubeAPIAccess: valueTrue},
+			},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			Egress: []networkingv1.NetworkPolicyEgressRule{
+				{
+					To: peers,
+					Ports: []networkingv1.NetworkPolicyPort{
+						{Protocol: &tcp, Port: &apiPort},
+						{Protocol: &tcp, Port: &httpsPort},
+					},
+				},
+			},
+		},
+	}
 }
 
 func toCIDRRule(cidr string, except []string) map[string]any {
@@ -1129,6 +1238,7 @@ func buildCiliumEgressDeny(
 	allowFQDNs []any,
 	portlessProfileCIDRs []string,
 	portScoped []profilePortCIDR,
+	deferKubeAPIDenyToAgentPolicy bool,
 ) []any {
 	if cfg == nil {
 		cfg = &platform.Config{}
@@ -1142,7 +1252,7 @@ func buildCiliumEgressDeny(
 	out = appendCiliumPortScopedComplements(out, net, cfg, mode, portScopedTargets, portlessExcept, fullPortIntranet)
 	out = appendCiliumExplicitAndNodePortDenies(out, net, cfg, coveredWithoutExcept)
 	out = appendCiliumModeDenies(
-		out, net, cfg, ns, mode, isolateEastWest, allowedNS, allowFQDNs, allCarvedExcept, coveredWithoutExcept,
+		out, net, cfg, ns, mode, isolateEastWest, allowedNS, allowFQDNs, allCarvedExcept, coveredWithoutExcept, deferKubeAPIDenyToAgentPolicy,
 	)
 	return out
 }
@@ -1352,11 +1462,12 @@ func appendCiliumModeDenies(
 	allowFQDNs []any,
 	allCarvedExcept []netip.Prefix,
 	coveredWithoutExcept map[string]bool,
+	deferKubeAPIDenyToAgentPolicy bool,
 ) []any {
 	// Explicitly enforce DenyAll, CIDR-only Allowlist, kube-apiserver, and cross-namespace
 	// isolation via egressDeny so additive foreign NetworkPolicies in the same namespace
 	// (e.g. workload controller NetworkPolicies) can never widen Workspace egress policy.
-	if !effectiveAllowKubeAPIServer(net, cfg) {
+	if !effectiveAllowKubeAPIServer(net, cfg) && !deferKubeAPIDenyToAgentPolicy {
 		out = append(out, map[string]any{
 			keyToEntities: []any{entityKubeAPIServer},
 			keyToPorts: []any{map[string]any{
@@ -1424,7 +1535,7 @@ func appendCiliumCrossNamespaceDeny(out []any, keepNamespaces []string) []any {
 			// Require Exists alongside NotIn so Cilium only denies Kubernetes Pod endpoints
 			// in other namespaces and never matches non-pod identities (reserved:host,
 			// NodeLocalDNS 169.254.25.10/32, or reserved:world / toFQDNs).
-			"matchExpressions": []any{
+			keyMatchExpressions: []any{
 				map[string]any{
 					keySelectorKey:      ciliumPodNamespaceKey,
 					keySelectorOperator: string(metav1.LabelSelectorOpExists),
@@ -1432,7 +1543,7 @@ func appendCiliumCrossNamespaceDeny(out []any, keepNamespaces []string) []any {
 				map[string]any{
 					keySelectorKey:      ciliumPodNamespaceKey,
 					keySelectorOperator: string(metav1.LabelSelectorOpNotIn),
-					"values":            vals,
+					keyValues:           vals,
 				},
 			},
 		}},

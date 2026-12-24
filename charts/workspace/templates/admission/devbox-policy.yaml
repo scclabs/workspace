@@ -329,6 +329,12 @@ spec:
         !(has(ef.prefix) && ef.prefix != '' && [{{ $forbiddenAccelEnvsCEL }}].exists(k, k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND')))))
     message: "DevBox spec cannot set hostNetwork/hostPID/hostIPC/hostUsers=false, nodeName, unsafe runtimeClassName/securityContext/podSecurityContext, hostPort, forbidden accelerator env vars, or reserved Secret refs"
     reason: Forbidden
+  - expression: >-
+      !has(dyn(object.spec).kubernetesAccess) ||
+      !has(dyn(object.spec).kubernetesAccess.serviceAccountName) ||
+      dyn(object.spec).kubernetesAccess.serviceAccountName in ['', 'ws-agent-view', 'ws-agent-runner']
+    message: "DevBox spec.kubernetesAccess.serviceAccountName may only reference managed Workspace agent ServiceAccounts (ws-agent-view or ws-agent-runner)"
+    reason: Forbidden
   # Guard DevBox NRI annotations (docker/resview always under devbox integration;
   # overlay.nri.scclabs.dev/* when integrations.overlayNRI.enabled=true).
   # BUG-17: On UPDATE allow unchanged existing NRI annotations already present on oldObject.
