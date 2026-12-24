@@ -106,6 +106,9 @@ platform:
     ##   defaults.instanceTypeLabel: ""
     ##   rbac.memberRoles: false
     ##   access.gateway.create: false
+    ##   kubernetesAccess.enabled: true
+    ##   kubernetesAccess.allowedServiceAccounts: [ws-agent-view, ws-agent-runner]
+    ##   kubernetesAccess.saRequiredLabel: "workspace.scclabs.dev/pod-mountable-sa=true"
     ##
     ## Companion Training Helm values (avoid overlapping 0.0.0.0/0 NetworkPolicy
     ## unioning with Workspace CiliumNetworkPolicy):

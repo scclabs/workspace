@@ -76,6 +76,23 @@ spec:
                   admission policies, and every PodSecurity level it does not declare itself —
                   so it cannot end up without an enforce level. Immutable once set.
                 type: boolean
+              agentAccess:
+                description: |-
+                  agentAccess optionally provisions scoped in-namespace ServiceAccounts
+                  (ws-agent-view / ws-agent-runner), RoleBindings, and per-Pod kube-apiserver
+                  network access for interactive agent workloads inside this Workspace.
+                  Defaults to Disabled when omitted.
+                properties:
+                  mode:
+                    description: |-
+                      mode selects the highest in-namespace agent access tier provisioned in this
+                      Workspace: Disabled (default), ReadOnly, or Runner.
+                    enum:
+                    - Disabled
+                    - ReadOnly
+                    - Runner
+                    type: string
+                type: object
               compute:
                 description: |-
                   compute optionally configures Kueue three-tier queues: reserved, ondemand, and spot.

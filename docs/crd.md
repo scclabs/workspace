@@ -224,6 +224,9 @@ spec:
     freezeAccessOnExpiry: true      # 到期后无损冻结托管 Tier 2 RoleBinding，延期后自动恢复
     gracePeriodAfterExpiry: 24h     # 到期后宽限期（≥1h）
 
+  agentAccess:                      # 可选；向租户 Namespace 按需注入内置 Agent ServiceAccount 与每 Pod 网络放通
+    mode: Disabled                  # Disabled（默认）| ReadOnly（ws-agent-view -> workspace-view）| Runner（额外提供 ws-agent-runner -> workspace-agent-runner，含防爆破 VAP 与 APF 限流）
+
   deletionProtection: true          # 可选；防删锁，Tier 1 可开启但不可关闭/移除
   deletionPolicy: Retain            # Retain（默认）| Delete
 ```

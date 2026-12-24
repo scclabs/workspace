@@ -936,7 +936,7 @@ Unified reserved Secret name suffixes protected across secret-policy, tenant-pol
 devbox-policy, and webhook security guards (SEC-14).
 */}}
 {{- define "workspace.reservedSecretSuffixesCEL" -}}
-{{- $items := list "-webhook-server-cert" "-metrics-server-cert" "-hostkey" "-credentials" -}}
+{{- $items := list "-webhook-server-cert" "-metrics-server-cert" "-hostkey" "-credentials" "-registry" -}}
 {{- include "workspace.celStringList" (dict "items" $items "field" "reservedSecretSuffixes") -}}
 {{- end }}
 

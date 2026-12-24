@@ -118,6 +118,7 @@ type workloadMutationContext struct {
 	valOpts                 tenantPodValidateOpts
 	cfg                     *platform.Config
 	topRDMA                 bool
+	agentOwnerPod           string
 	ops                     []jsonpatch.JsonPatchOperation
 }
 
@@ -131,6 +132,9 @@ type tenantPodValidateOpts struct {
 	kueueEnabled         bool
 	allowPoolTolerations bool
 	existingPoolTols     []corev1.Toleration
+	// isAgentRunner is true when the admission caller is the namespace's managed
+	// ws-agent-runner ServiceAccount.
+	isAgentRunner bool
 	// allowedPriorityClasses optionally restricts tenant Pod PriorityClasses to a
 	// Workspace-configured subset of the four platform PriorityClasses.
 	allowedPriorityClasses []string
@@ -301,6 +305,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		m.isVerifiedTrustedReplicaSet(ctx, nsName, req.UserInfo.Username, &env)
 	allowedController := isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg)
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
+	agentRunner, agentOwnerPod := stampWorkloadAgentOwner(req, &env, cronMeta, nsName, trusted)
 
 	protectedExistingMarker, denyMsg, reason := m.validateIncomingWorkload(
 		req, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, allowedController, isKueueCaller, cfg,
@@ -311,7 +316,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	hasParent := hasParentWorkloadOwner(env.Metadata.OwnerReferences)
 	effectiveQueue, injectQueueDefaults, qErr := m.prepareTopLevelQueue(
-		req, &env, oldEnv, templates, cronMeta, oldCronMeta, nsInfo, hasParent, trusted, isKueueCaller, cfg,
+		req, &env, oldEnv, templates, cronMeta, oldCronMeta, nsInfo, hasParent, trusted, isKueueCaller, agentRunner, cfg,
 	)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonMaxExecTime)
@@ -319,7 +324,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	m.inheritTrainJobParentMetadata(ctx, &env, nsName, allowedController, cfg)
 
-	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, nsInfo, allowedController, isKueueCaller, cfg)
+	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, nsInfo, allowedController, isKueueCaller, agentRunner, cfg)
 	wctx := &workloadMutationContext{
 		operation:               req.Operation,
 		namespace:               nsName,
@@ -339,6 +344,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		injectQueueDefaults:     injectQueueDefaults,
 		valOpts:                 valOpts,
 		cfg:                     cfg,
+		agentOwnerPod:           agentOwnerPod,
 	}
 
 	_, anyRDMA, err := m.applyWorkloadInstanceType(ctx, wctx)
@@ -425,6 +431,11 @@ func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admiss
 	// quotas on platform-owned trusted-workload or helper controllers.
 	if denyMsg := m.checkScaleTargetProtected(parent, gvk.Kind, cfg); denyMsg != "" {
 		return admission.Denied(denyMsg), reasonSecurityGuard
+	}
+	if isAgentRunnerCaller(req.UserInfo.Username, nsName) {
+		if denyMsg := checkAgentScaleGuard(parent, scale.Spec.Replicas, callerPodNameFromUserExtra(req.UserInfo.Extra), cfg); denyMsg != "" {
+			return admission.Denied(denyMsg), reasonSecurityGuard
+		}
 	}
 	if scale.Spec.Replicas == 0 || scale.Spec.Replicas >= 2 {
 		return admission.Allowed("scale replicas allowed"), reasonOK
@@ -689,12 +700,13 @@ func (m *WorkloadMutator) buildWorkloadValidateOpts(
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
 	nsInfo *admissionNamespaceInfo,
-	allowedController, isKueueCaller bool,
+	allowedController, isKueueCaller, isAgentRunner bool,
 	cfg *platform.Config,
 ) tenantPodValidateOpts {
 	valOpts := tenantPodValidateOpts{
 		kueueEnabled:         m.KueueEnabled,
 		allowPoolTolerations: m.KueueEnabled && (isKueueCaller || (allowedController && hasKueueSuspendedParent(env.Metadata.OwnerReferences))),
+		isAgentRunner:        isAgentRunner,
 	}
 	if nsInfo != nil && len(nsInfo.allowedPriorityClasses) > 0 {
 		valOpts.allowedPriorityClasses = nsInfo.allowedPriorityClasses
@@ -715,13 +727,17 @@ func (m *WorkloadMutator) prepareTopLevelQueue(
 	templates []extractedTemplate,
 	cronMeta, oldCronMeta *cronJobMetaState,
 	nsInfo *admissionNamespaceInfo,
-	hasParent, trusted, isKueueCaller bool,
+	hasParent, trusted, isKueueCaller, agentRunner bool,
 	cfg *platform.Config,
 ) (string, bool, error) {
 	if !m.KueueEnabled || nsInfo == nil || !nsInfo.queueManaged || hasParent || isTemplateOnlyKind(env.Kind) {
 		return "", false, nil
 	}
-	if err := m.maybeInjectTopLevelQueue(env, templates, cronMeta, nsInfo.defaultQueue, hasParent, trusted, cfg); err != nil {
+	defaultQ := nsInfo.defaultQueue
+	if agentRunner {
+		defaultQ = nsInfo.agentDefaultQueue()
+	}
+	if err := m.maybeInjectTopLevelQueue(env, templates, cronMeta, defaultQ, hasParent, trusted, cfg); err != nil {
 		return "", false, err
 	}
 	effectiveQueue := workloadEffectiveQueueEnv(env, cronMeta)
@@ -1695,6 +1711,12 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	if applyServingQueueLabels(wctx, &tmplLabels, ensureLabelsWritable, ensureSpecSnap) {
 		queueAligned = true
 	}
+	if wctx.agentOwnerPod != "" && tmplLabels[naming.LabelAgentOwnerPod] != wctx.agentOwnerPod {
+		ensureLabelsWritable()
+		ensureSpecSnap()
+		tmplLabels[naming.LabelAgentOwnerPod] = wctx.agentOwnerPod
+		queueAligned = true
+	}
 
 	itName := resolveTemplateInstanceType(tmplLabels, topLabels, wctx.defaultIT)
 	if itName == "" {
@@ -1817,7 +1839,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
 	}
 
 	beforeLen := len(wctx.ops)
-	if labelChanged || annChanged {
+	if labelChanged || annChanged || queueAligned {
 		diffTemplateMetadata(&wctx.ops, entry.jsonPtr, entry.hasMetadata, origLabels, *tmplLabels, origAnns, *tmplAnns)
 	}
 	if specChanged || queueAligned {
@@ -1926,6 +1948,18 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	if ps.NodeName != "" {
 		return fmt.Errorf("spec.nodeName cannot be set directly in Workspace namespaces")
 	}
+	saName := strings.TrimSpace(ps.ServiceAccountName)
+	if naming.IsManagedAgentSAName(saName) {
+		return fmt.Errorf("spec.serviceAccountName %q is reserved for trusted platform controllers", saName)
+	}
+	if opts.isAgentRunner {
+		if saName != "" && saName != "default" {
+			return fmt.Errorf("ws-agent-runner workloads may only use the default ServiceAccount, not %q", saName)
+		}
+		if ps.AutomountServiceAccountToken != nil && *ps.AutomountServiceAccountToken {
+			return fmt.Errorf("ws-agent-runner workloads cannot set automountServiceAccountToken=true")
+		}
+	}
 	if ps.RuntimeClassName != nil && !isAllowedRuntimeClass(*ps.RuntimeClassName, cfg) {
 		return fmt.Errorf("runtimeClassName %q is not allowed in Workspace namespaces", *ps.RuntimeClassName)
 	}
@@ -1938,7 +1972,7 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	if err := validateTenantPodSecurityContext(ps.SecurityContext); err != nil {
 		return err
 	}
-	if err := validateTenantVolumes(ps.Volumes); err != nil {
+	if err := validateTenantVolumesWithOpts(ps.Volumes, opts.isAgentRunner); err != nil {
 		return err
 	}
 	for i := range ps.InitContainers {
@@ -2064,10 +2098,24 @@ func collectExistingPoolTolerationsEnv(oldEnv *workloadEnvelope, oldTemplates []
 }
 
 func validateTenantVolumes(volumes []corev1.Volume) error {
+	return validateTenantVolumesWithOpts(volumes, false)
+}
+
+func validateTenantVolumesWithOpts(volumes []corev1.Volume, forbidSAToken bool) error {
 	for i := range volumes {
 		v := &volumes[i]
 		if !isAllowedVolume(v) {
 			return fmt.Errorf("volume %q uses a forbidden volume source in Workspace namespaces", v.Name)
+		}
+		if v.PersistentVolumeClaim != nil && isReservedTenantPVCName(strings.TrimSpace(v.PersistentVolumeClaim.ClaimName)) {
+			return fmt.Errorf("volume %q: mounting reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, v.PersistentVolumeClaim.ClaimName)
+		}
+		if forbidSAToken && v.Projected != nil {
+			for j := range v.Projected.Sources {
+				if v.Projected.Sources[j].ServiceAccountToken != nil {
+					return fmt.Errorf("volume %q: ws-agent-runner workloads cannot mount projected serviceAccountToken volumes", v.Name)
+				}
+			}
 		}
 		if v.EmptyDir != nil && v.EmptyDir.Medium == corev1.StorageMediumMemory {
 			if v.EmptyDir.SizeLimit == nil || v.EmptyDir.SizeLimit.Sign() <= 0 {
@@ -2076,6 +2124,65 @@ func validateTenantVolumes(volumes []corev1.Volume) error {
 		}
 	}
 	return nil
+}
+
+const agentMaxReplicas int32 = 5
+
+func stampWorkloadAgentOwner(
+	req admission.Request,
+	env *workloadEnvelope,
+	cronMeta *cronJobMetaState,
+	nsName string,
+	trusted bool,
+) (bool, string) {
+	agentRunner := !trusted && isAgentRunnerCaller(req.UserInfo.Username, nsName)
+	if !agentRunner || req.Operation != admissionv1.Create {
+		return agentRunner, ""
+	}
+	agentOwnerPod := callerPodNameFromUserExtra(req.UserInfo.Extra)
+	if agentOwnerPod == "" {
+		return agentRunner, ""
+	}
+	if env.Metadata.Labels == nil {
+		env.Metadata.Labels = map[string]string{}
+	}
+	env.Metadata.Labels[naming.LabelAgentOwnerPod] = agentOwnerPod
+	if cronMeta != nil {
+		if cronMeta.labels == nil {
+			cronMeta.labels = map[string]string{}
+		}
+		cronMeta.labels[naming.LabelAgentOwnerPod] = agentOwnerPod
+	}
+	return agentRunner, agentOwnerPod
+}
+
+func checkAgentScaleGuard(parent *unstructured.Unstructured, replicas int32, callerPod string, cfg *platform.Config) string {
+	labels := parent.GetLabels()
+	if managedBy := labels[naming.LabelManagedBy]; managedBy != "" && isProtectedManagedBy(managedBy, cfg) {
+		return fmt.Sprintf("ws-agent-runner cannot scale platform-managed workload (managed-by=%s)", managedBy)
+	}
+	if callerPod != "" && labels[naming.LabelAgentOwnerPod] != callerPod {
+		return fmt.Sprintf("ws-agent-runner pod %q may only scale workloads carrying %s=%s", callerPod, naming.LabelAgentOwnerPod, callerPod)
+	}
+	if replicas > agentMaxReplicas {
+		return fmt.Sprintf("ws-agent-runner scale replicas %d exceeds maximum allowed (%d)", replicas, agentMaxReplicas)
+	}
+	return ""
+}
+
+func isProtectedManagedBy(val string, cfg *platform.Config) bool {
+	if val == naming.ManagedBy {
+		return true
+	}
+	if cfg == nil {
+		return false
+	}
+	for _, raw := range cfg.Security.ProtectedManagedBy {
+		if strings.TrimSpace(raw) == val {
+			return true
+		}
+	}
+	return false
 }
 
 func validateTenantEphemeralContainers(containers []corev1.EphemeralContainer, cfg *platform.Config) error {

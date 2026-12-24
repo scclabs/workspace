@@ -222,7 +222,7 @@ type WorkspaceReconciler struct {
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=referencegrants,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=clusterqueues;localqueues,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=workspace-admin;workspace-edit;workspace-view;workspace-external-runner,verbs=bind
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=workspace-admin;workspace-edit;workspace-view;workspace-external-runner;workspace-agent-runner,verbs=bind
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
@@ -507,11 +507,12 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			ProtectedMeta: protectedMetaPrefixes,
 		}),
 		network: hashStageInput(struct {
-			Net        v1.WorkspaceNetworkSpec
-			Adopt      bool
-			EnforceSec *bool
-			CfgHash    uint64
-		}{netSpec, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, netHash}),
+			Net         v1.WorkspaceNetworkSpec
+			Adopt       bool
+			EnforceSec  *bool
+			AgentAccess v1.AgentAccessMode
+			CfgHash     uint64
+		}{netSpec, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, ws.EffectiveAgentAccessMode(), netHash}),
 		quota: hashStageInput(struct {
 			Quota        *v1.WorkspaceQuota
 			StoragePools []string
@@ -535,8 +536,9 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			SharedHash uint64
 		}{ws.Spec.SyncSharedResources, ws.Spec.AdoptExistingNamespace, sharedHash}),
 		identity: hashStageInput(struct {
-			Adopt bool
-		}{ws.Spec.AdoptExistingNamespace}),
+			Adopt       bool
+			AgentAccess v1.AgentAccessMode
+		}{ws.Spec.AdoptExistingNamespace, ws.EffectiveAgentAccessMode()}),
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -280,7 +281,8 @@ func isReservedPlatformSecretName(name string, cfg *platform.Config) bool {
 	if strings.HasSuffix(name, "-webhook-server-cert") ||
 		strings.HasSuffix(name, "-metrics-server-cert") ||
 		strings.HasSuffix(name, "-hostkey") ||
-		strings.HasSuffix(name, "-credentials") {
+		strings.HasSuffix(name, "-credentials") ||
+		strings.HasSuffix(name, "-registry") {
 		return true
 	}
 	if cfg != nil {
@@ -896,10 +898,39 @@ func isReservedImagePullSecretName(name string, cfg *platform.Config) bool {
 	if strings.HasSuffix(name, "-webhook-server-cert") ||
 		strings.HasSuffix(name, "-metrics-server-cert") ||
 		strings.HasSuffix(name, "-hostkey") ||
-		strings.HasSuffix(name, "-credentials") {
+		strings.HasSuffix(name, "-credentials") ||
+		strings.HasSuffix(name, "-registry") {
 		return true
 	}
 	return isReservedSecretPrefix(name, cfg)
+}
+
+func isAgentRunnerCaller(username, namespace string) bool {
+	ns, sa, ok := naming.AgentSAFromUsername(username)
+	return ok && sa == naming.ServiceAccountAgentRunner && (namespace == "" || ns == namespace)
+}
+
+func callerPodNameFromUserExtra(extra map[string]authenticationv1.ExtraValue) string {
+	vals := extra["authentication.kubernetes.io/pod-name"]
+	if len(vals) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(vals[0])
+}
+
+func agentSAAllowedForMode(saName string, mode v1.AgentAccessMode) bool {
+	switch saName {
+	case naming.ServiceAccountAgentView:
+		return mode == v1.AgentAccessModeReadOnly || mode == v1.AgentAccessModeRunner
+	case naming.ServiceAccountAgentRunner:
+		return mode == v1.AgentAccessModeRunner
+	default:
+		return false
+	}
+}
+
+func isReservedTenantPVCName(name string) bool {
+	return strings.HasSuffix(name, "-rootdisk") || strings.HasSuffix(name, "-docker")
 }
 
 func (v *secretEnvValidator) checkImagePullSecrets(pullSecrets []corev1.LocalObjectReference) error {

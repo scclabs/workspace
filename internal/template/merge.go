@@ -30,6 +30,7 @@ func Merge(spec v1.WorkspaceSpec, defaults *v1.WorkspaceTemplateDefaults) v1.Wor
 	out.DeletionProtection = ptrOr(out.DeletionProtection, def.DeletionProtection)
 	out.Lifecycle = mergeLifecycle(out.Lifecycle, def.Lifecycle)
 	out.Registry = mergeRegistry(out.Registry, def.Registry)
+	out.AgentAccess = mergeAgentAccess(out.AgentAccess, def.AgentAccess)
 	return out
 }
 
@@ -261,6 +262,19 @@ func mergeLifecycle(dst, def *v1.WorkspaceLifecycleSpec) *v1.WorkspaceLifecycleS
 	}
 	dst.FreezeAccessOnExpiry = ptrOr(dst.FreezeAccessOnExpiry, def.FreezeAccessOnExpiry)
 	dst.GracePeriodAfterExpiry = ptrOr(dst.GracePeriodAfterExpiry, def.GracePeriodAfterExpiry)
+	return dst
+}
+
+func mergeAgentAccess(dst, def *v1.WorkspaceAgentAccessSpec) *v1.WorkspaceAgentAccessSpec {
+	if def == nil {
+		return dst
+	}
+	if dst == nil {
+		return def
+	}
+	if dst.Mode == "" {
+		dst.Mode = def.Mode
+	}
 	return dst
 }
 

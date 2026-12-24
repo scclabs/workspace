@@ -284,7 +284,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
 	}
 
-	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, trusted, m.KueueEnabled, nsInfo.allowedPriorityClasses, cfg); denyMsg != "" {
+	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, nsName, trusted, m.KueueEnabled, nsInfo.allowedPriorityClasses, cfg); denyMsg != "" {
 		return admission.Denied(denyMsg), reason
 	}
 	if !trusted {
@@ -298,17 +298,16 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 
 	origSnap := snapshotPod(pod)
 	changed := applyTenantPodBaseline(pod, trusted, cfg, m.EnabledIntegrations)
-	if applyEgressProxyEnv(pod, nsInfo.egressProxyProfile, cfg) {
-		changed = true
+	agentRunner, agentChanged, agentDeny := applyPodAgentAccessLabels(req, pod, nsName, nsInfo, trusted)
+	if agentDeny != "" {
+		return admission.Denied(agentDeny), reasonSecurityGuard
 	}
-	if len(cfg.Storage.CSIConfigMasks) > 0 {
-		csiChanged, csiErr := maskCSIConfigMountsWithKey(ctx, m.Client, catReader, nsName, pod, cfg.Storage.CSIConfigMasks, cfg.CSIRulesFingerprint(), &m.pvcCache)
-		if csiErr != nil {
-			return admission.Denied(csiErr.Error()), reasonSecurityGuard
-		}
-		if csiChanged {
-			changed = true
-		}
+	csiChanged, csiErr := m.applyPodEgressAndCSIMasks(ctx, catReader, nsName, pod, nsInfo, cfg)
+	if csiErr != nil {
+		return admission.Denied(csiErr.Error()), reasonSecurityGuard
+	}
+	if agentChanged || csiChanged {
+		changed = true
 	}
 
 	devBoxRef := devBoxControllerOwnerRef(pod.OwnerReferences, cfg, m.EnabledIntegrations)
@@ -318,7 +317,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 	}
 
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
-	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, trusted, isKueueCaller, devBoxOwned)
+	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, trusted, isKueueCaller, devBoxOwned, agentRunner)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonQueuePolicy)
 	}
@@ -570,6 +569,63 @@ func appendEphemeralSecCtxPatch(
 	}
 }
 
+func (m *PodMutator) applyPodEgressAndCSIMasks(
+	ctx context.Context,
+	catReader client.Reader,
+	nsName string,
+	pod *corev1.Pod,
+	nsInfo *admissionNamespaceInfo,
+	cfg *platform.Config,
+) (bool, error) {
+	changed := applyEgressProxyEnv(pod, nsInfo.egressProxyProfile, cfg)
+	if len(cfg.Storage.CSIConfigMasks) > 0 {
+		csiChanged, csiErr := maskCSIConfigMountsWithKey(ctx, m.Client, catReader, nsName, pod, cfg.Storage.CSIConfigMasks, cfg.CSIRulesFingerprint(), &m.pvcCache)
+		if csiErr != nil {
+			return false, csiErr
+		}
+		if csiChanged {
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+func applyPodAgentAccessLabels(
+	req admission.Request,
+	pod *corev1.Pod,
+	nsName string,
+	nsInfo *admissionNamespaceInfo,
+	trusted bool,
+) (agentRunner, changed bool, denyMsg string) {
+	if trusted && naming.IsManagedAgentSAName(pod.Spec.ServiceAccountName) {
+		if nsInfo.hasWorkspaceCR && !agentSAAllowedForMode(pod.Spec.ServiceAccountName, nsInfo.agentAccessMode) {
+			return false, false, fmt.Sprintf(
+				"ServiceAccount %q is not permitted under Workspace agentAccess.mode=%q",
+				pod.Spec.ServiceAccountName, nsInfo.effectiveAgentAccessMode(),
+			)
+		}
+		if pod.Labels[naming.LabelAgentKubeAPIAccess] != valueTrue {
+			if pod.Labels == nil {
+				pod.Labels = map[string]string{}
+			}
+			pod.Labels[naming.LabelAgentKubeAPIAccess] = valueTrue
+			changed = true
+		}
+		return false, changed, ""
+	}
+	agentRunner = !trusted && isAgentRunnerCaller(req.UserInfo.Username, nsName)
+	if agentRunner && req.Operation == admissionv1.Create {
+		if callerPod := callerPodNameFromUserExtra(req.UserInfo.Extra); callerPod != "" && pod.Labels[naming.LabelAgentOwnerPod] != callerPod {
+			if pod.Labels == nil {
+				pod.Labels = map[string]string{}
+			}
+			pod.Labels[naming.LabelAgentOwnerPod] = callerPod
+			changed = true
+		}
+	}
+	return agentRunner, changed, ""
+}
+
 func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
 	switch username {
 	case saRSController, saSSController, saDSController:
@@ -583,6 +639,7 @@ func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
 func validateIncomingPod(
 	pod *corev1.Pod,
 	username string,
+	namespace string,
 	trusted bool,
 	kueueEnabled bool,
 	allowedPrios []string,
@@ -598,7 +655,7 @@ func validateIncomingPod(
 		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
 	}
 	for k := range pod.Labels {
-		if k == naming.LabelWorkloadRole {
+		if k == naming.LabelWorkloadRole || strings.HasPrefix(k, "security.workspace.scclabs.dev/") {
 			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
 		}
 		if strings.HasPrefix(k, devBoxMetadataPrefix) {
@@ -630,6 +687,7 @@ func validateIncomingPod(
 		kueueEnabled:           kueueEnabled,
 		allowPoolTolerations:   kueueEnabled && (isKueue || hasKueueSuspendedParent(pod.OwnerReferences)),
 		allowedPriorityClasses: allowedPrios,
+		isAgentRunner:          isAgentRunnerCaller(username, namespace),
 	}
 	if err := validateTenantPodTemplateSpec(&pod.Spec, opts, cfg); err != nil {
 		return err.Error(), reasonSecurityGuard
@@ -1882,6 +1940,32 @@ type admissionNamespaceInfo struct {
 	// enabledQueues lists the Kueue LocalQueue names enabled on this Workspace
 	// (subset of reserved, ondemand, spot). Empty when no Workspace CR is present.
 	enabledQueues []string
+	// hasWorkspaceCR is true when a backing Workspace CR was resolved for this Namespace.
+	hasWorkspaceCR bool
+	// agentAccessMode holds the effective Workspace.spec.agentAccess.mode.
+	agentAccessMode v1.AgentAccessMode
+}
+
+func (info *admissionNamespaceInfo) effectiveAgentAccessMode() v1.AgentAccessMode {
+	if info == nil || info.agentAccessMode == "" {
+		return v1.AgentAccessModeDisabled
+	}
+	return info.agentAccessMode
+}
+
+// agentDefaultQueue prefers elastic queues (ondemand, then spot) for workloads
+// submitted by ws-agent-runner so automated agent jobs do not drain pre-paid
+// reserved capacity when queue-name is omitted.
+func (info *admissionNamespaceInfo) agentDefaultQueue() string {
+	if info == nil {
+		return ""
+	}
+	for _, preferred := range []string{naming.OndemandQueueName, naming.SpotQueueName} {
+		if slices.Contains(info.enabledQueues, preferred) {
+			return preferred
+		}
+	}
+	return info.defaultQueue
 }
 
 // lookupNamespaceAdmission resolves admission defaults from the target Namespace
@@ -1928,33 +2012,7 @@ func lookupNamespaceAdmission(
 	wsErr := c.Get(ctx, types.NamespacedName{Name: wsName}, ws)
 	switch {
 	case wsErr == nil:
-		effectiveSpec := ws.Spec
-		if effectiveSpec.TemplateRef != nil &&
-			strings.TrimSpace(effectiveSpec.TemplateRef.Name) != "" &&
-			ws.Status.AppliedTemplate == nil &&
-			ws.Annotations[naming.AnnotationTemplateApplied] == "" {
-			tpl := &v1.WorkspaceTemplate{}
-			if tplErr := c.Get(ctx, types.NamespacedName{Name: strings.TrimSpace(effectiveSpec.TemplateRef.Name)}, tpl); tplErr == nil {
-				effectiveSpec = template.Merge(effectiveSpec, &tpl.Spec.Defaults)
-			}
-		}
-		if effectiveSpec.Compute != nil {
-			info.queueManaged = true
-			applyWorkspaceAdmissionConfig(info, effectiveSpec.Compute, ws.Status.LocalQueue, computeCfg)
-		} else {
-			if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
-				info.queueManaged = true
-				info.defaultQueue = q
-			} else if ns.Labels[naming.LabelQueueManaged] == valueTrue || ns.Labels[naming.LabelKueueManaged] == valueTrue {
-				info.queueManaged = true
-			}
-			if info.queueManaged {
-				populateDefaultEnabledQueues(info, computeCfg)
-				if info.defaultQueue != "" && !slices.Contains(info.enabledQueues, info.defaultQueue) {
-					info.enabledQueues = append(info.enabledQueues, info.defaultQueue)
-				}
-			}
-		}
+		applyWorkspaceRecordToAdmissionInfo(ctx, c, ns, ws, info, computeCfg)
 	case apierrors.IsNotFound(wsErr):
 		// When no Workspace CR is present (e.g. standalone webhook-mutate namespaces
 		// or minimal unit tests), honor explicit queue/kueue labels on standalone
@@ -1979,6 +2037,49 @@ func lookupNamespaceAdmission(
 		}
 	}
 	return info, false, nil
+}
+
+func applyWorkspaceRecordToAdmissionInfo(
+	ctx context.Context,
+	c client.Reader,
+	ns *corev1.Namespace,
+	ws *v1.Workspace,
+	info *admissionNamespaceInfo,
+	computeCfg platform.ComputeConfig,
+) {
+	info.hasWorkspaceCR = true
+	effectiveSpec := ws.Spec
+	if effectiveSpec.TemplateRef != nil &&
+		strings.TrimSpace(effectiveSpec.TemplateRef.Name) != "" &&
+		ws.Status.AppliedTemplate == nil &&
+		ws.Annotations[naming.AnnotationTemplateApplied] == "" {
+		tpl := &v1.WorkspaceTemplate{}
+		if tplErr := c.Get(ctx, types.NamespacedName{Name: strings.TrimSpace(effectiveSpec.TemplateRef.Name)}, tpl); tplErr == nil {
+			effectiveSpec = template.Merge(effectiveSpec, &tpl.Spec.Defaults)
+		}
+	}
+	if effectiveSpec.AgentAccess != nil && effectiveSpec.AgentAccess.Mode != "" {
+		info.agentAccessMode = effectiveSpec.AgentAccess.Mode
+	} else {
+		info.agentAccessMode = v1.AgentAccessModeDisabled
+	}
+	if effectiveSpec.Compute != nil {
+		info.queueManaged = true
+		applyWorkspaceAdmissionConfig(info, effectiveSpec.Compute, ws.Status.LocalQueue, computeCfg)
+		return
+	}
+	if q := strings.TrimSpace(ws.Status.LocalQueue); q != "" {
+		info.queueManaged = true
+		info.defaultQueue = q
+	} else if ns.Labels[naming.LabelQueueManaged] == valueTrue || ns.Labels[naming.LabelKueueManaged] == valueTrue {
+		info.queueManaged = true
+	}
+	if info.queueManaged {
+		populateDefaultEnabledQueues(info, computeCfg)
+		if info.defaultQueue != "" && !slices.Contains(info.enabledQueues, info.defaultQueue) {
+			info.enabledQueues = append(info.enabledQueues, info.defaultQueue)
+		}
+	}
 }
 
 func populateDefaultEnabledQueues(info *admissionNamespaceInfo, computeCfg platform.ComputeConfig) {
@@ -2240,14 +2341,18 @@ func alignPodWorkloadPriorityClass(
 func resolveAndValidatePodQueue(
 	mutated *corev1.Pod,
 	nsInfo *admissionNamespaceInfo,
-	hasSuspendedParent, queueGoverned, isKueueCaller bool,
+	hasSuspendedParent, queueGoverned, isKueueCaller, agentRunner bool,
 ) (string, bool, error) {
 	changed := false
 	if !hasSuspendedParent && queueGoverned && mutated.Labels[labelKueueQueueName] == "" {
 		if mutated.Labels == nil {
 			mutated.Labels = map[string]string{}
 		}
-		mutated.Labels[labelKueueQueueName] = nsInfo.defaultQueue
+		defaultQ := nsInfo.defaultQueue
+		if agentRunner {
+			defaultQ = nsInfo.agentDefaultQueue()
+		}
+		mutated.Labels[labelKueueQueueName] = defaultQ
 		changed = true
 	}
 	effectiveQueue := mutated.Labels[labelKueueQueueName]
@@ -2272,13 +2377,14 @@ func (m *PodMutator) applyPodQueueAlignment(
 	trusted bool,
 	isKueueCaller bool,
 	devBoxOwned bool,
+	agentRunner bool,
 ) (bool, error) {
 	if !m.KueueEnabled || !nsInfo.queueManaged {
 		return false, nil
 	}
 	hasSuspendedParent := hasKueueSuspendedParent(mutated.OwnerReferences)
 	queueGoverned := !trusted || devBoxOwned
-	effectiveQueue, changed, err := resolveAndValidatePodQueue(mutated, nsInfo, hasSuspendedParent, queueGoverned, isKueueCaller)
+	effectiveQueue, changed, err := resolveAndValidatePodQueue(mutated, nsInfo, hasSuspendedParent, queueGoverned, isKueueCaller, agentRunner)
 	if err != nil {
 		return false, err
 	}

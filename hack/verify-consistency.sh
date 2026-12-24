@@ -497,6 +497,7 @@ while IFS= read -r key; do
   # Explicitly allow legacy/RBAC-aggregation keys that are intentionally not in pkg/naming/naming.go.
   case "$key" in
     workspace.scclabs.dev/aggregate-to-admin|\
+    workspace.scclabs.dev/aggregate-to-agent-runner|\
     workspace.scclabs.dev/aggregate-to-catalog-viewer|\
     workspace.scclabs.dev/aggregate-to-edit|\
     workspace.scclabs.dev/aggregate-to-external-runner|\

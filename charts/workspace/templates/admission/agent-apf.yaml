@@ -1,0 +1,72 @@
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- $apf := $adm.agentAPF | default dict }}
+{{- if eq (toString $apf.enabled) "true" }}
+{{- $namespaces := $apf.namespaces | default list }}
+{{- if or (not (kindIs "slice" $namespaces)) (eq (len $namespaces) 0) }}
+{{-   fail "admissionPolicy.agentAPF.namespaces must list at least one concrete namespace when admissionPolicy.agentAPF.enabled=true (Kubernetes FlowSchema forbids wildcard serviceAccount.namespace)" }}
+{{- end }}
+{{- $plcName := include "workspace.resourceName" (dict "suffix" "agent-apf" "context" $) }}
+{{- $fsName := include "workspace.resourceName" (dict "suffix" "agent-traffic" "context" $) }}
+{{- /*
+Optional dedicated API Priority and Fairness (APF) isolation for in-namespace
+ws-agent-view and ws-agent-runner ServiceAccounts in listed namespaces.
+Kubernetes FlowSchema forbids wildcard serviceAccount.namespace; namespaces not
+listed here remain isolated per-user by the built-in service-accounts FlowSchema
+(workload-low, distinguisherMethod: ByUser).
+*/}}
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata:
+  name: {{ $plcName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: {{ $apf.nominalConcurrencyShares | default 5 }}
+    lendablePercent: {{ $apf.lendablePercent | default 50 }}
+    limitResponse:
+      type: Queue
+      queuing:
+        queues: {{ $apf.queues | default 16 }}
+        handSize: {{ $apf.handSize | default 2 }}
+        queueLengthLimit: {{ $apf.queueLengthLimit | default 10 }}
+---
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata:
+  name: {{ $fsName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  matchingPrecedence: {{ $apf.matchingPrecedence | default 5000 }}
+  priorityLevelConfiguration:
+    name: {{ $plcName }}
+  distinguisherMethod:
+    type: ByUser
+  rules:
+  - subjects:
+    {{- range $ns := ($namespaces | uniq) }}
+    {{- $validNS := include "workspace.validateDNS1123Label" (dict "value" $ns "field" "admissionPolicy.agentAPF.namespaces[]") }}
+    - kind: ServiceAccount
+      serviceAccount:
+        name: ws-agent-view
+        namespace: {{ $validNS | quote }}
+    - kind: ServiceAccount
+      serviceAccount:
+        name: ws-agent-runner
+        namespace: {{ $validNS | quote }}
+    {{- end }}
+    resourceRules:
+    - apiGroups: ["*"]
+      resources: ["*"]
+      verbs: ["*"]
+      namespaces: ["*"]
+      clusterScope: false
+{{- end }}

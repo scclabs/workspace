@@ -123,7 +123,7 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 		}
 	}
 	if !wctx.trusted {
-		if dErr := validateDevBoxWorkload(ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, wctx.defaultIT, wctx.effectiveQueue, wctx.optionalIT, wctx.valOpts, wctx.cfg); dErr != nil {
+		if dErr := validateDevBoxWorkload(ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, wctx.defaultIT, wctx.effectiveQueue, wctx.optionalIT, wctx.valOpts, wctx.nsInfo, wctx.cfg); dErr != nil {
 			return false, false, dErr
 		}
 	}
@@ -164,30 +164,35 @@ type devBoxPortAuthPayload struct {
 	SecretRef *corev1.LocalObjectReference `json:"secretRef,omitempty"`
 }
 
+type devBoxKubernetesAccessPayload struct {
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+}
+
 type devBoxSpecPayload struct {
-	HostNetwork        bool                          `json:"hostNetwork,omitempty"`
-	HostPID            bool                          `json:"hostPID,omitempty"`
-	HostIPC            bool                          `json:"hostIPC,omitempty"`
-	HostUsers          *bool                         `json:"hostUsers,omitempty"`
-	Privileged         *bool                         `json:"privileged,omitempty"`
-	NodeName           string                        `json:"nodeName,omitempty"`
-	RuntimeClassName   string                        `json:"runtimeClassName,omitempty"`
-	PriorityClassName  string                        `json:"priorityClassName,omitempty"`
-	SecurityContext    json.RawMessage               `json:"securityContext,omitempty"`
-	PodSecurityContext *corev1.PodSecurityContext    `json:"podSecurityContext,omitempty"`
-	Tolerations        []corev1.Toleration           `json:"tolerations,omitempty"`
-	Resources          *corev1.ResourceRequirements  `json:"resources,omitempty"`
-	Env                []corev1.EnvVar               `json:"env,omitempty"`
-	EnvFrom            []corev1.EnvFromSource        `json:"envFrom,omitempty"`
-	Volumes            []corev1.Volume               `json:"volumes,omitempty"`
-	ExtraVolumes       []corev1.Volume               `json:"extraVolumes,omitempty"`
-	ImagePullSecrets   []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
-	Ports              []corev1.ContainerPort        `json:"ports,omitempty"`
-	ExtraPorts         []corev1.ContainerPort        `json:"extraPorts,omitempty"`
-	Access             *devBoxAccessPayload          `json:"access,omitempty"`
-	Hostnames          []string                      `json:"hostnames,omitempty"`
-	Domain             string                        `json:"domain,omitempty"`
-	CustomDomain       string                        `json:"customDomain,omitempty"`
+	HostNetwork        bool                           `json:"hostNetwork,omitempty"`
+	HostPID            bool                           `json:"hostPID,omitempty"`
+	HostIPC            bool                           `json:"hostIPC,omitempty"`
+	HostUsers          *bool                          `json:"hostUsers,omitempty"`
+	Privileged         *bool                          `json:"privileged,omitempty"`
+	NodeName           string                         `json:"nodeName,omitempty"`
+	RuntimeClassName   string                         `json:"runtimeClassName,omitempty"`
+	PriorityClassName  string                         `json:"priorityClassName,omitempty"`
+	SecurityContext    json.RawMessage                `json:"securityContext,omitempty"`
+	PodSecurityContext *corev1.PodSecurityContext     `json:"podSecurityContext,omitempty"`
+	Tolerations        []corev1.Toleration            `json:"tolerations,omitempty"`
+	Resources          *corev1.ResourceRequirements   `json:"resources,omitempty"`
+	Env                []corev1.EnvVar                `json:"env,omitempty"`
+	EnvFrom            []corev1.EnvFromSource         `json:"envFrom,omitempty"`
+	Volumes            []corev1.Volume                `json:"volumes,omitempty"`
+	ExtraVolumes       []corev1.Volume                `json:"extraVolumes,omitempty"`
+	ImagePullSecrets   []corev1.LocalObjectReference  `json:"imagePullSecrets,omitempty"`
+	Ports              []corev1.ContainerPort         `json:"ports,omitempty"`
+	ExtraPorts         []corev1.ContainerPort         `json:"extraPorts,omitempty"`
+	Access             *devBoxAccessPayload           `json:"access,omitempty"`
+	KubernetesAccess   *devBoxKubernetesAccessPayload `json:"kubernetesAccess,omitempty"`
+	Hostnames          []string                       `json:"hostnames,omitempty"`
+	Domain             string                         `json:"domain,omitempty"`
+	CustomDomain       string                         `json:"customDomain,omitempty"`
 }
 
 func isSingleDNSLabel(s string) bool {
@@ -319,6 +324,7 @@ func validateDevBoxWorkload(
 	effectiveQueue string,
 	optionalIT bool,
 	valOpts tenantPodValidateOpts,
+	nsInfo *admissionNamespaceInfo,
 	cfg *platform.Config,
 ) error {
 	if !isNonNullJSON(specRaw) {
@@ -329,6 +335,9 @@ func validateDevBoxWorkload(
 		return fmt.Errorf("decode DevBox spec: %w", err)
 	}
 	if err := validateDevBoxSecurityFields(&spec, specRaw, effectiveQueue, valOpts, cfg); err != nil {
+		return err
+	}
+	if err := validateDevBoxKubernetesAccess(spec.KubernetesAccess, nsInfo); err != nil {
 		return err
 	}
 	for i := range spec.Env {
@@ -383,6 +392,25 @@ func validateDevBoxWorkload(
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func validateDevBoxKubernetesAccess(ka *devBoxKubernetesAccessPayload, nsInfo *admissionNamespaceInfo) error {
+	if ka == nil {
+		return nil
+	}
+	saName := strings.TrimSpace(ka.ServiceAccountName)
+	if saName == "" {
+		return nil
+	}
+	if !naming.IsManagedAgentSAName(saName) {
+		return fmt.Errorf("DevBox spec.kubernetesAccess.serviceAccountName %q is not an allowed Workspace agent ServiceAccount (%s or %s)",
+			saName, naming.ServiceAccountAgentView, naming.ServiceAccountAgentRunner)
+	}
+	if nsInfo != nil && nsInfo.hasWorkspaceCR && !agentSAAllowedForMode(saName, nsInfo.agentAccessMode) {
+		return fmt.Errorf("DevBox spec.kubernetesAccess.serviceAccountName %q is not enabled by Workspace agentAccess.mode=%q",
+			saName, nsInfo.effectiveAgentAccessMode())
 	}
 	return nil
 }
