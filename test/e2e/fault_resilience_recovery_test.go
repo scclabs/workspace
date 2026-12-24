@@ -562,6 +562,9 @@ users:
 			Spec: workspacev1alpha1.WorkspaceSpec{
 				DeletionPolicy: workspacev1alpha1.DeletionDelete,
 				Quota:          &workspacev1alpha1.WorkspaceQuota{MaxPods: 6},
+				Compute: &workspacev1alpha1.WorkspaceComputeSpec{
+					InstanceTypePolicy: workspacev1alpha1.InstanceTypePolicyOptional,
+				},
 			},
 		})
 		curShardWS := env.WaitWorkspaceReady(ctx, shardWS)
