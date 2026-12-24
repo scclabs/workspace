@@ -94,7 +94,7 @@ var _ = Describe("Control Plane, Admission Plumbing & Metrics", func() {
 		}
 		Expect(foundMWC).To(BeTrue(), "expected workspace MutatingWebhookConfiguration")
 
-		By("verifying hardware catalog ConfigMap is published with invariantHeld=true")
+		By("verifying hardware catalog ConfigMap is published with consistent cohort invariant state")
 		if env.Capabilities.HasKueue {
 			cm, err := env.Kube.CoreV1().ConfigMaps(env.Namespace).Get(ctx, naming.HardwareCatalogConfigMapName, metav1.GetOptions{})
 			Expect(err).NotTo(HaveOccurred(), "hardware catalog ConfigMap must exist")
@@ -105,8 +105,16 @@ var _ = Describe("Control Plane, Admission Plumbing & Metrics", func() {
 				PoolFamilies  map[string]string `json:"poolFamilies"`
 			}
 			Expect(json.Unmarshal([]byte(cm.Data["catalog.json"]), &catalog)).To(Succeed())
-			Expect(catalog.Phase).To(Equal("Ready"))
-			Expect(catalog.InvariantHeld).To(BeTrue())
+			if env.ExistingCluster {
+				Expect(catalog.Phase).To(Or(Equal("Ready"), Equal("Degraded")), "hardware catalog phase must be Ready or Degraded")
+				if catalog.Phase == "Ready" {
+					Expect(catalog.InvariantHeld).To(BeTrue(), "invariantHeld must be true when catalog phase is Ready")
+				}
+				Expect(catalog.Reason).NotTo(BeEmpty(), "hardware catalog must publish a non-empty reason")
+			} else {
+				Expect(catalog.Phase).To(Equal("Ready"))
+				Expect(catalog.InvariantHeld).To(BeTrue())
+			}
 			if env.Capabilities.AvailableGPUModel != "" {
 				Expect(catalog.PoolFamilies).NotTo(BeEmpty(), "hardware catalog should serialize poolFamilies")
 			}

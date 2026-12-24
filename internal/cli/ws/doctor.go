@@ -1041,12 +1041,12 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 	rawCfg := cm.Data[platform.ConfigKey]
 	if hasTopLevelYAMLKey(rawCfg, "defaultHotSpareNodes") {
 		report.add("platform-config:deprecated", SeverityWarn,
-			"top-level platform config key defaultHotSpareNodes is deprecated (scheduled for removal in v0.28)",
+			"top-level platform config key defaultHotSpareNodes is deprecated (scheduled for removal in v0.29)",
 			"Migrate to compute.defaultHotSpareNodes in ConfigMap "+ns+"/"+platform.ConfigMapName)
 	}
 	if strings.TrimSpace(cfg.Network.SandboxNamespace) != "" {
 		report.add("platform-config:deprecated-sandbox", SeverityWarn,
-			"platform config key network.sandboxNamespace is deprecated (scheduled for removal in v0.28)",
+			"platform config key network.sandboxNamespace is deprecated (scheduled for removal in v0.29)",
 			"Migrate to network.globalIngressAllowNamespaces in ConfigMap "+ns+"/"+platform.ConfigMapName)
 	}
 	return cfg
