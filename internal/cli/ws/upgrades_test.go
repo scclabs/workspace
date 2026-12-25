@@ -1767,3 +1767,69 @@ func TestDoctorKueueWorkloadPriorityClassesCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestCapacityDashboardCPUPoolDefaultTopology(t *testing.T) {
+	ctx := context.Background()
+	platformCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      platform.ConfigMapName,
+			Namespace: platform.DefaultNamespace,
+		},
+		Data: map[string]string{
+			platform.ConfigKey: "compute:\n  defaultTopologyLevels: [nvidia.com/superpod-su, kubernetes.io/hostname]\n",
+		},
+	}
+	cpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cpu-1",
+			Labels: map[string]string{naming.LabelGPUModel: naming.GPUModelCPU},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("32"),
+				corev1.ResourceMemory: resource.MustParse("128Gi"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	cpuPool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-cpu"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: naming.GPUModelCPU},
+		Status:     v1.ResourcePoolStatus{Phase: phaseRunning, SchedulableNodes: 1, HealthyNodes: 1, TotalNodes: 1},
+	}
+	unnamedCPUPool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-generic"},
+		Status:     v1.ResourcePoolStatus{Phase: phaseRunning, TotalGPU: 0},
+	}
+	gpuPool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-5090"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: "5090"},
+		Status:     v1.ResourcePoolStatus{Phase: phaseRunning, TotalGPU: 4},
+	}
+
+	svc, _, _, _, outBuf, _ := newFullTestService(
+		t,
+		[]runtime.Object{platformCM, cpuNode, makeComputeNode("gpu-1", "5090", false, 4, true)},
+		[]runtime.Object{cpuPool, unnamedCPUPool, gpuPool},
+	)
+	if err := svc.Capacity(ctx, CapacityOptions{Output: "json"}); err != nil {
+		t.Fatalf("Capacity json: %v", err)
+	}
+	var report CapacityReport
+	if err := json.Unmarshal(outBuf.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal capacity json: %v", err)
+	}
+	gotByPool := make(map[string]string, len(report.ResourcePools))
+	for _, p := range report.ResourcePools {
+		gotByPool[p.Pool] = p.Topology
+	}
+	if gotByPool["elastic-cpu"] != naming.DefaultCPUTopologyName {
+		t.Fatalf("elastic-cpu topology = %q, want %q", gotByPool["elastic-cpu"], naming.DefaultCPUTopologyName)
+	}
+	if gotByPool["cpu-generic"] != naming.DefaultCPUTopologyName {
+		t.Fatalf("cpu-generic topology = %q, want %q", gotByPool["cpu-generic"], naming.DefaultCPUTopologyName)
+	}
+	if gotByPool["elastic-5090"] != naming.DefaultClusterTopologyName {
+		t.Fatalf("elastic-5090 topology = %q, want %q", gotByPool["elastic-5090"], naming.DefaultClusterTopologyName)
+	}
+}

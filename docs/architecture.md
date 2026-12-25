@@ -138,7 +138,7 @@ Flavor 统一按硬件族命名为 `<family>`（`naming.HardwareFamilyKey(gpuMod
 
 - 在 `ResourcePool` 上声明 `spec.topologyLevels`（最多 8 个按从粗到细排列的节点标签键，如 `["nvidia.com/superpod-su", "kubernetes.io/hostname"]`），`CohortProjectionReconciler` 自动投影 Kueue `Topology`（命名为 `ws-topo-<pool>` 或显式 `spec.topologyName`）并在对应 `ResourceFlavor` 上绑定 `spec.topologyName`。
 - 若仅填写 `spec.topologyName`（不填 `topologyLevels`），则直接引用集群中已由管理员预建的外部 Kueue `Topology`。
-- 在平台配置 `compute.defaultTopologyLevels` 设置默认拓扑层级时，未单独配置拓扑的 GPU 池自动投影并复用默认拓扑 `ws-topo-default`。
+- 在平台配置 `compute.defaultTopologyLevels` 设置默认拓扑层级时，未单独配置拓扑的 GPU 池自动投影并复用默认拓扑 `ws-topo-default`；未单独配置拓扑的 CPU 池自动投影并复用仅包含 `kubernetes.io/hostname` 层级的 `ws-topo-cpu`，避免同一 `ClusterQueue` 内混合 TAS 与非 TAS `ResourceFlavor` 导致 Kueue 关闭隐式 TAS。
 
 ### N+1 热备
 

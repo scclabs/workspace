@@ -140,6 +140,9 @@ func TestV024NamingHelpersAndConstants(t *testing.T) {
 	if DefaultClusterTopologyName != "ws-topo-default" {
 		t.Errorf("DefaultClusterTopologyName = %q", DefaultClusterTopologyName)
 	}
+	if DefaultCPUTopologyName != "ws-topo-cpu" {
+		t.Errorf("DefaultCPUTopologyName = %q", DefaultCPUTopologyName)
+	}
 
 	if got := PoolTopologyName("h800-rdma"); got != "ws-topo-h800-rdma" {
 		t.Errorf("PoolTopologyName(h800-rdma) = %q", got)

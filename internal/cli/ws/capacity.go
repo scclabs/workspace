@@ -225,8 +225,12 @@ func effectivePoolTopology(p *v1.ResourcePool, cfg *platform.Config, topoByFlavo
 		gpuModel = strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel])
 	}
 	rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
-	if gpuModel != "" && !strings.EqualFold(gpuModel, naming.GPUModelCPU) {
-		base := naming.FlavorName(naming.GPUSlug(gpuModel), rdma)
+	isCPUPool := strings.EqualFold(gpuModel, naming.GPUModelCPU) || (gpuModel == "" && p.Status.TotalGPU == 0)
+	if gpuModel != "" {
+		base := naming.GPUModelCPU
+		if !strings.EqualFold(gpuModel, naming.GPUModelCPU) {
+			base = naming.FlavorName(naming.GPUSlug(gpuModel), rdma)
+		}
 		if len(p.Spec.Taints) > 0 {
 			if tn := topoByFlavor[naming.BoundedName(base+"-"+naming.SanitizeName(p.Name))]; tn != "" {
 				return tn
@@ -236,8 +240,10 @@ func effectivePoolTopology(p *v1.ResourcePool, cfg *platform.Config, topoByFlavo
 			return tn
 		}
 	}
-	isCPUPool := strings.EqualFold(gpuModel, naming.GPUModelCPU) || (gpuModel == "" && p.Status.TotalGPU == 0)
-	if cfg != nil && len(cfg.Compute.DefaultTopologyLevels) > 0 && !isCPUPool {
+	if cfg != nil && len(cfg.Compute.DefaultTopologyLevels) > 0 {
+		if isCPUPool {
+			return naming.DefaultCPUTopologyName
+		}
 		return naming.DefaultClusterTopologyName
 	}
 	return ""
