@@ -467,12 +467,23 @@ gpu:
 		t.Fatalf("Reconcile TAS: %v", err)
 	}
 
-	// Verify projected Topologies exist and stale managed Topology is pruned while external stays.
-	for _, name := range []string{naming.PoolTopologyName("elastic-h800-rdma"), naming.DefaultClusterTopologyName, "external-amd-topo"} {
+	// Verify projected Topologies exist (including ws-topo-cpu for CPU flavor) and stale managed Topology is pruned while external stays.
+	for _, name := range []string{
+		naming.PoolTopologyName("elastic-h800-rdma"),
+		naming.DefaultClusterTopologyName,
+		naming.DefaultCPUTopologyName,
+		"external-amd-topo",
+	} {
 		topo := &unstructured.Unstructured{}
 		topo.SetGroupVersionKind(kueue.TopologyGVK)
 		if err := c.Get(context.Background(), client.ObjectKey{Name: name}, topo); err != nil {
 			t.Fatalf("expected Topology %s: %v", name, err)
+		}
+		if name == naming.DefaultCPUTopologyName {
+			levels, _, _ := unstructured.NestedSlice(topo.Object, "spec", "levels")
+			if len(levels) != 1 || levels[0].(map[string]any)["nodeLabel"] != corev1.LabelHostname {
+				t.Fatalf("Topology %s levels = %v, want [{nodeLabel:%s}]", name, levels, corev1.LabelHostname)
+			}
 		}
 	}
 	goneTopo := &unstructured.Unstructured{}
@@ -503,7 +514,7 @@ gpu:
 	assertRFTopo("h800-rdma", naming.PoolTopologyName("elastic-h800-rdma"))
 	assertRFTopo("mi300x", "external-amd-topo")
 	assertRFTopo("gcu", naming.DefaultClusterTopologyName)
-	assertRFTopo("cpu", "")
+	assertRFTopo("cpu", naming.DefaultCPUTopologyName)
 
 	// Verify multi-vendor GPU + MIG coverage on root Cohort.
 	root := &unstructured.Unstructured{}
@@ -523,7 +534,7 @@ gpu:
 	cNoTopo := fake.NewClientBuilder().
 		WithScheme(s).
 		WithRESTMapper(newKueueTestRESTMapper(false)).
-		WithObjects(cfgCM, h800Node.DeepCopy(), poolH800.DeepCopy()).
+		WithObjects(cfgCM, h800Node.DeepCopy(), cpuNode.DeepCopy(), poolH800.DeepCopy()).
 		Build()
 	rNoTopo := &CohortProjectionReconciler{
 		Client: cNoTopo,
@@ -532,13 +543,15 @@ gpu:
 	if _, err := rNoTopo.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("Reconcile without Topology CRD should succeed: %v", err)
 	}
-	rfNoTopo := &unstructured.Unstructured{}
-	rfNoTopo.SetGroupVersionKind(kueue.ResourceFlavorGVK)
-	if err := cNoTopo.Get(context.Background(), client.ObjectKey{Name: "h800-rdma"}, rfNoTopo); err != nil {
-		t.Fatal(err)
-	}
-	if got, found, _ := unstructured.NestedString(rfNoTopo.Object, "spec", "topologyName"); found && got != "" {
-		t.Fatalf("expected ResourceFlavor topologyName omitted when Topology CRD is absent, got %q", got)
+	for _, rfName := range []string{"h800-rdma", naming.GPUModelCPU} {
+		rfNoTopo := &unstructured.Unstructured{}
+		rfNoTopo.SetGroupVersionKind(kueue.ResourceFlavorGVK)
+		if err := cNoTopo.Get(context.Background(), client.ObjectKey{Name: rfName}, rfNoTopo); err != nil {
+			t.Fatalf("get ResourceFlavor %s: %v", rfName, err)
+		}
+		if got, found, _ := unstructured.NestedString(rfNoTopo.Object, "spec", "topologyName"); found && got != "" {
+			t.Fatalf("expected ResourceFlavor %s topologyName omitted when Topology CRD is absent, got %q", rfName, got)
+		}
 	}
 }
 
@@ -893,5 +906,168 @@ func TestCohortProjectionPrunesStaleManagedResourceFlavorsAndTopologies(t *testi
 	gotStaleTopo.SetGroupVersionKind(kueue.TopologyGVK)
 	if err := fakeClient.Get(ctx, client.ObjectKey{Name: naming.PoolTopologyName("old-pool")}, gotStaleTopo); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected stale managed Topology to be pruned, got err=%v", err)
+	}
+}
+
+// PLAT-017 regression: when compute.defaultTopologyLevels is set alongside both GPU and CPU pools,
+// CohortProjectionReconciler upgrades any legacy non-TAS CPU ResourceFlavor in-place to ws-topo-cpu
+// (kubernetes.io/hostname), keeps ClusterQueue resourceGroups 100% TAS-consistent, reaches zero
+// steady-state applies, and prunes ws-topo-cpu cleanly when CPU pools/nodes disappear.
+func TestCohortProjectionPLAT017CPUTopologyUpgradeAndPruning(t *testing.T) {
+	ctx := context.Background()
+	s := newControllerTestScheme(t)
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
+		Data: map[string]string{
+			platform.ConfigKey: `compute:
+  defaultTopologyLevels:
+    - nvidia.com/superpod-su
+    - kubernetes.io/hostname
+`,
+		},
+	}
+	gpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gpu-5090-1",
+			Labels: map[string]string{
+				naming.LabelGPUProduct:  "NVIDIA-GeForce-RTX-5090",
+				naming.LabelNetworkRDMA: "false",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("64"),
+				corev1.ResourceMemory:    resource.MustParse("256Gi"),
+				instancetype.ResourceGPU: resource.MustParse("4"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	cpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cpu-worker-1",
+			Labels: map[string]string{naming.LabelGPUModel: naming.GPUModelCPU},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("32"),
+				corev1.ResourceMemory: resource.MustParse("128Gi"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	gpuPool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-5090"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: "5090"},
+	}
+	cpuPool := &v1.ResourcePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "elastic-cpu"},
+		Spec:       v1.ResourcePoolSpec{GPUModel: naming.GPUModelCPU},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-infer"},
+		Spec: v1.WorkspaceSpec{
+			Compute: &v1.WorkspaceComputeSpec{
+				OnDemand: &v1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+			},
+		},
+	}
+	// Pre-existing legacy CPU ResourceFlavor without topologyName (pre-PLAT-017 state).
+	legacyCPURF := kueue.ResourceFlavorWithTopology(naming.GPUModelCPU, "elastic-cpu", map[string]string{
+		naming.LabelGPUModel: naming.GPUModelCPU,
+	}, nil, "")
+
+	fc := fake.NewClientBuilder().
+		WithScheme(s).
+		WithRESTMapper(newKueueTestRESTMapper(true)).
+		WithObjects(cfgCM, gpuNode, cpuNode, gpuPool, cpuPool, ws, legacyCPURF).
+		Build()
+	cc := &countingClient{Client: fc}
+	r := &CohortProjectionReconciler{
+		Client: cc,
+		Config: &platformloader.Loader{Reader: cc, Namespace: platform.DefaultNamespace},
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKey{Name: naming.RootCohort}}
+
+	// 1. Reconcile upgrades legacy ResourceFlavor/cpu to ws-topo-cpu and creates both Topologies.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+
+	cpuTopo := &unstructured.Unstructured{}
+	cpuTopo.SetGroupVersionKind(kueue.TopologyGVK)
+	if err := fc.Get(ctx, client.ObjectKey{Name: naming.DefaultCPUTopologyName}, cpuTopo); err != nil {
+		t.Fatalf("expected Topology %s: %v", naming.DefaultCPUTopologyName, err)
+	}
+	levels, _, _ := unstructured.NestedSlice(cpuTopo.Object, "spec", "levels")
+	if len(levels) != 1 || levels[0].(map[string]any)["nodeLabel"] != corev1.LabelHostname {
+		t.Fatalf("Topology %s levels = %v, want [{nodeLabel:%s}]", naming.DefaultCPUTopologyName, levels, corev1.LabelHostname)
+	}
+
+	// Verify shared ClusterQueue has ZERO non-TAS flavors mixed with TAS flavors.
+	sharedCQ := &unstructured.Unstructured{}
+	sharedCQ.SetGroupVersionKind(kueue.ClusterQueueGVK)
+	cqName := naming.SharedClusterQueue(naming.RootCohort, naming.OndemandQueueName)
+	if err := fc.Get(ctx, client.ObjectKey{Name: cqName}, sharedCQ); err != nil {
+		t.Fatalf("get shared ClusterQueue %s: %v", cqName, err)
+	}
+	rgs, _, _ := unstructured.NestedSlice(sharedCQ.Object, "spec", "resourceGroups")
+	if len(rgs) != 1 {
+		t.Fatalf("expected 1 resourceGroup in %s, got %d", cqName, len(rgs))
+	}
+	flavors, _, _ := unstructured.NestedSlice(rgs[0].(map[string]any), "flavors")
+	if len(flavors) < 2 {
+		t.Fatalf("expected both GPU and CPU flavors in %s, got %v", cqName, flavors)
+	}
+	for _, rawFl := range flavors {
+		flName, _ := rawFl.(map[string]any)["name"].(string)
+		rf := &unstructured.Unstructured{}
+		rf.SetGroupVersionKind(kueue.ResourceFlavorGVK)
+		if err := fc.Get(ctx, client.ObjectKey{Name: flName}, rf); err != nil {
+			t.Fatalf("get ResourceFlavor %s: %v", flName, err)
+		}
+		topo, _, _ := unstructured.NestedString(rf.Object, "spec", "topologyName")
+		wantTopo := naming.DefaultClusterTopologyName
+		if flName == naming.GPUModelCPU {
+			wantTopo = naming.DefaultCPUTopologyName
+		}
+		if topo != wantTopo {
+			t.Fatalf("ClusterQueue %s flavor %s topologyName = %q, want %q", cqName, flName, topo, wantTopo)
+		}
+	}
+
+	// 2. Steady-state reconcile issues 0 API Apply calls.
+	cc.resetCounts()
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("steady-state Reconcile: %v", err)
+	}
+	if cc.applies.Load() != 0 {
+		t.Fatalf("expected 0 steady-state applies, got %d", cc.applies.Load())
+	}
+
+	// 3. Removing CPU node & CPU pool prunes both ResourceFlavor/cpu and Topology/ws-topo-cpu.
+	if err := fc.Delete(ctx, cpuNode); err != nil {
+		t.Fatal(err)
+	}
+	if err := fc.Delete(ctx, cpuPool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("post-CPU-removal Reconcile: %v", err)
+	}
+	goneCPURF := &unstructured.Unstructured{}
+	goneCPURF.SetGroupVersionKind(kueue.ResourceFlavorGVK)
+	if err := fc.Get(ctx, client.ObjectKey{Name: naming.GPUModelCPU}, goneCPURF); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected ResourceFlavor/cpu to be pruned, got err=%v", err)
+	}
+	goneCPUTopo := &unstructured.Unstructured{}
+	goneCPUTopo.SetGroupVersionKind(kueue.TopologyGVK)
+	if err := fc.Get(ctx, client.ObjectKey{Name: naming.DefaultCPUTopologyName}, goneCPUTopo); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected Topology/%s to be pruned, got err=%v", naming.DefaultCPUTopologyName, err)
+	}
+	keepGPUTopo := &unstructured.Unstructured{}
+	keepGPUTopo.SetGroupVersionKind(kueue.TopologyGVK)
+	if err := fc.Get(ctx, client.ObjectKey{Name: naming.DefaultClusterTopologyName}, keepGPUTopo); err != nil {
+		t.Fatalf("expected GPU Topology/%s to remain intact: %v", naming.DefaultClusterTopologyName, err)
 	}
 }

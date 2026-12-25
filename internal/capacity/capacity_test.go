@@ -2,6 +2,7 @@ package capacity
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -234,5 +235,200 @@ func TestBuildWorkspaceQueuesThreeTierOrthogonal(t *testing.T) {
 	}
 	if _, err := BuildWorkspaceQueues(wsNone, &capRes, pools, platform.ComputeConfig{}); !errors.Is(err, ErrNoQueuesEnabled) {
 		t.Fatalf("expected ErrNoQueuesEnabled, got %v", err)
+	}
+}
+
+func TestComputeClusterCapacityDefaultTopologyIncludesCPUTopology(t *testing.T) {
+	gpuNode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gpu-5090-1",
+			Labels: map[string]string{
+				naming.LabelGPUProduct:  "NVIDIA-GeForce-RTX-5090",
+				naming.LabelNetworkRDMA: "false",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("64"),
+				corev1.ResourceMemory:    resource.MustParse("256Gi"),
+				instancetype.ResourceGPU: *resource.NewQuantity(4, resource.DecimalSI),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	gpuRDMANode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gpu-5090-rdma-1",
+			Labels: map[string]string{
+				naming.LabelGPUProduct:  "NVIDIA-GeForce-RTX-5090",
+				naming.LabelNetworkRDMA: "true",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:       resource.MustParse("64"),
+				corev1.ResourceMemory:    resource.MustParse("256Gi"),
+				instancetype.ResourceGPU: *resource.NewQuantity(8, resource.DecimalSI),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	cpuNode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cpu-worker-1",
+			Labels: map[string]string{naming.LabelGPUModel: naming.GPUModelCPU},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("32"),
+				corev1.ResourceMemory: resource.MustParse("128Gi"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	vipCPUNode := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "cpu-vip-1",
+			Labels: map[string]string{
+				naming.LabelGPUModel: naming.GPUModelCPU,
+				"dedicated":          "vip-cpu",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("32"),
+				corev1.ResourceMemory: resource.MustParse("128Gi"),
+			},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+
+	pools := []v1.ResourcePool{
+		{ObjectMeta: metav1.ObjectMeta{Name: "elastic-5090"}, Spec: v1.ResourcePoolSpec{GPUModel: "5090"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "elastic-5090-rdma"}, Spec: v1.ResourcePoolSpec{GPUModel: "5090", RDMA: true}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "elastic-cpu"}, Spec: v1.ResourcePoolSpec{GPUModel: naming.GPUModelCPU}},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "vip-cpu"},
+			Spec: v1.ResourcePoolSpec{
+				GPUModel:     naming.GPUModelCPU,
+				NodeSelector: map[string]string{"dedicated": "vip-cpu"},
+				Taints: []v1.ResourcePoolTaint{{
+					Key:    naming.TaintDedicatedPool,
+					Value:  "vip-cpu",
+					Effect: "NoSchedule",
+				}},
+			},
+		},
+	}
+
+	defaultLevels := []string{"nvidia.com/superpod-su", corev1.LabelHostname}
+	computeCfg := platform.ComputeConfig{DefaultTopologyLevels: defaultLevels}
+	res := ComputeClusterCapacity(
+		ClusterCapacityOptions{ComputeConfig: computeCfg},
+		[]corev1.Node{gpuNode, gpuRDMANode, cpuNode, vipCPUNode},
+		pools,
+		nil,
+	)
+
+	projByName := make(map[string]FlavorProjection, len(res.Projections))
+	for _, p := range res.Projections {
+		projByName[p.Name] = p
+	}
+	for _, gpuFlavor := range []string{"5090", "5090-rdma"} {
+		p, ok := projByName[gpuFlavor]
+		if !ok {
+			t.Fatalf("missing projection for %s", gpuFlavor)
+		}
+		if p.TopologyName != naming.DefaultClusterTopologyName || !slices.Equal(p.TopologyLevels, defaultLevels) {
+			t.Fatalf("flavor %s topology = (%q, %v), want (%q, %v)",
+				gpuFlavor, p.TopologyName, p.TopologyLevels, naming.DefaultClusterTopologyName, defaultLevels)
+		}
+	}
+	for _, cpuFlavor := range []string{"cpu", "cpu-vip-cpu"} {
+		p, ok := projByName[cpuFlavor]
+		if !ok {
+			t.Fatalf("missing projection for %s", cpuFlavor)
+		}
+		wantLevels := []string{corev1.LabelHostname}
+		if p.TopologyName != naming.DefaultCPUTopologyName || !slices.Equal(p.TopologyLevels, wantLevels) {
+			t.Fatalf("flavor %s topology = (%q, %v), want (%q, %v)",
+				cpuFlavor, p.TopologyName, p.TopologyLevels, naming.DefaultCPUTopologyName, wantLevels)
+		}
+		if len(p.NodeLabels) == 0 {
+			t.Fatalf("CPU flavor %s must carry at least one nodeLabel for Kueue TAS CEL validation", cpuFlavor)
+		}
+	}
+
+	// Verify ClusterQueue lanes (both workspace-scoped and cohort-shared) never mix TAS and non-TAS flavors.
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-infer"},
+		Spec: v1.WorkspaceSpec{
+			ResourcePools: []string{"elastic-5090", "elastic-5090-rdma", "elastic-cpu", "vip-cpu"},
+			Compute: &v1.WorkspaceComputeSpec{
+				Reserved: &v1.WorkspaceReservedQueueSpec{
+					Quotas: []v1.WorkspaceReservedQuota{{GPUModel: "5090", GPUs: 2}},
+				},
+				OnDemand: &v1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+			},
+		},
+	}
+	lanes, err := BuildWorkspaceQueues(ws, &res, pools, computeCfg)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceQueues: %v", err)
+	}
+	sharedOD := BuildSharedElasticClusterQueue(naming.RootCohort, naming.OndemandQueueName, &res, pools, computeCfg)
+	allLanes := append(lanes, sharedOD)
+	for _, lane := range allLanes {
+		if len(lane.Flavors) == 0 {
+			t.Fatalf("lane %s has no flavors", lane.Name)
+		}
+		for _, fl := range lane.Flavors {
+			p, ok := projByName[fl.Name]
+			if !ok || p.TopologyName == "" {
+				t.Fatalf("lane %s includes flavor %q without TopologyName (would disable Kueue implicit TAS)", lane.Name, fl.Name)
+			}
+		}
+	}
+
+	// Explicit pool-level topology on a CPU pool takes precedence over DefaultCPUTopologyName.
+	explicitPools := []v1.ResourcePool{
+		{ObjectMeta: metav1.ObjectMeta{Name: "elastic-5090"}, Spec: v1.ResourcePoolSpec{GPUModel: "5090"}},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "elastic-cpu"},
+			Spec: v1.ResourcePoolSpec{
+				GPUModel:       naming.GPUModelCPU,
+				TopologyLevels: []string{"topology.kubernetes.io/zone", corev1.LabelHostname},
+			},
+		},
+	}
+	resExplicit := ComputeClusterCapacity(
+		ClusterCapacityOptions{ComputeConfig: computeCfg},
+		[]corev1.Node{gpuNode, cpuNode},
+		explicitPools,
+		nil,
+	)
+	for _, p := range resExplicit.Projections {
+		if p.Name == naming.GPUModelCPU {
+			wantName := naming.PoolTopologyName("elastic-cpu")
+			wantLevels := []string{"topology.kubernetes.io/zone", corev1.LabelHostname}
+			if p.TopologyName != wantName || !slices.Equal(p.TopologyLevels, wantLevels) {
+				t.Fatalf("explicit CPU pool topology = (%q, %v), want (%q, %v)",
+					p.TopologyName, p.TopologyLevels, wantName, wantLevels)
+			}
+		}
+	}
+
+	// Without DefaultTopologyLevels, neither GPU nor CPU receives a default topology.
+	resNoDefault := ComputeClusterCapacity(
+		ClusterCapacityOptions{},
+		[]corev1.Node{gpuNode, cpuNode},
+		pools[:3],
+		nil,
+	)
+	for _, p := range resNoDefault.Projections {
+		if p.TopologyName != "" || len(p.TopologyLevels) != 0 {
+			t.Fatalf("expected empty topology when DefaultTopologyLevels is unset, got flavor %s=(%q, %v)",
+				p.Name, p.TopologyName, p.TopologyLevels)
+		}
 	}
 }

@@ -645,6 +645,8 @@ type ComputeConfig struct {
 	SpotQueueingStrategy string `json:"spotQueueingStrategy,omitempty"`
 	// DefaultTopologyLevels optionally sets cluster-wide default Kueue Topology node label
 	// keys (broadest to narrowest) applied to GPU ResourceFlavors without pool-level override.
+	// When set, CPU ResourceFlavors without pool-level override bind to ws-topo-cpu
+	// (kubernetes.io/hostname) so ClusterQueues never mix TAS and non-TAS flavors.
 	DefaultTopologyLevels []string `json:"defaultTopologyLevels,omitempty"`
 	// EnableFairSharing optionally enables cluster-wide default Cohort FairSharing weights.
 	EnableFairSharing *bool `json:"enableFairSharing,omitempty"`

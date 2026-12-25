@@ -618,11 +618,14 @@ func buildClusterCapacityResult(
 
 		topoName := acc.topologyName
 		topoLevels := acc.topologyLevels
-		if topoName == "" && len(topoLevels) == 0 &&
-			k.gpuModel != naming.GPUModelCPU &&
-			len(opts.ComputeConfig.DefaultTopologyLevels) > 0 {
-			topoName = naming.DefaultClusterTopologyName
-			topoLevels = append([]string(nil), opts.ComputeConfig.DefaultTopologyLevels...)
+		if topoName == "" && len(topoLevels) == 0 && len(opts.ComputeConfig.DefaultTopologyLevels) > 0 {
+			if k.gpuModel == naming.GPUModelCPU {
+				topoName = naming.DefaultCPUTopologyName
+				topoLevels = []string{corev1.LabelHostname}
+			} else {
+				topoName = naming.DefaultClusterTopologyName
+				topoLevels = append([]string(nil), opts.ComputeConfig.DefaultTopologyLevels...)
+			}
 		}
 
 		statuses = append(statuses, FlavorStatus{

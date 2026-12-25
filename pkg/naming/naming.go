@@ -256,6 +256,7 @@ const (
 const (
 	RootCohort                       = "root-gpu-pool"
 	DefaultClusterTopologyName       = "ws-topo-default"
+	DefaultCPUTopologyName           = "ws-topo-cpu"
 	ReservedQueueName                = "reserved"
 	OndemandQueueName                = "ondemand"
 	SpotQueueName                    = "spot"
