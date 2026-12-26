@@ -350,6 +350,7 @@ var _ = Describe("Chained Webhook to VAP Consistency (Gate 17)", Ordered, func()
 				Name:      "ws-tenant-mismatched",
 				Namespace: chainNS,
 				Labels: map[string]string{
+					naming.LabelManagedBy:     naming.ManagedBy,
 					naming.LabelGrantedByTier: naming.IdentityTierPlatform,
 					naming.LabelWorkspace:     "other-workspace",
 				},

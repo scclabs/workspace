@@ -5,13 +5,19 @@
 {{- $globalOnly := and (eq $mode "global") (not $split) }}
 {{- $shardOnly := and (eq $mode "workspace-shard") (not $split) }}
 {{- $shardCount := include "workspace.effectiveShardCount" . | int }}
-{{- $runsShardLabeler := and (not $webhookOnly) (or $globalOnly (gt $shardCount 1)) }}
-{{- $ws := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true") }}
+{{- $runsShardLabeler := and (not $webhookOnly) (not $shardOnly) (gt $shardCount 1) }}
+{{- $globalShardRelabel := and $globalOnly $runsShardLabeler }}
+{{- $wsEnabled := eq (include "workspace.controllerEnabled" (dict "name" "workspace" "context" .)) "true" }}
+{{- $netEnabled := eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true" }}
+{{- $quotaEnabled := eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true" }}
+{{- $queueEnabled := eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true" }}
+{{- $syncEnabled := eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true" }}
+{{- $ws := and (not $webhookOnly) (not $globalOnly) $wsEnabled }}
 {{- $rp := and (not $webhookOnly) (not $shardOnly) (eq (include "workspace.controllerEnabled" (dict "name" "resourcepool" "context" .)) "true") }}
-{{- $net := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "network" "context" .)) "true") }}
-{{- $quota := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "quota" "context" .)) "true") }}
-{{- $queue := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "queue" "context" .)) "true") }}
-{{- $sync := and (not $webhookOnly) (not $globalOnly) (eq (include "workspace.controllerEnabled" (dict "name" "sync" "context" .)) "true") }}
+{{- $net := and (not $webhookOnly) (not $globalOnly) $netEnabled }}
+{{- $quota := and (not $webhookOnly) (not $globalOnly) $quotaEnabled }}
+{{- $queue := and (not $webhookOnly) (not $globalOnly) $queueEnabled }}
+{{- $sync := and (not $webhookOnly) (not $globalOnly) $syncEnabled }}
 {{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $webhook := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $dedicatedWebhook := eq (include "workspace.webhookDedicated" .) "true" }}
@@ -80,6 +86,9 @@ rules:
   - get
   - list
   - watch
+  {{- if and $globalShardRelabel (or $wsEnabled $syncEnabled) }}
+  - patch
+  {{- end }}
 {{- else if $managerNeedsWebhook }}
 - apiGroups:
   - ""
@@ -132,8 +141,18 @@ rules:
   - patch
   - update
   - watch
+{{- else if and $globalShardRelabel (or $wsEnabled $quotaEnabled) }}
+- apiGroups:
+  - ""
+  resources:
+  - limitranges
+  - resourcequotas
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
 {{- else if $managerNeedsWebhook }}
-# Admission webhooks inspect namespace compute ResourceQuotas for Optional guardrails.
 - apiGroups:
   - ""
   resources:
@@ -172,6 +191,16 @@ rules:
   - patch
   - update
   - watch
+{{- else if and $globalShardRelabel (or (and $syncSecrets (or $wsEnabled $syncEnabled)) (and $registry $wsEnabled)) }}
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
 {{- else if $managerNeedsWebhook }}
 # SEC-15: Admission webhooks perform single-object Secret metadata lookups only (never cluster-wide list/watch).
 - apiGroups:
@@ -354,6 +383,38 @@ rules:
   - patch
   - update
   - watch
+{{- else if and $globalShardRelabel $netEnabled }}
+{{- if $cilium }}
+- apiGroups:
+  - cilium.io
+  resources:
+  - ciliumnetworkpolicies
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
+{{- end }}
+{{- if $multus }}
+- apiGroups:
+  - k8s.cni.cncf.io
+  resources:
+  - multi-networkpolicies
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
+{{- end }}
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
 {{- end }}
 {{- if and $kueue (or $queue $rp $globalOnly) }}
 - apiGroups:
@@ -389,6 +450,17 @@ rules:
   - list
   - watch
 {{- end }}
+{{- if and $globalShardRelabel $queueEnabled }}
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - localqueues
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
+{{- end }}
 {{- end }}
 {{- if or $ws $sync }}
 - apiGroups:
@@ -415,6 +487,16 @@ rules:
   - patch
   - update
   - watch
+{{- else if and $globalShardRelabel (or $wsEnabled $syncEnabled) }}
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
 {{- end }}
 {{- if or $rp $queue $managerNeedsWebhook }}
 - apiGroups:
@@ -558,6 +640,16 @@ rules:
   - patch
   - update
   - watch
+{{- else if and $gatewayAPI $globalShardRelabel $netEnabled }}
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - referencegrants
+  verbs:
+  - get
+  - list
+  - watch
+  - patch
 {{- end }}
 {{- if and (or $rp (and $kueue (or $queue $globalOnly))) (not $ws) }}
 ---

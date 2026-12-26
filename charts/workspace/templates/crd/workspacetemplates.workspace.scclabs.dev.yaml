@@ -262,6 +262,10 @@ spec:
                               - gpuModel
                               - gpus
                               type: object
+                              x-kubernetes-validations:
+                              - message: lendingLimitGPUs must not exceed gpus
+                                rule: '!has(self.lendingLimitGPUs) || self.lendingLimitGPUs
+                                  <= self.gpus'
                             maxItems: 32
                             type: array
                             x-kubernetes-list-type: atomic
@@ -389,27 +393,43 @@ spec:
                         description: egressAllowCIDRs lists outbound IP/CIDR allowlist
                           entries (applied when egressMode is Allowlist).
                         items:
+                          maxLength: 43
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid CIDR in IP/prefixlen notation
+                            rule: isCIDR(self)
+                        maxItems: 256
                         type: array
                       egressAllowDomains:
                         description: egressAllowDomains lists outbound DNS/wildcard
                           patterns (enforced via CiliumNetworkPolicy toFQDNs).
                         items:
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-zA-Z0-9*]([a-zA-Z0-9*-]{0,61}[a-zA-Z0-9*])?(\.[a-zA-Z0-9*]([a-zA-Z0-9*-]{0,61}[a-zA-Z0-9*])?)*$
                           type: string
+                        maxItems: 256
                         type: array
                       egressAllowNamespaces:
                         description: |-
                           egressAllowNamespaces lists additional Kubernetes Namespace names this namespace
                           may initiate egress connections to.
                         items:
+                          maxLength: 63
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                           type: string
-                        maxItems: 64
+                        maxItems: 256
                         type: array
                       egressDenyCIDRs:
                         description: egressDenyCIDRs lists outbound IP/CIDR blocklist
                           entries (deny always overrides allow).
                         items:
+                          maxLength: 43
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid CIDR in IP/prefixlen notation
+                            rule: isCIDR(self)
+                        maxItems: 256
                         type: array
                       egressMode:
                         description: |-
@@ -449,8 +469,10 @@ spec:
                           ingressAllowNamespaces lists additional Kubernetes Namespace names allowed to
                           initiate ingress connections into this namespace when isolateCrossWorkspace is true.
                         items:
+                          maxLength: 63
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                           type: string
-                        maxItems: 64
+                        maxItems: 256
                         type: array
                       injectProxy:
                         description: |-

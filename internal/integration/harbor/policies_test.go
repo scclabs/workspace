@@ -194,3 +194,68 @@ func TestNewClientWithCustomCAFile(t *testing.T) {
 		t.Fatal("expected invalid CA bundle to fail")
 	}
 }
+
+func TestClientSyncProjectPoliciesClearAutoScanAndRetention404Fallback(t *testing.T) {
+	var (
+		autoScanCalls []string
+		putCalls      int
+		postPayloads  []retentionPolicy
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v2.0/projects/team-clear":
+			var upd projectMetadataUpdate
+			_ = json.NewDecoder(r.Body).Decode(&upd)
+			autoScanCalls = append(autoScanCalls, upd.Metadata["auto_scan"])
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2.0/retentions/999":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v2.0/retentions/999":
+			putCalls++
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2.0/retentions":
+			var p retentionPolicy
+			_ = json.NewDecoder(r.Body).Decode(&p)
+			postPayloads = append(postPayloads, p)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	hc, err := NewClient(Config{URL: ts.URL, AllowInsecureHTTP: true})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1. ClearAutoScan with CurrentAutoScan=false is a no-op; with CurrentAutoScan=true (or nil) resets to false.
+	curFalse := false
+	if err := hc.SyncProjectPolicies(context.Background(), 9, "team-clear", ProjectPolicies{
+		ClearAutoScan:   true,
+		CurrentAutoScan: &curFalse,
+	}); err != nil {
+		t.Fatalf("SyncProjectPolicies ClearAutoScan noop: %v", err)
+	}
+	if len(autoScanCalls) != 0 {
+		t.Fatalf("expected 0 auto_scan PUT calls when already false, got %v", autoScanCalls)
+	}
+
+	curTrue := true
+	staleRetID := int64(999)
+	keep := int32(3)
+	if err := hc.SyncProjectPolicies(context.Background(), 9, "team-clear", ProjectPolicies{
+		ClearAutoScan:      true,
+		CurrentAutoScan:    &curTrue,
+		CurrentRetentionID: &staleRetID,
+		TagRetention:       &TagRetentionPolicy{KeepLastCount: &keep},
+	}); err != nil {
+		t.Fatalf("SyncProjectPolicies ClearAutoScan + 404 retention fallback: %v", err)
+	}
+	if len(autoScanCalls) != 1 || autoScanCalls[0] != "false" {
+		t.Fatalf("expected auto_scan PUT false, got %v", autoScanCalls)
+	}
+	if putCalls != 1 || len(postPayloads) != 1 || postPayloads[0].ID != 0 {
+		t.Fatalf("expected PUT 404 to fall back to POST with ID=0; putCalls=%d postPayloads=%+v", putCalls, postPayloads)
+	}
+}

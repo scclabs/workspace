@@ -450,8 +450,9 @@ func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admiss
 	}
 	// SEC-07: Enforce protected workload immutability on */scale BEFORE allowing
 	// replicas==0 or replicas>=2 so non-trusted tenants cannot DoS or bypass Kueue
-	// quotas on platform-owned trusted-workload or helper controllers.
-	if denyMsg := m.checkScaleTargetProtected(parent, gvk.Kind, cfg); denyMsg != "" {
+	// quotas on platform-owned trusted-workload, helper, or controller-owned child workloads.
+	allowedController := isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg)
+	if denyMsg := m.checkScaleTargetProtected(parent, gvk.Kind, allowedController, cfg); denyMsg != "" {
 		return admission.Denied(denyMsg), reasonSecurityGuard
 	}
 	if isAgentRunnerCaller(req.UserInfo.Username, nsName) {
@@ -476,13 +477,33 @@ func (m *WorkloadMutator) handleScaleSubresource(ctx context.Context, req admiss
 	return admission.Allowed("multi-node RDMA scale allowed"), reasonOK
 }
 
-func (m *WorkloadMutator) checkScaleTargetProtected(parent *unstructured.Unstructured, kind string, cfg *platform.Config) string {
+func (m *WorkloadMutator) checkScaleTargetProtected(
+	parent *unstructured.Unstructured,
+	kind string,
+	allowedController bool,
+	cfg *platform.Config,
+) string {
+	inferEnabled := isInferenceIntegrationEnabled(cfg, m.EnabledIntegrations)
+	kfEnabled := isKubeflowEnabled(cfg, m.EnabledIntegrations)
+	if !allowedController {
+		if ref := controllerOwnerRef(parent.GetOwnerReferences()); ref != nil {
+			if inferEnabled && strings.HasPrefix(ref.APIVersion, inferenceMetadataPrefix) {
+				return fmt.Sprintf("cannot scale protected %s-owned workload via /scale subresource", ref.Kind)
+			}
+			if kfEnabled && strings.HasPrefix(ref.APIVersion, trainerAPIVersionPrefix) {
+				return fmt.Sprintf("cannot scale protected %s-owned workload via /scale subresource", ref.Kind)
+			}
+		}
+	}
 	checkMeta := func(labels, anns map[string]string) string {
 		if anns[naming.AnnotationTrustedWorkload] == valueTrue {
 			return "cannot scale protected trusted-workload via /scale subresource"
 		}
 		if helperKey, isHelper := helperRoleLabelKey(labels, cfg, m.EnabledIntegrations); isHelper {
 			return fmt.Sprintf("cannot scale protected %s=helper workload via /scale subresource", helperKey)
+		}
+		if !allowedController && inferEnabled && (hasPrefixKey(labels, inferenceMetadataPrefix) || hasPrefixKey(anns, inferenceMetadataPrefix)) {
+			return "cannot scale protected Inference workload via /scale subresource"
 		}
 		return ""
 	}
@@ -575,20 +596,31 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 	}
 	if req.Operation == admissionv1.Update && oldEnv != nil {
 		markerFound, err := validateProtectedTrustedOrHelperUpdate(
-			env, oldEnv, oldTemplates, oldCronMeta, isKueueCaller, cfg, m.EnabledIntegrations,
+			env, oldEnv, oldTemplates, oldCronMeta, allowedController, isKueueCaller, cfg, m.EnabledIntegrations,
 		)
 		if err != nil {
 			return false, err.Error(), reasonSecurityGuard
 		}
 		protectedExistingMarker = markerFound
 	}
+	if env.Kind == kindStatefulSet {
+		if vctErr := validateStatefulSetVolumeClaimTemplates(env.Spec); vctErr != nil {
+			return false, vctErr.Error(), reasonSecurityGuard
+		}
+	}
 	if !allowedController || !hasKueueSuspendedParent(env.Metadata.OwnerReferences) {
 		if kErr := rejectKueueManagedTamperEnv(req, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, req.UserInfo.Username); kErr != nil {
 			return false, kErr.Error(), reasonKueueTamper
 		}
 	}
+	if !isKueueCaller && (!allowedController || !hasParentWorkloadOwner(env.Metadata.OwnerReferences)) {
+		if qcErr := rejectQueueClassTamperEnv(req, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta); qcErr != nil {
+			return false, qcErr.Error(), reasonSecurityGuard
+		}
+	}
 	if !allowedController {
-		if sErr := rejectKueueSuspendingParentTamper(req.Operation == admissionv1.Update, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta); sErr != nil {
+		lwsAllowed := m.KueueEnabled && isLWSEnabled(cfg, m.EnabledIntegrations) && env.Kind == kindLeaderWorkerSet
+		if sErr := rejectKueueSuspendingParentTamper(req.Operation == admissionv1.Update, lwsAllowed, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta); sErr != nil {
 			return false, sErr.Error(), reasonKueueTamper
 		}
 	}
@@ -617,11 +649,11 @@ func validateProtectedTrustedOrHelperUpdate(
 	env, oldEnv *workloadEnvelope,
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
-	isKueueCaller bool,
+	allowedController, isKueueCaller bool,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) (bool, error) {
-	marker := findProtectedWorkloadMarker(oldEnv, oldTemplates, oldCronMeta, cfg, enabledIntegrations)
+	marker := findProtectedWorkloadMarker(oldEnv, oldTemplates, oldCronMeta, allowedController, cfg, enabledIntegrations)
 	if marker == "" {
 		return false, nil
 	}
@@ -651,6 +683,7 @@ func findProtectedWorkloadMarker(
 	oldEnv *workloadEnvelope,
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
+	allowedController bool,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) string {
@@ -663,12 +696,28 @@ func findProtectedWorkloadMarker(
 	if helperKey, ok := helperRoleLabelKey(oldEnv.Metadata.Labels, cfg, enabledIntegrations); ok {
 		return helperKey + "=" + workloadRoleHelper
 	}
+	inferGuard := !allowedController && isInferenceIntegrationEnabled(cfg, enabledIntegrations)
+	kfGuard := !allowedController && isKubeflowEnabled(cfg, enabledIntegrations)
+	if ref := controllerOwnerRef(oldEnv.Metadata.OwnerReferences); ref != nil {
+		if inferGuard && strings.HasPrefix(ref.APIVersion, inferenceMetadataPrefix) {
+			return "controller ownerReference " + ref.APIVersion + "/" + ref.Kind
+		}
+		if kfGuard && strings.HasPrefix(ref.APIVersion, trainerAPIVersionPrefix) {
+			return "controller ownerReference " + ref.APIVersion + "/" + ref.Kind
+		}
+	}
+	if inferGuard && (hasPrefixKey(oldEnv.Metadata.Labels, inferenceMetadataPrefix) || hasPrefixKey(oldEnv.Metadata.Annotations, inferenceMetadataPrefix)) {
+		return inferenceMetadataPrefix + "*"
+	}
 	if oldCronMeta != nil {
 		if oldCronMeta.annotations[naming.AnnotationTrustedWorkload] == valueTrue {
 			return naming.AnnotationTrustedWorkload
 		}
 		if helperKey, ok := helperRoleLabelKey(oldCronMeta.labels, cfg, enabledIntegrations); ok {
 			return helperKey + "=" + workloadRoleHelper
+		}
+		if inferGuard && (hasPrefixKey(oldCronMeta.labels, inferenceMetadataPrefix) || hasPrefixKey(oldCronMeta.annotations, inferenceMetadataPrefix)) {
+			return inferenceMetadataPrefix + "*"
 		}
 	}
 	for i := range oldTemplates {
@@ -683,6 +732,13 @@ func findProtectedWorkloadMarker(
 		}
 		if helperKey, ok := helperRoleLabelKey(oldTemplates[i].labels, cfg, enabledIntegrations); ok {
 			return helperKey + "=" + workloadRoleHelper
+		}
+		if inferGuard &&
+			(hasPrefixKey(oldTemplates[i].parentLabels, inferenceMetadataPrefix) ||
+				hasPrefixKey(oldTemplates[i].parentAnnotations, inferenceMetadataPrefix) ||
+				hasPrefixKey(oldTemplates[i].labels, inferenceMetadataPrefix) ||
+				hasPrefixKey(oldTemplates[i].annotations, inferenceMetadataPrefix)) {
+			return inferenceMetadataPrefix + "*"
 		}
 	}
 	return ""
@@ -1091,30 +1147,8 @@ func (m *WorkloadMutator) maybeInjectTopLevelQueue(
 	if trusted && (isHelper || isServingWorkloadKind(env.Kind)) {
 		return nil
 	}
-	if isServingWorkloadKind(env.Kind) && len(templates) > 0 {
-		topQ := env.Metadata.Labels[labelKueueQueueName]
-		tmplQ := templates[0].labels[labelKueueQueueName]
-		if topQ != "" && tmplQ != "" && topQ != tmplQ {
-			return denyErr(
-				reasonQueuePolicy,
-				"conflicting %s label between workload metadata (%q) and pod template (%q)",
-				labelKueueQueueName, topQ, tmplQ,
-			)
-		}
-		chosen := tmplQ
-		if chosen == "" {
-			chosen = topQ
-		}
-		if chosen == "" {
-			chosen = defaultQueue
-		}
-		if chosen != "" && env.Metadata.Labels[labelKueueQueueName] != chosen {
-			if env.Metadata.Labels == nil {
-				env.Metadata.Labels = map[string]string{}
-			}
-			env.Metadata.Labels[labelKueueQueueName] = chosen
-		}
-		return nil
+	if (isServingWorkloadKind(env.Kind) || env.Kind == kindLeaderWorkerSet) && len(templates) > 0 {
+		return resolveServingOrLWSTopLevelQueue(env, templates, defaultQueue)
 	}
 	if env.Kind == kindCronJob && cronMeta != nil {
 		chosen := cronMeta.labels[labelKueueQueueName]
@@ -1145,6 +1179,50 @@ func (m *WorkloadMutator) maybeInjectTopLevelQueue(
 		env.Metadata.Labels = map[string]string{}
 	}
 	env.Metadata.Labels[labelKueueQueueName] = defaultQueue
+	return nil
+}
+
+func resolveServingOrLWSTopLevelQueue(
+	env *workloadEnvelope,
+	templates []extractedTemplate,
+	defaultQueue string,
+) error {
+	topQ := env.Metadata.Labels[labelKueueQueueName]
+	tmplQ := ""
+	for i := range templates {
+		q := templates[i].labels[labelKueueQueueName]
+		if q == "" {
+			continue
+		}
+		if topQ != "" && q != topQ {
+			return denyErr(
+				reasonQueuePolicy,
+				"conflicting %s label between workload metadata (%q) and pod template (%q)",
+				labelKueueQueueName, topQ, q,
+			)
+		}
+		if tmplQ != "" && q != tmplQ {
+			return denyErr(
+				reasonQueuePolicy,
+				"conflicting %s label across pod templates (%q vs %q)",
+				labelKueueQueueName, tmplQ, q,
+			)
+		}
+		tmplQ = q
+	}
+	chosen := tmplQ
+	if chosen == "" {
+		chosen = topQ
+	}
+	if chosen == "" {
+		chosen = defaultQueue
+	}
+	if chosen != "" && env.Metadata.Labels[labelKueueQueueName] != chosen {
+		if env.Metadata.Labels == nil {
+			env.Metadata.Labels = map[string]string{}
+		}
+		env.Metadata.Labels[labelKueueQueueName] = chosen
+	}
 	return nil
 }
 
@@ -1298,15 +1376,20 @@ func rejectKueueManagedTamperEnv(
 	return nil
 }
 
-const annotationKueuePodSuspendingParent = "kueue.x-k8s.io/pod-suspending-parent"
+const (
+	annotationKueuePodSuspendingParent = "kueue.x-k8s.io/pod-suspending-parent"
+	kindPersistentVolumeClaim          = "PersistentVolumeClaim"
+)
 
-func rejectSuspendingParentDiff(cur, old map[string]string, isUpdate bool) error {
+func rejectSuspendingParentDiff(cur, old map[string]string, isUpdate, allowLWSValue bool) error {
 	if v, has := cur[annotationKueuePodSuspendingParent]; has {
-		if !isUpdate || old == nil {
-			return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
-		}
-		if ov, ok := old[annotationKueuePodSuspendingParent]; !ok || ov != v {
-			return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
+		if !allowLWSValue || v != lwsSuspendingParentValue {
+			if !isUpdate || old == nil {
+				return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
+			}
+			if ov, ok := old[annotationKueuePodSuspendingParent]; !ok || ov != v {
+				return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
+			}
 		}
 	}
 	if isUpdate && old != nil {
@@ -1320,7 +1403,7 @@ func rejectSuspendingParentDiff(cur, old map[string]string, isUpdate bool) error
 }
 
 func rejectKueueSuspendingParentTamper(
-	isUpdate bool,
+	isUpdate, lwsAllowed bool,
 	env, oldEnv *workloadEnvelope,
 	templates, oldTemplates []extractedTemplate,
 	cronMeta, oldCronMeta *cronJobMetaState,
@@ -1329,7 +1412,7 @@ func rejectKueueSuspendingParentTamper(
 	if oldEnv != nil {
 		oldTopAnns = oldEnv.Metadata.Annotations
 	}
-	if err := rejectSuspendingParentDiff(env.Metadata.Annotations, oldTopAnns, isUpdate); err != nil {
+	if err := rejectSuspendingParentDiff(env.Metadata.Annotations, oldTopAnns, isUpdate, false); err != nil {
 		return err
 	}
 	if cronMeta != nil {
@@ -1337,7 +1420,7 @@ func rejectKueueSuspendingParentTamper(
 		if oldCronMeta != nil {
 			oldCronAnns = oldCronMeta.annotations
 		}
-		if err := rejectSuspendingParentDiff(cronMeta.annotations, oldCronAnns, isUpdate); err != nil {
+		if err := rejectSuspendingParentDiff(cronMeta.annotations, oldCronAnns, isUpdate, false); err != nil {
 			return err
 		}
 	}
@@ -1348,12 +1431,121 @@ func rejectKueueSuspendingParentTamper(
 	for i := range templates {
 		ot, hasOld := oldByPath[templates[i].path]
 		if templates[i].parentMetaPath != "" {
-			if err := rejectSuspendingParentDiff(templates[i].parentAnnotations, ot.parentAnnotations, isUpdate && hasOld); err != nil {
+			if err := rejectSuspendingParentDiff(templates[i].parentAnnotations, ot.parentAnnotations, isUpdate && hasOld, lwsAllowed); err != nil {
 				return err
 			}
 		}
-		if err := rejectSuspendingParentDiff(templates[i].annotations, ot.annotations, isUpdate && hasOld); err != nil {
+		if err := rejectSuspendingParentDiff(templates[i].annotations, ot.annotations, isUpdate && hasOld, lwsAllowed); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func rejectQueueClassTamperEnv(
+	req admission.Request,
+	env, oldEnv *workloadEnvelope,
+	templates, oldTemplates []extractedTemplate,
+	cronMeta, oldCronMeta *cronJobMetaState,
+) error {
+	newVals := collectSingleProtectedLabelEnv(env, templates, cronMeta, naming.LabelQueueClass)
+	if req.Operation != admissionv1.Update || oldEnv == nil {
+		if len(newVals) > 0 {
+			return fmt.Errorf("label %q is reserved for platform controllers", naming.LabelQueueClass)
+		}
+		return nil
+	}
+	oldVals := collectSingleProtectedLabelEnv(oldEnv, oldTemplates, oldCronMeta, naming.LabelQueueClass)
+	if !maps.Equal(newVals, oldVals) {
+		return fmt.Errorf("label %q is reserved for platform controllers", naming.LabelQueueClass)
+	}
+	return nil
+}
+
+func collectSingleProtectedLabelEnv(
+	env *workloadEnvelope,
+	templates []extractedTemplate,
+	cronMeta *cronJobMetaState,
+	targetKey string,
+) map[string]string {
+	var out map[string]string
+	record := func(scope string, m map[string]string) {
+		if v, ok := m[targetKey]; ok {
+			if out == nil {
+				out = make(map[string]string, 2)
+			}
+			out[scope+":"+targetKey] = v
+		}
+	}
+	record("top", env.Metadata.Labels)
+	if cronMeta != nil {
+		record("spec.jobTemplate", cronMeta.labels)
+	}
+	for i := range templates {
+		if templates[i].parentMetaPath != "" {
+			record(templates[i].parentMetaPath, templates[i].parentLabels)
+		}
+		record(templates[i].path, templates[i].labels)
+	}
+	if env.Kind == kindTrainJob && bytes.Contains(env.Spec, []byte(targetKey)) {
+		var spec struct {
+			PodTemplateOverrides []struct {
+				Metadata rawTemplateMeta `json:"metadata,omitempty"`
+			} `json:"podTemplateOverrides,omitempty"`
+			RuntimePatches []any `json:"runtimePatches,omitempty"`
+		}
+		if err := json.Unmarshal(env.Spec, &spec); err == nil {
+			for i := range spec.PodTemplateOverrides {
+				record("override["+strconv.Itoa(i)+"]", spec.PodTemplateOverrides[i].Metadata.Labels)
+			}
+			if len(spec.RuntimePatches) > 0 {
+				var walk func(v any, curPath string)
+				walk = func(v any, curPath string) {
+					switch t := v.(type) {
+					case map[string]any:
+						if kv, ok := t[metaKeyLabels].(map[string]any); ok {
+							if rawVal, exists := kv[targetKey]; exists {
+								if out == nil {
+									out = make(map[string]string, 2)
+								}
+								out[curPath+":"+targetKey] = fmt.Sprint(rawVal)
+							}
+						}
+						for k, child := range t {
+							walk(child, curPath+"."+k)
+						}
+					case []any:
+						for i, child := range t {
+							walk(child, curPath+"["+strconv.Itoa(i)+"]")
+						}
+					}
+				}
+				walk(spec.RuntimePatches, "spec.runtimePatches")
+			}
+		}
+	}
+	return out
+}
+
+func validateStatefulSetVolumeClaimTemplates(specRaw json.RawMessage) error {
+	if !isNonNullJSON(specRaw) {
+		return nil
+	}
+	var s struct {
+		VolumeClaimTemplates []corev1.PersistentVolumeClaim `json:"volumeClaimTemplates,omitempty"`
+	}
+	if err := json.Unmarshal(specRaw, &s); err != nil {
+		return fmt.Errorf("decode StatefulSet volumeClaimTemplates: %w", err)
+	}
+	for i := range s.VolumeClaimTemplates {
+		vct := &s.VolumeClaimTemplates[i]
+		if ds := vct.Spec.DataSource; ds != nil && ds.Kind == kindPersistentVolumeClaim &&
+			isReservedTenantPVCName(strings.TrimSpace(ds.Name)) {
+			return fmt.Errorf("volumeClaimTemplates[%d]: cloning reserved managed PVC %q is forbidden in Workspace namespaces", i, ds.Name)
+		}
+		if dsr := vct.Spec.DataSourceRef; dsr != nil && dsr.Kind == kindPersistentVolumeClaim &&
+			isReservedTenantPVCName(strings.TrimSpace(dsr.Name)) {
+			return fmt.Errorf("volumeClaimTemplates[%d]: cloning reserved managed PVC %q is forbidden in Workspace namespaces", i, dsr.Name)
 		}
 	}
 	return nil
@@ -1524,10 +1716,8 @@ func collectPreservedProtectedMetadataEnv(
 }
 
 func isProtectedMetadataPrefix(key string, cfg *platform.Config, enabledIntegrations map[string]bool) bool {
-	for _, p := range coreProtectedMetadataPrefixes {
-		if strings.HasPrefix(key, p) {
-			return true
-		}
+	if isCNIOrCoreProtectedPrefix(key, cfg) {
+		return true
 	}
 	if key == naming.LabelWorkloadRole {
 		return true
@@ -1867,7 +2057,7 @@ func applyServingQueueLabels(
 	tmplLabels *map[string]string,
 	ensureLabelsWritable, ensureSpecSnap func(),
 ) bool {
-	if wctx.trusted || (!isServingWorkloadKind(wctx.env.Kind) && wctx.env.Kind != kindSandbox) || wctx.effectiveQueue == "" {
+	if wctx.trusted || (!isServingWorkloadKind(wctx.env.Kind) && wctx.env.Kind != kindSandbox && wctx.env.Kind != kindLeaderWorkerSet) || wctx.effectiveQueue == "" {
 		return false
 	}
 	changed := false
@@ -1937,7 +2127,7 @@ func (m *WorkloadMutator) mutatePodTemplateWithInstanceType(
 	// Defer CNI/Spiderpool and security.workspace.scclabs.dev/* grant annotations
 	// to PodMutator so direct user-authored CNI/MIG grants on workload templates
 	// are always rejected.
-	specChanged := applyInstanceTypeToPodSpecWithHook(podSpec, tmplAnns, it, rdmaRequested, false, ensureSpecSnap, extraGPUs...)
+	specChanged := applyInstanceTypeToPodSpecWithConfig(podSpec, tmplAnns, it, rdmaRequested, false, ensureSpecSnap, wctx.cfg, extraGPUs...)
 	ensureSpecSnap()
 	if enforceAcceleratorDeviceIsolation(podSpec, wctx.cfg) {
 		specChanged = true
@@ -2242,11 +2432,11 @@ func validateTenantVolumesWithOpts(volumes []corev1.Volume, isAgentRunner bool) 
 			}
 			if v.Ephemeral.VolumeClaimTemplate != nil {
 				spec := v.Ephemeral.VolumeClaimTemplate.Spec
-				if spec.DataSource != nil && spec.DataSource.Kind == "PersistentVolumeClaim" &&
+				if spec.DataSource != nil && spec.DataSource.Kind == kindPersistentVolumeClaim &&
 					isReservedTenantPVCName(strings.TrimSpace(spec.DataSource.Name)) {
 					return fmt.Errorf("volume %q: cloning reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, spec.DataSource.Name)
 				}
-				if spec.DataSourceRef != nil && spec.DataSourceRef.Kind == "PersistentVolumeClaim" &&
+				if spec.DataSourceRef != nil && spec.DataSourceRef.Kind == kindPersistentVolumeClaim &&
 					isReservedTenantPVCName(strings.TrimSpace(spec.DataSourceRef.Name)) {
 					return fmt.Errorf("volume %q: cloning reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, spec.DataSourceRef.Name)
 				}
@@ -2303,10 +2493,16 @@ func validateAgentRunnerWorkload(
 	switch env.Kind {
 	case kindDeployment, kindReplicaSet, kindStatefulSet:
 		var s struct {
-			Replicas *int32 `json:"replicas,omitempty"`
+			Replicas             *int32            `json:"replicas,omitempty"`
+			VolumeClaimTemplates []json.RawMessage `json:"volumeClaimTemplates,omitempty"`
 		}
-		if err := json.Unmarshal(env.Spec, &s); err == nil && s.Replicas != nil && *s.Replicas > agentMaxReplicas {
-			return fmt.Sprintf("ws-agent-runner %s replicas %d exceeds maximum allowed (%d)", env.Kind, *s.Replicas, agentMaxReplicas)
+		if err := json.Unmarshal(env.Spec, &s); err == nil {
+			if s.Replicas != nil && *s.Replicas > agentMaxReplicas {
+				return fmt.Sprintf("ws-agent-runner %s replicas %d exceeds maximum allowed (%d)", env.Kind, *s.Replicas, agentMaxReplicas)
+			}
+			if env.Kind == kindStatefulSet && len(s.VolumeClaimTemplates) > 0 {
+				return "ws-agent-runner StatefulSet cannot specify spec.volumeClaimTemplates"
+			}
 		}
 	case kindJob:
 		var s struct {

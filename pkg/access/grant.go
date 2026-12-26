@@ -271,6 +271,14 @@ func (c *Client) grantServiceAccount(
 		}},
 	}
 	if err := c.ensureRoleBinding(ctx, rb, allowRoleChange); err != nil {
+		if existingSA == nil && sa != nil {
+			delOpts := metav1.DeleteOptions{}
+			if sa.UID != "" {
+				uid := sa.UID
+				delOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+			}
+			_ = c.Kube.CoreV1().ServiceAccounts(accNS).Delete(ctx, sa.Name, delOpts)
+		}
 		return nil, fmt.Errorf("ensure RoleBinding %s/%s: %w", targetNS, rbName, err)
 	}
 	// Sync existing SA labels/annotations ONLY AFTER ensureRoleBinding succeeds so a
@@ -525,18 +533,66 @@ func (c *Client) ResolveServiceAccount(
 		return sa, nil
 	}
 
+	var firstScopeErr error
 	candidates := tenantSACandidates(workspace, targetNS, subjectOrName)
 	for _, name := range candidates {
 		sa, err := saClient.Get(ctx, name, metav1.GetOptions{})
 		if err == nil {
 			if scopeErr := validateTenantSAScope(sa, workspace, targetNS); scopeErr != nil {
-				return nil, scopeErr
+				if firstScopeErr == nil {
+					firstScopeErr = scopeErr
+				}
+				continue
 			}
 			return sa, nil
 		}
 		if !apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("get ServiceAccount %s/%s: %w", accNS, name, err)
 		}
+	}
+
+	subject := strings.TrimSpace(subjectOrName)
+	if subject != "" {
+		sel, selErr := labels.ValidatedSelectorFromSet(labels.Set{
+			naming.LabelManagedBy:    naming.ManagedBy,
+			naming.LabelIdentityTier: naming.IdentityTierTenant,
+		})
+		if selErr == nil {
+			saList, listErr := saClient.List(ctx, metav1.ListOptions{LabelSelector: sel.String()})
+			if listErr != nil && !apierrors.IsForbidden(listErr) {
+				return nil, fmt.Errorf("list ServiceAccounts in %s: %w", accNS, listErr)
+			}
+			if listErr == nil {
+				var matches []*corev1.ServiceAccount
+				for i := range saList.Items {
+					cand := &saList.Items[i]
+					if validateTenantSAScope(cand, workspace, targetNS) != nil {
+						continue
+					}
+					if strings.TrimSpace(cand.Annotations[naming.AnnotationSubject]) == subject {
+						matches = append(matches, cand)
+					}
+				}
+				if len(matches) == 1 {
+					return matches[0], nil
+				}
+				if len(matches) > 1 {
+					names := make([]string, 0, len(matches))
+					for _, m := range matches {
+						names = append(names, m.Name)
+					}
+					slices.Sort(names)
+					return nil, fmt.Errorf(
+						"multiple tenant ServiceAccounts match subject %q in %s (%s); pass --name explicitly",
+						subjectOrName, accNS, strings.Join(names, ", "),
+					)
+				}
+			}
+		}
+	}
+
+	if firstScopeErr != nil {
+		return nil, firstScopeErr
 	}
 	return nil, fmt.Errorf("tenant ServiceAccount for subject %q not found in %s", subjectOrName, accNS)
 }
@@ -619,11 +675,14 @@ func (c *Client) DeleteExternalSubject(ctx context.Context, targetNS, kind, subj
 	}
 	subject = strings.TrimSpace(subject)
 	targetNS = strings.TrimSpace(targetNS)
+	if targetNS == "" {
+		return fmt.Errorf("target namespace is required")
+	}
 	if err := ValidateSubject(k, subject); err != nil {
 		return err
 	}
-	if _, _, err := c.validateTargetNamespaceMeta(ctx, targetNS); err != nil {
-		return err
+	if naming.IsReservedNamespace(targetNS, c.platformNS(), c.accountsNS(), c.managersNS()) {
+		return fmt.Errorf("namespace %q is reserved by the platform", targetNS)
 	}
 	rbName := naming.ExternalSubjectRoleBindingName(k, subject)
 	rbClient := c.Kube.RbacV1().RoleBindings(targetNS)
@@ -642,6 +701,35 @@ func (c *Client) DeleteExternalSubject(ctx context.Context, targetNS, kind, subj
 		return nil
 	}
 	return err
+}
+
+func subjectRecordFromSA(sa *corev1.ServiceAccount, now time.Time) SubjectRecord {
+	status := StatusActive
+	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
+		status = StatusSuspended
+	} else if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		status = StatusFrozen
+	} else if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
+		if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
+			status = StatusExpired
+		}
+	}
+	return SubjectRecord{
+		Name:                 sa.Name,
+		Kind:                 KindServiceAccount,
+		Subject:              sa.Annotations[naming.AnnotationSubject],
+		Namespace:            sa.Labels[naming.LabelAccessNamespace],
+		Workspace:            sa.Labels[naming.LabelWorkspace],
+		Role:                 sa.Labels[naming.LabelAccessRole],
+		Status:               status,
+		ServiceAccount:       sa.Name,
+		RoleBinding:          naming.TenantRoleBindingName(sa.Name),
+		RevocationGeneration: ParseGeneration(sa.Annotations[naming.AnnotationRevocationGeneration]),
+		LastIssuedAt:         sa.Annotations[naming.AnnotationLastIssuedAt],
+		LastExpiresAt:        sa.Annotations[naming.AnnotationLastExpiresAt],
+		ExpiresAt:            sa.Annotations[naming.AnnotationExpiresAt],
+		CreatedAt:            sa.CreationTimestamp.Time,
+	}
 }
 
 // List returns all managed Tier 2 subjects (both ServiceAccounts in accountsNS and OIDC
@@ -674,32 +762,10 @@ func (c *Client) List(ctx context.Context, workspace, targetNS string) ([]Subjec
 	records := make([]SubjectRecord, 0, len(saList.Items))
 	for i := range saList.Items {
 		sa := &saList.Items[i]
-		status := StatusActive
-		if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
-			status = StatusSuspended
-		} else if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
-			status = StatusFrozen
-		} else if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
-			if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
-				status = StatusExpired
-			}
+		if workspace != "" && sa.Labels[naming.LabelWorkspace] != "" && sa.Labels[naming.LabelWorkspace] != workspace {
+			continue
 		}
-		records = append(records, SubjectRecord{
-			Name:                 sa.Name,
-			Kind:                 KindServiceAccount,
-			Subject:              sa.Annotations[naming.AnnotationSubject],
-			Namespace:            sa.Labels[naming.LabelAccessNamespace],
-			Workspace:            sa.Labels[naming.LabelWorkspace],
-			Role:                 sa.Labels[naming.LabelAccessRole],
-			Status:               status,
-			ServiceAccount:       sa.Name,
-			RoleBinding:          naming.TenantRoleBindingName(sa.Name),
-			RevocationGeneration: ParseGeneration(sa.Annotations[naming.AnnotationRevocationGeneration]),
-			LastIssuedAt:         sa.Annotations[naming.AnnotationLastIssuedAt],
-			LastExpiresAt:        sa.Annotations[naming.AnnotationLastExpiresAt],
-			ExpiresAt:            sa.Annotations[naming.AnnotationExpiresAt],
-			CreatedAt:            sa.CreationTimestamp.Time,
-		})
+		records = append(records, subjectRecordFromSA(sa, now))
 	}
 
 	rbSelSet := labels.Set{

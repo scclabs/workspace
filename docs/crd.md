@@ -5,7 +5,7 @@
 | `InstanceType` | `it` | Cluster | 无（静态目录，CEL 准入校验） | 可选算力切片：CPU、内存、多厂商 GPU / 受控 MIG、RDMA（受限 CNI 注解白名单）、nodeSelector、容忍度（Tier 0 可写） |
 | `ResourcePool` | `rp` | Cluster | 有 | 物理硬件池归组、污点权属、N+1 热备、Kueue TAS 拓扑声明、动态容量与 `freeGPUBuckets`/有界 `nodeSlots` 统计（Tier 0 可写） |
 | `Workspace` | `ws` | Cluster | 有 | 唯一租户治理边界：Namespace（`spec.namespace` 不可变，支持 `adoptExistingNamespace`、`namespaceMetadata`、`expiresAt`）+ 按需进程内投影 `network` / `quota` / `compute`（`reserved`/`ondemand`/`spot` 三层队列） / `storagePools` 白名单 + 可选异步 Harbor 镜像仓 `registry` + 共享资源同步 + 托管 RoleBinding 过期清理与无损冻结/恢复 |
-| `WorkspaceTemplate` | `wst` | Cluster | 无（Tier 0 模板目录，CEL 准入校验） | Tier 0 预置模板：`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,deletionProtection,lifecycle}`，在 `Workspace` 创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
+| `WorkspaceTemplate` | `wst` | Cluster | 无（Tier 0 模板目录，CEL 准入校验） | Tier 0 预置模板：`spec.defaults.{network,quota,compute,registry,storagePools,resourcePools,agentAccess,deletionProtection,lifecycle}`，在 `Workspace` 创建期一次性物化至 `Workspace.spec`（Tier 1 只读） |
 
 ---
 

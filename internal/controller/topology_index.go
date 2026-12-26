@@ -20,7 +20,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
+	"strconv"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
@@ -47,6 +49,7 @@ type ImmutableNodeView struct {
 
 type compiledPoolView struct {
 	Name          string
+	RawSelector   map[string]string
 	Selector      labels.Selector
 	EmptySelector bool
 }
@@ -232,28 +235,49 @@ func nodeMatchesPool(nv *ImmutableNodeView, pv *compiledPoolView) bool {
 	return !pv.EmptySelector && pv.Selector.Matches(labels.Set(nv.Node.Labels))
 }
 
+var stripTopologyNode = StripNodeCacheTransform()
+
+func isOlderNodeResourceVersion(existing, incoming *corev1.Node) bool {
+	if existing == nil || incoming == nil || existing.UID == "" || existing.UID != incoming.UID {
+		return false
+	}
+	oldRV, errOld := strconv.ParseUint(existing.ResourceVersion, 10, 64)
+	newRV, errNew := strconv.ParseUint(incoming.ResourceVersion, 10, 64)
+	return errOld == nil && errNew == nil && oldRV > 0 && newRV > 0 && newRV < oldRV
+}
+
 // UpsertNode updates the pre-parsed Node view and refreshes its reverse pool links.
 func (idx *ClusterTopologyIndex) UpsertNode(node *corev1.Node) {
 	if idx == nil || node == nil || node.Name == "" {
 		return
 	}
+	copied := node.DeepCopy()
+	if strippedObj, err := stripTopologyNode(copied); err == nil {
+		if strippedNode, ok := strippedObj.(*corev1.Node); ok && strippedNode != nil {
+			copied = strippedNode
+		}
+	}
 	view := &ImmutableNodeView{
-		Node:              node,
-		ManagedPoolTaints: resourcepool.ParseManagedPoolTaints(node.Annotations[naming.AnnotationManagedPoolTaints]),
-		PoolLabel:         node.Labels[naming.LabelPool],
-		AutoPoolLabel:     node.Labels[naming.LabelAutoPool],
+		Node:              copied,
+		ManagedPoolTaints: resourcepool.ParseManagedPoolTaints(copied.Annotations[naming.AnnotationManagedPoolTaints]),
+		PoolLabel:         copied.Labels[naming.LabelPool],
+		AutoPoolLabel:     copied.Labels[naming.LabelAutoPool],
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if prevPools := idx.nodeToPools[node.Name]; len(prevPools) > 0 {
+	if prev := idx.nodes[copied.Name]; prev != nil && isOlderNodeResourceVersion(prev.Node, copied) {
+		return
+	}
+
+	if prevPools := idx.nodeToPools[copied.Name]; len(prevPools) > 0 {
 		for _, pn := range prevPools {
 			if set := idx.poolToNodes[pn]; set != nil {
-				delete(set, node.Name)
+				delete(set, copied.Name)
 			}
 		}
 	}
-	idx.nodes[node.Name] = view
+	idx.nodes[copied.Name] = view
 
 	matched := make([]string, 0, 2)
 	for pn, pv := range idx.pools {
@@ -264,14 +288,14 @@ func (idx *ClusterTopologyIndex) UpsertNode(node *corev1.Node) {
 				set = make(map[string]struct{})
 				idx.poolToNodes[pn] = set
 			}
-			set[node.Name] = struct{}{}
+			set[copied.Name] = struct{}{}
 		}
 	}
 	slices.Sort(matched)
 	if len(matched) == 0 {
-		delete(idx.nodeToPools, node.Name)
+		delete(idx.nodeToPools, copied.Name)
 	} else {
-		idx.nodeToPools[node.Name] = matched
+		idx.nodeToPools[copied.Name] = matched
 	}
 }
 
@@ -295,12 +319,13 @@ func (idx *ClusterTopologyIndex) DeleteNode(nodeName string) {
 
 // UpsertPool updates the compiled pool selector and refreshes affected node links.
 func (idx *ClusterTopologyIndex) UpsertPool(pool *v1.ResourcePool) {
-	if idx == nil || pool == nil || pool.Name == "" {
+	if idx == nil || pool == nil || pool.Name == "" || !pool.DeletionTimestamp.IsZero() {
 		return
 	}
 	sel := labels.SelectorFromSet(pool.Spec.NodeSelector)
 	pv := &compiledPoolView{
 		Name:          pool.Name,
+		RawSelector:   maps.Clone(pool.Spec.NodeSelector),
 		Selector:      sel,
 		EmptySelector: sel.Empty(),
 	}
@@ -441,6 +466,73 @@ func (idx *ClusterTopologyIndex) RelevantNodesForPool(poolName string) []*Immuta
 	slices.SortFunc(out, func(a, b *ImmutableNodeView) int {
 		return cmp.Compare(a.Node.Name, b.Node.Name)
 	})
+	return out
+}
+
+// RelevantNodesForPoolSpec evaluates pool's relevant ImmutableNodeViews strictly under
+// RLock without mutating idx.pools, using the O(1) reverse index when idx.pools[pool.Name]
+// matches pool.Spec.NodeSelector and scanning idx.nodes read-only when the informer index
+// has not yet processed a selector update or already deleted the pool.
+func (idx *ClusterTopologyIndex) RelevantNodesForPoolSpec(pool *v1.ResourcePool) ([]*ImmutableNodeView, bool) {
+	if idx == nil || pool == nil || pool.Name == "" {
+		return nil, false
+	}
+	idx.mu.RLock()
+	synced := idx.nodeSynced == nil || idx.nodeSynced()
+	if !synced {
+		idx.mu.RUnlock()
+		return nil, false
+	}
+	var out []*ImmutableNodeView
+	if curPV, ok := idx.pools[pool.Name]; ok && maps.Equal(curPV.RawSelector, pool.Spec.NodeSelector) {
+		set := idx.poolToNodes[pool.Name]
+		if len(set) > 0 {
+			out = make([]*ImmutableNodeView, 0, len(set))
+			for nodeName := range set {
+				if nv := idx.nodes[nodeName]; nv != nil {
+					out = append(out, nv)
+				}
+			}
+		}
+		idx.mu.RUnlock()
+	} else {
+		sel := labels.SelectorFromSet(pool.Spec.NodeSelector)
+		tempPV := &compiledPoolView{
+			Name:          pool.Name,
+			RawSelector:   pool.Spec.NodeSelector,
+			Selector:      sel,
+			EmptySelector: sel.Empty(),
+		}
+		for _, nv := range idx.nodes {
+			if nodeMatchesPool(nv, tempPV) {
+				out = append(out, nv)
+			}
+		}
+		idx.mu.RUnlock()
+	}
+	slices.SortFunc(out, func(a, b *ImmutableNodeView) int {
+		return cmp.Compare(a.Node.Name, b.Node.Name)
+	})
+	return out, true
+}
+
+// NodesMatchingPoolSpec returns cached Nodes matching pool.Spec.NodeSelector under RLock
+// without mutating idx.pools.
+func (idx *ClusterTopologyIndex) NodesMatchingPoolSpec(pool *v1.ResourcePool) []*corev1.Node {
+	if idx == nil || pool == nil || len(pool.Spec.NodeSelector) == 0 {
+		return nil
+	}
+	sel := labels.SelectorFromSet(pool.Spec.NodeSelector)
+	views, ok := idx.RelevantNodesForPoolSpec(pool)
+	if !ok || len(views) == 0 {
+		return nil
+	}
+	out := make([]*corev1.Node, 0, len(views))
+	for _, nv := range views {
+		if nv != nil && nv.Node != nil && sel.Matches(labels.Set(nv.Node.Labels)) {
+			out = append(out, nv.Node)
+		}
+	}
 	return out
 }
 

@@ -99,6 +99,10 @@ func (c *Client) SyncProjectPolicies(
 				return err
 			}
 		}
+	} else if policies.ClearAutoScan && (policies.CurrentAutoScan == nil || *policies.CurrentAutoScan) {
+		if err := c.syncAutoScan(ctx, projectName, false); err != nil {
+			return err
+		}
 	}
 	if policies.ImmutableTagPatterns != nil || policies.ClearImmutableTags {
 		if err := c.syncImmutableTags(ctx, projectName, policies.ImmutableTagPatterns); err != nil {
@@ -359,13 +363,16 @@ func (c *Client) syncTagRetention(
 		if perr != nil {
 			return fmt.Errorf("update harbor retention policy %d for %s: %w", retentionID, projectName, perr)
 		}
-		if st != http.StatusOK && st != http.StatusNoContent {
+		if st == http.StatusOK || st == http.StatusNoContent {
+			return nil
+		}
+		if st != http.StatusNotFound {
 			return fmt.Errorf(
 				"update harbor retention policy %d for %s: status %d: %s",
 				retentionID, projectName, st, sanitizeErrorBody(body),
 			)
 		}
-		return nil
+		payload.ID = 0
 	}
 	st, body, perr := c.doJSON(ctx, http.MethodPost, "/api/v2.0/retentions", payload)
 	if perr != nil {

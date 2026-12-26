@@ -148,10 +148,12 @@ spec:
                 x-kubernetes-validations:
                 - message: rdma.resources must declare at least one positive RDMA
                     extended resource
-                  rule: size(self.resources) > 0 && self.resources.all(k, !(k in ['cpu',
-                    'memory', 'ephemeral-storage', 'nvidia.com/gpu', 'amd.com/gpu'])
-                    && !k.startsWith('hugepages-') && !k.endsWith('/gpu') && !k.startsWith('huawei.com/Ascend')
-                    && !k.startsWith('nvidia.com/mig-') && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))
+                  rule: size(self.resources) > 0 && self.resources.all(k, k.contains('/')
+                    && !k.startsWith('/') && !k.endsWith('/') && !k.startsWith('kubernetes.io/')
+                    && !k.startsWith('k8s.io/') && !(k in ['cpu', 'memory', 'ephemeral-storage',
+                    'nvidia.com/gpu', 'amd.com/gpu']) && !k.startsWith('hugepages-')
+                    && !k.endsWith('/gpu') && !k.startsWith('huawei.com/Ascend') &&
+                    !k.startsWith('nvidia.com/mig-') && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))
                 - message: rdma.annotations is only allowed when mode is Multus
                   rule: '!has(self.mode) || self.mode != ''IB'' || !has(self.annotations)
                     || size(self.annotations) == 0'
@@ -214,6 +216,8 @@ spec:
               rule: quantity(string(self.cpu)).isGreaterThan(quantity('0'))
             - message: spec.memory must be greater than zero
               rule: quantity(string(self.memory)).isGreaterThan(quantity('0'))
+            - message: spec.ephemeralStorage must be greater than zero
+              rule: '!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity(''0''))'
             - message: spec.gpuModel requires spec.gpu to be greater than zero
               rule: '!has(self.gpuModel) || size(self.gpuModel) == 0 || (has(self.gpu)
                 && self.gpu > 0)'

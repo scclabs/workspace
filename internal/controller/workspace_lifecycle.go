@@ -19,7 +19,9 @@ package controller
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +58,8 @@ const (
 	podSecurityLabelEnforce = podSecurityLabelPrefix + "enforce"
 	podSecurityLabelAudit   = podSecurityLabelPrefix + "audit"
 	podSecurityLabelWarn    = podSecurityLabelPrefix + "warn"
+
+	annotationCustomMetadataHash = "workspace.scclabs.dev/custom-metadata-hash"
 )
 
 func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool, time.Duration) {
@@ -285,6 +289,7 @@ var workspaceConditionalNamespaceAnnotations = []string{
 	naming.AnnotationHasSharedResources,
 	naming.AnnotationTrashRetention,
 	naming.AnnotationAdopted,
+	annotationCustomMetadataHash,
 }
 
 func workspaceNamespaceNeedsApply(desired, cur *corev1.Namespace, ws, orig *v1.Workspace) bool {
@@ -348,6 +353,9 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 			return nil, adopted, hadShared, &namespaceTerminatingError{ns: ns}
 		}
 	case apierrors.IsNotFound(err):
+		if ws.Spec.AdoptExistingNamespace {
+			return nil, false, false, &namespaceNotFoundError{ns: ns}
+		}
 		adopted = false
 	default:
 		return nil, false, false, err
@@ -454,20 +462,48 @@ func projectPodSecurityLabels(labels map[string]string, ps platform.PodSecurityC
 	}
 }
 
-func copyAllowedNamespaceMetadata(dstLabels, dstAnns map[string]string, metaSpec *v1.NamespaceMetadataSpec, cfg *platform.Config) {
+func copyAllowedNamespaceMetadata(
+	dstLabels, dstAnns map[string]string,
+	metaSpec *v1.NamespaceMetadataSpec,
+	cfg *platform.Config,
+) string {
 	if metaSpec == nil {
-		return
+		return ""
 	}
+	var lblKeys, annKeys []string
 	for k, v := range metaSpec.Labels {
 		if !isForbiddenNamespaceMetadataKey(k, cfg) {
 			dstLabels[k] = v
+			lblKeys = append(lblKeys, k)
 		}
 	}
 	for k, v := range metaSpec.Annotations {
 		if !isForbiddenNamespaceMetadataKey(k, cfg) {
 			dstAnns[k] = v
+			annKeys = append(annKeys, k)
 		}
 	}
+	if len(lblKeys) == 0 && len(annKeys) == 0 {
+		return ""
+	}
+	slices.Sort(lblKeys)
+	slices.Sort(annKeys)
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("L:"))
+	for _, k := range lblKeys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(dstLabels[k]))
+		_, _ = h.Write([]byte{0})
+	}
+	_, _ = h.Write([]byte("A:"))
+	for _, k := range annKeys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(dstAnns[k]))
+		_, _ = h.Write([]byte{0})
+	}
+	return fmt.Sprintf("%016x", h.Sum64())
 }
 
 func boolOrDefault(p *bool, def bool) bool {
@@ -482,7 +518,9 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 ) (map[string]string, map[string]string) {
 	labels := map[string]string{}
 	annotations := map[string]string{}
-	copyAllowedNamespaceMetadata(labels, annotations, ws.Spec.NamespaceMetadata, cfg)
+	if customMetaHash := copyAllowedNamespaceMetadata(labels, annotations, ws.Spec.NamespaceMetadata, cfg); customMetaHash != "" {
+		annotations[annotationCustomMetadataHash] = customMetaHash
+	}
 
 	maps.Copy(labels, r.workspaceLabels(ws))
 	instanceTypePolicy := effectiveInstanceTypePolicy(ws, cfg)
@@ -570,17 +608,8 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		}
 	}
 
-	if nsOwned && !retainPolicy {
-		if !r.NetworkDisabled {
-			if err := r.cleanupNetworkStage(ctx, cfg, ns); err != nil {
-				return err
-			}
-		}
-		if !r.QuotaDisabled {
-			if err := r.cleanupQuotaStage(ctx, ns); err != nil {
-				return err
-			}
-		}
+	if err := r.cleanupStageResourcesForFinalize(ctx, cfg, ns, nsOwned, retainPolicy); err != nil {
+		return err
 	}
 
 	if !r.CoreWorkspaceDisabled {
@@ -607,6 +636,31 @@ func (r *WorkspaceReconciler) finalize(ctx context.Context, ws *v1.Workspace, cf
 		return nil
 	}
 	return r.finalizeDeletedWorkspace(ctx, ws, ns, cur, nsOwned)
+}
+
+func (r *WorkspaceReconciler) cleanupStageResourcesForFinalize(
+	ctx context.Context, cfg *platform.Config, ns string, nsOwned, retainPolicy bool,
+) error {
+	if !nsOwned {
+		return nil
+	}
+	if !retainPolicy {
+		if !r.NetworkDisabled {
+			if err := r.cleanupNetworkStage(ctx, cfg, ns); err != nil {
+				return err
+			}
+		}
+		if !r.QuotaDisabled {
+			if err := r.cleanupQuotaStage(ctx, ns); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if r.CoreWorkspaceDisabled && !r.NetworkDisabled {
+		return r.cleanupReferenceGrant(ctx, cfg, ns)
+	}
+	return nil
 }
 
 func (r *WorkspaceReconciler) finalizeDeletedWorkspace(
@@ -640,6 +694,11 @@ func (r *WorkspaceReconciler) finalizeRetainedWorkspace(
 	// including the platform-default isolation projected for an omitted spec.network.
 	keepNetwork := r.networkIsolationDesired(ws, cfg)
 	if nsOwned {
+		if !r.NetworkDisabled {
+			if err := r.cleanupReferenceGrant(ctx, cfg, ns); err != nil {
+				return err
+			}
+		}
 		if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
 			return err
 		}
@@ -659,43 +718,60 @@ type reconcileStageResult struct {
 	quotaReady   bool
 	queueReady   bool
 	sharedReady  bool
+	sharedRan    bool
+	sharedResync time.Duration
 	rbRequeue    time.Duration
 }
 
 func (r *WorkspaceReconciler) reconcileSharedStageIfNeeded(
 	ctx context.Context, ws *v1.Workspace, curNS *corev1.Namespace, cfg *platform.Config, ns string,
 	adopted, hadShared bool, prev *workspaceSyncState, digests workspaceStageDigests,
-) (bool, time.Duration, error) {
+) (bool, bool, time.Duration, time.Duration, error) {
+	syncShared := boolOrDefault(ws.Spec.SyncSharedResources, !adopted)
+	crossNSActive := syncShared && hasCrossNamespaceSharedRefs(cfg, r.platformNamespace(), !r.SharedSecretSyncDisabled)
 	if prev != nil && (prev.dirtyStages&stageShared) == 0 && prev.lastSharedReady && prev.digests.shared == digests.shared {
-		return true, 0, nil
+		if !crossNSActive {
+			return true, false, 0, 0, nil
+		}
+		now := r.now()
+		if !prev.lastSharedSyncAt.IsZero() && now.Sub(prev.lastSharedSyncAt) < crossNSSharedResyncInterval {
+			rem := crossNSSharedResyncInterval - now.Sub(prev.lastSharedSyncAt)
+			return true, false, rem, rem, nil
+		}
 	}
 	// Always provision CSI mask ConfigMaps even when syncSharedResources=false (e.g. adopted
 	// Workspaces) because PodMutator enforces CSI config masking whenever csiConfigMasks are configured.
 	if err := ensureCSIMaskConfigMapsForNS(ctx, r.Client, cfg, ns, ws.Name, ShardLabelValue(ws.Name, r.ShardCount)); err != nil {
-		return false, 0, err
+		return false, false, 0, 0, err
 	}
 	// LEG-03: WorkspaceReconciler exclusively owns shared resources and CSI mask ConfigMaps
 	// for Workspace-backed namespaces. When syncSharedResources is disabled (or toggled off),
 	// clean up any previously mirrored resources instead of racing with NamespaceSyncReconciler.
-	if !boolOrDefault(ws.Spec.SyncSharedResources, !adopted) {
+	if !syncShared {
 		if hadShared {
 			if err := r.cleanupSharedResources(ctx, ws.Name, ns); err != nil {
-				return false, 0, err
+				return false, false, 0, 0, err
 			}
 			if err := patchNamespaceLabelsAndAnnotations(ctx, r.Client, curNS, nil, map[string]string{
 				naming.AnnotationHasSharedResources: "",
 			}); err != nil {
-				return false, 0, err
+				return false, false, 0, 0, err
 			}
 		}
-		return true, 0, nil
+		return true, true, 0, 0, nil
 	}
 	requeue, err := r.reconcileSharedResources(ctx, ws, cfg, ns, hadShared)
 	if err != nil {
-		return false, 0, err
+		return false, false, 0, 0, err
 	}
 	// BUG-10: do not mark sharedReady=true while waiting on ServiceAccount/default attachment.
-	return requeue == 0, requeue, nil
+	ready := requeue == 0
+	var periodicResync time.Duration
+	if crossNSActive {
+		periodicResync = crossNSSharedResyncInterval
+		requeue = minPositiveDuration(requeue, crossNSSharedResyncInterval)
+	}
+	return ready, true, requeue, periodicResync, nil
 }
 
 func (r *WorkspaceReconciler) reconcileCoreStages(
@@ -743,13 +819,14 @@ func (r *WorkspaceReconciler) reconcileCoreStages(
 
 func (r *WorkspaceReconciler) evaluateRegistryReadiness(ws *v1.Workspace) bool {
 	if r.RegistryAsyncEnabled {
-		if ws.Spec.Registry == nil {
+		if ws.Spec.Registry == nil || !ws.Spec.Registry.IsEnabled() {
 			return true
 		}
-		if !ws.Spec.Registry.IsEnabled() {
-			return true
+		if ws.Status.Registry == nil || ws.Status.Registry.Phase != registryPhaseReady {
+			return false
 		}
-		return meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionRegistry)
+		cond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionRegistry)
+		return cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason != reasonDisabled
 	}
 	// When Harbor async reconciler is disabled on this operator, maintain Disabled status inline.
 	prevProj := preservedProvisionedProject(ws.Status.Registry)
@@ -809,9 +886,12 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	}
 
 	sharedReady := true
-	var sharedRequeue time.Duration
+	var sharedRan bool
+	var sharedRequeue, sharedResync time.Duration
 	if !r.CoreWorkspaceDisabled {
-		sharedReady, sharedRequeue, err = r.reconcileSharedStageIfNeeded(ctx, ws, curNS, cfg, ns, adopted, hadShared, prev, digests)
+		sharedReady, sharedRan, sharedRequeue, sharedResync, err = r.reconcileSharedStageIfNeeded(
+			ctx, ws, curNS, cfg, ns, adopted, hadShared, prev, digests,
+		)
 		if err != nil {
 			return false, effectiveSuspend, ttlRequeue, stageRes, err
 		}
@@ -822,6 +902,8 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 		return false, effectiveSuspend, ttlRequeue, stageRes, err
 	}
 	stageRes.sharedReady = sharedReady
+	stageRes.sharedRan = sharedRan
+	stageRes.sharedResync = sharedResync
 
 	registryReady := r.evaluateRegistryReadiness(ws)
 
@@ -956,6 +1038,7 @@ func (r *WorkspaceReconciler) cleanupRetainedNamespace(
 		naming.AnnotationTrashRetention:     "",
 		naming.AnnotationAdopted:            "",
 		naming.AnnotationHasSharedResources: "",
+		annotationCustomMetadataHash:        "",
 	}
 	return patchNamespaceLabelsAndAnnotations(ctx, r.Client, cur, labelDeletions, annDeletions)
 }

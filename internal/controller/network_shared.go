@@ -227,7 +227,7 @@ func allowCIDRWithDenies(allowCIDR string, denyPrefixes []netip.Prefix) (network
 	trimmed := strings.TrimSpace(allowCIDR)
 	allowPrefix, err := netip.ParsePrefix(trimmed)
 	if err != nil {
-		return networkingv1.IPBlock{CIDR: trimmed}, true
+		return networkingv1.IPBlock{}, false
 	}
 	return allowPrefixWithDenies(allowPrefix, denyPrefixes)
 }
@@ -1924,6 +1924,7 @@ func deleteCiliumPolicyNamed(ctx context.Context, c client.Client, ns, name stri
 
 func buildMultiNetworkPolicy(
 	ns, policyFor string,
+	cfg *platform.Config,
 	labels map[string]string,
 	extraIngressNS []string,
 	extraEgressNS ...string,
@@ -1940,7 +1941,7 @@ func buildMultiNetworkPolicy(
 		for _, list := range lists {
 			for _, raw := range list {
 				allowed := strings.TrimSpace(raw)
-				if allowed == "" || isReservedTenantPeerNS(allowed, nil) {
+				if allowed == "" || isReservedTenantPeerNS(allowed, cfg) {
 					continue
 				}
 				if _, ok := seen[allowed]; ok {

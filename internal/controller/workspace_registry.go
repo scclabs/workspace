@@ -1017,6 +1017,7 @@ func (r *WorkspaceRegistryReconciler) syncHarborProjectPolicies(
 	}
 	hasPolicies := reg.AutoScan != nil || reg.ImmutableTagPatterns != nil || reg.TagRetention != nil
 	policyChanged := prevPolicyHash != "" && prevPolicyHash != policyHash
+	clearAutoScan := reg.AutoScan == nil && policyChanged
 	clearRetention := reg.TagRetention == nil && policyChanged
 	clearImmutable := reg.ImmutableTagPatterns == nil && policyChanged
 	if !hasPolicies && !policyChanged {
@@ -1036,6 +1037,7 @@ func (r *WorkspaceRegistryReconciler) syncHarborProjectPolicies(
 	}
 	policies := harbor.ProjectPolicies{
 		AutoScan:             reg.AutoScan,
+		ClearAutoScan:        clearAutoScan,
 		ImmutableTagPatterns: reg.ImmutableTagPatterns,
 		ClearImmutableTags:   clearImmutable,
 		TagRetention:         ret,

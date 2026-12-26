@@ -115,3 +115,59 @@ func TestAuditFixes_GPUSliceCountsOverflowAndWarmingReady(t *testing.T) {
 		}
 	}
 }
+
+func TestL03UsableMemoryAndInstanceTypeSlicingNoInt32Overflow(t *testing.T) {
+	cfg, err := platform.Parse(nil)
+	if err != nil {
+		t.Fatalf("platform.Parse(nil): %v", err)
+	}
+	// Extreme memory: 3000000000 GiB (> math.MaxInt32 GiB) would overflow signed int32 without clampInt32.
+	extremeMemBytes := int64(3_000_000_000) * gib
+	gpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "extreme-gpu-node",
+			Labels: map[string]string{naming.LabelGPUProduct: "NVIDIA-H800"},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:                    *resource.NewQuantity(128, resource.DecimalSI),
+				corev1.ResourceMemory:                 *resource.NewQuantity(extremeMemBytes, resource.BinarySI),
+				corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("8"),
+			},
+		},
+	}
+	cpuCores, memGiB := usableCPUAndMemoryGiB(gpuNode, cfg.InstanceTypes)
+	if cpuCores <= 0 || memGiB != math.MaxInt32 {
+		t.Fatalf("expected memGiB clamped to MaxInt32, got cpu=%d memGiB=%d", cpuCores, memGiB)
+	}
+
+	gpuFlavors := SynthesizeInstanceTypesFromNodesWithGPU([]*corev1.Node{gpuNode}, cfg.InstanceTypes, cfg.GPU)
+	if len(gpuFlavors) == 0 {
+		t.Fatal("expected GPU flavors synthesized for extreme node")
+	}
+	for _, fl := range gpuFlavors {
+		// Previously sig.memGiB * count overflowed int32 for count >= 2 and collapsed to 1Gi.
+		if fl.Spec.Memory.Value() <= gib {
+			t.Fatalf("GPU flavor %s overflowed memory slicing to %s", fl.Name, fl.Spec.Memory.String())
+		}
+	}
+
+	cpuNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "extreme-cpu-node"},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    *resource.NewQuantity(128, resource.DecimalSI),
+				corev1.ResourceMemory: *resource.NewQuantity(extremeMemBytes, resource.BinarySI),
+			},
+		},
+	}
+	cpuFlavors := SynthesizeInstanceTypesFromNodesWithGPU([]*corev1.Node{cpuNode}, cfg.InstanceTypes, cfg.GPU)
+	if len(cpuFlavors) == 0 {
+		t.Fatal("expected CPU flavors synthesized for extreme CPU node")
+	}
+	for _, fl := range cpuFlavors {
+		if fl.Spec.Memory.Value() <= gib {
+			t.Fatalf("CPU flavor %s overflowed memory slicing to %s", fl.Name, fl.Spec.Memory.String())
+		}
+	}
+}

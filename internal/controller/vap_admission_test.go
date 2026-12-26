@@ -399,8 +399,8 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		tamperDevBoxLabel.Labels["devbox.scclabs.dev/devbox"] = "other"
 		Expect(tenantCli.Update(ctx, tamperDevBoxLabel)).To(Satisfy(apierrors.IsForbidden))
 
-		// EphemeralContainer debugging on a DevBox Pod carrying a reserved Secret volume is allowed
-		// when the debug container does not mount the reserved Secret volume, and denied if it does.
+		// C-01: Protected DevBox Pods reject ALL tenant ephemeral container attachments
+		// (even clean ones dropping NET_RAW) and in-place container image mutations.
 		devboxSecPod := devboxPod.DeepCopy()
 		devboxSecPod.Name = "devbox-eph-secret-ok"
 		devboxSecPod.ResourceVersion = ""
@@ -424,12 +424,54 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}}
 		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephBad)).To(Satisfy(apierrors.IsForbidden))
 
-		ephOK := devboxSecPod.DeepCopy()
+		ephDevBoxDenied := devboxSecPod.DeepCopy()
+		ephDevBoxDenied.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:  "dbg-clean",
+				Image: "ubuntu:24.04",
+				SecurityContext: &corev1.SecurityContext{
+					Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}},
+				},
+			},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephDevBoxDenied)).To(Satisfy(apierrors.IsForbidden))
+
+		hijackDevBoxImg := devboxSecPod.DeepCopy()
+		hijackDevBoxImg.Spec.Containers[0].Image = "ubuntu:22.04"
+		Expect(tenantCli.Update(ctx, hijackDevBoxImg)).To(Satisfy(apierrors.IsForbidden))
+
+		// Contrast: an ordinary non-protected tenant Pod may still attach a clean ephemeral container.
+		normalPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "tenant-eph-ok", Namespace: testWS,
+				Labels: map[string]string{
+					"kueue.x-k8s.io/queue-name": "ondemand",
+					"kueue.x-k8s.io/managed":    "true",
+					naming.LabelInstanceType:    "cpu-4c16g",
+				},
+			},
+			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
+				SecurityContext: &corev1.PodSecurityContext{
+					SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+				},
+				Containers: []corev1.Container{{
+					Name:  "app",
+					Image: "ubuntu:24.04",
+					SecurityContext: &corev1.SecurityContext{
+						AllowPrivilegeEscalation: new(false),
+						Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}},
+					},
+				}},
+			},
+		}
+		Expect(tenantCli.Create(ctx, normalPod)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, normalPod)) })
+		ephOK := normalPod.DeepCopy()
 		ephOK.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
 			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
 				Name:  "dbg-clean",
 				Image: "ubuntu:24.04",
-				// Tenant-policy requires an explicit NET_RAW drop on ephemeral containers as well.
 				SecurityContext: &corev1.SecurityContext{
 					Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}},
 				},
@@ -1493,6 +1535,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				Name:      "sec12-frozen-rb",
 				Namespace: testWS,
 				Labels: map[string]string{
+					naming.LabelManagedBy:     naming.ManagedBy,
 					naming.LabelGrantedByTier: naming.IdentityTierPlatform,
 				},
 				Annotations: map[string]string{naming.AnnotationFrozenRoleRef: `{"subjects":[{"kind":"Group","name":"system:authenticated"}]}`},

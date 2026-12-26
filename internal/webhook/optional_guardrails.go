@@ -183,17 +183,18 @@ func applyOptionalNativePodSpec(
 	}
 
 	if bounds.nvidiaGPU > 0 {
-		if spec.RuntimeClassName == nil {
-			rc := runtimeClassNVIDIA
-			spec.RuntimeClassName = &rc
-			changed = true
-		}
 		if !hasToleration(spec.Tolerations, string(instancetype.ResourceGPU)) {
 			spec.Tolerations = append(spec.Tolerations, corev1.Toleration{
 				Key:      string(instancetype.ResourceGPU),
 				Operator: corev1.TolerationOpExists,
 				Effect:   corev1.TaintEffectNoSchedule,
 			})
+			changed = true
+		}
+	}
+	if spec.RuntimeClassName == nil {
+		if rc := resolveVendorRuntimeClassForPodSpec(spec, bounds.nvidiaGPU > 0, cfg); rc != "" {
+			spec.RuntimeClassName = &rc
 			changed = true
 		}
 	}
@@ -234,6 +235,30 @@ func applyOptionalNativePodSpec(
 	}
 
 	return changed, nil
+}
+
+func resolveVendorRuntimeClassForResource(gpuResName corev1.ResourceName, cfg *platform.Config) string {
+	for _, rule := range effectiveVendorRules(cfg) {
+		if rc := strings.TrimSpace(rule.RuntimeClassName); rc != "" && matchesVendorResource(gpuResName, rule) {
+			return rc
+		}
+	}
+	if instancetype.IsNVIDIAGPUResource(gpuResName) {
+		return runtimeClassNVIDIA
+	}
+	return ""
+}
+
+func resolveVendorRuntimeClassForPodSpec(spec *corev1.PodSpec, hasNVIDIAGPU bool, cfg *platform.Config) string {
+	for _, rule := range effectiveVendorRules(cfg) {
+		if rc := strings.TrimSpace(rule.RuntimeClassName); rc != "" && podSpecRequestsVendorResource(spec, rule) {
+			return rc
+		}
+	}
+	if hasNVIDIAGPU {
+		return runtimeClassNVIDIA
+	}
+	return ""
 }
 
 func rejectOptionalUnauthorizedDevices(spec *corev1.PodSpec, configuredRDMA corev1.ResourceList) error {

@@ -83,7 +83,7 @@ func newRootCmdWithNow(out, errOut io.Writer, loader func(*KubeFlags) (*Clients,
 			"  - `doctor`:     run read-only cluster or Workspace/Namespace diagnostics.\n" +
 			"  - `simulate`:   read-only What-If projection of a reserved-GPU change.\n" +
 			"  - `dry-run`:    rehearse a manifest through admission (Server-Side DryRun).\n" +
-			"  - `audit`:      export the multi-tenant compliance ledger (table/json/csv).\n" +
+			"  - `audit`:      export the multi-tenant compliance ledger (table/json/yaml/csv).\n" +
 			"  - `platform` (Tier 0 / cluster-admin only): manage global platform/workspace manager accounts in workspace-managers.\n" +
 			"  - `access`   (Tier 0 or Tier 1): manage per-Workspace or per-Namespace tenant ServiceAccount/OIDC access.",
 		SilenceUsage:  true,

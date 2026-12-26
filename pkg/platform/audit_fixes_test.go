@@ -17,6 +17,7 @@ limitations under the License.
 package platform
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -72,5 +73,86 @@ instanceTypes:
 				t.Fatalf("expected error mentioning instanceTypes.rdma.resources, got: %v", err)
 			}
 		})
+	}
+}
+
+func TestH09EffectiveVendorRulesMergesDefaultsAndClones(t *testing.T) {
+	// Partial override of built-in nvidia.com/gpu must retain MIGResourcePrefix,
+	// VoidIsolationEnvs, and ForbiddenEnvKeys from DefaultAcceleratorVendorRules.
+	gpuCfg := GPUConfig{
+		VendorRules: []AcceleratorVendorRule{
+			{
+				ResourcePrefix:   "nvidia.com/gpu",
+				RuntimeClassName: "nvidia-cdi",
+			},
+			{
+				// Explicit non-nil empty VoidIsolationEnvs must clear built-in envs,
+				// while unset ForbiddenEnvKeys inherits built-in AMD forbidden keys.
+				ResourcePrefix:    "amd.com/gpu",
+				VoidIsolationEnvs: map[string]string{},
+			},
+			{
+				ResourcePrefix:    "habana.ai/gaudi",
+				VoidIsolationEnvs: map[string]string{"HABANA_VISIBLE_DEVICES": ""},
+				ForbiddenEnvKeys:  []string{"HABANA_VISIBLE_DEVICES"},
+			},
+		},
+	}
+
+	rules := gpuCfg.EffectiveVendorRules()
+	byPrefix := make(map[string]AcceleratorVendorRule, len(rules))
+	for _, r := range rules {
+		byPrefix[r.ResourcePrefix] = r
+	}
+
+	nv, ok := byPrefix["nvidia.com/gpu"]
+	if !ok {
+		t.Fatalf("missing nvidia.com/gpu rule in %+v", rules)
+	}
+	if nv.RuntimeClassName != "nvidia-cdi" {
+		t.Fatalf("RuntimeClassName = %q, want nvidia-cdi", nv.RuntimeClassName)
+	}
+	if nv.MIGResourcePrefix != migResourcePrefix {
+		t.Fatalf("MIGResourcePrefix = %q, want %q", nv.MIGResourcePrefix, migResourcePrefix)
+	}
+	if nv.VoidIsolationEnvs["NVIDIA_VISIBLE_DEVICES"] != "void" {
+		t.Fatalf("expected built-in NVIDIA_VISIBLE_DEVICES=void preserved, got %v", nv.VoidIsolationEnvs)
+	}
+	if !slices.Equal(nv.ForbiddenEnvKeys, []string{"NVIDIA_VISIBLE_DEVICES", "NVIDIA_MOUNT_DEVICES"}) {
+		t.Fatalf("expected built-in NVIDIA ForbiddenEnvKeys preserved, got %v", nv.ForbiddenEnvKeys)
+	}
+
+	amd, ok := byPrefix["amd.com/gpu"]
+	if !ok {
+		t.Fatalf("missing amd.com/gpu rule in %+v", rules)
+	}
+	if amd.VoidIsolationEnvs == nil || len(amd.VoidIsolationEnvs) != 0 {
+		t.Fatalf("expected explicit non-nil empty VoidIsolationEnvs preserved, got %#v", amd.VoidIsolationEnvs)
+	}
+	if !slices.Contains(amd.ForbiddenEnvKeys, "ROCR_VISIBLE_DEVICES") {
+		t.Fatalf("expected built-in AMD ForbiddenEnvKeys preserved, got %v", amd.ForbiddenEnvKeys)
+	}
+
+	habana, ok := byPrefix["habana.ai/gaudi"]
+	if !ok {
+		t.Fatalf("missing custom habana.ai/gaudi rule in %+v", rules)
+	}
+	// Mutating returned maps/slices must not mutate input GPUConfig or subsequent calls.
+	habana.VoidIsolationEnvs["MUTATED"] = "1"
+	habana.ForbiddenEnvKeys[0] = "MUTATED"
+	nv.VoidIsolationEnvs["NVIDIA_VISIBLE_DEVICES"] = "all"
+
+	again := gpuCfg.EffectiveVendorRules()
+	for _, r := range again {
+		switch r.ResourcePrefix {
+		case "habana.ai/gaudi":
+			if _, leaked := r.VoidIsolationEnvs["MUTATED"]; leaked || r.ForbiddenEnvKeys[0] != "HABANA_VISIBLE_DEVICES" {
+				t.Fatalf("EffectiveVendorRules leaked caller mutation into GPUConfig: %+v", r)
+			}
+		case "nvidia.com/gpu":
+			if r.VoidIsolationEnvs["NVIDIA_VISIBLE_DEVICES"] != "void" {
+				t.Fatalf("EffectiveVendorRules failed to clone built-in rule map: %+v", r)
+			}
+		}
 	}
 }

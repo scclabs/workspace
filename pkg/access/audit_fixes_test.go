@@ -19,6 +19,7 @@ package access
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -231,4 +232,207 @@ func TestAuditFixes_GrantGuardsAndRotationConflictAndHelmMetadata(t *testing.T) 
 	if !errors.Is(err, ErrRotationConflict) {
 		t.Fatalf("expected ErrRotationConflict when UID changed after Delete 409, got %v", err)
 	}
+}
+
+func TestH06GrantRollsBackNewServiceAccountOnRoleBindingFailure(t *testing.T) {
+	ctx := context.Background()
+	kube := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: naming.AccountsNamespace, Labels: map[string]string{naming.LabelIdentity: naming.IdentityAccounts}}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-rb-fail", Labels: map[string]string{naming.LabelWorkspace: "team-rb-fail"}}},
+	)
+	var sawPrecondUID types.UID
+	kube.PrependReactor("create", "serviceaccounts", func(action ktesting.Action) (bool, runtime.Object, error) {
+		sa := action.(ktesting.CreateAction).GetObject().(*corev1.ServiceAccount)
+		if sa.UID == "" {
+			sa.UID = "uid-new-sa"
+		}
+		return false, nil, nil
+	})
+	kube.PrependReactor("create", "rolebindings", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: rbacv1.GroupName, Resource: "rolebindings"}, "denied", errors.New("vap blocked"))
+	})
+	kube.PrependReactor("delete", "serviceaccounts", func(action ktesting.Action) (bool, runtime.Object, error) {
+		da := action.(ktesting.DeleteActionImpl)
+		if da.GetDeleteOptions().Preconditions != nil && da.GetDeleteOptions().Preconditions.UID != nil {
+			sawPrecondUID = *da.GetDeleteOptions().Preconditions.UID
+		}
+		return false, nil, nil
+	})
+
+	c := NewClient(kube)
+	_, err := c.Grant(ctx, GrantOptions{
+		Namespace: "team-rb-fail",
+		Workspace: "team-rb-fail",
+		Kind:      KindServiceAccount,
+		Subject:   "alice",
+		Role:      naming.AccessRoleEdit,
+	})
+	if err == nil {
+		t.Fatal("expected Grant to fail when RoleBinding creation fails")
+	}
+	saName := naming.TenantServiceAccountName("team-rb-fail", "alice")
+	if _, getErr := kube.CoreV1().ServiceAccounts(naming.AccountsNamespace).Get(ctx, saName, metav1.GetOptions{}); !apierrors.IsNotFound(getErr) {
+		t.Fatalf("expected newly created SA %s rolled back on RoleBinding failure, got err=%v", saName, getErr)
+	}
+	if sawPrecondUID != "uid-new-sa" {
+		t.Fatalf("expected rollback delete to pass UID precondition uid-new-sa, got %q", sawPrecondUID)
+	}
+}
+
+func TestH08DeleteExternalSubjectWorksOnDelabeledAndTerminatingNamespace(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+	delabeledNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "standalone-delabeled"},
+	}
+	terminatingNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "team-terminating",
+			DeletionTimestamp: &now,
+		},
+	}
+	makeRB := func(ns, subj string) *rbacv1.RoleBinding {
+		return &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      naming.ExternalSubjectRoleBindingName(KindUser, subj),
+				Namespace: ns,
+				Labels:    map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelSubjectKind: KindUser},
+			},
+		}
+	}
+	kube := fake.NewSimpleClientset(
+		delabeledNS, terminatingNS,
+		makeRB("standalone-delabeled", "u1@example.com"),
+		makeRB("team-terminating", "u2@example.com"),
+	)
+	c := NewClient(kube)
+
+	if err := c.DeleteExternalSubject(ctx, "standalone-delabeled", KindUser, "u1@example.com"); err != nil {
+		t.Fatalf("DeleteExternalSubject on de-labeled namespace failed: %v", err)
+	}
+	if err := c.DeleteExternalSubject(ctx, "team-terminating", KindUser, "u2@example.com"); err != nil {
+		t.Fatalf("DeleteExternalSubject on terminating namespace failed: %v", err)
+	}
+	if err := c.DeleteExternalSubject(ctx, "kube-system", KindUser, "u1@example.com"); err == nil {
+		t.Fatal("expected DeleteExternalSubject to reject reserved namespace kube-system")
+	}
+}
+
+func TestH09AndM11ListCrossWorkspaceFilterResolveAndRotateCreateRetry(t *testing.T) {
+	ctx := context.Background()
+	accNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.AccountsNamespace, Labels: map[string]string{naming.LabelIdentity: naming.IdentityAccounts}},
+	}
+	// Collision: SA named "alice" belongs to ws-other, while target ws-target has custom-named SA for subject "alice".
+	otherSA := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "alice",
+			Namespace: naming.AccountsNamespace,
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelIdentityTier:    naming.IdentityTierTenant,
+				naming.LabelWorkspace:       "ws-other",
+				naming.LabelAccessNamespace: "shared-ns",
+				naming.LabelAccessRole:      naming.AccessRoleEdit,
+			},
+			Annotations: map[string]string{naming.AnnotationSubject: "alice"},
+		},
+	}
+	targetCustomSA := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "custom-target-alice",
+			Namespace: naming.AccountsNamespace,
+			Labels: map[string]string{
+				naming.LabelManagedBy:       naming.ManagedBy,
+				naming.LabelIdentityTier:    naming.IdentityTierTenant,
+				naming.LabelWorkspace:       "ws-target",
+				naming.LabelAccessNamespace: "shared-ns",
+				naming.LabelAccessRole:      naming.AccessRoleAdmin,
+			},
+			Annotations: map[string]string{naming.AnnotationSubject: "alice"},
+		},
+	}
+	kube := fake.NewSimpleClientset(accNS, otherSA, targetCustomSA)
+	c := NewClient(kube)
+
+	// H-09: List(ctx, "ws-target", "shared-ns") must skip otherSA (LabelWorkspace="ws-other").
+	recs, err := c.List(ctx, "ws-target", "shared-ns")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(recs) != 1 || recs[0].Name != "custom-target-alice" {
+		t.Fatalf("expected only custom-target-alice for ws-target, got %+v", recs)
+	}
+
+	// M-11: ResolveServiceAccount continues past scope-mismatched candidate "alice" and resolves custom-target-alice by subject.
+	resolved, err := c.ResolveServiceAccount(ctx, "ws-target", "shared-ns", "alice", "")
+	if err != nil {
+		t.Fatalf("ResolveServiceAccount failed: %v", err)
+	}
+	if resolved.Name != "custom-target-alice" {
+		t.Fatalf("resolved = %q, want custom-target-alice", resolved.Name)
+	}
+
+	// M-11: Ambiguous custom SAs for same subject in same scope must fail closed.
+	dupSA := targetCustomSA.DeepCopy()
+	dupSA.Name = "custom-target-alice-2"
+	if _, err := kube.CoreV1().ServiceAccounts(naming.AccountsNamespace).Create(ctx, dupSA, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ResolveServiceAccount(ctx, "ws-target", "shared-ns", "alice", ""); err == nil || !strings.Contains(err.Error(), "multiple") {
+		t.Fatalf("expected ambiguity error for duplicate subject SAs, got %v", err)
+	}
+
+	// M-11: RotateServiceAccountUID retries transient Create failure after Delete + waitServiceAccountGone.
+	flakyStore := &transientCreateFailSAStore{
+		sa: &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "wsa-ws-target-flaky",
+				Namespace:   naming.AccountsNamespace,
+				UID:         "uid-1",
+				Labels:      map[string]string{naming.LabelManagedBy: naming.ManagedBy},
+				Annotations: map[string]string{naming.AnnotationSubject: "flaky"},
+			},
+		},
+		failCreates: 2,
+	}
+	rotated, oldUID, err := RotateServiceAccountUID(ctx, flakyStore, naming.AccountsNamespace, "wsa-ws-target-flaky", RotateOptions{
+		PollInterval: time.Millisecond,
+		Timeout:      100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("expected RotateServiceAccountUID to recover from transient Create failures, got %v", err)
+	}
+	if oldUID != "uid-1" || rotated.UID != "uid-2" || flakyStore.createCalls != 3 {
+		t.Fatalf("unexpected rotation state: old=%s new=%s createCalls=%d", oldUID, rotated.UID, flakyStore.createCalls)
+	}
+}
+
+type transientCreateFailSAStore struct {
+	sa          *corev1.ServiceAccount
+	failCreates int
+	createCalls int
+}
+
+func (s *transientCreateFailSAStore) Get(_ context.Context, _, name string) (*corev1.ServiceAccount, error) {
+	if s.sa == nil {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "serviceaccounts"}, name)
+	}
+	return s.sa.DeepCopy(), nil
+}
+
+func (s *transientCreateFailSAStore) Delete(_ context.Context, _, _ string, _ types.UID) error {
+	s.sa = nil
+	return nil
+}
+
+func (s *transientCreateFailSAStore) Create(_ context.Context, desired *corev1.ServiceAccount) (*corev1.ServiceAccount, error) {
+	s.createCalls++
+	if s.createCalls <= s.failCreates {
+		return nil, apierrors.NewInternalError(errors.New("transient apiserver blip"))
+	}
+	created := desired.DeepCopy()
+	created.UID = "uid-2"
+	s.sa = created
+	return created.DeepCopy(), nil
 }

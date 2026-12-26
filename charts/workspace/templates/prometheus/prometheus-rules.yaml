@@ -53,7 +53,7 @@ spec:
         summary: "Workspace {{ "{{ $labels.workspace }}" }} is not Ready"
         description: "Workspace {{ "{{ $labels.workspace }}" }} has been unready for more than 15 minutes. Check kubectl describe workspace {{ "{{ $labels.workspace }}" }}."
     - alert: WorkspaceWebhookDenialSpike
-      expr: rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1
+      expr: sum by (webhook, reason) (rate(workspace_webhook_admissions_total{result="denied"}[5m])) > 1
       for: 5m
       labels:
         severity: warning

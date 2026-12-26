@@ -18,6 +18,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -470,8 +473,8 @@ func extractWorkloadGPUUsage(wl *unstructured.Unstructured, extraGPUResources []
 				!instancetype.IsMIGResourceName(corev1.ResourceName(resName)) {
 				continue
 			}
-			qty, err := resource.ParseQuantity(asString(qtyRaw))
-			if err != nil || qty.Value() <= 0 {
+			qty, ok := parseUnstructuredGPUQty(qtyRaw)
+			if !ok || qty.Value() <= 0 {
 				continue
 			}
 			flavorName, _ := flavMap[resName].(string)
@@ -479,7 +482,10 @@ func extractWorkloadGPUUsage(wl *unstructured.Unstructured, extraGPUResources []
 			if fam == "" {
 				fam = "unknown"
 			}
-			out[metrics.GPUUsageKey{Family: fam, QueueClass: queueClass}] += int32(qty.Value())
+			val := min(qty.Value(), math.MaxInt32)
+			key := metrics.GPUUsageKey{Family: fam, QueueClass: queueClass}
+			sum := min(int64(out[key])+val, math.MaxInt32)
+			out[key] = int32(sum)
 		}
 	}
 	if len(out) == 0 {
@@ -499,12 +505,32 @@ func queueClassForLocalQueue(queueName string) string {
 	}
 }
 
-func asString(v any) string {
-	switch s := v.(type) {
+func parseUnstructuredGPUQty(v any) (resource.Quantity, bool) {
+	switch val := v.(type) {
 	case string:
-		return s
+		s := strings.TrimSpace(val)
+		if s == "" {
+			return resource.Quantity{}, false
+		}
+		q, err := resource.ParseQuantity(s)
+		return q, err == nil
+	case int64:
+		return *resource.NewQuantity(val, resource.DecimalSI), true
+	case int:
+		return *resource.NewQuantity(int64(val), resource.DecimalSI), true
+	case int32:
+		return *resource.NewQuantity(int64(val), resource.DecimalSI), true
+	case float64:
+		q, err := resource.ParseQuantity(strconv.FormatFloat(val, 'f', -1, 64))
+		return q, err == nil
+	case json.Number:
+		if i, err := val.Int64(); err == nil {
+			return *resource.NewQuantity(i, resource.DecimalSI), true
+		}
+		q, err := resource.ParseQuantity(val.String())
+		return q, err == nil
 	default:
-		return ""
+		return resource.Quantity{}, false
 	}
 }
 

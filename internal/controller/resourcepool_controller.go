@@ -74,6 +74,7 @@ const (
 // N+1 hot-spare accounting, and per-node capacity slot observation.
 type ResourcePoolReconciler struct {
 	client.Client
+	APIReader               client.Reader
 	Config                  *platformloader.Loader
 	Recorder                events.EventRecorder
 	Accounting              *NodeAccountingStore
@@ -94,7 +95,8 @@ type ResourcePoolReconciler struct {
 	debounceMu     sync.Mutex
 	lastStatusSync map[string]time.Time
 	podDriven      map[string]bool
-	urgent         map[string]bool
+	urgentSeq      map[string]uint64
+	consumedUrgent map[string]uint64
 	lastExtraGPUs  []string
 }
 
@@ -105,6 +107,13 @@ type ResourcePoolReconciler struct {
 // +kubebuilder:rbac:groups="",resources=pods;configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+
+func (r *ResourcePoolReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
 
 func (r *ResourcePoolReconciler) now() time.Time {
 	if r.Now != nil {
@@ -135,10 +144,10 @@ func (r *ResourcePoolReconciler) markPoolUrgent(name string) {
 		return
 	}
 	r.debounceMu.Lock()
-	if r.urgent == nil {
-		r.urgent = map[string]bool{}
+	if r.urgentSeq == nil {
+		r.urgentSeq = map[string]uint64{}
 	}
-	r.urgent[name] = true
+	r.urgentSeq[name]++
 	delete(r.podDriven, name)
 	r.debounceMu.Unlock()
 }
@@ -148,7 +157,7 @@ func (r *ResourcePoolReconciler) markPoolPodDriven(name string) {
 		return
 	}
 	r.debounceMu.Lock()
-	if r.urgent[name] {
+	if r.urgentSeq[name] > 0 {
 		r.debounceMu.Unlock()
 		return
 	}
@@ -166,31 +175,36 @@ func (r *ResourcePoolReconciler) checkAndConsumeDebounce(pool *v1.ResourcePool) 
 		return 0
 	}
 	window := r.podStatusDebounce()
-	if window <= 0 || pool.Generation != pool.Status.ObservedGeneration {
-		r.debounceMu.Lock()
-		delete(r.urgent, pool.Name)
-		delete(r.podDriven, pool.Name)
-		r.debounceMu.Unlock()
-		return 0
-	}
 	r.debounceMu.Lock()
 	defer r.debounceMu.Unlock()
-	if r.urgent[pool.Name] {
-		delete(r.urgent, pool.Name)
+	seq := r.urgentSeq[pool.Name]
+	if r.consumedUrgent == nil {
+		r.consumedUrgent = map[string]uint64{}
+	}
+	if window <= 0 || pool.Generation != pool.Status.ObservedGeneration {
+		r.consumedUrgent[pool.Name] = seq
+		delete(r.podDriven, pool.Name)
+		return 0
+	}
+	if seq > 0 {
+		r.consumedUrgent[pool.Name] = seq
 		delete(r.podDriven, pool.Name)
 		return 0
 	}
 	if !r.podDriven[pool.Name] {
+		r.consumedUrgent[pool.Name] = 0
 		return 0
 	}
 	last, ok := r.lastStatusSync[pool.Name]
 	if !ok {
+		r.consumedUrgent[pool.Name] = 0
 		delete(r.podDriven, pool.Name)
 		return 0
 	}
 	if elapsed := r.now().Sub(last); elapsed < window {
 		return window - elapsed
 	}
+	r.consumedUrgent[pool.Name] = 0
 	delete(r.podDriven, pool.Name)
 	return 0
 }
@@ -201,8 +215,12 @@ func (r *ResourcePoolReconciler) recordStatusSynced(name string) {
 		r.lastStatusSync = map[string]time.Time{}
 	}
 	r.lastStatusSync[name] = r.now()
-	delete(r.podDriven, name)
-	delete(r.urgent, name)
+	consumed := r.consumedUrgent[name]
+	delete(r.consumedUrgent, name)
+	if r.urgentSeq[name] == consumed {
+		delete(r.urgentSeq, name)
+		delete(r.podDriven, name)
+	}
 	r.debounceMu.Unlock()
 }
 
@@ -210,7 +228,8 @@ func (r *ResourcePoolReconciler) clearPoolDebounceState(name string) {
 	r.debounceMu.Lock()
 	delete(r.lastStatusSync, name)
 	delete(r.podDriven, name)
-	delete(r.urgent, name)
+	delete(r.urgentSeq, name)
+	delete(r.consumedUrgent, name)
 	r.debounceMu.Unlock()
 }
 
@@ -221,29 +240,32 @@ func (r *ResourcePoolReconciler) platformNamespace() string {
 	return platform.Namespace()
 }
 
-func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(ctx context.Context, extra []string) {
+func (r *ResourcePoolReconciler) syncAccountingExtraGPUs(ctx context.Context, extra []string) error {
 	if r.Accounting == nil {
-		return
+		return nil
 	}
 	r.debounceMu.Lock()
 	changed := !slices.Equal(r.lastExtraGPUs, extra)
-	if changed {
-		r.lastExtraGPUs = slices.Clone(extra)
-	}
 	r.debounceMu.Unlock()
 	if !changed {
-		return
+		return nil
 	}
 	r.Accounting.SetExtraGPUResources(extra)
 	if r.Client != nil {
-		_ = r.Accounting.ResyncFromFunc(func() ([]corev1.Pod, error) {
+		if err := r.Accounting.ResyncFromFunc(func() ([]corev1.Pod, error) {
 			var pods corev1.PodList
 			if err := r.List(ctx, &pods); err != nil {
 				return nil, err
 			}
 			return pods.Items, nil
-		})
+		}); err != nil {
+			return fmt.Errorf("resync pod accounting for extra GPU resources: %w", err)
+		}
 	}
+	r.debounceMu.Lock()
+	r.lastExtraGPUs = slices.Clone(extra)
+	r.debounceMu.Unlock()
+	return nil
 }
 
 // SetupWithManager registers the ResourcePool controller and Pod accounting.
@@ -502,7 +524,9 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	r.syncAccountingExtraGPUs(ctx, cfg.GPU.ResourceNames)
+	if err := r.syncAccountingExtraGPUs(ctx, cfg.GPU.ResourceNames); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	sel := labels.SelectorFromSet(pool.Spec.NodeSelector)
 	matchedNodes, relevantViews, allNodes, err := r.resolvePoolNodes(ctx, &pool, sel)
@@ -514,7 +538,7 @@ func (r *ResourcePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	relevantViews = r.refreshWarmingNodeViews(pool.Name, warmingUpdated, relevantViews, allNodes)
+	relevantViews = r.refreshWarmingNodeViews(&pool, warmingUpdated, relevantViews, allNodes)
 
 	wantTaints := append([]v1.ResourcePoolTaint(nil), pool.Spec.Taints...)
 	effectiveHC := effectivePoolHealthCheck(pool.Spec.HealthCheck, cfg)
@@ -573,22 +597,18 @@ func (r *ResourcePoolReconciler) resolvePoolNodes(
 	ctx context.Context, pool *v1.ResourcePool, sel labels.Selector,
 ) (matchedNodes []*corev1.Node, relevantViews []*ImmutableNodeView, allNodes []corev1.Node, err error) {
 	if r.Topology != nil {
-		// BUG-13: Synchronously upsert the freshly fetched pool before querying
-		// RelevantNodesForPool so a concurrent spec.nodeSelector edit never reads
-		// stale membership from an asynchronous informer callback.
-		r.Topology.UpsertPool(pool)
-	}
-	if r.Topology != nil && r.Topology.HasPool(pool.Name) {
-		relevantViews = r.Topology.RelevantNodesForPool(pool.Name)
-		matchedNodes = make([]*corev1.Node, 0, len(relevantViews))
-		if !sel.Empty() {
-			for _, nv := range relevantViews {
-				if sel.Matches(labels.Set(nv.Node.Labels)) {
-					matchedNodes = append(matchedNodes, nv.Node)
+		if views, ok := r.Topology.RelevantNodesForPoolSpec(pool); ok {
+			relevantViews = views
+			matchedNodes = make([]*corev1.Node, 0, len(relevantViews))
+			if sel != nil && !sel.Empty() {
+				for _, nv := range relevantViews {
+					if sel.Matches(labels.Set(nv.Node.Labels)) {
+						matchedNodes = append(matchedNodes, nv.Node)
+					}
 				}
 			}
+			return matchedNodes, relevantViews, nil, nil
 		}
-		return matchedNodes, relevantViews, nil, nil
 	}
 	var nodes corev1.NodeList
 	if err := r.List(ctx, &nodes); err != nil {
@@ -660,7 +680,7 @@ func matchPoolNodes(nodes []corev1.Node, sel labels.Selector) []*corev1.Node {
 }
 
 func (r *ResourcePoolReconciler) refreshWarmingNodeViews(
-	poolName string,
+	pool *v1.ResourcePool,
 	warmingUpdated map[string]*corev1.Node,
 	relevantViews []*ImmutableNodeView,
 	allNodes []corev1.Node,
@@ -668,8 +688,10 @@ func (r *ResourcePoolReconciler) refreshWarmingNodeViews(
 	if len(warmingUpdated) == 0 {
 		return relevantViews
 	}
-	if r.Topology != nil && relevantViews != nil && r.Topology.HasPool(poolName) {
-		relevantViews = r.Topology.RelevantNodesForPool(poolName)
+	if r.Topology != nil && relevantViews != nil {
+		if refreshed, ok := r.Topology.RelevantNodesForPoolSpec(pool); ok {
+			relevantViews = refreshed
+		}
 	}
 	for i := range allNodes {
 		if mod, ok := warmingUpdated[allNodes[i].Name]; ok {

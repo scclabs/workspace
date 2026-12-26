@@ -253,6 +253,9 @@ func (r *NamespaceSyncReconciler) reconcileSharedResources(
 			return 0, err
 		}
 	}
+	if hasCrossNamespaceSharedRefs(cfg, b.platformNamespace(), !r.SharedSecretSyncDisabled) {
+		requeue = minPositiveDuration(requeue, crossNSSharedResyncInterval)
+	}
 	return requeue, nil
 }
 

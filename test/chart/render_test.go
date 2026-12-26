@@ -918,8 +918,9 @@ func TestChartSecurityInvariants(t *testing.T) {
 		"s.kind in ['User', 'Group']",
 		"!s.name.startsWith('system:')",
 		"!s.name.startsWith('kubeadm:')",
-		"object.metadata.name != 'workspace-platform-managers'",
-		"oldObject.metadata.name != 'workspace-platform-managers'",
+		"!(object.metadata.name in ['workspace-platform-managers', 'ws-agent-view', 'ws-agent-runner'])",
+		"!(oldObject.metadata.name in ['workspace-platform-managers', 'ws-agent-view', 'ws-agent-runner'])",
+		"object.metadata.labels[?'app.kubernetes.io/managed-by'].orValue('') == 'workspace'",
 		"workspace.scclabs.dev/granted-by-tier",
 	} {
 		if !strings.Contains(rbStr, want) {
@@ -1928,7 +1929,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"WorkspaceNotReady",
 			"workspace_ready == 0",
 			"WorkspaceWebhookDenialSpike",
-			`rate(workspace_webhook_admissions_total{result="denied"}[5m]) > 1`,
+			`sum by (webhook, reason) (rate(workspace_webhook_admissions_total{result="denied"}[5m])) > 1`,
 			"{{ $labels.workspace }}",
 		} {
 			if !strings.Contains(raw, want) {

@@ -734,5 +734,78 @@ func reconcileHardwareInstanceTypes(
 		}
 		log.Info("Deleted stale InstanceType", "instancetype", it.Name)
 	}
+	errs = append(errs, pruneEmptyAutoManagedPools(ctx, c, nodeList.Items, gpuCfg, preserveGPUSlugs, preserveAllGPU)...)
 	return errors.Join(errs...)
+}
+
+func pruneEmptyAutoManagedPools(
+	ctx context.Context,
+	c client.Client,
+	nodes []corev1.Node,
+	gpuCfg platform.GPUConfig,
+	preserveGPUSlugs map[string]bool,
+	preserveAllGPU bool,
+) []error {
+	var poolList v1.ResourcePoolList
+	if err := c.List(ctx, &poolList); err != nil {
+		return []error{fmt.Errorf("list resourcepools for pruning: %w", err)}
+	}
+	activePoolNodes := make(map[string]bool, len(poolList.Items))
+	for i := range nodes {
+		n := &nodes[i]
+		if !instancetype.IsComputeNode(n) {
+			continue
+		}
+		if pName := n.Labels[naming.LabelPool]; pName != "" {
+			activePoolNodes[pName] = true
+		} else if apName := n.Labels[naming.LabelAutoPool]; apName != "" {
+			activePoolNodes[apName] = true
+		} else if isNodeEligibleForAutoPoolWithLabels(n, n.Labels, poolList.Items, gpuCfg.ResourceNames) {
+			if wantPool, _, _, _ := autoElasticPoolIdentity(n, gpuCfg.ResourceNames); wantPool != "" {
+				activePoolNodes[wantPool] = true
+			}
+		}
+	}
+	log := logf.FromContext(ctx)
+	var errs []error
+	for i := range poolList.Items {
+		pool := &poolList.Items[i]
+		if !isPrunableEmptyAutoPool(pool, activePoolNodes, preserveGPUSlugs, preserveAllGPU) {
+			continue
+		}
+		if err := c.Delete(ctx, pool); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("delete empty auto-managed resourcepool %s: %w", pool.Name, err))
+			continue
+		}
+		log.Info("Deleted empty auto-managed ResourcePool", "resourcepool", pool.Name)
+	}
+	return errs
+}
+
+func isPrunableEmptyAutoPool(
+	pool *v1.ResourcePool,
+	activePoolNodes map[string]bool,
+	preserveGPUSlugs map[string]bool,
+	preserveAllGPU bool,
+) bool {
+	if pool.Annotations[naming.AnnotationAutoManaged] != valueTrue ||
+		!pool.DeletionTimestamp.IsZero() ||
+		activePoolNodes[pool.Name] {
+		return false
+	}
+	if len(pool.Spec.Taints) > 0 || pool.Spec.HotSpareNodes != nil || pool.Spec.HealthCheck != nil {
+		return false
+	}
+	nameSlug := strings.TrimSuffix(strings.TrimPrefix(pool.Name, "elastic-"), "-rdma")
+	modelSlug := ""
+	if pool.Spec.GPUModel != "" && !strings.EqualFold(pool.Spec.GPUModel, naming.GPUModelCPU) {
+		modelSlug = naming.GPUSlug(pool.Spec.GPUModel)
+	}
+	isGPUPool := modelSlug != "" || (pool.Spec.GPUModel == "" && nameSlug != "" && nameSlug != naming.GPUModelCPU)
+	if isGPUPool && (preserveAllGPU ||
+		(modelSlug != "" && preserveGPUSlugs[modelSlug]) ||
+		(nameSlug != "" && nameSlug != naming.GPUModelCPU && preserveGPUSlugs[nameSlug])) {
+		return false
+	}
+	return true
 }

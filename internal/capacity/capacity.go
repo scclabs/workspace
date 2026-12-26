@@ -301,9 +301,12 @@ func ComputeClusterCapacity(
 	pIdx := compilePoolIndex(pools)
 	poolFams := resolvePoolFamilies(pIdx, nodes, opts.GPUResources)
 	isolatedPools := detectIsolatedTaintedPools(pIdx, poolFams)
-	indexPools(pIdx, poolFams, isolatedPools, getFam)
-	scanHealthyNodes(nodes, pIdx, opts.GPUResources, opts.ResourcePoolConfig, isolatedPools, getFam)
+	indexPools(pIdx, poolFams, isolatedPools, opts.GPUResources, getFam)
+	nodeGPUResByFam, nodeGPUResByModel := scanHealthyNodes(
+		nodes, pIdx, opts.GPUResources, opts.ResourcePoolConfig, isolatedPools, getFam,
+	)
 	aggregateWorkspaceReservations(workspaces, opts.ComputeConfig, pIdx, poolFams, isolatedPools, getFam)
+	populateMissingFamilyGPUResources(byFam, nodeGPUResByFam, nodeGPUResByModel, opts.GPUResources)
 
 	res := buildClusterCapacityResult(opts, byFam)
 	res.poolFamilies = poolFams
@@ -405,6 +408,7 @@ func indexPools(
 	pIdx poolIndex,
 	poolFams map[string]familyKey,
 	isolatedPools map[string]bool,
+	gpuResources []string,
 	getFam func(familyKey) *familyAcc,
 ) {
 	for _, m := range pIdx.matchers {
@@ -419,6 +423,9 @@ func indexPools(
 		acc := getFam(k)
 		if acc.owningPool == nil {
 			acc.owningPool = p
+		}
+		if acc.gpuResource == "" && k.gpuModel != naming.GPUModelCPU {
+			acc.gpuResource = inferPoolOrModelGPUResource(k.gpuModel, p.Spec.GPUModel, gpuResources, false)
 		}
 		if p.Spec.HotSpareNodes != nil {
 			if !acc.hasHotSpare || *p.Spec.HotSpareNodes > acc.hotSpareNodes {
@@ -446,6 +453,89 @@ func indexPools(
 	}
 }
 
+func nodeGPUResourceKey(n *corev1.Node, gpuResources []string) (corev1.ResourceName, int32) {
+	gpuRes, gpus := instancetype.NodeGPUInfo(n, gpuResources...)
+	if gpuRes != "" {
+		return gpuRes, gpus
+	}
+	var best corev1.ResourceName
+	for _, list := range []corev1.ResourceList{n.Status.Allocatable, n.Status.Capacity} {
+		for resName := range list {
+			if !instancetype.IsGPUResourceNameWithExtra(resName, gpuResources) {
+				continue
+			}
+			if best == "" || (best == instancetype.ResourceGPU && resName != instancetype.ResourceGPU) ||
+				((best == instancetype.ResourceGPU) == (resName == instancetype.ResourceGPU) && resName < best) {
+				best = resName
+			}
+		}
+	}
+	return best, gpus
+}
+
+func preferVendorGPUResource(cur, candidate string) string {
+	if candidate == "" {
+		return cur
+	}
+	if cur == "" || (cur == string(instancetype.ResourceGPU) && candidate != string(instancetype.ResourceGPU)) {
+		return candidate
+	}
+	return cur
+}
+
+func inferPoolOrModelGPUResource(gpuModel, rawPoolGPUModel string, gpuResources []string, defaultToNVIDIA bool) string {
+	if gpuModel == "" || gpuModel == naming.GPUModelCPU {
+		return ""
+	}
+	if raw := strings.TrimSpace(rawPoolGPUModel); raw != "" && strings.Contains(raw, "/") {
+		return string(instancetype.GPUResourceName(raw))
+	}
+	for _, rawRes := range gpuResources {
+		r := strings.TrimSpace(rawRes)
+		if r == "" {
+			continue
+		}
+		if naming.GPUSlugFromResourceName(r) == gpuModel || naming.GPUSlug(r) == gpuModel {
+			return r
+		}
+	}
+	if raw := strings.TrimSpace(rawPoolGPUModel); raw != "" {
+		if res := instancetype.GPUResourceName(raw); res != "" && res != instancetype.ResourceGPU {
+			return string(res)
+		}
+	}
+	if defaultToNVIDIA {
+		return string(instancetype.ResourceGPU)
+	}
+	return ""
+}
+
+func populateMissingFamilyGPUResources(
+	byFam map[familyKey]*familyAcc,
+	nodeGPUResByFam map[familyKey]string,
+	nodeGPUResByModel map[string]string,
+	gpuResources []string,
+) {
+	for k, acc := range byFam {
+		if k.gpuModel == "" || k.gpuModel == naming.GPUModelCPU {
+			acc.gpuResource = ""
+			continue
+		}
+		if res := nodeGPUResByFam[k]; res != "" {
+			acc.gpuResource = preferVendorGPUResource(acc.gpuResource, res)
+		} else if res := nodeGPUResByModel[k.gpuModel]; res != "" {
+			acc.gpuResource = preferVendorGPUResource(acc.gpuResource, res)
+		}
+		if acc.gpuResource == "" {
+			var rawPoolModel string
+			if acc.owningPool != nil {
+				rawPoolModel = acc.owningPool.Spec.GPUModel
+			}
+			acc.gpuResource = inferPoolOrModelGPUResource(k.gpuModel, rawPoolModel, gpuResources, true)
+		}
+	}
+}
+
 func scanHealthyNodes(
 	nodes []corev1.Node,
 	pIdx poolIndex,
@@ -453,17 +543,36 @@ func scanHealthyNodes(
 	rpCfg platform.ResourcePoolConfig,
 	isolatedPools map[string]bool,
 	getFam func(familyKey) *familyAcc,
-) {
+) (map[familyKey]string, map[string]string) {
 	// Hoist platform default health-check conversion out of the N-node loop (PERF-04).
 	defaultHC := EffectiveHealthCheck(nil, rpCfg)
+	var nodeGPUResByFam map[familyKey]string
+	var nodeGPUResByModel map[string]string
 	for i := range nodes {
 		n := &nodes[i]
-		if !isHealthySchedulableNode(n) {
+		if !instancetype.IsComputeNode(n) {
 			continue
 		}
 		matchedPool := matchingPoolForNode(n, pIdx)
 		if matchedPool == nil &&
 			(n.Labels[naming.LabelPool] != "" || instancetype.NodeHasTaintKey(n, naming.TaintDedicatedPool)) {
+			continue
+		}
+		gpuRes, gpus := nodeGPUResourceKey(n, gpuResources)
+		gpuModel, rdma := nodeIdentityFromGPUInfo(n, gpuRes, gpus)
+		k := familyKey{gpuModel: gpuModel, rdma: rdma}
+		if matchedPool != nil && isolatedPools[matchedPool.Name] {
+			k.pool = matchedPool.Name
+		}
+		if k.gpuModel != naming.GPUModelCPU && gpuRes != "" {
+			if nodeGPUResByFam == nil {
+				nodeGPUResByFam = make(map[familyKey]string, 4)
+				nodeGPUResByModel = make(map[string]string, 4)
+			}
+			nodeGPUResByFam[k] = preferVendorGPUResource(nodeGPUResByFam[k], string(gpuRes))
+			nodeGPUResByModel[k.gpuModel] = preferVendorGPUResource(nodeGPUResByModel[k.gpuModel], string(gpuRes))
+		}
+		if !isHealthySchedulableNode(n) {
 			continue
 		}
 		hc := defaultHC
@@ -473,22 +582,17 @@ func scanHealthyNodes(
 		if resourcepool.NodeExcludedFromSchedulable(n, hc) {
 			continue
 		}
-		gpuRes, gpus := instancetype.NodeGPUInfo(n, gpuResources...)
-		gpuModel, rdma := nodeIdentityFromGPUInfo(n, gpuRes, gpus)
-		k := familyKey{gpuModel: gpuModel, rdma: rdma}
-		if matchedPool != nil && isolatedPools[matchedPool.Name] {
-			k.pool = matchedPool.Name
-		}
 		acc := getFam(k)
 		acc.healthyNodes++
 		acc.schedGPUs = saturatingAddInt32(acc.schedGPUs, gpus)
 		if gpus > acc.maxGPUPerNode {
 			acc.maxGPUPerNode = gpus
 		}
-		if gpuRes != "" && acc.gpuResource == "" {
-			acc.gpuResource = string(gpuRes)
+		if k.gpuModel != naming.GPUModelCPU && gpuRes != "" {
+			acc.gpuResource = preferVendorGPUResource(acc.gpuResource, string(gpuRes))
 		}
 	}
+	return nodeGPUResByFam, nodeGPUResByModel
 }
 
 // IsInactiveWorkspaceForReservations reports whether ws is terminating, lacks compute,
@@ -1105,6 +1209,53 @@ func sortResolvedFamilies(resolved []resolvedFamily) {
 	})
 }
 
+func buildQueueGPUResourceResolver(
+	capRes *ClusterCapacityResult,
+	pools []v1.ResourcePool,
+) (func(familyKey, string) string, []string) {
+	var knownGPURes []string
+	var modelGPURes map[string]string
+	for i := range capRes.Flavors {
+		fl := &capRes.Flavors[i]
+		if fl.GPUResource != "" {
+			if modelGPURes == nil {
+				modelGPURes = make(map[string]string, len(capRes.Flavors))
+			}
+			m := normalizeGPUModel(fl.GPUModel)
+			modelGPURes[m] = preferVendorGPUResource(modelGPURes[m], fl.GPUResource)
+			if !slices.Contains(knownGPURes, fl.GPUResource) {
+				knownGPURes = append(knownGPURes, fl.GPUResource)
+			}
+		}
+	}
+	resolve := func(fk familyKey, explicit string) string {
+		if fk.gpuModel == "" || fk.gpuModel == naming.GPUModelCPU {
+			return ""
+		}
+		if explicit != "" {
+			return explicit
+		}
+		if res := modelGPURes[fk.gpuModel]; res != "" {
+			return res
+		}
+		var rawPoolModel string
+		for i := range pools {
+			p := &pools[i]
+			if fk.pool != "" && p.Name != fk.pool {
+				continue
+			}
+			if pf, ok := poolFamilyKey(p); ok && pf.gpuModel == fk.gpuModel {
+				rawPoolModel = p.Spec.GPUModel
+				if strings.Contains(rawPoolModel, "/") {
+					break
+				}
+			}
+		}
+		return inferPoolOrModelGPUResource(fk.gpuModel, rawPoolModel, knownGPURes, true)
+	}
+	return resolve, knownGPURes
+}
+
 func collectQueueFamilies(
 	resolved []resolvedFamily,
 	quotas []normalizedReservedQuota,
@@ -1134,12 +1285,13 @@ func collectQueueFamilies(
 		resolved = make([]resolvedFamily, 0, capHint)
 	}
 
+	resolveQueueGPURes, knownGPURes := buildQueueGPUResourceResolver(capRes, pools)
+
 	addFamily := func(fk familyKey, flavor, gpuResource string) {
+		gpuResource = resolveQueueGPURes(fk, gpuResource)
 		for i := range resolved {
 			if resolved[i].key == fk {
-				if resolved[i].gpuResource == "" && gpuResource != "" {
-					resolved[i].gpuResource = gpuResource
-				}
+				resolved[i].gpuResource = preferVendorGPUResource(resolved[i].gpuResource, gpuResource)
 				return
 			}
 		}
@@ -1167,7 +1319,7 @@ func collectQueueFamilies(
 				if len(pools[i].Spec.Taints) > 0 {
 					fk.pool = pools[i].Name
 				}
-				addFamily(fk, "", "")
+				addFamily(fk, "", inferPoolOrModelGPUResource(fk.gpuModel, pools[i].Spec.GPUModel, knownGPURes, false))
 			}
 		}
 	}

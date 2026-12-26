@@ -290,7 +290,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 		if mode != v1.EgressModeDenyAll {
 			mnpEgressNS = netSpec.EgressAllowNamespaces
 		}
-		mnp := buildMultiNetworkPolicy(ns, rocePolicyFor, labels, netSpec.IngressAllowNamespaces, mnpEgressNS...)
+		mnp := buildMultiNetworkPolicy(ns, rocePolicyFor, cfg, labels, netSpec.IngressAllowNamespaces, mnpEgressNS...)
 		if _, err := applyIfChanged(ctx, r.Client, mnp); err != nil {
 			return false, fmt.Errorf("apply MultiNetworkPolicy: %w", err)
 		}
@@ -398,20 +398,21 @@ func (r *WorkspaceReconciler) deleteNetworkPolicies(ctx context.Context, ns stri
 	return nil
 }
 
+func (r *WorkspaceReconciler) cleanupReferenceGrant(ctx context.Context, cfg *platform.Config, ns string) error {
+	if !r.optionalKindAvailable("gatewayapi", gateway.ReferenceGrantGVK, gateway.Installed) {
+		return nil
+	}
+	if cfg == nil || !cfg.Integrations.GatewayAPI {
+		return deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true)
+	}
+	return deleteReferenceGrant(ctx, r.Client, r.Client, ns, false)
+}
+
 func (r *WorkspaceReconciler) cleanupNetworkStage(ctx context.Context, cfg *platform.Config, ns string) error {
 	ciliumAvailable := r.optionalKindAvailable("cilium", cilium.NetworkPolicyGVK, cilium.Installed)
 	mnpAvailable := r.optionalKindAvailable("multus", multus.MultiNetworkPolicyGVK, multus.Installed)
 	if err := r.deleteNetworkPolicies(ctx, ns, ciliumAvailable, mnpAvailable); err != nil {
 		return err
 	}
-	if r.optionalKindAvailable("gatewayapi", gateway.ReferenceGrantGVK, gateway.Installed) {
-		if cfg == nil || !cfg.Integrations.GatewayAPI {
-			if err := deleteReferenceGrant(ctx, r.Client, r.apiReader(), ns, true); err != nil {
-				return err
-			}
-		} else if err := deleteReferenceGrant(ctx, r.Client, r.Client, ns, false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return r.cleanupReferenceGrant(ctx, cfg, ns)
 }

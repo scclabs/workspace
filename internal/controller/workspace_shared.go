@@ -90,12 +90,36 @@ func (w *sharedSourceWatchSets) hasSecret(ns, name string) bool {
 	return ok
 }
 
+const crossNSSharedResyncInterval = 2 * time.Minute
+
+func hasCrossNamespaceSharedRefs(cfg *platform.Config, platformNS string, secretSyncEnabled bool) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, ref := range cfg.SharedResources.ConfigMaps {
+		if ref.Name != "" && ref.EffectiveNamespace(platformNS) != platformNS {
+			return true
+		}
+	}
+	if secretSyncEnabled {
+		for _, ref := range cfg.SharedResources.Secrets {
+			if ref.Name != "" && ref.EffectiveNamespace(platformNS) != platformNS {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (w *sharedSourceWatchSets) platformOrSharedConfigMapPredicate(platformNS string) predicate.Predicate {
 	matches := func(o client.Object) bool {
-		if o == nil || o.GetNamespace() != platformNS {
+		if o == nil {
 			return false
 		}
-		return o.GetName() == platform.ConfigMapName || w.hasConfigMap(o.GetNamespace(), o.GetName())
+		if o.GetNamespace() == platformNS && o.GetName() == platform.ConfigMapName {
+			return true
+		}
+		return w.hasConfigMap(o.GetNamespace(), o.GetName())
 	}
 	return predicate.Funcs{
 		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },
@@ -115,9 +139,9 @@ func (w *sharedSourceWatchSets) platformOrSharedConfigMapPredicate(platformNS st
 	}
 }
 
-func (w *sharedSourceWatchSets) sharedSourceSecretPredicate(platformNS string) predicate.Predicate {
+func (w *sharedSourceWatchSets) sharedSourceSecretPredicate(_ string) predicate.Predicate {
 	matches := func(o client.Object) bool {
-		return o != nil && o.GetNamespace() == platformNS && w.hasSecret(o.GetNamespace(), o.GetName())
+		return o != nil && w.hasSecret(o.GetNamespace(), o.GetName())
 	}
 	return predicate.Funcs{
 		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },

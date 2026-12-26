@@ -112,6 +112,23 @@
 {{-   $_ := set $sec "protectedMetadataPrefixes" $mergedProtectedPrefixes }}
 {{-   $_ := set $effectiveCfg "security" $sec }}
 {{- end }}
+{{- /* H-01: Sync admissionPolicy.{cniAnnotationPrefixes,forbiddenCNIAnnotations} with instanceTypes.rdma. */ -}}
+{{- $cniPrefixes := (include "workspace.cniAnnotationPrefixesData" . | fromJson).items }}
+{{- $forbiddenCNI := (include "workspace.forbiddenCNIAnnotationsData" . | fromJson).items }}
+{{- if or (gt (len $cniPrefixes) 0) (gt (len $forbiddenCNI) 0) }}
+{{-   $itCfg := $effectiveCfg.instanceTypes | default dict }}
+{{-   $rdmaCfg := $itCfg.rdma | default dict }}
+{{-   if gt (len $cniPrefixes) 0 }}
+{{-     $userAllowedCNI := $rdmaCfg.allowedAnnotationPrefixes | default list }}
+{{-     $_ := set $rdmaCfg "allowedAnnotationPrefixes" (concat $cniPrefixes $userAllowedCNI | uniq) }}
+{{-   end }}
+{{-   if gt (len $forbiddenCNI) 0 }}
+{{-     $userForbiddenCNI := $rdmaCfg.forbiddenAnnotationKeys | default list }}
+{{-     $_ := set $rdmaCfg "forbiddenAnnotationKeys" (concat $forbiddenCNI $userForbiddenCNI | uniq) }}
+{{-   end }}
+{{-   $_ := set $itCfg "rdma" $rdmaCfg }}
+{{-   $_ := set $effectiveCfg "instanceTypes" $itCfg }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

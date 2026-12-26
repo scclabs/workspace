@@ -63,6 +63,9 @@ admissionPolicy:
     - k8s.v1.cni.cncf.io/
     - v1.multus-cni.io/
     - ipam.spidernet.io/
+    - cni.projectcalico.org/
+    - whereabouts.cni.cncf.io/
+    - k8s.ovn.org/
   forbiddenCNIAnnotations:
     - ipam.spidernet.io/ip
     - ipam.spidernet.io/ips

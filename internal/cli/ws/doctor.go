@@ -179,8 +179,12 @@ type clusterDoctorSnapshot struct {
 // clusterCapabilities captures optional feature enablement detected from manager
 // Deployment/StatefulSet/Pod arguments and webhook annotations.
 type clusterCapabilities struct {
-	kueueFlag           *bool
-	certManagerExpected bool
+	kueueFlag                 *bool
+	certManagerExpected       bool
+	sawControllersFlag        bool
+	anyControllerRunsQueue    bool
+	anyRunnerExplicitTrue     bool
+	anyRunnerNotExplicitFalse bool
 }
 
 func (s *Service) collectClusterDoctorSnapshot(ctx context.Context) *clusterDoctorSnapshot {
@@ -221,18 +225,32 @@ func (s *Service) detectManagerCapabilities(ctx context.Context, pods []corev1.P
 		}
 	}
 
-	if deps, err := s.Clients.Kube.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{
-		LabelSelector: managerPodSelector,
-	}); err == nil {
-		for i := range deps.Items {
-			inspectContainers(deps.Items[i].Spec.Template.Spec.Containers)
+	seenDeps := make(map[string]struct{})
+	for _, selector := range []string{workspaceAppLabelSelector, managerPodSelector} {
+		if deps, err := s.Clients.Kube.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{
+			LabelSelector: selector,
+		}); err == nil {
+			for i := range deps.Items {
+				if _, ok := seenDeps[deps.Items[i].Name]; ok {
+					continue
+				}
+				seenDeps[deps.Items[i].Name] = struct{}{}
+				inspectContainers(deps.Items[i].Spec.Template.Spec.Containers)
+			}
 		}
 	}
-	if stsList, err := s.Clients.Kube.AppsV1().StatefulSets(ns).List(ctx, metav1.ListOptions{
-		LabelSelector: managerPodSelector,
-	}); err == nil {
-		for i := range stsList.Items {
-			inspectContainers(stsList.Items[i].Spec.Template.Spec.Containers)
+	seenSTS := make(map[string]struct{})
+	for _, selector := range []string{workspaceAppLabelSelector, managerPodSelector} {
+		if stsList, err := s.Clients.Kube.AppsV1().StatefulSets(ns).List(ctx, metav1.ListOptions{
+			LabelSelector: selector,
+		}); err == nil {
+			for i := range stsList.Items {
+				if _, ok := seenSTS[stsList.Items[i].Name]; ok {
+					continue
+				}
+				seenSTS[stsList.Items[i].Name] = struct{}{}
+				inspectContainers(stsList.Items[i].Spec.Template.Spec.Containers)
+			}
 		}
 	}
 	for i := range pods {
@@ -242,30 +260,71 @@ func (s *Service) detectManagerCapabilities(ctx context.Context, pods []corev1.P
 }
 
 func parseManagerArgs(caps *clusterCapabilities, args []string) {
+	var explicitKueue *bool
+	var hasControllersFlag bool
+	var runsQueueOrCohort bool
+
 	for i := 0; i < len(args); i++ {
 		arg := strings.TrimSpace(args[i])
 		switch {
 		case arg == "--enable-kueue":
 			v := true
-			caps.kueueFlag = &v
+			explicitKueue = &v
 		case strings.HasPrefix(arg, "--enable-kueue="):
 			if b, err := strconv.ParseBool(strings.TrimPrefix(arg, "--enable-kueue=")); err == nil {
-				caps.kueueFlag = &b
+				explicitKueue = &b
 			}
 		case strings.HasPrefix(arg, "--controllers="):
+			hasControllersFlag = true
 			csv := strings.TrimPrefix(arg, "--controllers=")
-			if !csvContains(csv, "queue") {
-				v := false
-				caps.kueueFlag = &v
+			if csvRunsQueueOrCohort(csv) {
+				runsQueueOrCohort = true
 			}
 		case arg == "--controllers" && i+1 < len(args):
 			i++
-			if !csvContains(args[i], "queue") {
-				v := false
-				caps.kueueFlag = &v
+			hasControllersFlag = true
+			if csvRunsQueueOrCohort(args[i]) {
+				runsQueueOrCohort = true
 			}
 		}
 	}
+
+	if hasControllersFlag {
+		caps.sawControllersFlag = true
+		if runsQueueOrCohort {
+			caps.anyControllerRunsQueue = true
+		}
+	}
+
+	isQueueOrCohortRunner := (hasControllersFlag && runsQueueOrCohort) || (!hasControllersFlag && explicitKueue != nil)
+	if isQueueOrCohortRunner {
+		caps.anyControllerRunsQueue = true
+		if explicitKueue != nil && *explicitKueue {
+			caps.anyRunnerExplicitTrue = true
+		}
+		if explicitKueue == nil || *explicitKueue {
+			caps.anyRunnerNotExplicitFalse = true
+		}
+	}
+
+	switch {
+	case caps.anyRunnerExplicitTrue:
+		v := true
+		caps.kueueFlag = &v
+	case caps.sawControllersFlag && !caps.anyControllerRunsQueue:
+		v := false
+		caps.kueueFlag = &v
+	case caps.anyControllerRunsQueue && !caps.anyRunnerNotExplicitFalse:
+		v := false
+		caps.kueueFlag = &v
+	default:
+		caps.kueueFlag = nil
+	}
+}
+
+func csvRunsQueueOrCohort(csv string) bool {
+	return csvContains(csv, "queue") || csvContains(csv, "cohort") ||
+		csvContains(csv, "all") || csvContains(csv, "*")
 }
 
 func csvContains(csv, target string) bool {
@@ -1159,6 +1218,7 @@ func (s *Service) checkClusterRegistry(snap *clusterDoctorSnapshot, report *Doct
 		return
 	}
 	var enabledCount int
+	var disabled []string
 	var notReady []string
 	for i := range snap.workspaces {
 		ws := &snap.workspaces[i]
@@ -1167,6 +1227,11 @@ func (s *Service) checkClusterRegistry(snap *clusterDoctorSnapshot, report *Doct
 		}
 		enabledCount++
 		cond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionRegistry)
+		reg := ws.Status.Registry
+		if (cond != nil && cond.Reason == statusDisabled) || (reg != nil && reg.Phase == statusDisabled) {
+			disabled = append(disabled, ws.Name)
+			continue
+		}
 		if cond == nil || cond.Status != metav1.ConditionTrue {
 			reason := statusUnknown
 			if cond != nil && cond.Reason != "" {
@@ -1178,11 +1243,22 @@ func (s *Service) checkClusterRegistry(snap *clusterDoctorSnapshot, report *Doct
 	if enabledCount == 0 {
 		return
 	}
+	slices.Sort(disabled)
 	slices.Sort(notReady)
 	if len(notReady) > 0 {
-		report.add("registry", SeverityWarn,
-			fmt.Sprintf("%d/%d registry-enabled Workspace(s) not Ready: %s", len(notReady), enabledCount, strings.Join(notReady, ", ")),
+		msg := fmt.Sprintf("%d/%d registry-enabled Workspace(s) not Ready: %s", len(notReady), enabledCount, strings.Join(notReady, ", "))
+		if len(disabled) > 0 {
+			msg += fmt.Sprintf(" (Harbor registry integration disabled on operator for: %s)", strings.Join(disabled, ", "))
+		}
+		report.add("registry", SeverityWarn, msg,
 			"Run `kubectl ws status <workspace>` and check controller-manager Harbor logs")
+		return
+	}
+	if len(disabled) > 0 {
+		report.add("registry", SeverityWarn,
+			fmt.Sprintf("%d/%d Workspace(s) request spec.registry.enabled=true, but Harbor registry integration is disabled on the operator: %s",
+				len(disabled), enabledCount, strings.Join(disabled, ", ")),
+			"Configure Harbor registry integration on the operator or set spec.registry.enabled=false")
 		return
 	}
 	report.add("registry", SeverityPass,
@@ -1250,7 +1326,8 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 
 	res := &targetResources{omittedNetworkProjects: true}
 	prefix := ""
-	if cfg, cfgErr := s.loadPlatformConfig(ctx); cfgErr == nil && cfg != nil {
+	cfg, cfgErr := s.loadPlatformConfig(ctx)
+	if cfgErr == nil && cfg != nil {
 		prefix = cfg.NamespacePrefix
 		res.omittedNetworkProjects = cfg.Network.EffectiveOmitSpecPolicy() != platform.NetworkOmitSpecDisabled
 	}
@@ -1281,7 +1358,7 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 	}
 	s.checkTargetCRConditions(res, report)
 	s.checkTargetRegistry(res, report)
-	s.checkTargetKueueQueues(ctx, targetNS, res, report)
+	s.checkTargetKueueQueues(ctx, targetNS, res, cfg, report)
 	return report
 }
 
@@ -1486,6 +1563,15 @@ func (s *Service) checkTargetRegistry(res *targetResources, report *DoctorReport
 	reg := res.ws.Status.Registry
 	cond := meta.FindStatusCondition(res.ws.Status.Conditions, v1.ConditionRegistry)
 	if res.ws.Spec.Registry.IsEnabled() {
+		if (cond != nil && cond.Reason == statusDisabled) || (reg != nil && reg.Phase == statusDisabled) {
+			msg := "Workspace requests spec.registry.enabled=true, but Harbor registry integration is disabled on the operator"
+			if cond != nil && cond.Message != "" {
+				msg = fmt.Sprintf("%s (%s)", msg, cond.Message)
+			}
+			report.add("registry", SeverityWarn, msg,
+				"Configure Harbor registry integration on the operator or set spec.registry.enabled=false")
+			return
+		}
 		if cond != nil && cond.Status == metav1.ConditionTrue && reg != nil {
 			report.add("registry", SeverityPass,
 				fmt.Sprintf("RegistryReady=True (project=%s, pullSecret=%s, phase=%s)",
@@ -1590,7 +1676,9 @@ func isAPIGroupNotInstalledErr(err error) bool {
 	return apierrors.IsNotFound(err) && strings.Contains(err.Error(), "could not find the requested resource")
 }
 
-func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, res *targetResources, report *DoctorReport) {
+func (s *Service) checkTargetKueueQueues(
+	ctx context.Context, targetNS string, res *targetResources, cfg *platform.Config, report *DoctorReport,
+) {
 	if res.ws != nil {
 		if qCond := meta.FindStatusCondition(res.ws.Status.Conditions, v1.ConditionQueues); qCond != nil &&
 			(qCond.Reason == "KueueDisabled" ||
@@ -1600,7 +1688,6 @@ func (s *Service) checkTargetKueueQueues(ctx context.Context, targetNS string, r
 			return
 		}
 	}
-	cfg, _ := s.loadPlatformConfig(ctx)
 	expected := expectedQueuesForTarget(targetNS, res, cfg)
 	if len(expected) == 0 {
 		return
@@ -1670,17 +1757,18 @@ func expectedQueuesForTarget(targetNS string, res *targetResources, cfg *platfor
 	if res.ws != nil && len(res.ws.Status.Queues) > 0 {
 		return res.ws.Status.Queues
 	}
-	sharedElastic := true
+	var computeCfg platform.ComputeConfig
 	if cfg != nil {
-		sharedElastic = cfg.Compute.EffectiveSharedElasticClusterQueue()
+		computeCfg = cfg.Compute
 	}
+	sharedElastic := computeCfg.EffectiveSharedElasticClusterQueue()
 	cohort := naming.RootCohort
 	if res.ws != nil && res.ws.Spec.Compute != nil && strings.TrimSpace(res.ws.Spec.Compute.Cohort) != "" {
 		cohort = naming.DepartmentCohortName(res.ws.Spec.Compute.Cohort)
 	}
 	defaultCQ := func(qName string) string {
 		if sharedElastic && (qName == naming.OndemandQueueName || qName == naming.SpotQueueName) &&
-			doctorWorkspaceUsesSharedElasticCQ(res.ws, qName) {
+			doctorWorkspaceUsesSharedElasticCQ(res.ws, qName, computeCfg) {
 			return naming.SharedClusterQueue(cohort, qName)
 		}
 		return naming.QueueClusterQueue(targetNS, qName)
@@ -1693,10 +1781,7 @@ func expectedQueuesForTarget(targetNS string, res *targetResources, cfg *platfor
 	}
 	if res.nsObj != nil &&
 		(res.nsObj.Labels[naming.LabelKueueManaged] == valueTrue || res.nsObj.Labels[naming.LabelQueueManaged] == valueTrue) {
-		qName := naming.OndemandQueueName
-		if cfg != nil {
-			qName = cfg.Compute.EffectiveDefaultQueue()
-		}
+		qName := computeCfg.EffectiveDefaultQueue()
 		return []v1.QueueStatus{{
 			Name:         qName,
 			ClusterQueue: defaultCQ(qName),
@@ -1707,14 +1792,20 @@ func expectedQueuesForTarget(targetNS string, res *targetResources, cfg *platfor
 
 // doctorWorkspaceUsesSharedElasticCQ mirrors capacity.canUseSharedElasticCQ so
 // doctor does not flag dedicated ClusterQueues as missing shared ClusterQueues.
-func doctorWorkspaceUsesSharedElasticCQ(ws *v1.Workspace, qName string) bool {
-	if ws == nil || ws.Spec.Compute == nil {
+func doctorWorkspaceUsesSharedElasticCQ(ws *v1.Workspace, qName string, computeCfg platform.ComputeConfig) bool {
+	if ws == nil {
 		return true
 	}
 	if len(ws.Spec.ResourcePools) > 0 {
 		return false
 	}
 	if ws.Spec.Quota != nil && (ws.Spec.Quota.MaxCPU != nil || ws.Spec.Quota.MaxMemory != nil) {
+		return false
+	}
+	if ws.Spec.Compute == nil {
+		return true
+	}
+	if ws.Spec.Compute.FairSharingWeight != nil {
 		return false
 	}
 	var elastic *v1.WorkspaceElasticQueueSpec
@@ -1732,10 +1823,10 @@ func doctorWorkspaceUsesSharedElasticCQ(ws *v1.Workspace, qName string) bool {
 	if len(elastic.BorrowLimitByFamily) > 0 {
 		return false
 	}
-	if elastic.FairSharingWeight != nil && *elastic.FairSharingWeight > 0 {
+	if elastic.FairSharingWeight != nil {
 		return false
 	}
-	if elastic.QueueingStrategy != "" && elastic.QueueingStrategy != naming.QueueingStrategyBestEffortFIFO {
+	if elastic.QueueingStrategy != "" && elastic.QueueingStrategy != computeCfg.EffectiveQueueingStrategy(qName) {
 		return false
 	}
 	return true

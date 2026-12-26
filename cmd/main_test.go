@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+
+	"github.com/scclabs/workspace/internal/controller"
 )
 
 func TestCacheSyncTrackerDoesNotWaitForLeaderElection(t *testing.T) {
@@ -68,5 +70,51 @@ func TestBuildShutdownContextDrainsBeforeCancel(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for runCtx cancellation after drainDelay")
+	}
+}
+
+func TestBuildLeaderElectionID(t *testing.T) {
+	allControllers, err := controller.ParseControllers(controller.DefaultControllersCSV(), false, true)
+	if err != nil {
+		t.Fatalf("ParseControllers default: %v", err)
+	}
+
+	// 1. Default --mode=all and --mode=controller preserve "workspace.scclabs.dev" unchanged.
+	if got := buildLeaderElectionID(controller.ModeAll, 0, 1, false, allControllers); got != "workspace.scclabs.dev" {
+		t.Fatalf("default mode=all leaderElectionID = %q, want workspace.scclabs.dev", got)
+	}
+	if got := buildLeaderElectionID(controller.ModeController, 0, 1, false, allControllers); got != "workspace.scclabs.dev" {
+		t.Fatalf("default mode=controller leaderElectionID = %q, want workspace.scclabs.dev", got)
+	}
+	// Explicit --controllers matching the full default controller set also preserves "workspace.scclabs.dev".
+	if got := buildLeaderElectionID(controller.ModeAll, 0, 1, true, allControllers); got != "workspace.scclabs.dev" {
+		t.Fatalf("explicit full set leaderElectionID = %q, want workspace.scclabs.dev", got)
+	}
+
+	// 2. Modular --controllers subsets produce distinct, deterministic Lease IDs regardless of CSV order.
+	wsSyncA := map[string]bool{controller.NameWorkspace: true, controller.NameSync: true}
+	wsSyncB := map[string]bool{controller.NameSync: true, controller.NameWorkspace: true}
+	idA := buildLeaderElectionID(controller.ModeController, 0, 1, true, wsSyncA)
+	idB := buildLeaderElectionID(controller.ModeController, 0, 1, true, wsSyncB)
+	if idA != "workspace.scclabs.dev-sync-workspace" || idA != idB {
+		t.Fatalf("expected deterministic subset ID workspace.scclabs.dev-sync-workspace, got idA=%q idB=%q", idA, idB)
+	}
+
+	netQuotaQueue := map[string]bool{
+		controller.NameNetwork: true,
+		controller.NameQuota:   true,
+		controller.NameQueue:   true,
+	}
+	idStages := buildLeaderElectionID(controller.ModeController, 0, 1, true, netQuotaQueue)
+	if idStages != "workspace.scclabs.dev-network-queue-quota" || idStages == idA {
+		t.Fatalf("expected distinct stage subset ID workspace.scclabs.dev-network-queue-quota, got %q", idStages)
+	}
+
+	// 3. Sharded subset and mode=global keep expected suffixes.
+	if got := buildLeaderElectionID(controller.ModeController, 2, 4, true, wsSyncA); got != "workspace.scclabs.dev-sync-workspace-shard-2" {
+		t.Fatalf("sharded subset leaderElectionID = %q, want workspace.scclabs.dev-sync-workspace-shard-2", got)
+	}
+	if got := buildLeaderElectionID(controller.ModeGlobal, 0, 4, true, wsSyncA); got != "workspace.scclabs.dev-global" {
+		t.Fatalf("mode=global leaderElectionID = %q, want workspace.scclabs.dev-global", got)
 	}
 }

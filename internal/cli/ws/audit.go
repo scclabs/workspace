@@ -106,6 +106,21 @@ type auditSnapshot struct {
 	rbByNamespace map[string][]access.SubjectRecord
 }
 
+func resolveTenantSAStatus(sa *corev1.ServiceAccount, now time.Time) string {
+	if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
+		return access.StatusSuspended
+	}
+	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
+		return access.StatusFrozen
+	}
+	if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
+		if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
+			return access.StatusExpired
+		}
+	}
+	return access.StatusActive
+}
+
 func (s *Service) collectAuditSnapshot(ctx context.Context, now time.Time) (*auditSnapshot, error) {
 	wsList, err := s.listWorkspaces(ctx)
 	if err != nil && !isResourceMissingErr(err) {
@@ -150,7 +165,9 @@ func (s *Service) collectAuditSnapshot(ctx context.Context, now time.Time) (*aud
 	nsToWorkspace := make(map[string]string, len(workspaces))
 	for i := range workspaces {
 		if targetNS := strings.TrimSpace(workspaces[i].Status.Namespace); targetNS != "" {
-			nsToWorkspace[targetNS] = workspaces[i].Name
+			if nsObj := snap.namespaces[targetNS]; nsObj != nil && nsObj.Labels[naming.LabelWorkspace] == workspaces[i].Name {
+				nsToWorkspace[targetNS] = workspaces[i].Name
+			}
 		}
 	}
 	for i := range saList.Items {
@@ -162,16 +179,7 @@ func (s *Service) collectAuditSnapshot(ctx context.Context, now time.Time) (*aud
 		if wsName == "" {
 			continue
 		}
-		status := access.StatusActive
-		if sa.Annotations[naming.AnnotationSuspended] == valueTrue {
-			status = access.StatusSuspended
-		} else if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
-			status = access.StatusFrozen
-		} else if exp := sa.Annotations[naming.AnnotationExpiresAt]; exp != "" {
-			if t, parseErr := time.Parse(time.RFC3339, exp); parseErr == nil && !now.Before(t) {
-				status = access.StatusExpired
-			}
-		}
+		status := resolveTenantSAStatus(sa, now)
 		snap.saByWorkspace[wsName] = append(snap.saByWorkspace[wsName], access.SubjectRecord{
 			Name:           sa.Name,
 			Kind:           access.KindServiceAccount,
@@ -264,15 +272,19 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 	for i := range snap.workspaces {
 		ws := &snap.workspaces[i]
 		ns := workspaceTargetNamespaceWithPrefix(ws, nsPrefix)
+		var ownedNS *corev1.Namespace
+		if nsObj := namespaces[ns]; nsObj != nil && nsObj.Labels[naming.LabelWorkspace] == ws.Name {
+			ownedNS = nsObj
+		}
 		egressMode := string(ws.EffectiveNetwork().EffectiveEgressMode())
 		row := AuditRow{
 			Kind:        "Workspace",
 			Name:        ws.Name,
 			Namespace:   ns,
 			Suspended:   isWorkspaceEffectivelySuspended(ws),
-			Isolation:   auditIsolation(ws, namespaces[ns], omittedNetworkProjects),
+			Isolation:   auditIsolation(ws, ownedNS, omittedNetworkProjects),
 			EgressMode:  egressMode,
-			PodSecurity: auditPodSecurity(namespaces[ns]),
+			PodSecurity: auditPodSecurity(ownedNS),
 			ExpiresAt:   formatAuditTime(ws.Spec.ExpiresAt),
 			AgentAccess: string(ws.EffectiveAgentAccessMode()),
 			Conditions:  auditAbnormalConditions("Workspace", ws.Status.Conditions),
@@ -280,7 +292,7 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 		if ws.Status.Registry != nil {
 			row.RegistryPhase = ws.Status.Registry.Phase
 		}
-		if namespaces[ns] != nil && namespaces[ns].Labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
+		if ownedNS != nil && ownedNS.Labels[naming.LabelSecurityPolicy] != naming.SecurityPolicyEnforce {
 			if ws.Spec.AdoptExistingNamespace {
 				row.Conditions = append(row.Conditions, "Workspace/SecurityPolicy: AdoptedWithoutSecurityPolicy")
 			} else {
@@ -296,11 +308,15 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 		}
 		row.SpotBorrow = auditSpot(ws, computeCfg)
 		recs := snap.saByWorkspace[ws.Name]
-		if ns != "" {
+		if ownedNS != nil {
 			if rbs := snap.rbByNamespace[ns]; len(rbs) > 0 {
 				combined := make([]access.SubjectRecord, 0, len(recs)+len(rbs))
 				combined = append(combined, recs...)
-				combined = append(combined, rbs...)
+				for _, rb := range rbs {
+					if rb.Workspace == "" || rb.Workspace == ws.Name {
+						combined = append(combined, rb)
+					}
+				}
 				recs = combined
 			}
 		}

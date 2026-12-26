@@ -7,6 +7,16 @@
 {{- $metricsPort := $metrics.port | default 8443 }}
 {{- $healthPort := ((.Values.manager | default dict).healthProbe | default dict).port | default 8081 }}
 {{- $allowedCIDRs := $wh.allowedClientCIDRs | default list }}
+{{- $metricsNSSel := dict "metrics" "enabled" }}
+{{- if hasKey $np "metricsNamespaceSelector" }}
+{{-   if kindIs "invalid" $np.metricsNamespaceSelector }}
+{{-     $metricsNSSel = dict }}
+{{-   else if kindIs "map" $np.metricsNamespaceSelector }}
+{{-     $metricsNSSel = $np.metricsNamespaceSelector }}
+{{-   else }}
+{{-     fail "networkPolicy.metricsNamespaceSelector must be a map of label key/value pairs" }}
+{{-   end }}
+{{- end }}
 {{- if and $np.enabled $webhookEnabled }}
 # Allows the Kubernetes API server to reach the admission webhook port (and
 # kubelet health probes + Prometheus metrics scrapes when running a dedicated webhook Deployment).
@@ -40,9 +50,13 @@ spec:
           protocol: TCP
     {{- if $metricsEnabled }}
     - from:
+      {{- if gt (len $metricsNSSel) 0 }}
       - namespaceSelector:
           matchLabels:
-            metrics: enabled
+            {{- toYaml $metricsNSSel | nindent 12 }}
+      {{- else }}
+      - namespaceSelector: {}
+      {{- end }}
       ports:
         - port: {{ $metricsPort }}
           protocol: TCP
