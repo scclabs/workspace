@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-26
+
+### Breaking Changes
+- **Renamed inference integration from `integrations.infersvc` to `integrations.inference` (#99)**: Migrated the sibling inference integration toggle, API group, and CRD bindings from `integrations.infersvc` / `infer.scclabs.dev` (`InferenceService`, `ModelRoute`, `LoRABinding`, `RolloutChannel`) to `integrations.inference` / `inference.scclabs.dev` (`InferenceDeployment`, shortName `ideploy`) across platform config, Helm values/templates/presets, RBAC aggregation ClusterRoles, VAPs, admission webhooks, consistency gates, and documentation. **Upgrade impact**: replace `integrations.infersvc.enabled` with `integrations.inference.enabled` in Helm values (the bundled `charts/workspace/presets/scclabs-ecosystem-values.yaml` is updated accordingly).
+
+### Added
+- **Converged `InferenceDeployment` CRD, Multi-Hop `LeaderWorkerSet` Propagation & GAIE `ReferenceGrant` (#99)**:
+  - Adapted RBAC aggregation (`workspace-integration-inference-{edit,view,agent-view,runner}`) and dedicated EPP `ServiceAccount` preservation strictly for `InferenceDeployment`-owned `Deployment`/`ReplicaSet` workloads.
+  - Enabled multi-hop `inference.scclabs.dev/*` metadata propagation across `InferenceDeployment -> LeaderWorkerSet -> Leader StatefulSet -> Leader Pod -> Worker StatefulSet` for verified platform controllers (`inference-system`, `lws-system`, `kube-system`, `kueue-system`) while blocking tenant/manager/agent forgery.
+  - Added Kueue native `LeaderWorkerSet` pre-admission support (`kueue.x-k8s.io/pod-suspending-parent: leaderworkerset.x-k8s.io/leaderworkerset`, gated on `integrations.lws.enabled`) with anti-forgery protection across `WorkloadMutator`, `PodMutator`, and `crd-workload-policy`.
+  - Automatically granted cross-namespace `HTTPRoute`/`GRPCRoute` backend references to GAIE `InferencePool` (`inference.networking.k8s.io`) alongside `Service` in `ReferenceGrant/workspace-gateway-access` when `integrations.inference.enabled=true` and `integrations.gatewayAPI.enabled=true`.
+- **CPU `ResourceFlavor` Hostname TAS Topology Fallback (`ws-topo-cpu`) (#98)**:
+  - Added `DefaultCPUTopologyName` (`ws-topo-cpu`, `["kubernetes.io/hostname"]`) so CPU `ResourceFlavor`s automatically bind to a hostname-level Kueue `Topology` whenever `compute.defaultTopologyLevels` is configured without a pool-level topology override. This keeps Kueue v0.18+ implicit Topology-Aware Scheduling (`TASImplicitlyEnabled`) active across mixed GPU+CPU `ClusterQueue` `resourceGroups` instead of deadlocking GPU workloads, supports in-place CEL-compatible SSA upgrades, auto-prunes when unused, and surfaces `ws-topo-cpu` in `kubectl ws capacity`.
+- **Expanded Live E2E Verification Suite (`test/e2e/`)**:
+  - Added live cluster E2E assertions for `v0.29.0` capabilities: GAIE `ReferenceGrant` (`Service` + `InferencePool`), `LeaderWorkerSet` admission & `pod-suspending-parent` anti-forgery, `InferenceDeployment` RBAC aggregation & `inference.scclabs.dev/*` anti-forgery, Kueue `ResourceFlavor`/`Topology` TAS consistency, deep-review admission/CEL security regressions (protected Pod/ephemeralContainers locks, CNI IPAM Pod UPDATE, `-rootdisk` PVC cloning, `ws-agent-runner` ConfigMap ownership & `StatefulSet` `volumeClaimTemplates`, `platform-rb-scope-policy`, `queue-class`/`kueue.x-k8s.io/workload` spoofing, bare-IP/quota CRD CEL), and aligned Tier 1/Tier 2 `suspend` E2E contracts with UID-rotation token revocation.
+
+### Fixed
+- **32 Deep Code Review Findings Across Admission, Controllers, CRD, SDK, CLI, Helm & Docs (#100)**:
+  - **Critical Admission & `LeaderWorkerSet` Hardening**: Locked `spec` / `ephemeralContainers` / `/scale` against non-trusted mutations on DevBox Pods, Inference Pods (`inference.scclabs.dev/*`), `agent-kubeapi=true` Pods, and `InferenceDeployment`/`TrainJob`-owned child workloads; aligned `LeaderWorkerSet` + Kueue `mlws.kb.io` reinvocation, `hasParentWorkloadOwner` for LWS Worker `StatefulSet`s, and `pod-suspending-parent` anti-forgery in `crd-workload-policy`.
+  - **High-Severity Security, RBAC & Controller Fixes**: Synced `admissionPolicy.{cniAnnotationPrefixes,forbiddenCNIAnnotations}` (preserving built-in Calico/Whereabouts/OVN/Multus/Spiderpool prefixes on Helm upgrades) into `workspace-platform` ConfigMap, Webhooks, and `tenant-policy` `Pod` `UPDATE`; blocked `ws-agent-runner` `StatefulSet.spec.volumeClaimTemplates` and tenant/agent PVC `dataSource`/`dataSourceRef` cloning of managed `*-rootdisk`/`*-docker` disks; required `workspace.scclabs.dev/agent-owner-pod` ownership on `ws-agent-runner` `Service`/`ConfigMap`/`PVC` writes; required `app.kubernetes.io/managed-by=workspace` and forbade `ws-agent-*` names in `platform-rb-scope-policy`; granted `ShardRebalancer` minimal `list`/`patch` RBAC in standalone `manager.mode=global` sharded deployments and preserved `LabelShard` when standalone namespaces opt out of `sync-shared`; rolled back newly created Tier 1/2 `ServiceAccount`s on partial binding failures; added CRD CEL `isCIDR`, domain, and namespace pattern validation and closed fail-open bare-IP handling in `allowCIDRWithDenies`; prevented `SuspendAccess` during freeze from deadlocking renewal and allowed cleanup on terminating/unlabeled targets; prevented cross-tenant leaks on `NamespaceConflict` and preserved built-in GPU vendor rules on partial override; re-checked `DeletionTimestamp` after uncached re-read and preserved GPU resource mapping during all-node Cordon/NotReady; refreshed cross-namespace `sharedResources` on source rotation/revocation and hardened `ClusterTopologyIndex` monotonicity and node/pool pruning.
+  - **Medium & Low Hardening**: Hardened `devbox-hardening-policy`, `crd-workload-policy`, and `workload-queue-policy` (`Sandbox.spec.template`, symmetric metadata immutability, `queue-class` & `kueue.x-k8s.io/workload` anti-spoofing); added `aggregate-to-view` to `workspace-edit`; enforced multi-vendor `runtimeClassName` & `voidIsolationEnvs`; propagated RoCE `MultiNetworkPolicy` reserved-namespace config; fixed `ResourcePool` urgent-flag/`patchStatusIfChanged`, Harbor `Disabled` readiness/`autoScan`/404 retention, `adoptExistingNamespace` missing-namespace handling, and `--controllers` LeaderElectionID isolation; added CRD CEL bounds (`lendingLimitGPUs <= gpus`, `ephemeralStorage > 0`, qualified `rdma.resources`); fixed CLI/SDK TLS/rotation/`doctor`/`simulate`/`capacity` edge cases, Prometheus `WorkspaceWebhookDenialSpike` `sum by (webhook, reason)` aggregation, configurable `networkPolicy.metricsNamespaceSelector`, `splitControlPlane` `gomemlimit` inheritance, and `ReferenceGrant` cleanup on `Retain`.
+
+### Upgrade Notes
+- **Helm Chart**: `oci://ghcr.io/scclabs/charts/workspace:0.29.0`
+- **Container Image**: `ghcr.io/scclabs/workspace:0.29.0` (`linux/amd64`, `linux/arm64`, with SPDX SBOM)
+- **CLI**: `kubectl-ws` v0.29.0 binaries and `checksums.txt` attached to the GitHub Release.
+- If you previously enabled `integrations.infersvc.enabled=true`, migrate your Helm values to `integrations.inference.enabled=true` before upgrading.
+- Deprecated compatibility keys (`rbac.platformClient.accountsNamespace`, `admissionPolicy.legacyWorkspaceLabelBinding`, `registry.harbor.adoptLegacySecret`, `platform.config.defaultHotSpareNodes`, `platform.config.network.sandboxNamespace`) remain supported in `v0.29.0` and are scheduled for removal in `v0.30`.
+
 ## [0.28.0] - 2026-12-24
 
 ### Breaking Changes
@@ -87,6 +116,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.26.0] - 2026-12-16
 - Previous release baseline. See [GitHub Release v0.26.0](https://github.com/scclabs/workspace/releases/tag/v0.26.0) for full notes.
 
+[0.29.0]: https://github.com/scclabs/workspace/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/scclabs/workspace/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/scclabs/workspace/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/scclabs/workspace/releases/tag/v0.26.0

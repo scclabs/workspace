@@ -139,6 +139,28 @@ var _ = Describe("Compute Queues, Department Cohorts, ResourcePools & InstanceTy
 			g.Expect(foundFamily).To(BeTrue(), "expected family %s in hardware catalog", familyKey)
 		}, defaultTimeout, pollInterval).Should(Succeed())
 
+		By("verifying operator-managed Kueue ResourceFlavors and Topologies honor defaultTopologyLevels (PLAT-017)")
+		if env.Capabilities.PlatformConfig != nil && len(env.Capabilities.PlatformConfig.Compute.DefaultTopologyLevels) > 0 {
+			rfList, rfErr := env.Dynamic.Resource(gvrFlavor).List(ctx, metav1.ListOptions{
+				LabelSelector: naming.LabelManagedBy + "=" + naming.ManagedBy,
+			})
+			Expect(rfErr).NotTo(HaveOccurred())
+			for i := range rfList.Items {
+				rf := &rfList.Items[i]
+				topoName := unstructuredNestedString(rf, "spec", "topologyName")
+				Expect(topoName).NotTo(BeEmpty(),
+					"managed ResourceFlavor %s must bind a TAS topologyName when compute.defaultTopologyLevels is set", rf.GetName())
+				topoObj, topoErr := env.Dynamic.Resource(gvrTopology).Get(ctx, topoName, metav1.GetOptions{})
+				Expect(topoErr).NotTo(HaveOccurred(), "referenced Topology %s for ResourceFlavor %s must exist", topoName, rf.GetName())
+				if rf.GetLabels()[naming.LabelGPUModel] == naming.GPUModelCPU {
+					Expect(topoName).To(Equal(naming.DefaultCPUTopologyName),
+						"CPU ResourceFlavor %s must bind %s", rf.GetName(), naming.DefaultCPUTopologyName)
+					levels, _, _ := unstructured.NestedSlice(topoObj.Object, "spec", "levels")
+					Expect(levels).NotTo(BeEmpty(), "CPU Topology %s must declare hostname level", topoName)
+				}
+			}
+		}
+
 		By("deleting Workspace and confirming dedicated ClusterQueues, LocalQueues, Namespace, and orphan department Cohort are reclaimed")
 		Expect(env.ForceDeleteWorkspace(ctx, wsName)).To(Succeed())
 		env.WaitNamespaceGone(ctx, wsName)

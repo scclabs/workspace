@@ -42,7 +42,7 @@ import (
 	"github.com/scclabs/workspace/pkg/naming"
 )
 
-var _ = Describe("Scoped In-Namespace Agent Access & Guardrails (v0.28.0)", func() {
+var _ = Describe("Scoped In-Namespace Agent Access & Guardrails", func() {
 	It("provisions ws-agent-view/ws-agent-runner, enforces Pod-bound anti-explosion guardrails, heals Cilium specs drift, and locks Pod labels", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
@@ -252,6 +252,55 @@ var _ = Describe("Scoped In-Namespace Agent Access & Guardrails (v0.28.0)", func
 			Spec:       autoscalingv1.ScaleSpec{Replicas: 4},
 		}, metav1.UpdateOptions{})
 		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "ws-agent-runner /scale update must be denied by RBAC: %v", err)
+
+		// H-02: ws-agent-runner StatefulSet with volumeClaimTemplates must be denied.
+		_, err = agentKube.AppsV1().StatefulSets(wsName).Create(ctx, &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "agent-bad-sts-vct"},
+			Spec: appsv1.StatefulSetSpec{
+				ServiceName: "agent-bad-sts-vct",
+				Selector:    &metav1.LabelSelector{MatchLabels: map[string]string{"app": "agent-bad-sts-vct"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "agent-bad-sts-vct"}},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "w", Image: env.SafeImage()}},
+					},
+				},
+				VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+					ObjectMeta: metav1.ObjectMeta{Name: "data"},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+					},
+				}},
+			},
+		}, metav1.CreateOptions{})
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "ws-agent-runner StatefulSet volumeClaimTemplates must be denied: %v", err)
+
+		// H-03: ws-agent-runner ConfigMap ownership isolation (must carry agent-owner-pod; cannot delete tenant ConfigMap).
+		_, err = env.Kube.CoreV1().ConfigMaps(wsName).Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "tenant-cm-e2e"},
+			Data:       map[string]string{"owner": "tenant"},
+		}, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
+		err = agentKube.CoreV1().ConfigMaps(wsName).Delete(ctx, "tenant-cm-e2e", metav1.DeleteOptions{})
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "ws-agent-runner must be denied deleting unowned tenant ConfigMap: %v", err)
+
+		_, err = agentKube.CoreV1().ConfigMaps(wsName).Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "agent-unlabelled-cm"},
+			Data:       map[string]string{"k": "v"},
+		}, metav1.CreateOptions{})
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "ws-agent-runner must be denied creating ConfigMap without agent-owner-pod: %v", err)
+
+		ownedCM, err := agentKube.CoreV1().ConfigMaps(wsName).Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "agent-owned-cm",
+				Labels: map[string]string{naming.LabelAgentOwnerPod: hostPod.Name},
+			},
+			Data: map[string]string{"k": "v"},
+		}, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred(), "ws-agent-runner creating ConfigMap with matching agent-owner-pod must be allowed")
+		Expect(ownedCM.Labels[naming.LabelAgentOwnerPod]).To(Equal(hostPod.Name))
 
 		By("3. Verifying tenant-policy locks queue-name and instance-type on Pod UPDATE")
 		_, err = agentKube.CoreV1().Pods(wsName).Patch(ctx, okPod.Name, types.MergePatchType,
