@@ -341,8 +341,8 @@ podSecurity:
 - **`defaultQuota` 零值警告**：省略字段表示不限制，显式设置为 `0` 会向 `ResourceQuota` 写入 `"0"` 从而阻止租户创建任何该类型资源。
 - **双栈原生 `NetworkPolicy` IPv6 兜底激活**：默认 `defaultEgressDenyCIDRs` 已包含 IPv6 IMDS/link-local 地址（`fd00:ec2::254/128`、`fe80::/10`）。
 - **`sharedResources.secrets` 源 Secret 安全校验**：所有镜像源 Secret 均须携带 `workspace.scclabs.dev/shareable: "true"` 且位于平台命名空间；敏感类型、平台标签 Secret 与 `security.blockedSharedSecretNames`（自动纳入 Webhook 与 Metrics 证书 Secret）始终禁止镜像。
-- **废弃配置迁移时间表（`v0.29` / `v1alpha2`）**：
-  - 平台配置顶层 `defaultHotSpareNodes`（改用 `compute.defaultHotSpareNodes`）与 `network.sandboxNamespace`（改用 `network.globalIngressAllowNamespaces`）已废弃并计划于 `v0.29` 移除，`kubectl ws doctor` 会输出迁移提示；
+- **废弃配置迁移时间表（`v0.30` / `v1alpha2`）**：
+  - 平台配置顶层 `defaultHotSpareNodes`（改用 `compute.defaultHotSpareNodes`）与 `network.sandboxNamespace`（改用 `network.globalIngressAllowNamespaces`）已废弃并计划于 `v0.30` 移除，`kubectl ws doctor` 会输出迁移提示；
   - Helm 参数 `rbac.platformClient.accountsNamespace`（改用 `identity.accountsNamespace`）、`admissionPolicy.legacyWorkspaceLabelBinding`、`registry.harbor.adoptLegacySecret` 已废弃并在开启时于 `NOTES.txt` 输出告警；
   - `Workspace.spec.trashRetention` 与 `WorkspaceTemplateRef.syncPolicy` 计划于 `v1alpha2` 移除。
 

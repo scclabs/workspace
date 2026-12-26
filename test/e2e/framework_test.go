@@ -84,17 +84,19 @@ const (
 )
 
 var (
-	gvrClusterQueue = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "clusterqueues"}
-	gvrLocalQueue   = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "localqueues"}
-	gvrCohort       = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "cohorts"}
-	gvrTopology     = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "topologies"}
-	gvrFlavor       = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "resourceflavors"}
-	gvrCiliumNP     = schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumnetworkpolicies"}
-	gvrJobSet       = schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
-	gvrTrainJob     = schema.GroupVersionResource{Group: "trainer.kubeflow.org", Version: "v1alpha1", Resource: "trainjobs"}
-	gvrDevBox       = schema.GroupVersionResource{Group: "devbox.scclabs.dev", Version: "v1alpha1", Resource: "devboxes"}
-	gvrHTTPRoute    = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
-	gvrCRD          = schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
+	gvrClusterQueue   = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "clusterqueues"}
+	gvrLocalQueue     = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "localqueues"}
+	gvrCohort         = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "cohorts"}
+	gvrTopology       = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "topologies"}
+	gvrFlavor         = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "resourceflavors"}
+	gvrCiliumNP       = schema.GroupVersionResource{Group: "cilium.io", Version: "v2", Resource: "ciliumnetworkpolicies"}
+	gvrJobSet         = schema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
+	gvrTrainJob       = schema.GroupVersionResource{Group: "trainer.kubeflow.org", Version: "v1alpha1", Resource: "trainjobs"}
+	gvrDevBox         = schema.GroupVersionResource{Group: "devbox.scclabs.dev", Version: "v1alpha1", Resource: "devboxes"}
+	gvrHTTPRoute      = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
+	gvrReferenceGrant = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"}
+	gvrLWS            = schema.GroupVersionResource{Group: "leaderworkerset.x-k8s.io", Version: "v1", Resource: "leaderworkersets"}
+	gvrCRD            = schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
 )
 
 // ClusterCapabilities records live optional CRDs, integrations, and hardware discovered on the target cluster.
@@ -107,6 +109,8 @@ type ClusterCapabilities struct {
 	HasTrainJob          bool
 	HasDevBox            bool
 	HasGatewayAPI        bool
+	HasInference         bool
+	HasLWS               bool
 	HasHarbor            bool
 	HarborPullSecretName string
 	SharedConfigMapName  string
@@ -325,11 +329,14 @@ func (e *TestEnv) RefreshCapabilities(ctx context.Context) error {
 		caps.HasTrainJob = crdSet["trainjobs.trainer.kubeflow.org"]
 		caps.HasDevBox = crdSet["devboxes.devbox.scclabs.dev"]
 		caps.HasGatewayAPI = crdSet["httproutes.gateway.networking.k8s.io"]
+		caps.HasInference = crdSet["inferencedeployments.inference.scclabs.dev"]
+		caps.HasLWS = crdSet["leaderworkersets.leaderworkerset.x-k8s.io"]
 	}
 
 	// Parse workspace-platform ConfigMap.
 	if cfg, parseErr := platform.LoadFromKube(ctx, e.Kube, e.Namespace); parseErr == nil && cfg != nil {
 		caps.PlatformConfig = cfg
+		caps.HasInference = caps.HasInference && cfg.Integrations.Inference
 		if len(cfg.SharedResources.ConfigMaps) > 0 {
 			caps.SharedConfigMapName = cfg.SharedResources.ConfigMaps[0].Name
 		}

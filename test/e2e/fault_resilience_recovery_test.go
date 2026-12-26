@@ -131,6 +131,29 @@ var _ = Describe("Faults, Concurrency Conflicts, Timeouts, Restarts & Orphan Rec
 					},
 				},
 			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: env.Name("bad-bareip")},
+				Spec: workspacev1alpha1.WorkspaceSpec{
+					Network: &workspacev1alpha1.WorkspaceNetworkSpec{
+						EgressMode:       workspacev1alpha1.EgressModeAllowlist,
+						EgressAllowCIDRs: []string{"1.2.3.4"},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: env.Name("bad-lend")},
+				Spec: workspacev1alpha1.WorkspaceSpec{
+					Compute: &workspacev1alpha1.WorkspaceComputeSpec{
+						Reserved: &workspacev1alpha1.WorkspaceReservedQueueSpec{
+							Quotas: []workspacev1alpha1.WorkspaceReservedQuota{{
+								GPUModel:         "5090",
+								GPUs:             2,
+								LendingLimitGPUs: new(int32(4)),
+							}},
+						},
+					},
+				},
+			},
 		}
 		for _, bad := range invalidWorkspaces {
 			err := env.Client.Create(ctx, bad)
@@ -165,6 +188,15 @@ var _ = Describe("Faults, Concurrency Conflicts, Timeouts, Restarts & Orphan Rec
 				GPU:    1, // missing gpuModel
 			},
 		})).To(HaveOccurred())
+
+		Expect(env.Client.Create(ctx, &workspacev1alpha1.InstanceType{
+			ObjectMeta: metav1.ObjectMeta{Name: env.Name("bad-it-eph0")},
+			Spec: workspacev1alpha1.InstanceTypeSpec{
+				CPU:              resource.MustParse("2"),
+				Memory:           resource.MustParse("4Gi"),
+				EphemeralStorage: ptrQuantity("0"),
+			},
+		})).To(HaveOccurred(), "ephemeralStorage=0 must be rejected by CEL")
 
 		Expect(env.Client.Create(ctx, &workspacev1alpha1.InstanceType{
 			ObjectMeta: metav1.ObjectMeta{Name: env.Name("bad-it-ib")},

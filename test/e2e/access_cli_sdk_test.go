@@ -28,6 +28,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -78,9 +79,48 @@ var _ = Describe("Identity RBAC (Tier 1 & Tier 2), pkg/access SDK & kubectl-ws C
 		_, err = tier1Kube.CoreV1().Secrets("kube-system").List(ctx, metav1.ListOptions{})
 		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "Tier 1 manager must be denied kube-system Secrets")
 
-		By("3. Suspending Tier 1 account: rejects re-create and immediately denies RBAC access")
+		// H-04: Tier 1 manager creating a RoleBinding missing app.kubernetes.io/managed-by=workspace
+		// or using reserved ws-agent-runner name must be denied by platform-rb-scope-policy.
+		probeWS := env.Name("t1-rb-probe")
+		env.CreateWorkspace(ctx, &workspacev1alpha1.Workspace{
+			ObjectMeta: metav1.ObjectMeta{Name: probeWS},
+			Spec:       workspacev1alpha1.WorkspaceSpec{DeletionPolicy: workspacev1alpha1.DeletionDelete},
+		})
+		env.WaitWorkspaceReady(ctx, probeWS)
+		Eventually(func() bool {
+			rb, rbErr := env.Kube.RbacV1().RoleBindings(probeWS).Get(ctx, naming.PlatformManagersRoleBindingName, metav1.GetOptions{})
+			if rbErr != nil {
+				return false
+			}
+			for _, subj := range rb.Subjects {
+				if subj.Kind == rbacv1.ServiceAccountKind && subj.Name == mgrSA && subj.Namespace == env.ManagersNS {
+					return true
+				}
+			}
+			return false
+		}, defaultTimeout, pollInterval).Should(BeTrue(), "Tier 1 manager must be synced into workspace-platform-managers")
+
+		_, err = tier1Kube.RbacV1().RoleBindings(probeWS).Create(ctx, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "forged-unmanaged-rb",
+				Namespace: probeWS,
+				Labels:    map[string]string{naming.LabelGrantedByTier: naming.IdentityTierPlatform},
+			},
+			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "workspace-view"},
+			Subjects: []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "unmanaged-user"}},
+		}, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "Tier 1 RoleBinding without app.kubernetes.io/managed-by=workspace must be denied by platform-rb-scope-policy")
+
+		By("3. Suspending Tier 1 account: rejects re-create, rotates SA UID, and immediately invalidates old JWT with 401")
+		saBeforeSuspend, err := env.Kube.CoreV1().ServiceAccounts(env.ManagersNS).Get(ctx, mgrSA, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
 		_, stderr, err = env.RunCLI(ctx, "platform", "suspend", mgrSubject)
 		Expect(err).NotTo(HaveOccurred(), "platform suspend failed: %s", stderr)
+
+		saSuspended, err := env.Kube.CoreV1().ServiceAccounts(env.ManagersNS).Get(ctx, mgrSA, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(saSuspended.UID).NotTo(Equal(saBeforeSuspend.UID), "platform suspend must rotate SA UID to revoke prior tokens")
 
 		// Round 2 security invariant: re-creating a suspended Tier 1 account must fail instead of silently unsuspending.
 		_, _, err = env.RunCLI(ctx, "platform", "create", mgrSubject)
@@ -88,19 +128,28 @@ var _ = Describe("Identity RBAC (Tier 1 & Tier 2), pkg/access SDK & kubectl-ws C
 
 		Eventually(func() bool {
 			var list workspacev1alpha1.WorkspaceList
-			return apierrors.IsForbidden(tier1Ctrl.List(ctx, &list))
-		}, fastTimeout, pollInterval).Should(BeTrue(), "suspended Tier 1 kubeconfig must get 403 Forbidden")
+			return apierrors.IsUnauthorized(tier1Ctrl.List(ctx, &list))
+		}, fastTimeout, pollInterval).Should(BeTrue(), "suspended Tier 1 kubeconfig must get 401 Unauthorized after UID rotation")
 
-		By("4. Resuming Tier 1 account restores access; revoking rotates SA UID and invalidates old JWT with 401")
+		By("4. Resuming Tier 1 account keeps old JWT revoked, allows fresh kubeconfig, and revoke rotates SA UID again")
 		_, stderr, err = env.RunCLI(ctx, "platform", "resume", mgrSubject)
 		Expect(err).NotTo(HaveOccurred(), "platform resume failed: %s", stderr)
 
+		Expect(apierrors.IsUnauthorized(tier1Ctrl.List(ctx, &wsList))).To(BeTrue(),
+			"old Tier 1 JWT minted before suspend must stay revoked after resume")
+
+		kcPathFresh := filepath.Join(env.TempDir, mgrSA+"-fresh.kubeconfig")
+		_, stderr, err = env.RunCLI(ctx, "platform", "kubeconfig", mgrSubject, "--duration", "30m", "-o", kcPathFresh)
+		Expect(err).NotTo(HaveOccurred(), "platform kubeconfig after resume failed: %s", stderr)
+
+		_, tier1CtrlFresh, err := env.ClientForKubeconfig(kcPathFresh)
+		Expect(err).NotTo(HaveOccurred())
 		Eventually(func() error {
 			var list workspacev1alpha1.WorkspaceList
-			return tier1Ctrl.List(ctx, &list)
-		}, fastTimeout, pollInterval).Should(Succeed(), "resumed Tier 1 kubeconfig must regain access")
+			return tier1CtrlFresh.List(ctx, &list)
+		}, fastTimeout, pollInterval).Should(Succeed(), "freshly issued Tier 1 kubeconfig after resume must regain access")
 
-		saBefore, err := env.Kube.CoreV1().ServiceAccounts(env.ManagersNS).Get(ctx, mgrSA, metav1.GetOptions{})
+		saBeforeRevoke, err := env.Kube.CoreV1().ServiceAccounts(env.ManagersNS).Get(ctx, mgrSA, metav1.GetOptions{})
 		Expect(err).NotTo(HaveOccurred())
 
 		_, stderr, err = env.RunCLI(ctx, "platform", "revoke", mgrSubject)
@@ -108,11 +157,11 @@ var _ = Describe("Identity RBAC (Tier 1 & Tier 2), pkg/access SDK & kubectl-ws C
 
 		saAfter, err := env.Kube.CoreV1().ServiceAccounts(env.ManagersNS).Get(ctx, mgrSA, metav1.GetOptions{})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(saAfter.UID).NotTo(Equal(saBefore.UID), "revoke must rotate SA UID")
+		Expect(saAfter.UID).NotTo(Equal(saBeforeRevoke.UID), "revoke must rotate SA UID")
 
 		Eventually(func() bool {
 			var list workspacev1alpha1.WorkspaceList
-			return apierrors.IsUnauthorized(tier1Ctrl.List(ctx, &list))
+			return apierrors.IsUnauthorized(tier1CtrlFresh.List(ctx, &list))
 		}, fastTimeout, pollInterval).Should(BeTrue(), "revoked Tier 1 JWT must immediately get 401 Unauthorized")
 
 		By("5. Deleting Tier 1 account cleanly removes SA, ClusterRoleBinding, and RoleBindings")
@@ -196,30 +245,49 @@ var _ = Describe("Identity RBAC (Tier 1 & Tier 2), pkg/access SDK & kubectl-ws C
 		_, statErr := os.Stat(ephemeralPath)
 		Expect(os.IsNotExist(statErr)).To(BeTrue(), "access exec must delete ephemeral kubeconfig after exit")
 
-		By("4. Suspending refuses re-grant, blocks RBAC; resume restores; revoke rotates UID (401)")
+		By("4. Suspending refuses re-grant and rotates SA UID (401); resume requires fresh kubeconfig; revoke rotates UID (401)")
+		aliceSAName := naming.TenantServiceAccountName(wsA, "alice")
+		aliceSABefore, err := env.Kube.CoreV1().ServiceAccounts(env.AccountsNS).Get(ctx, aliceSAName, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+
 		_, stderr, err = env.RunCLI(ctx, "access", "suspend", "alice", "-w", wsA)
 		Expect(err).NotTo(HaveOccurred(), "access suspend failed: %s", stderr)
+
+		aliceSASuspended, err := env.Kube.CoreV1().ServiceAccounts(env.AccountsNS).Get(ctx, aliceSAName, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(aliceSASuspended.UID).NotTo(Equal(aliceSABefore.UID), "access suspend must rotate SA UID")
 
 		_, _, err = env.RunCLI(ctx, "access", "create", "alice", "-w", wsA, "--role", naming.AccessRoleView)
 		Expect(err).To(HaveOccurred(), "access create must refuse suspended Tier 2 SA")
 
 		Eventually(func() bool {
 			_, listErr := tenantKube.CoreV1().ConfigMaps(wsA).List(ctx, metav1.ListOptions{})
-			return apierrors.IsForbidden(listErr)
-		}, fastTimeout, pollInterval).Should(BeTrue())
+			return apierrors.IsUnauthorized(listErr)
+		}, fastTimeout, pollInterval).Should(BeTrue(), "suspended Tier 2 kubeconfig must get 401 Unauthorized after UID rotation")
 
 		_, stderr, err = env.RunCLI(ctx, "access", "resume", "alice", "-w", wsA)
 		Expect(err).NotTo(HaveOccurred(), "access resume failed: %s", stderr)
+
+		_, listErr := tenantKube.CoreV1().ConfigMaps(wsA).List(ctx, metav1.ListOptions{})
+		Expect(apierrors.IsUnauthorized(listErr)).To(BeTrue(),
+			"old Tier 2 JWT minted before suspend must stay revoked after resume")
+
+		kcPathFresh := filepath.Join(env.TempDir, wsA+"-alice-fresh.kubeconfig")
+		_, stderr, err = env.RunCLI(ctx, "access", "kubeconfig", "alice", "-w", wsA, "--duration", "30m", "-o", kcPathFresh)
+		Expect(err).NotTo(HaveOccurred(), "access kubeconfig after resume failed: %s", stderr)
+
+		tenantKubeFresh, _, err := env.ClientForKubeconfig(kcPathFresh)
+		Expect(err).NotTo(HaveOccurred())
 		Eventually(func() error {
-			_, listErr := tenantKube.CoreV1().ConfigMaps(wsA).List(ctx, metav1.ListOptions{})
-			return listErr
-		}, fastTimeout, pollInterval).Should(Succeed())
+			_, getErr := tenantKubeFresh.CoreV1().ConfigMaps(wsA).List(ctx, metav1.ListOptions{})
+			return getErr
+		}, fastTimeout, pollInterval).Should(Succeed(), "freshly issued Tier 2 kubeconfig after resume must regain access")
 
 		_, stderr, err = env.RunCLI(ctx, "access", "revoke", "alice", "-w", wsA)
 		Expect(err).NotTo(HaveOccurred(), "access revoke failed: %s", stderr)
 		Eventually(func() bool {
-			_, listErr := tenantKube.CoreV1().ConfigMaps(wsA).List(ctx, metav1.ListOptions{})
-			return apierrors.IsUnauthorized(listErr)
+			_, getErr := tenantKubeFresh.CoreV1().ConfigMaps(wsA).List(ctx, metav1.ListOptions{})
+			return apierrors.IsUnauthorized(getErr)
 		}, fastTimeout, pollInterval).Should(BeTrue(), "revoked Tier 2 JWT must immediately return 401")
 
 		By("5. Verifying OIDC User & Group grants plus standalone access-enabled Namespace via pkg/access SDK")

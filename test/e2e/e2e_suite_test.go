@@ -98,11 +98,12 @@ var _ = BeforeSuite(func() {
 	env.CLIPath = cliPath
 
 	_, _ = fmt.Fprintf(GinkgoWriter,
-		"E2E environment ready: runID=%s namespace=%s existingCluster=%t split=%t shards=%d kueue=%t cilium=%t harbor=%t jobset=%t trainjob=%t gatewayAPI=%t\n",
+		"E2E environment ready: runID=%s namespace=%s existingCluster=%t split=%t shards=%d kueue=%t cilium=%t harbor=%t jobset=%t trainjob=%t gatewayAPI=%t inference=%t lws=%t\n",
 		env.RunID, env.Namespace, env.ExistingCluster,
 		env.Capabilities.SplitControlPlane, env.Capabilities.ShardCount,
 		env.Capabilities.HasKueue, env.Capabilities.HasCilium, env.Capabilities.HasHarbor,
 		env.Capabilities.HasJobSet, env.Capabilities.HasTrainJob, env.Capabilities.HasGatewayAPI,
+		env.Capabilities.HasInference, env.Capabilities.HasLWS,
 	)
 })
 

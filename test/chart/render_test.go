@@ -1946,8 +1946,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if dep == nil {
 			t.Fatal("expected controller-manager Deployment")
 		}
-		if got := dep.GetLabels()["workspace.scclabs.dev/dependency-version"]; got != "0.28.0" {
-			t.Errorf("Deployment dependency-version = %q, want 0.28.0", got)
+		if got := dep.GetLabels()["workspace.scclabs.dev/dependency-version"]; got != "0.29.0" {
+			t.Errorf("Deployment dependency-version = %q, want 0.29.0", got)
 		}
 
 		noWHTenant := findObject(defObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")

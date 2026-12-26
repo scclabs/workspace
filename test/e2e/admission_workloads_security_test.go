@@ -27,11 +27,14 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
+	authzv1 "k8s.io/api/authorization/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/access"
@@ -385,6 +388,91 @@ var _ = Describe("Admission Webhooks, Workload Adapters & Zero-Trust VAPs", func
 			_, err := env.Dynamic.Resource(gvrTrainJob).Namespace(strictWS).Create(ctx, badTJ, dryRun)
 			Expect(err).To(HaveOccurred(), "TrainJob spec.runtimePatches attempting to set instance-type must be denied")
 		}
+
+		By("7. LeaderWorkerSet admission & pod-suspending-parent anti-forgery (#99/#100 C-02)")
+		if env.Capabilities.HasLWS && env.Capabilities.AvailableCPUIT != "" {
+			validLWS := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "leaderworkerset.x-k8s.io/v1",
+					"kind":       "LeaderWorkerSet",
+					"metadata": map[string]any{
+						"name":      "e2e-lws-valid",
+						"namespace": optionalWS,
+					},
+					"spec": map[string]any{
+						"replicas": int64(1),
+						"leaderWorkerTemplate": map[string]any{
+							"size": int64(2),
+							"workerTemplate": map[string]any{
+								"metadata": map[string]any{
+									"labels": map[string]any{
+										naming.LabelInstanceType: env.Capabilities.AvailableCPUIT,
+									},
+								},
+								"spec": map[string]any{
+									"containers": []any{
+										map[string]any{
+											"name":  "worker",
+											"image": env.SafeImage(),
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			_, err := env.Dynamic.Resource(gvrLWS).Namespace(optionalWS).Create(ctx, validLWS, dryRun)
+			Expect(err).NotTo(HaveOccurred(), "compliant tenant LeaderWorkerSet must be admitted")
+
+			_, err = env.Kube.AppsV1().Deployments(optionalWS).Create(ctx, &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "e2e-forged-suspending-parent",
+					Namespace: optionalWS,
+				},
+				Spec: appsv1.DeploymentSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "lws-forge"}},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{"app": "lws-forge"},
+							Annotations: map[string]string{
+								"kueue.x-k8s.io/pod-suspending-parent": "leaderworkerset.x-k8s.io/leaderworkerset",
+							},
+						},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "c", Image: env.SafeImage()}},
+						},
+					},
+				},
+			}, dryRun)
+			Expect(err).To(HaveOccurred(), "forging kueue.x-k8s.io/pod-suspending-parent on tenant Deployment must be denied")
+		}
+
+		By("8. Gateway API ReferenceGrant includes GAIE InferencePool when integrations.inference is enabled (#99)")
+		if env.Capabilities.HasGatewayAPI && env.Capabilities.SharedGatewayName != "" && env.Capabilities.HasInference {
+			Eventually(func(g Gomega) {
+				rg, rgErr := env.Dynamic.Resource(gvrReferenceGrant).Namespace(optionalWS).Get(ctx, "workspace-gateway-access", metav1.GetOptions{})
+				g.Expect(rgErr).NotTo(HaveOccurred(), "expected ReferenceGrant/workspace-gateway-access")
+				toSlice, found, err := unstructured.NestedSlice(rg.Object, "spec", "to")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(found).To(BeTrue())
+				var hasService, hasInferencePool bool
+				for _, entry := range toSlice {
+					m, ok := entry.(map[string]any)
+					if !ok {
+						continue
+					}
+					if m["group"] == "" && m["kind"] == "Service" {
+						hasService = true
+					}
+					if m["group"] == "inference.networking.k8s.io" && m["kind"] == "InferencePool" {
+						hasInferencePool = true
+					}
+				}
+				g.Expect(hasService).To(BeTrue(), "ReferenceGrant must grant Service")
+				g.Expect(hasInferencePool).To(BeTrue(), "ReferenceGrant must grant inference.networking.k8s.io/InferencePool when integrations.inference is enabled")
+			}, fastTimeout, pollInterval).Should(Succeed())
+		}
 	})
 
 	It("enforces Zero-Trust VAPs and Webhook security denials across Pods, PVCs, Secrets, HTTPRoutes & PriorityClasses", func() {
@@ -648,6 +736,165 @@ var _ = Describe("Admission Webhooks, Workload Adapters & Zero-Trust VAPs", func
 			}
 			_, err = env.Dynamic.Resource(gvrDevBox).Namespace(optionalWS).Create(ctx, badDevBox, dryRun)
 			Expect(err).To(HaveOccurred(), "DevBox with disallowed registry/:latest must be denied")
+		}
+
+		By("10. Deep review security regressions (#99/#100): CNI IPAM Pod UPDATE, -rootdisk PVC cloning, protected Pod lock, queue/inference spoofing, InferenceDeployment RBAC")
+		// H-01: Live Pod UPDATE injecting forbidden CNI IPAM annotations must be denied by workspace-tenant-policy.
+		livePod, err := env.Kube.CoreV1().Pods(optionalWS).Create(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "e2e-cni-update-pod", Namespace: optionalWS},
+			Spec: corev1.PodSpec{
+				TerminationGracePeriodSeconds: new(int64(1)),
+				SchedulingGates:               []corev1.PodSchedulingGate{{Name: "e2e.scclabs.dev/hold"}},
+				Containers:                    []corev1.Container{{Name: "c", Image: env.SafeImage(), Command: []string{"sh", "-c", "sleep 60"}}},
+			},
+		}, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			_ = env.Kube.CoreV1().Pods(optionalWS).Delete(context.Background(), livePod.Name, metav1.DeleteOptions{})
+		})
+
+		_, err = env.Kube.CoreV1().Pods(optionalWS).Patch(ctx, livePod.Name, types.MergePatchType,
+			[]byte(`{"metadata":{"annotations":{"ipam.spidernet.io/ip":"10.0.0.99"}}}`), metav1.PatchOptions{})
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "Pod UPDATE injecting ipam.spidernet.io/ip must be denied: %v", err)
+
+		_, err = env.Kube.CoreV1().Pods(optionalWS).Patch(ctx, livePod.Name, types.MergePatchType,
+			[]byte(`{"metadata":{"annotations":{"cni.projectcalico.org/ipAddrs":"[\"10.0.0.99\"]"}}}`), metav1.PatchOptions{})
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "Pod UPDATE injecting cni.projectcalico.org/ipAddrs must be denied: %v", err)
+
+		// C-01: Protected DevBox Pod created by trusted controller cannot be mutated in-place or given ephemeralContainers by non-trusted callers.
+		if env.Capabilities.HasDevBox {
+			devboxCtrlKube, _, impErr := env.ImpersonateClients("system:serviceaccount:devbox-system:devbox-controller-manager")
+			Expect(impErr).NotTo(HaveOccurred())
+			protPod, protErr := devboxCtrlKube.CoreV1().Pods(optionalWS).Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "e2e-prot-devbox-pod",
+					Namespace: optionalWS,
+					Labels: map[string]string{
+						"app.kubernetes.io/managed-by": "devbox",
+						"devbox.scclabs.dev/name":      "e2e-prot-devbox",
+					},
+				},
+				Spec: corev1.PodSpec{
+					TerminationGracePeriodSeconds: new(int64(1)),
+					SchedulingGates:               []corev1.PodSchedulingGate{{Name: "e2e.scclabs.dev/hold"}},
+					Containers:                    []corev1.Container{{Name: "devbox", Image: env.SafeImage(), Command: []string{"sh", "-c", "sleep 60"}}},
+				},
+			}, metav1.CreateOptions{})
+			Expect(protErr).NotTo(HaveOccurred(), "trusted devbox controller creating protected Pod must succeed")
+			DeferCleanup(func() {
+				_ = env.Kube.CoreV1().Pods(optionalWS).Delete(context.Background(), protPod.Name, metav1.DeleteOptions{})
+			})
+
+			_, err = env.Kube.CoreV1().Pods(optionalWS).Patch(ctx, protPod.Name, types.StrategicMergePatchType,
+				[]byte(`{"spec":{"containers":[{"name":"devbox","image":"docker.io/library/alpine:3.20"}]}}`), metav1.PatchOptions{})
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "non-trusted in-place image PATCH on protected DevBox Pod must be denied: %v", err)
+
+			protPodCopy := protPod.DeepCopy()
+			protPodCopy.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+					Name:  "debug",
+					Image: env.SafeImage(),
+				},
+			}}
+			_, err = env.Kube.CoreV1().Pods(optionalWS).UpdateEphemeralContainers(ctx, protPod.Name, protPodCopy, metav1.UpdateOptions{})
+			Expect(err).To(HaveOccurred(), "non-trusted ephemeralContainers injection on protected DevBox Pod must be denied")
+		}
+
+		// H-02: Cloning managed *-rootdisk PVCs via PVC dataSource or StatefulSet volumeClaimTemplates must be denied.
+		_, err = env.Kube.CoreV1().PersistentVolumeClaims(optionalWS).Create(ctx, &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "e2e-clone-rootdisk", Namespace: optionalWS},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+				DataSource: &corev1.TypedLocalObjectReference{
+					Kind: "PersistentVolumeClaim",
+					Name: "devbox-gpu-rootdisk",
+				},
+			},
+		}, dryRun)
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "PVC dataSource cloning *-rootdisk must be denied by workspace-secret-policy: %v", err)
+
+		_, err = env.Kube.AppsV1().StatefulSets(optionalWS).Create(ctx, &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "e2e-sts-clone-rootdisk", Namespace: optionalWS},
+			Spec: appsv1.StatefulSetSpec{
+				ServiceName: "e2e-sts-clone-rootdisk",
+				Selector:    &metav1.LabelSelector{MatchLabels: map[string]string{"app": "sts-clone"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "sts-clone"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: env.SafeImage()}}},
+				},
+				VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+					ObjectMeta: metav1.ObjectMeta{Name: "data"},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+						DataSource: &corev1.TypedLocalObjectReference{
+							Kind: "PersistentVolumeClaim",
+							Name: "devbox-gpu-rootdisk",
+						},
+					},
+				}},
+			},
+		}, dryRun)
+		Expect(err).To(HaveOccurred(), "StatefulSet volumeClaimTemplates cloning *-rootdisk must be denied")
+
+		// M-03 / M-04: Spoofing workspace.scclabs.dev/queue-class or kueue.x-k8s.io/workload must be denied.
+		_, err = env.Kube.CoreV1().Pods(optionalWS).Create(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "e2e-spoof-queue-class",
+				Namespace: optionalWS,
+				Labels:    map[string]string{naming.LabelQueueClass: "Spot"},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: env.SafeImage()}}},
+		}, dryRun)
+		Expect(err).To(HaveOccurred(), "spoofing workspace.scclabs.dev/queue-class on Pod must be denied")
+
+		_, err = env.Kube.CoreV1().Pods(optionalWS).Create(ctx, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "e2e-spoof-kueue-wl",
+				Namespace: optionalWS,
+				Labels:    map[string]string{"kueue.x-k8s.io/workload": "fake-wl"},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: env.SafeImage()}}},
+		}, dryRun)
+		Expect(err).To(HaveOccurred(), "spoofing kueue.x-k8s.io/workload label on Pod must be denied")
+
+		// #99: InferenceDeployment RBAC aggregation and inference.scclabs.dev/* metadata anti-forgery.
+		if env.Capabilities.HasInference {
+			_, err = env.Kube.CoreV1().Pods(optionalWS).Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "e2e-spoof-inference",
+					Namespace: optionalWS,
+					Labels:    map[string]string{"inference.scclabs.dev/deployment": "spoofed"},
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: env.SafeImage()}}},
+			}, dryRun)
+			Expect(err).To(HaveOccurred(), "forging inference.scclabs.dev/* label on tenant Pod must be denied")
+
+			infRec, grantErr := env.AccessClient.Grant(ctx, access.GrantOptions{
+				Namespace: optionalWS,
+				Workspace: optionalWS,
+				Kind:      access.KindServiceAccount,
+				Subject:   "inf-editor",
+				Role:      naming.AccessRoleEdit,
+			})
+			Expect(grantErr).NotTo(HaveOccurred())
+			DeferCleanup(func() {
+				_, _, _ = env.RunCLI(context.Background(), "access", "delete", "inf-editor", "-w", optionalWS)
+			})
+			sarInf, sarErr := env.Kube.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authzv1.SubjectAccessReview{
+				Spec: authzv1.SubjectAccessReviewSpec{
+					User: "system:serviceaccount:" + env.AccountsNS + ":" + infRec.ServiceAccount,
+					ResourceAttributes: &authzv1.ResourceAttributes{
+						Namespace: optionalWS,
+						Group:     "inference.scclabs.dev",
+						Resource:  "inferencedeployments",
+						Verb:      "create",
+					},
+				},
+			}, metav1.CreateOptions{})
+			Expect(sarErr).NotTo(HaveOccurred())
+			Expect(sarInf.Status.Allowed).To(BeTrue(), "workspace-edit must aggregate inference.scclabs.dev/inferencedeployments")
 		}
 	})
 })
