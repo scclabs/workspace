@@ -159,23 +159,16 @@ func RotateServiceAccountUID(
 			},
 			AutomountServiceAccountToken: &automount,
 		}
-		created, err := store.Create(ctx, desired)
+		created, retryOuter, err := recreateServiceAccountWithRetry(
+			ctx, store, desired, ns, saName, origUID,
+			max(maxRetries, defaultRotateMaxRetries), attempt < maxRetries-1, pollInterval,
+		)
+		if retryOuter {
+			lastErr = err
+			continue
+		}
 		if err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				// BUG-22: If another caller already recreated the SA with a new UID,
-				// do NOT double-rotate and revoke their freshly minted tokens.
-				if cur, getErr := store.Get(ctx, ns, saName); getErr == nil && origUID != "" && cur.UID != origUID {
-					return nil, origUID, fmt.Errorf(
-						"%w: ServiceAccount %s/%s was recreated with UID %s (expected old UID %s)",
-						ErrRotationConflict, ns, saName, cur.UID, origUID,
-					)
-				}
-				lastErr = err
-				if attempt < maxRetries-1 {
-					continue
-				}
-			}
-			return nil, origUID, fmt.Errorf("recreate ServiceAccount %s/%s: %w", ns, saName, err)
+			return nil, origUID, err
 		}
 		if origUID != "" && created.UID == origUID {
 			return nil, origUID, fmt.Errorf(
@@ -186,6 +179,50 @@ func RotateServiceAccountUID(
 		return created, origUID, nil
 	}
 	return nil, "", fmt.Errorf("rotate ServiceAccount %s/%s failed after %d attempts: %w", ns, saName, maxRetries, lastErr)
+}
+
+func recreateServiceAccountWithRetry(
+	ctx context.Context,
+	store ServiceAccountStore,
+	desired *corev1.ServiceAccount,
+	ns, saName string,
+	origUID types.UID,
+	createRetries int,
+	canRetryOuter bool,
+	pollInterval time.Duration,
+) (*corev1.ServiceAccount, bool, error) {
+	var err error
+	for createAttempt := range createRetries {
+		var created *corev1.ServiceAccount
+		created, err = store.Create(ctx, desired)
+		if err == nil {
+			return created, false, nil
+		}
+		if apierrors.IsAlreadyExists(err) {
+			// BUG-22: If another caller already recreated the SA with a new UID,
+			// do NOT double-rotate and revoke their freshly minted tokens.
+			if cur, getErr := store.Get(ctx, ns, saName); getErr == nil && origUID != "" && cur.UID != origUID {
+				return nil, false, fmt.Errorf(
+					"%w: ServiceAccount %s/%s was recreated with UID %s (expected old UID %s)",
+					ErrRotationConflict, ns, saName, cur.UID, origUID,
+				)
+			}
+			return nil, canRetryOuter, fmt.Errorf("recreate ServiceAccount %s/%s: %w", ns, saName, err)
+		}
+		if ctx.Err() != nil || apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			break
+		}
+		if createAttempt < createRetries-1 {
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+				return nil, false, fmt.Errorf("recreate ServiceAccount %s/%s: %w", ns, saName, err)
+			case <-time.After(pollInterval):
+				continue
+			}
+		}
+	}
+	return nil, false, fmt.Errorf("recreate ServiceAccount %s/%s: %w", ns, saName, err)
 }
 
 func waitServiceAccountGone(

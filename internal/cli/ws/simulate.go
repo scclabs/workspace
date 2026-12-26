@@ -167,7 +167,15 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	}
 	existingQueue := ws.Spec.Compute != nil && ws.Spec.Compute.Reserved != nil
 
-	gpuModel, effectiveRDMA, err := resolveSimulatedGPUModel(opts, ws, poolItems)
+	optsCap := capacity.ClusterCapacityOptions{
+		DefaultHotSpareNodes: cfg.Compute.DefaultHotSpareNodes,
+		ComputeConfig:        cfg.Compute,
+		ResourcePoolConfig:   cfg.ResourcePool,
+		GPUResources:         cfg.GPU.ResourceNames,
+	}
+	before := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolItems, wsItems)
+
+	gpuModel, effectiveRDMA, err := resolveSimulatedGPUModel(opts, ws, poolItems, before.PoolFamilies)
 	if err != nil {
 		return nil, err
 	}
@@ -179,14 +187,6 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 		}
 	}
 
-	optsCap := capacity.ClusterCapacityOptions{
-		DefaultHotSpareNodes: cfg.Compute.DefaultHotSpareNodes,
-		ComputeConfig:        cfg.Compute,
-		ResourcePoolConfig:   cfg.ResourcePool,
-		GPUResources:         cfg.GPU.ResourceNames,
-	}
-	before := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolItems, wsItems)
-
 	changed := simulateWorkspace(ws, gpuModel, effectiveRDMA, guaranteed)
 	afterWS := slices.Clone(wsItems)
 	if idx >= 0 {
@@ -196,7 +196,7 @@ func (s *Service) ComputeSimulation(ctx context.Context, opts SimulateOptions) (
 	}
 	after := capacity.ComputeClusterCapacity(optsCap, nodeList.Items, poolItems, afterWS)
 
-	flavorName := resolveSimulatedFlavorName(ws, gpuModel, effectiveRDMA, poolItems)
+	flavorName := resolveSimulatedFlavorName(ws, gpuModel, effectiveRDMA, poolItems, before.PoolFamilies)
 	report := &SimulateReport{
 		Workspace:      ws.Name,
 		Namespace:      namespace,
@@ -232,10 +232,53 @@ func workspaceTargetNamespaceWithPrefix(ws *v1.Workspace, prefix string) string 
 	return ws.Name
 }
 
+func parseHardwareFamilyKey(key string) (gpuModel string, rdma bool, ok bool) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return "", false, false
+	}
+	if strings.EqualFold(k, naming.GPUModelCPU) {
+		return naming.GPUModelCPU, false, true
+	}
+	if model, hasSuffix := strings.CutSuffix(k, "-rdma"); hasSuffix && model != "" {
+		return naming.GPUSlug(model), true, true
+	}
+	return naming.GPUSlug(k), false, true
+}
+
+func resolvePoolSimulatedFamily(
+	p *v1.ResourcePool, poolFamilies map[string]string,
+) (gpuModel string, rdma bool, ok bool) {
+	if p == nil {
+		return "", false, false
+	}
+	rawModel := strings.TrimSpace(p.Spec.GPUModel)
+	if rawModel == "" {
+		if famModel, famRDMA, famOK := parseHardwareFamilyKey(poolFamilies[p.Name]); famOK {
+			return famModel, famRDMA, true
+		}
+		rawModel = strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel])
+	}
+	if rawModel == "" {
+		return "", false, false
+	}
+	if strings.EqualFold(rawModel, naming.GPUModelCPU) {
+		return naming.GPUModelCPU, false, true
+	}
+	model := naming.GPUSlug(rawModel)
+	pRDMA := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
+	if famModel, famRDMA, famOK := parseHardwareFamilyKey(poolFamilies[p.Name]); famOK && famModel == model {
+		pRDMA = pRDMA || famRDMA
+	}
+	return model, pRDMA, true
+}
+
 // resolveSimulatedFlavorName mirrors capacity.aggregateWorkspaceReservations so a
 // Workspace pinned exclusively to tainted pool(s) for (gpuModel, rdma) targets the
 // pool-isolated flavor instead of the shared base flavor.
-func resolveSimulatedFlavorName(ws *v1.Workspace, gpuModel string, rdma bool, pools []v1.ResourcePool) string {
+func resolveSimulatedFlavorName(
+	ws *v1.Workspace, gpuModel string, rdma bool, pools []v1.ResourcePool, poolFamilies map[string]string,
+) string {
 	base := naming.FlavorName(gpuModel, rdma)
 	if ws == nil || len(ws.Spec.ResourcePools) == 0 {
 		return base
@@ -250,17 +293,8 @@ func resolveSimulatedFlavorName(ws *v1.Workspace, gpuModel string, rdma bool, po
 		if !ok {
 			continue
 		}
-		pModel := normalizeSimulatedGPUModel(p.Spec.GPUModel)
-		if pModel == "" || pModel == naming.GPUModelCPU {
-			if selModel := strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel]); selModel != "" {
-				pModel = normalizeSimulatedGPUModel(selModel)
-			}
-		}
-		pRDMA := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
-		if pModel == naming.GPUModelCPU {
-			pRDMA = false
-		}
-		if pModel != gpuModel || pRDMA != rdma {
+		pModel, pRDMA, famOK := resolvePoolSimulatedFamily(p, poolFamilies)
+		if !famOK || pModel != gpuModel || pRDMA != rdma {
 			continue
 		}
 		if len(p.Spec.Taints) == 0 {
@@ -277,8 +311,11 @@ func resolveSimulatedFlavorName(ws *v1.Workspace, gpuModel string, rdma bool, po
 }
 
 // resolveSimulatedGPUModel picks the simulated family (and RDMA flag when --rdma
-// was omitted) from flags, the existing reserved quotas, or sorted ResourcePools.
-func resolveSimulatedGPUModel(opts SimulateOptions, ws *v1.Workspace, pools []v1.ResourcePool) (string, bool, error) {
+// was omitted) from flags, the existing reserved quotas, or ResourcePools
+// (prioritizing ws.Spec.ResourcePools).
+func resolveSimulatedGPUModel(
+	opts SimulateOptions, ws *v1.Workspace, pools []v1.ResourcePool, poolFamilies map[string]string,
+) (string, bool, error) {
 	if raw := strings.TrimSpace(opts.GPUModel); raw != "" {
 		if strings.EqualFold(raw, naming.GPUModelCPU) {
 			return naming.GPUModelCPU, false, nil
@@ -308,35 +345,66 @@ func resolveSimulatedGPUModel(opts SimulateOptions, ws *v1.Workspace, pools []v1
 			return m, m != naming.GPUModelCPU && g.RDMA, nil
 		}
 	}
-	// First pass: prefer a GPU pool matching opts.RDMA.
+
+	if ws != nil && len(ws.Spec.ResourcePools) > 0 {
+		byName := make(map[string]*v1.ResourcePool, len(pools))
+		for i := range pools {
+			byName[pools[i].Name] = &pools[i]
+		}
+		pinned := make([]*v1.ResourcePool, 0, len(ws.Spec.ResourcePools))
+		for _, name := range ws.Spec.ResourcePools {
+			if p, ok := byName[name]; ok {
+				pinned = append(pinned, p)
+			}
+		}
+		if model, rdma, ok := pickSimulatedFamilyFromPools(pinned, opts, poolFamilies); ok {
+			return model, rdma, nil
+		}
+	}
+
+	all := make([]*v1.ResourcePool, 0, len(pools))
 	for i := range pools {
-		rawModel := strings.TrimSpace(pools[i].Spec.GPUModel)
-		if rawModel == "" || strings.EqualFold(rawModel, naming.GPUModelCPU) {
+		all = append(all, &pools[i])
+	}
+	if model, rdma, ok := pickSimulatedFamilyFromPools(all, opts, poolFamilies); ok {
+		return model, rdma, nil
+	}
+	return "", false, fmt.Errorf("cannot infer the GPU family: pass --gpu-model (no ResourcePool or reserved quota declares one)")
+}
+
+func pickSimulatedFamilyFromPools(
+	candidates []*v1.ResourcePool, opts SimulateOptions, poolFamilies map[string]string,
+) (string, bool, bool) {
+	// First pass: prefer a GPU pool matching opts.RDMA.
+	for _, p := range candidates {
+		model, pRDMA, ok := resolvePoolSimulatedFamily(p, poolFamilies)
+		if !ok || model == naming.GPUModelCPU {
 			continue
 		}
-		if pools[i].Spec.RDMA == opts.RDMA {
-			return naming.GPUSlug(rawModel), pools[i].Spec.RDMA, nil
+		if pRDMA == opts.RDMA {
+			return model, pRDMA, true
 		}
 	}
 	// Second pass: any GPU pool (inheriting its RDMA capability when --rdma was omitted).
-	for i := range pools {
-		rawModel := strings.TrimSpace(pools[i].Spec.GPUModel)
-		if rawModel == "" || strings.EqualFold(rawModel, naming.GPUModelCPU) {
+	for _, p := range candidates {
+		model, pRDMA, ok := resolvePoolSimulatedFamily(p, poolFamilies)
+		if !ok || model == naming.GPUModelCPU {
 			continue
 		}
 		rdma := opts.RDMA
 		if !opts.RDMASet {
-			rdma = pools[i].Spec.RDMA
+			rdma = pRDMA
 		}
-		return naming.GPUSlug(rawModel), rdma, nil
+		return model, rdma, true
 	}
 	// Third pass: explicit CPU-only pool fallback when no GPU pool exists.
-	for i := range pools {
-		if strings.EqualFold(strings.TrimSpace(pools[i].Spec.GPUModel), naming.GPUModelCPU) {
-			return naming.GPUModelCPU, false, nil
+	for _, p := range candidates {
+		model, _, ok := resolvePoolSimulatedFamily(p, poolFamilies)
+		if ok && model == naming.GPUModelCPU {
+			return naming.GPUModelCPU, false, true
 		}
 	}
-	return "", false, fmt.Errorf("cannot infer the GPU family: pass --gpu-model (no ResourcePool or reserved quota declares one)")
+	return "", false, false
 }
 
 // normalizeSimulatedGPUModel mirrors capacity's family normalization.

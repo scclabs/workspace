@@ -129,6 +129,9 @@ var (
 		"k8s.v1.cni.cncf.io/",
 		"v1.multus-cni.io/",
 		"ipam.spidernet.io/",
+		"cni.projectcalico.org/",
+		"whereabouts.cni.cncf.io/",
+		"k8s.ovn.org/",
 	}
 
 	// cniAnnotationPrefixes are stripped on non-trusted Pod CREATE before
@@ -137,6 +140,9 @@ var (
 		"k8s.v1.cni.cncf.io/",
 		"v1.multus-cni.io/",
 		"ipam.spidernet.io/",
+		"cni.projectcalico.org/",
+		"whereabouts.cni.cncf.io/",
+		"k8s.ovn.org/",
 		"security.workspace.scclabs.dev/",
 	}
 
@@ -164,6 +170,39 @@ func matchesConfiguredProtectedPrefixes(key string, cfg *platform.Config) bool {
 		}
 	}
 	return false
+}
+
+func isConfiguredForbiddenCNIKey(key string, cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, raw := range cfg.InstanceTypes.RDMA.ForbiddenAnnotationKeys {
+		if fk := strings.TrimSpace(raw); fk != "" && key == fk {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesConfiguredCNIPrefixOrForbiddenKey(key string, cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, raw := range cfg.InstanceTypes.RDMA.AllowedAnnotationPrefixes {
+		if p := strings.TrimSpace(raw); p != "" && strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return isConfiguredForbiddenCNIKey(key, cfg)
+}
+
+func isCNIOrCoreProtectedPrefix(key string, cfg *platform.Config) bool {
+	for _, p := range coreProtectedMetadataPrefixes {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return matchesConfiguredCNIPrefixOrForbiddenKey(key, cfg)
 }
 
 func isExemptNamespaceSuffix(nsName string, cfg *platform.Config) bool {
@@ -269,6 +308,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 
 	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) ||
 		isVerifiedPlatformServingPod(pod, req.UserInfo.Username)
+	allowedController := isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg)
 
 	if req.Operation == admissionv1.Update && req.SubResource == "ephemeralcontainers" {
 		return m.handleEphemeralContainersUpdate(ctx, req, pod, nsName, nsInfo, trusted, cfg)
@@ -284,11 +324,11 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
 	}
 
-	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, nsName, trusted, m.KueueEnabled, nsInfo.allowedPriorityClasses, cfg, m.EnabledIntegrations); denyMsg != "" {
+	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, nsName, trusted, allowedController, m.KueueEnabled, nsInfo.allowedPriorityClasses, cfg, m.EnabledIntegrations); denyMsg != "" {
 		return admission.Denied(denyMsg), reason
 	}
 	if !trusted {
-		if err := m.validateNonTrustedPodRefs(ctx, pod, nsName, req.UserInfo.Username, cfg); err != nil {
+		if err := m.validateNonTrustedPodRefs(ctx, pod, nsName, req.UserInfo.Username, allowedController, cfg); err != nil {
 			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 	}
@@ -314,7 +354,7 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 	}
 
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
-	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, trusted, isKueueCaller, devBoxOwned, agentRunner)
+	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, req.UserInfo.Username, trusted, isKueueCaller, devBoxOwned, agentRunner, cfg)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonQueuePolicy)
 	}
@@ -347,9 +387,9 @@ func (m *PodMutator) validateNonTrustedPodRefs(
 	ctx context.Context,
 	pod *corev1.Pod,
 	nsName, username string,
+	allowedController bool,
 	cfg *platform.Config,
 ) error {
-	allowedController := isAllowedControllerCaller(username, nsName, m.IdentityNamespaces, cfg)
 	if !allowedController {
 		if _, has := pod.Annotations[annotationKueuePodSuspendingParent]; has {
 			return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
@@ -414,7 +454,7 @@ func (m *PodMutator) handlePodWithInstanceType(
 	}
 
 	extraGPUs := gpuExtraResources(cfg)
-	if applyInstanceTypeToPodSpec(&pod.Spec, &pod.Annotations, it, rdmaRequested, true, extraGPUs...) {
+	if applyInstanceTypeToPodSpecWithConfig(&pod.Spec, &pod.Annotations, it, rdmaRequested, true, nil, cfg, extraGPUs...) {
 		changed = true
 	}
 	if enforceAcceleratorDeviceIsolation(&pod.Spec, cfg) {
@@ -447,13 +487,8 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 	if trusted {
 		return admission.Allowed("trusted caller ephemeral container update allowed"), reasonExempt
 	}
-	if pod.Annotations[naming.AnnotationTrustedWorkload] == valueTrue {
-		return admission.Denied("cannot attach ephemeral containers to protected trusted-workload Pod"), reasonSecurityGuard
-	}
-	if helperKey, ok := helperRoleLabelKey(pod.Labels, cfg, m.EnabledIntegrations); ok {
-		return admission.Denied(fmt.Sprintf(
-			"cannot attach ephemeral containers to protected %s=%s Pod", helperKey, workloadRoleHelper,
-		)), reasonSecurityGuard
+	if denyMsg := m.checkProtectedPodEphemeralContainers(pod.Labels, pod.Annotations, pod.OwnerReferences, cfg); denyMsg != "" {
+		return admission.Denied(denyMsg), reasonSecurityGuard
 	}
 	if len(pod.Spec.EphemeralContainers) == 0 {
 		return admission.Allowed("no ephemeral containers to validate"), reasonOK
@@ -462,7 +497,8 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 	var oldNames map[string]struct{}
 	if len(req.OldObject.Raw) > 0 {
 		var oldPod struct {
-			Spec struct {
+			Metadata lightweightObjectMeta `json:"metadata"`
+			Spec     struct {
 				EphemeralContainers []struct {
 					Name string `json:"name"`
 				} `json:"ephemeralContainers"`
@@ -470,6 +506,9 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 		}
 		if err := json.Unmarshal(req.OldObject.Raw, &oldPod); err != nil {
 			return admission.Errored(http.StatusBadRequest, fmt.Errorf("decode oldObject: %w", err)), reasonInvalidRequest
+		}
+		if denyMsg := m.checkProtectedPodEphemeralContainers(oldPod.Metadata.Labels, oldPod.Metadata.Annotations, oldPod.Metadata.OwnerReferences, cfg); denyMsg != "" {
+			return admission.Denied(denyMsg), reasonSecurityGuard
 		}
 		if len(oldPod.Spec.EphemeralContainers) > 0 {
 			oldNames = make(map[string]struct{}, len(oldPod.Spec.EphemeralContainers))
@@ -538,6 +577,33 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 	}
 
 	return patchedResponse(buildEphemeralContainersPatch(pod.Spec.EphemeralContainers, newIndices, snaps)), reasonOK
+}
+
+func (m *PodMutator) checkProtectedPodEphemeralContainers(
+	labels, annotations map[string]string,
+	ownerRefs []metav1.OwnerReference,
+	cfg *platform.Config,
+) string {
+	if annotations[naming.AnnotationTrustedWorkload] == valueTrue {
+		return "cannot attach ephemeral containers to protected trusted-workload Pod"
+	}
+	if helperKey, ok := helperRoleLabelKey(labels, cfg, m.EnabledIntegrations); ok {
+		return fmt.Sprintf("cannot attach ephemeral containers to protected %s=%s Pod", helperKey, workloadRoleHelper)
+	}
+	if labels[naming.LabelAgentKubeAPIAccess] == valueTrue {
+		return fmt.Sprintf("cannot attach ephemeral containers to protected %s=true Pod", naming.LabelAgentKubeAPIAccess)
+	}
+	if isDevBoxEnabled(cfg, m.EnabledIntegrations) &&
+		(devBoxControllerOwnerRef(ownerRefs, cfg, m.EnabledIntegrations) != nil ||
+			hasPrefixKey(labels, devBoxMetadataPrefix) ||
+			hasPrefixKey(annotations, devBoxMetadataPrefix)) {
+		return "cannot attach ephemeral containers to protected DevBox Pod"
+	}
+	if isInferenceIntegrationEnabled(cfg, m.EnabledIntegrations) &&
+		(hasPrefixKey(labels, inferenceMetadataPrefix) || hasPrefixKey(annotations, inferenceMetadataPrefix)) {
+		return "cannot attach ephemeral containers to protected Inference Pod"
+	}
+	return ""
 }
 
 type ecPatchSnapshot struct {
@@ -705,6 +771,7 @@ func validateIncomingPod(
 	username string,
 	namespace string,
 	trusted bool,
+	allowedController bool,
 	kueueEnabled bool,
 	allowedPrios []string,
 	cfg *platform.Config,
@@ -714,10 +781,19 @@ func validateIncomingPod(
 		return "", ""
 	}
 	isKueue := strings.HasPrefix(username, "system:serviceaccount:kueue-system:")
-	if !isKueue &&
-		pod.Labels[labelKueueManaged] != "" &&
-		!hasKueueSchedulingGate(pod.Spec.SchedulingGates) {
-		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
+	if !isKueue {
+		if managedVal, hasManaged := pod.Labels[labelKueueManaged]; hasManaged &&
+			(managedVal != valueTrue || !hasKueueSchedulingGate(pod.Spec.SchedulingGates)) {
+			return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
+		}
+		if !allowedController || !hasParentWorkloadOwner(pod.OwnerReferences) {
+			if _, hasWL := pod.Labels[labelKueueWorkload]; hasWL {
+				return fmt.Sprintf("label %q is reserved for Kueue controllers", labelKueueWorkload), reasonKueueTamper
+			}
+			if _, hasQC := pod.Labels[naming.LabelQueueClass]; hasQC {
+				return fmt.Sprintf("label %q is reserved for platform controllers", naming.LabelQueueClass), reasonSecurityGuard
+			}
+		}
 	}
 	inferenceEPP := isInferenceEPPPod(pod, username, cfg, enabledIntegrations)
 	for k, v := range pod.Labels {
@@ -725,6 +801,9 @@ func validateIncomingPod(
 			if inferenceEPP && k == naming.LabelAgentKubeAPIAccess && v == valueTrue {
 				continue
 			}
+			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
+		}
+		if isCNIOrCoreProtectedPrefix(k, cfg) {
 			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
 		}
 		if strings.HasPrefix(k, devBoxMetadataPrefix) {
@@ -738,6 +817,9 @@ func validateIncomingPod(
 		}
 	}
 	for k, v := range pod.Annotations {
+		if isConfiguredForbiddenCNIKey(k, cfg) {
+			return fmt.Sprintf("annotation %q is forbidden in Workspace namespaces", k), reasonSecurityGuard
+		}
 		if strings.HasPrefix(k, devBoxMetadataPrefix) {
 			return fmt.Sprintf("annotation %q is reserved for platform controllers", k), reasonSecurityGuard
 		}
@@ -754,7 +836,7 @@ func validateIncomingPod(
 	}
 	opts := tenantPodValidateOpts{
 		kueueEnabled:           kueueEnabled,
-		allowPoolTolerations:   kueueEnabled && (isKueue || hasKueueSuspendedParent(pod.OwnerReferences)),
+		allowPoolTolerations:   kueueEnabled && (isKueue || podHasKueueSuspendedParent(pod, username, cfg, enabledIntegrations)),
 		allowedPriorityClasses: allowedPrios,
 		isAgentRunner:          isAgentRunnerCaller(username, namespace),
 	}
@@ -777,7 +859,7 @@ func applyTenantPodBaseline(pod *corev1.Pod, trusted bool, cfg *platform.Config,
 	if trusted {
 		return false
 	}
-	cniChanged := stripProtectedCNIAnnotations(pod.Annotations)
+	cniChanged := stripProtectedCNIAnnotations(pod.Annotations, cfg)
 	platformChanged := false
 	if cfg != nil && cfg.Integrations.OverlayNRI {
 		platformChanged = stripAnnotationPrefixes(pod.Annotations, overlayNRIAnnotationPrefix)
@@ -875,18 +957,24 @@ func namespaceHasComputeResourceQuota(ctx context.Context, c client.Reader, ns s
 	return hasMem
 }
 
-func stripProtectedCNIAnnotations(annotations map[string]string) bool {
+func stripProtectedCNIAnnotations(annotations map[string]string, cfg *platform.Config) bool {
 	if len(annotations) == 0 {
 		return false
 	}
 	changed := false
 	for k := range annotations {
+		stripped := false
 		for _, p := range cniAnnotationPrefixes {
 			if strings.HasPrefix(k, p) {
 				delete(annotations, k)
 				changed = true
+				stripped = true
 				break
 			}
+		}
+		if !stripped && matchesConfiguredCNIPrefixOrForbiddenKey(k, cfg) {
+			delete(annotations, k)
+			changed = true
 		}
 	}
 	return changed
@@ -1185,9 +1273,14 @@ func isParentWorkloadSuspended(owner *unstructured.Unstructured) bool {
 	return false
 }
 
+func hasControllerOwnerKind(refs []metav1.OwnerReference, kind string) bool {
+	ref := controllerOwnerRef(refs)
+	return ref != nil && ref.Kind == kind
+}
+
 // hasParentWorkloadOwner reports whether ownerRefs includes a parent workload
 // controller (used by WorkloadMutator to avoid duplicate top-level queue labels
-// on child JobSets/Jobs/ReplicaSets).
+// on child JobSets/Jobs/ReplicaSets/LWS Worker StatefulSets).
 func hasParentWorkloadOwner(refs []metav1.OwnerReference) bool {
 	ref := controllerOwnerRef(refs)
 	if ref == nil {
@@ -1197,7 +1290,7 @@ func hasParentWorkloadOwner(refs []metav1.OwnerReference) bool {
 	case kindJob, kindJobSet, kindTrainJob, kindMPIJob, kindPyTorchJob, kindTFJob,
 		kindPaddleJob, kindXGBoostJob, kindJAXJob, kindRayCluster, kindRayJob,
 		kindDeployment, kindReplicaSet, kindStatefulSet, kindDaemonSet, kindLeaderWorkerSet,
-		kindSandbox:
+		kindSandbox, kindPod:
 		return true
 	}
 	return false
@@ -1217,6 +1310,24 @@ func hasKueueSuspendedParent(refs []metav1.OwnerReference) bool {
 		return true
 	}
 	return false
+}
+
+func podHasKueueSuspendedParent(
+	pod *corev1.Pod,
+	username string,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) bool {
+	if pod == nil {
+		return false
+	}
+	if hasKueueSuspendedParent(pod.OwnerReferences) {
+		return true
+	}
+	return isLWSEnabled(cfg, enabledIntegrations) &&
+		username == saSSController &&
+		hasControllerOwnerKind(pod.OwnerReferences, kindStatefulSet) &&
+		pod.Annotations[annotationKueuePodSuspendingParent] == lwsSuspendingParentValue
 }
 
 // isPlatformServingControllerPod reports whether the Pod is owned by a serving
@@ -1486,6 +1597,19 @@ func applyInstanceTypeToPodSpecWithHook(
 	onFirstMutate func(),
 	extraGPUs ...string,
 ) bool {
+	return applyInstanceTypeToPodSpecWithConfig(spec, annotations, it, enableRDMA, stampTrustGrants, onFirstMutate, nil, extraGPUs...)
+}
+
+func applyInstanceTypeToPodSpecWithConfig(
+	spec *corev1.PodSpec,
+	annotations *map[string]string,
+	it *v1.InstanceType,
+	enableRDMA bool,
+	stampTrustGrants bool,
+	onFirstMutate func(),
+	cfg *platform.Config,
+	extraGPUs ...string,
+) bool {
 	changed := false
 	markChanged := func() {
 		if !changed {
@@ -1545,7 +1669,7 @@ func applyInstanceTypeToPodSpecWithHook(
 		}
 	}
 
-	applyInstanceTypeGPUAndEnv(spec, annotations, it, stampTrustGrants, markChanged)
+	applyInstanceTypeGPUAndEnvWithConfig(spec, annotations, it, stampTrustGrants, cfg, markChanged)
 
 	if enableRDMA && it.Spec.RDMA != nil {
 		applyRDMAToPodSpecWithHook(spec, annotations, it.Spec.RDMA, stampTrustGrants, markChanged)
@@ -1560,14 +1684,26 @@ func applyInstanceTypeGPUAndEnv(
 	stampTrustGrants bool,
 	markChanged func(),
 ) {
+	applyInstanceTypeGPUAndEnvWithConfig(spec, annotations, it, stampTrustGrants, nil, markChanged)
+}
+
+func applyInstanceTypeGPUAndEnvWithConfig(
+	spec *corev1.PodSpec,
+	annotations *map[string]string,
+	it *v1.InstanceType,
+	stampTrustGrants bool,
+	cfg *platform.Config,
+	markChanged func(),
+) {
 	gpuResName := instancetype.GPUResourceName(it.Spec.GPUModel)
 	if it.Spec.GPU <= 0 {
 		return
 	}
-	if spec.RuntimeClassName == nil && instancetype.IsNVIDIAGPUResource(gpuResName) {
-		markChanged()
-		rc := runtimeClassNVIDIA
-		spec.RuntimeClassName = &rc
+	if spec.RuntimeClassName == nil {
+		if rc := resolveVendorRuntimeClassForResource(gpuResName, cfg); rc != "" {
+			markChanged()
+			spec.RuntimeClassName = &rc
+		}
 	}
 	if len(spec.Containers) > 0 && instancetype.IsNVIDIAGPUResource(gpuResName) &&
 		slices.ContainsFunc(spec.Containers[0].Env, isVoidNVIDIAVisibleDevices) {
@@ -2460,15 +2596,17 @@ func (m *PodMutator) applyPodQueueAlignment(
 	ctx context.Context,
 	mutated *corev1.Pod,
 	nsInfo *admissionNamespaceInfo,
+	username string,
 	trusted bool,
 	isKueueCaller bool,
 	devBoxOwned bool,
 	agentRunner bool,
+	cfg *platform.Config,
 ) (bool, error) {
 	if !m.KueueEnabled || !nsInfo.queueManaged {
 		return false, nil
 	}
-	hasSuspendedParent := hasKueueSuspendedParent(mutated.OwnerReferences)
+	hasSuspendedParent := podHasKueueSuspendedParent(mutated, username, cfg, m.EnabledIntegrations)
 	queueGoverned := !trusted || devBoxOwned
 	effectiveQueue, changed, err := resolveAndValidatePodQueue(mutated, nsInfo, hasSuspendedParent, queueGoverned, isKueueCaller, agentRunner)
 	if err != nil {

@@ -144,6 +144,7 @@ const (
 // WorkspaceReservedQuota declares pre-paid guaranteed GPU capacity for one
 // accelerator family inside the shared compute cohort. Reserved queues always
 // project borrowingLimit=0 so pre-paid workloads never spill into post-paid capacity.
+// +kubebuilder:validation:XValidation:rule="!has(self.lendingLimitGPUs) || self.lendingLimitGPUs <= self.gpus",message="lendingLimitGPUs must not exceed gpus"
 type WorkspaceReservedQuota struct {
 	// gpuModel is the normalized accelerator family slug (e.g. "h800", "5090", "cpu").
 	// +kubebuilder:validation:MinLength=1
@@ -310,12 +311,16 @@ type WorkspaceNetworkSpec struct {
 	// ingressAllowNamespaces lists additional Kubernetes Namespace names allowed to
 	// initiate ingress connections into this namespace when isolateCrossWorkspace is true.
 	// +optional
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	IngressAllowNamespaces []string `json:"ingressAllowNamespaces,omitempty"`
 	// egressAllowNamespaces lists additional Kubernetes Namespace names this namespace
 	// may initiate egress connections to.
 	// +optional
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	EgressAllowNamespaces []string `json:"egressAllowNamespaces,omitempty"`
 	// egressMode controls outbound traffic: AllowAll (default when unset), Allowlist, or DenyAll.
 	// It intentionally carries no OpenAPI default: an API-server default would be
@@ -326,12 +331,22 @@ type WorkspaceNetworkSpec struct {
 	EgressMode EgressMode `json:"egressMode,omitempty"`
 	// egressAllowCIDRs lists outbound IP/CIDR allowlist entries (applied when egressMode is Allowlist).
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MaxLength=43
+	// +kubebuilder:validation:items:XValidation:rule="isCIDR(self)",message="must be a valid CIDR in IP/prefixlen notation"
 	EgressAllowCIDRs []string `json:"egressAllowCIDRs,omitempty"`
 	// egressAllowDomains lists outbound DNS/wildcard patterns (enforced via CiliumNetworkPolicy toFQDNs).
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern="^[a-zA-Z0-9*]([a-zA-Z0-9*-]{0,61}[a-zA-Z0-9*])?(\\.[a-zA-Z0-9*]([a-zA-Z0-9*-]{0,61}[a-zA-Z0-9*])?)*$"
 	EgressAllowDomains []string `json:"egressAllowDomains,omitempty"`
 	// egressDenyCIDRs lists outbound IP/CIDR blocklist entries (deny always overrides allow).
 	// +optional
+	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MaxLength=43
+	// +kubebuilder:validation:items:XValidation:rule="isCIDR(self)",message="must be a valid CIDR in IP/prefixlen notation"
 	EgressDenyCIDRs []string `json:"egressDenyCIDRs,omitempty"`
 	// allowKubeAPIServer permits workspace pods to reach the cluster Kubernetes API
 	// server (kube-apiserver entity on TCP 443 and 6443) when egressMode is not DenyAll.

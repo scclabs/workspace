@@ -258,7 +258,8 @@ topology:
     global:
       replicas: 2
       resources: {}
-      gomemlimit: "440MiB"
+      # Go runtime soft memory limit (null inherits manager.gomemlimit).
+      gomemlimit: null
       pdb:
         enabled: false
         minAvailable: 1
@@ -266,7 +267,8 @@ topology:
     shards:
       count: 4
       resources: {}
-      gomemlimit: "440MiB"
+      # Go runtime soft memory limit (null inherits manager.gomemlimit).
+      gomemlimit: null
 
 ## RBAC configuration
 ##
@@ -489,6 +491,9 @@ admissionPolicy:
   cniAnnotationPrefixes:
     - k8s.v1.cni.cncf.io/
     - v1.multus-cni.io/
+    - cni.projectcalico.org/
+    - whereabouts.cni.cncf.io/
+    - k8s.ovn.org/
   # Exact CNI/IPAM annotation keys unconditionally forbidden on tenant Pods (e.g. static IP override keys).
   forbiddenCNIAnnotations: []
   # Failure policy for the ValidatingAdmissionPolicy (Fail or Ignore).
@@ -575,6 +580,10 @@ prometheus:
 ##
 networkPolicy:
   enabled: false
+  ## Namespace label selector restricting which namespaces may scrape the /metrics port.
+  ## Defaults to {metrics: enabled}; set to {} (or null) to allow metrics scrapes from all namespaces.
+  metricsNamespaceSelector:
+    metrics: enabled
 
 ## Platform-wide configuration ConfigMap rendered in the release namespace.
 ##

@@ -154,33 +154,8 @@ func (s *Service) resolvePlatformSA(ctx context.Context, subjectOrName, explicit
 // CreatePlatform creates or reconciles a Tier 1 ServiceAccount in ManagersNS and binds
 // workspace-platform-client and workspace-accounts-issuer.
 func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions) error {
-	if strings.TrimSpace(opts.Subject) == "" {
-		return fmt.Errorf("platform account name is required")
-	}
-	if err := s.validateIdentityNamespace(ctx, s.ManagersNS, naming.IdentityManagers); err != nil {
+	if err := s.preflightCreatePlatform(ctx, opts); err != nil {
 		return err
-	}
-	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
-		return err
-	}
-	if _, err := s.Clients.Kube.RbacV1().ClusterRoles().Get(ctx, naming.ClusterRolePlatformClient, metav1.GetOptions{}); err != nil {
-		return fmt.Errorf("required ClusterRole %q not found: %w", naming.ClusterRolePlatformClient, err)
-	}
-	if _, err := s.Clients.Kube.RbacV1().Roles(s.AccountsNS).Get(ctx, naming.RoleAccountsIssuer, metav1.GetOptions{}); err != nil {
-		return fmt.Errorf("required Role %s/%s not found: %w", s.AccountsNS, naming.RoleAccountsIssuer, err)
-	}
-	if opts.Issue {
-		// Refuse an undeliverable issuance before the ServiceAccount and its bindings exist.
-		if err := s.preflightKubeconfigIssuance(opts.Output, opts.Stdout, opts.InsecureSkipTLSVerify); err != nil {
-			return err
-		}
-		dur := opts.Duration
-		if dur == 0 {
-			dur = DefaultTokenDuration
-		}
-		if err := validateTokenDurationBounds(dur, access.DefaultMaxTokenTTL); err != nil {
-			return err
-		}
 	}
 
 	saName := opts.Name
@@ -194,6 +169,7 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 		return fmt.Errorf("ServiceAccount name %q is reserved and cannot be managed as a platform account", saName)
 	}
 
+	var createdSA *corev1.ServiceAccount
 	saClient := s.Clients.Kube.CoreV1().ServiceAccounts(s.ManagersNS)
 	existing, err := saClient.Get(ctx, saName, metav1.GetOptions{})
 	switch {
@@ -222,6 +198,7 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 		anns := map[string]string{
 			naming.AnnotationSubject:              opts.Subject,
 			naming.AnnotationRevocationGeneration: "0",
+			naming.AnnotationSuspended:            valueTrue,
 		}
 		if opts.Description != "" {
 			anns[naming.AnnotationDescription] = opts.Description
@@ -235,15 +212,37 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 			},
 			AutomountServiceAccountToken: &automount,
 		}
-		if _, createErr := saClient.Create(ctx, sa, metav1.CreateOptions{}); createErr != nil {
+		created, createErr := saClient.Create(ctx, sa, metav1.CreateOptions{})
+		if createErr != nil {
 			return fmt.Errorf("create platform ServiceAccount %s/%s: %w", s.ManagersNS, saName, createErr)
 		}
+		createdSA = created
 	default:
 		return err
 	}
 
+	rollbackCreatedSA := func() {
+		if createdSA == nil {
+			return
+		}
+		_ = s.deletePlatformBindings(ctx, saName)
+		delOpts := metav1.DeleteOptions{}
+		if createdSA.UID != "" {
+			uid := createdSA.UID
+			delOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+		}
+		_ = saClient.Delete(ctx, saName, delOpts)
+	}
+
 	if err := s.ensurePlatformBindings(ctx, saName); err != nil {
+		rollbackCreatedSA()
 		return err
+	}
+	if createdSA != nil {
+		if _, clrErr := s.setSuspendedAnnotation(ctx, s.ManagersNS, saName, false); clrErr != nil {
+			rollbackCreatedSA()
+			return fmt.Errorf("activate platform ServiceAccount %s/%s: %w", s.ManagersNS, saName, clrErr)
+		}
 	}
 	_, _ = fmt.Fprintf(s.errOut(), "Platform manager %s/%s ready (subject=%s)\n", s.ManagersNS, saName, opts.Subject)
 
@@ -256,6 +255,38 @@ func (s *Service) CreatePlatform(ctx context.Context, opts PlatformCreateOptions
 			Stdout:                opts.Stdout,
 			InsecureSkipTLSVerify: opts.InsecureSkipTLSVerify,
 		})
+	}
+	return nil
+}
+
+func (s *Service) preflightCreatePlatform(ctx context.Context, opts PlatformCreateOptions) error {
+	if strings.TrimSpace(opts.Subject) == "" {
+		return fmt.Errorf("platform account name is required")
+	}
+	if err := s.validateIdentityNamespace(ctx, s.ManagersNS, naming.IdentityManagers); err != nil {
+		return err
+	}
+	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
+		return err
+	}
+	if _, err := s.Clients.Kube.RbacV1().ClusterRoles().Get(ctx, naming.ClusterRolePlatformClient, metav1.GetOptions{}); err != nil {
+		return fmt.Errorf("required ClusterRole %q not found: %w", naming.ClusterRolePlatformClient, err)
+	}
+	if _, err := s.Clients.Kube.RbacV1().Roles(s.AccountsNS).Get(ctx, naming.RoleAccountsIssuer, metav1.GetOptions{}); err != nil {
+		return fmt.Errorf("required Role %s/%s not found: %w", s.AccountsNS, naming.RoleAccountsIssuer, err)
+	}
+	if opts.Issue {
+		// Refuse an undeliverable issuance before the ServiceAccount and its bindings exist.
+		if err := s.preflightKubeconfigIssuance(opts.Output, opts.Stdout, opts.InsecureSkipTLSVerify); err != nil {
+			return err
+		}
+		dur := opts.Duration
+		if dur == 0 {
+			dur = DefaultTokenDuration
+		}
+		if err := validateTokenDurationBounds(dur, access.DefaultMaxTokenTTL); err != nil {
+			return err
+		}
 	}
 	return nil
 }

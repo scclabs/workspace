@@ -223,8 +223,12 @@ spec:
               ? [string(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName)] : [])) : []) +
       {{- end }}
       {{- if $agents }}
-      (object.kind == 'Sandbox' && has(dyn(object).spec.podTemplate) && has(dyn(object).spec.podTemplate.spec) && has(dyn(object).spec.podTemplate.spec.priorityClassName)
-        ? [string(dyn(object).spec.podTemplate.spec.priorityClassName)] : []) +
+      (object.kind == 'Sandbox'
+        ? ((has(dyn(object).spec.podTemplate) && has(dyn(object).spec.podTemplate.spec) && has(dyn(object).spec.podTemplate.spec.priorityClassName)
+              ? [string(dyn(object).spec.podTemplate.spec.priorityClassName)] : []) +
+           (has(dyn(object).spec.template) && has(dyn(object).spec.template.spec) && has(dyn(object).spec.template.spec.priorityClassName)
+              ? [string(dyn(object).spec.template.spec.priorityClassName)] : []))
+        : []) +
       {{- end }}
       []
   {{- if $kubeflow }}

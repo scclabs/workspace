@@ -83,9 +83,17 @@ spec:
 var _ = Describe("PLAT-017 ResourceFlavor CEL upgrade validation", func() {
 	It("allows SSA in-place upgrade of a non-TAS CPU ResourceFlavor to ws-topo-cpu and enforces immutability thereafter", func() {
 		const rfName = "cel-plat017-cpu-upgrade"
+		// Strip managed-by=workspace so suite_test's background CohortProjectionReconciler
+		// does not sweep this synthetic CEL fixture mid-test.
+		stripManagedBy := func(u *unstructured.Unstructured) {
+			lbls := u.GetLabels()
+			delete(lbls, naming.LabelManagedBy)
+			u.SetLabels(lbls)
+		}
 		legacyRF := kueue.ResourceFlavorWithTopology(rfName, "elastic-cpu", map[string]string{
 			naming.LabelGPUModel: naming.GPUModelCPU,
 		}, nil, "")
+		stripManagedBy(legacyRF)
 		Expect(k8sClient.Create(ctx, legacyRF)).To(Succeed())
 		DeferCleanup(func() {
 			del := &unstructured.Unstructured{}
@@ -98,6 +106,7 @@ var _ = Describe("PLAT-017 ResourceFlavor CEL upgrade validation", func() {
 		upgradedRF := kueue.ResourceFlavorWithTopology(rfName, "elastic-cpu", map[string]string{
 			naming.LabelGPUModel: naming.GPUModelCPU,
 		}, nil, naming.DefaultCPUTopologyName)
+		stripManagedBy(upgradedRF)
 		changed, err := applyIfChanged(ctx, k8sClient, upgradedRF)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(changed).To(BeTrue())
@@ -119,6 +128,7 @@ var _ = Describe("PLAT-017 ResourceFlavor CEL upgrade validation", func() {
 		clearedRF := kueue.ResourceFlavorWithTopology(rfName, "elastic-cpu", map[string]string{
 			naming.LabelGPUModel: naming.GPUModelCPU,
 		}, nil, "")
+		stripManagedBy(clearedRF)
 		_, err = applyIfChanged(ctx, k8sClient, clearedRF)
 		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected CEL Invalid error when clearing topologyName, got %v", err)
 	})

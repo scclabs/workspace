@@ -717,8 +717,8 @@ func usableCPUAndMemoryGiB(n *corev1.Node, cfg platform.InstanceTypes) (cpuCores
 	resMem := max(cfg.Reserved.Memory.Value(), 0)
 	usableMilli := max(rawMilli-resMilli, 0)
 	usableMem := max(rawMem-resMem, 0)
-	cpuCores = max(int32(usableMilli/milliCore), 1)
-	memGiB = max(int32(usableMem/gib), 1)
+	cpuCores = max(clampInt32(usableMilli/milliCore), 1)
+	memGiB = max(clampInt32(usableMem/gib), 1)
 	return cpuCores, memGiB
 }
 
@@ -798,8 +798,8 @@ func instanceTypesForSKU(sig nodeSKUSignature, cfg platform.InstanceTypes) []*v1
 		out := make([]*v1.InstanceType, 0, len(gpuSlices))
 		for _, count := range gpuSlices {
 			g := count
-			sliceCPU := max(sig.cpuCores*count/sig.gpuCount, 1)
-			sliceMem := max(sig.memGiB*count/sig.gpuCount, 1)
+			sliceCPU := max(clampInt32(int64(sig.cpuCores)*int64(count)/int64(sig.gpuCount)), 1)
+			sliceMem := max(clampInt32(int64(sig.memGiB)*int64(count)/int64(sig.gpuCount)), 1)
 			name := naming.BoundedName(fmt.Sprintf("gpu-%s-%dx", slug, count))
 			display := fmt.Sprintf("%d×%s (%dC / %dGi)", count, displayModel, sliceCPU, sliceMem)
 			var rdmaSpec *v1.InstanceTypeRDMASpec
@@ -833,7 +833,7 @@ func instanceTypesForSKU(sig nodeSKUSignature, cfg platform.InstanceTypes) []*v1
 	}
 	out := make([]*v1.InstanceType, 0, len(cpuSlices))
 	for _, c := range cpuSlices {
-		sliceMem := max(sig.memGiB*c/sig.cpuCores, 1)
+		sliceMem := max(clampInt32(int64(sig.memGiB)*int64(c)/int64(sig.cpuCores)), 1)
 		name := naming.BoundedName(fmt.Sprintf("cpu-%dc%dg", c, sliceMem))
 		display := fmt.Sprintf("CPU %dC / %dGi", c, sliceMem)
 		var selector map[string]string

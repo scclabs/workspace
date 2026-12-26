@@ -24,6 +24,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -437,12 +438,7 @@ func main() {
 		}
 	}
 
-	leaderElectionID := "workspace.scclabs.dev"
-	if mode == controller.ModeGlobal {
-		leaderElectionID += "-global"
-	} else if shardCount > 1 {
-		leaderElectionID = fmt.Sprintf("%s-shard-%d", leaderElectionID, shardID)
-	}
+	leaderElectionID := buildLeaderElectionID(mode, shardID, shardCount, controllersSet, cacheControllers)
 	mgr, err := ctrl.NewManager(mgrRestCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  cacheOpts,
@@ -610,6 +606,7 @@ func main() {
 		if enabledControllers[controller.NameResourcePool] && clusterGlobal {
 			reconcilers[controller.NameResourcePool] = &controller.ResourcePoolReconciler{
 				Client:                  mgr.GetClient(),
+				APIReader:               mgr.GetAPIReader(),
 				Config:                  cfg,
 				Recorder:                mgr.GetEventRecorder("workspace-resourcepool"),
 				Accounting:              nodeAccounting,
@@ -824,6 +821,43 @@ func buildShutdownContext(
 		cancel()
 	}()
 	return runCtx, cancel
+}
+
+func buildLeaderElectionID(
+	mode string,
+	shardID, shardCount int,
+	controllersSet bool,
+	activeControllers map[string]bool,
+) string {
+	const baseID = "workspace.scclabs.dev"
+	if mode == controller.ModeGlobal {
+		return baseID + "-global"
+	}
+	id := baseID
+	if (mode == controller.ModeAll || mode == controller.ModeController) && controllersSet {
+		defaultSet, _ := controller.ParseControllers(controller.DefaultControllersCSV(), false, true)
+		var defaultNames []string
+		for name, on := range defaultSet {
+			if on {
+				defaultNames = append(defaultNames, name)
+			}
+		}
+		slices.Sort(defaultNames)
+		var activeNames []string
+		for name, on := range activeControllers {
+			if on {
+				activeNames = append(activeNames, name)
+			}
+		}
+		slices.Sort(activeNames)
+		if len(activeNames) > 0 && !slices.Equal(activeNames, defaultNames) {
+			id += "-" + strings.Join(activeNames, "-")
+		}
+	}
+	if shardCount > 1 {
+		id = fmt.Sprintf("%s-shard-%d", id, shardID)
+	}
+	return id
 }
 
 func splitCSVList(csv string) []string {

@@ -188,7 +188,9 @@ type TagRetentionPolicy struct {
 
 // ProjectPolicies describes optional declarative governance policies for a Harbor project.
 type ProjectPolicies struct {
-	AutoScan             *bool
+	AutoScan *bool
+	// ClearAutoScan resets project auto_scan metadata to false when AutoScan is nil.
+	ClearAutoScan        bool
 	ImmutableTagPatterns []string
 	// ClearImmutableTags removes operator-managed immutable tag rules when ImmutableTagPatterns is nil.
 	ClearImmutableTags bool

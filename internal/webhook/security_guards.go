@@ -38,20 +38,23 @@ import (
 )
 
 const (
-	devBoxSystemSAPrefix    = "system:serviceaccount:devbox-system:"
-	serviceAccountPrefix    = "system:serviceaccount:"
-	annBetaStorageProv      = "volume.beta.kubernetes.io/storage-provisioner"
-	annStorageProvisioner   = "volume.kubernetes.io/storage-provisioner"
-	annDefaultSC            = "storageclass.kubernetes.io/is-default-class"
-	annBetaDefaultSC        = "storageclass.beta.kubernetes.io/is-default-class"
-	csiMaskDefaultMode      = int32(0444)
-	integrationKeyDevBox    = "devbox"
-	integrationKeyTraining  = "training"
-	integrationKeyInference = "inference"
-	inferenceMetadataPrefix = "inference.scclabs.dev/"
-	kindInferenceDeployment = "InferenceDeployment"
-	labelInferenceRole      = "inference.scclabs.dev/role"
-	inferenceRoleEPP        = "epp"
+	devBoxSystemSAPrefix     = "system:serviceaccount:devbox-system:"
+	serviceAccountPrefix     = "system:serviceaccount:"
+	annBetaStorageProv       = "volume.beta.kubernetes.io/storage-provisioner"
+	annStorageProvisioner    = "volume.kubernetes.io/storage-provisioner"
+	annDefaultSC             = "storageclass.kubernetes.io/is-default-class"
+	annBetaDefaultSC         = "storageclass.beta.kubernetes.io/is-default-class"
+	csiMaskDefaultMode       = int32(0444)
+	integrationKeyDevBox     = "devbox"
+	integrationKeyTraining   = "training"
+	integrationKeyInference  = "inference"
+	integrationKeyLWS        = "lws"
+	integrationKeyKubeflow   = "kubeflow"
+	inferenceMetadataPrefix  = "inference.scclabs.dev/"
+	kindInferenceDeployment  = "InferenceDeployment"
+	labelInferenceRole       = "inference.scclabs.dev/role"
+	inferenceRoleEPP         = "epp"
+	lwsSuspendingParentValue = "leaderworkerset.x-k8s.io/leaderworkerset"
 )
 
 var defaultTrustedSAPrefixes = []string{
@@ -193,6 +196,37 @@ func isInferenceIntegrationEnabled(cfg *platform.Config, enabledIntegrations map
 		return false
 	}
 	return true
+}
+
+func isLWSEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
+	if enabledIntegrations != nil {
+		return enabledIntegrations[integrationKeyLWS]
+	}
+	if cfg != nil && cfg.Security.TrustedControllerNamespaces != nil {
+		return slices.Contains(cfg.Security.TrustedControllerNamespaces, "lws-system")
+	}
+	return true
+}
+
+func isKubeflowEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
+	if enabledIntegrations != nil {
+		return enabledIntegrations[integrationKeyKubeflow] || enabledIntegrations[integrationKeyTraining]
+	}
+	if cfg != nil && cfg.Security.TrustedControllerNamespaces != nil {
+		return slices.Contains(cfg.Security.TrustedControllerNamespaces, "kubeflow") ||
+			slices.Contains(cfg.Security.TrustedControllerNamespaces, "kubeflow-system") ||
+			slices.Contains(cfg.Security.TrustedControllerNamespaces, "training-system")
+	}
+	return true
+}
+
+func hasPrefixKey(m map[string]string, prefix string) bool {
+	for k := range m {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isInferenceDeploymentOwnedByController(refs []metav1.OwnerReference, allowedController bool) bool {
@@ -718,12 +752,20 @@ func enforceEphemeralContainerDeviceIsolation(spec *corev1.PodSpec, indices []in
 	return changed
 }
 
+func ruleForbidsAcceleratorEnvKey(rule platform.AcceleratorVendorRule, key string) bool {
+	if slices.Contains(rule.ForbiddenEnvKeys, key) {
+		return true
+	}
+	_, isVoidKey := rule.VoidIsolationEnvs[key]
+	return isVoidKey
+}
+
 func isForbiddenAcceleratorEnvName(name string, cfg *platform.Config) bool {
 	if name == "" {
 		return false
 	}
 	for _, rule := range effectiveVendorRules(cfg) {
-		if slices.Contains(rule.ForbiddenEnvKeys, name) {
+		if ruleForbidsAcceleratorEnvKey(rule, name) {
 			return true
 		}
 	}
@@ -741,7 +783,7 @@ func isForbiddenAcceleratorEnvVar(e corev1.EnvVar, cfg *platform.Config) bool {
 	rules := effectiveVendorRules(cfg)
 	forbidden := false
 	for i := range rules {
-		if slices.Contains(rules[i].ForbiddenEnvKeys, e.Name) {
+		if ruleForbidsAcceleratorEnvKey(rules[i], e.Name) {
 			forbidden = true
 			if e.ValueFrom == nil {
 				if voidVal, ok := rules[i].VoidIsolationEnvs[e.Name]; ok && e.Value == voidVal {
@@ -762,6 +804,11 @@ func isForbiddenAcceleratorEnvPrefix(prefix string, cfg *platform.Config) bool {
 	}
 	for _, rule := range effectiveVendorRules(cfg) {
 		for _, key := range rule.ForbiddenEnvKeys {
+			if strings.HasPrefix(key, prefix) {
+				return true
+			}
+		}
+		for key := range rule.VoidIsolationEnvs {
 			if strings.HasPrefix(key, prefix) {
 				return true
 			}

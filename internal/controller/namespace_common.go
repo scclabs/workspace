@@ -242,6 +242,10 @@ func isReservedOrSystemNamespace(ns, platformNS, accountsNS, managersNS string, 
 // reconcile's view is stale, and overwriting a newer status would leave the
 // object permanently behind. The conflict is returned instead so the workqueue
 // schedules a fresh reconcile.
+type apiReaderProvider interface {
+	apiReader() client.Reader
+}
+
 func patchStatusIfChanged[T client.Object, S any](
 	ctx context.Context,
 	sc client.StatusClient,
@@ -251,8 +255,14 @@ func patchStatusIfChanged[T client.Object, S any](
 	if equality.Semantic.DeepEqual(curStatus, origStatus) {
 		return nil
 	}
-	reader, canRead := sc.(client.Reader)
-	if !canRead {
+	var reader client.Reader
+	if p, ok := sc.(apiReaderProvider); ok {
+		reader = p.apiReader()
+	}
+	if reader == nil {
+		reader, _ = sc.(client.Reader)
+	}
+	if reader == nil {
 		return sc.Status().Patch(ctx, obj, statusPatch(orig))
 	}
 	err := sc.Status().Patch(ctx, obj, statusPatch(orig))
@@ -264,7 +274,7 @@ func patchStatusIfChanged[T client.Object, S any](
 		return err
 	}
 	if latest.GetGeneration() != orig.GetGeneration() ||
-		!reflect.DeepEqual(statusField(latest), any(origStatus)) {
+		!equality.Semantic.DeepEqual(statusField(latest), any(origStatus)) {
 		return err
 	}
 	base := orig.DeepCopyObject().(T)
@@ -427,13 +437,36 @@ func boolPtrEqual(a, b *bool) bool {
 	return av == bv
 }
 
+func managedNamespaceAnnotationsMatch(desired, existing map[string]string) bool {
+	wantHash := desired[annotationCustomMetadataHash]
+	if existing[annotationCustomMetadataHash] != wantHash {
+		return false
+	}
+	for k, v := range desired {
+		if wantHash != "" && !strings.HasPrefix(k, "workspace.scclabs.dev/") {
+			// StripNamespaceCacheTransform drops non-workspace annotations from the
+			// cached Namespace; custom annotations are tracked deterministically via
+			// workspace.scclabs.dev/custom-metadata-hash.
+			continue
+		}
+		if existing[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
 func managedObjectMatches(desired, existing client.Object) bool {
 	_, isNS := desired.(*corev1.Namespace)
 	checkRemovals := !isNS
 	if !managedMetaMapMatches(desired.GetLabels(), existing.GetLabels(), checkRemovals) {
 		return false
 	}
-	if !managedMetaMapMatches(desired.GetAnnotations(), existing.GetAnnotations(), checkRemovals) {
+	if isNS {
+		if !managedNamespaceAnnotationsMatch(desired.GetAnnotations(), existing.GetAnnotations()) {
+			return false
+		}
+	} else if !managedMetaMapMatches(desired.GetAnnotations(), existing.GetAnnotations(), checkRemovals) {
 		return false
 	}
 	if !ownerReferencesPresent(desired.GetOwnerReferences(), existing.GetOwnerReferences()) {

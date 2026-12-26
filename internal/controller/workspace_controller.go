@@ -88,6 +88,7 @@ const (
 	valueTrue                        = "true"
 	phaseRunning                     = "Running"
 	phaseSuspended                   = "Suspended"
+	phaseFailed                      = "Failed"
 	gatewayDedicatedMode             = "Dedicated"
 	kindRoleBinding                  = "RoleBinding"
 	kindNamespace                    = "Namespace"
@@ -136,6 +137,8 @@ type workspaceSyncState struct {
 	generation          int64
 	namespace           string
 	lastUsagePatchAt    time.Time
+	lastSharedSyncAt    time.Time
+	nextSharedResyncAt  time.Time
 	nextRBExpiryAt      time.Time
 	digests             workspaceStageDigests
 	lastProxyProf       string
@@ -421,6 +424,15 @@ func (r *WorkspaceReconciler) recordFullSync(
 		}
 	}
 	keepStatusOnly := prev.statusOnly && remainingDirty == 0 && prev.statusOnlySeq != snapStatusOnlySeq
+	now := r.now()
+	lastSharedSyncAt := prev.lastSharedSyncAt
+	if stageRes.sharedRan {
+		lastSharedSyncAt = now
+	}
+	var nextSharedResyncAt time.Time
+	if stageRes.sharedResync > 0 {
+		nextSharedResyncAt = now.Add(stageRes.sharedResync)
+	}
 	r.syncState[ws.Name] = workspaceSyncState{
 		synced:              true,
 		dirtyStages:         remainingDirty,
@@ -435,6 +447,8 @@ func (r *WorkspaceReconciler) recordFullSync(
 		generation:          ws.Generation,
 		namespace:           ws.Status.Namespace,
 		lastUsagePatchAt:    prev.lastUsagePatchAt,
+		lastSharedSyncAt:    lastSharedSyncAt,
+		nextSharedResyncAt:  nextSharedResyncAt,
 		nextRBExpiryAt:      nextRBExpiryAt,
 		digests:             digests,
 		lastProxyProf:       stageRes.proxyProfile,
@@ -652,7 +666,11 @@ func (r *WorkspaceReconciler) canRunUsageFastPath(
 	if prev.sharedRequeueActive {
 		return false
 	}
-	if !prev.nextRBExpiryAt.IsZero() && !r.now().Before(prev.nextRBExpiryAt) {
+	now := r.now()
+	if !prev.nextRBExpiryAt.IsZero() && !now.Before(prev.nextRBExpiryAt) {
+		return false
+	}
+	if !prev.nextSharedResyncAt.IsZero() && !now.Before(prev.nextSharedResyncAt) {
 		return false
 	}
 	return hasPrev && prev.synced && prev.dirtyStages == 0 && prev.statusOnly &&
@@ -708,9 +726,6 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	if err := r.Get(ctx, req.NamespacedName, ws); err != nil {
 		if apierrors.IsNotFound(err) {
 			ns := r.clearWorkspaceState(req.Name)
-			if ns == "" {
-				ns = req.Name
-			}
 			deleteWorkspaceMetrics(req.Name, ns)
 			return ctrl.Result{}, nil
 		}
@@ -738,6 +753,10 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if err := r.apiReader().Get(ctx, req.NamespacedName, ws); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
+		ns = targetNamespace(ws, cfg)
+		if !ws.DeletionTimestamp.IsZero() {
+			return r.handleDeletion(ctx, ws, cfg, ns)
+		}
 	}
 
 	orig := ws.DeepCopy()
@@ -748,6 +767,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return r.handleReconcileError(ctx, ws, orig, err)
 	}
 	ws.Status.Namespace = ns
+	orig.Generation = ws.Generation
 	orig.ResourceVersion = ws.ResourceVersion
 
 	expired, ttlRequeue := r.evaluateWorkspaceTTL(ws, orig)
@@ -759,10 +779,17 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	prevState, hasPrev := r.loadSyncState(ws.Name)
 	ws, orig, ttlRequeue, effectiveSuspend, accessFrozen, err = r.refreshIfStaleCache(
-		ctx, req.NamespacedName, ws, orig, cfg, ns, prevState, hasPrev, ttlRequeue, effectiveSuspend, accessFrozen)
+		ctx, req.NamespacedName, ws, orig, cfg, prevState, hasPrev, ttlRequeue, effectiveSuspend, accessFrozen)
 	if err != nil {
 		metrics.ObserveWorkspace(ws.Name, false, nil)
 		return r.handleReconcileError(ctx, ws, orig, err)
+	}
+	if !ws.DeletionTimestamp.IsZero() {
+		ns = targetNamespace(ws, cfg)
+		return r.handleDeletion(ctx, ws, cfg, ns)
+	}
+	if ws.Status.Namespace != "" {
+		ns = ws.Status.Namespace
 	}
 
 	if r.canRunUsageFastPath(ws, prevState, hasPrev, ns, cfgHash, catHash, effectiveSuspend, accessFrozen) {
@@ -824,10 +851,18 @@ func (r *WorkspaceReconciler) runUsageFastPath(
 			rbRemaining = time.Millisecond
 		}
 	}
+	var sharedRemaining time.Duration
+	if !prevState.nextSharedResyncAt.IsZero() {
+		if rem := prevState.nextSharedResyncAt.Sub(now); rem > 0 {
+			sharedRemaining = rem
+		} else {
+			sharedRemaining = time.Millisecond
+		}
+	}
 	debounce := r.usageStatusDebounce()
 	if debounce > 0 && !prevState.lastUsagePatchAt.IsZero() {
 		if elapsed := now.Sub(prevState.lastUsagePatchAt); elapsed < debounce {
-			return ctrl.Result{RequeueAfter: minPositiveDuration(ttlRequeue, rbRemaining, debounce-elapsed)}, nil
+			return ctrl.Result{RequeueAfter: minPositiveDuration(ttlRequeue, rbRemaining, sharedRemaining, debounce-elapsed)}, nil
 		}
 	}
 	r.recordUsagePatched(ws.Name, now, prevState.statusOnlySeq)
@@ -835,7 +870,7 @@ func (r *WorkspaceReconciler) runUsageFastPath(
 	if err := r.patchCoreStatus(ctx, ws, orig, ns, effectiveSuspend); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: minPositiveDuration(ttlRequeue, rbRemaining)}, nil
+	return ctrl.Result{RequeueAfter: minPositiveDuration(ttlRequeue, rbRemaining, sharedRemaining)}, nil
 }
 
 // refreshIfStaleCache guards against stale informer cache snapshots immediately
@@ -848,7 +883,6 @@ func (r *WorkspaceReconciler) refreshIfStaleCache(
 	key types.NamespacedName,
 	ws, orig *v1.Workspace,
 	cfg *platform.Config,
-	ns string,
 	prevState workspaceSyncState,
 	hasPrev bool,
 	ttlRequeue time.Duration,
@@ -865,10 +899,15 @@ func (r *WorkspaceReconciler) refreshIfStaleCache(
 	}
 	ws = fresh
 	orig = ws.DeepCopy()
+	if !ws.DeletionTimestamp.IsZero() {
+		return ws, orig, ttlRequeue, effectiveSuspend, accessFrozen, nil
+	}
+	ns := targetNamespace(ws, cfg)
 	if err := r.resolveTemplateDefaults(ctx, ws, cfg); err != nil {
 		return ws, orig, ttlRequeue, effectiveSuspend, accessFrozen, err
 	}
 	ws.Status.Namespace = ns
+	orig.Generation = ws.Generation
 	orig.ResourceVersion = ws.ResourceVersion
 	expired, nextTTL := r.evaluateWorkspaceTTL(ws, orig)
 	effectiveSuspend = ws.Spec.Suspend || expired
@@ -976,6 +1015,43 @@ func hasFalseStageCondition(conds []metav1.Condition) bool {
 	return false
 }
 
+func (r *WorkspaceReconciler) patchErrorStatus(ctx context.Context, ws, orig *v1.Workspace) error {
+	err := patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
+	if err == nil || !apierrors.IsConflict(err) {
+		return err
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &v1.Workspace{}
+		if getErr := r.apiReader().Get(ctx, types.NamespacedName{Name: ws.Name}, latest); getErr != nil {
+			return client.IgnoreNotFound(getErr)
+		}
+		latestOrig := latest.DeepCopy()
+		latestReg := latest.Status.Registry.DeepCopy()
+		latestRegCond := meta.FindStatusCondition(latest.Status.Conditions, v1.ConditionRegistry)
+		latest.Status = *ws.Status.DeepCopy()
+		if r.RegistryAsyncEnabled {
+			latest.Status.Registry = latestReg
+		}
+		if latest.Status.AppliedTemplate == nil && latestOrig.Status.AppliedTemplate != nil && ws.Spec.TemplateRef != nil {
+			latest.Status.AppliedTemplate = latestOrig.Status.AppliedTemplate.DeepCopy()
+		}
+		if r.RegistryAsyncEnabled {
+			mergedConds := make([]metav1.Condition, 0, len(ws.Status.Conditions)+1)
+			for _, c := range ws.Status.Conditions {
+				if c.Type == v1.ConditionRegistry {
+					continue
+				}
+				mergedConds = append(mergedConds, c)
+			}
+			if latestRegCond != nil {
+				meta.SetStatusCondition(&mergedConds, *latestRegCond)
+			}
+			latest.Status.Conditions = mergedConds
+		}
+		return patchStatusIfChanged(ctx, r, latest, latestOrig, &latest.Status, &latestOrig.Status)
+	})
+}
+
 func (r *WorkspaceReconciler) handleReconcileError(
 	ctx context.Context, ws, orig *v1.Workspace, err error,
 ) (ctrl.Result, error) {
@@ -983,19 +1059,31 @@ func (r *WorkspaceReconciler) handleReconcileError(
 	// re-run full alignment.
 	ws.Status.ObservedGeneration = orig.Status.ObservedGeneration
 	if _, ok := errors.AsType[*namespaceConflictError](err); ok {
-		ws.Status.Phase = "Failed"
+		ws.Status.Phase = phaseFailed
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, reasonNamespaceConflict, err.Error())
 		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, reasonNamespaceConflict, err.Error())
 		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonNamespaceConflict {
 			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonNamespaceConflict, "EnsureNamespace", "%s", err.Error())
 		}
-		return ctrl.Result{}, patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
+		return ctrl.Result{}, r.patchErrorStatus(ctx, ws, orig)
+	}
+	if _, ok := errors.AsType[*namespaceNotFoundError](err); ok {
+		ws.Status.Phase = phaseFailed
+		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, reasonNamespaceNotFound, err.Error())
+		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, reasonNamespaceNotFound, err.Error())
+		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonNamespaceNotFound {
+			recordEventf(r.Recorder, ws, corev1.EventTypeWarning, reasonNamespaceNotFound, "EnsureNamespace", "%s", err.Error())
+		}
+		if patchErr := r.patchErrorStatus(ctx, ws, orig); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 	if _, ok := errors.AsType[*namespaceTerminatingError](err); ok {
 		ws.Status.Phase = phasePending
 		setCondition(ws, v1.ConditionNamespace, metav1.ConditionFalse, "NamespaceTerminating", err.Error())
 		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "NamespaceTerminating", err.Error())
-		if patchErr := patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status); patchErr != nil {
+		if patchErr := r.patchErrorStatus(ctx, ws, orig); patchErr != nil {
 			return ctrl.Result{}, patchErr
 		}
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -1003,12 +1091,12 @@ func (r *WorkspaceReconciler) handleReconcileError(
 	if _, ok := errors.AsType[*templateNotFoundError](err); ok {
 		ws.Status.Phase = phasePending
 		setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, reasonTemplateNotFound, err.Error())
-		_ = patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
+		_ = r.patchErrorStatus(ctx, ws, orig)
 		return ctrl.Result{}, err
 	}
-	ws.Status.Phase = "Failed"
+	ws.Status.Phase = phaseFailed
 	setCondition(ws, v1.ConditionReady, metav1.ConditionFalse, "ReconcileError", err.Error())
-	_ = patchStatusIfChanged(ctx, r, ws, orig, &ws.Status, &orig.Status)
+	_ = r.patchErrorStatus(ctx, ws, orig)
 	return ctrl.Result{}, err
 }
 
@@ -1022,6 +1110,12 @@ type namespaceConflictError struct{ ns string }
 
 func (e *namespaceConflictError) Error() string {
 	return fmt.Sprintf("namespace %s exists and does not belong to this workspace", e.ns)
+}
+
+type namespaceNotFoundError struct{ ns string }
+
+func (e *namespaceNotFoundError) Error() string {
+	return fmt.Sprintf("target namespace %s does not exist (adoptExistingNamespace=true requires an existing namespace)", e.ns)
 }
 
 type namespaceTerminatingError struct{ ns string }

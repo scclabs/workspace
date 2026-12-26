@@ -167,6 +167,25 @@ func (s *Service) renderWorkspaceRegistry(ws *v1.Workspace) {
 	}
 }
 
+func (s *Service) workspaceOwnsTargetNamespace(ctx context.Context, ws *v1.Workspace, targetNS string) bool {
+	if ws == nil || targetNS == "" {
+		return false
+	}
+	if naming.IsReservedNamespace(targetNS, s.platformNS(), s.AccountsNS, s.ManagersNS) {
+		return false
+	}
+	if nsCond := meta.FindStatusCondition(ws.Status.Conditions, v1.ConditionNamespace); nsCond != nil && nsCond.Status == metav1.ConditionFalse {
+		return false
+	}
+	if s.Clients != nil && s.Clients.Kube != nil {
+		nsObj, err := s.Clients.Kube.CoreV1().Namespaces().Get(ctx, targetNS, metav1.GetOptions{})
+		if err == nil && nsObj.Labels[naming.LabelWorkspace] != ws.Name {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) fetchWorkspaceQuotaAndAccess(
 	ctx context.Context,
 	ws *v1.Workspace,
@@ -176,6 +195,9 @@ func (s *Service) fetchWorkspaceQuotaAndAccess(
 		prefix = cfg.NamespacePrefix
 	}
 	targetNS := workspaceTargetNamespaceWithPrefix(ws, prefix)
+	if !s.workspaceOwnsTargetNamespace(ctx, ws, targetNS) {
+		return nil, nil
+	}
 
 	var rq *corev1.ResourceQuota
 	if s.Clients != nil && s.Clients.Kube != nil && targetNS != "" {

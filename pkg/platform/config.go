@@ -8,6 +8,7 @@ package platform
 import (
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -159,7 +160,7 @@ type OptionalInstanceTypeGuardrails struct {
 // deriving InstanceType flavors from compute nodes.
 type InstanceTypes struct {
 	// DefaultPolicy sets the cluster-wide fallback InstanceTypePolicy ("Strict" or "Optional")
-	// when a Workspace omits spec.compute.instanceTypePolicy. Defaults to "Optional".
+	// when a Workspace omits spec.compute.instanceTypePolicy. Defaults to "Strict".
 	DefaultPolicy string `json:"defaultPolicy,omitempty"`
 	// Reserved is kept back on every node for the system before slicing.
 	Reserved struct {
@@ -760,6 +761,33 @@ type GPUConfig struct {
 	VendorRules []AcceleratorVendorRule `json:"vendorRules,omitempty"`
 }
 
+func cloneVendorRule(r AcceleratorVendorRule) AcceleratorVendorRule {
+	out := r
+	if p := strings.TrimSpace(r.ResourcePrefix); p != "" {
+		out.ResourcePrefix = p
+	}
+	out.VoidIsolationEnvs = maps.Clone(r.VoidIsolationEnvs)
+	out.ForbiddenEnvKeys = slices.Clone(r.ForbiddenEnvKeys)
+	return out
+}
+
+func mergeVendorRule(base, override AcceleratorVendorRule) AcceleratorVendorRule {
+	merged := cloneVendorRule(base)
+	if mig := strings.TrimSpace(override.MIGResourcePrefix); mig != "" {
+		merged.MIGResourcePrefix = mig
+	}
+	if rc := strings.TrimSpace(override.RuntimeClassName); rc != "" {
+		merged.RuntimeClassName = rc
+	}
+	if override.VoidIsolationEnvs != nil {
+		merged.VoidIsolationEnvs = maps.Clone(override.VoidIsolationEnvs)
+	}
+	if len(override.ForbiddenEnvKeys) > 0 {
+		merged.ForbiddenEnvKeys = slices.Clone(override.ForbiddenEnvKeys)
+	}
+	return merged
+}
+
 // EffectiveVendorRules returns built-in vendor rules merged with configured overrides.
 func (g GPUConfig) EffectiveVendorRules() []AcceleratorVendorRule {
 	base := DefaultAcceleratorVendorRules()
@@ -767,18 +795,21 @@ func (g GPUConfig) EffectiveVendorRules() []AcceleratorVendorRule {
 		return base
 	}
 	out := make([]AcceleratorVendorRule, 0, len(base)+len(g.VendorRules))
-	out = append(out, base...)
+	for _, r := range base {
+		out = append(out, cloneVendorRule(r))
+	}
 	for _, r := range g.VendorRules {
+		prefix := strings.TrimSpace(r.ResourcePrefix)
 		replaced := false
 		for i := range out {
-			if out[i].ResourcePrefix == r.ResourcePrefix {
-				out[i] = r
+			if out[i].ResourcePrefix == prefix {
+				out[i] = mergeVendorRule(out[i], r)
 				replaced = true
 				break
 			}
 		}
 		if !replaced {
-			out = append(out, r)
+			out = append(out, cloneVendorRule(r))
 		}
 	}
 	return out

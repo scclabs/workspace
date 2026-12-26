@@ -238,9 +238,10 @@ spec:
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' || (
-        object.metadata.name != 'workspace-platform-managers' &&
+        !(object.metadata.name in ['workspace-platform-managers', 'ws-agent-view', 'ws-agent-runner']) &&
         !(has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) > 0) &&
         has(object.metadata.labels) &&
+        object.metadata.labels[?'app.kubernetes.io/managed-by'].orValue('') == 'workspace' &&
         object.metadata.labels[?'workspace.scclabs.dev/granted-by-tier'].orValue('') == 'platform' &&
         (!('workspace.scclabs.dev/name' in object.metadata.labels) ||
          object.metadata.labels['workspace.scclabs.dev/name'] == '' ||
@@ -263,7 +264,7 @@ spec:
     reason: Forbidden
   - expression: >-
       request.operation == 'CREATE' || (
-        oldObject.metadata.name != 'workspace-platform-managers' &&
+        !(oldObject.metadata.name in ['workspace-platform-managers', 'ws-agent-view', 'ws-agent-runner']) &&
         !(has(oldObject.metadata.ownerReferences) && size(oldObject.metadata.ownerReferences) > 0) &&
         has(oldObject.metadata.labels) &&
         oldObject.metadata.labels[?'workspace.scclabs.dev/granted-by-tier'].orValue('') == 'platform' &&

@@ -166,7 +166,9 @@ func isStandaloneManagedNamespace(ns *corev1.Namespace) bool {
 	if ns == nil || !ns.DeletionTimestamp.IsZero() || ns.Labels[naming.LabelWorkspace] != "" {
 		return false
 	}
-	return ns.Labels[naming.LabelAccessEnabled] == valueTrue || ns.Labels[naming.LabelSyncShared] == valueTrue
+	return ns.Labels[naming.LabelAccessEnabled] == valueTrue ||
+		ns.Labels[naming.LabelSyncShared] == valueTrue ||
+		ns.Annotations[naming.AnnotationHasSharedResources] == valueTrue
 }
 
 func (s ShardRebalancer) rebalanceStandaloneNamespaces(ctx context.Context, r client.Reader) (int, error) {
@@ -209,7 +211,7 @@ func (s ShardRebalancer) rebalanceStandaloneNamespaceChildren(
 	matchManaged client.MatchingLabels,
 ) (int, error) {
 	updated := 0
-	patchIfMismatched := func(obj client.Object) error {
+	patchIfMismatched := func(kind string, obj client.Object) error {
 		if !obj.GetDeletionTimestamp().IsZero() {
 			return nil
 		}
@@ -225,9 +227,9 @@ func (s ShardRebalancer) rebalanceStandaloneNamespaceChildren(
 		obj.SetLabels(lbls)
 		if err := s.Client.Patch(ctx, obj, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
 			if apierrors.IsForbidden(err) {
-				logf.FromContext(ctx).WithName("shard-rebalancer").V(1).Info(
-					"Skipping standalone child shard label patch without RBAC permission",
-					"namespace", nsName, "name", obj.GetName(),
+				logf.FromContext(ctx).WithName("shard-rebalancer").Info(
+					"Skipping standalone child object shard label patch due to forbidden RBAC",
+					"namespace", nsName, "kind", kind, "name", obj.GetName(), "error", err.Error(),
 				)
 				return nil
 			}
@@ -380,7 +382,7 @@ func (s ShardRebalancer) rebalanceNamespace(
 	}
 
 	matchManaged := client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy}
-	patchIfMismatched := func(obj client.Object) error {
+	patchIfMismatched := func(kind string, obj client.Object) error {
 		if !obj.GetDeletionTimestamp().IsZero() {
 			return nil
 		}
@@ -396,9 +398,9 @@ func (s ShardRebalancer) rebalanceNamespace(
 		obj.SetLabels(lbls)
 		if err := s.Client.Patch(ctx, obj, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
 			if apierrors.IsForbidden(err) {
-				logf.FromContext(ctx).WithName("shard-rebalancer").V(1).Info(
-					"Skipping child shard label patch without RBAC permission",
-					"namespace", nsName, "name", obj.GetName(),
+				logf.FromContext(ctx).WithName("shard-rebalancer").Info(
+					"Skipping managed child object shard label patch due to forbidden RBAC",
+					"namespace", nsName, "kind", kind, "name", obj.GetName(), "error", err.Error(),
 				)
 				return nil
 			}
@@ -425,14 +427,14 @@ func (s ShardRebalancer) rebalanceNamespace(
 				return updated, err
 			}
 			if apierrors.IsForbidden(err) {
-				logf.FromContext(ctx).WithName("shard-rebalancer").V(1).Info(
-					"Skipping ClusterQueue shard rebalance without RBAC permission",
-					"namespace", nsName,
+				logf.FromContext(ctx).WithName("shard-rebalancer").Info(
+					"Skipping ClusterQueue shard rebalance due to forbidden RBAC",
+					"namespace", nsName, "error", err.Error(),
 				)
 			}
 		} else {
 			for i := range cqList.Items {
-				if err := patchIfMismatched(&cqList.Items[i]); err != nil {
+				if err := patchIfMismatched("ClusterQueue", &cqList.Items[i]); err != nil {
 					return updated, err
 				}
 			}
@@ -451,13 +453,13 @@ func rebalanceTypedList[L client.ObjectList, T any, P interface {
 	list L,
 	items func(L) []T,
 	opts []client.ListOption,
-	patchFn func(client.Object) error,
+	patchFn func(string, client.Object) error,
 ) error {
 	if err := r.List(ctx, list, opts...); err != nil {
 		if apierrors.IsForbidden(err) {
-			logf.FromContext(ctx).WithName("shard-rebalancer").V(1).Info(
-				"Skipping optional child shard rebalance without RBAC permission",
-				"namespace", nsName, "kind", kind,
+			logf.FromContext(ctx).WithName("shard-rebalancer").Info(
+				"Skipping child resource list shard rebalance due to forbidden RBAC",
+				"namespace", nsName, "kind", kind, "error", err.Error(),
 			)
 			return nil
 		}
@@ -465,7 +467,7 @@ func rebalanceTypedList[L client.ObjectList, T any, P interface {
 	}
 	slice := items(list)
 	for i := range slice {
-		if err := patchFn(P(&slice[i])); err != nil {
+		if err := patchFn(kind, P(&slice[i])); err != nil {
 			return err
 		}
 	}
@@ -477,7 +479,7 @@ func (s ShardRebalancer) rebalanceTypedNamespaceChildren(
 	r client.Reader,
 	nsName string,
 	matchManaged client.MatchingLabels,
-	patchFn func(client.Object) error,
+	patchFn func(string, client.Object) error,
 ) error {
 	opts := []client.ListOption{client.InNamespace(nsName), matchManaged}
 
@@ -510,7 +512,7 @@ func (s ShardRebalancer) rebalanceUnstructuredNamespaceChildren(
 	r client.Reader,
 	nsName string,
 	matchManaged client.MatchingLabels,
-	patchFn func(client.Object) error,
+	patchFn func(string, client.Object) error,
 ) error {
 	inNS := client.InNamespace(nsName)
 	log := logf.FromContext(ctx).WithName("shard-rebalancer")
@@ -533,15 +535,15 @@ func (s ShardRebalancer) rebalanceUnstructuredNamespaceChildren(
 		if err := r.List(ctx, ul, inNS, matchManaged); err != nil {
 			if isOptionalRebalanceListSkipErr(err) {
 				if apierrors.IsForbidden(err) {
-					log.V(1).Info("Skipping optional resource shard rebalance without RBAC permission",
-						"namespace", nsName, "kind", gvk.Kind, "group", gvk.Group)
+					log.Info("Skipping optional resource shard rebalance due to forbidden RBAC",
+						"namespace", nsName, "kind", gvk.Kind, "group", gvk.Group, "error", err.Error())
 				}
 				continue
 			}
 			return err
 		}
 		for i := range ul.Items {
-			if err := patchFn(&ul.Items[i]); err != nil {
+			if err := patchFn(gvk.Kind, &ul.Items[i]); err != nil {
 				return err
 			}
 		}

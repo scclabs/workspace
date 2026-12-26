@@ -820,22 +820,51 @@ false
 {{- include "workspace.celStringList" (dict "items" $sas "field" "admissionPolicy.cniStatusServiceAccounts") -}}
 {{- end }}
 
-{{- define "workspace.cniAnnotationPrefixesCEL" -}}
+{{- define "workspace.cniAnnotationPrefixesData" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
-{{- $prefixes := list "k8s.v1.cni.cncf.io/" "v1.multus-cni.io/" -}}
-{{- if and (hasKey $adm "cniAnnotationPrefixes") (not (kindIs "invalid" $adm.cniAnnotationPrefixes)) -}}
-{{-   $prefixes = $adm.cniAnnotationPrefixes -}}
+{{- $prefixes := list "k8s.v1.cni.cncf.io/" "v1.multus-cni.io/" "cni.projectcalico.org/" "whereabouts.cni.cncf.io/" "k8s.ovn.org/" -}}
+{{- if and (hasKey $adm "cniAnnotationPrefixes") (kindIs "slice" $adm.cniAnnotationPrefixes) -}}
+{{-   $prefixes = concat $prefixes $adm.cniAnnotationPrefixes -}}
 {{- end -}}
-{{- include "workspace.celStringList" (dict "items" ($prefixes | uniq) "field" "admissionPolicy.cniAnnotationPrefixes") -}}
+{{- if eq (include "workspace.multusRBACEnabled" .) "true" -}}
+{{-   $prefixes = append $prefixes "ipam.spidernet.io/" -}}
+{{- end -}}
+{{- $rdma := ((((.Values.platform | default dict).config | default dict).instanceTypes | default dict).rdma | default dict) -}}
+{{- if and (kindIs "map" $rdma) (kindIs "slice" $rdma.allowedAnnotationPrefixes) -}}
+{{-   $prefixes = concat $prefixes $rdma.allowedAnnotationPrefixes -}}
+{{- end -}}
+{{- $prefixes = $prefixes | uniq -}}
+{{- if gt (len $prefixes) 0 -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $prefixes "field" "admissionPolicy.cniAnnotationPrefixes") -}}
+{{- end -}}
+{{- dict "items" $prefixes | toJson -}}
 {{- end }}
 
-{{- define "workspace.forbiddenCNIAnnotationsCEL" -}}
+{{- define "workspace.cniAnnotationPrefixesCEL" -}}
+{{- $items := (include "workspace.cniAnnotationPrefixesData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.cniAnnotationPrefixes") -}}
+{{- end }}
+
+{{- define "workspace.forbiddenCNIAnnotationsData" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
 {{- $keys := list -}}
 {{- if and (hasKey $adm "forbiddenCNIAnnotations") (not (kindIs "invalid" $adm.forbiddenCNIAnnotations)) -}}
 {{-   $keys = $adm.forbiddenCNIAnnotations -}}
 {{- end -}}
-{{- include "workspace.celStringList" (dict "items" ($keys | uniq) "field" "admissionPolicy.forbiddenCNIAnnotations") -}}
+{{- $rdma := ((((.Values.platform | default dict).config | default dict).instanceTypes | default dict).rdma | default dict) -}}
+{{- if and (kindIs "map" $rdma) (kindIs "slice" $rdma.forbiddenAnnotationKeys) -}}
+{{-   $keys = concat $keys $rdma.forbiddenAnnotationKeys -}}
+{{- end -}}
+{{- $keys = $keys | uniq -}}
+{{- if gt (len $keys) 0 -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $keys "field" "admissionPolicy.forbiddenCNIAnnotations") -}}
+{{- end -}}
+{{- dict "items" $keys | toJson -}}
+{{- end }}
+
+{{- define "workspace.forbiddenCNIAnnotationsCEL" -}}
+{{- $items := (include "workspace.forbiddenCNIAnnotationsData" . | fromJson).items -}}
+{{- include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.forbiddenCNIAnnotations") -}}
 {{- end }}
 
 {{- define "workspace.imagePolicyRegistriesCEL" -}}

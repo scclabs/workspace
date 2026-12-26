@@ -13,6 +13,7 @@
 {{- $reservedSecretSuffixesCEL := include "workspace.reservedSecretSuffixesCEL" . }}
 {{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
 {{- $forbiddenAccelEnvsCEL := include "workspace.forbiddenAcceleratorEnvKeysCEL" . }}
+{{- $allowedVoidAccelEnvCEL := include "workspace.allowedVoidAcceleratorEnvCEL" . }}
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
@@ -224,6 +225,7 @@ spec:
     reason: Forbidden
   {{- end }}
   - expression: >-
+      !has(dyn(object).spec) ||
       !has(dyn(object.spec).priorityClassName) || dyn(object.spec).priorityClassName == '' || (
         {{- if $kueueEnabled }}
         variables.nsKueueManaged
@@ -238,17 +240,19 @@ spec:
     message: "DevBox spec.priorityClassName must use an allowed platform PriorityClass matching its Kueue queue (ws-spot on spot queue; system-* forbidden)"
     reason: Forbidden
   - expression: >-
+      !has(dyn(object).spec) ||
       !has(object.spec.tolerations) || object.spec.tolerations.all(t,
         !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') &&
         !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/node-warming']) &&
         (!(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')) ||
          variables.isKueueController ||
-         (!variables.isCreate && has(oldObject.spec.tolerations) && oldObject.spec.tolerations.exists(ot, ot == t))))
+         (!variables.isCreate && has(dyn(oldObject).spec) && has(oldObject.spec.tolerations) && oldObject.spec.tolerations.exists(ot, ot == t))))
     message: "Wildcard Exists, control-plane/CriticalAddonsOnly, and workspace.scclabs.dev/* pool tolerations are forbidden on DevBox"
     reason: Forbidden
   - expression: >-
+      !has(dyn(object).spec) ||
       !has(object.spec.resources) ||
-      (!variables.isCreate && has(oldObject.spec.resources) && oldObject.spec.resources == object.spec.resources) || (
+      (!variables.isCreate && has(dyn(oldObject).spec) && has(oldObject.spec.resources) && oldObject.spec.resources == object.spec.resources) || (
         (!has(object.spec.resources.requests) || !object.spec.resources.requests.exists(r,
           r.startsWith('nvidia.com/mig-') || r.startsWith('rdma/') || r.startsWith('mellanox.com/') || r == 'nvidia.com/roce'{{- if $rdmaResCEL }} || r in [{{ $rdmaResCEL }}]{{- end }})) &&
         (!has(object.spec.resources.limits) || !object.spec.resources.limits.exists(r,
@@ -256,11 +260,16 @@ spec:
     message: "DevBox spec.resources cannot request MIG or RDMA extended device resources"
     reason: Forbidden
   - expression: >-
+      !has(dyn(object).spec) || (
       (!has(dyn(object.spec).extraVolumes) || dyn(object.spec).extraVolumes == null || dyn(object.spec).extraVolumes.all(v,
         v.all(k, k in ['name', 'emptyDir', 'persistentVolumeClaim', 'configMap', 'secret', 'downwardAPI', 'projected', 'ephemeral']) &&
         !(has(v.persistentVolumeClaim) && v.persistentVolumeClaim != null && has(v.persistentVolumeClaim.claimName) &&
           (v.persistentVolumeClaim.claimName.endsWith('-rootdisk') || v.persistentVolumeClaim.claimName.endsWith('-docker'))) &&
-        !(has(v.emptyDir) && v.emptyDir != null && has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && (!has(v.emptyDir.sizeLimit) || v.emptyDir.sizeLimit == null || string(v.emptyDir.sizeLimit) == '' || string(v.emptyDir.sizeLimit) == '0')) &&
+        !(has(v.ephemeral) && v.ephemeral != null && has(v.ephemeral.volumeClaimTemplate) && v.ephemeral.volumeClaimTemplate != null && has(v.ephemeral.volumeClaimTemplate.spec) && v.ephemeral.volumeClaimTemplate.spec != null && (
+          (has(v.ephemeral.volumeClaimTemplate.spec.dataSource) && v.ephemeral.volumeClaimTemplate.spec.dataSource != null && has(v.ephemeral.volumeClaimTemplate.spec.dataSource.kind) && v.ephemeral.volumeClaimTemplate.spec.dataSource.kind == 'PersistentVolumeClaim' && has(v.ephemeral.volumeClaimTemplate.spec.dataSource.name) && (v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith('-rootdisk') || v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith('-docker'))) ||
+          (has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef) && v.ephemeral.volumeClaimTemplate.spec.dataSourceRef != null && has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.kind) && v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.kind == 'PersistentVolumeClaim' && has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name) && (v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name.endsWith('-rootdisk') || v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name.endsWith('-docker'))))) &&
+        (!has(v.emptyDir) || v.emptyDir == null || !has(v.emptyDir.medium) || v.emptyDir.medium != 'Memory' ||
+         (has(v.emptyDir.sizeLimit) && v.emptyDir.sizeLimit != null && quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('0')))) &&
         !(has(v.secret) && v.secret != null && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, v.secret.secretName.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) &&
         !(has(v.projected) && v.projected != null && has(v.projected.sources) && v.projected.sources != null && v.projected.sources.exists(s,
           has(s.secret) && s.secret != null && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, s.secret.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) &&
@@ -268,16 +277,21 @@ spec:
         v.all(k, k in ['name', 'emptyDir', 'persistentVolumeClaim', 'configMap', 'secret', 'downwardAPI', 'projected', 'ephemeral']) &&
         !(has(v.persistentVolumeClaim) && v.persistentVolumeClaim != null && has(v.persistentVolumeClaim.claimName) &&
           (v.persistentVolumeClaim.claimName.endsWith('-rootdisk') || v.persistentVolumeClaim.claimName.endsWith('-docker'))) &&
-        !(has(v.emptyDir) && v.emptyDir != null && has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && (!has(v.emptyDir.sizeLimit) || v.emptyDir.sizeLimit == null || string(v.emptyDir.sizeLimit) == '' || string(v.emptyDir.sizeLimit) == '0')) &&
+        !(has(v.ephemeral) && v.ephemeral != null && has(v.ephemeral.volumeClaimTemplate) && v.ephemeral.volumeClaimTemplate != null && has(v.ephemeral.volumeClaimTemplate.spec) && v.ephemeral.volumeClaimTemplate.spec != null && (
+          (has(v.ephemeral.volumeClaimTemplate.spec.dataSource) && v.ephemeral.volumeClaimTemplate.spec.dataSource != null && has(v.ephemeral.volumeClaimTemplate.spec.dataSource.kind) && v.ephemeral.volumeClaimTemplate.spec.dataSource.kind == 'PersistentVolumeClaim' && has(v.ephemeral.volumeClaimTemplate.spec.dataSource.name) && (v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith('-rootdisk') || v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith('-docker'))) ||
+          (has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef) && v.ephemeral.volumeClaimTemplate.spec.dataSourceRef != null && has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.kind) && v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.kind == 'PersistentVolumeClaim' && has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name) && (v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name.endsWith('-rootdisk') || v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name.endsWith('-docker'))))) &&
+        (!has(v.emptyDir) || v.emptyDir == null || !has(v.emptyDir.medium) || v.emptyDir.medium != 'Memory' ||
+         (has(v.emptyDir.sizeLimit) && v.emptyDir.sizeLimit != null && quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('0')))) &&
         !(has(v.secret) && v.secret != null && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, v.secret.secretName.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) &&
         !(has(v.projected) && v.projected != null && has(v.projected.sources) && v.projected.sources != null && v.projected.sources.exists(s,
           has(s.secret) && s.secret != null && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, s.secret.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }}))))) &&
       (!has(dyn(object.spec).imagePullSecrets) || dyn(object.spec).imagePullSecrets == null || dyn(object.spec).imagePullSecrets.all(ips,
-        !(has(ips.name) && (ips.name in [{{ $platformCertSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, ips.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ips.name.startsWith(p)){{- end }}))))
+        !(has(ips.name) && (ips.name in [{{ $platformCertSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, ips.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ips.name.startsWith(p)){{- end }})))))
     message: "DevBox spec.extraVolumes, spec.volumes, and spec.imagePullSecrets cannot use disallowed volume types, reserved *-rootdisk/*-docker PVCs, unbounded Memory emptyDir, or reserved/platform Secrets"
     reason: Forbidden
   # SEC-09 / CON-08: Block confused-deputy Pod hardening bypass fields on DevBox CRs.
   - expression: >-
+      !has(dyn(object).spec) || (
       !(has(dyn(object.spec).hostNetwork) && dyn(object.spec).hostNetwork == true) &&
       !(has(dyn(object.spec).hostPID) && dyn(object.spec).hostPID == true) &&
       !(has(dyn(object.spec).hostIPC) && dyn(object.spec).hostIPC == true) &&
@@ -291,21 +305,13 @@ spec:
         (!has(dyn(object.spec).securityContext.procMount) || dyn(object.spec).securityContext.procMount == null || dyn(object.spec).securityContext.procMount in ['', 'Default']) &&
         (!has(dyn(object.spec).securityContext.seccompProfile) || dyn(object.spec).securityContext.seccompProfile == null || !has(dyn(object.spec).securityContext.seccompProfile.type) || dyn(object.spec).securityContext.seccompProfile.type in ['', 'RuntimeDefault', 'Localhost']) &&
         (!has(dyn(object.spec).securityContext.appArmorProfile) || dyn(object.spec).securityContext.appArmorProfile == null || !has(dyn(object.spec).securityContext.appArmorProfile.type) || dyn(object.spec).securityContext.appArmorProfile.type in ['', 'RuntimeDefault', 'Localhost']) &&
-        (!has(dyn(object.spec).securityContext.seLinuxOptions) || dyn(object.spec).securityContext.seLinuxOptions == null || (
-          (!has(dyn(object.spec).securityContext.seLinuxOptions.type) || dyn(object.spec).securityContext.seLinuxOptions.type in ['', 'container_t', 'container_init_t', 'container_kvm_t']) &&
-          (!has(dyn(object.spec).securityContext.seLinuxOptions.user) || dyn(object.spec).securityContext.seLinuxOptions.user == '') &&
-          (!has(dyn(object.spec).securityContext.seLinuxOptions.role) || dyn(object.spec).securityContext.seLinuxOptions.role == ''))) &&
-        (!has(dyn(object.spec).securityContext.capabilities) || dyn(object.spec).securityContext.capabilities == null || !has(dyn(object.spec).securityContext.capabilities.add) || dyn(object.spec).securityContext.capabilities.add == null ||
-          dyn(object.spec).securityContext.capabilities.add.all(c, c in ['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT'])))) &&
+        (!has(dyn(object.spec).securityContext.seLinuxOptions) || dyn(object.spec).securityContext.seLinuxOptions == null) &&
+        (!has(dyn(object.spec).securityContext.capabilities) || dyn(object.spec).securityContext.capabilities == null || !has(dyn(object.spec).securityContext.capabilities.add) || dyn(object.spec).securityContext.capabilities.add == null || size(dyn(object.spec).securityContext.capabilities.add) == 0))) &&
       (!has(dyn(object.spec).podSecurityContext) || dyn(object.spec).podSecurityContext == null || (
         (!has(dyn(object.spec).podSecurityContext.seccompProfile) || dyn(object.spec).podSecurityContext.seccompProfile == null || !has(dyn(object.spec).podSecurityContext.seccompProfile.type) || dyn(object.spec).podSecurityContext.seccompProfile.type in ['', 'RuntimeDefault', 'Localhost']) &&
         (!has(dyn(object.spec).podSecurityContext.appArmorProfile) || dyn(object.spec).podSecurityContext.appArmorProfile == null || !has(dyn(object.spec).podSecurityContext.appArmorProfile.type) || dyn(object.spec).podSecurityContext.appArmorProfile.type in ['', 'RuntimeDefault', 'Localhost']) &&
-        (!has(dyn(object.spec).podSecurityContext.seLinuxOptions) || dyn(object.spec).podSecurityContext.seLinuxOptions == null || (
-          (!has(dyn(object.spec).podSecurityContext.seLinuxOptions.type) || dyn(object.spec).podSecurityContext.seLinuxOptions.type in ['', 'container_t', 'container_init_t', 'container_kvm_t']) &&
-          (!has(dyn(object.spec).podSecurityContext.seLinuxOptions.user) || dyn(object.spec).podSecurityContext.seLinuxOptions.user == '') &&
-          (!has(dyn(object.spec).podSecurityContext.seLinuxOptions.role) || dyn(object.spec).podSecurityContext.seLinuxOptions.role == ''))) &&
-        (!has(dyn(object.spec).podSecurityContext.sysctls) || dyn(object.spec).podSecurityContext.sysctls == null || dyn(object.spec).podSecurityContext.sysctls.all(s,
-          has(s.name) && s.name in ['kernel.shm_rmid_forced', 'net.ipv4.ip_local_port_range', 'net.ipv4.ip_unprivileged_port_start', 'net.ipv4.tcp_syncookies', 'net.ipv4.ping_group_range', 'net.ipv4.ip_local_reserved_ports', 'net.ipv4.tcp_keepalive_time', 'net.ipv4.tcp_fin_timeout', 'net.ipv4.tcp_keepalive_intvl', 'net.ipv4.tcp_keepalive_probes', 'net.ipv4.tcp_rmem', 'net.ipv4.tcp_wmem'])))) &&
+        (!has(dyn(object.spec).podSecurityContext.seLinuxOptions) || dyn(object.spec).podSecurityContext.seLinuxOptions == null) &&
+        (!has(dyn(object.spec).podSecurityContext.sysctls) || dyn(object.spec).podSecurityContext.sysctls == null || size(dyn(object.spec).podSecurityContext.sysctls) == 0))) &&
       (!has(dyn(object.spec).ports) || dyn(object.spec).ports == null || dyn(object.spec).ports.all(p, !(has(p.hostPort) && p.hostPort != 0))) &&
       (!has(dyn(object.spec).extraPorts) || dyn(object.spec).extraPorts == null || dyn(object.spec).extraPorts.all(p, !(has(p.hostPort) && p.hostPort != 0))) &&
       (!has(dyn(object.spec).domain) || dyn(object.spec).domain == null || dyn(object.spec).domain == '') &&
@@ -327,16 +333,17 @@ spec:
           !(has(p.auth) && p.auth != null && has(p.auth.secretRef) && p.auth.secretRef != null && has(p.auth.secretRef.name) &&
             (p.auth.secretRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, p.auth.secretRef.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(pr, p.auth.secretRef.name.startsWith(pr)){{- end }})))))) &&
       (!has(dyn(object.spec).env) || dyn(object.spec).env == null || dyn(object.spec).env.all(e,
-        !(has(e.name) && e.name in [{{ $forbiddenAccelEnvsCEL }}]) &&
+        !(has(e.name) && e.name in [{{ $forbiddenAccelEnvsCEL }}] && !({{ $allowedVoidAccelEnvCEL }})) &&
         !(has(e.valueFrom) && e.valueFrom != null && has(e.valueFrom.secretKeyRef) && e.valueFrom.secretKeyRef != null && has(e.valueFrom.secretKeyRef.name) &&
           (e.valueFrom.secretKeyRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, e.valueFrom.secretKeyRef.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, e.valueFrom.secretKeyRef.name.startsWith(p)){{- end }})))) &&
       (!has(dyn(object.spec).envFrom) || dyn(object.spec).envFrom == null || dyn(object.spec).envFrom.all(ef,
         !(has(ef.secretRef) && ef.secretRef != null && has(ef.secretRef.name) &&
           (ef.secretRef.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(s, ef.secretRef.name.endsWith(s)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, ef.secretRef.name.startsWith(p)){{- end }})) &&
-        !(has(ef.prefix) && ef.prefix != null && ef.prefix != '' && [{{ $forbiddenAccelEnvsCEL }}].exists(k, k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND')))))
+        !(has(ef.prefix) && ef.prefix != null && ef.prefix != '' && [{{ $forbiddenAccelEnvsCEL }}].exists(k, k.startsWith(ef.prefix) || ef.prefix.startsWith('NVIDIA') || ef.prefix.startsWith('ROCR') || ef.prefix.startsWith('HIP_') || ef.prefix.startsWith('ASCEND'))))))
     message: "DevBox spec cannot set hostNetwork/hostPID/hostIPC/hostUsers=false, nodeName, runtimeClassName, unsafe securityContext/podSecurityContext, hostPort, forbidden accelerator env vars, or reserved Secret refs"
     reason: Forbidden
   - expression: >-
+      !has(dyn(object).spec) ||
       !has(dyn(object.spec).kubernetesAccess) ||
       dyn(object.spec).kubernetesAccess == null ||
       !has(dyn(object.spec).kubernetesAccess.serviceAccountName) ||

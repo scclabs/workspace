@@ -103,35 +103,44 @@ spec:
     message: "ws-agent-runner cannot update or delete platform-managed resources"
     reason: Forbidden
   - expression: >-
-      request.operation == 'CREATE' ||
-      request.resource.resource != 'persistentvolumeclaims' ||
-      (!oldObject.metadata.name.endsWith('-rootdisk') && !oldObject.metadata.name.endsWith('-docker'))
-    message: "ws-agent-runner cannot update or delete managed *-rootdisk or *-docker PVCs"
+      request.resource.resource != 'persistentvolumeclaims' || (
+        (request.operation == 'CREATE' ||
+         (!oldObject.metadata.name.endsWith('-rootdisk') && !oldObject.metadata.name.endsWith('-docker'))) &&
+        (request.operation == 'DELETE' || !has(dyn(object).spec) || (
+          (!has(dyn(object).spec.dataSource) || !has(dyn(object).spec.dataSource.kind) || dyn(object).spec.dataSource.kind != 'PersistentVolumeClaim' || !has(dyn(object).spec.dataSource.name) ||
+           (!dyn(object).spec.dataSource.name.endsWith('-rootdisk') && !dyn(object).spec.dataSource.name.endsWith('-docker'))) &&
+          (!has(dyn(object).spec.dataSourceRef) || !has(dyn(object).spec.dataSourceRef.kind) || dyn(object).spec.dataSourceRef.kind != 'PersistentVolumeClaim' || !has(dyn(object).spec.dataSourceRef.name) ||
+           (!dyn(object).spec.dataSourceRef.name.endsWith('-rootdisk') && !dyn(object).spec.dataSourceRef.name.endsWith('-docker'))))))
+    message: "ws-agent-runner cannot update, delete, or clone managed *-rootdisk or *-docker PVCs"
     reason: Forbidden
   - expression: >-
       !variables.isWorkload || variables.callerPod == '' || (
         request.operation == 'CREATE'
           ? (variables.newOwner == variables.callerPod &&
+             variables.podTemplateLabels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('') == variables.callerPod &&
              (request.resource.resource != 'cronjobs' ||
               (has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.metadata) &&
                has(dyn(object).spec.jobTemplate.metadata.labels) &&
                dyn(object).spec.jobTemplate.metadata.labels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('') == variables.callerPod)))
           : (request.operation == 'UPDATE'
               ? (variables.oldOwner == variables.callerPod && variables.newOwner == variables.callerPod &&
+                 variables.podTemplateLabels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('') == variables.callerPod &&
                  (request.resource.resource != 'cronjobs' ||
                   (has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.metadata) &&
                    has(dyn(object).spec.jobTemplate.metadata.labels) &&
                    dyn(object).spec.jobTemplate.metadata.labels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('') == variables.callerPod)))
               : variables.oldOwner == variables.callerPod))
-    message: "ws-agent-runner workloads and Pods must carry immutable workspace.scclabs.dev/agent-owner-pod matching the caller Pod name"
+    message: "ws-agent-runner workloads and Pods must carry immutable workspace.scclabs.dev/agent-owner-pod matching the caller Pod name on metadata and PodTemplate"
     reason: Forbidden
   - expression: >-
-      request.operation == 'CREATE' ||
       variables.isWorkload ||
-      variables.callerPod == '' ||
-      variables.oldOwner == '' ||
-      variables.oldOwner == variables.callerPod
-    message: "ws-agent-runner cannot update or delete Services, ConfigMaps, or PVCs owned by another agent Pod"
+      variables.callerPod == '' || (
+        request.operation == 'CREATE'
+          ? (variables.newOwner == variables.callerPod)
+          : (request.operation == 'UPDATE'
+              ? (variables.oldOwner == variables.callerPod && variables.newOwner == variables.callerPod)
+              : variables.oldOwner == variables.callerPod))
+    message: "ws-agent-runner Services, ConfigMaps, and PVCs must carry immutable workspace.scclabs.dev/agent-owner-pod matching the caller Pod name and cannot modify or delete resources created by other callers"
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' || !variables.isWorkload || (
@@ -160,10 +169,12 @@ spec:
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' ||
-      !(request.resource.resource in ['deployments', 'replicasets', 'statefulsets']) ||
-      !has(dyn(object).spec.replicas) ||
-      int(dyn(object).spec.replicas) <= 5
-    message: "ws-agent-runner workloads may not exceed 5 replicas"
+      !(request.resource.resource in ['deployments', 'replicasets', 'statefulsets']) || (
+        (!has(dyn(object).spec.replicas) || int(dyn(object).spec.replicas) <= 5) &&
+        (request.resource.resource != 'statefulsets' ||
+         !has(dyn(object).spec.volumeClaimTemplates) ||
+         size(dyn(object).spec.volumeClaimTemplates) == 0))
+    message: "ws-agent-runner workloads may not exceed 5 replicas and StatefulSets cannot specify volumeClaimTemplates"
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' ||

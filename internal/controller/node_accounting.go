@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -427,6 +428,16 @@ func (s *NodeAccountingStore) SnapshotNode(nodeName string) NodeAccounting {
 	return acc
 }
 
+func clampInt64ToNonNegativeInt32(v int64) int32 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
+}
+
 // SummarizeNode builds NodeAllocationStats and ResourcePoolNodeSlot for node in O(1)
 // by delegating slot arithmetic to pkg/resourcepool.SummarizeNodeFromTotals.
 func (s *NodeAccountingStore) SummarizeNode(
@@ -438,8 +449,8 @@ func (s *NodeAccountingStore) SummarizeNode(
 	acc := s.SnapshotNode(node.Name)
 	return resourcepool.SummarizeNodeFromTotals(
 		node,
-		int32(acc.UsedGPUs),
-		int32(acc.ReclaimableGPUs),
+		clampInt64ToNonNegativeInt32(acc.UsedGPUs),
+		clampInt64ToNonNegativeInt32(acc.ReclaimableGPUs),
 		acc.UsedMilliCPU,
 		acc.ReclaimMilliCPU,
 		acc.UsedMemBytes,

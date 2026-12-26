@@ -418,7 +418,13 @@ func (s *Service) SetAccessRole(ctx context.Context, workspace, namespace, kindR
 		return err
 	}
 	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
-		return fmt.Errorf("account %s/%s is frozen by Workspace suspension/expiry; resume the Workspace before changing role", s.AccountsNS, sa.Name)
+		if wsName != "" && (s.Clients == nil || s.Clients.Core == nil) {
+			return fmt.Errorf("account %s/%s is frozen by Workspace suspension/expiry; resume the Workspace before changing role", s.AccountsNS, sa.Name)
+		}
+		sa, err = s.clearStaleAccessFrozen(ctx, sa)
+		if err != nil {
+			return err
+		}
 	}
 	if saExp, parseErr := parseOptionalRFC3339(sa.Annotations[naming.AnnotationExpiresAt]); parseErr != nil {
 		return parseErr
@@ -528,6 +534,13 @@ func (s *Service) ExecAccess(ctx context.Context, opts AccessExecOptions) (int, 
 	cmd.Stdout = s.out()
 	cmd.Stderr = s.errOut()
 	cmd.Env = replaceEnv(os.Environ(), "KUBECONFIG", kubeconfigPath)
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return cmd.Process.Signal(syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 5 * time.Second
 
 	if err := cmd.Start(); err != nil {
 		return 1, fmt.Errorf("start command %q: %w", opts.Command[0], err)
@@ -614,12 +627,52 @@ func replaceEnv(env []string, key, val string) []string {
 	return out
 }
 
+func (s *Service) clearStaleAccessFrozen(ctx context.Context, sa *corev1.ServiceAccount) (*corev1.ServiceAccount, error) {
+	if sa.Annotations[naming.AnnotationAccessFrozen] != valueTrue {
+		return sa, nil
+	}
+	updated := sa.DeepCopy()
+	delete(updated.Annotations, naming.AnnotationAccessFrozen)
+	out, err := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).Update(ctx, updated, metav1.UpdateOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("clear stale %s annotation on %s/%s: %w", naming.AnnotationAccessFrozen, s.AccountsNS, sa.Name, err)
+	}
+	return out, nil
+}
+
+func (s *Service) markTenantSASuspended(ctx context.Context, saName string) (*corev1.ServiceAccount, error) {
+	cur, err := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).Get(ctx, saName, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	updated := cur.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
+	}
+	updated.Annotations[naming.AnnotationSuspended] = valueTrue
+	delete(updated.Annotations, naming.AnnotationAccessFrozen)
+	return s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).Update(ctx, updated, metav1.UpdateOptions{})
+}
+
 // RevokeAccess rotates the tenant ServiceAccount UID via pkg/access.Client.Revoke to immediately invalidate all prior JWTs.
 func (s *Service) RevokeAccess(ctx context.Context, workspace, namespace, subjectOrName, explicitName string) error {
 	if err := s.validateIdentityNamespace(ctx, s.AccountsNS, naming.IdentityAccounts); err != nil {
 		return err
 	}
-	_, _, _, _, _, sa, err := s.resolveAccessTargetAndSA(ctx, workspace, namespace, subjectOrName, explicitName)
+	ws := strings.TrimSpace(workspace)
+	ns := strings.TrimSpace(namespace)
+	if ws != "" && ns != "" {
+		return errors.New("specify either --workspace or --namespace, not both")
+	}
+	if ws == "" && ns == "" {
+		return errors.New("either --workspace or --namespace is required")
+	}
+	targetNS, wsName, _, _, _, err := s.resolveAccessTargetWithState(ctx, ws, ns)
+	if err != nil {
+		wsName = ws
+		targetNS = ns
+	}
+	sa, err := s.accessClient().ResolveServiceAccount(ctx, wsName, targetNS, subjectOrName, explicitName)
 	if err != nil {
 		return err
 	}
@@ -653,7 +706,7 @@ func (s *Service) SuspendAccess(ctx context.Context, workspace, namespace, kindR
 	if err != nil {
 		return err
 	}
-	if _, err := s.setSuspendedAnnotation(ctx, s.AccountsNS, sa.Name, true); err != nil {
+	if _, err := s.markTenantSASuspended(ctx, sa.Name); err != nil {
 		return fmt.Errorf("mark %s/%s suspended: %w", s.AccountsNS, sa.Name, err)
 	}
 	rbName := naming.TenantRoleBindingName(sa.Name)
@@ -702,7 +755,13 @@ func (s *Service) ResumeAccess(ctx context.Context, workspace, namespace, kindRa
 		return err
 	}
 	if sa.Annotations[naming.AnnotationAccessFrozen] == valueTrue {
-		return fmt.Errorf("account %s/%s is frozen by Workspace suspension/expiry; resume the Workspace first", s.AccountsNS, sa.Name)
+		if wsName != "" && (s.Clients == nil || s.Clients.Core == nil) {
+			return fmt.Errorf("account %s/%s is frozen by Workspace suspension/expiry; resume the Workspace first", s.AccountsNS, sa.Name)
+		}
+		sa, err = s.clearStaleAccessFrozen(ctx, sa)
+		if err != nil {
+			return err
+		}
 	}
 	role := sa.Labels[naming.LabelAccessRole]
 	if role == "" {
@@ -740,10 +799,30 @@ func (s *Service) DeleteAccess(ctx context.Context, workspace, namespace, kindRa
 	if err != nil {
 		return err
 	}
-	targetNS, wsName, _, targetErr := s.resolveAccessTarget(ctx, workspace, namespace)
+	ws := strings.TrimSpace(workspace)
+	ns := strings.TrimSpace(namespace)
+	if ws != "" && ns != "" {
+		return errors.New("specify either --workspace or --namespace, not both")
+	}
+	if ws == "" && ns == "" {
+		return errors.New("either --workspace or --namespace is required")
+	}
+	targetNS, wsName, _, targetErr := s.resolveAccessTarget(ctx, ws, ns)
 	if kind != access.KindServiceAccount {
 		if targetErr != nil {
-			return targetErr
+			if ns != "" {
+				targetNS = ns
+			} else if wsObj, getErr := s.getWorkspace(ctx, ws); getErr == nil && strings.TrimSpace(wsObj.Status.Namespace) != "" {
+				candNS := strings.TrimSpace(wsObj.Status.Namespace)
+				if nsObj, nsErr := s.Clients.Kube.CoreV1().Namespaces().Get(ctx, candNS, metav1.GetOptions{}); nsErr == nil &&
+					nsObj.Labels[naming.LabelWorkspace] == wsObj.Name {
+					targetNS = candNS
+				} else {
+					return targetErr
+				}
+			} else {
+				return targetErr
+			}
 		}
 		if err := s.accessClient().DeleteExternalSubject(ctx, targetNS, kind, subjectOrName); err != nil {
 			return fmt.Errorf("delete %s RoleBinding in %s: %w", kind, targetNS, err)
@@ -756,10 +835,10 @@ func (s *Service) DeleteAccess(ctx context.Context, workspace, namespace, kindRa
 		return err
 	}
 	if wsName == "" {
-		wsName = strings.TrimSpace(workspace)
+		wsName = ws
 	}
 	if targetNS == "" {
-		targetNS = strings.TrimSpace(namespace)
+		targetNS = ns
 	}
 	sa, err := s.accessClient().ResolveServiceAccount(ctx, wsName, targetNS, subjectOrName, explicitName)
 	if err != nil {
@@ -772,14 +851,19 @@ func (s *Service) DeleteAccess(ctx context.Context, workspace, namespace, kindRa
 			rbNS = cand
 		}
 	}
+	delOpts := metav1.DeleteOptions{}
+	if sa.UID != "" {
+		uid := sa.UID
+		delOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+	if err := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).Delete(ctx, sa.Name, delOpts); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete ServiceAccount %s/%s: %w", s.AccountsNS, sa.Name, err)
+	}
 	if rbNS != "" {
 		rbName := naming.TenantRoleBindingName(sa.Name)
 		if delErr := s.deleteManagedTenantRoleBinding(ctx, rbNS, rbName); delErr != nil {
 			return delErr
 		}
-	}
-	if err := s.Clients.Kube.CoreV1().ServiceAccounts(s.AccountsNS).Delete(ctx, sa.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete ServiceAccount %s/%s: %w", s.AccountsNS, sa.Name, err)
 	}
 	_, _ = fmt.Fprintf(s.errOut(), "Deleted tenant access %s/%s\n", s.AccountsNS, sa.Name)
 	return nil

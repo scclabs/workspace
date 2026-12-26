@@ -398,12 +398,20 @@ func endpointFromRESTConfig(restCfg *rest.Config) (ClusterEndpoint, error) {
 // A source without CA data that does not disable verification is legitimate (managed
 // clusters fronted by a publicly trusted CA), so it is passed through unchanged.
 func resolveArtifactTLSVerification(endpoint ClusterEndpoint, allowInsecure bool) (bool, error) {
-	if u, err := url.Parse(strings.TrimSpace(endpoint.Server)); err == nil && u.Scheme != "" && !strings.EqualFold(u.Scheme, "https") {
+	rawServer := strings.TrimSpace(endpoint.Server)
+	if rawServer == "" {
+		return false, errors.New("cluster endpoint server is empty")
+	}
+	if u, err := url.Parse(rawServer); err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		if !allowInsecure {
+			schemeDesc := "non-HTTPS or schemeless URL"
+			if err == nil && u.Scheme != "" && u.Host != "" {
+				schemeDesc = fmt.Sprintf("non-HTTPS scheme %q", u.Scheme)
+			}
 			return false, fmt.Errorf(
-				"the API server URL for %s uses non-HTTPS scheme %q: refusing to issue a token-bearing kubeconfig over plaintext HTTP. "+
+				"the API server URL for %s uses %s (%q): refusing to issue a token-bearing kubeconfig over plaintext HTTP. "+
 					"Use an https:// API server URL, or pass --insecure-skip-tls-verify to accept an unencrypted endpoint",
-				endpointLabel(endpoint), u.Scheme)
+				endpointLabel(endpoint), schemeDesc, rawServer)
 		}
 		return true, nil
 	}

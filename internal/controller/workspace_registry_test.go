@@ -517,8 +517,18 @@ func TestUsageFastPathDoesNotSkipRegistryReadyTransition(t *testing.T) {
 	if rec.canRunUsageFastPath(ws, prev, true, "team-race", 42, "cat-1", false, false) {
 		t.Fatal("canRunUsageFastPath must return false when Ready=False even if statusOnly=true")
 	}
-	// Once Ready=True and RegistryReady=True, usage fast path is permitted.
+	// Once Ready=True, Registry.Phase=Ready, and RegistryReady=True (non-Disabled), usage fast path is permitted.
 	ws.Status.Conditions[0].Status = metav1.ConditionTrue
+	if rec.canRunUsageFastPath(ws, prev, true, "team-race", 42, "cat-1", false, false) {
+		t.Fatal("canRunUsageFastPath must return false when Status.Registry is nil")
+	}
+	ws.Status.Registry = &v1.WorkspaceRegistryStatus{Phase: registryPhaseDisabled}
+	ws.Status.Conditions[1].Reason = reasonDisabled
+	if rec.canRunUsageFastPath(ws, prev, true, "team-race", 42, "cat-1", false, false) {
+		t.Fatal("canRunUsageFastPath must return false while Registry is still Disabled")
+	}
+	ws.Status.Registry.Phase = registryPhaseReady
+	ws.Status.Conditions[1].Reason = reasonApplied
 	if !rec.canRunUsageFastPath(ws, prev, true, "team-race", 42, "cat-1", false, false) {
 		t.Fatal("canRunUsageFastPath should return true once Ready=True and RegistryReady=True")
 	}

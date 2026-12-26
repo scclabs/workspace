@@ -178,7 +178,7 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 			HotSpareGPU:        p.Status.HotSpareGPU,
 			FreeGPUBuckets:     maps.Clone(p.Status.FreeGPUBuckets),
 			NodeSlotsTruncated: p.Status.NodeSlotsTruncated,
-			Topology:           effectivePoolTopology(p, cfg, topoByFlavor),
+			Topology:           effectivePoolTopology(p, cfg, topoByFlavor, capRes.PoolFamilies),
 		})
 	}
 
@@ -210,7 +210,9 @@ func (s *Service) ComputeCapacityReport(ctx context.Context) (*CapacityReport, e
 	}, nil
 }
 
-func effectivePoolTopology(p *v1.ResourcePool, cfg *platform.Config, topoByFlavor map[string]string) string {
+func effectivePoolTopology(
+	p *v1.ResourcePool, cfg *platform.Config, topoByFlavor, poolFamilies map[string]string,
+) string {
 	if p == nil {
 		return ""
 	}
@@ -221,10 +223,22 @@ func effectivePoolTopology(p *v1.ResourcePool, cfg *platform.Config, topoByFlavo
 		return naming.PoolTopologyName(p.Name)
 	}
 	gpuModel := strings.TrimSpace(p.Spec.GPUModel)
+	rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
 	if gpuModel == "" {
 		gpuModel = strings.TrimSpace(p.Spec.NodeSelector[naming.LabelGPUModel])
 	}
-	rdma := p.Spec.RDMA || p.Spec.NodeSelector[naming.LabelNetworkRDMA] == valueTrue
+	if gpuModel == "" && (len(p.Spec.NodeSelector) > 0 || p.Status.TotalGPU > 0) {
+		if famModel, famRDMA, ok := parseHardwareFamilyKey(poolFamilies[p.Name]); ok &&
+			(!strings.EqualFold(famModel, naming.GPUModelCPU) || p.Status.TotalGPU == 0) {
+			gpuModel = famModel
+			rdma = rdma || famRDMA
+		}
+	} else if gpuModel != "" && !strings.EqualFold(gpuModel, naming.GPUModelCPU) {
+		if famModel, famRDMA, ok := parseHardwareFamilyKey(poolFamilies[p.Name]); ok &&
+			famModel == naming.GPUSlug(gpuModel) {
+			rdma = rdma || famRDMA
+		}
+	}
 	isCPUPool := strings.EqualFold(gpuModel, naming.GPUModelCPU) || (gpuModel == "" && p.Status.TotalGPU == 0)
 	if gpuModel != "" {
 		base := naming.GPUModelCPU
