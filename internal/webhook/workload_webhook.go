@@ -113,6 +113,7 @@ type workloadMutationContext struct {
 	protectedExistingMarker bool
 	defaultIT               string
 	optionalIT              bool
+	inferenceEPP            bool
 	effectiveQueue          string
 	injectQueueDefaults     bool
 	valOpts                 tenantPodValidateOpts
@@ -319,6 +320,14 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	m.inheritTrainJobParentMetadata(ctx, &env, nsName, allowedController, cfg)
 
+	inferenceEPP := isInferenceEPPWorkload(&env, templates, req.UserInfo.Username, allowedController, cfg, m.EnabledIntegrations)
+	defaultIT := nsInfo.defaultInstanceType
+	optionalIT := isOptionalInstanceType(nsInfo, cfg)
+	if inferenceEPP {
+		defaultIT = ""
+		optionalIT = true
+	}
+
 	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, nsInfo, allowedController, isKueueCaller, agentRunner, cfg)
 	wctx := &workloadMutationContext{
 		operation:               req.Operation,
@@ -333,8 +342,9 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		allowedController:       allowedController,
 		isKueueCaller:           isKueueCaller,
 		protectedExistingMarker: protectedExistingMarker,
-		defaultIT:               nsInfo.defaultInstanceType,
-		optionalIT:              isOptionalInstanceType(nsInfo, cfg),
+		defaultIT:               defaultIT,
+		optionalIT:              optionalIT,
+		inferenceEPP:            inferenceEPP,
 		effectiveQueue:          effectiveQueue,
 		injectQueueDefaults:     injectQueueDefaults,
 		valOpts:                 valOpts,
@@ -575,6 +585,19 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 	if !allowedController || !hasKueueSuspendedParent(env.Metadata.OwnerReferences) {
 		if kErr := rejectKueueManagedTamperEnv(req, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, req.UserInfo.Username); kErr != nil {
 			return false, kErr.Error(), reasonKueueTamper
+		}
+	}
+	if !allowedController {
+		if sErr := rejectKueueSuspendingParentTamper(req.Operation == admissionv1.Update, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta); sErr != nil {
+			return false, sErr.Error(), reasonKueueTamper
+		}
+	}
+	if isInferenceIntegrationEnabled(cfg, m.EnabledIntegrations) {
+		if iErr := validateInferenceWorkloadMetadata(
+			req.Operation == admissionv1.Update, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta,
+			allowedController,
+		); iErr != nil {
+			return false, iErr.Error(), reasonSecurityGuard
 		}
 	}
 	if a := lookupWorkloadAdapter(env.Kind, cfg, m.EnabledIntegrations); a != nil && a.validateIncoming != nil {
@@ -1275,6 +1298,67 @@ func rejectKueueManagedTamperEnv(
 	return nil
 }
 
+const annotationKueuePodSuspendingParent = "kueue.x-k8s.io/pod-suspending-parent"
+
+func rejectSuspendingParentDiff(cur, old map[string]string, isUpdate bool) error {
+	if v, has := cur[annotationKueuePodSuspendingParent]; has {
+		if !isUpdate || old == nil {
+			return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
+		}
+		if ov, ok := old[annotationKueuePodSuspendingParent]; !ok || ov != v {
+			return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
+		}
+	}
+	if isUpdate && old != nil {
+		if _, was := old[annotationKueuePodSuspendingParent]; was {
+			if _, has := cur[annotationKueuePodSuspendingParent]; !has {
+				return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
+			}
+		}
+	}
+	return nil
+}
+
+func rejectKueueSuspendingParentTamper(
+	isUpdate bool,
+	env, oldEnv *workloadEnvelope,
+	templates, oldTemplates []extractedTemplate,
+	cronMeta, oldCronMeta *cronJobMetaState,
+) error {
+	var oldTopAnns map[string]string
+	if oldEnv != nil {
+		oldTopAnns = oldEnv.Metadata.Annotations
+	}
+	if err := rejectSuspendingParentDiff(env.Metadata.Annotations, oldTopAnns, isUpdate); err != nil {
+		return err
+	}
+	if cronMeta != nil {
+		var oldCronAnns map[string]string
+		if oldCronMeta != nil {
+			oldCronAnns = oldCronMeta.annotations
+		}
+		if err := rejectSuspendingParentDiff(cronMeta.annotations, oldCronAnns, isUpdate); err != nil {
+			return err
+		}
+	}
+	oldByPath := make(map[string]extractedTemplate, len(oldTemplates))
+	for i := range oldTemplates {
+		oldByPath[oldTemplates[i].path] = oldTemplates[i]
+	}
+	for i := range templates {
+		ot, hasOld := oldByPath[templates[i].path]
+		if templates[i].parentMetaPath != "" {
+			if err := rejectSuspendingParentDiff(templates[i].parentAnnotations, ot.parentAnnotations, isUpdate && hasOld); err != nil {
+				return err
+			}
+		}
+		if err := rejectSuspendingParentDiff(templates[i].annotations, ot.annotations, isUpdate && hasOld); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func collectKueueProtectedLabelsEnv(
 	env *workloadEnvelope,
 	templates []extractedTemplate,
@@ -1682,6 +1766,11 @@ func (m *WorkloadMutator) mutatePodTemplate(
 
 	if !wctx.trusted {
 		if err := m.validateTenantTemplate(ctx, wctx.namespace, podSpec, wctx.valOpts, wctx.cfg); err != nil {
+			return false, false, err
+		}
+	}
+	if wctx.inferenceEPP {
+		if err := validateInferenceEPPPodSpec(podSpec, rdmaRequested, wctx.cfg); err != nil {
 			return false, false, err
 		}
 	}

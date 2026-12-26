@@ -1849,9 +1849,16 @@ func applyProfilePortRulesToCilium(cnp *unstructured.Unstructured, portScoped []
 }
 
 // desiredReferenceGrant builds the tenant-namespace ReferenceGrant allowing
-// HTTPRoutes in the platform Gateway namespace to reference Services in ns.
+// HTTPRoutes in the platform Gateway namespace to reference Services (and GAIE
+// InferencePools when integrations.inference is enabled) in ns.
 func desiredReferenceGrant(ns string, cfg *platform.Config, labels map[string]string) *unstructured.Unstructured {
 	gwNS := strings.TrimSpace(cfg.Gateway.Namespace)
+	to := []any{
+		map[string]any{keyGroup: "", keyKind: "Service"},
+	}
+	if cfg != nil && cfg.Integrations.Inference {
+		to = append(to, map[string]any{keyGroup: "inference.networking.k8s.io", keyKind: "InferencePool"})
+	}
 	grant := &unstructured.Unstructured{Object: map[string]any{
 		naming.KeyMetadata: map[string]any{
 			naming.KeyName:      referenceGrantName,
@@ -1862,9 +1869,7 @@ func desiredReferenceGrant(ns string, cfg *platform.Config, labels map[string]st
 				map[string]any{keyGroup: gateway.Group, keyKind: gateway.HTTPRouteGVK.Kind, keyNamespace: gwNS},
 				map[string]any{keyGroup: gateway.Group, keyKind: gateway.GRPCRouteGVK.Kind, keyNamespace: gwNS},
 			},
-			"to": []any{
-				map[string]any{keyGroup: "", keyKind: "Service"},
-			},
+			"to": to,
 		},
 	}}
 	grant.SetGroupVersionKind(gateway.ReferenceGrantGVK)

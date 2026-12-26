@@ -30,16 +30,16 @@
       (dict "apiGroups" (list "training.scclabs.dev") "resources" (list "traintasks/status" "traintaskgroups/status") "verbs" (list "get")))
   )
   (dict
-    "name" "infersvc"
+    "name" "inference"
     "editRules" (list
-      (dict "apiGroups" (list "infer.scclabs.dev") "resources" (list "inferenceservices" "modelroutes" "lorabindings" "rolloutchannels") "verbs" $rwVerbs)
-      (dict "apiGroups" (list "infer.scclabs.dev") "resources" (list "inferenceservices/status" "modelroutes/status" "lorabindings/status" "rolloutchannels/status") "verbs" (list "get")))
+      (dict "apiGroups" (list "inference.scclabs.dev") "resources" (list "inferencedeployments") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "inference.scclabs.dev") "resources" (list "inferencedeployments/status") "verbs" (list "get")))
     "viewRules" (list
-      (dict "apiGroups" (list "infer.scclabs.dev") "resources" (list "inferenceservices" "modelroutes" "lorabindings" "rolloutchannels") "verbs" $roVerbs)
-      (dict "apiGroups" (list "infer.scclabs.dev") "resources" (list "inferenceservices/status" "modelroutes/status" "lorabindings/status" "rolloutchannels/status") "verbs" (list "get")))
+      (dict "apiGroups" (list "inference.scclabs.dev") "resources" (list "inferencedeployments") "verbs" $roVerbs)
+      (dict "apiGroups" (list "inference.scclabs.dev") "resources" (list "inferencedeployments/status") "verbs" (list "get")))
     "runnerRules" (list
-      (dict "apiGroups" (list "infer.scclabs.dev") "resources" (list "inferenceservices" "modelroutes" "lorabindings" "rolloutchannels") "verbs" $rwVerbs)
-      (dict "apiGroups" (list "infer.scclabs.dev") "resources" (list "inferenceservices/status" "modelroutes/status" "lorabindings/status" "rolloutchannels/status") "verbs" (list "get")))
+      (dict "apiGroups" (list "inference.scclabs.dev") "resources" (list "inferencedeployments") "verbs" $rwVerbs)
+      (dict "apiGroups" (list "inference.scclabs.dev") "resources" (list "inferencedeployments/status") "verbs" (list "get")))
   )
   (dict
     "name" "kubeflow"

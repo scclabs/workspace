@@ -284,14 +284,11 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
 	}
 
-	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, nsName, trusted, m.KueueEnabled, nsInfo.allowedPriorityClasses, cfg); denyMsg != "" {
+	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, nsName, trusted, m.KueueEnabled, nsInfo.allowedPriorityClasses, cfg, m.EnabledIntegrations); denyMsg != "" {
 		return admission.Denied(denyMsg), reason
 	}
 	if !trusted {
-		if err := validatePodSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, &pod.Spec, cfg); err != nil {
-			return admission.Denied(err.Error()), reasonSecurityGuard
-		}
-		if err := m.verifyPodControllerOwner(ctx, nsName, req.UserInfo.Username, pod.OwnerReferences, cfg); err != nil {
+		if err := m.validateNonTrustedPodRefs(ctx, pod, nsName, req.UserInfo.Username, cfg); err != nil {
 			return admission.Denied(err.Error()), reasonSecurityGuard
 		}
 	}
@@ -335,11 +332,64 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		}
 	}
 
-	itName := resolvePodInstanceTypeName(pod, nsInfo.defaultInstanceType, trusted, &changed)
+	inferenceEPP, defaultIT, eppErr := m.resolvePodInferenceEPP(pod, req.UserInfo.Username, nsInfo.defaultInstanceType, rdmaRequested, cfg, &changed)
+	if eppErr != nil {
+		return admission.Denied(eppErr.Error()), denyReason(eppErr, reasonSecurityGuard)
+	}
+	itName := resolvePodInstanceTypeName(pod, defaultIT, trusted, &changed)
 	if itName == "" {
-		return m.handlePodWithoutInstanceType(ctx, req, nsInfo, cfg, &origSnap, pod, rdmaRequested, trusted, changed)
+		return m.handlePodWithoutInstanceType(ctx, req, nsInfo, cfg, &origSnap, pod, rdmaRequested, trusted, inferenceEPP, changed)
 	}
 	return m.handlePodWithInstanceType(ctx, cfg, &origSnap, pod, itName, rdmaRequested, trusted, changed)
+}
+
+func (m *PodMutator) validateNonTrustedPodRefs(
+	ctx context.Context,
+	pod *corev1.Pod,
+	nsName, username string,
+	cfg *platform.Config,
+) error {
+	allowedController := isAllowedControllerCaller(username, nsName, m.IdentityNamespaces, cfg)
+	if !allowedController {
+		if _, has := pod.Annotations[annotationKueuePodSuspendingParent]; has {
+			return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
+		}
+		if isInferenceIntegrationEnabled(cfg, m.EnabledIntegrations) {
+			if err := rejectInferenceMetadataDiff("label", pod.Labels, nil, false); err != nil {
+				return err
+			}
+			if err := rejectInferenceMetadataDiff("annotation", pod.Annotations, nil, false); err != nil {
+				return err
+			}
+		}
+	}
+	if err := validatePodSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, &pod.Spec, cfg); err != nil {
+		return err
+	}
+	return m.verifyPodControllerOwner(ctx, nsName, username, pod.OwnerReferences, cfg)
+}
+
+func (m *PodMutator) resolvePodInferenceEPP(
+	pod *corev1.Pod,
+	username, defaultIT string,
+	rdmaRequested bool,
+	cfg *platform.Config,
+	changed *bool,
+) (bool, string, error) {
+	if !isInferenceEPPPod(pod, username, cfg, m.EnabledIntegrations) {
+		return false, defaultIT, nil
+	}
+	if err := validateInferenceEPPPodSpec(&pod.Spec, rdmaRequested, cfg); err != nil {
+		return false, "", err
+	}
+	if pod.Labels[naming.LabelAgentKubeAPIAccess] != valueTrue {
+		if pod.Labels == nil {
+			pod.Labels = map[string]string{}
+		}
+		pod.Labels[naming.LabelAgentKubeAPIAccess] = valueTrue
+		*changed = true
+	}
+	return true, "", nil
 }
 
 func (m *PodMutator) handlePodWithInstanceType(
@@ -658,6 +708,7 @@ func validateIncomingPod(
 	kueueEnabled bool,
 	allowedPrios []string,
 	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
 ) (string, string) {
 	if trusted {
 		return "", ""
@@ -668,8 +719,12 @@ func validateIncomingPod(
 		!hasKueueSchedulingGate(pod.Spec.SchedulingGates) {
 		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
 	}
-	for k := range pod.Labels {
+	inferenceEPP := isInferenceEPPPod(pod, username, cfg, enabledIntegrations)
+	for k, v := range pod.Labels {
 		if k == naming.LabelWorkloadRole || strings.HasPrefix(k, "security.workspace.scclabs.dev/") {
+			if inferenceEPP && k == naming.LabelAgentKubeAPIAccess && v == valueTrue {
+				continue
+			}
 			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
 		}
 		if strings.HasPrefix(k, devBoxMetadataPrefix) {
@@ -759,6 +814,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	pod *corev1.Pod,
 	rdmaRequested bool,
 	trusted bool,
+	inferenceEPP bool,
 	changed bool,
 ) (admission.Response, string) {
 	extraGPUs := gpuExtraResources(cfg)
@@ -777,7 +833,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 		}
 		return patchedResponse(buildPodPatches(origSnap, pod)), reasonOK
 	}
-	if !isOptionalInstanceType(nsInfo, cfg) {
+	if !inferenceEPP && !isOptionalInstanceType(nsInfo, cfg) {
 		return admission.Denied(fmt.Sprintf(
 			"pod must specify %s in labels",
 			naming.LabelInstanceType,

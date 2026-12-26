@@ -6,6 +6,7 @@
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $kueueEnabled := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
+{{- $inference := eq (include "workspace.integrationEnabled" (dict "name" "inference" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
@@ -149,55 +150,55 @@ spec:
         (has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.labels) && variables.podTemplate.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')) &&
       {{- end }}
       (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-        !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+        !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $kueueEnabled }} || (!variables.isSystemController{{- if $lws }} && object.kind != 'LeaderWorkerSet'{{- end }} && k == 'kueue.x-k8s.io/pod-suspending-parent'){{- end }}{{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         (variables.isUpdate && oldObject.metadata.?annotations[?k].orValue('\x00') == object.metadata.annotations[k]))) &&
       (!variables.isUpdate || !has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
-        !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+        !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $kueueEnabled }} || (!variables.isSystemController{{- if $lws }} && object.kind != 'LeaderWorkerSet'{{- end }} && k == 'kueue.x-k8s.io/pod-suspending-parent'){{- end }}{{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         object.metadata.?annotations[?k].orValue('\x00') == oldObject.metadata.annotations[k])) &&
       (!has(object.metadata.labels) || object.metadata.labels.all(k,
-        !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+        !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         (variables.isUpdate && oldObject.metadata.?labels[?k].orValue('\x00') == object.metadata.labels[k]))) &&
       (!variables.isUpdate || !has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-        !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+        !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         object.metadata.?labels[?k].orValue('\x00') == oldObject.metadata.labels[k])) &&
       (!has(variables.jobTemplateMeta.annotations) ||
         variables.jobTemplateMeta.annotations.all(k,
-          !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $kueueEnabled }} || (!variables.isSystemController{{- if $lws }} && object.kind != 'LeaderWorkerSet'{{- end }} && k == 'kueue.x-k8s.io/pod-suspending-parent'){{- end }}{{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (variables.isUpdate && has(variables.oldJobTemplateMeta.annotations) && (k in variables.oldJobTemplateMeta.annotations) &&
            variables.oldJobTemplateMeta.annotations[k] == variables.jobTemplateMeta.annotations[k]))) &&
       (!variables.isUpdate || !has(variables.oldJobTemplateMeta.annotations) ||
         variables.oldJobTemplateMeta.annotations.all(k,
-          !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $kueueEnabled }} || (!variables.isSystemController{{- if $lws }} && object.kind != 'LeaderWorkerSet'{{- end }} && k == 'kueue.x-k8s.io/pod-suspending-parent'){{- end }}{{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (has(variables.jobTemplateMeta.annotations) && (k in variables.jobTemplateMeta.annotations) &&
            variables.jobTemplateMeta.annotations[k] == variables.oldJobTemplateMeta.annotations[k]))) &&
       (!has(variables.jobTemplateMeta.labels) ||
         variables.jobTemplateMeta.labels.all(k,
-          !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (variables.isUpdate && has(variables.oldJobTemplateMeta.labels) && (k in variables.oldJobTemplateMeta.labels) &&
            variables.oldJobTemplateMeta.labels[k] == variables.jobTemplateMeta.labels[k]))) &&
       (!variables.isUpdate || !has(variables.oldJobTemplateMeta.labels) ||
         variables.oldJobTemplateMeta.labels.all(k,
-          !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (has(variables.jobTemplateMeta.labels) && (k in variables.jobTemplateMeta.labels) &&
            variables.jobTemplateMeta.labels[k] == variables.oldJobTemplateMeta.labels[k]))) &&
       (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations)) ||
         variables.podTemplate.metadata.annotations.all(k,
-          !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $kueueEnabled }} || (!variables.isSystemController{{- if $lws }} && object.kind != 'LeaderWorkerSet'{{- end }} && k == 'kueue.x-k8s.io/pod-suspending-parent'){{- end }}{{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (variables.isUpdate && has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.annotations) &&
            (k in variables.oldPodTemplate.metadata.annotations) && variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k]))) &&
       (!variables.isUpdate || !(has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.annotations)) ||
         variables.oldPodTemplate.metadata.annotations.all(k,
-          !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $kueueEnabled }} || (!variables.isSystemController{{- if $lws }} && object.kind != 'LeaderWorkerSet'{{- end }} && k == 'kueue.x-k8s.io/pod-suspending-parent'){{- end }}{{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations) &&
            (k in variables.podTemplate.metadata.annotations) && variables.podTemplate.metadata.annotations[k] == variables.oldPodTemplate.metadata.annotations[k]))) &&
       (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.labels)) ||
         variables.podTemplate.metadata.labels.all(k,
-          !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (variables.isUpdate && has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.labels) &&
            (k in variables.oldPodTemplate.metadata.labels) && variables.oldPodTemplate.metadata.labels[k] == variables.podTemplate.metadata.labels[k]))) &&
       (!variables.isUpdate || !(has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.labels)) ||
         variables.oldPodTemplate.metadata.labels.all(k,
-          !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+          !(k == 'workspace.scclabs.dev/workload-role' || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
           (has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.labels) &&
            (k in variables.podTemplate.metadata.labels) && variables.podTemplate.metadata.labels[k] == variables.oldPodTemplate.metadata.labels[k])))
     message: "workspace.scclabs.dev/workload-role, {{- if $devbox }} devbox.scclabs.dev/workload-role=helper,{{ end }} CNI, security.workspace.scclabs.dev/*, and protected platform metadata are reserved for platform controllers"
@@ -338,7 +339,7 @@ spec:
   variables:
   - name: isUpdate
     expression: "request.operation == 'UPDATE'"
-  {{- if and $kueueEnabled $jobset $kubeflow }}
+  {{- if or (and $kueueEnabled $jobset $kubeflow) $inference }}
   - name: isSystemController
     expression: >-
       [{{ $trustedCtrlNSCEL }}].exists(ns, request.userInfo.username.startsWith('system:serviceaccount:' + ns + ':')) &&
@@ -487,22 +488,22 @@ spec:
   validations:
   - expression: >-
       (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
-        !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+        !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         (variables.isUpdate && oldObject.metadata.?annotations[?k].orValue('\x00') == object.metadata.annotations[k]))) &&
       (!has(object.metadata.labels) || object.metadata.labels.all(k,
-        !(k == 'workspace.scclabs.dev/workload-role'{{- if $devbox }} || k == 'devbox.scclabs.dev/workload-role'{{- end }} || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+        !(k == 'workspace.scclabs.dev/workload-role'{{- if $devbox }} || k == 'devbox.scclabs.dev/workload-role'{{- end }} || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
         (variables.isUpdate && oldObject.metadata.?labels[?k].orValue('\x00') == object.metadata.labels[k]))) &&
       (variables.specUnchanged ||
        (variables.podTemplates.all(pt,
         (!(has(pt.metadata) && has(pt.metadata.annotations)) ||
-          pt.metadata.annotations.all(k, !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
+          pt.metadata.annotations.all(k, !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
         (!(has(pt.metadata) && has(pt.metadata.labels)) ||
-          pt.metadata.labels.all(k, !(k == 'workspace.scclabs.dev/workload-role'{{- if $devbox }} || k == 'devbox.scclabs.dev/workload-role'{{- end }} || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }})))){{- if $kubeflow }} &&
+          pt.metadata.labels.all(k, !(k == 'workspace.scclabs.dev/workload-role'{{- if $devbox }} || k == 'devbox.scclabs.dev/workload-role'{{- end }} || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }})))){{- if $kubeflow }} &&
        variables.runtimePatchGroups.all(grp, grp.all(pt,
         (!(has(pt.metadata) && has(pt.metadata.annotations)) ||
-          pt.metadata.annotations.all(k, !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
+          pt.metadata.annotations.all(k, !(k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
         (!(has(pt.metadata) && has(pt.metadata.labels)) ||
-          pt.metadata.labels.all(k, !(k == 'workspace.scclabs.dev/workload-role'{{- if $devbox }} || k == 'devbox.scclabs.dev/workload-role'{{- end }} || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }})))))
+          pt.metadata.labels.all(k, !(k == 'workspace.scclabs.dev/workload-role'{{- if $devbox }} || k == 'devbox.scclabs.dev/workload-role'{{- end }} || k.startsWith('security.workspace.scclabs.dev/') || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }})))))
        {{- end }}))
     message: "Protected platform metadata (security.workspace.scclabs.dev/*, workspace.scclabs.dev/workload-role, CNI annotations) cannot be set on AI workload CRDs by tenant callers"
     reason: Forbidden

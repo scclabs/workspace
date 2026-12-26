@@ -1,5 +1,5 @@
 ## Optional preset values overlay for internal SCCLabs full-stack deployments
-## running sibling projects (imgbuild, observability, devbox, training, infersvc,
+## running sibling projects (imgbuild, observability, devbox, training, inference,
 ## overlay-nri, juicefs-mask) and Spiderpool/Multus IPAM.
 ##
 ## Usage:
@@ -12,7 +12,7 @@ integrations:
     enabled: true
   training:
     enabled: true
-  infersvc:
+  inference:
     enabled: true
   overlayNRI:
     enabled: true
@@ -114,8 +114,8 @@ platform:
     ## unioning with Workspace CiliumNetworkPolicy):
     ##   controller.enableTaskNetworkPolicy: false
     ##
-    ## Companion InferSvc Helm values (enable Workspace InstanceType resolution):
-    ##   integrations.workspace.enabled: true
+    ## Companion Inference Helm values (external Workspace InstanceType mutation via roles[].podLabels):
+    ##   omitDefaultResources: true
 
 registry:
   harbor:

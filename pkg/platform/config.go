@@ -469,8 +469,8 @@ type IntegrationsConfig struct {
 	DevBox bool `json:"devbox,omitempty"`
 	// Training enables SCCLabs Training (training.scclabs.dev) workload integration.
 	Training bool `json:"training,omitempty"`
-	// InferSvc enables SCCLabs InferSvc (infer.scclabs.dev) serving integration.
-	InferSvc bool `json:"infersvc,omitempty"`
+	// Inference enables SCCLabs Inference (inference.scclabs.dev) serving integration.
+	Inference bool `json:"inference,omitempty"`
 	// OverlayNRI enables overlay-NRI runtime integration.
 	OverlayNRI bool `json:"overlayNRI,omitempty"`
 	// GatewayAPI enables Gateway API tenant isolation (ReferenceGrant projection
@@ -1346,6 +1346,7 @@ func computeConfigHashes(c *Config, rawData []byte) {
 		Ingress                 Ingress
 		Gateway                 Gateway
 		GatewayAPI              bool
+		Inference               bool
 		RoCEPolicyFor           string
 		ExemptNamespaceSuffixes []string
 	}{
@@ -1353,6 +1354,7 @@ func computeConfigHashes(c *Config, rawData []byte) {
 		c.Ingress,
 		c.Gateway,
 		c.Integrations.GatewayAPI,
+		c.Integrations.Inference,
 		c.EffectiveRoCEPolicyFor(),
 		c.Security.ExemptNamespaceSuffixes,
 	})
