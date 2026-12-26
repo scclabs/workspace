@@ -38,15 +38,20 @@ import (
 )
 
 const (
-	devBoxSystemSAPrefix   = "system:serviceaccount:devbox-system:"
-	serviceAccountPrefix   = "system:serviceaccount:"
-	annBetaStorageProv     = "volume.beta.kubernetes.io/storage-provisioner"
-	annStorageProvisioner  = "volume.kubernetes.io/storage-provisioner"
-	annDefaultSC           = "storageclass.kubernetes.io/is-default-class"
-	annBetaDefaultSC       = "storageclass.beta.kubernetes.io/is-default-class"
-	csiMaskDefaultMode     = int32(0444)
-	integrationKeyDevBox   = "devbox"
-	integrationKeyTraining = "training"
+	devBoxSystemSAPrefix    = "system:serviceaccount:devbox-system:"
+	serviceAccountPrefix    = "system:serviceaccount:"
+	annBetaStorageProv      = "volume.beta.kubernetes.io/storage-provisioner"
+	annStorageProvisioner   = "volume.kubernetes.io/storage-provisioner"
+	annDefaultSC            = "storageclass.kubernetes.io/is-default-class"
+	annBetaDefaultSC        = "storageclass.beta.kubernetes.io/is-default-class"
+	csiMaskDefaultMode      = int32(0444)
+	integrationKeyDevBox    = "devbox"
+	integrationKeyTraining  = "training"
+	integrationKeyInference = "inference"
+	inferenceMetadataPrefix = "inference.scclabs.dev/"
+	kindInferenceDeployment = "InferenceDeployment"
+	labelInferenceRole      = "inference.scclabs.dev/role"
+	inferenceRoleEPP        = "epp"
 )
 
 var defaultTrustedSAPrefixes = []string{
@@ -178,6 +183,184 @@ func isTrainingIntegrationEnabled(cfg *platform.Config, enabledIntegrations map[
 		return false
 	}
 	return true
+}
+
+func isInferenceIntegrationEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
+	if cfg == nil || !cfg.Integrations.Inference {
+		return false
+	}
+	if enabledIntegrations != nil && !enabledIntegrations[integrationKeyInference] {
+		return false
+	}
+	return true
+}
+
+func isInferenceDeploymentOwnedByController(refs []metav1.OwnerReference, allowedController bool) bool {
+	if !allowedController {
+		return false
+	}
+	ref := controllerOwnerRef(refs)
+	return ref != nil && ref.Kind == kindInferenceDeployment && strings.HasPrefix(ref.APIVersion, inferenceMetadataPrefix)
+}
+
+func isDeploymentControllerOwnedReplicaSet(kind, username string, refs []metav1.OwnerReference, allowedController bool) bool {
+	if !allowedController || kind != kindReplicaSet || username != saDeploymentController {
+		return false
+	}
+	ref := controllerOwnerRef(refs)
+	return ref != nil && ref.Kind == kindDeployment
+}
+
+func isInferenceEPPWorkload(
+	env *workloadEnvelope,
+	templates []extractedTemplate,
+	username string,
+	allowedController bool,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) bool {
+	if !isInferenceIntegrationEnabled(cfg, enabledIntegrations) || env == nil || len(templates) != 1 {
+		return false
+	}
+	if env.Metadata.Labels[labelInferenceRole] != inferenceRoleEPP ||
+		templates[0].labels[labelInferenceRole] != inferenceRoleEPP {
+		return false
+	}
+	switch env.Kind {
+	case kindDeployment:
+		return isInferenceDeploymentOwnedByController(env.Metadata.OwnerReferences, allowedController)
+	case kindReplicaSet:
+		return isDeploymentControllerOwnedReplicaSet(env.Kind, username, env.Metadata.OwnerReferences, allowedController)
+	default:
+		return false
+	}
+}
+
+func isInferenceEPPPod(
+	pod *corev1.Pod,
+	username string,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) bool {
+	if !isInferenceIntegrationEnabled(cfg, enabledIntegrations) || pod == nil || username != saRSController {
+		return false
+	}
+	if pod.Labels[labelInferenceRole] != inferenceRoleEPP {
+		return false
+	}
+	ref := controllerOwnerRef(pod.OwnerReferences)
+	return ref != nil && ref.Kind == kindReplicaSet
+}
+
+func validateInferenceEPPPodSpec(spec *corev1.PodSpec, rdmaRequested bool, cfg *platform.Config) error {
+	if rdmaRequested {
+		return denyErr(reasonRDMAPolicy, "Inference EPP workload cannot request %s=true", naming.LabelNetworkRDMA)
+	}
+	if spec == nil {
+		return nil
+	}
+	var rdmaRes corev1.ResourceList
+	if cfg != nil {
+		rdmaRes = cfg.InstanceTypes.RDMA.Resources
+	}
+	if err := rejectOptionalUnauthorizedDevices(spec, rdmaRes); err != nil {
+		return err
+	}
+	bounds, err := podUpperBoundResourcesWithExtra(spec, gpuExtraResources(cfg))
+	if err != nil {
+		return err
+	}
+	if bounds.gpu > 0 || bounds.migGPU > 0 {
+		return denyErr(reasonSecurityGuard, "Inference EPP workload must be CPU-only and cannot request GPU/accelerator resources")
+	}
+	for _, r := range effectiveVendorRules(cfg) {
+		if podSpecRequestsVendorResource(spec, r) {
+			return denyErr(reasonSecurityGuard, "Inference EPP workload must be CPU-only and cannot request %s accelerator resources", r.ResourcePrefix)
+		}
+	}
+	return nil
+}
+
+func rejectInferenceMetadataDiff(metaKind string, cur, old map[string]string, isUpdate bool) error {
+	for k, v := range cur {
+		if !strings.HasPrefix(k, inferenceMetadataPrefix) {
+			continue
+		}
+		if !isUpdate || old == nil {
+			return fmt.Errorf("%s %q is reserved for Inference controllers", metaKind, k)
+		}
+		if ov, ok := old[k]; !ok || ov != v {
+			return fmt.Errorf("%s %q is reserved for Inference controllers", metaKind, k)
+		}
+	}
+	if isUpdate {
+		for k := range old {
+			if strings.HasPrefix(k, inferenceMetadataPrefix) {
+				if _, ok := cur[k]; !ok {
+					return fmt.Errorf("%s %q is reserved for Inference controllers", metaKind, k)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateInferenceWorkloadMetadata(
+	isUpdate bool,
+	env, oldEnv *workloadEnvelope,
+	templates, oldTemplates []extractedTemplate,
+	cronMeta, oldCronMeta *cronJobMetaState,
+	allowedController bool,
+) error {
+	if env == nil || allowedController {
+		return nil
+	}
+	var oldTopLabels, oldTopAnns map[string]string
+	if oldEnv != nil {
+		oldTopLabels = oldEnv.Metadata.Labels
+		oldTopAnns = oldEnv.Metadata.Annotations
+	}
+	if err := rejectInferenceMetadataDiff("label", env.Metadata.Labels, oldTopLabels, isUpdate); err != nil {
+		return err
+	}
+	if err := rejectInferenceMetadataDiff("annotation", env.Metadata.Annotations, oldTopAnns, isUpdate); err != nil {
+		return err
+	}
+	if cronMeta != nil {
+		var oldCronLabels, oldCronAnns map[string]string
+		if oldCronMeta != nil {
+			oldCronLabels = oldCronMeta.labels
+			oldCronAnns = oldCronMeta.annotations
+		}
+		if err := rejectInferenceMetadataDiff("label", cronMeta.labels, oldCronLabels, isUpdate); err != nil {
+			return err
+		}
+		if err := rejectInferenceMetadataDiff("annotation", cronMeta.annotations, oldCronAnns, isUpdate); err != nil {
+			return err
+		}
+	}
+	oldByPath := make(map[string]extractedTemplate, len(oldTemplates))
+	for i := range oldTemplates {
+		oldByPath[oldTemplates[i].path] = oldTemplates[i]
+	}
+	for i := range templates {
+		ot, hasOld := oldByPath[templates[i].path]
+		if templates[i].parentMetaPath != "" {
+			if err := rejectInferenceMetadataDiff("label", templates[i].parentLabels, ot.parentLabels, isUpdate && hasOld); err != nil {
+				return err
+			}
+			if err := rejectInferenceMetadataDiff("annotation", templates[i].parentAnnotations, ot.parentAnnotations, isUpdate && hasOld); err != nil {
+				return err
+			}
+		}
+		if err := rejectInferenceMetadataDiff("label", templates[i].labels, ot.labels, isUpdate && hasOld); err != nil {
+			return err
+		}
+		if err := rejectInferenceMetadataDiff("annotation", templates[i].annotations, ot.annotations, isUpdate && hasOld); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func isTrustedCallerWithPrefixes(username string, customPrefixes []string) bool {

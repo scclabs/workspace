@@ -98,11 +98,11 @@ func TestConsistencyDocsAndChartPlatformConfigParseStrict(t *testing.T) {
 				if !slices.Contains(cfg.Security.ExemptNamespaceSuffixes, "-build") {
 					t.Errorf("CON-10: expected -build in exemptNamespaceSuffixes, got %v", cfg.Security.ExemptNamespaceSuffixes)
 				}
-				if !cfg.Integrations.InferSvc {
-					t.Errorf("expected ecosystem preset to enable integrations.infersvc, got %+v", cfg.Integrations)
+				if !cfg.Integrations.Inference {
+					t.Errorf("expected ecosystem preset to enable integrations.inference, got %+v", cfg.Integrations)
 				}
-				if !slices.Contains(cfg.Security.TrustedControllerNamespaces, "infersvc-system") {
-					t.Errorf("expected ecosystem preset to include infersvc-system in trustedControllerNamespaces, got %v", cfg.Security.TrustedControllerNamespaces)
+				if !slices.Contains(cfg.Security.TrustedControllerNamespaces, "inference-system") {
+					t.Errorf("expected ecosystem preset to include inference-system in trustedControllerNamespaces, got %v", cfg.Security.TrustedControllerNamespaces)
 				}
 			},
 		},

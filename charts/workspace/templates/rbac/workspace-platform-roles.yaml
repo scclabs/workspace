@@ -10,6 +10,8 @@
 {{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
 {{- $exemptNSObj := include "workspace.exemptNamespaceObjectConditionCEL" . }}
 {{- $exemptNSLabelsObj := include "workspace.exemptNamespaceLabelsObjectConditionCEL" . }}
+{{- $inference := eq (include "workspace.integrationEnabled" (dict "name" "inference" "context" .)) "true" }}
+{{- $trustedCtrlNSCEL := include "workspace.trustedControllerNamespacesCEL" . }}
 {{- $rbScopePolicyName := include "workspace.resourceName" (dict "suffix" "platform-rb-scope-policy" "context" $) }}
 {{- $adoptScopePolicyName := include "workspace.resourceName" (dict "suffix" "adopt-scope-policy" "context" $) }}
 # Static RBAC roles and platform scope ValidatingAdmissionPolicies for Tier 1
@@ -196,6 +198,30 @@ spec:
           'system:serviceaccount:kube-system:generic-garbage-collector',
           'system:serviceaccount:kube-system:namespace-controller'
         ])
+  {{- if $inference }}
+  - name: not-inference-epp-rolebinding
+    expression: >-
+      !([{{ $trustedCtrlNSCEL }}].exists(ns, request.userInfo.username.startsWith('system:serviceaccount:' + ns + ':')) &&
+        (request.namespace == '' || !request.userInfo.username.startsWith('system:serviceaccount:' + request.namespace + ':')) &&
+        !request.userInfo.username.startsWith('system:serviceaccount:{{ $accountsNS }}:') &&
+        !request.userInfo.username.startsWith('system:serviceaccount:{{ $managersNS }}:') &&
+        (request.operation == 'DELETE'
+          ? (has(oldObject.metadata.ownerReferences) &&
+             oldObject.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'InferenceDeployment' && o.apiVersion.startsWith('inference.scclabs.dev/')) &&
+             oldObject.roleRef.kind == 'Role')
+          : (has(object.metadata.ownerReferences) &&
+             object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'InferenceDeployment' && o.apiVersion.startsWith('inference.scclabs.dev/')) &&
+             object.roleRef.kind == 'Role' &&
+             object.roleRef.name == object.metadata.name &&
+             has(object.subjects) && size(object.subjects) == 1 &&
+             object.subjects[0].kind == 'ServiceAccount' &&
+             object.subjects[0].name == object.metadata.name &&
+             (!has(object.subjects[0].namespace) || object.subjects[0].namespace == '' || object.subjects[0].namespace == request.namespace) &&
+             (request.operation == 'CREATE' || (
+               has(oldObject.metadata.ownerReferences) &&
+               oldObject.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'InferenceDeployment' && o.apiVersion.startsWith('inference.scclabs.dev/')) &&
+               oldObject.roleRef.kind == 'Role')))))
+  {{- end }}
   validations:
   - expression: >-
       has(namespaceObject.metadata.labels) &&

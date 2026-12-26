@@ -187,7 +187,7 @@ fi
 # 4. Forbidden legacy terms ---------------------------------------------------
 section "4. Forbidden legacy terms in README.md, docs/, charts/, config/"
 
-legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|harbor-allow-insecure-http|adopt-legacy-namespace|tidal-draining|globalEgressAllowNamespaces|ws-shared-|frozen-roleref'
+legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|harbor-allow-insecure-http|adopt-legacy-namespace|tidal-draining|globalEgressAllowNamespaces|ws-shared-|frozen-roleref|infersvc|infer\.scclabs\.dev|InferenceService|ModelRoute|LoRABinding|RolloutChannel'
 if grep -rnE "$legacy_pattern" README.md docs/ charts/ config/ \
   --exclude='implementation-plan.md' >"$tmp_dir/legacy-terms.txt" 2>/dev/null; then
   fail "forbidden legacy term(s) found:"
@@ -256,7 +256,7 @@ section "8. Zero sibling/third-party hardcoding in default helm template render"
 
 if command -v helm >/dev/null 2>&1; then
   helm template workspace charts/workspace --namespace workspace-system --set crd.enabled=false >"$tmp_dir/default-render.yaml"
-  coupling_pattern='imgbuild|observability|obs\.scclabs\.dev|devbox|spiderpool|ipam\.spidernet\.io|ciliumnetworkpolicies|multi-networkpolicies|workspace\.scclabs\.dev/build-for|gateway\.scclabs\.dev/|training\.scclabs\.dev|training-system|infer\.scclabs\.dev|infersvc-system|infersvc'
+  coupling_pattern='imgbuild|observability|obs\.scclabs\.dev|devbox|spiderpool|ipam\.spidernet\.io|ciliumnetworkpolicies|multi-networkpolicies|workspace\.scclabs\.dev/build-for|gateway\.scclabs\.dev/|training\.scclabs\.dev|training-system|inference\.scclabs\.dev|inference-system|inferencedeployments|infer\.scclabs\.dev|infersvc-system|infersvc'
   if grep -niE "$coupling_pattern" "$tmp_dir/default-render.yaml" >"$tmp_dir/coupling-leaks.txt"; then
     fail "default helm template render leaked sibling/third-party hardcoding:"
     head -n 30 "$tmp_dir/coupling-leaks.txt" | sed 's/^/        /' >&2

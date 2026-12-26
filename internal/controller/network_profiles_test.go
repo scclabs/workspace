@@ -131,6 +131,23 @@ func TestDesiredReferenceGrant(t *testing.T) {
 	if gw, _ := from[0].(map[string]any)["namespace"].(string); gw != "gateway-system" {
 		t.Fatalf("from namespace = %q", gw)
 	}
+	to, _, _ := unstructured.NestedSlice(grant.Object, "spec", "to")
+	if len(to) != 1 {
+		t.Fatalf("expected Service-only ReferenceGrant without inference integration, got %v", to)
+	}
+
+	withInference := &platform.Config{
+		Gateway:      cfg.Gateway,
+		Integrations: platform.IntegrationsConfig{GatewayAPI: true, Inference: true},
+	}
+	inferGrant := desiredReferenceGrant("team-a", withInference, ownerLabels(naming.OwnerKindWorkspace))
+	inferTo, _, _ := unstructured.NestedSlice(inferGrant.Object, "spec", "to")
+	if len(inferTo) != 2 {
+		t.Fatalf("expected Service + InferencePool in ReferenceGrant with inference integration, got %v", inferTo)
+	}
+	if poolKind, _ := inferTo[1].(map[string]any)["kind"].(string); poolKind != "InferencePool" {
+		t.Fatalf("expected second target kind InferencePool, got %v", inferTo[1])
+	}
 
 	disabled := &platform.Config{
 		Gateway:      cfg.Gateway,

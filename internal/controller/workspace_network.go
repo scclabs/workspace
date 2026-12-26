@@ -205,9 +205,7 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 ) (bool, error) {
 	labels := r.workspaceLabels(ws)
 	tightenOnly := ws.Spec.AdoptExistingNamespace
-	agentScopedKubeAPI := ws.EffectiveAgentAccessMode() != v1.AgentAccessModeDisabled &&
-		mode != v1.EgressModeDenyAll &&
-		!effectiveAllowKubeAPIServer(netSpec, cfg)
+	agentScopedKubeAPI := r.shouldProjectScopedKubeAPIPolicy(ws, netSpec, mode, cfg)
 
 	if applyNative {
 		np := buildNetworkPolicy(netSpec, cfg, ns, labels, ws.Name, tightenOnly, profileCIDRs...)
@@ -302,6 +300,21 @@ func (r *WorkspaceReconciler) applyNetworkPolicies(
 		return false, fmt.Errorf("delete MultiNetworkPolicy: %w", err)
 	}
 	return false, nil
+}
+
+func (r *WorkspaceReconciler) shouldProjectScopedKubeAPIPolicy(
+	ws *v1.Workspace,
+	netSpec v1.WorkspaceNetworkSpec,
+	mode v1.EgressMode,
+	cfg *platform.Config,
+) bool {
+	if mode == v1.EgressModeDenyAll || effectiveAllowKubeAPIServer(netSpec, cfg) {
+		return false
+	}
+	if ws.EffectiveAgentAccessMode() != v1.AgentAccessModeDisabled {
+		return true
+	}
+	return r.integrationEnabled("inference") && cfg != nil && cfg.Integrations.Inference
 }
 
 func (r *WorkspaceReconciler) setNetworkStageCondition(
