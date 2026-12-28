@@ -82,32 +82,38 @@ func TestDeepReviewHardening_VAPsRBACNetworkPolicyAndConfigMap(t *testing.T) {
 		}
 	}
 
-	crdVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-crd-workload-policy")
-	if crdVAP == nil {
-		t.Fatal("expected crd-workload-policy")
+	// Schema-agnostic Kueue IR enforcement: crd-workload-policy is retired and replaced
+	// by kueue-workload-policy on kueue.x-k8s.io/Workload alongside core job-helper-policy.
+	if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-crd-workload-policy") != nil {
+		t.Fatal("legacy crd-workload-policy must not be rendered")
 	}
-	crdRaw, _ := crdVAP.MarshalJSON()
-	crdStr := string(crdRaw)
+	kwVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-kueue-workload-policy")
+	if kwVAP == nil {
+		t.Fatal("expected kueue-workload-policy")
+	}
+	kwRaw, _ := kwVAP.MarshalJSON()
+	kwStr := string(kwRaw)
 	for _, want := range []string{
-		"isProtectedWorkload",
-		"kueue.x-k8s.io/pod-suspending-parent",
-		"leaderworkerset.x-k8s.io/leaderworkerset",
-		"dyn(object).spec.template",
+		"kueue.x-k8s.io",
+		"WorkloadPriorityClass",
+		"workspace.scclabs.dev/",
+		"security.workspace.scclabs.dev/",
 		"workspace.scclabs.dev/queue-class",
+		"kueue.x-k8s.io/podset",
 	} {
-		if !strings.Contains(crdStr, want) {
-			t.Errorf("crd-workload-policy missing %q", want)
+		if !strings.Contains(kwStr, want) {
+			t.Errorf("kueue-workload-policy missing %q", want)
 		}
 	}
 
-	// M-02 on workload-queue-policy (Sandbox spec.template).
+	// Core batch/v1 workload-queue-policy enforces Job/CronJob priorityClassName alignment.
 	wqVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy")
 	if wqVAP == nil {
 		t.Fatal("expected workload-queue-policy")
 	}
 	wqRaw, _ := wqVAP.MarshalJSON()
 	if !strings.Contains(string(wqRaw), "dyn(object).spec.template.spec.priorityClassName") {
-		t.Error("workload-queue-policy missing Sandbox spec.template priorityClassName extraction")
+		t.Error("workload-queue-policy missing Job spec.template priorityClassName extraction")
 	}
 
 	// H-02 / H-03 on agent-guard-policy.
@@ -143,22 +149,20 @@ func TestDeepReviewHardening_VAPsRBACNetworkPolicyAndConfigMap(t *testing.T) {
 		}
 	}
 
-	// M-01 on devbox-hardening-policy.
-	dbVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy")
-	if dbVAP == nil {
-		t.Fatal("expected devbox-hardening-policy")
+	// DevBox hardening is enforced directly on Pods in tenant-policy + pod-hardening-policy
+	// (legacy devbox-hardening-policy is retired).
+	if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy") != nil {
+		t.Fatal("legacy devbox-hardening-policy must not be rendered")
 	}
-	dbRaw, _ := dbVAP.MarshalJSON()
-	dbStr := string(dbRaw)
 	for _, want := range []string{
-		"!has(dyn(object).spec)",
-		"quantity(string(v.emptyDir.sizeLimit)).isGreaterThan(quantity('0'))",
-		"size(dyn(object.spec).securityContext.capabilities.add) == 0",
-		"size(dyn(object.spec).podSecurityContext.sysctls) == 0",
-		"NVIDIA_VISIBLE_DEVICES",
+		"isDevBoxPod",
+		"devBoxOwnerName",
+		"net.ipv4.ping_group_range",
+		"NET_BIND_SERVICE",
+		"kueue-admitted",
 	} {
-		if !strings.Contains(dbStr, want) {
-			t.Errorf("devbox-hardening-policy missing %q", want)
+		if !strings.Contains(tenantStr, want) {
+			t.Errorf("tenant-policy missing DevBox/Kueue Pod-layer guard %q", want)
 		}
 	}
 

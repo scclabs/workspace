@@ -24,14 +24,20 @@ the value already rendered as a single-quoted CEL string literal.
 {{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $sectionNamesCEL := include "workspace.httprouteSectionNamesCEL" . }}
+{{- $blockedSecretsCEL := include "workspace.blockedPodSecretNamesCEL" . }}
+{{- $reservedSecretPrefixesCEL := include "workspace.reservedSecretPrefixesCEL" . }}
+{{- $reservedSecretSuffixesCEL := include "workspace.reservedSecretSuffixesCEL" . }}
+{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
-Prevents cross-tenant HTTPRoute/GRPCRoute hostname hijacking and Gateway
-attachment: tenant routes must use hostnames matching *.<namespace>.<ingress.domain>
-or <single-dns-label>.<namespace>.<ingress.domain> and may only parentRef the
-platform Gateway. Trusted platform controllers (manager SA and enabled integration
-SAs in admissionPolicy.trustedServiceAccountPrefixes, e.g. devbox-system) remain
-exempt so controller-managed routes can publish their own naming scheme. Gated by
+Prevents cross-tenant HTTPRoute/GRPCRoute hostname hijacking, unauthorized
+Gateway attachment, and reserved-Secret auth annotation confused-deputy refs:
+tenant routes must use hostnames matching *.<namespace>.<ingress.domain> or
+<single-dns-label>.<namespace>.<ingress.domain> and may only parentRef the
+platform Gateway. When integrations.devbox.enabled=true, devbox-system routes
+may use their single-label <port>-<devbox>-<namespace>-<hash>.<domain> naming
+scheme while remaining bound to the platform Gateway and blocked from citing
+reserved platform Secrets in auth.scclabs.dev/secret. Gated by
 integrations.gatewayAPI.enabled and fails rendering if platform.config.gateway.{name,namespace}
 or platform.config.ingress.domain are omitted (S10).
 */}}
@@ -70,12 +76,20 @@ spec:
     expression: "!(request.userInfo.username in [{{ $adminUsersCEL }}])"
   {{- end }}
   variables:
+  {{- if $devbox }}
+  - name: isDevBoxController
+    expression: "request.userInfo.username.startsWith('system:serviceaccount:devbox-system:')"
+  {{- end }}
   - name: hostnames
     expression: "has(dyn(object.spec).hostnames) ? dyn(object.spec).hostnames : []"
   - name: parentRefs
     expression: "has(dyn(object.spec).parentRefs) ? dyn(object.spec).parentRefs : []"
   - name: tenantSuffix
     expression: "'.' + request.namespace + '.' + {{ $domainCEL }}"
+  - name: domainSuffix
+    expression: "'.' + {{ $domainCEL }}"
+  - name: authSecret
+    expression: "has(object.metadata.annotations) ? object.metadata.annotations[?'auth.scclabs.dev/secret'].orValue('') : ''"
   validations:
   # An HTTPRoute without hostnames matches every hostname and would shadow other
   # tenants, so hostnames are mandatory for tenant routes.
@@ -88,7 +102,15 @@ spec:
         (h.endsWith(variables.tenantSuffix) &&
          h.size() > variables.tenantSuffix.size() &&
          !h.substring(0, h.size() - variables.tenantSuffix.size()).contains('.') &&
-         h.substring(0, h.size() - variables.tenantSuffix.size()).matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')))
+         h.substring(0, h.size() - variables.tenantSuffix.size()).matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))
+        {{- if $devbox }} ||
+        (variables.isDevBoxController &&
+         h.endsWith(variables.domainSuffix) &&
+         h.size() > variables.domainSuffix.size() &&
+         !h.substring(0, h.size() - variables.domainSuffix.size()).contains('.') &&
+         h.substring(0, h.size() - variables.domainSuffix.size()).contains('-' + request.namespace + '-') &&
+         h.substring(0, h.size() - variables.domainSuffix.size()).matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'))
+        {{- end }})
     message: "HTTPRoute spec.hostnames must match *.<namespace>.{{ $domain }} or <label>.<namespace>.{{ $domain }}"
     reason: Forbidden
   # parentRefs must name the platform Gateway explicitly so tenants cannot attach
@@ -104,6 +126,16 @@ spec:
         has(p.sectionName) && p.sectionName in [{{ $sectionNamesCEL }}]
         {{- end }})
     message: "HTTPRoute spec.parentRefs must reference the platform Gateway {{ $gwNS }}/{{ $gwName }} by name and namespace{{- if $sectionNamesCEL }} with an allowlisted sectionName{{- end }}"
+    reason: Forbidden
+  # Prevent confused-deputy referencing of reserved/platform Secrets via route auth annotations.
+  - expression: >-
+      variables.authSecret == '' ||
+      (!(variables.authSecret in [{{ $blockedSecretsCEL }}]) &&
+       ![{{ $reservedSecretSuffixesCEL }}].exists(s, variables.authSecret.endsWith(s))
+       {{- if $reservedSecretPrefixesCEL }} &&
+       ![{{ $reservedSecretPrefixesCEL }}].exists(p, variables.authSecret.startsWith(p))
+       {{- end }})
+    message: "HTTPRoute auth.scclabs.dev/secret annotation cannot reference reserved or platform Secrets"
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "httproute-policy-binding" "legacySuffix" "httproute-policy-legacy-binding" "actions" $tenantActions) }}

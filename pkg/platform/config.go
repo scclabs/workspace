@@ -1543,6 +1543,9 @@ func applyBaseDefaults(c *Config) {
 	}
 	if c.Security.TrustedControllerNamespaces == nil {
 		c.Security.TrustedControllerNamespaces = DefaultTrustedControllerNamespaces()
+		if c.Integrations.DevBox {
+			c.Security.TrustedControllerNamespaces = append(c.Security.TrustedControllerNamespaces, "devbox-system")
+		}
 	}
 }
 

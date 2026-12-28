@@ -250,9 +250,11 @@ type PodMutator struct {
 	// SecretCacheEnabled indicates CatalogReader has RBAC and informer caching for managed Secrets.
 	SecretCacheEnabled bool
 
-	pvcCache   pvcMaskCache
-	rdmaCache  rdmaOwnerCache
-	ownerCache ownerVerifyCache
+	pvcCache    pvcMaskCache
+	rdmaCache   rdmaOwnerCache
+	ownerCache  ownerVerifyCache
+	kueueCache  kueueWorkloadCache
+	flavorCache resourceFlavorCache
 }
 
 func (m *PodMutator) catalogReader() client.Reader {
@@ -278,6 +280,80 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	resp, reason := m.handle(ctx, req)
 	observeAdmission(webhookNamePod, resp, reason)
 	return resp
+}
+
+type podCallerContext struct {
+	trusted                 bool
+	allowedController       bool
+	devBoxRef               *metav1.OwnerReference
+	devBoxOwned             bool
+	isDevBoxPod             bool
+	devBoxOwnerName         string
+	allowOverlayShmEmptyDir bool
+}
+
+func (m *PodMutator) resolvePodCallerContext(pod *corev1.Pod, username, nsName string, cfg *platform.Config) podCallerContext {
+	devBoxRef := devBoxControllerOwnerRef(pod.OwnerReferences, cfg, m.EnabledIntegrations)
+	devBoxOwned := devBoxRef != nil
+	isDevBoxPod := devBoxOwned && isDevBoxCaller(username)
+	devBoxOwnerName := ""
+	if isDevBoxPod {
+		devBoxOwnerName = devBoxRef.Name
+	}
+	return podCallerContext{
+		trusted:                 isTrustedCallerForConfig(username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) || isVerifiedPlatformServingPod(pod, username),
+		allowedController:       isAllowedControllerCaller(username, nsName, m.IdentityNamespaces, cfg),
+		devBoxRef:               devBoxRef,
+		devBoxOwned:             devBoxOwned,
+		isDevBoxPod:             isDevBoxPod,
+		devBoxOwnerName:         devBoxOwnerName,
+		allowOverlayShmEmptyDir: isDevBoxPod && cfg != nil && cfg.Integrations.OverlayNRI && podHasOverlayShmAnnotation(pod),
+	}
+}
+
+func stampKueueAdmittedAnnotation(pod *corev1.Pod, info *kueueAdmittedWorkloadInfo) bool {
+	if info == nil {
+		return false
+	}
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	if pod.Annotations[naming.AnnotationKueueAdmitted] == valueTrue {
+		return false
+	}
+	pod.Annotations[naming.AnnotationKueueAdmitted] = valueTrue
+	return true
+}
+
+func (m *PodMutator) validatePodCreate(
+	ctx context.Context,
+	pod *corev1.Pod,
+	nsName, username string,
+	nsInfo *admissionNamespaceInfo,
+	pctx *podCallerContext,
+	cfg *platform.Config,
+) (*kueueAdmittedWorkloadInfo, string, string) {
+	var kueueAdmittedInfo *kueueAdmittedWorkloadInfo
+	if !pctx.trusted && !pctx.isDevBoxPod && pctx.allowedController && m.KueueEnabled && nsInfo.queueManaged {
+		var kErr error
+		kueueAdmittedInfo, kErr = m.verifyKueueAdmittedParent(ctx, pod, nsName, nsInfo, username, cfg)
+		if kErr != nil {
+			return nil, kErr.Error(), denyReason(kErr, reasonQueuePolicy)
+		}
+	}
+	if denyMsg, reason := validateIncomingPod(
+		pod, username, nsName, pctx.trusted, pctx.allowedController, m.KueueEnabled,
+		nsInfo.allowedPriorityClasses, pctx.devBoxOwnerName, pctx.allowOverlayShmEmptyDir, kueueAdmittedInfo,
+		cfg, m.EnabledIntegrations,
+	); denyMsg != "" {
+		return nil, denyMsg, reason
+	}
+	if !pctx.trusted {
+		if err := m.validateNonTrustedPodRefs(ctx, pod, nsName, username, pctx.allowedController, pctx.devBoxOwnerName, cfg); err != nil {
+			return nil, err.Error(), reasonSecurityGuard
+		}
+	}
+	return kueueAdmittedInfo, "", ""
 }
 
 func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admission.Response, string) {
@@ -306,16 +382,14 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("namespace is not a managed workspace workload namespace"), reasonNotManaged
 	}
 
-	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) ||
-		isVerifiedPlatformServingPod(pod, req.UserInfo.Username)
-	allowedController := isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg)
+	pctx := m.resolvePodCallerContext(pod, req.UserInfo.Username, nsName, cfg)
 
 	if req.Operation == admissionv1.Update && req.SubResource == "ephemeralcontainers" {
-		return m.handleEphemeralContainersUpdate(ctx, req, pod, nsName, nsInfo, trusted, cfg)
+		return m.handleEphemeralContainersUpdate(ctx, req, pod, nsName, nsInfo, pctx.trusted, cfg)
 	}
 
 	if helperKey, ok := helperRoleLabelKey(pod.Labels, cfg, m.EnabledIntegrations); ok {
-		if !isJobOwnedHelperPod(pod.OwnerReferences, req.UserInfo.Username) && !trusted {
+		if !isJobOwnedHelperPod(pod.OwnerReferences, req.UserInfo.Username) && !pctx.trusted {
 			return admission.Denied(fmt.Sprintf(
 				"label %s=%s is reserved for platform controllers",
 				helperKey, workloadRoleHelper,
@@ -324,18 +398,17 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
 	}
 
-	if denyMsg, reason := validateIncomingPod(pod, req.UserInfo.Username, nsName, trusted, allowedController, m.KueueEnabled, nsInfo.allowedPriorityClasses, cfg, m.EnabledIntegrations); denyMsg != "" {
-		return admission.Denied(denyMsg), reason
-	}
-	if !trusted {
-		if err := m.validateNonTrustedPodRefs(ctx, pod, nsName, req.UserInfo.Username, allowedController, cfg); err != nil {
-			return admission.Denied(err.Error()), reasonSecurityGuard
-		}
+	kueueAdmittedInfo, denyMsg, denyRes := m.validatePodCreate(ctx, pod, nsName, req.UserInfo.Username, nsInfo, &pctx, cfg)
+	if denyMsg != "" {
+		return admission.Denied(denyMsg), denyRes
 	}
 
 	origSnap := snapshotPod(pod)
-	changed := applyTenantPodBaseline(pod, trusted, cfg, m.EnabledIntegrations)
-	agentRunner, agentChanged, agentDeny := applyPodAgentAccessLabels(req, pod, nsName, nsInfo, trusted)
+	changed := applyTenantPodBaseline(pod, pctx.trusted, pctx.isDevBoxPod, cfg, m.EnabledIntegrations)
+	if stampKueueAdmittedAnnotation(pod, kueueAdmittedInfo) {
+		changed = true
+	}
+	agentRunner, agentChanged, agentDeny := applyPodAgentAccessLabels(req, pod, nsName, nsInfo, pctx.trusted, pctx.isDevBoxPod)
 	if agentDeny != "" {
 		return admission.Denied(agentDeny), reasonSecurityGuard
 	}
@@ -347,14 +420,12 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		changed = true
 	}
 
-	devBoxRef := devBoxControllerOwnerRef(pod.OwnerReferences, cfg, m.EnabledIntegrations)
-	devBoxOwned := devBoxRef != nil
-	if devBoxOwned && m.inheritDevBoxParentMetadata(ctx, pod, nsName, devBoxRef, nsInfo.queueManaged) {
+	if pctx.devBoxOwned && m.inheritDevBoxParentMetadata(ctx, pod, nsName, pctx.devBoxRef, nsInfo.queueManaged) {
 		changed = true
 	}
 
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
-	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, req.UserInfo.Username, trusted, isKueueCaller, devBoxOwned, agentRunner, cfg)
+	qChanged, qErr := m.applyPodQueueAlignment(ctx, pod, nsInfo, req.UserInfo.Username, pctx.trusted, isKueueCaller, pctx.devBoxOwned, agentRunner, kueueAdmittedInfo, cfg)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonQueuePolicy)
 	}
@@ -376,11 +447,11 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 	if eppErr != nil {
 		return admission.Denied(eppErr.Error()), denyReason(eppErr, reasonSecurityGuard)
 	}
-	itName := resolvePodInstanceTypeName(pod, defaultIT, trusted, &changed)
+	itName := resolvePodInstanceTypeName(pod, defaultIT, pctx.trusted, &changed)
 	if itName == "" {
-		return m.handlePodWithoutInstanceType(ctx, req, nsInfo, cfg, &origSnap, pod, rdmaRequested, trusted, inferenceEPP, changed)
+		return m.handlePodWithoutInstanceType(ctx, req, nsInfo, cfg, &origSnap, pod, rdmaRequested, pctx.trusted, inferenceEPP, pctx.allowOverlayShmEmptyDir, changed)
 	}
-	return m.handlePodWithInstanceType(ctx, cfg, &origSnap, pod, itName, rdmaRequested, trusted, changed)
+	return m.handlePodWithInstanceType(ctx, cfg, &origSnap, pod, itName, rdmaRequested, pctx.trusted, pctx.allowOverlayShmEmptyDir, changed)
 }
 
 func (m *PodMutator) validateNonTrustedPodRefs(
@@ -388,6 +459,7 @@ func (m *PodMutator) validateNonTrustedPodRefs(
 	pod *corev1.Pod,
 	nsName, username string,
 	allowedController bool,
+	devBoxOwnerName string,
 	cfg *platform.Config,
 ) error {
 	if !allowedController {
@@ -403,7 +475,7 @@ func (m *PodMutator) validateNonTrustedPodRefs(
 			}
 		}
 	}
-	if err := validatePodSecretAndEnvRefs(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, &pod.Spec, cfg); err != nil {
+	if err := validatePodSecretAndEnvRefsWithDevBox(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, &pod.Spec, cfg, devBoxOwnerName); err != nil {
 		return err
 	}
 	return m.verifyPodControllerOwner(ctx, nsName, username, pod.OwnerReferences, cfg)
@@ -440,6 +512,7 @@ func (m *PodMutator) handlePodWithInstanceType(
 	itName string,
 	rdmaRequested bool,
 	trusted bool,
+	allowOverlayShmEmptyDir bool,
 	changed bool,
 ) (admission.Response, string) {
 	it, itErr := fetchAndValidateInstanceType(ctx, m.catalogReader(), itName, rdmaRequested, cfg)
@@ -462,6 +535,11 @@ func (m *PodMutator) handlePodWithInstanceType(
 	}
 	if cfg != nil && cfg.Integrations.OverlayNRI && backfillOverlayShmSizeLimits(pod) {
 		changed = true
+	}
+	if allowOverlayShmEmptyDir {
+		if err := validateMemoryEmptyDirSizeLimits(pod.Spec.Volumes); err != nil {
+			return admission.Denied(err.Error()), reasonSecurityGuard
+		}
 	}
 	if !trusted {
 		allowMIG := pod.Annotations[naming.AnnotationMIGGranted] == valueTrue
@@ -721,8 +799,9 @@ func applyPodAgentAccessLabels(
 	nsName string,
 	nsInfo *admissionNamespaceInfo,
 	trusted bool,
+	isDevBoxPod bool,
 ) (agentRunner, changed bool, denyMsg string) {
-	if trusted && naming.IsManagedAgentSAName(pod.Spec.ServiceAccountName) {
+	if (trusted || isDevBoxPod) && naming.IsManagedAgentSAName(pod.Spec.ServiceAccountName) {
 		if nsInfo.hasWorkspaceCR && !agentSAAllowedForMode(pod.Spec.ServiceAccountName, nsInfo.agentAccessMode) {
 			return false, false, fmt.Sprintf(
 				"ServiceAccount %q is not permitted under Workspace agentAccess.mode=%q",
@@ -738,7 +817,7 @@ func applyPodAgentAccessLabels(
 		}
 		return false, changed, ""
 	}
-	agentRunner = !trusted && isAgentRunnerCaller(req.UserInfo.Username, nsName)
+	agentRunner = !trusted && !isDevBoxPod && isAgentRunnerCaller(req.UserInfo.Username, nsName)
 	if agentRunner && req.Operation == admissionv1.Create {
 		if callerPod := callerPodNameFromUserExtra(req.UserInfo.Extra); callerPod != "" && pod.Labels[naming.LabelAgentOwnerPod] != callerPod {
 			if pod.Labels == nil {
@@ -766,6 +845,111 @@ func isVerifiedPlatformServingPod(pod *corev1.Pod, username string) bool {
 	}
 }
 
+func hasControllerParentOwner(
+	refs []metav1.OwnerReference,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) bool {
+	ref := controllerOwnerRef(refs)
+	if ref == nil {
+		return false
+	}
+	return devBoxControllerOwnerRef(refs, cfg, enabledIntegrations) == nil
+}
+
+func podHasOverlayShmAnnotation(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for k := range pod.Annotations {
+		if strings.HasPrefix(k, overlayShmSizePercentAnnotPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateMemoryEmptyDirSizeLimits(volumes []corev1.Volume) error {
+	for i := range volumes {
+		v := &volumes[i]
+		if v.EmptyDir != nil && v.EmptyDir.Medium == corev1.StorageMediumMemory {
+			if v.EmptyDir.SizeLimit == nil || v.EmptyDir.SizeLimit.Sign() <= 0 {
+				return fmt.Errorf("volume %q: emptyDir with medium=Memory must specify a positive sizeLimit", v.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func validateIncomingPodKueueMetadata(
+	pod *corev1.Pod,
+	isKueue, allowedController, hasParent bool,
+) (string, string) {
+	if isKueue {
+		return "", ""
+	}
+	if managedVal, hasManaged := pod.Labels[labelKueueManaged]; hasManaged &&
+		(managedVal != valueTrue || !hasKueueSchedulingGate(pod.Spec.SchedulingGates)) {
+		return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
+	}
+	if allowedController && hasParent {
+		return "", ""
+	}
+	for _, k := range []string{labelKueueWorkload, labelKueuePodSet, labelKueueClusterQueueName} {
+		if _, has := pod.Labels[k]; has {
+			return fmt.Sprintf("label %q is reserved for Kueue controllers", k), reasonKueueTamper
+		}
+	}
+	if _, hasAnnWL := pod.Annotations[labelKueueWorkload]; hasAnnWL {
+		return fmt.Sprintf("annotation %q is reserved for Kueue controllers", labelKueueWorkload), reasonKueueTamper
+	}
+	if _, hasQC := pod.Labels[naming.LabelQueueClass]; hasQC {
+		return fmt.Sprintf("label %q is reserved for platform controllers", naming.LabelQueueClass), reasonSecurityGuard
+	}
+	return "", ""
+}
+
+func validateIncomingPodProtectedMetadata(
+	pod *corev1.Pod,
+	inferenceEPP, isDevBoxPod bool,
+	cfg *platform.Config,
+) (string, string) {
+	for k, v := range pod.Labels {
+		if k == naming.LabelWorkloadRole || strings.HasPrefix(k, "security.workspace.scclabs.dev/") {
+			if (inferenceEPP || (isDevBoxPod && naming.IsManagedAgentSAName(pod.Spec.ServiceAccountName))) &&
+				k == naming.LabelAgentKubeAPIAccess && v == valueTrue {
+				continue
+			}
+			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
+		}
+		if isCNIOrCoreProtectedPrefix(k, cfg) ||
+			(strings.HasPrefix(k, devBoxMetadataPrefix) && !isDevBoxPod) ||
+			matchesConfiguredProtectedPrefixes(k, cfg) {
+			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
+		}
+		if isGatewayProtectedKey(k, cfg) {
+			return fmt.Sprintf("label %q is reserved for platform gateway controllers", k), reasonSecurityGuard
+		}
+	}
+	for k, v := range pod.Annotations {
+		if isConfiguredForbiddenCNIKey(k, cfg) {
+			return fmt.Sprintf("annotation %q is forbidden in Workspace namespaces", k), reasonSecurityGuard
+		}
+		if (strings.HasPrefix(k, devBoxMetadataPrefix) && !isDevBoxPod) ||
+			matchesConfiguredProtectedPrefixes(k, cfg) {
+			return fmt.Sprintf("annotation %q is reserved for platform controllers", k), reasonSecurityGuard
+		}
+		if isGatewayProtectedKey(k, cfg) {
+			return fmt.Sprintf("annotation %q is reserved for platform gateway controllers", k), reasonSecurityGuard
+		}
+		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
+			strings.EqualFold(strings.TrimSpace(v), "unconfined") {
+			return fmt.Sprintf("annotation %q=unconfined is forbidden in Workspace namespaces", k), reasonSecurityGuard
+		}
+	}
+	return "", ""
+}
+
 func validateIncomingPod(
 	pod *corev1.Pod,
 	username string,
@@ -774,6 +958,9 @@ func validateIncomingPod(
 	allowedController bool,
 	kueueEnabled bool,
 	allowedPrios []string,
+	devBoxOwnerName string,
+	allowOverlayShmEmptyDir bool,
+	kueueAdmittedInfo *kueueAdmittedWorkloadInfo,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) (string, string) {
@@ -781,64 +968,25 @@ func validateIncomingPod(
 		return "", ""
 	}
 	isKueue := strings.HasPrefix(username, "system:serviceaccount:kueue-system:")
-	if !isKueue {
-		if managedVal, hasManaged := pod.Labels[labelKueueManaged]; hasManaged &&
-			(managedVal != valueTrue || !hasKueueSchedulingGate(pod.Spec.SchedulingGates)) {
-			return fmt.Sprintf("label %s cannot be set without Kueue admission schedulingGates", labelKueueManaged), reasonKueueTamper
-		}
-		if !allowedController || !hasParentWorkloadOwner(pod.OwnerReferences) {
-			if _, hasWL := pod.Labels[labelKueueWorkload]; hasWL {
-				return fmt.Sprintf("label %q is reserved for Kueue controllers", labelKueueWorkload), reasonKueueTamper
-			}
-			if _, hasQC := pod.Labels[naming.LabelQueueClass]; hasQC {
-				return fmt.Sprintf("label %q is reserved for platform controllers", naming.LabelQueueClass), reasonSecurityGuard
-			}
-		}
+	isDevBoxPod := devBoxOwnerName != ""
+	hasParent := hasControllerParentOwner(pod.OwnerReferences, cfg, enabledIntegrations)
+	if denyMsg, reason := validateIncomingPodKueueMetadata(pod, isKueue, allowedController, hasParent); denyMsg != "" {
+		return denyMsg, reason
 	}
 	inferenceEPP := isInferenceEPPPod(pod, username, cfg, enabledIntegrations)
-	for k, v := range pod.Labels {
-		if k == naming.LabelWorkloadRole || strings.HasPrefix(k, "security.workspace.scclabs.dev/") {
-			if inferenceEPP && k == naming.LabelAgentKubeAPIAccess && v == valueTrue {
-				continue
-			}
-			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
-		}
-		if isCNIOrCoreProtectedPrefix(k, cfg) {
-			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
-		}
-		if strings.HasPrefix(k, devBoxMetadataPrefix) {
-			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
-		}
-		if isGatewayProtectedKey(k, cfg) {
-			return fmt.Sprintf("label %q is reserved for platform gateway controllers", k), reasonSecurityGuard
-		}
-		if matchesConfiguredProtectedPrefixes(k, cfg) {
-			return fmt.Sprintf("label %q is reserved for platform controllers", k), reasonSecurityGuard
-		}
-	}
-	for k, v := range pod.Annotations {
-		if isConfiguredForbiddenCNIKey(k, cfg) {
-			return fmt.Sprintf("annotation %q is forbidden in Workspace namespaces", k), reasonSecurityGuard
-		}
-		if strings.HasPrefix(k, devBoxMetadataPrefix) {
-			return fmt.Sprintf("annotation %q is reserved for platform controllers", k), reasonSecurityGuard
-		}
-		if isGatewayProtectedKey(k, cfg) {
-			return fmt.Sprintf("annotation %q is reserved for platform gateway controllers", k), reasonSecurityGuard
-		}
-		if matchesConfiguredProtectedPrefixes(k, cfg) {
-			return fmt.Sprintf("annotation %q is reserved for platform controllers", k), reasonSecurityGuard
-		}
-		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
-			strings.EqualFold(strings.TrimSpace(v), "unconfined") {
-			return fmt.Sprintf("annotation %q=unconfined is forbidden in Workspace namespaces", k), reasonSecurityGuard
-		}
+	if denyMsg, reason := validateIncomingPodProtectedMetadata(pod, inferenceEPP, isDevBoxPod, cfg); denyMsg != "" {
+		return denyMsg, reason
 	}
 	opts := tenantPodValidateOpts{
-		kueueEnabled:           kueueEnabled,
-		allowPoolTolerations:   kueueEnabled && (isKueue || podHasKueueSuspendedParent(pod, username, cfg, enabledIntegrations)),
-		allowedPriorityClasses: allowedPrios,
-		isAgentRunner:          isAgentRunnerCaller(username, namespace),
+		kueueEnabled:            kueueEnabled,
+		allowPoolTolerations:    kueueEnabled && isKueue,
+		allowedPriorityClasses:  allowedPrios,
+		isAgentRunner:           !isDevBoxPod && isAgentRunnerCaller(username, namespace),
+		devBoxOwnerName:         devBoxOwnerName,
+		allowOverlayShmEmptyDir: allowOverlayShmEmptyDir,
+	}
+	if kueueAdmittedInfo != nil {
+		opts.existingPoolTols = kueueAdmittedInfo.poolTolerations
 	}
 	if err := validateTenantPodTemplateSpec(&pod.Spec, opts, cfg); err != nil {
 		return err.Error(), reasonSecurityGuard
@@ -855,18 +1003,20 @@ func hasKueueSchedulingGate(gates []corev1.PodSchedulingGate) bool {
 	return false
 }
 
-func applyTenantPodBaseline(pod *corev1.Pod, trusted bool, cfg *platform.Config, enabledIntegrations map[string]bool) bool {
+func applyTenantPodBaseline(pod *corev1.Pod, trusted, isDevBoxPod bool, cfg *platform.Config, enabledIntegrations map[string]bool) bool {
 	if trusted {
 		return false
 	}
 	cniChanged := stripProtectedCNIAnnotations(pod.Annotations, cfg)
 	platformChanged := false
-	if cfg != nil && cfg.Integrations.OverlayNRI {
-		platformChanged = stripAnnotationPrefixes(pod.Annotations, overlayNRIAnnotationPrefix)
-	}
-	if isDevBoxEnabled(cfg, enabledIntegrations) {
-		if stripAnnotationPrefixes(pod.Annotations, dockerNRIAnnotationPrefix, resviewNRIAnnotationPrefix) {
-			platformChanged = true
+	if !isDevBoxPod {
+		if cfg != nil && cfg.Integrations.OverlayNRI {
+			platformChanged = stripAnnotationPrefixes(pod.Annotations, overlayNRIAnnotationPrefix)
+		}
+		if isDevBoxEnabled(cfg, enabledIntegrations) {
+			if stripAnnotationPrefixes(pod.Annotations, dockerNRIAnnotationPrefix, resviewNRIAnnotationPrefix) {
+				platformChanged = true
+			}
 		}
 	}
 	secChanged := ensurePodSecurityDefaults(pod)
@@ -897,6 +1047,7 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	rdmaRequested bool,
 	trusted bool,
 	inferenceEPP bool,
+	allowOverlayShmEmptyDir bool,
 	changed bool,
 ) (admission.Response, string) {
 	extraGPUs := gpuExtraResources(cfg)
@@ -930,6 +1081,11 @@ func (m *PodMutator) handlePodWithoutInstanceType(
 	}
 	if cfg != nil && cfg.Integrations.OverlayNRI && backfillOverlayShmSizeLimits(pod) {
 		optChanged = true
+	}
+	if allowOverlayShmEmptyDir {
+		if err := validateMemoryEmptyDirSizeLimits(pod.Spec.Volumes); err != nil {
+			return admission.Denied(err.Error()), reasonSecurityGuard
+		}
 	}
 	if !trusted {
 		if err := validateFinalRuntimeClass(&pod.Spec, false, cfg, extraGPUs...); err != nil {
@@ -1203,6 +1359,9 @@ func (m *PodMutator) verifyPodControllerOwner(
 ) error {
 	ref := controllerOwnerRef(refs)
 	if ref == nil {
+		return nil
+	}
+	if devBoxControllerOwnerRef(refs, cfg, m.EnabledIntegrations) != nil && isDevBoxCaller(username) {
 		return nil
 	}
 	if !isAllowedControllerCaller(username, namespace, m.IdentityNamespaces, cfg) {
@@ -2601,16 +2760,20 @@ func (m *PodMutator) applyPodQueueAlignment(
 	isKueueCaller bool,
 	devBoxOwned bool,
 	agentRunner bool,
+	kueueAdmittedInfo *kueueAdmittedWorkloadInfo,
 	cfg *platform.Config,
 ) (bool, error) {
 	if !m.KueueEnabled || !nsInfo.queueManaged {
 		return false, nil
 	}
-	hasSuspendedParent := podHasKueueSuspendedParent(mutated, username, cfg, m.EnabledIntegrations)
+	hasSuspendedParent := kueueAdmittedInfo != nil || (trusted && podHasKueueSuspendedParent(mutated, username, cfg, m.EnabledIntegrations))
 	queueGoverned := !trusted || devBoxOwned
 	effectiveQueue, changed, err := resolveAndValidatePodQueue(mutated, nsInfo, hasSuspendedParent, queueGoverned, isKueueCaller, agentRunner)
 	if err != nil {
 		return false, err
+	}
+	if effectiveQueue == "" && kueueAdmittedInfo != nil {
+		effectiveQueue = kueueAdmittedInfo.queueName
 	}
 	wpcChanged, err := alignPodWorkloadPriorityClass(mutated, effectiveQueue, hasSuspendedParent, queueGoverned, isKueueCaller)
 	if err != nil {

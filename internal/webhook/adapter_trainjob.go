@@ -935,6 +935,21 @@ func validateRuntimePatchNestedFields(
 	return validateRuntimePatchEnvFields(ctx, secVal, m, curPath, cfg)
 }
 
+func validateRawSecurityContext(scope string, raw json.RawMessage, cfg *platform.Config) error {
+	var csc corev1.SecurityContext
+	if err := json.Unmarshal(raw, &csc); err != nil {
+		return fmt.Errorf("invalid %s: %w", scope, err)
+	}
+	if err := validateTenantContainer(&corev1.Container{Name: scope, SecurityContext: &csc}, cfg); err != nil {
+		return err
+	}
+	var psc corev1.PodSecurityContext
+	if err := json.Unmarshal(raw, &psc); err != nil {
+		return fmt.Errorf("invalid %s: %w", scope, err)
+	}
+	return validateTenantPodSecurityContext(&psc)
+}
+
 func validateRuntimePatchSecuritySubfields(m map[string]any, curPath string, cfg *platform.Config) error {
 	if raw, ok := m["securityContext"]; ok && raw != nil {
 		b, err := json.Marshal(raw)

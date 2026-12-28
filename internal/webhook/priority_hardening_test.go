@@ -559,22 +559,12 @@ func TestWorkspaceAllowedPriorityClassesEnforcement(t *testing.T) {
 		t.Fatalf("expected DevBox Pod fallback to ws-batch (1000), got patches=%+v", respDBPod.Patches)
 	}
 
-	// 4. DevBox CR requesting ws-serving -> denied.
-	servingDevBox := map[string]any{
-		"apiVersion": "devbox.scclabs.dev/v1alpha1",
-		"kind":       "DevBox",
-		"metadata": map[string]any{
-			"name":      "db-serving",
-			"namespace": "team-prio",
-			"labels":    map[string]any{labelKueueQueueName: naming.OndemandQueueName},
-		},
-		"spec": map[string]any{
-			"image":             "ubuntu:24.04",
-			"priorityClassName": naming.PriorityServing,
-		},
-	}
-	if resp := admitWorkloadReq(t, wlMut, admissionv1.Create, "alice", servingDevBox, nil); resp.Allowed {
-		t.Fatal("expected DevBox with ws-serving denied by Workspace allowedPriorityClasses")
+	// 4. DevBox Pod requesting ws-serving -> denied by Workspace allowedPriorityClasses at Pod layer.
+	servingDevBoxPod := devBoxPod.DeepCopy()
+	servingDevBoxPod.Name = "db-serving"
+	servingDevBoxPod.Spec.PriorityClassName = naming.PriorityServing
+	if resp := admitPodCreate(t, podMut, "system:serviceaccount:devbox-system:controller", servingDevBoxPod); resp.Allowed {
+		t.Fatal("expected DevBox Pod with ws-serving denied by Workspace allowedPriorityClasses")
 	}
 
 	// 5. Job requesting ws-serving -> denied.

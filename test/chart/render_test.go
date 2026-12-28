@@ -620,41 +620,42 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			}
 		}
 
-		// DevBox VAPs & overlayNRI & juicefsMask rules are active.
-		for _, vapName := range []string{
+		// DevBox & third-party CRD VAPs are retired; Pod-level tenant-policy/image-policy/pod-hardening-policy
+		// and universal kueue-workload-policy govern all workloads without CRD schema coupling.
+		for _, retired := range []string{
 			"testrel-workspace-devbox-policy",
 			"testrel-workspace-devbox-hardening-policy",
 			"testrel-workspace-devbox-image-policy",
+			"testrel-workspace-crd-workload-policy",
 		} {
-			if findObject(objs, "ValidatingAdmissionPolicy", "", vapName) == nil {
-				t.Errorf("expected %s when integrations.devbox.enabled=true", vapName)
+			if findObject(objs, "ValidatingAdmissionPolicy", "", retired) != nil {
+				t.Errorf("retired CRD VAP %s must not be rendered", retired)
 			}
 		}
-		if devboxImg := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-image-policy"); devboxImg != nil {
-			b, _ := devboxImg.MarshalJSON()
+		if kwVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-kueue-workload-policy"); kwVAP == nil {
+			t.Error("expected universal testrel-workspace-kueue-workload-policy when kueue.enabled=true")
+		} else {
+			b, _ := kwVAP.MarshalJSON()
 			s := string(b)
-			if !strings.Contains(s, "variables.image != ''") {
-				t.Errorf("devbox-image-policy must reject empty spec.image: %s", s)
+			for _, want := range []string{"kueue.x-k8s.io", "WorkloadPriorityClass", "workspace.scclabs.dev/"} {
+				if !strings.Contains(s, want) {
+					t.Errorf("kueue-workload-policy missing %q", want)
+				}
 			}
-			if !strings.Contains(s, `^.+@sha256:[0-9a-f]{64}$`) {
-				t.Errorf("devbox-image-policy must enforce strict sha256 digest regex: %s", s)
+		}
+		if imgVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-image-policy"); imgVAP != nil {
+			b, _ := imgVAP.MarshalJSON()
+			s := string(b)
+			if !strings.Contains(s, "isDevBoxPod") || !strings.Contains(s, "devbox-init") {
+				t.Errorf("image-policy with devbox enabled must handle DevBox Pods and devbox-init exemption: %s", s)
 			}
 		}
 		if secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy"); secVAP != nil {
 			b, _ := secVAP.MarshalJSON()
 			s := string(b)
-			for _, want := range []string{"'workspace', 'devbox'", "'workspace-jfs-mask'"} {
+			for _, want := range []string{"'workspace', 'devbox'", "'workspace-jfs-mask'", "isDevBoxController"} {
 				if !strings.Contains(s, want) {
 					t.Errorf("secret-policy with devbox+juicefsMask missing %q", want)
-				}
-			}
-		}
-		if crdVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-crd-workload-policy"); crdVAP != nil {
-			b, _ := crdVAP.MarshalJSON()
-			s := string(b)
-			for _, want := range []string{"trainingruntimes", "object.kind == 'TrainingRuntime'"} {
-				if !strings.Contains(s, want) {
-					t.Errorf("crd-workload-policy with kubeflow enabled missing %q", want)
 				}
 			}
 		}
@@ -676,21 +677,15 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			}
 		}
 
-		// Manager args include --trusted-sa-prefixes=system:serviceaccount:devbox-system: (and never training-system or inference-system).
+		// Manager args must NOT globally trust devbox-system, training-system, or inference-system (confused-deputy guard).
 		args := managerContainerArgs(t, objs)
-		for _, want := range []string{
-			"--trusted-sa-prefixes=system:serviceaccount:devbox-system:",
-		} {
-			if !containsArg(args, want) {
-				t.Errorf("manager args missing %q; got %v", want, args)
-			}
-		}
 		for _, a := range args {
-			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "training-system") {
-				t.Errorf("training-system must NOT be in --trusted-sa-prefixes (confused-deputy guard): %q", a)
-			}
-			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "inference-system") {
-				t.Errorf("inference-system must NOT be in --trusted-sa-prefixes (confused-deputy guard): %q", a)
+			if strings.HasPrefix(a, "--trusted-sa-prefixes=") {
+				for _, untrusted := range []string{"devbox-system", "training-system", "inference-system"} {
+					if strings.Contains(a, untrusted) {
+						t.Errorf("%s must NOT be in --trusted-sa-prefixes (confused-deputy guard): %q", untrusted, a)
+					}
+				}
 			}
 			if strings.HasPrefix(a, "--enabled-integrations=") && !strings.Contains(a, "training") {
 				t.Errorf("manager --enabled-integrations missing training: %q", a)
@@ -1430,7 +1425,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 				for _, bindingName := range []string{
 					"testrel-workspace-pod-hardening-policy-binding",
 					"testrel-workspace-workload-hardening-policy-binding",
-					"testrel-workspace-devbox-hardening-policy-binding",
 					"testrel-workspace-secret-policy-binding",
 				} {
 					b := findObject(objs, "ValidatingAdmissionPolicyBinding", "", bindingName)
@@ -1446,7 +1440,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 					"testrel-workspace-tenant-policy-binding",
 					"testrel-workspace-job-helper-policy-binding",
 					"testrel-workspace-config-env-policy-binding",
-					"testrel-workspace-devbox-policy-binding",
+					"testrel-workspace-kueue-workload-policy-binding",
 					"testrel-workspace-service-policy-binding",
 				} {
 					b := findObject(objs, "ValidatingAdmissionPolicyBinding", "", existingBinding)
@@ -1812,26 +1806,28 @@ func TestChartDualProfileRendering(t *testing.T) {
 		assertTagHygiene(t, defObjs, "testrel-workspace-image-policy")
 		assertTagHygiene(t, defObjs, "testrel-workspace-workload-image-policy")
 		if findObject(defObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-image-policy") != nil {
-			t.Error("testrel-workspace-devbox-image-policy must not render while integrations.devbox.enabled=false")
+			t.Error("retired testrel-workspace-devbox-image-policy must not render")
 		}
 
-		// The devbox policy follows the same default when the integration is on.
+		// With integrations.devbox.enabled=true, Pod-level image-policy enforces tag hygiene on DevBox Pods directly.
 		devboxObjs, _ := renderChart(t, "workspace-system", "--set", "integrations.devbox.enabled=true")
-		assertTagHygiene(t, devboxObjs, "testrel-workspace-devbox-image-policy")
+		assertTagHygiene(t, devboxObjs, "testrel-workspace-image-policy")
+		if findObject(devboxObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-image-policy") != nil {
+			t.Error("retired testrel-workspace-devbox-image-policy must not render even with devbox enabled")
+		}
 
 		// Escape hatch: an explicit false restores the pre-flip behavior.
 		offObjs, _ := renderChart(t, "workspace-system", "--set", "admissionPolicy.imagePolicy.enabled=false")
 		for _, name := range []string{
 			"testrel-workspace-image-policy",
 			"testrel-workspace-workload-image-policy",
-			"testrel-workspace-devbox-image-policy",
 		} {
 			if findObject(offObjs, "ValidatingAdmissionPolicy", "", name) != nil {
 				t.Errorf("%s must not render when admissionPolicy.imagePolicy.enabled=false", name)
 			}
 		}
 
-		// Enabled with integrations.devbox.enabled=true: all 3 image policies render.
+		// Enabled with integrations.devbox.enabled=true: Pod image-policy + core workload-image-policy render.
 		objs, _ := renderChart(t, "workspace-system",
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
@@ -1846,7 +1842,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 		for _, vapName := range []string{
 			"testrel-workspace-image-policy",
 			"testrel-workspace-workload-image-policy",
-			"testrel-workspace-devbox-image-policy",
 		} {
 			vap := findObject(objs, "ValidatingAdmissionPolicy", "", vapName)
 			if vap == nil {
@@ -1870,8 +1865,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"testrel-workspace-image-policy-legacy-binding",
 			"testrel-workspace-workload-image-policy-binding",
 			"testrel-workspace-workload-image-policy-legacy-binding",
-			"testrel-workspace-devbox-image-policy-binding",
-			"testrel-workspace-devbox-image-policy-legacy-binding",
 		} {
 			b := findObject(objs, "ValidatingAdmissionPolicyBinding", "", bindingName)
 			if b == nil {
@@ -2396,23 +2389,20 @@ func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
 			t.Error("platform-rb-scope-policy must require workspace.scclabs.dev/granted-by-tier=platform")
 		}
 
-		// S12: workload-queue-policy covers all 6 Kubeflow kinds.
-		wqp := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-workload-queue-policy")
-		if wqp == nil {
-			t.Fatal("expected workload-queue-policy")
+		// Universal kueue-workload-policy covers all Kueue frameworks (including Kubeflow) without per-CRD schema lists.
+		kwp := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-kueue-workload-policy")
+		if kwp == nil {
+			t.Fatal("expected kueue-workload-policy")
 		}
-		wqpb, _ := wqp.MarshalJSON()
-		wqps := string(wqpb)
+		kwpb, _ := kwp.MarshalJSON()
+		kwps := string(kwpb)
 		for _, want := range []string{
-			"pytorchReplicaSpecs",
-			"mpiReplicaSpecs",
-			"tfReplicaSpecs",
-			"paddleReplicaSpecs",
-			"xgboostReplicaSpecs",
-			"jaxReplicaSpecs",
+			"ws-spot",
+			"WorkloadPriorityClass",
+			"workspace.scclabs.dev/",
 		} {
-			if !strings.Contains(wqps, want) {
-				t.Errorf("workload-queue-policy missing Kubeflow spot check %q", want)
+			if !strings.Contains(kwps, want) {
+				t.Errorf("kueue-workload-policy missing universal check %q", want)
 			}
 		}
 
@@ -2440,13 +2430,9 @@ func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
 			}
 		}
 
-		// S12: devbox-hardening-policy protects extraVolumes.
-		dbHarden := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy")
-		if dbHarden == nil {
-			t.Fatal("expected devbox-hardening-policy")
-		}
-		if dbb, _ := dbHarden.MarshalJSON(); !strings.Contains(string(dbb), "extraVolumes") {
-			t.Error("devbox-hardening-policy must protect extraVolumes against hostPath/reserved Secrets")
+		// S12: Pod-level tenant-policy enforces hostPath/reserved Secret/PVC protections for all Pods including DevBox Pods.
+		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-devbox-hardening-policy") != nil {
+			t.Fatal("legacy devbox-hardening-policy must not be rendered")
 		}
 
 		// S7 & B1: MutatingWebhookConfiguration includes */scale subresources and workspace-mutator.
@@ -2903,10 +2889,10 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 				policy: "testrel-workspace-tenant-policy",
 			},
 			{
-				name:   "devbox policy chart default renders Strict",
+				name:   "devbox enabled still renders Strict on tenant-policy",
 				args:   []string{"--set", "integrations.devbox.enabled=true"},
 				want:   wantStrict,
-				policy: "testrel-workspace-devbox-policy",
+				policy: "testrel-workspace-tenant-policy",
 			},
 			{
 				name:   "explicit platform opt-out still renders Optional",
@@ -3164,12 +3150,13 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 		}
 		hb, _ := httpVAP.MarshalJSON()
 		hs := string(hb)
-		if !strings.Contains(hs, "not-trusted-controller") || !strings.Contains(hs, "system:serviceaccount:devbox-system:") {
-			t.Errorf("httproute-policy must exempt trusted devbox-system controllers when integrations.devbox.enabled=true: %s", hs)
+		for _, want := range []string{"not-trusted-controller", "isDevBoxController", "system:serviceaccount:devbox-system:", "auth.scclabs.dev/secret"} {
+			if !strings.Contains(hs, want) {
+				t.Errorf("httproute-policy missing %q when integrations.devbox.enabled=true: %s", want, hs)
+			}
 		}
 
 		for _, name := range []string{
-			"testrel-workspace-devbox-hardening-policy",
 			"testrel-workspace-pod-hardening-policy",
 			"testrel-workspace-workload-hardening-policy",
 		} {

@@ -587,10 +587,9 @@ func checkImagePolicyPosture(
 			unbound = append(unbound, p.Name)
 		case slices.Contains(actions, admissionregistrationv1.Deny):
 			enforced = append(enforced, p.Name)
-			switch {
-			case strings.HasSuffix(p.Name, "-workload-image-policy"):
+			if strings.HasSuffix(p.Name, "-workload-image-policy") {
 				hasWorkloadEnforced = true
-			case !strings.HasSuffix(p.Name, "-devbox-image-policy"):
+			} else {
 				hasPodEnforced = true
 			}
 		default:

@@ -123,7 +123,7 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 		}
 	}
 	if !wctx.trusted {
-		if dErr := validateDevBoxWorkload(ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, wctx.defaultIT, wctx.effectiveQueue, wctx.optionalIT, wctx.valOpts, wctx.nsInfo, wctx.cfg); dErr != nil {
+		if dErr := validateDevBoxWorkload(ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, wctx.env.Spec, topLabels, wctx.defaultIT, wctx.optionalIT, wctx.valOpts, wctx.nsInfo, wctx.cfg); dErr != nil {
 			return false, false, dErr
 		}
 	}
@@ -137,27 +137,13 @@ func applyDevBoxAdapter(ctx context.Context, m *WorkloadMutator, wctx *workloadM
 	return false, wctx.topRDMA, nil
 }
 
-// validateDevBoxWorkload enforces tenant toleration, resource, env, envFrom,
-// volume, extraVolumes, ports, priorityClassName, securityContext, runtimeClassName,
-// and nodeName guardrails at the DevBox CR boundary so the trusted devbox-system
-// controller cannot be used as a confused deputy to bypass Pod-level security checks.
 type devBoxAccessPayload struct {
-	Ports        []devBoxPortPayload `json:"ports,omitempty"`
-	Domain       string              `json:"domain,omitempty"`
-	CustomDomain string              `json:"customDomain,omitempty"`
-	Host         string              `json:"host,omitempty"`
-	Hostnames    []string            `json:"hostnames,omitempty"`
+	Ports []devBoxPortPayload `json:"ports,omitempty"`
 }
 
 type devBoxPortPayload struct {
-	Name         string                 `json:"name,omitempty"`
-	HostPort     int32                  `json:"hostPort,omitempty"`
-	Domain       string                 `json:"domain,omitempty"`
-	CustomDomain string                 `json:"customDomain,omitempty"`
-	Host         string                 `json:"host,omitempty"`
-	Hostname     string                 `json:"hostname,omitempty"`
-	Hostnames    []string               `json:"hostnames,omitempty"`
-	Auth         *devBoxPortAuthPayload `json:"auth,omitempty"`
+	Name string                 `json:"name,omitempty"`
+	Auth *devBoxPortAuthPayload `json:"auth,omitempty"`
 }
 
 type devBoxPortAuthPayload struct {
@@ -168,150 +154,20 @@ type devBoxKubernetesAccessPayload struct {
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 }
 
+// devBoxSpecPayload decodes only the real DevBox v1alpha1 fields checked for
+// fail-fast UX feedback at CR admission. All runtime Pod, Secret, image, and
+// HTTPRoute security boundaries are enforced authoritatively at the Pod,
+// Secret, and HTTPRoute admission layers (because devbox-system is not in
+// trustedServiceAccountPrefixes).
 type devBoxSpecPayload struct {
-	HostNetwork        bool                           `json:"hostNetwork,omitempty"`
-	HostPID            bool                           `json:"hostPID,omitempty"`
-	HostIPC            bool                           `json:"hostIPC,omitempty"`
-	HostUsers          *bool                          `json:"hostUsers,omitempty"`
-	Privileged         *bool                          `json:"privileged,omitempty"`
-	NodeName           string                         `json:"nodeName,omitempty"`
-	RuntimeClassName   string                         `json:"runtimeClassName,omitempty"`
-	PriorityClassName  string                         `json:"priorityClassName,omitempty"`
-	SecurityContext    json.RawMessage                `json:"securityContext,omitempty"`
-	PodSecurityContext *corev1.PodSecurityContext     `json:"podSecurityContext,omitempty"`
-	Tolerations        []corev1.Toleration            `json:"tolerations,omitempty"`
-	Resources          *corev1.ResourceRequirements   `json:"resources,omitempty"`
-	Env                []corev1.EnvVar                `json:"env,omitempty"`
-	EnvFrom            []corev1.EnvFromSource         `json:"envFrom,omitempty"`
-	Volumes            []corev1.Volume                `json:"volumes,omitempty"`
-	ExtraVolumes       []corev1.Volume                `json:"extraVolumes,omitempty"`
-	ImagePullSecrets   []corev1.LocalObjectReference  `json:"imagePullSecrets,omitempty"`
-	Ports              []corev1.ContainerPort         `json:"ports,omitempty"`
-	ExtraPorts         []corev1.ContainerPort         `json:"extraPorts,omitempty"`
-	Access             *devBoxAccessPayload           `json:"access,omitempty"`
-	KubernetesAccess   *devBoxKubernetesAccessPayload `json:"kubernetesAccess,omitempty"`
-	Hostnames          []string                       `json:"hostnames,omitempty"`
-	Domain             string                         `json:"domain,omitempty"`
-	CustomDomain       string                         `json:"customDomain,omitempty"`
-}
-
-func isSingleDNSLabel(s string) bool {
-	if s == "" || len(s) > 63 {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
-		isInnerHyphen := c == '-' && i > 0 && i < len(s)-1
-		if !isAlphaNum && !isInnerHyphen {
-			return false
-		}
-	}
-	return true
-}
-
-func validateDevBoxHostPorts(spec *devBoxSpecPayload) error {
-	for i := range spec.Ports {
-		if spec.Ports[i].HostPort != 0 {
-			return fmt.Errorf("DevBox spec.ports hostPort is forbidden in Workspace namespaces")
-		}
-	}
-	for i := range spec.ExtraPorts {
-		if spec.ExtraPorts[i].HostPort != 0 {
-			return fmt.Errorf("DevBox spec.extraPorts hostPort is forbidden in Workspace namespaces")
-		}
-	}
-	if strings.TrimSpace(spec.Domain) != "" || strings.TrimSpace(spec.CustomDomain) != "" || len(spec.Hostnames) > 0 {
-		return fmt.Errorf("DevBox custom domain/hostnames fields are forbidden in Workspace namespaces")
-	}
-	if spec.Access != nil {
-		if strings.TrimSpace(spec.Access.Domain) != "" ||
-			strings.TrimSpace(spec.Access.CustomDomain) != "" ||
-			strings.TrimSpace(spec.Access.Host) != "" ||
-			len(spec.Access.Hostnames) > 0 {
-			return fmt.Errorf("DevBox spec.access custom domain/hostnames fields are forbidden in Workspace namespaces")
-		}
-		for i := range spec.Access.Ports {
-			p := &spec.Access.Ports[i]
-			if p.HostPort != 0 {
-				return fmt.Errorf("DevBox spec.access.ports hostPort is forbidden in Workspace namespaces")
-			}
-			if strings.TrimSpace(p.Domain) != "" ||
-				strings.TrimSpace(p.CustomDomain) != "" ||
-				strings.TrimSpace(p.Host) != "" ||
-				strings.TrimSpace(p.Hostname) != "" ||
-				len(p.Hostnames) > 0 {
-				return fmt.Errorf("DevBox spec.access.ports custom domain/hostname fields are forbidden in Workspace namespaces")
-			}
-			if p.Name != "" && !isSingleDNSLabel(p.Name) {
-				return fmt.Errorf("DevBox spec.access.ports[%d].name %q must be a single DNS-1123 label", i, p.Name)
-			}
-		}
-	}
-	return nil
-}
-
-func validateDevBoxSecurityFields(
-	spec *devBoxSpecPayload, specRaw json.RawMessage, effectiveQueue string,
-	valOpts tenantPodValidateOpts, cfg *platform.Config,
-) error {
-	if spec.HostNetwork {
-		return fmt.Errorf("DevBox spec.hostNetwork is forbidden in Workspace namespaces")
-	}
-	if spec.HostPID || spec.HostIPC || (spec.HostUsers != nil && !*spec.HostUsers) {
-		return fmt.Errorf("DevBox hostPID, hostIPC, and hostUsers=false are forbidden in Workspace namespaces")
-	}
-	if spec.Privileged != nil && *spec.Privileged {
-		return fmt.Errorf("DevBox spec.privileged is forbidden in Workspace namespaces")
-	}
-	if strings.TrimSpace(spec.NodeName) != "" {
-		return fmt.Errorf("DevBox spec.nodeName cannot be set directly in Workspace namespaces")
-	}
-	if strings.TrimSpace(spec.RuntimeClassName) != "" {
-		return fmt.Errorf("DevBox spec.runtimeClassName cannot be set directly in Workspace namespaces")
-	}
-	if prio := strings.TrimSpace(spec.PriorityClassName); prio != "" {
-		if err := validateTenantPriorityClassWithAllowed(prio, valOpts.kueueEnabled, valOpts.allowedPriorityClasses); err != nil {
-			return err
-		}
-		if _, err := alignQueuePriorityAndLabelsWithAllowed(effectiveQueue, &corev1.PodSpec{PriorityClassName: prio}, false, false, naming.PriorityInteractive, valOpts.allowedPriorityClasses); err != nil {
-			return err
-		}
-	}
-	if err := validateDevBoxHostPorts(spec); err != nil {
-		return err
-	}
-	if err := validateTenantPodSecurityContext(spec.PodSecurityContext); err != nil {
-		return err
-	}
-	if isNonNullJSON(spec.SecurityContext) {
-		if err := validateRawSecurityContext("DevBox spec.securityContext", spec.SecurityContext, cfg); err != nil {
-			return err
-		}
-	}
-	if len(spec.Tolerations) > 0 {
-		if err := validateTenantTolerations(spec.Tolerations, valOpts); err != nil {
-			return err
-		}
-	}
-	if len(spec.Volumes) > 0 {
-		if err := validateTenantVolumes(spec.Volumes); err != nil {
-			return err
-		}
-	}
-	if len(spec.ExtraVolumes) > 0 {
-		if err := validateTenantVolumes(spec.ExtraVolumes); err != nil {
-			return err
-		}
-	}
-	// Guard against hostPath nested in alternative DevBox volume fields.
-	if bytes.Contains(specRaw, []byte(`"hostPath"`)) {
-		var rawMap map[string]any
-		if err := json.Unmarshal(specRaw, &rawMap); err == nil && hasNonNilKeyRecursive(rawMap, "hostPath") {
-			return fmt.Errorf("DevBox hostPath volumes are forbidden in Workspace namespaces")
-		}
-	}
-	return nil
+	Tolerations      []corev1.Toleration            `json:"tolerations,omitempty"`
+	Resources        *corev1.ResourceRequirements   `json:"resources,omitempty"`
+	Env              []corev1.EnvVar                `json:"env,omitempty"`
+	EnvFrom          []corev1.EnvFromSource         `json:"envFrom,omitempty"`
+	Volumes          []corev1.Volume                `json:"volumes,omitempty"`
+	ImagePullSecrets []corev1.LocalObjectReference  `json:"imagePullSecrets,omitempty"`
+	Access           *devBoxAccessPayload           `json:"access,omitempty"`
+	KubernetesAccess *devBoxKubernetesAccessPayload `json:"kubernetesAccess,omitempty"`
 }
 
 func validateDevBoxWorkload(
@@ -321,7 +177,6 @@ func validateDevBoxWorkload(
 	specRaw json.RawMessage,
 	topLabels map[string]string,
 	defaultIT string,
-	effectiveQueue string,
 	optionalIT bool,
 	valOpts tenantPodValidateOpts,
 	nsInfo *admissionNamespaceInfo,
@@ -334,8 +189,15 @@ func validateDevBoxWorkload(
 	if err := json.Unmarshal(specRaw, &spec); err != nil {
 		return fmt.Errorf("decode DevBox spec: %w", err)
 	}
-	if err := validateDevBoxSecurityFields(&spec, specRaw, effectiveQueue, valOpts, cfg); err != nil {
-		return err
+	if len(spec.Tolerations) > 0 {
+		if err := validateTenantTolerations(spec.Tolerations, valOpts); err != nil {
+			return err
+		}
+	}
+	if len(spec.Volumes) > 0 {
+		if err := validateTenantVolumes(spec.Volumes); err != nil {
+			return err
+		}
 	}
 	if err := validateDevBoxKubernetesAccess(spec.KubernetesAccess, nsInfo); err != nil {
 		return err
@@ -350,12 +212,9 @@ func validateDevBoxWorkload(
 			return fmt.Errorf("DevBox spec.envFrom prefix %q is forbidden in Workspace namespaces", spec.EnvFrom[i].Prefix)
 		}
 	}
-	if len(spec.Volumes) > 0 || len(spec.ExtraVolumes) > 0 || len(spec.Env) > 0 || len(spec.EnvFrom) > 0 || len(spec.ImagePullSecrets) > 0 {
-		allVolumes := make([]corev1.Volume, 0, len(spec.Volumes)+len(spec.ExtraVolumes))
-		allVolumes = append(allVolumes, spec.Volumes...)
-		allVolumes = append(allVolumes, spec.ExtraVolumes...)
+	if len(spec.Volumes) > 0 || len(spec.Env) > 0 || len(spec.EnvFrom) > 0 || len(spec.ImagePullSecrets) > 0 {
 		ps := &corev1.PodSpec{
-			Volumes:          allVolumes,
+			Volumes:          spec.Volumes,
 			ImagePullSecrets: spec.ImagePullSecrets,
 			Containers:       []corev1.Container{{Name: "devbox", Env: spec.Env, EnvFrom: spec.EnvFrom}},
 		}
@@ -363,6 +222,7 @@ func validateDevBoxWorkload(
 			return err
 		}
 	}
+
 	if err := validateDevBoxPortAuthSecrets(ctx, metaReader, catReader, apiReader, namespace, spec.Access, cfg); err != nil {
 		return err
 	}
@@ -440,40 +300,4 @@ func validateDevBoxPortAuthSecrets(
 		}
 	}
 	return nil
-}
-
-func validateRawSecurityContext(scope string, raw json.RawMessage, cfg *platform.Config) error {
-	var csc corev1.SecurityContext
-	if err := json.Unmarshal(raw, &csc); err != nil {
-		return fmt.Errorf("invalid %s: %w", scope, err)
-	}
-	if err := validateTenantContainer(&corev1.Container{Name: scope, SecurityContext: &csc}, cfg); err != nil {
-		return err
-	}
-	var psc corev1.PodSecurityContext
-	if err := json.Unmarshal(raw, &psc); err != nil {
-		return fmt.Errorf("invalid %s: %w", scope, err)
-	}
-	return validateTenantPodSecurityContext(&psc)
-}
-
-func hasNonNilKeyRecursive(v any, target string) bool {
-	switch t := v.(type) {
-	case map[string]any:
-		if val, ok := t[target]; ok && val != nil {
-			return true
-		}
-		for _, child := range t {
-			if hasNonNilKeyRecursive(child, target) {
-				return true
-			}
-		}
-	case []any:
-		for _, child := range t {
-			if hasNonNilKeyRecursive(child, target) {
-				return true
-			}
-		}
-	}
-	return false
 }

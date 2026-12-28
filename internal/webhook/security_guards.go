@@ -417,24 +417,25 @@ func isTrustedCallerWithPrefixes(username string, customPrefixes []string) bool 
 	return false
 }
 
+func isDevBoxCaller(username string) bool {
+	return strings.HasPrefix(username, devBoxSystemSAPrefix)
+}
+
+func isAllowedDevBoxPOSIXCapability(capName corev1.Capability) bool {
+	switch capName {
+	case "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETGID", "SETUID", "SYS_CHROOT":
+		return true
+	}
+	return false
+}
+
 func isTrustedCallerForConfig(
 	username string,
 	customPrefixes []string,
-	cfg *platform.Config,
-	enabledIntegrations map[string]bool,
+	_ *platform.Config,
+	_ map[string]bool,
 ) bool {
-	if isTrustedCallerWithPrefixes(username, customPrefixes) {
-		return true
-	}
-	// SEC-16: Only fall back to devbox-system trust when customPrefixes is nil (unit tests).
-	// In production cmd/main.go always supplies a non-nil slice from --trusted-sa-prefixes,
-	// so clearing admissionPolicy.trustedServiceAccountPrefixes=[] strictly revokes devbox-system trust.
-	if customPrefixes == nil && isDevBoxEnabled(cfg, enabledIntegrations) {
-		if strings.HasPrefix(username, devBoxSystemSAPrefix) {
-			return true
-		}
-	}
-	return false
+	return isTrustedCallerWithPrefixes(username, customPrefixes)
 }
 
 func effectiveIdentityNamespaces(configured []string) []string {
@@ -480,6 +481,9 @@ func isAllowedControllerCaller(
 		allowed = cfg.Security.TrustedControllerNamespaces
 	} else {
 		allowed = platform.DefaultTrustedControllerNamespaces()
+		if cfg != nil && cfg.Integrations.DevBox {
+			allowed = append(allowed, "devbox-system")
+		}
 	}
 	return slices.Contains(allowed, ns)
 }
@@ -832,13 +836,14 @@ type cachedCMCheck struct {
 }
 
 type secretEnvValidator struct {
-	metaReader client.Reader
-	catReader  client.Reader
-	apiReader  client.Reader
-	namespace  string
-	cfg        *platform.Config
-	secrets    map[string]cachedSecretCheck
-	cms        map[string]cachedCMCheck
+	metaReader                 client.Reader
+	catReader                  client.Reader
+	apiReader                  client.Reader
+	namespace                  string
+	cfg                        *platform.Config
+	allowedDevBoxHostkeySecret string
+	secrets                    map[string]cachedSecretCheck
+	cms                        map[string]cachedCMCheck
 }
 
 func newSecretEnvValidator(metaReader, catReader, apiReader client.Reader, namespace string, cfg *platform.Config) *secretEnvValidator {
@@ -1095,8 +1100,11 @@ func (v *secretEnvValidator) checkVolume(ctx context.Context, scopeKind, scopeNa
 		return nil
 	}
 	if vol.Secret != nil {
-		if _, err := v.getSecret(ctx, scopeKind, scopeName, vol.Secret.SecretName, false); err != nil {
-			return err
+		secName := strings.TrimSpace(vol.Secret.SecretName)
+		if v.allowedDevBoxHostkeySecret == "" || secName != v.allowedDevBoxHostkeySecret {
+			if _, err := v.getSecret(ctx, scopeKind, scopeName, secName, false); err != nil {
+				return err
+			}
 		}
 	}
 	if vol.Projected != nil {
@@ -1182,10 +1190,24 @@ func validatePodSecretAndEnvRefs(
 	ps *corev1.PodSpec,
 	cfg *platform.Config,
 ) error {
+	return validatePodSecretAndEnvRefsWithDevBox(ctx, metaReader, catReader, apiReader, namespace, ps, cfg, "")
+}
+
+func validatePodSecretAndEnvRefsWithDevBox(
+	ctx context.Context,
+	metaReader, catReader, apiReader client.Reader,
+	namespace string,
+	ps *corev1.PodSpec,
+	cfg *platform.Config,
+	devBoxOwnerName string,
+) error {
 	if namespace == "" || ps == nil {
 		return nil
 	}
 	v := newSecretEnvValidator(metaReader, catReader, apiReader, namespace, cfg)
+	if devBoxOwnerName != "" {
+		v.allowedDevBoxHostkeySecret = devBoxOwnerName + "-hostkey"
+	}
 	if err := v.checkVolumes(ctx, ps.Volumes); err != nil {
 		return err
 	}

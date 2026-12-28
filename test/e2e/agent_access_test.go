@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -114,22 +115,80 @@ var _ = Describe("Scoped In-Namespace Agent Access & Guardrails", func() {
 		}, metav1.CreateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 
-		trustedKube, _, err := env.ImpersonateClients("system:serviceaccount:devbox-system:devbox-controller-manager")
-		Expect(err).NotTo(HaveOccurred())
-		hostPod, err := trustedKube.CoreV1().Pods(wsName).Create(ctx, &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "agent-host-pod"},
-			Spec: corev1.PodSpec{
-				TerminationGracePeriodSeconds: new(int64(1)),
-				ServiceAccountName:            naming.ServiceAccountAgentRunner,
-				Containers: []corev1.Container{{
-					Name:    "devbox",
-					Image:   env.SafeImage(),
-					Command: []string{"sh", "-c", "sleep 3600"},
-				}},
-			},
-		}, metav1.CreateOptions{})
-		Expect(err).NotTo(HaveOccurred(), "trusted controller Pod mounting ws-agent-runner must be allowed")
-		Expect(hostPod.Labels[naming.LabelAgentKubeAPIAccess]).To(Equal("true"), "trusted controller Pod mounting ws-agent-runner must be stamped agent-kubeapi=true")
+		var hostPod *corev1.Pod
+		if env.Capabilities.HasDevBox {
+			parentBox, boxErr := env.Dynamic.Resource(gvrDevBox).Namespace(wsName).Create(ctx, &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "devbox.scclabs.dev/v1alpha1",
+					"kind":       "DevBox",
+					"metadata": map[string]any{
+						"name":      "agent-host-box",
+						"namespace": wsName,
+					},
+					"spec": map[string]any{
+						"image":        env.SafeImage(),
+						"desiredState": "Stopped",
+					},
+				},
+			}, metav1.CreateOptions{})
+			Expect(boxErr).NotTo(HaveOccurred(), "creating backing Stopped DevBox CR for agent host Pod must succeed")
+			DeferCleanup(func() {
+				_ = env.Dynamic.Resource(gvrDevBox).Namespace(wsName).Delete(context.Background(), parentBox.GetName(), metav1.DeleteOptions{})
+			})
+
+			devboxKube, _, impErr := env.ImpersonateClients("system:serviceaccount:devbox-system:devbox-controller-manager")
+			Expect(impErr).NotTo(HaveOccurred())
+			// Without a DevBox controller ownerReference, even devbox-system cannot mount ws-agent-runner.
+			_, err = devboxKube.CoreV1().Pods(wsName).Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "agent-host-unowned"},
+				Spec: corev1.PodSpec{
+					ServiceAccountName: naming.ServiceAccountAgentRunner,
+					Containers:         []corev1.Container{{Name: "devbox", Image: env.SafeImage()}},
+				},
+			}, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+			Expect(err).To(HaveOccurred(), "devbox-system Pod without DevBox ownerReference must not mount ws-agent-runner")
+
+			// Real DevBox-owned Pod from devbox-system mounting ws-agent-runner is allowed and stamped agent-kubeapi=true.
+			hostPod, err = devboxKube.CoreV1().Pods(wsName).Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "agent-host-pod",
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "devbox.scclabs.dev/v1alpha1",
+						Kind:       "DevBox",
+						Name:       parentBox.GetName(),
+						UID:        parentBox.GetUID(),
+						Controller: new(true),
+					}},
+				},
+				Spec: corev1.PodSpec{
+					TerminationGracePeriodSeconds: new(int64(1)),
+					ServiceAccountName:            naming.ServiceAccountAgentRunner,
+					Containers: []corev1.Container{{
+						Name:    "devbox",
+						Image:   env.SafeImage(),
+						Command: []string{"sh", "-c", "sleep 3600"},
+					}},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "DevBox-owned Pod mounting ws-agent-runner must be allowed")
+		} else {
+			trustedKube, _, impErr := env.ImpersonateClients("system:serviceaccount:" + env.Namespace + ":workspace-controller-manager")
+			Expect(impErr).NotTo(HaveOccurred())
+			hostPod, err = trustedKube.CoreV1().Pods(wsName).Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "agent-host-pod"},
+				Spec: corev1.PodSpec{
+					TerminationGracePeriodSeconds: new(int64(1)),
+					ServiceAccountName:            naming.ServiceAccountAgentRunner,
+					Containers: []corev1.Container{{
+						Name:    "devbox",
+						Image:   env.SafeImage(),
+						Command: []string{"sh", "-c", "sleep 3600"},
+					}},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "trusted controller Pod mounting ws-agent-runner must be allowed")
+		}
+		Expect(hostPod.Labels[naming.LabelAgentKubeAPIAccess]).To(Equal("true"), "DevBox-owned Pod mounting ws-agent-runner must be stamped agent-kubeapi=true")
 
 		expSecs := int64(900)
 		tr, err := env.Kube.CoreV1().ServiceAccounts(wsName).CreateToken(ctx, naming.ServiceAccountAgentRunner, &authv1.TokenRequest{

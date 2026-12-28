@@ -1,35 +1,23 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
 {{- if and (eq (include "workspace.enforceTenantSecurityPolicy" .) "true") (eq (include "workspace.kueueEnabled" .) "true") }}
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "workload-queue-policy" "context" $) }}
+{{- $kueuePolicyName := include "workspace.resourceName" (dict "suffix" "kueue-workload-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
 {{- $trustedCtrlNSCEL := include "workspace.trustedControllerNamespacesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
+{{- $cniPrefixesCEL := include "workspace.cniAnnotationPrefixesCEL" . }}
+{{- $forbiddenCNICEL := include "workspace.forbiddenCNIAnnotationsCEL" . }}
+{{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
+{{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
-{{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
-{{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
-{{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
-{{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
-{{- $agents := eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" }}
-{{- $childOwnerKinds := list }}
-{{- if $jobset }}
-{{-   $childOwnerKinds = append $childOwnerKinds "'JobSet'" }}
-{{- end }}
-{{- if $kubeflow }}
-{{-   $childOwnerKinds = concat $childOwnerKinds (list "'TrainJob'" "'MPIJob'" "'PyTorchJob'" "'TFJob'" "'PaddleJob'" "'XGBoostJob'" "'JAXJob'") }}
-{{- end }}
-{{- if $ray }}
-{{-   $childOwnerKinds = concat $childOwnerKinds (list "'RayJob'" "'RayCluster'") }}
-{{- end }}
-{{- if $agents }}
-{{-   $childOwnerKinds = append $childOwnerKinds "'Sandbox'" }}
-{{- end }}
+{{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" $ | fromJson).items }}
 {{- /*
-Enforces kueue.x-k8s.io/queue-name on root batch (and enabled third-party AI)
-workloads in Workspace namespaces when Kueue is enabled, preventing tenants from
-bypassing Kueue quotas via operator-owned child Pods even when webhooks are disabled.
-Also enforces ws-spot priorityClassName on spot-queued workloads across all
-supported batch and enabled AI workload kinds (including all 6 Kubeflow training
-job kinds: PyTorchJob, MPIJob, TFJob, PaddleJob, XGBoostJob, JAXJob).
+Enforces kueue.x-k8s.io/queue-name, kueue.x-k8s.io/priority-class binding, and
+priorityClassName alignment on core batch/v1 root Jobs and CronJobs (fail-fast
+at submission time). All third-party and future Kueue-managed workload kinds
+(JobSet, Kubeflow Training/Trainer, KubeRay, LeaderWorkerSet, SparkApplication,
+etc.) are enforced uniformly by kueue-workload-policy below on Kueue's own
+normalized kueue.x-k8s.io/Workload IR without hardcoding third-party CRD schemas.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -48,40 +36,6 @@ spec:
       apiVersions: ["v1"]
       operations: ["CREATE", "UPDATE"]
       resources: ["jobs", "cronjobs"]
-    {{- if $jobset }}
-    - apiGroups: ["jobset.x-k8s.io"]
-      apiVersions: ["*"]
-      operations: ["CREATE", "UPDATE"]
-      resources: ["jobsets"]
-    {{- end }}
-    {{- if $kubeflow }}
-    - apiGroups: ["kubeflow.org"]
-      apiVersions: ["*"]
-      operations: ["CREATE", "UPDATE"]
-      resources: ["mpijobs", "pytorchjobs", "tfjobs", "paddlejobs", "xgboostjobs", "jaxjobs"]
-    - apiGroups: ["trainer.kubeflow.org"]
-      apiVersions: ["*"]
-      operations: ["CREATE", "UPDATE"]
-      resources: ["trainjobs"]
-    {{- end }}
-    {{- if $ray }}
-    - apiGroups: ["ray.io"]
-      apiVersions: ["*"]
-      operations: ["CREATE", "UPDATE"]
-      resources: ["rayjobs", "rayclusters"]
-    {{- end }}
-    {{- if $lws }}
-    - apiGroups: ["leaderworkerset.x-k8s.io"]
-      apiVersions: ["*"]
-      operations: ["CREATE", "UPDATE"]
-      resources: ["leaderworkersets"]
-    {{- end }}
-    {{- if $agents }}
-    - apiGroups: ["agents.x-k8s.io"]
-      apiVersions: ["*"]
-      operations: ["CREATE", "UPDATE"]
-      resources: ["sandboxes"]
-    {{- end }}
   matchConditions:
   - name: not-deleting
     expression: >-
@@ -95,18 +49,20 @@ spec:
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
   - name: not-kueue-controller
     expression: "!request.userInfo.username.startsWith('system:serviceaccount:kueue-system:')"
-  {{- if gt (len $childOwnerKinds) 0 }}
   - name: not-system-owned-child
     expression: >-
       !([{{ $trustedCtrlNSCEL }}].exists(ns, request.userInfo.username.startsWith('system:serviceaccount:' + ns + ':')) &&
         !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
         !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.accountsNamespace" . }}:') &&
         !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.managersNamespace" . }}:') &&
-        has(object.metadata.ownerReferences) &&
-        object.metadata.ownerReferences.exists(o,
-          has(o.controller) && o.controller &&
-          o.kind in [{{ join ", " $childOwnerKinds }}]))
-  {{- end }}
+        ((has(object.metadata.ownerReferences) &&
+          object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller))
+        {{- if $devbox }} ||
+         (request.userInfo.username.startsWith('system:serviceaccount:devbox-system:') &&
+          ((has(object.metadata.labels) && object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') ||
+           (has(dyn(object).spec.template) && has(dyn(object).spec.template.metadata) && has(dyn(object).spec.template.metadata.labels) &&
+            dyn(object).spec.template.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')))
+        {{- end }}))
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
@@ -153,100 +109,10 @@ spec:
       (object.kind == 'Job' && has(dyn(object).spec.template) && has(dyn(object).spec.template.spec) && has(dyn(object).spec.template.spec.priorityClassName)
         ? [string(dyn(object).spec.template.spec.priorityClassName)] : []) +
       (object.kind == 'CronJob' && has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.spec) && has(dyn(object).spec.jobTemplate.spec.template) && has(dyn(object).spec.jobTemplate.spec.template.spec) && has(dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName)
-        ? [string(dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName)] : []) +
-      {{- if $jobset }}
-      (object.kind == 'JobSet' && has(dyn(object).spec.replicatedJobs)
-        ? dyn(object).spec.replicatedJobs.map(rj,
-            has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) &&
-            has(rj.template.spec.template.spec) && has(rj.template.spec.template.spec.priorityClassName)
-              ? string(rj.template.spec.template.spec.priorityClassName) : '') : []) +
-      {{- end }}
-      {{- if $kubeflow }}
-      (object.kind == 'TrainJob' && has(dyn(object).spec.podTemplateOverrides)
-        ? dyn(object).spec.podTemplateOverrides.map(o,
-            has(o.spec) && has(o.spec.priorityClassName) ? string(o.spec.priorityClassName) : '') : []) +
-      (object.kind == 'PyTorchJob' && has(dyn(object).spec.pytorchReplicaSpecs)
-        ? dyn(object).spec.pytorchReplicaSpecs.map(r,
-            has(dyn(object).spec.pytorchReplicaSpecs[r].template) && has(dyn(object).spec.pytorchReplicaSpecs[r].template.spec) &&
-            has(dyn(object).spec.pytorchReplicaSpecs[r].template.spec.priorityClassName)
-              ? string(dyn(object).spec.pytorchReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
-      (object.kind == 'MPIJob' && has(dyn(object).spec.mpiReplicaSpecs)
-        ? dyn(object).spec.mpiReplicaSpecs.map(r,
-            has(dyn(object).spec.mpiReplicaSpecs[r].template) && has(dyn(object).spec.mpiReplicaSpecs[r].template.spec) &&
-            has(dyn(object).spec.mpiReplicaSpecs[r].template.spec.priorityClassName)
-              ? string(dyn(object).spec.mpiReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
-      (object.kind == 'TFJob' && has(dyn(object).spec.tfReplicaSpecs)
-        ? dyn(object).spec.tfReplicaSpecs.map(r,
-            has(dyn(object).spec.tfReplicaSpecs[r].template) && has(dyn(object).spec.tfReplicaSpecs[r].template.spec) &&
-            has(dyn(object).spec.tfReplicaSpecs[r].template.spec.priorityClassName)
-              ? string(dyn(object).spec.tfReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
-      (object.kind == 'PaddleJob' && has(dyn(object).spec.paddleReplicaSpecs)
-        ? dyn(object).spec.paddleReplicaSpecs.map(r,
-            has(dyn(object).spec.paddleReplicaSpecs[r].template) && has(dyn(object).spec.paddleReplicaSpecs[r].template.spec) &&
-            has(dyn(object).spec.paddleReplicaSpecs[r].template.spec.priorityClassName)
-              ? string(dyn(object).spec.paddleReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
-      (object.kind == 'XGBoostJob' && has(dyn(object).spec.xgboostReplicaSpecs)
-        ? dyn(object).spec.xgboostReplicaSpecs.map(r,
-            has(dyn(object).spec.xgboostReplicaSpecs[r].template) && has(dyn(object).spec.xgboostReplicaSpecs[r].template.spec) &&
-            has(dyn(object).spec.xgboostReplicaSpecs[r].template.spec.priorityClassName)
-              ? string(dyn(object).spec.xgboostReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
-      (object.kind == 'JAXJob' && has(dyn(object).spec.jaxReplicaSpecs)
-        ? dyn(object).spec.jaxReplicaSpecs.map(r,
-            has(dyn(object).spec.jaxReplicaSpecs[r].template) && has(dyn(object).spec.jaxReplicaSpecs[r].template.spec) &&
-            has(dyn(object).spec.jaxReplicaSpecs[r].template.spec.priorityClassName)
-              ? string(dyn(object).spec.jaxReplicaSpecs[r].template.spec.priorityClassName) : '') : []) +
-      {{- end }}
-      {{- if $ray }}
-      (object.kind == 'RayCluster'
-        ? ((has(dyn(object).spec.headGroupSpec) && has(dyn(object).spec.headGroupSpec.template) && has(dyn(object).spec.headGroupSpec.template.spec) && has(dyn(object).spec.headGroupSpec.template.spec.priorityClassName)
-              ? [string(dyn(object).spec.headGroupSpec.template.spec.priorityClassName)] : []) +
-           (has(dyn(object).spec.workerGroupSpecs)
-              ? dyn(object).spec.workerGroupSpecs.map(wg,
-                  has(wg.template) && has(wg.template.spec) && has(wg.template.spec.priorityClassName)
-                    ? string(wg.template.spec.priorityClassName) : '') : [])) : []) +
-      (object.kind == 'RayJob'
-        ? ((has(dyn(object).spec.submitterPodTemplate) && has(dyn(object).spec.submitterPodTemplate.spec) && has(dyn(object).spec.submitterPodTemplate.spec.priorityClassName)
-              ? [string(dyn(object).spec.submitterPodTemplate.spec.priorityClassName)] : []) +
-           (has(dyn(object).spec.rayClusterSpec) && has(dyn(object).spec.rayClusterSpec.headGroupSpec) && has(dyn(object).spec.rayClusterSpec.headGroupSpec.template) &&
-            has(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec) && has(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec.priorityClassName)
-              ? [string(dyn(object).spec.rayClusterSpec.headGroupSpec.template.spec.priorityClassName)] : []) +
-           (has(dyn(object).spec.rayClusterSpec) && has(dyn(object).spec.rayClusterSpec.workerGroupSpecs)
-              ? dyn(object).spec.rayClusterSpec.workerGroupSpecs.map(wg,
-                  has(wg.template) && has(wg.template.spec) && has(wg.template.spec.priorityClassName)
-                    ? string(wg.template.spec.priorityClassName) : '') : [])) : []) +
-      {{- end }}
-      {{- if $lws }}
-      (object.kind == 'LeaderWorkerSet' && has(dyn(object).spec.leaderWorkerTemplate)
-        ? ((has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate) && has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec) && has(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName)
-              ? [string(dyn(object).spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName)] : []) +
-           (has(dyn(object).spec.leaderWorkerTemplate.workerTemplate) && has(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec) && has(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName)
-              ? [string(dyn(object).spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName)] : [])) : []) +
-      {{- end }}
-      {{- if $agents }}
-      (object.kind == 'Sandbox'
-        ? ((has(dyn(object).spec.podTemplate) && has(dyn(object).spec.podTemplate.spec) && has(dyn(object).spec.podTemplate.spec.priorityClassName)
-              ? [string(dyn(object).spec.podTemplate.spec.priorityClassName)] : []) +
-           (has(dyn(object).spec.template) && has(dyn(object).spec.template.spec) && has(dyn(object).spec.template.spec.priorityClassName)
-              ? [string(dyn(object).spec.template.spec.priorityClassName)] : []))
-        : []) +
-      {{- end }}
-      []
-  {{- if $kubeflow }}
-  - name: runtimePatchPriorityGroups
-    expression: >-
-      (object.kind == 'TrainJob' && has(dyn(object).spec.runtimePatches)
-        ? dyn(object).spec.runtimePatches.map(rp,
-            has(rp.trainingRuntimeSpec) && has(rp.trainingRuntimeSpec.template) && has(rp.trainingRuntimeSpec.template.spec) &&
-            has(rp.trainingRuntimeSpec.template.spec.replicatedJobs)
-              ? rp.trainingRuntimeSpec.template.spec.replicatedJobs.map(rj,
-                  has(rj.template) && has(rj.template.spec) && has(rj.template.spec.template) &&
-                  has(rj.template.spec.template.spec) && has(rj.template.spec.template.spec.priorityClassName)
-                    ? string(rj.template.spec.template.spec.priorityClassName) : '')
-              : []) : [])
-  {{- end }}
+        ? [string(dyn(object).spec.jobTemplate.spec.template.spec.priorityClassName)] : [])
   validations:
   - expression: "variables.hasQueue || !(variables.isCreate || variables.hadQueue)"
-    message: "Root workload in a Workspace namespace must specify kueue.x-k8s.io/queue-name label (on spec.jobTemplate.metadata.labels for CronJob)"
+    message: "Root Job or CronJob in a Workspace namespace must specify kueue.x-k8s.io/queue-name label (on spec.jobTemplate.metadata.labels for CronJob)"
     reason: Invalid
   - expression: >-
       (variables.wpc == '' ||
@@ -269,20 +135,12 @@ spec:
         (!pc.startsWith('system-') &&
           (variables.queueName == 'spot'
             ? pc == 'ws-spot'
-            : (!(variables.queueName in ['reserved', 'ondemand']) || pc != 'ws-spot')))){{- if $kubeflow }} &&
-      variables.runtimePatchPriorityGroups.all(grp, grp.all(pc,
-        pc == '' ||
-        (!pc.startsWith('system-') &&
-          (variables.queueName == 'spot'
-            ? pc == 'ws-spot'
-            : (!(variables.queueName in ['reserved', 'ondemand']) || pc != 'ws-spot')))))
-      {{- end }}
+            : (!(variables.queueName in ['reserved', 'ondemand']) || pc != 'ws-spot'))))
     message: "Workload priorityClassName must match its Kueue queue (ws-spot required on spot, forbidden on reserved/ondemand; system-* forbidden)"
     reason: Invalid
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "workload-queue-policy-binding" "legacySuffix" "workload-queue-legacy-binding" "actions" $tenantActions "labelKey" "workspace.scclabs.dev/kueue-managed" "labelValue" "true" "legacyExcludeKeys" (list "workspace.scclabs.dev/security-policy" "workspace.scclabs.dev/queue-managed")) }}
 ---
-{{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" $ | fromJson).items }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
@@ -294,6 +152,171 @@ metadata:
     app.kubernetes.io/instance: {{ $.Release.Name }}
 spec:
   policyName: {{ $policyName }}
+  validationActions:
+  {{- range $tenantActions }}
+  - {{ . }}
+  {{- end }}
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: workspace.scclabs.dev/queue-managed
+        operator: In
+        values: ["true"]
+      - key: workspace.scclabs.dev/kueue-managed
+        operator: DoesNotExist
+      {{- range $k := $exemptLabelKeys }}
+      - key: {{ $k }}
+        operator: DoesNotExist
+      {{- end }}
+---
+{{- /*
+Universal, schema-agnostic ValidatingAdmissionPolicy on kueue.x-k8s.io/Workload.
+Every Kueue-managed workload kind (Job, JobSet, Kubeflow Training/Trainer,
+KubeRay, LeaderWorkerSet, and any future third-party CRD) compiles down to a
+single normalized kueue.x-k8s.io/Workload object before admission. Enforcing
+queueName, WorkloadPriorityClass binding, PodSet priorityClassName alignment,
+VIP pool toleration blocking (spec.podSets carries pre-admission user templates;
+Kueue only assigns ResourceFlavor tolerations in status.admission), and
+protected metadata anti-forgery here eliminates per-CRD CEL schema coupling.
+*/}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $kueuePolicyName }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["kueue.x-k8s.io"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["workloads"]
+  matchConditions:
+  - name: not-deleting
+    expression: >-
+      {{ include "workspace.notDeletingSpecCEL" . }}
+  {{- if $exemptNS }}
+  - name: not-exempt-namespace
+    expression: {{ $exemptNS | quote }}
+  {{- end }}
+  - name: not-trusted-controller
+    expression: >-
+      ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)
+  variables:
+  - name: isCreate
+    expression: "request.operation == 'CREATE'"
+  - name: specUnchanged
+    expression: >-
+      !variables.isCreate &&
+      ((!has(dyn(object).spec) && !has(dyn(oldObject).spec)) ||
+       (has(dyn(object).spec) && has(dyn(oldObject).spec) && dyn(object).spec == dyn(oldObject).spec))
+  - name: queueName
+    expression: "has(dyn(object).spec) && has(dyn(object).spec.queueName) ? string(dyn(object).spec.queueName) : ''"
+  - name: wpcName
+    expression: >-
+      !has(dyn(object).spec) ? '' : (
+        (has(dyn(object).spec.priorityClassRef) &&
+         has(dyn(object).spec.priorityClassRef.kind) &&
+         string(dyn(object).spec.priorityClassRef.kind) == 'WorkloadPriorityClass' &&
+         has(dyn(object).spec.priorityClassRef.name))
+          ? string(dyn(object).spec.priorityClassRef.name)
+          : ((has(dyn(object).spec.priorityClassSource) &&
+              string(dyn(object).spec.priorityClassSource) == 'kueue.x-k8s.io/workloadpriorityclass' &&
+              has(dyn(object).spec.priorityClassName))
+             ? string(dyn(object).spec.priorityClassName)
+             : ''))
+  - name: podSets
+    expression: "has(dyn(object).spec) && has(dyn(object).spec.podSets) ? dyn(object).spec.podSets : []"
+  - name: isCoreOwned
+    expression: >-
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller &&
+        o.kind in ['Pod', 'Job', 'Deployment', 'ReplicaSet', 'StatefulSet', 'DaemonSet'])
+  - name: isVerifiedPodTrustedWorkload
+    expression: >-
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Pod') &&
+      variables.podSets.size() > 0 &&
+      variables.podSets.all(ps,
+        has(ps.template) && has(ps.template.metadata) && has(ps.template.metadata.annotations) &&
+        ps.template.metadata.annotations[?'security.workspace.scclabs.dev/trusted-workload'].orValue('') == 'true')
+  validations:
+  - expression: "variables.specUnchanged || variables.queueName != ''"
+    message: "Kueue Workload in a Workspace namespace must specify a non-empty spec.queueName"
+    reason: Invalid
+  - expression: >-
+      variables.specUnchanged ||
+      variables.wpcName == '' ||
+      (variables.queueName == 'reserved' && variables.wpcName == 'ws-reserved') ||
+      (variables.queueName == 'ondemand' && variables.wpcName == 'ws-ondemand') ||
+      (variables.queueName == 'spot' && variables.wpcName == 'ws-spot') ||
+      (!(variables.queueName in ['reserved', 'ondemand', 'spot']) && !(variables.wpcName in ['ws-reserved', 'ws-ondemand']))
+    message: "Kueue Workload WorkloadPriorityClass must match spec.queueName (reserved->ws-reserved, ondemand->ws-ondemand, spot->ws-spot)"
+    reason: Forbidden
+  - expression: >-
+      variables.specUnchanged ||
+      variables.isVerifiedPodTrustedWorkload ||
+      variables.podSets.all(ps,
+        !has(ps.template) || !has(ps.template.spec) || !has(ps.template.spec.priorityClassName) ||
+        string(ps.template.spec.priorityClassName) == '' ||
+        (!string(ps.template.spec.priorityClassName).startsWith('system-') &&
+          (variables.queueName == 'spot'
+            ? string(ps.template.spec.priorityClassName) == 'ws-spot'
+            : (!(variables.queueName in ['reserved', 'ondemand']) || string(ps.template.spec.priorityClassName) != 'ws-spot'))))
+    message: "Kueue Workload podSet priorityClassName must match spec.queueName (ws-spot required on spot, forbidden on reserved/ondemand; system-* forbidden)"
+    reason: Invalid
+  - expression: >-
+      variables.specUnchanged ||
+      variables.isVerifiedPodTrustedWorkload ||
+      variables.podSets.all(ps,
+        !has(ps.template) || !has(ps.template.spec) || !has(ps.template.spec.tolerations) ||
+        ps.template.spec.tolerations.all(t,
+          !((!has(t.key) || t.key == '') && has(t.operator) && t.operator == 'Exists') &&
+          !(has(t.key) && t.key in ['node-role.kubernetes.io/control-plane', 'node-role.kubernetes.io/master', 'CriticalAddonsOnly', 'workspace.scclabs.dev/node-warming']) &&
+          !(has(t.key) && t.key.startsWith('workspace.scclabs.dev/'))))
+    message: "Wildcard Exists, control-plane, and workspace.scclabs.dev/* pool tolerations are platform-managed and forbidden in pre-admission Kueue Workload templates"
+    reason: Forbidden
+  - expression: >-
+      variables.specUnchanged ||
+      variables.isCoreOwned ||
+      variables.podSets.all(ps,
+        !has(ps.template) || !has(ps.template.metadata) || (
+          (!has(ps.template.metadata.annotations) || ps.template.metadata.annotations.all(k,
+            !(k.startsWith('security.workspace.scclabs.dev/') ||
+              k == 'kueue.x-k8s.io/workload' ||
+              [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p))
+              {{- if $forbiddenCNICEL }} || (k in [{{ $forbiddenCNICEL }}]){{- end }}
+              {{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))) &&
+          (!has(ps.template.metadata.labels) || ps.template.metadata.labels.all(k,
+            !(k == 'workspace.scclabs.dev/workload-role' ||
+              k == 'workspace.scclabs.dev/queue-class' ||
+              k in ['kueue.x-k8s.io/podset', 'kueue.x-k8s.io/cluster-queue-name', 'kueue.x-k8s.io/workload']
+              {{- if $devbox }} || k == 'devbox.scclabs.dev/workload-role'{{- end }} ||
+              k.startsWith('security.workspace.scclabs.dev/') ||
+              [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p))
+              {{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }})))))
+    message: "Protected platform metadata (security.workspace.scclabs.dev/*, workspace.scclabs.dev/workload-role, Kueue admission tracking, and CNI annotations) cannot be embedded in Kueue Workload podSet templates"
+    reason: Forbidden
+---
+{{ include "workspace.vapBindings" (dict "context" $ "policyName" $kueuePolicyName "bindingSuffix" "kueue-workload-policy-binding" "legacySuffix" "kueue-workload-legacy-binding" "actions" $tenantActions "labelKey" "workspace.scclabs.dev/kueue-managed" "labelValue" "true" "legacyExcludeKeys" (list "workspace.scclabs.dev/security-policy" "workspace.scclabs.dev/queue-managed")) }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" "kueue-workload-policy-qm-binding" "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" $ }}
+    helm.sh/chart: {{ $.Chart.Name }}-{{ $.Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+spec:
+  policyName: {{ $kueuePolicyName }}
   validationActions:
   {{- range $tenantActions }}
   - {{ . }}

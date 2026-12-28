@@ -527,19 +527,6 @@ true
 {{- end -}}
 {{- end }}
 
-{{- define "workspace.requireDevBoxPolicy" -}}
-{{- if ne (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
-false
-{{- else -}}
-{{-   $adm := .Values.admissionPolicy | default dict -}}
-{{-   if and (hasKey $adm "requireDevBoxInstanceTypeAndQueue") (not (kindIs "invalid" $adm.requireDevBoxInstanceTypeAndQueue)) -}}
-{{-     printf "%t" $adm.requireDevBoxInstanceTypeAndQueue -}}
-{{-   else -}}
-true
-{{-   end -}}
-{{- end -}}
-{{- end }}
-
 {{- define "workspace.requireKueueOnStandalonePods" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
 {{- if and (hasKey $adm "requireKueueOnStandalonePods") (not (kindIs "invalid" $adm.requireKueueOnStandalonePods)) -}}
@@ -593,8 +580,11 @@ Input dict:
 
 {{/*
 Extra trusted ServiceAccount prefixes beyond the release namespace.
-Defaults to empty (release namespace only), adding devbox-system only when
-integrations.devbox.enabled=true. Returns JSON {"items": [...]}.
+Defaults to empty (release namespace only). Workload controllers such as
+devbox-system, training-system, and inference-system stay in
+trustedControllerNamespaces (not trustedServiceAccountPrefixes) so their Pods
+remain governed by Pod-level tenant-policy and image-policy instead of
+bypassing them. Returns JSON {"items": [...]}.
 */}}
 {{- define "workspace.trustedSAPrefixesExtraData" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
@@ -602,8 +592,6 @@ integrations.devbox.enabled=true. Returns JSON {"items": [...]}.
 {{- if and (hasKey $adm "trustedServiceAccountPrefixes") (not (kindIs "invalid" $adm.trustedServiceAccountPrefixes)) -}}
 {{-   $extra = $adm.trustedServiceAccountPrefixes -}}
 {{-   $_ := include "workspace.celStringList" (dict "items" $extra "field" "admissionPolicy.trustedServiceAccountPrefixes" "requireSAPrefix" true) -}}
-{{- else if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
-{{-   $extra = list "system:serviceaccount:devbox-system:" -}}
 {{- end -}}
 {{- dict "items" ($extra | uniq) | toJson -}}
 {{- end }}

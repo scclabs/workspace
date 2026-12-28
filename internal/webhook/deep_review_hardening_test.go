@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -245,7 +246,15 @@ func TestDeepReviewHardening_C02_LWSKueueReinvocationAndWorkerStatefulSet(t *tes
 			},
 		},
 	}
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, workerSTS).Build()
+	lwsRF := newTestResourceFlavor("h800-pool", corev1.Toleration{
+		Key:      "workspace.scclabs.dev/pool",
+		Value:    "h800",
+		Operator: corev1.TolerationOpEqual,
+		Effect:   corev1.TaintEffectNoSchedule,
+	})
+	workerSTS.UID = types.UID("uid-lws-sts-0")
+	lwsWL := newTestKueueWorkload("team-a", "lws-my-lws-0", naming.SpotQueueName, workerSTS.UID, true, "h800-pool")
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, workerSTS, lwsRF, lwsWL).Build()
 	wm := &WorkloadMutator{
 		Client:       cl,
 		KueueEnabled: true,
@@ -319,6 +328,7 @@ func TestDeepReviewHardening_C02_LWSKueueReinvocationAndWorkerStatefulSet(t *tes
 				APIVersion: "apps/v1",
 				Kind:       kindStatefulSet,
 				Name:       "my-lws-0",
+				UID:        workerSTS.UID,
 				Controller: new(true),
 			}},
 		},

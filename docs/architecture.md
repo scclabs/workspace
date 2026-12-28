@@ -89,7 +89,7 @@ Workspace ──────────────────► WorkspaceRec
   1. **聚合 RBAC**：通过 `workspace.resourceName` 安装带 `workspace.scclabs.dev/aggregate-to-{edit,view,external-runner,agent-runner,catalog-viewer}: "true"` 标签的独立 `ClusterRole`（`workspace-admin` 自动聚合 `edit`）；
   2. **Webhook 与 `manager-role`**：仅在对应开关开启时为第三方 CRD 添加 Webhook 规则与只读 `get`/`list`/`watch` 权限；
   3. **Manager 参数**：自动注入 `--enabled-integrations=<csv>`，确保控制器与 Webhook 的集成信任边界与 Helm 渲染强绑定；
-  4. **VAP 规则**：按需启用 `devbox-policy` / `devbox-image-policy`、`overlay.nri.scclabs.dev/*`、`workspace-jfs-mask`、`httproute-policy` 及第三方工作负载队列规则，并自动将对应控制器命名空间加入 `trustedControllerNamespaces`；
+  4. **VAP 规则**：按需在稳定的底层资源面（`Pod`、`Secret`、`HTTPRoute`）启用 `DevBox` 定向最小放行、`overlay.nri.scclabs.dev/*`、`workspace-jfs-mask`、`httproute-policy` 保护，并自动将对应控制器命名空间加入 `trustedControllerNamespaces`；所有现有及未来 Kueue 工作负载统一由 `kueue-workload-policy`（`kueue.x-k8s.io/Workload`）与 `tenant-policy`（`v1/Pod`）兜底，无需为第三方 CRD 编写随 Schema 演进的专属 CEL 策略；
   5. **`workspace-platform` ConfigMap**：同步写入已启用的 `integrations.*`、`storage.csiConfigMasks` 与 `security.trustedControllerNamespaces`。
 
 ## 横向分片、Webhook 弹性分离与模板物化

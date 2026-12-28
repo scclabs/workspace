@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/scclabs/workspace/pkg/platform"
@@ -32,6 +33,8 @@ const (
 	defaultWebhookCacheMaxEntries = 65536
 	defaultRDMAOwnerCacheTTL      = 15 * time.Second
 	defaultOwnerVerifyCacheTTL    = 1 * time.Second
+	defaultKueueWorkloadCacheTTL  = 5 * time.Second
+	defaultResourceFlavorCacheTTL = 15 * time.Second
 	defaultPVCMaskPositiveTTL     = 60 * time.Second
 	defaultPVCMaskNegativeTTL     = 5 * time.Second
 
@@ -342,4 +345,96 @@ func (c *ownerVerifyCache) set(key rdmaOwnerCacheKey, val bool) {
 
 func (c *ownerVerifyCache) markVerified(key rdmaOwnerCacheKey) {
 	c.set(key, true)
+}
+
+type kueueWorkloadCacheKey struct {
+	namespace    string
+	workloadName string
+	ownerUID     types.UID
+}
+
+func (k kueueWorkloadCacheKey) shard() int {
+	return hashShardStrings(k.namespace, k.workloadName, string(k.ownerUID))
+}
+
+func (k kueueWorkloadCacheKey) flightKey() string {
+	return k.namespace + "\x00" + k.workloadName + "\x00" + string(k.ownerUID)
+}
+
+type kueueAdmittedWorkloadInfo struct {
+	workloadName    string
+	queueName       string
+	poolTolerations []corev1.Toleration
+}
+
+// kueueWorkloadCache caches verified admitted Kueue Workloads and their
+// assigned ResourceFlavor pool tolerations for PodMutator so large distributed
+// job fan-outs avoid redundant APIServer GET/LIST calls.
+type kueueWorkloadCache struct {
+	maxEntries int
+	ttl        time.Duration
+	now        func() time.Time
+	lru        shardedLRUCache[kueueWorkloadCacheKey, kueueAdmittedWorkloadInfo]
+	flight     singleflight.Group
+}
+
+func (c *kueueWorkloadCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *kueueWorkloadCache) entryTTL() time.Duration {
+	if c.ttl > 0 {
+		return c.ttl
+	}
+	return defaultKueueWorkloadCacheTTL
+}
+
+func (c *kueueWorkloadCache) get(key kueueWorkloadCacheKey) (kueueAdmittedWorkloadInfo, bool) {
+	return c.lru.get(key, c.currentTime())
+}
+
+func (c *kueueWorkloadCache) set(key kueueWorkloadCacheKey, info kueueAdmittedWorkloadInfo) {
+	c.lru.set(key, info, c.currentTime(), c.entryTTL(), c.maxEntries)
+}
+
+type flavorCacheKey struct {
+	name string
+}
+
+func (k flavorCacheKey) shard() int {
+	return hashShardStrings(k.name)
+}
+
+// resourceFlavorCache caches Kueue ResourceFlavor pool tolerations for a short TTL.
+type resourceFlavorCache struct {
+	maxEntries int
+	ttl        time.Duration
+	now        func() time.Time
+	lru        shardedLRUCache[flavorCacheKey, []corev1.Toleration]
+	flight     singleflight.Group
+}
+
+func (c *resourceFlavorCache) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *resourceFlavorCache) entryTTL() time.Duration {
+	if c.ttl > 0 {
+		return c.ttl
+	}
+	return defaultResourceFlavorCacheTTL
+}
+
+func (c *resourceFlavorCache) get(name string) ([]corev1.Toleration, bool) {
+	return c.lru.get(flavorCacheKey{name: name}, c.currentTime())
+}
+
+func (c *resourceFlavorCache) set(name string, tols []corev1.Toleration) {
+	c.lru.set(flavorCacheKey{name: name}, tols, c.currentTime(), c.entryTTL(), c.maxEntries)
 }

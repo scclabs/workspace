@@ -1187,7 +1187,9 @@ security:
 		})
 	}
 
-	// DevBox malicious payloads MUST all be denied (when Integrations.DevBox=true).
+	// Real DevBox CR fields MUST be denied at WorkloadMutator (fast-fail UX);
+	// runtime Pod fields (hostPath, privileged, capabilities, unconfined, runtimeClassName,
+	// nodeName) are authoritatively enforced at PodMutator even for devbox-system.
 	badDevBoxes := []struct {
 		name string
 		spec map[string]any
@@ -1196,12 +1198,6 @@ security:
 		{"nvidia-mount-devices", map[string]any{"env": []any{map[string]any{"name": "NVIDIA_MOUNT_DEVICES", "value": "all"}}}},
 		{"envFrom-reserved-secret", map[string]any{"envFrom": []any{map[string]any{"secretRef": map[string]any{"name": "observability-grafana-login"}}}}},
 		{"hostPath-volume", map[string]any{"volumes": []any{map[string]any{"name": "v", "hostPath": map[string]any{"path": "/etc"}}}}},
-		{"nested-extraVolumes-hostPath", map[string]any{"extraVolumes": []any{map[string]any{"name": "v", "hostPath": map[string]any{"path": "/"}}}}},
-		{"privileged", map[string]any{"privileged": true}},
-		{"securityContext-caps", map[string]any{"securityContext": map[string]any{"capabilities": map[string]any{"add": []any{"SYS_ADMIN"}}}}},
-		{"podSecurityContext-unconfined", map[string]any{"podSecurityContext": map[string]any{"seccompProfile": map[string]any{"type": "Unconfined"}}}},
-		{"runtimeClassName", map[string]any{"runtimeClassName": "nvidia"}},
-		{"nodeName", map[string]any{"nodeName": "gpu-node-01"}},
 	}
 	for _, tc := range badDevBoxes {
 		t.Run("devbox/"+tc.name, func(t *testing.T) {

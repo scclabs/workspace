@@ -194,6 +194,10 @@ const (
 	// AnnotationMIGGranted is stamped by PodMutator on Pods whose nvidia.com/mig-* resource
 	// was authoritatively injected from an admin-curated MIG InstanceType.
 	AnnotationMIGGranted = "security.workspace.scclabs.dev/mig-granted"
+	// AnnotationKueueAdmitted is stamped by PodMutator on controller-owned child Pods
+	// after verifying that a matching Kueue Workload is Admitted in the namespace and
+	// that any workspace.scclabs.dev/* pool tolerations match its assigned ResourceFlavors.
+	AnnotationKueueAdmitted = "security.workspace.scclabs.dev/kueue-admitted"
 	// AnnotationTrustedWorkload is stamped by WorkloadMutator onto PodTemplates submitted
 	// by trusted platform controllers so kube-system ReplicaSet/StatefulSet/DaemonSet
 	// controllers can instantiate them without tenant InstanceType/Kueue gating.
