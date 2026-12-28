@@ -62,24 +62,50 @@ var _ = Describe("Control Plane, Admission Plumbing & Metrics", func() {
 			Expect(logs).NotTo(ContainSubstring("Observed a panic"), "pod %s must not have controller panics", p.Name)
 		}
 
-		By("verifying core ValidatingAdmissionPolicies and MutatingWebhookConfiguration are active")
+		By("verifying refactored ValidatingAdmissionPolicies, retired CRD VAP absence, zero CEL warnings, and MutatingWebhookConfiguration")
 		vaps, err := env.Kube.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		vapNames := make(map[string]bool, len(vaps.Items))
 		for i := range vaps.Items {
-			vapNames[vaps.Items[i].Name] = true
+			vap := &vaps.Items[i]
+			vapNames[vap.Name] = true
+			if strings.HasPrefix(vap.Name, "workspace-") && vap.Status.TypeChecking != nil {
+				Expect(vap.Status.TypeChecking.ExpressionWarnings).To(BeEmpty(),
+					"VAP %s must have zero CEL type-checking warnings", vap.Name)
+			}
 		}
-		for _, required := range []string{
+		requiredVAPs := []string{
 			"workspace-adopt-scope-policy",
+			"workspace-job-helper-policy",
 			"workspace-namespace-label-guard",
 			"workspace-platform-rb-scope-policy",
 			"workspace-pod-hardening-policy",
 			"workspace-secret-policy",
 			"workspace-service-policy",
 			"workspace-tenant-policy",
+			"workspace-workload-hardening-policy",
 			"workspace-workspace-deletion-guard",
-		} {
+		}
+		if env.Capabilities.HasKueue {
+			requiredVAPs = append(requiredVAPs,
+				"workspace-workload-queue-policy",
+				"workspace-kueue-workload-policy",
+			)
+		}
+		if env.Capabilities.HasGatewayAPI && env.Capabilities.SharedGatewayName != "" {
+			requiredVAPs = append(requiredVAPs, "workspace-httproute-policy")
+		}
+		for _, required := range requiredVAPs {
 			Expect(vapNames[required]).To(BeTrue(), "expected active VAP %s", required)
+		}
+		// Retired third-party workload CRD VAPs must remain absent after Pod/Kueue-Workload decoupling.
+		for _, retired := range []string{
+			"workspace-devbox-policy",
+			"workspace-devbox-hardening-policy",
+			"workspace-devbox-image-policy",
+			"workspace-crd-workload-policy",
+		} {
+			Expect(vapNames[retired]).To(BeFalse(), "retired third-party CRD VAP %s must not be installed", retired)
 		}
 
 		mwcs, err := env.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, metav1.ListOptions{})

@@ -86,6 +86,7 @@ const (
 var (
 	gvrClusterQueue   = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "clusterqueues"}
 	gvrLocalQueue     = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "localqueues"}
+	gvrKueueWorkload  = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads"}
 	gvrCohort         = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "cohorts"}
 	gvrTopology       = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "topologies"}
 	gvrFlavor         = schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "resourceflavors"}
@@ -823,6 +824,44 @@ func (e *TestEnv) SweepOrphans(ctx context.Context, runID string) error {
 	listOpts := metav1.ListOptions{LabelSelector: sel.String()}
 	var errs []error
 
+	// 0. Delete any DevBox CRs in run-scoped namespaces first so devbox-controller-manager
+	// can finalize them cleanly while namespace ServiceAccounts (e.g. ws-agent-runner) still exist.
+	if e.Capabilities.HasDevBox {
+		if dbList, err := e.Dynamic.Resource(gvrDevBox).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err == nil {
+			var pendingBoxes []types.NamespacedName
+			for i := range dbList.Items {
+				db := &dbList.Items[i]
+				if db.GetLabels()[e2eRunLabel] == runID || strings.HasPrefix(db.GetNamespace(), runID+"-") {
+					_ = e.Dynamic.Resource(gvrDevBox).Namespace(db.GetNamespace()).Delete(ctx, db.GetName(), metav1.DeleteOptions{})
+					pendingBoxes = append(pendingBoxes, types.NamespacedName{Namespace: db.GetNamespace(), Name: db.GetName()})
+				}
+			}
+			for _, key := range pendingBoxes {
+				deadline := time.Now().Add(45 * time.Second)
+				for time.Now().Before(deadline) {
+					_, getErr := e.Dynamic.Resource(gvrDevBox).Namespace(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{})
+					if apierrors.IsNotFound(getErr) {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(pollInterval):
+					}
+				}
+				// Fallback: if DevBox is still stuck on its operator finalizer (e.g. after a namespace-level crash),
+				// clear kubernetesAccess + finalizers so namespace teardown never stalls.
+				if _, getErr := e.Dynamic.Resource(gvrDevBox).Namespace(key.Namespace).Get(ctx, key.Name, metav1.GetOptions{}); getErr == nil {
+					_, _ = e.Dynamic.Resource(gvrDevBox).Namespace(key.Namespace).Patch(
+						ctx, key.Name, types.MergePatchType,
+						[]byte(`{"spec":{"kubernetesAccess":null},"metadata":{"finalizers":[]}}`),
+						metav1.PatchOptions{},
+					)
+				}
+			}
+		}
+	}
+
 	// 1. Delete Workspaces first so controllers cleanly reclaim ClusterQueues, LocalQueues, Harbor projects, and managed Namespaces.
 	var wsList workspacev1alpha1.WorkspaceList
 	if err := e.Client.List(ctx, &wsList, ctrlclient.MatchingLabels{e2eRunLabel: runID}); err != nil {
@@ -1084,6 +1123,22 @@ func (e *TestEnv) AssertZeroOrphans(ctx context.Context, runID string) {
 					g.Expect(name).NotTo(HavePrefix("ws-topo-"+runID+"-"), "orphaned %s/%s", gvr.Resource, name)
 					g.Expect(name).NotTo(HavePrefix("shared-"+runID+"-"), "orphaned %s/%s", gvr.Resource, name)
 				}
+			}
+			wlList, err := e.Dynamic.Resource(gvrKueueWorkload).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			for i := range wlList.Items {
+				wl := &wlList.Items[i]
+				g.Expect(wl.GetNamespace()).NotTo(HavePrefix(runID+"-"), "orphaned kueue Workload %s/%s", wl.GetNamespace(), wl.GetName())
+				g.Expect(wl.GetLabels()[e2eRunLabel]).NotTo(Equal(runID), "orphaned kueue Workload %s/%s", wl.GetNamespace(), wl.GetName())
+			}
+		}
+		if e.Capabilities.HasDevBox {
+			dbList, err := e.Dynamic.Resource(gvrDevBox).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+			g.Expect(err).NotTo(HaveOccurred())
+			for i := range dbList.Items {
+				db := &dbList.Items[i]
+				g.Expect(db.GetNamespace()).NotTo(HavePrefix(runID+"-"), "orphaned DevBox %s/%s", db.GetNamespace(), db.GetName())
+				g.Expect(db.GetLabels()[e2eRunLabel]).NotTo(Equal(runID), "orphaned DevBox %s/%s", db.GetNamespace(), db.GetName())
 			}
 		}
 	}, 90*time.Second, time.Second).Should(Succeed())
