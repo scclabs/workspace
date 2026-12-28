@@ -44,6 +44,31 @@ const (
 	maxKueueOwnerWalkHops      = 5
 )
 
+func podHasWorkspacePoolToleration(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for i := range pod.Spec.Tolerations {
+		if strings.HasPrefix(pod.Spec.Tolerations[i].Key, "workspace.scclabs.dev/") {
+			return true
+		}
+	}
+	return false
+}
+
+func podIsLWSSuspendingChild(
+	pod *corev1.Pod,
+	username string,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) bool {
+	return pod != nil &&
+		isLWSEnabled(cfg, enabledIntegrations) &&
+		username == saSSController &&
+		hasControllerOwnerKind(pod.OwnerReferences, kindStatefulSet) &&
+		pod.Annotations[annotationKueuePodSuspendingParent] == lwsSuspendingParentValue
+}
+
 // podClaimsKueueAdmittedParent reports whether a controller-owned Pod is being
 // created under a parent workload managed by Kueue (rather than standalone /
 // Pod-integration Pods gated directly by Kueue's pod webhook).
@@ -62,7 +87,10 @@ func podClaimsKueueAdmittedParent(
 	if pod.Labels[labelKueuePodSet] != "" || pod.Annotations[labelKueueWorkload] != "" {
 		return true
 	}
-	return podHasKueueSuspendedParent(pod, username, cfg, enabledIntegrations)
+	if hasKueueSuspendedParent(pod.OwnerReferences) {
+		return true
+	}
+	return podIsLWSSuspendingChild(pod, username, cfg, enabledIntegrations)
 }
 
 // verifyKueueAdmittedParent verifies that a controller-owned Pod claiming
@@ -88,15 +116,24 @@ func (m *PodMutator) verifyKueueAdmittedParent(
 	if !podClaimsKueueAdmittedParent(pod, username, cfg, m.EnabledIntegrations) {
 		return nil, nil
 	}
+	lwsPreAdmission := podIsLWSSuspendingChild(pod, username, cfg, m.EnabledIntegrations) &&
+		pod.Labels[labelKueuePodSet] == "" &&
+		pod.Annotations[labelKueueWorkload] == ""
 	if m.Client == nil {
+		if lwsPreAdmission && !podHasWorkspacePoolToleration(pod) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("cannot verify admitted Kueue Workload for %s/%s without API client", firstRef.Kind, firstRef.Name)
 	}
 
 	wlName := strings.TrimSpace(pod.Annotations[labelKueueWorkload])
+	podSetName := strings.TrimSpace(pod.Labels[labelKueuePodSet])
 	cacheKey := kueueWorkloadCacheKey{
 		namespace:    nsName,
 		workloadName: wlName,
+		ownerName:    firstRef.Name,
 		ownerUID:     firstRef.UID,
+		podSet:       podSetName,
 	}
 	var info kueueAdmittedWorkloadInfo
 	if firstRef.UID != "" {
@@ -113,7 +150,7 @@ func (m *PodMutator) verifyKueueAdmittedParent(
 			}
 			sfCtx, sfCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer sfCancel()
-			resolved, resolveErr := m.resolveAdmittedKueueWorkload(sfCtx, nsName, pod.OwnerReferences, wlName)
+			resolved, resolveErr := m.resolveAdmittedKueueWorkload(sfCtx, nsName, pod.OwnerReferences, wlName, podSetName)
 			if resolveErr != nil {
 				return kueueAdmittedWorkloadInfo{}, resolveErr
 			}
@@ -123,6 +160,12 @@ func (m *PodMutator) verifyKueueAdmittedParent(
 			return resolved, nil
 		})
 		if err != nil {
+			// LeaderWorkerSet Pods without pool tolerations or kueue podset/workload
+			// markers are gated pre-admission by Kueue's mpod.kb.io; let them pass
+			// through to mpod.kb.io instead of deadlocking when no Workload exists yet.
+			if lwsPreAdmission && !podHasWorkspacePoolToleration(pod) {
+				return nil, nil
+			}
 			return nil, err
 		}
 		info = res.(kueueAdmittedWorkloadInfo)
@@ -153,11 +196,14 @@ func (m *PodMutator) resolveAdmittedKueueWorkload(
 	ctx context.Context,
 	nsName string,
 	podOwnerRefs []metav1.OwnerReference,
-	annotatedWLName string,
+	annotatedWLName, podSetName string,
 ) (kueueAdmittedWorkloadInfo, error) {
 	ancestorUIDs, err := m.collectVerifiedAncestorUIDs(ctx, nsName, podOwnerRefs)
 	if err != nil {
 		return kueueAdmittedWorkloadInfo{}, err
+	}
+	if len(ancestorUIDs) == 0 {
+		return kueueAdmittedWorkloadInfo{}, fmt.Errorf("pod has no verifiable controller owner UID in namespace %s", nsName)
 	}
 
 	wl, err := m.fetchMatchingKueueWorkload(ctx, nsName, annotatedWLName, ancestorUIDs)
@@ -165,9 +211,9 @@ func (m *PodMutator) resolveAdmittedKueueWorkload(
 		return kueueAdmittedWorkloadInfo{}, err
 	}
 	if !isKueueWorkloadAdmitted(wl) {
-		return kueueAdmittedWorkloadInfo{}, fmt.Errorf("parent Kueue Workload %s/%s is not Admitted", nsName, wl.GetName())
+		return kueueAdmittedWorkloadInfo{}, fmt.Errorf("parent Kueue Workload %s/%s is not actively Admitted", nsName, wl.GetName())
 	}
-	if len(ancestorUIDs) > 0 && !kueueWorkloadMatchesAncestorUIDs(wl, ancestorUIDs) {
+	if !kueueWorkloadMatchesAncestorUIDs(wl, ancestorUIDs) {
 		return kueueAdmittedWorkloadInfo{}, fmt.Errorf("kueue Workload %s/%s does not match this Pod's verified controller owner chain", nsName, wl.GetName())
 	}
 	queueName, _, _ := unstructured.NestedString(wl.Object, "spec", "queueName")
@@ -176,7 +222,7 @@ func (m *PodMutator) resolveAdmittedKueueWorkload(
 		return kueueAdmittedWorkloadInfo{}, fmt.Errorf("kueue Workload %s/%s has empty spec.queueName", nsName, wl.GetName())
 	}
 
-	poolTols, err := m.collectWorkloadFlavorPoolTolerations(ctx, wl)
+	poolTols, err := m.collectWorkloadFlavorPoolTolerations(ctx, wl, podSetName)
 	if err != nil {
 		return kueueAdmittedWorkloadInfo{}, err
 	}
@@ -191,7 +237,18 @@ func (m *PodMutator) resolveAdmittedKueueWorkload(
 // ownerReferences starting from the Pod, verifying ownerRef.UID == obj.UID on
 // every readable hop. If a higher-level third-party CRD is unreadable (403 or
 // NoMatch), UIDs already collected from lower trusted controller hops remain valid.
-// A UID mismatch on any readable hop always fails closed.
+// A UID mismatch, 404 NotFound, or transient API error always fails closed.
+func isKnownWebhookOwnerKind(kind string) bool {
+	switch kind {
+	case kindJob, kindReplicaSet, kindStatefulSet, kindDaemonSet, kindDeployment, "Pod",
+		kindJobSet, kindTrainJob, kindLeaderWorkerSet, kindRayCluster, kindRayJob,
+		kindDevBox, kindSandbox,
+		kindMPIJob, kindPyTorchJob, kindTFJob, kindPaddleJob, kindXGBoostJob, kindJAXJob:
+		return true
+	}
+	return false
+}
+
 func (m *PodMutator) collectVerifiedAncestorUIDs(
 	ctx context.Context,
 	nsName string,
@@ -199,12 +256,13 @@ func (m *PodMutator) collectVerifiedAncestorUIDs(
 ) ([]types.UID, error) {
 	var uids []types.UID
 	curRefs := refs
-	for range maxKueueOwnerWalkHops {
+	for hop := range maxKueueOwnerWalkHops {
 		ref := controllerOwnerRef(curRefs)
 		if ref == nil {
 			break
 		}
-		nextRefs, ok, err := m.readOwnerRefsVerified(ctx, nsName, ref)
+		allowNotFound := hop > 0 || !isKnownWebhookOwnerKind(ref.Kind)
+		nextRefs, ok, err := m.readOwnerRefsVerified(ctx, nsName, ref, allowNotFound)
 		if err != nil {
 			return nil, err
 		}
@@ -223,6 +281,7 @@ func (m *PodMutator) readOwnerRefsVerified(
 	ctx context.Context,
 	nsName string,
 	ref *metav1.OwnerReference,
+	allowNotFound bool,
 ) ([]metav1.OwnerReference, bool, error) {
 	if m.MetadataReader != nil {
 		if meta, err := fetchOwnerMetadata(ctx, m.MetadataReader, nsName, ref); err == nil {
@@ -238,15 +297,28 @@ func (m *PodMutator) readOwnerRefsVerified(
 		return meta.OwnerReferences, true, nil
 	} else if strings.Contains(err.Error(), "UID mismatch") {
 		return nil, false, err
-	} else if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || apimeta.IsNoMatchError(err) {
+	} else if apierrors.IsNotFound(err) {
+		if allowNotFound {
+			return nil, false, nil
+		}
+		return nil, false, err
+	} else if apierrors.IsForbidden(err) || apimeta.IsNoMatchError(err) {
 		return nil, false, nil
 	}
 	if obj, err := fetchOwnerObject(ctx, m.Client, nsName, ref); err == nil {
 		return obj.GetOwnerReferences(), true, nil
 	} else if strings.Contains(err.Error(), "UID mismatch") {
 		return nil, false, err
+	} else if apierrors.IsNotFound(err) {
+		if allowNotFound {
+			return nil, false, nil
+		}
+		return nil, false, err
+	} else if apierrors.IsForbidden(err) || apimeta.IsNoMatchError(err) {
+		return nil, false, nil
+	} else {
+		return nil, false, err
 	}
-	return nil, false, nil
 }
 
 func (m *PodMutator) fetchMatchingKueueWorkload(
@@ -263,6 +335,7 @@ func (m *PodMutator) fetchMatchingKueueWorkload(
 		}
 		return wl, nil
 	}
+	var fallback *unstructured.Unstructured
 	for _, uid := range ancestorUIDs {
 		list := &unstructured.UnstructuredList{}
 		list.SetGroupVersionKind(kueue.WorkloadGVK.GroupVersion().WithKind("WorkloadList"))
@@ -277,31 +350,45 @@ func (m *PodMutator) fetchMatchingKueueWorkload(
 				return &list.Items[i], nil
 			}
 		}
-		if len(list.Items) > 0 {
-			return &list.Items[0], nil
+		if fallback == nil && len(list.Items) > 0 {
+			fallback = list.Items[0].DeepCopy()
 		}
+	}
+	if fallback != nil {
+		return fallback, nil
 	}
 	return nil, fmt.Errorf("no admitted Kueue Workload found for controller-owned Pod in namespace %s", nsName)
 }
 
 func isKueueWorkloadAdmitted(wl *unstructured.Unstructured) bool {
-	if wl == nil {
+	if wl == nil || !wl.GetDeletionTimestamp().IsZero() {
+		return false
+	}
+	if active, found, err := unstructured.NestedBool(wl.Object, "spec", "active"); err == nil && found && !active {
 		return false
 	}
 	conds, found, err := unstructured.NestedSlice(wl.Object, "status", "conditions")
 	if err != nil || !found {
 		return false
 	}
+	admitted := false
 	for _, raw := range conds {
 		m, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
-		if m["type"] == "Admitted" && m["status"] == "True" {
-			return true
+		status, _ := m["status"].(string)
+		if status != "True" {
+			continue
+		}
+		switch m["type"] {
+		case "Admitted":
+			admitted = true
+		case "Finished", "Evicted":
+			return false
 		}
 	}
-	return false
+	return admitted
 }
 
 func kueueWorkloadMatchesAncestorUIDs(wl *unstructured.Unstructured, ancestorUIDs []types.UID) bool {
@@ -324,8 +411,9 @@ func kueueWorkloadMatchesAncestorUIDs(wl *unstructured.Unstructured, ancestorUID
 func (m *PodMutator) collectWorkloadFlavorPoolTolerations(
 	ctx context.Context,
 	wl *unstructured.Unstructured,
+	podSetName string,
 ) ([]corev1.Toleration, error) {
-	flavorNames := extractWorkloadAssignedFlavors(wl)
+	flavorNames := extractWorkloadAssignedFlavors(wl, podSetName)
 	if len(flavorNames) == 0 {
 		return nil, nil
 	}
@@ -336,7 +424,7 @@ func (m *PodMutator) collectWorkloadFlavorPoolTolerations(
 			return nil, err
 		}
 		for i := range tols {
-			if !slices.Contains(out, tols[i]) {
+			if !tolerationSliceContains(out, tols[i]) {
 				out = append(out, tols[i])
 			}
 		}
@@ -344,7 +432,25 @@ func (m *PodMutator) collectWorkloadFlavorPoolTolerations(
 	return out, nil
 }
 
-func extractWorkloadAssignedFlavors(wl *unstructured.Unstructured) []string {
+func extractAssignmentFlavors(item map[string]any) []string {
+	flavors, ok := item["flavors"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	var names []string
+	for _, flvRaw := range flavors {
+		if flv, ok := flvRaw.(string); ok {
+			flv = strings.TrimSpace(flv)
+			if flv != "" && !slices.Contains(names, flv) {
+				names = append(names, flv)
+			}
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func extractWorkloadAssignedFlavors(wl *unstructured.Unstructured, podSetName string) []string {
 	if wl == nil {
 		return nil
 	}
@@ -352,27 +458,41 @@ func extractWorkloadAssignedFlavors(wl *unstructured.Unstructured) []string {
 	if err != nil || !found {
 		return nil
 	}
-	var names []string
+	podSetName = strings.TrimSpace(podSetName)
+	if podSetName != "" {
+		for _, raw := range assignments {
+			item, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, _ := item["name"].(string); strings.TrimSpace(name) == podSetName {
+				return extractAssignmentFlavors(item)
+			}
+		}
+		return nil
+	}
+	// No kueue.x-k8s.io/podset label on Pod: if the Workload has one podSet, use its
+	// flavors; if it has multiple podSets, intersect flavors common to all podSets so
+	// an unlabeled Pod cannot borrow VIP flavor tolerations assigned to another podSet.
+	var common []string
+	first := true
 	for _, raw := range assignments {
 		item, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
-		flavors, ok := item["flavors"].(map[string]any)
-		if !ok {
+		cur := extractAssignmentFlavors(item)
+		if first {
+			common = cur
+			first = false
 			continue
 		}
-		for _, flvRaw := range flavors {
-			if flv, ok := flvRaw.(string); ok {
-				flv = strings.TrimSpace(flv)
-				if flv != "" && !slices.Contains(names, flv) {
-					names = append(names, flv)
-				}
-			}
-		}
+		common = slices.DeleteFunc(common, func(f string) bool {
+			return !slices.Contains(cur, f)
+		})
 	}
-	slices.Sort(names)
-	return names
+	slices.Sort(common)
+	return common
 }
 
 func (m *PodMutator) getResourceFlavorPoolTolerations(ctx context.Context, flavorName string) ([]corev1.Toleration, error) {

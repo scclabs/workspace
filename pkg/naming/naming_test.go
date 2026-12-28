@@ -174,3 +174,31 @@ func TestV024NamingHelpersAndConstants(t *testing.T) {
 		t.Errorf("DepartmentCohortName(long) = %q (len %d)", got, len(got))
 	}
 }
+
+func TestDeepAudit_H13c_L01_GPUSlugBoundariesAndBoundedName(t *testing.T) {
+	// H-13c: Workstation GPUs must not collide with shorter datacenter slugs.
+	for in, want := range map[string]string{
+		"NVIDIA-RTX-A4000":      "nvidia-rtx-a4000",
+		"NVIDIA-RTX-A1000":      "nvidia-rtx-a1000",
+		"NVIDIA-L4000":          "nvidia-l4000",
+		"NVIDIA-T400":           "nvidia-t400",
+		"NVIDIA-A40":            "a40",
+		"NVIDIA-A100-SXM4-80GB": "a100",
+		"Tesla-T4":              "t4",
+		"NVIDIA-L40":            "l40",
+		"NVIDIA-L40S":           "l40s",
+		"RTX5090":               "5090",
+		"Huawei-Ascend910B":     "910b",
+	} {
+		if got := GPUSlug(in); got != want {
+			t.Errorf("H-13c: GPUSlug(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// L-01: BoundedName on >63 chars with all-hyphen prefix must not emit a leading dash.
+	allHyphens := "---------------------------------------------------------------x"
+	got := BoundedName(allHyphens)
+	if len(got) == 0 || len(got) > 63 || got[0] == '-' {
+		t.Fatalf("L-01: BoundedName(allHyphens) = %q (must be valid non-leading-dash label <=63 chars)", got)
+	}
+}

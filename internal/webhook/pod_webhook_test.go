@@ -488,16 +488,19 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 	}); respFake.Allowed {
 		t.Fatal("expected untrusted fake-Job-owned helper spoof to be denied")
 	}
-	// Genuine kube-system:job-controller creating a Job-owned helper pod is allowed.
+	// Genuine kube-system:job-controller creating a DevBox helper pod is allowed
+	// without InstanceType injection while still receiving baseline security hardening.
 	if respJobHelper := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "team-a",
 			UserInfo:  authnv1.UserInfo{Username: saJobController},
 			Object:    runtime.RawExtension{Raw: rawFakeOwnerHelper},
 		},
-	}); !respJobHelper.Allowed || len(respJobHelper.Patches) != 0 {
-		t.Fatalf("expected job-controller helper pod allowed with no patches, got allowed=%v patches=%v",
-			respJobHelper.Allowed, respJobHelper.Patches)
+	}); !respJobHelper.Allowed {
+		t.Fatalf("expected job-controller helper pod allowed, got allowed=%v result=%+v",
+			respJobHelper.Allowed, respJobHelper.Result)
+	} else if _, hasIT := patchValueByPath(respJobHelper, "/metadata/labels/workspace.scclabs.dev~1instance-type"); hasIT {
+		t.Fatalf("expected job-controller helper pod not to receive instance-type patch, got %+v", respJobHelper.Patches)
 	}
 	// Trusted platform controller (workspace-system) creating a helper pod is allowed with no patches;
 	// devbox-system is no longer globally trusted on standalone pods.

@@ -419,11 +419,50 @@ func buildNetworkPolicyEgress(
 		buildNetworkPolicyDNSRule(cfg),
 	}
 	if mode != v1.EgressModeDenyAll {
+		if ingRule := buildNetworkPolicyIngressEgressRule(cfg); ingRule != nil {
+			egressRules = append(egressRules, *ingRule)
+		}
 		if nodeRule := networkPolicyNodeAccessRule(cfg, effectiveAllowKubeAPIServer(net, cfg)); nodeRule != nil {
 			egressRules = append(egressRules, *nodeRule)
 		}
 	}
 	return egressRules
+}
+
+func buildNetworkPolicyIngressEgressRule(cfg *platform.Config) *networkingv1.NetworkPolicyEgressRule {
+	if cfg == nil || cfg.Ingress.Domain == "" {
+		return nil
+	}
+	var peers []networkingv1.NetworkPolicyPeer
+	if ns := strings.TrimSpace(cfg.Ingress.Namespace); ns != "" {
+		peers = append(peers, nsPeer(ns))
+	}
+	for _, c := range cfg.IngressCIDRsV4() {
+		peers = append(peers, networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: c},
+		})
+	}
+	for _, c := range cfg.IngressCIDRsV6() {
+		peers = append(peers, networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: c},
+		})
+	}
+	if len(peers) == 0 {
+		return nil
+	}
+	portVal := cfg.Ingress.Port
+	if portVal == 0 {
+		portVal = 443
+	}
+	tcp := corev1.ProtocolTCP
+	port := intstr.FromInt(portVal)
+	return &networkingv1.NetworkPolicyEgressRule{
+		To: peers,
+		Ports: []networkingv1.NetworkPolicyPort{{
+			Protocol: &tcp,
+			Port:     &port,
+		}},
+	}
 }
 
 func buildNetworkPolicy(

@@ -27,7 +27,6 @@ import (
 func TestAuditFixes_AgentRunnerRBACAndVAPAndDevBoxDecoupling(t *testing.T) {
 	objs, _ := renderChart(t, "workspace-system",
 		"--set", "integrations.devbox.enabled=true",
-		"--set", "admissionPolicy.requireDevBoxInstanceTypeAndQueue=false",
 	)
 
 	// CRIT-02: workspace-agent-runner-core must restrict */scale to read-only ["get"].

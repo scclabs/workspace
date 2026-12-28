@@ -208,25 +208,41 @@ spec:
         ? dyn(oldObject).spec.jobTemplate.metadata
         : dyn({})
   validations:
-  # On UPDATE only new or modified keys are rejected so non-trusted controllers
-  # (e.g. Kueue unsuspending) can update objects created by platform controllers.
+  # On UPDATE only unchanged keys are permitted (new, modified, or stripped NRI
+  # annotations are rejected) so non-trusted controllers (e.g. Kueue unsuspending)
+  # can update objects created by platform controllers without stripping NRI guards.
   {{- if $overlayNRI }}
   - expression: >-
       (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
         !k.startsWith('overlay.nri.scclabs.dev/') ||
         (variables.isUpdate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
          oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+      (!variables.isUpdate || !has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+        !k.startsWith('overlay.nri.scclabs.dev/') ||
+        (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
+         object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
       (!has(variables.jobTemplateMeta.annotations) ||
         variables.jobTemplateMeta.annotations.all(k,
           !k.startsWith('overlay.nri.scclabs.dev/') ||
           (variables.isUpdate && has(variables.oldJobTemplateMeta.annotations) && (k in variables.oldJobTemplateMeta.annotations) &&
            variables.oldJobTemplateMeta.annotations[k] == variables.jobTemplateMeta.annotations[k]))) &&
+      (!variables.isUpdate || !has(variables.oldJobTemplateMeta.annotations) ||
+        variables.oldJobTemplateMeta.annotations.all(k,
+          !k.startsWith('overlay.nri.scclabs.dev/') ||
+          (has(variables.jobTemplateMeta.annotations) && (k in variables.jobTemplateMeta.annotations) &&
+           variables.jobTemplateMeta.annotations[k] == variables.oldJobTemplateMeta.annotations[k]))) &&
       (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations)) ||
         variables.podTemplate.metadata.annotations.all(k,
           !k.startsWith('overlay.nri.scclabs.dev/') ||
           (variables.isUpdate && has(variables.oldPodTemplate.metadata) &&
            has(variables.oldPodTemplate.metadata.annotations) && (k in variables.oldPodTemplate.metadata.annotations) &&
-           variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k])))
+           variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k]))) &&
+      (!variables.isUpdate || !(has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.annotations)) ||
+        variables.oldPodTemplate.metadata.annotations.all(k,
+          !k.startsWith('overlay.nri.scclabs.dev/') ||
+          (has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations) &&
+           (k in variables.podTemplate.metadata.annotations) &&
+           variables.podTemplate.metadata.annotations[k] == variables.oldPodTemplate.metadata.annotations[k])))
     message: "overlay.nri.scclabs.dev/* annotations are reserved for platform controllers"
     reason: Forbidden
   {{- end }}
@@ -236,17 +252,32 @@ spec:
         (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
         (variables.isUpdate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
          oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+      (!variables.isUpdate || !has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+        (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+        (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
+         object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
       (!has(variables.jobTemplateMeta.annotations) ||
         variables.jobTemplateMeta.annotations.all(k,
           (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
           (variables.isUpdate && has(variables.oldJobTemplateMeta.annotations) && (k in variables.oldJobTemplateMeta.annotations) &&
            variables.oldJobTemplateMeta.annotations[k] == variables.jobTemplateMeta.annotations[k]))) &&
+      (!variables.isUpdate || !has(variables.oldJobTemplateMeta.annotations) ||
+        variables.oldJobTemplateMeta.annotations.all(k,
+          (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+          (has(variables.jobTemplateMeta.annotations) && (k in variables.jobTemplateMeta.annotations) &&
+           variables.jobTemplateMeta.annotations[k] == variables.oldJobTemplateMeta.annotations[k]))) &&
       (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations)) ||
         variables.podTemplate.metadata.annotations.all(k,
           (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
           (variables.isUpdate && has(variables.oldPodTemplate.metadata) &&
            has(variables.oldPodTemplate.metadata.annotations) && (k in variables.oldPodTemplate.metadata.annotations) &&
-           variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k])))
+           variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k]))) &&
+      (!variables.isUpdate || !(has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.annotations)) ||
+        variables.oldPodTemplate.metadata.annotations.all(k,
+          (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
+          (has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations) &&
+           (k in variables.podTemplate.metadata.annotations) &&
+           variables.podTemplate.metadata.annotations[k] == variables.oldPodTemplate.metadata.annotations[k])))
     message: "docker.nri.scclabs.dev/* and resview.nri.scclabs.dev/* annotations are reserved for platform controllers"
     reason: Forbidden
   {{- end }}

@@ -7,7 +7,7 @@
 {{- $effectiveMode := $mode }}
 {{- if $splitControlPlane }}
 {{-   $effectiveMode = "workspace-shard" }}
-{{- else if $dedicatedWebhook }}
+{{- else if and $dedicatedWebhook (eq $mode "all") }}
 {{-   $effectiveMode = "controller" }}
 {{- end }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}

@@ -421,7 +421,7 @@ func (s *transientCreateFailSAStore) Get(_ context.Context, _, name string) (*co
 	return s.sa.DeepCopy(), nil
 }
 
-func (s *transientCreateFailSAStore) Delete(_ context.Context, _, _ string, _ types.UID) error {
+func (s *transientCreateFailSAStore) Delete(_ context.Context, _, _ string, _ types.UID, _ string) error {
 	s.sa = nil
 	return nil
 }

@@ -261,9 +261,10 @@ func (s *Service) ResolveWorkspaceState(ctx context.Context, wsName string) (tar
 	if got := nsObj.Labels[naming.LabelWorkspace]; got != ws.Name {
 		return "", false, false, false, fmt.Errorf("namespace %q label %s=%q does not match Workspace %q", targetNS, naming.LabelWorkspace, got, ws.Name)
 	}
-	expired = isWorkspaceExpired(ws, s.now())
-	suspended = isWorkspaceEffectivelySuspended(ws) || expired
-	accessFrozen = isWorkspaceAccessFrozen(ws, s.now())
+	now := s.now()
+	expired = isWorkspaceExpired(ws, now)
+	suspended = isWorkspaceEffectivelySuspended(ws, now)
+	accessFrozen = isWorkspaceAccessFrozen(ws, now)
 	return targetNS, suspended, expired, accessFrozen, nil
 }
 

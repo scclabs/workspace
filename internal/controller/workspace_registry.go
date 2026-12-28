@@ -988,7 +988,7 @@ func (r *WorkspaceRegistryReconciler) trySteadyStateFastPath(
 		return 0, false, false
 	}
 	actualTTL := r.getObservedRobotTTL(ws.Name, prev.ActiveRobotID)
-	rotateWindow := effectiveRotateWindowWithTTL(now, prev.ActiveRobotExpiresAt.Time, actualTTL, cfg, ws.Name)
+	rotateWindow := effectiveRotateWindowWithTTL(actualTTL, cfg, ws.Name)
 	if prev.ActiveRobotExpiresAt.Sub(now) <= rotateWindow {
 		return 0, false, false
 	}
@@ -1119,6 +1119,19 @@ func (r *WorkspaceRegistryReconciler) reconcilePullSecretAndRobots(
 	}
 
 	actualTTL := r.getObservedRobotTTL(ws.Name, res.activeID)
+	if actualTTL <= 0 && !forceRotate && exists && cur != nil && res.activeID > 0 && !res.activeExpiresAt.IsZero() &&
+		res.activeExpiresAt.Sub(now) > 0 &&
+		res.activeExpiresAt.Sub(now) <= effectiveRotateWindowWithTTL(0, cfg, ws.Name) {
+		// Recover Harbor's actual server-enforced TTL across controller restarts
+		// before triggering proactive rotation so a shorter Harbor cap does not
+		// cause immediate rotation storms.
+		if robot, found, getErr := r.Harbor.GetRobot(ctx, res.activeID); getErr == nil && found && robot != nil {
+			if observed := observedRobotTTLFromHarbor(robot); observed > 0 {
+				r.recordObservedRobotTTL(ws.Name, res.activeID, observed)
+				actualTTL = observed
+			}
+		}
+	}
 	if !needsPullSecretProvision(exists, cur, forceRotate, res, r.Harbor.RegistryHost(), robotPrefix, now, actualTTL, cfg, ws.Name) {
 		if needsLegacyPullSecretMigration(cur, labels) {
 			adoptedAnns := robotDisplayAnnotations(res.activeSlot, res.activeName, res.activeExpiresAt)
@@ -1185,7 +1198,7 @@ func needsPullSecretProvision(
 	if !matchesRobotPrefixSlot(res.activeName, robotPrefix, res.activeSlot) {
 		return true
 	}
-	return res.activeExpiresAt.Sub(now) <= effectiveRotateWindowWithTTL(now, res.activeExpiresAt, actualTTL, cfg, wsName)
+	return res.activeExpiresAt.Sub(now) <= effectiveRotateWindowWithTTL(actualTTL, cfg, wsName)
 }
 
 func pullSecretPayloadValid(sec *corev1.Secret, registryHost, expectedRobotName string) bool {
@@ -1684,10 +1697,25 @@ func hasLegacyRobotAnnotations(ann map[string]string) bool {
 	return false
 }
 
+func observedRobotTTLFromHarbor(robot *harbor.RobotAccount) time.Duration {
+	if robot == nil {
+		return 0
+	}
+	if !robot.ExpiresAt.IsZero() && !robot.CreationTime.IsZero() {
+		if d := robot.ExpiresAt.Sub(robot.CreationTime); d > 0 {
+			return d
+		}
+	}
+	if robot.Duration > 0 {
+		return time.Duration(robot.Duration) * 24 * time.Hour
+	}
+	return 0
+}
+
 // effectiveRotateWindowWithTTL computes the proactive rotation window bounded
 // against both the configured RobotTTL and Harbor's actual server-enforced TTL
 // cap (BUG-08), plus deterministic per-Workspace jitter (PERF-03).
-func effectiveRotateWindowWithTTL(now, exp time.Time, actualTTL time.Duration, cfg harbor.Config, wsName string) time.Duration {
+func effectiveRotateWindowWithTTL(actualTTL time.Duration, cfg harbor.Config, wsName string) time.Duration {
 	ttl := cfg.RobotTTL
 	if actualTTL > 0 && (ttl <= 0 || actualTTL < ttl) {
 		ttl = actualTTL
@@ -1695,15 +1723,6 @@ func effectiveRotateWindowWithTTL(now, exp time.Time, actualTTL time.Duration, c
 	baseWindow := time.Duration(float64(ttl) * cfg.RotationThreshold)
 	if maxW := time.Duration(float64(ttl) * 0.5); maxW > 0 && baseWindow > maxW {
 		baseWindow = maxW
-	}
-	if !exp.IsZero() && actualTTL <= 0 {
-		// Fallback when actualTTL has not been observed yet (e.g. across restart):
-		// cap baseWindow to half of configured TTL.
-		if remaining := exp.Sub(now); remaining > 0 && remaining < cfg.RobotTTL {
-			if maxW := time.Duration(float64(cfg.RobotTTL) * 0.5); maxW > 0 && baseWindow > maxW {
-				baseWindow = maxW
-			}
-		}
 	}
 	jitterCap := min(maxRotationJitter, baseWindow/4)
 	return baseWindow + workspaceJitter(wsName, jitterCap)
@@ -1713,7 +1732,7 @@ func nextRobotRotateDelayWithTTL(now, exp time.Time, actualTTL time.Duration, cf
 	if exp.IsZero() {
 		return 0
 	}
-	rotateWindow := effectiveRotateWindowWithTTL(now, exp, actualTTL, cfg, wsName)
+	rotateWindow := effectiveRotateWindowWithTTL(actualTTL, cfg, wsName)
 	delay := exp.Sub(now) - rotateWindow
 	if delay < minRobotRotateRequeue {
 		return minRobotRotateRequeue

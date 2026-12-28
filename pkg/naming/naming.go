@@ -150,7 +150,7 @@ const (
 	QueueingStrategyStrictFIFO     = "StrictFIFO"
 )
 
-// Platform Kubernetes PriorityClass names managed by PriorityClassInstaller.
+// Platform Kubernetes PriorityClass names installed by the Helm chart.
 const (
 	PriorityServing     = "ws-serving"
 	PriorityInteractive = "ws-interactive"
@@ -378,6 +378,49 @@ func SanitizeName(s string) string {
 	return strings.Trim(b.String(), "-")
 }
 
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+// containsGPUSlugToken checks whether token appears in uppercased model string up
+// on valid token boundaries so workstation models (e.g. RTX-A4000, RTX-A1000,
+// L4000, T400) never match shorter datacenter prefixes (A40, A100, L40, T4),
+// while vendor-prefixed numeric models (e.g. Ascend910B, RTX5090) still match.
+func containsGPUSlugToken(up, token string) bool {
+	if token == "" {
+		return false
+	}
+	startsWithDigit := isASCIIDigit(token[0])
+	offset := 0
+	for offset <= len(up)-len(token) {
+		rel := strings.Index(up[offset:], token)
+		if rel < 0 {
+			return false
+		}
+		idx := offset + rel
+		beforeOK := true
+		if idx > 0 {
+			prev := up[idx-1]
+			if startsWithDigit {
+				beforeOK = !isASCIIDigit(prev)
+			} else {
+				beforeOK = !isASCIIAlphaNum(prev)
+			}
+		}
+		afterIdx := idx + len(token)
+		afterOK := afterIdx == len(up) || !isASCIIAlphaNum(up[afterIdx])
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = idx + 1
+	}
+	return false
+}
+
 // GPUSlug normalizes a GPU model string into a canonical DNS-safe lowercase slug.
 func GPUSlug(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -388,7 +431,7 @@ func GPUSlug(raw string) string {
 	}
 	up := strings.ToUpper(trimmed)
 	for _, entry := range gpuSlugTable {
-		if strings.Contains(up, entry.match) {
+		if containsGPUSlugToken(up, entry.match) {
 			return entry.slug
 		}
 	}
@@ -491,6 +534,9 @@ func BoundedName(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	suffix := hex.EncodeToString(sum[:4])
 	prefix := strings.TrimRight(raw[:maxDNSLabelLen-1-len(suffix)], "-")
+	if prefix == "" {
+		return suffix
+	}
 	return prefix + "-" + suffix
 }
 

@@ -38,7 +38,9 @@ const (
 
 // InstanceTypeRDMASpec configures Pod-level RDMA injection for full-node GPU InstanceTypes
 // when a multi-node workload explicitly opts in via workspace.scclabs.dev/rdma=true.
-// +kubebuilder:validation:XValidation:rule="size(self.resources) > 0 && self.resources.all(k, k.contains('/') && !k.startsWith('/') && !k.endsWith('/') && !k.startsWith('kubernetes.io/') && !k.startsWith('k8s.io/') && !(k in ['cpu', 'memory', 'ephemeral-storage', 'nvidia.com/gpu', 'amd.com/gpu']) && !k.startsWith('hugepages-') && !k.endsWith('/gpu') && !k.startsWith('huawei.com/Ascend') && !k.startsWith('nvidia.com/mig-') && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))",message="rdma.resources must declare at least one positive RDMA extended resource"
+// +kubebuilder:validation:XValidation:rule="size(self.resources) > 0 && self.resources.all(k, k.contains('/') && !k.startsWith('/') && !k.endsWith('/') && !k.startsWith('kubernetes.io/') && !k.startsWith('k8s.io/') && !k.contains('.kubernetes.io/') && !k.contains('.k8s.io/') && !(k in ['cpu', 'memory', 'ephemeral-storage', 'nvidia.com/gpu', 'amd.com/gpu']) && !k.startsWith('hugepages-') && !k.endsWith('/gpu') && !k.startsWith('huawei.com/Ascend') && !k.startsWith('nvidia.com/mig-'))",message="rdma.resources must declare at least one valid non-reserved RDMA extended resource name"
+// +kubebuilder:validation:XValidation:rule="self.resources.all(k, quantity(string(self.resources[k])).isGreaterThan(quantity('0')))",message="rdma.resources quantities must be greater than zero"
+// +kubebuilder:validation:XValidation:rule="self.resources.all(k, quantity(string(self.resources[k])).isInteger())",message="rdma.resources quantities must be whole integers"
 // +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'IB' || !has(self.annotations) || size(self.annotations) == 0",message="rdma.annotations is only allowed when mode is Multus"
 // +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'Multus' || (has(self.annotations) && size(self.annotations) > 0)",message="rdma.annotations is required when mode is Multus"
 // +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, k == 'k8s.v1.cni.cncf.io/networks' || (!k.startsWith('workspace.scclabs.dev/') && !k.contains('.workspace.scclabs.dev/') && !k.contains('kubernetes.io/') && !k.contains('k8s.io/')))",message="rdma.annotations must only use k8s.v1.cni.cncf.io/networks or non-reserved CNI/IPAM annotations"
@@ -68,6 +70,7 @@ type InstanceTypeRDMASpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.ephemeralStorage) || quantity(string(self.ephemeralStorage)).isGreaterThan(quantity('0'))",message="spec.ephemeralStorage must be greater than zero"
 // +kubebuilder:validation:XValidation:rule="!has(self.gpuModel) || size(self.gpuModel) == 0 || (has(self.gpu) && self.gpu > 0)",message="spec.gpuModel requires spec.gpu to be greater than zero"
 // +kubebuilder:validation:XValidation:rule="!has(self.gpu) || self.gpu == 0 || (has(self.gpuModel) && size(self.gpuModel) != 0)",message="spec.gpuModel is required when spec.gpu is greater than zero"
+// +kubebuilder:validation:XValidation:rule="!has(self.rdma) || (has(self.gpu) && self.gpu > 0)",message="spec.rdma requires spec.gpu to be greater than zero"
 type InstanceTypeSpec struct {
 	// displayName is the human-readable console label, e.g. "8×H800 (112C / 960Gi)".
 	// +optional
@@ -107,6 +110,7 @@ type InstanceTypeSpec struct {
 // +kubebuilder:printcolumn:name="GPU",type=integer,JSONPath=`.spec.gpu`
 // +kubebuilder:printcolumn:name="GPUModel",type=string,JSONPath=`.spec.gpuModel`
 // +kubebuilder:printcolumn:name="RDMA",type=string,JSONPath=`.spec.rdma.mode`
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="InstanceType metadata.name must not exceed 63 characters (used as a Kubernetes label value)"
 
 // InstanceType is a compute flavor specification synthesized from cluster nodes or declared by admins.
 type InstanceType struct {

@@ -59,7 +59,8 @@ const (
 	podSecurityLabelAudit   = podSecurityLabelPrefix + "audit"
 	podSecurityLabelWarn    = podSecurityLabelPrefix + "warn"
 
-	annotationCustomMetadataHash = "workspace.scclabs.dev/custom-metadata-hash"
+	annotationCustomMetadataHash   = "workspace.scclabs.dev/custom-metadata-hash"
+	annotationProjectedPodSecurity = "workspace.scclabs.dev/projected-pod-security"
 )
 
 func (r *WorkspaceReconciler) evaluateWorkspaceTTL(ws, orig *v1.Workspace) (bool, time.Duration) {
@@ -289,7 +290,9 @@ var workspaceConditionalNamespaceAnnotations = []string{
 	naming.AnnotationHasSharedResources,
 	naming.AnnotationTrashRetention,
 	naming.AnnotationAdopted,
+	naming.AnnotationAccessFrozen,
 	annotationCustomMetadataHash,
+	annotationProjectedPodSecurity,
 }
 
 func workspaceNamespaceNeedsApply(desired, cur *corev1.Namespace, ws, orig *v1.Workspace) bool {
@@ -321,7 +324,7 @@ func workspaceNamespaceNeedsApply(desired, cur *corev1.Namespace, ws, orig *v1.W
 }
 
 func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
-	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string,
+	ctx context.Context, ws, orig *v1.Workspace, cfg *platform.Config, ns string, accessFrozen bool,
 ) (*corev1.Namespace, bool, bool, error) {
 	if isReservedOrSystemNamespace(ns, r.platformNamespace(), r.accountsNamespace(), r.managersNamespace(), cfg) {
 		return nil, false, false, &namespaceConflictError{ns: ns}
@@ -361,7 +364,7 @@ func (r *WorkspaceReconciler) ensureNamespaceWithAdopted(
 		return nil, false, false, err
 	}
 
-	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared, existing)
+	labels, annotations := r.buildWorkspaceNamespaceMeta(ws, cfg, adopted, hadShared, accessFrozen, existing)
 	desired := &corev1.Namespace{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: kindNamespace},
 		ObjectMeta: metav1.ObjectMeta{
@@ -451,14 +454,43 @@ func applyPodSecurityLabels(labels map[string]string, ps platform.PodSecurityCon
 // declares only an advisory level, or an unrelated key under the same prefix, is not a namespace
 // that opted out of enforcement. A level the namespace does declare is left verbatim, even a looser
 // one: that declaration belongs to whoever created the Namespace, and adoption does not rewrite it.
-func projectPodSecurityLabels(labels map[string]string, ps platform.PodSecurityConfig, ns *corev1.Namespace) {
+// Operator-projected keys are tracked in annotationProjectedPodSecurity so subsequent Workspace
+// spec SSA updates retain them instead of letting SSA delete previously projected keys.
+func projectPodSecurityLabels(
+	labels, annotations map[string]string,
+	ps platform.PodSecurityConfig,
+	ns *corev1.Namespace,
+) {
+	prevProjected := map[string]bool{}
+	alreadyAdopted := false
+	hasTrackingAnn := false
+	if ns != nil {
+		alreadyAdopted = ns.Annotations[naming.AnnotationAdopted] == valueTrue
+		if raw, ok := ns.Annotations[annotationProjectedPodSecurity]; ok {
+			hasTrackingAnn = true
+			for k := range strings.SplitSeq(raw, ",") {
+				if trimmed := strings.TrimSpace(k); trimmed != "" {
+					prevProjected[trimmed] = true
+				}
+			}
+		}
+	}
+	var projected []string
 	for key, value := range podSecurityLabelValues(ps) {
 		if ns != nil {
-			if _, declared := ns.Labels[key]; declared {
-				continue
+			if curVal, declared := ns.Labels[key]; declared {
+				ownedByOperator := prevProjected[key] || (alreadyAdopted && !hasTrackingAnn && curVal == value)
+				if !ownedByOperator {
+					continue
+				}
 			}
 		}
 		labels[key] = value
+		projected = append(projected, key)
+	}
+	if len(projected) > 0 {
+		slices.Sort(projected)
+		annotations[annotationProjectedPodSecurity] = strings.Join(projected, ",")
 	}
 }
 
@@ -514,7 +546,7 @@ func boolOrDefault(p *bool, def bool) bool {
 }
 
 func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
-	ws *v1.Workspace, cfg *platform.Config, adopted, hadShared bool, existing *corev1.Namespace,
+	ws *v1.Workspace, cfg *platform.Config, adopted, hadShared, accessFrozen bool, existing *corev1.Namespace,
 ) (map[string]string, map[string]string) {
 	labels := map[string]string{}
 	annotations := map[string]string{}
@@ -570,7 +602,10 @@ func (r *WorkspaceReconciler) buildWorkspaceNamespaceMeta(
 	case !adopted:
 		applyPodSecurityLabels(labels, cfg.PodSecurity)
 	case enforceSec:
-		projectPodSecurityLabels(labels, cfg.PodSecurity, existing)
+		projectPodSecurityLabels(labels, annotations, cfg.PodSecurity, existing)
+	}
+	if accessFrozen {
+		annotations[naming.AnnotationAccessFrozen] = valueTrue
 	}
 	if tr := trashRetentionValue(ws, cfg); tr != "" {
 		annotations[naming.AnnotationTrashRetention] = tr
@@ -867,13 +902,14 @@ func (r *WorkspaceReconciler) reconcileWorkspace(
 	digests workspaceStageDigests,
 ) (bool, bool, time.Duration, reconcileStageResult, error) {
 	var stageRes reconcileStageResult
-	curNS, adopted, hadShared, waitRequeue, err := r.resolveNamespaceForReconcile(ctx, ws, orig, cfg, ns, prev, digests)
+	curNS, adopted, hadShared, waitRequeue, err := r.resolveNamespaceForReconcile(ctx, ws, orig, cfg, ns, accessFrozen, prev, digests)
 	if err != nil {
 		return false, effectiveSuspend, ttlRequeue, stageRes, err
 	}
 	if waitRequeue > 0 {
 		return false, effectiveSuspend, waitRequeue, stageRes, nil
 	}
+	ws.Status.Namespace = ns
 
 	identityDirty := !r.CoreWorkspaceDisabled && (prev == nil || (prev.dirtyStages&stageIdentity) != 0 || prev.digests.identity != digests.identity)
 	if identityDirty {
@@ -935,6 +971,7 @@ func (r *WorkspaceReconciler) resolveNamespaceForReconcile(
 	ws, orig *v1.Workspace,
 	cfg *platform.Config,
 	ns string,
+	accessFrozen bool,
 	prev *workspaceSyncState,
 	digests workspaceStageDigests,
 ) (curNS *corev1.Namespace, adopted, hadShared bool, waitRequeue time.Duration, err error) {
@@ -983,7 +1020,7 @@ func (r *WorkspaceReconciler) resolveNamespaceForReconcile(
 			return existing, adopted, hadShared, 0, nil
 		}
 	}
-	curNS, adopted, hadShared, err = r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns)
+	curNS, adopted, hadShared, err = r.ensureNamespaceWithAdopted(ctx, ws, orig, cfg, ns, accessFrozen)
 	if err != nil {
 		return nil, false, false, 0, err
 	}
@@ -1038,7 +1075,9 @@ func (r *WorkspaceReconciler) cleanupRetainedNamespace(
 		naming.AnnotationTrashRetention:     "",
 		naming.AnnotationAdopted:            "",
 		naming.AnnotationHasSharedResources: "",
+		naming.AnnotationAccessFrozen:       "",
 		annotationCustomMetadataHash:        "",
+		annotationProjectedPodSecurity:      "",
 	}
 	return patchNamespaceLabelsAndAnnotations(ctx, r.Client, cur, labelDeletions, annDeletions)
 }

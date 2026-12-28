@@ -225,7 +225,7 @@ security:
 			Namespace: "team-kv",
 			Labels: map[string]string{
 				naming.LabelInstanceType: "cpu-2c4g",
-				labelKueuePodSet:         "worker",
+				labelKueuePodSet:         "main",
 			},
 			Annotations: map[string]string{
 				labelKueueWorkload: "trainjob-tj-1-aaa",
@@ -276,7 +276,7 @@ security:
 			Namespace: "team-kv",
 			Labels: map[string]string{
 				naming.LabelInstanceType: "cpu-2c4g",
-				labelKueuePodSet:         "worker",
+				labelKueuePodSet:         "main",
 			},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: "future.ai.example.io/v1alpha1",

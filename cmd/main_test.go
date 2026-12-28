@@ -118,3 +118,19 @@ func TestBuildLeaderElectionID(t *testing.T) {
 		t.Fatalf("mode=global leaderElectionID = %q, want workspace.scclabs.dev-global", got)
 	}
 }
+
+func TestShouldEnableClusterSecretCache(t *testing.T) {
+	// H-11: --controllers=sync --enable-shared-secret-sync=true must keep cluster Secret cache enabled.
+	if !shouldEnableClusterSecretCache(true, "", true, true) {
+		t.Fatal("H-11: expected cluster Secret cache enabled for --controllers=sync --enable-shared-secret-sync=true")
+	}
+	if shouldEnableClusterSecretCache(false, "", true, true) {
+		t.Fatal("expected cluster Secret cache disabled when shared secret sync and Harbor are both off")
+	}
+	if shouldEnableClusterSecretCache(false, "https://harbor.example.com", true, true) {
+		t.Fatal("expected Harbor-only secret cache disabled when workspace controller is disabled")
+	}
+	if !shouldEnableClusterSecretCache(false, "https://harbor.example.com", false, false) {
+		t.Fatal("expected Harbor secret cache enabled when workspace controller is enabled")
+	}
+}

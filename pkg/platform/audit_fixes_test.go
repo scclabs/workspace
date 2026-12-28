@@ -156,3 +156,69 @@ func TestH09EffectiveVendorRulesMergesDefaultsAndClones(t *testing.T) {
 		}
 	}
 }
+
+func TestDeepAudit_H13b_L02_M10_PlatformDefaultsAndValidation(t *testing.T) {
+	// H-13b: integrations.training & integrations.inference auto-add training-system & inference-system.
+	cfg, err := Parse([]byte(`
+integrations:
+  training: true
+  inference: true
+`))
+	if err != nil {
+		t.Fatalf("Parse integrations: %v", err)
+	}
+	for _, want := range []string{"kube-system", "kueue-system", "training-system", "inference-system"} {
+		if !slices.Contains(cfg.Security.TrustedControllerNamespaces, want) {
+			t.Fatalf("H-13b: expected %q in default trustedControllerNamespaces, got %v", want, cfg.Security.TrustedControllerNamespaces)
+		}
+	}
+
+	// L-02: EffectiveDefaultQueue returns "" when all three queues are disabled.
+	disabled := ComputeConfig{
+		ReservedEnabled: new(false),
+		OnDemandEnabled: new(false),
+		SpotEnabled:     new(false),
+	}
+	if got := disabled.EffectiveDefaultQueue(); got != "" {
+		t.Fatalf("L-02: EffectiveDefaultQueue with all queues disabled = %q, want empty", got)
+	}
+
+	// M-10: Reject invalid mountSubPath ("."), maskFileName ("."), MIG/k8s.io in gpu.resourceNames,
+	// and fractional or kubernetes.io/* in instanceTypes.rdma.resources.
+	badCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "dot-mountSubPath",
+			yaml: "storage:\n  csiConfigMasks:\n    - provisioner: csi.juicefs.com\n      configMapName: ws-mask\n      mountSubPath: '.'\n      maskFileName: .config\n",
+		},
+		{
+			name: "dot-maskFileName",
+			yaml: "storage:\n  csiConfigMasks:\n    - provisioner: csi.juicefs.com\n      configMapName: ws-mask\n      mountSubPath: .config\n      maskFileName: '.'\n",
+		},
+		{
+			name: "mig-in-gpu-resourceNames",
+			yaml: "gpu:\n  resourceNames:\n    - nvidia.com/mig-1g.5gb\n",
+		},
+		{
+			name: "k8s-io-in-gpu-resourceNames",
+			yaml: "gpu:\n  resourceNames:\n    - k8s.io/custom\n",
+		},
+		{
+			name: "fractional-rdma-resource",
+			yaml: "instanceTypes:\n  rdma:\n    mode: IB\n    resources:\n      rdma/hca: 500m\n",
+		},
+		{
+			name: "kubernetes-io-rdma-resource",
+			yaml: "instanceTypes:\n  rdma:\n    mode: IB\n    resources:\n      kubernetes.io/hca: '1'\n",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, parseErr := ParseStrict([]byte(tc.yaml)); parseErr == nil {
+				t.Fatalf("M-10: expected ParseStrict to reject %s", tc.name)
+			}
+		})
+	}
+}

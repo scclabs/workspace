@@ -228,7 +228,7 @@ func BuildManagerCacheOptionsForMode(in ManagerCacheOptionsInput) cache.Options 
 		byObject[&corev1.ResourceQuota{}] = tenantManaged
 		byObject[&corev1.LimitRange{}] = tenantManaged
 	}
-	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameNetwork] {
+	if in.EnabledControllers[NameNetwork] {
 		addNetworkCacheOptions(byObject, in, tenantManaged, tenantManagedSelector, stripStatus)
 	}
 	if in.EnabledControllers[NameWorkspace] || in.EnabledControllers[NameSync] {

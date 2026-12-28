@@ -752,10 +752,12 @@ spec:
                       - storageClassName
                       type: object
                       x-kubernetes-validations:
-                      - message: storageClasses[].storage must be non-negative
+                      - message: storageClasses[].storage must be a valid non-negative
+                          Kubernetes quantity
                         rule: '!has(self.storage) || (type(self.storage) == int ?
-                          self.storage >= 0 : !self.storage.startsWith(''-''))'
-                    maxItems: 64
+                          self.storage >= 0 : (!self.storage.startsWith(''-'') &&
+                          isQuantity(self.storage)))'
+                    maxItems: 30
                     type: array
                     x-kubernetes-list-map-keys:
                     - storageClassName
@@ -942,13 +944,15 @@ spec:
               rule: '(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace)
                 == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)'
             - message: spec.registry cannot be removed and spec.registry.project is
-                immutable once enabled (set enabled=false to disable)
-              rule: '(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) &&
-                oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project)
-                || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project
-                == self.registry.project) : (has(self.registry) && has(oldSelf.registry.project)
-                == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project
-                == self.registry.project))'
+                immutable once set or enabled (set enabled=false to disable)
+              rule: (!has(oldSelf.registry) || !has(oldSelf.registry.project) || (has(self.registry)
+                && has(self.registry.project) && oldSelf.registry.project == self.registry.project))
+                && (!(has(oldSelf.registry) && has(oldSelf.registry.enabled) && oldSelf.registry.enabled)
+                || (has(self.registry) && has(oldSelf.registry.project) == has(self.registry.project)))
+            - message: spec.trashRetention must be a valid Go duration >= 1s (e.g.
+                168h)
+              rule: '!has(self.trashRetention) || duration(self.trashRetention) >=
+                duration(''1s'')'
             - message: defaultQueue 'reserved' requires an enabled reserved queue
                 (or a templateRef providing one)
               rule: 'has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue)

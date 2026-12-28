@@ -36,7 +36,7 @@
 {{- $resources := $globalCfg.resources | default $mgr.resources }}
 # RES-02: HA cluster-global controller Deployment (--mode=global --leader-elect)
 # owning ResourcePool, CohortProjection, NodeHardwareProbe, WorkloadAccounting,
-# PriorityClassInstaller, and startup ShardRebalancer independently from workspace shards.
+# and startup ShardRebalancer independently from workspace shards.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

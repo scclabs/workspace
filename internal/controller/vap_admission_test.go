@@ -814,18 +814,27 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			&corev1.PodSecurityContext{SeccompProfile: runtimeDefault},
 			&corev1.SecurityContext{Capabilities: dropNetRaw}))).To(Succeed())
 
-		// Ephemeral containers follow the same contract: NET_RAW must be dropped explicitly.
+		// Ephemeral containers follow the same contract: NET_RAW must be dropped and seccompProfile set explicitly.
 		ephBad := hardened.DeepCopy()
 		ephBad.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
 			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "dbg-raw", Image: "ubuntu:24.04"},
 		}}
 		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephBad)).To(Satisfy(apierrors.IsForbidden))
 
+		ephNoSeccomp := hardened.DeepCopy()
+		ephNoSeccomp.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name: "dbg-no-seccomp", Image: "ubuntu:24.04",
+				SecurityContext: &corev1.SecurityContext{Capabilities: dropNetRaw},
+			},
+		}}
+		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephNoSeccomp)).To(Satisfy(apierrors.IsForbidden))
+
 		ephOK := hardened.DeepCopy()
 		ephOK.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
 			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
 				Name: "dbg-hardened", Image: "ubuntu:24.04",
-				SecurityContext: &corev1.SecurityContext{Capabilities: dropNetRaw},
+				SecurityContext: &corev1.SecurityContext{Capabilities: dropNetRaw, SeccompProfile: runtimeDefault},
 			},
 		}}
 		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephOK)).To(Succeed())

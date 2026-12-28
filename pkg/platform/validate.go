@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"unicode"
@@ -69,10 +70,13 @@ func validateStorageConfig(s *StorageConfig) error {
 		if errs := validation.IsDNS1123Subdomain(r.ConfigMapName); len(errs) > 0 {
 			return fmt.Errorf("storage.csiConfigMasks[%d].configMapName %q: %s", i, r.ConfigMapName, errs[0])
 		}
-		if r.MountSubPath == "" || hasUnsafePathSegment(r.MountSubPath) {
+		cleanedSubPath := path.Clean(strings.TrimLeft(r.MountSubPath, "/"))
+		if r.MountSubPath == "" || hasUnsafePathSegment(r.MountSubPath) ||
+			cleanedSubPath == "" || cleanedSubPath == "." || cleanedSubPath == ".." || strings.HasPrefix(cleanedSubPath, "../") {
 			return fmt.Errorf("storage.csiConfigMasks[%d].mountSubPath %q is invalid", i, r.MountSubPath)
 		}
-		if r.MaskFileName == "" || strings.Contains(r.MaskFileName, "/") || hasUnsafePathSegment(r.MaskFileName) {
+		if r.MaskFileName == "" || r.MaskFileName == "." || r.MaskFileName == ".." ||
+			strings.Contains(r.MaskFileName, "/") || hasUnsafePathSegment(r.MaskFileName) {
 			return fmt.Errorf("storage.csiConfigMasks[%d].maskFileName %q is invalid", i, r.MaskFileName)
 		}
 	}
@@ -326,6 +330,21 @@ func validateSharedResources(
 	return validateSharedObjectRefs("secrets", sr.Secrets, true, reservedSecrets, reservedPrefixes, masks)
 }
 
+func isValidGPUVendorResourcePrefix(p string) bool {
+	if p == "" || !strings.Contains(p, "/") || strings.HasPrefix(p, "/") || strings.ContainsAny(p, " \t\r\n") {
+		return false
+	}
+	if strings.HasPrefix(p, "rdma/") || strings.HasPrefix(p, "kubernetes.io/") || strings.HasPrefix(p, "k8s.io/") ||
+		strings.Contains(p, ".kubernetes.io/") || strings.Contains(p, ".k8s.io/") {
+		return false
+	}
+	probe := p
+	if strings.HasSuffix(probe, "/") {
+		probe += "x"
+	}
+	return len(validation.IsQualifiedName(probe)) == 0
+}
+
 func validateGPUConfig(g *GPUConfig) error {
 	seen := make(map[string]struct{}, len(g.ResourceNames))
 	for i, raw := range g.ResourceNames {
@@ -340,7 +359,9 @@ func validateGPUConfig(g *GPUConfig) error {
 				i, raw,
 			)
 		}
-		if strings.HasPrefix(v, "rdma/") || strings.HasPrefix(v, "kubernetes.io/") {
+		if strings.HasPrefix(v, "rdma/") || (!g.AllowMIGInstanceTypes && strings.HasPrefix(v, migResourcePrefix)) ||
+			strings.HasPrefix(v, "kubernetes.io/") || strings.HasPrefix(v, "k8s.io/") ||
+			strings.Contains(v, ".kubernetes.io/") || strings.Contains(v, ".k8s.io/") {
 			return fmt.Errorf("gpu.resourceNames[%d] %q: must not use reserved prefix", i, raw)
 		}
 		if _, dup := seen[v]; dup {

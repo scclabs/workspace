@@ -51,7 +51,7 @@ var ErrRotationConflict = errors.New("serviceaccount was concurrently rotated")
 type ServiceAccountStore interface {
 	Get(ctx context.Context, ns, name string) (*corev1.ServiceAccount, error)
 	Create(ctx context.Context, sa *corev1.ServiceAccount) (*corev1.ServiceAccount, error)
-	Delete(ctx context.Context, ns, name string, uid types.UID) error
+	Delete(ctx context.Context, ns, name string, uid types.UID, resourceVersion string) error
 }
 
 // RotateOptions tunes ServiceAccount UID rotation polling and retry behavior.
@@ -127,7 +127,7 @@ func RotateServiceAccountUID(
 		}
 		newAnns[naming.AnnotationRevocationGeneration] = strconv.FormatInt(gen, 10)
 
-		if err := store.Delete(ctx, ns, saName, origUID); err != nil {
+		if err := store.Delete(ctx, ns, saName, origUID, orig.ResourceVersion); err != nil {
 			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 				if cur, getErr := store.Get(ctx, ns, saName); getErr == nil && origUID != "" && cur.UID != origUID {
 					return nil, origUID, fmt.Errorf(
@@ -137,6 +137,11 @@ func RotateServiceAccountUID(
 				}
 				lastErr = err
 				if attempt < maxRetries-1 {
+					select {
+					case <-ctx.Done():
+						return nil, origUID, ctx.Err()
+					case <-time.After(pollInterval):
+					}
 					continue
 				}
 			}
@@ -275,10 +280,17 @@ func (s kubeSAStore) Create(ctx context.Context, sa *corev1.ServiceAccount) (*co
 	return s.kube.CoreV1().ServiceAccounts(sa.Namespace).Create(ctx, sa, metav1.CreateOptions{})
 }
 
-func (s kubeSAStore) Delete(ctx context.Context, ns, name string, uid types.UID) error {
+func (s kubeSAStore) Delete(ctx context.Context, ns, name string, uid types.UID, resourceVersion string) error {
 	opts := metav1.DeleteOptions{}
-	if uid != "" {
-		opts.Preconditions = &metav1.Preconditions{UID: &uid}
+	if uid != "" || resourceVersion != "" {
+		pre := &metav1.Preconditions{}
+		if uid != "" {
+			pre.UID = &uid
+		}
+		if resourceVersion != "" {
+			pre.ResourceVersion = &resourceVersion
+		}
+		opts.Preconditions = pre
 	}
 	return s.kube.CoreV1().ServiceAccounts(ns).Delete(ctx, name, opts)
 }

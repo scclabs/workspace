@@ -197,12 +197,15 @@ func (s *stubSAStore) Create(_ context.Context, sa *corev1.ServiceAccount) (*cor
 	return cp.DeepCopy(), nil
 }
 
-func (s *stubSAStore) Delete(_ context.Context, _, name string, uid types.UID) error {
+func (s *stubSAStore) Delete(_ context.Context, _, name string, uid types.UID, rv string) error {
 	if s.sa == nil {
 		return apierrors.NewNotFound(schema.GroupResource{Resource: "serviceaccounts"}, name)
 	}
 	if uid != "" && s.sa.UID != uid {
 		return apierrors.NewConflict(schema.GroupResource{Resource: "serviceaccounts"}, name, errors.New("uid mismatch"))
+	}
+	if rv != "" && s.sa.ResourceVersion != "" && s.sa.ResourceVersion != rv {
+		return apierrors.NewConflict(schema.GroupResource{Resource: "serviceaccounts"}, name, errors.New("resourceVersion mismatch"))
 	}
 	if s.deleteDelaysRemain > 0 {
 		s.deleteDelaysRemain--
@@ -505,7 +508,7 @@ func (s *concurrentRotateStore) Create(_ context.Context, sa *corev1.ServiceAcco
 	return nil, apierrors.NewAlreadyExists(schema.GroupResource{Resource: "serviceaccounts"}, sa.Name)
 }
 
-func (s *concurrentRotateStore) Delete(_ context.Context, _, _ string, _ types.UID) error {
+func (s *concurrentRotateStore) Delete(_ context.Context, _, _ string, _ types.UID, _ string) error {
 	s.deleted++
 	if !s.recreated {
 		// Simulate another caller concurrently recreating the SA with a brand-new UID.

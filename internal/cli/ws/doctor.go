@@ -519,6 +519,17 @@ func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *
 
 	var unbound []string
 	var typeWarnings []string
+	var retiredVAPs []string
+	hasWorkloadQueuePolicy := false
+	hasBoundKueueWorkloadPolicy := false
+	retiredSuffixes := []string{
+		"-devbox-policy",
+		"-devbox-hardening-policy",
+		"-kubeflow-policy",
+		"-ray-policy",
+		"-jobset-policy",
+		"-lws-policy",
+	}
 	for i := range policies.Items {
 		p := &policies.Items[i]
 		if boundPolicies[p.Name] == 0 {
@@ -527,9 +538,33 @@ func (s *Service) checkValidatingAdmissionPolicies(ctx context.Context, report *
 		if p.Status.TypeChecking != nil && len(p.Status.TypeChecking.ExpressionWarnings) > 0 {
 			typeWarnings = append(typeWarnings, fmt.Sprintf("%s(%d)", p.Name, len(p.Status.TypeChecking.ExpressionWarnings)))
 		}
+		if strings.HasSuffix(p.Name, "-workload-queue-policy") {
+			hasWorkloadQueuePolicy = true
+		}
+		if strings.HasSuffix(p.Name, "-kueue-workload-policy") && boundPolicies[p.Name] > 0 {
+			hasBoundKueueWorkloadPolicy = true
+		}
+		for _, suf := range retiredSuffixes {
+			if strings.HasSuffix(p.Name, suf) {
+				retiredVAPs = append(retiredVAPs, p.Name)
+				break
+			}
+		}
 	}
 	slices.Sort(unbound)
 	slices.Sort(typeWarnings)
+	slices.Sort(retiredVAPs)
+	if len(retiredVAPs) > 0 {
+		report.add("validating-admission-policies:retired", SeverityWarn,
+			fmt.Sprintf("retired pre-decoupling per-CRD ValidatingAdmissionPolicy(ies) still present: %s",
+				strings.Join(retiredVAPs, ", ")),
+			"Upgrade/prune the Helm release so Pod-level tenant-policy and universal kueue-workload-policy replace retired per-CRD VAPs")
+	}
+	if hasWorkloadQueuePolicy && !hasBoundKueueWorkloadPolicy {
+		report.add("validating-admission-policies:kueue-workload-policy", SeverityWarn,
+			"workload-queue-policy is installed without a bound kueue-workload-policy",
+			"Upgrade the Helm release so universal kueue.x-k8s.io/Workload validation is enforced across all Kueue-managed workloads")
+	}
 	if len(unbound) > 0 {
 		report.add("validating-admission-policies", SeverityFail,
 			fmt.Sprintf("%d/%d workspace ValidatingAdmissionPolicy(ies) have no binding: %s",
@@ -1084,7 +1119,16 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 		defCfg, _ := platform.Parse(nil)
 		return defCfg
 	}
-	cfg, parseErr := platform.ParseStrict([]byte(cm.Data[platform.ConfigKey]))
+	rawCfg, hasConfigKey := cm.Data[platform.ConfigKey]
+	if !hasConfigKey {
+		cfg, _ := platform.Parse(nil)
+		report.add("platform-config", SeverityWarn,
+			fmt.Sprintf("ConfigMap %s/%s exists but is missing data[%q]; using built-in defaults (defaultPolicy=%s, defaultQueue=%s)",
+				ns, platform.ConfigMapName, platform.ConfigKey, cfg.InstanceTypes.DefaultPolicy, cfg.Compute.EffectiveDefaultQueue()),
+			fmt.Sprintf("Populate data[%q] in ConfigMap %s/%s or remove the empty ConfigMap", platform.ConfigKey, ns, platform.ConfigMapName))
+		return cfg
+	}
+	cfg, parseErr := platform.ParseStrict([]byte(rawCfg))
 	if parseErr != nil {
 		report.add("platform-config", SeverityFail,
 			fmt.Sprintf("invalid ConfigMap %s/%s: %v", ns, platform.ConfigMapName, parseErr),
@@ -1096,7 +1140,6 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 		fmt.Sprintf("ConfigMap %s/%s valid (defaultPolicy=%s, hotSpareNodes=%d, defaultQueue=%s)",
 			ns, platform.ConfigMapName, cfg.InstanceTypes.DefaultPolicy, cfg.Compute.DefaultHotSpareNodes, cfg.Compute.EffectiveDefaultQueue()),
 		"")
-	rawCfg := cm.Data[platform.ConfigKey]
 	if hasTopLevelYAMLKey(rawCfg, "defaultHotSpareNodes") {
 		report.add("platform-config:deprecated", SeverityWarn,
 			"top-level platform config key defaultHotSpareNodes is deprecated (scheduled for removal in v0.30)",
@@ -1326,6 +1369,11 @@ func (s *Service) runTargetDoctor(ctx context.Context, wsName, nsName string) *D
 	res := &targetResources{omittedNetworkProjects: true}
 	prefix := ""
 	cfg, cfgErr := s.loadPlatformConfig(ctx)
+	if cfgErr != nil && !apierrors.IsNotFound(cfgErr) {
+		report.add("platform-config", SeverityWarn,
+			fmt.Sprintf("failed to load platform ConfigMap %s/%s: %v (using built-in defaults)", s.platformNS(), platform.ConfigMapName, cfgErr),
+			fmt.Sprintf("Verify RBAC and syntax of ConfigMap %s/%s", s.platformNS(), platform.ConfigMapName))
+	}
 	if cfgErr == nil && cfg != nil {
 		prefix = cfg.NamespacePrefix
 		res.omittedNetworkProjects = cfg.Network.EffectiveOmitSpecPolicy() != platform.NetworkOmitSpecDisabled
@@ -1646,6 +1694,10 @@ func inspectCRConditions(checkPrefix string, conditions []metav1.Condition, repo
 					"Inspect resource status and controller-manager logs for reconciliation errors")
 				findings++
 			} else if c.Type != v1.ConditionReady && c.Status == metav1.ConditionFalse && c.Reason != statusDisabled {
+				if c.Type == v1.ConditionRegistry && (c.Reason == "" || c.Reason == "Pending") {
+					// Pending Harbor registry reconciliation is reported as WARN by checkTargetRegistry.
+					continue
+				}
 				report.add(checkPrefix+":"+strings.ToLower(c.Type), SeverityFail,
 					fmt.Sprintf("%s=False (%s): %s", c.Type, valueOrDash(c.Reason), valueOrDash(c.Message)),
 					"Inspect resource status and controller-manager logs")

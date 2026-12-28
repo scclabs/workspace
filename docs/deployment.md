@@ -160,8 +160,8 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 
 | 聚合目标 `ClusterRole` | 基础核心角色 | 聚合标签（任一匹配） | 说明 |
 | --- | --- | --- | --- |
-| `workspace-admin` | `project-member-admin` + `project-member-edit` | `workspace.scclabs.dev/aggregate-to-admin: "true"`、`aggregate-to-edit: "true"` | 项目维护者（含业务 `configmaps`/`secrets`/`services`/工作负载读写及全部已启用集成读写） |
-| `workspace-edit` | `project-member-edit` | `workspace.scclabs.dev/aggregate-to-edit: "true"` | 项目开发者（`pods`/`pvcs` 读写、可选 `pods/exec`/`attach`、`pods/portforward`、已启用集成读写及常规资源只读） |
+| `workspace-admin` | `project-member-admin` + `project-member-edit` + `project-member-view` | `workspace.scclabs.dev/aggregate-to-admin: "true"`、`aggregate-to-edit: "true"`、`aggregate-to-view: "true"` | 项目维护者（含业务 `configmaps`/`secrets`/`services`/工作负载读写及全部已启用集成读写与只读） |
+| `workspace-edit` | `project-member-edit` + `project-member-view` | `workspace.scclabs.dev/aggregate-to-edit: "true"`、`aggregate-to-view: "true"` | 项目开发者（`pods`/`pvcs` 读写、可选 `pods/exec`/`attach`、`pods/portforward`、已启用集成读写及常规资源只读） |
 | `workspace-view` | `project-member-view` | `workspace.scclabs.dev/aggregate-to-view: "true"` | 只读排障视角（含常规负载与已启用集成只读，不含 `secrets`） |
 | `workspace-external-runner` | `workspace-external-runner-core` | `workspace.scclabs.dev/aggregate-to-external-runner: "true"` | 外部 kubeconfig 运行角色（默认不含 `secrets` 读写；交互式 exec/attach/portforward 默认关闭，受 `rbac.allowRunnerPodExec` 控制） |
 | `workspace-agent-runner` | `workspace-agent-runner-core` | `workspace.scclabs.dev/aggregate-to-agent-runner: "true"` | 命名空间内 Agent 运行角色（由 `Workspace.spec.agentAccess.mode=Runner` 绑定给 `ws-agent-runner`；零 `secrets`、零 `pods/exec`、零 PVC 写删、零 `*/scale` 写权、零 `deletecollection`，集成资源仅聚合只读） |
@@ -339,7 +339,7 @@ podSecurity:
 
 - **`defaultQuota` 零值警告**：省略字段表示不限制，显式设置为 `0` 会向 `ResourceQuota` 写入 `"0"` 从而阻止租户创建任何该类型资源。
 - **双栈原生 `NetworkPolicy` IPv6 兜底激活**：默认 `defaultEgressDenyCIDRs` 已包含 IPv6 IMDS/link-local 地址（`fd00:ec2::254/128`、`fe80::/10`）。
-- **`sharedResources.secrets` 源 Secret 安全校验**：所有镜像源 Secret 均须携带 `workspace.scclabs.dev/shareable: "true"` 且位于平台命名空间；敏感类型、平台标签 Secret 与 `security.blockedSharedSecretNames`（自动纳入 Webhook 与 Metrics 证书 Secret）始终禁止镜像。
+- **`sharedResources.secrets` 源 Secret 安全校验**：所有镜像源 Secret（默认读取平台命名空间，亦可显式指定其他非保留源命名空间并配合 `sync.secrets.enabled=true`）均须携带 `workspace.scclabs.dev/shareable: "true"`；敏感类型、平台标签 Secret 与 `security.blockedSharedSecretNames`（自动纳入 Webhook 与 Metrics 证书 Secret）始终禁止镜像。
 - **废弃配置迁移时间表（`v0.30` / `v1alpha2`）**：
   - 平台配置顶层 `defaultHotSpareNodes`（改用 `compute.defaultHotSpareNodes`）与 `network.sandboxNamespace`（改用 `network.globalIngressAllowNamespaces`）已废弃并计划于 `v0.30` 移除，`kubectl ws doctor` 会输出迁移提示；
   - Helm 参数 `rbac.platformClient.accountsNamespace`（改用 `identity.accountsNamespace`）、`admissionPolicy.legacyWorkspaceLabelBinding`、`registry.harbor.adoptLegacySecret` 已废弃并在开启时于 `NOTES.txt` 输出告警；

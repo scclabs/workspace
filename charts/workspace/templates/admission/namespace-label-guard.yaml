@@ -4,12 +4,16 @@
 {{- $managerSACEL := include "workspace.managerSACEL" . }}
 {{- $adminGroupsCEL := include "workspace.clusterAdminGroupsCEL" . }}
 {{- $adminUsersCEL := include "workspace.clusterAdminUsersCEL" . }}
+{{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" . | fromJson).items }}
+{{- $exemptLabelKeysCEL := "" }}
+{{- if gt (len $exemptLabelKeys) 0 }}
+{{-   $exemptLabelKeysCEL = include "workspace.celStringList" (dict "items" $exemptLabelKeys "field" "admissionPolicy.exemptNamespaceLabelKeys") }}
+{{- end }}
 {{- /*
 Prevents non-cluster-admin callers (other than the workspace controller-manager
 ServiceAccount) from adding, modifying, or removing workspace.scclabs.dev/*
-governance labels on Kubernetes Namespaces (such as security-policy,
-webhook-mutate, queue-managed, kueue-managed, network-isolated, access-enabled,
-or name).
+governance labels, pod-security.kubernetes.io/* PSA labels, or configured
+admissionPolicy.exemptNamespaceLabelKeys on Kubernetes Namespaces.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -48,14 +52,21 @@ spec:
   # identity namespaces) and never used as a selector, so it is not guarded.
   - expression: >-
       variables.isCreate
-        ? !(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('workspace.scclabs.dev/') && k != 'workspace.scclabs.dev/identity'))
+        ? !(has(object.metadata.labels) && object.metadata.labels.exists(k,
+             (k.startsWith('workspace.scclabs.dev/') && k != 'workspace.scclabs.dev/identity') ||
+             k.startsWith('pod-security.kubernetes.io/'){{- if $exemptLabelKeysCEL }} ||
+             k in [{{ $exemptLabelKeysCEL }}]{{- end }}))
         : ((!has(object.metadata.labels) || object.metadata.labels.all(k,
-             !k.startsWith('workspace.scclabs.dev/') || k == 'workspace.scclabs.dev/identity' ||
+             !((k.startsWith('workspace.scclabs.dev/') && k != 'workspace.scclabs.dev/identity') ||
+               k.startsWith('pod-security.kubernetes.io/'){{- if $exemptLabelKeysCEL }} ||
+               k in [{{ $exemptLabelKeysCEL }}]{{- end }}) ||
              (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
            (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-             !k.startsWith('workspace.scclabs.dev/') || k == 'workspace.scclabs.dev/identity' ||
+             !((k.startsWith('workspace.scclabs.dev/') && k != 'workspace.scclabs.dev/identity') ||
+               k.startsWith('pod-security.kubernetes.io/'){{- if $exemptLabelKeysCEL }} ||
+               k in [{{ $exemptLabelKeysCEL }}]{{- end }}) ||
              (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))))
-    message: "workspace.scclabs.dev/* labels on Namespaces may only be modified by the workspace controller-manager or cluster administrators"
+    message: "workspace.scclabs.dev/*, pod-security.kubernetes.io/*, and configured exemptNamespaceLabelKeys labels on Namespaces may only be modified by the workspace controller-manager or cluster administrators"
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

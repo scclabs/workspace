@@ -146,14 +146,19 @@ spec:
                 - resources
                 type: object
                 x-kubernetes-validations:
-                - message: rdma.resources must declare at least one positive RDMA
-                    extended resource
+                - message: rdma.resources must declare at least one valid non-reserved
+                    RDMA extended resource name
                   rule: size(self.resources) > 0 && self.resources.all(k, k.contains('/')
                     && !k.startsWith('/') && !k.endsWith('/') && !k.startsWith('kubernetes.io/')
-                    && !k.startsWith('k8s.io/') && !(k in ['cpu', 'memory', 'ephemeral-storage',
+                    && !k.startsWith('k8s.io/') && !k.contains('.kubernetes.io/')
+                    && !k.contains('.k8s.io/') && !(k in ['cpu', 'memory', 'ephemeral-storage',
                     'nvidia.com/gpu', 'amd.com/gpu']) && !k.startsWith('hugepages-')
                     && !k.endsWith('/gpu') && !k.startsWith('huawei.com/Ascend') &&
-                    !k.startsWith('nvidia.com/mig-') && quantity(string(self.resources[k])).isGreaterThan(quantity('0')))
+                    !k.startsWith('nvidia.com/mig-'))
+                - message: rdma.resources quantities must be greater than zero
+                  rule: self.resources.all(k, quantity(string(self.resources[k])).isGreaterThan(quantity('0')))
+                - message: rdma.resources quantities must be whole integers
+                  rule: self.resources.all(k, quantity(string(self.resources[k])).isInteger())
                 - message: rdma.annotations is only allowed when mode is Multus
                   rule: '!has(self.mode) || self.mode != ''IB'' || !has(self.annotations)
                     || size(self.annotations) == 0'
@@ -224,9 +229,15 @@ spec:
             - message: spec.gpuModel is required when spec.gpu is greater than zero
               rule: '!has(self.gpu) || self.gpu == 0 || (has(self.gpuModel) && size(self.gpuModel)
                 != 0)'
+            - message: spec.rdma requires spec.gpu to be greater than zero
+              rule: '!has(self.rdma) || (has(self.gpu) && self.gpu > 0)'
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: InstanceType metadata.name must not exceed 63 characters (used
+            as a Kubernetes label value)
+          rule: size(self.metadata.name) <= 63
     served: true
     storage: true
     subresources: {}

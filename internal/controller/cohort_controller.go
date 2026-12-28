@@ -170,26 +170,7 @@ func (r *CohortProjectionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	isPlatformConfig := predicate.NewPredicateFuncs(func(o client.Object) bool {
 		return o.GetNamespace() == r.platformNamespace() && o.GetName() == platform.ConfigMapName
 	})
-	managedKueueSelfHeal := predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return false },
-		GenericFunc: func(event.GenericEvent) bool { return false },
-		DeleteFunc: func(e event.DeleteEvent) bool {
-			return e.Object != nil && e.Object.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
-		},
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			if e.ObjectOld == nil || e.ObjectNew == nil {
-				return false
-			}
-			oldManaged := e.ObjectOld.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
-			newManaged := e.ObjectNew.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
-			if !oldManaged && !newManaged {
-				return false
-			}
-			return oldManaged != newManaged ||
-				e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
-				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
-		},
-	}
+	managedKueueSelfHeal := managedKueueSelfHealPredicate()
 	managedSharedCQSelfHeal := predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
@@ -820,6 +801,30 @@ func (r *CohortProjectionReconciler) pruneStaleTopologies(ctx context.Context, d
 		}
 	}
 	return nil
+}
+
+func managedKueueSelfHealPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && e.Object.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			oldManaged := e.ObjectOld.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+			newManaged := e.ObjectNew.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+			if !oldManaged && !newManaged {
+				return false
+			}
+			return oldManaged != newManaged ||
+				e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() ||
+				unstructuredSpecChanged(e.ObjectOld, e.ObjectNew)
+		},
+	}
 }
 
 func managedWPCSelfHealPredicate() predicate.Funcs {

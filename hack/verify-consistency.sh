@@ -187,7 +187,7 @@ fi
 # 4. Forbidden legacy terms ---------------------------------------------------
 section "4. Forbidden legacy terms in README.md, docs/, charts/, config/"
 
-legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|harbor-allow-insecure-http|adopt-legacy-namespace|tidal-draining|globalEgressAllowNamespaces|ws-shared-|frozen-roleref|infersvc|infer\.scclabs\.dev|InferenceService|ModelRoute|LoRABinding|RolloutChannel'
+legacy_pattern='NamespaceQueue|NamespaceNetwork|NamespaceQuota|NamespaceAccess|IdleReaper|modular-scope-policy|harbor\.allowInsecureHTTP|harbor-allow-insecure-http|adopt-legacy-namespace|tidal-draining|globalEgressAllowNamespaces|ws-shared-|frozen-roleref|infersvc|infer\.scclabs\.dev|InferenceService|ModelRoute|LoRABinding|RolloutChannel|devbox-policy|devbox-hardening-policy|kubeflow-policy|ray-policy|jobset-policy|lws-policy|requireDevBoxInstanceTypeAndQueue'
 if grep -rnE "$legacy_pattern" README.md docs/ charts/ config/ \
   --exclude='implementation-plan.md' >"$tmp_dir/legacy-terms.txt" 2>/dev/null; then
   fail "forbidden legacy term(s) found:"
