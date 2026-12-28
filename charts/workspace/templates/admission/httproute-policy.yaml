@@ -27,11 +27,15 @@ the value already rendered as a single-quoted CEL string literal.
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
 Prevents cross-tenant HTTPRoute/GRPCRoute hostname hijacking and Gateway
-attachment: tenant routes must use hostnames matching *.<namespace>.<ingress.domain>
-or <single-dns-label>.<namespace>.<ingress.domain> and may only parentRef the
-platform Gateway. Trusted platform controllers (manager SA and enabled integration
-SAs in admissionPolicy.trustedServiceAccountPrefixes, e.g. devbox-system) remain
-exempt so controller-managed routes can publish their own naming scheme. Gated by
+attachment: tenant routes must use hostnames matching *.<namespace>.<ingress.domain>,
+<single-dns-label>.<namespace>.<ingress.domain>, or single-label wildcard-TLS-compatible
+<single-dns-label-without-double-hyphen>--<namespace>.<ingress.domain> (<=63 chars),
+and may only parentRef the platform Gateway. Because the label before "--" cannot contain
+"--" and cannot end with "-", the first "--" uniquely delimits request.namespace across
+all namespaces (zero cross-tenant collision even for hyphenated namespaces). Trusted
+platform controllers (manager SA and enabled integration SAs in
+admissionPolicy.trustedServiceAccountPrefixes, e.g. devbox-system) remain exempt so
+controller-managed routes can publish their own naming scheme. Gated by
 integrations.gatewayAPI.enabled and fails rendering if platform.config.gateway.{name,namespace}
 or platform.config.ingress.domain are omitted (S10).
 */}}
@@ -76,11 +80,15 @@ spec:
     expression: "has(dyn(object.spec).parentRefs) ? dyn(object.spec).parentRefs : []"
   - name: tenantSuffix
     expression: "'.' + request.namespace + '.' + {{ $domainCEL }}"
+  - name: singleLabelSuffix
+    expression: "'--' + request.namespace + '.' + {{ $domainCEL }}"
+  - name: domainSuffix
+    expression: "'.' + {{ $domainCEL }}"
   validations:
   # An HTTPRoute without hostnames matches every hostname and would shadow other
   # tenants, so hostnames are mandatory for tenant routes.
   - expression: "variables.hostnames.size() > 0"
-    message: "HTTPRoute spec.hostnames must list at least one hostname under *.<namespace>.{{ $domain }}"
+    message: "HTTPRoute spec.hostnames must list at least one hostname under *.<namespace>.{{ $domain }} or <label>--<namespace>.{{ $domain }}"
     reason: Forbidden
   - expression: >-
       variables.hostnames.all(h,
@@ -88,8 +96,14 @@ spec:
         (h.endsWith(variables.tenantSuffix) &&
          h.size() > variables.tenantSuffix.size() &&
          !h.substring(0, h.size() - variables.tenantSuffix.size()).contains('.') &&
-         h.substring(0, h.size() - variables.tenantSuffix.size()).matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')))
-    message: "HTTPRoute spec.hostnames must match *.<namespace>.{{ $domain }} or <label>.<namespace>.{{ $domain }}"
+         h.substring(0, h.size() - variables.tenantSuffix.size()).matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')) ||
+        (h.endsWith(variables.singleLabelSuffix) &&
+         h.size() > variables.singleLabelSuffix.size() &&
+         (h.size() - variables.domainSuffix.size()) <= 63 &&
+         !h.substring(0, h.size() - variables.singleLabelSuffix.size()).contains('.') &&
+         !h.substring(0, h.size() - variables.singleLabelSuffix.size()).contains('--') &&
+         h.substring(0, h.size() - variables.singleLabelSuffix.size()).matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')))
+    message: "HTTPRoute spec.hostnames must match *.<namespace>.{{ $domain }}, <label>.<namespace>.{{ $domain }}, or <label>--<namespace>.{{ $domain }} (single <=63-char DNS label, no '--' in label)"
     reason: Forbidden
   # parentRefs must name the platform Gateway explicitly so tenants cannot attach
   # to another tenant's or an unmanaged Gateway.

@@ -599,6 +599,25 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		Expect(routeTenantCli.Create(ctx, tenantValidRoute)).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, tenantValidRoute)) })
 
+		// Single-label wildcard-TLS-compatible <label>--<namespace>.<domain> succeeds for tenant,
+		// while cross-tenant, double-hyphen-in-label, and >63-char labels are rejected.
+		singleLabelRoute := devboxRoute.DeepCopy()
+		singleLabelRoute.SetName("tenant-single-label-route")
+		_ = unstructured.SetNestedSlice(singleLabelRoute.Object, []any{"team-llm--" + testWS + ".apps.example.com"}, "spec", "hostnames")
+		Expect(routeTenantCli.Create(ctx, singleLabelRoute)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, singleLabelRoute)) })
+
+		for idx, badHost := range []string{
+			"app--other-ns.apps.example.com",
+			"foo--bar--" + testWS + ".apps.example.com",
+			strings.Repeat("a", 60) + "--" + testWS + ".apps.example.com",
+		} {
+			badSingle := devboxRoute.DeepCopy()
+			badSingle.SetName(fmt.Sprintf("tenant-bad-single-%d", idx))
+			_ = unstructured.SetNestedSlice(badSingle.Object, []any{badHost}, "spec", "hostnames")
+			Expect(routeTenantCli.Create(ctx, badSingle)).To(Satisfy(apierrors.IsForbidden), "expected forbidden for %q", badHost)
+		}
+
 		// Tenant creating a Pod with IPC_LOCK is rejected.
 		ipcPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{

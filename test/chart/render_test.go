@@ -2502,8 +2502,9 @@ func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
 		}
 		hb, _ := httpVAP.MarshalJSON()
 		hs := string(hb)
-		if !strings.Contains(hs, ".contains('.')") || !strings.Contains(hs, "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$") {
-			t.Errorf("httproute-policy must enforce single valid DNS label before tenantSuffix: %s", hs)
+		if !strings.Contains(hs, ".contains('.')") || !strings.Contains(hs, "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$") ||
+			!strings.Contains(hs, "singleLabelSuffix") || !strings.Contains(hs, ".contains('--')") {
+			t.Errorf("httproute-policy must enforce valid DNS labels for tenantSuffix and singleLabelSuffix: %s", hs)
 		}
 	})
 }
