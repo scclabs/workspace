@@ -34,10 +34,12 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -419,6 +421,102 @@ var _ = Describe("Faults, Concurrency Conflicts, Timeouts, Restarts & Orphan Rec
 		Expect(err).NotTo(HaveOccurred(), "conflicting Workspace deletion must NEVER delete pre-existing unowned Namespace")
 		Expect(nsAfter.Labels).NotTo(HaveKey(naming.LabelWorkspace))
 		Expect(nsAfter.Annotations["untouched.e2e.io/marker"]).To(Equal("alive"))
+
+		By("5. Submitting 4 concurrent batch/v1 Jobs across ondemand and spot queues and verifying parallel Kueue admission & clean teardown")
+		if env.Capabilities.HasKueue && env.Capabilities.AvailableCPUIT != "" {
+			jobWS := env.Name("conc-job")
+			env.CreateWorkspace(ctx, &workspacev1alpha1.Workspace{
+				ObjectMeta: metav1.ObjectMeta{Name: jobWS},
+				Spec: workspacev1alpha1.WorkspaceSpec{
+					DeletionPolicy: workspacev1alpha1.DeletionDelete,
+					Compute: &workspacev1alpha1.WorkspaceComputeSpec{
+						InstanceTypePolicy:     workspacev1alpha1.InstanceTypePolicyStrict,
+						AllowedPriorityClasses: []string{naming.PriorityBatch, naming.PrioritySpot},
+						OnDemand:               &workspacev1alpha1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+						Spot:                   &workspacev1alpha1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+					},
+					Network: &workspacev1alpha1.WorkspaceNetworkSpec{
+						EgressMode: workspacev1alpha1.EgressModeAllowAll,
+					},
+				},
+			})
+			env.WaitWorkspaceReady(ctx, jobWS)
+
+			var jobWG sync.WaitGroup
+			jobErrCh := make(chan error, 4)
+			for i := range 4 {
+				queue := naming.OndemandQueueName
+				if i%2 == 1 {
+					queue = naming.SpotQueueName
+				}
+				jobName := fmt.Sprintf("conc-job-%d", i)
+				jobWG.Add(1)
+				go func(name, q string) {
+					defer jobWG.Done()
+					_, createErr := env.Kube.BatchV1().Jobs(jobWS).Create(ctx, &batchv1.Job{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      name,
+							Namespace: jobWS,
+							Labels:    map[string]string{"kueue.x-k8s.io/queue-name": q},
+						},
+						Spec: batchv1.JobSpec{
+							BackoffLimit: new(int32(0)),
+							Template: corev1.PodTemplateSpec{
+								ObjectMeta: metav1.ObjectMeta{
+									Labels: map[string]string{naming.LabelInstanceType: env.Capabilities.AvailableCPUIT},
+								},
+								Spec: corev1.PodSpec{
+									RestartPolicy: corev1.RestartPolicyNever,
+									Containers: []corev1.Container{{
+										Name:    "worker",
+										Image:   env.SafeImage(),
+										Command: []string{"sh", "-c", "echo " + name},
+									}},
+								},
+							},
+						},
+					}, metav1.CreateOptions{})
+					jobErrCh <- createErr
+				}(jobName, queue)
+			}
+			jobWG.Wait()
+			close(jobErrCh)
+			for e := range jobErrCh {
+				Expect(e).NotTo(HaveOccurred(), "concurrent batch/v1 Job creation must succeed")
+			}
+
+			Eventually(func(g Gomega) {
+				for i := range 4 {
+					name := fmt.Sprintf("conc-job-%d", i)
+					pods, listErr := env.Kube.CoreV1().Pods(jobWS).List(ctx, metav1.ListOptions{
+						LabelSelector: "batch.kubernetes.io/job-name=" + name,
+					})
+					g.Expect(listErr).NotTo(HaveOccurred())
+					g.Expect(pods.Items).To(HaveLen(1), "expected child Pod for %s", name)
+					pod := &pods.Items[0]
+					g.Expect(pod.Annotations[naming.AnnotationKueueAdmitted]).To(Equal("true"),
+						"concurrent Pod %s must be stamped kueue-admitted=true", pod.Name)
+					if i%2 == 1 {
+						g.Expect(pod.Spec.PriorityClassName).To(Equal(naming.PrioritySpot),
+							"concurrent spot Pod %s must carry ws-spot", pod.Name)
+					}
+					g.Expect(pod.Status.Phase).To(Equal(corev1.PodSucceeded), "concurrent Pod %s phase=%s", pod.Name, pod.Status.Phase)
+				}
+			}, 2*time.Minute, pollInterval).Should(Succeed())
+
+			bg := metav1.DeletePropagationBackground
+			for i := range 4 {
+				Expect(env.Kube.BatchV1().Jobs(jobWS).Delete(ctx, fmt.Sprintf("conc-job-%d", i), metav1.DeleteOptions{PropagationPolicy: &bg})).To(Succeed())
+			}
+			Eventually(func(g Gomega) {
+				pods, listErr := env.Kube.CoreV1().Pods(jobWS).List(ctx, metav1.ListOptions{})
+				g.Expect(listErr).NotTo(HaveOccurred())
+				g.Expect(pods.Items).To(BeEmpty())
+				wls, wlErr := env.Dynamic.Resource(gvrKueueWorkload).Namespace(jobWS).List(ctx, metav1.ListOptions{})
+				g.Expect(wlErr).NotTo(HaveOccurred())
+				g.Expect(wls.Items).To(BeEmpty())
+			}, defaultTimeout, pollInterval).Should(Succeed())
+		}
 	})
 
 	It("handles dependency unavailability, Harbor HTTP timeouts/TCP disconnects & circuit-breaker recovery, and CLI blackhole timeout", func() {
@@ -721,11 +819,92 @@ users:
 
 			Expect(trafficOK.Load()).To(BeNumerically(">", 5), "expected active admission requests during webhook failover")
 			Expect(trafficErrs.Load()).To(Equal(int32(0)), "HA webhook failover must not drop admission requests (firstErr=%v)", firstTrafficErr.Load())
+
+			// Post-failover cold-start cache check: verify restarted webhook pods cleanly sync
+			// kueueWorkloadCache + resourceFlavorCache and both strip/reject forged kueue-admitted and stamp real admitted Jobs.
+			if env.Capabilities.HasKueue && env.Capabilities.AvailableCPUIT != "" {
+				dryRun := metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}
+				strippedPost, stripErr := env.Kube.CoreV1().Pods(shardWS).Create(ctx, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "post-failover-strip",
+						Namespace:   shardWS,
+						Annotations: map[string]string{naming.AnnotationKueueAdmitted: "true"},
+					},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: env.SafeImage()}}},
+				}, dryRun)
+				Expect(stripErr).NotTo(HaveOccurred())
+				Expect(strippedPost.Annotations).NotTo(HaveKey(naming.AnnotationKueueAdmitted),
+					"post-failover webhook must strip forged kueue-admitted")
+
+				_, forgeErr := env.Kube.CoreV1().Pods(shardWS).Create(ctx, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "post-failover-forge",
+						Namespace:   shardWS,
+						Annotations: map[string]string{naming.AnnotationKueueAdmitted: "true"},
+					},
+					Spec: corev1.PodSpec{
+						Tolerations: []corev1.Toleration{{
+							Key:      "workspace.scclabs.dev/pool",
+							Operator: corev1.TolerationOpEqual,
+							Value:    "vip",
+							Effect:   corev1.TaintEffectNoSchedule,
+						}},
+						Containers: []corev1.Container{{Name: "c", Image: env.SafeImage()}},
+					},
+				}, dryRun)
+				Expect(forgeErr).To(HaveOccurred(), "post-failover webhook must reject forged kueue-admitted + VIP pool toleration")
+
+				// Enable ondemand queue on shardWS for live Job verification if needed.
+				Expect(retryOnConflict(ctx, func() error {
+					var cur workspacev1alpha1.Workspace
+					if getErr := env.Client.Get(ctx, types.NamespacedName{Name: shardWS}, &cur); getErr != nil {
+						return getErr
+					}
+					cur.Spec.Compute.OnDemand = &workspacev1alpha1.WorkspaceElasticQueueSpec{Enabled: new(true)}
+					return env.Client.Update(ctx, &cur)
+				})).To(Succeed())
+				env.WaitWorkspaceReady(ctx, shardWS)
+
+				postJob, jobErr := env.Kube.BatchV1().Jobs(shardWS).Create(ctx, &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{Name: "post-failover-job", Namespace: shardWS},
+					Spec: batchv1.JobSpec{
+						BackoffLimit: new(int32(0)),
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{
+								Labels: map[string]string{naming.LabelInstanceType: env.Capabilities.AvailableCPUIT},
+							},
+							Spec: corev1.PodSpec{
+								RestartPolicy: corev1.RestartPolicyNever,
+								Containers: []corev1.Container{{
+									Name:    "c",
+									Image:   env.SafeImage(),
+									Command: []string{"sh", "-c", "echo recovered"},
+								}},
+							},
+						},
+					},
+				}, metav1.CreateOptions{})
+				Expect(jobErr).NotTo(HaveOccurred(), "post-failover live batch/v1 Job creation must succeed")
+				bg := metav1.DeletePropagationBackground
+				DeferCleanup(func() {
+					_ = env.Kube.BatchV1().Jobs(shardWS).Delete(context.Background(), postJob.Name, metav1.DeleteOptions{PropagationPolicy: &bg})
+				})
+
+				Eventually(func(g Gomega) {
+					pods, listErr := env.Kube.CoreV1().Pods(shardWS).List(ctx, metav1.ListOptions{
+						LabelSelector: "batch.kubernetes.io/job-name=" + postJob.Name,
+					})
+					g.Expect(listErr).NotTo(HaveOccurred())
+					g.Expect(pods.Items).To(HaveLen(1))
+					g.Expect(pods.Items[0].Annotations[naming.AnnotationKueueAdmitted]).To(Equal("true"),
+						"post-failover webhook replica must verify Kueue Workload and stamp kueue-admitted=true")
+				}, 2*time.Minute, pollInterval).Should(Succeed())
+			}
 		}
 	})
 
 	It("recovers cleanly from stuck foreign finalizers and reclaims 100% of resources after simulated mid-flight crash", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
 
 		By("1. Foreign finalizer holds Workspace in Terminating cleanly; removing it completes full teardown with zero orphans")
@@ -834,19 +1013,82 @@ users:
 		}, metav1.CreateOptions{})
 		Expect(err).NotTo(HaveOccurred())
 
+		crashWSSpec := workspacev1alpha1.WorkspaceSpec{
+			DeletionProtection: new(true),
+			DeletionPolicy:     workspacev1alpha1.DeletionDelete,
+			TemplateRef:        &workspacev1alpha1.WorkspaceTemplateRef{Name: crashTpl},
+			Compute: &workspacev1alpha1.WorkspaceComputeSpec{
+				InstanceTypePolicy: workspacev1alpha1.InstanceTypePolicyOptional,
+				OnDemand:           &workspacev1alpha1.WorkspaceElasticQueueSpec{Enabled: new(true)},
+			},
+			Network: &workspacev1alpha1.WorkspaceNetworkSpec{
+				EgressMode: workspacev1alpha1.EgressModeAllowAll,
+			},
+		}
+		if env.Capabilities.HasDevBox {
+			crashWSSpec.AgentAccess = &workspacev1alpha1.WorkspaceAgentAccessSpec{Mode: workspacev1alpha1.AgentAccessModeRunner}
+		}
 		Expect(env.Client.Create(ctx, &workspacev1alpha1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:       crashWS,
 				Labels:     crashLabels,
 				Finalizers: []string{e2eForeignFin},
 			},
-			Spec: workspacev1alpha1.WorkspaceSpec{
-				DeletionProtection: new(true),
-				DeletionPolicy:     workspacev1alpha1.DeletionDelete,
-				TemplateRef:        &workspacev1alpha1.WorkspaceTemplateRef{Name: crashTpl},
-			},
+			Spec: crashWSSpec,
 		})).To(Succeed())
 		env.WaitWorkspaceReady(ctx, crashWS)
+
+		// Launch live in-flight workloads (Kueue Job + DevBox) inside the protected crash Workspace
+		// to verify abnormal termination sweeps active workloads, PVCs, Workloads, and finalizers cleanly.
+		if env.Capabilities.HasKueue && env.Capabilities.AvailableCPUIT != "" {
+			_, err = env.Kube.BatchV1().Jobs(crashWS).Create(ctx, &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "crash-live-job", Namespace: crashWS, Labels: crashLabels},
+				Spec: batchv1.JobSpec{
+					BackoffLimit: new(int32(0)),
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{naming.LabelInstanceType: env.Capabilities.AvailableCPUIT},
+						},
+						Spec: corev1.PodSpec{
+							TerminationGracePeriodSeconds: new(int64(1)),
+							RestartPolicy:                 corev1.RestartPolicyNever,
+							Containers: []corev1.Container{{
+								Name:    "sleeper",
+								Image:   env.SafeImage(),
+								Command: []string{"sh", "-c", "sleep 300"},
+							}},
+						},
+					},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "creating in-flight crash Job must succeed")
+			Eventually(func() bool {
+				return findKueueWorkloadForOwner(ctx, crashWS, "Job", "crash-live-job") != nil
+			}, fastTimeout, pollInterval).Should(BeTrue(), "crash Job must have an active Kueue Workload before simulated abort")
+		}
+		if env.Capabilities.HasDevBox && env.Capabilities.AvailableCPUIT != "" {
+			_, err = env.Dynamic.Resource(gvrDevBox).Namespace(crashWS).Create(ctx, &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "devbox.scclabs.dev/v1alpha1",
+					"kind":       "DevBox",
+					"metadata": map[string]any{
+						"name":      "crash-box",
+						"namespace": crashWS,
+						"labels": map[string]any{
+							e2eRunLabel:              crashRunID,
+							e2eSuiteLabel:            e2eSuiteLabelValue,
+							naming.LabelInstanceType: env.Capabilities.AvailableCPUIT,
+						},
+					},
+					"spec": map[string]any{
+						"image":            "docker.io/library/ubuntu:24.04",
+						"desiredState":     "Stopped",
+						"kubernetesAccess": map[string]any{"serviceAccountName": naming.ServiceAccountAgentRunner},
+					},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "creating in-flight crash DevBox must succeed")
+		}
 
 		// Create Tier 1 and Tier 2 identity resources simulating mid-test abort before cleanup.
 		_, stderr, err := env.RunCLI(ctx, "platform", "create", crashMgr)
