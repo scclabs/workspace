@@ -315,7 +315,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		kueueCli = clientAsUser("system:serviceaccount:kueue-system:controller")
 		gcCli = clientAsUser("system:serviceaccount:kube-system:generic-garbage-collector")
 
-		// Wait until the API server's VAP informer activates the new policies.
+		// Wait until the API server's VAP informer activates this release's policies (not stale ones).
 		Eventually(func() bool {
 			probe := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
@@ -323,12 +323,20 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 					Labels: map[string]string{naming.LabelManagedBy: "devbox"},
 				},
 			}
-			err := tenantCli.Create(ctx, probe)
-			if err == nil {
-				_ = devboxCli.Delete(ctx, probe)
+			err := tenantCli.Create(ctx, probe, client.DryRunAll)
+			if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "vaptest-workspace-secret-policy") {
 				return false
 			}
-			return apierrors.IsForbidden(err)
+			wlProbe := &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "kueue.x-k8s.io/v1beta2",
+					"kind":       "Workload",
+					"metadata":   map[string]any{"name": "vap-wl-warmup-probe", "namespace": testWS},
+					"spec":       map[string]any{"podSets": []any{}},
+				},
+			}
+			wlErr := kueueCli.Create(ctx, wlProbe, client.DryRunAll)
+			return apierrors.IsInvalid(wlErr) && strings.Contains(wlErr.Error(), "vaptest-workspace-kueue-workload-policy")
 		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
 
 		// CEL type checking must not warn: a field the checker cannot resolve
@@ -1236,6 +1244,18 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 
 		tier1Cli := clientAsUserWithGroups("system:serviceaccount:workspace-managers:wsm-platform",
 			[]string{"vap-test-ws-writers", "system:authenticated"})
+
+		// Wait until kube-apiserver's async VAP informer has activated vaptest-workspace-adopt-scope-policy.
+		Eventually(func() bool {
+			probe := &v1.Workspace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "vap-tier1-adopt-probe",
+					Annotations: map[string]string{naming.AnnotationTemplateApplied: "forged"},
+				},
+			}
+			err := tier1Cli.Create(ctx, probe, client.DryRunAll)
+			return apierrors.IsForbidden(err) && strings.Contains(err.Error(), "vaptest-workspace-adopt-scope-policy")
+		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
 
 		adopt := &v1.Workspace{
 			ObjectMeta: metav1.ObjectMeta{Name: "vap-tier1-adopt"},
