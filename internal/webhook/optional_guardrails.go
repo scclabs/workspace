@@ -168,8 +168,14 @@ func applyOptionalNativePodSpec(
 			return false, err
 		}
 	}
-	if err := rejectOptionalUnauthorizedDevices(spec, cfg.InstanceTypes.RDMA.Resources); err != nil {
-		return false, err
+	if !rdmaRequested {
+		if err := rejectOptionalUnauthorizedDevices(spec, cfg.InstanceTypes.RDMA.Resources); err != nil {
+			return false, err
+		}
+	} else {
+		if err := rejectOptionalUnauthorizedDevicesForRDMA(spec, cfg.InstanceTypes.RDMA.Resources); err != nil {
+			return false, err
+		}
 	}
 	extraGPUs := gpuExtraResources(cfg)
 	changed := defaultOptionalContainerResources(spec, cfg.InstanceTypes.OptionalGuardrails, extraGPUs...)
@@ -217,6 +223,11 @@ func applyOptionalNativePodSpec(
 			if err := cfg.ValidateRDMAAnnotations(matchedIT.Spec.RDMA.Annotations); err != nil {
 				return false, fmt.Errorf("InstanceType %q: %w", matchedIT.Name, err)
 			}
+			if err := rejectUnauthorizedPrimaryRDMAResources(spec, cfg.InstanceTypes.RDMA.Resources, matchedIT.Spec.RDMA.Resources); err != nil {
+				return false, err
+			}
+		} else if err := rejectOptionalUnauthorizedDevices(spec, cfg.InstanceTypes.RDMA.Resources); err != nil {
+			return false, err
 		}
 		if len(matchedIT.Spec.NodeSelector) > 0 {
 			if spec.NodeSelector == nil {
@@ -261,66 +272,119 @@ func resolveVendorRuntimeClassForPodSpec(spec *corev1.PodSpec, hasNVIDIAGPU bool
 	return ""
 }
 
-func rejectOptionalUnauthorizedDevices(spec *corev1.PodSpec, configuredRDMA corev1.ResourceList) error {
-	isForbiddenDevice := func(name corev1.ResourceName) bool {
-		s := string(name)
-		if strings.HasPrefix(s, "rdma/") ||
-			strings.HasPrefix(s, "mellanox.com/") ||
-			s == "nvidia.com/roce" ||
-			instancetype.IsMIGResourceName(name) {
-			return true
-		}
-		_, inCfg := configuredRDMA[name]
-		return inCfg
+func isForbiddenOptionalDevice(name corev1.ResourceName, configuredRDMA corev1.ResourceList) bool {
+	s := string(name)
+	if strings.HasPrefix(s, "rdma/") ||
+		strings.HasPrefix(s, "mellanox.com/") ||
+		s == "nvidia.com/roce" ||
+		instancetype.IsMIGResourceName(name) {
+		return true
 	}
-	checkList := func(scopeKind, scopeName string, list corev1.ResourceList) error {
+	_, inCfg := configuredRDMA[name]
+	return inCfg
+}
+
+func rejectOptionalUnauthorizedDevices(spec *corev1.PodSpec, configuredRDMA corev1.ResourceList) error {
+	return rejectOptionalDevices(spec, configuredRDMA, false)
+}
+
+// rejectOptionalUnauthorizedDevicesForRDMA blocks MIG resources everywhere and RDMA
+// resources outside containers[0] so Optional-mode RDMA remains idempotent across
+// reinvocation, UPDATE, and child ReplicaSet/Pod admission.
+func rejectOptionalUnauthorizedDevicesForRDMA(spec *corev1.PodSpec, configuredRDMA corev1.ResourceList) error {
+	return rejectOptionalDevices(spec, configuredRDMA, true)
+}
+
+func rejectOptionalDevices(spec *corev1.PodSpec, configuredRDMA corev1.ResourceList, allowPrimaryRDMA bool) error {
+	checkList := func(scopeKind, scopeName string, list corev1.ResourceList, migOnly bool) error {
 		for name, qty := range list {
-			if qty.Sign() > 0 && isForbiddenDevice(name) {
-				reason := reasonRDMAPolicy
-				if instancetype.IsMIGResourceName(name) {
-					reason = reasonMIGForbidden
-				}
-				return denyErr(
-					reason,
-					"%s cannot request device resource %q directly; RDMA and MIG resources are injected by the platform",
-					formatScope(scopeKind, scopeName), name,
-				)
+			if qty.Sign() <= 0 || !isForbiddenOptionalDevice(name, configuredRDMA) {
+				continue
 			}
+			if migOnly && !instancetype.IsMIGResourceName(name) {
+				continue
+			}
+			reason := reasonRDMAPolicy
+			if instancetype.IsMIGResourceName(name) {
+				reason = reasonMIGForbidden
+			}
+			return denyErr(
+				reason,
+				"%s cannot request device resource %q directly; RDMA and MIG resources are injected by the platform",
+				formatScope(scopeKind, scopeName), name,
+			)
 		}
 		return nil
 	}
 	for i := range spec.Containers {
 		c := &spec.Containers[i]
-		if err := checkList("container", c.Name, c.Resources.Requests); err != nil {
+		migOnly := allowPrimaryRDMA && i == 0
+		if err := checkList("container", c.Name, c.Resources.Requests, migOnly); err != nil {
 			return err
 		}
-		if err := checkList("container", c.Name, c.Resources.Limits); err != nil {
+		if err := checkList("container", c.Name, c.Resources.Limits, migOnly); err != nil {
 			return err
 		}
 	}
 	for i := range spec.InitContainers {
 		c := &spec.InitContainers[i]
-		if err := checkList("initContainer", c.Name, c.Resources.Requests); err != nil {
+		if err := checkList("initContainer", c.Name, c.Resources.Requests, false); err != nil {
 			return err
 		}
-		if err := checkList("initContainer", c.Name, c.Resources.Limits); err != nil {
+		if err := checkList("initContainer", c.Name, c.Resources.Limits, false); err != nil {
 			return err
 		}
 	}
 	if spec.Resources != nil {
-		if err := checkList("pod spec.resources", "", spec.Resources.Requests); err != nil {
+		if err := checkList("pod spec.resources", "", spec.Resources.Requests, false); err != nil {
 			return err
 		}
-		if err := checkList("pod spec.resources", "", spec.Resources.Limits); err != nil {
+		if err := checkList("pod spec.resources", "", spec.Resources.Limits, false); err != nil {
 			return err
 		}
 	}
 	if len(spec.Overhead) > 0 {
-		if err := checkList("pod spec.overhead", "", spec.Overhead); err != nil {
+		if err := checkList("pod spec.overhead", "", spec.Overhead, false); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// rejectUnauthorizedPrimaryRDMAResources verifies any pre-existing RDMA device on
+// containers[0] matches the resolved full-node InstanceType's allowed RDMA keys
+// and does not exceed its authorized quantity.
+func rejectUnauthorizedPrimaryRDMAResources(
+	spec *corev1.PodSpec,
+	configuredRDMA, allowedRDMA corev1.ResourceList,
+) error {
+	if len(spec.Containers) == 0 {
+		return nil
+	}
+	c := &spec.Containers[0]
+	check := func(list corev1.ResourceList) error {
+		for name, qty := range list {
+			if qty.Sign() <= 0 || !isForbiddenOptionalDevice(name, configuredRDMA) {
+				continue
+			}
+			if instancetype.IsMIGResourceName(name) {
+				return denyErr(reasonMIGForbidden, "container %q cannot request MIG resource %q directly", c.Name, name)
+			}
+			want, ok := allowedRDMA[name]
+			if !ok || qty.Cmp(want) > 0 {
+				return denyErr(
+					reasonRDMAPolicy,
+					"container %q cannot request device resource %q directly; RDMA and MIG resources are injected by the platform",
+					c.Name, name,
+				)
+			}
+		}
+		return nil
+	}
+	if err := check(c.Resources.Requests); err != nil {
+		return err
+	}
+	return check(c.Resources.Limits)
 }
 
 func defaultOptionalContainerResources(spec *corev1.PodSpec, g platform.OptionalInstanceTypeGuardrails, extraGPUs ...string) bool {

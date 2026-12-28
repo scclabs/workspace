@@ -675,10 +675,12 @@ spec:
                           - storageClassName
                           type: object
                           x-kubernetes-validations:
-                          - message: storageClasses[].storage must be non-negative
+                          - message: storageClasses[].storage must be a valid non-negative
+                              Kubernetes quantity
                             rule: '!has(self.storage) || (type(self.storage) == int
-                              ? self.storage >= 0 : !self.storage.startsWith(''-''))'
-                        maxItems: 64
+                              ? self.storage >= 0 : (!self.storage.startsWith(''-'')
+                              && isQuantity(self.storage)))'
+                        maxItems: 30
                         type: array
                         x-kubernetes-list-map-keys:
                         - storageClassName

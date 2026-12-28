@@ -372,8 +372,9 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	clusterSecretCache := enableSharedSecretSync || strings.TrimSpace(harborURL) != ""
-	hasClusterSecretCache := clusterSecretCache && !coreWorkspaceDisabled
+	hasClusterSecretCache := shouldEnableClusterSecretCache(
+		enableSharedSecretSync, harborURL, coreWorkspaceDisabled, enabledControllers[controller.NameSync],
+	)
 	// Optional integration CRDs (Cilium, Gateway API, MultiNetworkPolicy, Kueue) are only
 	// informed when the API server serves them; controller-runtime fails manager creation
 	// on an unmapped kind, which would crash-loop default and generic-Kubernetes installs.
@@ -871,6 +872,13 @@ func splitCSVList(csv string) []string {
 		}
 	}
 	return out
+}
+
+func shouldEnableClusterSecretCache(
+	enableSharedSecretSync bool, harborURL string, coreWorkspaceDisabled, syncEnabled bool,
+) bool {
+	clusterSecretCache := enableSharedSecretSync || strings.TrimSpace(harborURL) != ""
+	return clusterSecretCache && (!coreWorkspaceDisabled || (enableSharedSecretSync && syncEnabled))
 }
 
 func parseCSVSet(csv string) map[string]bool {

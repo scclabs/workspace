@@ -699,15 +699,22 @@ func (c ComputeConfig) EffectiveFairSharingEnabled() bool {
 	return c.EnableFairSharing != nil && *c.EnableFairSharing
 }
 
-// EffectiveDefaultQueue returns the cluster-wide default LocalQueue ("reserved", "ondemand", or "spot").
+// EffectiveDefaultQueue returns the cluster-wide default LocalQueue ("reserved", "ondemand", or "spot"),
+// or "" when all queues are disabled.
 func (c ComputeConfig) EffectiveDefaultQueue() string {
 	if q := strings.TrimSpace(c.DefaultQueue); q != "" {
 		return q
 	}
-	if !c.EffectiveOnDemandEnabled() {
+	if c.EffectiveOnDemandEnabled() {
+		return queueNameOnDemand
+	}
+	if c.EffectiveSpotEnabled() {
 		return queueNameSpot
 	}
-	return queueNameOnDemand
+	if c.EffectiveReservedEnabled() {
+		return naming.ReservedQueueName
+	}
+	return ""
 }
 
 // SharedObjectRef identifies a platform ConfigMap or Secret mirrored into Workspace namespaces.
@@ -1230,7 +1237,9 @@ func isForbiddenRDMAResource(name corev1.ResourceName, extraGPUs []string) bool 
 	}
 	s := string(name)
 	if strings.HasPrefix(s, ascendResourcePrefix) || strings.HasPrefix(s, migResourcePrefix) ||
-		strings.HasPrefix(s, "hugepages-") || strings.HasSuffix(s, "/gpu") {
+		strings.HasPrefix(s, "hugepages-") || strings.HasSuffix(s, "/gpu") ||
+		strings.HasPrefix(s, "kubernetes.io/") || strings.HasPrefix(s, "k8s.io/") ||
+		strings.Contains(s, ".kubernetes.io/") || strings.Contains(s, ".k8s.io/") {
 		return true
 	}
 	for _, g := range extraGPUs {
@@ -1281,6 +1290,9 @@ func validateInstanceTypeRDMA(rdma InstanceTypeRDMA, extraGPUs []string) error {
 		}
 		if qty.Sign() <= 0 {
 			return fmt.Errorf("instanceTypes.rdma.resources[%q] must be greater than zero", name)
+		}
+		if _, ok := qty.AsInt64(); !ok || qty.MilliValue()%1000 != 0 {
+			return fmt.Errorf("instanceTypes.rdma.resources[%q] must be a whole integer quantity, got %s", name, qty.String())
 		}
 	}
 	return nil
@@ -1546,6 +1558,12 @@ func applyBaseDefaults(c *Config) {
 		if c.Integrations.DevBox {
 			c.Security.TrustedControllerNamespaces = append(c.Security.TrustedControllerNamespaces, "devbox-system")
 		}
+		if c.Integrations.Training {
+			c.Security.TrustedControllerNamespaces = append(c.Security.TrustedControllerNamespaces, "training-system")
+		}
+		if c.Integrations.Inference {
+			c.Security.TrustedControllerNamespaces = append(c.Security.TrustedControllerNamespaces, "inference-system")
+		}
 	}
 }
 
@@ -1619,18 +1637,16 @@ func validateBaseConfigFields(c *Config) error {
 	for i := range c.GPU.VendorRules {
 		vr := &c.GPU.VendorRules[i]
 		vr.ResourcePrefix = strings.TrimSpace(vr.ResourcePrefix)
-		if vr.ResourcePrefix == "" || !strings.Contains(vr.ResourcePrefix, "/") ||
-			strings.ContainsAny(vr.ResourcePrefix, " \t\r\n") {
+		if !isValidGPUVendorResourcePrefix(vr.ResourcePrefix) {
 			return fmt.Errorf(
-				"gpu.vendorRules[%d].resourcePrefix %q: must be a non-empty vendor resource prefix containing '/'",
+				"gpu.vendorRules[%d].resourcePrefix %q: must be a valid non-reserved vendor resource prefix containing '/'",
 				i, vr.ResourcePrefix,
 			)
 		}
 		vr.MIGResourcePrefix = strings.TrimSpace(vr.MIGResourcePrefix)
-		if vr.MIGResourcePrefix != "" &&
-			(!strings.Contains(vr.MIGResourcePrefix, "/") || strings.ContainsAny(vr.MIGResourcePrefix, " \t\r\n")) {
+		if vr.MIGResourcePrefix != "" && !isValidGPUVendorResourcePrefix(vr.MIGResourcePrefix) {
 			return fmt.Errorf(
-				"gpu.vendorRules[%d].migResourcePrefix %q: must be a valid resource prefix containing '/'",
+				"gpu.vendorRules[%d].migResourcePrefix %q: must be a valid non-reserved resource prefix containing '/'",
 				i, vr.MIGResourcePrefix,
 			)
 		}

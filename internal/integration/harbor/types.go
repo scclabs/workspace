@@ -121,12 +121,14 @@ type Project struct {
 
 // RobotAccount represents a provisioned Harbor robot credential.
 type RobotAccount struct {
-	ID          int64             `json:"id"`
-	Name        string            `json:"name"`
-	Level       string            `json:"level,omitempty"`
-	Secret      string            `json:"secret,omitempty"`
-	ExpiresAt   time.Time         `json:"-"`
-	Permissions []RobotPermission `json:"permissions,omitempty"`
+	ID           int64             `json:"id"`
+	Name         string            `json:"name"`
+	Level        string            `json:"level,omitempty"`
+	Secret       string            `json:"secret,omitempty"`
+	Duration     int64             `json:"duration,omitempty"`
+	CreationTime time.Time         `json:"-"`
+	ExpiresAt    time.Time         `json:"-"`
+	Permissions  []RobotPermission `json:"permissions,omitempty"`
 }
 
 // String renders RobotAccount for logs with the Secret redacted.

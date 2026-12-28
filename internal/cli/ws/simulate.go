@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -528,7 +529,7 @@ func simulateWarnings(ws *v1.Workspace, existing bool, guaranteed int32, report 
 		warnings = append(warnings, fmt.Sprintf(
 			"Workspace %q has no reserved quota yet; the change is simulated as a new reserved queue", ws.Name))
 	}
-	if isWorkspaceEffectivelySuspended(ws) {
+	if isWorkspaceEffectivelySuspended(ws, time.Now()) {
 		warnings = append(warnings, fmt.Sprintf(
 			"Workspace %q is suspended: its guaranteed quotas still reserve cohort capacity while suspended", ws.Name))
 	}

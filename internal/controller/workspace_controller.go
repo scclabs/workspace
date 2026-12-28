@@ -480,7 +480,7 @@ func hashStageInput(v any) uint64 {
 	return h.Sum64()
 }
 
-func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHash string, effectiveSuspend bool) workspaceStageDigests {
+func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHash string, effectiveSuspend, accessFrozen bool) workspaceStageDigests {
 	var netHash, sharedHash, quotaDefaultHash, computeHash uint64
 	var gpuRes, protectedMetaPrefixes []string
 	var psCfg platform.PodSecurityConfig
@@ -517,6 +517,7 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			Trash         *metav1.Duration
 			IsolateNet    *bool
 			HasNet        bool
+			EgressMode    v1.EgressMode
 			InjectProxy   *bool
 			Profiles      []string
 			NetHash       uint64
@@ -526,6 +527,7 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			HasCSIMasks   bool
 			HasShared     bool
 			AgentAccess   v1.AgentAccessMode
+			AccessFrozen  bool
 			ProtectedMeta []string
 		}{
 			Meta:       ws.Spec.NamespaceMetadata,
@@ -543,6 +545,7 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			Trash:         ws.Spec.TrashRetention,
 			IsolateNet:    netSpec.IsolateCrossWorkspace,
 			HasNet:        ws.Spec.Network != nil,
+			EgressMode:    netSpec.EgressMode,
 			InjectProxy:   netSpec.InjectProxy,
 			Profiles:      netSpec.EgressProfiles,
 			NetHash:       netHash,
@@ -552,6 +555,7 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			HasCSIMasks:   hasCSIMasks,
 			HasShared:     hasShared,
 			AgentAccess:   ws.EffectiveAgentAccessMode(),
+			AccessFrozen:  accessFrozen,
 			ProtectedMeta: protectedMetaPrefixes,
 		}),
 		network: hashStageInput(struct {
@@ -621,21 +625,48 @@ func (r *WorkspaceReconciler) ensureShardAndOwnership(ctx context.Context, ws *v
 	return ShardFor(ws.Name, r.ShardID, r.ShardCount), nil
 }
 
+func (r *WorkspaceReconciler) shouldDeleteNamespaceMetrics(ctx context.Context, wsName, ns, statusNS string) bool {
+	if statusNS != "" && statusNS == ns {
+		return true
+	}
+	if ns == "" {
+		return false
+	}
+	cur := &corev1.Namespace{}
+	err := r.Get(ctx, types.NamespacedName{Name: ns}, cur)
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		err = r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, cur)
+	}
+	if apierrors.IsNotFound(err) {
+		return statusNS != ""
+	}
+	return err == nil && cur.Labels[naming.LabelWorkspace] == wsName
+}
+
 func (r *WorkspaceReconciler) handleDeletion(
 	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string,
 ) (ctrl.Result, error) {
 	statusNS := ws.Status.Namespace
+	cleanMetrics := func(deleteNS bool) {
+		if deleteNS {
+			deleteWorkspaceMetrics(ws.Name, ns, statusNS)
+		} else {
+			metrics.DeleteWorkspace(ws.Name)
+		}
+	}
 	if r.CoreWorkspaceDisabled {
+		deleteNS := r.shouldDeleteNamespaceMetrics(ctx, ws.Name, ns, statusNS)
 		if err := r.finalize(ctx, ws, cfg, ns); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.clearWorkspaceState(ws.Name)
-		deleteWorkspaceMetrics(ws.Name, ns, statusNS)
+		cleanMetrics(deleteNS)
 		return ctrl.Result{}, nil
 	}
 	if !controllerutil.ContainsFinalizer(ws, naming.FinalizerWorkspace) {
+		deleteNS := r.shouldDeleteNamespaceMetrics(ctx, ws.Name, ns, statusNS)
 		r.clearWorkspaceState(ws.Name)
-		deleteWorkspaceMetrics(ws.Name, ns, statusNS)
+		cleanMetrics(deleteNS)
 		return ctrl.Result{}, nil
 	}
 	// BUG-08: Wait for WorkspaceRegistryReconciler to finish revoking Harbor robots,
@@ -651,11 +682,12 @@ func (r *WorkspaceReconciler) handleDeletion(
 			return ctrl.Result{}, err
 		}
 	}
+	deleteNS := r.shouldDeleteNamespaceMetrics(ctx, ws.Name, ns, statusNS)
 	if err := r.finalize(ctx, ws, cfg, ns); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.clearWorkspaceState(ws.Name)
-	deleteWorkspaceMetrics(ws.Name, ns, statusNS)
+	cleanMetrics(deleteNS)
 	return ctrl.Result{}, mutateWorkspaceFinalizer(ctx, r.Client, r.apiReader(), ws.Name, naming.FinalizerWorkspace, false)
 }
 
@@ -766,7 +798,6 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		metrics.ObserveWorkspace(ws.Name, false, nil)
 		return r.handleReconcileError(ctx, ws, orig, err)
 	}
-	ws.Status.Namespace = ns
 	orig.Generation = ws.Generation
 	orig.ResourceVersion = ws.ResourceVersion
 
@@ -796,7 +827,7 @@ func (r *WorkspaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return r.runUsageFastPath(ctx, ws, orig, cfg, ns, effectiveSuspend, ttlRequeue, prevState)
 	}
 
-	digests := computeWorkspaceStageDigests(ws, cfg, catHash, effectiveSuspend)
+	digests := computeWorkspaceStageDigests(ws, cfg, catHash, effectiveSuspend, accessFrozen)
 	var prevPtr *workspaceSyncState
 	// BUG-20: Do not gate per-stage digest short-circuiting on ObservedGeneration == Generation;
 	// every stage's input digest (including namespace/network/quota/queue/shared/identity)
@@ -1238,6 +1269,15 @@ func roleBindingWatchPredicate() predicate.Predicate {
 	}
 }
 
+func unstructuredSpecChanged(oldObj, newObj client.Object) bool {
+	oldU, ok1 := oldObj.(*unstructured.Unstructured)
+	newU, ok2 := newObj.(*unstructured.Unstructured)
+	if !ok1 || !ok2 {
+		return false
+	}
+	return !equality.Semantic.DeepEqual(oldU.Object["spec"], newU.Object["spec"])
+}
+
 func unstructuredManagedChildWatchPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
@@ -1250,9 +1290,14 @@ func unstructuredManagedChildWatchPredicate() predicate.Predicate {
 			if !isManagedByWorkspace(e.ObjectOld) && !isManagedByWorkspace(e.ObjectNew) {
 				return false
 			}
+			// CRDs without subresources.status (ReferenceGrant, MultiNetworkPolicy)
+			// do not bump metadata.generation on spec mutations, and MultiNetworkPolicy
+			// binds to its RoCE NAD via annotation k8s.v1.cni.cncf.io/policy-for.
 			return e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
 				e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero() ||
-				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+				!maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels()) ||
+				e.ObjectOld.GetAnnotations()["k8s.v1.cni.cncf.io/policy-for"] != e.ObjectNew.GetAnnotations()["k8s.v1.cni.cncf.io/policy-for"] ||
+				unstructuredSpecChanged(e.ObjectOld, e.ObjectNew)
 		},
 	}
 }

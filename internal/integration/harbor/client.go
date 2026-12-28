@@ -668,12 +668,28 @@ func (c *Client) projectExists(ctx context.Context, name string) (bool, error) {
 }
 
 type rawRobot struct {
-	ID          int64             `json:"id"`
-	Name        string            `json:"name"`
-	Level       string            `json:"level,omitempty"`
-	Secret      string            `json:"secret,omitempty"`
-	ExpiresAt   int64             `json:"expires_at"`
-	Permissions []RobotPermission `json:"permissions,omitempty"`
+	ID           int64             `json:"id"`
+	Name         string            `json:"name"`
+	Level        string            `json:"level,omitempty"`
+	Secret       string            `json:"secret,omitempty"`
+	Duration     int64             `json:"duration,omitempty"`
+	CreationTime string            `json:"creation_time,omitempty"`
+	ExpiresAt    int64             `json:"expires_at"`
+	Permissions  []RobotPermission `json:"permissions,omitempty"`
+}
+
+func parseHarborTimestamp(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts.UTC()
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts.UTC()
+	}
+	return time.Time{}
 }
 
 // GetRobot fetches a Harbor robot by ID so callers can verify robot ownership
@@ -701,11 +717,13 @@ func (c *Client) GetRobot(ctx context.Context, id int64) (*RobotAccount, bool, e
 		exp = time.Unix(rr.ExpiresAt, 0).UTC()
 	}
 	return &RobotAccount{
-		ID:          rr.ID,
-		Name:        rr.Name,
-		Level:       rr.Level,
-		ExpiresAt:   exp,
-		Permissions: rr.Permissions,
+		ID:           rr.ID,
+		Name:         rr.Name,
+		Level:        rr.Level,
+		Duration:     rr.Duration,
+		CreationTime: parseHarborTimestamp(rr.CreationTime),
+		ExpiresAt:    exp,
+		Permissions:  rr.Permissions,
 	}, true, nil
 }
 

@@ -836,14 +836,15 @@ type cachedCMCheck struct {
 }
 
 type secretEnvValidator struct {
-	metaReader                 client.Reader
-	catReader                  client.Reader
-	apiReader                  client.Reader
-	namespace                  string
-	cfg                        *platform.Config
-	allowedDevBoxHostkeySecret string
-	secrets                    map[string]cachedSecretCheck
-	cms                        map[string]cachedCMCheck
+	metaReader                    client.Reader
+	catReader                     client.Reader
+	apiReader                     client.Reader
+	namespace                     string
+	cfg                           *platform.Config
+	allowedDevBoxHostkeySecret    string
+	allowDevBoxCommitSecretPrefix bool
+	secrets                       map[string]cachedSecretCheck
+	cms                           map[string]cachedCMCheck
 }
 
 func newSecretEnvValidator(metaReader, catReader, apiReader client.Reader, namespace string, cfg *platform.Config) *secretEnvValidator {
@@ -862,7 +863,8 @@ func (v *secretEnvValidator) getSecret(ctx context.Context, scopeKind, scopeName
 		return cachedSecretCheck{notFound: true}, nil
 	}
 	// S13: Immediately reject reserved platform Secret names even if currently NotFound.
-	if isReservedPlatformSecretName(name, v.cfg) {
+	if (!v.allowDevBoxCommitSecretPrefix || !strings.HasPrefix(name, "devbox-commit-")) &&
+		isReservedPlatformSecretName(name, v.cfg) {
 		return cachedSecretCheck{forbidden: true}, fmt.Errorf(
 			"%s %q: referencing reserved platform Secret %q is forbidden in Workspace namespaces",
 			scopeKind, scopeName, name,
@@ -1101,7 +1103,8 @@ func (v *secretEnvValidator) checkVolume(ctx context.Context, scopeKind, scopeNa
 	}
 	if vol.Secret != nil {
 		secName := strings.TrimSpace(vol.Secret.SecretName)
-		if v.allowedDevBoxHostkeySecret == "" || secName != v.allowedDevBoxHostkeySecret {
+		allowedHelperCommit := v.allowDevBoxCommitSecretPrefix && strings.HasPrefix(secName, "devbox-commit-")
+		if !allowedHelperCommit && (v.allowedDevBoxHostkeySecret == "" || secName != v.allowedDevBoxHostkeySecret) {
 			if _, err := v.getSecret(ctx, scopeKind, scopeName, secName, false); err != nil {
 				return err
 			}
@@ -1193,6 +1196,16 @@ func validatePodSecretAndEnvRefs(
 	return validatePodSecretAndEnvRefsWithDevBox(ctx, metaReader, catReader, apiReader, namespace, ps, cfg, "")
 }
 
+func validatePodSecretAndEnvRefsForDevBoxHelper(
+	ctx context.Context,
+	metaReader, catReader, apiReader client.Reader,
+	namespace string,
+	ps *corev1.PodSpec,
+	cfg *platform.Config,
+) error {
+	return validatePodSecretAndEnvRefsInternal(ctx, metaReader, catReader, apiReader, namespace, ps, cfg, "", true)
+}
+
 func validatePodSecretAndEnvRefsWithDevBox(
 	ctx context.Context,
 	metaReader, catReader, apiReader client.Reader,
@@ -1201,6 +1214,18 @@ func validatePodSecretAndEnvRefsWithDevBox(
 	cfg *platform.Config,
 	devBoxOwnerName string,
 ) error {
+	return validatePodSecretAndEnvRefsInternal(ctx, metaReader, catReader, apiReader, namespace, ps, cfg, devBoxOwnerName, false)
+}
+
+func validatePodSecretAndEnvRefsInternal(
+	ctx context.Context,
+	metaReader, catReader, apiReader client.Reader,
+	namespace string,
+	ps *corev1.PodSpec,
+	cfg *platform.Config,
+	devBoxOwnerName string,
+	allowDevBoxCommitSecret bool,
+) error {
 	if namespace == "" || ps == nil {
 		return nil
 	}
@@ -1208,6 +1233,7 @@ func validatePodSecretAndEnvRefsWithDevBox(
 	if devBoxOwnerName != "" {
 		v.allowedDevBoxHostkeySecret = devBoxOwnerName + "-hostkey"
 	}
+	v.allowDevBoxCommitSecretPrefix = allowDevBoxCommitSecret
 	if err := v.checkVolumes(ctx, ps.Volumes); err != nil {
 		return err
 	}
@@ -1581,15 +1607,24 @@ func (r *csiVolumeResolver) resolvePVCMaskRule(
 	)
 }
 
+const noProvisionerName = "kubernetes.io/no-provisioner"
+
 func (r *csiVolumeResolver) pvcNeedsStaticPVFallback(scName *string) bool {
 	if scName == nil {
-		return r.defaultGot && r.defaultSC == nil
+		if !r.defaultGot {
+			return false
+		}
+		return r.defaultSC == nil || strings.TrimSpace(r.defaultSC.Provisioner) == noProvisionerName
 	}
 	trimmed := strings.TrimSpace(*scName)
 	if trimmed == "" {
 		return true
 	}
-	return r.scProv != nil && r.scProv[trimmed] == ""
+	if r.scProv == nil {
+		return false
+	}
+	prov := strings.TrimSpace(r.scProv[trimmed])
+	return prov == "" || prov == noProvisionerName
 }
 
 func (r *csiVolumeResolver) matchVolume(ctx context.Context, v *corev1.Volume) (platform.CSIConfigMaskRule, bool, error) {

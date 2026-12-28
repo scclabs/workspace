@@ -89,7 +89,7 @@ spec:
   - name: domainSuffix
     expression: "'.' + {{ $domainCEL }}"
   - name: authSecret
-    expression: "has(object.metadata.annotations) ? object.metadata.annotations[?'auth.scclabs.dev/secret'].orValue('') : ''"
+    expression: "has(object.metadata.annotations) ? object.metadata.annotations[?'auth.scclabs.dev/secret'].orValue('').trim() : ''"
   validations:
   # An HTTPRoute without hostnames matches every hostname and would shadow other
   # tenants, so hostnames are mandatory for tenant routes.

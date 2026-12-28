@@ -22,7 +22,7 @@ integrations:
   overlayNRI:
     enabled: false
   ## JuiceFS CSI .config mask integration (workspace-jfs-mask ConfigMap protection,
-  ## PVC/StorageClass webhook RBAC, default JuiceFS entry in platform.config.storage.csiConfigMasks).
+  ## PVC/PersistentVolume webhook RBAC, default JuiceFS entry in platform.config.storage.csiConfigMasks).
   juicefsMask:
     enabled: false
   ## Kubeflow Training Operator & Trainer CRDs (kubeflow.org, trainer.kubeflow.org)
@@ -433,8 +433,8 @@ admissionPolicy:
   # Defaults to kueue.enabled when null.
   requireKueueOnStandalonePods: null
   # Validation actions for tenant-policy, job-helper-policy, config-env-policy,
-  # workload-queue-policy, kueue-workload-policy, and service-policy
-  # (use ["Warn", "Audit"] during rollout, ["Deny"] to enforce).
+  # workload-queue-policy, kueue-workload-policy, service-policy, agent-guard-policy,
+  # and httproute-policy (use ["Warn", "Audit"] during rollout, ["Deny"] to enforce).
   tenantPolicyActions:
     - Deny
   # Validation actions for hardening policies (pod-hardening-policy,

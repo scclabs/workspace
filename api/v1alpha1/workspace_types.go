@@ -23,7 +23,7 @@ import (
 )
 
 // StorageClassQuota limits storage capacity and PVC count for one StorageClass.
-// +kubebuilder:validation:XValidation:rule="!has(self.storage) || (type(self.storage) == int ? self.storage >= 0 : !self.storage.startsWith('-'))",message="storageClasses[].storage must be non-negative"
+// +kubebuilder:validation:XValidation:rule="!has(self.storage) || (type(self.storage) == int ? self.storage >= 0 : (!self.storage.startsWith('-') && isQuantity(self.storage)))",message="storageClasses[].storage must be a valid non-negative Kubernetes quantity"
 type StorageClassQuota struct {
 	// storageClassName is the Kubernetes StorageClass name.
 	// +required
@@ -105,7 +105,7 @@ type WorkspaceQuota struct {
 	MaxStorage *resource.Quantity `json:"maxStorage,omitempty"`
 	// storageClasses limits capacity and PVC count per StorageClass.
 	// +optional
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=30
 	// +listType=map
 	// +listMapKey=storageClassName
 	StorageClasses []StorageClassQuota `json:"storageClasses,omitempty"`
@@ -622,7 +622,8 @@ type WorkspaceRegistryStatus struct {
 // WorkspaceSpec defines the desired state of Workspace.
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.__namespace__) == has(self.__namespace__) && (!has(self.__namespace__) || oldSelf.__namespace__ == self.__namespace__)",message="spec.namespace is immutable"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.adoptExistingNamespace) ? false : oldSelf.adoptExistingNamespace) == (!has(self.adoptExistingNamespace) ? false : self.adoptExistingNamespace)",message="spec.adoptExistingNamespace is immutable"
-// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !(has(oldSelf.registry.enabled) && oldSelf.registry.enabled)) ? (!has(oldSelf.registry) || !has(oldSelf.registry.project) || !has(self.registry) || !has(self.registry.project) || oldSelf.registry.project == self.registry.project) : (has(self.registry) && has(oldSelf.registry.project) == has(self.registry.project) && (!has(self.registry.project) || oldSelf.registry.project == self.registry.project))",message="spec.registry cannot be removed and spec.registry.project is immutable once enabled (set enabled=false to disable)"
+// +kubebuilder:validation:XValidation:rule="(!has(oldSelf.registry) || !has(oldSelf.registry.project) || (has(self.registry) && has(self.registry.project) && oldSelf.registry.project == self.registry.project)) && (!(has(oldSelf.registry) && has(oldSelf.registry.enabled) && oldSelf.registry.enabled) || (has(self.registry) && has(oldSelf.registry.project) == has(self.registry.project)))",message="spec.registry cannot be removed and spec.registry.project is immutable once set or enabled (set enabled=false to disable)"
+// +kubebuilder:validation:XValidation:rule="!has(self.trashRetention) || duration(self.trashRetention) >= duration('1s')",message="spec.trashRetention must be a valid Go duration >= 1s (e.g. 168h)"
 // +kubebuilder:validation:XValidation:rule="has(self.templateRef) || !has(self.compute) || !has(self.compute.defaultQueue) || self.compute.defaultQueue != 'reserved' || (has(self.compute.reserved) && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas) && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))",message="defaultQueue 'reserved' requires an enabled reserved queue (or a templateRef providing one)"
 // +kubebuilder:validation:XValidation:rule="has(self.templateRef) || !has(self.compute) || !((!has(self.compute.reserved) || (has(self.compute.reserved.enabled) ? !self.compute.reserved.enabled : (!has(self.compute.reserved.quotas) || size(self.compute.reserved.quotas) == 0))) && has(self.compute.ondemand) && has(self.compute.ondemand.enabled) && !self.compute.ondemand.enabled && has(self.compute.spot) && has(self.compute.spot.enabled) && !self.compute.spot.enabled)",message="at least one of reserved, ondemand, or spot queue must be enabled"
 // +kubebuilder:validation:XValidation:rule="(has(oldSelf.compute) && has(self.compute) && oldSelf.compute == self.compute) || !has(self.compute) || !has(self.compute.defaultQueue) || self.compute.defaultQueue != 'reserved' || (has(self.compute.reserved) && (!has(self.compute.reserved.enabled) ? (has(self.compute.reserved.quotas) && size(self.compute.reserved.quotas) > 0) : self.compute.reserved.enabled))",message="defaultQueue 'reserved' requires an enabled reserved queue"

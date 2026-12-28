@@ -61,6 +61,7 @@ import (
 // +kubebuilder:rbac:groups=devbox.scclabs.dev,resources=devboxes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxtemplates,verbs=get;list;watch
 // +kubebuilder:rbac:groups=jobset.x-k8s.io,resources=jobsets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors;workloads,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubeflow.org,resources=jaxjobs;mpijobs;paddlejobs;pytorchjobs;tfjobs;xgboostjobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=trainer.kubeflow.org,resources=trainjobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=leaderworkerset.x-k8s.io,resources=leaderworkersets,verbs=get;list;watch
@@ -395,7 +396,10 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 				helperKey, workloadRoleHelper,
 			)), reasonSecurityGuard
 		}
-		return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
+		if helperKey == naming.LabelWorkloadRole || pctx.trusted {
+			return admission.Allowed("helper pod is exempt from workspace mutation"), reasonExempt
+		}
+		return m.handleDevBoxHelperPod(ctx, catReader, pod, nsName, req.UserInfo.Username, nsInfo, cfg)
 	}
 
 	kueueAdmittedInfo, denyMsg, denyRes := m.validatePodCreate(ctx, pod, nsName, req.UserInfo.Username, nsInfo, &pctx, cfg)
@@ -452,6 +456,68 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 		return m.handlePodWithoutInstanceType(ctx, req, nsInfo, cfg, &origSnap, pod, rdmaRequested, pctx.trusted, inferenceEPP, pctx.allowOverlayShmEmptyDir, changed)
 	}
 	return m.handlePodWithInstanceType(ctx, cfg, &origSnap, pod, itName, rdmaRequested, pctx.trusted, pctx.allowOverlayShmEmptyDir, changed)
+}
+
+func (m *PodMutator) handleDevBoxHelperPod(
+	ctx context.Context,
+	catReader client.Reader,
+	pod *corev1.Pod,
+	nsName, username string,
+	nsInfo *admissionNamespaceInfo,
+	cfg *platform.Config,
+) (admission.Response, string) {
+	if err := rejectDevBoxHelperJobForbiddenMetadata(pod.Labels, pod.Annotations, cfg); err != nil {
+		return admission.Denied(err.Error()), reasonSecurityGuard
+	}
+	opts := tenantPodValidateOpts{
+		kueueEnabled:         m.KueueEnabled,
+		allowPoolTolerations: m.KueueEnabled && hasKueueSchedulingGate(pod.Spec.SchedulingGates),
+		allowDevBoxHelperPVC: true,
+	}
+	if podHasWorkspacePoolToleration(pod) && m.KueueEnabled && nsInfo != nil && nsInfo.queueManaged {
+		info, kErr := m.verifyKueueAdmittedParent(ctx, pod, nsName, nsInfo, username, cfg)
+		if kErr != nil {
+			return admission.Denied(kErr.Error()), denyReason(kErr, reasonQueuePolicy)
+		}
+		if info != nil {
+			opts.existingPoolTols = info.poolTolerations
+		}
+	}
+	if nsInfo != nil && len(nsInfo.allowedPriorityClasses) > 0 {
+		opts.allowedPriorityClasses = nsInfo.allowedPriorityClasses
+	}
+	if err := validateTenantPodTemplateSpec(&pod.Spec, opts, cfg); err != nil {
+		return admission.Denied(err.Error()), reasonSecurityGuard
+	}
+	if err := validatePodSecretAndEnvRefsForDevBoxHelper(ctx, m.MetadataReader, m.secretReader(), m.Client, nsName, &pod.Spec, cfg); err != nil {
+		return admission.Denied(err.Error()), reasonSecurityGuard
+	}
+	var configuredRDMA corev1.ResourceList
+	if cfg != nil {
+		configuredRDMA = cfg.InstanceTypes.RDMA.Resources
+	}
+	if err := rejectOptionalUnauthorizedDevices(&pod.Spec, configuredRDMA); err != nil {
+		return admission.Denied(err.Error()), denyReason(err, reasonRDMAPolicy)
+	}
+	origSnap := snapshotPod(pod)
+	changed := applyTenantPodBaseline(pod, false, false, cfg, m.EnabledIntegrations)
+	if enforceAcceleratorDeviceIsolation(&pod.Spec, cfg) {
+		changed = true
+	}
+	csiChanged, csiErr := m.applyPodEgressAndCSIMasks(ctx, catReader, nsName, pod, nsInfo, cfg)
+	if csiErr != nil {
+		return admission.Denied(csiErr.Error()), reasonSecurityGuard
+	}
+	if csiChanged {
+		changed = true
+	}
+	if err := validateFinalRuntimeClass(&pod.Spec, false, cfg, gpuExtraResources(cfg)...); err != nil {
+		return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
+	}
+	if !changed {
+		return admission.Allowed("devbox helper pod validated"), reasonOK
+	}
+	return patchedResponse(buildPodPatches(&origSnap, pod)), reasonOK
 }
 
 func (m *PodMutator) validateNonTrustedPodRefs(
@@ -624,11 +690,18 @@ func (m *PodMutator) handleEphemeralContainersUpdate(
 	if nsInfo != nil {
 		proxyDefaults = egressProxyEnvVars(nsInfo.egressProxyProfile, cfg)
 	}
+	hasPodSeccomp := pod.Spec.SecurityContext != nil &&
+		pod.Spec.SecurityContext.SeccompProfile != nil &&
+		(pod.Spec.SecurityContext.SeccompProfile.Type == corev1.SeccompProfileTypeRuntimeDefault ||
+			pod.Spec.SecurityContext.SeccompProfile.Type == corev1.SeccompProfileTypeLocalhost)
 	changed := false
 	for j, idx := range newIndices {
 		ec := &pod.Spec.EphemeralContainers[idx]
 		snaps[j] = snapshotEphemeralContainer(ec)
 		if ensureSecurityContextDropNetRaw(&ec.SecurityContext) {
+			changed = true
+		}
+		if !hasPodSeccomp && ensureSecurityContextRuntimeDefaultSeccomp(&ec.SecurityContext) {
 			changed = true
 		}
 		if len(proxyDefaults) > 0 && injectDefaultEnvVarsSlice(&ec.Env, proxyDefaults) {
@@ -685,11 +758,12 @@ func (m *PodMutator) checkProtectedPodEphemeralContainers(
 }
 
 type ecPatchSnapshot struct {
-	origEnv   []corev1.EnvVar
-	hadSecCtx bool
-	hadCaps   bool
-	dropLen   int
-	mountsLen int
+	origEnv    []corev1.EnvVar
+	hadSecCtx  bool
+	hadCaps    bool
+	hadSeccomp bool
+	dropLen    int
+	mountsLen  int
 }
 
 func snapshotEphemeralContainer(ec *corev1.EphemeralContainer) ecPatchSnapshot {
@@ -698,9 +772,12 @@ func snapshotEphemeralContainer(ec *corev1.EphemeralContainer) ecPatchSnapshot {
 		hadSecCtx: ec.SecurityContext != nil,
 		mountsLen: len(ec.VolumeMounts),
 	}
-	if ec.SecurityContext != nil && ec.SecurityContext.Capabilities != nil {
-		s.hadCaps = true
-		s.dropLen = len(ec.SecurityContext.Capabilities.Drop)
+	if ec.SecurityContext != nil {
+		s.hadSeccomp = ec.SecurityContext.SeccompProfile != nil
+		if ec.SecurityContext.Capabilities != nil {
+			s.hadCaps = true
+			s.dropLen = len(ec.SecurityContext.Capabilities.Drop)
+		}
 	}
 	return s
 }
@@ -740,6 +817,13 @@ func appendEphemeralSecCtxPatch(
 			Value:     sc,
 		})
 		return
+	}
+	if !o.hadSeccomp && sc.SeccompProfile != nil {
+		*ops = append(*ops, jsonpatch.JsonPatchOperation{
+			Operation: patchOpAdd,
+			Path:      cBase + "/securityContext/seccompProfile",
+			Value:     sc.SeccompProfile,
+		})
 	}
 	if sc.Capabilities == nil {
 		return
@@ -1179,6 +1263,17 @@ func ensurePodSecurityDefaults(pod *corev1.Pod) bool {
 
 func ensureContainerDropNetRaw(c *corev1.Container) bool {
 	return ensureSecurityContextDropNetRaw(&c.SecurityContext)
+}
+
+func ensureSecurityContextRuntimeDefaultSeccomp(sc **corev1.SecurityContext) bool {
+	if *sc == nil {
+		*sc = &corev1.SecurityContext{}
+	}
+	if (*sc).SeccompProfile != nil {
+		return false
+	}
+	(*sc).SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+	return true
 }
 
 func ensureSecurityContextDropNetRaw(sc **corev1.SecurityContext) bool {
@@ -2772,7 +2867,16 @@ func (m *PodMutator) applyPodQueueAlignment(
 	if err != nil {
 		return false, err
 	}
-	if effectiveQueue == "" && kueueAdmittedInfo != nil {
+	if kueueAdmittedInfo != nil {
+		for _, k := range []string{labelKueueQueueName, labelKueueLocalQueueName} {
+			if q := strings.TrimSpace(mutated.Labels[k]); q != "" && q != kueueAdmittedInfo.queueName {
+				return false, denyErr(
+					reasonQueuePolicy,
+					"pod label %s=%q conflicts with admitted Kueue Workload queue %q",
+					k, q, kueueAdmittedInfo.queueName,
+				)
+			}
+		}
 		effectiveQueue = kueueAdmittedInfo.queueName
 	}
 	wpcChanged, err := alignPodWorkloadPriorityClass(mutated, effectiveQueue, hasSuspendedParent, queueGoverned, isKueueCaller)

@@ -79,7 +79,7 @@ func (s *Service) statusAll(ctx context.Context, format string) error {
 			valueOrDash(ws.Status.Namespace),
 			valueOrDash(ws.Status.Phase),
 			workspaceReadyLabel(ws),
-			workspaceSuspendedSummary(ws),
+			workspaceSuspendedSummary(ws, now),
 			formatQueuesSummary(ws.Status.Queues),
 			formatAllocatedGPUs(ws.Status.AllocatedGPUs),
 			formatExpiresAt(ws.Spec.ExpiresAt, ws.Status.Conditions, now),
@@ -107,7 +107,7 @@ func (s *Service) statusOne(ctx context.Context, name, format string) error {
 	_, _ = fmt.Fprintf(out, "Namespace:      %s\n", valueOrDash(ws.Status.Namespace))
 	_, _ = fmt.Fprintf(out, "Phase:          %s\n", valueOrDash(ws.Status.Phase))
 	_, _ = fmt.Fprintf(out, "Ready:          %s\n", workspaceReadyDetail(ws))
-	_, _ = fmt.Fprintf(out, "Suspended:      %t (policy=%s)\n", isWorkspaceEffectivelySuspended(ws) || isWorkspaceExpired(ws, now), effectiveSuspendPolicy(ws.Spec.SuspendPolicy))
+	_, _ = fmt.Fprintf(out, "Suspended:      %t (policy=%s)\n", isWorkspaceEffectivelySuspended(ws, now), effectiveSuspendPolicy(ws.Spec.SuspendPolicy))
 	_, _ = fmt.Fprintf(out, "ExpiresAt:      %s\n", formatExpiresAt(ws.Spec.ExpiresAt, ws.Status.Conditions, now))
 	cohort := naming.RootCohort
 	if ws.Spec.Compute != nil && strings.TrimSpace(ws.Spec.Compute.Cohort) != "" {
@@ -231,7 +231,7 @@ func (s *Service) renderWorkspaceQuota(ws *v1.Workspace, rq *corev1.ResourceQuot
 		quotaSpec = *ws.Spec.Quota
 	}
 
-	suspended := isWorkspaceEffectivelySuspended(ws)
+	suspended := isWorkspaceEffectivelySuspended(ws, s.now())
 	hasConfigured := hasConfiguredQuotaSpec(quotaSpec) || len(storagePools) > 0 || suspended
 	if rq == nil && !hasConfigured {
 		_, _ = fmt.Fprintln(out, "  (not configured)")
@@ -414,12 +414,12 @@ func effectiveSuspendPolicy(policy v1.SuspendPolicy) v1.SuspendPolicy {
 	return v1.SuspendPolicyHold
 }
 
-func isWorkspaceEffectivelySuspended(ws *v1.Workspace) bool {
-	return ws.Spec.Suspend || meta.IsStatusConditionTrue(ws.Status.Conditions, v1.ConditionExpired)
+func isWorkspaceEffectivelySuspended(ws *v1.Workspace, now time.Time) bool {
+	return ws.Spec.Suspend || isWorkspaceExpired(ws, now)
 }
 
-func workspaceSuspendedSummary(ws *v1.Workspace) string {
-	if !isWorkspaceEffectivelySuspended(ws) {
+func workspaceSuspendedSummary(ws *v1.Workspace, now time.Time) string {
+	if !isWorkspaceEffectivelySuspended(ws, now) {
 		return "false"
 	}
 	if ws.Spec.SuspendPolicy == v1.SuspendPolicyHoldAndDrain {

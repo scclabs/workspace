@@ -79,14 +79,14 @@ Workspace ──────────────────► WorkspaceRec
 - `admissionPolicy.reservedSecretNames` 默认 `[]`；
 - `admissionPolicy.exemptNamespaceSuffixes` 默认 `[]`（不再硬编码 `-build` 后缀）；
 - `admissionPolicy.imagePolicy.enabled` / `forbidLatestTag` 默认 `true`（标签规范默认生效，拒绝 `:latest` 与无 tag 镜像），`allowedRegistries` 默认 `[]` —— 仓库白名单依赖站点信息，不作默认值填充；
-- `admissionPolicy.cniStatusServiceAccounts` 默认仅包含标准 Multus SA（`kube-system/multus`、`kube-system/kube-multus-ds`），`admissionPolicy.cniAnnotationPrefixes` 默认仅包含 `k8s.v1.cni.cncf.io/` 与 `v1.multus-cni.io/`；
+- `admissionPolicy.cniStatusServiceAccounts` 默认仅包含标准 Multus SA（`kube-system/multus`、`kube-system/kube-multus-ds`），`admissionPolicy.cniAnnotationPrefixes` 默认包含 5 个主流 CNI 前缀（`k8s.v1.cni.cncf.io/`、`v1.multus-cni.io/`、`cni.projectcalico.org/`、`whereabouts.cni.cncf.io/`、`k8s.ovn.org/`；开启 `integrations.multus.enabled=true` 时自动追加 `ipam.spidernet.io/`）；
 - 当需要与 `scclabs/imgbuild`、`scclabs/observability`、`devbox`、`training`、`inference`、`overlay-nri`、`juicefs-mask` 及 Spiderpool 协同部署时，通过 `-f charts/workspace/presets/scclabs-ecosystem-values.yaml` 一键叠加全部配置。
 
 ### 解耦集成架构（`integrations.*`）
 
 - **默认零耦合**：核心 Chart 默认将全部 13 个 `integrations.*` 开关设为 `false`（含 `cilium` 与 `multus`），仅安装核心 Kubernetes 工作负载规则、核心租户安全 VAP 与最小 RBAC，无任何第三方 CRD 依赖；
 - **声明式按需开启**：每个集成开关同时联动 5 层：
-  1. **聚合 RBAC**：通过 `workspace.resourceName` 安装带 `workspace.scclabs.dev/aggregate-to-{edit,view,external-runner,agent-runner,catalog-viewer}: "true"` 标签的独立 `ClusterRole`（`workspace-admin` 自动聚合 `edit`）；
+  1. **聚合 RBAC**：通过 `workspace.resourceName` 安装带 `workspace.scclabs.dev/aggregate-to-{edit,view,external-runner,agent-runner,catalog-viewer}: "true"` 标签的独立 `ClusterRole`（`workspace-admin` 自动聚合 `admin`/`edit`/`view`，`workspace-edit` 自动聚合 `edit`/`view`）；
   2. **Webhook 与 `manager-role`**：仅在对应开关开启时为第三方 CRD 添加 Webhook 规则与只读 `get`/`list`/`watch` 权限；
   3. **Manager 参数**：自动注入 `--enabled-integrations=<csv>`，确保控制器与 Webhook 的集成信任边界与 Helm 渲染强绑定；
   4. **VAP 规则**：按需在稳定的底层资源面（`Pod`、`Secret`、`HTTPRoute`）启用 `DevBox` 定向最小放行、`overlay.nri.scclabs.dev/*`、`workspace-jfs-mask`、`httproute-policy` 保护，并自动将对应控制器命名空间加入 `trustedControllerNamespaces`；所有现有及未来 Kueue 工作负载统一由 `kueue-workload-policy`（`kueue.x-k8s.io/Workload`）与 `tenant-policy`（`v1/Pod`）兜底，无需为第三方 CRD 编写随 Schema 演进的专属 CEL 策略；

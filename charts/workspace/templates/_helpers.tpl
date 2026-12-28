@@ -657,8 +657,8 @@ Returns JSON {"items": [...]}.
 {{- end }}
 
 {{/*
-CSI mask ConfigMap names protected by secret-policy and driving PVC/StorageClass
-webhook RBAC in manager-role. Returns JSON {"items": [...]}.
+CSI mask ConfigMap names protected by secret-policy and driving PVC/PersistentVolume
+webhook RBAC in manager-role and webhook-role. Returns JSON {"items": [...]}.
 */}}
 {{- define "workspace.csiMaskConfigMapsData" -}}
 {{- $names := list -}}
@@ -950,7 +950,7 @@ by tenant Pods in Workspace namespaces (S3 defense-in-depth).
 
 {{/*
 Unified reserved Secret name suffixes protected across secret-policy, tenant-policy,
-devbox-policy, and webhook security guards (SEC-14).
+httproute-policy, and webhook security guards (SEC-14).
 */}}
 {{- define "workspace.reservedSecretSuffixesCEL" -}}
 {{- $items := list "-webhook-server-cert" "-metrics-server-cert" "-hostkey" "-credentials" "-registry" -}}

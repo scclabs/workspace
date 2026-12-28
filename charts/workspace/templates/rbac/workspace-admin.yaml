@@ -1,8 +1,9 @@
 # Project maintainer role bound in the project namespace. The operator binds it
 # by name, so it is not prefixed with the release name. It aggregates every
 # ClusterRole labelled workspace.scclabs.dev/aggregate-to-admin=true,
-# workspace.scclabs.dev/aggregate-to-edit=true, or legacy
-# workspace.scclabs.dev/aggregate-to-member=admin/edit.
+# workspace.scclabs.dev/aggregate-to-edit=true,
+# workspace.scclabs.dev/aggregate-to-view=true, or legacy
+# workspace.scclabs.dev/aggregate-to-member=admin/edit/view.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -14,9 +15,13 @@ aggregationRule:
   - matchLabels:
       workspace.scclabs.dev/aggregate-to-member: edit
   - matchLabels:
+      workspace.scclabs.dev/aggregate-to-member: view
+  - matchLabels:
       workspace.scclabs.dev/aggregate-to-admin: "true"
   - matchLabels:
       workspace.scclabs.dev/aggregate-to-edit: "true"
+  - matchLabels:
+      workspace.scclabs.dev/aggregate-to-view: "true"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

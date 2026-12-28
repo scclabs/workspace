@@ -132,11 +132,11 @@ spec:
   - expression: >-
       variables.priorityClasses.all(pc,
         pc == '' ||
-        (!pc.startsWith('system-') &&
+        (pc in ['ws-serving', 'ws-interactive', 'ws-batch', 'ws-spot'] &&
           (variables.queueName == 'spot'
             ? pc == 'ws-spot'
             : (!(variables.queueName in ['reserved', 'ondemand']) || pc != 'ws-spot'))))
-    message: "Workload priorityClassName must match its Kueue queue (ws-spot required on spot, forbidden on reserved/ondemand; system-* forbidden)"
+    message: "Workload priorityClassName must be an allowlisted workspace PriorityClass (ws-serving, ws-interactive, ws-batch, ws-spot) matching its Kueue queue (ws-spot required on spot, forbidden on reserved/ondemand)"
     reason: Invalid
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "workload-queue-policy-binding" "legacySuffix" "workload-queue-legacy-binding" "actions" $tenantActions "labelKey" "workspace.scclabs.dev/kueue-managed" "labelValue" "true" "legacyExcludeKeys" (list "workspace.scclabs.dev/security-policy" "workspace.scclabs.dev/queue-managed")) }}
@@ -265,11 +265,11 @@ spec:
       variables.podSets.all(ps,
         !has(ps.template) || !has(ps.template.spec) || !has(ps.template.spec.priorityClassName) ||
         string(ps.template.spec.priorityClassName) == '' ||
-        (!string(ps.template.spec.priorityClassName).startsWith('system-') &&
+        (string(ps.template.spec.priorityClassName) in ['ws-serving', 'ws-interactive', 'ws-batch', 'ws-spot'] &&
           (variables.queueName == 'spot'
             ? string(ps.template.spec.priorityClassName) == 'ws-spot'
             : (!(variables.queueName in ['reserved', 'ondemand']) || string(ps.template.spec.priorityClassName) != 'ws-spot'))))
-    message: "Kueue Workload podSet priorityClassName must match spec.queueName (ws-spot required on spot, forbidden on reserved/ondemand; system-* forbidden)"
+    message: "Kueue Workload podSet priorityClassName must be an allowlisted workspace PriorityClass (ws-serving, ws-interactive, ws-batch, ws-spot) matching spec.queueName (ws-spot required on spot, forbidden on reserved/ondemand)"
     reason: Invalid
   - expression: >-
       variables.specUnchanged ||

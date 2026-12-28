@@ -27,6 +27,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	authnv1 "k8s.io/api/authentication/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -648,8 +649,11 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 	webRS := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: "team-timeout"},
 	}
+	parentJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "parent-job", Namespace: "team-timeout", UID: types.UID("uid-parent-job")},
+	}
 	parentJobWL := newTestKueueWorkload("team-timeout", "job-parent-job-1", naming.OndemandQueueName, types.UID("uid-parent-job"), true)
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU, webRS, parentJobWL).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU, webRS, parentJob, parentJobWL).Build()
 	wm := &WorkloadMutator{Client: c, KueueEnabled: true}
 	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true}
 

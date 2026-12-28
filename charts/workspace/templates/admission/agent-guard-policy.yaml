@@ -114,7 +114,7 @@ spec:
     message: "ws-agent-runner cannot update, delete, or clone managed *-rootdisk or *-docker PVCs"
     reason: Forbidden
   - expression: >-
-      !variables.isWorkload || variables.callerPod == '' || (
+      !variables.isWorkload || (variables.callerPod != '' && (
         request.operation == 'CREATE'
           ? (variables.newOwner == variables.callerPod &&
              variables.podTemplateLabels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('') == variables.callerPod &&
@@ -129,18 +129,18 @@ spec:
                   (has(dyn(object).spec.jobTemplate) && has(dyn(object).spec.jobTemplate.metadata) &&
                    has(dyn(object).spec.jobTemplate.metadata.labels) &&
                    dyn(object).spec.jobTemplate.metadata.labels[?'workspace.scclabs.dev/agent-owner-pod'].orValue('') == variables.callerPod)))
-              : variables.oldOwner == variables.callerPod))
-    message: "ws-agent-runner workloads and Pods must carry immutable workspace.scclabs.dev/agent-owner-pod matching the caller Pod name on metadata and PodTemplate"
+              : variables.oldOwner == variables.callerPod)))
+    message: "ws-agent-runner workloads and Pods must use a Pod-bound ServiceAccount token and carry immutable workspace.scclabs.dev/agent-owner-pod matching the caller Pod name on metadata and PodTemplate"
     reason: Forbidden
   - expression: >-
       variables.isWorkload ||
-      variables.callerPod == '' || (
+      (variables.callerPod != '' && (
         request.operation == 'CREATE'
           ? (variables.newOwner == variables.callerPod)
           : (request.operation == 'UPDATE'
               ? (variables.oldOwner == variables.callerPod && variables.newOwner == variables.callerPod)
-              : variables.oldOwner == variables.callerPod))
-    message: "ws-agent-runner Services, ConfigMaps, and PVCs must carry immutable workspace.scclabs.dev/agent-owner-pod matching the caller Pod name and cannot modify or delete resources created by other callers"
+              : variables.oldOwner == variables.callerPod)))
+    message: "ws-agent-runner Services, ConfigMaps, and PVCs must use a Pod-bound ServiceAccount token, carry immutable workspace.scclabs.dev/agent-owner-pod matching the caller Pod name, and cannot modify or delete resources created by other callers"
     reason: Forbidden
   - expression: >-
       request.operation == 'DELETE' || !variables.isWorkload || (

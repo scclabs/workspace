@@ -212,17 +212,17 @@ func TestAuditFixes_AgentAccessSetsWebhookMutateAndDigests(t *testing.T) {
 		},
 	}
 	r := &WorkspaceReconciler{}
-	labels, _ := r.buildWorkspaceNamespaceMeta(ws, cfg, false, false, nil)
+	labels, _ := r.buildWorkspaceNamespaceMeta(ws, cfg, false, false, false, nil)
 	if labels[naming.LabelWebhookMutate] != valueTrue {
 		t.Fatalf("expected %s=true when agentAccess=Runner even with enforceSecurityPolicy=false, got %v",
 			naming.LabelWebhookMutate, labels)
 	}
 
 	// MED-03: Changing AgentAccess mode must change namespace digest, and network {} vs nil must change network digest.
-	dRunner := computeWorkspaceStageDigests(ws, cfg, "cat", false)
+	dRunner := computeWorkspaceStageDigests(ws, cfg, "cat", false, false)
 	wsView := ws.DeepCopy()
 	wsView.Spec.AgentAccess.Mode = v1.AgentAccessModeReadOnly
-	dView := computeWorkspaceStageDigests(wsView, cfg, "cat", false)
+	dView := computeWorkspaceStageDigests(wsView, cfg, "cat", false, false)
 	if dRunner.namespace == dView.namespace {
 		t.Fatal("expected namespace stage digest to change when AgentAccess mode changes")
 	}
@@ -230,7 +230,7 @@ func TestAuditFixes_AgentAccessSetsWebhookMutateAndDigests(t *testing.T) {
 	wsNetNil := &v1.Workspace{ObjectMeta: metav1.ObjectMeta{Name: "team-net"}}
 	wsNetEmpty := wsNetNil.DeepCopy()
 	wsNetEmpty.Spec.Network = &v1.WorkspaceNetworkSpec{}
-	if computeWorkspaceStageDigests(wsNetNil, cfg, "cat", false).network == computeWorkspaceStageDigests(wsNetEmpty, cfg, "cat", false).network {
+	if computeWorkspaceStageDigests(wsNetNil, cfg, "cat", false, false).network == computeWorkspaceStageDigests(wsNetEmpty, cfg, "cat", false, false).network {
 		t.Fatal("expected network stage digest to distinguish spec.network=nil from spec.network={}")
 	}
 

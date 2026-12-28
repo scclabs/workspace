@@ -362,26 +362,6 @@ func (s ShardRebalancer) rebalanceNamespace(
 	ctx context.Context, r client.Reader, wsName, nsName, wantShard string,
 ) (int, error) {
 	updated := 0
-	ns := &corev1.Namespace{}
-	if err := r.Get(ctx, types.NamespacedName{Name: nsName}, ns); err != nil {
-		if apierrors.IsNotFound(err) {
-			return 0, nil
-		}
-		return 0, fmt.Errorf("get namespace %s for shard rebalance: %w", nsName, err)
-	}
-	if ns.Labels[naming.LabelWorkspace] != wsName || !ns.DeletionTimestamp.IsZero() {
-		return 0, nil
-	}
-	if ns.Labels[naming.LabelShard] != wantShard {
-		base := ns.DeepCopy()
-		ns.Labels[naming.LabelShard] = wantShard
-		if err := s.Client.Patch(ctx, ns, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
-			return updated, fmt.Errorf("patch namespace %s shard label: %w", nsName, err)
-		}
-		updated++
-	}
-
-	matchManaged := client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy}
 	patchIfMismatched := func(kind string, obj client.Object) error {
 		if !obj.GetDeletionTimestamp().IsZero() {
 			return nil
@@ -410,13 +390,10 @@ func (s ShardRebalancer) rebalanceNamespace(
 		return nil
 	}
 
-	if err := s.rebalanceTypedNamespaceChildren(ctx, r, nsName, matchManaged, patchIfMismatched); err != nil {
-		return updated, err
-	}
-	if err := s.rebalanceUnstructuredNamespaceChildren(ctx, r, nsName, matchManaged, patchIfMismatched); err != nil {
-		return updated, err
-	}
-	if !s.KueueDisabled {
+	rebalanceClusterQueues := func() error {
+		if s.KueueDisabled {
+			return nil
+		}
 		cqList := &unstructured.UnstructuredList{}
 		cqList.SetGroupVersionKind(kueue.GroupVersion.WithKind("ClusterQueueList"))
 		if err := r.List(ctx, cqList, client.MatchingLabels{
@@ -424,7 +401,7 @@ func (s ShardRebalancer) rebalanceNamespace(
 			naming.LabelQueueNamespace: nsName,
 		}); err != nil {
 			if !isOptionalRebalanceListSkipErr(err) {
-				return updated, err
+				return err
 			}
 			if apierrors.IsForbidden(err) {
 				logf.FromContext(ctx).WithName("shard-rebalancer").Info(
@@ -432,13 +409,53 @@ func (s ShardRebalancer) rebalanceNamespace(
 					"namespace", nsName, "error", err.Error(),
 				)
 			}
-		} else {
-			for i := range cqList.Items {
-				if err := patchIfMismatched("ClusterQueue", &cqList.Items[i]); err != nil {
-					return updated, err
-				}
+			return nil
+		}
+		for i := range cqList.Items {
+			if err := patchIfMismatched("ClusterQueue", &cqList.Items[i]); err != nil {
+				return err
 			}
 		}
+		return nil
+	}
+
+	ns := &corev1.Namespace{}
+	if err := r.Get(ctx, types.NamespacedName{Name: nsName}, ns); err != nil {
+		if apierrors.IsNotFound(err) {
+			if cqErr := rebalanceClusterQueues(); cqErr != nil {
+				return updated, cqErr
+			}
+			return updated, nil
+		}
+		return 0, fmt.Errorf("get namespace %s for shard rebalance: %w", nsName, err)
+	}
+	if ns.Labels[naming.LabelWorkspace] != wsName {
+		return 0, nil
+	}
+	if !ns.DeletionTimestamp.IsZero() {
+		if cqErr := rebalanceClusterQueues(); cqErr != nil {
+			return updated, cqErr
+		}
+		return updated, nil
+	}
+	if ns.Labels[naming.LabelShard] != wantShard {
+		base := ns.DeepCopy()
+		ns.Labels[naming.LabelShard] = wantShard
+		if err := s.Client.Patch(ctx, ns, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+			return updated, fmt.Errorf("patch namespace %s shard label: %w", nsName, err)
+		}
+		updated++
+	}
+
+	matchManaged := client.MatchingLabels{naming.LabelManagedBy: naming.ManagedBy}
+	if err := s.rebalanceTypedNamespaceChildren(ctx, r, nsName, matchManaged, patchIfMismatched); err != nil {
+		return updated, err
+	}
+	if err := s.rebalanceUnstructuredNamespaceChildren(ctx, r, nsName, matchManaged, patchIfMismatched); err != nil {
+		return updated, err
+	}
+	if err := rebalanceClusterQueues(); err != nil {
+		return updated, err
 	}
 	return updated, nil
 }

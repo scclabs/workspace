@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"gomodules.xyz/jsonpatch/v2"
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -151,6 +152,19 @@ func applyTrainingRuntimeAdapter(ctx context.Context, m *WorkloadMutator, wctx *
 			wctx.valOpts.preservedProtected, wctx.cfg, m.EnabledIntegrations,
 		); err != nil {
 			return false, false, err
+		}
+		if !wctx.allowedController && isInferenceIntegrationEnabled(wctx.cfg, m.EnabledIntegrations) {
+			var oldRootLabels, oldRootAnns map[string]string
+			if wctx.oldEnv != nil {
+				oldRootLabels, oldRootAnns = extractTrainingRuntimeRootMeta(wctx.oldEnv.Spec)
+			}
+			isUpdate := wctx.operation == admissionv1.Update && wctx.oldEnv != nil
+			if err := rejectInferenceMetadataDiff("label", rootSpec.Template.Metadata.Labels, oldRootLabels, isUpdate); err != nil {
+				return false, false, err
+			}
+			if err := rejectInferenceMetadataDiff("annotation", rootSpec.Template.Metadata.Annotations, oldRootAnns, isUpdate); err != nil {
+				return false, false, err
+			}
 		}
 	}
 	var configuredRDMA corev1.ResourceList
@@ -493,6 +507,14 @@ func validateTrainJobPodTemplateOverride(
 	ovScope := "spec.podTemplateOverrides[" + strconv.Itoa(idx) + "]"
 	if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, meta.Labels, meta.Annotations, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
 		return err
+	}
+	if isInferenceIntegrationEnabled(cfg, enabledIntegrations) {
+		if err := rejectInferenceMetadataDiff("label", meta.Labels, nil, false); err != nil {
+			return err
+		}
+		if err := rejectInferenceMetadataDiff("annotation", meta.Annotations, nil, false); err != nil {
+			return err
+		}
 	}
 	overrideQueue, err := validateTrainJobOverrideQueueLabels(ovScope, meta.Labels, nsInfo, effectiveQueue, isKueueCaller, valOpts.kueueEnabled)
 	if err != nil {
@@ -850,9 +872,19 @@ func validateRuntimePatchMetaMaps(
 			if err := rejectProtectedMetadata("TrainJobRuntimePatch", scope, strMap, nil, preserved, cfg, enabledIntegrations); err != nil {
 				return err
 			}
+			if isInferenceIntegrationEnabled(cfg, enabledIntegrations) {
+				if err := rejectInferenceMetadataDiff("label", strMap, nil, false); err != nil {
+					return err
+				}
+			}
 		} else {
 			if err := rejectProtectedMetadata("TrainJobRuntimePatch", scope, nil, strMap, preserved, cfg, enabledIntegrations); err != nil {
 				return err
+			}
+			if isInferenceIntegrationEnabled(cfg, enabledIntegrations) {
+				if err := rejectInferenceMetadataDiff("annotation", strMap, nil, false); err != nil {
+					return err
+				}
 			}
 		}
 	}

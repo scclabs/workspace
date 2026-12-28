@@ -146,6 +146,13 @@ type tenantPodValidateOpts struct {
 	// validation on DevBox Pods carrying overlay.nri.scclabs.dev/shm-size-percent.*
 	// so backfillOverlayShmSizeLimits can populate a positive sizeLimit before final check.
 	allowOverlayShmEmptyDir bool
+	// allowDevBoxHelperPVC permits devbox-system helper Jobs/Pods (e.g. DevBoxCommit)
+	// to mount managed *-rootdisk/*-docker PVCs while enforcing all other tenant Pod guards.
+	allowDevBoxHelperPVC bool
+	// existingPoolTolsByPath scopes preserved workspace.scclabs.dev/* pool tolerations
+	// to the exact template path they previously appeared on, preventing cross-podSet
+	// toleration smuggling on multi-podSet workloads.
+	existingPoolTolsByPath map[string][]corev1.Toleration
 	// allowedPriorityClasses optionally restricts tenant Pod PriorityClasses to a
 	// Workspace-configured subset of the four platform PriorityClasses.
 	allowedPriorityClasses []string
@@ -842,7 +849,7 @@ func (m *WorkloadMutator) buildWorkloadValidateOpts(
 		valOpts.allowedPriorityClasses = nsInfo.allowedPriorityClasses
 	}
 	if oldEnv != nil {
-		valOpts.existingPoolTols = collectExistingPoolTolerationsEnv(oldEnv, oldTemplates)
+		valOpts.existingPoolTols, valOpts.existingPoolTolsByPath = collectExistingPoolTolerationsEnv(oldEnv, oldTemplates)
 		valOpts.preservedProtected = collectPreservedProtectedMetadataEnv(oldEnv, oldTemplates, oldCronMeta, cfg, m.EnabledIntegrations)
 		if env.Kind == kindDevBox && isDevBoxEnabled(cfg, m.EnabledIntegrations) {
 			valOpts.devBoxResourcesUnchanged = devBoxResourcesUnchangedRaw(oldEnv.Spec, env.Spec)
@@ -1476,7 +1483,81 @@ func rejectKueueSuspendingParentTamper(
 			return err
 		}
 	}
+	if env.Kind == kindTrainJob {
+		if err := rejectTrainJobOverrideSuspendingParent(env, oldEnv, isUpdate); err != nil {
+			return err
+		}
+	}
+	if env.Kind == kindTrainingRuntime {
+		if err := rejectTrainingRuntimeRootSuspendingParent(env, oldEnv, isUpdate); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func extractTrainingRuntimeRootMeta(specRaw json.RawMessage) (map[string]string, map[string]string) {
+	if !isNonNullJSON(specRaw) {
+		return nil, nil
+	}
+	var rootSpec struct {
+		Template struct {
+			Metadata rawTemplateMeta `json:"metadata,omitempty"`
+		} `json:"template,omitempty"`
+	}
+	if err := json.Unmarshal(specRaw, &rootSpec); err != nil {
+		return nil, nil
+	}
+	return rootSpec.Template.Metadata.Labels, rootSpec.Template.Metadata.Annotations
+}
+
+func rejectTrainJobOverrideSuspendingParent(env, oldEnv *workloadEnvelope, isUpdate bool) error {
+	parseOverrides := func(e *workloadEnvelope) []rawTemplateMeta {
+		if e == nil || !bytes.Contains(e.Spec, []byte(annotationKueuePodSuspendingParent)) {
+			return nil
+		}
+		var spec struct {
+			PodTemplateOverrides []struct {
+				Metadata rawTemplateMeta `json:"metadata,omitempty"`
+			} `json:"podTemplateOverrides,omitempty"`
+		}
+		if err := json.Unmarshal(e.Spec, &spec); err != nil {
+			return nil
+		}
+		out := make([]rawTemplateMeta, len(spec.PodTemplateOverrides))
+		for i := range spec.PodTemplateOverrides {
+			out[i] = spec.PodTemplateOverrides[i].Metadata
+		}
+		return out
+	}
+	cur := parseOverrides(env)
+	if len(cur) == 0 && !isUpdate {
+		return nil
+	}
+	old := parseOverrides(oldEnv)
+	maxLen := max(len(cur), len(old))
+	for i := range maxLen {
+		var curAnns, oldAnns map[string]string
+		if i < len(cur) {
+			curAnns = cur[i].Annotations
+		}
+		if i < len(old) {
+			oldAnns = old[i].Annotations
+		}
+		if err := rejectSuspendingParentDiff(curAnns, oldAnns, isUpdate && i < len(old), false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rejectTrainingRuntimeRootSuspendingParent(env, oldEnv *workloadEnvelope, isUpdate bool) error {
+	_, curAnns := extractTrainingRuntimeRootMeta(env.Spec)
+	var oldAnns map[string]string
+	if oldEnv != nil {
+		_, oldAnns = extractTrainingRuntimeRootMeta(oldEnv.Spec)
+	}
+	return rejectSuspendingParentDiff(curAnns, oldAnns, isUpdate && oldEnv != nil, false)
 }
 
 func rejectQueueClassTamperEnv(
@@ -1561,6 +1642,10 @@ func collectSingleProtectedLabelEnv(
 			}
 		}
 	}
+	if env.Kind == kindTrainingRuntime && bytes.Contains(env.Spec, []byte(targetKey)) {
+		rootLabels, _ := extractTrainingRuntimeRootMeta(env.Spec)
+		record("spec.template", rootLabels)
+	}
 	return out
 }
 
@@ -1631,6 +1716,10 @@ func collectKueueProtectedLabelsEnv(
 				record("override["+strconv.Itoa(i)+"]", spec.PodTemplateOverrides[i].Metadata.Labels, spec.PodTemplateOverrides[i].Metadata.Annotations)
 			}
 		}
+	}
+	if env.Kind == kindTrainingRuntime && bytes.Contains(env.Spec, []byte(labelKueuePrefix)) {
+		rootLabels, rootAnns := extractTrainingRuntimeRootMeta(env.Spec)
+		record("spec.template", rootLabels, rootAnns)
 	}
 	return out
 }
@@ -1794,10 +1883,62 @@ func rejectDevBoxHelperJobForbiddenMetadata(labels, annotations map[string]strin
 			return fmt.Errorf("label %q is reserved for platform controllers", k)
 		}
 	}
-	for k := range annotations {
+	for k, v := range annotations {
 		if isCNIOrCoreProtectedPrefix(k, cfg) ||
 			isGatewayProtectedKey(k, cfg) || matchesConfiguredProtectedPrefixes(k, cfg) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
+		}
+		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
+			strings.EqualFold(strings.TrimSpace(v), "unconfined") {
+			return fmt.Errorf("annotation %q=unconfined is forbidden in Workspace namespaces", k)
+		}
+	}
+	return nil
+}
+
+func (m *WorkloadMutator) validateDevBoxHelperJob(ctx context.Context, wctx *workloadMutationContext) error {
+	if err := rejectDevBoxHelperJobForbiddenMetadata(wctx.env.Metadata.Labels, wctx.env.Metadata.Annotations, wctx.cfg); err != nil {
+		return err
+	}
+	var configuredRDMA corev1.ResourceList
+	if wctx.cfg != nil {
+		configuredRDMA = wctx.cfg.InstanceTypes.RDMA.Resources
+	}
+	extraGPUs := gpuExtraResources(wctx.cfg)
+	helperOpts := wctx.valOpts
+	helperOpts.allowDevBoxHelperPVC = true
+	for i := range wctx.templates {
+		entry := &wctx.templates[i]
+		if err := rejectDevBoxHelperJobForbiddenMetadata(entry.labels, entry.annotations, wctx.cfg); err != nil {
+			return err
+		}
+		var podSpec *corev1.PodSpec
+		switch {
+		case entry.podSpec != nil:
+			podSpec = entry.podSpec
+		case isNonNullJSON(entry.specRaw):
+			podSpec = &corev1.PodSpec{}
+			if err := json.Unmarshal(entry.specRaw, podSpec); err != nil {
+				return fmt.Errorf("unmarshal helper Job pod template spec: %w", err)
+			}
+		default:
+			continue
+		}
+		tmplOpts := helperOpts
+		if len(wctx.valOpts.existingPoolTolsByPath) > 0 {
+			tmplOpts.existingPoolTols = wctx.valOpts.existingPoolTolsByPath[entry.path]
+		}
+		if err := validateTenantPodTemplateSpec(podSpec, tmplOpts, wctx.cfg); err != nil {
+			return err
+		}
+		if err := validatePodSecretAndEnvRefsForDevBoxHelper(ctx, m.MetadataReader, m.secretReader(), m.Client, wctx.namespace, podSpec, wctx.cfg); err != nil {
+			return err
+		}
+		if err := rejectOptionalUnauthorizedDevices(podSpec, configuredRDMA); err != nil {
+			return err
+		}
+		if err := validateFinalRuntimeClass(podSpec, false, wctx.cfg, extraGPUs...); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1807,13 +1948,8 @@ func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *w
 	topLabels := wctx.env.Metadata.Labels
 	topAnns := wctx.env.Metadata.Annotations
 	if wctx.devBoxHelperJob {
-		if err := rejectDevBoxHelperJobForbiddenMetadata(topLabels, topAnns, wctx.cfg); err != nil {
+		if err := m.validateDevBoxHelperJob(ctx, wctx); err != nil {
 			return false, false, err
-		}
-		for i := range wctx.templates {
-			if err := rejectDevBoxHelperJobForbiddenMetadata(wctx.templates[i].labels, wctx.templates[i].annotations, wctx.cfg); err != nil {
-				return false, false, err
-			}
 		}
 		return false, false, nil
 	}
@@ -2018,7 +2154,11 @@ func (m *WorkloadMutator) mutatePodTemplate(
 	}
 
 	if !wctx.trusted {
-		if err := m.validateTenantTemplate(ctx, wctx.namespace, podSpec, wctx.valOpts, wctx.cfg); err != nil {
+		tmplValOpts := wctx.valOpts
+		if wctx.valOpts.existingPoolTolsByPath != nil {
+			tmplValOpts.existingPoolTols = wctx.valOpts.existingPoolTolsByPath[entry.path]
+		}
+		if err := m.validateTenantTemplate(ctx, wctx.namespace, podSpec, tmplValOpts, wctx.cfg); err != nil {
 			return false, false, err
 		}
 	}
@@ -2433,19 +2573,34 @@ func validateTenantTolerations(tolerations []corev1.Toleration, opts tenantPodVa
 	return nil
 }
 
-func collectExistingPoolTolerationsEnv(oldEnv *workloadEnvelope, oldTemplates []extractedTemplate) []corev1.Toleration {
+func collectExistingPoolTolerationsEnv(
+	oldEnv *workloadEnvelope,
+	oldTemplates []extractedTemplate,
+) ([]corev1.Toleration, map[string][]corev1.Toleration) {
 	if oldEnv == nil || !bytes.Contains(oldEnv.Spec, workspacePrefixBytes) {
-		return nil
+		return nil, nil
 	}
 	var out []corev1.Toleration
-	appendTols := func(tols []corev1.Toleration) {
+	var byPath map[string][]corev1.Toleration
+	appendTols := func(tols []corev1.Toleration, path string) {
 		for i := range tols {
-			if strings.HasPrefix(tols[i].Key, "workspace.scclabs.dev/") && !slices.Contains(out, tols[i]) {
+			if !strings.HasPrefix(tols[i].Key, "workspace.scclabs.dev/") {
+				continue
+			}
+			if !tolerationSliceContains(out, tols[i]) {
 				out = append(out, tols[i])
+			}
+			if path != "" {
+				if byPath == nil {
+					byPath = make(map[string][]corev1.Toleration, len(oldTemplates))
+				}
+				if !tolerationSliceContains(byPath[path], tols[i]) {
+					byPath[path] = append(byPath[path], tols[i])
+				}
 			}
 		}
 	}
-	decodeSpecTols := func(specRaw json.RawMessage) {
+	decodeSpecTols := func(specRaw json.RawMessage, path string) {
 		if !bytes.Contains(specRaw, workspacePrefixBytes) {
 			return
 		}
@@ -2453,17 +2608,18 @@ func collectExistingPoolTolerationsEnv(oldEnv *workloadEnvelope, oldTemplates []
 			Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 		}
 		if err := json.Unmarshal(specRaw, &partial); err == nil {
-			appendTols(partial.Tolerations)
+			appendTols(partial.Tolerations, path)
 		}
 	}
 	for i := range oldTemplates {
+		p := oldTemplates[i].path
 		switch {
 		case oldTemplates[i].podSpec != nil:
-			appendTols(oldTemplates[i].podSpec.Tolerations)
+			appendTols(oldTemplates[i].podSpec.Tolerations, p)
 		case len(oldTemplates[i].tolerations) > 0:
-			appendTols(oldTemplates[i].tolerations)
+			appendTols(oldTemplates[i].tolerations, p)
 		case len(oldTemplates[i].specRaw) > 0:
-			decodeSpecTols(oldTemplates[i].specRaw)
+			decodeSpecTols(oldTemplates[i].specRaw, p)
 		}
 	}
 	switch oldEnv.Kind {
@@ -2476,7 +2632,7 @@ func collectExistingPoolTolerationsEnv(oldEnv *workloadEnvelope, oldTemplates []
 		}
 		if err := json.Unmarshal(oldEnv.Spec, &spec); err == nil {
 			for i := range spec.PodTemplateOverrides {
-				decodeSpecTols(spec.PodTemplateOverrides[i].Spec)
+				decodeSpecTols(spec.PodTemplateOverrides[i].Spec, "")
 			}
 			if len(spec.RuntimePatches) > 0 {
 				var walkTols func(v any)
@@ -2487,7 +2643,7 @@ func collectExistingPoolTolerationsEnv(oldEnv *workloadEnvelope, oldTemplates []
 							if b, mErr := json.Marshal(rawTols); mErr == nil {
 								var tols []corev1.Toleration
 								if uErr := json.Unmarshal(b, &tols); uErr == nil {
-									appendTols(tols)
+									appendTols(tols, "")
 								}
 							}
 						}
@@ -2504,9 +2660,9 @@ func collectExistingPoolTolerationsEnv(oldEnv *workloadEnvelope, oldTemplates []
 			}
 		}
 	case kindDevBox:
-		decodeSpecTols(oldEnv.Spec)
+		decodeSpecTols(oldEnv.Spec, "")
 	}
-	return out
+	return out, byPath
 }
 
 func validateTenantVolumes(volumes []corev1.Volume) error {
@@ -2526,8 +2682,8 @@ func validateTenantVolumesForOpts(volumes []corev1.Volume, opts tenantPodValidat
 		if v.PersistentVolumeClaim != nil {
 			claimName := strings.TrimSpace(v.PersistentVolumeClaim.ClaimName)
 			if isReservedTenantPVCName(claimName) {
-				isOwnDevBoxPVC := opts.devBoxOwnerName != "" &&
-					(claimName == opts.devBoxOwnerName+"-rootdisk" || claimName == opts.devBoxOwnerName+"-docker")
+				isOwnDevBoxPVC := opts.allowDevBoxHelperPVC || (opts.devBoxOwnerName != "" &&
+					(claimName == opts.devBoxOwnerName+"-rootdisk" || claimName == opts.devBoxOwnerName+"-docker"))
 				if !isOwnDevBoxPVC {
 					return fmt.Errorf("volume %q: mounting reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, v.PersistentVolumeClaim.ClaimName)
 				}

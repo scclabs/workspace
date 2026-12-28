@@ -16,6 +16,7 @@
 {{- $forbiddenAccelEnvsCEL := include "workspace.forbiddenAcceleratorEnvKeysCEL" . }}
 {{- $allowedVoidAccelEnvCEL := include "workspace.allowedVoidAcceleratorEnvCEL" . }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
+{{- $webhookFailClosed := and $webhookEnabled (eq (default "Fail" ((.Values.webhook | default dict).failurePolicy)) "Fail") }}
 {{- $legacyWSBinding := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
 {{- $gpuVendorRules := ((((.Values.platform | default dict).config | default dict).gpu | default dict).vendorRules | default list) }}
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
@@ -151,7 +152,7 @@ spec:
     expression: >-
       has(namespaceObject.metadata.labels) &&
       namespaceObject.metadata.labels[?'workspace.scclabs.dev/instance-type-policy'].orValue('{{ $defaultITPolicy }}') == 'Optional'
-  {{- if $webhookEnabled }}
+  {{- if $webhookFailClosed }}
   - name: nsWebhookMutated
     expression: >-
       has(namespaceObject.metadata.labels) && (
@@ -162,7 +163,7 @@ spec:
         {{- end }})
   {{- end }}
   {{- if $kueueEnabled }}
-  {{-   if $webhookEnabled }}
+  {{-   if $webhookFailClosed }}
   - name: hasKueueAdmitted
     expression: >-
       variables.nsWebhookMutated &&
@@ -217,7 +218,7 @@ spec:
       has(object.metadata.annotations) &&
       object.metadata.annotations.exists(k,
         [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)))
-  {{- if $webhookEnabled }}
+  {{- if $webhookFailClosed }}
   - name: hasCNIGranted
     expression: >-
       variables.nsWebhookMutated &&
@@ -267,13 +268,13 @@ spec:
         has(c.resources) && (
           (has(c.resources.requests) && (
             (('nvidia.com/gpu' in c.resources.requests) && quantity(string(c.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
-            {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+            {{- if $webhookFailClosed }}
             || (variables.hasMIGGranted && c.resources.requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(c.resources.requests[r])).isGreaterThan(quantity('0'))))
             {{- end }}
           )) ||
           (has(c.resources.limits) && (
             (('nvidia.com/gpu' in c.resources.limits) && quantity(string(c.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
-            {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+            {{- if $webhookFailClosed }}
             || (variables.hasMIGGranted && c.resources.limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(c.resources.limits[r])).isGreaterThan(quantity('0'))))
             {{- end }}
           ))
@@ -282,13 +283,13 @@ spec:
         has(ic.resources) && (
           (has(ic.resources.requests) && (
             (('nvidia.com/gpu' in ic.resources.requests) && quantity(string(ic.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
-            {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+            {{- if $webhookFailClosed }}
             || (variables.hasMIGGranted && ic.resources.requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(ic.resources.requests[r])).isGreaterThan(quantity('0'))))
             {{- end }}
           )) ||
           (has(ic.resources.limits) && (
             (('nvidia.com/gpu' in ic.resources.limits) && quantity(string(ic.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
-            {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+            {{- if $webhookFailClosed }}
             || (variables.hasMIGGranted && ic.resources.limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(ic.resources.limits[r])).isGreaterThan(quantity('0'))))
             {{- end }}
           ))
@@ -296,13 +297,13 @@ spec:
       (has(object.spec.resources) && (
         (has(object.spec.resources.requests) && (
           (('nvidia.com/gpu' in object.spec.resources.requests) && quantity(string(object.spec.resources.requests['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
-          {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+          {{- if $webhookFailClosed }}
           || (variables.hasMIGGranted && object.spec.resources.requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(object.spec.resources.requests[r])).isGreaterThan(quantity('0'))))
           {{- end }}
         )) ||
         (has(object.spec.resources.limits) && (
           (('nvidia.com/gpu' in object.spec.resources.limits) && quantity(string(object.spec.resources.limits['nvidia.com/gpu'])).isGreaterThan(quantity('0')))
-          {{- if eq (include "workspace.webhookEnabled" .) "true" }}
+          {{- if $webhookFailClosed }}
           || (variables.hasMIGGranted && object.spec.resources.limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(object.spec.resources.limits[r])).isGreaterThan(quantity('0'))))
           {{- end }}
         ))
@@ -398,7 +399,7 @@ spec:
   - expression: >-
       !variables.nsKueueManaged ||
       variables.isVerifiedPlatformPod ||
-      {{- if $webhookEnabled }}
+      {{- if $webhookFailClosed }}
       variables.hasKueueAdmitted ||
       {{- else }}
       variables.hasKueueAdmittedParent ||
@@ -568,7 +569,7 @@ spec:
         (!(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')) ||
          {{- if $kueueEnabled }}
          variables.isKueueController ||
-         {{-   if $webhookEnabled }}
+         {{-   if $webhookFailClosed }}
          (variables.isCreate && variables.hasKueueAdmitted) ||
          {{-   else }}
          variables.hasKueueAdmittedParent ||
@@ -612,13 +613,13 @@ spec:
          (!variables.isCreate || (
            object.spec.containers.all(c,
              (has(c.resources) && (
-               (has(dyn(c.resources).requests) && (('nvidia.com/gpu' in dyn(c.resources).requests && quantity(string(dyn(c.resources).requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if $webhookEnabled }} || (variables.hasMIGGranted && dyn(c.resources).requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(c.resources).requests[r])).isGreaterThan(quantity('0')))){{- end }})) ||
-               (has(dyn(c.resources).limits) && (('nvidia.com/gpu' in dyn(c.resources).limits && quantity(string(dyn(c.resources).limits['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if $webhookEnabled }} || (variables.hasMIGGranted && dyn(c.resources).limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(c.resources).limits[r])).isGreaterThan(quantity('0')))){{- end }})))) ||
+               (has(dyn(c.resources).requests) && (('nvidia.com/gpu' in dyn(c.resources).requests && quantity(string(dyn(c.resources).requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if $webhookFailClosed }} || (variables.hasMIGGranted && dyn(c.resources).requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(c.resources).requests[r])).isGreaterThan(quantity('0')))){{- end }})) ||
+               (has(dyn(c.resources).limits) && (('nvidia.com/gpu' in dyn(c.resources).limits && quantity(string(dyn(c.resources).limits['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if $webhookFailClosed }} || (variables.hasMIGGranted && dyn(c.resources).limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(c.resources).limits[r])).isGreaterThan(quantity('0')))){{- end }})))) ||
              (has(c.env) && c.env.exists(e, e.name == 'NVIDIA_VISIBLE_DEVICES' && has(e.value) && e.value == 'void' && !has(e.valueFrom)))) &&
            (!has(object.spec.initContainers) || object.spec.initContainers.all(ic,
              (has(ic.resources) && (
-               (has(dyn(ic.resources).requests) && (('nvidia.com/gpu' in dyn(ic.resources).requests && quantity(string(dyn(ic.resources).requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if $webhookEnabled }} || (variables.hasMIGGranted && dyn(ic.resources).requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(ic.resources).requests[r])).isGreaterThan(quantity('0')))){{- end }})) ||
-               (has(dyn(ic.resources).limits) && (('nvidia.com/gpu' in dyn(ic.resources).limits && quantity(string(dyn(ic.resources).limits['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if $webhookEnabled }} || (variables.hasMIGGranted && dyn(ic.resources).limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(ic.resources).limits[r])).isGreaterThan(quantity('0')))){{- end }})))) ||
+               (has(dyn(ic.resources).requests) && (('nvidia.com/gpu' in dyn(ic.resources).requests && quantity(string(dyn(ic.resources).requests['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if $webhookFailClosed }} || (variables.hasMIGGranted && dyn(ic.resources).requests.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(ic.resources).requests[r])).isGreaterThan(quantity('0')))){{- end }})) ||
+               (has(dyn(ic.resources).limits) && (('nvidia.com/gpu' in dyn(ic.resources).limits && quantity(string(dyn(ic.resources).limits['nvidia.com/gpu'])).isGreaterThan(quantity('0'))) {{- if $webhookFailClosed }} || (variables.hasMIGGranted && dyn(ic.resources).limits.exists(r, r.startsWith('nvidia.com/mig-') && quantity(string(dyn(ic.resources).limits[r])).isGreaterThan(quantity('0')))){{- end }})))) ||
              (has(ic.env) && ic.env.exists(e, e.name == 'NVIDIA_VISIBLE_DEVICES' && has(e.value) && e.value == 'void' && !has(e.valueFrom))))))) &&
          (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(ec,
            has(ec.env) && ec.env.exists(e, e.name == 'NVIDIA_VISIBLE_DEVICES' && has(e.value) && e.value == 'void' && !has(e.valueFrom))))))
@@ -627,14 +628,14 @@ spec:
   - expression: >-
       (variables.isCreate
         ? ((!variables.hasForbiddenMIGResource
-             {{- if $webhookEnabled }}
+             {{- if $webhookFailClosed }}
              || variables.hasMIGGranted
              {{- end }}
            ) &&
            {{- if $forbiddenCNICEL }}
            !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k in [{{ $forbiddenCNICEL }}])) &&
            {{- end }}
-           {{- if $webhookEnabled }}
+           {{- if $webhookFailClosed }}
            !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
              k.startsWith('security.workspace.scclabs.dev/') &&
              !((variables.nsWebhookMutated && k in ['security.workspace.scclabs.dev/cni-granted', 'security.workspace.scclabs.dev/mig-granted', 'security.workspace.scclabs.dev/kueue-admitted']) ||
@@ -645,12 +646,12 @@ spec:
              !(variables.isVerifiedPlatformPod && k == 'security.workspace.scclabs.dev/trusted-workload'))) &&
            {{- end }}
            (variables.isVerifiedPlatformPod || (
-             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class' && !variables.hasParentWorkloadOwner{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || (k.startsWith('security.workspace.scclabs.dev/'){{- if and (or $inference $devbox) $webhookEnabled }} && !(variables.nsWebhookMutated && k == 'security.workspace.scclabs.dev/agent-kubeapi' && ({{ if $inference }}variables.isInferenceEPPPod{{ end }}{{ if and $inference $devbox }} || {{ end }}{{ if $devbox }}variables.isDevBoxPod{{ end }})){{- end }}){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
+             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class' && !variables.hasParentWorkloadOwner{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || (k.startsWith('security.workspace.scclabs.dev/'){{- if and (or $inference $devbox) $webhookFailClosed }} && !(variables.nsWebhookMutated && k == 'security.workspace.scclabs.dev/agent-kubeapi' && ({{ if $inference }}variables.isInferenceEPPPod{{ end }}{{ if and $inference $devbox }} || {{ end }}{{ if $devbox }}variables.isDevBoxPod{{ end }})){{- end }}){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
              {{- if or $protectedMetaPrefixesCEL $inference }} &&
              !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, {{ if $inference }}(!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{ if $protectedMetaPrefixesCEL }} || {{ end }}{{ end }}{{ if $protectedMetaPrefixesCEL }}[{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{ end }}))
              {{- end }})) &&
            (!(variables.hasCNIAnnotation || variables.hasRDMADeviceResource)
-             {{- if $webhookEnabled }}
+             {{- if $webhookFailClosed }}
              || (variables.rdmaRequested && variables.hasParentWorkloadOwner && variables.hasCNIGranted)
              {{- end }}
            ))
@@ -705,8 +706,15 @@ spec:
           has(ec.securityContext) &&
           has(ec.securityContext.capabilities) &&
           has(ec.securityContext.capabilities.drop) &&
-          ec.securityContext.capabilities.drop.exists(d, d in ['NET_RAW', 'ALL'])))
-    message: "Pod hardening must not depend on the mutating webhook: every container, initContainer, and ephemeral container must explicitly drop NET_RAW (or ALL), and containers must run with a RuntimeDefault/Localhost seccompProfile (Pod-level seccompProfile is accepted)"
+          ec.securityContext.capabilities.drop.exists(d, d in ['NET_RAW', 'ALL']) &&
+          ((has(ec.securityContext.seccompProfile) &&
+            has(ec.securityContext.seccompProfile.type) &&
+            ec.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']) ||
+           (has(object.spec.securityContext) &&
+            has(object.spec.securityContext.seccompProfile) &&
+            has(object.spec.securityContext.seccompProfile.type) &&
+            object.spec.securityContext.seccompProfile.type in ['RuntimeDefault', 'Localhost']))))
+    message: "Pod hardening must not depend on the mutating webhook: every container, initContainer, and ephemeral container must explicitly drop NET_RAW (or ALL) and run with a RuntimeDefault/Localhost seccompProfile (Pod-level seccompProfile is accepted)"
     reason: Forbidden
 ---
 {{ include "workspace.vapBindings" (dict "context" $ "policyName" $policyName "bindingSuffix" "tenant-policy-binding" "legacySuffix" "tenant-policy-legacy-binding" "actions" $tenantActions) }}

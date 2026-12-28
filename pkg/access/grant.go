@@ -124,9 +124,16 @@ func (c *Client) Grant(ctx context.Context, opts GrantOptions) (*SubjectRecord, 
 		return nil, fmt.Errorf("invalid role %q: must be one of runner, edit, admin, view", role)
 	}
 	targetNS := strings.TrimSpace(opts.Namespace)
-	validatedWS, shard, err := c.validateTargetNamespaceMeta(ctx, targetNS)
+	validatedWS, shard, frozen, err := c.validateTargetNamespaceMeta(ctx, targetNS)
 	if err != nil {
 		return nil, err
+	}
+	if frozen {
+		return nil, fmt.Errorf(
+			"namespace %q access is frozen by Workspace suspension/expiry; "+
+				"resume or extend the Workspace before granting access",
+			targetNS,
+		)
 	}
 
 	wsName := strings.TrimSpace(opts.Workspace)

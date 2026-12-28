@@ -350,15 +350,17 @@ func (c *ownerVerifyCache) markVerified(key rdmaOwnerCacheKey) {
 type kueueWorkloadCacheKey struct {
 	namespace    string
 	workloadName string
+	ownerName    string
 	ownerUID     types.UID
+	podSet       string
 }
 
 func (k kueueWorkloadCacheKey) shard() int {
-	return hashShardStrings(k.namespace, k.workloadName, string(k.ownerUID))
+	return hashShardStrings(k.namespace, k.workloadName, k.ownerName, string(k.ownerUID), k.podSet)
 }
 
 func (k kueueWorkloadCacheKey) flightKey() string {
-	return k.namespace + "\x00" + k.workloadName + "\x00" + string(k.ownerUID)
+	return k.namespace + "\x00" + k.workloadName + "\x00" + k.ownerName + "\x00" + string(k.ownerUID) + "\x00" + k.podSet
 }
 
 type kueueAdmittedWorkloadInfo struct {

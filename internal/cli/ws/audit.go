@@ -281,7 +281,7 @@ func (s *Service) ComputeAudit(ctx context.Context) (*AuditReport, error) {
 			Kind:        "Workspace",
 			Name:        ws.Name,
 			Namespace:   ns,
-			Suspended:   isWorkspaceEffectivelySuspended(ws),
+			Suspended:   isWorkspaceEffectivelySuspended(ws, now),
 			Isolation:   auditIsolation(ws, ownedNS, omittedNetworkProjects),
 			EgressMode:  egressMode,
 			PodSecurity: auditPodSecurity(ownedNS),
