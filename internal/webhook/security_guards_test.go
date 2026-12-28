@@ -547,19 +547,21 @@ func TestIsTrustedCallerWithPrefixes_EmptySliceFailsClosed(t *testing.T) {
 	if !isTrustedCallerWithPrefixes("system:serviceaccount:ops:any-sa", prefixOnly) {
 		t.Fatal("expected trailing-colon prefix entry to match SA in namespace")
 	}
-	// With Integrations.DevBox enabled, devbox-system is trusted unless customPrefixes is explicit empty.
+	// Even with Integrations.DevBox enabled, devbox-system is NOT globally trusted
+	// (preventing confused-deputy Pod/Secret/HTTPRoute bypasses); it only gets surgical
+	// per-DevBox allowances when explicitly verified as an allowed controller.
 	devBoxCfg := &platform.Config{Integrations: platform.IntegrationsConfig{DevBox: true}}
-	if !isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg, nil) {
-		t.Fatal("expected devbox-system trusted when Integrations.DevBox=true")
+	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg, nil) {
+		t.Fatal("devbox-system must NOT be globally trusted even when Integrations.DevBox=true")
 	}
 	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", []string{}, devBoxCfg, nil) {
-		t.Fatal("expected explicit empty customPrefixes []string{} to fail closed even when Integrations.DevBox=true")
+		t.Fatal("expected explicit empty customPrefixes []string{} to fail closed")
 	}
-	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg, map[string]bool{}) {
-		t.Fatal("expected devbox-system NOT trusted when EnabledIntegrations does not enable devbox")
+	if isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg, map[string]bool{"devbox": true}) {
+		t.Fatal("devbox-system must NOT be globally trusted even when EnabledIntegrations[devbox]=true")
 	}
-	if !isTrustedCallerForConfig("system:serviceaccount:devbox-system:controller", nil, devBoxCfg, map[string]bool{"devbox": true}) {
-		t.Fatal("expected devbox-system trusted when both Integrations.DevBox=true and EnabledIntegrations[devbox]=true")
+	if !isAllowedControllerCaller("system:serviceaccount:devbox-system:controller", "team-a", nil, devBoxCfg) {
+		t.Fatal("expected devbox-system to be an allowed controller namespace when Integrations.DevBox=true")
 	}
 }
 

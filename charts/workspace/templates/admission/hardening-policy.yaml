@@ -57,9 +57,22 @@ spec:
   variables:
   - name: isCreate
     expression: "request.operation == 'CREATE'"
+  {{- if $devbox }}
+  - name: isDevBoxPod
+    expression: >-
+      request.userInfo.username.startsWith('system:serviceaccount:devbox-system:') &&
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller &&
+        o.apiVersion.startsWith('devbox.scclabs.dev/') &&
+        o.kind == 'DevBox')
+  {{- end }}
   validations:
   {{- if $overlayNRI }}
   - expression: >-
+      {{- if $devbox }}
+      variables.isDevBoxPod || (
+      {{- end }}
       variables.isCreate
         ? !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('overlay.nri.scclabs.dev/')))
         : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
@@ -68,13 +81,17 @@ spec:
            (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
              !k.startsWith('overlay.nri.scclabs.dev/') ||
              (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
+      {{- if $devbox }}
+      )
+      {{- end }}
     message: "overlay.nri.scclabs.dev/* annotations are platform-managed and immutable for tenant callers"
     reason: Forbidden
   {{- end }}
   {{- if $devbox }}
-  # SEC-16: Reject devbox.scclabs.dev/* metadata on Pod CREATE by non-trusted callers
+  # SEC-16: Reject devbox.scclabs.dev/* metadata on Pod CREATE by non-DevBox callers
   # (and keep existing values immutable on UPDATE).
   - expression: >-
+      variables.isDevBoxPod || (
       variables.isCreate
         ? (!(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('devbox.scclabs.dev/'))) &&
            !(has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith('devbox.scclabs.dev/'))))
@@ -89,10 +106,11 @@ spec:
              (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
            (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
              !k.startsWith('devbox.scclabs.dev/') ||
-             (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k]))))
+             (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k])))))
     message: "devbox.scclabs.dev/* Pod labels and annotations are platform-managed and forbidden/immutable for tenant callers"
     reason: Forbidden
   - expression: >-
+      variables.isDevBoxPod || (
       variables.isCreate
         ? !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
             k.startsWith('docker.nri.scclabs.dev/') || k.startsWith('resview.nri.scclabs.dev/')))
@@ -101,7 +119,7 @@ spec:
              (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
            (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
              (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
-             (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
+             (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))))
     message: "docker.nri.scclabs.dev/* and resview.nri.scclabs.dev/* annotations are platform-managed and immutable for tenant callers"
     reason: Forbidden
   {{- end }}
@@ -149,6 +167,15 @@ spec:
         object.kind == 'ReplicaSet' &&
         has(object.metadata.ownerReferences) &&
         object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Deployment'))
+  {{- if $devbox }}
+  - name: not-devbox-helper-job
+    expression: >-
+      !(object.kind == 'Job' &&
+        request.userInfo.username.startsWith('system:serviceaccount:devbox-system:') &&
+        ((has(object.metadata.labels) && object.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper') ||
+         (has(dyn(object).spec.template) && has(dyn(object).spec.template.metadata) && has(dyn(object).spec.template.metadata.labels) &&
+          dyn(object).spec.template.metadata.labels[?'devbox.scclabs.dev/workload-role'].orValue('') == 'helper')))
+  {{- end }}
   - name: not-trusted-controller
     expression: >-
       ![{{ $trustedCEL }}].exists(p, p.endsWith(':') ? request.userInfo.username.startsWith(p) : request.userInfo.username == p)

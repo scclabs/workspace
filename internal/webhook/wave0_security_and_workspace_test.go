@@ -695,27 +695,55 @@ func TestS12_DevBoxExtraVolumesPriorityHostPortStrictITAndTrustGate(t *testing.T
 	if r := admit(wmEnabled, "alice", nil, map[string]any{}); r.Allowed {
 		t.Fatal("expected DevBox without instanceType in Strict mode to be denied (S12)")
 	}
-	// 2. extraVolumes referencing platform Secret -> DENIED.
+	// 2. volumes referencing platform Secret -> DENIED at DevBox CR layer (and also at Pod layer).
 	if r := admit(wmEnabled, "alice", map[string]string{naming.LabelInstanceType: "cpu-2c4g"}, map[string]any{
-		"extraVolumes": []any{map[string]any{"name": "steal", "secret": map[string]any{"secretName": "plat-internal"}}},
+		"volumes": []any{map[string]any{"name": "steal", "secret": map[string]any{"secretName": "plat-internal"}}},
 	}); r.Allowed {
-		t.Fatal("expected DevBox extraVolumes referencing platform Secret to be denied (S12)")
+		t.Fatal("expected DevBox volumes referencing platform Secret to be denied (S12)")
 	}
-	// 3. priorityClassName=system-cluster-critical -> DENIED.
-	if r := admit(wmEnabled, "alice", map[string]string{naming.LabelInstanceType: "cpu-2c4g"}, map[string]any{
-		"priorityClassName": "system-cluster-critical",
-	}); r.Allowed {
-		t.Fatal("expected DevBox forbidden priorityClassName to be denied (S12)")
+	// 3. Pod-layer enforcement catches system-cluster-critical & hostPort even from devbox-system.
+	pmEnabled := &PodMutator{
+		Client:              c,
+		CatalogReader:       c,
+		Decoder:             admission.NewDecoder(s),
+		Config:              cfg,
+		EnabledIntegrations: map[string]bool{"devbox": true},
 	}
-	// 4. ports / extraPorts / access.ports with hostPort != 0 -> DENIED.
-	for _, spec := range []map[string]any{
-		{"ports": []any{map[string]any{"containerPort": 8080, "hostPort": 8080}}},
-		{"extraPorts": []any{map[string]any{"containerPort": 2222, "hostPort": 2222}}},
-		{"access": map[string]any{"ports": []any{map[string]any{"name": "web", "hostPort": 9090}}}},
-	} {
-		if r := admit(wmEnabled, "alice", map[string]string{naming.LabelInstanceType: "cpu-2c4g"}, spec); r.Allowed {
-			t.Fatalf("expected DevBox hostPort %+v to be denied (S12)", spec)
-		}
+	admitDevBoxPod := func(pod *corev1.Pod) admission.Response {
+		raw, _ := json.Marshal(pod)
+		return pmEnabled.Handle(context.Background(), admission.Request{
+			AdmissionRequest: admissionv1.AdmissionRequest{
+				Operation: admissionv1.Create,
+				Namespace: "team-s12",
+				UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:devbox-system:controller"},
+				Object:    runtime.RawExtension{Raw: raw},
+			},
+		})
+	}
+	dbBasePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "db-1",
+			Namespace: "team-s12",
+			Labels:    map[string]string{naming.LabelInstanceType: "cpu-2c4g"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "devbox.scclabs.dev/v1alpha1",
+				Kind:       kindDevBox,
+				Name:       "db-1",
+				UID:        types.UID("uid-db-1"),
+				Controller: new(true),
+			}},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "devbox", Image: "ubuntu:24.04"}}},
+	}
+	badPrioPod := dbBasePod.DeepCopy()
+	badPrioPod.Spec.PriorityClassName = "system-cluster-critical"
+	if r := admitDevBoxPod(badPrioPod); r.Allowed {
+		t.Fatal("expected DevBox Pod with system-cluster-critical priorityClassName to be denied (S12)")
+	}
+	badHostPortPod := dbBasePod.DeepCopy()
+	badHostPortPod.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8080, HostPort: 8080}}
+	if r := admitDevBoxPod(badHostPortPod); r.Allowed {
+		t.Fatal("expected DevBox Pod with hostPort to be denied (S12)")
 	}
 
 	// 5. Trust sync: when EnabledIntegrations does NOT enable "devbox", devbox-system SA is NOT trusted

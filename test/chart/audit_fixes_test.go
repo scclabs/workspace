@@ -55,9 +55,10 @@ func TestAuditFixes_AgentRunnerRBACAndVAPAndDevBoxDecoupling(t *testing.T) {
 		t.Fatal("expected deployments/scale rule in workspace-agent-runner-core")
 	}
 
-	// HIGH-13: devbox-hardening-policy MUST stay rendered even when requireDevBoxInstanceTypeAndQueue=false,
-	// and must forbid -rootdisk/-docker PVCs and non-empty runtimeClassName.
-	var foundDevBoxHardening, foundAgentGuard, foundTenant bool
+	// Pod-centric decoupling: devbox-hardening-policy is retired because devbox-system
+	// is no longer globally trusted; Pod-level tenant-policy and pod-hardening-policy
+	// enforce -rootdisk/-docker PVC ownership, runtimeClassName, and NRI guards directly.
+	var foundPodHardening, foundAgentGuard, foundTenant, foundKueueWorkload bool
 	for _, obj := range objs {
 		if obj.GetKind() != "ValidatingAdmissionPolicy" {
 			continue
@@ -75,10 +76,12 @@ func TestAuditFixes_AgentRunnerRBACAndVAPAndDevBoxDecoupling(t *testing.T) {
 
 		switch {
 		case strings.HasSuffix(name, "-devbox-hardening-policy"):
-			foundDevBoxHardening = true
-			for _, needle := range []string{"-rootdisk", "-docker", "runtimeClassName"} {
+			t.Fatalf("legacy %s must not be rendered (replaced by Pod-level tenant-policy + pod-hardening-policy)", name)
+		case strings.HasSuffix(name, "-pod-hardening-policy"):
+			foundPodHardening = true
+			for _, needle := range []string{"devbox.scclabs.dev/", "docker.nri.scclabs.dev/", "resview.nri.scclabs.dev/"} {
 				if !strings.Contains(joined, needle) {
-					t.Fatalf("devbox-hardening-policy missing %q guard", needle)
+					t.Fatalf("pod-hardening-policy missing %q guard", needle)
 				}
 			}
 		case strings.HasSuffix(name, "-agent-guard-policy"):
@@ -90,16 +93,25 @@ func TestAuditFixes_AgentRunnerRBACAndVAPAndDevBoxDecoupling(t *testing.T) {
 			}
 		case strings.HasSuffix(name, "-tenant-policy"):
 			foundTenant = true
-			for _, needle := range []string{"workspace.scclabs.dev/instance-type", "kueue.x-k8s.io/queue-name", "kueue.x-k8s.io/local-queue-name"} {
+			for _, needle := range []string{
+				"workspace.scclabs.dev/instance-type",
+				"kueue.x-k8s.io/queue-name",
+				"kueue.x-k8s.io/local-queue-name",
+				"-rootdisk",
+				"-docker",
+				"runtimeClassName",
+			} {
 				if !strings.Contains(joined, needle) {
-					t.Fatalf("tenant-policy missing %q UPDATE lock", needle)
+					t.Fatalf("tenant-policy missing %q guard", needle)
 				}
 			}
+		case strings.HasSuffix(name, "-kueue-workload-policy"):
+			foundKueueWorkload = true
 		}
 	}
-	if !foundDevBoxHardening || !foundAgentGuard || !foundTenant {
-		t.Fatalf("missing expected VAPs: devboxHardening=%v agentGuard=%v tenant=%v",
-			foundDevBoxHardening, foundAgentGuard, foundTenant)
+	if !foundPodHardening || !foundAgentGuard || !foundTenant || !foundKueueWorkload {
+		t.Fatalf("missing expected VAPs: podHardening=%v agentGuard=%v tenant=%v kueueWorkload=%v",
+			foundPodHardening, foundAgentGuard, foundTenant, foundKueueWorkload)
 	}
 }
 

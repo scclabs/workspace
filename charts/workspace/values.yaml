@@ -1,8 +1,10 @@
 ## Opt-in integrations with sibling and third-party Kubernetes projects.
 ## All toggles default to false so workspace has zero hard coupling out of the box.
 integrations:
-  ## DevBox CR integration (devbox-policy, devbox-image-policy, DevBox RBAC aggregation,
-  ## devbox-system trusted SA/controller namespace, platform.config.integrations.devbox).
+  ## DevBox CR integration (DevBox RBAC aggregation, devbox-system in
+  ## trustedControllerNamespaces with surgical Pod/Secret/HTTPRoute/Job allowances
+  ## while keeping DevBox Pods governed by Pod-level tenant-policy and image-policy,
+  ## and platform.config.integrations.devbox).
   devbox:
     enabled: false
   ## SCCLabs Training CRDs (training.scclabs.dev: TrainTask, TrainTaskGroup)
@@ -24,7 +26,9 @@ integrations:
   juicefsMask:
     enabled: false
   ## Kubeflow Training Operator & Trainer CRDs (kubeflow.org, trainer.kubeflow.org)
-  ## in aggregated RBAC, webhook rules, workload-queue-policy, and manager-role.
+  ## in aggregated RBAC, webhook rules, trustedControllerNamespaces, and manager-role.
+  ## Queue/priority/pool-toleration CEL validation is enforced generically via
+  ## kueue-workload-policy (kueue.x-k8s.io/Workload) and Pod-level tenant-policy.
   kubeflow:
     enabled: false
   ## KubeRay CRDs (ray.io: RayJob, RayCluster).
@@ -415,40 +419,35 @@ admissionPolicy:
   # Enforce workspace-deletion-guard VAP blocking DELETE of Workspaces with
   # spec.deletionProtection=true.
   enforceDeletionGuard: true
-  # Require DevBox resources in Workspace namespaces to specify both
-  # workspace.scclabs.dev/instance-type and kueue.x-k8s.io/queue-name.
-  # Only takes effect when integrations.devbox.enabled=true (null defaults to true
-  # when integrations.devbox.enabled=true, false otherwise).
-  requireDevBoxInstanceTypeAndQueue: null
-  # When true (and integrations.devbox.enabled=true), reject DevBox resources that
-  # explicitly set spec.resources instead of relying on workspace.scclabs.dev/instance-type.
-  forbidDevBoxExplicitResources: true
-  # Enforce multi-tenant Pod/Service/ConfigMap/Secret security (no hostNetwork/privileged/
-  # hostPath/hostPID, PSS Baseline + volume/runtime/priority/toleration guards, 0-GPU nvidia
-  # RuntimeClass and NVIDIA_VISIBLE_DEVICES blocking on Pods/ConfigMaps/Secrets,
-  # reserved Secret mount/env blocking, optional gateway.scclabs.dev/* metadata protection
-  # (auto-enabled when integrations.gatewayAPI.enabled=true),
-  # trusted-workload UPDATE lock, and Webhook-verified multi-node CNI/RDMA).
+  # Enforce multi-tenant Pod/Service/ConfigMap/Secret/Kueue-Workload security (no
+  # hostNetwork/privileged/hostPath/hostPID, PSS Baseline + volume/runtime/priority/
+  # toleration guards, 0-GPU nvidia RuntimeClass and NVIDIA_VISIBLE_DEVICES blocking
+  # on Pods/ConfigMaps/Secrets, reserved Secret mount/env blocking, optional
+  # gateway.scclabs.dev/* metadata protection (auto-enabled when
+  # integrations.gatewayAPI.enabled=true), trusted-workload UPDATE lock, universal
+  # kueue-workload-policy on kueue.x-k8s.io/Workload, and Webhook-verified multi-node
+  # CNI/RDMA + Kueue admission stamps).
   enforceTenantSecurityPolicy: true
   # Require standalone Pods to be admitted by Kueue (kueue.x-k8s.io/managed=true or schedulingGates)
   # so bare Pod creation cannot bypass ClusterQueue quotas if Kueue pod integration is disabled.
   # Defaults to kueue.enabled when null.
   requireKueueOnStandalonePods: null
   # Validation actions for tenant-policy, job-helper-policy, config-env-policy,
-  # workload-queue-policy, and service-policy
+  # workload-queue-policy, kueue-workload-policy, and service-policy
   # (use ["Warn", "Audit"] during rollout, ["Deny"] to enforce).
   tenantPolicyActions:
     - Deny
   # Validation actions for hardening policies (pod-hardening-policy,
-  # workload-hardening-policy, devbox-hardening-policy, secret-policy).
+  # workload-hardening-policy, secret-policy).
   # Defaults to ["Deny"] when null. Use ["Warn", "Audit"] during canary rollout
   # without weakening tenantPolicyActions.
   hardeningPolicyActions: null
   # ServiceAccount username prefixes exempted from tenant-policy (each entry must use full
   # "system:serviceaccount:<namespace>:" format; the controller-manager ServiceAccount
   # "system:serviceaccount:<release-ns>:<sa-name>" is always included automatically).
-  # Defaults to [] when integrations.devbox.enabled=false (or ["system:serviceaccount:devbox-system:"]
-  # when integrations.devbox.enabled=true and this field is null). Set [] explicitly to strip all extra prefixes.
+  # Defaults to []. Never add tenant-workload controllers (e.g. devbox-system,
+  # training-system, inference-system) here so their Pods remain validated by Pod-level
+  # tenant-policy and image-policy instead of creating confused-deputy bypasses.
   trustedServiceAccountPrefixes: null
   # Namespace suffixes exempted from tenant admission VAPs (e.g. ["-build"] in ecosystem presets).
   exemptNamespaceSuffixes: []
@@ -528,8 +527,8 @@ admissionPolicy:
     # and enabled with neither this nor allowedRegistries set fails the render rather than
     # emitting a policy that enforces nothing.
     forbidLatestTag: true
-    # Validation actions for image-policy, workload-image-policy, and (when integrations.devbox.enabled)
-    # devbox-image-policy (use ["Warn", "Audit"] during canary rollout, ["Deny"] to enforce).
+    # Validation actions for image-policy and workload-image-policy
+    # (use ["Warn", "Audit"] during canary rollout, ["Deny"] to enforce).
     actions:
       - Deny
   # Optional dedicated API Priority and Fairness (APF) throttling for in-namespace

@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -225,7 +226,7 @@ func TestWebhookAdmissionMetricsPodAndWorkload(t *testing.T) {
 
 	// 3. Pod: trusted helper pod -> allowed/exempt
 	b = webhookMetricCount(t, webhookNamePod, metricResultAllowed, reasonExempt)
-	resp = runPod("metrics-strict", "system:serviceaccount:devbox-system:controller", &corev1.Pod{
+	resp = runPod("metrics-strict", "system:serviceaccount:workspace-system:controller", &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "p-helper",
 			Namespace: "metrics-strict",
@@ -647,7 +648,8 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 	webRS := &appsv1.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: "team-timeout"},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU, webRS).Build()
+	parentJobWL := newTestKueueWorkload("team-timeout", "job-parent-job-1", naming.OndemandQueueName, types.UID("uid-parent-job"), true)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itCPU, webRS, parentJobWL).Build()
 	wm := &WorkloadMutator{Client: c, KueueEnabled: true}
 	pm := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true}
 
@@ -906,7 +908,7 @@ func TestDefaultMaxExecutionTimeInjectionAndEnforcement(t *testing.T) {
 	isCtrl := true
 	jobChildPod := podOnDemand.DeepCopy()
 	jobChildPod.OwnerReferences = []metav1.OwnerReference{{
-		APIVersion: "batch/v1", Kind: kindJob, Name: "parent-job", Controller: &isCtrl,
+		APIVersion: "batch/v1", Kind: kindJob, Name: "parent-job", UID: types.UID("uid-parent-job"), Controller: &isCtrl,
 	}}
 	resp = admitPod(saJobController, jobChildPod)
 	if !resp.Allowed {

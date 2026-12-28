@@ -24,47 +24,20 @@
 {{- $requireKueueStandalone := eq (include "workspace.requireKueueOnStandalonePods" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $inference := eq (include "workspace.integrationEnabled" (dict "name" "inference" "context" .)) "true" }}
-{{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
-{{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
-{{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
-{{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
-{{- $agents := eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
-{{- $parentWorkloadKinds := list "'Job'" "'ReplicaSet'" "'StatefulSet'" "'DaemonSet'" }}
-{{- $kueueSuspendedCreateKinds := list }}
-{{- $kueueSuspendedUpdateKinds := list "'Job'" }}
-{{- if $jobset }}
-{{-   $parentWorkloadKinds = append $parentWorkloadKinds "'JobSet'" }}
-{{-   $kueueSuspendedUpdateKinds = append $kueueSuspendedUpdateKinds "'JobSet'" }}
-{{- end }}
-{{- if $kubeflow }}
-{{-   $kfKinds := list "'TrainJob'" "'MPIJob'" "'PyTorchJob'" "'TFJob'" "'PaddleJob'" "'XGBoostJob'" "'JAXJob'" }}
-{{-   $kfCreateKinds := list "'MPIJob'" "'PyTorchJob'" "'TFJob'" "'PaddleJob'" "'XGBoostJob'" "'JAXJob'" }}
-{{-   $parentWorkloadKinds = concat $parentWorkloadKinds $kfKinds }}
-{{-   $kueueSuspendedCreateKinds = concat $kueueSuspendedCreateKinds $kfCreateKinds }}
-{{-   $kueueSuspendedUpdateKinds = concat $kueueSuspendedUpdateKinds $kfKinds }}
-{{- end }}
-{{- if $ray }}
-{{-   $rayKinds := list "'RayJob'" "'RayCluster'" }}
-{{-   $parentWorkloadKinds = concat $parentWorkloadKinds $rayKinds }}
-{{-   $kueueSuspendedCreateKinds = concat $kueueSuspendedCreateKinds $rayKinds }}
-{{-   $kueueSuspendedUpdateKinds = concat $kueueSuspendedUpdateKinds $rayKinds }}
-{{- end }}
-{{- if $lws }}
-{{-   $parentWorkloadKinds = append $parentWorkloadKinds "'LeaderWorkerSet'" }}
-{{- end }}
-{{- if $agents }}
-{{-   $parentWorkloadKinds = append $parentWorkloadKinds "'Sandbox'" }}
-{{- end }}
 {{- /*
 Zero-trust Pod-level multi-tenant security policy on v1/Pod (including
 pods/ephemeralcontainers and pods/resize) in Workspace-managed namespaces.
-Enforces mandatory Kueue queueing + schedulingGates integrity on queue-managed
-namespaces, InstanceType alignment (unless Optional), complete PSS Baseline
-hardening + volume/runtime/priority/toleration allowlists, reserved/platform
-Secret reference blocking, unconditional hostNetwork prohibition,
-gateway.scclabs.dev/* metadata protection, trusted-workload/helper UPDATE lock,
-and Webhook-verified multi-node CNI/RDMA gating.
+Serves as the universal runtime security backstop across all tenant workloads
+(core K8s workloads, DevBox Pods, and any existing or future third-party CRD)
+without hardcoding third-party workload CRD schemas or kinds: enforces
+mandatory Kueue queueing + schedulingGates or verified Kueue Workload admission
+(security.workspace.scclabs.dev/kueue-admitted when webhook is enabled, or
+kueue.x-k8s.io/podset when webhook is disabled), InstanceType alignment (unless
+Optional), complete PSS Baseline hardening + volume/runtime/priority/toleration
+allowlists, reserved/platform Secret reference blocking, unconditional
+hostNetwork prohibition, protected platform metadata guards, trusted-workload/
+helper UPDATE lock, and Webhook-verified multi-node CNI/RDMA + MIG gating.
 */}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -132,6 +105,24 @@ spec:
       object.metadata.ownerReferences.exists(o,
         has(o.controller) && o.controller &&
         o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet'])
+  {{- if $devbox }}
+  - name: isDevBoxPod
+    expression: >-
+      request.userInfo.username.startsWith('system:serviceaccount:devbox-system:') &&
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller &&
+        o.apiVersion.startsWith('devbox.scclabs.dev/') &&
+        o.kind == 'DevBox')
+  - name: devBoxOwnerName
+    expression: >-
+      variables.isDevBoxPod
+        ? object.metadata.ownerReferences.filter(o,
+            has(o.controller) && o.controller &&
+            o.apiVersion.startsWith('devbox.scclabs.dev/') &&
+            o.kind == 'DevBox')[0].name
+        : ''
+  {{- end }}
   - name: isProtectedPod
     expression: >-
       !variables.isCreate && (
@@ -155,35 +146,7 @@ spec:
       (variables.isCreate ? variables.isSystemController : has(oldObject.metadata.ownerReferences)) &&
       has(object.metadata.ownerReferences) &&
       object.metadata.ownerReferences.exists(o,
-        has(o.controller) && o.controller &&
-        o.kind in [{{ join ", " $parentWorkloadKinds }}])
-  {{- if $kueueEnabled }}
-  - name: hasKueueSuspendedParent
-    expression: >-
-      has(object.metadata.ownerReferences) &&
-      (variables.isCreate
-        ? ((request.userInfo.username == 'system:serviceaccount:kube-system:job-controller' &&
-            object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'Job'))
-           {{- if $lws }} ||
-           (request.userInfo.username == 'system:serviceaccount:kube-system:statefulset-controller' &&
-            object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'StatefulSet') &&
-            has(object.metadata.annotations) &&
-            object.metadata.annotations[?'kueue.x-k8s.io/pod-suspending-parent'].orValue('') == 'leaderworkerset.x-k8s.io/leaderworkerset')
-           {{- end }}
-           {{- if gt (len $kueueSuspendedCreateKinds) 0 }} ||
-           (variables.isSystemController &&
-            object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller &&
-              o.kind in [{{ join ", " $kueueSuspendedCreateKinds }}]))
-           {{- end }})
-        : (has(oldObject.metadata.ownerReferences) &&
-           (oldObject.metadata.ownerReferences.exists(o, has(o.controller) && o.controller &&
-              o.kind in [{{ join ", " $kueueSuspendedUpdateKinds }}])
-            {{- if $lws }} ||
-            (oldObject.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'StatefulSet') &&
-             has(oldObject.metadata.annotations) &&
-             oldObject.metadata.annotations[?'kueue.x-k8s.io/pod-suspending-parent'].orValue('') == 'leaderworkerset.x-k8s.io/leaderworkerset')
-            {{- end }})))
-  {{- end }}
+        has(o.controller) && o.controller{{- if $devbox }} && o.kind != 'DevBox'{{- end }})
   - name: instanceTypeOptional
     expression: >-
       has(namespaceObject.metadata.labels) &&
@@ -199,6 +162,20 @@ spec:
         {{- end }})
   {{- end }}
   {{- if $kueueEnabled }}
+  {{-   if $webhookEnabled }}
+  - name: hasKueueAdmitted
+    expression: >-
+      variables.nsWebhookMutated &&
+      has(object.metadata.annotations) &&
+      object.metadata.annotations[?'security.workspace.scclabs.dev/kueue-admitted'].orValue('') == 'true'
+  {{-   else }}
+  - name: hasKueueAdmittedParent
+    expression: >-
+      variables.isCreate &&
+      variables.hasParentWorkloadOwner &&
+      has(object.metadata.labels) &&
+      object.metadata.labels[?'kueue.x-k8s.io/podset'].orValue('') != ''
+  {{-   end }}
   - name: nsKueueManaged
     expression: >-
       has(namespaceObject.metadata.labels) && (
@@ -367,7 +344,11 @@ spec:
     expression: >-
       has(object.spec.volumes)
         ? object.spec.volumes.filter(v,
-            (has(v.secret) && has(v.secret.secretName) && (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, v.secret.secretName.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) ||
+            (has(v.secret) && has(v.secret.secretName) &&
+             {{- if $devbox }}
+             !(variables.isDevBoxPod && v.secret.secretName == variables.devBoxOwnerName + '-hostkey') &&
+             {{- end }}
+             (v.secret.secretName in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, v.secret.secretName.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, v.secret.secretName.startsWith(p)){{- end }})) ||
             (has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
               has(s.secret) && has(s.secret.name) && (s.secret.name in [{{ $blockedSecretsCEL }}] || [{{ $reservedSecretSuffixesCEL }}].exists(suf, s.secret.name.endsWith(suf)){{- if $reservedSecretPrefixesCEL }} || [{{ $reservedSecretPrefixesCEL }}].exists(p, s.secret.name.startsWith(p)){{- end }})))
           ).map(v, v.name)
@@ -417,35 +398,56 @@ spec:
   - expression: >-
       !variables.nsKueueManaged ||
       variables.isVerifiedPlatformPod ||
-      variables.hasKueueSuspendedParent ||
+      {{- if $webhookEnabled }}
+      variables.hasKueueAdmitted ||
+      {{- else }}
+      variables.hasKueueAdmittedParent ||
+      {{- end }}
       (variables.hasQueue {{- if $requireKueueStandalone }} && (!variables.isCreate || variables.hasKueueManaged){{- end }}) ||
       !(variables.isCreate || variables.hadQueue)
-    message: "Pod in a Workspace namespace without a Kueue-suspended parent must specify kueue.x-k8s.io/queue-name and be gated by Kueue"
+    message: "Pod in a Workspace namespace without a verified Kueue-admitted parent Workload must specify kueue.x-k8s.io/queue-name and be gated by Kueue"
     reason: Invalid
   - expression: >-
       !variables.nsKueueManaged ||
       variables.isCreate || variables.isKueueController || (
         object.metadata.?labels[?'kueue.x-k8s.io/queue-name'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/queue-name'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/local-queue-name'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/local-queue-name'].orValue('') &&
+        object.metadata.?labels[?'kueue.x-k8s.io/cluster-queue-name'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/cluster-queue-name'].orValue('') &&
+        object.metadata.?labels[?'kueue.x-k8s.io/podset'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/podset'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/managed'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/workload'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/workload'].orValue('') &&
+        object.metadata.?annotations[?'kueue.x-k8s.io/workload'].orValue('') == oldObject.metadata.?annotations[?'kueue.x-k8s.io/workload'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/priority-class'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/priority-class'].orValue('') &&
         object.metadata.?labels[?'kueue.x-k8s.io/max-exec-time-seconds'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/max-exec-time-seconds'].orValue('') &&
         (!has(oldObject.spec.schedulingGates) ||
           oldObject.spec.schedulingGates.all(og,
             !og.name.startsWith('kueue.x-k8s.io/') ||
             (has(object.spec.schedulingGates) && object.spec.schedulingGates.exists(ng, ng.name == og.name)))))
-    message: "Kueue schedulingGates and kueue.x-k8s.io/{queue-name,local-queue-name,managed,workload,priority-class,max-exec-time-seconds} labels may only be modified or cleared by kueue-system controllers"
+    message: "Kueue schedulingGates and kueue.x-k8s.io/* admission labels/annotations may only be modified or cleared by kueue-system controllers"
     reason: Forbidden
   - expression: >-
       variables.isKueueController ||
       variables.isVerifiedPlatformPod ||
       (variables.isCreate
-        ? (variables.hasParentWorkloadOwner || !(has(object.metadata.labels) && ('kueue.x-k8s.io/workload' in object.metadata.labels)))
+        ? (variables.hasParentWorkloadOwner ||
+           (!(has(object.metadata.labels) && (
+               'kueue.x-k8s.io/workload' in object.metadata.labels ||
+               'kueue.x-k8s.io/podset' in object.metadata.labels ||
+               'kueue.x-k8s.io/cluster-queue-name' in object.metadata.labels)) &&
+            !(has(object.metadata.annotations) && ('kueue.x-k8s.io/workload' in object.metadata.annotations))))
         : ((has(object.metadata.labels) && ('kueue.x-k8s.io/workload' in object.metadata.labels)) ==
            (has(oldObject.metadata.labels) && ('kueue.x-k8s.io/workload' in oldObject.metadata.labels)) &&
-           object.metadata.?labels[?'kueue.x-k8s.io/workload'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/workload'].orValue('')))
-    message: "Label kueue.x-k8s.io/workload is reserved for Kueue controllers"
+           object.metadata.?labels[?'kueue.x-k8s.io/workload'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/workload'].orValue('') &&
+           (has(object.metadata.labels) && ('kueue.x-k8s.io/podset' in object.metadata.labels)) ==
+           (has(oldObject.metadata.labels) && ('kueue.x-k8s.io/podset' in oldObject.metadata.labels)) &&
+           object.metadata.?labels[?'kueue.x-k8s.io/podset'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/podset'].orValue('') &&
+           (has(object.metadata.labels) && ('kueue.x-k8s.io/cluster-queue-name' in object.metadata.labels)) ==
+           (has(oldObject.metadata.labels) && ('kueue.x-k8s.io/cluster-queue-name' in oldObject.metadata.labels)) &&
+           object.metadata.?labels[?'kueue.x-k8s.io/cluster-queue-name'].orValue('') == oldObject.metadata.?labels[?'kueue.x-k8s.io/cluster-queue-name'].orValue('') &&
+           (has(object.metadata.annotations) && ('kueue.x-k8s.io/workload' in object.metadata.annotations)) ==
+           (has(oldObject.metadata.annotations) && ('kueue.x-k8s.io/workload' in oldObject.metadata.annotations)) &&
+           object.metadata.?annotations[?'kueue.x-k8s.io/workload'].orValue('') == oldObject.metadata.?annotations[?'kueue.x-k8s.io/workload'].orValue('')))
+    message: "Kueue admission tracking metadata (kueue.x-k8s.io/workload, kueue.x-k8s.io/podset, kueue.x-k8s.io/cluster-queue-name) is reserved for Kueue controllers"
     reason: Forbidden
   - expression: >-
       !variables.nsKueueManaged ||
@@ -485,7 +487,13 @@ spec:
           !(has(c.securityContext) && has(c.securityContext.appArmorProfile) && has(c.securityContext.appArmorProfile.type) && c.securityContext.appArmorProfile.type == 'Unconfined') &&
           !(has(c.securityContext) && has(c.securityContext.seLinuxOptions)) &&
           !(has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.add) &&
-            size(c.securityContext.capabilities.add) > 0) &&
+            size(c.securityContext.capabilities.add) > 0
+            {{- if $devbox }}
+            && !(variables.isDevBoxPod &&
+                 has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+                 has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop.exists(d, d == 'ALL') &&
+                 c.securityContext.capabilities.add.all(cap, cap in ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'NET_BIND_SERVICE', 'SETGID', 'SETUID', 'SYS_CHROOT']))
+            {{- end }}) &&
           !(has(c.ports) && c.ports.exists(p, has(p.hostPort) && p.hostPort != 0))) &&
         (!has(object.spec.initContainers) ||
           object.spec.initContainers.all(ic,
@@ -524,12 +532,20 @@ spec:
         !(has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) && has(object.spec.securityContext.seccompProfile.type) && object.spec.securityContext.seccompProfile.type == 'Unconfined') &&
         !(has(object.spec.securityContext) && has(object.spec.securityContext.appArmorProfile) && has(object.spec.securityContext.appArmorProfile.type) && object.spec.securityContext.appArmorProfile.type == 'Unconfined') &&
         !(has(object.spec.securityContext) && has(object.spec.securityContext.seLinuxOptions)) &&
-        !(has(object.spec.securityContext) && has(object.spec.securityContext.sysctls) && size(object.spec.securityContext.sysctls) > 0) &&
+        !(has(object.spec.securityContext) && has(object.spec.securityContext.sysctls) && size(object.spec.securityContext.sysctls) > 0
+          {{- if $devbox }}
+          && !(variables.isDevBoxPod && object.spec.securityContext.sysctls.all(s, s.name == 'net.ipv4.ping_group_range'))
+          {{- end }}) &&
         (!has(object.spec.volumes) || object.spec.volumes.all(v,
           (has(v.emptyDir) || has(v.persistentVolumeClaim) || has(v.configMap) ||
            has(v.secret) || has(v.downwardAPI) || has(v.projected) || has(v.ephemeral)) &&
           (!has(v.persistentVolumeClaim) || !has(v.persistentVolumeClaim.claimName) ||
-           (!v.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !v.persistentVolumeClaim.claimName.endsWith('-docker'))) &&
+           (!v.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !v.persistentVolumeClaim.claimName.endsWith('-docker'))
+           {{- if $devbox }}
+           || (variables.isDevBoxPod &&
+               (v.persistentVolumeClaim.claimName == variables.devBoxOwnerName + '-rootdisk' ||
+                v.persistentVolumeClaim.claimName == variables.devBoxOwnerName + '-docker'))
+           {{- end }}) &&
           (!has(v.ephemeral) || !has(v.ephemeral.volumeClaimTemplate) || !has(v.ephemeral.volumeClaimTemplate.spec) || (
            (!has(v.ephemeral.volumeClaimTemplate.spec.dataSource) || !has(v.ephemeral.volumeClaimTemplate.spec.dataSource.kind) || v.ephemeral.volumeClaimTemplate.spec.dataSource.kind != 'PersistentVolumeClaim' || !has(v.ephemeral.volumeClaimTemplate.spec.dataSource.name) ||
             (!v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith('-rootdisk') && !v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith('-docker'))) &&
@@ -538,6 +554,9 @@ spec:
           (!has(v.emptyDir) || !has(v.emptyDir.medium) || v.emptyDir.medium != 'Memory' ||
            (has(dyn(v.emptyDir).sizeLimit) && quantity(string(dyn(v.emptyDir).sizeLimit)).isGreaterThan(quantity('0')))))))) &&
       (!variables.isCreate ||
+        {{- if $devbox }}
+        variables.isDevBoxPod ||
+        {{- end }}
         !has(object.spec.serviceAccountName) ||
         !(object.spec.serviceAccountName in ['ws-agent-view', 'ws-agent-runner']))
     message: "hostNetwork, hostPID, hostIPC, hostUsers=false, Unconfined seccomp/AppArmor, SELinux, sysctls, reserved managed PVCs/ServiceAccounts, non-allowlisted volume types, and emptyDir medium=Memory without a positive sizeLimit are forbidden in Workspace namespaces"
@@ -549,7 +568,11 @@ spec:
         (!(has(t.key) && t.key.startsWith('workspace.scclabs.dev/')) ||
          {{- if $kueueEnabled }}
          variables.isKueueController ||
-         (variables.isCreate && variables.hasKueueSuspendedParent) ||
+         {{-   if $webhookEnabled }}
+         (variables.isCreate && variables.hasKueueAdmitted) ||
+         {{-   else }}
+         variables.hasKueueAdmittedParent ||
+         {{-   end }}
          {{- end }}
          (!variables.isCreate && has(oldObject.spec.tolerations) && oldObject.spec.tolerations.exists(ot, ot == t))))) &&
       (!variables.isCreate || (
@@ -611,11 +634,18 @@ spec:
            {{- if $forbiddenCNICEL }}
            !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k in [{{ $forbiddenCNICEL }}])) &&
            {{- end }}
-           {{- if not $webhookEnabled }}
-           !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, k.startsWith('security.workspace.scclabs.dev/'))) &&
+           {{- if $webhookEnabled }}
+           !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
+             k.startsWith('security.workspace.scclabs.dev/') &&
+             !((variables.nsWebhookMutated && k in ['security.workspace.scclabs.dev/cni-granted', 'security.workspace.scclabs.dev/mig-granted', 'security.workspace.scclabs.dev/kueue-admitted']) ||
+               (variables.isVerifiedPlatformPod && k == 'security.workspace.scclabs.dev/trusted-workload')))) &&
+           {{- else }}
+           !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
+             k.startsWith('security.workspace.scclabs.dev/') &&
+             !(variables.isVerifiedPlatformPod && k == 'security.workspace.scclabs.dev/trusted-workload'))) &&
            {{- end }}
            (variables.isVerifiedPlatformPod || (
-             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class' && !variables.hasParentWorkloadOwner{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || (k.startsWith('security.workspace.scclabs.dev/'){{- if and $inference $webhookEnabled }} && !(variables.isInferenceEPPPod && variables.nsWebhookMutated && k == 'security.workspace.scclabs.dev/agent-kubeapi'){{- end }}){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
+             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class' && !variables.hasParentWorkloadOwner{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || (k.startsWith('security.workspace.scclabs.dev/'){{- if and (or $inference $devbox) $webhookEnabled }} && !(variables.nsWebhookMutated && k == 'security.workspace.scclabs.dev/agent-kubeapi' && ({{ if $inference }}variables.isInferenceEPPPod{{ end }}{{ if and $inference $devbox }} || {{ end }}{{ if $devbox }}variables.isDevBoxPod{{ end }})){{- end }}){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
              {{- if or $protectedMetaPrefixesCEL $inference }} &&
              !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, {{ if $inference }}(!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{ if $protectedMetaPrefixesCEL }} || {{ end }}{{ end }}{{ if $protectedMetaPrefixesCEL }}[{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{ end }}))
              {{- end }})) &&

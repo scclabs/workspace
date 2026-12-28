@@ -108,6 +108,7 @@ type workloadMutationContext struct {
 	cronMeta                *cronJobMetaState
 	nsInfo                  *admissionNamespaceInfo
 	trusted                 bool
+	devBoxHelperJob         bool
 	allowedController       bool
 	isKueueCaller           bool
 	protectedExistingMarker bool
@@ -136,6 +137,15 @@ type tenantPodValidateOpts struct {
 	// isAgentRunner is true when the admission caller is the namespace's managed
 	// ws-agent-runner ServiceAccount.
 	isAgentRunner bool
+	// devBoxOwnerName is set when the admission request is a Pod created by
+	// system:serviceaccount:devbox-system:* with a controller DevBox ownerRef,
+	// unlocking surgical per-DevBox allowances (own -rootdisk/-docker PVCs,
+	// PSS-baseline POSIX capabilities, safe ping_group_range sysctl, managed agent SA).
+	devBoxOwnerName string
+	// allowOverlayShmEmptyDir permits an unsized Memory emptyDir during pre-mutation
+	// validation on DevBox Pods carrying overlay.nri.scclabs.dev/shm-size-percent.*
+	// so backfillOverlayShmSizeLimits can populate a positive sizeLimit before final check.
+	allowOverlayShmEmptyDir bool
 	// allowedPriorityClasses optionally restricts tenant Pod PriorityClasses to a
 	// Workspace-configured subset of the four platform PriorityClasses.
 	allowedPriorityClasses []string
@@ -245,6 +255,21 @@ func decodeOldWorkloadEnvelope(
 	return oldEnv, oldTemplates, oldCronMeta, nil
 }
 
+func (m *WorkloadMutator) validateMultinodeRDMAIfRequired(
+	req admission.Request,
+	env *workloadEnvelope,
+	hasParent, anyRDMA bool,
+	cfg *platform.Config,
+) error {
+	if (hasParent && env.Kind != kindJobSet) || !anyRDMA || isTemplateOnlyKind(env.Kind) {
+		return nil
+	}
+	if req.Operation == admissionv1.Update && isServingWorkloadKind(env.Kind) && envReplicasZero(env.Spec) {
+		return nil
+	}
+	return validateMultinodeRDMAFromEnvelope(env, cfg, m.EnabledIntegrations)
+}
+
 func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (admission.Response, string) {
 	if req.SubResource == "scale" {
 		return m.handleScaleSubresource(ctx, req)
@@ -294,6 +319,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	trusted := isTrustedCallerForConfig(req.UserInfo.Username, m.TrustedSAPrefixes, cfg, m.EnabledIntegrations) ||
 		m.isVerifiedTrustedReplicaSet(ctx, nsName, req.UserInfo.Username, &env)
+	devBoxHelperJob := !trusted && isDevBoxHelperJob(&env, templates, req.UserInfo.Username, cfg, m.EnabledIntegrations)
 	allowedController := isAllowedControllerCaller(req.UserInfo.Username, nsName, m.IdentityNamespaces, cfg)
 	isKueueCaller := strings.HasPrefix(req.UserInfo.Username, "system:serviceaccount:kueue-system:")
 	agentRunner, agentOwnerPod := stampWorkloadAgentOwner(req, &env, cronMeta, nsName, trusted)
@@ -304,7 +330,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 	}
 
 	protectedExistingMarker, denyMsg, reason := m.validateIncomingWorkload(
-		req, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, allowedController, isKueueCaller, cfg,
+		req, &env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta, trusted, devBoxHelperJob, allowedController, isKueueCaller, cfg,
 	)
 	if denyMsg != "" {
 		return admission.Denied(denyMsg), reason
@@ -312,7 +338,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 
 	hasParent := hasParentWorkloadOwner(env.Metadata.OwnerReferences)
 	effectiveQueue, injectQueueDefaults, qErr := m.prepareTopLevelQueue(
-		req, &env, oldEnv, templates, cronMeta, oldCronMeta, nsInfo, hasParent, trusted, isKueueCaller, agentRunner, cfg,
+		req, &env, oldEnv, templates, cronMeta, oldCronMeta, nsInfo, hasParent, trusted || devBoxHelperJob, isKueueCaller, agentRunner, cfg,
 	)
 	if qErr != nil {
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonMaxExecTime)
@@ -339,6 +365,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		cronMeta:                cronMeta,
 		nsInfo:                  nsInfo,
 		trusted:                 trusted,
+		devBoxHelperJob:         devBoxHelperJob,
 		allowedController:       allowedController,
 		isKueueCaller:           isKueueCaller,
 		protectedExistingMarker: protectedExistingMarker,
@@ -357,13 +384,8 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Denied(err.Error()), denyReason(err, reasonSecurityGuard)
 	}
 
-	if (!hasParent || env.Kind == kindJobSet) && anyRDMA && !isTemplateOnlyKind(env.Kind) {
-		skipZeroServingUpdate := req.Operation == admissionv1.Update && isServingWorkloadKind(env.Kind) && envReplicasZero(env.Spec)
-		if !skipZeroServingUpdate {
-			if err := validateMultinodeRDMAFromEnvelope(&env, cfg, m.EnabledIntegrations); err != nil {
-				return admission.Denied(err.Error()), reasonRDMAPolicy
-			}
-		}
+	if err := m.validateMultinodeRDMAIfRequired(req, &env, hasParent, anyRDMA, cfg); err != nil {
+		return admission.Denied(err.Error()), reasonRDMAPolicy
 	}
 
 	if req.Operation == admissionv1.Create {
@@ -569,12 +591,33 @@ func extractCronJobMeta(specRaw json.RawMessage) *cronJobMetaState {
 	return state
 }
 
+func isDevBoxHelperJob(
+	env *workloadEnvelope,
+	templates []extractedTemplate,
+	username string,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) bool {
+	if !isDevBoxEnabled(cfg, enabledIntegrations) || !isDevBoxCaller(username) || env == nil || env.Kind != kindJob {
+		return false
+	}
+	if env.Metadata.Labels[labelWorkloadRole] == workloadRoleHelper {
+		return true
+	}
+	for i := range templates {
+		if templates[i].labels[labelWorkloadRole] == workloadRoleHelper {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *WorkloadMutator) validateIncomingWorkload(
 	req admission.Request,
 	env, oldEnv *workloadEnvelope,
 	templates, oldTemplates []extractedTemplate,
 	cronMeta, oldCronMeta *cronJobMetaState,
-	trusted, allowedController, isKueueCaller bool,
+	trusted, devBoxHelperJob, allowedController, isKueueCaller bool,
 	cfg *platform.Config,
 ) (protectedExistingMarker bool, denyMsg string, reason string) {
 	if trusted {
@@ -596,7 +639,7 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 	}
 	if req.Operation == admissionv1.Update && oldEnv != nil {
 		markerFound, err := validateProtectedTrustedOrHelperUpdate(
-			env, oldEnv, oldTemplates, oldCronMeta, allowedController, isKueueCaller, cfg, m.EnabledIntegrations,
+			env, oldEnv, oldTemplates, oldCronMeta, devBoxHelperJob, allowedController, isKueueCaller, cfg, m.EnabledIntegrations,
 		)
 		if err != nil {
 			return false, err.Error(), reasonSecurityGuard
@@ -649,11 +692,11 @@ func validateProtectedTrustedOrHelperUpdate(
 	env, oldEnv *workloadEnvelope,
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
-	allowedController, isKueueCaller bool,
+	devBoxHelperJob, allowedController, isKueueCaller bool,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) (bool, error) {
-	marker := findProtectedWorkloadMarker(oldEnv, oldTemplates, oldCronMeta, allowedController, cfg, enabledIntegrations)
+	marker := findProtectedWorkloadMarker(oldEnv, oldTemplates, oldCronMeta, devBoxHelperJob, allowedController, cfg, enabledIntegrations)
 	if marker == "" {
 		return false, nil
 	}
@@ -679,24 +722,40 @@ func validateProtectedTrustedOrHelperUpdate(
 	return true, nil
 }
 
+func findMetadataProtectedMarker(
+	labels, annotations map[string]string,
+	allowDevBoxHelper, inferGuard bool,
+	cfg *platform.Config,
+	enabledIntegrations map[string]bool,
+) string {
+	if annotations[naming.AnnotationTrustedWorkload] == valueTrue {
+		return naming.AnnotationTrustedWorkload
+	}
+	if helperKey, ok := helperRoleLabelKey(labels, cfg, enabledIntegrations); ok &&
+		(!allowDevBoxHelper || helperKey != labelWorkloadRole) {
+		return helperKey + "=" + workloadRoleHelper
+	}
+	if inferGuard && (hasPrefixKey(labels, inferenceMetadataPrefix) || hasPrefixKey(annotations, inferenceMetadataPrefix)) {
+		return inferenceMetadataPrefix + "*"
+	}
+	return ""
+}
+
 func findProtectedWorkloadMarker(
 	oldEnv *workloadEnvelope,
 	oldTemplates []extractedTemplate,
 	oldCronMeta *cronJobMetaState,
-	allowedController bool,
+	devBoxHelperJob, allowedController bool,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) string {
 	if oldEnv == nil {
 		return ""
 	}
-	if oldEnv.Metadata.Annotations[naming.AnnotationTrustedWorkload] == valueTrue {
-		return naming.AnnotationTrustedWorkload
-	}
-	if helperKey, ok := helperRoleLabelKey(oldEnv.Metadata.Labels, cfg, enabledIntegrations); ok {
-		return helperKey + "=" + workloadRoleHelper
-	}
 	inferGuard := !allowedController && isInferenceIntegrationEnabled(cfg, enabledIntegrations)
+	if m := findMetadataProtectedMarker(oldEnv.Metadata.Labels, oldEnv.Metadata.Annotations, devBoxHelperJob, inferGuard, cfg, enabledIntegrations); m != "" {
+		return m
+	}
 	kfGuard := !allowedController && isKubeflowEnabled(cfg, enabledIntegrations)
 	if ref := controllerOwnerRef(oldEnv.Metadata.OwnerReferences); ref != nil {
 		if inferGuard && strings.HasPrefix(ref.APIVersion, inferenceMetadataPrefix) {
@@ -706,39 +765,17 @@ func findProtectedWorkloadMarker(
 			return "controller ownerReference " + ref.APIVersion + "/" + ref.Kind
 		}
 	}
-	if inferGuard && (hasPrefixKey(oldEnv.Metadata.Labels, inferenceMetadataPrefix) || hasPrefixKey(oldEnv.Metadata.Annotations, inferenceMetadataPrefix)) {
-		return inferenceMetadataPrefix + "*"
-	}
 	if oldCronMeta != nil {
-		if oldCronMeta.annotations[naming.AnnotationTrustedWorkload] == valueTrue {
-			return naming.AnnotationTrustedWorkload
-		}
-		if helperKey, ok := helperRoleLabelKey(oldCronMeta.labels, cfg, enabledIntegrations); ok {
-			return helperKey + "=" + workloadRoleHelper
-		}
-		if inferGuard && (hasPrefixKey(oldCronMeta.labels, inferenceMetadataPrefix) || hasPrefixKey(oldCronMeta.annotations, inferenceMetadataPrefix)) {
-			return inferenceMetadataPrefix + "*"
+		if m := findMetadataProtectedMarker(oldCronMeta.labels, oldCronMeta.annotations, false, inferGuard, cfg, enabledIntegrations); m != "" {
+			return m
 		}
 	}
 	for i := range oldTemplates {
-		if oldTemplates[i].parentAnnotations[naming.AnnotationTrustedWorkload] == valueTrue {
-			return naming.AnnotationTrustedWorkload
+		if m := findMetadataProtectedMarker(oldTemplates[i].parentLabels, oldTemplates[i].parentAnnotations, false, inferGuard, cfg, enabledIntegrations); m != "" {
+			return m
 		}
-		if helperKey, ok := helperRoleLabelKey(oldTemplates[i].parentLabels, cfg, enabledIntegrations); ok {
-			return helperKey + "=" + workloadRoleHelper
-		}
-		if oldTemplates[i].annotations[naming.AnnotationTrustedWorkload] == valueTrue {
-			return naming.AnnotationTrustedWorkload
-		}
-		if helperKey, ok := helperRoleLabelKey(oldTemplates[i].labels, cfg, enabledIntegrations); ok {
-			return helperKey + "=" + workloadRoleHelper
-		}
-		if inferGuard &&
-			(hasPrefixKey(oldTemplates[i].parentLabels, inferenceMetadataPrefix) ||
-				hasPrefixKey(oldTemplates[i].parentAnnotations, inferenceMetadataPrefix) ||
-				hasPrefixKey(oldTemplates[i].labels, inferenceMetadataPrefix) ||
-				hasPrefixKey(oldTemplates[i].annotations, inferenceMetadataPrefix)) {
-			return inferenceMetadataPrefix + "*"
+		if m := findMetadataProtectedMarker(oldTemplates[i].labels, oldTemplates[i].annotations, devBoxHelperJob, inferGuard, cfg, enabledIntegrations); m != "" {
+			return m
 		}
 	}
 	return ""
@@ -1557,32 +1594,31 @@ func collectKueueProtectedLabelsEnv(
 	cronMeta *cronJobMetaState,
 ) map[string]string {
 	var out map[string]string
-	record := func(scope string, m map[string]string) {
-		if len(m) == 0 {
-			return
+	record := func(scope string, labels, annotations map[string]string) {
+		for _, k := range []string{labelKueueManaged, labelKueueWorkload, labelKueuePodSet, labelKueueClusterQueueName} {
+			if v, ok := labels[k]; ok {
+				if out == nil {
+					out = make(map[string]string, 2)
+				}
+				out[scope+":"+k] = v
+			}
 		}
-		if v, ok := m[labelKueueManaged]; ok {
+		if v, ok := annotations[labelKueueWorkload]; ok {
 			if out == nil {
 				out = make(map[string]string, 2)
 			}
-			out[scope+":"+labelKueueManaged] = v
-		}
-		if v, ok := m[labelKueueWorkload]; ok {
-			if out == nil {
-				out = make(map[string]string, 2)
-			}
-			out[scope+":"+labelKueueWorkload] = v
+			out[scope+":ann:"+labelKueueWorkload] = v
 		}
 	}
-	record("top", env.Metadata.Labels)
+	record("top", env.Metadata.Labels, env.Metadata.Annotations)
 	if cronMeta != nil {
-		record("spec.jobTemplate", cronMeta.labels)
+		record("spec.jobTemplate", cronMeta.labels, cronMeta.annotations)
 	}
 	for i := range templates {
 		if templates[i].parentMetaPath != "" {
-			record(templates[i].parentMetaPath, templates[i].parentLabels)
+			record(templates[i].parentMetaPath, templates[i].parentLabels, templates[i].parentAnnotations)
 		}
-		record(templates[i].path, templates[i].labels)
+		record(templates[i].path, templates[i].labels, templates[i].annotations)
 	}
 	if env.Kind == kindTrainJob && bytes.Contains(env.Spec, []byte(labelKueuePrefix)) {
 		var spec struct {
@@ -1592,7 +1628,7 @@ func collectKueueProtectedLabelsEnv(
 		}
 		if err := json.Unmarshal(env.Spec, &spec); err == nil {
 			for i := range spec.PodTemplateOverrides {
-				record("override["+strconv.Itoa(i)+"]", spec.PodTemplateOverrides[i].Metadata.Labels)
+				record("override["+strconv.Itoa(i)+"]", spec.PodTemplateOverrides[i].Metadata.Labels, spec.PodTemplateOverrides[i].Metadata.Annotations)
 			}
 		}
 	}
@@ -1751,9 +1787,36 @@ func isProtectedKey(kind, key string, cfg *platform.Config, enabledIntegrations 
 	return true
 }
 
+func rejectDevBoxHelperJobForbiddenMetadata(labels, annotations map[string]string, cfg *platform.Config) error {
+	for k := range labels {
+		if k == naming.LabelWorkloadRole || isCNIOrCoreProtectedPrefix(k, cfg) ||
+			isGatewayProtectedKey(k, cfg) || matchesConfiguredProtectedPrefixes(k, cfg) {
+			return fmt.Errorf("label %q is reserved for platform controllers", k)
+		}
+	}
+	for k := range annotations {
+		if isCNIOrCoreProtectedPrefix(k, cfg) ||
+			isGatewayProtectedKey(k, cfg) || matchesConfiguredProtectedPrefixes(k, cfg) {
+			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
+		}
+	}
+	return nil
+}
+
 func (m *WorkloadMutator) applyWorkloadInstanceType(ctx context.Context, wctx *workloadMutationContext) (bool, bool, error) {
 	topLabels := wctx.env.Metadata.Labels
 	topAnns := wctx.env.Metadata.Annotations
+	if wctx.devBoxHelperJob {
+		if err := rejectDevBoxHelperJobForbiddenMetadata(topLabels, topAnns, wctx.cfg); err != nil {
+			return false, false, err
+		}
+		for i := range wctx.templates {
+			if err := rejectDevBoxHelperJobForbiddenMetadata(wctx.templates[i].labels, wctx.templates[i].annotations, wctx.cfg); err != nil {
+				return false, false, err
+			}
+		}
+		return false, false, nil
+	}
 	if helperKey, ok := helperRoleLabelKey(topLabels, wctx.cfg, m.EnabledIntegrations); ok {
 		if !wctx.trusted && !isPreservedProtected(wctx.valOpts.preservedProtected, "", "labels", helperKey, workloadRoleHelper) {
 			return false, false, fmt.Errorf("label %s=%s is reserved for platform controllers", helperKey, workloadRoleHelper)
@@ -2258,7 +2321,7 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	saName := strings.TrimSpace(ps.ServiceAccountName)
 	legacySA := strings.TrimSpace(ps.DeprecatedServiceAccount)
 	for _, candidateSA := range []string{saName, legacySA} {
-		if naming.IsManagedAgentSAName(candidateSA) {
+		if naming.IsManagedAgentSAName(candidateSA) && opts.devBoxOwnerName == "" {
 			return fmt.Errorf("spec.serviceAccountName %q is reserved for trusted platform controllers", candidateSA)
 		}
 		if opts.isAgentRunner && candidateSA != "" && candidateSA != "default" {
@@ -2282,10 +2345,10 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	if err := validateTenantTolerations(ps.Tolerations, opts); err != nil {
 		return err
 	}
-	if err := validateTenantPodSecurityContext(ps.SecurityContext); err != nil {
+	if err := validateTenantPodSecurityContextWithOpts(ps.SecurityContext, opts.devBoxOwnerName != ""); err != nil {
 		return err
 	}
-	if err := validateTenantVolumesWithOpts(ps.Volumes, opts.isAgentRunner); err != nil {
+	if err := validateTenantVolumesForOpts(ps.Volumes, opts); err != nil {
 		return err
 	}
 	for i := range ps.InitContainers {
@@ -2294,7 +2357,7 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 		}
 	}
 	for i := range ps.Containers {
-		if err := validateTenantContainer(&ps.Containers[i], cfg); err != nil {
+		if err := validateTenantContainerWithOpts(&ps.Containers[i], cfg, opts.devBoxOwnerName != ""); err != nil {
 			return err
 		}
 	}
@@ -2320,6 +2383,39 @@ func validateTenantPriorityClassWithAllowed(name string, kueueEnabled bool, work
 	return nil
 }
 
+func tolerationMatchesAllowed(tol, allowed corev1.Toleration) bool {
+	if tol.Key != allowed.Key || tol.Value != allowed.Value || tol.Effect != allowed.Effect {
+		return false
+	}
+	opA := tol.Operator
+	if opA == "" {
+		opA = corev1.TolerationOpEqual
+	}
+	opB := allowed.Operator
+	if opB == "" {
+		opB = corev1.TolerationOpEqual
+	}
+	if opA != opB {
+		return false
+	}
+	if tol.TolerationSeconds == nil && allowed.TolerationSeconds == nil {
+		return true
+	}
+	if tol.TolerationSeconds == nil || allowed.TolerationSeconds == nil {
+		return false
+	}
+	return *tol.TolerationSeconds == *allowed.TolerationSeconds
+}
+
+func tolerationSliceContains(allowed []corev1.Toleration, tol corev1.Toleration) bool {
+	for i := range allowed {
+		if tolerationMatchesAllowed(tol, allowed[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateTenantTolerations(tolerations []corev1.Toleration, opts tenantPodValidateOpts) error {
 	for i := range tolerations {
 		tol := &tolerations[i]
@@ -2330,7 +2426,7 @@ func validateTenantTolerations(tolerations []corev1.Toleration, opts tenantPodVa
 			return fmt.Errorf("toleration for %q is forbidden in Workspace namespaces", tol.Key)
 		}
 		if strings.HasPrefix(tol.Key, "workspace.scclabs.dev/") &&
-			!opts.allowPoolTolerations && !slices.Contains(opts.existingPoolTols, *tol) {
+			!opts.allowPoolTolerations && !tolerationSliceContains(opts.existingPoolTols, *tol) {
 			return fmt.Errorf("toleration for %q is platform-managed and forbidden in Workspace namespaces", tol.Key)
 		}
 	}
@@ -2418,16 +2514,27 @@ func validateTenantVolumes(volumes []corev1.Volume) error {
 }
 
 func validateTenantVolumesWithOpts(volumes []corev1.Volume, isAgentRunner bool) error {
+	return validateTenantVolumesForOpts(volumes, tenantPodValidateOpts{isAgentRunner: isAgentRunner})
+}
+
+func validateTenantVolumesForOpts(volumes []corev1.Volume, opts tenantPodValidateOpts) error {
 	for i := range volumes {
 		v := &volumes[i]
 		if !isAllowedVolume(v) {
 			return fmt.Errorf("volume %q uses a forbidden volume source in Workspace namespaces", v.Name)
 		}
-		if v.PersistentVolumeClaim != nil && isReservedTenantPVCName(strings.TrimSpace(v.PersistentVolumeClaim.ClaimName)) {
-			return fmt.Errorf("volume %q: mounting reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, v.PersistentVolumeClaim.ClaimName)
+		if v.PersistentVolumeClaim != nil {
+			claimName := strings.TrimSpace(v.PersistentVolumeClaim.ClaimName)
+			if isReservedTenantPVCName(claimName) {
+				isOwnDevBoxPVC := opts.devBoxOwnerName != "" &&
+					(claimName == opts.devBoxOwnerName+"-rootdisk" || claimName == opts.devBoxOwnerName+"-docker")
+				if !isOwnDevBoxPVC {
+					return fmt.Errorf("volume %q: mounting reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, v.PersistentVolumeClaim.ClaimName)
+				}
+			}
 		}
 		if v.Ephemeral != nil {
-			if isAgentRunner {
+			if opts.isAgentRunner {
 				return fmt.Errorf("volume %q: ws-agent-runner workloads cannot use generic ephemeral PVC volumes", v.Name)
 			}
 			if v.Ephemeral.VolumeClaimTemplate != nil {
@@ -2442,7 +2549,7 @@ func validateTenantVolumesWithOpts(volumes []corev1.Volume, isAgentRunner bool) 
 				}
 			}
 		}
-		if isAgentRunner && v.Projected != nil {
+		if opts.isAgentRunner && v.Projected != nil {
 			for j := range v.Projected.Sources {
 				if v.Projected.Sources[j].ServiceAccountToken != nil {
 					return fmt.Errorf("volume %q: ws-agent-runner workloads cannot mount projected serviceAccountToken volumes", v.Name)
@@ -2451,7 +2558,9 @@ func validateTenantVolumesWithOpts(volumes []corev1.Volume, isAgentRunner bool) 
 		}
 		if v.EmptyDir != nil && v.EmptyDir.Medium == corev1.StorageMediumMemory {
 			if v.EmptyDir.SizeLimit == nil || v.EmptyDir.SizeLimit.Sign() <= 0 {
-				return fmt.Errorf("volume %q: emptyDir with medium=Memory must specify a positive sizeLimit", v.Name)
+				if !opts.allowOverlayShmEmptyDir || v.EmptyDir.SizeLimit != nil {
+					return fmt.Errorf("volume %q: emptyDir with medium=Memory must specify a positive sizeLimit", v.Name)
+				}
 			}
 		}
 	}
@@ -2632,6 +2741,10 @@ func validateTenantEphemeralContainers(containers []corev1.EphemeralContainer, c
 }
 
 func validateTenantPodSecurityContext(psc *corev1.PodSecurityContext) error {
+	return validateTenantPodSecurityContextWithOpts(psc, false)
+}
+
+func validateTenantPodSecurityContextWithOpts(psc *corev1.PodSecurityContext, allowDevBoxPingSysctl bool) error {
 	if psc == nil {
 		return nil
 	}
@@ -2645,7 +2758,14 @@ func validateTenantPodSecurityContext(psc *corev1.PodSecurityContext) error {
 		return fmt.Errorf("pod seLinuxOptions is forbidden in Workspace namespaces")
 	}
 	if len(psc.Sysctls) > 0 {
-		return fmt.Errorf("pod sysctls are forbidden in Workspace namespaces")
+		if !allowDevBoxPingSysctl {
+			return fmt.Errorf("pod sysctls are forbidden in Workspace namespaces")
+		}
+		for i := range psc.Sysctls {
+			if psc.Sysctls[i].Name != "net.ipv4.ping_group_range" {
+				return fmt.Errorf("pod sysctl %q is forbidden in Workspace namespaces", psc.Sysctls[i].Name)
+			}
+		}
 	}
 	return nil
 }
@@ -2673,6 +2793,10 @@ func isAllowedVolume(v *corev1.Volume) bool {
 }
 
 func validateTenantContainer(c *corev1.Container, cfg *platform.Config) error {
+	return validateTenantContainerWithOpts(c, cfg, false)
+}
+
+func validateTenantContainerWithOpts(c *corev1.Container, cfg *platform.Config, allowDevBoxPOSIXCaps bool) error {
 	for i := range c.Ports {
 		if c.Ports[i].HostPort != 0 {
 			return fmt.Errorf("container %q: hostPort is forbidden in Workspace namespaces", c.Name)
@@ -2711,6 +2835,19 @@ func validateTenantContainer(c *corev1.Container, cfg *platform.Config) error {
 		return fmt.Errorf("container %q: seLinuxOptions is forbidden in Workspace namespaces", c.Name)
 	}
 	if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
+		if allowDevBoxPOSIXCaps &&
+			sc.AllowPrivilegeEscalation != nil && !*sc.AllowPrivilegeEscalation &&
+			slices.Contains(sc.Capabilities.Drop, "ALL") {
+			for _, capName := range sc.Capabilities.Add {
+				if !isAllowedDevBoxPOSIXCapability(capName) {
+					return fmt.Errorf(
+						"container %q: adding capability %q is forbidden under PSA baseline; RDMA memlock is provided via node RLIMIT_MEMLOCK",
+						c.Name, capName,
+					)
+				}
+			}
+			return nil
+		}
 		return fmt.Errorf(
 			"container %q: adding capability %q is forbidden under PSA baseline; RDMA memlock is provided via node RLIMIT_MEMLOCK",
 			c.Name, sc.Capabilities.Add[0],

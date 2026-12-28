@@ -50,7 +50,6 @@ admissionPolicy:
   reservedSecretPrefixes:
     - devbox-commit-
   trustedServiceAccountPrefixes:
-    - "system:serviceaccount:devbox-system:"
     - "system:serviceaccount:imgbuild-system:"
     - "system:serviceaccount:observability:"
   cniStatusServiceAccounts:

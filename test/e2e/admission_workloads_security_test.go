@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
 	workspacev1alpha1 "github.com/scclabs/workspace/api/v1alpha1"
@@ -719,23 +720,84 @@ var _ = Describe("Admission Webhooks, Workload Adapters & Zero-Trust VAPs", func
 			Expect(err).NotTo(HaveOccurred(), "HTTPRoute targeting shared gateway https listener with scoped hostname must be allowed")
 		}
 
-		By("9. Enforcing DevBox image policy when DevBox CRD is installed")
-		if env.Capabilities.HasDevBox && env.Capabilities.ForbidLatestTag {
-			badDevBox := &unstructured.Unstructured{
+		By("9. Enforcing Pod-level DevBox image & security policy and universal kueue-workload-policy")
+		if env.Capabilities.HasDevBox {
+			devboxCtrlKube, _, impErr := env.ImpersonateClients("system:serviceaccount:devbox-system:devbox-controller-manager")
+			Expect(impErr).NotTo(HaveOccurred())
+			devBoxOwnerRef := []metav1.OwnerReference{{
+				APIVersion: "devbox.scclabs.dev/v1alpha1",
+				Kind:       "DevBox",
+				Name:       "e2e-bad-devbox",
+				UID:        types.UID("e2e-uid-bad-devbox"),
+				Controller: new(true),
+			}}
+			if env.Capabilities.ForbidLatestTag {
+				badImgDevBoxPod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "e2e-bad-devbox-img",
+						Namespace:       optionalWS,
+						OwnerReferences: devBoxOwnerRef,
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "devbox", Image: "evil.invalid/devbox:latest"}},
+					},
+				}
+				_, err = devboxCtrlKube.CoreV1().Pods(optionalWS).Create(ctx, badImgDevBoxPod, dryRun)
+				Expect(err).To(HaveOccurred(), "DevBox Pod with disallowed registry/:latest must be denied even when created by devbox-system")
+			}
+			badHostNetDevBoxPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "e2e-bad-devbox-hostnet",
+					Namespace:       optionalWS,
+					OwnerReferences: devBoxOwnerRef,
+				},
+				Spec: corev1.PodSpec{
+					HostNetwork: true,
+					Containers:  []corev1.Container{{Name: "devbox", Image: env.SafeImage()}},
+				},
+			}
+			_, err = devboxCtrlKube.CoreV1().Pods(optionalWS).Create(ctx, badHostNetDevBoxPod, dryRun)
+			Expect(err).To(HaveOccurred(), "DevBox Pod with hostNetwork=true must be denied even when created by devbox-system")
+		}
+		if env.Capabilities.HasKueue {
+			gvrKueueWorkload := schema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads"}
+			badFutureWL := &unstructured.Unstructured{
 				Object: map[string]any{
-					"apiVersion": "devbox.scclabs.dev/v1alpha1",
-					"kind":       "DevBox",
+					"apiVersion": "kueue.x-k8s.io/v1beta2",
+					"kind":       "Workload",
 					"metadata": map[string]any{
-						"name":      "e2e-bad-devbox",
+						"name":      "e2e-future-crd-vip-tol",
 						"namespace": optionalWS,
+						"ownerReferences": []any{map[string]any{
+							"apiVersion": "future.ai.example.io/v1alpha1",
+							"kind":       "FutureAIJob",
+							"name":       "e2e-future-run",
+							"uid":        "e2e-uid-future-run",
+							"controller": true,
+						}},
 					},
 					"spec": map[string]any{
-						"image": "evil.invalid/devbox:latest",
+						"queueName": "ondemand",
+						"podSets": []any{map[string]any{
+							"name":  "worker",
+							"count": 1,
+							"template": map[string]any{
+								"spec": map[string]any{
+									"tolerations": []any{map[string]any{
+										"key":      "workspace.scclabs.dev/pool",
+										"operator": "Equal",
+										"value":    "vip",
+										"effect":   "NoSchedule",
+									}},
+									"containers": []any{map[string]any{"name": "worker", "image": env.SafeImage()}},
+								},
+							},
+						}},
 					},
 				},
 			}
-			_, err = env.Dynamic.Resource(gvrDevBox).Namespace(optionalWS).Create(ctx, badDevBox, dryRun)
-			Expect(err).To(HaveOccurred(), "DevBox with disallowed registry/:latest must be denied")
+			_, err = env.Dynamic.Resource(gvrKueueWorkload).Namespace(optionalWS).Create(ctx, badFutureWL, dryRun)
+			Expect(apierrors.IsForbidden(err)).To(BeTrue(), "Kueue Workload for unknown future CRD smuggling VIP pool toleration must be denied by kueue-workload-policy: %v", err)
 		}
 
 		By("10. Deep review security regressions (#99/#100): CNI IPAM Pod UPDATE, -rootdisk PVC cloning, protected Pod lock, queue/inference spoofing, InferenceDeployment RBAC")
@@ -761,8 +823,27 @@ var _ = Describe("Admission Webhooks, Workload Adapters & Zero-Trust VAPs", func
 			[]byte(`{"metadata":{"annotations":{"cni.projectcalico.org/ipAddrs":"[\"10.0.0.99\"]"}}}`), metav1.PatchOptions{})
 		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "Pod UPDATE injecting cni.projectcalico.org/ipAddrs must be denied: %v", err)
 
-		// C-01: Protected DevBox Pod created by trusted controller cannot be mutated in-place or given ephemeralContainers by non-trusted callers.
+		// C-01: Protected DevBox Pod created by devbox-system (owned by a real DevBox CR) cannot be mutated in-place or given ephemeralContainers by non-trusted callers.
 		if env.Capabilities.HasDevBox {
+			parentBox, boxErr := env.Dynamic.Resource(gvrDevBox).Namespace(optionalWS).Create(ctx, &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "devbox.scclabs.dev/v1alpha1",
+					"kind":       "DevBox",
+					"metadata": map[string]any{
+						"name":      "e2e-prot-devbox",
+						"namespace": optionalWS,
+					},
+					"spec": map[string]any{
+						"image":        env.SafeImage(),
+						"desiredState": "Stopped",
+					},
+				},
+			}, metav1.CreateOptions{})
+			Expect(boxErr).NotTo(HaveOccurred(), "creating backing Stopped DevBox CR for C-01 Pod ownership must succeed")
+			DeferCleanup(func() {
+				_ = env.Dynamic.Resource(gvrDevBox).Namespace(optionalWS).Delete(context.Background(), parentBox.GetName(), metav1.DeleteOptions{})
+			})
+
 			devboxCtrlKube, _, impErr := env.ImpersonateClients("system:serviceaccount:devbox-system:devbox-controller-manager")
 			Expect(impErr).NotTo(HaveOccurred())
 			protPod, protErr := devboxCtrlKube.CoreV1().Pods(optionalWS).Create(ctx, &corev1.Pod{
@@ -771,8 +852,15 @@ var _ = Describe("Admission Webhooks, Workload Adapters & Zero-Trust VAPs", func
 					Namespace: optionalWS,
 					Labels: map[string]string{
 						"app.kubernetes.io/managed-by": "devbox",
-						"devbox.scclabs.dev/name":      "e2e-prot-devbox",
+						"devbox.scclabs.dev/name":      parentBox.GetName(),
 					},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "devbox.scclabs.dev/v1alpha1",
+						Kind:       "DevBox",
+						Name:       parentBox.GetName(),
+						UID:        parentBox.GetUID(),
+						Controller: new(true),
+					}},
 				},
 				Spec: corev1.PodSpec{
 					TerminationGracePeriodSeconds: new(int64(1)),
@@ -780,7 +868,7 @@ var _ = Describe("Admission Webhooks, Workload Adapters & Zero-Trust VAPs", func
 					Containers:                    []corev1.Container{{Name: "devbox", Image: env.SafeImage(), Command: []string{"sh", "-c", "sleep 60"}}},
 				},
 			}, metav1.CreateOptions{})
-			Expect(protErr).NotTo(HaveOccurred(), "trusted devbox controller creating protected Pod must succeed")
+			Expect(protErr).NotTo(HaveOccurred(), "devbox controller creating DevBox-owned Pod must succeed")
 			DeferCleanup(func() {
 				_ = env.Kube.CoreV1().Pods(optionalWS).Delete(context.Background(), protPod.Name, metav1.DeleteOptions{})
 			})

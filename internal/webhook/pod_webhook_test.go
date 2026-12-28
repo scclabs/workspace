@@ -499,10 +499,12 @@ func TestPodMutatorEnforcesInstanceTypeAndAuthoritativeOverwrite(t *testing.T) {
 		t.Fatalf("expected job-controller helper pod allowed with no patches, got allowed=%v patches=%v",
 			respJobHelper.Allowed, respJobHelper.Patches)
 	}
+	// Trusted platform controller (workspace-system) creating a helper pod is allowed with no patches;
+	// devbox-system is no longer globally trusted on standalone pods.
 	respHelper := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Namespace: "team-a",
-			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:devbox-system:controller"},
+			UserInfo:  authnv1.UserInfo{Username: "system:serviceaccount:workspace-system:controller"},
 			Object:    runtime.RawExtension{Raw: rawHelper},
 		},
 	})
@@ -696,11 +698,13 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 	distJob := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "dist-job", Namespace: "ext-ai",
+			UID:    types.UID("uid-dist-job"),
 			Labels: map[string]string{naming.LabelNetworkRDMA: "true"},
 		},
 		Spec: batchv1.JobSpec{Parallelism: &par2, Completions: &comp2},
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA, distJob).Build()
+	distJobWL := newTestKueueWorkload("ext-ai", "job-dist-job-1", naming.OndemandQueueName, distJob.UID, true)
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itFullRDMA, distJob, distJobWL).Build()
 	m := &PodMutator{Client: c, Decoder: admission.NewDecoder(s), KueueEnabled: true}
 
 	// Native GPU pod without instance-type: allowed, gets runtimeClassName=nvidia, GPU toleration, default queue.
@@ -867,6 +871,7 @@ func TestPodMutatorOptionalInstanceType(t *testing.T) {
 		APIVersion: "batch/v1",
 		Kind:       "Job",
 		Name:       "dist-job",
+		UID:        distJob.UID,
 		Controller: &isCtrl,
 	}}
 	fullRDMA.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("120")
@@ -1747,8 +1752,9 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 	//    gets queue-class=Spot and kp-spot-opportunistic WITHOUT injecting kueue.x-k8s.io/queue-name,
 	//    and rejects high-priority classes smuggled via parent runtime templates.
 	isCtrl := true
-	parentJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "train-node-0", Namespace: "tidal-ns"}}
-	cWithJob := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, wsSpot, itCPU, cfgCM, parentJob).Build()
+	parentJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "train-node-0", Namespace: "tidal-ns", UID: types.UID("uid-train-node-0")}}
+	parentJobWL := newTestKueueWorkload("tidal-ns", "job-train-node-0-1", naming.SpotQueueName, parentJob.UID, true)
+	cWithJob := fake.NewClientBuilder().WithScheme(s).WithObjects(nsSpot, wsSpot, itCPU, cfgCM, parentJob, parentJobWL).Build()
 	mWithJob := &PodMutator{
 		Client:       cWithJob,
 		Decoder:      admission.NewDecoder(s),
@@ -1761,7 +1767,7 @@ func TestPodMutatorSpotQueueAlignmentAndStandaloneNamespace(t *testing.T) {
 			Namespace: "tidal-ns",
 			Labels:    map[string]string{labelKueueLocalQueueName: naming.SpotQueueName},
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "batch/v1", Kind: "Job", Name: "train-node-0", Controller: &isCtrl,
+				APIVersion: "batch/v1", Kind: "Job", Name: "train-node-0", UID: parentJob.UID, Controller: &isCtrl,
 			}},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "ubuntu"}}},
@@ -2609,9 +2615,18 @@ func TestPodMutatorStripsDevBoxNRIAnnotations(t *testing.T) {
 		}
 	}
 
-	// Trusted devbox-system controller preserves docker.nri and resview.nri annotations.
-	devboxRaw, _ := json.Marshal(makePod("devbox-nri"))
-	respTrusted := m.Handle(context.Background(), admission.Request{
+	// DevBox-owned Pod from devbox-system preserves docker.nri and resview.nri annotations,
+	// whereas a standalone (non-DevBox-owned) Pod from devbox-system has them stripped.
+	devboxPod := makePod("devbox-nri")
+	devboxPod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "devbox.scclabs.dev/v1alpha1",
+		Kind:       kindDevBox,
+		Name:       "devbox-nri",
+		UID:        types.UID("uid-devbox-nri"),
+		Controller: new(true),
+	}}
+	devboxRaw, _ := json.Marshal(devboxPod)
+	respDevBox := m.Handle(context.Background(), admission.Request{
 		AdmissionRequest: admissionv1.AdmissionRequest{
 			Operation: admissionv1.Create,
 			Namespace: "team-nri",
@@ -2619,12 +2634,12 @@ func TestPodMutatorStripsDevBoxNRIAnnotations(t *testing.T) {
 			Object:    runtime.RawExtension{Raw: devboxRaw},
 		},
 	})
-	if !respTrusted.Allowed {
-		t.Fatalf("expected trusted devbox-system Pod allowed, got %+v", respTrusted.Result)
+	if !respDevBox.Allowed {
+		t.Fatalf("expected DevBox-owned devbox-system Pod allowed, got %+v", respDevBox.Result)
 	}
-	for _, p := range respTrusted.Patches {
+	for _, p := range respDevBox.Patches {
 		if strings.Contains(p.Path, "docker.nri") || strings.Contains(p.Path, "resview.nri") {
-			t.Errorf("trusted devbox-system NRI annotations must not be stripped, got patch %+v", p)
+			t.Errorf("DevBox-owned devbox-system NRI annotations must not be stripped, got patch %+v", p)
 		}
 	}
 }

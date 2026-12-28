@@ -1,5 +1,6 @@
 {{- if and (eq (include "workspace.webhookDedicated" .) "true") (eq (include "workspace.webhookEnabled" .) "true") }}
 {{- $csiMasks := eq (include "workspace.hasCSIConfigMasks" .) "true" }}
+{{- $kueue := eq (include "workspace.kueueEnabled" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
@@ -155,6 +156,17 @@ rules:
   - extensions.agents.x-k8s.io
   resources:
   - sandboxtemplates
+  verbs:
+  - get
+  - list
+  - watch
+{{- end }}
+{{- if $kueue }}
+- apiGroups:
+  - kueue.x-k8s.io
+  resources:
+  - resourceflavors
+  - workloads
   verbs:
   - get
   - list

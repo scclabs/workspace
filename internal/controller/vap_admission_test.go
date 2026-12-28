@@ -134,26 +134,26 @@ func tenantHardenedPod(pod *corev1.Pod) *corev1.Pod {
 	return hardened
 }
 
-func minimalDevBoxCRD() *unstructured.Unstructured {
+func minimalKueueWorkloadCRD() *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "apiextensions.k8s.io/v1",
 			"kind":       "CustomResourceDefinition",
 			"metadata": map[string]any{
-				"name": "devboxes.devbox.scclabs.dev",
+				"name": "workloads.kueue.x-k8s.io",
 			},
 			"spec": map[string]any{
-				"group": "devbox.scclabs.dev",
+				"group": "kueue.x-k8s.io",
 				"names": map[string]any{
-					"kind":     "DevBox",
-					"listKind": "DevBoxList",
-					"plural":   "devboxes",
-					"singular": "devbox",
+					"kind":     "Workload",
+					"listKind": "WorkloadList",
+					"plural":   "workloads",
+					"singular": "workload",
 				},
 				"scope": "Namespaced",
 				"versions": []any{
 					map[string]any{
-						"name":    "v1alpha1",
+						"name":    "v1beta2",
 						"served":  true,
 						"storage": true,
 						"schema": map[string]any{
@@ -212,9 +212,10 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 
 	var (
 		createdObjs  []*unstructured.Unstructured
-		devboxCRD    *unstructured.Unstructured
+		workloadCRD  *unstructured.Unstructured
 		httpRouteCRD *unstructured.Unstructured
 		tenantCli    client.Client
+		platformCli  client.Client
 		devboxCli    client.Client
 		kueueCli     client.Client
 		gcCli        client.Client
@@ -233,11 +234,11 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		)
 		Expect(vaps).NotTo(BeEmpty())
 
-		// Install minimal DevBox and HTTPRoute CRDs so devbox-policy, devbox-hardening-policy,
+		// Install minimal Kueue Workload and HTTPRoute CRDs so kueue-workload-policy
 		// and httproute-policy execute live.
-		devboxCRD = minimalDevBoxCRD()
+		workloadCRD = minimalKueueWorkloadCRD()
 		httpRouteCRD = minimalHTTPRouteCRD()
-		for _, crd := range []*unstructured.Unstructured{devboxCRD, httpRouteCRD} {
+		for _, crd := range []*unstructured.Unstructured{workloadCRD, httpRouteCRD} {
 			Eventually(func() error {
 				err := k8sClient.Create(ctx, crd.DeepCopy())
 				if apierrors.IsAlreadyExists(err) {
@@ -251,17 +252,17 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
 		}
 		DeferCleanup(func() {
-			for _, crd := range []*unstructured.Unstructured{httpRouteCRD, devboxCRD} {
+			for _, crd := range []*unstructured.Unstructured{httpRouteCRD, workloadCRD} {
 				if crd != nil {
 					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, crd))
 				}
 			}
 		})
 
-		// Wait until API server serves devbox.scclabs.dev/v1alpha1 and gateway.networking.k8s.io/v1.
+		// Wait until API server serves kueue.x-k8s.io/v1beta2 and gateway.networking.k8s.io/v1.
 		Eventually(func() error {
 			list := &unstructured.UnstructuredList{}
-			list.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBoxList"})
+			list.SetGroupVersionKind(schema.GroupVersionKind{Group: "kueue.x-k8s.io", Version: "v1beta2", Kind: "WorkloadList"})
 			if err := k8sClient.List(ctx, list); err != nil {
 				return err
 			}
@@ -309,6 +310,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
 
 		tenantCli = clientAsUser("system:serviceaccount:workspace-accounts:wsa-vap-alice")
+		platformCli = clientAsUser("system:serviceaccount:workspace-system:vaptest-workspace-controller-manager")
 		devboxCli = clientAsUser("system:serviceaccount:devbox-system:controller")
 		kueueCli = clientAsUser("system:serviceaccount:kueue-system:controller")
 		gcCli = clientAsUser("system:serviceaccount:kube-system:generic-garbage-collector")
@@ -346,7 +348,9 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 	})
 
 	It("enforces PSA baseline and rejects IPC_LOCK while allowing latest unprivileged DevBox Pods", func() {
-		// Latest overlay-nri DevBox Pod (RuntimeDefault, safe ping_group_range sysctl, 9 baseline caps) passes PSA baseline.
+		// Latest overlay-nri DevBox Pod (RuntimeDefault, safe ping_group_range sysctl, 9 baseline caps,
+		// own demo-rootdisk/demo-docker/demo-hostkey volumes) passes PSA baseline and Pod-level VAPs
+		// WITHOUT devbox-system being in trustedServiceAccountPrefixes.
 		devboxPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "devbox-baseline-ok", Namespace: testWS,
@@ -354,6 +358,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 					naming.LabelManagedBy:       "devbox",
 					"devbox.scclabs.dev/devbox": "demo",
 					"kueue.x-k8s.io/queue-name": "ondemand",
+					"kueue.x-k8s.io/managed":    "true",
 					naming.LabelInstanceType:    "cpu-4c16g",
 				},
 				Annotations: map[string]string{
@@ -361,8 +366,16 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 					"overlay.nri.scclabs.dev/shm-size-percent.devbox": "50",
 					"devbox.scclabs.dev/spec-hash":                    "abc123",
 				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "devbox.scclabs.dev/v1alpha1",
+					Kind:       "DevBox",
+					Name:       "demo",
+					UID:        types.UID("uid-devbox-demo"),
+					Controller: new(true),
+				}},
 			},
 			Spec: corev1.PodSpec{
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}},
 				SecurityContext: &corev1.PodSecurityContext{
 					SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					Sysctls:        []corev1.Sysctl{{Name: "net.ipv4.ping_group_range", Value: "0 2147483647"}},
@@ -382,6 +395,11 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 						},
 					},
 				}},
+				Volumes: []corev1.Volume{
+					{Name: "rootdisk", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "demo-rootdisk"}}},
+					{Name: "docker", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "demo-docker"}}},
+					{Name: "ssh-hostkey", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "demo-hostkey"}}},
+				},
 			},
 		}
 		Expect(devboxCli.Create(ctx, devboxPod)).To(Succeed())
@@ -399,18 +417,25 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		tamperDevBoxLabel.Labels["devbox.scclabs.dev/devbox"] = "other"
 		Expect(tenantCli.Update(ctx, tamperDevBoxLabel)).To(Satisfy(apierrors.IsForbidden))
 
+		// Even devbox-system CANNOT mount a webhook cert Secret or another DevBox's -hostkey/-rootdisk.
+		badDevBoxCertPod := devboxPod.DeepCopy()
+		badDevBoxCertPod.Name = "devbox-forged-cert"
+		badDevBoxCertPod.ResourceVersion = ""
+		badDevBoxCertPod.UID = ""
+		badDevBoxCertPod.Spec.Volumes = []corev1.Volume{{
+			Name: "steal",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{SecretName: "devbox-webhook-server-cert"},
+			},
+		}}
+		Expect(devboxCli.Create(ctx, badDevBoxCertPod)).To(Satisfy(apierrors.IsForbidden))
+
 		// C-01: Protected DevBox Pods reject ALL tenant ephemeral container attachments
 		// (even clean ones dropping NET_RAW) and in-place container image mutations.
 		devboxSecPod := devboxPod.DeepCopy()
 		devboxSecPod.Name = "devbox-eph-secret-ok"
 		devboxSecPod.ResourceVersion = ""
 		devboxSecPod.UID = ""
-		devboxSecPod.Spec.Volumes = []corev1.Volume{{
-			Name: "ssh-hostkey",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{SecretName: "devbox-webhook-server-cert"},
-			},
-		}}
 		Expect(devboxCli.Create(ctx, devboxSecPod)).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, devboxSecPod)) })
 
@@ -479,28 +504,6 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}}
 		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephOK)).To(Succeed())
 
-		// Non-compute Workspace (no queue-managed / kueue-managed label) allows DevBox CR without queue-name.
-		ncNS := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "vap-nocompute-devbox",
-				Labels: map[string]string{
-					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
-					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
-				},
-			},
-		}
-		Expect(k8sClient.Create(ctx, ncNS)).To(Succeed())
-		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ncNS)) })
-		ncDevBox := &unstructured.Unstructured{
-			Object: map[string]any{
-				"apiVersion": "devbox.scclabs.dev/v1alpha1",
-				"kind":       "DevBox",
-				"metadata":   map[string]any{"name": "nc-box", "namespace": ncNS.Name},
-				"spec":       map[string]any{"image": "ubuntu:24.04"},
-			},
-		}
-		Expect(tenantCli.Create(ctx, ncDevBox)).To(Succeed())
-
 		// Tenant creating a Pod with overlay.nri.scclabs.dev/* is rejected.
 		spoofNRIPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -521,30 +524,12 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(tenantCli.Create(ctx, spoofNRIPod)).To(Satisfy(apierrors.IsForbidden))
 
-		// Tenant creating a Pod or DevBox with docker.nri.scclabs.dev/* or resview.nri.scclabs.dev/* is rejected.
+		// Tenant creating a Pod with docker.nri.scclabs.dev/* or resview.nri.scclabs.dev/* is rejected.
 		for idx, annKey := range []string{"docker.nri.scclabs.dev/enabled", "resview.nri.scclabs.dev/enabled"} {
 			badPod := spoofNRIPod.DeepCopy()
 			badPod.Name = fmt.Sprintf("spoof-devbox-nri-%d", idx)
 			badPod.Annotations = map[string]string{annKey: "true"}
 			Expect(tenantCli.Create(ctx, badPod)).To(Satisfy(apierrors.IsForbidden))
-
-			badDevBox := &unstructured.Unstructured{
-				Object: map[string]any{
-					"apiVersion": "devbox.scclabs.dev/v1alpha1",
-					"kind":       "DevBox",
-					"metadata": map[string]any{
-						"name":      fmt.Sprintf("spoof-nri-box-%d", idx),
-						"namespace": testWS,
-						"labels": map[string]any{
-							naming.LabelInstanceType:    "cpu-4c16g",
-							"kueue.x-k8s.io/queue-name": "ondemand",
-						},
-						"annotations": map[string]any{annKey: "true"},
-					},
-					"spec": map[string]any{"image": "ubuntu:24.04"},
-				},
-			}
-			Expect(tenantCli.Create(ctx, badDevBox)).To(Satisfy(apierrors.IsForbidden))
 		}
 
 		// httproute-policy exempts trusted devbox-system controller routes (without system:masters)
@@ -592,6 +577,28 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		Expect(routeTenantCli.Create(ctx, devboxRoute.DeepCopy())).To(Satisfy(apierrors.IsForbidden))
 		Expect(routeDevBoxCli.Create(ctx, devboxRoute.DeepCopy())).To(Succeed())
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, devboxRoute)) })
+
+		// Even devbox-system cannot reference reserved Secrets in auth.scclabs.dev/secret or hijack another namespace's hostname.
+		badAuthRoute := devboxRoute.DeepCopy()
+		badAuthRoute.SetName("devbox-bad-auth-secret")
+		badAuthRoute.SetAnnotations(map[string]string{"auth.scclabs.dev/secret": "observability-credentials"})
+		Expect(routeDevBoxCli.Create(ctx, badAuthRoute)).To(Satisfy(apierrors.IsForbidden))
+
+		badHostkeyAuthRoute := devboxRoute.DeepCopy()
+		badHostkeyAuthRoute.SetName("devbox-bad-hostkey-auth")
+		badHostkeyAuthRoute.SetAnnotations(map[string]string{"auth.scclabs.dev/secret": "demo-hostkey"})
+		Expect(routeDevBoxCli.Create(ctx, badHostkeyAuthRoute)).To(Satisfy(apierrors.IsForbidden))
+
+		badCrossNSRoute := devboxRoute.DeepCopy()
+		badCrossNSRoute.SetName("devbox-cross-ns-host")
+		_ = unstructured.SetNestedSlice(badCrossNSRoute.Object, []any{"jupyter-box-other-ns-deadbeef.apps.example.com"}, "spec", "hostnames")
+		Expect(routeDevBoxCli.Create(ctx, badCrossNSRoute)).To(Satisfy(apierrors.IsForbidden))
+
+		okAuthRoute := devboxRoute.DeepCopy()
+		okAuthRoute.SetName("devbox-ok-auth-secret")
+		okAuthRoute.SetAnnotations(map[string]string{"auth.scclabs.dev/secret": "devbox-gpu-port-8080-auth"})
+		Expect(routeDevBoxCli.Create(ctx, okAuthRoute)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, okAuthRoute)) })
 
 		tenantValidRoute := devboxRoute.DeepCopy()
 		tenantValidRoute.SetName("tenant-valid-route")
@@ -642,7 +649,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 
 		// A platform-created Deployment carrying overlay.nri.scclabs.dev/* stays updatable by
 		// non-trusted controllers as long as the keys are unchanged; changing them is rejected.
-		Expect(devboxCli.Create(ctx, nriDeploy)).To(Succeed())
+		Expect(platformCli.Create(ctx, nriDeploy)).To(Succeed())
 		scaled := &appsv1.Deployment{}
 		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(nriDeploy), scaled)).To(Succeed())
 		scaled.Spec.Replicas = ptr.To[int32](0)
@@ -716,7 +723,7 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 				},
 			},
 		}
-		Expect(devboxCli.Create(ctx, helperDeploy)).To(Succeed())
+		Expect(platformCli.Create(ctx, helperDeploy)).To(Succeed())
 		kueueTamper := &appsv1.Deployment{}
 		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(helperDeploy), kueueTamper)).To(Succeed())
 		kueueTamper.Spec.Template.Spec.Containers[0].Image = "evil:latest"
@@ -816,189 +823,168 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		Expect(tenantCli.SubResource("ephemeralcontainers").Update(ctx, ephOK)).To(Succeed())
 	})
 
-	It("hardens DevBox CR admission via devbox-hardening-policy", func() {
-		newDevBox := func(name string, labels, annotations map[string]string, spec map[string]any) *unstructured.Unstructured {
-			obj := map[string]any{
-				"apiVersion": "devbox.scclabs.dev/v1alpha1",
-				"kind":       "DevBox",
-				"metadata": map[string]any{
-					"name":      name,
-					"namespace": testWS,
-					"labels":    labels,
+	It("enforces Pod-level DevBox security and universal kueue-workload-policy for arbitrary future CRDs", func() {
+		// 1. Pod-level DevBox hardening: devbox-system is NOT globally trusted, so malicious
+		//    Pod specs emitted by devbox-system are rejected directly by tenant-policy / pod-hardening-policy.
+		newDevBoxPod := func(name string) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: testWS,
+					Labels: map[string]string{
+						naming.LabelManagedBy:           "devbox",
+						"devbox.scclabs.dev/devbox":     "box1",
+						"kueue.x-k8s.io/queue-name":     "ondemand",
+						"kueue.x-k8s.io/priority-class": "ws-ondemand",
+						"kueue.x-k8s.io/managed":        "true",
+						naming.LabelInstanceType:        "cpu-4c16g",
+					},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "devbox.scclabs.dev/v1alpha1",
+						Kind:       "DevBox",
+						Name:       "box1",
+						UID:        types.UID("uid-box1"),
+						Controller: new(true),
+					}},
 				},
-				"spec": spec,
-			}
-			if len(annotations) > 0 {
-				obj["metadata"].(map[string]any)["annotations"] = annotations
-			}
-			return &unstructured.Unstructured{Object: obj}
-		}
-
-		baseLabels := map[string]string{
-			"kueue.x-k8s.io/queue-name":     "ondemand",
-			"kueue.x-k8s.io/priority-class": "ws-ondemand",
-			naming.LabelInstanceType:        "cpu-4c16g",
-		}
-
-		// Valid DevBox passes (including kueue.x-k8s.io/max-exec-time-seconds).
-		okLabels := map[string]string{
-			"kueue.x-k8s.io/queue-name":            "ondemand",
-			"kueue.x-k8s.io/priority-class":        "ws-ondemand",
-			"kueue.x-k8s.io/max-exec-time-seconds": "3600",
-			naming.LabelInstanceType:               "cpu-4c16g",
-		}
-		okBox := newDevBox("ok-box", okLabels, nil, map[string]any{"image": "ubuntu:24.04"})
-		Expect(tenantCli.Create(ctx, okBox)).To(Succeed())
-
-		// Explicit spec.resources in Strict workspace rejected (forbidDevBoxExplicitResources defaults true).
-		resBox := newDevBox("explicit-res-box", baseLabels, nil, map[string]any{
-			"image":     "ubuntu:24.04",
-			"resources": map[string]any{"limits": map[string]any{"cpu": "4"}},
-		})
-		Expect(tenantCli.Create(ctx, resBox)).To(Satisfy(apierrors.IsInvalid))
-
-		// InstanceType in annotations only is ignored and rejected in Strict workspace.
-		annOnlyBox := newDevBox("ann-only-it-box", map[string]string{
-			"kueue.x-k8s.io/queue-name": "ondemand",
-		}, map[string]string{
-			naming.LabelInstanceType: "cpu-4c16g",
-		}, map[string]any{"image": "ubuntu:24.04"})
-		Expect(tenantCli.Create(ctx, annOnlyBox)).To(Satisfy(apierrors.IsInvalid))
-
-		// Disallowed kueue.x-k8s.io/* label rejected for tenant, allowed for kueue-system.
-		kueueLabels := map[string]string{
-			"kueue.x-k8s.io/queue-name":             "ondemand",
-			"kueue.x-k8s.io/prebuilt-workload-name": "forged",
-			naming.LabelInstanceType:                "cpu-4c16g",
-		}
-		badKueueBox := newDevBox("bad-kueue-box", kueueLabels, nil, map[string]any{"image": "ubuntu:24.04"})
-		Expect(tenantCli.Create(ctx, badKueueBox)).To(Satisfy(apierrors.IsForbidden))
-		Expect(kueueCli.Create(ctx, badKueueBox)).To(Succeed())
-
-		// Tenant UPDATE preserving Kueue-managed label passes; deleting it is rejected.
-		keepKueue := badKueueBox.DeepCopy()
-		keepKueue.SetAnnotations(map[string]string{"devbox.scclabs.dev/last-active": "2026-12-05T00:00:00Z"})
-		Expect(tenantCli.Update(ctx, keepKueue)).To(Succeed())
-
-		dropKueue := keepKueue.DeepCopy()
-		lbls := dropKueue.GetLabels()
-		delete(lbls, "kueue.x-k8s.io/prebuilt-workload-name")
-		dropKueue.SetLabels(lbls)
-		Expect(tenantCli.Update(ctx, dropKueue)).To(Satisfy(apierrors.IsForbidden))
-
-		// Pool toleration rejected for tenant.
-		poolTolBox := newDevBox("pool-tol-box", baseLabels, nil, map[string]any{
-			"image": "ubuntu:24.04",
-			"tolerations": []any{map[string]any{
-				"key":      naming.TaintDedicatedPool,
-				"operator": "Exists",
-				"effect":   "NoSchedule",
-			}},
-		})
-		Expect(tenantCli.Create(ctx, poolTolBox)).To(Satisfy(apierrors.IsForbidden))
-
-		// Cross-queue kueue.x-k8s.io/priority-class spoofing rejected on DevBox.
-		spoofWPCBox := newDevBox("spoof-wpc-box", map[string]string{
-			"kueue.x-k8s.io/queue-name":     "ondemand",
-			"kueue.x-k8s.io/priority-class": "ws-reserved",
-			naming.LabelInstanceType:        "cpu-4c16g",
-		}, nil, map[string]any{"image": "ubuntu:24.04"})
-		Expect(tenantCli.Create(ctx, spoofWPCBox)).To(Satisfy(apierrors.IsForbidden))
-
-		spotSpoofWPCBox := newDevBox("spot-spoof-wpc-box", map[string]string{
-			"kueue.x-k8s.io/queue-name":     "spot",
-			"kueue.x-k8s.io/priority-class": "ws-ondemand",
-			naming.LabelInstanceType:        "cpu-4c16g",
-		}, nil, map[string]any{"image": "ubuntu:24.04"})
-		Expect(tenantCli.Create(ctx, spotSpoofWPCBox)).To(Satisfy(apierrors.IsForbidden))
-
-		// kueue.x-k8s.io/* in DevBox annotations is rejected.
-		kueueAnnBox := newDevBox("kueue-ann-box", baseLabels, map[string]string{
-			"kueue.x-k8s.io/priority-class": "ws-ondemand",
-		}, map[string]any{"image": "ubuntu:24.04"})
-		Expect(tenantCli.Create(ctx, kueueAnnBox)).To(Satisfy(apierrors.IsForbidden))
-
-		// Stripping kueue.x-k8s.io/priority-class on DevBox UPDATE without queue change is rejected.
-		stripWPCBox := okBox.DeepCopy()
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(okBox), stripWPCBox)).To(Succeed())
-		stripLabels := stripWPCBox.GetLabels()
-		delete(stripLabels, "kueue.x-k8s.io/priority-class")
-		stripWPCBox.SetLabels(stripLabels)
-		Expect(tenantCli.Update(ctx, stripWPCBox)).To(Satisfy(apierrors.IsForbidden))
-
-		// Disallowed DevBox spec.priorityClassName (system-* and queue-mismatched ws-*) rejected by VAP.
-		sysPrioBox := newDevBox("sys-prio-box", baseLabels, nil, map[string]any{
-			"image":             "ubuntu:24.04",
-			"priorityClassName": "system-cluster-critical",
-		})
-		Expect(tenantCli.Create(ctx, sysPrioBox)).To(Satisfy(apierrors.IsForbidden))
-
-		spotServingBox := newDevBox("spot-serving-box", map[string]string{
-			"kueue.x-k8s.io/queue-name":     "spot",
-			"kueue.x-k8s.io/priority-class": "ws-spot",
-			naming.LabelInstanceType:        "cpu-4c16g",
-		}, nil, map[string]any{
-			"image":             "ubuntu:24.04",
-			"priorityClassName": "ws-serving",
-		})
-		Expect(tenantCli.Create(ctx, spotServingBox)).To(Satisfy(apierrors.IsForbidden))
-
-		odSpotPrioBox := newDevBox("od-spot-prio-box", baseLabels, nil, map[string]any{
-			"image":             "ubuntu:24.04",
-			"priorityClassName": "ws-spot",
-		})
-		Expect(tenantCli.Create(ctx, odSpotPrioBox)).To(Satisfy(apierrors.IsForbidden))
-
-		okInteractiveBox := newDevBox("ok-interactive-box", baseLabels, nil, map[string]any{
-			"image":             "ubuntu:24.04",
-			"priorityClassName": "ws-interactive",
-		})
-		Expect(tenantCli.Create(ctx, okInteractiveBox)).To(Succeed())
-
-		// MIG/RDMA device resources in spec.resources rejected with Forbidden by devbox-hardening-policy.
-		optNS := &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "vap-opt-ws",
-				Labels: map[string]string{
-					naming.LabelWorkspace:          "vap-opt-ws",
-					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
-					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+				Spec: corev1.PodSpec{
+					SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}},
+					SecurityContext: &corev1.PodSecurityContext{
+						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+						Sysctls:        []corev1.Sysctl{{Name: "net.ipv4.ping_group_range", Value: "0 2147483647"}},
+					},
+					Containers: []corev1.Container{{
+						Name:  "devbox",
+						Image: "ubuntu:24.04",
+						SecurityContext: &corev1.SecurityContext{
+							AllowPrivilegeEscalation: new(false),
+							Capabilities: &corev1.Capabilities{
+								Drop: []corev1.Capability{"ALL"},
+								Add:  []corev1.Capability{"CHOWN", "NET_BIND_SERVICE", "SETUID", "SETGID"},
+							},
+						},
+					}},
+					Volumes: []corev1.Volume{
+						{Name: "rootdisk", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "box1-rootdisk"}}},
+						{Name: "hostkey", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "box1-hostkey"}}},
+					},
 				},
-			},
+			}
 		}
-		Expect(k8sClient.Create(ctx, optNS)).To(Succeed())
-		DeferCleanup(func() {
-			_ = client.IgnoreNotFound(k8sClient.Delete(ctx, optNS))
-		})
-		migBox := newDevBox("mig-box", baseLabels, nil, map[string]any{
-			"image":     "ubuntu:24.04",
-			"resources": map[string]any{"limits": map[string]any{"nvidia.com/mig-1g.5gb": "1"}},
-		})
-		migBox.SetNamespace("vap-opt-ws")
-		Expect(tenantCli.Create(ctx, migBox)).To(Satisfy(apierrors.IsForbidden))
 
-		rdmaBox := newDevBox("rdma-box", baseLabels, nil, map[string]any{
-			"image":     "ubuntu:24.04",
-			"resources": map[string]any{"requests": map[string]any{"rdma/hca": "1"}},
-		})
-		rdmaBox.SetNamespace("vap-opt-ws")
-		Expect(tenantCli.Create(ctx, rdmaBox)).To(Satisfy(apierrors.IsForbidden))
+		// Malicious DevBox Pods from devbox-system are denied at Pod admission:
+		badCapPod := newDevBoxPod("db-bad-cap")
+		badCapPod.Spec.Containers[0].SecurityContext.Capabilities.Add = []corev1.Capability{"NET_RAW"}
+		Expect(devboxCli.Create(ctx, badCapPod)).To(Satisfy(apierrors.IsForbidden))
 
-		// Pre-existing DevBox (created by the trusted controller) stays editable by tenants
-		// while spec.resources is unchanged; introducing new device resources is still rejected.
-		Expect(devboxCli.Create(ctx, rdmaBox)).To(Succeed())
-		Expect(tenantCli.Get(ctx, client.ObjectKeyFromObject(rdmaBox), rdmaBox)).To(Succeed())
-		touchRDMA := rdmaBox.DeepCopy()
-		touchRDMA.SetAnnotations(map[string]string{"example.com/note": "keep"})
-		Expect(tenantCli.Update(ctx, touchRDMA)).To(Succeed())
-		addMIG := touchRDMA.DeepCopy()
-		Expect(tenantCli.Get(ctx, client.ObjectKeyFromObject(addMIG), addMIG)).To(Succeed())
-		Expect(unstructured.SetNestedField(addMIG.Object, "1", "spec", "resources", "requests", "nvidia.com/mig-1g.5gb")).To(Succeed())
-		Expect(tenantCli.Update(ctx, addMIG)).To(Satisfy(apierrors.IsForbidden))
+		badCrossPVCPod := newDevBoxPod("db-cross-pvc")
+		badCrossPVCPod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "otherbox-rootdisk"
+		Expect(devboxCli.Create(ctx, badCrossPVCPod)).To(Satisfy(apierrors.IsForbidden))
 
-		// overlay.nri.scclabs.dev/* annotation rejected on DevBox.
-		nriBox := newDevBox("nri-box", baseLabels, map[string]string{"overlay.nri.scclabs.dev/reset.devbox": "true"}, map[string]any{"image": "ubuntu:24.04"})
-		Expect(tenantCli.Create(ctx, nriBox)).To(Satisfy(apierrors.IsForbidden))
+		badCrossSecretPod := newDevBoxPod("db-cross-secret")
+		badCrossSecretPod.Spec.Volumes[1].Secret.SecretName = "otherbox-hostkey"
+		Expect(devboxCli.Create(ctx, badCrossSecretPod)).To(Satisfy(apierrors.IsForbidden))
+
+		badPoolTolPod := newDevBoxPod("db-vip-tol")
+		badPoolTolPod.Spec.Tolerations = []corev1.Toleration{{
+			Key: naming.TaintDedicatedPool, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule,
+		}}
+		Expect(devboxCli.Create(ctx, badPoolTolPod)).To(Satisfy(apierrors.IsForbidden))
+
+		badWPCPod := newDevBoxPod("db-wpc-spoof")
+		badWPCPod.Labels["kueue.x-k8s.io/priority-class"] = "ws-reserved"
+		Expect(devboxCli.Create(ctx, badWPCPod)).To(Satisfy(apierrors.IsForbidden))
+
+		badSpotPrioPod := newDevBoxPod("db-spot-serving")
+		badSpotPrioPod.Labels["kueue.x-k8s.io/queue-name"] = "spot"
+		badSpotPrioPod.Labels["kueue.x-k8s.io/priority-class"] = "ws-spot"
+		badSpotPrioPod.Spec.PriorityClassName = "ws-serving"
+		Expect(devboxCli.Create(ctx, badSpotPrioPod)).To(Satisfy(apierrors.IsForbidden))
+
+		// 2. Universal kueue-workload-policy governs ANY future third-party CRD via kueue.x-k8s.io/Workload
+		//    without hardcoding the CRD kind or schema anywhere in workspace.
+		newFutureWorkload := func(name, queueName, wpcName, podPrio string, tols []any, tmplMeta map[string]any) *unstructured.Unstructured {
+			podSpec := map[string]any{
+				"containers": []any{map[string]any{"name": "worker", "image": "ubuntu:24.04"}},
+			}
+			if podPrio != "" {
+				podSpec["priorityClassName"] = podPrio
+			}
+			if len(tols) > 0 {
+				podSpec["tolerations"] = tols
+			}
+			tmpl := map[string]any{"spec": podSpec}
+			if tmplMeta != nil {
+				tmpl["metadata"] = tmplMeta
+			}
+			spec := map[string]any{
+				"podSets": []any{map[string]any{"name": "worker", "count": 1, "template": tmpl}},
+			}
+			if queueName != "" {
+				spec["queueName"] = queueName
+			}
+			if wpcName != "" {
+				spec["priorityClassRef"] = map[string]any{
+					"group": "kueue.x-k8s.io",
+					"kind":  "WorkloadPriorityClass",
+					"name":  wpcName,
+				}
+			}
+			return &unstructured.Unstructured{
+				Object: map[string]any{
+					"apiVersion": "kueue.x-k8s.io/v1beta2",
+					"kind":       "Workload",
+					"metadata": map[string]any{
+						"name":      name,
+						"namespace": testWS,
+						"ownerReferences": []any{map[string]any{
+							"apiVersion": "future.ai.example.io/v1alpha1",
+							"kind":       "FutureAIJob",
+							"name":       "run-1",
+							"uid":        "uid-future-ai-1",
+							"controller": true,
+						}},
+					},
+					"spec": spec,
+				},
+			}
+		}
+
+		// Valid FutureAIJob Workloads (even submitted by kueue-system) are admitted.
+		okODWL := newFutureWorkload("wl-future-od-ok", "ondemand", "ws-ondemand", "ws-batch", nil, nil)
+		Expect(kueueCli.Create(ctx, okODWL)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, okODWL)) })
+
+		okSpotWL := newFutureWorkload("wl-future-spot-ok", "spot", "ws-spot", "", nil, nil)
+		Expect(kueueCli.Create(ctx, okSpotWL)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, okSpotWL)) })
+
+		// Empty queueName -> Invalid.
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-no-queue", "", "", "", nil, nil))).To(Satisfy(apierrors.IsInvalid))
+		// Cross-queue WorkloadPriorityClass spoofing -> Forbidden.
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-spoof-wpc-1", "ondemand", "ws-reserved", "", nil, nil))).To(Satisfy(apierrors.IsForbidden))
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-spoof-wpc-2", "spot", "ws-ondemand", "", nil, nil))).To(Satisfy(apierrors.IsForbidden))
+		// Queue-mismatched or system-* Pod priorityClassName -> Invalid.
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-spot-serving", "spot", "ws-spot", "ws-serving", nil, nil))).To(Satisfy(apierrors.IsInvalid))
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-od-spot", "ondemand", "ws-ondemand", "ws-spot", nil, nil))).To(Satisfy(apierrors.IsInvalid))
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-sys-prio", "ondemand", "ws-ondemand", "system-cluster-critical", nil, nil))).To(Satisfy(apierrors.IsInvalid))
+		// VIP pool toleration & wildcard Exists toleration -> Forbidden.
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-vip-tol", "ondemand", "ws-ondemand", "", []any{
+			map[string]any{"key": "workspace.scclabs.dev/pool", "operator": "Equal", "value": "vip", "effect": "NoSchedule"},
+		}, nil))).To(Satisfy(apierrors.IsForbidden))
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-wild-tol", "ondemand", "ws-ondemand", "", []any{
+			map[string]any{"operator": "Exists"},
+		}, nil))).To(Satisfy(apierrors.IsForbidden))
+		// Protected metadata smuggling inside FutureAIJob podSet template -> Forbidden.
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-forged-trust", "ondemand", "ws-ondemand", "", nil, map[string]any{
+			"annotations": map[string]any{"security.workspace.scclabs.dev/trusted-workload": "true"},
+		}))).To(Satisfy(apierrors.IsForbidden))
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-forged-cni", "ondemand", "ws-ondemand", "", nil, map[string]any{
+			"annotations": map[string]any{"k8s.v1.cni.cncf.io/networks": "spiderpool/hca"},
+		}))).To(Satisfy(apierrors.IsForbidden))
+		Expect(kueueCli.Create(ctx, newFutureWorkload("wl-forged-podset", "ondemand", "ws-ondemand", "", nil, map[string]any{
+			"labels": map[string]any{"kueue.x-k8s.io/podset": "main"},
+		}))).To(Satisfy(apierrors.IsForbidden))
 	})
 
 	It("protects platform-managed Secrets on CREATE, UPDATE, and DELETE while permitting GC deletion", func() {
@@ -1113,7 +1099,9 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			},
 			Data: map[string][]byte{"key": []byte("secret-v1")},
 		}
-		Expect(devboxCli.Create(ctx, realPlatformSec)).To(Succeed())
+		// devbox-system cannot create workspace-platform / platform-secret=true Secrets, only its own managed-by=devbox Secrets.
+		Expect(devboxCli.Create(ctx, realPlatformSec.DeepCopy())).To(Satisfy(apierrors.IsForbidden))
+		Expect(platformCli.Create(ctx, realPlatformSec)).To(Succeed())
 		Expect(tenantCli.Delete(ctx, realPlatformSec)).To(Satisfy(apierrors.IsForbidden))
 		Expect(gcCli.Delete(ctx, realPlatformSec)).To(Succeed())
 	})
@@ -1807,45 +1795,13 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 
 	var (
 		createdObjs []*unstructured.Unstructured
-		devboxCRD   *unstructured.Unstructured
 		tenantCli   client.Client
+		platformCli client.Client
 		devboxCli   client.Client
 		kueueCli    client.Client
 	)
 
 	BeforeAll(func() {
-		// Ensure minimal DevBox CRD is present and served so devbox-image-policy executes live.
-		Eventually(func() error {
-			crd := minimalDevBoxCRD()
-			err := k8sClient.Create(ctx, crd)
-			if err == nil {
-				devboxCRD = crd
-				return nil
-			}
-			if !apierrors.IsAlreadyExists(err) {
-				return err
-			}
-			existing := &unstructured.Unstructured{}
-			existing.SetGroupVersionKind(crd.GroupVersionKind())
-			if getErr := k8sClient.Get(ctx, types.NamespacedName{Name: crd.GetName()}, existing); getErr != nil {
-				return getErr
-			}
-			if existing.GetDeletionTimestamp() != nil {
-				return errors.New("waiting for previous DevBox CRD deletion to finish")
-			}
-			return nil
-		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
-		DeferCleanup(func() {
-			if devboxCRD != nil {
-				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, devboxCRD))
-			}
-		})
-		Eventually(func() error {
-			list := &unstructured.UnstructuredList{}
-			list.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBoxList"})
-			return k8sClient.List(ctx, list)
-		}, 10*time.Second, 200*time.Millisecond).Should(Succeed())
-
 		vaps := renderChartVAPsForRelease("vapimg",
 			"--set", "integrations.devbox.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
@@ -1889,10 +1845,11 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ns)) })
 
 		tenantCli = clientAsUser("system:serviceaccount:workspace-accounts:wsa-img-alice")
+		platformCli = clientAsUser("system:serviceaccount:workspace-system:vapimg-workspace-controller-manager")
 		devboxCli = clientAsUser("system:serviceaccount:devbox-system:controller")
 		kueueCli = clientAsUser("system:serviceaccount:kueue-system:controller")
 
-		// Wait until image-policy, workload-image-policy, and devbox-image-policy activate and pass CEL type checking with zero warnings.
+		// Wait until image-policy and workload-image-policy activate and pass CEL type checking with zero warnings.
 		Eventually(func() bool {
 			probe := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "img-warmup-probe", Namespace: imgNS},
@@ -1914,19 +1871,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 				},
 			}
 			jobErr := tenantCli.Create(ctx, jobProbe, client.DryRunAll)
-			if !apierrors.IsForbidden(jobErr) || !strings.Contains(jobErr.Error(), "vapimg-workspace-workload-image-policy") {
-				return false
-			}
-			dbProbe := &unstructured.Unstructured{
-				Object: map[string]any{
-					"apiVersion": "devbox.scclabs.dev/v1alpha1",
-					"kind":       "DevBox",
-					"metadata":   map[string]any{"name": "img-db-warmup-probe", "namespace": imgNS},
-					"spec":       map[string]any{"image": "docker.io/library/ubuntu:24.04"},
-				},
-			}
-			dbErr := tenantCli.Create(ctx, dbProbe, client.DryRunAll)
-			return apierrors.IsForbidden(dbErr) && strings.Contains(dbErr.Error(), "vapimg-workspace-devbox-image-policy")
+			return apierrors.IsForbidden(jobErr) && strings.Contains(jobErr.Error(), "vapimg-workspace-workload-image-policy")
 		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
 
 		Eventually(func(g Gomega) {
@@ -2069,15 +2014,15 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 		okCronJob.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image = "harbor.example.com/team/cron:v1.0"
 		Expect(tenantCli.Create(ctx, okCronJob)).To(Succeed())
 
-		// 7. Trusted controller SA is exempt on CREATE, and subsequent non-image UPDATE (e.g. Kueue gate clear) still succeeds.
+		// 7. Trusted controller SA (workspace-system) is exempt on CREATE, and subsequent non-image UPDATE (e.g. Kueue gate clear) still succeeds.
 		trustedPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "trusted-sa-pod", Namespace: imgNS},
 			Spec: corev1.PodSpec{
 				SchedulingGates: []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/topology"}},
-				Containers:      []corev1.Container{{Name: "devbox", Image: "ubuntu:latest"}},
+				Containers:      []corev1.Container{{Name: "platform", Image: "ubuntu:latest"}},
 			},
 		}
-		Expect(devboxCli.Create(ctx, trustedPod)).To(Succeed())
+		Expect(platformCli.Create(ctx, trustedPod)).To(Succeed())
 
 		cur := &corev1.Pod{}
 		Expect(kueueCli.Get(ctx, client.ObjectKeyFromObject(trustedPod), cur)).To(Succeed())
@@ -2085,96 +2030,63 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 		Expect(kueueCli.Update(ctx, cur)).To(Succeed())
 	})
 
-	It("enforces devbox-image-policy on DevBox CR CREATE and UPDATE in profile=ai", func() {
-		newDevBox := func(name string, spec map[string]any) *unstructured.Unstructured {
-			return &unstructured.Unstructured{
-				Object: map[string]any{
-					"apiVersion": "devbox.scclabs.dev/v1alpha1",
-					"kind":       "DevBox",
-					"metadata":   map[string]any{"name": name, "namespace": imgNS},
-					"spec":       spec,
+	It("enforces Pod-level image-policy on DevBox Pods while exempting devbox-init from tenant registry allowlist", func() {
+		newDevBoxImgPod := func(name, initImg, mainImg string) *corev1.Pod {
+			p := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: imgNS,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "devbox.scclabs.dev/v1alpha1",
+						Kind:       "DevBox",
+						Name:       "box1",
+						UID:        types.UID("uid-img-box1"),
+						Controller: new(true),
+					}},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "devbox", Image: mainImg}},
 				},
 			}
+			if initImg != "" {
+				p.Spec.InitContainers = []corev1.Container{{Name: "devbox-init", Image: initImg}}
+			}
+			return p
 		}
 
-		// 1. Whitelisted tagged, port-qualified tagged, immutable digest, and cluster DevBoxTemplate-backed DevBoxes are allowed.
-		okBoxes := []struct {
-			name string
-			spec map[string]any
-		}{
-			{"db-ok-tag", map[string]any{"image": "harbor.example.com/team/devbox:v1.0"}},
-			{"db-ok-port-tag", map[string]any{"image": "harbor.example.com:5000/team/devbox:v1.0"}},
-			{"db-ok-digest", map[string]any{"image": "nvcr.io/nvidia/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}},
-			{"db-ok-template-ref", map[string]any{"templateRef": map[string]any{"name": "gpu-jupyter-docker"}}},
-		}
-		for _, tc := range okBoxes {
-			box := newDevBox(tc.name, tc.spec)
-			Expect(tenantCli.Create(ctx, box)).To(Succeed(), "expected allow for %s", tc.name)
-		}
+		// 1. Compliant DevBox Pod: platform devbox-init (outside tenant allowedRegistries, pinned tag) + allowed main image succeeds.
+		Expect(devboxCli.Create(ctx, newDevBoxImgPod(
+			"db-img-ok-tag",
+			"ghcr.io/scclabs/devbox-init:0.16.0",
+			"harbor.example.com/team/devbox:v1.0",
+		))).To(Succeed())
 
-		// 1b. Empty/missing spec.image without a valid templateRef.name is denied, and explicit
-		//     disallowed spec.image alongside templateRef.name is still denied.
+		Expect(devboxCli.Create(ctx, newDevBoxImgPod(
+			"db-img-ok-digest",
+			"ghcr.io/scclabs/devbox-init:0.16.0",
+			"nvcr.io/nvidia/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		))).To(Succeed())
+
+		// 2. Disallowed main container registry or :latest/untagged image is DENIED even when created by devbox-system.
 		for _, tc := range []struct {
-			name string
-			spec map[string]any
+			name    string
+			initImg string
+			mainImg string
 		}{
-			{"missing-image", map[string]any{}},
-			{"empty-image", map[string]any{"image": ""}},
-			{"empty-template-ref", map[string]any{"templateRef": map[string]any{"name": "  "}}},
-			{"template-ref-bad-image", map[string]any{"templateRef": map[string]any{"name": "gpu-jupyter-docker"}, "image": "docker.io/library/ubuntu:latest"}},
+			{"untrusted-main", "ghcr.io/scclabs/devbox-init:0.16.0", "docker.io/library/ubuntu:24.04"},
+			{"latest-main", "ghcr.io/scclabs/devbox-init:0.16.0", "harbor.example.com/team/devbox:latest"},
+			{"untagged-main", "ghcr.io/scclabs/devbox-init:0.16.0", "harbor.example.com/team/devbox"},
+			{"latest-devbox-init", "ghcr.io/scclabs/devbox-init:latest", "harbor.example.com/team/devbox:v1.0"},
 		} {
-			bad := newDevBox("db-bad-"+tc.name, tc.spec)
-			err := tenantCli.Create(ctx, bad)
+			err := devboxCli.Create(ctx, newDevBoxImgPod("db-bad-"+tc.name, tc.initImg, tc.mainImg))
 			Expect(err).To(Satisfy(apierrors.IsForbidden), "expected deny for %s", tc.name)
-			Expect(err.Error()).To(ContainSubstring("devbox-image-policy"))
+			Expect(err.Error()).To(ContainSubstring("vapimg-workspace-image-policy"))
 		}
 
-		// 2. Untrusted registry, prefix spoof, :latest, untagged, port-untagged, empty/malformed tag/digest are denied.
-		for _, tc := range []struct {
-			name  string
-			image string
-		}{
-			{"untrusted", "docker.io/library/ubuntu:24.04"},
-			{"prefix-spoof", "harbor.example.com.evil.io/team/devbox:v1.0"},
-			{"latest", "harbor.example.com/team/devbox:latest"},
-			{"untagged", "harbor.example.com/team/devbox"},
-			{"port-untagged", "harbor.example.com:5000/team/devbox"},
-			{"empty-tag", "harbor.example.com/team/devbox:"},
-			{"empty-digest", "harbor.example.com/team/devbox@sha256:"},
-			{"malformed-digest", "harbor.example.com/team/devbox@sha256:bad"},
-		} {
-			bad := newDevBox("db-bad-"+tc.name, map[string]any{"image": tc.image})
-			err := tenantCli.Create(ctx, bad)
-			Expect(err).To(Satisfy(apierrors.IsForbidden), "expected deny for %s (%s)", tc.name, tc.image)
-			Expect(err.Error()).To(ContainSubstring("devbox-image-policy"))
-		}
-
-		// 3. Tenant UPDATE changing spec.image to untrusted or :latest is denied; changing to another allowed tag succeeds.
-		cur := &unstructured.Unstructured{}
-		cur.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBox"})
-		Expect(tenantCli.Get(ctx, types.NamespacedName{Namespace: imgNS, Name: "db-ok-tag"}, cur)).To(Succeed())
-
-		badUpd := cur.DeepCopy()
-		Expect(unstructured.SetNestedField(badUpd.Object, "docker.io/library/ubuntu:24.04", "spec", "image")).To(Succeed())
-		Expect(tenantCli.Update(ctx, badUpd)).To(Satisfy(apierrors.IsForbidden))
-
-		latestUpd := cur.DeepCopy()
-		Expect(unstructured.SetNestedField(latestUpd.Object, "harbor.example.com/team/devbox:latest", "spec", "image")).To(Succeed())
-		Expect(tenantCli.Update(ctx, latestUpd)).To(Satisfy(apierrors.IsForbidden))
-
-		okUpd := cur.DeepCopy()
-		Expect(unstructured.SetNestedField(okUpd.Object, "harbor.example.com/team/devbox:v2.0", "spec", "image")).To(Succeed())
-		Expect(tenantCli.Update(ctx, okUpd)).To(Succeed())
-
-		// 4. Trusted controller SA is exempt on CREATE, and subsequent non-image UPDATE preserving spec.image succeeds.
-		trustedBox := newDevBox("db-trusted-legacy", map[string]any{"image": "ubuntu:latest"})
-		Expect(devboxCli.Create(ctx, trustedBox)).To(Succeed())
-
-		keepImg := &unstructured.Unstructured{}
-		keepImg.SetGroupVersionKind(schema.GroupVersionKind{Group: "devbox.scclabs.dev", Version: "v1alpha1", Kind: "DevBox"})
-		Expect(kueueCli.Get(ctx, types.NamespacedName{Namespace: imgNS, Name: "db-trusted-legacy"}, keepImg)).To(Succeed())
-		keepImg.SetAnnotations(map[string]string{"example.com/note": "unchanged-image"})
-		Expect(tenantCli.Update(ctx, keepImg)).To(Succeed())
+		// 3. Non-devbox-init initContainer from untrusted registry on a DevBox Pod is still denied.
+		badSideInit := newDevBoxImgPod("db-bad-extra-init", "", "harbor.example.com/team/devbox:v1.0")
+		badSideInit.Spec.InitContainers = []corev1.Container{{Name: "other-init", Image: "docker.io/library/busybox:1.36"}}
+		Expect(devboxCli.Create(ctx, badSideInit)).To(Satisfy(apierrors.IsForbidden))
 	})
 })
 
@@ -2430,8 +2342,9 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 						naming.LabelNetworkRDMA: valueTrue,
 					},
 					Annotations: map[string]string{
-						"k8s.v1.cni.cncf.io/networks": "spiderpool/hca",
-						naming.AnnotationCNIGranted:   valueTrue,
+						"k8s.v1.cni.cncf.io/networks":  "spiderpool/hca",
+						naming.AnnotationCNIGranted:    valueTrue,
+						naming.AnnotationKueueAdmitted: valueTrue,
 					},
 					OwnerReferences: []metav1.OwnerReference{{
 						APIVersion: "batch/v1",
