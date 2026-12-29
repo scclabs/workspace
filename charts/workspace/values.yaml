@@ -7,9 +7,11 @@ integrations:
   ## and platform.config.integrations.devbox).
   devbox:
     enabled: false
-  ## SCCLabs Training CRDs (training.scclabs.dev: TrainTask, TrainTaskGroup)
-  ## in aggregated RBAC, training-system trustedControllerNamespaces, and
-  ## platform.config.integrations.training.
+  ## DEPRECATED (scheduled for removal in v0.30): prefer
+  ## admissionPolicy.extraTrustedControllerNamespaces ("training-system") +
+  ## rbac.extraAggregatedRoles (see presets/scclabs-ecosystem-values.yaml).
+  ## Retained for one release for backward compatibility with legacy
+  ## training.scclabs.dev/instance-type label normalization.
   training:
     enabled: false
   ## SCCLabs Inference CRD (inference.scclabs.dev: InferenceDeployment)
