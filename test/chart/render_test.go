@@ -2302,15 +2302,88 @@ func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
 			"inference.scclabs.dev",
 			"inferencedeployments",
 			"inference-system",
+			"training-system",
+			"training.scclabs.dev",
+			"imgbuild.scclabs.dev",
+			"obs.scclabs.dev",
+			"voltrash.scclabs.dev",
+			"datadock.scclabs.dev",
+			"modeldock.scclabs.dev",
 		} {
 			if !strings.Contains(raw, want) {
 				t.Errorf("ecosystem preset render missing %q", want)
 			}
 		}
-		for _, a := range managerContainerArgs(t, objs) {
-			if strings.HasPrefix(a, "--trusted-sa-prefixes=") && strings.Contains(a, "inference-system") {
-				t.Errorf("ecosystem preset must NOT add inference-system to --trusted-sa-prefixes: %q", a)
+		// Verify thin-operator sibling aggregated ClusterRoles are rendered via rbac.extraAggregatedRoles
+		// and deprecated integrations.training-generated roles are NOT duplicated.
+		for _, wantRole := range []string{
+			"testrel-workspace-extra-training-edit",
+			"testrel-workspace-extra-training-view",
+			"testrel-workspace-extra-training-runner",
+			"testrel-workspace-extra-training-agent-view",
+			"testrel-workspace-extra-imgbuild-edit",
+			"testrel-workspace-extra-imgbuild-view",
+			"testrel-workspace-extra-observability-edit",
+			"testrel-workspace-extra-observability-view",
+			"testrel-workspace-extra-voltrash-edit",
+			"testrel-workspace-extra-voltrash-view",
+			"testrel-workspace-extra-datadock-edit",
+			"testrel-workspace-extra-datadock-view",
+			"testrel-workspace-extra-datadock-catalog",
+			"testrel-workspace-extra-modeldock-view",
+			"testrel-workspace-extra-modeldock-catalog",
+		} {
+			if findObject(objs, "ClusterRole", "", wantRole) == nil {
+				t.Errorf("ecosystem preset missing expected extra aggregated ClusterRole %q", wantRole)
 			}
+		}
+		if findObject(objs, "ClusterRole", "", "testrel-workspace-integration-training-edit") != nil {
+			t.Error("ecosystem preset should use rbac.extraAggregatedRoles for training rather than deprecated integrations.training")
+		}
+		if strings.Contains(raw, "metricsviews") {
+			t.Error("ecosystem preset must never grant observability metricsviews to tenant roles")
+		}
+		for _, a := range managerContainerArgs(t, objs) {
+			if strings.HasPrefix(a, "--trusted-sa-prefixes=") {
+				for _, forbidNS := range []string{"inference-system", "training-system", "devbox-system"} {
+					if strings.Contains(a, forbidNS) {
+						t.Errorf("ecosystem preset must NOT add %s to --trusted-sa-prefixes: %q", forbidNS, a)
+					}
+				}
+			}
+		}
+
+		// Verify NOTES.txt emits zero deprecation warnings for the updated ecosystem preset
+		// and emits a deprecation warning when legacy integrations.training.enabled=true is set.
+		chartDir := filepath.Join("..", "..", "charts", "workspace")
+		renderNotes := func(extraArgs ...string) string {
+			t.Helper()
+			args := append([]string{"install", "testrel", chartDir, "--namespace", "workspace-system", "--dry-run=client"}, extraArgs...)
+			cmd := exec.Command("helm", args...)
+			cmd.Env = append(cmd.Environ(), "KUBECONFIG=/dev/null")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("helm %v failed: %v\n%s", args, err, string(out))
+			}
+			_, notes, found := strings.Cut(string(out), "\nNOTES:\n")
+			if !found {
+				t.Fatalf("helm %v output missing NOTES section:\n%s", args, string(out))
+			}
+			return notes
+		}
+
+		notesPreset := renderNotes(
+			"-f", presetPath,
+			"--set", "webhook.enabled=true",
+			"--set", "certManager.enabled=true",
+		)
+		if strings.Contains(notesPreset, "DEPRECATION WARNINGS") {
+			t.Errorf("ecosystem preset NOTES.txt should not emit deprecation warnings:\n%s", notesPreset)
+		}
+
+		notesDeprecated := renderNotes("--set", "integrations.training.enabled=true")
+		if !strings.Contains(notesDeprecated, "integrations.training.enabled is deprecated") {
+			t.Errorf("expected integrations.training.enabled deprecation warning in NOTES.txt:\n%s", notesDeprecated)
 		}
 	})
 }

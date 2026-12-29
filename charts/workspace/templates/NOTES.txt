@@ -56,6 +56,9 @@ uninstalls, pre-create them and set identity.createNamespaces=false.
 {{- if $platNet.sandboxNamespace }}
 {{-   $deprecations = append $deprecations "platform.config.network.sandboxNamespace is deprecated; migrate to platform.config.network.globalIngressAllowNamespaces (scheduled for removal in v0.30)." }}
 {{- end }}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "training" "context" .)) "true" }}
+{{-   $deprecations = append $deprecations "integrations.training.enabled is deprecated; migrate to admissionPolicy.extraTrustedControllerNamespaces (training-system) and rbac.extraAggregatedRoles (scheduled for removal in v0.30)." }}
+{{- end }}
 {{- if gt (len $deprecations) 0 }}
 
 DEPRECATION WARNINGS:

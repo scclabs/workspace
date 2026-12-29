@@ -101,8 +101,13 @@ func TestConsistencyDocsAndChartPlatformConfigParseStrict(t *testing.T) {
 				if !cfg.Integrations.Inference {
 					t.Errorf("expected ecosystem preset to enable integrations.inference, got %+v", cfg.Integrations)
 				}
-				if !slices.Contains(cfg.Security.TrustedControllerNamespaces, "inference-system") {
-					t.Errorf("expected ecosystem preset to include inference-system in trustedControllerNamespaces, got %v", cfg.Security.TrustedControllerNamespaces)
+				if cfg.Integrations.Training {
+					t.Errorf("expected ecosystem preset to migrate training off deprecated integrations.training, got %+v", cfg.Integrations)
+				}
+				for _, wantNS := range []string{"inference-system", "training-system"} {
+					if !slices.Contains(cfg.Security.TrustedControllerNamespaces, wantNS) {
+						t.Errorf("expected ecosystem preset to include %q in trustedControllerNamespaces, got %v", wantNS, cfg.Security.TrustedControllerNamespaces)
+					}
 				}
 			},
 		},
