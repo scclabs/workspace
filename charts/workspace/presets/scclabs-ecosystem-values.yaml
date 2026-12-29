@@ -68,6 +68,38 @@ admissionPolicy:
   forbiddenCNIAnnotations:
     - ipam.spidernet.io/ip
     - ipam.spidernet.io/ips
+  ## Declarative extension hooks for onboarding additional open-source or sibling
+  ## operators without editing workspace source code:
+  ##
+  ## extraTrustedControllerNamespaces:
+  ##   - spark-operator
+  ##   - argo-workflows
+  ## protectedPVCSuffixes:
+  ##   - "-rootdisk"
+  ##   - "-docker"
+  ##   - "-snapshot"
+  ## protectedPodAnnotationPrefixes:
+  ##   - "custom-nri.scclabs.dev/"
+  ## controllerOwnedMetadataPrefixes:
+  ##   - prefix: "workflow.scclabs.dev/"
+  ##     controllerNamespaces:
+  ##       - workflow-system
+
+## Declarative RBAC aggregation for additional open-source or sibling CRDs
+## (strictly validated at Helm render time against wildcards, RBAC/Secret/Node/
+## NetworkPolicy privilege escalation, and write verbs on read-only tiers):
+##
+## rbac:
+##   extraAggregatedRoles:
+##     - name: spark
+##       editRules:
+##         - apiGroups: ["sparkoperator.k8s.io"]
+##           resources: ["sparkapplications", "scheduledsparkapplications"]
+##           verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+##       viewRules:
+##         - apiGroups: ["sparkoperator.k8s.io"]
+##           resources: ["sparkapplications", "scheduledsparkapplications"]
+##           verbs: ["get", "list", "watch"]
 
 platform:
   config:

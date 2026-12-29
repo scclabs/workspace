@@ -1,7 +1,8 @@
 {{- $adm := .Values.admissionPolicy | default dict }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
-{{- if and (eq (include "workspace.enforceTenantSecurityPolicy" .) "true") (or $overlayNRI $devbox) }}
+{{- $extraPodAnnPrefixesCEL := include "workspace.extraProtectedPodAnnotationPrefixesCEL" . }}
+{{- if and (eq (include "workspace.enforceTenantSecurityPolicy" .) "true") (or $overlayNRI $devbox (ne $extraPodAnnPrefixesCEL "")) }}
 {{- $podHardeningName := include "workspace.resourceName" (dict "suffix" "pod-hardening-policy" "context" $) }}
 {{- $workloadHardeningName := include "workspace.resourceName" (dict "suffix" "workload-hardening-policy" "context" $) }}
 {{- $trustedCEL := include "workspace.trustedSAPrefixesCEL" . }}
@@ -121,6 +122,20 @@ spec:
              (!k.startsWith('docker.nri.scclabs.dev/') && !k.startsWith('resview.nri.scclabs.dev/')) ||
              (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])))))
     message: "docker.nri.scclabs.dev/* and resview.nri.scclabs.dev/* annotations are platform-managed and immutable for tenant callers"
+    reason: Forbidden
+  {{- end }}
+  {{- if $extraPodAnnPrefixesCEL }}
+  - expression: >-
+      variables.isCreate
+        ? !(has(object.metadata.annotations) && object.metadata.annotations.exists(k,
+            [{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p))))
+        : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+             ![{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+             (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+           (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+             ![{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+             (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))))
+    message: "Configured protected Pod annotation prefixes are platform-managed and immutable for tenant callers"
     reason: Forbidden
   {{- end }}
 ---
@@ -279,6 +294,41 @@ spec:
            (k in variables.podTemplate.metadata.annotations) &&
            variables.podTemplate.metadata.annotations[k] == variables.oldPodTemplate.metadata.annotations[k])))
     message: "docker.nri.scclabs.dev/* and resview.nri.scclabs.dev/* annotations are reserved for platform controllers"
+    reason: Forbidden
+  {{- end }}
+  {{- if $extraPodAnnPrefixesCEL }}
+  - expression: >-
+      (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+        ![{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+        (variables.isUpdate && has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) &&
+         oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+      (!variables.isUpdate || !has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+        ![{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+        (has(object.metadata.annotations) && (k in object.metadata.annotations) &&
+         object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
+      (!has(variables.jobTemplateMeta.annotations) ||
+        variables.jobTemplateMeta.annotations.all(k,
+          ![{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+          (variables.isUpdate && has(variables.oldJobTemplateMeta.annotations) && (k in variables.oldJobTemplateMeta.annotations) &&
+           variables.oldJobTemplateMeta.annotations[k] == variables.jobTemplateMeta.annotations[k]))) &&
+      (!variables.isUpdate || !has(variables.oldJobTemplateMeta.annotations) ||
+        variables.oldJobTemplateMeta.annotations.all(k,
+          ![{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+          (has(variables.jobTemplateMeta.annotations) && (k in variables.jobTemplateMeta.annotations) &&
+           variables.jobTemplateMeta.annotations[k] == variables.oldJobTemplateMeta.annotations[k]))) &&
+      (!(has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations)) ||
+        variables.podTemplate.metadata.annotations.all(k,
+          ![{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+          (variables.isUpdate && has(variables.oldPodTemplate.metadata) &&
+           has(variables.oldPodTemplate.metadata.annotations) && (k in variables.oldPodTemplate.metadata.annotations) &&
+           variables.oldPodTemplate.metadata.annotations[k] == variables.podTemplate.metadata.annotations[k]))) &&
+      (!variables.isUpdate || !(has(variables.oldPodTemplate.metadata) && has(variables.oldPodTemplate.metadata.annotations)) ||
+        variables.oldPodTemplate.metadata.annotations.all(k,
+          ![{{ $extraPodAnnPrefixesCEL }}].exists(p, k.startsWith(p)) ||
+          (has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.annotations) &&
+           (k in variables.podTemplate.metadata.annotations) &&
+           variables.podTemplate.metadata.annotations[k] == variables.oldPodTemplate.metadata.annotations[k])))
+    message: "Configured protected Pod annotation prefixes are reserved for platform controllers"
     reason: Forbidden
   {{- end }}
 ---

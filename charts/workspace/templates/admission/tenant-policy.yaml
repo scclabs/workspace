@@ -12,6 +12,8 @@
 {{- $reservedSecretPrefixesCEL := include "workspace.reservedSecretPrefixesCEL" . }}
 {{- $reservedSecretSuffixesCEL := include "workspace.reservedSecretSuffixesCEL" . }}
 {{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
+{{- $protectedPVCSuffixesCEL := include "workspace.protectedPVCSuffixesCEL" . }}
+{{- $ctrlOwnedMetaPrefixesCEL := include "workspace.controllerOwnedMetadataPrefixesCEL" . }}
 {{- $allowedRuntimeClassesCEL := include "workspace.allowedRuntimeClassesCEL" . }}
 {{- $forbiddenAccelEnvsCEL := include "workspace.forbiddenAcceleratorEnvKeysCEL" . }}
 {{- $allowedVoidAccelEnvCEL := include "workspace.allowedVoidAcceleratorEnvCEL" . }}
@@ -137,9 +139,9 @@ spec:
         (has(oldObject.metadata.labels) && oldObject.metadata.labels.exists(k, k.startsWith('devbox.scclabs.dev/'))) ||
         (has(oldObject.metadata.annotations) && oldObject.metadata.annotations.exists(k, k.startsWith('devbox.scclabs.dev/')))
         {{- end }}
-        {{- if $inference }} ||
-        (has(oldObject.metadata.labels) && oldObject.metadata.labels.exists(k, k.startsWith('inference.scclabs.dev/'))) ||
-        (has(oldObject.metadata.annotations) && oldObject.metadata.annotations.exists(k, k.startsWith('inference.scclabs.dev/')))
+        {{- if $ctrlOwnedMetaPrefixesCEL }} ||
+        (has(oldObject.metadata.labels) && oldObject.metadata.labels.exists(k, [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p)))) ||
+        (has(oldObject.metadata.annotations) && oldObject.metadata.annotations.exists(k, [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))))
         {{- end }}
       )
   - name: hasParentWorkloadOwner
@@ -539,9 +541,10 @@ spec:
           {{- end }}) &&
         (!has(object.spec.volumes) || object.spec.volumes.all(v,
           (has(v.emptyDir) || has(v.persistentVolumeClaim) || has(v.configMap) ||
-           has(v.secret) || has(v.downwardAPI) || has(v.projected) || has(v.ephemeral)) &&
+           has(v.secret) || has(v.downwardAPI) || has(v.projected) || has(v.ephemeral))
+          {{- if $protectedPVCSuffixesCEL }} &&
           (!has(v.persistentVolumeClaim) || !has(v.persistentVolumeClaim.claimName) ||
-           (!v.persistentVolumeClaim.claimName.endsWith('-rootdisk') && !v.persistentVolumeClaim.claimName.endsWith('-docker'))
+           ![{{ $protectedPVCSuffixesCEL }}].exists(s, v.persistentVolumeClaim.claimName.endsWith(s))
            {{- if $devbox }}
            || (variables.isDevBoxPod &&
                (v.persistentVolumeClaim.claimName == variables.devBoxOwnerName + '-rootdisk' ||
@@ -549,9 +552,10 @@ spec:
            {{- end }}) &&
           (!has(v.ephemeral) || !has(v.ephemeral.volumeClaimTemplate) || !has(v.ephemeral.volumeClaimTemplate.spec) || (
            (!has(v.ephemeral.volumeClaimTemplate.spec.dataSource) || !has(v.ephemeral.volumeClaimTemplate.spec.dataSource.kind) || v.ephemeral.volumeClaimTemplate.spec.dataSource.kind != 'PersistentVolumeClaim' || !has(v.ephemeral.volumeClaimTemplate.spec.dataSource.name) ||
-            (!v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith('-rootdisk') && !v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith('-docker'))) &&
+            ![{{ $protectedPVCSuffixesCEL }}].exists(s, v.ephemeral.volumeClaimTemplate.spec.dataSource.name.endsWith(s))) &&
            (!has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef) || !has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.kind) || v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.kind != 'PersistentVolumeClaim' || !has(v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name) ||
-            (!v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name.endsWith('-rootdisk') && !v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name.endsWith('-docker'))))) &&
+            ![{{ $protectedPVCSuffixesCEL }}].exists(s, v.ephemeral.volumeClaimTemplate.spec.dataSourceRef.name.endsWith(s)))))
+          {{- end }} &&
           (!has(v.emptyDir) || !has(v.emptyDir.medium) || v.emptyDir.medium != 'Memory' ||
            (has(dyn(v.emptyDir).sizeLimit) && quantity(string(dyn(v.emptyDir).sizeLimit)).isGreaterThan(quantity('0')))))))) &&
       (!variables.isCreate ||
@@ -646,9 +650,9 @@ spec:
              !(variables.isVerifiedPlatformPod && k == 'security.workspace.scclabs.dev/trusted-workload'))) &&
            {{- end }}
            (variables.isVerifiedPlatformPod || (
-             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class' && !variables.hasParentWorkloadOwner{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || (k.startsWith('security.workspace.scclabs.dev/'){{- if and (or $inference $devbox) $webhookFailClosed }} && !(variables.nsWebhookMutated && k == 'security.workspace.scclabs.dev/agent-kubeapi' && ({{ if $inference }}variables.isInferenceEPPPod{{ end }}{{ if and $inference $devbox }} || {{ end }}{{ if $devbox }}variables.isDevBoxPod{{ end }})){{- end }}){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
-             {{- if or $protectedMetaPrefixesCEL $inference }} &&
-             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, {{ if $inference }}(!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{ if $protectedMetaPrefixesCEL }} || {{ end }}{{ end }}{{ if $protectedMetaPrefixesCEL }}[{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{ end }}))
+             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class' && !variables.hasParentWorkloadOwner{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || (k.startsWith('security.workspace.scclabs.dev/'){{- if and (or $inference $devbox) $webhookFailClosed }} && !(variables.nsWebhookMutated && k == 'security.workspace.scclabs.dev/agent-kubeapi' && ({{ if $inference }}variables.isInferenceEPPPod{{ end }}{{ if and $inference $devbox }} || {{ end }}{{ if $devbox }}variables.isDevBoxPod{{ end }})){{- end }}){{- if $ctrlOwnedMetaPrefixesCEL }} || (!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
+             {{- if or $protectedMetaPrefixesCEL $ctrlOwnedMetaPrefixesCEL }} &&
+             !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, {{ if $ctrlOwnedMetaPrefixesCEL }}(!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{ if $protectedMetaPrefixesCEL }} || {{ end }}{{ end }}{{ if $protectedMetaPrefixesCEL }}[{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{ end }}))
              {{- end }})) &&
            (!(variables.hasCNIAnnotation || variables.hasRDMADeviceResource)
              {{- if $webhookFailClosed }}
@@ -657,17 +661,17 @@ spec:
            ))
         : ((!has(object.metadata.annotations) || object.metadata.annotations.all(k,
              (variables.isMultusController && k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) ||
-             !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $forbiddenCNICEL }} || (k in [{{ $forbiddenCNICEL }}]){{- end }} || k.startsWith('security.workspace.scclabs.dev/'){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+             !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $forbiddenCNICEL }} || (k in [{{ $forbiddenCNICEL }}]){{- end }} || k.startsWith('security.workspace.scclabs.dev/'){{- if $ctrlOwnedMetaPrefixesCEL }} || (!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(oldObject.metadata.annotations) && (k in oldObject.metadata.annotations) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
            (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
              (variables.isMultusController && k in ['k8s.v1.cni.cncf.io/network-status', 'k8s.v1.cni.cncf.io/networks-status']) ||
-             !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $forbiddenCNICEL }} || (k in [{{ $forbiddenCNICEL }}]){{- end }} || k.startsWith('security.workspace.scclabs.dev/'){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+             !([{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)){{- if $forbiddenCNICEL }} || (k in [{{ $forbiddenCNICEL }}]){{- end }} || k.startsWith('security.workspace.scclabs.dev/'){{- if $ctrlOwnedMetaPrefixesCEL }} || (!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(object.metadata.annotations) && (k in object.metadata.annotations) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))) &&
            (!has(object.metadata.labels) || object.metadata.labels.all(k,
-             !(k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class'{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/'){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+             !(k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class'{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/'){{- if $ctrlOwnedMetaPrefixesCEL }} || (!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(oldObject.metadata.labels) && (k in oldObject.metadata.labels) && oldObject.metadata.labels[k] == object.metadata.labels[k]))) &&
            (!has(oldObject.metadata.labels) || oldObject.metadata.labels.all(k,
-             !(k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class'{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/'){{- if $inference }} || (!variables.isSystemController && k.startsWith('inference.scclabs.dev/')){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
+             !(k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class'{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || k.startsWith('security.workspace.scclabs.dev/'){{- if $ctrlOwnedMetaPrefixesCEL }} || (!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}) ||
              (has(object.metadata.labels) && (k in object.metadata.labels) && object.metadata.labels[k] == oldObject.metadata.labels[k])))))
     message: "Multus/CNI/IPAM annotations, security.workspace.scclabs.dev/* and protected platform metadata, ungranted MIG resources, and RDMA device resources are platform-managed and immutable; enable RDMA via workspace.scclabs.dev/rdma=true on a multi-node workload or MIG via a curated MIG InstanceType"
     reason: Forbidden

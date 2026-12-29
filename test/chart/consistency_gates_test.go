@@ -165,6 +165,33 @@ func TestConsistencyDocsAndChartPlatformConfigParseStrict(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "declarative-values-integrations",
+			args: []string{
+				"--set", "crd.enabled=false",
+				"--set", "admissionPolicy.extraTrustedControllerNamespaces[0]=spark-operator",
+				"--set", "admissionPolicy.protectedPVCSuffixes[0]=-rootdisk",
+				"--set", "admissionPolicy.protectedPVCSuffixes[1]=-snapshot",
+				"--set", "admissionPolicy.protectedPodAnnotationPrefixes[0]=custom-nri.example.io/",
+				"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].prefix=serving.example.io/",
+				"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].controllerNamespaces[0]=serving-system",
+			},
+			post: func(t *testing.T, cfg *platform.Config) {
+				if !slices.Contains(cfg.Security.TrustedControllerNamespaces, "spark-operator") ||
+					!slices.Contains(cfg.Security.TrustedControllerNamespaces, "serving-system") {
+					t.Errorf("expected spark-operator and serving-system in trustedControllerNamespaces, got %v", cfg.Security.TrustedControllerNamespaces)
+				}
+				if !slices.Contains(cfg.Security.ProtectedPVCSuffixes, "-snapshot") {
+					t.Errorf("expected -snapshot in protectedPVCSuffixes, got %v", cfg.Security.ProtectedPVCSuffixes)
+				}
+				if !slices.Contains(cfg.Security.ProtectedPodAnnotationPrefixes, "custom-nri.example.io/") {
+					t.Errorf("expected custom-nri.example.io/ in protectedPodAnnotationPrefixes, got %v", cfg.Security.ProtectedPodAnnotationPrefixes)
+				}
+				if len(cfg.Security.ControllerOwnedMetadataPrefixes) != 1 || cfg.Security.ControllerOwnedMetadataPrefixes[0].Prefix != "serving.example.io/" {
+					t.Errorf("unexpected controllerOwnedMetadataPrefixes: %+v", cfg.Security.ControllerOwnedMetadataPrefixes)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -493,6 +520,20 @@ func TestConsistencyRenderedVAPsCompileCEL(t *testing.T) {
 				"--set", "platform.config.gpu.vendorRules[0].runtimeClassName=acme-xpu",
 				"--set", "platform.config.gpu.vendorRules[0].voidIsolationEnvs.ACME_VISIBLE_DEVICES=none",
 				"--set", "platform.config.gpu.vendorRules[0].forbiddenEnvKeys[0]=ACME_VISIBLE_DEVICES",
+			},
+		},
+		{
+			name: "declarative-values-integrations",
+			args: []string{
+				"--set", "crd.enabled=false",
+				"--set", "webhook.enabled=true",
+				"--set", "certManager.enabled=true",
+				"--set", "admissionPolicy.extraTrustedControllerNamespaces[0]=spark-operator",
+				"--set", "admissionPolicy.protectedPVCSuffixes[0]=-rootdisk",
+				"--set", "admissionPolicy.protectedPVCSuffixes[1]=-snapshot",
+				"--set", "admissionPolicy.protectedPodAnnotationPrefixes[0]=custom-nri.example.io/",
+				"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].prefix=serving.example.io/",
+				"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].controllerNamespaces[0]=serving-system",
 			},
 		},
 	}

@@ -612,11 +612,15 @@ bypassing them. Returns JSON {"items": [...]}.
 {{/*
 Explicit allowlist of trusted system controller namespaces for VAPs and
 platform.config.security.trustedControllerNamespaces.
-Defaults to ["kube-system", "kueue-system"] plus enabled integration controller namespaces.
+Defaults to ["kube-system", "kueue-system"] plus enabled integration controller
+namespaces, always unioned with admissionPolicy.extraTrustedControllerNamespaces
+and admissionPolicy.controllerOwnedMetadataPrefixes[].controllerNamespaces.
 Returns JSON {"items": [...]}.
 */}}
 {{- define "workspace.trustedControllerNamespacesData" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $accountsNS := include "workspace.accountsNamespace" . -}}
+{{- $managersNS := include "workspace.managersNamespace" . -}}
 {{- $list := list -}}
 {{- if and (hasKey $adm "trustedControllerNamespaces") (not (kindIs "invalid" $adm.trustedControllerNamespaces)) -}}
 {{-   $list = $adm.trustedControllerNamespaces -}}
@@ -647,7 +651,25 @@ Returns JSON {"items": [...]}.
 {{-     $list = append $list "agent-sandbox-system" -}}
 {{-   end -}}
 {{- end -}}
-{{- $_ := include "workspace.celStringList" (dict "items" $list "field" "admissionPolicy.trustedControllerNamespaces") -}}
+{{- if and (hasKey $adm "extraTrustedControllerNamespaces") (not (kindIs "invalid" $adm.extraTrustedControllerNamespaces)) -}}
+{{-   if not (kindIs "slice" $adm.extraTrustedControllerNamespaces) -}}
+{{-     fail "admissionPolicy.extraTrustedControllerNamespaces must be a list" -}}
+{{-   end -}}
+{{-   range $i, $rawNS := $adm.extraTrustedControllerNamespaces -}}
+{{-     $ns := include "workspace.validateDNS1123Label" (dict "value" (toString $rawNS) "field" (printf "admissionPolicy.extraTrustedControllerNamespaces[%d]" $i)) -}}
+{{-     if or (eq $ns $accountsNS) (eq $ns $managersNS) -}}
+{{-       fail (printf "admissionPolicy.extraTrustedControllerNamespaces[%d] must not reference identity namespace %q" $i $ns) -}}
+{{-     end -}}
+{{-     $list = append $list $ns -}}
+{{-   end -}}
+{{- end -}}
+{{- $ctrlMetaRules := (include "workspace.controllerOwnedMetadataRulesData" . | fromJson).items -}}
+{{- range $rule := $ctrlMetaRules -}}
+{{-   range $cns := $rule.controllerNamespaces -}}
+{{-     $list = append $list $cns -}}
+{{-   end -}}
+{{- end -}}
+{{- $_ := include "workspace.celStringList" (dict "items" ($list | uniq) "field" "admissionPolicy.trustedControllerNamespaces") -}}
 {{- dict "items" ($list | uniq) | toJson -}}
 {{- end }}
 
@@ -1266,4 +1288,329 @@ spec:
         operator: DoesNotExist
       {{- end }}
 {{- end }}
+{{- end }}
+
+{{/*
+Protected PVC suffixes forbidden from tenant mounting and dataSource/dataSourceRef
+cloning across tenant-policy, secret-policy, agent-guard-policy, job-helper-policy,
+and webhooks. Defaults to ["-rootdisk", "-docker"] when admissionPolicy.protectedPVCSuffixes
+is unset/null; always retains "-rootdisk" and "-docker" when integrations.devbox.enabled=true.
+Returns JSON {"items": [...], "explicit": bool}.
+*/}}
+{{- define "workspace.protectedPVCSuffixesData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $sec := (((.Values.platform | default dict).config | default dict).security | default dict) -}}
+{{- $explicit := false -}}
+{{- $items := list "-rootdisk" "-docker" -}}
+{{- if and (hasKey $adm "protectedPVCSuffixes") (not (kindIs "invalid" $adm.protectedPVCSuffixes)) -}}
+{{-   if not (kindIs "slice" $adm.protectedPVCSuffixes) -}}
+{{-     fail "admissionPolicy.protectedPVCSuffixes must be a list" -}}
+{{-   end -}}
+{{-   $items = $adm.protectedPVCSuffixes -}}
+{{-   $explicit = true -}}
+{{- else if and (hasKey $sec "protectedPVCSuffixes") (not (kindIs "invalid" $sec.protectedPVCSuffixes)) -}}
+{{-   if not (kindIs "slice" $sec.protectedPVCSuffixes) -}}
+{{-     fail "platform.config.security.protectedPVCSuffixes must be a list" -}}
+{{-   end -}}
+{{-   $items = $sec.protectedPVCSuffixes -}}
+{{-   $explicit = true -}}
+{{- end -}}
+{{- if and (hasKey $adm "protectedPVCSuffixes") (not (kindIs "invalid" $adm.protectedPVCSuffixes)) (hasKey $sec "protectedPVCSuffixes") (kindIs "slice" $sec.protectedPVCSuffixes) -}}
+{{-   $items = concat $items $sec.protectedPVCSuffixes -}}
+{{- end -}}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
+{{-   $items = concat $items (list "-rootdisk" "-docker") -}}
+{{- end -}}
+{{- $clean := list -}}
+{{- range $i, $raw := $items -}}
+{{-   $s := trim (toString $raw) -}}
+{{-   if or (lt (len $s) 2) (not (regexMatch "^[a-z0-9.-]+$" $s)) -}}
+{{-     fail (printf "protectedPVCSuffixes[%d] %q must be at least 2 characters matching ^[a-z0-9.-]+$" $i $raw) -}}
+{{-   end -}}
+{{-   $clean = append $clean $s -}}
+{{- end -}}
+{{- $clean = $clean | uniq -}}
+{{- if gt (len $clean) 0 -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $clean "field" "admissionPolicy.protectedPVCSuffixes") -}}
+{{- end -}}
+{{- dict "items" $clean "explicit" $explicit | toJson -}}
+{{- end }}
+
+{{- define "workspace.protectedPVCSuffixesCEL" -}}
+{{- $items := (include "workspace.protectedPVCSuffixesData" . | fromJson).items -}}
+{{- if gt (len $items) 0 -}}
+{{-   include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.protectedPVCSuffixes") -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Extra Pod/Workload annotation prefixes (ending in '/') reserved for trusted
+platform controllers (e.g. NRI / host runtime plugins) beyond built-in
+overlayNRI and DevBox annotations. Enforced in hardening-policy and webhooks.
+Returns JSON {"items": [...]}.
+*/}}
+{{- define "workspace.extraProtectedPodAnnotationPrefixesData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $sec := (((.Values.platform | default dict).config | default dict).security | default dict) -}}
+{{- $rawList := list -}}
+{{- if and (hasKey $adm "protectedPodAnnotationPrefixes") (not (kindIs "invalid" $adm.protectedPodAnnotationPrefixes)) -}}
+{{-   if not (kindIs "slice" $adm.protectedPodAnnotationPrefixes) -}}
+{{-     fail "admissionPolicy.protectedPodAnnotationPrefixes must be a list" -}}
+{{-   end -}}
+{{-   $rawList = concat $rawList $adm.protectedPodAnnotationPrefixes -}}
+{{- end -}}
+{{- if and (hasKey $sec "protectedPodAnnotationPrefixes") (not (kindIs "invalid" $sec.protectedPodAnnotationPrefixes)) -}}
+{{-   if not (kindIs "slice" $sec.protectedPodAnnotationPrefixes) -}}
+{{-     fail "platform.config.security.protectedPodAnnotationPrefixes must be a list" -}}
+{{-   end -}}
+{{-   $rawList = concat $rawList $sec.protectedPodAnnotationPrefixes -}}
+{{- end -}}
+{{- $clean := list -}}
+{{- range $i, $raw := $rawList -}}
+{{-   $p := trim (toString $raw) -}}
+{{-   if or (not (hasSuffix "/" $p)) (not (regexMatch "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?/$" $p)) (gt (len $p) 254) -}}
+{{-     fail (printf "protectedPodAnnotationPrefixes[%d] %q must be a valid DNS domain prefix ending in '/'" $i $raw) -}}
+{{-   end -}}
+{{-   if or (eq $p "kubernetes.io/") (eq $p "k8s.io/") (hasSuffix ".kubernetes.io/" $p) (hasSuffix ".k8s.io/" $p) -}}
+{{-     fail (printf "protectedPodAnnotationPrefixes[%d] %q must not target reserved Kubernetes core prefixes" $i $raw) -}}
+{{-   end -}}
+{{-   $clean = append $clean $p -}}
+{{- end -}}
+{{- $clean = $clean | uniq -}}
+{{- if gt (len $clean) 0 -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $clean "field" "admissionPolicy.protectedPodAnnotationPrefixes") -}}
+{{- end -}}
+{{- dict "items" $clean | toJson -}}
+{{- end }}
+
+{{- define "workspace.extraProtectedPodAnnotationPrefixesCEL" -}}
+{{- $items := (include "workspace.extraProtectedPodAnnotationPrefixesData" . | fromJson).items -}}
+{{- if gt (len $items) 0 -}}
+{{-   include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.protectedPodAnnotationPrefixes") -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Controller-owned metadata prefix rules:
+  - prefix: "serving.example.io/"
+    controllerNamespaces: ["serving-system"]
+Automatically includes {prefix: "inference.scclabs.dev/", controllerNamespaces: ["inference-system"]}
+when integrations.inference.enabled=true. Merges admissionPolicy.controllerOwnedMetadataPrefixes
+and platform.config.security.controllerOwnedMetadataPrefixes by prefix.
+Returns JSON {"items": [{"prefix": "...", "controllerNamespaces": [...]}, ...]}.
+*/}}
+{{- define "workspace.controllerOwnedMetadataRulesData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $sec := (((.Values.platform | default dict).config | default dict).security | default dict) -}}
+{{- $accountsNS := include "workspace.accountsNamespace" . -}}
+{{- $managersNS := include "workspace.managersNamespace" . -}}
+{{- $rawEntries := list -}}
+{{- if eq (include "workspace.integrationEnabled" (dict "name" "inference" "context" .)) "true" -}}
+{{-   $rawEntries = append $rawEntries (dict "prefix" "inference.scclabs.dev/" "controllerNamespaces" (list "inference-system")) -}}
+{{- end -}}
+{{- if and (hasKey $adm "controllerOwnedMetadataPrefixes") (not (kindIs "invalid" $adm.controllerOwnedMetadataPrefixes)) -}}
+{{-   if not (kindIs "slice" $adm.controllerOwnedMetadataPrefixes) -}}
+{{-     fail "admissionPolicy.controllerOwnedMetadataPrefixes must be a list" -}}
+{{-   end -}}
+{{-   $rawEntries = concat $rawEntries $adm.controllerOwnedMetadataPrefixes -}}
+{{- end -}}
+{{- if and (hasKey $sec "controllerOwnedMetadataPrefixes") (not (kindIs "invalid" $sec.controllerOwnedMetadataPrefixes)) -}}
+{{-   if not (kindIs "slice" $sec.controllerOwnedMetadataPrefixes) -}}
+{{-     fail "platform.config.security.controllerOwnedMetadataPrefixes must be a list" -}}
+{{-   end -}}
+{{-   $rawEntries = concat $rawEntries $sec.controllerOwnedMetadataPrefixes -}}
+{{- end -}}
+{{- $byPrefix := dict -}}
+{{- $order := list -}}
+{{- $forbiddenCore := list "workspace.scclabs.dev/" "security.workspace.scclabs.dev/" "kueue.x-k8s.io/" "kubernetes.io/" "k8s.io/" -}}
+{{- range $i, $entry := $rawEntries -}}
+{{-   if not (kindIs "map" $entry) -}}
+{{-     fail (printf "controllerOwnedMetadataPrefixes[%d] must be a map with prefix and controllerNamespaces" $i) -}}
+{{-   end -}}
+{{-   $p := trim (toString ($entry.prefix | default "")) -}}
+{{-   if or (not (hasSuffix "/" $p)) (not (regexMatch "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?/$" $p)) (gt (len $p) 254) -}}
+{{-     fail (printf "controllerOwnedMetadataPrefixes[%d].prefix %q must be a valid DNS domain prefix ending in '/'" $i ($entry.prefix | default "")) -}}
+{{-   end -}}
+{{-   if or (has $p $forbiddenCore) (hasSuffix ".kubernetes.io/" $p) (hasSuffix ".k8s.io/" $p) -}}
+{{-     fail (printf "controllerOwnedMetadataPrefixes[%d].prefix %q must not override reserved platform or Kubernetes prefixes" $i $p) -}}
+{{-   end -}}
+{{-   $nsList := $entry.controllerNamespaces -}}
+{{-   if or (not (kindIs "slice" $nsList)) (eq (len $nsList) 0) -}}
+{{-     fail (printf "controllerOwnedMetadataPrefixes[%d].controllerNamespaces must be a non-empty list of namespaces" $i) -}}
+{{-   end -}}
+{{-   $cleanNS := list -}}
+{{-   range $j, $rawNS := $nsList -}}
+{{-     $ns := include "workspace.validateDNS1123Label" (dict "value" (toString $rawNS) "field" (printf "controllerOwnedMetadataPrefixes[%d].controllerNamespaces[%d]" $i $j)) -}}
+{{-     if or (eq $ns $accountsNS) (eq $ns $managersNS) -}}
+{{-       fail (printf "controllerOwnedMetadataPrefixes[%d].controllerNamespaces[%d] must not reference identity namespace %q" $i $j $ns) -}}
+{{-     end -}}
+{{-     $cleanNS = append $cleanNS $ns -}}
+{{-   end -}}
+{{-   if hasKey $byPrefix $p -}}
+{{-     $mergedNS := concat (index $byPrefix $p) $cleanNS | uniq -}}
+{{-     $_ := set $byPrefix $p $mergedNS -}}
+{{-   else -}}
+{{-     $order = append $order $p -}}
+{{-     $_ := set $byPrefix $p ($cleanNS | uniq) -}}
+{{-   end -}}
+{{- end -}}
+{{- $items := list -}}
+{{- range $p := $order -}}
+{{-   $items = append $items (dict "prefix" $p "controllerNamespaces" (index $byPrefix $p)) -}}
+{{- end -}}
+{{- if gt (len $order) 0 -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $order "field" "admissionPolicy.controllerOwnedMetadataPrefixes[].prefix") -}}
+{{- end -}}
+{{- dict "items" $items | toJson -}}
+{{- end }}
+
+{{- define "workspace.controllerOwnedMetadataPrefixesData" -}}
+{{- $rules := (include "workspace.controllerOwnedMetadataRulesData" . | fromJson).items -}}
+{{- $prefixes := list -}}
+{{- range $r := $rules -}}
+{{-   $prefixes = append $prefixes $r.prefix -}}
+{{- end -}}
+{{- dict "items" $prefixes | toJson -}}
+{{- end }}
+
+{{- define "workspace.controllerOwnedMetadataPrefixesCEL" -}}
+{{- $items := (include "workspace.controllerOwnedMetadataPrefixesData" . | fromJson).items -}}
+{{- if gt (len $items) 0 -}}
+{{-   include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.controllerOwnedMetadataPrefixes[].prefix") -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Render-time security guardrail validator for rbac.extraAggregatedRoles PolicyRules.
+Input dict:
+  - rule: PolicyRule map
+  - field: human-readable field path for error reporting
+  - readOnly: bool (viewRules, agentViewRules, catalogRules)
+  - forbidDeleteCollection: bool (viewRules, agentViewRules, runnerRules, catalogRules)
+  - isCatalog: bool (catalogRules)
+*/}}
+{{- define "workspace.validateExtraAggregatedRule" -}}
+{{- $rule := .rule -}}
+{{- $field := .field -}}
+{{- $readOnly := .readOnly | default false -}}
+{{- $forbidDeleteCollection := .forbidDeleteCollection | default false -}}
+{{- if not (kindIs "map" $rule) -}}
+{{-   fail (printf "%s must be a PolicyRule map" $field) -}}
+{{- end -}}
+{{- if hasKey $rule "nonResourceURLs" -}}
+{{-   fail (printf "%s must not specify nonResourceURLs" $field) -}}
+{{- end -}}
+{{- $apiGroups := $rule.apiGroups -}}
+{{- if or (not (kindIs "slice" $apiGroups)) (eq (len $apiGroups) 0) -}}
+{{-   fail (printf "%s.apiGroups must be a non-empty list" $field) -}}
+{{- end -}}
+{{- $forbiddenGroups := list
+      "*"
+      "rbac.authorization.k8s.io"
+      "apiextensions.k8s.io"
+      "admissionregistration.k8s.io"
+      "certificates.k8s.io"
+      "authentication.k8s.io"
+      "authorization.k8s.io"
+      "coordination.k8s.io"
+      "apiregistration.k8s.io"
+      "scheduling.k8s.io"
+      "storage.k8s.io"
+      "cilium.io"
+      "k8s.cni.cncf.io"
+    -}}
+{{- $hasCoreGroup := false -}}
+{{- $hasKueueGroup := false -}}
+{{- $hasWorkspaceGroup := false -}}
+{{- range $gi, $g := $apiGroups -}}
+{{-   if not (kindIs "string" $g) -}}
+{{-     fail (printf "%s.apiGroups[%d] must be a string" $field $gi) -}}
+{{-   end -}}
+{{-   if or (contains "*" $g) (regexMatch "\\s" $g) -}}
+{{-     fail (printf "%s.apiGroups[%d] %q must not contain wildcards or whitespace" $field $gi $g) -}}
+{{-   end -}}
+{{-   if has $g $forbiddenGroups -}}
+{{-     fail (printf "%s.apiGroups[%d] %q is forbidden in tenant aggregated roles" $field $gi $g) -}}
+{{-   end -}}
+{{-   if eq $g "" -}}
+{{-     $hasCoreGroup = true -}}
+{{-   end -}}
+{{-   if eq $g "kueue.x-k8s.io" -}}
+{{-     $hasKueueGroup = true -}}
+{{-   end -}}
+{{-   if eq $g "workspace.scclabs.dev" -}}
+{{-     $hasWorkspaceGroup = true -}}
+{{-   end -}}
+{{- end -}}
+{{- if and $hasWorkspaceGroup (not $readOnly) -}}
+{{-   fail (printf "%s must not grant write-capable rules on workspace.scclabs.dev (only read-only view/agentView/catalog rules permitted)" $field) -}}
+{{- end -}}
+{{- $resources := $rule.resources -}}
+{{- if or (not (kindIs "slice" $resources)) (eq (len $resources) 0) -}}
+{{-   fail (printf "%s.resources must be a non-empty list" $field) -}}
+{{- end -}}
+{{- $forbiddenCoreBase := list "nodes" "namespaces" "persistentvolumes" "secrets" "serviceaccounts" "resourcequotas" "limitranges" "componentstatuses" -}}
+{{- $forbiddenCoreExact := list "pods/binding" "pods/exec" "pods/attach" "pods/portforward" "pods/ephemeralcontainers" "pods/proxy" "services/proxy" -}}
+{{- $forbiddenGlobalBase := list
+      "networkpolicies"
+      "ciliumnetworkpolicies"
+      "ciliumclusterwidenetworkpolicies"
+      "multi-networkpolicies"
+      "network-attachment-definitions"
+      "validatingadmissionpolicies"
+      "validatingadmissionpolicybindings"
+      "mutatingwebhookconfigurations"
+      "validatingwebhookconfigurations"
+      "clusterroles"
+      "clusterrolebindings"
+      "roles"
+      "rolebindings"
+      "customresourcedefinitions"
+      "podsecuritypolicies"
+      "runtimeclasses"
+      "priorityclasses"
+      "ingressclasses"
+      "ipaddresses"
+      "servicecidrs"
+    -}}
+{{- range $ri, $r := $resources -}}
+{{-   if or (not (kindIs "string" $r)) (eq (trim $r) "") (contains "*" $r) (regexMatch "\\s" $r) -}}
+{{-     fail (printf "%s.resources[%d] %q must be a non-empty resource name without wildcards or whitespace" $field $ri $r) -}}
+{{-   end -}}
+{{-   $baseRes := first (splitList "/" $r) -}}
+{{-   if has $baseRes $forbiddenGlobalBase -}}
+{{-     fail (printf "%s.resources[%d] %q is forbidden in tenant aggregated roles" $field $ri $r) -}}
+{{-   end -}}
+{{-   if and $hasCoreGroup (or (has $baseRes $forbiddenCoreBase) (has $r $forbiddenCoreExact)) -}}
+{{-     fail (printf "%s.resources[%d] %q in core API group is forbidden in tenant aggregated roles" $field $ri $r) -}}
+{{-   end -}}
+{{- end -}}
+{{- if hasKey $rule "resourceNames" -}}
+{{-   if not (kindIs "slice" $rule.resourceNames) -}}
+{{-     fail (printf "%s.resourceNames must be a list" $field) -}}
+{{-   end -}}
+{{-   range $ni, $rn := $rule.resourceNames -}}
+{{-     if or (not (kindIs "string" $rn)) (eq (trim $rn) "") (contains "*" $rn) -}}
+{{-       fail (printf "%s.resourceNames[%d] %q must be a non-empty name without wildcards" $field $ni $rn) -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- $verbs := $rule.verbs -}}
+{{- if or (not (kindIs "slice" $verbs)) (eq (len $verbs) 0) -}}
+{{-   fail (printf "%s.verbs must be a non-empty list" $field) -}}
+{{- end -}}
+{{- $allowedAllVerbs := list "get" "list" "watch" "create" "update" "patch" "delete" "deletecollection" -}}
+{{- $allowedROVerbs := list "get" "list" "watch" -}}
+{{- $mustBeReadOnly := or $readOnly $hasKueueGroup $hasWorkspaceGroup -}}
+{{- range $vi, $v := $verbs -}}
+{{-   if or (not (kindIs "string" $v)) (not (has $v $allowedAllVerbs)) -}}
+{{-     fail (printf "%s.verbs[%d] %q is not an allowed tenant RBAC verb" $field $vi $v) -}}
+{{-   end -}}
+{{-   if and $mustBeReadOnly (not (has $v $allowedROVerbs)) -}}
+{{-     fail (printf "%s.verbs[%d] %q is forbidden; only read-only verbs (get, list, watch) are permitted here" $field $vi $v) -}}
+{{-   end -}}
+{{-   if and $forbidDeleteCollection (eq $v "deletecollection") -}}
+{{-     fail (printf "%s.verbs[%d] \"deletecollection\" is forbidden for this role tier" $field $vi) -}}
+{{-   end -}}
+{{- end -}}
 {{- end }}

@@ -3,6 +3,7 @@
 {{- $policyName := include "workspace.resourceName" (dict "suffix" "agent-guard-policy" "context" $) }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
 {{- $managedByList := include "workspace.protectedManagedByCEL" . }}
+{{- $protectedPVCSuffixesCEL := include "workspace.protectedPVCSuffixesCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
 Anti-blast-radius ValidatingAdmissionPolicy for in-namespace ws-agent-runner
@@ -102,17 +103,19 @@ spec:
   - expression: "request.operation == 'CREATE' || !variables.oldManaged"
     message: "ws-agent-runner cannot update or delete platform-managed resources"
     reason: Forbidden
+  {{- if $protectedPVCSuffixesCEL }}
   - expression: >-
       request.resource.resource != 'persistentvolumeclaims' || (
         (request.operation == 'CREATE' ||
-         (!oldObject.metadata.name.endsWith('-rootdisk') && !oldObject.metadata.name.endsWith('-docker'))) &&
+         ![{{ $protectedPVCSuffixesCEL }}].exists(s, oldObject.metadata.name.endsWith(s))) &&
         (request.operation == 'DELETE' || !has(dyn(object).spec) || (
           (!has(dyn(object).spec.dataSource) || !has(dyn(object).spec.dataSource.kind) || dyn(object).spec.dataSource.kind != 'PersistentVolumeClaim' || !has(dyn(object).spec.dataSource.name) ||
-           (!dyn(object).spec.dataSource.name.endsWith('-rootdisk') && !dyn(object).spec.dataSource.name.endsWith('-docker'))) &&
+           ![{{ $protectedPVCSuffixesCEL }}].exists(s, dyn(object).spec.dataSource.name.endsWith(s))) &&
           (!has(dyn(object).spec.dataSourceRef) || !has(dyn(object).spec.dataSourceRef.kind) || dyn(object).spec.dataSourceRef.kind != 'PersistentVolumeClaim' || !has(dyn(object).spec.dataSourceRef.name) ||
-           (!dyn(object).spec.dataSourceRef.name.endsWith('-rootdisk') && !dyn(object).spec.dataSourceRef.name.endsWith('-docker'))))))
-    message: "ws-agent-runner cannot update, delete, or clone managed *-rootdisk or *-docker PVCs"
+           ![{{ $protectedPVCSuffixesCEL }}].exists(s, dyn(object).spec.dataSourceRef.name.endsWith(s))))))
+    message: "ws-agent-runner cannot update, delete, or clone reserved managed PVCs"
     reason: Forbidden
+  {{- end }}
   - expression: >-
       !variables.isWorkload || (variables.callerPod != '' && (
         request.operation == 'CREATE'

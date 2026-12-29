@@ -1,0 +1,98 @@
+{{- $rbac := .Values.rbac | default dict }}
+{{- $extEnabled := ($rbac.externalAccessRoles | default dict).enabled | default false }}
+{{- $extra := $rbac.extraAggregatedRoles | default list }}
+{{- if and (not (kindIs "invalid" $extra)) (not (kindIs "slice" $extra)) }}
+{{-   fail "rbac.extraAggregatedRoles must be a list" }}
+{{- end }}
+{{- $seen := dict }}
+{{- range $idx, $entry := $extra }}
+{{-   if not (kindIs "map" $entry) }}
+{{-     fail (printf "rbac.extraAggregatedRoles[%d] must be a map" $idx) }}
+{{-   end }}
+{{-   $rawName := toString ($entry.name | default "") }}
+{{-   $name := include "workspace.validateDNS1123Label" (dict "value" $rawName "field" (printf "rbac.extraAggregatedRoles[%d].name" $idx)) }}
+{{-   if hasKey $seen $name }}
+{{-     fail (printf "rbac.extraAggregatedRoles[%d].name %q is duplicated" $idx $name) }}
+{{-   end }}
+{{-   $_ := set $seen $name true }}
+{{-   $adminRules := $entry.adminRules | default list }}
+{{-   $editRules := $entry.editRules | default list }}
+{{-   $viewRules := $entry.viewRules | default list }}
+{{-   $runnerRules := list }}
+{{-   if hasKey $entry "runnerRules" }}
+{{-     $runnerRules = $entry.runnerRules | default list }}
+{{-   else if kindIs "slice" $editRules }}
+{{-     range $er := $editRules }}
+{{-       if kindIs "map" $er }}
+{{-         $erCopy := deepCopy $er }}
+{{-         if and (hasKey $erCopy "verbs") (kindIs "slice" $erCopy.verbs) }}
+{{-           $cleanVerbs := list }}
+{{-           range $v := $erCopy.verbs }}
+{{-             if ne (toString $v) "deletecollection" }}
+{{-               $cleanVerbs = append $cleanVerbs $v }}
+{{-             end }}
+{{-           end }}
+{{-           if gt (len $cleanVerbs) 0 }}
+{{-             $_ := set $erCopy "verbs" $cleanVerbs }}
+{{-             $runnerRules = append $runnerRules $erCopy }}
+{{-           end }}
+{{-         else }}
+{{-           $runnerRules = append $runnerRules $erCopy }}
+{{-         end }}
+{{-       else }}
+{{-         $runnerRules = append $runnerRules $er }}
+{{-       end }}
+{{-     end }}
+{{-   end }}
+{{-   $agentViewRules := $viewRules }}
+{{-   if hasKey $entry "agentViewRules" }}
+{{-     $agentViewRules = $entry.agentViewRules | default list }}
+{{-   end }}
+{{-   $catalogRules := $entry.catalogRules | default list }}
+{{-   $roleSpecs := list
+        (dict "key" "adminRules" "suffix" "admin" "aggLabel" "workspace.scclabs.dev/aggregate-to-admin" "rules" $adminRules "readOnly" false "forbidDeleteCollection" false "isCatalog" false "enabled" true)
+        (dict "key" "editRules" "suffix" "edit" "aggLabel" "workspace.scclabs.dev/aggregate-to-edit" "rules" $editRules "readOnly" false "forbidDeleteCollection" false "isCatalog" false "enabled" true)
+        (dict "key" "viewRules" "suffix" "view" "aggLabel" "workspace.scclabs.dev/aggregate-to-view" "rules" $viewRules "readOnly" true "forbidDeleteCollection" true "isCatalog" false "enabled" true)
+        (dict "key" "agentViewRules" "suffix" "agent-view" "aggLabel" "workspace.scclabs.dev/aggregate-to-agent-runner" "rules" $agentViewRules "readOnly" true "forbidDeleteCollection" true "isCatalog" false "enabled" true)
+        (dict "key" "runnerRules" "suffix" "runner" "aggLabel" "workspace.scclabs.dev/aggregate-to-external-runner" "rules" $runnerRules "readOnly" false "forbidDeleteCollection" true "isCatalog" false "enabled" $extEnabled)
+        (dict "key" "catalogRules" "suffix" "catalog" "aggLabel" "workspace.scclabs.dev/aggregate-to-catalog-viewer" "rules" $catalogRules "readOnly" true "forbidDeleteCollection" true "isCatalog" true "enabled" $extEnabled)
+      }}
+{{-   $hasAnyRule := false }}
+{{-   range $spec := $roleSpecs }}
+{{-     if not (kindIs "slice" $spec.rules) }}
+{{-       fail (printf "rbac.extraAggregatedRoles[%d].%s must be a list" $idx $spec.key) }}
+{{-     end }}
+{{-     if gt (len $spec.rules) 0 }}
+{{-       $hasAnyRule = true }}
+{{-       range $rIdx, $rule := $spec.rules }}
+{{-         $_ := include "workspace.validateExtraAggregatedRule" (dict
+              "rule" $rule
+              "field" (printf "rbac.extraAggregatedRoles[%d].%s[%d]" $idx $spec.key $rIdx)
+              "readOnly" $spec.readOnly
+              "forbidDeleteCollection" $spec.forbidDeleteCollection
+              "isCatalog" $spec.isCatalog
+            ) }}
+{{-       end }}
+{{-     end }}
+{{-   end }}
+{{-   if not $hasAnyRule }}
+{{-     fail (printf "rbac.extraAggregatedRoles[%d] (%q) must declare at least one non-empty rule list" $idx $name) }}
+{{-   end }}
+{{-   range $spec := $roleSpecs }}
+{{-     if and $spec.enabled (gt (len $spec.rules) 0) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "workspace.resourceName" (dict "suffix" (printf "extra-%s-%s" $name $spec.suffix) "context" $) }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+    app.kubernetes.io/name: {{ include "workspace.name" $ }}
+    helm.sh/chart: {{ $.Chart.Name }}-{{ $.Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    {{ $spec.aggLabel }}: "true"
+rules:
+{{- toYaml $spec.rules | nindent 0 }}
+{{-     end }}
+{{-   end }}
+{{- end }}

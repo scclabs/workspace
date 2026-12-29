@@ -195,7 +195,7 @@ func validateDevBoxWorkload(
 		}
 	}
 	if len(spec.Volumes) > 0 {
-		if err := validateTenantVolumes(spec.Volumes); err != nil {
+		if err := validateTenantVolumes(spec.Volumes, cfg); err != nil {
 			return err
 		}
 	}

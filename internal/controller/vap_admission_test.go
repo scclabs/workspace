@@ -257,6 +257,14 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 					_ = client.IgnoreNotFound(k8sClient.Delete(ctx, crd))
 				}
 			}
+			Eventually(func() bool {
+				served, err := OptionalAPIDiscovery(cfg)
+				if err != nil {
+					return false
+				}
+				return !served(schema.GroupVersionKind{Group: "kueue.x-k8s.io", Version: "v1beta2", Kind: "Workload"}) &&
+					!served(schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"})
+			}, 15*time.Second, 100*time.Millisecond).Should(BeTrue())
 		})
 
 		// Wait until API server serves kueue.x-k8s.io/v1beta2 and gateway.networking.k8s.io/v1.
@@ -2403,5 +2411,237 @@ var _ = Describe("Chart Tenant Policy Controlled MIG & Multi-Vendor GPU (F11)", 
 
 		// Contrast: the identical Pod in migNS (carrying webhook-mutate=true) is allowed.
 		Expect(jobCtrlCli.Create(ctx, tenantHardenedPod(newRDMAPod("granted-cni-ok", migNS)))).To(Succeed())
+	})
+})
+
+var _ = Describe("Declarative Values-Driven Admission Primitives", Ordered, func() {
+	const valNS = "vap-values-primitives-ns"
+
+	var (
+		createdObjs []*unstructured.Unstructured
+		tenantCli   client.Client
+		servingCli  client.Client
+		rsCtrlCli   client.Client
+		platformCli client.Client
+	)
+
+	BeforeAll(func() {
+		vaps := renderChartVAPsForRelease("vapdecl",
+			"--set", "kueue.enabled=false",
+			"--set", "admissionPolicy.extraTrustedControllerNamespaces[0]=spark-operator",
+			"--set", "admissionPolicy.protectedPVCSuffixes[0]=-rootdisk",
+			"--set", "admissionPolicy.protectedPVCSuffixes[1]=-docker",
+			"--set", "admissionPolicy.protectedPVCSuffixes[2]=-snapshot",
+			"--set", "admissionPolicy.protectedPodAnnotationPrefixes[0]=custom-nri.example.io/",
+			"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].prefix=serving.example.io/",
+			"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].controllerNamespaces[0]=serving-system",
+		)
+		var selected []*unstructured.Unstructured
+		for _, u := range vaps {
+			name := u.GetName()
+			if strings.Contains(name, "tenant-policy") ||
+				strings.Contains(name, "secret-policy") ||
+				strings.Contains(name, "pod-hardening-policy") ||
+				strings.Contains(name, "workload-hardening-policy") ||
+				strings.Contains(name, "job-helper-policy") {
+				selected = append(selected, u)
+			}
+		}
+		Expect(selected).NotTo(BeEmpty())
+
+		for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
+			for _, u := range selected {
+				if u.GetKind() != kind {
+					continue
+				}
+				obj := u.DeepCopy()
+				Expect(k8sClient.Create(ctx, obj)).To(Succeed(), "create %s/%s", obj.GetKind(), obj.GetName())
+				createdObjs = append(createdObjs, obj)
+			}
+		}
+		DeferCleanup(func() {
+			for _, obj := range slices.Backward(createdObjs) {
+				_ = client.IgnoreNotFound(k8sClient.Delete(ctx, obj))
+			}
+		})
+
+		ns := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: valNS,
+				Labels: map[string]string{
+					naming.LabelSecurityPolicy:     naming.SecurityPolicyEnforce,
+					naming.LabelInstanceTypePolicy: string(v1.InstanceTypePolicyOptional),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, ns)) })
+
+		tenantCli = clientAsUser("system:serviceaccount:workspace-accounts:wsa-decl-alice")
+		servingCli = clientAsUser("system:serviceaccount:serving-system:controller")
+		rsCtrlCli = clientAsUser("system:serviceaccount:kube-system:replicaset-controller")
+		platformCli = clientAsUser("system:serviceaccount:workspace-system:vapdecl-workspace-controller-manager")
+
+		// Warm up all VAP informers and confirm zero CEL type warnings.
+		Eventually(func() bool {
+			probe := tenantHardenedPod(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "decl-warmup-probe",
+					Namespace:   valNS,
+					Annotations: map[string]string{"custom-nri.example.io/opt": "on"},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+				},
+			})
+			err := tenantCli.Create(ctx, probe, client.DryRunAll)
+			return apierrors.IsForbidden(err) && strings.Contains(err.Error(), "vapdecl-workspace-pod-hardening-policy")
+		}, 15*time.Second, 200*time.Millisecond).Should(BeTrue())
+
+		Eventually(func(g Gomega) {
+			for _, obj := range createdObjs {
+				if obj.GetKind() != "ValidatingAdmissionPolicy" {
+					continue
+				}
+				policy := &unstructured.Unstructured{}
+				policy.SetGroupVersionKind(obj.GroupVersionKind())
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), policy)).To(Succeed())
+				warns, _, _ := unstructured.NestedSlice(policy.Object, "status", "typeChecking", "expressionWarnings")
+				g.Expect(warns).To(BeEmpty(), "policy %s has CEL type warnings: %v", obj.GetName(), warns)
+			}
+		}, 15*time.Second, 200*time.Millisecond).Should(Succeed())
+	})
+
+	It("enforces custom protectedPVCSuffixes across Pod mount and PVC cloning", func() {
+		pod := tenantHardenedPod(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "snap-mount-denied", Namespace: valNS},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}},
+				Volumes: []corev1.Volume{{
+					Name: "snap",
+					VolumeSource: corev1.VolumeSource{
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "db-snapshot"},
+					},
+				}},
+			},
+		})
+		podErr := tenantCli.Create(ctx, pod)
+		Expect(podErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(podErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		pvcClone := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "clone-snap-denied", Namespace: valNS},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+				},
+				DataSource: &corev1.TypedLocalObjectReference{
+					Kind: "PersistentVolumeClaim",
+					Name: "db-snapshot",
+				},
+			},
+		}
+		pvcErr := tenantCli.Create(ctx, pvcClone)
+		Expect(pvcErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(pvcErr.Error()).To(ContainSubstring("secret-policy"))
+	})
+
+	It("enforces standalone protectedPodAnnotationPrefixes on Pod and Deployment CREATE/UPDATE", func() {
+		// Tenant CREATE with protected annotation prefix is denied by pod-hardening-policy & workload-hardening-policy.
+		badPod := tenantHardenedPod(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "nri-ann-denied",
+				Namespace:   valNS,
+				Annotations: map[string]string{"custom-nri.example.io/feature": "true"},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}}},
+		})
+		podErr := tenantCli.Create(ctx, badPod)
+		Expect(podErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(podErr.Error()).To(ContainSubstring("pod-hardening-policy"))
+
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "nri-dep", Namespace: valNS},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "nri"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels:      map[string]string{"app": "nri"},
+						Annotations: map[string]string{"custom-nri.example.io/feature": "true"},
+					},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}}},
+				},
+			},
+		}
+		depErr := tenantCli.Create(ctx, dep.DeepCopy())
+		Expect(depErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(depErr.Error()).To(ContainSubstring("workload-hardening-policy"))
+
+		// Trusted platform controller may create it; tenant UPDATE preserving annotation succeeds, stripping fails.
+		Expect(platformCli.Create(ctx, dep)).To(Succeed())
+
+		fetched := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(dep), fetched)).To(Succeed())
+		fetched.Spec.Replicas = new(int32(2))
+		Expect(tenantCli.Update(ctx, fetched)).To(Succeed())
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(dep), fetched)).To(Succeed())
+		delete(fetched.Spec.Template.Annotations, "custom-nri.example.io/feature")
+		stripErr := tenantCli.Update(ctx, fetched)
+		Expect(stripErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(stripErr.Error()).To(ContainSubstring("workload-hardening-policy"))
+	})
+
+	It("enforces controllerOwnedMetadataPrefixes across tenant denial, controller allow, and kube-system propagation", func() {
+		// 1. Tenant spoofing serving.example.io/* on Deployment or Pod -> DENIED.
+		spoofDep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "serving-spoof",
+				Namespace: valNS,
+				Labels:    map[string]string{"serving.example.io/model": "qwen"},
+			},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "srv"}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "srv"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}}},
+				},
+			},
+		}
+		spoofDepErr := tenantCli.Create(ctx, spoofDep.DeepCopy())
+		Expect(spoofDepErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(spoofDepErr.Error()).To(ContainSubstring("job-helper-policy"))
+
+		spoofPod := tenantHardenedPod(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "serving-pod-spoof",
+				Namespace: valNS,
+				Labels:    map[string]string{"serving.example.io/model": "qwen"},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "ubuntu:24.04"}}},
+		})
+		spoofPodErr := tenantCli.Create(ctx, spoofPod.DeepCopy())
+		Expect(spoofPodErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(spoofPodErr.Error()).To(ContainSubstring("tenant-policy"))
+
+		// 2. Controller SA in serving-system (auto-added to trustedControllerNamespaces) may create the Deployment.
+		validDep := spoofDep.DeepCopy()
+		validDep.Name = "serving-legit"
+		validDep.Spec.Template.Labels["serving.example.io/model"] = "qwen"
+		Expect(servingCli.Create(ctx, validDep)).To(Succeed())
+
+		// 3. Tenant cannot mutate the controller-owned Deployment spec.
+		fetchedDep := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(validDep), fetchedDep)).To(Succeed())
+		fetchedDep.Spec.Replicas = new(int32(3))
+		mutateErr := tenantCli.Update(ctx, fetchedDep)
+		Expect(mutateErr).To(Satisfy(apierrors.IsForbidden))
+		Expect(mutateErr.Error()).To(ContainSubstring("job-helper-policy"))
+
+		// 4. Downstream kube-system replicaset-controller propagating serving.example.io/* onto child Pod -> ALLOWED.
+		childPod := spoofPod.DeepCopy()
+		childPod.Name = "serving-child-pod"
+		Expect(rsCtrlCli.Create(ctx, childPod)).To(Succeed())
 	})
 })

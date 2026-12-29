@@ -350,6 +350,9 @@ else
     reservedSecretNames \
     reservedSecretPrefixes \
     exemptNamespaceSuffixes \
+    protectedPVCSuffixes \
+    protectedPodAnnotationPrefixes \
+    controllerOwnedMetadataPrefixes \
     blockedSharedSecretNames \
     vendorRules \
     resourcePrefix \

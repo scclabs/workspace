@@ -314,6 +314,15 @@ rbac:
     # Deprecated: use identity.accountsNamespace instead.
     accountsNamespace: ""
 
+  ## Declarative aggregated ClusterRoles for external/sibling/open-source CRDs
+  ## without modifying workspace templates or adding workspace labels to external Charts.
+  ## Each entry specifies a unique DNS-1123 name plus per-role rule lists
+  ## (editRules, viewRules, optional adminRules, runnerRules [defaults to editRules],
+  ## agentViewRules [defaults to viewRules], catalogRules).
+  ## Wildcard '*' apiGroups/resources/verbs, RBAC/CRD/Node/Secret/NetworkPolicy writes,
+  ## and write verbs on view/agentView/catalog rules are rejected at template render time.
+  extraAggregatedRoles: []
+
 ## Scoped identity namespaces, static platform roles, and RoleBinding scope VAP
 ## used by kubectl-ws for Tier 1 (platform/global managers) and Tier 2 (tenant users).
 identity:
@@ -462,6 +471,25 @@ admissionPolicy:
   # When null, defaults to ["kube-system", "kueue-system"] plus enabled integration
   # controller namespaces.
   trustedControllerNamespaces: null
+  # Additive controller namespaces appended to trustedControllerNamespaces (preserving
+  # built-in kube-system, kueue-system, and enabled integration defaults). Use this to
+  # onboard additional sibling or third-party workload controllers purely via values.
+  extraTrustedControllerNamespaces: []
+  # Managed PVC name suffixes protected from tenant Pod mounting, PVC/StatefulSet/ephemeral
+  # dataSource cloning, and ws-agent-runner modification. Defaults to ["-rootdisk", "-docker"]
+  # when null (set [] to disable custom suffix guards; integrations.devbox.enabled=true always
+  # retains "-rootdisk" and "-docker").
+  protectedPVCSuffixes: null
+  # Additional Pod/Workload annotation prefixes (ending with '/') reserved for platform
+  # controllers and locked immutable on UPDATE in pod-hardening-policy / workload-hardening-policy
+  # (e.g. custom NRI plugin annotation prefixes beyond overlayNRI / devbox).
+  protectedPodAnnotationPrefixes: []
+  # Metadata label/annotation prefixes owned by specific non-exempt workload controllers
+  # (e.g. [{prefix: "inference.scclabs.dev/", controllerNamespaces: ["inference-system"]}]).
+  # Tenant callers cannot forge or mutate these prefixes on Pods or core workloads, while
+  # system controllers (including the listed controllerNamespaces, auto-added to
+  # trustedControllerNamespaces) may stamp and propagate them.
+  controllerOwnedMetadataPrefixes: []
   # Also render transition VAP Bindings matching the legacy workspace.scclabs.dev/name
   # label (when the new split label is absent). Defaults to false to halve the number
   # of VAP Bindings and the per-admission CEL evaluation cost. Clusters upgraded from

@@ -315,23 +315,55 @@ func validateInferenceEPPPodSpec(spec *corev1.PodSpec, rdmaRequested bool, cfg *
 	return nil
 }
 
-func rejectInferenceMetadataDiff(metaKind string, cur, old map[string]string, isUpdate bool) error {
+func effectiveControllerOwnedMetadataPrefixes(cfg *platform.Config, enabledIntegrations map[string]bool) []string {
+	inferEnabled := isInferenceIntegrationEnabled(cfg, enabledIntegrations)
+	if cfg == nil {
+		if inferEnabled {
+			return []string{inferenceMetadataPrefix}
+		}
+		return nil
+	}
+	return cfg.Security.EffectiveControllerOwnedMetadataPrefixes(inferEnabled)
+}
+
+func matchesAnyPrefix(s string, prefixes []string) string {
+	for _, p := range prefixes {
+		if p != "" && strings.HasPrefix(s, p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func hasAnyPrefixKey(m map[string]string, prefixes []string) string {
+	for k := range m {
+		if p := matchesAnyPrefix(k, prefixes); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func rejectControllerOwnedMetadataDiff(metaKind string, cur, old map[string]string, isUpdate bool, prefixes []string) error {
+	if len(prefixes) == 0 {
+		return nil
+	}
 	for k, v := range cur {
-		if !strings.HasPrefix(k, inferenceMetadataPrefix) {
+		if matchesAnyPrefix(k, prefixes) == "" {
 			continue
 		}
 		if !isUpdate || old == nil {
-			return fmt.Errorf("%s %q is reserved for Inference controllers", metaKind, k)
+			return fmt.Errorf("%s %q is reserved for external system controllers", metaKind, k)
 		}
 		if ov, ok := old[k]; !ok || ov != v {
-			return fmt.Errorf("%s %q is reserved for Inference controllers", metaKind, k)
+			return fmt.Errorf("%s %q is reserved for external system controllers", metaKind, k)
 		}
 	}
 	if isUpdate {
 		for k := range old {
-			if strings.HasPrefix(k, inferenceMetadataPrefix) {
+			if matchesAnyPrefix(k, prefixes) != "" {
 				if _, ok := cur[k]; !ok {
-					return fmt.Errorf("%s %q is reserved for Inference controllers", metaKind, k)
+					return fmt.Errorf("%s %q is reserved for external system controllers", metaKind, k)
 				}
 			}
 		}
@@ -339,14 +371,15 @@ func rejectInferenceMetadataDiff(metaKind string, cur, old map[string]string, is
 	return nil
 }
 
-func validateInferenceWorkloadMetadata(
+func validateControllerOwnedWorkloadMetadata(
 	isUpdate bool,
 	env, oldEnv *workloadEnvelope,
 	templates, oldTemplates []extractedTemplate,
 	cronMeta, oldCronMeta *cronJobMetaState,
 	allowedController bool,
+	prefixes []string,
 ) error {
-	if env == nil || allowedController {
+	if env == nil || allowedController || len(prefixes) == 0 {
 		return nil
 	}
 	var oldTopLabels, oldTopAnns map[string]string
@@ -354,10 +387,10 @@ func validateInferenceWorkloadMetadata(
 		oldTopLabels = oldEnv.Metadata.Labels
 		oldTopAnns = oldEnv.Metadata.Annotations
 	}
-	if err := rejectInferenceMetadataDiff("label", env.Metadata.Labels, oldTopLabels, isUpdate); err != nil {
+	if err := rejectControllerOwnedMetadataDiff("label", env.Metadata.Labels, oldTopLabels, isUpdate, prefixes); err != nil {
 		return err
 	}
-	if err := rejectInferenceMetadataDiff("annotation", env.Metadata.Annotations, oldTopAnns, isUpdate); err != nil {
+	if err := rejectControllerOwnedMetadataDiff("annotation", env.Metadata.Annotations, oldTopAnns, isUpdate, prefixes); err != nil {
 		return err
 	}
 	if cronMeta != nil {
@@ -366,10 +399,10 @@ func validateInferenceWorkloadMetadata(
 			oldCronLabels = oldCronMeta.labels
 			oldCronAnns = oldCronMeta.annotations
 		}
-		if err := rejectInferenceMetadataDiff("label", cronMeta.labels, oldCronLabels, isUpdate); err != nil {
+		if err := rejectControllerOwnedMetadataDiff("label", cronMeta.labels, oldCronLabels, isUpdate, prefixes); err != nil {
 			return err
 		}
-		if err := rejectInferenceMetadataDiff("annotation", cronMeta.annotations, oldCronAnns, isUpdate); err != nil {
+		if err := rejectControllerOwnedMetadataDiff("annotation", cronMeta.annotations, oldCronAnns, isUpdate, prefixes); err != nil {
 			return err
 		}
 	}
@@ -380,17 +413,17 @@ func validateInferenceWorkloadMetadata(
 	for i := range templates {
 		ot, hasOld := oldByPath[templates[i].path]
 		if templates[i].parentMetaPath != "" {
-			if err := rejectInferenceMetadataDiff("label", templates[i].parentLabels, ot.parentLabels, isUpdate && hasOld); err != nil {
+			if err := rejectControllerOwnedMetadataDiff("label", templates[i].parentLabels, ot.parentLabels, isUpdate && hasOld, prefixes); err != nil {
 				return err
 			}
-			if err := rejectInferenceMetadataDiff("annotation", templates[i].parentAnnotations, ot.parentAnnotations, isUpdate && hasOld); err != nil {
+			if err := rejectControllerOwnedMetadataDiff("annotation", templates[i].parentAnnotations, ot.parentAnnotations, isUpdate && hasOld, prefixes); err != nil {
 				return err
 			}
 		}
-		if err := rejectInferenceMetadataDiff("label", templates[i].labels, ot.labels, isUpdate && hasOld); err != nil {
+		if err := rejectControllerOwnedMetadataDiff("label", templates[i].labels, ot.labels, isUpdate && hasOld, prefixes); err != nil {
 			return err
 		}
-		if err := rejectInferenceMetadataDiff("annotation", templates[i].annotations, ot.annotations, isUpdate && hasOld); err != nil {
+		if err := rejectControllerOwnedMetadataDiff("annotation", templates[i].annotations, ot.annotations, isUpdate && hasOld, prefixes); err != nil {
 			return err
 		}
 	}
@@ -485,7 +518,13 @@ func isAllowedControllerCaller(
 			allowed = append(allowed, "devbox-system")
 		}
 	}
-	return slices.Contains(allowed, ns)
+	if slices.Contains(allowed, ns) {
+		return true
+	}
+	if cfg != nil && slices.Contains(cfg.Security.EffectiveControllerOwnedNamespaces(), ns) {
+		return true
+	}
+	return false
 }
 
 // isReservedPlatformSecretName rejects built-in platform Secret names/patterns
@@ -1170,8 +1209,19 @@ func agentSAAllowedForMode(saName string, mode v1.AgentAccessMode) bool {
 	}
 }
 
-func isReservedTenantPVCName(name string) bool {
-	return strings.HasSuffix(name, "-rootdisk") || strings.HasSuffix(name, "-docker")
+func isReservedTenantPVCName(name string, cfg *platform.Config) bool {
+	var suffixes []string
+	if cfg != nil {
+		suffixes = cfg.Security.EffectiveProtectedPVCSuffixes(cfg.Integrations.DevBox)
+	} else {
+		suffixes = platform.DefaultProtectedPVCSuffixes()
+	}
+	for _, suf := range suffixes {
+		if suf != "" && strings.HasSuffix(name, suf) {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *secretEnvValidator) checkImagePullSecrets(pullSecrets []corev1.LocalObjectReference) error {
@@ -1357,7 +1407,7 @@ func validateEphemeralContainersSecretAndEnvRefsWithOpts(
 		}
 		for j := range c.VolumeMounts {
 			if vol := volByName[c.VolumeMounts[j].Name]; vol != nil {
-				if err := validateTenantVolumesWithOpts([]corev1.Volume{*vol}, isAgentRunner); err != nil {
+				if err := validateTenantVolumesWithOpts([]corev1.Volume{*vol}, isAgentRunner, cfg); err != nil {
 					return err
 				}
 				if isAgentRunner {

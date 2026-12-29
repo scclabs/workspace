@@ -508,6 +508,29 @@ type LifecycleConfig struct {
 	DefaultDeletionProtection bool `json:"defaultDeletionProtection,omitempty"`
 }
 
+// DefaultProtectedPVCSuffixes returns the default managed PVC suffixes forbidden
+// from tenant mounting or dataSource cloning when security.protectedPVCSuffixes
+// is omitted.
+func DefaultProtectedPVCSuffixes() []string {
+	return []string{
+		"-rootdisk",
+		"-docker",
+	}
+}
+
+// ControllerOwnedMetadataPrefixRule declares a metadata label/annotation prefix
+// owned by external controllers running in ControllerNamespaces. Tenant callers
+// cannot forge, alter, or strip matching keys, while trusted system controllers
+// (including ControllerNamespaces and downstream Kubernetes controllers propagating
+// metadata) remain permitted.
+type ControllerOwnedMetadataPrefixRule struct {
+	// Prefix is the DNS domain prefix ending in '/' (e.g. "serving.example.io/").
+	Prefix string `json:"prefix"`
+	// ControllerNamespaces lists Kubernetes namespaces whose controller
+	// ServiceAccounts own this prefix and are added to trustedControllerNamespaces.
+	ControllerNamespaces []string `json:"controllerNamespaces"`
+}
+
 // SecurityConfig configures admission trust boundaries, metadata prefixes, and shared-resource protections.
 type SecurityConfig struct {
 	// TrustedControllerNamespaces lists Kubernetes namespaces whose controller
@@ -532,6 +555,16 @@ type SecurityConfig struct {
 	// ExemptNamespaceSuffixes lists optional companion namespace suffixes (e.g. "-build")
 	// reserved from Workspace claiming and exempted from tenant workload mutation.
 	ExemptNamespaceSuffixes []string `json:"exemptNamespaceSuffixes,omitempty"`
+	// ProtectedPVCSuffixes lists PVC name suffixes forbidden from tenant mounting or
+	// dataSource/dataSourceRef cloning. Nil defaults to ["-rootdisk", "-docker"];
+	// set to [] explicitly to disable defaults (when integrations.devbox is false).
+	ProtectedPVCSuffixes []string `json:"protectedPVCSuffixes,omitempty"`
+	// ProtectedPodAnnotationPrefixes lists extra Pod/Workload annotation prefixes
+	// (ending in '/') reserved for trusted platform controllers (e.g. NRI/runtime plugins).
+	ProtectedPodAnnotationPrefixes []string `json:"protectedPodAnnotationPrefixes,omitempty"`
+	// ControllerOwnedMetadataPrefixes declares metadata label/annotation prefixes
+	// owned by external workload controllers in trusted controller namespaces.
+	ControllerOwnedMetadataPrefixes []ControllerOwnedMetadataPrefixRule `json:"controllerOwnedMetadataPrefixes,omitempty"`
 }
 
 // EffectiveProtectedManagedBy returns the deduplicated app.kubernetes.io/managed-by values
@@ -541,6 +574,61 @@ func (s SecurityConfig) EffectiveProtectedManagedBy() []string {
 	for _, raw := range s.ProtectedManagedBy {
 		if v := strings.TrimSpace(raw); v != "" && !slices.Contains(out, v) {
 			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// EffectiveProtectedPVCSuffixes returns the deduplicated PVC name suffixes protected
+// from tenant mounting and cloning. Nil ProtectedPVCSuffixes defaults to
+// DefaultProtectedPVCSuffixes(); an explicit empty slice disables defaults unless
+// devboxEnabled is true (which always retains "-rootdisk" and "-docker").
+func (s SecurityConfig) EffectiveProtectedPVCSuffixes(devboxEnabled bool) []string {
+	var out []string
+	if s.ProtectedPVCSuffixes == nil {
+		out = append(out, DefaultProtectedPVCSuffixes()...)
+	} else {
+		for _, raw := range s.ProtectedPVCSuffixes {
+			if v := strings.TrimSpace(raw); v != "" && !slices.Contains(out, v) {
+				out = append(out, v)
+			}
+		}
+	}
+	if devboxEnabled {
+		for _, def := range DefaultProtectedPVCSuffixes() {
+			if !slices.Contains(out, def) {
+				out = append(out, def)
+			}
+		}
+	}
+	return out
+}
+
+// EffectiveControllerOwnedMetadataPrefixes returns the deduplicated metadata prefixes
+// owned by external controllers (always including "inference.scclabs.dev/" when
+// inferenceEnabled is true).
+func (s SecurityConfig) EffectiveControllerOwnedMetadataPrefixes(inferenceEnabled bool) []string {
+	var out []string
+	if inferenceEnabled {
+		out = append(out, "inference.scclabs.dev/")
+	}
+	for _, rule := range s.ControllerOwnedMetadataPrefixes {
+		if p := strings.TrimSpace(rule.Prefix); p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// EffectiveControllerOwnedNamespaces returns the deduplicated controller namespaces
+// declared under ControllerOwnedMetadataPrefixes.
+func (s SecurityConfig) EffectiveControllerOwnedNamespaces() []string {
+	var out []string
+	for _, rule := range s.ControllerOwnedMetadataPrefixes {
+		for _, rawNS := range rule.ControllerNamespaces {
+			if ns := strings.TrimSpace(rawNS); ns != "" && !slices.Contains(out, ns) {
+				out = append(out, ns)
+			}
 		}
 	}
 	return out
@@ -1564,6 +1652,10 @@ func applyBaseDefaults(c *Config) {
 		if c.Integrations.Inference {
 			c.Security.TrustedControllerNamespaces = append(c.Security.TrustedControllerNamespaces, "inference-system")
 		}
+		c.Security.TrustedControllerNamespaces = appendUniqueStrings(
+			c.Security.TrustedControllerNamespaces,
+			c.Security.EffectiveControllerOwnedNamespaces(),
+		)
 	}
 }
 
