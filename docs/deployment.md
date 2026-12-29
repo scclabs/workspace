@@ -113,6 +113,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `rbac.allowMemberPodExec` | `false` | 控制 `project-member-edit` 是否授予 `pods/exec`、`pods/attach` 与 `pods/portforward`（默认关闭，交互式访问按集群显式开启；未写或写 `null` 均为关闭） |
 | `rbac.allowRunnerPodExec` | `null`（继承 `rbac.allowMemberPodExec`，即默认关闭） | 控制 `workspace-external-runner` 是否授予 `pods/exec`、`pods/attach` 与 `pods/portforward` |
 | `rbac.externalAccessRoles.enabled` / `allowSecrets` | `true` / `false` | 安装聚合型外部 kubeconfig 角色 `workspace-external-runner`（默认不含 `secrets` 读写）与只读目录角色 `workspace-catalog-viewer` |
+| `rbac.extraAggregatedRoles` | `[]` | 声明式外部/兄弟项目聚合 RBAC 规则（按项目分组，字段：`name`、`adminRules`、`editRules`、`viewRules`、`runnerRules`（默认继承 `editRules` 并剔除 `deletecollection`）、`agentViewRules`（默认继承 `viewRules`）、`catalogRules`）；渲染期强制校验，禁止 `*` 通配符、`rbac`/`crd`/`admission`/`cilium`/`cni` 组、核心敏感资源（`secrets`/`nodes`/`namespaces`/`serviceaccounts`/`pods/exec` 等）、`networkpolicies`、`workspace.scclabs.dev` 写权限、`kueue.x-k8s.io` 写权限及只读角色的写动词 |
 | `rbac.platformClient.enabled` / `name` | `false` / `workspace-platform-client` | 为内部平台预创建静态 ServiceAccount（自动打标 `workspace.scclabs.dev/identity-tier: platform` 与 `app.kubernetes.io/managed-by: workspace`）及绑定 |
 | `identity.enabled` / `createNamespaces` | `true` / `true` | 安装分层身份基础设施（`workspace-accounts` / `workspace-managers` 命名空间与 Deny-All NetworkPolicy、静态平台角色与平台范围 VAP）；需卸载保留命名空间时设 `createNamespaces=false` |
 | `identity.accountsNamespace` / `managersNamespace` | `workspace-accounts` / `workspace-managers` | 租户与平台管理 SA 所在命名空间；两者必须互异且不得为保留/release 命名空间 |
@@ -136,6 +137,10 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `admissionPolicy.requireKueueOnStandalonePods` | `null`（跟随 `kueue.enabled`） | 要求独立 Pod 创建时携带 Kueue `managed` 与 `schedulingGates` |
 | `admissionPolicy.trustedServiceAccountPrefixes` | `null`（默认仅含 controller-manager 精确 SA） | 豁免租户策略的受信任平台控制器 SA 前缀（每项须为 `system:serviceaccount:<ns>:` 格式，渲染期严格净化；`devbox-system`、`training-system` 与 `inference-system` 均不自动加入全局信任） |
 | `admissionPolicy.trustedControllerNamespaces` | `null`（默认 `["kube-system", "kueue-system"]` + 已启用集成命名空间） | 系统工作负载控制器命名空间显式白名单，同步至 `workspace-platform` |
+| `admissionPolicy.extraTrustedControllerNamespaces` | `[]` | 追加的系统工作负载控制器命名空间列表（如 `spark-operator`、`argo-workflows`），自动并入 `trustedControllerNamespaces` 并同步至 VAP 与 `workspace-platform`，无需覆写默认列表 |
+| `admissionPolicy.protectedPVCSuffixes` | `null`（默认 `["-rootdisk", "-docker"]`） | 禁止租户挂载或通过 `dataSource`/`dataSourceRef` 克隆的托管 PVC 名称后缀列表（显式设 `[]` 可关闭默认后缀；开启 `integrations.devbox.enabled=true` 时始终保留 `-rootdisk`/`-docker`），自动同步至 VAP 与 `workspace-platform` |
+| `admissionPolicy.protectedPodAnnotationPrefixes` | `[]` | 额外受保护的 Pod / 核心工作负载注解前缀列表（须以 `/` 结尾，如自定义 NRI/运行时插件注解）；非空时自动激活 `pod-hardening-policy` 与 `workload-hardening-policy` 并同步至 `workspace-platform` |
+| `admissionPolicy.controllerOwnedMetadataPrefixes` | `[]` | 由外部工作负载控制器独占的标签/注解前缀列表（每项含 `prefix` 与非空 `controllerNamespaces`）；自动将 `controllerNamespaces` 并入 `trustedControllerNamespaces`，在 `tenant-policy`、`job-helper-policy` 与 Webhook 中阻止租户伪造/删改并锁定对应控制器创建的 Pod/工作负载（开启 `integrations.inference.enabled=true` 时自动纳入 `inference.scclabs.dev/`） |
 | `admissionPolicy.tenantPolicyActions` / `hardeningPolicyActions` | `[Deny]` / `null`（默认 `[Deny]`） | 核心策略与加固策略动作（灰度期可设 `[Warn, Audit]`） |
 | `admissionPolicy.failurePolicy` | `Fail` | VAP 失败策略 |
 | `admissionPolicy.protectedManagedBy` | `["workspace"]` | `secret-policy` 保护的 `app.kubernetes.io/managed-by` 标签值列表（默认零兄弟耦合；`devbox=true` 自动追加 `"devbox"`） |
@@ -166,6 +171,8 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `workspace-external-runner` | `workspace-external-runner-core` | `workspace.scclabs.dev/aggregate-to-external-runner: "true"` | 外部 kubeconfig 运行角色（默认不含 `secrets` 读写；交互式 exec/attach/portforward 默认关闭，受 `rbac.allowRunnerPodExec` 控制） |
 | `workspace-agent-runner` | `workspace-agent-runner-core` | `workspace.scclabs.dev/aggregate-to-agent-runner: "true"` | 命名空间内 Agent 运行角色（由 `Workspace.spec.agentAccess.mode=Runner` 绑定给 `ws-agent-runner`；零 `secrets`、零 `pods/exec`、零 PVC 写删、零 `*/scale` 写权、零 `deletecollection`，集成资源仅聚合只读） |
 | `workspace-catalog-viewer` | `workspace-catalog-viewer-core` | `workspace.scclabs.dev/aggregate-to-catalog-viewer: "true"` | 外部账号集群只读目录（`instancetypes`/`priorityclasses`/`storageclasses`，开启 `kubeflow` 时聚合 `clustertrainingruntimes`，开启 `devbox` 时聚合 `devboxtemplates`） |
+
+新增开源算子或兄弟项目 CRD 时，无需修改 `workspace` 源码，也无需在外部项目 Chart 中维护租户聚合 `ClusterRole`：直接在 `workspace` 的 `values.yaml` 中通过 `rbac.extraAggregatedRoles` 声明该项目的 `editRules`/`viewRules`/`catalogRules` 即可，模板在渲染期强制施加防提权安全护栏（禁用 `*` 通配符、`secrets`/`nodes`/`networkpolicies`/RBAC/CRD 规则及只读角色写动词）。
 
 ## Manager 参数
 
@@ -228,6 +235,11 @@ security:
   reservedSecretNames: []         # 默认 []（启用 registry 时自动纳入拉取 Secret）
   reservedSecretPrefixes: []      # 默认 []（启用 devbox 时自动纳入 devbox-commit-）
   exemptNamespaceSuffixes: []     # 默认 []（由 Chart 自动同步 admissionPolicy.exemptNamespaceSuffixes）
+  protectedPVCSuffixes:           # 默认 ["-rootdisk", "-docker"]；显式设 [] 可关闭（devbox=true 时始终保留）
+    - "-rootdisk"
+    - "-docker"
+  protectedPodAnnotationPrefixes: [] # 可选：额外禁止租户伪造/篡改的 Pod/工作负载注解前缀（须以 '/' 结尾）
+  controllerOwnedMetadataPrefixes: [] # 可选：外部控制器独占元数据前缀（字段：prefix、controllerNamespaces）
   blockedSharedSecretNames: []    # Chart 自动追加 webhook / metrics 证书与 Harbor 管理员 Secret 名
 compute:
   defaultHotSpareNodes: 1         # 有保底承诺时默认预留的 N+1 热备节点数（纯 spot 无保底时自动为 0）

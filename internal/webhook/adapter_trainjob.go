@@ -153,17 +153,19 @@ func applyTrainingRuntimeAdapter(ctx context.Context, m *WorkloadMutator, wctx *
 		); err != nil {
 			return false, false, err
 		}
-		if !wctx.allowedController && isInferenceIntegrationEnabled(wctx.cfg, m.EnabledIntegrations) {
-			var oldRootLabels, oldRootAnns map[string]string
-			if wctx.oldEnv != nil {
-				oldRootLabels, oldRootAnns = extractTrainingRuntimeRootMeta(wctx.oldEnv.Spec)
-			}
-			isUpdate := wctx.operation == admissionv1.Update && wctx.oldEnv != nil
-			if err := rejectInferenceMetadataDiff("label", rootSpec.Template.Metadata.Labels, oldRootLabels, isUpdate); err != nil {
-				return false, false, err
-			}
-			if err := rejectInferenceMetadataDiff("annotation", rootSpec.Template.Metadata.Annotations, oldRootAnns, isUpdate); err != nil {
-				return false, false, err
+		if !wctx.allowedController {
+			if prefixes := effectiveControllerOwnedMetadataPrefixes(wctx.cfg, m.EnabledIntegrations); len(prefixes) > 0 {
+				var oldRootLabels, oldRootAnns map[string]string
+				if wctx.oldEnv != nil {
+					oldRootLabels, oldRootAnns = extractTrainingRuntimeRootMeta(wctx.oldEnv.Spec)
+				}
+				isUpdate := wctx.operation == admissionv1.Update && wctx.oldEnv != nil
+				if err := rejectControllerOwnedMetadataDiff("label", rootSpec.Template.Metadata.Labels, oldRootLabels, isUpdate, prefixes); err != nil {
+					return false, false, err
+				}
+				if err := rejectControllerOwnedMetadataDiff("annotation", rootSpec.Template.Metadata.Annotations, oldRootAnns, isUpdate, prefixes); err != nil {
+					return false, false, err
+				}
 			}
 		}
 	}
@@ -508,11 +510,11 @@ func validateTrainJobPodTemplateOverride(
 	if err := rejectProtectedMetadata("PodTemplateOverride", ovScope, meta.Labels, meta.Annotations, valOpts.preservedProtected, cfg, enabledIntegrations); err != nil {
 		return err
 	}
-	if isInferenceIntegrationEnabled(cfg, enabledIntegrations) {
-		if err := rejectInferenceMetadataDiff("label", meta.Labels, nil, false); err != nil {
+	if prefixes := effectiveControllerOwnedMetadataPrefixes(cfg, enabledIntegrations); len(prefixes) > 0 {
+		if err := rejectControllerOwnedMetadataDiff("label", meta.Labels, nil, false, prefixes); err != nil {
 			return err
 		}
-		if err := rejectInferenceMetadataDiff("annotation", meta.Annotations, nil, false); err != nil {
+		if err := rejectControllerOwnedMetadataDiff("annotation", meta.Annotations, nil, false, prefixes); err != nil {
 			return err
 		}
 	}
@@ -868,12 +870,13 @@ func validateRuntimePatchMetaMaps(
 			}
 		}
 		scope := strings.TrimSuffix(curPath, ".metadata")
+		ctrlOwnedPrefixes := effectiveControllerOwnedMetadataPrefixes(cfg, enabledIntegrations)
 		if metaField == "labels" {
 			if err := rejectProtectedMetadata("TrainJobRuntimePatch", scope, strMap, nil, preserved, cfg, enabledIntegrations); err != nil {
 				return err
 			}
-			if isInferenceIntegrationEnabled(cfg, enabledIntegrations) {
-				if err := rejectInferenceMetadataDiff("label", strMap, nil, false); err != nil {
+			if len(ctrlOwnedPrefixes) > 0 {
+				if err := rejectControllerOwnedMetadataDiff("label", strMap, nil, false, ctrlOwnedPrefixes); err != nil {
 					return err
 				}
 			}
@@ -881,8 +884,8 @@ func validateRuntimePatchMetaMaps(
 			if err := rejectProtectedMetadata("TrainJobRuntimePatch", scope, nil, strMap, preserved, cfg, enabledIntegrations); err != nil {
 				return err
 			}
-			if isInferenceIntegrationEnabled(cfg, enabledIntegrations) {
-				if err := rejectInferenceMetadataDiff("annotation", strMap, nil, false); err != nil {
+			if len(ctrlOwnedPrefixes) > 0 {
+				if err := rejectControllerOwnedMetadataDiff("annotation", strMap, nil, false, ctrlOwnedPrefixes); err != nil {
 					return err
 				}
 			}
@@ -940,7 +943,7 @@ func validateRuntimePatchNestedFields(
 	if vols, found, err := decodeNestedPatchField[[]corev1.Volume](m, "volumes", curPath); err != nil {
 		return err
 	} else if found {
-		if err := validateTenantVolumesWithOpts(vols, valOpts.isAgentRunner); err != nil {
+		if err := validateTenantVolumesWithOpts(vols, valOpts.isAgentRunner, cfg); err != nil {
 			return err
 		}
 		if valOpts.isAgentRunner {

@@ -512,11 +512,11 @@ func (m *WorkloadMutator) checkScaleTargetProtected(
 	allowedController bool,
 	cfg *platform.Config,
 ) string {
-	inferEnabled := isInferenceIntegrationEnabled(cfg, m.EnabledIntegrations)
+	ctrlOwnedPrefixes := effectiveControllerOwnedMetadataPrefixes(cfg, m.EnabledIntegrations)
 	kfEnabled := isKubeflowEnabled(cfg, m.EnabledIntegrations)
 	if !allowedController {
 		if ref := controllerOwnerRef(parent.GetOwnerReferences()); ref != nil {
-			if inferEnabled && strings.HasPrefix(ref.APIVersion, inferenceMetadataPrefix) {
+			if matchesAnyPrefix(ref.APIVersion, ctrlOwnedPrefixes) != "" {
 				return fmt.Sprintf("cannot scale protected %s-owned workload via /scale subresource", ref.Kind)
 			}
 			if kfEnabled && strings.HasPrefix(ref.APIVersion, trainerAPIVersionPrefix) {
@@ -531,8 +531,13 @@ func (m *WorkloadMutator) checkScaleTargetProtected(
 		if helperKey, isHelper := helperRoleLabelKey(labels, cfg, m.EnabledIntegrations); isHelper {
 			return fmt.Sprintf("cannot scale protected %s=helper workload via /scale subresource", helperKey)
 		}
-		if !allowedController && inferEnabled && (hasPrefixKey(labels, inferenceMetadataPrefix) || hasPrefixKey(anns, inferenceMetadataPrefix)) {
-			return "cannot scale protected Inference workload via /scale subresource"
+		if !allowedController && len(ctrlOwnedPrefixes) > 0 {
+			if p := hasAnyPrefixKey(labels, ctrlOwnedPrefixes); p != "" {
+				return fmt.Sprintf("cannot scale protected %s* workload via /scale subresource", p)
+			}
+			if p := hasAnyPrefixKey(anns, ctrlOwnedPrefixes); p != "" {
+				return fmt.Sprintf("cannot scale protected %s* workload via /scale subresource", p)
+			}
 		}
 		return ""
 	}
@@ -654,7 +659,7 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 		protectedExistingMarker = markerFound
 	}
 	if env.Kind == kindStatefulSet {
-		if vctErr := validateStatefulSetVolumeClaimTemplates(env.Spec); vctErr != nil {
+		if vctErr := validateStatefulSetVolumeClaimTemplates(env.Spec, cfg); vctErr != nil {
 			return false, vctErr.Error(), reasonSecurityGuard
 		}
 	}
@@ -674,10 +679,10 @@ func (m *WorkloadMutator) validateIncomingWorkload(
 			return false, sErr.Error(), reasonKueueTamper
 		}
 	}
-	if isInferenceIntegrationEnabled(cfg, m.EnabledIntegrations) {
-		if iErr := validateInferenceWorkloadMetadata(
+	if ctrlOwnedPrefixes := effectiveControllerOwnedMetadataPrefixes(cfg, m.EnabledIntegrations); len(ctrlOwnedPrefixes) > 0 {
+		if iErr := validateControllerOwnedWorkloadMetadata(
 			req.Operation == admissionv1.Update, env, oldEnv, templates, oldTemplates, cronMeta, oldCronMeta,
-			allowedController,
+			allowedController, ctrlOwnedPrefixes,
 		); iErr != nil {
 			return false, iErr.Error(), reasonSecurityGuard
 		}
@@ -731,7 +736,8 @@ func validateProtectedTrustedOrHelperUpdate(
 
 func findMetadataProtectedMarker(
 	labels, annotations map[string]string,
-	allowDevBoxHelper, inferGuard bool,
+	allowDevBoxHelper bool,
+	ctrlOwnedPrefixes []string,
 	cfg *platform.Config,
 	enabledIntegrations map[string]bool,
 ) string {
@@ -742,8 +748,13 @@ func findMetadataProtectedMarker(
 		(!allowDevBoxHelper || helperKey != labelWorkloadRole) {
 		return helperKey + "=" + workloadRoleHelper
 	}
-	if inferGuard && (hasPrefixKey(labels, inferenceMetadataPrefix) || hasPrefixKey(annotations, inferenceMetadataPrefix)) {
-		return inferenceMetadataPrefix + "*"
+	if len(ctrlOwnedPrefixes) > 0 {
+		if p := hasAnyPrefixKey(labels, ctrlOwnedPrefixes); p != "" {
+			return p + "*"
+		}
+		if p := hasAnyPrefixKey(annotations, ctrlOwnedPrefixes); p != "" {
+			return p + "*"
+		}
 	}
 	return ""
 }
@@ -759,13 +770,16 @@ func findProtectedWorkloadMarker(
 	if oldEnv == nil {
 		return ""
 	}
-	inferGuard := !allowedController && isInferenceIntegrationEnabled(cfg, enabledIntegrations)
-	if m := findMetadataProtectedMarker(oldEnv.Metadata.Labels, oldEnv.Metadata.Annotations, devBoxHelperJob, inferGuard, cfg, enabledIntegrations); m != "" {
+	var ctrlOwnedPrefixes []string
+	if !allowedController {
+		ctrlOwnedPrefixes = effectiveControllerOwnedMetadataPrefixes(cfg, enabledIntegrations)
+	}
+	if m := findMetadataProtectedMarker(oldEnv.Metadata.Labels, oldEnv.Metadata.Annotations, devBoxHelperJob, ctrlOwnedPrefixes, cfg, enabledIntegrations); m != "" {
 		return m
 	}
 	kfGuard := !allowedController && isKubeflowEnabled(cfg, enabledIntegrations)
 	if ref := controllerOwnerRef(oldEnv.Metadata.OwnerReferences); ref != nil {
-		if inferGuard && strings.HasPrefix(ref.APIVersion, inferenceMetadataPrefix) {
+		if matchesAnyPrefix(ref.APIVersion, ctrlOwnedPrefixes) != "" {
 			return "controller ownerReference " + ref.APIVersion + "/" + ref.Kind
 		}
 		if kfGuard && strings.HasPrefix(ref.APIVersion, trainerAPIVersionPrefix) {
@@ -773,15 +787,15 @@ func findProtectedWorkloadMarker(
 		}
 	}
 	if oldCronMeta != nil {
-		if m := findMetadataProtectedMarker(oldCronMeta.labels, oldCronMeta.annotations, false, inferGuard, cfg, enabledIntegrations); m != "" {
+		if m := findMetadataProtectedMarker(oldCronMeta.labels, oldCronMeta.annotations, false, ctrlOwnedPrefixes, cfg, enabledIntegrations); m != "" {
 			return m
 		}
 	}
 	for i := range oldTemplates {
-		if m := findMetadataProtectedMarker(oldTemplates[i].parentLabels, oldTemplates[i].parentAnnotations, false, inferGuard, cfg, enabledIntegrations); m != "" {
+		if m := findMetadataProtectedMarker(oldTemplates[i].parentLabels, oldTemplates[i].parentAnnotations, false, ctrlOwnedPrefixes, cfg, enabledIntegrations); m != "" {
 			return m
 		}
-		if m := findMetadataProtectedMarker(oldTemplates[i].labels, oldTemplates[i].annotations, devBoxHelperJob, inferGuard, cfg, enabledIntegrations); m != "" {
+		if m := findMetadataProtectedMarker(oldTemplates[i].labels, oldTemplates[i].annotations, devBoxHelperJob, ctrlOwnedPrefixes, cfg, enabledIntegrations); m != "" {
 			return m
 		}
 	}
@@ -1649,7 +1663,7 @@ func collectSingleProtectedLabelEnv(
 	return out
 }
 
-func validateStatefulSetVolumeClaimTemplates(specRaw json.RawMessage) error {
+func validateStatefulSetVolumeClaimTemplates(specRaw json.RawMessage, cfg *platform.Config) error {
 	if !isNonNullJSON(specRaw) {
 		return nil
 	}
@@ -1662,11 +1676,11 @@ func validateStatefulSetVolumeClaimTemplates(specRaw json.RawMessage) error {
 	for i := range s.VolumeClaimTemplates {
 		vct := &s.VolumeClaimTemplates[i]
 		if ds := vct.Spec.DataSource; ds != nil && ds.Kind == kindPersistentVolumeClaim &&
-			isReservedTenantPVCName(strings.TrimSpace(ds.Name)) {
+			isReservedTenantPVCName(strings.TrimSpace(ds.Name), cfg) {
 			return fmt.Errorf("volumeClaimTemplates[%d]: cloning reserved managed PVC %q is forbidden in Workspace namespaces", i, ds.Name)
 		}
 		if dsr := vct.Spec.DataSourceRef; dsr != nil && dsr.Kind == kindPersistentVolumeClaim &&
-			isReservedTenantPVCName(strings.TrimSpace(dsr.Name)) {
+			isReservedTenantPVCName(strings.TrimSpace(dsr.Name), cfg) {
 			return fmt.Errorf("volumeClaimTemplates[%d]: cloning reserved managed PVC %q is forbidden in Workspace namespaces", i, dsr.Name)
 		}
 	}
@@ -1737,7 +1751,8 @@ func rejectProtectedMetadata(
 		}
 	}
 	for k, v := range annotations {
-		if isProtectedKey(kind, k, cfg, enabledIntegrations) && !isPreservedProtected(preserved, scope, "annotations", k, v) {
+		if (isProtectedKey(kind, k, cfg, enabledIntegrations) || matchesConfiguredProtectedPodAnnotationPrefixes(k, cfg)) &&
+			!isPreservedProtected(preserved, scope, "annotations", k, v) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
 		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
@@ -1772,7 +1787,8 @@ func collectPreservedProtectedMetadataEnv(
 	var out map[protectedMetaKey]string
 	recordMap := func(scope, metaKind string, m map[string]string) {
 		for k, v := range m {
-			if isProtectedMetadataPrefix(k, cfg, enabledIntegrations) {
+			if isProtectedMetadataPrefix(k, cfg, enabledIntegrations) ||
+				(metaKind == metaKeyAnnotations && matchesConfiguredProtectedPodAnnotationPrefixes(k, cfg)) {
 				if out == nil {
 					out = make(map[protectedMetaKey]string, 4)
 				}
@@ -1885,7 +1901,9 @@ func rejectDevBoxHelperJobForbiddenMetadata(labels, annotations map[string]strin
 	}
 	for k, v := range annotations {
 		if isCNIOrCoreProtectedPrefix(k, cfg) ||
-			isGatewayProtectedKey(k, cfg) || matchesConfiguredProtectedPrefixes(k, cfg) {
+			isGatewayProtectedKey(k, cfg) ||
+			matchesConfiguredProtectedPrefixes(k, cfg) ||
+			matchesConfiguredProtectedPodAnnotationPrefixes(k, cfg) {
 			return fmt.Errorf("annotation %q is reserved for platform controllers", k)
 		}
 		if strings.HasPrefix(k, "container.apparmor.security.beta.kubernetes.io/") &&
@@ -2488,7 +2506,7 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	if err := validateTenantPodSecurityContextWithOpts(ps.SecurityContext, opts.devBoxOwnerName != ""); err != nil {
 		return err
 	}
-	if err := validateTenantVolumesForOpts(ps.Volumes, opts); err != nil {
+	if err := validateTenantVolumesForOpts(ps.Volumes, opts, cfg); err != nil {
 		return err
 	}
 	for i := range ps.InitContainers {
@@ -2665,15 +2683,15 @@ func collectExistingPoolTolerationsEnv(
 	return out, byPath
 }
 
-func validateTenantVolumes(volumes []corev1.Volume) error {
-	return validateTenantVolumesWithOpts(volumes, false)
+func validateTenantVolumes(volumes []corev1.Volume, cfg *platform.Config) error {
+	return validateTenantVolumesWithOpts(volumes, false, cfg)
 }
 
-func validateTenantVolumesWithOpts(volumes []corev1.Volume, isAgentRunner bool) error {
-	return validateTenantVolumesForOpts(volumes, tenantPodValidateOpts{isAgentRunner: isAgentRunner})
+func validateTenantVolumesWithOpts(volumes []corev1.Volume, isAgentRunner bool, cfg *platform.Config) error {
+	return validateTenantVolumesForOpts(volumes, tenantPodValidateOpts{isAgentRunner: isAgentRunner}, cfg)
 }
 
-func validateTenantVolumesForOpts(volumes []corev1.Volume, opts tenantPodValidateOpts) error {
+func validateTenantVolumesForOpts(volumes []corev1.Volume, opts tenantPodValidateOpts, cfg *platform.Config) error {
 	for i := range volumes {
 		v := &volumes[i]
 		if !isAllowedVolume(v) {
@@ -2681,9 +2699,11 @@ func validateTenantVolumesForOpts(volumes []corev1.Volume, opts tenantPodValidat
 		}
 		if v.PersistentVolumeClaim != nil {
 			claimName := strings.TrimSpace(v.PersistentVolumeClaim.ClaimName)
-			if isReservedTenantPVCName(claimName) {
-				isOwnDevBoxPVC := opts.allowDevBoxHelperPVC || (opts.devBoxOwnerName != "" &&
-					(claimName == opts.devBoxOwnerName+"-rootdisk" || claimName == opts.devBoxOwnerName+"-docker"))
+			if isReservedTenantPVCName(claimName, cfg) {
+				isOwnDevBoxPVC := (opts.allowDevBoxHelperPVC &&
+					(strings.HasSuffix(claimName, "-rootdisk") || strings.HasSuffix(claimName, "-docker"))) ||
+					(opts.devBoxOwnerName != "" &&
+						(claimName == opts.devBoxOwnerName+"-rootdisk" || claimName == opts.devBoxOwnerName+"-docker"))
 				if !isOwnDevBoxPVC {
 					return fmt.Errorf("volume %q: mounting reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, v.PersistentVolumeClaim.ClaimName)
 				}
@@ -2696,11 +2716,11 @@ func validateTenantVolumesForOpts(volumes []corev1.Volume, opts tenantPodValidat
 			if v.Ephemeral.VolumeClaimTemplate != nil {
 				spec := v.Ephemeral.VolumeClaimTemplate.Spec
 				if spec.DataSource != nil && spec.DataSource.Kind == kindPersistentVolumeClaim &&
-					isReservedTenantPVCName(strings.TrimSpace(spec.DataSource.Name)) {
+					isReservedTenantPVCName(strings.TrimSpace(spec.DataSource.Name), cfg) {
 					return fmt.Errorf("volume %q: cloning reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, spec.DataSource.Name)
 				}
 				if spec.DataSourceRef != nil && spec.DataSourceRef.Kind == kindPersistentVolumeClaim &&
-					isReservedTenantPVCName(strings.TrimSpace(spec.DataSourceRef.Name)) {
+					isReservedTenantPVCName(strings.TrimSpace(spec.DataSourceRef.Name), cfg) {
 					return fmt.Errorf("volume %q: cloning reserved managed PVC %q is forbidden in Workspace namespaces", v.Name, spec.DataSourceRef.Name)
 				}
 			}

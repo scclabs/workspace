@@ -94,6 +94,39 @@ func trimNonEmptyStrings(field string, items []string) error {
 	return nil
 }
 
+func isValidProtectedPVCSuffix(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	for _, r := range s {
+		isAllowed := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.'
+		if !isAllowed {
+			return false
+		}
+	}
+	return true
+}
+
+func validateDomainPrefix(field, raw string, forbidPlatformCore bool) (string, error) {
+	v := strings.TrimSpace(raw)
+	if !strings.HasSuffix(v, "/") {
+		return "", fmt.Errorf("%s %q: must be a DNS domain prefix ending in '/'", field, raw)
+	}
+	domain := strings.TrimSuffix(v, "/")
+	if domain == "" || len(validation.IsDNS1123Subdomain(domain)) > 0 {
+		return "", fmt.Errorf("%s %q: must be a valid DNS domain prefix ending in '/'", field, raw)
+	}
+	if v == "kubernetes.io/" || v == "k8s.io/" ||
+		strings.HasSuffix(v, ".kubernetes.io/") || strings.HasSuffix(v, ".k8s.io/") {
+		return "", fmt.Errorf("%s %q: must not target reserved Kubernetes core prefixes", field, raw)
+	}
+	if forbidPlatformCore &&
+		(v == "workspace.scclabs.dev/" || v == "security.workspace.scclabs.dev/" || v == "kueue.x-k8s.io/") {
+		return "", fmt.Errorf("%s %q: must not override reserved platform prefixes", field, raw)
+	}
+	return v, nil
+}
+
 func validateSecurityConfig(s *SecurityConfig) error {
 	if err := validateDNSLabelSlice("security.trustedControllerNamespaces", s.TrustedControllerNamespaces); err != nil {
 		return err
@@ -118,6 +151,49 @@ func validateSecurityConfig(s *SecurityConfig) error {
 			return fmt.Errorf("security.exemptNamespaceSuffixes[%d] %q is invalid", i, raw)
 		}
 		s.ExemptNamespaceSuffixes[i] = v
+	}
+	for i, raw := range s.ProtectedPVCSuffixes {
+		v := strings.TrimSpace(raw)
+		if !isValidProtectedPVCSuffix(v) {
+			return fmt.Errorf(
+				"security.protectedPVCSuffixes[%d] %q: must be at least 2 characters matching ^[a-z0-9.-]+$",
+				i, raw,
+			)
+		}
+		s.ProtectedPVCSuffixes[i] = v
+	}
+	for i, raw := range s.ProtectedPodAnnotationPrefixes {
+		v, err := validateDomainPrefix(fmt.Sprintf("security.protectedPodAnnotationPrefixes[%d]", i), raw, false)
+		if err != nil {
+			return err
+		}
+		s.ProtectedPodAnnotationPrefixes[i] = v
+	}
+	seenCtrlPrefixes := make(map[string]struct{}, len(s.ControllerOwnedMetadataPrefixes))
+	for i := range s.ControllerOwnedMetadataPrefixes {
+		rule := &s.ControllerOwnedMetadataPrefixes[i]
+		prefixField := fmt.Sprintf("security.controllerOwnedMetadataPrefixes[%d].prefix", i)
+		p, err := validateDomainPrefix(prefixField, rule.Prefix, true)
+		if err != nil {
+			return err
+		}
+		if _, dup := seenCtrlPrefixes[p]; dup {
+			return fmt.Errorf("security.controllerOwnedMetadataPrefixes[%d].prefix %q: duplicate prefix", i, p)
+		}
+		seenCtrlPrefixes[p] = struct{}{}
+		rule.Prefix = p
+		if len(rule.ControllerNamespaces) == 0 {
+			return fmt.Errorf("security.controllerOwnedMetadataPrefixes[%d].controllerNamespaces: must not be empty", i)
+		}
+		fieldNS := fmt.Sprintf("security.controllerOwnedMetadataPrefixes[%d].controllerNamespaces", i)
+		if err := validateDNSLabelSlice(fieldNS, rule.ControllerNamespaces); err != nil {
+			return err
+		}
+		for j, ns := range rule.ControllerNamespaces {
+			if ns == naming.AccountsNamespace || ns == naming.ManagersNamespace {
+				return fmt.Errorf("%s[%d] %q: must not reference identity namespace", fieldNS, j, ns)
+			}
+		}
 	}
 	return nil
 }

@@ -173,6 +173,18 @@ func matchesConfiguredProtectedPrefixes(key string, cfg *platform.Config) bool {
 	return false
 }
 
+func matchesConfiguredProtectedPodAnnotationPrefixes(key string, cfg *platform.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	for _, raw := range cfg.Security.ProtectedPodAnnotationPrefixes {
+		if p := strings.TrimSpace(raw); p != "" && strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
+}
+
 func isConfiguredForbiddenCNIKey(key string, cfg *platform.Config) bool {
 	if cfg == nil {
 		return false
@@ -532,11 +544,11 @@ func (m *PodMutator) validateNonTrustedPodRefs(
 		if _, has := pod.Annotations[annotationKueuePodSuspendingParent]; has {
 			return fmt.Errorf("annotation %q is reserved for Kueue controllers", annotationKueuePodSuspendingParent)
 		}
-		if isInferenceIntegrationEnabled(cfg, m.EnabledIntegrations) {
-			if err := rejectInferenceMetadataDiff("label", pod.Labels, nil, false); err != nil {
+		if prefixes := effectiveControllerOwnedMetadataPrefixes(cfg, m.EnabledIntegrations); len(prefixes) > 0 {
+			if err := rejectControllerOwnedMetadataDiff("label", pod.Labels, nil, false, prefixes); err != nil {
 				return err
 			}
-			if err := rejectInferenceMetadataDiff("annotation", pod.Annotations, nil, false); err != nil {
+			if err := rejectControllerOwnedMetadataDiff("annotation", pod.Annotations, nil, false, prefixes); err != nil {
 				return err
 			}
 		}
@@ -750,9 +762,13 @@ func (m *PodMutator) checkProtectedPodEphemeralContainers(
 			hasPrefixKey(annotations, devBoxMetadataPrefix)) {
 		return "cannot attach ephemeral containers to protected DevBox Pod"
 	}
-	if isInferenceIntegrationEnabled(cfg, m.EnabledIntegrations) &&
-		(hasPrefixKey(labels, inferenceMetadataPrefix) || hasPrefixKey(annotations, inferenceMetadataPrefix)) {
-		return "cannot attach ephemeral containers to protected Inference Pod"
+	if prefixes := effectiveControllerOwnedMetadataPrefixes(cfg, m.EnabledIntegrations); len(prefixes) > 0 {
+		if p := hasAnyPrefixKey(labels, prefixes); p != "" {
+			return fmt.Sprintf("cannot attach ephemeral containers to protected %s* Pod", p)
+		}
+		if p := hasAnyPrefixKey(annotations, prefixes); p != "" {
+			return fmt.Sprintf("cannot attach ephemeral containers to protected %s* Pod", p)
+		}
 	}
 	return ""
 }
@@ -1020,7 +1036,8 @@ func validateIncomingPodProtectedMetadata(
 			return fmt.Sprintf("annotation %q is forbidden in Workspace namespaces", k), reasonSecurityGuard
 		}
 		if (strings.HasPrefix(k, devBoxMetadataPrefix) && !isDevBoxPod) ||
-			matchesConfiguredProtectedPrefixes(k, cfg) {
+			matchesConfiguredProtectedPrefixes(k, cfg) ||
+			matchesConfiguredProtectedPodAnnotationPrefixes(k, cfg) {
 			return fmt.Sprintf("annotation %q is reserved for platform controllers", k), reasonSecurityGuard
 		}
 		if isGatewayProtectedKey(k, cfg) {

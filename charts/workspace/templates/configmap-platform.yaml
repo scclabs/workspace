@@ -75,6 +75,35 @@
 {{-   end }}
 {{- end }}
 {{- $sec := $effectiveCfg.security | default dict }}
+{{- /* Sync extraTrustedControllerNamespaces and controllerOwnedMetadataPrefixes[].controllerNamespaces even when user explicitly set platform.config.security.trustedControllerNamespaces. */ -}}
+{{- $adm := .Values.admissionPolicy | default dict }}
+{{- $extraCtrlNS := list }}
+{{- if and (hasKey $adm "extraTrustedControllerNamespaces") (kindIs "slice" $adm.extraTrustedControllerNamespaces) }}
+{{-   $extraCtrlNS = concat $extraCtrlNS $adm.extraTrustedControllerNamespaces }}
+{{- end }}
+{{- $ctrlOwnedMetaRules := (include "workspace.controllerOwnedMetadataRulesData" . | fromJson).items }}
+{{- range $rule := $ctrlOwnedMetaRules }}
+{{-   $extraCtrlNS = concat $extraCtrlNS $rule.controllerNamespaces }}
+{{- end }}
+{{- if gt (len $extraCtrlNS) 0 }}
+{{-   $curCtrlNS := $sec.trustedControllerNamespaces | default list }}
+{{-   $_ := set $sec "trustedControllerNamespaces" (concat $curCtrlNS $extraCtrlNS | uniq) }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
+{{- $protectedPVCSuffixes := include "workspace.protectedPVCSuffixesData" . | fromJson }}
+{{- if $protectedPVCSuffixes.explicit }}
+{{-   $_ := set $sec "protectedPVCSuffixes" $protectedPVCSuffixes.items }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
+{{- $extraPodAnnPrefixes := (include "workspace.extraProtectedPodAnnotationPrefixesData" . | fromJson).items }}
+{{- if gt (len $extraPodAnnPrefixes) 0 }}
+{{-   $_ := set $sec "protectedPodAnnotationPrefixes" $extraPodAnnPrefixes }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
+{{- if gt (len $ctrlOwnedMetaRules) 0 }}
+{{-   $_ := set $sec "controllerOwnedMetadataPrefixes" $ctrlOwnedMetaRules }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
+{{- end }}
 {{- $userBlocked := $sec.blockedSharedSecretNames | default list }}
 {{- $mergedBlocked := concat $autoBlocked $userBlocked | uniq }}
 {{- if gt (len $mergedBlocked) 0 }}

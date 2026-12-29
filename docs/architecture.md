@@ -91,6 +91,7 @@ Workspace ──────────────────► WorkspaceRec
   3. **Manager 参数**：自动注入 `--enabled-integrations=<csv>`，确保控制器与 Webhook 的集成信任边界与 Helm 渲染强绑定；
   4. **VAP 规则**：按需在稳定的底层资源面（`Pod`、`Secret`、`HTTPRoute`）启用 `DevBox` 定向最小放行、`overlay.nri.scclabs.dev/*`、`workspace-jfs-mask`、`httproute-policy` 保护，并自动将对应控制器命名空间加入 `trustedControllerNamespaces`；所有现有及未来 Kueue 工作负载统一由 `kueue-workload-policy`（`kueue.x-k8s.io/Workload`）与 `tenant-policy`（`v1/Pod`）兜底，无需为第三方 CRD 编写随 Schema 演进的专属 CEL 策略；
   5. **`workspace-platform` ConfigMap**：同步写入已启用的 `integrations.*`、`storage.csiConfigMasks` 与 `security.trustedControllerNamespaces`。
+- **声明式零代码生态扩展（开源项目与兄弟项目统一接入）**：除上述可选预设开关外，Chart 原生暴露 `rbac.extraAggregatedRoles`（带渲染期防提权护栏）、`admissionPolicy.extraTrustedControllerNamespaces`、`admissionPolicy.protectedPVCSuffixes`、`admissionPolicy.protectedPodAnnotationPrefixes` 与 `admissionPolicy.controllerOwnedMetadataPrefixes`；任何新增开源算子（Spark/Argo/Volcano/KServe 等）或 SCCLabs 兄弟项目均按标准开源 Thin-Operator 风格专注自身控制循环，不内置租户 RBAC/NetworkPolicy/VAP，所有多租户 RBAC 聚合、网络边界与元数据/PVC 保护全部在 `workspace` 的 `values.yaml` 中声明式统一治理。
 
 ## 横向分片、Webhook 弹性分离与模板物化
 
