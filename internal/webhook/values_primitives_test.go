@@ -56,14 +56,16 @@ func TestValuesPrimitives_ProtectedPVCSuffixes(t *testing.T) {
 		}
 		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, cfgCM).Build()
 		loader := &platformloader.Loader{Reader: cl, Namespace: platform.DefaultNamespace}
-		return &PodMutator{
+		pm := &PodMutator{
 			Client:  cl,
 			Decoder: admission.NewDecoder(s),
 			Config:  loader,
-		}, &WorkloadMutator{
+		}
+		wm := &WorkloadMutator{
 			Client: cl,
 			Config: loader,
 		}
+		return pm, wm
 	}
 
 	// 1. Custom suffix "-snapshot" blocks Pod mount and StatefulSet volumeClaimTemplates clone.
