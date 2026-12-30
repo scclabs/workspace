@@ -585,8 +585,6 @@ func TestTrainTaskIntegration_NormalizationAndControllerTrustBoundary(t *testing
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, itGPU).Build()
 
 	cfgEnabled := newPlatformLoaderForTest(t, s, `
-integrations:
-  training: true
 security:
   trustedControllerNamespaces:
     - kube-system
@@ -608,7 +606,7 @@ security:
 		Client:              c,
 		Config:              cfgEnabled,
 		KueueEnabled:        true,
-		EnabledIntegrations: map[string]bool{integrationKeyTraining: true},
+		EnabledIntegrations: map[string]bool{integrationKeyKubeflow: true},
 	}
 	wmDisabled := &WorkloadMutator{
 		Client:       c,
@@ -746,8 +744,8 @@ security:
 		})
 	}
 
-	// 2. training-manager creates TrainJob with ONLY training.scclabs.dev/instance-type:
-	//    normalized to workspace.scclabs.dev/instance-type, gets queue + WPC + resourcesPerNode.
+	// 2. training-manager creates TrainJob with standard workspace.scclabs.dev/instance-type:
+	//    gets queue + WPC + resourcesPerNode via generic trustedControllerNamespaces (no integrations.training needed).
 	tjFromTask := map[string]any{
 		"apiVersion": "trainer.kubeflow.org/v1alpha1",
 		"kind":       "TrainJob",
@@ -756,7 +754,7 @@ security:
 			"namespace":       "team-tt",
 			"ownerReferences": trainTaskOwner,
 			"labels": map[string]any{
-				labelTrainingInstanceType: "gpu-5090-1x",
+				naming.LabelInstanceType: "gpu-5090-1x",
 			},
 		},
 		"spec": map[string]any{
@@ -773,7 +771,7 @@ security:
 		},
 	})
 	if !respTJ.Allowed {
-		t.Fatalf("expected TrainTask-owned TrainJob with training.scclabs.dev/instance-type to be allowed, got: %+v", respTJ.Result)
+		t.Fatalf("expected TrainTask-owned TrainJob with workspace.scclabs.dev/instance-type to be allowed, got: %+v", respTJ.Result)
 	}
 	patchedBytes := applyAdmissionPatches(t, rawTJ, respTJ)
 	var patchedTJ map[string]any
@@ -782,7 +780,7 @@ security:
 	}
 	labels, _, _ := unstructured.NestedStringMap(patchedTJ, "metadata", "labels")
 	if labels[naming.LabelInstanceType] != "gpu-5090-1x" {
-		t.Fatalf("expected normalized workspace.scclabs.dev/instance-type=gpu-5090-1x, got %+v", labels)
+		t.Fatalf("expected workspace.scclabs.dev/instance-type=gpu-5090-1x, got %+v", labels)
 	}
 	if labels[labelKueueQueueName] != naming.OndemandQueueName || labels[naming.LabelKueuePriorityClass] != naming.WorkloadPriorityOnDemand {
 		t.Fatalf("expected default ondemand queue & ws-ondemand WPC injected, got %+v", labels)
@@ -792,8 +790,7 @@ security:
 		t.Fatalf("expected spec.trainer.resourcesPerNode nvidia.com/gpu=1, got %q", reqGPU)
 	}
 
-	// 2b. training-manager creates native JobSet owned by TrainTask (--execution-backend=jobset)
-	//     with ONLY training.scclabs.dev/instance-type: normalized to workspace.scclabs.dev/instance-type.
+	// 2b. training-manager creates native JobSet owned by TrainTask with standard workspace.scclabs.dev/instance-type.
 	jsFromTask := map[string]any{
 		"apiVersion": "jobset.x-k8s.io/v1alpha2",
 		"kind":       "JobSet",
@@ -802,7 +799,7 @@ security:
 			"namespace":       "team-tt",
 			"ownerReferences": trainTaskOwner,
 			"labels": map[string]any{
-				labelTrainingInstanceType: "gpu-5090-1x",
+				naming.LabelInstanceType: "gpu-5090-1x",
 			},
 		},
 		"spec": map[string]any{
@@ -832,16 +829,7 @@ security:
 		},
 	})
 	if !respJS.Allowed {
-		t.Fatalf("expected TrainTask-owned JobSet with training.scclabs.dev/instance-type to be allowed, got: %+v", respJS.Result)
-	}
-	patchedJSBytes := applyAdmissionPatches(t, rawJS, respJS)
-	var patchedJS map[string]any
-	if err := json.Unmarshal(patchedJSBytes, &patchedJS); err != nil {
-		t.Fatalf("unmarshal patched JobSet: %v", err)
-	}
-	jsLabels, _, _ := unstructured.NestedStringMap(patchedJS, "metadata", "labels")
-	if jsLabels[naming.LabelInstanceType] != "gpu-5090-1x" {
-		t.Fatalf("expected normalized workspace.scclabs.dev/instance-type=gpu-5090-1x on JobSet, got %+v", jsLabels)
+		t.Fatalf("expected TrainTask-owned JobSet with workspace.scclabs.dev/instance-type to be allowed, got: %+v", respJS.Result)
 	}
 
 	// 3. Confused-deputy protection: training-manager is NOT in trustedSAPrefixes,
@@ -854,7 +842,7 @@ security:
 			"namespace":       "team-tt",
 			"ownerReferences": trainTaskOwner,
 			"labels": map[string]any{
-				labelTrainingInstanceType: "gpu-5090-1x",
+				naming.LabelInstanceType: "gpu-5090-1x",
 			},
 		},
 		"spec": map[string]any{
@@ -879,7 +867,7 @@ security:
 		t.Fatal("expected malicious TrainJob from training-manager (hostNetwork=true) to be denied")
 	}
 
-	// 4. Direct tenant caller cannot use training.scclabs.dev/instance-type as a substitute in Strict mode.
+	// 4. Legacy training.scclabs.dev/instance-type label is no longer normalized in v0.30.
 	tenantTJ := map[string]any{
 		"apiVersion": "trainer.kubeflow.org/v1alpha1",
 		"kind":       "TrainJob",
@@ -887,7 +875,7 @@ security:
 			"name":      "direct-tj",
 			"namespace": "team-tt",
 			"labels": map[string]any{
-				labelTrainingInstanceType: "gpu-5090-1x",
+				"training.scclabs.dev/instance-type": "gpu-5090-1x",
 			},
 		},
 		"spec": map[string]any{},
@@ -901,6 +889,6 @@ security:
 			Object:    runtime.RawExtension{Raw: rawDirect},
 		},
 	}); resp.Allowed {
-		t.Fatal("expected direct tenant TrainJob with only training.scclabs.dev/instance-type to be denied in Strict mode")
+		t.Fatal("expected direct tenant TrainJob with only legacy training.scclabs.dev/instance-type to be denied in Strict mode")
 	}
 }

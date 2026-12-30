@@ -1140,27 +1140,7 @@ func (s *Service) checkPlatformConfig(ctx context.Context, report *DoctorReport)
 		fmt.Sprintf("ConfigMap %s/%s valid (defaultPolicy=%s, hotSpareNodes=%d, defaultQueue=%s)",
 			ns, platform.ConfigMapName, cfg.InstanceTypes.DefaultPolicy, cfg.Compute.DefaultHotSpareNodes, cfg.Compute.EffectiveDefaultQueue()),
 		"")
-	if hasTopLevelYAMLKey(rawCfg, "defaultHotSpareNodes") {
-		report.add("platform-config:deprecated", SeverityWarn,
-			"top-level platform config key defaultHotSpareNodes is deprecated (scheduled for removal in v0.30)",
-			"Migrate to compute.defaultHotSpareNodes in ConfigMap "+ns+"/"+platform.ConfigMapName)
-	}
-	if strings.TrimSpace(cfg.Network.SandboxNamespace) != "" {
-		report.add("platform-config:deprecated-sandbox", SeverityWarn,
-			"platform config key network.sandboxNamespace is deprecated (scheduled for removal in v0.30)",
-			"Migrate to network.globalIngressAllowNamespaces in ConfigMap "+ns+"/"+platform.ConfigMapName)
-	}
 	return cfg
-}
-
-func hasTopLevelYAMLKey(raw, key string) bool {
-	prefix := key + ":"
-	for line := range strings.SplitSeq(raw, "\n") {
-		if strings.HasPrefix(line, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Service) checkClusterCapacity(cfg *platform.Config, snap *clusterDoctorSnapshot, report *DoctorReport) {

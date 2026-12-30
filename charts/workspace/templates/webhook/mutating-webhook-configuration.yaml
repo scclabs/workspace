@@ -7,17 +7,13 @@
 {{- if not (or $cm.enabled $wh.caBundle) }}
 {{- fail "webhook.enabled requires certManager.enabled=true or webhook.caBundle; without a CA the API server cannot call the admission webhooks and workloads in Workspace namespaces would be rejected" }}
 {{- end }}
-{{- $legacy := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $kubeflow := eq (include "workspace.integrationEnabled" (dict "name" "kubeflow" "context" .)) "true" }}
 {{- $ray := eq (include "workspace.integrationEnabled" (dict "name" "ray" "context" .)) "true" }}
 {{- $jobset := eq (include "workspace.integrationEnabled" (dict "name" "jobset" "context" .)) "true" }}
 {{- $lws := eq (include "workspace.integrationEnabled" (dict "name" "lws" "context" .)) "true" }}
 {{- $agents := eq (include "workspace.integrationEnabled" (dict "name" "agents" "context" .)) "true" }}
-{{- $variants := list (dict "suffix" "" "wlPrefix" "00" "podPrefix" "01" "legacy" false) }}
-{{- if $legacy }}
-{{- $variants = append $variants (dict "suffix" "-legacy" "wlPrefix" "02" "podPrefix" "03" "legacy" true) }}
-{{- end }}
+{{- $variants := list (dict "suffix" "" "wlPrefix" "00" "podPrefix" "01") }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
@@ -91,17 +87,10 @@ webhooks:
   matchPolicy: Equivalent
   namespaceSelector:
     matchExpressions:
-    {{- if $v.legacy }}
-    - key: workspace.scclabs.dev/name
-      operator: Exists
-    - key: workspace.scclabs.dev/webhook-mutate
-      operator: DoesNotExist
-    {{- else }}
     - key: workspace.scclabs.dev/webhook-mutate
       operator: In
       values:
       - "true"
-    {{- end }}
     {{- range $k := $exemptLabelKeys }}
     - key: {{ $k }}
       operator: DoesNotExist
@@ -265,17 +254,10 @@ webhooks:
   matchPolicy: Equivalent
   namespaceSelector:
     matchExpressions:
-    {{- if $v.legacy }}
-    - key: workspace.scclabs.dev/name
-      operator: Exists
-    - key: workspace.scclabs.dev/webhook-mutate
-      operator: DoesNotExist
-    {{- else }}
     - key: workspace.scclabs.dev/webhook-mutate
       operator: In
       values:
       - "true"
-    {{- end }}
     {{- range $k := $exemptLabelKeys }}
     - key: {{ $k }}
       operator: DoesNotExist

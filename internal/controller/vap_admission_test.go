@@ -229,7 +229,6 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 			"--set", "platform.config.gateway.name=shared",
 			"--set", "platform.config.gateway.namespace=gateway-system",
 			"--set", "platform.config.ingress.domain=apps.example.com",
-			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=true",
 			"--set", "platform.config.security.protectedMetadataPrefixes={gateway.scclabs.dev/}",
 		)
 		Expect(vaps).NotTo(BeEmpty())
@@ -1164,21 +1163,6 @@ var _ = Describe("Chart ValidatingAdmissionPolicies & PSA Baseline", Ordered, fu
 		}
 		Expect(tenantCli.Create(ctx, badPrivPod)).To(Satisfy(apierrors.IsForbidden))
 
-		// AC-7: Legacy Namespace carrying ONLY workspace.scclabs.dev/name (no security-policy label)
-		// is still enforced by the legacy transition VAP bindings.
-		const legacyNS = "vap-legacy-only"
-		Expect(k8sClient.Create(ctx, &corev1.Namespace{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   legacyNS,
-				Labels: map[string]string{naming.LabelWorkspace: "legacy-ws"},
-			},
-		})).To(Succeed())
-		legacyPrivPod := badPrivPod.DeepCopy()
-		legacyPrivPod.Namespace = legacyNS
-		legacyErr := tenantCli.Create(ctx, legacyPrivPod)
-		Expect(legacyErr).To(HaveOccurred())
-		Expect(legacyErr.Error()).To(ContainSubstring("tenant-policy-legacy-binding"))
-
 		// AC-8: namespace-label-guard rejects non-admin / non-manager mutations of workspace.scclabs.dev/* labels
 		// on Namespaces even when the caller holds RBAC to update Namespaces, allows non-governance labels,
 		// and allows controller-manager SA & kubeadm:cluster-admins.
@@ -2067,7 +2051,7 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 		Expect(kueueCli.Update(ctx, cur)).To(Succeed())
 	})
 
-	It("enforces Pod-level image-policy on DevBox Pods while exempting devbox-init from tenant registry allowlist", func() {
+	It("enforces Pod-level image-policy uniformly on DevBox Pods including devbox-init", func() {
 		newDevBoxImgPod := func(name, initImg, mainImg string) *corev1.Pod {
 			p := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -2091,29 +2075,30 @@ var _ = Describe("Chart Image Policy ValidatingAdmissionPolicy (F7)", Ordered, f
 			return p
 		}
 
-		// 1. Compliant DevBox Pod: platform devbox-init (outside tenant allowedRegistries, pinned tag) + allowed main image succeeds.
+		// 1. Compliant DevBox Pod: devbox-init and main image both come from allowedRegistries with pinned tag/digest.
 		Expect(devboxCli.Create(ctx, newDevBoxImgPod(
 			"db-img-ok-tag",
-			"ghcr.io/scclabs/devbox-init:0.16.0",
+			"harbor.example.com/platform/devbox-init:0.17.0",
 			"harbor.example.com/team/devbox:v1.0",
 		))).To(Succeed())
 
 		Expect(devboxCli.Create(ctx, newDevBoxImgPod(
 			"db-img-ok-digest",
-			"ghcr.io/scclabs/devbox-init:0.16.0",
+			"harbor.example.com/platform/devbox-init:0.17.0",
 			"nvcr.io/nvidia/pytorch@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		))).To(Succeed())
 
-		// 2. Disallowed main container registry or :latest/untagged image is DENIED even when created by devbox-system.
+		// 2. Disallowed registry (including on devbox-init!) or :latest/untagged image is DENIED even when created by devbox-system.
 		for _, tc := range []struct {
 			name    string
 			initImg string
 			mainImg string
 		}{
-			{"untrusted-main", "ghcr.io/scclabs/devbox-init:0.16.0", "docker.io/library/ubuntu:24.04"},
-			{"latest-main", "ghcr.io/scclabs/devbox-init:0.16.0", "harbor.example.com/team/devbox:latest"},
-			{"untagged-main", "ghcr.io/scclabs/devbox-init:0.16.0", "harbor.example.com/team/devbox"},
-			{"latest-devbox-init", "ghcr.io/scclabs/devbox-init:latest", "harbor.example.com/team/devbox:v1.0"},
+			{"untrusted-init", "ghcr.io/scclabs/devbox-init:0.17.0", "harbor.example.com/team/devbox:v1.0"},
+			{"untrusted-main", "harbor.example.com/platform/devbox-init:0.17.0", "docker.io/library/ubuntu:24.04"},
+			{"latest-main", "harbor.example.com/platform/devbox-init:0.17.0", "harbor.example.com/team/devbox:latest"},
+			{"untagged-main", "harbor.example.com/platform/devbox-init:0.17.0", "harbor.example.com/team/devbox"},
+			{"latest-devbox-init", "harbor.example.com/platform/devbox-init:latest", "harbor.example.com/team/devbox:v1.0"},
 		} {
 			err := devboxCli.Create(ctx, newDevBoxImgPod("db-bad-"+tc.name, tc.initImg, tc.mainImg))
 			Expect(err).To(Satisfy(apierrors.IsForbidden), "expected deny for %s", tc.name)

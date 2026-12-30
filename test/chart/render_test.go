@@ -215,13 +215,13 @@ func TestChartRenderMatrixAndUniqueness(t *testing.T) {
 			wantNSObj: true,
 		},
 		{
-			name:      "deprecated-platformClient-accountsNamespace-fallback",
+			name:      "removed-platformClient-accountsNamespace-ignored",
 			releaseNS: "workspace-system",
 			args: []string{
 				"--set", "rbac.platformClient.enabled=true",
 				"--set", "rbac.platformClient.accountsNamespace=legacy-accounts",
 			},
-			wantAccNS: "legacy-accounts",
+			wantAccNS: "workspace-accounts",
 			wantMgrNS: "workspace-managers",
 			wantNSObj: true,
 		},
@@ -569,7 +569,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/}",
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
 			"--set", "integrations.devbox.enabled=true",
-			"--set", "integrations.training.enabled=true",
 			"--set", "integrations.inference.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.juicefsMask.enabled=true",
@@ -586,9 +585,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"testrel-workspace-integration-devbox-edit":          "workspace.scclabs.dev/aggregate-to-edit",
 			"testrel-workspace-integration-devbox-view":          "workspace.scclabs.dev/aggregate-to-view",
 			"testrel-workspace-integration-devbox-runner":        "workspace.scclabs.dev/aggregate-to-external-runner",
-			"testrel-workspace-integration-training-edit":        "workspace.scclabs.dev/aggregate-to-edit",
-			"testrel-workspace-integration-training-view":        "workspace.scclabs.dev/aggregate-to-view",
-			"testrel-workspace-integration-training-runner":      "workspace.scclabs.dev/aggregate-to-external-runner",
 			"testrel-workspace-integration-inference-edit":       "workspace.scclabs.dev/aggregate-to-edit",
 			"testrel-workspace-integration-inference-view":       "workspace.scclabs.dev/aggregate-to-view",
 			"testrel-workspace-integration-inference-agent-view": "workspace.scclabs.dev/aggregate-to-agent-runner",
@@ -646,8 +642,8 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if imgVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-image-policy"); imgVAP != nil {
 			b, _ := imgVAP.MarshalJSON()
 			s := string(b)
-			if !strings.Contains(s, "isDevBoxPod") || !strings.Contains(s, "devbox-init") {
-				t.Errorf("image-policy with devbox enabled must handle DevBox Pods and devbox-init exemption: %s", s)
+			if strings.Contains(s, "devbox-init") {
+				t.Errorf("image-policy must not hardcode a devbox-init registry exemption: %s", s)
 			}
 		}
 		if secVAP := findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-secret-policy"); secVAP != nil {
@@ -662,7 +658,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		for _, want := range []string{
 			"overlay.nri.scclabs.dev/",
 			"system:serviceaccount:devbox-system:",
-			"training.scclabs.dev",
 			"inference.scclabs.dev",
 			"persistentvolumeclaims",
 			"kubeflow.org",
@@ -687,9 +682,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 					}
 				}
 			}
-			if strings.HasPrefix(a, "--enabled-integrations=") && !strings.Contains(a, "training") {
-				t.Errorf("manager --enabled-integrations missing training: %q", a)
-			}
 			if strings.HasPrefix(a, "--enabled-integrations=") && !strings.Contains(a, "inference") {
 				t.Errorf("manager --enabled-integrations missing inference: %q", a)
 			}
@@ -705,7 +697,7 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		if parseErr != nil {
 			t.Fatalf("rendered workspace-platform ConfigMap failed platform.Parse: %v\n%s", parseErr, cfgYAML)
 		}
-		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.Training || !parsedCfg.Integrations.Inference || !parsedCfg.Integrations.OverlayNRI {
+		if !parsedCfg.Integrations.DevBox || !parsedCfg.Integrations.Inference || !parsedCfg.Integrations.OverlayNRI {
 			t.Errorf("expected platform integrations true, got %+v", parsedCfg.Integrations)
 		}
 		if len(parsedCfg.Storage.CSIConfigMasks) != 1 || parsedCfg.Storage.CSIConfigMasks[0].MountSubPath != ".config" || parsedCfg.Storage.CSIConfigMasks[0].MaskFileName != "empty" {
@@ -713,7 +705,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 		}
 		for _, want := range []string{
 			"devbox: true",
-			"training: true",
 			"inference: true",
 			"overlayNRI: true",
 			"provisioner: csi.juicefs.com",
@@ -723,7 +714,6 @@ func TestChartDecouplingAndIntegrations(t *testing.T) {
 			"configMapName: workspace-jfs-mask",
 			"- testrel-workspace-webhook-server-cert",
 			"- devbox-system",
-			"- training-system",
 			"- inference-system",
 			"- kubeflow-system",
 			"- kuberay-system",
@@ -1643,10 +1633,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 		}
 	})
 
-	t.Run("platform-client-roles-and-legacy-binding-toggle", func(t *testing.T) {
-		objs, _ := renderChart(t, "workspace-system",
-			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=false",
-		)
+	t.Run("platform-client-roles-and-no-legacy-bindings", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
 		assertUniqueResources(t, objs)
 
 		if findObject(objs, "ValidatingAdmissionPolicy", "", "testrel-workspace-namespace-label-guard") == nil {
@@ -1834,8 +1822,6 @@ func TestChartDualProfileRendering(t *testing.T) {
 			"--set", "admissionPolicy.imagePolicy.allowedRegistries={harbor.example.com/,nvcr.io/}",
 			"--set", "admissionPolicy.imagePolicy.forbidLatestTag=true",
 			"--set", "admissionPolicy.imagePolicy.actions={Warn,Audit}",
-			// Legacy transition bindings are opt-in since 0.25.0; this subtest covers both sets.
-			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=true",
 		)
 		assertUniqueResources(t, objs)
 
@@ -1862,9 +1848,7 @@ func TestChartDualProfileRendering(t *testing.T) {
 
 		for _, bindingName := range []string{
 			"testrel-workspace-image-policy-binding",
-			"testrel-workspace-image-policy-legacy-binding",
 			"testrel-workspace-workload-image-policy-binding",
-			"testrel-workspace-workload-image-policy-legacy-binding",
 		} {
 			b := findObject(objs, "ValidatingAdmissionPolicyBinding", "", bindingName)
 			if b == nil {
@@ -1939,8 +1923,8 @@ func TestChartDualProfileRendering(t *testing.T) {
 		if dep == nil {
 			t.Fatal("expected controller-manager Deployment")
 		}
-		if got := dep.GetLabels()["workspace.scclabs.dev/dependency-version"]; got != "0.29.0" {
-			t.Errorf("Deployment dependency-version = %q, want 0.29.0", got)
+		if got := dep.GetLabels()["workspace.scclabs.dev/dependency-version"]; got != "0.30.0" {
+			t.Errorf("Deployment dependency-version = %q, want 0.30.0", got)
 		}
 
 		noWHTenant := findObject(defObjs, "ValidatingAdmissionPolicy", "", "testrel-workspace-tenant-policy")
@@ -2045,38 +2029,12 @@ func TestChartLegacyWorkspaceLabelBindingDefault(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit-true-renders-legacy-transition-bindings", func(t *testing.T) {
-		defObjs, _ := renderChart(t, "workspace-system")
-		objs, _ := renderChart(t, "workspace-system",
-			"--set", "admissionPolicy.legacyWorkspaceLabelBinding=true",
-		)
+	t.Run("no-legacy-transition-bindings-rendered", func(t *testing.T) {
+		objs, _ := renderChart(t, "workspace-system")
 		assertUniqueResources(t, objs)
-
-		defNames := vapBindingNames(defObjs)
-		names := vapBindingNames(objs)
-
-		legacy := 0
-		var legacyObjs []*unstructured.Unstructured
 		for _, u := range objs {
 			if u.GetKind() == "ValidatingAdmissionPolicyBinding" && strings.Contains(u.GetName(), "legacy") {
-				legacy++
-				legacyObjs = append(legacyObjs, u)
-			}
-		}
-		if legacy == 0 {
-			t.Fatalf("expected legacy transition bindings when legacyWorkspaceLabelBinding=true, got %v", names)
-		}
-		if len(names) != len(defNames)+legacy {
-			t.Errorf("legacy bindings should add %d bindings on top of the %d default bindings, got %d", legacy, len(defNames), len(names))
-		}
-		for _, u := range legacyObjs {
-			exprs, _, _ := unstructured.NestedSlice(u.Object, "spec", "matchResources", "namespaceSelector", "matchExpressions")
-			raw, _ := u.MarshalJSON()
-			if !strings.Contains(string(raw), "workspace.scclabs.dev/name") {
-				t.Errorf("legacy binding %q must match the legacy workspace.scclabs.dev/name label: %s", u.GetName(), string(raw))
-			}
-			if len(exprs) == 0 {
-				t.Errorf("legacy binding %q is missing matchExpressions", u.GetName())
+				t.Errorf("removed v0.30 legacy transition binding must not render: %s", u.GetName())
 			}
 		}
 	})
@@ -2315,12 +2273,16 @@ func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
 			}
 		}
 		// Verify thin-operator sibling aggregated ClusterRoles are rendered via rbac.extraAggregatedRoles
-		// and deprecated integrations.training-generated roles are NOT duplicated.
+		// and deprecated integrations.inference roles are NOT duplicated.
 		for _, wantRole := range []string{
 			"testrel-workspace-extra-training-edit",
 			"testrel-workspace-extra-training-view",
 			"testrel-workspace-extra-training-runner",
 			"testrel-workspace-extra-training-agent-view",
+			"testrel-workspace-extra-inference-edit",
+			"testrel-workspace-extra-inference-view",
+			"testrel-workspace-extra-inference-runner",
+			"testrel-workspace-extra-inference-agent-view",
 			"testrel-workspace-extra-imgbuild-edit",
 			"testrel-workspace-extra-imgbuild-view",
 			"testrel-workspace-extra-observability-edit",
@@ -2337,8 +2299,14 @@ func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
 				t.Errorf("ecosystem preset missing expected extra aggregated ClusterRole %q", wantRole)
 			}
 		}
-		if findObject(objs, "ClusterRole", "", "testrel-workspace-integration-training-edit") != nil {
-			t.Error("ecosystem preset should use rbac.extraAggregatedRoles for training rather than deprecated integrations.training")
+		if findObject(objs, "ClusterRole", "", "testrel-workspace-integration-inference-edit") != nil {
+			t.Error("ecosystem preset should use rbac.extraAggregatedRoles for inference rather than deprecated integrations.inference")
+		}
+		if !strings.Contains(raw, "isAgentViewHelperPod") || !strings.Contains(raw, "isAgentViewHelperDeployment") {
+			t.Error("ecosystem preset must render generic agentViewHelperNamespaces rules in tenant-policy and job-helper-policy")
+		}
+		if strings.Contains(raw, "not-inference-epp-rolebinding") {
+			t.Error("ecosystem preset should not need legacy not-inference-epp-rolebinding when using ws-agent-view")
 		}
 		if strings.Contains(raw, "metricsviews") {
 			t.Error("ecosystem preset must never grant observability metricsviews to tenant roles")
@@ -2354,7 +2322,7 @@ func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
 		}
 
 		// Verify NOTES.txt emits zero deprecation warnings for the updated ecosystem preset
-		// and emits a deprecation warning when legacy integrations.training.enabled=true is set.
+		// and emits a deprecation warning when legacy integrations.inference.enabled=true is set.
 		chartDir := filepath.Join("..", "..", "charts", "workspace")
 		renderNotes := func(extraArgs ...string) string {
 			t.Helper()
@@ -2381,9 +2349,9 @@ func TestChartZeroCouplingAndEcosystemPreset(t *testing.T) {
 			t.Errorf("ecosystem preset NOTES.txt should not emit deprecation warnings:\n%s", notesPreset)
 		}
 
-		notesDeprecated := renderNotes("--set", "integrations.training.enabled=true")
-		if !strings.Contains(notesDeprecated, "integrations.training.enabled is deprecated") {
-			t.Errorf("expected integrations.training.enabled deprecation warning in NOTES.txt:\n%s", notesDeprecated)
+		notesDeprecated := renderNotes("--set", "integrations.inference.enabled=true")
+		if !strings.Contains(notesDeprecated, "integrations.inference.enabled is deprecated") {
+			t.Errorf("expected integrations.inference.enabled deprecation warning in NOTES.txt:\n%s", notesDeprecated)
 		}
 	})
 }
@@ -2396,7 +2364,6 @@ func TestChartHardenedVAPAndAdmissionSecurity(t *testing.T) {
 			"--set", "integrations.kubeflow.enabled=true",
 			"--set", "integrations.lws.enabled=true",
 			"--set", "integrations.devbox.enabled=true",
-			"--set", "integrations.training.enabled=true",
 			"--set", "integrations.inference.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "admissionPolicy.imagePolicy.enabled=true",
@@ -2851,7 +2818,6 @@ func TestChartStageEHardeningAndSplitControlPlane(t *testing.T) {
 			"--set", "webhook.enabled=true",
 			"--set", "certManager.enabled=true",
 			"--set", "integrations.devbox.enabled=true",
-			"--set", "integrations.training.enabled=true",
 			"--set", "integrations.inference.enabled=true",
 			"--set", "integrations.overlayNRI.enabled=true",
 			"--set", "integrations.gatewayAPI.enabled=true",

@@ -86,34 +86,11 @@ spec:
       object.metadata.ownerReferences.exists(o,
         has(o.controller) && o.controller &&
         o.kind in ['ReplicaSet', 'StatefulSet', 'DaemonSet'])
-  {{- if $devbox }}
-  - name: isDevBoxPod
-    expression: >-
-      request.userInfo.username.startsWith('system:serviceaccount:devbox-system:') &&
-      has(object.metadata.ownerReferences) &&
-      object.metadata.ownerReferences.exists(o,
-        has(o.controller) && o.controller &&
-        o.apiVersion.startsWith('devbox.scclabs.dev/') &&
-        o.kind == 'DevBox')
-  {{- end }}
   - name: images
     expression: >-
       object.spec.containers.map(c, has(c.image) ? c.image : '') +
       (has(object.spec.initContainers) ? object.spec.initContainers.map(c, has(c.image) ? c.image : '') : []) +
       (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, has(c.image) ? c.image : '') : [])
-  {{- if gt (len $registries) 0 }}
-  - name: registryCheckedImages
-    expression: >-
-      object.spec.containers.map(c, has(c.image) ? c.image : '') +
-      (has(object.spec.initContainers)
-        ? object.spec.initContainers
-            {{- if $devbox }}
-            .filter(c, !(variables.isDevBoxPod && c.name == 'devbox-init'))
-            {{- end }}
-            .map(c, has(c.image) ? c.image : '')
-        : []) +
-      (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, has(c.image) ? c.image : '') : [])
-  {{- end }}
   - name: oldImages
     expression: >-
       variables.isCreate ? [] : (
@@ -125,7 +102,7 @@ spec:
   {{- if gt (len $registries) 0 }}
   - expression: >-
       variables.isVerifiedPlatformPod ||
-      variables.registryCheckedImages.all(img,
+      variables.images.all(img,
         (!variables.isCreate && img in variables.oldImages) ||
         [{{ $registriesCEL }}].exists(p,
           p.endsWith('/') ? img.startsWith(p) : (img == p || img.startsWith(p + '/') || (p.contains('/') && (img.startsWith(p + ':') || img.startsWith(p + '@'))))))

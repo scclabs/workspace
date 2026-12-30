@@ -683,7 +683,7 @@ var _ = Describe("Pod-Centric & Kueue-Workload Decoupled Admission E2E", func() 
 			}, dryRun)
 			Expect(err).To(HaveOccurred(), "DevBox Pod setting forbidden sysctl must be denied")
 
-			// (c) Image policy: devbox-init exemption applies ONLY to initContainers on a real DevBox Pod, never to main containers or non-DevBox Pods.
+			// (c) Image policy: allowedRegistries applies uniformly to all containers and initContainers (including devbox-init).
 			if env.Capabilities.ForbidLatestTag {
 				_, err = devboxKube.CoreV1().Pods(wsName).Create(ctx, &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{Name: "spoof-init-main", Namespace: wsName, OwnerReferences: boxAOwner},
@@ -692,6 +692,15 @@ var _ = Describe("Pod-Centric & Kueue-Workload Decoupled Admission E2E", func() 
 					},
 				}, dryRun)
 				Expect(err).To(HaveOccurred(), "regular container named devbox-init must NOT bypass image registry allowlist")
+
+				_, err = devboxKube.CoreV1().Pods(wsName).Create(ctx, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "spoof-init-devbox", Namespace: wsName, OwnerReferences: boxAOwner},
+					Spec: corev1.PodSpec{
+						InitContainers: []corev1.Container{{Name: "devbox-init", Image: "evil.invalid/devbox-init:v1"}},
+						Containers:     []corev1.Container{{Name: "devbox", Image: env.SafeImage()}},
+					},
+				}, dryRun)
+				Expect(err).To(HaveOccurred(), "DevBox Pod with untrusted devbox-init image must NOT bypass image registry allowlist")
 
 				_, err = env.Kube.CoreV1().Pods(wsName).Create(ctx, &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{Name: "spoof-init-tenant", Namespace: wsName},

@@ -310,7 +310,7 @@ func TestCapacityDashboardReadyDegradedOversubscribed(t *testing.T) {
 			Namespace: platform.DefaultNamespace,
 		},
 		Data: map[string]string{
-			platform.ConfigKey: "defaultHotSpareNodes: 1\ncompute:\n  defaultTopologyLevels: [topology.kubernetes.io/zone, kubernetes.io/hostname]\n",
+			platform.ConfigKey: "compute:\n  defaultHotSpareNodes: 1\n  defaultTopologyLevels: [topology.kubernetes.io/zone, kubernetes.io/hostname]\n",
 		},
 	}
 

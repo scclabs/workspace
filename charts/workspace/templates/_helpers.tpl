@@ -342,15 +342,6 @@ false
 {{- include "workspace.validateDNS1123Subdomain" (dict "value" $name "field" "registry.harbor.pullSecretName") -}}
 {{- end }}
 
-{{- define "workspace.registryAdoptLegacySecret" -}}
-{{- $harbor := (.Values.registry | default dict).harbor | default dict -}}
-{{- if and (kindIs "map" $harbor) (hasKey $harbor "adoptLegacySecret") (not (kindIs "invalid" $harbor.adoptLegacySecret)) $harbor.adoptLegacySecret -}}
-true
-{{- else -}}
-false
-{{- end -}}
-{{- end }}
-
 {{- define "workspace.registryExistingSecretName" -}}
 {{- $harbor := (.Values.registry | default dict).harbor | default dict -}}
 {{- trim (toString ($harbor.existingSecret | default "")) -}}
@@ -419,12 +410,11 @@ false
 {{- end }}
 
 {{/*
-Raw identity namespace resolution (without recursion) with deprecated fallback.
+Raw identity namespace resolution (without recursion).
 */}}
 {{- define "workspace.rawAccountsNamespace" -}}
 {{- $id := .Values.identity | default dict -}}
-{{- $pc := (.Values.rbac | default dict).platformClient | default dict -}}
-{{- default (default "workspace-accounts" $pc.accountsNamespace) $id.accountsNamespace -}}
+{{- default "workspace-accounts" $id.accountsNamespace -}}
 {{- end }}
 
 {{- define "workspace.rawManagersNamespace" -}}
@@ -501,7 +491,7 @@ are included so controller and ShardRebalancer integration guards match granted 
 {{- if eq (include "workspace.multusRBACEnabled" $) "true" -}}
 {{-   $enabled = append $enabled "multus" -}}
 {{- end -}}
-{{- range $name := list "devbox" "training" "inference" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
+{{- range $name := list "devbox" "inference" "overlayNRI" "juicefsMask" "kubeflow" "ray" "jobset" "lws" "agents" "gatewayAPI" -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" $name "context" $)) "true" -}}
 {{-     $enabled = append $enabled $name -}}
 {{-   end -}}
@@ -629,9 +619,6 @@ Returns JSON {"items": [...]}.
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
 {{-     $list = append $list "devbox-system" -}}
 {{-   end -}}
-{{-   if eq (include "workspace.integrationEnabled" (dict "name" "training" "context" .)) "true" -}}
-{{-     $list = append $list "training-system" -}}
-{{-   end -}}
 {{-   if eq (include "workspace.integrationEnabled" (dict "name" "inference" "context" .)) "true" -}}
 {{-     $list = append $list "inference-system" -}}
 {{-   end -}}
@@ -668,6 +655,10 @@ Returns JSON {"items": [...]}.
 {{-   range $cns := $rule.controllerNamespaces -}}
 {{-     $list = append $list $cns -}}
 {{-   end -}}
+{{- end -}}
+{{- $agentViewHelperNS := (include "workspace.agentViewHelperNamespacesData" . | fromJson).items -}}
+{{- range $ans := $agentViewHelperNS -}}
+{{-   $list = append $list $ans -}}
 {{- end -}}
 {{- $_ := include "workspace.celStringList" (dict "items" ($list | uniq) "field" "admissionPolicy.trustedControllerNamespaces") -}}
 {{- dict "items" ($list | uniq) | toJson -}}
@@ -791,18 +782,6 @@ false
 {{- end -}}
 {{- end }}
 
-{{/*
-Legacy transition VAP/webhook binding toggle. Defaults to false when unset/null (matching values.yaml).
-*/}}
-{{- define "workspace.legacyWorkspaceLabelBinding" -}}
-{{- $adm := .Values.admissionPolicy | default dict -}}
-{{- if and (hasKey $adm "legacyWorkspaceLabelBinding") (not (kindIs "invalid" $adm.legacyWorkspaceLabelBinding)) -}}
-{{-   printf "%t" $adm.legacyWorkspaceLabelBinding -}}
-{{- else -}}
-false
-{{- end -}}
-{{- end }}
-
 {{- define "workspace.clusterAdminGroupsCEL" -}}
 {{- $adm := .Values.admissionPolicy | default dict -}}
 {{- $groups := list "system:masters" "kubeadm:cluster-admins" -}}
@@ -892,9 +871,6 @@ false
 {{- if eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" -}}
 {{-   $items = append $items "devbox" -}}
 {{- end -}}
-{{- if and (eq (include "workspace.registryEnabled" .) "true") (eq (include "workspace.registryAdoptLegacySecret" .) "true") -}}
-{{-   $items = append $items "imgbuild" -}}
-{{- end -}}
 {{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.protectedManagedBy") -}}
 {{- dict "items" ($items | uniq) | toJson -}}
 {{- end }}
@@ -912,9 +888,6 @@ false
 {{- end -}}
 {{- if eq (include "workspace.registryEnabled" .) "true" -}}
 {{-   $items = append $items (include "workspace.registryPullSecretName" .) -}}
-{{-   if eq (include "workspace.registryAdoptLegacySecret" .) "true" -}}
-{{-     $items = append $items "imgbuild-registry-pull" -}}
-{{-   end -}}
 {{- end -}}
 {{- $_ := include "workspace.celStringList" (dict "items" ($items | uniq) "field" "admissionPolicy.reservedSecretNames") -}}
 {{- dict "items" ($items | uniq) | toJson -}}
@@ -1208,13 +1181,12 @@ Returns JSON {"items": [...]}.
 {{- end }}
 
 {{/*
-DRY helper rendering primary + optional legacy ValidatingAdmissionPolicyBinding
-documents for tenant-scoped ValidatingAdmissionPolicies.
+DRY helper rendering ValidatingAdmissionPolicyBinding documents for
+tenant-scoped ValidatingAdmissionPolicies.
 Input dict:
   - context: root template context ($)
   - policyName: rendered ValidatingAdmissionPolicy metadata.name
   - bindingSuffix: resourceName suffix for primary binding
-  - legacySuffix: resourceName suffix for legacy transition binding
   - actions: list of validationActions (defaults to ["Deny"])
   - labelKey: primary namespace selector label key (defaults to "workspace.scclabs.dev/security-policy")
   - labelValue: primary namespace selector label value (defaults to "enforce")
@@ -1223,12 +1195,9 @@ Input dict:
 {{- $ctx := .context -}}
 {{- $policyName := .policyName -}}
 {{- $bindingSuffix := .bindingSuffix -}}
-{{- $legacySuffix := .legacySuffix -}}
 {{- $actions := .actions | default (list "Deny") -}}
 {{- $labelKey := .labelKey | default "workspace.scclabs.dev/security-policy" -}}
 {{- $labelValue := .labelValue | default "enforce" -}}
-{{- $legacyExcludeKeys := .legacyExcludeKeys | default list -}}
-{{- $legacyBinding := eq (include "workspace.legacyWorkspaceLabelBinding" $ctx) "true" -}}
 {{- $exemptLabelKeys := (include "workspace.exemptNamespaceLabelKeysData" $ctx | fromJson).items -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -1255,39 +1224,6 @@ spec:
       - key: {{ $k }}
         operator: DoesNotExist
       {{- end }}
-{{- if $legacyBinding }}
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: {{ include "workspace.resourceName" (dict "suffix" $legacySuffix "context" $ctx) }}
-  labels:
-    app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
-    app.kubernetes.io/name: {{ include "workspace.name" $ctx }}
-    helm.sh/chart: {{ $ctx.Chart.Name }}-{{ $ctx.Chart.Version | replace "+" "_" }}
-    app.kubernetes.io/instance: {{ $ctx.Release.Name }}
-spec:
-  policyName: {{ $policyName }}
-  validationActions:
-  {{- range $actions }}
-  - {{ . }}
-  {{- end }}
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - key: workspace.scclabs.dev/name
-        operator: Exists
-      - key: {{ $labelKey }}
-        operator: DoesNotExist
-      {{- range $ek := $legacyExcludeKeys }}
-      - key: {{ $ek }}
-        operator: DoesNotExist
-      {{- end }}
-      {{- range $k := $exemptLabelKeys }}
-      - key: {{ $k }}
-        operator: DoesNotExist
-      {{- end }}
-{{- end }}
 {{- end }}
 
 {{/*
@@ -1477,6 +1413,51 @@ Returns JSON {"items": [{"prefix": "...", "controllerNamespaces": [...]}, ...]}.
 {{- $items := (include "workspace.controllerOwnedMetadataPrefixesData" . | fromJson).items -}}
 {{- if gt (len $items) 0 -}}
 {{-   include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.controllerOwnedMetadataPrefixes[].prefix") -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Trusted controller namespaces permitted to deploy strictly CPU-only helper
+Deployments/Pods referencing the read-only ws-agent-view ServiceAccount.
+Returns JSON {"items": [...]}.
+*/}}
+{{- define "workspace.agentViewHelperNamespacesData" -}}
+{{- $adm := .Values.admissionPolicy | default dict -}}
+{{- $sec := (((.Values.platform | default dict).config | default dict).security | default dict) -}}
+{{- $accountsNS := include "workspace.accountsNamespace" . -}}
+{{- $managersNS := include "workspace.managersNamespace" . -}}
+{{- $rawList := list -}}
+{{- if and (hasKey $adm "agentViewHelperNamespaces") (not (kindIs "invalid" $adm.agentViewHelperNamespaces)) -}}
+{{-   if not (kindIs "slice" $adm.agentViewHelperNamespaces) -}}
+{{-     fail "admissionPolicy.agentViewHelperNamespaces must be a list" -}}
+{{-   end -}}
+{{-   $rawList = concat $rawList $adm.agentViewHelperNamespaces -}}
+{{- end -}}
+{{- if and (hasKey $sec "agentViewHelperNamespaces") (not (kindIs "invalid" $sec.agentViewHelperNamespaces)) -}}
+{{-   if not (kindIs "slice" $sec.agentViewHelperNamespaces) -}}
+{{-     fail "platform.config.security.agentViewHelperNamespaces must be a list" -}}
+{{-   end -}}
+{{-   $rawList = concat $rawList $sec.agentViewHelperNamespaces -}}
+{{- end -}}
+{{- $clean := list -}}
+{{- range $i, $rawNS := $rawList -}}
+{{-   $ns := include "workspace.validateDNS1123Label" (dict "value" (toString $rawNS) "field" (printf "admissionPolicy.agentViewHelperNamespaces[%d]" $i)) -}}
+{{-   if or (eq $ns $accountsNS) (eq $ns $managersNS) -}}
+{{-     fail (printf "admissionPolicy.agentViewHelperNamespaces[%d] must not reference identity namespace %q" $i $ns) -}}
+{{-   end -}}
+{{-   $clean = append $clean $ns -}}
+{{- end -}}
+{{- $clean = $clean | uniq -}}
+{{- if gt (len $clean) 0 -}}
+{{-   $_ := include "workspace.celStringList" (dict "items" $clean "field" "admissionPolicy.agentViewHelperNamespaces") -}}
+{{- end -}}
+{{- dict "items" $clean | toJson -}}
+{{- end }}
+
+{{- define "workspace.agentViewHelperNamespacesCEL" -}}
+{{- $items := (include "workspace.agentViewHelperNamespacesData" . | fromJson).items -}}
+{{- if gt (len $items) 0 -}}
+{{-   include "workspace.celStringList" (dict "items" $items "field" "admissionPolicy.agentViewHelperNamespaces") -}}
 {{- end -}}
 {{- end }}
 

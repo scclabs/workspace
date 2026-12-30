@@ -59,7 +59,7 @@ func TestReconcileAgentAccessLifecycle(t *testing.T) {
 	}
 
 	// Runner mode creates both ws-agent-view and ws-agent-runner SAs and RoleBindings.
-	if err := r.reconcileAgentAccess(ctx, ws, ns, false); err != nil {
+	if err := r.reconcileAgentAccess(ctx, ws, nil, ns, false); err != nil {
 		t.Fatalf("reconcileAgentAccess(Runner): %v", err)
 	}
 	for _, tc := range []struct {
@@ -88,7 +88,7 @@ func TestReconcileAgentAccessLifecycle(t *testing.T) {
 	}
 
 	// Access frozen removes RoleBindings and strips pod-mountable-sa label.
-	if err := r.reconcileAgentAccess(ctx, ws, ns, true); err != nil {
+	if err := r.reconcileAgentAccess(ctx, ws, nil, ns, true); err != nil {
 		t.Fatalf("reconcileAgentAccess(Runner, frozen): %v", err)
 	}
 	for _, rbName := range []string{naming.RoleBindingAgentView, naming.RoleBindingAgentRunner} {
@@ -106,7 +106,7 @@ func TestReconcileAgentAccessLifecycle(t *testing.T) {
 
 	// Downgrade to ReadOnly restores ws-agent-view and keeps ws-agent-runner disabled.
 	ws.Spec.AgentAccess.Mode = v1.AgentAccessModeReadOnly
-	if err := r.reconcileAgentAccess(ctx, ws, ns, false); err != nil {
+	if err := r.reconcileAgentAccess(ctx, ws, nil, ns, false); err != nil {
 		t.Fatalf("reconcileAgentAccess(ReadOnly): %v", err)
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RoleBindingAgentView}, &rbacv1.RoleBinding{}); err != nil {
@@ -114,6 +114,40 @@ func TestReconcileAgentAccessLifecycle(t *testing.T) {
 	}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RoleBindingAgentRunner}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected ws-agent-runner RoleBinding deleted in ReadOnly mode, got err=%v", err)
+	}
+
+	// Disabled mode with agentViewHelperNamespaces provisions ws-agent-view SA + RoleBinding
+	// WITHOUT pod-mountable-sa=true so interactive DevBox pods cannot mount it while trusted
+	// platform helpers (e.g. Dedicated EPP in inference-system) can.
+	ws.Spec.AgentAccess.Mode = v1.AgentAccessModeDisabled
+	helperCfg := &platform.Config{
+		Security: platform.SecurityConfig{
+			AgentViewHelperNamespaces: []string{"inference-system"},
+		},
+	}
+	if err := r.reconcileAgentAccess(ctx, ws, helperCfg, ns, false); err != nil {
+		t.Fatalf("reconcileAgentAccess(Disabled + agentViewHelperNamespaces): %v", err)
+	}
+	viewSA := &corev1.ServiceAccount{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.ServiceAccountAgentView}, viewSA); err != nil {
+		t.Fatalf("expected ws-agent-view SA when agentViewHelperNamespaces configured: %v", err)
+	}
+	if _, has := viewSA.Labels[naming.LabelPodMountableSA]; has {
+		t.Fatalf("expected ws-agent-view SA NOT to carry %s when agentAccess.mode=Disabled, got %v",
+			naming.LabelPodMountableSA, viewSA.Labels)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RoleBindingAgentView}, &rbacv1.RoleBinding{}); err != nil {
+		t.Fatalf("expected ws-agent-view RoleBinding when agentViewHelperNamespaces configured: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RoleBindingAgentRunner}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected ws-agent-runner RoleBinding absent when agentAccess.mode=Disabled, got err=%v", err)
+	}
+	// Freezing access still revokes ws-agent-view RoleBinding even when agentViewHelperNamespaces is set.
+	if err := r.reconcileAgentAccess(ctx, ws, helperCfg, ns, true); err != nil {
+		t.Fatalf("reconcileAgentAccess(Disabled + helper, frozen): %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RoleBindingAgentView}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected frozen ws-agent-view RoleBinding to be deleted, got err=%v", err)
 	}
 }
 

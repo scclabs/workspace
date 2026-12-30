@@ -18,8 +18,8 @@ func TestDefaults(t *testing.T) {
 	if c.NamespacePrefix != "" {
 		t.Errorf("default NamespacePrefix = %q, want empty 1:1 mapping", c.NamespacePrefix)
 	}
-	if c.Compute.DefaultHotSpareNodes != 1 || c.DefaultHotSpareNodes != 1 {
-		t.Errorf("default DefaultHotSpareNodes = (%d, %d), want (1, 1)", c.Compute.DefaultHotSpareNodes, c.DefaultHotSpareNodes)
+	if c.Compute.DefaultHotSpareNodes != 1 {
+		t.Errorf("default Compute.DefaultHotSpareNodes = %d, want 1", c.Compute.DefaultHotSpareNodes)
 	}
 	if c.Ingress.Port != 443 || c.Ingress.Namespace != "" || len(c.Ingress.CIDRs) != 0 {
 		t.Errorf("default ingress = %+v, want port 443 and empty namespace/cidrs", c.Ingress)
@@ -34,8 +34,8 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("defaults: %+v", c.InstanceTypes)
 	}
 	wantDeny := DefaultEgressDenyCIDRs()
-	if c.Network.SandboxNamespace != "" || !slices.Equal(c.Network.DefaultEgressDenyCIDRs, wantDeny) {
-		t.Errorf("defaults: sandbox=%q deny=%v want deny=%v", c.Network.SandboxNamespace, c.Network.DefaultEgressDenyCIDRs, wantDeny)
+	if !slices.Equal(c.Network.DefaultEgressDenyCIDRs, wantDeny) {
+		t.Errorf("defaults: deny=%v want deny=%v", c.Network.DefaultEgressDenyCIDRs, wantDeny)
 	}
 	if !c.HasIPv6CIDRs() || len(c.DefaultEgressDenyCIDRsV4()) != 3 || len(c.DefaultEgressDenyCIDRsV6()) != 2 {
 		t.Errorf("default pre-parsed deny CIDRs: v4=%v v6=%v hasV6=%v",
@@ -74,7 +74,8 @@ func TestDefaults(t *testing.T) {
 func TestExtendedConfigParsing(t *testing.T) {
 	c, err := Parse([]byte(`
 namespacePrefix: ws-
-defaultHotSpareNodes: 1
+compute:
+  defaultHotSpareNodes: 1
 instanceTypes:
   includeCPUModelInName: true
 network:
@@ -90,8 +91,8 @@ podSecurity:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.DefaultHotSpareNodes != 1 {
-		t.Errorf("defaultHotSpareNodes = %d, want 1", c.DefaultHotSpareNodes)
+	if c.Compute.DefaultHotSpareNodes != 1 {
+		t.Errorf("compute.defaultHotSpareNodes = %d, want 1", c.Compute.DefaultHotSpareNodes)
 	}
 	if !c.InstanceTypes.IncludeCPUModelInName {
 		t.Errorf("includeCPUModelInName = false, want true")
@@ -207,7 +208,7 @@ func TestBasicProfileConfigOptions(t *testing.T) {
 instanceTypes:
   defaultPolicy: Optional
 network:
-  sandboxNamespace: ""
+  globalIngressAllowNamespaces: []
   defaultEgressDenyCIDRs: []
   intranetCIDRs: []
   defaultAllowKubeAPIServer: true
@@ -218,8 +219,8 @@ network:
 	if cfg.InstanceTypes.DefaultPolicy != "Optional" {
 		t.Fatalf("defaultPolicy = %q, want Optional", cfg.InstanceTypes.DefaultPolicy)
 	}
-	if cfg.Network.SandboxNamespace != "" {
-		t.Fatalf("explicit empty sandboxNamespace = %q, want empty", cfg.Network.SandboxNamespace)
+	if len(cfg.Network.EffectiveGlobalIngressNamespaces()) != 0 {
+		t.Fatalf("explicit empty globalIngressAllowNamespaces = %v, want empty", cfg.Network.EffectiveGlobalIngressNamespaces())
 	}
 	if len(cfg.Network.DefaultEgressDenyCIDRs) != 0 {
 		t.Fatalf("explicit empty defaultEgressDenyCIDRs = %v, want empty", cfg.Network.DefaultEgressDenyCIDRs)
@@ -692,29 +693,19 @@ func TestHotSpareExplicitZeroAndDecoupledConfigSections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse compute.defaultHotSpareNodes=0: %v", err)
 	}
-	if zeroCompute.Compute.DefaultHotSpareNodes != 0 || zeroCompute.DefaultHotSpareNodes != 0 {
-		t.Fatalf("expected 0 hot spare, got compute=%d top=%d",
-			zeroCompute.Compute.DefaultHotSpareNodes, zeroCompute.DefaultHotSpareNodes)
+	if zeroCompute.Compute.DefaultHotSpareNodes != 0 {
+		t.Fatalf("expected 0 hot spare, got compute=%d", zeroCompute.Compute.DefaultHotSpareNodes)
 	}
 
-	// Legacy top-level defaultHotSpareNodes: 0 also overrides default 1.
-	zeroTop, err := Parse([]byte("defaultHotSpareNodes: 0\n"))
-	if err != nil {
-		t.Fatalf("Parse top-level defaultHotSpareNodes=0: %v", err)
-	}
-	if zeroTop.Compute.DefaultHotSpareNodes != 0 || zeroTop.DefaultHotSpareNodes != 0 {
-		t.Fatalf("expected 0 hot spare from top-level, got compute=%d top=%d",
-			zeroTop.Compute.DefaultHotSpareNodes, zeroTop.DefaultHotSpareNodes)
-	}
-
-	// Compute value takes precedence over top-level if both set.
-	both, err := Parse([]byte("defaultHotSpareNodes: 3\ncompute:\n  defaultHotSpareNodes: 2\n"))
-	if err != nil {
-		t.Fatalf("Parse both hot spare: %v", err)
-	}
-	if both.Compute.DefaultHotSpareNodes != 2 || both.DefaultHotSpareNodes != 2 {
-		t.Fatalf("expected compute hot spare 2 to win, got compute=%d top=%d",
-			both.Compute.DefaultHotSpareNodes, both.DefaultHotSpareNodes)
+	// Removed v0.30 deprecated top-level defaultHotSpareNodes and network.sandboxNamespace are rejected by ParseStrict.
+	for _, removedYAML := range []string{
+		"defaultHotSpareNodes: 0\n",
+		"network:\n  sandboxNamespace: agent-sandbox-system\n",
+		"integrations:\n  training: true\n",
+	} {
+		if _, err := ParseStrict([]byte(removedYAML)); err == nil {
+			t.Fatalf("expected removed v0.30 field to fail ParseStrict:\n%s", removedYAML)
+		}
 	}
 
 	full, err := Parse([]byte(`
@@ -730,8 +721,9 @@ gateway:
   namespace: envoy-gateway-system
   dedicatedWorkspaceLabel: custom.example.com/workspace
   dedicatedNamespaceLabel: custom.example.com/namespace
+  allowInferencePool: true
 network:
-  sandboxNamespace: agent-sandbox-system
+  globalIngressAllowNamespaces: [agent-sandbox-system]
   reservedNamespaces: [devbox-system, kubeport-system]
   defaultEgressDenyCIDRs: [169.254.169.254/32, fd00:ec2::254/128]
   allowedEgressCIDRs: [10.20.0.0/16, fd00:10::/64]
@@ -741,7 +733,6 @@ network:
   serviceCIDRs: [10.96.0.0/12]
 integrations:
   devBox: true
-  training: true
   inference: true
   overlayNRI: true
 storage:
@@ -754,6 +745,7 @@ storage:
       maskFileName: empty
 security:
   trustedControllerNamespaces: [kube-system, kueue-system, devbox-system]
+  agentViewHelperNamespaces: [inference-system]
   blockedSharedSecretNames: [admin-token, harbor-admin]
 `))
 	if err != nil {
@@ -799,8 +791,11 @@ security:
 	if !full.HasIPv6CIDRs() {
 		t.Fatal("expected HasIPv6CIDRs=true")
 	}
-	if !full.Integrations.DevBox || !full.Integrations.Training || !full.Integrations.Inference || !full.Integrations.OverlayNRI {
-		t.Fatalf("unexpected integrations: %+v", full.Integrations)
+	if !full.Integrations.DevBox || !full.Integrations.Inference || !full.Integrations.OverlayNRI || !full.Gateway.AllowInferencePool {
+		t.Fatalf("unexpected integrations/gateway: %+v / %+v", full.Integrations, full.Gateway)
+	}
+	if !slices.Equal(full.Security.AgentViewHelperNamespaces, []string{"inference-system"}) {
+		t.Fatalf("unexpected agentViewHelperNamespaces: %v", full.Security.AgentViewHelperNamespaces)
 	}
 	if len(full.Storage.CSIConfigMasks) != 1 || full.Storage.CSIConfigMasks[0].Provisioner != "csi.juicefs.com" {
 		t.Fatalf("unexpected storage masks: %+v", full.Storage)
@@ -835,7 +830,8 @@ security:
 	// Strict CIDR and section validation failures.
 	for _, bad := range []string{
 		"compute:\n  defaultHotSpareNodes: -1\n",
-		"defaultHotSpareNodes: -1\n",
+		"security:\n  agentViewHelperNamespaces: [workspace-accounts]\n",
+		"security:\n  agentViewHelperNamespaces: [BAD_NS]\n",
 		"network:\n  defaultEgressDenyCIDRs: [not-a-cidr]\n",
 		"network:\n  allowedEgressCIDRs: [10.0.0.1]\n",
 		"network:\n  clusterCIDRs: [bad-cidr]\n",

@@ -353,6 +353,8 @@ else
     protectedPVCSuffixes \
     protectedPodAnnotationPrefixes \
     controllerOwnedMetadataPrefixes \
+    agentViewHelperNamespaces \
+    allowInferencePool \
     blockedSharedSecretNames \
     vendorRules \
     resourcePrefix \

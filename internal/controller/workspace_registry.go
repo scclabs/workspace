@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -122,7 +121,6 @@ type WorkspaceRegistryReconciler struct {
 	Recorder                events.EventRecorder
 	Harbor                  harbor.Provider
 	PullSecretName          string
-	AdoptLegacySecret       bool
 	MaxConcurrentReconciles int
 	OperationTimeout        time.Duration
 	ShardID                 int
@@ -223,16 +221,6 @@ func (r *WorkspaceRegistryReconciler) pullSecretName() string {
 		}
 	}
 	return naming.DefaultRegistryPullSecretName
-}
-
-func (r *WorkspaceRegistryReconciler) adoptLegacySecret() bool {
-	if r.AdoptLegacySecret {
-		return true
-	}
-	if !harbor.IsNil(r.Harbor) {
-		return r.Harbor.Config().AdoptLegacySecret
-	}
-	return false
 }
 
 func (r *WorkspaceRegistryReconciler) operationTimeout() time.Duration {
@@ -942,7 +930,7 @@ func (r *WorkspaceRegistryReconciler) steadyStateSecretAndSAValid(
 	if err != nil || !exists {
 		return false
 	}
-	if !isManagedRegistryPullSecret(sec, wsName, secretName, r.adoptLegacySecret()) ||
+	if !isManagedRegistryPullSecret(sec, wsName) ||
 		!pullSecretPayloadValid(sec, r.Harbor.RegistryHost(), activeRobotName) ||
 		needsLegacyPullSecretMigration(sec, wantLabels) {
 		return false
@@ -1101,7 +1089,7 @@ func (r *WorkspaceRegistryReconciler) reconcilePullSecretAndRobots(
 	if err != nil {
 		return res, err
 	}
-	if exists && !isManagedRegistryPullSecret(cur, ws.Name, secretName, r.adoptLegacySecret()) {
+	if exists && !isManagedRegistryPullSecret(cur, ws.Name) {
 		return res, fmt.Errorf("%w: %s/%s for Workspace %s", errUnmanagedPullSecret, ns, secretName, ws.Name)
 	}
 
@@ -1109,13 +1097,6 @@ func (r *WorkspaceRegistryReconciler) reconcilePullSecretAndRobots(
 	// verified via GetRobot ownership/permission check before deletion.
 	if err := r.retireDuePreviousRobot(ctx, ws.Name, projectName, secretName, robotPrefix, now, exists, cur, &res); err != nil {
 		return res, err
-	}
-
-	// Opt-in legacy migration: if Status.Registry has no tracked robot yet and
-	// AdoptLegacySecret is enabled on an existing valid Secret, verify its robot
-	// in Harbor via GetRobot before adopting its ID into Status.Registry (SEC-02).
-	if res.activeID == 0 && exists && r.adoptLegacySecret() && len(cur.Data[corev1.DockerConfigJsonKey]) > 0 {
-		r.tryAdoptVerifiedLegacyRobot(ctx, cur, projectName, robotPrefix, &res)
 	}
 
 	actualTTL := r.getObservedRobotTTL(ws.Name, res.activeID)
@@ -1135,10 +1116,10 @@ func (r *WorkspaceRegistryReconciler) reconcilePullSecretAndRobots(
 	if !needsPullSecretProvision(exists, cur, forceRotate, res, r.Harbor.RegistryHost(), robotPrefix, now, actualTTL, cfg, ws.Name) {
 		if needsLegacyPullSecretMigration(cur, labels) {
 			adoptedAnns := robotDisplayAnnotations(res.activeSlot, res.activeName, res.activeExpiresAt)
-			if err := syncManagedPullSecret(ctx, r.Client, r.apiReader(), ws.Name, ns, secretName, r.adoptLegacySecret(), labels, adoptedAnns, cur.Data[corev1.DockerConfigJsonKey]); err != nil {
+			if err := syncManagedPullSecret(ctx, r.Client, r.apiReader(), ws.Name, ns, secretName, labels, adoptedAnns, cur.Data[corev1.DockerConfigJsonKey]); err != nil {
 				return res, err
 			}
-			log.Info("Adopted existing Harbor pull Secret for Workspace",
+			log.Info("Migrated Harbor pull Secret metadata for Workspace",
 				"workspace", ws.Name, "namespace", ns, "secret", secretName, "robot", res.activeName)
 		}
 		res.requeue = minPositiveDuration(res.requeue, nextRobotRotateDelayWithTTL(now, res.activeExpiresAt, actualTTL, cfg, ws.Name))
@@ -1292,7 +1273,7 @@ func (r *WorkspaceRegistryReconciler) provisionNextRobotSlot(
 		expiresAt = now.Add(cfg.RobotTTL)
 	}
 	anns := robotDisplayAnnotations(nextSlot, created.Name, expiresAt)
-	if err := syncManagedPullSecret(ctx, r.Client, r.apiReader(), ws.Name, ns, secretName, r.adoptLegacySecret(), labels, anns, dockerCfg); err != nil {
+	if err := syncManagedPullSecret(ctx, r.Client, r.apiReader(), ws.Name, ns, secretName, labels, anns, dockerCfg); err != nil {
 		_ = r.Harbor.DeleteRobot(ctx, created.ID)
 		return res, err
 	}
@@ -1324,41 +1305,6 @@ func (r *WorkspaceRegistryReconciler) provisionNextRobotSlot(
 		"workspace", ws.Name, "namespace", ns, "secret", secretName, "project", projectName,
 		"slot", nextSlot, "robot", created.Name, "robotID", created.ID)
 	return res, nil
-}
-
-func (r *WorkspaceRegistryReconciler) tryAdoptVerifiedLegacyRobot(
-	ctx context.Context,
-	cur *corev1.Secret,
-	projectName, robotPrefix string,
-	res *pullSecretSyncResult,
-) {
-	rawID := robotAnnotation(cur.Annotations, naming.AnnotationRobotID, naming.LegacyAnnotationRobotID)
-	id, err := strconv.ParseInt(rawID, 10, 64)
-	if err != nil || id <= 0 {
-		return
-	}
-	slot := robotAnnotation(cur.Annotations, naming.AnnotationRobotSlot, naming.LegacyAnnotationRobotSlot)
-	rawExp := robotAnnotation(cur.Annotations, naming.AnnotationRobotExpiresAt, naming.LegacyAnnotationRobotExpiresAt)
-	exp, err := time.Parse(time.RFC3339, rawExp)
-	if err != nil {
-		return
-	}
-	robot, found, err := r.Harbor.GetRobot(ctx, id)
-	if err != nil || !found || robot == nil {
-		return
-	}
-	if !matchesRobotPrefixSlot(robot.Name, robotPrefix, slot) ||
-		!robotPermissionsScopedTo(robot.Permissions, projectName, r.Harbor.Config().PublicProject) {
-		return
-	}
-	res.activeID = robot.ID
-	res.activeName = robot.Name
-	res.activeSlot = slot
-	if !robot.ExpiresAt.IsZero() {
-		res.activeExpiresAt = robot.ExpiresAt
-	} else {
-		res.activeExpiresAt = exp
-	}
 }
 
 // verifiedDeleteRobot fetches robotID from Harbor and verifies both its exact
@@ -1465,7 +1411,7 @@ func (r *WorkspaceRegistryReconciler) cleanupRegistryResources(ctx context.Conte
 		if err != nil {
 			return err
 		}
-		if exists && isManagedRegistryPullSecret(sec, ws.Name, secretName, r.adoptLegacySecret()) {
+		if exists && isManagedRegistryPullSecret(sec, ws.Name) {
 			if delErr := client.IgnoreNotFound(r.Delete(ctx, sec)); delErr != nil {
 				return delErr
 			}
@@ -1534,7 +1480,7 @@ func (r *WorkspaceRegistryReconciler) finalizeRegistry(
 		if err != nil {
 			return err
 		}
-		if exists && isManagedRegistryPullSecret(sec, ws.Name, secretName, r.adoptLegacySecret()) {
+		if exists && isManagedRegistryPullSecret(sec, ws.Name) {
 			if delErr := client.IgnoreNotFound(r.Delete(ctx, sec)); delErr != nil {
 				return delErr
 			}
@@ -1660,32 +1606,18 @@ func harborPullPermissions(projectName, publicProject string) []harbor.RobotPerm
 	return perms
 }
 
-func isManagedRegistryPullSecret(sec *corev1.Secret, wsName, pullSecretName string, adoptLegacy bool) bool {
+func isManagedRegistryPullSecret(sec *corev1.Secret, wsName string) bool {
 	if sec == nil {
 		return false
 	}
 	if sec.Labels[naming.LabelSharedResource] == valueTrue {
 		return false
 	}
-	switch sec.Labels[naming.LabelManagedBy] {
-	case naming.ManagedBy:
-		owner := sec.Labels[naming.LabelWorkspace]
-		return owner == "" || wsName == "" || owner == wsName
-	case naming.LegacyManagedByImgbuild:
-		return adoptLegacy && (sec.Name == pullSecretName || sec.Name == naming.LegacyImgbuildPullSecretName)
-	default:
+	if sec.Labels[naming.LabelManagedBy] != naming.ManagedBy {
 		return false
 	}
-}
-
-func robotAnnotation(ann map[string]string, primaryKey, legacyKey string) string {
-	if len(ann) == 0 {
-		return ""
-	}
-	if v := ann[primaryKey]; v != "" {
-		return v
-	}
-	return ann[legacyKey]
+	owner := sec.Labels[naming.LabelWorkspace]
+	return owner == "" || wsName == "" || owner == wsName
 }
 
 func hasLegacyRobotAnnotations(ann map[string]string) bool {
@@ -1777,7 +1709,6 @@ func syncManagedPullSecret(
 	c client.Client,
 	reader client.Reader,
 	wsName, ns, name string,
-	adoptLegacy bool,
 	labels, annotations map[string]string,
 	dockerCfg []byte,
 ) error {
@@ -1804,7 +1735,7 @@ func syncManagedPullSecret(
 	case err != nil:
 		return err
 	}
-	if !isManagedRegistryPullSecret(existing, wsName, name, adoptLegacy) {
+	if !isManagedRegistryPullSecret(existing, wsName) {
 		return fmt.Errorf("%w: %s/%s for Workspace %s", errUnmanagedPullSecret, ns, name, wsName)
 	}
 	labelsMatch := true

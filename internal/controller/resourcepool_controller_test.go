@@ -262,8 +262,8 @@ func TestResourcePoolBugB1MultiVendorGPUWarmingAndEvents(t *testing.T) {
 	cfgCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
 		Data: map[string]string{
-			platform.ConfigKey: `defaultHotSpareNodes: 1
-compute:
+			platform.ConfigKey: `compute:
+  defaultHotSpareNodes: 1
   reservedEnabled: false
   ondemandEnabled: false
 gpu:

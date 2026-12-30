@@ -72,7 +72,6 @@ type Config struct {
 	ProjectPrefix       string
 	PublicProject       string
 	PullSecretName      string
-	AdoptLegacySecret   bool
 	StorageQuotaBytes   int64
 	RobotTTL            time.Duration
 	RotationGracePeriod time.Duration

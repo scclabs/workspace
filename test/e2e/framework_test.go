@@ -337,7 +337,7 @@ func (e *TestEnv) RefreshCapabilities(ctx context.Context) error {
 	// Parse workspace-platform ConfigMap.
 	if cfg, parseErr := platform.LoadFromKube(ctx, e.Kube, e.Namespace); parseErr == nil && cfg != nil {
 		caps.PlatformConfig = cfg
-		caps.HasInference = caps.HasInference && cfg.Integrations.Inference
+		caps.HasInference = caps.HasInference && (cfg.Integrations.Inference || cfg.Gateway.AllowInferencePool)
 		if len(cfg.SharedResources.ConfigMaps) > 0 {
 			caps.SharedConfigMapName = cfg.SharedResources.ConfigMaps[0].Name
 		}

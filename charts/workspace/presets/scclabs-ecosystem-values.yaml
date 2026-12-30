@@ -1,7 +1,7 @@
 ## Optional preset values overlay for internal SCCLabs full-stack deployments
-## running thin-operator sibling projects (training, imgbuild, observability,
-## voltrash, datadock, modeldock, devbox, inference, overlay-nri, juicefs-mask)
-## and Spiderpool/Multus IPAM.
+## running thin-operator sibling projects (training, inference, imgbuild,
+## observability, voltrash, datadock, modeldock, devbox, overlay-nri,
+## juicefs-mask) and Spiderpool/Multus IPAM.
 ##
 ## Usage:
 ##   helm upgrade --install workspace ./charts/workspace \
@@ -11,12 +11,11 @@
 integrations:
   devbox:
     enabled: true
-  ## Deprecated toggle (replaced below by admissionPolicy.extraTrustedControllerNamespaces
-  ## + rbac.extraAggregatedRoles for training.scclabs.dev; scheduled for removal in v0.30).
-  training:
-    enabled: false
+  ## Deprecated toggle (replaced below by rbac.extraAggregatedRoles,
+  ## admissionPolicy.controllerOwnedMetadataPrefixes, admissionPolicy.agentViewHelperNamespaces,
+  ## and platform.config.gateway.allowInferencePool; scheduled for removal in v0.31).
   inference:
-    enabled: true
+    enabled: false
   overlayNRI:
     enabled: true
   juicefsMask:
@@ -58,6 +57,13 @@ admissionPolicy:
     - "system:serviceaccount:observability-system:"
   extraTrustedControllerNamespaces:
     - training-system
+    - inference-system
+  controllerOwnedMetadataPrefixes:
+    - prefix: "inference.scclabs.dev/"
+      controllerNamespaces:
+        - inference-system
+  agentViewHelperNamespaces:
+    - inference-system
   cniStatusServiceAccounts:
     - system:serviceaccount:spiderpool:spiderpool-agent
     - system:serviceaccount:kube-system:spiderpool-agent
@@ -83,10 +89,6 @@ admissionPolicy:
   ##   - "-snapshot"
   ## protectedPodAnnotationPrefixes:
   ##   - "custom-nri.scclabs.dev/"
-  ## controllerOwnedMetadataPrefixes:
-  ##   - prefix: "workflow.scclabs.dev/"
-  ##     controllerNamespaces:
-  ##       - workflow-system
 
 ## Declarative RBAC aggregation for thin-operator SCCLabs sibling projects
 ## (strictly validated at Helm render time against wildcards, RBAC/Secret/Node/
@@ -108,6 +110,29 @@ rbac:
         - apiGroups: ["training.scclabs.dev"]
           resources: ["traintasks/status", "traintaskgroups/status"]
           verbs: ["get"]
+    - name: inference
+      editRules:
+        - apiGroups: ["inference.scclabs.dev"]
+          resources: ["inferencedeployments"]
+          verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+        - apiGroups: ["inference.scclabs.dev"]
+          resources: ["inferencedeployments/status"]
+          verbs: ["get"]
+      viewRules:
+        - apiGroups: ["inference.scclabs.dev"]
+          resources: ["inferencedeployments"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: ["inference.scclabs.dev"]
+          resources: ["inferencedeployments/status"]
+          verbs: ["get"]
+        ## Read-only Gateway API Inference Extension (GAIE) resources so Dedicated EPP
+        ## Pods reusing the managed ws-agent-view ServiceAccount require zero per-CR RoleBindings.
+        - apiGroups: ["inference.networking.k8s.io"]
+          resources: ["inferencepools"]
+          verbs: ["get", "list", "watch"]
+        - apiGroups: ["inference.networking.x-k8s.io"]
+          resources: ["inferenceobjectives", "inferencemodelrewrites"]
+          verbs: ["get", "list", "watch"]
     - name: imgbuild
       editRules:
         - apiGroups: ["imgbuild.scclabs.dev"]
@@ -169,6 +194,8 @@ rbac:
 
 platform:
   config:
+    gateway:
+      allowInferencePool: true
     security:
       ## protectedManagedBy, reservedSecretNames, reservedSecretPrefixes, and
       ## exemptNamespaceSuffixes are automatically synced from admissionPolicy.*
@@ -183,6 +210,7 @@ platform:
     ## gateway:
     ##   name: shared
     ##   namespace: gateway-system
+    ##   allowInferencePool: true
     ## ingress:
     ##   domain: dev.example.com
     ##   port: 7443
@@ -208,9 +236,8 @@ platform:
     ##     controller.passthroughLabelPrefixes: "workspace.scclabs.dev/,modeldock.scclabs.dev/,datadock.scclabs.dev/"
     ##   inference:
     ##     omitDefaultResources: true
+    ##     epp.serviceAccountName: "ws-agent-view"
 
 registry:
   harbor:
     pullSecretName: "imgbuild-registry-pull"
-    # Enable temporarily during migration from legacy imgbuild Secrets:
-    # adoptLegacySecret: true

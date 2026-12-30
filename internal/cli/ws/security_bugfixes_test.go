@@ -325,7 +325,7 @@ func TestB16SimulateSuspendedWarningConditionsAndHealthConfig(t *testing.T) {
 	healthCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
 		Data: map[string]string{
-			platform.ConfigKey: "defaultHotSpareNodes: 0\nresourcePool:\n  unhealthyNodeConditions:\n    - type: GpuXidError\n      status: \"True\"\n",
+			platform.ConfigKey: "compute:\n  defaultHotSpareNodes: 0\nresourcePool:\n  unhealthyNodeConditions:\n    - type: GpuXidError\n      status: \"True\"\n",
 		},
 	}
 

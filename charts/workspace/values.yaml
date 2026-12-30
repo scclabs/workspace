@@ -7,16 +7,10 @@ integrations:
   ## and platform.config.integrations.devbox).
   devbox:
     enabled: false
-  ## DEPRECATED (scheduled for removal in v0.30): prefer
-  ## admissionPolicy.extraTrustedControllerNamespaces ("training-system") +
-  ## rbac.extraAggregatedRoles (see presets/scclabs-ecosystem-values.yaml).
-  ## Retained for one release for backward compatibility with legacy
-  ## training.scclabs.dev/instance-type label normalization.
-  training:
-    enabled: false
-  ## SCCLabs Inference CRD (inference.scclabs.dev: InferenceDeployment)
-  ## in aggregated RBAC, inference-system trustedControllerNamespaces,
-  ## Dedicated EPP support, and platform.config.integrations.inference.
+  ## DEPRECATED (scheduled for removal in v0.31): prefer declarative values
+  ## (rbac.extraAggregatedRoles, admissionPolicy.extraTrustedControllerNamespaces,
+  ## admissionPolicy.controllerOwnedMetadataPrefixes, admissionPolicy.agentViewHelperNamespaces,
+  ## and platform.config.gateway.allowInferencePool; see presets/scclabs-ecosystem-values.yaml).
   inference:
     enabled: false
   ## Node overlay-nri integration (overlay.nri.scclabs.dev/* VAP guards and
@@ -313,8 +307,6 @@ rbac:
   platformClient:
     enabled: false
     name: workspace-platform-client
-    # Deprecated: use identity.accountsNamespace instead.
-    accountsNamespace: ""
 
   ## Declarative aggregated ClusterRoles for external/sibling/open-source CRDs
   ## without modifying workspace templates or adding workspace labels to external Charts.
@@ -333,8 +325,7 @@ identity:
   enabled: true
   # Whether the chart creates the identity namespaces (set false when pre-provisioned).
   createNamespaces: true
-  # Tenant accounts namespace (defaults to "workspace-accounts"; overrides deprecated
-  # rbac.platformClient.accountsNamespace).
+  # Tenant accounts namespace (defaults to "workspace-accounts").
   accountsNamespace: ""
   # Global platform/workspace manager namespace (defaults to "workspace-managers").
   managersNamespace: workspace-managers
@@ -492,11 +483,10 @@ admissionPolicy:
   # system controllers (including the listed controllerNamespaces, auto-added to
   # trustedControllerNamespaces) may stamp and propagate them.
   controllerOwnedMetadataPrefixes: []
-  # Also render transition VAP Bindings matching the legacy workspace.scclabs.dev/name
-  # label (when the new split label is absent). Defaults to false to halve the number
-  # of VAP Bindings and the per-admission CEL evaluation cost. Clusters upgraded from
-  # 0.20.x that still rely on the transition binding may explicitly set this to true.
-  legacyWorkspaceLabelBinding: false
+  # Trusted controller namespaces permitted to deploy strictly CPU-only helper
+  # Deployments/Pods referencing the read-only ws-agent-view ServiceAccount
+  # (e.g. ["inference-system"] for Dedicated EPP). Auto-added to trustedControllerNamespaces.
+  agentViewHelperNamespaces: []
   # Enforce namespace-label-guard VAP restricting workspace.scclabs.dev/* label
   # mutations on Namespaces to the controller-manager SA and clusterAdminGroups.
   enforceNamespaceLabelGuard: true
@@ -659,8 +649,6 @@ registry:
     rotationThreshold: 0.2
     # Name of the managed Docker registry pull Secret reconciled into tenant namespaces.
     pullSecretName: "workspace-registry-pull"
-    # Opt-in adoption of legacy imgbuild-managed pull Secrets (also adds "imgbuild" to protectedManagedBy).
-    adoptLegacySecret: false
     # Token-bucket rate limit for outbound Harbor API requests.
     qps: 20
     burst: 40

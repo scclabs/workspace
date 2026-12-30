@@ -149,6 +149,9 @@ type tenantPodValidateOpts struct {
 	// allowDevBoxHelperPVC permits devbox-system helper Jobs/Pods (e.g. DevBoxCommit)
 	// to mount managed *-rootdisk/*-docker PVCs while enforcing all other tenant Pod guards.
 	allowDevBoxHelperPVC bool
+	// allowAgentViewSA permits CPU-only helper Deployments/Pods created by controllers in
+	// security.agentViewHelperNamespaces to reference strictly ws-agent-view (read-only).
+	allowAgentViewSA bool
 	// existingPoolTolsByPath scopes preserved workspace.scclabs.dev/* pool tolerations
 	// to the exact template path they previously appeared on, preventing cross-podSet
 	// toleration smuggling on multi-podSet workloads.
@@ -351,17 +354,22 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		return admission.Denied(qErr.Error()), denyReason(qErr, reasonMaxExecTime)
 	}
 
-	m.inheritTrainJobParentMetadata(ctx, &env, nsName, allowedController, cfg)
+	m.inheritTrainJobParentMetadata(ctx, &env, nsName, allowedController)
 
 	inferenceEPP := isInferenceEPPWorkload(&env, templates, req.UserInfo.Username, allowedController, cfg, m.EnabledIntegrations)
+	agentViewHelper := isAgentViewHelperWorkload(&env, templates, req.UserInfo.Username, nsName, allowedController, cfg)
+	cpuOnlyHelper := inferenceEPP || agentViewHelper
 	defaultIT := nsInfo.defaultInstanceType
 	optionalIT := isOptionalInstanceType(nsInfo, cfg)
-	if inferenceEPP {
+	if cpuOnlyHelper {
 		defaultIT = ""
 		optionalIT = true
 	}
 
 	valOpts := m.buildWorkloadValidateOpts(&env, oldEnv, oldTemplates, oldCronMeta, nsInfo, allowedController, isKueueCaller, agentRunner, cfg)
+	if agentViewHelper {
+		valOpts.allowAgentViewSA = true
+	}
 	wctx := &workloadMutationContext{
 		operation:               req.Operation,
 		namespace:               nsName,
@@ -378,7 +386,7 @@ func (m *WorkloadMutator) handle(ctx context.Context, req admission.Request) (ad
 		protectedExistingMarker: protectedExistingMarker,
 		defaultIT:               defaultIT,
 		optionalIT:              optionalIT,
-		inferenceEPP:            inferenceEPP,
+		inferenceEPP:            cpuOnlyHelper,
 		effectiveQueue:          effectiveQueue,
 		injectQueueDefaults:     injectQueueDefaults,
 		valOpts:                 valOpts,
@@ -2479,7 +2487,8 @@ func validateTenantPodTemplateSpec(ps *corev1.PodSpec, opts tenantPodValidateOpt
 	saName := strings.TrimSpace(ps.ServiceAccountName)
 	legacySA := strings.TrimSpace(ps.DeprecatedServiceAccount)
 	for _, candidateSA := range []string{saName, legacySA} {
-		if naming.IsManagedAgentSAName(candidateSA) && opts.devBoxOwnerName == "" {
+		if naming.IsManagedAgentSAName(candidateSA) && opts.devBoxOwnerName == "" &&
+			(!opts.allowAgentViewSA || candidateSA != naming.ServiceAccountAgentView) {
 			return fmt.Errorf("spec.serviceAccountName %q is reserved for trusted platform controllers", candidateSA)
 		}
 		if opts.isAgentRunner && candidateSA != "" && candidateSA != "default" {

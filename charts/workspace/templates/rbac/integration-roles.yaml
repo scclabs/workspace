@@ -18,18 +18,6 @@
       (dict "apiGroups" (list "devbox.scclabs.dev") "resources" (list "devboxtemplates") "verbs" $roVerbs))
   )
   (dict
-    "name" "training"
-    "editRules" (list
-      (dict "apiGroups" (list "training.scclabs.dev") "resources" (list "traintasks" "traintaskgroups") "verbs" $rwVerbs)
-      (dict "apiGroups" (list "training.scclabs.dev") "resources" (list "traintasks/status" "traintaskgroups/status") "verbs" (list "get")))
-    "viewRules" (list
-      (dict "apiGroups" (list "training.scclabs.dev") "resources" (list "traintasks" "traintaskgroups") "verbs" $roVerbs)
-      (dict "apiGroups" (list "training.scclabs.dev") "resources" (list "traintasks/status" "traintaskgroups/status") "verbs" (list "get")))
-    "runnerRules" (list
-      (dict "apiGroups" (list "training.scclabs.dev") "resources" (list "traintasks" "traintaskgroups") "verbs" $rwVerbs)
-      (dict "apiGroups" (list "training.scclabs.dev") "resources" (list "traintasks/status" "traintaskgroups/status") "verbs" (list "get")))
-  )
-  (dict
     "name" "inference"
     "editRules" (list
       (dict "apiGroups" (list "inference.scclabs.dev") "resources" (list "inferencedeployments") "verbs" $rwVerbs)

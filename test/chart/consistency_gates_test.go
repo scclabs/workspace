@@ -98,11 +98,14 @@ func TestConsistencyDocsAndChartPlatformConfigParseStrict(t *testing.T) {
 				if !slices.Contains(cfg.Security.ExemptNamespaceSuffixes, "-build") {
 					t.Errorf("CON-10: expected -build in exemptNamespaceSuffixes, got %v", cfg.Security.ExemptNamespaceSuffixes)
 				}
-				if !cfg.Integrations.Inference {
-					t.Errorf("expected ecosystem preset to enable integrations.inference, got %+v", cfg.Integrations)
+				if cfg.Integrations.Inference {
+					t.Errorf("expected ecosystem preset to migrate inference off deprecated integrations.inference, got %+v", cfg.Integrations)
 				}
-				if cfg.Integrations.Training {
-					t.Errorf("expected ecosystem preset to migrate training off deprecated integrations.training, got %+v", cfg.Integrations)
+				if !cfg.Gateway.AllowInferencePool {
+					t.Errorf("expected ecosystem preset to set platform.config.gateway.allowInferencePool=true, got %+v", cfg.Gateway)
+				}
+				if !slices.Contains(cfg.Security.AgentViewHelperNamespaces, "inference-system") {
+					t.Errorf("expected ecosystem preset to include inference-system in agentViewHelperNamespaces, got %v", cfg.Security.AgentViewHelperNamespaces)
 				}
 				for _, wantNS := range []string{"inference-system", "training-system"} {
 					if !slices.Contains(cfg.Security.TrustedControllerNamespaces, wantNS) {
@@ -180,6 +183,7 @@ func TestConsistencyDocsAndChartPlatformConfigParseStrict(t *testing.T) {
 				"--set", "admissionPolicy.protectedPodAnnotationPrefixes[0]=custom-nri.example.io/",
 				"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].prefix=serving.example.io/",
 				"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].controllerNamespaces[0]=serving-system",
+				"--set", "admissionPolicy.agentViewHelperNamespaces[0]=serving-system",
 			},
 			post: func(t *testing.T, cfg *platform.Config) {
 				if !slices.Contains(cfg.Security.TrustedControllerNamespaces, "spark-operator") ||
@@ -539,6 +543,7 @@ func TestConsistencyRenderedVAPsCompileCEL(t *testing.T) {
 				"--set", "admissionPolicy.protectedPodAnnotationPrefixes[0]=custom-nri.example.io/",
 				"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].prefix=serving.example.io/",
 				"--set", "admissionPolicy.controllerOwnedMetadataPrefixes[0].controllerNamespaces[0]=serving-system",
+				"--set", "admissionPolicy.agentViewHelperNamespaces[0]=serving-system",
 			},
 		},
 	}

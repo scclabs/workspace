@@ -754,7 +754,7 @@ security:
   exemptNamespaceSuffixes: ["-build"]
 network:
   dnsNamespace: coredns-system
-  sandboxNamespace: sandbox-ctrl
+  globalIngressAllowNamespaces: [sandbox-ctrl]
   reservedNamespaces: [billing-internal, sec-ops]
   systemNamespaces: [monitoring]
   allowedEgressNamespaces: [harbor]

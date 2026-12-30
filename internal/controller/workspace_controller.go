@@ -485,7 +485,7 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 	var gpuRes, protectedMetaPrefixes []string
 	var psCfg platform.PodSecurityConfig
 	var defaultITPolicy, defaultTrash string
-	var hasCSIMasks, hasShared bool
+	var hasCSIMasks, hasShared, hasAgentViewHelpers bool
 	if cfg != nil {
 		netHash = cfg.NetworkHash()
 		sharedHash = cfg.SharedResourcesHash()
@@ -498,6 +498,7 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 		defaultTrash = cfg.Storage.DefaultTrashRetention
 		hasCSIMasks = len(cfg.Storage.CSIConfigMasks) > 0
 		hasShared = len(cfg.SharedResources.ConfigMaps) > 0 || len(cfg.SharedResources.Secrets) > 0
+		hasAgentViewHelpers = len(cfg.Security.AgentViewHelperNamespaces) > 0
 	}
 	// An omitted spec.network is reconciled as the platform-default isolation, so the network spec
 	// is hashed in its normalized form (nil and {} yield the same network-stage input). HasNet is
@@ -559,13 +560,14 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			ProtectedMeta: protectedMetaPrefixes,
 		}),
 		network: hashStageInput(struct {
-			Net         v1.WorkspaceNetworkSpec
-			HasNet      bool
-			Adopt       bool
-			EnforceSec  *bool
-			AgentAccess v1.AgentAccessMode
-			CfgHash     uint64
-		}{netSpec, ws.Spec.Network != nil, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, ws.EffectiveAgentAccessMode(), netHash}),
+			Net                 v1.WorkspaceNetworkSpec
+			HasNet              bool
+			Adopt               bool
+			EnforceSec          *bool
+			AgentAccess         v1.AgentAccessMode
+			HasAgentViewHelpers bool
+			CfgHash             uint64
+		}{netSpec, ws.Spec.Network != nil, ws.Spec.AdoptExistingNamespace, ws.Spec.EnforceSecurityPolicy, ws.EffectiveAgentAccessMode(), hasAgentViewHelpers, netHash}),
 		quota: hashStageInput(struct {
 			Quota        *v1.WorkspaceQuota
 			StoragePools []string
@@ -589,9 +591,11 @@ func computeWorkspaceStageDigests(ws *v1.Workspace, cfg *platform.Config, catHas
 			SharedHash uint64
 		}{ws.Spec.SyncSharedResources, ws.Spec.AdoptExistingNamespace, sharedHash}),
 		identity: hashStageInput(struct {
-			Adopt       bool
-			AgentAccess v1.AgentAccessMode
-		}{ws.Spec.AdoptExistingNamespace, ws.EffectiveAgentAccessMode()}),
+			Adopt               bool
+			AgentAccess         v1.AgentAccessMode
+			AccessFrozen        bool
+			HasAgentViewHelpers bool
+		}{ws.Spec.AdoptExistingNamespace, ws.EffectiveAgentAccessMode(), accessFrozen, hasAgentViewHelpers}),
 	}
 }
 

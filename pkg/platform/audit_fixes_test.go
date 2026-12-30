@@ -158,16 +158,18 @@ func TestH09EffectiveVendorRulesMergesDefaultsAndClones(t *testing.T) {
 }
 
 func TestDeepAudit_H13b_L02_M10_PlatformDefaultsAndValidation(t *testing.T) {
-	// H-13b: integrations.training & integrations.inference auto-add training-system & inference-system.
+	// H-13b: integrations.inference & agentViewHelperNamespaces auto-add controller namespaces.
 	cfg, err := Parse([]byte(`
 integrations:
-  training: true
   inference: true
+security:
+  agentViewHelperNamespaces:
+    - serving-system
 `))
 	if err != nil {
 		t.Fatalf("Parse integrations: %v", err)
 	}
-	for _, want := range []string{"kube-system", "kueue-system", "training-system", "inference-system"} {
+	for _, want := range []string{"kube-system", "kueue-system", "inference-system", "serving-system"} {
 		if !slices.Contains(cfg.Security.TrustedControllerNamespaces, want) {
 			t.Fatalf("H-13b: expected %q in default trustedControllerNamespaces, got %v", want, cfg.Security.TrustedControllerNamespaces)
 		}
